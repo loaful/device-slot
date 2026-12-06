@@ -1,0 +1,162 @@
+package execrun
+
+import (
+	"bytes"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/loaful/device-slot/internal/envelope"
+)
+
+func TestBuildChildEnvInjectsAndStripsWithoutMutatingBase(t *testing.T) {
+	base := []string{"PATH=/usr/bin:/bin", "ANDROID_SERIAL=old", "DEVICE_SLOT_LEASE=stale"}
+	origCopy := append([]string(nil), base...)
+	got := BuildChildEnv(base, map[string]string{
+		"ANDROID_SERIAL": "emulator-5554",
+		"ADB_SLOT_LEASE": "sl-abc",
+	}, []string{"DEVICE_SLOT_LEASE"})
+
+	// Base slice must not be mutated.
+	for i := range base {
+		if base[i] != origCopy[i] {
+			t.Fatalf("base[%d] mutated to %q", i, base[i])
+		}
+	}
+	envMap := map[string]string{}
+	for _, kv := range got {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	if envMap["ANDROID_SERIAL"] != "emulator-5554" || envMap["ADB_SLOT_LEASE"] != "sl-abc" {
+		t.Fatalf("unexpected injected env: %v", envMap)
+	}
+	if _, ok := envMap["DEVICE_SLOT_LEASE"]; ok {
+		t.Fatalf("stale DEVICE_SLOT_LEASE was not stripped: %v", envMap)
+	}
+	if _, ok := envMap["ADB_SERVER_SOCKET"]; ok {
+		t.Fatalf("ADB_SERVER_SOCKET should not be present: %v", envMap)
+	}
+}
+
+func TestRunPropagatesExitStatusAndRunsCleanup(t *testing.T) {
+	shPath, err := ResolveExecutable("sh", "", "/bin:/usr/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	cleaned := false
+	code, err := Run(shPath, Request{
+		Command: []string{"sh", "-c", `printf "%s|%s|%s" "$ANDROID_SERIAL" "$ADB_SLOT_LEASE" "${ADB_SERVER_SOCKET:-unset}"; exit 42`},
+		BaseEnv: []string{"PATH=/bin:/usr/bin"},
+		PathEnv: "/bin:/usr/bin",
+		InjectEnv: map[string]string{
+			"ANDROID_SERIAL": "emulator-5554",
+			"ADB_SLOT_LEASE": "sl-test42",
+		},
+		Streams: envelope.Streams{Out: &out, Err: &errBuf},
+	}, func() error {
+		cleaned = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if code != 42 {
+		t.Fatalf("exit code = %d, want 42", code)
+	}
+	if !cleaned {
+		t.Fatal("cleanup did not run")
+	}
+	if out.String() != "emulator-5554|sl-test42|unset" {
+		t.Fatalf("child stdout = %q, want %q", out.String(), "emulator-5554|sl-test42|unset")
+	}
+}
+
+func TestRunSignalForwardsAndCleansUpWith143(t *testing.T) {
+	sleepPath, err := ResolveExecutable("sleep", "", "/bin:/usr/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigCh := make(chan os.Signal, 1)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		sigCh <- unix.SIGTERM
+	}()
+	cleaned := false
+	code, err := Run(sleepPath, Request{
+		Command:     []string{"sleep", "30"},
+		BaseEnv:     []string{"PATH=/bin:/usr/bin"},
+		PathEnv:     "/bin:/usr/bin",
+		Streams:     envelope.Streams{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		SignalGrace: 500 * time.Millisecond,
+		Signals:     sigCh,
+	}, func() error {
+		cleaned = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if code != 143 || !cleaned {
+		t.Fatalf("got code=%d cleaned=%v, want 143 and true", code, cleaned)
+	}
+}
+
+func TestRunKillsAndReapsTermIgnoringChildBeforeCleanup(t *testing.T) {
+	shPath, err := ResolveExecutable("sh", "", "/bin:/usr/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigCh := make(chan os.Signal, 1)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		sigCh <- unix.SIGTERM
+	}()
+	cleaned := false
+	code, err := Run(shPath, Request{
+		Command:     []string{"sh", "-c", `trap '' TERM; while true; do sleep 1; done`},
+		BaseEnv:     []string{"PATH=/bin:/usr/bin"},
+		PathEnv:     "/bin:/usr/bin",
+		Streams:     envelope.Streams{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		SignalGrace: 150 * time.Millisecond,
+		Signals:     sigCh,
+	}, func() error {
+		cleaned = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if code != 143 || !cleaned {
+		t.Fatalf("got code=%d cleaned=%v, want 143 and true", code, cleaned)
+	}
+}
+
+func TestResolveExecutableRelativePATHEntryResolvesAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	script := dir + "/probe-local-cmd"
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 24\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := ResolveExecutable("probe-local-cmd", dir, ".:/usr/bin:/bin")
+	if err != nil {
+		t.Fatalf("ResolveExecutable failed: %v", err)
+	}
+	if resolved != script {
+		t.Fatalf("resolved = %q, want absolute %q", resolved, script)
+	}
+	code, err := Run(resolved, Request{
+		Command: []string{"probe-local-cmd"},
+		BaseEnv: []string{"PATH=.:/usr/bin:/bin"},
+		PathEnv: ".:/usr/bin:/bin",
+		Cwd:     dir,
+		Streams: envelope.Streams{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+	}, nil)
+	if err != nil || code != 24 {
+		t.Fatalf("Run relative PATH cmd = (%d, %v), want (24, nil)", code, err)
+	}
+}

@@ -1,0 +1,795 @@
+// Package archtest holds module-wide architecture rules: one stdout writer,
+// narrow process-execution choke points, one environment reader, and privacy
+// hygiene (no hardcoded user home paths). Each rule is proven on planted
+// violations so a broken checker cannot pass silently.
+package archtest
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const module = "github.com/loaful/device-slot"
+
+// stdoutOwner is the single package allowed to name process stdin/stdout/stderr.
+const stdoutOwner = "internal/envelope"
+
+// execOwners are the only packages allowed to start child processes.
+var execOwners = map[string]bool{
+	"internal/adb":     true,
+	"internal/ios":     true,
+	"internal/proc":    true,
+	"internal/execrun": true,
+}
+
+// envOwner is the single package allowed to read real OS environment or cwd/home.
+const envOwner = "internal/cli"
+
+// noExecRoots are packages from which os/exec and process-start APIs must be
+// transitively unreachable across the entire module import graph (spec §1,
+// Goal 03 BOUNDARIES).
+var noExecRoots = []string{
+	"internal/adbproto",
+	"internal/adbbridge",
+	"internal/adbadapter",
+	"internal/relayproto",
+	"internal/tunnel",
+	"internal/broker",
+	"internal/isolation",
+	"internal/provider",
+}
+
+// noTCPListenPkgs are packages forbidden from binding any TCP/UDP/HTTP listener
+// (the host bridge and provider daemon may only listen on host-chosen AF_UNIX
+// sockets, spec §5.3; the relay client, E2EE tunnel, and isolation probe are
+// strictly dial-only, Goal 04 BOUNDARIES).
+var noTCPListenPkgs = []string{
+	"internal/adbbridge",
+	"internal/relayproto",
+	"internal/tunnel",
+	"internal/isolation",
+	"internal/provider",
+}
+
+var userHomePathRe = regexp.MustCompile(`/(?:Users|home)/[A-Za-z0-9._-]+`)
+
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Fatalf("module root not found at %s: %v", root, err)
+	}
+	return root
+}
+
+type file struct {
+	rel     string // slash path of the file's directory, relative to root
+	path    string
+	fset    *token.FileSet
+	ast     *ast.File
+	imports map[string]string
+}
+
+func sources(t *testing.T, root string) []file {
+	t.Helper()
+	var out []file
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if p != root && (name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, filepath.Dir(p))
+		imports := map[string]string{}
+		for _, im := range f.Imports {
+			path, _ := strconv.Unquote(im.Path.Value)
+			name := path[strings.LastIndex(path, "/")+1:]
+			if im.Name != nil {
+				name = im.Name.Name
+			}
+			imports[name] = path
+		}
+		out = append(out, file{rel: filepath.ToSlash(rel), path: p, fset: fset, ast: f, imports: imports})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func qualified(f file, n ast.Node) (path, name string, ok bool) {
+	sel, isSel := n.(*ast.SelectorExpr)
+	if !isSel {
+		return "", "", false
+	}
+	id, isIdent := sel.X.(*ast.Ident)
+	if !isIdent {
+		return "", "", false
+	}
+	path, ok = f.imports[id.Name]
+	return path, sel.Sel.Name, ok
+}
+
+func builtinPrint(f file, n ast.Node) (string, bool) {
+	call, isCall := n.(*ast.CallExpr)
+	if !isCall {
+		return "", false
+	}
+	id, isIdent := call.Fun.(*ast.Ident)
+	if !isIdent || (id.Name != "print" && id.Name != "println") {
+		return "", false
+	}
+	for _, d := range f.ast.Decls {
+		if fn, isFn := d.(*ast.FuncDecl); isFn && fn.Recv == nil && fn.Name.Name == id.Name {
+			return "", false
+		}
+	}
+	return id.Name, true
+}
+
+func dotImports(f file, guarded map[string]bool) []string {
+	var bad []string
+	for _, im := range f.ast.Imports {
+		if im.Name == nil || im.Name.Name != "." {
+			continue
+		}
+		p, _ := strconv.Unquote(im.Path.Value)
+		if guarded[p] {
+			bad = append(bad, f.fset.Position(im.Pos()).String()+" dot import "+p)
+		}
+	}
+	return bad
+}
+
+func stdoutViolations(t *testing.T, root string) []string {
+	guardedDot := map[string]bool{
+		"fmt":                   true,
+		"log":                   true,
+		"os":                    true,
+		"syscall":               true,
+		"golang.org/x/sys/unix": true,
+	}
+	var bad []string
+	for _, f := range sources(t, root) {
+		bad = append(bad, dotImports(f, guardedDot)...)
+		isEnvelopePkg := f.rel == stdoutOwner
+		inspectNode := func(n ast.Node, inProcessFunc bool) {
+			if name, ok := builtinPrint(f, n); ok {
+				bad = append(bad, f.fset.Position(n.Pos()).String()+" builtin "+name)
+				return
+			}
+			path, name, ok := qualified(f, n)
+			if !ok {
+				return
+			}
+			allowStreams := isEnvelopePkg && inProcessFunc
+			var hit bool
+			switch path {
+			case "fmt":
+				hit = strings.HasPrefix(name, "Print")
+			case "log":
+				hit = strings.HasPrefix(name, "Print") || strings.HasPrefix(name, "Fatal") || strings.HasPrefix(name, "Panic")
+			case "os":
+				hit = !allowStreams && (name == "Stdout" || name == "Stderr" || name == "Stdin" || name == "NewFile")
+			case "syscall", "golang.org/x/sys/unix":
+				hit = !allowStreams && (name == "Stdout" || name == "Stderr" || name == "Stdin")
+			}
+			if hit {
+				bad = append(bad, f.fset.Position(n.Pos()).String()+" "+path+"."+name)
+			}
+		}
+		for _, decl := range f.ast.Decls {
+			inProcess := false
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Process" {
+				inProcess = true
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				if n != nil {
+					inspectNode(n, inProcess)
+				}
+				return true
+			})
+		}
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func execViolations(t *testing.T, root string) []string {
+	guardedDot := map[string]bool{
+		"os":                    true,
+		"os/exec":               true,
+		"syscall":               true,
+		"golang.org/x/sys/unix": true,
+	}
+	var bad []string
+	for _, f := range sources(t, root) {
+		if execOwners[f.rel] {
+			continue
+		}
+		bad = append(bad, dotImports(f, guardedDot)...)
+		for _, im := range f.ast.Imports {
+			if p, _ := strconv.Unquote(im.Path.Value); p == "os/exec" {
+				bad = append(bad, f.fset.Position(im.Pos()).String()+" imports os/exec")
+			}
+		}
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			path, name, ok := qualified(f, n)
+			if !ok {
+				return true
+			}
+			switch {
+			case path == "os" && name == "StartProcess",
+				(path == "syscall" || path == "golang.org/x/sys/unix") && (name == "Exec" || name == "ForkExec" || name == "StartProcess"):
+				bad = append(bad, f.fset.Position(n.Pos()).String()+" "+path+"."+name)
+			}
+			return true
+		})
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func envViolations(t *testing.T, root string) []string {
+	guardedDot := map[string]bool{"os": true}
+	var bad []string
+	for _, f := range sources(t, root) {
+		if f.rel == envOwner {
+			continue
+		}
+		bad = append(bad, dotImports(f, guardedDot)...)
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			path, name, ok := qualified(f, n)
+			if !ok {
+				return true
+			}
+			if path == "os" && (name == "Getenv" || name == "LookupEnv" || name == "Environ" || name == "UserHomeDir" || name == "Getwd") {
+				bad = append(bad, f.fset.Position(n.Pos()).String()+" os."+name)
+			}
+			return true
+		})
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func homePathViolations(t *testing.T, root string) []string {
+	var bad []string
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if p != root && (name == "bin" || name == "vendor" || strings.HasPrefix(name, ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := filepath.Ext(p)
+		if (ext != ".go" && ext != ".md") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if m := userHomePathRe.Find(data); m != nil {
+			rel, _ := filepath.Rel(root, p)
+			bad = append(bad, filepath.ToSlash(rel)+": contains "+string(m))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func TestStdoutSingleWriter(t *testing.T) {
+	if bad := stdoutViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("direct output outside envelope.Write:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestStdoutSingleWriterCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"cmd/x/main.go":                "package main\nimport \"os\"\nfunc main() { os.Stdout.WriteString(\"x\") }\n",
+		"internal/a/a.go":              "package a\nimport \"fmt\"\nfunc A() { fmt.Println(\"x\") }\n",
+		"internal/b/b.go":              "package b\nfunc B() { println(\"x\") }\n",
+		"internal/c/c.go":              "package c\nimport o \"os\"\nvar W = o.Stderr\n",
+		"internal/d/d.go":              "package d\nimport \"log\"\nfunc D() { log.Printf(\"x\") }\n",
+		"internal/e/e.go":              "package e\nimport \"os\"\nvar F = os.NewFile(1, \"stdout\")\n",
+		"internal/f/f.go":              "package f\nfunc F() { print(1) }\n",
+		"internal/dot/dot.go":          "package dot\nimport . \"fmt\"\nfunc D() { Println(\"x\") }\n",
+		"internal/envelope/bad.go":     "package envelope\nimport \"os\"\nfunc Leak() { _, _ = os.Stdout.WriteString(\"x\") }\n",
+		"internal/envelope/process.go": "package envelope\nimport \"os\"\nfunc Process() any { return os.Stdout }\n",
+		"internal/g/g_test.go":         "package g\nimport \"fmt\"\nfunc T() { fmt.Println() }\n",
+		"internal/h/h.go":              "package h\nfunc println(string) {}\nfunc H() { println(\"mine\") }\n",
+	})
+	bad := stdoutViolations(t, root)
+	for _, want := range []string{
+		"cmd/x/main.go",
+		"internal/a/a.go",
+		"internal/b/b.go",
+		"internal/c/c.go",
+		"internal/d/d.go",
+		"internal/e/e.go",
+		"internal/f/f.go",
+		"internal/dot/dot.go",
+		"internal/envelope/bad.go",
+	} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted violation in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	for _, clean := range []string{"internal/envelope/process.go", "internal/g/g_test.go", "internal/h/h.go"} {
+		if containsFile(bad, clean) {
+			t.Errorf("%s is allowed but was flagged", clean)
+		}
+	}
+}
+
+func TestExecChokePoint(t *testing.T) {
+	if bad := execViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("process start outside allowed exec owners:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestExecChokePointCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/a/a.go":        "package a\nimport \"os/exec\"\nvar C = exec.Command(\"adb\")\n",
+		"internal/b/b.go":        "package b\nimport x \"os/exec\"\nvar C = x.Command(\"/bin/sh\")\n",
+		"internal/c/c.go":        "package c\nimport \"syscall\"\nfunc C() { _ = syscall.Exec(\"/bin/sh\", nil, nil) }\n",
+		"internal/d/d.go":        "package d\nimport \"os\"\nfunc D() { _, _ = os.StartProcess(\"adb\", nil, nil) }\n",
+		"internal/adb/ok.go":     "package adb\nimport \"os/exec\"\nvar C = exec.Command(\"adb\")\n",
+		"internal/ios/ok.go":     "package ios\nimport \"os/exec\"\nvar C = exec.Command(\"xcrun\")\n",
+		"internal/proc/ok.go":    "package proc\nimport \"os/exec\"\nvar C = exec.Command(\"ps\")\n",
+		"internal/execrun/ok.go": "package execrun\nimport \"os/exec\"\nvar C = exec.Command(\"true\")\n",
+		"internal/e/e_test.go":   "package e\nimport \"os/exec\"\nvar C = exec.Command(\"adb\")\n",
+	})
+	bad := execViolations(t, root)
+	for _, want := range []string{"internal/a/a.go", "internal/b/b.go", "internal/c/c.go", "internal/d/d.go"} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted exec in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	for _, clean := range []string{"internal/adb/ok.go", "internal/ios/ok.go", "internal/proc/ok.go", "internal/execrun/ok.go", "internal/e/e_test.go"} {
+		if containsFile(bad, clean) {
+			t.Errorf("%s is allowed but was flagged", clean)
+		}
+	}
+}
+
+func TestEnvChokePoint(t *testing.T) {
+	if bad := envViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("direct env read outside internal/cli:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestEnvChokePointCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/a/a.go":    "package a\nimport \"os\"\nvar X = os.Getenv(\"HOME\")\n",
+		"internal/b/b.go":    "package b\nimport o \"os\"\nvar X = o.Environ()\n",
+		"internal/cli/ok.go": "package cli\nimport \"os\"\nvar X = os.Getenv(\"HOME\")\n",
+	})
+	bad := envViolations(t, root)
+	for _, want := range []string{"internal/a/a.go", "internal/b/b.go"} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted env read in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	if containsFile(bad, "internal/cli/ok.go") {
+		t.Errorf("internal/cli/ok.go is allowed but was flagged")
+	}
+}
+
+func TestNoHardcodedUserHomePaths(t *testing.T) {
+	if bad := homePathViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("hardcoded user home path found:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestNoHardcodedUserHomePathsCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/a/a.go": "package a\nconst p = \"/Users/alice/sdk\"\n",
+		"internal/b/b.md": "use /home/bob/bin\n",
+		"internal/c/c.go": "package c\nconst p = \"~/Library/Android/sdk\"\n",
+	})
+	bad := homePathViolations(t, root)
+	for _, want := range []string{"internal/a/a.go", "internal/b/b.md"} {
+		found := false
+		for _, line := range bad {
+			if strings.HasPrefix(line, want+":") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("planted home path in %s not caught; got: %v", want, bad)
+		}
+	}
+	for _, line := range bad {
+		if strings.HasPrefix(line, "internal/c/c.go:") {
+			t.Errorf("clean tilde path was flagged: %s", line)
+		}
+	}
+}
+
+func transitiveExecViolations(t *testing.T, root string, startPkgs []string) []string {
+	t.Helper()
+	allFiles := sources(t, root)
+	pkgFiles := map[string][]file{}
+	pkgDeps := map[string]map[string]bool{}
+	for _, f := range allFiles {
+		pkgFiles[f.rel] = append(pkgFiles[f.rel], f)
+		if pkgDeps[f.rel] == nil {
+			pkgDeps[f.rel] = map[string]bool{}
+		}
+		for _, im := range f.ast.Imports {
+			p, _ := strconv.Unquote(im.Path.Value)
+			pkgDeps[f.rel][p] = true
+		}
+	}
+
+	var bad []string
+	visited := map[string]bool{}
+	queue := make([]string, 0, len(startPkgs))
+	for _, pkg := range startPkgs {
+		if len(pkgFiles[pkg]) == 0 {
+			bad = append(bad, pkg+": required package has no non-test Go source files")
+			continue
+		}
+		visited[pkg] = true
+		queue = append(queue, pkg)
+	}
+
+	modPrefix := module + "/"
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if execOwners[cur] {
+			bad = append(bad, cur+": reachable exec-owner package from adapter/bridge")
+		}
+		for _, f := range pkgFiles[cur] {
+			bad = append(bad, dotImports(f, map[string]bool{
+				"os":                    true,
+				"os/exec":               true,
+				"syscall":               true,
+				"golang.org/x/sys/unix": true,
+			})...)
+			for _, im := range f.ast.Imports {
+				p, _ := strconv.Unquote(im.Path.Value)
+				if p == "os/exec" {
+					bad = append(bad, f.fset.Position(im.Pos()).String()+" reachable package "+cur+" imports os/exec")
+				}
+				if strings.HasPrefix(p, modPrefix) {
+					depRel := strings.TrimPrefix(p, modPrefix)
+					if !visited[depRel] {
+						visited[depRel] = true
+						queue = append(queue, depRel)
+					}
+				}
+			}
+			ast.Inspect(f.ast, func(n ast.Node) bool {
+				path, name, ok := qualified(f, n)
+				if !ok {
+					return true
+				}
+				switch {
+				case path == "os" && name == "StartProcess",
+					(path == "syscall" || path == "golang.org/x/sys/unix") && (name == "Exec" || name == "ForkExec" || name == "StartProcess"):
+					bad = append(bad, f.fset.Position(n.Pos()).String()+" reachable package "+cur+" calls "+path+"."+name)
+				}
+				return true
+			})
+		}
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func bridgeTCPListenViolations(t *testing.T, root string, startPkgs []string) []string {
+	t.Helper()
+	allFiles := sources(t, root)
+	pkgFiles := map[string][]file{}
+	for _, f := range allFiles {
+		pkgFiles[f.rel] = append(pkgFiles[f.rel], f)
+	}
+	var bad []string
+	visited := map[string]bool{}
+	queue := make([]string, 0, len(startPkgs))
+	for _, p := range startPkgs {
+		if len(pkgFiles[p]) == 0 {
+			bad = append(bad, p+": required package has no non-test Go source files")
+			continue
+		}
+		visited[p] = true
+		queue = append(queue, p)
+	}
+	modPrefix := module + "/"
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, f := range pkgFiles[cur] {
+			for _, im := range f.ast.Imports {
+				p, _ := strconv.Unquote(im.Path.Value)
+				if strings.HasPrefix(p, modPrefix) {
+					depRel := strings.TrimPrefix(p, modPrefix)
+					if !visited[depRel] {
+						visited[depRel] = true
+						queue = append(queue, depRel)
+					}
+				}
+			}
+			bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
+			ast.Inspect(f.ast, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				// Check qualified calls like net.Listen, net.ListenTCP, http.ListenAndServe.
+				if path, name, isQual := qualified(f, call.Fun); isQual {
+					switch {
+					case path == "net" && (name == "ListenTCP" || name == "ListenUDP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP"):
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" "+path+"."+name+" forbidden in "+f.rel)
+					case path == "net" && name == "Listen":
+						if !isUnixLiteralArg(call.Args, 0) {
+							bad = append(bad, f.fset.Position(call.Pos()).String()+" net.Listen with non-\"unix\" network forbidden in "+f.rel)
+						}
+					case path == "net/http" && (name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" "+path+"."+name+" forbidden in "+f.rel)
+					}
+					return true
+				}
+				// Check method calls such as (&net.ListenConfig{}).Listen(ctx, network, addr) or ListenPacket.
+				if sel, isSel := call.Fun.(*ast.SelectorExpr); isSel {
+					switch sel.Sel.Name {
+					case "Listen":
+						if len(call.Args) == 3 && !isUnixLiteralArg(call.Args, 1) {
+							bad = append(bad, f.fset.Position(call.Pos()).String()+" ListenConfig.Listen with non-\"unix\" network forbidden in "+f.rel)
+						}
+					case "ListenPacket", "ListenAndServe", "ListenAndServeTLS":
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" ."+sel.Sel.Name+" forbidden in "+f.rel)
+					}
+				}
+				return true
+			})
+		}
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func isUnixLiteralArg(args []ast.Expr, idx int) bool {
+	if idx >= len(args) {
+		return false
+	}
+	lit, ok := args[idx].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	val, err := strconv.Unquote(lit.Value)
+	return err == nil && val == "unix"
+}
+
+func TestNoExecReachableFromAdapterOrBridge(t *testing.T) {
+	root := moduleRoot(t)
+	if bad := transitiveExecViolations(t, root, noExecRoots); len(bad) > 0 {
+		t.Fatalf("os/exec or process execution reachable from adapter/bridge:\n%s", strings.Join(bad, "\n"))
+	}
+	// Also verify the full compiler dependency closure (including stdlib and
+	// third-party packages) via `go list -f '{{join .Deps "\n"}}'` (S5).
+	for _, rel := range noExecRoots {
+		pkg := module + "/" + rel
+		cmd := exec.Command("go", "list", "-f", `{{join .Deps "\n"}}`, pkg)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list deps for %s failed: %v\n%s", pkg, err, string(out))
+		}
+		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if strings.TrimSpace(dep) == "os/exec" {
+				t.Fatalf("compiler dependency closure of %s reaches os/exec", pkg)
+			}
+		}
+	}
+}
+
+func TestNoExecReachableFromAdapterOrBridgeCatchesPlantedViolations(t *testing.T) {
+	// Direct import in bridge, transitive import via helper, transitive import
+	// of exec-owner internal/adb, and syscall.ForkExec via helper.
+	root := plantModule(t, map[string]string{
+		"internal/adbproto/ok.go":       "package adbproto\nconst V = 1\n",
+		"internal/adbbridge/bridge.go":  "package adbbridge\nimport (\n\t_ \"" + module + "/internal/helper\"\n\t_ \"" + module + "/internal/adb\"\n)\n",
+		"internal/helper/helper.go":     "package helper\nimport (\n\t\"os/exec\"\n\t\"syscall\"\n)\nvar C = exec.Command(\"adb\")\nfunc F() { _, _ = syscall.ForkExec(\"/bin/sh\", nil, nil) }\n",
+		"internal/adb/adb.go":           "package adb\nimport \"os/exec\"\nvar C = exec.Command(\"adb\")\n",
+		"internal/adbadapter/direct.go": "package adbadapter\nimport \"os/exec\"\nvar C = exec.Command(\"adb\")\n",
+	})
+	bad := transitiveExecViolations(t, root, []string{"internal/adbproto", "internal/adbbridge", "internal/adbadapter"})
+	for _, wantSub := range []string{
+		"internal/helper/helper.go:",
+		"internal/adbadapter/direct.go:",
+		"internal/adb: reachable exec-owner",
+		"syscall.ForkExec",
+	} {
+		found := false
+		for _, line := range bad {
+			if strings.Contains(filepath.ToSlash(line), wantSub) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("planted violation %q not caught; got:\n%s", wantSub, strings.Join(bad, "\n"))
+		}
+	}
+
+	// Clean transitive module passes.
+	cleanRoot := plantModule(t, map[string]string{
+		"internal/adbproto/ok.go":      "package adbproto\nconst V = 1\n",
+		"internal/adbbridge/bridge.go": "package adbbridge\nimport _ \"" + module + "/internal/adbproto\"\n",
+	})
+	if got := transitiveExecViolations(t, cleanRoot, []string{"internal/adbproto", "internal/adbbridge"}); len(got) > 0 {
+		t.Errorf("clean module flagged unexpectedly:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+func TestBridgeNeverBindsTCP(t *testing.T) {
+	if bad := bridgeTCPListenViolations(t, moduleRoot(t), noTCPListenPkgs); len(bad) > 0 {
+		t.Fatalf("TCP/UDP/HTTP listener forbidden in host bridge:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestBridgeNeverBindsTCPCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/adbbridge/bad1.go":      "package adbbridge\nimport \"net\"\nfunc A() { _, _ = net.Listen(\"tcp\", \"127.0.0.1:0\") }\n",
+		"internal/adbbridge/bad2.go":      "package adbbridge\nimport \"net\"\nfunc B(k string) { _, _ = net.Listen(k, \"/tmp/x\") }\n",
+		"internal/adbbridge/bad3.go":      "package adbbridge\nimport \"net\"\nfunc C() { _, _ = net.ListenTCP(\"tcp\", nil) }\n",
+		"internal/adbbridge/bad4.go":      "package adbbridge\nimport \"net/http\"\nfunc D() { _ = http.ListenAndServe(\":0\", nil) }\n",
+		"internal/adbbridge/bad5.go":      "package adbbridge\nimport (\n\t\"context\"\n\t\"net\"\n)\nfunc E() { var lc net.ListenConfig; _, _ = lc.Listen(context.Background(), \"tcp\", \":0\") }\n",
+		"internal/adbbridge/indirect.go":  "package adbbridge\nimport _ \"" + module + "/internal/tcphelper\"\n",
+		"internal/tcphelper/tcphelper.go": "package tcphelper\nimport \"net\"\nfunc T() { _, _ = net.Listen(\"tcp\", \"127.0.0.1:0\") }\n",
+		"internal/adbbridge/ok.go":        "package adbbridge\nimport \"net\"\nfunc OK() { _, _ = net.Listen(\"unix\", \"/tmp/a.sock\") }\n",
+	})
+	bad := bridgeTCPListenViolations(t, root, []string{"internal/adbbridge"})
+	for _, want := range []string{
+		"internal/adbbridge/bad1.go",
+		"internal/adbbridge/bad2.go",
+		"internal/adbbridge/bad3.go",
+		"internal/adbbridge/bad4.go",
+		"internal/adbbridge/bad5.go",
+		"internal/tcphelper/tcphelper.go",
+	} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted TCP listener in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	if containsFile(bad, "internal/adbbridge/ok.go") {
+		t.Errorf("clean AF_UNIX net.Listen(\"unix\", ...) was flagged")
+	}
+}
+
+func tsnetDirectViolations(t *testing.T, root string) []string {
+	t.Helper()
+	var bad []string
+	for _, f := range sources(t, root) {
+		if f.rel != "internal/tsnetdirect" {
+			continue
+		}
+		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			if kv, ok := n.(*ast.KeyValueExpr); ok {
+				if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "RunWebClient" {
+					if val, ok := kv.Value.(*ast.Ident); ok && val.Name == "true" {
+						bad = append(bad, f.fset.Position(kv.Pos()).String()+" RunWebClient: true forbidden in internal/tsnetdirect")
+					}
+				}
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if path, name, isQual := qualified(f, call.Fun); isQual {
+				switch {
+				case path == "net" && (name == "Listen" || name == "ListenTCP" || name == "ListenUDP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP"):
+					bad = append(bad, f.fset.Position(call.Pos()).String()+" "+path+"."+name+" forbidden in internal/tsnetdirect")
+				case path == "net/http" && (name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
+					bad = append(bad, f.fset.Position(call.Pos()).String()+" "+path+"."+name+" forbidden in internal/tsnetdirect")
+				}
+				return true
+			}
+			if sel, isSel := call.Fun.(*ast.SelectorExpr); isSel {
+				switch sel.Sel.Name {
+				case "Loopback", "ListenFunnel", "ListenTLS", "ListenAndServe", "ListenAndServeTLS":
+					bad = append(bad, f.fset.Position(call.Pos()).String()+" ."+sel.Sel.Name+" forbidden in internal/tsnetdirect")
+				}
+			}
+			return true
+		})
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func TestTsnetDirectHardening(t *testing.T) {
+	if bad := tsnetDirectViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("host listener or forbidden tsnet surface in internal/tsnetdirect:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestTsnetDirectHardeningCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/tsnetdirect/bad1.go": "package tsnetdirect\nimport \"net\"\nfunc A() { _, _ = net.Listen(\"tcp\", \":0\") }\n",
+		"internal/tsnetdirect/bad2.go": "package tsnetdirect\ntype S struct{}\nfunc (S) Loopback() {}\nfunc B(s S) { s.Loopback() }\n",
+		"internal/tsnetdirect/bad3.go": "package tsnetdirect\ntype S struct{ RunWebClient bool }\nvar X = S{RunWebClient: true}\n",
+		"internal/tsnetdirect/bad4.go": "package tsnetdirect\ntype S struct{}\nfunc (S) ListenFunnel(string, string) {}\nfunc C(s S) { s.ListenFunnel(\"tcp\", \":443\") }\n",
+		"internal/tsnetdirect/ok.go":   "package tsnetdirect\ntype S struct{ RunWebClient bool }\nfunc (S) Listen(string, string) {}\nfunc OK(s S) { _ = S{RunWebClient: false}; s.Listen(\"tcp\", \":7631\") }\n",
+	})
+	bad := tsnetDirectViolations(t, root)
+	for _, want := range []string{
+		"internal/tsnetdirect/bad1.go",
+		"internal/tsnetdirect/bad2.go",
+		"internal/tsnetdirect/bad3.go",
+		"internal/tsnetdirect/bad4.go",
+	} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted violation in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	if containsFile(bad, "internal/tsnetdirect/ok.go") {
+		t.Errorf("clean tsnet.Server.Listen was flagged")
+	}
+}
+
+func plantModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	files["go.mod"] = "module " + module + "\n"
+	for rel, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func containsFile(lines []string, rel string) bool {
+	for _, l := range lines {
+		if strings.Contains(filepath.ToSlash(l), "/"+rel+":") {
+			return true
+		}
+	}
+	return false
+}

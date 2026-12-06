@@ -1,0 +1,316 @@
+// Package tunnel implements the end-to-end encrypted, fenced, multiplexed
+// data-plane tunnel between a remote caller and a device host across a
+// routing-only WebSocket broker (spec §2, §4, §7).
+//
+// Security invariants enforced here and verified by internal/archtest:
+//   - os/exec and process-start APIs are transitively unreachable.
+//   - Dial-only: zero TCP, UDP, or HTTP listeners exist in this package.
+//   - WebSocket compression (permessage-deflate) is always disabled (spec §7, H12).
+//   - Every data frame carries (lease_id, fence) authenticated as AEAD AAD,
+//     uses (stream_id, monotonic_counter) as the 12-byte GCM nonce, rejects
+//     replays, and checks live host fence validity before delivering any byte.
+package tunnel
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"sort"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adbproto"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/sanitize"
+)
+
+// UnverifiedDisklessLabel is the mandatory caller label for any lease granted
+// through diskless device-code approval without an enrolled principal (spec §2.1, R6).
+const UnverifiedDisklessLabel = "[UNVERIFIED DISKLESS CALLER]"
+
+// TicketVersion is the current signed lease ticket format version.
+const TicketVersion = 1
+
+// Capabilities encodes the host-authorized effective ADB rights carried in a
+// signed lease ticket. Both the caller adapter and the host bridge enforce this
+// policy, with the host bridge remaining authoritative.
+type Capabilities struct {
+	Profile             adbproto.Profile `json:"profile"`
+	AllowForward        bool             `json:"allow_forward"`
+	AllowReverse        bool             `json:"allow_reverse"`
+	AllowChromeDevTools bool             `json:"allow_chrome_devtools,omitempty"`
+	DenyDevTools        bool             `json:"deny_devtools,omitempty"`
+	EnrolledPackages    []string         `json:"enrolled_packages,omitempty"`
+	NonRenewable        bool             `json:"non_renewable,omitempty"`
+}
+
+// ToPolicy converts authorized ticket capabilities into an adbproto.Policy.
+func (c Capabilities) ToPolicy() adbproto.Policy {
+	prof := c.Profile
+	if prof == "" {
+		prof = adbproto.ProfileFull
+	}
+	return adbproto.Policy{
+		Profile:             prof,
+		AllowForward:        c.AllowForward,
+		AllowReverse:        c.AllowReverse,
+		AllowChromeDevTools: c.AllowChromeDevTools,
+		DenyDevTools:        c.DenyDevTools,
+	}
+}
+
+// Ticket is a host-minted, host-signed lease authorization carrying the host's
+// per-lease ephemeral X25519 public key, the authorized caller public key, the
+// monotonic fence, effective capabilities, and deadline (spec §2, §3).
+//
+// The broker can relay Ticket verbatim but cannot mint or alter one without
+// possessing the host's Ed25519 private key.
+type Ticket struct {
+	Version       int               `json:"v"`
+	LeaseID       string            `json:"lease_id"`
+	HostID        string            `json:"host_id"`
+	Slot          string            `json:"slot"`
+	Serial        string            `json:"serial"`
+	Fence         uint64            `json:"fence"`
+	Principal     string            `json:"principal,omitempty"`
+	Diskless      bool              `json:"diskless,omitempty"`
+	CallerLabel   string            `json:"caller_label"`
+	Executor      string            `json:"executor"`
+	TrustMode     string            `json:"trust_mode"`
+	Capabilities  Capabilities      `json:"capabilities"`
+	HostPubKey    []byte            `json:"host_pub"`
+	HostEphPubKey []byte            `json:"host_eph_pub"`
+	CallerPubKey  []byte            `json:"caller_pub"`
+	GrantDigest   []byte            `json:"grant_digest"`
+	IssuedAtUnix  int64             `json:"issued_at"`
+	ExpiresAtUnix int64             `json:"expires_at"`
+	TransportID   uint64            `json:"transport_id"`
+	DirectAddr    string            `json:"direct_addr,omitempty"`
+	DirectNodeKey string            `json:"direct_node_key,omitempty"`
+	DeviceProps   map[string]string `json:"device_props,omitempty"`
+	HostSignature []byte            `json:"host_sig"`
+}
+
+// GenerateEd25519Keypair creates a fresh Ed25519 identity keypair.
+func GenerateEd25519Keypair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, envelope.New(envelope.CodeInternal, "generate ed25519 keypair: %v", err)
+	}
+	return pub, priv, nil
+}
+
+// KeyFingerprint returns a stable 16-hex-character SHA-256 prefix for logging
+// and audit entries without exposing raw private key material.
+func KeyFingerprint(pub []byte) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:8])
+}
+
+// SignTicket sets Version, HostPubKey, and HostSignature using hostPriv.
+func SignTicket(t *Ticket, hostPriv ed25519.PrivateKey) error {
+	if t == nil {
+		return envelope.New(envelope.CodeInvalidInput, "nil lease ticket")
+	}
+	if len(hostPriv) != ed25519.PrivateKeySize {
+		return envelope.New(envelope.CodeInternal, "invalid host ed25519 private key size %d", len(hostPriv))
+	}
+	t.Version = TicketVersion
+	t.HostPubKey = append([]byte(nil), hostPriv.Public().(ed25519.PublicKey)...)
+	if err := validateTicketFields(t); err != nil {
+		return err
+	}
+	payload := canonicalTicketPayload(t)
+	t.HostSignature = ed25519.Sign(hostPriv, payload)
+	return nil
+}
+
+// VerifyTicket validates every structural invariant, host Ed25519 signature,
+// independently trusted pinned host public key (required; empty pin fails
+// closed, S1-03), and host-issued expiry against now.
+func VerifyTicket(t *Ticket, expectedHostPub ed25519.PublicKey, now time.Time) error {
+	if len(expectedHostPub) != ed25519.PublicKeySize {
+		return envelope.New(envelope.CodeTicketInvalid, "ticket verification requires a pinned 32-byte host ed25519 public key")
+	}
+	if err := VerifyTicketSelfSigned(t, now); err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(t.HostPubKey, expectedHostPub) != 1 {
+		return envelope.New(envelope.CodeTicketInvalid, "lease ticket host public key does not match pinned host identity")
+	}
+	return nil
+}
+
+// VerifyTicketSelfSigned checks structural validity, expiry, and that
+// HostSignature matches the self-declared HostPubKey without verifying trust in
+// HostPubKey. Never use this for caller transport admission; callers must call
+// VerifyTicket with an independently trusted host public key.
+func VerifyTicketSelfSigned(t *Ticket, now time.Time) error {
+	if t == nil {
+		return envelope.New(envelope.CodeTicketInvalid, "nil lease ticket")
+	}
+	if t.Version != TicketVersion {
+		return envelope.New(envelope.CodeTicketInvalid, "unsupported lease ticket version %d", t.Version)
+	}
+	if err := validateTicketFields(t); err != nil {
+		return err
+	}
+	if len(t.HostSignature) != ed25519.SignatureSize {
+		return envelope.New(envelope.CodeTicketInvalid, "lease ticket missing valid host signature")
+	}
+	payload := canonicalTicketPayload(t)
+	if !ed25519.Verify(ed25519.PublicKey(t.HostPubKey), payload, t.HostSignature) {
+		return envelope.New(envelope.CodeTicketInvalid, "lease ticket host signature verification failed")
+	}
+	if !now.IsZero() && now.Unix() >= t.ExpiresAtUnix {
+		return envelope.New(envelope.CodeLeaseExpired, "lease ticket %s expired", t.LeaseID)
+	}
+	return nil
+}
+
+func validateTicketFields(t *Ticket) error {
+	if t.LeaseID == "" || sanitize.Check(sanitize.ID, t.LeaseID) != "" {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid lease_id %q in ticket", t.LeaseID)
+	}
+	if t.HostID == "" || sanitize.Check(sanitize.ID, t.HostID) != "" {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid host_id %q in ticket", t.HostID)
+	}
+	if t.Serial == "" || sanitize.Check(sanitize.ID, t.Serial) != "" {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid serial %q in ticket", t.Serial)
+	}
+	if t.Slot == "" {
+		return envelope.New(envelope.CodeTicketInvalid, "empty slot in ticket")
+	}
+	if t.Fence == 0 {
+		return envelope.New(envelope.CodeTicketInvalid, "ticket fence must be positive")
+	}
+	if t.Diskless {
+		if t.Principal != "" {
+			return envelope.New(envelope.CodeTicketInvalid, "diskless ticket must not carry a named principal")
+		}
+		if t.CallerLabel != UnverifiedDisklessLabel {
+			return envelope.New(envelope.CodeTicketInvalid, "diskless ticket must carry %s label", UnverifiedDisklessLabel)
+		}
+	} else {
+		if t.Principal == "" || sanitize.Check(sanitize.ID, t.Principal) != "" {
+			return envelope.New(envelope.CodeTicketInvalid, "enrolled ticket requires a valid principal")
+		}
+		if t.CallerLabel == "" {
+			t.CallerLabel = t.Principal
+		}
+	}
+	if t.Executor == "" || sanitize.Check(sanitize.ID, t.Executor) != "" {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid executor %q in ticket", t.Executor)
+	}
+	if t.TrustMode == "" {
+		return envelope.New(envelope.CodeTicketInvalid, "empty trust_mode in ticket")
+	}
+	if t.Capabilities.Profile != adbproto.ProfileFull && t.Capabilities.Profile != adbproto.ProfileH5 {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile %q in ticket", t.Capabilities.Profile)
+	}
+	if len(t.HostPubKey) != ed25519.PublicKeySize {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid host_pub length %d", len(t.HostPubKey))
+	}
+	if len(t.HostEphPubKey) != 32 {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid host_eph_pub length %d", len(t.HostEphPubKey))
+	}
+	if len(t.CallerPubKey) != 32 {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid caller_pub length %d", len(t.CallerPubKey))
+	}
+	if len(t.GrantDigest) != sha256.Size {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid grant_digest length %d", len(t.GrantDigest))
+	}
+	if t.ExpiresAtUnix <= t.IssuedAtUnix || t.ExpiresAtUnix <= 0 {
+		return envelope.New(envelope.CodeTicketInvalid, "invalid ticket lifetime (issued=%d expires=%d)", t.IssuedAtUnix, t.ExpiresAtUnix)
+	}
+	return nil
+}
+
+// canonicalTicketPayload builds a deterministic, unambiguous length-prefixed
+// binary encoding of every field of t except HostSignature.
+func canonicalTicketPayload(t *Ticket) []byte {
+	var b []byte
+	b = append(b, "device-slot-ticket-v1\x00"...)
+	b = appendUint32(b, uint32(t.Version))
+	b = appendLenStr(b, t.LeaseID)
+	b = appendLenStr(b, t.HostID)
+	b = appendLenStr(b, t.Slot)
+	b = appendLenStr(b, t.Serial)
+	b = appendUint64(b, t.Fence)
+	b = appendLenStr(b, t.Principal)
+	b = appendBool(b, t.Diskless)
+	b = appendLenStr(b, t.CallerLabel)
+	b = appendLenStr(b, t.Executor)
+	b = appendLenStr(b, t.TrustMode)
+	b = appendLenStr(b, string(t.Capabilities.Profile))
+	b = appendBool(b, t.Capabilities.AllowForward)
+	b = appendBool(b, t.Capabilities.AllowReverse)
+	b = appendBool(b, t.Capabilities.AllowChromeDevTools)
+	b = appendBool(b, t.Capabilities.DenyDevTools)
+	b = appendBool(b, t.Capabilities.NonRenewable)
+
+	pkgs := append([]string(nil), t.Capabilities.EnrolledPackages...)
+	sort.Strings(pkgs)
+	b = appendUint32(b, uint32(len(pkgs)))
+	for _, p := range pkgs {
+		b = appendLenStr(b, p)
+	}
+
+	b = appendLenBytes(b, t.HostPubKey)
+	b = appendLenBytes(b, t.HostEphPubKey)
+	b = appendLenBytes(b, t.CallerPubKey)
+	b = appendLenBytes(b, t.GrantDigest)
+	b = appendUint64(b, uint64(t.IssuedAtUnix))
+	b = appendUint64(b, uint64(t.ExpiresAtUnix))
+	b = appendUint64(b, t.TransportID)
+
+	keys := make([]string, 0, len(t.DeviceProps))
+	for k := range t.DeviceProps {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b = appendUint32(b, uint32(len(keys)))
+	for _, k := range keys {
+		b = appendLenStr(b, k)
+		b = appendLenStr(b, t.DeviceProps[k])
+	}
+	// Preserve exact Goal 04 v1 canonical bytes for relay-only tickets; bind
+	// direct endpoint metadata via a domain-separated suffix only when present.
+	if t.DirectAddr != "" || t.DirectNodeKey != "" {
+		b = append(b, "direct-v1\x00"...)
+		b = appendLenStr(b, t.DirectAddr)
+		b = appendLenStr(b, t.DirectNodeKey)
+	}
+	return b
+}
+
+func appendBool(b []byte, v bool) []byte {
+	if v {
+		return append(b, 1)
+	}
+	return append(b, 0)
+}
+
+func appendUint32(b []byte, v uint32) []byte {
+	var tmp [4]byte
+	binary.BigEndian.PutUint32(tmp[:], v)
+	return append(b, tmp[:]...)
+}
+
+func appendUint64(b []byte, v uint64) []byte {
+	var tmp [8]byte
+	binary.BigEndian.PutUint64(tmp[:], v)
+	return append(b, tmp[:]...)
+}
+
+func appendLenBytes(b, v []byte) []byte {
+	b = appendUint32(b, uint32(len(v)))
+	return append(b, v...)
+}
+
+func appendLenStr(b []byte, s string) []byte {
+	b = appendUint32(b, uint32(len(s)))
+	return append(b, s...)
+}

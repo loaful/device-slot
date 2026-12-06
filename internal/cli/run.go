@@ -1,0 +1,301 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adb"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/proc"
+	"github.com/loaful/device-slot/internal/registry"
+)
+
+// Process is everything an invocation reads from the operating system.
+// Main fills it from the real process; tests construct their own hermetically.
+type Process struct {
+	Argv0   string
+	Args    []string
+	Getenv  func(string) string
+	Environ func() []string
+	Home    string
+	Cwd     string
+	Now     func() time.Time
+	Streams envelope.Streams
+	// ADB, IOS, and Proc override the real OS implementations in tests when non-nil.
+	ADB  adb.Client
+	IOS  ios.Client
+	Proc proc.Inspector
+}
+
+type cliServices struct {
+	adb  adb.Client
+	ios  ios.Client
+	proc proc.Inspector
+}
+
+// Main runs the real process and returns its exit status.
+func Main() int {
+	home, _ := os.UserHomeDir()
+	cwd, _ := os.Getwd()
+	argv0 := registry.DefaultProgram
+	if len(os.Args) > 0 {
+		argv0 = os.Args[0]
+	}
+	var args []string
+	if len(os.Args) > 1 {
+		args = os.Args[1:]
+	}
+	p := Process{
+		Argv0:   argv0,
+		Args:    args,
+		Getenv:  os.Getenv,
+		Environ: os.Environ,
+		Home:    home,
+		Cwd:     cwd,
+		Now:     time.Now,
+		Streams: envelope.Process(),
+	}
+	return Execute(BuildFor(ProgramFromArgv0(p.Argv0)), p)
+}
+
+// ProgramFromArgv0 returns "adb-slot" when invoked as adb-slot, otherwise "device-slot".
+func ProgramFromArgv0(argv0 string) string {
+	if filepath.Base(argv0) == registry.LegacyProgram {
+		return registry.LegacyProgram
+	}
+	return registry.DefaultProgram
+}
+
+// StateDir resolves the state root without touching the filesystem.
+func StateDir(legacy bool, getenv func(string) string, home string) (string, error) {
+	keys := []string{"DEVICE_SLOT_STATE_DIR", "ADB_SLOT_STATE_DIR"}
+	defaultDir := ".device-slot"
+	if legacy {
+		keys = []string{"ADB_SLOT_STATE_DIR", "DEVICE_SLOT_STATE_DIR"}
+		defaultDir = ".adb-slot"
+	}
+	if getenv != nil {
+		for _, k := range keys {
+			if raw := strings.TrimSpace(getenv(k)); raw != "" {
+				return expandHome(raw, home), nil
+			}
+		}
+	}
+	if home == "" {
+		return "", envelope.New(envelope.CodeUsageError, "HOME is unset and no state directory override (%s) was provided", keys[0])
+	}
+	return filepath.Join(home, defaultDir), nil
+}
+
+func expandHome(p, home string) string {
+	if p == "~" && home != "" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") && home != "" {
+		return filepath.Join(home, p[2:])
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
+}
+
+// HelpText is the data of a --help request.
+type HelpText struct {
+	Text string `json:"text"`
+}
+
+func textHelp(d any) string { return d.(HelpText).Text }
+
+// Execute runs one invocation against reg and returns the exit status.
+func Execute(reg *registry.Registry, p Process) (code int) {
+	if p.Now == nil {
+		p.Now = time.Now
+	}
+	if p.Getenv == nil {
+		p.Getenv = func(string) string { return "" }
+	}
+	if p.Environ == nil {
+		p.Environ = func() []string { return nil }
+	}
+	program := reg.Program
+	if program == "" {
+		program = ProgramFromArgv0(p.Argv0)
+	}
+	legacy := program == registry.LegacyProgram
+
+	format := envelope.FormatJSON
+	if p.Streams.OutTTY {
+		format = envelope.FormatText
+	}
+	meta := envelope.MetaFor("", p.Now(), true)
+	meta.TraceID = traceID(p.Getenv)
+	var parsedFlags []string
+	defer func() {
+		if r := recover(); r != nil {
+			code = crashed(program, legacy, p, meta, parsedFlags, format, r)
+		}
+	}()
+	write := func(r envelope.Response, render envelope.Renderer) int {
+		r.Meta = meta
+		return envelope.Write(p.Streams, format, r, render)
+	}
+	ensureNextAction := func(e *envelope.Error, verb *registry.Verb, group string) *envelope.Error {
+		if e != nil && e.NextAction == "" {
+			switch {
+			case verb != nil:
+				e.WithNextAction(program + " " + strings.Join(verb.Path, " ") + " --help")
+			case group != "":
+				e.WithNextAction(program + " " + group + " --help")
+			default:
+				e.WithNextAction(program + " --help")
+			}
+		}
+		return e
+	}
+	fail := func(err error, verb *registry.Verb, group string) int {
+		return write(envelope.Response{Err: ensureNextAction(envelope.As(err), verb, group)}, nil)
+	}
+
+	inv, err := reg.Parse(p.Args)
+	g := inv.Globals
+	switch {
+	case g.JSON:
+		format = envelope.FormatJSON
+	case g.Pretty:
+		format = envelope.FormatText
+	}
+	if inv.Verb != nil && !g.JSON {
+		if inv.Verb.Output == registry.OutputText || (inv.Verb.ForceText != nil && inv.Verb.ForceText(inv.RawArgs, program)) {
+			format = envelope.FormatText
+		}
+	}
+	if err != nil {
+		if inv.Verb != nil {
+			meta.Command = inv.Verb.ID()
+		}
+		return fail(err, inv.Verb, inv.Group)
+	}
+	if g.Version {
+		if !legacy && (inv.Verb != nil || inv.Group != "") {
+			return fail(reg.Usage(nil, "--version cannot be combined with a command; run `%s version`", program), nil, "")
+		}
+		inv.Verb = reg.Find("version")
+	}
+	if g.Help {
+		text := reg.HelpRoot()
+		switch {
+		case inv.Verb != nil:
+			meta.Command = inv.Verb.ID()
+			text = inv.Verb.HelpVerb(program)
+		case inv.Group != "":
+			meta.Command = inv.Group
+			text = reg.HelpGroup(inv.Group)
+		}
+		return write(envelope.Response{Data: HelpText{Text: text}}, textHelp)
+	}
+	verb := inv.Verb
+	if verb == nil {
+		if legacy {
+			if format == envelope.FormatJSON {
+				meta.Command = "help"
+				return write(envelope.Response{Data: reg.SchemaAll(version)}, nil)
+			}
+			return write(envelope.Response{Data: HelpText{Text: reg.HelpRoot()}}, textHelp)
+		}
+		return fail(reg.Usage(nil, "missing command; run `%s --help` for the list, or `%s schema` for JSON", program, program), nil, "")
+	}
+	meta.Command = verb.ID()
+	parsedFlags = inv.Input.GivenFlagNames()
+	if err := verb.Gate(program, inv.Input); err != nil {
+		return fail(err, verb, inv.Group)
+	}
+	env := &registry.Env{
+		Program:  program,
+		Legacy:   legacy,
+		Getenv:   p.Getenv,
+		Environ:  p.Environ,
+		Home:     p.Home,
+		Cwd:      p.Cwd,
+		Now:      p.Now,
+		TTY:      p.Streams.OutTTY,
+		Format:   format,
+		TraceID:  meta.TraceID,
+		NoInput:  g.NoInput,
+		Streams:  p.Streams,
+		Registry: reg,
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc},
+	}
+	res, err := verb.Run(env, inv.Input)
+	if res.RawExit != nil && err == nil {
+		return *res.RawExit
+	}
+	if err == nil && !g.JSON && verb.ForceTextSuccess != nil && verb.ForceTextSuccess(inv.Input, program) {
+		format = envelope.FormatText
+	}
+	meta.Complete = !res.Incomplete
+	meta.Transport = res.Transport
+	r := envelope.Response{Data: res.Data, Warnings: res.Warnings}
+	if err != nil {
+		r.Err = ensureNextAction(envelope.As(err), verb, inv.Group)
+	}
+	return write(r, verb.Text)
+}
+
+// traceID reads DEVICE_SLOT_TRACE_ID, then ADB_SLOT_TRACE_ID, then AGENT_TRACE_ID.
+func traceID(getenv func(string) string) string {
+	for _, k := range []string{"DEVICE_SLOT_TRACE_ID", "ADB_SLOT_TRACE_ID", "AGENT_TRACE_ID"} {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// crashed turns a panic into an internal error (exit 1; Go's native panic exit
+// 2 would read as a usage error) and writes a redacted crash dump in the state
+// directory when one is available. It never echoes the panic value or raw argv
+// values to stdout, stderr, or the crash dump (spec §8.3 / R7).
+func crashed(program string, legacy bool, p Process, meta envelope.Meta, parsedFlags []string, format envelope.Format, r any) int {
+	e := envelope.New(envelope.CodeInternal, "device-slot encountered an unexpected internal panic").
+		WithNextAction(program + " --help")
+	if parsedFlags == nil {
+		parsedFlags = []string{}
+	}
+	if dir, err := StateDir(legacy, p.Getenv, p.Home); err == nil {
+		path := filepath.Join(dir, "crash", "last-crash.json")
+		if err := writeCrash(path, map[string]any{
+			"ts":         p.Now().UTC().Format(time.RFC3339),
+			"command":    meta.Command,
+			"flags":      parsedFlags,
+			"panic_type": fmt.Sprintf("%T", r),
+			"stack":      string(debug.Stack()),
+			"trace_id":   meta.TraceID,
+			"version":    version,
+		}); err == nil {
+			e.WithHint("redacted crash dump written to " + path)
+		}
+	}
+	meta.Complete = false
+	return envelope.Write(p.Streams, format, envelope.Response{Meta: meta, Err: e}, nil)
+}
+
+func writeCrash(path string, dump map[string]any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(dump); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(b.String()), 0o600)
+}
