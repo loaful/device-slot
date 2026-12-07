@@ -3,10 +3,8 @@
 package cli
 
 import (
-	"fmt"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -36,19 +34,15 @@ func BuildFor(program string) *registry.Registry {
 	if program != registry.LegacyProgram {
 		verbs = append(verbs, devtoolsVerb(program))
 		verbs = append(verbs, remoteVerbs(program)...)
+		verbs = append(verbs, urlHandlerVerb(program))
 		groups = append(remoteGroups(), groups...)
 	}
 	r := &registry.Registry{
 		Program: program,
 		Groups:  groups,
 		Verbs: append(verbs, []*registry.Verb{
-			{
-				Path:     []string{"version"},
-				Summary:  "print the build version",
-				Examples: []string{program + " version", program + " version --json"},
-				Run:      runVersion,
-				Text:     textVersion,
-			},
+			versionVerb(program),
+			upgradeVerb(program),
 			{
 				Path:    []string{"schema"},
 				Summary: "describe every command, flag, input kind, and exit code as JSON",
@@ -91,6 +85,10 @@ func BuildFor(program string) *registry.Registry {
 			},
 		}...),
 	}
+	if program == registry.LegacyProgram {
+		// adb-slot stays Android-only and offline: it has no upgrade verb.
+		r.Verbs = slices.DeleteFunc(r.Verbs, func(v *registry.Verb) bool { return v.ID() == "upgrade" })
+	}
 	if err := r.Validate(); err != nil {
 		panic("registry: " + err.Error())
 	}
@@ -98,55 +96,6 @@ func BuildFor(program string) *registry.Registry {
 }
 
 func ok(data any) (registry.Result, error) { return registry.Result{Data: data}, nil }
-
-// VersionInfo is `device-slot version`'s data.
-type VersionInfo struct {
-	Name            string   `json:"name"`
-	Version         string   `json:"version"`
-	Commit          string   `json:"commit,omitempty"`
-	Go              string   `json:"go"`
-	EnvelopeVersion int      `json:"envelope_version"`
-	Capabilities    []string `json:"capabilities"`
-}
-
-var (
-	nativeCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "local_ios_leasing", "persisted_fence", "generation_takeover", "one_shot_exec", "scoped_adb_adapter", "devtools_proxy", "relay_tunnel", "direct_tsnet_transport", "routing_broker", "device_code_approval", "executor_trust_gate"}
-	legacyCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "persisted_fence", "generation_takeover", "one_shot_exec"}
-)
-
-func runVersion(env *registry.Env, _ registry.Input) (registry.Result, error) {
-	caps := nativeCapabilities
-	if env.Legacy {
-		caps = legacyCapabilities
-	}
-	info := VersionInfo{
-		Name:            env.Program,
-		Version:         version,
-		Go:              runtime.Version(),
-		EnvelopeVersion: envelope.Version,
-		Capabilities:    append([]string(nil), caps...),
-	}
-	if bi, found := debug.ReadBuildInfo(); found {
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" {
-				info.Commit = s.Value
-			}
-		}
-	}
-	return ok(info)
-}
-
-func textVersion(d any) string {
-	v := d.(VersionInfo)
-	if v.Name == registry.LegacyProgram {
-		return v.Version
-	}
-	s := fmt.Sprintf("%s %s (%s", v.Name, v.Version, v.Go)
-	if v.Commit != "" {
-		s += ", " + v.Commit
-	}
-	return s + ")"
-}
 
 func runSchema(env *registry.Env, in registry.Input) (registry.Result, error) {
 	target := in.Arg("target")

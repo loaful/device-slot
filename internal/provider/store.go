@@ -137,6 +137,16 @@ func (e ExecutorProfile) AllowsSlot(serial string) bool {
 }
 
 // Audience returns the explicit audience string for prompts, doctor, and audit.
+// DeviceCodeMaxTTLSec is the largest exec --ttl a diskless device-code
+// request for this executor may ask for: the enrollment cap for shared_uid,
+// the global device-code bound otherwise.
+func DeviceCodeMaxTTLSec(e ExecutorProfile) int {
+	if e.Trust == isolation.TrustSharedUID {
+		return e.MaxTTLSec
+	}
+	return int(MaxSharedUIDMaxTTL / time.Second)
+}
+
 func (e ExecutorProfile) Audience(callerLabel string) string {
 	if e.Trust == isolation.TrustSharedUID {
 		return isolation.SharedUIDAudience(e.Name)

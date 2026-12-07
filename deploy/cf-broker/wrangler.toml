@@ -1,0 +1,40 @@
+# Routing-only device-slot broker on Cloudflare Workers + SQLite-backed
+# Durable Objects. Keep account ids, routes, and custom domains out of this
+# tracked file: put them in wrangler.local.toml (git-ignored) or pass them on
+# the command line (see README.md).
+name = "device-slot-broker"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+# The Go broker never negotiates permessage-deflate (spec §7, H12); pin the
+# runtime's WebSocket compression off regardless of the compatibility date.
+compatibility_flags = ["no_web_socket_compression"]
+workers_dev = true
+
+[vars]
+PATH_PREFIX = "/slot"
+REQUIRE_CALLER_AUTH = "true"
+# Data-channel guardrails against runaway streams on the Free plan
+# (0 disables one; see README.md).
+DATA_MAX_LIFETIME_SEC = "14400"
+DATA_IDLE_TIMEOUT_SEC = "3600"
+DATA_MAX_BYTES = "1073741824"
+DATA_MAX_FRAMES = "200000"
+
+[[durable_objects.bindings]]
+name = "CONTROL"
+class_name = "ControlBroker"
+
+# One object per `<lease_id>/<channel>` data splice.
+[[durable_objects.bindings]]
+name = "DATA"
+class_name = "DataChannel"
+
+# SQLite-backed Durable Objects are the storage backend available on the
+# Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ControlBroker"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["DataChannel"]

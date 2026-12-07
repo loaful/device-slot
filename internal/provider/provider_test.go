@@ -135,6 +135,12 @@ func (f *fakeADBUpstream) handleConn(c net.Conn) {
 			_ = adbproto.WriteOKAY(c)
 			_, _ = io.WriteString(c, strings.TrimPrefix(req, "shell:echo ")+"\n")
 			return
+		case req == "shell:cat":
+			// Long-lived stream: echoes every byte until the peer closes, so a
+			// test can keep one stream open across another lease's teardown.
+			_ = adbproto.WriteOKAY(c)
+			_, _ = io.Copy(c, c)
+			return
 		case req == "localabstract:chrome_devtools_remote" || strings.HasPrefix(req, "localabstract:webview_devtools_remote_"):
 			f.devtoolsHits.Add(1)
 			_ = adbproto.WriteOKAY(c)

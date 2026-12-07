@@ -42,6 +42,12 @@ const (
 	maxHostControlLineBytes = 256 * 1024
 	nonceWindowSec          = 300
 	maxTrackedNonces        = 4096
+	// leaseExpiryRecheck bounds how long the per-lease expiry scheduler sleeps
+	// between wall-clock checks. Go timers run on the monotonic clock, which
+	// stops while a Mac sleeps, so a wall deadline that passes during sleep is
+	// noticed at most this long after wake (G-a); the teardown then takes as
+	// long as its revoke, reverse read-back, and pool write need.
+	leaseExpiryRecheck = time.Second
 )
 
 // HostSlot describes one local device slot observed by the host daemon.
@@ -94,21 +100,25 @@ type DirectHostStatus struct {
 
 // DaemonConfig configures the outbound-only host authority daemon.
 type DaemonConfig struct {
-	StateDir              string
-	HostID                string
-	BrokerURL             string
-	HTTPClient            *http.Client
-	DialData              tunnel.DataChannelDialer
-	DirectHost            DirectHost
-	DialUpstream          adbbridge.UpstreamDialer
-	DevToolsInspector     adbbridge.DevToolsInspector
-	DiscoverSlots         SlotDiscoveryFunc
-	Slots                 []HostSlot
-	MuxMode               tunnel.MuxMode
-	YamuxWindowSize       uint32
-	Now                   func() time.Time
-	PIDAlive              func(int) bool
-	DaemonPID             int
+	StateDir          string
+	HostID            string
+	BrokerURL         string
+	HTTPClient        *http.Client
+	DialData          tunnel.DataChannelDialer
+	DirectHost        DirectHost
+	DialUpstream      adbbridge.UpstreamDialer
+	DevToolsInspector adbbridge.DevToolsInspector
+	DiscoverSlots     SlotDiscoveryFunc
+	Slots             []HostSlot
+	MuxMode           tunnel.MuxMode
+	YamuxWindowSize   uint32
+	Now               func() time.Time
+	PIDAlive          func(int) bool
+	DaemonPID         int
+	// DisableExpiryTimer turns off the daemon's per-lease expiry scheduler, the
+	// sole expiry timer of provider leases (the provider's HostBridges never arm
+	// their own). Expired leases are then torn down only lazily, on the next
+	// request that reaches their slot. Tests that drive a fake clock set it.
 	DisableExpiryTimer    bool
 	DrainGrace            time.Duration
 	ReverseCleanupTimeout time.Duration
@@ -118,7 +128,17 @@ type DaemonConfig struct {
 	// ControlSocketPath optionally overrides <StateDir>/host.sock (helpful in
 	// tests on macOS where AF_UNIX socket paths must stay <= 103 bytes).
 	ControlSocketPath string
+	// OnApprovalPending, when set, is told the id of each new device-code
+	// request. It runs on a daemon goroutine of its own, fed by a bounded
+	// queue with a non-blocking send after the request exists, so a slow or
+	// stuck callback never delays or fails a grant; when the queue is full
+	// the event is dropped. `pending` and `status` stay the source of truth.
+	OnApprovalPending func(requestID string)
 }
+
+// approvalPendingQueue bounds the OnApprovalPending events waiting for the
+// callback; it matches the pending-request cap.
+const approvalPendingQueue = MaxPendingApprovals
 
 // ActiveLeaseInfo is the read-only host status snapshot of one active remote lease.
 type ActiveLeaseInfo struct {
@@ -140,17 +160,19 @@ type ActiveLeaseInfo struct {
 
 // HostStatus is returned by local `provider status`.
 type HostStatus struct {
-	HostID            string              `json:"host_id"`
-	HostPub           string              `json:"host_pub"`
-	BrokerURL         string              `json:"broker_url,omitempty"`
-	ConnectedToBroker bool                `json:"connected_to_broker"`
-	Draining          bool                `json:"draining"`
-	DirectTransport   *DirectHostStatus   `json:"direct_transport,omitempty"`
-	Slots             []HostSlotStatus    `json:"slots"`
-	ActiveLeases      []ActiveLeaseInfo   `json:"active_leases"`
-	PendingApprovals  []PendingApproval   `json:"pending_approvals"`
-	Executors         []ExecutorProfile   `json:"executors"`
-	Principals        []EnrolledPrincipal `json:"principals"`
+	HostID            string `json:"host_id"`
+	HostPub           string `json:"host_pub"`
+	BrokerURL         string `json:"broker_url,omitempty"`
+	ConnectedToBroker bool   `json:"connected_to_broker"`
+	Draining          bool   `json:"draining"`
+	// ApprovalTTLSec is the effective (post-clamp) device-code approval window.
+	ApprovalTTLSec   int                 `json:"approval_ttl_sec"`
+	DirectTransport  *DirectHostStatus   `json:"direct_transport,omitempty"`
+	Slots            []HostSlotStatus    `json:"slots"`
+	ActiveLeases     []ActiveLeaseInfo   `json:"active_leases"`
+	PendingApprovals []PendingApproval   `json:"pending_approvals"`
+	Executors        []ExecutorProfile   `json:"executors"`
+	Principals       []EnrolledPrincipal `json:"principals"`
 }
 
 // HostSlotStatus combines local slot discovery with durable fence and cleanup state.
@@ -164,6 +186,9 @@ type HostSlotStatus struct {
 	Fence          uint64 `json:"fence"`
 	ActiveLeaseID  string `json:"active_lease_id,omitempty"`
 	CleanupPending bool   `json:"cleanup_pending,omitempty"`
+	// StateError explains State "unknown": the cleanup, lease, or fence state
+	// for this slot could not be read, so it is never reported free.
+	StateError string `json:"state_error,omitempty"`
 }
 
 // ApproveResult summarizes a completed owner approval.
@@ -260,6 +285,12 @@ func (al *activeLease) snapshot() leaseSnapshot {
 	return snap
 }
 
+// isDue reports whether this generation must be torn down: revoked, its bridge
+// revoked or expired (wall or elapsed check), or its wall deadline reached.
+func (al *activeLease) isDue(snap leaseSnapshot, now time.Time) bool {
+	return snap.revoked || al.bridge.IsRevoked() || !now.Before(snap.expiresAt)
+}
+
 func (al *activeLease) isRevoked() bool {
 	al.mu.Lock()
 	r := al.revoked
@@ -347,6 +378,9 @@ type Daemon struct {
 	ctlLn       net.Listener
 	ctlSockPath string
 	closeOnce   sync.Once
+
+	// pendingCh queues OnApprovalPending events (see DaemonConfig).
+	pendingCh chan string
 }
 
 func defaultPIDAlive(pid int) bool {
@@ -432,6 +466,7 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		slotLocks:   map[string]*sync.Mutex{},
 		seenNonces:  map[string]int64{},
 		ctlSockPath: ctlPath,
+		pendingCh:   make(chan string, approvalPendingQueue),
 	}, nil
 }
 
@@ -470,6 +505,19 @@ func (d *Daemon) Start(ctx context.Context) error {
 		case <-d.ctx.Done():
 		}
 	}()
+	if cb := d.cfg.OnApprovalPending; cb != nil {
+		// Not in d.wg: Close must never wait on the callback.
+		go func() {
+			for {
+				select {
+				case id := <-d.pendingCh:
+					cb(id)
+				case <-d.ctx.Done():
+					return
+				}
+			}
+		}()
+	}
 	return nil
 }
 
@@ -737,12 +785,24 @@ func (d *Daemon) removeReverseTarget(serial, leaseID string, fence uint64, devic
 	return store.RemoveLeaseReverseTarget(d.cfg.StateDir, serial, leaseID, fence, devicePort)
 }
 
+// markCleanupPendingForLease parks serial for the (leaseID, fence) generation.
+// It writes the per-slot marker unless the pool record provably belongs to a
+// different generation: a late callback of a superseded generation must never
+// park its successor (G-b). Fences strictly increase, so only a record that
+// names a well-formed lease id and a fence above this generation's proves a
+// successor holds the slot. Any other record (absent, unreadable, incomplete,
+// malformed, or not newer) proves nothing, and the slot still parks, so an
+// unproved reverse cleanup is never forgotten.
 func (d *Daemon) markCleanupPendingForLease(serial, leaseID string, fence uint64, detail string) error {
 	h, err := lock.Acquire(context.Background(), d.cfg.StateDir, lock.DefaultTimeout)
 	if err != nil {
 		return err
 	}
 	defer h.Release()
+	if rec, ok, rerr := store.ReadLeaseRaw(d.cfg.StateDir, serial); rerr == nil && ok &&
+		sanitize.Check(sanitize.ID, rec.LeaseID) == "" && rec.Fence > fence {
+		return nil
+	}
 	errLease := store.MarkLeaseCleanupPending(d.cfg.StateDir, serial, leaseID, fence, detail)
 	errMarker := store.WriteCleanupPending(d.cfg.StateDir, serial, detail, d.now())
 	if errMarker != nil {
@@ -912,6 +972,14 @@ func (d *Daemon) buildAnnouncedSlots(ctx context.Context) []relayproto.Announced
 	now := d.now()
 	pendingMap, _ := store.ReadEffectiveCleanupPending(d.cfg.StateDir, now, d.pidAlive)
 	livePool, _ := store.ReadAndReapLeases(d.cfg.StateDir, now, d.pidAlive, false)
+	// An expired scoped record whose holder is alive still blocks the slot
+	// (revocation barrier) until its file is deleted, so it is not free yet.
+	unsettled := map[string]store.LeaseRecord{}
+	if recs, err := store.ReadExpiredLiveScopedLeases(d.cfg.StateDir, now, d.pidAlive); err == nil {
+		for _, rec := range recs {
+			unsettled[rec.Serial] = rec
+		}
+	}
 	draining, activeSnaps, _ := d.snapshotActiveMap()
 
 	out := make([]relayproto.AnnouncedSlot, 0, len(discovered))
@@ -945,6 +1013,11 @@ func (d *Daemon) buildAnnouncedSlots(ctx context.Context) []relayproto.Announced
 				fence = snap.ticket.Fence
 			}
 		} else if rec, busy := livePool[s.Serial]; busy {
+			state = "leased"
+			if rec.Fence > fence {
+				fence = rec.Fence
+			}
+		} else if rec, busy := unsettled[s.Serial]; busy {
 			state = "leased"
 			if rec.Fence > fence {
 				fence = rec.Fence
@@ -1127,6 +1200,8 @@ func (d *Daemon) validateRemoteTransport(raw tunnel.TransportMode) (tunnel.Trans
 }
 
 // reconcileExpiredSlotLocked must be called while holding slotLock(serial).
+// It is the lazy safety net: a request that reaches a slot first tears down an
+// active generation that is already due.
 func (d *Daemon) reconcileExpiredSlotLocked(serial string) error {
 	d.mu.Lock()
 	al := d.active[serial]
@@ -1135,9 +1210,78 @@ func (d *Daemon) reconcileExpiredSlotLocked(serial string) error {
 		return nil
 	}
 	snap := al.snapshot()
-	if !snap.revoked && !al.bridge.IsRevoked() && d.now().Before(snap.expiresAt) {
+	if !al.isDue(snap, d.now()) {
 		return nil
 	}
+	return d.teardownExpiredLocked(serial, al, snap)
+}
+
+// expireLeaseIfDue is the expiry scheduler's fire path for the (leaseID,
+// fence) generation al. Under slotLock it revalidates, before any effect, that
+// al is still the slot's active generation with that lease id and fence and
+// that its latest deadline is due. It reports whether the generation is
+// finished (torn down now, or already gone); false means the deadline moved
+// (renewed) and the scheduler should keep waiting.
+func (d *Daemon) expireLeaseIfDue(serial string, al *activeLease, leaseID string, fence uint64) bool {
+	unlock := d.slotLock(serial)
+	defer unlock()
+	d.mu.Lock()
+	current := d.active[serial] == al
+	d.mu.Unlock()
+	if !current {
+		return true
+	}
+	snap := al.snapshot()
+	if snap.ticket.LeaseID != leaseID || snap.ticket.Fence != fence {
+		return true
+	}
+	if !al.isDue(snap, d.now()) {
+		return false
+	}
+	_ = d.teardownExpiredLocked(serial, al, snap)
+	return true
+}
+
+// runLeaseExpiry owns one lease generation's deadline from activation until
+// that generation ends (spec section 7). It sleeps until the wall deadline but
+// never longer than leaseExpiryRecheck, so a deadline that passes while the
+// host sleeps is noticed soon after wake (G-a), and a wake that finds time
+// remaining waits again for the remainder (G-d). Each wake re-reads the
+// latest deadline, so a renew re-arms it within one recheck. It
+// exits when the bridge is revoked by any path or the daemon closes, and never
+// holds a lock while it waits; Close joins it through d.wg.
+func (d *Daemon) runLeaseExpiry(serial string, al *activeLease, leaseID string, fence uint64) {
+	defer d.wg.Done()
+	for {
+		snap := al.snapshot()
+		now := d.now()
+		if al.isDue(snap, now) {
+			if d.expireLeaseIfDue(serial, al, leaseID, fence) {
+				return
+			}
+			continue
+		}
+		wait := min(snap.expiresAt.Sub(now), leaseExpiryRecheck)
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-al.bridge.Done():
+			t.Stop()
+			return
+		case <-d.ctx.Done():
+			t.Stop()
+			return
+		}
+	}
+}
+
+// teardownExpiredLocked tears down exactly the due generation al on serial
+// while holding slotLock(serial): it revokes al (its bridge, tunnel session,
+// and data socket only), deletes its lease file generation-checked or parks the
+// slot cleanup_pending when reverse cleanup is unproved, keeps the fence, and
+// re-announces the slot. It never touches the host adb server, another slot's
+// lease, the broker control connection, or the direct host node.
+func (d *Daemon) teardownExpiredLocked(serial string, al *activeLease, snap leaseSnapshot) error {
 	revErr := al.revoke(envelope.CodeLeaseExpired)
 	d.mu.Lock()
 	if d.active[serial] == al {
@@ -1150,11 +1294,47 @@ func (d *Daemon) reconcileExpiredSlotLocked(serial string) error {
 		return envelope.New(envelope.CodeCleanupPending, "slot %s parked as cleanup_pending after expired lease teardown", serial)
 	}
 	if err := d.releaseSlotInPool(serial, snap.ticket.LeaseID, snap.ticket.Fence); err != nil {
+		d.retryReleaseLater(serial, snap.ticket.LeaseID, snap.ticket.Fence, err)
 		d.announceSlotsAsync()
 		return err
 	}
 	d.announceSlotsAsync()
 	return nil
+}
+
+// retryReleaseLater keeps deleting the (leaseID, fence) lease file after a
+// transient failure (such as a pool.lock timeout) that left an ended
+// generation's record on disk, so the slot is not stranded behind its expired
+// scoped record until the daemon exits. Each attempt is generation-checked, and
+// it sleeps between attempts without holding any lock. A record that still
+// carries unretired reverse targets (cleanup_pending) is not retried: it keeps
+// the slot parked until the owner clears it.
+func (d *Daemon) retryReleaseLater(serial, leaseID string, fence uint64, cause error) {
+	if envelope.As(cause).Code == envelope.CodeCleanupPending {
+		return
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		for {
+			t := time.NewTimer(leaseExpiryRecheck)
+			select {
+			case <-t.C:
+			case <-d.ctx.Done():
+				t.Stop()
+				return
+			}
+			err := d.releaseSlotInPool(serial, leaseID, fence)
+			if err == nil {
+				d.announceSlotsAsync()
+				return
+			}
+			if envelope.As(err).Code == envelope.CodeCleanupPending {
+				d.announceSlotsAsync()
+				return
+			}
+		}
+	}()
 }
 
 // handleLeasePreview runs the full enrolled lease/takeover resolution chain
@@ -1871,19 +2051,20 @@ func (d *Daemon) handleDeviceCodeInit(raw json.RawMessage) (*DeviceCodeOffer, er
 		caps.NonRenewable = true
 
 		ttlSec := req.TTLSec
+		maxSec := DeviceCodeMaxTTLSec(execProf)
 		if execProf.Trust == isolation.TrustSharedUID {
 			if ttlSec <= 0 {
-				ttlSec = min(300, execProf.MaxTTLSec)
+				ttlSec = min(300, maxSec)
 			}
-			if ttlSec > execProf.MaxTTLSec {
-				return envelope.New(envelope.CodeCapabilityNotTrusted, "requested ttl %ds exceeds trust: shared_uid cap %ds for executor %q", ttlSec, execProf.MaxTTLSec, execProf.Name)
+			if ttlSec > maxSec {
+				return envelope.New(envelope.CodeCapabilityNotTrusted, "requested ttl %ds exceeds trust: shared_uid cap %ds for executor %q", ttlSec, maxSec, execProf.Name)
 			}
 		} else {
 			if ttlSec <= 0 {
 				ttlSec = 600
 			}
-			if ttlSec > int(MaxSharedUIDMaxTTL/time.Second) {
-				return envelope.New(envelope.CodeInvalidInput, "device-code exec ttl %ds exceeds maximum %ds", ttlSec, int(MaxSharedUIDMaxTTL/time.Second))
+			if ttlSec > maxSec {
+				return envelope.New(envelope.CodeInvalidInput, "device-code exec ttl %ds exceeds maximum %ds", ttlSec, maxSec)
 			}
 		}
 
@@ -1979,6 +2160,12 @@ func (d *Daemon) handleDeviceCodeInit(raw json.RawMessage) (*DeviceCodeOffer, er
 	})
 	if err != nil {
 		return nil, err
+	}
+	if d.cfg.OnApprovalPending != nil {
+		select {
+		case d.pendingCh <- offer.RequestID:
+		default:
+		}
 	}
 	return offer, nil
 }
@@ -2230,9 +2417,37 @@ func (d *Daemon) Approve(opts ApprovalOptions) (*ApproveResult, error) {
 	}, nil
 }
 
-// Deny rejects a pending device-code approval request.
-func (d *Daemon) Deny(reqID string) error {
-	return d.approvals.Deny(reqID)
+// Deny rejects a pending device-code approval request and records the owner's
+// explicit decision in audit.jsonl. Only this explicit deny is audited; a
+// cancelled prompt or an expired request writes nothing. The denial takes
+// effect before the audit write and stands if that write fails (the safe
+// direction: the request can no longer be approved), and the error says so.
+func (d *Daemon) Deny(reqID, approver string) error {
+	if why := sanitize.Check(sanitize.ID, approver); why != "" {
+		return envelope.New(envelope.CodeInvalidInput, "approver %s", why)
+	}
+	pa, err := d.approvals.Deny(reqID)
+	if err != nil {
+		return err
+	}
+	p := pa.Prompt
+	if err := d.store.AppendAudit(AuditEntry{
+		Event:                   "deny_device_code",
+		HostID:                  d.hostID,
+		Approver:                approver,
+		CallerLabel:             p.CallerLabel,
+		RequestKeyFingerprint:   pa.RequestKeyFP,
+		Executor:                p.Executor,
+		TrustMode:               p.TrustMode,
+		Audience:                p.Audience,
+		Slot:                    p.Slot,
+		Profile:                 p.Profile,
+		DeviceActionAttribution: "none",
+		Detail:                  "request " + reqID,
+	}); err != nil {
+		return envelope.New(envelope.CodeInternal, "approval request %q is denied, but persisting its audit entry failed: %v", reqID, err)
+	}
+	return nil
 }
 
 // --- Core lease activation & host revocation ---
@@ -2390,7 +2605,10 @@ func (d *Daemon) mintAndActivateLeaseLocked(
 		Now:                   d.cfg.Now,
 		DevToolsInspector:     d.cfg.DevToolsInspector,
 		ReverseCleanupTimeout: d.cfg.ReverseCleanupTimeout,
-		DisableExpiryTimer:    d.cfg.DisableExpiryTimer,
+		// The daemon's per-lease scheduler (runLeaseExpiry) is the single
+		// owner of this generation's deadline; the bridge keeps only its
+		// per-frame wall/elapsed checks.
+		DisableExpiryTimer: true,
 		// S2-01: Wire the durable write-ahead reverse-target journal so crash
 		// recovery or marker-write failures never forget a device reverse mapping.
 		OnBeforeReverseAdd: func(serial, lid string, f uint64, devicePort uint16, sockPath string) error {
@@ -2456,6 +2674,10 @@ func (d *Daemon) mintAndActivateLeaseLocked(
 		case <-d.ctx.Done():
 		}
 	}()
+	if !d.cfg.DisableExpiryTimer {
+		d.wg.Add(1)
+		go d.runLeaseExpiry(slotInfo.Serial, al, leaseID, fence)
+	}
 
 	return al, tk, nil
 }
@@ -2798,27 +3020,35 @@ func (d *Daemon) admitDirectConn(ctx context.Context, conn net.Conn, adm tunnel.
 	return nil
 }
 
+// cleanupEndedLease tears down al after its bridge or transport ended. It is
+// generation-checked under slotLock before any effect: when al is no longer the
+// slot's active generation, whoever removed it (release, takeover, preempt,
+// reconcile, rollback, shutdown) already revoked it and settled its pool record
+// or cleanup_pending marker, so a late callback must not touch the successor.
 func (d *Daemon) cleanupEndedLease(serial string, al *activeLease, reason envelope.Code) {
 	unlock := d.slotLock(serial)
 	defer unlock()
 
+	d.mu.Lock()
+	current := d.active[serial] == al
+	d.mu.Unlock()
+	if !current {
+		return
+	}
+
 	snap := al.snapshot()
 	_ = al.revoke(reason)
 	d.mu.Lock()
-	removed := false
 	if d.active[serial] == al {
 		delete(d.active, serial)
-		removed = true
 	}
 	d.mu.Unlock()
 	if al.bridge.CleanupPending() {
 		_ = d.markCleanupPendingForLease(serial, snap.ticket.LeaseID, snap.ticket.Fence, "reverse cleanup unconfirmed on lease end")
-	} else {
-		_ = d.releaseSlotInPool(serial, snap.ticket.LeaseID, snap.ticket.Fence)
+	} else if err := d.releaseSlotInPool(serial, snap.ticket.LeaseID, snap.ticket.Fence); err != nil {
+		d.retryReleaseLater(serial, snap.ticket.LeaseID, snap.ticket.Fence, err)
 	}
-	if removed {
-		d.announceSlotsAsync()
-	}
+	d.announceSlotsAsync()
 }
 
 func (d *Daemon) checkActiveFence(serial, leaseID string, fence uint64, al *activeLease) error {
@@ -3018,12 +3248,23 @@ func (d *Daemon) ClearCleanupPending(ctx context.Context, serial string) error {
 	return nil
 }
 
+// boundedStateError is a one-line diagnostic of at most 200 bytes.
+func boundedStateError(err error) string {
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if len(msg) > 200 {
+		msg = msg[:197] + "..."
+	}
+	return msg
+}
+
 // Status returns a complete race-free read-only snapshot of host daemon state (S2-06).
 func (d *Daemon) Status(ctx context.Context) HostStatus {
 	discovered := d.discoverSlots(ctx)
 	now := d.now()
-	pendingCleanup, _ := store.ReadEffectiveCleanupPending(d.cfg.StateDir, now, d.pidAlive)
-	livePool, _ := store.ReadAndReapLeases(d.cfg.StateDir, now, d.pidAlive, false)
+	// A read failure never defaults a slot to free: the request path refuses
+	// on the same errors (checkNotCleanupPending, the lease pool).
+	pendingCleanup, cleanupErr := store.ReadEffectiveCleanupPending(d.cfg.StateDir, now, d.pidAlive)
+	livePool, poolErr := store.ReadAndReapLeases(d.cfg.StateDir, now, d.pidAlive, false)
 	draining, activeSnaps, activeRefs := d.snapshotActiveMap()
 
 	slots := make([]HostSlotStatus, 0, len(discovered))
@@ -3040,7 +3281,7 @@ func (d *Daemon) Status(ctx context.Context) HostStatus {
 				kind = "physical"
 			}
 		}
-		fence, _ := store.ReadFence(d.cfg.StateDir, s.Serial)
+		fence, fenceErr := store.ReadFence(d.cfg.StateDir, s.Serial)
 		st := HostSlotStatus{
 			Serial:   s.Serial,
 			Platform: plat,
@@ -3049,7 +3290,10 @@ func (d *Daemon) Status(ctx context.Context) HostStatus {
 			State:    "free",
 			Fence:    fence,
 		}
-		if _, parked := pendingCleanup[s.Serial]; parked {
+		if readErr := errors.Join(cleanupErr, poolErr, fenceErr); readErr != nil {
+			st.State = "unknown"
+			st.StateError = boundedStateError(readErr)
+		} else if _, parked := pendingCleanup[s.Serial]; parked {
 			st.State = "absent"
 			st.Absent = "cleanup_pending"
 			st.CleanupPending = true
@@ -3119,6 +3363,7 @@ func (d *Daemon) Status(ctx context.Context) HostStatus {
 		BrokerURL:         d.cfg.BrokerURL,
 		ConnectedToBroker: d.ConnectedToBroker(),
 		Draining:          draining,
+		ApprovalTTLSec:    int(d.approvals.TTL() / time.Second),
 		DirectTransport:   directStatus,
 		Slots:             slots,
 		ActiveLeases:      activeList,
@@ -3241,7 +3486,11 @@ func (d *Daemon) serveLocalControlConn(conn net.Conn) {
 			ConfirmFullRights: req.ConfirmFullRights,
 		})
 	case "deny":
-		err = d.Deny(req.RequestID)
+		approver := req.Approver
+		if approver == "" {
+			approver = "owner"
+		}
+		err = d.Deny(req.RequestID, approver)
 		data = map[string]any{"request_id": req.RequestID, "denied": true}
 	case "preempt":
 		approver := req.Approver

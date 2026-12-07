@@ -2,3 +2,6 @@
 /dist/
 *.test
 .DS_Store
+/deploy/cf-broker/node_modules/
+/deploy/cf-broker/.wrangler/
+/deploy/cf-broker/wrangler.local.toml

@@ -657,6 +657,9 @@ func newApprovalRequestID() string {
 	return "apr-" + hex.EncodeToString(b[:])
 }
 
+// TTL returns the effective approval window every new request gets.
+func (m *ApprovalManager) TTL() time.Duration { return m.approvalTTL }
+
 // Create creates a new host-side pending approval request bound to callerEphPub
 // and grant, returning the host-signed DeviceCodeOffer (which does NOT contain
 // the SAS) and the host's PendingApproval snapshot.
@@ -1008,10 +1011,7 @@ func (m *ApprovalManager) Poll(reqID string, callerEphPub []byte, pollSeq uint64
 		return RedeemStatus{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q was already redeemed", reqID)
 
 	default:
-		if pa.State == "expired" {
-			return RedeemStatus{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
-		}
-		return RedeemStatus{}, envelope.New(envelope.CodeApprovalBindingFailed, "approval request %q failed or was denied", reqID)
+		return RedeemStatus{}, closedRequestErr(pa, reqID)
 	}
 }
 
@@ -1070,28 +1070,49 @@ func (m *ApprovalManager) Redeem(reqID string, callerEphPub, redeemNonce, redeem
 		return RedeemStatus{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q was already redeemed", reqID)
 
 	default:
-		if pa.State == "expired" {
-			return RedeemStatus{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
-		}
-		return RedeemStatus{}, envelope.New(envelope.CodeApprovalBindingFailed, "approval request %q failed or was denied", reqID)
+		return RedeemStatus{}, closedRequestErr(pa, reqID)
 	}
 }
 
-// Deny explicitly rejects a pending approval request.
-func (m *ApprovalManager) Deny(reqID string) error {
+// closedRequestErr is what a caller's poll or redeem gets for a request that
+// can no longer be approved: an owner's denial is lease_not_approved (exit 3,
+// not retryable, envelope code table); expiry stays device_code_expired; a
+// lockout or a failed grant stays approval_binding_failed.
+func closedRequestErr(pa *PendingApproval, reqID string) error {
+	switch pa.State {
+	case "expired":
+		return envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
+	case "denied":
+		// Only the code changes on the wire for a denial; the message stays
+		// the one every closed request had before.
+		return envelope.New(envelope.CodeLeaseNotApproved, "approval request %q failed or was denied", reqID)
+	}
+	return envelope.New(envelope.CodeApprovalBindingFailed, "approval request %q failed or was denied", reqID)
+}
+
+// Deny explicitly rejects a pending approval request and returns the snapshot
+// it denied, so the host can audit the decision.
+func (m *ApprovalManager) Deny(reqID string) (PendingApproval, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	pa, ok := m.requests[reqID]
 	if !ok {
-		return envelope.New(envelope.CodeNotFound, "approval request %q not found", reqID)
+		return PendingApproval{}, envelope.New(envelope.CodeNotFound, "approval request %q not found", reqID)
 	}
 	if pa.state != approvalPending {
-		return envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q is no longer pending", reqID)
+		return PendingApproval{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q is no longer pending", reqID)
+	}
+	// A request past its deadline has already expired, whether or not anyone
+	// observed it yet: it stays an expiry, never an owner's denial.
+	if !m.now().Before(pa.expiresAt) {
+		pa.state = approvalFailed
+		pa.State = "expired"
+		return PendingApproval{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
 	}
 	pa.state = approvalFailed
 	pa.State = "denied"
 	pa.wrappedTicket = nil
-	return nil
+	return snapshotPending(pa), nil
 }
 
 func (m *ApprovalManager) pruneLocked(now time.Time) {

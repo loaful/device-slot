@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -334,15 +337,70 @@ func remoteVerbs(program string) []*registry.Verb {
 			Text: textProviderStatus,
 		},
 		{
+			Path:       []string{"provider", "setup"},
+			Summary:    "show or save this host's provider defaults (broker, mux, direct, approval TTL, share executor and slot) in <stateDir>/provider/config.json",
+			Mutating:   true,
+			Idempotent: true,
+			Flags: []registry.Flag{
+				{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "default broker URL for provider serve and provider share (https/wss; http/ws only for loopback; no userinfo, query, or fragment)"},
+				{Name: "mux", Kind: registry.FlagString, Input: sanitize.Mux, Help: "default data-plane multiplexer: yamux or conn-per-stream"},
+				{Name: "direct", Kind: registry.FlagBool, Help: "make provider serve enable the direct UDP transport by default"},
+				{Name: "no-direct", Kind: registry.FlagBool, Help: "make provider serve stay relay-only by default"},
+				{Name: "approval-ttl", Kind: registry.FlagDuration, MinDur: 10 * time.Second, MaxDur: provider.MaxApprovalTTL, Help: "default approval window for device-code requests (10s..10m; built-in 2m)"},
+				{Name: "notify", Kind: registry.FlagString, Input: sanitize.Name, Help: "arrival notifications for provider serve: auto (a passive desktop notification on macOS, plus the log line) or off (log line only); built-in auto"},
+				{Name: "executor", Kind: registry.FlagString, Input: sanitize.ID, Help: "default executor shown by provider share"},
+				{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "default slot shown by provider share"},
+				{Name: "unset", Kind: registry.FlagString, Input: sanitize.Fields, Help: "comma-separated keys to remove: broker,mux,direct,approval_ttl,notify,executor,slot"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "show the config that would be written without writing it"},
+			},
+			Guardrails: []string{
+				"with no flags it only reads and prints the config (never creates a file); with flags it validates, then atomically replaces config.json (0600) and reports changed:false when nothing changed",
+				"stores only non-secret defaults: never an acknowledgement, confirmation, token, key, grant, or trust bypass; unknown keys in config.json fail closed",
+				"a flag or environment variable on provider serve always wins over config.json",
+			},
+			Examples: []string{
+				program + " provider setup",
+				program + " provider setup --broker wss://relay.example.com/slot --approval-ttl 5m",
+				program + " provider setup --executor shared-ci --slot USB0001 --dry-run",
+				program + " provider setup --unset slot",
+			},
+			Run:  runProviderSetup,
+			Text: textProviderSetup,
+		},
+		{
+			Path:     []string{"provider", "share"},
+			Summary:  "print the card a Caller needs (broker, host id, pinned host key, executor, slot, approval TTL, exec line) and whether the slot is ready now",
+			Mutating: false,
+			Flags: []registry.Flag{
+				{Name: "executor", Kind: registry.FlagString, Input: sanitize.ID, Help: "executor to share (else config, else the only enrolled one)"},
+				{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "slot to share (else config, else the executor's only permitted slot)"},
+			},
+			Guardrails: []string{
+				"read-only: asks the running provider over 0600 host.sock, else reads host_key.json, config.json, and executors.json without creating files",
+				"ready:true only when the provider is connected to the broker and not draining, the executor is enrolled, and the slot is permitted and free right now; offline cards are ready:false with availability unknown",
+				"refuses (exit 2) a broker URL with userinfo, a query, a fragment, or plain http/ws to a non-loopback host, without printing it",
+				"never prints a secret, home or state path, pending request, or principal",
+			},
+			Examples: []string{
+				program + " provider share",
+				program + " provider share --executor shared-ci --slot USB0001",
+			},
+			Run:  runProviderShare,
+			Text: textProviderShare,
+		},
+		{
 			Path:       []string{"provider", "serve"},
 			Summary:    "run the outbound-only device-host lease authority connected to a relay broker",
 			Mutating:   true,
 			Idempotent: false,
 			Flags: []registry.Flag{
-				{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "broker WebSocket/HTTP base URL (or set DEVICE_SLOT_BROKER)"},
-				{Name: "host", Kind: registry.FlagString, Input: sanitize.ID, Default: "host", Help: "stable host identifier announced to the broker"},
-				{Name: "mux", Kind: registry.FlagString, Input: sanitize.Mux, Default: string(tunnel.DefaultMuxMode), Help: "default data-plane multiplexer: yamux or conn-per-stream"},
-				{Name: "direct", Kind: registry.FlagBool, Help: "enable direct UDP underlay transport via hardened tsnet (userspace netstack port 7631; zero host TCP listeners; requires dedicated tailnet ACL restricting callers to host:7631)"},
+				{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "broker WebSocket/HTTP base URL (or DEVICE_SLOT_BROKER, else `provider setup --broker`)"},
+				{Name: "host", Kind: registry.FlagString, Input: sanitize.ID, Help: "host identifier for the first serve; later serves reuse the id in host_key.json (a fresh host without --host gets host-<hex>)"},
+				{Name: "mux", Kind: registry.FlagString, Input: sanitize.Mux, Help: "default data-plane multiplexer: yamux or conn-per-stream (else `provider setup --mux`, else yamux)"},
+				{Name: "direct", Kind: registry.FlagBool, Help: "enable direct UDP underlay transport via hardened tsnet (userspace netstack port 7631; zero host TCP listeners; requires dedicated tailnet ACL restricting callers to host:7631); also on when `provider setup --direct` saved it"},
+				{Name: "no-direct", Kind: registry.FlagBool, Help: "stay relay-only for this run even when `provider setup --direct` saved direct"},
+				{Name: "approval-ttl", Kind: registry.FlagDuration, MinDur: 10 * time.Second, MaxDur: provider.MaxApprovalTTL, Help: "how long a device-code request waits for approval (10s..10m; else `provider setup --approval-ttl`, else 2m)"},
+				{Name: "notify", Kind: registry.FlagString, Input: sanitize.Name, Help: "arrival notifications: auto (passive macOS desktop notification plus the log line) or off (log line only); else `provider setup --notify`, else auto"},
 				{Name: "tsnet-control-url", Kind: registry.FlagString, Input: sanitize.URL, Help: "optional Tailscale control plane URL for --direct (or DEVICE_SLOT_TSNET_CONTROL_URL)"},
 				{Name: "tsnet-hostname", Kind: registry.FlagString, Input: sanitize.ID, Help: "tailnet node hostname for --direct (defaults to device-slot-<host>)"},
 				{Name: "tsnet-state-dir", Kind: registry.FlagString, Input: sanitize.Path, Help: "state directory for host tsnet node (defaults to <stateDir>/provider/tsnet)"},
@@ -354,8 +412,11 @@ func remoteVerbs(program string) []*registry.Verb {
 				"operator prerequisite for --direct: configure a dedicated tailnet ACL restricting only authorized callers to host TCP port 7631 (tailnet ACL limits reachability; lease tickets enforce per-slot authorization)",
 				"serves physical Android slots only; refuses emulators and iOS slots fail-closed",
 				"shares <stateDir>/pool.lock, fences, and leases with local device-slot commands",
+				"each setting comes from its flag, then its environment variable, then <stateDir>/provider/config.json (`provider setup`), then the built-in default",
+				"each new approval request is logged to stderr (an approval_pending JSON line under --json) and, on a macOS desktop, raises one passive notification with fixed text, coalesced to at most one per 10s (`--notify off` or `provider setup --notify off` keeps only the log line); it never approves, and never shows the advisory command or the code",
 			},
 			Examples: []string{
+				program + " provider serve",
 				program + " provider serve --broker wss://relay.example.com/slot --host mac-mini-01",
 				program + " provider serve --broker http://127.0.0.1:8080/slot --dry-run",
 			},
@@ -443,21 +504,29 @@ func remoteVerbs(program string) []*registry.Verb {
 			Mutating:   true,
 			Idempotent: false,
 			Args: []registry.Arg{
-				{Name: "request-id", Kind: sanitize.ID, Required: true, Help: "pending approval request id (apr-...)"},
+				{Name: "request-id", Kind: sanitize.ID, Required: false, Help: "pending approval request id (apr-...); required off a terminal unless --url is given; at a terminal it defaults to the only pending request"},
 			},
 			Flags: []registry.Flag{
-				{Name: "code", Kind: registry.FlagString, Input: sanitize.Code, Help: "out-of-band 80-bit SAS verification code from caller (required unless --show-prompt)"},
+				{Name: "code", Kind: registry.FlagString, Input: sanitize.Code, Help: "out-of-band 80-bit SAS verification code from caller (required off a terminal unless --show-prompt or --url carries it; asked for at a terminal)"},
+				{Name: "url", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "device-slot://approve link from the caller's approval notice; supplies the request id and code and must name this host"},
 				{Name: "prompt-token", Kind: registry.FlagString, Input: sanitize.ID, Help: "confirmation token returned by --show-prompt proving mandatory prompt fields were inspected before committing"},
 				{Name: "show-prompt", Kind: registry.FlagBool, Help: "display all mandatory approval prompt fields and issue --prompt-token without approving"},
 				{Name: "confirm-full-rights", Kind: registry.FlagBool, Help: "explicit consent for full ADB rights on a trust: shared_uid executor"},
+				{Name: "gui", Kind: registry.FlagBool, Help: "macOS only: show the prompt in a native dialog (Deny / Cancel / Approve) and decide there; the URL handler opens links this way"},
 				{Name: "approver", Kind: registry.FlagString, Input: sanitize.ID, Help: "local approver identity recorded in audit.jsonl"},
 			},
 			Guardrails: []string{
-				"communicates only over local 0600 host.sock; enforces two-step inspection (--show-prompt -> --prompt-token) so all mandatory prompt fields are displayed before granting",
+				"communicates only over local 0600 host.sock; every grant goes through prompt then approve, so all mandatory prompt fields are displayed before granting",
+				"--gui (macOS desktop only, else capability_unsupported) shows every prompt field in a native dialog; Cancel is the default and Escape button, and Cancel, Escape, Return, and the timeout send nothing; only a click on Deny denies and only a click on Approve ('Grant shared full access to every user of executor X' for a full-rights grant) approves; one dialog at a time per host",
+				"at an interactive terminal (stdin and stderr are terminals, no --json, no --no-input) approves in one step: renders the prompt on stderr, asks for the code if absent, and approves only on a typed 'y' ('full' for a trust: shared_uid full-rights grant); Enter, EOF, timeout, and Ctrl-C send nothing",
+				"off a terminal, with --json, or with --no-input keeps the two-step contract: --show-prompt, then --code with --prompt-token",
 				"bounded verification attempts: 3 wrong codes permanently lock the request",
-				"trust: shared_uid full-rights grants require explicit --confirm-full-rights",
+				"trust: shared_uid full-rights grants require explicit --confirm-full-rights (or typing 'full' at a terminal)",
 			},
 			Examples: []string{
+				program + " provider approve apr-1234567890ab",
+				program + " provider approve --url 'device-slot://approve?v=1&host=mac-mini-01&req=apr-1234567890ab&code=XXXX-XXXX-XXXX-XXXX'",
+				program + " provider approve --gui --url 'device-slot://approve?v=1&host=mac-mini-01&req=apr-1234567890ab&code=XXXX-XXXX-XXXX-XXXX'",
 				program + " provider approve apr-1234567890ab --show-prompt",
 				program + " provider approve apr-1234567890ab --code XXXX-XXXX-XXXX-XXXX --prompt-token ptok-0123456789abcdef --confirm-full-rights",
 			},
@@ -472,8 +541,12 @@ func remoteVerbs(program string) []*registry.Verb {
 			Args: []registry.Arg{
 				{Name: "request-id", Kind: sanitize.ID, Required: true, Help: "pending approval request id"},
 			},
+			Flags: []registry.Flag{
+				{Name: "approver", Kind: registry.FlagString, Input: sanitize.ID, Help: "local approver identity recorded in audit.jsonl"},
+			},
 			Guardrails: []string{
 				"communicates only over local 0600 host.sock",
+				"the caller's poll fails with lease_not_approved (exit 3, not retryable); the denial is recorded in audit.jsonl",
 			},
 			Examples: []string{
 				program + " provider deny apr-1234567890ab",
@@ -776,15 +849,8 @@ func readProviderOfflineSummary(stateDir string) (hostID, hostPub string, execs 
 	if _, statErr := os.Stat(pdir); errors.Is(statErr, os.ErrNotExist) {
 		return "", "", nil, nil, nil
 	}
-	if raw, rerr := os.ReadFile(filepath.Join(pdir, "host_key.json")); rerr == nil {
-		var hi provider.HostIdentity
-		if jerr := json.Unmarshal(raw, &hi); jerr != nil {
-			return "", "", nil, nil, envelope.New(envelope.CodeInvalidInput, "corrupt provider host_key.json: %v", jerr)
-		}
-		hostID = hi.HostID
-		hostPub = hi.PubKey
-	} else if !errors.Is(rerr, os.ErrNotExist) {
-		return "", "", nil, nil, envelope.New(envelope.CodeInternal, "read provider host_key.json: %v", rerr)
+	if hostID, hostPub, err = readOfflineHostIdentity(stateDir); err != nil {
+		return "", "", nil, nil, err
 	}
 	if raw, rerr := os.ReadFile(filepath.Join(pdir, "executors.json")); rerr == nil {
 		var list []provider.ExecutorProfile
@@ -886,6 +952,15 @@ func textProviderStatus(d any) string {
 	if len(st.Principals) > 0 {
 		fmt.Fprintf(&b, "  principals: %s\n", strings.Join(st.Principals, ", "))
 	}
+	if st.Live != nil {
+		for _, sl := range st.Live.Slots {
+			if sl.StateError != "" {
+				fmt.Fprintf(&b, "  slot %s: %s (%s)\n", sl.Serial, sl.State, sl.StateError)
+			} else {
+				fmt.Fprintf(&b, "  slot %s: %s\n", sl.Serial, sl.State)
+			}
+		}
+	}
 	if st.Live != nil && st.Live.DirectTransport != nil && st.Live.DirectTransport.Enabled {
 		dt := st.Live.DirectTransport
 		fmt.Fprintf(&b, "  direct: overlay=%s host_tcp_listeners=%d portmapper_off=%v routing_off=%v udp_sockets=%v\n",
@@ -896,9 +971,12 @@ func textProviderStatus(d any) string {
 
 type providerServeInfo struct {
 	HostID          string                     `json:"host_id"`
+	HostIDSource    string                     `json:"host_id_source"`
 	HostPubKey      string                     `json:"host_pub,omitempty"`
 	BrokerURL       string                     `json:"broker_url"`
 	MuxMode         string                     `json:"mux"`
+	ApprovalTTLSec  int                        `json:"approval_ttl_sec"`
+	Notify          string                     `json:"notify"`
 	ControlSocket   string                     `json:"control_socket"`
 	Connected       bool                       `json:"connected"`
 	DirectEnabled   bool                       `json:"direct_enabled,omitempty"`
@@ -940,22 +1018,16 @@ func discoverPhysicalAndroidSlots(ctx context.Context, env *registry.Env, adbCli
 }
 
 func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, error) {
-	brokerURL := resolveBrokerURL(env, in.Str("broker"))
-	if brokerURL == "" {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"provider", "serve"}, "--broker (or DEVICE_SLOT_BROKER) is required")
-	}
-	hostID := in.Str("host")
-	if hostID == "" {
-		hostID = "host"
-	}
-	muxMode := tunnel.MuxMode(in.Str("mux"))
-	if muxMode == "" {
-		muxMode = tunnel.DefaultMuxMode
-	}
 	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
+	settings, err := resolveServeSettings(env, in, stateDir)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	brokerURL, muxMode := settings.BrokerURL, settings.Mux
+	hostID := settings.HostID
 	adbPort, err := adb.Port(env.Legacy, env.Getenv)
 	if err != nil {
 		return registry.Result{}, err
@@ -965,28 +1037,46 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 		return registry.Result{}, err
 	}
 	slots := discoverPhysicalAndroidSlots(context.Background(), env, mgr.ADB, adbPort)
-	directEnabled := in.Bool("direct")
+	directEnabled := settings.Direct
 	if in.Bool("dry-run") {
 		return ok(providerServeInfo{
-			HostID:        hostID,
-			BrokerURL:     brokerURL,
-			MuxMode:       string(muxMode),
-			ControlSocket: provider.HostControlSocket(stateDir),
-			DirectEnabled: directEnabled,
-			Slots:         slots,
-			DryRun:        true,
+			HostID:         hostID,
+			HostIDSource:   settings.HostIDSource,
+			BrokerURL:      brokerURL,
+			MuxMode:        string(muxMode),
+			ApprovalTTLSec: int(settings.ApprovalTTL / time.Second),
+			Notify:         settings.Notify,
+			ControlSocket:  provider.HostControlSocket(stateDir),
+			DirectEnabled:  directEnabled,
+			Slots:          slots,
+			DryRun:         true,
 		})
 	}
 
+	// Refuse an unsupported --direct before anything is written, so a failed
+	// first serve leaves no host identity behind.
+	if directEnabled && !tsnetdirect.HardenedBuild() {
+		return registry.Result{}, envelope.New(
+			envelope.CodeCapabilityUnsupported,
+			"provider serve --direct requires the hardened tsnet build (-tags %s) so PeerAPI TCP listeners and portmapper are compiled out; rebuild with `make build`",
+			tsnetdirect.SelectedBuildTags,
+		)
+	}
+
+	// Settle the host id before anything is named after it (the tsnet node):
+	// the persisted id, the first-serve --host, or a generated host-<hex>.
+	idStore, err := provider.OpenStore(stateDir, env.Now)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	ident, err := idStore.EnsureHostIdentity(hostID)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	hostID = ident.HostID
+
 	var directHost *tsnetdirect.HostNode
 	if directEnabled {
-		if !tsnetdirect.HardenedBuild() {
-			return registry.Result{}, envelope.New(
-				envelope.CodeCapabilityUnsupported,
-				"provider serve --direct requires the hardened tsnet build (-tags %s) so PeerAPI TCP listeners and portmapper are compiled out; rebuild with `make build`",
-				tsnetdirect.SelectedBuildTags,
-			)
-		}
 		tsHost := in.Str("tsnet-hostname")
 		if tsHost == "" {
 			tsHost = "device-slot-" + hostID
@@ -1018,6 +1108,11 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 	if directHost != nil {
 		directHostIface = directHost
 	}
+	var desktop MacTools
+	if settings.Notify == provider.NotifyAuto {
+		desktop = servicesOf(env).mac
+	}
+	arrivals := newArrivalNotifier(env.Program, hostID, env.Format, env.Streams.Err, desktop, env.Now)
 	daemon, err := provider.NewDaemon(provider.DaemonConfig{
 		StateDir:     stateDir,
 		HostID:       hostID,
@@ -1027,10 +1122,13 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 		DiscoverSlots: func(ctx context.Context) ([]provider.HostSlot, error) {
 			return discoverPhysicalAndroidSlots(ctx, env, mgr.ADB, adbPort), nil
 		},
-		MuxMode:   muxMode,
-		Now:       env.Now,
-		DaemonPID: mgr.Proc.SelfPID(),
-		PIDAlive:  mgr.Proc.Alive,
+		MuxMode:     muxMode,
+		ApprovalTTL: settings.ApprovalTTL,
+		Now:         env.Now,
+		DaemonPID:   mgr.Proc.SelfPID(),
+		PIDAlive:    mgr.Proc.Alive,
+
+		OnApprovalPending: arrivals.OnPending,
 	})
 	if err != nil {
 		return registry.Result{}, err
@@ -1060,9 +1158,12 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 
 	info := providerServeInfo{
 		HostID:          daemon.HostID(),
+		HostIDSource:    settings.HostIDSource,
 		HostPubKey:      base64.StdEncoding.EncodeToString(daemon.HostPubKey()),
 		BrokerURL:       brokerURL,
 		MuxMode:         string(muxMode),
+		ApprovalTTLSec:  int(daemon.Approvals().TTL() / time.Second),
+		Notify:          settings.Notify,
 		ControlSocket:   daemon.ControlSocketPath(),
 		Connected:       connected,
 		DirectEnabled:   directEnabled,
@@ -1072,6 +1173,19 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 	meta := envelope.MetaFor("provider.serve", env.Now(), true)
 	meta.TraceID = env.TraceID
 	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta}, textProviderServe)
+
+	// The arrival worker starts after the serve envelope, so its log lines
+	// follow it, and stops (with any notification in flight) before exit.
+	arrivalCtx, stopArrivals := context.WithCancel(context.Background())
+	arrivalsDone := make(chan struct{})
+	go func() {
+		defer close(arrivalsDone)
+		arrivals.run(arrivalCtx)
+	}()
+	defer func() {
+		stopArrivals()
+		<-arrivalsDone
+	}()
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, unix.SIGINT, unix.SIGTERM)
@@ -1085,7 +1199,11 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 func textProviderServe(d any) string {
 	info := d.(providerServeInfo)
 	if info.DryRun {
-		return fmt.Sprintf("dry-run provider serve host=%s broker=%s mux=%s slots=%d", info.HostID, info.BrokerURL, info.MuxMode, len(info.Slots))
+		host := info.HostID
+		if host == "" {
+			host = "(" + info.HostIDSource + ")"
+		}
+		return fmt.Sprintf("dry-run provider serve host=%s broker=%s mux=%s approval_ttl=%ds slots=%d", host, info.BrokerURL, info.MuxMode, info.ApprovalTTLSec, len(info.Slots))
 	}
 	return fmt.Sprintf("provider serving host=%s broker=%s connected=%v socket=%s", info.HostID, info.BrokerURL, info.Connected, info.ControlSocket)
 }
@@ -1313,44 +1431,73 @@ type providerApproveOutput struct {
 	PromptToken    string                    `json:"prompt_token,omitempty"`
 	NextApproveCmd string                    `json:"next_approve_cmd,omitempty"`
 	Approved       *provider.ApproveResult   `json:"approved,omitempty"`
+	// Denied is the request id a --gui Deny click denied.
+	Denied string `json:"denied,omitempty"`
 }
 
 func runProviderApprove(env *registry.Env, in registry.Input) (registry.Result, error) {
+	if in.Bool("gui") {
+		return runProviderApproveGUI(env, in)
+	}
+	path := []string{"provider", "approve"}
 	reqID := in.Arg("request-id")
 	showPrompt := in.Bool("show-prompt")
 	code := in.Str("code")
 	promptToken := in.Str("prompt-token")
 	if showPrompt && (code != "" || promptToken != "") {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"provider", "approve"}, "--show-prompt cannot be combined with --code or --prompt-token; inspect the prompt first, then commit")
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--show-prompt cannot be combined with --code or --prompt-token; inspect the prompt first, then commit")
 	}
-	if !showPrompt && code == "" {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"provider", "approve"}, "--code is required unless --show-prompt is set")
+	linkHost := ""
+	if in.Given("url") {
+		if reqID != "" || code != "" {
+			return registry.Result{}, registry.UsageFor(env.Program, path, "--url carries the request id and code; do not also pass <request-id> or --code")
+		}
+		link, err := provider.ParseApprovalURL(in.Str("url"))
+		if err != nil {
+			return registry.Result{}, err
+		}
+		reqID, code, linkHost = link.RequestID, link.Code, link.HostID
+		if showPrompt {
+			code = ""
+		}
 	}
-	if !showPrompt && promptToken == "" {
-		return registry.Result{}, envelope.New(
-			envelope.CodeConfirmationRequired,
-			"mandatory approval prompt must be displayed before approving request %q; run `%s provider approve %s --show-prompt` first and pass --prompt-token",
-			reqID, env.Program, reqID,
-		).WithNextAction(fmt.Sprintf("%s provider approve %s --show-prompt", env.Program, reqID))
+	interactive := !showPrompt && promptToken == "" && interactiveApproval(env)
+	if !interactive {
+		// The two-step contract validates its arguments before touching any
+		// state, exactly as before the single-step path existed.
+		if reqID == "" {
+			return registry.Result{}, registry.UsageFor(env.Program, path, "<request-id> is required off an interactive terminal (or pass --url)")
+		}
+		if !showPrompt && code == "" {
+			return registry.Result{}, registry.UsageFor(env.Program, path, "--code is required unless --show-prompt is set")
+		}
+		if !showPrompt && promptToken == "" {
+			return registry.Result{}, envelope.New(
+				envelope.CodeConfirmationRequired,
+				"mandatory approval prompt must be displayed before approving request %q; run `%s provider approve %s --show-prompt` first and pass --prompt-token",
+				reqID, env.Program, reqID,
+			).WithNextAction(fmt.Sprintf("%s provider approve %s --show-prompt", env.Program, reqID))
+		}
 	}
 	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	sock := provider.HostControlSocket(stateDir)
-	if showPrompt {
-		resp, err := provider.CallHostControl(ctx, sock, provider.HostControlReq{
-			Op:        "prompt",
-			RequestID: reqID,
-		})
-		if err != nil {
+	if linkHost != "" {
+		if err := checkApprovalLinkHost(stateDir, linkHost); err != nil {
 			return registry.Result{}, err
 		}
-		var pa provider.PendingApproval
-		if err := json.Unmarshal(resp.Data, &pa); err != nil {
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "decode prompt response: %v", err)
+	}
+	if interactive {
+		return runProviderApproveTTY(env, in, stateDir, reqID, code)
+	}
+	sock := provider.HostControlSocket(stateDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if showPrompt {
+		pa, rendered, err := fetchApprovalPrompt(ctx, sock, reqID)
+		if err != nil {
+			return registry.Result{}, err
 		}
 		nextCmd := fmt.Sprintf("%s provider approve %s --code <CODE> --prompt-token %s", env.Program, reqID, pa.PromptToken)
 		if pa.RequiresFull {
@@ -1359,12 +1506,12 @@ func runProviderApprove(env *registry.Env, in registry.Input) (registry.Result, 
 		return ok(providerApproveOutput{
 			ShowPrompt:     true,
 			Pending:        &pa,
-			Rendered:       resp.Rendered,
+			Rendered:       rendered,
 			PromptToken:    pa.PromptToken,
 			NextApproveCmd: nextCmd,
 		})
 	}
-	resp, err := provider.CallHostControl(ctx, sock, provider.HostControlReq{
+	res, err := commitApproval(ctx, sock, provider.HostControlReq{
 		Op:                "approve",
 		RequestID:         reqID,
 		Code:              code,
@@ -1375,11 +1522,242 @@ func runProviderApprove(env *registry.Env, in registry.Input) (registry.Result, 
 	if err != nil {
 		return registry.Result{}, err
 	}
+	return ok(providerApproveOutput{Approved: &res})
+}
+
+// interactiveApproval says whether `provider approve` may ask its questions:
+// stdin and stderr are terminals, the output is text (no --json, and stdout is
+// a terminal or --pretty was given), and --no-input is off. Anything else keeps
+// the two-step --show-prompt / --prompt-token contract unchanged.
+func interactiveApproval(env *registry.Env) bool {
+	return env.Streams.InTTY && env.Streams.ErrTTY && env.Format == envelope.FormatText && !env.NoInput
+}
+
+// checkApprovalLinkHost refuses a link minted for another host before any
+// host.sock call. The local host id comes from host_key.json, which the
+// running daemon also serves.
+func checkApprovalLinkHost(stateDir, linkHost string) error {
+	hostID, _, err := readOfflineHostIdentity(stateDir)
+	if err != nil {
+		return err
+	}
+	if hostID == "" {
+		return envelope.New(envelope.CodeNotFound, "this machine has no provider host identity yet, so the approval link cannot be for it").
+			WithNextAction("device-slot provider serve")
+	}
+	if hostID != linkHost {
+		return envelope.New(envelope.CodeInvalidInput, "approval link is for host %q, but this host is %q; open it on the machine that runs that provider", linkHost, hostID)
+	}
+	return nil
+}
+
+func fetchApprovalPrompt(ctx context.Context, sock, reqID string) (provider.PendingApproval, string, error) {
+	resp, err := provider.CallHostControl(ctx, sock, provider.HostControlReq{Op: "prompt", RequestID: reqID})
+	if err != nil {
+		return provider.PendingApproval{}, "", err
+	}
+	var pa provider.PendingApproval
+	if err := json.Unmarshal(resp.Data, &pa); err != nil {
+		return provider.PendingApproval{}, "", envelope.New(envelope.CodeInternal, "decode prompt response: %v", err)
+	}
+	return pa, resp.Rendered, nil
+}
+
+func commitApproval(ctx context.Context, sock string, req provider.HostControlReq) (provider.ApproveResult, error) {
+	resp, err := provider.CallHostControl(ctx, sock, req)
+	if err != nil {
+		return provider.ApproveResult{}, err
+	}
 	var res provider.ApproveResult
 	if err := json.Unmarshal(resp.Data, &res); err != nil {
-		return registry.Result{}, envelope.New(envelope.CodeInternal, "decode approve response: %v", err)
+		return provider.ApproveResult{}, envelope.New(envelope.CodeInternal, "decode approve response: %v", err)
+	}
+	return res, nil
+}
+
+// runProviderApproveTTY is the single-step approval at an interactive
+// terminal. It still goes through host.sock prompt then approve: the prompt
+// is rendered on stderr, the code is asked for when absent, and only a typed
+// "y" ("full" for a shared_uid full-rights grant) commits. An empty answer,
+// EOF, the approval deadline, or Ctrl-C (the default SIGINT exit) sends
+// nothing, so the request stays pending.
+func runProviderApproveTTY(env *registry.Env, in registry.Input, stateDir, reqID, code string) (registry.Result, error) {
+	sock := provider.HostControlSocket(stateDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if reqID == "" {
+		picked, err := pickOnlyPendingApproval(ctx, env, sock)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		reqID = picked
+	}
+	pa, rendered, err := fetchApprovalPrompt(ctx, sock, reqID)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	cancel()
+	errOut := env.Streams.Err
+	// The owner must have seen the prompt and the question before an answer
+	// counts: a failed write to stderr aborts before anything is approved.
+	notShown := func(err error) error {
+		return envelope.New(envelope.CodeConfirmationRequired, "could not display the approval prompt for request %q (%v); nothing was sent and the request is still pending", reqID, err).
+			WithNextAction(fmt.Sprintf("%s provider approve %s --show-prompt", env.Program, reqID))
+	}
+	if _, err := fmt.Fprintf(errOut, "%s\n\n", strings.TrimRight(rendered, "\n")); err != nil {
+		return registry.Result{}, notShown(err)
+	}
+
+	deadline := env.Now().Add(provider.MaxApprovalTTL)
+	if t, perr := time.Parse(time.RFC3339, pa.ExpiresAt); perr == nil {
+		deadline = t
+	}
+	answers := newLineReader(env.Streams.In)
+	notSent := func(why string) error {
+		return envelope.New(envelope.CodeConfirmationRequired, "approval of request %q was not confirmed (%s); nothing was sent and the request is still pending", reqID, why).
+			WithNextAction(fmt.Sprintf("%s provider approve %s", env.Program, reqID))
+	}
+
+	if code == "" {
+		if _, err := fmt.Fprint(errOut, "Verification code from the caller (or paste the approval link): "); err != nil {
+			return registry.Result{}, notShown(err)
+		}
+		answer, why := answers.next(env.Now, deadline)
+		if why != "" {
+			_, _ = fmt.Fprintln(errOut)
+			return registry.Result{}, notSent(why)
+		}
+		if strings.HasPrefix(answer, provider.ApprovalURLPrefix) {
+			link, err := provider.ParseApprovalURL(answer)
+			if err != nil {
+				return registry.Result{}, err
+			}
+			if link.RequestID != reqID || link.Code == "" {
+				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "the pasted approval link is for another request or carries no code; nothing was sent")
+			}
+			if err := checkApprovalLinkHost(stateDir, link.HostID); err != nil {
+				return registry.Result{}, err
+			}
+			answer = link.Code
+		}
+		if why := sanitize.Check(sanitize.Code, answer); why != "" {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "verification code %s; nothing was sent", why)
+		}
+		code = answer
+	}
+
+	want, question := "y", "Approve this request? Type y to approve; anything else cancels: "
+	if pa.RequiresFull {
+		want = "full"
+		question = fmt.Sprintf("This grants shared full access to %s. Type full to grant it; anything else cancels: ", pa.Prompt.Audience)
+	}
+	if _, err := fmt.Fprint(errOut, question); err != nil {
+		return registry.Result{}, notShown(err)
+	}
+	answer, why := answers.next(env.Now, deadline)
+	if why != "" {
+		_, _ = fmt.Fprintln(errOut)
+		return registry.Result{}, notSent(why)
+	}
+	if answer != want {
+		return registry.Result{}, notSent("the answer was not " + want)
+	}
+
+	commitCtx, commitCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer commitCancel()
+	res, err := commitApproval(commitCtx, sock, provider.HostControlReq{
+		Op:                "approve",
+		RequestID:         reqID,
+		Code:              code,
+		PromptToken:       pa.PromptToken,
+		Approver:          resolveApprover(env, in.Str("approver")),
+		ConfirmFullRights: pa.RequiresFull,
+	})
+	if err != nil {
+		return registry.Result{}, err
 	}
 	return ok(providerApproveOutput{Approved: &res})
+}
+
+// pickOnlyPendingApproval resolves an omitted request id at a terminal: the
+// only pending request, else exit 2 listing them (or not_found with none).
+func pickOnlyPendingApproval(ctx context.Context, env *registry.Env, sock string) (string, error) {
+	resp, err := provider.CallHostControl(ctx, sock, provider.HostControlReq{Op: "pending"})
+	if err != nil {
+		return "", err
+	}
+	var list []provider.PendingApproval
+	if err := json.Unmarshal(resp.Data, &list); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "decode pending response: %v", err)
+	}
+	switch len(list) {
+	case 0:
+		return "", envelope.New(envelope.CodeNotFound, "no approval request is pending on this host")
+	case 1:
+		return list[0].RequestID, nil
+	}
+	ids := make([]string, 0, len(list))
+	for _, pa := range list {
+		ids = append(ids, pa.RequestID)
+	}
+	return "", registry.UsageFor(env.Program, []string{"provider", "approve"},
+		"%d approval requests are pending (%s); name one: %s provider approve <request-id>", len(ids), strings.Join(ids, ", "), env.Program).
+		WithDetails(map[string]any{"request_ids": ids})
+}
+
+// lineReader hands out stdin lines one at a time with a deadline. Only a line
+// the owner finished with Enter counts: bytes left unterminated at EOF (typing
+// "y" then Ctrl-D) are dropped and read as EOF. Its reading goroutine may
+// outlive a timed-out question; the command exits right after.
+type lineReader struct {
+	lines chan string
+}
+
+const maxAnswerBytes = 4096
+
+func newLineReader(r io.Reader) *lineReader {
+	lr := &lineReader{lines: make(chan string)}
+	go func() {
+		defer close(lr.lines)
+		if r == nil {
+			return
+		}
+		br := bufio.NewReaderSize(r, maxAnswerBytes)
+		for {
+			line, err := br.ReadSlice('\n')
+			if err != nil {
+				// EOF before a newline, a read error, or an over-long line:
+				// nothing more counts as an answer.
+				return
+			}
+			lr.lines <- string(line[:len(line)-1])
+		}
+	}()
+	return lr
+}
+
+// next returns the trimmed next line, or a non-empty reason (EOF, timeout,
+// empty answer) why no answer counts.
+func (lr *lineReader) next(now func() time.Time, deadline time.Time) (string, string) {
+	wait := deadline.Sub(now())
+	if wait <= 0 {
+		return "", "the approval request expired"
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case line, ok := <-lr.lines:
+		if !ok {
+			return "", "end of input"
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return "", "empty answer"
+		}
+		return line, ""
+	case <-timer.C:
+		return "", "the approval request expired"
+	}
 }
 
 func textProviderApprove(d any) string {
@@ -1389,6 +1767,9 @@ func textProviderApprove(d any) string {
 			return fmt.Sprintf("%s\nprompt_token: %s\nnext: %s", o.Rendered, o.PromptToken, o.NextApproveCmd)
 		}
 		return o.Rendered
+	}
+	if o.Denied != "" {
+		return "denied " + o.Denied
 	}
 	if o.Approved != nil {
 		return fmt.Sprintf("approved %s -> lease=%s fence=%d slot=%s expires=%s", o.Approved.RequestID, o.Approved.LeaseID, o.Approved.Fence, o.Approved.Slot, o.Approved.ExpiresAt)
@@ -1421,6 +1802,7 @@ func runProviderDeny(env *registry.Env, in registry.Input) (registry.Result, err
 	if _, err := provider.CallHostControl(ctx, provider.HostControlSocket(stateDir), provider.HostControlReq{
 		Op:        "deny",
 		RequestID: reqID,
+		Approver:  resolveApprover(env, in.Str("approver")),
 	}); err != nil {
 		return registry.Result{}, err
 	}
@@ -1729,6 +2111,10 @@ type DeviceCodeNotice struct {
 	Profile    string `json:"profile"`
 	ExpiresAt  string `json:"expires_at"`
 	ApproveCmd string `json:"approve_cmd"`
+	// ApproveURL is the device-slot://approve link for the host owner. It is
+	// built only after the signed offer verified against the pinned host key,
+	// and carries identifiers and the SAS only (spec §3).
+	ApproveURL string `json:"approve_url,omitempty"`
 }
 
 func runExecRemote(env *registry.Env, in registry.Input, sel slotSelectors, tail []string, enrolledPkgs []string, chromeDevTools bool) (registry.Result, error) {
@@ -1997,14 +2383,25 @@ func runExecRemote(env *registry.Env, in registry.Input, sel slotSelectors, tail
 			ExpiresAt:  ch.ExpiresAt,
 			ApproveCmd: fmt.Sprintf("%s provider approve %s --show-prompt", env.Program, ch.RequestID),
 		}
+		if link, lerr := provider.BuildApprovalURL(provider.ApprovalLink{HostID: ch.HostID, RequestID: ch.RequestID, Code: ch.Code}); lerr == nil {
+			notice.ApproveURL = link
+		}
 		if env.Format == envelope.FormatJSON {
-			raw, _ := json.Marshal(notice)
-			_, _ = fmt.Fprintln(env.Streams.Err, string(raw))
+			// SetEscapeHTML(false) keeps the link's '&' literal, so an agent can
+			// post the line's approve_url as is.
+			var line bytes.Buffer
+			enc := json.NewEncoder(&line)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(notice)
+			_, _ = env.Streams.Err.Write(line.Bytes())
 		} else {
 			_, _ = fmt.Fprintf(env.Streams.Err,
-				"approval required: request=%s code=%s host=%s slot=%s executor=%s expires=%s\ninspect prompt on host first: %s\n",
-				notice.RequestID, notice.Code, notice.Host, notice.Slot, notice.Executor, notice.ExpiresAt, notice.ApproveCmd,
+				"approval required: request=%s code=%s host=%s slot=%s executor=%s expires=%s\ninspect prompt on host first: %s\nor approve in one step at the host's terminal: %s provider approve %s\n",
+				notice.RequestID, notice.Code, notice.Host, notice.Slot, notice.Executor, notice.ExpiresAt, notice.ApproveCmd, env.Program, notice.RequestID,
 			)
+			if notice.ApproveURL != "" {
+				_, _ = fmt.Fprintf(env.Streams.Err, "approval link for the host owner: %s\n", notice.ApproveURL)
+			}
 		}
 
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), waitDur)

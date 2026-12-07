@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/upgrade"
 )
 
 // Process is everything an invocation reads from the operating system.
@@ -31,12 +33,30 @@ type Process struct {
 	ADB  adb.Client
 	IOS  ios.Client
 	Proc proc.Inspector
+	// Executable resolves the running binary's path, and Releases is the
+	// release feed; only `version --check` and `upgrade` use them. Main sets
+	// both; when nil those commands fail instead of reaching the real network
+	// or filesystem, so tests stay hermetic by construction.
+	Executable func() (string, error)
+	Releases   *upgrade.Source
+	// Mac runs the macOS GUI tools (dialogs, notifications, the URL handler).
+	// Main sets it on darwin only; when nil, those commands fail with
+	// capability_unsupported.
+	Mac MacTools
 }
 
 type cliServices struct {
-	adb  adb.Client
-	ios  ios.Client
-	proc proc.Inspector
+	adb        adb.Client
+	ios        ios.Client
+	proc       proc.Inspector
+	executable func() (string, error)
+	releases   *upgrade.Source
+	mac        MacTools
+}
+
+func servicesOf(env *registry.Env) cliServices {
+	svc, _ := env.Services.(cliServices)
+	return svc
 }
 
 // Main runs the real process and returns its exit status.
@@ -60,6 +80,12 @@ func Main() int {
 		Cwd:     cwd,
 		Now:     time.Now,
 		Streams: envelope.Process(),
+
+		Executable: os.Executable,
+		Releases:   upgrade.DefaultSource(registry.DefaultProgram + "/" + version),
+	}
+	if runtime.GOOS == "darwin" {
+		p.Mac = newExecMacTools(home, os.Getenv("TMPDIR"))
 	}
 	return Execute(BuildFor(ProgramFromArgv0(p.Argv0)), p)
 }
@@ -202,14 +228,13 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	}
 	verb := inv.Verb
 	if verb == nil {
-		if legacy {
-			if format == envelope.FormatJSON {
-				meta.Command = "help"
-				return write(envelope.Response{Data: reg.SchemaAll(version)}, nil)
-			}
-			return write(envelope.Response{Data: HelpText{Text: reg.HelpRoot()}}, textHelp)
+		// A bare invocation is a help request, never a usage error: root help
+		// in text mode, the full schema in JSON mode, exit 0 either way.
+		if format == envelope.FormatJSON {
+			meta.Command = "help"
+			return write(envelope.Response{Data: reg.SchemaAll(version)}, nil)
 		}
-		return fail(reg.Usage(nil, "missing command; run `%s --help` for the list, or `%s schema` for JSON", program, program), nil, "")
+		return write(envelope.Response{Data: HelpText{Text: reg.HelpRoot()}}, textHelp)
 	}
 	meta.Command = verb.ID()
 	parsedFlags = inv.Input.GivenFlagNames()
@@ -230,7 +255,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {

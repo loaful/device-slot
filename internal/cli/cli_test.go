@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,5 +326,95 @@ func TestPanicWritesRedactedCrashDumpWithoutLeakingValuesOrPanicPayload(t *testi
 	}
 	if strings.Contains(string(crashBytes), "synthetic-secret-marker") || strings.Contains(out.String(), "synthetic-secret-marker") {
 		t.Fatalf("dash-prefixed value leaked: out=%s dump=%s", out.String(), crashBytes)
+	}
+}
+
+func runInProcessTTY(t *testing.T, argv0 string, args []string) (int, string, string) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	code := Execute(BuildFor(ProgramFromArgv0(argv0)), Process{
+		Argv0:   argv0,
+		Args:    args,
+		Home:    "/nonexistent",
+		Cwd:     t.TempDir(),
+		Now:     func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) },
+		Streams: envelope.Streams{Out: &out, Err: &errBuf, OutTTY: true},
+	})
+	return code, out.String(), errBuf.String()
+}
+
+// TestBareInvocationPrintsHelpOrSchema pins the agent-cli-design rule that a
+// bare invocation is a help request: root help in text mode, the full schema in
+// JSON mode, exit 0, and never a usage error, for both program names.
+func TestBareInvocationPrintsHelpOrSchema(t *testing.T) {
+	for _, argv0 := range []string{"device-slot", "adb-slot"} {
+		t.Run(argv0, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				run  func() (int, string, string)
+			}{
+				{"tty", func() (int, string, string) { return runInProcessTTY(t, argv0, nil) }},
+				{"pretty", func() (int, string, string) { return runInProcess(t, argv0, []string{"--pretty"}, nil, "/nonexistent") }},
+			} {
+				code, out, errOut := tc.run()
+				if code != 0 || errOut != "" {
+					t.Fatalf("%s: bare text invocation: code=%d err=%q out=%q", tc.name, code, errOut, out)
+				}
+				if !strings.Contains(out, "Usage: "+argv0+" ") || strings.Contains(out, "missing command") {
+					t.Fatalf("%s: bare text invocation did not print root help:\n%s", tc.name, out)
+				}
+			}
+			type envelopeDoc struct {
+				OK   bool            `json:"ok"`
+				Data json.RawMessage `json:"data"`
+				Meta struct {
+					Command string `json:"command"`
+				} `json:"meta"`
+			}
+			decode := func(label, out string) envelopeDoc {
+				var doc envelopeDoc
+				if err := json.Unmarshal([]byte(out), &doc); err != nil {
+					t.Fatalf("%s: invalid JSON: %v\n%s", label, err, out)
+				}
+				return doc
+			}
+			code, out, errOut := runInProcess(t, argv0, []string{"schema"}, nil, "/nonexistent")
+			if code != 0 || errOut != "" {
+				t.Fatalf("schema: code=%d err=%q", code, errOut)
+			}
+			want := decode("schema", out)
+			for _, args := range [][]string{nil, {"--json"}} {
+				code, out, errOut := runInProcess(t, argv0, args, nil, "/nonexistent")
+				if code != 0 || errOut != "" {
+					t.Fatalf("bare JSON invocation %v: code=%d err=%q out=%q", args, code, errOut, out)
+				}
+				doc := decode(fmt.Sprintf("bare JSON invocation %v", args), out)
+				if !doc.OK || doc.Meta.Command != "help" {
+					t.Fatalf("bare JSON invocation %v: want ok help envelope, got %s", args, out)
+				}
+				// The full schema, not a subset: data equals `<program> schema`.
+				if !bytes.Equal(doc.Data, want.Data) {
+					t.Fatalf("bare JSON invocation %v: data differs from `%s schema`:\n%s", args, argv0, out)
+				}
+			}
+		})
+	}
+}
+
+// TestHelpRootListsGroupsNotSubcommands keeps root help scannable: each command
+// group is one "<group> <command>" row instead of every subcommand joined with
+// "|", and every group still appears.
+func TestHelpRootListsGroupsNotSubcommands(t *testing.T) {
+	for _, prog := range []string{registry.DefaultProgram, registry.LegacyProgram} {
+		reg := BuildFor(prog)
+		text := reg.HelpRoot()
+		if strings.Contains(text, "|") {
+			t.Fatalf("%s root help joins subcommands with '|':\n%s", prog, text)
+		}
+		for _, g := range reg.Groups {
+			if !strings.Contains(text, "\n  "+g.Name+" <command> ") {
+				t.Errorf("%s root help is missing group row %q:\n%s", prog, g.Name+" <command>", text)
+			}
+		}
 	}
 }

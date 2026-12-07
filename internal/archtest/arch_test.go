@@ -46,6 +46,9 @@ var noExecRoots = []string{
 	"internal/broker",
 	"internal/isolation",
 	"internal/provider",
+	// The release client downloads and verifies; delegating to brew and
+	// smoke-running a new binary stay in internal/cli via internal/execrun.
+	"internal/upgrade",
 }
 
 // noTCPListenPkgs are packages forbidden from binding any TCP/UDP/HTTP listener
@@ -58,6 +61,7 @@ var noTCPListenPkgs = []string{
 	"internal/tunnel",
 	"internal/isolation",
 	"internal/provider",
+	"internal/upgrade",
 }
 
 var userHomePathRe = regexp.MustCompile(`/(?:Users|home)/[A-Za-z0-9._-]+`)

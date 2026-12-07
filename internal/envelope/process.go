@@ -10,5 +10,7 @@ func Process() Streams {
 		Out:    os.Stdout,
 		Err:    os.Stderr,
 		OutTTY: isTerminal(os.Stdout.Fd()),
+		InTTY:  isTerminal(os.Stdin.Fd()),
+		ErrTTY: isTerminal(os.Stderr.Fd()),
 	}
 }

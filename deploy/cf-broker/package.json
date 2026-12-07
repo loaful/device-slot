@@ -1,0 +1,29 @@
+{
+  "name": "device-slot-cf-broker",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Routing-only device-slot broker on Cloudflare Workers + SQLite-backed Durable Objects",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "validate": "node scripts/validate-config.mjs",
+    "test:unit": "vitest run --config vitest.config.ts",
+    "test": "npm run typecheck && npm run validate && npm run test:unit",
+    "test:interop": "vitest run --config vitest.interop.config.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.3",
+    "@cloudflare/workers-types": "5.20261203.1",
+    "@types/node": "22.20.7",
+    "@types/ws": "8.18.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.171.0",
+    "ws": "8.23.1"
+  }
+}

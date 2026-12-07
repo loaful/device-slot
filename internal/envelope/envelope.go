@@ -25,9 +25,13 @@ type Code string
 
 const (
 	// Exit 1 — runtime or upstream failures.
-	CodeInternal          Code = "internal"
-	CodeAdbUnavailable    Code = "adb_unavailable"
-	CodeBrokerUnreachable Code = "broker_unreachable"
+	CodeInternal                  Code = "internal"
+	CodeAdbUnavailable            Code = "adb_unavailable"
+	CodeBrokerUnreachable         Code = "broker_unreachable"
+	CodeReleaseUnreachable        Code = "release_unreachable"
+	CodeReleaseVerificationFailed Code = "release_verification_failed"
+	CodeUpgradeFailed             Code = "upgrade_failed"
+	CodePackageManagerUnavailable Code = "package_manager_unavailable"
 
 	// Exit 2 — usage, invalid input, missing confirmation.
 	CodeUsageError           Code = "usage_error"
@@ -88,6 +92,10 @@ var codeTable = []CodeInfo{
 	{CodeInternal, 1, false, "unexpected failure inside device-slot; details or a crash dump say where"},
 	{CodeAdbUnavailable, 1, true, "adb binary is missing, not executable, timed out, or exited non-zero"},
 	{CodeBrokerUnreachable, 1, true, "remote broker could not be reached"},
+	{CodeReleaseUnreachable, 1, true, "the release feed or a release asset could not be fetched, or returned an unusable response"},
+	{CodeReleaseVerificationFailed, 1, false, "a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced"},
+	{CodeUpgradeFailed, 1, false, "replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise"},
+	{CodePackageManagerUnavailable, 1, false, "the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself"},
 
 	// Exit 2: usage
 	{CodeUsageError, 2, false, "unknown command or flag, missing argument, or conflicting flags; next_action names the help page"},
@@ -353,6 +361,10 @@ type Streams struct {
 	Out, Err io.Writer
 	// OutTTY says stdout is a terminal, which selects text by default.
 	OutTTY bool
+	// InTTY and ErrTTY say stdin and stderr are terminals. Only a command
+	// that asks a human a question reads them: both must hold before it
+	// prompts on stderr and reads an answer from stdin.
+	InTTY, ErrTTY bool
 }
 
 // Write prints r and returns the exit status. JSON mode writes exactly one

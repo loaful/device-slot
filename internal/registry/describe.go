@@ -80,7 +80,8 @@ func (r *Registry) HelpRoot() string {
 			continue
 		}
 		done[g] = true
-		fmt.Fprintf(&b, "  %-26s %s\n", g+" "+strings.Join(r.groupNames(g), "|"), r.group(g).Summary)
+		// List the group, not every subcommand: `<group> --help` names them.
+		fmt.Fprintf(&b, "  %-26s %s\n", g+" <command>", r.group(g).Summary)
 	}
 	b.WriteString("\nGlobal flags:\n")
 	for _, f := range GlobalFlags {
@@ -88,7 +89,7 @@ func (r *Registry) HelpRoot() string {
 	}
 	fmt.Fprintf(&b, "\nOff a terminal (or with --json) every command prints one JSON envelope on stdout.\n")
 	fmt.Fprintf(&b, "Machine-readable commands: %s schema; exit codes: %s schema errors.\n", prog, prog)
-	fmt.Fprintf(&b, "Help for one command: %s <command> --help\n", prog)
+	fmt.Fprintf(&b, "Help for one command or group: %s <command> --help\n", prog)
 	return b.String()
 }
 

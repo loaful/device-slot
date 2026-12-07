@@ -29,9 +29,60 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
   - `trust: isolated_network` / `distinct_uid`: requires a recorded second-tenant isolation probe report (`--isolation-report`).
   - `trust: shared_uid`: requires explicit `--slots <serial,...>`, `--acknowledge-shared-uid`, and `--confirm <executor>`; allows host-approved non-renewable `exec` only (no long-lived leases, renew, caller takeover, TCP forward, reverse, H5, or DevTools) and discloses `"every user of executor <X>"` in prompts, `doctor`, and `audit.jsonl`.
 - **Diskless device-code approval (`exec --device-code`)**: off a TTY without an explicit positive `--wait <dur>`, exits 2 before any I/O. Prints the request ID and 80-bit out-of-band SAS code to stderr before polling starts, keeps the approved ticket strictly in caller RAM (never written to disk), and presents unverified callers as `[UNVERIFIED DISKLESS CALLER]`.
-- **Boundaries**: direct `--transport p2p` (Goal 05), remote emulator slots (`emulator-*`), remote iOS slots, and WebSocket wire compression (`permessage-deflate`) are disabled / fail closed.
+- **Transport**: diskless `--device-code` callers use the WSS relay: `--transport auto` resolves to the relay and `--transport p2p` with `--device-code` fails with `capability_unsupported` (exit 5). Enrolled principals (`auth login` on the caller plus `provider principal` on the host) may use `--transport p2p|auto` when the host runs `provider serve --direct`. Remote emulator slots (`emulator-*`), remote iOS slots, and WebSocket compression (`permessage-deflate`) fail closed.
+
+## Host quickstart (device-host owner)
+
+1. `device-slot provider setup --broker wss://<broker-host>/slot` saves the broker (and optionally `--approval-ttl`, `--notify auto|off`, `--executor`, `--slot`) in `<stateDir>/provider/config.json`; no secrets are stored there.
+2. `device-slot provider enroll <executor> ...` enrolls the cloud executor (see the trust gate above).
+3. `device-slot provider serve` runs the host; a flag or environment variable always wins over the saved config, and later serves reuse the host id in `host_key.json`.
+4. `device-slot provider share` prints the card to hand to the Caller: broker, host id, pinned host public key and fingerprint, executor, slot, approval TTL, and the exact exec line. `ready: true` means the slot is free right now.
+5. When a request arrives, approve it at the host's terminal in one step: `device-slot provider approve` (the only pending request), `device-slot provider approve <request-id>`, or `device-slot provider approve --url '<approve_url>'`. It shows every prompt field, asks for the code if needed, and approves only when you type `y` (`full` for a shared full-rights grant). Deny with `device-slot provider deny <request-id>`. Dismiss any request you did not expect: anyone who reaches the broker can create one and send you a correct-looking link.
+6. Optional, macOS: `device-slot provider url-handler install` makes the caller's `approve_url` open a native dialog that shows every prompt field from the host. Cancel is the default and Escape button: Cancel, Escape, Return, and the timeout send nothing; only a click on Deny denies and only a click on Approve (`Grant shared full access to every user of executor <X>` for a shared full-rights grant) approves. A link that is not clickable can be pasted into a browser's address bar. `provider serve` also raises a passive notification when a request arrives (it never approves; `--notify off` keeps only the log line). Run `device-slot provider url-handler status` after moving or upgrading device-slot (it names the repair), and `device-slot provider url-handler uninstall` to remove the handler.
+
+## Remote Caller playbook (cloud executor agent)
+
+Follow these steps when you run on a cloud executor and need the host owner's Android device.
+
+1. **Inputs.** Ask the host owner for their `device-slot provider share` card over your authenticated job conversation. Take the host public key from the card as the pin; never take a pin from broker discovery. You need the broker, host id, host public key, executor, slot, and a TTL (`<ttl>` below) no larger than the card's `max_ttl_sec`; the card's `caller_exec` line already carries one.
+2. **Preflight.** Check that `device-slot version` and `adb version` run. `device-slot ls --broker <broker>` may show availability; it grants nothing.
+3. **One live process.** Start the whole task as one background or resumable job, with `--json` before the verb so the approval event stays one JSON line even under a PTY:
+
+   <!-- playbook-example -->
+   ```sh
+   device-slot --json exec --device-code --transport relay \
+     --broker "$DEVICE_SLOT_BROKER" --host <host-id> --host-pub "$DEVICE_SLOT_HOST_PUB" \
+     --executor <executor> --slot <slot> --ttl <ttl> --wait 3m \
+     -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
+   ```
+
+   - Read its stderr until the first line with `"event":"approval_required"`. Starting the request can take up to about 15 seconds; do not treat a short silence as failure.
+   - Immediately post to the human: `approve_url`, `request_id`, `code`, and `expires_at`, plus the fallback for the host's terminal: `device-slot provider approve <request_id>`. The `approve_url` (`device-slot://approve?v=1&host=...&req=...&code=...`) carries only identifiers and the code; the host shows every other field itself.
+   - Then keep waiting on the same process. Never start a second request because approval is pending.
+   - If stderr must go to a file, use owner-private scratch (mode 0600) and delete it afterwards.
+4. **Batch.** Put build, install, launch, and screenshots into that one `exec` child so the human approves once per task. Size `--ttl` for the transfers.
+5. **Bounded logs.** Never run an unbounded `adb logcat` or `adb shell logcat` over a remote session: an open stream keeps the metered relay data path busy and holds the lease until its TTL.
+   - Take snapshots: `adb logcat -d -t 200`, or `adb logcat -c` before the repro and `adb logcat -d -t 500` after it.
+   - Only where `timeout` exists, follow a stream for a fixed time: `timeout 15s adb logcat --pid="$PID"`.
+   - Bound any retry loop too.
+6. **Inside the child.** Rely on the injected `ANDROID_SERIAL` and `ADB_SERVER_SOCKET`. Remote exec always injects the scoped adapter socket in `ADB_SERVER_SOCKET`, with or without `--scoped`, so never unset or override it. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`.
+7. **Errors.** Branch on `error.code`:
+   - `lease_not_approved` (exit 3): the owner denied the request. Stop and ask.
+   - `approval_binding_failed` (exit 3): stop and verify the card with the owner.
+   - `device_code_expired` (exit 3): ask first, then start one fresh request and say it replaces the old notice.
+   - `executor_isolation_unverified` / `slot_not_enrolled`: give the owner the `device-slot provider enroll` line for your executor.
+   - `capability_not_trusted`: do not raise to `--profile full` on your own.
+   - `no_free_slot` / `held_by_other`: wait or ask; never take over a lease on your own.
+   - `broker_unreachable`: retry later.
+8. **Never.** Never write a ticket to disk, run `auth login` on a disposable shared worker, pass `--yes` as consent, or approve on the host's behalf.
+
+## Version and upgrade
+
+`device-slot version` never touches the network. `device-slot version --check` and `device-slot upgrade --check` look up the latest `loaful/device-slot` GitHub Release and say whether this binary is Homebrew-managed or standalone; neither changes anything, and `upgrade --dry-run` prints the full plan. `device-slot upgrade` runs `brew upgrade loaful/tap/device-slot` for a Homebrew install (exit 1 `package_manager_unavailable` with that command as `next_action` when `brew` is missing or fails) and otherwise replaces the standalone binary only after `SHA256SUMS`, archive, and smoke-version checks (`release_verification_failed` means nothing was replaced). Network failures are `release_unreachable` (exit 1, retryable); a concurrent upgrade of the same install is `resource_locked` (exit 5, retryable).
 
 ## Commands
+
+Run `device-slot` with no command for root help: text at a terminal (or with `--pretty`), the full `schema` JSON off a terminal (or with `--json`), exit 0 either way. `device-slot <group> --help` lists a group's commands.
 
 <!-- BEGIN GENERATED: commands -->
 - `device-slot ls [--platform <platform>] [--device-set <path>] [--broker <url>] [--fields <fields>] [--limit <n>]` — list Android and iOS device slots, live states, active leases, and persisted fences (read-only)
@@ -153,11 +204,28 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
 - `device-slot broker status [--broker <url>]` — inspect connected hosts, announced slots, and active relays on a broker (read-only)
   - `--broker`: broker base URL (or set DEVICE_SLOT_BROKER)
 - `device-slot provider status` — inspect host provider daemon status, enrolled executors (including shared_uid audiences), principals, and active remote leases (read-only)
-- `device-slot provider serve [--broker <url>] [--host <id>] [--mux <mux>] [--direct] [--tsnet-control-url <url>] [--tsnet-hostname <id>] [--tsnet-state-dir <path>] [--tsnet-ephemeral] [--dry-run]` — run the outbound-only device-host lease authority connected to a relay broker (mutating, --dry-run)
-  - `--broker`: broker WebSocket/HTTP base URL (or set DEVICE_SLOT_BROKER)
-  - `--host`: stable host identifier announced to the broker
+- `device-slot provider setup [--broker <url>] [--mux <mux>] [--direct] [--no-direct] [--approval-ttl <duration>] [--notify <name>] [--executor <id>] [--slot <id>] [--unset <fields>] [--dry-run]` — show or save this host's provider defaults (broker, mux, direct, approval TTL, share executor and slot) in <stateDir>/provider/config.json (mutating, --dry-run)
+  - `--broker`: default broker URL for provider serve and provider share (https/wss; http/ws only for loopback; no userinfo, query, or fragment)
   - `--mux`: default data-plane multiplexer: yamux or conn-per-stream
-  - `--direct`: enable direct UDP underlay transport via hardened tsnet (userspace netstack port 7631; zero host TCP listeners; requires dedicated tailnet ACL restricting callers to host:7631)
+  - `--direct`: make provider serve enable the direct UDP transport by default
+  - `--no-direct`: make provider serve stay relay-only by default
+  - `--approval-ttl`: default approval window for device-code requests (10s..10m; built-in 2m)
+  - `--notify`: arrival notifications for provider serve: auto (a passive desktop notification on macOS, plus the log line) or off (log line only); built-in auto
+  - `--executor`: default executor shown by provider share
+  - `--slot`: default slot shown by provider share
+  - `--unset`: comma-separated keys to remove: broker,mux,direct,approval_ttl,notify,executor,slot
+  - `--dry-run`: show the config that would be written without writing it
+- `device-slot provider share [--executor <id>] [--slot <id>]` — print the card a Caller needs (broker, host id, pinned host key, executor, slot, approval TTL, exec line) and whether the slot is ready now (read-only)
+  - `--executor`: executor to share (else config, else the only enrolled one)
+  - `--slot`: slot to share (else config, else the executor's only permitted slot)
+- `device-slot provider serve [--broker <url>] [--host <id>] [--mux <mux>] [--direct] [--no-direct] [--approval-ttl <duration>] [--notify <name>] [--tsnet-control-url <url>] [--tsnet-hostname <id>] [--tsnet-state-dir <path>] [--tsnet-ephemeral] [--dry-run]` — run the outbound-only device-host lease authority connected to a relay broker (mutating, --dry-run)
+  - `--broker`: broker WebSocket/HTTP base URL (or DEVICE_SLOT_BROKER, else `provider setup --broker`)
+  - `--host`: host identifier for the first serve; later serves reuse the id in host_key.json (a fresh host without --host gets host-<hex>)
+  - `--mux`: default data-plane multiplexer: yamux or conn-per-stream (else `provider setup --mux`, else yamux)
+  - `--direct`: enable direct UDP underlay transport via hardened tsnet (userspace netstack port 7631; zero host TCP listeners; requires dedicated tailnet ACL restricting callers to host:7631); also on when `provider setup --direct` saved it
+  - `--no-direct`: stay relay-only for this run even when `provider setup --direct` saved direct
+  - `--approval-ttl`: how long a device-code request waits for approval (10s..10m; else `provider setup --approval-ttl`, else 2m)
+  - `--notify`: arrival notifications: auto (passive macOS desktop notification plus the log line) or off (log line only); else `provider setup --notify`, else auto
   - `--tsnet-control-url`: optional Tailscale control plane URL for --direct (or DEVICE_SLOT_TSNET_CONTROL_URL)
   - `--tsnet-hostname`: tailnet node hostname for --direct (defaults to device-slot-<host>)
   - `--tsnet-state-dir`: state directory for host tsnet node (defaults to <stateDir>/provider/tsnet)
@@ -182,15 +250,18 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
   - `--pubkey`: base64-encoded 32-byte Ed25519 public key (required)
   - `--approver`: local operator identity
   - `--dry-run`: validate key without writing principals.json
-- `device-slot provider approve <request-id> [--code <code>] [--prompt-token <id>] [--show-prompt] [--confirm-full-rights] [--approver <id>]` — inspect or approve a pending device-code request on this host using its out-of-band 80-bit verification code (mutating)
-  - `<request-id>` (id): pending approval request id (apr-...)
-  - `--code`: out-of-band 80-bit SAS verification code from caller (required unless --show-prompt)
+- `device-slot provider approve [request-id] [--code <code>] [--url <single_line>] [--prompt-token <id>] [--show-prompt] [--confirm-full-rights] [--gui] [--approver <id>]` — inspect or approve a pending device-code request on this host using its out-of-band 80-bit verification code (mutating)
+  - `<request-id>` (id): pending approval request id (apr-...); required off a terminal unless --url is given; at a terminal it defaults to the only pending request
+  - `--code`: out-of-band 80-bit SAS verification code from caller (required off a terminal unless --show-prompt or --url carries it; asked for at a terminal)
+  - `--url`: device-slot://approve link from the caller's approval notice; supplies the request id and code and must name this host
   - `--prompt-token`: confirmation token returned by --show-prompt proving mandatory prompt fields were inspected before committing
   - `--show-prompt`: display all mandatory approval prompt fields and issue --prompt-token without approving
   - `--confirm-full-rights`: explicit consent for full ADB rights on a trust: shared_uid executor
+  - `--gui`: macOS only: show the prompt in a native dialog (Deny / Cancel / Approve) and decide there; the URL handler opens links this way
   - `--approver`: local approver identity recorded in audit.jsonl
-- `device-slot provider deny <request-id>` — deny and lock a pending device-code approval request on this host (mutating)
+- `device-slot provider deny <request-id> [--approver <id>]` — deny and lock a pending device-code approval request on this host (mutating)
   - `<request-id>` (id): pending approval request id
+  - `--approver`: local approver identity recorded in audit.jsonl
 - `device-slot provider preempt <slot> [--reason <single_line>] [--approver <id>]` — immediately revoke an active remote lease on this host even if the broker is partitioned (mutating)
   - `<slot>` (id): slot serial to preempt
   - `--reason`: audit reason recorded in audit.jsonl
@@ -211,7 +282,14 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
 - `device-slot auth logout [--broker <url>] [--dry-run]` — revoke active broker session token and remove <stateDir>/auth/session.json (mutating, --dry-run)
   - `--broker`: optional broker URL override
   - `--dry-run`: preview logout without revoking or deleting session.json
-- `device-slot version` — print the build version (read-only)
+- `device-slot provider url-handler <action> [--dry-run]` — macOS: install, report, or remove the device-slot:// approval link handler (an applet under ~/Applications) (mutating, --dry-run)
+  - `<action>` (name): install, status, or uninstall
+  - `--dry-run`: install/uninstall: report the plan and change nothing
+- `device-slot version [--check]` — print the build version; --check also looks up the latest release (read-only)
+  - `--check`: also look up the latest published release and how this install upgrades (network)
+- `device-slot upgrade [--check] [--dry-run]` — upgrade to the latest release: via brew for a Homebrew install, else a checksum-verified atomic replace (mutating, --dry-run)
+  - `--check`: only report the latest release and the upgrade plan; change nothing
+  - `--dry-run`: print the upgrade plan (brew command or download, checksum, and target path); change nothing
 - `device-slot schema [target]` — describe every command, flag, input kind, and exit code as JSON (read-only)
   - `<target>` (name): a command id such as skill.install, a group name, or errors
 - `device-slot skill show` — print the embedded SKILL.md (read-only)
@@ -251,6 +329,10 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
 | `adb_unavailable` | 1 | true | adb binary is missing, not executable, timed out, or exited non-zero |
 | `broker_unreachable` | 1 | true | remote broker could not be reached |
 | `internal` | 1 | false | unexpected failure inside device-slot; details or a crash dump say where |
+| `package_manager_unavailable` | 1 | false | the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself |
+| `release_unreachable` | 1 | true | the release feed or a release asset could not be fetched, or returned an unusable response |
+| `release_verification_failed` | 1 | false | a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced |
+| `upgrade_failed` | 1 | false | replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise |
 | `ambiguous_slot` | 2 | false | selector matches multiple candidate slots where one explicit slot is required |
 | `confirmation_required` | 2 | false | a destructive verb ran without a matching --confirm <target>; -y/--yes never counts |
 | `deadline_too_short` | 2 | false | requested lease deadline is too short for the operation |
