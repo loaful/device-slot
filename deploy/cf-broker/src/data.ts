@@ -7,8 +7,10 @@
 // mutually pinned TLS 1.3 bootstrap frames and are forwarded byte-for-byte
 // with their text/binary type intact.
 //
-// `/v1/data` pairing moves through waiting -> pairing -> paired using a 15 s
-// rendezvous timer and bounded early-frame buffering.
+// `/v1/data` pairing moves through waiting -> pairing -> paired using a 20 s
+// rendezvous timer (configurable via RENDEZVOUS_TIMEOUT_SEC) and bounded
+// early-frame buffering. Each v0.4.0 relay lease opens two concurrent channels
+// (`channel=data` and `channel=ctl`) as separate DataChannel objects.
 //
 // `/v1/lend` pairing is strictly caller-first:
 //   - A host arriving with no live waiting caller is refused immediately (404)
@@ -16,10 +18,15 @@
 //   - A waiting caller holds a hibernatable WebSocket attachment
 //     {rid, role, generation, deadline} and uses a Durable Object alarm (never
 //     setTimeout) capped at 10 minutes, so waiting callers hibernate cleanly.
+//   - Unpaired offers expire strictly at `offerExpiry` (`exp`), and no new
+//     pairing is accepted after `offerExpiry`. Once paired before `offerExpiry`,
+//     the channel survives until `offerExpiry + LEND_PAIRED_GRACE_SEC` (default
+//     35 s) so post-Grant ICE/QUIC or relay path negotiation completes cleanly
+//     within the existing byte/frame caps (spec §3).
 //   - No frame is accepted before pairing completes (1008 policy violation).
 //   - All Free-tier caps apply (pending, active, bytes, frames, and rate), with
 //     lend reservations isolated from `/v1/data` quotas and bounded by the
-//     effective bootstrap deadline.
+//     active phase deadline.
 //
 // Each attempt carries a strictly increasing generation persisted in both
 // socket attachments and DO storage, so a late RPC from an ended attempt can
@@ -27,9 +34,8 @@
 // generation's local alarm/CURRENT state.
 
 import { DurableObject } from "cloudflare:workers";
-import { CONTROL_OBJECT_NAME, DataLimits, dataLimitsFrom, Env, MAX_DATA_MESSAGE_BYTES } from "./config";
-import { frameBytes, jsonResponse, rejectNonWebSocket } from "./control";
-import { Code } from "./wire";
+import { DataLimits, dataLimitsFrom, Env, LEDGER_OBJECT_NAME, MAX_DATA_MESSAGE_BYTES } from "./config";
+import { Code, frameBytes, jsonResponse, rejectNonWebSocket } from "./http";
 
 type Role = "host" | "caller";
 type ChannelMode = "data" | "lend";
@@ -44,8 +50,15 @@ interface DataAttachment {
   generation: number;
   role: Role;
   phase: "waiting" | "pairing" | "paired" | "closed";
-  /** Absolute deadline epoch ms (for /v1/lend: <= 10 min wait/bootstrap; for /v1/data: DATA_MAX_LIFETIME_SEC, 0 = none). */
+  /**
+   * Active phase deadline epoch ms:
+   * - `/v1/lend` waiting/pairing: `offerExpiry` (<= 10 min wait)
+   * - `/v1/lend` paired: `offerExpiry + lendPairedGraceMs` (capped by DATA_MAX_LIFETIME_SEC)
+   * - `/v1/data`: DATA_MAX_LIFETIME_SEC, 0 = none
+   */
   deadline: number;
+  /** Original `/v1/lend` offer expiry epoch ms (strictly bounds pairing admission). */
+  offerDeadline?: number;
   /** End of the active reservation last granted or renewed, epoch ms. */
   reservedUntil: number;
   last: number;
@@ -66,7 +79,94 @@ const MAX_EARLY_FRAMES = 256;
 const MAX_EARLY_BYTES = 4 * 1024 * 1024;
 
 /**
- * An active `/v1/data` channel's reservation in ControlBroker lasts this long
+ * Eviction-safe attachment reservation batching (spec §5.5).
+ *
+ * Before forwarding traffic beyond the currently persisted paired reservation,
+ * DataChannel persists a bounded chunk of bytes/frames into the sender's
+ * hibernatable WebSocket attachment and deducts exact usage in memory. On DO
+ * eviction/hibernation wake, in-memory state resets and any unspent reserved
+ * allowance is treated as spent, so paired bidirectional hard caps can never
+ * be exceeded even across arbitrary evictions.
+ */
+export const MAX_RESERVE_FRAMES = 64;
+export const MAX_RESERVE_BYTES = 4 * 1024 * 1024;
+const RESERVE_CAP_DIVISOR = 16;
+export const LAST_ACTIVITY_QUANTUM_MS = 1_000;
+
+export interface ChannelBudget {
+  usedBytes: number;
+  reservedBytes: number;
+  usedFrames: number;
+  reservedFrames: number;
+}
+
+export type ForwardReservationPlan =
+  | { ok: true; addBytes: number; addFrames: number }
+  | { ok: false; exceeded: "bytes" | "frames" };
+
+/**
+ * Reservation chunk size bounded by both a fixed ceiling and 1/16th of the
+ * configured cap so tight or tiny caps (such as /v1/lend or test guardrails)
+ * never burn an entire cap on a single eviction.
+ */
+export function reserveChunkSize(cap: number, maxChunk: number): number {
+  if (cap <= 0) return maxChunk;
+  return Math.max(1, Math.min(maxChunk, Math.floor(cap / RESERVE_CAP_DIVISOR)));
+}
+
+/**
+ * Plans the paired bidirectional reservation increment required before
+ * forwarding a frame of `bytes` bytes (1 frame). Enforces hard caps before
+ * reserving, reserves only remaining headroom near a cap, and guarantees
+ * `used + delta <= reserved + add <= cap` (when `cap > 0`).
+ */
+export function planForwardReservation(
+  budget: ChannelBudget,
+  bytes: number,
+  maxBytes: number,
+  maxFrames: number,
+): ForwardReservationPlan {
+  const nextUsedBytes = budget.usedBytes + bytes;
+  const nextUsedFrames = budget.usedFrames + 1;
+  if (maxBytes > 0 && nextUsedBytes > maxBytes) {
+    return { ok: false, exceeded: "bytes" };
+  }
+  if (maxFrames > 0 && nextUsedFrames > maxFrames) {
+    return { ok: false, exceeded: "frames" };
+  }
+
+  const frameChunk = reserveChunkSize(maxFrames, MAX_RESERVE_FRAMES);
+
+  let addBytes = 0;
+  if (nextUsedBytes > budget.reservedBytes) {
+    const maxByteChunk = reserveChunkSize(maxBytes, MAX_RESERVE_BYTES);
+    // Scale the byte chunk to ~frameChunk frames of this size (capped by
+    // maxByteChunk) so small control frames that hibernate frequently never
+    // burn megabytes of byte-cap headroom per eviction.
+    const byteChunk = Math.max(1, Math.min(maxByteChunk, bytes * frameChunk));
+    let target = Math.max(nextUsedBytes, budget.reservedBytes + byteChunk);
+    if (maxBytes > 0 && target > maxBytes) target = maxBytes;
+    addBytes = target - budget.reservedBytes;
+  }
+
+  let addFrames = 0;
+  if (nextUsedFrames > budget.reservedFrames) {
+    let target = Math.max(nextUsedFrames, budget.reservedFrames + frameChunk);
+    if (maxFrames > 0 && target > maxFrames) target = maxFrames;
+    addFrames = target - budget.reservedFrames;
+  }
+
+  return { ok: true, addBytes, addFrames };
+}
+
+interface ChannelAccounting extends ChannelBudget {
+  gen: number;
+  persistedLast: number;
+  liveLast: number;
+}
+
+/**
+ * An active `/v1/data` channel's reservation in ChannelLedger lasts this long
  * and the alarm renews it at least every half of it. `/v1/lend` active
  * reservations are additionally bounded by the invitation's effective deadline
  * (+5 s grace) so a transient release failure cannot pin quota for 2 hours.
@@ -85,6 +185,8 @@ export class DataChannel extends DurableObject<Env> {
   /** In-flight pending reservations by generation. */
   private readonly reserving = new Map<number, Promise<boolean>>();
   private lastGen = 0;
+  /** In-memory paired reservation accounting for the active generation; lost on eviction. */
+  private accounting: ChannelAccounting | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -99,8 +201,8 @@ export class DataChannel extends DurableObject<Env> {
     });
   }
 
-  private control() {
-    return this.env.CONTROL.get(this.env.CONTROL.idFromName(CONTROL_OBJECT_NAME));
+  private ledger() {
+    return this.env.LEDGER.get(this.env.LEDGER.idFromName(LEDGER_OBJECT_NAME));
   }
 
   private att(ws: WebSocket): DataAttachment | null {
@@ -124,13 +226,13 @@ export class DataChannel extends DurableObject<Env> {
   }
 
   private release(key: string, gen: number): Promise<void> {
-    return this.control()
+    return this.ledger()
       .releaseChannel(key, gen)
       .catch(() => {});
   }
 
   private activate(key: string, gen: number, expiresMs: number): Promise<boolean> {
-    return this.control()
+    return this.ledger()
       .activateChannel(key, gen, expiresMs)
       .catch(() => false);
   }
@@ -138,8 +240,21 @@ export class DataChannel extends DurableObject<Env> {
   /** Active reservation expiry: 2 h for /v1/data, bounded by deadline+5s for /v1/lend. */
   private reservationUntil(mode: ChannelMode, now: number, deadline: number): number {
     if (mode !== "lend") return now + RESERVATION_MS;
-    const bound = deadline > 0 ? deadline : now + this.limits.lendMaxWaitMs;
+    const bound = deadline > 0 ? deadline : now + this.limits.lendMaxWaitMs + this.limits.lendPairedGraceMs;
     return Math.min(now + RESERVATION_MS, bound + LEND_RESERVATION_GRACE_MS);
+  }
+
+  /**
+   * Computes the paired `/v1/lend` deadline: `offerExpiry + lendPairedGraceMs`
+   * (spec §3), bounded by `DATA_MAX_LIFETIME_SEC` when enabled. Applied only
+   * once pairing succeeds before `offerExpiry`; unpaired offers expire strictly
+   * at `offerExpiry`.
+   */
+  private pairedLendDeadline(offerDeadline: number, now: number): number {
+    const raw = offerDeadline > 0 ? offerDeadline + this.limits.lendPairedGraceMs : 0;
+    const cap = this.limits.maxLifetimeMs > 0 ? now + this.limits.maxLifetimeMs : 0;
+    if (raw > 0 && cap > 0) return Math.min(raw, cap);
+    return raw || cap;
   }
 
   /**
@@ -222,12 +337,17 @@ export class DataChannel extends DurableObject<Env> {
     const role = url.searchParams.get("role") as Role;
     const now = Date.now();
 
-    // Evict any waiting lend caller whose deadline already passed before
-    // deciding whether a host can pair or a caller can re-enter.
+    // Evict any lend socket whose active phase deadline already passed before
+    // deciding whether a host can pair or a caller can re-enter:
+    //   - waiting offers expire strictly at offerExpiry (no late pairing);
+    //   - paired channels expire at offerExpiry + pairedGrace.
     for (const ws of this.live()) {
       const a = this.att(ws)!;
-      if (a.mode === "lend" && a.phase === "waiting" && a.deadline > 0 && now >= a.deadline) {
+      if (a.mode !== "lend" || a.deadline <= 0 || now < a.deadline) continue;
+      if (a.phase === "waiting") {
         this.closeAttempt(a.gen, 1000, "lend wait timed out");
+      } else if (a.phase === "paired") {
+        this.closeAttempt(a.gen, 1008, "lend channel lifetime reached");
       }
     }
 
@@ -270,6 +390,7 @@ export class DataChannel extends DurableObject<Env> {
       role: "caller",
       phase: "waiting",
       deadline,
+      offerDeadline: deadline,
       reservedUntil: 0,
       last: now,
       bytes: 0,
@@ -280,7 +401,7 @@ export class DataChannel extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** First `/v1/data` peer: reserve a pending rendezvous slot with a 15 s timer. */
+  /** First `/v1/data` peer: reserve a pending rendezvous slot with the configured timer (default 20 s). */
   private async firstData(server: WebSocket, base: DataAttachment): Promise<void> {
     const gen = this.nextGen();
     server.serializeAttachment({ ...base, gen, generation: gen } satisfies DataAttachment);
@@ -288,7 +409,7 @@ export class DataChannel extends DurableObject<Env> {
     this.earlyBytes = 0;
     if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
     this.rendezvousTimer = setTimeout(() => this.rendezvousExpired(gen), this.limits.rendezvousMs);
-    const reserved = this.control()
+    const reserved = this.ledger()
       .reserveChannel(base.key, gen, base.last + this.limits.rendezvousMs + 5_000)
       .catch(() => false);
     this.reserving.set(gen, reserved);
@@ -300,7 +421,7 @@ export class DataChannel extends DurableObject<Env> {
       this.closeAttempt(gen, 1013, "broker pending rendezvous limit reached");
     } else if (this.live(gen).length === 0) {
       // Closed while the reservation was in flight; its own release may
-      // have reached ControlBroker first.
+      // have reached ChannelLedger first.
       void this.release(base.key, gen);
     } else {
       await this.ctx.storage.put<number>(LAST_GEN, gen);
@@ -314,7 +435,7 @@ export class DataChannel extends DurableObject<Env> {
    */
   private async firstLend(server: WebSocket, att: DataAttachment): Promise<void> {
     const { key, gen, deadline } = att;
-    const reserved = this.control()
+    const reserved = this.ledger()
       .reserveChannel(key, gen, deadline + LEND_RESERVATION_GRACE_MS)
       .catch(() => false);
     this.reserving.set(gen, reserved);
@@ -330,7 +451,7 @@ export class DataChannel extends DurableObject<Env> {
     }
     await this.ctx.storage.put<number>(LAST_GEN, gen);
     // If a host already started pairing while reserveChannel was in flight,
-    // second() owns CURRENT and the alarm; never overwrite it.
+    // pairLendHost() owns CURRENT and the alarm; never overwrite it.
     const curAtt = this.att(server);
     if (!curAtt || curAtt.phase !== "waiting" || curAtt.gen !== gen) {
       return;
@@ -345,13 +466,18 @@ export class DataChannel extends DurableObject<Env> {
    * and completes activation BEFORE creating/accepting the host's WebSocketPair,
    * so an expiry alarm firing mid-activation closes `peer` cleanly and the late
    * host receives an immediate HTTP refusal without an orphaned WebSocketPair.
+   *
+   * Pairing admission is checked strictly against `offerExpiry` (`pa.deadline`)
+   * both before and after activation; only once paired does the deadline extend
+   * to `offerExpiry + lendPairedGraceMs` (spec §3).
    */
   private async pairLendHost(peer: WebSocket, pa: DataAttachment, key: string, rid: string): Promise<Response> {
     const gen = pa.gen;
+    const offerDeadline = pa.deadline;
     peer.serializeAttachment({ ...pa, phase: "pairing" } satisfies DataAttachment);
-    if (pa.deadline > 0) {
-      await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: pa.deadline });
-      await this.ctx.storage.setAlarm(pa.deadline);
+    if (offerDeadline > 0) {
+      await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: offerDeadline });
+      await this.ctx.storage.setAlarm(offerDeadline);
     }
 
     const reserved = await (this.reserving.get(gen) ?? Promise.resolve(true));
@@ -360,14 +486,23 @@ export class DataChannel extends DurableObject<Env> {
       return jsonResponse(404, { ok: false, code: Code.NotFound, error: "no caller waiting for lend invitation" });
     }
     const nowBeforeActivate = Date.now();
-    const capDeadline = this.limits.maxLifetimeMs > 0 ? nowBeforeActivate + this.limits.maxLifetimeMs : pa.deadline;
-    const effectiveDeadline = pa.deadline > 0 ? Math.min(pa.deadline, capDeadline) : capDeadline;
-    if (effectiveDeadline > 0 && nowBeforeActivate >= effectiveDeadline) {
+    const peerBefore = this.att(peer);
+    const activeOfferDeadline = peerBefore?.deadline ?? offerDeadline;
+    if (
+      !peerBefore ||
+      peerBefore.phase === "closed" ||
+      (activeOfferDeadline > 0 && nowBeforeActivate >= activeOfferDeadline)
+    ) {
+      await this.closeAttemptAndRelease(gen, 1000, "lend wait timed out");
+      return jsonResponse(404, { ok: false, code: Code.NotFound, error: "no caller waiting for lend invitation" });
+    }
+    const pairedDeadline = this.pairedLendDeadline(activeOfferDeadline, nowBeforeActivate);
+    if (pairedDeadline > 0 && nowBeforeActivate >= pairedDeadline) {
       await this.closeAttemptAndRelease(gen, 1000, "lend wait timed out");
       return jsonResponse(404, { ok: false, code: Code.NotFound, error: "no caller waiting for lend invitation" });
     }
 
-    const reservedUntil = this.reservationUntil("lend", nowBeforeActivate, effectiveDeadline);
+    const reservedUntil = this.reservationUntil("lend", nowBeforeActivate, pairedDeadline);
     const granted = await this.activate(key, gen, reservedUntil);
     if (!granted) {
       await this.closeAttemptAndRelease(gen, 1013, "broker active lend channel limit reached");
@@ -376,7 +511,18 @@ export class DataChannel extends DurableObject<Env> {
 
     const now = Date.now();
     const curPeer = this.att(peer);
-    if (!curPeer || curPeer.phase === "closed" || this.live(gen).length === 0 || (effectiveDeadline > 0 && now >= effectiveDeadline)) {
+    const curOfferDeadline = curPeer?.deadline ?? activeOfferDeadline;
+    let finalPairedDeadline = this.pairedLendDeadline(curOfferDeadline, now);
+    if (pairedDeadline > 0 && (finalPairedDeadline === 0 || finalPairedDeadline > pairedDeadline)) {
+      finalPairedDeadline = pairedDeadline;
+    }
+    if (
+      !curPeer ||
+      curPeer.phase === "closed" ||
+      this.live(gen).length === 0 ||
+      (curOfferDeadline > 0 && now >= curOfferDeadline) ||
+      (finalPairedDeadline > 0 && now >= finalPairedDeadline)
+    ) {
       await this.closeAttemptAndRelease(gen, 1000, "lend wait timed out");
       await this.release(key, gen);
       return jsonResponse(404, { ok: false, code: Code.NotFound, error: "no caller waiting for lend invitation" });
@@ -386,7 +532,14 @@ export class DataChannel extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server, ["host"]);
-    peer.serializeAttachment({ ...curPeer, phase: "paired", deadline: effectiveDeadline, reservedUntil, last: now } satisfies DataAttachment);
+    peer.serializeAttachment({
+      ...curPeer,
+      phase: "paired",
+      offerDeadline: curOfferDeadline,
+      deadline: finalPairedDeadline,
+      reservedUntil,
+      last: now,
+    } satisfies DataAttachment);
     server.serializeAttachment({
       mode: "lend",
       key,
@@ -395,7 +548,8 @@ export class DataChannel extends DurableObject<Env> {
       generation: gen,
       role: "host",
       phase: "paired",
-      deadline: effectiveDeadline,
+      offerDeadline: curOfferDeadline,
+      deadline: finalPairedDeadline,
       reservedUntil,
       last: now,
       bytes: 0,
@@ -403,14 +557,14 @@ export class DataChannel extends DurableObject<Env> {
     } satisfies DataAttachment);
 
     await this.ctx.storage.put<number>(LAST_GEN, gen);
-    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: effectiveDeadline });
-    await this.armAlarm(now, effectiveDeadline, now);
+    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: finalPairedDeadline });
+    await this.armAlarm(now, finalPairedDeadline, now);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   /** The partner arrived (`/v1/data`): take an active slot, then start forwarding. */
   private async second(server: WebSocket, peer: WebSocket, base: DataAttachment): Promise<void> {
-    const { key, gen, mode } = base;
+    const { key, gen } = base;
     server.serializeAttachment({ ...base, phase: "pairing" } satisfies DataAttachment);
     peer.serializeAttachment({ ...this.att(peer)!, phase: "pairing" } satisfies DataAttachment);
 
@@ -420,25 +574,15 @@ export class DataChannel extends DurableObject<Env> {
       return;
     }
     const nowBeforeActivate = Date.now();
-    let effectiveDeadline = 0;
-    if (mode === "lend") {
-      const capDeadline = this.limits.maxLifetimeMs > 0 ? nowBeforeActivate + this.limits.maxLifetimeMs : base.deadline;
-      effectiveDeadline = base.deadline > 0 ? Math.min(base.deadline, capDeadline) : capDeadline;
-      if (effectiveDeadline > 0 && nowBeforeActivate >= effectiveDeadline) {
-        this.closeAttempt(gen, 1000, "lend wait timed out");
-        return;
-      }
-    }
-    const reservedUntil = this.reservationUntil(mode, nowBeforeActivate, effectiveDeadline);
+    const reservedUntil = this.reservationUntil("data", nowBeforeActivate, 0);
     const granted = await this.activate(key, gen, reservedUntil);
     if (!granted) {
-      const reason = mode === "lend" ? "broker active lend channel limit reached" : "broker active data channel limit reached";
-      this.closeAttempt(gen, 1013, reason);
+      this.closeAttempt(gen, 1013, "broker active data channel limit reached");
       return;
     }
     if (this.live(gen).length < 2) {
       // Closed while activation was in flight; release again in case the
-      // close's own release reached ControlBroker first.
+      // close's own release reached ChannelLedger first.
       this.closeAttempt(gen, 1000, "peer closed");
       void this.release(key, gen);
       return;
@@ -447,30 +591,19 @@ export class DataChannel extends DurableObject<Env> {
     // Committed: mark both paired and flush what was held (for /v1/data), all
     // before the next await so no live frame can overtake a held one.
     const now = Date.now();
-    let deadline: number;
-    if (mode === "lend") {
-      deadline = effectiveDeadline;
-      if (deadline > 0 && now >= deadline) {
-        this.closeAttempt(gen, 1000, "lend wait timed out");
-        return;
-      }
-    } else {
-      deadline = this.limits.maxLifetimeMs > 0 ? now + this.limits.maxLifetimeMs : 0;
-    }
+    const deadline = this.limits.maxLifetimeMs > 0 ? now + this.limits.maxLifetimeMs : 0;
     for (const ws of this.live(gen)) {
       ws.serializeAttachment({ ...this.att(ws)!, phase: "paired", deadline, reservedUntil, last: now } satisfies DataAttachment);
     }
     if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
     this.rendezvousTimer = undefined;
-    if (mode === "data") {
-      const held = this.early.splice(0);
-      this.earlyBytes = 0;
-      for (const { from, m } of held) {
-        if (!this.relay(from, m, now)) return;
-      }
+    const held = this.early.splice(0);
+    this.earlyBytes = 0;
+    for (const { from, m } of held) {
+      if (!this.relay(from, m, now)) return;
     }
     await this.ctx.storage.put<number>(LAST_GEN, gen);
-    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode, deadline });
+    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "data", deadline });
     await this.armAlarm(now, deadline, now);
   }
 
@@ -525,14 +658,15 @@ export class DataChannel extends DurableObject<Env> {
       await this.closeAttemptAndRelease(a.gen, 1008, `${label} lifetime reached`);
       return;
     }
-    const last = Math.max(...paired.map((ws) => this.att(ws)!.last));
+    const attLast = Math.max(...paired.map((ws) => this.att(ws)!.last));
+    const last = this.effectiveLast(a.gen, attLast);
     if (this.limits.idleTimeoutMs > 0 && now - last >= this.limits.idleTimeoutMs) {
       await this.closeAttemptAndRelease(a.gen, 1008, `${label} idle timeout`);
       return;
     }
     const reservedUntil = this.reservationUntil(a.mode, now, a.deadline);
     // A failed call leaves the current reservation for the next alarm to renew.
-    const renewed = await this.control()
+    const renewed = await this.ledger()
       .renewChannel(a.key, a.gen, reservedUntil)
       .catch(() => null);
     if (renewed === false) {
@@ -547,7 +681,25 @@ export class DataChannel extends DurableObject<Env> {
       await this.release(a.key, a.gen);
       return;
     }
-    if (renewed) for (const ws of socks) ws.serializeAttachment({ ...this.att(ws)!, reservedUntil } satisfies DataAttachment);
+    if (renewed) {
+      for (const ws of socks) {
+        const cur = this.att(ws)!;
+        ws.serializeAttachment({ ...cur, reservedUntil, last: Math.max(cur.last, last) } satisfies DataAttachment);
+      }
+      if (this.accounting && this.accounting.gen === a.gen) {
+        this.accounting.persistedLast = Math.max(this.accounting.persistedLast, last);
+      }
+    } else {
+      const curAttLast = Math.max(...socks.map((ws) => this.att(ws)!.last));
+      if (last > curAttLast) {
+        const first = socks[0]!;
+        const cur = this.att(first)!;
+        first.serializeAttachment({ ...cur, last } satisfies DataAttachment);
+        if (this.accounting && this.accounting.gen === a.gen) {
+          this.accounting.persistedLast = Math.max(this.accounting.persistedLast, last);
+        }
+      }
+    }
     await this.armAlarm(now, a.deadline, last);
   }
 
@@ -576,9 +728,60 @@ export class DataChannel extends DurableObject<Env> {
     this.relay(ws, message, Date.now());
   }
 
+  /** Quantization interval for persisted `last` activity timestamps (at most 1 s). */
+  private lastActivityQuantumMs(): number {
+    if (this.limits.idleTimeoutMs > 0) {
+      return Math.max(1, Math.min(LAST_ACTIVITY_QUANTUM_MS, Math.floor(this.limits.idleTimeoutMs / 2)));
+    }
+    return LAST_ACTIVITY_QUANTUM_MS;
+  }
+
   /**
-   * Forwards one frame from `from` to its partner after the lifetime, idle,
-   * byte, and frame checks. Returns false once the channel is closed.
+   * Synchronizes in-memory paired accounting against durable socket attachments.
+   * On cold start / eviction wake (or any external attachment change), unspent
+   * reserved allowance is treated as spent so caps remain strictly eviction-safe.
+   */
+  private syncAccounting(gen: number, attBytes: number, attFrames: number, attLast: number): ChannelAccounting {
+    if (
+      !this.accounting ||
+      this.accounting.gen !== gen ||
+      this.accounting.reservedBytes !== attBytes ||
+      this.accounting.reservedFrames !== attFrames
+    ) {
+      this.accounting = {
+        gen,
+        usedBytes: attBytes,
+        reservedBytes: attBytes,
+        usedFrames: attFrames,
+        reservedFrames: attFrames,
+        persistedLast: attLast,
+        liveLast: attLast,
+      };
+      return this.accounting;
+    }
+    if (this.accounting.persistedLast !== attLast) {
+      this.accounting.persistedLast = attLast;
+      this.accounting.liveLast = attLast;
+    }
+    return this.accounting;
+  }
+
+  private effectiveLast(gen: number, attLast: number): number {
+    if (!this.accounting || this.accounting.gen !== gen) return attLast;
+    if (this.accounting.persistedLast !== attLast) {
+      this.accounting.persistedLast = attLast;
+      this.accounting.liveLast = attLast;
+      return attLast;
+    }
+    return Math.max(attLast, this.accounting.liveLast);
+  }
+
+  /**
+   * Forwards one frame from `from` to its partner after the lifetime,
+   * reservation, idle, and paired bidirectional byte/frame cap checks.
+   * Persists a bounded reservation chunk before forwarding whenever the
+   * in-memory allowance is exhausted or `last` quantization expires.
+   * Returns false once the channel is closed.
    */
   private relay(from: WebSocket, message: string | ArrayBuffer, now: number): boolean {
     const a = this.att(from);
@@ -599,22 +802,45 @@ export class DataChannel extends DurableObject<Env> {
       this.closeAttempt(a.gen, 1013, `${label} reservation lapsed`);
       return false;
     }
-    if (this.limits.idleTimeoutMs > 0 && now - Math.max(a.last, pa.last) >= this.limits.idleTimeoutMs) {
+
+    const attBytes = a.bytes + pa.bytes;
+    const attFrames = a.frames + pa.frames;
+    const attLast = Math.max(a.last, pa.last);
+    const acc = this.syncAccounting(a.gen, attBytes, attFrames, attLast);
+
+    if (this.limits.idleTimeoutMs > 0 && now - acc.liveLast >= this.limits.idleTimeoutMs) {
       this.closeAttempt(a.gen, 1008, `${label} idle timeout`);
       return false;
     }
-    const next = { ...a, last: now, bytes: a.bytes + frameBytes(message), frames: a.frames + 1 };
+
+    const n = frameBytes(message);
     const maxBytes = a.mode === "lend" ? this.limits.lendMaxBytes : this.limits.maxBytes;
     const maxFrames = a.mode === "lend" ? this.limits.lendMaxFrames : this.limits.maxFrames;
-    if (maxBytes > 0 && next.bytes + pa.bytes > maxBytes) {
-      this.closeAttempt(a.gen, 1008, `${label} byte cap reached`);
+    const plan = planForwardReservation(acc, n, maxBytes, maxFrames);
+    if (!plan.ok) {
+      const kind = plan.exceeded === "bytes" ? "byte" : "frame";
+      this.closeAttempt(a.gen, 1008, `${label} ${kind} cap reached`);
       return false;
     }
-    if (maxFrames > 0 && next.frames + pa.frames > maxFrames) {
-      this.closeAttempt(a.gen, 1008, `${label} frame cap reached`);
-      return false;
+
+    const persistLast = now - acc.persistedLast >= this.lastActivityQuantumMs();
+    if (plan.addBytes > 0 || plan.addFrames > 0 || persistLast) {
+      const nextLast = Math.max(a.last, now);
+      from.serializeAttachment({
+        ...a,
+        last: nextLast,
+        bytes: a.bytes + plan.addBytes,
+        frames: a.frames + plan.addFrames,
+      } satisfies DataAttachment);
+      acc.reservedBytes += plan.addBytes;
+      acc.reservedFrames += plan.addFrames;
+      acc.persistedLast = Math.max(attLast, nextLast);
     }
-    from.serializeAttachment(next);
+
+    acc.usedBytes += n;
+    acc.usedFrames += 1;
+    acc.liveLast = Math.max(acc.liveLast, now);
+
     try {
       peer.send(message);
     } catch {
@@ -656,12 +882,13 @@ export class DataChannel extends DurableObject<Env> {
     this.rendezvousTimer = undefined;
     this.early = [];
     this.earlyBytes = 0;
+    if (this.accounting?.gen === gen) this.accounting = null;
     return key;
   }
 
   /**
    * Closes every live socket of attempt `gen`, clears local state only if it
-   * still belongs to `gen`, and releases its reservation in ControlBroker.
+   * still belongs to `gen`, and releases its reservation in ChannelLedger.
    */
   private closeAttempt(gen: number, code: number, reason: string): void {
     const key = this.closeAttemptSockets(gen, code, reason);

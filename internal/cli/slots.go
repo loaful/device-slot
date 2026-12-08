@@ -23,7 +23,6 @@ func slotVerbs(program string) []*registry.Verb {
 	lsFlags := []registry.Flag{
 		{Name: "platform", Kind: registry.FlagString, Input: sanitize.Platform, Help: "filter slots by platform: android or ios"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
-		{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "query remote hosts and announced slots from this broker URL"},
 		{Name: "fields", Kind: registry.FlagString, Input: sanitize.Fields, Help: "comma-separated item fields to include in JSON output"},
 		{Name: "limit", Kind: registry.FlagInt, Min: 1, Help: "maximum number of slot items to return"},
 	}
@@ -50,12 +49,6 @@ func slotVerbs(program string) []*registry.Verb {
 		{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial, simulator UDID, or devicectl identifier"},
 		{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
-		{Name: "transport", Kind: registry.FlagString, Input: sanitize.Transport, Default: string(slot.TransportLocal), Help: "lease transport mode: local, auto, p2p, or relay (remote iOS and remote emulators fail closed with capability_unsupported)"},
-		{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "relay broker URL for remote Android leasing (enrolled principals only)"},
-		{Name: "host", Kind: registry.FlagString, Input: sanitize.ID, Help: "target device-host identifier for remote leasing"},
-		{Name: "host-pub", Kind: registry.FlagString, Input: sanitize.Base64, Help: "pinned base64 32-byte Ed25519 host public key for remote leasing (or DEVICE_SLOT_HOST_PUB)"},
-		{Name: "executor", Kind: registry.FlagString, Input: sanitize.ID, Help: "host-enrolled executor profile name for remote leasing"},
-		{Name: "mux", Kind: registry.FlagString, Input: sanitize.Mux, Help: "remote tunnel multiplexer override: yamux or conn-per-stream"},
 		{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5"},
 		{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner/principal identifier"},
 		{Name: "bind-pid", Kind: registry.FlagInt, Min: 1, Help: "bind lease liveness to an active local PID"},
@@ -70,7 +63,7 @@ func slotVerbs(program string) []*registry.Verb {
 	leaseGuardrails := []string{
 		"choose at most one target selector (--phone, --fold, --tablet, --emulator, --simulator, --physical, --serial, --slot); --platform and --device-set narrow compatible selectors",
 		"--export-env unsets inactive managed lease variables and prints explicit ANDROID_SERIAL/ADB_SLOT_LEASE, SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE (never 'booted'); cannot be combined with --dry-run",
-		"remote iOS lease requests (--transport remote|auto|p2p|relay or remote iOS config) fail closed with capability_unsupported (exit 5)",
+		"remote iOS config entries fail closed with capability_unsupported (exit 5)",
 		"--takeover requires --slot/--serial, --replace-lease, and --replace-fence; concurrent racers receive superseded and other principals receive held_by_other",
 		"persists a monotonic per-slot fence on disk before granting any new lease",
 	}
@@ -84,9 +77,6 @@ func slotVerbs(program string) []*registry.Verb {
 	releaseFlags := []registry.Flag{
 		{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner identifier"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory for verifying an unleased simulator serial"},
-		{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "relay broker URL for releasing a remote Android lease"},
-		{Name: "host", Kind: registry.FlagString, Input: sanitize.ID, Help: "target device-host identifier for remote release"},
-		{Name: "host-pub", Kind: registry.FlagString, Input: sanitize.Base64, Help: "pinned base64 32-byte Ed25519 host public key for remote release (or DEVICE_SLOT_HOST_PUB)"},
 		{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "scope release to this lease_id (stale generations are ignored)"},
 		{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "scope release to this fence generation (stale generations are ignored)"},
 		{Name: "force", Kind: registry.FlagBool, Help: "release another owner's lease (requires --confirm <serial>; refused when unattended)"},
@@ -96,9 +86,6 @@ func slotVerbs(program string) []*registry.Verb {
 
 	renewFlags := []registry.Flag{
 		{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner identifier"},
-		{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "relay broker URL for renewing a remote Android lease"},
-		{Name: "host", Kind: registry.FlagString, Input: sanitize.ID, Help: "target device-host identifier for remote renew"},
-		{Name: "host-pub", Kind: registry.FlagString, Input: sanitize.Base64, Help: "pinned base64 32-byte Ed25519 host public key for remote renew (or DEVICE_SLOT_HOST_PUB)"},
 		{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "require active lease_id to match before renewing"},
 		{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "require active fence generation to match before renewing"},
 		{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "new lease time-to-live (1s..4h)"},
@@ -173,7 +160,7 @@ func slotVerbs(program string) []*registry.Verb {
 		doctorSummary = "inspect local adb discovery, config validity, active leases, fences, and stale socket directories"
 		doctorFlags = nil
 	}
-	return []*registry.Verb{
+	verbs := []*registry.Verb{
 		{
 			Path:       []string{"ls"},
 			Aliases:    []string{"status"},
@@ -251,6 +238,32 @@ func slotVerbs(program string) []*registry.Verb {
 			Text:     textDoctor,
 		},
 	}
+	if !legacy {
+		verbs = append(verbs, &registry.Verb{
+			Path:       []string{"unpark"},
+			Summary:    "verify zero lingering adb reverse mappings on a parked Android slot and clear cleanup_pending",
+			Mutating:   true,
+			Idempotent: true,
+			Args: []registry.Arg{
+				{Name: "slot", Kind: sanitize.ID, Required: true, Help: "parked Android slot serial to verify and unpark"},
+			},
+			Flags: []registry.Flag{
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "verify reverse cleanup and preview unpark without mutating state"},
+			},
+			Guardrails: []string{
+				"verifies zero remaining adb reverse mappings via upstream reverse:list-forward before clearing cleanup_pending",
+				"clears both the cleanup_pending marker and any dead reverse-bearing lease record under pool.lock while preserving the persisted per-slot fence",
+				"fails closed with cleanup_pending if reverse mappings remain or the device cannot be reached",
+			},
+			Examples: []string{
+				program + " unpark USB0001",
+				program + " unpark USB0001 --dry-run",
+			},
+			Run:  runUnpark,
+			Text: textUnpark,
+		})
+	}
+	return verbs
 }
 
 type slotSelectors struct {
@@ -259,14 +272,12 @@ type slotSelectors struct {
 	kind      string
 	serial    string
 	deviceSet string
-	transport string
 }
 
 func parseSlotSelectors(env *registry.Env, verbPath []string, in registry.Input) (slotSelectors, error) {
 	sel := slotSelectors{
 		platform:  slot.Platform(in.Str("platform")),
 		deviceSet: in.Str("device-set"),
-		transport: in.Str("transport"),
 	}
 	filterCount := 0
 	if in.Bool("phone") {
@@ -403,11 +414,6 @@ func runLS(env *registry.Env, in registry.Input) (registry.Result, error) {
 		fields = strings.Split(raw, ",")
 	}
 	limit := in.Int("limit")
-	if !env.Legacy {
-		if brokerURL := in.Str("broker"); brokerURL != "" {
-			return runLSRemote(env, brokerURL, platform, deviceSet, fields, limit)
-		}
-	}
 	mgr, rt, err := managerFor(env)
 	if err != nil {
 		return registry.Result{}, err
@@ -494,9 +500,6 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--takeover cannot be combined with --wait")
 		}
 	}
-	if !env.Legacy && (in.Str("broker") != "" || ((sel.transport == "relay" || sel.transport == "p2p" || sel.transport == "auto" || sel.transport == string(slot.TransportRemote)) && resolveBrokerURL(env, "") != "")) {
-		return runLeaseRemote(env, in, sel)
-	}
 
 	var bindPID *int
 	if in.Given("bind-pid") {
@@ -515,7 +518,7 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			Platform:     sel.platform,
 			Serial:       sel.serial,
 			DeviceSet:    sel.deviceSet,
-			Transport:    sel.transport,
+			Transport:    string(slot.TransportLocal),
 			ReplaceLease: replaceLease,
 			ReplaceFence: replaceFence,
 			Profile:      slot.Profile(in.Str("profile")),
@@ -531,7 +534,7 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			Kind:            sel.kind,
 			Serial:          sel.serial,
 			DeviceSet:       sel.deviceSet,
-			Transport:       sel.transport,
+			Transport:       string(slot.TransportLocal),
 			Profile:         slot.Profile(in.Str("profile")),
 			ProfileExplicit: in.Given("profile"),
 			Owner:           in.Str("owner"),
@@ -633,9 +636,6 @@ func runRenew(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return registry.Result{}, err
 		}
 	}
-	if !env.Legacy && in.Str("broker") != "" {
-		return runRenewRemote(env, in, leaseID, fence)
-	}
 	mgr, rt, err := managerFor(env)
 	if err != nil {
 		return registry.Result{}, err
@@ -679,9 +679,6 @@ func runRelease(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if leaseID, err = scopedLeaseFromEnv(env); err != nil {
 			return registry.Result{}, err
 		}
-	}
-	if !env.Legacy && in.Str("broker") != "" {
-		return runReleaseRemote(env, in, leaseID, fence)
 	}
 	mgr, rt, err := managerFor(env)
 	if err != nil {
@@ -727,10 +724,36 @@ func runDoctor(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	if !env.Legacy {
-		appendProviderDoctorChecks(rt.StateDir, &res)
+	return ok(res)
+}
+
+func runUnpark(env *registry.Env, in registry.Input) (registry.Result, error) {
+	mgr, rt, err := managerFor(env)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	res, err := mgr.Unpark(context.Background(), rt, slot.UnparkOptions{
+		Serial: in.Arg("slot"),
+		DryRun: in.Bool("dry-run"),
+	})
+	if err != nil {
+		return registry.Result{}, err
 	}
 	return ok(res)
+}
+
+func textUnpark(d any) string {
+	res := d.(slot.UnparkResult)
+	if res.DryRun {
+		if res.WasParked {
+			return fmt.Sprintf("dry-run unpark %s: reverse clean, would clear cleanup_pending", res.Serial)
+		}
+		return fmt.Sprintf("dry-run unpark %s: reverse clean, slot is not parked", res.Serial)
+	}
+	if res.Changed {
+		return fmt.Sprintf("unparked %s (reverse verified clean)", res.Serial)
+	}
+	return fmt.Sprintf("%s is not parked (reverse verified clean)", res.Serial)
 }
 
 func textDoctor(d any) string {

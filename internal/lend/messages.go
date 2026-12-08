@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	// ProtocolVersion is the v2 click-to-lend bootstrap wire protocol version.
-	ProtocolVersion = 2
+	// ProtocolVersion is the v3 click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (spec §3, ALPN device-slot-lend/3).
+	ProtocolVersion = 3
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
 
@@ -130,18 +131,20 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 // mutually pinned TLS 1.3 bootstrap (spec §3). The Provider opens its picker
 // only after reading and verifying every binding of Request.
 type Request struct {
-	Type               string `json:"type"`
-	Version            int    `json:"v"`
-	RID                string `json:"rid"`
-	BrokerID           string `json:"broker_id"`
-	CallerPub          []byte `json:"caller_pub"`
-	RecipientPub       []byte `json:"recipient_pub"`
-	CallerDataPub      []byte `json:"caller_data_pub"`
-	RightsVersion      uint32 `json:"rights_v"`
-	Rights             Rights `json:"rights"`
-	TTLSec             int    `json:"ttl_sec"`
-	AdvisoryCommand    string `json:"advisory_command,omitempty"`
-	OfferExpiresAtUnix int64  `json:"offer_expires_at"`
+	Type               string        `json:"type"`
+	Version            int           `json:"v"`
+	RID                string        `json:"rid"`
+	BrokerID           string        `json:"broker_id"`
+	CallerPub          []byte        `json:"caller_pub"`
+	RecipientPub       []byte        `json:"recipient_pub"`
+	CallerDataPub      []byte        `json:"caller_data_pub"`
+	RightsVersion      uint32        `json:"rights_v"`
+	Rights             Rights        `json:"rights"`
+	TTLSec             int           `json:"ttl_sec"`
+	Transport          TransportMode `json:"transport"`
+	STUN               bool          `json:"stun"`
+	AdvisoryCommand    string        `json:"advisory_command,omitempty"`
+	OfferExpiresAtUnix int64         `json:"offer_expires_at"`
 }
 
 // Validate checks every structural invariant of Request.
@@ -176,6 +179,9 @@ func (r Request) Validate() error {
 	}
 	if r.TTLSec < int(MinLeaseTTL/time.Second) || r.TTLSec > int(MaxLeaseTTL/time.Second) {
 		return envelope.New(envelope.CodeInvalidInput, "lend request ttl_sec %d outside [%d, %d]", r.TTLSec, int(MinLeaseTTL/time.Second), int(MaxLeaseTTL/time.Second))
+	}
+	if !r.Transport.Valid() {
+		return envelope.New(envelope.CodeInvalidInput, "lend request invalid transport %q", r.Transport)
 	}
 	if r.AdvisoryCommand != "" {
 		if why := sanitize.CheckSingleLine(r.AdvisoryCommand, 512); why != "" {
@@ -223,7 +229,7 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 		return nil, err
 	}
 	var b []byte
-	b = append(b, "device-slot-lend-request-v2\x00"...)
+	b = append(b, "device-slot-lend-request-v3\x00"...)
 	b = appendU32(b, uint32(req.Version))
 	b = appendLenStr(b, req.RID)
 	b = appendLenStr(b, req.BrokerID)
@@ -233,6 +239,8 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 	b = appendU32(b, req.RightsVersion)
 	b = appendLenStr(b, string(req.Rights))
 	b = appendU64(b, uint64(req.TTLSec))
+	b = appendLenStr(b, string(req.Transport))
+	b = appendBool(b, req.STUN)
 	b = appendLenStr(b, req.AdvisoryCommand)
 	b = appendU64(b, uint64(req.OfferExpiresAtUnix))
 	sum := sha256.Sum256(b)
@@ -242,21 +250,23 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 // GrantDigestParams holds every value bound into a lend ticket's GrantDigest
 // (Goal 01 BOUNDARIES, spec §3).
 type GrantDigestParams struct {
-	RequestHash   []byte
-	RID           string
-	BrokerID      string
-	CallerPub     []byte // C
-	RecipientPub  []byte // P
-	CallerDataPub []byte // Xc.pub
-	HostDataPub   []byte // Xh.pub
-	HostPubKey    []byte // H
-	Serial        string
-	RightsVersion uint32
-	Rights        Rights
-	LeaseID       string
-	Fence         uint64
-	ExpiresAtUnix int64
-	DataRouteID   string
+	RequestHash        []byte
+	RID                string
+	BrokerID           string
+	CallerPub          []byte // C
+	RecipientPub       []byte // P
+	CallerDataPub      []byte // Xc.pub
+	HostDataPub        []byte // Xh.pub
+	HostPubKey         []byte // H
+	Serial             string
+	RightsVersion      uint32
+	Rights             Rights
+	LeaseID            string
+	Fence              uint64
+	ExpiresAtUnix      int64
+	DataRouteID        string
+	EffectiveTransport TransportMode
+	EffectiveSTUN      bool
 }
 
 // ComputeGrantDigest computes the deterministic SHA-256 commitment carried in
@@ -292,9 +302,12 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires fresh opaque data_route_id")
 	}
+	if !p.EffectiveTransport.Valid() {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid effective_transport")
+	}
 
 	var b []byte
-	b = append(b, "device-slot-lend-grant-v2\x00"...)
+	b = append(b, "device-slot-lend-grant-v3\x00"...)
 	b = appendLenBytes(b, p.RequestHash)
 	b = appendLenStr(b, p.RID)
 	b = appendLenStr(b, p.BrokerID)
@@ -310,6 +323,8 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 	b = appendU64(b, p.Fence)
 	b = appendU64(b, uint64(p.ExpiresAtUnix))
 	b = appendLenStr(b, p.DataRouteID)
+	b = appendLenStr(b, string(p.EffectiveTransport))
+	b = appendBool(b, p.EffectiveSTUN)
 	sum := sha256.Sum256(b)
 	return sum[:], nil
 }
@@ -318,21 +333,24 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 // bootstrap: ephemeral host signing key H, a host-signed ticket committing to
 // GrantDigest, and a fresh opaque /v1/data route id.
 type Grant struct {
-	Type        string         `json:"type"`
-	Version     int            `json:"v"`
-	RID         string         `json:"rid"`
-	BrokerID    string         `json:"broker_id"`
-	HostPubKey  []byte         `json:"host_pub"`
-	Ticket      *tunnel.Ticket `json:"ticket"`
-	DataRouteID string         `json:"data_route_id"`
+	Type               string         `json:"type"`
+	Version            int            `json:"v"`
+	RID                string         `json:"rid"`
+	BrokerID           string         `json:"broker_id"`
+	HostPubKey         []byte         `json:"host_pub"`
+	Ticket             *tunnel.Ticket `json:"ticket"`
+	DataRouteID        string         `json:"data_route_id"`
+	EffectiveTransport TransportMode  `json:"effective_transport"`
+	EffectiveSTUN      bool           `json:"effective_stun"`
 }
 
 // Deny is the Provider's explicit authenticated refusal inside TLS 1.3.
 type Deny struct {
-	Type    string `json:"type"`
-	Version int    `json:"v"`
-	RID     string `json:"rid"`
-	Reason  string `json:"reason,omitempty"`
+	Type    string        `json:"type"`
+	Version int           `json:"v"`
+	RID     string        `json:"rid"`
+	Code    envelope.Code `json:"code,omitempty"`
+	Reason  string        `json:"reason,omitempty"`
 }
 
 // Accept is the Caller's authenticated commitment after verifying Grant.
@@ -346,17 +364,19 @@ type Accept struct {
 
 // GrantSpec specifies host-chosen lease parameters when building a signed Grant.
 type GrantSpec struct {
-	HostID      string
-	Slot        string
-	Serial      string
-	Executor    string
-	LeaseID     string
-	Fence       uint64
-	Rights      Rights // must be a subset of Request.Rights
-	TTL         time.Duration
-	IssuedAt    time.Time
-	DataRouteID string // optional; generated randomly when empty
-	DeviceProps map[string]string
+	HostID         string
+	Slot           string
+	Serial         string
+	Executor       string
+	LeaseID        string
+	Fence          uint64
+	Rights         Rights // must be a subset of Request.Rights
+	TTL            time.Duration
+	IssuedAt       time.Time
+	DataRouteID    string        // optional; generated randomly when empty
+	OwnerTransport TransportMode // optional; defaults to TransportAuto
+	OwnerSTUN      *bool         // optional; defaults to true
+	DeviceProps    map[string]string
 }
 
 // BuildSignedGrant mints fresh per-lend host signing key H and tunnel key Xh,
@@ -373,6 +393,15 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 	if spec.TTL < MinLeaseTTL || spec.TTL > MaxLeaseTTL || spec.TTL > time.Duration(req.TTLSec)*time.Second {
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "granted ttl %s exceeds requested ttl %ds", spec.TTL, req.TTLSec)
 	}
+	effTransport, err := IntersectTransport(req.Transport, spec.OwnerTransport)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ownerSTUN := true
+	if spec.OwnerSTUN != nil {
+		ownerSTUN = *spec.OwnerSTUN
+	}
+	effSTUN := IntersectSTUN(req.STUN, ownerSTUN)
 	caps, err := spec.Rights.Capabilities()
 	if err != nil {
 		return nil, nil, nil, err
@@ -419,21 +448,23 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 	}
 
 	digest, err := ComputeGrantDigest(GrantDigestParams{
-		RequestHash:   reqHash,
-		RID:           req.RID,
-		BrokerID:      req.BrokerID,
-		CallerPub:     req.CallerPub,
-		RecipientPub:  req.RecipientPub,
-		CallerDataPub: req.CallerDataPub,
-		HostDataPub:   hostEphPriv.PublicKey().Bytes(),
-		HostPubKey:    hostPub,
-		Serial:        spec.Serial,
-		RightsVersion: RightsVersion,
-		Rights:        spec.Rights,
-		LeaseID:       spec.LeaseID,
-		Fence:         spec.Fence,
-		ExpiresAtUnix: expiresUnix,
-		DataRouteID:   dataRouteID,
+		RequestHash:        reqHash,
+		RID:                req.RID,
+		BrokerID:           req.BrokerID,
+		CallerPub:          req.CallerPub,
+		RecipientPub:       req.RecipientPub,
+		CallerDataPub:      req.CallerDataPub,
+		HostDataPub:        hostEphPriv.PublicKey().Bytes(),
+		HostPubKey:         hostPub,
+		Serial:             spec.Serial,
+		RightsVersion:      RightsVersion,
+		Rights:             spec.Rights,
+		LeaseID:            spec.LeaseID,
+		Fence:              spec.Fence,
+		ExpiresAtUnix:      expiresUnix,
+		DataRouteID:        dataRouteID,
+		EffectiveTransport: effTransport,
+		EffectiveSTUN:      effSTUN,
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -464,13 +495,15 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		return nil, nil, nil, err
 	}
 	grant := &Grant{
-		Type:        msgTypeGrant,
-		Version:     ProtocolVersion,
-		RID:         req.RID,
-		BrokerID:    req.BrokerID,
-		HostPubKey:  hostPub,
-		Ticket:      tk,
-		DataRouteID: dataRouteID,
+		Type:               msgTypeGrant,
+		Version:            ProtocolVersion,
+		RID:                req.RID,
+		BrokerID:           req.BrokerID,
+		HostPubKey:         hostPub,
+		Ticket:             tk,
+		DataRouteID:        dataRouteID,
+		EffectiveTransport: effTransport,
+		EffectiveSTUN:      effSTUN,
 	}
 	return grant, hostPriv, hostEphPriv, nil
 }
@@ -492,6 +525,15 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 	}
 	if sanitize.Check(sanitize.ID, grant.DataRouteID) != "" || grant.DataRouteID == req.RID {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid or non-fresh data_route_id in lend grant")
+	}
+	if !grant.EffectiveTransport.Valid() {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport %q in lend grant", grant.EffectiveTransport)
+	}
+	if req.Transport != TransportAuto && grant.EffectiveTransport != req.Transport {
+		return envelope.New(envelope.CodeCapabilityUnsupported, "lend grant effective_transport %q conflicts with requested %q", grant.EffectiveTransport, req.Transport)
+	}
+	if !req.STUN && grant.EffectiveSTUN {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant enabled effective_stun despite caller disabling stun")
 	}
 	if grant.Ticket == nil {
 		return envelope.New(envelope.CodeTicketInvalid, "lend grant missing ticket")
@@ -539,21 +581,23 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 		return err
 	}
 	wantDigest, err := ComputeGrantDigest(GrantDigestParams{
-		RequestHash:   reqHash,
-		RID:           req.RID,
-		BrokerID:      req.BrokerID,
-		CallerPub:     req.CallerPub,
-		RecipientPub:  req.RecipientPub,
-		CallerDataPub: req.CallerDataPub,
-		HostDataPub:   tk.HostEphPubKey,
-		HostPubKey:    grant.HostPubKey,
-		Serial:        tk.Serial,
-		RightsVersion: tk.RightsVersion,
-		Rights:        grantedRights,
-		LeaseID:       tk.LeaseID,
-		Fence:         tk.Fence,
-		ExpiresAtUnix: tk.ExpiresAtUnix,
-		DataRouteID:   grant.DataRouteID,
+		RequestHash:        reqHash,
+		RID:                req.RID,
+		BrokerID:           req.BrokerID,
+		CallerPub:          req.CallerPub,
+		RecipientPub:       req.RecipientPub,
+		CallerDataPub:      req.CallerDataPub,
+		HostDataPub:        tk.HostEphPubKey,
+		HostPubKey:         grant.HostPubKey,
+		Serial:             tk.Serial,
+		RightsVersion:      tk.RightsVersion,
+		Rights:             grantedRights,
+		LeaseID:            tk.LeaseID,
+		Fence:              tk.Fence,
+		ExpiresAtUnix:      tk.ExpiresAtUnix,
+		DataRouteID:        grant.DataRouteID,
+		EffectiveTransport: grant.EffectiveTransport,
+		EffectiveSTUN:      grant.EffectiveSTUN,
 	})
 	if err != nil {
 		return err
@@ -718,6 +762,13 @@ func decodeStrictJSON(raw []byte, dst any) error {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "trailing data in bootstrap JSON")
 	}
 	return nil
+}
+
+func appendBool(b []byte, v bool) []byte {
+	if v {
+		return append(b, 1)
+	}
+	return append(b, 0)
 }
 
 func appendU32(b []byte, v uint32) []byte {

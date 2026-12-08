@@ -100,8 +100,6 @@ type Ticket struct {
 	IssuedAtUnix  int64             `json:"issued_at"`
 	ExpiresAtUnix int64             `json:"expires_at"`
 	TransportID   uint64            `json:"transport_id"`
-	DirectAddr    string            `json:"direct_addr,omitempty"`
-	DirectNodeKey string            `json:"direct_node_key,omitempty"`
 	DeviceProps   map[string]string `json:"device_props,omitempty"`
 	RightsVersion uint32            `json:"rights_v,omitempty"`
 	Rights        string            `json:"rights,omitempty"`
@@ -325,15 +323,7 @@ func canonicalTicketPayload(t *Ticket) []byte {
 		b = appendLenStr(b, k)
 		b = appendLenStr(b, t.DeviceProps[k])
 	}
-	// Preserve exact Goal 04 v1 canonical bytes for relay-only tickets; bind
-	// direct endpoint metadata via a domain-separated suffix only when present.
-	if t.DirectAddr != "" || t.DirectNodeKey != "" {
-		b = append(b, "direct-v1\x00"...)
-		b = appendLenStr(b, t.DirectAddr)
-		b = appendLenStr(b, t.DirectNodeKey)
-	}
-	// Preserve exact v1 canonical bytes for pool-mode tickets; bind explicit
-	// versioned lend rights via a domain-separated suffix only when present.
+	// Bind explicit versioned lend rights via a domain-separated suffix when present.
 	if t.RightsVersion != 0 || t.Rights != "" {
 		b = append(b, "lend-rights-v1\x00"...)
 		b = appendUint32(b, t.RightsVersion)

@@ -6,7 +6,6 @@ cd "$ROOT_DIR"
 
 DIST_DIR="${DIST_DIR:-dist}"
 DIST_TARGETS="${DIST_TARGETS:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64}"
-TSNET_BUILD_TAGS="${TSNET_BUILD_TAGS:?TSNET_BUILD_TAGS must be set}"
 
 if [[ -z "$DIST_DIR" || "$DIST_DIR" == "/" ]]; then
   echo "make dist: refusing unsafe DIST_DIR=${DIST_DIR:?}" >&2
@@ -73,7 +72,7 @@ for target in $DIST_TARGETS; do
 
   echo "building ${pkg_name}..."
   CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-    go build -trimpath -tags "$TSNET_BUILD_TAGS" -ldflags "$LDFLAGS" \
+    go build -trimpath -ldflags "$LDFLAGS" \
     -o "${pkg_dir}/device-slot" ./cmd/device-slot
   chmod 0755 "${pkg_dir}/device-slot"
   ln -s device-slot "${pkg_dir}/adb-slot"

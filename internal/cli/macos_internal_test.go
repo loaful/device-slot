@@ -20,9 +20,7 @@ func TestEmbeddedAppleScriptsCompile(t *testing.T) {
 	}
 	dir := t.TempDir()
 	for name, src := range map[string]string{
-		"dialog": approvalDialogScript,
-		"notify": notificationScript,
-		"info":   infoDialogScript,
+		"info": infoDialogScript,
 	} {
 		out, err := exec.Command("/usr/bin/osacompile", "-o", filepath.Join(dir, name+".scpt"), "-e", src).CombinedOutput()
 		if err != nil {
@@ -38,14 +36,6 @@ func TestEmbeddedAppleScriptsCompile(t *testing.T) {
 // osascript only as argv items after the constant script and version token.
 func TestDialogArgsKeepDataOutOfScriptText(t *testing.T) {
 	hostile := `" & (do shell script "touch /tmp/pwned") & "`
-	args := dialogArgs(approvalDialog{Title: approvalDialogTitle, Body: hostile, ApproveLabel: "Approve", GiveUpSec: 30})
-	if args[0] != "-e" || args[1] != approvalDialogScript || args[2] != dialogScriptToken || args[4] != hostile {
-		t.Fatalf("dialog argv %q", args)
-	}
-	nargs := notificationArgs(notification{Title: "t", Subtitle: "s", Body: hostile})
-	if nargs[0] != "-e" || nargs[1] != notificationScript || nargs[2] != notifyScriptToken || nargs[5] != hostile {
-		t.Fatalf("notification argv %q", nargs)
-	}
 	iargs := infoDialogArgs("title", hostile)
 	if iargs[0] != "-e" || iargs[1] != infoDialogScript || iargs[2] != infoDialogScriptToken || iargs[4] != hostile {
 		t.Fatalf("info dialog argv %q", iargs)

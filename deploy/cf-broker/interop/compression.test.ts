@@ -57,8 +57,15 @@ const w :Workerd.Worker = (
   modules = [ (name = "index.js", esModule = embed "out/index.js") ],
   compatibilityDate = ${JSON.stringify(compatDate)},
   compatibilityFlags = [${flags.map((f) => JSON.stringify(f)).join(", ")}],
-  bindings = [ (name = "CONTROL", durableObjectNamespace = "ControlBroker"), (name = "PATH_PREFIX", text = "/slot") ],
-  durableObjectNamespaces = [ (className = "ControlBroker", uniqueKey = "cfb-control", enableSql = true) ],
+  bindings = [
+    (name = "LEDGER", durableObjectNamespace = "ChannelLedger"),
+    (name = "DATA", durableObjectNamespace = "DataChannel"),
+    (name = "PATH_PREFIX", text = "/slot")
+  ],
+  durableObjectNamespaces = [
+    (className = "ChannelLedger", uniqueKey = "cfb-ledger", enableSql = true),
+    (className = "DataChannel", uniqueKey = "cfb-data", enableSql = true)
+  ],
   durableObjectStorage = (localDisk = "dodisk"),
 );
 `,
@@ -79,14 +86,13 @@ const w :Workerd.Worker = (
   }
 }
 
-async function probe(port: number): Promise<{ extensions: string | undefined; first: string }> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/slot/v1/control`, { perMessageDeflate: true });
-  const first = new Promise<string>((res) => ws.once("message", (d) => res(String(d))));
+async function probe(port: number, path: string): Promise<{ extensions: string | undefined }> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { perMessageDeflate: true });
   const upgrade = await new Promise<{ headers: Record<string, string> }>((res, rej) => {
     ws.once("upgrade", res);
     ws.once("error", rej);
   });
-  const out = { extensions: upgrade.headers["sec-websocket-extensions"], first: await first };
+  const out = { extensions: upgrade.headers["sec-websocket-extensions"] };
   ws.close();
   return out;
 }
@@ -97,13 +103,16 @@ describe("WebSocket compression on the production runtime", () => {
   });
 
   it("never negotiates permessage-deflate with the tracked flags, even when offered", async () => {
-    const r = await probe(await serve(compatFlags));
-    expect(r.extensions).toBeUndefined();
-    expect(JSON.parse(r.first).type).toBe("challenge");
+    const port = await serve(compatFlags);
+    const dataProbe = await probe(port, "/slot/v1/data?lease_id=sl-nocomp&channel=c0&role=caller");
+    expect(dataProbe.extensions).toBeUndefined();
+    const lendProbe = await probe(port, "/slot/v1/lend?id=00000000000000000000000000000001&role=caller");
+    expect(lendProbe.extensions).toBeUndefined();
   });
 
   it("would negotiate it without the flag (the probe can see a negotiation)", async () => {
-    const r = await probe(await serve(compatFlags.filter((f) => f !== "no_web_socket_compression")));
-    expect(r.extensions).toMatch(/^permessage-deflate/);
+    const port = await serve(compatFlags.filter((f) => f !== "no_web_socket_compression"));
+    const dataProbe = await probe(port, "/slot/v1/data?lease_id=sl-comp&channel=c0&role=caller");
+    expect(dataProbe.extensions).toMatch(/^permessage-deflate/);
   });
 });

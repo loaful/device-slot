@@ -1,7 +1,7 @@
-# Routing-only device-slot broker on Cloudflare Workers + SQLite-backed
-# Durable Objects. Keep account ids, routes, and custom domains out of this
-# tracked file: put them in wrangler.local.toml (git-ignored) or pass them on
-# the command line (see README.md).
+# Routing-only click-to-lend device-slot broker on Cloudflare Workers +
+# SQLite-backed Durable Objects. Keep account ids, routes, and custom domains
+# out of this tracked file: put them in wrangler.local.toml (git-ignored) or
+# pass them on the command line (see README.md).
 name = "device-slot-broker"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
@@ -12,7 +12,6 @@ workers_dev = true
 
 [vars]
 PATH_PREFIX = "/slot"
-REQUIRE_CALLER_AUTH = "true"
 # Data-channel guardrails against runaway streams on the Free plan
 # (0 disables one; see README.md).
 DATA_MAX_LIFETIME_SEC = "14400"
@@ -20,11 +19,12 @@ DATA_IDLE_TIMEOUT_SEC = "3600"
 DATA_MAX_BYTES = "1073741824"
 DATA_MAX_FRAMES = "200000"
 
+# Singleton broker status and quota ledger for /v1/lend and /v1/data.
 [[durable_objects.bindings]]
-name = "CONTROL"
-class_name = "ControlBroker"
+name = "LEDGER"
+class_name = "ChannelLedger"
 
-# One object per `<lease_id>/<channel>` data splice.
+# One object per `<lease_id>/<channel>` data splice or `/lend/<rid>` rendezvous.
 [[durable_objects.bindings]]
 name = "DATA"
 class_name = "DataChannel"
@@ -38,3 +38,8 @@ new_sqlite_classes = ["ControlBroker"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["DataChannel"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["ChannelLedger"]
+deleted_classes = ["ControlBroker"]

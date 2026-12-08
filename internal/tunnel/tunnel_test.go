@@ -30,7 +30,6 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
-	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -393,7 +392,7 @@ func makePairKeys(t *testing.T) (hostPub ed25519.PublicKey, hostPriv ed25519.Pri
 	return
 }
 
-func startTunnelStack(t *testing.T, brokerURL string, mode tunnel.MuxMode, fake *fakeUpstreamADB, leaseID string, fence uint64, ttl time.Duration, hostPriv ed25519.PrivateKey, callerPub ed25519.PublicKey, callerPriv ed25519.PrivateKey) (*adbbridge.HostBridge, *tunnel.HostSession, *tunnel.RemoteSession, *tunnel.Ticket) {
+func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, leaseID string, fence uint64, ttl time.Duration, hostPriv ed25519.PrivateKey, callerPub ed25519.PublicKey, callerPriv ed25519.PrivateKey) (*adbbridge.HostBridge, *tunnel.HostSession, *tunnel.RemoteSession, *tunnel.Ticket) {
 	t.Helper()
 	hostEph, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
@@ -472,21 +471,21 @@ func startTunnelStack(t *testing.T, brokerURL string, mode tunnel.MuxMode, fake 
 				}
 				return nil
 			},
-		}, tunnel.MuxConfig{Mode: mode, DialData: dialer})
+		}, tunnel.MuxConfig{DialData: dialer})
 		hostCh <- res{tr, derr}
 	}()
 
 	callerTr, err := tunnel.DialCallerTransport(ctx, tk, tunnel.CallerAuth{
 		Ed25519Priv:     callerPriv,
 		ExpectedHostPub: hostPriv.Public().(ed25519.PublicKey),
-	}, tunnel.MuxConfig{Mode: mode, DialData: dialer})
+	}, tunnel.MuxConfig{DialData: dialer})
 	if err != nil {
-		t.Fatalf("DialCallerTransport(%s): %v", mode, err)
+		t.Fatalf("DialCallerTransport: %v", err)
 	}
 	hr := <-hostCh
 	if hr.err != nil {
 		_ = callerTr.Close()
-		t.Fatalf("DialHostTransport(%s): %v", mode, hr.err)
+		t.Fatalf("DialHostTransport: %v", hr.err)
 	}
 	hostSess := tunnel.ServeHostSession(bridge, hr.tr)
 	remoteSess := tunnel.NewRemoteSession(tk, callerTr)
@@ -499,8 +498,8 @@ func startTunnelStack(t *testing.T, brokerURL string, mode tunnel.MuxMode, fake 
 // refused. Exercised on BOTH yamux and conn-per-stream multiplexers.
 func TestTunnelE2E(t *testing.T) {
 	adbBin := requireRealADB(t)
-	for _, mode := range []tunnel.MuxMode{tunnel.MuxYamux, tunnel.MuxConnPerStream} {
-		t.Run(string(mode), func(t *testing.T) {
+	for _, mode := range []string{"smux"} {
+		t.Run(mode, func(t *testing.T) {
 			siteRoot, brokerURL, _ := startSharedPortBrokerProxy(t, nil)
 
 			// Confirm another website shares the exact same reverse-proxy port.
@@ -516,7 +515,7 @@ func TestTunnelE2E(t *testing.T) {
 
 			fake := startFakeUpstreamADB(t, "DEV-TUN-01")
 			hostPub, hostPriv, alicePub, alicePriv := makePairKeys(t)
-			bridge, hostSess, remoteSess, tk := startTunnelStack(t, brokerURL, mode, fake, "sl-e2e-"+string(mode[:3]), 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+			bridge, hostSess, remoteSess, tk := startTunnelStack(t, brokerURL, fake, "sl-e2e-"+mode[:3], 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 			defer func() {
 				_ = remoteSess.Close()
 				_ = hostSess.Revoke(envelope.CodeLeaseExpired)
@@ -728,15 +727,15 @@ func TestTunnelE2E(t *testing.T) {
 //     to the caller rather than reporting clean removal.
 func TestTunnelReverseCancelReconciliation(t *testing.T) {
 	adbBin := requireRealADB(t)
-	for _, mode := range []tunnel.MuxMode{tunnel.MuxYamux, tunnel.MuxConnPerStream} {
-		t.Run(string(mode)+"/CleanRollback", func(t *testing.T) {
+	for _, mode := range []string{"smux"} {
+		t.Run(mode+"/CleanRollback", func(t *testing.T) {
 			_, brokerURL, _ := startSharedPortBrokerProxy(t, nil)
 			fake := startFakeUpstreamADB(t, "DEV-REV-01")
 			fake.holdReverseReply = make(chan struct{})
 			fake.reverseInstalled = make(chan uint16, 4)
 
 			_, hostPriv, alicePub, alicePriv := makePairKeys(t)
-			bridge, hostSess, remoteSess, tk := startTunnelStack(t, brokerURL, mode, fake, "sl-revc-"+string(mode[:3]), 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+			bridge, hostSess, remoteSess, tk := startTunnelStack(t, brokerURL, fake, "sl-revc-"+mode[:3], 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 			defer func() {
 				_ = remoteSess.Close()
 				_ = hostSess.Revoke(envelope.CodeLeaseExpired)
@@ -846,7 +845,7 @@ func TestTunnelReverseCancelReconciliation(t *testing.T) {
 			}
 		})
 
-		t.Run(string(mode)+"/UnconfirmedCleanupPropagatesCleanupPending", func(t *testing.T) {
+		t.Run(mode+"/UnconfirmedCleanupPropagatesCleanupPending", func(t *testing.T) {
 			_, brokerURL, _ := startSharedPortBrokerProxy(t, nil)
 			fake := startFakeUpstreamADB(t, "DEV-REV-02")
 			fake.holdReverseReply = make(chan struct{})
@@ -854,7 +853,7 @@ func TestTunnelReverseCancelReconciliation(t *testing.T) {
 			fake.failReverseKillPort = 8124
 
 			_, hostPriv, alicePub, alicePriv := makePairKeys(t)
-			bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, mode, fake, "sl-revp-"+string(mode[:3]), 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+			bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, fake, "sl-revp-"+mode[:3], 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 			defer func() {
 				_ = remoteSess.Close()
 				_ = hostSess.Revoke(envelope.CodeLeaseExpired)
@@ -884,68 +883,6 @@ func TestTunnelReverseCancelReconciliation(t *testing.T) {
 			}
 			if !bridge.CleanupPending() {
 				t.Fatal("host bridge did not park slot as cleanup_pending")
-			}
-		})
-	}
-
-	// S1-01 regression: fault on final commit ACK delivery AND fault on host
-	// final confirmation delivery over conn-per-stream MUST both fail OpenReverse
-	// and leave ZERO device reverse mapping behind!
-	for _, tc := range []struct {
-		name      string
-		corruptCh string
-		corruptDr string
-		corruptCt uint64
-		port      uint16
-	}{
-		{
-			name:      "DroppedCommitACK",
-			corruptCh: "c-1",
-			corruptDr: "c2h",
-			corruptCt: 2, // 1=open_reverse req, 2=caller commit ACK
-			port:      8131,
-		},
-		{
-			name:      "LostFinalConfirmation",
-			corruptCh: "c-1",
-			corruptDr: "h2c",
-			corruptCt: 2, // 1=host ready OK, 2=host final commit confirmation
-			port:      8132,
-		},
-	} {
-		t.Run("conn-per-stream/"+tc.name, func(t *testing.T) {
-			obs := &faultObserver{
-				corruptChannel: tc.corruptCh,
-				corruptDir:     tc.corruptDr,
-				corruptCounter: tc.corruptCt,
-			}
-			_, brokerURL, _ := startSharedPortBrokerProxy(t, obs)
-			fake := startFakeUpstreamADB(t, "DEV-REV-CMT")
-			_, hostPriv, alicePub, alicePriv := makePairKeys(t)
-			bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, tunnel.MuxConnPerStream, fake, "sl-rcmt-"+tc.name[:4], 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
-			defer func() {
-				_ = remoteSess.Close()
-				_ = hostSess.Revoke(envelope.CodeLeaseExpired)
-				_ = bridge.Close()
-			}()
-
-			err := remoteSess.OpenReverse(context.Background(), tc.port, func(c io.ReadWriteCloser) { _ = c.Close() })
-			if err == nil {
-				t.Fatalf("OpenReverse(%d) reported nil success despite %s (device present=%v)", tc.port, tc.name, fake.reverseSocket(tc.port) != "")
-			}
-			obs.mu.Lock()
-			hit := obs.corruptedMatch
-			obs.mu.Unlock()
-			if !hit {
-				t.Fatalf("fault observer did not intercept %s (%s %s counter=%d)", tc.name, tc.corruptCh, tc.corruptDr, tc.corruptCt)
-			}
-			// Host MUST have rolled back or reconciled the device mapping cleanly!
-			ports, lerr := remoteSess.ListReverse(context.Background())
-			if lerr != nil {
-				t.Fatalf("ListReverse after %s: %v", tc.name, lerr)
-			}
-			if len(ports) != 0 || fake.reverseSocket(tc.port) != "" {
-				t.Fatalf("orphaned mapping survived %s: hostPorts=%v devSock=%q", tc.name, ports, fake.reverseSocket(tc.port))
 			}
 		})
 	}
@@ -1035,8 +972,6 @@ func (o *faultObserver) OnDataFrame(leaseID, channel, direction string, raw []by
 	}
 	return nil, false
 }
-
-func (o *faultObserver) OnControlRoute(string, *relayproto.ControlMessage) {}
 
 // TestTunnelDroppedFrameRejectedBeforeEOF verifies S1-02: dropping an
 // intermediate frame before CloseWrite causes the receiver to fail with an
@@ -1300,13 +1235,13 @@ func TestTunnelDisklessHandshakeAndRxBufFenceCheck(t *testing.T) {
 // restart, stale-frame replay, and synchronous joining of reverse callbacks
 // blocked on a stalled data rendezvous.
 func TestTunnelBarrier(t *testing.T) {
-	for _, mode := range []tunnel.MuxMode{tunnel.MuxYamux, tunnel.MuxConnPerStream} {
-		t.Run("PreemptionUnderBrokerPartition/"+string(mode), func(t *testing.T) {
+	for _, mode := range []string{"smux"} {
+		t.Run("PreemptionUnderBrokerPartition/"+mode, func(t *testing.T) {
 			_, brokerURL, srv := startSharedPortBrokerProxy(t, nil)
 			fake := startFakeUpstreamADB(t, "DEV-BAR-01")
 			_, hostPriv, alicePub, alicePriv := makePairKeys(t)
 
-			bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, mode, fake, "sl-bp-"+string(mode[:3]), 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+			bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, fake, "sl-bp-"+mode[:3], 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 			defer remoteSess.Close()
 			defer hostSess.Close()
 
@@ -1368,12 +1303,12 @@ func TestTunnelBarrier(t *testing.T) {
 			_ = bridge
 		})
 
-		t.Run("ReverseCallbackBlockedRendezvousJoinedBeforeRevokeReturns/"+string(mode), func(t *testing.T) {
+		t.Run("ReverseCallbackBlockedRendezvousJoinedBeforeRevokeReturns/"+mode, func(t *testing.T) {
 			_, brokerURL, srv := startSharedPortBrokerProxy(t, nil)
 			fake := startFakeUpstreamADB(t, "DEV-BAR-REV")
 			_, hostPriv, alicePub, alicePriv := makePairKeys(t)
 
-			_, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, mode, fake, "sl-brev-"+string(mode[:3]), 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+			_, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, fake, "sl-brev-"+mode[:3], 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 			defer remoteSess.Close()
 
 			if err := remoteSess.OpenReverse(context.Background(), 18222, func(c io.ReadWriteCloser) {
@@ -1425,7 +1360,7 @@ func TestTunnelBarrier(t *testing.T) {
 		fake := startFakeUpstreamADB(t, "DEV-BAR-02")
 		_, hostPriv, alicePub, alicePriv := makePairKeys(t)
 
-		bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, tunnel.MuxYamux, fake, "sl-bar-exp", 1, 1500*time.Millisecond, hostPriv, alicePub, alicePriv)
+		bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, fake, "sl-bar-exp", 1, 1500*time.Millisecond, hostPriv, alicePub, alicePriv)
 		defer remoteSess.Close()
 		defer hostSess.Close()
 
@@ -1474,7 +1409,7 @@ func TestTunnelBarrier(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, hostSess1, remoteSess1, oldTicket := startTunnelStack(t, brokerURL, tunnel.MuxYamux, fake, "sl-bar-rst1", f1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+		_, hostSess1, remoteSess1, oldTicket := startTunnelStack(t, brokerURL, fake, "sl-bar-rst1", f1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 
 		st1, err := remoteSess1.OpenService(context.Background(), "shell:echo gen1")
 		if err != nil {
@@ -1491,7 +1426,7 @@ func TestTunnelBarrier(t *testing.T) {
 			t.Fatalf("persisted fence after restart = %d (err=%v), want > %d", f2, err, f1)
 		}
 
-		bridge2, hostSess2, remoteSess2, _ := startTunnelStack(t, brokerURL, tunnel.MuxYamux, fake, "sl-bar-rst2", f2, 2*time.Minute, hostPriv, alicePub, alicePriv)
+		bridge2, hostSess2, remoteSess2, _ := startTunnelStack(t, brokerURL, fake, "sl-bar-rst2", f2, 2*time.Minute, hostPriv, alicePub, alicePriv)
 		defer remoteSess2.Close()
 		defer hostSess2.Revoke(envelope.CodeLeaseExpired)
 		defer bridge2.Close()
@@ -1552,7 +1487,7 @@ func TestTunnelBarrier(t *testing.T) {
 		fake := startFakeUpstreamADB(t, "DEV-BAR-04")
 		_, hostPriv, alicePub, alicePriv := makePairKeys(t)
 
-		bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, tunnel.MuxYamux, fake, "sl-bar-replay", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+		bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, fake, "sl-bar-replay", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 		defer remoteSess.Close()
 		defer hostSess.Revoke(envelope.CodeLeaseExpired)
 		defer bridge.Close()
@@ -1593,7 +1528,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		fake := startFakeUpstreamADB(t, "DEV-SEC-01")
 		_, hostPriv, alicePub, alicePriv := makePairKeys(t)
 
-		bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, tunnel.MuxYamux, fake, "sl-sec-ciph", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+		bridge, hostSess, remoteSess, _ := startTunnelStack(t, brokerURL, fake, "sl-sec-ciph", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 		defer remoteSess.Close()
 		defer hostSess.Revoke(envelope.CodeLeaseExpired)
 		defer bridge.Close()
@@ -1825,7 +1760,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		fake1 := startFakeUpstreamADB(t, "DEV-SEC-02")
 		_, hostPriv, alicePub, alicePriv := makePairKeys(t)
 
-		bridge1, hostSess1, remoteSess1, _ := startTunnelStack(t, brokerURL1, tunnel.MuxYamux, fake1, "sl-sec-hdr", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+		bridge1, hostSess1, remoteSess1, _ := startTunnelStack(t, brokerURL1, fake1, "sl-sec-hdr", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 		st1, err1 := remoteSess1.OpenService(context.Background(), "shell:echo tampered-hdr")
 		if err1 == nil {
 			_, err1 = io.ReadAll(st1)
@@ -1842,7 +1777,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		obsTag := &faultObserver{tamperCiphertext: true}
 		_, brokerURL2, _ := startSharedPortBrokerProxy(t, obsTag)
 		fake2 := startFakeUpstreamADB(t, "DEV-SEC-03")
-		bridge2, hostSess2, remoteSess2, _ := startTunnelStack(t, brokerURL2, tunnel.MuxYamux, fake2, "sl-sec-aead", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
+		bridge2, hostSess2, remoteSess2, _ := startTunnelStack(t, brokerURL2, fake2, "sl-sec-aead", 1, 2*time.Minute, hostPriv, alicePub, alicePriv)
 		st2, err2 := remoteSess2.OpenService(context.Background(), "shell:echo tampered-aead")
 		if err2 == nil {
 			_, err2 = io.ReadAll(st2)

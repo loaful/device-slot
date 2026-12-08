@@ -32,9 +32,8 @@ const (
 	frameTypeData      = 1
 	frameTypeEOF       = 2
 	frameTypeClose     = 3
-	maxFramePayload    = 64 * 1024
+	maxFramePayload    = 128 * 1024
 	maxWireMessageSize = 512 * 1024
-	handshakeTimeout   = 10 * time.Second
 )
 
 // FenceCheck verifies that (leaseID, fence) is still the live active
@@ -157,6 +156,28 @@ func (d *DualDeadline) Check() error {
 	return nil
 }
 
+// WithGrace derives a bounded DualDeadline anchored at the same creation
+// instant on both wall and monotonic clocks, extended by grace. Used by the
+// independent ctl lane so authenticated terminal notices and acks can complete
+// immediately after the data barrier closes on lease expiry (spec §5.3).
+func (d *DualDeadline) WithGrace(grace time.Duration) *DualDeadline {
+	if d == nil || d.expiresWall.IsZero() {
+		return nil
+	}
+	if grace < 0 {
+		grace = 0
+	}
+	return &DualDeadline{
+		leaseID:     d.leaseID,
+		expiresWall: d.expiresWall.Add(grace),
+		createdAt:   d.createdAt,
+		createdMono: d.createdMono,
+		ttl:         d.ttl + grace,
+		nowWall:     d.nowWall,
+		nowMono:     d.nowMono,
+	}
+}
+
 // CallerAuth carries the caller's cryptographic credentials for the end-to-end
 // tunnel handshake. Exactly one of Ed25519Priv (enrolled principal) or
 // DisklessX25519Priv (memory-only approved request key) must be populated.
@@ -171,17 +192,23 @@ type CallerAuth struct {
 	// the SAS-bound host public key for diskless approval, S1-03).
 	ExpectedHostPub ed25519.PublicKey
 	// CheckDeadline optionally enforces wall+monotonic deadline expiry before
-	// every read and write frame on the caller side (v0.3.0 spec §8).
+	// every read and write frame on the caller data lane (v0.3.0 spec §8).
 	CheckDeadline DeadlineCheck
+	// CtlCheckDeadline optionally enforces a bounded wall+monotonic deadline on
+	// the independent ctl lane (allowing bounded terminal delivery after data
+	// barrier expiry per spec §5.3). Defaults to CheckDeadline when nil.
+	CtlCheckDeadline DeadlineCheck
 }
 
 // HostAuth carries the host's cryptographic credentials for one live lease.
 type HostAuth struct {
-	Ticket        *Ticket
-	HostPriv      ed25519.PrivateKey
-	HostEphPriv   *ecdh.PrivateKey
-	CheckFence    FenceCheck
-	CheckDeadline DeadlineCheck
+	Ticket           *Ticket
+	HostPriv         ed25519.PrivateKey
+	HostEphPriv      *ecdh.PrivateKey
+	CheckFence       FenceCheck
+	CheckDeadline    DeadlineCheck
+	CtlCheckFence    FenceCheck    // generation-only check for ctl lane (independent of bridge.CheckActive, spec §5.3)
+	CtlCheckDeadline DeadlineCheck // bounded deadline for ctl lane; defaults to CheckDeadline when nil
 }
 
 type wsClientHello struct {
@@ -223,25 +250,44 @@ func GenerateX25519Keypair() (*ecdh.PrivateKey, error) {
 }
 
 // frameConn abstracts a message-framed bidirectional connection (either a
-// WebSocket over the Goal 04 relay or a length-prefixed stream over a Goal 05
-// direct tsnet netstack connection). Both carry identical X25519 + HKDF-SHA256
-// + AES-256-GCM handshakes and fenced frames.
+// WebSocket over the relay or a length-prefixed bidirectional stream). Both
+// carry identical X25519 + HKDF-SHA256 + AES-256-GCM handshakes and fenced frames.
 type frameConn interface {
 	SetReadLimit(limit int64)
 	ReadMessage(ctx context.Context) ([]byte, error)
 	WriteMessage(ctx context.Context, p []byte) error
 	CloseNow() error
+	LastCloseCode() int
 }
 
 type wsFrameConn struct {
-	ws *websocket.Conn
+	ws        *websocket.Conn
+	closeCode atomic.Int32
 }
 
-func (w wsFrameConn) SetReadLimit(limit int64) { w.ws.SetReadLimit(limit) }
+func newWSFrameConn(ws *websocket.Conn) *wsFrameConn {
+	return &wsFrameConn{ws: ws}
+}
 
-func (w wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
+func (w *wsFrameConn) SetReadLimit(limit int64) { w.ws.SetReadLimit(limit) }
+
+func (w *wsFrameConn) recordCloseErr(err error) {
+	if err == nil {
+		return
+	}
+	if code := websocket.CloseStatus(err); code != -1 {
+		w.closeCode.CompareAndSwap(0, int32(code))
+	}
+}
+
+func (w *wsFrameConn) LastCloseCode() int {
+	return int(w.closeCode.Load())
+}
+
+func (w *wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
 	msgType, raw, err := w.ws.Read(ctx)
 	if err != nil {
+		w.recordCloseErr(err)
 		return nil, err
 	}
 	if msgType != websocket.MessageBinary {
@@ -250,11 +296,15 @@ func (w wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
 	return raw, nil
 }
 
-func (w wsFrameConn) WriteMessage(ctx context.Context, p []byte) error {
-	return w.ws.Write(ctx, websocket.MessageBinary, p)
+func (w *wsFrameConn) WriteMessage(ctx context.Context, p []byte) error {
+	err := w.ws.Write(ctx, websocket.MessageBinary, p)
+	if err != nil {
+		w.recordCloseErr(err)
+	}
+	return err
 }
 
-func (w wsFrameConn) CloseNow() error { return w.ws.CloseNow() }
+func (w *wsFrameConn) CloseNow() error { return w.ws.CloseNow() }
 
 type netFrameConn struct {
 	conn      net.Conn
@@ -377,6 +427,15 @@ func (n *netFrameConn) CloseNow() error {
 	return n.conn.Close()
 }
 
+func (n *netFrameConn) CloseWrite() error {
+	if cw, ok := n.conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (n *netFrameConn) LastCloseCode() int { return 0 }
+
 // HandshakeCaller performs the mutually authenticated X25519 + HKDF-SHA256
 // handshake on a dialed data WebSocket and returns a fenced EncryptedConn.
 func HandshakeCaller(
@@ -388,12 +447,11 @@ func HandshakeCaller(
 	streamID uint32,
 	now time.Time,
 ) (*EncryptedConn, error) {
-	return handshakeCallerFrame(ctx, wsFrameConn{ws: ws}, ticket, auth, channel, streamID, now)
+	return handshakeCallerFrame(ctx, newWSFrameConn(ws), ticket, auth, channel, streamID, now)
 }
 
 // HandshakeCallerConn performs the identical mutually authenticated X25519 +
-// HKDF-SHA256 + AES-256-GCM handshake over a raw bidirectional stream (such as
-// a tsnet direct netstack connection).
+// HKDF-SHA256 + AES-256-GCM handshake over a raw bidirectional stream.
 func HandshakeCallerConn(
 	ctx context.Context,
 	conn net.Conn,
@@ -413,6 +471,9 @@ func wrapHandshakeReadErr(phase string, err error) error {
 	var envErr *envelope.Error
 	if errors.As(err, &envErr) {
 		return envErr
+	}
+	if code := websocket.CloseStatus(err); code != -1 {
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
 	}
 	return envelope.New(envelope.CodeBrokerUnreachable, "%s: %v", phase, err)
 }
@@ -436,8 +497,7 @@ func handshakeCallerFrame(
 	}
 	fc.SetReadLimit(maxWireMessageSize)
 
-	hsCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
+	hsCtx := ctx
 
 	cEphPriv, err := GenerateX25519Keypair()
 	if err != nil {
@@ -545,7 +605,7 @@ func handshakeCallerFrame(
 		return nil, envelope.New(envelope.CodeTicketInvalid, "compute channel ecdh: %v", err)
 	}
 
-	keys, err := deriveSessionKeys(ephDH, leaseDH, transcript, ticket.LeaseID, ticket.Fence, streamID)
+	keys, err := deriveSessionKeys(ephDH, leaseDH, transcript, ticket.LeaseID, ticket.Fence, channel, streamID)
 	if err != nil {
 		return nil, err
 	}
@@ -570,7 +630,14 @@ func handshakeCallerFrame(
 		return nil, err
 	}
 
-	return newEncryptedConn(fc, ticket.LeaseID, ticket.Fence, streamID, keys.c2hKey, keys.h2cKey, nil, auth.CheckDeadline)
+	ec, err := newEncryptedConn(fc, ticket.LeaseID, ticket.Fence, streamID, keys.c2hKey, keys.h2cKey, nil, auth.CheckDeadline)
+	if err != nil {
+		return nil, err
+	}
+	ec.isClient = true
+	ec.channel = channel
+	ec.substreamMaster = keys.substreamMaster
+	return ec, nil
 }
 
 // HandshakeHost verifies an inbound caller tunnel handshake against HostAuth
@@ -582,12 +649,11 @@ func HandshakeHost(
 	channel string,
 	streamID uint32,
 ) (*EncryptedConn, error) {
-	return handshakeHostFrame(ctx, wsFrameConn{ws: ws}, auth, channel, streamID)
+	return handshakeHostFrame(ctx, newWSFrameConn(ws), auth, channel, streamID)
 }
 
 // HandshakeHostConn performs the identical mutually authenticated host
-// handshake over a raw bidirectional stream (such as a tsnet direct netstack
-// connection).
+// handshake over a raw bidirectional stream.
 func HandshakeHostConn(
 	ctx context.Context,
 	conn net.Conn,
@@ -623,8 +689,7 @@ func handshakeHostFrame(
 	}
 	fc.SetReadLimit(maxWireMessageSize)
 
-	hsCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
+	hsCtx := ctx
 
 	rawHello, err := fc.ReadMessage(hsCtx)
 	if err != nil {
@@ -712,7 +777,7 @@ func handshakeHostFrame(
 		HostNonce:  hNonce,
 	}
 	transcript := handshakeTranscript(hello, srvHello, auth.Ticket)
-	keys, err := deriveSessionKeys(ephDH, leaseDH, transcript, auth.Ticket.LeaseID, auth.Ticket.Fence, streamID)
+	keys, err := deriveSessionKeys(ephDH, leaseDH, transcript, auth.Ticket.LeaseID, auth.Ticket.Fence, channel, streamID)
 	if err != nil {
 		return nil, err
 	}
@@ -758,22 +823,30 @@ func handshakeHostFrame(
 			return nil, err
 		}
 	}
-	return newEncryptedConn(fc, auth.Ticket.LeaseID, auth.Ticket.Fence, streamID, keys.h2cKey, keys.c2hKey, auth.CheckFence, auth.CheckDeadline)
+	ec, err := newEncryptedConn(fc, auth.Ticket.LeaseID, auth.Ticket.Fence, streamID, keys.h2cKey, keys.c2hKey, auth.CheckFence, auth.CheckDeadline)
+	if err != nil {
+		return nil, err
+	}
+	ec.isClient = false
+	ec.channel = channel
+	ec.substreamMaster = keys.substreamMaster
+	return ec, nil
 }
 
 type derivedKeys struct {
-	c2hKey        []byte
-	h2cKey        []byte
-	clientConfirm []byte
-	serverConfirm []byte
+	c2hKey          []byte
+	h2cKey          []byte
+	clientConfirm   []byte
+	serverConfirm   []byte
+	substreamMaster []byte
 }
 
-func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence uint64, streamID uint32) (derivedKeys, error) {
+func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence uint64, channel string, streamID uint32) (derivedKeys, error) {
 	ikm := make([]byte, 0, len(ephDH)+len(leaseDH))
 	ikm = append(ikm, ephDH...)
 	ikm = append(ikm, leaseDH...)
 
-	baseInfo := fmt.Sprintf("device-slot-v1|%s|%d|%d", leaseID, fence, streamID)
+	baseInfo := fmt.Sprintf("device-slot-v1|%s|%d|%s|%d", leaseID, fence, channel, streamID)
 	c2h, err := hkdf.Key(sha256.New, ikm, transcript, baseInfo+"|c2h", 32)
 	if err != nil {
 		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf c2h: %v", err)
@@ -790,11 +863,16 @@ func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence 
 	if err != nil {
 		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf confirm-s: %v", err)
 	}
+	sub, err := hkdf.Key(sha256.New, ikm, transcript, baseInfo+"|substream", 32)
+	if err != nil {
+		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf substream: %v", err)
+	}
 	return derivedKeys{
-		c2hKey:        c2h,
-		h2cKey:        h2c,
-		clientConfirm: cc,
-		serverConfirm: sc,
+		c2hKey:          c2h,
+		h2cKey:          h2c,
+		clientConfirm:   cc,
+		serverConfirm:   sc,
+		substreamMaster: sub,
 	}, nil
 }
 
@@ -841,12 +919,28 @@ type EncryptedConn struct {
 	leaseID       string
 	fence         uint64
 	streamID      uint32
+	isClient      bool
+	channel       string
 	checkFence    FenceCheck
 	checkDeadline DeadlineCheck
+
+	substreamMu     sync.Mutex
+	substreamMaster []byte
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed atomic.Bool
+
+	txBytes   atomic.Uint64
+	rxBytes   atomic.Uint64
+	txFrames  atomic.Uint64
+	rxFrames  atomic.Uint64
+	lastTXSeq atomic.Uint64
+	lastRXSeq atomic.Uint64
+
+	hookMu   sync.RWMutex
+	onTX     func(counter uint64)
+	onAuthRX func(counter uint64, payloadLen int)
 
 	txMu      sync.Mutex
 	txAEAD    cipher.AEAD
@@ -860,6 +954,97 @@ type EncryptedConn struct {
 	rxEOF         bool
 	rxBuf         []byte
 	rxScratch     []byte
+}
+
+// SetHooks installs optional record-layer observability callbacks used by the
+// liveness watchdog: onTX runs when a record is sealed and handed to the
+// carrier (before carrier write may block), and onAuthRX runs immediately after
+// AEAD.Open authenticates an inbound record (independent of application reads).
+func (c *EncryptedConn) SetHooks(onTX func(counter uint64), onAuthRX func(counter uint64, payloadLen int)) {
+	c.hookMu.Lock()
+	c.onTX = onTX
+	c.onAuthRX = onAuthRX
+	c.hookMu.Unlock()
+}
+
+// TxBytes returns total authenticated payload bytes transmitted on this lane.
+func (c *EncryptedConn) TxBytes() uint64 { return c.txBytes.Load() }
+
+// RxBytes returns total authenticated payload bytes received on this lane.
+func (c *EncryptedConn) RxBytes() uint64 { return c.rxBytes.Load() }
+
+// TxFrames returns total authenticated records transmitted on this lane.
+func (c *EncryptedConn) TxFrames() uint64 { return c.txFrames.Load() }
+
+// RxFrames returns total authenticated records received on this lane.
+func (c *EncryptedConn) RxFrames() uint64 { return c.rxFrames.Load() }
+
+// LastTXSeq returns the highest transmitted record counter on this lane.
+func (c *EncryptedConn) LastTXSeq() uint64 { return c.lastTXSeq.Load() }
+
+// LastAuthRXSeq returns the highest authenticated received record counter.
+func (c *EncryptedConn) LastAuthRXSeq() uint64 { return c.lastRXSeq.Load() }
+
+// WSCloseCode returns the first observed WebSocket close status code on this
+// lane, or 0 for non-WebSocket carriers or transport errors without a close frame.
+func (c *EncryptedConn) WSCloseCode() int {
+	if c == nil || c.fc == nil {
+		return 0
+	}
+	return c.fc.LastCloseCode()
+}
+
+// LeaseID returns the bound lease ID for this encrypted lane.
+func (c *EncryptedConn) LeaseID() string { return c.leaseID }
+
+// Fence returns the bound lease fence generation for this encrypted lane.
+func (c *EncryptedConn) Fence() uint64 { return c.fence }
+
+// DeriveSubstream constructs an independent per-ADB-stream EncryptedConn bound
+// to this handshaked lane's grant-derived substream master secret (spec §9 C1).
+// Each substream gets unique directional AES-256-GCM keys, its own strict
+// consecutive frame counters, and the same live pre-AEAD.Open CheckFence and
+// CheckDeadline enforcement as the parent lane.
+func (c *EncryptedConn) DeriveSubstream(conn net.Conn, streamID uint32) (*EncryptedConn, error) {
+	if c == nil || conn == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "nil parent or substream connection")
+	}
+	if streamID < 2 {
+		return nil, envelope.New(envelope.CodeInvalidInput, "substream id %d must be >= 2", streamID)
+	}
+	if c.checkDeadline != nil {
+		if err := c.checkDeadline(); err != nil {
+			return nil, err
+		}
+	}
+	if c.checkFence != nil {
+		if err := c.checkFence(c.leaseID, c.fence); err != nil {
+			return nil, err
+		}
+	}
+	c.substreamMu.Lock()
+	if c.closed.Load() || len(c.substreamMaster) != 32 {
+		c.substreamMu.Unlock()
+		return nil, io.EOF
+	}
+	master := append([]byte(nil), c.substreamMaster...)
+	c.substreamMu.Unlock()
+	defer clear(master)
+
+	info := fmt.Sprintf("device-slot-substream-v1|%s|%d|%s|%d", c.leaseID, c.fence, c.channel, streamID)
+	c2h, err := hkdf.Key(sha256.New, master, nil, info+"|c2h", 32)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "hkdf substream c2h: %v", err)
+	}
+	h2c, err := hkdf.Key(sha256.New, master, nil, info+"|h2c", 32)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "hkdf substream h2c: %v", err)
+	}
+	txKey, rxKey := h2c, c2h
+	if c.isClient {
+		txKey, rxKey = c2h, h2c
+	}
+	return newEncryptedConn(newNetFrameConn(conn), c.leaseID, c.fence, streamID, txKey, rxKey, c.checkFence, c.checkDeadline)
 }
 
 func newEncryptedConn(
@@ -959,19 +1144,45 @@ func (c *EncryptedConn) writeFrameLocked(ftype byte, payload []byte) error {
 		return envelope.New(envelope.CodeTicketInvalid, "tunnel frame counter exhausted")
 	}
 	c.txCounter++
+	counter := c.txCounter
 	hdrLen := fixedHeaderSize + len(c.leaseID)
 	need := hdrLen + len(payload) + c.txAEAD.Overhead()
 	if cap(c.txScratch) < need {
 		c.txScratch = make([]byte, hdrLen, need)
 	}
-	hdr := buildFrameHeader(c.txScratch, ftype, c.streamID, c.txCounter, c.fence, c.leaseID)
-	nonce := makeNonce(c.streamID, c.txCounter)
+	hdr := buildFrameHeader(c.txScratch, ftype, c.streamID, counter, c.fence, c.leaseID)
+	nonce := makeNonce(c.streamID, counter)
 	frame := c.txAEAD.Seal(hdr, nonce[:], payload, hdr)
 	c.txScratch = frame
+	c.lastTXSeq.Store(counter)
+	c.hookMu.RLock()
+	onTX := c.onTX
+	c.hookMu.RUnlock()
+	if onTX != nil {
+		onTX(counter)
+	}
 	if err := c.fc.WriteMessage(c.ctx, frame); err != nil {
 		return err
 	}
+	c.txFrames.Add(1)
+	if len(payload) > 0 {
+		c.txBytes.Add(uint64(len(payload)))
+	}
 	return nil
+}
+
+// WriteRecord encrypts payload into a single bounded authenticated record and
+// writes it 1:1 to the underlying carrier (used by the typed ctl lane).
+func (c *EncryptedConn) WriteRecord(payload []byte) error {
+	if len(payload) > maxFramePayload {
+		return envelope.New(envelope.CodeInvalidInput, "tunnel record length %d exceeds max %d", len(payload), maxFramePayload)
+	}
+	c.txMu.Lock()
+	defer c.txMu.Unlock()
+	if c.txEOF {
+		return errors.New("write after CloseWrite on tunnel stream")
+	}
+	return c.writeFrameLocked(frameTypeData, payload)
 }
 
 // Write encrypts p in bounded frames and writes them over the WebSocket.
@@ -1007,7 +1218,154 @@ func (c *EncryptedConn) CloseWrite() error {
 		return nil
 	}
 	c.txEOF = true
-	return c.writeFrameLocked(frameTypeEOF, nil)
+	err := c.writeFrameLocked(frameTypeEOF, nil)
+	if cw, ok := c.fc.(interface{ CloseWrite() error }); ok {
+		if cwErr := cw.CloseWrite(); err == nil && cwErr != nil {
+			err = cwErr
+		}
+	}
+	return err
+}
+
+// readFrameLocked reads, validates, checks live deadline+fence BEFORE AEAD.Open,
+// enforces strict consecutive counters, and decrypts the next wire record.
+func (c *EncryptedConn) readFrameLocked() (ftype byte, plain []byte, err error) {
+	raw, err := c.fc.ReadMessage(c.ctx)
+	if err != nil {
+		if c.closed.Load() {
+			return 0, nil, io.EOF
+		}
+		return 0, nil, err
+	}
+	if len(raw) < fixedHeaderSize {
+		_ = c.Close()
+		return 0, nil, envelope.New(envelope.CodeTicketInvalid, "truncated tunnel frame header")
+	}
+	ver := raw[0]
+	ftype = raw[1]
+	sid := binary.BigEndian.Uint32(raw[2:6])
+	counter := binary.BigEndian.Uint64(raw[6:14])
+	fence := binary.BigEndian.Uint64(raw[14:22])
+	lidLen := int(binary.BigEndian.Uint16(raw[22:24]))
+	hdrLen := fixedHeaderSize + lidLen
+	if ver != frameVersion || len(raw) < hdrLen+c.rxAEAD.Overhead() {
+		_ = c.Close()
+		return 0, nil, envelope.New(envelope.CodeTicketInvalid, "malformed tunnel frame")
+	}
+	lid := string(raw[24:hdrLen])
+	if lid != c.leaseID || fence != c.fence || sid != c.streamID {
+		_ = c.Close()
+		return 0, nil, envelope.New(envelope.CodeFenceMismatch, "tunnel frame lease/fence/stream mismatch (got %s/%d/%d, want %s/%d/%d)", lid, fence, sid, c.leaseID, c.fence, c.streamID)
+	}
+	// Authoritative live deadline and fence check BEFORE decrypting or
+	// delivering a single byte (spec §4, X1, v0.3.0 spec §8, v0.4.0 spec §5.1).
+	if c.checkDeadline != nil {
+		if err := c.checkDeadline(); err != nil {
+			_ = c.Close()
+			return 0, nil, err
+		}
+	}
+	if c.checkFence != nil {
+		if err := c.checkFence(lid, fence); err != nil {
+			_ = c.Close()
+			return 0, nil, err
+		}
+	}
+	// Strict consecutive counter check rejects BOTH replays AND dropped
+	// intermediate frames (including before EOF) over ordered transport so a
+	// broker can never silently omit bytes (spec §2, S1-02).
+	if c.rxLastCounter == math.MaxUint64 || counter != c.rxLastCounter+1 {
+		_ = c.Close()
+		return 0, nil, envelope.New(envelope.CodeTicketInvalid, "missing, replayed, or out-of-order tunnel frame counter %d (want %d)", counter, c.rxLastCounter+1)
+	}
+	nonce := makeNonce(sid, counter)
+	plain, err = c.rxAEAD.Open(c.rxScratch[:0], nonce[:], raw[hdrLen:], raw[:hdrLen])
+	if err != nil {
+		_ = c.Close()
+		return 0, nil, envelope.New(envelope.CodeTicketInvalid, "tunnel frame AEAD authentication failed")
+	}
+	if len(plain) > maxFramePayload {
+		_ = c.Close()
+		return 0, nil, envelope.New(envelope.CodeTicketInvalid, "tunnel frame payload %d exceeds max %d", len(plain), maxFramePayload)
+	}
+	c.rxScratch = plain
+	c.rxLastCounter = counter
+	c.lastRXSeq.Store(counter)
+	c.rxFrames.Add(1)
+	if len(plain) > 0 {
+		c.rxBytes.Add(uint64(len(plain)))
+	}
+	c.hookMu.RLock()
+	onAuthRX := c.onAuthRX
+	c.hookMu.RUnlock()
+	if onAuthRX != nil {
+		onAuthRX(counter, len(plain))
+	}
+	return ftype, plain, nil
+}
+
+// ReadRecord reads and authenticates one discrete record from the lane (used by
+// the typed ctl lane). Checks live deadline and fence before AEAD.Open and
+// before delivering plaintext.
+func (c *EncryptedConn) ReadRecord(maxBytes int) ([]byte, error) {
+	c.rxMu.Lock()
+	defer c.rxMu.Unlock()
+	for {
+		if c.closed.Load() {
+			return nil, io.EOF
+		}
+		if c.checkDeadline != nil {
+			if err := c.checkDeadline(); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+		}
+		if c.checkFence != nil {
+			if err := c.checkFence(c.leaseID, c.fence); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+		}
+		if c.rxEOF {
+			return nil, io.EOF
+		}
+		ftype, plain, err := c.readFrameLocked()
+		if err != nil {
+			return nil, err
+		}
+		switch ftype {
+		case frameTypeData:
+			if maxBytes > 0 && len(plain) > maxBytes {
+				_ = c.Close()
+				return nil, envelope.New(envelope.CodeTicketInvalid, "tunnel record payload %d exceeds max %d", len(plain), maxBytes)
+			}
+			// Post-decrypt live check before returning plaintext to caller (spec §5.1).
+			if c.checkDeadline != nil {
+				if err := c.checkDeadline(); err != nil {
+					_ = c.Close()
+					return nil, err
+				}
+			}
+			if c.checkFence != nil {
+				if err := c.checkFence(c.leaseID, c.fence); err != nil {
+					_ = c.Close()
+					return nil, err
+				}
+			}
+			out := make([]byte, len(plain))
+			copy(out, plain)
+			return out, nil
+		case frameTypeEOF:
+			c.rxEOF = true
+			return nil, io.EOF
+		case frameTypeClose:
+			_ = c.Close()
+			return nil, io.EOF
+		default:
+			_ = c.Close()
+			return nil, envelope.New(envelope.CodeTicketInvalid, "unknown tunnel frame type %d", ftype)
+		}
+	}
 }
 
 // Read decrypts the next authenticated frame, enforcing live fence validity
@@ -1025,7 +1383,7 @@ func (c *EncryptedConn) Read(p []byte) (int, error) {
 		}
 		// Recheck live deadline and fence even before draining already-decrypted
 		// rxBuf bytes so EncryptedConn itself never delivers post-expiry or
-		// post-revocation plaintext (S1-09, v0.3.0 spec §8).
+		// post-revocation plaintext (S1-09, v0.3.0 spec §8, v0.4.0 spec §5.1).
 		if c.checkDeadline != nil {
 			if err := c.checkDeadline(); err != nil {
 				_ = c.Close()
@@ -1046,67 +1404,28 @@ func (c *EncryptedConn) Read(p []byte) (int, error) {
 		if c.rxEOF {
 			return 0, io.EOF
 		}
-		raw, err := c.fc.ReadMessage(c.ctx)
+		ftype, plain, err := c.readFrameLocked()
 		if err != nil {
-			if c.closed.Load() {
-				return 0, io.EOF
-			}
 			return 0, err
 		}
-		if len(raw) < fixedHeaderSize {
-			_ = c.Close()
-			return 0, envelope.New(envelope.CodeTicketInvalid, "truncated tunnel frame header")
-		}
-		ver := raw[0]
-		ftype := raw[1]
-		sid := binary.BigEndian.Uint32(raw[2:6])
-		counter := binary.BigEndian.Uint64(raw[6:14])
-		fence := binary.BigEndian.Uint64(raw[14:22])
-		lidLen := int(binary.BigEndian.Uint16(raw[22:24]))
-		hdrLen := fixedHeaderSize + lidLen
-		if ver != frameVersion || len(raw) < hdrLen+c.rxAEAD.Overhead() {
-			_ = c.Close()
-			return 0, envelope.New(envelope.CodeTicketInvalid, "malformed tunnel frame")
-		}
-		lid := string(raw[24:hdrLen])
-		if lid != c.leaseID || fence != c.fence || sid != c.streamID {
-			_ = c.Close()
-			return 0, envelope.New(envelope.CodeFenceMismatch, "tunnel frame lease/fence/stream mismatch (got %s/%d/%d, want %s/%d/%d)", lid, fence, sid, c.leaseID, c.fence, c.streamID)
-		}
-		// Authoritative live deadline and fence check BEFORE decrypting or
-		// delivering a single byte (spec §4, X1, v0.3.0 spec §8).
-		if c.checkDeadline != nil {
-			if err := c.checkDeadline(); err != nil {
-				_ = c.Close()
-				return 0, err
-			}
-		}
-		if c.checkFence != nil {
-			if err := c.checkFence(lid, fence); err != nil {
-				_ = c.Close()
-				return 0, err
-			}
-		}
-		// Strict consecutive counter check rejects BOTH replays AND dropped
-		// intermediate frames (including before EOF) over ordered WebSocket
-		// transport so a broker can never silently omit bytes (spec §2, S1-02).
-		if c.rxLastCounter == math.MaxUint64 || counter != c.rxLastCounter+1 {
-			_ = c.Close()
-			return 0, envelope.New(envelope.CodeTicketInvalid, "missing, replayed, or out-of-order tunnel frame counter %d (want %d)", counter, c.rxLastCounter+1)
-		}
-		nonce := makeNonce(sid, counter)
-		plain, err := c.rxAEAD.Open(c.rxScratch[:0], nonce[:], raw[hdrLen:], raw[:hdrLen])
-		if err != nil {
-			_ = c.Close()
-			return 0, envelope.New(envelope.CodeTicketInvalid, "tunnel frame AEAD authentication failed")
-		}
-		c.rxScratch = plain
-		c.rxLastCounter = counter
 
 		switch ftype {
 		case frameTypeData:
 			if len(plain) == 0 {
 				continue
+			}
+			// Post-decrypt delivery check before handing plaintext to bridge/smux (spec §5.1).
+			if c.checkDeadline != nil {
+				if err := c.checkDeadline(); err != nil {
+					_ = c.Close()
+					return 0, err
+				}
+			}
+			if c.checkFence != nil {
+				if err := c.checkFence(c.leaseID, c.fence); err != nil {
+					_ = c.Close()
+					return 0, err
+				}
 			}
 			n := copy(p, plain)
 			if n < len(plain) {
@@ -1141,6 +1460,10 @@ func (c *EncryptedConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	c.substreamMu.Lock()
+	clear(c.substreamMaster)
+	c.substreamMaster = nil
+	c.substreamMu.Unlock()
 	c.cancel()
 	return c.fc.CloseNow()
 }

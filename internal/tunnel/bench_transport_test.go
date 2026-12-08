@@ -393,8 +393,7 @@ type hostBenchHelperConfig struct {
 	Ticket          *tunnel.Ticket `json:"ticket"`
 	HostPrivB64     string         `json:"host_priv_b64"`
 	HostEphPrivB64  string         `json:"host_eph_priv_b64"`
-	MuxMode         tunnel.MuxMode `json:"mux_mode"`
-	YamuxWindow     uint32         `json:"yamux_window_bytes"`
+	StreamBufBytes  int            `json:"stream_buf_bytes"`
 	RevSocketRoot   string         `json:"rev_socket_root"`
 }
 
@@ -523,9 +522,8 @@ func TestTransportBenchHostHelper(t *testing.T) {
 			return nil
 		},
 	}, tunnel.MuxConfig{
-		Mode:            cfg.MuxMode,
-		YamuxWindowSize: cfg.YamuxWindow,
-		DialData:        hostDialer,
+		SMux:     tunnel.SMuxConfig{MaxStreamBuffer: cfg.StreamBufBytes},
+		DialData: hostDialer,
 	})
 	if err != nil {
 		close(memStop)
@@ -576,9 +574,8 @@ func TestTransportBenchHostHelper(t *testing.T) {
 // --- Benchmark measurement runner ---
 
 type benchConfigSpec struct {
-	Name        string         `json:"name"`
-	Mode        tunnel.MuxMode `json:"mode"`
-	YamuxWindow uint32         `json:"yamux_window_bytes,omitempty"`
+	Name           string `json:"name"`
+	StreamBufBytes int    `json:"stream_buf_bytes,omitempty"`
 }
 
 type benchRunResult struct {
@@ -766,8 +763,7 @@ func runSingleTransportBench(
 		Ticket:          tk,
 		HostPrivB64:     base64.StdEncoding.EncodeToString(hostPriv),
 		HostEphPrivB64:  base64.StdEncoding.EncodeToString(hostEphPriv.Bytes()),
-		MuxMode:         spec.Mode,
-		YamuxWindow:     spec.YamuxWindow,
+		StreamBufBytes:  spec.StreamBufBytes,
 		RevSocketRoot:   t.TempDir(),
 	})
 	if err != nil {
@@ -813,9 +809,8 @@ func runSingleTransportBench(
 		Ed25519Priv:     callerPriv,
 		ExpectedHostPub: hostPub,
 	}, tunnel.MuxConfig{
-		Mode:            spec.Mode,
-		YamuxWindowSize: spec.YamuxWindow,
-		DialData:        callerDialer,
+		SMux:     tunnel.SMuxConfig{MaxStreamBuffer: spec.StreamBufBytes},
+		DialData: callerDialer,
 	})
 	if err != nil {
 		t.Fatalf("DialCallerTransport (%s r%d): %v", spec.Name, round, err)
@@ -1050,8 +1045,7 @@ func TestTransportBenchmarkSmoke(t *testing.T) {
 	wantSHA := expectedPayloadSHA256(unit, smokeBytes)
 
 	configs := []benchConfigSpec{
-		{Name: "yamux-4m", Mode: tunnel.MuxYamux, YamuxWindow: 4 * 1024 * 1024},
-		{Name: "conn-per-stream", Mode: tunnel.MuxConnPerStream},
+		{Name: "smux-256k", StreamBufBytes: 256 * 1024},
 	}
 	for _, spec := range configs {
 		t.Run(spec.Name, func(t *testing.T) {
@@ -1100,11 +1094,9 @@ func TestTransportBenchmarkTierA(t *testing.T) {
 	wantSHA := expectedPayloadSHA256(unit, payloadBytes)
 
 	configs := []benchConfigSpec{
-		{Name: "yamux-256k", Mode: tunnel.MuxYamux, YamuxWindow: 256 * 1024},
-		{Name: "yamux-1m", Mode: tunnel.MuxYamux, YamuxWindow: 1 * 1024 * 1024},
-		{Name: "yamux-4m", Mode: tunnel.MuxYamux, YamuxWindow: 4 * 1024 * 1024},
-		{Name: "yamux-8m", Mode: tunnel.MuxYamux, YamuxWindow: 8 * 1024 * 1024},
-		{Name: "conn-per-stream", Mode: tunnel.MuxConnPerStream},
+		{Name: "smux-256k", StreamBufBytes: 256 * 1024},
+		{Name: "smux-1m", StreamBufBytes: 1 * 1024 * 1024},
+		{Name: "smux-4m", StreamBufBytes: 4 * 1024 * 1024},
 	}
 
 	var allRuns []benchRunResult
@@ -1174,8 +1166,8 @@ func TestTransportBenchmarkTierA(t *testing.T) {
 		}
 		summaries = append(summaries, configSummary{
 			Config:                 spec.Name,
-			Mode:                   string(spec.Mode),
-			YamuxWindowBytes:       spec.YamuxWindow,
+			Mode:                   "smux",
+			YamuxWindowBytes:       uint32(spec.StreamBufBytes),
 			Runs:                   len(runs),
 			Failures:               fails,
 			BaselineRTTMedMs:       percentile(rtts, 50),

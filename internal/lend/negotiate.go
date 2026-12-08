@@ -1,0 +1,691 @@
+package lend
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"errors"
+	"sync/atomic"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+const (
+	choiceUndecided int32 = iota
+	choiceDirect
+	choiceRelay
+
+	// defaultDirectCommitTimeout bounds waiting for CommitAck after direct
+	// QUIC + 2-lane handshakes succeed.
+	defaultDirectCommitTimeout = 5 * time.Second
+
+	// defaultHostSignalingWaitCap is the Provider's absolute upper bound for
+	// waiting on direct Commit or path_choose{relay} before aborting (never
+	// triggers a Provider-initiated path switch, spec §4 rule 2).
+	defaultHostSignalingWaitCap = MaxDirectTimeout + 5*time.Second
+
+	// commitSignalingRaceGrace avoids a false path_negotiation_lost when
+	// Caller receives CommitAck and closes /v1/lend in the same millisecond
+	// that Provider's select loop wakes.
+	commitSignalingRaceGrace = 50 * time.Millisecond
+)
+
+// CallerNegotiateParams configures Caller-side post-Accept path convergence
+// (spec §4). Caller is the sole decision maker with a single-write atomic
+// choice (undecided -> direct | relay).
+type CallerNegotiateParams struct {
+	Boot              *BootstrapResult
+	Secret            *CallerSecret
+	DataDialer        tunnel.DataChannelDialer
+	Direct            DirectProvider
+	STUNURI           string
+	STUNGatherTimeout time.Duration
+	DirectTimeout     time.Duration
+	RelayDialTimeout  time.Duration
+	LeaseDL           *tunnel.DualDeadline
+	CtlDL             *tunnel.DualDeadline
+	Watchdog          tunnel.WatchdogConfig
+	Now               func() time.Time
+	NowMono           func() time.Duration
+
+	// Test hooks (nil in production).
+	OnBeforeCommit func(path tunnel.PathKind, sess *tunnel.Session) error
+}
+
+// NegotiateCallerSession runs the Caller-decided single-commit state machine
+// after Accept (spec §4):
+//   - effective_transport == relay: never constructs ICE; dials relay (20 s
+//     absolute) -> Commit -> CommitAck -> ACTIVE(relay).
+//   - effective_transport == auto|direct: runs direct ICE/QUIC + 2-lane
+//     handshakes under DirectTimeout.
+//   - On direct setup success: locks choice=direct, sends Commit on direct ctl,
+//     awaits CommitAck -> closes /v1/lend -> ACTIVE(direct). Lost CommitAck
+//     aborts the grant (never switches path).
+//   - On pure reachability failure ONLY (DirectFallbackError) when auto:
+//     direct ICE/QUIC is already closed -> locks choice=relay -> sends
+//     path_choose{relay} on /v1/lend -> dials relay (20 s absolute) -> Commit ->
+//     CommitAck -> closes /v1/lend -> ACTIVE(relay).
+//   - Pin, binding, fence, deadline, policy, or /v1/lend failures NEVER fall
+//     back to relay.
+func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunnel.Session, error) {
+	if p.Boot == nil || p.Boot.Grant == nil || p.Boot.Grant.Ticket == nil || p.Secret == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "caller path negotiation requires completed bootstrap and secret")
+	}
+	if p.Boot.Signaling != nil {
+		defer p.Boot.Signaling.Close()
+	}
+	if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+		return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before path commit", p.Boot.Grant.Ticket.LeaseID)
+	}
+
+	grant := p.Boot.Grant
+	tk := grant.Ticket
+	effTransport := grant.EffectiveTransport
+	if !effTransport.Valid() {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant missing valid effective_transport")
+	}
+	relayTimeout := p.RelayDialTimeout
+	if relayTimeout <= 0 {
+		relayTimeout = tunnel.DefaultRelayDialTimeout
+	}
+	directTimeout := p.DirectTimeout
+	if directTimeout <= 0 {
+		directTimeout = DefaultDirectTimeout
+	}
+	// Cap negotiation budgets by remaining lease lifetime (spec §4 rule 6, G3-A9).
+	if p.LeaseDL != nil {
+		rem := p.LeaseDL.Remaining()
+		if rem <= 0 {
+			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before path commit", tk.LeaseID)
+		}
+		if directTimeout > rem {
+			directTimeout = rem
+		}
+		if relayTimeout > rem {
+			relayTimeout = rem
+		}
+	}
+
+	var checkDL, ctlCheckDL tunnel.DeadlineCheck
+	if p.LeaseDL != nil {
+		checkDL = p.LeaseDL.Check
+	}
+	if p.CtlDL != nil {
+		ctlCheckDL = p.CtlDL.Check
+	}
+
+	dialAndCommitRelay := func(reason tunnel.FallbackReason) (*tunnel.Session, error) {
+		if p.DataDialer == nil {
+			return nil, envelope.New(envelope.CodeInternal, "relay data dialer not configured")
+		}
+		if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
+		}
+		dialCtx, cancelDial := context.WithTimeout(ctx, relayTimeout)
+		defer cancelDial()
+
+		sess, err := tunnel.DialCallerTransport(dialCtx, tk, tunnel.CallerAuth{
+			ExpectedHostPub:    grant.HostPubKey,
+			DisklessX25519Priv: p.Secret.CallerDataPriv,
+			CheckDeadline:      checkDL,
+			CtlCheckDeadline:   ctlCheckDL,
+		}, tunnel.MuxConfig{
+			DialData:         p.DataDialer,
+			Now:              p.Now,
+			NowMono:          p.NowMono,
+			Watchdog:         p.Watchdog,
+			FallbackReason:   reason,
+			CheckDeadline:    checkDL,
+			CtlCheckDeadline: ctlCheckDL,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if p.OnBeforeCommit != nil {
+			if herr := p.OnBeforeCommit(tunnel.PathRelay, sess); herr != nil {
+				_ = sess.Close()
+				return nil, herr
+			}
+		}
+		if err := sess.SendCommit(dialCtx, tunnel.PathRelay, 1); err != nil {
+			_ = sess.Close()
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired during relay commit", tk.LeaseID)
+			}
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "commit relay session: %v", err)
+		}
+		if p.Boot.Signaling != nil {
+			_ = p.Boot.Signaling.Close()
+		}
+		return sess, nil
+	}
+
+	// Single-write atomic decision variable (spec §4 rule 1).
+	var choice atomic.Int32
+
+	// Forced relay: NEVER construct ICE on either side (spec §3, §4 rule 7).
+	if effTransport == TransportRelay {
+		choice.CompareAndSwap(choiceUndecided, choiceRelay)
+		return dialAndCommitRelay(tunnel.FallbackForcedRelay)
+	}
+
+	// Direct attempt (for effective_transport == auto or direct).
+	if p.Direct == nil {
+		if effTransport == TransportDirect {
+			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "direct transport requested but direct provider is unavailable")
+		}
+		if !choice.CompareAndSwap(choiceUndecided, choiceRelay) {
+			return nil, envelope.New(envelope.CodeInternal, "caller path choice already locked")
+		}
+		if err := p.Boot.Signaling.SendChoose(ctx, PathChoose{
+			Path:    tunnel.PathRelay,
+			Attempt: 1,
+			Reason:  tunnel.FallbackNoCandidates,
+		}); err != nil {
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "send relay fallback choice: %v", err)
+		}
+		return dialAndCommitRelay(tunnel.FallbackNoCandidates)
+	}
+
+	stunURI := ""
+	if grant.EffectiveSTUN {
+		stunURI = p.STUNURI
+		if stunURI == "" {
+			stunURI = DefaultSTUNURI
+		}
+	}
+
+	directStart := time.Now()
+	directRes, directErr := p.Direct.EstablishCaller(ctx, DirectAttemptParams{
+		Token:             p.Boot.Token,
+		Signaling:         p.Boot.Signaling,
+		Ticket:            tk,
+		CallerPriv:        p.Secret.CallerPriv,
+		CallerDataPriv:    p.Secret.CallerDataPriv,
+		ExpectedHostPub:   grant.HostPubKey,
+		CheckDeadline:     checkDL,
+		CtlCheckDeadline:  ctlCheckDL,
+		STUNURI:           stunURI,
+		STUNGatherTimeout: p.STUNGatherTimeout,
+		DirectTimeout:     directTimeout,
+		Epoch:             1,
+		Watchdog:          p.Watchdog,
+		Now:               p.Now,
+		NowMono:           p.NowMono,
+	})
+	if directErr == nil && directRes != nil && directRes.Session != nil {
+		// Lock choice=direct permanently; NEVER send path_choose after this.
+		if !choice.CompareAndSwap(choiceUndecided, choiceDirect) {
+			_ = directRes.Session.Close()
+			return nil, envelope.New(envelope.CodeInternal, "caller path choice already locked")
+		}
+		directSess := directRes.Session
+		commitBudget := directTimeout - time.Since(directStart)
+		if commitBudget < 2*time.Second {
+			commitBudget = 2 * time.Second
+		}
+		if commitBudget > defaultDirectCommitTimeout {
+			commitBudget = defaultDirectCommitTimeout
+		}
+		commitCtx, cancelCommit := context.WithTimeout(ctx, commitBudget)
+		defer cancelCommit()
+
+		if p.OnBeforeCommit != nil {
+			if herr := p.OnBeforeCommit(directSess.Path(), directSess); herr != nil {
+				_ = directSess.Close()
+				return nil, herr
+			}
+		}
+		// Lost CommitAck MUST abort the grant and NEVER fall back to relay (spec §4 rule 3).
+		if err := directSess.SendCommit(commitCtx, directSess.Path(), 1); err != nil {
+			_ = directSess.Close()
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired during direct commit", tk.LeaseID)
+			}
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "direct commit unacknowledged; grant aborted: %v", err)
+		}
+		if p.Boot.Signaling != nil {
+			_ = p.Boot.Signaling.Close()
+		}
+		return directSess, nil
+	}
+
+	// Direct attempt failed. Inspect whether fallback is permitted (spec §4 rule 4).
+	fbErr, isReachability := AsDirectFallbackError(directErr)
+	if !isReachability {
+		// Security, pin, binding, fence, deadline, policy, or signaling failure:
+		// NEVER fall back to relay.
+		return nil, directErr
+	}
+	if effTransport == TransportDirect {
+		return nil, envelope.New(envelope.CodeBrokerUnreachable, "direct transport unreachable (%s)", fbErr.Reason)
+	}
+	if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+		return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay fallback", tk.LeaseID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Lock choice=relay (EstablishCaller already closed all ICE/QUIC sockets).
+	if !choice.CompareAndSwap(choiceUndecided, choiceRelay) {
+		return nil, envelope.New(envelope.CodeInternal, "caller path choice already locked")
+	}
+
+	chooseCtx, cancelChoose := context.WithTimeout(ctx, defaultHandshakeTimeout)
+	err := p.Boot.Signaling.SendChoose(chooseCtx, PathChoose{
+		Path:    tunnel.PathRelay,
+		Attempt: 1,
+		Reason:  fbErr.Reason,
+	})
+	cancelChoose()
+	if err != nil {
+		return nil, envelope.New(envelope.CodeBrokerUnreachable, "send relay fallback choice on /v1/lend: %v", err)
+	}
+	return dialAndCommitRelay(fbErr.Reason)
+}
+
+// HostNegotiateParams configures Provider-side post-Accept path convergence
+// (spec §4). Provider NEVER switches path on a local timer; it transitions ONLY
+// on authenticated Commit on direct ctl or path_choose{relay} on /v1/lend.
+type HostNegotiateParams struct {
+	Boot              *BootstrapResult
+	HostPriv          ed25519.PrivateKey
+	HostEphPriv       *ecdh.PrivateKey
+	ExpectedCallerPub ed25519.PublicKey
+	DataDialer        tunnel.DataChannelDialer
+	Direct            DirectProvider
+	STUNURI           string
+	STUNGatherTimeout time.Duration
+	DirectWaitCap     time.Duration
+	RelayDialTimeout  time.Duration
+	LeaseDL           *tunnel.DualDeadline
+	CtlDL             *tunnel.DualDeadline
+	CheckFence        tunnel.FenceCheck
+	CtlCheckFence     tunnel.FenceCheck
+	Watchdog          tunnel.WatchdogConfig
+	Now               func() time.Time
+	NowMono           func() time.Duration
+	// OnHostCommit is an optional test observer invoked inside ctlReadLoop when
+	// Host accepts a generation-matching Commit on direct ctl, right before
+	// CommitAck is enqueued (used to test lost CommitAck after Host commit).
+	OnHostCommit func(path tunnel.PathKind, epoch uint64) error
+}
+
+// HostNegotiateResult captures the outcome of Provider path convergence.
+type HostNegotiateResult struct {
+	Session        *tunnel.Session
+	Phase          tunnel.ClosePhase
+	Cause          tunnel.CloseCause
+	FallbackReason tunnel.FallbackReason
+}
+
+// NegotiateHostSession runs the Provider-side post-Accept path convergence state
+// machine (spec §4):
+//   - effective_transport == relay: never constructs ICE; dials relay (20 s
+//     absolute) -> awaits authenticated Commit on relay ctl -> ACTIVE(relay).
+//   - effective_transport == auto|direct: starts ICE+QUIC while reading
+//     /v1/lend signaling. Transitions ONLY on:
+//     1. Authenticated Commit on direct ctl -> ACTIVE(direct).
+//     2. path_choose{relay} on /v1/lend (auto only) -> closes ICE/QUIC ->
+//     dials relay (20 s absolute) -> awaits Commit on relay ctl -> ACTIVE(relay).
+//     3. Absolute deadline, lease expiry, revoke, or /v1/lend loss before
+//     Commit -> ABORT (never switches path on a local timer!).
+func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegotiateResult, error) {
+	if p.Boot == nil || p.Boot.Grant == nil || p.Boot.Grant.Ticket == nil {
+		return HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CausePathNegotiationLost},
+			envelope.New(envelope.CodeInvalidInput, "host path negotiation requires completed bootstrap")
+	}
+	if p.Boot.Signaling != nil {
+		defer p.Boot.Signaling.Close()
+	}
+
+	grant := p.Boot.Grant
+	tk := grant.Ticket
+	effTransport := grant.EffectiveTransport
+	if !effTransport.Valid() {
+		return HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CausePathNegotiationLost},
+			envelope.New(envelope.CodeApprovalBindingFailed, "grant missing valid effective_transport")
+	}
+	relayTimeout := p.RelayDialTimeout
+	if relayTimeout <= 0 {
+		relayTimeout = tunnel.DefaultRelayDialTimeout
+	}
+	waitCap := p.DirectWaitCap
+	if waitCap <= 0 {
+		waitCap = defaultHostSignalingWaitCap
+	}
+	// Cap negotiation budgets by remaining lease lifetime (spec §4 rule 6, G3-A9).
+	if p.LeaseDL != nil {
+		rem := p.LeaseDL.Remaining()
+		if rem <= 0 {
+			return HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseExpired},
+				envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before path commit", tk.LeaseID)
+		}
+		if waitCap > rem {
+			waitCap = rem
+		}
+		if relayTimeout > rem {
+			relayTimeout = rem
+		}
+	}
+
+	var checkDL, ctlCheckDL tunnel.DeadlineCheck
+	if p.LeaseDL != nil {
+		checkDL = p.LeaseDL.Check
+	}
+	if p.CtlDL != nil {
+		ctlCheckDL = p.CtlDL.Check
+	}
+
+	dialAndAwaitRelayCommit := func(reason tunnel.FallbackReason) (HostNegotiateResult, error) {
+		if p.DataDialer == nil {
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: tunnel.CauseTransportError, FallbackReason: reason},
+				envelope.New(envelope.CodeInternal, "relay data dialer not configured")
+		}
+		if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: tunnel.CauseExpired, FallbackReason: reason},
+				envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
+		}
+		dialCtx, cancelDial := context.WithTimeout(ctx, relayTimeout)
+		defer cancelDial()
+
+		sess, err := tunnel.DialHostTransport(dialCtx, tunnel.HostAuth{
+			Ticket:           tk,
+			HostPriv:         p.HostPriv,
+			HostEphPriv:      p.HostEphPriv,
+			CheckFence:       p.CheckFence,
+			CtlCheckFence:    p.CtlCheckFence,
+			CheckDeadline:    checkDL,
+			CtlCheckDeadline: ctlCheckDL,
+		}, tunnel.MuxConfig{
+			DialData:         p.DataDialer,
+			Now:              p.Now,
+			NowMono:          p.NowMono,
+			Watchdog:         p.Watchdog,
+			FallbackReason:   reason,
+			CheckDeadline:    checkDL,
+			CtlCheckDeadline: ctlCheckDL,
+		})
+		if err != nil {
+			cause := tunnel.CauseTransportError
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				cause = tunnel.CauseExpired
+			}
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: reason}, err
+		}
+		if _, _, err := sess.WaitCommit(dialCtx); err != nil {
+			_ = sess.Close()
+			cause := tunnel.CausePathNegotiationLost
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				cause = tunnel.CauseExpired
+			}
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: reason}, err
+		}
+		return HostNegotiateResult{
+			Session:        sess,
+			Phase:          tunnel.PhaseActive,
+			FallbackReason: reason,
+		}, nil
+	}
+
+	// Forced relay: NEVER construct ICE (spec §3, §4 rule 7).
+	if effTransport == TransportRelay {
+		return dialAndAwaitRelayCommit(tunnel.FallbackForcedRelay)
+	}
+
+	if p.Direct == nil {
+		if effTransport == TransportDirect {
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost},
+				envelope.New(envelope.CodeCapabilityUnsupported, "direct transport requested but direct provider is unavailable")
+		}
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, waitCap)
+	defer cancelWait()
+
+	// Single reader goroutine on /v1/lend signaling demultiplexing
+	// path_candidates waves and path_choose{relay}.
+	sigCtx, cancelSig := context.WithCancel(waitCtx)
+	defer cancelSig()
+
+	remoteCandCh := make(chan PathCandidates, 4)
+	chooseCh := make(chan PathChoose, 1)
+	sigLostCh := make(chan error, 1)
+
+	go func() {
+		defer close(remoteCandCh)
+		for {
+			msg, err := p.Boot.Signaling.ReadMessage(sigCtx)
+			if err != nil {
+				sigLostCh <- err
+				return
+			}
+			if msg.Candidates != nil {
+				select {
+				case remoteCandCh <- *msg.Candidates:
+				case <-sigCtx.Done():
+					return
+				}
+			}
+			if msg.Choose != nil {
+				chooseCh <- *msg.Choose
+				return
+			}
+		}
+	}()
+
+	directCtx, cancelDirect := context.WithCancel(waitCtx)
+	defer cancelDirect()
+
+	type directOut struct {
+		sess *tunnel.Session
+		err  error
+	}
+	directDoneCh := make(chan directOut, 1)
+
+	if p.Direct != nil {
+		stunURI := ""
+		if grant.EffectiveSTUN {
+			stunURI = p.STUNURI
+			if stunURI == "" {
+				stunURI = DefaultSTUNURI
+			}
+		}
+		go func() {
+			res, err := p.Direct.EstablishHost(directCtx, DirectAttemptParams{
+				Token:             p.Boot.Token,
+				Signaling:         p.Boot.Signaling,
+				Ticket:            tk,
+				HostPriv:          p.HostPriv,
+				HostEphPriv:       p.HostEphPriv,
+				ExpectedCallerPub: p.ExpectedCallerPub,
+				CheckFence:        p.CheckFence,
+				CtlCheckFence:     p.CtlCheckFence,
+				CheckDeadline:     checkDL,
+				CtlCheckDeadline:  ctlCheckDL,
+				STUNURI:           stunURI,
+				STUNGatherTimeout: p.STUNGatherTimeout,
+				DirectTimeout:     waitCap,
+				Epoch:             1,
+				Watchdog:          p.Watchdog,
+				Now:               p.Now,
+				NowMono:           p.NowMono,
+				OnCommit:          p.OnHostCommit,
+			}, remoteCandCh)
+			if err != nil {
+				directDoneCh <- directOut{err: err}
+				return
+			}
+			directDoneCh <- directOut{sess: res.Session}
+		}()
+	} else {
+		directDoneCh <- directOut{err: &DirectFallbackError{Reason: tunnel.FallbackNoCandidates, Err: errors.New("direct provider unavailable")}}
+	}
+
+	stopDirect := func(sess *tunnel.Session) {
+		cancelDirect()
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}
+
+	// Phase 1: wait for direct session establishment, path_choose{relay},
+	// /v1/lend loss, or absolute deadline/cancellation.
+	var directSess *tunnel.Session
+	var directFailed bool
+
+	for directSess == nil {
+		select {
+		case choose := <-chooseCh:
+			cancelDirect()
+			if !directFailed {
+				if out := <-directDoneCh; out.sess != nil {
+					_ = out.sess.Close()
+				}
+			}
+			if effTransport == TransportDirect {
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost},
+					envelope.New(envelope.CodeCapabilityUnsupported, "caller sent relay path_choose when effective_transport is direct")
+			}
+			return dialAndAwaitRelayCommit(choose.Reason)
+
+		case out := <-directDoneCh:
+			directFailed = true
+			if out.err == nil && out.sess != nil {
+				directSess = out.sess
+				break
+			}
+			// Direct failed on Host:
+			// - If forced direct or non-reachability security/policy error: ABORT immediately.
+			// - If auto + reachability error: DO NOT switch to relay on our own!
+			//   Keep waiting strictly for Caller's path_choose{relay} or abort on
+			//   /v1/lend loss / absolute deadline (spec §4 rule 2).
+			_, isReach := AsDirectFallbackError(out.err)
+			if effTransport == TransportDirect || !isReach {
+				cancelSig()
+				cause := tunnel.CausePathNegotiationLost
+				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+					cause = tunnel.CauseExpired
+				}
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause}, out.err
+			}
+			// Disable directDoneCh in select and wait solely for chooseCh / sigLostCh / waitCtx.
+			directDoneCh = nil
+
+		case serr := <-sigLostCh:
+			cancelDirect()
+			if !directFailed && directDoneCh != nil {
+				if out := <-directDoneCh; out.sess != nil {
+					_ = out.sess.Close()
+				}
+			}
+			cause := tunnel.CausePathNegotiationLost
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				cause = tunnel.CauseExpired
+			}
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause},
+				envelope.New(envelope.CodeBrokerUnreachable, "/v1/lend signaling lost before commit: %v", serr)
+
+		case <-waitCtx.Done():
+			cancelDirect()
+			if !directFailed && directDoneCh != nil {
+				if out := <-directDoneCh; out.sess != nil {
+					_ = out.sess.Close()
+				}
+			}
+			cause := tunnel.CausePathNegotiationLost
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				cause = tunnel.CauseExpired
+			}
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause}, waitCtx.Err()
+		}
+	}
+
+	// Phase 2: direct QUIC + 2-lane handshakes succeeded. Wait for Caller's
+	// authenticated Commit on direct ctl, OR path_choose{relay}, OR /v1/lend
+	// loss before Commit, OR absolute deadline (spec §4).
+	commitCh := make(chan error, 1)
+	go func() {
+		_, _, err := directSess.WaitCommit(waitCtx)
+		commitCh <- err
+	}()
+
+	select {
+	case cerr := <-commitCh:
+		if cerr == nil {
+			// Authenticated Commit accepted on direct ctl -> ACTIVE(direct)!
+			cancelSig()
+			return HostNegotiateResult{
+				Session: directSess,
+				Phase:   tunnel.PhaseActive,
+			}, nil
+		}
+		// Direct session died before Commit. Check if Caller already sent
+		// path_choose{relay} (e.g. Caller closed QUIC first, then sent path_choose).
+		_ = directSess.Close()
+		if effTransport == TransportAuto {
+			select {
+			case choose := <-chooseCh:
+				return dialAndAwaitRelayCommit(choose.Reason)
+			case serr := <-sigLostCh:
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost},
+					envelope.New(envelope.CodeBrokerUnreachable, "/v1/lend signaling lost after direct drop: %v", serr)
+			case <-waitCtx.Done():
+				cause := tunnel.CausePathNegotiationLost
+				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+					cause = tunnel.CauseExpired
+				}
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause}, waitCtx.Err()
+			}
+		}
+		cancelSig()
+		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost}, cerr
+
+	case choose := <-chooseCh:
+		// Check whether Commit already won concurrently before closing direct.
+		if _, _, ok := directSess.Committed(); ok {
+			cancelSig()
+			return HostNegotiateResult{Session: directSess, Phase: tunnel.PhaseActive}, nil
+		}
+		stopDirect(directSess)
+		if effTransport == TransportDirect {
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost},
+				envelope.New(envelope.CodeCapabilityUnsupported, "caller sent relay path_choose when effective_transport is direct")
+		}
+		return dialAndAwaitRelayCommit(choose.Reason)
+
+	case serr := <-sigLostCh:
+		// Brief grace in case Caller just received CommitAck and closed /v1/lend
+		// in the same millisecond that our ctlReadLoop processed Commit.
+		grace := time.NewTimer(commitSignalingRaceGrace)
+		select {
+		case cerr := <-commitCh:
+			grace.Stop()
+			if cerr == nil {
+				cancelSig()
+				return HostNegotiateResult{Session: directSess, Phase: tunnel.PhaseActive}, nil
+			}
+		case choose := <-chooseCh:
+			grace.Stop()
+			stopDirect(directSess)
+			if effTransport == TransportAuto {
+				return dialAndAwaitRelayCommit(choose.Reason)
+			}
+		case <-grace.C:
+		}
+		stopDirect(directSess)
+		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost},
+			envelope.New(envelope.CodeBrokerUnreachable, "/v1/lend signaling lost before commit: %v", serr)
+
+	case <-waitCtx.Done():
+		stopDirect(directSess)
+		cause := tunnel.CausePathNegotiationLost
+		if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+			cause = tunnel.CauseExpired
+		}
+		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause}, waitCtx.Err()
+	}
+}

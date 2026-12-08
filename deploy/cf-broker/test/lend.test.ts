@@ -1,12 +1,22 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { BASE, controlStub, eventually, Peer, status } from "./helpers";
+import { BASE, eventually, ledgerStub, Peer, status } from "./helpers";
 
 // vitest.config.ts caps: MAX_ACTIVE_CHANNELS=4, MAX_PENDING_RENDEZVOUS=2,
 // LEND_MAX_PENDING=2, LEND_MAX_ACTIVE=4, LEND_MAX_FRAMES=16,
-// LEND_MAX_BYTES=32768, LEND_RATE_PER_MIN=40.
+// LEND_MAX_BYTES=32768, LEND_PAIRED_GRACE_SEC=3, LEND_RATE_PER_MIN=40.
 
 const UPGRADE = { Upgrade: "websocket", Connection: "Upgrade" };
+const TEST_PAIRED_GRACE_MS = 3_000;
+
+function futureExp(minMsAhead: number): number {
+  return Math.ceil((Date.now() + minMsAhead) / 1000);
+}
+
+async function waitUntil(epochMs: number): Promise<void> {
+  const delay = epochMs - Date.now();
+  if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+}
 
 function rid(n: number): string {
   return n.toString(16).padStart(32, "0");
@@ -30,7 +40,7 @@ type ChannelRow = {
 };
 
 async function channelRows(): Promise<ChannelRow[]> {
-  return runInDurableObject(controlStub(), (_i, state) => state.storage.sql.exec<ChannelRow>("SELECT * FROM channels").toArray());
+  return runInDurableObject(ledgerStub(), (_i, state) => state.storage.sql.exec<ChannelRow>("SELECT * FROM channels").toArray());
 }
 
 async function activeLendCount(): Promise<number> {
@@ -225,8 +235,8 @@ describe("/v1/lend admission & caller-first semantics", () => {
     const lh4 = await Peer.open(lendPath(rid(73), "host"));
     await eventually(async () => (await activeLendCount()) === 4);
 
-    // /v1/data active count is still 0 and /v1/data can pair cleanly.
-    expect((await status()).active_channels).toBe(0);
+    // /v1/data active count is still 0, active_lend_channels is 4, and /v1/data can pair cleanly.
+    expect(await status()).toMatchObject({ active_channels: 0, active_lend_channels: 4 });
     const dc1 = await Peer.open(`/v1/data?lease_id=lend&channel=${rid(70)}&role=caller`);
     await eventually(async () => (await status()).active_channels === 1);
     const gotData = nextRaw(d1);
@@ -340,7 +350,7 @@ describe("/v1/lend hibernation and alarm cleanup on reconstructed DataChannel", 
     // Wait for the old alarm's deferred release RPC to complete.
     await alarmPromise;
 
-    // The replacement generation's alarm, CURRENT, and ControlBroker row MUST remain intact!
+    // The replacement generation's alarm, CURRENT, and ChannelLedger row MUST remain intact!
     const after = await runInDurableObject(stub, async (_i, state) => ({
       cur: await state.storage.get<{ key: string; gen: number }>("current"),
       alarm: await state.storage.getAlarm(),
@@ -352,18 +362,20 @@ describe("/v1/lend hibernation and alarm cleanup on reconstructed DataChannel", 
     replacement.close();
   });
 
-  it("bounds active lend reservation expiry by the bootstrap deadline, not 2 hours (S2-6)", async () => {
+  it("bounds active lend reservation expiry by the paired deadline (exp + pairedGrace), not 2 hours (S2-6)", async () => {
     const r0 = rid(14);
     const exp = Math.floor(Date.now() / 1000) + 90;
     const caller = await Peer.open(lendPath(r0, "caller", exp));
     const host = await Peer.open(lendPath(r0, "host"));
     await eventually(async () => (await activeLendCount()) === 1);
 
-    // Check active row expiry is bounded by exp*1000 + 5000 (far below +2 hours).
+    // Check active row expiry covers pairedDeadline (exp + pairedGrace) and is bounded by +5 s (far below +2 hours).
+    const pairedDeadline = exp * 1000 + TEST_PAIRED_GRACE_MS;
     const activeRow = (await channelRows()).find((r) => r.key === `/lend/${r0}` && r.active === 1)!;
-    expect(activeRow.expires_ms).toBeLessThanOrEqual(exp * 1000 + 5_000);
+    expect(activeRow.expires_ms).toBeGreaterThanOrEqual(pairedDeadline);
+    expect(activeRow.expires_ms).toBeLessThanOrEqual(pairedDeadline + 5_000);
 
-    // Even if releaseChannel fails on close, the retained row cannot hold quota past exp + 5s.
+    // Even if releaseChannel fails on close, the retained row cannot hold quota past pairedDeadline + 5s.
     await runInDurableObject(lendStub(r0), (inst) => {
       const dc = inst as unknown as { release: (k: string, g: number) => Promise<void> };
       dc.release = async () => {};
@@ -372,7 +384,7 @@ describe("/v1/lend hibernation and alarm cleanup on reconstructed DataChannel", 
     await caller.waitClosed();
     const leaked = (await channelRows()).find((r) => r.key === `/lend/${r0}`);
     expect(leaked).toBeDefined();
-    expect(leaked!.expires_ms).toBeLessThanOrEqual(exp * 1000 + 5_000);
+    expect(leaked!.expires_ms).toBeLessThanOrEqual(pairedDeadline + 5_000);
   });
 
   it("expires pairing lend sockets when the alarm fires while activateChannel is in flight (S2-7)", async () => {
@@ -474,6 +486,39 @@ describe("/v1/lend Free-tier caps (pending, active, bytes, frames, rate)", () =>
     expect([c2.closeCode, c2.closeReason]).toEqual([1008, "lend channel byte cap reached"]);
   });
 
+  it("enforces paired LEND_MAX_BYTES across alternating directions and DO evictions", async () => {
+    // LEND_MAX_BYTES=32768, LEND_MAX_FRAMES=16. Alternating 2500 B frames with
+    // DO eviction after every frame delivers 13 frames (32,500 B <= 32,768 B)
+    // and rejects the 14th (35,000 B > 32,768 B) with byte cap reached before
+    // hitting the 16-frame cap.
+    const rEvict = rid(42);
+    const caller = await Peer.open(lendPath(rEvict, "caller"));
+    const host = await Peer.open(lendPath(rEvict, "host"));
+    const stub = lendStub(rEvict);
+    const payload = new Uint8Array(2500).buffer;
+
+    let actualBytes = 0;
+    for (let i = 0; i < 13; i++) {
+      if (i % 2 === 0) {
+        const got = nextRaw(caller);
+        host.ws.send(payload);
+        await got;
+      } else {
+        const got = nextRaw(host);
+        caller.ws.send(payload);
+        await got;
+      }
+      actualBytes += payload.byteLength;
+      await evictDurableObject(stub, { webSockets: "hibernate" });
+    }
+    host.ws.send(payload);
+    await caller.waitClosed();
+    await host.waitClosed();
+    expect(actualBytes).toBe(32500);
+    expect(actualBytes).toBeLessThanOrEqual(32768);
+    expect([caller.closeCode, caller.closeReason]).toEqual([1008, "lend channel byte cap reached"]);
+  });
+
   it("enforces LEND_RATE_PER_MIN across unauthenticated /v1/lend requests", async () => {
     // vitest.config.ts sets LEND_RATE_PER_MIN=40. Fire 40 host probes (404),
     // then confirm the 41st fails with 429 before waking a DataChannel.
@@ -486,5 +531,235 @@ describe("/v1/lend Free-tier caps (pending, active, bytes, frames, rate)", () =>
     const over = await SELF.fetch(`${BASE}${lendPath(r0, "host")}`, { headers: UPGRADE });
     expect(over.status).toBe(429);
     expect(await over.json()).toEqual({ ok: false, code: "resource_locked", error: "broker lend rate limit reached" });
+  });
+});
+
+describe("/v1/lend paired post-expiry grace (spec §3)", () => {
+  it("expires unpaired offers strictly at offerExpiry and refuses late pairing during the grace window", async () => {
+    // 1) Live DO: host arrives strictly after offerExpiry (still well inside offerExpiry + pairedGrace).
+    const r1 = rid(0x901);
+    const exp1 = futureExp(300);
+    const offerExpiry1 = exp1 * 1000;
+    const caller1 = await Peer.open(lendPath(r1, "caller", exp1));
+    await eventually(async () => (await channelRows()).some((r) => r.key === `/lend/${r1}` && r.active === 0));
+
+    await waitUntil(offerExpiry1 + 40);
+    expect(Date.now()).toBeLessThan(offerExpiry1 + TEST_PAIRED_GRACE_MS);
+
+    const lateHost1 = await SELF.fetch(`${BASE}${lendPath(r1, "host")}`, { headers: UPGRADE });
+    expect(lateHost1.status).toBe(404);
+    expect(await lateHost1.json()).toEqual({ ok: false, code: "not_found", error: "no caller waiting for lend invitation" });
+    await caller1.waitClosed();
+    expect([caller1.closeCode, caller1.closeReason]).toEqual([1000, "lend wait timed out"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r1}`).length === 0);
+
+    // 2) Hibernated DO across offerExpiry: host arriving after eviction + offerExpiry is still refused with 404.
+    const r2 = rid(0x902);
+    const exp2 = futureExp(300);
+    const offerExpiry2 = exp2 * 1000;
+    const caller2 = await Peer.open(lendPath(r2, "caller", exp2));
+    await eventually(async () => (await channelRows()).some((r) => r.key === `/lend/${r2}` && r.active === 0));
+    await evictDurableObject(lendStub(r2), { webSockets: "hibernate" });
+
+    await waitUntil(offerExpiry2 + 40);
+    expect(Date.now()).toBeLessThan(offerExpiry2 + TEST_PAIRED_GRACE_MS);
+
+    const lateHost2 = await SELF.fetch(`${BASE}${lendPath(r2, "host")}`, { headers: UPGRADE });
+    expect(lateHost2.status).toBe(404);
+    expect(await lateHost2.json()).toEqual({ ok: false, code: "not_found", error: "no caller waiting for lend invitation" });
+    await caller2.waitClosed();
+    expect([caller2.closeCode, caller2.closeReason]).toEqual([1000, "lend wait timed out"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r2}`).length === 0);
+
+    // 3) Pre-alarm host arrival strictly past offerExpiry (alarm still scheduled in the future):
+    // fetchLend itself must evict the expired waiter and refuse late pairing with 404.
+    const r3 = rid(0x907);
+    const farExp = Math.floor(Date.now() / 1000) + 120;
+    const caller3 = await Peer.open(lendPath(r3, "caller", farExp));
+    await eventually(async () => (await channelRows()).some((r) => r.key === `/lend/${r3}` && r.active === 0));
+    await runInDurableObject(lendStub(r3), (_i, state) => {
+      for (const ws of state.getWebSockets()) {
+        const a = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment({ ...a, deadline: Date.now() - 10 });
+      }
+    });
+    const lateHost3 = await SELF.fetch(`${BASE}${lendPath(r3, "host")}`, { headers: UPGRADE });
+    expect(lateHost3.status).toBe(404);
+    expect(await lateHost3.json()).toEqual({ ok: false, code: "not_found", error: "no caller waiting for lend invitation" });
+    await caller3.waitClosed();
+    expect([caller3.closeCode, caller3.closeReason]).toEqual([1000, "lend wait timed out"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r3}`).length === 0);
+  });
+
+  it("keeps a paired /v1/lend channel forwarding opaque frames past offerExpiry and closes cleanly at offerExpiry + pairedGrace", async () => {
+    const r0 = rid(0x903);
+    const exp = futureExp(500);
+    const offerExpiry = exp * 1000;
+    const pairedDeadline = offerExpiry + TEST_PAIRED_GRACE_MS;
+
+    const caller = await Peer.open(lendPath(r0, "caller", exp));
+    const host = await Peer.open(lendPath(r0, "host"));
+    await eventually(async () => (await activeLendCount()) === 1);
+
+    // Verify both sockets and the DO alarm transitioned from offerExpiry to offerExpiry + pairedGrace.
+    const stub = lendStub(r0);
+    const meta = await runInDurableObject(stub, async (_i, state) => {
+      const atts = state.getWebSockets().map((ws) => ws.deserializeAttachment() as Record<string, unknown>);
+      const alarm = await state.storage.getAlarm();
+      return { atts, alarm };
+    });
+    expect(meta.atts).toHaveLength(2);
+    for (const att of meta.atts) {
+      expect(att.phase).toBe("paired");
+      expect(att.offerDeadline).toBe(offerExpiry);
+      expect(att.deadline).toBe(pairedDeadline);
+    }
+    expect(meta.alarm).toBe(pairedDeadline);
+
+    // Wait strictly past offerExpiry while remaining inside the paired grace window.
+    await waitUntil(offerExpiry + 60);
+    expect(Date.now()).toBeLessThan(pairedDeadline);
+
+    // Opaque TLS signaling frames still flow bidirectionally after offerExpiry.
+    const gotCaller = nextRaw(caller);
+    host.ws.send(bin(23, 3, 3, 0, 4, 1, 2, 3, 4));
+    expect(new Uint8Array((await gotCaller) as ArrayBuffer)).toEqual(new Uint8Array([23, 3, 3, 0, 4, 1, 2, 3, 4]));
+
+    const gotHost = nextRaw(host);
+    caller.ws.send(bin(23, 3, 3, 0, 3, 9, 8, 7));
+    expect(new Uint8Array((await gotHost) as ArrayBuffer)).toEqual(new Uint8Array([23, 3, 3, 0, 3, 9, 8, 7]));
+
+    // A third peer arriving during the grace window must see 409 (route occupied), never evict the pair.
+    const intruder = await SELF.fetch(`${BASE}${lendPath(r0, "host")}`, { headers: UPGRADE });
+    expect(intruder.status).toBe(409);
+    await intruder.text();
+
+    // An alarm waking during (offerExpiry, offerExpiry + pairedGrace) must keep the pair alive and preserve the alarm.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(caller.closed || host.closed).toBe(false);
+    const alarmMidGrace = await runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+    expect(alarmMidGrace).toBe(pairedDeadline);
+
+    // Wait for the real DO alarm at offerExpiry + pairedGrace to close both sides cleanly and release quota.
+    await caller.waitClosed(5000);
+    await host.waitClosed(5000);
+    expect(Date.now()).toBeGreaterThanOrEqual(pairedDeadline - 20);
+    expect([caller.closeCode, caller.closeReason]).toEqual([1008, "lend channel lifetime reached"]);
+    expect([host.closeCode, host.closeReason]).toEqual([1008, "lend channel lifetime reached"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r0}`).length === 0);
+  });
+
+  it("closes a paired /v1/lend channel cleanly on frame arrival once offerExpiry + pairedGrace elapses", async () => {
+    const r0 = rid(0x904);
+    const exp = futureExp(500);
+    const caller = await Peer.open(lendPath(r0, "caller", exp));
+    const host = await Peer.open(lendPath(r0, "host"));
+    await eventually(async () => (await activeLendCount()) === 1);
+
+    // Advance paired deadline just past now (simulating elapsed offerExpiry + pairedGrace before alarm fires).
+    await runInDurableObject(lendStub(r0), (_i, state) => {
+      for (const ws of state.getWebSockets()) {
+        const a = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment({ ...a, deadline: Date.now() - 1 });
+      }
+    });
+
+    const receivedBefore = host.received;
+    caller.ws.send(bin(23, 3, 3, 0, 1, 42));
+    await caller.waitClosed();
+    await host.waitClosed();
+    expect(host.received).toBe(receivedBefore);
+    expect([caller.closeCode, caller.closeReason]).toEqual([1008, "lend channel lifetime reached"]);
+    expect([host.closeCode, host.closeReason]).toEqual([1008, "lend channel lifetime reached"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r0}`).length === 0);
+  });
+
+  it("preserves offerExpiry + pairedGrace and eviction-safe caps across DO hibernation/eviction over offerExpiry", async () => {
+    // 1) Evict before offerExpiry, wake on frames after offerExpiry, and enforce LEND_MAX_FRAMES=16 across evictions.
+    const r1 = rid(0x905);
+    const exp1 = futureExp(600);
+    const offerExpiry1 = exp1 * 1000;
+    const pairedDeadline1 = offerExpiry1 + TEST_PAIRED_GRACE_MS;
+
+    const caller1 = await Peer.open(lendPath(r1, "caller", exp1));
+    const host1 = await Peer.open(lendPath(r1, "host"));
+    await eventually(async () => (await activeLendCount()) === 1);
+    const stub1 = lendStub(r1);
+
+    // Send 2 pre-expiry frames (1 each direction), then hibernate/evict before offerExpiry.
+    const pre1 = nextRaw(host1);
+    caller1.ws.send(bin(1, 1));
+    await pre1;
+    const pre2 = nextRaw(caller1);
+    host1.ws.send(bin(1, 2));
+    await pre2;
+    await evictDurableObject(stub1, { webSockets: "hibernate" });
+
+    // Cross real offerExpiry while evicted.
+    await waitUntil(offerExpiry1 + 60);
+    expect(Date.now()).toBeLessThan(pairedDeadline1);
+
+    // Wake DO after offerExpiry: opaque frames still forward and attachment retains pairedDeadline.
+    const post1 = nextRaw(host1);
+    caller1.ws.send(bin(2, 1));
+    expect(new Uint8Array((await post1) as ArrayBuffer)).toEqual(new Uint8Array([2, 1]));
+
+    const postMeta = await runInDurableObject(stub1, (_i, state) => {
+      return state.getWebSockets().map((ws) => ws.deserializeAttachment() as Record<string, unknown>);
+    });
+    expect(postMeta).toHaveLength(2);
+    for (const att of postMeta) {
+      expect(att.phase).toBe("paired");
+      expect(att.offerDeadline).toBe(offerExpiry1);
+      expect(att.deadline).toBe(pairedDeadline1);
+    }
+
+    // Continue alternating frames with DO eviction after every frame until LEND_MAX_FRAMES=16 closes the channel.
+    // With frameChunk=1 (floor(16/16)=1), 3 frames have already been delivered; 13 more hit exact cap 16.
+    let delivered = 3;
+    for (let i = 0; i < 13; i++) {
+      await evictDurableObject(stub1, { webSockets: "hibernate" });
+      if (i % 2 === 0) {
+        const got = nextRaw(caller1);
+        host1.ws.send(bin(3, i));
+        await got;
+      } else {
+        const got = nextRaw(host1);
+        caller1.ws.send(bin(3, i));
+        await got;
+      }
+      delivered++;
+    }
+    expect(delivered).toBe(16);
+    await evictDurableObject(stub1, { webSockets: "hibernate" });
+    caller1.ws.send(bin(9, 9));
+    await caller1.waitClosed();
+    await host1.waitClosed();
+    expect(caller1.received + host1.received).toBe(16);
+    expect([caller1.closeCode, caller1.closeReason]).toEqual([1008, "lend channel frame cap reached"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r1}`).length === 0);
+
+    // 2) Evict a silent paired channel before offerExpiry; verify it stays open past offerExpiry
+    // and that the real DO alarm wakes the evicted DO at offerExpiry + pairedGrace to close cleanly.
+    const r2 = rid(0x906);
+    const exp2 = futureExp(500);
+    const offerExpiry2 = exp2 * 1000;
+    const pairedDeadline2 = offerExpiry2 + TEST_PAIRED_GRACE_MS;
+
+    const caller2 = await Peer.open(lendPath(r2, "caller", exp2));
+    const host2 = await Peer.open(lendPath(r2, "host"));
+    await eventually(async () => (await activeLendCount()) === 1);
+    const stub2 = lendStub(r2);
+
+    await evictDurableObject(stub2, { webSockets: "hibernate" });
+    await waitUntil(offerExpiry2 + 100);
+    expect(caller2.closed || host2.closed).toBe(false);
+
+    await caller2.waitClosed(5000);
+    await host2.waitClosed(5000);
+    expect(Date.now()).toBeGreaterThanOrEqual(pairedDeadline2 - 20);
+    expect([caller2.closeCode, caller2.closeReason]).toEqual([1008, "lend channel lifetime reached"]);
+    expect([host2.closeCode, host2.closeReason]).toEqual([1008, "lend channel lifetime reached"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `/lend/${r2}`).length === 0);
   });
 });

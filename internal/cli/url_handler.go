@@ -12,13 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/registry"
-	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/upgrade"
 )
 
@@ -36,9 +34,8 @@ const (
 	approverURLScheme  = "device-slot"
 )
 
-// approverScript is the applet v2 constant source. LaunchServices hands it a
-// device-slot:// link:
-//   - v1 device-slot://approve?... keeps its existing argv flow (`<cli> provider approve --gui --url <link>`)
+// approverScript is the click-to-lend macOS applet source. LaunchServices hands
+// it a device-slot:// link:
 //   - v2 device-slot://lend?... pipes the URL on stdin to `<cli> lend accept --gui` (never argv)
 //   - opening the applet directly (`on run` from Finder) runs `<cli> lend status --open --gui`
 //
@@ -79,9 +76,7 @@ end baseEnv
 
 on approveLink(theURL, bundlePath)
 	if theURL contains linefeed or theURL contains return then return "refused"
-	set isV1 to (theURL starts with "device-slot://approve?")
-	set isV2 to (theURL starts with "device-slot://lend?")
-	if (not isV1) and (not isV2) then return "refused"
+	if not (theURL starts with "device-slot://lend?") then return "refused"
 	set loaded to loadConfig(bundlePath)
 	if class of loaded is not list then return loaded
 	set cli to item 1 of loaded
@@ -91,12 +86,6 @@ on approveLink(theURL, bundlePath)
 	set task to current application's NSTask's alloc()'s init()
 	(task's setExecutableURL:(current application's NSURL's fileURLWithPath:cli))
 	(task's setEnvironment:env)
-	if isV1 then
-		(task's setArguments:{"provider", "approve", "--gui", "--url", theURL})
-		set {started, launchErr} to (task's launchAndReturnError:(reference))
-		if started as boolean then return "started"
-		return "launch-failed"
-	end if
 	set inPipe to current application's NSPipe's pipe()
 	(task's setArguments:{"lend", "accept", "--gui"})
 	(task's setStandardInput:inPipe)
@@ -153,38 +142,7 @@ type approverConfig struct {
 	ScriptSHA256 string `json:"script_sha256"`
 }
 
-func urlHandlerVerb(program string) *registry.Verb {
-	return &registry.Verb{
-		Path:       []string{"provider", "url-handler"},
-		Summary:    "macOS: install, report, or remove the device-slot:// approval link handler (an applet under ~/Applications)",
-		Mutating:   true,
-		Idempotent: true,
-		Args: []registry.Arg{
-			{Name: "action", Kind: sanitize.Name, Required: true, Help: "install, status, or uninstall"},
-		},
-		Flags: []registry.Flag{
-			{Name: "dry-run", Kind: registry.FlagBool, Help: "install/uninstall: report the plan and change nothing"},
-		},
-		Guardrails: []string{
-			"macOS desktop only; elsewhere fails with capability_unsupported",
-			"install generates `~/Applications/" + approverAppName + "` from a constant embedded AppleScript with osacompile, sets its bundle id, the device-slot URL scheme, and LSUIElement, signs it ad hoc after the last edit, and registers it with lsregister",
-			"for v2 device-slot://lend links the applet pipes the URL on stdin to `<cli> lend accept --gui` (never argv); v1 device-slot://approve links keep `<cli> provider approve --gui --url <link>`; opening the applet from Finder runs `<cli> lend status --open --gui`",
-			"status reports drift (CLI moved or missing, state root changed, applet outdated, signature broken, not registered, another app preferred for device-slot://) with a repair next_action; it works on an installed handler even when no CLI can be bound now",
-			"install and uninstall run one at a time per ~/Applications (flock); a failed swap or registration restores the previous handler; a symlinked ~/Applications is refused",
-			"install and uninstall replace or remove only a bundle carrying device-slot's binding file; a same-named bundle without it, or a symlink, is refused",
-		},
-		Examples: []string{
-			program + " provider url-handler status",
-			program + " provider url-handler install --dry-run",
-			program + " provider url-handler install",
-			program + " provider url-handler uninstall",
-		},
-		Run:  runURLHandler,
-		Text: textURLHandler,
-	}
-}
-
-// URLHandlerReport is `provider url-handler`'s data.
+// URLHandlerReport is the macOS applet section of `lend setup`.
 type URLHandlerReport struct {
 	Action       string `json:"action"`
 	Bundle       string `json:"bundle"`
@@ -203,95 +161,8 @@ type URLHandlerReport struct {
 	NextAction   string   `json:"next_action,omitempty"`
 }
 
-func runURLHandler(env *registry.Env, in registry.Input) (registry.Result, error) {
-	path := []string{"provider", "url-handler"}
-	action := in.Arg("action")
-	switch action {
-	case "install", "status", "uninstall":
-	default:
-		return registry.Result{}, registry.UsageFor(env.Program, path, "action must be install, status, or uninstall")
-	}
-	if action == "status" && in.Bool("dry-run") {
-		return registry.Result{}, registry.UsageFor(env.Program, path, "status changes nothing; --dry-run applies to install and uninstall")
-	}
-	mac := servicesOf(env).mac
-	if mac == nil {
-		return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "the device-slot:// link handler needs macOS; on this platform approve at a terminal").
-			WithNextAction(env.Program + " provider approve <request-id>")
-	}
-	if env.Home == "" {
-		return registry.Result{}, envelope.New(envelope.CodeUsageError, "HOME is unset, so ~/Applications cannot be found")
-	}
-	h := urlHandler{env: env, mac: mac, appDir: filepath.Join(env.Home, "Applications"), scheme: approverURLScheme}
-	h.bundle = filepath.Join(h.appDir, approverAppName)
-	rep := URLHandlerReport{Action: action, Bundle: h.bundle, Drift: []string{}, DryRun: in.Bool("dry-run")}
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	rep.WantStateDir = stateDir
-	// Only install needs a CLI to bind; status and uninstall work on an
-	// installed handler even when no CLI path can be resolved now.
-	var wantErr error
-	rep.WantCLI, wantErr = h.wantCLI()
-	if wantErr != nil && action == "install" {
-		return registry.Result{}, wantErr
-	}
-	if action == "install" && !rep.DryRun {
-		if err := os.MkdirAll(h.appDir, 0o755); err != nil {
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "creating %s: %v", h.appDir, err)
-		}
-	}
-	if err := h.open(); err != nil {
-		return registry.Result{}, err
-	}
-	defer h.close()
-	if action != "status" && !rep.DryRun && h.root != nil {
-		unlock, err := h.lock()
-		if err != nil {
-			return registry.Result{}, err
-		}
-		defer unlock()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if _, err := h.inspect(ctx, &rep); err != nil {
-		return registry.Result{}, err
-	}
-	switch action {
-	case "status":
-		h.setNextAction(&rep, wantErr)
-		return ok(rep)
-	case "uninstall":
-		if !rep.Installed {
-			return ok(rep)
-		}
-		rep.Changed = true
-		if rep.DryRun {
-			return registry.Result{Data: rep, Warnings: []string{"dry run: nothing changed"}}, nil
-		}
-		if err := h.uninstall(ctx); err != nil {
-			return registry.Result{Data: rep, Incomplete: true}, err
-		}
-		rep.Installed, rep.ToolOwned, rep.CLI, rep.StateDir, rep.Handler, rep.Drift = false, false, "", "", "", []string{}
-		return ok(rep)
-	}
-	// install: rebuild for bundle drift, only re-register for a missing
-	// registration, and change nothing when another app is preferred
-	// (registration cannot change that; next_action names the fix).
-	after, changed, err := h.applyInstall(ctx, &rep)
-	if err != nil {
-		return registry.Result{Data: rep, Incomplete: true}, err
-	}
-	if rep.DryRun && changed {
-		return registry.Result{Data: after, Warnings: []string{"dry run: nothing changed"}}, nil
-	}
-	return ok(after)
-}
-
-// installOrRepairURLHandler runs the same marker-verified, root-confined,
-// flock-serialized applet install/repair flow used by `provider url-handler
-// install`, for `lend setup` on macOS.
+// installOrRepairURLHandler runs the marker-verified, root-confined,
+// flock-serialized applet install/repair flow for `lend setup` on macOS.
 func installOrRepairURLHandler(ctx context.Context, env *registry.Env, mac MacTools, dryRun bool) (URLHandlerReport, error) {
 	if env.Home == "" {
 		return URLHandlerReport{}, envelope.New(envelope.CodeUsageError, "HOME is unset, so ~/Applications cannot be found")
@@ -329,6 +200,45 @@ func installOrRepairURLHandler(ctx context.Context, env *registry.Env, mac MacTo
 	}
 	after, _, err := h.applyInstall(ctx, &rep)
 	return after, err
+}
+
+// uninstallURLHandler runs the marker-verified, root-confined, flock-serialized
+// applet uninstall flow for `lend setup --uninstall` on macOS.
+func uninstallURLHandler(ctx context.Context, env *registry.Env, mac MacTools, dryRun bool) (URLHandlerReport, error) {
+	if env.Home == "" {
+		return URLHandlerReport{}, envelope.New(envelope.CodeUsageError, "HOME is unset, so ~/Applications cannot be found")
+	}
+	h := urlHandler{env: env, mac: mac, appDir: filepath.Join(env.Home, "Applications"), scheme: approverURLScheme}
+	h.bundle = filepath.Join(h.appDir, approverAppName)
+	rep := URLHandlerReport{Action: "uninstall", Bundle: h.bundle, Drift: []string{}, DryRun: dryRun}
+	if err := h.open(); err != nil {
+		return rep, err
+	}
+	defer h.close()
+	if !dryRun && h.root != nil {
+		unlock, err := h.lock()
+		if err != nil {
+			return rep, err
+		}
+		defer unlock()
+	}
+	if _, err := h.inspect(ctx, &rep); err != nil {
+		return rep, err
+	}
+	if !rep.Installed {
+		return rep, nil
+	}
+	rep.Changed = true
+	if dryRun {
+		return rep, nil
+	}
+	if err := h.uninstall(ctx); err != nil {
+		return rep, err
+	}
+	rep.Installed = false
+	rep.ToolOwned = false
+	rep.Drift = []string{}
+	return rep, nil
 }
 
 func (h *urlHandler) applyInstall(ctx context.Context, rep *URLHandlerReport) (URLHandlerReport, bool, error) {
@@ -484,7 +394,7 @@ func (h *urlHandler) inspect(ctx context.Context, rep *URLHandlerReport) (*appro
 	if res, err := h.mac.Run(ctx, toolCodesign, "--verify", "--strict", h.bundle); err != nil || res.Exit != 0 {
 		rep.Drift = append(rep.Drift, "signature_invalid")
 	}
-	res, err := h.mac.Run(ctx, toolOsascript, "-l", "JavaScript", "-e", handlerLookupScript, h.scheme+"://approve?v=1")
+	res, err := h.mac.Run(ctx, toolOsascript, "-l", "JavaScript", "-e", handlerLookupScript, h.scheme+"://lend?v=2")
 	if err == nil && res.Exit == 0 {
 		rep.Handler = strings.TrimSpace(res.Stdout)
 	}
@@ -550,13 +460,13 @@ func (h *urlHandler) setNextAction(rep *URLHandlerReport, wantErr error) {
 		rep.NextAction = envelope.As(wantErr).NextAction
 	case len(rep.Drift) == 1 && rep.Drift[0] == "handler_lookup_failed":
 		// Nothing is known to be wrong; look again.
-		rep.NextAction = h.env.Program + " provider url-handler status"
+		rep.NextAction = h.env.Program + " lend setup --dry-run"
 	case len(rep.Drift) == 1 && rep.Drift[0] == "other_default_handler":
 		// Registration cannot override another app LaunchServices prefers;
 		// unregistering that app leaves this one as the handler.
 		rep.NextAction = shellQuote(macToolPaths[toolLsregister]) + " -u " + shellQuote(rep.Handler)
 	default:
-		rep.NextAction = h.env.Program + " provider url-handler install"
+		rep.NextAction = h.env.Program + " lend setup"
 	}
 }
 
@@ -673,7 +583,7 @@ func (h *urlHandler) install(ctx context.Context, cfg approverConfig) (err error
 		}
 		_ = h.run(ctx, toolLsregister, "-f", h.bundle)
 		return envelope.New(envelope.As(cause).Code, "%s; the previous handler was restored", envelope.As(cause).Message).
-			WithNextAction(h.env.Program + " provider url-handler install")
+			WithNextAction(h.env.Program + " lend setup")
 	}
 	if err := h.root.Rename(built, approverAppName); err != nil {
 		return restore(envelope.New(envelope.CodeInternal, "installing %s: %v", h.bundle, err))
@@ -710,7 +620,7 @@ func (h *urlHandler) uninstall(ctx context.Context) error {
 	}
 	// Unregister first; a failure leaves the bundle for a retry.
 	if err := h.run(ctx, toolLsregister, "-u", h.bundle); err != nil {
-		return envelope.As(err).WithNextAction(h.env.Program + " provider url-handler uninstall")
+		return envelope.As(err).WithNextAction(h.env.Program + " lend setup --uninstall")
 	}
 	stage, err := h.stagingDir()
 	if err != nil {
@@ -774,37 +684,4 @@ func (h *urlHandler) stagingDir() (string, error) {
 		return "", envelope.New(envelope.CodeInternal, "creating %s: %v", filepath.Join(h.appDir, name), err)
 	}
 	return name, nil
-}
-
-func textURLHandler(d any) string {
-	r := d.(URLHandlerReport)
-	var b strings.Builder
-	switch {
-	case r.Action == "uninstall" && r.Changed && r.DryRun:
-		fmt.Fprintf(&b, "would remove %s", r.Bundle)
-	case r.Action == "uninstall" && r.Changed:
-		fmt.Fprintf(&b, "removed %s", r.Bundle)
-	case r.Action == "uninstall":
-		fmt.Fprintf(&b, "no link handler installed at %s", r.Bundle)
-	case r.Action == "install" && r.DryRun && r.Changed:
-		fmt.Fprintf(&b, "would install %s\n  runs: %s provider approve --gui --url <link>\n  state root: %s", r.Bundle, r.WantCLI, r.WantStateDir)
-	case r.Installed:
-		fmt.Fprintf(&b, "%s\n  runs: %s provider approve --gui --url <link>\n  state root: %s\n  device-slot:// opens: %s", r.Bundle, r.CLI, r.StateDir, orNone(r.Handler))
-	default:
-		fmt.Fprintf(&b, "no link handler installed at %s", r.Bundle)
-	}
-	if len(r.Drift) > 0 && r.Installed {
-		fmt.Fprintf(&b, "\n  drift: %s", strings.Join(r.Drift, ", "))
-	}
-	if r.NextAction != "" {
-		fmt.Fprintf(&b, "\n  next: %s", r.NextAction)
-	}
-	return b.String()
-}
-
-func orNone(s string) string {
-	if s == "" {
-		return "(no application)"
-	}
-	return s
 }

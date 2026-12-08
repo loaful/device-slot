@@ -18,7 +18,7 @@ function envWithoutDurableObjects(): Env {
         throw new Error(`Durable Object namespace ${name}.${String(prop)} touched`);
       },
     });
-  return { CONTROL: trap("CONTROL"), DATA: trap("DATA"), PATH_PREFIX: "/slot" } as unknown as Env;
+  return { LEDGER: trap("LEDGER"), DATA: trap("DATA"), PATH_PREFIX: "/slot" } as unknown as Env;
 }
 
 describe("/open approval page", () => {
@@ -86,7 +86,7 @@ describe("/open approval page", () => {
     const m = await worker.fetch(new Request(`${BASE}/open`, { method: "DELETE" }), env);
     expect(m.status).toBe(405);
     await m.text();
-    // The trap is live: a control route does reach for the namespace.
-    await expect(worker.fetch(new Request(`${BASE}/healthz`), env)).rejects.toThrow(/CONTROL/);
+    // The trap is live: a ledger route does reach for the namespace.
+    await expect(worker.fetch(new Request(`${BASE}/healthz`), env)).rejects.toThrow(/LEDGER/);
   });
 });

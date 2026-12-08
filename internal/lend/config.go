@@ -51,11 +51,38 @@ func RIDLockFilename(rid string) string { return "rid-" + rid + ".lock" }
 // <stateDir>/lend/config.json (0600, atomic, strict, versioned). It never
 // shares storage with v1's strict provider/config.json (spec §3).
 type Config struct {
-	Version   int      `json:"version"`
-	Brokers   []string `json:"brokers,omitempty"`
-	ADBPath   string   `json:"adb_path,omitempty"`
-	MaxTTLSec int      `json:"max_ttl_sec,omitempty"`
-	KeepAwake *bool    `json:"keep_awake,omitempty"`
+	Version   int           `json:"version"`
+	Brokers   []string      `json:"brokers,omitempty"`
+	ADBPath   string        `json:"adb_path,omitempty"`
+	MaxTTLSec int           `json:"max_ttl_sec,omitempty"`
+	KeepAwake *bool         `json:"keep_awake,omitempty"`
+	Transport TransportMode `json:"transport,omitempty"`
+	STUNURI   string        `json:"stun_uri,omitempty"`
+	STUN      *bool         `json:"stun,omitempty"`
+}
+
+// EffectiveTransport returns the configured owner transport policy (default auto).
+func (c Config) EffectiveTransport() TransportMode {
+	if c.Transport == "" {
+		return TransportAuto
+	}
+	return c.Transport
+}
+
+// EffectiveSTUN reports whether STUN gathering is enabled on this host (default true).
+func (c Config) EffectiveSTUN() bool {
+	if c.STUN == nil {
+		return true
+	}
+	return *c.STUN
+}
+
+// EffectiveSTUNURI returns the configured local STUN server URI (default stun:stun.cloudflare.com:3478).
+func (c Config) EffectiveSTUNURI() string {
+	if c.STUNURI == "" {
+		return DefaultSTUNURI
+	}
+	return c.STUNURI
 }
 
 // EffectiveKeepAwake returns the configured default for the macOS lend page
@@ -125,6 +152,26 @@ func (c Config) Normalize() (Config, error) {
 	if c.KeepAwake != nil {
 		v := *c.KeepAwake
 		c.KeepAwake = &v
+	}
+	if c.Transport != "" {
+		tm, err := ParseTransportMode(string(c.Transport))
+		if err != nil {
+			return Config{}, err
+		}
+		c.Transport = tm
+	}
+	if strings.TrimSpace(c.STUNURI) != "" {
+		normSTUN, err := ValidateSTUNURI(c.STUNURI)
+		if err != nil {
+			return Config{}, err
+		}
+		c.STUNURI = normSTUN
+	} else {
+		c.STUNURI = ""
+	}
+	if c.STUN != nil {
+		v := *c.STUN
+		c.STUN = &v
 	}
 	return c, nil
 }

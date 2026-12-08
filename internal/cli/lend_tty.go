@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -11,6 +12,36 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/sanitize"
 )
+
+// lineReader hands out stdin lines one at a time. Only a line the owner
+// finished with Enter counts: bytes left unterminated at EOF are dropped and
+// read as EOF.
+type lineReader struct {
+	lines chan string
+}
+
+const maxAnswerBytes = 4096
+
+func newLineReader(r io.Reader) *lineReader {
+	lr := &lineReader{lines: make(chan string)}
+	go func() {
+		defer close(lr.lines)
+		if r == nil {
+			return
+		}
+		br := bufio.NewReaderSize(r, maxAnswerBytes)
+		for {
+			line, err := br.ReadSlice('\n')
+			if err != nil {
+				// EOF before a newline, a read error, or an over-long line:
+				// nothing more counts as an answer.
+				return
+			}
+			lr.lines <- string(line[:len(line)-1])
+		}
+	}()
+	return lr
+}
 
 // ttyLendPresenter implements interactive terminal consent for `lend accept`
 // (spec §§6, 7, 8). Enter, Escape, EOF, timeout, and SIGINT all cancel without

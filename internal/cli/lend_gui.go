@@ -420,7 +420,7 @@ func (g *guiLendSession) finish(res lend.WorkerResult, err error) {
 				cause = "ended"
 			}
 		}
-		srv.SetEnded(cause, detail, g.env.Now().UTC())
+		srv.SetEndedWithReport(cause, detail, g.env.Now().UTC(), res.CloseReport)
 		srv.WaitEndedDelivered(context.Background(), g.endDeliveryGrace)
 		g.closeUI()
 		return

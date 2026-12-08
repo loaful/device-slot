@@ -7,7 +7,6 @@ export default defineConfig({
       // Small caps so the 429 and guardrail paths are reachable in tests.
       miniflare: {
         bindings: {
-          MAX_CONTROL_CONNS: "16",
           MAX_ACTIVE_CHANNELS: "4",
           MAX_PENDING_RENDEZVOUS: "2",
           RENDEZVOUS_TIMEOUT_SEC: "1",
@@ -17,6 +16,7 @@ export default defineConfig({
           LEND_MAX_ACTIVE: "4",
           LEND_MAX_FRAMES: "16",
           LEND_MAX_BYTES: "32768",
+          LEND_PAIRED_GRACE_SEC: "3",
           LEND_RATE_PER_MIN: "40",
         },
       },

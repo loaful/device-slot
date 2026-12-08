@@ -2,10 +2,7 @@ package tunnel
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/subtle"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,33 +14,52 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/hashicorp/yamux"
+	"github.com/xtaci/smux"
 
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
-// MuxMode selects the data-plane stream multiplexer inside the E2EE tunnel.
-type MuxMode string
-
 const (
-	// MuxYamux multiplexes all streams inside one E2EE WebSocket connection
-	// using hashicorp/yamux with per-stream flow control (spec §2, A11).
-	MuxYamux MuxMode = "yamux"
-	// MuxConnPerStream opens one dedicated E2EE WebSocket connection per
-	// logical ADB stream through the broker (benchmark competitor, spec §2, §7).
-	MuxConnPerStream MuxMode = "conn-per-stream"
+	// Relay and direct smux v2 defaults (spec §5.2, §9 C9).
+	// Relay caps concurrent streams at 8 so even 8/8 full-window bulk streams
+	// stay well under 20 s grace and the 29.5 s DataAckTimeout at 270 KiB/s
+	// (8 * 256 KiB / 270 KiB/s = 7.59 s); Goal 03 direct passes 32 streams and
+	// 4 MiB stream buffer.
+	DefaultMaxFrameSize               = 65535
+	DefaultRelayStreamBuffer          = 256 * 1024      // 256 KiB per stream on relay
+	DefaultDirectStreamBuffer         = 4 * 1024 * 1024 // 4 MiB per stream on direct (Goal 03)
+	DefaultMaxConcurrentStreams       = 8
+	DefaultDirectMaxConcurrentStreams = 32
+
+	// excessBurstResetWindow resets the consecutive excess-stream burst counter
+	// after quiet intervals so sporadic lifetime spikes never kill a healthy
+	// session while sustained SYN floods still trip data-lane protection.
+	excessBurstResetWindow = 2 * time.Second
+
+	// Relay channel names on /v1/data (spec §5.3).
+	ChannelData = "data"
+	ChannelCtl  = "ctl"
+
+	// DefaultRelayDialTimeout is the single unified budget covering WS dial,
+	// rendezvous, E2EE handshakes, and session activation (spec §4.6).
+	DefaultRelayDialTimeout = 20 * time.Second
+
+	// DefaultCtlTerminalGrace bounds how long after lease expiry the independent
+	// ctl lane may still deliver and acknowledge an explicit terminal notice
+	// once the data barrier is closed (spec §5.3).
+	DefaultCtlTerminalGrace = 5 * time.Second
+
+	// dataCloseCtlGrace bounds how long an unexpected data-lane EOF waits for
+	// an in-flight explicit terminal notice on ctl before closing Session.Done.
+	// Cancelled immediately when ctl closes or delivers a terminal notice.
+	dataCloseCtlGrace = 1 * time.Second
+
+	// terminalAckFlushGrace bounds how long handleInboundTerminal lets its tiny
+	// terminal_ack write flush onto ctl before firing the local teardown hook.
+	terminalAckFlushGrace = 150 * time.Millisecond
 )
 
-// DefaultMuxMode and DefaultYamuxWindow are tuned by the Goal 04 Tier A
-// transport benchmark (docs/bench/transport.md): yamux with an 8 MiB stream
-// window delivers ~93 MB/s on 40 ms RTT (~1.6s per 150 MB APK) while preserving
-// 1-RTT (~43 ms) concurrent small-command latency and a single broker WebSocket.
-const (
-	DefaultMuxMode     MuxMode = MuxYamux
-	DefaultYamuxWindow uint32  = 8 * 1024 * 1024 // 8 MiB stream window tuned for 40ms RTT BDP
-)
-
-// Stream is one bidirectional logical byte stream with clean half-close.
+// Stream is one bidirectional logical byte stream with idempotent half-close.
 type Stream interface {
 	io.ReadWriteCloser
 	CloseWrite() error
@@ -56,13 +72,6 @@ type StreamTransport interface {
 	AcceptStream(ctx context.Context) (Stream, error)
 	Close() error
 	Done() <-chan struct{}
-}
-
-// TicketUpdater is optionally implemented by transports (such as conn-per-stream)
-// that attach a renewed, host-signed Ticket with an extended deadline onto an
-// active generation without replacing the session (S2-07).
-type TicketUpdater interface {
-	UpdateTicket(ticket *Ticket) error
 }
 
 // DataChannelDialer dials one outbound WebSocket data channel to the broker
@@ -117,34 +126,108 @@ func NormalizeWSBaseURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// MuxConfig configures either yamux or conn-per-stream transport.
+// SMuxConfig parameterizes the xtaci/smux v2 data-lane multiplexer so both
+// relay (256 KiB stream buffer) and direct QUIC (Goal 03: 4 MiB stream buffer)
+// share the exact same session stack (spec §5.2).
+type SMuxConfig struct {
+	MaxFrameSize         int
+	MaxStreamBuffer      int
+	MaxConcurrentStreams int
+	MaxReceiveBuffer     int
+}
+
+func (c SMuxConfig) normalized() (SMuxConfig, *smux.Config, error) {
+	out := c
+	if out.MaxFrameSize <= 0 {
+		out.MaxFrameSize = DefaultMaxFrameSize
+	}
+	if out.MaxFrameSize > 65535 {
+		out.MaxFrameSize = 65535
+	}
+	if out.MaxStreamBuffer <= 0 {
+		out.MaxStreamBuffer = DefaultRelayStreamBuffer
+	}
+	if out.MaxConcurrentStreams <= 0 {
+		out.MaxConcurrentStreams = DefaultMaxConcurrentStreams
+	}
+	// Guarantee MaxReceiveBuffer >= MaxConcurrentStreams * MaxStreamBuffer + 2*MaxFrameSize
+	// so honest peers at full window across all admitted streams can never empty
+	// smux's shared receive bucket and stall recvLoop (spec §5.2).
+	minRecv := out.MaxConcurrentStreams*out.MaxStreamBuffer + 2*out.MaxFrameSize
+	if out.MaxReceiveBuffer < minRecv {
+		out.MaxReceiveBuffer = minRecv
+	}
+	sc := &smux.Config{
+		Version:           2,
+		KeepAliveDisabled: true,
+		MaxFrameSize:      out.MaxFrameSize,
+		MaxStreamBuffer:   out.MaxStreamBuffer,
+		MaxReceiveBuffer:  out.MaxReceiveBuffer,
+	}
+	if err := smux.VerifyConfig(sc); err != nil {
+		return out, nil, envelope.New(envelope.CodeInvalidInput, "invalid smux config: %v", err)
+	}
+	return out, sc, nil
+}
+
+// DataMux is an optional carrier-native stream multiplexer (e.g. per-ADB-stream
+// native QUIC streams with per-stream EncryptedConn under spec §9 C1). When
+// LanePair.DataMux is nil, Session runs xtaci/smux v2 on LanePair.Data (relay).
+type DataMux interface {
+	OpenStream(ctx context.Context) (Stream, error)
+	AcceptStream(ctx context.Context) (Stream, error)
+	Close() error
+	Done() <-chan struct{}
+	SetActivityHooks(onTX func(seq uint64), onAuthRX func(seq uint64, payloadLen int))
+	Stats() (txBytes, rxBytes, txFrames, rxFrames uint64)
+}
+
+// LanePair holds the two mutually authenticated, grant-bound EncryptedConns
+// produced by any carrier (relay 2-WS on /v1/data, or Goal 03 direct QUIC)
+// to construct a unified tunnel.Session.
+type LanePair struct {
+	Data           *EncryptedConn
+	Ctl            *EncryptedConn
+	DataMux        DataMux // optional per-stream native mux (direct QUIC C1); nil => smux v2 on Data
+	Path           PathKind
+	FallbackReason FallbackReason
+	SetupDuration  time.Duration
+	IsClient       bool
+	// OnClose optionally tears down the underlying carrier (e.g. QUIC+ICE
+	// resources on the direct path) once data and ctl lanes are closed.
+	OnClose func() error
+}
+
+// SessionConfig configures a unified tunnel.Session on top of a LanePair.
+type SessionConfig struct {
+	SMux     SMuxConfig
+	Watchdog WatchdogConfig
+	Now      func() time.Time
+	NowMono  func() time.Duration
+
+	// Optional callbacks installed before ctl traffic is processed (can also be
+	// registered later via SetHandlers).
+	OnTerminal       func(TerminalNotice)
+	OnCommit         func(path PathKind, epoch uint64) error
+	OnProgress       func(phase ClosePhase, bytes uint64)
+	OnDataLaneClosed func()
+}
+
+// MuxConfig configures dialing a relay Session over /v1/data (`channel=data`
+// and `channel=ctl`).
 type MuxConfig struct {
-	Mode            MuxMode
-	YamuxWindowSize uint32
-	DialData        DataChannelDialer
-	Now             func() time.Time
-	// PingInterval enables periodic WebSocket protocol Ping frames on the
-	// underlying data WebSocket (v0.3.0 spec §8). When a Pong does not arrive
-	// within PingGrace, the transport closes immediately. Zero disables pings.
-	PingInterval time.Duration
-	PingGrace    time.Duration
+	DialData       DataChannelDialer
+	Now            func() time.Time
+	NowMono        func() time.Duration
+	SMux           SMuxConfig
+	Watchdog       WatchdogConfig
+	FallbackReason FallbackReason
 	// CheckDeadline optionally attaches a wall+monotonic deadline guard before
-	// every tunnel frame (combined with any auth.CheckDeadline).
+	// every data-lane frame (combined with any auth.CheckDeadline).
 	CheckDeadline DeadlineCheck
-}
-
-func (c MuxConfig) mode() MuxMode {
-	if c.Mode == "" {
-		return DefaultMuxMode
-	}
-	return c.Mode
-}
-
-func (c MuxConfig) yamuxWindow() uint32 {
-	if c.YamuxWindowSize == 0 {
-		return DefaultYamuxWindow
-	}
-	return c.YamuxWindowSize
+	// CtlCheckDeadline optionally attaches a bounded wall+monotonic deadline
+	// guard on the ctl lane (combined with any auth.CtlCheckDeadline).
+	CtlCheckDeadline DeadlineCheck
 }
 
 func (c MuxConfig) now() time.Time {
@@ -170,394 +253,866 @@ func combineDeadlineCheck(a, b DeadlineCheck) DeadlineCheck {
 	}
 }
 
-// DialCallerTransport connects the caller side of a lease's E2EE tunnel.
-func DialCallerTransport(ctx context.Context, ticket *Ticket, auth CallerAuth, cfg MuxConfig) (StreamTransport, error) {
+func defaultGenerationFenceCheck(leaseID string, fence uint64) FenceCheck {
+	return func(gotLeaseID string, gotFence uint64) error {
+		if gotLeaseID != leaseID || gotFence != fence {
+			return envelope.New(
+				envelope.CodeFenceMismatch,
+				"ctl frame generation (%s,%d) does not match active (%s,%d)",
+				gotLeaseID, gotFence, leaseID, fence,
+			)
+		}
+		return nil
+	}
+}
+
+// DialCallerRelayLanes dials both relay WebSocket lanes (`channel=data` and
+// `channel=ctl`) concurrently under the single unified ctx budget and completes
+// both mutually authenticated E2EE handshakes.
+func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, cfg MuxConfig) (*LanePair, error) {
 	if cfg.DialData == nil {
 		return nil, envelope.New(envelope.CodeInternal, "tunnel requires a DataChannelDialer")
 	}
-	auth.CheckDeadline = combineDeadlineCheck(auth.CheckDeadline, cfg.CheckDeadline)
-	switch cfg.mode() {
-	case MuxYamux:
-		ws, err := cfg.DialData(ctx, ticket.LeaseID, "mux-0", "caller")
+	if ticket == nil {
+		return nil, envelope.New(envelope.CodeTicketInvalid, "nil lease ticket")
+	}
+	start := time.Now()
+	now := cfg.now()
+
+	dataAuth := auth
+	dataAuth.CheckDeadline = combineDeadlineCheck(auth.CheckDeadline, cfg.CheckDeadline)
+
+	ctlAuth := auth
+	if ctlAuth.CtlCheckDeadline != nil || cfg.CtlCheckDeadline != nil {
+		ctlAuth.CheckDeadline = combineDeadlineCheck(auth.CtlCheckDeadline, cfg.CtlCheckDeadline)
+	} else {
+		ctlAuth.CheckDeadline = dataAuth.CheckDeadline
+	}
+
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+
+	type laneRes struct {
+		enc *EncryptedConn
+		err error
+	}
+	dataCh := make(chan laneRes, 1)
+	ctlCh := make(chan laneRes, 1)
+
+	go func() {
+		ws, err := cfg.DialData(dialCtx, ticket.LeaseID, ChannelData, "caller")
 		if err != nil {
-			return nil, err
+			cancelDial()
+			dataCh <- laneRes{err: err}
+			return
 		}
-		enc, err := HandshakeCaller(ctx, ws, ticket, auth, "mux-0", 0, cfg.now())
+		enc, err := HandshakeCaller(dialCtx, ws, ticket, dataAuth, ChannelData, 0, now)
 		if err != nil {
 			_ = ws.CloseNow()
-			return nil, err
+			cancelDial()
+			dataCh <- laneRes{err: err}
+			return
 		}
-		yt, err := newYamuxTransport(enc, true, cfg.yamuxWindow())
+		dataCh <- laneRes{enc: enc}
+	}()
+
+	go func() {
+		ws, err := cfg.DialData(dialCtx, ticket.LeaseID, ChannelCtl, "caller")
 		if err != nil {
-			return nil, err
+			cancelDial()
+			ctlCh <- laneRes{err: err}
+			return
 		}
-		yt.startWSPing(ws, cfg.PingInterval, cfg.PingGrace)
-		return yt, nil
-	case MuxConnPerStream:
-		return newConnPerStreamCaller(ctx, ticket, auth, cfg)
-	default:
-		return nil, envelope.New(envelope.CodeInvalidInput, "unknown tunnel mux mode %q", cfg.Mode)
+		enc, err := HandshakeCaller(dialCtx, ws, ticket, ctlAuth, ChannelCtl, 1, now)
+		if err != nil {
+			_ = ws.CloseNow()
+			cancelDial()
+			ctlCh <- laneRes{err: err}
+			return
+		}
+		ctlCh <- laneRes{enc: enc}
+	}()
+
+	dRes := <-dataCh
+	cRes := <-ctlCh
+	if dRes.err != nil || cRes.err != nil {
+		if dRes.enc != nil {
+			_ = dRes.enc.Close()
+		}
+		if cRes.enc != nil {
+			_ = cRes.enc.Close()
+		}
+		if dRes.err != nil {
+			return nil, dRes.err
+		}
+		return nil, cRes.err
 	}
+
+	return &LanePair{
+		Data:           dRes.enc,
+		Ctl:            cRes.enc,
+		Path:           PathRelay,
+		FallbackReason: cfg.FallbackReason,
+		SetupDuration:  time.Since(start),
+		IsClient:       true,
+	}, nil
 }
 
-// DialHostTransport connects the host side of a lease's E2EE tunnel (outbound
-// dial to the broker; zero host listeners).
-func DialHostTransport(ctx context.Context, auth HostAuth, cfg MuxConfig) (StreamTransport, error) {
+// DialHostRelayLanes dials both relay WebSocket lanes (`channel=data` and
+// `channel=ctl`) concurrently under the single unified ctx budget and completes
+// both mutually authenticated host handshakes. The ctl lane uses a
+// generation-only FenceCheck (independent of bridge.CheckActive, spec §5.3).
+func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*LanePair, error) {
 	if cfg.DialData == nil {
 		return nil, envelope.New(envelope.CodeInternal, "tunnel requires a DataChannelDialer")
 	}
-	auth.CheckDeadline = combineDeadlineCheck(auth.CheckDeadline, cfg.CheckDeadline)
-	switch cfg.mode() {
-	case MuxYamux:
-		ws, err := cfg.DialData(ctx, auth.Ticket.LeaseID, "mux-0", "host")
+	if auth.Ticket == nil {
+		return nil, envelope.New(envelope.CodeInternal, "incomplete host tunnel auth")
+	}
+	start := time.Now()
+
+	dataAuth := auth
+	dataAuth.CheckDeadline = combineDeadlineCheck(auth.CheckDeadline, cfg.CheckDeadline)
+
+	ctlAuth := auth
+	if ctlAuth.CtlCheckFence != nil {
+		ctlAuth.CheckFence = ctlAuth.CtlCheckFence
+	} else {
+		ctlAuth.CheckFence = defaultGenerationFenceCheck(auth.Ticket.LeaseID, auth.Ticket.Fence)
+	}
+	if ctlAuth.CtlCheckDeadline != nil || cfg.CtlCheckDeadline != nil {
+		ctlAuth.CheckDeadline = combineDeadlineCheck(auth.CtlCheckDeadline, cfg.CtlCheckDeadline)
+	} else {
+		ctlAuth.CheckDeadline = dataAuth.CheckDeadline
+	}
+
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+
+	type laneRes struct {
+		enc *EncryptedConn
+		err error
+	}
+	dataCh := make(chan laneRes, 1)
+	ctlCh := make(chan laneRes, 1)
+
+	go func() {
+		ws, err := cfg.DialData(dialCtx, auth.Ticket.LeaseID, ChannelData, "host")
 		if err != nil {
-			return nil, err
+			cancelDial()
+			dataCh <- laneRes{err: err}
+			return
 		}
-		enc, err := HandshakeHost(ctx, ws, auth, "mux-0", 0)
+		enc, err := HandshakeHost(dialCtx, ws, dataAuth, ChannelData, 0)
 		if err != nil {
 			_ = ws.CloseNow()
-			return nil, err
+			cancelDial()
+			dataCh <- laneRes{err: err}
+			return
 		}
-		yt, err := newYamuxTransport(enc, false, cfg.yamuxWindow())
+		dataCh <- laneRes{enc: enc}
+	}()
+
+	go func() {
+		ws, err := cfg.DialData(dialCtx, auth.Ticket.LeaseID, ChannelCtl, "host")
 		if err != nil {
-			return nil, err
+			cancelDial()
+			ctlCh <- laneRes{err: err}
+			return
 		}
-		yt.startWSPing(ws, cfg.PingInterval, cfg.PingGrace)
-		return yt, nil
-	case MuxConnPerStream:
-		return newConnPerStreamHost(ctx, auth, cfg)
-	default:
-		return nil, envelope.New(envelope.CodeInvalidInput, "unknown tunnel mux mode %q", cfg.Mode)
+		enc, err := HandshakeHost(dialCtx, ws, ctlAuth, ChannelCtl, 1)
+		if err != nil {
+			_ = ws.CloseNow()
+			cancelDial()
+			ctlCh <- laneRes{err: err}
+			return
+		}
+		ctlCh <- laneRes{enc: enc}
+	}()
+
+	dRes := <-dataCh
+	cRes := <-ctlCh
+	if dRes.err != nil || cRes.err != nil {
+		if dRes.enc != nil {
+			_ = dRes.enc.Close()
+		}
+		if cRes.enc != nil {
+			_ = cRes.enc.Close()
+		}
+		if dRes.err != nil {
+			return nil, dRes.err
+		}
+		return nil, cRes.err
 	}
+
+	return &LanePair{
+		Data:           dRes.enc,
+		Ctl:            cRes.enc,
+		Path:           PathRelay,
+		FallbackReason: cfg.FallbackReason,
+		SetupDuration:  time.Since(start),
+		IsClient:       false,
+	}, nil
 }
 
-// --- Yamux transport ---
-
-const yamuxEOFDrainGrace = 50 * time.Millisecond
-
-type eofDrainReleaser interface {
-	releaseEOFDrain()
-}
-
-// isYamuxIncomingAcceptACK reports whether p is strictly a 12-byte yamux v0
-// typeWindowUpdate header with flagACK (0x0002) set for a server-initiated
-// stream (even non-zero stream ID on a yamux client). This header is emitted
-// exclusively by AcceptStreamWithContext -> stream.sendWindowUpdate() when
-// accepting a host-opened stream (such as owner_revoked).
-func isYamuxIncomingAcceptACK(p []byte) bool {
-	if len(p) != 12 || p[0] != 0 || p[1] != 1 {
-		return false
+// DialCallerTransport connects the caller side of a lease's E2EE relay session
+// stack (`channel=data` smux v2 + `channel=ctl` typed control lane + watchdog).
+func DialCallerTransport(ctx context.Context, ticket *Ticket, auth CallerAuth, cfg MuxConfig) (*Session, error) {
+	lanes, err := DialCallerRelayLanes(ctx, ticket, auth, cfg)
+	if err != nil {
+		return nil, err
 	}
-	flags := binary.BigEndian.Uint16(p[2:4])
-	if flags&0x0002 == 0 { // yamux flagACK
-		return false
-	}
-	streamID := binary.BigEndian.Uint32(p[4:8])
-	return streamID != 0 && streamID%2 == 0
-}
-
-// yamuxEOFDrainConn wraps EncryptedConn on the caller (client) side of yamux
-// so that when the host writes an authenticated terminal stream (owner_revoked)
-// and immediately closes the transport without waiting for a peer ACK, neither
-// trailing remote EOF nor a failing in-flight 12-byte incoming-stream ACK write
-// causes yamux AcceptStreamWithContext to drop the already-buffered terminal
-// stream (S3-1). Ordinary stream writes and non-ACK failures still surface
-// immediately.
-type yamuxEOFDrainConn struct {
-	enc *EncryptedConn
-
-	sessPtr     atomic.Pointer[yamux.Session]
-	drainingEOF atomic.Bool
-	localClosed atomic.Bool
-	releaseCh   chan struct{}
-	releaseOnce sync.Once
-
-	writeFailOnce sync.Once
-	writeFailed   atomic.Bool
-	writeFailMu   sync.Mutex
-	writeFailErr  error
-}
-
-func newYamuxEOFDrainConn(enc *EncryptedConn) *yamuxEOFDrainConn {
-	return &yamuxEOFDrainConn{
-		enc:       enc,
-		releaseCh: make(chan struct{}),
-	}
-}
-
-func (d *yamuxEOFDrainConn) setSession(sess *yamux.Session) {
-	d.sessPtr.Store(sess)
-}
-
-func (d *yamuxEOFDrainConn) release() {
-	d.releaseOnce.Do(func() { close(d.releaseCh) })
-}
-
-func (d *yamuxEOFDrainConn) markLocalClose() {
-	d.localClosed.Store(true)
-	d.release()
-}
-
-func (d *yamuxEOFDrainConn) onAcceptACKWriteFailure(err error) {
-	d.writeFailOnce.Do(func() {
-		d.writeFailMu.Lock()
-		d.writeFailErr = err
-		d.writeFailMu.Unlock()
-		d.writeFailed.Store(true)
-		// Guarantee the failed-write transport still tears down promptly even
-		// when the send loop observed close before the receive loop saw EOF:
-		// close enc as soon as RemoteSession releases drain (after recording
-		// any terminal notice) or after yamuxEOFDrainGrace.
-		go func() {
-			timer := time.NewTimer(yamuxEOFDrainGrace)
-			defer timer.Stop()
-			select {
-			case <-d.releaseCh:
-			case <-timer.C:
-			}
-			_ = d.enc.Close()
-		}()
+	return NewSession(lanes, SessionConfig{
+		SMux:     cfg.SMux,
+		Watchdog: cfg.Watchdog,
+		Now:      cfg.Now,
+		NowMono:  cfg.NowMono,
 	})
 }
 
-func (d *yamuxEOFDrainConn) Read(p []byte) (int, error) {
-	n, err := d.enc.Read(p)
-	if n > 0 || err == nil {
-		return n, err
+// DialHostTransport connects the host side of a lease's E2EE relay session
+// stack (`channel=data` smux v2 + `channel=ctl` typed control lane + watchdog).
+func DialHostTransport(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Session, error) {
+	lanes, err := DialHostRelayLanes(ctx, auth, cfg)
+	if err != nil {
+		return nil, err
 	}
-	if !d.localClosed.Load() {
-		if sess := d.sessPtr.Load(); sess != nil && sess.NumStreams() > 0 {
-			d.drainingEOF.Store(true)
-			timer := time.NewTimer(yamuxEOFDrainGrace)
-			select {
-			case <-d.releaseCh:
-			case <-timer.C:
-			}
-			timer.Stop()
-			d.drainingEOF.Store(false)
-		}
+	return NewSession(lanes, SessionConfig{
+		SMux:     cfg.SMux,
+		Watchdog: cfg.Watchdog,
+		Now:      cfg.Now,
+		NowMono:  cfg.NowMono,
+	})
+}
+
+// --- Unified Session (smux v2 data lane + encrypted ctl lane + watchdog) ---
+
+type ctlOutbound struct {
+	msg  CtlMessage
+	done chan error // optional synchronous write completion signal
+}
+
+// Session implements the v0.4.0 unified session stack (spec §§1, 5):
+//   - data lane: xtaci/smux v2 on EncryptedConn (<=128 KiB records)
+//   - ctl  lane: typed bounded messages on independent EncryptedConn
+//   - independent monotonic liveness watchdog
+//   - generation-bound terminal RPCs + zero-secret CloseReport
+//
+// Session implements StreamTransport and is carrier-agnostic (works identically
+// on relay 2-WS lanes and Goal 03's direct 2-QUIC-stream lanes).
+type Session struct {
+	dataEnc        *EncryptedConn
+	ctlEnc         *EncryptedConn
+	dataMux        DataMux // non-nil for per-stream native QUIC (C1); nil => smuxSess
+	windowGuard    *smuxWindowGuard
+	smuxSess       *smux.Session
+	isClient       bool
+	leaseID        string
+	fence          uint64
+	path           PathKind
+	fallbackReason FallbackReason
+	setupDuration  time.Duration
+	maxConcurrent  int
+	onCarrierClose func() error
+
+	nowMono   func() time.Duration
+	startedAt time.Duration
+
+	watchdog *livenessWatchdog
+
+	streamsOpened     atomic.Uint64
+	activeOpened      atomic.Int64
+	activeAccepted    atomic.Int64
+	excessMu          sync.Mutex
+	consecutiveExcess int
+	lastExcessAt      time.Duration
+
+	acceptCh chan Stream
+
+	prioSendCh     chan ctlOutbound
+	dataAckWakeCh  chan struct{}
+	pendingDataSeq atomic.Uint64
+	ctlWriteCancel context.CancelFunc
+	ctlWriteCtx    context.Context
+
+	handlerMu        sync.RWMutex
+	onTerminalSync   func(TerminalNotice)
+	onTerminal       func(TerminalNotice)
+	onCommit         func(path PathKind, epoch uint64) error
+	onProgress       func(phase ClosePhase, bytes uint64)
+	onDataLaneClosed func()
+
+	termMu       sync.Mutex
+	termNotice   *TerminalNotice
+	termRecvCh   chan struct{}
+	termRecvOnce sync.Once
+	termAckCh    chan CtlMessage
+
+	commitMu       sync.Mutex
+	commitAckCh    chan CtlMessage
+	commitDoneCh   chan struct{}
+	commitDoneOnce sync.Once
+	committed      bool
+	committedPath  PathKind
+	committedEpoch uint64
+
+	reportMu    sync.Mutex
+	cause       CloseCause
+	phase       ClosePhase
+	endedAt     time.Duration
+	finalized   bool
+	wsCloseCode int
+	lastAuthAge time.Duration
+
+	localDataClosed atomic.Bool
+	dataCloseOnce   sync.Once
+	dataDone        chan struct{}
+	ctlDone         chan struct{}
+	done            chan struct{}
+	doneOnce        sync.Once
+	closeOnce       sync.Once
+	closeCh         chan struct{}
+	closeErr        error
+	wg              sync.WaitGroup
+}
+
+var _ StreamTransport = (*Session)(nil)
+
+// NewSession constructs a unified session stack over a carrier-supplied LanePair.
+func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
+	if lanes == nil || lanes.Data == nil || lanes.Ctl == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "session requires both data and ctl encrypted lanes")
 	}
-	return 0, err
-}
-
-func (d *yamuxEOFDrainConn) Write(p []byte) (int, error) {
-	// Strictly for an incoming server-initiated stream's initial 12-byte yamux
-	// v0 typeWindowUpdate+flagACK header on the caller side: never let a
-	// concurrent remote close (whether observed on recv or on the in-flight
-	// write first) make AcceptStreamWithContext discard an already-buffered
-	// authenticated owner_revoked stream.
-	if isYamuxIncomingAcceptACK(p) && !d.localClosed.Load() {
-		if d.drainingEOF.Load() || d.writeFailed.Load() {
-			return len(p), nil
-		}
-		n, err := d.enc.Write(p)
-		if err != nil && !d.localClosed.Load() {
-			d.onAcceptACKWriteFailure(err)
-			return len(p), nil
-		}
-		return n, err
-	}
-	if d.writeFailed.Load() {
-		d.writeFailMu.Lock()
-		err := d.writeFailErr
-		d.writeFailMu.Unlock()
-		if err != nil {
-			return 0, err
-		}
-		return 0, io.ErrClosedPipe
-	}
-	return d.enc.Write(p)
-}
-
-func (d *yamuxEOFDrainConn) Close() error {
-	d.markLocalClose()
-	return d.enc.Close()
-}
-
-type yamuxTransport struct {
-	enc      *EncryptedConn
-	eofDrain *yamuxEOFDrainConn
-	sess     *yamux.Session
-	done     chan struct{}
-	once     sync.Once
-
-	pingMu     sync.Mutex
-	closed     bool
-	pingCancel context.CancelFunc
-	pingDone   chan struct{}
-	closeErr   error
-}
-
-func newYamuxTransport(enc *EncryptedConn, isClient bool, windowSize uint32) (*yamuxTransport, error) {
-	return newYamuxTransportWithKeepAlive(enc, isClient, windowSize, 0)
-}
-
-func newYamuxTransportWithKeepAlive(enc *EncryptedConn, isClient bool, windowSize uint32, keepAlive time.Duration) (*yamuxTransport, error) {
-	ycfg := yamux.DefaultConfig()
-	ycfg.MaxStreamWindowSize = windowSize
-	ycfg.LogOutput = io.Discard
-	ycfg.StreamOpenTimeout = 15 * time.Second
-	ycfg.StreamCloseTimeout = 5 * time.Second
-	if keepAlive > 0 {
-		ycfg.EnableKeepAlive = true
-		ycfg.KeepAliveInterval = keepAlive
-		ycfg.ConnectionWriteTimeout = max(2*keepAlive, 1*time.Second)
-	} else {
-		ycfg.EnableKeepAlive = false
-		ycfg.ConnectionWriteTimeout = 30 * time.Second
+	normSMux, smuxCfg, err := cfg.SMux.normalized()
+	if err != nil {
+		_ = lanes.Data.Close()
+		_ = lanes.Ctl.Close()
+		return nil, err
 	}
 
 	var (
-		sess     *yamux.Session
-		eofDrain *yamuxEOFDrainConn
-		err      error
+		windowGuard *smuxWindowGuard
+		smuxSess    *smux.Session
 	)
-	if isClient {
-		eofDrain = newYamuxEOFDrainConn(enc)
-		sess, err = yamux.Client(eofDrain, ycfg)
-		if err == nil {
-			eofDrain.setSession(sess)
+	if lanes.DataMux == nil {
+		// Read-only per-stream window-violation guard: rejects a malicious peer
+		// that ignores smux v2 MaxStreamBuffer on a single stream before it can
+		// exhaust smux's shared receive bucket (spec §11).
+		windowGuard = newSMuxWindowGuard(lanes.Data, int64(normSMux.MaxStreamBuffer)+int64(normSMux.MaxFrameSize))
+
+		if lanes.IsClient {
+			smuxSess, err = smux.Client(windowGuard, smuxCfg)
+		} else {
+			smuxSess, err = smux.Server(windowGuard, smuxCfg)
 		}
+		if err != nil {
+			_ = lanes.Data.Close()
+			_ = lanes.Ctl.Close()
+			return nil, envelope.New(envelope.CodeInternal, "start smux v2 session: %v", err)
+		}
+	}
+
+	nowMono := cfg.NowMono
+	if nowMono == nil {
+		if cfg.Watchdog.NowMono != nil {
+			nowMono = cfg.Watchdog.NowMono
+		} else {
+			start := time.Now()
+			nowMono = func() time.Duration { return time.Since(start) }
+		}
+	}
+	wdCfg := cfg.Watchdog
+	if wdCfg.NowMono == nil {
+		wdCfg.NowMono = nowMono
+	}
+
+	ctlWriteCtx, ctlWriteCancel := context.WithCancel(context.Background())
+	path := lanes.Path
+	if path == "" {
+		path = PathRelay
+	}
+	s := &Session{
+		dataEnc:          lanes.Data,
+		ctlEnc:           lanes.Ctl,
+		dataMux:          lanes.DataMux,
+		windowGuard:      windowGuard,
+		smuxSess:         smuxSess,
+		isClient:         lanes.IsClient,
+		leaseID:          lanes.Data.LeaseID(),
+		fence:            lanes.Data.Fence(),
+		path:             path,
+		fallbackReason:   lanes.FallbackReason,
+		setupDuration:    lanes.SetupDuration,
+		maxConcurrent:    normSMux.MaxConcurrentStreams,
+		onCarrierClose:   lanes.OnClose,
+		nowMono:          nowMono,
+		startedAt:        nowMono(),
+		acceptCh:         make(chan Stream, normSMux.MaxConcurrentStreams),
+		prioSendCh:       make(chan ctlOutbound, 64),
+		dataAckWakeCh:    make(chan struct{}, 1),
+		ctlWriteCtx:      ctlWriteCtx,
+		ctlWriteCancel:   ctlWriteCancel,
+		onTerminal:       cfg.OnTerminal,
+		onCommit:         cfg.OnCommit,
+		onProgress:       cfg.OnProgress,
+		onDataLaneClosed: cfg.OnDataLaneClosed,
+		termRecvCh:       make(chan struct{}),
+		commitDoneCh:     make(chan struct{}),
+		dataDone:         make(chan struct{}),
+		ctlDone:          make(chan struct{}),
+		done:             make(chan struct{}),
+		closeCh:          make(chan struct{}),
+		phase:            PhaseActive,
+	}
+
+	s.watchdog = newLivenessWatchdog(
+		wdCfg,
+		func(nonce string, attempt uint32) {
+			s.enqueueCtl(CtlMessage{
+				Type:    CtlTypeChallenge,
+				Nonce:   nonce,
+				Attempt: attempt,
+			})
+		},
+		func(seq uint64) {
+			s.scheduleDataRXAck(seq)
+		},
+		func() {
+			s.recordCauseLocked(CauseLivenessLost, PhaseActive)
+			s.beginTeardown()
+		},
+	)
+
+	// Install record-layer observability hooks for liveness tracking.
+	if lanes.DataMux != nil {
+		lanes.DataMux.SetActivityHooks(
+			func(seq uint64) {
+				s.watchdog.OnDataTX(seq)
+			},
+			func(seq uint64, _ int) {
+				s.watchdog.OnDataAuthRX(seq)
+			},
+		)
 	} else {
-		sess, err = yamux.Server(enc, ycfg)
+		lanes.Data.SetHooks(
+			func(counter uint64) {
+				s.watchdog.OnDataTX(counter)
+			},
+			func(counter uint64, _ int) {
+				s.watchdog.OnDataAuthRX(counter)
+			},
+		)
 	}
-	if err != nil {
-		_ = enc.Close()
-		return nil, envelope.New(envelope.CodeInternal, "start yamux session: %v", err)
-	}
-	yt := &yamuxTransport{
-		enc:      enc,
-		eofDrain: eofDrain,
-		sess:     sess,
-		done:     make(chan struct{}),
-	}
-	go func() {
-		<-sess.CloseChan()
-		yt.beginClose()
-	}()
-	return yt, nil
+	lanes.Ctl.SetHooks(
+		nil,
+		func(_ uint64, _ int) {
+			s.watchdog.OnCtlAuthRX()
+		},
+	)
+
+	s.wg.Add(4)
+	go s.ctlWriteLoop()
+	go s.ctlReadLoop()
+	go s.acceptRawLoop()
+	go s.watchDataLane()
+
+	return s, nil
 }
 
-// startWSPing runs periodic liveness checks on the underlying lend transport so
-// both failure domains end within bounded grace (v0.3.0 spec §8):
-//  1. WebSocket protocol Ping (when ws != nil) detects a stalled/half-open
-//     endpoint-to-broker hop.
-//  2. End-to-end encrypted yamux Ping over EncryptedConn detects a partitioned
-//     broker or silent remote endpoint even while the broker still answers
-//     WebSocket protocol Pings.
-func (y *yamuxTransport) startWSPing(ws *websocket.Conn, interval, grace time.Duration) {
-	if interval <= 0 {
+// SetHandlers installs or updates optional ctl-lane callbacks. If an
+// authenticated terminal notice already arrived before SetHandlers was called,
+// onTerminal is invoked immediately asynchronously.
+func (s *Session) SetHandlers(onTerminal func(TerminalNotice), onCommit func(PathKind, uint64) error, onProgress func(ClosePhase, uint64), onDataLaneClosed func()) {
+	if s == nil {
 		return
 	}
-	if grace <= 0 {
-		grace = min(5*time.Second, interval)
-		if grace <= 0 {
-			grace = time.Second
-		}
+	s.handlerMu.Lock()
+	if onTerminal != nil {
+		s.onTerminal = onTerminal
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	y.pingMu.Lock()
-	if y.closed {
-		y.pingMu.Unlock()
-		cancel()
-		return
+	if onCommit != nil {
+		s.onCommit = onCommit
 	}
-	y.pingCancel = cancel
-	y.pingDone = done
-	y.pingMu.Unlock()
+	if onProgress != nil {
+		s.onProgress = onProgress
+	}
+	if onDataLaneClosed != nil {
+		s.onDataLaneClosed = onDataLaneClosed
+	}
+	s.handlerMu.Unlock()
 
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if ws != nil {
-					pctx, pcancel := context.WithTimeout(ctx, grace)
-					err := ws.Ping(pctx)
-					pcancel()
-					if err != nil {
-						y.beginClose()
-						return
-					}
-				}
-				e2eErr := make(chan error, 1)
-				go func() {
-					_, perr := y.sess.Ping()
-					e2eErr <- perr
-				}()
-				timer := time.NewTimer(grace)
-				select {
-				case err := <-e2eErr:
-					timer.Stop()
-					if err != nil {
-						y.beginClose()
-						return
-					}
-				case <-timer.C:
-					y.beginClose()
-					<-e2eErr
-					return
-				case <-ctx.Done():
-					timer.Stop()
-					y.beginClose()
-					<-e2eErr
-					return
-				}
-			}
+	if onTerminal != nil {
+		if n, ok := s.TerminalNotice(); ok {
+			go onTerminal(n)
 		}
-	}()
+	}
 }
 
-func (y *yamuxTransport) beginClose() {
-	y.once.Do(func() {
-		y.pingMu.Lock()
-		y.closed = true
-		cancel := y.pingCancel
-		close(y.done)
-		y.pingMu.Unlock()
-		if cancel != nil {
-			cancel()
+// SetTerminalSyncHook registers a fast, non-blocking synchronous hook invoked
+// right when an authenticated generation-matching terminal notice arrives on
+// ctl, strictly BEFORE terminal_ack is written (used by HostSession to run
+// EndAdmission synchronously before acknowledging caller_released).
+func (s *Session) SetTerminalSyncHook(fn func(TerminalNotice)) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.onTerminalSync = fn
+	s.handlerMu.Unlock()
+	if fn != nil {
+		if n, ok := s.TerminalNotice(); ok {
+			fn(n)
 		}
-		_ = y.sess.Close()
-		y.closeErr = y.enc.Close()
+	}
+}
+
+// Committed reports whether a generation-matching ctl commit has been accepted
+// on this Session, along with the committed (path, epoch).
+func (s *Session) Committed() (PathKind, uint64, bool) {
+	if s == nil {
+		return "", 0, false
+	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	return s.committedPath, s.committedEpoch, s.committed
+}
+
+// WaitCommit blocks until a generation-matching ctl Commit is accepted on this
+// Session, ctx cancels, or the session closes.
+func (s *Session) WaitCommit(ctx context.Context) (PathKind, uint64, error) {
+	if s == nil {
+		return "", 0, envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	select {
+	case <-s.commitDoneCh:
+		p, ep, _ := s.Committed()
+		return p, ep, nil
+	case <-ctx.Done():
+		return "", 0, ctx.Err()
+	case <-s.ctlDone:
+		select {
+		case <-s.commitDoneCh:
+			p, ep, _ := s.Committed()
+			return p, ep, nil
+		default:
+		}
+		return "", 0, io.EOF
+	case <-s.closeCh:
+		select {
+		case <-s.commitDoneCh:
+			p, ep, _ := s.Committed()
+			return p, ep, nil
+		default:
+		}
+		return "", 0, io.EOF
+	}
+}
+
+// Path returns the session's committed (or negotiated) path label (`relay`,
+// `direct_lan`, `direct_p2p`).
+func (s *Session) Path() PathKind {
+	if s == nil {
+		return ""
+	}
+	s.commitMu.Lock()
+	cp := s.committedPath
+	s.commitMu.Unlock()
+	if cp.Valid() {
+		return cp
+	}
+	return s.path
+}
+
+// FrameCounts returns the cumulative authenticated record counts on both lanes.
+func (s *Session) FrameCounts() (dataTX, dataRX, ctlTX, ctlRX uint64) {
+	if s == nil {
+		return 0, 0, 0, 0
+	}
+	if s.dataMux != nil {
+		_, _, dtx, drx := s.dataMux.Stats()
+		return dtx + s.dataEnc.TxFrames(), drx + s.dataEnc.RxFrames(), s.ctlEnc.TxFrames(), s.ctlEnc.RxFrames()
+	}
+	return s.dataEnc.TxFrames(), s.dataEnc.RxFrames(), s.ctlEnc.TxFrames(), s.ctlEnc.RxFrames()
+}
+
+// Done returns a channel closed once the session has ended (and after any
+// in-flight ctl terminal notice has been recorded).
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// DataDone returns a channel closed when the smux v2 data lane closes.
+func (s *Session) DataDone() <-chan struct{} { return s.dataDone }
+
+// CtlDone returns a channel closed when the independent ctl lane closes.
+func (s *Session) CtlDone() <-chan struct{} { return s.ctlDone }
+
+// TerminalNotice returns the first authenticated, generation-bound terminal
+// message received on the ctl lane, if any.
+func (s *Session) TerminalNotice() (TerminalNotice, bool) {
+	if s == nil {
+		return TerminalNotice{}, false
+	}
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	if s.termNotice == nil {
+		return TerminalNotice{}, false
+	}
+	return *s.termNotice, true
+}
+
+// RecordCause sets the authoritative CloseCause for CloseReport, preserving
+// precedence: explicit terminal causes (caller_released, owner_revoked,
+// expired, interrupted) and liveness_lost always win over EOF/transport_error/
+// broker_closed (spec §5.6).
+func (s *Session) RecordCause(cause CloseCause, phase ClosePhase) {
+	if s == nil {
+		return
+	}
+	s.recordCauseLocked(cause, phase)
+}
+
+func (s *Session) recordCauseLocked(cause CloseCause, phase ClosePhase) {
+	if !cause.Valid() {
+		return
+	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	if s.cause == "" {
+		s.cause = cause
+		if phase.Valid() {
+			s.phase = phase
+		}
+		return
+	}
+	// Explicit terminal cause overrides non-terminal transport/EOF causes.
+	if cause.IsExplicitTerminal() && !s.cause.IsExplicitTerminal() {
+		s.cause = cause
+		if phase.Valid() {
+			s.phase = phase
+		}
+		return
+	}
+	// liveness_lost overrides generic transport_error/broker_closed.
+	if cause == CauseLivenessLost && (s.cause == CauseTransportError || s.cause == CauseBrokerClosed) {
+		s.cause = cause
+		if phase.Valid() {
+			s.phase = phase
+		}
+	}
+}
+
+func (s *Session) recordWSCloseCode(code int) {
+	if code <= 0 {
+		return
+	}
+	s.reportMu.Lock()
+	if s.wsCloseCode == 0 {
+		s.wsCloseCode = code
+	}
+	s.reportMu.Unlock()
+}
+
+func (s *Session) finalizeReportLocked() {
+	if s.finalized {
+		return
+	}
+	s.finalized = true
+	s.endedAt = s.nowMono()
+	s.lastAuthAge = s.watchdog.LastAuthRXAge()
+	if s.wsCloseCode == 0 {
+		if c := s.ctlEnc.WSCloseCode(); c > 0 {
+			s.wsCloseCode = c
+		} else if c := s.dataEnc.WSCloseCode(); c > 0 {
+			s.wsCloseCode = c
+		}
+	}
+	if s.cause == "" {
+		s.cause = ClassifyCloseCause(s.wsCloseCode, CauseTransportError)
+	}
+}
+
+// CloseReport returns a sanitized, zero-secret CloseReport snapshot (spec §5.6).
+func (s *Session) CloseReport() CloseReport {
+	if s == nil {
+		return CloseReport{Cause: CauseTransportError, Phase: PhaseTeardown}.Sanitized()
+	}
+	s.reportMu.Lock()
+	cause := s.cause
+	phase := s.phase
+	wsCode := s.wsCloseCode
+	finalized := s.finalized
+	endedAt := s.endedAt
+	lastAge := s.lastAuthAge
+	s.reportMu.Unlock()
+
+	if wsCode == 0 {
+		if c := s.ctlEnc.WSCloseCode(); c > 0 {
+			wsCode = c
+		} else if c := s.dataEnc.WSCloseCode(); c > 0 {
+			wsCode = c
+		}
+	}
+	if cause == "" {
+		cause = ClassifyCloseCause(wsCode, CauseTransportError)
+	}
+	var dur time.Duration
+	if finalized {
+		dur = endedAt - s.startedAt
+	} else {
+		dur = s.nowMono() - s.startedAt
+		lastAge = s.watchdog.LastAuthRXAge()
+	}
+	if dur < 0 {
+		dur = 0
+	}
+	txBytes := s.dataEnc.TxBytes() + s.ctlEnc.TxBytes()
+	rxBytes := s.dataEnc.RxBytes() + s.ctlEnc.RxBytes()
+	if s.dataMux != nil {
+		mtx, mrx, _, _ := s.dataMux.Stats()
+		txBytes += mtx
+		rxBytes += mrx
+	}
+	return CloseReport{
+		Cause:           cause,
+		Phase:           phase,
+		Path:            s.Path(),
+		FallbackReason:  s.fallbackReason,
+		WSCloseCode:     wsCode,
+		TxBytes:         txBytes,
+		RxBytes:         rxBytes,
+		StreamsOpened:   s.streamsOpened.Load(),
+		SetupMS:         s.setupDuration.Milliseconds(),
+		DurationMS:      dur.Milliseconds(),
+		LastAuthRXAgeMS: lastAge.Milliseconds(),
+	}.Sanitized()
+}
+
+// CloseDataLane closes ONLY the smux v2 data lane (smux.Session + dataEnc),
+// leaving the independent ctl lane open so generation-bound terminal messages
+// and acks can still complete after the data revocation barrier (spec §5.3).
+func (s *Session) CloseDataLane() error {
+	if s == nil {
+		return nil
+	}
+	s.localDataClosed.Store(true)
+	return s.closeDataLaneInternal()
+}
+
+func (s *Session) closeDataLaneInternal() error {
+	var err error
+	s.dataCloseOnce.Do(func() {
+		if s.dataMux != nil {
+			_ = s.dataMux.Close()
+		}
+		if s.smuxSess != nil {
+			_ = s.smuxSess.Close()
+		}
+		err = s.dataEnc.Close()
+		if c := s.dataEnc.WSCloseCode(); c > 0 {
+			s.recordWSCloseCode(c)
+		}
+		close(s.dataDone)
+	})
+	return err
+}
+
+func (s *Session) closeDone() {
+	s.doneOnce.Do(func() {
+		s.reportMu.Lock()
+		s.finalizeReportLocked()
+		s.reportMu.Unlock()
+		close(s.done)
 	})
 }
 
-func (y *yamuxTransport) OpenStream(ctx context.Context) (Stream, error) {
+func (s *Session) beginTeardown() {
+	s.closeOnce.Do(func() {
+		s.localDataClosed.Store(true)
+		close(s.closeCh)
+		s.ctlWriteCancel()
+		_ = s.closeDataLaneInternal()
+		s.closeErr = s.ctlEnc.Close()
+		if s.onCarrierClose != nil {
+			_ = s.onCarrierClose()
+		}
+		if c := s.ctlEnc.WSCloseCode(); c > 0 {
+			s.recordWSCloseCode(c)
+		}
+		s.closeDone()
+	})
+}
+
+// Close stops the watchdog, closes both data and ctl lanes, joins all session
+// goroutines, and finalizes CloseReport.
+func (s *Session) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.beginTeardown()
+	s.watchdog.Stop()
+	s.wg.Wait()
+	return s.closeErr
+}
+
+// OpenStream opens one smux v2 bidirectional stream on the data lane wrapped
+// with an idempotent CloseWrite() guard, bounded by MaxConcurrentStreams on
+// the local side so honest callers never trigger peer excess-stream bursts.
+func (s *Session) OpenStream(ctx context.Context) (Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	select {
-	case <-y.done:
+	case <-s.dataDone:
+		return nil, io.EOF
+	case <-s.done:
 		return nil, io.EOF
 	default:
 	}
-	if ctx.Done() == nil {
-		st, err := y.sess.OpenStream()
+	if s.activeOpened.Add(1) > int64(s.maxConcurrent) {
+		s.activeOpened.Add(-1)
+		return nil, envelope.New(envelope.CodeResourceLocked, "max concurrent streams (%d) reached on data lane", s.maxConcurrent)
+	}
+	if s.dataMux != nil {
+		st, err := s.dataMux.OpenStream(ctx)
 		if err != nil {
+			s.activeOpened.Add(-1)
 			return nil, err
 		}
-		return newHalfCloseStream(st), nil
+		s.streamsOpened.Add(1)
+		return &trackedStream{Stream: st, onClose: func() { s.activeOpened.Add(-1) }}, nil
 	}
-	type openResult struct {
-		st  *yamux.Stream
+	wrapOpened := func(st *smux.Stream) Stream {
+		sid := st.ID()
+		s.windowGuard.RegisterStream(sid)
+		s.streamsOpened.Add(1)
+		return newSmuxStream(st, func(n int) {
+			s.windowGuard.ConsumeStream(sid, n)
+		}, func() {
+			s.windowGuard.ReleaseStream(sid)
+			s.activeOpened.Add(-1)
+		})
+	}
+	if ctx.Done() == nil {
+		st, err := s.smuxSess.OpenStream()
+		if err != nil {
+			s.activeOpened.Add(-1)
+			return nil, err
+		}
+		return wrapOpened(st), nil
+	}
+	type openRes struct {
+		st  *smux.Stream
 		err error
 	}
-	resCh := make(chan openResult)
+	resCh := make(chan openRes, 1)
 	go func() {
-		st, err := y.sess.OpenStream()
+		st, err := s.smuxSess.OpenStream()
 		select {
-		case resCh <- openResult{st: st, err: err}:
+		case resCh <- openRes{st: st, err: err}:
 		case <-ctx.Done():
 			if st != nil {
 				_ = st.Close()
 			}
-		case <-y.done:
+		case <-s.dataDone:
 			if st != nil {
 				_ = st.Close()
 			}
@@ -566,484 +1121,904 @@ func (y *yamuxTransport) OpenStream(ctx context.Context) (Stream, error) {
 	select {
 	case res := <-resCh:
 		if res.err != nil {
+			s.activeOpened.Add(-1)
 			return nil, res.err
 		}
-		return newHalfCloseStream(res.st), nil
+		return wrapOpened(res.st), nil
 	case <-ctx.Done():
+		s.activeOpened.Add(-1)
 		return nil, ctx.Err()
-	case <-y.done:
+	case <-s.dataDone:
+		s.activeOpened.Add(-1)
+		return nil, io.EOF
+	case <-s.done:
+		s.activeOpened.Add(-1)
 		return nil, io.EOF
 	}
 }
 
-func (y *yamuxTransport) AcceptStream(ctx context.Context) (Stream, error) {
-	st, err := y.sess.AcceptStreamWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return newHalfCloseStream(st), nil
-}
-
-func (y *yamuxTransport) releaseEOFDrain() {
-	if y != nil && y.eofDrain != nil {
-		y.eofDrain.release()
-	}
-}
-
-func (y *yamuxTransport) Close() error {
-	if y.eofDrain != nil {
-		y.eofDrain.markLocalClose()
-	}
-	y.beginClose()
-	y.pingMu.Lock()
-	pingDone := y.pingDone
-	y.pingMu.Unlock()
-	if pingDone != nil {
-		<-pingDone
-	}
-	return y.closeErr
-}
-
-func (y *yamuxTransport) Done() <-chan struct{} { return y.done }
-
-func (y *yamuxTransport) UpdateTicket(_ *Ticket) error { return nil }
-
-// halfCloseStream layers clean bidirectional half-close (CloseWrite) on top of
-// a yamux.Stream so abb_exec APK uploads and piped shell streams deliver client
-// EOF while still receiving the device's response.
-const (
-	hcTagData         byte   = 1
-	hcTagEOF          byte   = 2
-	maxHalfCloseChunk uint32 = 64 * 1024
-)
-
-type halfCloseStream struct {
-	inner *yamux.Stream
-
-	txMu     sync.Mutex
-	txClosed bool
-
-	rxMu      sync.Mutex
-	rxEOF     bool
-	remaining uint32
-}
-
-func newHalfCloseStream(s *yamux.Stream) *halfCloseStream {
-	return &halfCloseStream{inner: s}
-}
-
-func (h *halfCloseStream) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	h.txMu.Lock()
-	defer h.txMu.Unlock()
-	if h.txClosed {
-		return 0, errors.New("write after CloseWrite on stream")
-	}
-	written := 0
-	var hdr [5]byte
-	hdr[0] = hcTagData
-	for len(p) > 0 {
-		n := len(p)
-		if uint32(n) > maxHalfCloseChunk {
-			n = int(maxHalfCloseChunk)
-		}
-		binary.BigEndian.PutUint32(hdr[1:5], uint32(n))
-		if _, err := h.inner.Write(hdr[:]); err != nil {
-			return written, err
-		}
-		w, err := h.inner.Write(p[:n])
-		written += w
-		if err != nil {
-			return written, err
-		}
-		p = p[n:]
-	}
-	return written, nil
-}
-
-func (h *halfCloseStream) CloseWrite() error {
-	h.txMu.Lock()
-	defer h.txMu.Unlock()
-	if h.txClosed {
-		return nil
-	}
-	h.txClosed = true
-	hdr := [5]byte{hcTagEOF, 0, 0, 0, 0}
-	_, err := h.inner.Write(hdr[:])
-	return err
-}
-
-func (h *halfCloseStream) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	h.rxMu.Lock()
-	defer h.rxMu.Unlock()
-
-	for h.remaining == 0 {
-		if h.rxEOF {
-			return 0, io.EOF
-		}
-		var hdr [5]byte
-		if _, err := io.ReadFull(h.inner, hdr[:]); err != nil {
-			return 0, err
-		}
-		n := binary.BigEndian.Uint32(hdr[1:5])
-		switch hdr[0] {
-		case hcTagEOF:
-			h.rxEOF = true
-			h.inner.Shrink()
-			return 0, io.EOF
-		case hcTagData:
-			if n > maxHalfCloseChunk {
-				return 0, fmt.Errorf("oversized half-close stream chunk %d", n)
-			}
-			h.remaining = n
-		default:
-			return 0, fmt.Errorf("unknown half-close stream tag %d", hdr[0])
-		}
-	}
-	toRead := len(p)
-	if uint32(toRead) > h.remaining {
-		toRead = int(h.remaining)
-	}
-	n, err := h.inner.Read(p[:toRead])
-	h.remaining -= uint32(n)
-	return n, err
-}
-
-func (h *halfCloseStream) SetDeadline(t time.Time) error {
-	return h.inner.SetDeadline(t)
-}
-
-func (h *halfCloseStream) Close() error {
-	err := h.inner.Close()
-	h.inner.Shrink()
-	return err
-}
-
-// --- One-connection-per-stream transport ---
-
-type cpsOpenNotice struct {
-	Channel  string `json:"channel"`
-	StreamID uint32 `json:"stream_id"`
-}
-
-type connPerStreamTransport struct {
-	isCaller        bool
-	leaseID         string
-	expectedHostPub ed25519.PublicKey
-	nowFn           func() time.Time
-	dialData        DataChannelDialer
-	dialConn        func(ctx context.Context, channel string, streamID uint32) (*EncryptedConn, error)
-
-	ticketMu sync.RWMutex
-	ticket   *Ticket
-
-	ctl        *EncryptedConn
-	ctlWriteMu sync.Mutex
-	nextSeq    atomic.Uint32
-
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	once     sync.Once
-	acceptCh chan Stream
-
-	mu      sync.Mutex
-	closed  bool
-	streams map[*EncryptedConn]struct{}
-	wg      sync.WaitGroup
-}
-
-func (t *connPerStreamTransport) currentTicket() *Ticket {
-	t.ticketMu.RLock()
-	tk := t.ticket
-	t.ticketMu.RUnlock()
-	return tk
-}
-
-// UpdateTicket atomically updates the host-signed Ticket used for subsequent
-// conn-per-stream handshakes on the SAME (leaseID, fence, keys, grantDigest)
-// generation after a valid lease renewal (S2-07).
-func (t *connPerStreamTransport) UpdateTicket(next *Ticket) error {
-	if next == nil {
-		return envelope.New(envelope.CodeTicketInvalid, "nil renewal ticket")
-	}
-	t.ticketMu.Lock()
-	defer t.ticketMu.Unlock()
-	cur := t.ticket
-	if cur == nil {
-		return envelope.New(envelope.CodeTicketInvalid, "transport has no base ticket")
-	}
-	if next.LeaseID != cur.LeaseID ||
-		next.Fence != cur.Fence ||
-		next.Slot != cur.Slot ||
-		subtle.ConstantTimeCompare(next.HostPubKey, cur.HostPubKey) != 1 ||
-		subtle.ConstantTimeCompare(next.HostEphPubKey, cur.HostEphPubKey) != 1 ||
-		subtle.ConstantTimeCompare(next.CallerPubKey, cur.CallerPubKey) != 1 ||
-		subtle.ConstantTimeCompare(next.GrantDigest, cur.GrantDigest) != 1 {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "renewal ticket does not match active generation identity")
-	}
-	if t.isCaller {
-		if err := VerifyTicket(next, t.expectedHostPub, t.nowFn()); err != nil {
-			return err
-		}
-	}
-	cp := *next
-	t.ticket = &cp
-	return nil
-}
-
-func newConnPerStreamCaller(ctx context.Context, ticket *Ticket, auth CallerAuth, cfg MuxConfig) (*connPerStreamTransport, error) {
-	ws, err := cfg.DialData(ctx, ticket.LeaseID, "ctl-0", "caller")
-	if err != nil {
-		return nil, err
-	}
-	ctl, err := HandshakeCaller(ctx, ws, ticket, auth, "ctl-0", 0, cfg.now())
-	if err != nil {
-		_ = ws.CloseNow()
-		return nil, err
-	}
-	tCtx, tCancel := context.WithCancel(context.Background())
-	baseCopy := *ticket
-	t := &connPerStreamTransport{
-		isCaller:        true,
-		leaseID:         ticket.LeaseID,
-		expectedHostPub: append(ed25519.PublicKey(nil), auth.ExpectedHostPub...),
-		nowFn:           cfg.now,
-		dialData:        cfg.DialData,
-		ticket:          &baseCopy,
-		ctl:             ctl,
-		ctx:             tCtx,
-		cancel:          tCancel,
-		done:            make(chan struct{}),
-		acceptCh:        make(chan Stream, 64),
-		streams:         map[*EncryptedConn]struct{}{},
-	}
-	t.dialConn = func(cctx context.Context, channel string, streamID uint32) (*EncryptedConn, error) {
-		curTicket := t.currentTicket()
-		cws, derr := cfg.DialData(cctx, curTicket.LeaseID, channel, "caller")
-		if derr != nil {
-			return nil, derr
-		}
-		enc, herr := HandshakeCaller(cctx, cws, curTicket, auth, channel, streamID, cfg.now())
-		if herr != nil {
-			_ = cws.CloseNow()
-			return nil, herr
-		}
-		return enc, nil
-	}
-	t.wg.Add(1)
-	go t.readControlLoop()
-	return t, nil
-}
-
-func newConnPerStreamHost(ctx context.Context, auth HostAuth, cfg MuxConfig) (*connPerStreamTransport, error) {
-	ws, err := cfg.DialData(ctx, auth.Ticket.LeaseID, "ctl-0", "host")
-	if err != nil {
-		return nil, err
-	}
-	ctl, err := HandshakeHost(ctx, ws, auth, "ctl-0", 0)
-	if err != nil {
-		_ = ws.CloseNow()
-		return nil, err
-	}
-	tCtx, tCancel := context.WithCancel(context.Background())
-	baseCopy := *auth.Ticket
-	t := &connPerStreamTransport{
-		isCaller: false,
-		leaseID:  auth.Ticket.LeaseID,
-		nowFn:    cfg.now,
-		dialData: cfg.DialData,
-		ticket:   &baseCopy,
-		ctl:      ctl,
-		ctx:      tCtx,
-		cancel:   tCancel,
-		done:     make(chan struct{}),
-		acceptCh: make(chan Stream, 64),
-		streams:  map[*EncryptedConn]struct{}{},
-	}
-	t.dialConn = func(cctx context.Context, channel string, streamID uint32) (*EncryptedConn, error) {
-		curTicket := t.currentTicket()
-		cws, derr := cfg.DialData(cctx, curTicket.LeaseID, channel, "host")
-		if derr != nil {
-			return nil, derr
-		}
-		curAuth := auth
-		curAuth.Ticket = curTicket
-		enc, herr := HandshakeHost(cctx, cws, curAuth, channel, streamID)
-		if herr != nil {
-			_ = cws.CloseNow()
-			return nil, herr
-		}
-		return enc, nil
-	}
-	t.wg.Add(1)
-	go t.readControlLoop()
-	return t, nil
-}
-
-func (t *connPerStreamTransport) track(c *EncryptedConn) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		return false
-	}
-	t.streams[c] = struct{}{}
-	return true
-}
-
-func (t *connPerStreamTransport) OpenStream(ctx context.Context) (Stream, error) {
+// AcceptStream returns the next admitted smux v2 stream from the data lane.
+// Excess streams above MaxConcurrentStreams are closed immediately in
+// acceptRawLoop to reclaim smux receive tokens (spec §5.2).
+func (s *Session) AcceptStream(ctx context.Context) (Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Tie outbound stream opening to the transport's generation lifetime so
-	// Close()/Revoke() immediately cancels any blocked data rendezvous (S1-06).
-	openCtx, cancel := context.WithCancel(ctx)
-	stopWatch := context.AfterFunc(t.ctx, cancel)
-	defer func() {
-		stopWatch()
-		cancel()
-	}()
-
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return nil, errors.New("tunnel transport closed")
-	}
-	t.wg.Add(1)
-	t.mu.Unlock()
-	defer t.wg.Done()
-
-	seq := t.nextSeq.Add(1)
-	var streamID uint32
-	var ch string
-	if t.isCaller {
-		streamID = seq*2 - 1
-		ch = fmt.Sprintf("c-%d", streamID)
-	} else {
-		streamID = seq * 2
-		ch = fmt.Sprintf("h-%d", streamID)
-	}
-
-	raw, err := json.Marshal(cpsOpenNotice{Channel: ch, StreamID: streamID})
-	if err != nil {
-		return nil, err
-	}
-	t.ctlWriteMu.Lock()
-	werr := writeLengthPrefixed(t.ctl, raw)
-	t.ctlWriteMu.Unlock()
-	if werr != nil {
-		return nil, werr
-	}
-
-	enc, err := t.dialConn(openCtx, ch, streamID)
-	if err != nil {
-		return nil, err
-	}
-	if !t.track(enc) {
-		_ = enc.Close()
-		return nil, errors.New("tunnel transport closed")
-	}
-	return &trackedStream{EncryptedConn: enc, parent: t}, nil
-}
-
-func (t *connPerStreamTransport) readControlLoop() {
-	defer t.wg.Done()
-	defer t.beginClose()
-	for {
-		raw, err := readLengthPrefixed(t.ctl, 4096)
-		if err != nil {
-			return
-		}
-		var notice cpsOpenNotice
-		if err := json.Unmarshal(raw, &notice); err != nil || notice.Channel == "" || notice.StreamID == 0 {
-			return
-		}
-		t.mu.Lock()
-		if t.closed {
-			t.mu.Unlock()
-			return
-		}
-		t.wg.Add(1)
-		t.mu.Unlock()
-		go func(ch string, sid uint32) {
-			defer t.wg.Done()
-			dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
-			defer cancel()
-			enc, derr := t.dialConn(dialCtx, ch, sid)
-			if derr != nil {
-				return
-			}
-			if !t.track(enc) {
-				_ = enc.Close()
-				return
-			}
-			st := &trackedStream{EncryptedConn: enc, parent: t}
-			select {
-			case t.acceptCh <- st:
-			case <-t.done:
-				_ = st.Close()
-			}
-		}(notice.Channel, notice.StreamID)
-	}
-}
-
-func (t *connPerStreamTransport) AcceptStream(ctx context.Context) (Stream, error) {
 	select {
-	case st := <-t.acceptCh:
+	case st, ok := <-s.acceptCh:
+		if !ok {
+			return nil, io.EOF
+		}
 		return st, nil
-	case <-t.done:
-		return nil, io.EOF
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-s.dataDone:
+		return nil, io.EOF
+	case <-s.done:
+		return nil, io.EOF
 	}
 }
 
-func (t *connPerStreamTransport) beginClose() {
-	t.once.Do(func() {
-		t.mu.Lock()
-		t.closed = true
-		streams := make([]*EncryptedConn, 0, len(t.streams))
-		for s := range t.streams {
-			streams = append(streams, s)
+func (s *Session) acceptRawLoop() {
+	defer s.wg.Done()
+	defer func() {
+		close(s.acceptCh)
+		for st := range s.acceptCh {
+			_ = st.Close()
 		}
-		t.streams = map[*EncryptedConn]struct{}{}
-		t.mu.Unlock()
+	}()
+	for {
+		if s.dataMux != nil {
+			raw, err := s.dataMux.AcceptStream(s.ctlWriteCtx)
+			if err != nil {
+				_ = s.closeDataLaneInternal()
+				return
+			}
+			if s.activeAccepted.Load() >= int64(s.maxConcurrent) {
+				_ = raw.Close()
+				now := s.nowMono()
+				s.excessMu.Lock()
+				if now-s.lastExcessAt > excessBurstResetWindow {
+					s.consecutiveExcess = 0
+				}
+				s.lastExcessAt = now
+				s.consecutiveExcess++
+				burst := s.consecutiveExcess
+				s.excessMu.Unlock()
+				if burst > s.maxConcurrent {
+					s.localDataClosed.Store(true)
+					s.recordCauseLocked(CauseTransportError, PhaseActive)
+					_ = s.closeDataLaneInternal()
+					s.handlerMu.RLock()
+					cb := s.onDataLaneClosed
+					s.handlerMu.RUnlock()
+					if cb != nil {
+						go cb()
+					}
+					return
+				}
+				continue
+			}
+			s.excessMu.Lock()
+			s.consecutiveExcess = 0
+			s.excessMu.Unlock()
+			s.activeAccepted.Add(1)
+			s.streamsOpened.Add(1)
+			st := &trackedStream{Stream: raw, onClose: func() { s.activeAccepted.Add(-1) }}
+			select {
+			case s.acceptCh <- st:
+			case <-s.dataDone:
+				_ = st.Close()
+				return
+			case <-s.closeCh:
+				_ = st.Close()
+				return
+			}
+			continue
+		}
+		raw, err := s.smuxSess.AcceptStream()
+		if err != nil {
+			// When the underlying data WebSocket/carrier closes on its own,
+			// smux closes readDone (making AcceptStream return readErr) WITHOUT
+			// closing smuxSess.CloseChan(). Close the data lane here so
+			// watchDataLane always wakes and tears down cleanly within
+			// dataCloseCtlGrace (G2-A3).
+			if errors.Is(err, errSMuxWindowViolation) || s.windowGuard.Tripped() {
+				// Malicious single-stream over-window flood: kill ONLY the data
+				// lane while keeping ctl open for terminal exchange (spec §11).
+				s.localDataClosed.Store(true)
+				s.recordCauseLocked(CauseTransportError, PhaseActive)
+			}
+			_ = s.closeDataLaneInternal()
+			return
+		}
+		sid := raw.ID()
+		if s.activeAccepted.Load() >= int64(s.maxConcurrent) {
+			// Immediately close excess accepted stream to reclaim smux tokens (spec §5.2).
+			_ = raw.Close()
+			s.windowGuard.ReleaseStream(sid)
 
-		t.cancel()
-		close(t.done)
-		_ = t.ctl.Close()
-		for _, s := range streams {
-			_ = s.Close()
+			now := s.nowMono()
+			s.excessMu.Lock()
+			if now-s.lastExcessAt > excessBurstResetWindow {
+				s.consecutiveExcess = 0
+			}
+			s.lastExcessAt = now
+			s.consecutiveExcess++
+			burst := s.consecutiveExcess
+			s.excessMu.Unlock()
+
+			if burst > s.maxConcurrent {
+				// Sustained malicious stream-cap flood: kill ONLY the data lane
+				// while keeping ctl lane open for terminal exchange (spec §11).
+				s.localDataClosed.Store(true)
+				s.recordCauseLocked(CauseTransportError, PhaseActive)
+				_ = s.closeDataLaneInternal()
+				s.handlerMu.RLock()
+				cb := s.onDataLaneClosed
+				s.handlerMu.RUnlock()
+				if cb != nil {
+					go cb()
+				}
+				return
+			}
+			continue
 		}
-	})
+		s.excessMu.Lock()
+		s.consecutiveExcess = 0
+		s.excessMu.Unlock()
+
+		s.activeAccepted.Add(1)
+		s.streamsOpened.Add(1)
+		st := newSmuxStream(raw, func(n int) {
+			s.windowGuard.ConsumeStream(sid, n)
+		}, func() {
+			s.windowGuard.ReleaseStream(sid)
+			s.activeAccepted.Add(-1)
+		})
+		select {
+		case s.acceptCh <- st:
+		case <-s.dataDone:
+			_ = st.Close()
+			return
+		case <-s.closeCh:
+			_ = st.Close()
+			return
+		}
+	}
 }
 
-// Close terminates the control channel, closes all tracked data channels,
-// cancels all in-flight handshakes, and joins every transport goroutine so the
-// host revocation barrier waits for full completion (S1-06).
-func (t *connPerStreamTransport) Close() error {
-	t.beginClose()
-	t.wg.Wait()
+func (s *Session) watchDataLane() {
+	defer s.wg.Done()
+	var muxDone <-chan struct{}
+	if s.dataMux != nil {
+		muxDone = s.dataMux.Done()
+	} else {
+		muxDone = s.smuxSess.CloseChan()
+	}
+	select {
+	case <-muxDone:
+		_ = s.closeDataLaneInternal()
+	case <-s.dataDone:
+	case <-s.closeCh:
+		return
+	}
+
+	s.handlerMu.RLock()
+	cb := s.onDataLaneClosed
+	s.handlerMu.RUnlock()
+	if cb != nil {
+		go cb()
+	}
+
+	// If local teardown intentionally closed the data lane first (spec §5.3:
+	// close data barrier -> send owner_revoked on ctl -> wait ack -> close ctl),
+	// keep ctl and Session.Done open until Close() runs.
+	if s.localDataClosed.Load() {
+		return
+	}
+
+	// Unexpected data-lane close while ctl is still alive: wait briefly for any
+	// in-flight explicit terminal notice on ctl (cancelled immediately if ctl
+	// closes or delivers a terminal notice).
+	timer := time.NewTimer(dataCloseCtlGrace)
+	defer timer.Stop()
+	select {
+	case <-s.termRecvCh:
+		// Explicit terminal notice arrived on ctl; ctlReadLoop/caller drives teardown.
+		return
+	case <-s.ctlDone:
+		// Both lanes died together; ctlReadLoop finalizes immediately.
+		return
+	case <-s.closeCh:
+		return
+	case <-timer.C:
+		s.recordCauseLocked(ClassifyCloseCause(s.dataEnc.WSCloseCode(), CauseTransportError), PhaseActive)
+		s.beginTeardown()
+	}
+}
+
+// --- Control-lane send/receive & RPCs ---
+
+func (s *Session) enqueueCtl(msg CtlMessage) {
+	select {
+	case s.prioSendCh <- ctlOutbound{msg: msg}:
+	case <-s.closeCh:
+	default:
+		// Queue saturated (stalled ctl writer); never block watchdog or reader.
+	}
+}
+
+func (s *Session) scheduleDataRXAck(seq uint64) {
+	for {
+		cur := s.pendingDataSeq.Load()
+		if seq <= cur {
+			break
+		}
+		if s.pendingDataSeq.CompareAndSwap(cur, seq) {
+			break
+		}
+	}
+	select {
+	case s.dataAckWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) sendCtlSync(ctx context.Context, msg CtlMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	select {
+	case s.prioSendCh <- ctlOutbound{msg: msg, done: done}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctlDone:
+		return io.EOF
+	case <-s.closeCh:
+		return io.EOF
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctlDone:
+		return io.EOF
+	case <-s.closeCh:
+		return io.EOF
+	}
+}
+
+func (s *Session) writeOneCtl(msg CtlMessage) error {
+	raw, err := marshalCtlMessage(msg)
+	if err != nil {
+		return err
+	}
+	return s.ctlEnc.WriteRecord(raw)
+}
+
+func (s *Session) ctlWriteLoop() {
+	defer s.wg.Done()
+	var lastSentSeq uint64
+	for {
+		// Always prioritize control/terminal/challenge/ack messages over
+		// coalesced data_rx_ack notifications.
+		select {
+		case out := <-s.prioSendCh:
+			err := s.writeOneCtl(out.msg)
+			if out.done != nil {
+				out.done <- err
+			}
+			if err != nil {
+				if c := s.ctlEnc.WSCloseCode(); c > 0 {
+					s.recordWSCloseCode(c)
+				}
+				return
+			}
+			continue
+		default:
+		}
+
+		select {
+		case <-s.ctlWriteCtx.Done():
+			return
+		case <-s.ctlDone:
+			return
+		case out := <-s.prioSendCh:
+			err := s.writeOneCtl(out.msg)
+			if out.done != nil {
+				out.done <- err
+			}
+			if err != nil {
+				if c := s.ctlEnc.WSCloseCode(); c > 0 {
+					s.recordWSCloseCode(c)
+				}
+				return
+			}
+		case <-s.dataAckWakeCh:
+			seq := s.pendingDataSeq.Load()
+			if seq <= lastSentSeq {
+				continue
+			}
+			lastSentSeq = seq
+			if err := s.writeOneCtl(CtlMessage{
+				Type:      CtlTypeDataRXAck,
+				DataRXSeq: seq,
+			}); err != nil {
+				if c := s.ctlEnc.WSCloseCode(); c > 0 {
+					s.recordWSCloseCode(c)
+				}
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) ctlReadLoop() {
+	defer s.wg.Done()
+	defer func() {
+		if c := s.ctlEnc.WSCloseCode(); c > 0 {
+			s.recordWSCloseCode(c)
+		}
+		close(s.ctlDone)
+		s.beginTeardown()
+	}()
+
+	for {
+		raw, err := s.ctlEnc.ReadRecord(maxCtlMessageBytes)
+		if err != nil {
+			if c := s.ctlEnc.WSCloseCode(); c > 0 {
+				s.recordWSCloseCode(c)
+			}
+			s.recordCauseLocked(ClassifyCloseCause(s.ctlEnc.WSCloseCode(), CauseTransportError), PhaseActive)
+			return
+		}
+		msg, err := decodeCtlMessage(raw)
+		if err != nil {
+			s.recordCauseLocked(CauseTransportError, PhaseActive)
+			return
+		}
+		switch msg.Type {
+		case CtlTypeChallenge:
+			s.enqueueCtl(CtlMessage{
+				Type:      CtlTypeAck,
+				Nonce:     msg.Nonce,
+				Attempt:   msg.Attempt,
+				DataRXSeq: s.watchdog.LocalDataRXSeq(),
+			})
+
+		case CtlTypeAck:
+			s.watchdog.OnCtlAck(msg.Nonce, msg.Attempt, msg.DataRXSeq)
+
+		case CtlTypeDataRXAck:
+			s.watchdog.OnPeerDataRXAck(msg.DataRXSeq)
+
+		case CtlTypeProgress:
+			s.handlerMu.RLock()
+			cb := s.onProgress
+			s.handlerMu.RUnlock()
+			if cb != nil {
+				cb(msg.Phase, msg.Bytes)
+			}
+
+		case CtlTypeCommit:
+			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
+				continue
+			}
+			// v0.4.0 single-commit accepts strictly epoch == 1 (G3-A6).
+			if msg.Epoch != 1 {
+				continue
+			}
+			// Bind committed path family to the actual carrier lane: a relay
+			// session only accepts PathRelay, and a direct session only accepts
+			// PathDirectLAN or PathDirectP2P.
+			if s.path == PathRelay && msg.Path != PathRelay {
+				continue
+			}
+			if (s.path == PathDirectLAN || s.path == PathDirectP2P) && msg.Path == PathRelay {
+				continue
+			}
+			// Authoritative local path label (G3-A6): the Host NEVER lets a
+			// remote Caller spoof direct_lan on a direct_p2p session; Host
+			// records its own locally verified s.path (and conservatively
+			// downgrades direct_lan -> direct_p2p if Caller reports direct_p2p).
+			localPath := s.path
+			if localPath == PathDirectLAN && msg.Path == PathDirectP2P {
+				localPath = PathDirectP2P
+			}
+			s.commitMu.Lock()
+			if s.committed {
+				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch
+				s.commitMu.Unlock()
+				if !same {
+					// Reject conflicting re-commit (G2-A1): keep first committed (path, epoch).
+					continue
+				}
+				s.enqueueCtl(CtlMessage{
+					Type:    CtlTypeCommitAck,
+					LeaseID: s.leaseID,
+					Fence:   s.fence,
+					Path:    localPath,
+					Epoch:   msg.Epoch,
+				})
+				continue
+			}
+			s.handlerMu.RLock()
+			cb := s.onCommit
+			s.handlerMu.RUnlock()
+			if cb != nil {
+				if cerr := cb(localPath, msg.Epoch); cerr != nil {
+					s.commitMu.Unlock()
+					continue
+				}
+			}
+			s.committed = true
+			s.committedPath = localPath
+			s.committedEpoch = msg.Epoch
+			s.commitMu.Unlock()
+			s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
+			s.enqueueCtl(CtlMessage{
+				Type:    CtlTypeCommitAck,
+				LeaseID: s.leaseID,
+				Fence:   s.fence,
+				Path:    localPath,
+				Epoch:   msg.Epoch,
+			})
+
+		case CtlTypeCommitAck:
+			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
+				continue
+			}
+			s.commitMu.Lock()
+			ch := s.commitAckCh
+			s.commitMu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- msg:
+				default:
+				}
+			}
+
+		case CtlTypeOwnerRevoked, CtlTypeCallerReleased:
+			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
+				continue
+			}
+			cause := msg.Cause
+			if !cause.Valid() {
+				if msg.Type == CtlTypeOwnerRevoked {
+					cause = CauseOwnerRevoked
+				} else {
+					cause = CauseCallerReleased
+				}
+			}
+			notice := TerminalNotice{
+				Op:      msg.Type,
+				LeaseID: msg.LeaseID,
+				Fence:   msg.Fence,
+				Cause:   string(cause),
+			}
+			s.termMu.Lock()
+			first := s.termNotice == nil
+			if first {
+				cp := notice
+				s.termNotice = &cp
+			}
+			s.termMu.Unlock()
+			s.termRecvOnce.Do(func() { close(s.termRecvCh) })
+			s.recordCauseLocked(cause, PhaseActive)
+
+			// Run synchronous non-blocking hook (e.g. HostSession.EndAdmission)
+			// strictly BEFORE sending terminal_ack so admission is already closed
+			// by the time the peer observes confirmed receipt (G2-A2).
+			s.handlerMu.RLock()
+			syncCB := s.onTerminalSync
+			s.handlerMu.RUnlock()
+			if syncCB != nil {
+				syncCB(notice)
+			}
+
+			// Send terminal_ack on ctl and wait briefly for it to flush before
+			// firing local teardown so the peer observes confirmed=true cleanly
+			// while a stalled return path never blocks teardown.
+			ackCtx, ackCancel := context.WithTimeout(s.ctlWriteCtx, terminalAckFlushGrace)
+			_ = s.sendCtlSync(ackCtx, CtlMessage{
+				Type:    CtlTypeTerminalAck,
+				LeaseID: s.leaseID,
+				Fence:   s.fence,
+				Cause:   cause,
+			})
+			ackCancel()
+
+			if first {
+				s.handlerMu.RLock()
+				cb := s.onTerminal
+				s.handlerMu.RUnlock()
+				if cb != nil {
+					go cb(notice)
+				}
+			}
+			// On caller receiving owner_revoked, close data lane and mark done
+			// deterministically right after terminal_ack flushes.
+			if msg.Type == CtlTypeOwnerRevoked {
+				_ = s.closeDataLaneInternal()
+				s.closeDone()
+			}
+
+		case CtlTypeTerminalAck:
+			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
+				continue
+			}
+			s.termMu.Lock()
+			ch := s.termAckCh
+			s.termMu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- msg:
+				default:
+				}
+			}
+		}
+	}
+}
+
+// SendTerminal sends an authenticated, generation-bound terminal intent
+// (`owner_revoked` or `caller_released`) on the independent ctl lane and waits
+// bounded by ctx for the peer's matching `terminal_ack`. Works even when the
+// data lane is saturated or already closed (spec §5.3). If ctx expires while a
+// ctl write or ack wait is stalled, aborts ctl immediately so teardown never
+// exceeds ctx.
+func (s *Session) SendTerminal(ctx context.Context, op string, cause CloseCause) error {
+	if s == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if op != CtlTypeOwnerRevoked && op != CtlTypeCallerReleased {
+		return envelope.New(envelope.CodeInvalidInput, "invalid terminal op %q", op)
+	}
+	if !cause.Valid() {
+		if op == CtlTypeOwnerRevoked {
+			cause = CauseOwnerRevoked
+		} else {
+			cause = CauseCallerReleased
+		}
+	}
+	s.recordCauseLocked(cause, PhaseTeardown)
+
+	ackCh := make(chan CtlMessage, 1)
+	s.termMu.Lock()
+	s.termAckCh = ackCh
+	s.termMu.Unlock()
+	defer func() {
+		s.termMu.Lock()
+		if s.termAckCh == ackCh {
+			s.termAckCh = nil
+		}
+		s.termMu.Unlock()
+	}()
+
+	// Bound write + ack strictly by ctx: if ctx expires while ctlEnc.WriteRecord
+	// is blocked on a half-open socket, abort ctlEnc immediately.
+	stopAbort := context.AfterFunc(ctx, func() {
+		s.ctlWriteCancel()
+		_ = s.ctlEnc.Close()
+	})
+	defer stopAbort()
+
+	if err := s.sendCtlSync(ctx, CtlMessage{
+		Type:    op,
+		LeaseID: s.leaseID,
+		Fence:   s.fence,
+		Cause:   cause,
+	}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+
+	for {
+		select {
+		case ack := <-ackCh:
+			if ack.LeaseID == s.leaseID && ack.Fence == s.fence && (ack.Cause == "" || ack.Cause == cause) {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.ctlDone:
+			select {
+			case ack := <-ackCh:
+				if ack.LeaseID == s.leaseID && ack.Fence == s.fence && (ack.Cause == "" || ack.Cause == cause) {
+					return nil
+				}
+			default:
+			}
+			return io.EOF
+		case <-s.closeCh:
+			select {
+			case ack := <-ackCh:
+				if ack.LeaseID == s.leaseID && ack.Fence == s.fence && (ack.Cause == "" || ack.Cause == cause) {
+					return nil
+				}
+			default:
+			}
+			return io.EOF
+		}
+	}
+}
+
+// SendCommit sends a generation-bound Commit message on the ctl lane and waits
+// bounded by ctx for the matching CommitAck (used by Goal 03 single-commit).
+func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) error {
+	if s == nil {
+		return envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	if !path.Valid() || epoch == 0 {
+		return envelope.New(envelope.CodeInvalidInput, "invalid commit path %q or epoch %d", path, epoch)
+	}
+	ackCh := make(chan CtlMessage, 1)
+	s.commitMu.Lock()
+	s.commitAckCh = ackCh
+	s.commitMu.Unlock()
+	defer func() {
+		s.commitMu.Lock()
+		if s.commitAckCh == ackCh {
+			s.commitAckCh = nil
+		}
+		s.commitMu.Unlock()
+	}()
+
+	if err := s.sendCtlSync(ctx, CtlMessage{
+		Type:    CtlTypeCommit,
+		LeaseID: s.leaseID,
+		Fence:   s.fence,
+		Path:    path,
+		Epoch:   epoch,
+	}); err != nil {
+		return err
+	}
+	for {
+		select {
+		case ack := <-ackCh:
+			sameFamily := (path == PathRelay) == (ack.Path == PathRelay)
+			if sameFamily && ack.Epoch == epoch {
+				// Keep Caller's own local classification, conservatively
+				// downgrading direct_lan -> direct_p2p if Host observed P2P,
+				// and never upgrading direct_p2p -> direct_lan from remote.
+				finalPath := path
+				if finalPath == PathDirectLAN && ack.Path == PathDirectP2P {
+					finalPath = PathDirectP2P
+				}
+				s.commitMu.Lock()
+				s.committed = true
+				s.committedPath = finalPath
+				s.committedEpoch = epoch
+				s.commitMu.Unlock()
+				s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.ctlDone:
+			return io.EOF
+		case <-s.closeCh:
+			return io.EOF
+		}
+	}
+}
+
+// SendProgress emits a typed, non-blocking progress notification on the ctl lane.
+func (s *Session) SendProgress(phase ClosePhase, bytes uint64) error {
+	if s == nil {
+		return nil
+	}
+	if phase != "" && !phase.Valid() {
+		return envelope.New(envelope.CodeInvalidInput, "invalid progress phase %q", phase)
+	}
+	s.enqueueCtl(CtlMessage{
+		Type:  CtlTypeProgress,
+		Phase: phase,
+		Bytes: bytes,
+	})
 	return nil
 }
 
-func (t *connPerStreamTransport) Done() <-chan struct{} { return t.done }
+// --- Read-only smux v2 per-stream window-violation guard (spec §11) ---
+
+var errSMuxWindowViolation = errors.New("smux peer exceeded stream receive window")
+
+// smuxWindowGuard wraps the data-lane EncryptedConn passed into smux.Session
+// and passively tracks buffered payload bytes per smux v2 stream ID from the
+// 8-byte smux header. If a malicious peer ignores MaxStreamBuffer on a single
+// stream (which would otherwise stall smux.recvLoop at bucket <= 0), Read fails
+// closed immediately so ONLY the data lane closes while ctl stays open.
+type smuxWindowGuard struct {
+	inner     *EncryptedConn
+	maxPerSid int64
+	tripped   atomic.Bool
+
+	// Read parser state (used strictly by smux's single recvLoop goroutine).
+	hdr        [8]byte
+	hdrFilled  int
+	payloadRem int
+
+	mu          sync.Mutex
+	openStreams map[uint32]int64
+}
+
+func newSMuxWindowGuard(inner *EncryptedConn, maxPerSid int64) *smuxWindowGuard {
+	return &smuxWindowGuard{
+		inner:       inner,
+		maxPerSid:   maxPerSid,
+		openStreams: map[uint32]int64{},
+	}
+}
+
+func (g *smuxWindowGuard) Tripped() bool {
+	return g != nil && g.tripped.Load()
+}
+
+func (g *smuxWindowGuard) RegisterStream(sid uint32) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if _, ok := g.openStreams[sid]; !ok {
+		g.openStreams[sid] = 0
+	}
+	g.mu.Unlock()
+}
+
+func (g *smuxWindowGuard) ConsumeStream(sid uint32, n int) {
+	if g == nil || n <= 0 {
+		return
+	}
+	g.mu.Lock()
+	if cur, ok := g.openStreams[sid]; ok {
+		cur -= int64(n)
+		if cur < 0 {
+			cur = 0
+		}
+		g.openStreams[sid] = cur
+	}
+	g.mu.Unlock()
+}
+
+func (g *smuxWindowGuard) ReleaseStream(sid uint32) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	delete(g.openStreams, sid)
+	g.mu.Unlock()
+}
+
+func (g *smuxWindowGuard) Read(p []byte) (int, error) {
+	if g.tripped.Load() {
+		return 0, errSMuxWindowViolation
+	}
+	n, err := g.inner.Read(p)
+	if n > 0 {
+		if verr := g.inspect(p[:n]); verr != nil {
+			g.tripped.Store(true)
+			return 0, verr
+		}
+	}
+	return n, err
+}
+
+func (g *smuxWindowGuard) inspect(data []byte) error {
+	for len(data) > 0 {
+		if g.payloadRem > 0 {
+			skip := min(g.payloadRem, len(data))
+			g.payloadRem -= skip
+			data = data[skip:]
+			continue
+		}
+		take := min(8-g.hdrFilled, len(data))
+		copy(g.hdr[g.hdrFilled:], data[:take])
+		g.hdrFilled += take
+		data = data[take:]
+		if g.hdrFilled < 8 {
+			continue
+		}
+		g.hdrFilled = 0
+		ver := g.hdr[0]
+		cmd := g.hdr[1]
+		length := int(binary.LittleEndian.Uint16(g.hdr[2:4]))
+		sid := binary.LittleEndian.Uint32(g.hdr[4:8])
+		if ver != 2 {
+			continue
+		}
+		switch cmd {
+		case 0: // cmdSYN
+			g.RegisterStream(sid)
+		case 2: // cmdPSH
+			g.payloadRem = length
+			if length > 0 {
+				g.mu.Lock()
+				cur, ok := g.openStreams[sid]
+				if ok {
+					cur += int64(length)
+					g.openStreams[sid] = cur
+				}
+				g.mu.Unlock()
+				if ok && cur > g.maxPerSid {
+					return errSMuxWindowViolation
+				}
+			}
+		case 4: // cmdUPD
+			g.payloadRem = length
+		}
+	}
+	return nil
+}
+
+func (g *smuxWindowGuard) Write(p []byte) (int, error) { return g.inner.Write(p) }
+func (g *smuxWindowGuard) Close() error                { return g.inner.Close() }
+
+// --- Idempotent CloseWrite smux v2 Stream wrapper (spec §5.2) ---
+
+type smuxStream struct {
+	inner      *smux.Stream
+	closeWOnce atomic.Bool
+	closeOnce  atomic.Bool
+	onRead     func(int)
+	onClose    func()
+}
+
+func newSmuxStream(inner *smux.Stream, onRead func(int), onClose func()) *smuxStream {
+	return &smuxStream{inner: inner, onRead: onRead, onClose: onClose}
+}
+
+func (s *smuxStream) Read(p []byte) (int, error) {
+	n, err := s.inner.Read(p)
+	if n > 0 && s.onRead != nil {
+		s.onRead(n)
+	}
+	return n, err
+}
+
+func (s *smuxStream) Write(p []byte) (int, error) { return s.inner.Write(p) }
+
+// CloseWrite half-closes the write side of the smux v2 stream idempotently
+// (second call returns nil instead of smux's io.ErrClosedPipe, spec §5.2).
+func (s *smuxStream) CloseWrite() error {
+	if s.closeWOnce.Swap(true) {
+		return nil
+	}
+	err := s.inner.CloseWrite()
+	if errors.Is(err, io.ErrClosedPipe) {
+		return nil
+	}
+	return err
+}
+
+func (s *smuxStream) SetDeadline(t time.Time) error { return s.inner.SetDeadline(t) }
+
+func (s *smuxStream) Close() error {
+	err := s.inner.Close()
+	if !s.closeOnce.Swap(true) && s.onClose != nil {
+		s.onClose()
+	}
+	return err
+}
 
 type trackedStream struct {
-	*EncryptedConn
-	parent *connPerStreamTransport
+	Stream
+	closeOnce atomic.Bool
+	onClose   func()
 }
 
 func (s *trackedStream) Close() error {
-	s.parent.mu.Lock()
-	delete(s.parent.streams, s.EncryptedConn)
-	s.parent.mu.Unlock()
-	return s.EncryptedConn.Close()
+	err := s.Stream.Close()
+	if !s.closeOnce.Swap(true) && s.onClose != nil {
+		s.onClose()
+	}
+	return err
 }
 
 func writeLengthPrefixed(w io.Writer, body []byte) error {

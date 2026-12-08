@@ -29,9 +29,9 @@ import (
 )
 
 const (
-	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v2 lend
-	// bootstrap (Goal 01 BOUNDARIES, spec §3).
-	LendALPN = "device-slot-lend/2"
+	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v3 lend
+	// bootstrap and post-Accept signaling channel (spec §3).
+	LendALPN = "device-slot-lend/3"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
@@ -343,6 +343,7 @@ func mapLendDialError(role string, resp *http.Response, err error) error {
 type ProviderDecision struct {
 	Grant      *Grant
 	Deny       bool
+	DenyCode   envelope.Code
 	DenyReason string
 	// CheckLeaseDeadline optionally checks the lease's issuance-anchored
 	// wall+monotonic deadline before writing Grant, while waiting for Accept,
@@ -381,8 +382,40 @@ func (o ProviderBootstrapOptions) acceptTimeout() time.Duration {
 	return defaultAcceptTimeout
 }
 
-// RunProviderBootstrap runs the Provider (TLS 1.3 client) side of the v2 lend
-// bootstrap over a paired stream conn.
+// BootstrapResult holds the verified Grant, the unforgeable post-Accept
+// GrantedPath capability token, and the still-open mutually pinned TLS 1.3
+// `/v1/lend` SignalingConn (spec §3).
+type BootstrapResult struct {
+	Grant     *Grant
+	Token     GrantedPath
+	Signaling *SignalingConn
+}
+
+// RunProviderBootstrap runs the Provider (TLS 1.3 client) side of the v3 lend
+// bootstrap over a paired stream conn and closes the TLS connection once Accept
+// succeeds. Callers that perform post-Accept path signaling should call
+// RunProviderBootstrapWithSignaling instead.
+func RunProviderBootstrap(
+	ctx context.Context,
+	conn net.Conn,
+	inv Invitation,
+	opts ProviderBootstrapOptions,
+	picker func(ctx context.Context, req Request) (ProviderDecision, error),
+) (*Grant, error) {
+	res, err := RunProviderBootstrapWithSignaling(ctx, conn, inv, opts, picker)
+	if err != nil {
+		return nil, err
+	}
+	if res.Signaling != nil {
+		_ = res.Signaling.Close()
+	}
+	return res.Grant, nil
+}
+
+// RunProviderBootstrapWithSignaling runs the Provider (TLS 1.3 client) side of
+// the v3 lend bootstrap over a paired stream conn and keeps the mutually pinned
+// TLS 1.3 connection open in BootstrapResult.Signaling after Accept succeeds
+// (spec §3).
 //
 // Security ordering (spec §3, codex F1):
 //  1. Mutually pinned TLS 1.3 handshake pinning C and presenting P=pub(I).
@@ -392,13 +425,15 @@ func (o ProviderBootstrapOptions) acceptTimeout() time.Duration {
 //     bounds hold.
 //  4. On Grant, send Grant and wait for a timely Accept(grant_digest); roll
 //     back via OnRollback and fail closed if Accept is missing, late, or bad.
-func RunProviderBootstrap(
+//  5. Only AFTER Accept succeeds, mint GrantedPath and return the open
+//     SignalingConn (caller owns Signaling.Close()).
+func RunProviderBootstrapWithSignaling(
 	ctx context.Context,
 	conn net.Conn,
 	inv Invitation,
 	opts ProviderBootstrapOptions,
 	picker func(ctx context.Context, req Request) (ProviderDecision, error),
-) (*Grant, error) {
+) (*BootstrapResult, error) {
 	if conn == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "nil bootstrap connection")
 	}
@@ -418,7 +453,12 @@ func RunProviderBootstrap(
 		return nil, err
 	}
 	tlsConn := tls.Client(conn, tlsCfg)
-	defer closeTLSConn(tlsConn)
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			closeTLSConn(tlsConn)
+		}
+	}()
 
 	hsCtx, hsCancel := context.WithTimeout(ctx, opts.handshakeTimeout())
 	err = tlsConn.HandshakeContext(hsCtx)
@@ -430,8 +470,21 @@ func RunProviderBootstrap(
 	// Strictly read and validate Caller's first authenticated Request BEFORE
 	// opening the picker, because a TLS 1.3 client can finish its side before
 	// the server verifies the client certificate P.
-	stopCancel := context.AfterFunc(ctx, func() { _ = tlsConn.SetDeadline(time.Now()) })
-	defer stopCancel()
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		_ = tlsConn.SetDeadline(time.Now())
+	})
+	stopCtxWatch := func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+	}
+	defer func() {
+		if !keepOpen {
+			stopCtxWatch()
+		}
+	}()
 
 	reqDeadline := clampDeadline(ctx, time.Now().Add(opts.handshakeTimeout()))
 	_ = tlsConn.SetReadDeadline(reqDeadline)
@@ -464,10 +517,15 @@ func RunProviderBootstrap(
 		return nil, envelope.New(envelope.CodeInternal, "provider decision cannot set both Deny and Grant")
 	}
 	if decision.Deny {
+		denyCode := decision.DenyCode
+		if denyCode == "" {
+			denyCode = envelope.CodeLeaseNotApproved
+		}
 		deny := Deny{
 			Type:    msgTypeDeny,
 			Version: ProtocolVersion,
 			RID:     inv.RID,
+			Code:    decision.DenyCode,
 			Reason:  strings.TrimSpace(decision.DenyReason),
 		}
 		_ = tlsConn.SetWriteDeadline(clampDeadline(ctx, time.Now().Add(opts.handshakeTimeout())))
@@ -478,7 +536,10 @@ func RunProviderBootstrap(
 			var drain [1]byte
 			_, _ = tlsConn.Read(drain[:])
 		}
-		return nil, envelope.New(envelope.CodeLeaseNotApproved, "lend request denied by device owner")
+		if decision.DenyCode == envelope.CodeCapabilityUnsupported {
+			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "%s", strings.TrimSpace(decision.DenyReason))
+		}
+		return nil, envelope.New(denyCode, "lend request denied by device owner")
 	}
 	if decision.Grant == nil {
 		// Silent Cancel/Escape/timeout: send nothing so Caller may re-enter wait.
@@ -618,7 +679,16 @@ func RunProviderBootstrap(
 		rollback()
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller Accept digest or binding mismatch; lease rolled back")
 	}
-	return decision.Grant, nil
+	// Stop the pre-Grant ctx deadline watcher BEFORE clearing deadlines and
+	// handing the still-open TLS 1.3 connection to post-Accept signaling.
+	stopCtxWatch()
+	_ = tlsConn.SetDeadline(time.Time{})
+	keepOpen = true
+	return &BootstrapResult{
+		Grant:     decision.Grant,
+		Token:     newGrantedPath("host", decision.Grant),
+		Signaling: newSignalingConn(inv.RID, tlsConn, nil),
+	}, nil
 }
 
 type offerState uint8
@@ -673,6 +743,10 @@ type CallerOfferOptions struct {
 	// broker_unreachable and resource_locked errors (defaults 50ms and 2s).
 	ReconnectInitialBackoff time.Duration
 	ReconnectMaxBackoff     time.Duration
+	// Transport selects the Caller's requested transport preference (default auto).
+	Transport TransportMode
+	// STUNDisabled disables STUN gathering when true (default false -> stun=true).
+	STUNDisabled bool
 }
 
 // NewCallerOffer constructs a CallerOffer binding secret and requested rights/TTL.
@@ -686,6 +760,13 @@ func NewCallerOffer(secret *CallerSecret, rights Rights, ttl time.Duration, advi
 	if ttl < MinLeaseTTL || ttl > MaxLeaseTTL {
 		return nil, envelope.New(envelope.CodeInvalidInput, "lend request ttl %s outside [%s, %s]", ttl, MinLeaseTTL, MaxLeaseTTL)
 	}
+	transportMode := opts.Transport
+	if transportMode == "" {
+		transportMode = TransportAuto
+	}
+	if !transportMode.Valid() {
+		return nil, envelope.New(envelope.CodeInvalidInput, "unsupported transport %q", transportMode)
+	}
 	req := Request{
 		Type:               msgTypeRequest,
 		Version:            ProtocolVersion,
@@ -697,6 +778,8 @@ func NewCallerOffer(secret *CallerSecret, rights Rights, ttl time.Duration, advi
 		RightsVersion:      RightsVersion,
 		Rights:             rights,
 		TTLSec:             int(ttl / time.Second),
+		Transport:          transportMode,
+		STUN:               !opts.STUNDisabled,
 		AdvisoryCommand:    advisoryCmd,
 		OfferExpiresAtUnix: secret.ExpiresAt.Unix(),
 	}
@@ -890,13 +973,30 @@ func (w *acceptWriteTracker) Write(p []byte) (int, error) {
 }
 
 // ServeBootstrapConn runs one Caller-side (TLS 1.3 server) bootstrap attempt
-// over a paired stream conn.
+// over a paired stream conn and closes the connection after Accept. Callers
+// that continue with post-Accept path signaling should call
+// ServeBootstrapConnWithSignaling instead.
+func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (grant *Grant, terminal bool, err error) {
+	res, term, err := o.ServeBootstrapConnWithSignaling(ctx, conn, nil)
+	if err != nil {
+		return nil, term, err
+	}
+	if res.Signaling != nil {
+		_ = res.Signaling.Close()
+	}
+	return res.Grant, term, nil
+}
+
+// ServeBootstrapConnWithSignaling runs one Caller-side (TLS 1.3 server)
+// bootstrap attempt over a paired stream conn and, upon sending Accept, keeps
+// the mutually pinned TLS 1.3 connection open in BootstrapResult.Signaling
+// (owning connCleanup when non-nil) and mints a GrantedPath token (spec §3).
 //
 // terminal is true iff rid was consumed (Grant accepted or Deny received),
 // already consumed (replay refused), or expired. When terminal is false (Cancel,
 // crash, rogue TLS failure, or dropped link), rid stays unconsumed and the
 // Caller may re-enter `/v1/lend` wait with the same rid until x.
-func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (grant *Grant, terminal bool, err error) {
+func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn net.Conn, connCleanup func()) (res *BootstrapResult, terminal bool, err error) {
 	if conn == nil {
 		return nil, false, envelope.New(envelope.CodeInvalidInput, "nil bootstrap connection")
 	}
@@ -914,7 +1014,12 @@ func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (gr
 	}
 	wt := &acceptWriteTracker{Conn: conn}
 	tlsConn := tls.Server(wt, tlsCfg)
-	defer closeTLSConn(tlsConn)
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			closeTLSConn(tlsConn)
+		}
+	}()
 
 	offerCtx, isOfferExpired, stopOfferWatch := o.withOfferDeadline(ctx)
 	defer stopOfferWatch()
@@ -934,8 +1039,21 @@ func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (gr
 		return nil, false, wrapBootstrapErr("caller TLS handshake failed", err)
 	}
 
-	stopCancel := context.AfterFunc(offerCtx, func() { _ = tlsConn.SetDeadline(time.Now()) })
-	defer stopCancel()
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(offerCtx, func() {
+		defer close(cancelDone)
+		_ = tlsConn.SetDeadline(time.Now())
+	})
+	stopCtxWatch := func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+	}
+	defer func() {
+		if !keepOpen {
+			stopCtxWatch()
+		}
+	}()
 
 	rem := o.offerRemaining()
 	if rem <= 0 || isOfferExpired() {
@@ -997,7 +1115,11 @@ func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (gr
 		if reason == "" || sanitize.CheckSingleLine(reason, 256) != "" {
 			reason = "device owner denied the lend request"
 		}
-		return nil, true, envelope.New(envelope.CodeLeaseNotApproved, "%s", reason)
+		code := envelope.CodeLeaseNotApproved
+		if deny.Code == envelope.CodeCapabilityUnsupported {
+			code = envelope.CodeCapabilityUnsupported
+		}
+		return nil, true, envelope.New(code, "%s", reason)
 
 	case msgTypeGrant:
 		var g Grant
@@ -1044,13 +1166,17 @@ func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (gr
 			return nil, true, wrapBootstrapErr("write lend Accept", writeErr)
 		}
 		o.commitConsume()
-		_ = tlsConn.SetWriteDeadline(time.Time{})
-		// Wait briefly for Provider to read Accept and send TLS close_notify so
-		// closing our WebSocket cannot race Accept delivery through the broker.
-		_ = tlsConn.SetReadDeadline(clampDeadline(offerCtx, time.Now().Add(defaultDrainTimeout)))
-		var drain [1]byte
-		_, _ = tlsConn.Read(drain[:])
-		return &g, true, nil
+		// Detach pre-Grant offer deadline watcher BEFORE clearing deadlines and
+		// handing the still-open TLS 1.3 connection to post-Accept signaling
+		// (which may outlive offer expiry during the broker's pairedGrace).
+		stopCtxWatch()
+		_ = tlsConn.SetDeadline(time.Time{})
+		keepOpen = true
+		return &BootstrapResult{
+			Grant:     &g,
+			Token:     newGrantedPath("caller", &g),
+			Signaling: newSignalingConn(o.Secret.RID, tlsConn, connCleanup),
+		}, true, nil
 
 	default:
 		return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected lend decision type %q", msgType)
@@ -1266,11 +1392,26 @@ func sleepOfferContext(offerCtx, parentCtx context.Context, isOfferExpired func(
 }
 
 // WaitForGrant opens `/v1/lend?id=<rid>&role=caller&exp=<x>` and waits for an
-// authenticated Grant or Deny, sending idle wait-phase RFC 6455 Ping keepalives
-// and automatically re-entering the wait with the same rid if a wait socket
-// drops or a pairing ends without Grant or Deny (Cancel, worker crash, rogue
-// TLS fail) until the invitation expires on either the wall or monotonic clock.
+// authenticated Grant or Deny, closing `/v1/lend` once Accept completes.
+// Callers that perform post-Accept path signaling should call
+// WaitForGrantWithSignaling instead.
 func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client) (*Grant, error) {
+	res, err := o.WaitForGrantWithSignaling(ctx, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	if res.Signaling != nil {
+		_ = res.Signaling.Close()
+	}
+	return res.Grant, nil
+}
+
+// WaitForGrantWithSignaling opens `/v1/lend?id=<rid>&role=caller&exp=<x>` and
+// waits for an authenticated Grant or Deny, keeping the mutually pinned TLS 1.3
+// `/v1/lend` connection open in BootstrapResult.Signaling after Accept so
+// post-Accept ICE/relay path signaling runs over the same pinned channel until
+// Caller closes it after path commit (spec §3).
+func (o *CallerOffer) WaitForGrantWithSignaling(ctx context.Context, httpClient *http.Client) (*BootstrapResult, error) {
 	if o.IsConsumed() {
 		return nil, envelope.New(envelope.CodeSuperseded, "lend invitation rid already consumed")
 	}
@@ -1309,7 +1450,16 @@ func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client)
 		connectedAt := time.Now()
 		var firstByteSeen atomic.Bool
 		stopPing, waitPing := o.startWaitPing(offerCtx, ws)
-		conn := WSToNetConn(offerCtx, ws)
+		// Bind WSToNetConn to a per-attempt context derived from parent ctx
+		// (NOT offerCtx) so post-Accept signaling survives stopOfferWatch()
+		// and offer expiry during the broker's pairedGrace window (spec §3).
+		connCtx, connCancel := context.WithCancel(ctx)
+		conn := WSToNetConn(connCtx, ws)
+		connCleanup := func() {
+			connCancel()
+			_ = ws.CloseNow()
+			_ = conn.Close()
+		}
 		waitConn := &firstReadNotifyConn{
 			Conn: conn,
 			onFirst: func() {
@@ -1317,17 +1467,18 @@ func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client)
 				stopPing()
 			},
 		}
-		grant, terminal, berr := o.ServeBootstrapConn(offerCtx, waitConn)
+		res, terminal, berr := o.ServeBootstrapConnWithSignaling(offerCtx, waitConn, connCleanup)
 		stopPing()
-		_ = ws.CloseNow()
-		_ = conn.Close()
 		waitPing()
+		if res == nil {
+			connCleanup()
+		}
 
 		if terminal {
-			if isOfferExpired() && grant == nil && envelope.As(berr).Code != envelope.CodeLeaseNotApproved && envelope.As(berr).Code != envelope.CodeSuperseded {
+			if isOfferExpired() && res == nil && envelope.As(berr).Code != envelope.CodeLeaseNotApproved && envelope.As(berr).Code != envelope.CodeSuperseded {
 				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 			}
-			return grant, berr
+			return res, berr
 		}
 		if isOfferExpired() {
 			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")

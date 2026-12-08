@@ -20,16 +20,13 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lock"
-	"github.com/loaful/device-slot/internal/provider"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
-	defaultWorkerPingInterval    = 15 * time.Second
-	defaultWorkerPingGrace       = 5 * time.Second
-	defaultWorkerDataDialTimeout = 15 * time.Second
+	defaultWorkerDataDialTimeout = tunnel.DefaultRelayDialTimeout
 	defaultTerminalNoticeTimeout = 1 * time.Second
 	defaultPhoneVerifyTimeout    = 2 * time.Second
 	deadlinePollInterval         = 100 * time.Millisecond
@@ -152,6 +149,7 @@ type ActiveLendInfo struct {
 	Rights        Rights    `json:"rights"`
 	CallerFP      string    `json:"caller_fp"`
 	Broker        string    `json:"broker"`
+	Path          string    `json:"path,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
 	ExpiresAt     time.Time `json:"expires_at"`
 	ControlSocket string    `json:"control_socket"`
@@ -159,20 +157,22 @@ type ActiveLendInfo struct {
 
 // WorkerResult summarizes the completed lifecycle of one ephemeral lend worker.
 type WorkerResult struct {
-	Granted       bool   `json:"granted"`
-	LeaseID       string `json:"lease_id,omitempty"`
-	Serial        string `json:"serial,omitempty"`
-	Model         string `json:"model,omitempty"`
-	Fence         uint64 `json:"fence,omitempty"`
-	Rights        Rights `json:"rights,omitempty"`
-	CallerFP      string `json:"caller_fp,omitempty"`
-	Broker        string `json:"broker,omitempty"`
-	TerminalCause string `json:"terminal_cause,omitempty"`
-	Detail        string `json:"detail,omitempty"`
-	CleanupError  string `json:"cleanup_error,omitempty"`
-	StartedAt     string `json:"started_at,omitempty"`
-	EndedAt       string `json:"ended_at,omitempty"`
-	ExpiresAt     string `json:"expires_at,omitempty"`
+	Granted       bool         `json:"granted"`
+	LeaseID       string       `json:"lease_id,omitempty"`
+	Serial        string       `json:"serial,omitempty"`
+	Model         string       `json:"model,omitempty"`
+	Fence         uint64       `json:"fence,omitempty"`
+	Rights        Rights       `json:"rights,omitempty"`
+	CallerFP      string       `json:"caller_fp,omitempty"`
+	Broker        string       `json:"broker,omitempty"`
+	Path          string       `json:"path,omitempty"`
+	TerminalCause string       `json:"terminal_cause,omitempty"`
+	Detail        string       `json:"detail,omitempty"`
+	CloseReport   *CloseReport `json:"close_report,omitempty"`
+	CleanupError  string       `json:"cleanup_error,omitempty"`
+	StartedAt     string       `json:"started_at,omitempty"`
+	EndedAt       string       `json:"ended_at,omitempty"`
+	ExpiresAt     string       `json:"expires_at,omitempty"`
 }
 
 // WorkerConfig configures one ephemeral host lend worker invocation.
@@ -180,6 +180,10 @@ type WorkerConfig struct {
 	StateDir          string
 	ConfiguredBrokers []string
 	MaxTTL            time.Duration
+	Transport         TransportMode // owner transport policy: auto (default), direct, or relay
+	STUN              *bool         // owner STUN policy: nil/true enabled, false disabled
+	STUNURI           string        // local STUN URI (default DefaultSTUNURI; never from peer)
+	Direct            DirectProvider
 	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
 	DialUpstream      adbbridge.UpstreamDialer
 	StartControl      ControlStarter
@@ -191,9 +195,10 @@ type WorkerConfig struct {
 	NowMono               func() time.Duration
 	SelfPID               int
 	PIDAlive              func(int) bool
-	PingInterval          time.Duration
-	PingGrace             time.Duration
+	Watchdog              tunnel.WatchdogConfig
 	DataDialTimeout       time.Duration
+	DirectWaitCap         time.Duration
+	STUNGatherTimeout     time.Duration
 	AcceptTimeout         time.Duration
 	HandshakeTimeout      time.Duration
 	TerminalNoticeTimeout time.Duration
@@ -202,6 +207,27 @@ type WorkerConfig struct {
 
 	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
+}
+
+func (c WorkerConfig) effectiveTransport() TransportMode {
+	if c.Transport == "" {
+		return TransportAuto
+	}
+	return c.Transport
+}
+
+func (c WorkerConfig) effectiveSTUN() bool {
+	if c.STUN == nil {
+		return true
+	}
+	return *c.STUN
+}
+
+func (c WorkerConfig) effectiveSTUNURI() string {
+	if strings.TrimSpace(c.STUNURI) == "" {
+		return DefaultSTUNURI
+	}
+	return c.STUNURI
 }
 
 func (c WorkerConfig) now() time.Time {
@@ -219,20 +245,6 @@ func (c WorkerConfig) effectiveMaxTTL() time.Duration {
 		return MaxLeaseTTL
 	}
 	return c.MaxTTL
-}
-
-func (c WorkerConfig) pingInterval() time.Duration {
-	if c.PingInterval > 0 {
-		return c.PingInterval
-	}
-	return defaultWorkerPingInterval
-}
-
-func (c WorkerConfig) pingGrace() time.Duration {
-	if c.PingGrace > 0 {
-		return c.PingGrace
-	}
-	return defaultWorkerPingGrace
 }
 
 func (c WorkerConfig) dataDialTimeout() time.Duration {
@@ -414,15 +426,18 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		}
 		return WorkerResult{}, err
 	}
-	bootConn := WSToNetConn(preGrantCtx, ws)
+	// Bind bootConn to a context derived from parent ctx (NOT preGrantCtx) so
+	// post-Accept signaling on /v1/lend stays open across stopOfferWatch() and
+	// offer expiry during the broker's pairedGrace window (spec §3).
+	sigConnCtx, cancelSigConn := context.WithCancel(ctx)
+	bootConn := WSToNetConn(sigConnCtx, ws)
+	closeBootWS := func() {
+		cancelSigConn()
+		_ = ws.CloseNow()
+		_ = bootConn.Close()
+	}
 
 	callerFP := tunnel.KeyFingerprint(inv.CallerPub)
-	provStore, err := provider.OpenStore(cfg.StateDir, cfg.now)
-	if err != nil {
-		_ = ws.CloseNow()
-		stopOfferWatch()
-		return WorkerResult{}, err
-	}
 
 	// Shared termination + control-socket barrier state created before Grant so
 	// the per-lease control socket can be bound before publishing the pool lease
@@ -474,13 +489,22 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	var granted *reservedGrant
 	var rollbackErr error
 
-	_, bootErr := RunProviderBootstrap(preGrantCtx, bootConn, inv, ProviderBootstrapOptions{
+	bootRes, bootErr := RunProviderBootstrapWithSignaling(preGrantCtx, bootConn, inv, ProviderBootstrapOptions{
 		Now:              cfg.now,
 		HandshakeTimeout: cfg.HandshakeTimeout,
 		AcceptTimeout:    cfg.AcceptTimeout,
 	}, func(pctx context.Context, req Request) (ProviderDecision, error) {
 		if offerDL.IsExpired() {
 			return ProviderDecision{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired before consent")
+		}
+		// Enforce strict transport policy intersection before presenting or
+		// reserving a slot: direct vs relay fails closed with capability_unsupported (spec §3).
+		if _, ierr := IntersectTransport(req.Transport, cfg.effectiveTransport()); ierr != nil {
+			return ProviderDecision{
+				Deny:       true,
+				DenyCode:   envelope.CodeCapabilityUnsupported,
+				DenyReason: envelope.As(ierr).Message,
+			}, nil
 		}
 		devices, discErr := cfg.DiscoverDevices(pctx)
 		devices = filterAndAnnotateDevices(pctx, cfg.StateDir, devices, cfg.now(), cfg.pidAlive)
@@ -516,7 +540,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 		case ActionDeny:
 			// Never persist caller/untrusted free text verbatim (S2-3).
-			_ = provStore.AppendAudit(provider.AuditEntry{
+			_ = store.AppendAudit(cfg.StateDir, store.AuditEntry{
 				Event:                   "lend_denied",
 				HostID:                  "lend-local",
 				Approver:                cfg.ownerName(),
@@ -526,7 +550,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				TrustMode:               "shared_uid",
 				DeviceActionAttribution: "none",
 				Detail:                  "denied by owner",
-			})
+			}, cfg.now)
 			return ProviderDecision{Deny: true, DenyReason: "denied by device owner"}, nil
 
 		case ActionGrant:
@@ -588,7 +612,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					_ = resSlot.ctlSrv.Close()
 					resSlot.ctlSrv = nil
 				}
-				_ = provStore.AppendAudit(provider.AuditEntry{
+				_ = store.AppendAudit(cfg.StateDir, store.AuditEntry{
 					Event:                   "lend_rolled_back",
 					HostID:                  "lend-local",
 					Approver:                cfg.ownerName(),
@@ -602,14 +626,14 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					Profile:                 string(caps.Profile),
 					DeviceActionAttribution: "none",
 					Detail:                  reason,
-				})
+				}, cfg.now)
 				return relErr
 			}
 
 			ttlSec := int(sel.TTL / time.Second)
 			// Mandatory audit persistence BEFORE transmitting Grant; failure
 			// rolls back the pool lease while preserving the bumped fence.
-			if aerr := provStore.AppendAudit(provider.AuditEntry{
+			if aerr := store.AppendAudit(cfg.StateDir, store.AuditEntry{
 				Event:                   "lend_granted",
 				HostID:                  "lend-local",
 				Approver:                cfg.ownerName(),
@@ -625,23 +649,26 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				EffectiveRights:         []string{string(sel.Rights)},
 				DeviceActionAttribution: "none",
 				Detail:                  fmt.Sprintf("ttl=%ds broker=%s", ttlSec, inv.BrokerURL),
-			}); aerr != nil {
+			}, cfg.now); aerr != nil {
 				if rbErr := rollbackLease("audit_persistence_failed"); rbErr != nil {
 					return ProviderDecision{}, envelope.New(envelope.CodeInternal, "persist lend audit entry: %v (rollback release also failed: %v)", aerr, rbErr)
 				}
 				return ProviderDecision{}, envelope.New(envelope.CodeInternal, "persist lend audit entry: %v", aerr)
 			}
 
+			ownerSTUN := cfg.effectiveSTUN()
 			grant, hostPriv, hostEphPriv, gerr := BuildSignedGrant(req, GrantSpec{
-				Slot:        sel.Serial,
-				Serial:      sel.Serial,
-				Executor:    "lend",
-				LeaseID:     resSlot.leaseID,
-				Fence:       resSlot.fence,
-				Rights:      sel.Rights,
-				TTL:         sel.TTL,
-				IssuedAt:    resSlot.startedAt,
-				DeviceProps: resSlot.props,
+				Slot:           sel.Serial,
+				Serial:         sel.Serial,
+				Executor:       "lend",
+				LeaseID:        resSlot.leaseID,
+				Fence:          resSlot.fence,
+				Rights:         sel.Rights,
+				TTL:            sel.TTL,
+				IssuedAt:       resSlot.startedAt,
+				OwnerTransport: cfg.effectiveTransport(),
+				OwnerSTUN:      &ownerSTUN,
+				DeviceProps:    resSlot.props,
 			})
 			if gerr != nil {
 				if rbErr := rollbackLease("build_grant_failed"); rbErr != nil {
@@ -678,10 +705,10 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	})
 
 	inPreGrant.Store(false)
-	_ = ws.CloseNow()
 	stopOfferWatch()
 
 	if bootErr != nil {
+		closeBootWS()
 		if rollbackErr != nil {
 			return WorkerResult{}, envelope.New(envelope.As(bootErr).Code, "%s (pool rollback failed: %v)", envelope.As(bootErr).Message, rollbackErr)
 		}
@@ -690,9 +717,20 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		}
 		return WorkerResult{}, bootErr
 	}
-	if granted == nil || granted.grant == nil || granted.grant.Ticket == nil {
+	if bootRes == nil || granted == nil || granted.grant == nil || granted.grant.Ticket == nil {
+		closeBootWS()
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "bootstrap succeeded without reserved grant")
 	}
+	if bootRes.Signaling != nil {
+		bootRes.Signaling.cleanup = closeBootWS
+	}
+	defer func() {
+		if bootRes.Signaling != nil {
+			_ = bootRes.Signaling.Close()
+		} else {
+			closeBootWS()
+		}
+	}()
 
 	// Step 5: Post-Accept live lend phase sharing the EXACT issuance-anchored
 	// DualDeadline (S2-1) and pre-bound ControlServer.
@@ -746,6 +784,10 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	var hs *tunnel.HostSession
 	var chosen termSignal
 	var hasChosen bool
+	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
+	var dialFallback tunnel.FallbackReason
+	dialStart := time.Now()
+	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
 	// Check if deadline already crossed or control stop arrived before dial.
 	if leaseDL.IsExpired() {
@@ -761,76 +803,104 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 
 	if !hasChosen {
-		// Dial /v1/data while still reacting immediately to ControlServer stop,
-		// ctx cancellation, or split wall/monotonic deadline expiry.
-		dialCtx, cancelDial := context.WithTimeout(ctx, cfg.dataDialTimeout())
-		dialStop := make(chan struct{})
-		dialWatchDone := make(chan struct{})
+		// Post-Accept path convergence (spec §4):
+		//   - forced relay: dials /v1/data (20 s absolute) without constructing ICE.
+		//   - auto/direct: runs ICE+QUIC + /v1/lend signaling; moves ONLY on
+		//     authenticated Commit on direct ctl or path_choose{relay} on /v1/lend;
+		//     never switches path on a local timer.
+		negCtx, cancelNeg := context.WithCancel(ctx)
+		negStop := make(chan struct{})
+		negWatchDone := make(chan struct{})
 		var earlySig atomic.Pointer[termSignal]
 		go func() {
-			defer close(dialWatchDone)
+			defer close(negWatchDone)
 			ticker := time.NewTicker(25 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				if leaseDL.IsExpired() {
-					s := termSignal{cause: CauseExpired, detail: "lease expired before data channel connected", code: envelope.CodeLeaseExpired}
+					s := termSignal{cause: CauseExpired, detail: "lease expired before path commit", code: envelope.CodeLeaseExpired}
 					earlySig.CompareAndSwap(nil, &s)
-					cancelDial()
+					cancelNeg()
 					return
 				}
 				select {
-				case <-dialStop:
+				case <-negStop:
 					return
 				case sig := <-termCh:
 					s := sig
 					earlySig.CompareAndSwap(nil, &s)
-					cancelDial()
+					cancelNeg()
 					return
 				case <-ctx.Done():
 					s := termSignal{cause: CauseOwnerRevoked, detail: "worker cancelled", code: envelope.CodePreempted}
 					earlySig.CompareAndSwap(nil, &s)
-					cancelDial()
+					cancelNeg()
 					return
 				case <-ticker.C:
 				}
 			}
 		}()
 
-		hostTr, dialErr := tunnel.DialHostTransport(dialCtx, tunnel.HostAuth{
-			Ticket:        tk,
-			HostPriv:      granted.hostPriv,
-			HostEphPriv:   granted.hostEphPriv,
-			CheckDeadline: leaseDL.Check,
+		ctlGenCheck := func(leaseID string, fence uint64) error {
+			if leaseID != tk.LeaseID || fence != tk.Fence {
+				return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
+			}
+			return nil
+		}
+		wdCfg := cfg.Watchdog
+		if wdCfg.NowMono == nil {
+			wdCfg.NowMono = cfg.NowMono
+		}
+		negRes, dialErr := NegotiateHostSession(negCtx, HostNegotiateParams{
+			Boot:              bootRes,
+			HostPriv:          granted.hostPriv,
+			HostEphPriv:       granted.hostEphPriv,
+			ExpectedCallerPub: inv.CallerPub,
+			DataDialer:        dataDialer,
+			Direct:            cfg.Direct,
+			STUNURI:           cfg.effectiveSTUNURI(),
+			STUNGatherTimeout: cfg.STUNGatherTimeout,
+			DirectWaitCap:     cfg.DirectWaitCap,
+			RelayDialTimeout:  cfg.dataDialTimeout(),
+			LeaseDL:           leaseDL,
+			CtlDL:             ctlDL,
 			CheckFence: func(leaseID string, fence uint64) error {
-				if leaseID != tk.LeaseID || fence != tk.Fence {
-					return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
+				if err := ctlGenCheck(leaseID, fence); err != nil {
+					return err
 				}
 				return bridge.CheckActive()
 			},
-		}, tunnel.MuxConfig{
-			Mode:          tunnel.MuxYamux,
-			DialData:      dataDialer,
+			CtlCheckFence: ctlGenCheck,
+			Watchdog:      wdCfg,
 			Now:           cfg.now,
-			PingInterval:  cfg.pingInterval(),
-			PingGrace:     cfg.pingGrace(),
-			CheckDeadline: leaseDL.Check,
+			NowMono:       cfg.NowMono,
 		})
-		close(dialStop)
-		cancelDial()
-		<-dialWatchDone
+		close(negStop)
+		cancelNeg()
+		<-negWatchDone
 
-		if dialErr != nil {
+		dialPhase = negRes.Phase
+		dialFallback = negRes.FallbackReason
+		hostTr := negRes.Session
+
+		if dialErr != nil || hostTr == nil {
 			if sig := earlySig.Load(); sig != nil {
 				chosen = *sig
 			} else if leaseDL.IsExpired() {
-				chosen = termSignal{cause: CauseExpired, detail: "lease expired before data channel connected", code: envelope.CodeLeaseExpired}
+				chosen = termSignal{cause: CauseExpired, detail: "lease expired before path commit", code: envelope.CodeLeaseExpired}
 			} else {
 				// Host-owned closed detail: never persist untrusted remote/broker error text (S2-3).
-				chosen = termSignal{cause: CauseDisconnected, detail: "data tunnel failed to connect", code: envelope.CodeLeaseExpired}
+				c := negRes.Cause
+				if !c.Valid() {
+					c = tunnel.CauseTransportError
+				}
+				chosen = termSignal{cause: string(c), detail: closedDetailForCause(c), code: envelope.CodeLeaseExpired}
 			}
 			hasChosen = true
 		} else {
+			dialPhase = tunnel.PhaseActive
 			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
+				RequireCommit: true,
 				OnCallerReleased: func(tunnel.TerminalNotice) {
 					// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 					signalTerm(termSignal{
@@ -849,6 +919,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					Rights:        granted.rights,
 					CallerFP:      callerFP,
 					Broker:        inv.BrokerURL,
+					Path:          string(hostTr.Path()),
 					StartedAt:     granted.startedAt,
 					ExpiresAt:     granted.expiresWall,
 					ControlSocket: store.LeaseControlSocket(cfg.StateDir, tk.LeaseID),
@@ -875,7 +946,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					chosen = sig
 					hasChosen = true
 				case <-ctx.Done():
-					chosen = termSignal{cause: CauseOwnerRevoked, detail: "interrupted", code: envelope.CodePreempted}
+					chosen = termSignal{cause: CauseInterrupted, detail: "interrupted", code: envelope.CodePreempted}
 					hasChosen = true
 				case <-hostTr.Done():
 					select {
@@ -885,7 +956,8 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 						if leaseDL.IsExpired() {
 							chosen = termSignal{cause: CauseExpired, detail: "lease deadline reached", code: envelope.CodeLeaseExpired}
 						} else {
-							chosen = termSignal{cause: CauseDisconnected, detail: "data tunnel disconnected", code: envelope.CodeLeaseExpired}
+							rep := hostTr.CloseReport()
+							chosen = termSignal{cause: string(rep.Cause), detail: closedDetailForCause(rep.Cause), code: envelope.CodeLeaseExpired}
 						}
 					}
 					hasChosen = true
@@ -908,26 +980,42 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		}
 	}
 
-	// Single ordered teardown (spec §5):
+	// Single ordered teardown (spec §5.3):
 	//  1. End admission immediately.
-	//  2. Send best-effort bounded owner_revoked intent on still-open tunnel for
-	//     host-initiated ends (never waiting for a peer ACK).
-	//  3. Close tunnel transport, close all device streams, complete revoke barrier.
-	//  4. Release control-socket waiter (barrierDone) BEFORE acquiring pool.lock.
-	//  5. Generation-conditioned pool release (with bounded retry) keeping fence.
-	//  6. Record local history and audit once (host-owned detail only).
-	//  7. Always close control socket and bridge even on cleanup failure.
-	//  8. Propagate any remaining cleanup failure rather than reporting success (S2-5).
+	//  2. Close device access, close data lane, and complete revocation barrier
+	//     BEFORE sending owner_revoked on ctl (so zero ADB bytes can pass).
+	//  3. Send generation-bound owner_revoked on independent ctl lane with
+	//     bounded wait for peer terminal_ack (timeout = unconfirmed, never hostage).
+	//  4. Close ctl lane & finalize zero-secret CloseReport.
+	//  5. Release control-socket waiter (barrierDone) BEFORE acquiring pool.lock.
+	//  6. Generation-conditioned pool release (with bounded retry) keeping fence.
+	//  7. Record local history (with CloseReport) and audit once.
+	//  8. Always close control socket and bridge even on cleanup failure.
+	//  9. Propagate any remaining cleanup failure rather than reporting success (S2-5).
+	var closeReport CloseReport
 	if hs != nil {
 		hs.EndAdmission()
-		if chosen.cause == CauseOwnerRevoked || chosen.cause == CauseExpired {
+		hs.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
+		barrierErr = hs.RevokeDataBarrier(chosen.code)
+		if chosen.cause == CauseOwnerRevoked || chosen.cause == CauseExpired || chosen.cause == CauseInterrupted {
+			noticeCause := chosen.cause
+			if noticeCause == CauseInterrupted {
+				noticeCause = CauseOwnerRevoked
+			}
 			nctx, ncancel := context.WithTimeout(context.Background(), cfg.terminalNoticeTimeout())
-			_ = hs.NotifyOwnerRevoked(nctx, chosen.cause, chosen.detail)
+			_ = hs.NotifyOwnerRevoked(nctx, noticeCause, chosen.detail)
 			ncancel()
 		}
-		barrierErr = hs.Revoke(chosen.code)
+		_ = hs.Close()
+		closeReport = hs.CloseReport()
 	} else {
 		barrierErr = bridge.Revoke(chosen.code)
+		closeReport = tunnel.CloseReport{
+			Cause:          tunnel.CloseCause(chosen.cause),
+			Phase:          dialPhase,
+			FallbackReason: dialFallback,
+			SetupMS:        time.Since(dialStart).Milliseconds(),
+		}.Sanitized()
 	}
 	closeBarrier()
 
@@ -945,22 +1033,25 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 
 	endedAt := cfg.now().UTC()
+	reportCopy := closeReport
 	recordCleanupErr(AppendHistory(cfg.StateDir, HistoryEntry{
-		Timestamp: endedAt.Format(time.RFC3339),
-		LeaseID:   tk.LeaseID,
-		Serial:    tk.Serial,
-		Model:     granted.model,
-		Fence:     tk.Fence,
-		Rights:    granted.rights,
-		CallerFP:  callerFP,
-		Broker:    inv.BrokerURL,
-		Cause:     chosen.cause,
-		Detail:    chosen.detail,
-		StartedAt: granted.startedAt.Format(time.RFC3339),
-		EndedAt:   endedAt.Format(time.RFC3339),
-		ExpiresAt: granted.expiresWall.Format(time.RFC3339),
+		Timestamp:   endedAt.Format(time.RFC3339),
+		LeaseID:     tk.LeaseID,
+		Serial:      tk.Serial,
+		Model:       granted.model,
+		Fence:       tk.Fence,
+		Rights:      granted.rights,
+		CallerFP:    callerFP,
+		Broker:      inv.BrokerURL,
+		Path:        string(closeReport.Path),
+		Cause:       string(closeReport.Cause),
+		Detail:      chosen.detail,
+		CloseReport: &reportCopy,
+		StartedAt:   granted.startedAt.Format(time.RFC3339),
+		EndedAt:     endedAt.Format(time.RFC3339),
+		ExpiresAt:   granted.expiresWall.Format(time.RFC3339),
 	}))
-	recordCleanupErr(provStore.AppendAudit(provider.AuditEntry{
+	recordCleanupErr(store.AppendAudit(cfg.StateDir, store.AuditEntry{
 		Event:                   "lend_ended",
 		HostID:                  "lend-local",
 		Approver:                cfg.ownerName(),
@@ -974,13 +1065,14 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		Profile:                 string(pol.Profile),
 		EffectiveRights:         []string{string(granted.rights)},
 		DeviceActionAttribution: "none",
-		Detail:                  chosen.cause,
-	}))
+		Detail:                  string(closeReport.Cause),
+	}, cfg.now))
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()
 	_ = bridge.Close()
 
+	resReport := closeReport
 	res := WorkerResult{
 		Granted:       true,
 		LeaseID:       tk.LeaseID,
@@ -990,8 +1082,10 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		Rights:        granted.rights,
 		CallerFP:      callerFP,
 		Broker:        inv.BrokerURL,
-		TerminalCause: chosen.cause,
+		Path:          string(closeReport.Path),
+		TerminalCause: string(closeReport.Cause),
 		Detail:        chosen.detail,
+		CloseReport:   &resReport,
 		StartedAt:     granted.startedAt.Format(time.RFC3339),
 		EndedAt:       endedAt.Format(time.RFC3339),
 		ExpiresAt:     granted.expiresWall.Format(time.RFC3339),
@@ -1001,6 +1095,27 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		return res, cleanupErr
 	}
 	return res, nil
+}
+
+func closedDetailForCause(c tunnel.CloseCause) string {
+	switch c {
+	case tunnel.CauseLivenessLost:
+		return "liveness watchdog timed out"
+	case tunnel.CauseBrokerClosed:
+		return "relay broker closed connection"
+	case tunnel.CausePathNegotiationLost:
+		return "path negotiation lost"
+	case tunnel.CauseInterrupted:
+		return "interrupted"
+	case tunnel.CauseExpired:
+		return "lease deadline reached"
+	case tunnel.CauseOwnerRevoked:
+		return "owner revoked"
+	case tunnel.CauseCallerReleased:
+		return "caller released"
+	default:
+		return "transport error"
+	}
 }
 
 // IsRIDLocked reports whether err indicates that another local worker already

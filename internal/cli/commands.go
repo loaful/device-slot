@@ -33,11 +33,10 @@ func BuildFor(program string) *registry.Registry {
 	}
 	if program != registry.LegacyProgram {
 		verbs = append(verbs, devtoolsVerb(program))
-		verbs = append(verbs, remoteVerbs(program)...)
+		verbs = append(verbs, brokerVerbs(program)...)
 		verbs = append(verbs, lendVerbs(program)...)
 		verbs = append(verbs, borrowVerbs(program)...)
-		verbs = append(verbs, urlHandlerVerb(program))
-		groups = append(remoteGroups(), lendGroup(), borrowGroup())
+		groups = append(brokerGroups(), lendGroup(), borrowGroup())
 		groups = append(groups, registry.Group{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"})
 	}
 	r := &registry.Registry{

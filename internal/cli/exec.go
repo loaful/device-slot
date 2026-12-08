@@ -32,13 +32,6 @@ var allLeaseEnvKeys = []string{
 	"IOS_DEVICE_UDID",
 }
 
-// sensitiveExecEnvKeys are stripped from every exec child environment so
-// caller credentials never leak to untrusted child commands (Goal 05 S6).
-var sensitiveExecEnvKeys = []string{
-	"DEVICE_SLOT_TSNET_AUTH_KEY",
-	"TS_AUTHKEY",
-}
-
 func execVerb(program string) *registry.Verb {
 	flags := []registry.Flag{
 		{Name: "platform", Kind: registry.FlagString, Input: sanitize.Platform, Help: "select a slot platform: android or ios"},
@@ -51,20 +44,6 @@ func execVerb(program string) *registry.Verb {
 		{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial, simulator UDID, or devicectl identifier"},
 		{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
-		{Name: "transport", Kind: registry.FlagString, Input: sanitize.Transport, Default: string(slot.TransportLocal), Help: "lease transport mode: local, auto, p2p, or relay (remote iOS and remote emulators fail closed with capability_unsupported)"},
-		{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "relay broker URL for remote Android exec (or set DEVICE_SLOT_BROKER)"},
-		{Name: "host", Kind: registry.FlagString, Input: sanitize.ID, Help: "target device-host identifier for remote exec"},
-		{Name: "host-pub", Kind: registry.FlagString, Input: sanitize.Base64, Help: "pinned base64 32-byte Ed25519 host public key (or DEVICE_SLOT_HOST_PUB; required for remote exec and --device-code)"},
-		{Name: "executor", Kind: registry.FlagString, Input: sanitize.ID, Help: "host-enrolled executor profile name for remote exec"},
-		{Name: "mux", Kind: registry.FlagString, Input: sanitize.Mux, Help: "remote tunnel multiplexer override: yamux or conn-per-stream"},
-		{Name: "direct-discovery-timeout", Kind: registry.FlagDuration, Default: "5s", MinDur: 100 * time.Millisecond, MaxDur: 30 * time.Second, Help: "bounded wait for a direct UDP underlay path before failing (p2p) or falling back to wss relay (auto)"},
-		{Name: "tsnet-control-url", Kind: registry.FlagString, Input: sanitize.URL, Help: "optional Tailscale control plane URL for caller direct transport (or DEVICE_SLOT_TSNET_CONTROL_URL)"},
-		{Name: "tsnet-state-dir", Kind: registry.FlagString, Input: sanitize.Path, Help: "persistent caller tsnet node state directory (omitted for diskless/ephemeral callers)"},
-		{Name: "tsnet-ephemeral", Kind: registry.FlagBool, Help: "join tailnet with in-memory ephemeral node state only (enrolled callers; leaves zero node state on disk after exit)"},
-		{Name: "transport-report", Kind: registry.FlagString, Input: sanitize.PathOrDash, Help: "optional file path (or '-' for stderr) to emit final JSON transport evidence (meta.transport) after child exit without altering child stdout or exit code"},
-		{Name: "device-code", Kind: registry.FlagBool, Help: "request host owner device-code approval (memory-only ticket; off TTY requires explicit --wait)"},
-		{Name: "replace-lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "incumbent lease_id for host-owner-approved replacement (--device-code only)"},
-		{Name: "replace-fence", Kind: registry.FlagUint64, Min: 1, Help: "incumbent fence generation paired with --replace-lease (--device-code only)"},
 		{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5 (h5 requires --scoped)"},
 		{Name: "scoped", Kind: registry.FlagBool, Help: "run Android child against a per-lease scoped ADB adapter socket (sets ADB_SERVER_SOCKET, enforces allowlist and lease deadline)"},
 		{Name: "enrolled-pkg", Kind: registry.FlagString, Input: sanitize.Packages, Help: "comma-separated Android package names authorized for --profile h5 WebView DevTools (requires --scoped)"},
@@ -175,15 +154,6 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 		enrolledPkgs = strings.Split(enrolledRaw, ",")
 	}
 
-	if !env.Legacy {
-		isRemote := in.Bool("device-code") ||
-			in.Str("broker") != "" ||
-			((sel.transport == "relay" || sel.transport == "p2p" || sel.transport == "auto" || sel.transport == string(slot.TransportRemote)) && resolveBrokerURL(env, "") != "")
-		if isRemote {
-			return runExecRemote(env, in, sel, tail, enrolledPkgs, chromeDevTools)
-		}
-	}
-
 	resolvedPath, err := execrun.ResolveExecutable(tail[0], env.Cwd, env.Getenv("PATH"))
 	if err != nil {
 		return registry.Result{}, err
@@ -219,7 +189,7 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Kind:            sel.kind,
 		Serial:          sel.serial,
 		DeviceSet:       sel.deviceSet,
-		Transport:       sel.transport,
+		Transport:       string(slot.TransportLocal),
 		Profile:         slot.Profile(in.Str("profile")),
 		ProfileExplicit: in.Given("profile"),
 		Owner:           owner,
@@ -399,13 +369,12 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return nil
 	}
 
-	strip := make([]string, 0, len(allLeaseEnvKeys)+len(sensitiveExecEnvKeys))
+	strip := make([]string, 0, len(allLeaseEnvKeys))
 	for _, k := range allLeaseEnvKeys {
 		if _, keep := inject[k]; !keep {
 			strip = append(strip, k)
 		}
 	}
-	strip = append(strip, sensitiveExecEnvKeys...)
 
 	childExit, err := execrun.Run(resolvedPath, execrun.Request{
 		Command:   tail,

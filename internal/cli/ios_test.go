@@ -411,52 +411,19 @@ func TestIOSPhysicalDeviceDiscoveryLeaseRenewReleaseAndExecEndToEnd(t *testing.T
 
 func TestIOSRemoteRefusedViaCLI(t *testing.T) {
 	sb := newSandbox(t)
-	simSet := filepath.Join(sb.tmp, "sim-set")
-	simID := "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
-	physID := "F1C710A1-81F7-4BAA-8F11-102030405060"
-
-	makeFakeXcrun(t, sb.xcrunDir, fakeXcrunOpts{
-		simJSON:       fmt.Sprintf(`{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-0","platform":"iOS"}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":%q,"name":"iPhone 17 Pro","state":"Booted","isAvailable":true}]}}`, simID),
-		devicectlJSON: fmt.Sprintf(`{"info":{"outcome":"success","jsonVersion":4},"result":{"devices":[{"identifier":%q,"connectionProperties":{"pairingState":"paired","tunnelState":"connected"},"deviceProperties":{"name":"Lab iPhone"},"hardwareProperties":{"deviceType":"iPhone","platform":"iOS","reality":"physical","udid":"00008140-0001"}}]}}`, physID),
-	})
-	iosEnv := map[string]string{"DEVICE_SLOT_SIMULATOR_SET": simSet}
-
-	cases := [][]string{
-		{"lease", "--platform", "ios", "--transport", "remote", "--owner", "caller"},
-		{"lease", "--platform", "ios", "--transport", "auto", "--owner", "caller"},
-		{"lease", "--platform", "ios", "--transport", "p2p", "--owner", "caller"},
-		{"lease", "--platform", "ios", "--transport", "relay", "--owner", "caller"},
-		{"lease", "--simulator", "--transport", "remote", "--owner", "caller"},
-		{"lease", "--slot", simID, "--transport", "remote", "--owner", "caller"},
-		{"lease", "--slot", physID, "--transport", "p2p", "--owner", "caller"},
-		{"lease", "--takeover", "--platform", "ios", "--slot", simID, "--replace-lease", "sl-1", "--replace-fence", "1", "--transport", "remote", "--owner", "caller"},
-		{"exec", "--platform", "ios", "--transport", "remote", "--", "true"},
-		{"exec", "--simulator", "--transport", "relay", "--", "true"},
-		{"exec", "--slot", physID, "--transport", "remote", "--", "true"},
-	}
-	for _, args := range cases {
-		code, out, errOut := sb.runDeviceSlot(args, "", iosEnv)
-		if code != 5 {
-			t.Fatalf("%v exit = %d, want 5 (out=%q err=%q)", args, code, out, errOut)
-		}
-		errObj := asMap(t, parseJSONStrict(t, out, errOut)["error"])
-		if errObj["code"] != "capability_unsupported" {
-			t.Fatalf("%v error code = %v, want capability_unsupported", args, errObj["code"])
-		}
-		details := asMap(t, errObj["details"])
-		if details["platform"] != "ios" {
-			t.Fatalf("%v error details.platform = %v, want ios", args, details["platform"])
-		}
-	}
-
-	// Config-declared remote iOS slot fails closed even with default --transport local.
+	// Config-declared remote iOS slot fails closed with capability_unsupported.
 	cfgPath := filepath.Join(sb.tmp, "remote-ios-config.json")
 	if err := os.WriteFile(cfgPath, []byte(`{"slots":[{"serial":"SIM-REMOTE-99","platform":"ios","kind":"simulator","transport":"remote"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut := sb.runDeviceSlot([]string{"lease", "--slot", "SIM-REMOTE-99", "--owner", "caller"}, "", map[string]string{"DEVICE_SLOT_CONFIG": cfgPath})
-	if code != 5 || asMap(t, parseJSONStrict(t, out, errOut)["error"])["code"] != "capability_unsupported" {
-		t.Fatalf("config remote iOS refusal = (code=%d, out=%q, err=%q), want exit 5 capability_unsupported", code, out, errOut)
+	for _, args := range [][]string{
+		{"lease", "--slot", "SIM-REMOTE-99", "--owner", "caller"},
+		{"exec", "--slot", "SIM-REMOTE-99", "--", "true"},
+	} {
+		code, out, errOut := sb.runDeviceSlot(args, "", map[string]string{"DEVICE_SLOT_CONFIG": cfgPath})
+		if code != 5 || asMap(t, parseJSONStrict(t, out, errOut)["error"])["code"] != "capability_unsupported" {
+			t.Fatalf("%v config remote iOS refusal = (code=%d, out=%q, err=%q), want exit 5 capability_unsupported", args, code, out, errOut)
+		}
 	}
 
 	// Zero leases or fences created by any remote refusal.
@@ -532,7 +499,7 @@ func TestIOSSelectorValidationAndLegacyAdbSlotIsolation(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("adb-slot lease --help failed: code=%d out=%q err=%q", code, out, errOut)
 	}
-	for _, forbidden := range []string{"--platform", "--simulator", "--device-set", "--transport"} {
+	for _, forbidden := range []string{"--platform", "--simulator", "--device-set"} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("adb-slot lease --help unexpectedly advertised %q:\n%s", forbidden, out)
 		}

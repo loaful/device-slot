@@ -1,21 +1,18 @@
-// Worker entry point: mounts the routing-only device-slot broker under
-// PATH_PREFIX (default /slot), serves the static `/open` approval page itself,
-// and forwards every other route to its Durable Object.
-// TLS terminates at Cloudflare's edge; authentication happens inside the
-// WebSocket (Ed25519 challenge-response) exactly as with the Go broker.
+// Worker entry point: mounts the routing-only click-to-lend broker under
+// PATH_PREFIX (default /slot), serves the static `/open` bridge page itself,
+// and forwards `/healthz`, `/v1/status`, `/v1/lend`, and `/v1/data` to their
+// Durable Objects.
 
-import { CONTROL_OBJECT_NAME, Env, lendMaxWaitMsFrom, normalizePrefix } from "./config";
-import { jsonResponse, rejectNonWebSocket, textError } from "./control";
+import { Env, LEDGER_OBJECT_NAME, lendMaxWaitMsFrom, normalizePrefix } from "./config";
+import { Code, isValidID, jsonResponse, rejectNonWebSocket, textError } from "./http";
 import { OPEN_PAGE_HEADERS, OPEN_PAGE_HTML, OPEN_PAGE_QUERY_ERROR } from "./openpage";
-import { Code, isValidID } from "./wire";
 
-export { ControlBroker } from "./control";
 export { DataChannel } from "./data";
+export { ChannelLedger } from "./ledger";
 
-const CONTROL_ROUTES = new Set(["/healthz", "/v1/status", "/v1/auth/login", "/v1/auth/logout", "/v1/auth/status", "/v1/control"]);
+const LEDGER_ROUTES = new Set(["/healthz", "/v1/status"]);
 const LEND_RID_RE = /^[0-9a-f]{32}$/;
 const LEND_EXP_RE = /^[1-9][0-9]{0,18}$/;
-
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -24,9 +21,9 @@ export default {
     if (!url.pathname.startsWith(prefix + "/")) return textError(404, "404 page not found");
     const route = url.pathname.slice(prefix.length);
     if (route === "/open") return openPage(request, url);
-    if (CONTROL_ROUTES.has(route)) {
-      const stub = env.CONTROL.get(env.CONTROL.idFromName(CONTROL_OBJECT_NAME));
-      return stub.fetch(new Request(`https://control.internal${route}${url.search}`, request));
+    if (LEDGER_ROUTES.has(route)) {
+      const stub = env.LEDGER.get(env.LEDGER.idFromName(LEDGER_OBJECT_NAME));
+      return stub.fetch(new Request(`https://ledger.internal${route}${url.search}`, request));
     }
     if (route === "/v1/data") return handleData(request, env, url);
     if (route === "/v1/lend") return handleLend(request, env, url);
@@ -35,10 +32,10 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 /**
- * `/open`: the static approval page (internal/broker/openpage.go). It reads
- * the request only from the URL fragment, which never reaches the Worker, so
- * it is served here without waking either Durable Object, and any query is
- * refused with a fixed message that echoes nothing.
+ * `/open`: the static bridge page (internal/broker/openpage.go). It reads the
+ * invitation only from the URL fragment, which never reaches the Worker, so it
+ * is served here without waking any Durable Object, and any query is refused
+ * with a fixed message that echoes nothing.
  */
 function openPage(request: Request, url: URL): Response {
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -64,8 +61,8 @@ async function handleData(request: Request, env: Env, url: URL): Promise<Respons
   if (!isValidID(leaseID) || !isValidID(channel) || (role !== "host" && role !== "caller")) {
     return jsonResponse(400, { ok: false, code: Code.InvalidInput, error: "invalid lease_id, channel, or role" });
   }
-  const control = env.CONTROL.get(env.CONTROL.idFromName(CONTROL_OBJECT_NAME));
-  if (!(await control.admitData())) {
+  const ledger = env.LEDGER.get(env.LEDGER.idFromName(LEDGER_OBJECT_NAME));
+  if (!(await ledger.admitData())) {
     return jsonResponse(429, { ok: false, code: Code.ResourceLocked, error: "broker active data channel limit reached" });
   }
   const key = `${leaseID}/${channel}`;
@@ -74,8 +71,8 @@ async function handleData(request: Request, env: Env, url: URL): Promise<Respons
 }
 
 /**
- * `/v1/lend`: caller-first hibernating rendezvous on the existing DataChannel
- * class under disjoint keys `/lend/<rid>`. Enforces strict query validation,
+ * `/v1/lend`: caller-first hibernating rendezvous on the DataChannel class
+ * under disjoint keys `/lend/<rid>`. Enforces strict query validation,
  * WebSocket upgrade, rate/active/pending caps, and an absolute wait deadline
  * capped at 10 minutes before dispatching to DataChannel.
  */
@@ -136,8 +133,8 @@ async function handleLend(request: Request, env: Env, url: URL): Promise<Respons
   const bad = rejectNonWebSocket(request);
   if (bad) return bad;
 
-  const control = env.CONTROL.get(env.CONTROL.idFromName(CONTROL_OBJECT_NAME));
-  const admit = await control.admitLend(role);
+  const ledger = env.LEDGER.get(env.LEDGER.idFromName(LEDGER_OBJECT_NAME));
+  const admit = await ledger.admitLend(role);
   if (!admit.ok) {
     return jsonResponse(429, { ok: false, code: Code.ResourceLocked, error: admit.error });
   }

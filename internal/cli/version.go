@@ -57,7 +57,7 @@ type UpdateCheck struct {
 }
 
 var (
-	nativeCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "local_ios_leasing", "persisted_fence", "generation_takeover", "one_shot_exec", "scoped_adb_adapter", "devtools_proxy", "relay_tunnel", "direct_tsnet_transport", "routing_broker", "device_code_approval", "executor_trust_gate"}
+	nativeCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "local_ios_leasing", "persisted_fence", "generation_takeover", "one_shot_exec", "scoped_adb_adapter", "devtools_proxy", "relay_tunnel", "routing_broker"}
 	legacyCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "persisted_fence", "generation_takeover", "one_shot_exec"}
 )
 

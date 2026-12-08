@@ -17,14 +17,11 @@ import (
 
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/adbadapter"
-	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/cli"
 	"github.com/loaful/device-slot/internal/envelope"
-	"github.com/loaful/device-slot/internal/isolation"
 	"github.com/loaful/device-slot/internal/lend"
-	"github.com/loaful/device-slot/internal/provider"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -153,8 +150,8 @@ func TestLendSetupCLIIdempotentIsolatedAndTruthfulADBHealth(t *testing.T) {
 	if !strings.Contains(out, `"changed":true`) || strings.Contains(out, "emulator-5554") || !strings.Contains(out, `"state":"unauthorized"`) {
 		t.Fatalf("unexpected lend setup output: %s", out)
 	}
-	if _, err := os.Stat(filepath.Join(provider.ProviderDir(state), "config.json")); !os.IsNotExist(err) {
-		t.Fatalf("lend setup wrote v1 provider/config.json")
+	if _, err := os.Stat(filepath.Join(state, "provider", "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("lend setup wrote provider/config.json")
 	}
 
 	// 3. Re-running identical setup is idempotent (changed: false).
@@ -275,7 +272,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 	// and consent prompt renders exact spec §6 disclosure + unauthorized hint.
 	t.Run("non_consent_inputs_cancel_silently_and_render_spec_text", func(t *testing.T) {
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell getprop", lend.CallerOfferOptions{})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell getprop", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 		link, err := sec.DirectURL()
 		if err != nil {
 			t.Fatal(err)
@@ -350,7 +347,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 	// matching lend stop revokes cleanly -> history populated -> zero sockets!
 	t.Run("tty_grant_status_stale_stop_and_real_stop", func(t *testing.T) {
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 		link, err := sec.DirectURL()
 		if err != nil {
 			t.Fatal(err)
@@ -412,9 +409,13 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
 			ExpectedHostPub:    g.HostPubKey,
 			DisklessX25519Priv: sec.CallerDataPriv,
-		}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+		}, tunnel.MuxConfig{DialData: dialer})
 		if err != nil {
 			t.Fatalf("DialCallerTransport: %v", err)
+		}
+		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
+			_ = tr.Close()
+			t.Fatalf("SendCommit: %v", err)
 		}
 		revNotice := make(chan tunnel.TerminalNotice, 1)
 		rs := tunnel.NewRemoteSessionWithOptions(g.Ticket, tr, tunnel.RemoteSessionOptions{
@@ -593,9 +594,8 @@ func TestLendStatusReadOnlyAndLegacyAdbSlotExcludesLend(t *testing.T) {
 	}
 }
 
-func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
+func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 	_, brokerURL := startFakeCLILendBroker(t)
-	wsBrokerURL := "ws" + strings.TrimPrefix(brokerURL, "http")
 	adbPort, _ := startFakeCLILendUpstream(t, "USB-EXCL-CLI")
 	state := shortCLIDir(t, "ds-lexcl-st-")
 	home := shortCLIDir(t, "ds-lexcl-hm-")
@@ -630,71 +630,8 @@ func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
 		return code, out.String()
 	}
 
-	// Start a real pool-mode provider.Daemon on the SAME stateDir + broker!
-	pStore, err := provider.OpenStore(state, time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pStore.EnsureHostIdentity("mac-excl-1"); err != nil {
-		t.Fatal(err)
-	}
-	callerPub, callerPriv, err := tunnel.GenerateEd25519Keypair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pStore.EnrollPrincipal("ci-bot", callerPub, "owner"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pStore.EnrollExecutor(provider.ExecutorProfile{
-		Name:  "iso-ci",
-		Trust: isolation.TrustIsolatedNetwork,
-		Slots: []string{"USB-EXCL-CLI"},
-		IsolationReport: &isolation.ProbeReport{
-			Executor:                "iso-ci",
-			TestedAt:                "2026-12-07T12:00:00Z",
-			TestedBy:                "owner",
-			InboundSocketIsolated:   true,
-			InboundLoopbackIsolated: true,
-			OutboundReverseIsolated: true,
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	daemon, err := provider.NewDaemon(provider.DaemonConfig{
-		StateDir:     state,
-		HostID:       "mac-excl-1",
-		BrokerURL:    wsBrokerURL,
-		DialUpstream: adbbridge.DefaultUpstreamDialer(adbPort),
-		Slots: []provider.HostSlot{{
-			Serial:   "USB-EXCL-CLI",
-			Platform: "android",
-			Kind:     "physical",
-			Online:   true,
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := daemon.Start(ctx); err != nil {
-		_ = daemon.Close()
-		t.Fatal(err)
-	}
-	defer daemon.Close()
-	if err := daemon.WaitBrokerConnected(ctx); err != nil {
-		t.Fatal(err)
-	}
-	rc, err := provider.DialRemoteClient(ctx, provider.RemoteClientConfig{
-		BrokerURL:       wsBrokerURL,
-		Principal:       "ci-bot",
-		PrivKey:         callerPriv,
-		ExpectedHostPub: daemon.HostPubKey(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rc.Close()
 
 	// 1. Hold USB-EXCL-CLI with local `device-slot lease` -> lend accept refused!
 	code, out := runCLI(nil, "", "--json", "lease", "--slot", "USB-EXCL-CLI", "--owner", "local-agent", "--ttl", "2m")
@@ -702,7 +639,7 @@ func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
 		t.Fatalf("local lease exit %d: %s", code, out)
 	}
 	sec1, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-	offer1, _ := lend.NewCallerOffer(sec1, lend.RightsDebug, time.Minute, "", lend.CallerOfferOptions{})
+	offer1, _ := lend.NewCallerOffer(sec1, lend.RightsDebug, time.Minute, "", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 	link1, _ := sec1.DirectURL()
 	w1 := make(chan struct{}, 2)
 	offer1.OnWaiting = func() {
@@ -732,10 +669,9 @@ func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
 		t.Fatalf("local release exit %d: %s", code, out)
 	}
 
-	// 2. Live lend holds USB-EXCL-CLI -> local lease, local exec, AND pool serve
-	// remote Acquire MUST ALL fail with held_by_other!
+	// 2. Live lend holds USB-EXCL-CLI -> local lease and local exec MUST fail with no_free_slot!
 	sec2, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-	offer2, _ := lend.NewCallerOffer(sec2, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{})
+	offer2, _ := lend.NewCallerOffer(sec2, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 	link2, _ := sec2.DirectURL()
 	w2 := make(chan struct{}, 2)
 	offer2.OnWaiting = func() {
@@ -771,9 +707,13 @@ func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
 	tr2, err := tunnel.DialCallerTransport(ctx, g2.Ticket, tunnel.CallerAuth{
 		ExpectedHostPub:    g2.HostPubKey,
 		DisklessX25519Priv: sec2.CallerDataPriv,
-	}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer2})
+	}, tunnel.MuxConfig{DialData: dialer2})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := tr2.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
+		_ = tr2.Close()
+		t.Fatalf("SendCommit: %v", err)
 	}
 	rs2 := tunnel.NewRemoteSession(g2.Ticket, tr2)
 	defer rs2.Close()
@@ -789,17 +729,8 @@ func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
 	if code != 5 || decodeEnv(t, out).Error.Code != string(envelope.CodeNoFreeSlot) {
 		t.Fatalf("local exec during live lend = (%d, %s), want no_free_slot", code, out)
 	}
-	// Verify pool serve (provider.Daemon) remote Acquire refused with held_by_other!
-	if _, aerr := rc.Acquire(ctx, "mac-excl-1", provider.SignedControlRequest{
-		Slot:     "USB-EXCL-CLI",
-		Executor: "iso-ci",
-		Profile:  adbproto.ProfileFull,
-		TTLSec:   60,
-	}); aerr == nil || envelope.As(aerr).Code != envelope.CodeHeldByOther {
-		t.Fatalf("pool serve Acquire during live lend = %v, want held_by_other", aerr)
-	}
 
-	// Stop live lend via `lend stop` -> now pool serve Acquire SUCCEEDS with higher fence!
+	// Stop live lend via `lend stop` -> subsequent local lease succeeds with strictly higher fence!
 	code, out = runCLI(nil, "", "--json", "lend", "stop", "USB-EXCL-CLI")
 	if code != 0 {
 		t.Fatalf("lend stop exit %d: %s", code, out)
@@ -808,45 +739,18 @@ func TestLendSameSlotExclusivityWithLocalLeaseExecAndPoolServe(t *testing.T) {
 		t.Fatalf("lend accept 2 exit %d, want 0", ac)
 	}
 
-	poolGrant, err := rc.Acquire(ctx, "mac-excl-1", provider.SignedControlRequest{
-		Slot:     "USB-EXCL-CLI",
-		Executor: "iso-ci",
-		Profile:  adbproto.ProfileFull,
-		TTLSec:   60,
-	})
-	if err != nil {
-		t.Fatalf("pool serve Acquire after lend stop: %v", err)
+	code, out = runCLI(nil, "", "--json", "lease", "--slot", "USB-EXCL-CLI", "--owner", "post-lend", "--ttl", "1m")
+	if code != 0 {
+		t.Fatalf("local lease after lend stop exit %d: %s", code, out)
 	}
-	if poolGrant.Ticket.Fence <= g2.Ticket.Fence {
-		t.Fatalf("pool fence %d did not advance past lend fence %d", poolGrant.Ticket.Fence, g2.Ticket.Fence)
+	var afterLease struct {
+		Fence uint64 `json:"fence"`
 	}
-
-	// 3. While pool serve holds USB-EXCL-CLI, lend accept Grant MUST fail with held_by_other!
-	sec3, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-	offer3, _ := lend.NewCallerOffer(sec3, lend.RightsDebug, time.Minute, "", lend.CallerOfferOptions{})
-	link3, _ := sec3.DirectURL()
-	w3 := make(chan struct{}, 2)
-	offer3.OnWaiting = func() {
-		select {
-		case w3 <- struct{}{}:
-		default:
-		}
+	if err := json.Unmarshal(decodeEnv(t, out).Data, &afterLease); err != nil {
+		t.Fatal(err)
 	}
-	offer3Ctx, offer3Cancel := context.WithCancel(ctx)
-	go func() { _, _ = offer3.WaitForGrant(offer3Ctx, nil) }()
-	<-w3
-
-	code, out = runCLI(lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
-		return lend.ConsentSelection{Action: lend.ActionGrant, Serial: "USB-EXCL-CLI", Rights: lend.RightsDebug, TTL: 30 * time.Second}, nil
-	}), link3+"\n", "--json", "lend", "accept")
-	offer3Cancel()
-	if code != 5 || decodeEnv(t, out).Error.Code != string(envelope.CodeHeldByOther) {
-		t.Fatalf("lend accept over pool serve lease = (%d, %s), want held_by_other", code, out)
-	}
-
-	// Release pool serve lease cleanly.
-	if _, err := rc.Release(ctx, "mac-excl-1", "USB-EXCL-CLI", poolGrant.Ticket.LeaseID, poolGrant.Ticket.Fence); err != nil {
-		t.Fatalf("pool release: %v", err)
+	if afterLease.Fence <= g2.Ticket.Fence {
+		t.Fatalf("local fence %d did not advance past lend fence %d", afterLease.Fence, g2.Ticket.Fence)
 	}
 }
 

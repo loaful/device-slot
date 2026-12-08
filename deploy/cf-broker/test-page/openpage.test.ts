@@ -12,10 +12,6 @@ interface Vector {
   link: string;
 }
 
-const VECTORS: Vector[] = JSON.parse(
-  readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../../internal/broker/testdata/openpage_vectors.json"), "utf8"),
-).vectors;
-
 const V2_VECTORS: Vector[] = JSON.parse(
   readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../../internal/broker/testdata/openpage_v2_vectors.json"), "utf8"),
 ).vectors;
@@ -91,7 +87,6 @@ function load(hash: string, search: string, opts?: LoadOptions) {
     "lead-text": makeEl(),
     open: makeEl({ hidden: false, href: "#" }),
     "hint-p1": makeEl(),
-    "hint-p2": makeEl(),
     "hint-p3": makeEl(),
     invalid: makeEl({ hidden: true }),
     "invalid-heading": makeEl(),
@@ -192,35 +187,20 @@ describe("/open page script", () => {
     expect(OPEN_PAGE_HTML).not.toContain("prefers-color-scheme:dark");
     expect(OPEN_PAGE_HTML).not.toContain("prefers-color-scheme: dark");
     expect(OPEN_PAGE_HTML).not.toContain("—");
+    expect(OPEN_PAGE_HTML).not.toContain("provider url-handler");
+    expect(OPEN_PAGE_HTML).not.toContain("device-slot://approve");
   });
 
-  it("opens exactly the link the provider builds, and refuses what the provider refuses", () => {
-    expect(VECTORS.length).toBeGreaterThanOrEqual(20);
+  it("refuses retired v1 approve fragments without opening anything", () => {
+    const v1Hash = "#v=1&host=mac-01&req=apr-0123456789ab&code=ABCD-EFGH-JKMN-PQRS";
     const { approvalLink } = load("", "");
-    for (const v of VECTORS) expect(approvalLink(v.hash, v.search), v.name).toBe(v.link);
-  });
-
-  it("opens a valid link at once, offers it on the button, and drops the fragment from history", () => {
-    const v = VECTORS.find((x) => x.name === "canonical")!;
-    const page = load(v.hash, v.search);
-    expect(page.location.href).toBe(v.link);
-    expect(page.navigations).toEqual([v.link]);
-    expect(page.elements.open!.href).toBe(v.link);
-    expect(page.elements.ready!.hidden).toBe(false);
-    expect(page.elements.invalid!.hidden).toBe(true);
+    expect(approvalLink(v1Hash, "")).toBe("");
+    const page = load(v1Hash, "");
+    expect(page.navigations).toEqual([]);
+    expect(page.elements.open!.href).toBe("#");
+    expect(page.elements.ready!.hidden).toBe(true);
+    expect(page.elements.invalid!.hidden).toBe(false);
     expect(page.replaced).toEqual(["/slot/open"]);
-  });
-
-  it("opens nothing for a refused fragment", () => {
-    for (const v of VECTORS.filter((x) => x.link === "")) {
-      const page = load(v.hash, v.search);
-      expect(page.location.href, v.name).toBe(`https://broker.test/slot/open${v.search}${v.hash}`);
-      expect(page.navigations, v.name).toEqual([]);
-      expect(page.elements.open!.href, v.name).toBe("#");
-      expect(page.elements.ready!.hidden, v.name).toBe(true);
-      expect(page.elements.invalid!.hidden, v.name).toBe(false);
-      expect(page.replaced, v.name).toEqual(["/slot/open"]);
-    }
   });
 
   it("maps valid v2 lend fragments to device-slot://lend and refuses invalid ones", () => {
@@ -310,7 +290,7 @@ describe("/open page script", () => {
     expect(invPage.elements["invalid-text"]!.textContent).toContain("incomplete or malformed");
   });
 
-  it("locks the launch control across the full cooldown (including after handoff), ignores stale blur after timeout, and uses accurate v1/v2 handoff copy", () => {
+  it("locks the launch control across the full cooldown (including after handoff), ignores stale blur after timeout, and uses accurate v2 handoff copy", () => {
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
     const page = load(ok.hash, "");
 
@@ -396,18 +376,5 @@ describe("/open page script", () => {
     expect(blurPage.elements.open!.disabled).toBe(false);
     blurPage.elements.open!.click();
     expect(blurPage.navigations).toEqual([ok.link, ok.link]);
-
-    // S3 regression: v1 approve handoff copy names the native macOS dialog (not a browser page) in both zh and en
-    const v1 = VECTORS.find((x) => x.name === "canonical")!;
-    const v1Page = load(v1.hash, v1.search);
-    expect(v1Page.navigations).toEqual([v1.link]);
-    v1Page.triggerBlur();
-    expect(v1Page.elements["status-text"]!.textContent).toBe("已在 Mac 上打开 device-slot");
-    expect(v1Page.elements["lead-text"]!.textContent).toContain("原生授权对话框");
-    expect(v1Page.elements["lead-text"]!.textContent).not.toContain("浏览器");
-    v1Page.elements["lang-en"]!.click();
-    expect(v1Page.elements["status-text"]!.textContent).toBe("Opened device-slot on your Mac");
-    expect(v1Page.elements["lead-text"]!.textContent).toContain("native approval dialog");
-    expect(v1Page.elements["lead-text"]!.textContent).not.toContain("browser");
   });
 });

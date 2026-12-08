@@ -34,11 +34,9 @@ func TestApproverScriptsCompile(t *testing.T) {
 	}
 }
 
-// TestApproverAppletRunsCLIWithArgv executes the compiled applet's handler
-// (loaded by osascript, so LaunchServices is never involved) against a fake
-// CLI: the link arrives as one argv item, however hostile, the state root
-// comes from the binding file, and a non-approval URL starts nothing.
-func TestApproverAppletRunsCLIWithArgv(t *testing.T) {
+// TestApproverAppletRefusesV1ApproveLinks proves the retired v1
+// device-slot://approve?... branch and non-lend URLs are refused and launch nothing.
+func TestApproverAppletRefusesV1ApproveLinks(t *testing.T) {
 	skipUnlessDarwin(t)
 	dir := t.TempDir()
 	scpt := filepath.Join(dir, "main.scpt")
@@ -51,9 +49,8 @@ func TestApproverAppletRunsCLIWithArgv(t *testing.T) {
 		t.Fatal(err)
 	}
 	outFile := filepath.Join(dir, "argv.txt")
-	pwned := filepath.Join(dir, "pwned")
 	cliPath := filepath.Join(dir, "fake-cli")
-	script := "#!/bin/sh\n{ for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; echo \"STATE=$DEVICE_SLOT_STATE_DIR\"; echo \"PATH=$PATH\"; } > " + outFile + "\n"
+	script := "#!/bin/sh\necho ran > " + outFile + "\n"
 	if err := os.WriteFile(cliPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -74,33 +71,17 @@ func TestApproverAppletRunsCLIWithArgv(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	link := `device-slot://approve?v=1&host=h&req=apr-0123456789ab&code=x"; touch ` + pwned + `; echo "`
-	if got := call(link); got != "started" {
-		t.Fatalf("approveLink = %q", got)
-	}
-	var got []byte
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got, _ = os.ReadFile(outFile)
-		if strings.Contains(string(got), "PATH=") || time.Now().After(deadline) {
-			break
+	for _, link := range []string{
+		"device-slot://approve?v=1&host=h&req=apr-0123456789ab&code=ABCD-EFGH-JKMN-PQRS",
+		"https://example.com/approve",
+	} {
+		if got := call(link); got != "refused" {
+			t.Fatalf("approveLink(%q) = %q, want refused", link, got)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	want := "[provider]\n[approve]\n[--gui]\n[--url]\n[" + link + "]\nSTATE=/tmp/state root\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
-	if string(got) != want {
-		t.Fatalf("fake CLI saw:\n%s\nwant:\n%s", got, want)
-	}
-	if _, err := os.Stat(pwned); !os.IsNotExist(err) {
-		t.Fatal("the link was run through a shell")
-	}
-	_ = os.Remove(outFile)
-	if got := call("https://example.com/approve"); got != "refused" {
-		t.Fatalf("non-approval URL: %q", got)
 	}
 	time.Sleep(200 * time.Millisecond)
 	if _, err := os.Stat(outFile); !os.IsNotExist(err) {
-		t.Fatal("a non-approval URL started the CLI")
+		t.Fatal("a refused URL started the CLI")
 	}
 }
 

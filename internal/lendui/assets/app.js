@@ -77,6 +77,7 @@
       dtActiveFp: "请求方密钥指纹 (C)",
       dtActiveRights: "已授权限",
       dtActiveLease: "租约与代际",
+      dtActivePath: "连接路径",
       dtActiveKA: "防休眠状态",
       activeFoot1: "关闭此标签页不会中断借出，直到到期或对方释放。随时可从访达打开 ",
       activeFoot2: " 重新查看本页。",
@@ -134,6 +135,36 @@
           heading: "借出已到期",
           summary: function (dev) {
             return dev ? ("已到达截止时间，" + dev + " 的借出已自动结束。") : "已到达借出截止时间。";
+          }
+        },
+        liveness_lost: {
+          heading: "连接已超时断开",
+          summary: function () {
+            return "加密通道在 30 秒内未收到对端存活确认，本次借出已自动结束。";
+          }
+        },
+        path_negotiation_lost: {
+          heading: "路径协商失败",
+          summary: function () {
+            return "未能在超时前完成数据路径协商，本次借出已中止。";
+          }
+        },
+        transport_error: {
+          heading: "传输连接异常",
+          summary: function () {
+            return "加密传输通道发生异常，本次借出已结束。";
+          }
+        },
+        broker_closed: {
+          heading: "中继已关闭连接",
+          summary: function () {
+            return "中继服务关闭了本次会话通道，本次借出已结束。";
+          }
+        },
+        interrupted: {
+          heading: "会话已中断",
+          summary: function () {
+            return "本次借出已被本地信号中断并撤销。";
           }
         },
         disconnected: {
@@ -277,6 +308,7 @@
       dtActiveFp: "Caller key fingerprint (C)",
       dtActiveRights: "Rights",
       dtActiveLease: "Lease / Fence",
+      dtActivePath: "Data path",
       dtActiveKA: "Keep-awake",
       activeFoot1: "Closing this tab keeps the lend running until the deadline or caller release. Open ",
       activeFoot2: " from Finder to reopen this page.",
@@ -334,6 +366,36 @@
           heading: "Lend expired",
           summary: function (dev) {
             return dev ? ("The deadline passed and lending " + dev + " ended automatically.") : "The lend deadline passed.";
+          }
+        },
+        liveness_lost: {
+          heading: "Connection timed out",
+          summary: function () {
+            return "No authenticated peer liveness acknowledgement arrived within 30 s, so the lend ended.";
+          }
+        },
+        path_negotiation_lost: {
+          heading: "Path negotiation failed",
+          summary: function () {
+            return "The data path could not be negotiated before the timeout, so the lend aborted.";
+          }
+        },
+        transport_error: {
+          heading: "Transport error",
+          summary: function () {
+            return "The encrypted transport closed unexpectedly and the lend ended.";
+          }
+        },
+        broker_closed: {
+          heading: "Relay closed connection",
+          summary: function () {
+            return "The relay broker closed the session and the lend ended.";
+          }
+        },
+        interrupted: {
+          heading: "Interrupted",
+          summary: function () {
+            return "The lend was interrupted and revoked.";
           }
         },
         disconnected: {
@@ -413,6 +475,10 @@
     tls_pin_failed: true,
     superseded: true,
     busy: true,
+    liveness_lost: true,
+    path_negotiation_lost: true,
+    transport_error: true,
+    broker_closed: true,
     disconnected: true,
     failed: true
   };
@@ -925,6 +991,7 @@
     setText("dt-active-fp", c.dtActiveFp);
     setText("dt-active-rights", c.dtActiveRights);
     setText("dt-active-lease", c.dtActiveLease);
+    setText("dt-active-path", c.dtActivePath);
     setText("dt-active-ka", c.dtActiveKA);
     setText("active-foot-p1", c.activeFoot1);
     setText("active-foot-p2", c.activeFoot2);
@@ -1371,6 +1438,7 @@
       var effRights = act.rights || st.requested_rights || "";
       setText("active-rights", effRights === "debug" ? c.rightsDebugShort : (effRights === "info" ? c.rightsInfoShort : effRights));
       setText("active-lease", c.leaseFence(act.lease_id, act.fence));
+      setText("active-path", act.path || "relay");
 
       var kaText = c.kaOff;
       if (st.keep_awake_active) {

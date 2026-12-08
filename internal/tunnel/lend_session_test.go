@@ -463,8 +463,8 @@ func TestDataWebSocketPingDetectsHalfOpenDeadLink(t *testing.T) {
 	brokerURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/slot"
 	upstream := startLendTestUpstream(t, "USB-LEND-1", nil)
 	_, _, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
-		tunnel.MuxConfig{PingInterval: 30 * time.Millisecond, PingGrace: 200 * time.Millisecond},
-		tunnel.MuxConfig{PingInterval: 30 * time.Millisecond, PingGrace: 200 * time.Millisecond},
+		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 120 * time.Millisecond, DataAckTimeout: 200 * time.Millisecond}},
+		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 120 * time.Millisecond, DataAckTimeout: 200 * time.Millisecond}},
 		tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
 		nil, nil, 2*time.Minute,
 	)
@@ -550,8 +550,8 @@ func TestDataWebSocketPingDetectsHalfOpenDeadLink(t *testing.T) {
 
 	freezeBrokerURL := "ws" + strings.TrimPrefix(freezeServer.URL, "http") + "/slot"
 	_, _, rsFrozen, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, freezeBrokerURL, upstream.dialer(),
-		tunnel.MuxConfig{PingInterval: 40 * time.Millisecond, PingGrace: 80 * time.Millisecond},
-		tunnel.MuxConfig{PingInterval: 40 * time.Millisecond, PingGrace: 80 * time.Millisecond},
+		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 40 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
+		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 40 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
 		tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
 		nil, nil, 2*time.Minute,
 	)
@@ -591,8 +591,8 @@ func TestDataWebSocketPingDetectsHalfOpenDeadLink(t *testing.T) {
 		}()
 		pBrokerURL := "ws" + strings.TrimPrefix(pts.URL, "http") + "/slot"
 		_, _, rsPart, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, pBrokerURL, upstream.dialer(),
-			tunnel.MuxConfig{PingInterval: 30 * time.Millisecond, PingGrace: 80 * time.Millisecond},
-			tunnel.MuxConfig{PingInterval: 30 * time.Millisecond, PingGrace: 80 * time.Millisecond},
+			tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
+			tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
 			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
@@ -693,8 +693,11 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		}
 		select {
 		case got := <-relCh:
-			if got.LeaseID != tk.LeaseID || got.Fence != tk.Fence || got.Reason != "confirmed" {
+			if got.LeaseID != tk.LeaseID || got.Fence != tk.Fence || got.Cause != string(tunnel.CauseCallerReleased) {
 				t.Fatalf("unexpected notice: %+v", got)
+			}
+			if got.Reason != "" {
+				t.Fatalf("ctl terminal notice must not carry peer free text, got reason=%q", got.Reason)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatalf("missing host callback")
@@ -765,10 +768,11 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		}
 	})
 
-	// 4 (S2): Connected silent peer (broker partitioned while outer sockets stay
-	// alive): NotifyOwnerRevoked must NOT block waiting for a peer ACK, so host
-	// teardown proceeds immediately instead of consuming the full ctx timeout.
-	t.Run("silent_connected_peer_does_not_delay_owner_revoke", func(t *testing.T) {
+	// 4 (spec §5.3): Connected silent peer (broker partitioned while outer sockets
+	// stay alive): Host runs RevokeDataBarrier FIRST (device access closed), then
+	// NotifyOwnerRevoked waits bounded by ctx for terminal_ack and returns
+	// unconfirmed (context.DeadlineExceeded) without exceeding ctx.
+	t.Run("silent_connected_peer_bounded_unconfirmed_after_barrier", func(t *testing.T) {
 		sbs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
 		if err != nil {
 			t.Fatal(err)
@@ -779,7 +783,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			sts.Close()
 		}()
 		sBrokerURL := "ws" + strings.TrimPrefix(sts.URL, "http") + "/slot"
-		_, hs, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, sBrokerURL, upstream.dialer(),
+		bridge, hs, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, sBrokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
 			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
@@ -790,16 +794,26 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		// or ACKs owner_revoked.
 		sbs.SetPartition(true)
 		hs.EndAdmission()
+		if err := hs.RevokeDataBarrier(envelope.CodePreempted); err != nil {
+			t.Fatalf("RevokeDataBarrier: %v", err)
+		}
+		if !bridge.IsRevoked() {
+			t.Fatalf("bridge must already be revoked before NotifyOwnerRevoked runs")
+		}
 		start := time.Now()
-		nctx, ncancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		_ = hs.NotifyOwnerRevoked(nctx, "owner_revoked", "stopped")
+		nctx, ncancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		nerr := hs.NotifyOwnerRevoked(nctx, "owner_revoked", "stopped")
 		ncancel()
 		elapsed := time.Since(start)
-		if elapsed >= 250*time.Millisecond {
-			t.Fatalf("NotifyOwnerRevoked waited %v for silent peer ACK (want immediate return after write)", elapsed)
+		if nerr == nil {
+			t.Fatalf("NotifyOwnerRevoked returned nil on partitioned silent peer (want unconfirmed error)")
 		}
-		if err := hs.Revoke(envelope.CodePreempted); err != nil {
-			t.Fatalf("Revoke: %v", err)
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("NotifyOwnerRevoked exceeded ctx bound: %v", elapsed)
+		}
+		if err := hs.Close(); err != nil {
+			// Close may surface already-closed ctl error; ignore.
+			_ = err
 		}
 	})
 
@@ -927,14 +941,14 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 				Ticket:      tk,
 				HostPriv:    hostPriv,
 				HostEphPriv: hostEph,
-			}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialData})
+			}, tunnel.MuxConfig{DialData: dialData})
 		}()
 		go func() {
 			defer wg.Done()
 			callerTr, cErr = tunnel.DialCallerTransport(ctx, tk, tunnel.CallerAuth{
 				ExpectedHostPub:    hostPub,
 				DisklessX25519Priv: callerEph,
-			}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialData})
+			}, tunnel.MuxConfig{DialData: dialData})
 		}()
 		wg.Wait()
 		if hErr != nil || cErr != nil {
@@ -972,7 +986,8 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		})
 		defer rs.Close()
 
-		// Wrong lease_id and wrong fence for caller_released (caller -> host).
+		// Data-lane smux streams must NEVER accept terminal ops (terminal RPCs
+		// live exclusively on the independent ctl lane, spec §5.3).
 		for _, bad := range []map[string]any{
 			{"op": "caller_released", "lease_id": "sl-other", "fence": tk.Fence},
 			{"op": "caller_released", "lease_id": tk.LeaseID, "fence": tk.Fence + 1},
@@ -986,12 +1001,11 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			}
 			resp := readRawRPC(st)
 			_ = st.Close()
-			if ok, _ := resp["ok"].(bool); ok || resp["code"] != string(envelope.CodeFenceMismatch) {
-				t.Fatalf("bad caller_released %v got %v, want fence_mismatch", bad, resp)
+			if ok, _ := resp["ok"].(bool); ok {
+				t.Fatalf("data-lane caller_released %v unexpectedly succeeded: %v", bad, resp)
 			}
 		}
 
-		// Wrong lease_id and wrong fence for owner_revoked (host -> caller).
 		for _, bad := range []map[string]any{
 			{"op": "owner_revoked", "lease_id": "sl-other", "fence": tk.Fence},
 			{"op": "owner_revoked", "lease_id": tk.LeaseID, "fence": tk.Fence + 1},
@@ -1005,8 +1019,8 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			}
 			resp := readRawRPC(st)
 			_ = st.Close()
-			if ok, _ := resp["ok"].(bool); ok || resp["code"] != string(envelope.CodeFenceMismatch) {
-				t.Fatalf("bad owner_revoked %v got %v, want fence_mismatch", bad, resp)
+			if ok, _ := resp["ok"].(bool); ok {
+				t.Fatalf("data-lane owner_revoked %v unexpectedly succeeded: %v", bad, resp)
 			}
 		}
 

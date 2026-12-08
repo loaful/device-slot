@@ -642,7 +642,7 @@ func remoteUnsupportedError(program, requestedTransport string, plat Platform, s
 		envelope.CodeCapabilityUnsupported,
 		"remote lease transport %q is not supported; only local transport is available",
 		requestedTransport,
-	).WithHint("use --transport local (the default)").
+	).WithHint("use a local device slot or click-to-lend (`borrow`)").
 		WithNextAction(program + " ls").
 		WithDetails(details)
 }

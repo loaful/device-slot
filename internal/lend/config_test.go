@@ -9,7 +9,6 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
-	"github.com/loaful/device-slot/internal/provider"
 )
 
 func TestLendConfigReadOnlyStrictAtomicAndIsolatedFromV1(t *testing.T) {
@@ -54,9 +53,9 @@ func TestLendConfigReadOnlyStrictAtomicAndIsolatedFromV1(t *testing.T) {
 	if err != nil || changed {
 		t.Fatalf("SaveConfig idempotent = (%v, %v), want (false, nil)", changed, err)
 	}
-	// Never writes v1 provider/config.json.
-	if _, err := os.Stat(filepath.Join(provider.ProviderDir(stateDir), "config.json")); !os.IsNotExist(err) {
-		t.Fatalf("lend.SaveConfig touched v1 provider/config.json: %v", err)
+	// Never creates or touches a legacy provider/config.json.
+	if _, err := os.Stat(filepath.Join(stateDir, "provider", "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("lend.SaveConfig touched provider/config.json: %v", err)
 	}
 
 	loaded, existed, err := lend.LoadConfig(stateDir)

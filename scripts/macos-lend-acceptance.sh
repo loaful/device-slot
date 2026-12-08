@@ -90,7 +90,7 @@ echo '  brew install loaful/tap/device-slot && device-slot lend setup --broker "
 ask "One-line install" "Did the one-line install + lend setup succeed on a stock Mac with Gatekeeper enabled (no unexpected Gatekeeper block)?"
 run_cmd "lend setup --dry-run" "$DS" --json lend setup --broker "$BROKER" --dry-run
 run_cmd "lend setup" "$DS" --json lend setup --broker "$BROKER"
-run_cmd "provider url-handler status" "$DS" --json provider url-handler status
+run_cmd "lend setup --dry-run (post-setup idempotency)" "$DS" --json lend setup --broker "$BROKER" --dry-run
 ask "lend setup & applet" "Did lend setup install/verify ~/Applications/device-slot Approver.app, report GUI adb health, and record keep_awake=true?"
 
 say "2. Chat click on the web link (web_url) and direct link (direct_url)"

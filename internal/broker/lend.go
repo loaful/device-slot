@@ -22,16 +22,23 @@ var (
 	lendExpRe = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 )
 
+const (
+	lendStatePending int32 = iota
+	lendStatePaired
+	lendStateExpired
+)
+
 type pendingLendChannel struct {
-	rid        string
-	generation uint64
-	deadline   time.Time
+	rid            string
+	generation     uint64
+	deadline       time.Time
+	pairedDeadline time.Time
 
 	callerWS *websocket.Conn
 	host     atomic.Pointer[websocket.Conn]
 	ready    chan struct{}
 	expired  chan struct{}
-	paired   atomic.Bool
+	state    atomic.Int32 // lendStatePending -> lendStatePaired | lendStateExpired
 	done     chan struct{}
 
 	readyOnce  sync.Once
@@ -281,14 +288,15 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 
 	spliceCtx, spliceCancel := context.WithCancel(context.Background())
 	pc := &pendingLendChannel{
-		rid:          rid,
-		generation:   s.lendGen.Add(1),
-		deadline:     deadline,
-		ready:        make(chan struct{}),
-		expired:      make(chan struct{}),
-		done:         make(chan struct{}),
-		spliceCtx:    spliceCtx,
-		spliceCancel: spliceCancel,
+		rid:            rid,
+		generation:     s.lendGen.Add(1),
+		deadline:       deadline,
+		pairedDeadline: deadline.Add(s.cfg.LendPairedGrace),
+		ready:          make(chan struct{}),
+		expired:        make(chan struct{}),
+		done:           make(chan struct{}),
+		spliceCtx:      spliceCtx,
+		spliceCancel:   spliceCancel,
 	}
 	s.pendingLendInFlight++
 	// Hold activeLend during WebSocket upgrade so a racing peer cannot collide.
@@ -346,7 +354,7 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 		for {
 			msgType, raw, rerr := ws.Read(pc.spliceCtx)
 			if rerr != nil {
-				if pc.paired.Load() {
+				if pc.state.Load() == lendStatePaired {
 					pc.closeWith(websocket.StatusNormalClosure, "peer closed")
 				} else {
 					pc.spliceCancel()
@@ -382,14 +390,28 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 		pc.spliceCancel()
 		return
 	case <-timer.C:
-		s.removePendingLend(rid, pc)
-		// Abort even if a host already claimed pc and is mid-upgrade (S2-7):
-		// the caller closes promptly at deadline and the late host cleans up
-		// without publishing an expired pair.
-		pc.signalExpired()
-		pc.closeWith(websocket.StatusNormalClosure, "lend wait timed out")
-		<-callerReadDone
-		return
+		// Atomically arbitrate offer expiry vs host pairing (G3-A11): only
+		// abort if this channel has not already transitioned to lendStatePaired.
+		if pc.state.CompareAndSwap(lendStatePending, lendStateExpired) {
+			s.removePendingLend(rid, pc)
+			// Abort even if a host already claimed pc and is mid-upgrade (S2-7):
+			// the caller closes promptly at deadline and the late host cleans up
+			// without publishing an expired pair.
+			pc.signalExpired()
+			pc.closeWith(websocket.StatusNormalClosure, "lend wait timed out")
+			<-callerReadDone
+			return
+		}
+		// Host won the atomic transition to paired: wait for ready signal and
+		// honor the paired post-expiry grace window.
+		select {
+		case <-pc.ready:
+		case <-s.closeCh:
+			pc.spliceCancel()
+			_ = ws.CloseNow()
+			<-callerReadDone
+			return
+		}
 	case <-s.closeCh:
 		s.removePendingLend(rid, pc)
 		pc.spliceCancel()
@@ -404,8 +426,8 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 		return
 	}
 
-	if pc.paired.Load() {
-		rem := pc.deadline.Sub(s.cfg.Now())
+	if pc.state.Load() == lendStatePaired {
+		rem := pc.pairedDeadline.Sub(s.cfg.Now())
 		if rem <= 0 {
 			pc.closeWith(websocket.StatusPolicyViolation, "lend channel lifetime reached")
 		} else {
@@ -493,9 +515,9 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid stri
 		_ = hostWS.CloseNow()
 	}()
 
-	// Recheck expiry/abort after Accept in case the invitation deadline elapsed
-	// while the host WebSocket upgrade was in flight (S2-7).
-	if pc.spliceCtx.Err() != nil || !s.cfg.Now().Before(pc.deadline) {
+	// Recheck expiry/abort after Accept and atomically claim paired state so
+	// offer expiry and pairing can never race (S2-7, G3-A11).
+	if pc.spliceCtx.Err() != nil || !s.cfg.Now().Before(pc.deadline) || !pc.state.CompareAndSwap(lendStatePending, lendStatePaired) {
 		pc.signalReady()
 		cleanupActive()
 		_ = hostWS.Close(websocket.StatusNormalClosure, "lend wait timed out")
@@ -504,7 +526,6 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid stri
 	}
 
 	pc.host.Store(hostWS)
-	pc.paired.Store(true)
 	pc.signalReady()
 	defer cleanupActive()
 
@@ -521,7 +542,7 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid stri
 }
 
 func (s *Server) forwardLendFrame(pc *pendingLendChannel, dir string, dst *websocket.Conn, msgType websocket.MessageType, raw []byte) bool {
-	if !s.cfg.Now().Before(pc.deadline) {
+	if !s.cfg.Now().Before(pc.pairedDeadline) {
 		pc.closeWith(websocket.StatusPolicyViolation, "lend channel lifetime reached")
 		return false
 	}

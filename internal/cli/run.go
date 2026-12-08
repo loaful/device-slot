@@ -54,6 +54,10 @@ type Process struct {
 	// suppression. Main never sets it; the shipped binary always requires real
 	// termios ECHO suppression before prompting for an invitation link.
 	AllowSyntheticTTY bool
+	// DirectProvider optionally overrides the direct ICE/QUIC provider in Go
+	// tests (e.g. injecting a loopback or fault-injected transport.Net). When
+	// nil, internal/cli wires p2p.NewProvider() at the composition root.
+	DirectProvider lend.DirectProvider
 }
 
 type cliServices struct {
@@ -66,6 +70,7 @@ type cliServices struct {
 	lendPresenter     lend.Presenter
 	allowSyntheticTTY bool
 	nowMono           func() time.Duration
+	directProvider    lend.DirectProvider
 }
 
 func servicesOf(env *registry.Env) cliServices {
@@ -269,7 +274,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {

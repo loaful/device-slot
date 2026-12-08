@@ -48,20 +48,7 @@ func (h *Handle) Release() error {
 	return err
 }
 
-// ServeLockPath returns <stateDir>/serve.lock, the lifetime single-instance
-// flock for pool-mode `provider serve` (never unlinked so concurrent starters
-// always synchronize on the same inode).
-func ServeLockPath(stateDir string) string {
-	return filepath.Join(stateDir, "serve.lock")
-}
-
-// TryAcquireServe takes a non-blocking lifetime exclusive flock on
-// <stateDir>/serve.lock without ever unlinking it. If another live `provider
-// serve` already holds the lock, it returns CodeResourceLocked immediately.
-func TryAcquireServe(stateDir string) (*Handle, error) {
-	return TryAcquireNamed(stateDir, "serve.lock", "another provider serve instance is already running for this state directory")
-}
-
+// ServeLockPath/TryAcquireServe removed when Pool mode retired.
 // TryAcquireNamed takes a non-blocking exclusive flock on
 // <stateDir>/<filename>, creating stateDir (0700) and the lock file (0600) as
 // needed. The file is never unlinked on Release so flock serialization stays

@@ -14,8 +14,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/loaful/device-slot/internal/tsnetdirect"
 )
 
 var (
@@ -33,7 +31,7 @@ func testBinaries(t *testing.T) (deviceSlotBin, adbSlotBin string) {
 			return
 		}
 		bin := filepath.Join(dir, "device-slot")
-		cmd := exec.Command("go", "build", "-tags", tsnetdirect.SelectedBuildTags, "-o", bin, "../../cmd/device-slot")
+		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/device-slot")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			builtBinErr = fmt.Errorf("go build failed: %v\n%s", err, out)
@@ -1341,7 +1339,7 @@ func TestAdbSlotParityAgainstDrainedLegacyStateRoot(t *testing.T) {
 		}
 
 		// 6. Legacy adb-slot stays Android-only: rejects native-only verbs and never invokes xcrun.
-		for _, forbidden := range [][]string{{"devtools"}, {"provider", "status"}, {"broker", "status"}, {"auth", "status"}} {
+		for _, forbidden := range [][]string{{"devtools"}, {"unpark", "USB-TEST"}, {"broker", "status"}, {"lend", "status"}, {"borrow"}} {
 			code, _, _ = runNoStateOverride(t, asBin, forbidden, home, xdg, fakeADB, xcrunDir, nil)
 			if code != 2 {
 				t.Fatalf("legacy adb-slot %v exited %d, want 2", forbidden, code)

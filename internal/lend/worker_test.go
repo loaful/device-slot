@@ -24,7 +24,6 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lock"
-	"github.com/loaful/device-slot/internal/provider"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -251,20 +250,30 @@ func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string
 	expiresWall := time.Unix(grant.Ticket.ExpiresAtUnix, 0).UTC()
 	ttl := expiresWall.Sub(time.Unix(grant.Ticket.IssuedAtUnix, 0).UTC())
 	dl := tunnel.NewDualDeadline(grant.Ticket.LeaseID, expiresWall, ttl, nowFn, nowMono)
+	ctlDL := dl.WithGrace(tunnel.DefaultCtlTerminalGrace)
 	tr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{
 		ExpectedHostPub:    grant.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
 		CheckDeadline:      dl.Check,
+		CtlCheckDeadline:   ctlDL.Check,
 	}, tunnel.MuxConfig{
-		Mode:          tunnel.MuxYamux,
-		DialData:      dialer,
-		Now:           nowFn,
-		PingInterval:  50 * time.Millisecond,
-		PingGrace:     150 * time.Millisecond,
-		CheckDeadline: dl.Check,
+		DialData:         dialer,
+		Now:              nowFn,
+		NowMono:          nowMono,
+		CheckDeadline:    dl.Check,
+		CtlCheckDeadline: ctlDL.Check,
+		Watchdog: tunnel.WatchdogConfig{
+			CtlIdleTimeout: 50 * time.Millisecond,
+			CtlAckTimeout:  150 * time.Millisecond,
+			DataAckTimeout: 300 * time.Millisecond,
+		},
 	})
 	if err != nil {
 		t.Fatalf("DialCallerTransport: %v", err)
+	}
+	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
+		_ = tr.Close()
+		t.Fatalf("SendCommit: %v", err)
 	}
 	rs := tunnel.NewRemoteSessionWithOptions(grant.Ticket, tr, opts)
 	return rs, tr
@@ -296,6 +305,7 @@ func TestWorkerUntrustedBrokerZeroDialAndZeroFiles(t *testing.T) {
 	inv := sec.Invitation()
 	presenterCalled := false
 	_, err = lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{"https://trusted.example.com/slot"},
 		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
@@ -364,6 +374,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	// Attempt 1: Cancel silently (rid stays unconsumed!).
 	var seenDevices []lend.DeviceOption
 	_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
+		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
 		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -395,13 +406,17 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	}, 1)
 	go func() {
 		r, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
-			PingInterval:      50 * time.Millisecond,
-			PingGrace:         150 * time.Millisecond,
+			Watchdog: tunnel.WatchdogConfig{
+				CtlIdleTimeout: 50 * time.Millisecond,
+				CtlAckTimeout:  150 * time.Millisecond,
+				DataAckTimeout: 300 * time.Millisecond,
+			},
 			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				return lend.ConsentSelection{
 					Action: lend.ActionGrant,
@@ -501,6 +516,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		w1Done := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -518,6 +534,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 
 		// Concurrent second worker for same rid MUST be refused immediately!
 		_, dupErr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -578,6 +595,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		inv := sec.Invitation()
 		// Empty rights in ConsentSelection MUST fail closed (never default to full).
 		_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -596,6 +614,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		wDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -674,6 +693,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 		<-waiting
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -695,7 +715,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 	t.Run("audit_failure_rolls_back_lease_keeps_fence", func(t *testing.T) {
 		stateDir := shortWorkerDir(t, "ds-lw-aud-")
 		// Make audit.jsonl an unwritable directory so AppendAudit fails.
-		if err := os.MkdirAll(provider.AuditLogPath(stateDir), 0o700); err != nil {
+		if err := os.MkdirAll(store.AuditLogPath(stateDir), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
@@ -713,6 +733,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 		<-waiting
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -778,6 +799,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		}, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -832,11 +854,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		if err != nil || len(hist) != 1 {
 			t.Fatalf("expected exactly 1 history entry from simultaneous termination, got (%d, %v)", len(hist), err)
 		}
-		ps, err := provider.OpenStore(stateDir, nowWall)
-		if err != nil {
-			t.Fatal(err)
-		}
-		audits, err := ps.ReadAudit()
+		audits, err := store.ReadAudit(stateDir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -888,6 +906,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		wDone := make(chan lend.WorkerResult, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -966,6 +985,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		wDone := make(chan lend.WorkerResult, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1042,6 +1062,7 @@ func TestWorkerFailedAcceptRollsBackPoolLease(t *testing.T) {
 	}()
 
 	_, err = lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
 		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1141,6 +1162,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1233,6 +1255,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1266,7 +1289,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	if strings.Contains(string(histBytes), rawLink) {
 		t.Fatalf("history.jsonl persisted caller-controlled release reason")
 	}
-	audBytes, err := os.ReadFile(provider.AuditLogPath(stateDir))
+	audBytes, err := os.ReadFile(store.AuditLogPath(stateDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1337,6 +1360,7 @@ func TestWorkerRejectsPhoneDisappearingOrReconnectingUnderPoolLock(t *testing.T)
 			wErrCh := make(chan error, 1)
 			go func() {
 				_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+					Transport:         lend.TransportRelay,
 					StateDir:          stateDir,
 					ConfiguredBrokers: []string{brokerURL},
 					DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
@@ -1423,6 +1447,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 	wDone := make(chan wRes, 1)
 	go func() {
 		r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1500,6 +1525,7 @@ func TestWorkerRIDLockTimeoutPreservesInodeWithoutUnlink(t *testing.T) {
 	wDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:           lend.TransportRelay,
 			StateDir:            stateDir,
 			ConfiguredBrokers:   []string{brokerURL},
 			DiscoverDevices:     func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1598,6 +1624,7 @@ func TestWorkerPublishFailureUnblocksControlHandlerAndCleansPartialLease(t *test
 	done := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1729,6 +1756,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	wDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
@@ -1810,6 +1838,7 @@ func TestWorkerAnchorsOfferDualDeadlineBeforeOnRIDLocked(t *testing.T) {
 
 	var cleaned atomic.Bool
 	_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
 		Now:               nowFn,

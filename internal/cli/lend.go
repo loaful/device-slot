@@ -46,19 +46,25 @@ func lendVerbs(program string) []*registry.Verb {
 				{Name: "adb-path", Kind: registry.FlagString, Input: sanitize.Path, Help: "record an explicit absolute path to the adb binary for lend discovery"},
 				{Name: "clear-adb-path", Kind: registry.FlagBool, Help: "clear a previously recorded adb_path"},
 				{Name: "max-ttl", Kind: registry.FlagDuration, MinDur: lend.MinLeaseTTL, MaxDur: lend.MaxLeaseTTL, Help: "maximum duration this host will grant per lend (default 30m, hard cap 2h)"},
+				{Name: "transport", Kind: registry.FlagString, Input: sanitize.Name, Help: "default owner transport policy persisted in lend/config.json: auto (default), direct, or relay"},
+				{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "local STUN server URI (stun:host[:port]) persisted in lend/config.json and enabling STUN; never accepted from peer"},
+				{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering on this host (persisted in lend/config.json; cannot be combined with --stun)"},
 				{Name: "keep-awake", Kind: registry.FlagString, Input: sanitize.Name, Help: "default keep-awake checkbox state on the macOS lend page: on (default) or off"},
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install, and adb health without writing"},
+				{Name: "uninstall", Kind: registry.FlagBool, Help: "macOS: unregister and remove ~/Applications/device-slot Approver.app without modifying lend/config.json"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install/uninstall, and adb health without writing"},
 			},
 			Guardrails: []string{
-				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned) and, on macOS, ~/Applications/device-slot Approver.app; never writes v1 provider/config.json",
+				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned) and, on macOS, ~/Applications/device-slot Approver.app",
 				"validates broker URLs strictly (https/wss, no userinfo/query/fragment; loopback http/ws for tests)",
 				"on macOS checks adb as a GUI-launched process sees it and records a working non-standard adb_path automatically; --dry-run reports adb health and never fails only because adb is missing",
 				"off macOS, the applet section reports capability_unsupported with next_action while cross-platform config and adb health still succeed",
+				"--uninstall removes only a marker-verified device-slot Approver.app bundle on macOS and cannot be combined with config-mutating flags",
 				"rerunning with identical settings and a healthy applet reports changed: false",
 			},
 			Examples: []string{
 				program + " lend setup --broker https://relay.example.com/slot",
 				program + " lend setup --broker https://relay.example.com/slot --keep-awake off --dry-run",
+				program + " lend setup --uninstall",
 			},
 			Run:  runLendSetup,
 			Text: textLendSetup,
@@ -75,7 +81,7 @@ func lendVerbs(program string) []*registry.Verb {
 				"reads the invitation link on stdin only (never in argv) and never logs or echoes the raw link or seed I",
 				"refuses any broker not explicitly configured via `lend setup --broker <url>` with zero DNS, dial, or redirects",
 				"requires interactive terminal consent (or --gui on macOS opening the ephemeral 127.0.0.1 lend page after TLS + Request verification); no flag, env var, or config key bypasses consent",
-				"lists only physical Android phones (no emulator-*, no iOS), shares pool.lock and monotonic fences with local leases and provider serve, and exits cleanly with zero workers/listeners/sockets left",
+				"lists only physical Android phones (no emulator-*, no iOS), shares pool.lock and monotonic fences with local leases, and exits cleanly with zero workers/listeners/sockets left",
 			},
 			Examples: []string{
 				program + " lend accept",
@@ -235,11 +241,85 @@ func probeNonStandardLendADB(ctx context.Context, env *registry.Env, stateDir st
 
 func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"lend", "setup"}
+	if in.Bool("uninstall") {
+		for _, conflict := range []string{"broker", "remove-broker", "adb-path", "clear-adb-path", "max-ttl", "transport", "stun", "no-stun", "keep-awake"} {
+			if in.Given(conflict) {
+				return registry.Result{}, registry.UsageFor(env.Program, path, "--uninstall cannot be combined with --%s", conflict)
+			}
+		}
+		svc := servicesOf(env)
+		if svc.mac == nil {
+			return registry.Result{}, envelope.New(
+				envelope.CodeCapabilityUnsupported,
+				"uninstalling the macOS click-to-lend applet requires macOS",
+			).WithNextAction(env.Program + " lend setup --help")
+		}
+		stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		cfg, _, err := lend.LoadConfig(stateDir)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		dry := in.Bool("dry-run")
+		actx, acancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		rep, uerr := uninstallURLHandler(actx, env, svc.mac, dry)
+		acancel()
+		if uerr != nil {
+			return registry.Result{}, uerr
+		}
+		var warnings []string
+		if dry && rep.Changed {
+			warnings = append(warnings, "dry run: nothing removed")
+		}
+		repCopy := rep
+		return registry.Result{
+			Data: lendSetupOutput{
+				ConfigPath: lend.ConfigPath(stateDir),
+				Config:     cfg,
+				KeepAwake:  cfg.EffectiveKeepAwake(),
+				Changed:    rep.Changed,
+				DryRun:     dry,
+				Applet: lendSetupApplet{
+					Supported: true,
+					Report:    &repCopy,
+				},
+			},
+			Warnings: warnings,
+		}, nil
+	}
 	if in.Given("adb-path") && in.Bool("clear-adb-path") {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--adb-path and --clear-adb-path cannot be combined")
 	}
+	if in.Given("stun") && in.Bool("no-stun") {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--stun and --no-stun cannot be combined")
+	}
 
 	// Validate all independent flags BEFORE any adb probe, lock, or disk I/O (S3).
+	var transportVal lend.TransportMode
+	if in.Given("transport") {
+		tm, terr := lend.ParseTransportMode(in.Str("transport"))
+		if terr != nil {
+			return registry.Result{}, terr
+		}
+		transportVal = tm
+	}
+	var stunURIVal string
+	var stunEnabledVal *bool
+	if in.Given("stun") {
+		normSTUN, serr := lend.ValidateSTUNURI(in.Str("stun"))
+		if serr != nil {
+			return registry.Result{}, serr
+		}
+		stunURIVal = normSTUN
+		v := true
+		stunEnabledVal = &v
+	}
+	if in.Bool("no-stun") {
+		v := false
+		stunEnabledVal = &v
+	}
 	var keepAwakeVal *bool
 	if in.Given("keep-awake") {
 		switch strings.ToLower(strings.TrimSpace(in.Str("keep-awake"))) {
@@ -316,7 +396,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		autoADBPath = probeNonStandardLendADB(context.Background(), env, stateDir)
 	}
 
-	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || keepAwakeVal != nil || autoADBPath != ""
+	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || transportVal != "" || stunURIVal != "" || stunEnabledVal != nil || keepAwakeVal != nil || autoADBPath != ""
 
 	// Serialize mutating load/merge/save under an inode-stable lock so
 	// concurrent `lend setup` calls cannot clobber each other's broker list;
@@ -347,6 +427,10 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		v := *cfg.KeepAwake
 		next.KeepAwake = &v
 	}
+	if cfg.STUN != nil {
+		v := *cfg.STUN
+		next.STUN = &v
+	}
 
 	if addBroker != "" {
 		if !slices.Contains(next.Brokers, addBroker) {
@@ -373,6 +457,19 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 	if maxTTLSec > 0 {
 		next.MaxTTLSec = maxTTLSec
+		mutated = true
+	}
+	if transportVal != "" {
+		next.Transport = transportVal
+		mutated = true
+	}
+	if stunURIVal != "" {
+		next.STUNURI = stunURIVal
+		mutated = true
+	}
+	if stunEnabledVal != nil {
+		v := *stunEnabledVal
+		next.STUN = &v
 		mutated = true
 	}
 	if keepAwakeVal != nil {
@@ -640,6 +737,12 @@ func textLendSetup(d any) string {
 		fmt.Fprintf(&b, "  brokers: %s\n", strings.Join(o.Config.Brokers, ", "))
 	}
 	fmt.Fprintf(&b, "  max_ttl: %s\n", o.Config.EffectiveMaxTTL())
+	fmt.Fprintf(&b, "  transport: %s\n", o.Config.EffectiveTransport())
+	stunStr := "on"
+	if !o.Config.EffectiveSTUN() {
+		stunStr = "off"
+	}
+	fmt.Fprintf(&b, "  stun: %s\n", stunStr)
 	keepAwakeStr := "on"
 	if !o.KeepAwake {
 		keepAwakeStr = "off"
@@ -670,6 +773,12 @@ func textLendSetup(d any) string {
 	if o.Applet.Supported && o.Applet.Report != nil {
 		r := o.Applet.Report
 		switch {
+		case r.Action == "uninstall" && o.DryRun && r.Changed:
+			fmt.Fprintf(&b, "  applet: would uninstall %s\n", r.Bundle)
+		case r.Action == "uninstall" && r.Changed:
+			fmt.Fprintf(&b, "  applet: uninstalled %s\n", r.Bundle)
+		case r.Action == "uninstall":
+			fmt.Fprintf(&b, "  applet: not installed (%s)\n", r.Bundle)
 		case o.DryRun && r.Changed:
 			fmt.Fprintf(&b, "  applet: would install %s (cli=%s)\n", r.Bundle, r.WantCLI)
 		case r.Installed && r.Changed:
@@ -869,6 +978,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 					Rights        lend.Rights `json:"rights"`
 					CallerFP      string      `json:"caller_fp"`
 					Broker        string      `json:"broker"`
+					Path          string      `json:"path,omitempty"`
 					StartedAt     string      `json:"started_at"`
 					ExpiresAt     string      `json:"expires_at"`
 					ControlSocket string      `json:"control_socket"`
@@ -881,6 +991,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 					Rights:        info.Rights,
 					CallerFP:      info.CallerFP,
 					Broker:        info.Broker,
+					Path:          info.Path,
 					StartedAt:     info.StartedAt.UTC().Format(time.RFC3339),
 					ExpiresAt:     info.ExpiresAt.UTC().Format(time.RFC3339),
 					ControlSocket: info.ControlSocket,
@@ -896,10 +1007,15 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		}
 	}
 
+	ownerSTUN := cfg.EffectiveSTUN()
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
 		StateDir:          stateDir,
 		ConfiguredBrokers: cfg.Brokers,
 		MaxTTL:            cfg.EffectiveMaxTTL(),
+		Transport:         cfg.EffectiveTransport(),
+		STUN:              &ownerSTUN,
+		STUNURI:           cfg.EffectiveSTUNURI(),
+		Direct:            directProviderFor(env),
 		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
 			return discoverLendPhysicalAndroidDevices(dctx, env, cfg, adbPort)
 		},

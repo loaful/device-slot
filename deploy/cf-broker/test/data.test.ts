@@ -1,6 +1,21 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { BASE, controlStub, eventually, Peer, status } from "./helpers";
+import {
+  dataLimitsFrom,
+  DEFAULT_LEND_PAIRED_GRACE_SEC,
+  DEFAULT_RENDEZVOUS_TIMEOUT_SEC,
+  type Env,
+  lendPairedGraceMsFrom,
+  MAX_LEND_PAIRED_GRACE_SEC,
+} from "../src/config";
+import {
+  type ChannelBudget,
+  MAX_RESERVE_BYTES,
+  MAX_RESERVE_FRAMES,
+  planForwardReservation,
+  reserveChunkSize,
+} from "../src/data";
+import { BASE, eventually, ledgerStub, Peer, status } from "./helpers";
 
 // vitest.config.ts runs this suite with small caps: MAX_ACTIVE_CHANNELS=4,
 // MAX_PENDING_RENDEZVOUS=2, RENDEZVOUS_TIMEOUT_SEC=1, DATA_MAX_FRAMES=64,
@@ -23,10 +38,10 @@ type ChannelRow = {
 };
 
 async function channelRows(): Promise<ChannelRow[]> {
-  return runInDurableObject(controlStub(), (_i, state) => state.storage.sql.exec<ChannelRow>("SELECT * FROM channels").toArray());
+  return runInDurableObject(ledgerStub(), (_i, state) => state.storage.sql.exec<ChannelRow>("SELECT * FROM channels").toArray());
 }
 
-interface ControlRPC {
+interface LedgerRPC {
   reserveChannel(k: string, g: number, e: number): boolean;
   activateChannel(k: string, g: number, e: number): boolean;
   renewChannel(k: string, g: number, e: number): boolean;
@@ -34,7 +49,7 @@ interface ControlRPC {
 }
 
 async function fillActive(n: number): Promise<void> {
-  await runInDurableObject(controlStub(), (_i, state) => {
+  await runInDurableObject(ledgerStub(), (_i, state) => {
     for (let i = 0; i < n; i++) {
       state.storage.sql.exec("INSERT INTO channels VALUES (?, 1, 1, ?)", `fill-${i}/c0`, Date.now() + 3600_000);
     }
@@ -119,47 +134,47 @@ describe("/v1/data admission", () => {
   });
 
   it("ignores reservation calls from an ended pairing attempt", async () => {
-    await runInDurableObject(controlStub(), (inst, state) => {
-      const ctl = inst as unknown as ControlRPC;
+    await runInDurableObject(ledgerStub(), (inst, state) => {
+      const ledger = inst as unknown as LedgerRPC;
       const rows = () => state.storage.sql.exec("SELECT key, gen, active FROM channels").toArray();
       const far = Date.now() + 60_000;
-      expect(ctl.reserveChannel("k/c", 1, far)).toBe(true);
-      ctl.releaseChannel("k/c", 1);
+      expect(ledger.reserveChannel("k/c", 1, far)).toBe(true);
+      ledger.releaseChannel("k/c", 1);
       // An activation that arrives after the attempt's release cannot revive it.
-      expect(ctl.activateChannel("k/c", 1, far)).toBe(false);
+      expect(ledger.activateChannel("k/c", 1, far)).toBe(false);
       expect(rows()).toEqual([]);
 
       // A newer attempt holds the key: stale calls from the older one change nothing.
-      expect(ctl.reserveChannel("k/c", 3, far)).toBe(true);
-      expect(ctl.activateChannel("k/c", 3, far)).toBe(true);
-      expect(ctl.reserveChannel("k/c", 2, far)).toBe(false);
-      ctl.releaseChannel("k/c", 2);
-      expect(ctl.renewChannel("k/c", 2, far)).toBe(false);
-      expect(ctl.activateChannel("k/c", 2, far)).toBe(false);
+      expect(ledger.reserveChannel("k/c", 3, far)).toBe(true);
+      expect(ledger.activateChannel("k/c", 3, far)).toBe(true);
+      expect(ledger.reserveChannel("k/c", 2, far)).toBe(false);
+      ledger.releaseChannel("k/c", 2);
+      expect(ledger.renewChannel("k/c", 2, far)).toBe(false);
+      expect(ledger.activateChannel("k/c", 2, far)).toBe(false);
       expect(rows()).toEqual([{ key: "k/c", gen: 3, active: 1 }]);
 
       // A newer attempt replaces a row an ended attempt failed to release.
-      expect(ctl.reserveChannel("k/c", 4, far)).toBe(true);
+      expect(ledger.reserveChannel("k/c", 4, far)).toBe(true);
       expect(rows()).toEqual([{ key: "k/c", gen: 4, active: 0 }]);
 
       // An expired pending reservation cannot be activated.
-      expect(ctl.reserveChannel("k/x", 1, Date.now() - 1)).toBe(true);
-      expect(ctl.activateChannel("k/x", 1, far)).toBe(false);
+      expect(ledger.reserveChannel("k/x", 1, Date.now() - 1)).toBe(true);
+      expect(ledger.activateChannel("k/x", 1, far)).toBe(false);
     });
   });
 
   it("renews only a live, unexpired reservation of the same attempt", async () => {
-    await runInDurableObject(controlStub(), (inst, state) => {
-      const ctl = inst as unknown as ControlRPC;
+    await runInDurableObject(ledgerStub(), (inst, state) => {
+      const ledger = inst as unknown as LedgerRPC;
       const far = Date.now() + 60_000;
-      expect(ctl.reserveChannel("r/c", 1, far)).toBe(true);
-      expect(ctl.renewChannel("r/c", 1, far)).toBe(false); // still pending
-      expect(ctl.activateChannel("r/c", 1, far)).toBe(true);
-      expect(ctl.renewChannel("r/c", 1, far + 1)).toBe(true);
+      expect(ledger.reserveChannel("r/c", 1, far)).toBe(true);
+      expect(ledger.renewChannel("r/c", 1, far)).toBe(false); // still pending
+      expect(ledger.activateChannel("r/c", 1, far)).toBe(true);
+      expect(ledger.renewChannel("r/c", 1, far + 1)).toBe(true);
       state.storage.sql.exec("UPDATE channels SET expires_ms = ?", Date.now() - 1);
-      expect(ctl.renewChannel("r/c", 1, far)).toBe(false); // lapsed: its slot may be someone else's
-      ctl.releaseChannel("r/c", 1);
-      expect(ctl.renewChannel("r/c", 1, far)).toBe(false); // released: never re-created
+      expect(ledger.renewChannel("r/c", 1, far)).toBe(false); // lapsed: its slot may be someone else's
+      ledger.releaseChannel("r/c", 1);
+      expect(ledger.renewChannel("r/c", 1, far)).toBe(false); // released: never re-created
       expect(state.storage.sql.exec("SELECT * FROM channels").toArray()).toEqual([]);
     });
   });
@@ -308,7 +323,7 @@ describe("Free-tier guardrails", () => {
   it("closes a pair whose reservation lapsed, from the alarm or on its next frame", async () => {
     const a = await pair("sl-lapse-a");
     await eventually(async () => (await status()).active_channels === 1);
-    await runInDurableObject(controlStub(), (_i, state) => {
+    await runInDurableObject(ledgerStub(), (_i, state) => {
       state.storage.sql.exec("UPDATE channels SET expires_ms = ?", Date.now() - 1);
     });
     expect(await runDurableObjectAlarm(dataStub("sl-lapse-a", "c0"))).toBe(true);
@@ -330,7 +345,7 @@ describe("Free-tier guardrails", () => {
   it("renews a live channel's reservation from the alarm", async () => {
     const { host, caller } = await pair("sl-renew");
     await eventually(async () => (await channelRows()).some((r) => r.active === 1));
-    await runInDurableObject(controlStub(), (_i, state) => {
+    await runInDurableObject(ledgerStub(), (_i, state) => {
       state.storage.sql.exec("UPDATE channels SET expires_ms = ?", Date.now() + 1000);
     });
     expect(await runDurableObjectAlarm(dataStub("sl-renew", "c0"))).toBe(true);
@@ -368,5 +383,538 @@ describe("Free-tier guardrails", () => {
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     await host.waitClosed();
     expect(host.closeReason).toBe("data channel lifetime reached");
+  });
+});
+
+async function persistedTotals(lease: string, channel: string): Promise<{ bytes: number; frames: number; last: number; phases: string[] }> {
+  return runInDurableObject(dataStub(lease, channel), (_i, state) => {
+    let bytes = 0;
+    let frames = 0;
+    let last = 0;
+    const phases: string[] = [];
+    for (const ws of state.getWebSockets()) {
+      const a = ws.deserializeAttachment() as { bytes: number; frames: number; last: number; phase: string } | null;
+      if (!a) continue;
+      bytes += a.bytes;
+      frames += a.frames;
+      if (a.last > last) last = a.last;
+      phases.push(a.phase);
+    }
+    return { bytes, frames, last, phases };
+  });
+}
+
+describe("config defaults", () => {
+  it("defaults RENDEZVOUS_TIMEOUT_SEC to 20 s and honors valid overrides", () => {
+    expect(DEFAULT_RENDEZVOUS_TIMEOUT_SEC).toBe(20);
+    expect(dataLimitsFrom({} as Env).rendezvousMs).toBe(20_000);
+    expect(dataLimitsFrom({ RENDEZVOUS_TIMEOUT_SEC: "7" } as Env).rendezvousMs).toBe(7_000);
+    expect(dataLimitsFrom({ RENDEZVOUS_TIMEOUT_SEC: "0" } as Env).rendezvousMs).toBe(20_000);
+    expect(dataLimitsFrom({ RENDEZVOUS_TIMEOUT_SEC: "-5" } as Env).rendezvousMs).toBe(20_000);
+    expect(dataLimitsFrom({ RENDEZVOUS_TIMEOUT_SEC: "not-a-number" } as Env).rendezvousMs).toBe(20_000);
+  });
+
+  it("defaults LEND_PAIRED_GRACE_SEC to 35 s, validates positive integers, and clamps to upper bound", () => {
+    expect(DEFAULT_LEND_PAIRED_GRACE_SEC).toBe(35);
+    expect(MAX_LEND_PAIRED_GRACE_SEC).toBe(300);
+    expect(lendPairedGraceMsFrom({} as Env)).toBe(35_000);
+    expect(dataLimitsFrom({} as Env).lendPairedGraceMs).toBe(35_000);
+
+    // Valid positive overrides within bound.
+    expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: "1" } as Env).lendPairedGraceMs).toBe(1_000);
+    expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: "15" } as Env).lendPairedGraceMs).toBe(15_000);
+    expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: " 60 " } as Env).lendPairedGraceMs).toBe(60_000);
+    expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: String(MAX_LEND_PAIRED_GRACE_SEC) } as Env).lendPairedGraceMs).toBe(
+      MAX_LEND_PAIRED_GRACE_SEC * 1000,
+    );
+
+    // Non-positive, empty, fractional, or non-numeric values fall back to default 35 s.
+    for (const bad of ["", "   ", "0", "-1", "-35", "3.5", "not-a-number", "Infinity"]) {
+      expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: bad } as Env).lendPairedGraceMs, bad).toBe(35_000);
+    }
+
+    // Oversized values clamp to MAX_LEND_PAIRED_GRACE_SEC.
+    expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: String(MAX_LEND_PAIRED_GRACE_SEC + 1) } as Env).lendPairedGraceMs).toBe(
+      MAX_LEND_PAIRED_GRACE_SEC * 1000,
+    );
+    expect(dataLimitsFrom({ LEND_PAIRED_GRACE_SEC: "999999" } as Env).lendPairedGraceMs).toBe(
+      MAX_LEND_PAIRED_GRACE_SEC * 1000,
+    );
+  });
+});
+
+describe("dual-channel relay (channel=data and channel=ctl)", () => {
+  it("supports concurrent data and ctl channels per lease with independent lifecycles and caps", async () => {
+    const lease = "sl-dual-1";
+    // Both channels can wait concurrently in rendezvous (MAX_PENDING_RENDEZVOUS=2).
+    const dataHost = await Peer.open(dataPath(lease, "data", "host"));
+    const ctlHost = await Peer.open(dataPath(lease, "ctl", "host"));
+    await eventually(
+      async () =>
+        (await channelRows()).filter((r) => (r.key === `${lease}/data` || r.key === `${lease}/ctl`) && r.active === 0)
+          .length === 2,
+    );
+
+    const dataCaller = await Peer.open(dataPath(lease, "data", "caller"));
+    const ctlCaller = await Peer.open(dataPath(lease, "ctl", "caller"));
+    await eventually(async () => (await status()).active_channels === 2);
+
+    const rows = await channelRows();
+    expect(rows.map((r) => `${r.key}:${r.active}`).sort()).toEqual([`${lease}/ctl:1`, `${lease}/data:1`]);
+
+    // Both channels splice independently in both directions.
+    const gotData = nextRaw(dataHost);
+    const gotCtl = nextRaw(ctlCaller);
+    dataCaller.ws.send(bin(1, 2, 3));
+    ctlHost.ws.send(bin(9, 8, 7));
+    expect(new Uint8Array((await gotData) as ArrayBuffer)).toEqual(new Uint8Array([1, 2, 3]));
+    expect(new Uint8Array((await gotCtl) as ArrayBuffer)).toEqual(new Uint8Array([9, 8, 7]));
+
+    // Exhausting the frame cap on channel=data closes only data; ctl stays open and delivers terminal messages.
+    for (let i = 0; i < 65; i++) dataCaller.ws.send(bin(i & 0xff));
+    await dataHost.waitClosed();
+    await dataCaller.waitClosed();
+    expect([dataHost.closeCode, dataHost.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+    await eventually(async () => (await status()).active_channels === 1);
+
+    const gotTerm = nextRaw(ctlCaller);
+    ctlHost.ws.send("owner_revoked");
+    expect(await gotTerm).toBe("owner_revoked");
+    const gotAck = nextRaw(ctlHost);
+    ctlCaller.ws.send("ack");
+    expect(await gotAck).toBe("ack");
+
+    ctlCaller.close();
+    await ctlHost.waitClosed();
+    await eventually(async () => (await status()).active_channels === 0);
+  });
+});
+
+describe("eviction-safe reservation planner (unit)", () => {
+  it("delivers up to exact tiny caps without eviction and reserves only remaining headroom near the cap", () => {
+    for (const maxFrames of [1, 2, 3, 5, 7, 15, 16, 17, 35, 50, 65]) {
+      const budget: ChannelBudget = { usedBytes: 0, reservedBytes: 0, usedFrames: 0, reservedFrames: 0 };
+      for (let i = 0; i < maxFrames; i++) {
+        const plan = planForwardReservation(budget, 1, 0, maxFrames);
+        expect(plan.ok, `maxFrames=${maxFrames} i=${i}`).toBe(true);
+        if (!plan.ok) break;
+        budget.reservedBytes += plan.addBytes;
+        budget.reservedFrames += plan.addFrames;
+        budget.usedBytes += 1;
+        budget.usedFrames += 1;
+        expect(budget.reservedFrames).toBeLessThanOrEqual(maxFrames);
+        expect(budget.usedFrames).toBeLessThanOrEqual(budget.reservedFrames);
+      }
+      expect(budget.usedFrames).toBe(maxFrames);
+      expect(budget.reservedFrames).toBe(maxFrames);
+      expect(planForwardReservation(budget, 1, 0, maxFrames)).toEqual({ ok: false, exceeded: "frames" });
+    }
+
+    for (const maxBytes of [1, 2, 5, 10, 17, 35, 50, 100]) {
+      const budget: ChannelBudget = { usedBytes: 0, reservedBytes: 0, usedFrames: 0, reservedFrames: 0 };
+      const step = Math.max(1, Math.floor(maxBytes / 3));
+      let sent = 0;
+      while (sent < maxBytes) {
+        const size = Math.min(step, maxBytes - sent);
+        const plan = planForwardReservation(budget, size, maxBytes, 0);
+        expect(plan.ok, `maxBytes=${maxBytes} sent=${sent} size=${size}`).toBe(true);
+        if (!plan.ok) break;
+        budget.reservedBytes += plan.addBytes;
+        budget.reservedFrames += plan.addFrames;
+        budget.usedBytes += size;
+        budget.usedFrames += 1;
+        sent += size;
+        expect(budget.reservedBytes).toBeLessThanOrEqual(maxBytes);
+        expect(budget.usedBytes).toBeLessThanOrEqual(budget.reservedBytes);
+      }
+      expect(budget.usedBytes).toBe(maxBytes);
+      expect(budget.reservedBytes).toBe(maxBytes);
+      expect(planForwardReservation(budget, 1, maxBytes, 0)).toEqual({ ok: false, exceeded: "bytes" });
+    }
+  });
+
+  it("never exceeds caps under eviction one frame before every checkpoint or repeated evictions", () => {
+    const cases = [
+      { maxBytes: 100, maxFrames: 50, frameSize: 3 },
+      { maxBytes: 512, maxFrames: 35, frameSize: 17 },
+      { maxBytes: 10, maxFrames: 5, frameSize: 3 },
+      { maxBytes: 1024, maxFrames: 64, frameSize: 64 },
+    ];
+    for (const { maxBytes, maxFrames, frameSize } of cases) {
+      for (const evictMode of ["before-checkpoint", "every-frame", "irregular"] as const) {
+        const frameChunk = reserveChunkSize(maxFrames, MAX_RESERVE_FRAMES);
+        const byteChunk = reserveChunkSize(maxBytes, MAX_RESERVE_BYTES);
+        const budget: ChannelBudget = { usedBytes: 0, reservedBytes: 0, usedFrames: 0, reservedFrames: 0 };
+        let actualBytes = 0;
+        let actualFrames = 0;
+
+        for (let step = 0; step < maxFrames + 5; step++) {
+          const plan = planForwardReservation(budget, frameSize, maxBytes, maxFrames);
+          if (!plan.ok) {
+            break;
+          }
+          budget.reservedBytes += plan.addBytes;
+          budget.reservedFrames += plan.addFrames;
+          budget.usedBytes += frameSize;
+          budget.usedFrames += 1;
+          actualBytes += frameSize;
+          actualFrames += 1;
+
+          expect(actualBytes).toBeLessThanOrEqual(budget.reservedBytes);
+          expect(actualFrames).toBeLessThanOrEqual(budget.reservedFrames);
+          expect(budget.reservedBytes).toBeLessThanOrEqual(maxBytes);
+          expect(budget.reservedFrames).toBeLessThanOrEqual(maxFrames);
+
+          const remainingFramesInChunk = budget.reservedFrames - budget.usedFrames;
+          const remainingBytesInChunk = budget.reservedBytes - budget.usedBytes;
+          const shouldEvict =
+            evictMode === "every-frame" ||
+            (evictMode === "before-checkpoint" &&
+              ((frameChunk > 1 && remainingFramesInChunk === 1) ||
+                (byteChunk > frameSize && remainingBytesInChunk > 0 && remainingBytesInChunk < frameSize))) ||
+            (evictMode === "irregular" && step % 3 === 1);
+
+          if (shouldEvict) {
+            // Cold start / eviction wake: unspent reservation is treated as spent.
+            budget.usedBytes = budget.reservedBytes;
+            budget.usedFrames = budget.reservedFrames;
+          }
+        }
+        expect(actualBytes).toBeLessThanOrEqual(maxBytes);
+        expect(actualFrames).toBeLessThanOrEqual(maxFrames);
+      }
+    }
+  });
+
+  it("handles 0-byte frames, frames larger than chunk size, and disabled caps", () => {
+    // 0-byte frames allowed even at exact byte cap as long as frame cap permits.
+    const atByteCap: ChannelBudget = { usedBytes: 10, reservedBytes: 10, usedFrames: 2, reservedFrames: 2 };
+    expect(planForwardReservation(atByteCap, 0, 10, 5)).toEqual({ ok: true, addBytes: 0, addFrames: 1 });
+
+    // Frame larger than byte chunk reserves exact frame size without exceeding cap.
+    const empty: ChannelBudget = { usedBytes: 0, reservedBytes: 0, usedFrames: 0, reservedFrames: 0 };
+    const bigPlan = planForwardReservation(empty, 50, 100, 100);
+    expect(bigPlan).toEqual({ ok: true, addBytes: 50, addFrames: 6 });
+
+    // Disabled caps (0) still plan bounded reservations without rejecting:
+    // small frames scale to bytes * frameChunk; large frames clamp to MAX_RESERVE_BYTES.
+    expect(planForwardReservation(empty, 128, 0, 0)).toEqual({
+      ok: true,
+      addBytes: 128 * MAX_RESERVE_FRAMES,
+      addFrames: MAX_RESERVE_FRAMES,
+    });
+    expect(planForwardReservation(empty, 128 * 1024, 0, 0)).toEqual({
+      ok: true,
+      addBytes: MAX_RESERVE_BYTES,
+      addFrames: MAX_RESERVE_FRAMES,
+    });
+  });
+
+  it("keeps a hibernating ctl channel within default production byte and frame caps over 4 hours", () => {
+    // Production defaults: 1 GiB bytes, 200,000 frames. Simulate 100 B challenge +
+    // 100 B ack every 10 s for 4 h (1,440 cycles) with a DO eviction every cycle.
+    const maxBytes = 1024 * 1024 * 1024;
+    const maxFrames = 200_000;
+    const budget: ChannelBudget = { usedBytes: 0, reservedBytes: 0, usedFrames: 0, reservedFrames: 0 };
+    for (let cycle = 0; cycle < 1440; cycle++) {
+      for (let f = 0; f < 2; f++) {
+        const plan = planForwardReservation(budget, 100, maxBytes, maxFrames);
+        expect(plan.ok, `cycle=${cycle} f=${f}`).toBe(true);
+        if (!plan.ok) break;
+        budget.reservedBytes += plan.addBytes;
+        budget.reservedFrames += plan.addFrames;
+        budget.usedBytes += 100;
+        budget.usedFrames += 1;
+      }
+      // Evict after each 10 s challenge/ack pair.
+      budget.usedBytes = budget.reservedBytes;
+      budget.usedFrames = budget.reservedFrames;
+    }
+    expect(budget.reservedFrames).toBe(1440 * MAX_RESERVE_FRAMES);
+    expect(budget.reservedFrames).toBeLessThan(maxFrames);
+    expect(budget.reservedBytes).toBeLessThan(16 * 1024 * 1024);
+  });
+});
+
+describe("eviction-safe attachment persistence on DataChannel DO", () => {
+  it("enforces DATA_MAX_FRAMES across eviction one frame before every checkpoint", async () => {
+    // DATA_MAX_FRAMES=64 -> frameChunk=4. Evicting after 3 frames (1 frame before
+    // each 4-frame checkpoint) burns 1 unspent frame per chunk: 16 * 3 = 48 frames
+    // delivered, persisted reaches 64, and frame 49 closes with frame cap reached.
+    const lease = "sl-evict-fchk";
+    const { host, caller } = await pair(lease);
+    const stub = dataStub(lease, "c0");
+
+    let sent = 0;
+    for (let round = 0; round < 16; round++) {
+      for (let j = 0; j < 3; j++) {
+        const got = nextRaw(host);
+        caller.ws.send(bin(round, j));
+        await got;
+        sent++;
+      }
+      const totals = await persistedTotals(lease, "c0");
+      expect(totals.frames).toBe((round + 1) * 4);
+      expect(totals.frames).toBeLessThanOrEqual(64);
+      await evictDurableObject(stub, { webSockets: "hibernate" });
+    }
+
+    caller.ws.send(bin(99));
+    await host.waitClosed();
+    await caller.waitClosed();
+    expect(sent).toBe(48);
+    expect(host.received).toBe(48);
+    expect(host.received).toBeLessThanOrEqual(64);
+    expect([host.closeCode, host.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+  });
+
+  it("enforces DATA_MAX_BYTES across eviction one frame before every byte checkpoint", async () => {
+    // DATA_MAX_BYTES=1 MiB -> byteChunk=64 KiB. Sending 3 * 16 KiB = 48 KiB
+    // (1 frame before the 64 KiB checkpoint) and evicting burns 16 KiB per round:
+    // 16 rounds * 48 KiB = 768 KiB actual delivered, persisted = 1 MiB, next rejected.
+    const lease = "sl-evict-bchk";
+    const { host, caller } = await pair(lease);
+    const stub = dataStub(lease, "c0");
+    const chunk = new Uint8Array(16 * 1024).buffer;
+
+    let actualBytes = 0;
+    for (let round = 0; round < 16; round++) {
+      for (let j = 0; j < 3; j++) {
+        const got = nextRaw(host);
+        caller.ws.send(chunk);
+        await got;
+        actualBytes += chunk.byteLength;
+      }
+      const totals = await persistedTotals(lease, "c0");
+      expect(totals.bytes).toBe((round + 1) * 64 * 1024);
+      expect(totals.bytes).toBeLessThanOrEqual(1024 * 1024);
+      await evictDurableObject(stub, { webSockets: "hibernate" });
+    }
+
+    caller.ws.send(chunk);
+    await host.waitClosed();
+    await caller.waitClosed();
+    expect(actualBytes).toBe(16 * 48 * 1024);
+    expect(actualBytes).toBeLessThanOrEqual(1024 * 1024);
+    expect([host.closeCode, host.closeReason]).toEqual([1008, "data channel byte cap reached"]);
+  });
+
+  it("holds caps under repeated evictions after every frame and across irregular bursts", async () => {
+    // 1) Evicting after every single frame burns 3 unspent frames per 4-frame chunk:
+    //    16 frames delivered (persisted = 64), 17th rejected.
+    const lease = "sl-evict-each";
+    const { host, caller } = await pair(lease);
+    const stub = dataStub(lease, "c0");
+
+    for (let i = 0; i < 16; i++) {
+      const got = nextRaw(host);
+      caller.ws.send(bin(i));
+      await got;
+      await evictDurableObject(stub, { webSockets: "hibernate" });
+    }
+
+    caller.ws.send(bin(255));
+    await host.waitClosed();
+    expect(host.received).toBe(16);
+    expect([host.closeCode, host.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+
+    // 2) Irregular burst sizes across repeated evictions: actual <= persisted <= 64 always holds.
+    const lease2 = "sl-evict-irreg";
+    const p2 = await pair(lease2);
+    const stub2 = dataStub(lease2, "c0");
+    const bursts = [1, 4, 2, 5, 3, 1, 6, 2, 3, 4, 2, 5, 3, 4];
+    let sent = 0;
+    let closed = false;
+    for (const burst of bursts) {
+      for (let j = 0; j < burst; j++) {
+        p2.caller.ws.send(bin(sent & 0xff));
+        const res = await p2.host.next(1000);
+        if (res === null) {
+          closed = true;
+          break;
+        }
+        sent++;
+      }
+      if (closed) break;
+      const totals = await persistedTotals(lease2, "c0");
+      expect(sent).toBeLessThanOrEqual(totals.frames);
+      expect(totals.frames).toBeLessThanOrEqual(64);
+      await evictDurableObject(stub2, { webSockets: "hibernate" });
+    }
+    if (!closed) {
+      for (let i = 0; i < 64 && !p2.host.closed; i++) {
+        p2.caller.ws.send(bin(i));
+        const res = await p2.host.next(1000);
+        if (res === null) break;
+        sent++;
+      }
+    }
+    await p2.host.waitClosed();
+    expect(sent).toBe(p2.host.received);
+    expect(p2.host.received).toBeLessThanOrEqual(64);
+    expect([p2.host.closeCode, p2.host.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+  });
+
+  it("reserves only remaining headroom near DATA_MAX_BYTES and DATA_MAX_FRAMES without false rejections", async () => {
+    // 1) Non-chunk-multiple transfer on an untouched DO: 70,000 B + 14 * 65,536 B + 61,072 B = 1,048,576 B exact.
+    const lease1 = "sl-headroom-bytes";
+    const p1 = await pair(lease1);
+    const first = new Uint8Array(70_000).buffer;
+    const mid = new Uint8Array(65_536).buffer;
+    const tail = new Uint8Array(1024 * 1024 - 70_000 - 14 * 65_536).buffer; // 61,072 B (< 64 KiB chunk)
+    expect(tail.byteLength).toBe(61_072);
+
+    const gotFirst = nextRaw(p1.host);
+    p1.caller.ws.send(first);
+    await gotFirst;
+    for (let i = 0; i < 14; i++) {
+      const got = nextRaw(p1.host);
+      p1.caller.ws.send(mid);
+      await got;
+    }
+    const gotTail = nextRaw(p1.host);
+    p1.caller.ws.send(tail);
+    await gotTail;
+
+    expect((await persistedTotals(lease1, "c0")).bytes).toBe(1024 * 1024);
+    expect(p1.host.received).toBe(16);
+
+    p1.caller.ws.send(bin(1));
+    await p1.host.waitClosed();
+    expect([p1.host.closeCode, p1.host.closeReason]).toEqual([1008, "data channel byte cap reached"]);
+
+    // 2) Tiny remaining headroom (3 frames, 10 bytes) across eviction and alternating directions.
+    const lease2 = "sl-headroom-tiny";
+    const p2 = await pair(lease2);
+    const stub2 = dataStub(lease2, "c0");
+    await runInDurableObject(stub2, (_i, state) => {
+      const ws = state.getWebSockets()[0]!;
+      const a = ws.deserializeAttachment() as Record<string, unknown>;
+      ws.serializeAttachment({ ...a, frames: 61, bytes: 1024 * 1024 - 10 });
+    });
+    await evictDurableObject(stub2, { webSockets: "hibernate" });
+
+    const g1 = nextRaw(p2.host);
+    p2.caller.ws.send(new Uint8Array(3).buffer);
+    expect(((await g1) as ArrayBuffer).byteLength).toBe(3);
+
+    const g2 = nextRaw(p2.caller);
+    p2.host.ws.send(new Uint8Array(3).buffer);
+    expect(((await g2) as ArrayBuffer).byteLength).toBe(3);
+
+    const g3 = nextRaw(p2.host);
+    p2.caller.ws.send(new Uint8Array(4).buffer);
+    expect(((await g3) as ArrayBuffer).byteLength).toBe(4);
+
+    const totals = await persistedTotals(lease2, "c0");
+    expect(totals.bytes).toBe(1024 * 1024);
+    expect(totals.frames).toBe(64);
+
+    p2.host.ws.send(bin(0));
+    await p2.caller.waitClosed();
+    await p2.host.waitClosed();
+    expect([p2.caller.closeCode, p2.caller.closeReason]).toEqual([1008, "data channel byte cap reached"]);
+  });
+
+  it("enforces paired bidirectional caps across alternating directions with and without evictions", async () => {
+    // 1) Without eviction: alternating caller->host and host->caller reaches exact 64 frames (32 each).
+    const p1 = await pair("sl-alt-exact");
+    for (let i = 0; i < 64; i++) {
+      if (i % 2 === 0) {
+        const got = nextRaw(p1.host);
+        p1.caller.ws.send(bin(i));
+        await got;
+      } else {
+        const got = nextRaw(p1.caller);
+        p1.host.ws.send(bin(i));
+        await got;
+      }
+    }
+    expect(p1.host.received).toBe(32);
+    expect(p1.caller.received).toBe(32);
+    p1.caller.ws.send(bin(99));
+    await p1.host.waitClosed();
+    await p1.caller.waitClosed();
+    expect([p1.host.closeCode, p1.host.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+
+    // 2) Without eviction: alternating 64 KiB frames reaches exact 1 MiB (8 each direction).
+    const p2 = await pair("sl-alt-bytes");
+    const big = new Uint8Array(64 * 1024).buffer;
+    for (let i = 0; i < 16; i++) {
+      if (i % 2 === 0) {
+        const got = nextRaw(p2.host);
+        p2.caller.ws.send(big);
+        await got;
+      } else {
+        const got = nextRaw(p2.caller);
+        p2.host.ws.send(big);
+        await got;
+      }
+    }
+    expect(p2.host.received).toBe(8);
+    expect(p2.caller.received).toBe(8);
+    p2.host.ws.send(bin(1));
+    await p2.caller.waitClosed();
+    expect([p2.caller.closeCode, p2.caller.closeReason]).toEqual([1008, "data channel byte cap reached"]);
+
+    // 3) Alternating directions WITH eviction one frame before every checkpoint.
+    const lease3 = "sl-alt-evict";
+    const p3 = await pair(lease3);
+    const stub3 = dataStub(lease3, "c0");
+    let seq = 0;
+    for (let round = 0; round < 16; round++) {
+      for (let j = 0; j < 3; j++) {
+        if (seq % 2 === 0) {
+          const got = nextRaw(p3.host);
+          p3.caller.ws.send(bin(seq));
+          await got;
+        } else {
+          const got = nextRaw(p3.caller);
+          p3.host.ws.send(bin(seq));
+          await got;
+        }
+        seq++;
+      }
+      await evictDurableObject(stub3, { webSockets: "hibernate" });
+    }
+    p3.host.ws.send(bin(250));
+    await p3.caller.waitClosed();
+    await p3.host.waitClosed();
+    expect(p3.host.received + p3.caller.received).toBe(48);
+    expect(p3.host.received).toBe(24);
+    expect(p3.caller.received).toBe(24);
+    expect([p3.caller.closeCode, p3.caller.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+  });
+
+  it("quantizes persisted last-activity updates to <= 1 s and persists phase transitions immediately", async () => {
+    const lease = "sl-quant-last";
+    const { host, caller } = await pair(lease);
+
+    // Frame 1 triggers initial reservation and persists `last`.
+    const g1 = nextRaw(host);
+    caller.ws.send("f1");
+    await g1;
+    const t1 = (await persistedTotals(lease, "c0")).last;
+
+    // Frame 2 arrives within < 1 s and within reserved allowance; persisted `last` does not need to advance yet.
+    const g2 = nextRaw(host);
+    caller.ws.send("f2");
+    await g2;
+    const t2 = (await persistedTotals(lease, "c0")).last;
+    expect(t2).toBe(t1);
+
+    // After > 1 s, frame 3 still fits in the 4-frame reservation but advances persisted `last`.
+    await new Promise((r) => setTimeout(r, 1050));
+    const g3 = nextRaw(host);
+    caller.ws.send("f3");
+    await g3;
+    const t3 = (await persistedTotals(lease, "c0")).last;
+    expect(t3 - t1).toBeGreaterThanOrEqual(1000);
+
+    // Closing persists phase="closed" immediately before eviction.
+    caller.close();
+    await host.waitClosed();
+    const afterClose = await persistedTotals(lease, "c0");
+    expect(afterClose.phases.every((p) => p === "closed")).toBe(true);
   });
 });

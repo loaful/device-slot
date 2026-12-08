@@ -3,7 +3,6 @@ package tunnel
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -56,15 +55,6 @@ type TerminalNotice struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
-const (
-	// callerReleaseAckGrace bounds how long handleCallerReleased lets its tiny
-	// {ok:true} ACK flush onto the transport before firing onCallerReleased
-	// (whose supervisor calls Revoke and closes the transport). A healthy link
-	// flushes in microseconds so Caller sees confirmed=true reliably; a stalled
-	// return path still triggers host teardown within 100ms (never holds slot).
-	callerReleaseAckGrace = 100 * time.Millisecond
-)
-
 // HostSessionOptions configures optional hooks for ServeHostSessionWithOptions.
 type HostSessionOptions struct {
 	BeforeFirstStream func() error
@@ -73,6 +63,10 @@ type HostSessionOptions struct {
 	// caller_released RPC, so invoking Revoke from the supervisor never deadlocks
 	// joining the RPC handler itself (v0.3.0 spec §5).
 	OnCallerReleased func(TerminalNotice)
+	// RequireCommit, when true, rejects any ADB data stream until a
+	// generation-matching ctl Commit has been accepted on the Session (spec §4
+	// rule 5, G2-A1).
+	RequireCommit bool
 }
 
 func encodeRPCError(err error) rpcResponse {
@@ -126,22 +120,32 @@ func readRPC(r io.Reader, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
-// HostSession serves one live HostBridge over a StreamTransport. Revoke()
-// executes the unified synchronous host barrier: cancels all in-flight tunnel
-// operations and reverse callbacks, closes the transport (joining transport
-// goroutines), runs HostBridge.Revoke (access barrier + device reverse cleanup),
-// and joins every session handler before returning (spec §4, X1, S1-06).
+// HostSession serves one live HostBridge over a StreamTransport (typically
+// *tunnel.Session). RevokeDataBarrier() executes the data-plane revocation
+// barrier (closing the data lane, cancelling in-flight ADB handlers, running
+// HostBridge.Revoke, and joining data handlers) while leaving the independent
+// ctl lane open so NotifyOwnerRevoked() can deliver and await ack for a
+// generation-bound owner_revoked notice before Close() tears down ctl (spec §5.3).
 type HostSession struct {
 	bridge    *adbbridge.HostBridge
 	transport StreamTransport
+	session   *Session
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	stateMu   sync.Mutex
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
-	wg        sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	dataCtx    context.Context
+	dataCancel context.CancelFunc
+
+	stateMu     sync.Mutex
+	closed      bool
+	dataClosed  bool
+	inBarrier   atomic.Bool
+	barrierOnce sync.Once
+	barrierErr  error
+	closeOnce   sync.Once
+	closeErr    error
+	dataWG      sync.WaitGroup
+	wg          sync.WaitGroup
 
 	revMu       sync.Mutex
 	portLocks   map[uint16]*sync.Mutex
@@ -150,6 +154,7 @@ type HostSession struct {
 	servedStreams     atomic.Uint64
 	admissionEnded    atomic.Bool
 	callerReleased    atomic.Bool
+	requireCommit     bool
 	firstMu           sync.Mutex
 	firstCommitted    bool
 	beforeFirstStream func() error
@@ -174,25 +179,65 @@ func ServeHostSessionWithHook(bridge *adbbridge.HostBridge, transport StreamTran
 // first-stream and caller-release callbacks.
 func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport StreamTransport, opts HostSessionOptions) *HostSession {
 	ctx, cancel := context.WithCancel(context.Background())
+	dataCtx, dataCancel := context.WithCancel(ctx)
+	sess, _ := transport.(*Session)
 	hs := &HostSession{
 		bridge:            bridge,
 		transport:         transport,
+		session:           sess,
 		ctx:               ctx,
 		cancel:            cancel,
+		dataCtx:           dataCtx,
+		dataCancel:        dataCancel,
 		portLocks:         map[uint16]*sync.Mutex{},
 		portCancels:       map[uint16]context.CancelFunc{},
 		beforeFirstStream: opts.BeforeFirstStream,
 		onCallerReleased:  opts.OnCallerReleased,
+		requireCommit:     opts.RequireCommit,
 	}
-	hs.wg.Add(2)
+	if sess != nil {
+		// Synchronous pre-ack hook ensures EndAdmission is already true BEFORE
+		// terminal_ack is written back on ctl for caller_released (G2-A2).
+		sess.SetTerminalSyncHook(func(notice TerminalNotice) {
+			if notice.Op != CtlTypeCallerReleased {
+				return
+			}
+			meta := hs.bridge.LeaseInfo()
+			if notice.LeaseID != meta.LeaseID || notice.Fence != meta.Fence {
+				return
+			}
+			hs.EndAdmission()
+		})
+		sess.SetHandlers(
+			func(notice TerminalNotice) {
+				if notice.Op != CtlTypeCallerReleased {
+					return
+				}
+				meta := hs.bridge.LeaseInfo()
+				if notice.LeaseID != meta.LeaseID || notice.Fence != meta.Fence {
+					return
+				}
+				hs.EndAdmission()
+				if hs.callerReleased.CompareAndSwap(false, true) {
+					if cb := hs.onCallerReleased; cb != nil {
+						cb(notice)
+					}
+				}
+			},
+			nil,
+			nil,
+			nil,
+		)
+	}
+	hs.wg.Add(1)
+	hs.dataWG.Add(1)
 	go hs.watchBridgeDone()
 	go hs.acceptLoop()
 	return hs
 }
 
 // EndAdmission stops admitting any new caller device operations immediately
-// while leaving the transport briefly open for a best-effort owner_revoked
-// intent notice before Revoke closes the transport (v0.3.0 spec §5).
+// (spec §5.3 step 1).
 func (h *HostSession) EndAdmission() {
 	if h == nil {
 		return
@@ -200,11 +245,45 @@ func (h *HostSession) EndAdmission() {
 	h.admissionEnded.Store(true)
 }
 
-// NotifyOwnerRevoked sends a best-effort, bounded, authenticated, generation-bound
-// `owner_revoked` intent RPC on the still-open tunnel BEFORE Revoke closes the
-// transport. Callers must bound ctx tightly and never hold the slot waiting for
-// a peer ACK (v0.3.0 spec §5).
-func (h *HostSession) NotifyOwnerRevoked(ctx context.Context, cause, reason string) error {
+// RecordCause sets the authoritative CloseCause on the underlying Session.
+func (h *HostSession) RecordCause(cause CloseCause, phase ClosePhase) {
+	if h != nil && h.session != nil {
+		h.session.RecordCause(cause, phase)
+	}
+}
+
+// CloseReport returns the zero-secret CloseReport from the underlying Session.
+func (h *HostSession) CloseReport() CloseReport {
+	if h == nil || h.session == nil {
+		return CloseReport{Cause: CauseTransportError, Phase: PhaseTeardown}.Sanitized()
+	}
+	return h.session.CloseReport()
+}
+
+// RevokeDataBarrier executes spec §5.3 step 2: stops new admission, closes ONLY
+// the data lane (leaving ctl open), cancels all in-flight data/reverse handlers,
+// runs HostBridge.Revoke (device access barrier + reverse cleanup), and waits
+// for every data handler to exit before returning.
+func (h *HostSession) RevokeDataBarrier(reason envelope.Code) error {
+	if h == nil {
+		return nil
+	}
+	h.EndAdmission()
+	h.barrierOnce.Do(func() {
+		h.inBarrier.Store(true)
+		h.closeDataLane()
+		h.barrierErr = h.bridge.Revoke(reason)
+		h.dataWG.Wait()
+	})
+	return h.barrierErr
+}
+
+// NotifyOwnerRevoked sends an authenticated, generation-bound `owner_revoked`
+// intent message on the independent ctl lane (valid even while the data lane is
+// saturated or already closed by RevokeDataBarrier) and waits bounded by ctx
+// for the caller's matching `terminal_ack` (spec §5.3 step 3). Returns nil only
+// when acknowledged; timeout/EOF reports unconfirmed without holding the slot.
+func (h *HostSession) NotifyOwnerRevoked(ctx context.Context, cause, _ string) error {
 	if h == nil {
 		return nil
 	}
@@ -217,52 +296,14 @@ func (h *HostSession) NotifyOwnerRevoked(ctx context.Context, cause, reason stri
 	if closed {
 		return io.EOF
 	}
-	// Terminal-only bound: if ctx expires while yamux waitForSendErr or stream
-	// finalization is stalled, abort the transport (which teardown is about to
-	// close anyway) so NotifyOwnerRevoked never exceeds ctx (S2).
-	stopAbort := context.AfterFunc(ctx, func() { _ = h.closeTransport() })
-	defer stopAbort()
-
-	meta := h.bridge.LeaseInfo()
-	st, err := h.transport.OpenStream(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+	if h.session == nil {
+		return envelope.New(envelope.CodeInternal, "host session has no ctl lane")
 	}
-	defer st.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = st.SetDeadline(dl)
+	c := CloseCause(cause)
+	if !c.Valid() {
+		c = CauseOwnerRevoked
 	}
-
-	if cause == "" {
-		cause = "owner_revoked"
-	}
-	if err := writeRPC(st, rpcRequest{
-		Op:      "owner_revoked",
-		LeaseID: meta.LeaseID,
-		Fence:   meta.Fence,
-		Cause:   cause,
-		Reason:  reason,
-	}); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	if err := st.CloseWrite(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Never hold the lease waiting for a peer ACK (v0.3.0 spec §5); proceed
-	// straight to host teardown as soon as the notice frame is written.
-	return nil
+	return h.session.SendTerminal(ctx, CtlTypeOwnerRevoked, c)
 }
 
 // ServedStreams returns the number of logical tunnel streams accepted by h.
@@ -298,11 +339,34 @@ func (h *HostSession) setPortCancel(port uint16, cancel context.CancelFunc) {
 	h.revMu.Unlock()
 }
 
+func (h *HostSession) closeDataLane() {
+	h.stateMu.Lock()
+	if h.dataClosed {
+		h.stateMu.Unlock()
+		return
+	}
+	h.dataClosed = true
+	h.stateMu.Unlock()
+
+	h.dataCancel()
+	h.revMu.Lock()
+	for p, c := range h.portCancels {
+		c()
+		delete(h.portCancels, p)
+	}
+	h.revMu.Unlock()
+	if h.session != nil {
+		_ = h.session.CloseDataLane()
+	}
+}
+
 func (h *HostSession) closeTransport() error {
 	h.closeOnce.Do(func() {
 		h.stateMu.Lock()
 		h.closed = true
+		h.dataClosed = true
 		h.stateMu.Unlock()
+		h.dataCancel()
 		h.cancel()
 		h.revMu.Lock()
 		for p, c := range h.portCancels {
@@ -319,52 +383,51 @@ func (h *HostSession) watchBridgeDone() {
 	defer h.wg.Done()
 	select {
 	case <-h.bridge.Done():
-		_ = h.closeTransport()
+		if h.inBarrier.Load() {
+			// RevokeDataBarrier is running: keep ctl open for NotifyOwnerRevoked.
+			h.closeDataLane()
+		} else {
+			_ = h.closeTransport()
+		}
 	case <-h.ctx.Done():
 	}
 }
 
 // Revoke executes the full synchronous host barrier across BOTH the tunnel
 // session and the underlying HostBridge, guaranteeing every reverse callback,
-// tunnel stream handler, and transport handshake goroutine has exited and
-// device reverse cleanup has settled before returning (spec §4, S1-06).
+// tunnel stream handler, and transport goroutine has exited and device reverse
+// cleanup has settled before returning (spec §4, S1-06).
 func (h *HostSession) Revoke(reason envelope.Code) error {
+	revErr := h.RevokeDataBarrier(reason)
 	_ = h.closeTransport()
-	revErr := h.bridge.Revoke(reason)
+	h.dataWG.Wait()
 	h.wg.Wait()
 	return revErr
 }
 
-// Close closes the tunnel transport and waits for every handler to exit.
+// Close closes the tunnel transport (both data and ctl lanes) and waits for
+// every handler to exit.
 func (h *HostSession) Close() error {
 	err := h.closeTransport()
+	h.dataWG.Wait()
 	h.wg.Wait()
 	return err
 }
 
-// UpdateTicket updates the active generation's renewed ticket on the transport
-// (e.g. conn-per-stream) so streams opened past the original expiry verify cleanly.
-func (h *HostSession) UpdateTicket(tk *Ticket) error {
-	if u, ok := h.transport.(TicketUpdater); ok {
-		return u.UpdateTicket(tk)
-	}
-	return nil
-}
-
 func (h *HostSession) acceptLoop() {
-	defer h.wg.Done()
+	defer h.dataWG.Done()
 	for {
-		st, err := h.transport.AcceptStream(h.ctx)
+		st, err := h.transport.AcceptStream(h.dataCtx)
 		if err != nil {
 			return
 		}
 		h.stateMu.Lock()
-		if h.closed {
+		if h.closed || h.dataClosed {
 			h.stateMu.Unlock()
 			_ = st.Close()
 			return
 		}
-		h.wg.Add(1)
+		h.dataWG.Add(1)
 		h.stateMu.Unlock()
 		if h.beforeFirstStream != nil {
 			h.firstMu.Lock()
@@ -373,7 +436,7 @@ func (h *HostSession) acceptLoop() {
 					h.firstMu.Unlock()
 					_ = st.Close()
 					_ = h.closeTransport()
-					h.wg.Done()
+					h.dataWG.Done()
 					return
 				}
 				h.firstCommitted = true
@@ -382,7 +445,7 @@ func (h *HostSession) acceptLoop() {
 		}
 		h.servedStreams.Add(1)
 		go func(s Stream) {
-			defer h.wg.Done()
+			defer h.dataWG.Done()
 			h.handleStream(s)
 		}(st)
 	}
@@ -403,57 +466,24 @@ func (h *HostSession) handleStream(st Stream) {
 		return
 	}
 
-	if req.Op == "caller_released" {
-		meta := h.bridge.LeaseInfo()
-		if req.LeaseID != meta.LeaseID || req.Fence != meta.Fence {
-			_ = writeRPC(st, encodeRPCError(envelope.New(
-				envelope.CodeFenceMismatch,
-				"caller_released generation (%s,%d) does not match active (%s,%d)",
-				req.LeaseID, req.Fence, meta.LeaseID, meta.Fence,
-			)))
-			return
-		}
-		h.EndAdmission()
-		ackDone := make(chan struct{})
-		if h.callerReleased.CompareAndSwap(false, true) {
-			if cb := h.onCallerReleased; cb != nil {
-				notice := TerminalNotice{
-					Op:      "caller_released",
-					LeaseID: req.LeaseID,
-					Fence:   req.Fence,
-					Cause:   "caller_released",
-					Reason:  req.Reason,
-				}
-				// Wait briefly (bounded by callerReleaseAckGrace) for the tiny
-				// {ok:true} ACK to flush onto the transport BEFORE firing the
-				// supervisor callback (which calls Revoke and closes transport).
-				// Runs outside h.wg so Revoke can safely join handleStream, and
-				// a stalled return path can never hold the slot hostage.
-				go func() {
-					t := time.NewTimer(callerReleaseAckGrace)
-					defer t.Stop()
-					select {
-					case <-ackDone:
-					case <-t.C:
-					}
-					cb(notice)
-				}()
-			}
-		}
-		_ = writeRPC(st, rpcResponse{OK: true})
-		_ = st.CloseWrite()
-		close(ackDone)
-		return
-	}
-
 	if h.admissionEnded.Load() {
 		_ = writeRPC(st, encodeRPCError(envelope.New(envelope.CodePreempted, "lease %s is ending; new operations are refused", h.bridge.LeaseInfo().LeaseID)))
 		return
 	}
+	if h.requireCommit {
+		if h.session == nil {
+			_ = writeRPC(st, encodeRPCError(envelope.New(envelope.CodeGuardRefused, "lease %s requires ctl commit before device operations", h.bridge.LeaseInfo().LeaseID)))
+			return
+		}
+		if _, _, ok := h.session.Committed(); !ok {
+			_ = writeRPC(st, encodeRPCError(envelope.New(envelope.CodeGuardRefused, "lease %s is not committed yet; send ctl commit before opening streams", h.bridge.LeaseInfo().LeaseID)))
+			return
+		}
+	}
 
 	switch req.Op {
 	case "device_features":
-		feats, err := h.bridge.DeviceFeatures(h.ctx)
+		feats, err := h.bridge.DeviceFeatures(h.dataCtx)
 		if err != nil {
 			_ = writeRPC(st, encodeRPCError(err))
 			return
@@ -461,7 +491,7 @@ func (h *HostSession) handleStream(st Stream) {
 		_ = writeRPC(st, rpcResponse{OK: true, Features: feats})
 
 	case "device_info":
-		info, err := h.bridge.DeviceInfo(h.ctx)
+		info, err := h.bridge.DeviceInfo(h.dataCtx)
 		if err != nil {
 			_ = writeRPC(st, encodeRPCError(err))
 			return
@@ -469,7 +499,7 @@ func (h *HostSession) handleStream(st Stream) {
 		_ = writeRPC(st, rpcResponse{OK: true, DeviceInfo: &info})
 
 	case "open_service":
-		devStream, err := h.bridge.OpenServiceWithFence(h.ctx, req.Fence, req.Service)
+		devStream, err := h.bridge.OpenServiceWithFence(h.dataCtx, req.Fence, req.Service)
 		if err != nil {
 			_ = writeRPC(st, encodeRPCError(err))
 			return
@@ -478,7 +508,7 @@ func (h *HostSession) handleStream(st Stream) {
 			_ = devStream.Close()
 			return
 		}
-		spliceStreams(h.ctx, st, devStream)
+		spliceStreams(h.dataCtx, st, devStream)
 
 	case "open_reverse":
 		h.handleOpenReverse(st, req)
@@ -487,7 +517,7 @@ func (h *HostSession) handleStream(st Stream) {
 		h.handleCloseReverse(st, req)
 
 	case "list_reverse":
-		ports, err := h.bridge.ListReverse(h.ctx)
+		ports, err := h.bridge.ListReverse(h.dataCtx)
 		if err != nil {
 			_ = writeRPC(st, encodeRPCError(err))
 			return
@@ -495,7 +525,7 @@ func (h *HostSession) handleStream(st Stream) {
 		_ = writeRPC(st, rpcResponse{OK: true, Ports: ports})
 
 	case "list_devtools":
-		targets, err := h.bridge.ListDevToolsTargets(h.ctx)
+		targets, err := h.bridge.ListDevToolsTargets(h.dataCtx)
 		if err != nil {
 			_ = writeRPC(st, encodeRPCError(err))
 			return
@@ -503,7 +533,7 @@ func (h *HostSession) handleStream(st Stream) {
 		_ = writeRPC(st, rpcResponse{OK: true, Targets: targets})
 
 	case "auth_webview_pid":
-		allowed, err := h.bridge.AuthorizeWebViewPID(h.ctx, req.PID)
+		allowed, err := h.bridge.AuthorizeWebViewPID(h.dataCtx, req.PID)
 		if err != nil {
 			_ = writeRPC(st, encodeRPCError(err))
 			return
@@ -527,7 +557,7 @@ func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
 	unlock := h.lockPort(req.DevicePort)
 	defer unlock()
 
-	rpcCtx, rpcCancel := context.WithCancel(h.ctx)
+	rpcCtx, rpcCancel := context.WithCancel(h.dataCtx)
 	defer rpcCancel()
 
 	commitCh := make(chan bool, 1)
@@ -541,7 +571,7 @@ func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
 		commitCh <- true
 	}()
 
-	portCtx, portCancel := context.WithCancel(h.ctx)
+	portCtx, portCancel := context.WithCancel(h.dataCtx)
 	err := h.bridge.OpenReverseWithFence(rpcCtx, req.Fence, req.DevicePort, func(devStream io.ReadWriteCloser) {
 		h.handleReverseAccept(portCtx, req.DevicePort, devStream)
 	})
@@ -565,7 +595,7 @@ func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
 	var committed bool
 	select {
 	case committed = <-commitCh:
-	case <-h.ctx.Done():
+	case <-h.dataCtx.Done():
 		_ = st.Close()
 		committed = <-commitCh
 	}
@@ -586,7 +616,7 @@ func (h *HostSession) handleCloseReverse(st Stream, req rpcRequest) {
 	defer unlock()
 
 	h.setPortCancel(req.DevicePort, nil)
-	err := h.bridge.CloseReverse(h.ctx, req.DevicePort)
+	err := h.bridge.CloseReverse(h.dataCtx, req.DevicePort)
 	if err == nil && h.bridge.CleanupPending() {
 		err = envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial)
 	}
@@ -599,14 +629,14 @@ func (h *HostSession) handleCloseReverse(st Stream, req rpcRequest) {
 
 func (h *HostSession) handleReverseAccept(portCtx context.Context, devicePort uint16, devStream io.ReadWriteCloser) {
 	h.stateMu.Lock()
-	if h.closed {
+	if h.closed || h.dataClosed {
 		h.stateMu.Unlock()
 		_ = devStream.Close()
 		return
 	}
-	h.wg.Add(1)
+	h.dataWG.Add(1)
 	h.stateMu.Unlock()
-	defer h.wg.Done()
+	defer h.dataWG.Done()
 	defer devStream.Close()
 
 	if h.bridge.IsRevoked() {
@@ -654,13 +684,13 @@ type RemoteSession struct {
 	callerPub   []byte
 	grantDigest []byte
 	transport   StreamTransport
+	session     *Session
 
 	ctx          context.Context
 	cancel       context.CancelFunc
 	acceptCtx    context.Context
 	acceptCancel context.CancelFunc
 	acceptExited chan struct{}
-	termWG       sync.WaitGroup
 	done         chan struct{}
 	closeOnce    sync.Once
 
@@ -670,20 +700,14 @@ type RemoteSession struct {
 	portLocks  map[uint16]*sync.Mutex
 	wg         sync.WaitGroup
 
-	reportMu sync.RWMutex
-	report   *TransportReport
-	observer *PathObserver
-
 	termMu         sync.Mutex
 	termNotice     *TerminalNotice
 	onOwnerRevoked func(TerminalNotice)
 }
 
-// RemoteSessionOptions configures optional transport telemetry and host-revoke
-// notifications for NewRemoteSessionWithOptions.
+// RemoteSessionOptions configures optional host-revoke notifications for
+// NewRemoteSessionWithOptions.
 type RemoteSessionOptions struct {
-	Report         *TransportReport
-	Observer       *PathObserver
 	OnOwnerRevoked func(TerminalNotice)
 }
 
@@ -695,20 +719,8 @@ func NewRemoteSession(ticket *Ticket, transport StreamTransport) *RemoteSession 
 	return NewRemoteSessionWithOptions(ticket, transport, RemoteSessionOptions{})
 }
 
-// NewRemoteSessionWithTransport builds a caller-side LeaseSession and attaches
-// its negotiated TransportReport and live underlay PathObserver.
-func NewRemoteSessionWithTransport(ticket *Ticket, transport StreamTransport, report *TransportReport, observer *PathObserver) *RemoteSession {
-	return NewRemoteSessionWithOptions(ticket, transport, RemoteSessionOptions{
-		Report:   report,
-		Observer: observer,
-	})
-}
-
-// NewRemoteSessionWithOptions builds a caller-side LeaseSession with full
-// transport and terminal-notice hooks.
+// NewRemoteSessionWithOptions builds a caller-side LeaseSession with terminal-notice hooks.
 func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts RemoteSessionOptions) *RemoteSession {
-	report := opts.Report
-	observer := opts.Observer
 	props := make(map[string]string, len(ticket.DeviceProps))
 	for k, v := range ticket.DeviceProps {
 		props[k] = v
@@ -730,17 +742,14 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	acceptCtx, acceptCancel := context.WithCancel(context.Background())
-	var repCopy *TransportReport
-	if report != nil {
-		cp := *report
-		repCopy = &cp
-	}
+	sess, _ := transport.(*Session)
 	rs := &RemoteSession{
 		meta:           meta,
 		hostPub:        append(ed25519.PublicKey(nil), ticket.HostPubKey...),
 		callerPub:      append([]byte(nil), ticket.CallerPubKey...),
 		grantDigest:    append([]byte(nil), ticket.GrantDigest...),
 		transport:      transport,
+		session:        sess,
 		ctx:            ctx,
 		cancel:         cancel,
 		acceptCtx:      acceptCtx,
@@ -749,12 +758,33 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 		done:           make(chan struct{}),
 		reverseCbs:     map[uint16]reverseRegistration{},
 		portLocks:      map[uint16]*sync.Mutex{},
-		report:         repCopy,
-		observer:       observer,
 		onOwnerRevoked: opts.OnOwnerRevoked,
 	}
-	if observer != nil {
-		observer.Start(ctx)
+	if sess != nil {
+		sess.SetHandlers(
+			func(notice TerminalNotice) {
+				if notice.Op != CtlTypeOwnerRevoked {
+					return
+				}
+				if notice.LeaseID != rs.meta.LeaseID || notice.Fence != rs.meta.Fence {
+					return
+				}
+				rs.termMu.Lock()
+				first := rs.termNotice == nil
+				if first {
+					cp := notice
+					rs.termNotice = &cp
+				}
+				cb := rs.onOwnerRevoked
+				rs.termMu.Unlock()
+				if first && cb != nil {
+					cb(notice)
+				}
+			},
+			nil,
+			nil,
+			nil,
+		)
 	}
 	rs.wg.Add(2)
 	go rs.watchTransportDone()
@@ -763,116 +793,64 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 }
 
 // TerminalNotice returns the first authenticated, generation-bound owner_revoked
-// notice received from the host, if any.
+// notice received from the host over the ctl lane, if any.
 func (r *RemoteSession) TerminalNotice() (TerminalNotice, bool) {
 	if r == nil {
 		return TerminalNotice{}, false
 	}
 	r.termMu.Lock()
-	defer r.termMu.Unlock()
-	if r.termNotice == nil {
-		return TerminalNotice{}, false
+	n := r.termNotice
+	r.termMu.Unlock()
+	if n != nil {
+		return *n, true
 	}
-	return *r.termNotice, true
+	if r.session != nil {
+		if sn, ok := r.session.TerminalNotice(); ok && sn.Op == CtlTypeOwnerRevoked {
+			return sn, true
+		}
+	}
+	return TerminalNotice{}, false
+}
+
+// RecordCause sets the authoritative CloseCause on the underlying Session.
+func (r *RemoteSession) RecordCause(cause CloseCause, phase ClosePhase) {
+	if r != nil && r.session != nil {
+		r.session.RecordCause(cause, phase)
+	}
+}
+
+// CloseReport returns the zero-secret CloseReport from the underlying Session.
+func (r *RemoteSession) CloseReport() CloseReport {
+	if r == nil || r.session == nil {
+		return CloseReport{Cause: CauseTransportError, Phase: PhaseTeardown}.Sanitized()
+	}
+	return r.session.CloseReport()
+}
+
+// Path returns the session's negotiated path label (`relay`, `direct_lan`, `direct_p2p`).
+func (r *RemoteSession) Path() PathKind {
+	if r == nil || r.session == nil {
+		return PathRelay
+	}
+	return r.session.Path()
 }
 
 // NotifyCallerReleased sends an authenticated, generation-bound caller_released
-// RPC on the still-open tunnel BEFORE closing the transport (v0.3.0 spec §5).
-// Returns nil only when the host explicitly acknowledges receipt; any EOF,
-// truncated ACK, disconnect, or timeout returns a non-nil error ("release
+// message on the independent ctl lane BEFORE closing the transport (spec §5.3).
+// Returns nil only when the host explicitly acknowledges receipt with a matching
+// terminal_ack; any EOF, disconnect, or timeout returns a non-nil error ("release
 // unconfirmed") while allowing immediate local teardown.
-func (r *RemoteSession) NotifyCallerReleased(ctx context.Context, reason string) error {
+func (r *RemoteSession) NotifyCallerReleased(ctx context.Context, _ string) error {
 	if r == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Terminal-only bound: if ctx expires during a stalled yamux write or ACK
-	// wait, close the transport (caller teardown is next) so we never hang.
-	stopAbort := context.AfterFunc(ctx, func() { _ = r.transport.Close() })
-	defer stopAbort()
-
-	meta := r.LeaseInfo()
-	st, err := r.transport.OpenStream(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+	if r.session == nil {
+		return envelope.New(envelope.CodeInternal, "remote session has no ctl lane")
 	}
-	defer st.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = st.SetDeadline(dl)
-	}
-
-	if err := writeRPC(st, rpcRequest{
-		Op:      "caller_released",
-		LeaseID: meta.LeaseID,
-		Fence:   meta.Fence,
-		Cause:   "caller_released",
-		Reason:  reason,
-	}); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	if err := st.CloseWrite(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	var resp rpcResponse
-	if err := readRPC(st, &resp); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	if !resp.OK {
-		return decodeRPCError(resp)
-	}
-	return nil
-}
-
-// TransportReport returns a snapshot of the negotiated transport report merged
-// with all underlay path switches and unknown/mixed intervals observed so far.
-func (r *RemoteSession) TransportReport() *TransportReport {
-	if r == nil {
-		return nil
-	}
-	r.reportMu.RLock()
-	var cp TransportReport
-	if r.report != nil {
-		cp = *r.report
-		cp.UDPSockets = append([]string(nil), r.report.UDPSockets...)
-	} else {
-		cp.Requested = TransportRelay
-		cp.Selected = TransportRelay
-	}
-	obs := r.observer
-	r.reportMu.RUnlock()
-	if obs != nil {
-		obs.ApplyToReport(&cp)
-	}
-	return &cp
-}
-
-// SampleTransportNow takes one synchronous underlay observation on a live
-// direct session before reading its final TransportReport (used before session
-// teardown so end-of-transfer path evidence and switches are captured).
-func (r *RemoteSession) SampleTransportNow(ctx context.Context) {
-	if r == nil {
-		return
-	}
-	r.reportMu.RLock()
-	obs := r.observer
-	r.reportMu.RUnlock()
-	if obs != nil {
-		obs.SampleNow(ctx)
-	}
+	return r.session.SendTerminal(ctx, CtlTypeCallerReleased, CauseCallerReleased)
 }
 
 func (r *RemoteSession) lockPort(port uint16) func() {
@@ -891,13 +869,9 @@ func (r *RemoteSession) watchTransportDone() {
 	defer r.wg.Done()
 	select {
 	case <-r.transport.Done():
-		// Drain acceptReverseLoop and any in-flight terminal notice reader
-		// BEFORE closing r.done so callers observing <-r.Done() deterministically
-		// see any authenticated owner_revoked notice via r.TerminalNotice() (S3-1).
+		r.acceptCancel()
 		<-r.acceptExited
-		r.termWG.Wait()
 		r.closeOnce.Do(func() {
-			r.acceptCancel()
 			r.cancel()
 			close(r.done)
 		})
@@ -914,60 +888,13 @@ func (r *RemoteSession) acceptReverseLoop() {
 			return
 		}
 		r.wg.Add(1)
-		r.termWG.Add(1)
 		go func(s Stream) {
 			defer r.wg.Done()
-			termDone := false
-			finishTerm := func() {
-				if !termDone {
-					termDone = true
-					r.termWG.Done()
-				}
-			}
-			defer finishTerm()
-
 			var req rpcRequest
 			if err := readRPC(s, &req); err != nil {
 				_ = s.Close()
 				return
 			}
-			if req.Op == "owner_revoked" {
-				if req.LeaseID != r.meta.LeaseID || req.Fence != r.meta.Fence {
-					finishTerm()
-					_ = writeRPC(s, encodeRPCError(envelope.New(envelope.CodeFenceMismatch, "owner_revoked generation mismatch")))
-					_ = s.Close()
-					return
-				}
-				notice := TerminalNotice{
-					Op:      "owner_revoked",
-					LeaseID: req.LeaseID,
-					Fence:   req.Fence,
-					Cause:   req.Cause,
-					Reason:  req.Reason,
-				}
-				if notice.Cause == "" {
-					notice.Cause = "owner_revoked"
-				}
-				r.termMu.Lock()
-				first := r.termNotice == nil
-				if first {
-					cp := notice
-					r.termNotice = &cp
-				}
-				cb := r.onOwnerRevoked
-				r.termMu.Unlock()
-				finishTerm()
-				if dr, ok := r.transport.(eofDrainReleaser); ok {
-					dr.releaseEOFDrain()
-				}
-				if first && cb != nil {
-					go cb(notice)
-				}
-				_ = writeRPC(s, rpcResponse{OK: true})
-				_ = s.Close()
-				return
-			}
-			finishTerm()
 			if req.Op != "reverse_accept" || req.Fence != r.meta.Fence {
 				_ = writeRPC(s, encodeRPCError(envelope.New(envelope.CodeFenceMismatch, "unexpected reverse_accept op or fence")))
 				_ = s.Close()
@@ -1006,32 +933,6 @@ func (r *RemoteSession) LeaseInfo() adbbridge.LeaseMeta {
 	return meta
 }
 
-// UpdateTicket attaches a host-signed renewed Ticket onto an already-connected
-// RemoteSession so both yamux and conn-per-stream sessions seamlessly continue
-// opening streams past the initial deadline (S2-07).
-func (r *RemoteSession) UpdateTicket(tk *Ticket, now time.Time) error {
-	if err := VerifyTicket(tk, r.hostPub, now); err != nil {
-		return err
-	}
-	r.metaMu.RLock()
-	sameGen := tk.LeaseID == r.meta.LeaseID && tk.Fence == r.meta.Fence && tk.Slot == r.meta.Slot
-	r.metaMu.RUnlock()
-	if !sameGen ||
-		subtle.ConstantTimeCompare(tk.CallerPubKey, r.callerPub) != 1 ||
-		subtle.ConstantTimeCompare(tk.GrantDigest, r.grantDigest) != 1 {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "renewed ticket does not match attached session")
-	}
-	if u, ok := r.transport.(TicketUpdater); ok {
-		if err := u.UpdateTicket(tk); err != nil {
-			return err
-		}
-	}
-	r.metaMu.Lock()
-	r.meta.ExpiresAt = time.Unix(tk.ExpiresAtUnix, 0).UTC()
-	r.metaMu.Unlock()
-	return nil
-}
-
 func (r *RemoteSession) Done() <-chan struct{} { return r.done }
 
 func (r *RemoteSession) Close() error {
@@ -1039,9 +940,6 @@ func (r *RemoteSession) Close() error {
 	r.closeOnce.Do(func() {
 		r.acceptCancel()
 		r.cancel()
-		if r.observer != nil {
-			r.observer.Stop()
-		}
 		close(r.done)
 		err = r.transport.Close()
 	})

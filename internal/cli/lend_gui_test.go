@@ -295,7 +295,7 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo hi", lend.CallerOfferOptions{})
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo hi", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,9 +411,13 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
 		ExpectedHostPub:    g.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
-	}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+	}, tunnel.MuxConfig{DialData: dialer})
 	if err != nil {
 		t.Fatalf("DialCallerTransport: %v", err)
+	}
+	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
+		_ = tr.Close()
+		t.Fatalf("SendCommit: %v", err)
 	}
 	revCh := make(chan tunnel.TerminalNotice, 1)
 	rs := tunnel.NewRemoteSessionWithOptions(g.Ticket, tr, tunnel.RemoteSessionOptions{
@@ -535,7 +539,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		mac := newFakeGUIMacTools()
 
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo cr", lend.CallerOfferOptions{})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo cr", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 		link, _ := sec.DirectURL()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -590,8 +594,11 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
 			ExpectedHostPub:    g.HostPubKey,
 			DisklessX25519Priv: sec.CallerDataPriv,
-		}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+		}, tunnel.MuxConfig{DialData: dialer})
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 			t.Fatal(err)
 		}
 		rs := tunnel.NewRemoteSession(g.Ticket, tr)
@@ -677,7 +684,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		mac.caffeinateInstant = true // exits immediately on its own
 
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo ka", lend.CallerOfferOptions{})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo ka", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 		link, _ := sec.DirectURL()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -723,7 +730,13 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		}
 		g := <-grantCh
 		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, _ := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
+			t.Fatal(err)
+		}
 		rs := tunnel.NewRemoteSession(g.Ticket, tr)
 		defer rs.Close()
 		defer tr.Close()
@@ -771,7 +784,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		mac.caffeinateGate = make(chan struct{})
 
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo kaf", lend.CallerOfferOptions{})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo kaf", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 		link, _ := sec.DirectURL()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -814,7 +827,13 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		}
 		g := <-grantCh
 		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, _ := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
+			t.Fatal(err)
+		}
 		rs := tunnel.NewRemoteSession(g.Ticket, tr)
 		defer rs.Close()
 		defer tr.Close()
@@ -949,7 +968,7 @@ func TestLendAcceptGUITabCloseBeforeGrantAndPlatformGates(t *testing.T) {
 	nowMono := func() time.Duration { return time.Duration(monoNs.Load()) }
 
 	secExp, _ := lend.NewCallerSecret(brokerURL, 15*time.Second, now)
-	offerExp, _ := lend.NewCallerOffer(secExp, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{})
+	offerExp, _ := lend.NewCallerOffer(secExp, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 	expLink, _ := secExp.DirectURL()
 	waiting := make(chan struct{}, 2)
 	offerExp.OnWaiting = func() {
@@ -1160,7 +1179,7 @@ func TestLendAcceptGUIConnectingPrePickerErrorsAndCancel(t *testing.T) {
 		// Rogue caller serves the same rid with a mismatched Ed25519 key -> triggers TLS 1.3 pin failure.
 		rogueSec := *sec
 		rogueSec.CallerPriv = otherSec.CallerPriv
-		rogueOffer, err := lend.NewCallerOffer(&rogueSec, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{})
+		rogueOffer, err := lend.NewCallerOffer(&rogueSec, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1569,7 +1588,7 @@ func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo dup", lend.CallerOfferOptions{})
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo dup", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1660,8 +1679,11 @@ func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T
 	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
 		ExpectedHostPub:    g.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
-	}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+	}, tunnel.MuxConfig{DialData: dialer})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 		t.Fatal(err)
 	}
 	rs := tunnel.NewRemoteSession(g.Ticket, tr)
@@ -1762,7 +1784,7 @@ func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 10*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{})
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 10*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{Transport: lend.TransportRelay})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1819,8 +1841,11 @@ func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
 	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
 		ExpectedHostPub:    g.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
-	}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+	}, tunnel.MuxConfig{DialData: dialer})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 		t.Fatal(err)
 	}
 	rs := tunnel.NewRemoteSession(g.Ticket, tr)

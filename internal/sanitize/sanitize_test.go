@@ -103,7 +103,7 @@ func TestSanitizeEnvOwner(t *testing.T) {
 	}
 }
 
-func TestPlatformAndTransportKinds(t *testing.T) {
+func TestPlatformAndPackagesKinds(t *testing.T) {
 	for _, ok := range []string{"android", "ios"} {
 		if why := Check(Platform, ok); why != "" {
 			t.Errorf("Platform rejected %q: %s", ok, why)
@@ -112,16 +112,6 @@ func TestPlatformAndTransportKinds(t *testing.T) {
 	for _, bad := range []string{"", "iOS", "watchos", "../ios"} {
 		if why := Check(Platform, bad); why == "" {
 			t.Errorf("Platform accepted %q", bad)
-		}
-	}
-	for _, ok := range []string{"local", "remote", "auto", "p2p", "relay"} {
-		if why := Check(Transport, ok); why != "" {
-			t.Errorf("Transport rejected %q: %s", ok, why)
-		}
-	}
-	for _, bad := range []string{"", "LOCAL", "ssh", "../remote"} {
-		if why := Check(Transport, bad); why == "" {
-			t.Errorf("Transport accepted %q", bad)
 		}
 	}
 	for _, ok := range []string{"com.example.app", "com.example.app,com.example.app_1"} {
@@ -156,61 +146,6 @@ func TestRemoteInputKinds(t *testing.T) {
 	for _, bad := range []string{"", "127.0.0.1", "127.0.0.1:99999", "127.0.0.1:abc", "-127.0.0.1:80"} {
 		if why := Check(Addr, bad); why == "" {
 			t.Errorf("Addr accepted %q", bad)
-		}
-	}
-
-	for _, ok := range []string{"shared_uid", "distinct_uid", "isolated_network"} {
-		if why := Check(Trust, ok); why != "" {
-			t.Errorf("Trust rejected %q: %s", ok, why)
-		}
-	}
-	for _, bad := range []string{"", "unverified", "root", "SHARED_UID"} {
-		if why := Check(Trust, bad); why == "" {
-			t.Errorf("Trust accepted %q", bad)
-		}
-	}
-
-	for _, ok := range []string{"ABCD-EFGH-JKMN-PQRS", "0123456789ABCDEF"} {
-		if why := Check(Code, ok); why != "" {
-			t.Errorf("Code rejected %q: %s", ok, why)
-		}
-	}
-	for _, bad := range []string{"", "ab", "-ABCD", "ABCD EFGH", "ABCD\nEFGH"} {
-		if why := Check(Code, bad); why == "" {
-			t.Errorf("Code accepted %q", bad)
-		}
-	}
-
-	for _, ok := range []string{"yamux", "conn-per-stream"} {
-		if why := Check(Mux, ok); why != "" {
-			t.Errorf("Mux rejected %q: %s", ok, why)
-		}
-	}
-	for _, bad := range []string{"", "quic", "smux"} {
-		if why := Check(Mux, bad); why == "" {
-			t.Errorf("Mux accepted %q", bad)
-		}
-	}
-
-	for _, ok := range []string{"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="} {
-		if why := Check(Base64, ok); why != "" {
-			t.Errorf("Base64 rejected %q: %s", ok, why)
-		}
-	}
-	for _, bad := range []string{"", "short", "AAAA AAAA AAAA AAAA", "-AAAAAAAAAAAAAAAA"} {
-		if why := Check(Base64, bad); why == "" {
-			t.Errorf("Base64 accepted %q", bad)
-		}
-	}
-
-	for _, ok := range []string{"SER1", "SER1,SER2,USB_01"} {
-		if why := Check(IDList, ok); why != "" {
-			t.Errorf("IDList rejected %q: %s", ok, why)
-		}
-	}
-	for _, bad := range []string{"", "SER1,", "SER1,../bad", "SER1, SER2"} {
-		if why := Check(IDList, bad); why == "" {
-			t.Errorf("IDList accepted %q", bad)
 		}
 	}
 }

@@ -44,26 +44,22 @@ var noExecRoots = []string{
 	"internal/relayproto",
 	"internal/tunnel",
 	"internal/broker",
-	"internal/isolation",
 	"internal/lend",
 	"internal/lendui",
-	"internal/provider",
+	"internal/p2p",
 	// The release client downloads and verifies; delegating to brew and
 	// smoke-running a new binary stay in internal/cli via internal/execrun.
 	"internal/upgrade",
 }
 
 // noTCPListenPkgs are packages forbidden from binding any TCP/UDP/HTTP listener
-// (the host bridge and provider daemon may only listen on host-chosen AF_UNIX
-// sockets, spec §5.3; the relay client, E2EE tunnel, and isolation probe are
-// strictly dial-only, Goal 04 BOUNDARIES).
+// (the host bridge and lend worker may only listen on host-chosen AF_UNIX
+// sockets; the relay client and E2EE tunnel are strictly dial-only).
 var noTCPListenPkgs = []string{
 	"internal/adbbridge",
 	"internal/relayproto",
 	"internal/tunnel",
-	"internal/isolation",
 	"internal/lend",
-	"internal/provider",
 	"internal/upgrade",
 }
 
@@ -704,75 +700,29 @@ func TestBridgeNeverBindsTCPCatchesPlantedViolations(t *testing.T) {
 	}
 }
 
-func tsnetDirectViolations(t *testing.T, root string) []string {
-	t.Helper()
-	var bad []string
-	for _, f := range sources(t, root) {
-		if f.rel != "internal/tsnetdirect" {
-			continue
-		}
-		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
-		ast.Inspect(f.ast, func(n ast.Node) bool {
-			if kv, ok := n.(*ast.KeyValueExpr); ok {
-				if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "RunWebClient" {
-					if val, ok := kv.Value.(*ast.Ident); ok && val.Name == "true" {
-						bad = append(bad, f.fset.Position(kv.Pos()).String()+" RunWebClient: true forbidden in internal/tsnetdirect")
-					}
-				}
-			}
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			if path, name, isQual := qualified(f, call.Fun); isQual {
-				switch {
-				case path == "net" && (name == "Listen" || name == "ListenTCP" || name == "ListenUDP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP"):
-					bad = append(bad, f.fset.Position(call.Pos()).String()+" "+path+"."+name+" forbidden in internal/tsnetdirect")
-				case path == "net/http" && (name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
-					bad = append(bad, f.fset.Position(call.Pos()).String()+" "+path+"."+name+" forbidden in internal/tsnetdirect")
-				}
-				return true
-			}
-			if sel, isSel := call.Fun.(*ast.SelectorExpr); isSel {
-				switch sel.Sel.Name {
-				case "Loopback", "ListenFunnel", "ListenTLS", "ListenAndServe", "ListenAndServeTLS":
-					bad = append(bad, f.fset.Position(call.Pos()).String()+" ."+sel.Sel.Name+" forbidden in internal/tsnetdirect")
-				}
-			}
-			return true
-		})
-	}
-	sort.Strings(bad)
-	return bad
-}
-
-func TestTsnetDirectHardening(t *testing.T) {
-	if bad := tsnetDirectViolations(t, moduleRoot(t)); len(bad) > 0 {
-		t.Fatalf("host listener or forbidden tsnet surface in internal/tsnetdirect:\n%s", strings.Join(bad, "\n"))
-	}
-}
-
-func TestTsnetDirectHardeningCatchesPlantedViolations(t *testing.T) {
-	root := plantModule(t, map[string]string{
-		"internal/tsnetdirect/bad1.go": "package tsnetdirect\nimport \"net\"\nfunc A() { _, _ = net.Listen(\"tcp\", \":0\") }\n",
-		"internal/tsnetdirect/bad2.go": "package tsnetdirect\ntype S struct{}\nfunc (S) Loopback() {}\nfunc B(s S) { s.Loopback() }\n",
-		"internal/tsnetdirect/bad3.go": "package tsnetdirect\ntype S struct{ RunWebClient bool }\nvar X = S{RunWebClient: true}\n",
-		"internal/tsnetdirect/bad4.go": "package tsnetdirect\ntype S struct{}\nfunc (S) ListenFunnel(string, string) {}\nfunc C(s S) { s.ListenFunnel(\"tcp\", \":443\") }\n",
-		"internal/tsnetdirect/ok.go":   "package tsnetdirect\ntype S struct{ RunWebClient bool }\nfunc (S) Listen(string, string) {}\nfunc OK(s S) { _ = S{RunWebClient: false}; s.Listen(\"tcp\", \":7631\") }\n",
-	})
-	bad := tsnetDirectViolations(t, root)
-	for _, want := range []string{
-		"internal/tsnetdirect/bad1.go",
-		"internal/tsnetdirect/bad2.go",
-		"internal/tsnetdirect/bad3.go",
-		"internal/tsnetdirect/bad4.go",
-	} {
-		if !containsFile(bad, want) {
-			t.Errorf("planted violation in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+// TestNoRetiredPoolOrTailscaleDeps enforces Goal 01's clean retirement of
+// remote Pool packages and Tailscale/WireGuard/gvisor dependencies from the
+// binary's dependency closure.
+func TestNoRetiredPoolOrTailscaleDeps(t *testing.T) {
+	root := moduleRoot(t)
+	for _, retired := range []string{"internal/tsnetdirect", "internal/isolation", "internal/provider"} {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(retired))); !os.IsNotExist(err) {
+			t.Fatalf("retired package %s still exists", retired)
 		}
 	}
-	if containsFile(bad, "internal/tsnetdirect/ok.go") {
-		t.Errorf("clean tsnet.Server.Listen was flagged")
+	cmd := exec.Command("go", "list", "-deps", "./cmd/device-slot")
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./cmd/device-slot failed: %v\n%s", err, string(out))
+	}
+	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		d := strings.TrimSpace(dep)
+		for _, badPrefix := range []string{"tailscale.com", "github.com/tailscale/", "gvisor.dev/", "golang.zx2c4.com/", "github.com/hashicorp/yamux"} {
+			if d == badPrefix || strings.HasPrefix(d, badPrefix) {
+				t.Fatalf("forbidden dependency %q remains in ./cmd/device-slot closure", d)
+			}
+		}
 	}
 }
 
@@ -1057,4 +1007,320 @@ func containsFile(lines []string, rel string) bool {
 		}
 	}
 	return false
+}
+
+// --- Goal 03 internal/p2p architecture boundary (spec §7) ---
+
+func isZeroIntLit(e ast.Expr) bool {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.INT {
+		return false
+	}
+	v, err := strconv.ParseInt(lit.Value, 0, 64)
+	return err == nil && v == 0
+}
+
+func isWildcardIPExpr(f file, e ast.Expr) bool {
+	switch v := e.(type) {
+	case *ast.Ident:
+		return v.Name == "nil"
+	case *ast.SelectorExpr:
+		if path, name, ok := qualified(f, v); ok && path == "net" && (name == "IPv4zero" || name == "IPv6zero" || name == "IPv6unspecified") {
+			return true
+		}
+	case *ast.CallExpr:
+		if path, name, ok := qualified(f, v.Fun); ok && path == "net" {
+			switch name {
+			case "IPv4":
+				if len(v.Args) == 4 && isZeroIntLit(v.Args[0]) && isZeroIntLit(v.Args[1]) && isZeroIntLit(v.Args[2]) && isZeroIntLit(v.Args[3]) {
+					return true
+				}
+			case "ParseIP":
+				if isStringLiteralArg(v.Args, 0, "0.0.0.0") || isStringLiteralArg(v.Args, 0, "::") || isStringLiteralArg(v.Args, 0, "") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isValidEnumeratedUDP4AddrArg(f file, expr ast.Expr) (bool, string) {
+	u, ok := expr.(*ast.UnaryExpr)
+	if !ok || u.Op != token.AND {
+		return false, "must pass &net.UDPAddr{IP: <non-wildcard>, Port: 0}"
+	}
+	cl, ok := u.X.(*ast.CompositeLit)
+	if !ok {
+		return false, "must pass &net.UDPAddr{IP: <non-wildcard>, Port: 0}"
+	}
+	if path, name, isQual := qualified(f, cl.Type); !isQual || path != "net" || name != "UDPAddr" {
+		return false, "composite literal must be net.UDPAddr"
+	}
+	var (
+		seenIP   bool
+		seenPort bool
+	)
+	for _, elt := range cl.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			return false, "net.UDPAddr literal must use keyed fields (IP and Port)"
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			return false, "net.UDPAddr literal field key must be identifier"
+		}
+		switch key.Name {
+		case "IP":
+			seenIP = true
+			if isWildcardIPExpr(f, kv.Value) {
+				return false, "wildcard or nil IP forbidden in net.ListenUDP"
+			}
+		case "Port":
+			seenPort = true
+			if !isZeroIntLit(kv.Value) {
+				return false, "non-zero or non-literal Port forbidden in net.ListenUDP (must be literal 0)"
+			}
+		}
+	}
+	if !seenIP {
+		return false, "omitted IP (wildcard) forbidden in net.ListenUDP"
+	}
+	if !seenPort {
+		return false, "Port must be explicitly set to literal 0 in net.ListenUDP"
+	}
+	return true, ""
+}
+
+func p2pHardeningViolations(t *testing.T, root string) []string {
+	t.Helper()
+	allFiles := sources(t, root)
+	pkgFiles := map[string][]file{}
+	for _, f := range allFiles {
+		pkgFiles[f.rel] = append(pkgFiles[f.rel], f)
+	}
+
+	var bad []string
+	if len(pkgFiles["internal/p2p"]) == 0 {
+		bad = append(bad, "internal/p2p: required package has no non-test Go source files")
+	}
+
+	p2pImport := module + "/internal/p2p"
+
+	// Rule A: internal/p2p may be imported ONLY by internal/cli (composition root).
+	for _, f := range allFiles {
+		if f.rel == "internal/cli" || f.rel == "internal/p2p" {
+			continue
+		}
+		for _, im := range f.ast.Imports {
+			p, _ := strconv.Unquote(im.Path.Value)
+			if p == p2pImport {
+				bad = append(bad, f.fset.Position(im.Pos()).String()+" internal/p2p may only be imported by internal/cli (found in "+f.rel+")")
+			}
+		}
+	}
+
+	// Rule B: internal/p2p must be transitively unreachable from listener-banned closures.
+	visited := map[string]bool{}
+	var queue []string
+	for _, p := range noTCPListenPkgs {
+		if len(pkgFiles[p]) == 0 {
+			continue
+		}
+		visited[p] = true
+		queue = append(queue, p)
+	}
+	modPrefix := module + "/"
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == "internal/p2p" {
+			bad = append(bad, "internal/p2p: reachable from listener-banned package closure")
+		}
+		for _, f := range pkgFiles[cur] {
+			for _, im := range f.ast.Imports {
+				p, _ := strconv.Unquote(im.Path.Value)
+				if strings.HasPrefix(p, modPrefix) {
+					depRel := strings.TrimPrefix(p, modPrefix)
+					if !visited[depRel] {
+						visited[depRel] = true
+						queue = append(queue, depRel)
+					}
+				}
+			}
+		}
+	}
+
+	// Rule C: inside internal/p2p, zero TCP/HTTP/mDNS/generic listeners, and
+	// net.ListenUDP may appear in AT MOST ONE factory function, strictly as a
+	// direct call `net.ListenUDP("udp4", &net.UDPAddr{IP: <non-wildcard>, Port: 0})`.
+	var listenUDPCount int
+	listenUDPFuncs := map[string]bool{}
+	for _, f := range pkgFiles["internal/p2p"] {
+		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
+		for _, decl := range f.ast.Decls {
+			declName := "<init>"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				declName = fn.Name.Name
+			}
+			permittedListenUDP := map[*ast.SelectorExpr]bool{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if path, name, isQual := qualified(f, sel); isQual && path == "net" && name == "ListenUDP" {
+					listenUDPCount++
+					listenUDPFuncs[f.path+":"+declName] = true
+					if !isStringLiteralArg(call.Args, 0, "udp4") {
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP in internal/p2p must use literal \"udp4\" network")
+					} else if len(call.Args) < 2 {
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP missing local address")
+					} else if okAddr, why := isValidEnumeratedUDP4AddrArg(f, call.Args[1]); !okAddr {
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP in internal/p2p: "+why)
+					} else {
+						permittedListenUDP[sel] = true
+					}
+					if listenUDPCount > 1 {
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" second net.ListenUDP call forbidden in internal/p2p (single factory rule)")
+					}
+				}
+				// Check net.ListenConfig.Listen(ctx, net, addr) or .ListenPacket(...) method calls.
+				if _, _, isQual := qualified(f, sel); !isQual {
+					switch sel.Sel.Name {
+					case "Listen":
+						// net.ListenConfig.Listen takes 3 args (ctx, network, addr);
+						// quic.Transport.Listen over icePacketConn takes 2 args (tlsConf, quicConf).
+						if len(call.Args) == 3 {
+							bad = append(bad, f.fset.Position(call.Pos()).String()+" ListenConfig.Listen forbidden in internal/p2p")
+						}
+					case "ListenPacket", "ListenAndServe", "ListenAndServeTLS", "ServeTLS":
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" ."+sel.Sel.Name+" forbidden in internal/p2p")
+					}
+				}
+				return true
+			})
+
+			// Permit the transport.Net interface method signature
+			// `CreateListenConfig(*net.ListenConfig)` while still inspecting
+			// its body and every other declaration in full.
+			inspectRoot := ast.Node(decl)
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && fn.Name.Name == "CreateListenConfig" && fn.Body != nil {
+				inspectRoot = fn.Body
+			}
+			ast.Inspect(inspectRoot, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if path, name, isQual := qualified(f, sel); isQual {
+					switch {
+					case path == "net" && (name == "Listen" || name == "ListenTCP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP" || name == "ListenUnix" || name == "ListenUnixgram" || name == "ListenConfig" || name == "FileListener" || name == "FilePacketConn"):
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/p2p")
+					case path == "net" && name == "ListenUDP" && !permittedListenUDP[sel]:
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" net.ListenUDP must only be called directly in the single permitted factory")
+					case path == "net/http" && (name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/p2p")
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(listenUDPFuncs) > 1 {
+		bad = append(bad, "internal/p2p: multiple functions invoke net.ListenUDP")
+	}
+
+	sort.Strings(bad)
+	return bad
+}
+
+func TestP2PHardening(t *testing.T) {
+	if bad := p2pHardeningViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("internal/p2p security boundary violation:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestP2PHardeningCatchesPlantedViolations(t *testing.T) {
+	// 1. Alternate importer + reachable from listener-banned package.
+	rootImporter := plantModule(t, map[string]string{
+		"internal/p2p/ok.go":       "package p2p\nimport \"net\"\nfunc listenOne(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+		"internal/cli/ok.go":       "package cli\nimport _ \"" + module + "/internal/p2p\"\n",
+		"internal/lend/bad_imp.go": "package lend\nimport _ \"" + module + "/internal/p2p\"\n",
+	})
+	badImp := p2pHardeningViolations(t, rootImporter)
+	if !containsFile(badImp, "internal/lend/bad_imp.go") {
+		t.Errorf("planted alternate importer not caught; got:\n%s", strings.Join(badImp, "\n"))
+	}
+	if containsFile(badImp, "internal/cli/ok.go") || containsFile(badImp, "internal/p2p/ok.go") {
+		t.Errorf("clean files flagged:\n%s", strings.Join(badImp, "\n"))
+	}
+
+	// 2. Second ListenUDP factory in internal/p2p.
+	rootSecond := plantModule(t, map[string]string{
+		"internal/p2p/ok.go":     "package p2p\nimport \"net\"\nfunc f1(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+		"internal/p2p/second.go": "package p2p\nimport \"net\"\nfunc f2(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+	})
+	badSecond := p2pHardeningViolations(t, rootSecond)
+	if !containsFile(badSecond, "internal/p2p/second.go") {
+		t.Errorf("planted second ListenUDP factory not caught; got:\n%s", strings.Join(badSecond, "\n"))
+	}
+
+	// 3. Non-zero port and non-literal port.
+	rootPort := plantModule(t, map[string]string{
+		"internal/p2p/bad_port1.go": "package p2p\nimport \"net\"\nfunc f1(ip net.IP) { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 5353}) }\n",
+		"internal/p2p/bad_port2.go": "package p2p\nimport \"net\"\nfunc f2(ip net.IP, p int) { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: p}) }\n",
+	})
+	badPort := p2pHardeningViolations(t, rootPort)
+	for _, want := range []string{"internal/p2p/bad_port1.go", "internal/p2p/bad_port2.go"} {
+		if !containsFile(badPort, want) {
+			t.Errorf("planted non-zero port in %s not caught; got:\n%s", want, strings.Join(badPort, "\n"))
+		}
+	}
+
+	// 4. Wildcard addresses (nil, IPv4zero, IPv4(0,0,0,0), omitted IP, ParseIP("0.0.0.0")).
+	rootWild := plantModule(t, map[string]string{
+		"internal/p2p/wild1.go": "package p2p\nimport \"net\"\nfunc w1() { _, _ = net.ListenUDP(\"udp4\", nil) }\n",
+		"internal/p2p/wild2.go": "package p2p\nimport \"net\"\nfunc w2() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.IPv4zero, Port: 0}) }\n",
+		"internal/p2p/wild3.go": "package p2p\nimport \"net\"\nfunc w3() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 0}) }\n",
+		"internal/p2p/wild4.go": "package p2p\nimport \"net\"\nfunc w4() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{Port: 0}) }\n",
+		"internal/p2p/wild5.go": "package p2p\nimport \"net\"\nfunc w5() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.ParseIP(\"0.0.0.0\"), Port: 0}) }\n",
+	})
+	badWild := p2pHardeningViolations(t, rootWild)
+	for _, want := range []string{
+		"internal/p2p/wild1.go",
+		"internal/p2p/wild2.go",
+		"internal/p2p/wild3.go",
+		"internal/p2p/wild4.go",
+		"internal/p2p/wild5.go",
+	} {
+		if !containsFile(badWild, want) {
+			t.Errorf("planted wildcard address in %s not caught; got:\n%s", want, strings.Join(badWild, "\n"))
+		}
+	}
+
+	// 5. TCP / HTTP / generic listeners in internal/p2p.
+	rootTCP := plantModule(t, map[string]string{
+		"internal/p2p/tcp1.go": "package p2p\nimport \"net\"\nfunc t1() { _, _ = net.Listen(\"tcp\", \"127.0.0.1:0\") }\n",
+		"internal/p2p/tcp2.go": "package p2p\nimport \"net\"\nfunc t2() { _, _ = net.ListenTCP(\"tcp4\", nil) }\n",
+		"internal/p2p/tcp3.go": "package p2p\nimport \"net/http\"\nfunc t3() { _ = http.ListenAndServe(\"127.0.0.1:0\", nil) }\n",
+		"internal/p2p/tcp4.go": "package p2p\nimport \"net\"\nfunc t4() { _, _ = net.ListenPacket(\"udp4\", \"0.0.0.0:0\") }\n",
+		"internal/p2p/tcp5.go": "package p2p\nimport (\n\t\"context\"\n\t\"net\"\n)\nfunc t5() { var lc net.ListenConfig; _, _ = lc.Listen(context.Background(), \"tcp\", \":0\") }\n",
+	})
+	badTCP := p2pHardeningViolations(t, rootTCP)
+	for _, want := range []string{
+		"internal/p2p/tcp1.go",
+		"internal/p2p/tcp2.go",
+		"internal/p2p/tcp3.go",
+		"internal/p2p/tcp4.go",
+		"internal/p2p/tcp5.go",
+	} {
+		if !containsFile(badTCP, want) {
+			t.Errorf("planted TCP/HTTP listener in %s not caught; got:\n%s", want, strings.Join(badTCP, "\n"))
+		}
+	}
 }

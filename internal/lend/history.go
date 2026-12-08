@@ -9,36 +9,48 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
+
+// CloseReport aliases tunnel.CloseReport so packages such as internal/lendui
+// can surface the zero-secret termination summary without importing
+// internal/tunnel directly.
+type CloseReport = tunnel.CloseReport
 
 const (
 	// DefaultHistoryLimit caps how many recent ended lends `lend status` returns.
 	DefaultHistoryLimit = 20
 
-	// Terminal causes recorded locally when a lend ends (spec §5).
-	CauseCallerReleased = "caller_released"
-	CauseOwnerRevoked   = "owner_revoked"
-	CauseExpired        = "expired"
-	CauseDisconnected   = "disconnected"
+	// Closed terminal causes recorded when a lend ends (spec §5.6).
+	CauseCallerReleased      = string(tunnel.CauseCallerReleased)
+	CauseOwnerRevoked        = string(tunnel.CauseOwnerRevoked)
+	CauseExpired             = string(tunnel.CauseExpired)
+	CauseLivenessLost        = string(tunnel.CauseLivenessLost)
+	CausePathNegotiationLost = string(tunnel.CausePathNegotiationLost)
+	CauseTransportError      = string(tunnel.CauseTransportError)
+	CauseBrokerClosed        = string(tunnel.CauseBrokerClosed)
+	CauseInterrupted         = string(tunnel.CauseInterrupted)
 )
 
 // HistoryEntry is one non-secret terminal record appended to
-// <stateDir>/lend/history.jsonl (0600) so `lend status` and the future lend
-// page can display recent ended lends after the ephemeral worker exits.
+// <stateDir>/lend/history.jsonl (0600) so `lend status` and the lend page can
+// display recent ended lends after the ephemeral worker exits.
 type HistoryEntry struct {
-	Timestamp string `json:"ts"`
-	LeaseID   string `json:"lease_id"`
-	Serial    string `json:"serial"`
-	Model     string `json:"model,omitempty"`
-	Fence     uint64 `json:"fence"`
-	Rights    Rights `json:"rights"`
-	CallerFP  string `json:"caller_fp"`
-	Broker    string `json:"broker"`
-	Cause     string `json:"cause"`
-	Detail    string `json:"detail,omitempty"`
-	StartedAt string `json:"started_at"`
-	EndedAt   string `json:"ended_at"`
-	ExpiresAt string `json:"expires_at"`
+	Timestamp   string       `json:"ts"`
+	LeaseID     string       `json:"lease_id"`
+	Serial      string       `json:"serial"`
+	Model       string       `json:"model,omitempty"`
+	Fence       uint64       `json:"fence"`
+	Rights      Rights       `json:"rights"`
+	CallerFP    string       `json:"caller_fp"`
+	Broker      string       `json:"broker"`
+	Path        string       `json:"path,omitempty"`
+	Cause       string       `json:"cause"`
+	Detail      string       `json:"detail,omitempty"`
+	CloseReport *CloseReport `json:"close_report,omitempty"`
+	StartedAt   string       `json:"started_at"`
+	EndedAt     string       `json:"ended_at"`
+	ExpiresAt   string       `json:"expires_at"`
 }
 
 // AppendHistory atomically appends one non-secret terminal lend record to

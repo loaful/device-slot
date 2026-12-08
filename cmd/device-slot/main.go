@@ -6,6 +6,8 @@ package main
 import (
 	"os"
 
+	_ "github.com/loaful/device-slot/internal/envscrub"
+
 	"github.com/loaful/device-slot/internal/cli"
 )
 

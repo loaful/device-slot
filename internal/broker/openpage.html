@@ -80,7 +80,6 @@ code{display:inline-block;font-family:var(--font-mono);font-size:var(--text-sm);
 <div class="divider" aria-hidden="true"></div>
 <div class="hint">
 <div class="hint-row"><span id="hint-p1">未自动打开时，先在 Mac 运行一次</span><code>device-slot lend setup</code></div>
-<div class="hint-row"><span id="hint-p2">旧版 v1 链接请运行</span><code>device-slot provider url-handler install</code></div>
 <div class="hint-row"><span id="hint-p3">完成后点击上方按钮重试。</span></div>
 </div>
 </section>
@@ -244,11 +243,10 @@ function validV2PageLocation(href) {
   }
   return isValidBrokerOrigin(bytes);
 }
-// approvalLink turns this page's fragment into either the v1
-// device-slot://approve link or the v2 device-slot://lend link, or returns ""
-// for anything it refuses. It never percent-decodes a value: it accepts
-// exactly what the Go parsers accept, so a refused value has no encoded
-// alternate.
+// approvalLink turns this page's fragment into a v2 device-slot://lend link,
+// or returns "" for anything it refuses. It never percent-decodes a value: it
+// accepts exactly what the Go parser accepts, so a refused value has no
+// encoded alternate.
 function approvalLink(hash, search) {
   if (search !== "" || hash.charAt(0) !== "#" || hash.length < 2 || hash.length > 512) return "";
   var seen = Object.create(null);
@@ -259,39 +257,17 @@ function approvalLink(hash, search) {
     if (eq < 0) return "";
     var key = items[i].slice(0, eq);
     var val = items[i].slice(eq + 1);
-    if (key !== "v" && key !== "host" && key !== "req" && key !== "code" && key !== "b" && key !== "r" && key !== "c" && key !== "i" && key !== "x") return "";
+    if (key !== "v" && key !== "b" && key !== "r" && key !== "c" && key !== "i" && key !== "x") return "";
     if (val === "") return "";
     if (Object.prototype.hasOwnProperty.call(seen, key)) return "";
     seen[key] = val;
     count++;
-  }
-  if (seen.v === "1") {
-    var v1Alpha = /^[A-Za-z0-9._:@+-]+$/;
-    for (var k1 in seen) {
-      if (!Object.prototype.hasOwnProperty.call(seen, k1)) continue;
-      if (k1 !== "v" && k1 !== "host" && k1 !== "req" && k1 !== "code") return "";
-      if (!v1Alpha.test(seen[k1])) return "";
-    }
-    var host = seen.host;
-    var req = seen.req;
-    if (host === undefined || req === undefined) return "";
-    if (host.length > 128 || host.indexOf("..") >= 0 || !/^[A-Za-z0-9_:@+][A-Za-z0-9._:@+-]*$/.test(host)) return "";
-    if (!/^apr-[0-9a-f]{12}$/.test(req)) return "";
-    var v1Link = "device-slot://approve?v=1&host=" + host + "&req=" + req;
-    if (seen.code !== undefined) {
-      if (!/^[0-9A-Za-z][0-9A-Za-z-]{3,31}$/.test(seen.code)) return "";
-      var c = seen.code.toUpperCase().split("-").join("");
-      if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(c)) return "";
-      v1Link += "&code=" + c.slice(0, 4) + "-" + c.slice(4, 8) + "-" + c.slice(8, 12) + "-" + c.slice(12, 16);
-    }
-    return v1Link.length > 256 ? "" : v1Link;
   }
   if (seen.v === "2") {
     if (count !== 6) return "";
     var v2Alpha = /^[A-Za-z0-9_-]+$/;
     for (var k2 in seen) {
       if (!Object.prototype.hasOwnProperty.call(seen, k2)) continue;
-      if (k2 !== "v" && k2 !== "b" && k2 !== "r" && k2 !== "c" && k2 !== "i" && k2 !== "x") return "";
       if (!v2Alpha.test(seen[k2])) return "";
     }
     if (seen.b === undefined || seen.r === undefined || seen.c === undefined || seen.i === undefined || seen.x === undefined) return "";
@@ -313,18 +289,14 @@ var OPEN_COPY = {
     langAttr: "zh-CN",
     langLabel: "语言",
     statusLaunching: "正在本机打开 device-slot…",
-    statusOpenedV2: "已在本地页面打开 device-slot",
-    statusOpenedV1: "已在 Mac 上打开 device-slot",
+    statusOpened: "已在本地页面打开 device-slot",
     statusReady: "准备打开 device-slot",
     leadDefault: "你的 Mac 将打开 device-slot；在本地确认前，不会借出任何手机。仅打开你预期的链接。",
-    leadDefaultV1: "你的 Mac 将打开 device-slot；在你确认前，不会借出任何手机。仅打开你预期的链接。",
-    leadOpenedV2: "本地授权页面应已在浏览器中打开，可安全关闭此标签页。如果未看到页面，点击下方重试。",
-    leadOpenedV1: "原生授权对话框应已在 Mac 上打开，可安全关闭此标签页。如果未看到弹窗，点击下方重试。",
+    leadOpened: "本地授权页面应已在浏览器中打开，可安全关闭此标签页。如果未看到页面，点击下方重试。",
     btnLaunching: "正在打开 device-slot…",
     btnOpen: "打开 device-slot",
     btnRetry: "重新打开 device-slot",
     hint1: "未自动打开时，先在 Mac 运行一次",
-    hint2: "旧版 v1 链接请运行",
     hint3: "完成后点击上方按钮重试。",
     invalidHeading: "链接无效",
     invalid: "此 device-slot 链接不完整或格式无效，请让对方重新发送链接。"
@@ -333,18 +305,14 @@ var OPEN_COPY = {
     langAttr: "en",
     langLabel: "Language",
     statusLaunching: "Opening device-slot on your Mac…",
-    statusOpenedV2: "Opened in the local device-slot page",
-    statusOpenedV1: "Opened device-slot on your Mac",
+    statusOpened: "Opened in the local device-slot page",
     statusReady: "Ready to open device-slot",
     leadDefault: "Your Mac asks to open device-slot. Nothing is approved or lent until you confirm there. Open only a link you expect.",
-    leadDefaultV1: "Your Mac asks to open device-slot. Nothing is approved or lent until you confirm there. Open only a link you expect.",
-    leadOpenedV2: "The local approval page should now be open in your browser, so you can safely close this tab. If nothing opened when you return, click below to try again.",
-    leadOpenedV1: "The native approval dialog should now be open on your Mac, so you can safely close this tab. If nothing opened when you return, click below to try again.",
+    leadOpened: "The local approval page should now be open in your browser, so you can safely close this tab. If nothing opened when you return, click below to try again.",
     btnLaunching: "Opening device-slot…",
     btnOpen: "Open device-slot",
     btnRetry: "Open device-slot again",
     hint1: "If nothing opens, set up this Mac once:",
-    hint2: "For legacy v1 links, run:",
     hint3: "Then click the button above to retry.",
     invalidHeading: "Invalid link",
     invalid: "This device-slot link is incomplete or malformed. Ask the requester to send the link again."
@@ -359,7 +327,6 @@ function setAttr(el, name, val) {
 function main() {
   var currentLang = "zh";
   var currentLink = "";
-  var isV2 = false;
   var viewMode = "invalid";
   var launchLocked = false;
   var cooldownTimer = null;
@@ -388,10 +355,8 @@ function main() {
     var invText = byId("invalid-text");
     if (invText) invText.textContent = c.invalid;
     var h1 = byId("hint-p1");
-    var h2 = byId("hint-p2");
     var h3 = byId("hint-p3");
     if (h1) h1.textContent = c.hint1;
-    if (h2) h2.textContent = c.hint2;
     if (h3) h3.textContent = c.hint3;
 
     var readyEl = byId("ready");
@@ -413,14 +378,13 @@ function main() {
     var spinner = byId("spinner");
     var statusText = byId("status-text");
     var leadText = byId("lead-text");
-    var leadCopy = isV2 ? c.leadDefault : c.leadDefaultV1;
     if (viewMode === "launching") {
       if (readyEl) readyEl.className = "panel is-launching";
       if (progressTrack) progressTrack.hidden = false;
       if (spinner) spinner.hidden = false;
       if (statusRow) setAttr(statusRow, "aria-busy", "true");
       if (statusText) statusText.textContent = c.statusLaunching;
-      if (leadText) leadText.textContent = leadCopy;
+      if (leadText) leadText.textContent = c.leadDefault;
       if (openEl) {
         openEl.textContent = c.btnLaunching;
         openEl.className = "btn is-disabled";
@@ -434,8 +398,8 @@ function main() {
       if (progressTrack) progressTrack.hidden = true;
       if (spinner) spinner.hidden = true;
       if (statusRow) setAttr(statusRow, "aria-busy", launchLocked ? "true" : "false");
-      if (statusText) statusText.textContent = isV2 ? c.statusOpenedV2 : c.statusOpenedV1;
-      if (leadText) leadText.textContent = isV2 ? c.leadOpenedV2 : c.leadOpenedV1;
+      if (statusText) statusText.textContent = c.statusOpened;
+      if (leadText) leadText.textContent = c.leadOpened;
       if (openEl) {
         openEl.textContent = c.btnRetry;
         openEl.className = launchLocked ? "btn btn-secondary is-disabled" : "btn btn-secondary";
@@ -450,7 +414,7 @@ function main() {
       if (spinner) spinner.hidden = true;
       if (statusRow) setAttr(statusRow, "aria-busy", "false");
       if (statusText) statusText.textContent = c.statusReady;
-      if (leadText) leadText.textContent = leadCopy;
+      if (leadText) leadText.textContent = c.leadDefault;
       if (openEl) {
         openEl.textContent = c.btnOpen;
         openEl.className = "btn";
@@ -542,7 +506,6 @@ function main() {
     return;
   }
   currentLink = link;
-  isV2 = link.indexOf("device-slot://lend?") === 0;
   triggerLaunch();
 }
 if (typeof document !== "undefined") main();

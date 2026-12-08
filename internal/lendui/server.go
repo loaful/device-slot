@@ -119,6 +119,7 @@ type ActiveView struct {
 	Model       string      `json:"model,omitempty"`
 	Fence       uint64      `json:"fence"`
 	Rights      lend.Rights `json:"rights"`
+	Path        string      `json:"path,omitempty"`
 	StartedAt   string      `json:"started_at"`
 	ExpiresAt   string      `json:"expires_at"`
 	ExpiresUnix int64       `json:"expires_unix"`
@@ -127,28 +128,29 @@ type ActiveView struct {
 
 // StateSnapshot is the JSON payload returned by GET /api/state and POST mutations.
 type StateSnapshot struct {
-	Version           uint64       `json:"version"`
-	Phase             string       `json:"phase"`
-	NowUnix           int64        `json:"now_unix"`
-	CallerLabel       string       `json:"caller_label"`
-	CallerFingerprint string       `json:"caller_fingerprint"`
-	Broker            string       `json:"broker"`
-	RequestedRights   lend.Rights  `json:"requested_rights"`
-	RequestedTTLSec   int          `json:"requested_ttl_sec"`
-	MaxGrantTTLSec    int          `json:"max_grant_ttl_sec"`
-	EffectiveTTLSec   int          `json:"effective_ttl_sec"`
-	AdvisoryCommand   string       `json:"advisory_command,omitempty"`
-	OfferExpiresAt    string       `json:"offer_expires_at"`
-	OfferExpiresUnix  int64        `json:"offer_expires_unix"`
-	KeepAwakeDefault  bool         `json:"keep_awake_default"`
-	KeepAwakeActive   bool         `json:"keep_awake_active"`
-	KeepAwakeStatus   string       `json:"keep_awake_status,omitempty"`
-	Devices           []DeviceView `json:"devices"`
-	DiscoveryError    string       `json:"discovery_error,omitempty"`
-	Active            *ActiveView  `json:"active,omitempty"`
-	TerminalCause     string       `json:"terminal_cause,omitempty"`
-	TerminalDetail    string       `json:"terminal_detail,omitempty"`
-	EndedAt           string       `json:"ended_at,omitempty"`
+	Version           uint64            `json:"version"`
+	Phase             string            `json:"phase"`
+	NowUnix           int64             `json:"now_unix"`
+	CallerLabel       string            `json:"caller_label"`
+	CallerFingerprint string            `json:"caller_fingerprint"`
+	Broker            string            `json:"broker"`
+	RequestedRights   lend.Rights       `json:"requested_rights"`
+	RequestedTTLSec   int               `json:"requested_ttl_sec"`
+	MaxGrantTTLSec    int               `json:"max_grant_ttl_sec"`
+	EffectiveTTLSec   int               `json:"effective_ttl_sec"`
+	AdvisoryCommand   string            `json:"advisory_command,omitempty"`
+	OfferExpiresAt    string            `json:"offer_expires_at"`
+	OfferExpiresUnix  int64             `json:"offer_expires_unix"`
+	KeepAwakeDefault  bool              `json:"keep_awake_default"`
+	KeepAwakeActive   bool              `json:"keep_awake_active"`
+	KeepAwakeStatus   string            `json:"keep_awake_status,omitempty"`
+	Devices           []DeviceView      `json:"devices"`
+	DiscoveryError    string            `json:"discovery_error,omitempty"`
+	Active            *ActiveView       `json:"active,omitempty"`
+	TerminalCause     string            `json:"terminal_cause,omitempty"`
+	TerminalDetail    string            `json:"terminal_detail,omitempty"`
+	CloseReport       *lend.CloseReport `json:"close_report,omitempty"`
+	EndedAt           string            `json:"ended_at,omitempty"`
 }
 
 type bootEntry struct {
@@ -189,6 +191,7 @@ type Server struct {
 	active           *ActiveView
 	terminalCause    string
 	terminalDetail   string
+	closeReport      *lend.CloseReport
 	endedAt          string
 	onCancel         func()
 	onStop           func(ctx context.Context) error
@@ -380,6 +383,7 @@ func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
 			Model:       info.Model,
 			Fence:       info.Fence,
 			Rights:      info.Rights,
+			Path:        info.Path,
 			StartedAt:   info.StartedAt.UTC().Format(time.RFC3339),
 			ExpiresAt:   info.ExpiresAt.UTC().Format(time.RFC3339),
 			ExpiresUnix: info.ExpiresAt.UTC().Unix(),
@@ -412,15 +416,25 @@ func (s *Server) SetKeepAwakeState(active bool, status string) {
 }
 
 // SetEnded transitions the page to the final ended state (e.g. caller_released,
-// owner_revoked, expired, disconnected, offer_expired) and wakes any waiting
-// long-poll state readers.
+// owner_revoked, expired, liveness_lost, broker_closed, transport_error,
+// offer_expired) and wakes any waiting long-poll state readers.
 func (s *Server) SetEnded(cause, detail string, endedAt time.Time) {
+	s.SetEndedWithReport(cause, detail, endedAt, nil)
+}
+
+// SetEndedWithReport transitions the page to the final ended state and records
+// the zero-secret CloseReport (spec §5.6) when available.
+func (s *Server) SetEndedWithReport(cause, detail string, endedAt time.Time, report *lend.CloseReport) {
 	s.mu.Lock()
 	if !s.closed {
 		if s.phase != PhaseEnded {
 			s.phase = PhaseEnded
 			s.terminalCause = cause
 			s.terminalDetail = strings.TrimSpace(sanitize.Strip(detail))
+			if report != nil {
+				cp := report.Sanitized()
+				s.closeReport = &cp
+			}
 			if endedAt.IsZero() {
 				endedAt = s.nowFn().UTC()
 			}
@@ -552,6 +566,11 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		offerExpAt = s.prompt.OfferExpiresAt.UTC().Format(time.RFC3339)
 		offerExpUnix = s.prompt.OfferExpiresAt.UTC().Unix()
 	}
+	var repCopy *lend.CloseReport
+	if s.closeReport != nil {
+		cp := *s.closeReport
+		repCopy = &cp
+	}
 	return StateSnapshot{
 		Version:           s.version,
 		Phase:             s.phase,
@@ -574,6 +593,7 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		Active:            actCopy,
 		TerminalCause:     s.terminalCause,
 		TerminalDetail:    s.terminalDetail,
+		CloseReport:       repCopy,
 		EndedAt:           s.endedAt,
 	}
 }

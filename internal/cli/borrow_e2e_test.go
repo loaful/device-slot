@@ -25,6 +25,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 type borrowTestADBClient struct {
@@ -193,8 +194,9 @@ func TestBorrowCommandModeRealADBAndExitPropagationAndZeroSecrets(t *testing.T) 
 	callHome := shortCLIStateDir(t, "ds-e2e-chm-")
 
 	if _, err := lend.SaveConfig(provState, lend.Config{
-		Version: lend.ConfigVersion,
-		Brokers: []string{brokerURL},
+		Version:   lend.ConfigVersion,
+		Brokers:   []string{brokerURL},
+		Transport: lend.TransportRelay,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -338,8 +340,9 @@ func TestBorrowTaskModeHoldSeparateInvocationsAndReleaseAndOwnerStop(t *testing.
 	callHome := shortCLIStateDir(t, "ds-hold-chm-")
 
 	if _, err := lend.SaveConfig(provState, lend.Config{
-		Version: lend.ConfigVersion,
-		Brokers: []string{brokerURL},
+		Version:   lend.ConfigVersion,
+		Brokers:   []string{brokerURL},
+		Transport: lend.TransportRelay,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -631,8 +634,9 @@ func TestBorrowRightsInfoDenyCancelReclickAndLegacyParity(t *testing.T) {
 	provHome := shortCLIStateDir(t, "ds-info-phm-")
 	callHome := shortCLIStateDir(t, "ds-info-chm-")
 	if _, err := lend.SaveConfig(provState, lend.Config{
-		Version: lend.ConfigVersion,
-		Brokers: []string{brokerURL},
+		Version:   lend.ConfigVersion,
+		Brokers:   []string{brokerURL},
+		Transport: lend.TransportRelay,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -856,13 +860,15 @@ prov_env.update({"DEVICE_SLOT_STATE_DIR": prov_state, "DEVICE_SLOT_ADB_PORT": ad
 call_env = os.environ.copy()
 call_env.update({"DEVICE_SLOT_STATE_DIR": call_state, "HOME": call_home})
 
-# 1. Provider configures trusted broker and adb_path.
-p = run_json("provider_lend_setup", prov_env, ["--json", "lend", "setup", "--broker", broker_url, "--adb-path", fake_adb, "--max-ttl", "30m"])
-assert p.returncode == 0, p.stdout + p.stderr
+# 1. Provider configures trusted broker and adb_path (hermetic: relay + no-stun, zero host interface/STUN network access).
+prov_env["QUIC_GO_LOG_LEVEL"] = "bogus"
+call_env["QUIC_GO_LOG_LEVEL"] = "bogus"
+p = run_json("provider_lend_setup", prov_env, ["--json", "lend", "setup", "--broker", broker_url, "--adb-path", fake_adb, "--max-ttl", "30m", "--transport", "relay", "--no-stun"])
+assert p.returncode == 0 and p.stderr == "", p.stdout + p.stderr
 
 # 2. Caller starts borrow --hold (task mode) and emits lend_link on stderr.
 borrow_proc = subprocess.Popen(
-    [bin_path, "--json", "borrow", "--broker", broker_url, "--ttl", "5m", "--hold"],
+    [bin_path, "--json", "borrow", "--broker", broker_url, "--transport", "relay", "--no-stun", "--ttl", "5m", "--hold"],
     env=call_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
 )
 link_line = borrow_proc.stderr.readline().strip()
@@ -936,9 +942,20 @@ rel_doc = json.loads(p.stdout)
 assert rel_doc["data"]["released"] is True and rel_doc["data"]["confirmed"] is True
 
 borrow_rc = borrow_proc.wait(timeout=10)
-borrow_ended_line = borrow_proc.stderr.read().strip()
+borrow_stderr_lines = [ln.strip() for ln in borrow_proc.stderr.read().splitlines() if ln.strip()]
 assert borrow_rc == 0, f"borrow --hold rc={borrow_rc}"
-rec["steps"].append({"label": "caller_borrow_ended", "exit": borrow_rc, "stderr_event": json.loads(borrow_ended_line)})
+assert len(borrow_stderr_lines) == 2, f"expected borrow_connected + borrow_ended JSON lines on stderr, got: {borrow_stderr_lines!r}"
+conn_ev = json.loads(borrow_stderr_lines[0])
+ended_ev = json.loads(borrow_stderr_lines[1])
+assert conn_ev["event"] == "borrow_connected" and conn_ev["path"] in ("direct_lan", "direct_p2p", "relay"), f"unexpected borrow_connected: {conn_ev}"
+assert hold_data.get("path") == conn_ev["path"], f"hold path {hold_data.get('path')} != {conn_ev['path']}"
+assert ended_ev["event"] == "borrow_ended" and ended_ev["path"] == conn_ev["path"], f"unexpected borrow_ended: {ended_ev}"
+for ev_name, ev_obj in [("hold", hold_data), ("connected", conn_ev), ("ended", ended_ev)]:
+    blob = json.dumps(ev_obj)
+    for forbidden in ("candidate:", "stun:", "ufrag", "raddr"):
+        assert forbidden not in blob, f"raw p2p detail {forbidden!r} leaked into {ev_name}: {blob}"
+rec["steps"].append({"label": "caller_borrow_connected", "stderr_event": conn_ev})
+rec["steps"].append({"label": "caller_borrow_ended", "exit": borrow_rc, "stderr_event": ended_ev})
 
 # Drain remaining PTY output and wait for lend accept to exit cleanly.
 end_deadline = time.time() + 10.0
@@ -985,6 +1002,10 @@ assert p.returncode == 0
 st_after = json.loads(p.stdout)
 assert len(st_after["data"]["active"]) == 0
 assert len(st_after["data"]["recent"]) == 1 and st_after["data"]["recent"][0]["cause"] == "caller_released"
+assert st_after["data"]["recent"][0].get("path") == conn_ev["path"], f"history path {st_after['data']['recent'][0].get('path')} != {conn_ev['path']}"
+hist_blob = json.dumps(st_after["data"]["recent"][0])
+for forbidden in ("candidate:", "stun:", "ufrag", "raddr"):
+    assert forbidden not in hist_blob, f"raw p2p detail {forbidden!r} leaked into history: {hist_blob}"
 
 print(json.dumps(rec))
 `
@@ -1152,6 +1173,7 @@ func TestBorrowHoldSplitWallMonotonicDeadlines(t *testing.T) {
 				Version:   lend.ConfigVersion,
 				Brokers:   []string{brokerURL},
 				MaxTTLSec: 1800,
+				Transport: lend.TransportRelay,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -1224,6 +1246,15 @@ func TestBorrowHoldSplitWallMonotonicDeadlines(t *testing.T) {
 				})
 				provDone <- code
 			}()
+
+			connLine, err := errReader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read borrow_connected: %v", err)
+			}
+			var connEv borrowConnectedEvent
+			if err := json.Unmarshal([]byte(connLine), &connEv); err != nil || connEv.Event != "borrow_connected" {
+				t.Fatalf("invalid borrow_connected: %v raw=%q", err, connLine)
+			}
 
 			outLine, err := bufio.NewReader(holdOutR).ReadString('\n')
 			if err != nil {
@@ -1325,8 +1356,8 @@ func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
 				}
 				var wg sync.WaitGroup
 				wg.Add(2)
-				go func() { defer wg.Done(); pipe(srvConn, c) }()
-				go func() { defer wg.Done(); pipe(c, srvConn) }()
+				go func() { defer wg.Done(); defer srvConn.Close(); defer c.Close(); pipe(srvConn, c) }()
+				go func() { defer wg.Done(); defer srvConn.Close(); defer c.Close(); pipe(c, srvConn) }()
 				wg.Wait()
 			}(cliConn)
 		}
@@ -1340,6 +1371,7 @@ func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
 		Version:   lend.ConfigVersion,
 		Brokers:   []string{proxyBrokerURL},
 		MaxTTLSec: 1800,
+		Transport: lend.TransportRelay,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1350,7 +1382,7 @@ func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
 	go func() {
 		code := Execute(BuildFor("device-slot"), Process{
 			Argv0:   "device-slot",
-			Args:    []string{"--json", "borrow", "--broker", proxyBrokerURL, "--ttl", "2m", "--hold"},
+			Args:    []string{"--json", "borrow", "--broker", proxyBrokerURL, "--transport", "relay", "--ttl", "2m", "--hold"},
 			Getenv:  func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": callState}[k] },
 			Environ: func() []string { return nil },
 			Home:    callState,
@@ -1396,6 +1428,15 @@ func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
 		})
 		provDone <- code
 	}()
+
+	connLine, err := errReader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read borrow_connected: %v", err)
+	}
+	var connEv borrowConnectedEvent
+	if err := json.Unmarshal([]byte(connLine), &connEv); err != nil || connEv.Event != "borrow_connected" || connEv.Path != string(tunnel.PathRelay) {
+		t.Fatalf("invalid borrow_connected: %v raw=%q", err, connLine)
+	}
 
 	outLine, err := bufio.NewReader(holdOutR).ReadString('\n')
 	if err != nil {
@@ -1485,6 +1526,7 @@ func TestBorrowCommandModeMultilineAndUTF8Args(t *testing.T) {
 		Version:   lend.ConfigVersion,
 		Brokers:   []string{brokerURL},
 		MaxTTLSec: 1800,
+		Transport: lend.TransportRelay,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1689,6 +1731,7 @@ func TestBorrowCommandModeReportsDisconnectedAndOwnerRevokedDistinctly(t *testin
 			Version:   lend.ConfigVersion,
 			Brokers:   []string{brokerURL},
 			MaxTTLSec: 1800,
+			Transport: lend.TransportRelay,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1715,7 +1758,7 @@ exit 9
 			defer errW.Close()
 			code := Execute(BuildFor("device-slot"), Process{
 				Argv0: "device-slot",
-				Args:  []string{"borrow", "--broker", brokerURL, "--ttl", "2m", "--", childScript},
+				Args:  []string{"borrow", "--broker", brokerURL, "--transport", "relay", "--ttl", "2m", "--", childScript},
 				Getenv: func(k string) string {
 					return map[string]string{"PATH": os.Getenv("PATH"), "HOME": callState, "DEVICE_SLOT_STATE_DIR": callState}[k]
 				},
@@ -1760,6 +1803,15 @@ exit 9
 			})
 			provDone <- code
 		}()
+
+		connLine, err := errReader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read borrow_connected: %v", err)
+		}
+		var connEv borrowConnectedEvent
+		if err := json.Unmarshal([]byte(connLine), &connEv); err != nil || connEv.Event != "borrow_connected" || connEv.Path != string(tunnel.PathRelay) {
+			t.Fatalf("invalid borrow_connected: %v raw=%q", err, connLine)
+		}
 
 		// Wait until child has actually started running.
 		deadline := time.Now().Add(5 * time.Second)
@@ -1818,8 +1870,12 @@ exit 9
 		if code != 9 {
 			t.Fatalf("child exit = %d, want 9", code)
 		}
-		if ev.Event != "borrow_ended" || ev.Cause != lend.CauseDisconnected || ev.ReleaseConfirmed == nil || *ev.ReleaseConfirmed {
-			t.Fatalf("borrow_ended = %+v, want cause=disconnected release_confirmed=false", ev)
+		validDrop := ev.Cause == lend.CauseBrokerClosed || ev.Cause == lend.CauseTransportError
+		if ev.Event != "borrow_ended" || !validDrop || ev.ReleaseConfirmed == nil || *ev.ReleaseConfirmed {
+			t.Fatalf("borrow_ended = %+v, want cause=broker_closed|transport_error release_confirmed=false", ev)
+		}
+		if ev.CloseReport == nil || ev.CloseReport.Path != tunnel.PathRelay {
+			t.Fatalf("borrow_ended missing CloseReport: %+v", ev)
 		}
 	})
 
@@ -1830,6 +1886,9 @@ exit 9
 		}
 		if ev.Event != "borrow_ended" || ev.Cause != lend.CauseOwnerRevoked || ev.ReleaseConfirmed != nil {
 			t.Fatalf("borrow_ended = %+v, want cause=owner_revoked release_confirmed=nil", ev)
+		}
+		if ev.CloseReport == nil || ev.CloseReport.Cause != tunnel.CauseOwnerRevoked || ev.CloseReport.Path != tunnel.PathRelay {
+			t.Fatalf("borrow_ended missing owner_revoked CloseReport: %+v", ev)
 		}
 	})
 }

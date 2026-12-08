@@ -30,7 +30,6 @@ import (
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
-	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -39,7 +38,6 @@ func startLoopbackBroker(t *testing.T, observer broker.Observer, middleware func
 	srv, err := broker.NewServer(broker.Config{
 		BrokerID:   "test-lend-broker",
 		PathPrefix: "/slot",
-		StateDir:   t.TempDir(),
 		Observer:   observer,
 	})
 	if err != nil {
@@ -1620,8 +1618,6 @@ func (c *canaryObserver) OnDataFrame(leaseID, channel, direction string, raw []b
 	c.mu.Unlock()
 	return nil, false
 }
-
-func (c *canaryObserver) OnControlRoute(string, *relayproto.ControlMessage) {}
 
 func findSeedLeak(haystack []byte, seed []byte) (string, bool) {
 	needles := []struct {

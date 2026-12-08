@@ -89,42 +89,42 @@ func TestAcquireExclusiveIfExistsBlocksOnSharedLock(t *testing.T) {
 	}
 }
 
-func TestTryAcquireServeMutualExclusionAndNeverUnlinks(t *testing.T) {
+func TestTryAcquireNamedMutualExclusionAndNeverUnlinks(t *testing.T) {
 	stateDir := t.TempDir()
-	h1, err := TryAcquireServe(stateDir)
+	h1, err := TryAcquireNamed(stateDir, "named.lock", "busy")
 	if err != nil {
-		t.Fatalf("first TryAcquireServe: %v", err)
+		t.Fatalf("first TryAcquireNamed: %v", err)
 	}
-	lockPath := ServeLockPath(stateDir)
+	lockPath := filepath.Join(stateDir, "named.lock")
 	fiBefore, err := os.Stat(lockPath)
 	if err != nil {
-		t.Fatalf("stat serve.lock: %v", err)
+		t.Fatalf("stat named.lock: %v", err)
 	}
 
-	// Second concurrent TryAcquireServe fails immediately with resource_locked.
-	if h2, err := TryAcquireServe(stateDir); err == nil {
+	// Second concurrent TryAcquireNamed fails immediately with resource_locked.
+	if h2, err := TryAcquireNamed(stateDir, "named.lock", "busy"); err == nil {
 		_ = h2.Release()
-		t.Fatalf("second TryAcquireServe unexpectedly succeeded")
+		t.Fatalf("second TryAcquireNamed unexpectedly succeeded")
 	} else if envelope.As(err).Code != envelope.CodeResourceLocked {
-		t.Fatalf("second TryAcquireServe err = %v, want resource_locked", err)
+		t.Fatalf("second TryAcquireNamed err = %v, want resource_locked", err)
 	}
 
 	if err := h1.Release(); err != nil {
 		t.Fatalf("release h1: %v", err)
 	}
-	// serve.lock MUST stay on disk with the exact same inode after Release.
+	// Lock file MUST stay on disk with the exact same inode after Release.
 	fiAfter, err := os.Stat(lockPath)
 	if err != nil {
-		t.Fatalf("serve.lock was unlinked on Release: %v", err)
+		t.Fatalf("named.lock was unlinked on Release: %v", err)
 	}
 	if !os.SameFile(fiBefore, fiAfter) {
-		t.Fatalf("serve.lock inode changed across Release")
+		t.Fatalf("named.lock inode changed across Release")
 	}
 
-	// After Release, another TryAcquireServe acquires the same inode cleanly.
-	h3, err := TryAcquireServe(stateDir)
+	// After Release, another TryAcquireNamed acquires the same inode cleanly.
+	h3, err := TryAcquireNamed(stateDir, "named.lock", "busy")
 	if err != nil {
-		t.Fatalf("re-acquire serve.lock: %v", err)
+		t.Fatalf("re-acquire named.lock: %v", err)
 	}
 	_ = h3.Release()
 }

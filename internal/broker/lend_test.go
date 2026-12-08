@@ -765,3 +765,107 @@ func TestLendDeadlineExpiresEvenDuringHostUpgrade(t *testing.T) {
 		t.Fatalf("ActiveLendChannels = %d after aborted pairing, want 0", srv.ActiveLendChannels())
 	}
 }
+
+// TestLendPairedPostExpiryGrace verifies spec §3:
+//   - Default LendPairedGrace is 35s.
+//   - Unpaired /v1/lend still expires strictly at offerExpiry (no new pairing after exp).
+//   - Already-paired /v1/lend survives past offerExpiry up to offerExpiry + pairedGrace
+//     so post-Accept ICE/relay signaling is never truncated, then closes cleanly.
+func TestLendPairedPostExpiryGrace(t *testing.T) {
+	defSrv, err := NewServer(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defSrv.cfg.LendPairedGrace != 35*time.Second {
+		t.Fatalf("default LendPairedGrace = %s, want 35s", defSrv.cfg.LendPairedGrace)
+	}
+
+	srv, err := NewServer(Config{
+		BrokerID:        "brk-lend-grace",
+		LendMaxWait:     200 * time.Millisecond,
+		LendPairedGrace: 350 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+		ts.Close()
+	}()
+	wsBase, err := relayproto.NormalizeWSURL(ts.URL + srv.PathPrefix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Unpaired caller expires strictly at offerExpiry (200ms); late host gets 404.
+	ridUnpaired := lendTestRID(601)
+	unpairedCaller, _, err := websocket.Dial(ctx, wsBase+"/v1/lend?id="+ridUnpaired+"&role=caller", &websocket.DialOptions{
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unpairedCaller.CloseNow()
+
+	time.Sleep(260 * time.Millisecond)
+	lateHost, lateResp, lateErr := websocket.Dial(ctx, wsBase+"/v1/lend?id="+ridUnpaired+"&role=host", &websocket.DialOptions{
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if lateErr == nil {
+		_ = lateHost.CloseNow()
+		t.Fatal("late host paired after offerExpiry on unpaired lend")
+	}
+	if lateResp == nil || lateResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("late host status = %v, want 404", lateResp)
+	}
+	_ = lateResp.Body.Close()
+
+	// 2. Paired channel survives past offerExpiry (200ms) during pairedGrace (+350ms = 550ms).
+	ridPaired := lendTestRID(602)
+	cWS, _, err := websocket.Dial(ctx, wsBase+"/v1/lend?id="+ridPaired+"&role=caller", &websocket.DialOptions{
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cWS.CloseNow()
+
+	hWS, _, err := websocket.Dial(ctx, wsBase+"/v1/lend?id="+ridPaired+"&role=host", &websocket.DialOptions{
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hWS.CloseNow()
+
+	// Wait past offerExpiry (200ms) while still well inside offerExpiry + pairedGrace (550ms).
+	time.Sleep(280 * time.Millisecond)
+	want := []byte("post-expiry-signaling-frame")
+	if err := cWS.Write(ctx, websocket.MessageBinary, want); err != nil {
+		t.Fatalf("paired caller write after offerExpiry failed: %v", err)
+	}
+	_, got, err := hWS.Read(ctx)
+	if err != nil {
+		t.Fatalf("paired host read after offerExpiry failed: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("forwarded frame = %q, want %q", got, want)
+	}
+
+	// 3. Once offerExpiry + pairedGrace elapses, the paired channel closes cleanly.
+	readCtx, readCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer readCancel()
+	_, _, rerr := hWS.Read(readCtx)
+	if rerr == nil || readCtx.Err() != nil {
+		t.Fatalf("paired host did not close at offerExpiry + pairedGrace: rerr=%v ctx=%v", rerr, readCtx.Err())
+	}
+	if status := websocket.CloseStatus(rerr); status != websocket.StatusPolicyViolation {
+		t.Fatalf("paired expiry close status = %v, want 1008 (PolicyViolation)", status)
+	}
+}
