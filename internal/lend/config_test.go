@@ -235,6 +235,19 @@ func TestLendConfigShareOptInAndSetupDetection(t *testing.T) {
 	if !(lend.Config{Version: 1, ShareEnabled: true, KeepAwake: &ka}).HasLendSetupConfig() {
 		t.Fatal("expected HasLendSetupConfig=true when keep_awake configured")
 	}
+	if !(lend.Config{Version: 1, ShareEnabled: true, Transport: lend.TransportRelay}).HasLendSetupConfig() {
+		t.Fatal("expected HasLendSetupConfig=true when transport configured")
+	}
+	if !(lend.Config{Version: 1, ShareEnabled: true, MaxTTLSec: 600}).HasLendSetupConfig() {
+		t.Fatal("expected HasLendSetupConfig=true when max_ttl_sec configured")
+	}
+	if !(lend.Config{Version: 1, ShareEnabled: true, ADBPath: "/usr/local/bin/adb"}).HasLendSetupConfig() {
+		t.Fatal("expected HasLendSetupConfig=true when adb_path configured")
+	}
+	stunOff := false
+	if !(lend.Config{Version: 1, ShareEnabled: true, STUN: &stunOff}).HasLendSetupConfig() {
+		t.Fatal("expected HasLendSetupConfig=true when stun configured")
+	}
 	if _, err := (lend.Config{Version: 1, ShareEnabled: true, ShareBrokers: []string{"http://remote.example.com/slot"}}).Normalize(); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
 		t.Fatalf("invalid share_brokers = %v, want invalid_input", err)
 	}

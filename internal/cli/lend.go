@@ -479,9 +479,6 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		mutated = true
 	}
 
-	if mutated {
-		next.LendSetup = true
-	}
 	norm, err := next.Normalize()
 	if err != nil {
 		return registry.Result{}, err
@@ -953,9 +950,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		guiSess     *guiLendSession
 		onRIDLocked func(context.Context, string) (func(), error)
 	)
-	startControl := func(sDir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
-		return adbadapter.StartControlServer(sDir, leaseID, fence, onRevoke)
-	}
+	startControl := startControlAdapter
 	if guiMode {
 		guiSess = newGUILendSession(env, svc.mac, stateDir, cfg, adbPort, selfPID, mgr.Proc.Alive, cancelWorker)
 		presenter = guiSess

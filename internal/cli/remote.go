@@ -226,10 +226,12 @@ func runBrokerStatus(env *registry.Env, in registry.Input) (registry.Result, err
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return registry.Result{}, envelope.New(envelope.CodeBrokerUnreachable, "decode broker status response: %v", err)
 	}
-	if okVal, _ := doc["ok"].(bool); !okVal {
-		return registry.Result{}, envelope.New(envelope.CodeBrokerUnreachable, "decode broker status response: ok is false")
+	okVal, _ := doc["ok"].(bool)
+	rawData, hasData := doc["data"]
+	data, okData := rawData.(map[string]any)
+	if !okVal || (hasData && rawData != nil && !okData) {
+		return registry.Result{}, envelope.New(envelope.CodeBrokerUnreachable, "decode broker status response: invalid envelope")
 	}
-	data, _ := doc["data"].(map[string]any)
 	return ok(data)
 }
 

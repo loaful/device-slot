@@ -840,16 +840,18 @@ func serveGrantedHostSession(
 			dialErr error
 		)
 		if onBeforeDial != nil {
-			emitErrCh := make(chan error, 1)
-			go func() { emitErrCh <- onBeforeDial() }()
-			select {
-			case emitErr := <-emitErrCh:
-				if emitErr != nil {
-					dialErr = emitErr
-					negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
-				}
-			case <-negCtx.Done():
+			if negCtx.Err() != nil {
 				dialErr = negCtx.Err()
+			} else {
+				emitErrCh := make(chan error, 1)
+				go func() { emitErrCh <- onBeforeDial() }()
+				select {
+				case dialErr = <-emitErrCh:
+				case <-negCtx.Done():
+					dialErr = negCtx.Err()
+				}
+			}
+			if dialErr != nil {
 				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
 			}
 		}

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -863,6 +865,59 @@ func TestShareStalledStdoutUnblocksOnStdinEOFAndReleasesLease(t *testing.T) {
 	if !strings.Contains(shareErrBuf.String(), `"event":"share_ended"`) {
 		t.Fatalf("expected share_ended event on stderr, got: %s", shareErrBuf.String())
 	}
+
+	// Subcheck: even when BOTH stdout and stderr block, share exits promptly and releases lease.
+	blockedOut2 := &blockingShareWriter{entered: make(chan struct{}), unblock: make(chan struct{})}
+	defer close(blockedOut2.unblock)
+	blockedErr2 := &blockingShareWriter{entered: make(chan struct{}), unblock: make(chan struct{})}
+	defer close(blockedErr2.unblock)
+	inR2, inW2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inR2.Close()
+	done2 := make(chan int, 1)
+	go func() {
+		p := envProcess("device-slot", []string{"share", "--json"}, hostHome, map[string]string{
+			"HOME":                  hostHome,
+			"DEVICE_SLOT_STATE_DIR": hostStateDir,
+			"PATH":                  os.Getenv("PATH"),
+		}, envelope.Streams{In: inR2, Out: blockedOut2, Err: blockedErr2})
+		p.ADB = fakeShareADBClient{
+			devices: map[string]adb.DeviceInfo{
+				serial: {Serial: serial, State: "device", Props: map[string]string{"model": "Pixel_Stall", "transport_id": "7"}},
+			},
+		}
+		p.UpstreamDialer = up.dialer()
+		done2 <- execBorrowTestProc(p)
+	}()
+	_, _ = inW2.Write(append(reqBytes, '\n'))
+	<-blockedOut2.entered
+	_ = inW2.Close()
+	select {
+	case code := <-done2:
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when stdout+stderr blocked, got 0")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("share hung on stalled stderr share_ended write")
+	}
+	if _, ok, err := store.ReadLeaseRaw(hostStateDir, serial); err != nil || ok {
+		t.Fatalf("lease must be released after stalled stdout+stderr teardown, got ok=%v err=%v", ok, err)
+	}
+
+	// Subcheck: broker status still rejects invalid non-object data type (e.g. {"ok":true,"data":[]}).
+	badBroker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"data":[]}`))
+	}))
+	defer badBroker.Close()
+	var bsOut, bsErr bytes.Buffer
+	if code := execBorrowTestProc(envProcess("device-slot", []string{"broker", "status", "--broker", badBroker.URL + "/slot", "--json"}, hostHome, map[string]string{
+		"HOME": hostHome,
+	}, envelope.Streams{Out: &bsOut, Err: &bsErr})); code != envelope.ExitCode(envelope.CodeBrokerUnreachable) || !strings.Contains(bsOut.String(), `"broker_unreachable"`) {
+		t.Fatalf("broker status non-object data: code=%d out=%s err=%s", code, bsOut.String(), bsErr.String())
+	}
 }
 
 func TestShareGuardRefusesPhysicalAfterPartialLendSetup(t *testing.T) {
@@ -882,8 +937,8 @@ func TestShareGuardRefusesPhysicalAfterPartialLendSetup(t *testing.T) {
 	}
 
 	cfg, exists, err := lend.LoadConfig(stateDir)
-	if err != nil || !exists || !cfg.LendSetup || !cfg.HasLendSetupConfig() {
-		t.Fatalf("expected lend_setup=true after partial lend setup, got exists=%v cfg=%+v err=%v", exists, cfg, err)
+	if err != nil || !exists || !cfg.HasLendSetupConfig() {
+		t.Fatalf("expected HasLendSetupConfig=true after partial lend setup, got exists=%v cfg=%+v err=%v", exists, cfg, err)
 	}
 	cfg.ShareEnabled = true
 	if _, err := lend.SaveConfig(stateDir, cfg); err != nil {
@@ -1013,5 +1068,96 @@ func TestShareAndBorrowRejectTrailingStdinData(t *testing.T) {
 	}, envelope.Streams{In: bytes.NewReader([]byte(`{"type":"share_grant"}` + "\njunk\n")), Out: &borrowOut, Err: &borrowErr})
 	if code := execBorrowTestProc(borrowProc); code != envelope.ExitCode(envelope.CodeInvalidInput) || !strings.Contains(borrowOut.String(), `"code":"invalid_input"`) {
 		t.Fatalf("borrow --grant-stdin trailing data: code=%d out=%s err=%s", code, borrowOut.String(), borrowErr.String())
+	}
+
+	// 4. `share --dry-run` on an open pipe (no EOF after newline) returns promptly without blocking.
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipeR.Close()
+	defer pipeW.Close()
+	_, _ = pipeW.Write(append(reqBytes, '\n'))
+	openDone := make(chan int, 1)
+	var openOut, openErr bytes.Buffer
+	go func() {
+		p := envProcess("device-slot", []string{"share", "--dry-run", "--json"}, home, map[string]string{
+			"HOME":                  home,
+			"DEVICE_SLOT_STATE_DIR": stateDir,
+		}, envelope.Streams{In: pipeR, Out: &openOut, Err: &openErr})
+		p.ADB = dryProc.ADB
+		openDone <- execBorrowTestProc(p)
+	}()
+	select {
+	case code := <-openDone:
+		if code != 0 || !strings.Contains(openOut.String(), `"ok":true`) {
+			t.Fatalf("share --dry-run on open pipe: code=%d out=%s err=%s", code, openOut.String(), openErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("share --dry-run blocked on open stdin pipe")
+	}
+
+	// 5. Post-grant junk written later on live `share` stdin revokes and exits invalid_input (not 0).
+	_, brokerURL := startBorrowE2EBroker(t)
+	up := startCLIFakeScreenUpstream(t, "emulator-5554")
+	postHome, err := os.MkdirTemp("/tmp", "ds-shjnk-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(postHome) })
+	postStateDir := filepath.Join(postHome, "s")
+	if _, err := lend.SaveConfig(postStateDir, lend.Config{Version: 1, ShareEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	postInR, postInW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer postInR.Close()
+	postOutR, postOutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer postOutR.Close()
+	var postErrBuf bytes.Buffer
+	postDone := make(chan int, 1)
+	go func() {
+		defer postOutW.Close()
+		p := envProcess("device-slot", []string{"share", "--json"}, postHome, map[string]string{
+			"HOME":                  postHome,
+			"DEVICE_SLOT_STATE_DIR": postStateDir,
+		}, envelope.Streams{In: postInR, Out: postOutW, Err: &postErrBuf})
+		p.ADB = dryProc.ADB
+		p.UpstreamDialer = up.dialer()
+		postDone <- execBorrowTestProc(p)
+	}()
+	liveReqBytes, _ := json.Marshal(lend.ShareRequest{
+		Serial:           "emulator-5554",
+		TransportID:      1,
+		Rights:           lend.RightsView,
+		TTLSec:           120,
+		CallerPubKey:     cPub,
+		CallerDataPubKey: xcPriv.PublicKey().Bytes(),
+		Broker:           brokerURL,
+		Transport:        lend.TransportRelay,
+	})
+	_, _ = postInW.Write(append(liveReqBytes, '\n'))
+	postScan := bufio.NewScanner(postOutR)
+	if !postScan.Scan() {
+		t.Fatal("expected live share grant envelope before post-grant junk")
+	}
+	// Now send unexpected trailing junk on stdin after the grant was emitted.
+	_, _ = postInW.Write([]byte("unexpected-junk\n"))
+	_ = postInW.Close()
+	select {
+	case code := <-postDone:
+		if code != envelope.ExitCode(envelope.CodeInvalidInput) {
+			t.Fatalf("post-grant stdin junk exit=%d want %d (stderr=%s)", code, envelope.ExitCode(envelope.CodeInvalidInput), postErrBuf.String())
+		}
+		if !strings.Contains(postErrBuf.String(), `"cause":"invalid_input"`) {
+			t.Fatalf("expected invalid_input cause in share_ended, got: %s", postErrBuf.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for share exit after post-grant stdin junk")
 	}
 }

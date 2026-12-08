@@ -86,6 +86,8 @@ func hasLendSetupState(env *registry.Env, cfg lend.Config) bool {
 
 // readBoundedJSONLine reads one newline- or EOF-terminated line up to
 // lend.MaxMessageBytes bytes without draining past the newline.
+//
+//go:noinline
 func readBoundedJSONLine(r io.Reader) ([]byte, *bufio.Reader, bool, error) {
 	if r == nil {
 		return nil, nil, true, envelope.New(envelope.CodeInvalidInput, "stdin is required")
@@ -109,6 +111,10 @@ func readBoundedJSONLine(r io.Reader) ([]byte, *bufio.Reader, bool, error) {
 		}
 		return nil, br, false, envelope.New(envelope.CodeInvalidInput, "read stdin JSON: %v", err)
 	}
+}
+
+func startControlAdapter(dir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
+	return adbadapter.StartControlServer(dir, leaseID, fence, onRevoke)
 }
 
 func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -149,21 +155,6 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 			req.Serial,
 		).WithHint("use click-to-lend (`lend accept`) for physical phones on a lend-configured host, or target an emulator-* serial")
 	}
-	if len(cfg.ShareBrokers) > 0 {
-		if _, err := lend.MatchConfiguredBroker(req.Broker, cfg.ShareBrokers); err != nil {
-			return registry.Result{}, err
-		}
-	}
-	ttl := time.Duration(req.TTLSec) * time.Second
-	if maxTTL := cfg.EffectiveMaxTTL(); ttl > maxTTL {
-		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "share ttl %s exceeds host max_ttl %s", ttl, maxTTL)
-	}
-	effTransport, err := lend.IntersectTransport(req.Transport, cfg.EffectiveTransport())
-	if err != nil {
-		return registry.Result{}, err
-	}
-	effSTUN := lend.IntersectSTUN(req.EffectiveSTUN(), cfg.EffectiveSTUN())
-
 	adbPort, err := adb.Port(env.Legacy, env.Getenv)
 	if err != nil {
 		return registry.Result{}, err
@@ -176,14 +167,20 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	discover := func(dctx context.Context) ([]lend.DeviceOption, error) {
 		return discoverAndroidDeviceOptions(dctx, env, cfg, adbPort, true)
 	}
-
 	if in.Bool("dry-run") {
-		if !hitEOF && br != nil {
-			rest, _ := io.ReadAll(io.LimitReader(br, 4096))
-			if len(bytes.TrimSpace(rest)) > 0 {
-				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "trailing data after share grant JSON on stdin")
+		if len(cfg.ShareBrokers) > 0 {
+			if _, err := lend.MatchConfiguredBroker(req.Broker, cfg.ShareBrokers); err != nil {
+				return registry.Result{}, err
 			}
 		}
+		if ttl := time.Duration(req.TTLSec) * time.Second; ttl > cfg.EffectiveMaxTTL() {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "share ttl %s exceeds host max_ttl %s", ttl, cfg.EffectiveMaxTTL())
+		}
+		effTransport, err := lend.IntersectTransport(req.Transport, cfg.EffectiveTransport())
+		if err != nil {
+			return registry.Result{}, err
+		}
+		effSTUN := lend.IntersectSTUN(req.EffectiveSTUN(), cfg.EffectiveSTUN())
 		devs, derr := discover(context.Background())
 		if derr != nil {
 			return registry.Result{}, derr
@@ -233,6 +230,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	eofCh := make(chan struct{})
+	var stdinJunk atomic.Bool
 	if hitEOF {
 		close(eofCh)
 	} else {
@@ -242,6 +240,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 			for {
 				n, rerr := br.Read(scratch[:])
 				if n > 0 && len(bytes.TrimSpace(scratch[:n])) > 0 {
+					stdinJunk.Store(true)
 					return
 				}
 				if rerr != nil {
@@ -259,17 +258,17 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		upstreamDialer = adbbridge.DefaultUpstreamDialer(adbPort)
 	}
 	ownerSTUN := cfg.EffectiveSTUN()
-	var emitStarted, emitDone atomic.Bool
+	// outState: 0=idle, 1=writing grant, 2=aborted before write, 3=grant written.
+	var outState atomic.Int32
 	outFile, hasOutFile := env.Streams.Out.(*os.File)
-	stopCancelWatch := make(chan struct{})
-	defer close(stopCancelWatch)
+	outWatchDone := make(chan struct{})
 	if hasOutFile {
 		go func() {
 			select {
+			case <-outWatchDone:
+				return
 			case <-eofCh:
 			case <-ctx.Done():
-			case <-stopCancelWatch:
-				return
 			}
 			_ = outFile.SetWriteDeadline(time.Unix(1, 0))
 		}()
@@ -285,26 +284,30 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Direct:            directProviderFor(env),
 		DiscoverDevices:   discover,
 		DialUpstream:      upstreamDialer,
-		StartControl: func(dir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
-			return adbadapter.StartControlServer(dir, leaseID, fence, onRevoke)
-		},
-		Now:      env.Now,
-		NowMono:  svc.nowMono,
-		SelfPID:  mgr.Proc.SelfPID(),
-		PIDAlive: mgr.Proc.Alive,
-		CancelCh: eofCh,
+		StartControl:      startControlAdapter,
+		Now:               env.Now,
+		NowMono:           svc.nowMono,
+		SelfPID:           mgr.Proc.SelfPID(),
+		PIDAlive:          mgr.Proc.Alive,
+		CancelCh:          eofCh,
 		OnGrantIssued: func(grant *lend.Grant, _ lend.ActiveLendInfo) error {
-			emitStarted.Store(true)
+			if !outState.CompareAndSwap(0, 1) {
+				return envelope.New(envelope.CodePreempted, "share cancelled before grant write")
+			}
 			meta := envelope.MetaFor("share", env.Now(), true)
 			meta.TraceID = env.TraceID
 			if code := envelope.Write(env.Streams, env.Format, envelope.Response{Data: grant, Meta: meta}, textShareGrant); code != 0 {
 				return envelope.New(envelope.CodeInternal, "write share grant envelope")
 			}
-			emitDone.Store(true)
+			outState.Store(3)
 			return nil
 		},
 	})
-	if !emitStarted.Load() {
+	if hasOutFile && outState.Load() != 3 {
+		_ = outFile.SetWriteDeadline(time.Unix(1, 0))
+	}
+	close(outWatchDone)
+	if outState.CompareAndSwap(0, 2) {
 		return registry.Result{}, runErr
 	}
 	ev := map[string]any{
@@ -313,6 +316,10 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		"serial":   res.Serial,
 		"fence":    res.Fence,
 		"cause":    res.TerminalCause,
+	}
+	if stdinJunk.Load() {
+		ev["cause"] = "invalid_input"
+		ev["stdin_error"] = "unexpected trailing data on stdin"
 	}
 	if res.Path != "" {
 		ev["path"] = res.Path
@@ -323,11 +330,24 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if res.CleanupError != "" {
 		ev["cleanup_error"] = res.CleanupError
 	}
-	writeStderrJSONLine(env.Streams.Err, ev)
+	if errFile, ok := env.Streams.Err.(*os.File); ok {
+		_ = errFile.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	}
+	errDone := make(chan struct{})
+	go func() {
+		writeStderrJSONLine(env.Streams.Err, ev)
+		close(errDone)
+	}()
+	select {
+	case <-errDone:
+	case <-time.After(200 * time.Millisecond):
+	}
 	exitCode := 0
 	if runErr != nil {
 		exitCode = envelope.As(runErr).ExitStatus()
-	} else if !emitDone.Load() {
+	} else if stdinJunk.Load() {
+		exitCode = envelope.ExitCode(envelope.CodeInvalidInput)
+	} else if outState.Load() != 3 {
 		exitCode = envelope.ExitCode(envelope.CodePreempted)
 	}
 	return registry.Result{RawExit: &exitCode}, nil

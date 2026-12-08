@@ -74,6 +74,8 @@ func ParseShareRequest(raw []byte) (ShareRequest, error) {
 }
 
 // Normalize validates every bound of ShareRequest and returns a canonical copy.
+//
+//go:noinline
 func (r ShareRequest) Normalize() (ShareRequest, error) {
 	if r.Serial == "" || sanitize.Check(sanitize.ID, r.Serial) != "" {
 		return ShareRequest{}, envelope.New(envelope.CodeInvalidInput, "share grant requires a valid device serial")
