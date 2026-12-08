@@ -4,11 +4,13 @@
 package skill
 
 import (
+	"compress/gzip"
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,16 +18,32 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
+//go:embed skills.gz
+var embeddedSkillsGZ string
+
 // Doc is the embedded device-slot SKILL.md.
-//
-//go:embed SKILL.md
 var Doc string
 
 // LegacyAdbSlotDoc is the embedded adb-slot compatibility SKILL.md printed
 // when the binary is invoked as adb-slot.
-//
-//go:embed ADB_SLOT_SKILL.md
 var LegacyAdbSlotDoc string
+
+func init() {
+	r, err := gzip.NewReader(strings.NewReader(embeddedSkillsGZ))
+	if err != nil {
+		panic("skill: corrupt embedded gzip: " + err.Error())
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		panic("skill: read embedded gzip: " + err.Error())
+	}
+	doc, legacy, ok := strings.Cut(string(b), "\x00")
+	if !ok {
+		panic("skill: corrupt embedded skill bundle")
+	}
+	Doc, LegacyAdbSlotDoc = doc, legacy
+}
 
 // Name is the skill's directory name.
 const Name = "device-slot"

@@ -27,6 +27,7 @@ import (
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -63,14 +64,14 @@ func borrowVerbs(program string) []*registry.Verb {
 			Flags: []registry.Flag{
 				{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)"},
 				{Name: "open-origin", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)"},
-				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: "debug", Help: "explicit lend rights to request: debug (default) or info"},
+				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: "debug", Help: "explicit lend rights to request: info, view, interact, or debug (default)"},
 				{Name: "ttl", Kind: registry.FlagDuration, Default: "15m", MinDur: lend.MinLeaseTTL, MaxDur: lend.MaxLeaseTTL, Help: "requested lend duration (10s..2h, default 15m; never renewed)"},
 				{Name: "offer-ttl", Kind: registry.FlagDuration, Default: "10m", MinDur: 10 * time.Second, MaxDur: lend.MaxOfferTTL, Help: "how long the invitation waits for owner consent (10s..10m, default 10m)"},
 				{Name: "transport", Kind: registry.FlagString, Input: sanitize.Name, Default: "auto", Help: "data-plane path mode after owner Accept: auto (default, ICE/QUIC direct with relay fallback), direct (fail closed if direct unreachable), or relay (never constructs ICE)"},
 				{Name: "direct-timeout", Kind: registry.FlagDuration, Default: "5s", MinDur: lend.MinDirectTimeout, MaxDur: lend.MaxDirectTimeout, Help: "budget for post-Accept ICE/QUIC direct setup before auto fallback or direct failure (1s..30s, default 5s)"},
 				{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Default: lend.DefaultSTUNURI, Help: "local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer"},
 				{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering and use host candidates only (cannot be combined with --stun)"},
-				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print ADB_SERVER_SOCKET, ANDROID_SERIAL, and DEVICE_SLOT_LEASE after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
+				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate flags, broker URL, open origin, and command without contacting the broker or creating files"},
 			},
 			Guardrails: []string{
@@ -78,9 +79,9 @@ func borrowVerbs(program string) []*registry.Verb {
 				"zero interface enumeration, DNS, UDP, or STUN before Grant/Accept; forced --transport relay never constructs ICE on either side",
 				"keeps Csk, I, Xc, session, and ticket strictly in process memory (zero secrets written to disk)",
 				"emits one JSON borrow_connected event on stderr strictly after CommitAck reporting the committed path (direct_lan, direct_p2p, or relay) with zero raw candidates, IPs, or STUN URLs",
-				"serves stock adb strictly over a 0500 per-lease adapter socket directory with no forward, no reverse, DevTools denied, and no renewal",
-				"command mode (`borrow -- <cmd>`) sends authenticated caller_released on the still-open tunnel on child exit and propagates child status",
-				"task mode (`borrow --hold`) prints ADB_SERVER_SOCKET, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",
+				"serves stock adb and/or 0600 screen.sock strictly inside a 0500 per-lease socket directory with no forward, no reverse, DevTools denied, and no renewal",
+				"command mode (`borrow -- <cmd>`) injects DEVICE_SLOT_SCREEN_SOCKET (for view/interact/debug) and/or ADB_SERVER_SOCKET (for info/debug), sends authenticated caller_released on child exit, and propagates child status",
+				"task mode (`borrow --hold`) prints active socket endpoints, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",
 			},
 			Examples: []string{
 				program + " borrow --broker https://relay.example.com/slot -- adb devices",
@@ -355,23 +356,34 @@ type borrowConnectedEvent struct {
 }
 
 type borrowHoldInfo struct {
-	LeaseID         string      `json:"lease_id"`
-	Serial          string      `json:"serial"`
-	Fence           uint64      `json:"fence"`
-	Rights          lend.Rights `json:"rights"`
-	Path            string      `json:"path,omitempty"`
-	ExpiresAt       string      `json:"expires_at"`
-	TTLSec          int         `json:"ttl_sec"`
-	ADBServerSocket string      `json:"adb_server_socket"`
-	AndroidSerial   string      `json:"android_serial"`
-	DeviceSlotLease string      `json:"device_slot_lease"`
-	ControlSocket   string      `json:"control_socket"`
+	LeaseID                string      `json:"lease_id"`
+	Serial                 string      `json:"serial"`
+	Fence                  uint64      `json:"fence"`
+	Rights                 lend.Rights `json:"rights"`
+	Path                   string      `json:"path,omitempty"`
+	ExpiresAt              string      `json:"expires_at"`
+	TTLSec                 int         `json:"ttl_sec"`
+	ADBServerSocket        string      `json:"adb_server_socket,omitempty"`
+	DeviceSlotScreenSocket string      `json:"device_slot_screen_socket,omitempty"`
+	AndroidSerial          string      `json:"android_serial"`
+	DeviceSlotLease        string      `json:"device_slot_lease"`
+	ControlSocket          string      `json:"control_socket"`
 }
 
 func textBorrowHold(d any) string {
 	info := d.(borrowHoldInfo)
-	return fmt.Sprintf("ADB_SERVER_SOCKET=%s\nANDROID_SERIAL=%s\nDEVICE_SLOT_LEASE=%s",
-		info.ADBServerSocket, info.AndroidSerial, info.DeviceSlotLease)
+	var lines []string
+	if info.ADBServerSocket != "" {
+		lines = append(lines, "ADB_SERVER_SOCKET="+info.ADBServerSocket)
+	}
+	if info.DeviceSlotScreenSocket != "" {
+		lines = append(lines, "DEVICE_SLOT_SCREEN_SOCKET="+info.DeviceSlotScreenSocket)
+	}
+	lines = append(lines,
+		"ANDROID_SERIAL="+info.AndroidSerial,
+		"DEVICE_SLOT_LEASE="+info.DeviceSlotLease,
+	)
+	return strings.Join(lines, "\n")
 }
 
 type borrowEndedEvent struct {
@@ -431,7 +443,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	rights := lend.Rights(in.Str("rights"))
 	if !rights.Valid() {
-		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "unsupported --rights %q (must be debug or info)", rights)
+		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "unsupported --rights %q (must be info, view, interact, or debug)", rights)
 	}
 	ttl := in.Duration("ttl")
 	offerTTL := in.Duration("offer-ttl")
@@ -616,7 +628,16 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	})
 
 	ownerRevokedCh := make(chan tunnel.TerminalNotice, 1)
+	callerAuth := &tunnel.CallerAuth{
+		ExpectedHostPub:    grant.HostPubKey,
+		DisklessX25519Priv: sec.CallerDataPriv,
+		CheckDeadline:      leaseDL.Check,
+		CtlCheckDeadline:   ctlDL.Check,
+	}
 	remoteSess := tunnel.NewRemoteSessionWithOptions(tk, callerTr, tunnel.RemoteSessionOptions{
+		CallerAuth:      callerAuth,
+		RelayDataDialer: dataDialer,
+		Now:             env.Now,
 		OnOwnerRevoked: func(n tunnel.TerminalNotice) {
 			select {
 			case ownerRevokedCh <- n:
@@ -641,16 +662,55 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod ephemeral borrow adapter root: %v", err)
 	}
 
-	adapterSrv, err := adbadapter.Start(adbadapter.Config{
-		Session:  remoteSess,
-		Policy:   tk.Capabilities.ToPolicy(),
-		StateDir: sockRoot,
-	})
+	grantedRights := lend.Rights(tk.Rights)
+	var (
+		adapterSrv  *adbadapter.Server
+		screenProxy *screen.RemoteProxy
+	)
+	if grantedRights.AllowsADB() {
+		var beforeLock func(string) error
+		if tk.Capabilities.AllowScreen {
+			beforeLock = func(leaseDir string) error {
+				var serr error
+				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
+					Session:            remoteSess,
+					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
+					Now:                env.Now,
+				})
+				return serr
+			}
+		}
+		adapterSrv, err = adbadapter.Start(adbadapter.Config{
+			Session:       remoteSess,
+			Policy:        tk.Capabilities.ToPolicy(),
+			StateDir:      sockRoot,
+			BeforeLockDir: beforeLock,
+		})
+	} else if tk.Capabilities.AllowScreen {
+		screenProxy, err = screen.StartRemoteProxy(screen.RemoteProxyConfig{
+			Session:  remoteSess,
+			StateDir: sockRoot,
+			LeaseID:  tk.LeaseID,
+			Now:      env.Now,
+		})
+	}
 	if err != nil {
+		if screenProxy != nil {
+			_ = screenProxy.Close()
+		}
 		_ = os.RemoveAll(sockRoot)
 		_ = remoteSess.Close()
 		_ = callerTr.Close()
 		return registry.Result{}, err
+	}
+
+	closeLocalServers := func() {
+		if screenProxy != nil {
+			_ = screenProxy.Close()
+		}
+		if adapterSrv != nil {
+			_ = adapterSrv.Close()
+		}
 	}
 
 	var (
@@ -660,13 +720,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	teardown := func(sendRelease bool, cause tunnel.CloseCause, reason string) (bool, tunnel.CloseReport) {
 		teardownOnce.Do(func() {
 			// Order (spec §5.3):
-			//  1. Close local scoped adapter so no new adb commands start.
+			//  1. Close local scoped adapter and screen.sock so no new ops start.
 			//  2. Record explicit terminal cause (if any) and send authenticated
 			//     caller_released on independent ctl lane BEFORE closing carriers
 			//     (bounded; EOF/timeout = release unconfirmed).
 			//  3. Close tunnel session + transport.
 			//  4. Remove ephemeral 0500 socket root cleanly.
-			_ = adapterSrv.Close()
+			closeLocalServers()
 			if cause.Valid() {
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
 			}
@@ -684,7 +744,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return releaseConfirmed.Load(), remoteSess.CloseReport()
 	}
 
-	// Command mode (`borrow -- <cmd>`): run child with scoped ADB env, release
+	// Command mode (`borrow -- <cmd>`): run child with scoped lease env, release
 	// on child exit, and propagate exact child exit code.
 	if !hold {
 		stopSig()
@@ -697,7 +757,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			for {
 				if leaseDL.IsExpired() {
 					remoteSess.RecordCause(tunnel.CauseExpired, tunnel.PhaseActive)
-					_ = adapterSrv.Close()
+					closeLocalServers()
 					_ = remoteSess.Close()
 					_ = callerTr.Close()
 					return
@@ -706,10 +766,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				case <-watchStop:
 					return
 				case <-ownerRevokedCh:
-					_ = adapterSrv.Close()
+					closeLocalServers()
 					return
 				case <-remoteSess.Done():
-					_ = adapterSrv.Close()
+					closeLocalServers()
 					return
 				case <-ticker.C:
 				}
@@ -717,9 +777,14 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}()
 
 		inject := map[string]string{
-			"ADB_SERVER_SOCKET": adapterSrv.ADBServerSocketEnv(),
 			"ANDROID_SERIAL":    tk.Serial,
 			"DEVICE_SLOT_LEASE": tk.LeaseID,
+		}
+		if adapterSrv != nil {
+			inject["ADB_SERVER_SOCKET"] = adapterSrv.ADBServerSocketEnv()
+		}
+		if screenProxy != nil {
+			inject["DEVICE_SLOT_SCREEN_SOCKET"] = screenProxy.SocketPath()
 		}
 		strip := make([]string, 0, len(allLeaseEnvKeys))
 		for _, k := range allLeaseEnvKeys {
@@ -860,10 +925,15 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Path:            string(remoteSess.Path()),
 		ExpiresAt:       expiresWall.Format(time.RFC3339),
 		TTLSec:          int(grantedDur / time.Second),
-		ADBServerSocket: adapterSrv.ADBServerSocketEnv(),
 		AndroidSerial:   tk.Serial,
 		DeviceSlotLease: tk.LeaseID,
 		ControlSocket:   bctlSrv.SocketPath(),
+	}
+	if adapterSrv != nil {
+		holdInfo.ADBServerSocket = adapterSrv.ADBServerSocketEnv()
+	}
+	if screenProxy != nil {
+		holdInfo.DeviceSlotScreenSocket = screenProxy.SocketPath()
 	}
 	meta := envelope.MetaFor("borrow.run", env.Now(), true)
 	meta.TraceID = env.TraceID

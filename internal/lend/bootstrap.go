@@ -29,9 +29,9 @@ import (
 )
 
 const (
-	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v3 lend
-	// bootstrap and post-Accept signaling channel (spec §3).
-	LendALPN = "device-slot-lend/3"
+	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v4 lend
+	// bootstrap and post-Accept signaling channel (v0.5.0 spec §3).
+	LendALPN = "device-slot-lend/4"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second

@@ -21,6 +21,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -207,6 +208,11 @@ type WorkerConfig struct {
 
 	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
+
+	// Optional screen-lane overrides for deterministic hermetic tests.
+	ScreenHandler        tunnel.ScreenHostHandler
+	RelayScreenMaxFrames uint64
+	RelayScreenMaxBytes  uint64
 }
 
 func (c WorkerConfig) effectiveTransport() TransportMode {
@@ -561,7 +567,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				return ProviderDecision{}, envelope.New(envelope.CodeCapabilityUnsupported, "lend supports only physical Android phones (invalid serial %q)", sel.Serial)
 			}
 			if !sel.Rights.Valid() {
-				return ProviderDecision{}, envelope.New(envelope.CodeInvalidInput, "grant requires explicit rights (debug or info), got %q", sel.Rights)
+				return ProviderDecision{}, envelope.New(envelope.CodeInvalidInput, "grant requires explicit rights (info, view, interact, or debug), got %q", sel.Rights)
 			}
 			if !sel.Rights.IsSubsetOf(req.Rights) {
 				return ProviderDecision{}, envelope.New(envelope.CodeInvalidInput, "granted rights %q exceed requested rights %q", sel.Rights, req.Rights)
@@ -657,6 +663,11 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			}
 
 			ownerSTUN := cfg.effectiveSTUN()
+			var grantProps map[string]string
+			if sel.Rights.AllowsADB() {
+				// Spec §3.3: fixed props are exposed only for info and debug, never view or interact.
+				grantProps = resSlot.props
+			}
 			grant, hostPriv, hostEphPriv, gerr := BuildSignedGrant(req, GrantSpec{
 				Slot:           sel.Serial,
 				Serial:         sel.Serial,
@@ -668,7 +679,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				IssuedAt:       resSlot.startedAt,
 				OwnerTransport: cfg.effectiveTransport(),
 				OwnerSTUN:      &ownerSTUN,
-				DeviceProps:    resSlot.props,
+				DeviceProps:    grantProps,
 			})
 			if gerr != nil {
 				if rbErr := rollbackLease("build_grant_failed"); rbErr != nil {
@@ -899,8 +910,35 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			hasChosen = true
 		} else {
 			dialPhase = tunnel.PhaseActive
+			screenHandler := cfg.ScreenHandler
+			if screenHandler == nil && tk.Capabilities.AllowScreen {
+				screenHandler = screen.NewHostScreenHandler(screen.HostScreenHandlerConfig{
+					Bridge:   bridge,
+					StateDir: cfg.StateDir,
+					Now:      cfg.now,
+				})
+			}
+			hostAuth := &tunnel.HostAuth{
+				Ticket:        tk,
+				HostPriv:      granted.hostPriv,
+				HostEphPriv:   granted.hostEphPriv,
+				CheckDeadline: leaseDL.Check,
+				CheckFence: func(leaseID string, fence uint64) error {
+					if err := ctlGenCheck(leaseID, fence); err != nil {
+						return err
+					}
+					return bridge.CheckActive()
+				},
+			}
 			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
-				RequireCommit: true,
+				RequireCommit:        true,
+				AllowScreen:          tk.Capabilities.AllowScreen,
+				ScreenRights:         tk.Rights,
+				HostAuth:             hostAuth,
+				RelayDataDialer:      dataDialer,
+				RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
+				RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
+				ScreenHandler:        screenHandler,
 				OnCallerReleased: func(tunnel.TerminalNotice) {
 					// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 					signalTerm(termSignal{

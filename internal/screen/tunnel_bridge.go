@@ -1,0 +1,1080 @@
+package screen
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// HostScreenHandlerConfig configures the host-side screen lane handler wired
+// into tunnel.HostSessionOptions.ScreenHandler.
+type HostScreenHandlerConfig struct {
+	Bridge              *adbbridge.HostBridge
+	StateDir            string
+	Now                 func() time.Time
+	ConnectTimeout      time.Duration
+	TeardownTimeout     time.Duration
+	MaxGOPBytes         int
+	InitialCreditWindow int
+}
+
+// NewHostScreenHandler returns a tunnel.ScreenHostHandler that launches a
+// host-managed scrcpy-server v5.0.1 Session and serves it over the dedicated
+// direct (2 QUIC streams) or relay (/v1/data?channel=screen WS) ScreenLane
+// under credit flow control, per-lease relay budget, and RevokeDataBarrier.
+func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler {
+	return func(ctx context.Context, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget) error {
+		pathClass := PathDirect
+		if lane.IsRelay() {
+			pathClass = PathRelay
+		}
+		sess, err := StartSession(ctx, SessionConfig{
+			Bridge:              cfg.Bridge,
+			StateDir:            cfg.StateDir,
+			Rights:              Rights(lane.Rights),
+			Path:                pathClass,
+			Encoder:             EncoderOptions{MaxSize: lane.MaxSize, MaxFPS: lane.MaxFPS, VideoBitRate: lane.VideoBitRate},
+			Now:                 cfg.Now,
+			ConnectTimeout:      cfg.ConnectTimeout,
+			TeardownTimeout:     cfg.TeardownTimeout,
+			MaxGOPBytes:         cfg.MaxGOPBytes,
+			InitialCreditWindow: cfg.InitialCreditWindow,
+		})
+		if err != nil {
+			ae := envelope.As(err)
+			if raw, merr := encodeJSONRecordBytes(RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message}); merr == nil {
+				_, _ = lane.Video.Write(raw)
+			}
+			return err
+		}
+		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
+		_ = sess.CloseWithReason(endCode)
+		return nil
+	}
+}
+
+type hostLanePump struct {
+	sess       *Session
+	lane       *tunnel.ScreenLane
+	budget     *tunnel.ScreenBudget
+	isRelay    bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	endMu      sync.Mutex
+	endCode    envelope.Code
+	budgetHit  atomic.Bool
+	hiCh       chan []byte
+	vidCh      chan []byte
+	inputAckCh chan []byte
+	initEpoch  uint32
+	subMu      sync.Mutex
+	activeSub  *Subscriber
+	subDone    chan struct{}
+	clientID   uint64
+	shotMu     sync.Mutex
+	shotWG     sync.WaitGroup
+}
+
+func sendPumpJSON(p *hostLanePump, ch chan []byte, typ RecordType, v any) bool {
+	raw, err := encodeJSONRecordBytes(typ, v)
+	if err != nil {
+		return true
+	}
+	select {
+	case ch <- raw:
+		return true
+	case <-p.ctx.Done():
+		return false
+	}
+}
+
+func triggerPumpBudgetExhausted(p *hostLanePump) {
+	p.budgetHit.Store(true)
+	p.endMu.Lock()
+	p.endCode = envelope.CodeScreenBudgetExhausted
+	p.endMu.Unlock()
+	if endRaw, err := encodeJSONRecordBytes(RecordEnd, EndMessage{
+		Code:    envelope.CodeScreenBudgetExhausted,
+		Message: "screen channel budget exhausted",
+	}); err == nil {
+		_, _ = p.lane.Video.Write(endRaw)
+	}
+	_ = p.lane.Close()
+	p.cancel()
+}
+
+func writePumpChecked(p *hostLanePump, ec *tunnel.EncryptedConn, raw []byte) bool {
+	// RecordEnd uses the reserved 1-frame / 512 B headroom so terminal notices flush cleanly.
+	bypass := len(raw) >= 5 && RecordType(raw[4]) == RecordEnd
+	if !bypass && p.isRelay && p.budget != nil {
+		f, wb := ec.WireCostForPayload(len(raw))
+		if p.budget.AdmitTX(f, wb) != nil {
+			triggerPumpBudgetExhausted(p)
+			return false
+		}
+	}
+	if _, err := ec.Write(raw); err != nil {
+		p.cancel()
+		return false
+	}
+	return true
+}
+
+func runPumpVideoWriter(p *hostLanePump, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for {
+		// Strict priority: always drain hiCh before touching vidCh.
+		select {
+		case raw := <-p.hiCh:
+			if !writePumpChecked(p, p.lane.Video, raw) {
+				return
+			}
+			continue
+		default:
+		}
+		select {
+		case raw := <-p.hiCh:
+			if !writePumpChecked(p, p.lane.Video, raw) {
+				return
+			}
+		case raw := <-p.vidCh:
+			if !writePumpChecked(p, p.lane.Video, raw) {
+				return
+			}
+		case <-p.ctx.Done():
+			return
+		}
+	}
+}
+
+func stopPumpLiveSub(p *hostLanePump) {
+	p.subMu.Lock()
+	sub, done := p.activeSub, p.subDone
+	p.activeSub, p.subDone = nil, nil
+	p.subMu.Unlock()
+	if sub != nil {
+		p.sess.Unsubscribe(sub)
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+func pumpSubEvents(p *hostLanePump, sub *Subscriber, shot bool, nonce uint64) {
+	skipFirstHello := !shot
+	var lastSeq uint64
+	for {
+		ev, ok := sub.NextEvent(p.ctx)
+		if !ok {
+			return
+		}
+		switch {
+		case ev.hello != nil:
+			if skipFirstHello && ev.hello.Epoch == p.initEpoch {
+				skipFirstHello = false
+				continue
+			}
+			skipFirstHello = false
+			if !sendPumpJSON(p, p.hiCh, RecordHello, *ev.hello) {
+				return
+			}
+		case ev.video != nil:
+			lastSeq = ev.video.Seq
+			if raw, err := encodeVideoRecordBytes(*ev.video); err == nil {
+				select {
+				case p.vidCh <- raw:
+				case <-p.ctx.Done():
+					return
+				}
+			}
+		case ev.end != nil:
+			if shot {
+				// Queue onto vidCh so shot completion stays strictly AFTER shot video frames.
+				sendPumpJSON(p, p.vidCh, RecordAck, AckMessage{
+					OK:        ev.end.Code == "" || ev.end.Code == "ok",
+					Code:      ev.end.Code,
+					Message:   ev.end.Message,
+					Seq:       lastSeq,
+					EchoNonce: nonce,
+				})
+			} else if !p.budgetHit.Load() {
+				sendPumpJSON(p, p.hiCh, RecordEnd, *ev.end)
+			}
+			return
+		}
+	}
+}
+
+func startPumpLiveSub(p *hostLanePump, fresh bool) {
+	stopPumpLiveSub(p)
+	sub, err := p.sess.Subscribe(false, fresh)
+	if err != nil {
+		ae := envelope.As(err)
+		sendPumpJSON(p, p.hiCh, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
+		p.cancel()
+		return
+	}
+	done := make(chan struct{})
+	p.subMu.Lock()
+	p.activeSub, p.subDone = sub, done
+	if p.clientID == 0 {
+		p.clientID = sub.id
+	}
+	p.subMu.Unlock()
+	go func() {
+		defer close(done)
+		pumpSubEvents(p, sub, false, 0)
+	}()
+}
+
+func runPumpShot(p *hostLanePump, fresh bool, nonce uint64) {
+	p.shotWG.Add(1)
+	go func() {
+		defer p.shotWG.Done()
+		p.shotMu.Lock()
+		defer p.shotMu.Unlock()
+		sub, err := p.sess.Subscribe(true, fresh)
+		if err != nil {
+			ae := envelope.As(err)
+			sendPumpJSON(p, p.hiCh, RecordAck, AckMessage{OK: false, Code: ae.Code, Message: ae.Message, EchoNonce: nonce})
+			return
+		}
+		defer p.sess.Unsubscribe(sub)
+		pumpSubEvents(p, sub, true, nonce)
+	}()
+}
+
+// ServeSessionOverLane pumps one active host screen.Session over a dedicated
+// direct (2 QUIC streams) or relay (1 WebSocket, priority writer) ScreenLane.
+func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget) envelope.Code {
+	if sess == nil || lane == nil || lane.Video == nil || lane.Input == nil {
+		return envelope.CodeInternal
+	}
+	isRelay := lane.IsRelay() || lane.Video == lane.Input
+	laneCtx, laneCancel := context.WithCancel(ctx)
+	defer laneCancel()
+
+	initHello := sess.Info()
+	p := &hostLanePump{
+		sess:      sess,
+		lane:      lane,
+		budget:    budget,
+		isRelay:   isRelay,
+		ctx:       laneCtx,
+		cancel:    laneCancel,
+		endCode:   envelope.CodeLeaseExpired,
+		hiCh:      make(chan []byte, 128),
+		vidCh:     make(chan []byte, 2),
+		initEpoch: initHello.Epoch,
+	}
+	ackCh := p.hiCh
+	if !isRelay {
+		p.inputAckCh = make(chan []byte, 128)
+		ackCh = p.inputAckCh
+	}
+
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go runPumpVideoWriter(p, &writerWG)
+	if !isRelay {
+		writerWG.Add(1)
+		go func() {
+			defer writerWG.Done()
+			for {
+				select {
+				case raw := <-p.inputAckCh:
+					if !writePumpChecked(p, p.lane.Input, raw) {
+						return
+					}
+				case <-laneCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	sendPumpJSON(p, p.hiCh, RecordHello, initHello)
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-sess.Done():
+			sess.mu.Lock()
+			code, msg := sess.endCode, sess.endMsg
+			sess.mu.Unlock()
+			if code == "" {
+				code = envelope.CodePreempted
+			}
+			p.endMu.Lock()
+			if p.endCode == envelope.CodeLeaseExpired || code == envelope.CodeScreenBudgetExhausted || code == envelope.CodePreempted {
+				p.endCode = code
+			}
+			p.endMu.Unlock()
+			if !p.budgetHit.Load() {
+				endMsg := EndMessage{Code: code, Message: msg}
+				sendPumpJSON(p, p.hiCh, RecordEnd, endMsg)
+				if !isRelay {
+					sendPumpJSON(p, p.inputAckCh, RecordEnd, endMsg)
+				}
+			}
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-laneCtx.Done():
+			}
+			_ = lane.Close()
+			laneCancel()
+		case <-laneCtx.Done():
+			_ = lane.Close()
+		}
+	}()
+
+	ackPipe := make(chan (<-chan AckMessage), 64)
+	ackDone := make(chan struct{})
+	go func() {
+		defer close(ackDone)
+		for ch := range ackPipe {
+			select {
+			case ack := <-ch:
+				sendPumpJSON(p, ackCh, RecordAck, ack)
+			case <-laneCtx.Done():
+				return
+			}
+		}
+	}()
+
+	var prevRxF, prevRxB, lastID uint64
+	if isRelay {
+		prevRxF, prevRxB = lane.Input.RxFrames(), lane.Input.RxWireBytes()
+	}
+
+	for {
+		rec, err := ReadRawRecord(lane.Input)
+		if isRelay && budget != nil {
+			curF, curB := lane.Input.RxFrames(), lane.Input.RxWireBytes()
+			if curF > prevRxF || curB > prevRxB {
+				df, db := curF-prevRxF, curB-prevRxB
+				prevRxF, prevRxB = curF, curB
+				if budget.ChargeRX(df, db) {
+					triggerPumpBudgetExhausted(p)
+					break
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+
+		switch rec.Type {
+		case RecordControl:
+			var ctrl ControlMessage
+			if DecodeJSONRecord(rec.Body, &ctrl) != nil {
+				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed control record"})
+				continue
+			}
+			switch ctrl.Op {
+			case "stream":
+				startPumpLiveSub(p, ctrl.Fresh)
+			case "shot":
+				runPumpShot(p, ctrl.Fresh, ctrl.Nonce)
+			case "credit":
+				p.subMu.Lock()
+				sub := p.activeSub
+				p.subMu.Unlock()
+				if sub != nil {
+					if ctrl.RTTMs > 0 {
+						sub.UpdateRTT(time.Duration(ctrl.RTTMs) * time.Millisecond)
+					}
+					if ctrl.Seq > 0 {
+						sub.OnCredit(ctrl.Seq)
+					}
+				}
+			case "echo":
+				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: true, EchoNonce: ctrl.Nonce})
+			case "release_inputs":
+				p.subMu.Lock()
+				cid := p.clientID
+				p.subMu.Unlock()
+				if cid != 0 {
+					sess.ReleaseClientInputs(cid)
+				}
+			default:
+				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unknown control op " + ctrl.Op})
+			}
+
+		case RecordAck:
+			var ack AckMessage
+			if DecodeJSONRecord(rec.Body, &ack) == nil && ack.Seq > 0 {
+				p.subMu.Lock()
+				sub := p.activeSub
+				p.subMu.Unlock()
+				if sub != nil {
+					sub.OnCredit(ack.Seq)
+				}
+			}
+
+		case RecordInput:
+			var in InputMessage
+			if DecodeJSONRecord(rec.Body, &in) != nil {
+				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed input record"})
+				continue
+			}
+			p.subMu.Lock()
+			if p.clientID == 0 {
+				sess.mu.Lock()
+				sess.nextSubID++
+				p.clientID = sess.nextSubID
+				sess.mu.Unlock()
+			}
+			cid, sub := p.clientID, p.activeSub
+			p.subMu.Unlock()
+			if in.CreditSeq > 0 && sub != nil {
+				sub.OnCredit(in.CreditSeq)
+			}
+			ackChIn, nextID := sess.SubmitInput(cid, lastID, in)
+			lastID = nextID
+			select {
+			case ackPipe <- ackChIn:
+			case <-laneCtx.Done():
+			}
+
+		default:
+			sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unsupported record type"})
+		}
+	}
+
+	laneCancel()
+	_ = lane.Close()
+	close(ackPipe)
+	<-ackDone
+	stopPumpLiveSub(p)
+	p.subMu.Lock()
+	cid := p.clientID
+	p.subMu.Unlock()
+	if cid != 0 {
+		sess.ReleaseClientInputs(cid)
+	}
+	p.shotWG.Wait()
+	writerWG.Wait()
+	<-watchDone
+
+	p.endMu.Lock()
+	code := p.endCode
+	p.endMu.Unlock()
+	return code
+}
+
+// --- Caller-side remote screen.sock proxy ---
+
+// RemoteProxyConfig configures a caller-side per-lease `screen.sock` server.
+type RemoteProxyConfig struct {
+	Session            *tunnel.RemoteSession
+	StateDir           string
+	LeaseID            string
+	ExplicitSocketPath string
+	OpenRequest        tunnel.ScreenOpenRequest
+	Now                func() time.Time
+}
+
+// RemoteProxy serves `0600` AF_UNIX `screen.sock` for a remote `borrow` session.
+type RemoteProxy struct {
+	*unixConnServer
+	cfg   RemoteProxyConfig
+	nowFn func() time.Time
+
+	laneMu       sync.Mutex
+	lane         *tunnel.ScreenLane
+	laneCancel   context.CancelFunc
+	laneWriteMu  sync.Mutex
+	hello        HelloMessage
+	hasHello     bool
+	remoteStream bool
+	pacer        *CreditPacer
+
+	muxMu       sync.Mutex
+	nextReq     uint64
+	waits       map[uint64]chan AckMessage
+	shotNonce   uint64
+	shotFrames  chan RawRecord
+	shotDone    chan AckMessage
+	shotQueueMu sync.Mutex
+	streamSubs  map[chan RawRecord]struct{}
+}
+
+// StartRemoteProxy binds `0600` AF_UNIX `screen.sock` and serves local clients.
+func StartRemoteProxy(cfg RemoteProxyConfig) (*RemoteProxy, error) {
+	if cfg.Session == nil {
+		return nil, envelope.New(envelope.CodeInternal, "remote screen proxy requires a RemoteSession")
+	}
+	u, err := startUnixConnServer(cfg.StateDir, cfg.LeaseID, cfg.ExplicitSocketPath)
+	if err != nil {
+		return nil, err
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	p := &RemoteProxy{
+		unixConnServer: u,
+		cfg:            cfg,
+		nowFn:          nowFn,
+		waits:          map[uint64]chan AckMessage{},
+		streamSubs:     map[chan RawRecord]struct{}{},
+	}
+	p.wg.Add(2)
+	go runUnixConnAccept(p.unixConnServer, func(nc net.Conn) { handleProxyLocalConn(p, nc) })
+	go watchProxySessionDone(p)
+	return p, nil
+}
+
+func watchProxySessionDone(p *RemoteProxy) {
+	defer p.wg.Done()
+	select {
+	case <-p.cfg.Session.Done():
+		closeProxyRemoteLane(p, &EndMessage{Code: envelope.CodePreempted, Message: "remote session ended"})
+		stopUnixConnServer(p.unixConnServer)
+	case <-p.ctx.Done():
+	}
+}
+
+// Close shuts down `screen.sock`, closes any open remote screen lane, and
+// removes the owned lease socket directory when created by StartRemoteProxy.
+func (p *RemoteProxy) Close() error {
+	return closeUnixConnServer(p.unixConnServer, func() {
+		closeProxyRemoteLane(p, &EndMessage{Code: envelope.CodePreempted, Message: "remote session ended"})
+	})
+}
+
+func ensureProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLane, HelloMessage, error) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.lane != nil && p.hasHello {
+		return p.lane, p.hello, nil
+	}
+
+	openCtx, cancel := context.WithTimeout(ctx, tunnel.DefaultRelayDialTimeout)
+	defer cancel()
+	lane, err := p.cfg.Session.OpenScreen(openCtx, p.cfg.OpenRequest)
+	if err != nil {
+		return nil, HelloMessage{}, err
+	}
+
+	rec, err := ReadRawRecord(lane.Video)
+	if err != nil {
+		_ = lane.Close()
+		return nil, HelloMessage{}, envelope.New(envelope.CodeSlotOffline, "read remote screen hello: %v", err)
+	}
+	if rec.Type == RecordEnd {
+		var end EndMessage
+		_ = DecodeJSONRecord(rec.Body, &end)
+		_ = lane.Close()
+		code := end.Code
+		if code == "" {
+			code = envelope.CodeInternal
+		}
+		if code == envelope.CodeScreenBudgetExhausted {
+			p.cfg.Session.MarkScreenBudgetHit()
+		}
+		return nil, HelloMessage{}, envelope.New(code, "%s", end.Message)
+	}
+	var hello HelloMessage
+	if rec.Type != RecordHello || DecodeJSONRecord(rec.Body, &hello) != nil {
+		_ = lane.Close()
+		return nil, HelloMessage{}, envelope.New(envelope.CodeInternal, "invalid remote screen hello")
+	}
+	if hello.Protocol != WireProtocol {
+		_ = lane.Close()
+		return nil, HelloMessage{}, envelope.New(envelope.CodeCapabilityUnsupported, "unsupported remote screen protocol %q", hello.Protocol)
+	}
+
+	lctx, lcancel := context.WithCancel(p.ctx)
+	p.lane, p.laneCancel = lane, lcancel
+	p.hello, p.hasHello, p.remoteStream = hello, true, false
+	p.pacer = NewCreditPacer(p.nowFn)
+
+	p.wg.Add(2)
+	go readProxyRemoteLoop(p, lane, lane.Video, lctx, true)
+	go runProxyCreditPacer(p, lane, lctx)
+	if !lane.IsRelay() && lane.Input != lane.Video {
+		p.wg.Add(1)
+		go readProxyRemoteLoop(p, lane, lane.Input, lctx, false)
+	}
+	return lane, hello, nil
+}
+
+func writeProxyRemoteInput(p *RemoteProxy, lane *tunnel.ScreenLane, typ RecordType, v any) error {
+	raw, err := encodeJSONRecordBytes(typ, v)
+	if err != nil {
+		return err
+	}
+	p.laneWriteMu.Lock()
+	defer p.laneWriteMu.Unlock()
+	_, err = lane.Input.Write(raw)
+	return err
+}
+
+func runProxyCreditPacer(p *RemoteProxy, lane *tunnel.ScreenLane, lctx context.Context) {
+	defer p.wg.Done()
+	ticker := time.NewTicker(StandaloneCreditInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-lctx.Done():
+			return
+		case <-ticker.C:
+			p.laneMu.Lock()
+			active := p.lane == lane && p.remoteStream
+			pacer := p.pacer
+			p.laneMu.Unlock()
+			if active && pacer != nil {
+				if seq, ok := pacer.TakeStandalone(); ok {
+					if writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: seq, OK: true}) != nil {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func closeProxyRemoteLane(p *RemoteProxy, end *EndMessage) {
+	p.laneMu.Lock()
+	lane, cancel := p.lane, p.laneCancel
+	p.lane, p.laneCancel = nil, nil
+	p.hasHello, p.remoteStream = false, false
+	p.laneMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if lane != nil {
+		_ = lane.Close()
+	}
+	if end == nil {
+		end = &EndMessage{Code: envelope.CodeSlotOffline, Message: "remote screen lane closed"}
+	}
+	endRaw, _ := json.Marshal(*end)
+	endRec := RawRecord{Type: RecordEnd, Body: endRaw}
+
+	p.muxMu.Lock()
+	for k, ch := range p.waits {
+		select {
+		case ch <- AckMessage{ID: k, EchoNonce: k, OK: false, Code: end.Code, Message: end.Message}:
+		default:
+		}
+		delete(p.waits, k)
+	}
+	if p.shotDone != nil {
+		select {
+		case p.shotDone <- AckMessage{OK: false, Code: end.Code, Message: end.Message, EchoNonce: p.shotNonce}:
+		default:
+		}
+		p.shotNonce, p.shotFrames, p.shotDone = 0, nil, nil
+	}
+	for ch := range p.streamSubs {
+		select {
+		case ch <- endRec:
+		default:
+		}
+	}
+	p.muxMu.Unlock()
+}
+
+func dispatchProxyAck(p *RemoteProxy, ack AckMessage) {
+	p.muxMu.Lock()
+	var ch chan AckMessage
+	key := ack.EchoNonce
+	if key == 0 {
+		key = ack.ID
+	}
+	if key != 0 {
+		if c, ok := p.waits[key]; ok {
+			delete(p.waits, key)
+			ch = c
+		} else if ack.EchoNonce != 0 && p.shotDone != nil && p.shotNonce == ack.EchoNonce {
+			ch = p.shotDone
+			p.shotNonce, p.shotFrames, p.shotDone = 0, nil, nil
+		}
+	}
+	p.muxMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- ack:
+		default:
+		}
+	}
+}
+
+func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec *tunnel.EncryptedConn, lctx context.Context, videoStream bool) {
+	defer p.wg.Done()
+	for {
+		rec, err := ReadRawRecord(ec)
+		if err != nil {
+			if lctx.Err() == nil {
+				closeProxyRemoteLane(p, &EndMessage{Code: envelope.CodeSlotOffline, Message: "remote screen lane closed"})
+			}
+			return
+		}
+		switch rec.Type {
+		case RecordHello:
+			var h HelloMessage
+			if DecodeJSONRecord(rec.Body, &h) == nil {
+				p.laneMu.Lock()
+				if p.lane == lane {
+					p.hello = h
+				}
+				p.laneMu.Unlock()
+			}
+			if videoStream {
+				fanoutProxyStreamRecord(p, rec)
+			}
+
+		case RecordVideo:
+			if !videoStream {
+				continue
+			}
+			vf, derr := DecodeVideoRecord(rec.Body)
+			if derr != nil {
+				continue
+			}
+			if (vf.Flags & FlagVideoSnapshot) != 0 {
+				p.muxMu.Lock()
+				sf := p.shotFrames
+				p.muxMu.Unlock()
+				if sf != nil {
+					select {
+					case sf <- rec:
+					case <-lctx.Done():
+						return
+					}
+				}
+				continue
+			}
+			p.laneMu.Lock()
+			if p.lane == lane && p.pacer != nil {
+				p.pacer.NoteReceived(vf.Seq)
+				if seq, ok := p.pacer.TakeStandalone(); ok {
+					go func(s uint64) {
+						_ = writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: s, OK: true})
+					}(seq)
+				}
+			}
+			p.laneMu.Unlock()
+			fanoutProxyStreamRecord(p, rec)
+
+		case RecordAck:
+			var ack AckMessage
+			if DecodeJSONRecord(rec.Body, &ack) == nil {
+				dispatchProxyAck(p, ack)
+			}
+
+		case RecordEnd:
+			var end EndMessage
+			_ = DecodeJSONRecord(rec.Body, &end)
+			if end.Code == envelope.CodeScreenBudgetExhausted {
+				p.cfg.Session.MarkScreenBudgetHit()
+			}
+			closeProxyRemoteLane(p, &end)
+			return
+		}
+	}
+}
+
+func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord) {
+	p.muxMu.Lock()
+	for ch := range p.streamSubs {
+		select {
+		case ch <- rec:
+		default:
+		}
+	}
+	p.muxMu.Unlock()
+}
+
+func roundTripProxyAck(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, isEcho bool, typ RecordType, payload any) (AckMessage, error) {
+	ch := make(chan AckMessage, 1)
+	p.muxMu.Lock()
+	p.nextReq++
+	key := p.nextReq
+	p.waits[key] = ch
+	p.muxMu.Unlock()
+
+	if isEcho {
+		ctrl := payload.(ControlMessage)
+		ctrl.Nonce = key
+		payload = ctrl
+	} else {
+		in := payload.(InputMessage)
+		in.ID = key
+		payload = in
+	}
+
+	if err := writeProxyRemoteInput(p, lane, typ, payload); err != nil {
+		p.muxMu.Lock()
+		delete(p.waits, key)
+		p.muxMu.Unlock()
+		return AckMessage{}, err
+	}
+	select {
+	case ack := <-ch:
+		return ack, nil
+	case <-ctx.Done():
+		return AckMessage{}, ctx.Err()
+	}
+}
+
+func writeConnJSON(mu *sync.Mutex, conn net.Conn, typ RecordType, v any) error {
+	mu.Lock()
+	defer mu.Unlock()
+	return WriteJSONRecord(conn, typ, v)
+}
+
+func writeConnRaw(mu *sync.Mutex, conn net.Conn, rec RawRecord) error {
+	mu.Lock()
+	defer mu.Unlock()
+	return WriteRawRecord(conn, rec.Type, rec.Body)
+}
+
+func syncProxyHello(p *RemoteProxy, mu *sync.Mutex, conn net.Conn, clientEpoch *uint32) {
+	p.laneMu.Lock()
+	cur, has := p.hello, p.hasHello
+	p.laneMu.Unlock()
+	if has && cur.Epoch != *clientEpoch {
+		*clientEpoch = cur.Epoch
+		_ = writeConnJSON(mu, conn, RecordHello, cur)
+	}
+}
+
+func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
+	lane, hello, err := ensureProxyRemoteLane(p, p.ctx)
+	if err != nil {
+		ae := envelope.As(err)
+		_ = WriteJSONRecord(conn, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
+		return
+	}
+	var writeMu sync.Mutex
+	if writeConnJSON(&writeMu, conn, RecordHello, hello) != nil {
+		return
+	}
+	clientEpoch := hello.Epoch
+
+	connCtx, connCancel := context.WithCancel(p.ctx)
+	defer connCancel()
+
+	var (
+		localSub chan RawRecord
+		subDone  chan struct{}
+		hadInput bool
+	)
+	stopSub := func() {
+		if localSub != nil {
+			p.muxMu.Lock()
+			delete(p.streamSubs, localSub)
+			close(localSub)
+			p.muxMu.Unlock()
+			<-subDone
+			localSub, subDone = nil, nil
+		}
+	}
+	defer func() {
+		stopSub()
+		if hadInput {
+			p.laneMu.Lock()
+			curLane := p.lane
+			p.laneMu.Unlock()
+			if curLane != nil {
+				_ = writeProxyRemoteInput(p, curLane, RecordControl, ControlMessage{Op: "release_inputs"})
+			}
+		}
+	}()
+
+	for {
+		rec, err := ReadRawRecord(conn)
+		if err != nil {
+			return
+		}
+		p.laneMu.Lock()
+		curLane := p.lane
+		p.laneMu.Unlock()
+		if curLane == nil {
+			curLane, _, err = ensureProxyRemoteLane(p, connCtx)
+			if err != nil {
+				ae := envelope.As(err)
+				_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
+				return
+			}
+		}
+		lane = curLane
+
+		switch rec.Type {
+		case RecordControl:
+			var ctrl ControlMessage
+			if DecodeJSONRecord(rec.Body, &ctrl) != nil {
+				_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed control record"})
+				continue
+			}
+			switch ctrl.Op {
+			case "echo":
+				ack, werr := roundTripProxyAck(p, connCtx, lane, true, RecordControl, ControlMessage{Op: "echo"})
+				if werr != nil {
+					_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: envelope.CodeSlotOffline, Message: "remote echo failed"})
+					return
+				}
+				syncProxyHello(p, &writeMu, conn, &clientEpoch)
+				ack.EchoNonce = ctrl.Nonce
+				if writeConnJSON(&writeMu, conn, RecordAck, ack) != nil {
+					return
+				}
+
+			case "stream":
+				stopSub()
+				sub := make(chan RawRecord, 16)
+				done := make(chan struct{})
+				p.muxMu.Lock()
+				p.streamSubs[sub] = struct{}{}
+				p.muxMu.Unlock()
+				localSub, subDone = sub, done
+
+				p.laneMu.Lock()
+				alreadyStreaming := p.remoteStream
+				p.remoteStream = true
+				p.laneMu.Unlock()
+
+				if writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "stream", Fresh: ctrl.Fresh || alreadyStreaming}) != nil {
+					stopSub()
+					_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: envelope.CodeSlotOffline, Message: "start remote stream failed"})
+					return
+				}
+				go func() {
+					defer close(done)
+					for {
+						select {
+						case r, ok := <-sub:
+							if !ok {
+								return
+							}
+							if writeConnRaw(&writeMu, conn, r) != nil {
+								connCancel()
+								return
+							}
+							if r.Type == RecordEnd {
+								connCancel()
+								_ = conn.Close()
+								return
+							}
+						case <-connCtx.Done():
+							return
+						}
+					}
+				}()
+
+			case "credit":
+				if ctrl.RTTMs > 0 {
+					_ = writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "credit", RTTMs: ctrl.RTTMs})
+				}
+
+			case "shot":
+				if err := handleProxyRemoteShot(p, connCtx, lane, ctrl.Fresh, &writeMu, conn); err != nil {
+					ae := envelope.As(err)
+					_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
+					return
+				}
+
+			default:
+				_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unknown control op " + ctrl.Op})
+			}
+
+		case RecordAck:
+			// Managed centrally by RemoteProxy.pacer (<= 4/s).
+
+		case RecordInput:
+			var in InputMessage
+			if DecodeJSONRecord(rec.Body, &in) != nil {
+				_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed input record"})
+				continue
+			}
+			hadInput = true
+			origID := in.ID
+			p.laneMu.Lock()
+			if p.pacer != nil {
+				if seq := p.pacer.TakePiggyback(); seq > 0 {
+					in.CreditSeq = seq
+				}
+			}
+			p.laneMu.Unlock()
+
+			ack, werr := roundTripProxyAck(p, connCtx, lane, false, RecordInput, in)
+			if werr != nil {
+				_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: envelope.CodeSlotOffline, Message: "write remote input failed"})
+				return
+			}
+			syncProxyHello(p, &writeMu, conn, &clientEpoch)
+			ack.ID = origID
+			if writeConnJSON(&writeMu, conn, RecordAck, ack) != nil {
+				return
+			}
+
+		default:
+			_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unsupported record type"})
+		}
+	}
+}
+
+func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, fresh bool, writeMu *sync.Mutex, conn net.Conn) error {
+	p.shotQueueMu.Lock()
+	defer p.shotQueueMu.Unlock()
+
+	frames := make(chan RawRecord, 32)
+	done := make(chan AckMessage, 1)
+	p.muxMu.Lock()
+	p.nextReq++
+	nonce := p.nextReq
+	p.shotNonce, p.shotFrames, p.shotDone = nonce, frames, done
+	p.muxMu.Unlock()
+	defer func() {
+		p.muxMu.Lock()
+		if p.shotNonce == nonce {
+			p.shotNonce, p.shotFrames, p.shotDone = 0, nil, nil
+		}
+		p.muxMu.Unlock()
+	}()
+
+	if err := writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "shot", Fresh: fresh, Nonce: nonce}); err != nil {
+		return envelope.New(envelope.CodeSlotOffline, "send remote shot request: %v", err)
+	}
+	for {
+		select {
+		case rec := <-frames:
+			if err := writeConnRaw(writeMu, conn, rec); err != nil {
+				return err
+			}
+		case ack := <-done:
+			for {
+				select {
+				case rec := <-frames:
+					if err := writeConnRaw(writeMu, conn, rec); err != nil {
+						return err
+					}
+				default:
+					if !ack.OK {
+						code := ack.Code
+						if code == "" {
+							code = envelope.CodeInternal
+						}
+						return envelope.New(code, "%s", ack.Message)
+					}
+					return writeConnJSON(writeMu, conn, RecordEnd, EndMessage{Code: "ok"})
+				}
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}

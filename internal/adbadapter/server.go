@@ -30,6 +30,10 @@ type Config struct {
 	Session  adbbridge.LeaseSession
 	Policy   adbproto.Policy
 	StateDir string
+	// BeforeLockDir optionally runs after adb.sock is bound (0600) and strictly
+	// before leaseDir is locked to 0500, allowing sibling per-lease sockets such
+	// as screen.sock to share the same 0500 directory (v0.5.0 spec §3.1).
+	BeforeLockDir func(leaseDir string) error
 }
 
 // Server serves the ADB smart-socket protocol over a private per-lease AF_UNIX
@@ -151,6 +155,13 @@ func Start(cfg Config) (*Server, error) {
 		_ = ln.Close()
 		_ = store.RemoveLeaseSocketDir(cfg.StateDir, meta.LeaseID)
 		return nil, envelope.New(envelope.CodeInternal, "chmod adapter socket %s: %v", sockPath, err)
+	}
+	if cfg.BeforeLockDir != nil {
+		if err := cfg.BeforeLockDir(leaseDir); err != nil {
+			_ = ln.Close()
+			_ = store.RemoveLeaseSocketDir(cfg.StateDir, meta.LeaseID)
+			return nil, err
+		}
 	}
 	// Lock the per-lease directory to 0500 BEFORE publishing SocketPath so a
 	// hard kill (SIGKILL) turns subsequent adb calls into a fail-closed error

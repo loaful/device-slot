@@ -535,12 +535,13 @@ type Session struct {
 	ctlWriteCancel context.CancelFunc
 	ctlWriteCtx    context.Context
 
-	handlerMu        sync.RWMutex
-	onTerminalSync   func(TerminalNotice)
-	onTerminal       func(TerminalNotice)
-	onCommit         func(path PathKind, epoch uint64) error
-	onProgress       func(phase ClosePhase, bytes uint64)
-	onDataLaneClosed func()
+	handlerMu           sync.RWMutex
+	onTerminalSync      func(TerminalNotice)
+	onTerminal          func(TerminalNotice)
+	onCommit            func(path PathKind, epoch uint64) error
+	onProgress          func(phase ClosePhase, bytes uint64)
+	onDataLaneClosed    func()
+	screenStatsProvider func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
 
 	termMu       sync.Mutex
 	termNotice   *TerminalNotice
@@ -746,6 +747,23 @@ func (s *Session) SetHandlers(onTerminal func(TerminalNotice), onCommit func(Pat
 			go onTerminal(n)
 		}
 	}
+}
+
+func setSessionScreenStats(s *Session, fn func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.screenStatsProvider = fn
+	s.handlerMu.Unlock()
+}
+
+func sessionScreenMux(s *Session) ScreenStreamMux {
+	if s == nil || s.dataMux == nil {
+		return nil
+	}
+	sm, _ := s.dataMux.(ScreenStreamMux)
+	return sm
 }
 
 // SetTerminalSyncHook registers a fast, non-blocking synchronous hook invoked
@@ -971,6 +989,16 @@ func (s *Session) CloseReport() CloseReport {
 		txBytes += mtx
 		rxBytes += mrx
 	}
+	var (
+		scSessions, scTxB, scRxB, scTxF, scRxF uint64
+		scBudgetHit                            bool
+	)
+	s.handlerMu.RLock()
+	ssp := s.screenStatsProvider
+	s.handlerMu.RUnlock()
+	if ssp != nil {
+		scSessions, scTxB, scRxB, scTxF, scRxF, scBudgetHit = ssp()
+	}
 	return CloseReport{
 		Cause:           cause,
 		Phase:           phase,
@@ -983,6 +1011,12 @@ func (s *Session) CloseReport() CloseReport {
 		SetupMS:         s.setupDuration.Milliseconds(),
 		DurationMS:      dur.Milliseconds(),
 		LastAuthRXAgeMS: lastAge.Milliseconds(),
+		ScreenSessions:  scSessions,
+		ScreenTxBytes:   scTxB,
+		ScreenRxBytes:   scRxB,
+		ScreenTxFrames:  scTxF,
+		ScreenRxFrames:  scRxF,
+		ScreenBudgetHit: scBudgetHit,
 	}.Sanitized()
 }
 

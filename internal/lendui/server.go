@@ -10,11 +10,12 @@ package lendui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"embed"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -34,8 +35,25 @@ import (
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
-//go:embed assets/index.html assets/app.js assets/app.css
-var embeddedAssets embed.FS
+//go:embed assets/bundle.gz
+var embeddedAssetsBundleGZ string
+
+func loadEmbeddedAssets() (indexHTML, appJS, appCSS []byte, err error) {
+	r, err := gzip.NewReader(strings.NewReader(embeddedAssetsBundleGZ))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer r.Close()
+	all, err := io.ReadAll(r)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	parts := bytes.Split(all, []byte{0})
+	if len(parts) != 3 {
+		return nil, nil, nil, fmt.Errorf("corrupt lendui asset bundle (%d parts)", len(parts))
+	}
+	return parts[0], parts[1], parts[2], nil
+}
 
 const (
 	PhaseConnecting = "connecting"
@@ -216,17 +234,9 @@ func Start(cfg Config) (*Server, error) {
 		return nil, envelope.New(envelope.CodeInvalidInput, "invalid lendui initial phase %q", initPhase)
 	}
 
-	indexHTML, err := embeddedAssets.ReadFile("assets/index.html")
+	indexHTML, appJS, appCSS, err := loadEmbeddedAssets()
 	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "load lendui index.html: %v", err)
-	}
-	appJS, err := embeddedAssets.ReadFile("assets/app.js")
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "load lendui app.js: %v", err)
-	}
-	appCSS, err := embeddedAssets.ReadFile("assets/app.css")
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "load lendui app.css: %v", err)
+		return nil, envelope.New(envelope.CodeInternal, "load lendui assets: %v", err)
 	}
 
 	// Literal tcp4 127.0.0.1:0 only (enforced by internal/archtest).
@@ -900,7 +910,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	if !req.Rights.Valid() {
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, "explicit rights (debug or info) required")
+		writeJSONError(w, http.StatusBadRequest, "explicit rights (info, view, interact, or debug) required")
 		return
 	}
 	if !req.Rights.IsSubsetOf(s.prompt.RequestedRights) {

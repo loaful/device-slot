@@ -377,7 +377,7 @@ func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
 		HostPubKey: hostPub, HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey: callerEph.PublicKey().Bytes(), CallerLabel: UnverifiedRemoteCallerLabel,
 		Diskless: true, GrantDigest: sum[:],
-		Capabilities: Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true},
+		Capabilities: Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
 		IssuedAtUnix: now.Unix(), ExpiresAtUnix: now.Add(2 * time.Minute).Unix(),
 	}
 	if err := SignTicket(tk, hostPriv); err != nil {

@@ -11,9 +11,10 @@ import (
 type Profile string
 
 const (
-	ProfileFull Profile = "full"
-	ProfileH5   Profile = "h5"
-	ProfileInfo Profile = "info"
+	ProfileFull   Profile = "full"
+	ProfileH5     Profile = "h5"
+	ProfileInfo   Profile = "info"
+	ProfileScreen Profile = "screen"
 )
 
 // Policy is the authoritative ADB service allowlist for one lease. Both the
@@ -47,10 +48,23 @@ type Policy struct {
 // Empty or unknown profiles are never valid and fail closed.
 func ValidProfile(p Profile) bool {
 	switch p {
-	case ProfileFull, ProfileH5, ProfileInfo:
+	case ProfileFull, ProfileH5, ProfileInfo, ProfileScreen:
 		return true
 	default:
 		return false
+	}
+}
+
+// ScreenPolicy returns the strict no-ADB policy for screen-only lend rights
+// (view / interact, v0.5.0 spec §3.3): every ADB device service, fixed prop,
+// state read, forward, reverse, and DevTools service is refused fail-closed.
+func ScreenPolicy() Policy {
+	return Policy{
+		Profile:             ProfileScreen,
+		AllowForward:        false,
+		AllowReverse:        false,
+		AllowChromeDevTools: false,
+		DenyDevTools:        true,
 	}
 }
 
@@ -353,6 +367,9 @@ func (p Policy) AuthorizeDeviceService(ctx context.Context, service string) erro
 			return nil
 		}
 		return &ServiceNotAllowedError{Service: service, Reason: "info rights allow only fixed read-only device state and model/SDK properties"}
+	}
+	if p.Profile == ProfileScreen {
+		return &ServiceNotAllowedError{Service: service, Reason: "screen-only rights (view/interact) forbid ADB device services"}
 	}
 
 	// DevTools abstract sockets (spec §5.1, §5.4, H10, A9, C2).

@@ -15,13 +15,21 @@ import (
 )
 
 const (
-	laneTagStream byte = 0x03
+	laneTagStream      byte = 0x03
+	laneTagScreenVideo byte = 0x04
+	laneTagScreenInput byte = 0x05
 
 	// defaultDataProbeInterval rate-limits 1-byte authenticated liveness probes
 	// on the non-backpressured direct-data anchor stream whenever substreams
 	// transmit data (spec §5.4 + §9 C1).
 	defaultDataProbeInterval = 1 * time.Second
 )
+
+type pendingScreenAccept struct {
+	video *tunnel.EncryptedConn
+	input *tunnel.EncryptedConn
+	ready chan struct{}
+}
 
 // quicDataMux implements tunnel.DataMux using one native bidirectional QUIC
 // stream per ADB stream, each wrapped in its own grant-bound EncryptedConn
@@ -53,6 +61,7 @@ type quicDataMux struct {
 	closed         bool
 	live           map[*tunnel.EncryptedConn]struct{}
 	seenRemoteIDs  map[uint32]struct{}
+	pendingScreen  map[uint32]*pendingScreenAccept
 	closedTxBytes  uint64
 	closedRxBytes  uint64
 	closedTxFrames uint64
@@ -64,7 +73,10 @@ type quicDataMux struct {
 	done      chan struct{}
 }
 
-var _ tunnel.DataMux = (*quicDataMux)(nil)
+var (
+	_ tunnel.DataMux         = (*quicDataMux)(nil)
+	_ tunnel.ScreenStreamMux = (*quicDataMux)(nil)
+)
 
 func newQUICDataMux(qConn *quic.Conn, dataEnc *tunnel.EncryptedConn, isClient bool, dataAckTimeout time.Duration) *quicDataMux {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -83,6 +95,7 @@ func newQUICDataMux(qConn *quic.Conn, dataEnc *tunnel.EncryptedConn, isClient bo
 		probeCh:       make(chan struct{}, 1),
 		live:          map[*tunnel.EncryptedConn]struct{}{},
 		seenRemoteIDs: map[uint32]struct{}{},
+		pendingScreen: map[uint32]*pendingScreenAccept{},
 		ctx:           ctx,
 		cancel:        cancel,
 		done:          make(chan struct{}),
@@ -99,8 +112,8 @@ func newQUICDataMux(qConn *quic.Conn, dataEnc *tunnel.EncryptedConn, isClient bo
 		case <-m.done:
 		}
 	}()
-	go m.drainDataAnchor()
-	go m.probeLoop()
+	go drainQUICDataAnchor(m)
+	go runQUICProbeLoop(m)
 	return m
 }
 
@@ -112,7 +125,7 @@ func (m *quicDataMux) SetActivityHooks(onTX func(seq uint64), onAuthRX func(seq 
 	m.dataEnc.SetHooks(onTX, onAuthRX)
 }
 
-func (m *quicDataMux) drainDataAnchor() {
+func drainQUICDataAnchor(m *quicDataMux) {
 	for {
 		if _, err := m.dataEnc.ReadRecord(64); err != nil {
 			_ = m.Close()
@@ -121,7 +134,7 @@ func (m *quicDataMux) drainDataAnchor() {
 	}
 }
 
-func (m *quicDataMux) probeLoop() {
+func runQUICProbeLoop(m *quicDataMux) {
 	for {
 		select {
 		case <-m.probeCh:
@@ -134,7 +147,7 @@ func (m *quicDataMux) probeLoop() {
 	}
 }
 
-func (m *quicDataMux) notifySubstreamTX() {
+func notifyQUICSubstreamTX(m *quicDataMux) {
 	now := time.Now().UnixNano()
 	interval := m.probeInterval.Nanoseconds()
 	if interval <= 0 {
@@ -180,6 +193,15 @@ func (m *quicDataMux) Close() error {
 		for ec := range m.live {
 			live = append(live, ec)
 		}
+		for gen, slot := range m.pendingScreen {
+			if slot.video != nil {
+				_ = slot.video.Close()
+			}
+			if slot.input != nil {
+				_ = slot.input.Close()
+			}
+			delete(m.pendingScreen, gen)
+		}
 		m.mu.Unlock()
 		for _, ec := range live {
 			_ = ec.Close()
@@ -189,10 +211,10 @@ func (m *quicDataMux) Close() error {
 	return nil
 }
 
-func (m *quicDataMux) registerStream(ec *tunnel.EncryptedConn) (tunnel.Stream, error) {
+func registerQUICStream(m *quicDataMux, ec *tunnel.EncryptedConn) (tunnel.Stream, error) {
 	ec.SetHooks(
 		func(_ uint64) {
-			m.notifySubstreamTX()
+			notifyQUICSubstreamTX(m)
 		},
 		nil,
 	)
@@ -211,7 +233,7 @@ func (m *quicDataMux) registerStream(ec *tunnel.EncryptedConn) (tunnel.Stream, e
 	}, nil
 }
 
-func (m *quicDataMux) unregisterStream(ec *tunnel.EncryptedConn) {
+func unregisterQUICStream(m *quicDataMux, ec *tunnel.EncryptedConn) {
 	m.mu.Lock()
 	if _, ok := m.live[ec]; ok {
 		delete(m.live, ec)
@@ -223,7 +245,7 @@ func (m *quicDataMux) unregisterStream(ec *tunnel.EncryptedConn) {
 	m.mu.Unlock()
 }
 
-func (m *quicDataMux) OpenStream(ctx context.Context) (tunnel.Stream, error) {
+func openQUICStream(m *quicDataMux, ctx context.Context, tag byte, gen uint32, hasGen bool, domain string) (*tunnel.EncryptedConn, error) {
 	select {
 	case <-m.done:
 		return nil, io.EOF
@@ -245,26 +267,135 @@ func (m *quicDataMux) OpenStream(ctx context.Context) (tunnel.Stream, error) {
 		return nil, err
 	}
 	streamID := m.nextStreamID.Add(2)
-	var hdr [5]byte
-	hdr[0] = laneTagStream
+	var hdr [9]byte
+	hdr[0] = tag
 	binary.BigEndian.PutUint32(hdr[1:5], streamID)
+	hdrLen := 5
+	if hasGen {
+		binary.BigEndian.PutUint32(hdr[5:9], gen)
+		hdrLen = 9
+	}
 	if dl, ok := openCtx.Deadline(); ok {
 		_ = st.SetWriteDeadline(dl)
 	}
-	if _, err := st.Write(hdr[:]); err != nil {
+	if _, err := st.Write(hdr[:hdrLen]); err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
 		return nil, err
 	}
 	_ = st.SetWriteDeadline(time.Time{})
 
-	ec, err := m.dataEnc.DeriveSubstream(newQUICStreamConn(st, m.qConn), streamID)
+	raw := newQUICStreamConn(st, m.qConn)
+	var ec *tunnel.EncryptedConn
+	if domain == "" {
+		ec, err = m.dataEnc.DeriveSubstream(raw, streamID)
+	} else {
+		ec, err = m.dataEnc.DeriveNamedSubstream(raw, streamID, domain)
+	}
 	if err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
 		return nil, err
 	}
-	return m.registerStream(ec)
+	ec.SetHooks(func(_ uint64) { notifyQUICSubstreamTX(m) }, nil)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = ec.Close()
+		return nil, io.EOF
+	}
+	m.live[ec] = struct{}{}
+	m.mu.Unlock()
+	return ec, nil
+}
+
+func (m *quicDataMux) OpenStream(ctx context.Context) (tunnel.Stream, error) {
+	ec, err := openQUICStream(m, ctx, laneTagStream, 0, false, "")
+	if err != nil {
+		return nil, err
+	}
+	return &quicSubstream{EncryptedConn: ec, mux: m}, nil
+}
+
+// OpenScreenStreams opens two dedicated typed native QUIC streams (video h2c;
+// input c2h + acks h2c) with domain-separated HKDF EncryptedConn keys for gen.
+func (m *quicDataMux) OpenScreenStreams(ctx context.Context, gen uint32) (video, input *tunnel.EncryptedConn, err error) {
+	if gen == 0 {
+		return nil, nil, envelope.New(envelope.CodeInvalidInput, "screen stream generation must be positive")
+	}
+	video, err = openQUICStream(m, ctx, laneTagScreenVideo, gen, true, "screen-video")
+	if err != nil {
+		return nil, nil, err
+	}
+	input, err = openQUICStream(m, ctx, laneTagScreenInput, gen, true, "screen-input")
+	if err != nil {
+		_ = video.Close()
+		unregisterQUICStream(m, video)
+		return nil, nil, err
+	}
+	return video, input, nil
+}
+
+// PrepareScreenAccept registers a pending screen generation so AcceptStream
+// admits exactly one screen-video and one screen-input stream for gen.
+func (m *quicDataMux) PrepareScreenAccept(gen uint32) (wait func(ctx context.Context) (video, input *tunnel.EncryptedConn, err error), cancel func()) {
+	slot := &pendingScreenAccept{ready: make(chan struct{})}
+	m.mu.Lock()
+	closed := m.closed
+	if !closed {
+		m.pendingScreen[gen] = slot
+	}
+	m.mu.Unlock()
+
+	var cleanupOnce sync.Once
+	cancel = func() {
+		cleanupOnce.Do(func() {
+			m.mu.Lock()
+			cur, ok := m.pendingScreen[gen]
+			if ok && cur == slot {
+				delete(m.pendingScreen, gen)
+				if cur.video != nil {
+					_ = cur.video.Close()
+					delete(m.live, cur.video)
+				}
+				if cur.input != nil {
+					_ = cur.input.Close()
+					delete(m.live, cur.input)
+				}
+			}
+			m.mu.Unlock()
+		})
+	}
+
+	wait = func(ctx context.Context) (*tunnel.EncryptedConn, *tunnel.EncryptedConn, error) {
+		if closed {
+			return nil, nil, io.EOF
+		}
+		select {
+		case <-slot.ready:
+			m.mu.Lock()
+			v, in := slot.video, slot.input
+			delete(m.pendingScreen, gen)
+			m.mu.Unlock()
+			if v == nil || in == nil {
+				return nil, nil, io.EOF
+			}
+			return v, in, nil
+		case <-m.done:
+			cancel()
+			return nil, nil, io.EOF
+		case <-ctx.Done():
+			cancel()
+			return nil, nil, ctx.Err()
+		}
+	}
+	return wait, cancel
+}
+
+func abortQUICStream(st *quic.Stream) {
+	_ = st.SetReadDeadline(time.Time{})
+	st.CancelRead(0)
+	_ = st.Close()
 }
 
 func (m *quicDataMux) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
@@ -287,53 +418,105 @@ func (m *quicDataMux) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 		var hdr [5]byte
 		_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))
 		if _, err := io.ReadFull(st, hdr[:]); err != nil {
-			st.CancelRead(0)
-			_ = st.Close()
+			abortQUICStream(st)
 			if accCtx.Err() != nil {
 				return nil, accCtx.Err()
 			}
 			continue
 		}
-		_ = st.SetReadDeadline(time.Time{})
-
-		if hdr[0] != laneTagStream {
-			st.CancelRead(0)
-			_ = st.Close()
-			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected direct QUIC stream tag")
-		}
+		tag := hdr[0]
 		streamID := binary.BigEndian.Uint32(hdr[1:5])
+
 		// Enforce strict opener parity (caller opens even >=2, host opens odd >=3)
 		// so a remote peer can NEVER collide with locally opened substream IDs or
 		// induce AES-GCM key/nonce reuse (G3-A1).
-		wantOdd := m.isClient
-		if streamID < 2 || (streamID%2 == 1) != wantOdd {
-			st.CancelRead(0)
-			_ = st.Close()
+		if streamID < 2 || (streamID%2 == 1) != m.isClient {
+			abortQUICStream(st)
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid direct QUIC substream id parity")
 		}
+
+		isScreen := tag == laneTagScreenVideo || tag == laneTagScreenInput
+		if tag != laneTagStream && !isScreen {
+			abortQUICStream(st)
+			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected direct QUIC stream tag")
+		}
+
+		var gen uint32
+		if isScreen {
+			var genBuf [4]byte
+			if _, err := io.ReadFull(st, genBuf[:]); err != nil {
+				abortQUICStream(st)
+				continue
+			}
+			gen = binary.BigEndian.Uint32(genBuf[:])
+		}
+		_ = st.SetReadDeadline(time.Time{})
+
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
-			st.CancelRead(0)
-			_ = st.Close()
+			abortQUICStream(st)
 			return nil, io.EOF
 		}
 		if _, dup := m.seenRemoteIDs[streamID]; dup {
 			m.mu.Unlock()
-			st.CancelRead(0)
-			_ = st.Close()
+			abortQUICStream(st)
 			return nil, envelope.New(envelope.CodeTicketInvalid, "duplicate direct QUIC substream id")
+		}
+		if isScreen {
+			slot, ok := m.pendingScreen[gen]
+			if !ok || (tag == laneTagScreenVideo && slot.video != nil) || (tag == laneTagScreenInput && slot.input != nil) {
+				m.mu.Unlock()
+				abortQUICStream(st)
+				continue
+			}
 		}
 		m.seenRemoteIDs[streamID] = struct{}{}
 		m.mu.Unlock()
 
-		ec, err := m.dataEnc.DeriveSubstream(newQUICStreamConn(st, m.qConn), streamID)
-		if err != nil {
-			st.CancelRead(0)
-			_ = st.Close()
-			return nil, err
+		raw := newQUICStreamConn(st, m.qConn)
+		if !isScreen {
+			ec, err := m.dataEnc.DeriveSubstream(raw, streamID)
+			if err != nil {
+				abortQUICStream(st)
+				return nil, err
+			}
+			return registerQUICStream(m, ec)
 		}
-		return m.registerStream(ec)
+
+		domain := "screen-video"
+		if tag == laneTagScreenInput {
+			domain = "screen-input"
+		}
+		ec, err := m.dataEnc.DeriveNamedSubstream(raw, streamID, domain)
+		if err != nil {
+			abortQUICStream(st)
+			continue
+		}
+		ec.SetHooks(func(_ uint64) { notifyQUICSubstreamTX(m) }, nil)
+
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			_ = ec.Close()
+			return nil, io.EOF
+		}
+		slot, ok := m.pendingScreen[gen]
+		if !ok {
+			m.mu.Unlock()
+			_ = ec.Close()
+			continue
+		}
+		m.live[ec] = struct{}{}
+		if tag == laneTagScreenVideo {
+			slot.video = ec
+		} else {
+			slot.input = ec
+		}
+		if slot.video != nil && slot.input != nil {
+			close(slot.ready)
+		}
+		m.mu.Unlock()
 	}
 }
 
@@ -346,7 +529,7 @@ type quicSubstream struct {
 func (s *quicSubstream) Close() error {
 	err := s.EncryptedConn.Close()
 	s.closeOnce.Do(func() {
-		s.mux.unregisterStream(s.EncryptedConn)
+		unregisterQUICStream(s.mux, s.EncryptedConn)
 	})
 	return err
 }

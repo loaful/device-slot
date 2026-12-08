@@ -160,12 +160,19 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 	model := sanitize.Strip(chosen.DisplayName())
 	untilLocal = p.now().Add(effectiveTTL).Local().Format("15:04")
 	fmt.Fprintf(p.errOut, "\n")
-	if prompt.RequestedRights == lend.RightsDebug {
+	switch prompt.RequestedRights {
+	case lend.RightsDebug:
 		fmt.Fprintf(p.errOut, "Grant full ADB debugging on %s\n", model)
-		fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, run, and read app data on this phone until %s. Apps installed or changes made remain after the lend ends.\n", untilLocal)
+		fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, run, and read app data on this phone until %s (includes ADB shell, pushing/running binaries, and screen view/input). Apps installed or changes made remain after the lend ends.\n", untilLocal)
 		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant full ADB debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
-	} else {
-		fmt.Fprintf(p.errOut, "Grant read-only device info on %s until %s.\n", model, untilLocal)
+	case lend.RightsInteract:
+		fmt.Fprintf(p.errOut, "Grant screen view and input on %s until %s (touch/key/text/scroll; no clipboard or ADB shell).\n", model, untilLocal)
+		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant screen view and input on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
+	case lend.RightsView:
+		fmt.Fprintf(p.errOut, "Grant view-only screen access on %s until %s (no input, no clipboard, no ADB shell).\n", model, untilLocal)
+		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant view-only screen on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
+	default:
+		fmt.Fprintf(p.errOut, "Grant read-only device info on %s until %s (no screen or ADB shell).\n", model, untilLocal)
 		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant read-only device info on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
 	}
 

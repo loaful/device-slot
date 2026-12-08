@@ -26,6 +26,17 @@ func makeValidLendTicket(t *testing.T, rights string, profile adbproto.Profile) 
 	}
 	now := time.Now().UTC()
 	digest := sha256.Sum256([]byte("lend-grant-digest-test"))
+	caps := Capabilities{Profile: profile, DenyDevTools: true, NonRenewable: true}
+	switch rights {
+	case LendRightsDebug:
+		caps.AllowScreen = true
+		caps.AllowScreenInput = true
+	case LendRightsInteract:
+		caps.AllowScreen = true
+		caps.AllowScreenInput = true
+	case LendRightsView:
+		caps.AllowScreen = true
+	}
 	tk := &Ticket{
 		LeaseID:       "lease-lend-1",
 		HostID:        "lend-host-1",
@@ -36,7 +47,7 @@ func makeValidLendTicket(t *testing.T, rights string, profile adbproto.Profile) 
 		CallerLabel:   UnverifiedRemoteCallerLabel,
 		Executor:      "lend-remote",
 		TrustMode:     "shared_uid",
-		Capabilities:  Capabilities{Profile: profile, DenyDevTools: true, NonRenewable: true},
+		Capabilities:  caps,
 		HostPubKey:    hostPub,
 		HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey:  callerEph.PublicKey().Bytes(),
@@ -89,8 +100,8 @@ func TestV1TicketCanonicalBytesUnchanged(t *testing.T) {
 		t.Fatalf("VerifyTicket v1 pool ticket: %v", err)
 	}
 	payload := canonicalTicketPayload(tk)
-	if bytes.Contains(payload, []byte("lend-rights-v1\x00")) {
-		t.Fatalf("v1 pool ticket canonical payload unexpectedly includes lend-rights-v1 suffix")
+	if bytes.Contains(payload, []byte("lend-rights-v2\x00")) {
+		t.Fatalf("v1 pool ticket canonical payload unexpectedly includes lend-rights-v2 suffix")
 	}
 }
 
@@ -103,6 +114,8 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 		profile adbproto.Profile
 	}{
 		{name: "debug", rights: LendRightsDebug, profile: adbproto.ProfileFull},
+		{name: "interact", rights: LendRightsInteract, profile: adbproto.ProfileScreen},
+		{name: "view", rights: LendRightsView, profile: adbproto.ProfileScreen},
 		{name: "info", rights: LendRightsInfo, profile: adbproto.ProfileInfo},
 	} {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
@@ -113,13 +126,18 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 			if err := VerifyTicket(tk, tk.HostPubKey, now.Add(time.Minute)); err != nil {
 				t.Fatalf("VerifyTicket(%s): %v", tc.name, err)
 			}
-			if !bytes.Contains(canonicalTicketPayload(tk), []byte("lend-rights-v1\x00")) {
-				t.Fatalf("lend ticket payload missing lend-rights-v1 domain separator")
+			if !bytes.Contains(canonicalTicketPayload(tk), []byte("lend-rights-v2\x00")) {
+				t.Fatalf("lend ticket payload missing lend-rights-v2 domain separator")
 			}
-			if tc.rights == LendRightsInfo {
-				pol := tk.Capabilities.ToPolicy()
+			pol := tk.Capabilities.ToPolicy()
+			if tc.rights == LendRightsInfo || tc.rights == LendRightsView || tc.rights == LendRightsInteract {
 				if err := pol.AuthorizeDeviceService(t.Context(), "shell:id"); err == nil {
-					t.Fatalf("ProfileInfo policy unexpectedly allowed shell:id")
+					t.Fatalf("%s policy unexpectedly allowed shell:id", tc.rights)
+				}
+			}
+			if tc.rights == LendRightsView || tc.rights == LendRightsInteract {
+				if err := pol.AuthorizeDeviceService(t.Context(), "shell:getprop ro.product.model"); err == nil {
+					t.Fatalf("%s policy unexpectedly allowed fixed getprop", tc.rights)
 				}
 			}
 		})
@@ -132,7 +150,9 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 		{name: "empty_rights_with_remote_label", mutate: func(tk *Ticket) { tk.RightsVersion = 0; tk.Rights = "" }},
 		{name: "empty_rights_with_version", mutate: func(tk *Ticket) { tk.Rights = "" }},
 		{name: "unknown_rights", mutate: func(tk *Ticket) { tk.Rights = "admin" }},
-		{name: "wrong_rights_version", mutate: func(tk *Ticket) { tk.RightsVersion = 2 }},
+		{name: "full_rights_rejected", mutate: func(tk *Ticket) { tk.Rights = "full" }},
+		{name: "v1_rights_version_rejected", mutate: func(tk *Ticket) { tk.RightsVersion = 1 }},
+		{name: "future_rights_version_rejected", mutate: func(tk *Ticket) { tk.RightsVersion = 3 }},
 		{name: "not_diskless", mutate: func(tk *Ticket) { tk.Diskless = false; tk.Principal = "alice" }},
 		{name: "named_principal", mutate: func(tk *Ticket) { tk.Principal = "alice" }},
 		{name: "wrong_caller_label", mutate: func(tk *Ticket) { tk.CallerLabel = UnverifiedDisklessLabel }},
@@ -145,7 +165,38 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 		{name: "enrolled_packages", mutate: func(tk *Ticket) { tk.Capabilities.EnrolledPackages = []string{"com.example.app"} }},
 		{name: "debug_with_h5_profile", mutate: func(tk *Ticket) { tk.Capabilities.Profile = adbproto.ProfileH5 }},
 		{name: "debug_with_info_profile", mutate: func(tk *Ticket) { tk.Capabilities.Profile = adbproto.ProfileInfo }},
-		{name: "info_with_full_profile", mutate: func(tk *Ticket) { tk.Rights = LendRightsInfo; tk.Capabilities.Profile = adbproto.ProfileFull }},
+		{name: "debug_without_screen", mutate: func(tk *Ticket) { tk.Capabilities.AllowScreen = false; tk.Capabilities.AllowScreenInput = false }},
+		{name: "info_with_full_profile", mutate: func(tk *Ticket) {
+			tk.Rights = LendRightsInfo
+			tk.Capabilities.Profile = adbproto.ProfileFull
+			tk.Capabilities.AllowScreen = false
+			tk.Capabilities.AllowScreenInput = false
+		}},
+		{name: "info_with_screen", mutate: func(tk *Ticket) {
+			tk.Rights = LendRightsInfo
+			tk.Capabilities.Profile = adbproto.ProfileInfo
+			tk.Capabilities.AllowScreen = true
+			tk.Capabilities.AllowScreenInput = false
+		}},
+		{name: "view_with_input", mutate: func(tk *Ticket) {
+			tk.Rights = LendRightsView
+			tk.Capabilities.Profile = adbproto.ProfileScreen
+			tk.Capabilities.AllowScreen = true
+			tk.Capabilities.AllowScreenInput = true
+		}},
+		{name: "view_with_info_profile", mutate: func(tk *Ticket) {
+			tk.Rights = LendRightsView
+			tk.Capabilities.Profile = adbproto.ProfileInfo
+			tk.Capabilities.AllowScreen = true
+			tk.Capabilities.AllowScreenInput = false
+		}},
+		{name: "interact_with_full_profile", mutate: func(tk *Ticket) { tk.Rights = LendRightsInteract; tk.Capabilities.Profile = adbproto.ProfileFull }},
+		{name: "interact_without_input", mutate: func(tk *Ticket) {
+			tk.Rights = LendRightsInteract
+			tk.Capabilities.Profile = adbproto.ProfileScreen
+			tk.Capabilities.AllowScreenInput = false
+		}},
+		{name: "screen_input_without_video", mutate: func(tk *Ticket) { tk.Capabilities.AllowScreen = false; tk.Capabilities.AllowScreenInput = true }},
 	}
 
 	for _, tc := range rejectCases {
