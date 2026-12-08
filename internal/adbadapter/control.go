@@ -317,3 +317,224 @@ func RequestControlReopen(ctx context.Context, stateDir, leaseID string, fence u
 	}
 	return "", envelope.New(envelope.CodeResourceLocked, "unexpected control reopen reply from lease %s: %q", leaseID, reply)
 }
+
+func isValidRIDHex(rid string) bool {
+	if len(rid) != 32 {
+		return false
+	}
+	for i := 0; i < len(rid); i++ {
+		c := rid[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidLoopbackLaunchURL(u string) bool {
+	rest, ok := strings.CutPrefix(u, "http://127.0.0.1:")
+	if !ok {
+		return false
+	}
+	portStr, tok, ok := strings.Cut(rest, "/#boot=")
+	if !ok || portStr == "" || len(tok) < 32 || len(tok) > 128 {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 || strconv.Itoa(port) != portStr {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// RIDReopenServer exposes an owner-private 0600 AF_UNIX socket at
+// store.RIDReopenSocket(stateDir, rid) (<stateDir>/ctl/r-<22-char-base64url>)
+// so a duplicate click on an already-open click-to-lend invitation reopens the
+// existing worker's single loopback page across connecting, pending, granting,
+// and active phases without popping a duplicate-worker error dialog.
+type RIDReopenServer struct {
+	sockPath  string
+	rid       string
+	onReopen  func() (string, error)
+	ln        net.Listener
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+// StartRIDReopenServer binds store.RIDReopenSocket(stateDir, rid) (0600 inside
+// 0700 ctl dir) and serves single-use #boot= reopen requests verified against
+// the full 32-hex rid on the wire.
+func StartRIDReopenServer(stateDir, rid string, onReopen func() (string, error)) (*RIDReopenServer, error) {
+	if stateDir == "" || onReopen == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "rid reopen server requires stateDir and onReopen callback")
+	}
+	if !isValidRIDHex(rid) {
+		return nil, envelope.New(envelope.CodeInvalidInput, "invalid rid %q for reopen socket", rid)
+	}
+	ctlDir := store.ControlSocketDir(stateDir)
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "create control socket dir %s: %v", ctlDir, err)
+	}
+	if err := os.Chmod(ctlDir, 0o700); err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "chmod control socket dir %s: %v", ctlDir, err)
+	}
+	sockPath := store.RIDReopenSocket(stateDir, rid)
+	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
+		return nil, envelope.New(
+			envelope.CodeInvalidInput,
+			"rid reopen unix socket path %q is %d bytes (macOS limit %d); set a shorter DEVICE_SLOT_STATE_DIR",
+			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
+		)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "listen rid reopen socket %s: %v", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, envelope.New(envelope.CodeInternal, "chmod rid reopen socket %s: %v", sockPath, err)
+	}
+	srv := &RIDReopenServer{
+		sockPath: sockPath,
+		rid:      rid,
+		onReopen: onReopen,
+		ln:       ln,
+	}
+	srv.wg.Add(1)
+	go srv.acceptLoop()
+	return srv, nil
+}
+
+// SocketPath returns the bound AF_UNIX socket path.
+func (s *RIDReopenServer) SocketPath() string { return s.sockPath }
+
+// Close stops accepting reopen requests, unlinks the socket, and waits for
+// in-flight handlers to finish.
+func (s *RIDReopenServer) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		err = s.ln.Close()
+		_ = os.Remove(s.sockPath)
+		s.wg.Wait()
+	})
+	return err
+}
+
+func (s *RIDReopenServer) acceptLoop() {
+	defer s.wg.Done()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func(nc net.Conn) {
+			defer s.wg.Done()
+			defer nc.Close()
+			s.handleConn(nc)
+		}(conn)
+	}
+}
+
+func (s *RIDReopenServer) handleConn(conn net.Conn) {
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(io.LimitReader(conn, maxControlLineBytes)).ReadString('\n')
+	if err != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) != 2 || fields[0] != "reopen" {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "ERR invalid_input malformed rid reopen request\n")
+		return
+	}
+	if fields[1] != s.rid {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "ERR fence_mismatch rid mismatch\n")
+		return
+	}
+	launchURL, rerr := s.onReopen()
+	if rerr != nil {
+		ae := envelope.As(rerr)
+		msg := strings.ReplaceAll(strings.ReplaceAll(ae.Message, "\n", " "), "\r", " ")
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "ERR %s %s\n", ae.Code, msg)
+		return
+	}
+	if !isValidLoopbackLaunchURL(launchURL) {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "ERR internal invalid reopen URL\n")
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprintf(conn, "OK %s\n", launchURL)
+}
+
+// RequestRIDReopen asks an existing live click-to-lend worker over its 0600
+// AF_UNIX per-rid reopen socket to mint a fresh single-use #boot= launch URL.
+func RequestRIDReopen(ctx context.Context, stateDir, rid string) (string, error) {
+	if stateDir == "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "rid reopen requires stateDir")
+	}
+	if !isValidRIDHex(rid) {
+		return "", envelope.New(envelope.CodeInvalidInput, "invalid rid %q", rid)
+	}
+	sockPath := store.RIDReopenSocket(stateDir, rid)
+	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(callCtx, "unix", sockPath)
+	if err != nil {
+		return "", envelope.New(
+			envelope.CodeResourceLocked,
+			"live lend rid %s reopen socket unreachable: %v",
+			rid, err,
+		).WithDetails(map[string]any{"rid": rid})
+	}
+	defer conn.Close()
+	if dl, ok := callCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if _, err := fmt.Fprintf(conn, "reopen %s\n", rid); err != nil {
+		return "", envelope.New(
+			envelope.CodeResourceLocked,
+			"write rid reopen request for %s: %v",
+			rid, err,
+		)
+	}
+	reply, err := bufio.NewReader(io.LimitReader(conn, maxControlLineBytes)).ReadString('\n')
+	if err != nil {
+		return "", envelope.New(
+			envelope.CodeResourceLocked,
+			"wait for rid %s reopen reply: %v",
+			rid, err,
+		)
+	}
+	reply = strings.TrimSpace(reply)
+	if rest, ok := strings.CutPrefix(reply, "OK "); ok {
+		launchURL := strings.TrimSpace(rest)
+		if !isValidLoopbackLaunchURL(launchURL) {
+			return "", envelope.New(envelope.CodeInternal, "live lend rid %s returned invalid reopen URL", rid)
+		}
+		return launchURL, nil
+	}
+	if rest, ok := strings.CutPrefix(reply, "ERR "); ok {
+		codeStr, detail, _ := strings.Cut(rest, " ")
+		code := envelope.Code(codeStr)
+		if code == "" {
+			code = envelope.CodeInternal
+		}
+		return "", envelope.New(code, "%s", strings.TrimSpace(detail))
+	}
+	return "", envelope.New(envelope.CodeResourceLocked, "unexpected rid reopen reply for %s: %q", rid, reply)
+}

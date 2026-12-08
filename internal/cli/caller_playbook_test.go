@@ -25,7 +25,6 @@ import (
 	"github.com/loaful/device-slot/internal/cli"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
-	"github.com/loaful/device-slot/internal/lendui"
 	"github.com/loaful/device-slot/internal/provider"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/skill"
@@ -62,6 +61,11 @@ func playbookExample(t *testing.T, marker, wantVerb string, vars, env map[string
 	if m := regexp.MustCompile(`<[a-z-]+>`).FindString(block); m != "" {
 		t.Fatalf("playbook placeholder %s has no fixture value", m)
 	}
+	return runShellExample(t, block, wantVerb, env)
+}
+
+func runShellExample(t *testing.T, block, wantVerb string, env map[string]string) []string {
+	t.Helper()
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("no sh")
@@ -91,16 +95,16 @@ func playbookExample(t *testing.T, marker, wantVerb string, vars, env map[string
 	words = words[:len(words)-1]
 	// --json before the verb keeps the link/approval event one JSON line.
 	if len(words) < 2 || words[0] != "--json" || words[1] != wantVerb {
-		t.Fatalf("playbook example %s does not run device-slot --json %s: %q", marker, wantVerb, words)
+		t.Fatalf("playbook example does not run device-slot --json %s: %q", wantVerb, words)
 	}
 	return words
 }
 
 // TestSkillRoutesRolesFirst keeps the role router at the top of SKILL.md with
-// the Remote Caller playbook right after it, verifies the primary human path
-// routes to click-to-lend (`borrow` + `lend setup`) with 1:1 link, fingerprint
-// comparison, and bounded logcat rules, and ensures the v1 Pool mode sections
-// remain accurate.
+// the 5-step Remote Caller fast path right after it, verifies host dry-run
+// probes and happy-path preflights are forbidden/deferred, checks clean
+// web_url-only first-message guidance, bounded logcat and borrow release rules,
+// and ensures the v1 Pool mode and Host quickstart sections remain accurate.
 func TestSkillRoutesRolesFirst(t *testing.T) {
 	var heads []string
 	for _, line := range strings.Split(skill.Doc, "\n") {
@@ -117,35 +121,157 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"**Local agent**",
 		"**Device-host helper**",
 		"never clicks Grant, approves, denies, or confirms on the owner's behalf",
-		"never run `lease`, `lend setup`, `lend accept`, `provider setup`, `provider serve`, or `provider url-handler install`",
+		"`lease`",
+		"`lend setup` (including `--dry-run`)",
+		"`lend accept`",
+		"`provider setup` (including `--dry-run`)",
+		"`provider serve`",
+		"`provider status`",
+		"`provider url-handler install`",
+		"never scan local host config files to guess a broker URL",
 	} {
 		if !strings.Contains(router, want) {
 			t.Errorf("role router lacks %q", want)
 		}
 	}
+
 	playbook := skill.Doc[strings.Index(skill.Doc, "## Remote Caller playbook"):strings.Index(skill.Doc, "## Local iOS")]
-	for _, want := range []string{
-		"`\"event\":\"lend_link\"`",
-		"**Send the link 1:1**",
-		"`caller_fingerprint`",
-		"`adb logcat -d -t 200`",
-		"`borrow --hold`",
-		"`data.adb_server_socket`",
-		"`data.device_slot_lease`",
-		"`device-slot borrow release --lease \"$DEVICE_SLOT_LEASE\"`",
-		"`borrow_ended`",
-		"emits `borrow_ended` on stderr only on abnormal termination",
-		"Owner Cancel",
-	} {
-		if !strings.Contains(playbook, want) {
-			t.Errorf("Remote Caller playbook lacks %q", want)
+	rulesIdx := strings.Index(playbook, "### Rules")
+	troubleIdx := strings.Index(playbook, "### Troubleshooting and errors")
+	poolIdx := strings.Index(playbook, "### Pool mode Caller playbook")
+	if rulesIdx < 0 || troubleIdx < 0 || poolIdx < 0 || !(rulesIdx < troubleIdx && troubleIdx < poolIdx) {
+		t.Fatalf("Remote Caller playbook must order fast path -> ### Rules -> ### Troubleshooting and errors -> ### Pool mode Caller playbook (rules=%d trouble=%d pool=%d)",
+			rulesIdx, troubleIdx, poolIdx)
+	}
+
+	fastPath := playbook[:rulesIdx]
+	var stepNums []string
+	for _, line := range strings.Split(fastPath, "\n") {
+		if m := regexp.MustCompile(`^([1-9][0-9]*)\. `).FindStringSubmatch(line); m != nil {
+			stepNums = append(stepNums, m[1])
 		}
 	}
-	webV2, rawV2 := strings.Index(playbook, "`web_url` as a Markdown link"), strings.Index(playbook, "Fallbacks, in the same 1:1 message: `direct_url`")
-	if webV2 < 0 || rawV2 < 0 || webV2 > rawV2 {
-		t.Errorf("borrow playbook must hand the owner web_url first and keep direct_url as fallback")
+	if strings.Join(stepNums, ",") != "1,2,3,4,5" {
+		t.Fatalf("Remote Caller fast path must have exactly 5 numbered steps (1..5), got %q", stepNums)
 	}
-	webV1, rawV1 := strings.Index(playbook, "`approve_web_url` as a Markdown link"), strings.Index(playbook, "Fallbacks, in the same message: the `approve_url`")
+	for _, want := range []string{
+		"$DEVICE_SLOT_BROKER",
+		"ask the user once immediately",
+		"bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation",
+		"Skip `device-slot version`, `adb version`, and network checks on the happy path",
+		"so the `lend_link` event stays one JSON line on stderr",
+		`device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --hold`,
+		`"` + `event":"lend_link` + `"`,
+		"**Send the link 1:1**",
+		"Include ONLY three items in the first message",
+		"`web_url` Markdown link",
+		"`caller_fingerprint`",
+		"`offer_expires_at`",
+		"only if the owner says the web link did not open",
+		"`direct_url`",
+		"`device-slot lend accept`",
+		"the owner does not need to reply after clicking Grant",
+		"`data.adb_server_socket`",
+		"`data.android_serial`",
+		"`data.device_slot_lease`",
+		"`data.expires_at`",
+		"bind `DEVICE_SLOT_LEASE` to this holder's `data.device_slot_lease` in the release shell",
+		`device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`,
+		"Owner Cancel",
+		"`device_code_expired`",
+		"wait for the user to ask to reopen",
+	} {
+		if !strings.Contains(fastPath, want) {
+			t.Errorf("Remote Caller 5-step fast path lacks %q", want)
+		}
+	}
+	for _, forbid := range []string{
+		"**Preflight.**",
+		"Fallbacks, in the same 1:1 message",
+	} {
+		if strings.Contains(fastPath, forbid) {
+			t.Errorf("Remote Caller fast path must not contain %q", forbid)
+		}
+	}
+	webV2 := strings.Index(fastPath, "`web_url` Markdown link")
+	rawV2 := strings.Index(fastPath, "only if the owner says the web link did not open")
+	directV2 := strings.Index(fastPath, "`direct_url`")
+	if webV2 < 0 || directV2 < 0 || rawV2 < 0 || !(webV2 < directV2 && directV2 < rawV2) {
+		t.Errorf("borrow fast path must keep web_url first and gate direct_url strictly as a fallback when web_url fails to open")
+	}
+
+	// Verify the Step 2 --hold snippet executes cleanly through sh, honors a
+	// current-turn broker URL bound in the same shell over a conflicting
+	// inherited DEVICE_SLOT_BROKER, and passes borrow --hold --dry-run.
+	holdIdx := strings.Index(fastPath, "```sh\n")
+	if holdIdx < 0 {
+		t.Fatal("Remote Caller fast path lacks the --hold ```sh snippet")
+	}
+	holdRest := fastPath[holdIdx+len("```sh\n"):]
+	holdEnd := strings.Index(holdRest, "```")
+	if holdEnd < 0 {
+		t.Fatal("Remote Caller --hold ```sh snippet is not closed")
+	}
+	if strings.Contains(fastPath[:holdIdx], "<!-- playbook-example -->") {
+		t.Fatal("expected --hold snippet before <!-- playbook-example --> in Step 2")
+	}
+	const wantBroker = "https://turn-selected.example.com/slot"
+	boundHoldScript := "DEVICE_SLOT_BROKER=" + sanitize.ShellWord(wantBroker) + "\n" + holdRest[:holdEnd]
+	holdArgs := runShellExample(t, boundHoldScript, "borrow", map[string]string{
+		"DEVICE_SLOT_BROKER": "https://stale-inherited.example.invalid/slot",
+	})
+	dryArgs := append(append([]string(nil), holdArgs...), "--dry-run")
+	code, dryOut, dryErr := runNativeCLI(t, shortCLIDir(t, "ds-hold-ex-"), shortCLIDir(t, "ds-hold-home-"), map[string]string{
+		"DEVICE_SLOT_BROKER": "https://stale-inherited.example.invalid/slot",
+	}, dryArgs[1:]...)
+	if code != 0 || !strings.Contains(dryOut, `"hold":true`) || !strings.Contains(dryOut, `"dry_run":true`) ||
+		!strings.Contains(dryOut, `"broker":"`+wantBroker+`"`) {
+		t.Fatalf("Step 2 --hold snippet failed dry-run or picked wrong broker: code=%d out=%q err=%q", code, dryOut, dryErr)
+	}
+
+	// Verify Step 4's embedded borrow release command bound to the current
+	// holder's lease id overrides any stale inherited DEVICE_SLOT_LEASE.
+	const wantLease = "sl-current-holder"
+	const releaseCmd = `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`
+	if !strings.Contains(fastPath, "`"+releaseCmd+"`") {
+		t.Fatalf("Step 4 lacks exact release command %q", releaseCmd)
+	}
+	boundReleaseScript := "DEVICE_SLOT_LEASE=" + sanitize.ShellWord(wantLease) + "\n" +
+		strings.Replace(releaseCmd, "device-slot ", "device-slot --json ", 1) + "\n"
+	relArgs := runShellExample(t, boundReleaseScript, "borrow", map[string]string{
+		"DEVICE_SLOT_LEASE": "sl-older-session",
+	})
+	relDryArgs := append(append([]string(nil), relArgs...), "--dry-run")
+	relCode, relOut, relErr := runNativeCLI(t, shortCLIDir(t, "ds-rel-ex-"), shortCLIDir(t, "ds-rel-home-"), map[string]string{
+		"DEVICE_SLOT_LEASE": "sl-older-session",
+	}, relDryArgs[1:]...)
+	if relCode != 4 || !strings.Contains(relOut, wantLease) || strings.Contains(relOut, "sl-older-session") {
+		t.Fatalf("Step 4 bound borrow release dry-run resolved wrong lease: code=%d out=%q err=%q", relCode, relOut, relErr)
+	}
+
+	rulesAndTrouble := playbook[rulesIdx:poolIdx]
+	for _, want := range []string{
+		"`adb logcat -d -t 200`",
+		"`timeout 15s adb logcat --pid=\"$PID\"`",
+		"`ADB_SERVER_SOCKET`",
+		"`adb kill-server`",
+		"`adb connect`",
+		"`adb root`",
+		"`adb -H`/`-P`",
+		"Only when `borrow` or an in-lease `adb` command fails",
+		"`device-slot version`",
+		"`adb version`",
+		"`INSTALL_FAILED_USER_RESTRICTED`",
+		"`borrow_ended`",
+		"emits `borrow_ended` on stderr only on abnormal termination",
+	} {
+		if !strings.Contains(rulesAndTrouble, want) {
+			t.Errorf("Rules/Troubleshooting section lacks %q", want)
+		}
+	}
+
+	poolSec := playbook[poolIdx:]
+	webV1, rawV1 := strings.Index(poolSec, "`approve_web_url` as a Markdown link"), strings.Index(poolSec, "Fallbacks, in the same message: the `approve_url`")
 	if webV1 < 0 || rawV1 < 0 || webV1 > rawV1 {
 		t.Errorf("v1 Pool mode playbook must keep approve_web_url first and approve_url as fallback")
 	}
@@ -407,10 +533,7 @@ func TestBorrowPlaybookRunsEndToEnd(t *testing.T) {
 	}
 	browser := &http.Client{Timeout: 5 * time.Second}
 	origin, tok := guiExchangeBoot(t, browser, launchURL)
-	snap := guiGetState(t, browser, origin, tok, 0)
-	if snap.Phase != lendui.PhasePending {
-		t.Fatalf("initial lend page phase = %q, want %q", snap.Phase, lendui.PhasePending)
-	}
+	snap := guiWaitPending(t, browser, origin, tok)
 	if snap.CallerFingerprint != linkEvt.CallerFingerprint {
 		t.Fatalf("page fingerprint %q != chat fingerprint %q", snap.CallerFingerprint, linkEvt.CallerFingerprint)
 	}

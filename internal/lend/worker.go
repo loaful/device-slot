@@ -200,6 +200,7 @@ type WorkerConfig struct {
 	PoolLockTimeout       time.Duration
 	DispatchLockTimeout   time.Duration
 
+	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
 }
 
@@ -346,6 +347,16 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 	inv.BrokerURL = matchedBroker
 
+	// Anchor the pre-Grant wall+monotonic DualDeadline ONCE right after Step 1
+	// (before any lock wait or potentially slow OnRIDLocked browser launch) so
+	// backward wall steps during startup can never reset the monotonic budget.
+	offerWallDeadline := time.Unix(inv.ExpiresAtUnix, 0).UTC().Add(ProviderClockSkew)
+	offerTTL := offerWallDeadline.Sub(startNow.UTC().Round(0))
+	if offerTTL <= 0 {
+		return WorkerResult{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+	}
+	offerDL := tunnel.NewDualDeadline("offer-"+inv.RID, offerWallDeadline, offerTTL, cfg.now, cfg.NowMono)
+
 	// Step 2: Deduplicate concurrent workers for the same rid with safe
 	// dispatch.lock-guarded inode cleanup (S2-6).
 	releaseRIDLock, err := acquireRIDDedupLock(ctx, cfg.StateDir, inv.RID, cfg.dispatchLockTimeout())
@@ -354,15 +365,8 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 	defer releaseRIDLock()
 
-	// Step 3: Bound pre-Grant bootstrap + consent wait on BOTH wall and
-	// monotonic clocks.
-	offerWallDeadline := time.Unix(inv.ExpiresAtUnix, 0).UTC().Add(ProviderClockSkew)
-	offerTTL := offerWallDeadline.Sub(startNow.UTC().Round(0))
-	if offerTTL <= 0 {
-		return WorkerResult{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
-	}
-	offerDL := tunnel.NewDualDeadline("offer-"+inv.RID, offerWallDeadline, offerTTL, cfg.now, cfg.NowMono)
-
+	// Step 3: Bound pre-Grant hook, bootstrap, and consent wait on BOTH wall
+	// and monotonic clocks.
 	preGrantCtx, cancelPreGrant := context.WithCancel(ctx)
 	var preGrantExpired atomic.Bool
 	offerWatchDone := make(chan struct{})
@@ -376,6 +380,30 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	stopOfferWatch := func() {
 		cancelPreGrant()
 		<-offerWatchDone
+	}
+
+	// Step 3.5: Optional post-lock hook invoked strictly after clock, trusted-
+	// broker, and rid-lock checks pass and before dialing the broker. Cleanup
+	// runs before releasing the rid lock (LIFO defer).
+	if cfg.OnRIDLocked != nil {
+		cleanupRID, hookErr := cfg.OnRIDLocked(preGrantCtx, inv.RID)
+		if hookErr != nil {
+			stopOfferWatch()
+			if preGrantExpired.Load() || offerDL.IsExpired() {
+				return WorkerResult{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+			}
+			return WorkerResult{}, hookErr
+		}
+		if cleanupRID != nil {
+			defer cleanupRID()
+		}
+	}
+
+	// Synchronously reject an expired offer before dialing the broker so a
+	// deadline crossed during OnRIDLocked never makes any network request.
+	if preGrantExpired.Load() || offerDL.IsExpired() {
+		stopOfferWatch()
+		return WorkerResult{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 	}
 
 	ws, err := DialLendHost(preGrantCtx, inv, cfg.ConfiguredBrokers, cfg.now(), cfg.HTTPClient)
@@ -975,6 +1003,24 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	return res, nil
 }
 
+// IsRIDLocked reports whether err indicates that another local worker already
+// holds the per-invitation deduplication lock for this rid.
+func IsRIDLocked(err error) bool {
+	if err == nil {
+		return false
+	}
+	ae := envelope.As(err)
+	if ae.Code != envelope.CodeResourceLocked {
+		return false
+	}
+	m, ok := ae.Details.(map[string]any)
+	if !ok {
+		return false
+	}
+	v, ok := m["rid_locked"].(bool)
+	return ok && v
+}
+
 func acquireRIDDedupLock(ctx context.Context, stateDir, rid string, dispatchTimeout time.Duration) (func(), error) {
 	dir := LendDir(stateDir)
 	dispatch, err := lock.AcquireNamed(ctx, dir, DispatchLockFilename, dispatchTimeout)
@@ -985,6 +1031,10 @@ func acquireRIDDedupLock(ctx context.Context, stateDir, rid string, dispatchTime
 	ridHandle, err := lock.TryAcquireNamed(dir, ridFile, fmt.Sprintf("lend invitation %s is already being handled by another worker", rid))
 	_ = dispatch.Release()
 	if err != nil {
+		ae := envelope.As(err)
+		if ae.Code == envelope.CodeResourceLocked {
+			return nil, ae.WithDetails(map[string]any{"rid": rid, "rid_locked": true})
+		}
 		return nil, err
 	}
 	var releaseOnce sync.Once

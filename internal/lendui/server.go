@@ -38,10 +38,11 @@ import (
 var embeddedAssets embed.FS
 
 const (
-	PhasePending  = "pending"
-	PhaseGranting = "granting"
-	PhaseActive   = "active"
-	PhaseEnded    = "ended"
+	PhaseConnecting = "connecting"
+	PhasePending    = "pending"
+	PhaseGranting   = "granting"
+	PhaseActive     = "active"
+	PhaseEnded      = "ended"
 
 	KeepAwakeOff         = "off"
 	KeepAwakeStarting    = "starting"
@@ -62,11 +63,20 @@ const (
 
 // Config configures one ephemeral loopback lend UI server.
 type Config struct {
+	// InitialPhase optionally starts the server in PhaseConnecting (read-only,
+	// zero device list, zero caller strings, 409 Conflict on grant/deny/refresh)
+	// until SetPending is called after TLS 1.3 key pinning and Request verification.
+	// Empty defaults to PhasePending.
+	InitialPhase     string
 	Prompt           lend.ConsentPrompt
 	KeepAwakeDefault bool
 	RefreshDevices   func(ctx context.Context) ([]lend.DeviceOption, error)
-	OnStop           func(ctx context.Context) error
-	Now              func() time.Time
+	// OnCancel is optionally invoked when the owner cancels during
+	// PhaseConnecting so the worker aborts broker dial/bootstrap cleanly
+	// without consuming rid.
+	OnCancel func()
+	OnStop   func(ctx context.Context) error
+	Now      func() time.Time
 }
 
 // Decision is the device owner's explicit decision submitted via the lend page.
@@ -180,6 +190,7 @@ type Server struct {
 	terminalCause    string
 	terminalDetail   string
 	endedAt          string
+	onCancel         func()
 	onStop           func(ctx context.Context) error
 
 	pendingBoots    []bootEntry
@@ -194,6 +205,14 @@ type Server struct {
 
 // Start binds literal tcp4 127.0.0.1:0 and starts serving the lend page.
 func Start(cfg Config) (*Server, error) {
+	initPhase := cfg.InitialPhase
+	if initPhase == "" {
+		initPhase = PhasePending
+	}
+	if initPhase != PhasePending && initPhase != PhaseConnecting {
+		return nil, envelope.New(envelope.CodeInvalidInput, "invalid lendui initial phase %q", initPhase)
+	}
+
 	indexHTML, err := embeddedAssets.ReadFile("assets/index.html")
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "load lendui index.html: %v", err)
@@ -222,6 +241,17 @@ func Start(cfg Config) (*Server, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	var (
+		initPrompt       lend.ConsentPrompt
+		initDevices      []lend.DeviceOption
+		initDiscoveryErr string
+	)
+	if initPhase == PhasePending {
+		initPrompt = cfg.Prompt
+		initDevices = append([]lend.DeviceOption(nil), cfg.Prompt.Devices...)
+		initDiscoveryErr = cfg.Prompt.DiscoveryErr
+	}
+
 	host := fmt.Sprintf("127.0.0.1:%d", tcpAddr.Port)
 	s := &Server{
 		ln:               ln,
@@ -235,12 +265,13 @@ func Start(cfg Config) (*Server, error) {
 		closedCh:         make(chan struct{}),
 		notifyCh:         make(chan struct{}),
 		version:          1,
-		phase:            PhasePending,
-		prompt:           cfg.Prompt,
-		devices:          append([]lend.DeviceOption(nil), cfg.Prompt.Devices...),
-		discoveryErr:     cfg.Prompt.DiscoveryErr,
+		phase:            initPhase,
+		prompt:           initPrompt,
+		devices:          initDevices,
+		discoveryErr:     initDiscoveryErr,
 		keepAwakeDefault: cfg.KeepAwakeDefault,
 		keepAwakeStatus:  KeepAwakeOff,
+		onCancel:         cfg.OnCancel,
 		onStop:           cfg.OnStop,
 		endedObservedCh:  make(chan struct{}),
 		decisionCh:       make(chan Decision, 1),
@@ -291,6 +322,24 @@ func (s *Server) MintLaunchURL() (string, error) {
 		s.pendingBoots = append(s.pendingBoots, bootEntry{token: tok, createdAt: s.nowFn().UTC()})
 	}
 	return fmt.Sprintf("http://%s/#boot=%s", s.host, tok), nil
+}
+
+// SetPending transitions the server from PhaseConnecting to PhasePending with
+// the verified ConsentPrompt and initial device list strictly AFTER TLS 1.3
+// key pinning and Request verification succeed. Returns false if the server
+// was already cancelled, ended, or closed.
+func (s *Server) SetPending(prompt lend.ConsentPrompt) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.phase != PhaseConnecting {
+		return false
+	}
+	s.prompt = prompt
+	s.devices = append([]lend.DeviceOption(nil), prompt.Devices...)
+	s.discoveryErr = prompt.DiscoveryErr
+	s.phase = PhasePending
+	s.broadcastLocked()
+	return true
 }
 
 // WaitDecision waits for the owner's explicit decision on the lend page, or
@@ -386,15 +435,17 @@ func (s *Server) SetEnded(cause, detail string, endedAt time.Time) {
 	s.mu.Unlock()
 }
 
-// WaitEndedDelivered waits up to grace for an active browser session to observe
-// the ended state (e.g. "Caller released") before closing the listener. When
-// no session has connected or ended was already observed, it returns at once.
+// WaitEndedDelivered waits up to grace for an active browser session (or an
+// opening browser tab with a minted #boot= token) to observe the ended state
+// (e.g. "Caller released" or a pre-picker connection failure) before closing
+// the listener. When no session or pending boot exists, or ended was already
+// observed, it returns at once.
 func (s *Server) WaitEndedDelivered(ctx context.Context, grace time.Duration) {
 	if grace <= 0 {
 		return
 	}
 	s.mu.Lock()
-	needWait := !s.closed && !s.endedObserved && len(s.sessions) > 0 && s.phase == PhaseEnded
+	needWait := !s.closed && !s.endedObserved && (len(s.sessions) > 0 || len(s.pendingBoots) > 0) && s.phase == PhaseEnded
 	s.mu.Unlock()
 	if !needWait {
 		return
@@ -425,7 +476,12 @@ func (s *Server) Close() error {
 	close(s.notifyCh)
 	s.mu.Unlock()
 
-	err := s.httpSrv.Close()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	err := s.httpSrv.Shutdown(shutCtx)
+	shutCancel()
+	if err != nil {
+		err = s.httpSrv.Close()
+	}
 	<-s.serveDone
 	return err
 }
@@ -458,6 +514,17 @@ func (s *Server) effectiveTTLLocked() time.Duration {
 
 func (s *Server) snapshotLocked() StateSnapshot {
 	now := s.nowFn().UTC()
+	if s.phase == PhaseConnecting {
+		// Strictly read-only pre-auth state: zero device list, zero caller strings.
+		return StateSnapshot{
+			Version:          s.version,
+			Phase:            PhaseConnecting,
+			NowUnix:          now.Unix(),
+			KeepAwakeDefault: s.keepAwakeDefault,
+			KeepAwakeStatus:  KeepAwakeOff,
+			Devices:          []DeviceView{},
+		}
+	}
 	devs := make([]DeviceView, 0, len(s.devices))
 	for _, d := range s.devices {
 		devs = append(devs, DeviceView{
@@ -477,6 +544,14 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		c := *s.active
 		actCopy = &c
 	}
+	var (
+		offerExpAt   string
+		offerExpUnix int64
+	)
+	if !s.prompt.OfferExpiresAt.IsZero() {
+		offerExpAt = s.prompt.OfferExpiresAt.UTC().Format(time.RFC3339)
+		offerExpUnix = s.prompt.OfferExpiresAt.UTC().Unix()
+	}
 	return StateSnapshot{
 		Version:           s.version,
 		Phase:             s.phase,
@@ -489,8 +564,8 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		MaxGrantTTLSec:    int(s.prompt.MaxGrantTTL / time.Second),
 		EffectiveTTLSec:   int(s.effectiveTTLLocked() / time.Second),
 		AdvisoryCommand:   s.prompt.AdvisoryCommand,
-		OfferExpiresAt:    s.prompt.OfferExpiresAt.UTC().Format(time.RFC3339),
-		OfferExpiresUnix:  s.prompt.OfferExpiresAt.UTC().Unix(),
+		OfferExpiresAt:    offerExpAt,
+		OfferExpiresUnix:  offerExpUnix,
 		KeepAwakeDefault:  s.keepAwakeDefault,
 		KeepAwakeActive:   s.keepAwakeActive,
 		KeepAwakeStatus:   s.keepAwakeStatus,
@@ -786,23 +861,26 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid grant request")
 		return
 	}
-	if req.Serial == "" || sanitize.Check(sanitize.ID, req.Serial) != "" || strings.HasPrefix(req.Serial, "emulator-") {
-		writeJSONError(w, http.StatusBadRequest, "invalid physical Android serial")
-		return
-	}
-	if req.SelectionToken == "" {
-		writeJSONError(w, http.StatusBadRequest, "selection_token is required to bind consent to the displayed device generation")
-		return
-	}
-	if !req.Rights.Valid() {
-		writeJSONError(w, http.StatusBadRequest, "explicit rights (debug or info) required")
-		return
-	}
 
 	s.mu.Lock()
 	if s.phase != PhasePending {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict, "request is no longer pending")
+		return
+	}
+	if req.Serial == "" || sanitize.Check(sanitize.ID, req.Serial) != "" || strings.HasPrefix(req.Serial, "emulator-") {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "invalid physical Android serial")
+		return
+	}
+	if req.SelectionToken == "" {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "selection_token is required to bind consent to the displayed device generation")
+		return
+	}
+	if !req.Rights.Valid() {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "explicit rights (debug or info) required")
 		return
 	}
 	if !req.Rights.IsSubsetOf(s.prompt.RequestedRights) {
@@ -923,11 +1001,13 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.phase != PhasePending {
+	if s.phase != PhasePending && s.phase != PhaseConnecting {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict, "request is no longer pending")
 		return
 	}
+	wasConnecting := s.phase == PhaseConnecting
+	onCancel := s.onCancel
 	s.phase = PhaseEnded
 	s.terminalCause = "cancelled"
 	s.terminalDetail = "cancelled by device owner"
@@ -936,6 +1016,9 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
+	if wasConnecting && onCancel != nil {
+		onCancel()
+	}
 	select {
 	case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionCancel}}:
 	default:
@@ -1032,6 +1115,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(true)
 	_ = enc.Encode(v)
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

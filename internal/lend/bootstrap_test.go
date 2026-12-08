@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
@@ -2968,4 +2970,1260 @@ func TestS3_4_RejectDuplicateJSONKeysAcrossBootstrapMessages(t *testing.T) {
 			t.Fatalf("Provider must reject duplicate-key Accept and roll back (g=%v err=%v rolledBack=%v)", g, perr, rolledBack.Load())
 		}
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// wsClientFrameSniffer wraps a client TCP conn and records client->server
+// RFC 6455 frame opcodes written after the HTTP 101 upgrade response completes.
+type wsClientFrameSniffer struct {
+	net.Conn
+	mu          sync.Mutex
+	upgraded    bool
+	respBuf     []byte
+	writeBuf    []byte
+	opcodes     []byte
+	pingCount   int
+	appCount    int
+	firstBinary bool
+}
+
+func (s *wsClientFrameSniffer) Read(p []byte) (int, error) {
+	n, err := s.Conn.Read(p)
+	if n > 0 {
+		s.mu.Lock()
+		if !s.upgraded {
+			s.respBuf = append(s.respBuf, p[:n]...)
+			if bytes.Contains(s.respBuf, []byte("\r\n\r\n")) {
+				s.upgraded = true
+				s.respBuf = nil
+			}
+		}
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *wsClientFrameSniffer) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	if n > 0 {
+		s.mu.Lock()
+		if s.upgraded {
+			s.writeBuf = append(s.writeBuf, p[:n]...)
+			s.parseFramesLocked()
+		}
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *wsClientFrameSniffer) parseFramesLocked() {
+	for {
+		if len(s.writeBuf) < 2 {
+			return
+		}
+		b0 := s.writeBuf[0]
+		b1 := s.writeBuf[1]
+		opcode := b0 & 0x0f
+		masked := (b1 & 0x80) != 0
+		plen := uint64(b1 & 0x7f)
+		off := 2
+		switch plen {
+		case 126:
+			if len(s.writeBuf) < off+2 {
+				return
+			}
+			plen = uint64(binary.BigEndian.Uint16(s.writeBuf[off : off+2]))
+			off += 2
+		case 127:
+			if len(s.writeBuf) < off+8 {
+				return
+			}
+			plen = binary.BigEndian.Uint64(s.writeBuf[off : off+8])
+			off += 8
+		}
+		if masked {
+			off += 4
+		}
+		total := uint64(off) + plen
+		if uint64(len(s.writeBuf)) < total {
+			return
+		}
+		s.writeBuf = s.writeBuf[total:]
+		s.opcodes = append(s.opcodes, opcode)
+		switch opcode {
+		case 0x9: // RFC 6455 Ping
+			s.pingCount++
+		case 0x1, 0x2: // Text or Binary application frame
+			s.appCount++
+			if opcode == 0x2 {
+				s.firstBinary = true
+			}
+		}
+	}
+}
+
+func (s *wsClientFrameSniffer) counts() (pings, app int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pingCount, s.appCount
+}
+
+func TestWaitForGrantReentryRetriesTransientBrokerErrors(t *testing.T) {
+	t.Run("attempt0_fails_fast_without_onwaiting", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			wantCode envelope.Code
+		}{
+			{name: "broker_503", status: http.StatusServiceUnavailable, wantCode: envelope.CodeBrokerUnreachable},
+			{name: "broker_409", status: http.StatusConflict, wantCode: envelope.CodeResourceLocked},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var dials atomic.Int32
+				_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+							dials.Add(1)
+							http.Error(w, "temporary error", tc.status)
+							return
+						}
+						next.ServeHTTP(w, r)
+					})
+				})
+				secret, err := lend.NewCallerSecret(brokerURL, 2*time.Minute, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var waitingCalls atomic.Int32
+				offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "", lend.CallerOfferOptions{
+					OnWaiting:               func() { waitingCalls.Add(1) },
+					ReconnectInitialBackoff: 10 * time.Millisecond,
+					ReconnectMaxBackoff:     30 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, werr := offer.WaitForGrant(ctx, nil)
+				if werr == nil || envelope.As(werr).Code != tc.wantCode {
+					t.Fatalf("attempt 0 error = %v, want %s", werr, tc.wantCode)
+				}
+				if waitingCalls.Load() != 0 {
+					t.Fatalf("OnWaiting fired %d times on failed attempt 0, want 0", waitingCalls.Load())
+				}
+				if dials.Load() != 1 {
+					t.Fatalf("attempt 0 dialed %d times, want 1 (fail fast)", dials.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("reentry_survives_idle_drop_and_transient_handshake_blips", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		dropFirstWait := make(chan struct{})
+		var callerDials atomic.Int32
+		var dialTimesMu sync.Mutex
+		var dialTimes []time.Time
+
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					n := callerDials.Add(1)
+					dialTimesMu.Lock()
+					dialTimes = append(dialTimes, time.Now())
+					dialTimesMu.Unlock()
+					switch n {
+					case 1:
+						// Initial attempt connects cleanly so lend_link is emitted,
+						// then drops idle while waiting.
+						ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+							CompressionMode:    websocket.CompressionDisabled,
+							InsecureSkipVerify: true,
+						})
+						if err != nil {
+							return
+						}
+						defer func() { _ = ws.CloseNow() }()
+						select {
+						case <-dropFirstWait:
+							_ = ws.Close(websocket.StatusGoingAway, "idle edge recycle")
+						case <-ctx.Done():
+						}
+						return
+					case 2:
+						// Temporary HTTP 200 maintenance/interstitial page during WS upgrade.
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("maintenance"))
+						return
+					case 3:
+						http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+						return
+					case 4:
+						http.Error(w, "bad gateway", http.StatusBadGateway)
+						return
+					case 5:
+						// Raw EOF mid-handshake (simulating TCP drop during upgrade).
+						if hj, ok := w.(http.Hijacker); ok {
+							if c, _, err := hj.Hijack(); err == nil {
+								_ = c.Close()
+								return
+							}
+						}
+						http.Error(w, "eof fallback", http.StatusBadGateway)
+						return
+					case 6:
+						http.Error(w, "route still releasing", http.StatusConflict)
+						return
+					default:
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 8)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			ReconnectInitialBackoff: 15 * time.Millisecond,
+			ReconnectMaxBackoff:     60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		type res struct {
+			grant *lend.Grant
+			err   error
+		}
+		callerCh := make(chan res, 1)
+		go func() {
+			g, gerr := offer.WaitForGrant(ctx, nil)
+			callerCh <- res{grant: g, err: gerr}
+		}()
+
+		// Wait for attempt 0 (lend_link emitted), then drop the idle wait socket.
+		select {
+		case <-waitingCh:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for initial OnWaiting")
+		}
+		close(dropFirstWait)
+
+		// Wait for re-entry to survive 503, 502, EOF, and 409 and reconnect on attempt 6.
+		select {
+		case <-waitingCh:
+		case cres := <-callerCh:
+			t.Fatalf("WaitForGrant aborted during transient re-entry failures: grant=%v err=%v", cres.grant, cres.err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for re-entry OnWaiting after transient failures")
+		}
+
+		// Provider connects with the SAME original invitation (same rid) and grants.
+		inv := secret.Invitation()
+		hostWS, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		if err != nil {
+			t.Fatalf("DialLendHost after caller reconnect: %v", err)
+		}
+		hostConn := lend.WSToNetConn(ctx, hostWS)
+		_, perr := lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+			g, _, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+				Serial:  "SER-RECONN-1",
+				LeaseID: "lease-reconn-1",
+				Fence:   3,
+				Rights:  lend.RightsDebug,
+				TTL:     10 * time.Minute,
+			})
+			if berr != nil {
+				return lend.ProviderDecision{}, berr
+			}
+			return lend.ProviderDecision{Grant: g}, nil
+		})
+		_ = hostConn.Close()
+		_ = hostWS.CloseNow()
+		if perr != nil {
+			t.Fatalf("RunProviderBootstrap after reconnect: %v", perr)
+		}
+
+		cres := <-callerCh
+		if cres.err != nil || cres.grant == nil {
+			t.Fatalf("WaitForGrant = (%v, %v), want valid grant", cres.grant, cres.err)
+		}
+		if cres.grant.Ticket.LeaseID != "lease-reconn-1" || !offer.IsConsumed() {
+			t.Fatalf("unexpected grant/consumed state: lease=%q consumed=%v", cres.grant.Ticket.LeaseID, offer.IsConsumed())
+		}
+		if got := callerDials.Load(); got != 7 {
+			t.Fatalf("caller dials = %d, want 7", got)
+		}
+		// Verify bounded backoff ran across the 5 failed re-entry dials (dials 2->7).
+		dialTimesMu.Lock()
+		retrySpan := dialTimes[6].Sub(dialTimes[1])
+		dialTimesMu.Unlock()
+		// Expected minimum sum of equal-jitter delays for 15ms, 30ms, 60ms, 60ms, 60ms is >= 112.5ms.
+		if retrySpan < 80*time.Millisecond {
+			t.Fatalf("re-entry retries ran without backoff: span=%v across 5 failed dials", retrySpan)
+		}
+	})
+
+	t.Run("repeated_immediate_empty_101_drops_escalate_backoff", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var callerDials atomic.Int32
+		var dialTimesMu sync.Mutex
+		var dialTimes []time.Time
+
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					n := callerDials.Add(1)
+					dialTimesMu.Lock()
+					dialTimes = append(dialTimes, time.Now())
+					dialTimesMu.Unlock()
+					if n <= 5 {
+						// Succeed HTTP 101 upgrade, then immediately close with zero
+						// TLS bytes to trigger consecutive empty-drop backoff.
+						ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+							CompressionMode:    websocket.CompressionDisabled,
+							InsecureSkipVerify: true,
+						})
+						if err != nil {
+							return
+						}
+						_ = ws.Close(websocket.StatusGoingAway, "immediate empty drop")
+						_ = ws.CloseNow()
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 16)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			ReconnectInitialBackoff: 30 * time.Millisecond,
+			ReconnectMaxBackoff:     120 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		type res struct {
+			grant *lend.Grant
+			err   error
+		}
+		callerCh := make(chan res, 1)
+		go func() {
+			g, gerr := offer.WaitForGrant(ctx, nil)
+			callerCh <- res{grant: g, err: gerr}
+		}()
+
+		// Drain OnWaiting for the 5 dropped 101s plus the 6th stable wait socket.
+		for i := 0; i < 6; i++ {
+			select {
+			case <-waitingCh:
+			case cres := <-callerCh:
+				t.Fatalf("WaitForGrant exited early during empty 101 drops: %+v", cres)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for attempt %d", i+1)
+			}
+		}
+
+		inv := secret.Invitation()
+		hostWS, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		if err != nil {
+			t.Fatalf("DialLendHost after empty 101 drops: %v", err)
+		}
+		hostConn := lend.WSToNetConn(ctx, hostWS)
+		_, perr := lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+			g, _, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+				Serial:  "SER-EMPTY-DROP",
+				LeaseID: "lease-empty-drop",
+				Fence:   5,
+				Rights:  lend.RightsDebug,
+				TTL:     10 * time.Minute,
+			})
+			if berr != nil {
+				return lend.ProviderDecision{}, berr
+			}
+			return lend.ProviderDecision{Grant: g}, nil
+		})
+		_ = hostConn.Close()
+		_ = hostWS.CloseNow()
+		if perr != nil {
+			t.Fatalf("RunProviderBootstrap: %v", perr)
+		}
+
+		cres := <-callerCh
+		if cres.err != nil || cres.grant == nil || cres.grant.Ticket.LeaseID != "lease-empty-drop" {
+			t.Fatalf("WaitForGrant = (%+v, %v)", cres.grant, cres.err)
+		}
+		if got := callerDials.Load(); got != 6 {
+			t.Fatalf("caller dials = %d, want 6", got)
+		}
+
+		// Drops 2..5 escalate with equal-jittered backoff:
+		// drop 2: [15,30]ms, drop 3: [30,60]ms, drop 4: [60,120]ms, drop 5: [60,120]ms
+		// -> minimum sum is 165ms, well above unbacked-off 4 * 15ms = 60ms.
+		dialTimesMu.Lock()
+		escalatedSpan := dialTimes[5].Sub(dialTimes[1])
+		lastGap := dialTimes[5].Sub(dialTimes[4])
+		dialTimesMu.Unlock()
+		if escalatedSpan < 140*time.Millisecond {
+			t.Fatalf("repeated empty 101 drops did not escalate backoff: span(drops 2..5)=%v, want >=140ms", escalatedSpan)
+		}
+		if lastGap < 50*time.Millisecond {
+			t.Fatalf("final empty-drop gap = %v, want >=50ms (capped 120ms equal-jitter floor is 60ms)", lastGap)
+		}
+	})
+}
+
+func TestWaitForGrantExpiresOnOfferDeadlineWhileBrokerDown(t *testing.T) {
+	t.Run("wall_clock_offer_deadline_while_broker_returns_503", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var (
+			clockMu sync.Mutex
+			nowWall = time.Now().UTC().Truncate(time.Second)
+		)
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return nowWall
+		}
+		advanceWall := func(d time.Duration) {
+			clockMu.Lock()
+			nowWall = nowWall.Add(d)
+			clockMu.Unlock()
+		}
+
+		dropFirst := make(chan struct{})
+		retrySeen := make(chan struct{}, 1)
+		var dials atomic.Int32
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					if dials.Add(1) == 1 {
+						ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+							CompressionMode:    websocket.CompressionDisabled,
+							InsecureSkipVerify: true,
+						})
+						if err != nil {
+							return
+						}
+						defer func() { _ = ws.CloseNow() }()
+						select {
+						case <-dropFirst:
+							_ = ws.Close(websocket.StatusGoingAway, "drop")
+						case <-ctx.Done():
+						}
+						return
+					}
+					if dials.Load() >= 3 {
+						select {
+						case retrySeen <- struct{}{}:
+						default:
+						}
+					}
+					http.Error(w, "down", http.StatusServiceUnavailable)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		secret, err := lend.NewCallerSecret(brokerURL, 2*time.Minute, getNow())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 4)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "", lend.CallerOfferOptions{
+			Now:                     getNow,
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			ReconnectInitialBackoff: 10 * time.Millisecond,
+			ReconnectMaxBackoff:     25 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, werr := offer.WaitForGrant(ctx, nil)
+			errCh <- werr
+		}()
+
+		<-waitingCh
+		close(dropFirst)
+		select {
+		case <-retrySeen:
+		case err := <-errCh:
+			t.Fatalf("WaitForGrant exited before retrying while broker down: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for re-entry retry attempts")
+		}
+
+		// Advance wall clock past invitation expiry while broker remains down.
+		advanceWall(3 * time.Minute)
+		select {
+		case werr := <-errCh:
+			if werr == nil || envelope.As(werr).Code != envelope.CodeDeviceCodeExpired {
+				t.Fatalf("WaitForGrant after deadline while broker down = %v, want %s", werr, envelope.CodeDeviceCodeExpired)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("WaitForGrant did not terminate promptly after offer deadline while broker stayed down")
+		}
+		if offer.IsConsumed() {
+			t.Fatalf("expired offer must not consume rid")
+		}
+	})
+
+	t.Run("monotonic_deadline_while_tcp_closed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var (
+			monoMu sync.Mutex
+			mono   time.Duration
+		)
+		getMono := func() time.Duration {
+			monoMu.Lock()
+			defer monoMu.Unlock()
+			return mono
+		}
+		advanceMono := func(d time.Duration) {
+			monoMu.Lock()
+			mono += d
+			monoMu.Unlock()
+		}
+
+		dropFirst := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				CompressionMode:    websocket.CompressionDisabled,
+				InsecureSkipVerify: true,
+			})
+			if err != nil {
+				return
+			}
+			defer func() { _ = ws.CloseNow() }()
+			select {
+			case <-dropFirst:
+				_ = ws.Close(websocket.StatusGoingAway, "shutdown")
+			case <-ctx.Done():
+			}
+		}))
+		brokerURL := ts.URL + "/slot"
+
+		secret, err := lend.NewCallerSecret(brokerURL, 2*time.Minute, time.Now())
+		if err != nil {
+			ts.Close()
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 2)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "", lend.CallerOfferOptions{
+			NowMono:                 getMono,
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			ReconnectInitialBackoff: 10 * time.Millisecond,
+			ReconnectMaxBackoff:     25 * time.Millisecond,
+		})
+		if err != nil {
+			ts.Close()
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, werr := offer.WaitForGrant(ctx, nil)
+			errCh <- werr
+		}()
+
+		<-waitingCh
+		close(dropFirst)
+		ts.Close() // Completely close broker TCP listener -> ECONNREFUSED on re-entry.
+
+		// Wait briefly so at least one ECONNREFUSED retry happens without aborting.
+		select {
+		case werr := <-errCh:
+			t.Fatalf("WaitForGrant aborted early on TCP ECONNREFUSED before offer expiry: %v", werr)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Expire on monotonic clock while TCP stays refused.
+		advanceMono(3 * time.Minute)
+		select {
+		case werr := <-errCh:
+			if werr == nil || envelope.As(werr).Code != envelope.CodeDeviceCodeExpired {
+				t.Fatalf("WaitForGrant after monotonic deadline = %v, want %s", werr, envelope.CodeDeviceCodeExpired)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("WaitForGrant did not terminate after monotonic offer expiry")
+		}
+	})
+
+	t.Run("parent_ctx_cancel_stops_reentry_retries", func(t *testing.T) {
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		defer parentCancel()
+
+		dropFirst := make(chan struct{})
+		retrySeen := make(chan struct{}, 1)
+		var dials atomic.Int32
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					if dials.Add(1) == 1 {
+						ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+							CompressionMode:    websocket.CompressionDisabled,
+							InsecureSkipVerify: true,
+						})
+						if err != nil {
+							return
+						}
+						defer func() { _ = ws.CloseNow() }()
+						select {
+						case <-dropFirst:
+							_ = ws.Close(websocket.StatusGoingAway, "drop")
+						case <-parentCtx.Done():
+						}
+						return
+					}
+					select {
+					case retrySeen <- struct{}{}:
+					default:
+					}
+					http.Error(w, "down", http.StatusServiceUnavailable)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 2)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "", lend.CallerOfferOptions{
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			ReconnectInitialBackoff: 50 * time.Millisecond,
+			ReconnectMaxBackoff:     500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, werr := offer.WaitForGrant(parentCtx, nil)
+			errCh <- werr
+		}()
+
+		<-waitingCh
+		close(dropFirst)
+		<-retrySeen
+		parentCancel()
+
+		select {
+		case werr := <-errCh:
+			if !errors.Is(werr, context.Canceled) {
+				t.Fatalf("WaitForGrant after parent cancel = %v, want context.Canceled", werr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WaitForGrant did not exit promptly after parent context cancel")
+		}
+	})
+
+	t.Run("parent_cancel_concurrent_with_101_suppresses_onwaiting", func(t *testing.T) {
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		defer parentCancel()
+
+		_, brokerURL := startLoopbackBroker(t, nil, nil)
+		base := http.DefaultTransport
+		cancelAfterUpgradeClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp, err := base.RoundTrip(req)
+				if err == nil && resp != nil && resp.StatusCode == http.StatusSwitchingProtocols {
+					parentCancel()
+				}
+				return resp, err
+			}),
+		}
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var waitingCalls atomic.Int32
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "", lend.CallerOfferOptions{
+			OnWaiting: func() { waitingCalls.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, werr := offer.WaitForGrant(parentCtx, cancelAfterUpgradeClient)
+		if !errors.Is(werr, context.Canceled) {
+			t.Fatalf("WaitForGrant after concurrent cancel = %v, want context.Canceled", werr)
+		}
+		if got := waitingCalls.Load(); got != 0 {
+			t.Fatalf("OnWaiting fired %d times after parent cancel concurrent with 101, want 0", got)
+		}
+	})
+}
+
+func TestWaitForGrantIdlePingDetectsDeadSocketAndStopsOnPairing(t *testing.T) {
+	t.Run("blackholed_wait_socket_detected_by_ping_and_reconnected_same_rid", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var callerDials atomic.Int32
+		releaseBlackhole := make(chan struct{})
+		defer close(releaseBlackhole)
+
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					if callerDials.Add(1) == 1 {
+						// Accept WebSocket and NEVER read from it: TCP remains open
+						// with no FIN/RST, so only RFC 6455 Ping/Pong timeout detects
+						// the half-open dead wait socket.
+						ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+							CompressionMode:    websocket.CompressionDisabled,
+							InsecureSkipVerify: true,
+						})
+						if err != nil {
+							return
+						}
+						defer func() { _ = ws.CloseNow() }()
+						select {
+						case <-releaseBlackhole:
+						case <-ctx.Done():
+						}
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 8)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			WaitPingInterval:        25 * time.Millisecond,
+			WaitPingTimeout:         40 * time.Millisecond,
+			ReconnectInitialBackoff: 10 * time.Millisecond,
+			ReconnectMaxBackoff:     40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		type res struct {
+			grant *lend.Grant
+			err   error
+		}
+		callerCh := make(chan res, 1)
+		go func() {
+			g, gerr := offer.WaitForGrant(ctx, nil)
+			callerCh <- res{grant: g, err: gerr}
+		}()
+
+		// Attempt 1 connects to the blackholed socket.
+		select {
+		case <-waitingCh:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for initial OnWaiting")
+		}
+
+		// Ping timeout must detect the silent dead socket and reconnect on attempt 2.
+		select {
+		case <-waitingCh:
+		case cres := <-callerCh:
+			t.Fatalf("WaitForGrant exited instead of reconnecting after ping timeout: %+v", cres)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("wait-phase ping failed to detect blackholed socket and reconnect (dials=%d)", callerDials.Load())
+		}
+
+		// Stay idle across >3 ping intervals on the real loopback broker to prove
+		// healthy pings keep the wait socket alive without dropping or triggering
+		// no-frames-before-pairing policy violations.
+		time.Sleep(110 * time.Millisecond)
+		if got := callerDials.Load(); got != 2 {
+			t.Fatalf("healthy wait socket reconnected unexpectedly: dials=%d, want 2", got)
+		}
+
+		// Now Provider connects with the SAME rid and completes Grant/Accept.
+		inv := secret.Invitation()
+		hostWS, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		if err != nil {
+			t.Fatalf("DialLendHost on reconnected rid: %v", err)
+		}
+		hostConn := lend.WSToNetConn(ctx, hostWS)
+		_, perr := lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+			g, _, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+				Serial:  "SER-PING-1",
+				LeaseID: "lease-ping-1",
+				Fence:   9,
+				Rights:  lend.RightsDebug,
+				TTL:     10 * time.Minute,
+			})
+			if berr != nil {
+				return lend.ProviderDecision{}, berr
+			}
+			return lend.ProviderDecision{Grant: g}, nil
+		})
+		_ = hostConn.Close()
+		_ = hostWS.CloseNow()
+		if perr != nil {
+			t.Fatalf("RunProviderBootstrap after ping reconnect: %v", perr)
+		}
+
+		cres := <-callerCh
+		if cres.err != nil || cres.grant == nil || cres.grant.Ticket.LeaseID != "lease-ping-1" {
+			t.Fatalf("WaitForGrant after ping reconnect = (%+v, %v)", cres.grant, cres.err)
+		}
+		if !offer.IsConsumed() {
+			t.Fatal("expected rid consumed after Grant/Accept")
+		}
+	})
+
+	t.Run("wire_level_zero_app_frames_while_idle_and_pings_stop_on_first_tls_byte", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		_, brokerURL := startLoopbackBroker(t, nil, nil)
+
+		var snifferMu sync.Mutex
+		var sniffer *wsClientFrameSniffer
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		sniffClient := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := dialer.DialContext(dctx, network, addr)
+					if err != nil {
+						return nil, err
+					}
+					s := &wsClientFrameSniffer{Conn: c}
+					snifferMu.Lock()
+					sniffer = s
+					snifferMu.Unlock()
+					return s, nil
+				},
+			},
+		}
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 2)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
+			OnWaiting:        func() { waitingCh <- struct{}{} },
+			WaitPingInterval: 25 * time.Millisecond,
+			WaitPingTimeout:  100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		type res struct {
+			grant *lend.Grant
+			err   error
+		}
+		callerCh := make(chan res, 1)
+		go func() {
+			g, gerr := offer.WaitForGrant(ctx, sniffClient)
+			callerCh <- res{grant: g, err: gerr}
+		}()
+
+		<-waitingCh
+
+		// Wait until at least 2 RFC 6455 Ping frames have been sent while idle.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			snifferMu.Lock()
+			s := sniffer
+			snifferMu.Unlock()
+			if s != nil {
+				pings, app := s.counts()
+				if app != 0 {
+					t.Fatalf("caller sent %d application frame(s) during idle wait; must send RFC 6455 Pings only", app)
+				}
+				if pings >= 2 {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected >=2 idle RFC 6455 Ping frames before pairing")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Pair with Provider and pause inside picker for >4 ping intervals to
+		// verify the wait-phase ping loop stopped on the first TLS byte.
+		inv := secret.Invitation()
+		hostWS, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		if err != nil {
+			t.Fatalf("DialLendHost: %v", err)
+		}
+		hostConn := lend.WSToNetConn(ctx, hostWS)
+		_, perr := lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+			// Allow any single ping already in flight at pairing start to settle,
+			// then verify zero additional pings are emitted during >4 intervals.
+			time.Sleep(30 * time.Millisecond)
+			snifferMu.Lock()
+			s := sniffer
+			snifferMu.Unlock()
+			pingsAfterPair, _ := s.counts()
+			time.Sleep(120 * time.Millisecond)
+			pingsBeforeGrant, _ := s.counts()
+			if pingsBeforeGrant != pingsAfterPair {
+				return lend.ProviderDecision{}, envelope.New(envelope.CodeInternal,
+					"wait-phase ping loop did not stop after pairing: pings grew from %d to %d", pingsAfterPair, pingsBeforeGrant)
+			}
+			g, _, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+				Serial:  "SER-WIRE-1",
+				LeaseID: "lease-wire-1",
+				Fence:   4,
+				Rights:  lend.RightsDebug,
+				TTL:     10 * time.Minute,
+			})
+			if berr != nil {
+				return lend.ProviderDecision{}, berr
+			}
+			return lend.ProviderDecision{Grant: g}, nil
+		})
+		_ = hostConn.Close()
+		_ = hostWS.CloseNow()
+		if perr != nil {
+			t.Fatalf("RunProviderBootstrap: %v", perr)
+		}
+
+		cres := <-callerCh
+		if cres.err != nil || cres.grant == nil || cres.grant.Ticket.LeaseID != "lease-wire-1" {
+			t.Fatalf("WaitForGrant = (%+v, %v)", cres.grant, cres.err)
+		}
+	})
+
+	t.Run("ping_write_stalled_during_pairing_does_not_close_paired_socket", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var callerDials atomic.Int32
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					callerDials.Add(1)
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		pingWriteEntered := make(chan struct{})
+		releasePingWrite := make(chan struct{})
+		clientHelloRead := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(releasePingWrite) })
+
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		stallClient := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := dialer.DialContext(dctx, network, addr)
+					if err != nil {
+						return nil, err
+					}
+					return &stallingPingConn{
+						Conn:             c,
+						ctx:              ctx,
+						pingWriteEntered: pingWriteEntered,
+						releasePingWrite: releasePingWrite,
+						clientHelloRead:  clientHelloRead,
+					}, nil
+				},
+			},
+		}
+
+		secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 4)
+		offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "adb devices", lend.CallerOfferOptions{
+			OnWaiting:        func() { waitingCh <- struct{}{} },
+			WaitPingInterval: 20 * time.Millisecond,
+			WaitPingTimeout:  35 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		type res struct {
+			grant *lend.Grant
+			err   error
+		}
+		callerCh := make(chan res, 1)
+		go func() {
+			g, gerr := offer.WaitForGrant(ctx, stallClient)
+			callerCh <- res{grant: g, err: gerr}
+		}()
+
+		<-waitingCh
+
+		// Wait until ws.Ping is actively stalled inside its TCP Write.
+		select {
+		case <-pingWriteEntered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for wait-phase Ping write to begin")
+		}
+
+		// Start a real Provider pairing while Ping's Write is held; Provider's
+		// ClientHello reaches Caller and triggers firstReadNotifyConn -> stopPing().
+		inv := secret.Invitation()
+		providerErrCh := make(chan error, 1)
+		go func() {
+			hostWS, derr := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+			if derr != nil {
+				providerErrCh <- derr
+				return
+			}
+			hostConn := lend.WSToNetConn(ctx, hostWS)
+			_, perr := lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+				g, _, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+					Serial:  "SER-STALL-1",
+					LeaseID: "lease-stall-1",
+					Fence:   6,
+					Rights:  lend.RightsDebug,
+					TTL:     10 * time.Minute,
+				})
+				if berr != nil {
+					return lend.ProviderDecision{}, berr
+				}
+				return lend.ProviderDecision{Grant: g}, nil
+			})
+			_ = hostConn.Close()
+			_ = hostWS.CloseNow()
+			providerErrCh <- perr
+		}()
+
+		select {
+		case <-clientHelloRead:
+		case perr := <-providerErrCh:
+			t.Fatalf("Provider failed before ClientHello reached Caller: %v", perr)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for Provider ClientHello to reach Caller")
+		}
+
+		// Hold Ping's Write across >2.5x WaitPingTimeout AFTER ClientHello arrived:
+		// the watchdog must NOT close the newly paired socket.
+		time.Sleep(100 * time.Millisecond)
+		releaseOnce.Do(func() { close(releasePingWrite) })
+
+		if perr := <-providerErrCh; perr != nil {
+			t.Fatalf("Provider bootstrap failed when idle Ping write overlapped pairing: %v", perr)
+		}
+		cres := <-callerCh
+		if cres.err != nil || cres.grant == nil || cres.grant.Ticket.LeaseID != "lease-stall-1" {
+			t.Fatalf("WaitForGrant = (%+v, %v), want lease-stall-1", cres.grant, cres.err)
+		}
+		if got := callerDials.Load(); got != 1 {
+			t.Fatalf("paired socket should have succeeded without reconnecting: caller dials=%d, want 1", got)
+		}
+	})
+}
+
+// stallingPingConn blocks only the first upgraded client->server RFC 6455 Ping
+// Write until releasePingWrite closes, while allowing Reads (such as Provider's
+// TLS ClientHello) to proceed and signalling clientHelloRead on the first
+// binary frame read after HTTP 101 upgrade.
+type stallingPingConn struct {
+	net.Conn
+	ctx              context.Context
+	mu               sync.Mutex
+	upgraded         bool
+	respBuf          []byte
+	pingWriteEntered chan struct{}
+	releasePingWrite chan struct{}
+	clientHelloRead  chan struct{}
+	stallOnce        sync.Once
+	helloOnce        sync.Once
+}
+
+func (c *stallingPingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		wasUpgraded := c.upgraded
+		if !wasUpgraded {
+			c.respBuf = append(c.respBuf, p[:n]...)
+			if idx := bytes.Index(c.respBuf, []byte("\r\n\r\n")); idx >= 0 {
+				c.upgraded = true
+				tail := c.respBuf[idx+4:]
+				c.respBuf = nil
+				if len(tail) > 0 && (tail[0]&0x0f) == 0x2 {
+					c.helloOnce.Do(func() { close(c.clientHelloRead) })
+				}
+			}
+		} else if (p[0] & 0x0f) == 0x2 {
+			c.helloOnce.Do(func() { close(c.clientHelloRead) })
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *stallingPingConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	up := c.upgraded
+	c.mu.Unlock()
+	if up && len(p) > 0 && (p[0]&0x0f) == 0x9 {
+		c.stallOnce.Do(func() {
+			close(c.pingWriteEntered)
+			select {
+			case <-c.releasePingWrite:
+			case <-c.ctx.Done():
+			}
+		})
+	}
+	return c.Conn.Write(p)
+}
+
+func TestWaitForGrantZeroRetriesOnTerminalDialErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		location string
+		rtErr    error
+		wantCode envelope.Code
+	}{
+		{name: "http_302_redirect", status: http.StatusFound, location: "https://evil.example.invalid/slot", wantCode: envelope.CodeBrokerUnreachable},
+		{name: "http_400_invalid_input", status: http.StatusBadRequest, wantCode: envelope.CodeInvalidInput},
+		{name: "http_401_unauthorized", status: http.StatusUnauthorized, wantCode: envelope.CodeBrokerUnreachable},
+		{name: "http_403_forbidden", status: http.StatusForbidden, wantCode: envelope.CodeBrokerUnreachable},
+		{name: "http_404_not_found", status: http.StatusNotFound, wantCode: envelope.CodeNotFound},
+		{name: "lease_not_approved", rtErr: envelope.New(envelope.CodeLeaseNotApproved, "denied"), wantCode: envelope.CodeLeaseNotApproved},
+		{name: "superseded", rtErr: envelope.New(envelope.CodeSuperseded, "superseded"), wantCode: envelope.CodeSuperseded},
+		{name: "invalid_input", rtErr: envelope.New(envelope.CodeInvalidInput, "bad input"), wantCode: envelope.CodeInvalidInput},
+		{name: "guard_refused", rtErr: envelope.New(envelope.CodeGuardRefused, "refused"), wantCode: envelope.CodeGuardRefused},
+		{name: "capability_unsupported", rtErr: envelope.New(envelope.CodeCapabilityUnsupported, "unsupported"), wantCode: envelope.CodeCapabilityUnsupported},
+		{name: "approval_binding_failed", rtErr: envelope.New(envelope.CodeApprovalBindingFailed, "binding failed"), wantCode: envelope.CodeApprovalBindingFailed},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			dropFirst := make(chan struct{})
+			var serverDials atomic.Int32
+			_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+						n := serverDials.Add(1)
+						if n == 1 {
+							ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+								CompressionMode:    websocket.CompressionDisabled,
+								InsecureSkipVerify: true,
+							})
+							if err != nil {
+								return
+							}
+							defer func() { _ = ws.CloseNow() }()
+							select {
+							case <-dropFirst:
+								_ = ws.Close(websocket.StatusGoingAway, "drop")
+							case <-ctx.Done():
+							}
+							return
+						}
+						if tc.location != "" {
+							http.Redirect(w, r, tc.location, tc.status)
+							return
+						}
+						http.Error(w, "terminal error", tc.status)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+
+			var clientDials atomic.Int32
+			var httpClient *http.Client
+			if tc.rtErr != nil {
+				base := http.DefaultTransport
+				httpClient = &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if clientDials.Add(1) == 1 {
+							return base.RoundTrip(req)
+						}
+						return nil, tc.rtErr
+					}),
+				}
+			}
+
+			secret, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitingCh := make(chan struct{}, 2)
+			offer, err := lend.NewCallerOffer(secret, lend.RightsDebug, 15*time.Minute, "", lend.CallerOfferOptions{
+				OnWaiting:               func() { waitingCh <- struct{}{} },
+				ReconnectInitialBackoff: 10 * time.Millisecond,
+				ReconnectMaxBackoff:     30 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, werr := offer.WaitForGrant(ctx, httpClient)
+				errCh <- werr
+			}()
+
+			<-waitingCh
+			close(dropFirst)
+
+			select {
+			case werr := <-errCh:
+				if werr == nil || envelope.As(werr).Code != tc.wantCode {
+					t.Fatalf("WaitForGrant terminal re-entry error = %v, want %s", werr, tc.wantCode)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("WaitForGrant hung instead of failing immediately on terminal error")
+			}
+
+			gotDials := serverDials.Load()
+			if tc.rtErr != nil {
+				gotDials = clientDials.Load()
+			}
+			if gotDials != 2 {
+				t.Fatalf("re-entry dial attempts for terminal error %s = %d (1 initial + %d re-entry), want 2 (zero retries)",
+					tc.wantCode, gotDials, gotDials-1)
+			}
+		})
+	}
 }

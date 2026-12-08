@@ -9,47 +9,59 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
 
 ## Which role are you?
 
-- **Remote Caller** (you run on a cloud executor and need a human owner's physical Android phone): follow the Remote Caller playbook (`borrow`) just below; never run `lease`, `lend setup`, `lend accept`, `provider setup`, `provider serve`, or `provider url-handler install` on your machine.
-- **Local agent** (the device or simulator is attached to the machine you run on): `lease`, `exec`, and `release` locally (Local iOS selectors and Commands below).
-- **Device-host helper** (you run on the owner's Mac that lends or shares its phone): help the owner with the Host quickstart (`lend setup` for click-to-lend, or Pool mode `provider` commands for an always-on daemon); only the owner grants, approves, denies, or confirms `shared_uid`, so an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
+- **Remote Caller** (you run on a cloud executor and need a human owner's physical Android phone): follow the 5-step Remote Caller playbook (`borrow`) below. Never run `lease`, `lend setup` (including `--dry-run`), `lend accept`, `provider setup` (including `--dry-run`), `provider serve`, `provider status`, or `provider url-handler install`, and never scan local host config files to guess a broker URL.
+- **Local agent** (the device or simulator is attached to the machine you run on): run `lease`, `exec`, and `release` locally (see Local iOS selectors and Commands below).
+- **Device-host helper** (you run on the owner's Mac that lends or shares its phone): help the owner with the Host quickstart (`lend setup` for click-to-lend, or Pool mode `provider` commands for an always-on daemon). Only the owner grants, approves, denies, or confirms `shared_uid`, so an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 
 ## Remote Caller playbook (cloud executor agent)
 
-Default to **click-to-lend (`borrow`)** whenever you are working with a human who has an Android phone on their Mac (no host daemon, no share card, and no executor enrollment are needed). You generate one single-use link, send it **1:1** to the owner, and wait for them to pick a phone and click Grant. (If the owner runs an always-on Pool mode host daemon instead, use the Pool mode playbook below.)
+Default to click-to-lend (`borrow`) whenever you work with a human who has an Android phone on their Mac. No host daemon, share card, or executor enrollment is needed. (Use the Pool mode playbook below only if the owner runs an always-on `provider serve` daemon and gives you a share card.)
 
-1. **Inputs.** You need only the team's relay broker URL (`DEVICE_SLOT_BROKER`, or `--broker <url>`). No host id, host public key, or `provider share` card is required for `borrow`.
-2. **Preflight.** Check that `device-slot version` and `adb version` run.
-3. **One live process.** Start the task as one background or resumable job, with `--json` before `borrow` so the invitation event stays one JSON line even under a PTY:
+1. **Get the broker URL.** Prefer a broker URL given in the user's current turn, else `$DEVICE_SLOT_BROKER`. If neither is present, ask the user once immediately. Never probe host commands or scan local host config files to guess a broker URL. Always bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation (or pass it directly to `--broker`) so a user-supplied URL overrides any inherited shell variable.
+2. **Start one background holder directly.** Skip `device-slot version`, `adb version`, and network checks on the happy path (check them only after an error). Start one background or resumable job with `--json` before `borrow` so the `lend_link` event stays one JSON line on stderr even under a PTY:
+   - Interactive or multi-step work (when the user asks to open a link or borrow a device):
+     ```sh
+     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --hold
+     ```
+   - One bounded, self-contained command already given by the user:
 
-   <!-- playbook-example -->
-   ```sh
-   device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl <ttl> \
-     -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
-   ```
+     <!-- playbook-example -->
+     ```sh
+     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl <ttl> \
+       -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
+     ```
 
-   - Read stderr until the first JSON line with `"event":"lend_link"`. Opening the rendezvous can take a few seconds; do not treat a short silence as failure.
-   - **Send the link 1:1** to the phone owner — never post a lend link in a shared channel (anyone who reads the link before the owner can race the single-use rendezvous and offer a fake device).
-   - Immediately send the owner the event's `web_url` as a Markdown link, together with `caller_fingerprint` and `offer_expires_at` so they can compare the fingerprint on their lend page before clicking Grant: `[Lend an Android phone](<web_url>)`. One click opens the broker's `/open#v=2&...` page (secrets stay in `#`, never sent to the broker over HTTP), which hands the invitation to `device-slot` on the owner's Mac and opens a local lend page (`127.0.0.1`) showing the fingerprint, requested rights, absolute deadline, and attached physical Android phones.
-   - Fallbacks, in the same 1:1 message: `direct_url` (`device-slot://lend?v=2&...`, for a chat that will not open the https link, or pasted into the Mac's browser), and for a terminal-only host `device-slot lend accept` (paste the link on stdin).
-   - Keep waiting on the same process. Never start a second `borrow` because consent is pending.
-   - If stderr must go to a file, use owner-private scratch (mode 0600) and delete it afterwards.
-4. **Batch or task mode (`borrow --hold`).** Put build, install, launch, and screenshots into that one `borrow -- <cmd>` child so the owner grants once per task, or run `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl <ttl> --hold` in its own background/holder job for interactive multi-step work: after Grant, the holder writes one JSON envelope to stdout with `data.adb_server_socket`, `data.android_serial`, and `data.device_slot_lease` (or `ADB_SERVER_SOCKET=...` / `ANDROID_SERIAL=...` / `DEVICE_SLOT_LEASE=...` in text mode) and **keeps running** to serve the scoped ADB socket. Read those three values from the holder's output and pass them into your separate `adb` commands (same `DEVICE_SLOT_STATE_DIR`/`HOME`), then release promptly with `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. Lends are never renewed (default 15m; owner max defaults to 30m, hard cap 2h). Pass `--rights info` when you only need read-only device state and fixed properties.
-5. **Bounded logs.** Never run an unbounded `adb logcat` or `adb shell logcat` over a remote session: an open stream keeps the metered relay data path busy and holds the lease until its TTL.
-   - Take snapshots: `adb logcat -d -t 200`, or `adb logcat -c` before the repro and `adb logcat -d -t 500` after it.
-   - Only where `timeout` exists, follow a stream for a fixed time: `timeout 15s adb logcat --pid="$PID"`.
-   - Bound any retry loop too.
-6. **Inside the child (or `--hold` shell).** Rely on the injected `ANDROID_SERIAL` and `ADB_SERVER_SOCKET` (for `--hold`, passed explicitly from the holder's `data.adb_server_socket` and `data.android_serial`). `borrow` always serves stock `adb` through a per-lease `0500` scoped adapter socket, so never unset or override `ADB_SERVER_SOCKET`. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`. Under `debug` rights, `adb forward`, `adb reverse`, and DevTools are refused.
-7. **Errors.** Owner Cancel (or closing/reloading the lend page before Grant) keeps the invitation unconsumed and `borrow` continues waiting on the same link until Grant, Deny, or `offer_expires_at`. Once a lend is active: `borrow --hold` always reports termination (`owner_revoked` from Stop / `lend stop`, `expired`, `disconnected`, or `caller_released`) on stderr as one JSON `{"event":"borrow_ended","cause":"..."}` line and exits `0`; `borrow -- <cmd>` emits `borrow_ended` on stderr only on abnormal termination (`owner_revoked`, `expired`, `disconnected`) or an unconfirmed release (`release_confirmed: false`) and otherwise exits with the child's exit status without emitting `borrow_ended`. Pre-grant and CLI failures return a JSON error envelope — branch on `error.code`:
-   - `lease_not_approved` (exit 3): the owner explicitly denied the request (or local caller interrupt cancelled `borrow` before Grant). Stop and ask.
-   - `device_code_expired` (exit 3): the invitation expired before Grant (including after Cancel or tab close). Ask first, then start one fresh `borrow` (or request) and say it replaces the old link.
-   - `approval_binding_failed` / `ticket_invalid` (exit 3): cryptographic verification failed; stop and verify the broker URL, fingerprint, or share card with the owner.
-   - `capability_unsupported` (exit 5): remote emulators, remote iOS, or unsupported transport/rights flags fail closed; a physical Android phone is required.
-   - `service_not_allowed` (exit 6): forward, reverse, DevTools, or a disallowed ADB service was attempted under the granted rights.
-   - `broker_unreachable` (exit 1): relay could not be reached; retry later.
-   - `preempted` / `lease_expired` (exit 5): Pool mode (`exec --device-code` / `lease` / `renew`) revocation or expiry (for `borrow`, inspect `borrow_ended.cause` on stderr instead).
-   - `executor_isolation_unverified` / `slot_not_enrolled` / `capability_not_trusted` / `no_free_slot` / `held_by_other`: Pool mode (`exec --device-code`) errors — give the owner the `provider enroll` line, do not raise `--profile full` on your own, and never take over another owner's lease.
-8. **On-device prompts.** `adb install` failing with `INSTALL_FAILED_USER_RESTRICTED` is the phone refusing the install, not the lend grant: often an unanswered USB-install confirmation on its screen, sometimes a device policy that forbids installs. Do not retry in a loop. Ask the owner to check the phone (allow the install on its screen, or turn on its "Install via USB" developer option). Once your `borrow -- <cmd>` child has exited (or you called `borrow release`), the lend is gone: a retry is one fresh `borrow` that the owner grants again.
-9. **Never.** Never post a lend link in a shared channel, write a ticket or invitation seed to disk, run `auth login` on a disposable shared worker, pass `--yes` as consent, or grant/approve on the host's behalf.
+   Pass `--rights info` when you only need read-only device state and fixed properties.
+3. **Send `lend_link` 1:1 immediately.** Read stderr until the first JSON line with `"event":"lend_link"` (opening the rendezvous can take a few seconds). **Send the link 1:1** to the phone owner, never in a shared channel (anyone who reads the link first can race the single-use rendezvous and offer a fake device). Include ONLY three items in the first message so it stays clean for humans:
+   - The clickable `web_url` Markdown link: `[Lend an Android phone](<web_url>)`
+   - `caller_fingerprint` (so the owner can compare it on their local lend page before clicking Grant)
+   - `offer_expires_at`
+
+   Send `direct_url` (`device-slot://lend?v=2&...`) or the terminal fallback (`device-slot lend accept`, pasting the link on stdin) only if the owner says the web link did not open.
+4. **Wait automatically on the same holder.** Keep reading the same process's output; the owner does not need to reply after clicking Grant. For `borrow --hold`, as soon as stdout emits `data.adb_server_socket`, `data.android_serial`, and `data.device_slot_lease` (with `data.expires_at`), confirm the lease and its expiry time to the user and proceed with your `adb` commands using those exact values (`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`) under the same `DEVICE_SLOT_STATE_DIR` and `HOME`. When done, bind `DEVICE_SLOT_LEASE` to this holder's `data.device_slot_lease` in the release shell (or pass that exact ID to `--lease`) and run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. For `borrow -- <cmd>`, the command runs automatically after Grant and releases on exit. Lends are never renewed (default 15m; owner max defaults to 30m, hard cap 2h).
+5. **Recover only after explicit exit.** Reuse the same holder while waiting and never start a second `borrow` while the first is still running (`borrow` reconnects across transient broker drops until `offer_expires_at`, and Owner Cancel or closing/reloading the lend page keeps the invitation waiting on the same link). Decide whether to retry only after the process exits with a concrete error. On `device_code_expired`, stop and wait for the user to ask to reopen before starting one fresh `borrow`.
+
+### Rules
+
+- **Bounded logs.** Never run an unbounded `adb logcat` or `adb shell logcat` over a remote session: an open stream keeps the metered relay data path busy and holds the lease until its TTL. Take snapshots (`adb logcat -d -t 200`, or `adb logcat -c` before the repro and `adb logcat -d -t 500` after it), or where `timeout` exists, follow a stream for a fixed time (`timeout 15s adb logcat --pid="$PID"`). Bound retry loops too.
+- **Scoped ADB socket.** Rely on `ANDROID_SERIAL` and `ADB_SERVER_SOCKET` (injected for `borrow -- <cmd>`, or passed explicitly from `data.android_serial` and `data.adb_server_socket` for `--hold`). `borrow` always serves stock `adb` through a per-lease `0500` scoped adapter socket, so never unset or override `ADB_SERVER_SOCKET`. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`. Under `debug` rights, `adb forward`, `adb reverse`, and DevTools are refused.
+- **Secrets and consent.** Never post a lend link in a shared channel, write a ticket or invitation seed to disk, run `auth login` on a disposable shared worker, pass `--yes` as consent, or grant/approve on the host's behalf. If stderr must go to a file, use owner-private scratch (mode 0600) and delete it afterwards.
+
+### Troubleshooting and errors
+
+- **Preflight and connectivity diagnostics (run only after an error).** Only when `borrow` or an in-lease `adb` command fails, check `device-slot version`, `adb version`, and reachability of the broker URL from the executor before retrying.
+- **On-device prompts (`INSTALL_FAILED_USER_RESTRICTED`).** `adb install` failing with `INSTALL_FAILED_USER_RESTRICTED` is the phone refusing the install, not the lend grant: often an unanswered USB-install confirmation on its screen, sometimes a device policy that forbids installs. Do not retry in a loop. Ask the owner to check the phone (allow the install on its screen, or turn on its "Install via USB" developer option). Once your `borrow -- <cmd>` child has exited (or you called `borrow release`), the lend is gone: a retry is one fresh `borrow` that the owner grants again.
+- **Active-lend termination (`borrow_ended`).** Once a lend is active, `borrow --hold` always reports termination (`owner_revoked` from Stop / `lend stop`, `expired`, `disconnected`, or `caller_released`) on stderr as one JSON `{"event":"borrow_ended","cause":"..."}` line and exits `0`. `borrow -- <cmd>` emits `borrow_ended` on stderr only on abnormal termination (`owner_revoked`, `expired`, `disconnected`) or an unconfirmed release (`release_confirmed: false`) and otherwise exits with the child's exit status without emitting `borrow_ended`.
+
+**Errors.** Pre-grant and CLI failures return a JSON error envelope; branch on `error.code`:
+- `lease_not_approved` (exit 3): the owner explicitly denied the request (or local caller interrupt cancelled `borrow` before Grant). Stop and ask.
+- `device_code_expired` (exit 3): the invitation expired before Grant (including after Cancel or tab close). Wait for the user to ask to reopen, then start one fresh `borrow` (or request) and say it replaces the old link.
+- `approval_binding_failed` / `ticket_invalid` (exit 3): cryptographic verification failed; stop and verify the broker URL, fingerprint, or share card with the owner.
+- `capability_unsupported` (exit 5): remote emulators, remote iOS, or unsupported transport/rights flags fail closed; a physical Android phone is required.
+- `service_not_allowed` (exit 6): forward, reverse, DevTools, or a disallowed ADB service was attempted under the granted rights.
+- `broker_unreachable` (exit 1): relay could not be reached; verify the broker URL or retry after the holder exits.
+- `preempted` / `lease_expired` (exit 5): Pool mode (`exec --device-code` / `lease` / `renew`) revocation or expiry (for `borrow`, inspect `borrow_ended.cause` on stderr instead).
+- `executor_isolation_unverified` / `slot_not_enrolled` / `capability_not_trusted` / `no_free_slot` / `held_by_other`: Pool mode (`exec --device-code`) errors. Give the owner the `provider enroll` line, do not raise `--profile full` on your own, and never take over another owner's lease.
 
 ### Pool mode Caller playbook (v1 always-on host daemon)
 
@@ -66,7 +78,7 @@ device-slot --json exec --device-code --transport relay \
 - Read stderr until the first line with `"event":"approval_required"`.
 - Immediately send the owner `approve_web_url` as a Markdown link, with `code` and `expires_at` so they can match the request: `[Approve device-slot request <request_id>](<approve_web_url>)`.
 - Fallbacks, in the same message: the `approve_url` (`device-slot://approve?...`, for a chat that will not open the https link, or pasted into the Mac's browser), and for the host's terminal `device-slot provider approve <request_id>`. A notice without `approve_web_url` means the broker URL is not share-safe; send `approve_url` instead.
-- Apply the same batching, bounded logcat, `ADB_SERVER_SOCKET`, and on-device prompt rules from the playbook above.
+- Apply the same bounded logcat, `ADB_SERVER_SOCKET`, and on-device prompt rules from Rules and Troubleshooting above.
 
 ## Local iOS selectors and exports
 

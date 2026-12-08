@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -1771,5 +1772,70 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	_ = tr.Close()
 	if err := <-wDone; err != nil {
 		t.Fatalf("worker err: %v", err)
+	}
+}
+
+// S3 regression: anchor the offer DualDeadline BEFORE OnRIDLocked so a slow
+// browser launch combined with a backward wall-clock step cannot extend the
+// monotonic offer budget or dial the broker after expiry.
+func TestWorkerAnchorsOfferDualDeadlineBeforeOnRIDLocked(t *testing.T) {
+	var brokerHits atomic.Int32
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		brokerHits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer brokerSrv.Close()
+	brokerURL := brokerSrv.URL + "/slot"
+
+	stateDir := shortWorkerDir(t, "ds-lw-s3dl-")
+	baseWall := time.Now().UTC().Truncate(time.Second)
+	var clockMu sync.Mutex
+	curWall := baseWall
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curWall
+	}
+	var monoNs atomic.Int64
+	nowMono := func() time.Duration { return time.Duration(monoNs.Load()) }
+
+	// Invitation expires in 2 seconds (plus ProviderClockSkew => 62s budget;
+	// pick expiresAt = baseWall - ProviderClockSkew + 2s so only 2s remain).
+	sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, baseWall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := sec.Invitation()
+	inv.ExpiresAtUnix = baseWall.Add(-lend.ProviderClockSkew + 2*time.Second).Unix()
+
+	var cleaned atomic.Bool
+	_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		StateDir:          stateDir,
+		ConfiguredBrokers: []string{brokerURL},
+		Now:               nowFn,
+		NowMono:           nowMono,
+		DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+		DialUpstream:      func(context.Context) (net.Conn, error) { return nil, io.EOF },
+		StartControl:      startTestControl,
+		Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
+			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+		}),
+		OnRIDLocked: func(context.Context, string) (func(), error) {
+			// Advance monotonic clock past the 2s budget while stepping wall clock backward 5s!
+			monoNs.Add(int64(5 * time.Second))
+			clockMu.Lock()
+			curWall = curWall.Add(-5 * time.Second)
+			clockMu.Unlock()
+			return func() { cleaned.Store(true) }, nil
+		},
+	})
+	if werr == nil || envelope.As(werr).Code != envelope.CodeDeviceCodeExpired {
+		t.Fatalf("RunWorker after monotonic expiry in OnRIDLocked = %v, want device_code_expired", werr)
+	}
+	if brokerHits.Load() != 0 {
+		t.Fatalf("broker received %d request(s) after monotonic offer expiry during OnRIDLocked, want 0", brokerHits.Load())
+	}
+	if !cleaned.Load() {
+		t.Fatal("OnRIDLocked cleanup was not executed")
 	}
 }

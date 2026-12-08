@@ -796,8 +796,22 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	}
 
 	// Fast-fail expired clock or untrusted broker before spawning discovery,
-	// loopback UI, or network activity.
+	// loopback UI, or network activity. When an already-expired invitation link
+	// matches a configured trusted broker in --gui mode, allow owner-private
+	// reopen of a still-active local worker for that rid (whose granted lease
+	// outlives the offer window) with zero broker request or new listener.
 	if cerr := lend.ValidateProviderClock(inv.ExpiresAtUnix, env.Now()); cerr != nil {
+		if guiMode && envelope.As(cerr).Code == envelope.CodeDeviceCodeExpired {
+			if _, merr := lend.MatchConfiguredBroker(inv.BrokerURL, cfg.Brokers); merr == nil {
+				if rerr := reopenExistingRIDOnce(workerCtx, stateDir, inv.RID, svc.mac); rerr == nil {
+					return ok(lend.WorkerResult{
+						Broker:        inv.BrokerURL,
+						TerminalCause: "reopened",
+						Detail:        "reopened existing lend page",
+					})
+				}
+			}
+		}
 		if guiMode {
 			showLendPrecheckFailureDialog(svc.mac, env.Program, false, cerr)
 		}
@@ -818,7 +832,10 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	ownerName := resolveApprover(env, "")
 	selfPID := mgr.Proc.SelfPID()
 
-	var guiSess *guiLendSession
+	var (
+		guiSess     *guiLendSession
+		onRIDLocked func(context.Context, string) (func(), error)
+	)
 	startControl := func(sDir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
 		return adbadapter.StartControlServer(sDir, leaseID, fence, onRevoke)
 	}
@@ -826,6 +843,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		guiSess = newGUILendSession(env, svc.mac, stateDir, cfg, adbPort, selfPID, mgr.Proc.Alive, cancelWorker)
 		presenter = guiSess
 		startControl = guiSess.startControl
+		onRIDLocked = guiSess.onRIDLocked
 		defer func() {
 			guiSess.stopKeepAwake()
 			guiSess.closeUI()
@@ -893,11 +911,24 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		NowMono:          svc.nowMono,
 		SelfPID:          selfPID,
 		PIDAlive:         mgr.Proc.Alive,
+		OnRIDLocked:      onRIDLocked,
 		OnGrantActivated: onActivated,
 	})
 	if guiSess != nil {
-		if openErr := guiSess.browserOpenErr(); openErr != nil {
+		if openErr := guiSess.browserOpenErr(); openErr != nil && envelope.As(err).Code != envelope.CodeDeviceCodeExpired {
 			err = openErr
+		} else if !guiSess.startedUI() && lend.IsRIDLocked(err) {
+			if rerr := reopenExistingRID(workerCtx, stateDir, inv.RID, svc.mac); rerr == nil {
+				return ok(lend.WorkerResult{
+					Broker:        inv.BrokerURL,
+					TerminalCause: "reopened",
+					Detail:        "reopened existing lend page",
+				})
+			} else if envelope.As(rerr).Code != envelope.CodeResourceLocked {
+				err = rerr
+			}
+		} else if guiSess.wasCancelledConnecting() && err != nil && envelope.As(err).Code != envelope.CodeDeviceCodeExpired {
+			err = envelope.New(envelope.CodeLeaseNotApproved, "lend request cancelled before grant")
 		}
 		guiSess.finish(res, err)
 	}
@@ -931,6 +962,9 @@ func readSingleStdinLine(r io.Reader) (string, error) {
 
 func textLendAccept(d any) string {
 	r := d.(lend.WorkerResult)
+	if r.TerminalCause == "reopened" {
+		return "reopened existing lend page"
+	}
 	return fmt.Sprintf("lend ended (%s): serial=%s lease=%s fence=%d rights=%s", r.TerminalCause, r.Serial, r.LeaseID, r.Fence, r.Rights)
 }
 

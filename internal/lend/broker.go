@@ -13,11 +13,24 @@
 package lend
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/relayproto"
 )
+
+// errRedirectsDisabled marks the intentional no-redirect refusal so re-entry
+// logic recognizes it as permanent while callers still observe the public
+// CodeBrokerUnreachable envelope.
+var errRedirectsDisabled = errors.New("broker HTTP/WebSocket redirects are disabled")
+
+type redirectRefusedError struct {
+	env *envelope.Error
+}
+
+func (e redirectRefusedError) Error() string   { return e.env.Error() }
+func (e redirectRefusedError) Unwrap() []error { return []error{e.env, errRedirectsDisabled} }
 
 // NormalizeBrokerURL validates raw under CheckShareBrokerURL and returns the
 // exact canonical origin + prefix carried in the v2 invitation's `b` field.
@@ -58,7 +71,9 @@ func NoRedirectHTTPClient(base *http.Client) *http.Client {
 		c = *base
 	}
 	c.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return envelope.New(envelope.CodeBrokerUnreachable, "broker HTTP/WebSocket redirects are disabled")
+		return redirectRefusedError{
+			env: envelope.New(envelope.CodeBrokerUnreachable, "broker HTTP/WebSocket redirects are disabled"),
+		}
 	}
 	return &c
 }

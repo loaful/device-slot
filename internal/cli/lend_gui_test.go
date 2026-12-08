@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -24,19 +26,20 @@ import (
 )
 
 type fakeGUIMacTools struct {
-	mu                sync.Mutex
-	openedURLs        []string
-	openArgvs         [][]string
-	openedCh          chan string
-	infoDialogs       []string
-	caffeinateArgvs   [][]string
-	caffeinateCalls   atomic.Int32
-	caffeinateActive  atomic.Int32
-	caffeinateStopCh  chan struct{}
-	caffeinateInstant bool
-	caffeinateErr     error
-	caffeinateEntered chan struct{}
-	caffeinateGate    chan struct{}
+	mu                   sync.Mutex
+	openedURLs           []string
+	openArgvs            [][]string
+	openedCh             chan string
+	openHoldUntilCtxDone bool
+	infoDialogs          []string
+	caffeinateArgvs      [][]string
+	caffeinateCalls      atomic.Int32
+	caffeinateActive     atomic.Int32
+	caffeinateStopCh     chan struct{}
+	caffeinateInstant    bool
+	caffeinateErr        error
+	caffeinateEntered    chan struct{}
+	caffeinateGate       chan struct{}
 }
 
 func newFakeGUIMacTools() *fakeGUIMacTools {
@@ -114,10 +117,15 @@ func (f *fakeGUIMacTools) RunWithInput(ctx context.Context, stdin io.Reader, too
 		f.mu.Lock()
 		f.openedURLs = append(f.openedURLs, u)
 		f.openArgvs = append(f.openArgvs, append([]string{tool}, args...))
+		hold := f.openHoldUntilCtxDone
 		f.mu.Unlock()
 		select {
 		case f.openedCh <- u:
 		default:
+		}
+		if hold {
+			<-ctx.Done()
+			return cli.MacToolResult{Exit: 1, Stderr: ctx.Err().Error()}, ctx.Err()
 		}
 		return cli.MacToolResult{Stdout: "opened\n"}, nil
 	}
@@ -189,30 +197,53 @@ func guiExchangeBoot(t *testing.T, client *http.Client, launchURL string) (origi
 	return origin, out.Token
 }
 
-func guiGetState(t *testing.T, client *http.Client, origin, token string, waitVer uint64) lendui.StateSnapshot {
-	t.Helper()
+func guiGetStateErr(client *http.Client, origin, token string, waitVer uint64) (lendui.StateSnapshot, error) {
 	u := origin + "/api/state"
 	if waitVer > 0 {
 		u += "?wait_version=" + strconv.FormatUint(waitVer, 10)
 	}
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
-		t.Fatal(err)
+		return lendui.StateSnapshot{}, err
 	}
 	req.Header.Set(lendui.HeaderSessionToken, token)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return lendui.StateSnapshot{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("GET %s = %d: %s", u, resp.StatusCode, body)
+		return lendui.StateSnapshot{}, fmt.Errorf("GET %s = %d: %s", u, resp.StatusCode, body)
 	}
 	var snap lendui.StateSnapshot
 	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		return lendui.StateSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func guiGetState(t *testing.T, client *http.Client, origin, token string, waitVer uint64) lendui.StateSnapshot {
+	t.Helper()
+	snap, err := guiGetStateErr(client, origin, token, waitVer)
+	if err != nil {
 		t.Fatal(err)
+	}
+	return snap
+}
+
+func guiWaitPending(t *testing.T, client *http.Client, origin, token string) lendui.StateSnapshot {
+	t.Helper()
+	snap := guiGetState(t, client, origin, token, 0)
+	for i := 0; i < 20 && snap.Phase == lendui.PhaseConnecting; i++ {
+		if len(snap.Devices) != 0 || snap.CallerLabel != "" || snap.CallerFingerprint != "" || snap.AdvisoryCommand != "" {
+			t.Fatalf("connecting snapshot leaked pre-auth data: %+v", snap)
+		}
+		snap = guiGetState(t, client, origin, token, snap.Version)
+	}
+	if snap.Phase != lendui.PhasePending {
+		t.Fatalf("expected pending phase after connecting, got %+v", snap)
 	}
 	return snap
 }
@@ -340,9 +371,15 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 
 	browser := &http.Client{Timeout: 5 * time.Second}
 	origin, tok1 := guiExchangeBoot(t, browser, launchURL1)
-	snap := guiGetState(t, browser, origin, tok1, 0)
+	snap := guiWaitPending(t, browser, origin, tok1)
 	if snap.Phase != lendui.PhasePending || !snap.KeepAwakeDefault || len(snap.Devices) != 1 || snap.Devices[0].Serial != "USB-GUI-1" || snap.Devices[0].State != "unauthorized" {
 		t.Fatalf("unexpected initial pending snapshot: %+v", snap)
+	}
+	mac.mu.Lock()
+	openedCount := len(mac.openedURLs)
+	mac.mu.Unlock()
+	if openedCount != 1 {
+		t.Fatalf("expected single browser tab open across connecting->pending, got %d", openedCount)
 	}
 	if mac.caffeinateCalls.Load() != 0 {
 		t.Fatalf("caffeinate started before Grant")
@@ -537,7 +574,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		launchURL := <-mac.openedCh
 		browser := &http.Client{Timeout: 8 * time.Second}
 		origin, tok := guiExchangeBoot(t, browser, launchURL)
-		snap := guiGetState(t, browser, origin, tok, 0)
+		snap := guiWaitPending(t, browser, origin, tok)
 		if snap.KeepAwakeDefault {
 			t.Fatal("expected keep_awake_default=false from lend/config.json")
 		}
@@ -577,16 +614,42 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 			t.Fatalf("caffeinate ran despite keep_awake=false")
 		}
 
-		endedCh := make(chan lendui.StateSnapshot, 1)
+		type pollResult struct {
+			snap lendui.StateSnapshot
+			err  error
+		}
+		endedCh := make(chan pollResult, 1)
 		go func() {
-			endedCh <- guiGetState(t, browser, origin, tok, actSnap.Version)
+			cur := actSnap
+			for i := 0; i < 6; i++ {
+				s, perr := guiGetStateErr(browser, origin, tok, cur.Version)
+				if perr != nil {
+					endedCh <- pollResult{err: perr}
+					return
+				}
+				cur = s
+				if s.Phase == lendui.PhaseEnded {
+					endedCh <- pollResult{snap: s}
+					return
+				}
+			}
+			endedCh <- pollResult{snap: cur}
 		}()
 		time.Sleep(40 * time.Millisecond)
 		if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {
 			t.Fatalf("NotifyCallerReleased: %v", err)
 		}
 
-		endedSnap := <-endedCh
+		var endedSnap lendui.StateSnapshot
+		select {
+		case res := <-endedCh:
+			if res.err != nil {
+				t.Fatalf("long-poll for caller_released: %v", res.err)
+			}
+			endedSnap = res.snap
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for caller_released snapshot")
+		}
 		if endedSnap.Phase != lendui.PhaseEnded || endedSnap.TerminalCause != lend.CauseCallerReleased {
 			t.Fatalf("caller-released page snapshot = %+v", endedSnap)
 		}
@@ -651,7 +714,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		launchURL := <-mac.openedCh
 		browser := &http.Client{Timeout: 5 * time.Second}
 		origin, tok := guiExchangeBoot(t, browser, launchURL)
-		snap := guiGetState(t, browser, origin, tok, 0)
+		snap := guiWaitPending(t, browser, origin, tok)
 		if len(snap.Devices) != 1 || snap.Devices[0].SelectionToken == "" {
 			t.Fatalf("missing selection_token: %+v", snap)
 		}
@@ -745,7 +808,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		launchURL := <-mac.openedCh
 		browser := &http.Client{Timeout: 5 * time.Second}
 		origin, tok := guiExchangeBoot(t, browser, launchURL)
-		snap := guiGetState(t, browser, origin, tok, 0)
+		snap := guiWaitPending(t, browser, origin, tok)
 		if code, _ := guiPostJSON(t, browser, origin, tok, "/api/grant", `{"serial":"USB-GUI-KAF","selection_token":"`+snap.Devices[0].SelectionToken+`","rights":"debug","ttl_sec":120,"keep_awake":true}`); code != http.StatusOK {
 			t.Fatalf("grant status = %d", code)
 		}
@@ -924,7 +987,7 @@ func TestLendAcceptGUITabCloseBeforeGrantAndPlatformGates(t *testing.T) {
 	u := <-macExp.openedCh
 	browser := &http.Client{Timeout: 5 * time.Second}
 	origin, tok := guiExchangeBoot(t, browser, u)
-	_ = guiGetState(t, browser, origin, tok, 0)
+	_ = guiWaitPending(t, browser, origin, tok)
 	// Tab closes (sends nothing!) -> advance monotonic + wall clock past offer deadline + skew.
 	clockMu.Lock()
 	curTime = curTime.Add(3 * time.Minute)
@@ -942,5 +1005,944 @@ func TestLendAcceptGUITabCloseBeforeGrantAndPlatformGates(t *testing.T) {
 	}
 	if _, err := browser.Get(origin + "/"); err == nil {
 		t.Fatal("listener stayed open after offer expiry")
+	}
+}
+
+func TestLendAcceptGUIConnectingPrePickerErrorsAndCancel(t *testing.T) {
+	t.Run("broker_unreachable_in_loopback_page", func(t *testing.T) {
+		dead := httptest.NewServer(http.NotFoundHandler())
+		brokerURL := dead.URL + "/slot"
+		dead.Close()
+
+		state := shortCLIDir(t, "ds-lbu-st-")
+		home := shortCLIDir(t, "ds-lbu-hm-")
+		if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+			t.Fatal(err)
+		}
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": home}
+		mac := newFakeGUIMacTools()
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := sec.DirectURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		workerDone := make(chan int, 1)
+		go func() {
+			workerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "lend", "accept", "--gui"},
+				Getenv:  func(k string) string { return envMap[k] },
+				Environ: func() []string { return nil },
+				Home:    home,
+				Cwd:     home,
+				ADB:     &dynamicFakeADB{},
+				Mac:     mac,
+				Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			})
+		}()
+
+		var launchURL string
+		select {
+		case launchURL = <-mac.openedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for connecting loopback page launch")
+		}
+
+		browser := &http.Client{Timeout: 5 * time.Second}
+		origin, tok := guiExchangeBoot(t, browser, launchURL)
+		snap := guiGetState(t, browser, origin, tok, 0)
+		for i := 0; i < 10 && snap.Phase == lendui.PhaseConnecting; i++ {
+			snap = guiGetState(t, browser, origin, tok, snap.Version)
+		}
+		if snap.Phase != lendui.PhaseEnded || snap.TerminalCause != "broker_unreachable" {
+			t.Fatalf("broker unreachable page snapshot = %+v, want ended/broker_unreachable", snap)
+		}
+
+		if code := <-workerDone; code == 0 {
+			t.Fatal("expected non-zero exit code for unreachable broker")
+		}
+		mac.mu.Lock()
+		dialogs := len(mac.infoDialogs)
+		opened := len(mac.openedURLs)
+		mac.mu.Unlock()
+		if dialogs != 0 || opened != 1 {
+			t.Fatalf("opened=%d dialogs=%d, want 1/0 (error delivered in loopback page without osascript alert)", opened, dialogs)
+		}
+		if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+			t.Fatalf("leftover control sockets: %v", ents)
+		}
+	})
+
+	t.Run("caller_gone_in_loopback_page", func(t *testing.T) {
+		_, brokerURL := startFakeCLILendBroker(t)
+		state := shortCLIDir(t, "ds-lcg-st-")
+		home := shortCLIDir(t, "ds-lcg-hm-")
+		if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+			t.Fatal(err)
+		}
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": home}
+		mac := newFakeGUIMacTools()
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := sec.DirectURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		workerDone := make(chan int, 1)
+		go func() {
+			workerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "lend", "accept", "--gui"},
+				Getenv:  func(k string) string { return envMap[k] },
+				Environ: func() []string { return nil },
+				Home:    home,
+				Cwd:     home,
+				ADB:     &dynamicFakeADB{},
+				Mac:     mac,
+				Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			})
+		}()
+
+		launchURL := <-mac.openedCh
+		browser := &http.Client{Timeout: 5 * time.Second}
+		origin, tok := guiExchangeBoot(t, browser, launchURL)
+		snap := guiGetState(t, browser, origin, tok, 0)
+		for i := 0; i < 10 && snap.Phase == lendui.PhaseConnecting; i++ {
+			snap = guiGetState(t, browser, origin, tok, snap.Version)
+		}
+		if snap.Phase != lendui.PhaseEnded || snap.TerminalCause != "caller_gone" {
+			t.Fatalf("caller gone page snapshot = %+v, want ended/caller_gone", snap)
+		}
+		if code := <-workerDone; code == 0 {
+			t.Fatal("expected non-zero exit code for caller gone")
+		}
+		mac.mu.Lock()
+		dialogs := len(mac.infoDialogs)
+		mac.mu.Unlock()
+		if dialogs != 0 {
+			t.Fatalf("expected 0 osascript alerts when caller gone delivered in loopback page, got %d", dialogs)
+		}
+		if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+			t.Fatalf("leftover control sockets: %v", ents)
+		}
+	})
+
+	t.Run("tls_pin_failure_in_loopback_page", func(t *testing.T) {
+		_, brokerURL := startFakeCLILendBroker(t)
+		state := shortCLIDir(t, "ds-ltls-st-")
+		home := shortCLIDir(t, "ds-ltls-hm-")
+		if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+			t.Fatal(err)
+		}
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": home}
+		mac := newFakeGUIMacTools()
+
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherSec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := sec.DirectURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Rogue caller serves the same rid with a mismatched Ed25519 key -> triggers TLS 1.3 pin failure.
+		rogueSec := *sec
+		rogueSec.CallerPriv = otherSec.CallerPriv
+		rogueOffer, err := lend.NewCallerOffer(&rogueSec, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting := make(chan struct{}, 2)
+		rogueOffer.OnWaiting = func() {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		}
+		octx, ocancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer ocancel()
+		go func() { _, _ = rogueOffer.WaitForGrant(octx, nil) }()
+		<-waiting
+
+		workerDone := make(chan int, 1)
+		go func() {
+			workerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "lend", "accept", "--gui"},
+				Getenv:  func(k string) string { return envMap[k] },
+				Environ: func() []string { return nil },
+				Home:    home,
+				Cwd:     home,
+				ADB:     &dynamicFakeADB{},
+				Mac:     mac,
+				Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			})
+		}()
+
+		launchURL := <-mac.openedCh
+		browser := &http.Client{Timeout: 5 * time.Second}
+		origin, tok := guiExchangeBoot(t, browser, launchURL)
+		snap := guiGetState(t, browser, origin, tok, 0)
+		for i := 0; i < 10 && snap.Phase == lendui.PhaseConnecting; i++ {
+			snap = guiGetState(t, browser, origin, tok, snap.Version)
+		}
+		if snap.Phase != lendui.PhaseEnded || snap.TerminalCause != "tls_pin_failed" {
+			t.Fatalf("tls pin failure snapshot = %+v, want ended/tls_pin_failed", snap)
+		}
+		if code := <-workerDone; code == 0 {
+			t.Fatal("expected non-zero exit code for TLS pin mismatch")
+		}
+		mac.mu.Lock()
+		dialogs := len(mac.infoDialogs)
+		mac.mu.Unlock()
+		if dialogs != 0 {
+			t.Fatalf("expected 0 osascript alerts on TLS pin failure, got %d", dialogs)
+		}
+		if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+			t.Fatalf("leftover control sockets: %v", ents)
+		}
+	})
+
+	t.Run("connecting_409_and_cancel_aborts_cleanly", func(t *testing.T) {
+		dialReached := make(chan struct{}, 1)
+		releaseDial := make(chan struct{})
+		slowBroker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case dialReached <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseDial:
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer func() {
+			close(releaseDial)
+			slowBroker.Close()
+		}()
+		brokerURL := slowBroker.URL + "/slot"
+
+		state := shortCLIDir(t, "ds-lcx-st-")
+		home := shortCLIDir(t, "ds-lcx-hm-")
+		if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+			t.Fatal(err)
+		}
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": home}
+		mac := newFakeGUIMacTools()
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := sec.DirectURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		workerDone := make(chan struct {
+			code int
+			out  string
+		}, 1)
+		go func() {
+			var out bytes.Buffer
+			code := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "lend", "accept", "--gui"},
+				Getenv:  func(k string) string { return envMap[k] },
+				Environ: func() []string { return nil },
+				Home:    home,
+				Cwd:     home,
+				ADB:     &dynamicFakeADB{},
+				Mac:     mac,
+				Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: &bytes.Buffer{}},
+			})
+			workerDone <- struct {
+				code int
+				out  string
+			}{code: code, out: out.String()}
+		}()
+
+		launchURL := <-mac.openedCh
+		<-dialReached
+
+		browser := &http.Client{Timeout: 5 * time.Second}
+		origin, tok := guiExchangeBoot(t, browser, launchURL)
+		snap := guiGetState(t, browser, origin, tok, 0)
+		if snap.Phase != lendui.PhaseConnecting || len(snap.Devices) != 0 || snap.CallerLabel != "" || snap.CallerFingerprint != "" {
+			t.Fatalf("unexpected connecting snapshot: %+v", snap)
+		}
+		for _, tc := range []struct {
+			path string
+			body string
+		}{
+			{"/api/grant", `{"serial":"USB-1","selection_token":"tok","rights":"debug","ttl_sec":120}`},
+			{"/api/deny", `{}`},
+			{"/api/refresh", `{}`},
+			{"/api/stop", `{}`},
+		} {
+			code, _ := guiPostJSON(t, browser, origin, tok, tc.path, tc.body)
+			if code != http.StatusConflict {
+				t.Fatalf("POST %s during connecting = %d, want 409 Conflict", tc.path, code)
+			}
+		}
+
+		// Duplicate click while worker is still in connecting reopens the same loopback page without error dialog.
+		dupMac := newFakeGUIMacTools()
+		var dupOut bytes.Buffer
+		dupCode := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    []string{"--json", "lend", "accept", "--gui"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Environ: func() []string { return nil },
+			Home:    home,
+			Cwd:     home,
+			ADB:     &dynamicFakeADB{},
+			Mac:     dupMac,
+			Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &dupOut, Err: &bytes.Buffer{}},
+		})
+		if dupCode != 0 || !strings.Contains(dupOut.String(), `"terminal_cause":"reopened"`) {
+			t.Fatalf("duplicate click during connecting = (%d, %s), want exit 0 reopened", dupCode, dupOut.String())
+		}
+		dupMac.mu.Lock()
+		dupDialogs := len(dupMac.infoDialogs)
+		dupOpened := append([]string(nil), dupMac.openedURLs...)
+		dupMac.mu.Unlock()
+		if dupDialogs != 0 || len(dupOpened) != 1 {
+			t.Fatalf("duplicate click during connecting opened=%v dialogs=%d, want 1/0", dupOpened, dupDialogs)
+		}
+		dupOrigin, dupTok := guiExchangeBoot(t, browser, dupOpened[0])
+		if dupOrigin != origin {
+			t.Fatalf("reopened connecting origin %q != %q", dupOrigin, origin)
+		}
+		dupSnap := guiGetState(t, browser, dupOrigin, dupTok, 0)
+		if dupSnap.Phase != lendui.PhaseConnecting || len(dupSnap.Devices) != 0 {
+			t.Fatalf("reopened connecting snapshot = %+v", dupSnap)
+		}
+
+		code, cancelSnap := guiPostJSON(t, browser, dupOrigin, dupTok, "/api/cancel", `{}`)
+		if code != http.StatusOK || cancelSnap.Phase != lendui.PhaseEnded || cancelSnap.TerminalCause != "cancelled" {
+			t.Fatalf("POST /api/cancel during connecting = (%d, %+v)", code, cancelSnap)
+		}
+
+		wRes := <-workerDone
+		if wRes.code == 0 || decodeEnv(t, wRes.out).Error.Code != string(envelope.CodeLeaseNotApproved) {
+			t.Fatalf("cancel connecting exit = (%d, %s), want lease_not_approved", wRes.code, wRes.out)
+		}
+		mac.mu.Lock()
+		dialogs := len(mac.infoDialogs)
+		mac.mu.Unlock()
+		if dialogs != 0 {
+			t.Fatalf("expected 0 osascript dialogs on connecting cancel, got %d", dialogs)
+		}
+		if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+			t.Fatalf("leftover control sockets after connecting cancel: %v", ents)
+		}
+	})
+
+	// S2 regression: Cancel accepted by an already-visible connecting page while
+	// the desktop opener child has not returned yet MUST exit as normal
+	// lease_not_approved with zero error dialogs and zero broker requests.
+	t.Run("cancel_during_connecting_while_opener_still_running", func(t *testing.T) {
+		var brokerHits atomic.Int32
+		brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			brokerHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer brokerSrv.Close()
+		brokerURL := brokerSrv.URL + "/slot"
+
+		state := shortCLIDir(t, "ds-ls2-st-")
+		home := shortCLIDir(t, "ds-ls2-hm-")
+		if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+			t.Fatal(err)
+		}
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": home}
+		mac := newFakeGUIMacTools()
+		mac.openHoldUntilCtxDone = true
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := sec.DirectURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		workerDone := make(chan struct {
+			code int
+			out  string
+		}, 1)
+		go func() {
+			var out bytes.Buffer
+			code := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "lend", "accept", "--gui"},
+				Getenv:  func(k string) string { return envMap[k] },
+				Environ: func() []string { return nil },
+				Home:    home,
+				Cwd:     home,
+				ADB:     &dynamicFakeADB{},
+				Mac:     mac,
+				Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: &bytes.Buffer{}},
+			})
+			workerDone <- struct {
+				code int
+				out  string
+			}{code: code, out: out.String()}
+		}()
+
+		launchURL := <-mac.openedCh
+		browser := &http.Client{Timeout: 5 * time.Second}
+		origin, tok := guiExchangeBoot(t, browser, launchURL)
+		code, cancelSnap := guiPostJSON(t, browser, origin, tok, "/api/cancel", `{}`)
+		if code != http.StatusOK || cancelSnap.Phase != lendui.PhaseEnded || cancelSnap.TerminalCause != "cancelled" {
+			t.Fatalf("POST /api/cancel while opener running = (%d, %+v)", code, cancelSnap)
+		}
+
+		wRes := <-workerDone
+		if wRes.code == 0 || decodeEnv(t, wRes.out).Error.Code != string(envelope.CodeLeaseNotApproved) {
+			t.Fatalf("worker exit = (%d, %s), want lease_not_approved", wRes.code, wRes.out)
+		}
+		if brokerHits.Load() != 0 {
+			t.Fatalf("broker received %d hits after connecting cancel, want 0", brokerHits.Load())
+		}
+		mac.mu.Lock()
+		dialogs := len(mac.infoDialogs)
+		mac.mu.Unlock()
+		if dialogs != 0 {
+			t.Fatalf("expected 0 osascript alerts on connecting cancel while opener running, got %d", dialogs)
+		}
+		if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+			t.Fatalf("leftover control sockets: %v", ents)
+		}
+	})
+
+	// S5 regression: offer expiry while desktop opener is still running MUST keep
+	// the authenticated connecting loopback page open for terminal delivery
+	// (200 OK ended/offer_expired), with zero alert dialogs and zero broker requests.
+	t.Run("offer_expiry_during_connecting_while_opener_still_running", func(t *testing.T) {
+		var brokerHits atomic.Int32
+		brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			brokerHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer brokerSrv.Close()
+		brokerURL := brokerSrv.URL + "/slot"
+
+		state := shortCLIDir(t, "ds-ls5-st-")
+		home := shortCLIDir(t, "ds-ls5-hm-")
+		if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+			t.Fatal(err)
+		}
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": state, "HOME": home}
+		baseWall := time.Now().UTC()
+		var clockMu sync.Mutex
+		curWall := baseWall
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curWall
+		}
+		var monoNs atomic.Int64
+		nowMono := func() time.Duration { return time.Duration(monoNs.Load()) }
+
+		mac := newFakeGUIMacTools()
+		mac.openHoldUntilCtxDone = true
+		sec, err := lend.NewCallerSecret(brokerURL, 15*time.Second, baseWall)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, err := sec.DirectURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		workerDone := make(chan struct {
+			code int
+			out  string
+		}, 1)
+		go func() {
+			var out bytes.Buffer
+			code := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "lend", "accept", "--gui"},
+				Getenv:  func(k string) string { return envMap[k] },
+				Environ: func() []string { return nil },
+				Home:    home,
+				Cwd:     home,
+				Now:     nowFn,
+				NowMono: nowMono,
+				ADB:     &dynamicFakeADB{},
+				Mac:     mac,
+				Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: &bytes.Buffer{}},
+			})
+			workerDone <- struct {
+				code int
+				out  string
+			}{code: code, out: out.String()}
+		}()
+
+		launchURL := <-mac.openedCh
+		browser := &http.Client{Timeout: 5 * time.Second}
+		origin, tok := guiExchangeBoot(t, browser, launchURL)
+		initSnap := guiGetState(t, browser, origin, tok, 0)
+		if initSnap.Phase != lendui.PhaseConnecting {
+			t.Fatalf("initial phase = %q, want connecting", initSnap.Phase)
+		}
+
+		type pollRes struct {
+			snap lendui.StateSnapshot
+			err  error
+		}
+		endedCh := make(chan pollRes, 1)
+		go func() {
+			s, perr := guiGetStateErr(browser, origin, tok, initSnap.Version)
+			endedCh <- pollRes{snap: s, err: perr}
+		}()
+		time.Sleep(40 * time.Millisecond)
+
+		// Advance monotonic clock past the offer deadline while opener is still blocked.
+		monoNs.Add(int64(3 * time.Minute))
+
+		select {
+		case res := <-endedCh:
+			if res.err != nil {
+				t.Fatalf("connecting long-poll on offer expiry failed: %v", res.err)
+			}
+			if res.snap.Phase != lendui.PhaseEnded || res.snap.TerminalCause != "offer_expired" {
+				t.Fatalf("offer expiry connecting snapshot = %+v, want ended/offer_expired", res.snap)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for offer_expired snapshot")
+		}
+
+		wRes := <-workerDone
+		if wRes.code != 3 || decodeEnv(t, wRes.out).Error.Code != string(envelope.CodeDeviceCodeExpired) {
+			t.Fatalf("worker exit = (%d, %s), want 3 device_code_expired", wRes.code, wRes.out)
+		}
+		if brokerHits.Load() != 0 {
+			t.Fatalf("broker received %d hits after offer expiry, want 0", brokerHits.Load())
+		}
+		mac.mu.Lock()
+		dialogs := len(mac.infoDialogs)
+		mac.mu.Unlock()
+		if dialogs != 0 {
+			t.Fatalf("expected 0 osascript alerts on offer expiry while connecting page open, got %d", dialogs)
+		}
+		if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+			t.Fatalf("leftover control sockets: %v", ents)
+		}
+	})
+}
+
+func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T) {
+	srv, brokerURL := startFakeCLILendBroker(t)
+	_ = srv
+	adbPort, _ := startFakeCLILendUpstream(t, "USB-DUP-1")
+	state := shortCLIDir(t, "ds-ldup-st-")
+	home := shortCLIDir(t, "ds-ldup-hm-")
+	if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+		t.Fatal(err)
+	}
+	envMap := map[string]string{
+		"DEVICE_SLOT_STATE_DIR": state,
+		"DEVICE_SLOT_ADB_PORT":  adbPort,
+		"HOME":                  home,
+	}
+	dynADB := &dynamicFakeADB{devices: map[string]adb.DeviceInfo{
+		"USB-DUP-1": {Serial: "USB-DUP-1", State: "device", Props: map[string]string{"model": "Pixel_9", "transport_id": "1"}},
+	}}
+
+	sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo dup", lend.CallerOfferOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := sec.DirectURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	waiting := make(chan struct{}, 2)
+	offer.OnWaiting = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	grantCh := make(chan *lend.Grant, 1)
+	go func() {
+		if g, werr := offer.WaitForGrant(ctx, nil); werr == nil {
+			grantCh <- g
+		}
+	}()
+	<-waiting
+
+	mac1 := newFakeGUIMacTools()
+	worker1Done := make(chan int, 1)
+	go func() {
+		worker1Done <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    []string{"--json", "lend", "accept", "--gui"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Environ: func() []string { return nil },
+			Home:    home,
+			Cwd:     home,
+			ADB:     dynADB,
+			Mac:     mac1,
+			Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		})
+	}()
+
+	launchURL1 := <-mac1.openedCh
+	browser := &http.Client{Timeout: 5 * time.Second}
+	origin1, tok1 := guiExchangeBoot(t, browser, launchURL1)
+	pendingSnap := guiWaitPending(t, browser, origin1, tok1)
+
+	// Duplicate click #1 during pending phase -> reopens Worker 1's single loopback page with ZERO error dialog!
+	mac2 := newFakeGUIMacTools()
+	var out2 bytes.Buffer
+	code2 := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+		Argv0:   "device-slot",
+		Args:    []string{"--json", "lend", "accept", "--gui"},
+		Getenv:  func(k string) string { return envMap[k] },
+		Environ: func() []string { return nil },
+		Home:    home,
+		Cwd:     home,
+		ADB:     dynADB,
+		Mac:     mac2,
+		Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out2, Err: &bytes.Buffer{}},
+	})
+	if code2 != 0 || !strings.Contains(out2.String(), `"terminal_cause":"reopened"`) {
+		t.Fatalf("duplicate click during pending = (%d, %s), want exit 0 reopened", code2, out2.String())
+	}
+	mac2.mu.Lock()
+	dialogs2 := len(mac2.infoDialogs)
+	opened2 := append([]string(nil), mac2.openedURLs...)
+	mac2.mu.Unlock()
+	if dialogs2 != 0 || len(opened2) != 1 {
+		t.Fatalf("duplicate click during pending opened=%v dialogs=%d, want 1/0", opened2, dialogs2)
+	}
+	if opened2[0] == launchURL1 {
+		t.Fatal("duplicate reopen reused initial #boot URL")
+	}
+	origin2, tok2 := guiExchangeBoot(t, browser, opened2[0])
+	if origin2 != origin1 {
+		t.Fatalf("reopened pending origin %q != %q", origin2, origin1)
+	}
+	reopenedPending := guiGetState(t, browser, origin2, tok2, 0)
+	if reopenedPending.Phase != lendui.PhasePending || len(reopenedPending.Devices) != 1 {
+		t.Fatalf("reopened pending snapshot = %+v", reopenedPending)
+	}
+
+	// Grant phone -> Worker 1 enters active phase.
+	if stCode, _ := guiPostJSON(t, browser, origin2, tok2, "/api/grant", `{"serial":"USB-DUP-1","selection_token":"`+pendingSnap.Devices[0].SelectionToken+`","rights":"debug","ttl_sec":120,"keep_awake":false}`); stCode != http.StatusOK {
+		t.Fatalf("grant status = %d", stCode)
+	}
+	g := <-grantCh
+	dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
+	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+		ExpectedHostPub:    g.HostPubKey,
+		DisklessX25519Priv: sec.CallerDataPriv,
+	}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := tunnel.NewRemoteSession(g.Ticket, tr)
+	defer rs.Close()
+	defer tr.Close()
+
+	var actSnap lendui.StateSnapshot
+	for i := 0; i < 40; i++ {
+		actSnap = guiGetState(t, browser, origin2, tok2, 0)
+		if actSnap.Phase == lendui.PhaseActive {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if actSnap.Phase != lendui.PhaseActive {
+		t.Fatalf("expected active phase, got %+v", actSnap)
+	}
+
+	// Duplicate click #2 during active phase -> reopens Worker 1's active loopback page with ZERO error dialog!
+	mac3 := newFakeGUIMacTools()
+	var out3 bytes.Buffer
+	code3 := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+		Argv0:   "device-slot",
+		Args:    []string{"--json", "lend", "accept", "--gui"},
+		Getenv:  func(k string) string { return envMap[k] },
+		Environ: func() []string { return nil },
+		Home:    home,
+		Cwd:     home,
+		ADB:     dynADB,
+		Mac:     mac3,
+		Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out3, Err: &bytes.Buffer{}},
+	})
+	if code3 != 0 || !strings.Contains(out3.String(), `"terminal_cause":"reopened"`) {
+		t.Fatalf("duplicate click during active = (%d, %s), want exit 0 reopened", code3, out3.String())
+	}
+	mac3.mu.Lock()
+	dialogs3 := len(mac3.infoDialogs)
+	opened3 := append([]string(nil), mac3.openedURLs...)
+	mac3.mu.Unlock()
+	if dialogs3 != 0 || len(opened3) != 1 {
+		t.Fatalf("duplicate click during active opened=%v dialogs=%d, want 1/0", opened3, dialogs3)
+	}
+	origin3, tok3 := guiExchangeBoot(t, browser, opened3[0])
+	if origin3 != origin1 {
+		t.Fatalf("reopened active origin %q != %q", origin3, origin1)
+	}
+	reopenedActive := guiGetState(t, browser, origin3, tok3, 0)
+	if reopenedActive.Phase != lendui.PhaseActive || reopenedActive.Active == nil || reopenedActive.Active.Serial != "USB-DUP-1" {
+		t.Fatalf("reopened active snapshot = %+v", reopenedActive)
+	}
+
+	// Stop from the reopened active page -> Worker 1 exits cleanly and removes rid + lease sockets.
+	if stCode, ended := guiPostJSON(t, browser, origin3, tok3, "/api/stop", `{}`); stCode != http.StatusOK || ended.Phase != lendui.PhaseEnded {
+		t.Fatalf("POST /api/stop = (%d, %+v)", stCode, ended)
+	}
+	if code := <-worker1Done; code != 0 {
+		t.Fatalf("worker1 exit = %d, want 0", code)
+	}
+	if ents, _ := os.ReadDir(store.ControlSocketDir(state)); len(ents) != 0 {
+		t.Fatalf("leftover control sockets after duplicate-reopen flow: %v", ents)
+	}
+}
+
+// S1 regression: clicking the original invitation link AFTER its 5-minute offer
+// window has expired MUST still reopen a still-active 10-minute lend on that
+// trusted broker with zero alert dialog, zero broker request, and zero new
+// listener; once the worker exits, the same expired link fails closed with
+// device_code_expired.
+func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
+	_, brokerURL := startFakeCLILendBroker(t)
+	adbPort, _ := startFakeCLILendUpstream(t, "USB-EXP-REOPEN")
+	state := shortCLIDir(t, "ds-lexr-st-")
+	home := shortCLIDir(t, "ds-lexr-hm-")
+	if _, err := lend.SaveConfig(state, lend.Config{Version: lend.ConfigVersion, Brokers: []string{brokerURL}}); err != nil {
+		t.Fatal(err)
+	}
+	envMap := map[string]string{
+		"DEVICE_SLOT_STATE_DIR": state,
+		"DEVICE_SLOT_ADB_PORT":  adbPort,
+		"HOME":                  home,
+	}
+	dynADB := &dynamicFakeADB{devices: map[string]adb.DeviceInfo{
+		"USB-EXP-REOPEN": {Serial: "USB-EXP-REOPEN", State: "device", Props: map[string]string{"model": "Pixel_9", "transport_id": "1"}},
+	}}
+
+	baseWall := time.Now().UTC()
+	var clockMu sync.Mutex
+	curWall := baseWall
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curWall
+	}
+	var monoNs atomic.Int64
+	nowMono := func() time.Duration { return time.Duration(monoNs.Load()) }
+
+	sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, baseWall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 10*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := sec.DirectURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	waiting := make(chan struct{}, 2)
+	offer.OnWaiting = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	grantCh := make(chan *lend.Grant, 1)
+	go func() {
+		if g, werr := offer.WaitForGrant(ctx, nil); werr == nil {
+			grantCh <- g
+		}
+	}()
+	<-waiting
+
+	mac1 := newFakeGUIMacTools()
+	worker1Done := make(chan int, 1)
+	go func() {
+		worker1Done <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    []string{"--json", "lend", "accept", "--gui"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Environ: func() []string { return nil },
+			Home:    home,
+			Cwd:     home,
+			Now:     nowFn,
+			NowMono: nowMono,
+			ADB:     dynADB,
+			Mac:     mac1,
+			Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		})
+	}()
+
+	launchURL1 := <-mac1.openedCh
+	browser := &http.Client{Timeout: 5 * time.Second}
+	origin1, tok1 := guiExchangeBoot(t, browser, launchURL1)
+	pendingSnap := guiWaitPending(t, browser, origin1, tok1)
+
+	if stCode, _ := guiPostJSON(t, browser, origin1, tok1, "/api/grant", `{"serial":"USB-EXP-REOPEN","selection_token":"`+pendingSnap.Devices[0].SelectionToken+`","rights":"debug","ttl_sec":600,"keep_awake":false}`); stCode != http.StatusOK {
+		t.Fatalf("grant status = %d", stCode)
+	}
+	g := <-grantCh
+	dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
+	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+		ExpectedHostPub:    g.HostPubKey,
+		DisklessX25519Priv: sec.CallerDataPriv,
+	}, tunnel.MuxConfig{Mode: tunnel.MuxYamux, DialData: dialer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := tunnel.NewRemoteSession(g.Ticket, tr)
+	defer rs.Close()
+	defer tr.Close()
+
+	var actSnap lendui.StateSnapshot
+	for i := 0; i < 40; i++ {
+		actSnap = guiGetState(t, browser, origin1, tok1, 0)
+		if actSnap.Phase == lendui.PhaseActive {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if actSnap.Phase != lendui.PhaseActive {
+		t.Fatalf("expected active phase, got %+v", actSnap)
+	}
+
+	// Advance Provider clock 7m02s: offer (5m + 1m skew) is expired, while 10m lease is still active!
+	clockMu.Lock()
+	curWall = curWall.Add(7*time.Minute + 2*time.Second)
+	clockMu.Unlock()
+	monoNs.Add(int64(7*time.Minute + 2*time.Second))
+
+	macReopen := newFakeGUIMacTools()
+	var reopenOut bytes.Buffer
+	reopenCode := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+		Argv0:   "device-slot",
+		Args:    []string{"--json", "lend", "accept", "--gui"},
+		Getenv:  func(k string) string { return envMap[k] },
+		Environ: func() []string { return nil },
+		Home:    home,
+		Cwd:     home,
+		Now:     nowFn,
+		NowMono: nowMono,
+		ADB:     dynADB,
+		Mac:     macReopen,
+		Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &reopenOut, Err: &bytes.Buffer{}},
+	})
+	if reopenCode != 0 || !strings.Contains(reopenOut.String(), `"terminal_cause":"reopened"`) {
+		t.Fatalf("expired original link while lease active = (%d, %s), want exit 0 reopened", reopenCode, reopenOut.String())
+	}
+	macReopen.mu.Lock()
+	reopenDialogs := len(macReopen.infoDialogs)
+	reopenOpened := append([]string(nil), macReopen.openedURLs...)
+	macReopen.mu.Unlock()
+	if reopenDialogs != 0 || len(reopenOpened) != 1 {
+		t.Fatalf("reopen opened=%v dialogs=%d, want 1/0", reopenOpened, reopenDialogs)
+	}
+	origin2, tok2 := guiExchangeBoot(t, browser, reopenOpened[0])
+	if origin2 != origin1 {
+		t.Fatalf("reopen origin %q != %q", origin2, origin1)
+	}
+	if s2 := guiGetState(t, browser, origin2, tok2, 0); s2.Phase != lendui.PhaseActive {
+		t.Fatalf("reopened active state = %+v", s2)
+	}
+
+	// S6 regression: an out-of-range future deadline (+13m ahead) with the same active
+	// rid and trusted broker MUST fail closed with invalid_input, NOT reopen the page.
+	futureSec := *sec
+	futureSec.ExpiresAt = curWall.Add(13 * time.Minute)
+	futureLink, err := futureSec.DirectURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	macFuture := newFakeGUIMacTools()
+	var futOut bytes.Buffer
+	futCode := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+		Argv0:   "device-slot",
+		Args:    []string{"--json", "lend", "accept", "--gui"},
+		Getenv:  func(k string) string { return envMap[k] },
+		Environ: func() []string { return nil },
+		Home:    home,
+		Cwd:     home,
+		Now:     nowFn,
+		NowMono: nowMono,
+		ADB:     dynADB,
+		Mac:     macFuture,
+		Streams: envelope.Streams{In: strings.NewReader(futureLink + "\n"), Out: &futOut, Err: &bytes.Buffer{}},
+	})
+	if futCode == 0 || decodeEnv(t, futOut.String()).Error.Code != string(envelope.CodeInvalidInput) {
+		t.Fatalf("future-invalid link while lease active = (%d, %s), want invalid_input", futCode, futOut.String())
+	}
+	macFuture.mu.Lock()
+	futOpened := len(macFuture.openedURLs)
+	futDialogs := len(macFuture.infoDialogs)
+	macFuture.mu.Unlock()
+	if futOpened != 0 || futDialogs != 1 {
+		t.Fatalf("future-invalid link opened=%d dialogs=%d, want 0/1", futOpened, futDialogs)
+	}
+
+	// Stop the active lend; now re-clicking the expired link MUST fail closed with device_code_expired.
+	if stCode, _ := guiPostJSON(t, browser, origin2, tok2, "/api/stop", `{}`); stCode != http.StatusOK {
+		t.Fatalf("stop status = %d", stCode)
+	}
+	if code := <-worker1Done; code != 0 {
+		t.Fatalf("worker1 exit = %d, want 0", code)
+	}
+
+	macExpired := newFakeGUIMacTools()
+	var expOut bytes.Buffer
+	expCode := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+		Argv0:   "device-slot",
+		Args:    []string{"--json", "lend", "accept", "--gui"},
+		Getenv:  func(k string) string { return envMap[k] },
+		Environ: func() []string { return nil },
+		Home:    home,
+		Cwd:     home,
+		Now:     nowFn,
+		NowMono: nowMono,
+		ADB:     dynADB,
+		Mac:     macExpired,
+		Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &expOut, Err: &bytes.Buffer{}},
+	})
+	if expCode != 3 || decodeEnv(t, expOut.String()).Error.Code != string(envelope.CodeDeviceCodeExpired) {
+		t.Fatalf("expired link after worker exit = (%d, %s), want 3 device_code_expired", expCode, expOut.String())
+	}
+	macExpired.mu.Lock()
+	expOpened := len(macExpired.openedURLs)
+	expDialogs := len(macExpired.infoDialogs)
+	macExpired.mu.Unlock()
+	if expOpened != 0 || expDialogs != 1 {
+		t.Fatalf("expired link after worker exit opened=%d dialogs=%d, want 0/1", expOpened, expDialogs)
 	}
 }

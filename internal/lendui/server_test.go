@@ -199,6 +199,28 @@ func TestLendUISecurityBoundaryFakeBrowser(t *testing.T) {
 					t.Fatalf("app.js uses unsafe DOM sink %q", sink)
 				}
 			}
+			if strings.Contains(text, "—") {
+				t.Fatalf("app.js contains em-dash")
+			}
+		}
+		if tc.path == "/" {
+			if strings.Contains(text, "—") {
+				t.Fatalf("index.html contains em-dash")
+			}
+		}
+		if tc.path == "/app.css" {
+			if !strings.Contains(text, "color-scheme: light") {
+				t.Fatalf("app.css missing explicit light-only color-scheme")
+			}
+			if strings.Contains(text, "prefers-color-scheme: dark") || strings.Contains(text, "prefers-color-scheme:dark") {
+				t.Fatalf("app.css must remain light-only without dark media query")
+			}
+			if strings.Contains(text, "transition: all") {
+				t.Fatalf("app.css must not use transition: all")
+			}
+			if !strings.Contains(text, "prefers-reduced-motion: reduce") {
+				t.Fatalf("app.css must honor prefers-reduced-motion: reduce")
+			}
 		}
 	}
 
@@ -792,6 +814,193 @@ func TestLendUIKeepAwakeStatusUpdates(t *testing.T) {
 	}
 }
 
+func TestLendUIConnectingPhaseSecurityAndTransitions(t *testing.T) {
+	// Invalid InitialPhase fails closed.
+	if _, err := lendui.Start(lendui.Config{InitialPhase: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid InitialPhase")
+	}
+
+	t.Run("strict_readonly_connecting_409_and_set_pending_transition", func(t *testing.T) {
+		// Even if Prompt is accidentally passed alongside PhaseConnecting, Start must ignore it until SetPending.
+		srv, err := lendui.Start(lendui.Config{
+			InitialPhase:     lendui.PhaseConnecting,
+			Prompt:           samplePrompt(),
+			KeepAwakeDefault: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		u, err := srv.MintLaunchURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+
+		req, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+		req.Header.Set(lendui.HeaderSessionToken, tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap lendui.StateSnapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+
+		if snap.Phase != lendui.PhaseConnecting {
+			t.Fatalf("initial phase = %q, want connecting", snap.Phase)
+		}
+		if len(snap.Devices) != 0 || snap.CallerLabel != "" || snap.CallerFingerprint != "" || snap.Broker != "" || snap.RequestedRights != "" || snap.AdvisoryCommand != "" || snap.Active != nil {
+			t.Fatalf("connecting snapshot leaked pre-auth data: %+v", snap)
+		}
+
+		// /api/grant (empty or populated), /api/deny, /api/refresh, /api/stop MUST all fail closed with 409 Conflict.
+		for _, tc := range []struct {
+			path string
+			body string
+		}{
+			{"/api/grant", `{}`},
+			{"/api/grant", `{"serial":"USB-OK","selection_token":"tok","rights":"debug","ttl_sec":300}`},
+			{"/api/deny", `{}`},
+			{"/api/refresh", `{}`},
+			{"/api/stop", `{}`},
+		} {
+			r, raw := doAuthedPOST(t, client, srv, tok, tc.path, tc.body)
+			if r.StatusCode != http.StatusConflict {
+				t.Fatalf("POST %s (%s) during connecting = %d (%s), want 409 Conflict", tc.path, tc.body, r.StatusCode, raw)
+			}
+		}
+
+		// Long-poll wakes cleanly when SetPending transitions connecting -> pending.
+		type pollRes struct {
+			snap lendui.StateSnapshot
+			err  error
+		}
+		pollCh := make(chan pollRes, 1)
+		go func() {
+			preq, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state?wait_version="+jsonNumber(snap.Version), nil)
+			preq.Header.Set(lendui.HeaderSessionToken, tok)
+			presp, perr := client.Do(preq)
+			if perr != nil {
+				pollCh <- pollRes{err: perr}
+				return
+			}
+			defer presp.Body.Close()
+			var ps lendui.StateSnapshot
+			if derr := json.NewDecoder(presp.Body).Decode(&ps); derr != nil {
+				pollCh <- pollRes{err: derr}
+				return
+			}
+			pollCh <- pollRes{snap: ps}
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		if !srv.SetPending(samplePrompt()) {
+			t.Fatal("SetPending returned false from connecting")
+		}
+		select {
+		case res := <-pollCh:
+			if res.err != nil {
+				t.Fatalf("long-poll after SetPending: %v", res.err)
+			}
+			if res.snap.Phase != lendui.PhasePending || len(res.snap.Devices) != 3 || res.snap.CallerFingerprint != "abcd1234ef567890" {
+				t.Fatalf("unexpected pending snapshot after SetPending: %+v", res.snap)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for connecting -> pending transition")
+		}
+	})
+
+	t.Run("cancel_during_connecting_aborts_and_blocks_set_pending", func(t *testing.T) {
+		var cancelled atomic.Bool
+		srv, err := lendui.Start(lendui.Config{
+			InitialPhase: lendui.PhaseConnecting,
+			OnCancel:     func() { cancelled.Store(true) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		u, _ := srv.MintLaunchURL()
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+
+		r, raw := doAuthedPOST(t, client, srv, tok, "/api/cancel", `{}`)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/cancel during connecting = %d: %s", r.StatusCode, raw)
+		}
+		var snap lendui.StateSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.Phase != lendui.PhaseEnded || snap.TerminalCause != "cancelled" {
+			t.Fatalf("cancel connecting snapshot = %+v, want ended/cancelled", snap)
+		}
+		if !cancelled.Load() {
+			t.Fatal("OnCancel was not invoked")
+		}
+		if srv.SetPending(samplePrompt()) {
+			t.Fatal("SetPending must return false after cancel during connecting")
+		}
+	})
+
+	t.Run("fast_pre_picker_ended_waits_for_opening_boot_tab", func(t *testing.T) {
+		srv, err := lendui.Start(lendui.Config{InitialPhase: lendui.PhaseConnecting})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		u, err := srv.MintLaunchURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Failure occurs BEFORE the browser has exchanged #boot= (0 sessions, 1 pending boot).
+		srv.SetEnded("broker_unreachable", "dial broker failed", time.Now().UTC())
+
+		waitDone := make(chan struct{})
+		go func() {
+			srv.WaitEndedDelivered(context.Background(), 2*time.Second)
+			close(waitDone)
+		}()
+
+		// Confirm WaitEndedDelivered holds while the browser is still launching.
+		select {
+		case <-waitDone:
+			t.Fatal("WaitEndedDelivered returned before pending boot tab observed ended")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+		req, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+		req.Header.Set(lendui.HeaderSessionToken, tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap lendui.StateSnapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if snap.Phase != lendui.PhaseEnded || snap.TerminalCause != "broker_unreachable" || snap.OfferExpiresAt != "" {
+			t.Fatalf("pre-picker ended snapshot = %+v", snap)
+		}
+
+		select {
+		case <-waitDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("WaitEndedDelivered did not unblock after ended was observed")
+		}
+	})
+}
+
 // TestLendUIAppJSClientBehavior executes the real assets/app.js in a minimal
 // DOM + fetch sandbox under Node.js (when available) to verify client-side
 // regressions: S1 hot-plug selection invalidation (no silent auto-reselect),
@@ -814,7 +1023,7 @@ const assert = require("assert");
 const code = fs.readFileSync(process.argv[1], "utf8");
 
 function makeElement(id) {
-  return {
+  const el = {
     id,
     hidden: false,
     disabled: false,
@@ -824,14 +1033,19 @@ function makeElement(id) {
     type: "",
     name: "",
     value: "",
+    parentNode: null,
+    attrs: {},
     children: [],
     listeners: {},
     focused: false,
     get firstChild() { return this.children[0] || null; },
-    appendChild(child) { this.children.push(child); return child; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
     removeChild(child) {
       const idx = this.children.indexOf(child);
       if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
       return child;
     },
     addEventListener(ev, fn) {
@@ -845,20 +1059,39 @@ function makeElement(id) {
     },
     focus() { this.focused = true; }
   };
+  return el;
 }
 
 const ids = [
-  "caller-badge", "view-loading", "view-auth-error", "view-pending", "view-granting",
-  "view-active", "view-ended", "meta-caller", "meta-fp", "meta-broker", "meta-rights",
-  "meta-deadline", "advisory-block", "meta-advisory", "discovery-error", "device-list",
-  "device-empty", "picker-status", "btn-refresh", "keep-awake", "keep-awake-desc",
-  "consent-text", "action-error", "btn-cancel", "btn-deny", "btn-grant",
-  "btn-stop-granting", "active-countdown", "active-until", "active-device", "active-fp",
-  "active-rights", "active-lease", "active-keep-awake", "active-error", "btn-stop",
-  "ended-heading", "ended-summary", "ended-meta", "ended-device", "ended-cause", "ended-at"
+  "app", "workspace", "lang-switch", "btn-lang-zh", "btn-lang-en", "progress-track",
+  "stepper-nav", "stepper", "step-connect", "step-connect-dot", "step-connect-label",
+  "step-review", "step-review-dot", "step-review-label", "step-active", "step-active-dot",
+  "step-active-label", "step-ended", "step-ended-dot", "step-ended-label",
+  "caller-banner", "caller-badge", "view-loading", "loading-heading", "loading-desc",
+  "view-connecting", "connecting-heading", "connecting-desc", "connecting-error",
+  "btn-cancel-connecting", "spin-cancel-connecting", "label-cancel-connecting",
+  "view-auth-error", "auth-error-heading", "auth-error-msg", "auth-hint-p1", "auth-hint-p2", "auth-hint-p3",
+  "view-pending", "pending-heading", "pending-lead", "dt-caller", "meta-caller",
+  "dt-fp", "meta-fp", "dt-broker", "meta-broker", "dt-rights", "meta-rights",
+  "dt-deadline", "meta-deadline", "advisory-block", "advisory-label", "meta-advisory",
+  "picker-heading", "picker-legend", "discovery-error", "device-list", "device-empty",
+  "picker-status", "btn-refresh", "spin-refresh", "label-refresh",
+  "keep-awake", "keep-awake-title", "keep-awake-desc", "consent-text", "action-error",
+  "btn-cancel", "spin-cancel", "label-cancel", "btn-deny", "spin-deny", "label-deny",
+  "btn-grant", "spin-grant", "label-grant", "pending-footnote",
+  "view-granting", "granting-heading", "granting-desc", "granting-error",
+  "btn-stop-granting", "spin-stop-granting", "label-stop-granting",
+  "view-active", "active-heading", "countdown-label", "active-countdown", "active-until",
+  "active-device", "dt-active-fp", "active-fp", "dt-active-rights", "active-rights",
+  "dt-active-lease", "active-lease", "dt-active-ka", "active-keep-awake", "active-error",
+  "btn-stop", "spin-stop", "label-stop", "active-foot-p1", "active-foot-p2",
+  "view-ended", "ended-heading", "ended-summary", "ended-detail", "ended-meta",
+  "dt-ended-device", "ended-device", "dt-ended-cause", "ended-cause", "dt-ended-at", "ended-at",
+  "ended-footnote"
 ];
 const elements = {};
 for (const id of ids) elements[id] = makeElement(id);
+elements["keep-awake"].parentNode = makeElement("keep-awake-row");
 
 const basePending = {
   version: 1,
@@ -979,6 +1212,7 @@ const sandbox = {
   clearInterval() {},
   document: {
     readyState: "complete",
+    documentElement: { lang: "zh-CN" },
     getElementById: (id) => elements[id],
     createElement: () => makeElement(""),
     addEventListener() {}
@@ -1024,11 +1258,16 @@ async function runNextTimer() {
   vm.runInNewContext(code, sandbox);
   await flushMicrotasks();
 
-  // After boot + initial state (v1) + immediate poll tick (v2 swapped device):
-  // v1 auto-selected tok-a; v2 swapped to tok-b -> selection MUST be cleared and Grant disabled!
+  // Default language is Simplified Chinese per operator directive; verify Chinese
+  // identity-swap warning first, then toggle to English to run all English assertions.
   assert.strictEqual(bootSeq, 1, "expected 1 session boot");
+  assert.strictEqual(sandbox.document.documentElement.lang, "zh-CN", "expected zh-CN default");
   assert.strictEqual(elements["view-pending"].hidden, false, "expected pending view");
   assert.strictEqual(elements["btn-grant"].disabled, true, "Grant must be disabled after identity swap");
+  assert(elements["picker-status"].textContent.includes("已选手机发生变化"), "expected zh change warning, got: " + elements["picker-status"].textContent);
+
+  elements["btn-lang-en"].click();
+  assert.strictEqual(sandbox.document.documentElement.lang, "en", "expected en after toggle");
   assert(elements["picker-status"].textContent.includes("Selected phone changed"), "expected change warning, got: " + elements["picker-status"].textContent);
 
   // Poll v3 (empty) then v4 (single ready phone returns) -> MUST still NOT auto-select!
@@ -1086,6 +1325,843 @@ async function runNextTimer() {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("app.js behavior harness failed: %v\n%s", err, out)
+	}
+}
+
+// TestLendUIAppJSI18nStepperAndStrictActionLocks exercises assets/app.js under
+// Node.js across the full connecting -> pending -> granting -> active -> ended
+// single-page flow to prove:
+//  1. Default Simplified Chinese + live zh/en switching preserving selected
+//     phone, keep-awake checkbox, and in-flight state while keeping protocol
+//     identifiers verbatim.
+//  2. Visible 4-step progress indicator & loading progress bar across every
+//     transitional phase and in-flight action (without fake checkmarks on
+//     skipped steps when connecting ends with an error).
+//  3. Strict disabling of ALL conflicting buttons, device radio inputs, and
+//     keep-awake checkbox + aria-busy="true" + at-most-1 POST on double-click
+//     for cancel-connecting, refresh, grant, deny, cancel, and stop, plus clean
+//     re-enable on error and immunity to concurrent long-poll ticks.
+func TestLendUIAppJSI18nStepperAndStrictActionLocks(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not on PATH; skipping app.js i18n/locking harness")
+	}
+	appJSPath, err := filepath.Abs(filepath.Join("assets", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+function makeElement(id, doc) {
+  let _disabled = false;
+  const el = {
+    id,
+    hidden: false,
+    get disabled() { return _disabled; },
+    set disabled(v) {
+      _disabled = Boolean(v);
+      if (_disabled && doc && doc.activeElement === el) {
+        doc.activeElement = doc.body;
+      }
+    },
+    checked: false,
+    textContent: "",
+    className: "",
+    type: "",
+    name: "",
+    value: "",
+    parentNode: null,
+    attrs: {},
+    children: [],
+    listeners: {},
+    focused: false,
+    get firstChild() { return this.children[0] || null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      if (doc && doc.activeElement === child) {
+        doc.activeElement = doc.body;
+      }
+      return child;
+    },
+    addEventListener(ev, fn) {
+      (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+    },
+    click() {
+      for (const fn of (this.listeners.click || [])) fn();
+    },
+    dispatch(ev) {
+      for (const fn of (this.listeners[ev] || [])) fn();
+    },
+    focus() {
+      if (this.disabled) return;
+      this.focused = true;
+      if (doc) doc.activeElement = el;
+    }
+  };
+  return el;
+}
+
+const ALL_IDS = [
+  "app", "workspace", "lang-switch", "btn-lang-zh", "btn-lang-en", "progress-track",
+  "stepper-nav", "stepper", "step-connect", "step-connect-dot", "step-connect-label",
+  "step-review", "step-review-dot", "step-review-label", "step-active", "step-active-dot",
+  "step-active-label", "step-ended", "step-ended-dot", "step-ended-label",
+  "caller-banner", "caller-badge", "view-loading", "loading-heading", "loading-desc",
+  "view-connecting", "connecting-heading", "connecting-desc", "connecting-error",
+  "btn-cancel-connecting", "spin-cancel-connecting", "label-cancel-connecting",
+  "view-auth-error", "auth-error-heading", "auth-error-msg", "auth-hint-p1", "auth-hint-p2", "auth-hint-p3",
+  "view-pending", "pending-heading", "pending-lead", "dt-caller", "meta-caller",
+  "dt-fp", "meta-fp", "dt-broker", "meta-broker", "dt-rights", "meta-rights",
+  "dt-deadline", "meta-deadline", "advisory-block", "advisory-label", "meta-advisory",
+  "picker-heading", "picker-legend", "discovery-error", "device-list", "device-empty",
+  "picker-status", "btn-refresh", "spin-refresh", "label-refresh",
+  "keep-awake", "keep-awake-title", "keep-awake-desc", "consent-text", "action-error",
+  "btn-cancel", "spin-cancel", "label-cancel", "btn-deny", "spin-deny", "label-deny",
+  "btn-grant", "spin-grant", "label-grant", "pending-footnote",
+  "view-granting", "granting-heading", "granting-desc", "granting-error",
+  "btn-stop-granting", "spin-stop-granting", "label-stop-granting",
+  "view-active", "active-heading", "countdown-label", "active-countdown", "active-until",
+  "active-device", "dt-active-fp", "active-fp", "dt-active-rights", "active-rights",
+  "dt-active-lease", "active-lease", "dt-active-ka", "active-keep-awake", "active-error",
+  "btn-stop", "spin-stop", "label-stop", "active-foot-p1", "active-foot-p2",
+  "view-ended", "ended-heading", "ended-summary", "ended-detail", "ended-meta",
+  "dt-ended-device", "ended-device", "dt-ended-cause", "ended-cause", "dt-ended-at", "ended-at",
+  "ended-footnote"
+];
+
+function jsonResp(status, body) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flush() {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+function bootHarness(fetchImpl) {
+  const body = { id: "__body__" };
+  const document = {
+    readyState: "complete",
+    documentElement: { lang: "zh-CN" },
+    body,
+    activeElement: body,
+    getElementById: (id) => elements[id],
+    createElement: () => makeElement("", document),
+    addEventListener() {}
+  };
+  const elements = {};
+  for (const id of ALL_IDS) elements[id] = makeElement(id, document);
+  elements["keep-awake"].parentNode = makeElement("keep-awake-row", document);
+  const scheduled = [];
+  const intervals = new Map();
+  let nextTimerId = 1;
+  const sandbox = {
+    console, Date, Math, JSON, Error, RegExp, String, Number, Boolean, encodeURIComponent,
+    navigator: { language: "en-US", languages: ["en-US"] },
+    AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
+    setTimeout(fn) { const id = nextTimerId++; scheduled.push({ id, fn }); return id; },
+    clearTimeout() {},
+    setInterval(fn, ms) { const id = nextTimerId++; intervals.set(id, { id, fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    document,
+    window: {
+      location: { hash: "#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", pathname: "/" },
+      history: { replaceState() {} }
+    },
+    fetch: fetchImpl
+  };
+  vm.runInNewContext(code, sandbox);
+  return {
+    elements,
+    document,
+    scheduled,
+    intervals,
+    async runTimer() {
+      assert(scheduled.length > 0, "expected scheduled timer");
+      const t = scheduled.shift();
+      t.fn();
+      await flush();
+    },
+    async runInterval(ms) {
+      for (const entry of intervals.values()) {
+        if (ms === undefined || entry.ms === ms) {
+          entry.fn();
+          await flush();
+          return;
+        }
+      }
+      throw new Error("expected active interval for ms=" + ms);
+    }
+  };
+}
+
+const CONNECTING_SNAP = {
+  version: 1,
+  phase: "connecting",
+  now_unix: 1700000000,
+  keep_awake_default: true,
+  keep_awake_status: "off",
+  devices: []
+};
+
+const PENDING_SNAP = {
+  version: 2,
+  phase: "pending",
+  now_unix: 1700000000,
+  caller_label: "[UNVERIFIED REMOTE CALLER]",
+  caller_fingerprint: "abcd1234ef567890",
+  broker: "https://broker.example.test/slot",
+  requested_rights: "debug",
+  requested_ttl_sec: 300,
+  max_grant_ttl_sec: 300,
+  effective_ttl_sec: 300,
+  advisory_command: "adb shell echo hi",
+  keep_awake_default: true,
+  keep_awake_active: false,
+  keep_awake_status: "off",
+  devices: [
+    { serial: "USB-1", state: "device", model: "Pixel_9", display_name: "Pixel_9", transport_id: 1, selection_token: "tok-1", ready: true },
+    { serial: "USB-2", state: "device", model: "Pixel_8", display_name: "Pixel_8", transport_id: 2, selection_token: "tok-2", ready: true },
+    { serial: "USB-3", state: "unauthorized", model: "Pixel_7", display_name: "Pixel_7", transport_id: 3, selection_token: "tok-3", ready: false }
+  ]
+};
+
+const GRANTING_SNAP = { ...PENDING_SNAP, version: 4, phase: "granting" };
+
+const ACTIVE_SNAP = {
+  ...PENDING_SNAP,
+  version: 5,
+  phase: "active",
+  keep_awake_active: true,
+  keep_awake_status: "active",
+  active: {
+    lease_id: "sl-1",
+    serial: "USB-2",
+    model: "Pixel_8",
+    fence: 3,
+    rights: "debug",
+    started_at: "2026-01-01T00:00:00Z",
+    expires_at: "2026-01-01T00:05:00Z",
+    expires_unix: 1700000300,
+    ttl_sec: 300
+  }
+};
+
+const ENDED_STOPPED = {
+  ...ACTIVE_SNAP,
+  version: 7,
+  phase: "ended",
+  terminal_cause: "owner_revoked",
+  ended_at: "2026-01-01T00:01:00Z"
+};
+
+function assertAllPendingControlsLocked(elements, contextMsg) {
+  assert.strictEqual(elements["view-pending"].getAttribute("aria-busy"), "true", contextMsg + ": view-pending aria-busy");
+  assert.strictEqual(elements["progress-track"].hidden, false, contextMsg + ": progress-track visible");
+  for (const id of ["btn-refresh", "btn-cancel", "btn-deny", "btn-grant", "keep-awake"]) {
+    assert.strictEqual(elements[id].disabled, true, contextMsg + ": " + id + " must be disabled");
+  }
+  const rows = elements["device-list"].children;
+  assert(rows.length === 3, contextMsg + ": expected 3 device rows");
+  for (let i = 0; i < rows.length; i++) {
+    assert.strictEqual(rows[i].children[0].disabled, true, contextMsg + ": radio[" + i + "] must be disabled");
+  }
+}
+
+function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
+  assert.strictEqual(elements["view-pending"].getAttribute("aria-busy"), "false", contextMsg + ": view-pending aria-busy false");
+  assert.strictEqual(elements["progress-track"].hidden, true, contextMsg + ": progress-track hidden");
+  for (const id of ["btn-refresh", "btn-cancel", "btn-deny", "btn-grant", "keep-awake"]) {
+    assert.strictEqual(elements[id].disabled, false, contextMsg + ": " + id + " must be enabled");
+  }
+  const rows = elements["device-list"].children;
+  assert.strictEqual(rows[0].children[0].disabled, false, contextMsg + ": ready radio[0] enabled");
+  assert.strictEqual(rows[1].children[0].disabled, false, contextMsg + ": ready radio[1] enabled");
+  assert.strictEqual(rows[2].children[0].disabled, true, contextMsg + ": unauthorized radio[2] stays disabled");
+}
+
+(async () => {
+  // === Scenario A: Full single-page lifecycle + zh/en live switching + strict locks on refresh/deny/cancel/grant/stop ===
+  const postCounts = { "/api/refresh": 0, "/api/deny": 0, "/api/cancel": 0, "/api/grant": 0, "/api/stop": 0 };
+  let inflight = {};
+  let nextPollDeferred = null;
+
+  const h = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-sess" });
+    if (url === "/api/state") {
+      return jsonResp(200, CONNECTING_SNAP);
+    }
+    if (url.startsWith("/api/state?wait_version=")) {
+      nextPollDeferred = deferred();
+      return nextPollDeferred.promise;
+    }
+    if (Object.prototype.hasOwnProperty.call(postCounts, url)) {
+      postCounts[url]++;
+      inflight[url] = deferred();
+      return inflight[url].promise;
+    }
+    throw new Error("unexpected fetch " + url);
+  });
+
+  await flush();
+
+  // 1. Connecting view: defaults to zh-CN even with navigator en-US; stepper step 1 busy; caller banner hidden.
+  assert.strictEqual(h.document.documentElement.lang, "zh-CN");
+  assert.strictEqual(h.elements["view-connecting"].hidden, false);
+  assert.strictEqual(h.elements["view-connecting"].getAttribute("aria-busy"), "true");
+  assert.strictEqual(h.elements["progress-track"].hidden, false);
+  assert.strictEqual(h.elements["caller-banner"].hidden, true);
+  assert(h.elements["step-connect"].className.includes("is-current") && h.elements["step-connect"].className.includes("is-busy"));
+  assert.strictEqual(h.elements["connecting-heading"].textContent, "正在连接远程请求方…");
+
+  // Connecting Cancel: locks button, sends at most 1 POST on double-click, re-enables on error.
+  h.elements["btn-cancel-connecting"].click();
+  h.elements["btn-cancel-connecting"].click();
+  assert.strictEqual(postCounts["/api/cancel"], 1, "double-click cancel-connecting must send 1 POST");
+  assert.strictEqual(h.elements["btn-cancel-connecting"].disabled, true);
+  assert.strictEqual(h.elements["label-cancel-connecting"].textContent, "正在取消…");
+  assert.strictEqual(h.elements["spin-cancel-connecting"].hidden, false);
+  // Live language toggle while cancel-connecting is in flight updates label without unlocking!
+  h.elements["btn-lang-en"].click();
+  assert.strictEqual(h.elements["label-cancel-connecting"].textContent, "Cancelling…");
+  assert.strictEqual(h.elements["btn-cancel-connecting"].disabled, true);
+  h.elements["btn-lang-zh"].click();
+  // Fail cancel-connecting -> re-enables cleanly.
+  inflight["/api/cancel"].resolve(jsonResp(500, { error: "temp cancel fail" }));
+  await flush();
+  assert.strictEqual(h.elements["btn-cancel-connecting"].disabled, false);
+  assert.strictEqual(h.elements["connecting-error"].hidden, false);
+
+  // 2. Long-poll delivers connecting -> pending in the SAME single page!
+  nextPollDeferred.resolve(jsonResp(200, PENDING_SNAP));
+  await flush();
+  assert.strictEqual(h.elements["view-pending"].hidden, false);
+  assert.strictEqual(h.elements["view-connecting"].hidden, true);
+  assert.strictEqual(h.elements["caller-banner"].hidden, false);
+  assert.strictEqual(h.elements["caller-badge"].textContent, "[未验证的远程请求方]");
+  assert(h.elements["step-connect"].className.includes("is-done"));
+  assert(h.elements["step-review"].className.includes("is-current"));
+  assert.strictEqual(h.elements["progress-track"].hidden, true);
+
+  // Select second ready phone (USB-2) and uncheck keep-awake.
+  const radio1 = h.elements["device-list"].children[1].children[0];
+  radio1.checked = true;
+  radio1.dispatch("change");
+  h.elements["keep-awake"].checked = false;
+  h.elements["keep-awake"].dispatch("change");
+  assertPendingControlsUnlockedWithSelection(h.elements, "after selecting USB-2");
+  assert.strictEqual(h.elements["label-grant"].textContent, "授权 Pixel_8 完整 ADB 调试");
+
+  // Live toggle zh -> en preserves selected phone (USB-2), unchecked keep-awake, and protocol identifiers verbatim!
+  h.elements["btn-lang-en"].click();
+  assert.strictEqual(h.document.documentElement.lang, "en");
+  assert.strictEqual(h.elements["caller-badge"].textContent, "[UNVERIFIED REMOTE CALLER]");
+  assert.strictEqual(h.elements["meta-fp"].textContent, "abcd1234ef567890");
+  assert.strictEqual(h.elements["meta-broker"].textContent, "https://broker.example.test/slot");
+  assert.strictEqual(h.elements["meta-advisory"].textContent, "adb shell echo hi");
+  assert.strictEqual(h.elements["keep-awake"].checked, false, "keep-awake choice preserved across toggle");
+  assert.strictEqual(h.elements["device-list"].children[1].children[0].checked, true, "selected phone preserved across toggle");
+  assert.strictEqual(h.elements["label-grant"].textContent, "Grant full ADB debugging on Pixel_8");
+  assert.strictEqual(h.elements["step-review-label"].textContent, "Review & Pick");
+  h.elements["btn-lang-zh"].click();
+  assert.strictEqual(h.elements["keep-awake"].checked, false);
+  assert.strictEqual(h.elements["device-list"].children[1].children[0].checked, true);
+
+  // 3. Refresh in-flight: locks ALL controls, blocks conflicting clicks & double-clicks, updates live on language toggle, re-enables on error.
+  h.elements["btn-refresh"].click();
+  assertAllPendingControlsLocked(h.elements, "during refresh");
+  assert.strictEqual(h.elements["label-refresh"].textContent, "正在检查…");
+  assert.strictEqual(h.elements["spin-refresh"].hidden, false);
+  h.elements["btn-refresh"].click();
+  h.elements["btn-grant"].click();
+  h.elements["btn-deny"].click();
+  h.elements["btn-cancel"].click();
+  assert.strictEqual(postCounts["/api/refresh"], 1);
+  assert.strictEqual(postCounts["/api/grant"], 0);
+  assert.strictEqual(postCounts["/api/deny"], 0);
+  assert.strictEqual(postCounts["/api/cancel"], 1); // only from connecting step
+  h.elements["btn-lang-en"].click();
+  assert.strictEqual(h.elements["label-refresh"].textContent, "Checking…");
+  assertAllPendingControlsLocked(h.elements, "during refresh after lang toggle");
+  h.elements["btn-lang-zh"].click();
+  inflight["/api/refresh"].resolve(jsonResp(500, { error: "adb busy" }));
+  await flush();
+  assertPendingControlsUnlockedWithSelection(h.elements, "after refresh error");
+
+  // 4. Deny in-flight: locks ALL controls, sends 1 POST on double-click, re-enables cleanly on error.
+  h.elements["btn-deny"].click();
+  assertAllPendingControlsLocked(h.elements, "during deny");
+  assert.strictEqual(h.elements["label-deny"].textContent, "正在拒绝…");
+  h.elements["btn-deny"].click();
+  h.elements["btn-grant"].click();
+  assert.strictEqual(postCounts["/api/deny"], 1);
+  assert.strictEqual(postCounts["/api/grant"], 0);
+  inflight["/api/deny"].resolve(jsonResp(500, { error: "deny temp fail" }));
+  await flush();
+  assertPendingControlsUnlockedWithSelection(h.elements, "after deny error");
+  assert.strictEqual(h.elements["action-error"].hidden, false);
+
+  // 5. Cancel (in pending) in-flight: locks ALL controls, sends 1 POST on double-click, re-enables cleanly on error.
+  h.elements["btn-cancel"].click();
+  assertAllPendingControlsLocked(h.elements, "during pending cancel");
+  assert.strictEqual(h.elements["label-cancel"].textContent, "正在取消…");
+  h.elements["btn-cancel"].click();
+  h.elements["btn-grant"].click();
+  assert.strictEqual(postCounts["/api/cancel"], 2);
+  assert.strictEqual(postCounts["/api/grant"], 0);
+  inflight["/api/cancel"].resolve(jsonResp(500, { error: "cancel temp fail" }));
+  await flush();
+  assertPendingControlsUnlockedWithSelection(h.elements, "after pending cancel error");
+
+  // 6. Grant in-flight: locks ALL controls, immune to concurrent pending long-poll, double-click sends 1 POST, error re-enables, success transitions to granting.
+  h.elements["btn-grant"].click();
+  assertAllPendingControlsLocked(h.elements, "during grant");
+  assert.strictEqual(h.elements["label-grant"].textContent, "正在授权…");
+  assert.strictEqual(h.elements["spin-grant"].hidden, false);
+  h.elements["btn-grant"].click();
+  h.elements["btn-cancel"].click();
+  h.elements["btn-deny"].click();
+  h.elements["btn-refresh"].click();
+  assert.strictEqual(postCounts["/api/grant"], 1);
+  // Concurrent long-poll delivers another pending snapshot -> MUST stay locked while grant is in flight!
+  await h.runTimer();
+  nextPollDeferred.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3 }));
+  await flush();
+  assertAllPendingControlsLocked(h.elements, "during grant after concurrent pending long-poll");
+  // Resolve grant -> granting view with aria-busy=true and spinner.
+  inflight["/api/grant"].resolve(jsonResp(200, GRANTING_SNAP));
+  await flush();
+  assert.strictEqual(h.elements["view-granting"].hidden, false);
+  assert.strictEqual(h.elements["view-granting"].getAttribute("aria-busy"), "true");
+  assert.strictEqual(h.elements["progress-track"].hidden, false);
+  assert(h.elements["step-review"].className.includes("is-done"));
+  assert(h.elements["step-active"].className.includes("is-current") && h.elements["step-active"].className.includes("is-busy"));
+
+  // Stop from view-granting fails -> shows error in #granting-error and re-enables button.
+  h.elements["btn-stop-granting"].click();
+  h.elements["btn-stop-granting"].click();
+  assert.strictEqual(postCounts["/api/stop"], 1);
+  assert.strictEqual(h.elements["btn-stop-granting"].disabled, true);
+  assert.strictEqual(h.elements["label-stop-granting"].textContent, "正在停止…");
+  inflight["/api/stop"].resolve(jsonResp(500, { error: "stop failed during granting" }));
+  await flush();
+  assert.strictEqual(h.elements["btn-stop-granting"].disabled, false);
+  assert.strictEqual(h.elements["granting-error"].hidden, false);
+  assert.strictEqual(h.elements["granting-error"].textContent, "stop failed during granting");
+
+  // 7. Long-poll transitions granting -> active; Stop in active locks & resists concurrent active long-poll.
+  await h.runTimer();
+  nextPollDeferred.resolve(jsonResp(200, ACTIVE_SNAP));
+  await flush();
+  assert.strictEqual(h.elements["view-active"].hidden, false);
+  assert.strictEqual(h.elements["view-active"].getAttribute("aria-busy"), "false");
+  assert.strictEqual(h.elements["progress-track"].hidden, true);
+  assert.strictEqual(h.elements["active-fp"].textContent, "abcd1234ef567890");
+  assert.strictEqual(h.elements["active-lease"].textContent, "sl-1 (fence 3)");
+
+  h.elements["btn-stop"].click();
+  h.elements["btn-stop"].click();
+  assert.strictEqual(postCounts["/api/stop"], 2);
+  assert.strictEqual(h.elements["view-active"].getAttribute("aria-busy"), "true");
+  assert.strictEqual(h.elements["progress-track"].hidden, false);
+  assert.strictEqual(h.elements["btn-stop"].disabled, true);
+  assert.strictEqual(h.elements["label-stop"].textContent, "正在停止…");
+  // Concurrent active long-poll MUST NOT prematurely unlock Stop!
+  await h.runTimer();
+  nextPollDeferred.resolve(jsonResp(200, { ...ACTIVE_SNAP, version: 6 }));
+  await flush();
+  assert.strictEqual(h.elements["btn-stop"].disabled, true, "Stop must stay locked across concurrent active poll");
+
+  // Resolve Stop -> ended view.
+  inflight["/api/stop"].resolve(jsonResp(200, ENDED_STOPPED));
+  await flush();
+  assert.strictEqual(h.elements["view-ended"].hidden, false);
+  assert.strictEqual(h.elements["progress-track"].hidden, true);
+  assert.strictEqual(h.elements["ended-heading"].textContent, "你已停止借出");
+  assert(h.elements["step-active"].className.includes("is-done"));
+  assert(h.elements["step-ended"].className.includes("is-current"));
+  h.elements["btn-lang-en"].click();
+  assert.strictEqual(h.elements["ended-heading"].textContent, "Stopped by owner");
+  assert.strictEqual(h.elements["ended-cause"].textContent, "owner_revoked");
+
+  // === Scenario B: Direct connecting -> ended (broker_unreachable) shows error stepper without fake checkmarks ===
+  const errH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-err" });
+    if (url.startsWith("/api/state")) {
+      return jsonResp(200, {
+        version: 2,
+        phase: "ended",
+        now_unix: 1700000000,
+        devices: [],
+        terminal_cause: "broker_unreachable",
+        terminal_detail: "dial tcp 127.0.0.1:9999: connection refused",
+        ended_at: "2026-01-01T00:00:05Z"
+      });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  assert.strictEqual(errH.elements["view-ended"].hidden, false);
+  assert.strictEqual(errH.elements["ended-heading"].textContent, "无法连接中继服务");
+  assert.strictEqual(errH.elements["ended-detail"].hidden, false);
+  assert(errH.elements["step-ended"].className.includes("is-error"));
+  assert(errH.elements["step-review"].className.includes("is-upcoming"), "skipped Review step must not show is-done");
+  assert(errH.elements["step-active"].className.includes("is-upcoming"), "skipped Lending step must not show is-done");
+  errH.elements["btn-lang-en"].click();
+  assert.strictEqual(errH.elements["ended-heading"].textContent, "Could not reach relay broker");
+
+  // === Scenario C: Connecting -> cancelled keeps step-connect non-done (no fake checkmark) ===
+  const cancelConnH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-c" });
+    if (url === "/api/state") return jsonResp(200, { version: 1, phase: "connecting", now_unix: 1700000000, devices: [] });
+    if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
+    if (url === "/api/cancel") {
+      return jsonResp(200, { version: 2, phase: "ended", now_unix: 1700000001, devices: [], terminal_cause: "cancelled", ended_at: "2026-01-01T00:00:01Z" });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  cancelConnH.elements["btn-cancel-connecting"].click();
+  await flush();
+  assert.strictEqual(cancelConnH.elements["view-ended"].hidden, false);
+  assert(cancelConnH.elements["step-connect"].className.includes("is-upcoming"), "cancelled-during-connecting must not mark Connect done");
+  assert(cancelConnH.elements["step-ended"].className.includes("is-current"));
+
+  // === Scenario D: Stop 409 carrying ended state transitions immediately & stale lower version never regresses ===
+  let stalePoll = null;
+  const raceH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-r" });
+    if (url === "/api/state") return jsonResp(200, { ...ACTIVE_SNAP, version: 5 });
+    if (url.startsWith("/api/state?wait_version=")) {
+      stalePoll = deferred();
+      return stalePoll.promise;
+    }
+    if (url === "/api/stop") {
+      return jsonResp(409, { error: "already ended", state: { ...ENDED_STOPPED, version: 6 } });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  raceH.elements["btn-stop"].click();
+  await flush();
+  assert.strictEqual(raceH.elements["view-ended"].hidden, false, "409 with ended state must transition to ended");
+  // Resolve the stale in-flight poll with older version 5 -> MUST NOT regress view back to active!
+  stalePoll.resolve(jsonResp(200, { ...ACTIVE_SNAP, version: 5 }));
+  await flush();
+  assert.strictEqual(raceH.elements["view-ended"].hidden, false, "stale lower version must not regress ended view");
+  assert.strictEqual(raceH.elements["view-active"].hidden, true);
+
+  // === Scenario E (S1): Real 2.5s auto-refresh coordinates through busyAction lock ===
+  let autoRefreshCount = 0;
+  let autoDenyCount = 0;
+  let autoRefreshDef = null;
+  const autoH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-auto" });
+    if (url === "/api/state") return jsonResp(200, { ...PENDING_SNAP, version: 2 });
+    if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
+    if (url === "/api/refresh") {
+      autoRefreshCount++;
+      autoRefreshDef = deferred();
+      return autoRefreshDef.promise;
+    }
+    if (url === "/api/deny") {
+      autoDenyCount++;
+      return jsonResp(200, { ...PENDING_SNAP, version: 4, phase: "ended", terminal_cause: "denied" });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  // Select USB-2 before auto-refresh fires
+  autoH.elements["device-list"].children[1].children[0].checked = true;
+  autoH.elements["device-list"].children[1].children[0].dispatch("change");
+  assertPendingControlsUnlockedWithSelection(autoH.elements, "before auto-refresh");
+  await autoH.runInterval(2500);
+  assert.strictEqual(autoRefreshCount, 1, "2.5s interval should start 1 refresh POST");
+  assertAllPendingControlsLocked(autoH.elements, "during 2.5s auto-refresh");
+  // Conflicting clicks during auto-refresh MUST be blocked!
+  autoH.elements["btn-refresh"].click();
+  autoH.elements["btn-deny"].click();
+  assert.strictEqual(autoRefreshCount, 1, "manual Check Again must not double-POST during auto-refresh");
+  assert.strictEqual(autoDenyCount, 0, "Deny must not POST during auto-refresh");
+  autoRefreshDef.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3 }));
+  await flush();
+  assertPendingControlsUnlockedWithSelection(autoH.elements, "after auto-refresh completes");
+
+  // === Scenario F (S2): Action finishing with stale older version still unlocks controls ===
+  let s2Poll = null;
+  let s2Refresh = null;
+  const staleActH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s2" });
+    if (url === "/api/state") return jsonResp(200, { ...PENDING_SNAP, version: 2 });
+    if (url.startsWith("/api/state?wait_version=")) {
+      s2Poll = deferred();
+      return s2Poll.promise;
+    }
+    if (url === "/api/refresh") {
+      s2Refresh = deferred();
+      return s2Refresh.promise;
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  staleActH.elements["device-list"].children[1].children[0].checked = true;
+  staleActH.elements["device-list"].children[1].children[0].dispatch("change");
+  staleActH.elements["btn-refresh"].click();
+  assertAllPendingControlsLocked(staleActH.elements, "S2 during refresh");
+  // Long-poll delivers newer version 4 with only 1 device while refresh POST is in flight
+  s2Poll.resolve(jsonResp(200, { ...PENDING_SNAP, version: 4 }));
+  await flush();
+  assertAllPendingControlsLocked(staleActH.elements, "S2 still locked after v4 poll");
+  // Refresh POST finishes with stale older version 3 -> MUST unlock controls, NOT set status from discarded v3, AND clear stuck "checking" status (S8)!
+  s2Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3, devices: [] }));
+  await flush();
+  assertPendingControlsUnlockedWithSelection(staleActH.elements, "S2 unlocked after stale v3 response");
+  assert(!staleActH.elements["picker-status"].textContent.includes("0"), "must not derive status from discarded v3 snapshot");
+  assert(!staleActH.elements["picker-status"].textContent.includes("正在检查"), "S8: picker-status must not stay stuck on Checking after stale refresh settles, got: " + staleActH.elements["picker-status"].textContent);
+  assert(staleActH.elements["picker-status"].textContent.includes("3"), "S8: picker-status should reflect accepted v4 device count (3), got: " + staleActH.elements["picker-status"].textContent);
+
+  // S8 sub-case: if newer v5 poll cleared selection with device-change notice, stale manual refresh v4 MUST preserve that change notice!
+  await staleActH.runTimer();
+  staleActH.elements["btn-refresh"].click();
+  s2Poll.resolve(jsonResp(200, {
+    ...PENDING_SNAP,
+    version: 5,
+    devices: [
+      PENDING_SNAP.devices[0],
+      { ...PENDING_SNAP.devices[1], selection_token: "tok-2-swapped" },
+      PENDING_SNAP.devices[2]
+    ]
+  }));
+  await flush();
+  s2Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 4 }));
+  await flush();
+  assert(staleActH.elements["picker-status"].textContent.includes("已选手机发生变化"), "S8: stale manual refresh must preserve device-change notice from newer poll");
+
+  // === Scenario G (S3): Language toggle after 401 keeps auth-error; late 401 after Ended never replaces Ended ===
+  let s3Poll = null;
+  const authLossH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s3a" });
+    if (url === "/api/state") return jsonResp(200, { ...PENDING_SNAP, version: 2 });
+    if (url.startsWith("/api/state?wait_version=")) {
+      s3Poll = deferred();
+      return s3Poll.promise;
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  assert.strictEqual(authLossH.elements["view-pending"].hidden, false);
+  s3Poll.resolve(jsonResp(401, { error: "unauthorized" }));
+  await flush();
+  assert.strictEqual(authLossH.elements["view-auth-error"].hidden, false);
+  assert.strictEqual(authLossH.elements["view-pending"].hidden, true);
+  authLossH.elements["btn-lang-en"].click();
+  assert.strictEqual(authLossH.elements["view-auth-error"].hidden, false, "lang toggle after 401 must keep auth-error visible");
+  assert.strictEqual(authLossH.elements["view-pending"].hidden, true, "lang toggle after 401 must not restore stale picker");
+  assert.strictEqual(authLossH.elements["auth-error-heading"].textContent, "Session link unavailable");
+
+  let late401Poll = null;
+  let late401Signal = null;
+  const termPollH = bootHarness(async (url, opts) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s3b" });
+    if (url === "/api/state") return jsonResp(200, { ...ACTIVE_SNAP, version: 5 });
+    if (url.startsWith("/api/state?wait_version=")) {
+      late401Signal = opts && opts.signal;
+      late401Poll = deferred();
+      return late401Poll.promise;
+    }
+    if (url === "/api/stop") {
+      return jsonResp(200, { ...ENDED_STOPPED, version: 6 });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  termPollH.elements["btn-stop"].click();
+  await flush();
+  assert.strictEqual(termPollH.elements["view-ended"].hidden, false);
+  assert.strictEqual(late401Signal && late401Signal.aborted, true, "accepting terminal snapshot must abort outstanding poll");
+  // Even if the in-flight poll still settles with 401, Ended MUST stay visible!
+  late401Poll.resolve(jsonResp(401, { error: "session invalidated" }));
+  await flush();
+  assert.strictEqual(termPollH.elements["view-ended"].hidden, false, "late 401 poll must not replace confirmed Ended view");
+  assert.strictEqual(termPollH.elements["view-auth-error"].hidden, true);
+
+  // === Scenario H (S4): Stopping during granting (never Active) does NOT mark Lending step done ===
+  const grantStopH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s4" });
+    if (url === "/api/state") return jsonResp(200, { ...GRANTING_SNAP, version: 4 });
+    if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
+    if (url === "/api/stop") {
+      return jsonResp(200, {
+        ...PENDING_SNAP,
+        version: 5,
+        phase: "ended",
+        terminal_cause: "owner_revoked",
+        ended_at: "2026-01-01T00:00:10Z"
+      });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  assert.strictEqual(grantStopH.elements["view-granting"].hidden, false);
+  grantStopH.elements["btn-stop-granting"].click();
+  await flush();
+  assert.strictEqual(grantStopH.elements["view-ended"].hidden, false);
+  assert(grantStopH.elements["step-connect"].className.includes("is-done"), "Connect completed before granting");
+  assert(grantStopH.elements["step-review"].className.includes("is-done"), "Review completed before granting");
+  assert(grantStopH.elements["step-active"].className.includes("is-upcoming"), "Lending must NOT show is-done when stopped during granting");
+  assert(grantStopH.elements["step-ended"].className.includes("is-current"));
+
+  // === Scenario I (S5): Explicit failed cause uses localized heading/summary in zh and en + optional raw detail ===
+  const failedH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s5" });
+    if (url.startsWith("/api/state")) {
+      return jsonResp(200, {
+        version: 2,
+        phase: "ended",
+        now_unix: 1700000000,
+        devices: [],
+        terminal_cause: "failed",
+        terminal_detail: "unexpected transport EOF",
+        ended_at: "2026-01-01T00:00:09Z"
+      });
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  assert.strictEqual(failedH.elements["view-ended"].hidden, false);
+  assert.strictEqual(failedH.elements["ended-heading"].textContent, "借出失败");
+  assert(failedH.elements["ended-summary"].textContent.includes("无法完成"), "failed summary must be localized zh, got: " + failedH.elements["ended-summary"].textContent);
+  assert.strictEqual(failedH.elements["ended-detail"].hidden, false, "raw diagnostic must remain visible in ended-detail");
+  assert.strictEqual(failedH.elements["ended-detail"].textContent, "unexpected transport EOF");
+  assert.strictEqual(failedH.elements["ended-cause"].textContent, "failed");
+  failedH.elements["btn-lang-en"].click();
+  assert.strictEqual(failedH.elements["ended-heading"].textContent, "Lend failed");
+  assert(failedH.elements["ended-summary"].textContent.includes("could not be completed"), "failed summary must be localized en");
+  assert.strictEqual(failedH.elements["ended-detail"].textContent, "unexpected transport EOF");
+  assert.strictEqual(failedH.elements["ended-cause"].textContent, "failed");
+
+  // === Scenario J (S6): Poll 401 arriving BEFORE in-flight Stop 200 Ended MUST still show confirmed Ended ===
+  let s6Poll = null;
+  let s6Stop = null;
+  const s6H = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s6" });
+    if (url === "/api/state") return jsonResp(200, { ...ACTIVE_SNAP, version: 5 });
+    if (url.startsWith("/api/state?wait_version=")) {
+      s6Poll = deferred();
+      return s6Poll.promise;
+    }
+    if (url === "/api/stop") {
+      s6Stop = deferred();
+      return s6Stop.promise;
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  s6H.elements["btn-stop"].click();
+  // Poll 401 arrives FIRST while Stop is still in flight
+  s6Poll.resolve(jsonResp(401, { error: "session invalidated" }));
+  await flush();
+  assert.strictEqual(s6H.elements["view-auth-error"].hidden, false);
+  // Stop 200 with confirmed terminal Ended arrives SECOND -> MUST supersede auth-error!
+  s6Stop.resolve(jsonResp(200, { ...ENDED_STOPPED, version: 6 }));
+  await flush();
+  assert.strictEqual(s6H.elements["view-ended"].hidden, false, "S6: confirmed terminal Stop response must replace racing poll 401");
+  assert.strictEqual(s6H.elements["view-auth-error"].hidden, true);
+  s6H.elements["btn-lang-en"].click();
+  assert.strictEqual(s6H.elements["view-ended"].hidden, false, "S6: lang toggle on recovered Ended view must keep Ended visible");
+  assert.strictEqual(s6H.elements["ended-heading"].textContent, "Stopped by owner");
+
+  // === Scenario K (S7): 2.5s auto-refresh preserves & restores keyboard focus truthfully ===
+  let s7Refresh = null;
+  const s7H = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-s7" });
+    if (url === "/api/state") return jsonResp(200, { ...PENDING_SNAP, version: 2 });
+    if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
+    if (url === "/api/refresh") {
+      s7Refresh = deferred();
+      return s7Refresh.promise;
+    }
+    throw new Error("unexpected " + url);
+  });
+  await flush();
+  // K1: Focused #keep-awake blurs to body while auto-refresh disables it, then focus returns to #keep-awake.
+  s7H.elements["keep-awake"].focus();
+  assert.strictEqual(s7H.document.activeElement, s7H.elements["keep-awake"]);
+  await s7H.runInterval(2500);
+  assert.strictEqual(s7H.elements["keep-awake"].disabled, true);
+  assert.strictEqual(s7H.document.activeElement, s7H.document.body, "disabling focused control moves focus to body");
+  s7Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3 }));
+  await flush();
+  assert.strictEqual(s7H.elements["keep-awake"].disabled, false);
+  assert.strictEqual(s7H.document.activeElement, s7H.elements["keep-awake"], "S7: focus must return to #keep-awake after auto-refresh");
+
+  // K2: Focused device radio (USB-2, tok-2) survives DOM rebuild with identical identity token.
+  const radioUSB2 = s7H.elements["device-list"].children[1].children[0];
+  radioUSB2.focus();
+  assert.strictEqual(s7H.document.activeElement, radioUSB2);
+  await s7H.runInterval(2500);
+  assert.strictEqual(s7H.document.activeElement, s7H.document.body);
+  // Rebuild device DOM by changing unrelated USB-3 state while keeping USB-2 + tok-2 intact.
+  s7Refresh.resolve(jsonResp(200, {
+    ...PENDING_SNAP,
+    version: 4,
+    devices: [
+      PENDING_SNAP.devices[0],
+      PENDING_SNAP.devices[1],
+      { ...PENDING_SNAP.devices[2], state: "offline" }
+    ]
+  }));
+  await flush();
+  const rebuiltUSB2 = s7H.elements["device-list"].children[1].children[0];
+  assert.notStrictEqual(rebuiltUSB2, radioUSB2, "DOM should have rebuilt device list");
+  assert.strictEqual(s7H.document.activeElement, rebuiltUSB2, "S7: focus must restore to rebuilt radio matching same serial + selection_token");
+
+  // K3: Focused radio whose selection_token changed (swapped phone!) MUST NOT receive restored focus.
+  await s7H.runInterval(2500);
+  s7Refresh.resolve(jsonResp(200, {
+    ...PENDING_SNAP,
+    version: 5,
+    devices: [
+      PENDING_SNAP.devices[0],
+      { ...PENDING_SNAP.devices[1], selection_token: "tok-2-different" },
+      PENDING_SNAP.devices[2]
+    ]
+  }));
+  await flush();
+  assert.strictEqual(s7H.document.activeElement, s7H.document.body, "S7: must not restore focus to a swapped device with different selection_token");
+
+  // K4: If the user explicitly moved focus to another control (#btn-lang-en) during auto-refresh, do NOT steal focus back.
+  s7H.elements["keep-awake"].focus();
+  await s7H.runInterval(2500);
+  s7H.elements["btn-lang-en"].focus();
+  assert.strictEqual(s7H.document.activeElement, s7H.elements["btn-lang-en"]);
+  s7Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 6 }));
+  await flush();
+  assert.strictEqual(s7H.document.activeElement, s7H.elements["btn-lang-en"], "S7: must not yank focus away if user moved focus during auto-refresh");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodePath, "-e", harness, appJSPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("app.js i18n/stepper/locking harness failed: %v\n%s", err, out)
 	}
 }
 

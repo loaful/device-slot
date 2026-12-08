@@ -33,12 +33,16 @@ const (
 	// bootstrap (Goal 01 BOUNDARIES, spec §3).
 	LendALPN = "device-slot-lend/2"
 
-	defaultHandshakeTimeout   = 10 * time.Second
-	defaultAcceptTimeout      = 10 * time.Second
-	defaultDrainTimeout       = 2 * time.Second
-	maxBootstrapWSBytes       = 128 * 1024
-	reentryConflictWindow     = 2 * time.Second
-	offerDeadlinePollInterval = 25 * time.Millisecond
+	defaultHandshakeTimeout        = 10 * time.Second
+	defaultAcceptTimeout           = 10 * time.Second
+	defaultDrainTimeout            = 2 * time.Second
+	defaultWaitPingInterval        = 45 * time.Second
+	defaultWaitPingTimeout         = 10 * time.Second
+	defaultReconnectInitialBackoff = 50 * time.Millisecond
+	defaultReconnectMaxBackoff     = 2 * time.Second
+	maxBootstrapWSBytes            = 128 * 1024
+	reentryPause                   = 15 * time.Millisecond
+	offerDeadlinePollInterval      = 25 * time.Millisecond
 )
 
 func selfSignedEd25519Cert(priv ed25519.PrivateKey, isServer bool, now time.Time) (tls.Certificate, error) {
@@ -211,28 +215,36 @@ func WSToNetConn(ctx context.Context, ws *websocket.Conn) net.Conn {
 // normalized broker URL with compression and redirects disabled. It never
 // transmits I in any URL, header, or body.
 func DialLendCaller(ctx context.Context, secret *CallerSecret, now time.Time, httpClient *http.Client) (*websocket.Conn, error) {
+	ws, resp, err := dialLendCallerRaw(ctx, secret, now, httpClient)
+	if err != nil {
+		return nil, mapLendDialError("caller", resp, err)
+	}
+	return ws, nil
+}
+
+func dialLendCallerRaw(ctx context.Context, secret *CallerSecret, now time.Time, httpClient *http.Client) (*websocket.Conn, *http.Response, error) {
 	if secret == nil {
-		return nil, envelope.New(envelope.CodeInvalidInput, "nil caller lend secret")
+		return nil, nil, envelope.New(envelope.CodeInvalidInput, "nil caller lend secret")
 	}
 	if !v2RIDRe.MatchString(secret.RID) {
-		return nil, envelope.New(envelope.CodeInvalidInput, "invalid caller lend rid")
+		return nil, nil, envelope.New(envelope.CodeInvalidInput, "invalid caller lend rid")
 	}
 	if len(secret.CallerPub) != ed25519.PublicKeySize || len(secret.RecipientPub) != ed25519.PublicKeySize {
-		return nil, envelope.New(envelope.CodeInvalidInput, "invalid caller lend key material")
+		return nil, nil, envelope.New(envelope.CodeInvalidInput, "invalid caller lend key material")
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
 	if secret.IsExpired(now) {
-		return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		return nil, nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 	}
 	canonBroker, err := NormalizeBrokerURL(secret.BrokerURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	wsBase, err := relayproto.NormalizeWSURL(canonBroker)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	endpoint := wsBase + "/v1/lend?id=" + secret.RID + "&role=caller&exp=" + strconv.FormatInt(secret.ExpiresAt.Unix(), 10)
 	ws, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
@@ -240,13 +252,13 @@ func DialLendCaller(ctx context.Context, secret *CallerSecret, now time.Time, ht
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {
-		if resp != nil {
+		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		return nil, mapLendDialError("caller", resp, err)
+		return nil, resp, err
 	}
 	ws.SetReadLimit(maxBootstrapWSBytes)
-	return ws, nil
+	return ws, nil, nil
 }
 
 // DialLendHost validates inv's wall-clock bounds and requires an exact match
@@ -629,21 +641,38 @@ type CallerOffer struct {
 	// before blocking for a Provider, enabling link emission after wait open.
 	OnWaiting func()
 
-	nowFn            func() time.Time
-	nowMonoFn        func() time.Duration
-	offerDL          *tunnel.DualDeadline
-	handshakeTimeout time.Duration
+	nowFn                   func() time.Time
+	nowMonoFn               func() time.Duration
+	offerDL                 *tunnel.DualDeadline
+	handshakeTimeout        time.Duration
+	waitPingInterval        time.Duration
+	waitPingTimeout         time.Duration
+	reconnectInitialBackoff time.Duration
+	reconnectMaxBackoff     time.Duration
 
 	mu    sync.Mutex
 	state offerState
 }
 
-// CallerOfferOptions configures optional clocks and timeouts for CallerOffer.
+// CallerOfferOptions configures optional clocks, timeouts, keepalive, and
+// re-entry backoff bounds for CallerOffer.
 type CallerOfferOptions struct {
 	Now              func() time.Time
 	NowMono          func() time.Duration
 	HandshakeTimeout time.Duration
 	OnWaiting        func()
+	// WaitPingInterval configures idle wait-phase RFC 6455 WebSocket Ping
+	// keepalive on `/v1/lend` before pairing begins (0 defaults to 45s;
+	// negative disables wait-phase pings).
+	WaitPingInterval time.Duration
+	// WaitPingTimeout bounds the Pong wait for each wait-phase Ping (0 defaults
+	// to min(10s, WaitPingInterval)).
+	WaitPingTimeout time.Duration
+	// ReconnectInitialBackoff and ReconnectMaxBackoff bound the jittered
+	// exponential backoff for re-entry dials (attempt >= 1) across transient
+	// broker_unreachable and resource_locked errors (defaults 50ms and 2s).
+	ReconnectInitialBackoff time.Duration
+	ReconnectMaxBackoff     time.Duration
 }
 
 // NewCallerOffer constructs a CallerOffer binding secret and requested rights/TTL.
@@ -676,13 +705,17 @@ func NewCallerOffer(secret *CallerSecret, rights Rights, ttl time.Duration, advi
 	}
 	offerDL := tunnel.NewDualDeadline(secret.RID, secret.ExpiresAt, secret.OfferTTL, opts.Now, opts.NowMono)
 	return &CallerOffer{
-		Secret:           secret,
-		Request:          req,
-		OnWaiting:        opts.OnWaiting,
-		nowFn:            opts.Now,
-		nowMonoFn:        opts.NowMono,
-		offerDL:          offerDL,
-		handshakeTimeout: opts.HandshakeTimeout,
+		Secret:                  secret,
+		Request:                 req,
+		OnWaiting:               opts.OnWaiting,
+		nowFn:                   opts.Now,
+		nowMonoFn:               opts.NowMono,
+		offerDL:                 offerDL,
+		handshakeTimeout:        opts.HandshakeTimeout,
+		waitPingInterval:        opts.WaitPingInterval,
+		waitPingTimeout:         opts.WaitPingTimeout,
+		reconnectInitialBackoff: opts.ReconnectInitialBackoff,
+		reconnectMaxBackoff:     opts.ReconnectMaxBackoff,
 	}, nil
 }
 
@@ -1024,10 +1057,219 @@ func (o *CallerOffer) ServeBootstrapConn(ctx context.Context, conn net.Conn) (gr
 	}
 }
 
+func (o *CallerOffer) waitPingSchedule() (interval, timeout time.Duration, enabled bool) {
+	if o.waitPingInterval < 0 {
+		return 0, 0, false
+	}
+	interval = o.waitPingInterval
+	if interval == 0 {
+		interval = defaultWaitPingInterval
+	}
+	timeout = o.waitPingTimeout
+	if timeout <= 0 {
+		timeout = min(defaultWaitPingTimeout, interval)
+	}
+	return interval, timeout, true
+}
+
+func (o *CallerOffer) reconnectBackoffBounds() (initial, maxBackoff time.Duration) {
+	maxBackoff = o.reconnectMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultReconnectMaxBackoff
+	}
+	initial = o.reconnectInitialBackoff
+	if initial <= 0 {
+		initial = defaultReconnectInitialBackoff
+	}
+	if initial > maxBackoff {
+		initial = maxBackoff
+	}
+	return initial, maxBackoff
+}
+
+// firstReadNotifyConn wraps a net.Conn and invokes onFirst once as soon as the
+// first payload byte is read (signalling that a Provider has paired and begun
+// the TLS 1.3 handshake on `/v1/lend`).
+type firstReadNotifyConn struct {
+	net.Conn
+	once    sync.Once
+	onFirst func()
+}
+
+func (c *firstReadNotifyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.onFirst != nil {
+		c.once.Do(c.onFirst)
+	}
+	return n, err
+}
+
+const (
+	waitPingIdle uint32 = iota
+	waitPingStopped
+	waitPingClosing
+)
+
+// startWaitPing sends periodic RFC 6455 WebSocket Ping control frames while
+// waiting idle on `/v1/lend` (zero application frames, so hibernated Durable
+// Objects stay asleep).
+//
+// The idle Pong watchdog is decoupled from ws.Ping's context (which receives
+// offerCtx, not WaitPingTimeout) and synchronized with stop() via a single
+// atomic idle->stopped / idle->closing CAS, so once the first TLS byte arrives
+// neither WaitPingTimeout nor coder/websocket's write-timeout callback can
+// close the newly paired socket. Genuine transport failures while still idle
+// still close ws so WaitForGrant re-enters on the same unconsumed rid.
+func (o *CallerOffer) startWaitPing(offerCtx context.Context, ws *websocket.Conn) (stop func(), wait func()) {
+	interval, timeout, enabled := o.waitPingSchedule()
+	if !enabled || ws == nil {
+		return func() {}, func() {}
+	}
+	var (
+		state    atomic.Uint32
+		stopOnce sync.Once
+		stopCh   = make(chan struct{})
+		doneCh   = make(chan struct{})
+		pingWG   sync.WaitGroup
+	)
+	stop = func() {
+		state.CompareAndSwap(waitPingIdle, waitPingStopped)
+		stopOnce.Do(func() { close(stopCh) })
+	}
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-offerCtx.Done():
+				return
+			case <-ticker.C:
+				if state.Load() != waitPingIdle {
+					return
+				}
+				pingRes := make(chan error, 1)
+				pingWG.Add(1)
+				go func() {
+					defer pingWG.Done()
+					pingRes <- ws.Ping(offerCtx)
+				}()
+
+				timer := time.NewTimer(timeout)
+				select {
+				case <-stopCh:
+					timer.Stop()
+					return
+				case <-offerCtx.Done():
+					timer.Stop()
+					return
+				case perr := <-pingRes:
+					timer.Stop()
+					if perr != nil {
+						if offerCtx.Err() == nil && state.CompareAndSwap(waitPingIdle, waitPingClosing) {
+							_ = ws.CloseNow()
+						}
+						return
+					}
+				case <-timer.C:
+					if offerCtx.Err() == nil && state.CompareAndSwap(waitPingIdle, waitPingClosing) {
+						_ = ws.CloseNow()
+					}
+					return
+				}
+			}
+		}
+	}()
+	return stop, func() {
+		<-doneCh
+		pingWG.Wait()
+	}
+}
+
+func isRetryableReentryCode(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch envelope.As(err).Code {
+	case envelope.CodeResourceLocked, envelope.CodeBrokerUnreachable:
+		return true
+	default:
+		return false
+	}
+}
+
+// isRetryableReentryDialFailure distinguishes transient re-entry failures
+// (408/409/429, 5xx, unexpected 1xx/2xx non-upgrade proxy pages, and
+// network/EOF/TLS/dial timeouts) from explicit permanent HTTP refusals
+// (3xx redirects, 400/401/403/404/405/410/etc., or intentional no-redirect
+// refusal) and terminal envelope errors.
+func isRetryableReentryDialFailure(resp *http.Response, rawErr, mappedErr error) bool {
+	if mappedErr == nil || errors.Is(rawErr, errRedirectsDisabled) {
+		return false
+	}
+	if resp != nil {
+		code := resp.StatusCode
+		switch {
+		case code == http.StatusConflict || code == http.StatusTooManyRequests || code == http.StatusRequestTimeout:
+			return true
+		case code >= 500 && code <= 599:
+			return true
+		case code >= 300 && code <= 499:
+			return false
+		default:
+			// Unexpected 1xx/2xx non-upgrade responses (e.g. a temporary HTTP 200
+			// maintenance page during WS upgrade) fall through to envelope check.
+			return isRetryableReentryCode(mappedErr)
+		}
+	}
+	return isRetryableReentryCode(mappedErr)
+}
+
+// jitteredBackoff applies equal jitter in [base/2, base] so synchronized
+// reconnects spread out while staying strictly <= base and never spinning at 0.
+func jitteredBackoff(base time.Duration) time.Duration {
+	if base <= 1 {
+		return base
+	}
+	half := base / 2
+	span := base - half
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(span)+1))
+	if err != nil {
+		return base
+	}
+	return half + time.Duration(n.Int64())
+}
+
+func sleepOfferContext(offerCtx, parentCtx context.Context, isOfferExpired func() bool, d time.Duration) error {
+	if d <= 0 {
+		if isOfferExpired() {
+			return envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		return parentCtx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-offerCtx.Done():
+		if isOfferExpired() || parentCtx.Err() == nil {
+			return envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		return parentCtx.Err()
+	case <-timer.C:
+		if isOfferExpired() {
+			return envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		return parentCtx.Err()
+	}
+}
+
 // WaitForGrant opens `/v1/lend?id=<rid>&role=caller&exp=<x>` and waits for an
-// authenticated Grant or Deny, automatically re-entering the wait with the same
-// rid if a pairing ends without either (Cancel, worker crash, rogue TLS fail)
-// until the invitation expires on either the wall or monotonic clock.
+// authenticated Grant or Deny, sending idle wait-phase RFC 6455 Ping keepalives
+// and automatically re-entering the wait with the same rid if a wait socket
+// drops or a pairing ends without Grant or Deny (Cancel, worker crash, rogue
+// TLS fail) until the invitation expires on either the wall or monotonic clock.
 func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client) (*Grant, error) {
 	if o.IsConsumed() {
 		return nil, envelope.New(envelope.CodeSuperseded, "lend invitation rid already consumed")
@@ -1035,7 +1277,12 @@ func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client)
 	offerCtx, isOfferExpired, stopOfferWatch := o.withOfferDeadline(ctx)
 	defer stopOfferWatch()
 
-	var attempt int
+	initialBackoff, maxBackoff := o.reconnectBackoffBounds()
+	emptyDropBackoff := initialBackoff
+	var (
+		attempt               int
+		consecutiveEmptyDrops int
+	)
 	for {
 		if o.IsConsumed() {
 			return nil, envelope.New(envelope.CodeSuperseded, "lend invitation rid already consumed")
@@ -1047,7 +1294,7 @@ func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client)
 			return nil, err
 		}
 
-		ws, err := o.dialCallerForAttempt(offerCtx, attempt, httpClient)
+		ws, err := o.dialCallerForAttempt(offerCtx, ctx, isOfferExpired, attempt, httpClient)
 		if err != nil {
 			if isOfferExpired() {
 				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
@@ -1058,10 +1305,23 @@ func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client)
 		if o.OnWaiting != nil {
 			o.OnWaiting()
 		}
+
+		connectedAt := time.Now()
+		var firstByteSeen atomic.Bool
+		stopPing, waitPing := o.startWaitPing(offerCtx, ws)
 		conn := WSToNetConn(offerCtx, ws)
-		grant, terminal, berr := o.ServeBootstrapConn(offerCtx, conn)
-		_ = conn.Close()
+		waitConn := &firstReadNotifyConn{
+			Conn: conn,
+			onFirst: func() {
+				firstByteSeen.Store(true)
+				stopPing()
+			},
+		}
+		grant, terminal, berr := o.ServeBootstrapConn(offerCtx, waitConn)
+		stopPing()
 		_ = ws.CloseNow()
+		_ = conn.Close()
+		waitPing()
 
 		if terminal {
 			if isOfferExpired() && grant == nil && envelope.As(berr).Code != envelope.CodeLeaseNotApproved && envelope.As(berr).Code != envelope.CodeSuperseded {
@@ -1075,40 +1335,81 @@ func (o *CallerOffer) WaitForGrant(ctx context.Context, httpClient *http.Client)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		select {
-		case <-offerCtx.Done():
-			if isOfferExpired() {
-				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+
+		pause := reentryPause
+		if !firstByteSeen.Load() && time.Since(connectedAt) < maxBackoff {
+			consecutiveEmptyDrops++
+			if consecutiveEmptyDrops >= 2 {
+				pause = jitteredBackoff(emptyDropBackoff)
+				if emptyDropBackoff < maxBackoff {
+					emptyDropBackoff *= 2
+					if emptyDropBackoff > maxBackoff {
+						emptyDropBackoff = maxBackoff
+					}
+				}
 			}
-			return nil, ctx.Err()
-		case <-time.After(15 * time.Millisecond):
+		} else {
+			consecutiveEmptyDrops = 0
+			emptyDropBackoff = initialBackoff
+		}
+		if serr := sleepOfferContext(offerCtx, ctx, isOfferExpired, pause); serr != nil {
+			return nil, serr
 		}
 	}
 }
 
-func (o *CallerOffer) dialCallerForAttempt(ctx context.Context, attempt int, httpClient *http.Client) (*websocket.Conn, error) {
-	backoff := 15 * time.Millisecond
-	deadline := time.Now().Add(reentryConflictWindow)
+func (o *CallerOffer) dialCallerForAttempt(
+	offerCtx, parentCtx context.Context,
+	isOfferExpired func() bool,
+	attempt int,
+	httpClient *http.Client,
+) (*websocket.Conn, error) {
+	initial, maxBackoff := o.reconnectBackoffBounds()
+	backoff := initial
 	for {
-		if o.offerExpired() {
+		if isOfferExpired() {
 			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 		}
-		ws, err := DialLendCaller(ctx, o.Secret, o.now(), httpClient)
-		if err == nil {
-			return ws, nil
-		}
-		// On re-entry right after our own closed pairing, allow the broker a
-		// short window to release the prior active pair before returning 409.
-		if attempt == 0 || envelope.As(err).Code != envelope.CodeResourceLocked || time.Now().After(deadline) || o.offerExpired() {
+		if err := parentCtx.Err(); err != nil {
 			return nil, err
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff):
+		dialCtx, dialCancel := context.WithTimeout(offerCtx, o.hsTimeout())
+		ws, resp, rawErr := dialLendCallerRaw(dialCtx, o.Secret, o.now(), httpClient)
+		dialCancel()
+		if rawErr == nil {
+			if isOfferExpired() {
+				_ = ws.CloseNow()
+				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+			}
+			if cerr := parentCtx.Err(); cerr != nil {
+				_ = ws.CloseNow()
+				return nil, cerr
+			}
+			return ws, nil
 		}
-		if backoff < 120*time.Millisecond {
+		err := mapLendDialError("caller", resp, rawErr)
+		if isOfferExpired() {
+			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		if cerr := parentCtx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		if offerCtx.Err() != nil {
+			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		// Never retry attempt 0 (fail fast before lend_link is emitted) and
+		// never retry permanent HTTP refusals, redirects, or terminal errors.
+		if attempt == 0 || !isRetryableReentryDialFailure(resp, rawErr, err) {
+			return nil, err
+		}
+		if serr := sleepOfferContext(offerCtx, parentCtx, isOfferExpired, jitteredBackoff(backoff)); serr != nil {
+			return nil, serr
+		}
+		if backoff < maxBackoff {
 			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
 }

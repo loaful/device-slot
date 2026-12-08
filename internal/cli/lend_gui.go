@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/adbadapter"
@@ -16,11 +17,16 @@ import (
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
-const defaultLendUIEndGrace = 2 * time.Second
+const (
+	defaultLendUIEndGrace  = 3 * time.Second
+	ridReopenRetryBudget   = 600 * time.Millisecond
+	ridReopenRetryInterval = 25 * time.Millisecond
+)
 
 // guiLendSession coordinates one ephemeral loopback lendui.Server, its
-// LeaseControlSocket reopen handler, its Stop revocation hook, and at most one
-// bounded /usr/bin/caffeinate keep-awake assertion through MacTools.
+// per-rid 0600 reopen socket, its LeaseControlSocket reopen handler, its Stop
+// revocation hook, and at most one bounded /usr/bin/caffeinate keep-awake
+// assertion through MacTools.
 type guiLendSession struct {
 	env              *registry.Env
 	mac              MacTools
@@ -31,6 +37,8 @@ type guiLendSession struct {
 	pidAlive         func(int) bool
 	cancelWorker     context.CancelFunc
 	endDeliveryGrace time.Duration
+
+	cancelledConnecting atomic.Bool
 
 	mu              sync.Mutex
 	uiSrv           *lendui.Server
@@ -65,47 +73,149 @@ func newGUILendSession(
 	}
 }
 
-// Present implements lend.Presenter. It starts the loopback lendui.Server
-// strictly AFTER TLS 1.3 key pinning and Request verification (spec §3), opens
-// the single-use #boot= URL via NSWorkspace on stdin (never argv), and waits
-// for an explicit owner decision. Closing or reloading the tab sends nothing.
-func (g *guiLendSession) Present(ctx context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
+func (g *guiLendSession) refreshDevices(rctx context.Context) ([]lend.DeviceOption, error) {
+	devs, derr := discoverLendPhysicalAndroidDevices(rctx, g.env, g.cfg, g.adbPort)
+	if derr != nil {
+		return nil, derr
+	}
+	return lend.FilterAndAnnotateDevices(rctx, g.stateDir, devs, g.env.Now(), g.pidAlive), nil
+}
+
+func (g *guiLendSession) handleCancelConnecting() {
+	g.cancelledConnecting.Store(true)
+	if g.cancelWorker != nil {
+		g.cancelWorker()
+	}
+}
+
+func (g *guiLendSession) wasCancelledConnecting() bool {
+	return g.cancelledConnecting.Load()
+}
+
+func (g *guiLendSession) startedUI() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.uiSrv != nil
+}
+
+// onRIDLocked is invoked by lend.RunWorker strictly AFTER invitation clock,
+// exact configured broker, and per-rid deduplication lock checks succeed, and
+// BEFORE dialing the broker. It starts the loopback lendui.Server in strictly
+// read-only PhaseConnecting, binds the 0600 per-rid reopen socket so duplicate
+// clicks reopen this same single page, and opens the single-use #boot= URL via
+// NSWorkspace on stdin (never argv).
+func (g *guiLendSession) onRIDLocked(ctx context.Context, rid string) (func(), error) {
 	srv, err := lendui.Start(lendui.Config{
-		Prompt:           prompt,
+		InitialPhase:     lendui.PhaseConnecting,
 		KeepAwakeDefault: g.cfg.EffectiveKeepAwake(),
-		RefreshDevices: func(rctx context.Context) ([]lend.DeviceOption, error) {
-			devs, derr := discoverLendPhysicalAndroidDevices(rctx, g.env, g.cfg, g.adbPort)
-			if derr != nil {
-				return nil, derr
-			}
-			return lend.FilterAndAnnotateDevices(rctx, g.stateDir, devs, g.env.Now(), g.pidAlive), nil
-		},
-		OnStop: g.handleStopFromUI,
-		Now:    g.env.Now,
+		RefreshDevices:   g.refreshDevices,
+		OnCancel:         g.handleCancelConnecting,
+		OnStop:           g.handleStopFromUI,
+		Now:              g.env.Now,
 	})
 	if err != nil {
-		return lend.ConsentSelection{}, err
+		return nil, err
 	}
 
 	g.mu.Lock()
 	g.uiSrv = srv
 	g.mu.Unlock()
 
-	launchURL, err := srv.MintLaunchURL()
+	ridSrv, err := adbadapter.StartRIDReopenServer(g.stateDir, rid, g.mintReopenURL)
 	if err != nil {
 		g.closeUI()
-		return lend.ConsentSelection{}, err
+		return nil, err
+	}
+
+	launchURL, err := srv.MintLaunchURL()
+	if err != nil {
+		_ = ridSrv.Close()
+		g.closeUI()
+		return nil, err
 	}
 
 	openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
 	openErr := openLendPageURL(openCtx, g.mac, launchURL)
 	openCancel()
 	if openErr != nil {
+		if g.wasCancelledConnecting() {
+			// Owner already authenticated to the visible connecting page and
+			// clicked Cancel while the desktop opener was still returning.
+			// Clean up the per-rid socket now (before releasing rid lock) and
+			// keep uiSrv for finish()'s normal terminal-delivery shutdown with
+			// zero error dialog.
+			_ = ridSrv.Close()
+			return nil, envelope.New(envelope.CodeLeaseNotApproved, "lend request cancelled before grant")
+		}
+		if ctx.Err() != nil {
+			// Offer deadline or parent cancellation interrupted the desktop
+			// opener while the loopback server may already have an active tab
+			// (distinct from openCtx's own 15s launcher timeout where ctx.Err()
+			// stays nil). Clean up ridSrv now and preserve uiSrv so finish()
+			// delivers the terminal state inside the page with zero alert (S5).
+			_ = ridSrv.Close()
+			return nil, ctx.Err()
+		}
 		g.mu.Lock()
 		g.openErr = openErr
 		g.mu.Unlock()
+		_ = ridSrv.Close()
 		g.closeUI()
-		return lend.ConsentSelection{}, openErr
+		return nil, openErr
+	}
+
+	return func() {
+		_ = ridSrv.Close()
+	}, nil
+}
+
+// Present implements lend.Presenter. When onRIDLocked already opened the single
+// loopback lendui.Server in PhaseConnecting, Present transitions that same
+// server to PhasePending strictly AFTER TLS 1.3 key pinning and Request
+// verification without opening a second tab. Closing or reloading the tab sends
+// nothing.
+func (g *guiLendSession) Present(ctx context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
+	g.mu.Lock()
+	srv := g.uiSrv
+	g.mu.Unlock()
+
+	if srv != nil {
+		if !srv.SetPending(prompt) {
+			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+		}
+	} else {
+		var err error
+		srv, err = lendui.Start(lendui.Config{
+			Prompt:           prompt,
+			KeepAwakeDefault: g.cfg.EffectiveKeepAwake(),
+			RefreshDevices:   g.refreshDevices,
+			OnStop:           g.handleStopFromUI,
+			Now:              g.env.Now,
+		})
+		if err != nil {
+			return lend.ConsentSelection{}, err
+		}
+
+		g.mu.Lock()
+		g.uiSrv = srv
+		g.mu.Unlock()
+
+		launchURL, err := srv.MintLaunchURL()
+		if err != nil {
+			g.closeUI()
+			return lend.ConsentSelection{}, err
+		}
+
+		openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
+		openErr := openLendPageURL(openCtx, g.mac, launchURL)
+		openCancel()
+		if openErr != nil {
+			g.mu.Lock()
+			g.openErr = openErr
+			g.mu.Unlock()
+			g.closeUI()
+			return lend.ConsentSelection{}, openErr
+		}
 	}
 
 	dec, err := srv.WaitDecision(ctx)
@@ -284,6 +394,21 @@ func (g *guiLendSession) finish(res lend.WorkerResult, err error) {
 				case envelope.CodeDeviceCodeExpired:
 					cause = "offer_expired"
 					detail = "lend invitation expired"
+				case envelope.CodeNotFound:
+					cause = "caller_gone"
+					detail = ae.Message
+				case envelope.CodeBrokerUnreachable:
+					cause = "broker_unreachable"
+					detail = ae.Message
+				case envelope.CodeApprovalBindingFailed:
+					cause = "tls_pin_failed"
+					detail = ae.Message
+				case envelope.CodeSuperseded:
+					cause = "superseded"
+					detail = ae.Message
+				case envelope.CodeResourceLocked:
+					cause = "busy"
+					detail = ae.Message
 				case envelope.CodeLeaseNotApproved:
 					cause = "cancelled"
 					detail = ae.Message
@@ -349,4 +474,49 @@ func showLendPrecheckFailureDialog(mac MacTools, program string, untrustedBroker
 	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	_ = showInfoDialog(dctx, mac, "device-slot", body)
 	dcancel()
+}
+
+// reopenExistingRIDOnce performs a single non-retrying owner-private lookup on
+// rid's reopen socket (used when an already-expired invitation link is clicked
+// again to re-enter a still-active lend whose lease outlives the offer window).
+func reopenExistingRIDOnce(ctx context.Context, stateDir, rid string, mac MacTools) error {
+	launchURL, err := adbadapter.RequestRIDReopen(ctx, stateDir, rid)
+	if err != nil {
+		return err
+	}
+	openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
+	oerr := openLendPageURL(openCtx, mac, launchURL)
+	openCancel()
+	return oerr
+}
+
+// reopenExistingRID asks the live worker holding rid's deduplication lock over
+// its 0600 AF_UNIX per-rid reopen socket to mint a fresh #boot= URL and opens
+// that single loopback page without showing a duplicate-worker error dialog.
+func reopenExistingRID(ctx context.Context, stateDir, rid string, mac MacTools) error {
+	deadline := time.Now().Add(ridReopenRetryBudget)
+	var lastErr error
+	for {
+		launchURL, err := adbadapter.RequestRIDReopen(ctx, stateDir, rid)
+		if err == nil {
+			openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
+			oerr := openLendPageURL(openCtx, mac, launchURL)
+			openCancel()
+			return oerr
+		}
+		lastErr = err
+		if envelope.As(err).Code != envelope.CodeResourceLocked {
+			return err
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return lastErr
+		}
+		timer := time.NewTimer(ridReopenRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return lastErr
+		case <-timer.C:
+		}
+	}
 }

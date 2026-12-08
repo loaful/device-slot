@@ -1,14 +1,19 @@
 package adbadapter_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/loaful/device-slot/internal/adbadapter"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/store"
 )
 
 func shortControlDir(t *testing.T) string {
@@ -87,5 +92,113 @@ func TestControlServerReopenGenerationBoundAndHeadlessRefusal(t *testing.T) {
 	defer headless.Close()
 	if _, err := adbadapter.RequestControlReopen(context.Background(), stateDir, "sl-headless-1", 2); err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
 		t.Fatalf("headless reopen = %v, want capability_unsupported", err)
+	}
+}
+
+func TestRIDReopenServerPermissionsValidationAndCleanup(t *testing.T) {
+	stateDir := shortControlDir(t)
+	rid := "0123456789abcdef0123456789abcdef"
+
+	// Invalid rid fails closed on both server and client.
+	if _, err := adbadapter.StartRIDReopenServer(stateDir, "../bad", func() (string, error) { return "", nil }); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+		t.Fatalf("invalid rid StartRIDReopenServer = %v, want invalid_input", err)
+	}
+	if _, err := adbadapter.RequestRIDReopen(context.Background(), stateDir, "NOTHEX"); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+		t.Fatalf("invalid rid RequestRIDReopen = %v, want invalid_input", err)
+	}
+
+	var count atomic.Int32
+	srv, err := adbadapter.StartRIDReopenServer(stateDir, rid, func() (string, error) {
+		n := count.Add(1)
+		return fmt.Sprintf("http://127.0.0.1:45678/#boot=token_%d_0123456789abcdef0123456789abcdef", n), nil
+	})
+	if err != nil {
+		t.Fatalf("StartRIDReopenServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Socket must be owner-private 0600.
+	fi, err := os.Stat(srv.SocketPath())
+	if err != nil {
+		t.Fatalf("stat rid reopen socket: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("rid reopen socket mode = %04o, want 0600", fi.Mode().Perm())
+	}
+
+	u1, err := adbadapter.RequestRIDReopen(context.Background(), stateDir, rid)
+	if err != nil {
+		t.Fatalf("first RequestRIDReopen: %v", err)
+	}
+	u2, err := adbadapter.RequestRIDReopen(context.Background(), stateDir, rid)
+	if err != nil {
+		t.Fatalf("second RequestRIDReopen: %v", err)
+	}
+	if u1 == u2 || u1 == "" || u2 == "" {
+		t.Fatalf("expected distinct single-use launch URLs: u1=%q u2=%q", u1, u2)
+	}
+
+	// Non-loopback URL from callback is rejected fail-closed.
+	badRID := "fedcba9876543210fedcba9876543210"
+	badSrv, err := adbadapter.StartRIDReopenServer(stateDir, badRID, func() (string, error) {
+		return "https://evil.example/#boot=0123456789abcdef0123456789abcdef0123", nil
+	})
+	if err != nil {
+		t.Fatalf("StartRIDReopenServer bad: %v", err)
+	}
+	defer badSrv.Close()
+	if _, err := adbadapter.RequestRIDReopen(context.Background(), stateDir, badRID); err == nil || envelope.As(err).Code != envelope.CodeInternal {
+		t.Fatalf("non-loopback URL reopen = %v, want internal error", err)
+	}
+
+	// Close unlinks the socket cleanly.
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(srv.SocketPath()); !os.IsNotExist(err) {
+		t.Fatalf("socket still exists after Close: %v", err)
+	}
+	if _, err := adbadapter.RequestRIDReopen(context.Background(), stateDir, rid); err == nil || envelope.As(err).Code != envelope.CodeResourceLocked {
+		t.Fatalf("post-close RequestRIDReopen = %v, want resource_locked", err)
+	}
+
+	// S4 regression: a 68-byte stateDir that fits LeaseControlSocket MUST also fit RIDReopenSocket,
+	// and full 32-hex rid mismatch on the wire MUST fail closed with fence_mismatch.
+	base := shortControlDir(t)
+	padLen := 68 - len(base) - 1
+	if padLen < 1 {
+		padLen = 1
+	}
+	longState := filepath.Join(base, strings.Repeat("a", padLen))
+	if err := os.MkdirAll(longState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leaseID, err := store.NewLeaseID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.RIDReopenSocket(longState, rid)) > len(store.LeaseControlSocket(longState, leaseID)) {
+		t.Fatalf("RIDReopenSocket (%d bytes) exceeds LeaseControlSocket (%d bytes)", len(store.RIDReopenSocket(longState, rid)), len(store.LeaseControlSocket(longState, leaseID)))
+	}
+	longSrv, err := adbadapter.StartRIDReopenServer(longState, rid, func() (string, error) {
+		return "http://127.0.0.1:45679/#boot=token_long_0123456789abcdef0123456789abcdef", nil
+	})
+	if err != nil {
+		t.Fatalf("StartRIDReopenServer on %d-byte stateDir failed: %v", len(longState), err)
+	}
+	defer longSrv.Close()
+	if got, err := adbadapter.RequestRIDReopen(context.Background(), longState, rid); err != nil || !strings.HasPrefix(got, "http://127.0.0.1:45679/#boot=") {
+		t.Fatalf("RequestRIDReopen on %d-byte stateDir = (%q, %v)", len(longState), got, err)
+	}
+	// Wire protocol still enforces full 32-hex rid equality.
+	rawConn, err := net.Dial("unix", longSrv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	_, _ = fmt.Fprintf(rawConn, "reopen %s\n", "ffffffffffffffffffffffffffffffff")
+	line, err := bufio.NewReader(rawConn).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "ERR fence_mismatch ") {
+		t.Fatalf("wire rid mismatch reply = (%q, %v), want ERR fence_mismatch", line, err)
 	}
 }

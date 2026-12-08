@@ -1,144 +1,264 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>device-slot — Click to Lend</title>
+<title>device-slot</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
-<main class="container" id="app">
-  <header class="header">
-    <h1>device-slot</h1>
-    <p id="caller-badge" class="badge badge-warn" role="status">[UNVERIFIED REMOTE CALLER]</p>
+<div class="frame" id="app">
+  <header class="topbar">
+    <div id="progress-track" class="progress-track" aria-hidden="true">
+      <div class="progress-bar"></div>
+    </div>
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="14" height="14" rx="3" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M6.5 6.5H11.5M6.5 9.5H11.5M9 9.5V12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+        </svg>
+        <h1>device-slot</h1>
+      </div>
+      <div class="lang-switch" id="lang-switch" role="group" aria-label="语言">
+        <span class="lang-thumb" aria-hidden="true"></span>
+        <button type="button" id="btn-lang-zh" class="lang-btn is-active" aria-pressed="true">中文</button>
+        <button type="button" id="btn-lang-en" class="lang-btn" aria-pressed="false">EN</button>
+      </div>
+    </div>
   </header>
 
   <noscript>
-    <section class="card alert" role="alert">
-      <h2>JavaScript required</h2>
-      <p>This local lend page requires JavaScript to authenticate with the local worker and display live device status.</p>
-    </section>
+    <div class="stage">
+      <section class="narrow-panel panel-error" role="alert">
+        <h2>需要启用 JavaScript</h2>
+        <p>本地借出页面需要启用 JavaScript 才能与本地工作进程认证并展示设备状态。This local lend page requires JavaScript to authenticate with the local worker and display live device status.</p>
+      </section>
+    </div>
   </noscript>
 
-  <section id="view-loading" class="card" aria-live="polite">
-    <p>Connecting to local lend worker…</p>
-  </section>
-
-  <section id="view-auth-error" class="card alert" role="alert" hidden>
-    <h2>Session link unavailable</h2>
-    <p id="auth-error-msg">This tab does not hold an active session token. Closing or reloading a tab never approves, denies, or revokes a lend.</p>
-    <p class="muted">If a lend is active, open <strong>device-slot Approver</strong> from Finder (or run <code>device-slot lend status --open</code>) to reopen the live page. If you have not granted yet, click the original link again.</p>
-  </section>
-
-  <section id="view-pending" hidden aria-labelledby="pending-heading">
-    <div class="card">
-      <h2 id="pending-heading">Review remote lend request</h2>
-      <p class="muted">Compare this caller fingerprint with the one in your chat message before granting access.</p>
-      <dl class="meta-grid">
-        <dt>Caller</dt>
-        <dd id="meta-caller"></dd>
-        <dt>Caller key fingerprint (C)</dt>
-        <dd><code id="meta-fp" class="fp"></code></dd>
-        <dt>Broker</dt>
-        <dd><code id="meta-broker"></code></dd>
-        <dt>Requested rights</dt>
-        <dd id="meta-rights"></dd>
-        <dt>Duration &amp; deadline</dt>
-        <dd id="meta-deadline"></dd>
-      </dl>
-
-      <div id="advisory-block" class="advisory" hidden>
-        <p class="advisory-label">Advisory command (unverified — caller may run anything allowed by granted rights):</p>
-        <pre><code id="meta-advisory"></code></pre>
+  <div class="bench" id="workspace">
+    <div class="rail-band" id="stepper-nav" role="navigation" aria-label="借出流程进度">
+      <div class="rail-inner">
+        <ol id="stepper" class="stepper">
+          <li id="step-connect" class="step is-current is-busy" aria-current="step">
+            <span class="step-dot" id="step-connect-dot" aria-hidden="true">1</span>
+            <span class="step-label" id="step-connect-label">连接中</span>
+          </li>
+          <li id="step-review" class="step is-upcoming">
+            <span class="step-dot" id="step-review-dot" aria-hidden="true">2</span>
+            <span class="step-label" id="step-review-label">核对并选设备</span>
+          </li>
+          <li id="step-active" class="step is-upcoming">
+            <span class="step-dot" id="step-active-dot" aria-hidden="true">3</span>
+            <span class="step-label" id="step-active-label">借出中</span>
+          </li>
+          <li id="step-ended" class="step is-upcoming">
+            <span class="step-dot" id="step-ended-dot" aria-hidden="true">4</span>
+            <span class="step-label" id="step-ended-label">已结束</span>
+          </li>
+        </ol>
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-row">
-        <h2 id="picker-heading">Physical Android phones</h2>
-        <button type="button" id="btn-refresh" class="btn btn-secondary">Check Again</button>
+    <main class="stage">
+      <div id="caller-banner" class="caller-tag" role="status" hidden>
+        <span class="caller-dot" aria-hidden="true"></span>
+        <span id="caller-badge" class="caller-badge">[未验证的远程请求方]</span>
       </div>
-      <div id="discovery-error" class="alert-inline" role="alert" hidden></div>
-      <div id="picker-status" class="sr-live" role="status" aria-live="polite"></div>
-      <fieldset class="device-fieldset" aria-labelledby="picker-heading">
-        <legend class="sr-only">Choose a physical Android phone to lend</legend>
-        <div id="device-list" class="device-list"></div>
-      </fieldset>
-      <p id="device-empty" class="muted" hidden>No physical Android phones detected. Plug in a phone over USB and click Check Again.</p>
-    </div>
+      <section id="view-loading" class="narrow-panel stage-enter" aria-live="polite" aria-busy="true">
+        <div class="heading-row">
+          <span class="spinner" aria-hidden="true"></span>
+          <h2 id="loading-heading">正在连接本地借出服务…</h2>
+        </div>
+        <p id="loading-desc" class="lead-copy">正在完成本地会话认证并读取当前状态。</p>
+      </section>
 
-    <div class="card">
-      <div class="checkbox-row">
-        <input type="checkbox" id="keep-awake">
-        <label for="keep-awake">
-          <strong>Keep this Mac awake while lending</strong>
-          <span id="keep-awake-desc" class="muted block-note">Holds caffeinate -i until the lend deadline (display and lid sleep are not held; never re-armed).</span>
-        </label>
-      </div>
+      <section id="view-connecting" class="narrow-panel stage-enter" hidden aria-labelledby="connecting-heading" aria-live="polite" aria-busy="true">
+        <div class="heading-row">
+          <span class="spinner" aria-hidden="true"></span>
+          <h2 id="connecting-heading">正在连接远程请求方…</h2>
+        </div>
+        <p id="connecting-desc" class="lead-copy">正在通过中继建立加密连接并校验指纹；此时尚未共享或读取任何手机。</p>
+        <div id="connecting-error" class="alert-inline" role="alert" hidden></div>
+        <div class="actions">
+          <button type="button" id="btn-cancel-connecting" class="btn btn-default">
+            <span class="btn-spinner" id="spin-cancel-connecting" aria-hidden="true" hidden></span>
+            <span id="label-cancel-connecting">取消</span>
+          </button>
+        </div>
+      </section>
 
-      <div id="consent-box" class="consent-box">
-        <p id="consent-text"></p>
-      </div>
+      <section id="view-auth-error" class="narrow-panel panel-error stage-enter" role="alert" hidden aria-labelledby="auth-error-heading">
+        <h2 id="auth-error-heading">会话链接不可用</h2>
+        <p id="auth-error-msg" class="lead-copy">此标签页未持有有效的会话令牌。关闭或刷新标签页不会批准、拒绝或撤销借出。</p>
+        <p class="muted small-note">
+          <span id="auth-hint-p1">如果当前正在借出手机，可从访达打开 </span><strong class="inline-em">device-slot Approver</strong><span id="auth-hint-p2">（或运行 </span><code>device-slot lend status --open</code><span id="auth-hint-p3">）重新打开实时页面；如果尚未授权，请重新点击原链接。</span>
+        </p>
+      </section>
 
-      <div id="action-error" class="alert-inline" role="alert" hidden></div>
+      <section id="view-pending" class="pending-grid stage-enter" hidden aria-labelledby="pending-heading" aria-busy="false">
+        <div class="dossier-col">
+          <div class="col-head">
+            <h2 id="pending-heading">核对远程借出请求</h2>
+            <p id="pending-lead" class="lead-copy">授权前请与聊天中的请求方指纹逐字比对。</p>
+          </div>
 
-      <div class="actions">
-        <button type="button" id="btn-cancel" class="btn btn-default">Cancel</button>
-        <button type="button" id="btn-deny" class="btn btn-danger-outline">Deny</button>
-        <button type="button" id="btn-grant" class="btn btn-primary" disabled>Grant full ADB debugging</button>
-      </div>
-      <p class="muted small-note">Cancel is the default. Closing or reloading this tab never approves, denies, or revokes.</p>
-    </div>
-  </section>
+          <div class="fp-plate">
+            <span id="dt-fp" class="fp-plate-label">请求方密钥指纹 (C)</span>
+            <code id="meta-fp" class="fp"></code>
+          </div>
 
-  <section id="view-granting" class="card" hidden aria-live="polite">
-    <h2>Activating lend…</h2>
-    <p id="granting-desc">Waiting for the remote caller to accept the grant and connect.</p>
-    <div class="actions">
-      <button type="button" id="btn-stop-granting" class="btn btn-danger">Stop</button>
-    </div>
-  </section>
+          <dl class="meta-grid">
+            <dt id="dt-caller">请求方</dt>
+            <dd id="meta-caller"></dd>
+            <dt id="dt-broker">中继服务</dt>
+            <dd><code id="meta-broker" class="mono-val"></code></dd>
+            <dt id="dt-rights">申请权限</dt>
+            <dd id="meta-rights"></dd>
+            <dt id="dt-deadline">借出时长与截止时间</dt>
+            <dd id="meta-deadline"></dd>
+          </dl>
 
-  <section id="view-active" class="card" hidden aria-labelledby="active-heading">
-    <h2 id="active-heading">Lend active</h2>
-    <p id="active-device" class="active-device"></p>
-    <div class="countdown-box" role="status" aria-live="polite">
-      <span class="countdown-label">Time remaining</span>
-      <span id="active-countdown" class="countdown-value">--:--</span>
-      <span id="active-until" class="muted"></span>
-    </div>
-    <dl class="meta-grid">
-      <dt>Caller key fingerprint (C)</dt>
-      <dd><code id="active-fp" class="fp"></code></dd>
-      <dt>Rights</dt>
-      <dd id="active-rights"></dd>
-      <dt>Lease / Fence</dt>
-      <dd><code id="active-lease"></code></dd>
-      <dt>Keep-awake</dt>
-      <dd id="active-keep-awake"></dd>
-    </dl>
-    <div id="active-error" class="alert-inline" role="alert" hidden></div>
-    <div class="actions">
-      <button type="button" id="btn-stop" class="btn btn-danger">Stop lending now</button>
-    </div>
-    <p class="muted small-note">Closing this tab keeps the lend running until the deadline or caller release. Open <strong>device-slot Approver</strong> from Finder to reopen this page.</p>
-  </section>
+          <div id="advisory-block" class="advisory" hidden>
+            <p id="advisory-label" class="advisory-label">参考命令（未验证，请求方可执行授权范围内任意操作）</p>
+            <pre><code id="meta-advisory"></code></pre>
+          </div>
+        </div>
 
-  <section id="view-ended" class="card" hidden aria-labelledby="ended-heading" role="status" aria-live="polite">
-    <h2 id="ended-heading">Lend ended</h2>
-    <p id="ended-summary" class="ended-summary"></p>
-    <dl id="ended-meta" class="meta-grid" hidden>
-      <dt>Device</dt>
-      <dd id="ended-device"></dd>
-      <dt>Cause</dt>
-      <dd><code id="ended-cause"></code></dd>
-      <dt>Ended at</dt>
-      <dd id="ended-at"></dd>
-    </dl>
-    <p class="muted small-note">You can close this tab safely. The local worker and listener have stopped.</p>
-  </section>
-</main>
+        <div class="decision-col">
+          <div class="section-row">
+            <h2 id="picker-heading">已连接的 Android 真机</h2>
+            <button type="button" id="btn-refresh" class="btn btn-tonal btn-compact">
+              <span class="btn-spinner" id="spin-refresh" aria-hidden="true" hidden></span>
+              <span id="label-refresh">重新检查</span>
+            </button>
+          </div>
+          <div id="discovery-error" class="alert-inline" role="alert" hidden></div>
+          <div id="picker-status" class="sr-live" role="status" aria-live="polite"></div>
+          <fieldset class="device-fieldset" aria-labelledby="picker-heading">
+            <legend id="picker-legend" class="sr-only">选择要借出的 Android 真机</legend>
+            <div id="device-list" class="device-list"></div>
+          </fieldset>
+          <p id="device-empty" class="empty-note" hidden>未检测到 Android 真机。请通过 USB 连接手机后点击“重新检查”。</p>
+
+          <div class="decision-footer">
+            <div class="checkbox-row">
+              <input type="checkbox" id="keep-awake">
+              <label for="keep-awake">
+                <span id="keep-awake-title" class="checkbox-title">借出期间保持这台 Mac 不休眠</span>
+                <span id="keep-awake-desc" class="muted block-note">至截止时间运行 caffeinate -i（不阻止息屏或合盖，结束后不重启）。</span>
+              </label>
+            </div>
+
+            <div id="consent-box" class="consent-box">
+              <p id="consent-text"></p>
+            </div>
+
+            <div id="action-error" class="alert-inline" role="alert" hidden></div>
+
+            <div class="actions actions-pending">
+              <button type="button" id="btn-cancel" class="btn btn-default">
+                <span class="btn-spinner" id="spin-cancel" aria-hidden="true" hidden></span>
+                <span id="label-cancel">取消</span>
+              </button>
+              <button type="button" id="btn-deny" class="btn btn-danger-outline">
+                <span class="btn-spinner" id="spin-deny" aria-hidden="true" hidden></span>
+                <span id="label-deny">拒绝</span>
+              </button>
+              <button type="button" id="btn-grant" class="btn btn-primary" disabled>
+                <span class="btn-spinner" id="spin-grant" aria-hidden="true" hidden></span>
+                <span id="label-grant">授权完整 ADB 调试</span>
+              </button>
+            </div>
+            <p id="pending-footnote" class="muted small-note">“取消”仅关闭本页（链接过期前可重开）；“拒绝”会拒绝请求并通知对方。关闭标签页不会授权或撤销。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-granting" class="narrow-panel stage-enter" hidden aria-labelledby="granting-heading" aria-live="polite" aria-busy="true">
+        <div class="heading-row">
+          <span class="spinner" aria-hidden="true"></span>
+          <h2 id="granting-heading">正在激活借出…</h2>
+        </div>
+        <p id="granting-desc" class="lead-copy">正在等待远程请求方确认授权并建立加密数据通道。</p>
+        <dl id="granting-meta" class="meta-grid granting-meta" hidden>
+          <dt id="dt-granting-device">已选设备</dt>
+          <dd id="granting-device"></dd>
+          <dt id="dt-granting-fp">请求方密钥指纹 (C)</dt>
+          <dd><code id="granting-fp" class="fp-inline"></code></dd>
+          <dt id="dt-granting-rights">授权范围</dt>
+          <dd id="granting-rights"></dd>
+        </dl>
+        <div id="granting-error" class="alert-inline" role="alert" hidden></div>
+        <div class="actions">
+          <button type="button" id="btn-stop-granting" class="btn btn-danger">
+            <span class="btn-spinner" id="spin-stop-granting" aria-hidden="true" hidden></span>
+            <span id="label-stop-granting">停止</span>
+          </button>
+        </div>
+      </section>
+
+      <section id="view-active" class="active-panel stage-enter" hidden aria-labelledby="active-heading" aria-busy="false">
+        <div class="active-header">
+          <div class="live-kicker">
+            <span class="live-dot" aria-hidden="true"></span>
+            <h2 id="active-heading">正在借出</h2>
+          </div>
+          <p id="active-device" class="active-device"></p>
+        </div>
+        <div class="countdown-box" role="status" aria-live="polite">
+          <div class="countdown-row">
+            <div class="countdown-main">
+              <span id="countdown-label" class="countdown-label">剩余时间</span>
+              <span id="active-countdown" class="countdown-value">--:--</span>
+            </div>
+            <span id="active-until" class="countdown-until"></span>
+          </div>
+          <div class="countdown-rail" aria-hidden="true">
+            <div id="countdown-fill" class="countdown-fill"></div>
+          </div>
+        </div>
+        <dl class="meta-grid">
+          <dt id="dt-active-fp">请求方密钥指纹 (C)</dt>
+          <dd><code id="active-fp" class="fp-inline"></code></dd>
+          <dt id="dt-active-rights">已授权限</dt>
+          <dd id="active-rights"></dd>
+          <dt id="dt-active-lease">租约与代际</dt>
+          <dd><code id="active-lease" class="mono-val"></code></dd>
+          <dt id="dt-active-ka">防休眠状态</dt>
+          <dd id="active-keep-awake"></dd>
+        </dl>
+        <div id="active-error" class="alert-inline" role="alert" hidden></div>
+        <div class="actions">
+          <button type="button" id="btn-stop" class="btn btn-danger">
+            <span class="btn-spinner" id="spin-stop" aria-hidden="true" hidden></span>
+            <span id="label-stop">立即停止借出</span>
+          </button>
+        </div>
+        <p class="muted small-note">
+          <span id="active-foot-p1">关闭此标签页不会中断借出，直到到期或对方释放。随时可从访达打开 </span><strong class="inline-em">device-slot Approver</strong><span id="active-foot-p2"> 重新查看本页。</span>
+        </p>
+      </section>
+
+      <section id="view-ended" class="narrow-panel stage-enter" hidden aria-labelledby="ended-heading" role="status" aria-live="polite" aria-busy="false">
+        <h2 id="ended-heading">借出已结束</h2>
+        <p id="ended-summary" class="ended-summary"></p>
+        <p id="ended-detail" class="ended-detail" hidden></p>
+        <dl id="ended-meta" class="meta-grid" hidden>
+          <dt id="dt-ended-device">设备</dt>
+          <dd id="ended-device"></dd>
+          <dt id="dt-ended-cause">原因代码</dt>
+          <dd><code id="ended-cause" class="mono-val"></code></dd>
+          <dt id="dt-ended-at">结束时间</dt>
+          <dd id="ended-at"></dd>
+        </dl>
+        <p id="ended-footnote" class="muted small-note">现在可以安全关闭此标签页，本地工作进程与监听端口均已停止。</p>
+      </section>
+    </main>
+  </div>
+</div>
 </body>
 </html>
