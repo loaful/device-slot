@@ -353,6 +353,7 @@ func canonicalTicketPayload(t *Ticket) []byte {
 	return b
 }
 
+//go:noinline
 func appendBool(b []byte, v bool) []byte {
 	if v {
 		return append(b, 1)
@@ -360,23 +361,27 @@ func appendBool(b []byte, v bool) []byte {
 	return append(b, 0)
 }
 
+//go:noinline
 func appendUint32(b []byte, v uint32) []byte {
 	var tmp [4]byte
 	binary.BigEndian.PutUint32(tmp[:], v)
 	return append(b, tmp[:]...)
 }
 
+//go:noinline
 func appendUint64(b []byte, v uint64) []byte {
 	var tmp [8]byte
 	binary.BigEndian.PutUint64(tmp[:], v)
 	return append(b, tmp[:]...)
 }
 
+//go:noinline
 func appendLenBytes(b, v []byte) []byte {
 	b = appendUint32(b, uint32(len(v)))
 	return append(b, v...)
 }
 
+//go:noinline
 func appendLenStr(b []byte, s string) []byte {
 	b = appendUint32(b, uint32(len(s)))
 	return append(b, s...)

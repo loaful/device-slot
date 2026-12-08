@@ -299,16 +299,17 @@ func probeVersion(ctx context.Context, path string) (string, error) {
 	if code != 0 {
 		return "", fmt.Errorf("`%s version --json` exited %d", path, code)
 	}
-	var doc struct {
-		OK   bool `json:"ok"`
-		Data struct {
-			Version string `json:"version"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || !doc.OK || doc.Data.Version == "" {
+	var doc map[string]any
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
 		return "", fmt.Errorf("`%s version --json` printed no version", path)
 	}
-	return doc.Data.Version, nil
+	okVal, _ := doc["ok"].(bool)
+	data, _ := doc["data"].(map[string]any)
+	ver, _ := data["version"].(string)
+	if !okVal || ver == "" {
+		return "", fmt.Errorf("`%s version --json` printed no version", path)
+	}
+	return ver, nil
 }
 
 // cappedBuffer keeps the last maxBrewOutput bytes written to it.

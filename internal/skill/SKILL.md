@@ -92,6 +92,10 @@ Use click-to-lend (`borrow`) whenever you work with a human who has an Android p
 3. **Verify and Grant:** the local lend page (`127.0.0.1`, single-use `#boot=` fragment, no cookies) displays `[UNVERIFIED REMOTE CALLER]`, the Caller's `caller_fingerprint` (compare it with chat), requested rights (`debug` or `info`), absolute local deadline, unverified advisory command, attached physical Android phones (`device` / `unauthorized` / `offline`, with live hot-plug refresh and Check Again), and the bounded keep-awake checkbox (`/usr/bin/caffeinate -i -t <sec> -w <pid>`, never re-armed). Cancel is default; closing or reloading the tab never approves, denies, or revokes. Click **Grant full ADB debugging on `<model>`** (or **Grant read-only device info on `<model>`**) to start lending.
 4. **Countdown, reopen, and Stop:** after Grant, the page shows the live countdown, the "Caller released" state when the Caller finishes, and a **Stop** button. If you close the tab while a lend is active, double-click `device-slot Approver.app` in Finder (or run `device-slot lend status --open`) to mint and open a fresh page URL over the live lend's `0600` control socket; you can also stop from a terminal with `device-slot lend stop`.
 
+### Opt-in remote share issuer (`device-slot share`)
+
+On executor hosts without interactive `lend setup`, set `"share_enabled": true` in `<stateDir>/lend/config.json` to enable single-lease, outbound-only `device-slot share` (otherwise it fails closed with `share_disabled`). Pass per-job JSON grant parameters (`serial`, `transport_id`, `rights` in `view`/`interact`/`debug`, `ttl_sec`, `caller_pub_key`, `caller_data_pub_key`, `broker`) on stdin, forward the emitted signed grant JSON privately to `device-slot borrow --grant-stdin`, and close `share` stdin (EOF) to revoke. When `lend setup` state exists on a host, `share` permits `emulator-*` serials only.
+
 ## Version and upgrade
 
 `device-slot version` never touches the network. `device-slot version --check` and `device-slot upgrade --check` look up the latest `loaful/device-slot` GitHub Release and say whether this binary is Homebrew-managed or standalone; neither changes anything, and `upgrade --dry-run` prints the full plan. `device-slot upgrade` runs `brew upgrade loaful/tap/device-slot` for a Homebrew install (exit 1 `package_manager_unavailable` with that command as `next_action` when `brew` is missing or fails) and otherwise replaces the standalone binary only after `SHA256SUMS`, archive, and smoke-version checks (`release_verification_failed` means nothing was replaced). Network failures are `release_unreachable` (exit 1, retryable); a concurrent upgrade of the same install is `resource_locked` (exit 5, retryable).
@@ -286,7 +290,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--lease`: require exact matching lease id
   - `--fence`: require exact matching generation fence
   - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
-- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session (mutating, --dry-run)
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--grant-stdin] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session (mutating, --dry-run)
   - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
   - `--rights`: explicit lend rights to request: info, view, interact, or debug (default)
@@ -297,10 +301,13 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--stun`: local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer
   - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
   - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
+  - `--grant-stdin`: connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt
   - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
 - `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
   - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)
   - `--dry-run`: check whether the named borrow --hold control socket exists without releasing
+- `device-slot share [--dry-run]` — issue one single-lease, outbound-only remote share grant from stdin JSON (opt-in) (mutating, --dry-run)
+  - `--dry-run`: validate host config, lend-setup guard, stdin grant JSON, and device attachment without leasing or dialing
 - `device-slot version [--check]` — print the build version; --check also looks up the latest release (read-only)
   - `--check`: also look up the latest published release and how this install upgrades (network)
 - `device-slot upgrade [--check] [--dry-run]` — upgrade to the latest release: via brew for a Homebrew install, else a checksum-verified atomic replace (mutating, --dry-run)
@@ -379,4 +386,5 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 | `executor_isolation_unverified` | 6 | false | executor tenant isolation is unverified and the profile is not enrolled |
 | `guard_refused` | 6 | false | an unattended-run marker refused --force release |
 | `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
+| `share_disabled` | 6 | false | host config has not opted in to device-slot share |
 <!-- END GENERATED: exit-codes -->

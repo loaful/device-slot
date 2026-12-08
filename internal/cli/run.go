@@ -78,6 +78,7 @@ type cliServices struct {
 	upstreamDialer    adbbridge.UpstreamDialer
 }
 
+//go:noinline
 func servicesOf(env *registry.Env) cliServices {
 	svc, _ := env.Services.(cliServices)
 	return svc

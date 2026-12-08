@@ -523,6 +523,7 @@ func (s *Server) markEndedObserved() {
 	})
 }
 
+//go:noinline
 func (s *Server) broadcastLocked() {
 	s.version++
 	close(s.notifyCh)
@@ -1154,6 +1155,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
+//go:noinline
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }

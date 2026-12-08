@@ -55,6 +55,7 @@ func (m *Manager) now() time.Time {
 	return time.Now()
 }
 
+//go:noinline
 func (m *Manager) lockTimeout() time.Duration {
 	if m.LockTimeout > 0 {
 		return m.LockTimeout
@@ -79,6 +80,7 @@ type RuntimeEnv struct {
 	Getenv   func(string) string
 }
 
+//go:noinline
 func (e RuntimeEnv) prog() string {
 	if e.Program != "" {
 		return e.Program
@@ -1907,6 +1909,8 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 // or corrupt the child's exit status. If the lease is already gone or replaced
 // by a newer generation, ReleaseGeneration leaves newer state untouched and
 // returns nil.
+//
+//go:noinline
 func (m *Manager) ReleaseGeneration(ctx context.Context, stateDir, serial, leaseID string, fence uint64) error {
 	return m.ReleaseGenerationWithOptions(ctx, stateDir, serial, leaseID, fence, false)
 }

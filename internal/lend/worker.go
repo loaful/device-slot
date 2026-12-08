@@ -73,6 +73,8 @@ func (d DeviceOption) EffectiveTransportID() uint64 {
 }
 
 // DisplayName returns a human-readable device name for consent prompts.
+//
+//go:noinline
 func (d DeviceOption) DisplayName() string {
 	switch {
 	case d.Model != "" && d.Device != "" && d.Model != d.Device:
@@ -208,6 +210,9 @@ type WorkerConfig struct {
 
 	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
+	// Share-only callbacks (nil for interactive lend).
+	OnGrantIssued func(grant *Grant, info ActiveLendInfo) error
+	CancelCh      <-chan struct{}
 
 	// Optional screen-lane overrides for deterministic hermetic tests.
 	ScreenHandler        tunnel.ScreenHostHandler
@@ -215,6 +220,7 @@ type WorkerConfig struct {
 	RelayScreenMaxBytes  uint64
 }
 
+//go:noinline
 func (c WorkerConfig) effectiveTransport() TransportMode {
 	if c.Transport == "" {
 		return TransportAuto
@@ -222,6 +228,7 @@ func (c WorkerConfig) effectiveTransport() TransportMode {
 	return c.Transport
 }
 
+//go:noinline
 func (c WorkerConfig) effectiveSTUN() bool {
 	if c.STUN == nil {
 		return true
@@ -229,6 +236,7 @@ func (c WorkerConfig) effectiveSTUN() bool {
 	return *c.STUN
 }
 
+//go:noinline
 func (c WorkerConfig) effectiveSTUNURI() string {
 	if strings.TrimSpace(c.STUNURI) == "" {
 		return DefaultSTUNURI
@@ -236,6 +244,7 @@ func (c WorkerConfig) effectiveSTUNURI() string {
 	return c.STUNURI
 }
 
+//go:noinline
 func (c WorkerConfig) now() time.Time {
 	if c.Now != nil {
 		return c.Now()
@@ -243,6 +252,7 @@ func (c WorkerConfig) now() time.Time {
 	return time.Now()
 }
 
+//go:noinline
 func (c WorkerConfig) effectiveMaxTTL() time.Duration {
 	if c.MaxTTL <= 0 {
 		return DefaultOwnerMaxTTL
@@ -253,6 +263,7 @@ func (c WorkerConfig) effectiveMaxTTL() time.Duration {
 	return c.MaxTTL
 }
 
+//go:noinline
 func (c WorkerConfig) dataDialTimeout() time.Duration {
 	if c.DataDialTimeout > 0 {
 		return c.DataDialTimeout
@@ -260,6 +271,7 @@ func (c WorkerConfig) dataDialTimeout() time.Duration {
 	return defaultWorkerDataDialTimeout
 }
 
+//go:noinline
 func (c WorkerConfig) terminalNoticeTimeout() time.Duration {
 	if c.TerminalNoticeTimeout > 0 {
 		return c.TerminalNoticeTimeout
@@ -267,6 +279,7 @@ func (c WorkerConfig) terminalNoticeTimeout() time.Duration {
 	return defaultTerminalNoticeTimeout
 }
 
+//go:noinline
 func (c WorkerConfig) poolLockTimeout() time.Duration {
 	if c.PoolLockTimeout > 0 {
 		return c.PoolLockTimeout
@@ -274,6 +287,7 @@ func (c WorkerConfig) poolLockTimeout() time.Duration {
 	return lock.DefaultTimeout
 }
 
+//go:noinline
 func (c WorkerConfig) dispatchLockTimeout() time.Duration {
 	if c.DispatchLockTimeout > 0 {
 		return c.DispatchLockTimeout
@@ -281,6 +295,7 @@ func (c WorkerConfig) dispatchLockTimeout() time.Duration {
 	return lock.DefaultTimeout
 }
 
+//go:noinline
 func (c WorkerConfig) selfPID() int {
 	if c.SelfPID > 0 {
 		return c.SelfPID
@@ -299,11 +314,29 @@ func (c WorkerConfig) pidAlive(pid int) bool {
 	return err == nil || err == unix.EPERM
 }
 
+//go:noinline
 func (c WorkerConfig) ownerName() string {
 	if s := strings.TrimSpace(c.OwnerName); s != "" {
 		return s
 	}
 	return "owner"
+}
+
+type reservedGrant struct {
+	leaseID     string
+	fence       uint64
+	grant       *Grant
+	hostPriv    ed25519.PrivateKey
+	hostEphPriv *ecdh.PrivateKey
+	leaseDL     *tunnel.DualDeadline
+	ctlSrv      ControlHandle
+	rights      Rights
+	ttl         time.Duration
+	startedAt   time.Time
+	expiresWall time.Time
+	model       string
+	transportID uint64
+	deviceProps map[string]string
 }
 
 type termSignal struct {
@@ -478,20 +511,6 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		return barrierErr
 	}
 
-	type reservedGrant struct {
-		grant       *Grant
-		hostPriv    ed25519.PrivateKey
-		hostEphPriv *ecdh.PrivateKey
-		leaseDL     *tunnel.DualDeadline
-		ctlSrv      ControlHandle
-		rights      Rights
-		ttl         time.Duration
-		startedAt   time.Time
-		expiresWall time.Time
-		model       string
-		transportID uint64
-		deviceProps map[string]string
-	}
 	var granted *reservedGrant
 	var rollbackErr error
 
@@ -599,63 +618,25 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			// Verify selected phone + transport INSIDE pool.lock (bounded),
 			// bump fence, bind 0600 control socket, write pool lease, and
 			// anchor the single issuance DualDeadline once (S2-1, S2-4).
-			resSlot, rerr := reserveLendSlotInPool(
+			resSlot, rerr := reserveSlotInPool(
 				pctx, cfg.StateDir, sel.Serial, expectedTransportID, callerFP, inv.BrokerURL,
 				sel.Rights, caps.Profile, sel.TTL, cfg.poolLockTimeout(),
 				cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
 				cfg.DiscoverDevices, cfg.StartControl, onControlRevoke, closeBarrier,
+				false, false, "lend", "lend:",
 			)
 			if rerr != nil {
 				return ProviderDecision{}, rerr
 			}
 
 			rollbackLease := func(reason string) error {
-				// Release any control-socket waiter BEFORE acquiring pool.lock
-				// so slot.Manager takeover never deadlocks.
-				closeBarrier()
-				relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, sel.Serial, resSlot.leaseID, resSlot.fence, cfg.poolLockTimeout())
-				if resSlot.ctlSrv != nil {
-					_ = resSlot.ctlSrv.Close()
-					resSlot.ctlSrv = nil
-				}
-				_ = store.AppendAudit(cfg.StateDir, store.AuditEntry{
-					Event:                   "lend_rolled_back",
-					HostID:                  "lend-local",
-					Approver:                cfg.ownerName(),
-					CallerLabel:             tunnel.UnverifiedRemoteCallerLabel,
-					RequestKeyFingerprint:   callerFP,
-					Executor:                "lend",
-					TrustMode:               "shared_uid",
-					Slot:                    sel.Serial,
-					LeaseID:                 resSlot.leaseID,
-					Fence:                   resSlot.fence,
-					Profile:                 string(caps.Profile),
-					DeviceActionAttribution: "none",
-					Detail:                  reason,
-				}, cfg.now)
-				return relErr
+				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", caps.Profile, reason, closeBarrier)
 			}
 
 			ttlSec := int(sel.TTL / time.Second)
 			// Mandatory audit persistence BEFORE transmitting Grant; failure
 			// rolls back the pool lease while preserving the bumped fence.
-			if aerr := store.AppendAudit(cfg.StateDir, store.AuditEntry{
-				Event:                   "lend_granted",
-				HostID:                  "lend-local",
-				Approver:                cfg.ownerName(),
-				CallerLabel:             tunnel.UnverifiedRemoteCallerLabel,
-				RequestKeyFingerprint:   callerFP,
-				Executor:                "lend",
-				TrustMode:               "shared_uid",
-				Audience:                "anyone using the caller's computer account",
-				Slot:                    sel.Serial,
-				LeaseID:                 resSlot.leaseID,
-				Fence:                   resSlot.fence,
-				Profile:                 string(caps.Profile),
-				EffectiveRights:         []string{string(sel.Rights)},
-				DeviceActionAttribution: "none",
-				Detail:                  fmt.Sprintf("ttl=%ds broker=%s", ttlSec, inv.BrokerURL),
-			}, cfg.now); aerr != nil {
+			if aerr := appendSessionAudit(cfg, "lend_granted", "lend-local", cfg.ownerName(), "lend", callerFP, sel.Serial, resSlot.leaseID, resSlot.fence, string(caps.Profile), []string{string(sel.Rights)}, "anyone using the caller's computer account", fmt.Sprintf("ttl=%ds broker=%s", ttlSec, inv.BrokerURL)); aerr != nil {
 				if rbErr := rollbackLease("audit_persistence_failed"); rbErr != nil {
 					return ProviderDecision{}, envelope.New(envelope.CodeInternal, "persist lend audit entry: %v (rollback release also failed: %v)", aerr, rbErr)
 				}
@@ -666,7 +647,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			var grantProps map[string]string
 			if sel.Rights.AllowsADB() {
 				// Spec §3.3: fixed props are exposed only for info and debug, never view or interact.
-				grantProps = resSlot.props
+				grantProps = resSlot.deviceProps
 			}
 			grant, hostPriv, hostEphPriv, gerr := BuildSignedGrant(req, GrantSpec{
 				Slot:           sel.Serial,
@@ -688,20 +669,12 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				return ProviderDecision{}, gerr
 			}
 
-			granted = &reservedGrant{
-				grant:       grant,
-				hostPriv:    hostPriv,
-				hostEphPriv: hostEphPriv,
-				leaseDL:     resSlot.leaseDL,
-				ctlSrv:      resSlot.ctlSrv,
-				rights:      sel.Rights,
-				ttl:         sel.TTL,
-				startedAt:   resSlot.startedAt,
-				expiresWall: resSlot.expiresWall,
-				model:       resSlot.model,
-				transportID: resSlot.transportID,
-				deviceProps: resSlot.props,
-			}
+			resSlot.grant = grant
+			resSlot.hostPriv = hostPriv
+			resSlot.hostEphPriv = hostEphPriv
+			resSlot.rights = sel.Rights
+			resSlot.ttl = sel.TTL
+			granted = &resSlot
 			return ProviderDecision{
 				Grant:              grant,
 				CheckLeaseDeadline: resSlot.leaseDL.Check,
@@ -745,6 +718,18 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 	// Step 5: Post-Accept live lend phase sharing the EXACT issuance-anchored
 	// DualDeadline (S2-1) and pre-bound ControlServer.
+	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, nil, granted, termCh, signalTerm, closeBarrier, &barrierErr, "lend", "lend-local", cfg.ownerName(), "lend_ended", nil)
+}
+
+func serveGrantedHostSession(
+	ctx context.Context, cfg WorkerConfig,
+	brokerURL, callerFP string, expectedCallerPub ed25519.PublicKey,
+	bootResIn *BootstrapResult, dialBoot func(context.Context, tunnel.DataChannelDialer) (*BootstrapResult, error),
+	granted *reservedGrant, termCh <-chan termSignal, signalTerm func(termSignal),
+	closeBarrier func(), barrierErr *error,
+	auditExecutor, auditHostID, auditApprover, auditEndedEvent string,
+	onBeforeDial func() error,
+) (WorkerResult, error) {
 	tk := granted.grant.Ticket
 	pol := tk.Capabilities.ToPolicy()
 	leaseDL := granted.leaseDL
@@ -779,9 +764,9 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		return WorkerResult{}, err
 	}
 
-	dataDialer, err := NewLendDataDialer(inv.BrokerURL, granted.grant.DataRouteID, cfg.HTTPClient)
+	dataDialer, err := NewLendDataDialer(brokerURL, granted.grant.DataRouteID, cfg.HTTPClient)
 	if err != nil {
-		barrierErr = bridge.Revoke(envelope.CodeInternal)
+		*barrierErr = bridge.Revoke(envelope.CodeInternal)
 		closeBarrier()
 		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
 		_ = ctlSrv.Close()
@@ -800,7 +785,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	dialStart := time.Now()
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
-	// Check if deadline already crossed or control stop arrived before dial.
+	// Check if deadline already crossed or control stop arrived before emit/dial.
 	if leaseDL.IsExpired() {
 		chosen = termSignal{cause: CauseExpired, detail: "lease expired before data channel connected", code: envelope.CodeLeaseExpired}
 		hasChosen = true
@@ -809,16 +794,14 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		case sig := <-termCh:
 			chosen = sig
 			hasChosen = true
+		case <-ctx.Done():
+			chosen = termSignal{cause: CauseInterrupted, detail: "interrupted", code: envelope.CodePreempted}
+			hasChosen = true
 		default:
 		}
 	}
 
 	if !hasChosen {
-		// Post-Accept path convergence (spec §4):
-		//   - forced relay: dials /v1/data (20 s absolute) without constructing ICE.
-		//   - auto/direct: runs ICE+QUIC + /v1/lend signaling; moves ONLY on
-		//     authenticated Commit on direct ctl or path_choose{relay} on /v1/lend;
-		//     never switches path on a local timer.
 		negCtx, cancelNeg := context.WithCancel(ctx)
 		negStop := make(chan struct{})
 		negWatchDone := make(chan struct{})
@@ -852,6 +835,27 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			}
 		}()
 
+		var (
+			negRes  HostNegotiateResult
+			dialErr error
+		)
+		if onBeforeDial != nil {
+			if negCtx.Err() != nil {
+				dialErr = negCtx.Err()
+			} else {
+				emitErrCh := make(chan error, 1)
+				go func() { emitErrCh <- onBeforeDial() }()
+				select {
+				case dialErr = <-emitErrCh:
+				case <-negCtx.Done():
+					dialErr = negCtx.Err()
+				}
+			}
+			if dialErr != nil {
+				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
+			}
+		}
+
 		ctlGenCheck := func(leaseID string, fence uint64) error {
 			if leaseID != tk.LeaseID || fence != tk.Fence {
 				return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
@@ -862,30 +866,42 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		if wdCfg.NowMono == nil {
 			wdCfg.NowMono = cfg.NowMono
 		}
-		negRes, dialErr := NegotiateHostSession(negCtx, HostNegotiateParams{
-			Boot:              bootRes,
-			HostPriv:          granted.hostPriv,
-			HostEphPriv:       granted.hostEphPriv,
-			ExpectedCallerPub: inv.CallerPub,
-			DataDialer:        dataDialer,
-			Direct:            cfg.Direct,
-			STUNURI:           cfg.effectiveSTUNURI(),
-			STUNGatherTimeout: cfg.STUNGatherTimeout,
-			DirectWaitCap:     cfg.DirectWaitCap,
-			RelayDialTimeout:  cfg.dataDialTimeout(),
-			LeaseDL:           leaseDL,
-			CtlDL:             ctlDL,
-			CheckFence: func(leaseID string, fence uint64) error {
-				if err := ctlGenCheck(leaseID, fence); err != nil {
-					return err
-				}
-				return bridge.CheckActive()
-			},
-			CtlCheckFence: ctlGenCheck,
-			Watchdog:      wdCfg,
-			Now:           cfg.now,
-			NowMono:       cfg.NowMono,
-		})
+
+		bootRes := bootResIn
+		if dialErr == nil && bootRes == nil && dialBoot != nil {
+			bootRes, dialErr = dialBoot(negCtx, dataDialer)
+			if dialErr != nil {
+				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CausePathNegotiationLost}
+			} else if bootRes != nil && bootRes.Signaling != nil {
+				defer bootRes.Signaling.Close()
+			}
+		}
+		if dialErr == nil {
+			negRes, dialErr = NegotiateHostSession(negCtx, HostNegotiateParams{
+				Boot:              bootRes,
+				HostPriv:          granted.hostPriv,
+				HostEphPriv:       granted.hostEphPriv,
+				ExpectedCallerPub: expectedCallerPub,
+				DataDialer:        dataDialer,
+				Direct:            cfg.Direct,
+				STUNURI:           cfg.effectiveSTUNURI(),
+				STUNGatherTimeout: cfg.STUNGatherTimeout,
+				DirectWaitCap:     cfg.DirectWaitCap,
+				RelayDialTimeout:  cfg.dataDialTimeout(),
+				LeaseDL:           leaseDL,
+				CtlDL:             ctlDL,
+				CheckFence: func(leaseID string, fence uint64) error {
+					if err := ctlGenCheck(leaseID, fence); err != nil {
+						return err
+					}
+					return bridge.CheckActive()
+				},
+				CtlCheckFence: ctlGenCheck,
+				Watchdog:      wdCfg,
+				Now:           cfg.now,
+				NowMono:       cfg.NowMono,
+			})
+		}
 		close(negStop)
 		cancelNeg()
 		<-negWatchDone
@@ -900,7 +916,6 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			} else if leaseDL.IsExpired() {
 				chosen = termSignal{cause: CauseExpired, detail: "lease expired before path commit", code: envelope.CodeLeaseExpired}
 			} else {
-				// Host-owned closed detail: never persist untrusted remote/broker error text (S2-3).
 				c := negRes.Cause
 				if !c.Valid() {
 					c = tunnel.CauseTransportError
@@ -930,6 +945,9 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					return bridge.CheckActive()
 				},
 			}
+			if tk.Executor == "share" {
+				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
+			}
 			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
 				RequireCommit:        true,
 				AllowScreen:          tk.Capabilities.AllowScreen,
@@ -956,7 +974,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					Fence:         tk.Fence,
 					Rights:        granted.rights,
 					CallerFP:      callerFP,
-					Broker:        inv.BrokerURL,
+					Broker:        brokerURL,
 					Path:          string(hostTr.Path()),
 					StartedAt:     granted.startedAt,
 					ExpiresAt:     granted.expiresWall,
@@ -1034,7 +1052,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	if hs != nil {
 		hs.EndAdmission()
 		hs.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
-		barrierErr = hs.RevokeDataBarrier(chosen.code)
+		*barrierErr = hs.RevokeDataBarrier(chosen.code)
 		if chosen.cause == CauseOwnerRevoked || chosen.cause == CauseExpired || chosen.cause == CauseInterrupted {
 			noticeCause := chosen.cause
 			if noticeCause == CauseInterrupted {
@@ -1047,7 +1065,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		_ = hs.Close()
 		closeReport = hs.CloseReport()
 	} else {
-		barrierErr = bridge.Revoke(chosen.code)
+		*barrierErr = bridge.Revoke(chosen.code)
 		closeReport = tunnel.CloseReport{
 			Cause:          tunnel.CloseCause(chosen.cause),
 			Phase:          dialPhase,
@@ -1065,7 +1083,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 
 	if bridge.CleanupPending() {
-		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during lend teardown", cfg.now(), cfg.poolLockTimeout()))
+		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
 	} else {
 		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
 	}
@@ -1080,7 +1098,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		Fence:       tk.Fence,
 		Rights:      granted.rights,
 		CallerFP:    callerFP,
-		Broker:      inv.BrokerURL,
+		Broker:      brokerURL,
 		Path:        string(closeReport.Path),
 		Cause:       string(closeReport.Cause),
 		Detail:      chosen.detail,
@@ -1089,22 +1107,10 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		EndedAt:     endedAt.Format(time.RFC3339),
 		ExpiresAt:   granted.expiresWall.Format(time.RFC3339),
 	}))
-	recordCleanupErr(store.AppendAudit(cfg.StateDir, store.AuditEntry{
-		Event:                   "lend_ended",
-		HostID:                  "lend-local",
-		Approver:                cfg.ownerName(),
-		CallerLabel:             tunnel.UnverifiedRemoteCallerLabel,
-		RequestKeyFingerprint:   callerFP,
-		Executor:                "lend",
-		TrustMode:               "shared_uid",
-		Slot:                    tk.Serial,
-		LeaseID:                 tk.LeaseID,
-		Fence:                   tk.Fence,
-		Profile:                 string(pol.Profile),
-		EffectiveRights:         []string{string(granted.rights)},
-		DeviceActionAttribution: "none",
-		Detail:                  string(closeReport.Cause),
-	}, cfg.now))
+	if auditHostID == "" {
+		auditHostID = tk.HostID
+	}
+	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, tk.Serial, tk.LeaseID, tk.Fence, string(pol.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()
@@ -1119,7 +1125,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		Fence:         tk.Fence,
 		Rights:        granted.rights,
 		CallerFP:      callerFP,
-		Broker:        inv.BrokerURL,
+		Broker:        brokerURL,
 		Path:          string(closeReport.Path),
 		TerminalCause: string(closeReport.Cause),
 		Detail:        chosen.detail,
@@ -1133,6 +1139,40 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		return res, cleanupErr
 	}
 	return res, nil
+}
+
+//go:noinline
+func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, callerFP, slot, leaseID string, fence uint64, profile string, rights []string, audience, detail string) error {
+	return store.AppendAudit(cfg.StateDir, store.AuditEntry{
+		Event:                   event,
+		HostID:                  hostID,
+		Approver:                approver,
+		CallerLabel:             tunnel.UnverifiedRemoteCallerLabel,
+		RequestKeyFingerprint:   callerFP,
+		Executor:                executor,
+		TrustMode:               "shared_uid",
+		Audience:                audience,
+		Slot:                    slot,
+		LeaseID:                 leaseID,
+		Fence:                   fence,
+		Profile:                 profile,
+		EffectiveRights:         rights,
+		DeviceActionAttribution: "none",
+		Detail:                  detail,
+	}, cfg.now)
+}
+
+//go:noinline
+func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant, callerFP, executor, hostID, approver, event string, profile adbproto.Profile, reason string, closeBarrier func()) error {
+	// Release any control-socket waiter BEFORE acquiring pool.lock
+	// so slot.Manager takeover never deadlocks.
+	closeBarrier()
+	relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, serial, resSlot.leaseID, resSlot.fence, cfg.poolLockTimeout())
+	if resSlot.ctlSrv != nil {
+		_ = resSlot.ctlSrv.Close()
+	}
+	_ = appendSessionAudit(cfg, event, hostID, approver, executor, callerFP, serial, resSlot.leaseID, resSlot.fence, string(profile), nil, "", reason)
+	return relErr
 }
 
 func closedDetailForCause(c tunnel.CloseCause) string {
@@ -1268,19 +1308,7 @@ func filterAndAnnotateDevices(ctx context.Context, stateDir string, devices []De
 	return out
 }
 
-type poolReservation struct {
-	leaseID     string
-	fence       uint64
-	startedAt   time.Time
-	expiresWall time.Time
-	leaseDL     *tunnel.DualDeadline
-	ctlSrv      ControlHandle
-	model       string
-	transportID uint64
-	props       map[string]string
-}
-
-func reserveLendSlotInPool(
+func reserveSlotInPool(
 	ctx context.Context,
 	stateDir, serial string,
 	expectedTransportID uint64,
@@ -1297,10 +1325,14 @@ func reserveLendSlotInPool(
 	startControl ControlStarter,
 	onRevoke func(envelope.Code) error,
 	closeBarrier func(),
-) (poolReservation, error) {
+	allowEmulator bool,
+	requireTransportID bool,
+	transport string,
+	ownerPrefix string,
+) (reservedGrant, error) {
 	h, err := lock.Acquire(ctx, stateDir, lockTimeout)
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 	poolReleased := false
 	releasePoolLock := func() {
@@ -1314,30 +1346,30 @@ func reserveLendSlotInPool(
 	now := nowFn().UTC()
 	live, err := store.ReadAndReapLeases(stateDir, now, pidAlive, true)
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 	effCleanup, err := store.ReadEffectiveCleanupPending(stateDir, now, pidAlive)
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 	if cp, parked := effCleanup[serial]; parked {
-		return poolReservation{}, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", serial, cp.Detail)
+		return reservedGrant{}, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", serial, cp.Detail)
 	}
 	expScoped, err := store.ReadExpiredLiveScopedLeases(stateDir, now, pidAlive)
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 	for _, rec := range expScoped {
 		if rec.Serial == serial {
-			return poolReservation{}, envelope.New(envelope.CodeResourceLocked, "slot %s expired scoped lease %s (fence %d) has not completed revocation barrier", serial, rec.LeaseID, rec.Fence)
+			return reservedGrant{}, envelope.New(envelope.CodeResourceLocked, "slot %s expired scoped lease %s (fence %d) has not completed revocation barrier", serial, rec.LeaseID, rec.Fence)
 		}
 	}
 	if cur, busy := live[serial]; busy {
-		return poolReservation{}, envelope.New(envelope.CodeHeldByOther, "slot %s is currently leased by %s (lease %s, fence %d)", serial, cur.Owner, cur.LeaseID, cur.Fence)
+		return reservedGrant{}, envelope.New(envelope.CodeHeldByOther, "slot %s is currently leased by %s (lease %s, fence %d)", serial, cur.Owner, cur.LeaseID, cur.Fence)
 	}
 	if rawRec, hasRaw, rerr := store.ReadLeaseRaw(stateDir, serial); rerr == nil && hasRaw {
 		if store.HasPendingReverseCleanup(rawRec) {
-			return poolReservation{}, envelope.New(envelope.CodeCleanupPending, "slot %s has unconfirmed reverse cleanup from lease %s", serial, rawRec.LeaseID)
+			return reservedGrant{}, envelope.New(envelope.CodeCleanupPending, "slot %s has unconfirmed reverse cleanup from lease %s", serial, rawRec.LeaseID)
 		}
 	}
 
@@ -1347,12 +1379,12 @@ func reserveLendSlotInPool(
 	freshDevices, derr := discover(verifyCtx)
 	verifyCancel()
 	if derr != nil {
-		return poolReservation{}, derr
+		return reservedGrant{}, derr
 	}
 	var chosen *DeviceOption
 	for i := range freshDevices {
 		d := &freshDevices[i]
-		if strings.HasPrefix(d.Serial, "emulator-") {
+		if !allowEmulator && strings.HasPrefix(d.Serial, "emulator-") {
 			continue
 		}
 		if d.Serial == serial {
@@ -1361,19 +1393,22 @@ func reserveLendSlotInPool(
 		}
 	}
 	if chosen == nil {
-		return poolReservation{}, envelope.New(envelope.CodeNotFound, "selected physical Android phone %s is no longer attached", serial)
+		return reservedGrant{}, envelope.New(envelope.CodeNotFound, "selected Android device %s is no longer attached", serial)
 	}
 	if chosen.State != "device" {
-		return poolReservation{}, envelope.New(envelope.CodeSlotOffline, "selected phone %s is %s (must be device)", serial, chosen.State)
+		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s is %s (must be device)", serial, chosen.State)
 	}
 	observedTID := chosen.EffectiveTransportID()
+	if requireTransportID && (expectedTransportID == 0 || observedTID == 0 || observedTID != expectedTransportID) {
+		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport_id mismatch (want %d, got %d)", serial, expectedTransportID, observedTID)
+	}
 	if expectedTransportID > 0 && observedTID != expectedTransportID {
-		return poolReservation{}, envelope.New(envelope.CodeSlotOffline, "selected phone %s adb transport changed or disappeared (%d -> %d); retry approval", serial, expectedTransportID, observedTID)
+		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected phone %s adb transport changed or disappeared (%d -> %d); retry approval", serial, expectedTransportID, observedTID)
 	}
 
 	leaseID, err := store.NewLeaseID()
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 	grantNow := nowFn().UTC()
 	ttlSec := int(ttl / time.Second)
@@ -1384,14 +1419,14 @@ func reserveLendSlotInPool(
 
 	fence, err := store.BumpFence(stateDir, serial, 0, grantNow)
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 
 	// Bind the 0600 control socket BEFORE writing leases/<serial>.json so no
 	// pre-Accept pool lease ever exists without a live revocation barrier.
 	ctlSrv, err := startControl(stateDir, leaseID, fence, onRevoke)
 	if err != nil {
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
 
 	model := chosen.DisplayName()
@@ -1399,18 +1434,22 @@ func reserveLendSlotInPool(
 	for k, v := range chosen.Props {
 		propsCopy[k] = v
 	}
+	kind := "physical"
+	if strings.HasPrefix(serial, "emulator-") {
+		kind = "emulator"
+	}
 	pid := selfPID
 	rec := store.LeaseRecord{
 		LeaseID:      leaseID,
 		Serial:       serial,
 		Slot:         serial,
 		Platform:     "android",
-		Kind:         "physical",
-		Owner:        "lend:" + callerFP,
+		Kind:         kind,
+		Owner:        ownerPrefix + callerFP,
 		Principal:    tunnel.UnverifiedRemoteCallerLabel,
 		PID:          &pid,
 		Fence:        fence,
-		Transport:    "lend",
+		Transport:    transport,
 		Profile:      string(profile),
 		Scoped:       true,
 		Lend:         &store.LendLeaseMeta{Rights: string(rights), CallerFP: callerFP, Broker: brokerURL, Model: model},
@@ -1433,9 +1472,9 @@ func reserveLendSlotInPool(
 			closeBarrier()
 		}
 		_ = ctlSrv.Close()
-		return poolReservation{}, err
+		return reservedGrant{}, err
 	}
-	return poolReservation{
+	return reservedGrant{
 		leaseID:     leaseID,
 		fence:       fence,
 		startedAt:   grantNow,
@@ -1444,7 +1483,7 @@ func reserveLendSlotInPool(
 		ctlSrv:      ctlSrv,
 		model:       model,
 		transportID: observedTID,
-		props:       propsCopy,
+		deviceProps: propsCopy,
 	}, nil
 }
 

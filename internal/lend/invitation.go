@@ -360,10 +360,19 @@ func ParseInvitationURL(raw string) (Invitation, error) {
 // Refuses >512 bytes, wrong scheme/authority, userinfo, port, path, fragment,
 // unknown or duplicate keys, percent-encoding, non-canonical base64url, and
 // non-canonical broker URLs. Errors never quote raw or I.
+//
+//go:noinline
+func badInv(why string) (Invitation, error) {
+	return Invitation{}, envelope.New(envelope.CodeInvalidInput, "lend invitation %s", why)
+}
+
+//go:noinline
+func badWebInv(why string) (Invitation, error) {
+	return Invitation{}, envelope.New(envelope.CodeInvalidInput, "lend invitation web link %s", why)
+}
+
 func ParseDirectURL(raw string) (Invitation, error) {
-	bad := func(why string) (Invitation, error) {
-		return Invitation{}, envelope.New(envelope.CodeInvalidInput, "lend invitation %s", why)
-	}
+	bad := badInv
 	if len(raw) > MaxInvitationURLBytes {
 		return bad("exceeds 512 bytes")
 	}
@@ -381,9 +390,7 @@ func ParseDirectURL(raw string) (Invitation, error) {
 // with zero I/O. Refuses >512 bytes, query strings, userinfo, unclean paths,
 // non-loopback http, and any invalid fragment field. Errors never quote raw or I.
 func ParseWebURL(raw string) (Invitation, error) {
-	bad := func(why string) (Invitation, error) {
-		return Invitation{}, envelope.New(envelope.CodeInvalidInput, "lend invitation web link %s", why)
-	}
+	bad := badWebInv
 	if len(raw) > MaxInvitationURLBytes {
 		return bad("exceeds 512 bytes")
 	}
@@ -435,9 +442,7 @@ func ParseFragmentParams(fragment string) (Invitation, error) {
 }
 
 func parseInvitationParams(params string) (Invitation, error) {
-	bad := func(why string) (Invitation, error) {
-		return Invitation{}, envelope.New(envelope.CodeInvalidInput, "lend invitation %s", why)
-	}
+	bad := badInv
 	if params == "" {
 		return bad("has empty parameters")
 	}

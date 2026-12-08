@@ -72,6 +72,7 @@ func borrowVerbs(program string) []*registry.Verb {
 				{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Default: lend.DefaultSTUNURI, Help: "local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer"},
 				{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering and use host candidates only (cannot be combined with --stun)"},
 				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
+				{Name: "grant-stdin", Kind: registry.FlagBool, Help: "connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate flags, broker URL, open origin, and command without contacting the broker or creating files"},
 			},
 			Guardrails: []string{
@@ -307,28 +308,15 @@ func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) 
 
 // --- borrow run ---
 
-type borrowPreview struct {
-	Broker           string             `json:"broker"`
-	OpenOrigin       string             `json:"open_origin"`
-	Rights           lend.Rights        `json:"rights"`
-	TTLSec           int                `json:"ttl_sec"`
-	OfferTTLSec      int                `json:"offer_ttl_sec"`
-	Transport        lend.TransportMode `json:"transport"`
-	DirectTimeoutSec int                `json:"direct_timeout_sec"`
-	STUN             bool               `json:"stun"`
-	Hold             bool               `json:"hold"`
-	Command          []string           `json:"command,omitempty"`
-	DryRun           bool               `json:"dry_run"`
-}
-
 func textBorrowPreview(d any) string {
-	p := d.(borrowPreview)
-	if p.Hold {
-		return fmt.Sprintf("dry-run borrow --hold via %s (open_origin=%s rights=%s ttl=%ds offer_ttl=%ds transport=%s direct_timeout=%ds stun=%t)",
-			p.Broker, p.OpenOrigin, p.Rights, p.TTLSec, p.OfferTTLSec, p.Transport, p.DirectTimeoutSec, p.STUN)
+	p := d.(map[string]any)
+	if hold, _ := p["hold"].(bool); hold {
+		return fmt.Sprintf("dry-run borrow --hold via %v (open_origin=%v rights=%v ttl=%vs offer_ttl=%vs transport=%v direct_timeout=%vs stun=%v)",
+			p["broker"], p["open_origin"], p["rights"], p["ttl_sec"], p["offer_ttl_sec"], p["transport"], p["direct_timeout_sec"], p["stun"])
 	}
-	return fmt.Sprintf("dry-run borrow via %s (open_origin=%s rights=%s ttl=%ds transport=%s direct_timeout=%ds stun=%t): %s",
-		p.Broker, p.OpenOrigin, p.Rights, p.TTLSec, p.Transport, p.DirectTimeoutSec, p.STUN, strings.Join(p.Command, " "))
+	cmd, _ := p["command"].([]string)
+	return fmt.Sprintf("dry-run borrow via %v (open_origin=%v rights=%v ttl=%vs transport=%v direct_timeout=%vs stun=%v): %s",
+		p["broker"], p["open_origin"], p["rights"], p["ttl_sec"], p["transport"], p["direct_timeout_sec"], p["stun"], strings.Join(cmd, " "))
 }
 
 type lendLinkEvent struct {
@@ -409,6 +397,7 @@ func writeStderrJSONLine(w interface{ Write([]byte) (int, error) }, v any) {
 func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"borrow"}
 	hold := in.Bool("hold")
+	grantStdin := in.Bool("grant-stdin")
 	tail := in.Tail()
 	if hold && len(tail) > 0 {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--hold cannot be combined with -- <cmd>")
@@ -416,21 +405,31 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if !hold && len(tail) == 0 {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "provide either --hold or -- <cmd> [args...]")
 	}
+	if grantStdin {
+		for _, bad := range []string{"open-origin", "rights", "ttl", "offer-ttl"} {
+			if in.Given(bad) {
+				return registry.Result{}, registry.UsageFor(env.Program, path, "--grant-stdin cannot be combined with --%s", bad)
+			}
+		}
+	}
 
 	rawBroker := strings.TrimSpace(in.Str("broker"))
-	if rawBroker == "" {
+	if rawBroker == "" && !grantStdin {
 		rawBroker = strings.TrimSpace(env.Getenv("DEVICE_SLOT_BROKER"))
 	}
-	if rawBroker == "" {
+	var canonBroker string
+	var err error
+	if rawBroker != "" {
+		canonBroker, err = lend.NormalizeBrokerURL(rawBroker)
+		if err != nil {
+			return registry.Result{}, err
+		}
+	} else if !grantStdin {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--broker <url> (or DEVICE_SLOT_BROKER) is required")
-	}
-	canonBroker, err := lend.NormalizeBrokerURL(rawBroker)
-	if err != nil {
-		return registry.Result{}, err
 	}
 
 	rawOpenOrigin := strings.TrimSpace(in.Str("open-origin"))
-	if rawOpenOrigin == "" {
+	if rawOpenOrigin == "" && !grantStdin {
 		rawOpenOrigin = strings.TrimSpace(env.Getenv("DEVICE_SLOT_OPEN_ORIGIN"))
 	}
 	effectiveOpenOrigin := canonBroker
@@ -442,7 +441,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	rights := lend.Rights(in.Str("rights"))
-	if !rights.Valid() {
+	if !grantStdin && !rights.Valid() {
 		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "unsupported --rights %q (must be info, view, interact, or debug)", rights)
 	}
 	ttl := in.Duration("ttl")
@@ -481,36 +480,41 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	svc := servicesOf(env)
 
 	if in.Bool("dry-run") {
-		// Validate invitation URL bounds AND full CallerOffer contract on dry-run
-		// so dry-run and live runs always agree (S3-2).
-		secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
-		if serr != nil {
-			return registry.Result{}, serr
+		m := map[string]any{
+			"broker":             canonBroker,
+			"transport":          transportMode,
+			"direct_timeout_sec": int(directTimeout / time.Second),
+			"stun":               !noSTUN,
+			"hold":               hold,
+			"dry_run":            true,
 		}
-		if _, werr := secDry.WebURL(rawOpenOrigin); werr != nil {
-			return registry.Result{}, werr
+		if len(tail) > 0 {
+			m["command"] = tail
 		}
-		if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-			Now:          env.Now,
-			NowMono:      svc.nowMono,
-			Transport:    transportMode,
-			STUNDisabled: noSTUN,
-		}); oerr != nil {
-			return registry.Result{}, oerr
+		if !grantStdin {
+			// Validate invitation URL bounds AND full CallerOffer contract on dry-run
+			// so dry-run and live runs always agree (S3-2).
+			secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
+			if serr != nil {
+				return registry.Result{}, serr
+			}
+			if _, werr := secDry.WebURL(rawOpenOrigin); werr != nil {
+				return registry.Result{}, werr
+			}
+			if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
+				Now:          env.Now,
+				NowMono:      svc.nowMono,
+				Transport:    transportMode,
+				STUNDisabled: noSTUN,
+			}); oerr != nil {
+				return registry.Result{}, oerr
+			}
+			m["open_origin"] = effectiveOpenOrigin
+			m["rights"] = rights
+			m["ttl_sec"] = int(ttl / time.Second)
+			m["offer_ttl_sec"] = int(offerTTL / time.Second)
 		}
-		return ok(borrowPreview{
-			Broker:           canonBroker,
-			OpenOrigin:       effectiveOpenOrigin,
-			Rights:           rights,
-			TTLSec:           int(ttl / time.Second),
-			OfferTTLSec:      int(offerTTL / time.Second),
-			Transport:        transportMode,
-			DirectTimeoutSec: int(directTimeout / time.Second),
-			STUN:             !noSTUN,
-			Hold:             hold,
-			Command:          tail,
-			DryRun:           true,
-		})
+		return ok(m)
 	}
 
 	var stateDir string
@@ -521,60 +525,135 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 	}
 
-	// Keep CallerSecret (Csk, I, Xc) strictly in process memory.
-	sec, err := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
-	if err != nil {
-		return registry.Result{}, err
-	}
-	webURL, err := sec.WebURL(rawOpenOrigin)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	directURL, err := sec.DirectURL()
-	if err != nil {
-		return registry.Result{}, err
-	}
-
-	var emitOnce sync.Once
-	offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-		Now:          env.Now,
-		NowMono:      svc.nowMono,
-		Transport:    transportMode,
-		STUNDisabled: noSTUN,
-		OnWaiting: func() {
-			// Emit the single JSON lend_link event strictly AFTER /v1/lend wait
-			// is open (and at most once across any Cancel re-entry).
-			emitOnce.Do(func() {
-				writeStderrJSONLine(env.Streams.Err, lendLinkEvent{
-					Event:             "lend_link",
-					WebURL:            webURL,
-					DirectURL:         directURL,
-					CallerFingerprint: sec.CallerFingerprint(),
-					RID:               sec.RID,
-					Broker:            canonBroker,
-					Rights:            rights,
-					TTLSec:            int(ttl / time.Second),
-					OfferExpiresAt:    sec.ExpiresAt.UTC().Format(time.RFC3339),
-				})
-			})
-		},
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-
 	ctx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
 	defer stopSig()
 
-	bootRes, err := offer.WaitForGrantWithSignaling(ctx, nil)
-	if err != nil {
-		if ctx.Err() != nil && envelope.As(err).Code != envelope.CodeLeaseNotApproved && envelope.As(err).Code != envelope.CodeDeviceCodeExpired && envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
-			return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for owner consent")
+	var (
+		sec        *lend.CallerSecret
+		bootRes    *lend.BootstrapResult
+		grant      *lend.Grant
+		dataDialer tunnel.DataChannelDialer
+	)
+	if grantStdin {
+		cPub, cPriv, kerr := tunnel.GenerateEd25519Keypair()
+		if kerr != nil {
+			return registry.Result{}, kerr
 		}
-		return registry.Result{}, err
+		xcPriv, xerr := tunnel.GenerateX25519Keypair()
+		if xerr != nil {
+			return registry.Result{}, xerr
+		}
+		xcPub := xcPriv.PublicKey().Bytes()
+		writeStderrJSONLine(env.Streams.Err, map[string]any{
+			"event":               "caller_ready",
+			"caller_pub_key":      cPub,
+			"caller_data_pub_key": xcPub,
+			"caller_fingerprint":  tunnel.KeyFingerprint(cPub),
+		})
+		var (
+			rawGrant []byte
+			readErr  error
+		)
+		readDone := make(chan struct{})
+		go func() {
+			var br *bufio.Reader
+			rawGrant, br, _, readErr = readBoundedJSONLine(env.Streams.In)
+			if readErr == nil && br != nil && br.Buffered() > 0 {
+				if peeked, _ := br.Peek(br.Buffered()); len(strings.TrimSpace(string(peeked))) > 0 {
+					readErr = envelope.New(envelope.CodeInvalidInput, "trailing data after share grant JSON on stdin")
+				}
+			}
+			close(readDone)
+		}()
+		select {
+		case <-ctx.Done():
+			return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for share grant on stdin")
+		case <-readDone:
+			if readErr != nil {
+				return registry.Result{}, readErr
+			}
+		}
+		grant, err = lend.ParseShareGrantJSON(rawGrant)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		if err := lend.VerifyShareGrant(grant, cPub, xcPub, canonBroker, transportMode, env.Now()); err != nil {
+			return registry.Result{}, err
+		}
+		canonBroker = grant.BrokerID
+		dataDialer, err = lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		bootRes, err = lend.DialShareSignalingCaller(ctx, dataDialer, grant, cPriv, env.Now())
+		if err != nil {
+			return registry.Result{}, err
+		}
+		defer bootRes.Signaling.Close()
+		sec = &lend.CallerSecret{
+			RID:            grant.RID,
+			BrokerURL:      canonBroker,
+			CallerPub:      cPub,
+			CallerPriv:     cPriv,
+			CallerDataPriv: xcPriv,
+		}
+	} else {
+		// Keep CallerSecret (Csk, I, Xc) strictly in process memory.
+		sec, err = lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
+		if err != nil {
+			return registry.Result{}, err
+		}
+		webURL, err := sec.WebURL(rawOpenOrigin)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		directURL, err := sec.DirectURL()
+		if err != nil {
+			return registry.Result{}, err
+		}
+
+		var emitOnce sync.Once
+		offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
+			Now:          env.Now,
+			NowMono:      svc.nowMono,
+			Transport:    transportMode,
+			STUNDisabled: noSTUN,
+			OnWaiting: func() {
+				// Emit the single JSON lend_link event strictly AFTER /v1/lend wait
+				// is open (and at most once across any Cancel re-entry).
+				emitOnce.Do(func() {
+					writeStderrJSONLine(env.Streams.Err, lendLinkEvent{
+						Event:             "lend_link",
+						WebURL:            webURL,
+						DirectURL:         directURL,
+						CallerFingerprint: sec.CallerFingerprint(),
+						RID:               sec.RID,
+						Broker:            canonBroker,
+						Rights:            rights,
+						TTLSec:            int(ttl / time.Second),
+						OfferExpiresAt:    sec.ExpiresAt.UTC().Format(time.RFC3339),
+					})
+				})
+			},
+		})
+		if err != nil {
+			return registry.Result{}, err
+		}
+
+		bootRes, err = offer.WaitForGrantWithSignaling(ctx, nil)
+		if err != nil {
+			if ctx.Err() != nil && envelope.As(err).Code != envelope.CodeLeaseNotApproved && envelope.As(err).Code != envelope.CodeDeviceCodeExpired && envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+				return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for owner consent")
+			}
+			return registry.Result{}, err
+		}
+		defer bootRes.Signaling.Close()
+		grant = bootRes.Grant
+		dataDialer, err = lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
+		if err != nil {
+			return registry.Result{}, err
+		}
 	}
-	defer bootRes.Signaling.Close()
-	grant := bootRes.Grant
 
 	// Anchor caller wall+monotonic deadline right after Grant/Accept.
 	tk := grant.Ticket
@@ -591,10 +670,6 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expiresWall, remainingTTL, env.Now, svc.nowMono)
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
-	dataDialer, err := lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
-	if err != nil {
-		return registry.Result{}, err
-	}
 	callerTr, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
 		Boot:             bootRes,
 		Secret:           sec,
@@ -607,6 +682,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		CtlDL:            ctlDL,
 		Now:              env.Now,
 		NowMono:          svc.nowMono,
+		DisableSTUN:      noSTUN,
 	})
 	if err != nil {
 		return registry.Result{}, err
@@ -633,6 +709,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		DisklessX25519Priv: sec.CallerDataPriv,
 		CheckDeadline:      leaseDL.Check,
 		CtlCheckDeadline:   ctlDL.Check,
+	}
+	if tk.Executor == "share" {
+		callerAuth.Ed25519Priv = sec.CallerPriv
 	}
 	remoteSess := tunnel.NewRemoteSessionWithOptions(tk, callerTr, tunnel.RemoteSessionOptions{
 		CallerAuth:      callerAuth,
@@ -793,10 +872,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}, func() error {
 			close(watchStop)
 			<-watchDone
-			switch {
-			case leaseDL.IsExpired():
-				_, rep := teardown(false, tunnel.CauseExpired, lend.CauseExpired)
-				writeStderrJSONLine(env.Streams.Err, borrowEndedEvent{
+			emitEnded := func(rep tunnel.CloseReport, unconfirmed bool) {
+				ev := borrowEndedEvent{
 					Event:       "borrow_ended",
 					LeaseID:     tk.LeaseID,
 					Serial:      tk.Serial,
@@ -804,72 +881,47 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 					Path:        string(rep.Path),
 					Cause:       string(rep.Cause),
 					CloseReport: &rep,
-				})
+				}
+				if unconfirmed {
+					f := false
+					ev.ReleaseConfirmed = &f
+				}
+				writeStderrJSONLine(env.Streams.Err, ev)
+			}
+			handleNotice := func() bool {
+				notice, revoked := remoteSess.TerminalNotice()
+				if !revoked {
+					return false
+				}
+				cause := tunnel.CloseCause(notice.Cause)
+				if !cause.Valid() {
+					cause = tunnel.CauseOwnerRevoked
+				}
+				_, rep := teardown(false, cause, string(cause))
+				emitEnded(rep, false)
+				return true
+			}
+			switch {
+			case leaseDL.IsExpired():
+				_, rep := teardown(false, tunnel.CauseExpired, lend.CauseExpired)
+				emitEnded(rep, false)
 			default:
-				if notice, revoked := remoteSess.TerminalNotice(); revoked {
-					cause := tunnel.CloseCause(notice.Cause)
-					if !cause.Valid() {
-						cause = tunnel.CauseOwnerRevoked
-					}
-					_, rep := teardown(false, cause, string(cause))
-					writeStderrJSONLine(env.Streams.Err, borrowEndedEvent{
-						Event:       "borrow_ended",
-						LeaseID:     tk.LeaseID,
-						Serial:      tk.Serial,
-						Fence:       tk.Fence,
-						Path:        string(rep.Path),
-						Cause:       string(rep.Cause),
-						CloseReport: &rep,
-					})
+				if handleNotice() {
 					return nil
 				}
 				select {
 				case <-remoteSess.Done():
-					if notice, revoked := remoteSess.TerminalNotice(); revoked {
-						cause := tunnel.CloseCause(notice.Cause)
-						if !cause.Valid() {
-							cause = tunnel.CauseOwnerRevoked
-						}
-						_, rep := teardown(false, cause, string(cause))
-						writeStderrJSONLine(env.Streams.Err, borrowEndedEvent{
-							Event:       "borrow_ended",
-							LeaseID:     tk.LeaseID,
-							Serial:      tk.Serial,
-							Fence:       tk.Fence,
-							Path:        string(rep.Path),
-							Cause:       string(rep.Cause),
-							CloseReport: &rep,
-						})
+					if handleNotice() {
 						return nil
 					}
 					_, rep := teardown(false, "", "")
-					unconfirmed := false
-					writeStderrJSONLine(env.Streams.Err, borrowEndedEvent{
-						Event:            "borrow_ended",
-						LeaseID:          tk.LeaseID,
-						Serial:           tk.Serial,
-						Fence:            tk.Fence,
-						Path:             string(rep.Path),
-						Cause:            string(rep.Cause),
-						CloseReport:      &rep,
-						ReleaseConfirmed: &unconfirmed,
-					})
+					emitEnded(rep, true)
 					return nil
 				default:
 				}
 				confirmed, rep := teardown(true, tunnel.CauseCallerReleased, "command_complete")
 				if !confirmed {
-					unconfirmed := false
-					writeStderrJSONLine(env.Streams.Err, borrowEndedEvent{
-						Event:            "borrow_ended",
-						LeaseID:          tk.LeaseID,
-						Serial:           tk.Serial,
-						Fence:            tk.Fence,
-						Path:             string(rep.Path),
-						Cause:            string(rep.Cause),
-						CloseReport:      &rep,
-						ReleaseConfirmed: &unconfirmed,
-					})
+					emitEnded(rep, true)
 				}
 			}
 			return nil

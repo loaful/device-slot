@@ -45,6 +45,7 @@ type FenceCheck func(leaseID string, fence uint64) error
 // (v0.3.0 spec §8).
 type DeadlineCheck func() error
 
+//go:noinline
 func runDeadlineCheck(fn DeadlineCheck) error {
 	if fn == nil {
 		return nil
@@ -202,13 +203,14 @@ type CallerAuth struct {
 
 // HostAuth carries the host's cryptographic credentials for one live lease.
 type HostAuth struct {
-	Ticket           *Ticket
-	HostPriv         ed25519.PrivateKey
-	HostEphPriv      *ecdh.PrivateKey
-	CheckFence       FenceCheck
-	CheckDeadline    DeadlineCheck
-	CtlCheckFence    FenceCheck    // generation-only check for ctl lane (independent of bridge.CheckActive, spec §5.3)
-	CtlCheckDeadline DeadlineCheck // bounded deadline for ctl lane; defaults to CheckDeadline when nil
+	Ticket                *Ticket
+	HostPriv              ed25519.PrivateKey
+	HostEphPriv           *ecdh.PrivateKey
+	ExpectedCallerEd25519 ed25519.PublicKey // optional: for share grants, proves Caller holds caller_pub_key even under forced relay
+	CheckFence            FenceCheck
+	CheckDeadline         DeadlineCheck
+	CtlCheckFence         FenceCheck    // generation-only check for ctl lane (independent of bridge.CheckActive, spec §5.3)
+	CtlCheckDeadline      DeadlineCheck // bounded deadline for ctl lane; defaults to CheckDeadline when nil
 }
 
 type wsClientHello struct {
@@ -540,6 +542,9 @@ func handshakeCallerFrame(
 			return nil, envelope.New(envelope.CodeInternal, "derive diskless proof key: %v", err)
 		}
 		hello.ClientProof = computeHMAC(proofKey, clientHelloSigningBytes(hello, ticket))
+		if len(auth.Ed25519Priv) == ed25519.PrivateKeySize {
+			hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket))
+		}
 	} else {
 		if len(auth.Ed25519Priv) != ed25519.PrivateKeySize {
 			return nil, envelope.New(envelope.CodeTicketInvalid, "enrolled lease requires caller ed25519 key")
@@ -741,6 +746,13 @@ func handshakeHostFrame(
 		expectedProof := computeHMAC(proofKey, clientHelloSigningBytes(hello, auth.Ticket))
 		if subtle.ConstantTimeCompare(hello.ClientProof, expectedProof) != 1 {
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller diskless proof verification failed")
+		}
+		if len(auth.ExpectedCallerEd25519) > 0 {
+			if len(auth.ExpectedCallerEd25519) != ed25519.PublicKeySize ||
+				len(hello.CallerSig) != ed25519.SignatureSize ||
+				!ed25519.Verify(auth.ExpectedCallerEd25519, clientHelloSigningBytes(hello, auth.Ticket), hello.CallerSig) {
+				return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller ed25519 signature verification failed")
+			}
 		}
 	} else {
 		if len(hello.CallerSig) != ed25519.SignatureSize {
@@ -995,6 +1007,8 @@ func (c *EncryptedConn) LastAuthRXSeq() uint64 { return c.lastRXSeq.Load() }
 
 // WSCloseCode returns the first observed WebSocket close status code on this
 // lane, or 0 for non-WebSocket carriers or transport errors without a close frame.
+//
+//go:noinline
 func (c *EncryptedConn) WSCloseCode() int {
 	if c == nil || c.fc == nil {
 		return 0

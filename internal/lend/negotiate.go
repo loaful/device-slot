@@ -50,6 +50,10 @@ type CallerNegotiateParams struct {
 	Now               func() time.Time
 	NowMono           func() time.Duration
 
+	// DisableSTUN forces local STUN gathering off even when Grant.EffectiveSTUN
+	// is true (used by `borrow --grant-stdin --no-stun`).
+	DisableSTUN bool
+
 	// Test hooks (nil in production).
 	OnBeforeCommit func(path tunnel.PathKind, sess *tunnel.Session) error
 }
@@ -126,12 +130,16 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 		dialCtx, cancelDial := context.WithTimeout(ctx, relayTimeout)
 		defer cancelDial()
 
-		sess, err := tunnel.DialCallerTransport(dialCtx, tk, tunnel.CallerAuth{
+		callerAuth := tunnel.CallerAuth{
 			ExpectedHostPub:    grant.HostPubKey,
 			DisklessX25519Priv: p.Secret.CallerDataPriv,
 			CheckDeadline:      checkDL,
 			CtlCheckDeadline:   ctlCheckDL,
-		}, tunnel.MuxConfig{
+		}
+		if tk.Executor == "share" {
+			callerAuth.Ed25519Priv = p.Secret.CallerPriv
+		}
+		sess, err := tunnel.DialCallerTransport(dialCtx, tk, callerAuth, tunnel.MuxConfig{
 			DialData:         p.DataDialer,
 			Now:              p.Now,
 			NowMono:          p.NowMono,
@@ -190,7 +198,7 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	}
 
 	stunURI := ""
-	if grant.EffectiveSTUN {
+	if grant.EffectiveSTUN && !p.DisableSTUN {
 		stunURI = p.STUNURI
 		if stunURI == "" {
 			stunURI = DefaultSTUNURI
@@ -392,7 +400,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		dialCtx, cancelDial := context.WithTimeout(ctx, relayTimeout)
 		defer cancelDial()
 
-		sess, err := tunnel.DialHostTransport(dialCtx, tunnel.HostAuth{
+		hostAuth := tunnel.HostAuth{
 			Ticket:           tk,
 			HostPriv:         p.HostPriv,
 			HostEphPriv:      p.HostEphPriv,
@@ -400,7 +408,11 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			CtlCheckFence:    p.CtlCheckFence,
 			CheckDeadline:    checkDL,
 			CtlCheckDeadline: ctlCheckDL,
-		}, tunnel.MuxConfig{
+		}
+		if tk.Executor == "share" {
+			hostAuth.ExpectedCallerEd25519 = p.ExpectedCallerPub
+		}
+		sess, err := tunnel.DialHostTransport(dialCtx, hostAuth, tunnel.MuxConfig{
 			DialData:         p.DataDialer,
 			Now:              p.Now,
 			NowMono:          p.NowMono,
@@ -480,11 +492,11 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	directCtx, cancelDirect := context.WithCancel(waitCtx)
 	defer cancelDirect()
 
-	type directOut struct {
-		sess *tunnel.Session
-		err  error
-	}
-	directDoneCh := make(chan directOut, 1)
+	var (
+		directResSess *tunnel.Session
+		directResErr  error
+	)
+	directDoneCh := make(chan struct{})
 
 	if p.Direct != nil {
 		stunURI := ""
@@ -495,6 +507,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			}
 		}
 		go func() {
+			defer close(directDoneCh)
 			res, err := p.Direct.EstablishHost(directCtx, DirectAttemptParams{
 				Token:             p.Boot.Token,
 				Signaling:         p.Boot.Signaling,
@@ -516,13 +529,14 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 				OnCommit:          p.OnHostCommit,
 			}, remoteCandCh)
 			if err != nil {
-				directDoneCh <- directOut{err: err}
+				directResErr = err
 				return
 			}
-			directDoneCh <- directOut{sess: res.Session}
+			directResSess = res.Session
 		}()
 	} else {
-		directDoneCh <- directOut{err: &DirectFallbackError{Reason: tunnel.FallbackNoCandidates, Err: errors.New("direct provider unavailable")}}
+		directResErr = &DirectFallbackError{Reason: tunnel.FallbackNoCandidates, Err: errors.New("direct provider unavailable")}
+		close(directDoneCh)
 	}
 
 	stopDirect := func(sess *tunnel.Session) {
@@ -542,8 +556,9 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		case choose := <-chooseCh:
 			cancelDirect()
 			if !directFailed {
-				if out := <-directDoneCh; out.sess != nil {
-					_ = out.sess.Close()
+				<-directDoneCh
+				if directResSess != nil {
+					_ = directResSess.Close()
 				}
 			}
 			if effTransport == TransportDirect {
@@ -552,10 +567,10 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			}
 			return dialAndAwaitRelayCommit(choose.Reason)
 
-		case out := <-directDoneCh:
+		case <-directDoneCh:
 			directFailed = true
-			if out.err == nil && out.sess != nil {
-				directSess = out.sess
+			if directResErr == nil && directResSess != nil {
+				directSess = directResSess
 				break
 			}
 			// Direct failed on Host:
@@ -563,14 +578,14 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			// - If auto + reachability error: DO NOT switch to relay on our own!
 			//   Keep waiting strictly for Caller's path_choose{relay} or abort on
 			//   /v1/lend loss / absolute deadline (spec §4 rule 2).
-			_, isReach := AsDirectFallbackError(out.err)
+			_, isReach := AsDirectFallbackError(directResErr)
 			if effTransport == TransportDirect || !isReach {
 				cancelSig()
 				cause := tunnel.CausePathNegotiationLost
 				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 					cause = tunnel.CauseExpired
 				}
-				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause}, out.err
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause}, directResErr
 			}
 			// Disable directDoneCh in select and wait solely for chooseCh / sigLostCh / waitCtx.
 			directDoneCh = nil
@@ -578,8 +593,9 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		case serr := <-sigLostCh:
 			cancelDirect()
 			if !directFailed && directDoneCh != nil {
-				if out := <-directDoneCh; out.sess != nil {
-					_ = out.sess.Close()
+				<-directDoneCh
+				if directResSess != nil {
+					_ = directResSess.Close()
 				}
 			}
 			cause := tunnel.CausePathNegotiationLost
@@ -592,8 +608,9 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		case <-waitCtx.Done():
 			cancelDirect()
 			if !directFailed && directDoneCh != nil {
-				if out := <-directDoneCh; out.sess != nil {
-					_ = out.sess.Close()
+				<-directDoneCh
+				if directResSess != nil {
+					_ = directResSess.Close()
 				}
 			}
 			cause := tunnel.CausePathNegotiationLost

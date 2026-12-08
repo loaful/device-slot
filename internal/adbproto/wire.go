@@ -114,11 +114,15 @@ func WriteMessageBytes(w io.Writer, payload []byte) error {
 }
 
 // WriteMessage writes one length-prefixed string frame.
+//
+//go:noinline
 func WriteMessage(w io.Writer, payload string) error {
 	return WriteMessageBytes(w, []byte(payload))
 }
 
 // WriteOKAY writes a bare "OKAY" status frame.
+//
+//go:noinline
 func WriteOKAY(w io.Writer) error {
 	_, err := w.Write([]byte("OKAY"))
 	return err
@@ -162,6 +166,8 @@ func WriteFAIL(w io.Writer, msg string) error {
 }
 
 // WriteServiceNotAllowed writes a FAIL frame for a refused service.
+//
+//go:noinline
 func WriteServiceNotAllowed(w io.Writer, err *ServiceNotAllowedError) error {
 	return WriteFAIL(w, err.WireMessage())
 }
@@ -216,6 +222,8 @@ func SendRequest(rw io.ReadWriter, req string) error {
 
 // IsServiceNotAllowed reports whether err wraps ServiceNotAllowedError and
 // returns it when present.
+//
+//go:noinline
 func IsServiceNotAllowed(err error) (*ServiceNotAllowedError, bool) {
 	var target *ServiceNotAllowedError
 	if errors.As(err, &target) {
