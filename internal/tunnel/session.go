@@ -186,7 +186,6 @@ type HostSession struct {
 	relayDataDialer    DataChannelDialer
 	screenHandler      ScreenHostHandler
 	screenBudget       *ScreenBudget
-	screenOpenMu       sync.Mutex
 	screen             screenTracker
 	screenGen          uint32
 	activeScreenCancel context.CancelFunc
@@ -286,8 +285,8 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport StreamT
 	}
 	hs.wg.Add(1)
 	hs.dataWG.Add(1)
-	go hs.watchBridgeDone()
-	go hs.acceptLoop()
+	go watchHostBridgeDone(hs)
+	go runHostAcceptLoop(hs)
 	return hs
 }
 
@@ -326,20 +325,19 @@ func (h *HostSession) RevokeDataBarrier(reason envelope.Code) error {
 	h.EndAdmission()
 	h.barrierOnce.Do(func() {
 		h.inBarrier.Store(true)
-		// First halt any active screen lane and synchronize with in-flight
-		// open_screen BEFORE revoking HostBridge so held touches/keys flush
-		// synthetic UP/CANCEL to the device while bridge.IsRevoked() is still false.
-		closeHostActiveScreenLane(h)
-		h.screenOpenMu.Lock()
+		// Halt any active screen lane WITHOUT taking any blocking lock, giving
+		// bounded time (~300 ms) for held touches/keys to flush synthetic
+		// UP/CANCEL before revoking HostBridge. Then closeDataLane cancels
+		// dataCtx (unblocking any in-flight open_screen), revokes HostBridge,
+		// and joins all data/screen goroutines unconditionally.
 		h.screen.mu.Lock()
 		screenDone := h.activeScreenDone
 		h.screen.mu.Unlock()
 		closeHostActiveScreenLane(h)
-		h.screenOpenMu.Unlock()
 		if screenDone != nil {
 			select {
 			case <-screenDone:
-			case <-time.After(1 * time.Second):
+			case <-time.After(300 * time.Millisecond):
 			}
 		}
 		closeHostDataLane(h)
@@ -451,7 +449,7 @@ func closeHostTransport(h *HostSession) error {
 	return h.closeErr
 }
 
-func (h *HostSession) watchBridgeDone() {
+func watchHostBridgeDone(h *HostSession) {
 	defer h.wg.Done()
 	select {
 	case <-h.bridge.Done():
@@ -486,7 +484,7 @@ func (h *HostSession) Close() error {
 	return err
 }
 
-func (h *HostSession) acceptLoop() {
+func runHostAcceptLoop(h *HostSession) {
 	defer h.dataWG.Done()
 	for {
 		st, err := h.transport.AcceptStream(h.dataCtx)
@@ -687,35 +685,75 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		return
 	}
 
-	// Serialize concurrent open_screen RPCs end-to-end so two scrcpy sessions
-	// can never launch concurrently or race-clobber activeScreen.
-	h.screenOpenMu.Lock()
-	defer h.screenOpenMu.Unlock()
-
-	h.screen.mu.Lock()
-	prevCancel, prevLane, prevDone := h.activeScreenCancel, h.screen.active, h.activeScreenDone
-	h.screen.mu.Unlock()
-	if prevCancel != nil {
-		prevCancel()
-	}
-	if prevLane != nil {
-		_ = prevLane.Close()
-	}
-	if prevDone != nil {
-		select {
-		case <-prevDone:
-		case <-h.dataCtx.Done():
-			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+	// Serialize concurrent open_screen RPCs without holding any mutex across
+	// <-prevDone or writeRPC so Owner Stop (RevokeDataBarrier) can NEVER block.
+	var (
+		gen        uint32
+		laneCtx    context.Context
+		laneCancel context.CancelFunc
+		laneDone   chan struct{}
+	)
+	for {
+		h.screen.mu.Lock()
+		if h.activeScreenDone != nil {
+			prevCancel, prevLane, prevDone := h.activeScreenCancel, h.screen.active, h.activeScreenDone
+			h.screen.mu.Unlock()
+			if prevCancel != nil {
+				prevCancel()
+			}
+			if prevLane != nil {
+				_ = prevLane.Close()
+			}
+			select {
+			case <-prevDone:
+				continue
+			case <-h.dataCtx.Done():
+				replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+				return
+			}
+		}
+		h.stateMu.Lock()
+		closed := h.closed || h.dataClosed || h.admissionEnded.Load()
+		h.stateMu.Unlock()
+		if closed {
+			h.screen.mu.Unlock()
+			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
 			return
 		}
+		if !isDirect {
+			if h.relayDataDialer == nil || h.hostAuth == nil {
+				h.screen.mu.Unlock()
+				replyRPCErr(st, envelope.New(envelope.CodeInternal, "relay screen dialer not configured"))
+				return
+			}
+			// Reserve full handshake floor BEFORE replying {ok:true} so failed
+			// handshakes stay charged and insufficient-remainder reopens fail cleanly.
+			if err := h.screenBudget.AdmitTX(minRelayHandshakeFrames, minRelayHandshakeBytes); err != nil {
+				h.screen.mu.Unlock()
+				replyRPCErr(st, err)
+				return
+			}
+		}
+		h.screenGen++
+		gen = h.screenGen
+		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
+		laneDone = make(chan struct{})
+		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
+		h.dataWG.Add(1)
+		h.screen.mu.Unlock()
+		break
 	}
 
-	h.stateMu.Lock()
-	closed := h.closed || h.dataClosed || h.admissionEnded.Load()
-	h.stateMu.Unlock()
-	if closed {
-		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
-		return
+	clearSlot := func() {
+		h.screen.mu.Lock()
+		if h.activeScreenDone == laneDone {
+			h.activeScreenDone = nil
+			h.activeScreenCancel = nil
+		}
+		h.screen.mu.Unlock()
+		laneCancel()
+		close(laneDone)
+		h.dataWG.Done()
 	}
 
 	var (
@@ -724,28 +762,6 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		waitDirect func(ctx context.Context) (video, input *EncryptedConn, err error)
 		cancelPrep func()
 	)
-	if !isDirect {
-		if h.relayDataDialer == nil || h.hostAuth == nil {
-			replyRPCErr(st, envelope.New(envelope.CodeInternal, "relay screen dialer not configured"))
-			return
-		}
-		// Reserve minimum handshake budget BEFORE replying {ok:true} so a reopen
-		// with insufficient remainder fails cleanly with screen_budget_exhausted
-		// and failed handshakes are still charged against the per-lease ceiling.
-		if err := h.screenBudget.AdmitTX(minRelayHandshakeFrames, minRelayHandshakeBytes); err != nil {
-			replyRPCErr(st, err)
-			return
-		}
-	}
-
-	h.screen.mu.Lock()
-	h.screenGen++
-	gen := h.screenGen
-	laneCtx, laneCancel := context.WithCancel(h.dataCtx)
-	laneDone := make(chan struct{})
-	h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
-	h.screen.mu.Unlock()
-
 	if isDirect {
 		mode = screenModeDirect
 		waitDirect, cancelPrep = screenMux.PrepareScreenAccept(gen)
@@ -754,9 +770,8 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		channel = RelayScreenChannelName(gen)
 	}
 
-	// Track the screen lane goroutine inside h.dataWG BEFORE returning from
-	// handleStream so RevokeDataBarrier waits for screen teardown to complete.
-	h.dataWG.Add(1)
+	// Bound the RPC write deadline so a wedged caller stream cannot stall reopen/teardown.
+	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := writeRPC(st, rpcResponse{
 		OK:            true,
 		ScreenMode:    mode,
@@ -770,16 +785,12 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		if cancelPrep != nil {
 			cancelPrep()
 		}
-		laneCancel()
-		close(laneDone)
-		h.dataWG.Done()
+		clearSlot()
 		return
 	}
 
 	go func() {
-		defer h.dataWG.Done()
-		defer close(laneDone)
-		defer laneCancel()
+		defer clearSlot()
 		if cancelPrep != nil {
 			defer cancelPrep()
 		}
@@ -877,7 +888,7 @@ func handleHostOpenReverse(h *HostSession, st Stream, req rpcRequest) {
 
 	portCtx, portCancel := context.WithCancel(h.dataCtx)
 	err := h.bridge.OpenReverseWithFence(rpcCtx, req.Fence, req.DevicePort, func(devStream io.ReadWriteCloser) {
-		h.handleReverseAccept(portCtx, req.DevicePort, devStream)
+		handleHostReverseAccept(h, portCtx, req.DevicePort, devStream)
 	})
 	if err != nil {
 		portCancel()
@@ -931,7 +942,7 @@ func handleHostCloseReverse(h *HostSession, st Stream, req rpcRequest) {
 	_ = writeRPC(st, rpcResponse{OK: true})
 }
 
-func (h *HostSession) handleReverseAccept(portCtx context.Context, devicePort uint16, devStream io.ReadWriteCloser) {
+func handleHostReverseAccept(h *HostSession, portCtx context.Context, devicePort uint16, devStream io.ReadWriteCloser) {
 	h.stateMu.Lock()
 	if h.closed || h.dataClosed {
 		h.stateMu.Unlock()
@@ -1175,7 +1186,7 @@ func (r *RemoteSession) NotifyCallerReleased(ctx context.Context, _ string) erro
 	return r.session.SendTerminal(ctx, CtlTypeCallerReleased, CauseCallerReleased)
 }
 
-func (r *RemoteSession) lockPort(port uint16) func() {
+func lockRemotePort(r *RemoteSession, port uint16) func() {
 	r.revMu.Lock()
 	mu, ok := r.portLocks[port]
 	if !ok {
@@ -1290,7 +1301,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
-	resp, err := r.doUnaryRPC(ctx, rpcRequest{
+	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{
 		Op:           "open_screen",
 		MaxSize:      req.MaxSize,
 		MaxFPS:       req.MaxFPS,
@@ -1358,7 +1369,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 	return lane, nil
 }
 
-func (r *RemoteSession) doUnaryRPC(ctx context.Context, req rpcRequest) (rpcResponse, error) {
+func remoteUnaryRPC(r *RemoteSession, ctx context.Context, req rpcRequest) (rpcResponse, error) {
 	req.Fence = r.meta.Fence
 	st, err := r.transport.OpenStream(ctx)
 	if err != nil {
@@ -1386,7 +1397,7 @@ func (r *RemoteSession) doUnaryRPC(ctx context.Context, req rpcRequest) (rpcResp
 }
 
 func (r *RemoteSession) DeviceFeatures(ctx context.Context) ([]string, error) {
-	resp, err := r.doUnaryRPC(ctx, rpcRequest{Op: "device_features"})
+	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{Op: "device_features"})
 	if err != nil {
 		return nil, err
 	}
@@ -1394,7 +1405,7 @@ func (r *RemoteSession) DeviceFeatures(ctx context.Context) ([]string, error) {
 }
 
 func (r *RemoteSession) DeviceInfo(ctx context.Context) (adbbridge.DeviceInfo, error) {
-	resp, err := r.doUnaryRPC(ctx, rpcRequest{Op: "device_info"})
+	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{Op: "device_info"})
 	if err != nil {
 		return adbbridge.DeviceInfo{}, err
 	}
@@ -1446,13 +1457,13 @@ func deleteRemoteReverseIfGen(r *RemoteSession, devicePort uint16, gen uint64) {
 
 // reconcileReverse asks the host (serialized behind any in-flight open_reverse
 // rollback on the host) to confirm devicePort is clean or return cleanup_pending.
-func (r *RemoteSession) reconcileReverse(devicePort uint16) error {
+func reconcileRemoteReverse(r *RemoteSession, devicePort uint16) error {
 	if r.ctx.Err() != nil {
 		return nil
 	}
 	recCtx, cancel := context.WithTimeout(r.ctx, reverseReconcileTimeout)
 	defer cancel()
-	_, err := r.doUnaryRPC(recCtx, rpcRequest{
+	_, err := remoteUnaryRPC(r, recCtx, rpcRequest{
 		Op:         "close_reverse",
 		DevicePort: devicePort,
 	})
@@ -1472,7 +1483,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	if onAccept == nil {
 		return envelope.New(envelope.CodeInvalidInput, "reverse mapping requires an accept callback")
 	}
-	unlock := r.lockPort(devicePort)
+	unlock := lockRemotePort(r, devicePort)
 	defer unlock()
 
 	gen := r.revSeq.Add(1)
@@ -1500,7 +1511,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	}); err != nil {
 		stopAbort()
 		_ = st.Close()
-		recErr := r.reconcileReverse(devicePort)
+		recErr := reconcileRemoteReverse(r, devicePort)
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
@@ -1512,7 +1523,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	if err := readRPC(st, &resp); err != nil {
 		stopAbort()
 		_ = st.Close()
-		recErr := r.reconcileReverse(devicePort)
+		recErr := reconcileRemoteReverse(r, devicePort)
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
@@ -1534,7 +1545,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	if ctx.Err() != nil {
 		stopAbort()
 		_ = st.Close()
-		recErr := r.reconcileReverse(devicePort)
+		recErr := reconcileRemoteReverse(r, devicePort)
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
@@ -1544,7 +1555,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	if err := writeRPC(st, rpcResponse{OK: true}); err != nil {
 		stopAbort()
 		_ = st.Close()
-		recErr := r.reconcileReverse(devicePort)
+		recErr := reconcileRemoteReverse(r, devicePort)
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
@@ -1555,7 +1566,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	if err := readRPC(st, &finalResp); err != nil {
 		stopAbort()
 		_ = st.Close()
-		recErr := r.reconcileReverse(devicePort)
+		recErr := reconcileRemoteReverse(r, devicePort)
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
@@ -1565,7 +1576,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	stopAbort()
 	_ = st.Close()
 	if !finalResp.OK {
-		recErr := r.reconcileReverse(devicePort)
+		recErr := reconcileRemoteReverse(r, devicePort)
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
@@ -1576,10 +1587,10 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 }
 
 func (r *RemoteSession) CloseReverse(ctx context.Context, devicePort uint16) error {
-	unlock := r.lockPort(devicePort)
+	unlock := lockRemotePort(r, devicePort)
 	defer unlock()
 
-	_, err := r.doUnaryRPC(ctx, rpcRequest{
+	_, err := remoteUnaryRPC(r, ctx, rpcRequest{
 		Op:         "close_reverse",
 		DevicePort: devicePort,
 	})
@@ -1592,7 +1603,7 @@ func (r *RemoteSession) CloseReverse(ctx context.Context, devicePort uint16) err
 }
 
 func (r *RemoteSession) ListReverse(ctx context.Context) ([]uint16, error) {
-	resp, err := r.doUnaryRPC(ctx, rpcRequest{Op: "list_reverse"})
+	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{Op: "list_reverse"})
 	if err != nil {
 		return nil, err
 	}
@@ -1600,7 +1611,7 @@ func (r *RemoteSession) ListReverse(ctx context.Context) ([]uint16, error) {
 }
 
 func (r *RemoteSession) ListDevToolsTargets(ctx context.Context) ([]adbbridge.DevToolsTarget, error) {
-	resp, err := r.doUnaryRPC(ctx, rpcRequest{Op: "list_devtools"})
+	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{Op: "list_devtools"})
 	if err != nil {
 		return nil, err
 	}
@@ -1608,7 +1619,7 @@ func (r *RemoteSession) ListDevToolsTargets(ctx context.Context) ([]adbbridge.De
 }
 
 func (r *RemoteSession) AuthorizeWebViewPID(ctx context.Context, pid int) (bool, error) {
-	resp, err := r.doUnaryRPC(ctx, rpcRequest{Op: "auth_webview_pid", PID: pid})
+	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{Op: "auth_webview_pid", PID: pid})
 	if err != nil {
 		return false, err
 	}

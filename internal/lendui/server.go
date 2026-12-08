@@ -44,9 +44,13 @@ func loadEmbeddedAssets() (indexHTML, appJS, appCSS []byte, err error) {
 		return nil, nil, nil, err
 	}
 	defer r.Close()
-	all, err := io.ReadAll(io.LimitReader(r, 1<<20))
+	const maxBundleBytes = 1 << 20
+	all, err := io.ReadAll(io.LimitReader(r, maxBundleBytes+1))
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if len(all) > maxBundleBytes {
+		return nil, nil, nil, fmt.Errorf("lendui asset bundle exceeds %d byte limit", maxBundleBytes)
 	}
 	parts := bytes.Split(all, []byte{0})
 	if len(parts) != 3 {

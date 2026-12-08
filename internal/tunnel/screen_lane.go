@@ -19,17 +19,18 @@ const (
 	DefaultRelayScreenMaxFrames uint64 = 200_000
 	DefaultRelayScreenMaxBytes  uint64 = 1 << 30 // 1 GiB
 
-	// Reserve 2 frames / 2 KiB so an in-flight inbound frame cannot eat the
+	// Reserve 2 frames / 4 KiB so an in-flight inbound frame cannot eat the
 	// headroom needed to flush a clean RecordEnd{code: "screen_budget_exhausted"}
 	// strictly inside the Worker channel ceiling.
 	screenBudgetReserveFrames uint64 = 2
-	screenBudgetReserveBytes  uint64 = 2048
+	screenBudgetReserveBytes  uint64 = 4096
 
 	// Minimum handshake floor reserved BEFORE admitting a relay open_screen
-	// so failed handshakes are charged and reopens with insufficient remainder
-	// fail cleanly with screen_budget_exhausted without dialing a new WS.
+	// (>= full 3-frame diskless handshake ~610 B) so failed handshakes never
+	// undercharge and reopens with insufficient remainder fail cleanly with
+	// screen_budget_exhausted without dialing a new WS.
 	minRelayHandshakeFrames uint64 = 3
-	minRelayHandshakeBytes  uint64 = 512
+	minRelayHandshakeBytes  uint64 = 1024
 
 	// screenRelayStreamIDBase separates relay screen stream IDs from data(0) and ctl(1).
 	screenRelayStreamIDBase uint32 = 100
@@ -190,21 +191,29 @@ func (b *ScreenBudget) AdmitTX(frames, wireBytes uint64) error {
 	return nil
 }
 
-// TryChargeFinalScreenFrame atomically charges a final terminal frame (RecordEnd)
-// against [maxFrames, maxBytes] without reserve padding.
-func TryChargeFinalScreenFrame(b *ScreenBudget, frames, wireBytes uint64) bool {
+// TryChargeFinalScreenFrame atomically charges a RecordEnd frame against
+// [maxFrames, maxBytes] without reserve padding. When markExhausted is true
+// (budget-exhausted termination), b.exhausted is set unconditionally.
+func TryChargeFinalScreenFrame(b *ScreenBudget, frames, wireBytes uint64, markExhausted bool) bool {
 	if b == nil || (b.maxFrames == 0 && b.maxBytes == 0) {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.exhausted = true
+	if markExhausted {
+		b.exhausted = true
+	}
 	if (b.maxFrames > 0 && b.usedFrames+frames > b.maxFrames) ||
 		(b.maxBytes > 0 && b.usedBytes+wireBytes > b.maxBytes) {
+		b.exhausted = true
 		return false
 	}
 	b.usedFrames += frames
 	b.usedBytes += wireBytes
+	if (b.maxFrames > 0 && b.usedFrames+screenBudgetReserveFrames > b.maxFrames) ||
+		(b.maxBytes > 0 && b.usedBytes+screenBudgetReserveBytes > b.maxBytes) {
+		b.exhausted = true
+	}
 	return true
 }
 

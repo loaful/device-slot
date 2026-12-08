@@ -1493,3 +1493,73 @@ func TestScreenLaneLastWatchExitStopsHostStreaming(t *testing.T) {
 		t.Fatalf("host kept streaming after last watch exited: budget frames grew from %d to %d over 400ms idle", f1, f2)
 	}
 }
+
+// Regression test for Round 2 P1-4: Owner Stop (RevokeDataBarrier) MUST NOT
+// deadlock when a concurrent open_screen reopen is waiting for a stalled old
+// screen handler to exit.
+func TestScreenLaneRevokeNeverDeadlocksDuringConcurrentReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	firstEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	pair := startScreenLendPairWithHandler(t, lend.RightsView, lend.TransportRelay, nil, 0, 0, tunnel.ScreenOpenRequest{}, nil,
+		func(hctx context.Context, _ *tunnel.ScreenLane, _ *tunnel.ScreenBudget) error {
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+			// Simulate a handler that blocks briefly on teardown until released.
+			select {
+			case <-releaseFirst:
+			case <-time.After(600 * time.Millisecond):
+			}
+			return nil
+		},
+	)
+
+	lane1, err := pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{})
+	if err != nil {
+		t.Fatalf("OpenScreen gen1: %v", err)
+	}
+	defer lane1.Close()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("gen1 ScreenHandler never entered")
+	}
+
+	// Start a concurrent reopen (gen2) that waits on gen1's prevDone.
+	reopenDone := make(chan error, 1)
+	go func() {
+		l2, rerr := pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{})
+		if l2 != nil {
+			_ = l2.Close()
+		}
+		reopenDone <- rerr
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	// Owner Stop MUST NOT deadlock behind reopen; unblocking releaseFirst lets
+	// dataWG finish cleanly right after bridge.Revoke.
+	revDone := make(chan error, 1)
+	go func() {
+		revDone <- pair.hostSess.RevokeDataBarrier(envelope.CodePreempted)
+	}()
+	close(releaseFirst)
+
+	select {
+	case err := <-revDone:
+		if err != nil {
+			t.Fatalf("RevokeDataBarrier: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RevokeDataBarrier deadlocked against concurrent open_screen reopen")
+	}
+	select {
+	case <-reopenDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent OpenScreen did not unblock after RevokeDataBarrier")
+	}
+}

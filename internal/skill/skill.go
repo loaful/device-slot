@@ -34,9 +34,13 @@ func init() {
 		panic("skill: corrupt embedded gzip: " + err.Error())
 	}
 	defer r.Close()
-	b, err := io.ReadAll(io.LimitReader(r, 1<<20))
+	const maxSkillBytes = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(r, maxSkillBytes+1))
 	if err != nil {
 		panic("skill: read embedded gzip: " + err.Error())
+	}
+	if len(b) > maxSkillBytes {
+		panic("skill: embedded skill bundle exceeds size limit")
 	}
 	doc, legacy, ok := strings.Cut(string(b), "\x00")
 	if !ok {

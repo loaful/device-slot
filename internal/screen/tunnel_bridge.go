@@ -50,7 +50,10 @@ func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler 
 		if err != nil {
 			ae := envelope.As(err)
 			if raw, merr := encodeJSONRecordBytes(RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message}); merr == nil {
-				_, _ = lane.Video.Write(raw)
+				f, wb := lane.Video.WireCostForPayload(len(raw))
+				if !lane.IsRelay() || tunnel.TryChargeFinalScreenFrame(budget, f, wb, false) {
+					_, _ = lane.Video.Write(raw)
+				}
 			}
 			return err
 		}
@@ -110,7 +113,7 @@ func triggerPumpBudgetExhausted(p *hostLanePump) {
 		Message: "screen channel budget exhausted",
 	}); err == nil {
 		f, wb := p.lane.Video.WireCostForPayload(len(endRaw))
-		if tunnel.TryChargeFinalScreenFrame(p.budget, f, wb) {
+		if tunnel.TryChargeFinalScreenFrame(p.budget, f, wb, true) {
 			_, _ = p.lane.Video.Write(endRaw)
 		}
 	}
@@ -119,11 +122,15 @@ func triggerPumpBudgetExhausted(p *hostLanePump) {
 }
 
 func writePumpChecked(p *hostLanePump, ec *tunnel.EncryptedConn, raw []byte) bool {
-	// RecordEnd uses the reserved 1-frame / 512 B headroom so terminal notices flush cleanly.
-	bypass := len(raw) >= 5 && RecordType(raw[4]) == RecordEnd
-	if !bypass && p.isRelay && p.budget != nil {
+	if p.isRelay && p.budget != nil {
 		f, wb := ec.WireCostForPayload(len(raw))
-		if p.budget.AdmitTX(f, wb) != nil {
+		if len(raw) >= 5 && RecordType(raw[4]) == RecordEnd {
+			// Charge normal RecordEnd against [maxFrames, maxBytes] without bypassing cap.
+			if !tunnel.TryChargeFinalScreenFrame(p.budget, f, wb, false) {
+				p.cancel()
+				return false
+			}
+		} else if p.budget.AdmitTX(f, wb) != nil {
 			triggerPumpBudgetExhausted(p)
 			return false
 		}
@@ -474,7 +481,17 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	cid := p.clientID
 	p.subMu.Unlock()
 	if cid != 0 {
-		sess.ReleaseClientInputs(cid)
+		// Bound input release identically to CloseWithReason so a wedged ADB
+		// control stream can never hang Owner Stop or teardown.
+		relDone := make(chan struct{})
+		go func() {
+			defer close(relDone)
+			sess.ReleaseClientInputs(cid)
+		}()
+		select {
+		case <-relDone:
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	p.shotWG.Wait()
 	writerWG.Wait()
@@ -504,16 +521,17 @@ type RemoteProxy struct {
 	cfg   RemoteProxyConfig
 	nowFn func() time.Time
 
-	openMu       sync.Mutex
-	laneMu       sync.Mutex
-	lane         *tunnel.ScreenLane
-	laneCancel   context.CancelFunc
-	laneWriteMu  sync.Mutex
-	hello        HelloMessage
-	hasHello     bool
-	remoteStream bool
-	pacer        *CreditPacer
-	lastResync   time.Time
+	openMu        sync.Mutex
+	laneMu        sync.Mutex
+	lane          *tunnel.ScreenLane
+	laneCancel    context.CancelFunc
+	laneWriteMu   sync.Mutex
+	hello         HelloMessage
+	hasHello      bool
+	remoteStream  bool
+	resyncPending bool
+	pacer         *CreditPacer
+	lastResync    time.Time
 
 	muxMu       sync.Mutex
 	nextReq     uint64
@@ -652,6 +670,25 @@ func writeProxyRemoteInput(p *RemoteProxy, lane *tunnel.ScreenLane, typ RecordTy
 	return err
 }
 
+func tryProxyResync(p *RemoteProxy, lane *tunnel.ScreenLane) {
+	raw, err := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stream", Fresh: true})
+	if err != nil {
+		return
+	}
+	now := p.nowFn()
+	p.laneWriteMu.Lock()
+	defer p.laneWriteMu.Unlock()
+	p.laneMu.Lock()
+	send := p.lane == lane && p.remoteStream && p.resyncPending && now.Sub(p.lastResync) >= 500*time.Millisecond
+	if send {
+		p.lastResync = now
+	}
+	p.laneMu.Unlock()
+	if send {
+		_, _ = lane.Input.Write(raw)
+	}
+}
+
 func runProxyCreditPacer(p *RemoteProxy, lane *tunnel.ScreenLane, lctx context.Context) {
 	defer p.wg.Done()
 	ticker := time.NewTicker(StandaloneCreditInterval)
@@ -663,9 +700,15 @@ func runProxyCreditPacer(p *RemoteProxy, lane *tunnel.ScreenLane, lctx context.C
 		case <-ticker.C:
 			p.laneMu.Lock()
 			active := p.lane == lane && p.remoteStream
+			resync := active && p.resyncPending
 			pacer := p.pacer
 			p.laneMu.Unlock()
-			if active && pacer != nil {
+			if resync {
+				// Retry pending keyframe recovery on static screens if an earlier
+				// recovery keyframe was dropped during the 500ms rate-limit window.
+				tryProxyResync(p, lane)
+			}
+			if active && !resync && pacer != nil {
 				if seq, ok := pacer.TakeStandalone(); ok {
 					if writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: seq, OK: true}) != nil {
 						return
@@ -680,7 +723,7 @@ func closeProxyRemoteLane(p *RemoteProxy, end *EndMessage) {
 	p.laneMu.Lock()
 	lane, cancel := p.lane, p.laneCancel
 	p.lane, p.laneCancel = nil, nil
-	p.hasHello, p.remoteStream = false, false
+	p.hasHello, p.remoteStream, p.resyncPending = false, false, false
 	p.laneMu.Unlock()
 
 	if cancel != nil {
@@ -790,28 +833,30 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec *tunnel.Enc
 				continue
 			}
 			delivered, dropped := fanoutProxyStreamRecord(p, rec)
-			if delivered && !dropped {
+			if dropped {
+				p.laneMu.Lock()
+				if p.lane == lane && p.remoteStream {
+					p.resyncPending = true
+				}
+				p.laneMu.Unlock()
+				go tryProxyResync(p, lane)
+			} else if delivered {
+				isKey := (vf.Flags & FlagVideoKeyFrame) != 0
 				p.laneMu.Lock()
 				if p.lane == lane && p.remoteStream && p.pacer != nil {
-					p.pacer.NoteReceived(vf.Seq)
-					if seq, ok := p.pacer.TakeStandalone(); ok {
-						go writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: seq, OK: true})
+					if p.resyncPending {
+						if isKey {
+							p.resyncPending = false
+						}
+					}
+					if !p.resyncPending {
+						p.pacer.NoteReceived(vf.Seq)
+						if seq, ok := p.pacer.TakeStandalone(); ok {
+							go writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: seq, OK: true})
+						}
 					}
 				}
 				p.laneMu.Unlock()
-			} else if dropped {
-				// Local watcher queue overflowed: do NOT ack credit for dropped
-				// deltas; request a rate-limited fresh keyframe so decoder recovers.
-				now := p.nowFn()
-				p.laneMu.Lock()
-				shouldResync := p.lane == lane && p.remoteStream && now.Sub(p.lastResync) >= 500*time.Millisecond
-				if shouldResync {
-					p.lastResync = now
-				}
-				p.laneMu.Unlock()
-				if shouldResync {
-					go writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "stream", Fresh: true})
-				}
 			}
 
 		case RecordAck:
@@ -934,20 +979,30 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			p.muxMu.Lock()
 			delete(p.streamSubs, localSub)
 			close(localSub)
-			remaining := len(p.streamSubs)
 			p.muxMu.Unlock()
 			<-subDone
 			localSub, subDone = nil, nil
-			if remaining == 0 {
-				p.laneMu.Lock()
-				wasStreaming := p.remoteStream
+
+			// Re-check watcher count AFTER draining under laneWriteMu -> laneMu -> muxMu
+			// so a newly joined watcher cannot be killed by a stale stop_stream and a
+			// queued resync cannot restart streaming after stop_stream.
+			rawStop, _ := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stop_stream"})
+			p.laneWriteMu.Lock()
+			p.laneMu.Lock()
+			p.muxMu.Lock()
+			empty := len(p.streamSubs) == 0
+			p.muxMu.Unlock()
+			var stopLane *tunnel.ScreenLane
+			if empty && p.remoteStream {
 				p.remoteStream = false
-				curLane := p.lane
-				p.laneMu.Unlock()
-				if wasStreaming && curLane != nil {
-					_ = writeProxyRemoteInput(p, curLane, RecordControl, ControlMessage{Op: "stop_stream"})
-				}
+				p.resyncPending = false
+				stopLane = p.lane
 			}
+			p.laneMu.Unlock()
+			if stopLane != nil && len(rawStop) > 0 {
+				_, _ = stopLane.Input.Write(rawStop)
+			}
+			p.laneWriteMu.Unlock()
 		}
 	}
 	defer func() {
@@ -1004,17 +1059,28 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				stopSub()
 				sub := make(chan RawRecord, 16)
 				done := make(chan struct{})
+				// Register watcher and emit stream control atomically under
+				// laneWriteMu -> laneMu -> muxMu so stop_stream cannot reorder past it.
+				p.laneWriteMu.Lock()
+				p.laneMu.Lock()
 				p.muxMu.Lock()
 				p.streamSubs[sub] = struct{}{}
 				p.muxMu.Unlock()
-				localSub, subDone = sub, done
-
-				p.laneMu.Lock()
 				alreadyStreaming := p.remoteStream
 				p.remoteStream = true
 				p.laneMu.Unlock()
+				rawStream, merr := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stream", Fresh: ctrl.Fresh || alreadyStreaming})
+				var werr error
+				if merr != nil {
+					werr = merr
+				} else {
+					_, werr = lane.Input.Write(rawStream)
+				}
+				p.laneWriteMu.Unlock()
 
-				if writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "stream", Fresh: ctrl.Fresh || alreadyStreaming}) != nil {
+				localSub, subDone = sub, done
+				if werr != nil {
+					close(done)
 					stopSub()
 					writeConnEndErr(&writeMu, conn, envelope.CodeSlotOffline, "start remote stream failed")
 					return
