@@ -5,3 +5,5 @@
 /deploy/cf-broker/node_modules/
 /deploy/cf-broker/.wrangler/
 /deploy/cf-broker/wrangler.local.toml
+/tests/screen-browser/node_modules/
+/tests/screen-browser/dist/

@@ -1,0 +1,246 @@
+# `device-slot-screen/1` Wire Protocol Contract
+
+`device-slot-screen/1` is the versioned framing, media, input, and flow-control wire protocol spoken by `device-slot` over per-lease `screen.sock` AF_UNIX sockets (and over remote screen tunnel lanes). It shields consumers from `scrcpy-server`'s internal wire format and provides decoder-ready H.264 Annex-B video packets alongside strictly validated, allowlisted input events.
+
+## 1. Transport Binding
+
+- **Local socket path:** `<stateDir>/leases/<leaseID>/screen.sock`, permissions `0600`, inside the tool-owned `0500` per-lease directory (exported via `DEVICE_SLOT_SCREEN_SOCKET`).
+- **Direction labels:**
+  - `h2c`: Host (server) to Caller (client).
+  - `c2h`: Caller (client) to Host (server).
+- **Initial handshake:** Immediately after accepting a connection, the host sends one `RecordHello` (`0x01`) advertising `protocol: "device-slot-screen/1"`, granted `rights`, `codec: "h264"`, active geometry `epoch`, display `width`/`height`, optional `device_name`, and `initial_credits`. A client MUST reject any `hello` whose `protocol` is not `"device-slot-screen/1"`.
+- **Stream vs. input-only connections:** A client may send `RecordInput` and `RecordControl` (`echo`, `shot`, `stream`, `credit`) immediately after reading `RecordHello`. Video frames are streamed only after the client sends `RecordControl{op: "stream"}` (live stream) or `RecordControl{op: "shot"}` (single-GOP snapshot).
+
+## 2. Record Framing & Size Caps
+
+Every record on the wire uses the following big-endian framing:
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                        length (uint32 BE)                     |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|  type (uint8) |              body (length - 1 bytes) ...      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+- `length` (`uint32` big-endian): byte count of `type` plus `body` (`1 + len(body)`).
+- **Minimum length:** `1` (`length == 0` MUST be rejected).
+- **Maximum record length (`maxWireRecordBytes`):** `8 * 1024 * 1024 + 64` (`8,388,672` bytes). Any record with `length > 8,388,672` MUST be rejected.
+- **Non-video body cap (`maxControlRecordBody`):** For every `type != 0x02` (`RecordVideo`), `len(body)` (`length - 1`) MUST be `<= 65,536` (`64 * 1024`) bytes. Larger non-video records MUST be rejected.
+- **Strict JSON decoding:** All JSON record bodies (`0x01`, `0x03`, `0x04`, `0x05`, `0x06`) are UTF-8 JSON objects decoded with unknown fields rejected (matching Go `json.Decoder.DisallowUnknownFields()`). Trailing malformed JSON or non-object payloads MUST be rejected.
+
+## 3. Record Types
+
+| Type | Name | Direction | Body Encoding | Summary |
+|---|---|---|---|---|
+| `0x01` | `RecordHello` | `h2c` | JSON | Session metadata, rights, codec, active geometry epoch, dimensions, initial credits |
+| `0x02` | `RecordVideo` | `h2c` | Binary header (25 B) + Annex-B bytes | H.264 Annex-B configuration, keyframe, delta, or snapshot frame |
+| `0x03` | `RecordInput` | `c2h` | JSON | Typed allowlisted input event with monotonic `id`, `epoch`, and optional piggybacked `credit_seq` |
+| `0x04` | `RecordAck` | `h2c` / `c2h` | JSON | `h2c`: input control-socket write ack or echo reply; `c2h`: standalone cumulative video credit |
+| `0x05` | `RecordControl` | `c2h` | JSON | Subscription & session control: `stream`, `shot`, `credit`, `echo` |
+| `0x06` | `RecordEnd` | `h2c` | JSON | Terminal stream/shot completion (`code: "ok"`) or session error/revocation |
+
+Unknown record types MUST be rejected by consumers; on `c2h`, the host responds with `RecordAck{ok: false, code: "service_not_allowed"}`.
+
+## 4. Record Schemas
+
+### 4.1 `RecordHello` (`0x01`, `h2c`, JSON)
+
+Sent immediately upon connection accept and again whenever the geometry or encoder configuration `epoch` changes.
+
+```json
+{
+  "protocol": "device-slot-screen/1",
+  "rights": "interact",
+  "codec": "h264",
+  "epoch": 1,
+  "width": 1080,
+  "height": 2400,
+  "device_name": "Pixel 8",
+  "initial_credits": 16
+}
+```
+
+| Field | JSON Type | Required | Description |
+|---|---|---|---|
+| `protocol` | string | yes | Must equal `"device-slot-screen/1"` |
+| `rights` | string | yes | Granted screen rights tier: `"view"`, `"interact"`, or `"debug"` |
+| `codec` | string | yes | Always `"h264"` in v1 |
+| `epoch` | uint32 | yes | Active geometry/config epoch (`>= 1`); strictly increases on resize, encoder restart, or mid-stream SPS/PPS change |
+| `width` | uint32 | yes | Active display width in pixels |
+| `height` | uint32 | yes | Active display height in pixels |
+| `device_name` | string | no | Sanitized device label (omitted when empty) |
+| `initial_credits` | uint32 | no | Initial in-flight video frame window (omitted or `0` on mid-stream epoch updates) |
+
+### 4.2 `RecordVideo` (`0x02`, `h2c`, Binary)
+
+Binary header of exactly **25 bytes** (all multi-byte integers are unsigned big-endian) followed immediately by raw H.264 Annex-B NAL unit bytes:
+
+```text
+Offset  Size  Field           Type        Description
+------  ----  --------------  ----------  ----------------------------------------------------
+0       4     epoch           uint32 BE   Geometry/config epoch for this packet
+4       8     seq             uint64 BE   Strictly increasing session video sequence number
+12      8     pts_us          uint64 BE   Presentation timestamp in microseconds (0 for config)
+20      1     flags           uint8       Bitmask of video packet flags (see table below)
+21      4     capture_age_ms  uint32 BE   Host capture age in ms (0 live; >= 0 cached/snapshot)
+25      var   annexb          []byte      Raw H.264 Annex-B NAL unit bytes (00 00 00 01 / 00 00 01)
+```
+
+Bodies shorter than 25 bytes MUST be rejected.
+
+#### Video Flag Bits (`flags`)
+
+| Bit | Value | Constant | Meaning |
+|---|---|---|---|
+| `0` | `0x01` | `FlagVideoConfig` | Packet carries standalone H.264 SPS/PPS Annex-B parameter sets (`pts_us == 0`) |
+| `1` | `0x02` | `FlagVideoKeyFrame` | Packet is an IDR keyframe; host guarantees current-epoch SPS/PPS are prepended in `annexb` |
+| `2` | `0x04` | `FlagVideoSnapshot` | Packet was served as part of a `shot` response |
+| `3..7` | `0xf8` | reserved | Must be `0` when emitted by v1 hosts |
+
+### 4.3 `RecordInput` (`0x03`, `c2h`, JSON)
+
+Sent by callers holding `"interact"` or `"debug"` rights (`"view"` refuses all input with `service_not_allowed`).
+
+Common fields:
+
+| Field | JSON Type | Required | Description |
+|---|---|---|---|
+| `id` | uint64 | yes | Strictly monotonic per-connection event ID (`id > last_accepted_id`, `id >= 1`) |
+| `epoch` | uint32 | yes | Must equal the active geometry `epoch` (`>= 1`), else rejected with `superseded` |
+| `op` | string | yes | One of `"touch"`, `"scroll"`, `"key"`, `"text"`, `"back_or_screen_on"` |
+| `scrcpy_opcode` | uint8 | no | Optional explicit opcode check; validated against allowlist `{0, 1, 2, 3, 4}` |
+| `credit_seq` | uint64 | no | Optional piggybacked cumulative video `seq` credit (zero extra message overhead) |
+
+Operation-specific fields:
+
+- **`op: "touch"`** (maps to `INJECT_TOUCH_EVENT`, opcode `2`):
+  - `action`: `"down"` | `"up"` | `"move"` | `"cancel"` (required)
+  - `pointer_id`: `int64` (default `0`)
+  - `x`, `y`: `int32`, must satisfy `0 <= x <= width` and `0 <= y <= height`
+  - `width`, `height`: `uint16` (defaults to current session `width`/`height` if `0`)
+  - `pressure`: `float32` (defaults to `1.0` for `down`/`move` when `0`; forced to `0` for `up`/`cancel`)
+  - `action_button`, `buttons`: `int32`
+- **`op: "scroll"`** (maps to `INJECT_SCROLL_EVENT`, opcode `3`):
+  - `x`, `y`: `int32` within `[0, width] x [0, height]`
+  - `width`, `height`: `uint16` (defaults to current session dimensions if `0`)
+  - `h_scroll`, `v_scroll`: `float32` in `[-16, 16]`
+  - `buttons`: `int32`
+- **`op: "key"`** (maps to `INJECT_KEYCODE`, opcode `0`):
+  - `action`: `"down"` | `"up"` (required)
+  - `keycode`: `int32` in `[0, 10000]`
+  - `repeat`, `meta_state`: `int32`
+- **`op: "text"`** (maps to `INJECT_TEXT`, opcode `1`):
+  - `text`: non-empty valid UTF-8 string, `1..300` bytes
+- **`op: "back_or_screen_on"`** (maps to `BACK_OR_SCREEN_ON`, opcode `4`):
+  - `action`: `"down"` | `"up"` (required)
+
+Any other `op`, or any `scrcpy_opcode` outside `0..4` (including `RESET_VIDEO` `17`, clipboard `8`/`9`, UHID `12..14`, `START_APP` `16`, display power `10`, rotate `11`, camera `18..20`, resize `21`, scan file `22`), is refused with `service_not_allowed`.
+
+**Ordering, coalescing, and disconnect release:**
+- `down`, `up`, `cancel`, `scroll`, `key`, `text`, and `back_or_screen_on` are strictly ordered and reliable.
+- `touch` `move` events may be coalesced ONLY with a pending queued `move` for the exact same `(client, pointer_id, epoch)` when no reliable touch event intervenes; coalesced events receive `RecordAck{id, ok: true, coalesced: true}`.
+- On client disconnect or orderly session close (while the lease generation is still held), the host automatically emits `cancel` for pressed pointers and `up` for pressed keys.
+
+### 4.4 `RecordAck` (`0x04`, `h2c` & `c2h`, JSON)
+
+```json
+{"id": 1, "ok": true}
+```
+
+| Field | JSON Type | Direction | Description |
+|---|---|---|---|
+| `id` | uint64 | `h2c` | Input event `id` being acknowledged |
+| `seq` | uint64 | `c2h` | Cumulative received video `seq` for standalone flow-control credit |
+| `ok` | bool | both | `true` on success / credit ack; `false` on rejected input or control |
+| `code` | string | `h2c` | Closed `device-slot` error code when `ok == false` |
+| `message` | string | `h2c` | Human-readable error detail when `ok == false` |
+| `coalesced` | bool | `h2c` | `true` if a `touch` `move` was coalesced into a later pending move |
+| `echo_nonce` | uint64 | `h2c` | Echoed nonce replying to `RecordControl{op: "echo", nonce}` |
+
+An input `RecordAck{id, ok: true}` means the host has written the encoded control message to the device's `scrcpy` control socket. It does **not** claim the visual effect has already appeared on screen.
+
+### 4.5 `RecordControl` (`0x05`, `c2h`, JSON)
+
+| `op` | Fields | Behavior |
+|---|---|---|
+| `"stream"` | — | Subscribes connection to live video stream. Replays current contiguous cached GOP immediately if it fits within the credit window; otherwise triggers rate-limited host `RESET_VIDEO` (`<= 1/s`) and delivers from the next keyframe. (`fresh` is accepted on the JSON schema but applies only to `"shot"`.) |
+| `"shot"` | `fresh` (optional bool) | Requests one current-epoch cached GOP (`FlagVideoSnapshot` set on each frame) followed by `RecordEnd{code: "ok"}`. When `fresh: true` or cache is invalid, triggers rate-limited host `RESET_VIDEO` and waits for a fresh-epoch keyframe. |
+| `"credit"` | `seq` (optional uint64), `rtt_ms` (optional uint32) | Advances cumulative video credit (`seq`) and/or updates the subscriber's RTT-sized wire credit window (`rtt_ms`). |
+| `"echo"` | `nonce` (uint64) | Host immediately replies with `RecordAck{ok: true, echo_nonce: nonce}` for authenticated RTT measurement. |
+
+Unknown `op` values return `RecordAck{ok: false, code: "service_not_allowed"}`.
+
+### 4.6 `RecordEnd` (`0x06`, `h2c`, JSON)
+
+```json
+{"code": "ok"}
+```
+
+| Field | JSON Type | Required | Description |
+|---|---|---|---|
+| `code` | string | yes | `"ok"` on normal `shot` completion, or a closed `device-slot` error code on termination |
+| `message` | string | no | Optional terminal reason |
+
+On live streams, any `RecordEnd` indicates the stream has terminated and the server will close the connection.
+
+## 5. Epochs, SPS/PPS Prepend, and WebCodecs Integration
+
+### 5.1 Epoch and Keyframe Rules
+
+1. **Epoch transitions:** A session starts at `epoch = 1`. The host increments `epoch` whenever `scrcpy-server` emits a new session meta packet (orientation change, resize, or `RESET_VIDEO` restart) or when SPS/PPS bytes change after frames were already emitted in the current epoch. On every epoch advance, live subscribers receive an updated `RecordHello` with the new `epoch`, `width`, and `height`, and enter `awaitingKeyframe` state until the new epoch's keyframe arrives.
+2. **SPS/PPS prepend guarantee:** The host caches current-epoch SPS/PPS Annex-B bytes and prepends them to **every** forwarded keyframe (`FlagVideoKeyFrame`) unless already prefixed. Old IDRs are never replayed ahead of mismatched deltas.
+3. **Contiguous GOP cache:** The host caches up to `2 MiB` (`2,097,152` bytes) starting from the current epoch's latest IDR. Overflow or any discontinuity invalidates the cache so late joiners and `shot` callers never receive a gapped GOP.
+
+### 5.2 Feeding `@yume-chan/scrcpy-decoder-webcodecs`
+
+Platform WebUI consumers SHOULD decode `RecordVideo` with `@yume-chan/scrcpy-decoder-webcodecs` (version-independent WebCodecs H.264 decoder; do **not** use `@yume-chan/scrcpy`'s protocol client, whose protocol stops at scrcpy 3.3.3).
+
+`@yume-chan/scrcpy-decoder-webcodecs`'s `H264Decoder` expects a `{ type: "configuration", data: Uint8Array }` packet containing Annex-B SPS/PPS before any `{ type: "data", keyframe: boolean, data: Uint8Array }` packet, and automatically prepends `configuration.data` onto the first keyframe passed to `VideoDecoder`. Because `device-slot-screen/1` late joiners receive a cached `FlagVideoKeyFrame` (with prepended SPS/PPS) without a preceding standalone `FlagVideoConfig` packet, browser consumers MUST:
+
+1. On `FlagVideoConfig` (`flags & 0x01`): feed `{ type: "configuration", data: frame.annexb }` and remember the configured SPS/PPS bytes and `epoch`.
+2. On `FlagVideoKeyFrame` (`flags & 0x02`): split leading Annex-B parameter-set NAL units (`nal_unit_type` `7` = SPS, `8` = PPS) from the remaining slice NAL units (`IDR`, etc.):
+   - If leading SPS/PPS are present and the decoder is unconfigured, `epoch` changed, or the parameter-set bytes differ from the last configuration, feed `{ type: "configuration", data: spsPpsBytes }` first, then feed `{ type: "data", keyframe: true, data: sliceBytes }` (avoiding double-prepending SPS/PPS).
+   - If the decoder is already configured with identical parameter sets for the current `epoch`, feed `{ type: "data", keyframe: true, data: frame.annexb }` (or `sliceBytes`).
+3. On delta frames (`(flags & 0x03) === 0`): drop if the decoder has not yet received a keyframe for the current `epoch`; otherwise feed `{ type: "data", keyframe: false, data: frame.annexb }`.
+
+See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts` for the reference implementation.
+
+## 6. Flow Control & Credit Semantics
+
+- **Separate queues:** The host keeps a shallow per-subscriber producer queue (`4` frames) strictly separate from the RTT-sized wire credit window (`min = 4`, `default = 16`, `max = 120`).
+- **RTT sizing:** After subscribing, a streaming client SHOULD measure RTT with `RecordControl{op: "echo", nonce}` and report it via `RecordControl{op: "credit", rtt_ms}`. The host sizes the window as `clamp(ceil((rtt + 250ms) * targetFPS * 1.5), 4, 120)`.
+- **Cumulative credits:** Video frames are charged to the wire credit window on send. Clients return cumulative `seq` credits via:
+  1. `RecordInput.credit_seq` (piggybacked on input messages; zero extra frames), or
+  2. Standalone `RecordAck{seq, ok: true}` or `RecordControl{op: "credit", seq}`, paced to **at most 4 standalone credit messages per second** (`>= 250 ms` interval) so relay sessions stay well under the bidirectional 200,000-frame channel cap.
+- **Clamping:** Credits above the host's `lastSentSeq` are clamped to `lastSentSeq`; a client cannot pre-credit unsent frames.
+- **Backpressure recovery:** When the wire credit window or producer queue is exceeded, the host drops queued video frames, marks the subscriber `awaitingKeyframe`, sends a rate-limited host `RESET_VIDEO` (`<= 1/s`), and resumes on the next keyframe once credit space opens.
+
+## 7. Error Codes
+
+`RecordAck.code` (when `ok: false`) and `RecordEnd.code` (when not `"ok"`) reuse the closed `device-slot` error code enum (`internal/envelope/envelope.go`):
+
+| Code | Typical Occurrence |
+|---|---|
+| `"ok"` | Normal `RecordEnd` completion of a `shot` request |
+| `"invalid_input"` | Malformed JSON, unknown JSON field, non-monotonic `input.id`, out-of-bounds coordinates, invalid action/keycode, empty or >300 B text |
+| `"service_not_allowed"` | Input on `"view"` rights, disallowed `op` or `scrcpy_opcode`, unknown control op or record type |
+| `"superseded"` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry) |
+| `"preempted"` | Lease revoked or preempted by host owner; zero further host writes occur after barrier |
+| `"lease_expired"` | Lease TTL expired or session closed cleanly |
+| `"slot_offline"` | Device disconnected or `scrcpy-server` video stream ended unexpectedly |
+| `"screen_budget_exhausted"` | Screen channel reached byte or frame budget ceiling; lease stays active |
+| `"cleanup_pending"` | Device-side teardown could not be confirmed; slot parked until reconciled |
+| `"capability_unsupported"` | Protocol version mismatch or invalid rights tier |
+| `"internal"` | Unexpected host or transport error |
+
+## 8. Conformance Vectors
+
+Shared binary conformance vectors live at [`internal/screen/testdata/wire_vectors.json`](../internal/screen/testdata/wire_vectors.json) and are verified byte-for-byte in both languages:
+
+- **Go:** `go test -race -count=1 ./internal/screen/...` (`internal/screen/wire_conformance_test.go`)
+- **TypeScript:** `cd tests/screen-browser && npm run test:conformance` (`tests/screen-browser/test/wire_conformance.test.ts`)
+
+Both suites assert exact byte-level encode/decode round-trips for all 6 record types (including 64-bit `seq`/`pts_us` values above `2^32`) and strict rejection of every malformed framing, size-cap, short-video-body, unknown-JSON-field, and invalid-record negative vector.

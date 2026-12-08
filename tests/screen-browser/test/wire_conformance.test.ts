@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  CreditPacer,
+  FlagVideoConfig,
+  FlagVideoKeyFrame,
+  FlagVideoSnapshot,
+  MAX_CONTROL_RECORD_BODY,
+  MAX_WIRE_RECORD_BYTES,
+  RecordFrameReader,
+  RecordType,
+  VIDEO_HEADER_BYTES,
+  WIRE_PROTOCOL,
+  WireError,
+  decodeRawRecord,
+  decodeRecord,
+  encodeAckRecord,
+  encodeControlRecord,
+  encodeEndRecord,
+  encodeHelloRecord,
+  encodeInputRecord,
+  encodeVideoRecord,
+  splitAnnexBParameterSets,
+  type AckMessage,
+  type ControlMessage,
+  type EndMessage,
+  type HelloMessage,
+  type InputMessage,
+} from "../src/wire.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// dist/test/wire_conformance.test.js -> repo root -> internal/screen/testdata/wire_vectors.json
+const VECTORS_PATH = path.resolve(
+  __dirname,
+  "..",
+  "..",
+  "..",
+  "..",
+  "internal",
+  "screen",
+  "testdata",
+  "wire_vectors.json",
+);
+
+interface ValidVector {
+  name: string;
+  record_type: number;
+  kind: "hello" | "video" | "input" | "ack" | "control" | "end";
+  wire_hex: string;
+  payload?: Record<string, unknown>;
+  video?: {
+    epoch: number;
+    seq: string;
+    pts_us: string;
+    flags: number;
+    capture_age_ms: number;
+    annexb_hex: string;
+  };
+}
+
+interface InvalidVector {
+  name: string;
+  stage: "frame" | "body";
+  kind?: string;
+  wire_hex: string;
+  reason: string;
+}
+
+interface VectorFile {
+  protocol: string;
+  constants: {
+    video_header_bytes: number;
+    max_wire_record_bytes: number;
+    max_control_record_body: number;
+    flags: Record<string, number>;
+    record_types: Record<string, number>;
+  };
+  valid_records: ValidVector[];
+  invalid_records: InvalidVector[];
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  return Uint8Array.from(Buffer.from(hex, "hex"));
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
+}
+
+const vectors = JSON.parse(fs.readFileSync(VECTORS_PATH, "utf8")) as VectorFile;
+
+test("wire constants match shared conformance vector file", () => {
+  assert.equal(vectors.protocol, WIRE_PROTOCOL);
+  assert.equal(vectors.constants.video_header_bytes, VIDEO_HEADER_BYTES);
+  assert.equal(vectors.constants.max_wire_record_bytes, MAX_WIRE_RECORD_BYTES);
+  assert.equal(vectors.constants.max_control_record_body, MAX_CONTROL_RECORD_BODY);
+  assert.equal(vectors.constants.flags.config, FlagVideoConfig);
+  assert.equal(vectors.constants.flags.keyframe, FlagVideoKeyFrame);
+  assert.equal(vectors.constants.flags.snapshot, FlagVideoSnapshot);
+  assert.equal(vectors.constants.record_types.hello, RecordType.Hello);
+  assert.equal(vectors.constants.record_types.video, RecordType.Video);
+  assert.equal(vectors.constants.record_types.input, RecordType.Input);
+  assert.equal(vectors.constants.record_types.ack, RecordType.Ack);
+  assert.equal(vectors.constants.record_types.control, RecordType.Control);
+  assert.equal(vectors.constants.record_types.end, RecordType.End);
+});
+
+test("all valid conformance vectors round-trip byte-for-byte", async (t) => {
+  assert.ok(vectors.valid_records.length > 0);
+  for (const tc of vectors.valid_records) {
+    await t.test(tc.name, () => {
+      const wantWire = hexToBytes(tc.wire_hex);
+      const { record, bytesRead } = decodeRawRecord(wantWire, 0);
+      assert.equal(bytesRead, wantWire.byteLength);
+      assert.equal(record.type, tc.record_type);
+
+      const decoded = decodeRecord(record);
+      assert.equal(decoded.kind, tc.kind);
+
+      let reencoded: Uint8Array;
+      switch (decoded.kind) {
+        case "hello":
+          assert.deepEqual(decoded.value, tc.payload as unknown as HelloMessage);
+          reencoded = encodeHelloRecord(decoded.value);
+          break;
+        case "video":
+          assert.ok(tc.video);
+          assert.equal(decoded.value.epoch, tc.video.epoch);
+          assert.equal(decoded.value.seq, BigInt(tc.video.seq));
+          assert.equal(decoded.value.ptsUs, BigInt(tc.video.pts_us));
+          assert.equal(decoded.value.flags, tc.video.flags);
+          assert.equal(decoded.value.captureAgeMs, tc.video.capture_age_ms);
+          assert.equal(bytesToHex(decoded.value.annexb), tc.video.annexb_hex);
+          reencoded = encodeVideoRecord(decoded.value);
+          break;
+        case "input":
+          assert.deepEqual(decoded.value, tc.payload as unknown as InputMessage);
+          reencoded = encodeInputRecord(decoded.value);
+          break;
+        case "ack":
+          assert.deepEqual(decoded.value, tc.payload as unknown as AckMessage);
+          reencoded = encodeAckRecord(decoded.value);
+          break;
+        case "control":
+          assert.deepEqual(decoded.value, tc.payload as unknown as ControlMessage);
+          reencoded = encodeControlRecord(decoded.value);
+          break;
+        case "end":
+          assert.deepEqual(decoded.value, tc.payload as unknown as EndMessage);
+          reencoded = encodeEndRecord(decoded.value);
+          break;
+      }
+
+      assert.equal(
+        bytesToHex(reencoded),
+        tc.wire_hex,
+        `re-encoded bytes differ for ${tc.name}`,
+      );
+    });
+  }
+});
+
+test("all invalid conformance vectors are strictly rejected", async (t) => {
+  assert.ok(vectors.invalid_records.length > 0);
+  for (const tc of vectors.invalid_records) {
+    await t.test(tc.name, () => {
+      const rawBytes = hexToBytes(tc.wire_hex);
+      if (tc.stage === "frame") {
+        assert.throws(
+          () => decodeRawRecord(rawBytes, 0),
+          WireError,
+          `expected frame rejection (${tc.reason})`,
+        );
+        return;
+      }
+      const { record } = decodeRawRecord(rawBytes, 0);
+      assert.throws(
+        () => decodeRecord(record),
+        WireError,
+        `expected body/type rejection (${tc.reason})`,
+      );
+    });
+  }
+});
+
+test("RecordFrameReader reassembles arbitrarily chunked multi-record streams", () => {
+  const frames = vectors.valid_records.map((v) => hexToBytes(v.wire_hex));
+  const combined = Buffer.concat(frames);
+  const reader = new RecordFrameReader();
+  const got = [];
+
+  // Feed 7 bytes at a time across record boundaries.
+  for (let off = 0; off < combined.byteLength; off += 7) {
+    const slice = combined.subarray(off, Math.min(off + 7, combined.byteLength));
+    got.push(...reader.push(new Uint8Array(slice)));
+  }
+
+  assert.equal(reader.bufferedBytes, 0);
+  assert.equal(got.length, vectors.valid_records.length);
+  for (let i = 0; i < got.length; i++) {
+    assert.equal(got[i]!.type, vectors.valid_records[i]!.record_type);
+  }
+});
+
+test("RecordFrameReader rejects zero-length and oversized headers immediately", () => {
+  assert.throws(() => {
+    new RecordFrameReader().push(new Uint8Array([0, 0, 0, 0]));
+  }, WireError);
+  assert.throws(() => {
+    const oversized = new Uint8Array(5);
+    new DataView(oversized.buffer).setUint32(0, MAX_WIRE_RECORD_BYTES + 1, false);
+    oversized[4] = RecordType.Video;
+    new RecordFrameReader().push(oversized);
+  }, WireError);
+  assert.throws(() => {
+    const oversizedCtrl = new Uint8Array(5);
+    new DataView(oversizedCtrl.buffer).setUint32(0, MAX_CONTROL_RECORD_BODY + 2, false);
+    oversizedCtrl[4] = RecordType.Control;
+    new RecordFrameReader().push(oversizedCtrl);
+  }, WireError);
+});
+
+test("splitAnnexBParameterSets splits SPS+PPS from IDR for both 4-byte and 3-byte start codes", () => {
+  const cfg = "000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20";
+  const idr3 = "0000016588840bf118";
+  const combined = hexToBytes(cfg + idr3);
+  const split = splitAnnexBParameterSets(combined);
+  assert.ok(split.config !== null);
+  assert.equal(bytesToHex(split.config), cfg);
+  assert.equal(bytesToHex(split.slices), idr3);
+
+  const deltaOnly = hexToBytes("00000001419a3815e012d8");
+  const splitDelta = splitAnnexBParameterSets(deltaOnly);
+  assert.equal(splitDelta.config, null);
+  assert.equal(bytesToHex(splitDelta.slices), "00000001419a3815e012d8");
+});
+
+test("CreditPacer caps standalone credits at 4/s and allows immediate piggyback", () => {
+  let now = 1000;
+  const pacer = new CreditPacer(() => now);
+
+  pacer.noteReceived(10n);
+  assert.equal(pacer.takeStandalone(), 10);
+
+  // Within 250 ms cooldown, standalone returns null.
+  pacer.noteReceived(20n);
+  now += 100;
+  assert.equal(pacer.takeStandalone(), null);
+
+  // Piggyback immediately takes cumulative seq 20.
+  assert.equal(pacer.takePiggyback(), 20);
+
+  // After cooldown, no new frames -> still null.
+  now += 250;
+  assert.equal(pacer.takeStandalone(), null);
+
+  // New frame after cooldown -> allowed.
+  pacer.noteReceived(25n);
+  assert.equal(pacer.takeStandalone(), 25);
+});
