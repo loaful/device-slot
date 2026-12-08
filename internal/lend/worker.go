@@ -777,20 +777,6 @@ func serveGrantedHostSession(
 		return WorkerResult{}, err
 	}
 
-	if onBeforeDial != nil {
-		if err := onBeforeDial(); err != nil {
-			*barrierErr = bridge.Revoke(envelope.CodeInternal)
-			closeBarrier()
-			relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
-			_ = ctlSrv.Close()
-			_ = bridge.Close()
-			if relErr != nil {
-				return WorkerResult{}, envelope.New(envelope.As(err).Code, "%s (pool release failed: %v)", envelope.As(err).Message, relErr)
-			}
-			return WorkerResult{}, err
-		}
-	}
-
 	var hs *tunnel.HostSession
 	var chosen termSignal
 	var hasChosen bool
@@ -799,7 +785,7 @@ func serveGrantedHostSession(
 	dialStart := time.Now()
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
-	// Check if deadline already crossed or control stop arrived before dial.
+	// Check if deadline already crossed or control stop arrived before emit/dial.
 	if leaseDL.IsExpired() {
 		chosen = termSignal{cause: CauseExpired, detail: "lease expired before data channel connected", code: envelope.CodeLeaseExpired}
 		hasChosen = true
@@ -807,6 +793,9 @@ func serveGrantedHostSession(
 		select {
 		case sig := <-termCh:
 			chosen = sig
+			hasChosen = true
+		case <-ctx.Done():
+			chosen = termSignal{cause: CauseInterrupted, detail: "interrupted", code: envelope.CodePreempted}
 			hasChosen = true
 		default:
 		}
@@ -846,6 +835,25 @@ func serveGrantedHostSession(
 			}
 		}()
 
+		var (
+			negRes  HostNegotiateResult
+			dialErr error
+		)
+		if onBeforeDial != nil {
+			emitErrCh := make(chan error, 1)
+			go func() { emitErrCh <- onBeforeDial() }()
+			select {
+			case emitErr := <-emitErrCh:
+				if emitErr != nil {
+					dialErr = emitErr
+					negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
+				}
+			case <-negCtx.Done():
+				dialErr = negCtx.Err()
+				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
+			}
+		}
+
 		ctlGenCheck := func(leaseID string, fence uint64) error {
 			if leaseID != tk.LeaseID || fence != tk.Fence {
 				return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
@@ -858,11 +866,7 @@ func serveGrantedHostSession(
 		}
 
 		bootRes := bootResIn
-		var (
-			negRes  HostNegotiateResult
-			dialErr error
-		)
-		if bootRes == nil && dialBoot != nil {
+		if dialErr == nil && bootRes == nil && dialBoot != nil {
 			bootRes, dialErr = dialBoot(negCtx, dataDialer)
 			if dialErr != nil {
 				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CausePathNegotiationLost}
@@ -938,6 +942,9 @@ func serveGrantedHostSession(
 					}
 					return bridge.CheckActive()
 				},
+			}
+			if tk.Executor == "share" {
+				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
 			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
 				RequireCommit:        true,

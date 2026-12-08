@@ -325,58 +325,83 @@ type GrantDigestParams struct {
 	EffectiveSTUN      bool
 }
 
+//go:noinline
+func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
+	if !v2RIDRe.MatchString(p.RID) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid rid")
+	}
+	if canon, err := NormalizeBrokerURL(p.BrokerID); err != nil || canon != p.BrokerID {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires canonical broker_id")
+	}
+	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize || (!share && len(p.RecipientPub) != ed25519.PublicKeySize) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte ed25519 keys")
+	}
+	if err := validateUsableX25519PubKey(p.CallerDataPub, "caller data"); err != nil {
+		return err
+	}
+	if err := validateUsableX25519PubKey(p.HostDataPub, "host data"); err != nil {
+		return err
+	}
+	if sanitize.Check(sanitize.ID, p.Serial) != "" || sanitize.Check(sanitize.ID, p.LeaseID) != "" {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid serial and lease_id")
+	}
+	if p.RightsVersion != RightsVersion || (!share && !p.Rights.Valid()) || (share && !p.Rights.ValidForShare()) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid versioned rights")
+	}
+	if p.Fence == 0 || p.ExpiresAtUnix <= 0 || (share && (p.TransportID == 0 || p.IssuedAtUnix <= 0 || p.ExpiresAtUnix <= p.IssuedAtUnix)) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires positive fence and deadline")
+	}
+	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires fresh opaque data_route_id")
+	}
+	if !p.EffectiveTransport.Valid() {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid effective_transport")
+	}
+	return nil
+}
+
 // ComputeGrantDigest computes the deterministic SHA-256 commitment carried in
 // Grant.Ticket.GrantDigest and echoed in Caller's Accept(grant_digest).
 func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
-	if len(p.RequestHash) != sha256.Size {
+	return computeGrantDigest(p, false)
+}
+
+//go:noinline
+func computeGrantDigest(p GrantDigestParams, share bool) ([]byte, error) {
+	if !share && len(p.RequestHash) != sha256.Size {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte request hash")
 	}
-	if !v2RIDRe.MatchString(p.RID) {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid rid")
-	}
-	if canon, err := NormalizeBrokerURL(p.BrokerID); err != nil || canon != p.BrokerID {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires canonical broker_id")
-	}
-	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.RecipientPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte ed25519 keys")
-	}
-	if err := validateUsableX25519PubKey(p.CallerDataPub, "caller data"); err != nil {
+	if err := validateGrantDigestCommon(p, share); err != nil {
 		return nil, err
-	}
-	if err := validateUsableX25519PubKey(p.HostDataPub, "host data"); err != nil {
-		return nil, err
-	}
-	if sanitize.Check(sanitize.ID, p.Serial) != "" || sanitize.Check(sanitize.ID, p.LeaseID) != "" {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid serial and lease_id")
-	}
-	if p.RightsVersion != RightsVersion || !p.Rights.Valid() {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid versioned rights")
-	}
-	if p.Fence == 0 || p.ExpiresAtUnix <= 0 {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires positive fence and deadline")
-	}
-	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires fresh opaque data_route_id")
-	}
-	if !p.EffectiveTransport.Valid() {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid effective_transport")
 	}
 
 	var b []byte
-	b = append(b, "device-slot-lend-grant-v4\x00"...)
-	b = appendLenBytes(b, p.RequestHash)
+	if share {
+		b = append(b, "device-slot-share-grant-v1\x00"...)
+	} else {
+		b = append(b, "device-slot-lend-grant-v4\x00"...)
+		b = appendLenBytes(b, p.RequestHash)
+	}
 	b = appendLenStr(b, p.RID)
 	b = appendLenStr(b, p.BrokerID)
 	b = appendLenBytes(b, p.CallerPub)
-	b = appendLenBytes(b, p.RecipientPub)
+	if !share {
+		b = appendLenBytes(b, p.RecipientPub)
+	}
 	b = appendLenBytes(b, p.CallerDataPub)
 	b = appendLenBytes(b, p.HostDataPub)
 	b = appendLenBytes(b, p.HostPubKey)
 	b = appendLenStr(b, p.Serial)
+	if share {
+		b = appendU64(b, p.TransportID)
+	}
 	b = appendU32(b, p.RightsVersion)
 	b = appendLenStr(b, string(p.Rights))
 	b = appendLenStr(b, p.LeaseID)
 	b = appendU64(b, p.Fence)
+	if share {
+		b = appendU64(b, uint64(p.IssuedAtUnix))
+	}
 	b = appendU64(b, uint64(p.ExpiresAtUnix))
 	b = appendLenStr(b, p.DataRouteID)
 	b = appendLenStr(b, string(p.EffectiveTransport))
@@ -473,21 +498,9 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "grant deadline must be after issued_at")
 	}
 
-	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
+	hostPub, hostPriv, hostEphPriv, dataRouteID, err := mintHostGrantKeys(spec.DataRouteID)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	hostEphPriv, err := tunnel.GenerateX25519Keypair()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	dataRouteID := spec.DataRouteID
-	if dataRouteID == "" {
-		var buf [16]byte
-		if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
-			return nil, nil, nil, envelope.New(envelope.CodeInternal, "generate data route id: %v", err)
-		}
-		dataRouteID = "dr-" + hex.EncodeToString(buf[:])
 	}
 
 	hostID := spec.HostID
@@ -529,6 +542,7 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
 }
 
+//go:noinline
 func signTicketGrant(
 	msgType, rid, brokerID, hostID, slot, serial, executor, leaseID string,
 	fence uint64, rights Rights, caps tunnel.Capabilities,
@@ -574,48 +588,81 @@ func signTicketGrant(
 	}, hostPriv, hostEphPriv, nil
 }
 
+//go:noinline
+func mintHostGrantKeys(explicitRouteID string) (ed25519.PublicKey, ed25519.PrivateKey, *ecdh.PrivateKey, string, error) {
+	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	hostEphPriv, err := tunnel.GenerateX25519Keypair()
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	dataRouteID := explicitRouteID
+	if dataRouteID == "" {
+		var buf [16]byte
+		if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
+			return nil, nil, nil, "", envelope.New(envelope.CodeInternal, "generate data route id: %v", err)
+		}
+		dataRouteID = "dr-" + hex.EncodeToString(buf[:])
+	}
+	return hostPub, hostPriv, hostEphPriv, dataRouteID, nil
+}
+
+//go:noinline
+func verifyGrantTicketCommon(grant *Grant, wantType string, callerDataPub []byte, reqTransport TransportMode, now time.Time) (*tunnel.Ticket, error) {
+	if grant == nil || grant.Type != wantType || grant.Version != ProtocolVersion {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid grant envelope")
+	}
+	if len(grant.HostPubKey) != ed25519.PublicKeySize {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid host public key H in grant")
+	}
+	if sanitize.Check(sanitize.ID, grant.DataRouteID) != "" || grant.DataRouteID == grant.RID {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid or non-fresh data_route_id in grant")
+	}
+	if !grant.EffectiveTransport.Valid() {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport %q in grant", grant.EffectiveTransport)
+	}
+	if reqTransport != "" && reqTransport != TransportAuto && grant.EffectiveTransport != reqTransport {
+		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "grant effective_transport %q conflicts with requested %q", grant.EffectiveTransport, reqTransport)
+	}
+	if grant.Ticket == nil {
+		return nil, envelope.New(envelope.CodeTicketInvalid, "grant missing ticket")
+	}
+	if err := tunnel.VerifyTicket(grant.Ticket, ed25519.PublicKey(grant.HostPubKey), now); err != nil {
+		return nil, err
+	}
+	tk := grant.Ticket
+	if !tk.Diskless || tk.CallerLabel != tunnel.UnverifiedRemoteCallerLabel {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "ticket is not bound as an unverified remote grant")
+	}
+	if subtle.ConstantTimeCompare(tk.CallerPubKey, callerDataPub) != 1 {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "ticket caller data key Xc mismatch")
+	}
+	if err := validateUsableX25519PubKey(tk.HostEphPubKey, "host data"); err != nil {
+		return nil, err
+	}
+	if tk.IssuedAtUnix <= 0 || tk.ExpiresAtUnix <= tk.IssuedAtUnix {
+		return nil, envelope.New(envelope.CodeTicketInvalid, "invalid ticket lifetime")
+	}
+	if !now.IsZero() && tk.IssuedAtUnix > now.Unix()+int64(ProviderClockSkew/time.Second) {
+		return nil, envelope.New(envelope.CodeTicketInvalid, "ticket issued_at is too far in the future")
+	}
+	return tk, nil
+}
+
 // VerifyGrant validates every cryptographic and policy binding of Grant against
 // the Caller's original Request before sending Accept (Goal 01 BOUNDARIES, spec §3).
 func VerifyGrant(grant *Grant, req Request, now time.Time) error {
-	if grant == nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "nil lend grant")
-	}
-	if grant.Type != msgTypeGrant || grant.Version != ProtocolVersion {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid lend grant envelope")
+	tk, err := verifyGrantTicketCommon(grant, msgTypeGrant, req.CallerDataPub, req.Transport, now)
+	if err != nil {
+		return err
 	}
 	if grant.RID != req.RID || grant.BrokerID != req.BrokerID {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant rid or broker_id mismatch")
 	}
-	if len(grant.HostPubKey) != ed25519.PublicKeySize {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid host public key H in lend grant")
-	}
-	if sanitize.Check(sanitize.ID, grant.DataRouteID) != "" || grant.DataRouteID == req.RID {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid or non-fresh data_route_id in lend grant")
-	}
-	if !grant.EffectiveTransport.Valid() {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport %q in lend grant", grant.EffectiveTransport)
-	}
-	if req.Transport != TransportAuto && grant.EffectiveTransport != req.Transport {
-		return envelope.New(envelope.CodeCapabilityUnsupported, "lend grant effective_transport %q conflicts with requested %q", grant.EffectiveTransport, req.Transport)
-	}
 	if !req.STUN && grant.EffectiveSTUN {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant enabled effective_stun despite caller disabling stun")
-	}
-	if grant.Ticket == nil {
-		return envelope.New(envelope.CodeTicketInvalid, "lend grant missing ticket")
-	}
-	if err := tunnel.VerifyTicket(grant.Ticket, ed25519.PublicKey(grant.HostPubKey), now); err != nil {
-		return err
-	}
-	tk := grant.Ticket
-	if !tk.Diskless || tk.CallerLabel != tunnel.UnverifiedRemoteCallerLabel {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket is not bound as an unverified remote lend")
-	}
-	if subtle.ConstantTimeCompare(tk.CallerPubKey, req.CallerDataPub) != 1 {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket caller data key Xc mismatch")
-	}
-	if err := validateUsableX25519PubKey(tk.HostEphPubKey, "host data"); err != nil {
-		return err
 	}
 	if tk.RightsVersion != req.RightsVersion {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket rights version %d does not match request %d", tk.RightsVersion, req.RightsVersion)
@@ -624,19 +671,11 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 	if !grantedRights.IsSubsetOf(req.Rights) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket rights %q are not a subset of requested %q", grantedRights, req.Rights)
 	}
-	// Verify granted TTL and effective remaining deadline stay within requested TTL.
-	if tk.IssuedAtUnix <= 0 || tk.ExpiresAtUnix <= tk.IssuedAtUnix {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid lend ticket lifetime")
-	}
 	if tk.ExpiresAtUnix-tk.IssuedAtUnix > int64(req.TTLSec) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket TTL exceeds requested TTL")
 	}
 	if !now.IsZero() {
-		skewSec := int64(ProviderClockSkew / time.Second)
-		if tk.IssuedAtUnix > now.Unix()+skewSec {
-			return envelope.New(envelope.CodeTicketInvalid, "lend ticket issued_at is too far in the future")
-		}
-		maxAbsExp := now.Unix() + int64(req.TTLSec) + skewSec
+		maxAbsExp := now.Unix() + int64(req.TTLSec) + int64(ProviderClockSkew/time.Second)
 		if tk.ExpiresAtUnix > maxAbsExp {
 			return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket absolute deadline exceeds requested TTL bound")
 		}

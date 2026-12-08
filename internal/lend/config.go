@@ -63,12 +63,14 @@ type Config struct {
 	STUN         *bool         `json:"stun,omitempty"`
 	ShareEnabled bool          `json:"share_enabled,omitempty"`
 	ShareBrokers []string      `json:"share_brokers,omitempty"`
+	LendSetup    bool          `json:"lend_setup,omitempty"`
 }
 
-// HasLendSetupConfig reports whether interactive click-to-lend settings
-// (trusted lend brokers or macOS keep-awake preference) are persisted.
+// HasLendSetupConfig reports whether interactive click-to-lend setup state
+// (explicit lend_setup marker, trusted lend brokers, or macOS keep-awake
+// preference) is persisted.
 func (c Config) HasLendSetupConfig() bool {
-	return len(c.Brokers) > 0 || c.KeepAwake != nil
+	return c.LendSetup || len(c.Brokers) > 0 || c.KeepAwake != nil
 }
 
 // EffectiveTransport returns the configured owner transport policy (default auto).

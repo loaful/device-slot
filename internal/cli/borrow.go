@@ -480,43 +480,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	svc := servicesOf(env)
 
 	if in.Bool("dry-run") {
-		if grantStdin {
-			m := map[string]any{
-				"broker":             canonBroker,
-				"transport":          transportMode,
-				"direct_timeout_sec": int(directTimeout / time.Second),
-				"stun":               !noSTUN,
-				"hold":               hold,
-				"dry_run":            true,
-			}
-			if len(tail) > 0 {
-				m["command"] = tail
-			}
-			return ok(m)
-		}
-		// Validate invitation URL bounds AND full CallerOffer contract on dry-run
-		// so dry-run and live runs always agree (S3-2).
-		secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
-		if serr != nil {
-			return registry.Result{}, serr
-		}
-		if _, werr := secDry.WebURL(rawOpenOrigin); werr != nil {
-			return registry.Result{}, werr
-		}
-		if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-			Now:          env.Now,
-			NowMono:      svc.nowMono,
-			Transport:    transportMode,
-			STUNDisabled: noSTUN,
-		}); oerr != nil {
-			return registry.Result{}, oerr
-		}
 		m := map[string]any{
 			"broker":             canonBroker,
-			"open_origin":        effectiveOpenOrigin,
-			"rights":             rights,
-			"ttl_sec":            int(ttl / time.Second),
-			"offer_ttl_sec":      int(offerTTL / time.Second),
 			"transport":          transportMode,
 			"direct_timeout_sec": int(directTimeout / time.Second),
 			"stun":               !noSTUN,
@@ -525,6 +490,29 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 		if len(tail) > 0 {
 			m["command"] = tail
+		}
+		if !grantStdin {
+			// Validate invitation URL bounds AND full CallerOffer contract on dry-run
+			// so dry-run and live runs always agree (S3-2).
+			secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
+			if serr != nil {
+				return registry.Result{}, serr
+			}
+			if _, werr := secDry.WebURL(rawOpenOrigin); werr != nil {
+				return registry.Result{}, werr
+			}
+			if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
+				Now:          env.Now,
+				NowMono:      svc.nowMono,
+				Transport:    transportMode,
+				STUNDisabled: noSTUN,
+			}); oerr != nil {
+				return registry.Result{}, oerr
+			}
+			m["open_origin"] = effectiveOpenOrigin
+			m["rights"] = rights
+			m["ttl_sec"] = int(ttl / time.Second)
+			m["offer_ttl_sec"] = int(offerTTL / time.Second)
 		}
 		return ok(m)
 	}
@@ -568,7 +556,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		)
 		readDone := make(chan struct{})
 		go func() {
-			rawGrant, _, _, readErr = readBoundedJSONLine(env.Streams.In)
+			var br *bufio.Reader
+			rawGrant, br, _, readErr = readBoundedJSONLine(env.Streams.In)
+			if readErr == nil && br != nil && br.Buffered() > 0 {
+				if peeked, _ := br.Peek(br.Buffered()); len(strings.TrimSpace(string(peeked))) > 0 {
+					readErr = envelope.New(envelope.CodeInvalidInput, "trailing data after share grant JSON on stdin")
+				}
+			}
 			close(readDone)
 		}()
 		select {
@@ -715,6 +709,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		DisklessX25519Priv: sec.CallerDataPriv,
 		CheckDeadline:      leaseDL.Check,
 		CtlCheckDeadline:   ctlDL.Check,
+	}
+	if tk.Executor == "share" {
+		callerAuth.Ed25519Priv = sec.CallerPriv
 	}
 	remoteSess := tunnel.NewRemoteSessionWithOptions(tk, callerTr, tunnel.RemoteSessionOptions{
 		CallerAuth:      callerAuth,

@@ -479,6 +479,9 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		mutated = true
 	}
 
+	if mutated {
+		next.LendSetup = true
+	}
 	norm, err := next.Normalize()
 	if err != nil {
 		return registry.Result{}, err

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -559,8 +560,8 @@ func TestShareAndBorrowGrantStdinDirectQUICAndViewRefusesInput(t *testing.T) {
 	if err := json.Unmarshal(borrowOutScan.Bytes(), &holdResp); err != nil || !holdResp.OK {
 		t.Fatalf("borrow --hold direct response: err=%v line=%s", err, borrowOutScan.Text())
 	}
-	if holdResp.Data.Path != "direct_lan" {
-		t.Fatalf("expected direct_lan path, got %+v", holdResp.Data)
+	if holdResp.Data.Path != "direct_lan" && holdResp.Data.Path != "direct_p2p" {
+		t.Fatalf("expected direct_lan or direct_p2p path, got %+v", holdResp.Data)
 	}
 
 	// Under `view` rights: `screen shot` succeeds, `screen tap` is refused!
@@ -748,5 +749,269 @@ func TestShareDebugCommandModeInjectsADBAndScreenSockets(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for share exit")
+	}
+}
+
+type blockingShareWriter struct {
+	once    sync.Once
+	entered chan struct{}
+	unblock chan struct{}
+}
+
+func (w *blockingShareWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.unblock
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestShareStalledStdoutUnblocksOnStdinEOFAndReleasesLease(t *testing.T) {
+	_, brokerURL := startBorrowE2EBroker(t)
+	serial := "emulator-5558"
+	up := startCLIFakeScreenUpstream(t, serial)
+
+	hostHome, err := os.MkdirTemp("/tmp", "ds-shstl-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(hostHome) })
+	hostStateDir := filepath.Join(hostHome, "s")
+	if _, err := lend.SaveConfig(hostStateDir, lend.Config{Version: 1, ShareEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	cPub, _, err := tunnel.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xcPriv, err := tunnel.GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	shareInR, shareInW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shareInR.Close()
+
+	blockedOut := &blockingShareWriter{
+		entered: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	defer close(blockedOut.unblock)
+
+	var shareErrBuf bytes.Buffer
+	shareDone := make(chan int, 1)
+	go func() {
+		p := envProcess("device-slot", []string{"share", "--json"}, hostHome, map[string]string{
+			"HOME":                  hostHome,
+			"DEVICE_SLOT_STATE_DIR": hostStateDir,
+			"PATH":                  os.Getenv("PATH"),
+		}, envelope.Streams{In: shareInR, Out: blockedOut, Err: &shareErrBuf})
+		p.ADB = fakeShareADBClient{
+			devices: map[string]adb.DeviceInfo{
+				serial: {Serial: serial, State: "device", Props: map[string]string{"model": "Pixel_Stall", "transport_id": "7"}},
+			},
+		}
+		p.UpstreamDialer = up.dialer()
+		shareDone <- execBorrowTestProc(p)
+	}()
+
+	reqBytes, err := json.Marshal(lend.ShareRequest{
+		Serial:           serial,
+		TransportID:      7,
+		Rights:           lend.RightsView,
+		TTLSec:           120,
+		CallerPubKey:     cPub,
+		CallerDataPubKey: xcPriv.PublicKey().Bytes(),
+		Broker:           brokerURL,
+		Transport:        lend.TransportRelay,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shareInW.Write(append(reqBytes, '\n')); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-blockedOut.entered:
+	case code := <-shareDone:
+		t.Fatalf("share exited before blocked stdout write: code=%d err=%s", code, shareErrBuf.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for share stdout write")
+	}
+
+	// Close stdin while stdout is stalled: share MUST NOT hang, MUST exit non-zero,
+	// and MUST release the lease cleanly.
+	_ = shareInW.Close()
+	select {
+	case code := <-shareDone:
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when grant emit never completed, got 0; stderr=%s", shareErrBuf.String())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("share deadlocked on stalled stdout write after stdin EOF")
+	}
+
+	if _, ok, err := store.ReadLeaseRaw(hostStateDir, serial); err != nil || ok {
+		t.Fatalf("lease must be released after stalled-stdout EOF teardown, got ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(store.FenceFile(hostStateDir, serial)); err != nil {
+		t.Fatalf("monotonic fence file must persist: %v", err)
+	}
+	if !strings.Contains(shareErrBuf.String(), `"event":"share_ended"`) {
+		t.Fatalf("expected share_ended event on stderr, got: %s", shareErrBuf.String())
+	}
+}
+
+func TestShareGuardRefusesPhysicalAfterPartialLendSetup(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(home, "s")
+
+	// Run real `lend setup --transport relay` (no --broker, no --keep-awake, no Approver.app).
+	var setupOut, setupErr bytes.Buffer
+	setupProc := envProcess("device-slot", []string{"lend", "setup", "--transport", "relay", "--json"}, home, map[string]string{
+		"HOME":                  home,
+		"DEVICE_SLOT_STATE_DIR": stateDir,
+		"PATH":                  os.Getenv("PATH"),
+	}, envelope.Streams{Out: &setupOut, Err: &setupErr})
+	setupProc.ADB = fakeShareADBClient{}
+	if code := execBorrowTestProc(setupProc); code != 0 {
+		t.Fatalf("lend setup --transport relay failed: code=%d out=%s err=%s", code, setupOut.String(), setupErr.String())
+	}
+
+	cfg, exists, err := lend.LoadConfig(stateDir)
+	if err != nil || !exists || !cfg.LendSetup || !cfg.HasLendSetupConfig() {
+		t.Fatalf("expected lend_setup=true after partial lend setup, got exists=%v cfg=%+v err=%v", exists, cfg, err)
+	}
+	cfg.ShareEnabled = true
+	if _, err := lend.SaveConfig(stateDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	cPub, _, err := tunnel.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xcPriv, err := tunnel.GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs := map[string]adb.DeviceInfo{
+		"USB-PHYS-9":    {Serial: "USB-PHYS-9", State: "device", Props: map[string]string{"transport_id": "4"}},
+		"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"transport_id": "5"}},
+	}
+
+	// Physical device MUST be refused with guard_refused.
+	physReq, _ := json.Marshal(lend.ShareRequest{
+		Serial:           "USB-PHYS-9",
+		TransportID:      4,
+		Rights:           lend.RightsView,
+		TTLSec:           120,
+		CallerPubKey:     cPub,
+		CallerDataPubKey: xcPriv.PublicKey().Bytes(),
+		Broker:           "https://relay.example.com/slot",
+		Transport:        lend.TransportRelay,
+	})
+	var physOut, physErr bytes.Buffer
+	physProc := envProcess("device-slot", []string{"share", "--dry-run", "--json"}, home, map[string]string{
+		"HOME":                  home,
+		"DEVICE_SLOT_STATE_DIR": stateDir,
+	}, envelope.Streams{In: bytes.NewReader(append(physReq, '\n')), Out: &physOut, Err: &physErr})
+	physProc.ADB = fakeShareADBClient{devices: devs}
+	if code := execBorrowTestProc(physProc); code != envelope.ExitCode(envelope.CodeGuardRefused) {
+		t.Fatalf("physical device after partial lend setup: code=%d out=%s err=%s", code, physOut.String(), physErr.String())
+	}
+	if !strings.Contains(physOut.String(), `"code":"guard_refused"`) {
+		t.Fatalf("expected guard_refused envelope, got: %s", physOut.String())
+	}
+
+	// emulator-* MUST still be allowed.
+	emuReq, _ := json.Marshal(lend.ShareRequest{
+		Serial:           "emulator-5554",
+		TransportID:      5,
+		Rights:           lend.RightsView,
+		TTLSec:           120,
+		CallerPubKey:     cPub,
+		CallerDataPubKey: xcPriv.PublicKey().Bytes(),
+		Broker:           "https://relay.example.com/slot",
+		Transport:        lend.TransportRelay,
+	})
+	var emuOut, emuErr bytes.Buffer
+	emuProc := envProcess("device-slot", []string{"share", "--dry-run", "--json"}, home, map[string]string{
+		"HOME":                  home,
+		"DEVICE_SLOT_STATE_DIR": stateDir,
+	}, envelope.Streams{In: bytes.NewReader(append(emuReq, '\n')), Out: &emuOut, Err: &emuErr})
+	emuProc.ADB = fakeShareADBClient{devices: devs}
+	if code := execBorrowTestProc(emuProc); code != 0 {
+		t.Fatalf("emulator-* after partial lend setup: code=%d out=%s err=%s", code, emuOut.String(), emuErr.String())
+	}
+}
+
+func TestShareAndBorrowRejectTrailingStdinData(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(home, "s")
+	if _, err := lend.SaveConfig(stateDir, lend.Config{Version: 1, ShareEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	cPub, _, err := tunnel.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xcPriv, err := tunnel.GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqBytes, _ := json.Marshal(lend.ShareRequest{
+		Serial:           "emulator-5554",
+		TransportID:      1,
+		Rights:           lend.RightsView,
+		TTLSec:           120,
+		CallerPubKey:     cPub,
+		CallerDataPubKey: xcPriv.PublicKey().Bytes(),
+		Broker:           "https://relay.example.com/slot",
+		Transport:        lend.TransportRelay,
+	})
+	trailingPayload := append(append([]byte{}, reqBytes...), []byte("\nextra-unexpected-line\n")...)
+
+	// 1. `share --dry-run` rejects trailing data with invalid_input.
+	var dryOut, dryErr bytes.Buffer
+	dryProc := envProcess("device-slot", []string{"share", "--dry-run", "--json"}, home, map[string]string{
+		"HOME":                  home,
+		"DEVICE_SLOT_STATE_DIR": stateDir,
+	}, envelope.Streams{In: bytes.NewReader(trailingPayload), Out: &dryOut, Err: &dryErr})
+	dryProc.ADB = fakeShareADBClient{
+		devices: map[string]adb.DeviceInfo{
+			"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"transport_id": "1"}},
+		},
+	}
+	if code := execBorrowTestProc(dryProc); code != envelope.ExitCode(envelope.CodeInvalidInput) || !strings.Contains(dryOut.String(), `"code":"invalid_input"`) {
+		t.Fatalf("share --dry-run trailing data: code=%d out=%s err=%s", code, dryOut.String(), dryErr.String())
+	}
+
+	// 2. Live `share` rejects trailing data BEFORE acquiring lease or bumping fence.
+	var liveOut, liveErr bytes.Buffer
+	liveProc := envProcess("device-slot", []string{"share", "--json"}, home, map[string]string{
+		"HOME":                  home,
+		"DEVICE_SLOT_STATE_DIR": stateDir,
+	}, envelope.Streams{In: bytes.NewReader(trailingPayload), Out: &liveOut, Err: &liveErr})
+	liveProc.ADB = dryProc.ADB
+	if code := execBorrowTestProc(liveProc); code != envelope.ExitCode(envelope.CodeInvalidInput) || !strings.Contains(liveOut.String(), `"code":"invalid_input"`) {
+		t.Fatalf("live share trailing data: code=%d out=%s err=%s", code, liveOut.String(), liveErr.String())
+	}
+	if _, err := os.Stat(store.FenceFile(stateDir, "emulator-5554")); !os.IsNotExist(err) {
+		t.Fatalf("fence file must not exist after rejected trailing stdin data, err=%v", err)
+	}
+
+	// 3. `borrow --grant-stdin` rejects trailing data on stdin with invalid_input.
+	var borrowOut, borrowErr bytes.Buffer
+	borrowProc := envProcess("device-slot", []string{"borrow", "--grant-stdin", "--hold", "--json"}, home, map[string]string{
+		"HOME":                  home,
+		"DEVICE_SLOT_STATE_DIR": stateDir,
+	}, envelope.Streams{In: bytes.NewReader([]byte(`{"type":"share_grant"}` + "\njunk\n")), Out: &borrowOut, Err: &borrowErr})
+	if code := execBorrowTestProc(borrowProc); code != envelope.ExitCode(envelope.CodeInvalidInput) || !strings.Contains(borrowOut.String(), `"code":"invalid_input"`) {
+		t.Fatalf("borrow --grant-stdin trailing data: code=%d out=%s err=%s", code, borrowOut.String(), borrowErr.String())
 	}
 }

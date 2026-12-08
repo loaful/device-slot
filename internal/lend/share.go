@@ -6,12 +6,10 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -68,17 +66,9 @@ func ParseShareRequest(raw []byte) (ShareRequest, error) {
 	if len(trimmed) == 0 || len(trimmed) > MaxMessageBytes {
 		return ShareRequest{}, envelope.New(envelope.CodeInvalidInput, "share grant stdin JSON is empty or exceeds %d bytes", MaxMessageBytes)
 	}
-	if err := checkNoDuplicateJSONKeys(trimmed); err != nil {
-		return ShareRequest{}, envelope.New(envelope.CodeInvalidInput, "invalid share grant JSON: %s", envelope.As(err).Message)
-	}
 	var req ShareRequest
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return ShareRequest{}, envelope.New(envelope.CodeInvalidInput, "parse share grant JSON: %v", err)
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return ShareRequest{}, envelope.New(envelope.CodeInvalidInput, "trailing data in share grant JSON")
+	if err := decodeStrictJSON(trimmed, &req); err != nil {
+		return ShareRequest{}, envelope.New(envelope.CodeInvalidInput, "invalid share grant JSON: %s", envelope.As(err).Message)
 	}
 	return req.Normalize()
 }
@@ -129,58 +119,7 @@ func (r ShareRequest) Normalize() (ShareRequest, error) {
 // ComputeShareGrantDigest computes the domain-separated SHA-256 commitment for
 // a `device-slot share` ticket.
 func ComputeShareGrantDigest(p GrantDigestParams) ([]byte, error) {
-	if !v2RIDRe.MatchString(p.RID) {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires valid rid")
-	}
-	if canon, err := NormalizeBrokerURL(p.BrokerID); err != nil || canon != p.BrokerID {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires canonical broker_id")
-	}
-	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires 32-byte ed25519 keys")
-	}
-	if err := validateUsableX25519PubKey(p.CallerDataPub, "caller data"); err != nil {
-		return nil, err
-	}
-	if err := validateUsableX25519PubKey(p.HostDataPub, "host data"); err != nil {
-		return nil, err
-	}
-	if sanitize.Check(sanitize.ID, p.Serial) != "" || sanitize.Check(sanitize.ID, p.LeaseID) != "" {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires valid serial and lease_id")
-	}
-	if p.TransportID == 0 || p.Fence == 0 || p.IssuedAtUnix <= 0 || p.ExpiresAtUnix <= p.IssuedAtUnix {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires positive transport_id, fence, and lifetime")
-	}
-	if p.RightsVersion != RightsVersion || !p.Rights.ValidForShare() {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires valid share rights")
-	}
-	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires fresh opaque data_route_id")
-	}
-	if !p.EffectiveTransport.Valid() {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "share grant digest requires valid effective_transport")
-	}
-
-	var b []byte
-	b = append(b, "device-slot-share-grant-v1\x00"...)
-	b = appendLenStr(b, p.RID)
-	b = appendLenStr(b, p.BrokerID)
-	b = appendLenBytes(b, p.CallerPub)
-	b = appendLenBytes(b, p.CallerDataPub)
-	b = appendLenBytes(b, p.HostDataPub)
-	b = appendLenBytes(b, p.HostPubKey)
-	b = appendLenStr(b, p.Serial)
-	b = appendU64(b, p.TransportID)
-	b = appendU32(b, p.RightsVersion)
-	b = appendLenStr(b, string(p.Rights))
-	b = appendLenStr(b, p.LeaseID)
-	b = appendU64(b, p.Fence)
-	b = appendU64(b, uint64(p.IssuedAtUnix))
-	b = appendU64(b, uint64(p.ExpiresAtUnix))
-	b = appendLenStr(b, p.DataRouteID)
-	b = appendLenStr(b, string(p.EffectiveTransport))
-	b = appendBool(b, p.EffectiveSTUN)
-	sum := sha256.Sum256(b)
-	return sum[:], nil
+	return computeGrantDigest(p, true)
 }
 
 // BuildSignedShareGrant mints fresh per-share host keys (Hsk, Xh), computes
@@ -220,26 +159,15 @@ func BuildSignedShareGrant(req ShareRequest, spec GrantSpec, transportID uint64)
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "share deadline must be after issued_at")
 	}
 
-	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
+	hostPub, hostPriv, hostEphPriv, dataRouteID, err := mintHostGrantKeys(spec.DataRouteID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	hostEphPriv, err := tunnel.GenerateX25519Keypair()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	var ridBuf, drBuf [16]byte
+	var ridBuf [16]byte
 	if _, err := io.ReadFull(rand.Reader, ridBuf[:]); err != nil {
 		return nil, nil, nil, envelope.New(envelope.CodeInternal, "generate share rid: %v", err)
 	}
 	rid := hex.EncodeToString(ridBuf[:])
-	dataRouteID := spec.DataRouteID
-	if dataRouteID == "" {
-		if _, err := io.ReadFull(rand.Reader, drBuf[:]); err != nil {
-			return nil, nil, nil, envelope.New(envelope.CodeInternal, "generate share data route id: %v", err)
-		}
-		dataRouteID = "dr-" + hex.EncodeToString(drBuf[:])
-	}
 	hostID := "share-" + tunnel.KeyFingerprint(hostPub)
 
 	digest, err := ComputeShareGrantDigest(GrantDigestParams{
@@ -304,8 +232,9 @@ func ParseShareGrantJSON(raw []byte) (*Grant, error) {
 // VerifyShareGrant validates every cryptographic and policy binding of a signed
 // share Grant against the Caller's own in-memory public keys.
 func VerifyShareGrant(grant *Grant, callerPub ed25519.PublicKey, callerDataPub []byte, expectedBroker string, requestedTransport TransportMode, now time.Time) error {
-	if grant == nil || grant.Type != msgTypeShareGrant || grant.Version != ProtocolVersion {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid share grant envelope")
+	tk, err := verifyGrantTicketCommon(grant, msgTypeShareGrant, callerDataPub, requestedTransport, now)
+	if err != nil {
+		return err
 	}
 	if !v2RIDRe.MatchString(grant.RID) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid rid in share grant")
@@ -317,45 +246,11 @@ func VerifyShareGrant(grant *Grant, callerPub ed25519.PublicKey, callerDataPub [
 	if expectedBroker != "" && canonBroker != expectedBroker {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "share grant broker_id does not match --broker")
 	}
-	if sanitize.Check(sanitize.ID, grant.DataRouteID) != "" || grant.DataRouteID == grant.RID {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid data_route_id in share grant")
-	}
-	if !grant.EffectiveTransport.Valid() {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport %q in share grant", grant.EffectiveTransport)
-	}
-	if requestedTransport != "" && requestedTransport != TransportAuto && grant.EffectiveTransport != requestedTransport {
-		return envelope.New(envelope.CodeCapabilityUnsupported, "share grant effective_transport %q conflicts with requested %q", grant.EffectiveTransport, requestedTransport)
-	}
-	if len(grant.HostPubKey) != ed25519.PublicKeySize {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid host_pub in share grant")
-	}
-	if grant.Ticket == nil {
-		return envelope.New(envelope.CodeTicketInvalid, "share grant missing ticket")
-	}
-	if err := tunnel.VerifyTicket(grant.Ticket, ed25519.PublicKey(grant.HostPubKey), now); err != nil {
-		return err
-	}
-	tk := grant.Ticket
-	if tk.Executor != "share" || !tk.Diskless || tk.CallerLabel != tunnel.UnverifiedRemoteCallerLabel {
+	if tk.Executor != "share" || tk.TransportID == 0 || !Rights(tk.Rights).ValidForShare() {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "ticket is not a valid share grant")
-	}
-	if tk.TransportID == 0 {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "share ticket missing upstream transport_id")
-	}
-	if !Rights(tk.Rights).ValidForShare() {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "share ticket rights %q not allowed", tk.Rights)
-	}
-	if subtle.ConstantTimeCompare(tk.CallerPubKey, callerDataPub) != 1 {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "share ticket caller key does not match this caller")
-	}
-	if err := validateUsableX25519PubKey(tk.HostEphPubKey, "host data"); err != nil {
-		return err
 	}
 	if tk.ExpiresAtUnix-tk.IssuedAtUnix > int64(MaxLeaseTTL/time.Second) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "share ticket ttl exceeds hard cap")
-	}
-	if !now.IsZero() && tk.IssuedAtUnix > now.Unix()+int64(ProviderClockSkew/time.Second) {
-		return envelope.New(envelope.CodeTicketInvalid, "share ticket issued_at is too far in the future")
 	}
 	wantDigest, err := ComputeShareGrantDigest(GrantDigestParams{
 		RID:                grant.RID,
@@ -397,6 +292,7 @@ func dialShareSignalingHost(ctx context.Context, dataDialer tunnel.DataChannelDi
 	return dialShareSignaling(ctx, true, dataDialer, grant, hostPriv, expectedCallerPub, timeout, now)
 }
 
+//go:noinline
 func dialShareSignaling(ctx context.Context, isHost bool, dataDialer tunnel.DataChannelDialer, grant *Grant, selfPriv ed25519.PrivateKey, peerPub ed25519.PublicKey, timeout time.Duration, now time.Time) (*BootstrapResult, error) {
 	if grant == nil || grant.Ticket == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "nil share grant")

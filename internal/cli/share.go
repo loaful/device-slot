@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -36,7 +37,8 @@ func shareVerb(program string) *registry.Verb {
 		},
 		Guardrails: []string{
 			"disabled by default: fails closed with share_disabled unless share_enabled is true in <stateDir>/lend/config.json",
-			"reads all grant parameters strictly from stdin JSON (never argv secrets); binds exact serial, transport_id, rights (view/interact/debug), TTL, and Caller public keys",
+			"reads one strict JSON grant line from stdin (never argv secrets); binds exact serial, transport_id, rights, TTL, and Caller public keys",
+			"rights tiers: view (screen video only), interact (video + allowlisted input), debug (video + input + full ADB shell under shared_uid ceiling; debug can push/run its own jar)",
 			"when lend setup state exists on this host, refuses physical devices and permits emulator-* serials only",
 			"single lease, new monotonic fence, mandatory audit.jsonl, outbound broker dial only; stdin EOF or SIGINT/SIGTERM revokes and releases",
 		},
@@ -129,6 +131,11 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
+	if br != nil && br.Buffered() > 0 {
+		if peeked, _ := br.Peek(br.Buffered()); len(bytes.TrimSpace(peeked)) > 0 {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "trailing data after share grant JSON on stdin")
+		}
+	}
 	req, err := lend.ParseShareRequest(line)
 	if err != nil {
 		return registry.Result{}, err
@@ -171,6 +178,12 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	if in.Bool("dry-run") {
+		if !hitEOF && br != nil {
+			rest, _ := io.ReadAll(io.LimitReader(br, 4096))
+			if len(bytes.TrimSpace(rest)) > 0 {
+				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "trailing data after share grant JSON on stdin")
+			}
+		}
 		devs, derr := discover(context.Background())
 		if derr != nil {
 			return registry.Result{}, derr
@@ -227,7 +240,11 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 			defer close(eofCh)
 			var scratch [256]byte
 			for {
-				if _, rerr := br.Read(scratch[:]); rerr != nil {
+				n, rerr := br.Read(scratch[:])
+				if n > 0 && len(bytes.TrimSpace(scratch[:n])) > 0 {
+					return
+				}
+				if rerr != nil {
 					return
 				}
 			}
@@ -242,7 +259,21 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		upstreamDialer = adbbridge.DefaultUpstreamDialer(adbPort)
 	}
 	ownerSTUN := cfg.EffectiveSTUN()
-	emitted := false
+	var emitStarted, emitDone atomic.Bool
+	outFile, hasOutFile := env.Streams.Out.(*os.File)
+	stopCancelWatch := make(chan struct{})
+	defer close(stopCancelWatch)
+	if hasOutFile {
+		go func() {
+			select {
+			case <-eofCh:
+			case <-ctx.Done():
+			case <-stopCancelWatch:
+				return
+			}
+			_ = outFile.SetWriteDeadline(time.Unix(1, 0))
+		}()
+	}
 
 	res, runErr := lend.RunShare(ctx, req, lend.WorkerConfig{
 		StateDir:          stateDir,
@@ -263,16 +294,17 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		PIDAlive: mgr.Proc.Alive,
 		CancelCh: eofCh,
 		OnGrantIssued: func(grant *lend.Grant, _ lend.ActiveLendInfo) error {
-			emitted = true
+			emitStarted.Store(true)
 			meta := envelope.MetaFor("share", env.Now(), true)
 			meta.TraceID = env.TraceID
 			if code := envelope.Write(env.Streams, env.Format, envelope.Response{Data: grant, Meta: meta}, textShareGrant); code != 0 {
 				return envelope.New(envelope.CodeInternal, "write share grant envelope")
 			}
+			emitDone.Store(true)
 			return nil
 		},
 	})
-	if !emitted {
+	if !emitStarted.Load() {
 		return registry.Result{}, runErr
 	}
 	ev := map[string]any{
@@ -295,6 +327,8 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	exitCode := 0
 	if runErr != nil {
 		exitCode = envelope.As(runErr).ExitStatus()
+	} else if !emitDone.Load() {
+		exitCode = envelope.ExitCode(envelope.CodePreempted)
 	}
 	return registry.Result{RawExit: &exitCode}, nil
 }
