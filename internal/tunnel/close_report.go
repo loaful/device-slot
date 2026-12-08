@@ -122,6 +122,12 @@ type CloseReport struct {
 	SetupMS         int64          `json:"setup_ms"`
 	DurationMS      int64          `json:"duration_ms"`
 	LastAuthRXAgeMS int64          `json:"last_auth_rx_age_ms"`
+	ScreenSessions  uint64         `json:"screen_sessions,omitempty"`
+	ScreenTxBytes   uint64         `json:"screen_tx_bytes,omitempty"`
+	ScreenRxBytes   uint64         `json:"screen_rx_bytes,omitempty"`
+	ScreenTxFrames  uint64         `json:"screen_tx_frames,omitempty"`
+	ScreenRxFrames  uint64         `json:"screen_rx_frames,omitempty"`
+	ScreenBudgetHit bool           `json:"screen_budget_hit,omitempty"`
 }
 
 // Sanitized returns a copy of r whose enum fields are guaranteed to belong to

@@ -34,15 +34,19 @@ const UnverifiedDisklessLabel = "[UNVERIFIED DISKLESS CALLER]"
 // click-to-lend lease granted to an unenrolled remote caller (v0.3.0 spec §6).
 const UnverifiedRemoteCallerLabel = "[UNVERIFIED REMOTE CALLER]"
 
-// LendRightsVersion is the current version of explicit lend ticket rights.
-const LendRightsVersion uint32 = 1
+// LendRightsVersion is the current version of explicit lend ticket rights (v0.5.0 spec §3.3).
+const LendRightsVersion uint32 = 2
 
 const (
-	// LendRightsDebug grants full ADB debugging under the shared_uid ceiling
-	// (no forward, no reverse, DevTools denied, non-renewable).
-	LendRightsDebug = "debug"
 	// LendRightsInfo grants read-only device state and fixed properties only.
 	LendRightsInfo = "info"
+	// LendRightsView grants screen video streaming only (no input, no ADB, no fixed props).
+	LendRightsView = "view"
+	// LendRightsInteract grants screen video plus allowlisted typed input (no ADB shell, no fixed props).
+	LendRightsInteract = "interact"
+	// LendRightsDebug grants full ADB debugging plus screen video and input under
+	// the shared_uid ceiling (no forward, no reverse, DevTools denied, non-renewable).
+	LendRightsDebug = "debug"
 )
 
 // TicketVersion is the current signed lease ticket format version.
@@ -59,6 +63,8 @@ type Capabilities struct {
 	DenyDevTools        bool             `json:"deny_devtools,omitempty"`
 	EnrolledPackages    []string         `json:"enrolled_packages,omitempty"`
 	NonRenewable        bool             `json:"non_renewable,omitempty"`
+	AllowScreen         bool             `json:"allow_screen,omitempty"`
+	AllowScreenInput    bool             `json:"allow_screen_input,omitempty"`
 }
 
 // ToPolicy converts authorized ticket capabilities into an adbproto.Policy.
@@ -199,12 +205,17 @@ func validateTicketFields(t *Ticket) error {
 	if t.Fence == 0 {
 		return envelope.New(envelope.CodeTicketInvalid, "ticket fence must be positive")
 	}
+	if t.Capabilities.AllowScreenInput && !t.Capabilities.AllowScreen {
+		return envelope.New(envelope.CodeTicketInvalid, "ticket cannot grant screen input without screen video")
+	}
 	isLendTicket := t.RightsVersion != 0 || t.Rights != "" || t.CallerLabel == UnverifiedRemoteCallerLabel
 	if isLendTicket {
 		if t.RightsVersion != LendRightsVersion {
 			return envelope.New(envelope.CodeTicketInvalid, "unsupported lend rights version %d", t.RightsVersion)
 		}
-		if t.Rights != LendRightsDebug && t.Rights != LendRightsInfo {
+		switch t.Rights {
+		case LendRightsInfo, LendRightsView, LendRightsInteract, LendRightsDebug:
+		default:
 			return envelope.New(envelope.CodeTicketInvalid, "invalid lend rights %q in ticket", t.Rights)
 		}
 		if !t.Diskless {
@@ -225,12 +236,20 @@ func validateTicketFields(t *Ticket) error {
 		}
 		switch t.Rights {
 		case LendRightsDebug:
-			if t.Capabilities.Profile != adbproto.ProfileFull {
-				return envelope.New(envelope.CodeTicketInvalid, "debug lend ticket requires full profile, got %q", t.Capabilities.Profile)
+			if t.Capabilities.Profile != adbproto.ProfileFull || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
+				return envelope.New(envelope.CodeTicketInvalid, "debug lend ticket requires full profile with screen video and input")
+			}
+		case LendRightsInteract:
+			if t.Capabilities.Profile != adbproto.ProfileScreen || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
+				return envelope.New(envelope.CodeTicketInvalid, "interact lend ticket requires screen profile with video and input")
+			}
+		case LendRightsView:
+			if t.Capabilities.Profile != adbproto.ProfileScreen || !t.Capabilities.AllowScreen || t.Capabilities.AllowScreenInput {
+				return envelope.New(envelope.CodeTicketInvalid, "view lend ticket requires screen profile with video only")
 			}
 		case LendRightsInfo:
-			if t.Capabilities.Profile != adbproto.ProfileInfo {
-				return envelope.New(envelope.CodeTicketInvalid, "info lend ticket requires info profile, got %q", t.Capabilities.Profile)
+			if t.Capabilities.Profile != adbproto.ProfileInfo || t.Capabilities.AllowScreen || t.Capabilities.AllowScreenInput {
+				return envelope.New(envelope.CodeTicketInvalid, "info lend ticket requires info profile without screen")
 			}
 		}
 	} else if t.Diskless {
@@ -297,6 +316,8 @@ func canonicalTicketPayload(t *Ticket) []byte {
 	b = appendBool(b, t.Capabilities.AllowChromeDevTools)
 	b = appendBool(b, t.Capabilities.DenyDevTools)
 	b = appendBool(b, t.Capabilities.NonRenewable)
+	b = appendBool(b, t.Capabilities.AllowScreen)
+	b = appendBool(b, t.Capabilities.AllowScreenInput)
 
 	pkgs := append([]string(nil), t.Capabilities.EnrolledPackages...)
 	sort.Strings(pkgs)
@@ -325,7 +346,7 @@ func canonicalTicketPayload(t *Ticket) []byte {
 	}
 	// Bind explicit versioned lend rights via a domain-separated suffix when present.
 	if t.RightsVersion != 0 || t.Rights != "" {
-		b = append(b, "lend-rights-v1\x00"...)
+		b = append(b, "lend-rights-v2\x00"...)
 		b = appendUint32(b, t.RightsVersion)
 		b = appendLenStr(b, t.Rights)
 	}

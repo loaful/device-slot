@@ -219,7 +219,7 @@ func New(cfg Config) (*HostBridge, error) {
 	// HostBridge never lets raw `host:forward:*` / `host:killforward*` through
 	// its device-service gate; those stay caller-local in internal/adbadapter.
 	b.policy.AllowForward = false
-	if b.policy.Profile == adbproto.ProfileInfo {
+	if b.policy.Profile == adbproto.ProfileInfo || b.policy.Profile == adbproto.ProfileScreen {
 		b.policy.AllowReverse = false
 		b.policy.AllowChromeDevTools = false
 		b.policy.DenyDevTools = true
@@ -502,6 +502,9 @@ func (b *HostBridge) DeviceFeatures(ctx context.Context) ([]string, error) {
 	}
 	defer release()
 
+	if b.policy.Profile == adbproto.ProfileScreen {
+		return nil, &adbproto.ServiceNotAllowedError{Service: "device_features", Reason: "screen-only rights forbid ADB device features"}
+	}
 	if b.policy.Profile == adbproto.ProfileInfo {
 		return nil, nil
 	}
@@ -541,6 +544,9 @@ func (b *HostBridge) DeviceInfo(ctx context.Context) (DeviceInfo, error) {
 	}
 	defer release()
 
+	if b.policy.Profile == adbproto.ProfileScreen {
+		return DeviceInfo{}, &adbproto.ServiceNotAllowedError{Service: "device_info", Reason: "screen-only rights forbid ADB device info and state"}
+	}
 	if b.cfg.ExpectedUpstreamTransportID > 0 {
 		if err := b.verifyUpstreamTransport(opCtx); err != nil {
 			return DeviceInfo{}, err

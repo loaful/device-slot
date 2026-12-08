@@ -30,9 +30,13 @@
       dtRights: "申请权限",
       dtDeadline: "借出时长与截止时间",
       advisoryLabel: "参考命令（未验证，请求方可执行授权范围内任意操作）",
-      rightsDebug: "debug（完整 ADB shell、安装与 logcat；禁止 forward、reverse 与 DevTools）",
-      rightsInfo: "info（只读设备状态与固定型号、SDK 属性）",
-      rightsDebugShort: "debug（完整 ADB 调试）",
+      rightsDebug: "debug（完整 ADB shell、安装、logcat 及屏幕画面与操作；授予 shell 权限，对方可自行推送并运行程序；禁止 forward、reverse 与 DevTools）",
+      rightsInteract: "interact（实时屏幕画面与点击/滑动/按键/文本输入；禁止剪贴板、ADB shell 与设备属性）",
+      rightsView: "view（仅实时屏幕画面；禁止点击或输入、禁止 ADB shell 与设备属性）",
+      rightsInfo: "info（只读设备状态与固定型号、SDK 属性；禁止屏幕与 ADB shell）",
+      rightsDebugShort: "debug（完整 ADB 调试 + 屏幕）",
+      rightsInteractShort: "interact（屏幕查看与操作）",
+      rightsViewShort: "view（仅查看屏幕）",
       rightsInfoShort: "info（只读设备信息）",
       pickerHeading: "已连接的 Android 真机",
       pickerLegend: "选择要借出的 Android 真机",
@@ -44,10 +48,16 @@
       },
       keepAwakeDescDefault: "至截止时间运行 caffeinate -i（不阻止息屏或合盖，结束后不重启）。",
       consentDebug: function (hhmm) {
-        return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前安装、运行并读取这部手机上的应用数据。借出结束后，已安装的应用或所做更改仍会保留。";
+        return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前通过 ADB shell（可推送并运行自有程序）、安装应用、读取应用数据以及查看和操作屏幕。借出结束后，已安装的应用或所做更改仍会保留。";
+      },
+      consentInteract: function (hhmm) {
+        return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前查看这部手机的实时屏幕并进行点击、滑动、按键和文本输入（禁止剪贴板与 ADB shell）。借出期间在界面上所做的操作会保留。";
+      },
+      consentView: function (hhmm) {
+        return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前查看这部手机的实时屏幕画面（只读查看，不能点击、输入、访问剪贴板或运行 ADB shell）。";
       },
       consentInfo: function (hhmm) {
-        return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前读取这部手机的设备状态与固定型号、SDK 属性（只读）。";
+        return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前读取这部手机的设备状态与固定型号、SDK 属性（只读，不能查看屏幕或运行 ADB shell）。";
       },
       btnRefresh: "重新检查",
       btnRefreshing: "正在检查…",
@@ -57,6 +67,12 @@
       btnDenying: "正在拒绝…",
       btnGrantDebug: function (model) {
         return model ? ("授权 " + model + " 完整 ADB 调试") : "授权完整 ADB 调试（请先选择就绪手机）";
+      },
+      btnGrantInteract: function (model) {
+        return model ? ("授权 " + model + " 查看并操作屏幕") : "授权查看并操作屏幕（请先选择就绪手机）";
+      },
+      btnGrantView: function (model) {
+        return model ? ("授权 " + model + " 仅查看屏幕") : "授权仅查看屏幕（请先选择就绪手机）";
       },
       btnGrantInfo: function (model) {
         return model ? ("授权 " + model + " 只读设备信息") : "授权只读设备信息（请先选择就绪手机）";
@@ -261,9 +277,13 @@
       dtRights: "Requested rights",
       dtDeadline: "Duration & deadline",
       advisoryLabel: "Advisory command (unverified; caller may run anything allowed by granted rights):",
-      rightsDebug: "debug (full ADB shell/install/logcat; no forward, reverse, or DevTools)",
-      rightsInfo: "info (read-only device state and fixed model/SDK properties)",
-      rightsDebugShort: "debug (full ADB debugging)",
+      rightsDebug: "debug (full ADB shell/install/logcat plus screen video and input; grants shell so caller can push/run binaries; no forward, reverse, or DevTools)",
+      rightsInteract: "interact (live screen video plus touch/key/text/scroll input; no clipboard, no ADB shell, no device properties)",
+      rightsView: "view (live screen video only; no input injection, no ADB shell, no device properties)",
+      rightsInfo: "info (read-only device state and fixed model/SDK properties; no screen or ADB shell)",
+      rightsDebugShort: "debug (full ADB debugging + screen)",
+      rightsInteractShort: "interact (screen view & input)",
+      rightsViewShort: "view (view-only screen)",
       rightsInfoShort: "info (read-only device info)",
       pickerHeading: "Physical Android phones",
       pickerLegend: "Choose a physical Android phone to lend",
@@ -275,10 +295,16 @@
       },
       keepAwakeDescDefault: "Holds caffeinate -i until the lend deadline (display and lid sleep are not held; never re-armed).",
       consentDebug: function (hhmm) {
-        return "Anyone using the caller's computer account can install, run, and read app data on this phone until " + hhmm + ". Apps installed or changes made remain after the lend ends.";
+        return "Anyone using the caller's computer account gets ADB shell (can push and run their own binaries), install/app data access, and screen view/input on this phone until " + hhmm + ". Apps installed or changes made remain after the lend ends.";
+      },
+      consentInteract: function (hhmm) {
+        return "Anyone using the caller's computer account can view this phone's live screen and inject touch, key, text, and scroll input until " + hhmm + " (no clipboard or ADB shell). UI actions made on the phone remain after the lend ends.";
+      },
+      consentView: function (hhmm) {
+        return "Anyone using the caller's computer account can watch this phone's live screen until " + hhmm + " (view-only; cannot tap, type, access clipboard, or run ADB shell).";
       },
       consentInfo: function (hhmm) {
-        return "Anyone using the caller's computer account can read device state and fixed model/SDK properties on this phone until " + hhmm + " (read-only).";
+        return "Anyone using the caller's computer account can read device state and fixed model/SDK properties on this phone until " + hhmm + " (read-only; no screen or ADB shell).";
       },
       btnRefresh: "Check Again",
       btnRefreshing: "Checking…",
@@ -288,6 +314,12 @@
       btnDenying: "Denying…",
       btnGrantDebug: function (model) {
         return model ? ("Grant full ADB debugging on " + model) : "Grant full ADB debugging (select a ready phone)";
+      },
+      btnGrantInteract: function (model) {
+        return model ? ("Grant screen view and input on " + model) : "Grant screen view and input (select a ready phone)";
+      },
+      btnGrantView: function (model) {
+        return model ? ("Grant view-only screen on " + model) : "Grant view-only screen (select a ready phone)";
       },
       btnGrantInfo: function (model) {
         return model ? ("Grant read-only device info on " + model) : "Grant read-only device info (select a ready phone)";
@@ -901,10 +933,15 @@
       var devSel = currentState ? selectedDevice(currentState) : null;
       var model = devSel ? devSel.display_name : "";
       var grantText;
+      var reqRights = currentState ? currentState.requested_rights : "";
       if (granting) {
         grantText = c.btnGranting;
-      } else if (currentState && currentState.requested_rights === "info") {
+      } else if (reqRights === "info") {
         grantText = c.btnGrantInfo(model);
+      } else if (reqRights === "view") {
+        grantText = c.btnGrantView(model);
+      } else if (reqRights === "interact") {
+        grantText = c.btnGrantInteract(model);
       } else {
         grantText = c.btnGrantDebug(model);
       }
@@ -1006,6 +1043,29 @@
     renderPendingErrors();
   }
 
+  function formatRightsFull(c, r) {
+    if (r === "debug") return c.rightsDebug;
+    if (r === "interact") return c.rightsInteract;
+    if (r === "view") return c.rightsView;
+    if (r === "info") return c.rightsInfo;
+    return r || "";
+  }
+
+  function formatRightsShort(c, r) {
+    if (r === "debug") return c.rightsDebugShort;
+    if (r === "interact") return c.rightsInteractShort;
+    if (r === "view") return c.rightsViewShort;
+    if (r === "info") return c.rightsInfoShort;
+    return r || "";
+  }
+
+  function formatConsent(c, r, hhmm) {
+    if (r === "debug") return c.consentDebug(hhmm);
+    if (r === "interact") return c.consentInteract(hhmm);
+    if (r === "view") return c.consentView(hhmm);
+    return c.consentInfo(hhmm);
+  }
+
   function updateConsentAndGrantButton(st) {
     var c = copy();
     var deadlineUnix = (st.now_unix || Math.floor(Date.now() / 1000)) + (st.effective_ttl_sec || 0);
@@ -1013,7 +1073,7 @@
 
     var consentText = byId("consent-text");
     if (consentText) {
-      consentText.textContent = st.requested_rights === "debug" ? c.consentDebug(hhmm) : c.consentInfo(hhmm);
+      consentText.textContent = formatConsent(c, st.requested_rights, hhmm);
     }
     var kaDesc = byId("keep-awake-desc");
     if (kaDesc) {
@@ -1360,7 +1420,7 @@
       setText("meta-caller", formatCallerLabel(st.caller_label));
       setText("meta-fp", st.caller_fingerprint || "");
       setText("meta-broker", st.broker || "");
-      setText("meta-rights", st.requested_rights === "debug" ? c.rightsDebug : c.rightsInfo);
+      setText("meta-rights", formatRightsFull(c, st.requested_rights));
       var deadlineUnix = (st.now_unix || Math.floor(Date.now() / 1000)) + (st.effective_ttl_sec || 0);
       var clamped = Boolean(st.requested_ttl_sec && st.effective_ttl_sec && st.effective_ttl_sec < st.requested_ttl_sec);
       setText("meta-deadline", c.durUntil(formatDuration(st.effective_ttl_sec || 0), formatLocalHHMM(deadlineUnix), clamped));
@@ -1411,7 +1471,7 @@
       } else if (gDev) {
         gDevText = gDev.display_name + " (" + gDev.serial + ")";
       }
-      var gRights = st.requested_rights === "debug" ? c.rightsDebugShort : (st.requested_rights === "info" ? c.rightsInfoShort : (st.requested_rights || ""));
+      var gRights = formatRightsShort(c, st.requested_rights);
       if (gMeta) {
         var hasSummary = Boolean(gDevText || st.caller_fingerprint);
         gMeta.hidden = !hasSummary;
@@ -1436,7 +1496,7 @@
       setText("active-device", (act.model ? (act.model + " (" + act.serial + ")") : act.serial) || "");
       setText("active-fp", st.caller_fingerprint || "");
       var effRights = act.rights || st.requested_rights || "";
-      setText("active-rights", effRights === "debug" ? c.rightsDebugShort : (effRights === "info" ? c.rightsInfoShort : effRights));
+      setText("active-rights", formatRightsShort(c, effRights));
       setText("active-lease", c.leaseFence(act.lease_id, act.fence));
       setText("active-path", act.path || "relay");
 

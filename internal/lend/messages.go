@@ -22,9 +22,9 @@ import (
 )
 
 const (
-	// ProtocolVersion is the v3 click-to-lend bootstrap + post-Accept signaling
-	// wire protocol version (spec §3, ALPN device-slot-lend/3).
-	ProtocolVersion = 3
+	// ProtocolVersion is the v4 click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (v0.5.0 spec §3, ALPN device-slot-lend/4).
+	ProtocolVersion = 4
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
 
@@ -80,24 +80,50 @@ func validateUsableX25519PubKey(raw []byte, label string) error {
 type Rights string
 
 const (
-	RightsDebug Rights = Rights(tunnel.LendRightsDebug)
-	RightsInfo  Rights = Rights(tunnel.LendRightsInfo)
+	RightsInfo     Rights = Rights(tunnel.LendRightsInfo)
+	RightsView     Rights = Rights(tunnel.LendRightsView)
+	RightsInteract Rights = Rights(tunnel.LendRightsInteract)
+	RightsDebug    Rights = Rights(tunnel.LendRightsDebug)
 )
 
 // Valid reports whether r is an explicit supported lend right.
 func (r Rights) Valid() bool {
-	return r == RightsDebug || r == RightsInfo
+	switch r {
+	case RightsInfo, RightsView, RightsInteract, RightsDebug:
+		return true
+	default:
+		return false
+	}
 }
 
-// IsSubsetOf reports whether granting r stays within the rights the Caller asked for.
+// AllowsScreen reports whether r grants host-managed screen streaming.
+func (r Rights) AllowsScreen() bool {
+	return r == RightsView || r == RightsInteract || r == RightsDebug
+}
+
+// AllowsADB reports whether r grants an ADB smart-socket adapter (info or debug).
+func (r Rights) AllowsADB() bool {
+	return r == RightsInfo || r == RightsDebug
+}
+
+// IsSubsetOf reports whether granting r stays within the rights the Caller asked for
+// under the v0.5.0 spec §3.3 partial order (info ⊂ debug; view ⊂ interact ⊂ debug;
+// info is incomparable with view/interact).
 func (r Rights) IsSubsetOf(requested Rights) bool {
 	if !r.Valid() || !requested.Valid() {
 		return false
 	}
-	if requested == RightsInfo {
-		return r == RightsInfo
+	if r == requested {
+		return true
 	}
-	return true
+	switch requested {
+	case RightsDebug:
+		return true
+	case RightsInteract:
+		return r == RightsView
+	default:
+		return false
+	}
 }
 
 // Capabilities returns the host-enforced tunnel.Capabilities for r under the
@@ -112,6 +138,30 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 			AllowChromeDevTools: false,
 			DenyDevTools:        true,
 			NonRenewable:        true,
+			AllowScreen:         true,
+			AllowScreenInput:    true,
+		}, nil
+	case RightsInteract:
+		return tunnel.Capabilities{
+			Profile:             adbproto.ProfileScreen,
+			AllowForward:        false,
+			AllowReverse:        false,
+			AllowChromeDevTools: false,
+			DenyDevTools:        true,
+			NonRenewable:        true,
+			AllowScreen:         true,
+			AllowScreenInput:    true,
+		}, nil
+	case RightsView:
+		return tunnel.Capabilities{
+			Profile:             adbproto.ProfileScreen,
+			AllowForward:        false,
+			AllowReverse:        false,
+			AllowChromeDevTools: false,
+			DenyDevTools:        true,
+			NonRenewable:        true,
+			AllowScreen:         true,
+			AllowScreenInput:    false,
 		}, nil
 	case RightsInfo:
 		return tunnel.Capabilities{
@@ -121,6 +171,8 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 			AllowChromeDevTools: false,
 			DenyDevTools:        true,
 			NonRenewable:        true,
+			AllowScreen:         false,
+			AllowScreenInput:    false,
 		}, nil
 	default:
 		return tunnel.Capabilities{}, envelope.New(envelope.CodeInvalidInput, "unknown lend rights %q", r)
@@ -229,7 +281,7 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 		return nil, err
 	}
 	var b []byte
-	b = append(b, "device-slot-lend-request-v3\x00"...)
+	b = append(b, "device-slot-lend-request-v4\x00"...)
 	b = appendU32(b, uint32(req.Version))
 	b = appendLenStr(b, req.RID)
 	b = appendLenStr(b, req.BrokerID)
@@ -307,7 +359,7 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 	}
 
 	var b []byte
-	b = append(b, "device-slot-lend-grant-v3\x00"...)
+	b = append(b, "device-slot-lend-grant-v4\x00"...)
 	b = appendLenBytes(b, p.RequestHash)
 	b = appendLenStr(b, p.RID)
 	b = appendLenStr(b, p.BrokerID)

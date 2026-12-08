@@ -289,14 +289,14 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 - `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session (mutating, --dry-run)
   - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
-  - `--rights`: explicit lend rights to request: debug (default) or info
+  - `--rights`: explicit lend rights to request: info, view, interact, or debug (default)
   - `--ttl`: requested lend duration (10s..2h, default 15m; never renewed)
   - `--offer-ttl`: how long the invitation waits for owner consent (10s..10m, default 10m)
   - `--transport`: data-plane path mode after owner Accept: auto (default, ICE/QUIC direct with relay fallback), direct (fail closed if direct unreachable), or relay (never constructs ICE)
   - `--direct-timeout`: budget for post-Accept ICE/QUIC direct setup before auto fallback or direct failure (1s..30s, default 5s)
   - `--stun`: local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer
   - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
-  - `--hold`: task mode: print ADB_SERVER_SOCKET, ANDROID_SERIAL, and DEVICE_SLOT_LEASE after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
+  - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
   - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
 - `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
   - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)

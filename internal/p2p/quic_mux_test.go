@@ -102,7 +102,7 @@ func TestQUICDataMuxRejectsWrongParityStreamID(t *testing.T) {
 		CallerLabel:   tunnel.UnverifiedRemoteCallerLabel,
 		Executor:      "lend",
 		TrustMode:     "shared_uid",
-		Capabilities:  tunnel.Capabilities{Profile: "full", DenyDevTools: true, NonRenewable: true},
+		Capabilities:  tunnel.Capabilities{Profile: "full", DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
 		Fence:         1,
 		CallerPubKey:  cDataPriv.PublicKey().Bytes(),
 		HostPubKey:    hPub,

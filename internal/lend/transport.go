@@ -28,8 +28,8 @@ const (
 	TransportRelay  TransportMode = "relay"
 
 	// DirectALPN is the exact TLS 1.3 ALPN negotiated on the direct QUIC
-	// connection (spec §2).
-	DirectALPN = "device-slot-data/4"
+	// connection (v0.5.0 spec §3).
+	DirectALPN = "device-slot-data/5"
 
 	// DefaultSTUNURI is the publicly disclosed default STUN server used for
 	// bounded post-Accept srflx gathering when STUN is enabled (spec §3, §9 C6).

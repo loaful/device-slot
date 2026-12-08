@@ -118,6 +118,8 @@ type fakeUpstreamADB struct {
 	deviceName         string
 	autoEmitFrames     bool
 	emitDeltasPerGOP   int
+	continuousInterval time.Duration
+	framePayloadBytes  int
 	onControlWrite     func(opcode uint8, raw []byte)
 	killedPIDs         []int
 	wg                 sync.WaitGroup
@@ -193,6 +195,14 @@ func (f *fakeUpstreamADB) handleConn(conn net.Conn) {
 			return
 		}
 		if selected == "" {
+			if req == "host-serial:"+f.serial+":get-state" {
+				_ = adbproto.WriteOKAYData(conn, "device")
+				return
+			}
+			if req == "host-serial:"+f.serial+":features" {
+				_ = adbproto.WriteOKAYData(conn, "shell_v2,cmd,stat_v2,ls_v2,sendrecv_v2")
+				return
+			}
 			if req == "host:tport:serial:"+f.serial {
 				f.mu.Lock()
 				off := f.offline
@@ -352,6 +362,20 @@ func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 	if strings.Contains(cmd, "com.genymobile.scrcpy.Server") {
 		_ = adbproto.WriteOKAY(conn)
 		f.runFakeWrapper(conn, cmd)
+		return
+	}
+
+	// 3. Read-only prop query for info/debug tests
+	if strings.HasPrefix(cmd, "getprop ") {
+		_ = adbproto.WriteOKAY(conn)
+		_, _ = conn.Write([]byte("FakePropValue\n"))
+		return
+	}
+
+	// 4. Bulk sink for concurrent bulk-ADB saturation tests
+	if cmd == "bulk_sink" {
+		_ = adbproto.WriteOKAY(conn)
+		_, _ = io.Copy(io.Discard, conn)
 		return
 	}
 
@@ -584,6 +608,20 @@ func (f *fakeUpstreamADB) serveFakeVideo(inst *fakeScrcpyInstance, conn net.Conn
 	cfgBytes := mustHex(f.t, testH264ConfigHex)
 	idrBytes := mustHex(f.t, testH264IDRHex)
 	deltaBytes := mustHex(f.t, testH264DeltaHex)
+	f.mu.Lock()
+	contInt := f.continuousInterval
+	padBytes := f.framePayloadBytes
+	f.mu.Unlock()
+	if padBytes > len(deltaBytes) {
+		padded := make([]byte, padBytes)
+		copy(padded, deltaBytes)
+		deltaBytes = padded
+	}
+	if padBytes > len(idrBytes) {
+		padded := make([]byte, padBytes)
+		copy(padded, idrBytes)
+		idrBytes = padded
+	}
 	var pts uint64 = 1000
 
 	emitGOP := func() error {
@@ -609,10 +647,29 @@ func (f *fakeUpstreamADB) serveFakeVideo(inst *fakeScrcpyInstance, conn net.Conn
 		}
 	}
 
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+	if contInt > 0 {
+		ticker = time.NewTicker(contInt)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
+	deltaSinceIDR := 0
 	for {
 		select {
 		case <-inst.stopCh:
 			return
+		case <-tickCh:
+			deltaSinceIDR++
+			isKey := deltaSinceIDR%80 == 0 // IDR every 4s at 20fps
+			payload := deltaBytes
+			if isKey {
+				payload = idrBytes
+			}
+			if err := writeFakeScrcpyPacket(conn, false, isKey, pts, payload); err != nil {
+				return
+			}
+			pts += uint64(contInt.Microseconds())
 		case <-inst.resetCh:
 			inst.mu.Lock()
 			w, h := inst.width, inst.height
@@ -623,6 +680,7 @@ func (f *fakeUpstreamADB) serveFakeVideo(inst *fakeScrcpyInstance, conn net.Conn
 			if err := emitGOP(); err != nil {
 				return
 			}
+			deltaSinceIDR = 0
 		}
 	}
 }

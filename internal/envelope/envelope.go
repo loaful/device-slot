@@ -234,18 +234,28 @@ func New(code Code, format string, args ...any) *Error {
 }
 
 // WithHint sets the hint and returns the same error.
+//
+//go:noinline
 func (e *Error) WithHint(h string) *Error { e.Hint = h; return e }
 
 // WithNextAction sets the runnable next step and returns the same error.
+//
+//go:noinline
 func (e *Error) WithNextAction(cmd string) *Error { e.NextAction = cmd; return e }
 
 // WithDetails sets details and returns the same error.
+//
+//go:noinline
 func (e *Error) WithDetails(d any) *Error { e.Details = d; return e }
 
 // WithRetryable overrides Retryable for a specific occurrence.
+//
+//go:noinline
 func (e *Error) WithRetryable(retryable bool) *Error { e.Retryable = retryable; return e }
 
 // MarkChanged records that state changed before the failure.
+//
+//go:noinline
 func (e *Error) MarkChanged() *Error { e.Changed = true; return e }
 
 // As converts any error to an *Error; an untyped error is internal.

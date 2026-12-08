@@ -123,6 +123,14 @@ func (f *cliFakeScreenUpstream) handle(conn net.Conn) {
 			return
 		}
 		if selected == "" {
+			if req == "host-serial:"+f.serial+":get-state" {
+				_ = adbproto.WriteOKAYData(conn, "device")
+				return
+			}
+			if req == "host-serial:"+f.serial+":features" {
+				_ = adbproto.WriteOKAYData(conn, "cmd")
+				return
+			}
 			if req == "host:tport:serial:"+f.serial {
 				_ = adbproto.WriteOKAYTransport(conn, 1)
 				selected = f.serial

@@ -139,8 +139,17 @@ func buildLendTunnelPair(
 		ttl = 5 * time.Minute
 	}
 	prof := adbproto.ProfileFull
-	if rights == tunnel.LendRightsInfo {
+	allowScreen, allowScreenInput := true, true
+	switch rights {
+	case tunnel.LendRightsInfo:
 		prof = adbproto.ProfileInfo
+		allowScreen, allowScreenInput = false, false
+	case tunnel.LendRightsView:
+		prof = adbproto.ProfileScreen
+		allowScreen, allowScreenInput = true, false
+	case tunnel.LendRightsInteract:
+		prof = adbproto.ProfileScreen
+		allowScreen, allowScreenInput = true, true
 	}
 	digest := sha256.Sum256([]byte("lend-test-" + rights))
 	tk := &tunnel.Ticket{
@@ -156,9 +165,11 @@ func buildLendTunnelPair(
 		RightsVersion: tunnel.LendRightsVersion,
 		Rights:        rights,
 		Capabilities: tunnel.Capabilities{
-			Profile:      prof,
-			DenyDevTools: true,
-			NonRenewable: true,
+			Profile:          prof,
+			DenyDevTools:     true,
+			NonRenewable:     true,
+			AllowScreen:      allowScreen,
+			AllowScreenInput: allowScreenInput,
 		},
 		HostPubKey:    hostPub,
 		HostEphPubKey: hostEph.PublicKey().Bytes(),

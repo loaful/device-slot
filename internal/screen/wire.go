@@ -122,17 +122,50 @@ type RawRecord struct {
 	Body []byte
 }
 
-// WriteRawRecord writes one length-prefixed record to w in a single Write call.
-func WriteRawRecord(w io.Writer, typ RecordType, body []byte) error {
+func encodeRawRecordBytes(typ RecordType, body []byte) ([]byte, error) {
 	total := 1 + len(body)
 	if total > maxWireRecordBytes {
-		return fmt.Errorf("screen wire record too large (%d bytes)", total)
+		return nil, fmt.Errorf("screen wire record too large (%d bytes)", total)
 	}
 	buf := make([]byte, 4+total)
 	binary.BigEndian.PutUint32(buf[0:4], uint32(total))
 	buf[4] = byte(typ)
 	copy(buf[5:], body)
-	_, err := w.Write(buf)
+	return buf, nil
+}
+
+func encodeJSONRecordBytes(typ RecordType, v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return encodeRawRecordBytes(typ, raw)
+}
+
+func encodeVideoRecordBytes(f VideoFrame) ([]byte, error) {
+	total := 1 + videoHeaderSize + len(f.AnnexB)
+	if total > maxWireRecordBytes {
+		return nil, fmt.Errorf("video wire record too large (%d bytes)", total)
+	}
+	buf := make([]byte, 4+total)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(total))
+	buf[4] = byte(RecordVideo)
+	binary.BigEndian.PutUint32(buf[5:9], f.Epoch)
+	binary.BigEndian.PutUint64(buf[9:17], f.Seq)
+	binary.BigEndian.PutUint64(buf[17:25], f.PTS)
+	buf[25] = f.Flags
+	binary.BigEndian.PutUint32(buf[26:30], f.CaptureAgeMs)
+	copy(buf[30:], f.AnnexB)
+	return buf, nil
+}
+
+// WriteRawRecord writes one length-prefixed record to w in a single Write call.
+func WriteRawRecord(w io.Writer, typ RecordType, body []byte) error {
+	buf, err := encodeRawRecordBytes(typ, body)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(buf)
 	return err
 }
 
@@ -175,20 +208,11 @@ func WriteJSONRecord(w io.Writer, typ RecordType, v any) error {
 
 // WriteVideoRecord encodes and writes one RecordVideo in a single write.
 func WriteVideoRecord(w io.Writer, f VideoFrame) error {
-	total := 1 + videoHeaderSize + len(f.AnnexB)
-	if total > maxWireRecordBytes {
-		return fmt.Errorf("video wire record too large (%d bytes)", total)
+	buf, err := encodeVideoRecordBytes(f)
+	if err != nil {
+		return err
 	}
-	buf := make([]byte, 4+total)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(total))
-	buf[4] = byte(RecordVideo)
-	binary.BigEndian.PutUint32(buf[5:9], f.Epoch)
-	binary.BigEndian.PutUint64(buf[9:17], f.Seq)
-	binary.BigEndian.PutUint64(buf[17:25], f.PTS)
-	buf[25] = f.Flags
-	binary.BigEndian.PutUint32(buf[26:30], f.CaptureAgeMs)
-	copy(buf[30:], f.AnnexB)
-	_, err := w.Write(buf)
+	_, err = w.Write(buf)
 	return err
 }
 

@@ -48,6 +48,16 @@ func Dial(ctx context.Context, sockPath string) (*Client, error) {
 		_ = conn.Close()
 		return nil, envelope.New(envelope.CodeInternal, "read screen hello from %s: %v", sockPath, err)
 	}
+	if rec.Type == RecordEnd {
+		var end EndMessage
+		_ = DecodeJSONRecord(rec.Body, &end)
+		_ = conn.Close()
+		code := end.Code
+		if code == "" {
+			code = envelope.CodePreempted
+		}
+		return nil, envelope.New(code, "%s", end.Message)
+	}
 	if rec.Type != RecordHello {
 		_ = conn.Close()
 		return nil, envelope.New(envelope.CodeInternal, "expected screen hello record, got type 0x%02x", rec.Type)
@@ -160,7 +170,12 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 		if rerr != nil {
 			return 0, envelope.New(envelope.CodeInternal, "read screen echo ack: %v", rerr)
 		}
-		if rec.Type == RecordAck {
+		if rec.Type == RecordHello {
+			var h HelloMessage
+			if DecodeJSONRecord(rec.Body, &h) == nil {
+				c.hello = h
+			}
+		} else if rec.Type == RecordAck {
 			var ack AckMessage
 			if derr := DecodeJSONRecord(rec.Body, &ack); derr == nil && ack.EchoNonce == nonce {
 				return time.Since(start), nil

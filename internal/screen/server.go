@@ -23,10 +23,7 @@ type SocketServerConfig struct {
 	ExplicitSocketPath string
 }
 
-// SocketServer exposes a Session speaking `device-slot-screen/1` over a 0600
-// AF_UNIX `screen.sock` inside the 0500 per-lease directory (v0.5.0 spec §3.1, §3.5).
-type SocketServer struct {
-	session   *Session
+type unixConnServer struct {
 	stateDir  string
 	leaseID   string
 	ownDir    bool
@@ -40,90 +37,163 @@ type SocketServer struct {
 	wg        sync.WaitGroup
 }
 
-// StartSocketServer binds `screen.sock` (0600) inside the per-lease directory
-// (locked to 0500 before returning) and serves `device-slot-screen/1` clients.
-func StartSocketServer(cfg SocketServerConfig) (*SocketServer, error) {
-	if cfg.Session == nil {
-		return nil, envelope.New(envelope.CodeInternal, "screen socket server requires a Session")
-	}
-
-	var (
-		sockPath string
-		leaseDir string
-		ownDir   bool
-	)
-	if cfg.ExplicitSocketPath != "" {
-		sockPath = cfg.ExplicitSocketPath
-	} else {
-		if cfg.StateDir == "" || cfg.LeaseID == "" {
-			return nil, envelope.New(envelope.CodeInvalidInput, "screen socket server requires StateDir and LeaseID")
-		}
-		var err error
-		leaseDir, err = store.CreateLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
-		if err != nil {
-			return nil, err
-		}
-		ownDir = true
-		sockPath = filepath.Join(leaseDir, "screen.sock")
-	}
-
-	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
-		if ownDir {
-			_ = store.RemoveLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
-		}
-		return nil, envelope.New(
-			envelope.CodeInvalidInput,
-			"screen unix socket path %q is %d bytes (macOS limit %d); set a shorter DEVICE_SLOT_STATE_DIR",
-			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
-		)
-	}
-
-	_ = os.Remove(sockPath)
-	// Strictly AF_UNIX — never TCP/UDP/HTTP (archtest enforced).
-	ln, err := net.Listen("unix", sockPath)
+func startUnixConnServer(stateDir, leaseID, explicitPath string) (*unixConnServer, error) {
+	sockPath, ownDir, ln, err := bindScreenUnixSocket(stateDir, leaseID, explicitPath)
 	if err != nil {
-		if ownDir {
-			_ = store.RemoveLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
-		}
-		return nil, envelope.New(envelope.CodeInternal, "listen screen socket %s: %v", sockPath, err)
+		return nil, err
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		if ownDir {
-			_ = store.RemoveLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
-		}
-		return nil, envelope.New(envelope.CodeInternal, "chmod screen socket %s: %v", sockPath, err)
-	}
-	if ownDir {
-		if err := os.Chmod(leaseDir, 0o500); err != nil {
-			_ = ln.Close()
-			_ = store.RemoveLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
-			return nil, envelope.New(envelope.CodeInternal, "chmod lease socket dir %s to 0500: %v", leaseDir, err)
-		}
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := &SocketServer{
-		session:  cfg.Session,
-		stateDir: cfg.StateDir,
-		leaseID:  cfg.LeaseID,
+	return &unixConnServer{
+		stateDir: stateDir,
+		leaseID:  leaseID,
 		ownDir:   ownDir,
 		sockPath: sockPath,
 		ln:       ln,
 		ctx:      ctx,
 		cancel:   cancel,
 		conns:    map[net.Conn]struct{}{},
-	}
-
-	srv.wg.Add(2)
-	go srv.acceptLoop()
-	go srv.watchSessionDone()
-	return srv, nil
+	}, nil
 }
 
 // SocketPath returns the bound AF_UNIX `screen.sock` path.
-func (s *SocketServer) SocketPath() string { return s.sockPath }
+func (u *unixConnServer) SocketPath() string { return u.sockPath }
+
+func stopUnixConnServer(u *unixConnServer) {
+	_ = u.ln.Close()
+	u.connsMu.Lock()
+	for c := range u.conns {
+		_ = c.SetDeadline(time.Unix(1, 0))
+		_ = c.Close()
+	}
+	u.connsMu.Unlock()
+}
+
+func closeUnixConnServer(u *unixConnServer, beforeStop func()) error {
+	u.closeOnce.Do(func() {
+		u.cancel()
+		if beforeStop != nil {
+			beforeStop()
+		}
+		stopUnixConnServer(u)
+		u.wg.Wait()
+		removeScreenUnixSocket(u.stateDir, u.leaseID, u.sockPath, u.ownDir)
+	})
+	return nil
+}
+
+func runUnixConnAccept(u *unixConnServer, handle func(net.Conn)) {
+	defer u.wg.Done()
+	for {
+		conn, err := u.ln.Accept()
+		if err != nil {
+			return
+		}
+		u.connsMu.Lock()
+		if u.ctx.Err() != nil {
+			u.connsMu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		u.conns[conn] = struct{}{}
+		u.connsMu.Unlock()
+
+		u.wg.Add(1)
+		go func(nc net.Conn) {
+			defer u.wg.Done()
+			defer func() {
+				u.connsMu.Lock()
+				delete(u.conns, nc)
+				u.connsMu.Unlock()
+				_ = nc.Close()
+			}()
+			handle(nc)
+		}(conn)
+	}
+}
+
+// SocketServer exposes a Session speaking `device-slot-screen/1` over a 0600
+// AF_UNIX `screen.sock` inside the 0500 per-lease directory (v0.5.0 spec §3.1, §3.5).
+type SocketServer struct {
+	*unixConnServer
+	session *Session
+}
+
+func bindScreenUnixSocket(stateDir, leaseID, explicitPath string) (sockPath string, ownDir bool, ln net.Listener, err error) {
+	var leaseDir string
+	if explicitPath != "" {
+		sockPath = explicitPath
+	} else {
+		if stateDir == "" || leaseID == "" {
+			return "", false, nil, envelope.New(envelope.CodeInvalidInput, "screen socket requires StateDir and LeaseID")
+		}
+		leaseDir, err = store.CreateLeaseSocketDir(stateDir, leaseID)
+		if err != nil {
+			return "", false, nil, err
+		}
+		ownDir = true
+		sockPath = filepath.Join(leaseDir, "screen.sock")
+	}
+	cleanup := func() {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		_ = os.Remove(sockPath)
+		if ownDir {
+			_ = store.RemoveLeaseSocketDir(stateDir, leaseID)
+		}
+	}
+	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
+		cleanup()
+		return "", false, nil, envelope.New(
+			envelope.CodeInvalidInput,
+			"screen unix socket path %q is %d bytes (macOS limit %d); set a shorter DEVICE_SLOT_STATE_DIR",
+			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
+		)
+	}
+	_ = os.Remove(sockPath)
+	// Strictly AF_UNIX — never TCP/UDP/HTTP (archtest enforced).
+	ln, err = net.Listen("unix", sockPath)
+	if err != nil {
+		cleanup()
+		return "", false, nil, envelope.New(envelope.CodeInternal, "listen screen socket %s: %v", sockPath, err)
+	}
+	if err = os.Chmod(sockPath, 0o600); err != nil {
+		cleanup()
+		return "", false, nil, envelope.New(envelope.CodeInternal, "chmod screen socket %s: %v", sockPath, err)
+	}
+	if ownDir {
+		if err = os.Chmod(leaseDir, 0o500); err != nil {
+			cleanup()
+			return "", false, nil, envelope.New(envelope.CodeInternal, "chmod lease socket dir %s to 0500: %v", leaseDir, err)
+		}
+	}
+	return sockPath, ownDir, ln, nil
+}
+
+func removeScreenUnixSocket(stateDir, leaseID, sockPath string, ownDir bool) {
+	if ownDir {
+		_ = store.RemoveLeaseSocketDir(stateDir, leaseID)
+	} else {
+		_ = os.Remove(sockPath)
+	}
+}
+
+// StartSocketServer binds `screen.sock` (0600) inside the per-lease directory
+// (locked to 0500 before returning) and serves `device-slot-screen/1` clients.
+func StartSocketServer(cfg SocketServerConfig) (*SocketServer, error) {
+	if cfg.Session == nil {
+		return nil, envelope.New(envelope.CodeInternal, "screen socket server requires a Session")
+	}
+	u, err := startUnixConnServer(cfg.StateDir, cfg.LeaseID, cfg.ExplicitSocketPath)
+	if err != nil {
+		return nil, err
+	}
+	srv := &SocketServer{unixConnServer: u, session: cfg.Session}
+	srv.wg.Add(2)
+	go runUnixConnAccept(srv.unixConnServer, func(nc net.Conn) { handleSocketConn(srv, nc) })
+	go watchSocketSessionDone(srv)
+	return srv, nil
+}
 
 // WaitDrain closes the listener and waits up to d for active connections to
 // finish flushing RecordEnd frames before Close force-closes remaining sockets.
@@ -141,74 +211,24 @@ func (s *SocketServer) WaitDrain(d time.Duration) {
 	}
 }
 
-func (s *SocketServer) watchSessionDone() {
+func watchSocketSessionDone(s *SocketServer) {
 	defer s.wg.Done()
 	select {
 	case <-s.session.Done():
 		s.WaitDrain(250 * time.Millisecond)
-		s.stopListenerAndConns()
+		stopUnixConnServer(s.unixConnServer)
 	case <-s.ctx.Done():
 	}
-}
-
-func (s *SocketServer) stopListenerAndConns() {
-	_ = s.ln.Close()
-	s.connsMu.Lock()
-	for c := range s.conns {
-		_ = c.SetDeadline(time.Unix(1, 0))
-		_ = c.Close()
-	}
-	s.connsMu.Unlock()
 }
 
 // Close stops accepting clients, closes active connections, unlinks
 // `screen.sock` (and removes the owned lease socket directory when created by
 // StartSocketServer), and joins all handler goroutines.
 func (s *SocketServer) Close() error {
-	s.closeOnce.Do(func() {
-		s.cancel()
-		s.stopListenerAndConns()
-		s.wg.Wait()
-		if s.ownDir {
-			_ = store.RemoveLeaseSocketDir(s.stateDir, s.leaseID)
-		} else {
-			_ = os.Remove(s.sockPath)
-		}
-	})
-	return nil
+	return closeUnixConnServer(s.unixConnServer, nil)
 }
 
-func (s *SocketServer) acceptLoop() {
-	defer s.wg.Done()
-	for {
-		conn, err := s.ln.Accept()
-		if err != nil {
-			return
-		}
-		s.connsMu.Lock()
-		if s.ctx.Err() != nil {
-			s.connsMu.Unlock()
-			_ = conn.Close()
-			return
-		}
-		s.conns[conn] = struct{}{}
-		s.connsMu.Unlock()
-
-		s.wg.Add(1)
-		go func(nc net.Conn) {
-			defer s.wg.Done()
-			defer func() {
-				s.connsMu.Lock()
-				delete(s.conns, nc)
-				s.connsMu.Unlock()
-				_ = nc.Close()
-			}()
-			s.handleConn(nc)
-		}(conn)
-	}
-}
-
-func (s *SocketServer) handleConn(conn net.Conn) {
+func handleSocketConn(s *SocketServer, conn net.Conn) {
 	// Peek optional first client control message (e.g. {"op":"shot"} or
 	// {"op":"stream"}) within a short window; if client is input-only or
 	// immediately starts reading video, default cleanly.

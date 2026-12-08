@@ -28,6 +28,11 @@ func TestEmbeddedJarPinnedSHA256AndNotice(t *testing.T) {
 	if len(jar) != PinnedJarSize {
 		t.Fatalf("jar size = %d, want %d", len(jar), PinnedJarSize)
 	}
+	if onDisk, err := os.ReadFile("assets/scrcpy-server-v5.0.1"); err != nil {
+		t.Fatalf("read assets/scrcpy-server-v5.0.1: %v", err)
+	} else if !bytes.Equal(jar, onDisk) {
+		t.Fatalf("decompressed embedded jar differs from assets/scrcpy-server-v5.0.1")
+	}
 	if !strings.Contains(EmbeddedNotice, "Apache License, Version 2.0") || !strings.Contains(EmbeddedNotice, PinnedJarSHA256) {
 		t.Fatalf("EmbeddedNotice missing Apache-2.0 attribution or pinned SHA-256")
 	}

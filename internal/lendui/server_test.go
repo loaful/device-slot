@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -2168,4 +2170,179 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
 func jsonNumber(v uint64) string {
 	b, _ := json.Marshal(v)
 	return string(bytes.TrimSpace(b))
+}
+
+func TestLendUIAllFourRightsCopyAndSubsetEnforcement(t *testing.T) {
+	// 1. Verify assets/app.js truthfully describes all four rights tiers in both
+	//    EN and ZH, explicitly stating that debug grants shell and view/interact
+	//    forbid ADB shell and clipboard.
+	rawJS, err := os.ReadFile(filepath.Join("assets", "app.js"))
+	if err != nil {
+		t.Fatalf("read assets/app.js: %v", err)
+	}
+	js := string(rawJS)
+	for _, want := range []string{
+		"rightsDebug:",
+		"rightsInteract:",
+		"rightsView:",
+		"rightsInfo:",
+		"grants shell so caller can push/run binaries",
+		"live screen video plus touch/key/text/scroll input; no clipboard, no ADB shell",
+		"live screen video only; no input injection, no ADB shell",
+		"授予 shell 权限",
+		"btnGrantView:",
+		"btnGrantInteract:",
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("assets/app.js missing truthful rights copy %q", want)
+		}
+	}
+
+	// 2. Verify Server accepts valid view and interact grants and enforces
+	//    the spec §3.3 partial order (view ⊂ interact ⊂ debug; info ⊄ view/interact).
+	for _, tc := range []struct {
+		name      string
+		requested lend.Rights
+		grant     lend.Rights
+		wantCode  int
+	}{
+		{name: "view_exact", requested: lend.RightsView, grant: lend.RightsView, wantCode: http.StatusOK},
+		{name: "interact_exact", requested: lend.RightsInteract, grant: lend.RightsInteract, wantCode: http.StatusOK},
+		{name: "interact_downgrade_to_view", requested: lend.RightsInteract, grant: lend.RightsView, wantCode: http.StatusOK},
+		{name: "view_escalate_to_interact_refused", requested: lend.RightsView, grant: lend.RightsInteract, wantCode: http.StatusBadRequest},
+		{name: "view_to_info_incomparable_refused", requested: lend.RightsView, grant: lend.RightsInfo, wantCode: http.StatusBadRequest},
+		{name: "info_to_view_incomparable_refused", requested: lend.RightsInfo, grant: lend.RightsView, wantCode: http.StatusBadRequest},
+		{name: "full_unknown_refused", requested: lend.RightsDebug, grant: lend.Rights("full"), wantCode: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := lend.DeviceOption{Serial: "USB-UI-1", State: "device", Model: "Pixel_8", TransportID: 1}
+			prompt := lend.ConsentPrompt{
+				RID:               "0123456789abcdef0123456789abcdef",
+				Broker:            "https://broker.example/slot",
+				CallerFingerprint: "0123456789abcdef",
+				CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+				RequestedRights:   tc.requested,
+				RequestedTTL:      10 * time.Minute,
+				MaxGrantTTL:       10 * time.Minute,
+				OfferExpiresAt:    time.Date(2026, 12, 8, 12, 5, 0, 0, time.UTC),
+				Devices:           []lend.DeviceOption{dev},
+			}
+			srv, err := lendui.Start(lendui.Config{
+				Prompt: prompt,
+				Now:    func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			decCh := make(chan lendui.Decision, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				dec, _ := srv.WaitDecision(ctx)
+				decCh <- dec
+			}()
+
+			client := &http.Client{Timeout: 3 * time.Second}
+			launchURL, err := srv.MintLaunchURL()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bootTok := extractBootFromURL(t, launchURL, srv.Host())
+			tok := exchangeBoot(t, client, srv, bootTok)
+
+			req, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+			req.Header.Set(lendui.HeaderSessionToken, tok)
+			stResp, gerr := client.Do(req)
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			var st struct {
+				Phase   string `json:"phase"`
+				Devices []struct {
+					Serial         string `json:"serial"`
+					SelectionToken string `json:"selection_token"`
+				} `json:"devices"`
+			}
+			_ = json.NewDecoder(stResp.Body).Decode(&st)
+			stResp.Body.Close()
+			if st.Phase != "pending" || len(st.Devices) != 1 || st.Devices[0].SelectionToken == "" {
+				t.Fatalf("unexpected pending state: %+v", st)
+			}
+			selToken := st.Devices[0].SelectionToken
+
+			body := fmt.Sprintf(`{"serial":"USB-UI-1","selection_token":%q,"rights":%q,"ttl_sec":300}`, selToken, string(tc.grant))
+			postReq, _ := http.NewRequest(http.MethodPost, srv.Origin()+"/api/grant", strings.NewReader(body))
+			postReq.Header.Set(lendui.HeaderSessionToken, tok)
+			postReq.Header.Set("Origin", srv.Origin())
+			postReq.Header.Set("Sec-Fetch-Site", "same-origin")
+			postReq.Header.Set("Content-Type", "application/json")
+			resp, perr := client.Do(postReq)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.wantCode {
+				t.Fatalf("POST /api/grant(%s -> %s) status=%d want %d", tc.requested, tc.grant, resp.StatusCode, tc.wantCode)
+			}
+			if tc.wantCode == http.StatusOK {
+				dec := <-decCh
+				if dec.Selection.Action != lend.ActionGrant || dec.Selection.Rights != tc.grant {
+					t.Fatalf("got decision %+v, want grant %q", dec, tc.grant)
+				}
+			}
+		})
+	}
+}
+
+func TestEmbeddedAssetsMatchSources(t *testing.T) {
+	srv, err := lendui.Start(lendui.Config{
+		Prompt: lend.ConsentPrompt{
+			RID:               "0123456789abcdef0123456789abcdef",
+			Broker:            "https://broker.example/slot",
+			CallerFingerprint: "0123456789abcdef",
+			CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+			RequestedRights:   lend.RightsView,
+			RequestedTTL:      5 * time.Minute,
+			MaxGrantTTL:       5 * time.Minute,
+			OfferExpiresAt:    time.Date(2026, 12, 8, 12, 5, 0, 0, time.UTC),
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	cases := []struct {
+		urlPath  string
+		filePath string
+	}{
+		{"/", "assets/index.html"},
+		{"/app.js", "assets/app.js"},
+		{"/app.css", "assets/app.css"},
+	}
+	for _, tc := range cases {
+		want, err := os.ReadFile(tc.filePath)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.filePath, err)
+		}
+		resp, err := client.Get(srv.Origin() + tc.urlPath)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.urlPath, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body %s: %v", tc.urlPath, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d", tc.urlPath, resp.StatusCode)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("embedded assets/bundle.gz drifted from %s (got %d bytes, want %d bytes)", tc.filePath, len(got), len(want))
+		}
+	}
 }
