@@ -117,12 +117,14 @@ func Start(cfg Config) (*Server, error) {
 	if meta.Serial == "" || meta.LeaseID == "" {
 		return nil, envelope.New(envelope.CodeInvalidInput, "adb adapter requires non-empty lease id and serial")
 	}
-	if cfg.Policy.Profile == "" {
-		if meta.Profile != "" {
-			cfg.Policy.Profile = meta.Profile
-		} else {
-			cfg.Policy.Profile = adbproto.ProfileFull
-		}
+	if !adbproto.ValidProfile(cfg.Policy.Profile) {
+		return nil, envelope.New(envelope.CodeInvalidInput, "adb adapter requires a valid explicit policy profile, got %q", cfg.Policy.Profile)
+	}
+	if !adbproto.ValidProfile(meta.Profile) {
+		return nil, envelope.New(envelope.CodeInvalidInput, "adb adapter requires a valid explicit lease profile, got %q", meta.Profile)
+	}
+	if meta.Profile != cfg.Policy.Profile {
+		return nil, envelope.New(envelope.CodeInvalidInput, "adb adapter policy profile %q does not match lease profile %q", cfg.Policy.Profile, meta.Profile)
 	}
 
 	leaseDir := store.LeaseSocketDir(cfg.StateDir, meta.LeaseID)
@@ -391,6 +393,19 @@ func (s *Server) handleConn(conn net.Conn) {
 				_ = adbproto.WriteOKAYData(conn, strings.Join(feats, ","))
 				return
 			case adbproto.HostGetState:
+				if s.policy.Profile == adbproto.ProfileInfo {
+					info, ierr := s.session.DeviceInfo(ctx)
+					if ierr != nil {
+						_ = adbproto.WriteFAIL(conn, ierr.Error())
+						return
+					}
+					state := info.State
+					if state == "" {
+						state = "unknown"
+					}
+					_ = adbproto.WriteOKAYData(conn, state)
+					return
+				}
 				_ = adbproto.WriteOKAYData(conn, "device")
 				return
 			case adbproto.HostGetSerialNo:

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,9 +54,22 @@ type Client interface {
 }
 
 // Runner executes real local adb binaries. Environ, when non-empty, pins the
-// subprocess environment so tests stay hermetic.
+// subprocess environment so tests stay hermetic. SystemSearchDirs optionally
+// lists extra directories (such as Homebrew bin dirs for GUI-launched
+// processes with a stripped PATH) searched after PATH and standard SDK paths;
+// it is empty in the zero value so tests stay hermetic (v0.3.0 spec §8).
 type Runner struct {
-	Environ []string
+	Environ          []string
+	SystemSearchDirs []string
+}
+
+// DefaultSystemSearchDirs returns the standard system package-manager bin
+// directories searched when a GUI-launched process inherits a stripped PATH.
+func DefaultSystemSearchDirs() []string {
+	if runtime.GOOS == "darwin" {
+		return []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	}
+	return []string{"/usr/local/bin"}
 }
 
 // Port resolves and validates DEVICE_SLOT_ADB_PORT / ADB_SLOT_ADB_PORT.
@@ -88,7 +102,8 @@ func Port(legacy bool, getenv func(string) string) (string, error) {
 //  4. $ANDROID_SDK_ROOT/platform-tools/adb
 //  5. ~/Library/Android/sdk/platform-tools/adb
 //  6. ~/Android/Sdk/platform-tools/adb
-func (Runner) FindBinary(getenv func(string) string, home string) (string, error) {
+//  7. <dir>/adb for each dir in r.SystemSearchDirs (empty in the zero value)
+func (r Runner) FindBinary(getenv func(string) string, home string) (string, error) {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
@@ -125,6 +140,11 @@ func (Runner) FindBinary(getenv func(string) string, home string) (string, error
 			filepath.Join(home, "Library", "Android", "sdk", "platform-tools", "adb"),
 			filepath.Join(home, "Android", "Sdk", "platform-tools", "adb"),
 		)
+	}
+	for _, dir := range r.SystemSearchDirs {
+		if strings.TrimSpace(dir) != "" {
+			candidates = append(candidates, filepath.Join(dir, "adb"))
+		}
 	}
 	for _, cand := range candidates {
 		if isExecutableFile(cand) {

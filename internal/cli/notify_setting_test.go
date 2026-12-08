@@ -7,7 +7,7 @@ import (
 )
 
 // TestProviderNotifySetting: `provider setup --notify` saves auto or off,
-// `provider serve` takes the flag over config over the built-in auto, and
+// `provider serve` takes the flag over config over the built-in off, and
 // any other value is refused before anything is written.
 func TestProviderNotifySetting(t *testing.T) {
 	state, home := shortCLIDir(t, "ds-notify-st-"), shortCLIDir(t, "ds-notify-h-")
@@ -27,8 +27,17 @@ func TestProviderNotifySetting(t *testing.T) {
 		}
 		return r.Data.Notify
 	}
+	if got := serveNotify(); got != "off" {
+		t.Fatalf("built-in notify %q, want off", got)
+	}
+	if got := serveNotify("--notify", "auto"); got != "auto" {
+		t.Fatalf("--notify auto over the built-in default: %q", got)
+	}
+	if code, out, _ := runNativeCLI(t, state, home, nil, "--json", "provider", "setup", "--notify", "auto"); code != 0 {
+		t.Fatalf("setup --notify auto: %d %s", code, out)
+	}
 	if got := serveNotify(); got != "auto" {
-		t.Fatalf("built-in notify %q, want auto", got)
+		t.Fatalf("notify from config %q, want auto", got)
 	}
 	if code, out, _ := runNativeCLI(t, state, home, nil, "--json", "provider", "setup", "--notify", "sometimes"); code != 2 || !strings.Contains(out, "invalid_input") {
 		t.Fatalf("setup --notify sometimes: %d %s", code, out)
@@ -48,7 +57,7 @@ func TestProviderNotifySetting(t *testing.T) {
 	if code, out, _ := runNativeCLI(t, state, home, nil, "--json", "provider", "setup", "--unset", "notify"); code != 0 {
 		t.Fatalf("setup --unset notify: %d %s", code, out)
 	}
-	if got := serveNotify(); got != "auto" {
-		t.Fatalf("notify after unset %q, want auto", got)
+	if got := serveNotify(); got != "off" {
+		t.Fatalf("notify after unset %q, want off", got)
 	}
 }

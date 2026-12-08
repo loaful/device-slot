@@ -41,6 +41,9 @@ type Request struct {
 	SignalGrace time.Duration
 	// Signals optionally overrides OS SIGINT/SIGTERM subscription in tests.
 	Signals <-chan os.Signal
+	// OnStart, when non-nil, is invoked immediately after cmd.Start() succeeds
+	// and before waiting for the child to exit.
+	OnStart func()
 }
 
 // ResolveExecutable checks that cmdName resolves to an executable regular file
@@ -109,6 +112,9 @@ func Run(resolvedPath string, req Request, cleanup func() error) (int, error) {
 			_ = cleanup()
 		}
 		return 1, envelope.New(envelope.CodeInternal, "start %q: %v", req.Command[0], err)
+	}
+	if req.OnStart != nil {
+		req.OnStart()
 	}
 
 	waitCh := make(chan error, 1)

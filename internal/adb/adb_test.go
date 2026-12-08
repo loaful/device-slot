@@ -94,6 +94,49 @@ func TestFindBinaryFallbackOrder(t *testing.T) {
 	}
 }
 
+func TestFindBinarySystemSearchDirs(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	brewBin := filepath.Join(tmp, "homebrew", "bin")
+	brewADB := filepath.Join(brewBin, "adb")
+	makeExecFile(t, brewADB)
+
+	// Zero-value Runner keeps SystemSearchDirs empty so tests stay hermetic.
+	var zero Runner
+	if len(zero.SystemSearchDirs) != 0 {
+		t.Fatalf("zero Runner.SystemSearchDirs = %v, want empty", zero.SystemSearchDirs)
+	}
+	if _, err := zero.FindBinary(func(string) string { return "" }, home); err == nil || envelope.As(err).Code != envelope.CodeAdbUnavailable {
+		t.Fatalf("zero Runner without PATH got %v, want adb_unavailable", err)
+	}
+
+	// Runner with SystemSearchDirs locates adb under a stripped GUI PATH.
+	guiRunner := Runner{SystemSearchDirs: []string{brewBin}}
+	got, err := guiRunner.FindBinary(func(k string) string {
+		if k == "PATH" {
+			return "/usr/bin:/bin"
+		}
+		return ""
+	}, home)
+	if err != nil || got != brewADB {
+		t.Fatalf("guiRunner FindBinary = (%q, %v), want %q", got, err, brewADB)
+	}
+
+	// Explicit PATH still takes precedence over SystemSearchDirs.
+	pathBin := filepath.Join(tmp, "custom-path")
+	pathADB := filepath.Join(pathBin, "adb")
+	makeExecFile(t, pathADB)
+	got, err = guiRunner.FindBinary(func(k string) string {
+		if k == "PATH" {
+			return pathBin
+		}
+		return ""
+	}, home)
+	if err != nil || got != pathADB {
+		t.Fatalf("PATH precedence over SystemSearchDirs = (%q, %v), want %q", got, err, pathADB)
+	}
+}
+
 func TestParseAndDiscoverSlotsOrdering(t *testing.T) {
 	out := "* daemon not running; starting now at tcp:5039\n" +
 		"* daemon started successfully\n" +

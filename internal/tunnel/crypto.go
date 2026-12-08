@@ -41,6 +41,122 @@ const (
 // generation before admitting or decrypting a tunnel frame (spec §4, X1).
 type FenceCheck func(leaseID string, fence uint64) error
 
+// DeadlineCheck verifies that the lease has not expired on either the wall
+// clock or the monotonic clock before reading or writing any tunnel frame
+// (v0.3.0 spec §8).
+type DeadlineCheck func() error
+
+func runDeadlineCheck(fn DeadlineCheck) error {
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// DualDeadline tracks a lease or offer deadline on BOTH the wall clock
+// (stripped of any monotonic reading so OS sleep/wake jumps are caught) AND
+// the monotonic clock (catching backward wall-clock steps).
+type DualDeadline struct {
+	leaseID     string
+	expiresWall time.Time
+	createdAt   time.Time
+	createdMono time.Duration
+	ttl         time.Duration
+	nowWall     func() time.Time
+	nowMono     func() time.Duration
+}
+
+// NewDualDeadline builds a wall+monotonic deadline bounded by both expiresWall
+// and ttl elapsed from creation. nowWall and nowMono default to time.Now().
+func NewDualDeadline(leaseID string, expiresWall time.Time, ttl time.Duration, nowWall func() time.Time, nowMono func() time.Duration) *DualDeadline {
+	if nowWall == nil {
+		nowWall = time.Now
+	}
+	created := nowWall()
+	var createdMono time.Duration
+	if nowMono != nil {
+		createdMono = nowMono()
+	}
+	wall := expiresWall.UTC().Round(0)
+	if ttl <= 0 && !wall.IsZero() {
+		ttl = wall.Sub(created.UTC().Round(0))
+	}
+	return &DualDeadline{
+		leaseID:     leaseID,
+		expiresWall: wall,
+		createdAt:   created,
+		createdMono: createdMono,
+		ttl:         ttl,
+		nowWall:     nowWall,
+		nowMono:     nowMono,
+	}
+}
+
+// IsExpired reports whether either the wall-clock deadline or the monotonic
+// elapsed TTL has been reached.
+func (d *DualDeadline) IsExpired() bool {
+	if d == nil || d.expiresWall.IsZero() {
+		return false
+	}
+	now := d.nowWall()
+	if !now.UTC().Round(0).Before(d.expiresWall) {
+		return true
+	}
+	if d.ttl > 0 {
+		var elapsed time.Duration
+		if d.nowMono != nil {
+			elapsed = d.nowMono() - d.createdMono
+		} else {
+			elapsed = now.Sub(d.createdAt)
+		}
+		if elapsed >= d.ttl {
+			return true
+		}
+	}
+	return false
+}
+
+// Remaining returns the smaller of the remaining wall-clock and monotonic
+// durations, or 0 once expired.
+func (d *DualDeadline) Remaining() time.Duration {
+	if d == nil || d.expiresWall.IsZero() {
+		return 0
+	}
+	now := d.nowWall()
+	wallRem := d.expiresWall.Sub(now.UTC().Round(0))
+	if wallRem <= 0 {
+		return 0
+	}
+	rem := wallRem
+	if d.ttl > 0 {
+		var elapsed time.Duration
+		if d.nowMono != nil {
+			elapsed = d.nowMono() - d.createdMono
+		} else {
+			elapsed = now.Sub(d.createdAt)
+		}
+		monoRem := d.ttl - elapsed
+		if monoRem < rem {
+			rem = monoRem
+		}
+	}
+	if rem <= 0 {
+		return 0
+	}
+	return rem
+}
+
+// Check returns CodeLeaseExpired if the deadline has passed on either clock.
+func (d *DualDeadline) Check() error {
+	if d.IsExpired() {
+		if d.leaseID != "" {
+			return envelope.New(envelope.CodeLeaseExpired, "lease %s expired", d.leaseID)
+		}
+		return envelope.New(envelope.CodeLeaseExpired, "lease deadline expired")
+	}
+	return nil
+}
+
 // CallerAuth carries the caller's cryptographic credentials for the end-to-end
 // tunnel handshake. Exactly one of Ed25519Priv (enrolled principal) or
 // DisklessX25519Priv (memory-only approved request key) must be populated.
@@ -54,14 +170,18 @@ type CallerAuth struct {
 	// Host Ed25519 public key (pinned host identity for enrolled callers, or
 	// the SAS-bound host public key for diskless approval, S1-03).
 	ExpectedHostPub ed25519.PublicKey
+	// CheckDeadline optionally enforces wall+monotonic deadline expiry before
+	// every read and write frame on the caller side (v0.3.0 spec §8).
+	CheckDeadline DeadlineCheck
 }
 
 // HostAuth carries the host's cryptographic credentials for one live lease.
 type HostAuth struct {
-	Ticket      *Ticket
-	HostPriv    ed25519.PrivateKey
-	HostEphPriv *ecdh.PrivateKey
-	CheckFence  FenceCheck
+	Ticket        *Ticket
+	HostPriv      ed25519.PrivateKey
+	HostEphPriv   *ecdh.PrivateKey
+	CheckFence    FenceCheck
+	CheckDeadline DeadlineCheck
 }
 
 type wsClientHello struct {
@@ -306,6 +426,11 @@ func handshakeCallerFrame(
 	streamID uint32,
 	now time.Time,
 ) (*EncryptedConn, error) {
+	if auth.CheckDeadline != nil {
+		if err := auth.CheckDeadline(); err != nil {
+			return nil, err
+		}
+	}
 	if err := VerifyTicket(ticket, auth.ExpectedHostPub, now); err != nil {
 		return nil, err
 	}
@@ -374,13 +499,22 @@ func handshakeCallerFrame(
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "marshal client hello: %v", err)
 	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
+	}
 	if err := fc.WriteMessage(hsCtx, rawHello); err != nil {
 		return nil, envelope.New(envelope.CodeBrokerUnreachable, "write tunnel client hello: %v", err)
 	}
 
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
+	}
 	rawSrv, err := fc.ReadMessage(hsCtx)
 	if err != nil {
 		return nil, wrapHandshakeReadErr("read tunnel server hello", err)
+	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
 	}
 	var srvHello wsServerHello
 	if err := json.Unmarshal(rawSrv, &srvHello); err != nil {
@@ -426,11 +560,17 @@ func handshakeCallerFrame(
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "marshal client confirm: %v", err)
 	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
+	}
 	if err := fc.WriteMessage(hsCtx, rawConfirm); err != nil {
 		return nil, envelope.New(envelope.CodeBrokerUnreachable, "write tunnel client confirm: %v", err)
 	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
+	}
 
-	return newEncryptedConn(fc, ticket.LeaseID, ticket.Fence, streamID, keys.c2hKey, keys.h2cKey, nil)
+	return newEncryptedConn(fc, ticket.LeaseID, ticket.Fence, streamID, keys.c2hKey, keys.h2cKey, nil, auth.CheckDeadline)
 }
 
 // HandshakeHost verifies an inbound caller tunnel handshake against HostAuth
@@ -471,6 +611,11 @@ func handshakeHostFrame(
 	if auth.Ticket == nil || auth.HostEphPriv == nil || len(auth.HostPriv) != ed25519.PrivateKeySize {
 		return nil, envelope.New(envelope.CodeInternal, "incomplete host tunnel auth")
 	}
+	if auth.CheckDeadline != nil {
+		if err := auth.CheckDeadline(); err != nil {
+			return nil, err
+		}
+	}
 	if auth.CheckFence != nil {
 		if err := auth.CheckFence(auth.Ticket.LeaseID, auth.Ticket.Fence); err != nil {
 			return nil, err
@@ -484,6 +629,9 @@ func handshakeHostFrame(
 	rawHello, err := fc.ReadMessage(hsCtx)
 	if err != nil {
 		return nil, wrapHandshakeReadErr("read tunnel client hello", err)
+	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
 	}
 	var hello wsClientHello
 	if err := json.Unmarshal(rawHello, &hello); err != nil {
@@ -575,13 +723,22 @@ func handshakeHostFrame(
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "marshal server hello: %v", err)
 	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
+	}
 	if err := fc.WriteMessage(hsCtx, rawSrv); err != nil {
 		return nil, envelope.New(envelope.CodeBrokerUnreachable, "write tunnel server hello: %v", err)
 	}
 
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
+	}
 	rawConfirm, err := fc.ReadMessage(hsCtx)
 	if err != nil {
 		return nil, wrapHandshakeReadErr("read tunnel client confirm", err)
+	}
+	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
+		return nil, err
 	}
 	var confirm wsClientConfirm
 	if err := json.Unmarshal(rawConfirm, &confirm); err != nil {
@@ -596,7 +753,12 @@ func handshakeHostFrame(
 		}
 	}
 
-	return newEncryptedConn(fc, auth.Ticket.LeaseID, auth.Ticket.Fence, streamID, keys.h2cKey, keys.c2hKey, auth.CheckFence)
+	if auth.CheckDeadline != nil {
+		if err := auth.CheckDeadline(); err != nil {
+			return nil, err
+		}
+	}
+	return newEncryptedConn(fc, auth.Ticket.LeaseID, auth.Ticket.Fence, streamID, keys.h2cKey, keys.c2hKey, auth.CheckFence, auth.CheckDeadline)
 }
 
 type derivedKeys struct {
@@ -675,11 +837,12 @@ func computeHMAC(key, msg []byte) []byte {
 // nonces, (lease_id, fence) authenticated headers, strict monotonic replay
 // rejection, and half-close EOF frames.
 type EncryptedConn struct {
-	fc         frameConn
-	leaseID    string
-	fence      uint64
-	streamID   uint32
-	checkFence FenceCheck
+	fc            frameConn
+	leaseID       string
+	fence         uint64
+	streamID      uint32
+	checkFence    FenceCheck
+	checkDeadline DeadlineCheck
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -706,6 +869,7 @@ func newEncryptedConn(
 	streamID uint32,
 	txKey, rxKey []byte,
 	checkFence FenceCheck,
+	checkDeadline DeadlineCheck,
 ) (*EncryptedConn, error) {
 	txBlock, err := aes.NewCipher(txKey)
 	if err != nil {
@@ -726,15 +890,16 @@ func newEncryptedConn(
 	ctx, cancel := context.WithCancel(context.Background())
 	fc.SetReadLimit(maxWireMessageSize)
 	return &EncryptedConn{
-		fc:         fc,
-		leaseID:    leaseID,
-		fence:      fence,
-		streamID:   streamID,
-		checkFence: checkFence,
-		ctx:        ctx,
-		cancel:     cancel,
-		txAEAD:     txAEAD,
-		rxAEAD:     rxAEAD,
+		fc:            fc,
+		leaseID:       leaseID,
+		fence:         fence,
+		streamID:      streamID,
+		checkFence:    checkFence,
+		checkDeadline: checkDeadline,
+		ctx:           ctx,
+		cancel:        cancel,
+		txAEAD:        txAEAD,
+		rxAEAD:        rxAEAD,
 	}, nil
 }
 
@@ -776,6 +941,12 @@ func makeNonce(streamID uint32, counter uint64) [12]byte {
 func (c *EncryptedConn) writeFrameLocked(ftype byte, payload []byte) error {
 	if c.closed.Load() {
 		return errors.New("tunnel connection closed")
+	}
+	if c.checkDeadline != nil {
+		if err := c.checkDeadline(); err != nil {
+			_ = c.Close()
+			return err
+		}
 	}
 	if c.checkFence != nil {
 		if err := c.checkFence(c.leaseID, c.fence); err != nil {
@@ -852,8 +1023,15 @@ func (c *EncryptedConn) Read(p []byte) (int, error) {
 		if c.closed.Load() {
 			return 0, io.EOF
 		}
-		// Recheck live fence even before draining already-decrypted rxBuf bytes
-		// so EncryptedConn itself never delivers post-revocation plaintext (S1-09).
+		// Recheck live deadline and fence even before draining already-decrypted
+		// rxBuf bytes so EncryptedConn itself never delivers post-expiry or
+		// post-revocation plaintext (S1-09, v0.3.0 spec §8).
+		if c.checkDeadline != nil {
+			if err := c.checkDeadline(); err != nil {
+				_ = c.Close()
+				return 0, err
+			}
+		}
 		if c.checkFence != nil {
 			if err := c.checkFence(c.leaseID, c.fence); err != nil {
 				_ = c.Close()
@@ -895,7 +1073,14 @@ func (c *EncryptedConn) Read(p []byte) (int, error) {
 			_ = c.Close()
 			return 0, envelope.New(envelope.CodeFenceMismatch, "tunnel frame lease/fence/stream mismatch (got %s/%d/%d, want %s/%d/%d)", lid, fence, sid, c.leaseID, c.fence, c.streamID)
 		}
-		// Authoritative live fence check BEFORE decrypting or delivering a single byte (spec §4, X1).
+		// Authoritative live deadline and fence check BEFORE decrypting or
+		// delivering a single byte (spec §4, X1, v0.3.0 spec §8).
+		if c.checkDeadline != nil {
+			if err := c.checkDeadline(); err != nil {
+				_ = c.Close()
+				return 0, err
+			}
+		}
 		if c.checkFence != nil {
 			if err := c.checkFence(lid, fence); err != nil {
 				_ = c.Close()

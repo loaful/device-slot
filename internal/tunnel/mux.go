@@ -123,6 +123,14 @@ type MuxConfig struct {
 	YamuxWindowSize uint32
 	DialData        DataChannelDialer
 	Now             func() time.Time
+	// PingInterval enables periodic WebSocket protocol Ping frames on the
+	// underlying data WebSocket (v0.3.0 spec §8). When a Pong does not arrive
+	// within PingGrace, the transport closes immediately. Zero disables pings.
+	PingInterval time.Duration
+	PingGrace    time.Duration
+	// CheckDeadline optionally attaches a wall+monotonic deadline guard before
+	// every tunnel frame (combined with any auth.CheckDeadline).
+	CheckDeadline DeadlineCheck
 }
 
 func (c MuxConfig) mode() MuxMode {
@@ -146,11 +154,28 @@ func (c MuxConfig) now() time.Time {
 	return time.Now()
 }
 
+func combineDeadlineCheck(a, b DeadlineCheck) DeadlineCheck {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	default:
+		return func() error {
+			if err := a(); err != nil {
+				return err
+			}
+			return b()
+		}
+	}
+}
+
 // DialCallerTransport connects the caller side of a lease's E2EE tunnel.
 func DialCallerTransport(ctx context.Context, ticket *Ticket, auth CallerAuth, cfg MuxConfig) (StreamTransport, error) {
 	if cfg.DialData == nil {
 		return nil, envelope.New(envelope.CodeInternal, "tunnel requires a DataChannelDialer")
 	}
+	auth.CheckDeadline = combineDeadlineCheck(auth.CheckDeadline, cfg.CheckDeadline)
 	switch cfg.mode() {
 	case MuxYamux:
 		ws, err := cfg.DialData(ctx, ticket.LeaseID, "mux-0", "caller")
@@ -162,7 +187,12 @@ func DialCallerTransport(ctx context.Context, ticket *Ticket, auth CallerAuth, c
 			_ = ws.CloseNow()
 			return nil, err
 		}
-		return newYamuxTransport(enc, true, cfg.yamuxWindow())
+		yt, err := newYamuxTransport(enc, true, cfg.yamuxWindow())
+		if err != nil {
+			return nil, err
+		}
+		yt.startWSPing(ws, cfg.PingInterval, cfg.PingGrace)
+		return yt, nil
 	case MuxConnPerStream:
 		return newConnPerStreamCaller(ctx, ticket, auth, cfg)
 	default:
@@ -176,6 +206,7 @@ func DialHostTransport(ctx context.Context, auth HostAuth, cfg MuxConfig) (Strea
 	if cfg.DialData == nil {
 		return nil, envelope.New(envelope.CodeInternal, "tunnel requires a DataChannelDialer")
 	}
+	auth.CheckDeadline = combineDeadlineCheck(auth.CheckDeadline, cfg.CheckDeadline)
 	switch cfg.mode() {
 	case MuxYamux:
 		ws, err := cfg.DialData(ctx, auth.Ticket.LeaseID, "mux-0", "host")
@@ -187,7 +218,12 @@ func DialHostTransport(ctx context.Context, auth HostAuth, cfg MuxConfig) (Strea
 			_ = ws.CloseNow()
 			return nil, err
 		}
-		return newYamuxTransport(enc, false, cfg.yamuxWindow())
+		yt, err := newYamuxTransport(enc, false, cfg.yamuxWindow())
+		if err != nil {
+			return nil, err
+		}
+		yt.startWSPing(ws, cfg.PingInterval, cfg.PingGrace)
+		return yt, nil
 	case MuxConnPerStream:
 		return newConnPerStreamHost(ctx, auth, cfg)
 	default:
@@ -197,11 +233,159 @@ func DialHostTransport(ctx context.Context, auth HostAuth, cfg MuxConfig) (Strea
 
 // --- Yamux transport ---
 
+const yamuxEOFDrainGrace = 50 * time.Millisecond
+
+type eofDrainReleaser interface {
+	releaseEOFDrain()
+}
+
+// isYamuxIncomingAcceptACK reports whether p is strictly a 12-byte yamux v0
+// typeWindowUpdate header with flagACK (0x0002) set for a server-initiated
+// stream (even non-zero stream ID on a yamux client). This header is emitted
+// exclusively by AcceptStreamWithContext -> stream.sendWindowUpdate() when
+// accepting a host-opened stream (such as owner_revoked).
+func isYamuxIncomingAcceptACK(p []byte) bool {
+	if len(p) != 12 || p[0] != 0 || p[1] != 1 {
+		return false
+	}
+	flags := binary.BigEndian.Uint16(p[2:4])
+	if flags&0x0002 == 0 { // yamux flagACK
+		return false
+	}
+	streamID := binary.BigEndian.Uint32(p[4:8])
+	return streamID != 0 && streamID%2 == 0
+}
+
+// yamuxEOFDrainConn wraps EncryptedConn on the caller (client) side of yamux
+// so that when the host writes an authenticated terminal stream (owner_revoked)
+// and immediately closes the transport without waiting for a peer ACK, neither
+// trailing remote EOF nor a failing in-flight 12-byte incoming-stream ACK write
+// causes yamux AcceptStreamWithContext to drop the already-buffered terminal
+// stream (S3-1). Ordinary stream writes and non-ACK failures still surface
+// immediately.
+type yamuxEOFDrainConn struct {
+	enc *EncryptedConn
+
+	sessPtr     atomic.Pointer[yamux.Session]
+	drainingEOF atomic.Bool
+	localClosed atomic.Bool
+	releaseCh   chan struct{}
+	releaseOnce sync.Once
+
+	writeFailOnce sync.Once
+	writeFailed   atomic.Bool
+	writeFailMu   sync.Mutex
+	writeFailErr  error
+}
+
+func newYamuxEOFDrainConn(enc *EncryptedConn) *yamuxEOFDrainConn {
+	return &yamuxEOFDrainConn{
+		enc:       enc,
+		releaseCh: make(chan struct{}),
+	}
+}
+
+func (d *yamuxEOFDrainConn) setSession(sess *yamux.Session) {
+	d.sessPtr.Store(sess)
+}
+
+func (d *yamuxEOFDrainConn) release() {
+	d.releaseOnce.Do(func() { close(d.releaseCh) })
+}
+
+func (d *yamuxEOFDrainConn) markLocalClose() {
+	d.localClosed.Store(true)
+	d.release()
+}
+
+func (d *yamuxEOFDrainConn) onAcceptACKWriteFailure(err error) {
+	d.writeFailOnce.Do(func() {
+		d.writeFailMu.Lock()
+		d.writeFailErr = err
+		d.writeFailMu.Unlock()
+		d.writeFailed.Store(true)
+		// Guarantee the failed-write transport still tears down promptly even
+		// when the send loop observed close before the receive loop saw EOF:
+		// close enc as soon as RemoteSession releases drain (after recording
+		// any terminal notice) or after yamuxEOFDrainGrace.
+		go func() {
+			timer := time.NewTimer(yamuxEOFDrainGrace)
+			defer timer.Stop()
+			select {
+			case <-d.releaseCh:
+			case <-timer.C:
+			}
+			_ = d.enc.Close()
+		}()
+	})
+}
+
+func (d *yamuxEOFDrainConn) Read(p []byte) (int, error) {
+	n, err := d.enc.Read(p)
+	if n > 0 || err == nil {
+		return n, err
+	}
+	if !d.localClosed.Load() {
+		if sess := d.sessPtr.Load(); sess != nil && sess.NumStreams() > 0 {
+			d.drainingEOF.Store(true)
+			timer := time.NewTimer(yamuxEOFDrainGrace)
+			select {
+			case <-d.releaseCh:
+			case <-timer.C:
+			}
+			timer.Stop()
+			d.drainingEOF.Store(false)
+		}
+	}
+	return 0, err
+}
+
+func (d *yamuxEOFDrainConn) Write(p []byte) (int, error) {
+	// Strictly for an incoming server-initiated stream's initial 12-byte yamux
+	// v0 typeWindowUpdate+flagACK header on the caller side: never let a
+	// concurrent remote close (whether observed on recv or on the in-flight
+	// write first) make AcceptStreamWithContext discard an already-buffered
+	// authenticated owner_revoked stream.
+	if isYamuxIncomingAcceptACK(p) && !d.localClosed.Load() {
+		if d.drainingEOF.Load() || d.writeFailed.Load() {
+			return len(p), nil
+		}
+		n, err := d.enc.Write(p)
+		if err != nil && !d.localClosed.Load() {
+			d.onAcceptACKWriteFailure(err)
+			return len(p), nil
+		}
+		return n, err
+	}
+	if d.writeFailed.Load() {
+		d.writeFailMu.Lock()
+		err := d.writeFailErr
+		d.writeFailMu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.ErrClosedPipe
+	}
+	return d.enc.Write(p)
+}
+
+func (d *yamuxEOFDrainConn) Close() error {
+	d.markLocalClose()
+	return d.enc.Close()
+}
+
 type yamuxTransport struct {
-	enc  *EncryptedConn
-	sess *yamux.Session
-	done chan struct{}
-	once sync.Once
+	enc      *EncryptedConn
+	eofDrain *yamuxEOFDrainConn
+	sess     *yamux.Session
+	done     chan struct{}
+	once     sync.Once
+
+	pingMu     sync.Mutex
+	closed     bool
+	pingCancel context.CancelFunc
+	pingDone   chan struct{}
+	closeErr   error
 }
 
 func newYamuxTransport(enc *EncryptedConn, isClient bool, windowSize uint32) (*yamuxTransport, error) {
@@ -224,11 +408,16 @@ func newYamuxTransportWithKeepAlive(enc *EncryptedConn, isClient bool, windowSiz
 	}
 
 	var (
-		sess *yamux.Session
-		err  error
+		sess     *yamux.Session
+		eofDrain *yamuxEOFDrainConn
+		err      error
 	)
 	if isClient {
-		sess, err = yamux.Client(enc, ycfg)
+		eofDrain = newYamuxEOFDrainConn(enc)
+		sess, err = yamux.Client(eofDrain, ycfg)
+		if err == nil {
+			eofDrain.setSession(sess)
+		}
 	} else {
 		sess, err = yamux.Server(enc, ycfg)
 	}
@@ -237,15 +426,106 @@ func newYamuxTransportWithKeepAlive(enc *EncryptedConn, isClient bool, windowSiz
 		return nil, envelope.New(envelope.CodeInternal, "start yamux session: %v", err)
 	}
 	yt := &yamuxTransport{
-		enc:  enc,
-		sess: sess,
-		done: make(chan struct{}),
+		enc:      enc,
+		eofDrain: eofDrain,
+		sess:     sess,
+		done:     make(chan struct{}),
 	}
 	go func() {
 		<-sess.CloseChan()
-		yt.once.Do(func() { close(yt.done) })
+		yt.beginClose()
 	}()
 	return yt, nil
+}
+
+// startWSPing runs periodic liveness checks on the underlying lend transport so
+// both failure domains end within bounded grace (v0.3.0 spec §8):
+//  1. WebSocket protocol Ping (when ws != nil) detects a stalled/half-open
+//     endpoint-to-broker hop.
+//  2. End-to-end encrypted yamux Ping over EncryptedConn detects a partitioned
+//     broker or silent remote endpoint even while the broker still answers
+//     WebSocket protocol Pings.
+func (y *yamuxTransport) startWSPing(ws *websocket.Conn, interval, grace time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	if grace <= 0 {
+		grace = min(5*time.Second, interval)
+		if grace <= 0 {
+			grace = time.Second
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	y.pingMu.Lock()
+	if y.closed {
+		y.pingMu.Unlock()
+		cancel()
+		return
+	}
+	y.pingCancel = cancel
+	y.pingDone = done
+	y.pingMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if ws != nil {
+					pctx, pcancel := context.WithTimeout(ctx, grace)
+					err := ws.Ping(pctx)
+					pcancel()
+					if err != nil {
+						y.beginClose()
+						return
+					}
+				}
+				e2eErr := make(chan error, 1)
+				go func() {
+					_, perr := y.sess.Ping()
+					e2eErr <- perr
+				}()
+				timer := time.NewTimer(grace)
+				select {
+				case err := <-e2eErr:
+					timer.Stop()
+					if err != nil {
+						y.beginClose()
+						return
+					}
+				case <-timer.C:
+					y.beginClose()
+					<-e2eErr
+					return
+				case <-ctx.Done():
+					timer.Stop()
+					y.beginClose()
+					<-e2eErr
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (y *yamuxTransport) beginClose() {
+	y.once.Do(func() {
+		y.pingMu.Lock()
+		y.closed = true
+		cancel := y.pingCancel
+		close(y.done)
+		y.pingMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		_ = y.sess.Close()
+		y.closeErr = y.enc.Close()
+	})
 }
 
 func (y *yamuxTransport) OpenStream(ctx context.Context) (Stream, error) {
@@ -257,11 +537,43 @@ func (y *yamuxTransport) OpenStream(ctx context.Context) (Stream, error) {
 		return nil, io.EOF
 	default:
 	}
-	st, err := y.sess.OpenStream()
-	if err != nil {
-		return nil, err
+	if ctx.Done() == nil {
+		st, err := y.sess.OpenStream()
+		if err != nil {
+			return nil, err
+		}
+		return newHalfCloseStream(st), nil
 	}
-	return newHalfCloseStream(st), nil
+	type openResult struct {
+		st  *yamux.Stream
+		err error
+	}
+	resCh := make(chan openResult)
+	go func() {
+		st, err := y.sess.OpenStream()
+		select {
+		case resCh <- openResult{st: st, err: err}:
+		case <-ctx.Done():
+			if st != nil {
+				_ = st.Close()
+			}
+		case <-y.done:
+			if st != nil {
+				_ = st.Close()
+			}
+		}
+	}()
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return newHalfCloseStream(res.st), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-y.done:
+		return nil, io.EOF
+	}
 }
 
 func (y *yamuxTransport) AcceptStream(ctx context.Context) (Stream, error) {
@@ -272,10 +584,24 @@ func (y *yamuxTransport) AcceptStream(ctx context.Context) (Stream, error) {
 	return newHalfCloseStream(st), nil
 }
 
+func (y *yamuxTransport) releaseEOFDrain() {
+	if y != nil && y.eofDrain != nil {
+		y.eofDrain.release()
+	}
+}
+
 func (y *yamuxTransport) Close() error {
-	y.once.Do(func() { close(y.done) })
-	_ = y.sess.Close()
-	return y.enc.Close()
+	if y.eofDrain != nil {
+		y.eofDrain.markLocalClose()
+	}
+	y.beginClose()
+	y.pingMu.Lock()
+	pingDone := y.pingDone
+	y.pingMu.Unlock()
+	if pingDone != nil {
+		<-pingDone
+	}
+	return y.closeErr
 }
 
 func (y *yamuxTransport) Done() <-chan struct{} { return y.done }

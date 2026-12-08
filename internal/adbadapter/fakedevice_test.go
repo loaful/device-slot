@@ -116,6 +116,9 @@ func (f *fakeDeviceServer) handleConn(conn net.Conn) {
 			case "host-serial:" + f.leasedSerial + ":features":
 				_ = adbproto.WriteOKAYData(conn, f.features)
 				return
+			case "host-serial:" + f.leasedSerial + ":get-state":
+				_ = adbproto.WriteOKAYData(conn, "device")
+				return
 			case "host:tport:serial:" + f.leasedSerial:
 				_ = adbproto.WriteOKAYTransport(conn, 7)
 				selected = f.leasedSerial

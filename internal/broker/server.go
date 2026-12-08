@@ -44,6 +44,13 @@ const (
 	defaultMaxActiveChannels = 512
 	defaultMaxHostOwners     = 1024
 	defaultHostOwnerTTL      = 1 * time.Hour
+	defaultLendMaxWait       = 10 * time.Minute
+	hardMaxLendWait          = 10 * time.Minute
+	defaultLendMaxPending    = 512
+	defaultLendMaxActive     = 256
+	defaultLendMaxBytes      = 256 * 1024
+	defaultLendMaxFrames     = 256
+	defaultLendRatePerMin    = 120
 )
 
 // Observer provides optional read-only inspection or adversarial fault-injection
@@ -72,6 +79,12 @@ type Config struct {
 	MaxAuthSessions   int
 	MaxHostOwners     int
 	HostOwnerTTL      time.Duration
+	LendMaxWait       time.Duration // default 10m, hard-capped at 10m
+	LendMaxPending    int           // default 512; independent from MaxPendingRend (/v1/data); <0 disables
+	LendMaxActive     int           // default 256; independent from MaxActiveChannels (/v1/data); <0 disables
+	LendMaxBytes      int64         // default 256 KiB; <0 disables
+	LendMaxFrames     int64         // default 256; <0 disables
+	LendRatePerMin    int           // default 120; <0 disables
 	Now               func() time.Time
 	Observer          Observer
 }
@@ -95,6 +108,8 @@ type Server struct {
 	prefix string
 	auth   *AuthStore
 	mux    *http.ServeMux
+	// handler is mux behind openAliasGuard; Handler and Serve use it.
+	handler http.Handler
 
 	// lifeMu serializes handler admission, pre-upgrade control capacity
 	// reservation, WebSocket tracking (including pre-auth sockets), standalone
@@ -106,14 +121,21 @@ type Server struct {
 	httpServer   *http.Server
 	ln           net.Listener
 
-	mu          sync.RWMutex
-	hosts       map[string]*hostConn
-	hostOwners  map[string]hostOwnerRecord // hostID -> owning Ed25519 pubB64 + lastSeen (bounded, S1-07)
-	callers     map[*callerConn]struct{}
-	pendingData map[string]*pendingChannel
-	activeSplic atomic.Int64
-	corrSeq     atomic.Uint64
-	partitioned atomic.Bool
+	mu                  sync.RWMutex
+	hosts               map[string]*hostConn
+	hostOwners          map[string]hostOwnerRecord // hostID -> owning Ed25519 pubB64 + lastSeen (bounded, S1-07)
+	callers             map[*callerConn]struct{}
+	pendingData         map[string]*pendingChannel
+	pendingLend         map[string]*pendingLendChannel
+	pendingLendInFlight int
+	activeLend          map[string]*pendingLendChannel
+	activeLendSplic     atomic.Int64
+	lendRateWin         time.Time
+	lendRateCnt         int
+	lendGen             atomic.Uint64
+	activeSplic         atomic.Int64
+	corrSeq             atomic.Uint64
+	partitioned         atomic.Bool
 
 	closeCh   chan struct{}
 	closeOnce sync.Once
@@ -192,6 +214,34 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.HostOwnerTTL <= 0 {
 		cfg.HostOwnerTTL = defaultHostOwnerTTL
 	}
+	if cfg.LendMaxWait <= 0 || cfg.LendMaxWait > hardMaxLendWait {
+		cfg.LendMaxWait = defaultLendMaxWait
+	}
+	if cfg.LendMaxPending == 0 {
+		cfg.LendMaxPending = defaultLendMaxPending
+	} else if cfg.LendMaxPending < 0 {
+		cfg.LendMaxPending = 0
+	}
+	if cfg.LendMaxActive == 0 {
+		cfg.LendMaxActive = defaultLendMaxActive
+	} else if cfg.LendMaxActive < 0 {
+		cfg.LendMaxActive = 0
+	}
+	if cfg.LendMaxBytes == 0 {
+		cfg.LendMaxBytes = defaultLendMaxBytes
+	} else if cfg.LendMaxBytes < 0 {
+		cfg.LendMaxBytes = 0
+	}
+	if cfg.LendMaxFrames == 0 {
+		cfg.LendMaxFrames = defaultLendMaxFrames
+	} else if cfg.LendMaxFrames < 0 {
+		cfg.LendMaxFrames = 0
+	}
+	if cfg.LendRatePerMin == 0 {
+		cfg.LendRatePerMin = defaultLendRatePerMin
+	} else if cfg.LendRatePerMin < 0 {
+		cfg.LendRatePerMin = 0
+	}
 
 	authStore, err := NewAuthStoreWithLimit(cfg.StateDir, cfg.Now, cfg.MaxAuthSessions)
 	if err != nil {
@@ -207,18 +257,23 @@ func NewServer(cfg Config) (*Server, error) {
 		hostOwners:  map[string]hostOwnerRecord{},
 		callers:     map[*callerConn]struct{}{},
 		pendingData: map[string]*pendingChannel{},
+		pendingLend: map[string]*pendingLendChannel{},
+		activeLend:  map[string]*pendingLendChannel{},
 		closeCh:     make(chan struct{}),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(prefix+"/healthz", s.handleHealthz)
+	mux.HandleFunc(prefix+"/open", s.handleOpen)
 	mux.HandleFunc(prefix+"/v1/status", s.handleStatus)
 	mux.HandleFunc(prefix+"/v1/auth/login", s.handleAuthLogin)
 	mux.HandleFunc(prefix+"/v1/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc(prefix+"/v1/auth/status", s.handleAuthStatus)
 	mux.HandleFunc(prefix+"/v1/control", s.handleControlWS)
 	mux.HandleFunc(prefix+"/v1/data", s.handleDataWS)
+	mux.HandleFunc(prefix+"/v1/lend", s.handleLendWS)
 	s.mux = mux
+	s.handler = openAliasGuard(prefix+"/open", mux)
 	return s, nil
 }
 
@@ -232,7 +287,7 @@ func (s *Server) BrokerID() string { return s.cfg.BrokerID }
 func (s *Server) Auth() *AuthStore { return s.auth }
 
 // Handler returns the http.Handler serving all broker endpoints under PathPrefix.
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.handler }
 
 // admitHandler atomically checks !closing and increments s.wg under lifeMu so
 // Close() can never race with new handlers joining WaitGroup (S1-05).
@@ -298,7 +353,7 @@ func (s *Server) releaseControlHandler() {
 // Serve serves HTTP/WebSocket requests on ln until Close.
 func (s *Server) Serve(ln net.Listener) error {
 	srv := &http.Server{
-		Handler:           s.mux,
+		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	// Publish ln and httpServer in the same critical section as the closing

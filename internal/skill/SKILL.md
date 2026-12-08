@@ -1,11 +1,72 @@
 ---
 name: device-slot
-description: Lease and release shared Android and local iOS device, emulator, and simulator slots with per-slot fencing, generation-named takeover, and one-shot exec.
+description: Lease and release shared Android and local iOS device, emulator, and simulator slots with per-slot fencing, generation-named takeover, and one-shot exec, or borrow a remote host's physical Android phone through click-to-lend (`borrow` / `lend setup`) or Pool mode device-code approval.
 ---
 
 # device-slot
 
-Coordinates exclusive Android and local iOS device leases across concurrent agents and terminal sessions using non-blocking file locks (`flock`), persisted per-slot monotonic fences, TTL expiry, and dead-PID auto-reaping.
+Coordinates exclusive Android and local iOS device leases across concurrent agents and terminal sessions using non-blocking file locks (`flock`), persisted per-slot monotonic fences, TTL expiry, and dead-PID auto-reaping. It also lends a host's physical Android phone to a remote Caller through a routing-only relay — either via click-to-lend (`borrow` + `lend setup`, no host daemon required) or Pool mode (`provider serve` + `exec --device-code`).
+
+## Which role are you?
+
+- **Remote Caller** (you run on a cloud executor and need a human owner's physical Android phone): follow the Remote Caller playbook (`borrow`) just below; never run `lease`, `lend setup`, `lend accept`, `provider setup`, `provider serve`, or `provider url-handler install` on your machine.
+- **Local agent** (the device or simulator is attached to the machine you run on): `lease`, `exec`, and `release` locally (Local iOS selectors and Commands below).
+- **Device-host helper** (you run on the owner's Mac that lends or shares its phone): help the owner with the Host quickstart (`lend setup` for click-to-lend, or Pool mode `provider` commands for an always-on daemon); only the owner grants, approves, denies, or confirms `shared_uid`, so an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
+
+## Remote Caller playbook (cloud executor agent)
+
+Default to **click-to-lend (`borrow`)** whenever you are working with a human who has an Android phone on their Mac (no host daemon, no share card, and no executor enrollment are needed). You generate one single-use link, send it **1:1** to the owner, and wait for them to pick a phone and click Grant. (If the owner runs an always-on Pool mode host daemon instead, use the Pool mode playbook below.)
+
+1. **Inputs.** You need only the team's relay broker URL (`DEVICE_SLOT_BROKER`, or `--broker <url>`). No host id, host public key, or `provider share` card is required for `borrow`.
+2. **Preflight.** Check that `device-slot version` and `adb version` run.
+3. **One live process.** Start the task as one background or resumable job, with `--json` before `borrow` so the invitation event stays one JSON line even under a PTY:
+
+   <!-- playbook-example -->
+   ```sh
+   device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl <ttl> \
+     -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
+   ```
+
+   - Read stderr until the first JSON line with `"event":"lend_link"`. Opening the rendezvous can take a few seconds; do not treat a short silence as failure.
+   - **Send the link 1:1** to the phone owner — never post a lend link in a shared channel (anyone who reads the link before the owner can race the single-use rendezvous and offer a fake device).
+   - Immediately send the owner the event's `web_url` as a Markdown link, together with `caller_fingerprint` and `offer_expires_at` so they can compare the fingerprint on their lend page before clicking Grant: `[Lend an Android phone](<web_url>)`. One click opens the broker's `/open#v=2&...` page (secrets stay in `#`, never sent to the broker over HTTP), which hands the invitation to `device-slot` on the owner's Mac and opens a local lend page (`127.0.0.1`) showing the fingerprint, requested rights, absolute deadline, and attached physical Android phones.
+   - Fallbacks, in the same 1:1 message: `direct_url` (`device-slot://lend?v=2&...`, for a chat that will not open the https link, or pasted into the Mac's browser), and for a terminal-only host `device-slot lend accept` (paste the link on stdin).
+   - Keep waiting on the same process. Never start a second `borrow` because consent is pending.
+   - If stderr must go to a file, use owner-private scratch (mode 0600) and delete it afterwards.
+4. **Batch or task mode (`borrow --hold`).** Put build, install, launch, and screenshots into that one `borrow -- <cmd>` child so the owner grants once per task, or run `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl <ttl> --hold` in its own background/holder job for interactive multi-step work: after Grant, the holder writes one JSON envelope to stdout with `data.adb_server_socket`, `data.android_serial`, and `data.device_slot_lease` (or `ADB_SERVER_SOCKET=...` / `ANDROID_SERIAL=...` / `DEVICE_SLOT_LEASE=...` in text mode) and **keeps running** to serve the scoped ADB socket. Read those three values from the holder's output and pass them into your separate `adb` commands (same `DEVICE_SLOT_STATE_DIR`/`HOME`), then release promptly with `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. Lends are never renewed (default 15m; owner max defaults to 30m, hard cap 2h). Pass `--rights info` when you only need read-only device state and fixed properties.
+5. **Bounded logs.** Never run an unbounded `adb logcat` or `adb shell logcat` over a remote session: an open stream keeps the metered relay data path busy and holds the lease until its TTL.
+   - Take snapshots: `adb logcat -d -t 200`, or `adb logcat -c` before the repro and `adb logcat -d -t 500` after it.
+   - Only where `timeout` exists, follow a stream for a fixed time: `timeout 15s adb logcat --pid="$PID"`.
+   - Bound any retry loop too.
+6. **Inside the child (or `--hold` shell).** Rely on the injected `ANDROID_SERIAL` and `ADB_SERVER_SOCKET` (for `--hold`, passed explicitly from the holder's `data.adb_server_socket` and `data.android_serial`). `borrow` always serves stock `adb` through a per-lease `0500` scoped adapter socket, so never unset or override `ADB_SERVER_SOCKET`. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`. Under `debug` rights, `adb forward`, `adb reverse`, and DevTools are refused.
+7. **Errors.** Owner Cancel (or closing/reloading the lend page before Grant) keeps the invitation unconsumed and `borrow` continues waiting on the same link until Grant, Deny, or `offer_expires_at`. Once a lend is active: `borrow --hold` always reports termination (`owner_revoked` from Stop / `lend stop`, `expired`, `disconnected`, or `caller_released`) on stderr as one JSON `{"event":"borrow_ended","cause":"..."}` line and exits `0`; `borrow -- <cmd>` emits `borrow_ended` on stderr only on abnormal termination (`owner_revoked`, `expired`, `disconnected`) or an unconfirmed release (`release_confirmed: false`) and otherwise exits with the child's exit status without emitting `borrow_ended`. Pre-grant and CLI failures return a JSON error envelope — branch on `error.code`:
+   - `lease_not_approved` (exit 3): the owner explicitly denied the request (or local caller interrupt cancelled `borrow` before Grant). Stop and ask.
+   - `device_code_expired` (exit 3): the invitation expired before Grant (including after Cancel or tab close). Ask first, then start one fresh `borrow` (or request) and say it replaces the old link.
+   - `approval_binding_failed` / `ticket_invalid` (exit 3): cryptographic verification failed; stop and verify the broker URL, fingerprint, or share card with the owner.
+   - `capability_unsupported` (exit 5): remote emulators, remote iOS, or unsupported transport/rights flags fail closed; a physical Android phone is required.
+   - `service_not_allowed` (exit 6): forward, reverse, DevTools, or a disallowed ADB service was attempted under the granted rights.
+   - `broker_unreachable` (exit 1): relay could not be reached; retry later.
+   - `preempted` / `lease_expired` (exit 5): Pool mode (`exec --device-code` / `lease` / `renew`) revocation or expiry (for `borrow`, inspect `borrow_ended.cause` on stderr instead).
+   - `executor_isolation_unverified` / `slot_not_enrolled` / `capability_not_trusted` / `no_free_slot` / `held_by_other`: Pool mode (`exec --device-code`) errors — give the owner the `provider enroll` line, do not raise `--profile full` on your own, and never take over another owner's lease.
+8. **On-device prompts.** `adb install` failing with `INSTALL_FAILED_USER_RESTRICTED` is the phone refusing the install, not the lend grant: often an unanswered USB-install confirmation on its screen, sometimes a device policy that forbids installs. Do not retry in a loop. Ask the owner to check the phone (allow the install on its screen, or turn on its "Install via USB" developer option). Once your `borrow -- <cmd>` child has exited (or you called `borrow release`), the lend is gone: a retry is one fresh `borrow` that the owner grants again.
+9. **Never.** Never post a lend link in a shared channel, write a ticket or invitation seed to disk, run `auth login` on a disposable shared worker, pass `--yes` as consent, or grant/approve on the host's behalf.
+
+### Pool mode Caller playbook (v1 always-on host daemon)
+
+Use this only when the owner runs `device-slot provider serve` and hands you a `device-slot provider share` card (for example, a dedicated lab Mac or enrolled CI executor). Take the host public key from the card as the pin; never take a pin from broker discovery. Size `--ttl` no larger than the card's `max_ttl_sec`:
+
+<!-- v1-playbook-example -->
+```sh
+device-slot --json exec --device-code --transport relay \
+  --broker "$DEVICE_SLOT_BROKER" --host <host-id> --host-pub "$DEVICE_SLOT_HOST_PUB" \
+  --executor <executor> --slot <slot> --ttl <ttl> --wait 3m \
+  -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
+```
+
+- Read stderr until the first line with `"event":"approval_required"`.
+- Immediately send the owner `approve_web_url` as a Markdown link, with `code` and `expires_at` so they can match the request: `[Approve device-slot request <request_id>](<approve_web_url>)`.
+- Fallbacks, in the same message: the `approve_url` (`device-slot://approve?...`, for a chat that will not open the https link, or pasted into the Mac's browser), and for the host's terminal `device-slot provider approve <request_id>`. A notice without `approve_web_url` means the broker URL is not share-safe; send `approve_url` instead.
+- Apply the same batching, bounded logcat, `ADB_SERVER_SOCKET`, and on-device prompt rules from the playbook above.
 
 ## Local iOS selectors and exports
 
@@ -33,48 +94,26 @@ Coordinates exclusive Android and local iOS device leases across concurrent agen
 
 ## Host quickstart (device-host owner)
 
-1. `device-slot provider setup --broker wss://<broker-host>/slot` saves the broker (and optionally `--approval-ttl`, `--notify auto|off`, `--executor`, `--slot`) in `<stateDir>/provider/config.json`; no secrets are stored there.
+### Click-to-lend on macOS (recommended — no daemon)
+
+1. **One-line setup** (set `DEVICE_SLOT_BROKER` to your team's relay broker URL first):
+   ```sh
+   export DEVICE_SLOT_BROKER="https://relay.example.com/slot"
+   brew install loaful/tap/device-slot && device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
+   ```
+   `lend setup` saves the exact trusted broker URL in `<stateDir>/lend/config.json`, installs or repairs `~/Applications/device-slot Approver.app` bound to the stable CLI path and state root, checks `adb` as a GUI-launched process sees it (recording a non-standard `adb_path` when needed), and sets the default keep-awake checkbox (`--keep-awake on` by default; pass `--keep-awake off` to opt out, or `--dry-run` to preview without writing). Off macOS, the cross-platform config part still works and the macOS applet step reports `capability_unsupported`.
+2. **Accept a 1:1 link:** when a Caller sends you a link in your 1:1 chat, click it (`web_url` or `direct_url`; or paste it into a browser address bar, or run `device-slot lend accept` in a terminal). Links pointing at any broker not configured via `lend setup` fail closed with zero DNS or network dial. Dismiss any link you did not expect.
+3. **Verify and Grant:** the local lend page (`127.0.0.1`, single-use `#boot=` fragment, no cookies) displays `[UNVERIFIED REMOTE CALLER]`, the Caller's `caller_fingerprint` (compare it with chat), requested rights (`debug` or `info`), absolute local deadline, unverified advisory command, attached physical Android phones (`device` / `unauthorized` / `offline`, with live hot-plug refresh and Check Again), and the bounded keep-awake checkbox (`/usr/bin/caffeinate -i -t <sec> -w <pid>`, never re-armed). Cancel is default; closing or reloading the tab never approves, denies, or revokes. Click **Grant full ADB debugging on `<model>`** (or **Grant read-only device info on `<model>`**) to start lending.
+4. **Countdown, reopen, and Stop:** after Grant, the page shows the live countdown, the "Caller released" state when the Caller finishes, and a **Stop** button. If you close the tab while a lend is active, double-click `device-slot Approver.app` in Finder (or run `device-slot lend status --open`) to mint and open a fresh page URL over the live lend's `0600` control socket; you can also stop from a terminal with `device-slot lend stop`.
+
+### Pool mode (v1 always-on daemon for enrolled executors)
+
+1. `device-slot provider setup --broker wss://<broker-host>/slot` saves the broker (and optionally `--approval-ttl`, `--notify auto|off` with `off` the default, `--executor`, `--slot`) in `<stateDir>/provider/config.json`; no secrets are stored there.
 2. `device-slot provider enroll <executor> ...` enrolls the cloud executor (see the trust gate above).
 3. `device-slot provider serve` runs the host; a flag or environment variable always wins over the saved config, and later serves reuse the host id in `host_key.json`.
 4. `device-slot provider share` prints the card to hand to the Caller: broker, host id, pinned host public key and fingerprint, executor, slot, approval TTL, and the exact exec line. `ready: true` means the slot is free right now.
 5. When a request arrives, approve it at the host's terminal in one step: `device-slot provider approve` (the only pending request), `device-slot provider approve <request-id>`, or `device-slot provider approve --url '<approve_url>'`. It shows every prompt field, asks for the code if needed, and approves only when you type `y` (`full` for a shared full-rights grant). Deny with `device-slot provider deny <request-id>`. Dismiss any request you did not expect: anyone who reaches the broker can create one and send you a correct-looking link.
-6. Optional, macOS: `device-slot provider url-handler install` makes the caller's `approve_url` open a native dialog that shows every prompt field from the host. Cancel is the default and Escape button: Cancel, Escape, Return, and the timeout send nothing; only a click on Deny denies and only a click on Approve (`Grant shared full access to every user of executor <X>` for a shared full-rights grant) approves. A link that is not clickable can be pasted into a browser's address bar. `provider serve` also raises a passive notification when a request arrives (it never approves; `--notify off` keeps only the log line). Run `device-slot provider url-handler status` after moving or upgrading device-slot (it names the repair), and `device-slot provider url-handler uninstall` to remove the handler.
-
-## Remote Caller playbook (cloud executor agent)
-
-Follow these steps when you run on a cloud executor and need the host owner's Android device.
-
-1. **Inputs.** Ask the host owner for their `device-slot provider share` card over your authenticated job conversation. Take the host public key from the card as the pin; never take a pin from broker discovery. You need the broker, host id, host public key, executor, slot, and a TTL (`<ttl>` below) no larger than the card's `max_ttl_sec`; the card's `caller_exec` line already carries one.
-2. **Preflight.** Check that `device-slot version` and `adb version` run. `device-slot ls --broker <broker>` may show availability; it grants nothing.
-3. **One live process.** Start the whole task as one background or resumable job, with `--json` before the verb so the approval event stays one JSON line even under a PTY:
-
-   <!-- playbook-example -->
-   ```sh
-   device-slot --json exec --device-code --transport relay \
-     --broker "$DEVICE_SLOT_BROKER" --host <host-id> --host-pub "$DEVICE_SLOT_HOST_PUB" \
-     --executor <executor> --slot <slot> --ttl <ttl> --wait 3m \
-     -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
-   ```
-
-   - Read its stderr until the first line with `"event":"approval_required"`. Starting the request can take up to about 15 seconds; do not treat a short silence as failure.
-   - Immediately post to the human: `approve_url`, `request_id`, `code`, and `expires_at`, plus the fallback for the host's terminal: `device-slot provider approve <request_id>`. The `approve_url` (`device-slot://approve?v=1&host=...&req=...&code=...`) carries only identifiers and the code; the host shows every other field itself.
-   - Then keep waiting on the same process. Never start a second request because approval is pending.
-   - If stderr must go to a file, use owner-private scratch (mode 0600) and delete it afterwards.
-4. **Batch.** Put build, install, launch, and screenshots into that one `exec` child so the human approves once per task. Size `--ttl` for the transfers.
-5. **Bounded logs.** Never run an unbounded `adb logcat` or `adb shell logcat` over a remote session: an open stream keeps the metered relay data path busy and holds the lease until its TTL.
-   - Take snapshots: `adb logcat -d -t 200`, or `adb logcat -c` before the repro and `adb logcat -d -t 500` after it.
-   - Only where `timeout` exists, follow a stream for a fixed time: `timeout 15s adb logcat --pid="$PID"`.
-   - Bound any retry loop too.
-6. **Inside the child.** Rely on the injected `ANDROID_SERIAL` and `ADB_SERVER_SOCKET`. Remote exec always injects the scoped adapter socket in `ADB_SERVER_SOCKET`, with or without `--scoped`, so never unset or override it. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`.
-7. **Errors.** Branch on `error.code`:
-   - `lease_not_approved` (exit 3): the owner denied the request. Stop and ask.
-   - `approval_binding_failed` (exit 3): stop and verify the card with the owner.
-   - `device_code_expired` (exit 3): ask first, then start one fresh request and say it replaces the old notice.
-   - `executor_isolation_unverified` / `slot_not_enrolled`: give the owner the `device-slot provider enroll` line for your executor.
-   - `capability_not_trusted`: do not raise to `--profile full` on your own.
-   - `no_free_slot` / `held_by_other`: wait or ask; never take over a lease on your own.
-   - `broker_unreachable`: retry later.
-8. **Never.** Never write a ticket to disk, run `auth login` on a disposable shared worker, pass `--yes` as consent, or approve on the host's behalf.
+6. Optional, macOS: `device-slot provider url-handler install` installs the same `~/Applications/device-slot Approver.app` applet (shared with click-to-lend v2), which routes `device-slot://approve` links to the native v1 approval dialog (`provider approve --gui`) and `device-slot://lend` links to `lend accept --gui` on stdin. Cancel is the default and Escape button: Cancel, Escape, Return, and the timeout send nothing; only a click on Deny denies and only a click on Approve (`Grant shared full access to every user of executor <X>` for a shared full-rights grant) approves. A link that is not clickable can be pasted into a browser's address bar. `provider serve` logs each arriving request; `--notify auto` (or `provider setup --notify auto`) also raises a passive macOS notification, which never approves (the default is `off`). Run `device-slot provider url-handler status` after moving or upgrading device-slot (it names the repair), and `device-slot provider url-handler uninstall` to remove the handler.
 
 ## Version and upgrade
 
@@ -210,7 +249,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--direct`: make provider serve enable the direct UDP transport by default
   - `--no-direct`: make provider serve stay relay-only by default
   - `--approval-ttl`: default approval window for device-code requests (10s..10m; built-in 2m)
-  - `--notify`: arrival notifications for provider serve: auto (a passive desktop notification on macOS, plus the log line) or off (log line only); built-in auto
+  - `--notify`: arrival notifications for provider serve: auto (a passive desktop notification on macOS, plus the log line) or off (log line only); built-in off
   - `--executor`: default executor shown by provider share
   - `--slot`: default slot shown by provider share
   - `--unset`: comma-separated keys to remove: broker,mux,direct,approval_ttl,notify,executor,slot
@@ -225,7 +264,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--direct`: enable direct UDP underlay transport via hardened tsnet (userspace netstack port 7631; zero host TCP listeners; requires dedicated tailnet ACL restricting callers to host:7631); also on when `provider setup --direct` saved it
   - `--no-direct`: stay relay-only for this run even when `provider setup --direct` saved direct
   - `--approval-ttl`: how long a device-code request waits for approval (10s..10m; else `provider setup --approval-ttl`, else 2m)
-  - `--notify`: arrival notifications: auto (passive macOS desktop notification plus the log line) or off (log line only); else `provider setup --notify`, else auto
+  - `--notify`: arrival notifications: auto (passive macOS desktop notification plus the log line) or off (log line only); else `provider setup --notify`, else off
   - `--tsnet-control-url`: optional Tailscale control plane URL for --direct (or DEVICE_SLOT_TSNET_CONTROL_URL)
   - `--tsnet-hostname`: tailnet node hostname for --direct (defaults to device-slot-<host>)
   - `--tsnet-state-dir`: state directory for host tsnet node (defaults to <stateDir>/provider/tsnet)
@@ -282,6 +321,36 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 - `device-slot auth logout [--broker <url>] [--dry-run]` — revoke active broker session token and remove <stateDir>/auth/session.json (mutating, --dry-run)
   - `--broker`: optional broker URL override
   - `--dry-run`: preview logout without revoking or deleting session.json
+- `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--keep-awake <name>] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
+  - `--broker`: add and trust an exact broker URL (https/wss; loopback http/ws for tests)
+  - `--remove-broker`: remove a previously configured broker URL
+  - `--adb-path`: record an explicit absolute path to the adb binary for lend discovery
+  - `--clear-adb-path`: clear a previously recorded adb_path
+  - `--max-ttl`: maximum duration this host will grant per lend (default 30m, hard cap 2h)
+  - `--keep-awake`: default keep-awake checkbox state on the macOS lend page: on (default) or off
+  - `--dry-run`: validate and preview config, applet install, and adb health without writing
+- `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
+  - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
+- `device-slot lend status [--open] [--gui]` — list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS (read-only)
+  - `--open`: macOS: ask each live lend over its LeaseControlSocket for a fresh lend page URL and open it
+  - `--gui`: macOS (with --open): show a native dialog if nothing is currently lent (used by the Finder applet)
+- `device-slot lend stop [slot] [--slot <id>] [--lease <id>] [--fence <n>] [--dry-run]` — stop a live click-to-lend worker via its generation-bound control socket (mutating, --dry-run)
+  - `<slot>` (id): device serial of the live lend to stop (optional when only one lend is active)
+  - `--slot`: device serial of the live lend to stop
+  - `--lease`: require exact matching lease id
+  - `--fence`: require exact matching generation fence
+  - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--hold] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session (mutating, --dry-run)
+  - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
+  - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
+  - `--rights`: explicit lend rights to request: debug (default) or info
+  - `--ttl`: requested lend duration (10s..2h, default 15m; never renewed)
+  - `--offer-ttl`: how long the invitation waits for owner consent (10s..10m, default 10m)
+  - `--hold`: task mode: print ADB_SERVER_SOCKET, ANDROID_SERIAL, and DEVICE_SLOT_LEASE after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
+  - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
+- `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
+  - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)
+  - `--dry-run`: check whether the named borrow --hold control socket exists without releasing
 - `device-slot provider url-handler <action> [--dry-run]` — macOS: install, report, or remove the device-slot:// approval link handler (an applet under ~/Applications) (mutating, --dry-run)
   - `<action>` (name): install, status, or uninstall
   - `--dry-run`: install/uninstall: report the plan and change nothing

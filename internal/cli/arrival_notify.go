@@ -117,7 +117,7 @@ func (w *arrivalNotifier) run(ctx context.Context) {
 			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, w.postTimeout)
-		err := w.post(pctx, arrivalNotice(w.hostID, len(batch), w.program))
+		err := w.post(pctx, arrivalNotice(w.hostID, len(batch)))
 		expired := pctx.Err() != nil
 		cancel()
 		// The gap runs from when the post finished, so a slow desktop
@@ -154,7 +154,7 @@ func (w *arrivalNotifier) emit(line string) {
 }
 
 // arrivalNotice is the fixed notification text for n new requests.
-func arrivalNotice(hostID string, n int, program string) notification {
+func arrivalNotice(hostID string, n int) notification {
 	sub := "An approval request is waiting"
 	if n > 1 {
 		sub = fmt.Sprintf("%d approval requests are waiting", n)
@@ -162,7 +162,7 @@ func arrivalNotice(hostID string, n int, program string) notification {
 	return notification{
 		Title:    notifyTitle,
 		Subtitle: sub,
-		Body:     fmt.Sprintf("Host %s. Open the approval link you were sent, or run `%s provider approve` in Terminal. Dismiss any request you did not expect.", hostID, program),
+		Body:     fmt.Sprintf("Host %s. Click the approval link the requester sent you to review it. Dismiss any request you did not expect.", hostID),
 	}
 }
 

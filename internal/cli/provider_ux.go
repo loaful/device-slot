@@ -91,7 +91,9 @@ func resolveServeSettings(env *registry.Env, in registry.Input, stateDir string)
 	case cfg.Notify != "":
 		s.Notify = cfg.Notify
 	default:
-		s.Notify = provider.NotifyAuto
+		// Off unless asked for: the caller's clickable link is the owner's
+		// path to the dialog, and the log line still records each arrival.
+		s.Notify = provider.NotifyOff
 	}
 
 	// The host id: an explicit --host (refused later if it differs from an

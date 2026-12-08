@@ -1,0 +1,259 @@
+package lend
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/sanitize"
+)
+
+const (
+	// ConfigVersion is the schema version of <stateDir>/lend/config.json.
+	ConfigVersion = 1
+
+	// DefaultOwnerMaxTTL is the default upper bound on a single lend granted by
+	// this host (spec §6). Hard cap is MaxLeaseTTL (2h).
+	DefaultOwnerMaxTTL = 30 * time.Minute
+
+	maxConfigBytes = 64 * 1024
+)
+
+// LendDir returns <stateDir>/lend.
+func LendDir(stateDir string) string { return filepath.Join(stateDir, "lend") }
+
+// ConfigPath returns <stateDir>/lend/config.json (0600, strict, versioned).
+func ConfigPath(stateDir string) string { return filepath.Join(LendDir(stateDir), "config.json") }
+
+// HistoryPath returns <stateDir>/lend/history.jsonl (0600, append-only).
+func HistoryPath(stateDir string) string { return filepath.Join(LendDir(stateDir), "history.jsonl") }
+
+// DispatchLockFilename is the inode-stable flock file inside <stateDir>/lend
+// serializing creation and cleanup of per-rid deduplication lock files.
+const DispatchLockFilename = "dispatch.lock"
+
+// ConfigLockFilename is the inode-stable flock file inside <stateDir>/lend
+// serializing mutating load/merge/save transactions on lend/config.json.
+const ConfigLockFilename = "config.lock"
+
+// RIDLockFilename returns the per-invitation deduplication lock filename inside
+// <stateDir>/lend.
+func RIDLockFilename(rid string) string { return "rid-" + rid + ".lock" }
+
+// Config holds cross-platform click-to-lend provider settings persisted in
+// <stateDir>/lend/config.json (0600, atomic, strict, versioned). It never
+// shares storage with v1's strict provider/config.json (spec §3).
+type Config struct {
+	Version   int      `json:"version"`
+	Brokers   []string `json:"brokers,omitempty"`
+	ADBPath   string   `json:"adb_path,omitempty"`
+	MaxTTLSec int      `json:"max_ttl_sec,omitempty"`
+	KeepAwake *bool    `json:"keep_awake,omitempty"`
+}
+
+// EffectiveKeepAwake returns the configured default for the macOS lend page
+// keep-awake checkbox (true when unset, spec §8).
+func (c Config) EffectiveKeepAwake() bool {
+	if c.KeepAwake == nil {
+		return true
+	}
+	return *c.KeepAwake
+}
+
+// EffectiveMaxTTL returns the configured owner max TTL, or DefaultOwnerMaxTTL
+// when unset.
+func (c Config) EffectiveMaxTTL() time.Duration {
+	if c.MaxTTLSec <= 0 {
+		return DefaultOwnerMaxTTL
+	}
+	d := time.Duration(c.MaxTTLSec) * time.Second
+	if d > MaxLeaseTTL {
+		return MaxLeaseTTL
+	}
+	return d
+}
+
+// Normalize validates and canonicalizes c without modifying the caller's slice.
+func (c Config) Normalize() (Config, error) {
+	if c.Version == 0 {
+		c.Version = ConfigVersion
+	}
+	if c.Version != ConfigVersion {
+		return Config{}, envelope.New(envelope.CodeInvalidInput, "unsupported lend config version %d (want %d)", c.Version, ConfigVersion)
+	}
+	seen := make(map[string]struct{}, len(c.Brokers))
+	var brokers []string
+	for _, raw := range c.Brokers {
+		canon, err := NormalizeBrokerURL(raw)
+		if err != nil {
+			return Config{}, err
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		brokers = append(brokers, canon)
+	}
+	sort.Strings(brokers)
+	c.Brokers = brokers
+
+	c.ADBPath = strings.TrimSpace(c.ADBPath)
+	if c.ADBPath != "" {
+		if why := sanitize.Check(sanitize.Path, c.ADBPath); why != "" {
+			return Config{}, envelope.New(envelope.CodeInvalidInput, "lend config adb_path %s", why)
+		}
+		if !filepath.IsAbs(c.ADBPath) {
+			return Config{}, envelope.New(envelope.CodeInvalidInput, "lend config adb_path must be an absolute path")
+		}
+		c.ADBPath = filepath.Clean(c.ADBPath)
+	}
+
+	if c.MaxTTLSec != 0 {
+		minSec := int(MinLeaseTTL / time.Second)
+		maxSec := int(MaxLeaseTTL / time.Second)
+		if c.MaxTTLSec < minSec || c.MaxTTLSec > maxSec {
+			return Config{}, envelope.New(envelope.CodeInvalidInput, "lend config max_ttl_sec %d outside [%d, %d]", c.MaxTTLSec, minSec, maxSec)
+		}
+	}
+	if c.KeepAwake != nil {
+		v := *c.KeepAwake
+		c.KeepAwake = &v
+	}
+	return c, nil
+}
+
+// LoadConfig reads and strictly validates <stateDir>/lend/config.json.
+// Returns (default Config{Version: 1}, false, nil) when the file does not exist
+// without creating any directory or file. Symlinks, unknown keys, duplicate
+// keys, unsupported versions, and invalid broker URLs fail loudly with
+// invalid_input.
+func LoadConfig(stateDir string) (Config, bool, error) {
+	if stateDir == "" {
+		return Config{}, false, envelope.New(envelope.CodeInvalidInput, "lend config requires stateDir")
+	}
+	path := ConfigPath(stateDir)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Config{Version: ConfigVersion}, false, nil
+	}
+	if err != nil {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "stat lend config %s: %v", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "lend config %s must be a regular file", path)
+	}
+	if fi.Size() > maxConfigBytes {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "lend config %s exceeds %d bytes", path, maxConfigBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "read lend config %s: %v", path, err)
+	}
+	if err := checkNoDuplicateJSONKeys(raw); err != nil {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "invalid lend config %s: %s", path, envelope.As(err).Message)
+	}
+	var cfg Config
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "parse lend config %s: %v", path, err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "trailing data in lend config %s", path)
+	}
+	if cfg.Version != ConfigVersion {
+		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "unsupported lend config version %d in %s (want %d)", cfg.Version, path, ConfigVersion)
+	}
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return Config{}, true, err
+	}
+	return norm, true, nil
+}
+
+// MarshalConfig encodes a normalized Config to deterministic indented JSON.
+func MarshalConfig(cfg Config) ([]byte, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.MarshalIndent(norm, "", "  ")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "marshal lend config: %v", err)
+	}
+	return append(raw, '\n'), nil
+}
+
+// SaveConfig atomically writes <stateDir>/lend/config.json with mode 0600
+// (inside a 0700 directory) and fsyncs both the file and parent directory.
+// Returns changed=false without rewriting when the on-disk file already has
+// identical canonical bytes and 0600 permissions.
+func SaveConfig(stateDir string, cfg Config) (bool, error) {
+	if stateDir == "" {
+		return false, envelope.New(envelope.CodeInvalidInput, "lend config requires stateDir")
+	}
+	raw, err := MarshalConfig(cfg)
+	if err != nil {
+		return false, err
+	}
+	path := ConfigPath(stateDir)
+	if fi, serr := os.Lstat(path); serr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return false, envelope.New(envelope.CodeInvalidInput, "refusing to overwrite non-regular lend config %s", path)
+		}
+		if cur, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(cur, raw) && fi.Mode().Perm() == 0o600 {
+			return false, nil
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return false, envelope.New(envelope.CodeInternal, "stat lend config %s: %v", path, serr)
+	}
+
+	dir := LendDir(stateDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, envelope.New(envelope.CodeInternal, "create lend config dir %s: %v", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return false, envelope.New(envelope.CodeInternal, "chmod lend config dir %s: %v", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return false, envelope.New(envelope.CodeInternal, "create temp lend config: %v", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return false, envelope.New(envelope.CodeInternal, "chmod temp lend config: %v", err)
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		cleanupTmp()
+		return false, envelope.New(envelope.CodeInternal, "write temp lend config: %v", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return false, envelope.New(envelope.CodeInternal, "sync temp lend config: %v", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, envelope.New(envelope.CodeInternal, "close temp lend config: %v", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, envelope.New(envelope.CodeInternal, "install lend config %s: %v", path, err)
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return true, nil
+}

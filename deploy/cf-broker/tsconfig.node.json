@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["interop/**/*.ts", "vitest.config.ts", "vitest.interop.config.ts"]
+  "include": ["interop/**/*.ts", "test-page/**/*.ts", "vitest.config.ts", "vitest.interop.config.ts", "vitest.page.config.ts"]
 }

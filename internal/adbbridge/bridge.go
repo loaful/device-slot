@@ -30,8 +30,21 @@ type Config struct {
 	// sockets are created at <RevSocketRoot>/<leaseID>/<devicePort>.sock.
 	// It is always chosen by the host, never by the caller (spec §5.3).
 	RevSocketRoot string
-	// Now overrides the clock in tests.
+	// Now overrides the wall clock in tests (and monotonic clock when NowMono
+	// is nil and Now returns real time.Now()).
 	Now func() time.Time
+	// NowMono optionally overrides the monotonic clock in split-clock tests so
+	// wall-clock jumps and monotonic elapsed bounds can be exercised independently.
+	NowMono func() time.Duration
+	// CheckDeadline optionally binds this bridge to an external wall+monotonic
+	// DualDeadline captured at lease issuance (so elapsed time between Grant
+	// issuance and bridge attach counts against the same monotonic budget).
+	CheckDeadline func() error
+	// ExpectedUpstreamTransportID optionally pins every host-side ADB transport
+	// selection to the exact upstream transport_id observed at approval time so
+	// a disconnect/reconnect on the same serial is rejected fail-closed (S2-9).
+	// Zero preserves legacy serial-only selection.
+	ExpectedUpstreamTransportID uint64
 	// DevToolsInspector optionally overrides /proc inspection in tests.
 	DevToolsInspector DevToolsInspector
 	// OnBeforeReverseAdd is invoked synchronously before registering a reverse
@@ -67,11 +80,17 @@ const (
 // HostBridge is the host-side authority for one leased Android slot.
 // It enforces the service allowlist, fence and deadline admission/I/O checks,
 // the synchronous revocation barrier, and host-owned reverse unix sockets.
+type fencedClosable interface {
+	forceClose()
+}
+
 type HostBridge struct {
 	cfg         Config
 	policy      adbproto.Policy
 	enrolledSet map[string]bool
 	createdAt   time.Time
+	createdMono time.Duration
+	expiresWall time.Time
 	ttl         time.Duration
 
 	// ioMu serializes enterIO/open registration (RLock) against Revoke (Lock)
@@ -80,7 +99,7 @@ type HostBridge struct {
 	ioMu         sync.RWMutex
 	revoked      bool
 	revokeReason envelope.Code
-	streams      map[*fencedStream]struct{}
+	streams      map[fencedClosable]struct{}
 	reverses     map[uint16]*reverseEntry
 	closing      []*reverseEntry
 	cleanupPend  bool
@@ -134,15 +153,14 @@ func New(cfg Config) (*HostBridge, error) {
 	if cfg.DialUpstream == nil {
 		return nil, envelope.New(envelope.CodeInternal, "host bridge requires an UpstreamDialer")
 	}
-	if cfg.Policy.Profile == "" {
-		if cfg.Meta.Profile != "" {
-			cfg.Policy.Profile = cfg.Meta.Profile
-		} else {
-			cfg.Policy.Profile = adbproto.ProfileFull
-		}
+	if !adbproto.ValidProfile(cfg.Policy.Profile) {
+		return nil, envelope.New(envelope.CodeInvalidInput, "host bridge requires a valid explicit policy profile, got %q", cfg.Policy.Profile)
 	}
-	if cfg.Meta.Profile == "" {
-		cfg.Meta.Profile = cfg.Policy.Profile
+	if !adbproto.ValidProfile(cfg.Meta.Profile) {
+		return nil, envelope.New(envelope.CodeInvalidInput, "host bridge requires a valid explicit lease profile, got %q", cfg.Meta.Profile)
+	}
+	if cfg.Meta.Profile != cfg.Policy.Profile {
+		return nil, envelope.New(envelope.CodeInvalidInput, "host bridge policy profile %q does not match lease profile %q", cfg.Policy.Profile, cfg.Meta.Profile)
 	}
 	if cfg.Meta.TransportID == 0 {
 		cfg.Meta.TransportID = 1
@@ -156,9 +174,20 @@ func New(cfg Config) (*HostBridge, error) {
 		nowFn = time.Now
 	}
 	createdAt := nowFn()
-	var ttl time.Duration
+	var createdMono time.Duration
+	if cfg.NowMono != nil {
+		createdMono = cfg.NowMono()
+	}
+	var (
+		expiresWall time.Time
+		ttl         time.Duration
+	)
 	if !cfg.Meta.ExpiresAt.IsZero() {
-		ttl = cfg.Meta.ExpiresAt.Sub(createdAt)
+		// Strip any monotonic component so wall-clock comparisons stay true
+		// across OS sleep/wake when the monotonic clock freezes (spec §8).
+		expiresWall = cfg.Meta.ExpiresAt.UTC().Round(0)
+		cfg.Meta.ExpiresAt = expiresWall
+		ttl = expiresWall.Sub(createdAt.UTC().Round(0))
 	}
 
 	genCtx, genCancel := context.WithCancel(context.Background())
@@ -174,8 +203,10 @@ func New(cfg Config) (*HostBridge, error) {
 		policy:      cfg.Policy,
 		enrolledSet: enrolled,
 		createdAt:   createdAt,
+		createdMono: createdMono,
+		expiresWall: expiresWall,
 		ttl:         ttl,
-		streams:     map[*fencedStream]struct{}{},
+		streams:     map[fencedClosable]struct{}{},
 		reverses:    map[uint16]*reverseEntry{},
 		genCtx:      genCtx,
 		genCancel:   genCancel,
@@ -185,6 +216,11 @@ func New(cfg Config) (*HostBridge, error) {
 	// HostBridge never lets raw `host:forward:*` / `host:killforward*` through
 	// its device-service gate; those stay caller-local in internal/adbadapter.
 	b.policy.AllowForward = false
+	if b.policy.Profile == adbproto.ProfileInfo {
+		b.policy.AllowReverse = false
+		b.policy.AllowChromeDevTools = false
+		b.policy.DenyDevTools = true
+	}
 	if b.policy.Profile == adbproto.ProfileH5 && b.policy.AuthorizeWebViewPID == nil && len(b.enrolledSet) > 0 {
 		b.policy.AuthorizeWebViewPID = b.authorizeEnrolledWebViewPID
 	}
@@ -233,13 +269,19 @@ func (b *HostBridge) ExtendDeadline(newExpires time.Time) error {
 		return envelope.New(envelope.CodeLeaseExpired, "lease %s (fence %d) expired", b.cfg.Meta.LeaseID, b.cfg.Meta.Fence)
 	}
 	now := b.now()
-	if !newExpires.After(now) {
+	newWall := newExpires.UTC().Round(0)
+	if !newWall.After(now.UTC().Round(0)) {
 		return envelope.New(envelope.CodeInvalidInput, "renewed expiry must be in the future")
 	}
-	b.cfg.Meta.ExpiresAt = newExpires
-	b.ttl = newExpires.Sub(b.createdAt)
+	b.cfg.Meta.ExpiresAt = newWall
+	b.expiresWall = newWall
+	if b.cfg.NowMono != nil {
+		b.ttl = (b.cfg.NowMono() - b.createdMono) + newWall.Sub(now.UTC().Round(0))
+	} else {
+		b.ttl = now.Sub(b.createdAt) + newWall.Sub(now.UTC().Round(0))
+	}
 	if !b.cfg.DisableExpiryTimer {
-		b.scheduleExpiryTimerLocked(newExpires.Sub(now))
+		b.scheduleExpiryTimerLocked(newWall.Sub(now.UTC().Round(0)))
 	}
 	return nil
 }
@@ -251,20 +293,49 @@ func (b *HostBridge) now() time.Time {
 	return time.Now()
 }
 
-// isExpiredNow enforces both wall-clock expiry (against injected or real Now)
-// and monotonic elapsed TTL (protecting against clock adjustments, X1).
+func (b *HostBridge) monoElapsed(now time.Time) time.Duration {
+	if b.cfg.NowMono != nil {
+		return b.cfg.NowMono() - b.createdMono
+	}
+	return now.Sub(b.createdAt)
+}
+
+// isExpiredNow enforces BOTH wall-clock expiry (stripping Go's monotonic
+// component so sleep/wake jumps are always caught) AND monotonic elapsed TTL
+// (protecting against backward wall-clock steps, spec §8 / X1).
 func (b *HostBridge) isExpiredNow() bool {
-	if b.cfg.Meta.ExpiresAt.IsZero() {
+	if b.cfg.CheckDeadline != nil && b.cfg.CheckDeadline() != nil {
+		return true
+	}
+	if b.expiresWall.IsZero() {
 		return false
 	}
 	now := b.now()
-	if !now.Before(b.cfg.Meta.ExpiresAt) {
+	if !now.UTC().Round(0).Before(b.expiresWall) {
 		return true
 	}
-	if b.ttl > 0 && now.Sub(b.createdAt) >= b.ttl {
+	if b.ttl > 0 && b.monoElapsed(now) >= b.ttl {
 		return true
 	}
 	return false
+}
+
+// CheckActive returns nil iff this generation is neither revoked nor expired
+// on either the wall clock or the monotonic clock.
+func (b *HostBridge) CheckActive() error {
+	b.ioMu.RLock()
+	if b.revoked {
+		err := b.closedErrLocked()
+		b.ioMu.RUnlock()
+		return err
+	}
+	if b.isExpiredNow() {
+		b.ioMu.RUnlock()
+		go func() { _ = b.Revoke(envelope.CodeLeaseExpired) }()
+		return envelope.New(envelope.CodeLeaseExpired, "lease %s (fence %d) expired", b.cfg.Meta.LeaseID, b.cfg.Meta.Fence)
+	}
+	b.ioMu.RUnlock()
+	return nil
 }
 
 // LeaseInfo returns a copy of the bound lease metadata.
@@ -419,6 +490,8 @@ func (b *HostBridge) beginOp(ctx context.Context) (context.Context, func(), erro
 
 // DeviceFeatures queries the leased device's advertised features from the
 // upstream ADB server and intersects them with adbproto.SupportedFeatures.
+// Under ProfileInfo, returns an empty feature list so stock adb uses plain
+// single-line legacy getprop queries rather than shell_v2/abb/sendrecv_v2.
 func (b *HostBridge) DeviceFeatures(ctx context.Context) ([]string, error) {
 	opCtx, release, err := b.beginOp(ctx)
 	if err != nil {
@@ -426,6 +499,15 @@ func (b *HostBridge) DeviceFeatures(ctx context.Context) ([]string, error) {
 	}
 	defer release()
 
+	if b.policy.Profile == adbproto.ProfileInfo {
+		return nil, nil
+	}
+
+	if b.cfg.ExpectedUpstreamTransportID > 0 {
+		if err := b.verifyUpstreamTransport(opCtx); err != nil {
+			return nil, err
+		}
+	}
 	conn, stopAbort, err := dialUpstreamWithCancel(opCtx, b.cfg.DialUpstream, 3*time.Second)
 	if err != nil {
 		return nil, err
@@ -444,6 +526,170 @@ func (b *HostBridge) DeviceFeatures(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return adbproto.IntersectFeatures(strings.Split(raw, ",")), nil
+}
+
+// DeviceInfo queries the leased device's state and fixed read-only model/SDK
+// properties using strictly host-built upstream operations with zero caller
+// input passed through (v0.3.0 spec §6).
+func (b *HostBridge) DeviceInfo(ctx context.Context) (DeviceInfo, error) {
+	opCtx, release, err := b.beginOp(ctx)
+	if err != nil {
+		return DeviceInfo{}, err
+	}
+	defer release()
+
+	if b.cfg.ExpectedUpstreamTransportID > 0 {
+		if err := b.verifyUpstreamTransport(opCtx); err != nil {
+			return DeviceInfo{}, err
+		}
+	}
+	state, err := b.queryDeviceState(opCtx)
+	if err != nil {
+		return DeviceInfo{}, err
+	}
+	props := make(map[string]string, len(adbproto.InfoPropKeys))
+	for _, key := range adbproto.InfoPropKeys {
+		val, perr := b.readFixedProp(opCtx, key)
+		if perr != nil {
+			if opCtx.Err() != nil {
+				return DeviceInfo{}, b.closedErr()
+			}
+			if envelope.As(perr).Code == envelope.CodeSlotOffline {
+				return DeviceInfo{}, perr
+			}
+			continue
+		}
+		if val != "" {
+			props[key] = val
+		}
+	}
+	return DeviceInfo{
+		Serial: b.cfg.Meta.Serial,
+		State:  state,
+		Props:  props,
+	}, nil
+}
+
+func (b *HostBridge) queryDeviceState(ctx context.Context) (string, error) {
+	conn, stopAbort, err := dialUpstreamWithCancel(ctx, b.cfg.DialUpstream, 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		stopAbort()
+		_ = conn.Close()
+	}()
+	req := "host-serial:" + b.cfg.Meta.Serial + ":get-state"
+	if err := adbproto.WriteMessage(conn, req); err != nil {
+		return "", err
+	}
+	raw, err := adbproto.ReadOKAYData(conn)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(sanitize.Strip(raw)), nil
+}
+
+func (b *HostBridge) readFixedProp(ctx context.Context, canonicalKey string) (string, error) {
+	conn, stopAbort, err := dialUpstreamWithCancel(ctx, b.cfg.DialUpstream, 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		stopAbort()
+		_ = conn.Close()
+	}()
+	if err := b.selectTransport(conn); err != nil {
+		return "", err
+	}
+	// Strictly host-built command from the static allowlist; never caller bytes.
+	if err := adbproto.SendRequest(conn, "shell:getprop "+canonicalKey); err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(io.LimitReader(conn, 512))
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(sanitize.Strip(string(raw)))
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	return line, nil
+}
+
+// infoPropStream serves one host-fetched read-only property value and refuses
+// caller writes so no caller input can ever reach the device under ProfileInfo.
+type infoPropStream struct {
+	bridge *HostBridge
+	mu     sync.Mutex
+	buf    []byte
+	closed atomic.Bool
+}
+
+func (s *infoPropStream) enterIO() error {
+	if s.closed.Load() {
+		return s.bridge.closedErr()
+	}
+	s.bridge.ioMu.RLock()
+	if s.closed.Load() || s.bridge.revoked {
+		err := s.bridge.closedErrLocked()
+		s.bridge.ioMu.RUnlock()
+		return err
+	}
+	if s.bridge.isExpiredNow() {
+		s.bridge.ioMu.RUnlock()
+		go func() { _ = s.bridge.Revoke(envelope.CodeLeaseExpired) }()
+		return envelope.New(envelope.CodeLeaseExpired, "lease %s (fence %d) expired", s.bridge.cfg.Meta.LeaseID, s.bridge.cfg.Meta.Fence)
+	}
+	s.bridge.ioWG.Add(1)
+	s.bridge.ioMu.RUnlock()
+	return nil
+}
+
+func (s *infoPropStream) Read(p []byte) (int, error) {
+	if err := s.enterIO(); err != nil {
+		return 0, err
+	}
+	defer s.bridge.ioWG.Done()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return 0, s.bridge.closedErr()
+	}
+	if len(s.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+func (s *infoPropStream) Write(_ []byte) (int, error) {
+	if err := s.enterIO(); err != nil {
+		return 0, err
+	}
+	defer s.bridge.ioWG.Done()
+	return 0, &adbproto.ServiceNotAllowedError{
+		Service: "stdin",
+		Reason:  "info rights are read-only and refuse caller input",
+	}
+}
+
+func (s *infoPropStream) forceClose() {
+	s.closed.Store(true)
+	s.mu.Lock()
+	s.buf = nil
+	s.mu.Unlock()
+}
+
+func (s *infoPropStream) Close() error {
+	s.forceClose()
+	if s.bridge != nil {
+		s.bridge.ioMu.Lock()
+		delete(s.bridge.streams, s)
+		s.bridge.ioMu.Unlock()
+	}
+	return nil
 }
 
 // OpenService opens one authorized device service stream for the active lease.
@@ -471,11 +717,45 @@ func (b *HostBridge) OpenServiceWithFence(ctx context.Context, fence uint64, ser
 		return nil, err
 	}
 
+	// Under ProfileInfo, answer strictly from host-built operations and never
+	// pass caller bytes to upstream ADB (v0.3.0 spec §6).
+	if b.policy.Profile == adbproto.ProfileInfo {
+		canonicalKey, ok := adbproto.CanonicalInfoProp(service)
+		if !ok {
+			return nil, &adbproto.ServiceNotAllowedError{
+				Service: service,
+				Reason:  "info rights allow only fixed read-only device state and model/SDK properties",
+			}
+		}
+		val, perr := b.readFixedProp(opCtx, canonicalKey)
+		if perr != nil {
+			return nil, perr
+		}
+		var body []byte
+		if val != "" {
+			body = []byte(val + "\n")
+		}
+		is := &infoPropStream{bridge: b, buf: body}
+		b.ioMu.Lock()
+		if b.revoked || b.isExpiredNow() || b.cleanupPend {
+			err := b.closedErrLocked()
+			if b.cleanupPend && !b.revoked {
+				err = envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.cfg.Meta.Serial)
+			}
+			b.ioMu.Unlock()
+			is.forceClose()
+			return nil, err
+		}
+		b.streams[is] = struct{}{}
+		b.ioMu.Unlock()
+		return is, nil
+	}
+
 	conn, stopAbort, err := dialUpstreamWithCancel(opCtx, b.cfg.DialUpstream, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	if err := selectTransport(conn, b.cfg.Meta.Serial); err != nil {
+	if err := b.selectTransport(conn); err != nil {
 		stopAbort()
 		_ = conn.Close()
 		return nil, err
@@ -922,11 +1202,11 @@ func (b *HostBridge) Revoke(reason envelope.Code) error {
 		close(b.done)
 		b.genCancel()
 
-		streams := make([]*fencedStream, 0, len(b.streams))
+		streams := make([]fencedClosable, 0, len(b.streams))
 		for s := range b.streams {
 			streams = append(streams, s)
 		}
-		b.streams = map[*fencedStream]struct{}{}
+		b.streams = map[fencedClosable]struct{}{}
 
 		var revokeOwned []*reverseEntry
 		for _, r := range b.reverses {
@@ -1104,7 +1384,7 @@ func (b *HostBridge) registerDeviceReverse(ctx context.Context, devicePort uint1
 		stopAbort()
 		_ = conn.Close()
 	}()
-	if err := selectTransport(conn, b.cfg.Meta.Serial); err != nil {
+	if err := b.selectTransport(conn); err != nil {
 		return false, err
 	}
 	req := fmt.Sprintf("reverse:forward:norebind:tcp:%d;localfilesystem:%s", devicePort, sockPath)
@@ -1127,7 +1407,7 @@ func (b *HostBridge) killDeviceReverse(ctx context.Context, devicePort uint16) e
 		stopAbort()
 		_ = conn.Close()
 	}()
-	if err := selectTransport(conn, b.cfg.Meta.Serial); err != nil {
+	if err := b.selectTransport(conn); err != nil {
 		return err
 	}
 	req := fmt.Sprintf("reverse:killforward:tcp:%d", devicePort)
@@ -1146,7 +1426,7 @@ func (b *HostBridge) listDeviceReverses(ctx context.Context) ([]string, error) {
 		stopAbort()
 		_ = conn.Close()
 	}()
-	if err := selectTransport(conn, b.cfg.Meta.Serial); err != nil {
+	if err := b.selectTransport(conn); err != nil {
 		return nil, err
 	}
 	if err := adbproto.WriteMessage(conn, "reverse:list-forward"); err != nil {
@@ -1219,11 +1499,42 @@ func (b *HostBridge) retireReverseTargets(targets []reverseTarget) error {
 	return b.markCleanupPending(strings.Join(failures, "; "))
 }
 
-func selectTransport(conn net.Conn, serial string) error {
-	if err := adbproto.WriteMessage(conn, "host:tport:serial:"+serial); err != nil {
+func (b *HostBridge) selectTransport(conn net.Conn) error {
+	tid, err := selectTransportID(conn, b.cfg.Meta.Serial)
+	if err != nil {
 		return err
 	}
-	_, err := adbproto.ReadOKAYTransport(conn)
+	if b.cfg.ExpectedUpstreamTransportID > 0 && tid != b.cfg.ExpectedUpstreamTransportID {
+		return envelope.New(
+			envelope.CodeSlotOffline,
+			"device %s reconnected on upstream adb transport %d (expected approved transport %d)",
+			b.cfg.Meta.Serial, tid, b.cfg.ExpectedUpstreamTransportID,
+		)
+	}
+	return nil
+}
+
+func (b *HostBridge) verifyUpstreamTransport(ctx context.Context) error {
+	conn, stopAbort, err := dialUpstreamWithCancel(ctx, b.cfg.DialUpstream, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		stopAbort()
+		_ = conn.Close()
+	}()
+	return b.selectTransport(conn)
+}
+
+func selectTransportID(conn net.Conn, serial string) (uint64, error) {
+	if err := adbproto.WriteMessage(conn, "host:tport:serial:"+serial); err != nil {
+		return 0, err
+	}
+	return adbproto.ReadOKAYTransport(conn)
+}
+
+func selectTransport(conn net.Conn, serial string) error {
+	_, err := selectTransportID(conn, serial)
 	return err
 }
 

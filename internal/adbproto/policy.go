@@ -13,6 +13,7 @@ type Profile string
 const (
 	ProfileFull Profile = "full"
 	ProfileH5   Profile = "h5"
+	ProfileInfo Profile = "info"
 )
 
 // Policy is the authoritative ADB service allowlist for one lease. Both the
@@ -40,6 +41,70 @@ type Policy struct {
 	// AuthorizeWebViewPID verifies on h5 leases that pid belongs to an enrolled
 	// package (spec §5.4, H10). When nil on h5, all webview sockets fail closed.
 	AuthorizeWebViewPID func(ctx context.Context, pid int) (bool, error)
+}
+
+// ValidProfile reports whether p is a recognized lease capability profile.
+// Empty or unknown profiles are never valid and fail closed.
+func ValidProfile(p Profile) bool {
+	switch p {
+	case ProfileFull, ProfileH5, ProfileInfo:
+		return true
+	default:
+		return false
+	}
+}
+
+// InfoPolicy returns the read-only policy for lend `info` rights (spec §6):
+// fixed device state and model/SDK properties only, with no forward, no
+// reverse, and DevTools denied.
+func InfoPolicy() Policy {
+	return Policy{
+		Profile:             ProfileInfo,
+		AllowForward:        false,
+		AllowReverse:        false,
+		AllowChromeDevTools: false,
+		DenyDevTools:        true,
+	}
+}
+
+// InfoPropKeys is the closed, host-owned set of read-only Android model and
+// SDK properties exposed under ProfileInfo (v0.3.0 spec §6).
+var InfoPropKeys = []string{
+	"ro.product.model",
+	"ro.product.manufacturer",
+	"ro.product.brand",
+	"ro.product.device",
+	"ro.product.name",
+	"ro.build.version.release",
+	"ro.build.version.sdk",
+	"ro.build.version.codename",
+	"ro.build.version.incremental",
+	"ro.build.version.security_patch",
+	"ro.product.cpu.abi",
+}
+
+var infoPropLookup = func() map[string]string {
+	m := make(map[string]string, len(InfoPropKeys))
+	for _, k := range InfoPropKeys {
+		m[k] = k
+	}
+	return m
+}()
+
+// CanonicalInfoProp checks whether service is an exact fixed-property read
+// (`shell:getprop <key>` or `exec:getprop <key>`) for one of InfoPropKeys and
+// returns the host-owned constant property key. No caller bytes are returned.
+func CanonicalInfoProp(service string) (string, bool) {
+	var rest string
+	if r, ok := strings.CutPrefix(service, "shell:getprop "); ok {
+		rest = r
+	} else if r, ok := strings.CutPrefix(service, "exec:getprop "); ok {
+		rest = r
+	} else {
+		return "", false
+	}
+	canonical, ok := infoPropLookup[rest]
+	return canonical, ok
 }
 
 // FullPolicy returns the standard spec §5.1 policy for a full-device lease.
@@ -279,6 +344,15 @@ func hostKindForForward(k ForwardKind) HostRequestKind {
 func (p Policy) AuthorizeDeviceService(ctx context.Context, service string) error {
 	if service == "" {
 		return &ServiceNotAllowedError{Service: service, Reason: "empty device service"}
+	}
+	if !ValidProfile(p.Profile) {
+		return &ServiceNotAllowedError{Service: service, Reason: "empty or unknown lease profile"}
+	}
+	if p.Profile == ProfileInfo {
+		if _, ok := CanonicalInfoProp(service); ok {
+			return nil
+		}
+		return &ServiceNotAllowedError{Service: service, Reason: "info rights allow only fixed read-only device state and model/SDK properties"}
 	}
 
 	// DevTools abstract sockets (spec §5.1, §5.4, H10, A9, C2).

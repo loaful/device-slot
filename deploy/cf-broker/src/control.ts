@@ -239,6 +239,10 @@ export class ControlBroker extends DurableObject<Env> {
       `CREATE TABLE IF NOT EXISTS channels (
          key TEXT PRIMARY KEY, gen INTEGER NOT NULL, active INTEGER NOT NULL, expires_ms INTEGER NOT NULL)`,
     );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS lend_rate (
+         id INTEGER PRIMARY KEY CHECK (id = 1), window_start_ms INTEGER NOT NULL, count INTEGER NOT NULL)`,
+    );
     this.brokerID = this.loadBrokerID(env.BROKER_ID);
     this.reconcileHosts();
   }
@@ -318,10 +322,15 @@ export class ControlBroker extends DurableObject<Env> {
       .done();
   }
 
-  private channelCount(active: 0 | 1, exceptKey = ""): number {
+  private isLendKey(key: string): boolean {
+    return key.startsWith("/lend/");
+  }
+
+  private channelCount(active: 0 | 1, scope: "data" | "lend", exceptKey = ""): number {
+    const filter = scope === "lend" ? "key LIKE '/lend/%'" : "key NOT LIKE '/lend/%'";
     return this.sql
       .exec<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM channels WHERE active = ? AND expires_ms > ? AND key != ?`,
+        `SELECT COUNT(*) AS n FROM channels WHERE active = ? AND expires_ms > ? AND key != ? AND ${filter}`,
         active,
         Date.now(),
         exceptKey,
@@ -330,7 +339,7 @@ export class ControlBroker extends DurableObject<Env> {
   }
 
   private activeChannels(): number {
-    return this.channelCount(1);
+    return this.channelCount(1, "data");
   }
 
   // ---- data-channel accounting (RPC from the Worker and DataChannel) ----
@@ -340,20 +349,53 @@ export class ControlBroker extends DurableObject<Env> {
     return this.activeChannels() < this.limits.maxActiveChannels;
   }
 
+  /**
+   * Pre-upgrade admission for `/v1/lend`: enforces the per-minute lend rate cap
+   * and lend's own active/pending quotas without borrowing from `/v1/data`.
+   */
+  admitLend(role: "caller" | "host"): { ok: true } | { ok: false; error: string } {
+    const now = Date.now();
+    if (this.limits.lendRatePerMin > 0) {
+      const row = this.sql
+        .exec<{ window_start_ms: number; count: number }>(`SELECT window_start_ms, count FROM lend_rate WHERE id = 1`)
+        .toArray()[0];
+      if (!row || now - row.window_start_ms >= 60_000) {
+        this.sql.exec(
+          `INSERT INTO lend_rate (id, window_start_ms, count) VALUES (1, ?, 1)
+           ON CONFLICT(id) DO UPDATE SET window_start_ms = excluded.window_start_ms, count = 1`,
+          now,
+        );
+      } else if (row.count >= this.limits.lendRatePerMin) {
+        return { ok: false, error: "broker lend rate limit reached" };
+      } else {
+        this.sql.exec(`UPDATE lend_rate SET count = count + 1 WHERE id = 1`);
+      }
+    }
+    if (this.channelCount(1, "lend") >= this.limits.lendMaxActive) {
+      return { ok: false, error: "broker active lend channel limit reached" };
+    }
+    if (role === "caller" && this.channelCount(0, "lend") >= this.limits.lendMaxPending) {
+      return { ok: false, error: "broker pending lend rendezvous limit reached" };
+    }
+    return { ok: true };
+  }
+
   // Every reservation row names the DataChannel pairing attempt (`gen`,
   // strictly increasing per key) that holds it, so a late call from an ended
   // attempt is a no-op.
 
   /**
-   * A first peer is waiting for its partner. False once
-   * MAX_PENDING_RENDEZVOUS wait, or when the key's row belongs to the same or
-   * a newer attempt (a late reserve never displaces a newer pair).
+   * A first peer is waiting for its partner. Enforces the key's own namespace
+   * pending cap (`MAX_PENDING_RENDEZVOUS` for `/v1/data`, `LEND_MAX_PENDING`
+   * for `/v1/lend`) so `/v1/lend` never shrinks `/v1/data`'s quota.
    */
   reserveChannel(key: string, gen: number, expiresMs: number): boolean {
     this.sql.exec(`DELETE FROM channels WHERE expires_ms <= ?`, Date.now());
     const held = this.sql.exec<{ gen: number }>(`SELECT gen FROM channels WHERE key = ?`, key).toArray()[0];
     if (held && held.gen >= gen) return false;
-    if (this.channelCount(0, key) >= this.limits.maxPendingRendezvous) return false;
+    const scope = this.isLendKey(key) ? "lend" : "data";
+    const cap = scope === "lend" ? this.limits.lendMaxPending : this.limits.maxPendingRendezvous;
+    if (this.channelCount(0, scope, key) >= cap) return false;
     // A newer attempt replaces whatever an ended one left behind.
     this.sql.exec(
       `INSERT INTO channels (key, gen, active, expires_ms) VALUES (?, ?, 0, ?)
@@ -367,15 +409,16 @@ export class ControlBroker extends DurableObject<Env> {
 
   /**
    * Both peers are present: turns attempt `gen`'s pending reservation into an
-   * active one. False when that reservation is gone (released or replaced)
-   * or MAX_ACTIVE_CHANNELS is reached; the reservation is dropped then.
+   * active one under the key's own namespace active cap.
    */
   activateChannel(key: string, gen: number, expiresMs: number): boolean {
     const held = this.sql
       .exec(`SELECT 1 FROM channels WHERE key = ? AND gen = ? AND active = 0 AND expires_ms > ?`, key, gen, Date.now())
       .toArray().length;
     if (held === 0) return false;
-    if (this.channelCount(1, key) >= this.limits.maxActiveChannels) {
+    const scope = this.isLendKey(key) ? "lend" : "data";
+    const cap = scope === "lend" ? this.limits.lendMaxActive : this.limits.maxActiveChannels;
+    if (this.channelCount(1, scope, key) >= cap) {
       this.releaseChannel(key, gen);
       return false;
     }

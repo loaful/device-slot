@@ -104,6 +104,130 @@ func TestApproverAppletRunsCLIWithArgv(t *testing.T) {
 	}
 }
 
+// TestApproverAppletV2LendStdinAndFinderReopen compiles the real applet v2
+// source and proves:
+//  1. device-slot://lend?... is passed strictly on stdin to `lend accept --gui`
+//     (never in argv, hostile shell syntax never runs a shell, newlines refused);
+//  2. Finder `on run` (`reopenLends`) invokes `lend status --open --gui` with
+//     the bound state root and stripped PATH.
+func TestApproverAppletV2LendStdinAndFinderReopen(t *testing.T) {
+	skipUnlessDarwin(t)
+	dir := t.TempDir()
+	scpt := filepath.Join(dir, "main.scpt")
+	if out, err := exec.Command("/usr/bin/osacompile", "-o", scpt, "-e", approverScript).CombinedOutput(); err != nil {
+		t.Fatalf("compile: %v\n%s", err, out)
+	}
+	bundle := filepath.Join(dir, "fake.app") + "/"
+	res := filepath.Join(bundle, "Contents", "Resources")
+	if err := os.MkdirAll(res, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argvFile := filepath.Join(dir, "argv.txt")
+	stdinFile := filepath.Join(dir, "stdin.txt")
+	doneFile := filepath.Join(dir, "done.txt")
+	pwned := filepath.Join(dir, "pwned")
+	cliPath := filepath.Join(dir, "fake-cli")
+	script := "#!/bin/sh\n" +
+		"{ for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; echo \"STATE=$DEVICE_SLOT_STATE_DIR\"; echo \"HOME=$HOME\"; echo \"PATH=$PATH\"; } > " + argvFile + "\n" +
+		"cat > " + stdinFile + "\n" +
+		"echo ok > " + doneFile + "\n"
+	if err := os.WriteFile(cliPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	boundHome := filepath.Join(dir, "bound home")
+	cfg, _ := json.Marshal(approverConfig{Marker: approverMarker, Version: 1, CLI: cliPath, StateDir: "/tmp/lend state", Home: boundHome, ScriptSHA256: approverScriptSHA256()})
+	if err := os.WriteFile(filepath.Join(res, approverConfigName), cfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitDone := func() (string, string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(doneFile); err == nil {
+				a, _ := os.ReadFile(argvFile)
+				s, _ := os.ReadFile(stdinFile)
+				return string(a), string(s)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for fake-cli launched by applet v2")
+		return "", ""
+	}
+	resetFiles := func() {
+		_ = os.Remove(argvFile)
+		_ = os.Remove(stdinFile)
+		_ = os.Remove(doneFile)
+	}
+
+	// 1. v2 lend link goes strictly on stdin, NEVER in argv, and receives the
+	// exact bound HOME from device-slot-approver.json (matching lend setup's
+	// GUI environment check).
+	secretCanary := "SECRETSEEDCANARY_NEVER_IN_ARGV"
+	lendURL := `device-slot://lend?v=2&b=aHR0cHM6Ly9leGFtcGxlLnRlc3Q&r=0123456789abcdef0123456789abcdef&c=AAAA&i=` + secretCanary + `&x=9999999999"; touch ` + pwned + `; echo "`
+	out, err := exec.Command("/usr/bin/osascript",
+		"-e", "on run argv",
+		"-e", "set s to load script POSIX file (item 1 of argv)",
+		"-e", "return s's approveLink(item 2 of argv, item 3 of argv)",
+		"-e", "end run",
+		scpt, lendURL, bundle).CombinedOutput()
+	if err != nil {
+		t.Fatalf("osascript lend: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "started" {
+		t.Fatalf("approveLink(lend) = %q, want started", got)
+	}
+	gotArgv, gotStdin := waitDone()
+	wantArgv := "[lend]\n[accept]\n[--gui]\nSTATE=/tmp/lend state\nHOME=" + boundHome + "\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
+	if gotArgv != wantArgv {
+		t.Fatalf("lend argv:\n%s\nwant:\n%s", gotArgv, wantArgv)
+	}
+	if strings.Contains(gotArgv, secretCanary) || strings.Contains(gotArgv, "device-slot://lend") {
+		t.Fatalf("lend URL or secret leaked into argv:\n%s", gotArgv)
+	}
+	if strings.TrimSpace(gotStdin) != lendURL {
+		t.Fatalf("lend stdin = %q, want %q", gotStdin, lendURL)
+	}
+	if _, err := os.Stat(pwned); !os.IsNotExist(err) {
+		t.Fatal("hostile lend URL executed through a shell")
+	}
+
+	// 2. Link containing newline is refused and launches nothing.
+	resetFiles()
+	out, err = exec.Command("/usr/bin/osascript",
+		"-e", "on run argv",
+		"-e", "set s to load script POSIX file (item 1 of argv)",
+		"-e", "return s's approveLink(item 2 of argv, item 3 of argv)",
+		"-e", "end run",
+		scpt, "device-slot://lend?v=2&b=a\ninjected", bundle).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "refused" {
+		t.Fatalf("newline URL = (%q, %v), want refused", out, err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(doneFile); !os.IsNotExist(err) {
+		t.Fatal("newline URL launched CLI")
+	}
+
+	// 3. Finder `on run` (`reopenLends`) invokes `lend status --open --gui`.
+	resetFiles()
+	out, err = exec.Command("/usr/bin/osascript",
+		"-e", "on run argv",
+		"-e", "set s to load script POSIX file (item 1 of argv)",
+		"-e", "return s's reopenLends(item 2 of argv)",
+		"-e", "end run",
+		scpt, bundle).CombinedOutput()
+	if err != nil {
+		t.Fatalf("osascript reopenLends: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "started" {
+		t.Fatalf("reopenLends = %q, want started", got)
+	}
+	gotArgv, _ = waitDone()
+	wantReopenArgv := "[lend]\n[status]\n[--open]\n[--gui]\nSTATE=/tmp/lend state\nHOME=" + boundHome + "\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
+	if gotArgv != wantReopenArgv {
+		t.Fatalf("reopenLends argv:\n%s\nwant:\n%s", gotArgv, wantReopenArgv)
+	}
+}
+
 // realToolsNoLaunchServices runs osacompile, plutil, and codesign for real,
 // but never lsregister or the LaunchServices lookup.
 type realToolsNoLaunchServices struct {

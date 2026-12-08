@@ -1,0 +1,1039 @@
+// Package lendui serves the ephemeral loopback lend page for macOS click-to-lend
+// (v0.3.0 spec §§6, 7, 8). It is imported exclusively by internal/cli (enforced
+// by internal/archtest), binds only literal tcp4 127.0.0.1:0 while its worker
+// lives, never exposes an ADB proxy, never sets cookies or CORS headers,
+// enforces exact Host on every request, exchanges a single-use 256-bit #boot=
+// fragment for an in-memory session token required on every state read and
+// POST-only JSON mutation (exact Origin + Sec-Fetch-Site: same-origin), and
+// invalidates every token when closed.
+package lendui
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/sanitize"
+)
+
+//go:embed assets/index.html assets/app.js assets/app.css
+var embeddedAssets embed.FS
+
+const (
+	PhasePending  = "pending"
+	PhaseGranting = "granting"
+	PhaseActive   = "active"
+	PhaseEnded    = "ended"
+
+	KeepAwakeOff         = "off"
+	KeepAwakeStarting    = "starting"
+	KeepAwakeActive      = "active"
+	KeepAwakeEnded       = "ended"
+	KeepAwakeUnavailable = "unavailable"
+
+	HeaderSessionToken = "X-Device-Slot-Token"
+
+	cspHeaderValue = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+	maxJSONBodyBytes  = 4096
+	maxPendingBoots   = 16
+	maxActiveSessions = 32
+	longPollMaxWait   = 5 * time.Second
+	tokenRandomBytes  = 32 // 256-bit random tokens
+)
+
+// Config configures one ephemeral loopback lend UI server.
+type Config struct {
+	Prompt           lend.ConsentPrompt
+	KeepAwakeDefault bool
+	RefreshDevices   func(ctx context.Context) ([]lend.DeviceOption, error)
+	OnStop           func(ctx context.Context) error
+	Now              func() time.Time
+}
+
+// Decision is the device owner's explicit decision submitted via the lend page.
+type Decision struct {
+	Selection lend.ConsentSelection
+	KeepAwake bool
+}
+
+// DeviceView is one physical Android phone entry rendered by the picker.
+type DeviceView struct {
+	Serial         string `json:"serial"`
+	State          string `json:"state"`
+	Model          string `json:"model,omitempty"`
+	DisplayName    string `json:"display_name"`
+	TransportID    uint64 `json:"transport_id,omitempty"`
+	SelectionToken string `json:"selection_token"`
+	Busy           bool   `json:"busy,omitempty"`
+	BusyReason     string `json:"busy_reason,omitempty"`
+	Ready          bool   `json:"ready"`
+}
+
+func deviceSelectionToken(d lend.DeviceOption) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, "device-slot-lendui-select-v1\x00")
+	_, _ = io.WriteString(h, d.Serial)
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, strconv.FormatUint(d.EffectiveTransportID(), 10))
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, d.DisplayName())
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, d.State)
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+// ActiveView describes the currently active lend shown after Grant.
+type ActiveView struct {
+	LeaseID     string      `json:"lease_id"`
+	Serial      string      `json:"serial"`
+	Model       string      `json:"model,omitempty"`
+	Fence       uint64      `json:"fence"`
+	Rights      lend.Rights `json:"rights"`
+	StartedAt   string      `json:"started_at"`
+	ExpiresAt   string      `json:"expires_at"`
+	ExpiresUnix int64       `json:"expires_unix"`
+	TTLSec      int         `json:"ttl_sec"`
+}
+
+// StateSnapshot is the JSON payload returned by GET /api/state and POST mutations.
+type StateSnapshot struct {
+	Version           uint64       `json:"version"`
+	Phase             string       `json:"phase"`
+	NowUnix           int64        `json:"now_unix"`
+	CallerLabel       string       `json:"caller_label"`
+	CallerFingerprint string       `json:"caller_fingerprint"`
+	Broker            string       `json:"broker"`
+	RequestedRights   lend.Rights  `json:"requested_rights"`
+	RequestedTTLSec   int          `json:"requested_ttl_sec"`
+	MaxGrantTTLSec    int          `json:"max_grant_ttl_sec"`
+	EffectiveTTLSec   int          `json:"effective_ttl_sec"`
+	AdvisoryCommand   string       `json:"advisory_command,omitempty"`
+	OfferExpiresAt    string       `json:"offer_expires_at"`
+	OfferExpiresUnix  int64        `json:"offer_expires_unix"`
+	KeepAwakeDefault  bool         `json:"keep_awake_default"`
+	KeepAwakeActive   bool         `json:"keep_awake_active"`
+	KeepAwakeStatus   string       `json:"keep_awake_status,omitempty"`
+	Devices           []DeviceView `json:"devices"`
+	DiscoveryError    string       `json:"discovery_error,omitempty"`
+	Active            *ActiveView  `json:"active,omitempty"`
+	TerminalCause     string       `json:"terminal_cause,omitempty"`
+	TerminalDetail    string       `json:"terminal_detail,omitempty"`
+	EndedAt           string       `json:"ended_at,omitempty"`
+}
+
+type bootEntry struct {
+	token     string
+	createdAt time.Time
+}
+
+type sessionEntry struct {
+	token     string
+	createdAt time.Time
+}
+
+// Server serves the ephemeral loopback lend page for one lend worker.
+type Server struct {
+	ln      net.Listener
+	httpSrv *http.Server
+	host    string // literal "127.0.0.1:<port>"
+	origin  string // literal "http://127.0.0.1:<port>"
+	nowFn   func() time.Time
+	refresh func(ctx context.Context) ([]lend.DeviceOption, error)
+
+	indexHTML []byte
+	appJS     []byte
+	appCSS    []byte
+
+	mu               sync.Mutex
+	closed           bool
+	closedCh         chan struct{}
+	notifyCh         chan struct{}
+	version          uint64
+	phase            string
+	prompt           lend.ConsentPrompt
+	devices          []lend.DeviceOption
+	discoveryErr     string
+	keepAwakeDefault bool
+	keepAwakeActive  bool
+	keepAwakeStatus  string
+	active           *ActiveView
+	terminalCause    string
+	terminalDetail   string
+	endedAt          string
+	onStop           func(ctx context.Context) error
+
+	pendingBoots    []bootEntry
+	sessions        []sessionEntry
+	endedObserved   bool
+	endedObservedCh chan struct{}
+	endedObsOnce    sync.Once
+
+	decisionCh chan Decision
+	serveDone  chan struct{}
+}
+
+// Start binds literal tcp4 127.0.0.1:0 and starts serving the lend page.
+func Start(cfg Config) (*Server, error) {
+	indexHTML, err := embeddedAssets.ReadFile("assets/index.html")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "load lendui index.html: %v", err)
+	}
+	appJS, err := embeddedAssets.ReadFile("assets/app.js")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "load lendui app.js: %v", err)
+	}
+	appCSS, err := embeddedAssets.ReadFile("assets/app.css")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "load lendui app.css: %v", err)
+	}
+
+	// Literal tcp4 127.0.0.1:0 only (enforced by internal/archtest).
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "bind loopback lendui listener: %v", err)
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.Port <= 0 {
+		_ = ln.Close()
+		return nil, envelope.New(envelope.CodeInternal, "unexpected loopback listener address %v", ln.Addr())
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	host := fmt.Sprintf("127.0.0.1:%d", tcpAddr.Port)
+	s := &Server{
+		ln:               ln,
+		host:             host,
+		origin:           "http://" + host,
+		nowFn:            nowFn,
+		refresh:          cfg.RefreshDevices,
+		indexHTML:        indexHTML,
+		appJS:            appJS,
+		appCSS:           appCSS,
+		closedCh:         make(chan struct{}),
+		notifyCh:         make(chan struct{}),
+		version:          1,
+		phase:            PhasePending,
+		prompt:           cfg.Prompt,
+		devices:          append([]lend.DeviceOption(nil), cfg.Prompt.Devices...),
+		discoveryErr:     cfg.Prompt.DiscoveryErr,
+		keepAwakeDefault: cfg.KeepAwakeDefault,
+		keepAwakeStatus:  KeepAwakeOff,
+		onStop:           cfg.OnStop,
+		endedObservedCh:  make(chan struct{}),
+		decisionCh:       make(chan Decision, 1),
+		serveDone:        make(chan struct{}),
+	}
+	s.httpSrv = &http.Server{
+		Handler:           http.HandlerFunc(s.serveHTTP),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+	}
+	go func() {
+		defer close(s.serveDone)
+		_ = s.httpSrv.Serve(ln)
+	}()
+	return s, nil
+}
+
+// Host returns the exact bound host:port ("127.0.0.1:<port>").
+func (s *Server) Host() string { return s.host }
+
+// Origin returns the exact bound origin ("http://127.0.0.1:<port>").
+func (s *Server) Origin() string { return s.origin }
+
+// SetStopHandler installs or updates the revocation handler invoked by POST /api/stop.
+func (s *Server) SetStopHandler(fn func(ctx context.Context) error) {
+	s.mu.Lock()
+	s.onStop = fn
+	s.mu.Unlock()
+}
+
+// MintLaunchURL mints a fresh single-use 256-bit #boot= URL strictly in memory.
+func (s *Server) MintLaunchURL() (string, error) {
+	tok, err := randomToken256()
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", envelope.New(envelope.CodeLeaseExpired, "lend page listener is closed")
+	}
+	if len(s.pendingBoots) >= maxPendingBoots {
+		s.pendingBoots = append(s.pendingBoots[1:], bootEntry{token: tok, createdAt: s.nowFn().UTC()})
+	} else {
+		s.pendingBoots = append(s.pendingBoots, bootEntry{token: tok, createdAt: s.nowFn().UTC()})
+	}
+	return fmt.Sprintf("http://%s/#boot=%s", s.host, tok), nil
+}
+
+// WaitDecision waits for the owner's explicit decision on the lend page, or
+// returns ctx.Err() if ctx is cancelled or the server closes first. Closing
+// or reloading the browser tab never sends anything to WaitDecision.
+func (s *Server) WaitDecision(ctx context.Context) (Decision, error) {
+	select {
+	case dec := <-s.decisionCh:
+		return dec, nil
+	case <-ctx.Done():
+		return Decision{}, ctx.Err()
+	case <-s.closedCh:
+		return Decision{}, context.Canceled
+	}
+}
+
+// SetActive transitions the page to the active countdown + Stop state.
+// SetActive transitions the page to the live active-lend view with the
+// current truthful keep-awake status (e.g. KeepAwakeOff, KeepAwakeStarting,
+// or KeepAwakeActive).
+func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
+	if keepAwakeStatus == "" {
+		keepAwakeStatus = KeepAwakeOff
+	}
+	keepAwakeActive := keepAwakeStatus == KeepAwakeActive
+	s.mu.Lock()
+	if !s.closed && s.phase != PhaseEnded {
+		ttlSec := int(info.ExpiresAt.Sub(info.StartedAt) / time.Second)
+		if ttlSec < 0 {
+			ttlSec = 0
+		}
+		s.phase = PhaseActive
+		s.keepAwakeActive = keepAwakeActive
+		s.keepAwakeStatus = keepAwakeStatus
+		s.active = &ActiveView{
+			LeaseID:     info.LeaseID,
+			Serial:      info.Serial,
+			Model:       info.Model,
+			Fence:       info.Fence,
+			Rights:      info.Rights,
+			StartedAt:   info.StartedAt.UTC().Format(time.RFC3339),
+			ExpiresAt:   info.ExpiresAt.UTC().Format(time.RFC3339),
+			ExpiresUnix: info.ExpiresAt.UTC().Unix(),
+			TTLSec:      ttlSec,
+		}
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
+// SetKeepAwakeState updates the truthful runtime state of the worker's
+// bounded keep-awake assertion while the lend is active (S5).
+func (s *Server) SetKeepAwakeState(active bool, status string) {
+	if status == "" {
+		if active {
+			status = KeepAwakeActive
+		} else {
+			status = KeepAwakeOff
+		}
+	}
+	s.mu.Lock()
+	if !s.closed && s.phase != PhaseEnded {
+		if s.keepAwakeActive != active || s.keepAwakeStatus != status {
+			s.keepAwakeActive = active
+			s.keepAwakeStatus = status
+			s.broadcastLocked()
+		}
+	}
+	s.mu.Unlock()
+}
+
+// SetEnded transitions the page to the final ended state (e.g. caller_released,
+// owner_revoked, expired, disconnected, offer_expired) and wakes any waiting
+// long-poll state readers.
+func (s *Server) SetEnded(cause, detail string, endedAt time.Time) {
+	s.mu.Lock()
+	if !s.closed {
+		if s.phase != PhaseEnded {
+			s.phase = PhaseEnded
+			s.terminalCause = cause
+			s.terminalDetail = strings.TrimSpace(sanitize.Strip(detail))
+			if endedAt.IsZero() {
+				endedAt = s.nowFn().UTC()
+			}
+			s.endedAt = endedAt.UTC().Format(time.RFC3339)
+			s.keepAwakeActive = false
+			if s.keepAwakeStatus == KeepAwakeActive || s.keepAwakeStatus == KeepAwakeStarting {
+				s.keepAwakeStatus = KeepAwakeEnded
+			}
+			s.broadcastLocked()
+		}
+	}
+	s.mu.Unlock()
+}
+
+// WaitEndedDelivered waits up to grace for an active browser session to observe
+// the ended state (e.g. "Caller released") before closing the listener. When
+// no session has connected or ended was already observed, it returns at once.
+func (s *Server) WaitEndedDelivered(ctx context.Context, grace time.Duration) {
+	if grace <= 0 {
+		return
+	}
+	s.mu.Lock()
+	needWait := !s.closed && !s.endedObserved && len(s.sessions) > 0 && s.phase == PhaseEnded
+	s.mu.Unlock()
+	if !needWait {
+		return
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-s.endedObservedCh:
+	case <-s.closedCh:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// Close closes the loopback HTTP listener, invalidates all boot and session
+// tokens immediately, and waits for the serve loop to finish.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		<-s.serveDone
+		return nil
+	}
+	s.closed = true
+	s.pendingBoots = nil
+	s.sessions = nil
+	close(s.closedCh)
+	close(s.notifyCh)
+	s.mu.Unlock()
+
+	err := s.httpSrv.Close()
+	<-s.serveDone
+	return err
+}
+
+func (s *Server) markEndedObserved() {
+	s.mu.Lock()
+	s.endedObserved = true
+	s.mu.Unlock()
+	s.endedObsOnce.Do(func() {
+		close(s.endedObservedCh)
+	})
+}
+
+func (s *Server) broadcastLocked() {
+	s.version++
+	close(s.notifyCh)
+	s.notifyCh = make(chan struct{})
+}
+
+func (s *Server) effectiveTTLLocked() time.Duration {
+	eff := min(s.prompt.RequestedTTL, s.prompt.MaxGrantTTL)
+	if eff <= 0 {
+		eff = s.prompt.MaxGrantTTL
+	}
+	if eff > lend.MaxLeaseTTL {
+		eff = lend.MaxLeaseTTL
+	}
+	return eff
+}
+
+func (s *Server) snapshotLocked() StateSnapshot {
+	now := s.nowFn().UTC()
+	devs := make([]DeviceView, 0, len(s.devices))
+	for _, d := range s.devices {
+		devs = append(devs, DeviceView{
+			Serial:         d.Serial,
+			State:          d.State,
+			Model:          d.Model,
+			DisplayName:    d.DisplayName(),
+			TransportID:    d.EffectiveTransportID(),
+			SelectionToken: deviceSelectionToken(d),
+			Busy:           d.Busy,
+			BusyReason:     sanitize.Strip(d.BusyReason),
+			Ready:          d.Ready(),
+		})
+	}
+	var actCopy *ActiveView
+	if s.active != nil {
+		c := *s.active
+		actCopy = &c
+	}
+	return StateSnapshot{
+		Version:           s.version,
+		Phase:             s.phase,
+		NowUnix:           now.Unix(),
+		CallerLabel:       s.prompt.CallerLabel,
+		CallerFingerprint: s.prompt.CallerFingerprint,
+		Broker:            s.prompt.Broker,
+		RequestedRights:   s.prompt.RequestedRights,
+		RequestedTTLSec:   int(s.prompt.RequestedTTL / time.Second),
+		MaxGrantTTLSec:    int(s.prompt.MaxGrantTTL / time.Second),
+		EffectiveTTLSec:   int(s.effectiveTTLLocked() / time.Second),
+		AdvisoryCommand:   s.prompt.AdvisoryCommand,
+		OfferExpiresAt:    s.prompt.OfferExpiresAt.UTC().Format(time.RFC3339),
+		OfferExpiresUnix:  s.prompt.OfferExpiresAt.UTC().Unix(),
+		KeepAwakeDefault:  s.keepAwakeDefault,
+		KeepAwakeActive:   s.keepAwakeActive,
+		KeepAwakeStatus:   s.keepAwakeStatus,
+		Devices:           devs,
+		DiscoveryError:    sanitize.Strip(s.discoveryErr),
+		Active:            actCopy,
+		TerminalCause:     s.terminalCause,
+		TerminalDetail:    s.terminalDetail,
+		EndedAt:           s.endedAt,
+	}
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	applySecurityHeaders(w)
+
+	// Exact Host match on every request (blocks DNS rebinding; no hostname
+	// aliases and no proxy-header trust).
+	if r.Host != s.host {
+		writeJSONError(w, http.StatusForbidden, "forbidden host")
+		return
+	}
+	if r.Method == http.MethodOptions {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	switch r.URL.Path {
+	case "/":
+		s.serveStatic(w, r, "text/html; charset=utf-8", s.indexHTML)
+	case "/app.js":
+		s.serveStatic(w, r, "application/javascript; charset=utf-8", s.appJS)
+	case "/app.css":
+		s.serveStatic(w, r, "text/css; charset=utf-8", s.appCSS)
+	case "/api/session":
+		s.handleSession(w, r)
+	case "/api/state":
+		s.handleState(w, r)
+	case "/api/refresh":
+		s.handleRefresh(w, r)
+	case "/api/grant":
+		s.handleGrant(w, r)
+	case "/api/deny":
+		s.handleDeny(w, r)
+	case "/api/cancel":
+		s.handleCancel(w, r)
+	case "/api/stop":
+		s.handleStop(w, r)
+	default:
+		writeJSONError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func applySecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", cspHeaderValue)
+	h.Set("Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, contentType string, body []byte) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) requireMutationHeaders(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+		return false
+	}
+	if r.Header.Get("Origin") != s.origin {
+		writeJSONError(w, http.StatusForbidden, "origin mismatch")
+		return false
+	}
+	if r.Header.Get("Sec-Fetch-Site") != "same-origin" {
+		writeJSONError(w, http.StatusForbidden, "same-origin fetch required")
+		return false
+	}
+	ct := r.Header.Get("Content-Type")
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil || mt != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "application/json required")
+		return false
+	}
+	return true
+}
+
+func (s *Server) validSessionLocked(tok string) bool {
+	if s.closed || tok == "" {
+		return false
+	}
+	matched := false
+	tb := []byte(tok)
+	for _, entry := range s.sessions {
+		if subtle.ConstantTimeCompare([]byte(entry.token), tb) == 1 {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
+	tok := r.Header.Get(HeaderSessionToken)
+	s.mu.Lock()
+	ok := s.validSessionLocked(tok)
+	s.mu.Unlock()
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) {
+		return
+	}
+	var req struct {
+		Boot string `json:"boot"`
+	}
+	if err := decodeStrictBody(r.Body, &req); err != nil || req.Boot == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid boot exchange request")
+		return
+	}
+	sessionTok, err := randomToken256()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "token generation failed")
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusUnauthorized, "session closed")
+		return
+	}
+	matchIdx := -1
+	reqBytes := []byte(req.Boot)
+	for i, entry := range s.pendingBoots {
+		if subtle.ConstantTimeCompare([]byte(entry.token), reqBytes) == 1 {
+			matchIdx = i
+		}
+	}
+	if matchIdx < 0 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusUnauthorized, "invalid or already used boot token")
+		return
+	}
+	// Single-use: consume the boot token immediately.
+	s.pendingBoots = append(s.pendingBoots[:matchIdx], s.pendingBoots[matchIdx+1:]...)
+	if len(s.sessions) >= maxActiveSessions {
+		s.sessions = append(s.sessions[1:], sessionEntry{token: sessionTok, createdAt: s.nowFn().UTC()})
+	} else {
+		s.sessions = append(s.sessions, sessionEntry{token: sessionTok, createdAt: s.nowFn().UTC()})
+	}
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]string{"token": sessionTok})
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && origin != s.origin {
+		writeJSONError(w, http.StatusForbidden, "origin mismatch")
+		return
+	}
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
+		writeJSONError(w, http.StatusForbidden, "same-origin fetch required")
+		return
+	}
+	if !s.requireAuth(w, r) {
+		return
+	}
+
+	var waitVer uint64
+	if rawQ := r.URL.Query(); len(rawQ) > 0 {
+		for k := range rawQ {
+			if k != "wait_version" {
+				writeJSONError(w, http.StatusBadRequest, "unsupported query parameter")
+				return
+			}
+		}
+		v, err := strconv.ParseUint(rawQ.Get("wait_version"), 10, 64)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid wait_version")
+			return
+		}
+		waitVer = v
+	}
+
+	s.mu.Lock()
+	if waitVer > 0 && s.version <= waitVer && s.phase != PhaseEnded && !s.closed {
+		ch := s.notifyCh
+		s.mu.Unlock()
+		timer := time.NewTimer(longPollMaxWait)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-s.closedCh:
+			timer.Stop()
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		s.mu.Lock()
+		if !s.validSessionLocked(r.Header.Get(HeaderSessionToken)) {
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+	}
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, snap)
+	if snap.Phase == PhaseEnded {
+		s.markEndedObserved()
+	}
+}
+
+func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) || !s.requireAuth(w, r) {
+		return
+	}
+	var empty struct{}
+	if err := decodeStrictBody(r.Body, &empty); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	s.mu.Lock()
+	if s.phase != PhasePending {
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "request is no longer pending", "state": snap})
+		return
+	}
+	refreshFn := s.refresh
+	s.mu.Unlock()
+
+	var (
+		devs []lend.DeviceOption
+		derr error
+	)
+	if refreshFn != nil {
+		devs, derr = refreshFn(r.Context())
+	}
+
+	s.mu.Lock()
+	if s.phase == PhasePending && refreshFn != nil {
+		if derr != nil {
+			s.discoveryErr = derr.Error()
+		} else {
+			s.discoveryErr = ""
+			s.devices = append([]lend.DeviceOption(nil), devs...)
+		}
+		s.broadcastLocked()
+	}
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) || !s.requireAuth(w, r) {
+		return
+	}
+	var req struct {
+		Serial         string      `json:"serial"`
+		SelectionToken string      `json:"selection_token"`
+		Rights         lend.Rights `json:"rights"`
+		TTLSec         int         `json:"ttl_sec"`
+		KeepAwake      bool        `json:"keep_awake"`
+	}
+	if err := decodeStrictBody(r.Body, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid grant request")
+		return
+	}
+	if req.Serial == "" || sanitize.Check(sanitize.ID, req.Serial) != "" || strings.HasPrefix(req.Serial, "emulator-") {
+		writeJSONError(w, http.StatusBadRequest, "invalid physical Android serial")
+		return
+	}
+	if req.SelectionToken == "" {
+		writeJSONError(w, http.StatusBadRequest, "selection_token is required to bind consent to the displayed device generation")
+		return
+	}
+	if !req.Rights.Valid() {
+		writeJSONError(w, http.StatusBadRequest, "explicit rights (debug or info) required")
+		return
+	}
+
+	s.mu.Lock()
+	if s.phase != PhasePending {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "request is no longer pending")
+		return
+	}
+	if !req.Rights.IsSubsetOf(s.prompt.RequestedRights) {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "granted rights exceed requested rights")
+		return
+	}
+	if req.TTLSec < 0 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "granted ttl out of bounds")
+		return
+	}
+	ttl := s.effectiveTTLLocked()
+	if req.TTLSec > 0 {
+		ttl = time.Duration(req.TTLSec) * time.Second
+	}
+	if ttl < lend.MinLeaseTTL || ttl > s.prompt.MaxGrantTTL || ttl > lend.MaxLeaseTTL {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "granted ttl out of bounds")
+		return
+	}
+	var (
+		readyMatch     bool
+		identityChange bool
+		transportID    uint64
+	)
+	for _, d := range s.devices {
+		if d.Serial != req.Serial {
+			continue
+		}
+		if !d.Ready() {
+			break
+		}
+		curTok := deviceSelectionToken(d)
+		if subtle.ConstantTimeCompare([]byte(curTok), []byte(req.SelectionToken)) != 1 {
+			identityChange = true
+			break
+		}
+		readyMatch = true
+		transportID = d.EffectiveTransportID()
+		break
+	}
+	if identityChange {
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "selected phone changed since it was displayed; review the updated phone and confirm again",
+			"state": snap,
+		})
+		return
+	}
+	if !readyMatch {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "selected phone is not ready; click Check Again")
+		return
+	}
+
+	s.phase = PhaseGranting
+	s.broadcastLocked()
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+
+	dec := Decision{
+		Selection: lend.ConsentSelection{
+			Action:      lend.ActionGrant,
+			Serial:      req.Serial,
+			TransportID: transportID,
+			Rights:      req.Rights,
+			TTL:         ttl,
+		},
+		KeepAwake: req.KeepAwake,
+	}
+	select {
+	case s.decisionCh <- dec:
+	default:
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) || !s.requireAuth(w, r) {
+		return
+	}
+	var empty struct{}
+	if err := decodeStrictBody(r.Body, &empty); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid deny request")
+		return
+	}
+	s.mu.Lock()
+	if s.phase != PhasePending {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "request is no longer pending")
+		return
+	}
+	s.phase = PhaseEnded
+	s.terminalCause = "denied"
+	s.terminalDetail = "denied by device owner"
+	s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
+	s.broadcastLocked()
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+
+	select {
+	case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}}:
+	default:
+	}
+	writeJSON(w, http.StatusOK, snap)
+	s.markEndedObserved()
+}
+
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) || !s.requireAuth(w, r) {
+		return
+	}
+	var empty struct{}
+	if err := decodeStrictBody(r.Body, &empty); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid cancel request")
+		return
+	}
+	s.mu.Lock()
+	if s.phase != PhasePending {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "request is no longer pending")
+		return
+	}
+	s.phase = PhaseEnded
+	s.terminalCause = "cancelled"
+	s.terminalDetail = "cancelled by device owner"
+	s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
+	s.broadcastLocked()
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+
+	select {
+	case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionCancel}}:
+	default:
+	}
+	writeJSON(w, http.StatusOK, snap)
+	s.markEndedObserved()
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) || !s.requireAuth(w, r) {
+		return
+	}
+	var empty struct{}
+	if err := decodeStrictBody(r.Body, &empty); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid stop request")
+		return
+	}
+
+	s.mu.Lock()
+	if s.phase == PhaseEnded {
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, snap)
+		s.markEndedObserved()
+		return
+	}
+	if s.phase != PhaseActive && s.phase != PhaseGranting {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "no active lend to stop")
+		return
+	}
+	onStop := s.onStop
+	s.mu.Unlock()
+
+	if onStop != nil {
+		if err := onStop(r.Context()); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, sanitize.Strip(envelope.As(err).Message))
+			return
+		}
+	}
+
+	s.mu.Lock()
+	if s.phase != PhaseEnded {
+		s.phase = PhaseEnded
+		s.terminalCause = lend.CauseOwnerRevoked
+		s.terminalDetail = "stopped from lend page"
+		s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
+		s.keepAwakeActive = false
+		if s.keepAwakeStatus == KeepAwakeActive || s.keepAwakeStatus == KeepAwakeStarting {
+			s.keepAwakeStatus = KeepAwakeEnded
+		}
+		s.broadcastLocked()
+	}
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, snap)
+	s.markEndedObserved()
+}
+
+func decodeStrictBody(r io.Reader, dst any) error {
+	if r == nil {
+		return errors.New("missing body")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxJSONBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 || len(raw) > maxJSONBodyBytes {
+		return errors.New("body size out of bounds")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func randomToken256() (string, error) {
+	var buf [tokenRandomBytes]byte
+	if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "generate lendui token: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf[:]), nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(true)
+	_ = enc.Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

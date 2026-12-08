@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -18,23 +19,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/cli"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/lendui"
 	"github.com/loaful/device-slot/internal/provider"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/skill"
 )
 
-// playbookExample runs the Caller playbook's example block from the embedded
+// playbookExample runs a marked Caller playbook example block from the embedded
 // SKILL.md through a POSIX shell, with <placeholders> replaced from vars and
 // $VARs from env, and returns the argv a recording device-slot shim got. The
-// block must invoke device-slot exactly once and exit 0, so a broken line
-// continuation or quote fails here.
-func playbookExample(t *testing.T, vars, env map[string]string) []string {
+// block must invoke device-slot exactly once with `--json <wantVerb>` and exit
+// 0, so a broken line continuation or quote fails here.
+func playbookExample(t *testing.T, marker, wantVerb string, vars, env map[string]string) []string {
 	t.Helper()
-	const marker = "<!-- playbook-example -->"
 	i := strings.Index(skill.Doc, marker)
 	if i < 0 {
 		t.Fatalf("SKILL.md has no %s block", marker)
@@ -86,11 +89,77 @@ func playbookExample(t *testing.T, vars, env map[string]string) []string {
 		t.Fatalf("the playbook example must invoke device-slot exactly once: %q", raw)
 	}
 	words = words[:len(words)-1]
-	// --json before the verb keeps the approval event one JSON line.
-	if len(words) < 2 || words[0] != "--json" || words[1] != "exec" {
-		t.Fatalf("playbook example does not run device-slot --json exec: %q", words)
+	// --json before the verb keeps the link/approval event one JSON line.
+	if len(words) < 2 || words[0] != "--json" || words[1] != wantVerb {
+		t.Fatalf("playbook example %s does not run device-slot --json %s: %q", marker, wantVerb, words)
 	}
 	return words
+}
+
+// TestSkillRoutesRolesFirst keeps the role router at the top of SKILL.md with
+// the Remote Caller playbook right after it, verifies the primary human path
+// routes to click-to-lend (`borrow` + `lend setup`) with 1:1 link, fingerprint
+// comparison, and bounded logcat rules, and ensures the v1 Pool mode sections
+// remain accurate.
+func TestSkillRoutesRolesFirst(t *testing.T) {
+	var heads []string
+	for _, line := range strings.Split(skill.Doc, "\n") {
+		if h, ok := strings.CutPrefix(line, "## "); ok {
+			heads = append(heads, h)
+		}
+	}
+	if len(heads) < 2 || heads[0] != "Which role are you?" || heads[1] != "Remote Caller playbook (cloud executor agent)" {
+		t.Fatalf("SKILL.md must open with the role router and then the Remote Caller playbook: %q", heads)
+	}
+	router := skill.Doc[strings.Index(skill.Doc, "## Which role are you?"):strings.Index(skill.Doc, "## Remote Caller playbook")]
+	for _, want := range []string{
+		"**Remote Caller**",
+		"**Local agent**",
+		"**Device-host helper**",
+		"never clicks Grant, approves, denies, or confirms on the owner's behalf",
+		"never run `lease`, `lend setup`, `lend accept`, `provider setup`, `provider serve`, or `provider url-handler install`",
+	} {
+		if !strings.Contains(router, want) {
+			t.Errorf("role router lacks %q", want)
+		}
+	}
+	playbook := skill.Doc[strings.Index(skill.Doc, "## Remote Caller playbook"):strings.Index(skill.Doc, "## Local iOS")]
+	for _, want := range []string{
+		"`\"event\":\"lend_link\"`",
+		"**Send the link 1:1**",
+		"`caller_fingerprint`",
+		"`adb logcat -d -t 200`",
+		"`borrow --hold`",
+		"`data.adb_server_socket`",
+		"`data.device_slot_lease`",
+		"`device-slot borrow release --lease \"$DEVICE_SLOT_LEASE\"`",
+		"`borrow_ended`",
+		"emits `borrow_ended` on stderr only on abnormal termination",
+		"Owner Cancel",
+	} {
+		if !strings.Contains(playbook, want) {
+			t.Errorf("Remote Caller playbook lacks %q", want)
+		}
+	}
+	webV2, rawV2 := strings.Index(playbook, "`web_url` as a Markdown link"), strings.Index(playbook, "Fallbacks, in the same 1:1 message: `direct_url`")
+	if webV2 < 0 || rawV2 < 0 || webV2 > rawV2 {
+		t.Errorf("borrow playbook must hand the owner web_url first and keep direct_url as fallback")
+	}
+	webV1, rawV1 := strings.Index(playbook, "`approve_web_url` as a Markdown link"), strings.Index(playbook, "Fallbacks, in the same message: the `approve_url`")
+	if webV1 < 0 || rawV1 < 0 || webV1 > rawV1 {
+		t.Errorf("v1 Pool mode playbook must keep approve_web_url first and approve_url as fallback")
+	}
+	hostStart := strings.Index(skill.Doc, "## Host quickstart")
+	hostEnd := strings.Index(skill.Doc, "## Version and upgrade")
+	if hostStart < 0 || hostEnd < 0 || hostEnd <= hostStart {
+		t.Fatal("SKILL.md missing Host quickstart section")
+	}
+	hostSec := skill.Doc[hostStart:hostEnd]
+	lendIdx := strings.Index(hostSec, "device-slot lend setup --broker")
+	provIdx := strings.Index(hostSec, "device-slot provider setup --broker")
+	if lendIdx < 0 || provIdx < 0 || lendIdx > provIdx {
+		t.Errorf("Host quickstart must route humans to lend setup before Pool mode provider setup")
+	}
 }
 
 // TestCallerPlaybookNamesRealErrorCodes keeps the playbook's error branches
@@ -224,10 +293,164 @@ type playbookRun struct {
 	leasedStreaming bool
 }
 
-// TestCallerPlaybookRunsEndToEnd runs the SKILL.md Caller playbook on
-// hermetic fixtures: a host state root and a caller state root, a real broker
-// on loopback, a host daemon over a fake device, and the stock adb client.
-// With DEVICE_SLOT_PLAYBOOK_TRANSCRIPT set it writes the transcript there.
+// TestBorrowPlaybookRunsEndToEnd runs the primary click-to-lend Caller playbook
+// example (`<!-- playbook-example -->`) from SKILL.md end-to-end against a
+// loopback broker, a fake physical Android phone behind `lend accept --gui`,
+// and the stock adb client.
+func TestBorrowPlaybookRunsEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("adb"); err != nil {
+		t.Skip("stock adb client not on PATH")
+	}
+	hostState, hostHome := shortCLIDir(t, "ds-bpb-host-"), shortCLIDir(t, "ds-bpb-hhome-")
+	callerState, callerHome := shortCLIDir(t, "ds-bpb-call-"), shortCLIDir(t, "ds-bpb-chome-")
+	dev := startPlaybookADB(t)
+	_, adbPort, err := net.SplitHostPort(dev.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, brokerURL := startFakeCLILendBroker(t)
+	if _, err := lend.SaveConfig(hostState, lend.Config{
+		Version: lend.ConfigVersion,
+		Brokers: []string{brokerURL},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	example := playbookExample(t, "<!-- playbook-example -->", "borrow", map[string]string{
+		"<ttl>": "5m",
+	}, map[string]string{
+		"DEVICE_SLOT_BROKER": brokerURL,
+	})
+
+	errR, errW := io.Pipe()
+	var callerOut bytes.Buffer
+	callerDone := make(chan int, 1)
+	go func() {
+		defer errW.Close()
+		env := map[string]string{
+			"DEVICE_SLOT_STATE_DIR": callerState,
+			"HOME":                  callerHome,
+			"PATH":                  os.Getenv("PATH"),
+			"DEVICE_SLOT_BROKER":    brokerURL,
+		}
+		callerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    example,
+			Getenv:  func(k string) string { return env[k] },
+			Environ: func() []string { return []string{"PATH=" + os.Getenv("PATH"), "HOME=" + callerHome} },
+			Home:    callerHome,
+			Cwd:     callerHome,
+			Streams: envelope.Streams{In: strings.NewReader(""), Out: &callerOut, Err: errW},
+		})
+	}()
+
+	var noticeLine string
+	var restStderr []string
+	restDone := make(chan struct{})
+	sc := bufio.NewScanner(errR)
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), `"event":"lend_link"`) {
+			noticeLine = sc.Text()
+			break
+		}
+	}
+	go func() {
+		defer close(restDone)
+		for sc.Scan() {
+			restStderr = append(restStderr, sc.Text())
+		}
+	}()
+	var linkEvt struct {
+		Event             string `json:"event"`
+		WebURL            string `json:"web_url"`
+		DirectURL         string `json:"direct_url"`
+		CallerFingerprint string `json:"caller_fingerprint"`
+		RID               string `json:"rid"`
+		OfferExpiresAt    string `json:"offer_expires_at"`
+	}
+	if err := json.Unmarshal([]byte(noticeLine), &linkEvt); err != nil || linkEvt.Event != "lend_link" ||
+		linkEvt.WebURL == "" || !strings.HasPrefix(linkEvt.DirectURL, "device-slot://lend?v=2&") ||
+		linkEvt.CallerFingerprint == "" || linkEvt.OfferExpiresAt == "" {
+		t.Fatalf("unexpected lend_link event (%v): %q", err, noticeLine)
+	}
+
+	// Host accepts via `lend accept --gui`, checks fingerprint matches chat, grants USB-PB-1.
+	hostMac := newFakeGUIMacTools()
+	dynADB := &dynamicFakeADB{devices: map[string]adb.DeviceInfo{
+		"USB-PB-1": {Serial: "USB-PB-1", State: "device", Props: map[string]string{"model": "Pixel_Playbook", "transport_id": "1"}},
+	}}
+	hostDone := make(chan int, 1)
+	go func() {
+		hostEnv := map[string]string{
+			"DEVICE_SLOT_STATE_DIR": hostState,
+			"DEVICE_SLOT_ADB_PORT":  adbPort,
+			"HOME":                  hostHome,
+		}
+		hostDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    []string{"--json", "lend", "accept", "--gui"},
+			Getenv:  func(k string) string { return hostEnv[k] },
+			Environ: func() []string { return nil },
+			Home:    hostHome,
+			Cwd:     hostHome,
+			ADB:     dynADB,
+			Mac:     hostMac,
+			Streams: envelope.Streams{In: strings.NewReader(linkEvt.DirectURL + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		})
+	}()
+
+	var launchURL string
+	select {
+	case launchURL = <-hostMac.openedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for lend page open")
+	}
+	browser := &http.Client{Timeout: 5 * time.Second}
+	origin, tok := guiExchangeBoot(t, browser, launchURL)
+	snap := guiGetState(t, browser, origin, tok, 0)
+	if snap.Phase != lendui.PhasePending {
+		t.Fatalf("initial lend page phase = %q, want %q", snap.Phase, lendui.PhasePending)
+	}
+	if snap.CallerFingerprint != linkEvt.CallerFingerprint {
+		t.Fatalf("page fingerprint %q != chat fingerprint %q", snap.CallerFingerprint, linkEvt.CallerFingerprint)
+	}
+	if len(snap.Devices) != 1 || snap.Devices[0].SelectionToken == "" {
+		t.Fatalf("unexpected picker devices: %+v", snap.Devices)
+	}
+	if stCode, _ := guiPostJSON(t, browser, origin, tok, "/api/grant",
+		`{"serial":"USB-PB-1","selection_token":"`+snap.Devices[0].SelectionToken+`","rights":"debug","ttl_sec":300,"keep_awake":false}`); stCode != 200 {
+		t.Fatalf("POST /api/grant status = %d, want 200", stCode)
+	}
+
+	select {
+	case code := <-callerDone:
+		<-restDone
+		if code != 0 || !strings.Contains(callerOut.String(), "Pixel_Playbook") || !strings.Contains(callerOut.String(), "PlaybookApp: ready") {
+			t.Fatalf("borrow playbook example: exit=%d stdout=%q", code, callerOut.String())
+		}
+		for _, line := range restStderr {
+			if strings.Contains(line, `"event":"borrow_ended"`) {
+				t.Fatalf("confirmed normal command-mode borrow must not emit borrow_ended, got stderr: %q", line)
+			}
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("borrow playbook example timed out")
+	}
+	select {
+	case hcode := <-hostDone:
+		if hcode != 0 {
+			t.Fatalf("lend accept --gui exit = %d, want 0", hcode)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("lend accept --gui did not exit after caller release")
+	}
+}
+
+// TestCallerPlaybookRunsEndToEnd runs the SKILL.md v1 Pool mode Caller playbook
+// (`<!-- v1-playbook-example -->`) on hermetic fixtures: a host state root and
+// a caller state root, a real broker on loopback, a host daemon over a fake
+// device, and the stock adb client. With DEVICE_SLOT_PLAYBOOK_TRANSCRIPT set it
+// writes the transcript there.
 func TestCallerPlaybookRunsEndToEnd(t *testing.T) {
 	if _, err := exec.LookPath("adb"); err != nil {
 		t.Skip("stock adb client not on PATH")
@@ -307,8 +530,8 @@ func TestCallerPlaybookRunsEndToEnd(t *testing.T) {
 		t.Fatalf("card caller_exec --ttl = %q, want 5m: %s", cardTTL, card.Data.CallerExec)
 	}
 
-	// Caller playbook step 3, with the card's values.
-	example := playbookExample(t, map[string]string{
+	// v1 Pool mode playbook example, with the card's values.
+	example := playbookExample(t, "<!-- v1-playbook-example -->", "exec", map[string]string{
 		"<host-id>":  card.Data.HostID,
 		"<executor>": card.Data.Executor.Name,
 		"<slot>":     card.Data.Slot,

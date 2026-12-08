@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
@@ -62,6 +65,38 @@ func BuildApprovalURL(l ApprovalLink) (string, error) {
 		return "", envelope.New(envelope.CodeInvalidInput, "approval link exceeds %d bytes", MaxApprovalURLBytes)
 	}
 	return b.String(), nil
+}
+
+// ApprovalWebPath is the broker's static approval page, under its path
+// prefix (internal/broker/openpage.go).
+const ApprovalWebPath = "/open"
+
+// BuildApprovalWebURL renders the clickable approval link for chat:
+// <broker origin and prefix>/open#<the approval link's query>. The fields ride
+// in the fragment, which a browser never sends, so the broker never sees the
+// code; the page opens the device-slot://approve link on the owner's Mac. It
+// refuses a broker URL that is not share-safe (CheckShareBrokerURL: userinfo,
+// a query or fragment, or plain http/ws to a non-loopback host), so the link
+// is https except for a loopback development broker.
+func BuildApprovalWebURL(brokerURL string, l ApprovalLink) (string, error) {
+	if err := CheckShareBrokerURL(brokerURL); err != nil {
+		return "", err
+	}
+	link, err := BuildApprovalURL(l)
+	if err != nil {
+		return "", err
+	}
+	base, err := relayproto.NormalizeHTTPURL(brokerURL)
+	if err != nil {
+		return "", envelope.New(envelope.CodeInvalidInput, "broker URL is not an http(s):// or ws(s):// URL with a host")
+	}
+	// The page is served only at the broker's clean prefix: a repeated slash
+	// or a dot segment (plain or %2E) in the broker path would name a page
+	// the broker answers with 404, so such a broker gets no web link.
+	if u, perr := url.Parse(base); perr != nil || (u.EscapedPath() != "" && path.Clean(u.EscapedPath()) != u.EscapedPath()) || strings.Contains(strings.ToLower(u.EscapedPath()), "%2e") {
+		return "", envelope.New(envelope.CodeInvalidInput, "broker URL path is not in clean form; the approval page needs the broker's exact prefix")
+	}
+	return base + ApprovalWebPath + "#" + strings.TrimPrefix(link, ApprovalURLPrefix), nil
 }
 
 // ParseApprovalURL strictly parses an approval link with zero I/O. It refuses

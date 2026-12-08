@@ -48,13 +48,60 @@ func (h *Handle) Release() error {
 	return err
 }
 
-// Acquire takes an exclusive non-blocking flock on <stateDir>/pool.lock,
-// creating stateDir (0700) and pool.lock (0600) as needed.
-func Acquire(ctx context.Context, stateDir string, timeout time.Duration) (*Handle, error) {
+// ServeLockPath returns <stateDir>/serve.lock, the lifetime single-instance
+// flock for pool-mode `provider serve` (never unlinked so concurrent starters
+// always synchronize on the same inode).
+func ServeLockPath(stateDir string) string {
+	return filepath.Join(stateDir, "serve.lock")
+}
+
+// TryAcquireServe takes a non-blocking lifetime exclusive flock on
+// <stateDir>/serve.lock without ever unlinking it. If another live `provider
+// serve` already holds the lock, it returns CodeResourceLocked immediately.
+func TryAcquireServe(stateDir string) (*Handle, error) {
+	return TryAcquireNamed(stateDir, "serve.lock", "another provider serve instance is already running for this state directory")
+}
+
+// TryAcquireNamed takes a non-blocking exclusive flock on
+// <stateDir>/<filename>, creating stateDir (0700) and the lock file (0600) as
+// needed. The file is never unlinked on Release so flock serialization stays
+// inode-stable across concurrent starters.
+func TryAcquireNamed(stateDir, filename, busyMsg string) (*Handle, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "create state dir %s: %v", stateDir, err)
 	}
-	lockPath := filepath.Join(stateDir, "pool.lock")
+	lockPath := filepath.Join(stateDir, filename)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "open lock %s: %v", lockPath, err)
+	}
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return &Handle{f: f}, nil
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		_ = f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
+			if busyMsg == "" {
+				busyMsg = "lock is already held by another process"
+			}
+			return nil, envelope.New(envelope.CodeResourceLocked, "%s", busyMsg).
+				WithDetails(map[string]any{"lock": lockPath})
+		}
+		return nil, envelope.New(envelope.CodeInternal, "flock %s: %v", lockPath, err)
+	}
+}
+
+// AcquireNamed takes an exclusive flock on <dir>/<filename>, polling up to
+// timeout, creating dir (0700) and the lock file (0600) as needed.
+func AcquireNamed(ctx context.Context, dir, filename string, timeout time.Duration) (*Handle, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "create lock dir %s: %v", dir, err)
+	}
+	lockPath := filepath.Join(dir, filename)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "open lock %s: %v", lockPath, err)
@@ -63,6 +110,12 @@ func Acquire(ctx context.Context, stateDir string, timeout time.Duration) (*Hand
 		return nil, err
 	}
 	return &Handle{f: f}, nil
+}
+
+// Acquire takes an exclusive non-blocking flock on <stateDir>/pool.lock,
+// creating stateDir (0700) and pool.lock (0600) as needed.
+func Acquire(ctx context.Context, stateDir string, timeout time.Duration) (*Handle, error) {
+	return AcquireNamed(ctx, stateDir, "pool.lock", timeout)
 }
 
 // AcquireIfExists takes a shared flock on <stateDir>/pool.lock only if the

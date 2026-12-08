@@ -13,6 +13,7 @@ import (
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/upgrade"
@@ -28,6 +29,7 @@ type Process struct {
 	Home    string
 	Cwd     string
 	Now     func() time.Time
+	NowMono func() time.Duration
 	Streams envelope.Streams
 	// ADB, IOS, and Proc override the real OS implementations in tests when non-nil.
 	ADB  adb.Client
@@ -43,15 +45,27 @@ type Process struct {
 	// Main sets it on darwin only; when nil, those commands fail with
 	// capability_unsupported.
 	Mac MacTools
+	// LendPresenter overrides the interactive TTY consent presenter in Go tests
+	// only. Main never sets it, and no CLI flag, env var, or config key can
+	// select a non-interactive approver in the shipped binary.
+	LendPresenter lend.Presenter
+	// AllowSyntheticTTY allows in-process Go tests to drive the built-in TTY
+	// presenter over an in-memory io.Reader (no OS TTY fd) without termios echo
+	// suppression. Main never sets it; the shipped binary always requires real
+	// termios ECHO suppression before prompting for an invitation link.
+	AllowSyntheticTTY bool
 }
 
 type cliServices struct {
-	adb        adb.Client
-	ios        ios.Client
-	proc       proc.Inspector
-	executable func() (string, error)
-	releases   *upgrade.Source
-	mac        MacTools
+	adb               adb.Client
+	ios               ios.Client
+	proc              proc.Inspector
+	executable        func() (string, error)
+	releases          *upgrade.Source
+	mac               MacTools
+	lendPresenter     lend.Presenter
+	allowSyntheticTTY bool
+	nowMono           func() time.Duration
 }
 
 func servicesOf(env *registry.Env) cliServices {
@@ -255,7 +269,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {

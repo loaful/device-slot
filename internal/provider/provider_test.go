@@ -2330,8 +2330,10 @@ func TestSharedPoolLocalRemoteExclusionAndCrashRecovery(t *testing.T) {
 		t.Fatalf("expected ReverseTargets=[8085] in persisted lease record, got %+v", rawRec.ReverseTargets)
 	}
 
-	// Simulate hard crash of daemon #1: PID dies in kernel table, broker #1 goes away,
+	// Simulate hard crash of daemon #1: PID dies in kernel table, kernel closes
+	// daemon #1's host.sock listener and serve.lock FD, broker #1 goes away,
 	// leases/SER1.json + device reverse mapping remain orphaned on disk/device.
+	provider.SimulateCrashForTest(d1)
 	procInsp.SetAlive(daemon1PID, false)
 	_ = bs1.Close(context.Background())
 	httpSrv1.Close()

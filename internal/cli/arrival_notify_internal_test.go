@@ -111,7 +111,10 @@ func TestArrivalNotifierCoalescesBursts(t *testing.T) {
 		t.Fatalf("subtitles %q / %q", posts[0].Subtitle, posts[1].Subtitle)
 	}
 	for _, n := range posts {
-		if n.Title != "device-slot" || !strings.Contains(n.Body, "Host mac-01") || strings.Contains(n.Body, "apr-") {
+		// The banner points at the caller's link; it never sends the owner
+		// to a terminal.
+		if n.Title != "device-slot" || !strings.Contains(n.Body, "Host mac-01") || strings.Contains(n.Body, "apr-") ||
+			strings.Contains(n.Body, "Terminal") || strings.Contains(n.Body, "provider approve") {
 			t.Fatalf("notification %+v", n)
 		}
 	}

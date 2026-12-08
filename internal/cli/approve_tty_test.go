@@ -422,6 +422,15 @@ func TestDeviceCodeNoticeCarriesApproveURLAndDenyEndsExec(t *testing.T) {
 	if !strings.Contains(notice.ApproveCmd, "--show-prompt") {
 		t.Fatalf("approve_cmd changed: %q", notice.ApproveCmd)
 	}
+	// approve_web_url is the broker's approval page with the same fields in
+	// the fragment only, alongside (not instead of) approve_url.
+	wantWeb := "http" + strings.TrimPrefix(h.brokerURL, "ws") + "/open#" + strings.TrimPrefix(notice.ApproveURL, provider.ApprovalURLPrefix)
+	if notice.ApproveWebURL != wantWeb || !strings.Contains(line, `"approve_web_url":"`+wantWeb+`"`) {
+		t.Fatalf("approve_web_url = %q, want %q; line %s", notice.ApproveWebURL, wantWeb, line)
+	}
+	if pre, _, _ := strings.Cut(notice.ApproveWebURL, "#"); strings.Contains(pre, notice.Code) || strings.Contains(pre, "?") {
+		t.Fatalf("approve_web_url puts fields before the fragment: %q", notice.ApproveWebURL)
+	}
 
 	if code, out, _ := runNativeCLI(t, h.state, h.home, nil, "provider", "deny", notice.RequestID, "--approver", "owner"); code != 0 {
 		t.Fatalf("provider deny: %d %s", code, out)

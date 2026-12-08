@@ -19,11 +19,18 @@ func TestEmbeddedAppleScriptsCompile(t *testing.T) {
 		t.Skip("osacompile exists on macOS only")
 	}
 	dir := t.TempDir()
-	for name, src := range map[string]string{"dialog": approvalDialogScript, "notify": notificationScript} {
+	for name, src := range map[string]string{
+		"dialog": approvalDialogScript,
+		"notify": notificationScript,
+		"info":   infoDialogScript,
+	} {
 		out, err := exec.Command("/usr/bin/osacompile", "-o", filepath.Join(dir, name+".scpt"), "-e", src).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s script does not compile: %v\n%s", name, err, out)
 		}
+	}
+	if out, err := exec.Command("/usr/bin/osacompile", "-l", "JavaScript", "-o", filepath.Join(dir, "openurl.scpt"), "-e", openLoopbackURLScript).CombinedOutput(); err != nil {
+		t.Fatalf("openLoopbackURLScript does not compile: %v\n%s", err, out)
 	}
 }
 
@@ -39,10 +46,47 @@ func TestDialogArgsKeepDataOutOfScriptText(t *testing.T) {
 	if nargs[0] != "-e" || nargs[1] != notificationScript || nargs[2] != notifyScriptToken || nargs[5] != hostile {
 		t.Fatalf("notification argv %q", nargs)
 	}
+	iargs := infoDialogArgs("title", hostile)
+	if iargs[0] != "-e" || iargs[1] != infoDialogScript || iargs[2] != infoDialogScriptToken || iargs[4] != hostile {
+		t.Fatalf("info dialog argv %q", iargs)
+	}
+	if macToolPaths[toolCaffeinate] != "/usr/bin/caffeinate" {
+		t.Fatalf("caffeinate path = %q", macToolPaths[toolCaffeinate])
+	}
 	for _, p := range macToolPaths {
 		if !filepath.IsAbs(p) {
 			t.Fatalf("tool path %q is not absolute", p)
 		}
+	}
+}
+
+// TestOpenLoopbackURLScriptRefusesBadURLsOnStdin executes the real JXA script
+// with rejected inputs on stdin (so NSWorkspace.openURL is never invoked).
+func TestOpenLoopbackURLScriptRefusesBadURLsOnStdin(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("osascript exists on macOS only")
+	}
+	m := newExecMacTools(t.TempDir(), os.TempDir())
+	for _, bad := range []string{
+		"https://example.com/#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"http://localhost:12345/#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"http://127.0.0.1:0/#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"http://127.0.0.1:70000/#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"http://127.0.0.1:12345/#boot=short",
+		"http://127.0.0.1:12345/",
+		"file:///etc/passwd",
+	} {
+		if isValidLoopbackBootURL(bad) {
+			t.Fatalf("Go validator accepted bad URL %q", bad)
+		}
+		res, err := m.RunWithInput(context.Background(), strings.NewReader(bad+"\n"), toolOsascript, "-l", "JavaScript", "-e", openLoopbackURLScript)
+		if err != nil || res.Exit != 0 || strings.TrimSpace(res.Stdout) != "refused" {
+			t.Fatalf("JXA script for %q = (%+v, %v), want refused", bad, res, err)
+		}
+	}
+	good := "http://127.0.0.1:54321/#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if !isValidLoopbackBootURL(good) {
+		t.Fatalf("Go validator rejected valid loopback boot URL")
 	}
 }
 

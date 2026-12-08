@@ -589,7 +589,10 @@ type PendingApproval struct {
 	lastPollSeq   uint64
 	redeemNonce   []byte // 16-byte random challenge generated ONLY upon approval (S2-08)
 	muxMode       tunnel.MuxMode
-	expiresAt     time.Time
+	createdAt     time.Time
+	createdMono   time.Duration
+	ttl           time.Duration
+	expiresWall   time.Time
 	state         approvalState
 	wrappedTicket []byte
 	grantedLease  string
@@ -624,6 +627,7 @@ type ApprovalGrantFunc func(grant GrantTuple, callerEphPub []byte, hostEphPriv *
 type ApprovalManager struct {
 	mu          sync.Mutex
 	now         func() time.Time
+	nowMono     func() time.Duration
 	maxAttempts int
 	approvalTTL time.Duration
 	requests    map[string]*PendingApproval
@@ -631,6 +635,13 @@ type ApprovalManager struct {
 
 // NewApprovalManager constructs an ApprovalManager.
 func NewApprovalManager(now func() time.Time, maxAttempts int, approvalTTL time.Duration) *ApprovalManager {
+	return NewApprovalManagerWithClocks(now, nil, maxAttempts, approvalTTL)
+}
+
+// NewApprovalManagerWithClocks constructs an ApprovalManager with optional
+// split wall and monotonic clocks so approval expiry is enforced against BOTH
+// wall-clock sleep/wake jumps and monotonic elapsed bounds (v0.3.0 spec §8/§10).
+func NewApprovalManagerWithClocks(now func() time.Time, nowMono func() time.Duration, maxAttempts int, approvalTTL time.Duration) *ApprovalManager {
 	if now == nil {
 		now = time.Now
 	}
@@ -645,10 +656,34 @@ func NewApprovalManager(now func() time.Time, maxAttempts int, approvalTTL time.
 	}
 	return &ApprovalManager{
 		now:         now,
+		nowMono:     nowMono,
 		maxAttempts: maxAttempts,
 		approvalTTL: approvalTTL,
 		requests:    map[string]*PendingApproval{},
 	}
+}
+
+func (m *ApprovalManager) isExpired(pa *PendingApproval, now time.Time) bool {
+	if pa == nil {
+		return true
+	}
+	// Compare stripped wall clocks so OS sleep/wake jumps are caught even when
+	// Go's monotonic clock froze during sleep.
+	if !now.UTC().Round(0).Before(pa.expiresWall) {
+		return true
+	}
+	if pa.ttl > 0 {
+		var elapsed time.Duration
+		if m.nowMono != nil {
+			elapsed = m.nowMono() - pa.createdMono
+		} else {
+			elapsed = now.Sub(pa.createdAt)
+		}
+		if elapsed >= pa.ttl {
+			return true
+		}
+	}
+	return false
 }
 
 func newApprovalRequestID() string {
@@ -693,14 +728,18 @@ func (m *ApprovalManager) Create(
 		return DeviceCodeOffer{}, PendingApproval{}, err
 	}
 
-	expiresAt := now.Add(m.approvalTTL)
+	expiresWall := now.UTC().Round(0).Add(m.approvalTTL)
+	var createdMono time.Duration
+	if m.nowMono != nil {
+		createdMono = m.nowMono()
+	}
 	offer := DeviceCodeOffer{
 		RequestID:     reqID,
 		HostID:        grant.HostID,
 		HostEphPub:    hostEphPriv.PublicKey().Bytes(),
 		CallerEphPub:  append([]byte(nil), callerEphPubBytes...),
 		Grant:         grant,
-		ExpiresAtUnix: expiresAt.Unix(),
+		ExpiresAtUnix: expiresWall.Unix(),
 	}
 	if err := SignOffer(&offer, hostPriv); err != nil {
 		return DeviceCodeOffer{}, PendingApproval{}, err
@@ -714,7 +753,7 @@ func (m *ApprovalManager) Create(
 	pa := &PendingApproval{
 		RequestID:    reqID,
 		Prompt:       prompt,
-		ExpiresAt:    expiresAt.UTC().Format(time.RFC3339),
+		ExpiresAt:    expiresWall.Format(time.RFC3339),
 		MaxAttempts:  m.maxAttempts,
 		State:        "pending",
 		RequiresFull: grant.TrustMode == string(isolation.TrustSharedUID) && grant.Profile == adbproto.ProfileFull,
@@ -724,7 +763,10 @@ func (m *ApprovalManager) Create(
 		sharedDH:     sharedDH,
 		expectedSAS:  NormalizeSAS(sas),
 		muxMode:      muxMode,
-		expiresAt:    expiresAt,
+		createdAt:    now,
+		createdMono:  createdMono,
+		ttl:          m.approvalTTL,
+		expiresWall:  expiresWall,
 		state:        approvalPending,
 	}
 
@@ -732,7 +774,7 @@ func (m *ApprovalManager) Create(
 	m.pruneLocked(now)
 	activePending := 0
 	for _, existing := range m.requests {
-		if existing.state == approvalPending && now.Before(existing.expiresAt) {
+		if existing.state == approvalPending && !m.isExpired(existing, now) {
 			activePending++
 		}
 	}
@@ -777,7 +819,7 @@ func (m *ApprovalManager) IssuePrompt(reqID string) (PendingApproval, string, er
 	if pa.state == approvalFailed {
 		return PendingApproval{}, "", envelope.New(envelope.CodeApprovalBindingFailed, "approval request %q is permanently locked", reqID)
 	}
-	if !now.Before(pa.expiresAt) {
+	if m.isExpired(pa, now) {
 		pa.state = approvalFailed
 		pa.State = "expired"
 		return PendingApproval{}, "", envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
@@ -806,7 +848,7 @@ func (m *ApprovalManager) List() []PendingApproval {
 	now := m.now()
 	var out []PendingApproval
 	for _, pa := range m.requests {
-		if pa.state == approvalPending && now.Before(pa.expiresAt) {
+		if pa.state == approvalPending && !m.isExpired(pa, now) {
 			out = append(out, snapshotPending(pa))
 		}
 	}
@@ -845,7 +887,7 @@ func (m *ApprovalManager) Approve(opts ApprovalOptions, grantFn ApprovalGrantFun
 		m.mu.Unlock()
 		return PendingApproval{}, nil, envelope.New(envelope.CodeApprovalBindingFailed, "approval request %q is permanently locked after failed attempts", opts.RequestID)
 	}
-	if !now.Before(pa.expiresAt) {
+	if m.isExpired(pa, now) {
 		pa.state = approvalFailed
 		pa.State = "expired"
 		m.mu.Unlock()
@@ -987,7 +1029,7 @@ func (m *ApprovalManager) Poll(reqID string, callerEphPub []byte, pollSeq uint64
 	now := m.now()
 	switch pa.state {
 	case approvalPending, approvalCommitting:
-		if !now.Before(pa.expiresAt) {
+		if m.isExpired(pa, now) {
 			pa.state = approvalFailed
 			pa.State = "expired"
 			return RedeemStatus{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
@@ -995,7 +1037,7 @@ func (m *ApprovalManager) Poll(reqID string, callerEphPub []byte, pollSeq uint64
 		return RedeemStatus{Status: "pending"}, nil
 
 	case approvalApproved:
-		if !now.Before(pa.expiresAt) {
+		if m.isExpired(pa, now) {
 			pa.wrappedTicket = nil
 			pa.redeemNonce = nil
 			pa.state = approvalFailed
@@ -1033,7 +1075,7 @@ func (m *ApprovalManager) Redeem(reqID string, callerEphPub, redeemNonce, redeem
 	now := m.now()
 	switch pa.state {
 	case approvalPending, approvalCommitting:
-		if !now.Before(pa.expiresAt) {
+		if m.isExpired(pa, now) {
 			pa.state = approvalFailed
 			pa.State = "expired"
 			return RedeemStatus{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
@@ -1041,7 +1083,7 @@ func (m *ApprovalManager) Redeem(reqID string, callerEphPub, redeemNonce, redeem
 		return RedeemStatus{}, envelope.New(envelope.CodeLeaseNotApproved, "approval request %q has not been approved yet", reqID)
 
 	case approvalApproved:
-		if !now.Before(pa.expiresAt) {
+		if m.isExpired(pa, now) {
 			pa.wrappedTicket = nil
 			pa.redeemNonce = nil
 			pa.state = approvalFailed
@@ -1104,7 +1146,7 @@ func (m *ApprovalManager) Deny(reqID string) (PendingApproval, error) {
 	}
 	// A request past its deadline has already expired, whether or not anyone
 	// observed it yet: it stays an expiry, never an owner's denial.
-	if !m.now().Before(pa.expiresAt) {
+	if m.isExpired(pa, m.now()) {
 		pa.state = approvalFailed
 		pa.State = "expired"
 		return PendingApproval{}, envelope.New(envelope.CodeDeviceCodeExpired, "approval request %q expired", reqID)
@@ -1116,12 +1158,13 @@ func (m *ApprovalManager) Deny(reqID string) (PendingApproval, error) {
 }
 
 func (m *ApprovalManager) pruneLocked(now time.Time) {
+	nowWall := now.UTC().Round(0)
 	for id, pa := range m.requests {
-		if !now.Before(pa.expiresAt) && pa.state == approvalPending {
+		if m.isExpired(pa, now) && pa.state == approvalPending {
 			pa.state = approvalFailed
 			pa.State = "expired"
 		}
-		if len(m.requests) >= MaxPendingApprovals && now.Sub(pa.expiresAt) > 2*time.Minute {
+		if len(m.requests) >= MaxPendingApprovals && nowWall.Sub(pa.expiresWall) > 2*time.Minute {
 			delete(m.requests, id)
 		}
 	}

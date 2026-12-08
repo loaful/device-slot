@@ -1,0 +1,1326 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/loaful/device-slot/internal/adb"
+	"github.com/loaful/device-slot/internal/adbadapter"
+	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/lock"
+	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/store"
+)
+
+func lendGroup() registry.Group {
+	return registry.Group{
+		Name:    "lend",
+		Summary: "lend a local physical Android phone via click-to-lend invitations",
+	}
+}
+
+func lendVerbs(program string) []*registry.Verb {
+	return []*registry.Verb{
+		{
+			Path:       []string{"lend", "setup"},
+			Summary:    "configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet",
+			Mutating:   true,
+			Idempotent: true,
+			Flags: []registry.Flag{
+				{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "add and trust an exact broker URL (https/wss; loopback http/ws for tests)"},
+				{Name: "remove-broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "remove a previously configured broker URL"},
+				{Name: "adb-path", Kind: registry.FlagString, Input: sanitize.Path, Help: "record an explicit absolute path to the adb binary for lend discovery"},
+				{Name: "clear-adb-path", Kind: registry.FlagBool, Help: "clear a previously recorded adb_path"},
+				{Name: "max-ttl", Kind: registry.FlagDuration, MinDur: lend.MinLeaseTTL, MaxDur: lend.MaxLeaseTTL, Help: "maximum duration this host will grant per lend (default 30m, hard cap 2h)"},
+				{Name: "keep-awake", Kind: registry.FlagString, Input: sanitize.Name, Help: "default keep-awake checkbox state on the macOS lend page: on (default) or off"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install, and adb health without writing"},
+			},
+			Guardrails: []string{
+				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned) and, on macOS, ~/Applications/device-slot Approver.app; never writes v1 provider/config.json",
+				"validates broker URLs strictly (https/wss, no userinfo/query/fragment; loopback http/ws for tests)",
+				"on macOS checks adb as a GUI-launched process sees it and records a working non-standard adb_path automatically; --dry-run reports adb health and never fails only because adb is missing",
+				"off macOS, the applet section reports capability_unsupported with next_action while cross-platform config and adb health still succeed",
+				"rerunning with identical settings and a healthy applet reports changed: false",
+			},
+			Examples: []string{
+				program + " lend setup --broker https://relay.example.com/slot",
+				program + " lend setup --broker https://relay.example.com/slot --keep-awake off --dry-run",
+			},
+			Run:  runLendSetup,
+			Text: textLendSetup,
+		},
+		{
+			Path:       []string{"lend", "accept"},
+			Summary:    "accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend",
+			Mutating:   true,
+			Idempotent: false,
+			Flags: []registry.Flag{
+				{Name: "gui", Kind: registry.FlagBool, Help: "macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)"},
+			},
+			Guardrails: []string{
+				"reads the invitation link on stdin only (never in argv) and never logs or echoes the raw link or seed I",
+				"refuses any broker not explicitly configured via `lend setup --broker <url>` with zero DNS, dial, or redirects",
+				"requires interactive terminal consent (or --gui on macOS opening the ephemeral 127.0.0.1 lend page after TLS + Request verification); no flag, env var, or config key bypasses consent",
+				"lists only physical Android phones (no emulator-*, no iOS), shares pool.lock and monotonic fences with local leases and provider serve, and exits cleanly with zero workers/listeners/sockets left",
+			},
+			Examples: []string{
+				program + " lend accept",
+				program + " lend accept --gui",
+			},
+			Run:  runLendAccept,
+			Text: textLendAccept,
+		},
+		{
+			Path:    []string{"lend", "status"},
+			Summary: "list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS",
+			Flags: []registry.Flag{
+				{Name: "open", Kind: registry.FlagBool, Help: "macOS: ask each live lend over its LeaseControlSocket for a fresh lend page URL and open it"},
+				{Name: "gui", Kind: registry.FlagBool, Help: "macOS (with --open): show a native dialog if nothing is currently lent (used by the Finder applet)"},
+			},
+			Guardrails: []string{
+				"read-only: never creates state directories, lock files, or config files",
+				"--open mints fresh single-use #boot= URLs strictly in memory over each live lend's 0600 control socket and opens them via stdin (never argv); off macOS fails with capability_unsupported",
+			},
+			Examples: []string{
+				program + " lend status",
+				program + " --json lend status",
+				program + " lend status --open",
+			},
+			Run:  runLendStatus,
+			Text: textLendStatus,
+		},
+		{
+			Path:       []string{"lend", "stop"},
+			Summary:    "stop a live click-to-lend worker via its generation-bound control socket",
+			Mutating:   true,
+			Idempotent: false,
+			Args: []registry.Arg{
+				{Name: "slot", Kind: sanitize.ID, Required: false, Help: "device serial of the live lend to stop (optional when only one lend is active)"},
+			},
+			Flags: []registry.Flag{
+				{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "device serial of the live lend to stop"},
+				{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "require exact matching lease id"},
+				{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "require exact matching generation fence"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "resolve and preview the live lend generation that would be stopped without revoking"},
+			},
+			Guardrails: []string{
+				"revokes strictly through the live worker's 0600 AF_UNIX control socket (RequestControlRevoke); never kills a PID read from a file",
+				"refuses stale generation (--lease/--fence mismatch) with fence_mismatch and never touches a newer generation",
+			},
+			Examples: []string{
+				program + " lend stop",
+				program + " lend stop R3CT101234 --lease sl-abc123 --fence 4",
+			},
+			Run:  runLendStop,
+			Text: textLendStop,
+		},
+	}
+}
+
+// --- lend setup ---
+
+type lendADBHealth struct {
+	ResolvedPath     string              `json:"resolved_path,omitempty"`
+	Source           string              `json:"source,omitempty"`
+	Available        bool                `json:"available"`
+	GUIAvailable     *bool               `json:"gui_available,omitempty"`
+	GUIResolvedPath  string              `json:"gui_resolved_path,omitempty"`
+	GUIError         string              `json:"gui_error,omitempty"`
+	AutoRecordedPath string              `json:"auto_recorded_path,omitempty"`
+	Error            string              `json:"error,omitempty"`
+	Devices          []lend.DeviceOption `json:"devices,omitempty"`
+}
+
+type lendSetupApplet struct {
+	Supported  bool              `json:"supported"`
+	ErrorCode  envelope.Code     `json:"error_code,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	NextAction string            `json:"next_action,omitempty"`
+	Report     *URLHandlerReport `json:"report,omitempty"`
+}
+
+type lendSetupOutput struct {
+	ConfigPath string          `json:"config_path"`
+	Config     lend.Config     `json:"config"`
+	KeepAwake  bool            `json:"keep_awake"`
+	Changed    bool            `json:"changed"`
+	DryRun     bool            `json:"dry_run"`
+	ADB        lendADBHealth   `json:"adb"`
+	Applet     lendSetupApplet `json:"applet"`
+}
+
+func guiEnvLookup(stateDir, home string) func(string) string {
+	return func(k string) string {
+		switch k {
+		case "DEVICE_SLOT_STATE_DIR":
+			return stateDir
+		case "PATH":
+			return "/usr/bin:/bin:/usr/sbin:/sbin"
+		case "HOME":
+			return home
+		default:
+			return ""
+		}
+	}
+}
+
+func guiEnviron(stateDir, home string) []string {
+	return []string{
+		"DEVICE_SLOT_STATE_DIR=" + stateDir,
+		"HOME=" + home,
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+	}
+}
+
+// guiADBClientFor returns the adb.Client with the exact stripped environment
+// the macOS applet provides when launching `device-slot lend accept --gui`.
+func guiADBClientFor(env *registry.Env, stateDir string) adb.Client {
+	svc := servicesOf(env)
+	if svc.adb != nil {
+		return svc.adb
+	}
+	return adb.Runner{
+		Environ:          guiEnviron(stateDir, env.Home),
+		SystemSearchDirs: adb.DefaultSystemSearchDirs(),
+	}
+}
+
+// probeNonStandardLendADB checks whether a GUI-launched process on macOS
+// (stripped PATH + standard SDK + Homebrew dirs, default port 5037, no shell
+// PATH/ANDROID_HOME/ADB_PATH/DEVICE_SLOT_ADB_PORT) can locate the same adb
+// binary as the current shell. When it cannot and the shell's adb succeeds
+// under the GUI-launched environment, it returns that absolute path so `lend
+// setup` can record it in lend/config.json. Never runs under config.lock.
+func probeNonStandardLendADB(ctx context.Context, env *registry.Env, stateDir string) string {
+	shellClient := lendADBClientFor(env)
+	shellPath, shellErr := shellClient.FindBinary(env.Getenv, env.Home)
+	if shellErr != nil || shellPath == "" {
+		return ""
+	}
+	shellPath = filepath.Clean(shellPath)
+	if !filepath.IsAbs(shellPath) || verifyExecutableFile(shellPath) != nil {
+		return ""
+	}
+	guiGetenv := guiEnvLookup(stateDir, env.Home)
+	guiClient := guiADBClientFor(env, stateDir)
+	guiPath, guiErr := guiClient.FindBinary(guiGetenv, env.Home)
+	if guiErr == nil && filepath.Clean(guiPath) == shellPath {
+		return ""
+	}
+	guiPort, perr := adb.Port(env.Legacy, guiGetenv)
+	if perr != nil {
+		return ""
+	}
+	if _, derr := guiClient.Devices(ctx, shellPath, guiPort); derr != nil {
+		// Never auto-record a binary that fails under the applet's environment
+		// (e.g. ADB_PATH=/usr/bin/false or a binary requiring a non-default port).
+		return ""
+	}
+	return shellPath
+}
+
+func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error) {
+	path := []string{"lend", "setup"}
+	if in.Given("adb-path") && in.Bool("clear-adb-path") {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--adb-path and --clear-adb-path cannot be combined")
+	}
+
+	// Validate all independent flags BEFORE any adb probe, lock, or disk I/O (S3).
+	var keepAwakeVal *bool
+	if in.Given("keep-awake") {
+		switch strings.ToLower(strings.TrimSpace(in.Str("keep-awake"))) {
+		case "on":
+			v := true
+			keepAwakeVal = &v
+		case "off":
+			v := false
+			keepAwakeVal = &v
+		default:
+			return registry.Result{}, registry.UsageFor(env.Program, path, "--keep-awake must be on or off")
+		}
+	}
+	var addBroker string
+	if in.Given("broker") {
+		canon, berr := lend.NormalizeBrokerURL(in.Str("broker"))
+		if berr != nil {
+			return registry.Result{}, berr
+		}
+		addBroker = canon
+	}
+	var removeBroker string
+	if in.Given("remove-broker") {
+		canon, berr := lend.NormalizeBrokerURL(in.Str("remove-broker"))
+		if berr != nil {
+			return registry.Result{}, berr
+		}
+		removeBroker = canon
+	}
+	var explicitADBPath string
+	if in.Given("adb-path") {
+		adbPath := strings.TrimSpace(in.Str("adb-path"))
+		if adbPath == "" {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--adb-path cannot be empty; use --clear-adb-path to unset")
+		}
+		if !filepath.IsAbs(adbPath) {
+			if env.Cwd == "" {
+				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "relative --adb-path %q cannot be resolved without cwd", adbPath)
+			}
+			adbPath = filepath.Join(env.Cwd, adbPath)
+		}
+		adbPath = filepath.Clean(adbPath)
+		if err := verifyExecutableFile(adbPath); err != nil {
+			return registry.Result{}, err
+		}
+		explicitADBPath = adbPath
+	}
+	var maxTTLSec int
+	if in.Given("max-ttl") {
+		dur := in.Duration("max-ttl")
+		if dur < lend.MinLeaseTTL || dur > lend.MaxLeaseTTL {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--max-ttl %s must be between %s and %s", dur, lend.MinLeaseTTL, lend.MaxLeaseTTL)
+		}
+		maxTTLSec = int(dur / time.Second)
+	}
+
+	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	preCfg, _, err := lend.LoadConfig(stateDir)
+	if err != nil {
+		return registry.Result{}, err
+	}
+
+	svc := servicesOf(env)
+	dry := in.Bool("dry-run")
+
+	// Read-only pre-check outside config.lock to decide if we should probe for
+	// a non-standard adb_path on macOS (never hold config.lock across adb, and
+	// only after all CLI inputs and existing config passed validation).
+	var autoADBPath string
+	if svc.mac != nil && !in.Given("adb-path") && !in.Bool("clear-adb-path") && preCfg.ADBPath == "" {
+		autoADBPath = probeNonStandardLendADB(context.Background(), env, stateDir)
+	}
+
+	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || keepAwakeVal != nil || autoADBPath != ""
+
+	// Serialize mutating load/merge/save under an inode-stable lock so
+	// concurrent `lend setup` calls cannot clobber each other's broker list;
+	// keep --dry-run and read-only inspection lock-free and release the lock
+	// BEFORE running applet install or ADB health discovery (S2-7).
+	var cfgLock *lock.Handle
+	if hasMutation && !dry {
+		cfgLock, err = lock.AcquireNamed(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		defer func() {
+			if cfgLock != nil {
+				_ = cfgLock.Release()
+			}
+		}()
+	}
+
+	cfg, existed, err := lend.LoadConfig(stateDir)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	mutated := false
+	autoRecorded := ""
+	next := cfg
+	next.Brokers = append([]string(nil), cfg.Brokers...)
+	if cfg.KeepAwake != nil {
+		v := *cfg.KeepAwake
+		next.KeepAwake = &v
+	}
+
+	if addBroker != "" {
+		if !slices.Contains(next.Brokers, addBroker) {
+			next.Brokers = append(next.Brokers, addBroker)
+		}
+		mutated = true
+	}
+	if removeBroker != "" {
+		next.Brokers = slices.DeleteFunc(next.Brokers, func(b string) bool { return b == removeBroker })
+		mutated = true
+	}
+	if explicitADBPath != "" {
+		next.ADBPath = explicitADBPath
+		mutated = true
+	}
+	if in.Bool("clear-adb-path") {
+		next.ADBPath = ""
+		mutated = true
+	}
+	if explicitADBPath == "" && !in.Bool("clear-adb-path") && next.ADBPath == "" && autoADBPath != "" {
+		next.ADBPath = autoADBPath
+		autoRecorded = autoADBPath
+		mutated = true
+	}
+	if maxTTLSec > 0 {
+		next.MaxTTLSec = maxTTLSec
+		mutated = true
+	}
+	if keepAwakeVal != nil {
+		v := *keepAwakeVal
+		next.KeepAwake = &v
+		mutated = true
+	}
+
+	norm, err := next.Normalize()
+	if err != nil {
+		return registry.Result{}, err
+	}
+	wantBytes, err := lend.MarshalConfig(norm)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	configChanged := false
+	if mutated {
+		if existed {
+			curBytes, _ := lend.MarshalConfig(cfg)
+			configChanged = string(curBytes) != string(wantBytes)
+		} else {
+			configChanged = true
+		}
+	}
+
+	if mutated && !dry {
+		configChanged, err = lend.SaveConfig(stateDir, norm)
+		if err != nil {
+			return registry.Result{}, err
+		}
+	}
+	if cfgLock != nil {
+		_ = cfgLock.Release()
+		cfgLock = nil
+	}
+
+	var (
+		appletOut     lendSetupApplet
+		appletChanged bool
+	)
+	if svc.mac == nil {
+		appletOut = lendSetupApplet{
+			Supported:  false,
+			ErrorCode:  envelope.CodeCapabilityUnsupported,
+			Error:      "the macOS click-to-lend applet requires macOS; on this platform paste links into `device-slot lend accept`",
+			NextAction: env.Program + " lend accept",
+		}
+	} else {
+		actx, acancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		rep, aerr := installOrRepairURLHandler(actx, env, svc.mac, dry)
+		acancel()
+		if aerr != nil {
+			adbHealth := inspectLendADBHealth(context.Background(), env, stateDir, norm, autoRecorded)
+			return registry.Result{
+				Data: lendSetupOutput{
+					ConfigPath: lend.ConfigPath(stateDir),
+					Config:     norm,
+					KeepAwake:  norm.EffectiveKeepAwake(),
+					Changed:    configChanged,
+					DryRun:     dry,
+					ADB:        adbHealth,
+					Applet: lendSetupApplet{
+						Supported:  true,
+						ErrorCode:  envelope.As(aerr).Code,
+						Error:      envelope.As(aerr).Message,
+						NextAction: envelope.As(aerr).NextAction,
+						Report:     &rep,
+					},
+				},
+				Incomplete: configChanged,
+			}, aerr
+		}
+		appletChanged = rep.Changed
+		appletOut = lendSetupApplet{
+			Supported:  true,
+			NextAction: rep.NextAction,
+			Report:     &rep,
+		}
+	}
+
+	adbHealth := inspectLendADBHealth(context.Background(), env, stateDir, norm, autoRecorded)
+	var warnings []string
+	if dry && (configChanged || appletChanged) {
+		warnings = append(warnings, "dry run: nothing written")
+	}
+	if adbHealth.Error != "" {
+		warnings = append(warnings, "adb health: "+adbHealth.Error)
+	}
+	if adbHealth.GUIAvailable != nil && !*adbHealth.GUIAvailable {
+		if adbHealth.GUIError != "" && adbHealth.GUIError != adbHealth.Error {
+			warnings = append(warnings, "gui adb health: "+adbHealth.GUIError)
+		} else if adbHealth.Error == "" {
+			warnings = append(warnings, "adb is not available to GUI-launched processes; pass --adb-path <path> or install platform-tools")
+		}
+	}
+	res := registry.Result{
+		Data: lendSetupOutput{
+			ConfigPath: lend.ConfigPath(stateDir),
+			Config:     norm,
+			KeepAwake:  norm.EffectiveKeepAwake(),
+			Changed:    configChanged || appletChanged,
+			DryRun:     dry,
+			ADB:        adbHealth,
+			Applet:     appletOut,
+		},
+		Warnings: warnings,
+	}
+	return res, nil
+}
+
+func verifyExecutableFile(path string) error {
+	if why := sanitize.Check(sanitize.Path, path); why != "" {
+		return envelope.New(envelope.CodeInvalidInput, "adb_path %s", why)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return envelope.New(envelope.CodeInvalidInput, "adb_path %s not accessible: %v", path, err)
+	}
+	if fi.IsDir() || fi.Mode()&0o111 == 0 {
+		return envelope.New(envelope.CodeInvalidInput, "adb_path %s is not an executable file", path)
+	}
+	return nil
+}
+
+func lendADBClientFor(env *registry.Env) adb.Client {
+	svc := servicesOf(env)
+	if svc.adb != nil {
+		return svc.adb
+	}
+	return adb.Runner{
+		Environ:          env.Environ(),
+		SystemSearchDirs: adb.DefaultSystemSearchDirs(),
+	}
+}
+
+func resolveLendADBPath(env *registry.Env, client adb.Client, cfg lend.Config) (string, string, error) {
+	if cfg.ADBPath != "" {
+		if err := verifyExecutableFile(cfg.ADBPath); err != nil {
+			return "", "config", envelope.New(envelope.CodeAdbUnavailable, "configured adb_path %s is unavailable: %v", cfg.ADBPath, envelope.As(err).Message)
+		}
+		return cfg.ADBPath, "config", nil
+	}
+	bin, err := client.FindBinary(env.Getenv, env.Home)
+	if err != nil {
+		return "", "auto", err
+	}
+	return bin, "auto", nil
+}
+
+func discoverLendPhysicalAndroidDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
+	client := lendADBClientFor(env)
+	adbPath, _, err := resolveLendADBPath(env, client, cfg)
+	if err != nil {
+		return nil, err
+	}
+	devs, err := client.Devices(ctx, adbPath, adbPort)
+	if err != nil {
+		return nil, err
+	}
+	serials := make([]string, 0, len(devs))
+	for s := range devs {
+		if s == "" || strings.HasPrefix(s, "emulator-") {
+			continue
+		}
+		serials = append(serials, s)
+	}
+	sort.Strings(serials)
+	out := make([]lend.DeviceOption, 0, len(serials))
+	for _, s := range serials {
+		d := devs[s]
+		props := make(map[string]string, len(d.Props))
+		for k, v := range d.Props {
+			props[k] = v
+		}
+		devOpt := lend.DeviceOption{
+			Serial:  s,
+			State:   d.State,
+			Model:   props["model"],
+			Product: props["product"],
+			Device:  props["device"],
+			Props:   props,
+		}
+		devOpt.TransportID = devOpt.EffectiveTransportID()
+		out = append(out, devOpt)
+	}
+	return out, nil
+}
+
+func inspectLendADBHealth(ctx context.Context, env *registry.Env, stateDir string, cfg lend.Config, autoRecordedPath string) lendADBHealth {
+	client := lendADBClientFor(env)
+	svc := servicesOf(env)
+	health := lendADBHealth{AutoRecordedPath: autoRecordedPath}
+
+	adbPath, src, err := resolveLendADBPath(env, client, cfg)
+	health.Source = src
+	if err != nil {
+		health.Error = err.Error()
+	} else {
+		health.ResolvedPath = adbPath
+		adbPort, perr := adb.Port(env.Legacy, env.Getenv)
+		if perr != nil {
+			health.Error = perr.Error()
+		} else if devs, derr := discoverLendPhysicalAndroidDevices(ctx, env, cfg, adbPort); derr != nil {
+			health.Error = derr.Error()
+		} else {
+			health.Available = true
+			health.Devices = devs
+		}
+	}
+
+	if svc.mac != nil {
+		// Always evaluate GUI ADB health independently under the applet's
+		// exact stripped environment and default port (S1).
+		guiAvail := false
+		guiGetenv := guiEnvLookup(stateDir, env.Home)
+		guiClient := guiADBClientFor(env, stateDir)
+		guiPort, gperr := adb.Port(env.Legacy, guiGetenv)
+		if gperr != nil {
+			health.GUIError = gperr.Error()
+		} else {
+			var (
+				gp   string
+				gerr error
+			)
+			if cfg.ADBPath != "" {
+				if verr := verifyExecutableFile(cfg.ADBPath); verr != nil {
+					gerr = envelope.New(envelope.CodeAdbUnavailable, "configured adb_path %s is unavailable: %s", cfg.ADBPath, envelope.As(verr).Message)
+				} else {
+					gp = cfg.ADBPath
+				}
+			} else {
+				gp, gerr = guiClient.FindBinary(guiGetenv, env.Home)
+			}
+			if gerr != nil {
+				health.GUIError = gerr.Error()
+			} else if gp != "" {
+				gp = filepath.Clean(gp)
+				health.GUIResolvedPath = gp
+				if _, derr := guiClient.Devices(ctx, gp, guiPort); derr != nil {
+					health.GUIError = derr.Error()
+				} else {
+					guiAvail = true
+				}
+			}
+		}
+		health.GUIAvailable = &guiAvail
+	}
+	return health
+}
+
+func textLendSetup(d any) string {
+	o := d.(lendSetupOutput)
+	var b strings.Builder
+	mode := "saved"
+	if o.DryRun {
+		mode = "dry-run"
+	} else if !o.Changed {
+		mode = "unchanged"
+	}
+	fmt.Fprintf(&b, "lend setup (%s): %s\n", mode, o.ConfigPath)
+	if len(o.Config.Brokers) == 0 {
+		fmt.Fprintf(&b, "  brokers: (none — run `device-slot lend setup --broker <url>`)\n")
+	} else {
+		fmt.Fprintf(&b, "  brokers: %s\n", strings.Join(o.Config.Brokers, ", "))
+	}
+	fmt.Fprintf(&b, "  max_ttl: %s\n", o.Config.EffectiveMaxTTL())
+	keepAwakeStr := "on"
+	if !o.KeepAwake {
+		keepAwakeStr = "off"
+	}
+	fmt.Fprintf(&b, "  keep_awake: %s\n", keepAwakeStr)
+	if o.Config.ADBPath != "" {
+		if o.ADB.AutoRecordedPath != "" {
+			fmt.Fprintf(&b, "  adb_path: %s (auto-recorded for GUI launch)\n", o.Config.ADBPath)
+		} else {
+			fmt.Fprintf(&b, "  adb_path: %s\n", o.Config.ADBPath)
+		}
+	}
+	if o.ADB.Available {
+		fmt.Fprintf(&b, "  adb: ok (%s, %d physical Android phone(s))\n", o.ADB.ResolvedPath, len(o.ADB.Devices))
+		for _, dev := range o.ADB.Devices {
+			state := dev.State
+			if state == "unauthorized" {
+				state = "unauthorized (accept the USB debugging prompt on the phone)"
+			}
+			fmt.Fprintf(&b, "    - %s (%s): %s\n", dev.DisplayName(), dev.Serial, state)
+		}
+	} else {
+		fmt.Fprintf(&b, "  adb: unavailable (%s)\n", o.ADB.Error)
+	}
+	if o.ADB.GUIAvailable != nil && !*o.ADB.GUIAvailable && o.ADB.GUIError != "" && o.ADB.GUIError != o.ADB.Error {
+		fmt.Fprintf(&b, "  adb (GUI): unavailable (%s)\n", o.ADB.GUIError)
+	}
+	if o.Applet.Supported && o.Applet.Report != nil {
+		r := o.Applet.Report
+		switch {
+		case o.DryRun && r.Changed:
+			fmt.Fprintf(&b, "  applet: would install %s (cli=%s)\n", r.Bundle, r.WantCLI)
+		case r.Installed && r.Changed:
+			fmt.Fprintf(&b, "  applet: installed %s (cli=%s)\n", r.Bundle, r.CLI)
+		case r.Installed:
+			fmt.Fprintf(&b, "  applet: ok %s (cli=%s)\n", r.Bundle, r.CLI)
+		default:
+			fmt.Fprintf(&b, "  applet: not installed (%s)\n", r.Bundle)
+		}
+		if o.Applet.NextAction != "" {
+			fmt.Fprintf(&b, "  applet next: %s\n", o.Applet.NextAction)
+		}
+	} else if !o.Applet.Supported {
+		fmt.Fprintf(&b, "  applet: unsupported (%s; next: %s)\n", o.Applet.ErrorCode, o.Applet.NextAction)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// --- lend accept ---
+
+func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error) {
+	path := []string{"lend", "accept"}
+	guiMode := in.Bool("gui")
+	svc := servicesOf(env)
+
+	if guiMode {
+		if svc.mac == nil {
+			return registry.Result{}, envelope.New(
+				envelope.CodeCapabilityUnsupported,
+				"lend accept --gui requires macOS; on this platform paste links into `device-slot lend accept` at a terminal",
+			).WithNextAction(env.Program + " lend accept")
+		}
+		if env.NoInput {
+			return registry.Result{}, registry.UsageFor(env.Program, path, "--gui asks for owner consent in the browser lend page, and --no-input forbids asking")
+		}
+	}
+
+	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	cfg, _, err := lend.LoadConfig(stateDir)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	adbPort, err := adb.Port(env.Legacy, env.Getenv)
+	if err != nil {
+		return registry.Result{}, err
+	}
+
+	var (
+		presenter lend.Presenter
+		rawLink   string
+	)
+
+	ctx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
+	defer stopSig()
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	defer cancelWorker()
+
+	if guiMode {
+		rawLink, err = readSingleStdinLine(env.Streams.In)
+		if err != nil {
+			showLendPrecheckFailureDialog(svc.mac, env.Program, false, err)
+			return registry.Result{}, err
+		}
+	} else if svc.lendPresenter != nil {
+		// In-process Go test fake presenter only (never reachable in shipped binary).
+		presenter = svc.lendPresenter
+		rawLink, err = readSingleStdinLine(env.Streams.In)
+		if err != nil {
+			return registry.Result{}, err
+		}
+	} else {
+		if !env.Streams.InTTY || !env.Streams.ErrTTY || env.NoInput {
+			return registry.Result{}, envelope.New(
+				envelope.CodeUsageError,
+				"lend accept requires an interactive terminal (stdin and stderr TTY, without --no-input) for owner consent",
+			)
+		}
+		// Disable TTY ECHO before starting lineReader or printing the prompt so
+		// the kernel never echoes the pasted invitation link (carrying secret I)
+		// to terminal output or scrollback. Fail closed if echo suppression
+		// cannot be established on the shipped path (S2-2).
+		restoreEcho := func() {}
+		echoHidden := false
+		if fdProvider, ok := env.Streams.In.(interface{ Fd() uintptr }); ok {
+			restoreEcho, echoHidden = disableTTYEcho(int(fdProvider.Fd()))
+			if !echoHidden {
+				return registry.Result{}, envelope.New(
+					envelope.CodeCapabilityUnsupported,
+					"cannot suppress terminal echo for invitation input; refusing to read secret link on an echoing terminal",
+				)
+			}
+		} else if !svc.allowSyntheticTTY {
+			return registry.Result{}, envelope.New(
+				envelope.CodeCapabilityUnsupported,
+				"cannot suppress terminal echo on non-file stdin; refusing to read secret link on an echoing terminal",
+			)
+		}
+		defer restoreEcho()
+		lr := newLineReader(env.Streams.In)
+		fmt.Fprintf(env.Streams.Err, "Paste click-to-lend invitation link (input hidden, or press Enter to cancel): ")
+		line, ok := lr.nextCtx(workerCtx)
+		restoreEcho()
+		if echoHidden {
+			fmt.Fprintf(env.Streams.Err, "\n")
+		}
+		if !ok || line == "" {
+			return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "lend accept cancelled before invitation link")
+		}
+		rawLink = line
+		presenter = newTTYLendPresenter(lr, env.Streams.Err, env.Now)
+	}
+
+	inv, err := lend.ParseInvitationURL(rawLink)
+	if err != nil {
+		// Never echo rawLink or seed I in any error message.
+		perr := envelope.New(envelope.CodeInvalidInput, "invalid click-to-lend invitation link: %s", envelope.As(err).Message)
+		if guiMode {
+			showLendPrecheckFailureDialog(svc.mac, env.Program, false, perr)
+		}
+		return registry.Result{}, perr
+	}
+
+	// Fast-fail expired clock or untrusted broker before spawning discovery,
+	// loopback UI, or network activity.
+	if cerr := lend.ValidateProviderClock(inv.ExpiresAtUnix, env.Now()); cerr != nil {
+		if guiMode {
+			showLendPrecheckFailureDialog(svc.mac, env.Program, false, cerr)
+		}
+		return registry.Result{}, cerr
+	}
+	if _, merr := lend.MatchConfiguredBroker(inv.BrokerURL, cfg.Brokers); merr != nil {
+		berr := envelope.As(merr).WithNextAction(env.Program + " lend setup --broker <team-broker-url>")
+		if guiMode {
+			showLendPrecheckFailureDialog(svc.mac, env.Program, true, berr)
+		}
+		return registry.Result{}, berr
+	}
+
+	mgr, _, err := managerFor(env)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	ownerName := resolveApprover(env, "")
+	selfPID := mgr.Proc.SelfPID()
+
+	var guiSess *guiLendSession
+	startControl := func(sDir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
+		return adbadapter.StartControlServer(sDir, leaseID, fence, onRevoke)
+	}
+	if guiMode {
+		guiSess = newGUILendSession(env, svc.mac, stateDir, cfg, adbPort, selfPID, mgr.Proc.Alive, cancelWorker)
+		presenter = guiSess
+		startControl = guiSess.startControl
+		defer func() {
+			guiSess.stopKeepAwake()
+			guiSess.closeUI()
+		}()
+	}
+
+	var onActivated func(lend.ActiveLendInfo)
+	if env.Streams.Err != nil || guiSess != nil {
+		onActivated = func(info lend.ActiveLendInfo) {
+			if guiSess != nil {
+				guiSess.onGrantActivated(info)
+			}
+			if env.Streams.Err == nil {
+				return
+			}
+			if env.Format == envelope.FormatJSON {
+				ev := struct {
+					Event         string      `json:"event"`
+					LeaseID       string      `json:"lease_id"`
+					Serial        string      `json:"serial"`
+					Model         string      `json:"model,omitempty"`
+					Fence         uint64      `json:"fence"`
+					Rights        lend.Rights `json:"rights"`
+					CallerFP      string      `json:"caller_fp"`
+					Broker        string      `json:"broker"`
+					StartedAt     string      `json:"started_at"`
+					ExpiresAt     string      `json:"expires_at"`
+					ControlSocket string      `json:"control_socket"`
+				}{
+					Event:         "lend_active",
+					LeaseID:       info.LeaseID,
+					Serial:        info.Serial,
+					Model:         info.Model,
+					Fence:         info.Fence,
+					Rights:        info.Rights,
+					CallerFP:      info.CallerFP,
+					Broker:        info.Broker,
+					StartedAt:     info.StartedAt.UTC().Format(time.RFC3339),
+					ExpiresAt:     info.ExpiresAt.UTC().Format(time.RFC3339),
+					ControlSocket: info.ControlSocket,
+				}
+				enc := json.NewEncoder(env.Streams.Err)
+				enc.SetEscapeHTML(false)
+				_ = enc.Encode(ev)
+			} else {
+				fmt.Fprintf(env.Streams.Err, "Lend active: %s (%s) lease=%s fence=%d rights=%s until %s (Ctrl-C or `%s lend stop %s` to stop)\n",
+					sanitize.Strip(info.Model), info.Serial, info.LeaseID, info.Fence, info.Rights,
+					info.ExpiresAt.Local().Format("15:04:05"), env.Program, info.Serial)
+			}
+		}
+	}
+
+	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
+		StateDir:          stateDir,
+		ConfiguredBrokers: cfg.Brokers,
+		MaxTTL:            cfg.EffectiveMaxTTL(),
+		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
+			return discoverLendPhysicalAndroidDevices(dctx, env, cfg, adbPort)
+		},
+		DialUpstream:     adbbridge.DefaultUpstreamDialer(adbPort),
+		StartControl:     startControl,
+		Presenter:        presenter,
+		OwnerName:        ownerName,
+		Now:              env.Now,
+		NowMono:          svc.nowMono,
+		SelfPID:          selfPID,
+		PIDAlive:         mgr.Proc.Alive,
+		OnGrantActivated: onActivated,
+	})
+	if guiSess != nil {
+		if openErr := guiSess.browserOpenErr(); openErr != nil {
+			err = openErr
+		}
+		guiSess.finish(res, err)
+	}
+	if err != nil {
+		return registry.Result{}, err
+	}
+	return ok(res)
+}
+
+func readSingleStdinLine(r io.Reader) (string, error) {
+	if r == nil {
+		return "", envelope.New(envelope.CodeInvalidInput, "missing invitation link on stdin")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxAnswerBytes+1))
+	if err != nil {
+		return "", envelope.New(envelope.CodeInvalidInput, "read invitation link from stdin: %v", err)
+	}
+	if len(raw) > maxAnswerBytes {
+		return "", envelope.New(envelope.CodeInvalidInput, "invitation link on stdin exceeds maximum length")
+	}
+	line := string(raw)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "empty invitation link on stdin")
+	}
+	return line, nil
+}
+
+func textLendAccept(d any) string {
+	r := d.(lend.WorkerResult)
+	return fmt.Sprintf("lend ended (%s): serial=%s lease=%s fence=%d rights=%s", r.TerminalCause, r.Serial, r.LeaseID, r.Fence, r.Rights)
+}
+
+// --- lend status ---
+
+type activeLendStatus struct {
+	LeaseID       string `json:"lease_id"`
+	Serial        string `json:"serial"`
+	Model         string `json:"model,omitempty"`
+	Fence         uint64 `json:"fence"`
+	Rights        string `json:"rights"`
+	CallerFP      string `json:"caller_fp"`
+	Broker        string `json:"broker"`
+	StartedAt     string `json:"started_at"`
+	ExpiresAt     string `json:"expires_at"`
+	TTLSec        int    `json:"ttl_sec"`
+	RemainingSec  int64  `json:"remaining_sec"`
+	ControlSocket string `json:"control_socket"`
+}
+
+type lendStatusOutput struct {
+	Active []activeLendStatus  `json:"active"`
+	Recent []lend.HistoryEntry `json:"recent"`
+	Opened []string            `json:"opened,omitempty"`
+}
+
+func readActiveLendsReadOnly(ctx context.Context, stateDir string, now time.Time, pidAlive func(int) bool) ([]store.LeaseRecord, error) {
+	h, err := lock.AcquireIfExists(ctx, stateDir, lock.DefaultTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Release()
+
+	live, err := store.ReadAndReapLeases(stateDir, now, pidAlive, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []store.LeaseRecord
+	for _, rec := range live {
+		if rec.Transport == "lend" {
+			out = append(out, rec)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Serial < out[j].Serial })
+	return out, nil
+}
+
+func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error) {
+	path := []string{"lend", "status"}
+	openFlag := in.Bool("open")
+	guiFlag := in.Bool("gui")
+	if guiFlag && !openFlag {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--gui requires --open")
+	}
+	svc := servicesOf(env)
+	if openFlag && svc.mac == nil {
+		return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "reopening a lend page requires macOS; on this platform inspect lends with `device-slot lend status`").
+			WithNextAction(env.Program + " lend status")
+	}
+
+	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	mgr, _, err := managerFor(env)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	now := env.Now()
+	recs, err := readActiveLendsReadOnly(context.Background(), stateDir, now, mgr.Proc.Alive)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	active := make([]activeLendStatus, 0, len(recs))
+	for _, rec := range recs {
+		rem := rec.ExpiresEpoch - now.Unix()
+		if rem < 0 {
+			rem = 0
+		}
+		item := activeLendStatus{
+			LeaseID:       rec.LeaseID,
+			Serial:        rec.Serial,
+			Fence:         rec.Fence,
+			StartedAt:     rec.CreatedAt,
+			ExpiresAt:     rec.ExpiresAt,
+			TTLSec:        rec.TTLSec,
+			RemainingSec:  rem,
+			ControlSocket: store.LeaseControlSocket(stateDir, rec.LeaseID),
+		}
+		if rec.Lend != nil {
+			item.Rights = rec.Lend.Rights
+			item.CallerFP = rec.Lend.CallerFP
+			item.Broker = rec.Lend.Broker
+			item.Model = rec.Lend.Model
+		}
+		active = append(active, item)
+	}
+	recent, err := lend.ReadRecentHistory(stateDir, lend.DefaultHistoryLimit)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	if recent == nil {
+		recent = []lend.HistoryEntry{}
+	}
+
+	var (
+		opened        []string
+		warnings      []string
+		headlessCount int
+		failedReopens []error
+	)
+	if openFlag {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		for _, rec := range recs {
+			launchURL, rerr := adbadapter.RequestControlReopen(ctx, stateDir, rec.LeaseID, rec.Fence)
+			if rerr != nil {
+				ae := envelope.As(rerr)
+				if ae.Code == envelope.CodeCapabilityUnsupported {
+					headlessCount++
+				} else {
+					failedReopens = append(failedReopens, rerr)
+				}
+				warnings = append(warnings, fmt.Sprintf("reopen %s (%s): %s", rec.Serial, rec.LeaseID, ae.Message))
+				continue
+			}
+			if oerr := openLendPageURL(ctx, svc.mac, launchURL); oerr != nil {
+				failedReopens = append(failedReopens, oerr)
+				warnings = append(warnings, fmt.Sprintf("open browser for %s (%s): %s", rec.Serial, rec.LeaseID, envelope.As(oerr).Message))
+				continue
+			}
+			opened = append(opened, rec.LeaseID)
+		}
+		cancel()
+
+		out := lendStatusOutput{
+			Active: active,
+			Recent: recent,
+			Opened: opened,
+		}
+		if len(opened) == 0 {
+			if len(failedReopens) > 0 {
+				if guiFlag {
+					dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+					if derr := showInfoDialog(dctx, svc.mac, "device-slot", reopenFailedDialogBody(active, failedReopens[0])); derr != nil {
+						warnings = append(warnings, "fallback dialog: "+envelope.As(derr).Message)
+					}
+					dcancel()
+				}
+				return registry.Result{Data: out, Warnings: warnings, Incomplete: true}, failedReopens[0]
+			}
+			if guiFlag {
+				dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+				derr := showInfoDialog(dctx, svc.mac, "device-slot", nothingLentDialogBody(headlessCount, recent))
+				dcancel()
+				if derr != nil {
+					return registry.Result{Data: out, Warnings: warnings, Incomplete: true}, derr
+				}
+			}
+		}
+		return registry.Result{Data: out, Warnings: warnings}, nil
+	}
+
+	return registry.Result{
+		Data: lendStatusOutput{
+			Active: active,
+			Recent: recent,
+		},
+	}, nil
+}
+
+func reopenFailedDialogBody(active []activeLendStatus, cause error) string {
+	return fmt.Sprintf("Could not reopen the lend page for %d active lend(s): %s\n\nRun `device-slot lend status` or `device-slot lend stop` in Terminal.", len(active), sanitize.Strip(envelope.As(cause).Message))
+}
+
+func nothingLentDialogBody(headlessCount int, recent []lend.HistoryEntry) string {
+	if headlessCount > 0 {
+		return fmt.Sprintf("%d active terminal lend(s) running with no browser lend page attached.\n\nRun `device-slot lend status` or `device-slot lend stop` in Terminal.", headlessCount)
+	}
+	if len(recent) > 0 {
+		last := recent[0]
+		name := sanitize.Strip(last.Serial)
+		if last.Model != "" {
+			name = sanitize.Strip(last.Model) + " (" + name + ")"
+		}
+		ended := last.EndedAt
+		if ts, err := time.Parse(time.RFC3339, last.EndedAt); err == nil {
+			ended = ts.Local().Format("15:04:05")
+		}
+		return fmt.Sprintf("Nothing is currently being lent.\n\nLast lend: %s ended (%s) at %s.", name, sanitize.Strip(last.Cause), ended)
+	}
+	return "Nothing is currently being lent.\n\nClick a colleague's click-to-lend link to lend a plugged-in Android phone."
+}
+
+func textLendStatus(d any) string {
+	o := d.(lendStatusOutput)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Active lends: %d\n", len(o.Active))
+	for _, a := range o.Active {
+		name := a.Serial
+		if a.Model != "" {
+			name = a.Model + " (" + a.Serial + ")"
+		}
+		fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  caller_fp=%s  remaining=%ds\n",
+			name, a.LeaseID, a.Fence, a.Rights, a.CallerFP, a.RemainingSec)
+	}
+	if len(o.Recent) > 0 {
+		fmt.Fprintf(&b, "Recent lends: %d\n", len(o.Recent))
+		for _, r := range o.Recent {
+			fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  cause=%s  ended=%s\n",
+				r.Serial, r.LeaseID, r.Fence, r.Rights, r.Cause, r.EndedAt)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// --- lend stop ---
+
+type lendStopOutput struct {
+	Stopped          bool   `json:"stopped"`
+	BarrierCompleted bool   `json:"barrier_completed"`
+	PoolReleased     bool   `json:"pool_released"`
+	DryRun           bool   `json:"dry_run"`
+	LeaseID          string `json:"lease_id"`
+	Serial           string `json:"serial"`
+	Fence            uint64 `json:"fence"`
+	Rights           string `json:"rights,omitempty"`
+}
+
+func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) {
+	path := []string{"lend", "stop"}
+	slotArg := in.Arg("slot")
+	slotFlag := in.Str("slot")
+	if slotArg != "" && slotFlag != "" && slotArg != slotFlag {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "positional <slot> %q conflicts with --slot %q", slotArg, slotFlag)
+	}
+	serialFilter := slotArg
+	if serialFilter == "" {
+		serialFilter = slotFlag
+	}
+	leaseFilter := in.Str("lease")
+	hasFence := in.Given("fence")
+	fenceFilter := in.Uint64("fence")
+
+	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	mgr, _, err := managerFor(env)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	now := env.Now()
+	recs, err := readActiveLendsReadOnly(context.Background(), stateDir, now, mgr.Proc.Alive)
+	if err != nil {
+		return registry.Result{}, err
+	}
+
+	target, err := selectLendToStop(env.Program, path, recs, serialFilter, leaseFilter, hasFence, fenceFilter)
+	if err != nil {
+		return registry.Result{}, err
+	}
+
+	rights := ""
+	if target.Lend != nil {
+		rights = target.Lend.Rights
+	}
+	if in.Bool("dry-run") {
+		return ok(lendStopOutput{
+			Stopped: false,
+			DryRun:  true,
+			LeaseID: target.LeaseID,
+			Serial:  target.Serial,
+			Fence:   target.Fence,
+			Rights:  rights,
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := adbadapter.RequestControlRevoke(ctx, stateDir, target.LeaseID, target.Fence, envelope.CodePreempted); err != nil {
+		return registry.Result{}, err
+	}
+	// Generation-conditioned release ensures the pool file is gone immediately
+	// when `lend stop` returns, without ever touching a newer generation.
+	// Propagate any failure rather than claiming full cleanup (S2-5).
+	if relErr := mgr.ReleaseGeneration(ctx, stateDir, target.Serial, target.LeaseID, target.Fence); relErr != nil {
+		ae := envelope.As(relErr)
+		return registry.Result{}, envelope.New(
+			ae.Code,
+			"revocation barrier completed for %s (lease %s fence %d), but pool lease cleanup failed: %s",
+			target.Serial, target.LeaseID, target.Fence, ae.Message,
+		).WithDetails(map[string]any{
+			"barrier_completed": true,
+			"pool_released":     false,
+			"serial":            target.Serial,
+			"lease_id":          target.LeaseID,
+			"fence":             target.Fence,
+		})
+	}
+
+	return ok(lendStopOutput{
+		Stopped:          true,
+		BarrierCompleted: true,
+		PoolReleased:     true,
+		DryRun:           false,
+		LeaseID:          target.LeaseID,
+		Serial:           target.Serial,
+		Fence:            target.Fence,
+		Rights:           rights,
+	})
+}
+
+func selectLendToStop(program string, path []string, recs []store.LeaseRecord, serialFilter, leaseFilter string, hasFence bool, fenceFilter uint64) (store.LeaseRecord, error) {
+	if serialFilter != "" {
+		for _, rec := range recs {
+			if rec.Serial != serialFilter {
+				continue
+			}
+			if leaseFilter != "" && rec.LeaseID != leaseFilter {
+				return store.LeaseRecord{}, envelope.New(
+					envelope.CodeFenceMismatch,
+					"slot %s is held by newer lend %s (fence %d), not %s",
+					rec.Serial, rec.LeaseID, rec.Fence, leaseFilter,
+				)
+			}
+			if hasFence && rec.Fence != fenceFilter {
+				return store.LeaseRecord{}, envelope.New(
+					envelope.CodeFenceMismatch,
+					"slot %s active lend %s has fence %d, not %d",
+					rec.Serial, rec.LeaseID, rec.Fence, fenceFilter,
+				)
+			}
+			return rec, nil
+		}
+		return store.LeaseRecord{}, envelope.New(envelope.CodeNotFound, "no active lend on slot %s", serialFilter)
+	}
+
+	if leaseFilter != "" {
+		for _, rec := range recs {
+			if rec.LeaseID != leaseFilter {
+				continue
+			}
+			if hasFence && rec.Fence != fenceFilter {
+				return store.LeaseRecord{}, envelope.New(
+					envelope.CodeFenceMismatch,
+					"active lend %s on %s has fence %d, not %d",
+					rec.LeaseID, rec.Serial, rec.Fence, fenceFilter,
+				)
+			}
+			return rec, nil
+		}
+		if len(recs) > 0 && hasFence {
+			return store.LeaseRecord{}, envelope.New(
+				envelope.CodeFenceMismatch,
+				"lease %s (fence %d) is no longer active",
+				leaseFilter, fenceFilter,
+			)
+		}
+		return store.LeaseRecord{}, envelope.New(envelope.CodeNotFound, "no active lend with lease_id %s", leaseFilter)
+	}
+
+	if len(recs) == 0 {
+		return store.LeaseRecord{}, envelope.New(envelope.CodeNotFound, "no active click-to-lend sessions")
+	}
+	if len(recs) > 1 {
+		serials := make([]string, 0, len(recs))
+		for _, rec := range recs {
+			serials = append(serials, rec.Serial)
+		}
+		return store.LeaseRecord{}, registry.UsageFor(
+			program, path,
+			"%d active lends (%s); specify one: %s lend stop <slot>",
+			len(recs), strings.Join(serials, ", "), program,
+		)
+	}
+	rec := recs[0]
+	if hasFence && rec.Fence != fenceFilter {
+		return store.LeaseRecord{}, envelope.New(
+			envelope.CodeFenceMismatch,
+			"active lend %s on %s has fence %d, not %d",
+			rec.LeaseID, rec.Serial, rec.Fence, fenceFilter,
+		)
+	}
+	return rec, nil
+}
+
+func textLendStop(d any) string {
+	o := d.(lendStopOutput)
+	if o.DryRun {
+		return fmt.Sprintf("dry-run: would stop lend on %s (lease=%s fence=%d)", o.Serial, o.LeaseID, o.Fence)
+	}
+	return fmt.Sprintf("stopped lend on %s (lease=%s fence=%d)", o.Serial, o.LeaseID, o.Fence)
+}

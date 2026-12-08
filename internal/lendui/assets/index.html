@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>device-slot — Click to Lend</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main class="container" id="app">
+  <header class="header">
+    <h1>device-slot</h1>
+    <p id="caller-badge" class="badge badge-warn" role="status">[UNVERIFIED REMOTE CALLER]</p>
+  </header>
+
+  <noscript>
+    <section class="card alert" role="alert">
+      <h2>JavaScript required</h2>
+      <p>This local lend page requires JavaScript to authenticate with the local worker and display live device status.</p>
+    </section>
+  </noscript>
+
+  <section id="view-loading" class="card" aria-live="polite">
+    <p>Connecting to local lend worker…</p>
+  </section>
+
+  <section id="view-auth-error" class="card alert" role="alert" hidden>
+    <h2>Session link unavailable</h2>
+    <p id="auth-error-msg">This tab does not hold an active session token. Closing or reloading a tab never approves, denies, or revokes a lend.</p>
+    <p class="muted">If a lend is active, open <strong>device-slot Approver</strong> from Finder (or run <code>device-slot lend status --open</code>) to reopen the live page. If you have not granted yet, click the original link again.</p>
+  </section>
+
+  <section id="view-pending" hidden aria-labelledby="pending-heading">
+    <div class="card">
+      <h2 id="pending-heading">Review remote lend request</h2>
+      <p class="muted">Compare this caller fingerprint with the one in your chat message before granting access.</p>
+      <dl class="meta-grid">
+        <dt>Caller</dt>
+        <dd id="meta-caller"></dd>
+        <dt>Caller key fingerprint (C)</dt>
+        <dd><code id="meta-fp" class="fp"></code></dd>
+        <dt>Broker</dt>
+        <dd><code id="meta-broker"></code></dd>
+        <dt>Requested rights</dt>
+        <dd id="meta-rights"></dd>
+        <dt>Duration &amp; deadline</dt>
+        <dd id="meta-deadline"></dd>
+      </dl>
+
+      <div id="advisory-block" class="advisory" hidden>
+        <p class="advisory-label">Advisory command (unverified — caller may run anything allowed by granted rights):</p>
+        <pre><code id="meta-advisory"></code></pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-row">
+        <h2 id="picker-heading">Physical Android phones</h2>
+        <button type="button" id="btn-refresh" class="btn btn-secondary">Check Again</button>
+      </div>
+      <div id="discovery-error" class="alert-inline" role="alert" hidden></div>
+      <div id="picker-status" class="sr-live" role="status" aria-live="polite"></div>
+      <fieldset class="device-fieldset" aria-labelledby="picker-heading">
+        <legend class="sr-only">Choose a physical Android phone to lend</legend>
+        <div id="device-list" class="device-list"></div>
+      </fieldset>
+      <p id="device-empty" class="muted" hidden>No physical Android phones detected. Plug in a phone over USB and click Check Again.</p>
+    </div>
+
+    <div class="card">
+      <div class="checkbox-row">
+        <input type="checkbox" id="keep-awake">
+        <label for="keep-awake">
+          <strong>Keep this Mac awake while lending</strong>
+          <span id="keep-awake-desc" class="muted block-note">Holds caffeinate -i until the lend deadline (display and lid sleep are not held; never re-armed).</span>
+        </label>
+      </div>
+
+      <div id="consent-box" class="consent-box">
+        <p id="consent-text"></p>
+      </div>
+
+      <div id="action-error" class="alert-inline" role="alert" hidden></div>
+
+      <div class="actions">
+        <button type="button" id="btn-cancel" class="btn btn-default">Cancel</button>
+        <button type="button" id="btn-deny" class="btn btn-danger-outline">Deny</button>
+        <button type="button" id="btn-grant" class="btn btn-primary" disabled>Grant full ADB debugging</button>
+      </div>
+      <p class="muted small-note">Cancel is the default. Closing or reloading this tab never approves, denies, or revokes.</p>
+    </div>
+  </section>
+
+  <section id="view-granting" class="card" hidden aria-live="polite">
+    <h2>Activating lend…</h2>
+    <p id="granting-desc">Waiting for the remote caller to accept the grant and connect.</p>
+    <div class="actions">
+      <button type="button" id="btn-stop-granting" class="btn btn-danger">Stop</button>
+    </div>
+  </section>
+
+  <section id="view-active" class="card" hidden aria-labelledby="active-heading">
+    <h2 id="active-heading">Lend active</h2>
+    <p id="active-device" class="active-device"></p>
+    <div class="countdown-box" role="status" aria-live="polite">
+      <span class="countdown-label">Time remaining</span>
+      <span id="active-countdown" class="countdown-value">--:--</span>
+      <span id="active-until" class="muted"></span>
+    </div>
+    <dl class="meta-grid">
+      <dt>Caller key fingerprint (C)</dt>
+      <dd><code id="active-fp" class="fp"></code></dd>
+      <dt>Rights</dt>
+      <dd id="active-rights"></dd>
+      <dt>Lease / Fence</dt>
+      <dd><code id="active-lease"></code></dd>
+      <dt>Keep-awake</dt>
+      <dd id="active-keep-awake"></dd>
+    </dl>
+    <div id="active-error" class="alert-inline" role="alert" hidden></div>
+    <div class="actions">
+      <button type="button" id="btn-stop" class="btn btn-danger">Stop lending now</button>
+    </div>
+    <p class="muted small-note">Closing this tab keeps the lend running until the deadline or caller release. Open <strong>device-slot Approver</strong> from Finder to reopen this page.</p>
+  </section>
+
+  <section id="view-ended" class="card" hidden aria-labelledby="ended-heading" role="status" aria-live="polite">
+    <h2 id="ended-heading">Lend ended</h2>
+    <p id="ended-summary" class="ended-summary"></p>
+    <dl id="ended-meta" class="meta-grid" hidden>
+      <dt>Device</dt>
+      <dd id="ended-device"></dd>
+      <dt>Cause</dt>
+      <dd><code id="ended-cause"></code></dd>
+      <dt>Ended at</dt>
+      <dd id="ended-at"></dd>
+    </dl>
+    <p class="muted small-note">You can close this tab safely. The local worker and listener have stopped.</p>
+  </section>
+</main>
+</body>
+</html>

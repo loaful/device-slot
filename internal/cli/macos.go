@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -12,14 +14,30 @@ import (
 	"github.com/loaful/device-slot/internal/execrun"
 )
 
-// MacTools runs Apple's fixed command-line tools (osascript and, for the URL
-// handler, osacompile, plutil, codesign, lsregister) by name with an argv
-// array. Main sets the real one on darwin only; tests inject a fake through
-// Process.Mac. No flag, environment variable, or config key selects one, and
-// a nil MacTools fails closed: the GUI commands report capability_unsupported
-// and never fall back to another presenter.
+// MacTools runs Apple's fixed command-line tools (osascript, caffeinate, and
+// for the URL handler osacompile, plutil, codesign, lsregister) by name with
+// an argv array. Main sets the real one on darwin only; tests inject a fake
+// through Process.Mac. No flag, environment variable, or config key selects
+// one, and a nil MacTools fails closed: the GUI commands report
+// capability_unsupported and never fall back to another presenter.
 type MacTools interface {
 	Run(ctx context.Context, tool string, args ...string) (MacToolResult, error)
+}
+
+// MacInputTools extends MacTools with stdin streaming so sensitive values
+// (such as a single-use loopback #boot= URL opened via NSWorkspace) travel on
+// stdin and never appear in process argv.
+type MacInputTools interface {
+	MacTools
+	RunWithInput(ctx context.Context, stdin io.Reader, tool string, args ...string) (MacToolResult, error)
+}
+
+// MacStartTools extends MacTools with an onStart callback invoked strictly
+// after the underlying child process has started (used by keep-awake so the
+// lend page never advertises an active assertion before caffeinate starts).
+type MacStartTools interface {
+	MacTools
+	RunWithStart(ctx context.Context, onStart func(), tool string, args ...string) (MacToolResult, error)
 }
 
 // MacToolResult is one finished tool run. Exit is the tool's exit status;
@@ -38,6 +56,7 @@ const (
 	toolPlutil     = "plutil"
 	toolCodesign   = "codesign"
 	toolLsregister = "lsregister"
+	toolCaffeinate = "caffeinate"
 )
 
 var macToolPaths = map[string]string{
@@ -46,6 +65,7 @@ var macToolPaths = map[string]string{
 	toolPlutil:     "/usr/bin/plutil",
 	toolCodesign:   "/usr/bin/codesign",
 	toolLsregister: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+	toolCaffeinate: "/usr/bin/caffeinate",
 }
 
 // maxMacToolOutput caps what one tool run may return.
@@ -72,6 +92,18 @@ func newExecMacTools(home, tmpdir string) execMacTools {
 }
 
 func (m execMacTools) Run(ctx context.Context, tool string, args ...string) (MacToolResult, error) {
+	return m.runTool(ctx, nil, nil, tool, args...)
+}
+
+func (m execMacTools) RunWithInput(ctx context.Context, stdin io.Reader, tool string, args ...string) (MacToolResult, error) {
+	return m.runTool(ctx, stdin, nil, tool, args...)
+}
+
+func (m execMacTools) RunWithStart(ctx context.Context, onStart func(), tool string, args ...string) (MacToolResult, error) {
+	return m.runTool(ctx, nil, onStart, tool, args...)
+}
+
+func (m execMacTools) runTool(ctx context.Context, stdin io.Reader, onStart func(), tool string, args ...string) (MacToolResult, error) {
 	path, ok := macToolPaths[tool]
 	if !ok {
 		return MacToolResult{}, envelope.New(envelope.CodeInternal, "unknown macOS tool %q", tool)
@@ -95,8 +127,9 @@ func (m execMacTools) Run(ctx context.Context, tool string, args ...string) (Mac
 	code, err := execrun.Run(path, execrun.Request{
 		Command: append([]string{tool}, args...),
 		BaseEnv: m.env,
-		Streams: envelope.Streams{Out: &out, Err: &errOut},
+		Streams: envelope.Streams{In: stdin, Out: &out, Err: &errOut},
 		Signals: sigs,
+		OnStart: onStart,
 	}, nil)
 	if err != nil {
 		return MacToolResult{}, err
@@ -124,9 +157,53 @@ func (c *cappedOutput) String() string { return string(c.b) }
 // argv item 1 is a fixed version token, so no data item can be read as an
 // osascript option.
 const (
-	dialogScriptToken = "device-slot-dialog-v1"
-	notifyScriptToken = "device-slot-notify-v1"
+	dialogScriptToken     = "device-slot-dialog-v1"
+	notifyScriptToken     = "device-slot-notify-v1"
+	infoDialogScriptToken = "device-slot-info-v1"
 )
+
+// infoDialogScript shows a passive OK-only message dialog (used when Finder
+// opens the applet with no active lends, or when a clicked v2 link cannot run).
+const infoDialogScript = `on run argv
+	if (count of argv) is not 3 or item 1 of argv is not "` + infoDialogScriptToken + `" then error "bad arguments" number 64
+	set theTitle to item 2 of argv
+	set theBody to item 3 of argv
+	activate
+	try
+		display dialog theBody with title theTitle buttons {"OK"} default button "OK" cancel button "OK" giving up after 60
+	on error number -128
+		return "ok"
+	end try
+	return "ok"
+end run`
+
+// openLoopbackURLScript reads one ephemeral loopback lend-page URL from stdin
+// (never argv) and opens it via NSWorkspace.sharedWorkspace.openURL. It
+// refuses anything except literal http://127.0.0.1:<port>/#boot=<token>.
+const openLoopbackURLScript = `ObjC.import("AppKit");
+ObjC.import("Foundation");
+function run() {
+	var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+	var raw = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+	if (raw.isNil()) return "empty";
+	var s = raw.js.trim();
+	var m = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/#boot=[A-Za-z0-9_-]{32,128}$/.exec(s);
+	if (!m || Number(m[1]) > 65535) return "refused";
+	var u = $.NSURL.URLWithString(s);
+	if (u.isNil()) return "invalid";
+	return $.NSWorkspace.sharedWorkspace.openURL(u) ? "opened" : "failed";
+}`
+
+var loopbackBootURLRe = regexp.MustCompile(`^http://127\.0\.0\.1:([1-9][0-9]{0,4})/#boot=[A-Za-z0-9_-]{32,128}$`)
+
+func isValidLoopbackBootURL(raw string) bool {
+	m := loopbackBootURLRe.FindStringSubmatch(raw)
+	if len(m) != 2 {
+		return false
+	}
+	port, err := strconv.Atoi(m[1])
+	return err == nil && port >= 1 && port <= 65535
+}
 
 // approvalDialogScript shows the approval dialog. Cancel is the default
 // button and the cancel button, so Return, Escape, and the timeout all answer
@@ -252,6 +329,45 @@ func postNotification(ctx context.Context, mac MacTools, n notification) error {
 	}
 	if res.Exit != 0 {
 		return noDesktopSession(res)
+	}
+	return nil
+}
+
+func infoDialogArgs(title, body string) []string {
+	return []string{"-e", infoDialogScript, infoDialogScriptToken, title, body}
+}
+
+func showInfoDialog(ctx context.Context, mac MacTools, title, body string) error {
+	res, err := mac.Run(ctx, toolOsascript, infoDialogArgs(title, body)...)
+	if err != nil {
+		return err
+	}
+	if res.Exit != 0 {
+		return noDesktopSession(res)
+	}
+	return nil
+}
+
+// openLendPageURL opens an ephemeral loopback #boot= URL in the default macOS
+// browser via NSWorkspace, delivering the URL strictly on stdin (never argv)
+// and never echoing the URL in any error message.
+func openLendPageURL(ctx context.Context, mac MacTools, rawURL string) error {
+	if !isValidLoopbackBootURL(rawURL) {
+		return envelope.New(envelope.CodeInvalidInput, "refusing to open non-loopback or malformed lend page URL")
+	}
+	im, ok := mac.(MacInputTools)
+	if !ok {
+		return envelope.New(envelope.CodeCapabilityUnsupported, "macOS URL opener requires stdin-capable MacTools; refusing to pass #boot URL in argv")
+	}
+	res, err := im.RunWithInput(ctx, strings.NewReader(rawURL+"\n"), toolOsascript, "-l", "JavaScript", "-e", openLoopbackURLScript)
+	if err != nil {
+		return err
+	}
+	if res.Exit != 0 {
+		return noDesktopSession(res)
+	}
+	if strings.TrimSpace(res.Stdout) != "opened" {
+		return envelope.New(envelope.CodeInternal, "could not open lend page in default browser (%s)", clip(strings.TrimSpace(res.Stdout)))
 	}
 	return nil
 }

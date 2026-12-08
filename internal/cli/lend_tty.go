@@ -1,0 +1,161 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/sanitize"
+)
+
+// ttyLendPresenter implements interactive terminal consent for `lend accept`
+// (spec §§6, 7, 8). Enter, Escape, EOF, timeout, and SIGINT all cancel without
+// consuming rid; only explicit typed "grant" consents and only "deny" refuses.
+type ttyLendPresenter struct {
+	lr     *lineReader
+	errOut io.Writer
+	now    func() time.Time
+}
+
+func newTTYLendPresenter(lr *lineReader, errOut io.Writer, now func() time.Time) *ttyLendPresenter {
+	if now == nil {
+		now = time.Now
+	}
+	return &ttyLendPresenter{lr: lr, errOut: errOut, now: now}
+}
+
+func (lr *lineReader) nextCtx(ctx context.Context) (string, bool) {
+	select {
+	case <-ctx.Done():
+		return "", false
+	case line, ok := <-lr.lines:
+		if !ok {
+			return "", false
+		}
+		if strings.ContainsRune(line, 0x1b) {
+			return "", false
+		}
+		return strings.TrimSpace(line), true
+	}
+}
+
+func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
+	effectiveTTL := min(prompt.RequestedTTL, prompt.MaxGrantTTL)
+	if effectiveTTL <= 0 {
+		effectiveTTL = prompt.MaxGrantTTL
+	}
+	untilLocal := p.now().Add(effectiveTTL).Local().Format("15:04")
+
+	fmt.Fprintf(p.errOut, "\nClick-to-lend request\n")
+	fmt.Fprintf(p.errOut, "  Caller:      %s\n", prompt.CallerLabel)
+	fmt.Fprintf(p.errOut, "  Fingerprint: %s\n", prompt.CallerFingerprint)
+	fmt.Fprintf(p.errOut, "  Broker:      %s\n", prompt.Broker)
+	fmt.Fprintf(p.errOut, "  Rights:      %s\n", prompt.RequestedRights)
+	if effectiveTTL < prompt.RequestedTTL {
+		fmt.Fprintf(p.errOut, "  Duration:    %s (until %s local; clamped from requested %s)\n",
+			effectiveTTL.Round(time.Second), untilLocal, prompt.RequestedTTL.Round(time.Second))
+	} else {
+		fmt.Fprintf(p.errOut, "  Duration:    %s (until %s local)\n",
+			effectiveTTL.Round(time.Second), untilLocal)
+	}
+	if prompt.AdvisoryCommand != "" {
+		fmt.Fprintf(p.errOut, "  Advisory:    %s (advisory and unverified — caller may run anything allowed by granted rights)\n",
+			sanitize.Strip(prompt.AdvisoryCommand))
+	}
+	if prompt.DiscoveryErr != "" {
+		fmt.Fprintf(p.errOut, "  ADB error:   %s\n", sanitize.Strip(prompt.DiscoveryErr))
+	}
+
+	fmt.Fprintf(p.errOut, "\nPhysical Android phones:\n")
+	var readyIndices []int
+	if len(prompt.Devices) == 0 {
+		fmt.Fprintf(p.errOut, "  (none detected)\n")
+	}
+	for i, d := range prompt.Devices {
+		idx := i + 1
+		status := d.State
+		switch {
+		case d.Busy:
+			status = "busy (" + sanitize.Strip(d.BusyReason) + ")"
+		case d.State == "device":
+			status = "ready"
+			readyIndices = append(readyIndices, i)
+		case d.State == "unauthorized":
+			status = "unauthorized (accept the USB debugging prompt on the phone)"
+		case d.State == "offline":
+			status = "offline"
+		}
+		fmt.Fprintf(p.errOut, "  [%d] %s (%s) — %s\n", idx, sanitize.Strip(d.DisplayName()), d.Serial, status)
+	}
+
+	if len(readyIndices) == 0 {
+		fmt.Fprintf(p.errOut, "\nNo ready physical Android phone available.\n")
+		fmt.Fprintf(p.errOut, "Type \"deny\" to refuse, or press Enter to Cancel [Cancel]: ")
+		ans, ok := p.lr.nextCtx(ctx)
+		if !ok {
+			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+		}
+		if strings.EqualFold(ans, "deny") {
+			return lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}, nil
+		}
+		return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+	}
+
+	chosen := prompt.Devices[readyIndices[0]]
+	if len(readyIndices) > 1 {
+		fmt.Fprintf(p.errOut, "\nChoose phone number (1-%d), \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", len(prompt.Devices))
+		ans, ok := p.lr.nextCtx(ctx)
+		if !ok || ans == "" {
+			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+		}
+		if strings.EqualFold(ans, "deny") {
+			return lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}, nil
+		}
+		num, err := strconv.Atoi(ans)
+		if err != nil || num < 1 || num > len(prompt.Devices) {
+			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+		}
+		cand := prompt.Devices[num-1]
+		if !cand.Ready() {
+			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+		}
+		chosen = cand
+	}
+
+	model := sanitize.Strip(chosen.DisplayName())
+	untilLocal = p.now().Add(effectiveTTL).Local().Format("15:04")
+	fmt.Fprintf(p.errOut, "\n")
+	if prompt.RequestedRights == lend.RightsDebug {
+		fmt.Fprintf(p.errOut, "Grant full ADB debugging on %s\n", model)
+		fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, run, and read app data on this phone until %s. Apps installed or changes made remain after the lend ends.\n", untilLocal)
+		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant full ADB debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
+	} else {
+		fmt.Fprintf(p.errOut, "Grant read-only device info on %s until %s.\n", model, untilLocal)
+		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant read-only device info on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
+	}
+
+	ans, ok := p.lr.nextCtx(ctx)
+	if !ok || ans == "" {
+		return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+	}
+	switch strings.ToLower(ans) {
+	case "grant":
+		return lend.ConsentSelection{
+			Action: lend.ActionGrant,
+			Serial: chosen.Serial,
+			Rights: prompt.RequestedRights,
+			TTL:    effectiveTTL,
+		}, nil
+	case "deny":
+		return lend.ConsentSelection{
+			Action: lend.ActionDeny,
+			Reason: "denied by device owner",
+		}, nil
+	default:
+		return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+	}
+}

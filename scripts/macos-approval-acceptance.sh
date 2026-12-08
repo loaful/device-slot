@@ -91,9 +91,9 @@ run_json "Status after install" "$DS" provider url-handler status
 ask "U1 install" "Did install report installed with no drift, and does status show device-slot:// opening 'device-slot Approver.app'?"
 
 say "U1/U4. Open a link from a browser"
-echo "Create a request from the caller. Copy its approve_url and open it from the caller's chat (click it),"
-echo "or paste it into Chrome's address bar and press Enter."
-ask "U4 chat link" "Was the approve_url clickable in the caller's chat? (fail = you had to paste it)"
+echo "Create a request from the caller. Click its approve_web_url (https://<broker>/slot/open#...) in the caller's chat;"
+echo "if the notice has none, open its approve_url, or paste it into Chrome's address bar and press Enter."
+ask "U4 chat link" "Was the approve_web_url clickable in the caller's chat, and did its page open device-slot? (fail = you had to paste it)"
 ask "U1 browser dispatch" "Did the browser hand the link to macOS and did the device-slot dialog appear?"
 
 say "U2. Dialog completeness"
@@ -126,6 +126,7 @@ echo "Create a request (a shared_uid executor shows 'Grant shared full access to
 ask "U2 approve" "Did the caller's command run, and did an 'approved' notification appear?"
 
 say "U3. Arrival notification"
+echo "Arrival notifications are off by default: restart 'device-slot provider serve' with '--notify auto'."
 echo "Create one more request while watching the top right of the screen."
 ask "U3 notification" "Did a notification appear when the request arrived? (note: which app it is attributed to, any permission prompt, Focus)"
 

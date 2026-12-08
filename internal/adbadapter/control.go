@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -17,18 +18,30 @@ import (
 	"github.com/loaful/device-slot/internal/store"
 )
 
-const controlRevokeTimeout = 6 * time.Second
+const (
+	controlRevokeTimeout = 6 * time.Second
+	maxControlLineBytes  = 4096
+)
+
+// ControlOptions configures a per-lease ControlServer.
+type ControlOptions struct {
+	OnRevoke func(reason envelope.Code) error
+	// OnReopen optionally mints a fresh ephemeral lend-page launch URL (with a
+	// single-use #boot= fragment) for the active generation. When nil, reopen
+	// requests fail closed with capability_unsupported.
+	OnReopen func() (string, error)
+}
 
 // ControlServer exposes an owner-private 0600 AF_UNIX control socket under
-// <stateDir>/ctl/<leaseID>.sock so generation-named takeover, release, and
-// post-expiry slot reuse synchronously complete the live scoped holder's
-// access barrier and reverse cleanup before publishing a new generation
-// (spec §4.1, S1, S2).
+// <stateDir>/ctl/<leaseID>.sock so generation-named takeover, release,
+// post-expiry slot reuse, and Finder reopen synchronously talk to the live
+// holder for one exact (leaseID, fence) generation (spec §4.1, v0.3.0 §7).
 type ControlServer struct {
 	sockPath  string
 	leaseID   string
 	fence     uint64
 	onRevoke  func(reason envelope.Code) error
+	onReopen  func() (string, error)
 	ln        net.Listener
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -37,7 +50,14 @@ type ControlServer struct {
 // StartControlServer binds <stateDir>/ctl/<leaseID>.sock (0600 inside 0700 ctl
 // dir) and begins serving revocation requests for (leaseID, fence).
 func StartControlServer(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (*ControlServer, error) {
-	if stateDir == "" || leaseID == "" || fence == 0 || onRevoke == nil {
+	return StartControlServerWithOptions(stateDir, leaseID, fence, ControlOptions{OnRevoke: onRevoke})
+}
+
+// StartControlServerWithOptions binds <stateDir>/ctl/<leaseID>.sock (0600
+// inside 0700 ctl dir) and serves revocation and optional reopen requests for
+// (leaseID, fence).
+func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts ControlOptions) (*ControlServer, error) {
+	if stateDir == "" || leaseID == "" || fence == 0 || opts.OnRevoke == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "control server requires stateDir, leaseID, positive fence, and onRevoke callback")
 	}
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
@@ -72,7 +92,8 @@ func StartControlServer(stateDir, leaseID string, fence uint64, onRevoke func(re
 		sockPath: sockPath,
 		leaseID:  leaseID,
 		fence:    fence,
-		onRevoke: onRevoke,
+		onRevoke: opts.OnRevoke,
+		onReopen: opts.OnReopen,
 		ln:       ln,
 	}
 	cs.wg.Add(1)
@@ -113,20 +134,56 @@ func (c *ControlServer) acceptLoop() {
 
 func (c *ControlServer) handleConn(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	line, err := bufio.NewReader(conn).ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(conn, maxControlLineBytes)).ReadString('\n')
 	if err != nil {
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) < 3 || fields[0] != "revoke" {
+	if len(fields) < 3 {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "ERR invalid_input malformed control request\n")
+		return
+	}
+	op := fields[0]
+	if op != "revoke" && op != "reopen" {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR invalid_input malformed control request\n")
 		return
 	}
 	reqLease := fields[1]
 	reqFence, ferr := strconv.ParseUint(fields[2], 10, 64)
 	if ferr != nil || reqLease != c.leaseID || reqFence != c.fence {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR fence_mismatch expected (%s,%d) got (%s,%s)\n", c.leaseID, c.fence, reqLease, fields[2])
+		return
+	}
+	if op == "reopen" {
+		if len(fields) != 3 {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = fmt.Fprintf(conn, "ERR invalid_input malformed reopen request\n")
+			return
+		}
+		if c.onReopen == nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = fmt.Fprintf(conn, "ERR capability_unsupported no lend page is attached to this lease\n")
+			return
+		}
+		launchURL, rerr := c.onReopen()
+		if rerr != nil {
+			ae := envelope.As(rerr)
+			msg := strings.ReplaceAll(strings.ReplaceAll(ae.Message, "\n", " "), "\r", " ")
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = fmt.Fprintf(conn, "ERR %s %s\n", ae.Code, msg)
+			return
+		}
+		if launchURL == "" || strings.ContainsAny(launchURL, " \t\r\n") {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = fmt.Fprintf(conn, "ERR internal invalid reopen URL\n")
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "OK %s\n", launchURL)
 		return
 	}
 	reason := envelope.CodePreempted
@@ -136,9 +193,11 @@ func (c *ControlServer) handleConn(conn net.Conn) {
 	if rerr := c.onRevoke(reason); rerr != nil {
 		ae := envelope.As(rerr)
 		msg := strings.ReplaceAll(strings.ReplaceAll(ae.Message, "\n", " "), "\r", " ")
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR %s %s\n", ae.Code, msg)
 		return
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, _ = fmt.Fprintf(conn, "OK\n")
 }
 
@@ -196,4 +255,65 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 		return envelope.New(code, "%s", strings.TrimSpace(detail))
 	}
 	return envelope.New(envelope.CodeResourceLocked, "unexpected control reply from lease %s: %q", leaseID, reply)
+}
+
+// RequestControlReopen asks a live lend worker over its 0600 AF_UNIX control
+// socket to mint a fresh single-use #boot= lend-page URL for the exact
+// (leaseID, fence) generation (v0.3.0 spec §7).
+func RequestControlReopen(ctx context.Context, stateDir, leaseID string, fence uint64) (string, error) {
+	if sanitize.Check(sanitize.ID, leaseID) != "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "invalid lease id %q", leaseID)
+	}
+	if fence == 0 {
+		return "", envelope.New(envelope.CodeInvalidInput, "reopen requires positive fence")
+	}
+	sockPath := store.LeaseControlSocket(stateDir, leaseID)
+	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(callCtx, "unix", sockPath)
+	if err != nil {
+		return "", envelope.New(
+			envelope.CodeResourceLocked,
+			"live lease %s (fence %d) control socket unreachable: %v",
+			leaseID, fence, err,
+		).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
+	}
+	defer conn.Close()
+	if dl, ok := callCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if _, err := fmt.Fprintf(conn, "reopen %s %d\n", leaseID, fence); err != nil {
+		return "", envelope.New(
+			envelope.CodeResourceLocked,
+			"write reopen request to live lease %s: %v",
+			leaseID, err,
+		)
+	}
+	reply, err := bufio.NewReader(io.LimitReader(conn, maxControlLineBytes)).ReadString('\n')
+	if err != nil {
+		return "", envelope.New(
+			envelope.CodeResourceLocked,
+			"wait for live lease %s reopen reply: %v",
+			leaseID, err,
+		)
+	}
+	reply = strings.TrimSpace(reply)
+	if rest, ok := strings.CutPrefix(reply, "OK "); ok {
+		launchURL := strings.TrimSpace(rest)
+		if launchURL == "" || strings.ContainsAny(launchURL, " \t\r\n") {
+			return "", envelope.New(envelope.CodeInternal, "live lease %s returned malformed reopen URL", leaseID)
+		}
+		return launchURL, nil
+	}
+	if rest, ok := strings.CutPrefix(reply, "ERR "); ok {
+		codeStr, detail, _ := strings.Cut(rest, " ")
+		code := envelope.Code(codeStr)
+		if code == "" {
+			code = envelope.CodeInternal
+		}
+		return "", envelope.New(code, "%s", strings.TrimSpace(detail))
+	}
+	return "", envelope.New(envelope.CodeResourceLocked, "unexpected control reopen reply from lease %s: %q", leaseID, reply)
 }

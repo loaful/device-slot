@@ -15,10 +15,22 @@ device-slot provider serve  --broker wss://device-slot.example.com/slot --host m
 
 | Route under `PATH_PREFIX` (default `/slot`) | Served by |
 | --- | --- |
+| `GET /open` (static approval page) | the Worker itself; no Durable Object wakes |
 | `GET /healthz`, `GET /v1/status` | `ControlBroker` Durable Object |
 | `POST /v1/auth/login`, `/v1/auth/logout`, `/v1/auth/status` | `ControlBroker` |
 | `GET /v1/control` (WebSocket) | `ControlBroker` |
 | `GET /v1/data?lease_id=&channel=&role=` (WebSocket) | one `DataChannel` Durable Object per `<lease_id>/<channel>` |
+
+`/open` is the approval page a caller's `approve_web_url` points at
+(`https://<broker-host>/slot/open#v=1&host=...&req=...&code=...`). It is one
+static, self-contained page with a hash-pinned Content-Security-Policy. It reads
+the request from the URL fragment, which the browser never sends, so the broker
+never sees the code. It refuses any query string with a fixed message, checks
+the fragment as strictly as `device-slot provider approve --url` does, and opens
+`device-slot://approve?...` on the owner's Mac, with an "Open device-slot
+Approver" button as a fallback. The page bytes are generated from
+`internal/broker/openpage.html` into `src/openpage.ts`; regenerate with
+`go test ./internal/broker -run TestWorkerOpenPageDoesNotDrift -update`.
 
 `ControlBroker` is a single Durable Object instance. It keeps broker auth
 sessions (SHA-256 token hashes only), host route ownership, and each connected

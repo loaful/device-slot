@@ -47,6 +47,16 @@ type ReverseTargetRecord struct {
 	SockPath string `json:"sock_path"`
 }
 
+// LendLeaseMeta records non-secret click-to-lend metadata on a pool LeaseRecord
+// so `lend status` and `lend stop` read live lends directly from pool lease
+// files without changing v1's schema or writing any secret to disk (spec §5).
+type LendLeaseMeta struct {
+	Rights   string `json:"rights"`
+	CallerFP string `json:"caller_fp"`
+	Broker   string `json:"broker"`
+	Model    string `json:"model,omitempty"`
+}
+
 // LeaseRecord is the persisted JSON shape at <stateDir>/leases/<serial>.json.
 // Field names stay wire-compatible with adb-slot while adding spec §3/§4 fields.
 type LeaseRecord struct {
@@ -66,6 +76,7 @@ type LeaseRecord struct {
 	Transport       string                `json:"transport,omitempty"`
 	Profile         string                `json:"profile,omitempty"`
 	Scoped          bool                  `json:"scoped,omitempty"`
+	Lend            *LendLeaseMeta        `json:"lend,omitempty"`
 	ReverseTargets  []ReverseTargetRecord `json:"reverse_targets,omitempty"`
 	CleanupPending  bool                  `json:"cleanup_pending,omitempty"`
 	CleanupDetail   string                `json:"cleanup_detail,omitempty"`

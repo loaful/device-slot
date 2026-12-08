@@ -24,6 +24,12 @@ export interface Env {
   DATA_IDLE_TIMEOUT_SEC?: string;
   DATA_MAX_BYTES?: string;
   DATA_MAX_FRAMES?: string;
+  LEND_MAX_WAIT_SEC?: string;
+  LEND_MAX_PENDING?: string;
+  LEND_MAX_ACTIVE?: string;
+  LEND_MAX_BYTES?: string;
+  LEND_MAX_FRAMES?: string;
+  LEND_RATE_PER_MIN?: string;
 }
 
 export interface Limits {
@@ -33,6 +39,9 @@ export interface Limits {
   hostOwnerTTLMs: number;
   maxActiveChannels: number;
   maxPendingRendezvous: number;
+  lendMaxPending: number;
+  lendMaxActive: number;
+  lendRatePerMin: number;
 }
 
 /** Per-channel data-plane guardrails; 0 disables one. */
@@ -42,6 +51,9 @@ export interface DataLimits {
   idleTimeoutMs: number;
   maxBytes: number;
   maxFrames: number;
+  lendMaxWaitMs: number;
+  lendMaxBytes: number;
+  lendMaxFrames: number;
 }
 
 /** The one ControlBroker instance holding auth sessions, host routes, and channel accounting. */
@@ -55,6 +67,12 @@ export const MAX_AUTH_TTL_SEC = 7 * 24 * 3600;
 export const LOGIN_MAX_SKEW_SEC = 300;
 export const HTTP_BODY_LIMIT = 16 * 1024;
 export const MAX_DATA_MESSAGE_BYTES = 512 * 1024;
+export const MAX_LEND_WAIT_SEC = 600;
+export const DEFAULT_LEND_MAX_PENDING = 512;
+export const DEFAULT_LEND_MAX_ACTIVE = 256;
+export const DEFAULT_LEND_MAX_BYTES = 256 * 1024;
+export const DEFAULT_LEND_MAX_FRAMES = 256;
+export const DEFAULT_LEND_RATE_PER_MIN = 120;
 
 function positiveInt(raw: string | undefined, dflt: number): number {
   if (raw === undefined || raw.trim() === "") return dflt;
@@ -76,7 +94,16 @@ export function limitsFrom(env: Env): Limits {
     hostOwnerTTLMs: positiveInt(env.HOST_OWNER_TTL_SEC, 3600) * 1000,
     maxActiveChannels: positiveInt(env.MAX_ACTIVE_CHANNELS, 512),
     maxPendingRendezvous: positiveInt(env.MAX_PENDING_RENDEZVOUS, 1024),
+    lendMaxPending: positiveInt(env.LEND_MAX_PENDING, DEFAULT_LEND_MAX_PENDING),
+    lendMaxActive: positiveInt(env.LEND_MAX_ACTIVE, DEFAULT_LEND_MAX_ACTIVE),
+    lendRatePerMin: nonNegativeInt(env.LEND_RATE_PER_MIN, DEFAULT_LEND_RATE_PER_MIN),
   };
+}
+
+/** Hard-capped at 10 minutes (spec §3, §4). */
+export function lendMaxWaitMsFrom(env: Env): number {
+  const sec = Math.min(positiveInt(env.LEND_MAX_WAIT_SEC, MAX_LEND_WAIT_SEC), MAX_LEND_WAIT_SEC);
+  return sec * 1000;
 }
 
 /**
@@ -84,14 +111,25 @@ export function limitsFrom(env: Env): Limits {
  * 1 h without a frame, and carries at most 1 GiB or 200,000 frames. A 150 MB
  * APK install is about 2,300 tunnel frames of 64 KiB; 200,000 incoming frames
  * bill as 10,000 Durable Object requests (the Free plan allows 100,000 a day).
+ * Lend bootstrap channels are bounded more tightly (default 256 KiB / 256 frames
+ * and <= 10 min wait).
  */
 export function dataLimitsFrom(env: Env): DataLimits {
+  const maxBytes = nonNegativeInt(env.DATA_MAX_BYTES, 1024 * 1024 * 1024);
+  const maxFrames = nonNegativeInt(env.DATA_MAX_FRAMES, 200_000);
+  let lendMaxBytes = nonNegativeInt(env.LEND_MAX_BYTES, DEFAULT_LEND_MAX_BYTES);
+  if (maxBytes > 0 && (lendMaxBytes === 0 || lendMaxBytes > maxBytes)) lendMaxBytes = maxBytes;
+  let lendMaxFrames = nonNegativeInt(env.LEND_MAX_FRAMES, DEFAULT_LEND_MAX_FRAMES);
+  if (maxFrames > 0 && (lendMaxFrames === 0 || lendMaxFrames > maxFrames)) lendMaxFrames = maxFrames;
   return {
     rendezvousMs: positiveInt(env.RENDEZVOUS_TIMEOUT_SEC, 15) * 1000,
     maxLifetimeMs: nonNegativeInt(env.DATA_MAX_LIFETIME_SEC, 4 * 3600) * 1000,
     idleTimeoutMs: nonNegativeInt(env.DATA_IDLE_TIMEOUT_SEC, 3600) * 1000,
-    maxBytes: nonNegativeInt(env.DATA_MAX_BYTES, 1024 * 1024 * 1024),
-    maxFrames: nonNegativeInt(env.DATA_MAX_FRAMES, 200_000),
+    maxBytes,
+    maxFrames,
+    lendMaxWaitMs: lendMaxWaitMsFrom(env),
+    lendMaxBytes,
+    lendMaxFrames,
   };
 }
 

@@ -128,6 +128,10 @@ type DaemonConfig struct {
 	// ControlSocketPath optionally overrides <StateDir>/host.sock (helpful in
 	// tests on macOS where AF_UNIX socket paths must stay <= 103 bytes).
 	ControlSocketPath string
+	// ServeLock, when non-nil, supplies the lifetime <StateDir>/serve.lock handle
+	// already acquired by the caller (e.g. `provider serve` before identity/tsnet
+	// startup). When nil, NewDaemon acquires and owns serve.lock itself.
+	ServeLock *lock.Handle
 	// OnApprovalPending, when set, is told the id of each new device-code
 	// request. It runs on a daemon goroutine of its own, fed by a bounded
 	// queue with a non-blocking send after the request exists, so a slow or
@@ -375,9 +379,11 @@ type Daemon struct {
 	nonceMu    sync.Mutex
 	seenNonces map[string]int64
 
-	ctlLn       net.Listener
-	ctlSockPath string
-	closeOnce   sync.Once
+	ctlLn         net.Listener
+	ctlSockPath   string
+	serveLock     *lock.Handle
+	ownsServeLock bool
+	closeOnce     sync.Once
 
 	// pendingCh queues OnApprovalPending events (see DaemonConfig).
 	pendingCh chan string
@@ -389,6 +395,42 @@ func defaultPIDAlive(pid int) bool {
 	}
 	err := unix.Kill(pid, 0)
 	return err == nil || errors.Is(err, unix.EPERM)
+}
+
+// CheckHostControlSocketFree verifies that sockPath is not a live, connectable
+// provider host.sock (or a non-socket path). A connectable lockless host.sock
+// is always refused with CodeResourceLocked and never unlinked (v0.3.0 spec §10).
+func CheckHostControlSocketFree(sockPath string) error {
+	if sockPath == "" {
+		return nil
+	}
+	fi, err := os.Lstat(sockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return envelope.New(envelope.CodeResourceLocked, "stat host control socket %s: %v", sockPath, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
+		return envelope.New(envelope.CodeResourceLocked, "refusing to overwrite non-socket host control path %s", sockPath)
+	}
+	conn, derr := net.DialTimeout("unix", sockPath, 250*time.Millisecond)
+	if derr == nil {
+		_ = conn.Close()
+		return envelope.New(
+			envelope.CodeResourceLocked,
+			"another live provider serve daemon is already listening on %s",
+			sockPath,
+		).WithDetails(map[string]any{"socket": sockPath})
+	}
+	if errors.Is(derr, unix.ECONNREFUSED) || errors.Is(derr, unix.ENOENT) {
+		return nil
+	}
+	return envelope.New(
+		envelope.CodeResourceLocked,
+		"host control socket %s could not be verified idle (%v); refusing to unlink",
+		sockPath, derr,
+	).WithDetails(map[string]any{"socket": sockPath})
 }
 
 // NewDaemon constructs a host Daemon without yet starting background loops.
@@ -419,20 +461,52 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		cfg.MuxMode = tunnel.DefaultMuxMode
 	}
 
+	ctlPath := cfg.ControlSocketPath
+	if ctlPath == "" {
+		ctlPath = HostControlSocket(cfg.StateDir)
+	}
+
+	// Pool-mode hygiene: acquire the lifetime serve.lock (never unlinked) and
+	// refuse any live connectable lockless host.sock BEFORE creating or mutating
+	// host identity, tsnet, host.sock, or broker state (v0.3.0 spec §10).
+	serveLock := cfg.ServeLock
+	ownsServeLock := false
+	if serveLock == nil {
+		var lerr error
+		serveLock, lerr = lock.TryAcquireServe(cfg.StateDir)
+		if lerr != nil {
+			return nil, lerr
+		}
+		ownsServeLock = true
+	}
+	releaseLockOnErr := func() {
+		if ownsServeLock && serveLock != nil {
+			_ = serveLock.Release()
+		}
+	}
+	if err := CheckHostControlSocketFree(ctlPath); err != nil {
+		releaseLockOnErr()
+		return nil, err
+	}
+
 	st, err := OpenStore(cfg.StateDir, cfg.Now)
 	if err != nil {
+		releaseLockOnErr()
 		return nil, err
 	}
 	id, err := st.EnsureHostIdentity(cfg.HostID)
 	if err != nil {
+		releaseLockOnErr()
 		return nil, err
 	}
 	pub, err := id.PublicKey()
 	if err != nil {
+		releaseLockOnErr()
 		return nil, err
 	}
 	priv, err := id.PrivateKey()
 	if err != nil {
+		releaseLockOnErr()
 		return nil, err
 	}
 
@@ -440,33 +514,31 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	if dialData == nil && cfg.BrokerURL != "" {
 		dialData, err = tunnel.NewBrokerDataDialer(cfg.BrokerURL, cfg.HTTPClient)
 		if err != nil {
+			releaseLockOnErr()
 			return nil, err
 		}
 	}
 
-	ctlPath := cfg.ControlSocketPath
-	if ctlPath == "" {
-		ctlPath = HostControlSocket(cfg.StateDir)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Daemon{
-		cfg:         cfg,
-		store:       st,
-		approvals:   NewApprovalManager(cfg.Now, cfg.MaxApprovalAttempts, cfg.ApprovalTTL),
-		hostID:      id.HostID,
-		hostPub:     pub,
-		hostPriv:    priv,
-		dialData:    dialData,
-		pidAlive:    cfg.PIDAlive,
-		daemonPID:   daemonPID,
-		ctx:         ctx,
-		cancel:      cancel,
-		active:      map[string]*activeLease{},
-		slotLocks:   map[string]*sync.Mutex{},
-		seenNonces:  map[string]int64{},
-		ctlSockPath: ctlPath,
-		pendingCh:   make(chan string, approvalPendingQueue),
+		cfg:           cfg,
+		store:         st,
+		approvals:     NewApprovalManager(cfg.Now, cfg.MaxApprovalAttempts, cfg.ApprovalTTL),
+		hostID:        id.HostID,
+		hostPub:       pub,
+		hostPriv:      priv,
+		dialData:      dialData,
+		pidAlive:      cfg.PIDAlive,
+		daemonPID:     daemonPID,
+		ctx:           ctx,
+		cancel:        cancel,
+		active:        map[string]*activeLease{},
+		slotLocks:     map[string]*sync.Mutex{},
+		seenNonces:    map[string]int64{},
+		ctlSockPath:   ctlPath,
+		serveLock:     serveLock,
+		ownsServeLock: ownsServeLock,
+		pendingCh:     make(chan string, approvalPendingQueue),
 	}, nil
 }
 
@@ -532,9 +604,6 @@ func (d *Daemon) Close() error {
 		if d.ctlLn != nil {
 			_ = d.ctlLn.Close()
 		}
-		if d.ctlSockPath != "" {
-			_ = os.Remove(d.ctlSockPath)
-		}
 		d.ctrlMu.Lock()
 		ctrl := d.ctrl
 		d.ctrl = nil
@@ -566,6 +635,10 @@ func (d *Daemon) Close() error {
 			}
 		}
 		d.wg.Wait()
+		if d.ownsServeLock && d.serveLock != nil {
+			_ = d.serveLock.Release()
+			d.serveLock = nil
+		}
 	})
 	return nil
 }
@@ -3402,18 +3475,40 @@ func (d *Daemon) startLocalControl() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return envelope.New(envelope.CodeInternal, "create host control dir %s: %v", dir, err)
 	}
-	if fi, err := os.Lstat(d.ctlSockPath); err == nil {
-		if fi.Mode()&os.ModeSocket != 0 || fi.Mode().IsRegular() {
-			_ = os.Remove(d.ctlSockPath)
-		}
-	}
 	ln, err := net.Listen("unix", d.ctlSockPath)
 	if err != nil {
-		return envelope.New(envelope.CodeInternal, "listen host control socket %s: %v", d.ctlSockPath, err)
+		// Path already exists (or cannot be bound). Probe it without touching a
+		// live incumbent or non-socket, and reclaim ONLY if the exact probed
+		// socket inode is dead (ECONNREFUSED).
+		fiBefore, lerr := os.Lstat(d.ctlSockPath)
+		if lerr != nil {
+			return envelope.New(envelope.CodeInternal, "listen host control socket %s: %v", d.ctlSockPath, err)
+		}
+		if fiBefore.Mode()&os.ModeSymlink != 0 || fiBefore.Mode()&os.ModeSocket == 0 {
+			return envelope.New(envelope.CodeResourceLocked, "refusing to overwrite non-socket host control path %s", d.ctlSockPath)
+		}
+		if err := CheckHostControlSocketFree(d.ctlSockPath); err != nil {
+			return err
+		}
+		fiAfter, aerr := os.Lstat(d.ctlSockPath)
+		if aerr == nil {
+			if !os.SameFile(fiBefore, fiAfter) {
+				return envelope.New(envelope.CodeResourceLocked, "host control socket %s changed during liveness probe; refusing to unlink", d.ctlSockPath)
+			}
+			if rerr := os.Remove(d.ctlSockPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return envelope.New(envelope.CodeInternal, "remove stale host control socket %s: %v", d.ctlSockPath, rerr)
+			}
+		}
+		ln, err = net.Listen("unix", d.ctlSockPath)
+		if err != nil {
+			if errors.Is(err, unix.EADDRINUSE) {
+				return envelope.New(envelope.CodeResourceLocked, "another live provider serve daemon bound %s concurrently", d.ctlSockPath)
+			}
+			return envelope.New(envelope.CodeInternal, "listen host control socket %s: %v", d.ctlSockPath, err)
+		}
 	}
 	if err := os.Chmod(d.ctlSockPath, 0o600); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(d.ctlSockPath)
 		return envelope.New(envelope.CodeInternal, "chmod host control socket %s: %v", d.ctlSockPath, err)
 	}
 	d.ctlLn = ln

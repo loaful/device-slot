@@ -30,6 +30,21 @@ import (
 // through diskless device-code approval without an enrolled principal (spec §2.1, R6).
 const UnverifiedDisklessLabel = "[UNVERIFIED DISKLESS CALLER]"
 
+// UnverifiedRemoteCallerLabel is the mandatory caller label for any v2
+// click-to-lend lease granted to an unenrolled remote caller (v0.3.0 spec §6).
+const UnverifiedRemoteCallerLabel = "[UNVERIFIED REMOTE CALLER]"
+
+// LendRightsVersion is the current version of explicit lend ticket rights.
+const LendRightsVersion uint32 = 1
+
+const (
+	// LendRightsDebug grants full ADB debugging under the shared_uid ceiling
+	// (no forward, no reverse, DevTools denied, non-renewable).
+	LendRightsDebug = "debug"
+	// LendRightsInfo grants read-only device state and fixed properties only.
+	LendRightsInfo = "info"
+)
+
 // TicketVersion is the current signed lease ticket format version.
 const TicketVersion = 1
 
@@ -47,13 +62,11 @@ type Capabilities struct {
 }
 
 // ToPolicy converts authorized ticket capabilities into an adbproto.Policy.
+// Empty or unknown profiles are preserved as-is so downstream gates fail closed
+// rather than promoting an empty profile to full.
 func (c Capabilities) ToPolicy() adbproto.Policy {
-	prof := c.Profile
-	if prof == "" {
-		prof = adbproto.ProfileFull
-	}
 	return adbproto.Policy{
-		Profile:             prof,
+		Profile:             c.Profile,
 		AllowForward:        c.AllowForward,
 		AllowReverse:        c.AllowReverse,
 		AllowChromeDevTools: c.AllowChromeDevTools,
@@ -90,6 +103,8 @@ type Ticket struct {
 	DirectAddr    string            `json:"direct_addr,omitempty"`
 	DirectNodeKey string            `json:"direct_node_key,omitempty"`
 	DeviceProps   map[string]string `json:"device_props,omitempty"`
+	RightsVersion uint32            `json:"rights_v,omitempty"`
+	Rights        string            `json:"rights,omitempty"`
 	HostSignature []byte            `json:"host_sig"`
 }
 
@@ -186,7 +201,41 @@ func validateTicketFields(t *Ticket) error {
 	if t.Fence == 0 {
 		return envelope.New(envelope.CodeTicketInvalid, "ticket fence must be positive")
 	}
-	if t.Diskless {
+	isLendTicket := t.RightsVersion != 0 || t.Rights != "" || t.CallerLabel == UnverifiedRemoteCallerLabel
+	if isLendTicket {
+		if t.RightsVersion != LendRightsVersion {
+			return envelope.New(envelope.CodeTicketInvalid, "unsupported lend rights version %d", t.RightsVersion)
+		}
+		if t.Rights != LendRightsDebug && t.Rights != LendRightsInfo {
+			return envelope.New(envelope.CodeTicketInvalid, "invalid lend rights %q in ticket", t.Rights)
+		}
+		if !t.Diskless {
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must be diskless")
+		}
+		if t.Principal != "" {
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must not carry a named principal")
+		}
+		if t.CallerLabel != UnverifiedRemoteCallerLabel {
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must carry %s label", UnverifiedRemoteCallerLabel)
+		}
+		if t.TrustMode != "shared_uid" {
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must enforce shared_uid trust ceiling, got %q", t.TrustMode)
+		}
+		if t.Capabilities.AllowForward || t.Capabilities.AllowReverse || t.Capabilities.AllowChromeDevTools ||
+			!t.Capabilities.DenyDevTools || !t.Capabilities.NonRenewable || len(t.Capabilities.EnrolledPackages) > 0 {
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket capabilities exceed shared_uid ceiling")
+		}
+		switch t.Rights {
+		case LendRightsDebug:
+			if t.Capabilities.Profile != adbproto.ProfileFull {
+				return envelope.New(envelope.CodeTicketInvalid, "debug lend ticket requires full profile, got %q", t.Capabilities.Profile)
+			}
+		case LendRightsInfo:
+			if t.Capabilities.Profile != adbproto.ProfileInfo {
+				return envelope.New(envelope.CodeTicketInvalid, "info lend ticket requires info profile, got %q", t.Capabilities.Profile)
+			}
+		}
+	} else if t.Diskless {
 		if t.Principal != "" {
 			return envelope.New(envelope.CodeTicketInvalid, "diskless ticket must not carry a named principal")
 		}
@@ -207,7 +256,7 @@ func validateTicketFields(t *Ticket) error {
 	if t.TrustMode == "" {
 		return envelope.New(envelope.CodeTicketInvalid, "empty trust_mode in ticket")
 	}
-	if t.Capabilities.Profile != adbproto.ProfileFull && t.Capabilities.Profile != adbproto.ProfileH5 {
+	if !isLendTicket && t.Capabilities.Profile != adbproto.ProfileFull && t.Capabilities.Profile != adbproto.ProfileH5 {
 		return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile %q in ticket", t.Capabilities.Profile)
 	}
 	if len(t.HostPubKey) != ed25519.PublicKeySize {
@@ -282,6 +331,13 @@ func canonicalTicketPayload(t *Ticket) []byte {
 		b = append(b, "direct-v1\x00"...)
 		b = appendLenStr(b, t.DirectAddr)
 		b = appendLenStr(b, t.DirectNodeKey)
+	}
+	// Preserve exact v1 canonical bytes for pool-mode tickets; bind explicit
+	// versioned lend rights via a domain-separated suffix only when present.
+	if t.RightsVersion != 0 || t.Rights != "" {
+		b = append(b, "lend-rights-v1\x00"...)
+		b = appendUint32(b, t.RightsVersion)
+		b = appendLenStr(b, t.Rights)
 	}
 	return b
 }

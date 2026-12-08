@@ -8,7 +8,8 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "validate": "node scripts/validate-config.mjs",
     "test:unit": "vitest run --config vitest.config.ts",
-    "test": "npm run typecheck && npm run validate && npm run test:unit",
+    "test:page": "vitest run --config vitest.page.config.ts",
+    "test": "npm run typecheck && npm run validate && npm run test:unit && npm run test:page",
     "test:interop": "vitest run --config vitest.interop.config.ts",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"

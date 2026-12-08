@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>device-slot</title>
+<style>
+body{font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;color:#1d1d1f;background:#fff}
+@media (prefers-color-scheme:dark){body{color:#f5f5f7;background:#1d1d1f}}
+h1{font-size:1.3rem}
+#open{display:inline-block;padding:.6rem 1.2rem;border-radius:8px;background:#0a66d8;color:#fff;text-decoration:none;font-weight:600}
+code{font-size:.95em}
+.err{color:#d32f2f}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>device-slot</h1>
+<div id="ready" hidden>
+<p>Your Mac asks to open device-slot. Nothing is approved or lent until you confirm there. Open only a link you expect.</p>
+<p><a id="open" href="#">Open device-slot</a></p>
+<p>If nothing opens, set up this Mac once with <code>device-slot lend setup</code> (or <code>device-slot provider url-handler install</code> for v1 links) and click the button again.</p>
+</div>
+<p id="invalid" class="err" hidden>This device-slot link is incomplete or malformed. Ask the requester to send the link again.</p>
+<noscript><p class="err">This page needs JavaScript to read the link.</p></noscript>
+<script>
+"use strict";
+function decodeRawB64(s) {
+  if (!/^[A-Za-z0-9_-]+$/.test(s) || s.length % 4 === 1) return null;
+  var alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  var out = [];
+  for (var i = 0; i < s.length; i += 4) {
+    var n = Math.min(4, s.length - i);
+    var a = alpha.indexOf(s.charAt(i));
+    var b = alpha.indexOf(s.charAt(i + 1));
+    var c = n > 2 ? alpha.indexOf(s.charAt(i + 2)) : 0;
+    var d = n > 3 ? alpha.indexOf(s.charAt(i + 3)) : 0;
+    if (n === 2 && (b & 15) !== 0) return null;
+    if (n === 3 && (c & 3) !== 0) return null;
+    out.push((a << 2) | (b >> 4));
+    if (n > 2) out.push(((b & 15) << 4) | (c >> 2));
+    if (n > 3) out.push(((c & 3) << 6) | d);
+  }
+  return out;
+}
+function isCanonicalIPv6(h) {
+  if (h.length < 2 || h.length > 39 || !/^[0-9a-f:]+$/.test(h) || h.indexOf(":::") >= 0) return false;
+  var parts = h.split("::");
+  if (parts.length > 2) return false;
+  var left = parts[0] === "" ? [] : parts[0].split(":");
+  var right = parts.length === 2 && parts[1] !== "" ? parts[1].split(":") : [];
+  if (parts.length === 1 && left.length !== 8) return false;
+  if (parts.length === 2 && left.length + right.length >= 8) return false;
+  var groups = [];
+  var i;
+  for (i = 0; i < left.length; i++) {
+    if (!/^(?:0|[1-9a-f][0-9a-f]{0,3})$/.test(left[i])) return false;
+    groups.push(parseInt(left[i], 16));
+  }
+  if (parts.length === 2) {
+    var zeros = 8 - left.length - right.length;
+    for (i = 0; i < zeros; i++) groups.push(0);
+  }
+  for (i = 0; i < right.length; i++) {
+    if (!/^(?:0|[1-9a-f][0-9a-f]{0,3})$/.test(right[i])) return false;
+    groups.push(parseInt(right[i], 16));
+  }
+  if (groups.length !== 8) return false;
+  // Reject IPv4-mapped ::ffff:a.b.c.d (net.IP.To4() != nil in Go).
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) return false;
+  var bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+  for (i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart < 0) { curStart = i; curLen = 1; } else curLen++;
+      if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+    } else {
+      curStart = -1; curLen = 0;
+    }
+  }
+  var canon = "";
+  for (i = 0; i < 8; i++) {
+    if (bestLen >= 2 && i === bestStart) {
+      canon += "::";
+      i += bestLen - 1;
+      continue;
+    }
+    if (canon !== "" && canon.charAt(canon.length - 1) !== ":") canon += ":";
+    canon += groups[i].toString(16);
+  }
+  return canon === h;
+}
+function isValidBrokerOrigin(bytes) {
+  if (!bytes || bytes.length < 1 || bytes.length > 512) return false;
+  var u = "";
+  var i;
+  for (i = 0; i < bytes.length; i++) {
+    if (bytes[i] < 0x21 || bytes[i] > 0x7e) return false;
+    u += String.fromCharCode(bytes[i]);
+  }
+  if (/[?#%\\<>"]/.test(u)) return false;
+  var sep = u.indexOf("://");
+  if (sep < 0) return false;
+  var scheme = u.slice(0, sep);
+  if (scheme !== "https" && scheme !== "http") return false;
+  var rest = u.slice(sep + 3);
+  var slash = rest.indexOf("/");
+  var authority = slash < 0 ? rest : rest.slice(0, slash);
+  var path = slash < 0 ? "" : rest.slice(slash);
+  if (authority === "" || authority.indexOf("@") >= 0) return false;
+  var host = "";
+  var port = "";
+  var isIPv6 = authority.charAt(0) === "[";
+  if (isIPv6) {
+    var close = authority.indexOf("]");
+    if (close < 0) return false;
+    host = authority.slice(1, close);
+    var tail = authority.slice(close + 1);
+    if (tail !== "") {
+      if (tail.charAt(0) !== ":" || tail.length < 2) return false;
+      port = tail.slice(1);
+    }
+    if (!isCanonicalIPv6(host)) return false;
+    if (scheme === "http" && host !== "::1") return false;
+  } else {
+    if (authority.indexOf("[") >= 0 || authority.indexOf("]") >= 0) return false;
+    var colon = authority.indexOf(":");
+    if (colon >= 0) {
+      if (authority.indexOf(":", colon + 1) >= 0) return false;
+      host = authority.slice(0, colon);
+      port = authority.slice(colon + 1);
+      if (port === "") return false;
+    } else {
+      host = authority;
+    }
+    if (host.length < 1 || host.length > 253 || host !== host.toLowerCase()) return false;
+    var labels = host.split(".");
+    var allNum = true;
+    for (i = 0; i < labels.length; i++) {
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(labels[i])) return false;
+      if (!/^[0-9]+$/.test(labels[i])) allNum = false;
+    }
+    var isLoopback = host === "localhost";
+    if (allNum) {
+      if (labels.length !== 4) return false;
+      for (i = 0; i < 4; i++) {
+        if (!/^(?:0|[1-9][0-9]{0,2})$/.test(labels[i]) || Number(labels[i]) > 255) return false;
+      }
+      isLoopback = labels[0] === "127";
+    } else if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels[labels.length - 1])) {
+      return false;
+    }
+    if (scheme === "http" && !isLoopback) return false;
+  }
+  if (port !== "") {
+    if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) return false;
+    if ((scheme === "https" && port === "443") || (scheme === "http" && port === "80")) return false;
+  }
+  if (path !== "") {
+    if (!/^\/[A-Za-z0-9._~:+@,;=!$&'()*\/-]+$/.test(path) || path.charAt(path.length - 1) === "/" || path.indexOf("//") >= 0) return false;
+    var segs = path.slice(1).split("/");
+    for (i = 0; i < segs.length; i++) {
+      if (segs[i] === "." || segs[i] === "..") return false;
+    }
+  }
+  return true;
+}
+function validV2PageLocation(href) {
+  if (typeof href !== "string" || href.length === 0 || href.length > 512) return false;
+  var hashIdx = href.indexOf("#");
+  if (hashIdx < 0) return false;
+  var before = href.slice(0, hashIdx);
+  var bytes = [];
+  for (var j = 0; j < before.length; j++) {
+    var ch = before.charCodeAt(j);
+    if (ch < 0x21 || ch > 0x7e) return false;
+    bytes.push(ch);
+  }
+  return isValidBrokerOrigin(bytes);
+}
+// approvalLink turns this page's fragment into either the v1
+// device-slot://approve link or the v2 device-slot://lend link, or returns ""
+// for anything it refuses. It never percent-decodes a value: it accepts
+// exactly what the Go parsers accept, so a refused value has no encoded
+// alternate.
+function approvalLink(hash, search) {
+  if (search !== "" || hash.charAt(0) !== "#" || hash.length < 2 || hash.length > 512) return "";
+  var seen = Object.create(null);
+  var count = 0;
+  var items = hash.slice(1).split("&");
+  for (var i = 0; i < items.length; i++) {
+    var eq = items[i].indexOf("=");
+    if (eq < 0) return "";
+    var key = items[i].slice(0, eq);
+    var val = items[i].slice(eq + 1);
+    if (key !== "v" && key !== "host" && key !== "req" && key !== "code" && key !== "b" && key !== "r" && key !== "c" && key !== "i" && key !== "x") return "";
+    if (val === "") return "";
+    if (Object.prototype.hasOwnProperty.call(seen, key)) return "";
+    seen[key] = val;
+    count++;
+  }
+  if (seen.v === "1") {
+    var v1Alpha = /^[A-Za-z0-9._:@+-]+$/;
+    for (var k1 in seen) {
+      if (!Object.prototype.hasOwnProperty.call(seen, k1)) continue;
+      if (k1 !== "v" && k1 !== "host" && k1 !== "req" && k1 !== "code") return "";
+      if (!v1Alpha.test(seen[k1])) return "";
+    }
+    var host = seen.host;
+    var req = seen.req;
+    if (host === undefined || req === undefined) return "";
+    if (host.length > 128 || host.indexOf("..") >= 0 || !/^[A-Za-z0-9_:@+][A-Za-z0-9._:@+-]*$/.test(host)) return "";
+    if (!/^apr-[0-9a-f]{12}$/.test(req)) return "";
+    var v1Link = "device-slot://approve?v=1&host=" + host + "&req=" + req;
+    if (seen.code !== undefined) {
+      if (!/^[0-9A-Za-z][0-9A-Za-z-]{3,31}$/.test(seen.code)) return "";
+      var c = seen.code.toUpperCase().split("-").join("");
+      if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(c)) return "";
+      v1Link += "&code=" + c.slice(0, 4) + "-" + c.slice(4, 8) + "-" + c.slice(8, 12) + "-" + c.slice(12, 16);
+    }
+    return v1Link.length > 256 ? "" : v1Link;
+  }
+  if (seen.v === "2") {
+    if (count !== 6) return "";
+    var v2Alpha = /^[A-Za-z0-9_-]+$/;
+    for (var k2 in seen) {
+      if (!Object.prototype.hasOwnProperty.call(seen, k2)) continue;
+      if (k2 !== "v" && k2 !== "b" && k2 !== "r" && k2 !== "c" && k2 !== "i" && k2 !== "x") return "";
+      if (!v2Alpha.test(seen[k2])) return "";
+    }
+    if (seen.b === undefined || seen.r === undefined || seen.c === undefined || seen.i === undefined || seen.x === undefined) return "";
+    if (!/^[0-9a-f]{32}$/.test(seen.r)) return "";
+    var cBytes = decodeRawB64(seen.c);
+    var iBytes = decodeRawB64(seen.i);
+    if (!cBytes || cBytes.length !== 32 || !iBytes || iBytes.length !== 32) return "";
+    var bBytes = decodeRawB64(seen.b);
+    if (!isValidBrokerOrigin(bBytes)) return "";
+    var x = seen.x;
+    if (!/^[1-9][0-9]{0,18}$/.test(x) || (x.length === 19 && x > "9223372036854775807")) return "";
+    var v2Link = "device-slot://lend?v=2&b=" + seen.b + "&r=" + seen.r + "&c=" + seen.c + "&i=" + seen.i + "&x=" + x;
+    return v2Link.length > 512 ? "" : v2Link;
+  }
+  return "";
+}
+function main() {
+  var link = approvalLink(window.location.hash, window.location.search);
+  if (link.indexOf("device-slot://lend?") === 0 && !validV2PageLocation(window.location.href)) {
+    link = "";
+  }
+  try {
+    window.history.replaceState(null, "", window.location.pathname);
+  } catch (e) {}
+  if (link === "") {
+    document.getElementById("invalid").hidden = false;
+    return;
+  }
+  document.getElementById("open").href = link;
+  document.getElementById("ready").hidden = false;
+  window.location.href = link;
+}
+if (typeof document !== "undefined") main();
+</script>
+</body>
+</html>

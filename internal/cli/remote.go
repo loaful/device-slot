@@ -29,6 +29,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/execrun"
 	"github.com/loaful/device-slot/internal/isolation"
+	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/provider"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/relayproto"
@@ -347,7 +348,7 @@ func remoteVerbs(program string) []*registry.Verb {
 				{Name: "direct", Kind: registry.FlagBool, Help: "make provider serve enable the direct UDP transport by default"},
 				{Name: "no-direct", Kind: registry.FlagBool, Help: "make provider serve stay relay-only by default"},
 				{Name: "approval-ttl", Kind: registry.FlagDuration, MinDur: 10 * time.Second, MaxDur: provider.MaxApprovalTTL, Help: "default approval window for device-code requests (10s..10m; built-in 2m)"},
-				{Name: "notify", Kind: registry.FlagString, Input: sanitize.Name, Help: "arrival notifications for provider serve: auto (a passive desktop notification on macOS, plus the log line) or off (log line only); built-in auto"},
+				{Name: "notify", Kind: registry.FlagString, Input: sanitize.Name, Help: "arrival notifications for provider serve: auto (a passive desktop notification on macOS, plus the log line) or off (log line only); built-in off"},
 				{Name: "executor", Kind: registry.FlagString, Input: sanitize.ID, Help: "default executor shown by provider share"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "default slot shown by provider share"},
 				{Name: "unset", Kind: registry.FlagString, Input: sanitize.Fields, Help: "comma-separated keys to remove: broker,mux,direct,approval_ttl,notify,executor,slot"},
@@ -400,7 +401,7 @@ func remoteVerbs(program string) []*registry.Verb {
 				{Name: "direct", Kind: registry.FlagBool, Help: "enable direct UDP underlay transport via hardened tsnet (userspace netstack port 7631; zero host TCP listeners; requires dedicated tailnet ACL restricting callers to host:7631); also on when `provider setup --direct` saved it"},
 				{Name: "no-direct", Kind: registry.FlagBool, Help: "stay relay-only for this run even when `provider setup --direct` saved direct"},
 				{Name: "approval-ttl", Kind: registry.FlagDuration, MinDur: 10 * time.Second, MaxDur: provider.MaxApprovalTTL, Help: "how long a device-code request waits for approval (10s..10m; else `provider setup --approval-ttl`, else 2m)"},
-				{Name: "notify", Kind: registry.FlagString, Input: sanitize.Name, Help: "arrival notifications: auto (passive macOS desktop notification plus the log line) or off (log line only); else `provider setup --notify`, else auto"},
+				{Name: "notify", Kind: registry.FlagString, Input: sanitize.Name, Help: "arrival notifications: auto (passive macOS desktop notification plus the log line) or off (log line only); else `provider setup --notify`, else off"},
 				{Name: "tsnet-control-url", Kind: registry.FlagString, Input: sanitize.URL, Help: "optional Tailscale control plane URL for --direct (or DEVICE_SLOT_TSNET_CONTROL_URL)"},
 				{Name: "tsnet-hostname", Kind: registry.FlagString, Input: sanitize.ID, Help: "tailnet node hostname for --direct (defaults to device-slot-<host>)"},
 				{Name: "tsnet-state-dir", Kind: registry.FlagString, Input: sanitize.Path, Help: "state directory for host tsnet node (defaults to <stateDir>/provider/tsnet)"},
@@ -985,14 +986,14 @@ type providerServeInfo struct {
 	DryRun          bool                       `json:"dry_run"`
 }
 
-func discoverPhysicalAndroidSlots(ctx context.Context, env *registry.Env, adbClient adb.Client, adbPort string) []provider.HostSlot {
+func discoverPhysicalAndroidSlots(ctx context.Context, env *registry.Env, adbClient adb.Client, adbPort string) ([]provider.HostSlot, error) {
 	adbPath, err := adbClient.FindBinary(env.Getenv, env.Home)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	devs, err := adbClient.Devices(ctx, adbPath, adbPort)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	serials := make([]string, 0, len(devs))
 	for s := range devs {
@@ -1001,7 +1002,7 @@ func discoverPhysicalAndroidSlots(ctx context.Context, env *registry.Env, adbCli
 	sort.Strings(serials)
 	out := make([]provider.HostSlot, 0, len(serials))
 	for _, s := range serials {
-		// Goal 04 BOUNDARIES: remote emulator slots are left out (physical Android only).
+		// Physical Android only: emulators and iOS are excluded from remote/lend serving.
 		if strings.HasPrefix(s, "emulator-") {
 			continue
 		}
@@ -1014,7 +1015,7 @@ func discoverPhysicalAndroidSlots(ctx context.Context, env *registry.Env, adbCli
 			DeviceProps: d.Props,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -1036,21 +1037,27 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 	if err != nil {
 		return registry.Result{}, err
 	}
-	slots := discoverPhysicalAndroidSlots(context.Background(), env, mgr.ADB, adbPort)
 	directEnabled := settings.Direct
 	if in.Bool("dry-run") {
-		return ok(providerServeInfo{
-			HostID:         hostID,
-			HostIDSource:   settings.HostIDSource,
-			BrokerURL:      brokerURL,
-			MuxMode:        string(muxMode),
-			ApprovalTTLSec: int(settings.ApprovalTTL / time.Second),
-			Notify:         settings.Notify,
-			ControlSocket:  provider.HostControlSocket(stateDir),
-			DirectEnabled:  directEnabled,
-			Slots:          slots,
-			DryRun:         true,
-		})
+		slots, discErr := discoverPhysicalAndroidSlots(context.Background(), env, mgr.ADB, adbPort)
+		res := registry.Result{
+			Data: providerServeInfo{
+				HostID:         hostID,
+				HostIDSource:   settings.HostIDSource,
+				BrokerURL:      brokerURL,
+				MuxMode:        string(muxMode),
+				ApprovalTTLSec: int(settings.ApprovalTTL / time.Second),
+				Notify:         settings.Notify,
+				ControlSocket:  provider.HostControlSocket(stateDir),
+				DirectEnabled:  directEnabled,
+				Slots:          slots,
+				DryRun:         true,
+			},
+		}
+		if discErr != nil {
+			res.Warnings = []string{"adb discovery error: " + discErr.Error()}
+		}
+		return res, nil
 	}
 
 	// Refuse an unsupported --direct before anything is written, so a failed
@@ -1062,6 +1069,20 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 			tsnetdirect.SelectedBuildTags,
 		)
 	}
+
+	// Pool-mode hygiene: acquire the lifetime serve.lock (never unlinked) and
+	// refuse any connectable lockless host.sock BEFORE invoking adb, initializing
+	// identity, starting tsnet, binding host.sock, or connecting to the broker.
+	serveLock, err := lock.TryAcquireServe(stateDir)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	defer func() { _ = serveLock.Release() }()
+	if err := provider.CheckHostControlSocketFree(provider.HostControlSocket(stateDir)); err != nil {
+		return registry.Result{}, err
+	}
+
+	slots, _ := discoverPhysicalAndroidSlots(context.Background(), env, mgr.ADB, adbPort)
 
 	// Settle the host id before anything is named after it (the tsnet node):
 	// the persisted id, the first-serve --host, or a generated host-<hex>.
@@ -1120,13 +1141,14 @@ func runProviderServe(env *registry.Env, in registry.Input) (registry.Result, er
 		DirectHost:   directHostIface,
 		DialUpstream: adbbridge.DefaultUpstreamDialer(adbPort),
 		DiscoverSlots: func(ctx context.Context) ([]provider.HostSlot, error) {
-			return discoverPhysicalAndroidSlots(ctx, env, mgr.ADB, adbPort), nil
+			return discoverPhysicalAndroidSlots(ctx, env, mgr.ADB, adbPort)
 		},
 		MuxMode:     muxMode,
 		ApprovalTTL: settings.ApprovalTTL,
 		Now:         env.Now,
 		DaemonPID:   mgr.Proc.SelfPID(),
 		PIDAlive:    mgr.Proc.Alive,
+		ServeLock:   serveLock,
 
 		OnApprovalPending: arrivals.OnPending,
 	})
@@ -2115,6 +2137,11 @@ type DeviceCodeNotice struct {
 	// built only after the signed offer verified against the pinned host key,
 	// and carries identifiers and the SAS only (spec §3).
 	ApproveURL string `json:"approve_url,omitempty"`
+	// ApproveWebURL is the clickable https link to the broker's approval
+	// page: <broker>/open#v=1&host=...&req=...&code=.... The code stays in the
+	// fragment, which never reaches the broker. It is empty when the broker
+	// URL is not share-safe (userinfo, a query, or plain http off loopback).
+	ApproveWebURL string `json:"approve_web_url,omitempty"`
 }
 
 func runExecRemote(env *registry.Env, in registry.Input, sel slotSelectors, tail []string, enrolledPkgs []string, chromeDevTools bool) (registry.Result, error) {
@@ -2383,8 +2410,12 @@ func runExecRemote(env *registry.Env, in registry.Input, sel slotSelectors, tail
 			ExpiresAt:  ch.ExpiresAt,
 			ApproveCmd: fmt.Sprintf("%s provider approve %s --show-prompt", env.Program, ch.RequestID),
 		}
-		if link, lerr := provider.BuildApprovalURL(provider.ApprovalLink{HostID: ch.HostID, RequestID: ch.RequestID, Code: ch.Code}); lerr == nil {
+		approvalLink := provider.ApprovalLink{HostID: ch.HostID, RequestID: ch.RequestID, Code: ch.Code}
+		if link, lerr := provider.BuildApprovalURL(approvalLink); lerr == nil {
 			notice.ApproveURL = link
+		}
+		if web, werr := provider.BuildApprovalWebURL(brokerURL, approvalLink); werr == nil {
+			notice.ApproveWebURL = web
 		}
 		if env.Format == envelope.FormatJSON {
 			// SetEscapeHTML(false) keeps the link's '&' literal, so an agent can
@@ -2399,6 +2430,9 @@ func runExecRemote(env *registry.Env, in registry.Input, sel slotSelectors, tail
 				"approval required: request=%s code=%s host=%s slot=%s executor=%s expires=%s\ninspect prompt on host first: %s\nor approve in one step at the host's terminal: %s provider approve %s\n",
 				notice.RequestID, notice.Code, notice.Host, notice.Slot, notice.Executor, notice.ExpiresAt, notice.ApproveCmd, env.Program, notice.RequestID,
 			)
+			if notice.ApproveWebURL != "" {
+				_, _ = fmt.Fprintf(env.Streams.Err, "clickable approval link for the host owner: %s\n", notice.ApproveWebURL)
+			}
 			if notice.ApproveURL != "" {
 				_, _ = fmt.Fprintf(env.Streams.Err, "approval link for the host owner: %s\n", notice.ApproveURL)
 			}

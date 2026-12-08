@@ -1,6 +1,9 @@
 package provider_test
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -131,5 +134,102 @@ func TestBuildApprovalURLRefusesUnsafeFields(t *testing.T) {
 		if got, err := provider.BuildApprovalURL(l); err == nil {
 			t.Fatalf("BuildApprovalURL(%+v) = %q, want refusal", l, got)
 		}
+	}
+}
+
+// TestApprovalLinkAgreesWithOpenPageVectors pins Go's approval-link parser to
+// the vectors the broker's <prefix>/open page is tested against
+// (deploy/cf-broker/test-page), so the page never accepts a fragment the
+// provider refuses or opens a different link than the provider would build.
+func TestApprovalLinkAgreesWithOpenPageVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.FromSlash("../broker/testdata/openpage_vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Name   string `json:"name"`
+			Hash   string `json:"hash"`
+			Search string `json:"search"`
+			Link   string `json:"link"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Vectors) < 20 {
+		t.Fatalf("only %d vectors", len(file.Vectors))
+	}
+	checked := 0
+	for _, v := range file.Vectors {
+		if v.Search != "" {
+			continue // a query is refused by the page and the broker, not the link parser
+		}
+		checked++
+		l, err := provider.ParseApprovalURL(provider.ApprovalURLPrefix + strings.TrimPrefix(v.Hash, "#"))
+		if v.Link == "" {
+			if err == nil {
+				t.Errorf("%s: Go accepts a fragment the page refuses: %+v", v.Name, l)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: Go refuses a fragment the page opens: %v", v.Name, err)
+			continue
+		}
+		got, err := provider.BuildApprovalURL(l)
+		if err != nil || got != v.Link {
+			t.Errorf("%s: Go builds %q (%v), page opens %q", v.Name, got, err, v.Link)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no vector checked")
+	}
+}
+
+func TestApprovalWebURLKeepsFieldsInTheFragment(t *testing.T) {
+	l := provider.ApprovalLink{HostID: "mac-mini-01", RequestID: linkReq, Code: "abcdefghjkmnpqrs"}
+	frag := "#v=1&host=mac-mini-01&req=" + linkReq + "&code=" + linkCode
+	for _, tc := range []struct{ broker, want string }{
+		{"wss://relay.example.com/slot", "https://relay.example.com/slot/open" + frag},
+		{"https://relay.example.com/slot/", "https://relay.example.com/slot/open" + frag},
+		{"wss://relay.example.com:8443/edge/slot", "https://relay.example.com:8443/edge/slot/open" + frag},
+		{"ws://127.0.0.1:9000/slot", "http://127.0.0.1:9000/slot/open" + frag},
+		{"http://localhost:9000/slot", "http://localhost:9000/slot/open" + frag},
+	} {
+		got, err := provider.BuildApprovalWebURL(tc.broker, l)
+		if err != nil || got != tc.want {
+			t.Errorf("BuildApprovalWebURL(%q) = %q, %v; want %q", tc.broker, got, err, tc.want)
+		}
+	}
+	// A broker URL that must not be shared yields no link at all, and the
+	// error never quotes the URL.
+	for _, broker := range []string{
+		"wss://user:pw@relay.example.com/slot",
+		"https://relay.example.com/slot?token=s3cr3t",
+		"https://relay.example.com/slot#frag",
+		"http://relay.example.com/slot",
+		"ws://relay.example.com/slot",
+		"ftp://relay.example.com/slot",
+		"",
+		// A path the broker's page route would not answer as spelled.
+		"wss://relay.example.com/edge//slot",
+		"wss://relay.example.com/edge/./slot",
+		"wss://relay.example.com/edge/x/../slot",
+		"wss://relay.example.com//slot",
+		"wss://relay.example.com/edge/%2E%2E/slot",
+	} {
+		got, err := provider.BuildApprovalWebURL(broker, l)
+		if err == nil || got != "" {
+			t.Errorf("BuildApprovalWebURL(%q) = %q, %v; want a refusal", broker, got, err)
+			continue
+		}
+		if broker != "" && strings.Contains(err.Error(), broker) || strings.Contains(err.Error(), "s3cr3t") || strings.Contains(err.Error(), "pw@") {
+			t.Errorf("refusal quotes the broker URL: %v", err)
+		}
+	}
+	// A link field outside its domain is refused before any broker URL work.
+	if _, err := provider.BuildApprovalWebURL("wss://relay.example.com/slot", provider.ApprovalLink{HostID: "a/b", RequestID: linkReq}); err == nil {
+		t.Error("BuildApprovalWebURL accepted a bad host id")
 	}
 }

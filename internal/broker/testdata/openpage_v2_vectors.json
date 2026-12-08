@@ -1,0 +1,347 @@
+{
+  "comment": "v2 lend fragment vectors for <prefix>/open. link is the device-slot://lend link the page opens, or \"\" when refused. Go's lend.ParseFragmentParams must agree on every vector with an empty search (internal/lend/invitation_test.go), and openpage.html's approvalLink must return link exactly (deploy/cf-broker/test-page/openpage.test.ts).",
+  "vectors": [
+    {
+      "name": "canonical https broker",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "keys in any order",
+      "hash": "#x=1796645400&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&r=0123456789abcdef0123456789abcdef&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&v=2",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "custom port and nested prefix",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbTo4NDQzL2VkZ2Uvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbTo4NDQzL2VkZ2Uvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "https broker without prefix",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbQ&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbQ&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "loopback http ipv4",
+      "hash": "#v=2&b=aHR0cDovLzEyNy4wLjAuMTo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cDovLzEyNy4wLjAuMTo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "loopback http localhost",
+      "hash": "#v=2&b=aHR0cDovL2xvY2FsaG9zdDo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cDovL2xvY2FsaG9zdDo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "loopback http ipv6",
+      "hash": "#v=2&b=aHR0cDovL1s6OjFdOjkwMDAvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cDovL1s6OjFdOjkwMDAvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "canonical https ipv6",
+      "hash": "#v=2&b=aHR0cHM6Ly9bMjAwMTpkYjg6OjFdOjg0NDMvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9bMjAwMTpkYjg6OjFdOjg0NDMvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "exact 512-byte native link",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "over 512-byte native link",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "query present with valid v2 hash",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "?i=leak",
+      "link": ""
+    },
+    {
+      "name": "unknown key",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400&extra=1",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "proto key smuggling",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400&__proto__=1",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "duplicate key",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400&r=0123456789abcdef0123456789abcdef",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "missing i",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "missing c",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "missing b",
+      "hash": "#v=2&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "missing r",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "missing x",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "wrong version v3",
+      "hash": "#v=3&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "v2 with v1 keys",
+      "hash": "#v=2&host=h&req=apr-0123456789ab",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "uppercase rid",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789ABCDEF0123456789ABCDEF&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "short rid",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcd&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "long rid",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef00&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "percent-encoded value",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=17966454%300",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "padded base64url in c",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "standard base64 plus in c",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=+QIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "non-canonical trailing bits in c",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyB&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "short key in c",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "short seed in i",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "non-loopback http broker in b",
+      "hash": "#v=2&b=aHR0cDovL3JlbGF5LmV4YW1wbGUuY29tL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "wss scheme instead of canonical https in b",
+      "hash": "#v=2&b=d3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "userinfo in b",
+      "hash": "#v=2&b=aHR0cHM6Ly91c2VyOnB3QHJlbGF5LmV4YW1wbGUuY29tL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "query in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90P2s9dg&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "fragment in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90I2ZyYWc&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "trailing slash in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90Lw&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "double slash in b path",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS8vc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "dotdot in b path",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9hLy4uL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "percent encoding in b path",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS8lNzNsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "uppercase host in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9SZWxheS5FeGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "default https port 443 in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbTo0NDMvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "default http port 80 in b",
+      "hash": "#v=2&b=aHR0cDovLzEyNy4wLjAuMTo4MC9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "non-canonical ipv6 in b",
+      "hash": "#v=2&b=aHR0cDovL1swOjA6MDowOjA6MDowOjFdOjkwMDAvc2xvdA&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "non-loopback ipv6 http in b",
+      "hash": "#v=2&b=aHR0cDovL1syMDAxOmRiODo6MV06OTAwMC9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "x leading zero",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=01796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "x zero",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=0",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "x negative",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=-100",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "x int64 overflow",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=9223372036854775808",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "clean plus prefix in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90K3Byb2Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90K3Byb2Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "clean colon and at prefix in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90OnYyQHRlYW0&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90OnYyQHRlYW0&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "hex ipv4 host in b",
+      "hash": "#v=2&b=aHR0cHM6Ly8weGMwMDAwMjAxL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "octal ipv4 host in b",
+      "hash": "#v=2&b=aHR0cHM6Ly8wMTc3LjAuMC4xL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "short ipv4 host in b",
+      "hash": "#v=2&b=aHR0cHM6Ly8xMjcuMS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "hex last label host in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9mb28uMHgxL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "decimal integer host in b",
+      "hash": "#v=2&b=aHR0cHM6Ly8yMTMwNzA2NDMzL3Nsb3Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": ""
+    },
+    {
+      "name": "clean parens prefix in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90KHByb2Qp&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90KHByb2Qp&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    },
+    {
+      "name": "clean apostrophe prefix in b",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90J3Byb2Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400",
+      "search": "",
+      "link": "device-slot://lend?v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90J3Byb2Q&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400"
+    }
+  ]
+}

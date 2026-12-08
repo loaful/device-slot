@@ -45,6 +45,8 @@ var noExecRoots = []string{
 	"internal/tunnel",
 	"internal/broker",
 	"internal/isolation",
+	"internal/lend",
+	"internal/lendui",
 	"internal/provider",
 	// The release client downloads and verifies; delegating to brew and
 	// smoke-running a new binary stay in internal/cli via internal/execrun.
@@ -60,6 +62,7 @@ var noTCPListenPkgs = []string{
 	"internal/relayproto",
 	"internal/tunnel",
 	"internal/isolation",
+	"internal/lend",
 	"internal/provider",
 	"internal/upgrade",
 }
@@ -770,6 +773,264 @@ func TestTsnetDirectHardeningCatchesPlantedViolations(t *testing.T) {
 	}
 	if containsFile(bad, "internal/tsnetdirect/ok.go") {
 		t.Errorf("clean tsnet.Server.Listen was flagged")
+	}
+}
+
+func isStringLiteralArg(args []ast.Expr, idx int, want string) bool {
+	if idx >= len(args) {
+		return false
+	}
+	lit, ok := args[idx].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	val, err := strconv.Unquote(lit.Value)
+	return err == nil && val == want
+}
+
+func lendUIHardeningViolations(t *testing.T, root string) []string {
+	t.Helper()
+	allFiles := sources(t, root)
+	pkgFiles := map[string][]file{}
+	for _, f := range allFiles {
+		pkgFiles[f.rel] = append(pkgFiles[f.rel], f)
+	}
+
+	var bad []string
+	if len(pkgFiles["internal/lendui"]) == 0 {
+		bad = append(bad, "internal/lendui: required package has no non-test Go source files")
+	}
+
+	lendUIImport := module + "/internal/lendui"
+	forbiddenLendUIImports := map[string]bool{
+		module + "/internal/adb":        true,
+		module + "/internal/adbproto":   true,
+		module + "/internal/adbbridge":  true,
+		module + "/internal/adbadapter": true,
+		module + "/internal/tunnel":     true,
+		"net/http/httputil":             true,
+	}
+
+	// Rule A: internal/lendui may be imported ONLY by internal/cli.
+	for _, f := range allFiles {
+		if f.rel == "internal/cli" || f.rel == "internal/lendui" {
+			continue
+		}
+		for _, im := range f.ast.Imports {
+			p, _ := strconv.Unquote(im.Path.Value)
+			if p == lendUIImport {
+				bad = append(bad, f.fset.Position(im.Pos()).String()+" internal/lendui may only be imported by internal/cli (found in "+f.rel+")")
+			}
+		}
+	}
+
+	// Rule B: internal/lendui must be transitively unreachable from listener-banned closures.
+	visited := map[string]bool{}
+	var queue []string
+	for _, p := range noTCPListenPkgs {
+		if len(pkgFiles[p]) == 0 {
+			continue
+		}
+		visited[p] = true
+		queue = append(queue, p)
+	}
+	modPrefix := module + "/"
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == "internal/lendui" {
+			bad = append(bad, "internal/lendui: reachable from listener-banned package closure")
+		}
+		for _, f := range pkgFiles[cur] {
+			for _, im := range f.ast.Imports {
+				p, _ := strconv.Unquote(im.Path.Value)
+				if strings.HasPrefix(p, modPrefix) {
+					depRel := strings.TrimPrefix(p, modPrefix)
+					if !visited[depRel] {
+						visited[depRel] = true
+						queue = append(queue, depRel)
+					}
+				}
+			}
+		}
+	}
+
+	// Rule C: inside internal/lendui, bind ONLY literal tcp4 127.0.0.1:0 and
+	// never import ADB or reverse-proxy packages. Reject both direct calls and
+	// function/method values or ListenConfig references outside the permitted
+	// literal net.Listen("tcp4", "127.0.0.1:0") call position (S2).
+	for _, f := range pkgFiles["internal/lendui"] {
+		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
+		for _, im := range f.ast.Imports {
+			p, _ := strconv.Unquote(im.Path.Value)
+			if forbiddenLendUIImports[p] {
+				bad = append(bad, f.fset.Position(im.Pos()).String()+" forbidden import "+p+" in internal/lendui")
+			}
+		}
+		permittedNetListen := map[*ast.SelectorExpr]bool{}
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if path, name, isQual := qualified(f, sel); isQual && path == "net" && name == "Listen" {
+				if isStringLiteralArg(call.Args, 0, "tcp4") && isStringLiteralArg(call.Args, 1, "127.0.0.1:0") {
+					permittedNetListen[sel] = true
+				}
+			}
+			return true
+		})
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if path, name, isQual := qualified(f, sel); isQual {
+				switch {
+				case path == "net" && (name == "ListenTCP" || name == "ListenUDP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP" || name == "ListenUnix" || name == "ListenUnixgram" || name == "ListenConfig" || name == "FileListener" || name == "FilePacketConn"):
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/lendui")
+				case path == "net" && name == "Listen" && !permittedNetListen[sel]:
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" net.Listen in internal/lendui must only be called directly with literal \"tcp4\", \"127.0.0.1:0\"")
+				case path == "net/http" && (name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/lendui")
+				}
+				return true
+			}
+			switch sel.Sel.Name {
+			case "Listen", "ListenPacket", "ListenAndServe", "ListenAndServeTLS", "ServeTLS":
+				bad = append(bad, f.fset.Position(sel.Pos()).String()+" ."+sel.Sel.Name+" forbidden in internal/lendui")
+			}
+			return true
+		})
+	}
+
+	// Rule D: across the entire internal/cli package (regardless of filename),
+	// no TCP/UDP/HTTP listener or server reference (including function values,
+	// method values, method expressions, and ListenConfig/http.Server types)
+	// may appear except inside the single existing broker server entry point
+	// (`runBrokerServe` in internal/cli/remote.go) and direct AF_UNIX
+	// `net.Listen("unix", ...)` calls. This proves the lend worker serves HTTP
+	// exclusively through internal/lendui (S2).
+	for _, f := range pkgFiles["internal/cli"] {
+		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
+		isRemoteFile := filepath.Base(f.path) == "remote.go"
+		for _, decl := range f.ast.Decls {
+			if isRemoteFile {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "runBrokerServe" {
+					continue
+				}
+			}
+			permittedUnixListen := map[*ast.SelectorExpr]bool{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if path, name, isQual := qualified(f, sel); isQual && path == "net" && name == "Listen" && isUnixLiteralArg(call.Args, 0) {
+					permittedUnixListen[sel] = true
+				}
+				return true
+			})
+			ast.Inspect(decl, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if path, name, isQual := qualified(f, sel); isQual {
+					switch {
+					case path == "net" && (name == "ListenTCP" || name == "ListenUDP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP" || name == "ListenConfig" || name == "FileListener" || name == "FilePacketConn"):
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/cli")
+					case path == "net" && name == "Listen" && !permittedUnixListen[sel]:
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" net.Listen outside direct \"unix\" call forbidden in internal/cli")
+					case path == "net/http" && (name == "Server" || name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/cli (serve HTTP only from internal/lendui or broker serve)")
+					}
+					return true
+				}
+				switch sel.Sel.Name {
+				case "Listen", "ListenPacket", "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" ."+sel.Sel.Name+" forbidden in internal/cli")
+				}
+				return true
+			})
+		}
+	}
+
+	sort.Strings(bad)
+	return bad
+}
+
+func TestLendUIHardening(t *testing.T) {
+	if bad := lendUIHardeningViolations(t, moduleRoot(t)); len(bad) > 0 {
+		t.Fatalf("internal/lendui security boundary violation:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+func TestLendUIHardeningCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/lendui/bad1.go":       "package lendui\nimport \"net\"\nfunc A() { _, _ = net.Listen(\"tcp\", \"127.0.0.1:0\") }\n",
+		"internal/lendui/bad2.go":       "package lendui\nimport \"net\"\nfunc B() { _, _ = net.Listen(\"tcp4\", \":0\") }\n",
+		"internal/lendui/bad3.go":       "package lendui\nimport \"net\"\nfunc C(a string) { _, _ = net.Listen(\"tcp4\", a) }\n",
+		"internal/lendui/bad4.go":       "package lendui\nimport \"net/http\"\nfunc D() { _ = http.ListenAndServe(\"127.0.0.1:0\", nil) }\n",
+		"internal/lendui/bad5.go":       "package lendui\nimport _ \"net/http/httputil\"\nimport _ \"" + module + "/internal/adbbridge\"\n",
+		"internal/lendui/bad6_val.go":   "package lendui\nimport \"net\"\nfunc F() { listen := net.Listen; _, _ = listen(\"tcp\", \"0.0.0.0:0\") }\n",
+		"internal/adbbridge/ok.go":      "package adbbridge\nconst X = 1\n",
+		"internal/other/bad_import.go":  "package other\nimport _ \"" + module + "/internal/lendui\"\n",
+		"internal/lend/reach.go":        "package lend\nimport _ \"" + module + "/internal/other\"\n",
+		"internal/cli/lend_bad.go":      "package cli\nimport (\n\t\"net\"\n\t\"net/http\"\n)\nfunc Bad() { _, _ = net.Listen(\"tcp4\", \"127.0.0.1:0\"); _ = &http.Server{} }\n",
+		"internal/cli/any_probe.go":     "package cli\nimport (\n\t\"context\"\n\t\"net\"\n)\nfunc Sneaky() { var lc net.ListenConfig; _, _ = lc.Listen(context.Background(), \"tcp4\", \"127.0.0.1:0\") }\n",
+		"internal/cli/serve_probe.go":   "package cli\nimport (\n\t\"net\"\n\t\"net/http\"\n)\nfunc SneakyServe(s *http.Server, ln net.Listener) { _ = s.Serve(ln) }\n",
+		"internal/cli/funcval_probe.go": "package cli\nimport \"net\"\nfunc FuncVal() { listen := net.Listen; _, _ = listen(\"tcp4\", \"127.0.0.1:0\") }\n",
+		"internal/cli/methval_probe.go": "package cli\nimport \"net/http\"\nfunc MethVal(s *http.Server) { fn := s.Serve; _ = fn }\n",
+		"internal/cli/lc_val_probe.go":  "package cli\nimport \"net\"\nfunc LCV() { var lc net.ListenConfig; fn := lc.Listen; _ = fn }\n",
+		"internal/cli/remote.go":        "package cli\nimport (\n\t\"net\"\n\t\"net/http\"\n)\nfunc runBrokerServe() { ln, _ := net.Listen(\"tcp\", \":0\"); s := &http.Server{}; _ = s.Serve(ln) }\nfunc otherFunc() { _, _ = net.Listen(\"tcp\", \"127.0.0.1:0\") }\n",
+		"internal/cli/unix_ok.go":       "package cli\nimport \"net\"\nfunc OKUnix() { _, _ = net.Listen(\"unix\", \"/tmp/a.sock\") }\n",
+		"internal/lendui/ok.go":         "package lendui\nimport (\n\t\"net\"\n\t\"net/http\"\n)\nfunc OK(s *http.Server) { ln, _ := net.Listen(\"tcp4\", \"127.0.0.1:0\"); _ = s.Serve(ln) }\n",
+		"internal/cli/lend_ok.go":       "package cli\nimport _ \"" + module + "/internal/lendui\"\n",
+	})
+	bad := lendUIHardeningViolations(t, root)
+	for _, want := range []string{
+		"internal/lendui/bad1.go",
+		"internal/lendui/bad2.go",
+		"internal/lendui/bad3.go",
+		"internal/lendui/bad4.go",
+		"internal/lendui/bad5.go",
+		"internal/lendui/bad6_val.go",
+		"internal/other/bad_import.go",
+		"internal/cli/lend_bad.go",
+		"internal/cli/any_probe.go",
+		"internal/cli/serve_probe.go",
+		"internal/cli/funcval_probe.go",
+		"internal/cli/methval_probe.go",
+		"internal/cli/lc_val_probe.go",
+		"internal/cli/remote.go",
+	} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted violation in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	reachableCaught := false
+	for _, line := range bad {
+		if strings.Contains(line, "reachable from listener-banned") {
+			reachableCaught = true
+			break
+		}
+	}
+	if !reachableCaught {
+		t.Errorf("planted transitive reachability from listener-banned closure not caught; got:\n%s", strings.Join(bad, "\n"))
+	}
+	for _, clean := range []string{"internal/lendui/ok.go", "internal/cli/lend_ok.go", "internal/cli/unix_ok.go"} {
+		if containsFile(bad, clean) {
+			t.Errorf("clean file %s was flagged:\n%s", clean, strings.Join(bad, "\n"))
+		}
 	}
 }
 

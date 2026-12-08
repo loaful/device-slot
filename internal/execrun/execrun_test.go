@@ -160,3 +160,31 @@ func TestResolveExecutableRelativePATHEntryResolvesAbsolute(t *testing.T) {
 		t.Fatalf("Run relative PATH cmd = (%d, %v), want (24, nil)", code, err)
 	}
 }
+
+func TestRunOnStartCallback(t *testing.T) {
+	shPath, err := ResolveExecutable("sh", "", "/bin:/usr/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := 0
+	code, err := Run(shPath, Request{
+		Command: []string{"sh", "-c", "exit 0"},
+		BaseEnv: []string{"PATH=/bin:/usr/bin"},
+		Streams: envelope.Streams{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		OnStart: func() { started++ },
+	}, nil)
+	if err != nil || code != 0 || started != 1 {
+		t.Fatalf("Run valid cmd = (code=%d err=%v started=%d), want (0, nil, 1)", code, err, started)
+	}
+
+	startedFail := 0
+	_, err = Run(t.TempDir()+"/does-not-exist", Request{
+		Command: []string{"does-not-exist"},
+		BaseEnv: []string{"PATH=/bin:/usr/bin"},
+		Streams: envelope.Streams{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		OnStart: func() { startedFail++ },
+	}, nil)
+	if err == nil || startedFail != 0 {
+		t.Fatalf("Run missing cmd = (err=%v started=%d), want non-nil err and started=0", err, startedFail)
+	}
+}

@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -140,46 +138,5 @@ func SaveProviderConfig(stateDir string, cfg ProviderConfig) error {
 // client keeps userinfo), and its errors never quote the URL, which may carry
 // a credential.
 func CheckShareBrokerURL(raw string) error {
-	bad := func(why string) error {
-		return envelope.New(envelope.CodeInvalidInput, "broker URL %s; it is never printed or stored that way", why)
-	}
-	if why := sanitize.Check(sanitize.URL, raw); why != "" {
-		if strings.Contains(why, "userinfo") {
-			return bad("embeds userinfo credentials")
-		}
-		return bad("is not an http(s):// or ws(s):// URL with a host")
-	}
-	// '?' and '#' are refused raw so an empty query or fragment cannot slip
-	// through; '@' is legal in a path, so userinfo is judged on the parse.
-	if strings.ContainsAny(raw, "?#") {
-		return bad("carries a query or a fragment")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Opaque != "" {
-		return bad("is not an http(s):// or ws(s):// URL with a host")
-	}
-	if u.User != nil {
-		return bad("embeds userinfo credentials")
-	}
-	if u.Hostname() == "" {
-		return bad("is not an http(s):// or ws(s):// URL with a host")
-	}
-	switch u.Scheme {
-	case "https", "wss":
-	case "http", "ws":
-		if !isLoopbackHost(u.Hostname()) {
-			return bad("must use https or wss for a non-loopback host")
-		}
-	default:
-		return bad("must use https or wss")
-	}
-	return nil
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return relayproto.CheckShareBrokerURL(raw)
 }

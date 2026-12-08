@@ -36,11 +36,14 @@ const (
 	approverURLScheme  = "device-slot"
 )
 
-// approverScript is the applet's constant source. LaunchServices hands it a
-// device-slot:// link; it refuses anything but an approval link and runs
-// `<cli> provider approve --gui --url <link>` as an argv array (never a shell
-// string), with the CLI path and state root read from the bundle's own
-// binding file, never from the link.
+// approverScript is the applet v2 constant source. LaunchServices hands it a
+// device-slot:// link:
+//   - v1 device-slot://approve?... keeps its existing argv flow (`<cli> provider approve --gui --url <link>`)
+//   - v2 device-slot://lend?... pipes the URL on stdin to `<cli> lend accept --gui` (never argv)
+//   - opening the applet directly (`on run` from Finder) runs `<cli> lend status --open --gui`
+//
+// In every path the CLI path and state root are read from the bundle's own
+// binding file, never from a link, and no shell is ever invoked.
 const approverScript = `use AppleScript version "2.4"
 use framework "Foundation"
 use scripting additions
@@ -50,10 +53,10 @@ on open location theURL
 end open location
 
 on run
+	reopenLends(POSIX path of (path to me))
 end run
 
-on approveLink(theURL, bundlePath)
-	if theURL does not start with "device-slot://approve?" then return "refused"
+on loadConfig(bundlePath)
 	set cfgData to (current application's NSData's dataWithContentsOfFile:(bundlePath & "Contents/Resources/` + approverConfigName + `"))
 	if cfgData is missing value then return "no-config"
 	set cfg to (current application's NSJSONSerialization's JSONObjectWithData:cfgData options:0 |error|:(missing value))
@@ -61,18 +64,69 @@ on approveLink(theURL, bundlePath)
 	set cli to (cfg's objectForKey:"cli")
 	set stateDir to (cfg's objectForKey:"state_dir")
 	if cli is missing value or stateDir is missing value then return "bad-config"
+	set homeDir to (cfg's objectForKey:"home")
+	if homeDir is missing value then set homeDir to (current application's NSHomeDirectory())
+	return {cli, stateDir, homeDir}
+end loadConfig
+
+on baseEnv(stateDir, homeDir)
 	set env to current application's NSMutableDictionary's dictionary()
 	(env's setObject:stateDir forKey:"DEVICE_SLOT_STATE_DIR")
-	(env's setObject:(current application's NSHomeDirectory()) forKey:"HOME")
+	(env's setObject:homeDir forKey:"HOME")
 	(env's setObject:"/usr/bin:/bin:/usr/sbin:/sbin" forKey:"PATH")
+	return env
+end baseEnv
+
+on approveLink(theURL, bundlePath)
+	if theURL contains linefeed or theURL contains return then return "refused"
+	set isV1 to (theURL starts with "device-slot://approve?")
+	set isV2 to (theURL starts with "device-slot://lend?")
+	if (not isV1) and (not isV2) then return "refused"
+	set loaded to loadConfig(bundlePath)
+	if class of loaded is not list then return loaded
+	set cli to item 1 of loaded
+	set stateDir to item 2 of loaded
+	set homeDir to item 3 of loaded
+	set env to baseEnv(stateDir, homeDir)
 	set task to current application's NSTask's alloc()'s init()
 	(task's setExecutableURL:(current application's NSURL's fileURLWithPath:cli))
-	(task's setArguments:{"provider", "approve", "--gui", "--url", theURL})
+	(task's setEnvironment:env)
+	if isV1 then
+		(task's setArguments:{"provider", "approve", "--gui", "--url", theURL})
+		set {started, launchErr} to (task's launchAndReturnError:(reference))
+		if started as boolean then return "started"
+		return "launch-failed"
+	end if
+	set inPipe to current application's NSPipe's pipe()
+	(task's setArguments:{"lend", "accept", "--gui"})
+	(task's setStandardInput:inPipe)
+	set {started, launchErr} to (task's launchAndReturnError:(reference))
+	if not (started as boolean) then return "launch-failed"
+	try
+		set fh to inPipe's fileHandleForWriting()
+		set nsStr to current application's NSString's stringWithString:((theURL as text) & linefeed)
+		set nsData to nsStr's dataUsingEncoding:(current application's NSUTF8StringEncoding)
+		(fh's writeData:nsData)
+		(fh's closeFile())
+	end try
+	return "started"
+end approveLink
+
+on reopenLends(bundlePath)
+	set loaded to loadConfig(bundlePath)
+	if class of loaded is not list then return loaded
+	set cli to item 1 of loaded
+	set stateDir to item 2 of loaded
+	set homeDir to item 3 of loaded
+	set env to baseEnv(stateDir, homeDir)
+	set task to current application's NSTask's alloc()'s init()
+	(task's setExecutableURL:(current application's NSURL's fileURLWithPath:cli))
+	(task's setArguments:{"lend", "status", "--open", "--gui"})
 	(task's setEnvironment:env)
 	set {started, launchErr} to (task's launchAndReturnError:(reference))
 	if started as boolean then return "started"
 	return "launch-failed"
-end approveLink
+end reopenLends
 `
 
 // handlerLookupScript asks LaunchServices which application would open a
@@ -95,6 +149,7 @@ type approverConfig struct {
 	Version      int    `json:"version"`
 	CLI          string `json:"cli"`
 	StateDir     string `json:"state_dir"`
+	Home         string `json:"home,omitempty"`
 	ScriptSHA256 string `json:"script_sha256"`
 }
 
@@ -113,7 +168,7 @@ func urlHandlerVerb(program string) *registry.Verb {
 		Guardrails: []string{
 			"macOS desktop only; elsewhere fails with capability_unsupported",
 			"install generates `~/Applications/" + approverAppName + "` from a constant embedded AppleScript with osacompile, sets its bundle id, the device-slot URL scheme, and LSUIElement, signs it ad hoc after the last edit, and registers it with lsregister",
-			"the applet only runs `<cli> provider approve --gui --url <link>` with an argv array; the CLI path (the Homebrew opt link for a Homebrew install, else this binary) and the state root are fixed at install time, never taken from a link",
+			"for v2 device-slot://lend links the applet pipes the URL on stdin to `<cli> lend accept --gui` (never argv); v1 device-slot://approve links keep `<cli> provider approve --gui --url <link>`; opening the applet from Finder runs `<cli> lend status --open --gui`",
 			"status reports drift (CLI moved or missing, state root changed, applet outdated, signature broken, not registered, another app preferred for device-slot://) with a repair next_action; it works on an installed handler even when no CLI can be bound now",
 			"install and uninstall run one at a time per ~/Applications (flock); a failed swap or registration restores the previous handler; a symlinked ~/Applications is refused",
 			"install and uninstall replace or remove only a bundle carrying device-slot's binding file; a same-named bundle without it, or a symlink, is refused",
@@ -224,6 +279,59 @@ func runURLHandler(env *registry.Env, in registry.Input) (registry.Result, error
 	// install: rebuild for bundle drift, only re-register for a missing
 	// registration, and change nothing when another app is preferred
 	// (registration cannot change that; next_action names the fix).
+	after, changed, err := h.applyInstall(ctx, &rep)
+	if err != nil {
+		return registry.Result{Data: rep, Incomplete: true}, err
+	}
+	if rep.DryRun && changed {
+		return registry.Result{Data: after, Warnings: []string{"dry run: nothing changed"}}, nil
+	}
+	return ok(after)
+}
+
+// installOrRepairURLHandler runs the same marker-verified, root-confined,
+// flock-serialized applet install/repair flow used by `provider url-handler
+// install`, for `lend setup` on macOS.
+func installOrRepairURLHandler(ctx context.Context, env *registry.Env, mac MacTools, dryRun bool) (URLHandlerReport, error) {
+	if env.Home == "" {
+		return URLHandlerReport{}, envelope.New(envelope.CodeUsageError, "HOME is unset, so ~/Applications cannot be found")
+	}
+	h := urlHandler{env: env, mac: mac, appDir: filepath.Join(env.Home, "Applications"), scheme: approverURLScheme}
+	h.bundle = filepath.Join(h.appDir, approverAppName)
+	rep := URLHandlerReport{Action: "install", Bundle: h.bundle, Drift: []string{}, DryRun: dryRun}
+	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	if err != nil {
+		return rep, err
+	}
+	rep.WantStateDir = stateDir
+	rep.WantCLI, err = h.wantCLI()
+	if err != nil {
+		return rep, err
+	}
+	if !dryRun {
+		if err := os.MkdirAll(h.appDir, 0o755); err != nil {
+			return rep, envelope.New(envelope.CodeInternal, "creating %s: %v", h.appDir, err)
+		}
+	}
+	if err := h.open(); err != nil {
+		return rep, err
+	}
+	defer h.close()
+	if !dryRun && h.root != nil {
+		unlock, err := h.lock()
+		if err != nil {
+			return rep, err
+		}
+		defer unlock()
+	}
+	if _, err := h.inspect(ctx, &rep); err != nil {
+		return rep, err
+	}
+	after, _, err := h.applyInstall(ctx, &rep)
+	return after, err
+}
+
+func (h *urlHandler) applyInstall(ctx context.Context, rep *URLHandlerReport) (URLHandlerReport, bool, error) {
 	rebuild, register := !rep.Installed, false
 	for _, d := range rep.Drift {
 		switch d {
@@ -235,28 +343,28 @@ func runURLHandler(env *registry.Env, in registry.Input) (registry.Result, error
 		}
 	}
 	if !rebuild && !register {
-		h.setNextAction(&rep, nil)
-		return ok(rep)
+		h.setNextAction(rep, nil)
+		return *rep, false, nil
 	}
 	rep.Changed = true
 	if rep.DryRun {
-		return registry.Result{Data: rep, Warnings: []string{"dry run: nothing changed"}}, nil
+		return *rep, true, nil
 	}
 	if rebuild {
-		want := approverConfig{Marker: approverMarker, Version: 1, CLI: rep.WantCLI, StateDir: rep.WantStateDir, ScriptSHA256: approverScriptSHA256()}
+		want := approverConfig{Marker: approverMarker, Version: 1, CLI: rep.WantCLI, StateDir: rep.WantStateDir, Home: h.env.Home, ScriptSHA256: approverScriptSHA256()}
 		if err := h.install(ctx, want); err != nil {
-			return registry.Result{Data: rep, Incomplete: true}, err
+			return *rep, true, err
 		}
 	} else if err := h.run(ctx, toolLsregister, "-f", h.bundle); err != nil {
-		return registry.Result{Data: rep, Incomplete: true}, err
+		return *rep, true, err
 	}
 	// Report the installed state as status would see it now.
-	after := URLHandlerReport{Action: action, Bundle: h.bundle, Drift: []string{}, WantCLI: rep.WantCLI, WantStateDir: rep.WantStateDir, Changed: true}
+	after := URLHandlerReport{Action: rep.Action, Bundle: h.bundle, Drift: []string{}, WantCLI: rep.WantCLI, WantStateDir: rep.WantStateDir, Changed: true}
 	if _, err := h.inspect(ctx, &after); err != nil {
-		return registry.Result{Data: rep, Incomplete: true}, err
+		return *rep, true, err
 	}
 	h.setNextAction(&after, nil)
-	return ok(after)
+	return after, true, nil
 }
 
 type urlHandler struct {
@@ -366,6 +474,9 @@ func (h *urlHandler) inspect(ctx context.Context, rep *URLHandlerReport) (*appro
 	}
 	if cfg.StateDir != rep.WantStateDir {
 		rep.Drift = append(rep.Drift, "state_dir_changed")
+	}
+	if cfg.Home != "" && h.env.Home != "" && filepath.Clean(cfg.Home) != filepath.Clean(h.env.Home) {
+		rep.Drift = append(rep.Drift, "home_changed")
 	}
 	if cfg.ScriptSHA256 != approverScriptSHA256() {
 		rep.Drift = append(rep.Drift, "applet_outdated")

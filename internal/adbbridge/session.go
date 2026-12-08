@@ -44,12 +44,23 @@ type DevToolsTarget struct {
 // defaults to 127.0.0.1:<adbPort>).
 type UpstreamDialer func(ctx context.Context) (net.Conn, error)
 
+// DeviceInfo is the read-only state and fixed model/SDK property snapshot
+// answered by host-built operations under ProfileInfo (v0.3.0 spec §6).
+type DeviceInfo struct {
+	Serial string            `json:"serial"`
+	State  string            `json:"state"`
+	Props  map[string]string `json:"props,omitempty"`
+}
+
 // LeaseSession is the stream and control seam between the caller-side ADB
 // adapter and the host bridge. Goal 03 connects them in-process; Goal 04
 // carries this same contract over the end-to-end encrypted multiplexed tunnel.
 type LeaseSession interface {
 	LeaseInfo() LeaseMeta
 	DeviceFeatures(ctx context.Context) ([]string, error)
+	// DeviceInfo queries the leased device's state and fixed read-only
+	// model/SDK properties using strictly host-built operations.
+	DeviceInfo(ctx context.Context) (DeviceInfo, error)
 	// OpenService opens one authorized device service stream after transport
 	// selection. The host bridge re-verifies fence, deadline, and policy.
 	OpenService(ctx context.Context, service string) (io.ReadWriteCloser, error)
