@@ -1,0 +1,474 @@
+{
+  "protocol": "device-slot-screen/1",
+  "constants": {
+    "video_header_bytes": 25,
+    "max_wire_record_bytes": 8388672,
+    "max_control_record_body": 65536,
+    "flags": {
+      "config": 1,
+      "keyframe": 2,
+      "snapshot": 4
+    },
+    "record_types": {
+      "hello": 1,
+      "video": 2,
+      "input": 3,
+      "ack": 4,
+      "control": 5,
+      "end": 6
+    }
+  },
+  "valid_records": [
+    {
+      "name": "hello_initial_interact",
+      "record_type": 1,
+      "kind": "hello",
+      "wire_hex": "00000099017b2270726f746f636f6c223a226465766963652d736c6f742d73637265656e2f31222c22726967687473223a22696e746572616374222c22636f646563223a2268323634222c2265706f6368223a312c227769647468223a313038302c22686569676874223a323430302c226465766963655f6e616d65223a22506978656c2038222c22696e697469616c5f63726564697473223a31367d",
+      "payload": {
+        "protocol": "device-slot-screen/1",
+        "rights": "interact",
+        "codec": "h264",
+        "epoch": 1,
+        "width": 1080,
+        "height": 2400,
+        "device_name": "Pixel 8",
+        "initial_credits": 16
+      }
+    },
+    {
+      "name": "hello_epoch_resize_view",
+      "record_type": 1,
+      "kind": "hello",
+      "wire_hex": "00000068017b2270726f746f636f6c223a226465766963652d736c6f742d73637265656e2f31222c22726967687473223a2276696577222c22636f646563223a2268323634222c2265706f6368223a322c227769647468223a323430302c22686569676874223a313038307d",
+      "payload": {
+        "protocol": "device-slot-screen/1",
+        "rights": "view",
+        "codec": "h264",
+        "epoch": 2,
+        "width": 2400,
+        "height": 1080
+      }
+    },
+    {
+      "name": "video_config_sps_pps",
+      "record_type": 2,
+      "kind": "video",
+      "wire_hex": "0000003f0200000001000000000000000100000000000000000100000000000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20",
+      "video": {
+        "epoch": 1,
+        "seq": "1",
+        "pts_us": "0",
+        "flags": 1,
+        "capture_age_ms": 0,
+        "annexb_hex": "000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20"
+      }
+    },
+    {
+      "name": "video_keyframe_with_prepended_config",
+      "record_type": 2,
+      "kind": "video",
+      "wire_hex": "000001c80200000001000000000000000200000000000003e80200000000000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20000000016588840bf118a000238b1c00043363800095549c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e",
+      "video": {
+        "epoch": 1,
+        "seq": "2",
+        "pts_us": "1000",
+        "flags": 2,
+        "capture_age_ms": 0,
+        "annexb_hex": "000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20000000016588840bf118a000238b1c00043363800095549c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e"
+      }
+    },
+    {
+      "name": "video_delta_frame",
+      "record_type": 2,
+      "kind": "video",
+      "wire_hex": "0000002502000000010000000000000003000000000000861d000000000000000001419a3817e012d8",
+      "video": {
+        "epoch": 1,
+        "seq": "3",
+        "pts_us": "34333",
+        "flags": 0,
+        "capture_age_ms": 0,
+        "annexb_hex": "00000001419a3817e012d8"
+      }
+    },
+    {
+      "name": "video_snapshot_keyframe_uint64_high",
+      "record_type": 2,
+      "kind": "video",
+      "wire_hex": "000001c802000000040020000000000003fffffffffffffd9806000001a4000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20000000016588840bf118a000238b1c00043363800095549c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e",
+      "video": {
+        "epoch": 4,
+        "seq": "9007199254740995",
+        "pts_us": "18446744073709551000",
+        "flags": 6,
+        "capture_age_ms": 420,
+        "annexb_hex": "000000016742c01ed90141fb0110000003001000000303c0f162e4800000000168cb83cb20000000016588840bf118a000238b1c00043363800095549c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75e"
+      }
+    },
+    {
+      "name": "input_touch_down_with_piggyback_credit",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "00000088037b226964223a312c2265706f6368223a312c226f70223a22746f756368222c22616374696f6e223a22646f776e222c22706f696e7465725f6964223a312c2278223a3534302c2279223a313230302c227769647468223a313038302c22686569676874223a323430302c227072657373757265223a312c226372656469745f736571223a34327d",
+      "payload": {
+        "id": 1,
+        "epoch": 1,
+        "op": "touch",
+        "action": "down",
+        "pointer_id": 1,
+        "x": 540,
+        "y": 1200,
+        "width": 1080,
+        "height": 2400,
+        "pressure": 1,
+        "credit_seq": 42
+      }
+    },
+    {
+      "name": "input_touch_down_uint64_large",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "000000a4037b226964223a393030373139393235343734303939352c2265706f6368223a312c226f70223a22746f756368222c22616374696f6e223a22646f776e222c22706f696e7465725f6964223a393030373139393235343734303939332c2278223a3136302c2279223a3132302c227769647468223a3332302c22686569676874223a3234302c226372656469745f736571223a393030373139393235343734303939377d",
+      "payload": {
+        "id": 9007199254740995,
+        "epoch": 1,
+        "op": "touch",
+        "action": "down",
+        "pointer_id": 9007199254740993,
+        "x": 160,
+        "y": 120,
+        "width": 320,
+        "height": 240,
+        "credit_seq": 9007199254740997
+      }
+    },
+    {
+      "name": "input_touch_up",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "00000069037b226964223a322c2265706f6368223a312c226f70223a22746f756368222c22616374696f6e223a227570222c22706f696e7465725f6964223a312c2278223a3534302c2279223a313230302c227769647468223a313038302c22686569676874223a323430307d",
+      "payload": {
+        "id": 2,
+        "epoch": 1,
+        "op": "touch",
+        "action": "up",
+        "pointer_id": 1,
+        "x": 540,
+        "y": 1200,
+        "width": 1080,
+        "height": 2400
+      }
+    },
+    {
+      "name": "input_scroll",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "0000006d037b226964223a332c2265706f6368223a312c226f70223a227363726f6c6c222c2278223a3534302c2279223a313230302c227769647468223a313038302c22686569676874223a323430302c22685f7363726f6c6c223a2d312e352c22765f7363726f6c6c223a342e32357d",
+      "payload": {
+        "id": 3,
+        "epoch": 1,
+        "op": "scroll",
+        "x": 540,
+        "y": 1200,
+        "width": 1080,
+        "height": 2400,
+        "h_scroll": -1.5,
+        "v_scroll": 4.25
+      }
+    },
+    {
+      "name": "input_key_down",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "00000057037b226964223a342c2265706f6368223a312c226f70223a226b6579222c227363726370795f6f70636f6465223a302c22616374696f6e223a22646f776e222c226b6579636f6465223a342c22726570656174223a317d",
+      "payload": {
+        "id": 4,
+        "epoch": 1,
+        "op": "key",
+        "scrcpy_opcode": 0,
+        "action": "down",
+        "keycode": 4,
+        "repeat": 1
+      }
+    },
+    {
+      "name": "input_text_utf8",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "00000035037b226964223a352c2265706f6368223a312c226f70223a2274657874222c2274657874223a2268656c6c6f20776f726c6421227d",
+      "payload": {
+        "id": 5,
+        "epoch": 1,
+        "op": "text",
+        "text": "hello world!"
+      }
+    },
+    {
+      "name": "input_back_or_screen_on",
+      "record_type": 3,
+      "kind": "input",
+      "wire_hex": "0000003c037b226964223a362c2265706f6368223a322c226f70223a226261636b5f6f725f73637265656e5f6f6e222c22616374696f6e223a22646f776e227d",
+      "payload": {
+        "id": 6,
+        "epoch": 2,
+        "op": "back_or_screen_on",
+        "action": "down"
+      }
+    },
+    {
+      "name": "ack_input_ok",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "00000013047b226964223a312c226f6b223a747275657d",
+      "payload": {
+        "id": 1,
+        "ok": true
+      }
+    },
+    {
+      "name": "ack_input_coalesced",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "00000024047b226964223a372c226f6b223a747275652c22636f616c6573636564223a747275657d",
+      "payload": {
+        "id": 7,
+        "ok": true,
+        "coalesced": true
+      }
+    },
+    {
+      "name": "ack_input_refused",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "00000071047b226964223a382c226f6b223a66616c73652c22636f6465223a22736572766963655f6e6f745f616c6c6f776564222c226d657373616765223a2273637265656e20726967687473205c22766965775c2220646f206e6f7420616c6c6f7720696e70757420696e6a656374696f6e227d",
+      "payload": {
+        "id": 8,
+        "ok": false,
+        "code": "service_not_allowed",
+        "message": "screen rights \"view\" do not allow input injection"
+      }
+    },
+    {
+      "name": "ack_echo_reply",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "00000023047b226f6b223a747275652c226563686f5f6e6f6e6365223a3938373635343332317d",
+      "payload": {
+        "ok": true,
+        "echo_nonce": 987654321
+      }
+    },
+    {
+      "name": "ack_echo_reply_uint64_large",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "0000002a047b226f6b223a747275652c226563686f5f6e6f6e6365223a393030373139393235343734303939357d",
+      "payload": {
+        "ok": true,
+        "echo_nonce": 9007199254740995
+      }
+    },
+    {
+      "name": "ack_c2h_credit",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "00000016047b22736571223a3132302c226f6b223a747275657d",
+      "payload": {
+        "seq": 120,
+        "ok": true
+      }
+    },
+    {
+      "name": "ack_c2h_credit_uint64_large",
+      "record_type": 4,
+      "kind": "ack",
+      "wire_hex": "00000023047b22736571223a393030373139393235343734303939352c226f6b223a747275657d",
+      "payload": {
+        "seq": 9007199254740995,
+        "ok": true
+      }
+    },
+    {
+      "name": "control_stream",
+      "record_type": 5,
+      "kind": "control",
+      "wire_hex": "00000010057b226f70223a2273747265616d227d",
+      "payload": {
+        "op": "stream"
+      }
+    },
+    {
+      "name": "control_shot_fresh",
+      "record_type": 5,
+      "kind": "control",
+      "wire_hex": "0000001b057b226f70223a2273686f74222c226672657368223a747275657d",
+      "payload": {
+        "op": "shot",
+        "fresh": true
+      }
+    },
+    {
+      "name": "control_credit_with_rtt",
+      "record_type": 5,
+      "kind": "control",
+      "wire_hex": "00000025057b226f70223a22637265646974222c22736571223a36342c227274745f6d73223a33387d",
+      "payload": {
+        "op": "credit",
+        "seq": 64,
+        "rtt_ms": 38
+      }
+    },
+    {
+      "name": "control_credit_uint64_large",
+      "record_type": 5,
+      "kind": "control",
+      "wire_hex": "00000033057b226f70223a22637265646974222c22736571223a393030373139393235343734303939352c227274745f6d73223a31327d",
+      "payload": {
+        "op": "credit",
+        "seq": 9007199254740995,
+        "rtt_ms": 12
+      }
+    },
+    {
+      "name": "control_echo",
+      "record_type": 5,
+      "kind": "control",
+      "wire_hex": "00000020057b226f70223a226563686f222c226e6f6e6365223a3132333435363738397d",
+      "payload": {
+        "op": "echo",
+        "nonce": 123456789
+      }
+    },
+    {
+      "name": "end_shot_ok",
+      "record_type": 6,
+      "kind": "end",
+      "wire_hex": "0000000e067b22636f6465223a226f6b227d",
+      "payload": {
+        "code": "ok"
+      }
+    },
+    {
+      "name": "end_preempted",
+      "record_type": 6,
+      "kind": "end",
+      "wire_hex": "0000002f067b22636f6465223a22707265656d70746564222c226d657373616765223a226c65617365207265766f6b6564227d",
+      "payload": {
+        "code": "preempted",
+        "message": "lease revoked"
+      }
+    },
+    {
+      "name": "end_budget_exhausted",
+      "record_type": 6,
+      "kind": "end",
+      "wire_hex": "00000057067b22636f6465223a2273637265656e5f6275646765745f657868617573746564222c226d657373616765223a2273637265656e206368616e6e656c2072656163686564203230303030302d6672616d6520636170227d",
+      "payload": {
+        "code": "screen_budget_exhausted",
+        "message": "screen channel reached 200000-frame cap"
+      }
+    }
+  ],
+  "invalid_records": [
+    {
+      "name": "frame_zero_length",
+      "stage": "frame",
+      "wire_hex": "00000000",
+      "reason": "record length must be >= 1"
+    },
+    {
+      "name": "frame_truncated_length_header",
+      "stage": "frame",
+      "wire_hex": "000005",
+      "reason": "fewer than 4 length-prefix bytes"
+    },
+    {
+      "name": "frame_truncated_body",
+      "stage": "frame",
+      "wire_hex": "0000000a017b22",
+      "reason": "body shorter than declared length - 1"
+    },
+    {
+      "name": "frame_exceeds_max_wire_record_bytes",
+      "stage": "frame",
+      "wire_hex": "0080004102",
+      "reason": "total length exceeds maxWireRecordBytes (8388672)"
+    },
+    {
+      "name": "frame_non_video_exceeds_max_control_body",
+      "stage": "frame",
+      "wire_hex": "0001000205",
+      "reason": "non-video record body exceeds maxControlRecordBody (65536)"
+    },
+    {
+      "name": "video_short_header_24_bytes",
+      "stage": "body",
+      "kind": "video",
+      "wire_hex": "0000001902000000000000000000000000000000000000000000000000",
+      "reason": "video record body shorter than 25-byte fixed header"
+    },
+    {
+      "name": "hello_unknown_json_field",
+      "stage": "body",
+      "kind": "hello",
+      "wire_hex": "00000079017b2270726f746f636f6c223a226465766963652d736c6f742d73637265656e2f31222c22726967687473223a2276696577222c22636f646563223a2268323634222c2265706f6368223a312c227769647468223a3332302c22686569676874223a3234302c22726f6775655f6669656c64223a747275657d",
+      "reason": "JSON decoders must reject unknown fields"
+    },
+    {
+      "name": "input_unknown_json_field",
+      "stage": "body",
+      "kind": "input",
+      "wire_hex": "0000002f037b226964223a312c2265706f6368223a312c226f70223a22746f756368222c226578747261223a226e6f7065227d",
+      "reason": "input JSON must reject unknown fields"
+    },
+    {
+      "name": "control_malformed_json",
+      "stage": "body",
+      "kind": "control",
+      "wire_hex": "0000000f057b226f70223a2273747265616d22",
+      "reason": "malformed JSON syntax"
+    },
+    {
+      "name": "control_negative_rtt_ms",
+      "stage": "body",
+      "kind": "control",
+      "wire_hex": "0000001c057b226f70223a22637265646974222c227274745f6d73223a2d357d",
+      "reason": "unsigned integer field rtt_ms must reject negative values"
+    },
+    {
+      "name": "ack_unknown_json_field",
+      "stage": "body",
+      "kind": "ack",
+      "wire_hex": "0000001b047b226f6b223a747275652c22756e6578706563746564223a317d",
+      "reason": "ack JSON must reject unknown fields"
+    },
+    {
+      "name": "ack_negative_seq",
+      "stage": "body",
+      "kind": "ack",
+      "wire_hex": "00000015047b22736571223a2d312c226f6b223a747275657d",
+      "reason": "unsigned uint64 field seq must reject negative values"
+    },
+    {
+      "name": "ack_fractional_seq",
+      "stage": "body",
+      "kind": "ack",
+      "wire_hex": "00000016047b22736571223a312e352c226f6b223a747275657d",
+      "reason": "unsigned uint64 field seq must reject fractional numbers"
+    },
+    {
+      "name": "end_unknown_json_field",
+      "stage": "body",
+      "kind": "end",
+      "wire_hex": "0000001a067b22636f6465223a226f6b222c226578747261223a3132337d",
+      "reason": "end JSON must reject unknown fields"
+    },
+    {
+      "name": "unknown_record_type_0xff",
+      "stage": "body",
+      "kind": "unknown",
+      "wire_hex": "00000003ff7b7d",
+      "reason": "record type 0xff is outside 0x01..0x06"
+    }
+  ]
+}
