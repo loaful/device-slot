@@ -64,6 +64,8 @@ func Kinds() []Kind {
 }
 
 // Describe says what the kind accepts.
+//
+//go:noinline
 func (k Kind) Describe() string { return descriptions[k] }
 
 var (

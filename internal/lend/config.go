@@ -27,6 +27,8 @@ const (
 )
 
 // LendDir returns <stateDir>/lend.
+//
+//go:noinline
 func LendDir(stateDir string) string { return filepath.Join(stateDir, "lend") }
 
 // ConfigPath returns <stateDir>/lend/config.json (0600, strict, versioned).
@@ -51,17 +53,27 @@ func RIDLockFilename(rid string) string { return "rid-" + rid + ".lock" }
 // <stateDir>/lend/config.json (0600, atomic, strict, versioned). It never
 // shares storage with v1's strict provider/config.json (spec §3).
 type Config struct {
-	Version   int           `json:"version"`
-	Brokers   []string      `json:"brokers,omitempty"`
-	ADBPath   string        `json:"adb_path,omitempty"`
-	MaxTTLSec int           `json:"max_ttl_sec,omitempty"`
-	KeepAwake *bool         `json:"keep_awake,omitempty"`
-	Transport TransportMode `json:"transport,omitempty"`
-	STUNURI   string        `json:"stun_uri,omitempty"`
-	STUN      *bool         `json:"stun,omitempty"`
+	Version      int           `json:"version"`
+	Brokers      []string      `json:"brokers,omitempty"`
+	ADBPath      string        `json:"adb_path,omitempty"`
+	MaxTTLSec    int           `json:"max_ttl_sec,omitempty"`
+	KeepAwake    *bool         `json:"keep_awake,omitempty"`
+	Transport    TransportMode `json:"transport,omitempty"`
+	STUNURI      string        `json:"stun_uri,omitempty"`
+	STUN         *bool         `json:"stun,omitempty"`
+	ShareEnabled bool          `json:"share_enabled,omitempty"`
+	ShareBrokers []string      `json:"share_brokers,omitempty"`
+}
+
+// HasLendSetupConfig reports whether interactive click-to-lend settings
+// (trusted lend brokers or macOS keep-awake preference) are persisted.
+func (c Config) HasLendSetupConfig() bool {
+	return len(c.Brokers) > 0 || c.KeepAwake != nil
 }
 
 // EffectiveTransport returns the configured owner transport policy (default auto).
+//
+//go:noinline
 func (c Config) EffectiveTransport() TransportMode {
 	if c.Transport == "" {
 		return TransportAuto
@@ -70,6 +82,8 @@ func (c Config) EffectiveTransport() TransportMode {
 }
 
 // EffectiveSTUN reports whether STUN gathering is enabled on this host (default true).
+//
+//go:noinline
 func (c Config) EffectiveSTUN() bool {
 	if c.STUN == nil {
 		return true
@@ -78,6 +92,8 @@ func (c Config) EffectiveSTUN() bool {
 }
 
 // EffectiveSTUNURI returns the configured local STUN server URI (default stun:stun.cloudflare.com:3478).
+//
+//go:noinline
 func (c Config) EffectiveSTUNURI() string {
 	if c.STUNURI == "" {
 		return DefaultSTUNURI
@@ -87,6 +103,8 @@ func (c Config) EffectiveSTUNURI() string {
 
 // EffectiveKeepAwake returns the configured default for the macOS lend page
 // keep-awake checkbox (true when unset, spec §8).
+//
+//go:noinline
 func (c Config) EffectiveKeepAwake() bool {
 	if c.KeepAwake == nil {
 		return true
@@ -96,6 +114,8 @@ func (c Config) EffectiveKeepAwake() bool {
 
 // EffectiveMaxTTL returns the configured owner max TTL, or DefaultOwnerMaxTTL
 // when unset.
+//
+//go:noinline
 func (c Config) EffectiveMaxTTL() time.Duration {
 	if c.MaxTTLSec <= 0 {
 		return DefaultOwnerMaxTTL
@@ -115,21 +135,13 @@ func (c Config) Normalize() (Config, error) {
 	if c.Version != ConfigVersion {
 		return Config{}, envelope.New(envelope.CodeInvalidInput, "unsupported lend config version %d (want %d)", c.Version, ConfigVersion)
 	}
-	seen := make(map[string]struct{}, len(c.Brokers))
-	var brokers []string
-	for _, raw := range c.Brokers {
-		canon, err := NormalizeBrokerURL(raw)
-		if err != nil {
-			return Config{}, err
-		}
-		if _, dup := seen[canon]; dup {
-			continue
-		}
-		seen[canon] = struct{}{}
-		brokers = append(brokers, canon)
+	var err error
+	if c.Brokers, err = normalizeBrokerList(c.Brokers); err != nil {
+		return Config{}, err
 	}
-	sort.Strings(brokers)
-	c.Brokers = brokers
+	if c.ShareBrokers, err = normalizeBrokerList(c.ShareBrokers); err != nil {
+		return Config{}, err
+	}
 
 	c.ADBPath = strings.TrimSpace(c.ADBPath)
 	if c.ADBPath != "" {
@@ -174,6 +186,24 @@ func (c Config) Normalize() (Config, error) {
 		c.STUN = &v
 	}
 	return c, nil
+}
+
+func normalizeBrokerList(rawList []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(rawList))
+	var out []string
+	for _, raw := range rawList {
+		canon, err := NormalizeBrokerURL(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // LoadConfig reads and strictly validates <stateDir>/lend/config.json.

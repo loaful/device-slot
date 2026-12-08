@@ -49,6 +49,8 @@ type Flag struct {
 }
 
 // Spellings are the command-line forms of the flag.
+//
+//go:noinline
 func (f Flag) Spellings() []string {
 	out := []string{"--" + f.Name}
 	if len(f.Name) == 1 {
@@ -60,6 +62,7 @@ func (f Flag) Spellings() []string {
 	return out
 }
 
+//go:noinline
 func (f Flag) primary() string { s := f.Spellings(); return s[len(s)-1] }
 
 // Arg declares one positional argument; its Kind validates the value.
@@ -121,9 +124,13 @@ type Verb struct {
 }
 
 // ID is the dotted command id ("skill.install").
+//
+//go:noinline
 func (v *Verb) ID() string { return strings.Join(v.Path, ".") }
 
 // Command is the command as typed ("device-slot skill install").
+//
+//go:noinline
 func (v *Verb) Command(program string) string {
 	if program == "" {
 		program = DefaultProgram
@@ -131,6 +138,7 @@ func (v *Verb) Command(program string) string {
 	return program + " " + strings.Join(v.Path, " ")
 }
 
+//go:noinline
 func (v *Verb) flag(name string) *Flag {
 	for i := range v.Flags {
 		if v.Flags[i].Name == name {
@@ -156,6 +164,7 @@ type Registry struct {
 	Verbs   []*Verb
 }
 
+//go:noinline
 func (r *Registry) prog() string {
 	if r.Program != "" {
 		return r.Program
@@ -229,6 +238,8 @@ type Input struct {
 }
 
 // Given reports whether flag name was explicitly passed on the command line.
+//
+//go:noinline
 func (in Input) Given(name string) bool { return in.given[name] }
 
 // GivenFlagNames returns the sorted parser-validated flag names that were set.
@@ -249,21 +260,33 @@ func (in Input) GivenFlagNames() []string {
 }
 
 // Arg returns a positional argument, or "".
+//
+//go:noinline
 func (in Input) Arg(name string) string { return in.args[name] }
 
 // Str returns a string flag, or its default.
+//
+//go:noinline
 func (in Input) Str(name string) string { return in.strs[name] }
 
 // Bool reports whether a bool flag was given.
+//
+//go:noinline
 func (in Input) Bool(name string) bool { return in.bools[name] }
 
 // Duration returns a duration flag, or its default.
+//
+//go:noinline
 func (in Input) Duration(name string) time.Duration { return in.durations[name] }
 
 // Int returns an int flag, or its default.
+//
+//go:noinline
 func (in Input) Int(name string) int { return in.ints[name] }
 
 // Uint64 returns a uint64 flag, or its default.
+//
+//go:noinline
 func (in Input) Uint64(name string) uint64 { return in.uints[name] }
 
 // Tail returns the literal arguments after "--" for PassThroughArgs verbs.

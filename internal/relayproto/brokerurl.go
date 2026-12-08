@@ -24,10 +24,19 @@ var (
 // or a fragment. It checks the raw string before any normalization (the relay
 // client keeps userinfo), and its errors never quote the URL, which may carry
 // a credential.
+//
+//go:noinline
+func badCheckBrokerURL(why string) error {
+	return envelope.New(envelope.CodeInvalidInput, "broker URL %s; it is never printed or stored that way", why)
+}
+
+//go:noinline
+func badNormBrokerURL(why string) (string, error) {
+	return "", envelope.New(envelope.CodeInvalidInput, "broker URL %s", why)
+}
+
 func CheckShareBrokerURL(raw string) error {
-	bad := func(why string) error {
-		return envelope.New(envelope.CodeInvalidInput, "broker URL %s; it is never printed or stored that way", why)
-	}
+	bad := badCheckBrokerURL
 	if why := sanitize.Check(sanitize.URL, raw); why != "" {
 		if strings.Contains(why, "userinfo") {
 			return bad("embeds userinfo credentials")
@@ -75,9 +84,7 @@ func IsLoopbackHost(host string) bool {
 // http/ws, lowercased host, default port stripped, clean ASCII path without
 // percent-encoding or trailing slash). Errors never quote raw.
 func NormalizeShareBrokerURL(raw string) (string, error) {
-	bad := func(why string) (string, error) {
-		return "", envelope.New(envelope.CodeInvalidInput, "broker URL %s", why)
-	}
+	bad := badNormBrokerURL
 	if err := CheckShareBrokerURL(raw); err != nil {
 		return "", err
 	}

@@ -17,6 +17,8 @@ const (
 )
 
 // Valid reports whether c is one of the closed CloseCause enum values.
+//
+//go:noinline
 func (c CloseCause) Valid() bool {
 	switch c {
 	case CauseCallerReleased,
@@ -56,6 +58,8 @@ const (
 )
 
 // Valid reports whether p is one of the closed ClosePhase enum values.
+//
+//go:noinline
 func (p ClosePhase) Valid() bool {
 	switch p {
 	case PhaseSignaling, PhaseDirectAttempt, PhaseRelayDial, PhaseActive, PhaseTeardown:
@@ -75,6 +79,8 @@ const (
 )
 
 // Valid reports whether p is one of the closed PathKind enum values.
+//
+//go:noinline
 func (p PathKind) Valid() bool {
 	switch p {
 	case PathRelay, PathDirectLAN, PathDirectP2P:

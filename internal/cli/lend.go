@@ -423,6 +423,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	autoRecorded := ""
 	next := cfg
 	next.Brokers = append([]string(nil), cfg.Brokers...)
+	next.ShareBrokers = append([]string(nil), cfg.ShareBrokers...)
 	if cfg.KeepAwake != nil {
 		v := *cfg.KeepAwake
 		next.KeepAwake = &v
@@ -621,6 +622,10 @@ func resolveLendADBPath(env *registry.Env, client adb.Client, cfg lend.Config) (
 }
 
 func discoverLendPhysicalAndroidDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
+	return discoverAndroidDeviceOptions(ctx, env, cfg, adbPort, false)
+}
+
+func discoverAndroidDeviceOptions(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string, includeEmulators bool) ([]lend.DeviceOption, error) {
 	client := lendADBClientFor(env)
 	adbPath, _, err := resolveLendADBPath(env, client, cfg)
 	if err != nil {
@@ -632,7 +637,7 @@ func discoverLendPhysicalAndroidDevices(ctx context.Context, env *registry.Env, 
 	}
 	serials := make([]string, 0, len(devs))
 	for s := range devs {
-		if s == "" || strings.HasPrefix(s, "emulator-") {
+		if s == "" || (!includeEmulators && strings.HasPrefix(s, "emulator-")) {
 			continue
 		}
 		serials = append(serials, s)
@@ -969,32 +974,23 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 				return
 			}
 			if env.Format == envelope.FormatJSON {
-				ev := struct {
-					Event         string      `json:"event"`
-					LeaseID       string      `json:"lease_id"`
-					Serial        string      `json:"serial"`
-					Model         string      `json:"model,omitempty"`
-					Fence         uint64      `json:"fence"`
-					Rights        lend.Rights `json:"rights"`
-					CallerFP      string      `json:"caller_fp"`
-					Broker        string      `json:"broker"`
-					Path          string      `json:"path,omitempty"`
-					StartedAt     string      `json:"started_at"`
-					ExpiresAt     string      `json:"expires_at"`
-					ControlSocket string      `json:"control_socket"`
-				}{
-					Event:         "lend_active",
-					LeaseID:       info.LeaseID,
-					Serial:        info.Serial,
-					Model:         info.Model,
-					Fence:         info.Fence,
-					Rights:        info.Rights,
-					CallerFP:      info.CallerFP,
-					Broker:        info.Broker,
-					Path:          info.Path,
-					StartedAt:     info.StartedAt.UTC().Format(time.RFC3339),
-					ExpiresAt:     info.ExpiresAt.UTC().Format(time.RFC3339),
-					ControlSocket: info.ControlSocket,
+				ev := map[string]any{
+					"event":          "lend_active",
+					"lease_id":       info.LeaseID,
+					"serial":         info.Serial,
+					"fence":          info.Fence,
+					"rights":         info.Rights,
+					"caller_fp":      info.CallerFP,
+					"broker":         info.Broker,
+					"started_at":     info.StartedAt.UTC().Format(time.RFC3339),
+					"expires_at":     info.ExpiresAt.UTC().Format(time.RFC3339),
+					"control_socket": info.ControlSocket,
+				}
+				if info.Model != "" {
+					ev["model"] = info.Model
+				}
+				if info.Path != "" {
+					ev["path"] = info.Path
 				}
 				enc := json.NewEncoder(env.Streams.Err)
 				enc.SetEscapeHTML(false)

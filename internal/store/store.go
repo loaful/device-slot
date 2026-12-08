@@ -121,15 +121,23 @@ type CleanupPendingRecord struct {
 }
 
 // LeasesDir returns <stateDir>/leases.
+//
+//go:noinline
 func LeasesDir(stateDir string) string { return filepath.Join(stateDir, "leases") }
 
 // FencesDir returns <stateDir>/fences.
+//
+//go:noinline
 func FencesDir(stateDir string) string { return filepath.Join(stateDir, "fences") }
 
 // CleanupPendingDir returns <stateDir>/cleanup_pending.
+//
+//go:noinline
 func CleanupPendingDir(stateDir string) string { return filepath.Join(stateDir, "cleanup_pending") }
 
 // ScreenJournalsDir returns <stateDir>/screen_journals.
+//
+//go:noinline
 func ScreenJournalsDir(stateDir string) string { return filepath.Join(stateDir, "screen_journals") }
 
 // ScreenJournalFile returns <stateDir>/screen_journals/<serial>.json.
@@ -138,13 +146,19 @@ func ScreenJournalFile(stateDir, serial string) string {
 }
 
 // RevSocketDir returns <stateDir>/rev.
+//
+//go:noinline
 func RevSocketDir(stateDir string) string { return filepath.Join(stateDir, "rev") }
 
 // ControlSocketDir returns <stateDir>/ctl.
+//
+//go:noinline
 func ControlSocketDir(stateDir string) string { return filepath.Join(stateDir, "ctl") }
 
 // LeaseControlSocket returns the owner-private AF_UNIX control socket path
 // <stateDir>/ctl/<leaseID>.sock for live scoped lease barrier coordination.
+//
+//go:noinline
 func LeaseControlSocket(stateDir, leaseID string) string {
 	return filepath.Join(ControlSocketDir(stateDir), leaseID+".sock")
 }
@@ -164,16 +178,22 @@ func RIDReopenSocket(stateDir, rid string) string {
 }
 
 // LeaseFile returns <stateDir>/leases/<serial>.json.
+//
+//go:noinline
 func LeaseFile(stateDir, serial string) string {
 	return filepath.Join(LeasesDir(stateDir), serial+".json")
 }
 
 // FenceFile returns <stateDir>/fences/<serial>.json.
+//
+//go:noinline
 func FenceFile(stateDir, serial string) string {
 	return filepath.Join(FencesDir(stateDir), serial+".json")
 }
 
 // CleanupPendingFile returns <stateDir>/cleanup_pending/<serial>.json.
+//
+//go:noinline
 func CleanupPendingFile(stateDir, serial string) string {
 	return filepath.Join(CleanupPendingDir(stateDir), serial+".json")
 }
@@ -569,6 +589,8 @@ func CountFences(stateDir string) (int, error) {
 
 // HasPendingReverseCleanup reports whether rec carries an unconfirmed reverse
 // cleanup obligation that must not be silently reaped into free.
+//
+//go:noinline
 func HasPendingReverseCleanup(rec LeaseRecord) bool {
 	return rec.CleanupPending || len(rec.ReverseTargets) > 0
 }
@@ -579,6 +601,8 @@ func IsLeaseExpired(rec LeaseRecord, now time.Time) bool {
 }
 
 // IsLeasePIDAlive reports whether rec's bound PID is currently alive (or true if unbound).
+//
+//go:noinline
 func IsLeasePIDAlive(rec LeaseRecord, pidAlive func(int) bool) bool {
 	if rec.PID == nil {
 		return true

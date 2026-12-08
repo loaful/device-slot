@@ -87,6 +87,8 @@ const (
 )
 
 // Valid reports whether r is an explicit supported lend right.
+//
+//go:noinline
 func (r Rights) Valid() bool {
 	switch r {
 	case RightsInfo, RightsView, RightsInteract, RightsDebug:
@@ -311,10 +313,12 @@ type GrantDigestParams struct {
 	HostDataPub        []byte // Xh.pub
 	HostPubKey         []byte // H
 	Serial             string
+	TransportID        uint64
 	RightsVersion      uint32
 	Rights             Rights
 	LeaseID            string
 	Fence              uint64
+	IssuedAtUnix       int64
 	ExpiresAtUnix      int64
 	DataRouteID        string
 	EffectiveTransport TransportMode
@@ -522,12 +526,22 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		return nil, nil, nil, err
 	}
 
+	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
+}
+
+func signTicketGrant(
+	msgType, rid, brokerID, hostID, slot, serial, executor, leaseID string,
+	fence uint64, rights Rights, caps tunnel.Capabilities,
+	hostPub ed25519.PublicKey, hostPriv ed25519.PrivateKey, hostEphPriv *ecdh.PrivateKey,
+	callerDataPub, digest []byte, issuedUnix, expiresUnix int64, transportID uint64,
+	dataRouteID string, effTransport TransportMode, effSTUN bool, deviceProps map[string]string,
+) (*Grant, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	tk := &tunnel.Ticket{
-		LeaseID:       spec.LeaseID,
+		LeaseID:       leaseID,
 		HostID:        hostID,
 		Slot:          slot,
-		Serial:        spec.Serial,
-		Fence:         spec.Fence,
+		Serial:        serial,
+		Fence:         fence,
 		Diskless:      true,
 		CallerLabel:   tunnel.UnverifiedRemoteCallerLabel,
 		Executor:      executor,
@@ -535,29 +549,29 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		Capabilities:  caps,
 		HostPubKey:    hostPub,
 		HostEphPubKey: hostEphPriv.PublicKey().Bytes(),
-		CallerPubKey:  append([]byte(nil), req.CallerDataPub...),
+		CallerPubKey:  append([]byte(nil), callerDataPub...),
 		GrantDigest:   digest,
 		IssuedAtUnix:  issuedUnix,
 		ExpiresAtUnix: expiresUnix,
+		TransportID:   transportID,
 		RightsVersion: RightsVersion,
-		Rights:        string(spec.Rights),
-		DeviceProps:   spec.DeviceProps,
+		Rights:        string(rights),
+		DeviceProps:   deviceProps,
 	}
 	if err := tunnel.SignTicket(tk, hostPriv); err != nil {
 		return nil, nil, nil, err
 	}
-	grant := &Grant{
-		Type:               msgTypeGrant,
+	return &Grant{
+		Type:               msgType,
 		Version:            ProtocolVersion,
-		RID:                req.RID,
-		BrokerID:           req.BrokerID,
+		RID:                rid,
+		BrokerID:           brokerID,
 		HostPubKey:         hostPub,
 		Ticket:             tk,
 		DataRouteID:        dataRouteID,
 		EffectiveTransport: effTransport,
 		EffectiveSTUN:      effSTUN,
-	}
-	return grant, hostPriv, hostEphPriv, nil
+	}, hostPriv, hostEphPriv, nil
 }
 
 // VerifyGrant validates every cryptographic and policy binding of Grant against
@@ -816,6 +830,7 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
+//go:noinline
 func appendBool(b []byte, v bool) []byte {
 	if v {
 		return append(b, 1)
@@ -823,23 +838,27 @@ func appendBool(b []byte, v bool) []byte {
 	return append(b, 0)
 }
 
+//go:noinline
 func appendU32(b []byte, v uint32) []byte {
 	var tmp [4]byte
 	binary.BigEndian.PutUint32(tmp[:], v)
 	return append(b, tmp[:]...)
 }
 
+//go:noinline
 func appendU64(b []byte, v uint64) []byte {
 	var tmp [8]byte
 	binary.BigEndian.PutUint64(tmp[:], v)
 	return append(b, tmp[:]...)
 }
 
+//go:noinline
 func appendLenBytes(b, v []byte) []byte {
 	b = appendU32(b, uint32(len(v)))
 	return append(b, v...)
 }
 
+//go:noinline
 func appendLenStr(b []byte, s string) []byte {
 	b = appendU32(b, uint32(len(s)))
 	return append(b, s...)

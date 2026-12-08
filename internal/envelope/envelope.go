@@ -72,6 +72,7 @@ const (
 	CodeServiceNotAllowed           Code = "service_not_allowed"
 	CodeExecutorIsolationUnverified Code = "executor_isolation_unverified"
 	CodeCapabilityNotTrusted        Code = "capability_not_trusted"
+	CodeShareDisabled               Code = "share_disabled"
 )
 
 // CodeInfo is one row of `device-slot schema errors`.
@@ -138,6 +139,7 @@ var codeTable = []CodeInfo{
 	{CodeServiceNotAllowed, 6, false, "the ADB service string is refused under the active lease profile"},
 	{CodeExecutorIsolationUnverified, 6, false, "executor tenant isolation is unverified and the profile is not enrolled"},
 	{CodeCapabilityNotTrusted, 6, false, "requested capability is disallowed under the executor's trust mode"},
+	{CodeShareDisabled, 6, false, "host config has not opted in to device-slot share"},
 }
 
 // ExitClass is one published exit status and what it means.
@@ -198,6 +200,8 @@ func info(c Code) (CodeInfo, bool) {
 
 // ExitCode maps a code to its exit status; an undeclared code is a runtime
 // failure (1).
+//
+//go:noinline
 func ExitCode(c Code) int {
 	if row, ok := info(c); ok {
 		return row.Exit
@@ -218,6 +222,8 @@ type Error struct {
 }
 
 // ExitStatus is the process exit status this error reports.
+//
+//go:noinline
 func (e *Error) ExitStatus() int {
 	if e.Exit != 0 {
 		return e.Exit
@@ -225,6 +231,7 @@ func (e *Error) ExitStatus() int {
 	return ExitCode(e.Code)
 }
 
+//go:noinline
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
 
 // New builds an Error; Retryable comes from the code's table row.

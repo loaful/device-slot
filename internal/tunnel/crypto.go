@@ -45,6 +45,7 @@ type FenceCheck func(leaseID string, fence uint64) error
 // (v0.3.0 spec §8).
 type DeadlineCheck func() error
 
+//go:noinline
 func runDeadlineCheck(fn DeadlineCheck) error {
 	if fn == nil {
 		return nil
@@ -995,6 +996,8 @@ func (c *EncryptedConn) LastAuthRXSeq() uint64 { return c.lastRXSeq.Load() }
 
 // WSCloseCode returns the first observed WebSocket close status code on this
 // lane, or 0 for non-WebSocket carriers or transport errors without a close frame.
+//
+//go:noinline
 func (c *EncryptedConn) WSCloseCode() int {
 	if c == nil || c.fc == nil {
 		return 0

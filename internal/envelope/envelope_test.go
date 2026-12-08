@@ -46,7 +46,7 @@ func TestExitCodeMapIntegrity(t *testing.T) {
 		CodeApprovalBindingFailed, CodeSlotNotEnrolled, CodeDeadlineTooShort,
 		CodeReverseUnsupported, CodeCleanupPending, CodeAmbiguousSlot,
 		CodeAdbUnavailable, CodeInternal, CodeInvalidInput, CodeUsageError, CodeNotFound,
-		CodeDependencyMissing, CodeScreenBudgetExhausted,
+		CodeDependencyMissing, CodeScreenBudgetExhausted, CodeShareDisabled,
 	}
 	for _, c := range specCodes {
 		if !seen[c] {

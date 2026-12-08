@@ -101,6 +101,8 @@ func AcquireNamed(ctx context.Context, dir, filename string, timeout time.Durati
 
 // Acquire takes an exclusive non-blocking flock on <stateDir>/pool.lock,
 // creating stateDir (0700) and pool.lock (0600) as needed.
+//
+//go:noinline
 func Acquire(ctx context.Context, stateDir string, timeout time.Duration) (*Handle, error) {
 	return AcquireNamed(ctx, stateDir, "pool.lock", timeout)
 }

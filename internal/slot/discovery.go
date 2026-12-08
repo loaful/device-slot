@@ -607,6 +607,7 @@ func emuPortNum(serial string) (int, bool) {
 	return n, true
 }
 
+//go:noinline
 func isRemoteTransport(t string) bool {
 	tr := strings.TrimSpace(t)
 	return tr != "" && tr != string(TransportLocal)

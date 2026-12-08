@@ -41,6 +41,7 @@ var screenTargetFlags = []registry.Flag{
 	{Name: "dry-run", Kind: registry.FlagBool, Help: "validate arguments and target socket without I/O"},
 }
 
+//go:noinline
 func screenClientFlags(extra ...registry.Flag) []registry.Flag {
 	return append(extra, screenTargetFlags...)
 }
@@ -525,6 +526,7 @@ func textScreenInput(d any) string {
 	return fmt.Sprintf("screen %s acked epoch=%d id=%d", r.Op, r.Epoch, r.LastID)
 }
 
+//go:noinline
 func touchInput(id uint64, h screen.HelloMessage, action string, x, y int32, pressure float32) screen.InputMessage {
 	return screen.InputMessage{
 		ID:        id,

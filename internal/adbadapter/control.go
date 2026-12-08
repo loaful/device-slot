@@ -49,6 +49,8 @@ type ControlServer struct {
 
 // StartControlServer binds <stateDir>/ctl/<leaseID>.sock (0600 inside 0700 ctl
 // dir) and begins serving revocation requests for (leaseID, fence).
+//
+//go:noinline
 func StartControlServer(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (*ControlServer, error) {
 	return StartControlServerWithOptions(stateDir, leaseID, fence, ControlOptions{OnRevoke: onRevoke})
 }

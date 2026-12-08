@@ -50,6 +50,10 @@ type CallerNegotiateParams struct {
 	Now               func() time.Time
 	NowMono           func() time.Duration
 
+	// DisableSTUN forces local STUN gathering off even when Grant.EffectiveSTUN
+	// is true (used by `borrow --grant-stdin --no-stun`).
+	DisableSTUN bool
+
 	// Test hooks (nil in production).
 	OnBeforeCommit func(path tunnel.PathKind, sess *tunnel.Session) error
 }
@@ -190,7 +194,7 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	}
 
 	stunURI := ""
-	if grant.EffectiveSTUN {
+	if grant.EffectiveSTUN && !p.DisableSTUN {
 		stunURI = p.STUNURI
 		if stunURI == "" {
 			stunURI = DefaultSTUNURI

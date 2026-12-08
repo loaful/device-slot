@@ -427,6 +427,14 @@ func RunProviderBootstrap(
 //     back via OnRollback and fail closed if Accept is missing, late, or bad.
 //  5. Only AFTER Accept succeeds, mint GrantedPath and return the open
 //     SignalingConn (caller owns Signaling.Close()).
+//
+//go:noinline
+func runRollbackFn(fn func()) {
+	if fn != nil {
+		fn()
+	}
+}
+
 func RunProviderBootstrapWithSignaling(
 	ctx context.Context,
 	conn net.Conn,
@@ -506,11 +514,7 @@ func RunProviderBootstrapWithSignaling(
 	if err != nil {
 		return nil, err
 	}
-	rollback := func() {
-		if decision.OnRollback != nil {
-			decision.OnRollback()
-		}
-	}
+	rollback := func() { runRollbackFn(decision.OnRollback) }
 
 	if decision.Deny && decision.Grant != nil {
 		rollback()

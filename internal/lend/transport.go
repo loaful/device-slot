@@ -51,6 +51,8 @@ const (
 )
 
 // Valid reports whether m is one of auto, direct, or relay.
+//
+//go:noinline
 func (m TransportMode) Valid() bool {
 	switch m {
 	case TransportAuto, TransportDirect, TransportRelay:
