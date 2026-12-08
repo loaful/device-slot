@@ -31,10 +31,11 @@ type UnparkResult struct {
 }
 
 type unparkSnapshot struct {
-	hasMarker bool
-	markerRec store.CleanupPendingRecord
-	hasRaw    bool
-	rawLease  store.LeaseRecord
+	hasMarker        bool
+	markerRec        store.CleanupPendingRecord
+	hasRaw           bool
+	rawLease         store.LeaseRecord
+	hasScreenJournal bool
 }
 
 func isSlotHeldByLiveLease(rec store.LeaseRecord, hasRaw bool, now time.Time, pidAlive func(int) bool) bool {
@@ -67,11 +68,13 @@ func (m *Manager) readUnparkSnapshot(stateDir, serial string) (unparkSnapshot, e
 	if err != nil {
 		return unparkSnapshot{}, err
 	}
+	sjRecs, sjErr := store.ReadScreenJournalsForSerial(stateDir, serial)
 	return unparkSnapshot{
-		hasMarker: hasMarker,
-		markerRec: markerRec,
-		hasRaw:    hasRaw,
-		rawLease:  rawRec,
+		hasMarker:        hasMarker,
+		markerRec:        markerRec,
+		hasRaw:           hasRaw,
+		rawLease:         rawRec,
+		hasScreenJournal: sjErr != nil || len(sjRecs) > 0,
 	}, nil
 }
 
@@ -109,9 +112,12 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 		return UnparkResult{}, errSlotLiveDuringUnpark(opts.Serial, preSnap.rawLease)
 	}
 
-	// Step 2: run upstream reverse verification outside pool.lock so ADB I/O
-	// never blocks other slots.
+	// Step 2: run upstream reverse and screen cleanup verification outside
+	// pool.lock so ADB I/O never blocks other slots.
 	if err := m.verifyReverseClean(ctx, opts.Serial); err != nil {
+		return UnparkResult{}, err
+	}
+	if err := m.verifyScreenClean(ctx, env.StateDir, opts.Serial); err != nil {
 		return UnparkResult{}, err
 	}
 
@@ -170,13 +176,19 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 	if opts.DryRun {
 		res.ClearedMarker = curSnap.hasMarker
 		res.ClearedStaleLease = clearLease
-		res.WasParked = res.ClearedMarker || res.ClearedStaleLease
+		res.WasParked = res.ClearedMarker || res.ClearedStaleLease || preSnap.hasScreenJournal
 		res.Changed = res.WasParked
 		return res, nil
 	}
 
 	if curSnap.hasMarker {
 		if err := store.DeleteCleanupPending(env.StateDir, opts.Serial); err != nil {
+			return UnparkResult{}, err
+		}
+		res.ClearedMarker = true
+	}
+	if curSnap.hasScreenJournal {
+		if err := store.DeleteScreenJournalsForSerial(env.StateDir, opts.Serial); err != nil {
 			return UnparkResult{}, err
 		}
 		res.ClearedMarker = true
@@ -191,7 +203,7 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 		res.ClearedStaleLease = true
 	}
 
-	res.WasParked = res.ClearedMarker || res.ClearedStaleLease
+	res.WasParked = res.ClearedMarker || res.ClearedStaleLease || preSnap.hasScreenJournal
 	res.Changed = res.WasParked
 	return res, nil
 }

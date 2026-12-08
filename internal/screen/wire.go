@@ -1,0 +1,270 @@
+package screen
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/loaful/device-slot/internal/envelope"
+)
+
+// WireProtocol is the versioned device-slot screen wire protocol spoken over
+// screen.sock and the screen tunnel lane (v0.5.0 spec §3.5).
+const WireProtocol = "device-slot-screen/1"
+
+// RecordType identifies one framed device-slot-screen/1 record:
+//
+//	[length: uint32 big-endian][type: uint8][body: length-1 bytes]
+type RecordType uint8
+
+const (
+	RecordHello   RecordType = 0x01
+	RecordVideo   RecordType = 0x02
+	RecordInput   RecordType = 0x03
+	RecordAck     RecordType = 0x04
+	RecordControl RecordType = 0x05
+	RecordEnd     RecordType = 0x06
+)
+
+// Video record flag bits in RecordVideo header.
+const (
+	FlagVideoConfig   uint8 = 1 << 0
+	FlagVideoKeyFrame uint8 = 1 << 1
+	FlagVideoSnapshot uint8 = 1 << 2
+)
+
+const (
+	videoHeaderSize      = 4 + 8 + 8 + 1 + 4 // epoch(4) + seq(8) + pts_us(8) + flags(1) + capture_age_ms(4) = 25 bytes
+	maxWireRecordBytes   = 8*1024*1024 + 64
+	maxControlRecordBody = 64 * 1024
+)
+
+// HelloMessage is the JSON body of RecordHello (h2c). Sent immediately on
+// connect and again whenever the geometry epoch changes.
+type HelloMessage struct {
+	Protocol       string `json:"protocol"`
+	Rights         Rights `json:"rights"`
+	Codec          string `json:"codec"`
+	Epoch          uint32 `json:"epoch"`
+	Width          uint32 `json:"width"`
+	Height         uint32 `json:"height"`
+	DeviceName     string `json:"device_name,omitempty"`
+	InitialCredits uint32 `json:"initial_credits,omitempty"`
+}
+
+// VideoFrame is the decoded payload of RecordVideo (h2c).
+type VideoFrame struct {
+	Epoch        uint32
+	Seq          uint64
+	PTS          uint64 // microseconds
+	Flags        uint8
+	CaptureAgeMs uint32
+	AnnexB       []byte
+}
+
+// InputMessage is the JSON body of RecordInput (c2h).
+type InputMessage struct {
+	ID           uint64  `json:"id"`
+	Epoch        uint32  `json:"epoch"`
+	Op           string  `json:"op"`
+	ScrcpyOpcode *uint8  `json:"scrcpy_opcode,omitempty"` // rejected if disallowed
+	Action       string  `json:"action,omitempty"`        // down | up | move | cancel
+	PointerID    int64   `json:"pointer_id,omitempty"`
+	X            int32   `json:"x,omitempty"`
+	Y            int32   `json:"y,omitempty"`
+	Width        uint16  `json:"width,omitempty"`
+	Height       uint16  `json:"height,omitempty"`
+	Pressure     float32 `json:"pressure,omitempty"`
+	ActionButton int32   `json:"action_button,omitempty"`
+	Buttons      int32   `json:"buttons,omitempty"`
+	Keycode      int32   `json:"keycode,omitempty"`
+	Repeat       int32   `json:"repeat,omitempty"`
+	MetaState    int32   `json:"meta_state,omitempty"`
+	Text         string  `json:"text,omitempty"`
+	HScroll      float32 `json:"h_scroll,omitempty"`
+	VScroll      float32 `json:"v_scroll,omitempty"`
+	CreditSeq    uint64  `json:"credit_seq,omitempty"` // piggybacked cumulative video credit
+}
+
+// AckMessage is the JSON body of RecordAck (h2c input ack / echo reply, or c2h
+// cumulative video credit ack).
+type AckMessage struct {
+	ID        uint64        `json:"id,omitempty"`
+	Seq       uint64        `json:"seq,omitempty"`
+	OK        bool          `json:"ok"`
+	Code      envelope.Code `json:"code,omitempty"`
+	Message   string        `json:"message,omitempty"`
+	Coalesced bool          `json:"coalesced,omitempty"`
+	EchoNonce uint64        `json:"echo_nonce,omitempty"`
+}
+
+// ControlMessage is the JSON body of RecordControl (c2h).
+type ControlMessage struct {
+	Op    string `json:"op"` // "stream" | "shot" | "credit" | "echo"
+	Fresh bool   `json:"fresh,omitempty"`
+	Seq   uint64 `json:"seq,omitempty"`
+	Nonce uint64 `json:"nonce,omitempty"`
+}
+
+// EndMessage is the JSON body of RecordEnd (h2c).
+type EndMessage struct {
+	Code    envelope.Code `json:"code"`
+	Message string        `json:"message,omitempty"`
+}
+
+// RawRecord is one framed device-slot-screen/1 record on the wire.
+type RawRecord struct {
+	Type RecordType
+	Body []byte
+}
+
+// WriteRawRecord writes one length-prefixed record to w in a single Write call.
+func WriteRawRecord(w io.Writer, typ RecordType, body []byte) error {
+	total := 1 + len(body)
+	if total > maxWireRecordBytes {
+		return fmt.Errorf("screen wire record too large (%d bytes)", total)
+	}
+	buf := make([]byte, 4+total)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(total))
+	buf[4] = byte(typ)
+	copy(buf[5:], body)
+	_, err := w.Write(buf)
+	return err
+}
+
+// ReadRawRecord reads one length-prefixed record from r.
+func ReadRawRecord(r io.Reader) (RawRecord, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return RawRecord{}, err
+	}
+	total := binary.BigEndian.Uint32(lenBuf[:])
+	if total < 1 || total > maxWireRecordBytes {
+		return RawRecord{}, fmt.Errorf("invalid screen wire record length %d", total)
+	}
+	var tbuf [1]byte
+	if _, err := io.ReadFull(r, tbuf[:]); err != nil {
+		return RawRecord{}, err
+	}
+	typ := RecordType(tbuf[0])
+	bodyLen := total - 1
+	if typ != RecordVideo && bodyLen > maxControlRecordBody {
+		return RawRecord{}, fmt.Errorf("control record type 0x%02x length %d exceeds limit %d", typ, bodyLen, maxControlRecordBody)
+	}
+	body := make([]byte, bodyLen)
+	if bodyLen > 0 {
+		if _, err := io.ReadFull(r, body); err != nil {
+			return RawRecord{}, err
+		}
+	}
+	return RawRecord{Type: typ, Body: body}, nil
+}
+
+// WriteJSONRecord marshals v and writes it as a length-prefixed wire record.
+func WriteJSONRecord(w io.Writer, typ RecordType, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return WriteRawRecord(w, typ, raw)
+}
+
+// WriteVideoRecord encodes and writes one RecordVideo in a single write.
+func WriteVideoRecord(w io.Writer, f VideoFrame) error {
+	total := 1 + videoHeaderSize + len(f.AnnexB)
+	if total > maxWireRecordBytes {
+		return fmt.Errorf("video wire record too large (%d bytes)", total)
+	}
+	buf := make([]byte, 4+total)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(total))
+	buf[4] = byte(RecordVideo)
+	binary.BigEndian.PutUint32(buf[5:9], f.Epoch)
+	binary.BigEndian.PutUint64(buf[9:17], f.Seq)
+	binary.BigEndian.PutUint64(buf[17:25], f.PTS)
+	buf[25] = f.Flags
+	binary.BigEndian.PutUint32(buf[26:30], f.CaptureAgeMs)
+	copy(buf[30:], f.AnnexB)
+	_, err := w.Write(buf)
+	return err
+}
+
+// DecodeVideoRecord decodes the body of a RecordVideo.
+func DecodeVideoRecord(body []byte) (VideoFrame, error) {
+	if len(body) < videoHeaderSize {
+		return VideoFrame{}, fmt.Errorf("short video record body (%d bytes)", len(body))
+	}
+	return VideoFrame{
+		Epoch:        binary.BigEndian.Uint32(body[0:4]),
+		Seq:          binary.BigEndian.Uint64(body[4:12]),
+		PTS:          binary.BigEndian.Uint64(body[12:20]),
+		Flags:        body[20],
+		CaptureAgeMs: binary.BigEndian.Uint32(body[21:25]),
+		AnnexB:       body[25:],
+	}, nil
+}
+
+// DecodeJSONRecord decodes a JSON wire record body strictly.
+func DecodeJSONRecord(body []byte, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+var namedKeycodes = map[string]int32{
+	"HOME":        3,
+	"BACK":        4,
+	"CALL":        5,
+	"ENDCALL":     6,
+	"DPAD_UP":     19,
+	"DPAD_DOWN":   20,
+	"DPAD_LEFT":   21,
+	"DPAD_RIGHT":  22,
+	"DPAD_CENTER": 23,
+	"VOLUME_UP":   24,
+	"VOLUME_DOWN": 25,
+	"POWER":       26,
+	"CAMERA":      27,
+	"CLEAR":       28,
+	"TAB":         61,
+	"SPACE":       62,
+	"ENTER":       66,
+	"DEL":         67,
+	"BACKSPACE":   67,
+	"MENU":        82,
+	"SEARCH":      84,
+	"MEDIA_PLAY":  126,
+	"MEDIA_PAUSE": 127,
+	"ESCAPE":      111,
+	"ESC":         111,
+	"FORWARD_DEL": 112,
+	"MOVE_HOME":   122,
+	"MOVE_END":    123,
+	"APP_SWITCH":  187,
+	"RECENTS":     187,
+	"SLEEP":       223,
+	"WAKEUP":      224,
+}
+
+// ParseKeycode parses either a positive Android KeyEvent numeric code or a
+// symbolic key name (with or without the KEYCODE_ prefix, case-insensitive).
+func ParseKeycode(raw string) (int32, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, envelope.New(envelope.CodeInvalidInput, "keycode must be non-empty")
+	}
+	if n, err := strconv.ParseInt(s, 10, 32); err == nil {
+		if n < 0 || n > 10000 {
+			return 0, envelope.New(envelope.CodeInvalidInput, "keycode %d out of valid Android range 0..10000", n)
+		}
+		return int32(n), nil
+	}
+	up := strings.ToUpper(s)
+	up = strings.TrimPrefix(up, "KEYCODE_")
+	if code, ok := namedKeycodes[up]; ok {
+		return code, nil
+	}
+	return 0, envelope.New(envelope.CodeInvalidInput, "unknown keycode %q (pass an Android integer keycode or name such as BACK, HOME, ENTER, POWER, DEL)", raw)
+}

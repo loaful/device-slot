@@ -454,6 +454,48 @@ func ParseWebViewDevToolsPID(service string) (int, bool) {
 	return n, true
 }
 
+// ValidateScrcpySCID enforces that scid is a positive 31-bit value matching
+// scrcpy-server's non-negative int32 SCID range (1..0x7fffffff).
+func ValidateScrcpySCID(scid uint32) error {
+	if scid == 0 || scid > 0x7fffffff {
+		return fmt.Errorf("invalid scrcpy scid 0x%08x: must be in 0x00000001..0x7fffffff", scid)
+	}
+	return nil
+}
+
+// ParseScrcpySCID parses an 8-character lowercase hex 31-bit SCID.
+func ParseScrcpySCID(hexStr string) (uint32, error) {
+	if len(hexStr) != 8 {
+		return 0, fmt.Errorf("invalid scrcpy scid %q: must be 8 lowercase hex digits", hexStr)
+	}
+	for i := 0; i < len(hexStr); i++ {
+		c := hexStr[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return 0, fmt.Errorf("invalid scrcpy scid %q: must be lowercase hex", hexStr)
+		}
+	}
+	n, err := strconv.ParseUint(hexStr, 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid scrcpy scid %q: %w", hexStr, err)
+	}
+	scid := uint32(n)
+	if err := ValidateScrcpySCID(scid); err != nil {
+		return 0, err
+	}
+	return scid, nil
+}
+
+// FormatScrcpyAbstractSocket formats the exact host-internal scrcpy abstract
+// socket service string (`localabstract:scrcpy_<8-hex>`). Callers are NEVER
+// allowed to open this service via AuthorizeDeviceService; only HostBridge's
+// typed host-internal OpenScrcpySocket uses it (v0.5.0 spec §3.1).
+func FormatScrcpyAbstractSocket(scid uint32) (string, error) {
+	if err := ValidateScrcpySCID(scid); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("localabstract:scrcpy_%08x", scid), nil
+}
+
 func isAllowedShellService(s string) bool {
 	if strings.ContainsRune(s, '\x00') {
 		return false

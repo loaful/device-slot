@@ -61,6 +61,26 @@ func (m *Manager) verifyReverseClean(ctx context.Context, serial string) error {
 	return m.VerifyReverseClean(vctx, serial)
 }
 
+func (m *Manager) verifyScreenClean(ctx context.Context, stateDir, serial string) error {
+	journals, err := store.ReadScreenJournalsForSerial(stateDir, serial)
+	if err != nil {
+		return err
+	}
+	if len(journals) == 0 {
+		return nil
+	}
+	if m.VerifyScreenClean == nil {
+		return envelope.New(
+			envelope.CodeCleanupPending,
+			"slot %s has unreconciled screen journal(s) and screen cleanup verification is unavailable",
+			serial,
+		)
+	}
+	vctx, cancel := context.WithTimeout(ctx, reverseVerifyTimeout)
+	defer cancel()
+	return m.VerifyScreenClean(vctx, stateDir, serial)
+}
+
 // reconcileBeforeAcquire performs two serialized pre-grant reconciliations
 // WITHOUT holding pool.lock across IPC or ADB network I/O (S2, S3, S5):
 //  1. For any expired scoped candidate whose holder PID is still alive, invokes
@@ -175,6 +195,9 @@ func (m *Manager) reconcileBeforeAcquire(
 		if err := m.verifyReverseClean(ctx, snapItem.serial); err != nil {
 			continue
 		}
+		if err := m.verifyScreenClean(ctx, env.StateDir, snapItem.serial); err != nil {
+			continue
+		}
 		eh, lerr := lock.Acquire(ctx, env.StateDir, m.lockTimeout())
 		if lerr != nil {
 			return lerr
@@ -196,6 +219,10 @@ func (m *Manager) reconcileBeforeAcquire(
 						_ = eh.Release()
 						return delErr
 					}
+				}
+				if delErr := store.DeleteScreenJournalsForSerial(env.StateDir, snapItem.serial); delErr != nil {
+					_ = eh.Release()
+					return delErr
 				}
 				if stillRaw {
 					if delErr := store.DeleteLease(env.StateDir, snapItem.serial); delErr != nil {

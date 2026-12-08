@@ -1,0 +1,1118 @@
+package screen
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/store"
+)
+
+const (
+	// DefaultConnectTimeout bounds each phase of the scrcpy connect handshake
+	// (dummy byte on #1, connect #2, device meta + codec + session meta on #1).
+	DefaultConnectTimeout = 3 * time.Second
+)
+
+// SessionConfig configures one host-managed scrcpy-server v5.0.1 screen session.
+type SessionConfig struct {
+	Bridge   *adbbridge.HostBridge
+	StateDir string
+	Rights   Rights
+	Path     PathClass
+	Encoder  EncoderOptions
+
+	// Optional overrides for deterministic tests.
+	Now                 func() time.Time
+	ConnectTimeout      time.Duration
+	TeardownTimeout     time.Duration
+	MaxGOPBytes         int
+	InitialCreditWindow int
+	// OnAfterJournal, if set in tests, runs right after write-ahead journal
+	// persistence and before pushing the jar (for crash-during-upload tests).
+	OnAfterJournal func(rec store.ScreenJournalRecord) error
+	// OnAfterPush, if set in tests, runs right after push+read-back and before
+	// launching the wrapper.
+	OnAfterPush func(rec store.ScreenJournalRecord) error
+}
+
+type subscriberEvent struct {
+	hello *HelloMessage
+	video *VideoFrame
+	end   *EndMessage
+}
+
+// Subscriber receives framed device-slot-screen/1 events from a Session with
+// independent shallow producer queuing and RTT-sized wire credit enforcement.
+type Subscriber struct {
+	id         uint64
+	session    *Session
+	shotOnly   bool
+	freshEpoch uint32 // >0 when waiting for a fresh epoch before completing shot
+
+	credits *CreditWindow
+
+	mu               sync.Mutex
+	closed           bool
+	awaitingKeyframe bool
+	minEpoch         uint32
+	queue            []subscriberEvent // shallow producer queue (cap ProducerQueueCapacity for live frames)
+	notify           chan struct{}
+	droppedCount     uint64
+}
+
+// Events returns a channel signaled whenever events are queued or closed.
+func (sub *Subscriber) Events() <-chan struct{} { return sub.notify }
+
+// NextEvent pops the next queued event, or returns (zero, false) when closed.
+// Video frames are charged to the wire credit window upon pop (wire send) so
+// unsent frames dropped from the shallow producer queue never leak credits.
+func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
+	for {
+		sub.mu.Lock()
+		if len(sub.queue) > 0 {
+			ev := sub.queue[0]
+			sub.queue = sub.queue[1:]
+			if ev.video != nil {
+				sub.credits.OnSend(ev.video.Seq)
+			}
+			sub.mu.Unlock()
+			return ev, true
+		}
+		if sub.closed {
+			sub.mu.Unlock()
+			return subscriberEvent{}, false
+		}
+		sub.mu.Unlock()
+
+		select {
+		case <-sub.notify:
+		case <-ctx.Done():
+			return subscriberEvent{}, false
+		}
+	}
+}
+
+// OnCredit advances this subscriber's cumulative video credit window.
+func (sub *Subscriber) OnCredit(seq uint64) {
+	sub.credits.OnCredit(seq)
+}
+
+// UpdateRTT updates this subscriber's RTT-sized credit window.
+func (sub *Subscriber) UpdateRTT(rtt time.Duration) int {
+	return sub.credits.UpdateRTT(rtt)
+}
+
+// DroppedFrames returns the number of frames dropped due to credit/queue pressure.
+func (sub *Subscriber) DroppedFrames() uint64 {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.droppedCount
+}
+
+func (sub *Subscriber) enqueueControl(ev subscriberEvent) {
+	sub.mu.Lock()
+	if sub.closed {
+		sub.mu.Unlock()
+		return
+	}
+	sub.queue = append(sub.queue, ev)
+	sub.mu.Unlock()
+	select {
+	case sub.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (sub *Subscriber) closeWithEnd(end *EndMessage) {
+	sub.mu.Lock()
+	if sub.closed {
+		sub.mu.Unlock()
+		return
+	}
+	if end != nil {
+		sub.queue = append(sub.queue, subscriberEvent{end: end})
+	}
+	sub.closed = true
+	sub.mu.Unlock()
+	select {
+	case sub.notify <- struct{}{}:
+	default:
+	}
+}
+
+// Session is one host-managed scrcpy-server v5.0.1 session bound to one
+// HostBridge lease generation (v0.5.0 spec §3.2).
+type Session struct {
+	cfg     SessionConfig
+	bridge  *adbbridge.HostBridge
+	meta    adbbridge.LeaseMeta
+	rights  Rights
+	encoder EncoderOptions
+	scid    uint32
+	scidHex string
+	jarPath string
+	journal store.ScreenJournalRecord
+	nowFn   func() time.Time
+
+	deviceName string
+
+	wrapperStream io.ReadWriteCloser
+	videoStream   io.ReadWriteCloser
+	controlStream io.ReadWriteCloser
+	ctrlWriter    *ControlWriter
+
+	unregBarrier func()
+
+	mu             sync.Mutex
+	gop            *GOPCache
+	subs           map[uint64]*Subscriber
+	nextSubID      uint64
+	lastResetVideo time.Time
+	resetCount     uint64
+	barrierClosed  bool
+	endCode        envelope.Code
+	endMsg         string
+
+	done        chan struct{}
+	pumpDone    chan struct{}
+	wrapperDone chan struct{}
+	closeOnce   sync.Once
+	closeErr    error
+	closed      atomic.Bool
+}
+
+// StartSession launches a verified scrcpy-server v5.0.1 session for cfg.Bridge
+// following every step of v0.5.0 spec §3.2:
+//  1. Admission (active lease, valid rights, clamped encoder options, not cleanup_pending).
+//  2. Write-ahead journal persisted before any device side effect.
+//  3. Embedded jar SHA-256 verification -> sync: push -> sync: read-back verification.
+//  4. Host-built shell: wrapper launch holding stdin open.
+//  5. Exact connect order: #1 -> dummy byte (3s) -> #2 -> device meta + h264 + session meta on #1 (3s).
+//  6. Video pump + epoch/config/GOP cache + control single-writer.
+func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
+	if cfg.Bridge == nil {
+		return nil, envelope.New(envelope.CodeInternal, "screen session requires a HostBridge")
+	}
+	if !ValidRights(cfg.Rights) {
+		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "invalid or missing screen rights %q", cfg.Rights)
+	}
+	if err := cfg.Bridge.CheckActive(); err != nil {
+		return nil, err
+	}
+	if cfg.Bridge.CleanupPending() {
+		return nil, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", cfg.Bridge.LeaseInfo().Serial)
+	}
+	meta := cfg.Bridge.LeaseInfo()
+
+	// Refuse new screen sessions if cleanup_pending or unreconciled screen
+	// journals exist for this serial (v0.5.0 spec §3.2 step 9).
+	if cfg.StateDir != "" {
+		markers, err := store.ReadCleanupPending(cfg.StateDir)
+		if err != nil {
+			return nil, err
+		}
+		if rec, parked := markers[meta.Serial]; parked {
+			return nil, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", meta.Serial, rec.Detail)
+		}
+		existingJournals, err := store.ReadScreenJournalsForSerial(cfg.StateDir, meta.Serial)
+		if err != nil {
+			return nil, err
+		}
+		if len(existingJournals) > 0 {
+			return nil, envelope.New(
+				envelope.CodeCleanupPending,
+				"slot %s has %d unreconciled screen journal(s); reconcile or unpark before starting a new screen session",
+				meta.Serial, len(existingJournals),
+			)
+		}
+	}
+
+	pathClass := cfg.Path
+	if pathClass == "" {
+		pathClass = PathDirect
+	}
+	enc, err := ResolveEncoderOptions(pathClass, cfg.Encoder)
+	if err != nil {
+		return nil, err
+	}
+
+	jarBytes, err := VerifyEmbeddedJar()
+	if err != nil {
+		return nil, err
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	connectTimeout := cfg.ConnectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = DefaultConnectTimeout
+	}
+	teardownTimeout := cfg.TeardownTimeout
+	if teardownTimeout <= 0 {
+		teardownTimeout = DefaultTeardownTimeout
+	}
+	cfg.ConnectTimeout = connectTimeout
+	cfg.TeardownTimeout = teardownTimeout
+
+	scid, err := randomSCID()
+	if err != nil {
+		return nil, err
+	}
+	scidHex := fmt.Sprintf("%08x", scid)
+	jarPath := JarPathFor(meta.Fence, scidHex)
+
+	journal := store.ScreenJournalRecord{
+		LeaseID:   meta.LeaseID,
+		Fence:     meta.Fence,
+		SCID:      scidHex,
+		JarPath:   jarPath,
+		StartedAt: nowFn().UTC().Format(time.RFC3339),
+	}
+
+	// Step 2: write-ahead journal BEFORE any device side effect.
+	if cfg.StateDir != "" {
+		if err := store.RecordScreenJournal(cfg.StateDir, meta.Serial, journal); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.OnAfterJournal != nil {
+		if err := cfg.OnAfterJournal(journal); err != nil {
+			return nil, err
+		}
+	}
+
+	s := &Session{
+		cfg:      cfg,
+		bridge:   cfg.Bridge,
+		meta:     meta,
+		rights:   cfg.Rights,
+		encoder:  enc,
+		scid:     scid,
+		scidHex:  scidHex,
+		jarPath:  jarPath,
+		journal:  journal,
+		nowFn:    nowFn,
+		subs:     map[uint64]*Subscriber{},
+		done:     make(chan struct{}),
+		pumpDone: make(chan struct{}),
+	}
+
+	abortCleanup := func(cause error) (*Session, error) {
+		_ = s.abortAndCleanDevice()
+		return nil, cause
+	}
+
+	// Step 3: push verified jar via sync: and read back size + SHA-256.
+	if err := pushAndVerifyJar(ctx, cfg.Bridge, jarPath, jarBytes); err != nil {
+		return abortCleanup(err)
+	}
+	if cfg.OnAfterPush != nil {
+		if err := cfg.OnAfterPush(journal); err != nil {
+			return abortCleanup(err)
+		}
+	}
+
+	// Step 4: launch host-built shell: wrapper holding stdin open.
+	wrapperCmd, err := BuildLaunchWrapperCommand(jarPath, scidHex, enc)
+	if err != nil {
+		return abortCleanup(err)
+	}
+	wrapperStream, err := cfg.Bridge.OpenHostShell(ctx, wrapperCmd)
+	if err != nil {
+		return abortCleanup(envelope.New(envelope.CodeInternal, "launch scrcpy-server wrapper: %v", err))
+	}
+	s.wrapperStream = wrapperStream
+
+	wrapperExited := make(chan struct{})
+	s.wrapperDone = wrapperExited
+	go s.watchWrapperOutput(wrapperStream, wrapperExited)
+
+	// Step 5: exact connect order (spec §3.2 step 5):
+	//  a) Connect #1 (video) to localabstract:scrcpy_<scid> with retry while server binds.
+	videoStream, err := s.dialScrcpyWithRetry(ctx, connectTimeout, wrapperExited)
+	if err != nil {
+		return abortCleanup(envelope.New(envelope.CodeInternal, "connect scrcpy video socket #1: %v", err))
+	}
+	s.videoStream = videoStream
+
+	//  b) Read exact 1-byte dummy byte on #1 (bounded at 3 s).
+	if err := runWithTimeout(ctx, connectTimeout, func() { _ = videoStream.Close() }, func() error {
+		return ReadScrcpyDummyByte(videoStream)
+	}); err != nil {
+		return abortCleanup(envelope.New(envelope.CodeInternal, "scrcpy video socket #1 dummy byte failed: %v", err))
+	}
+
+	//  c) Connect #2 (control) immediately.
+	ctrlCtx, ctrlCancel := context.WithTimeout(ctx, connectTimeout)
+	controlStream, err := cfg.Bridge.OpenScrcpySocket(ctrlCtx, scid)
+	ctrlCancel()
+	if err != nil {
+		return abortCleanup(envelope.New(envelope.CodeInternal, "connect scrcpy control socket #2: %v", err))
+	}
+	s.controlStream = controlStream
+
+	//  d) Within 3 s, read and validate v5 device meta + h264 codec header + initial session meta on #1.
+	var (
+		devName      string
+		initW, initH uint32
+	)
+	if err := runWithTimeout(ctx, connectTimeout, func() { _ = videoStream.Close() }, func() error {
+		var serr error
+		devName, initW, initH, serr = ReadScrcpyVideoStartup(videoStream)
+		return serr
+	}); err != nil {
+		return abortCleanup(envelope.New(envelope.CodeInternal, "scrcpy v5 video header validation failed: %v", err))
+	}
+
+	s.deviceName = devName
+	s.gop = NewGOPCache(initW, initH, cfg.MaxGOPBytes)
+	s.ctrlWriter = NewControlWriter(controlStream)
+
+	// Register synchronous Phase-1 revocation barrier hook on HostBridge so
+	// Revoke closes media/input lanes and guarantees zero newly admitted host
+	// writes after the barrier returns (v0.5.0 spec §3.2 step 9).
+	s.unregBarrier = cfg.Bridge.RegisterBarrierHook(func() {
+		s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
+	})
+
+	go drainDeviceMessages(controlStream)
+	go s.pumpVideo()
+	go s.watchBridgeDone()
+
+	return s, nil
+}
+
+func (s *Session) watchWrapperOutput(r io.Reader, exited chan struct{}) {
+	defer close(exited)
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if pidStr, ok := strings.CutPrefix(line, "DS_SCREEN_PID="); ok {
+			if pid, err := strconv.Atoi(strings.TrimSpace(pidStr)); err == nil && pid > 0 {
+				if s.cfg.StateDir != "" {
+					_ = store.UpdateScreenJournalPID(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex, pid)
+				}
+			}
+		}
+	}
+}
+
+func (s *Session) dialScrcpyWithRetry(ctx context.Context, timeout time.Duration, wrapperExited <-chan struct{}) (io.ReadWriteCloser, error) {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	backoff := 15 * time.Millisecond
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if lastErr == nil {
+				lastErr = context.DeadlineExceeded
+			}
+			return nil, lastErr
+		}
+		dctx, cancel := context.WithTimeout(ctx, remaining)
+		conn, err := s.bridge.OpenScrcpySocket(dctx, s.scid)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if s.bridge.IsRevoked() {
+			return nil, err
+		}
+		select {
+		case <-wrapperExited:
+			return nil, fmt.Errorf("scrcpy-server wrapper exited before listening (%w)", lastErr)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
+func runWithTimeout(ctx context.Context, timeout time.Duration, onTimeout func(), fn func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- fn()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		if onTimeout != nil {
+			onTimeout()
+		}
+		<-done
+		return context.DeadlineExceeded
+	case <-ctx.Done():
+		if onTimeout != nil {
+			onTimeout()
+		}
+		<-done
+		return ctx.Err()
+	}
+}
+
+func randomSCID() (uint32, error) {
+	var b [4]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, envelope.New(envelope.CodeInternal, "generate scrcpy scid: %v", err)
+		}
+		v := binary.BigEndian.Uint32(b[:]) & 0x7fffffff
+		if v != 0 {
+			return v, nil
+		}
+	}
+}
+
+// Info returns the current HelloMessage metadata for this session.
+func (s *Session) Info() HelloMessage {
+	s.mu.Lock()
+	epoch, w, h := s.gop.State()
+	s.mu.Unlock()
+	initCredits := uint32(defaultCreditWindow)
+	if s.cfg.InitialCreditWindow > 0 {
+		initCredits = uint32(s.cfg.InitialCreditWindow)
+	}
+	return HelloMessage{
+		Protocol:       WireProtocol,
+		Rights:         s.rights,
+		Codec:          "h264",
+		Epoch:          epoch,
+		Width:          w,
+		Height:         h,
+		DeviceName:     s.deviceName,
+		InitialCredits: initCredits,
+	}
+}
+
+// SCID returns the 8-hex-digit session SCID.
+func (s *Session) SCID() string { return s.scidHex }
+
+// JarPath returns the device jar path used by this session.
+func (s *Session) JarPath() string { return s.jarPath }
+
+// Encoder returns the resolved clamped encoder options.
+func (s *Session) Encoder() EncoderOptions { return s.encoder }
+
+// ResetVideoCount returns the total number of host RESET_VIDEO messages sent.
+func (s *Session) ResetVideoCount() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resetCount
+}
+
+// Done is closed once the session's video pump terminates or teardown starts.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// Subscribe attaches a new video subscriber. When shotOnly is true, the
+// subscriber receives the current-epoch cached GOP (or waits for a fresh epoch
+// when fresh is true or cache is invalid) and then receives RecordEnd{code:"ok"}.
+func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
+	s.mu.Lock()
+	if s.barrierClosed {
+		code := s.endCode
+		if code == "" {
+			code = envelope.CodePreempted
+		}
+		s.mu.Unlock()
+		return nil, envelope.New(code, "screen session is closed")
+	}
+	s.nextSubID++
+	id := s.nextSubID
+	initWin := s.cfg.InitialCreditWindow
+	if initWin <= 0 {
+		initWin = defaultCreditWindow
+	}
+	sub := &Subscriber{
+		id:       id,
+		session:  s,
+		shotOnly: shotOnly,
+		credits:  NewCreditWindow(initWin, s.encoder.MaxFPS),
+		notify:   make(chan struct{}, 1),
+	}
+
+	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
+	hello := HelloMessage{
+		Protocol:       WireProtocol,
+		Rights:         s.rights,
+		Codec:          "h264",
+		Epoch:          epoch,
+		Width:          w,
+		Height:         h,
+		DeviceName:     s.deviceName,
+		InitialCredits: uint32(initWin),
+	}
+
+	needReset := false
+	now := s.nowFn()
+
+	if shotOnly {
+		if !fresh && snapValid {
+			// Serve directly from contiguous current-epoch GOP cache!
+			sub.enqueueControl(subscriberEvent{hello: &hello})
+			for _, f := range snapFrames {
+				flags := FlagVideoSnapshot
+				if f.KeyFrame {
+					flags |= FlagVideoKeyFrame
+				}
+				ageMs := ageMillis(now, f.CapturedAt)
+				vf := VideoFrame{
+					Epoch:        f.Epoch,
+					Seq:          f.Seq,
+					PTS:          f.PTS,
+					Flags:        flags,
+					CaptureAgeMs: ageMs,
+					AnnexB:       f.AnnexB,
+				}
+				sub.enqueueControl(subscriberEvent{video: &vf})
+			}
+			sub.closeWithEnd(&EndMessage{Code: "ok"})
+			s.mu.Unlock()
+			return sub, nil
+		}
+		// Need a fresh epoch (either --fresh or invalid GOP cache).
+		sub.awaitingKeyframe = true
+		if fresh {
+			sub.freshEpoch = epoch + 1
+			sub.minEpoch = epoch + 1
+		}
+		s.subs[id] = sub
+		needReset = true
+		s.mu.Unlock()
+		if needReset {
+			s.requestResetVideo()
+		}
+		return sub, nil
+	}
+
+	// Live stream subscriber.
+	sub.enqueueControl(subscriberEvent{hello: &hello})
+	if snapValid {
+		// Deliver contiguous cached GOP immediately so static screens render
+		// without waiting for a new encoder frame (v0.5.0 spec §3.2 step 6).
+		for _, f := range snapFrames {
+			flags := uint8(0)
+			if f.KeyFrame {
+				flags |= FlagVideoKeyFrame
+			}
+			vf := VideoFrame{
+				Epoch:        f.Epoch,
+				Seq:          f.Seq,
+				PTS:          f.PTS,
+				Flags:        flags,
+				CaptureAgeMs: ageMillis(now, f.CapturedAt),
+				AnnexB:       f.AnnexB,
+			}
+			sub.enqueueControl(subscriberEvent{video: &vf})
+		}
+		sub.awaitingKeyframe = false
+	} else {
+		// Cache invalid: wait for fresh keyframe (with prepended config) and
+		// trigger rate-limited RESET_VIDEO.
+		sub.awaitingKeyframe = true
+		needReset = true
+	}
+	s.subs[id] = sub
+	s.mu.Unlock()
+
+	if needReset {
+		s.requestResetVideo()
+	}
+	return sub, nil
+}
+
+// Unsubscribe detaches sub from the session and releases any pressed inputs
+// held by sub's client ID while the generation is still active.
+func (s *Session) Unsubscribe(sub *Subscriber) {
+	if sub == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.subs, sub.id)
+	barrierClosed := s.barrierClosed
+	s.mu.Unlock()
+	sub.closeWithEnd(nil)
+	if !barrierClosed && s.ctrlWriter != nil {
+		s.ctrlWriter.ReleaseClientInputs(sub.id)
+	}
+}
+
+// ReleaseClientInputs releases any pressed pointers and keys held by clientID
+// while the lease generation is still active (used for input-only connections).
+func (s *Session) ReleaseClientInputs(clientID uint64) {
+	s.mu.Lock()
+	barrierClosed := s.barrierClosed
+	s.mu.Unlock()
+	if !barrierClosed && s.ctrlWriter != nil {
+		s.ctrlWriter.ReleaseClientInputs(clientID)
+	}
+}
+
+// HandleInput validates and injects one caller InputMessage for clientID
+// (enforcing rights, monotonic id, active geometry epoch, opcode allowlist,
+// reliable DOWN/UP/CANCEL, per-(pointer,epoch) MOVE coalescing, and single
+// control-socket writer ack semantics).
+func (s *Session) HandleInput(clientID uint64, lastID uint64, msg InputMessage) (AckMessage, uint64) {
+	s.mu.Lock()
+	if s.barrierClosed {
+		code := s.endCode
+		if code == "" {
+			code = envelope.CodePreempted
+		}
+		s.mu.Unlock()
+		return AckMessage{ID: msg.ID, OK: false, Code: code, Message: "screen session is closed"}, lastID
+	}
+	epoch, w, h := s.gop.State()
+	sub := s.subs[clientID]
+	s.mu.Unlock()
+
+	if msg.CreditSeq > 0 && sub != nil {
+		sub.OnCredit(msg.CreditSeq)
+	}
+
+	opcode, payload, isMove, touchAct, ptrState, keyAct, err := ValidateAndEncodeInput(msg, s.rights, lastID, epoch, w, h)
+	if err != nil {
+		ae := envelope.As(err)
+		return AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message}, lastID
+	}
+	newLastID := msg.ID
+
+	var (
+		coalesced bool
+		werr      error
+	)
+	switch {
+	case opcode == ScrcpyTypeInjectTouchEvent && isMove:
+		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
+		coalesced, werr = s.ctrlWriter.EnqueueMove(msg.PointerID, msg.Epoch, payload)
+	case opcode == ScrcpyTypeInjectTouchEvent:
+		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
+		werr = s.ctrlWriter.EnqueueTouchReliable(msg.PointerID, msg.Epoch, payload)
+	case opcode == ScrcpyTypeInjectKeycode:
+		s.ctrlWriter.TrackKey(clientID, keyAct, msg.Keycode, msg.MetaState)
+		werr = s.ctrlWriter.EnqueueReliable(payload)
+	default:
+		werr = s.ctrlWriter.EnqueueReliable(payload)
+	}
+
+	if werr != nil {
+		ae := envelope.As(werr)
+		return AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message}, newLastID
+	}
+	return AckMessage{ID: msg.ID, OK: true, Coalesced: coalesced}, newLastID
+}
+
+// requestResetVideo sends a host-only RESET_VIDEO on the control socket,
+// rate-limited to at most once per second (v0.5.0 spec §3.2 step 6 & 7).
+func (s *Session) requestResetVideo() {
+	s.mu.Lock()
+	if s.barrierClosed {
+		s.mu.Unlock()
+		return
+	}
+	now := s.nowFn()
+	if !s.lastResetVideo.IsZero() && now.Sub(s.lastResetVideo) < ResetVideoMinInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastResetVideo = now
+	s.resetCount++
+	cw := s.ctrlWriter
+	s.mu.Unlock()
+
+	if cw != nil {
+		go func() {
+			_ = cw.EnqueueHostResetVideo()
+		}()
+	}
+}
+
+func (s *Session) pumpVideo() {
+	defer close(s.pumpDone)
+	defer func() {
+		s.mu.Lock()
+		closed := s.barrierClosed
+		s.mu.Unlock()
+		if !closed {
+			s.RevokeDataBarrier(envelope.CodeSlotOffline, "scrcpy video stream ended")
+		}
+	}()
+
+	for {
+		pkt, err := ReadScrcpyStreamPacket(s.videoStream)
+		if err != nil {
+			return
+		}
+		now := s.nowFn()
+
+		if pkt.IsSession {
+			s.mu.Lock()
+			newEpoch := s.gop.OnSessionMeta(pkt.Width, pkt.Height)
+			hello := HelloMessage{
+				Protocol:   WireProtocol,
+				Rights:     s.rights,
+				Codec:      "h264",
+				Epoch:      newEpoch,
+				Width:      pkt.Width,
+				Height:     pkt.Height,
+				DeviceName: s.deviceName,
+			}
+			for _, sub := range s.subs {
+				sub.mu.Lock()
+				sub.awaitingKeyframe = true
+				if !sub.shotOnly {
+					hcopy := hello
+					sub.queue = append(sub.queue, subscriberEvent{hello: &hcopy})
+				}
+				sub.mu.Unlock()
+				select {
+				case sub.notify <- struct{}{}:
+				default:
+				}
+			}
+			s.mu.Unlock()
+			continue
+		}
+
+		if pkt.IsConfig {
+			s.mu.Lock()
+			epoch, epochChanged, seq := s.gop.OnConfig(pkt.Data)
+			_, w, h := s.gop.State()
+			var hello *HelloMessage
+			if epochChanged {
+				hello = &HelloMessage{
+					Protocol:   WireProtocol,
+					Rights:     s.rights,
+					Codec:      "h264",
+					Epoch:      epoch,
+					Width:      w,
+					Height:     h,
+					DeviceName: s.deviceName,
+				}
+			}
+			cfgBytes := s.gop.Config()
+			for _, sub := range s.subs {
+				if sub.shotOnly {
+					continue
+				}
+				sub.mu.Lock()
+				if hello != nil {
+					hcopy := *hello
+					sub.queue = append(sub.queue, subscriberEvent{hello: &hcopy})
+					sub.awaitingKeyframe = true
+				}
+				// Emit explicit config frame for consumers expecting config records
+				// in addition to keyframe-prepended config.
+				if !sub.awaitingKeyframe && sub.credits.InFlight()+countQueuedVideo(sub.queue) < sub.credits.Window() {
+					vf := VideoFrame{
+						Epoch:  epoch,
+						Seq:    seq,
+						PTS:    0,
+						Flags:  FlagVideoConfig,
+						AnnexB: cfgBytes,
+					}
+					sub.queue = append(sub.queue, subscriberEvent{video: &vf})
+				}
+				sub.mu.Unlock()
+				select {
+				case sub.notify <- struct{}{}:
+				default:
+				}
+			}
+			s.mu.Unlock()
+			continue
+		}
+
+		// Regular video frame (keyframe or delta).
+		s.mu.Lock()
+		frame, accepted := s.gop.OnFrame(pkt.PTS, pkt.IsKeyFrame, pkt.Data, now)
+		if !accepted {
+			s.mu.Unlock()
+			s.requestResetVideo()
+			continue
+		}
+		_, w, h := s.gop.State()
+		needReset := false
+		var completedShots []*Subscriber
+
+		for _, sub := range s.subs {
+			if sub.shotOnly {
+				if !frame.KeyFrame {
+					continue
+				}
+				if sub.minEpoch > 0 && frame.Epoch < sub.minEpoch {
+					continue
+				}
+				hello := HelloMessage{
+					Protocol:   WireProtocol,
+					Rights:     s.rights,
+					Codec:      "h264",
+					Epoch:      frame.Epoch,
+					Width:      w,
+					Height:     h,
+					DeviceName: s.deviceName,
+				}
+				vf := VideoFrame{
+					Epoch:        frame.Epoch,
+					Seq:          frame.Seq,
+					PTS:          frame.PTS,
+					Flags:        FlagVideoKeyFrame | FlagVideoSnapshot,
+					CaptureAgeMs: 0,
+					AnnexB:       frame.AnnexB,
+				}
+				sub.enqueueControl(subscriberEvent{hello: &hello})
+				sub.enqueueControl(subscriberEvent{video: &vf})
+				sub.closeWithEnd(&EndMessage{Code: "ok"})
+				completedShots = append(completedShots, sub)
+				continue
+			}
+
+			// Live subscriber: enforce shallow producer queue AND wire credit window.
+			sub.mu.Lock()
+			if sub.closed {
+				sub.mu.Unlock()
+				continue
+			}
+			videoQueued := countQueuedVideo(sub.queue)
+			hasCredit := sub.credits.InFlight()+videoQueued < sub.credits.Window()
+			if sub.awaitingKeyframe {
+				if !frame.KeyFrame || (sub.minEpoch > 0 && frame.Epoch < sub.minEpoch) {
+					sub.droppedCount++
+					sub.mu.Unlock()
+					continue
+				}
+				if !hasCredit {
+					// Still out of credits; keep waiting for credits + next keyframe.
+					sub.droppedCount++
+					sub.mu.Unlock()
+					continue
+				}
+				sub.awaitingKeyframe = false
+				sub.minEpoch = 0
+			}
+
+			// Check wire credit window and shallow producer queue limit.
+			if !hasCredit || videoQueued >= ProducerQueueCapacity {
+				// Beyond window: drop queued video packets, require fresh
+				// epoch/keyframe, and trigger rate-limited RESET_VIDEO.
+				sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
+				sub.droppedCount++
+				sub.awaitingKeyframe = true
+				needReset = true
+				sub.mu.Unlock()
+				continue
+			}
+
+			flags := uint8(0)
+			if frame.KeyFrame {
+				flags |= FlagVideoKeyFrame
+			}
+			vf := VideoFrame{
+				Epoch:        frame.Epoch,
+				Seq:          frame.Seq,
+				PTS:          frame.PTS,
+				Flags:        flags,
+				CaptureAgeMs: 0,
+				AnnexB:       frame.AnnexB,
+			}
+			sub.queue = append(sub.queue, subscriberEvent{video: &vf})
+			sub.mu.Unlock()
+			select {
+			case sub.notify <- struct{}{}:
+			default:
+			}
+		}
+
+		for _, cs := range completedShots {
+			delete(s.subs, cs.id)
+		}
+		s.mu.Unlock()
+
+		if needReset {
+			s.requestResetVideo()
+		}
+	}
+}
+
+func countQueuedVideo(q []subscriberEvent) int {
+	n := 0
+	for _, ev := range q {
+		if ev.video != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func dropQueuedVideo(q []subscriberEvent, dropped *uint64) []subscriberEvent {
+	kept := q[:0]
+	for _, ev := range q {
+		if ev.video != nil {
+			*dropped++
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	return kept
+}
+
+func ageMillis(now, captured time.Time) uint32 {
+	if captured.IsZero() || !now.After(captured) {
+		return 0
+	}
+	ms := now.Sub(captured).Milliseconds()
+	if ms < 0 {
+		return 0
+	}
+	if ms > int64(^uint32(0)) {
+		return ^uint32(0)
+	}
+	return uint32(ms)
+}
+
+func (s *Session) watchBridgeDone() {
+	select {
+	case <-s.bridge.Done():
+		s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
+	case <-s.done:
+	}
+}
+
+// RevokeDataBarrier executes the synchronous data-plane revocation barrier for
+// this screen session (v0.5.0 spec §3.2 step 9): closes media/input lanes,
+// stops admitting any new control writes and joins the single control writer,
+// and closes device video/control streams. After RevokeDataBarrier returns,
+// zero newly admitted host writes or injections can occur.
+func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
+	if code == "" {
+		code = envelope.CodePreempted
+	}
+	s.mu.Lock()
+	if s.barrierClosed {
+		s.mu.Unlock()
+		return
+	}
+	s.barrierClosed = true
+	s.endCode = code
+	s.endMsg = msg
+	subs := make([]*Subscriber, 0, len(s.subs))
+	for _, sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.subs = map[uint64]*Subscriber{}
+	s.mu.Unlock()
+
+	if s.ctrlWriter != nil {
+		s.ctrlWriter.CloseBarrier(envelope.New(code, "%s", msg))
+	}
+	if s.videoStream != nil {
+		_ = s.videoStream.Close()
+	}
+	if s.controlStream != nil {
+		_ = s.controlStream.Close()
+	}
+	for _, sub := range subs {
+		sub.closeWithEnd(&EndMessage{Code: code, Message: msg})
+	}
+	if s.closed.CompareAndSwap(false, true) {
+		close(s.done)
+	}
+}
+
+// Close performs orderly teardown (v0.5.0 spec §3.2 step 9):
+//  1. While generation is still active, releases any stuck pressed pointers/keys.
+//  2. Runs RevokeDataBarrier (zero newly admitted host writes after barrier).
+//  3. Joins the video pump goroutine.
+//  4. Closes the wrapper stdin (EOF triggers wrapper cleanup helper) and stream.
+//  5. Verifies exact absence of server process + jar on device within 3 s;
+//     removes journal only when confirmed clean, else keeps journal + parks
+//     cleanup_pending and returns CodeCleanupPending.
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		if s.unregBarrier != nil {
+			s.unregBarrier()
+		}
+		// Release pressed pointers/keys while generation is still held.
+		if !s.bridge.IsRevoked() && s.ctrlWriter != nil {
+			s.mu.Lock()
+			alreadyClosed := s.barrierClosed
+			s.mu.Unlock()
+			if !alreadyClosed {
+				s.ctrlWriter.ReleaseAllInputs()
+			}
+		}
+		s.RevokeDataBarrier(envelope.CodeLeaseExpired, "screen session closed")
+		<-s.pumpDone
+		s.closeErr = s.abortAndCleanDevice()
+	})
+	return s.closeErr
+}
+
+func (s *Session) abortAndCleanDevice() error {
+	if s.videoStream != nil {
+		_ = s.videoStream.Close()
+	}
+	if s.controlStream != nil {
+		_ = s.controlStream.Close()
+	}
+	if s.wrapperStream != nil {
+		if cw, ok := s.wrapperStream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		_ = s.wrapperStream.Close()
+	}
+	if s.wrapperDone != nil {
+		<-s.wrapperDone
+	}
+
+	// Verify exact absence of server process (by scid) and jar (by exact path)
+	// within TeardownTimeout (3 s).
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.TeardownTimeout)
+	defer cancel()
+
+	err := VerifyAndCleanEntry(ctx, s.bridge.RunCleanupShell, s.journal, s.cfg.TeardownTimeout)
+	if err == nil {
+		if s.cfg.StateDir != "" {
+			if rerr := store.RemoveScreenJournalEntry(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex); rerr != nil {
+				_ = s.bridge.MarkCleanupPending("remove screen journal: " + rerr.Error())
+				return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", s.meta.Serial, rerr)
+			}
+		}
+		return nil
+	}
+
+	// Unconfirmed: keep write-ahead journal on disk and mark cleanup_pending.
+	if s.cfg.StateDir != "" {
+		_ = store.WriteCleanupPending(s.cfg.StateDir, s.meta.Serial, err.Error(), s.nowFn())
+	}
+	_ = s.bridge.MarkCleanupPending(err.Error())
+	return err
+}
+
+// IsErrClosed reports whether err indicates a normal session/socket close.
+func IsErrClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)
+}

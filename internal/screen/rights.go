@@ -1,0 +1,137 @@
+package screen
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/loaful/device-slot/internal/envelope"
+)
+
+// Rights identifies the explicit screen capability tier granted to a Caller
+// (v0.5.0 spec §3.3). Empty or unknown values fail closed.
+type Rights string
+
+const (
+	RightsView     Rights = "view"
+	RightsInteract Rights = "interact"
+	RightsDebug    Rights = "debug"
+)
+
+// ValidRights reports whether r is a recognized screen rights tier.
+func ValidRights(r Rights) bool {
+	switch r {
+	case RightsView, RightsInteract, RightsDebug:
+		return true
+	default:
+		return false
+	}
+}
+
+// AllowsVideo reports whether r grants H.264 screen streaming.
+func (r Rights) AllowsVideo() bool {
+	return ValidRights(r)
+}
+
+// AllowsInput reports whether r grants the allowlisted typed input opcodes.
+func (r Rights) AllowsInput() bool {
+	return r == RightsInteract || r == RightsDebug
+}
+
+// PathClass selects the per-path default encoder envelope (v0.5.0 spec §3.4).
+type PathClass string
+
+const (
+	PathDirect PathClass = "direct"
+	PathRelay  PathClass = "relay"
+)
+
+// PathDefaults holds the maximum allowed encoder settings for one path class.
+type PathDefaults struct {
+	MaxSize      int
+	MaxFPS       int
+	VideoBitRate int
+}
+
+// DefaultsForPath returns the spec §3.4 defaults/ceilings for path.
+func DefaultsForPath(path PathClass) PathDefaults {
+	if path == PathRelay {
+		return PathDefaults{
+			MaxSize:      1024,
+			MaxFPS:       20,
+			VideoBitRate: 1_000_000,
+		}
+	}
+	return PathDefaults{
+		MaxSize:      1920,
+		MaxFPS:       60,
+		VideoBitRate: 8_000_000,
+	}
+}
+
+// EncoderOptions are the resolved, clamped encoder bounds for a screen session.
+// Callers may lower max_size, max_fps, and video_bit_rate below the path
+// defaults, never raise them (v0.5.0 spec §3.2 step 1).
+type EncoderOptions struct {
+	MaxSize      int `json:"max_size"`
+	MaxFPS       int `json:"max_fps"`
+	VideoBitRate int `json:"video_bit_rate"`
+}
+
+// ResolveEncoderOptions clamps requested options against the path class ceiling
+// and rejects negative values fail-closed.
+func ResolveEncoderOptions(path PathClass, req EncoderOptions) (EncoderOptions, error) {
+	if req.MaxSize < 0 || req.MaxFPS < 0 || req.VideoBitRate < 0 {
+		return EncoderOptions{}, envelope.New(envelope.CodeInvalidInput, "screen encoder options must be non-negative")
+	}
+	def := DefaultsForPath(path)
+	out := EncoderOptions{
+		MaxSize:      def.MaxSize,
+		MaxFPS:       def.MaxFPS,
+		VideoBitRate: def.VideoBitRate,
+	}
+	if req.MaxSize > 0 && req.MaxSize < out.MaxSize {
+		out.MaxSize = req.MaxSize
+	}
+	if req.MaxFPS > 0 && req.MaxFPS < out.MaxFPS {
+		out.MaxFPS = req.MaxFPS
+	}
+	if req.VideoBitRate > 0 && req.VideoBitRate < out.VideoBitRate {
+		out.VideoBitRate = req.VideoBitRate
+	}
+	return out, nil
+}
+
+// FixedServerArgs returns the exact host-controlled scrcpy-server v5.0.1
+// argument list per spec §3.2 step 1. Caller input never chooses server flags;
+// only clamped max_size, max_fps, and video_bit_rate vary.
+func FixedServerArgs(scidHex string, enc EncoderOptions) []string {
+	return []string{
+		ScrcpyVersion,
+		"scid=" + scidHex,
+		"video_source=display",
+		"audio=false",
+		"control=true",
+		"tunnel_forward=true",
+		"cleanup=true",
+		"power_on=false",
+		"stay_awake=false",
+		"show_touches=false",
+		"power_off_on_close=false",
+		"clipboard_autosync=false",
+		"send_device_meta=true",
+		"send_frame_meta=true",
+		"send_dummy_byte=true",
+		"send_stream_meta=true",
+		"video_codec=h264",
+		"video_codec_options=i-frame-interval:int=4",
+		fmt.Sprintf("max_size=%d", enc.MaxSize),
+		fmt.Sprintf("max_fps=%d", enc.MaxFPS),
+		fmt.Sprintf("video_bit_rate=%d", enc.VideoBitRate),
+	}
+}
+
+// FormatFixedServerArgs joins FixedServerArgs into a space-delimited argument
+// string; every token is strictly host-generated alphanumeric/punctuation.
+func FormatFixedServerArgs(scidHex string, enc EncoderOptions) string {
+	return strings.Join(FixedServerArgs(scidHex, enc), " ")
+}

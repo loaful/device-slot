@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/adb"
+	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/lend"
@@ -58,6 +59,9 @@ type Process struct {
 	// tests (e.g. injecting a loopback or fault-injected transport.Net). When
 	// nil, internal/cli wires p2p.NewProvider() at the composition root.
 	DirectProvider lend.DirectProvider
+	// UpstreamDialer optionally overrides the host upstream ADB smart-socket
+	// dialer in Go tests so screen and unpark commands stay strictly hermetic.
+	UpstreamDialer adbbridge.UpstreamDialer
 }
 
 type cliServices struct {
@@ -71,6 +75,7 @@ type cliServices struct {
 	allowSyntheticTTY bool
 	nowMono           func() time.Duration
 	directProvider    lend.DirectProvider
+	upstreamDialer    adbbridge.UpstreamDialer
 }
 
 func servicesOf(env *registry.Env) cliServices {
@@ -274,7 +279,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {

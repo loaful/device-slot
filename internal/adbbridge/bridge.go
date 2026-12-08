@@ -100,6 +100,8 @@ type HostBridge struct {
 	revoked      bool
 	revokeReason envelope.Code
 	streams      map[fencedClosable]struct{}
+	barrierHooks map[uint64]func()
+	nextHookID   uint64
 	reverses     map[uint16]*reverseEntry
 	closing      []*reverseEntry
 	cleanupPend  bool
@@ -199,19 +201,20 @@ func New(cfg Config) (*HostBridge, error) {
 	}
 
 	b := &HostBridge{
-		cfg:         cfg,
-		policy:      cfg.Policy,
-		enrolledSet: enrolled,
-		createdAt:   createdAt,
-		createdMono: createdMono,
-		expiresWall: expiresWall,
-		ttl:         ttl,
-		streams:     map[fencedClosable]struct{}{},
-		reverses:    map[uint16]*reverseEntry{},
-		genCtx:      genCtx,
-		genCancel:   genCancel,
-		done:        make(chan struct{}),
-		revokeDone:  make(chan struct{}),
+		cfg:          cfg,
+		policy:       cfg.Policy,
+		enrolledSet:  enrolled,
+		createdAt:    createdAt,
+		createdMono:  createdMono,
+		expiresWall:  expiresWall,
+		ttl:          ttl,
+		streams:      map[fencedClosable]struct{}{},
+		barrierHooks: map[uint64]func(){},
+		reverses:     map[uint16]*reverseEntry{},
+		genCtx:       genCtx,
+		genCancel:    genCancel,
+		done:         make(chan struct{}),
+		revokeDone:   make(chan struct{}),
 	}
 	// HostBridge never lets raw `host:forward:*` / `host:killforward*` through
 	// its device-service gate; those stay caller-local in internal/adbadapter.
@@ -690,6 +693,173 @@ func (s *infoPropStream) Close() error {
 		s.bridge.ioMu.Unlock()
 	}
 	return nil
+}
+
+// MarkCleanupPending parks this bridge generation as cleanup_pending and
+// invokes OnCleanupPending so durable state records the unconfirmed device
+// cleanup obligation (used by host-managed reverse and screen teardown).
+func (b *HostBridge) MarkCleanupPending(detail string) error {
+	return b.markCleanupPending(detail)
+}
+
+// RegisterBarrierHook registers a synchronous callback invoked during Phase 1
+// of Revoke (the data-plane revocation barrier) alongside closing all active
+// device streams. If the bridge is already revoked, fn is invoked immediately
+// and a no-op unregister func is returned.
+func (b *HostBridge) RegisterBarrierHook(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	b.ioMu.Lock()
+	if b.revoked {
+		b.ioMu.Unlock()
+		fn()
+		return func() {}
+	}
+	b.nextHookID++
+	id := b.nextHookID
+	b.barrierHooks[id] = fn
+	b.ioMu.Unlock()
+	return func() {
+		b.ioMu.Lock()
+		delete(b.barrierHooks, id)
+		b.ioMu.Unlock()
+	}
+}
+
+// openHostInternalStream opens a host-constructed device service stream under
+// the active lease's fence, deadline, transport pinning, and revocation
+// barrier without exposing that service to the caller-facing allowlist.
+func (b *HostBridge) openHostInternalStream(ctx context.Context, service string) (io.ReadWriteCloser, error) {
+	opCtx, release, err := b.beginOp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	conn, stopAbort, err := dialUpstreamWithCancel(opCtx, b.cfg.DialUpstream, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.selectTransport(conn); err != nil {
+		stopAbort()
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := adbproto.SendRequest(conn, service); err != nil {
+		stopAbort()
+		_ = conn.Close()
+		return nil, err
+	}
+	stopAbort()
+	_ = conn.SetDeadline(time.Time{})
+
+	fs := &fencedStream{
+		bridge: b,
+		conn:   conn,
+	}
+
+	b.ioMu.Lock()
+	if b.revoked || b.isExpiredNow() || b.cleanupPend {
+		err := b.closedErrLocked()
+		if b.cleanupPend && !b.revoked {
+			err = envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.cfg.Meta.Serial)
+		}
+		b.ioMu.Unlock()
+		_ = conn.Close()
+		return nil, err
+	}
+	b.streams[fs] = struct{}{}
+	b.ioMu.Unlock()
+	return fs, nil
+}
+
+// OpenScrcpySocket opens the exact host-internal abstract socket
+// `localabstract:scrcpy_<scid>` for the host-managed screen engine (v0.5.0
+// spec §3.1). Caller-facing OpenService continues refusing `localabstract:scrcpy*`.
+func (b *HostBridge) OpenScrcpySocket(ctx context.Context, scid uint32) (io.ReadWriteCloser, error) {
+	service, err := adbproto.FormatScrcpyAbstractSocket(scid)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "%v", err)
+	}
+	return b.openHostInternalStream(ctx, service)
+}
+
+// OpenHostSync opens a host-internal `sync:` stream under the lease fence and
+// revocation barrier for pushing and reading back the pinned scrcpy-server jar.
+func (b *HostBridge) OpenHostSync(ctx context.Context) (io.ReadWriteCloser, error) {
+	return b.openHostInternalStream(ctx, "sync:")
+}
+
+// OpenHostShell opens a host-internal `shell:<cmd>` stream under the lease
+// fence and revocation barrier for launching the host-built screen wrapper.
+func (b *HostBridge) OpenHostShell(ctx context.Context, cmd string) (io.ReadWriteCloser, error) {
+	if cmd == "" || strings.ContainsRune(cmd, '\x00') {
+		return nil, envelope.New(envelope.CodeInvalidInput, "host shell command must be non-empty without NUL bytes")
+	}
+	return b.openHostInternalStream(ctx, "shell:"+cmd)
+}
+
+// RunCleanupShell runs one bounded, host-built shell command on the leased
+// device during Phase 2 teardown (after Revoke Phase 1 has closed data
+// streams). It enforces serial and optional ExpectedUpstreamTransportID pinning.
+func (b *HostBridge) RunCleanupShell(ctx context.Context, cmd string) (string, error) {
+	if cmd == "" || strings.ContainsRune(cmd, '\x00') {
+		return "", envelope.New(envelope.CodeInvalidInput, "cleanup shell command must be non-empty without NUL bytes")
+	}
+	conn, stopAbort, err := dialUpstreamWithCancel(ctx, b.cfg.DialUpstream, defaultReverseCleanupTimeout)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		stopAbort()
+		_ = conn.Close()
+	}()
+	if err := b.selectTransport(conn); err != nil {
+		return "", err
+	}
+	if err := adbproto.SendRequest(conn, "shell:"+cmd); err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(io.LimitReader(conn, 256*1024))
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// RunDeviceShell selects serial on the upstream ADB server without spawning a
+// subprocess and executes one bounded host-built shell command (used for
+// standalone screen cleanup verification and unpark reconciliation).
+func RunDeviceShell(ctx context.Context, dial UpstreamDialer, serial, cmd string) (string, error) {
+	if dial == nil {
+		return "", envelope.New(envelope.CodeCleanupPending, "upstream dialer unavailable for %s", serial)
+	}
+	if serial == "" || sanitize.Check(sanitize.ID, serial) != "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "invalid serial %q", serial)
+	}
+	if cmd == "" || strings.ContainsRune(cmd, '\x00') {
+		return "", envelope.New(envelope.CodeInvalidInput, "device shell command must be non-empty without NUL bytes")
+	}
+	conn, stopAbort, err := dialUpstreamWithCancel(ctx, dial, defaultReverseCleanupTimeout)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		stopAbort()
+		_ = conn.Close()
+	}()
+	if err := selectTransport(conn, serial); err != nil {
+		return "", err
+	}
+	if err := adbproto.SendRequest(conn, "shell:"+cmd); err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(io.LimitReader(conn, 256*1024))
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // OpenService opens one authorized device service stream for the active lease.
@@ -1208,6 +1378,12 @@ func (b *HostBridge) Revoke(reason envelope.Code) error {
 		}
 		b.streams = map[fencedClosable]struct{}{}
 
+		hooks := make([]func(), 0, len(b.barrierHooks))
+		for _, fn := range b.barrierHooks {
+			hooks = append(hooks, fn)
+		}
+		b.barrierHooks = map[uint64]func(){}
+
 		var revokeOwned []*reverseEntry
 		for _, r := range b.reverses {
 			if r.state == revActive {
@@ -1222,9 +1398,13 @@ func (b *HostBridge) Revoke(reason envelope.Code) error {
 			stopTimer()
 		}
 
-		// Close and force-unblock every active device stream and reverse socket.
+		// Close and force-unblock every active device stream, registered
+		// data-plane barrier hook (e.g. screen media/input lanes), and reverse socket.
 		for _, s := range streams {
 			s.forceClose()
+		}
+		for _, fn := range hooks {
+			fn()
 		}
 		targets := make([]reverseTarget, 0, len(revokeOwned))
 		for _, r := range revokeOwned {

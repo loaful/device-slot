@@ -48,6 +48,20 @@ type ReverseTargetRecord struct {
 	SockPath string `json:"sock_path"`
 }
 
+// ScreenJournalRecord is the write-ahead record persisted before any device
+// side effect for a host-managed scrcpy-server screen session (v0.5.0 spec
+// §3.2 step 2). Teardown and reconciliation match exact (scid, jar_path) —
+// never bare PIDs — and delete this entry only after device-side absence is
+// confirmed.
+type ScreenJournalRecord struct {
+	LeaseID   string `json:"lease_id"`
+	Fence     uint64 `json:"fence"`
+	SCID      string `json:"scid"`
+	JarPath   string `json:"jar_path"`
+	StartedAt string `json:"started_at"`
+	PID       int    `json:"pid,omitempty"`
+}
+
 // LendLeaseMeta records non-secret click-to-lend metadata on a pool LeaseRecord
 // so `lend status` and `lend stop` read live lends directly from pool lease
 // files without changing v1's schema or writing any secret to disk (spec §5).
@@ -113,6 +127,14 @@ func FencesDir(stateDir string) string { return filepath.Join(stateDir, "fences"
 
 // CleanupPendingDir returns <stateDir>/cleanup_pending.
 func CleanupPendingDir(stateDir string) string { return filepath.Join(stateDir, "cleanup_pending") }
+
+// ScreenJournalsDir returns <stateDir>/screen_journals.
+func ScreenJournalsDir(stateDir string) string { return filepath.Join(stateDir, "screen_journals") }
+
+// ScreenJournalFile returns <stateDir>/screen_journals/<serial>.json.
+func ScreenJournalFile(stateDir, serial string) string {
+	return filepath.Join(ScreenJournalsDir(stateDir), serial+".json")
+}
 
 // RevSocketDir returns <stateDir>/rev.
 func RevSocketDir(stateDir string) string { return filepath.Join(stateDir, "rev") }
@@ -759,10 +781,7 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 	}
 	ldir := LeasesDir(stateDir)
 	entries, err := os.ReadDir(ldir)
-	if errors.Is(err, os.ErrNotExist) {
-		return out, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, envelope.New(envelope.CodeInternal, "read leases dir %s: %v", ldir, err)
 	}
 	for _, e := range entries {
@@ -806,7 +825,189 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 			}
 		}
 	}
+
+	// Also inspect write-ahead screen journals: any entry whose owning lease is
+	// not currently alive (or any corrupt journal file) parks the slot as
+	// cleanup_pending until device-side absence is confirmed (v0.5.0 spec §3.2).
+	sjDir := ScreenJournalsDir(stateDir)
+	sjEntries, sjErr := os.ReadDir(sjDir)
+	if sjErr != nil && !errors.Is(sjErr, os.ErrNotExist) {
+		return nil, envelope.New(envelope.CodeInternal, "read screen_journals dir %s: %v", sjDir, sjErr)
+	}
+	for _, e := range sjEntries {
+		name := e.Name()
+		if e.Type()&os.ModeSymlink != 0 || e.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		serial := strings.TrimSuffix(name, ".json")
+		if sanitize.Check(sanitize.ID, serial) != "" {
+			continue
+		}
+		if _, exists := out[serial]; exists {
+			continue
+		}
+		recs, rerr := ReadScreenJournalsForSerial(stateDir, serial)
+		if rerr != nil {
+			out[serial] = CleanupPendingRecord{
+				Slot:   serial,
+				Detail: fmt.Sprintf("corrupt screen journal: %v", rerr),
+			}
+			continue
+		}
+		if len(recs) == 0 {
+			continue
+		}
+		liveRec, hasLease, _ := ReadLeaseRaw(stateDir, serial)
+		leaseAlive := hasLease && IsLeaseAlive(liveRec, now, pidAlive)
+		var stale []string
+		updatedAt := ""
+		for _, r := range recs {
+			if leaseAlive && r.LeaseID == liveRec.LeaseID && r.Fence == liveRec.Fence {
+				continue
+			}
+			stale = append(stale, r.SCID)
+			if updatedAt == "" {
+				updatedAt = r.StartedAt
+			}
+		}
+		if len(stale) > 0 {
+			out[serial] = CleanupPendingRecord{
+				Slot:      serial,
+				Detail:    fmt.Sprintf("unreconciled screen session(s) scid=%s awaiting device cleanup", strings.Join(stale, ",")),
+				UpdatedAt: updatedAt,
+			}
+		}
+	}
 	return out, nil
+}
+
+// RecordScreenJournal durably persists one write-ahead screen session record
+// under <stateDir>/screen_journals/<serial>.json (0600, atomic+fsync) before
+// any device side effect occurs (v0.5.0 spec §3.2 step 2).
+func RecordScreenJournal(stateDir, serial string, rec ScreenJournalRecord) error {
+	if why := sanitize.Check(sanitize.ID, serial); why != "" {
+		return envelope.New(envelope.CodeInvalidInput, "screen journal serial %q %s", serial, why)
+	}
+	if rec.LeaseID == "" || rec.Fence == 0 || rec.SCID == "" || rec.JarPath == "" {
+		return envelope.New(envelope.CodeInvalidInput, "screen journal record requires lease_id, fence, scid, and jar_path")
+	}
+	existing, err := ReadScreenJournalsForSerial(stateDir, serial)
+	if err != nil {
+		return err
+	}
+	updated := false
+	for i := range existing {
+		if existing[i].LeaseID == rec.LeaseID && existing[i].Fence == rec.Fence && existing[i].SCID == rec.SCID {
+			existing[i] = rec
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		existing = append(existing, rec)
+	}
+	if err := writeJSONAtomic(ScreenJournalsDir(stateDir), serial+".json", existing); err != nil {
+		return envelope.New(envelope.CodeInternal, "persist screen journal for %s: %v", serial, err)
+	}
+	return nil
+}
+
+// UpdateScreenJournalPID records the diagnostic server PID observed from the
+// launch wrapper without weakening exact (scid, jar_path) teardown matching.
+func UpdateScreenJournalPID(stateDir, serial, leaseID string, fence uint64, scid string, pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	existing, err := ReadScreenJournalsForSerial(stateDir, serial)
+	if err != nil || len(existing) == 0 {
+		return err
+	}
+	changed := false
+	for i := range existing {
+		if existing[i].LeaseID == leaseID && existing[i].Fence == fence && existing[i].SCID == scid {
+			existing[i].PID = pid
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := writeJSONAtomic(ScreenJournalsDir(stateDir), serial+".json", existing); err != nil {
+		return envelope.New(envelope.CodeInternal, "update screen journal pid for %s: %v", serial, err)
+	}
+	return nil
+}
+
+// ReadScreenJournalsForSerial reads persisted write-ahead screen journal
+// records for serial. Returns (nil, nil) if none exist; corrupt files fail loud.
+func ReadScreenJournalsForSerial(stateDir, serial string) ([]ScreenJournalRecord, error) {
+	if why := sanitize.Check(sanitize.ID, serial); why != "" {
+		return nil, envelope.New(envelope.CodeInvalidInput, "screen journal serial %q %s", serial, why)
+	}
+	path := ScreenJournalFile(stateDir, serial)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "stat screen journal %s: %v", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, envelope.New(envelope.CodeCleanupPending, "screen journal %s is not a regular file", path)
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "read screen journal %s: %v", path, err)
+	}
+	var recs []ScreenJournalRecord
+	if err := json.Unmarshal(raw, &recs); err != nil {
+		return nil, envelope.New(envelope.CodeCleanupPending, "corrupt screen journal %s: %v", path, err)
+	}
+	return recs, nil
+}
+
+// RemoveScreenJournalEntry removes one confirmed-clean screen session entry
+// from <stateDir>/screen_journals/<serial>.json, deleting the file if empty.
+func RemoveScreenJournalEntry(stateDir, serial, leaseID string, fence uint64, scid string) error {
+	existing, err := ReadScreenJournalsForSerial(stateDir, serial)
+	if err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	next := make([]ScreenJournalRecord, 0, len(existing))
+	for _, r := range existing {
+		if r.LeaseID == leaseID && r.Fence == fence && r.SCID == scid {
+			continue
+		}
+		next = append(next, r)
+	}
+	if len(next) == 0 {
+		return DeleteScreenJournalsForSerial(stateDir, serial)
+	}
+	if err := writeJSONAtomic(ScreenJournalsDir(stateDir), serial+".json", next); err != nil {
+		return envelope.New(envelope.CodeInternal, "update screen journal for %s: %v", serial, err)
+	}
+	return nil
+}
+
+// DeleteScreenJournalsForSerial deletes <stateDir>/screen_journals/<serial>.json.
+func DeleteScreenJournalsForSerial(stateDir, serial string) error {
+	if why := sanitize.Check(sanitize.ID, serial); why != "" {
+		return envelope.New(envelope.CodeInvalidInput, "screen journal serial %q %s", serial, why)
+	}
+	path := ScreenJournalFile(stateDir, serial)
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return envelope.New(envelope.CodeInternal, "remove screen journal %s: %v", path, err)
+	}
+	_ = syncDir(ScreenJournalsDir(stateDir))
+	return nil
 }
 
 // RecordLeaseReverseTarget durably appends target to the active lease record

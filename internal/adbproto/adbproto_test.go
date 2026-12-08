@@ -230,6 +230,9 @@ func TestAuthorizeDeviceServiceMatrixFullAndH5(t *testing.T) {
 	alwaysRefused := []string{
 		"",
 		"localabstract:other_socket",
+		"localabstract:scrcpy",
+		"localabstract:scrcpy_12345678",
+		"localabstract:scrcpy_00000001",
 		"localabstract:webview_devtools_remote_",
 		"localabstract:webview_devtools_remote_0",
 		"localabstract:webview_devtools_remote_0123",
@@ -328,6 +331,25 @@ func TestParseReverseCommandBounds(t *testing.T) {
 	for _, svc := range invalid {
 		if _, err := ParseReverseCommand(svc); err == nil {
 			t.Errorf("ParseReverseCommand(%q) unexpectedly succeeded", svc)
+		}
+	}
+}
+
+func TestScrcpySCIDValidationAndFormatting(t *testing.T) {
+	if got, err := FormatScrcpyAbstractSocket(0x0123abcd); err != nil || got != "localabstract:scrcpy_0123abcd" {
+		t.Fatalf("FormatScrcpyAbstractSocket valid = (%q, %v)", got, err)
+	}
+	for _, bad := range []uint32{0, 0x80000000, 0xffffffff} {
+		if _, err := FormatScrcpyAbstractSocket(bad); err == nil {
+			t.Errorf("FormatScrcpyAbstractSocket(0x%08x) unexpectedly succeeded", bad)
+		}
+	}
+	if got, err := ParseScrcpySCID("00ff12ab"); err != nil || got != 0x00ff12ab {
+		t.Fatalf("ParseScrcpySCID valid = (0x%08x, %v)", got, err)
+	}
+	for _, bad := range []string{"", "00000000", "80000000", "1234567", "123456789", "00FF12AB", "00zz12ab"} {
+		if _, err := ParseScrcpySCID(bad); err == nil {
+			t.Errorf("ParseScrcpySCID(%q) unexpectedly succeeded", bad)
 		}
 	}
 }
