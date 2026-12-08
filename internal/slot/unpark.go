@@ -112,9 +112,23 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 	if err != nil {
 		return UnparkResult{}, err
 	}
-	if isSlotHeldByLiveLease(preSnap.rawLease, preSnap.hasRaw, preNow, m.pidAlive) &&
-		(preSnap.hasMarker || preSnap.rawLease.CleanupPending) {
-		return UnparkResult{}, errSlotLiveDuringUnpark(opts.Serial, preSnap.rawLease)
+	if isSlotHeldByLiveLease(preSnap.rawLease, preSnap.hasRaw, preNow, m.pidAlive) {
+		if preSnap.hasMarker || preSnap.rawLease.CleanupPending {
+			return UnparkResult{}, errSlotLiveDuringUnpark(opts.Serial, preSnap.rawLease)
+		}
+		for _, sj := range preSnap.screenJournals {
+			if sj.LeaseID != preSnap.rawLease.LeaseID || sj.Fence != preSnap.rawLease.Fence {
+				return UnparkResult{}, errSlotLiveDuringUnpark(opts.Serial, preSnap.rawLease)
+			}
+		}
+		// Healthy unparked live lease: return an idempotent no-op BEFORE any
+		// device-side verification/cleanup so an active screen session is never disturbed.
+		return UnparkResult{
+			Slot:          opts.Serial,
+			Serial:        opts.Serial,
+			VerifiedClean: true,
+			DryRun:        opts.DryRun,
+		}, nil
 	}
 
 	// Step 2: run upstream reverse and screen cleanup verification outside

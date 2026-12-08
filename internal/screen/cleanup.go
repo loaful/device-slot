@@ -51,17 +51,18 @@ func matchProcSnippet(procRoot, jarPath, scidHex string) string {
 		"PROC='%s'; JAR='%s'; "+
 			"CLS='com.genymobile.''scrcpy.Server'; "+
 			"SCID='scid=''%s''%s'; "+
+			"NL='\n'; "+
 			"is_target_proc() { "+
 			"pid=\"$1\"; "+
 			"[ \"$pid\" = \"$$\" ] && return 1; "+
-			"[ -r \"$PROC/$pid/cmdline\" ] || return 1; "+
-			"c=$(tr '\\0' ' ' < \"$PROC/$pid/cmdline\" 2>/dev/null) || return 1; "+
-			"argv0=${c%%%% *}; "+
+			"c=$(tr '\\0' '\\n' < \"$PROC/$pid/cmdline\" 2>/dev/null) || return 1; "+
+			"[ -n \"$c\" ] || return 1; "+
+			"argv0=${c%%%%\"$NL\"*}; "+
 			"case \"$argv0\" in app_process|app_process32|app_process64|*/app_process|*/app_process32|*/app_process64) ;; *) return 1 ;; esac; "+
-			"case \"$c\" in *\"$CLS\"*\"$SCID\"*|*\"$SCID\"*\"$CLS\"*) ;; *) return 1 ;; esac; "+
-			"if [ -r \"$PROC/$pid/environ\" ]; then "+
-			"e=$(tr '\\0' '\\n' < \"$PROC/$pid/environ\" 2>/dev/null); "+
-			"case \"$e\" in *\"CLASSPATH=$JAR\"*) ;; *) return 1 ;; esac; "+
+			"case \"$NL$c$NL\" in *\"$NL$CLS$NL\"*) ;; *) return 1 ;; esac; "+
+			"case \"$NL$c$NL\" in *\"$NL$SCID$NL\"*) ;; *) return 1 ;; esac; "+
+			"if e=$(tr '\\0' '\\n' < \"$PROC/$pid/environ\" 2>/dev/null) && [ -n \"$e\" ]; then "+
+			"case \"$NL$e$NL\" in *\"$NL\"CLASSPATH=\"$JAR\"\"$NL\"*) ;; *) return 1 ;; esac; "+
 			"fi; "+
 			"return 0; "+
 			"}; ",
@@ -139,9 +140,9 @@ func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool)
 			"done; " +
 			"rm -f \"$JAR\" 2>/dev/null || true; "
 	}
-	// Fail closed if /proc is unobservable (cannot read our own or any proc dir).
+	// Fail closed if /proc is unobservable (cannot read /proc or our own /proc/$$/cmdline).
 	procCheck := "if [ ! -d \"$PROC\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
-		"if [ \"$PROC\" = '/proc' ] && [ ! -r \"/proc/$$/cmdline\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; "
+		"if [ \"$PROC\" = '/proc' ] && ! tr '\\0' '\\n' < \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; "
 	cmd := fmt.Sprintf(
 		"%s"+procCheck+
 			"%s"+

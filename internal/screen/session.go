@@ -199,6 +199,9 @@ type Session struct {
 	endCode        envelope.Code
 	endMsg         string
 
+	inputMu       sync.Mutex
+	inputDraining bool
+
 	done        chan struct{}
 	barrierDone chan struct{}
 	pumpDone    chan struct{}
@@ -564,7 +567,7 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 	id := s.nextSubID
 	initWin := s.cfg.InitialCreditWindow
 	if initWin <= 0 {
-		initWin = defaultCreditWindow
+		initWin = ComputeCreditWindow(0, s.encoder.MaxFPS)
 	}
 	sub := &Subscriber{
 		id:       id,
@@ -719,6 +722,12 @@ func (s *Session) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) 
 		coalesced bool
 		resCh     <-chan error
 	)
+	s.inputMu.Lock()
+	if s.inputDraining {
+		s.inputMu.Unlock()
+		ackCh <- AckMessage{ID: msg.ID, OK: false, Code: envelope.CodePreempted, Message: "screen session is closing"}
+		return ackCh, lastID
+	}
 	switch {
 	case opcode == ScrcpyTypeInjectTouchEvent && isMove:
 		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
@@ -732,6 +741,7 @@ func (s *Session) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) 
 	default:
 		resCh = s.ctrlWriter.SubmitReliable(payload)
 	}
+	s.inputMu.Unlock()
 
 	go func() {
 		werr := <-resCh
@@ -1109,7 +1119,11 @@ func (s *Session) CloseWithReason(reason envelope.Code) error {
 		if s.unregBarrier != nil {
 			s.unregBarrier()
 		}
-		// Release pressed pointers/keys while generation is still held (bounded).
+		// Stop admitting any new external input BEFORE snapshotting & releasing
+		// pressed pointers/keys so no late press can slip past ReleaseAllInputs.
+		s.inputMu.Lock()
+		s.inputDraining = true
+		s.inputMu.Unlock()
 		if !s.bridge.IsRevoked() && s.ctrlWriter != nil {
 			s.mu.Lock()
 			alreadyClosed := s.barrierClosed

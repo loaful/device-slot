@@ -333,6 +333,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		// CloseWithReason releases pressed pointers/keys while the lease
 		// generation is still active, then runs RevokeDataBarrier + teardown.
 		sErr := sess.CloseWithReason(reason)
+		sockSrv.WaitDrain(250 * time.Millisecond)
 		_ = sockSrv.Close()
 		bErr := bridge.Revoke(reason)
 		if sErr != nil {
@@ -387,9 +388,10 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 	case <-bridge.Done():
 	}
 
-	_ = sockSrv.Close()
 	sessCloseErr := sess.Close()
 	bridgeRevokeErr := bridge.Revoke(envelope.CodeLeaseExpired)
+	sockSrv.WaitDrain(250 * time.Millisecond)
+	_ = sockSrv.Close()
 	_ = ctlSrv.Close()
 
 	preserve := false

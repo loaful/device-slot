@@ -29,17 +29,25 @@ const (
 )
 
 // ComputeCreditWindow sizes the in-flight wire credit window from measured RTT
-// and target FPS rather than a fixed packet count (v0.5.0 spec §3.2 step 7).
-// Example: a 500 ms feedback path at 20 fps needs >= 10 frames in flight.
+// plus the standalone credit return cadence (250 ms at <= 4/s) and target FPS
+// so low-RTT direct (60 fps) and high-RTT relay (20 fps) both sustain full
+// frame rate without tripping RESET_VIDEO (v0.5.0 spec §3.2 step 7).
 func ComputeCreditWindow(rtt time.Duration, targetFPS int) int {
 	if targetFPS <= 0 {
 		targetFPS = 20
 	}
 	if rtt <= 0 {
-		return defaultCreditWindow
+		win := int(math.Ceil(StandaloneCreditInterval.Seconds() * float64(targetFPS) * 1.5))
+		if win < defaultCreditWindow {
+			win = defaultCreditWindow
+		}
+		if win > maxCreditWindow {
+			win = maxCreditWindow
+		}
+		return win
 	}
-	bdp := rtt.Seconds() * float64(targetFPS)
-	// Add 1.5x headroom above BDP so a 500 ms @ 20 fps path gets 15 >= 10.
+	feedback := rtt + StandaloneCreditInterval
+	bdp := feedback.Seconds() * float64(targetFPS)
 	win := int(math.Ceil(bdp * 1.5))
 	if win < minCreditWindow {
 		win = minCreditWindow

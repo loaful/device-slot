@@ -1211,8 +1211,10 @@ func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
 	}
 	// Unrelated shell running the cleanup script itself:
 	writeFakeProc(1001, "/system/bin/sh\x00-c\x00com.genymobile.scrcpy.Server scid="+scid+"\x00", "PATH=/bin\x00")
-	// app_process with matching scid but DIFFERENT jar path:
+	// app_process with matching scid but DIFFERENT jar path, OLD_CLASSPATH, or .jar.bak suffix:
 	writeFakeProc(1002, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH=/data/local/tmp/ds-screen-99-deadbeef.jar\x00")
+	writeFakeProc(1004, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "OLD_CLASSPATH="+jarPath+"\x00")
+	writeFakeProc(1005, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH="+jarPath+".bak\x00")
 
 	cmd, err := buildCleanupOrVerifyCommand(fakeProc, jarPath, scid, false)
 	if err != nil {
@@ -1220,8 +1222,22 @@ func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
 	}
 	out, err := exec.Command("/bin/sh", "-c", cmd).CombinedOutput()
 	if err != nil || !hasExactCleanSentinel(string(out)) {
-		t.Fatalf("expected clean when only sh and mismatched-jar proc exist; err=%v out=%q", err, string(out))
+		t.Fatalf("expected clean when only sh, mismatched-jar, OLD_CLASSPATH, and .jar.bak procs exist; err=%v out=%q", err, string(out))
 	}
+
+	// Matching app_process with UNREADABLE environ (simulates PTRACE_MODE_READ_FSCREDS EACCES)
+	// must NOT be silently skipped as DS_SCREEN_CLEAN=1.
+	writeFakeProc(1006, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH="+jarPath+"\x00")
+	env1006 := filepath.Join(fakeProc, "1006", "environ")
+	if err := os.Chmod(env1006, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(env1006, 0o644) })
+	outUnreadableEnv, err := exec.Command("/bin/sh", "-c", cmd).CombinedOutput()
+	if err != nil || hasExactCleanSentinel(string(outUnreadableEnv)) || !strings.Contains(string(outUnreadableEnv), "1006") {
+		t.Fatalf("unreadable environ must not report DS_SCREEN_CLEAN=1; err=%v out=%q", err, string(outUnreadableEnv))
+	}
+	_ = os.RemoveAll(filepath.Join(fakeProc, "1006"))
 
 	// Now add the exact target app_process (matching scid AND exact CLASSPATH=jarPath):
 	writeFakeProc(1003, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH="+jarPath+"\x00")
@@ -1243,6 +1259,17 @@ func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
 
 func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.T) {
 	// 1. OnCredit above lastSentSeq must clamp to lastSentSeq and never pre-credit future frames.
+	//    And ComputeCreditWindow must include standalone credit cadence (250 ms @ <=4/s) + RTT
+	//    so 20 fps relay and 60 fps direct never stall at low RTT.
+	if w60 := ComputeCreditWindow(1*time.Millisecond, 60); w60 < 20 {
+		t.Fatalf("ComputeCreditWindow(1ms, 60fps) = %d, want >= 20 to sustain 60fps at 250ms credit cadence", w60)
+	}
+	if w20 := ComputeCreditWindow(1*time.Millisecond, 20); w20 < 8 {
+		t.Fatalf("ComputeCreditWindow(1ms, 20fps) = %d, want >= 8 to sustain 20fps at 250ms credit cadence", w20)
+	}
+	if w500 := ComputeCreditWindow(500*time.Millisecond, 20); w500 < 15 {
+		t.Fatalf("ComputeCreditWindow(500ms, 20fps) = %d, want >= 15", w500)
+	}
 	cw := NewCreditWindow(2, 20)
 	cw.OnSend(1)
 	cw.OnSend(2)
@@ -1330,6 +1357,26 @@ func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.
 		}
 		if ev.video != nil && (ev.video.Flags&FlagVideoKeyFrame) != 0 && ev.video.Epoch >= 3 {
 			recovered = true
+		}
+	}
+
+	// 3. Back-to-back shot --fresh during the 1 s RESET_VIDEO cooldown must not hang:
+	//    the coalesced cooldown timer fires RESET_VIDEO once the 1 s window elapses.
+	shotSub, err := sess.Subscribe(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Unsubscribe(shotSub)
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel3()
+	gotFreshShot := false
+	for !gotFreshShot {
+		ev, ok := shotSub.NextEvent(ctx3)
+		if !ok {
+			t.Fatalf("deferred fresh shot hung during 1s RESET_VIDEO cooldown")
+		}
+		if ev.video != nil && (ev.video.Flags&FlagVideoKeyFrame) != 0 {
+			gotFreshShot = true
 		}
 	}
 }
@@ -1566,5 +1613,17 @@ func TestWatchEndFlushAndUnexpectedEOF(t *testing.T) {
 	var out bytes.Buffer
 	if _, err := rawCl.Watch(context.Background(), &out, true, 0); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
 		t.Fatalf("expected CodeSlotOffline on unexpected EOF, got %v", err)
+	}
+
+	// 3. Input draining rejects new external inputs before ReleaseAllInputs runs.
+	drainSess := &Session{
+		subs:          map[uint64]*Subscriber{},
+		gop:           NewGOPCache(1080, 2400, 2*1024*1024),
+		rights:        RightsInteract,
+		inputDraining: true,
+	}
+	ackCh, _ := drainSess.SubmitInput(1, 0, InputMessage{ID: 1, Epoch: 1, Op: "key", Action: "down", Keycode: 4})
+	if ack := <-ackCh; ack.OK || ack.Code != envelope.CodePreempted {
+		t.Fatalf("expected draining session to reject new input with CodePreempted, got %+v", ack)
 	}
 }

@@ -125,24 +125,27 @@ func StartSocketServer(cfg SocketServerConfig) (*SocketServer, error) {
 // SocketPath returns the bound AF_UNIX `screen.sock` path.
 func (s *SocketServer) SocketPath() string { return s.sockPath }
 
+// WaitDrain closes the listener and waits up to d for active connections to
+// finish flushing RecordEnd frames before Close force-closes remaining sockets.
+func (s *SocketServer) WaitDrain(d time.Duration) {
+	_ = s.ln.Close()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		s.connsMu.Lock()
+		rem := len(s.conns)
+		s.connsMu.Unlock()
+		if rem == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (s *SocketServer) watchSessionDone() {
 	defer s.wg.Done()
 	select {
 	case <-s.session.Done():
-		// Stop accepting new clients immediately, then allow active subscriber
-		// writers a brief bounded grace (250 ms) to flush queued RecordEnd
-		// frames before force-closing remaining stalled connections.
-		_ = s.ln.Close()
-		deadline := time.Now().Add(250 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			s.connsMu.Lock()
-			rem := len(s.conns)
-			s.connsMu.Unlock()
-			if rem == 0 {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		s.WaitDrain(250 * time.Millisecond)
 		s.stopListenerAndConns()
 	case <-s.ctx.Done():
 	}
