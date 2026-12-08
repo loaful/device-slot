@@ -63,13 +63,14 @@ type Subscriber struct {
 
 	credits *CreditWindow
 
-	mu               sync.Mutex
-	closed           bool
-	awaitingKeyframe bool
-	minEpoch         uint32
-	queue            []subscriberEvent // shallow producer queue (cap ProducerQueueCapacity for live frames)
-	notify           chan struct{}
-	droppedCount     uint64
+	mu                sync.Mutex
+	closed            bool
+	awaitingKeyframe  bool
+	needResetOnCredit bool
+	minEpoch          uint32
+	queue             []subscriberEvent // shallow producer queue (cap ProducerQueueCapacity for live frames)
+	notify            chan struct{}
+	droppedCount      uint64
 }
 
 // Events returns a channel signaled whenever events are queued or closed.
@@ -104,9 +105,21 @@ func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
 	}
 }
 
-// OnCredit advances this subscriber's cumulative video credit window.
+// OnCredit advances this subscriber's cumulative video credit window. If a
+// previous RESET_VIDEO IDR was dropped while credits were exhausted and credit
+// space is now available, triggers a rate-limited RESET_VIDEO so a static
+// screen never hangs waiting for a keyframe.
 func (sub *Subscriber) OnCredit(seq uint64) {
 	sub.credits.OnCredit(seq)
+	sub.mu.Lock()
+	trigger := sub.needResetOnCredit && !sub.closed && sub.awaitingKeyframe && sub.credits.CanSend()
+	if trigger {
+		sub.needResetOnCredit = false
+	}
+	sub.mu.Unlock()
+	if trigger && sub.session != nil {
+		sub.session.requestResetVideo()
+	}
 }
 
 // UpdateRTT updates this subscriber's RTT-sized credit window.
@@ -180,12 +193,14 @@ type Session struct {
 	subs           map[uint64]*Subscriber
 	nextSubID      uint64
 	lastResetVideo time.Time
+	resetTimer     *time.Timer
 	resetCount     uint64
 	barrierClosed  bool
 	endCode        envelope.Code
 	endMsg         string
 
 	done        chan struct{}
+	barrierDone chan struct{}
 	pumpDone    chan struct{}
 	wrapperDone chan struct{}
 	closeOnce   sync.Once
@@ -296,19 +311,20 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 
 	s := &Session{
-		cfg:      cfg,
-		bridge:   cfg.Bridge,
-		meta:     meta,
-		rights:   cfg.Rights,
-		encoder:  enc,
-		scid:     scid,
-		scidHex:  scidHex,
-		jarPath:  jarPath,
-		journal:  journal,
-		nowFn:    nowFn,
-		subs:     map[uint64]*Subscriber{},
-		done:     make(chan struct{}),
-		pumpDone: make(chan struct{}),
+		cfg:         cfg,
+		bridge:      cfg.Bridge,
+		meta:        meta,
+		rights:      cfg.Rights,
+		encoder:     enc,
+		scid:        scid,
+		scidHex:     scidHex,
+		jarPath:     jarPath,
+		journal:     journal,
+		nowFn:       nowFn,
+		subs:        map[uint64]*Subscriber{},
+		done:        make(chan struct{}),
+		barrierDone: make(chan struct{}),
+		pumpDone:    make(chan struct{}),
 	}
 
 	abortCleanup := func(cause error) (*Session, error) {
@@ -487,15 +503,7 @@ func randomSCID() (uint32, error) {
 	}
 }
 
-// Info returns the current HelloMessage metadata for this session.
-func (s *Session) Info() HelloMessage {
-	s.mu.Lock()
-	epoch, w, h := s.gop.State()
-	s.mu.Unlock()
-	initCredits := uint32(defaultCreditWindow)
-	if s.cfg.InitialCreditWindow > 0 {
-		initCredits = uint32(s.cfg.InitialCreditWindow)
-	}
+func (s *Session) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
 	return HelloMessage{
 		Protocol:       WireProtocol,
 		Rights:         s.rights,
@@ -506,6 +514,18 @@ func (s *Session) Info() HelloMessage {
 		DeviceName:     s.deviceName,
 		InitialCredits: initCredits,
 	}
+}
+
+// Info returns the current HelloMessage metadata for this session.
+func (s *Session) Info() HelloMessage {
+	s.mu.Lock()
+	epoch, w, h := s.gop.State()
+	s.mu.Unlock()
+	initCredits := uint32(defaultCreditWindow)
+	if s.cfg.InitialCreditWindow > 0 {
+		initCredits = uint32(s.cfg.InitialCreditWindow)
+	}
+	return s.helloFor(epoch, w, h, initCredits)
 }
 
 // SCID returns the 8-hex-digit session SCID.
@@ -555,16 +575,7 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 	}
 
 	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
-	hello := HelloMessage{
-		Protocol:       WireProtocol,
-		Rights:         s.rights,
-		Codec:          "h264",
-		Epoch:          epoch,
-		Width:          w,
-		Height:         h,
-		DeviceName:     s.deviceName,
-		InitialCredits: uint32(initWin),
-	}
+	hello := s.helloFor(epoch, w, h, uint32(initWin))
 
 	needReset := false
 	now := s.nowFn()
@@ -610,9 +621,9 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 
 	// Live stream subscriber.
 	sub.enqueueControl(subscriberEvent{hello: &hello})
-	if snapValid {
-		// Deliver contiguous cached GOP immediately so static screens render
-		// without waiting for a new encoder frame (v0.5.0 spec §3.2 step 6).
+	if snapValid && len(snapFrames) <= sub.credits.Window() {
+		// Deliver contiguous cached GOP immediately (only when it fits inside
+		// the subscriber's credit window; never serve a truncated/gapped GOP).
 		for _, f := range snapFrames {
 			flags := uint8(0)
 			if f.KeyFrame {
@@ -630,8 +641,8 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 		}
 		sub.awaitingKeyframe = false
 	} else {
-		// Cache invalid: wait for fresh keyframe (with prepended config) and
-		// trigger rate-limited RESET_VIDEO.
+		// Cache invalid or larger than subscriber credit window: wait for fresh
+		// keyframe (with prepended config) and trigger rate-limited RESET_VIDEO.
 		sub.awaitingKeyframe = true
 		needReset = true
 	}
@@ -671,11 +682,13 @@ func (s *Session) ReleaseClientInputs(clientID uint64) {
 	}
 }
 
-// HandleInput validates and injects one caller InputMessage for clientID
-// (enforcing rights, monotonic id, active geometry epoch, opcode allowlist,
-// reliable DOWN/UP/CANCEL, per-(pointer,epoch) MOVE coalescing, and single
-// control-socket writer ack semantics).
-func (s *Session) HandleInput(clientID uint64, lastID uint64, msg InputMessage) (AckMessage, uint64) {
+// SubmitInput validates and synchronously enqueues one caller InputMessage in
+// exact arrival order, returning a channel that yields the AckMessage once the
+// single control-socket writer has written the message (or immediately on
+// validation/policy error). This guarantees strict ordering while allowing
+// pipelined MOVE coalescing over real sockets.
+func (s *Session) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) (<-chan AckMessage, uint64) {
+	ackCh := make(chan AckMessage, 1)
 	s.mu.Lock()
 	if s.barrierClosed {
 		code := s.endCode
@@ -683,7 +696,8 @@ func (s *Session) HandleInput(clientID uint64, lastID uint64, msg InputMessage) 
 			code = envelope.CodePreempted
 		}
 		s.mu.Unlock()
-		return AckMessage{ID: msg.ID, OK: false, Code: code, Message: "screen session is closed"}, lastID
+		ackCh <- AckMessage{ID: msg.ID, OK: false, Code: code, Message: "screen session is closed"}
+		return ackCh, lastID
 	}
 	epoch, w, h := s.gop.State()
 	sub := s.subs[clientID]
@@ -696,37 +710,53 @@ func (s *Session) HandleInput(clientID uint64, lastID uint64, msg InputMessage) 
 	opcode, payload, isMove, touchAct, ptrState, keyAct, err := ValidateAndEncodeInput(msg, s.rights, lastID, epoch, w, h)
 	if err != nil {
 		ae := envelope.As(err)
-		return AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message}, lastID
+		ackCh <- AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message}
+		return ackCh, lastID
 	}
 	newLastID := msg.ID
 
 	var (
 		coalesced bool
-		werr      error
+		resCh     <-chan error
 	)
 	switch {
 	case opcode == ScrcpyTypeInjectTouchEvent && isMove:
 		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
-		coalesced, werr = s.ctrlWriter.EnqueueMove(msg.PointerID, msg.Epoch, payload)
+		coalesced, resCh = s.ctrlWriter.SubmitMove(clientID, msg.PointerID, msg.Epoch, payload)
 	case opcode == ScrcpyTypeInjectTouchEvent:
 		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
-		werr = s.ctrlWriter.EnqueueTouchReliable(msg.PointerID, msg.Epoch, payload)
+		resCh = s.ctrlWriter.SubmitTouchReliable(clientID, msg.PointerID, msg.Epoch, payload)
 	case opcode == ScrcpyTypeInjectKeycode:
 		s.ctrlWriter.TrackKey(clientID, keyAct, msg.Keycode, msg.MetaState)
-		werr = s.ctrlWriter.EnqueueReliable(payload)
+		resCh = s.ctrlWriter.SubmitReliable(payload)
 	default:
-		werr = s.ctrlWriter.EnqueueReliable(payload)
+		resCh = s.ctrlWriter.SubmitReliable(payload)
 	}
 
-	if werr != nil {
-		ae := envelope.As(werr)
-		return AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message}, newLastID
-	}
-	return AckMessage{ID: msg.ID, OK: true, Coalesced: coalesced}, newLastID
+	go func() {
+		werr := <-resCh
+		if werr != nil {
+			ae := envelope.As(werr)
+			ackCh <- AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message}
+			return
+		}
+		ackCh <- AckMessage{ID: msg.ID, OK: true, Coalesced: coalesced}
+	}()
+	return ackCh, newLastID
+}
+
+// HandleInput validates, injects, and waits for control-socket write ack for
+// one caller InputMessage.
+func (s *Session) HandleInput(clientID uint64, lastID uint64, msg InputMessage) (AckMessage, uint64) {
+	ch, nextID := s.SubmitInput(clientID, lastID, msg)
+	return <-ch, nextID
 }
 
 // requestResetVideo sends a host-only RESET_VIDEO on the control socket,
 // rate-limited to at most once per second (v0.5.0 spec §3.2 step 6 & 7).
+// When called inside the 1 s cooldown window, schedules one coalesced timer
+// so callers waiting for a fresh epoch (such as `shot --fresh` or credit
+// recovery) do not hang indefinitely.
 func (s *Session) requestResetVideo() {
 	s.mu.Lock()
 	if s.barrierClosed {
@@ -734,9 +764,28 @@ func (s *Session) requestResetVideo() {
 		return
 	}
 	now := s.nowFn()
-	if !s.lastResetVideo.IsZero() && now.Sub(s.lastResetVideo) < ResetVideoMinInterval {
-		s.mu.Unlock()
-		return
+	if !s.lastResetVideo.IsZero() {
+		elapsed := now.Sub(s.lastResetVideo)
+		if elapsed < ResetVideoMinInterval {
+			if s.resetTimer == nil {
+				wait := ResetVideoMinInterval - elapsed
+				s.resetTimer = time.AfterFunc(wait, func() {
+					s.mu.Lock()
+					s.resetTimer = nil
+					closed := s.barrierClosed
+					s.mu.Unlock()
+					if !closed {
+						s.requestResetVideo()
+					}
+				})
+			}
+			s.mu.Unlock()
+			return
+		}
+	}
+	if s.resetTimer != nil {
+		s.resetTimer.Stop()
+		s.resetTimer = nil
 	}
 	s.lastResetVideo = now
 	s.resetCount++
@@ -771,15 +820,7 @@ func (s *Session) pumpVideo() {
 		if pkt.IsSession {
 			s.mu.Lock()
 			newEpoch := s.gop.OnSessionMeta(pkt.Width, pkt.Height)
-			hello := HelloMessage{
-				Protocol:   WireProtocol,
-				Rights:     s.rights,
-				Codec:      "h264",
-				Epoch:      newEpoch,
-				Width:      pkt.Width,
-				Height:     pkt.Height,
-				DeviceName: s.deviceName,
-			}
+			hello := s.helloFor(newEpoch, pkt.Width, pkt.Height, 0)
 			for _, sub := range s.subs {
 				sub.mu.Lock()
 				sub.awaitingKeyframe = true
@@ -803,15 +844,8 @@ func (s *Session) pumpVideo() {
 			_, w, h := s.gop.State()
 			var hello *HelloMessage
 			if epochChanged {
-				hello = &HelloMessage{
-					Protocol:   WireProtocol,
-					Rights:     s.rights,
-					Codec:      "h264",
-					Epoch:      epoch,
-					Width:      w,
-					Height:     h,
-					DeviceName: s.deviceName,
-				}
+				hm := s.helloFor(epoch, w, h, 0)
+				hello = &hm
 			}
 			cfgBytes := s.gop.Config()
 			for _, sub := range s.subs {
@@ -866,15 +900,7 @@ func (s *Session) pumpVideo() {
 				if sub.minEpoch > 0 && frame.Epoch < sub.minEpoch {
 					continue
 				}
-				hello := HelloMessage{
-					Protocol:   WireProtocol,
-					Rights:     s.rights,
-					Codec:      "h264",
-					Epoch:      frame.Epoch,
-					Width:      w,
-					Height:     h,
-					DeviceName: s.deviceName,
-				}
+				hello := s.helloFor(frame.Epoch, w, h, 0)
 				vf := VideoFrame{
 					Epoch:        frame.Epoch,
 					Seq:          frame.Seq,
@@ -905,12 +931,15 @@ func (s *Session) pumpVideo() {
 					continue
 				}
 				if !hasCredit {
-					// Still out of credits; keep waiting for credits + next keyframe.
+					// Reset IDR arrived before credit returned: mark so OnCredit
+					// triggers a fresh RESET_VIDEO once credit space opens.
+					sub.needResetOnCredit = true
 					sub.droppedCount++
 					sub.mu.Unlock()
 					continue
 				}
 				sub.awaitingKeyframe = false
+				sub.needResetOnCredit = false
 				sub.minEpoch = 0
 			}
 
@@ -1002,10 +1031,12 @@ func (s *Session) watchBridgeDone() {
 }
 
 // RevokeDataBarrier executes the synchronous data-plane revocation barrier for
-// this screen session (v0.5.0 spec §3.2 step 9): closes media/input lanes,
-// stops admitting any new control writes and joins the single control writer,
-// and closes device video/control streams. After RevokeDataBarrier returns,
-// zero newly admitted host writes or injections can occur.
+// this screen session (v0.5.0 spec §3.2 step 9): stops admitting new control
+// writes, closes device video/control streams first (unblocking any stuck
+// control write), joins the single control writer, and closes media/input
+// subscribers with EndMessage. Any concurrent caller waits until the full
+// barrier has completed. After RevokeDataBarrier returns, zero newly admitted
+// host writes or injections can occur.
 func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
 	if code == "" {
 		code = envelope.CodePreempted
@@ -1013,11 +1044,14 @@ func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
 	s.mu.Lock()
 	if s.barrierClosed {
 		s.mu.Unlock()
+		<-s.barrierDone
 		return
 	}
 	s.barrierClosed = true
 	s.endCode = code
 	s.endMsg = msg
+	rt := s.resetTimer
+	s.resetTimer = nil
 	subs := make([]*Subscriber, 0, len(s.subs))
 	for _, sub := range s.subs {
 		subs = append(subs, sub)
@@ -1025,14 +1059,25 @@ func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
 	s.subs = map[uint64]*Subscriber{}
 	s.mu.Unlock()
 
-	if s.ctrlWriter != nil {
-		s.ctrlWriter.CloseBarrier(envelope.New(code, "%s", msg))
+	defer close(s.barrierDone)
+	if rt != nil {
+		rt.Stop()
 	}
+	// 1. Refuse all new control writes immediately without blocking.
+	if s.ctrlWriter != nil {
+		s.ctrlWriter.StopAccepting(envelope.New(code, "%s", msg))
+	}
+	// 2. Close device streams BEFORE waiting on ctrlWriter so a stuck TCP/ADB
+	//    Write is unblocked immediately and can never stall revoke.
 	if s.videoStream != nil {
 		_ = s.videoStream.Close()
 	}
 	if s.controlStream != nil {
 		_ = s.controlStream.Close()
+	}
+	// 3. Join the single control writer goroutine so zero writes remain in flight.
+	if s.ctrlWriter != nil {
+		s.ctrlWriter.WaitDone()
 	}
 	for _, sub := range subs {
 		sub.closeWithEnd(&EndMessage{Code: code, Message: msg})
@@ -1042,29 +1087,46 @@ func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
 	}
 }
 
-// Close performs orderly teardown (v0.5.0 spec §3.2 step 9):
-//  1. While generation is still active, releases any stuck pressed pointers/keys.
+// Close performs orderly teardown (v0.5.0 spec §3.2 step 9).
+func (s *Session) Close() error {
+	return s.CloseWithReason(envelope.CodeLeaseExpired)
+}
+
+// CloseWithReason performs orderly teardown with an explicit end reason:
+//  1. While generation is still active, releases any stuck pressed pointers/keys
+//     (bounded so a stalled control socket never blocks teardown).
 //  2. Runs RevokeDataBarrier (zero newly admitted host writes after barrier).
 //  3. Joins the video pump goroutine.
 //  4. Closes the wrapper stdin (EOF triggers wrapper cleanup helper) and stream.
 //  5. Verifies exact absence of server process + jar on device within 3 s;
 //     removes journal only when confirmed clean, else keeps journal + parks
 //     cleanup_pending and returns CodeCleanupPending.
-func (s *Session) Close() error {
+func (s *Session) CloseWithReason(reason envelope.Code) error {
+	if reason == "" {
+		reason = envelope.CodeLeaseExpired
+	}
 	s.closeOnce.Do(func() {
 		if s.unregBarrier != nil {
 			s.unregBarrier()
 		}
-		// Release pressed pointers/keys while generation is still held.
+		// Release pressed pointers/keys while generation is still held (bounded).
 		if !s.bridge.IsRevoked() && s.ctrlWriter != nil {
 			s.mu.Lock()
 			alreadyClosed := s.barrierClosed
 			s.mu.Unlock()
 			if !alreadyClosed {
-				s.ctrlWriter.ReleaseAllInputs()
+				relDone := make(chan struct{})
+				go func() {
+					defer close(relDone)
+					s.ctrlWriter.ReleaseAllInputs()
+				}()
+				select {
+				case <-relDone:
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
 		}
-		s.RevokeDataBarrier(envelope.CodeLeaseExpired, "screen session closed")
+		s.RevokeDataBarrier(reason, "screen session closed")
 		<-s.pumpDone
 		s.closeErr = s.abortAndCleanDevice()
 	})

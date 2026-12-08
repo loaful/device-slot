@@ -165,6 +165,14 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 			if derr := DecodeJSONRecord(rec.Body, &ack); derr == nil && ack.EchoNonce == nonce {
 				return time.Since(start), nil
 			}
+		} else if rec.Type == RecordEnd {
+			var end EndMessage
+			_ = DecodeJSONRecord(rec.Body, &end)
+			code := end.Code
+			if code == "" {
+				code = envelope.CodePreempted
+			}
+			return 0, envelope.New(code, "screen session ended: %s", end.Message)
 		}
 	}
 }
@@ -269,8 +277,22 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 		}
 	}
 
+	// Measure initial authenticated echo RTT so the host sizes the wire credit
+	// window from observed RTT (v0.5.0 spec §3.2 step 7).
+	var rttMs uint32
+	if rtt, eerr := c.Echo(ctx, 1); eerr == nil {
+		ms := rtt.Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		rttMs = uint32(ms)
+	}
+
 	c.writeMu.Lock()
 	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "stream"})
+	if err == nil && rttMs > 0 {
+		_ = WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "credit", RTTMs: rttMs})
+	}
 	c.writeMu.Unlock()
 	if err != nil {
 		return stats, envelope.New(envelope.CodeInternal, "send stream subscribe: %v", err)
@@ -309,10 +331,7 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			if ctx.Err() != nil {
 				return stats, nil
 			}
-			if IsErrClosed(rerr) {
-				return stats, nil
-			}
-			return stats, envelope.New(envelope.CodeInternal, "read watch stream: %v", rerr)
+			return stats, envelope.New(envelope.CodeSlotOffline, "watch stream closed unexpectedly without end record: %v", rerr)
 		}
 		switch rec.Type {
 		case RecordHello:

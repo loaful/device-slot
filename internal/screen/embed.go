@@ -33,18 +33,19 @@ const (
 )
 
 //go:embed assets/scrcpy-server-v5.0.1
-var embeddedServerJar []byte
+var embeddedServerJar string
 
 //go:embed assets/NOTICE
 var EmbeddedNotice string
 
 // VerifyEmbeddedJar verifies the compiled-in scrcpy-server v5.0.1 bytes
-// against PinnedJarSize and PinnedJarSHA256 and returns a read-only view.
+// against PinnedJarSize and PinnedJarSHA256 and returns a fresh copy.
 func VerifyEmbeddedJar() ([]byte, error) {
-	if err := VerifyJarBytes(embeddedServerJar); err != nil {
+	b := []byte(embeddedServerJar)
+	if err := VerifyJarBytes(b); err != nil {
 		return nil, err
 	}
-	return embeddedServerJar, nil
+	return b, nil
 }
 
 // VerifyJarBytes checks that data has the exact pinned size and SHA-256 digest

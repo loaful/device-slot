@@ -61,12 +61,8 @@ func (m *Manager) verifyReverseClean(ctx context.Context, serial string) error {
 	return m.VerifyReverseClean(vctx, serial)
 }
 
-func (m *Manager) verifyScreenClean(ctx context.Context, stateDir, serial string) error {
-	journals, err := store.ReadScreenJournalsForSerial(stateDir, serial)
-	if err != nil {
-		return err
-	}
-	if len(journals) == 0 {
+func (m *Manager) verifyScreenClean(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error {
+	if len(entries) == 0 {
 		return nil
 	}
 	if m.VerifyScreenClean == nil {
@@ -78,7 +74,19 @@ func (m *Manager) verifyScreenClean(ctx context.Context, stateDir, serial string
 	}
 	vctx, cancel := context.WithTimeout(ctx, reverseVerifyTimeout)
 	defer cancel()
-	return m.VerifyScreenClean(vctx, stateDir, serial)
+	return m.VerifyScreenClean(vctx, serial, entries, dryRun)
+}
+
+func screenJournalsEqual(a, b []store.ScreenJournalRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].LeaseID != b[i].LeaseID || a[i].Fence != b[i].Fence || a[i].SCID != b[i].SCID || a[i].JarPath != b[i].JarPath {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileBeforeAcquire performs two serialized pre-grant reconciliations
@@ -147,11 +155,12 @@ func (m *Manager) reconcileBeforeAcquire(
 	live, liveErr := store.ReadAndReapLeases(env.StateDir, now, m.pidAlive, false)
 	parked, parkErr := store.ReadEffectiveCleanupPending(env.StateDir, now, m.pidAlive)
 	type parkedSnapshot struct {
-		serial    string
-		cpRec     store.CleanupPendingRecord
-		rawLease  store.LeaseRecord
-		hasRaw    bool
-		hasMarker bool
+		serial         string
+		cpRec          store.CleanupPendingRecord
+		rawLease       store.LeaseRecord
+		hasRaw         bool
+		hasMarker      bool
+		screenJournals []store.ScreenJournalRecord
 	}
 	var toVerify []parkedSnapshot
 	if liveErr == nil && parkErr == nil {
@@ -173,13 +182,18 @@ func (m *Manager) reconcileBeforeAcquire(
 				// Still owned by an unreachable live scoped process; do not clear.
 				continue
 			}
+			sj, sjErr := store.ReadScreenJournalsForSerial(env.StateDir, c.Serial)
+			if sjErr != nil {
+				continue
+			}
 			_, hasMarker := markers[c.Serial]
 			toVerify = append(toVerify, parkedSnapshot{
-				serial:    c.Serial,
-				cpRec:     cp,
-				rawLease:  rawRec,
-				hasRaw:    hasRaw,
-				hasMarker: hasMarker,
+				serial:         c.Serial,
+				cpRec:          cp,
+				rawLease:       rawRec,
+				hasRaw:         hasRaw,
+				hasMarker:      hasMarker,
+				screenJournals: sj,
 			})
 		}
 	}
@@ -195,7 +209,7 @@ func (m *Manager) reconcileBeforeAcquire(
 		if err := m.verifyReverseClean(ctx, snapItem.serial); err != nil {
 			continue
 		}
-		if err := m.verifyScreenClean(ctx, env.StateDir, snapItem.serial); err != nil {
+		if err := m.verifyScreenClean(ctx, snapItem.serial, snapItem.screenJournals, false); err != nil {
 			continue
 		}
 		eh, lerr := lock.Acquire(ctx, env.StateDir, m.lockTimeout())
@@ -203,26 +217,30 @@ func (m *Manager) reconcileBeforeAcquire(
 			return lerr
 		}
 		// Re-verify under pool.lock that the slot is still unleased and no newer
-		// parking event replaced the snapshot while verifyReverseClean ran.
+		// parking event or screen journal replaced the snapshot while verification ran.
 		curNow := m.now()
 		curLive, _ := store.ReadAndReapLeases(env.StateDir, curNow, m.pidAlive, false)
 		if _, isLive := curLive[snapItem.serial]; !isLive {
 			curMarkers, _ := store.ReadCleanupPending(env.StateDir)
 			markerRec, stillMarked := curMarkers[snapItem.serial]
 			curRaw, stillRaw, _ := store.ReadLeaseRaw(env.StateDir, snapItem.serial)
+			curSJ, curSJErr := store.ReadScreenJournalsForSerial(env.StateDir, snapItem.serial)
 
 			markerMatches := !stillMarked || (snapItem.hasMarker && markerRec.UpdatedAt == snapItem.cpRec.UpdatedAt && markerRec.Detail == snapItem.cpRec.Detail)
 			rawMatches := !stillRaw || (snapItem.hasRaw && curRaw.LeaseID == snapItem.rawLease.LeaseID && curRaw.Fence == snapItem.rawLease.Fence && !store.IsLeaseAlive(curRaw, curNow, m.pidAlive))
-			if markerMatches && rawMatches {
+			sjMatches := curSJErr == nil && screenJournalsEqual(curSJ, snapItem.screenJournals)
+			if markerMatches && rawMatches && sjMatches {
 				if stillMarked {
 					if delErr := store.DeleteCleanupPending(env.StateDir, snapItem.serial); delErr != nil {
 						_ = eh.Release()
 						return delErr
 					}
 				}
-				if delErr := store.DeleteScreenJournalsForSerial(env.StateDir, snapItem.serial); delErr != nil {
-					_ = eh.Release()
-					return delErr
+				for _, rec := range snapItem.screenJournals {
+					if delErr := store.RemoveScreenJournalEntry(env.StateDir, snapItem.serial, rec.LeaseID, rec.Fence, rec.SCID); delErr != nil {
+						_ = eh.Release()
+						return delErr
+					}
 				}
 				if stillRaw {
 					if delErr := store.DeleteLease(env.StateDir, snapItem.serial); delErr != nil {

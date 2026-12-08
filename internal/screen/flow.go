@@ -120,10 +120,15 @@ func (c *CreditWindow) OnSend(seq uint64) {
 }
 
 // OnCredit advances the cumulative credited sequence number (from either a
-// piggybacked input credit or a standalone credit ack).
+// piggybacked input credit or a standalone credit ack). Credits above
+// lastSentSeq are clamped to lastSentSeq so a caller can never pre-credit
+// future unsent frames.
 func (c *CreditWindow) OnCredit(seq uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if seq > c.lastSentSeq {
+		seq = c.lastSentSeq
+	}
 	if seq <= c.creditedSeq {
 		return
 	}

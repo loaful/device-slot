@@ -107,6 +107,7 @@ type ControlMessage struct {
 	Fresh bool   `json:"fresh,omitempty"`
 	Seq   uint64 `json:"seq,omitempty"`
 	Nonce uint64 `json:"nonce,omitempty"`
+	RTTMs uint32 `json:"rtt_ms,omitempty"`
 }
 
 // EndMessage is the JSON body of RecordEnd (h2c).

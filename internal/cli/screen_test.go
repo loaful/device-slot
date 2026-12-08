@@ -100,9 +100,20 @@ func (f *cliFakeScreenUpstream) dialer() adbbridge.UpstreamDialer {
 }
 
 var (
-	cliReJar  = regexp.MustCompile(`JAR='([^']+)'`)
-	cliReScid = regexp.MustCompile(`scid=([0-9a-f]{8})`)
+	cliReJar       = regexp.MustCompile(`JAR='([^']+)'`)
+	cliReScid      = regexp.MustCompile(`scid=([0-9a-f]{8})`)
+	cliReScidSplit = regexp.MustCompile(`SCID='scid=''([0-9a-f]{4})''([0-9a-f]{4})'`)
 )
+
+func cliExtractScid(cmd string) (string, bool) {
+	if m := cliReScid.FindStringSubmatch(cmd); len(m) == 2 {
+		return m[1], true
+	}
+	if m := cliReScidSplit.FindStringSubmatch(cmd); len(m) == 3 {
+		return m[1] + m[2], true
+	}
+	return "", false
+}
 
 func (f *cliFakeScreenUpstream) handle(conn net.Conn) {
 	selected := ""
@@ -132,25 +143,38 @@ func (f *cliFakeScreenUpstream) handle(conn net.Conn) {
 			_ = adbproto.WriteOKAY(conn)
 			if strings.Contains(cmd, "DS_SCREEN_CLEAN=1") {
 				jm := cliReJar.FindStringSubmatch(cmd)
-				sm := cliReScid.FindStringSubmatch(cmd)
-				if len(jm) == 2 && len(sm) == 2 {
+				scid, okS := cliExtractScid(cmd)
+				if len(jm) == 2 && okS {
+					mutating := strings.Contains(cmd, "kill -TERM") || strings.Contains(cmd, "rm -f")
 					f.mu.Lock()
-					delete(f.files, jm[1])
-					for pid, cl := range f.procs {
-						if strings.Contains(cl, "com.genymobile.scrcpy.Server") && strings.Contains(cl, "scid="+sm[1]) {
-							delete(f.procs, pid)
+					if mutating {
+						delete(f.files, jm[1])
+						for pid, cl := range f.procs {
+							if strings.Contains(cl, "com.genymobile.scrcpy.Server") && strings.Contains(cl, "scid="+scid) {
+								delete(f.procs, pid)
+							}
+						}
+					}
+					_, jarExists := f.files[jm[1]]
+					procFound := false
+					for _, cl := range f.procs {
+						if strings.Contains(cl, "com.genymobile.scrcpy.Server") && strings.Contains(cl, "scid="+scid) {
+							procFound = true
 						}
 					}
 					f.mu.Unlock()
-					_, _ = conn.Write([]byte("DS_SCREEN_CLEAN=1\n"))
+					if !jarExists && !procFound {
+						_, _ = conn.Write([]byte("DS_SCREEN_CLEAN=1\n"))
+					} else {
+						_, _ = conn.Write([]byte("DS_SCREEN_DIRTY=still_present\n"))
+					}
 				}
 				return
 			}
 			if strings.Contains(cmd, "com.genymobile.scrcpy.Server") {
 				jm := cliReJar.FindStringSubmatch(cmd)
-				sm := cliReScid.FindStringSubmatch(cmd)
-				if len(jm) == 2 && len(sm) == 2 {
-					scid := sm[1]
+				scid, okS := cliExtractScid(cmd)
+				if len(jm) == 2 && okS {
 					f.mu.Lock()
 					f.nextPID++
 					pid := f.nextPID
@@ -553,7 +577,21 @@ func TestScreenJournalUnparkAndDoctorIntegration(t *testing.T) {
 		t.Fatalf("doctor did not report cleanup_pending screen journal: %s", raw)
 	}
 
-	// unpark must reconcile and clear the orphaned screen server + jar + journal!
+	// unpark --dry-run MUST be strictly read-only on device: it must NOT kill
+	// the orphaned process or remove the jar, and must fail closed with cleanup_pending!
+	code, doc, raw = run([]string{"unpark", "emulator-5554", "--dry-run"})
+	if code != 5 {
+		t.Fatalf("expected exit 5 cleanup_pending on dirty unpark --dry-run, got code=%d raw=%s", code, raw)
+	}
+	fakeUp.mu.Lock()
+	_, procStillDry := fakeUp.procs[4444]
+	_, jarStillDry := fakeUp.files[jarPath]
+	fakeUp.mu.Unlock()
+	if !procStillDry || !jarStillDry {
+		t.Fatalf("unpark --dry-run mutated device state! proc=%v jar=%v", procStillDry, jarStillDry)
+	}
+
+	// unpark (real) must reconcile and clear the orphaned screen server + jar + journal!
 	code, doc, raw = run([]string{"unpark", "emulator-5554"})
 	if code != 0 || doc["ok"] != true {
 		t.Fatalf("unpark failed: code=%d raw=%s", code, raw)

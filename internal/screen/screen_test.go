@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -511,8 +513,8 @@ func TestCreditFlowControlWindowDropAndResetRecovery(t *testing.T) {
 		t.Fatalf("RESET_VIDEO not rate-limited: sent %d in <1s", rc)
 	}
 
-	// Return cumulative credits for the sent frames.
-	sub.OnCredit(lastSeq + 100)
+	// Return exact cumulative credits for the sent frames (clamping verified separately).
+	sub.OnCredit(lastSeq)
 
 	// Fake emits new epoch after drop; subscriber must resume with config prepended to IDR!
 	_ = writeFakeScrcpySessionMeta(vc, 1080, 2400, false)
@@ -714,16 +716,16 @@ func TestMoveCoalescingAndPressedReleaseOnDisconnect(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = cw.EnqueueTouchReliable(1, 1, EncodeScrcpyInjectTouch(AndroidActionDown, 1, 10, 10, 100, 100, 1, 0, 0))
+		_ = cw.EnqueueTouchReliable(1, 1, 1, EncodeScrcpyInjectTouch(AndroidActionDown, 1, 10, 10, 100, 100, 1, 0, 0))
 	}()
 	time.Sleep(20 * time.Millisecond)
 
-	// Queue 3 MOVEs for pointer 1 epoch 1 while writer is busy: should coalesce into ONE MOVE with final x=30!
+	// Queue 3 MOVEs for client 1 pointer 1 epoch 1 while writer is busy: should coalesce into ONE MOVE with final x=30!
 	for _, x := range []int32{15, 20, 30} {
 		wg.Add(1)
 		go func(cx int32) {
 			defer wg.Done()
-			_, _ = cw.EnqueueMove(1, 1, EncodeScrcpyInjectTouch(AndroidActionMove, 1, cx, 10, 100, 100, 1, 0, 0))
+			_, _ = cw.EnqueueMove(1, 1, 1, EncodeScrcpyInjectTouch(AndroidActionMove, 1, cx, 10, 100, 100, 1, 0, 0))
 		}(x)
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -731,7 +733,7 @@ func TestMoveCoalescingAndPressedReleaseOnDisconnect(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = cw.EnqueueTouchReliable(1, 1, EncodeScrcpyInjectTouch(AndroidActionUp, 1, 30, 10, 100, 100, 0, 0, 0))
+		_ = cw.EnqueueTouchReliable(1, 1, 1, EncodeScrcpyInjectTouch(AndroidActionUp, 1, 30, 10, 100, 100, 0, 0, 0))
 	}()
 	time.Sleep(20 * time.Millisecond)
 	close(gate)
@@ -1165,4 +1167,404 @@ func TestScreenSocketPermissions0600Inside0500Dir(t *testing.T) {
 		t.Fatalf("expected lease socket dir removed on Close, got err=%v", err)
 	}
 	_ = fmt.Sprint()
+}
+
+// --- Round 1 Audit Regression Tests ---
+
+func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
+	scid := "0a1b2c3d"
+	jarPath := JarPathFor(9, scid)
+
+	// 1. Verify generated script never contains contiguous literal needle in sh -c argv.
+	cleanCmd, err := BuildCleanupAndVerifyCommand(jarPath, scid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cleanCmd, "com.genymobile.scrcpy.Server") || strings.Contains(cleanCmd, "scid="+scid) {
+		t.Fatalf("cleanup shell command contains contiguous literal needle (would self-match in /proc/$$/cmdline)")
+	}
+	verifyCmd, err := BuildVerifyOnlyCommand(jarPath, scid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(verifyCmd, "kill ") || strings.Contains(verifyCmd, "rm -f") {
+		t.Fatalf("BuildVerifyOnlyCommand must be strictly read-only, got: %s", verifyCmd)
+	}
+
+	// 2. Execute real /bin/sh against a fake /proc tree to prove exact matching:
+	//    - sh's own cmdline does NOT match
+	//    - app_process with wrong CLASSPATH jar does NOT match
+	//    - app_process with exact scid + exact CLASSPATH jar DOES match
+	//    - missing proc dir fails closed with DS_SCREEN_DIRTY=proc_unreadable
+	fakeProc := t.TempDir()
+	writeFakeProc := func(pid int, cmdline, environ string) {
+		pdir := filepath.Join(fakeProc, fmt.Sprintf("%d", pid))
+		if err := os.MkdirAll(pdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(cmdline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "environ"), []byte(environ), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unrelated shell running the cleanup script itself:
+	writeFakeProc(1001, "/system/bin/sh\x00-c\x00com.genymobile.scrcpy.Server scid="+scid+"\x00", "PATH=/bin\x00")
+	// app_process with matching scid but DIFFERENT jar path:
+	writeFakeProc(1002, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH=/data/local/tmp/ds-screen-99-deadbeef.jar\x00")
+
+	cmd, err := buildCleanupOrVerifyCommand(fakeProc, jarPath, scid, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("/bin/sh", "-c", cmd).CombinedOutput()
+	if err != nil || !hasExactCleanSentinel(string(out)) {
+		t.Fatalf("expected clean when only sh and mismatched-jar proc exist; err=%v out=%q", err, string(out))
+	}
+
+	// Now add the exact target app_process (matching scid AND exact CLASSPATH=jarPath):
+	writeFakeProc(1003, "/system/bin/app_process64\x00/\x00com.genymobile.scrcpy.Server\x005.0.1\x00scid="+scid+"\x00", "CLASSPATH="+jarPath+"\x00")
+	out2, err := exec.Command("/bin/sh", "-c", cmd).CombinedOutput()
+	if err != nil || hasExactCleanSentinel(string(out2)) || !strings.Contains(string(out2), "1003") {
+		t.Fatalf("expected DS_SCREEN_DIRTY matching exact target pid 1003; err=%v out=%q", err, string(out2))
+	}
+
+	// Unreadable/missing proc root must fail closed.
+	missingProcCmd, err := buildCleanupOrVerifyCommand(filepath.Join(t.TempDir(), "no-proc"), jarPath, scid, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out3, err := exec.Command("/bin/sh", "-c", missingProcCmd).CombinedOutput()
+	if err != nil || hasExactCleanSentinel(string(out3)) || !strings.Contains(string(out3), "proc_unreadable") {
+		t.Fatalf("expected fail-closed proc_unreadable, got err=%v out=%q", err, string(out3))
+	}
+}
+
+func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.T) {
+	// 1. OnCredit above lastSentSeq must clamp to lastSentSeq and never pre-credit future frames.
+	cw := NewCreditWindow(2, 20)
+	cw.OnSend(1)
+	cw.OnSend(2)
+	cw.OnCredit(999) // tries to pre-credit future frames!
+	if cw.InFlight() != 0 {
+		t.Fatalf("InFlight after crediting sent frames = %d, want 0", cw.InFlight())
+	}
+	cw.OnSend(3)
+	cw.OnSend(4)
+	if cw.InFlight() != 2 || cw.CanSend() {
+		t.Fatalf("pre-credit bypass bug: after sending 3,4 InFlight=%d CanSend=%v (want 2, false)", cw.InFlight(), cw.CanSend())
+	}
+
+	// 2. Reset IDR arriving BEFORE credit returns must not hang a static screen once credit arrives;
+	//    and back-to-back shot --fresh during 1s cooldown must recover via deferred reset timer.
+	fake := startFakeUpstreamADB(t, "emulator-5554")
+	fake.autoEmitFrames = false
+	bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-r1flow", 1)
+	defer bridge.Close()
+
+	sess, err := StartSession(context.Background(), SessionConfig{
+		Bridge:              bridge,
+		StateDir:            t.TempDir(),
+		Rights:              RightsView,
+		InitialCreditWindow: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	sub, err := sess.Subscribe(false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Unsubscribe(sub)
+	_, _ = sub.NextEvent(context.Background()) // drain hello
+
+	fake.mu.Lock()
+	vc := fake.lastInst.videoConn
+	fake.mu.Unlock()
+	cfgBytes := mustHex(t, testH264ConfigHex)
+	idrBytes := mustHex(t, testH264IDRHex)
+	deltaBytes := mustHex(t, testH264DeltaHex)
+
+	// Send 1 IDR -> fills window=1 when popped.
+	_ = writeFakeScrcpyPacket(vc, true, false, 0, cfgBytes)
+	_ = writeFakeScrcpyPacket(vc, false, true, 1000, idrBytes)
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	var firstSeq uint64
+	for firstSeq == 0 {
+		ev, ok := sub.NextEvent(ctx1)
+		if !ok {
+			t.Fatalf("did not receive first IDR")
+		}
+		if ev.video != nil {
+			firstSeq = ev.video.Seq
+		}
+	}
+	cancel1()
+
+	// Exceed window with delta -> sub enters awaitingKeyframe.
+	// Then emit a reset IDR BEFORE credit returns -> it gets dropped and sets needResetOnCredit!
+	_ = writeFakeScrcpyPacket(vc, false, false, 2000, deltaBytes)
+	_ = writeFakeScrcpySessionMeta(vc, 1080, 2400, false)
+	_ = writeFakeScrcpyPacket(vc, true, false, 0, cfgBytes)
+	_ = writeFakeScrcpyPacket(vc, false, true, 3000, idrBytes)
+	waitUntil(t, 2*time.Second, func() bool {
+		sub.mu.Lock()
+		defer sub.mu.Unlock()
+		return sub.needResetOnCredit
+	})
+
+	// Now return credit on a static screen: OnCredit MUST trigger a fresh RESET_VIDEO
+	// (either immediately or after 1s rate-limit timer) and deliver the recovered IDR!
+	sub.OnCredit(firstSeq)
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	recovered := false
+	for !recovered {
+		ev, ok := sub.NextEvent(ctx2)
+		if !ok {
+			t.Fatalf("static screen hung after credit returned post-dropped-IDR")
+		}
+		if ev.video != nil && (ev.video.Flags&FlagVideoKeyFrame) != 0 && ev.video.Epoch >= 3 {
+			recovered = true
+		}
+	}
+}
+
+func TestRevokeDataBarrierStuckWriteAndConcurrentCallers(t *testing.T) {
+	// Prove RevokeDataBarrier unblocks a stuck control-socket Write by closing
+	// controlStream BEFORE waiting on ctrlWriter, and blocks a second concurrent
+	// caller until the first barrier completes.
+	writeStarted := make(chan struct{})
+	unblockWrite := make(chan struct{})
+	var closeOnce sync.Once
+	stuckConn := &stuckTestStream{
+		onWrite: func() {
+			select {
+			case <-writeStarted:
+			default:
+				close(writeStarted)
+			}
+			<-unblockWrite
+		},
+		onClose: func() {
+			closeOnce.Do(func() { close(unblockWrite) })
+		},
+	}
+
+	cw := NewControlWriter(stuckConn)
+	sess := &Session{
+		controlStream: stuckConn,
+		ctrlWriter:    cw,
+		subs:          map[uint64]*Subscriber{},
+		done:          make(chan struct{}),
+		barrierDone:   make(chan struct{}),
+	}
+
+	// Start a write that blocks inside stuckConn.Write.
+	go func() { _ = cw.EnqueueReliable([]byte{0}) }()
+	<-writeStarted
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	go func() {
+		defer wg.Done()
+		sess.RevokeDataBarrier(envelope.CodePreempted, "revoke-1")
+		close(done1)
+	}()
+	go func() {
+		defer wg.Done()
+		sess.RevokeDataBarrier(envelope.CodePreempted, "revoke-2")
+		close(done2)
+	}()
+
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("RevokeDataBarrier stalled on stuck control write")
+	}
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("concurrent RevokeDataBarrier did not complete")
+	}
+	wg.Wait()
+}
+
+type stuckTestStream struct {
+	onWrite func()
+	onClose func()
+}
+
+func (s *stuckTestStream) Read([]byte) (int, error) { return 0, fmt.Errorf("closed") }
+func (s *stuckTestStream) Write(p []byte) (int, error) {
+	s.onWrite()
+	return 0, fmt.Errorf("closed")
+}
+func (s *stuckTestStream) Close() error {
+	s.onClose()
+	return nil
+}
+
+func TestPerClientMoveCoalescingStrictEpochAndUploadCrashHook(t *testing.T) {
+	// 1. Two clients both using pointerID=1 must NOT coalesce each other's MOVEs.
+	gate := make(chan struct{})
+	var (
+		mu      sync.Mutex
+		written [][]byte
+	)
+	cw := NewControlWriter(writerFunc(func(p []byte) (int, error) {
+		<-gate
+		mu.Lock()
+		written = append(written, append([]byte(nil), p...))
+		mu.Unlock()
+		return len(p), nil
+	}))
+	defer cw.CloseBarrier(nil)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_ = cw.EnqueueTouchReliable(1, 1, 1, EncodeScrcpyInjectTouch(AndroidActionDown, 1, 10, 10, 100, 100, 1, 0, 0))
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		_, _ = cw.EnqueueMove(1, 1, 1, EncodeScrcpyInjectTouch(AndroidActionMove, 1, 20, 10, 100, 100, 1, 0, 0))
+	}()
+	time.Sleep(5 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		_, _ = cw.EnqueueMove(2, 1, 1, EncodeScrcpyInjectTouch(AndroidActionMove, 1, 80, 10, 100, 100, 1, 0, 0))
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	mu.Lock()
+	if len(written) != 3 {
+		t.Fatalf("clients 1 and 2 MOVEs with pointerID=1 must not coalesce together: got %d writes, want 3", len(written))
+	}
+	mu.Unlock()
+
+	// 2. key/text/back_or_screen_on with epoch=0 must fail with CodeSuperseded.
+	for _, msg := range []InputMessage{
+		{ID: 1, Epoch: 0, Op: "key", Action: "down", Keycode: 4},
+		{ID: 1, Epoch: 0, Op: "text", Text: "hi"},
+		{ID: 1, Epoch: 0, Op: "back_or_screen_on", Action: "down"},
+	} {
+		if _, _, _, _, _, _, err := ValidateAndEncodeInput(msg, RightsInteract, 0, 1, 1080, 2400); err == nil || envelope.As(err).Code != envelope.CodeSuperseded {
+			t.Fatalf("op %s with epoch=0 was not rejected with superseded: %v", msg.Op, err)
+		}
+	}
+
+	// 3. Real StartSession crash right after write-ahead journal (OnAfterJournal):
+	//    journal stays on disk and blocks new sessions until reconciled.
+	fake := startFakeUpstreamADB(t, "emulator-5554")
+	stateDir := t.TempDir()
+	bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-hookcrash", 1)
+	defer bridge.Close()
+	_, err := StartSession(context.Background(), SessionConfig{
+		Bridge:   bridge,
+		StateDir: stateDir,
+		Rights:   RightsView,
+		OnAfterJournal: func(rec store.ScreenJournalRecord) error {
+			return fmt.Errorf("simulated SIGKILL during upload")
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected StartSession to fail on simulated crash")
+	}
+	if recs, _ := store.ReadScreenJournalsForSerial(stateDir, fake.serial); len(recs) != 1 {
+		t.Fatalf("expected persisted write-ahead journal after upload crash, got %+v", recs)
+	}
+	if err := ReconcileScreenJournals(context.Background(), fake.dialer(), stateDir, fake.serial); err != nil {
+		t.Fatalf("reconcile after upload crash failed: %v", err)
+	}
+}
+
+func TestWatchEndFlushAndUnexpectedEOF(t *testing.T) {
+	// 1. Session revoke flushes RecordEnd to watching clients before closing socket.
+	fake := startFakeUpstreamADB(t, "emulator-5554")
+	shortRoot := shortTempDir(t)
+	bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-endflush", 1)
+	defer bridge.Close()
+
+	sess, err := StartSession(context.Background(), SessionConfig{
+		Bridge: bridge, StateDir: shortRoot, Rights: RightsView,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := StartSocketServer(SocketServerConfig{
+		Session:  sess,
+		StateDir: shortRoot,
+		LeaseID:  "sl-endflush",
+	})
+	if err != nil {
+		_ = sess.Close()
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cl, err := Dial(context.Background(), srv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+
+	watchErrCh := make(chan error, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, werr := cl.Watch(context.Background(), &buf, false, 0)
+		watchErrCh <- werr
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	_ = sess.CloseWithReason(envelope.CodePreempted)
+
+	select {
+	case werr := <-watchErrCh:
+		if werr == nil || envelope.As(werr).Code != envelope.CodePreempted {
+			t.Fatalf("expected CodePreempted from RecordEnd flush, got %v", werr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Watch did not receive flushed RecordEnd")
+	}
+
+	// 2. Unexpected raw socket EOF (no RecordEnd) must return CodeSlotOffline, never nil.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go func() {
+		_ = WriteJSONRecord(c2, RecordHello, HelloMessage{
+			Protocol: WireProtocol, Codec: "h264", Epoch: 1, Width: 1080, Height: 2400, Rights: RightsView,
+		})
+		// Reply to echo RTT probe, then consume stream subscribe + credit and close abruptly.
+		for range 3 {
+			r, rerr := ReadRawRecord(c2)
+			if rerr != nil {
+				break
+			}
+			var ctl ControlMessage
+			if DecodeJSONRecord(r.Body, &ctl) == nil && ctl.Op == "echo" {
+				_ = WriteJSONRecord(c2, RecordAck, AckMessage{EchoNonce: ctl.Nonce})
+			}
+		}
+		_ = c2.Close() // abrupt EOF without RecordEnd
+	}()
+	rec, err := ReadRawRecord(c1)
+	if err != nil || rec.Type != RecordHello {
+		t.Fatalf("read hello: %v", err)
+	}
+	rawCl := &Client{conn: c1, hello: HelloMessage{Protocol: WireProtocol, Codec: "h264", Epoch: 1, Width: 1080, Height: 2400}, pacer: NewCreditPacer(time.Now)}
+	var out bytes.Buffer
+	if _, err := rawCl.Watch(context.Background(), &out, true, 0); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
+		t.Fatalf("expected CodeSlotOffline on unexpected EOF, got %v", err)
+	}
 }

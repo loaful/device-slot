@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -34,187 +33,141 @@ func screenGroup() registry.Group {
 	}
 }
 
-func screenClientTargetFlags() []registry.Flag {
-	return []registry.Flag{
-		{Name: "socket", Kind: registry.FlagString, Input: sanitize.Path, Help: "explicit AF_UNIX screen.sock path (or set DEVICE_SLOT_SCREEN_SOCKET)"},
-		{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "resolve screen.sock from the active local lease for this Android serial"},
-		{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "alias for --serial"},
-		{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "resolve screen.sock from an explicit lease id (or DEVICE_SLOT_LEASE / ADB_SLOT_LEASE)"},
-		{Name: "dry-run", Kind: registry.FlagBool, Help: "validate arguments and target socket resolution without sending input or reading video"},
-	}
+var screenTargetFlags = []registry.Flag{
+	{Name: "socket", Kind: registry.FlagString, Input: sanitize.Path, Help: "explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)"},
+	{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "resolve screen.sock from the active lease for this serial"},
+	{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "alias for --serial"},
+	{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)"},
+	{Name: "dry-run", Kind: registry.FlagBool, Help: "validate arguments and target socket without I/O"},
+}
+
+func screenClientFlags(extra ...registry.Flag) []registry.Flag {
+	return append(extra, screenTargetFlags...)
 }
 
 func screenVerbs(program string) []*registry.Verb {
 	return []*registry.Verb{
 		{
-			Path:       []string{"screen", "serve"},
-			Summary:    "acquire a local Android lease, start the pinned scrcpy-server v5.0.1 session, and serve screen.sock",
-			Mutating:   true,
-			Idempotent: false,
+			Path:     []string{"screen", "serve"},
+			Summary:  "lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock",
+			Mutating: true,
 			Flags: []registry.Flag{
-				{Name: "phone", Kind: registry.FlagBool, Help: "select an Android phone role slot"},
-				{Name: "fold", Kind: registry.FlagBool, Help: "select an Android foldable/resizable role slot"},
-				{Name: "emulator", Kind: registry.FlagBool, Help: "select an Android emulator slot"},
-				{Name: "physical", Kind: registry.FlagBool, Help: "select a physical USB Android device slot"},
-				{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit Android slot serial"},
+				{Name: "phone", Kind: registry.FlagBool, Help: "select Android phone role slot"},
+				{Name: "fold", Kind: registry.FlagBool, Help: "select Android fold role slot"},
+				{Name: "emulator", Kind: registry.FlagBool, Help: "select Android emulator slot"},
+				{Name: "physical", Kind: registry.FlagBool, Help: "select physical Android slot"},
+				{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit Android slot serial"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "alias for --serial"},
-				{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner/principal identifier"},
-				{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "lease time-to-live (1s..4h)"},
-				{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "bounded wait for a free slot (0s..10m)"},
-				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "screen session rights: view, interact (default), or debug"},
-				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "optional video max dimension (clamped <= 1920)"},
-				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "optional video max frame rate (clamped <= 60)"},
-				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "optional video bit rate in bps (clamped <= 8000000)"},
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "preview slot selection and encoder bounds without acquiring a lease or touching the device"},
+				{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "lease owner identifier"},
+				{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "lease TTL (1s..4h)"},
+				{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "bounded wait for a free slot"},
+				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "rights: view, interact, or debug"},
+				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "max video dimension (<= 1920)"},
+				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "max video FPS (<= 60)"},
+				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "video bit rate bps (<= 8000000)"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "preview slot and encoder bounds without mutating"},
 			},
 			Guardrails: []string{
-				"Android-only (physical phones and emulators); iOS slots fail closed with capability_unsupported",
-				"persists a write-ahead screen journal before any device side effect and verifies embedded scrcpy-server v5.0.1 SHA-256 on push read-back",
-				"binds 0600 screen.sock inside a 0500 per-lease directory (zero TCP/UDP/HTTP listeners) and revokes cleanly inside RevokeDataBarrier on exit, expiry, or control revoke",
-				"refuses new screen sessions while cleanup_pending or an unreconciled screen journal exists on the slot",
+				"Android-only; write-ahead journal + SHA-256 read-back before launch; 0600 screen.sock in 0500 lease dir",
+				"refuses new sessions while cleanup_pending or unreconciled screen journals exist",
 			},
-			Examples: []string{
-				program + " screen serve --serial emulator-5554",
-				program + " screen serve --physical --rights view --max-size 1280 --max-fps 30",
-				program + " screen serve --dry-run",
-			},
-			Run:  runScreenServe,
-			Text: textScreenServe,
+			Examples: []string{program + " screen serve --serial emulator-5554"},
+			Run:      runScreenServe,
+			Text:     textScreenServe,
 		},
 		{
-			Path:       []string{"screen", "tap"},
-			Summary:    "inject a touch down+up tap at (x, y) over screen.sock and return after the host control-socket write ack",
-			Mutating:   true,
-			Idempotent: false,
+			Path:     []string{"screen", "tap"},
+			Summary:  "inject a touch tap at (x, y) over screen.sock",
+			Mutating: true,
 			Args: []registry.Arg{
-				{Name: "x", Kind: sanitize.ID, Required: true, Help: "non-negative horizontal screen coordinate in pixels"},
-				{Name: "y", Kind: sanitize.ID, Required: true, Help: "non-negative vertical screen coordinate in pixels"},
+				{Name: "x", Kind: sanitize.ID, Required: true, Help: "X pixel coordinate"},
+				{Name: "y", Kind: sanitize.ID, Required: true, Help: "Y pixel coordinate"},
 			},
-			Flags: append([]registry.Flag{
-				{Name: "hold-ms", Kind: registry.FlagInt, Default: "30", Min: 0, Max: 10000, Help: "dwell time between down and up in milliseconds (default 30)"},
-			}, screenClientTargetFlags()...),
-			Guardrails: []string{
-				"returns after the host writes the scrcpy control message to the control socket (never spawns adb shell input)",
-				"requires interact or debug rights on the screen session; view rights fail with service_not_allowed",
-			},
-			Examples: []string{
-				program + " screen tap 540 1200",
-				program + " screen tap 540 1200 --serial emulator-5554",
-			},
-			Run:  runScreenTap,
-			Text: textScreenInput,
+			Flags: screenClientFlags(
+				registry.Flag{Name: "hold-ms", Kind: registry.FlagInt, Default: "30", Min: 0, Max: 10000, Help: "down-to-up dwell ms"},
+			),
+			Guardrails: []string{"returns after host control-socket write ack; requires interact or debug rights"},
+			Examples:   []string{program + " screen tap 540 1200"},
+			Run:        runScreenTap,
+			Text:       textScreenInput,
 		},
 		{
-			Path:       []string{"screen", "swipe"},
-			Summary:    "inject a touch swipe from (x1, y1) to (x2, y2) over screen.sock and return after the host control-socket write ack",
-			Mutating:   true,
-			Idempotent: false,
+			Path:     []string{"screen", "swipe"},
+			Summary:  "inject a touch swipe from (x1, y1) to (x2, y2) over screen.sock",
+			Mutating: true,
 			Args: []registry.Arg{
-				{Name: "x1", Kind: sanitize.ID, Required: true, Help: "start X coordinate in pixels"},
-				{Name: "y1", Kind: sanitize.ID, Required: true, Help: "start Y coordinate in pixels"},
-				{Name: "x2", Kind: sanitize.ID, Required: true, Help: "end X coordinate in pixels"},
-				{Name: "y2", Kind: sanitize.ID, Required: true, Help: "end Y coordinate in pixels"},
+				{Name: "x1", Kind: sanitize.ID, Required: true, Help: "start X"},
+				{Name: "y1", Kind: sanitize.ID, Required: true, Help: "start Y"},
+				{Name: "x2", Kind: sanitize.ID, Required: true, Help: "end X"},
+				{Name: "y2", Kind: sanitize.ID, Required: true, Help: "end Y"},
 			},
-			Flags: append([]registry.Flag{
-				{Name: "ms", Kind: registry.FlagInt, Default: "300", Min: 1, Max: 30000, Help: "swipe duration in milliseconds (default 300)"},
-				{Name: "steps", Kind: registry.FlagInt, Default: "10", Min: 1, Max: 200, Help: "intermediate move steps (default 10)"},
-			}, screenClientTargetFlags()...),
-			Guardrails: []string{
-				"returns after the host writes the final UP event to the control socket (never spawns adb shell input)",
-				"requires interact or debug rights on the screen session",
-			},
-			Examples: []string{
-				program + " screen swipe 540 1800 540 600 --ms 300",
-			},
-			Run:  runScreenSwipe,
-			Text: textScreenInput,
+			Flags: screenClientFlags(
+				registry.Flag{Name: "ms", Kind: registry.FlagInt, Default: "300", Min: 1, Max: 30000, Help: "swipe duration ms"},
+				registry.Flag{Name: "steps", Kind: registry.FlagInt, Default: "10", Min: 1, Max: 200, Help: "move steps"},
+			),
+			Guardrails: []string{"returns after host control-socket write ack; requires interact or debug rights"},
+			Examples:   []string{program + " screen swipe 540 1800 540 600 --ms 300"},
+			Run:        runScreenSwipe,
+			Text:       textScreenInput,
 		},
 		{
-			Path:       []string{"screen", "key"},
-			Summary:    "inject an Android keycode down+up over screen.sock and return after the host control-socket write ack",
-			Mutating:   true,
-			Idempotent: false,
+			Path:     []string{"screen", "key"},
+			Summary:  "inject an Android keycode down+up over screen.sock",
+			Mutating: true,
 			Args: []registry.Arg{
-				{Name: "code", Kind: sanitize.ID, Required: true, Help: "Android integer keycode or symbolic name (e.g. BACK, HOME, ENTER, POWER, DEL, 4)"},
+				{Name: "code", Kind: sanitize.ID, Required: true, Help: "Android keycode integer or name (e.g. BACK, HOME, ENTER)"},
 			},
-			Flags: append([]registry.Flag{
-				{Name: "meta", Kind: registry.FlagInt, Default: "0", Min: 0, Help: "Android KeyEvent metastate bitmask (default 0)"},
-			}, screenClientTargetFlags()...),
-			Guardrails: []string{
-				"returns after the host writes the key events to the control socket",
-				"requires interact or debug rights on the screen session",
-			},
-			Examples: []string{
-				program + " screen key BACK",
-				program + " screen key 66",
-			},
-			Run:  runScreenKey,
-			Text: textScreenInput,
+			Flags: screenClientFlags(
+				registry.Flag{Name: "meta", Kind: registry.FlagInt, Default: "0", Min: 0, Help: "Android KeyEvent metastate"},
+			),
+			Guardrails: []string{"returns after host control-socket write ack; requires interact or debug rights"},
+			Examples:   []string{program + " screen key BACK"},
+			Run:        runScreenKey,
+			Text:       textScreenInput,
 		},
 		{
-			Path:       []string{"screen", "text"},
-			Summary:    "inject UTF-8 text over screen.sock and return after the host control-socket write ack",
-			Mutating:   true,
-			Idempotent: false,
+			Path:     []string{"screen", "text"},
+			Summary:  "inject UTF-8 text (1..300 bytes) over screen.sock",
+			Mutating: true,
 			Args: []registry.Arg{
-				{Name: "text", Kind: sanitize.SingleLine, Required: true, Help: "UTF-8 text string to inject (1..300 bytes)"},
+				{Name: "text", Kind: sanitize.SingleLine, Required: true, Help: "UTF-8 text to inject"},
 			},
-			Flags: screenClientTargetFlags(),
-			Guardrails: []string{
-				"returns after the host writes INJECT_TEXT to the control socket (never uses clipboard)",
-				"requires interact or debug rights on the screen session",
-			},
-			Examples: []string{
-				program + " screen text 'hello world'",
-			},
-			Run:  runScreenText,
-			Text: textScreenInput,
+			Flags:      screenClientFlags(),
+			Guardrails: []string{"returns after host control-socket write ack; never touches clipboard"},
+			Examples:   []string{program + " screen text hello"},
+			Run:        runScreenText,
+			Text:       textScreenInput,
 		},
 		{
 			Path:       []string{"screen", "shot"},
-			Summary:    "capture a screenshot from the cached current-epoch GOP (or --fresh epoch) as PNG or raw H.264",
+			Summary:    "capture the cached current-epoch GOP (or --fresh epoch) as PNG or raw H.264",
 			Mutating:   true,
 			Idempotent: true,
-			Flags: append([]registry.Flag{
-				{Name: "out", Short: "o", Kind: registry.FlagString, Input: sanitize.Path, Help: "destination output file path (required)"},
-				{Name: "format", Kind: registry.FlagString, Input: sanitize.Name, Default: "png", Help: "output format: png (default, via PATH-resolved ffmpeg) or h264 (raw Annex-B fallback)"},
-				{Name: "fresh", Kind: registry.FlagBool, Help: "request a fresh encoder epoch via rate-limited RESET_VIDEO before capturing"},
-			}, screenClientTargetFlags()...),
-			Guardrails: []string{
-				"decodes the cached current-epoch config+GOP via fixed-argv PATH-resolved ffmpeg and reports seq and capture_age_ms as the last observed image",
-				"returns dependency_missing with a --format h264 hint when ffmpeg is absent from PATH",
-				"neither cached nor --fresh proves visibility after a given input; run --fresh after an input ack when post-input state is needed",
-			},
-			Examples: []string{
-				program + " screen shot -o screen.png",
-				program + " screen shot -o screen.png --fresh",
-				program + " screen shot -o screen.h264 --format h264",
-			},
-			Run:  runScreenShot,
-			Text: textScreenShot,
+			Flags: screenClientFlags(
+				registry.Flag{Name: "out", Short: "o", Kind: registry.FlagString, Input: sanitize.Path, Help: "output file path (required)"},
+				registry.Flag{Name: "format", Kind: registry.FlagString, Input: sanitize.Name, Default: "png", Help: "output format: png (via ffmpeg) or h264"},
+				registry.Flag{Name: "fresh", Kind: registry.FlagBool, Help: "force a fresh encoder epoch via RESET_VIDEO first"},
+			),
+			Guardrails: []string{"decodes via PATH-resolved ffmpeg (dependency_missing with --format h264 hint when absent)"},
+			Examples:   []string{program + " screen shot -o screen.png"},
+			Run:        runScreenShot,
+			Text:       textScreenShot,
 		},
 		{
 			Path:       []string{"screen", "watch"},
-			Summary:    "stream the framed device-slot-screen/1 wire stream (or raw H.264) to stdout or a file",
-			Mutating:   false,
+			Summary:    "stream device-slot-screen/1 framed records (or raw H.264) to stdout or a file",
 			Idempotent: true,
 			Output:     registry.OutputPassthrough,
-			Flags: append([]registry.Flag{
-				{Name: "out", Short: "o", Kind: registry.FlagString, Input: sanitize.Path, Help: "output file path (omit to write binary stream directly to stdout)"},
-				{Name: "format", Kind: registry.FlagString, Input: sanitize.Name, Default: "wire", Help: "stream format: wire (device-slot-screen/1 framed records, default) or h264 (raw Annex-B)"},
-				{Name: "frames", Kind: registry.FlagInt, Min: 0, Help: "stop after N video frames (0 = stream until EOF or SIGINT)"},
-				{Name: "duration", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxTTL, Help: "optional maximum watch duration (0s = unbounded)"},
-			}, screenClientTargetFlags()...),
-			Guardrails: []string{
-				"writes device-slot-screen/1 length-prefixed records (or raw Annex-B with --format h264) to stdout or --out",
-				"returns cumulative video credits at most 4 times per second to stay within relay message budgets",
-			},
-			Examples: []string{
-				program + " screen watch --out capture.dsscreen --frames 60",
-				program + " screen watch --format h264 --frames 10 --out clip.h264",
-			},
-			Run:  runScreenWatch,
-			Text: textScreenWatch,
+			Flags: screenClientFlags(
+				registry.Flag{Name: "out", Short: "o", Kind: registry.FlagString, Input: sanitize.Path, Help: "output file path (omit for stdout)"},
+				registry.Flag{Name: "format", Kind: registry.FlagString, Input: sanitize.Name, Default: "wire", Help: "stream format: wire or h264"},
+				registry.Flag{Name: "frames", Kind: registry.FlagInt, Min: 0, Help: "stop after N video frames (0 = unbounded)"},
+				registry.Flag{Name: "duration", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxTTL, Help: "optional max duration"},
+			),
+			Guardrails: []string{"returns cumulative credits <= 4/s; mid-stream stdout errors print to stderr"},
+			Examples:   []string{program + " screen watch -o stream.bin --frames 60"},
+			Run:        runScreenWatch,
+			Text:       textScreenWatch,
 		},
 	}
 }
@@ -377,9 +330,10 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 	}
 
 	ctlSrv, err := adbadapter.StartControlServer(rt.StateDir, leaseRes.LeaseID, leaseRes.Fence, func(reason envelope.Code) error {
-		sess.RevokeDataBarrier(reason, "lease revoked via control socket")
+		// CloseWithReason releases pressed pointers/keys while the lease
+		// generation is still active, then runs RevokeDataBarrier + teardown.
+		sErr := sess.CloseWithReason(reason)
 		_ = sockSrv.Close()
-		sErr := sess.Close()
 		bErr := bridge.Revoke(reason)
 		if sErr != nil {
 			return sErr
@@ -569,6 +523,21 @@ func textScreenInput(d any) string {
 	return fmt.Sprintf("screen %s acked epoch=%d id=%d", r.Op, r.Epoch, r.LastID)
 }
 
+func touchInput(id uint64, h screen.HelloMessage, action string, x, y int32, pressure float32) screen.InputMessage {
+	return screen.InputMessage{
+		ID:        id,
+		Epoch:     h.Epoch,
+		Op:        "touch",
+		Action:    action,
+		PointerID: 1,
+		X:         x,
+		Y:         y,
+		Width:     uint16(h.Width),
+		Height:    uint16(h.Height),
+		Pressure:  pressure,
+	}
+}
+
 func runScreenTap(env *registry.Env, in registry.Input) (registry.Result, error) {
 	x, err := parseCoordArg("x", in.Arg("x"))
 	if err != nil {
@@ -578,9 +547,9 @@ func runScreenTap(env *registry.Env, in registry.Input) (registry.Result, error)
 	if err != nil {
 		return registry.Result{}, err
 	}
-	holdMs := in.Int("hold-ms")
-	if !in.Given("hold-ms") {
-		holdMs = 30
+	holdMs := 30
+	if in.Given("hold-ms") {
+		holdMs = in.Int("hold-ms")
 	}
 	sockPath, err := resolveScreenSocket(env, in, []string{"screen", "tap"})
 	if err != nil {
@@ -589,64 +558,24 @@ func runScreenTap(env *registry.Env, in registry.Input) (registry.Result, error)
 	if in.Bool("dry-run") {
 		return ok(screenInputResult{Op: "tap", Socket: sockPath, X: x, Y: y, Ms: holdMs, DryRun: true})
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cl, err := screen.Dial(ctx, sockPath)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	defer cl.Close()
-
-	h := cl.Hello()
-	ackDown, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:        1,
-		Epoch:     h.Epoch,
-		Op:        "touch",
-		Action:    "down",
-		PointerID: 1,
-		X:         x,
-		Y:         y,
-		Width:     uint16(h.Width),
-		Height:    uint16(h.Height),
-		Pressure:  1.0,
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-	if holdMs > 0 {
-		select {
-		case <-time.After(time.Duration(holdMs) * time.Millisecond):
-		case <-ctx.Done():
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "tap cancelled")
+	return withScreenClient(sockPath, 15*time.Second, func(ctx context.Context, cl *screen.Client) (registry.Result, error) {
+		h := cl.Hello()
+		ackDown, err := cl.SendInput(ctx, touchInput(1, h, "down", x, y, 1.0))
+		if err != nil {
+			return registry.Result{}, err
 		}
-	}
-	ackUp, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:        2,
-		Epoch:     h.Epoch,
-		Op:        "touch",
-		Action:    "up",
-		PointerID: 1,
-		X:         x,
-		Y:         y,
-		Width:     uint16(h.Width),
-		Height:    uint16(h.Height),
-		Pressure:  0,
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-	return ok(screenInputResult{
-		Op:     "tap",
-		Socket: sockPath,
-		Epoch:  h.Epoch,
-		X:      x,
-		Y:      y,
-		Ms:     holdMs,
-		DownID: ackDown.ID,
-		UpID:   ackUp.ID,
-		LastID: ackUp.ID,
-		Acked:  true,
+		if holdMs > 0 {
+			select {
+			case <-time.After(time.Duration(holdMs) * time.Millisecond):
+			case <-ctx.Done():
+				return registry.Result{}, envelope.New(envelope.CodeInternal, "tap cancelled")
+			}
+		}
+		ackUp, err := cl.SendInput(ctx, touchInput(2, h, "up", x, y, 0))
+		if err != nil {
+			return registry.Result{}, err
+		}
+		return ok(screenInputResult{Op: "tap", Socket: sockPath, Epoch: h.Epoch, X: x, Y: y, Ms: holdMs, DownID: ackDown.ID, UpID: ackUp.ID, LastID: ackUp.ID, Acked: true})
 	})
 }
 
@@ -667,13 +596,12 @@ func runScreenSwipe(env *registry.Env, in registry.Input) (registry.Result, erro
 	if err != nil {
 		return registry.Result{}, err
 	}
-	ms := in.Int("ms")
-	if !in.Given("ms") {
-		ms = 300
+	ms, steps := 300, 10
+	if in.Given("ms") {
+		ms = in.Int("ms")
 	}
-	steps := in.Int("steps")
-	if !in.Given("steps") {
-		steps = 10
+	if in.Given("steps") {
+		steps = in.Int("steps")
 	}
 	sockPath, err := resolveScreenSocket(env, in, []string{"screen", "swipe"})
 	if err != nil {
@@ -682,92 +610,47 @@ func runScreenSwipe(env *registry.Env, in registry.Input) (registry.Result, erro
 	if in.Bool("dry-run") {
 		return ok(screenInputResult{Op: "swipe", Socket: sockPath, X1: x1, Y1: y1, X2: x2, Y2: y2, Ms: ms, Steps: steps, DryRun: true})
 	}
+	return withScreenClient(sockPath, time.Duration(ms)*time.Millisecond+15*time.Second, func(ctx context.Context, cl *screen.Client) (registry.Result, error) {
+		h := cl.Hello()
+		var id uint64 = 1
+		if _, err := cl.SendInput(ctx, touchInput(id, h, "down", x1, y1, 1.0)); err != nil {
+			return registry.Result{}, err
+		}
+		stepDur := time.Duration(ms) * time.Millisecond / time.Duration(steps)
+		for i := 1; i <= steps; i++ {
+			if stepDur > 0 {
+				select {
+				case <-time.After(stepDur):
+				case <-ctx.Done():
+					return registry.Result{}, envelope.New(envelope.CodeInternal, "swipe cancelled")
+				}
+			}
+			frac := float64(i) / float64(steps)
+			cx := int32(math.Round(float64(x1) + frac*float64(x2-x1)))
+			cy := int32(math.Round(float64(y1) + frac*float64(y2-y1)))
+			id++
+			if _, err := cl.SendInput(ctx, touchInput(id, h, "move", cx, cy, 1.0)); err != nil {
+				return registry.Result{}, err
+			}
+		}
+		id++
+		ackUp, err := cl.SendInput(ctx, touchInput(id, h, "up", x2, y2, 0))
+		if err != nil {
+			return registry.Result{}, err
+		}
+		return ok(screenInputResult{Op: "swipe", Socket: sockPath, Epoch: h.Epoch, X1: x1, Y1: y1, X2: x2, Y2: y2, Ms: ms, Steps: steps, DownID: 1, UpID: ackUp.ID, LastID: ackUp.ID, Acked: true})
+	})
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(ms)*time.Millisecond+15*time.Second)
+func withScreenClient(sockPath string, timeout time.Duration, fn func(context.Context, *screen.Client) (registry.Result, error)) (registry.Result, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cl, err := screen.Dial(ctx, sockPath)
 	if err != nil {
 		return registry.Result{}, err
 	}
 	defer cl.Close()
-
-	h := cl.Hello()
-	var id uint64 = 1
-	if _, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:        id,
-		Epoch:     h.Epoch,
-		Op:        "touch",
-		Action:    "down",
-		PointerID: 1,
-		X:         x1,
-		Y:         y1,
-		Width:     uint16(h.Width),
-		Height:    uint16(h.Height),
-		Pressure:  1.0,
-	}); err != nil {
-		return registry.Result{}, err
-	}
-
-	stepDur := time.Duration(ms) * time.Millisecond / time.Duration(steps)
-	for i := 1; i <= steps; i++ {
-		if stepDur > 0 {
-			select {
-			case <-time.After(stepDur):
-			case <-ctx.Done():
-				return registry.Result{}, envelope.New(envelope.CodeInternal, "swipe cancelled")
-			}
-		}
-		frac := float64(i) / float64(steps)
-		cx := int32(math.Round(float64(x1) + frac*float64(x2-x1)))
-		cy := int32(math.Round(float64(y1) + frac*float64(y2-y1)))
-		id++
-		if _, err := cl.SendInput(ctx, screen.InputMessage{
-			ID:        id,
-			Epoch:     h.Epoch,
-			Op:        "touch",
-			Action:    "move",
-			PointerID: 1,
-			X:         cx,
-			Y:         cy,
-			Width:     uint16(h.Width),
-			Height:    uint16(h.Height),
-			Pressure:  1.0,
-		}); err != nil {
-			return registry.Result{}, err
-		}
-	}
-
-	id++
-	ackUp, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:        id,
-		Epoch:     h.Epoch,
-		Op:        "touch",
-		Action:    "up",
-		PointerID: 1,
-		X:         x2,
-		Y:         y2,
-		Width:     uint16(h.Width),
-		Height:    uint16(h.Height),
-		Pressure:  0,
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-	return ok(screenInputResult{
-		Op:     "swipe",
-		Socket: sockPath,
-		Epoch:  h.Epoch,
-		X1:     x1,
-		Y1:     y1,
-		X2:     x2,
-		Y2:     y2,
-		Ms:     ms,
-		Steps:  steps,
-		DownID: 1,
-		UpID:   ackUp.ID,
-		LastID: ackUp.ID,
-		Acked:  true,
-	})
+	return fn(ctx, cl)
 }
 
 func runScreenKey(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -784,48 +667,17 @@ func runScreenKey(env *registry.Env, in registry.Input) (registry.Result, error)
 	if in.Bool("dry-run") {
 		return ok(screenInputResult{Op: "key", Socket: sockPath, Key: rawKey, Keycode: kc, DryRun: true})
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cl, err := screen.Dial(ctx, sockPath)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	defer cl.Close()
-
-	h := cl.Hello()
-	ackDown, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:        1,
-		Epoch:     h.Epoch,
-		Op:        "key",
-		Action:    "down",
-		Keycode:   kc,
-		MetaState: metaState,
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-	ackUp, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:        2,
-		Epoch:     h.Epoch,
-		Op:        "key",
-		Action:    "up",
-		Keycode:   kc,
-		MetaState: metaState,
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-	return ok(screenInputResult{
-		Op:      "key",
-		Socket:  sockPath,
-		Epoch:   h.Epoch,
-		Key:     rawKey,
-		Keycode: kc,
-		DownID:  ackDown.ID,
-		UpID:    ackUp.ID,
-		LastID:  ackUp.ID,
-		Acked:   true,
+	return withScreenClient(sockPath, 15*time.Second, func(ctx context.Context, cl *screen.Client) (registry.Result, error) {
+		h := cl.Hello()
+		ackDown, err := cl.SendInput(ctx, screen.InputMessage{ID: 1, Epoch: h.Epoch, Op: "key", Action: "down", Keycode: kc, MetaState: metaState})
+		if err != nil {
+			return registry.Result{}, err
+		}
+		ackUp, err := cl.SendInput(ctx, screen.InputMessage{ID: 2, Epoch: h.Epoch, Op: "key", Action: "up", Keycode: kc, MetaState: metaState})
+		if err != nil {
+			return registry.Result{}, err
+		}
+		return ok(screenInputResult{Op: "key", Socket: sockPath, Epoch: h.Epoch, Key: rawKey, Keycode: kc, DownID: ackDown.ID, UpID: ackUp.ID, LastID: ackUp.ID, Acked: true})
 	})
 }
 
@@ -841,32 +693,13 @@ func runScreenText(env *registry.Env, in registry.Input) (registry.Result, error
 	if in.Bool("dry-run") {
 		return ok(screenInputResult{Op: "text", Socket: sockPath, Length: len(txt), DryRun: true})
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cl, err := screen.Dial(ctx, sockPath)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	defer cl.Close()
-
-	h := cl.Hello()
-	ack, err := cl.SendInput(ctx, screen.InputMessage{
-		ID:    1,
-		Epoch: h.Epoch,
-		Op:    "text",
-		Text:  txt,
-	})
-	if err != nil {
-		return registry.Result{}, err
-	}
-	return ok(screenInputResult{
-		Op:     "text",
-		Socket: sockPath,
-		Epoch:  h.Epoch,
-		Length: len(txt),
-		LastID: ack.ID,
-		Acked:  true,
+	return withScreenClient(sockPath, 15*time.Second, func(ctx context.Context, cl *screen.Client) (registry.Result, error) {
+		h := cl.Hello()
+		ack, err := cl.SendInput(ctx, screen.InputMessage{ID: 1, Epoch: h.Epoch, Op: "text", Text: txt})
+		if err != nil {
+			return registry.Result{}, err
+		}
+		return ok(screenInputResult{Op: "text", Socket: sockPath, Epoch: h.Epoch, Length: len(txt), LastID: ack.ID, Acked: true})
 	})
 }
 
@@ -926,44 +759,36 @@ func runScreenShot(env *registry.Env, in registry.Input) (registry.Result, error
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cl, err := screen.Dial(ctx, sockPath)
-	if err != nil {
-		return registry.Result{}, err
-	}
-	defer cl.Close()
-
-	shot, err := cl.Shot(ctx, fresh)
-	if err != nil {
-		return registry.Result{}, err
-	}
-
-	var payload []byte
-	if format == "h264" {
-		payload = shot.AnnexB
-	} else {
-		payload, err = execrun.DecodeH264ToPNG(ctx, env.Getenv("PATH"), env.Cwd, shot.AnnexB)
+	return withScreenClient(sockPath, 20*time.Second, func(ctx context.Context, cl *screen.Client) (registry.Result, error) {
+		shot, err := cl.Shot(ctx, fresh)
 		if err != nil {
 			return registry.Result{}, err
 		}
-	}
-
-	if err := writeFileAtomic(outPath, payload, 0o644); err != nil {
-		return registry.Result{}, envelope.New(envelope.CodeInternal, "write snapshot %s: %v", outPath, err)
-	}
-	return ok(screenShotResult{
-		Path:         outPath,
-		Format:       format,
-		Bytes:        len(payload),
-		Epoch:        shot.Epoch,
-		Seq:          shot.Seq,
-		CaptureAgeMs: shot.CaptureAgeMs,
-		Width:        shot.Width,
-		Height:       shot.Height,
-		Fresh:        fresh,
-		LastObserved: true,
-		Socket:       sockPath,
+		var payload []byte
+		if format == "h264" {
+			payload = shot.AnnexB
+		} else {
+			payload, err = execrun.DecodeH264ToPNG(ctx, env.Getenv("PATH"), env.Cwd, shot.AnnexB)
+			if err != nil {
+				return registry.Result{}, err
+			}
+		}
+		if err := writeFileAtomic(outPath, payload, 0o644); err != nil {
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "write snapshot %s: %v", outPath, err)
+		}
+		return ok(screenShotResult{
+			Path:         outPath,
+			Format:       format,
+			Bytes:        len(payload),
+			Epoch:        shot.Epoch,
+			Seq:          shot.Seq,
+			CaptureAgeMs: shot.CaptureAgeMs,
+			Width:        shot.Width,
+			Height:       shot.Height,
+			Fresh:        fresh,
+			LastObserved: true,
+			Socket:       sockPath,
+		})
 	})
 }
 
@@ -1050,9 +875,21 @@ func runScreenWatch(env *registry.Env, in registry.Input) (registry.Result, erro
 
 	rawH264 := format == "h264"
 	if outPath == "" {
-		// Stream directly to stdout without envelope wrapper.
-		if _, err := cl.Watch(ctx, env.Streams.Out, rawH264, maxFrames); err != nil {
-			return registry.Result{}, err
+		// Stream directly to stdout without envelope wrapper; if a mid-stream
+		// failure occurs after binary bytes were written to stdout, report the
+		// diagnostic on stderr and exit non-zero rather than appending JSON to
+		// the binary stream.
+		stats, werr := cl.Watch(ctx, env.Streams.Out, rawH264, maxFrames)
+		if werr != nil {
+			if stats.Bytes > 0 || !rawH264 {
+				ae := envelope.As(werr)
+				if env.Streams.Err != nil {
+					_, _ = fmt.Fprintf(env.Streams.Err, "error [%s]: %s\n", ae.Code, ae.Message)
+				}
+				code := ae.ExitStatus()
+				return registry.Result{RawExit: &code}, nil
+			}
+			return registry.Result{}, werr
 		}
 		code := 0
 		return registry.Result{RawExit: &code}, nil
@@ -1102,7 +939,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := io.Copy(tmp, strings.NewReader(string(data))); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}

@@ -19,6 +19,7 @@ type pressedPointer struct {
 type inputWriteItem struct {
 	payload     []byte
 	isMove      bool
+	clientID    uint64
 	pointerID   int64
 	epoch       uint32
 	waiters     []chan error
@@ -115,63 +116,59 @@ func (cw *ControlWriter) run() {
 	}
 }
 
+func (cw *ControlWriter) closedErrLocked() error {
+	if cw.writeErr != nil {
+		return cw.writeErr
+	}
+	return envelope.New(envelope.CodePreempted, "screen control lane closed")
+}
+
+// SubmitReliable enqueues an ordered, reliable control message synchronously
+// and returns a channel that receives the control-socket write result.
+func (cw *ControlWriter) SubmitReliable(payload []byte) <-chan error {
+	return cw.submitTouch(0, 0, 0, false, payload)
+}
+
 // EnqueueReliable submits an ordered, reliable control message and blocks until
 // it has been written to the scrcpy control socket (or fails/closes).
 func (cw *ControlWriter) EnqueueReliable(payload []byte) error {
-	ch := make(chan error, 1)
-	cw.mu.Lock()
-	if cw.closed {
-		err := cw.writeErr
-		if err == nil {
-			err = envelope.New(envelope.CodePreempted, "screen control lane closed")
-		}
-		cw.mu.Unlock()
-		return err
-	}
-	cw.queue = append(cw.queue, &inputWriteItem{
-		payload: payload,
-		waiters: []chan error{ch},
-	})
-	cw.cond.Signal()
-	cw.mu.Unlock()
-	return <-ch
+	return <-cw.SubmitReliable(payload)
 }
 
-// EnqueueMove submits a touch MOVE event for (pointerID, epoch), coalescing
-// with the latest queued MOVE for the exact same (pointerID, epoch) if no
-// reliable event for that pointer intervenes. Returns (coalesced, err).
-func (cw *ControlWriter) EnqueueMove(pointerID int64, epoch uint32, payload []byte) (bool, error) {
+func (cw *ControlWriter) submitTouch(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte) <-chan error {
+	_, ch := cw.submitItem(clientID, pointerID, epoch, isMove, payload)
+	return ch
+}
+
+func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte) (bool, <-chan error) {
 	ch := make(chan error, 1)
 	coalesced := false
 	cw.mu.Lock()
 	if cw.closed {
-		err := cw.writeErr
-		if err == nil {
-			err = envelope.New(envelope.CodePreempted, "screen control lane closed")
-		}
+		err := cw.closedErrLocked()
 		cw.mu.Unlock()
-		return false, err
+		ch <- err
+		return false, ch
 	}
-	// Scan backward to see if an un-written MOVE for the exact same
-	// (pointerID, epoch) can be coalesced without crossing any non-MOVE event
-	// for this pointer.
-	for i := len(cw.queue) - 1; i >= 0; i-- {
-		it := cw.queue[i]
-		if it.isMove && it.pointerID == pointerID && it.epoch == epoch {
-			it.payload = payload
-			it.waiters = append(it.waiters, ch)
-			coalesced = true
-			break
-		}
-		if !it.isMove && it.pointerID == pointerID {
-			// Do not coalesce across a reliable DOWN/UP/CANCEL for the same pointer.
-			break
+	if isMove {
+		for i := len(cw.queue) - 1; i >= 0; i-- {
+			it := cw.queue[i]
+			if it.isMove && it.clientID == clientID && it.pointerID == pointerID && it.epoch == epoch {
+				it.payload = payload
+				it.waiters = append(it.waiters, ch)
+				coalesced = true
+				break
+			}
+			if !it.isMove && it.clientID == clientID && it.pointerID == pointerID {
+				break
+			}
 		}
 	}
 	if !coalesced {
 		cw.queue = append(cw.queue, &inputWriteItem{
 			payload:   payload,
-			isMove:    true,
+			isMove:    isMove,
+			clientID:  clientID,
 			pointerID: pointerID,
 			epoch:     epoch,
 			waiters:   []chan error{ch},
@@ -179,32 +176,32 @@ func (cw *ControlWriter) EnqueueMove(pointerID int64, epoch uint32, payload []by
 	}
 	cw.cond.Signal()
 	cw.mu.Unlock()
+	return coalesced, ch
+}
+
+// SubmitMove synchronously enqueues a touch MOVE event for
+// (clientID, pointerID, epoch), coalescing with the latest queued MOVE for the
+// exact same (clientID, pointerID, epoch) if no reliable event for that
+// client+pointer intervenes. Returns (coalesced, resultCh).
+func (cw *ControlWriter) SubmitMove(clientID uint64, pointerID int64, epoch uint32, payload []byte) (bool, <-chan error) {
+	return cw.submitItem(clientID, pointerID, epoch, true, payload)
+}
+
+// EnqueueMove submits a touch MOVE event and waits for its write result.
+func (cw *ControlWriter) EnqueueMove(clientID uint64, pointerID int64, epoch uint32, payload []byte) (bool, error) {
+	coalesced, ch := cw.SubmitMove(clientID, pointerID, epoch, payload)
 	return coalesced, <-ch
 }
 
-// EnqueueTouchReliable submits a reliable DOWN/UP/CANCEL touch event tagged
-// with pointerID so subsequent MOVEs never coalesce across it.
-func (cw *ControlWriter) EnqueueTouchReliable(pointerID int64, epoch uint32, payload []byte) error {
-	ch := make(chan error, 1)
-	cw.mu.Lock()
-	if cw.closed {
-		err := cw.writeErr
-		if err == nil {
-			err = envelope.New(envelope.CodePreempted, "screen control lane closed")
-		}
-		cw.mu.Unlock()
-		return err
-	}
-	cw.queue = append(cw.queue, &inputWriteItem{
-		payload:   payload,
-		isMove:    false,
-		pointerID: pointerID,
-		epoch:     epoch,
-		waiters:   []chan error{ch},
-	})
-	cw.cond.Signal()
-	cw.mu.Unlock()
-	return <-ch
+// SubmitTouchReliable synchronously enqueues a reliable DOWN/UP/CANCEL touch
+// event tagged with (clientID, pointerID) so subsequent MOVEs never coalesce across it.
+func (cw *ControlWriter) SubmitTouchReliable(clientID uint64, pointerID int64, epoch uint32, payload []byte) <-chan error {
+	return cw.submitTouch(clientID, pointerID, epoch, false, payload)
+}
+
+// EnqueueTouchReliable submits a reliable touch event and waits for its write result.
+func (cw *ControlWriter) EnqueueTouchReliable(clientID uint64, pointerID int64, epoch uint32, payload []byte) error {
+	return <-cw.SubmitTouchReliable(clientID, pointerID, epoch, payload)
 }
 
 // EnqueueHostResetVideo enqueues a host-originated RESET_VIDEO without blocking
@@ -293,7 +290,7 @@ func (cw *ControlWriter) ReleaseAllInputs() {
 func (cw *ControlWriter) emitReleases(ptrs map[int64]pressedPointer, keys map[int32]int32) {
 	for pid, p := range ptrs {
 		payload := EncodeScrcpyInjectTouch(AndroidActionCancel, pid, p.x, p.y, p.width, p.height, 0, 0, 0)
-		_ = cw.EnqueueTouchReliable(pid, p.epoch, payload)
+		_ = cw.EnqueueTouchReliable(0, pid, p.epoch, payload)
 	}
 	for kc, meta := range keys {
 		payload := EncodeScrcpyInjectKeycode(AndroidActionUp, kc, 0, meta)
@@ -301,10 +298,10 @@ func (cw *ControlWriter) emitReleases(ptrs map[int64]pressedPointer, keys map[in
 	}
 }
 
-// CloseBarrier stops admitting any new control writes and waits for the single
-// writer goroutine to exit. After CloseBarrier returns, zero further writes to
-// the scrcpy control socket can occur.
-func (cw *ControlWriter) CloseBarrier(reason error) {
+// StopAccepting synchronously prevents any new control writes from being
+// admitted and wakes the writer loop without waiting for an in-flight Write
+// (so the caller can close the underlying stream first to unblock stuck I/O).
+func (cw *ControlWriter) StopAccepting(reason error) {
 	cw.mu.Lock()
 	if !cw.closed {
 		cw.closed = true
@@ -314,7 +311,19 @@ func (cw *ControlWriter) CloseBarrier(reason error) {
 		cw.cond.Broadcast()
 	}
 	cw.mu.Unlock()
+}
+
+// WaitDone blocks until the single control writer goroutine has exited.
+func (cw *ControlWriter) WaitDone() {
 	<-cw.doneCh
+}
+
+// CloseBarrier stops admitting any new control writes and waits for the single
+// writer goroutine to exit. After CloseBarrier returns, zero further writes to
+// the scrcpy control socket can occur.
+func (cw *ControlWriter) CloseBarrier(reason error) {
+	cw.StopAccepting(reason)
+	cw.WaitDone()
 }
 
 // ValidateAndEncodeInput validates one caller InputMessage against rights,
@@ -420,7 +429,7 @@ func ValidateAndEncodeInput(
 		return ScrcpyTypeInjectScrollEvent, encoded, false, 0, pressedPointer{}, 0, nil
 
 	case "key":
-		if msg.Epoch != 0 && msg.Epoch != curEpoch {
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
 			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
 				envelope.CodeSuperseded,
 				"key input epoch %d does not match active geometry epoch %d",
@@ -438,7 +447,7 @@ func ValidateAndEncodeInput(
 		return ScrcpyTypeInjectKeycode, encoded, false, 0, pressedPointer{}, act, nil
 
 	case "text":
-		if msg.Epoch != 0 && msg.Epoch != curEpoch {
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
 			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
 				envelope.CodeSuperseded,
 				"text input epoch %d does not match active geometry epoch %d",
@@ -452,7 +461,7 @@ func ValidateAndEncodeInput(
 		return ScrcpyTypeInjectText, encoded, false, 0, pressedPointer{}, 0, nil
 
 	case "back_or_screen_on":
-		if msg.Epoch != 0 && msg.Epoch != curEpoch {
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
 			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
 				envelope.CodeSuperseded,
 				"back_or_screen_on epoch %d does not match active geometry epoch %d",

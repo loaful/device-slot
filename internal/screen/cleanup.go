@@ -33,10 +33,46 @@ func ValidateJarPath(jarPath string) error {
 	return nil
 }
 
+// matchProcSnippet emits a POSIX sh helper function `is_target_proc <pid>`
+// that returns 0 iff /proc/<pid> is the exact scrcpy-server app_process for
+// (scidHex, jarPath).
+//
+// Self-match prevention:
+//   - Explicitly skips $$ (the shell itself).
+//   - Constructs CLS and SCID via shell quote concatenation so the shell's own
+//     cmdline never contains the contiguous literal needle.
+//   - Requires argv[0] to be app_process (or */app_process*), cmdline to carry
+//     both com.genymobile.scrcpy.Server and scid=<scidHex>, and (when environ
+//     is readable) CLASSPATH=<jarPath> to match the exact jar path.
+func matchProcSnippet(procRoot, jarPath, scidHex string) string {
+	// Split literals across quotes so `sh -c` cmdline never self-matches.
+	scidPart1, scidPart2 := scidHex[:4], scidHex[4:]
+	return fmt.Sprintf(
+		"PROC='%s'; JAR='%s'; "+
+			"CLS='com.genymobile.''scrcpy.Server'; "+
+			"SCID='scid=''%s''%s'; "+
+			"is_target_proc() { "+
+			"pid=\"$1\"; "+
+			"[ \"$pid\" = \"$$\" ] && return 1; "+
+			"[ -r \"$PROC/$pid/cmdline\" ] || return 1; "+
+			"c=$(tr '\\0' ' ' < \"$PROC/$pid/cmdline\" 2>/dev/null) || return 1; "+
+			"argv0=${c%%%% *}; "+
+			"case \"$argv0\" in app_process|app_process32|app_process64|*/app_process|*/app_process32|*/app_process64) ;; *) return 1 ;; esac; "+
+			"case \"$c\" in *\"$CLS\"*\"$SCID\"*|*\"$SCID\"*\"$CLS\"*) ;; *) return 1 ;; esac; "+
+			"if [ -r \"$PROC/$pid/environ\" ]; then "+
+			"e=$(tr '\\0' '\\n' < \"$PROC/$pid/environ\" 2>/dev/null); "+
+			"case \"$e\" in *\"CLASSPATH=$JAR\"*) ;; *) return 1 ;; esac; "+
+			"fi; "+
+			"return 0; "+
+			"}; ",
+		procRoot, jarPath, scidPart1, scidPart2,
+	)
+}
+
 // BuildLaunchWrapperCommand builds the host-owned POSIX shell wrapper that
 // launches scrcpy-server v5.0.1 with fixed options, holds stdin open, and on
-// stdin EOF kills ONLY the server matching exact scid=<scidHex> and unlinks
-// ONLY the exact jarPath (v0.5.0 spec §3.2 step 4).
+// stdin EOF kills ONLY the exact app_process matching (scidHex, jarPath) and
+// unlinks ONLY the exact jarPath (v0.5.0 spec §3.2 step 4).
 func BuildLaunchWrapperCommand(jarPath, scidHex string, enc EncoderOptions) (string, error) {
 	if err := ValidateJarPath(jarPath); err != nil {
 		return "", err
@@ -45,73 +81,83 @@ func BuildLaunchWrapperCommand(jarPath, scidHex string, enc EncoderOptions) (str
 		return "", envelope.New(envelope.CodeInvalidInput, "%v", err)
 	}
 	args := FormatFixedServerArgs(scidHex, enc)
-	// Strictly host-constructed tokens: jarPath and scidHex are regex-verified,
-	// args contains only fixed ASCII words and positive integers.
+	matchFn := matchProcSnippet("/proc", jarPath, scidHex)
 	cmd := fmt.Sprintf(
-		"JAR='%s'; "+
+		"%s"+
 			"CLASSPATH=\"$JAR\" app_process / com.genymobile.scrcpy.Server %s </dev/null & "+
 			"SPID=$!; "+
 			"printf 'DS_SCREEN_PID=%%s\\n' \"$SPID\"; "+
 			"cat >/dev/null; "+
-			"if [ -r \"/proc/$SPID/cmdline\" ] && tr '\\0' ' ' < \"/proc/$SPID/cmdline\" | grep -qF 'scid=%s'; then "+
+			"if is_target_proc \"$SPID\"; then "+
 			"kill -TERM \"$SPID\" 2>/dev/null || true; sleep 0.2; "+
-			"if [ -r \"/proc/$SPID/cmdline\" ] && tr '\\0' ' ' < \"/proc/$SPID/cmdline\" | grep -qF 'scid=%s'; then "+
+			"if is_target_proc \"$SPID\"; then "+
 			"kill -KILL \"$SPID\" 2>/dev/null || true; fi; fi; "+
 			"rm -f \"$JAR\" 2>/dev/null || true; "+
 			"wait \"$SPID\" 2>/dev/null || true",
-		jarPath, args, scidHex, scidHex,
+		matchFn, args,
 	)
 	return cmd, nil
 }
 
 // BuildCleanupAndVerifyCommand builds the host-owned shell command that:
-//  1. Scans /proc/[0-9]*/cmdline for processes matching BOTH exact
-//     `com.genymobile.scrcpy.Server` AND `scid=<scidHex>` (never bare PIDs,
-//     never wildcards), sending SIGTERM then SIGKILL if still matching.
-//  2. Removes ONLY the exact jarPath (`rm -f '<jarPath>'`).
-//  3. Re-scans /proc/[0-9]*/cmdline and checks `[ -e '<jarPath>' ]`, emitting
-//     exact sentinel `DS_SCREEN_CLEAN=1` iff zero matching processes and no jar
-//     remain, or `DS_SCREEN_DIRTY=...` otherwise.
+//  1. Verifies /proc is observable (fails closed with DS_SCREEN_DIRTY=proc_unreadable if not).
+//  2. Scans /proc/[0-9]* using is_target_proc (exact app_process + Server class
+//     + scid + CLASSPATH=jarPath, never matching $$ or unrelated PIDs) and sends
+//     SIGTERM then SIGKILL.
+//  3. Removes ONLY the exact jarPath (`rm -f "$JAR"`).
+//  4. Re-scans /proc/[0-9]* and checks `[ -e "$JAR" ]`, emitting exact sentinel
+//     `DS_SCREEN_CLEAN=1` iff zero matching processes and no jar remain.
 func BuildCleanupAndVerifyCommand(jarPath, scidHex string) (string, error) {
+	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, true)
+}
+
+// BuildVerifyOnlyCommand builds a strictly read-only verification command
+// (zero kill, zero rm) used by `unpark --dry-run` to check whether the server
+// process and jar are already absent.
+func BuildVerifyOnlyCommand(jarPath, scidHex string) (string, error) {
+	return buildCleanupOrVerifyCommand("/proc", jarPath, scidHex, false)
+}
+
+func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool) (string, error) {
 	if err := ValidateJarPath(jarPath); err != nil {
 		return "", err
 	}
 	if _, err := adbproto.ParseScrcpySCID(scidHex); err != nil {
 		return "", envelope.New(envelope.CodeInvalidInput, "%v", err)
 	}
+	matchFn := matchProcSnippet(procRoot, jarPath, scidHex)
+	var mutPart string
+	if mutate {
+		mutPart = "for p in \"$PROC\"/[0-9]*; do " +
+			"pid=${p##*/}; " +
+			"if is_target_proc \"$pid\"; then kill -TERM \"$pid\" 2>/dev/null || true; fi; " +
+			"done; " +
+			"rm -f \"$JAR\" 2>/dev/null || true; " +
+			"for p in \"$PROC\"/[0-9]*; do " +
+			"pid=${p##*/}; " +
+			"if is_target_proc \"$pid\"; then kill -KILL \"$pid\" 2>/dev/null || true; fi; " +
+			"done; " +
+			"rm -f \"$JAR\" 2>/dev/null || true; "
+	}
+	// Fail closed if /proc is unobservable (cannot read our own or any proc dir).
+	procCheck := "if [ ! -d \"$PROC\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
+		"if [ \"$PROC\" = '/proc' ] && [ ! -r \"/proc/$$/cmdline\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; "
 	cmd := fmt.Sprintf(
-		"SCID='scid=%s'; JAR='%s'; "+
-			"for p in /proc/[0-9]*; do "+
-			"pid=${p#/proc/}; "+
-			"if [ -r \"$p/cmdline\" ]; then "+
-			"c=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null); "+
-			"case \"$c\" in *com.genymobile.scrcpy.Server*\"$SCID\"*|*\"$SCID\"*com.genymobile.scrcpy.Server*) "+
-			"kill -TERM \"$pid\" 2>/dev/null || true ;; esac; "+
-			"fi; done; "+
-			"rm -f \"$JAR\" 2>/dev/null || true; "+
-			"for p in /proc/[0-9]*; do "+
-			"pid=${p#/proc/}; "+
-			"if [ -r \"$p/cmdline\" ]; then "+
-			"c=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null); "+
-			"case \"$c\" in *com.genymobile.scrcpy.Server*\"$SCID\"*|*\"$SCID\"*com.genymobile.scrcpy.Server*) "+
-			"kill -KILL \"$pid\" 2>/dev/null || true ;; esac; "+
-			"fi; done; "+
-			"rm -f \"$JAR\" 2>/dev/null || true; "+
+		"%s"+procCheck+
+			"%s"+
 			"FOUND=''; "+
-			"for p in /proc/[0-9]*; do "+
-			"pid=${p#/proc/}; "+
-			"if [ -r \"$p/cmdline\" ]; then "+
-			"c=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null); "+
-			"case \"$c\" in *com.genymobile.scrcpy.Server*\"$SCID\"*|*\"$SCID\"*com.genymobile.scrcpy.Server*) "+
-			"FOUND=\"$FOUND $pid\" ;; esac; "+
-			"fi; done; "+
+			"for p in \"$PROC\"/[0-9]*; do "+
+			"[ -d \"$p\" ] || continue; "+
+			"pid=${p##*/}; "+
+			"if is_target_proc \"$pid\"; then FOUND=\"$FOUND $pid\"; fi; "+
+			"done; "+
 			"JAR_EXISTS=0; [ -e \"$JAR\" ] && JAR_EXISTS=1; "+
 			"if [ -z \"$FOUND\" ] && [ \"$JAR_EXISTS\" = '0' ]; then "+
 			"printf '%s\\n'; "+
 			"else "+
 			"printf '%sproc:%%s;jar:%%s\\n' \"$FOUND\" \"$JAR_EXISTS\"; "+
 			"fi",
-		scidHex, jarPath, cleanSentinel, dirtySentinel,
+		matchFn, dirtySentinel, dirtySentinel, mutPart, cleanSentinel, dirtySentinel,
 	)
 	return cmd, nil
 }
@@ -123,13 +169,25 @@ type ShellRunner func(ctx context.Context, cmd string) (string, error)
 // confirmation for one ScreenJournalRecord within timeout. Returns nil ONLY
 // when the device emits the explicit positive sentinel DS_SCREEN_CLEAN=1.
 func VerifyAndCleanEntry(ctx context.Context, runShell ShellRunner, rec store.ScreenJournalRecord, timeout time.Duration) error {
+	return verifyScreenEntry(ctx, runShell, rec, timeout, true)
+}
+
+func verifyScreenEntry(ctx context.Context, runShell ShellRunner, rec store.ScreenJournalRecord, timeout time.Duration, mutate bool) error {
 	if runShell == nil {
 		return envelope.New(envelope.CodeCleanupPending, "screen cleanup shell runner unavailable for scid %s", rec.SCID)
 	}
 	if timeout <= 0 {
 		timeout = DefaultTeardownTimeout
 	}
-	cmd, err := BuildCleanupAndVerifyCommand(rec.JarPath, rec.SCID)
+	var (
+		cmd string
+		err error
+	)
+	if mutate {
+		cmd, err = BuildCleanupAndVerifyCommand(rec.JarPath, rec.SCID)
+	} else {
+		cmd, err = BuildVerifyOnlyCommand(rec.JarPath, rec.SCID)
+	}
 	if err != nil {
 		return envelope.New(envelope.CodeCleanupPending, "invalid screen journal entry (scid=%s jar=%s): %v", rec.SCID, rec.JarPath, err)
 	}
@@ -137,9 +195,14 @@ func VerifyAndCleanEntry(ctx context.Context, runShell ShellRunner, rec store.Sc
 	cleanCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	maxAttempts := 5
+	if !mutate {
+		maxAttempts = 1
+	}
+
 	var lastDetail string
 	deadline, _ := cleanCtx.Deadline()
-	for attempt := 0; ; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		out, rerr := runShell(cleanCtx, cmd)
 		if rerr == nil {
 			if hasExactCleanSentinel(out) {
@@ -152,7 +215,7 @@ func VerifyAndCleanEntry(ctx context.Context, runShell ShellRunner, rec store.Sc
 		} else {
 			lastDetail = rerr.Error()
 		}
-		if cleanCtx.Err() != nil || time.Now().After(deadline) || attempt >= 4 {
+		if !mutate || cleanCtx.Err() != nil || time.Now().After(deadline) || attempt+1 >= maxAttempts {
 			break
 		}
 		select {
@@ -182,25 +245,19 @@ func hasExactCleanSentinel(out string) bool {
 	return false
 }
 
-// VerifyDeviceScreenClean reconciles every persisted write-ahead screen journal
-// entry for serial against the attached device via upstream ADB smart-socket
-// (zero subprocesses). Returns nil ONLY when every entry is confirmed absent
-// (zero matching server process and jar absent). Never mutates disk journals;
-// the caller removes journals atomically under pool.lock after nil is returned.
-func VerifyDeviceScreenClean(ctx context.Context, dial adbbridge.UpstreamDialer, stateDir, serial string) error {
-	journals, err := store.ReadScreenJournalsForSerial(stateDir, serial)
-	if err != nil {
-		return err
-	}
-	if len(journals) == 0 {
+// VerifyDeviceScreenEntries verifies (and when dryRun is false, cleans) the
+// exact provided screen journal entries for serial via upstream ADB smart-socket
+// without touching disk journals.
+func VerifyDeviceScreenEntries(ctx context.Context, dial adbbridge.UpstreamDialer, serial string, entries []store.ScreenJournalRecord, dryRun bool) error {
+	if len(entries) == 0 {
 		return nil
 	}
 	runner := func(rctx context.Context, cmd string) (string, error) {
 		return adbbridge.RunDeviceShell(rctx, dial, serial, cmd)
 	}
 	var failures []string
-	for _, rec := range journals {
-		if verr := VerifyAndCleanEntry(ctx, runner, rec, DefaultTeardownTimeout); verr != nil {
+	for _, rec := range entries {
+		if verr := verifyScreenEntry(ctx, runner, rec, DefaultTeardownTimeout, !dryRun); verr != nil {
 			failures = append(failures, verr.Error())
 		}
 	}
@@ -215,14 +272,27 @@ func VerifyDeviceScreenClean(ctx context.Context, dial adbbridge.UpstreamDialer,
 }
 
 // ReconcileScreenJournals verifies and cleans all persisted write-ahead screen
-// journals for serial on device and removes confirmed-clean entries and
-// cleanup_pending markers from disk.
+// journals for serial on device and removes only the verified entries (plus
+// cleanup_pending marker when no newer entries appeared).
 func ReconcileScreenJournals(ctx context.Context, dial adbbridge.UpstreamDialer, stateDir, serial string) error {
-	if err := VerifyDeviceScreenClean(ctx, dial, stateDir, serial); err != nil {
+	journals, err := store.ReadScreenJournalsForSerial(stateDir, serial)
+	if err != nil {
 		return err
 	}
-	if err := store.DeleteScreenJournalsForSerial(stateDir, serial); err != nil {
+	if err := VerifyDeviceScreenEntries(ctx, dial, serial, journals, false); err != nil {
 		return err
 	}
-	return store.DeleteCleanupPending(stateDir, serial)
+	for _, rec := range journals {
+		if err := store.RemoveScreenJournalEntry(stateDir, serial, rec.LeaseID, rec.Fence, rec.SCID); err != nil {
+			return err
+		}
+	}
+	rem, err := store.ReadScreenJournalsForSerial(stateDir, serial)
+	if err != nil {
+		return err
+	}
+	if len(rem) == 0 {
+		return store.DeleteCleanupPending(stateDir, serial)
+	}
+	return nil
 }

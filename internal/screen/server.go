@@ -129,6 +129,20 @@ func (s *SocketServer) watchSessionDone() {
 	defer s.wg.Done()
 	select {
 	case <-s.session.Done():
+		// Stop accepting new clients immediately, then allow active subscriber
+		// writers a brief bounded grace (250 ms) to flush queued RecordEnd
+		// frames before force-closing remaining stalled connections.
+		_ = s.ln.Close()
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			s.connsMu.Lock()
+			rem := len(s.conns)
+			s.connsMu.Unlock()
+			if rem == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		s.stopListenerAndConns()
 	case <-s.ctx.Done():
 	}
@@ -226,8 +240,10 @@ func (s *SocketServer) handleConn(conn net.Conn) {
 		subDone   chan struct{}
 		clientID  uint64
 		lastID    uint64
+		inputWG   sync.WaitGroup
 	)
 	stopSub := func() {
+		inputWG.Wait()
 		subMu.Lock()
 		sub := activeSub
 		done := subDone
@@ -286,11 +302,14 @@ func (s *SocketServer) handleConn(conn net.Conn) {
 						return
 					}
 				case ev.end != nil:
+					_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 					_ = writeJSON(RecordEnd, *ev.end)
+					_ = conn.SetWriteDeadline(time.Time{})
 					if shotOnly {
 						return
 					}
 					connCancel()
+					_ = conn.Close()
 					return
 				}
 			}
@@ -323,8 +342,13 @@ func (s *SocketServer) handleConn(conn net.Conn) {
 				subMu.Lock()
 				sub := activeSub
 				subMu.Unlock()
-				if sub != nil && ctrl.Seq > 0 {
-					sub.OnCredit(ctrl.Seq)
+				if sub != nil {
+					if ctrl.RTTMs > 0 {
+						sub.UpdateRTT(time.Duration(ctrl.RTTMs) * time.Millisecond)
+					}
+					if ctrl.Seq > 0 {
+						sub.OnCredit(ctrl.Seq)
+					}
 				}
 			case "echo":
 				if err := writeJSON(RecordAck, AckMessage{OK: true, EchoNonce: ctrl.Nonce}); err != nil {
@@ -365,11 +389,19 @@ func (s *SocketServer) handleConn(conn net.Conn) {
 			}
 			subMu.Unlock()
 
-			ack, nextID := s.session.HandleInput(cid, lastID, in)
+			// Synchronously validate and enqueue in exact arrival order (preserving
+			// strict DOWN/MOVE/UP ordering while letting pipelined MOVEs coalesce),
+			// then write the RecordAck asynchronously once written to control socket.
+			ackCh, nextID := s.session.SubmitInput(cid, lastID, in)
 			lastID = nextID
-			if err := writeJSON(RecordAck, ack); err != nil {
-				return
-			}
+			inputWG.Add(1)
+			go func(ch <-chan AckMessage) {
+				defer inputWG.Done()
+				ack := <-ch
+				if err := writeJSON(RecordAck, ack); err != nil {
+					_ = conn.Close()
+				}
+			}(ackCh)
 
 		default:
 			_ = writeJSON(RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unsupported record type"})

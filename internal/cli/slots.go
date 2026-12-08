@@ -388,7 +388,7 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 			}
 			return adbbridge.VerifyDeviceReverseClean(ctx, dialer, serial)
 		},
-		VerifyScreenClean: func(ctx context.Context, stateDir, serial string) error {
+		VerifyScreenClean: func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error {
 			dialer := svc.upstreamDialer
 			if dialer == nil {
 				adbPort, portErr := adb.Port(env.Legacy, env.Getenv)
@@ -397,7 +397,7 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 				}
 				dialer = adbbridge.DefaultUpstreamDialer(adbPort)
 			}
-			return screen.VerifyDeviceScreenClean(ctx, dialer, stateDir, serial)
+			return screen.VerifyDeviceScreenEntries(ctx, dialer, serial, entries, dryRun)
 		},
 	}
 	rt := slot.RuntimeEnv{

@@ -319,7 +319,18 @@ func (f *fakeUpstreamADB) handleSync(conn net.Conn) {
 var (
 	reJarAssign  = regexp.MustCompile(`JAR='([^']+)'`)
 	reScidAssign = regexp.MustCompile(`scid=([0-9a-f]{8})`)
+	reScidSplit  = regexp.MustCompile(`SCID='scid=''([0-9a-f]{4})''([0-9a-f]{4})'`)
 )
+
+func extractFakeScid(cmd string) (string, bool) {
+	if m := reScidAssign.FindStringSubmatch(cmd); len(m) == 2 {
+		return m[1], true
+	}
+	if m := reScidSplit.FindStringSubmatch(cmd); len(m) == 3 {
+		return m[1] + m[2], true
+	}
+	return "", false
+}
 
 func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 	// 1. Cleanup & verification command
@@ -350,31 +361,33 @@ func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 
 func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 	jm := reJarAssign.FindStringSubmatch(cmd)
-	sm := reScidAssign.FindStringSubmatch(cmd)
-	if len(jm) != 2 || len(sm) != 2 {
+	scidHex, okScid := extractFakeScid(cmd)
+	if len(jm) != 2 || !okScid {
 		return "DS_SCREEN_DIRTY=bad_cmd\n"
 	}
 	jarPath := jm[1]
-	scidHex := sm[1]
+	isMutating := strings.Contains(cmd, "kill -TERM") || strings.Contains(cmd, "rm -f")
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	// Kill ONLY processes whose cmdline contains BOTH com.genymobile.scrcpy.Server AND scid=<scidHex>.
-	// Never kill unrelated processes (even if PID was reused!).
-	for pid, p := range f.procs {
-		if !p.alive {
-			continue
-		}
-		if strings.Contains(p.cmdline, "com.genymobile.scrcpy.Server") && strings.Contains(p.cmdline, "scid="+scidHex) {
-			p.alive = false
-			f.killedPIDs = append(f.killedPIDs, pid)
-			if inst, ok := f.instances[scidHex]; ok {
-				inst.stop()
+	if isMutating {
+		// Kill ONLY processes whose cmdline contains BOTH com.genymobile.scrcpy.Server AND scid=<scidHex>.
+		// Never kill unrelated processes (even if PID was reused!).
+		for pid, p := range f.procs {
+			if !p.alive {
+				continue
+			}
+			if strings.Contains(p.cmdline, "com.genymobile.scrcpy.Server") && strings.Contains(p.cmdline, "scid="+scidHex) {
+				p.alive = false
+				f.killedPIDs = append(f.killedPIDs, pid)
+				if inst, ok := f.instances[scidHex]; ok {
+					inst.stop()
+				}
 			}
 		}
+		delete(f.files, jarPath)
 	}
-	delete(f.files, jarPath)
 
 	// Re-verify absence.
 	var found []string
@@ -396,12 +409,11 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 
 func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 	jm := reJarAssign.FindStringSubmatch(cmd)
-	sm := reScidAssign.FindStringSubmatch(cmd)
-	if len(jm) != 2 || len(sm) != 2 {
+	scidHex, okScid := extractFakeScid(cmd)
+	if len(jm) != 2 || !okScid {
 		return
 	}
 	jarPath := jm[1]
-	scidHex := sm[1]
 
 	// Extract scrcpy server arguments after com.genymobile.scrcpy.Server
 	idx := strings.Index(cmd, "com.genymobile.scrcpy.Server ")
