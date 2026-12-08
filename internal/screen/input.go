@@ -1,0 +1,510 @@
+package screen
+
+import (
+	"io"
+	"sync"
+
+	"github.com/loaful/device-slot/internal/envelope"
+)
+
+type pressedPointer struct {
+	x       int32
+	y       int32
+	width   uint16
+	height  uint16
+	epoch   uint32
+	buttons int32
+}
+
+type inputWriteItem struct {
+	payload     []byte
+	isMove      bool
+	clientID    uint64
+	pointerID   int64
+	epoch       uint32
+	waiters     []chan error
+	isHostReset bool
+}
+
+// ControlWriter serializes every write to the scrcpy control socket through a
+// single writer goroutine (v0.5.0 spec §3.2 step 8):
+//   - DOWN / UP / CANCEL / key / text / scroll / back_or_screen_on are ordered
+//     and reliable (never dropped or coalesced).
+//   - MOVE is coalesced ONLY within one (pointer_id, epoch) while pending ahead
+//     of write and never across a DOWN/UP/CANCEL boundary.
+//   - Tracks pressed pointers and keys per client so disconnect/teardown can
+//     release stuck inputs while the lease generation is still held.
+//   - Stops admitting any new writes synchronously on CloseBarrier().
+type ControlWriter struct {
+	w io.Writer
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	closed   bool
+	queue    []*inputWriteItem
+	doneCh   chan struct{}
+	writeErr error
+
+	// Pressed state tracked per client handle so disconnecting one client
+	// releases only its pressed pointers/keys, and tearing down the session
+	// releases all remaining pressed pointers/keys before barrier close.
+	pressedMu   sync.Mutex
+	pressedPtrs map[uint64]map[int64]pressedPointer
+	pressedKeys map[uint64]map[int32]int32
+}
+
+// NewControlWriter starts the single control-socket writer goroutine.
+func NewControlWriter(w io.Writer) *ControlWriter {
+	cw := &ControlWriter{
+		w:           w,
+		doneCh:      make(chan struct{}),
+		pressedPtrs: map[uint64]map[int64]pressedPointer{},
+		pressedKeys: map[uint64]map[int32]int32{},
+	}
+	cw.cond = sync.NewCond(&cw.mu)
+	go cw.run()
+	return cw
+}
+
+func (cw *ControlWriter) run() {
+	defer close(cw.doneCh)
+	for {
+		cw.mu.Lock()
+		for len(cw.queue) == 0 && !cw.closed {
+			cw.cond.Wait()
+		}
+		if cw.closed {
+			pending := cw.queue
+			cw.queue = nil
+			err := cw.writeErr
+			if err == nil {
+				err = envelope.New(envelope.CodePreempted, "screen control lane closed")
+			}
+			cw.mu.Unlock()
+			for _, it := range pending {
+				for _, ch := range it.waiters {
+					ch <- err
+				}
+			}
+			return
+		}
+		item := cw.queue[0]
+		cw.queue = cw.queue[1:]
+		cw.mu.Unlock()
+
+		var err error
+		if cw.w != nil && len(item.payload) > 0 {
+			_, err = cw.w.Write(item.payload)
+		}
+		for _, ch := range item.waiters {
+			ch <- err
+		}
+		if err != nil {
+			cw.mu.Lock()
+			cw.writeErr = err
+			cw.closed = true
+			pending := cw.queue
+			cw.queue = nil
+			cw.mu.Unlock()
+			for _, it := range pending {
+				for _, ch := range it.waiters {
+					ch <- err
+				}
+			}
+			return
+		}
+	}
+}
+
+func (cw *ControlWriter) closedErrLocked() error {
+	if cw.writeErr != nil {
+		return cw.writeErr
+	}
+	return envelope.New(envelope.CodePreempted, "screen control lane closed")
+}
+
+// SubmitReliable enqueues an ordered, reliable control message synchronously
+// and returns a channel that receives the control-socket write result.
+func (cw *ControlWriter) SubmitReliable(payload []byte) <-chan error {
+	return cw.submitTouch(0, 0, 0, false, payload)
+}
+
+// EnqueueReliable submits an ordered, reliable control message and blocks until
+// it has been written to the scrcpy control socket (or fails/closes).
+func (cw *ControlWriter) EnqueueReliable(payload []byte) error {
+	return <-cw.SubmitReliable(payload)
+}
+
+func (cw *ControlWriter) submitTouch(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte) <-chan error {
+	_, ch := cw.submitItem(clientID, pointerID, epoch, isMove, payload)
+	return ch
+}
+
+func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte) (bool, <-chan error) {
+	ch := make(chan error, 1)
+	coalesced := false
+	cw.mu.Lock()
+	if cw.closed {
+		err := cw.closedErrLocked()
+		cw.mu.Unlock()
+		ch <- err
+		return false, ch
+	}
+	if isMove {
+		for i := len(cw.queue) - 1; i >= 0; i-- {
+			it := cw.queue[i]
+			if it.isMove && it.clientID == clientID && it.pointerID == pointerID && it.epoch == epoch {
+				it.payload = payload
+				it.waiters = append(it.waiters, ch)
+				coalesced = true
+				break
+			}
+			if !it.isMove && it.clientID == clientID && it.pointerID == pointerID {
+				break
+			}
+		}
+	}
+	if !coalesced {
+		cw.queue = append(cw.queue, &inputWriteItem{
+			payload:   payload,
+			isMove:    isMove,
+			clientID:  clientID,
+			pointerID: pointerID,
+			epoch:     epoch,
+			waiters:   []chan error{ch},
+		})
+	}
+	cw.cond.Signal()
+	cw.mu.Unlock()
+	return coalesced, ch
+}
+
+// SubmitMove synchronously enqueues a touch MOVE event for
+// (clientID, pointerID, epoch), coalescing with the latest queued MOVE for the
+// exact same (clientID, pointerID, epoch) if no reliable event for that
+// client+pointer intervenes. Returns (coalesced, resultCh).
+func (cw *ControlWriter) SubmitMove(clientID uint64, pointerID int64, epoch uint32, payload []byte) (bool, <-chan error) {
+	return cw.submitItem(clientID, pointerID, epoch, true, payload)
+}
+
+// EnqueueMove submits a touch MOVE event and waits for its write result.
+func (cw *ControlWriter) EnqueueMove(clientID uint64, pointerID int64, epoch uint32, payload []byte) (bool, error) {
+	coalesced, ch := cw.SubmitMove(clientID, pointerID, epoch, payload)
+	return coalesced, <-ch
+}
+
+// SubmitTouchReliable synchronously enqueues a reliable DOWN/UP/CANCEL touch
+// event tagged with (clientID, pointerID) so subsequent MOVEs never coalesce across it.
+func (cw *ControlWriter) SubmitTouchReliable(clientID uint64, pointerID int64, epoch uint32, payload []byte) <-chan error {
+	return cw.submitTouch(clientID, pointerID, epoch, false, payload)
+}
+
+// EnqueueTouchReliable submits a reliable touch event and waits for its write result.
+func (cw *ControlWriter) EnqueueTouchReliable(clientID uint64, pointerID int64, epoch uint32, payload []byte) error {
+	return <-cw.SubmitTouchReliable(clientID, pointerID, epoch, payload)
+}
+
+// EnqueueHostResetVideo enqueues a host-originated RESET_VIDEO without blocking
+// the caller on write completion if the queue is closing.
+func (cw *ControlWriter) EnqueueHostResetVideo() error {
+	return cw.EnqueueReliable(EncodeScrcpyResetVideo())
+}
+
+// TrackPointer records pressed pointer state for clientID.
+func (cw *ControlWriter) TrackPointer(clientID uint64, action uint8, pointerID int64, p pressedPointer) {
+	cw.pressedMu.Lock()
+	defer cw.pressedMu.Unlock()
+	switch action {
+	case AndroidActionDown, AndroidActionMove:
+		m := cw.pressedPtrs[clientID]
+		if m == nil {
+			m = map[int64]pressedPointer{}
+			cw.pressedPtrs[clientID] = m
+		}
+		m[pointerID] = p
+	case AndroidActionUp, AndroidActionCancel:
+		if m := cw.pressedPtrs[clientID]; m != nil {
+			delete(m, pointerID)
+			if len(m) == 0 {
+				delete(cw.pressedPtrs, clientID)
+			}
+		}
+	}
+}
+
+// TrackKey records pressed key state for clientID.
+func (cw *ControlWriter) TrackKey(clientID uint64, action uint8, keycode, metaState int32) {
+	cw.pressedMu.Lock()
+	defer cw.pressedMu.Unlock()
+	switch action {
+	case AndroidActionDown:
+		m := cw.pressedKeys[clientID]
+		if m == nil {
+			m = map[int32]int32{}
+			cw.pressedKeys[clientID] = m
+		}
+		m[keycode] = metaState
+	case AndroidActionUp:
+		if m := cw.pressedKeys[clientID]; m != nil {
+			delete(m, keycode)
+			if len(m) == 0 {
+				delete(cw.pressedKeys, clientID)
+			}
+		}
+	}
+}
+
+// ReleaseClientInputs emits CANCEL for every still-pressed pointer and UP for
+// every still-pressed key held by clientID while the lease generation is still
+// active (v0.5.0 spec §3.2 step 8).
+func (cw *ControlWriter) ReleaseClientInputs(clientID uint64) {
+	cw.pressedMu.Lock()
+	ptrs := cw.pressedPtrs[clientID]
+	delete(cw.pressedPtrs, clientID)
+	keys := cw.pressedKeys[clientID]
+	delete(cw.pressedKeys, clientID)
+	cw.pressedMu.Unlock()
+
+	cw.emitReleases(ptrs, keys)
+}
+
+// ReleaseAllInputs releases every pressed pointer and key across all clients
+// while the lease generation is still held (called on orderly disconnect/revoke
+// before the data barrier closes the control socket).
+func (cw *ControlWriter) ReleaseAllInputs() {
+	cw.pressedMu.Lock()
+	allPtrs := cw.pressedPtrs
+	cw.pressedPtrs = map[uint64]map[int64]pressedPointer{}
+	allKeys := cw.pressedKeys
+	cw.pressedKeys = map[uint64]map[int32]int32{}
+	cw.pressedMu.Unlock()
+
+	for _, ptrs := range allPtrs {
+		cw.emitReleases(ptrs, nil)
+	}
+	for _, keys := range allKeys {
+		cw.emitReleases(nil, keys)
+	}
+}
+
+func (cw *ControlWriter) emitReleases(ptrs map[int64]pressedPointer, keys map[int32]int32) {
+	for pid, p := range ptrs {
+		payload := EncodeScrcpyInjectTouch(AndroidActionCancel, pid, p.x, p.y, p.width, p.height, 0, 0, 0)
+		_ = cw.EnqueueTouchReliable(0, pid, p.epoch, payload)
+	}
+	for kc, meta := range keys {
+		payload := EncodeScrcpyInjectKeycode(AndroidActionUp, kc, 0, meta)
+		_ = cw.EnqueueReliable(payload)
+	}
+}
+
+// StopAccepting synchronously prevents any new control writes from being
+// admitted and wakes the writer loop without waiting for an in-flight Write
+// (so the caller can close the underlying stream first to unblock stuck I/O).
+func (cw *ControlWriter) StopAccepting(reason error) {
+	cw.mu.Lock()
+	if !cw.closed {
+		cw.closed = true
+		if cw.writeErr == nil {
+			cw.writeErr = reason
+		}
+		cw.cond.Broadcast()
+	}
+	cw.mu.Unlock()
+}
+
+// WaitDone blocks until the single control writer goroutine has exited.
+func (cw *ControlWriter) WaitDone() {
+	<-cw.doneCh
+}
+
+// CloseBarrier stops admitting any new control writes and waits for the single
+// writer goroutine to exit. After CloseBarrier returns, zero further writes to
+// the scrcpy control socket can occur.
+func (cw *ControlWriter) CloseBarrier(reason error) {
+	cw.StopAccepting(reason)
+	cw.WaitDone()
+}
+
+// ValidateAndEncodeInput validates one caller InputMessage against rights,
+// monotonic id, active geometry epoch/dimensions, and the closed host opcode
+// allowlist (v0.5.0 spec §3.2 step 8, §3.3).
+func ValidateAndEncodeInput(
+	msg InputMessage,
+	rights Rights,
+	lastID uint64,
+	curEpoch uint32,
+	curW, curH uint32,
+) (opcode uint8, payload []byte, isMove bool, touchAction uint8, ptrState pressedPointer, keyAction uint8, err error) {
+	if !rights.AllowsInput() {
+		return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+			envelope.CodeServiceNotAllowed,
+			"screen rights %q do not allow input injection",
+			rights,
+		).WithDetails(map[string]any{"rights": rights, "op": msg.Op})
+	}
+	if msg.ID == 0 || msg.ID <= lastID {
+		return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+			envelope.CodeInvalidInput,
+			"input event id %d must be strictly greater than previous id %d",
+			msg.ID, lastID,
+		)
+	}
+	if msg.ScrcpyOpcode != nil {
+		if err := ValidateCallerScrcpyOpcode(*msg.ScrcpyOpcode); err != nil {
+			return 0, nil, false, 0, pressedPointer{}, 0, err
+		}
+	}
+
+	switch msg.Op {
+	case "touch":
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeSuperseded,
+				"touch input epoch %d does not match active geometry epoch %d",
+				msg.Epoch, curEpoch,
+			)
+		}
+		act, aerr := parseTouchAction(msg.Action)
+		if aerr != nil {
+			return 0, nil, false, 0, pressedPointer{}, 0, aerr
+		}
+		w := msg.Width
+		h := msg.Height
+		if w == 0 {
+			w = uint16(curW)
+		}
+		if h == 0 {
+			h = uint16(curH)
+		}
+		if w == 0 || h == 0 {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(envelope.CodeInvalidInput, "touch geometry dimensions must be positive")
+		}
+		if msg.X < 0 || msg.Y < 0 || int(msg.X) > int(w) || int(msg.Y) > int(h) {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeInvalidInput,
+				"touch coordinates (%d,%d) out of bounds for %dx%d",
+				msg.X, msg.Y, w, h,
+			)
+		}
+		pressure := msg.Pressure
+		if pressure == 0 && (act == AndroidActionDown || act == AndroidActionMove) {
+			pressure = 1.0
+		}
+		if act == AndroidActionUp || act == AndroidActionCancel {
+			pressure = 0
+		}
+		encoded := EncodeScrcpyInjectTouch(act, msg.PointerID, msg.X, msg.Y, w, h, pressure, msg.ActionButton, msg.Buttons)
+		return ScrcpyTypeInjectTouchEvent, encoded, act == AndroidActionMove, act, pressedPointer{
+			x: msg.X, y: msg.Y, width: w, height: h, epoch: msg.Epoch, buttons: msg.Buttons,
+		}, 0, nil
+
+	case "scroll":
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeSuperseded,
+				"scroll input epoch %d does not match active geometry epoch %d",
+				msg.Epoch, curEpoch,
+			)
+		}
+		w := msg.Width
+		h := msg.Height
+		if w == 0 {
+			w = uint16(curW)
+		}
+		if h == 0 {
+			h = uint16(curH)
+		}
+		if w == 0 || h == 0 {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(envelope.CodeInvalidInput, "scroll geometry dimensions must be positive")
+		}
+		if msg.X < 0 || msg.Y < 0 || int(msg.X) > int(w) || int(msg.Y) > int(h) {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeInvalidInput,
+				"scroll coordinates (%d,%d) out of bounds for %dx%d",
+				msg.X, msg.Y, w, h,
+			)
+		}
+		encoded := EncodeScrcpyInjectScroll(msg.X, msg.Y, w, h, msg.HScroll, msg.VScroll, msg.Buttons)
+		return ScrcpyTypeInjectScrollEvent, encoded, false, 0, pressedPointer{}, 0, nil
+
+	case "key":
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeSuperseded,
+				"key input epoch %d does not match active geometry epoch %d",
+				msg.Epoch, curEpoch,
+			)
+		}
+		act, aerr := parseKeyAction(msg.Action)
+		if aerr != nil {
+			return 0, nil, false, 0, pressedPointer{}, 0, aerr
+		}
+		if msg.Keycode < 0 || msg.Keycode > 10000 {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(envelope.CodeInvalidInput, "keycode %d out of range", msg.Keycode)
+		}
+		encoded := EncodeScrcpyInjectKeycode(act, msg.Keycode, msg.Repeat, msg.MetaState)
+		return ScrcpyTypeInjectKeycode, encoded, false, 0, pressedPointer{}, act, nil
+
+	case "text":
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeSuperseded,
+				"text input epoch %d does not match active geometry epoch %d",
+				msg.Epoch, curEpoch,
+			)
+		}
+		encoded, terr := EncodeScrcpyInjectText(msg.Text)
+		if terr != nil {
+			return 0, nil, false, 0, pressedPointer{}, 0, terr
+		}
+		return ScrcpyTypeInjectText, encoded, false, 0, pressedPointer{}, 0, nil
+
+	case "back_or_screen_on":
+		if msg.Epoch == 0 || msg.Epoch != curEpoch {
+			return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+				envelope.CodeSuperseded,
+				"back_or_screen_on epoch %d does not match active geometry epoch %d",
+				msg.Epoch, curEpoch,
+			)
+		}
+		act, aerr := parseKeyAction(msg.Action)
+		if aerr != nil {
+			return 0, nil, false, 0, pressedPointer{}, 0, aerr
+		}
+		return ScrcpyTypeBackOrScreenOn, EncodeScrcpyBackOrScreenOn(act), false, 0, pressedPointer{}, 0, nil
+
+	default:
+		return 0, nil, false, 0, pressedPointer{}, 0, envelope.New(
+			envelope.CodeServiceNotAllowed,
+			"screen input op %q is refused by host policy",
+			msg.Op,
+		).WithDetails(map[string]any{"op": msg.Op})
+	}
+}
+
+func parseTouchAction(action string) (uint8, error) {
+	switch action {
+	case "down":
+		return AndroidActionDown, nil
+	case "up":
+		return AndroidActionUp, nil
+	case "move":
+		return AndroidActionMove, nil
+	case "cancel":
+		return AndroidActionCancel, nil
+	default:
+		return 0, envelope.New(envelope.CodeInvalidInput, "invalid touch action %q (want down, up, move, or cancel)", action)
+	}
+}
+
+func parseKeyAction(action string) (uint8, error) {
+	switch action {
+	case "down":
+		return AndroidActionDown, nil
+	case "up":
+		return AndroidActionUp, nil
+	default:
+		return 0, envelope.New(envelope.CodeInvalidInput, "invalid key action %q (want down or up)", action)
+	}
+}

@@ -32,6 +32,7 @@ const (
 	CodeReleaseVerificationFailed Code = "release_verification_failed"
 	CodeUpgradeFailed             Code = "upgrade_failed"
 	CodePackageManagerUnavailable Code = "package_manager_unavailable"
+	CodeDependencyMissing         Code = "dependency_missing"
 
 	// Exit 2 — usage, invalid input, missing confirmation.
 	CodeUsageError           Code = "usage_error"
@@ -64,6 +65,7 @@ const (
 	CodeCleanupPending        Code = "cleanup_pending"
 	CodeCapabilityUnsupported Code = "capability_unsupported"
 	CodeReverseUnsupported    Code = "reverse_unsupported"
+	CodeScreenBudgetExhausted Code = "screen_budget_exhausted"
 
 	// Exit 6 — guard or security policy refusal.
 	CodeGuardRefused                Code = "guard_refused"
@@ -96,6 +98,7 @@ var codeTable = []CodeInfo{
 	{CodeReleaseVerificationFailed, 1, false, "a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced"},
 	{CodeUpgradeFailed, 1, false, "replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise"},
 	{CodePackageManagerUnavailable, 1, false, "the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself"},
+	{CodeDependencyMissing, 1, false, "a required local helper binary (such as ffmpeg) is missing from PATH; check hint for fallback"},
 
 	// Exit 2: usage
 	{CodeUsageError, 2, false, "unknown command or flag, missing argument, or conflicting flags; next_action names the help page"},
@@ -128,6 +131,7 @@ var codeTable = []CodeInfo{
 	{CodeCleanupPending, 5, false, "reverse-mapping cleanup could not be confirmed; slot is parked until verified clean"},
 	{CodeCapabilityUnsupported, 5, false, "the requested capability or platform mode is not supported"},
 	{CodeReverseUnsupported, 5, false, "reverse port forwarding is not supported on this platform or trust mode"},
+	{CodeScreenBudgetExhausted, 5, false, "the screen session reached its channel byte or message budget ceiling and ended; the lease remains active"},
 
 	// Exit 6: guard
 	{CodeGuardRefused, 6, false, "an unattended-run marker refused --force release"},

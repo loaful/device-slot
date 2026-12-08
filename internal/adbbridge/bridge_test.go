@@ -1236,3 +1236,64 @@ func TestRevokeRetiresReverseJournalAndSurfacesJournalErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenScrcpySocketHostInternalAndBarrierHook(t *testing.T) {
+	upstream := startFakeUpstreamADB(t, "FAKE01")
+	upstream.mu.Lock()
+	upstream.onService = func(service string, conn net.Conn) {
+		if service == "localabstract:scrcpy_0123abcd" {
+			_ = adbproto.WriteOKAY(conn)
+			_, _ = conn.Write([]byte{0})
+			_, _ = io.Copy(io.Discard, conn)
+			return
+		}
+		_ = adbproto.WriteFAIL(conn, "unexpected service: "+service)
+	}
+	upstream.mu.Unlock()
+
+	b, err := New(Config{
+		Meta: LeaseMeta{
+			LeaseID:   "sl-scrcpy1",
+			Slot:      "FAKE01",
+			Serial:    "FAKE01",
+			Fence:     1,
+			Profile:   adbproto.ProfileFull,
+			ExpiresAt: time.Now().Add(time.Minute),
+		},
+		Policy:        adbproto.FullPolicy(),
+		DialUpstream:  upstream.dialer(),
+		RevSocketRoot: shortTempDir(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// Caller-facing OpenService MUST still refuse localabstract:scrcpy_*.
+	if c, err := b.OpenService(context.Background(), "localabstract:scrcpy_0123abcd"); err == nil {
+		_ = c.Close()
+		t.Fatalf("caller OpenService unexpectedly allowed localabstract:scrcpy_0123abcd")
+	}
+
+	// Host-internal typed OpenScrcpySocket opens it under fence & barrier.
+	s, err := b.OpenScrcpySocket(context.Background(), 0x0123abcd)
+	if err != nil {
+		t.Fatalf("OpenScrcpySocket failed: %v", err)
+	}
+	var dummy [1]byte
+	if _, err := io.ReadFull(s, dummy[:]); err != nil || dummy[0] != 0 {
+		t.Fatalf("read dummy byte = (%x, %v), want (00, nil)", dummy[0], err)
+	}
+
+	hookRan := false
+	b.RegisterBarrierHook(func() { hookRan = true })
+	if err := b.Revoke(envelope.CodePreempted); err != nil {
+		t.Fatalf("Revoke failed: %v", err)
+	}
+	if !hookRan {
+		t.Fatalf("expected RegisterBarrierHook callback to run synchronously inside Revoke")
+	}
+	if _, err := s.Write([]byte("after-revoke")); err == nil {
+		t.Fatalf("expected write to scrcpy stream after Revoke to fail")
+	}
+}

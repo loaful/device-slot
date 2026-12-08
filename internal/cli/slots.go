@@ -13,6 +13,7 @@ import (
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/slot"
 	"github.com/loaful/device-slot/internal/store"
 )
@@ -377,11 +378,26 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 			return adbadapter.RequestControlRevoke(ctx, stateDir, rec.LeaseID, rec.Fence, reason)
 		},
 		VerifyReverseClean: func(ctx context.Context, serial string) error {
-			adbPort, portErr := adb.Port(env.Legacy, env.Getenv)
-			if portErr != nil {
-				return portErr
+			dialer := svc.upstreamDialer
+			if dialer == nil {
+				adbPort, portErr := adb.Port(env.Legacy, env.Getenv)
+				if portErr != nil {
+					return portErr
+				}
+				dialer = adbbridge.DefaultUpstreamDialer(adbPort)
 			}
-			return adbbridge.VerifyDeviceReverseClean(ctx, adbbridge.DefaultUpstreamDialer(adbPort), serial)
+			return adbbridge.VerifyDeviceReverseClean(ctx, dialer, serial)
+		},
+		VerifyScreenClean: func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error {
+			dialer := svc.upstreamDialer
+			if dialer == nil {
+				adbPort, portErr := adb.Port(env.Legacy, env.Getenv)
+				if portErr != nil {
+					return portErr
+				}
+				dialer = adbbridge.DefaultUpstreamDialer(adbPort)
+			}
+			return screen.VerifyDeviceScreenEntries(ctx, dialer, serial, entries, dryRun)
 		},
 	}
 	rt := slot.RuntimeEnv{

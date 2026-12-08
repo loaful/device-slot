@@ -6,6 +6,8 @@
 package execrun
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -231,4 +233,78 @@ func exitStatusFromWait(err error) int {
 func isExecutableFile(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+}
+
+var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+const defaultFFmpegTimeout = 10 * time.Second
+
+// DecodeH264ToPNG decodes an Annex-B H.264 stream (config + IDR + optional
+// deltas from the cached current-epoch GOP) into a single PNG image of the
+// last decoded frame using a fixed-argv, PATH-resolved ffmpeg process (v0.5.0
+// spec §3.1, §3.5). When ffmpeg is absent from PATH it returns
+// CodeDependencyMissing with an actionable `--format h264` fallback hint.
+func DecodeH264ToPNG(ctx context.Context, pathEnv, cwd string, annexB []byte) ([]byte, error) {
+	if len(annexB) == 0 {
+		return nil, envelope.New(envelope.CodeInvalidInput, "cannot decode empty H.264 snapshot stream")
+	}
+	ffmpegPath, err := ResolveExecutable("ffmpeg", cwd, pathEnv)
+	if err != nil {
+		return nil, envelope.New(
+			envelope.CodeDependencyMissing,
+			"ffmpeg not found on PATH; required to decode H.264 screen snapshots to PNG",
+		).WithHint("install ffmpeg (for example `brew install ffmpeg`) or pass --format h264 to save raw Annex-B H.264").
+			WithDetails(map[string]any{"dependency": "ffmpeg", "fallback": "--format h264"})
+	}
+
+	tmpDir, err := os.MkdirTemp("", "ds-shot-*")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "create snapshot decode temp dir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "chmod snapshot decode temp dir: %v", err)
+	}
+	outPath := filepath.Join(tmpDir, "frame.png")
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		runCtx, cancel = context.WithTimeout(ctx, defaultFFmpegTimeout)
+		defer cancel()
+	}
+
+	// Fixed argv: never accepts caller-chosen ffmpeg flags.
+	cmd := exec.CommandContext(
+		runCtx,
+		ffmpegPath,
+		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-f", "h264",
+		"-i", "pipe:0",
+		"-f", "image2",
+		"-update", "1",
+		outPath,
+	)
+	cmd.Stdin = bytes.NewReader(annexB)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.ExtraFiles = nil
+
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, envelope.New(envelope.CodeInternal, "ffmpeg snapshot decode failed: %s", msg)
+	}
+	pngBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "read decoded PNG snapshot: %v", err)
+	}
+	if len(pngBytes) < len(pngMagic) || !bytes.Equal(pngBytes[:len(pngMagic)], pngMagic) {
+		return nil, envelope.New(envelope.CodeInternal, "ffmpeg produced invalid PNG output (%d bytes)", len(pngBytes))
+	}
+	return pngBytes, nil
 }

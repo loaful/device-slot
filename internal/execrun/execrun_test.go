@@ -2,7 +2,9 @@ package execrun
 
 import (
 	"bytes"
+	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -186,5 +188,50 @@ func TestRunOnStartCallback(t *testing.T) {
 	}, nil)
 	if err == nil || startedFail != 0 {
 		t.Fatalf("Run missing cmd = (err=%v started=%d), want non-nil err and started=0", err, startedFail)
+	}
+}
+
+func TestDecodeH264ToPNGMissingDependencyAndFakeFFmpeg(t *testing.T) {
+	emptyDir := t.TempDir()
+	// Missing ffmpeg on PATH -> CodeDependencyMissing with --format h264 hint.
+	_, err := DecodeH264ToPNG(context.Background(), emptyDir, emptyDir, []byte{0, 0, 0, 1, 0x67})
+	if err == nil {
+		t.Fatalf("expected dependency_missing error when ffmpeg absent")
+	}
+	ae := envelope.As(err)
+	if ae.Code != envelope.CodeDependencyMissing {
+		t.Fatalf("error code = %q, want %q", ae.Code, envelope.CodeDependencyMissing)
+	}
+	if !strings.Contains(ae.Hint, "--format h264") {
+		t.Fatalf("expected --format h264 hint, got %q", ae.Hint)
+	}
+
+	// Fake PATH-resolved ffmpeg verifies fixed argv and writes a valid PNG header.
+	binDir := t.TempDir()
+	argsLog := filepath.Join(t.TempDir(), "ffmpeg-args.txt")
+	fakeFFmpeg := filepath.Join(binDir, "ffmpeg")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" > '" + argsLog + "'\n" +
+		"cat >/dev/null\n" +
+		"out=''\n" +
+		"for a in \"$@\"; do out=\"$a\"; done\n" +
+		"printf '\\211PNG\\r\\n\\032\\nFAKEPNGDATA' > \"$out\"\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes, err := DecodeH264ToPNG(context.Background(), binDir+":/bin:/usr/bin", binDir, []byte{0, 0, 0, 1, 0x65, 1, 2, 3})
+	if err != nil {
+		t.Fatalf("DecodeH264ToPNG with fake ffmpeg failed: %v", err)
+	}
+	if !bytes.HasPrefix(pngBytes, pngMagic) {
+		t.Fatalf("decoded output missing PNG magic header: %x", pngBytes)
+	}
+	loggedArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(loggedArgs), "-f h264 -i pipe:0 -f image2 -update 1") {
+		t.Fatalf("unexpected fixed ffmpeg argv: %q", string(loggedArgs))
 	}
 }

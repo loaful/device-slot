@@ -47,6 +47,7 @@ var noExecRoots = []string{
 	"internal/lend",
 	"internal/lendui",
 	"internal/p2p",
+	"internal/screen",
 	// The release client downloads and verifies; delegating to brew and
 	// smoke-running a new binary stay in internal/cli via internal/execrun.
 	"internal/upgrade",
@@ -60,6 +61,7 @@ var noTCPListenPkgs = []string{
 	"internal/relayproto",
 	"internal/tunnel",
 	"internal/lend",
+	"internal/screen",
 	"internal/upgrade",
 }
 
@@ -758,6 +760,7 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 		module + "/internal/adbbridge":  true,
 		module + "/internal/adbadapter": true,
 		module + "/internal/tunnel":     true,
+		module + "/internal/screen":     true,
 		"net/http/httputil":             true,
 	}
 

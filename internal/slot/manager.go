@@ -45,6 +45,7 @@ type Manager struct {
 	PollInterval       time.Duration
 	RevokeScoped       func(ctx context.Context, stateDir string, rec store.LeaseRecord, reason envelope.Code) error
 	VerifyReverseClean func(ctx context.Context, serial string) error
+	VerifyScreenClean  func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error
 }
 
 func (m *Manager) now() time.Time {

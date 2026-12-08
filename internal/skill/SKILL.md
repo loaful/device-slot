@@ -186,6 +186,76 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--ttl`: lease deadline time-to-live (1s..4h)
   - `--wait`: bounded wait for a free slot (0s..10m)
   - `--dry-run`: preview slot and DevTools policy resolution without acquiring a lease or opening a socket
+- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
+  - `--phone`: select Android phone role slot
+  - `--fold`: select Android fold role slot
+  - `--emulator`: select Android emulator slot
+  - `--physical`: select physical Android slot
+  - `--serial`: explicit Android slot serial
+  - `--slot`: alias for --serial
+  - `--owner`: lease owner identifier
+  - `--ttl`: lease TTL (1s..4h)
+  - `--wait`: bounded wait for a free slot
+  - `--rights`: rights: view, interact, or debug
+  - `--max-size`: max video dimension (<= 1920)
+  - `--max-fps`: max video FPS (<= 60)
+  - `--bit-rate`: video bit rate bps (<= 8000000)
+  - `--dry-run`: preview slot and encoder bounds without mutating
+- `device-slot screen tap <x> <y> [--hold-ms <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch tap at (x, y) over screen.sock (mutating, --dry-run)
+  - `<x>` (id): X pixel coordinate
+  - `<y>` (id): Y pixel coordinate
+  - `--hold-ms`: down-to-up dwell ms
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen swipe <x1> <y1> <x2> <y2> [--ms <n>] [--steps <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch swipe from (x1, y1) to (x2, y2) over screen.sock (mutating, --dry-run)
+  - `<x1>` (id): start X
+  - `<y1>` (id): start Y
+  - `<x2>` (id): end X
+  - `<y2>` (id): end Y
+  - `--ms`: swipe duration ms
+  - `--steps`: move steps
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen key <code> [--meta <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject an Android keycode down+up over screen.sock (mutating, --dry-run)
+  - `<code>` (id): Android keycode integer or name (e.g. BACK, HOME, ENTER)
+  - `--meta`: Android KeyEvent metastate
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen text <text> [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject UTF-8 text (1..300 bytes) over screen.sock (mutating, --dry-run)
+  - `<text>` (single_line): UTF-8 text to inject
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen shot [--out <path>] [--format <name>] [--fresh] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — capture the cached current-epoch GOP (or --fresh epoch) as PNG or raw H.264 (mutating, --dry-run)
+  - `-o`, `--out`: output file path (required)
+  - `--format`: output format: png (via ffmpeg) or h264
+  - `--fresh`: force a fresh encoder epoch via RESET_VIDEO first
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen watch [--out <path>] [--format <name>] [--frames <n>] [--duration <duration>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — stream device-slot-screen/1 framed records (or raw H.264) to stdout or a file (read-only, --dry-run)
+  - `-o`, `--out`: output file path (omit for stdout)
+  - `--format`: stream format: wire or h264
+  - `--frames`: stop after N video frames (0 = unbounded)
+  - `--duration`: optional max duration
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
 - `device-slot broker serve [--listen <addr>] [--path-prefix <path>] [--broker-id <id>] [--dry-run]` — run the routing-only WebSocket relay broker on a single HTTP path prefix (zero lease authority) (read-only, --dry-run)
   - `--listen`: TCP listen address (e.g. 127.0.0.1:8080)
   - `--path-prefix`: URL path prefix served behind a reverse proxy (e.g. /slot)
@@ -274,6 +344,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 |---|---|---|---|
 | `adb_unavailable` | 1 | true | adb binary is missing, not executable, timed out, or exited non-zero |
 | `broker_unreachable` | 1 | true | remote broker could not be reached |
+| `dependency_missing` | 1 | false | a required local helper binary (such as ffmpeg) is missing from PATH; check hint for fallback |
 | `internal` | 1 | false | unexpected failure inside device-slot; details or a crash dump say where |
 | `package_manager_unavailable` | 1 | false | the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself |
 | `release_unreachable` | 1 | true | the release feed or a release asset could not be fetched, or returned an unusable response |
@@ -301,6 +372,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 | `preempted` | 5 | false | the lease was preempted by the host owner |
 | `resource_locked` | 5 | true | another device-slot process holds the pool lock; retry after details.retry_after_ms |
 | `reverse_unsupported` | 5 | false | reverse port forwarding is not supported on this platform or trust mode |
+| `screen_budget_exhausted` | 5 | false | the screen session reached its channel byte or message budget ceiling and ended; the lease remains active |
 | `slot_offline` | 5 | false | no matching slot is online; hint lists how to bring one online |
 | `superseded` | 5 | false | a concurrent or prior transition already replaced the expected lease generation |
 | `capability_not_trusted` | 6 | false | requested capability is disallowed under the executor's trust mode |

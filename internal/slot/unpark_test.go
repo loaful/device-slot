@@ -113,7 +113,21 @@ func TestManagerUnparkVerifiesCleanClearsMarkersAndPreservesFence(t *testing.T) 
 		t.Fatalf("fence after unpark did not increase: before=%d after=%d", fenceBefore, leaseRes.Fence)
 	}
 
-	// 5. Idempotent unpark on an unparked slot with a live lease does NOT delete the live lease.
+	// 5. Idempotent unpark on an unparked slot with a live lease (even with an
+	//    active screen serve journal) does NOT call VerifyScreenClean or disturb the lease.
+	if err := store.RecordScreenJournal(stateDir, "USB01", store.ScreenJournalRecord{
+		LeaseID:   leaseRes.LeaseID,
+		Fence:     leaseRes.Fence,
+		SCID:      "12345678",
+		JarPath:   "/data/local/tmp/ds-screen-2-12345678.jar",
+		StartedAt: now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cleanMgr.VerifyScreenClean = func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error {
+		t.Fatalf("Unpark must NOT touch device screen session of a healthy live lease")
+		return nil
+	}
 	idempRes, err := cleanMgr.Unpark(context.Background(), rt, UnparkOptions{Serial: "USB01"})
 	if err != nil {
 		t.Fatalf("idempotent Unpark: %v", err)
@@ -123,6 +137,9 @@ func TestManagerUnparkVerifiesCleanClearsMarkersAndPreservesFence(t *testing.T) 
 	}
 	if rec, ok, err := store.ReadLeaseRaw(stateDir, "USB01"); err != nil || !ok || rec.LeaseID != leaseRes.LeaseID {
 		t.Fatalf("Unpark disturbed live healthy lease: rec=%+v ok=%v err=%v", rec, ok, err)
+	}
+	if recs, err := store.ReadScreenJournalsForSerial(stateDir, "USB01"); err != nil || len(recs) != 1 {
+		t.Fatalf("Unpark disturbed active screen journal: recs=%+v err=%v", recs, err)
 	}
 }
 
