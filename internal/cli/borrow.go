@@ -695,22 +695,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		})
 	}
 	if err != nil {
-		if screenProxy != nil {
-			_ = screenProxy.Close()
-		}
+		closeBorrowEndpoints(adapterSrv, screenProxy)
 		_ = os.RemoveAll(sockRoot)
 		_ = remoteSess.Close()
 		_ = callerTr.Close()
 		return registry.Result{}, err
-	}
-
-	closeLocalServers := func() {
-		if screenProxy != nil {
-			_ = screenProxy.Close()
-		}
-		if adapterSrv != nil {
-			_ = adapterSrv.Close()
-		}
 	}
 
 	var (
@@ -726,7 +715,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			//     (bounded; EOF/timeout = release unconfirmed).
 			//  3. Close tunnel session + transport.
 			//  4. Remove ephemeral 0500 socket root cleanly.
-			closeLocalServers()
+			closeBorrowEndpoints(adapterSrv, screenProxy)
 			if cause.Valid() {
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
 			}
@@ -757,7 +746,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			for {
 				if leaseDL.IsExpired() {
 					remoteSess.RecordCause(tunnel.CauseExpired, tunnel.PhaseActive)
-					closeLocalServers()
+					closeBorrowEndpoints(adapterSrv, screenProxy)
 					_ = remoteSess.Close()
 					_ = callerTr.Close()
 					return
@@ -766,10 +755,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				case <-watchStop:
 					return
 				case <-ownerRevokedCh:
-					closeLocalServers()
+					closeBorrowEndpoints(adapterSrv, screenProxy)
 					return
 				case <-remoteSess.Done():
-					closeLocalServers()
+					closeBorrowEndpoints(adapterSrv, screenProxy)
 					return
 				case <-ticker.C:
 				}
@@ -1068,6 +1057,15 @@ type borrowReleaseOutput struct {
 	DryRun        bool   `json:"dry_run"`
 	LeaseID       string `json:"lease_id"`
 	ControlSocket string `json:"control_socket"`
+}
+
+func closeBorrowEndpoints(adapterSrv *adbadapter.Server, screenProxy *screen.RemoteProxy) {
+	if screenProxy != nil {
+		_ = screenProxy.Close()
+	}
+	if adapterSrv != nil {
+		_ = adapterSrv.Close()
+	}
 }
 
 func runBorrowRelease(env *registry.Env, in registry.Input) (registry.Result, error) {

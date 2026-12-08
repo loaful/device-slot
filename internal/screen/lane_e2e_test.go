@@ -6,7 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -55,6 +55,19 @@ func startScreenLendPair(
 	maxFrames, maxBytes uint64,
 	openReq tunnel.ScreenOpenRequest,
 	dialerWrap func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer,
+) *testScreenPair {
+	return startScreenLendPairWithHandler(t, rights, transport, upstream, maxFrames, maxBytes, openReq, dialerWrap, nil)
+}
+
+func startScreenLendPairWithHandler(
+	t *testing.T,
+	rights lend.Rights,
+	transport lend.TransportMode,
+	upstream *screen.FakeUpstreamForTest,
+	maxFrames, maxBytes uint64,
+	openReq tunnel.ScreenOpenRequest,
+	dialerWrap func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer,
+	customHandler tunnel.ScreenHostHandler,
 ) *testScreenPair {
 	t.Helper()
 	if upstream == nil {
@@ -253,10 +266,14 @@ func startScreenLendPair(
 	}
 	var handler tunnel.ScreenHostHandler
 	if tk.Capabilities.AllowScreen {
-		handler = screen.NewHostScreenHandler(screen.HostScreenHandlerConfig{
-			Bridge:   bridge,
-			StateDir: stateDir,
-		})
+		if customHandler != nil {
+			handler = customHandler
+		} else {
+			handler = screen.NewHostScreenHandler(screen.HostScreenHandlerConfig{
+				Bridge:   bridge,
+				StateDir: stateDir,
+			})
+		}
 	}
 	hs := tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
 		RequireCommit:        true,
@@ -664,11 +681,10 @@ func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
 // NEVER raises the per-lease ceiling. Also proves explicit reopen BEFORE cap
 // exhaustion succeeds on screen-2 while preserving cumulative spent budget.
 func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
 	// Part A: Explicit reopen BEFORE cap exhaustion works and preserves spent budget.
 	t.Run("reopen_preserves_cumulative_budget", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
 		up := screen.StartFakeUpstreamForTest(t, "USB-REOPEN-1")
 		pair := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, 200, 1<<20, tunnel.ScreenOpenRequest{}, nil)
 
@@ -706,13 +722,17 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 	})
 
 	// Part B: Hitting budget ends screen with screen_budget_exhausted, lease continues,
-	// and reopen is refused immediately.
+	// hard ceiling is NEVER overspent, and reopen is refused immediately.
 	t.Run("exhaustion_ends_screen_keeps_lease_refuses_reopen", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
 		up := screen.StartFakeUpstreamForTest(t, "USB-BUDGET-1")
 		up.SetContinuous(15*time.Millisecond, 0)
 
-		// Tight 14-frame per-lease ceiling (3 handshake + hello + ~9 video/ctrl + 1 end reserve).
-		pair := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, 14, 1<<20, tunnel.ScreenOpenRequest{}, nil)
+		// Tight 14-frame per-lease ceiling (3 handshake + hello + video/ctrl + 2-frame reserve).
+		const capFrames = 14
+		const capBytes = 1 << 20
+		pair := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, capFrames, capBytes, tunnel.ScreenOpenRequest{}, nil)
 
 		cl, err := screen.Dial(ctx, pair.proxy.SocketPath())
 		if err != nil {
@@ -723,6 +743,13 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 		_ = cl.Close()
 		if watchErr == nil || envelope.As(watchErr).Code != envelope.CodeScreenBudgetExhausted {
 			t.Fatalf("expected screen_budget_exhausted from Watch, got %v", watchErr)
+		}
+
+		// Hard ceiling MUST NEVER be exceeded (even including final RecordEnd).
+		usedF, usedB, exhausted := pair.hostSess.ScreenBudget().Used()
+		if !exhausted || usedF > capFrames || usedB > capBytes {
+			t.Fatalf("budget overspent or not marked exhausted: used=(%d/%d frames, %d/%d bytes) exhausted=%v",
+				usedF, capFrames, usedB, capBytes, exhausted)
 		}
 
 		// Lease & ADB tunnel MUST still be active!
@@ -736,9 +763,13 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 			t.Fatalf("unexpected shell:id output after budget exhaustion: %q", string(out))
 		}
 
-		// Explicit Caller reopen MUST be refused with screen_budget_exhausted.
+		// Explicit Caller reopen MUST be refused with screen_budget_exhausted
+		// WITHOUT dialing a new relay WS channel.
 		if _, err := pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{}); err == nil || envelope.As(err).Code != envelope.CodeScreenBudgetExhausted {
 			t.Fatalf("reopen after budget exhaustion = %v, want screen_budget_exhausted", err)
+		}
+		if _, dialed := pair.dialedChs.Load("screen-2:host"); dialed {
+			t.Fatalf("host unexpectedly dialed screen-2 after budget exhaustion")
 		}
 		if _, err := screen.Dial(ctx, pair.proxy.SocketPath()); err == nil || envelope.As(err).Code != envelope.CodeScreenBudgetExhausted {
 			t.Fatalf("screen.Dial reopen after budget exhaustion = %v, want screen_budget_exhausted", err)
@@ -751,10 +782,57 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 			t.Fatalf("expected ScreenBudgetHit=true on both CloseReports, got host=%+v caller=%+v", hRep, cRep)
 		}
 	})
+
+	// Part C (P1-2): Reopen with insufficient remaining budget (< 3 handshake + 2 reserve)
+	// fails cleanly on open_screen RPC without dialing a new WS, and a failed handshake
+	// is still charged against the per-lease ceiling.
+	t.Run("insufficient_reopen_rejected_before_dial_and_failed_handshake_charged", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		// 1. Reopen with < 5 remaining frames after gen1 fails cleanly before WS dial.
+		up := screen.StartFakeUpstreamForTest(t, "USB-BUDGET-REOPEN")
+		// Gen1 handshake (3) + hello (1) + shot req/frames/ack (~6) = ~10 frames, leaving < 5 of 13.
+		pair := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, 13, 1<<20, tunnel.ScreenOpenRequest{}, nil)
+		cl, err := screen.Dial(ctx, pair.proxy.SocketPath())
+		if err != nil {
+			t.Fatalf("Dial gen1: %v", err)
+		}
+		if _, err := cl.Shot(ctx, false); err != nil {
+			t.Fatalf("Shot gen1: %v", err)
+		}
+		_ = cl.Close()
+		pair.proxy.CloseRemoteLaneForTest(&screen.EndMessage{Code: envelope.CodeSlotOffline, Message: "reopen"})
+		if _, err := pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{}); err == nil || envelope.As(err).Code != envelope.CodeScreenBudgetExhausted {
+			t.Fatalf("insufficient reopen = %v, want screen_budget_exhausted", err)
+		}
+		if _, dialed := pair.dialedChs.Load("screen-2:host"); dialed {
+			t.Fatalf("host dialed screen-2 despite insufficient remaining handshake budget")
+		}
+
+		// 2. Failed handshake STILL consumes reserved handshake frames (not free).
+		var failScreen atomic.Bool
+		failScreen.Store(true)
+		pair2 := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, nil, 10, 1<<20, tunnel.ScreenOpenRequest{}, func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
+			return func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+				if failScreen.Load() && role == "host" && (channel == "screen" || strings.HasPrefix(channel, "screen-")) {
+					return nil, errors.New("injected relay screen dial failure")
+				}
+				return base(dctx, leaseID, channel, role)
+			}
+		})
+		shortCtx, shortCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		_, _ = pair2.remoteSess.OpenScreen(shortCtx, tunnel.ScreenOpenRequest{})
+		shortCancel()
+		usedF, usedB, _ := pair2.hostSess.ScreenBudget().Used()
+		if usedF < 3 || usedB < 512 {
+			t.Fatalf("failed handshake was free: usedF=%d usedB=%d, want >= (3, 512)", usedF, usedB)
+		}
+	})
 }
 
-// Proves RevokeDataBarrier over Relay `/v1/data?channel=screen`: after barrier
-// return there are zero newly admitted host writes/injections, device cleanup
+// Proves RevokeDataBarrier over Relay `/v1/data?channel=screen`: held touches/keys
+// flush synthetic UP/CANCEL to the device BEFORE RevokeDataBarrier returns, after
+// barrier return there are zero newly admitted host writes/injections, device cleanup
 // completes, and owner_revoked still delivers over independent ctl.
 func TestScreenLaneRelayRevokeDataBarrier(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -769,16 +847,34 @@ func TestScreenLaneRelayRevokeDataBarrier(t *testing.T) {
 	}
 	defer cl.Close()
 
+	// Press and HOLD a key (and a touch pointer) without releasing before Owner Stop!
 	if ack, err := cl.SendInput(ctx, screen.InputMessage{Op: "key", Epoch: cl.Hello().Epoch, Action: "down", Keycode: 4}); err != nil || !ack.OK {
-		t.Fatalf("pre-revoke input: ack=%+v err=%v", ack, err)
+		t.Fatalf("pre-revoke key down: ack=%+v err=%v", ack, err)
+	}
+	if ack, err := cl.SendInput(ctx, screen.InputMessage{
+		Op: "touch", Epoch: cl.Hello().Epoch, Action: "down", PointerID: 1,
+		X: 100, Y: 200, Width: 1080, Height: 2400, Pressure: 1.0,
+	}); err != nil || !ack.OK {
+		t.Fatalf("pre-revoke touch down: ack=%+v err=%v", ack, err)
 	}
 	instSCID, instJar, _, _ := up.LastInstanceInfo()
 
 	var barrierDone atomic.Bool
+	var preBarrierKeyUp atomic.Int64
+	var preBarrierTouchUp atomic.Int64
 	var postWrites atomic.Int64
-	up.SetOnControlWrite(func(_ uint8, _ []byte) {
+	up.SetOnControlWrite(func(op uint8, raw []byte) {
 		if barrierDone.Load() {
 			postWrites.Add(1)
+			return
+		}
+		// scrcpy INJECT_KEYCODE=0 with action UP=1 at raw[1];
+		// scrcpy INJECT_TOUCH_EVENT=2 with action UP=1 or CANCEL=3 at raw[1].
+		if op == 0 && len(raw) >= 2 && raw[1] == 1 {
+			preBarrierKeyUp.Add(1)
+		}
+		if op == 2 && len(raw) >= 2 && (raw[1] == 1 || raw[1] == 3) {
+			preBarrierTouchUp.Add(1)
 		}
 	})
 
@@ -786,6 +882,11 @@ func TestScreenLaneRelayRevokeDataBarrier(t *testing.T) {
 		t.Fatalf("RevokeDataBarrier: %v", err)
 	}
 	barrierDone.Store(true)
+
+	if preBarrierKeyUp.Load() == 0 || preBarrierTouchUp.Load() == 0 {
+		t.Fatalf("expected synthetic UP/CANCEL before RevokeDataBarrier returned, got keyUp=%d touchUp=%d",
+			preBarrierKeyUp.Load(), preBarrierTouchUp.Load())
+	}
 
 	_, _ = cl.SendInput(ctx, screen.InputMessage{Op: "key", Epoch: cl.Hello().Epoch, Action: "up", Keycode: 4})
 	if postWrites.Load() != 0 {
@@ -813,6 +914,28 @@ type countingWSRelay struct {
 	c2hBytes   atomic.Uint64
 	dataFrames atomic.Uint64
 	dataBytes  atomic.Uint64
+	h2cPaceMu  sync.Mutex
+	h2cNext    time.Time
+	c2hPaceMu  sync.Mutex
+	c2hNext    time.Time
+}
+
+func paceDir(mu *sync.Mutex, next *time.Time, n int, bytesPerSec int64) {
+	if bytesPerSec <= 0 {
+		return
+	}
+	dur := time.Duration(int64(n) * int64(time.Second) / bytesPerSec)
+	mu.Lock()
+	now := time.Now()
+	if next.Before(now) {
+		*next = now
+	}
+	*next = next.Add(dur)
+	target := *next
+	mu.Unlock()
+	if wait := time.Until(target); wait > 0 {
+		time.Sleep(wait)
+	}
 }
 
 func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay time.Duration, h2cBytesPerSec int64) *countingWSRelay {
@@ -875,7 +998,6 @@ func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay ti
 				<-pipeDone
 			}()
 
-			var nextSend time.Time
 			for {
 				mt, msg, err := clientWS.Read(req.Context())
 				if err != nil {
@@ -887,21 +1009,13 @@ func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay ti
 					if role == "host" {
 						r.h2cFrames.Add(1)
 						r.h2cBytes.Add(uint64(len(msg)))
-						if h2cBytesPerSec > 0 {
-							dur := time.Duration(int64(len(msg)) * int64(time.Second) / h2cBytesPerSec)
-							now := time.Now()
-							if nextSend.Before(now) {
-								nextSend = now
-							}
-							nextSend = nextSend.Add(dur)
-							if wait := time.Until(nextSend); wait > 0 {
-								time.Sleep(wait)
-							}
-							deliverAt = time.Now()
-						}
+						paceDir(&r.h2cPaceMu, &r.h2cNext, len(msg), h2cBytesPerSec)
+						deliverAt = time.Now()
 					} else {
 						r.c2hFrames.Add(1)
 						r.c2hBytes.Add(uint64(len(msg)))
+						paceDir(&r.c2hPaceMu, &r.c2hNext, len(msg), h2cBytesPerSec)
+						deliverAt = time.Now()
 					}
 					if oneWayDelay > 0 {
 						deliverAt = deliverAt.Add(oneWayDelay)
@@ -909,6 +1023,17 @@ func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay ti
 				} else if ch == "data" {
 					r.dataFrames.Add(1)
 					r.dataBytes.Add(uint64(len(msg)))
+					// Share each direction's bandwidth bucket between screen and data
+					// so bulk ADB contends with screen on the same physical link.
+					if role == "host" {
+						paceDir(&r.h2cPaceMu, &r.h2cNext, len(msg), h2cBytesPerSec)
+					} else {
+						paceDir(&r.c2hPaceMu, &r.c2hNext, len(msg), h2cBytesPerSec)
+					}
+					deliverAt = time.Now()
+					if oneWayDelay > 0 {
+						deliverAt = deliverAt.Add(oneWayDelay)
+					}
 				}
 				cp := append([]byte(nil), msg...)
 				select {
@@ -1006,21 +1131,35 @@ func TestScreenLaneRelaySaturationInputLatency(t *testing.T) {
 		watchFrames.Store(int64(st.Frames))
 	}()
 
-	// 3. Concurrently push 1 MiB bulk ADB over channel=data.
+	// 3. Concurrently push continuous bulk ADB over channel=data for the ENTIRE
+	//    duration of the input timing window so video + bulk genuinely overlap.
+	bulkCtx, bulkCancel := context.WithCancel(ctx)
+	defer bulkCancel()
 	bulkDone := make(chan struct{})
+	var bulkBytesTotal atomic.Int64
+	var bulkBytesDuringInputs atomic.Int64
+	var inInputWindow atomic.Bool
 	go func() {
 		defer close(bulkDone)
-		st, err := satPair.remoteSess.OpenService(ctx, "shell:bulk_sink")
+		st, err := satPair.remoteSess.OpenService(bulkCtx, "shell:bulk_sink")
 		if err != nil {
 			return
 		}
-		chunk := bytes.Repeat([]byte("A"), 32*1024)
-		for i := 0; i < 32; i++ {
-			if _, err := st.Write(chunk); err != nil {
+		defer st.Close()
+		chunk := bytes.Repeat([]byte("A"), 8*1024)
+		for bulkCtx.Err() == nil {
+			n, werr := st.Write(chunk)
+			if n > 0 {
+				bulkBytesTotal.Add(int64(n))
+				if inInputWindow.Load() {
+					bulkBytesDuringInputs.Add(int64(n))
+				}
+			}
+			if werr != nil {
 				break
 			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		_ = st.Close()
 	}()
 
 	// Wait briefly for video stream to reach steady-state 20 fps saturation,
@@ -1033,17 +1172,24 @@ func TestScreenLaneRelaySaturationInputLatency(t *testing.T) {
 	// 4. Measure 25 typed input -> ack round trips under active video + bulk ADB.
 	const samples = 25
 	latencies := make([]time.Duration, 0, samples)
+	inInputWindow.Store(true)
 	for i := 0; i < samples; i++ {
-		t0 := time.Now()
-		ack, err := inClient.SendInput(ctx, screen.InputMessage{
-			Op: "key", Epoch: inClient.Hello().Epoch, Action: "down", Keycode: 4,
-		})
-		if err != nil && envelope.As(err).Code == envelope.CodeSuperseded {
-			// Epoch rotated due to RESET_VIDEO; inClient.Hello() is already updated.
+		var (
+			t0  time.Time
+			ack screen.AckMessage
+			err error
+		)
+		for attempt := 0; attempt < 4; attempt++ {
 			t0 = time.Now()
 			ack, err = inClient.SendInput(ctx, screen.InputMessage{
 				Op: "key", Epoch: inClient.Hello().Epoch, Action: "down", Keycode: 4,
 			})
+			if err != nil && envelope.As(err).Code == envelope.CodeSuperseded {
+				// Epoch rotated due to host RESET_VIDEO under shared-link saturation;
+				// inClient.Hello() is already synced from the preceding RecordHello.
+				continue
+			}
+			break
 		}
 		if err != nil || !ack.OK {
 			t.Fatalf("saturated SendInput %d failed: ack=%+v err=%v", i, ack, err)
@@ -1051,7 +1197,9 @@ func TestScreenLaneRelaySaturationInputLatency(t *testing.T) {
 		latencies = append(latencies, time.Since(t0))
 		time.Sleep(30 * time.Millisecond)
 	}
+	inInputWindow.Store(false)
 
+	bulkCancel()
 	watchCancel()
 	<-watchDone
 	<-bulkDone
@@ -1061,11 +1209,14 @@ func TestScreenLaneRelaySaturationInputLatency(t *testing.T) {
 	p95 := latencies[(len(latencies)*95)/100]
 	maxLat := latencies[len(latencies)-1]
 
-	t.Logf("RELAY SATURATION: baseline_echo_rtt=%v input_ack_p50=%v p95=%v max=%v video_frames=%d h2c_ws_frames=%d c2h_ws_frames=%d",
-		baseRTT, p50, p95, maxLat, watchFrames.Load(), paced2.h2cFrames.Load(), paced2.c2hFrames.Load())
+	t.Logf("RELAY SATURATION: baseline_echo_rtt=%v input_ack_p50=%v p95=%v max=%v video_frames=%d bulk_overlap_bytes=%d h2c_ws_frames=%d c2h_ws_frames=%d data_ws_bytes=%d",
+		baseRTT, p50, p95, maxLat, watchFrames.Load(), bulkBytesDuringInputs.Load(), paced2.h2cFrames.Load(), paced2.c2hFrames.Load(), paced2.dataBytes.Load())
 
 	if watchFrames.Load() < 15 {
 		t.Fatalf("expected >= 15 saturated video frames during test, got %d", watchFrames.Load())
+	}
+	if bulkBytesDuringInputs.Load() < 64*1024 {
+		t.Fatalf("expected >= 64 KiB concurrent bulk ADB during input window, got %d bytes", bulkBytesDuringInputs.Load())
 	}
 	// Spec §3.4: input/ack latency must NOT suffer behind video (stay well within
 	// baseRTT + 150 ms under race detector & 1.2 Mbps saturation).
@@ -1194,7 +1345,151 @@ func TestScreenLaneRelay2HourMessageEnvelope(t *testing.T) {
 	if projTotalBytes >= tunnel.DefaultRelayScreenMaxBytes {
 		t.Fatalf("2h projected bytes %d >= cap %d", projTotalBytes, tunnel.DefaultRelayScreenMaxBytes)
 	}
-	if fmt.Sprintf("%d", budF) == "0" {
-		t.Fatalf("host ScreenBudget failed to record wire frames")
+	// Assert host ScreenBudget tracks actual encrypted WebSocket frames/bytes
+	// closely (<= 2 in-flight trailing frames allowed at measurement instant).
+	if budF == 0 || budB == 0 {
+		t.Fatalf("host ScreenBudget recorded zero: frames=%d bytes=%d", budF, budB)
+	}
+	diffF := int64(totF) - int64(budF)
+	if diffF < -2 || diffF > 2 {
+		t.Fatalf("host ScreenBudget frame drift vs actual WS meter: budget=%d ws=%d", budF, totF)
+	}
+	diffB := int64(totB) - int64(budB)
+	if diffB < -16*1024 || diffB > 16*1024 {
+		t.Fatalf("host ScreenBudget byte drift vs actual WS meter: budget=%d ws=%d", budB, totB)
+	}
+}
+
+// Regression test for P1-3: RemoteProxy.Close() MUST return promptly without
+// deadlocking on laneMu even when the remote host stalls before sending initial Hello.
+func TestScreenLaneCallerCloseUnblocksStalledHello(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	handlerEntered := make(chan struct{}, 1)
+	pair := startScreenLendPairWithHandler(t, lend.RightsView, lend.TransportRelay, nil, 0, 0, tunnel.ScreenOpenRequest{}, nil,
+		func(hctx context.Context, _ *tunnel.ScreenLane, _ *tunnel.ScreenBudget) error {
+			select {
+			case handlerEntered <- struct{}{}:
+			default:
+			}
+			// Intentionally stall without writing initial RecordHello until cancelled!
+			<-hctx.Done()
+			return nil
+		},
+	)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		_, derr := screen.Dial(ctx, pair.proxy.SocketPath())
+		dialDone <- derr
+	}()
+
+	select {
+	case <-handlerEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled ScreenHandler was never entered")
+	}
+
+	// RemoteProxy.Close() MUST unblock the stalled RecordHello read and return promptly!
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- pair.proxy.Close() }()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemoteProxy.Close() deadlocked while waiting on stalled initial RecordHello")
+	}
+	select {
+	case <-dialDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("screen.Dial did not unblock after RemoteProxy.Close()")
+	}
+}
+
+// Regression test for P1-4: Concurrent open_screen RPCs on the same lease MUST
+// serialize so at most one host screen session ever runs at a time.
+func TestScreenLaneConcurrentOpenScreenSerialized(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var curActive atomic.Int32
+	var maxActive atomic.Int32
+	var entered atomic.Int32
+	pair := startScreenLendPairWithHandler(t, lend.RightsView, lend.TransportRelay, nil, 0, 0, tunnel.ScreenOpenRequest{}, nil,
+		func(hctx context.Context, _ *tunnel.ScreenLane, _ *tunnel.ScreenBudget) error {
+			n := curActive.Add(1)
+			entered.Add(1)
+			for {
+				prev := maxActive.Load()
+				if n <= prev || maxActive.CompareAndSwap(prev, n) {
+					break
+				}
+			}
+			defer curActive.Add(-1)
+			<-hctx.Done()
+			return nil
+		},
+	)
+
+	const callers = 4
+	var wg sync.WaitGroup
+	lanes := make([]*tunnel.ScreenLane, callers)
+	errs := make([]error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			lanes[idx], errs[idx] = pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{})
+		}(i)
+	}
+	wg.Wait()
+
+	for _, l := range lanes {
+		if l != nil {
+			_ = l.Close()
+		}
+	}
+	_ = pair.hostSess.RevokeDataBarrier(envelope.CodePreempted)
+
+	if maxActive.Load() > 1 {
+		t.Fatalf("concurrent open_screen ran %d overlapping host screen handlers, want <= 1", maxActive.Load())
+	}
+	if entered.Load() == 0 {
+		t.Fatalf("expected at least one serialized screen handler invocation, errs=%v", errs)
+	}
+}
+
+// Regression test for P1-5: When the last local `watch` client exits, the proxy
+// stops remote streaming (`stop_stream`) and stops sending standalone credits so
+// idle relay budget stops growing.
+func TestScreenLaneLastWatchExitStopsHostStreaming(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	up := screen.StartFakeUpstreamForTest(t, "USB-IDLE-STOP")
+	up.SetContinuous(25*time.Millisecond, 1024) // 40 fps continuous video
+	pair := startScreenLendPair(t, lend.RightsView, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, nil)
+
+	cl, err := screen.Dial(ctx, pair.proxy.SocketPath())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	wDone := make(chan struct{})
+	go func() {
+		defer close(wDone)
+		_, _ = cl.Watch(wctx, io.Discard, false, 6)
+	}()
+	<-wDone
+	wcancel()
+	_ = cl.Close()
+
+	// Allow stop_stream to propagate and drain in-flight frames.
+	time.Sleep(200 * time.Millisecond)
+	f1, _, _ := pair.hostSess.ScreenBudget().Used()
+	time.Sleep(400 * time.Millisecond)
+	f2, _, _ := pair.hostSess.ScreenBudget().Used()
+	if f2-f1 > 1 {
+		t.Fatalf("host kept streaming after last watch exited: budget frames grew from %d to %d over 400ms idle", f1, f2)
 	}
 }

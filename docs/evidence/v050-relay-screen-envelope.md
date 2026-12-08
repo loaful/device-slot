@@ -45,26 +45,26 @@ Using the measured encrypted WebSocket per-frame wire cost and worst-case contin
 | Remaining headroom for input, acks, fragments, resets | **`27,190` frames** | **`159–240 MB`** | — | Comfortable margin; static screens emit 0 frames after 1 repeat |
 
 Per-lease enforcement (`TestScreenLaneRelayPerLeaseBudgetAndReopen`):
-- Host `ScreenBudget` tracks exact bidirectional wire frames and wire bytes across all screen generations on a lease, reserving `1` frame / `512 B` so the host always delivers `RecordEnd{code:"screen_budget_exhausted"}` before the Worker closes with 1008.
+- Host `ScreenBudget` tracks exact bidirectional wire frames and wire bytes across all screen generations on a lease, reserving `2` frames / `2 KiB` so an in-flight inbound frame cannot eat the headroom needed for `RecordEnd{code:"screen_budget_exhausted"}`, and pre-reserves the `3`-frame / `512 B` handshake floor before replying `{ok:true}` to `open_screen` (so failed handshakes are charged and reopens with insufficient remainder fail cleanly with `screen_budget_exhausted` without dialing a new WebSocket).
 - Hitting the ceiling terminates only the screen session (with clean device `scrcpy-server` + jar teardown) while the lease and ADB tunnel remain active; explicit Caller reopen (`screen-2`) is refused immediately with `screen_budget_exhausted` and never raises the per-lease cap.
 
 ## 2. Single-WebSocket Relay Saturation Test (`TestScreenLaneRelaySaturationInputLatency`)
 
 To verify spec §3.4's rule (*"One full-duplex relay `screen` WS carries video h2c and input c2h. If the saturation test shows input or ack latency suffering behind video, split input onto a second `screen-input` channel"*):
 
-- Relay link simulation: `150 KB/s` (`1.2 Mbps`) `h2c` serialization bandwidth + `15 ms` pipelined one-way propagation delay (`~34.5 ms` idle echo RTT) on `/v1/data?channel=screen`.
+- Relay link simulation: shared `150 KB/s` (`1.2 Mbps`) per-direction serialization bandwidth bucket across BOTH `/v1/data?channel=screen` AND `/v1/data?channel=data`, plus `15 ms` pipelined one-way propagation delay (`~35.1 ms` idle echo RTT).
 - Concurrent load:
-  - Continuous `20 fps` / `1 Mbps` (`6,250 B` payload/frame) video stream on `/v1/data?channel=screen` (`64` delivered frames, `95` `h2c` encrypted WS frames, `44` `c2h` encrypted WS frames).
-  - Concurrent `1 MiB` bulk ADB upload on `/v1/data?channel=data` (`shell:bulk_sink`).
-- Host relay writer (`internal/screen/tunnel_bridge.go`): single strict-priority writer where `hiCh` (`RecordAck`, `RecordHello`, `RecordEnd`) strictly preempts `vidCh` (`RecordVideo`), bounded by `screen.Session`'s RTT-sized `CreditWindow` and `ProducerQueueCapacity=4`.
+  - Continuous `20 fps` / `1 Mbps` (`6,250 B` payload/frame) video stream on `/v1/data?channel=screen` (`45` delivered frames, `80` `h2c` encrypted WS frames, `42` `c2h` encrypted WS frames).
+  - Concurrent continuous bulk ADB upload on `/v1/data?channel=data` (`shell:bulk_sink`, `257,595 B` encrypted WS bytes total, `212,992 B` overlapping strictly inside the 25-sample input timing window).
+- Host relay writer (`internal/screen/tunnel_bridge.go`): single strict-priority writer where `hiCh` (`RecordAck`, `RecordHello`, `RecordEnd`) deterministically drains ahead of every `vidCh` (`RecordVideo`) write, bounded by `screen.Session`'s RTT-sized `CreditWindow` and `ProducerQueueCapacity=4`.
 
-### Measured Input -> Ack Latency (`25` samples under saturation)
+### Measured Input -> Ack Latency (`25` samples under shared-link saturation)
 
 | Metric | Measured |
 |---|---:|
-| Idle baseline echo RTT | `34.5 ms` |
-| Saturated `input -> ack` p50 | `68.9 ms` (`+34.4 ms` over RTT; < 1 single 42 ms video frame serialization slot) |
-| Saturated `input -> ack` p95 | `101.7 ms` (`+67.2 ms` over RTT; vs `1,645 ms` p95 / `4,546 ms` max over v0.4.0 relay smux) |
-| Saturated `input -> ack` max | `134.2 ms` |
+| Idle baseline echo RTT | `35.1 ms` |
+| Saturated `input -> ack` p50 | `69.1 ms` (`+34.0 ms` over RTT; < 1 single 42 ms video frame serialization slot) |
+| Saturated `input -> ack` p95 | `90.3 ms` (`+55.2 ms` over RTT; vs `1,645 ms` p95 / `4,546 ms` max over v0.4.0 relay smux) |
+| Saturated `input -> ack` max | `115.8 ms` |
 
-**Decision:** Input/ack latency stays well inside `RTT + 150 ms` under simultaneous 1 Mbps video saturation and bulk ADB traffic. Splitting input onto a second `screen-input` WebSocket channel is **not needed** for v0.5.0.
+**Decision:** Input/ack latency stays well inside `RTT + 150 ms` under simultaneous 1 Mbps video saturation and overlapping shared-link bulk ADB traffic. Splitting input onto a second `screen-input` WebSocket channel is **not needed** for v0.5.0.

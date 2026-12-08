@@ -44,7 +44,7 @@ func loadEmbeddedAssets() (indexHTML, appJS, appCSS []byte, err error) {
 		return nil, nil, nil, err
 	}
 	defer r.Close()
-	all, err := io.ReadAll(r)
+	all, err := io.ReadAll(io.LimitReader(r, 1<<20))
 	if err != nil {
 		return nil, nil, nil, err
 	}

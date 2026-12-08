@@ -186,6 +186,7 @@ type HostSession struct {
 	relayDataDialer    DataChannelDialer
 	screenHandler      ScreenHostHandler
 	screenBudget       *ScreenBudget
+	screenOpenMu       sync.Mutex
 	screen             screenTracker
 	screenGen          uint32
 	activeScreenCancel context.CancelFunc
@@ -325,7 +326,23 @@ func (h *HostSession) RevokeDataBarrier(reason envelope.Code) error {
 	h.EndAdmission()
 	h.barrierOnce.Do(func() {
 		h.inBarrier.Store(true)
-		h.closeDataLane()
+		// First halt any active screen lane and synchronize with in-flight
+		// open_screen BEFORE revoking HostBridge so held touches/keys flush
+		// synthetic UP/CANCEL to the device while bridge.IsRevoked() is still false.
+		closeHostActiveScreenLane(h)
+		h.screenOpenMu.Lock()
+		h.screen.mu.Lock()
+		screenDone := h.activeScreenDone
+		h.screen.mu.Unlock()
+		closeHostActiveScreenLane(h)
+		h.screenOpenMu.Unlock()
+		if screenDone != nil {
+			select {
+			case <-screenDone:
+			case <-time.After(1 * time.Second):
+			}
+		}
+		closeHostDataLane(h)
 		h.barrierErr = h.bridge.Revoke(reason)
 		h.dataWG.Wait()
 	})
@@ -368,7 +385,7 @@ func (h *HostSession) ServedStreams() uint64 {
 	return h.servedStreams.Load()
 }
 
-func (h *HostSession) lockPort(port uint16) func() {
+func lockHostPort(h *HostSession, port uint16) func() {
 	h.revMu.Lock()
 	mu, ok := h.portLocks[port]
 	if !ok {
@@ -380,7 +397,7 @@ func (h *HostSession) lockPort(port uint16) func() {
 	return mu.Unlock
 }
 
-func (h *HostSession) setPortCancel(port uint16, cancel context.CancelFunc) {
+func setHostPortCancel(h *HostSession, port uint16, cancel context.CancelFunc) {
 	h.revMu.Lock()
 	if old := h.portCancels[port]; old != nil {
 		old()
@@ -393,7 +410,16 @@ func (h *HostSession) setPortCancel(port uint16, cancel context.CancelFunc) {
 	h.revMu.Unlock()
 }
 
-func (h *HostSession) closeDataLane() {
+func cancelAllHostPorts(h *HostSession) {
+	h.revMu.Lock()
+	for p, c := range h.portCancels {
+		c()
+		delete(h.portCancels, p)
+	}
+	h.revMu.Unlock()
+}
+
+func closeHostDataLane(h *HostSession) {
 	h.stateMu.Lock()
 	if h.dataClosed {
 		h.stateMu.Unlock()
@@ -404,18 +430,13 @@ func (h *HostSession) closeDataLane() {
 
 	h.dataCancel()
 	closeHostActiveScreenLane(h)
-	h.revMu.Lock()
-	for p, c := range h.portCancels {
-		c()
-		delete(h.portCancels, p)
-	}
-	h.revMu.Unlock()
+	cancelAllHostPorts(h)
 	if h.session != nil {
 		_ = h.session.CloseDataLane()
 	}
 }
 
-func (h *HostSession) closeTransport() error {
+func closeHostTransport(h *HostSession) error {
 	h.closeOnce.Do(func() {
 		h.stateMu.Lock()
 		h.closed = true
@@ -424,12 +445,7 @@ func (h *HostSession) closeTransport() error {
 		h.dataCancel()
 		h.cancel()
 		closeHostActiveScreenLane(h)
-		h.revMu.Lock()
-		for p, c := range h.portCancels {
-			c()
-			delete(h.portCancels, p)
-		}
-		h.revMu.Unlock()
+		cancelAllHostPorts(h)
 		h.closeErr = h.transport.Close()
 	})
 	return h.closeErr
@@ -441,9 +457,9 @@ func (h *HostSession) watchBridgeDone() {
 	case <-h.bridge.Done():
 		if h.inBarrier.Load() {
 			// RevokeDataBarrier is running: keep ctl open for NotifyOwnerRevoked.
-			h.closeDataLane()
+			closeHostDataLane(h)
 		} else {
-			_ = h.closeTransport()
+			_ = closeHostTransport(h)
 		}
 	case <-h.ctx.Done():
 	}
@@ -455,7 +471,7 @@ func (h *HostSession) watchBridgeDone() {
 // cleanup has settled before returning (spec §4, S1-06).
 func (h *HostSession) Revoke(reason envelope.Code) error {
 	revErr := h.RevokeDataBarrier(reason)
-	_ = h.closeTransport()
+	_ = closeHostTransport(h)
 	h.dataWG.Wait()
 	h.wg.Wait()
 	return revErr
@@ -464,7 +480,7 @@ func (h *HostSession) Revoke(reason envelope.Code) error {
 // Close closes the tunnel transport (both data and ctl lanes) and waits for
 // every handler to exit.
 func (h *HostSession) Close() error {
-	err := h.closeTransport()
+	err := closeHostTransport(h)
 	h.dataWG.Wait()
 	h.wg.Wait()
 	return err
@@ -491,7 +507,7 @@ func (h *HostSession) acceptLoop() {
 				if herr := h.beforeFirstStream(); herr != nil {
 					h.firstMu.Unlock()
 					_ = st.Close()
-					_ = h.closeTransport()
+					_ = closeHostTransport(h)
 					h.dataWG.Done()
 					return
 				}
@@ -502,16 +518,17 @@ func (h *HostSession) acceptLoop() {
 		h.servedStreams.Add(1)
 		go func(s Stream) {
 			defer h.dataWG.Done()
-			h.handleStream(s)
+			handleHostStream(h, s)
 		}(st)
 	}
 }
 
+//go:noinline
 func replyRPCErr(st Stream, err error) {
 	_ = writeRPC(st, encodeRPCError(err))
 }
 
-func (h *HostSession) handleStream(st Stream) {
+func handleHostStream(h *HostSession, st Stream) {
 	defer st.Close()
 	var req rpcRequest
 	if err := readRPC(st, &req); err != nil {
@@ -566,10 +583,10 @@ func (h *HostSession) handleStream(st Stream) {
 		spliceStreams(h.dataCtx, st, devStream)
 
 	case "open_reverse":
-		h.handleOpenReverse(st, req)
+		handleHostOpenReverse(h, st, req)
 
 	case "close_reverse":
-		h.handleCloseReverse(st, req)
+		handleHostCloseReverse(h, st, req)
 
 	case "list_reverse":
 		ports, err := h.bridge.ListReverse(h.dataCtx)
@@ -670,15 +687,14 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		return
 	}
 
+	// Serialize concurrent open_screen RPCs end-to-end so two scrcpy sessions
+	// can never launch concurrently or race-clobber activeScreen.
+	h.screenOpenMu.Lock()
+	defer h.screenOpenMu.Unlock()
+
 	h.screen.mu.Lock()
-	if h.screenBudget != nil && h.screenBudget.Exhausted() {
-		h.screen.mu.Unlock()
-		replyRPCErr(st, envelope.New(envelope.CodeScreenBudgetExhausted, "per-lease screen channel budget exhausted"))
-		return
-	}
 	prevCancel, prevLane, prevDone := h.activeScreenCancel, h.screen.active, h.activeScreenDone
 	h.screen.mu.Unlock()
-
 	if prevCancel != nil {
 		prevCancel()
 	}
@@ -695,25 +711,12 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 	}
 
 	h.stateMu.Lock()
-	closed := h.closed || h.dataClosed
+	closed := h.closed || h.dataClosed || h.admissionEnded.Load()
 	h.stateMu.Unlock()
 	if closed {
 		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
 		return
 	}
-
-	h.screen.mu.Lock()
-	if h.screenBudget != nil && h.screenBudget.Exhausted() {
-		h.screen.mu.Unlock()
-		replyRPCErr(st, envelope.New(envelope.CodeScreenBudgetExhausted, "per-lease screen channel budget exhausted"))
-		return
-	}
-	h.screenGen++
-	gen := h.screenGen
-	laneCtx, laneCancel := context.WithCancel(h.dataCtx)
-	laneDone := make(chan struct{})
-	h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
-	h.screen.mu.Unlock()
 
 	var (
 		mode       string
@@ -721,16 +724,32 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		waitDirect func(ctx context.Context) (video, input *EncryptedConn, err error)
 		cancelPrep func()
 	)
+	if !isDirect {
+		if h.relayDataDialer == nil || h.hostAuth == nil {
+			replyRPCErr(st, envelope.New(envelope.CodeInternal, "relay screen dialer not configured"))
+			return
+		}
+		// Reserve minimum handshake budget BEFORE replying {ok:true} so a reopen
+		// with insufficient remainder fails cleanly with screen_budget_exhausted
+		// and failed handshakes are still charged against the per-lease ceiling.
+		if err := h.screenBudget.AdmitTX(minRelayHandshakeFrames, minRelayHandshakeBytes); err != nil {
+			replyRPCErr(st, err)
+			return
+		}
+	}
+
+	h.screen.mu.Lock()
+	h.screenGen++
+	gen := h.screenGen
+	laneCtx, laneCancel := context.WithCancel(h.dataCtx)
+	laneDone := make(chan struct{})
+	h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
+	h.screen.mu.Unlock()
+
 	if isDirect {
 		mode = screenModeDirect
 		waitDirect, cancelPrep = screenMux.PrepareScreenAccept(gen)
 	} else {
-		if h.relayDataDialer == nil || h.hostAuth == nil {
-			laneCancel()
-			close(laneDone)
-			replyRPCErr(st, envelope.New(envelope.CodeInternal, "relay screen dialer not configured"))
-			return
-		}
 		mode = screenModeRelay
 		channel = RelayScreenChannelName(gen)
 	}
@@ -779,7 +798,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 				videoEnc = enc
 				inputEnc = enc
 				hsF, hsB := enc.HandshakeWireStats()
-				if berr := h.screenBudget.AdmitTX(hsF, hsB); berr != nil {
+				if berr := reconcileScreenHandshake(h.screenBudget, hsF, hsB); berr != nil {
 					_ = enc.Close()
 					derr = berr
 				}
@@ -838,8 +857,8 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 //     cancelled before committing, Host rolls back via CloseReverse BEFORE
 //     releasing the per-port lock so no orphaned device mapping can survive
 //     and any unconfirmed cleanup parks cleanup_pending (S1-01).
-func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
-	unlock := h.lockPort(req.DevicePort)
+func handleHostOpenReverse(h *HostSession, st Stream, req rpcRequest) {
+	unlock := lockHostPort(h, req.DevicePort)
 	defer unlock()
 
 	rpcCtx, rpcCancel := context.WithCancel(h.dataCtx)
@@ -868,11 +887,11 @@ func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
 		return
 	}
 
-	h.setPortCancel(req.DevicePort, portCancel)
+	setHostPortCancel(h, req.DevicePort, portCancel)
 	if werr := writeRPC(st, rpcResponse{OK: true}); werr != nil {
 		_ = st.Close()
 		<-commitCh
-		h.setPortCancel(req.DevicePort, nil)
+		setHostPortCancel(h, req.DevicePort, nil)
 		_ = h.bridge.CloseReverse(context.Background(), req.DevicePort)
 		return
 	}
@@ -887,7 +906,7 @@ func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
 	if !committed {
 		// Caller cancelled/disconnected before committing: roll back on the
 		// device synchronously before releasing the per-port lock (S1-01).
-		h.setPortCancel(req.DevicePort, nil)
+		setHostPortCancel(h, req.DevicePort, nil)
 		_ = h.bridge.CloseReverse(context.Background(), req.DevicePort)
 		return
 	}
@@ -896,11 +915,11 @@ func (h *HostSession) handleOpenReverse(st Stream, req rpcRequest) {
 	_ = writeRPC(st, rpcResponse{OK: true})
 }
 
-func (h *HostSession) handleCloseReverse(st Stream, req rpcRequest) {
-	unlock := h.lockPort(req.DevicePort)
+func handleHostCloseReverse(h *HostSession, st Stream, req rpcRequest) {
+	unlock := lockHostPort(h, req.DevicePort)
 	defer unlock()
 
-	h.setPortCancel(req.DevicePort, nil)
+	setHostPortCancel(h, req.DevicePort, nil)
 	err := h.bridge.CloseReverse(h.dataCtx, req.DevicePort)
 	if err == nil && h.bridge.CleanupPending() {
 		err = envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial)
@@ -1090,8 +1109,8 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 		)
 	}
 	rs.wg.Add(2)
-	go rs.watchTransportDone()
-	go rs.acceptReverseLoop()
+	go watchRemoteTransportDone(rs)
+	go acceptRemoteReverseLoop(rs)
 	return rs
 }
 
@@ -1168,7 +1187,7 @@ func (r *RemoteSession) lockPort(port uint16) func() {
 	return mu.Unlock
 }
 
-func (r *RemoteSession) watchTransportDone() {
+func watchRemoteTransportDone(r *RemoteSession) {
 	defer r.wg.Done()
 	select {
 	case <-r.transport.Done():
@@ -1182,7 +1201,7 @@ func (r *RemoteSession) watchTransportDone() {
 	}
 }
 
-func (r *RemoteSession) acceptReverseLoop() {
+func acceptRemoteReverseLoop(r *RemoteSession) {
 	defer r.wg.Done()
 	defer close(r.acceptExited)
 	for {
@@ -1417,7 +1436,7 @@ func (r *RemoteSession) OpenService(ctx context.Context, service string) (io.Rea
 	return st, nil
 }
 
-func (r *RemoteSession) deleteReverseIfGen(devicePort uint16, gen uint64) {
+func deleteRemoteReverseIfGen(r *RemoteSession, devicePort uint16, gen uint64) {
 	r.revMu.Lock()
 	if cur, ok := r.reverseCbs[devicePort]; ok && cur.gen == gen {
 		delete(r.reverseCbs, devicePort)
@@ -1467,7 +1486,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 
 	st, err := r.transport.OpenStream(ctx)
 	if err != nil {
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		return err
 	}
 	stopAbort := context.AfterFunc(ctx, func() {
@@ -1482,7 +1501,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 		stopAbort()
 		_ = st.Close()
 		recErr := r.reconcileReverse(devicePort)
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
 		}
@@ -1494,7 +1513,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 		stopAbort()
 		_ = st.Close()
 		recErr := r.reconcileReverse(devicePort)
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
 		}
@@ -1503,7 +1522,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	if !resp.OK {
 		stopAbort()
 		_ = st.Close()
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		return decodeRPCError(resp)
 	}
 
@@ -1516,7 +1535,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 		stopAbort()
 		_ = st.Close()
 		recErr := r.reconcileReverse(devicePort)
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
 		}
@@ -1526,7 +1545,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 		stopAbort()
 		_ = st.Close()
 		recErr := r.reconcileReverse(devicePort)
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
 		}
@@ -1537,7 +1556,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 		stopAbort()
 		_ = st.Close()
 		recErr := r.reconcileReverse(devicePort)
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
 		}
@@ -1547,7 +1566,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	_ = st.Close()
 	if !finalResp.OK {
 		recErr := r.reconcileReverse(devicePort)
-		r.deleteReverseIfGen(devicePort, gen)
+		deleteRemoteReverseIfGen(r, devicePort, gen)
 		if recErr != nil {
 			return recErr
 		}

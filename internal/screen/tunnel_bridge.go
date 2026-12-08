@@ -95,6 +95,11 @@ func sendPumpJSON(p *hostLanePump, ch chan []byte, typ RecordType, v any) bool {
 	}
 }
 
+//go:noinline
+func sendPumpAckErr(p *hostLanePump, ch chan []byte, code envelope.Code, msg string) {
+	sendPumpJSON(p, ch, RecordAck, AckMessage{OK: false, Code: code, Message: msg})
+}
+
 func triggerPumpBudgetExhausted(p *hostLanePump) {
 	p.budgetHit.Store(true)
 	p.endMu.Lock()
@@ -104,7 +109,10 @@ func triggerPumpBudgetExhausted(p *hostLanePump) {
 		Code:    envelope.CodeScreenBudgetExhausted,
 		Message: "screen channel budget exhausted",
 	}); err == nil {
-		_, _ = p.lane.Video.Write(endRaw)
+		f, wb := p.lane.Video.WireCostForPayload(len(endRaw))
+		if tunnel.TryChargeFinalScreenFrame(p.budget, f, wb) {
+			_, _ = p.lane.Video.Write(endRaw)
+		}
 	}
 	_ = p.lane.Close()
 	p.cancel()
@@ -130,25 +138,30 @@ func writePumpChecked(p *hostLanePump, ec *tunnel.EncryptedConn, raw []byte) boo
 func runPumpVideoWriter(p *hostLanePump, wg *sync.WaitGroup) {
 	defer wg.Done()
 	for {
-		// Strict priority: always drain hiCh before touching vidCh.
+		var raw []byte
 		select {
-		case raw := <-p.hiCh:
-			if !writePumpChecked(p, p.lane.Video, raw) {
-				return
-			}
-			continue
+		case raw = <-p.hiCh:
 		default:
+			select {
+			case raw = <-p.hiCh:
+			case raw = <-p.vidCh:
+				// Drain every pending hiCh ack BEFORE writing raw from vidCh.
+				for {
+					select {
+					case hi := <-p.hiCh:
+						if !writePumpChecked(p, p.lane.Video, hi) {
+							return
+						}
+					default:
+						goto writeOne
+					}
+				}
+			case <-p.ctx.Done():
+				return
+			}
 		}
-		select {
-		case raw := <-p.hiCh:
-			if !writePumpChecked(p, p.lane.Video, raw) {
-				return
-			}
-		case raw := <-p.vidCh:
-			if !writePumpChecked(p, p.lane.Video, raw) {
-				return
-			}
-		case <-p.ctx.Done():
+	writeOne:
+		if !writePumpChecked(p, p.lane.Video, raw) {
 			return
 		}
 	}
@@ -376,12 +389,14 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		case RecordControl:
 			var ctrl ControlMessage
 			if DecodeJSONRecord(rec.Body, &ctrl) != nil {
-				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed control record"})
+				sendPumpAckErr(p, ackCh, envelope.CodeInvalidInput, "malformed control record")
 				continue
 			}
 			switch ctrl.Op {
 			case "stream":
 				startPumpLiveSub(p, ctrl.Fresh)
+			case "stop_stream":
+				stopPumpLiveSub(p)
 			case "shot":
 				runPumpShot(p, ctrl.Fresh, ctrl.Nonce)
 			case "credit":
@@ -406,7 +421,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 					sess.ReleaseClientInputs(cid)
 				}
 			default:
-				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unknown control op " + ctrl.Op})
+				sendPumpAckErr(p, ackCh, envelope.CodeServiceNotAllowed, "unknown control op "+ctrl.Op)
 			}
 
 		case RecordAck:
@@ -423,7 +438,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		case RecordInput:
 			var in InputMessage
 			if DecodeJSONRecord(rec.Body, &in) != nil {
-				sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed input record"})
+				sendPumpAckErr(p, ackCh, envelope.CodeInvalidInput, "malformed input record")
 				continue
 			}
 			p.subMu.Lock()
@@ -446,7 +461,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 			}
 
 		default:
-			sendPumpJSON(p, ackCh, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unsupported record type"})
+			sendPumpAckErr(p, ackCh, envelope.CodeServiceNotAllowed, "unsupported record type")
 		}
 	}
 
@@ -489,6 +504,7 @@ type RemoteProxy struct {
 	cfg   RemoteProxyConfig
 	nowFn func() time.Time
 
+	openMu       sync.Mutex
 	laneMu       sync.Mutex
 	lane         *tunnel.ScreenLane
 	laneCancel   context.CancelFunc
@@ -497,6 +513,7 @@ type RemoteProxy struct {
 	hasHello     bool
 	remoteStream bool
 	pacer        *CreditPacer
+	lastResync   time.Time
 
 	muxMu       sync.Mutex
 	nextReq     uint64
@@ -553,52 +570,67 @@ func (p *RemoteProxy) Close() error {
 }
 
 func ensureProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLane, HelloMessage, error) {
-	p.laneMu.Lock()
-	defer p.laneMu.Unlock()
-	if p.lane != nil && p.hasHello {
-		return p.lane, p.hello, nil
-	}
+	// Serialize open attempts under openMu (NOT laneMu) so RemoteProxy.Close()
+	// cancels p.ctx (parent of ctx) and unblocks a stalled RecordHello immediately.
+	p.openMu.Lock()
+	defer p.openMu.Unlock()
 
+	p.laneMu.Lock()
+	if p.lane != nil && p.hasHello {
+		lane, hello := p.lane, p.hello
+		p.laneMu.Unlock()
+		return lane, hello, nil
+	}
+	p.laneMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, HelloMessage{}, err
+	}
 	openCtx, cancel := context.WithTimeout(ctx, tunnel.DefaultRelayDialTimeout)
 	defer cancel()
+
 	lane, err := p.cfg.Session.OpenScreen(openCtx, p.cfg.OpenRequest)
 	if err != nil {
 		return nil, HelloMessage{}, err
 	}
-
+	stopRead := context.AfterFunc(openCtx, func() { _ = lane.Close() })
 	rec, err := ReadRawRecord(lane.Video)
+	stopRead()
 	if err != nil {
 		_ = lane.Close()
+		if openCtx.Err() != nil {
+			return nil, HelloMessage{}, openCtx.Err()
+		}
 		return nil, HelloMessage{}, envelope.New(envelope.CodeSlotOffline, "read remote screen hello: %v", err)
 	}
+	var hello HelloMessage
 	if rec.Type == RecordEnd {
 		var end EndMessage
 		_ = DecodeJSONRecord(rec.Body, &end)
 		_ = lane.Close()
-		code := end.Code
-		if code == "" {
-			code = envelope.CodeInternal
+		if end.Code == "" {
+			end.Code = envelope.CodeInternal
 		}
-		if code == envelope.CodeScreenBudgetExhausted {
+		if end.Code == envelope.CodeScreenBudgetExhausted {
 			p.cfg.Session.MarkScreenBudgetHit()
 		}
-		return nil, HelloMessage{}, envelope.New(code, "%s", end.Message)
+		return nil, HelloMessage{}, envelope.New(end.Code, "%s", end.Message)
 	}
-	var hello HelloMessage
-	if rec.Type != RecordHello || DecodeJSONRecord(rec.Body, &hello) != nil {
+	if rec.Type != RecordHello || DecodeJSONRecord(rec.Body, &hello) != nil || hello.Protocol != WireProtocol {
 		_ = lane.Close()
-		return nil, HelloMessage{}, envelope.New(envelope.CodeInternal, "invalid remote screen hello")
-	}
-	if hello.Protocol != WireProtocol {
-		_ = lane.Close()
-		return nil, HelloMessage{}, envelope.New(envelope.CodeCapabilityUnsupported, "unsupported remote screen protocol %q", hello.Protocol)
+		return nil, HelloMessage{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid or unsupported remote screen hello")
 	}
 
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.ctx.Err() != nil {
+		_ = lane.Close()
+		return nil, HelloMessage{}, p.ctx.Err()
+	}
 	lctx, lcancel := context.WithCancel(p.ctx)
 	p.lane, p.laneCancel = lane, lcancel
 	p.hello, p.hasHello, p.remoteStream = hello, true, false
 	p.pacer = NewCreditPacer(p.nowFn)
-
 	p.wg.Add(2)
 	go readProxyRemoteLoop(p, lane, lane.Video, lctx, true)
 	go runProxyCreditPacer(p, lane, lctx)
@@ -757,17 +789,30 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec *tunnel.Enc
 				}
 				continue
 			}
-			p.laneMu.Lock()
-			if p.lane == lane && p.pacer != nil {
-				p.pacer.NoteReceived(vf.Seq)
-				if seq, ok := p.pacer.TakeStandalone(); ok {
-					go func(s uint64) {
-						_ = writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: s, OK: true})
-					}(seq)
+			delivered, dropped := fanoutProxyStreamRecord(p, rec)
+			if delivered && !dropped {
+				p.laneMu.Lock()
+				if p.lane == lane && p.remoteStream && p.pacer != nil {
+					p.pacer.NoteReceived(vf.Seq)
+					if seq, ok := p.pacer.TakeStandalone(); ok {
+						go writeProxyRemoteInput(p, lane, RecordAck, AckMessage{Seq: seq, OK: true})
+					}
+				}
+				p.laneMu.Unlock()
+			} else if dropped {
+				// Local watcher queue overflowed: do NOT ack credit for dropped
+				// deltas; request a rate-limited fresh keyframe so decoder recovers.
+				now := p.nowFn()
+				p.laneMu.Lock()
+				shouldResync := p.lane == lane && p.remoteStream && now.Sub(p.lastResync) >= 500*time.Millisecond
+				if shouldResync {
+					p.lastResync = now
+				}
+				p.laneMu.Unlock()
+				if shouldResync {
+					go writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "stream", Fresh: true})
 				}
 			}
-			p.laneMu.Unlock()
-			fanoutProxyStreamRecord(p, rec)
 
 		case RecordAck:
 			var ack AckMessage
@@ -787,18 +832,21 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec *tunnel.Enc
 	}
 }
 
-func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord) {
+func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord) (delivered, dropped bool) {
 	p.muxMu.Lock()
 	for ch := range p.streamSubs {
 		select {
 		case ch <- rec:
+			delivered = true
 		default:
+			dropped = true
 		}
 	}
 	p.muxMu.Unlock()
+	return delivered, dropped
 }
 
-func roundTripProxyAck(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, isEcho bool, typ RecordType, payload any) (AckMessage, error) {
+func roundTripProxyAck(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, ctrl *ControlMessage, in *InputMessage) (AckMessage, error) {
 	ch := make(chan AckMessage, 1)
 	p.muxMu.Lock()
 	p.nextReq++
@@ -806,17 +854,15 @@ func roundTripProxyAck(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenL
 	p.waits[key] = ch
 	p.muxMu.Unlock()
 
-	if isEcho {
-		ctrl := payload.(ControlMessage)
+	var err error
+	if ctrl != nil {
 		ctrl.Nonce = key
-		payload = ctrl
+		err = writeProxyRemoteInput(p, lane, RecordControl, ctrl)
 	} else {
-		in := payload.(InputMessage)
 		in.ID = key
-		payload = in
+		err = writeProxyRemoteInput(p, lane, RecordInput, in)
 	}
-
-	if err := writeProxyRemoteInput(p, lane, typ, payload); err != nil {
+	if err != nil {
 		p.muxMu.Lock()
 		delete(p.waits, key)
 		p.muxMu.Unlock()
@@ -834,6 +880,16 @@ func writeConnJSON(mu *sync.Mutex, conn net.Conn, typ RecordType, v any) error {
 	mu.Lock()
 	defer mu.Unlock()
 	return WriteJSONRecord(conn, typ, v)
+}
+
+//go:noinline
+func writeConnAckErr(mu *sync.Mutex, conn net.Conn, code envelope.Code, msg string) {
+	_ = writeConnJSON(mu, conn, RecordAck, AckMessage{OK: false, Code: code, Message: msg})
+}
+
+//go:noinline
+func writeConnEndErr(mu *sync.Mutex, conn net.Conn, code envelope.Code, msg string) {
+	_ = writeConnJSON(mu, conn, RecordEnd, EndMessage{Code: code, Message: msg})
 }
 
 func writeConnRaw(mu *sync.Mutex, conn net.Conn, rec RawRecord) error {
@@ -878,9 +934,20 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			p.muxMu.Lock()
 			delete(p.streamSubs, localSub)
 			close(localSub)
+			remaining := len(p.streamSubs)
 			p.muxMu.Unlock()
 			<-subDone
 			localSub, subDone = nil, nil
+			if remaining == 0 {
+				p.laneMu.Lock()
+				wasStreaming := p.remoteStream
+				p.remoteStream = false
+				curLane := p.lane
+				p.laneMu.Unlock()
+				if wasStreaming && curLane != nil {
+					_ = writeProxyRemoteInput(p, curLane, RecordControl, ControlMessage{Op: "stop_stream"})
+				}
+			}
 		}
 	}
 	defer func() {
@@ -907,7 +974,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			curLane, _, err = ensureProxyRemoteLane(p, connCtx)
 			if err != nil {
 				ae := envelope.As(err)
-				_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
+				writeConnEndErr(&writeMu, conn, ae.Code, ae.Message)
 				return
 			}
 		}
@@ -917,14 +984,14 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 		case RecordControl:
 			var ctrl ControlMessage
 			if DecodeJSONRecord(rec.Body, &ctrl) != nil {
-				_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed control record"})
+				writeConnAckErr(&writeMu, conn, envelope.CodeInvalidInput, "malformed control record")
 				continue
 			}
 			switch ctrl.Op {
 			case "echo":
-				ack, werr := roundTripProxyAck(p, connCtx, lane, true, RecordControl, ControlMessage{Op: "echo"})
+				ack, werr := roundTripProxyAck(p, connCtx, lane, &ControlMessage{Op: "echo"}, nil)
 				if werr != nil {
-					_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: envelope.CodeSlotOffline, Message: "remote echo failed"})
+					writeConnEndErr(&writeMu, conn, envelope.CodeSlotOffline, "remote echo failed")
 					return
 				}
 				syncProxyHello(p, &writeMu, conn, &clientEpoch)
@@ -949,7 +1016,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 
 				if writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "stream", Fresh: ctrl.Fresh || alreadyStreaming}) != nil {
 					stopSub()
-					_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: envelope.CodeSlotOffline, Message: "start remote stream failed"})
+					writeConnEndErr(&writeMu, conn, envelope.CodeSlotOffline, "start remote stream failed")
 					return
 				}
 				go func() {
@@ -983,12 +1050,12 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			case "shot":
 				if err := handleProxyRemoteShot(p, connCtx, lane, ctrl.Fresh, &writeMu, conn); err != nil {
 					ae := envelope.As(err)
-					_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
+					writeConnEndErr(&writeMu, conn, ae.Code, ae.Message)
 					return
 				}
 
 			default:
-				_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unknown control op " + ctrl.Op})
+				writeConnAckErr(&writeMu, conn, envelope.CodeServiceNotAllowed, "unknown control op "+ctrl.Op)
 			}
 
 		case RecordAck:
@@ -997,7 +1064,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 		case RecordInput:
 			var in InputMessage
 			if DecodeJSONRecord(rec.Body, &in) != nil {
-				_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed input record"})
+				writeConnAckErr(&writeMu, conn, envelope.CodeInvalidInput, "malformed input record")
 				continue
 			}
 			hadInput = true
@@ -1010,9 +1077,9 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			}
 			p.laneMu.Unlock()
 
-			ack, werr := roundTripProxyAck(p, connCtx, lane, false, RecordInput, in)
+			ack, werr := roundTripProxyAck(p, connCtx, lane, nil, &in)
 			if werr != nil {
-				_ = writeConnJSON(&writeMu, conn, RecordEnd, EndMessage{Code: envelope.CodeSlotOffline, Message: "write remote input failed"})
+				writeConnEndErr(&writeMu, conn, envelope.CodeSlotOffline, "write remote input failed")
 				return
 			}
 			syncProxyHello(p, &writeMu, conn, &clientEpoch)
@@ -1022,7 +1089,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			}
 
 		default:
-			_ = writeConnJSON(&writeMu, conn, RecordAck, AckMessage{OK: false, Code: envelope.CodeServiceNotAllowed, Message: "unsupported record type"})
+			writeConnAckErr(&writeMu, conn, envelope.CodeServiceNotAllowed, "unsupported record type")
 		}
 	}
 }

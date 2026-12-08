@@ -34,7 +34,7 @@ func init() {
 		panic("skill: corrupt embedded gzip: " + err.Error())
 	}
 	defer r.Close()
-	b, err := io.ReadAll(r)
+	b, err := io.ReadAll(io.LimitReader(r, 1<<20))
 	if err != nil {
 		panic("skill: read embedded gzip: " + err.Error())
 	}

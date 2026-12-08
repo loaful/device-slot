@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -881,6 +882,8 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 	return out, nil
 }
 
+var screenJournalMu sync.Mutex
+
 // RecordScreenJournal durably persists one write-ahead screen session record
 // under <stateDir>/screen_journals/<serial>.json (0600, atomic+fsync) before
 // any device side effect occurs (v0.5.0 spec §3.2 step 2).
@@ -891,6 +894,8 @@ func RecordScreenJournal(stateDir, serial string, rec ScreenJournalRecord) error
 	if rec.LeaseID == "" || rec.Fence == 0 || rec.SCID == "" || rec.JarPath == "" {
 		return envelope.New(envelope.CodeInvalidInput, "screen journal record requires lease_id, fence, scid, and jar_path")
 	}
+	screenJournalMu.Lock()
+	defer screenJournalMu.Unlock()
 	existing, err := ReadScreenJournalsForSerial(stateDir, serial)
 	if err != nil {
 		return err
@@ -918,6 +923,8 @@ func UpdateScreenJournalPID(stateDir, serial, leaseID string, fence uint64, scid
 	if pid <= 0 {
 		return nil
 	}
+	screenJournalMu.Lock()
+	defer screenJournalMu.Unlock()
 	existing, err := ReadScreenJournalsForSerial(stateDir, serial)
 	if err != nil || len(existing) == 0 {
 		return err
@@ -973,6 +980,8 @@ func ReadScreenJournalsForSerial(stateDir, serial string) ([]ScreenJournalRecord
 // RemoveScreenJournalEntry removes one confirmed-clean screen session entry
 // from <stateDir>/screen_journals/<serial>.json, deleting the file if empty.
 func RemoveScreenJournalEntry(stateDir, serial, leaseID string, fence uint64, scid string) error {
+	screenJournalMu.Lock()
+	defer screenJournalMu.Unlock()
 	existing, err := ReadScreenJournalsForSerial(stateDir, serial)
 	if err != nil {
 		return err

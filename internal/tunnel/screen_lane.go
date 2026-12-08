@@ -19,10 +19,17 @@ const (
 	DefaultRelayScreenMaxFrames uint64 = 200_000
 	DefaultRelayScreenMaxBytes  uint64 = 1 << 30 // 1 GiB
 
-	// Reserve 1 frame / 512 bytes so the host can always flush a clean
-	// RecordEnd{code: "screen_budget_exhausted"} before hitting the Worker cap.
-	screenBudgetReserveFrames uint64 = 1
-	screenBudgetReserveBytes  uint64 = 512
+	// Reserve 2 frames / 2 KiB so an in-flight inbound frame cannot eat the
+	// headroom needed to flush a clean RecordEnd{code: "screen_budget_exhausted"}
+	// strictly inside the Worker channel ceiling.
+	screenBudgetReserveFrames uint64 = 2
+	screenBudgetReserveBytes  uint64 = 2048
+
+	// Minimum handshake floor reserved BEFORE admitting a relay open_screen
+	// so failed handshakes are charged and reopens with insufficient remainder
+	// fail cleanly with screen_budget_exhausted without dialing a new WS.
+	minRelayHandshakeFrames uint64 = 3
+	minRelayHandshakeBytes  uint64 = 512
 
 	// screenRelayStreamIDBase separates relay screen stream IDs from data(0) and ctl(1).
 	screenRelayStreamIDBase uint32 = 100
@@ -183,6 +190,40 @@ func (b *ScreenBudget) AdmitTX(frames, wireBytes uint64) error {
 	return nil
 }
 
+// TryChargeFinalScreenFrame atomically charges a final terminal frame (RecordEnd)
+// against [maxFrames, maxBytes] without reserve padding.
+func TryChargeFinalScreenFrame(b *ScreenBudget, frames, wireBytes uint64) bool {
+	if b == nil || (b.maxFrames == 0 && b.maxBytes == 0) {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.exhausted = true
+	if (b.maxFrames > 0 && b.usedFrames+frames > b.maxFrames) ||
+		(b.maxBytes > 0 && b.usedBytes+wireBytes > b.maxBytes) {
+		return false
+	}
+	b.usedFrames += frames
+	b.usedBytes += wireBytes
+	return true
+}
+
+func reconcileScreenHandshake(b *ScreenBudget, actualFrames, actualBytes uint64) error {
+	if b == nil || (b.maxFrames == 0 && b.maxBytes == 0) {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.usedFrames = b.usedFrames + actualFrames - minRelayHandshakeFrames
+	b.usedBytes = b.usedBytes + actualBytes - minRelayHandshakeBytes
+	if (b.maxFrames > 0 && b.usedFrames+screenBudgetReserveFrames > b.maxFrames) ||
+		(b.maxBytes > 0 && b.usedBytes+screenBudgetReserveBytes > b.maxBytes) {
+		b.exhausted = true
+		return envelope.New(envelope.CodeScreenBudgetExhausted, "per-lease screen channel budget exhausted")
+	}
+	return nil
+}
+
 // screenTracker holds cumulative closed+active screen lane counters shared
 // by HostSession and RemoteSession.
 type screenTracker struct {
@@ -239,11 +280,8 @@ func RelayScreenChannelName(gen uint32) string {
 // the Host role and completes its independent mutually authenticated handshake
 // (NO smux, own HKDF keys and strict consecutive counters).
 func DialHostScreenLane(ctx context.Context, dialer DataChannelDialer, auth HostAuth, channel string, gen uint32) (*EncryptedConn, error) {
-	if dialer == nil {
-		return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured")
-	}
-	if auth.Ticket == nil {
-		return nil, envelope.New(envelope.CodeTicketInvalid, "nil host ticket for screen lane")
+	if dialer == nil || auth.Ticket == nil {
+		return nil, envelope.New(envelope.CodeInternal, "relay host screen dialer or ticket missing")
 	}
 	ws, err := dialer(ctx, auth.Ticket.LeaseID, channel, "host")
 	if err != nil {
@@ -261,11 +299,8 @@ func DialHostScreenLane(ctx context.Context, dialer DataChannelDialer, auth Host
 // the Caller role and completes its independent mutually authenticated handshake
 // (NO smux, own HKDF keys and strict consecutive counters).
 func DialCallerScreenLane(ctx context.Context, dialer DataChannelDialer, ticket *Ticket, auth CallerAuth, channel string, gen uint32, now time.Time) (*EncryptedConn, error) {
-	if dialer == nil {
-		return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured")
-	}
-	if ticket == nil {
-		return nil, envelope.New(envelope.CodeTicketInvalid, "nil caller ticket for screen lane")
+	if dialer == nil || ticket == nil {
+		return nil, envelope.New(envelope.CodeInternal, "relay caller screen dialer or ticket missing")
 	}
 	if now.IsZero() {
 		now = time.Now()
