@@ -99,38 +99,6 @@ async function startScreenHarness(): Promise<RunningHarness> {
 
   const rl = readline.createInterface({ input: child.stdout! });
 
-  const ready = await new Promise<HarnessReady>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`timed out waiting for Go harness ready (stderr: ${stderrChunks.join("")})`));
-    }, 30_000);
-
-    let resolved = false;
-    rl.on("line", (line) => {
-      const readyIdx = line.indexOf("DS_HARNESS_READY=");
-      if (readyIdx >= 0 && !resolved) {
-        resolved = true;
-        clearTimeout(timer);
-        resolve(JSON.parse(line.slice(readyIdx + "DS_HARNESS_READY=".length)) as HarnessReady);
-        return;
-      }
-      const evIdx = line.indexOf("DS_HARNESS_EVENT=");
-      if (evIdx >= 0) {
-        events.push(JSON.parse(line.slice(evIdx + "DS_HARNESS_EVENT=".length)) as HarnessTouchEvent);
-      }
-    });
-
-    child.once("exit", (code, sig) => {
-      if (!resolved) {
-        clearTimeout(timer);
-        reject(
-          new Error(
-            `Go screen harness exited early (code=${code}, sig=${sig}): ${stderrChunks.join("")}`,
-          ),
-        );
-      }
-    });
-  });
-
   const stop = async (): Promise<number | null> => {
     if (child.exitCode !== null) {
       rl.close();
@@ -152,6 +120,44 @@ async function startScreenHarness(): Promise<RunningHarness> {
     rl.close();
     return exitCode;
   };
+
+  let ready: HarnessReady;
+  try {
+    ready = await new Promise<HarnessReady>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`timed out waiting for Go harness ready (stderr: ${stderrChunks.join("")})`));
+      }, 30_000);
+
+      let resolved = false;
+      rl.on("line", (line) => {
+        const readyIdx = line.indexOf("DS_HARNESS_READY=");
+        if (readyIdx >= 0 && !resolved) {
+          resolved = true;
+          clearTimeout(timer);
+          resolve(JSON.parse(line.slice(readyIdx + "DS_HARNESS_READY=".length)) as HarnessReady);
+          return;
+        }
+        const evIdx = line.indexOf("DS_HARNESS_EVENT=");
+        if (evIdx >= 0) {
+          events.push(JSON.parse(line.slice(evIdx + "DS_HARNESS_EVENT=".length)) as HarnessTouchEvent);
+        }
+      });
+
+      child.once("exit", (code, sig) => {
+        if (!resolved) {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `Go screen harness exited early (code=${code}, sig=${sig}): ${stderrChunks.join("")}`,
+            ),
+          );
+        }
+      });
+    });
+  } catch (err) {
+    await stop();
+    throw err;
+  }
 
   return { ready, events, child, stop };
 }
@@ -349,12 +355,23 @@ test(
         }),
       );
     } finally {
-      if (browser) await browser.close();
-      if (bridge) await bridge.close();
+      const cleanups = await Promise.allSettled([
+        browser ? browser.close() : Promise.resolve(),
+        bridge ? bridge.close() : Promise.resolve(),
+        harness ? harness.stop() : Promise.resolve(0),
+      ]);
+      const harnessCleanup = cleanups[2]!;
       if (harness) {
-        const exitCode = await harness.stop();
-        assert.equal(exitCode, 0, `Go screen harness did not exit cleanly (code=${exitCode})`);
+        assert.equal(harnessCleanup.status, "fulfilled", "Go screen harness stop failed");
+        assert.equal(
+          harnessCleanup.value,
+          0,
+          `Go screen harness did not exit cleanly (code=${harnessCleanup.value})`,
+        );
         assert.notEqual(harness.child.exitCode, null, "Go screen harness process leaked");
+      }
+      for (const r of cleanups.slice(0, 2)) {
+        if (r.status === "rejected") throw r.reason;
       }
     }
   },

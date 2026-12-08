@@ -376,9 +376,41 @@ const END_FIELDS = new Set(["code", "message"]);
 
 const UINT64_JSON_FIELDS = new Set(["id", "seq", "credit_seq", "nonce", "echo_nonce"]);
 const INT64_JSON_FIELDS = new Set(["pointer_id"]);
+const UINT_SMALL_JSON_FIELDS = new Set([
+  "epoch",
+  "width",
+  "height",
+  "initial_credits",
+  "scrcpy_opcode",
+  "rtt_ms",
+]);
+const INT32_JSON_FIELDS = new Set([
+  "x",
+  "y",
+  "action_button",
+  "buttons",
+  "keycode",
+  "repeat",
+  "meta_state",
+]);
 
 interface ReviverContext {
   source?: string;
+}
+
+type JSONParseFn = (
+  text: string,
+  reviver?: (key: string, value: unknown, context?: ReviverContext) => unknown,
+) => unknown;
+
+let jsonParseImpl: JSONParseFn = JSON.parse as JSONParseFn;
+
+/**
+ * Test-only hook allowing unit tests to verify fail-closed behavior when a
+ * runtime's `JSON.parse` reviver does not supply ES2025 `context.source`.
+ */
+export function _setJSONParseForTest(fn: JSONParseFn | null): void {
+  jsonParseImpl = fn ?? (JSON.parse as JSONParseFn);
 }
 
 function parseStrictJSONObject(
@@ -398,18 +430,33 @@ function parseStrictJSONObject(
   let parsed: unknown;
   try {
     const reviver = (key: string, value: unknown, context?: ReviverContext): unknown => {
-      if (typeof value === "number" && (UINT64_JSON_FIELDS.has(key) || INT64_JSON_FIELDS.has(key))) {
-        const src = context?.source ?? String(value);
-        if (UINT64_JSON_FIELDS.has(key)) {
-          if (!UNSIGNED_INT_RE.test(src)) {
-            throw new WireError(`field "${key}" must be an unsigned integer (got ${src})`);
-          }
-          const bi = BigInt(src);
-          if (bi < 0n || bi > MAX_UINT64) {
-            throw new WireError(`field "${key}" out of uint64 range (${src})`);
-          }
-          return bi;
+      if (typeof value !== "number") {
+        return value;
+      }
+      const isUint64 = UINT64_JSON_FIELDS.has(key);
+      const isInt64 = INT64_JSON_FIELDS.has(key);
+      const isUintSmall = UINT_SMALL_JSON_FIELDS.has(key);
+      const isInt32 = INT32_JSON_FIELDS.has(key);
+      if (!isUint64 && !isInt64 && !isUintSmall && !isInt32) {
+        return value;
+      }
+      if (typeof context?.source !== "string") {
+        throw new WireError(
+          `JSON.parse reviver missing context.source for integer field "${key}" (refusing lossy float64 fallback)`,
+        );
+      }
+      const src = context.source;
+      if (isUint64) {
+        if (!UNSIGNED_INT_RE.test(src)) {
+          throw new WireError(`field "${key}" must be an unsigned integer (got ${src})`);
         }
+        const bi = BigInt(src);
+        if (bi < 0n || bi > MAX_UINT64) {
+          throw new WireError(`field "${key}" out of uint64 range (${src})`);
+        }
+        return bi;
+      }
+      if (isInt64) {
         if (!SIGNED_INT_RE.test(src)) {
           throw new WireError(`field "${key}" must be a signed integer (got ${src})`);
         }
@@ -419,9 +466,18 @@ function parseStrictJSONObject(
         }
         return bi;
       }
-      return value;
+      if (isUintSmall) {
+        if (!UNSIGNED_INT_RE.test(src)) {
+          throw new WireError(`field "${key}" must be an unsigned integer (got ${src})`);
+        }
+        return Number(src);
+      }
+      if (!SIGNED_INT_RE.test(src)) {
+        throw new WireError(`field "${key}" must be a signed integer (got ${src})`);
+      }
+      return Number(src);
     };
-    parsed = JSON.parse(text, reviver as (this: unknown, key: string, value: unknown) => unknown);
+    parsed = jsonParseImpl(text, reviver);
   } catch (err) {
     if (err instanceof WireError) throw err;
     throw new WireError(`invalid ${label} JSON: ${err instanceof Error ? err.message : String(err)}`);

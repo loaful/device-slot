@@ -514,7 +514,11 @@ class ReferenceScreenConsumer {
       const onFrame: VideoFrameRequestCallback = (now, metadata) => {
         if (this.#closed) return;
         this.#videoFrameCallbacks++;
-        this.#onPresentedFrame(now, metadata.mediaTime, true);
+        const presentedAt =
+          typeof metadata.presentationTime === "number" && Number.isFinite(metadata.presentationTime)
+            ? metadata.presentationTime
+            : now;
+        this.#onPresentedFrame(presentedAt, metadata.mediaTime, true);
         video.requestVideoFrameCallback(onFrame);
       };
       video.requestVideoFrameCallback(onFrame);

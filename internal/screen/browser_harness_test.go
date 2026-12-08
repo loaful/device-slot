@@ -657,19 +657,19 @@ func TestScreenBrowserHarness(t *testing.T) {
 		_ = sess.Close()
 	}()
 
-	sockPath := strings.TrimSpace(os.Getenv("DEVICE_SLOT_SCREEN_HARNESS_SOCKET"))
-	if sockPath != "" {
-		if _, statErr := os.Lstat(sockPath); statErr == nil {
-			t.Fatalf("refusing to unlink pre-existing DEVICE_SLOT_SCREEN_HARNESS_SOCKET path %q", sockPath)
-		}
-	} else {
-		sockDir, err := os.MkdirTemp("/tmp", "ds-sb-")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath = filepath.Join(sockDir, "screen.sock")
+	// Always bind screen.sock inside a freshly created 0700 private directory so
+	// concurrent harnesses or preset host env vars can never race or unlink an
+	// existing socket path.
+	sockDir, err := os.MkdirTemp("/tmp", "ds-sb-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
 	}
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		_ = os.RemoveAll(sockDir)
+		t.Fatalf("Chmod %s: %v", sockDir, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "screen.sock")
 
 	srv, err := StartSocketServer(SocketServerConfig{
 		Session:            sess,

@@ -200,7 +200,7 @@ Platform WebUI consumers SHOULD decode `RecordVideo` with `@yume-chan/scrcpy-dec
 
 `@yume-chan/scrcpy-decoder-webcodecs`'s `H264Decoder` expects a `{ type: "configuration", data: Uint8Array }` packet containing Annex-B SPS/PPS before any `{ type: "data", keyframe: boolean, data: Uint8Array }` packet, and automatically prepends `configuration.data` onto the first keyframe passed to `VideoDecoder`. Because `device-slot-screen/1` late joiners receive a cached `FlagVideoKeyFrame` (with prepended SPS/PPS) without a preceding standalone `FlagVideoConfig` packet, browser consumers MUST:
 
-1. On `FlagVideoConfig` (`flags & 0x01`): feed `{ type: "configuration", data: frame.annexb }` and remember the configured SPS/PPS bytes and `epoch`.
+1. On `FlagVideoConfig` (`flags & 0x01`): if the decoder is already configured with identical parameter-set bytes for the current `epoch` and is not awaiting a keyframe, skip re-feeding the redundant config (because `@yume-chan/scrcpy-decoder-webcodecs`'s `H26xDecoder` resets `#configured = false` on every `configuration` packet and would reject a subsequent delta frame). Otherwise, feed `{ type: "configuration", data: frame.annexb }`, remember the configured SPS/PPS bytes and `epoch`, and set `awaitingKeyframe = true` until the next IDR arrives.
 2. On `FlagVideoKeyFrame` (`flags & 0x02`): split leading Annex-B parameter-set NAL units (`nal_unit_type` `7` = SPS, `8` = PPS) from the remaining slice NAL units (`IDR`, etc.):
    - If leading SPS/PPS are present and the decoder is unconfigured, `epoch` changed, or the parameter-set bytes differ from the last configuration, feed `{ type: "configuration", data: spsPpsBytes }` first, then feed `{ type: "data", keyframe: true, data: sliceBytes }` (avoiding double-prepending SPS/PPS).
    - If the decoder is already configured with identical parameter sets for the current `epoch`, feed `{ type: "data", keyframe: true, data: frame.annexb }` (or `sliceBytes`).
@@ -224,7 +224,7 @@ See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts
 
 - **Framing violations** (length `0`, length `> 8,388,672`, non-video body `> 65,536`, truncated reads): the host closes the connection directly without sending `RecordAck`.
 - **Malformed `c2h` `RecordAck` JSON:** silently ignored by the host (`server.go`).
-- **Malformed `c2h` `RecordInput` or `RecordControl` JSON:** the host replies with `RecordAck{ok: false, code: "invalid_input"}`.
+- **Malformed `c2h` `RecordInput` or `RecordControl` JSON:** the host replies with `RecordAck{ok: false, code: "invalid_input"}` (note: Go's `DecodeJSONRecord` uses `json.NewDecoder` on the first JSON value, while strict consumers also reject trailing tokens and non-object payloads).
 - **Unknown `c2h` record type or unknown `control.op`:** the host replies with `RecordAck{ok: false, code: "service_not_allowed"}`.
 
 ### 7.2 Wire `RecordAck.code` and `RecordEnd.code` Values

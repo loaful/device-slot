@@ -15,6 +15,9 @@ import {
   VIDEO_HEADER_BYTES,
   WIRE_PROTOCOL,
   WireError,
+  _setJSONParseForTest,
+  decodeAckBody,
+  decodeControlBody,
   decodeRawRecord,
   decodeRecord,
   encodeAckRecord,
@@ -215,6 +218,26 @@ test("encoders reject negative, fractional, and out-of-range integer fields", ()
     () => encodeInputRecord({ id: 1.5, epoch: 1, op: "touch" }),
     WireError,
   );
+});
+
+test("decoders reject near-integer float literals and fail closed without reviver context.source", () => {
+  // 1.0000000000000001 rounds to 1 in IEEE-754 float64, so only source-level validation catches it.
+  assert.throws(
+    () => decodeControlBody(new TextEncoder().encode('{"op":"credit","rtt_ms":1.0000000000000001}')),
+    WireError,
+  );
+  // Missing reviver context.source must fail closed rather than silently rounding >2^53 uint64.
+  _setJSONParseForTest((text, reviver) =>
+    JSON.parse(text, reviver ? (k, v) => reviver(k, v, undefined) : undefined),
+  );
+  try {
+    assert.throws(
+      () => decodeAckBody(new TextEncoder().encode('{"seq":9007199254740993,"ok":true}')),
+      WireError,
+    );
+  } finally {
+    _setJSONParseForTest(null);
+  }
 });
 
 test("RecordFrameReader reassembles arbitrarily chunked multi-record streams", () => {

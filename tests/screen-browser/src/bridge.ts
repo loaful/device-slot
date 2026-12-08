@@ -110,7 +110,14 @@ export async function startLoopbackBridge(opts: BridgeOptions): Promise<RunningB
       res.end("forbidden host");
       return;
     }
-    const reqUrl = new URL(req.url ?? "/", expectedOrigin);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", expectedOrigin);
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("bad request");
+      return;
+    }
     const commonHeaders = {
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
