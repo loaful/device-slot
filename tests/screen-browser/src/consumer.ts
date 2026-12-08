@@ -3,11 +3,17 @@ import {
   InsertableStreamVideoFrameRenderer,
   WebCodecsVideoDecoder,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
+import type {
+  ConsumerState,
+  MarkerObservation,
+  PixelFilter,
+  SerializedAckMessage,
+  VectorDecodeResult,
+} from "./types.js";
 import {
   CreditPacer,
   FlagVideoConfig,
   FlagVideoKeyFrame,
-  RecordType,
   STANDALONE_CREDIT_INTERVAL_MS,
   WIRE_PROTOCOL,
   bytesEqual,
@@ -23,18 +29,13 @@ import {
   type VideoFrame,
 } from "./wire.js";
 
-import type {
-  ConsumerState,
-  MarkerObservation,
-  PixelFilter,
-} from "./types.js";
-
 // H.264 FourCC ("h264") matching ScrcpyVideoCodecId.H264 without importing @yume-chan/scrcpy.
 const CODEC_H264 = 0x68323634 as unknown as WebCodecsVideoDecoder.Options["codec"];
 
 interface PendingMarkerWaiter {
   filter: PixelFilter;
   minPresentedAt: number;
+  requiredPointerDownSeq: number | null;
   resolve: (obs: MarkerObservation) => void;
   reject: (err: Error) => void;
   timer: number;
@@ -51,6 +52,209 @@ function matchesFilter(rgb: [number, number, number], f: PixelFilter): boolean {
   return true;
 }
 
+function serializeAck(ack: AckMessage): SerializedAckMessage {
+  const out: SerializedAckMessage = { ok: ack.ok };
+  if (ack.id !== undefined) out.id = ack.id.toString(10);
+  if (ack.seq !== undefined) out.seq = ack.seq.toString(10);
+  if (ack.code !== undefined) out.code = ack.code;
+  if (ack.message !== undefined) out.message = ack.message;
+  if (ack.coalesced !== undefined) out.coalesced = ack.coalesced;
+  if (ack.echo_nonce !== undefined) out.echo_nonce = ack.echo_nonce.toString(10);
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  if (hex.length % 2 !== 0) {
+    throw new Error(`odd-length hex string (${hex.length})`);
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.byteLength; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Feeds one `device-slot-screen/1` `VideoFrame` into a `@yume-chan/scrcpy-decoder-webcodecs`
+ * writer, enforcing epoch/config invariants and handling same-epoch repeat SPS/PPS safely.
+ */
+interface DecoderFeedState {
+  configuredEpoch: number;
+  configuredParams: Uint8Array | null;
+  awaitingKeyframe: boolean;
+}
+
+function feedVideoFrameToWebCodecs(
+  frame: VideoFrame,
+  state: DecoderFeedState,
+  writer: WritableStreamDefaultWriter<unknown>,
+  onError: (msg: string) => void,
+): void {
+  const isConfig = (frame.flags & FlagVideoConfig) !== 0;
+  const isKey = (frame.flags & FlagVideoKeyFrame) !== 0;
+
+  const sendConfig = (epoch: number, configBytes: Uint8Array) => {
+    const copy = new Uint8Array(configBytes.byteLength);
+    copy.set(configBytes);
+    state.configuredEpoch = epoch;
+    state.configuredParams = copy;
+    // WebCodecs H26xDecoder resets `#configured = false` on every `configuration`
+    // packet, so the next media chunk MUST be a keyframe.
+    state.awaitingKeyframe = true;
+    void writer.write({ type: "configuration", data: copy }).catch((err) => onError(String(err)));
+  };
+
+  if (isConfig) {
+    // Same-epoch identical repeat SPS/PPS (e.g. host emitting standalone config
+    // while already decoding that epoch) must NOT reset the decoder mid-GOP.
+    if (
+      frame.epoch === state.configuredEpoch &&
+      state.configuredParams !== null &&
+      bytesEqual(frame.annexb, state.configuredParams) &&
+      !state.awaitingKeyframe
+    ) {
+      return;
+    }
+    sendConfig(frame.epoch, frame.annexb);
+    return;
+  }
+
+  if (isKey) {
+    const { config, slices } = splitAnnexBParameterSets(frame.annexb);
+    const needsConfigure =
+      state.configuredEpoch !== frame.epoch ||
+      state.configuredParams === null ||
+      (config !== null && !bytesEqual(config, state.configuredParams));
+
+    if (needsConfigure && config !== null) {
+      sendConfig(frame.epoch, config);
+      if (slices.byteLength === 0) {
+        return;
+      }
+      state.awaitingKeyframe = false;
+      void writer
+        .write({
+          type: "data",
+          keyframe: true,
+          pts: frame.ptsUs,
+          data: slices,
+        })
+        .catch((err) => onError(String(err)));
+      return;
+    }
+
+    if (state.configuredParams === null) {
+      return;
+    }
+    state.awaitingKeyframe = false;
+    void writer
+      .write({
+        type: "data",
+        keyframe: true,
+        pts: frame.ptsUs,
+        data: slices.byteLength > 0 ? slices : frame.annexb,
+      })
+      .catch((err) => onError(String(err)));
+    return;
+  }
+
+  if (state.awaitingKeyframe || state.configuredParams === null) {
+    return;
+  }
+  void writer
+    .write({
+      type: "data",
+      keyframe: false,
+      pts: frame.ptsUs,
+      data: frame.annexb,
+    })
+    .catch((err) => onError(String(err)));
+}
+
+/**
+ * Standalone conformance verifier: decodes raw `device-slot-screen/1` wire
+ * record hex strings directly with `@yume-chan/scrcpy-decoder-webcodecs` in
+ * Chromium and returns the decoded dimensions, frame count, and center RGB.
+ */
+async function decodeConformanceVideoVectors(
+  wireHexRecords: string[],
+): Promise<VectorDecodeResult> {
+  const errors: string[] = [];
+  const canvas = document.createElement("canvas");
+  const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx2d) {
+    throw new Error("failed to create 2D canvas context for conformance decode");
+  }
+  let drawnFrames = 0;
+  let lastWidth = 0;
+  let lastHeight = 0;
+  let lastRGB: [number, number, number] | null = null;
+
+  const renderer = {
+    setSize(width: number, height: number) {
+      if (width > 0 && height > 0) {
+        lastWidth = width;
+        lastHeight = height;
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+      }
+    },
+    async draw(frame: globalThis.VideoFrame) {
+      const w = frame.displayWidth;
+      const h = frame.displayHeight;
+      this.setSize(w, h);
+      ctx2d.drawImage(frame, 0, 0, w, h);
+      const px = ctx2d.getImageData(Math.floor(w / 2), Math.floor(h / 2), 1, 1).data;
+      lastRGB = [px[0]!, px[1]!, px[2]!];
+      drawnFrames++;
+    },
+  };
+
+  const decoder = new WebCodecsVideoDecoder({
+    codec: CODEC_H264,
+    renderer,
+  });
+  const writer = decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>;
+  const feedState: DecoderFeedState = {
+    configuredEpoch: 0,
+    configuredParams: null,
+    awaitingKeyframe: true,
+  };
+
+  try {
+    for (const hex of wireHexRecords) {
+      const { record } = decodeRawRecord(hexToBytes(hex), 0);
+      const decoded = decodeRecord(record);
+      if (decoded.kind !== "video") {
+        throw new Error(`expected video record, got ${decoded.kind}`);
+      }
+      feedVideoFrameToWebCodecs(decoded.value, feedState, writer, (msg) => errors.push(msg));
+    }
+
+    // Wait briefly for WebCodecs async output callbacks to flush drawn frames.
+    const deadline = performance.now() + 5000;
+    while (drawnFrames < 2 && errors.length === 0 && performance.now() < deadline) {
+      await new Promise((r) => window.setTimeout(r, 20));
+    }
+    return {
+      width: lastWidth,
+      height: lastHeight,
+      decodedFrames: drawnFrames,
+      rgb: lastRGB,
+      errors,
+    };
+  } finally {
+    try {
+      writer.releaseLock();
+    } catch {
+      // ignore
+    }
+    decoder.dispose();
+  }
+}
+
 class ReferenceScreenConsumer {
   #ws: WebSocket;
   #decoder: WebCodecsVideoDecoder;
@@ -63,26 +267,30 @@ class ReferenceScreenConsumer {
 
   #pacer = new CreditPacer(() => performance.now());
   #creditTimer: number;
-  #nextInputId = 0;
-  #nextEchoNonce = 1;
+  #nextInputId = 0n;
+  #nextEchoNonce = 1n;
   #pendingEchoes = new Map<
-    number,
-    { sentAt: number; resolve: (res: { nonce: number; rttMs: number }) => void; reject: (err: Error) => void }
+    bigint,
+    { sentAt: number; resolve: (res: { nonce: string; rttMs: number }) => void; reject: (err: Error) => void }
   >();
 
   #hello: HelloMessage | null = null;
   #connected = false;
   #subscribed = false;
-  #configuredEpoch = 0;
-  #configuredParams: Uint8Array | null = null;
-  #awaitingKeyframe = true;
+  #feedState: DecoderFeedState = {
+    configuredEpoch: 0,
+    configuredParams: null,
+    awaitingKeyframe: true,
+  };
   #videoPackets = 0;
   #videoFrameCallbacks = 0;
+  #rafCallbacks = 0;
   #echoRttMs: number | null = null;
   #lastPixelRGB: [number, number, number] | null = null;
   #lastPointerDownAt: number | null = null;
+  #pointerDownSeq = 0;
   #lastFramePresentedAt: number | null = null;
-  #lastInputAck: AckMessage | null = null;
+  #lastInputAck: SerializedAckMessage | null = null;
   #end: EndMessage | null = null;
   #errors: string[] = [];
   #waiters: PendingMarkerWaiter[] = [];
@@ -178,6 +386,7 @@ class ReferenceScreenConsumer {
       videoPackets: this.#videoPackets,
       decodedFrames: this.#decoder.framesRendered,
       videoFrameCallbacks: this.#videoFrameCallbacks,
+      rafCallbacks: this.#rafCallbacks,
       echoRttMs: this.#echoRttMs,
       lastPixelRGB: this.#lastPixelRGB,
       lastPointerDownAt: this.#lastPointerDownAt,
@@ -219,7 +428,7 @@ class ReferenceScreenConsumer {
     return [data[0]!, data[1]!, data[2]!];
   }
 
-  measureEcho(): Promise<{ nonce: number; rttMs: number }> {
+  measureEcho(): Promise<{ nonce: string; rttMs: number }> {
     const nonce = this.#nextEchoNonce++;
     const sentAt = performance.now();
     return new Promise((resolve, reject) => {
@@ -233,7 +442,10 @@ class ReferenceScreenConsumer {
   }
 
   waitForPixelMarker(filter: PixelFilter, timeoutMs = 10_000): Promise<MarkerObservation> {
-    return this.#waitForMarker(filter, -Infinity, timeoutMs);
+    if (filter.afterNextPointerDown) {
+      return this.#waitForMarker(filter, -Infinity, this.#pointerDownSeq + 1, timeoutMs);
+    }
+    return this.#waitForMarker(filter, -Infinity, null, timeoutMs);
   }
 
   waitForNextMarkerAfterPointerDown(
@@ -241,7 +453,8 @@ class ReferenceScreenConsumer {
     timeoutMs = 10_000,
   ): Promise<MarkerObservation> {
     const minPresentedAt = this.#lastPointerDownAt ?? performance.now();
-    return this.#waitForMarker(filter, minPresentedAt, timeoutMs);
+    const reqSeq = this.#lastPointerDownAt !== null ? this.#pointerDownSeq : this.#pointerDownSeq + 1;
+    return this.#waitForMarker(filter, minPresentedAt, reqSeq, timeoutMs);
   }
 
   close(): void {
@@ -268,37 +481,18 @@ class ReferenceScreenConsumer {
   #waitForMarker(
     filter: PixelFilter,
     minPresentedAt: number,
+    requiredPointerDownSeq: number | null,
     timeoutMs: number,
   ): Promise<MarkerObservation> {
     return new Promise((resolve, reject) => {
-      // Check current rendered frame if it already satisfies minPresentedAt.
-      if (
-        this.#lastFramePresentedAt !== null &&
-        this.#lastFramePresentedAt >= minPresentedAt
-      ) {
-        const cur = this.samplePixel(filter.nx ?? 0.5, filter.ny ?? 0.5);
-        if (cur && matchesFilter(cur, filter)) {
-          resolve({
-            presentedAt: this.#lastFramePresentedAt,
-            pointerDownAt: this.#lastPointerDownAt,
-            pointerToDisplayedMs:
-              this.#lastPointerDownAt !== null
-                ? this.#lastFramePresentedAt - this.#lastPointerDownAt
-                : null,
-            rgb: cur,
-            videoFrameCallbacks: this.#videoFrameCallbacks,
-            mediaTime: null,
-          });
-          return;
-        }
-      }
-
+      // Never reuse a stale cached frame when waiting on a post-pointerdown
+      // marker transition; always resolve from a fresh frame callback!
       const timer = window.setTimeout(() => {
         const idx = this.#waiters.findIndex((w) => w.timer === timer);
         if (idx >= 0) this.#waiters.splice(idx, 1);
         reject(
           new Error(
-            `timed out waiting for pixel marker after ${timeoutMs}ms (lastRGB=${JSON.stringify(this.#lastPixelRGB)}, callbacks=${this.#videoFrameCallbacks})`,
+            `timed out waiting for pixel marker after ${timeoutMs}ms (lastRGB=${JSON.stringify(this.#lastPixelRGB)}, rvfc=${this.#videoFrameCallbacks}, raf=${this.#rafCallbacks})`,
           ),
         );
       }, timeoutMs);
@@ -306,6 +500,7 @@ class ReferenceScreenConsumer {
       this.#waiters.push({
         filter,
         minPresentedAt,
+        requiredPointerDownSeq,
         resolve,
         reject,
         timer,
@@ -319,7 +514,7 @@ class ReferenceScreenConsumer {
       const onFrame: VideoFrameRequestCallback = (now, metadata) => {
         if (this.#closed) return;
         this.#videoFrameCallbacks++;
-        this.#onPresentedFrame(now, metadata.mediaTime);
+        this.#onPresentedFrame(now, metadata.mediaTime, true);
         video.requestVideoFrameCallback(onFrame);
       };
       video.requestVideoFrameCallback(onFrame);
@@ -329,15 +524,15 @@ class ReferenceScreenConsumer {
     const onRaf = (now: number) => {
       if (this.#closed) return;
       if (this.#decoder.framesRendered > 0) {
-        this.#videoFrameCallbacks++;
-        this.#onPresentedFrame(now, null);
+        this.#rafCallbacks++;
+        this.#onPresentedFrame(now, null, false);
       }
       window.requestAnimationFrame(onRaf);
     };
     window.requestAnimationFrame(onRaf);
   }
 
-  #onPresentedFrame(presentedAt: number, mediaTime: number | null): void {
+  #onPresentedFrame(presentedAt: number, mediaTime: number | null, usedRVFC: boolean): void {
     const center = this.samplePixel(0.5, 0.5);
     if (!center) return;
     this.#lastPixelRGB = center;
@@ -346,6 +541,16 @@ class ReferenceScreenConsumer {
     if (this.#waiters.length > 0) {
       const remaining: PendingMarkerWaiter[] = [];
       for (const w of this.#waiters) {
+        if (w.requiredPointerDownSeq !== null) {
+          if (this.#pointerDownSeq < w.requiredPointerDownSeq) {
+            remaining.push(w);
+            continue;
+          }
+          if (this.#lastPointerDownAt === null || presentedAt < this.#lastPointerDownAt) {
+            remaining.push(w);
+            continue;
+          }
+        }
         if (presentedAt < w.minPresentedAt) {
           remaining.push(w);
           continue;
@@ -363,6 +568,8 @@ class ReferenceScreenConsumer {
               this.#lastPointerDownAt !== null ? presentedAt - this.#lastPointerDownAt : null,
             rgb,
             videoFrameCallbacks: this.#videoFrameCallbacks,
+            rafCallbacks: this.#rafCallbacks,
+            usedRequestVideoFrameCallback: usedRVFC,
             mediaTime,
           });
         } else {
@@ -409,7 +616,7 @@ class ReferenceScreenConsumer {
     const epochChanged = this.#hello !== null && this.#hello.epoch !== hello.epoch;
     this.#hello = hello;
     if (epochChanged) {
-      this.#awaitingKeyframe = true;
+      this.#feedState.awaitingKeyframe = true;
     }
     if (!this.#subscribed) {
       this.#subscribed = true;
@@ -444,78 +651,9 @@ class ReferenceScreenConsumer {
     this.#videoPackets++;
     this.#pacer.noteReceived(frame.seq);
     this.#flushStandaloneCredit();
-
-    const isConfig = (frame.flags & FlagVideoConfig) !== 0;
-    const isKey = (frame.flags & FlagVideoKeyFrame) !== 0;
-
-    if (isConfig) {
-      this.#feedConfiguration(frame.epoch, frame.annexb);
-      return;
-    }
-
-    if (isKey) {
-      const { config, slices } = splitAnnexBParameterSets(frame.annexb);
-      const needsConfigure =
-        this.#configuredEpoch !== frame.epoch ||
-        this.#configuredParams === null ||
-        (config !== null && !bytesEqual(config, this.#configuredParams));
-
-      if (needsConfigure && config !== null) {
-        this.#feedConfiguration(frame.epoch, config);
-        if (slices.byteLength === 0) {
-          return;
-        }
-        this.#awaitingKeyframe = false;
-        void this.#writer
-          .write({
-            type: "data",
-            keyframe: true,
-            pts: frame.ptsUs,
-            data: slices,
-          })
-          .catch((err) => this.#recordError(String(err)));
-        return;
-      }
-
-      if (this.#configuredParams === null) {
-        return;
-      }
-      this.#awaitingKeyframe = false;
-      void this.#writer
-        .write({
-          type: "data",
-          keyframe: true,
-          pts: frame.ptsUs,
-          data: slices.byteLength > 0 ? slices : frame.annexb,
-        })
-        .catch((err) => this.#recordError(String(err)));
-      return;
-    }
-
-    if (this.#awaitingKeyframe || this.#configuredParams === null) {
-      return;
-    }
-    void this.#writer
-      .write({
-        type: "data",
-        keyframe: false,
-        pts: frame.ptsUs,
-        data: frame.annexb,
-      })
-      .catch((err) => this.#recordError(String(err)));
-  }
-
-  #feedConfiguration(epoch: number, configBytes: Uint8Array): void {
-    const copy = new Uint8Array(configBytes.byteLength);
-    copy.set(configBytes);
-    this.#configuredEpoch = epoch;
-    this.#configuredParams = copy;
-    void this.#writer
-      .write({
-        type: "configuration",
-        data: copy,
-      })
-      .catch((err) => this.#recordError(String(err)));
+    feedVideoFrameToWebCodecs(frame, this.#feedState, this.#writer, (msg) =>
+      this.#recordError(msg),
+    );
   }
 
   #onAck(ack: AckMessage): void {
@@ -525,11 +663,11 @@ class ReferenceScreenConsumer {
         this.#pendingEchoes.delete(ack.echo_nonce);
         const rttMs = performance.now() - pending.sentAt;
         this.#echoRttMs = rttMs;
-        pending.resolve({ nonce: ack.echo_nonce, rttMs });
+        pending.resolve({ nonce: ack.echo_nonce.toString(10), rttMs });
       }
       return;
     }
-    this.#lastInputAck = ack;
+    this.#lastInputAck = serializeAck(ack);
     if (!ack.ok) {
       this.#recordError(`input ack failed (${ack.code ?? "unknown"}): ${ack.message ?? ""}`);
     }
@@ -539,7 +677,7 @@ class ReferenceScreenConsumer {
   #flushStandaloneCredit(): void {
     if (this.#ws.readyState !== WebSocket.OPEN) return;
     const seq = this.#pacer.takeStandalone();
-    if (seq !== null && seq > 0) {
+    if (seq !== null && seq > 0n) {
       this.#ws.send(encodeAckRecord({ seq, ok: true }));
     }
   }
@@ -562,6 +700,7 @@ class ReferenceScreenConsumer {
 
       if (action === "down") {
         this.#lastPointerDownAt = performance.now();
+        this.#pointerDownSeq++;
       }
       const id = ++this.#nextInputId;
       const creditSeq = this.#pacer.takePiggyback();
@@ -570,13 +709,13 @@ class ReferenceScreenConsumer {
         epoch: this.#hello.epoch,
         op: "touch",
         action,
-        pointer_id: ev.pointerId || 1,
+        pointer_id: BigInt(ev.pointerId || 1),
         x,
         y,
         width: this.#hello.width,
         height: this.#hello.height,
         pressure: action === "down" || action === "move" ? 1 : 0,
-        credit_seq: creditSeq > 0 ? creditSeq : undefined,
+        credit_seq: creditSeq > 0n ? creditSeq : undefined,
       });
       this.#ws.send(record);
     };
@@ -626,10 +765,23 @@ class ReferenceScreenConsumer {
       size: this.#hello ? `${this.#hello.width}x${this.#hello.height}` : null,
       videoPackets: this.#videoPackets,
       videoFrameCallbacks: this.#videoFrameCallbacks,
+      rafCallbacks: this.#rafCallbacks,
       rgb: this.#lastPixelRGB,
       errors: this.#errors.length,
     });
   }
+}
+
+function extractHashToken(): string {
+  const hash = window.location.hash.startsWith("#")
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const params = new URLSearchParams(hash);
+  const token = params.get("token") ?? "";
+  if (token) {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+  return token;
 }
 
 function boot(): void {
@@ -638,9 +790,11 @@ function boot(): void {
   if (!mount) {
     throw new Error("missing #screen-mount container");
   }
+  const token = extractHashToken();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const params = new URLSearchParams(window.location.search);
-  const wsUrl = params.get("ws") || `${proto}//${window.location.host}/ws`;
+  const wsUrl = token
+    ? `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`
+    : `${proto}//${window.location.host}/ws`;
 
   const consumer = new ReferenceScreenConsumer(wsUrl, mount, status);
   window.__dsScreen = {
@@ -651,6 +805,7 @@ function boot(): void {
       consumer.waitForPixelMarker(filter, timeoutMs),
     waitForNextMarkerAfterPointerDown: (filter: PixelFilter, timeoutMs?: number) =>
       consumer.waitForNextMarkerAfterPointerDown(filter, timeoutMs),
+    decodeConformanceVideoVectors,
     close: () => consumer.close(),
   };
 }

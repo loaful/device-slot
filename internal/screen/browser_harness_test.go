@@ -658,7 +658,11 @@ func TestScreenBrowserHarness(t *testing.T) {
 	}()
 
 	sockPath := strings.TrimSpace(os.Getenv("DEVICE_SLOT_SCREEN_HARNESS_SOCKET"))
-	if sockPath == "" {
+	if sockPath != "" {
+		if _, statErr := os.Lstat(sockPath); statErr == nil {
+			t.Fatalf("refusing to unlink pre-existing DEVICE_SLOT_SCREEN_HARNESS_SOCKET path %q", sockPath)
+		}
+	} else {
 		sockDir, err := os.MkdirTemp("/tmp", "ds-sb-")
 		if err != nil {
 			t.Fatalf("MkdirTemp: %v", err)

@@ -90,7 +90,26 @@ function bytesToHex(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
 }
 
-const vectors = JSON.parse(fs.readFileSync(VECTORS_PATH, "utf8")) as VectorFile;
+const BIGINT_PAYLOAD_FIELDS = new Set([
+  "id",
+  "seq",
+  "credit_seq",
+  "nonce",
+  "echo_nonce",
+  "pointer_id",
+]);
+
+function loadVectors(): VectorFile {
+  const raw = fs.readFileSync(VECTORS_PATH, "utf8");
+  return JSON.parse(raw, (key, value, ctx?: { source?: string }) => {
+    if (typeof value === "number" && BIGINT_PAYLOAD_FIELDS.has(key) && ctx?.source) {
+      return BigInt(ctx.source);
+    }
+    return value;
+  }) as VectorFile;
+}
+
+const vectors = loadVectors();
 
 test("wire constants match shared conformance vector file", () => {
   assert.equal(vectors.protocol, WIRE_PROTOCOL);
@@ -186,6 +205,18 @@ test("all invalid conformance vectors are strictly rejected", async (t) => {
   }
 });
 
+test("encoders reject negative, fractional, and out-of-range integer fields", () => {
+  assert.throws(() => encodeAckRecord({ seq: -1, ok: true }), WireError);
+  assert.throws(() => encodeAckRecord({ seq: 1.5, ok: true }), WireError);
+  assert.throws(() => encodeAckRecord({ seq: -1n, ok: true }), WireError);
+  assert.throws(() => encodeControlRecord({ op: "credit", rtt_ms: -5 }), WireError);
+  assert.throws(() => encodeControlRecord({ op: "credit", rtt_ms: 1.25 }), WireError);
+  assert.throws(
+    () => encodeInputRecord({ id: 1.5, epoch: 1, op: "touch" }),
+    WireError,
+  );
+});
+
 test("RecordFrameReader reassembles arbitrarily chunked multi-record streams", () => {
   const frames = vectors.valid_records.map((v) => hexToBytes(v.wire_hex));
   const combined = Buffer.concat(frames);
@@ -232,32 +263,35 @@ test("splitAnnexBParameterSets splits SPS+PPS from IDR for both 4-byte and 3-byt
   assert.equal(bytesToHex(split.config), cfg);
   assert.equal(bytesToHex(split.slices), idr3);
 
-  const deltaOnly = hexToBytes("00000001419a3815e012d8");
+  const deltaOnly = hexToBytes("00000001419a3817e012d8");
   const splitDelta = splitAnnexBParameterSets(deltaOnly);
   assert.equal(splitDelta.config, null);
-  assert.equal(bytesToHex(splitDelta.slices), "00000001419a3815e012d8");
+  assert.equal(bytesToHex(splitDelta.slices), "00000001419a3817e012d8");
 });
 
-test("CreditPacer caps standalone credits at 4/s and allows immediate piggyback", () => {
+test("CreditPacer caps standalone credits at 4/s and preserves >2^53 uint64 precision", () => {
   let now = 1000;
   const pacer = new CreditPacer(() => now);
+  const largeA = 9007199254740995n; // 2^53 + 3 (would round to ...996 in float64)
+  const largeB = 9007199254740997n;
+  const largeC = 9007199254740999n;
 
-  pacer.noteReceived(10n);
-  assert.equal(pacer.takeStandalone(), 10);
+  pacer.noteReceived(largeA);
+  assert.equal(pacer.takeStandalone(), largeA);
 
   // Within 250 ms cooldown, standalone returns null.
-  pacer.noteReceived(20n);
+  pacer.noteReceived(largeB);
   now += 100;
   assert.equal(pacer.takeStandalone(), null);
 
-  // Piggyback immediately takes cumulative seq 20.
-  assert.equal(pacer.takePiggyback(), 20);
+  // Piggyback immediately takes exact cumulative bigint without rounding.
+  assert.equal(pacer.takePiggyback(), largeB);
 
   // After cooldown, no new frames -> still null.
   now += 250;
   assert.equal(pacer.takeStandalone(), null);
 
-  // New frame after cooldown -> allowed.
-  pacer.noteReceived(25n);
-  assert.equal(pacer.takeStandalone(), 25);
+  // New frame after cooldown -> exact bigint allowed.
+  pacer.noteReceived(largeC);
+  assert.equal(pacer.takeStandalone(), largeC);
 });

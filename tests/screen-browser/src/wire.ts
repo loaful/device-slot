@@ -3,6 +3,8 @@
  *
  * Works identically in Node.js and browsers (no Node built-ins).
  * Mirrors `internal/screen/wire.go` and `docs/screen-wire.md`.
+ * Preserves full 64-bit integer precision (`bigint`) for all uint64/int64 wire
+ * fields (`seq`, `ptsUs`, `id`, `credit_seq`, `nonce`, `echo_nonce`, `pointer_id`).
  */
 
 export const WIRE_PROTOCOL = "device-slot-screen/1" as const;
@@ -31,6 +33,21 @@ export const STANDALONE_CREDIT_INTERVAL_MS = 1000 / MAX_STANDALONE_CREDITS_PER_S
 
 export type ScreenRights = "view" | "interact" | "debug";
 
+export type Uint64Input = bigint | number;
+export type Int64Input = bigint | number;
+
+const MAX_UINT64 = 0xffffffffffffffffn;
+const MIN_INT64 = -0x8000000000000000n;
+const MAX_INT64 = 0x7fffffffffffffffn;
+const MAX_UINT32 = 0xffffffff;
+const MAX_UINT16 = 0xffff;
+const MAX_UINT8 = 0xff;
+const MIN_INT32 = -0x80000000;
+const MAX_INT32 = 0x7fffffff;
+
+const UNSIGNED_INT_RE = /^(?:0|[1-9][0-9]*)$/;
+const SIGNED_INT_RE = /^-?(?:0|[1-9][0-9]*)$/;
+
 export interface HelloMessage {
   protocol: string;
   rights: ScreenRights | string;
@@ -52,12 +69,12 @@ export interface VideoFrame {
 }
 
 export interface InputMessage {
-  id: number;
+  id: bigint;
   epoch: number;
   op: string;
   scrcpy_opcode?: number;
   action?: string;
-  pointer_id?: number;
+  pointer_id?: bigint;
   x?: number;
   y?: number;
   width?: number;
@@ -71,24 +88,65 @@ export interface InputMessage {
   text?: string;
   h_scroll?: number;
   v_scroll?: number;
-  credit_seq?: number;
+  credit_seq?: bigint;
+}
+
+export interface InputMessageInput {
+  id: Uint64Input;
+  epoch: number;
+  op: string;
+  scrcpy_opcode?: number;
+  action?: string;
+  pointer_id?: Int64Input;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  pressure?: number;
+  action_button?: number;
+  buttons?: number;
+  keycode?: number;
+  repeat?: number;
+  meta_state?: number;
+  text?: string;
+  h_scroll?: number;
+  v_scroll?: number;
+  credit_seq?: Uint64Input;
 }
 
 export interface AckMessage {
-  id?: number;
-  seq?: number;
+  id?: bigint;
+  seq?: bigint;
   ok: boolean;
   code?: string;
   message?: string;
   coalesced?: boolean;
-  echo_nonce?: number;
+  echo_nonce?: bigint;
+}
+
+export interface AckMessageInput {
+  id?: Uint64Input;
+  seq?: Uint64Input;
+  ok: boolean;
+  code?: string;
+  message?: string;
+  coalesced?: boolean;
+  echo_nonce?: Uint64Input;
 }
 
 export interface ControlMessage {
   op: "stream" | "shot" | "credit" | "echo" | string;
   fresh?: boolean;
-  seq?: number;
-  nonce?: number;
+  seq?: bigint;
+  nonce?: bigint;
+  rtt_ms?: number;
+}
+
+export interface ControlMessageInput {
+  op: "stream" | "shot" | "credit" | "echo" | string;
+  fresh?: boolean;
+  seq?: Uint64Input;
+  nonce?: Uint64Input;
   rtt_ms?: number;
 }
 
@@ -316,13 +374,59 @@ const CONTROL_FIELDS = new Set(["op", "fresh", "seq", "nonce", "rtt_ms"]);
 
 const END_FIELDS = new Set(["code", "message"]);
 
-function parseStrictJSONObject(body: Uint8Array, allowed: Set<string>, label: string): Record<string, unknown> {
+const UINT64_JSON_FIELDS = new Set(["id", "seq", "credit_seq", "nonce", "echo_nonce"]);
+const INT64_JSON_FIELDS = new Set(["pointer_id"]);
+
+interface ReviverContext {
+  source?: string;
+}
+
+function parseStrictJSONObject(
+  body: Uint8Array,
+  allowed: Set<string>,
+  label: string,
+): Record<string, unknown> {
+  let text: string;
+  try {
+    text = textDecoder.decode(body);
+  } catch (err) {
+    throw new WireError(
+      `invalid UTF-8 in ${label} JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(textDecoder.decode(body));
+    const reviver = (key: string, value: unknown, context?: ReviverContext): unknown => {
+      if (typeof value === "number" && (UINT64_JSON_FIELDS.has(key) || INT64_JSON_FIELDS.has(key))) {
+        const src = context?.source ?? String(value);
+        if (UINT64_JSON_FIELDS.has(key)) {
+          if (!UNSIGNED_INT_RE.test(src)) {
+            throw new WireError(`field "${key}" must be an unsigned integer (got ${src})`);
+          }
+          const bi = BigInt(src);
+          if (bi < 0n || bi > MAX_UINT64) {
+            throw new WireError(`field "${key}" out of uint64 range (${src})`);
+          }
+          return bi;
+        }
+        if (!SIGNED_INT_RE.test(src)) {
+          throw new WireError(`field "${key}" must be a signed integer (got ${src})`);
+        }
+        const bi = BigInt(src);
+        if (bi < MIN_INT64 || bi > MAX_INT64) {
+          throw new WireError(`field "${key}" out of int64 range (${src})`);
+        }
+        return bi;
+      }
+      return value;
+    };
+    parsed = JSON.parse(text, reviver as (this: unknown, key: string, value: unknown) => unknown);
   } catch (err) {
+    if (err instanceof WireError) throw err;
     throw new WireError(`invalid ${label} JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
+
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new WireError(`${label} JSON body must be an object`);
   }
@@ -333,6 +437,63 @@ function parseStrictJSONObject(body: Uint8Array, allowed: Set<string>, label: st
     }
   }
   return obj;
+}
+
+/**
+ * Serializes a flat wire record object to UTF-8 JSON bytes, writing `bigint`
+ * values as lossless unquoted JSON integers while preserving exact key order.
+ */
+function encodeFlatJSONObject(entries: Array<[string, string | number | boolean | bigint]>): Uint8Array {
+  const parts: string[] = [];
+  for (const [key, val] of entries) {
+    const encodedVal = typeof val === "bigint" ? val.toString(10) : JSON.stringify(val);
+    parts.push(`${JSON.stringify(key)}:${encodedVal}`);
+  }
+  return textEncoder.encode(`{${parts.join(",")}}`);
+}
+
+function toUint64(v: Uint64Input, field: string): bigint {
+  if (typeof v === "bigint") {
+    if (v < 0n || v > MAX_UINT64) {
+      throw new WireError(`field "${field}" out of uint64 range (${v.toString()})`);
+    }
+    return v;
+  }
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) {
+    throw new WireError(
+      `field "${field}" must be a non-negative safe integer or bigint (got ${String(v)})`,
+    );
+  }
+  return BigInt(v);
+}
+
+function toInt64(v: Int64Input, field: string): bigint {
+  if (typeof v === "bigint") {
+    if (v < MIN_INT64 || v > MAX_INT64) {
+      throw new WireError(`field "${field}" out of int64 range (${v.toString()})`);
+    }
+    return v;
+  }
+  if (typeof v !== "number" || !Number.isSafeInteger(v)) {
+    throw new WireError(
+      `field "${field}" must be a safe integer or bigint (got ${String(v)})`,
+    );
+  }
+  return BigInt(v);
+}
+
+function checkUint(v: number, max: number, field: string): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > max) {
+    throw new WireError(`field "${field}" must be an integer in [0, ${max}] (got ${String(v)})`);
+  }
+  return v;
+}
+
+function checkInt32(v: number, field: string): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < MIN_INT32 || v > MAX_INT32) {
+    throw new WireError(`field "${field}" must be an int32 (got ${String(v)})`);
+  }
+  return v;
 }
 
 function asString(v: unknown, field: string, optional = false): string | undefined {
@@ -346,13 +507,57 @@ function asString(v: unknown, field: string, optional = false): string | undefin
   return v;
 }
 
-function asNumber(v: unknown, field: string, optional = false): number | undefined {
+function asUint(v: unknown, max: number, field: string, optional = false): number | undefined {
+  if (v === undefined) {
+    if (optional) return undefined;
+    return 0;
+  }
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > max) {
+    throw new WireError(`field "${field}" must be an integer in [0, ${max}]`);
+  }
+  return v;
+}
+
+function asInt32(v: unknown, field: string, optional = false): number | undefined {
+  if (v === undefined) {
+    if (optional) return undefined;
+    return 0;
+  }
+  if (typeof v !== "number" || !Number.isInteger(v) || v < MIN_INT32 || v > MAX_INT32) {
+    throw new WireError(`field "${field}" must be an int32`);
+  }
+  return v;
+}
+
+function asFloat(v: unknown, field: string, optional = false): number | undefined {
   if (v === undefined) {
     if (optional) return undefined;
     return 0;
   }
   if (typeof v !== "number" || !Number.isFinite(v)) {
     throw new WireError(`field "${field}" must be a finite number`);
+  }
+  return v;
+}
+
+function asUint64(v: unknown, field: string, optional = false): bigint | undefined {
+  if (v === undefined) {
+    if (optional) return undefined;
+    return 0n;
+  }
+  if (typeof v !== "bigint" || v < 0n || v > MAX_UINT64) {
+    throw new WireError(`field "${field}" must be a uint64`);
+  }
+  return v;
+}
+
+function asInt64(v: unknown, field: string, optional = false): bigint | undefined {
+  if (v === undefined) {
+    if (optional) return undefined;
+    return 0n;
+  }
+  if (typeof v !== "bigint" || v < MIN_INT64 || v > MAX_INT64) {
+    throw new WireError(`field "${field}" must be an int64`);
   }
   return v;
 }
@@ -374,15 +579,15 @@ export function decodeHelloBody(body: Uint8Array): HelloMessage {
     protocol: asString(obj.protocol, "protocol")!,
     rights: asString(obj.rights, "rights")!,
     codec: asString(obj.codec, "codec")!,
-    epoch: asNumber(obj.epoch, "epoch")!,
-    width: asNumber(obj.width, "width")!,
-    height: asNumber(obj.height, "height")!,
+    epoch: asUint(obj.epoch, MAX_UINT32, "epoch")!,
+    width: asUint(obj.width, MAX_UINT32, "width")!,
+    height: asUint(obj.height, MAX_UINT32, "height")!,
   };
   const devName = asString(obj.device_name, "device_name", true);
   if (devName !== undefined && devName !== "") {
     out.device_name = devName;
   }
-  const initCredits = asNumber(obj.initial_credits, "initial_credits", true);
+  const initCredits = asUint(obj.initial_credits, MAX_UINT32, "initial_credits", true);
   if (initCredits !== undefined && initCredits !== 0) {
     out.initial_credits = initCredits;
   }
@@ -390,21 +595,21 @@ export function decodeHelloBody(body: Uint8Array): HelloMessage {
 }
 
 export function encodeHelloRecord(msg: HelloMessage): Uint8Array {
-  const wire: Record<string, unknown> = {
-    protocol: msg.protocol,
-    rights: msg.rights,
-    codec: msg.codec,
-    epoch: msg.epoch,
-    width: msg.width,
-    height: msg.height,
-  };
+  const entries: Array<[string, string | number | boolean | bigint]> = [
+    ["protocol", msg.protocol],
+    ["rights", msg.rights],
+    ["codec", msg.codec],
+    ["epoch", checkUint(msg.epoch, MAX_UINT32, "epoch")],
+    ["width", checkUint(msg.width, MAX_UINT32, "width")],
+    ["height", checkUint(msg.height, MAX_UINT32, "height")],
+  ];
   if (msg.device_name) {
-    wire.device_name = msg.device_name;
+    entries.push(["device_name", msg.device_name]);
   }
   if (msg.initial_credits) {
-    wire.initial_credits = msg.initial_credits;
+    entries.push(["initial_credits", checkUint(msg.initial_credits, MAX_UINT32, "initial_credits")]);
   }
-  return encodeRawRecord(RecordType.Hello, textEncoder.encode(JSON.stringify(wire)));
+  return encodeRawRecord(RecordType.Hello, encodeFlatJSONObject(entries));
 }
 
 export function decodeVideoBody(body: Uint8Array): VideoFrame {
@@ -425,11 +630,11 @@ export function decodeVideoBody(body: Uint8Array): VideoFrame {
 export function encodeVideoRecord(frame: VideoFrame): Uint8Array {
   const body = new Uint8Array(VIDEO_HEADER_BYTES + frame.annexb.byteLength);
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
-  dv.setUint32(0, frame.epoch >>> 0, false);
-  dv.setBigUint64(4, frame.seq, false);
-  dv.setBigUint64(12, frame.ptsUs, false);
-  dv.setUint8(20, frame.flags & 0xff);
-  dv.setUint32(21, frame.captureAgeMs >>> 0, false);
+  dv.setUint32(0, checkUint(frame.epoch, MAX_UINT32, "epoch"), false);
+  dv.setBigUint64(4, toUint64(frame.seq, "seq"), false);
+  dv.setBigUint64(12, toUint64(frame.ptsUs, "ptsUs"), false);
+  dv.setUint8(20, checkUint(frame.flags, MAX_UINT8, "flags"));
+  dv.setUint32(21, checkUint(frame.captureAgeMs, MAX_UINT32, "captureAgeMs"), false);
   body.set(frame.annexb, VIDEO_HEADER_BYTES);
   return encodeRawRecord(RecordType.Video, body);
 }
@@ -437,71 +642,79 @@ export function encodeVideoRecord(frame: VideoFrame): Uint8Array {
 export function decodeInputBody(body: Uint8Array): InputMessage {
   const obj = parseStrictJSONObject(body, INPUT_FIELDS, "input");
   const out: InputMessage = {
-    id: asNumber(obj.id, "id")!,
-    epoch: asNumber(obj.epoch, "epoch")!,
+    id: asUint64(obj.id, "id")!,
+    epoch: asUint(obj.epoch, MAX_UINT32, "epoch")!,
     op: asString(obj.op, "op")!,
   };
-  const scrcpyOpcode = asNumber(obj.scrcpy_opcode, "scrcpy_opcode", true);
+  const scrcpyOpcode = asUint(obj.scrcpy_opcode, MAX_UINT8, "scrcpy_opcode", true);
   if (scrcpyOpcode !== undefined) out.scrcpy_opcode = scrcpyOpcode;
   const action = asString(obj.action, "action", true);
   if (action) out.action = action;
-  const pointerID = asNumber(obj.pointer_id, "pointer_id", true);
-  if (pointerID) out.pointer_id = pointerID;
-  const x = asNumber(obj.x, "x", true);
+  const pointerID = asInt64(obj.pointer_id, "pointer_id", true);
+  if (pointerID !== undefined && pointerID !== 0n) out.pointer_id = pointerID;
+  const x = asInt32(obj.x, "x", true);
   if (x) out.x = x;
-  const y = asNumber(obj.y, "y", true);
+  const y = asInt32(obj.y, "y", true);
   if (y) out.y = y;
-  const width = asNumber(obj.width, "width", true);
+  const width = asUint(obj.width, MAX_UINT16, "width", true);
   if (width) out.width = width;
-  const height = asNumber(obj.height, "height", true);
+  const height = asUint(obj.height, MAX_UINT16, "height", true);
   if (height) out.height = height;
-  const pressure = asNumber(obj.pressure, "pressure", true);
+  const pressure = asFloat(obj.pressure, "pressure", true);
   if (pressure) out.pressure = pressure;
-  const actionButton = asNumber(obj.action_button, "action_button", true);
+  const actionButton = asInt32(obj.action_button, "action_button", true);
   if (actionButton) out.action_button = actionButton;
-  const buttons = asNumber(obj.buttons, "buttons", true);
+  const buttons = asInt32(obj.buttons, "buttons", true);
   if (buttons) out.buttons = buttons;
-  const keycode = asNumber(obj.keycode, "keycode", true);
+  const keycode = asInt32(obj.keycode, "keycode", true);
   if (keycode) out.keycode = keycode;
-  const repeat = asNumber(obj.repeat, "repeat", true);
+  const repeat = asInt32(obj.repeat, "repeat", true);
   if (repeat) out.repeat = repeat;
-  const metaState = asNumber(obj.meta_state, "meta_state", true);
+  const metaState = asInt32(obj.meta_state, "meta_state", true);
   if (metaState) out.meta_state = metaState;
   const text = asString(obj.text, "text", true);
   if (text) out.text = text;
-  const hScroll = asNumber(obj.h_scroll, "h_scroll", true);
+  const hScroll = asFloat(obj.h_scroll, "h_scroll", true);
   if (hScroll) out.h_scroll = hScroll;
-  const vScroll = asNumber(obj.v_scroll, "v_scroll", true);
+  const vScroll = asFloat(obj.v_scroll, "v_scroll", true);
   if (vScroll) out.v_scroll = vScroll;
-  const creditSeq = asNumber(obj.credit_seq, "credit_seq", true);
-  if (creditSeq) out.credit_seq = creditSeq;
+  const creditSeq = asUint64(obj.credit_seq, "credit_seq", true);
+  if (creditSeq !== undefined && creditSeq !== 0n) out.credit_seq = creditSeq;
   return out;
 }
 
-export function encodeInputRecord(msg: InputMessage): Uint8Array {
-  const wire: Record<string, unknown> = {
-    id: msg.id,
-    epoch: msg.epoch,
-    op: msg.op,
-  };
-  if (msg.scrcpy_opcode !== undefined) wire.scrcpy_opcode = msg.scrcpy_opcode;
-  if (msg.action) wire.action = msg.action;
-  if (msg.pointer_id) wire.pointer_id = msg.pointer_id;
-  if (msg.x) wire.x = msg.x;
-  if (msg.y) wire.y = msg.y;
-  if (msg.width) wire.width = msg.width;
-  if (msg.height) wire.height = msg.height;
-  if (msg.pressure) wire.pressure = msg.pressure;
-  if (msg.action_button) wire.action_button = msg.action_button;
-  if (msg.buttons) wire.buttons = msg.buttons;
-  if (msg.keycode) wire.keycode = msg.keycode;
-  if (msg.repeat) wire.repeat = msg.repeat;
-  if (msg.meta_state) wire.meta_state = msg.meta_state;
-  if (msg.text) wire.text = msg.text;
-  if (msg.h_scroll) wire.h_scroll = msg.h_scroll;
-  if (msg.v_scroll) wire.v_scroll = msg.v_scroll;
-  if (msg.credit_seq) wire.credit_seq = msg.credit_seq;
-  return encodeRawRecord(RecordType.Input, textEncoder.encode(JSON.stringify(wire)));
+export function encodeInputRecord(msg: InputMessageInput): Uint8Array {
+  const entries: Array<[string, string | number | boolean | bigint]> = [
+    ["id", toUint64(msg.id, "id")],
+    ["epoch", checkUint(msg.epoch, MAX_UINT32, "epoch")],
+    ["op", msg.op],
+  ];
+  if (msg.scrcpy_opcode !== undefined) {
+    entries.push(["scrcpy_opcode", checkUint(msg.scrcpy_opcode, MAX_UINT8, "scrcpy_opcode")]);
+  }
+  if (msg.action) entries.push(["action", msg.action]);
+  if (msg.pointer_id !== undefined) {
+    const pid = toInt64(msg.pointer_id, "pointer_id");
+    if (pid !== 0n) entries.push(["pointer_id", pid]);
+  }
+  if (msg.x) entries.push(["x", checkInt32(msg.x, "x")]);
+  if (msg.y) entries.push(["y", checkInt32(msg.y, "y")]);
+  if (msg.width) entries.push(["width", checkUint(msg.width, MAX_UINT16, "width")]);
+  if (msg.height) entries.push(["height", checkUint(msg.height, MAX_UINT16, "height")]);
+  if (msg.pressure) entries.push(["pressure", msg.pressure]);
+  if (msg.action_button) entries.push(["action_button", checkInt32(msg.action_button, "action_button")]);
+  if (msg.buttons) entries.push(["buttons", checkInt32(msg.buttons, "buttons")]);
+  if (msg.keycode) entries.push(["keycode", checkInt32(msg.keycode, "keycode")]);
+  if (msg.repeat) entries.push(["repeat", checkInt32(msg.repeat, "repeat")]);
+  if (msg.meta_state) entries.push(["meta_state", checkInt32(msg.meta_state, "meta_state")]);
+  if (msg.text) entries.push(["text", msg.text]);
+  if (msg.h_scroll) entries.push(["h_scroll", msg.h_scroll]);
+  if (msg.v_scroll) entries.push(["v_scroll", msg.v_scroll]);
+  if (msg.credit_seq !== undefined) {
+    const cs = toUint64(msg.credit_seq, "credit_seq");
+    if (cs !== 0n) entries.push(["credit_seq", cs]);
+  }
+  return encodeRawRecord(RecordType.Input, encodeFlatJSONObject(entries));
 }
 
 export function decodeAckBody(body: Uint8Array): AckMessage {
@@ -509,31 +722,40 @@ export function decodeAckBody(body: Uint8Array): AckMessage {
   const out: AckMessage = {
     ok: asBoolean(obj.ok, "ok")!,
   };
-  const id = asNumber(obj.id, "id", true);
-  if (id) out.id = id;
-  const seq = asNumber(obj.seq, "seq", true);
-  if (seq) out.seq = seq;
+  const id = asUint64(obj.id, "id", true);
+  if (id !== undefined && id !== 0n) out.id = id;
+  const seq = asUint64(obj.seq, "seq", true);
+  if (seq !== undefined && seq !== 0n) out.seq = seq;
   const code = asString(obj.code, "code", true);
   if (code) out.code = code;
   const message = asString(obj.message, "message", true);
   if (message) out.message = message;
   const coalesced = asBoolean(obj.coalesced, "coalesced", true);
   if (coalesced) out.coalesced = coalesced;
-  const echoNonce = asNumber(obj.echo_nonce, "echo_nonce", true);
-  if (echoNonce) out.echo_nonce = echoNonce;
+  const echoNonce = asUint64(obj.echo_nonce, "echo_nonce", true);
+  if (echoNonce !== undefined && echoNonce !== 0n) out.echo_nonce = echoNonce;
   return out;
 }
 
-export function encodeAckRecord(msg: AckMessage): Uint8Array {
-  const wire: Record<string, unknown> = {};
-  if (msg.id) wire.id = msg.id;
-  if (msg.seq) wire.seq = msg.seq;
-  wire.ok = Boolean(msg.ok);
-  if (msg.code) wire.code = msg.code;
-  if (msg.message) wire.message = msg.message;
-  if (msg.coalesced) wire.coalesced = true;
-  if (msg.echo_nonce) wire.echo_nonce = msg.echo_nonce;
-  return encodeRawRecord(RecordType.Ack, textEncoder.encode(JSON.stringify(wire)));
+export function encodeAckRecord(msg: AckMessageInput): Uint8Array {
+  const entries: Array<[string, string | number | boolean | bigint]> = [];
+  if (msg.id !== undefined) {
+    const id = toUint64(msg.id, "id");
+    if (id !== 0n) entries.push(["id", id]);
+  }
+  if (msg.seq !== undefined) {
+    const seq = toUint64(msg.seq, "seq");
+    if (seq !== 0n) entries.push(["seq", seq]);
+  }
+  entries.push(["ok", Boolean(msg.ok)]);
+  if (msg.code) entries.push(["code", msg.code]);
+  if (msg.message) entries.push(["message", msg.message]);
+  if (msg.coalesced) entries.push(["coalesced", true]);
+  if (msg.echo_nonce !== undefined) {
+    const nonce = toUint64(msg.echo_nonce, "echo_nonce");
+    if (nonce !== 0n) entries.push(["echo_nonce", nonce]);
+  }
+  return encodeRawRecord(RecordType.Ack, encodeFlatJSONObject(entries));
 }
 
 export function decodeControlBody(body: Uint8Array): ControlMessage {
@@ -543,24 +765,28 @@ export function decodeControlBody(body: Uint8Array): ControlMessage {
   };
   const fresh = asBoolean(obj.fresh, "fresh", true);
   if (fresh) out.fresh = fresh;
-  const seq = asNumber(obj.seq, "seq", true);
-  if (seq) out.seq = seq;
-  const nonce = asNumber(obj.nonce, "nonce", true);
-  if (nonce) out.nonce = nonce;
-  const rttMs = asNumber(obj.rtt_ms, "rtt_ms", true);
+  const seq = asUint64(obj.seq, "seq", true);
+  if (seq !== undefined && seq !== 0n) out.seq = seq;
+  const nonce = asUint64(obj.nonce, "nonce", true);
+  if (nonce !== undefined && nonce !== 0n) out.nonce = nonce;
+  const rttMs = asUint(obj.rtt_ms, MAX_UINT32, "rtt_ms", true);
   if (rttMs) out.rtt_ms = rttMs;
   return out;
 }
 
-export function encodeControlRecord(msg: ControlMessage): Uint8Array {
-  const wire: Record<string, unknown> = {
-    op: msg.op,
-  };
-  if (msg.fresh) wire.fresh = true;
-  if (msg.seq) wire.seq = msg.seq;
-  if (msg.nonce) wire.nonce = msg.nonce;
-  if (msg.rtt_ms) wire.rtt_ms = msg.rtt_ms;
-  return encodeRawRecord(RecordType.Control, textEncoder.encode(JSON.stringify(wire)));
+export function encodeControlRecord(msg: ControlMessageInput): Uint8Array {
+  const entries: Array<[string, string | number | boolean | bigint]> = [["op", msg.op]];
+  if (msg.fresh) entries.push(["fresh", true]);
+  if (msg.seq !== undefined) {
+    const seq = toUint64(msg.seq, "seq");
+    if (seq !== 0n) entries.push(["seq", seq]);
+  }
+  if (msg.nonce !== undefined) {
+    const nonce = toUint64(msg.nonce, "nonce");
+    if (nonce !== 0n) entries.push(["nonce", nonce]);
+  }
+  if (msg.rtt_ms) entries.push(["rtt_ms", checkUint(msg.rtt_ms, MAX_UINT32, "rtt_ms")]);
+  return encodeRawRecord(RecordType.Control, encodeFlatJSONObject(entries));
 }
 
 export function decodeEndBody(body: Uint8Array): EndMessage {
@@ -574,11 +800,9 @@ export function decodeEndBody(body: Uint8Array): EndMessage {
 }
 
 export function encodeEndRecord(msg: EndMessage): Uint8Array {
-  const wire: Record<string, unknown> = {
-    code: msg.code,
-  };
-  if (msg.message) wire.message = msg.message;
-  return encodeRawRecord(RecordType.End, textEncoder.encode(JSON.stringify(wire)));
+  const entries: Array<[string, string | number | boolean | bigint]> = [["code", msg.code]];
+  if (msg.message) entries.push(["message", msg.message]);
+  return encodeRawRecord(RecordType.End, encodeFlatJSONObject(entries));
 }
 
 export function decodeRecord(raw: RawRecord): DecodedRecord {
@@ -668,6 +892,7 @@ export function bytesEqual(a: Uint8Array | null, b: Uint8Array | null): boolean 
 /**
  * Caller-side credit pacer enforcing <= 4 standalone credit messages/second
  * while allowing immediate zero-cost piggybacking on input messages.
+ * Preserves lossless `bigint` uint64 sequence numbers.
  */
 export class CreditPacer {
   #receivedSeq = 0n;
@@ -685,14 +910,14 @@ export class CreditPacer {
     }
   }
 
-  takePiggyback(): number {
+  takePiggyback(): bigint {
     if (this.#receivedSeq > this.#lastSentSeq) {
       this.#lastSentSeq = this.#receivedSeq;
     }
-    return Number(this.#receivedSeq);
+    return this.#receivedSeq;
   }
 
-  takeStandalone(): number | null {
+  takeStandalone(): bigint | null {
     if (this.#receivedSeq <= this.#lastSentSeq) {
       return null;
     }
@@ -702,6 +927,6 @@ export class CreditPacer {
     }
     this.#lastSentSeq = this.#receivedSeq;
     this.#lastStandaloneMs = now;
-    return Number(this.#receivedSeq);
+    return this.#receivedSeq;
   }
 }

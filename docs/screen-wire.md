@@ -29,7 +29,7 @@ Every record on the wire uses the following big-endian framing:
 - **Minimum length:** `1` (`length == 0` MUST be rejected).
 - **Maximum record length (`maxWireRecordBytes`):** `8 * 1024 * 1024 + 64` (`8,388,672` bytes). Any record with `length > 8,388,672` MUST be rejected.
 - **Non-video body cap (`maxControlRecordBody`):** For every `type != 0x02` (`RecordVideo`), `len(body)` (`length - 1`) MUST be `<= 65,536` (`64 * 1024`) bytes. Larger non-video records MUST be rejected.
-- **Strict JSON decoding:** All JSON record bodies (`0x01`, `0x03`, `0x04`, `0x05`, `0x06`) are UTF-8 JSON objects decoded with unknown fields rejected (matching Go `json.Decoder.DisallowUnknownFields()`). Trailing malformed JSON or non-object payloads MUST be rejected.
+- **Strict JSON decoding:** All JSON record bodies (`0x01`, `0x03`, `0x04`, `0x05`, `0x06`) are UTF-8 JSON objects decoded with unknown fields rejected (matching Go `json.Decoder.DisallowUnknownFields()`). Unsigned integer fields (`uint32`/`uint64`) MUST reject negative or fractional values, signed integer fields MUST reject fractional values, and 64-bit integer fields (`id`, `seq`, `credit_seq`, `nonce`, `echo_nonce`, `pointer_id`) MUST preserve full 64-bit integer precision (e.g., `BigInt` in JavaScript/TypeScript rather than IEEE-754 `Number`). Consumers SHOULD also reject top-level `null`, non-object payloads, and trailing tokens after the JSON object.
 
 ## 3. Record Types
 
@@ -72,7 +72,7 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 | `width` | uint32 | yes | Active display width in pixels |
 | `height` | uint32 | yes | Active display height in pixels |
 | `device_name` | string | no | Sanitized device label (omitted when empty) |
-| `initial_credits` | uint32 | no | Initial in-flight video frame window (omitted or `0` on mid-stream epoch updates) |
+| `initial_credits` | uint32 | no | Baseline initial credit window advertised in the connect `hello` (`16` by default; omitted or `0` on mid-stream epoch updates). Note: upon `op: "stream"`, the subscriber's actual initial wire credit window is computed from `targetFPS` via `max(16, ceil(0.25 * targetFPS * 1.5))` (e.g., `23` at 60 fps direct, `16` at 20 fps relay) and resized when `rtt_ms` is reported. |
 
 ### 4.2 `RecordVideo` (`0x02`, `h2c`, Binary)
 
@@ -167,7 +167,7 @@ An input `RecordAck{id, ok: true}` means the host has written the encoded contro
 | `op` | Fields | Behavior |
 |---|---|---|
 | `"stream"` | — | Subscribes connection to live video stream. Replays current contiguous cached GOP immediately if it fits within the credit window; otherwise triggers rate-limited host `RESET_VIDEO` (`<= 1/s`) and delivers from the next keyframe. (`fresh` is accepted on the JSON schema but applies only to `"shot"`.) |
-| `"shot"` | `fresh` (optional bool) | Requests one current-epoch cached GOP (`FlagVideoSnapshot` set on each frame) followed by `RecordEnd{code: "ok"}`. When `fresh: true` or cache is invalid, triggers rate-limited host `RESET_VIDEO` and waits for a fresh-epoch keyframe. |
+| `"shot"` | `fresh` (optional bool) | Requests one current-epoch cached GOP (`FlagVideoSnapshot` set on each frame) followed by `RecordEnd{code: "ok"}`. When `fresh: false` and the cache is invalid, triggers rate-limited host `RESET_VIDEO` and completes on the next keyframe (including a same-epoch IDR if one arrives before the reset). When `fresh: true`, triggers rate-limited host `RESET_VIDEO` and waits strictly for a keyframe with `epoch >= current_epoch + 1`. |
 | `"credit"` | `seq` (optional uint64), `rtt_ms` (optional uint32) | Advances cumulative video credit (`seq`) and/or updates the subscriber's RTT-sized wire credit window (`rtt_ms`). |
 | `"echo"` | `nonce` (uint64) | Host immediately replies with `RecordAck{ok: true, echo_nonce: nonce}` for authenticated RTT measurement. |
 
@@ -210,7 +210,7 @@ See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts
 
 ## 6. Flow Control & Credit Semantics
 
-- **Separate queues:** The host keeps a shallow per-subscriber producer queue (`4` frames) strictly separate from the RTT-sized wire credit window (`min = 4`, `default = 16`, `max = 120`).
+- **Separate queues:** The host keeps a shallow per-subscriber producer queue (`4` frames) strictly separate from the RTT-sized wire credit window (`min = 4`, `default = 16`, `max = 120`). Before `rtt_ms` is reported, a live subscriber initializes its window to `clamp(max(16, ceil(0.25 * targetFPS * 1.5)), 4, 120)` (`23` at 60 fps, `16` at 20 fps).
 - **RTT sizing:** After subscribing, a streaming client SHOULD measure RTT with `RecordControl{op: "echo", nonce}` and report it via `RecordControl{op: "credit", rtt_ms}`. The host sizes the window as `clamp(ceil((rtt + 250ms) * targetFPS * 1.5), 4, 120)`.
 - **Cumulative credits:** Video frames are charged to the wire credit window on send. Clients return cumulative `seq` credits via:
   1. `RecordInput.credit_seq` (piggybacked on input messages; zero extra frames), or
@@ -218,23 +218,32 @@ See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts
 - **Clamping:** Credits above the host's `lastSentSeq` are clamped to `lastSentSeq`; a client cannot pre-credit unsent frames.
 - **Backpressure recovery:** When the wire credit window or producer queue is exceeded, the host drops queued video frames, marks the subscriber `awaitingKeyframe`, sends a rate-limited host `RESET_VIDEO` (`<= 1/s`), and resumes on the next keyframe once credit space opens.
 
-## 7. Error Codes
+## 7. Error Codes & Transport Failure Semantics
+
+### 7.1 Transport-level Framing vs. JSON Record Errors
+
+- **Framing violations** (length `0`, length `> 8,388,672`, non-video body `> 65,536`, truncated reads): the host closes the connection directly without sending `RecordAck`.
+- **Malformed `c2h` `RecordAck` JSON:** silently ignored by the host (`server.go`).
+- **Malformed `c2h` `RecordInput` or `RecordControl` JSON:** the host replies with `RecordAck{ok: false, code: "invalid_input"}`.
+- **Unknown `c2h` record type or unknown `control.op`:** the host replies with `RecordAck{ok: false, code: "service_not_allowed"}`.
+
+### 7.2 Wire `RecordAck.code` and `RecordEnd.code` Values
 
 `RecordAck.code` (when `ok: false`) and `RecordEnd.code` (when not `"ok"`) reuse the closed `device-slot` error code enum (`internal/envelope/envelope.go`):
 
-| Code | Typical Occurrence |
-|---|---|
-| `"ok"` | Normal `RecordEnd` completion of a `shot` request |
-| `"invalid_input"` | Malformed JSON, unknown JSON field, non-monotonic `input.id`, out-of-bounds coordinates, invalid action/keycode, empty or >300 B text |
-| `"service_not_allowed"` | Input on `"view"` rights, disallowed `op` or `scrcpy_opcode`, unknown control op or record type |
-| `"superseded"` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry) |
-| `"preempted"` | Lease revoked or preempted by host owner; zero further host writes occur after barrier |
-| `"lease_expired"` | Lease TTL expired or session closed cleanly |
-| `"slot_offline"` | Device disconnected or `scrcpy-server` video stream ended unexpectedly |
-| `"screen_budget_exhausted"` | Screen channel reached byte or frame budget ceiling; lease stays active |
-| `"cleanup_pending"` | Device-side teardown could not be confirmed; slot parked until reconciled |
-| `"capability_unsupported"` | Protocol version mismatch or invalid rights tier |
-| `"internal"` | Unexpected host or transport error |
+| Code | Wire Surface | Typical Occurrence |
+|---|---|---|
+| `"ok"` | `RecordEnd` | Normal completion of a `shot` request |
+| `"invalid_input"` | `RecordAck` | Malformed `input`/`control` JSON, unknown JSON field, negative/fractional unsigned integer, non-monotonic `input.id`, out-of-bounds coordinates, invalid action/keycode, empty or >300 B text |
+| `"service_not_allowed"` | `RecordAck` | Input on `"view"` rights, disallowed `op` or `scrcpy_opcode`, unknown `control.op`, or unknown `c2h` record type |
+| `"superseded"` | `RecordAck` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry) |
+| `"preempted"` | `RecordEnd`, `RecordAck` | Lease revoked or preempted by host owner; zero further host writes occur after barrier |
+| `"lease_expired"` | `RecordEnd`, `RecordAck` | Lease TTL expired or session closed cleanly |
+| `"slot_offline"` | `RecordEnd` | Device disconnected or `scrcpy-server` video stream ended unexpectedly |
+| `"screen_budget_exhausted"` | `RecordEnd` | Screen channel reached byte or frame budget ceiling; lease stays active |
+| `"internal"` | `RecordEnd`, `RecordAck` | Unexpected host or transport error |
+
+Note: `capability_unsupported` (protocol mismatch or invalid rights tier) and `cleanup_pending` (unconfirmed device teardown / parked slot) are host/CLI lifecycle errors returned by `StartSession`, `Dial`, or post-`RecordEnd` teardown (`CloseWithReason`); they do not normally arrive as mid-stream `RecordEnd.code` values on an already-established session.
 
 ## 8. Conformance Vectors
 

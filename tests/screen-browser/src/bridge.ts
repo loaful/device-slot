@@ -3,20 +3,28 @@
  * reference WebCodecs consumer to an existing `device-slot` `screen.sock`
  * AF_UNIX socket.
  *
- * Strictly binds loopback (`127.0.0.1` only). Usable both programmatically
- * (Playwright E2E tests) and as a standalone CLI (Goal 05 real-device Direction B
- * browser acceptance runs):
+ * Security hardening (test-only loopback bridge):
+ *   - Strictly binds `127.0.0.1` only.
+ *   - Enforces exact `Host: 127.0.0.1:<port>` on every HTTP request and WS upgrade.
+ *   - Mints a per-instance 256-bit random session token; `/ws` upgrade requires
+ *     BOTH exact `Origin: http://127.0.0.1:<port>` AND constant-time matching
+ *     `token` before dialing `screen.sock`.
+ *   - `/healthz` returns strictly `{"ok":true}` without exposing filesystem paths.
+ *
+ * Usable both programmatically (Playwright E2E tests) and as a standalone CLI
+ * (Goal 05 real-device Direction B browser acceptance runs):
  *
  *   node dist/src/bridge.js --socket /path/to/screen.sock [--port 0]
  *   DEVICE_SLOT_SCREEN_SOCKET=/path/to/screen.sock node dist/src/bridge.js
  */
 
+import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { RecordFrameReader, encodeRawRecord, type RecordTypeValue } from "./wire.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -62,11 +70,25 @@ export interface BridgeOptions {
 }
 
 export interface RunningBridge {
+  /** Authenticated page URL carrying the per-instance token in the URL fragment (`#token=...`). */
   url: string;
+  /** Origin (`http://127.0.0.1:<port>`). */
+  origin: string;
+  /** Authenticated WebSocket URL (`ws://127.0.0.1:<port>/ws?token=...`). */
   wsUrl: string;
+  /** Per-instance 256-bit hex session token. */
+  token: string;
   port: number;
   socketPath: string;
   close: () => Promise<void>;
+}
+
+function timingSafeTokenEqual(got: string | null, expected: string): boolean {
+  if (!got) return false;
+  const a = Buffer.from(got, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.byteLength !== b.byteLength) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export async function startLoopbackBridge(opts: BridgeOptions): Promise<RunningBridge> {
@@ -75,38 +97,93 @@ export async function startLoopbackBridge(opts: BridgeOptions): Promise<RunningB
   }
   const bundlePath = opts.bundlePath ?? DEFAULT_BUNDLE_PATH;
   const bundleSource = fs.readFileSync(bundlePath, "utf8");
+  const token = crypto.randomBytes(32).toString("hex");
 
   const activeSockets = new Set<net.Socket>();
   const activeWs = new Set<WebSocket>();
+  let expectedHost = "";
+  let expectedOrigin = "";
 
   const server = http.createServer((req, res) => {
-    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.headers.host !== expectedHost) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("forbidden host");
+      return;
+    }
+    const reqUrl = new URL(req.url ?? "/", expectedOrigin);
+    const commonHeaders = {
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    };
+
     if (reqUrl.pathname === "/" || reqUrl.pathname === "/index.html") {
       res.writeHead(200, {
+        ...commonHeaders,
         "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src ws://${expectedHost}; frame-ancestors 'none'`,
       });
       res.end(INDEX_HTML);
       return;
     }
     if (reqUrl.pathname === "/consumer.js") {
       res.writeHead(200, {
+        ...commonHeaders,
         "Content-Type": "application/javascript; charset=utf-8",
-        "Cache-Control": "no-store",
       });
       res.end(bundleSource);
       return;
     }
     if (reqUrl.pathname === "/healthz") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, socket: opts.socketPath }));
+      res.writeHead(200, {
+        ...commonHeaders,
+        "Content-Type": "application/json",
+      });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
-    res.writeHead(404);
+    res.writeHead(404, commonHeaders);
     res.end("not found");
   });
 
-  const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 256 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+
+  server.on("upgrade", (req, socket, head) => {
+    const rejectUpgrade = (status: number, text: string) => {
+      socket.write(
+        `HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${text}`,
+      );
+      socket.destroy();
+    };
+
+    if (req.headers.host !== expectedHost) {
+      rejectUpgrade(403, "Forbidden Host");
+      return;
+    }
+    if (req.headers.origin !== expectedOrigin) {
+      rejectUpgrade(403, "Forbidden Origin");
+      return;
+    }
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", expectedOrigin);
+    } catch {
+      rejectUpgrade(400, "Bad Request");
+      return;
+    }
+    if (reqUrl.pathname !== "/ws") {
+      rejectUpgrade(404, "Not Found");
+      return;
+    }
+    if (!timingSafeTokenEqual(reqUrl.searchParams.get("token"), token)) {
+      rejectUpgrade(401, "Unauthorized");
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  });
 
   wss.on("connection", (ws) => {
     activeWs.add(ws);
@@ -185,8 +262,10 @@ export async function startLoopbackBridge(opts: BridgeOptions): Promise<RunningB
     throw new Error("unexpected server address");
   }
   const boundPort = addr.port;
-  const url = `http://127.0.0.1:${boundPort}/`;
-  const wsUrl = `ws://127.0.0.1:${boundPort}/ws`;
+  expectedHost = `127.0.0.1:${boundPort}`;
+  expectedOrigin = `http://${expectedHost}`;
+  const url = `${expectedOrigin}/#token=${token}`;
+  const wsUrl = `ws://${expectedHost}/ws?token=${token}`;
 
   let closing: Promise<void> | null = null;
   const close = (): Promise<void> => {
@@ -216,7 +295,9 @@ export async function startLoopbackBridge(opts: BridgeOptions): Promise<RunningB
 
   return {
     url,
+    origin: expectedOrigin,
     wsUrl,
+    token,
     port: boundPort,
     socketPath: opts.socketPath,
     close,
@@ -266,9 +347,10 @@ if (isMain) {
   process.stdout.write(
     JSON.stringify({
       url: bridge.url,
+      origin: bridge.origin,
       ws_url: bridge.wsUrl,
+      token: bridge.token,
       port: bridge.port,
-      socket: bridge.socketPath,
     }) + "\n",
   );
 

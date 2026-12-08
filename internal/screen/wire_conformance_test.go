@@ -2,12 +2,18 @@ package screen
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adbproto"
+	"github.com/loaful/device-slot/internal/envelope"
 )
 
 type wireVectorFile struct {
@@ -303,5 +309,82 @@ func TestWireConformanceInvalidVectors(t *testing.T) {
 				t.Fatalf("unknown invalid vector kind %q", tc.Kind)
 			}
 		})
+	}
+}
+
+func TestWireConformanceUnknownRecordTypeReturnsServiceNotAllowed(t *testing.T) {
+	vf := loadWireVectors(t)
+	var unknownWire []byte
+	for _, tc := range vf.InvalidRecords {
+		if tc.Name == "unknown_record_type_0xff" {
+			var err error
+			unknownWire, err = hex.DecodeString(tc.WireHex)
+			if err != nil {
+				t.Fatalf("decode wire_hex: %v", err)
+			}
+			break
+		}
+	}
+	if len(unknownWire) == 0 {
+		t.Fatal("unknown_record_type_0xff vector not found")
+	}
+
+	fake := startFakeUpstreamADB(t, "fake-unknown-type")
+	bridge := newTestBridge(t, fake, adbproto.Policy{Profile: adbproto.ProfileFull}, "lease-unknown-type", 1)
+	defer bridge.Revoke(envelope.CodeLeaseExpired)
+
+	sess, err := StartSession(context.Background(), SessionConfig{
+		Bridge:   bridge,
+		StateDir: t.TempDir(),
+		Rights:   RightsInteract,
+		Path:     PathDirect,
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	sockDir, err := os.MkdirTemp("/tmp", "ds-wt-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	srv, err := StartSocketServer(SocketServerConfig{
+		Session:            sess,
+		ExplicitSocketPath: filepath.Join(sockDir, "screen.sock"),
+	})
+	if err != nil {
+		t.Fatalf("StartSocketServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	conn, err := net.DialTimeout("unix", srv.SocketPath(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial screen.sock: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	helloRec, err := ReadRawRecord(conn)
+	if err != nil || helloRec.Type != RecordHello {
+		t.Fatalf("expected initial hello, got type=0x%02x err=%v", helloRec.Type, err)
+	}
+	if _, err := conn.Write(unknownWire); err != nil {
+		t.Fatalf("write unknown record: %v", err)
+	}
+	ackRec, err := ReadRawRecord(conn)
+	if err != nil {
+		t.Fatalf("read ack for unknown record: %v", err)
+	}
+	if ackRec.Type != RecordAck {
+		t.Fatalf("expected RecordAck, got type 0x%02x", ackRec.Type)
+	}
+	var ack AckMessage
+	if err := DecodeJSONRecord(ackRec.Body, &ack); err != nil {
+		t.Fatalf("decode ack: %v", err)
+	}
+	if ack.OK || ack.Code != envelope.CodeServiceNotAllowed {
+		t.Fatalf("expected service_not_allowed ack, got %+v", ack)
 	}
 }
