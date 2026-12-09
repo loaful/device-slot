@@ -108,6 +108,35 @@ func leaseIDFromLocalSocketPath(stateDir, sockPath string) string {
 	return filepath.Base(dir)
 }
 
+// leaseIDFromBorrowSocketPath returns <id> when sockPath matches a borrow
+// session's ephemeral socket path `/tmp/ds-brw-<rand>/leases/<id>/screen.sock`.
+// The caller must still prove ownership through the hold's owner-private bctl
+// socket before binding the lease.
+func leaseIDFromBorrowSocketPath(sockPath string) string {
+	dir, name := filepath.Split(filepath.Clean(sockPath))
+	if name != "screen.sock" {
+		return ""
+	}
+	leaseDir := filepath.Clean(dir)
+	leaseID := filepath.Base(leaseDir)
+	if leaseID == "" || leaseID == "." || leaseID == string(filepath.Separator) || sanitize.Check(sanitize.ID, leaseID) != "" {
+		return ""
+	}
+	leasesDir := filepath.Dir(leaseDir)
+	if filepath.Base(leasesDir) != "leases" {
+		return ""
+	}
+	rootDir := filepath.Dir(leasesDir)
+	rootBase := filepath.Base(rootDir)
+	if !strings.HasPrefix(rootBase, "ds-brw-") || len(rootBase) <= len("ds-brw-") {
+		return ""
+	}
+	if filepath.Dir(rootDir) != "/tmp" {
+		return ""
+	}
+	return leaseID
+}
+
 func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *screenUILease {
 	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
 	if err != nil {
@@ -117,8 +146,12 @@ func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *s
 	leaseID := screenUILeaseCandidate(env, in, stateDir)
 	if leaseID == "" {
 		// --socket (or DEVICE_SLOT_SCREEN_SOCKET) alone: a local lease's own
-		// socket path names its lease; the same path and owner checks follow.
+		// socket path or a borrow --hold's `/tmp/ds-brw-*` socket path names
+		// its candidate lease; the same local/bctl proof and owner checks follow.
 		leaseID = leaseIDFromLocalSocketPath(stateDir, sockPath)
+		if leaseID == "" {
+			leaseID = leaseIDFromBorrowSocketPath(sockPath)
+		}
 	}
 	if leaseID == "" || sanitize.Check(sanitize.ID, leaseID) != "" {
 		return nil
