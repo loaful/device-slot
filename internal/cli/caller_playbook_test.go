@@ -276,6 +276,179 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 	}
 }
 
+// TestCallerPlaybookTwoLinkTableAndScreenUI verifies D6 and F12 in SKILL.md:
+// the 3-row "two links, two people" table and Rules copy, minimum-privilege
+// preview rights, view/interact readiness without data.adb_server_socket,
+// and runnable view / info / screen ui (--socket + --lease + --no-open) examples.
+func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
+	playbook := skill.Doc[strings.Index(skill.Doc, "## Remote Caller playbook"):strings.Index(skill.Doc, "## Local iOS")]
+	rulesIdx := strings.Index(playbook, "### Rules")
+	troubleIdx := strings.Index(playbook, "### Troubleshooting and errors")
+	if rulesIdx < 0 || troubleIdx < 0 || !(rulesIdx < troubleIdx) {
+		t.Fatalf("missing Rules/Troubleshooting sections (rules=%d trouble=%d)", rulesIdx, troubleIdx)
+	}
+	fastPath := playbook[:rulesIdx]
+	rulesSec := playbook[rulesIdx:troubleIdx]
+
+	// Parse the 3-row link table in Step 3.
+	tableAnchor := strings.Index(fastPath, "**Two links, two people.**")
+	if tableAnchor < 0 {
+		t.Fatal("Remote Caller fast path lacks the **Two links, two people.** table")
+	}
+	var tableLines []string
+	for _, line := range strings.Split(fastPath[tableAnchor:], "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "|") {
+			tableLines = append(tableLines, trimmed)
+		} else if len(tableLines) > 0 {
+			break
+		}
+	}
+	if len(tableLines) != 5 {
+		t.Fatalf("expected header + separator + 3 link rows (5 lines), got %d:\n%s", len(tableLines), strings.Join(tableLines, "\n"))
+	}
+	splitRow := func(row string) []string {
+		raw := strings.Split(strings.Trim(row, "|"), "|")
+		out := make([]string, len(raw))
+		for i, c := range raw {
+			out[i] = strings.TrimSpace(c)
+		}
+		return out
+	}
+	rows := [][]string{splitRow(tableLines[2]), splitRow(tableLines[3]), splitRow(tableLines[4])}
+	for i, cols := range rows {
+		if len(cols) != 3 {
+			t.Fatalf("table row %d has %d columns, want 3: %q", i, len(cols), cols)
+		}
+	}
+
+	// Row 1: web_url -> phone owner, 1:1 private chat; Caller must not click owner launch button.
+	if !strings.Contains(rows[0][0], "`lend_link.web_url`") || !strings.Contains(rows[0][0], "https://.../open#...") {
+		t.Errorf("row 1 link = %q, want lend_link.web_url", rows[0][0])
+	}
+	if !strings.Contains(rows[0][1], "Phone owner") || !strings.Contains(rows[0][1], "1:1") {
+		t.Errorf("row 1 recipient = %q, want Phone owner 1:1", rows[0][1])
+	}
+	for _, want := range []string{"must NOT click the owner launch button", "native host connection", "passive page"} {
+		if !strings.Contains(rows[0][2], want) {
+			t.Errorf("row 1 rule lacks %q: %q", want, rows[0][2])
+		}
+	}
+
+	// Row 2: direct_url -> phone owner fallback.
+	if !strings.Contains(rows[1][0], "`lend_link.direct_url`") || !strings.Contains(rows[1][0], "device-slot://lend?") {
+		t.Errorf("row 2 link = %q, want lend_link.direct_url", rows[1][0])
+	}
+	if !strings.Contains(rows[1][1], "Phone owner") {
+		t.Errorf("row 2 recipient = %q, want Phone owner", rows[1][1])
+	}
+	if !strings.Contains(rows[1][2], "did not launch the native app") {
+		t.Errorf("row 2 rule lacks native-launch fallback condition: %q", rows[1][2])
+	}
+
+	// Row 3: screen ui -> Caller ONLY, own browser on the same machine.
+	if !strings.Contains(rows[2][0], "`screen ui`") || !strings.Contains(rows[2][0], "http://127.0.0.1:<port>/#boot=") {
+		t.Errorf("row 3 link = %q, want screen ui loopback URL", rows[2][0])
+	}
+	if !strings.Contains(rows[2][1], "Caller ONLY") || !strings.Contains(rows[2][1], "same machine") {
+		t.Errorf("row 3 recipient = %q, want Caller ONLY on the same machine", rows[2][1])
+	}
+	for _, want := range []string{"Single-use loopback", "never share", "remote executor", "127.0.0.1"} {
+		if !strings.Contains(rows[2][2], want) {
+			t.Errorf("row 3 rule lacks %q: %q", want, rows[2][2])
+		}
+	}
+
+	// Rules section reiterates the two-link boundary.
+	for _, want := range []string{
+		"**Two links, two people.**",
+		"`lend_link.web_url`",
+		"`lend_link.direct_url`",
+		"phone owner",
+		"`screen ui`",
+		"Caller ONLY",
+		"127.0.0.1",
+		"remote executor",
+	} {
+		if !strings.Contains(rulesSec, want) {
+			t.Errorf("Rules section lacks %q", want)
+		}
+	}
+
+	// Minimum-privilege preview rights and F12 view/interact readiness rule.
+	for _, want := range []string{
+		"`--rights view`",
+		"`--rights interact`",
+		"`--rights debug`",
+		"`--rights info`",
+		"`info` has no screen preview",
+		"Under `view` or `interact`, readiness uses `data.device_slot_screen_socket`",
+		"does NOT require `data.adb_server_socket`",
+		"omit `--no-open`",
+	} {
+		if !strings.Contains(fastPath, want) {
+			t.Errorf("Remote Caller fast path lacks %q", want)
+		}
+	}
+
+	// Rendered view example executes cleanly through sh and borrow --dry-run.
+	const wantBroker = "https://turn-selected.example.com/slot"
+	viewArgs := playbookExample(t, "<!-- playbook-view-example -->", "borrow", nil, map[string]string{
+		"DEVICE_SLOT_BROKER": wantBroker,
+	})
+	viewDry := append(append([]string(nil), viewArgs...), "--dry-run")
+	code, out, errOut := runNativeCLI(t, shortCLIDir(t, "ds-view-ex-"), shortCLIDir(t, "ds-view-home-"), nil, viewDry[1:]...)
+	if code != 0 || !strings.Contains(out, `"rights":"view"`) || !strings.Contains(out, `"hold":true`) ||
+		!strings.Contains(out, `"dry_run":true`) || !strings.Contains(out, `"broker":"`+wantBroker+`"`) {
+		t.Fatalf("playbook view example dry-run failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Rendered info example executes cleanly through sh and borrow --dry-run.
+	infoArgs := playbookExample(t, "<!-- playbook-info-example -->", "borrow", map[string]string{
+		"<ttl>": "5m",
+	}, map[string]string{
+		"DEVICE_SLOT_BROKER": wantBroker,
+	})
+	infoDry := make([]string, 0, len(infoArgs)+1)
+	inserted := false
+	for _, a := range infoArgs[1:] {
+		if a == "--" && !inserted {
+			infoDry = append(infoDry, "--dry-run")
+			inserted = true
+		}
+		infoDry = append(infoDry, a)
+	}
+	if !inserted {
+		t.Fatalf("playbook info example lacks -- separator: %q", infoArgs)
+	}
+	code, out, errOut = runNativeCLI(t, shortCLIDir(t, "ds-info-ex-"), shortCLIDir(t, "ds-info-home-"), nil, infoDry...)
+	if code != 0 || !strings.Contains(out, `"rights":"info"`) || !strings.Contains(out, `"dry_run":true`) ||
+		!strings.Contains(out, `"broker":"`+wantBroker+`"`) {
+		t.Fatalf("playbook info example dry-run failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Rendered screen ui example passes both --socket and --lease (plus --no-open)
+	// and passes screen ui --dry-run.
+	const (
+		wantSock  = "/tmp/ds-brw-example/leases/sl-example1/screen.sock"
+		wantLease = "sl-example1"
+	)
+	uiArgs := playbookExample(t, "<!-- playbook-screen-ui-example -->", "screen", nil, map[string]string{
+		"DEVICE_SLOT_SCREEN_SOCKET": wantSock,
+		"DEVICE_SLOT_LEASE":         wantLease,
+	})
+	wantUIArgs := []string{"--json", "screen", "ui", "--socket", wantSock, "--lease", wantLease, "--no-open"}
+	if strings.Join(uiArgs, "\x00") != strings.Join(wantUIArgs, "\x00") {
+		t.Fatalf("playbook screen ui example argv = %q, want %q", uiArgs, wantUIArgs)
+	}
+	uiDry := append(append([]string(nil), uiArgs[1:]...), "--dry-run")
+	code, out, errOut = runNativeCLI(t, shortCLIDir(t, "ds-ui-ex-"), shortCLIDir(t, "ds-ui-home-"), nil, uiDry...)
+	if code != 0 || !strings.Contains(out, `"dry_run":true`) || !strings.Contains(out, `"socket":"`+wantSock+`"`) ||
+		!strings.Contains(out, `"opened":false`) {
+		t.Fatalf("playbook screen ui example dry-run failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
 // TestCallerPlaybookNamesRealErrorCodes keeps the playbook's error branches
 // in step with the envelope's closed code table: every backticked name at the
 // head of an Errors entry must be a code.
