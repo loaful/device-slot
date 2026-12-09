@@ -229,6 +229,93 @@ func TestLendUIUnattendedPreGrantPickerPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("timeout_measured_from_poll_arrival_across_full_wait_long_poll", func(t *testing.T) {
+		const timeout = 180 * time.Millisecond
+		const longWait = 90 * time.Millisecond
+		srv, err := lendui.Start(lendui.Config{
+			Prompt: testConsentPromptForPolicy(),
+			UnattendedPicker: &lendui.UnattendedPickerPolicy{
+				Enabled: true,
+				Timeout: timeout,
+			},
+			LongPollMaxWait: longWait,
+			Now:             func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		launchURL, _ := srv.MintLaunchURL()
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, launchURL, srv.Host()))
+		snap := fetchStateSnapshot(t, client, srv, tok, 0)
+
+		pollStart := time.Now()
+		snap = fetchStateSnapshot(t, client, srv, tok, snap.Version)
+		if snap.Phase != lendui.PhasePending {
+			t.Fatalf("long-poll returned phase=%q, want pending", snap.Phase)
+		}
+		if pollDur := time.Since(pollStart); pollDur < 70*time.Millisecond {
+			t.Fatalf("expected full-wait long-poll (~90ms), got %v", pollDur)
+		}
+
+		// No more polls: cancel must fire ~180ms from pollStart (NOT 90ms+180ms = 270ms).
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		dec, err := srv.WaitDecision(ctx)
+		if err != nil || dec.Selection.Action != lend.ActionCancel {
+			t.Fatalf("WaitDecision = (%+v, %v), want ActionCancel", dec, err)
+		}
+		totalFromArrival := time.Since(pollStart)
+		if totalFromArrival < 140*time.Millisecond || totalFromArrival >= 245*time.Millisecond {
+			t.Fatalf("unattended cancel fired %v after poll arrival, want ~180ms in [140ms, 245ms) (not double-counting longPollMaxWait)", totalFromArrival)
+		}
+	})
+
+	t.Run("timeout_measured_from_poll_arrival_across_mid_poll_disconnect", func(t *testing.T) {
+		const timeout = 180 * time.Millisecond
+		srv, err := lendui.Start(lendui.Config{
+			Prompt: testConsentPromptForPolicy(),
+			UnattendedPicker: &lendui.UnattendedPickerPolicy{
+				Enabled: true,
+				Timeout: timeout,
+			},
+			LongPollMaxWait: 600 * time.Millisecond,
+			Now:             func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		launchURL, _ := srv.MintLaunchURL()
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, launchURL, srv.Host()))
+		snap := fetchStateSnapshot(t, client, srv, tok, 0)
+
+		pollStart := time.Now()
+		reqCtx, reqCancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
+		defer reqCancel()
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.Origin()+"/api/state?wait_version="+jsonNumber(snap.Version), nil)
+		req.Header.Set(lendui.HeaderSessionToken, tok)
+		if resp, derr := client.Do(req); derr == nil {
+			resp.Body.Close()
+		}
+
+		// After mid-poll disconnect at ~70ms, cancel must fire ~180ms from pollStart (NOT 70ms+180ms = 250ms).
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		dec, err := srv.WaitDecision(ctx)
+		if err != nil || dec.Selection.Action != lend.ActionCancel {
+			t.Fatalf("WaitDecision after disconnect = (%+v, %v), want ActionCancel", dec, err)
+		}
+		totalFromArrival := time.Since(pollStart)
+		if totalFromArrival < 140*time.Millisecond || totalFromArrival >= 235*time.Millisecond {
+			t.Fatalf("unattended cancel after disconnect fired %v from poll arrival, want ~180ms in [140ms, 235ms)", totalFromArrival)
+		}
+	})
+
 	t.Run("post_grant_never_cancels_when_polls_stop", func(t *testing.T) {
 		const timeout = 90 * time.Millisecond
 		srv, err := lendui.Start(lendui.Config{

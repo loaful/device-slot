@@ -2,11 +2,13 @@ package lend_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,6 +132,53 @@ func TestOutgoingOfferLockDistinctFromOwnerRIDDedupLock(t *testing.T) {
 	}
 	if err := lend.CheckNotOwnInvitation(stateDir, rid); err != nil {
 		t.Fatalf("owner rid lock triggered CheckNotOwnInvitation: %v", err)
+	}
+}
+
+func TestOutgoingOfferLockConcurrentCleanupProbeReacquire(t *testing.T) {
+	stateDir := t.TempDir()
+	rid := "1234567890abcdef1234567890abcdef"
+
+	var stop atomic.Bool
+	var probeErr atomic.Value
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if _, err := lend.IsOutgoingOfferActive(stateDir, rid); err != nil {
+					probeErr.CompareAndSwap(nil, err)
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+
+	for i := 0; i < 30; i++ {
+		rel, err := lend.AcquireOutgoingOfferLock(context.Background(), stateDir, rid)
+		if err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("iter %d AcquireOutgoingOfferLock: %v", i, err)
+		}
+		active, err := lend.IsOutgoingOfferActive(stateDir, rid)
+		if err != nil || !active {
+			rel()
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("iter %d while held: active=(%v, %v), want (true, nil)", i, active, err)
+		}
+		rel()
+	}
+	stop.Store(true)
+	wg.Wait()
+	if err, _ := probeErr.Load().(error); err != nil {
+		t.Fatalf("concurrent IsOutgoingOfferActive failed: %v", err)
+	}
+	if active, err := lend.IsOutgoingOfferActive(stateDir, rid); err != nil || active {
+		t.Fatalf("after concurrent churn: active=(%v, %v), want (false, nil)", active, err)
 	}
 }
 
@@ -477,6 +526,179 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		}
 		if got := callerDials.Load(); got < 4 {
 			t.Fatalf("expected >=4 caller dials across 429 + 409 re-entry, got %d", got)
+		}
+	})
+
+	t.Run("retry_after_overflow_and_huge_digits_clamp_to_max", func(t *testing.T) {
+		var hdr atomic.Value
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "host" {
+					w.Header().Set("Retry-After", hdr.Load().(string))
+					http.Error(w, "rate limited", http.StatusTooManyRequests)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, val := range []string{"9223372037", "99999999999999999999999999"} {
+			hdr.Store(val)
+			_, derr := lend.DialLendHost(context.Background(), sec.Invitation(), []string{brokerURL}, time.Now(), nil)
+			ae := envelope.As(derr)
+			if ae.Code != envelope.CodeBrokerRateLimited {
+				t.Fatalf("Retry-After=%s code=%s, want %s", val, ae.Code, envelope.CodeBrokerRateLimited)
+			}
+			det, _ := ae.Details.(map[string]any)
+			ms, _ := det["retry_after_ms"].(int64)
+			if ms != 2000 {
+				t.Fatalf("Retry-After=%s retry_after_ms=%d, want 2000 (clamped max)", val, ms)
+			}
+		}
+	})
+
+	t.Run("caller_reentry_429_without_retry_after_uses_default_floor", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		dropFirst := make(chan struct{})
+		var callerDials atomic.Int32
+		var t429, tAfter429 atomic.Int64
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "caller" {
+					n := callerDials.Add(1)
+					switch n {
+					case 1:
+						ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+							CompressionMode:    websocket.CompressionDisabled,
+							InsecureSkipVerify: true,
+						})
+						if err != nil {
+							return
+						}
+						defer ws.CloseNow()
+						select {
+						case <-dropFirst:
+							_ = ws.Close(websocket.StatusGoingAway, "recycle")
+						case <-ctx.Done():
+						}
+						return
+					case 2:
+						// No Retry-After header: must apply defaultRateLimitRetryAfter (250ms) floor, not 5ms initial backoff.
+						t429.Store(time.Now().UnixNano())
+						http.Error(w, "rate limited", http.StatusTooManyRequests)
+						return
+					case 3:
+						tAfter429.Store(time.Now().UnixNano())
+						next.ServeHTTP(w, r)
+						return
+					default:
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitingCh := make(chan struct{}, 8)
+		offer, err := lend.NewCallerOffer(sec, lend.RightsInfo, 5*time.Minute, "", lend.CallerOfferOptions{
+			OnWaiting:               func() { waitingCh <- struct{}{} },
+			ReconnectInitialBackoff: 5 * time.Millisecond,
+			ReconnectMaxBackoff:     350 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_, _ = offer.WaitForGrant(ctx, nil)
+		}()
+
+		<-waitingCh
+		close(dropFirst)
+		select {
+		case <-waitingCh:
+		case <-ctx.Done():
+			t.Fatal("caller did not recover after 429 without Retry-After")
+		}
+		waited := time.Duration(tAfter429.Load() - t429.Load())
+		if waited < 200*time.Millisecond || waited > 600*time.Millisecond {
+			t.Fatalf("caller 429 wait without Retry-After = %v, want in [200ms, 600ms] (default 250ms floor)", waited)
+		}
+	})
+
+	t.Run("host_worker_cancel_during_429_backoff_returns_context_canceled", func(t *testing.T) {
+		var dials atomic.Int32
+		firstDialed := make(chan struct{}, 1)
+		_, brokerURL := startLoopbackBroker(t, nil, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/v1/lend") && r.URL.Query().Get("role") == "host" {
+					dials.Add(1)
+					select {
+					case firstDialed <- struct{}{}:
+					default:
+					}
+					w.Header().Set("Retry-After", "2")
+					http.Error(w, "rate limited", http.StatusTooManyRequests)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				StateDir:                t.TempDir(),
+				ConfiguredBrokers:       []string{brokerURL},
+				RateLimitMaxRetries:     2,
+				RateLimitInitialBackoff: 500 * time.Millisecond,
+				RateLimitMaxBackoff:     1 * time.Second,
+				DiscoverDevices:         func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+				DialUpstream: func(context.Context) (net.Conn, error) {
+					return nil, envelope.New(envelope.CodeAdbUnavailable, "unused")
+				},
+				StartControl: func(string, string, uint64, func(envelope.Code) error) (lend.ControlHandle, error) {
+					return noopControlHandle{}, nil
+				},
+				Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
+					return lend.ConsentSelection{Action: lend.ActionCancel}, nil
+				}),
+			})
+			errCh <- werr
+		}()
+
+		select {
+		case <-firstDialed:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for first 429 host dial")
+		}
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+
+		select {
+		case werr := <-errCh:
+			if !errors.Is(werr, context.Canceled) {
+				t.Fatalf("RunWorker cancelled during 429 backoff returned %v, want context.Canceled", werr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunWorker did not return promptly on cancel during 429 backoff")
+		}
+		if got := dials.Load(); got != 1 {
+			t.Fatalf("cancelled 429 backoff dials = %d, want 1", got)
 		}
 	})
 }

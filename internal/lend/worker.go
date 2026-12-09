@@ -1299,9 +1299,18 @@ func dialLendHostWithRateLimitBackoff(
 		if offerDL != nil && offerDL.IsExpired() {
 			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 		}
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		ws, err := DialLendHost(ctx, inv, cfg.ConfiguredBrokers, cfg.now(), cfg.HTTPClient)
 		if err == nil {
 			return ws, nil
+		}
+		if offerDL != nil && offerDL.IsExpired() {
+			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
 		}
 		ae := envelope.As(err)
 		if ae.Code != envelope.CodeBrokerRateLimited || attempt >= maxRetries {
@@ -1329,7 +1338,7 @@ func dialLendHostWithRateLimitBackoff(
 			if offerDL != nil && offerDL.IsExpired() {
 				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 			}
-			return nil, err
+			return nil, ctx.Err()
 		case <-timer.C:
 		}
 		if backoff < maxBackoff {

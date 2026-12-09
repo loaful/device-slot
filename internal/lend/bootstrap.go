@@ -322,6 +322,18 @@ func NewLendDataDialer(brokerURL, dataRouteID string, httpClient *http.Client) (
 	}, nil
 }
 
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseRetryAfterBounded(raw string, now time.Time, maxWait time.Duration) time.Duration {
 	if maxWait <= 0 {
 		maxWait = maxRateLimitRetryAfter
@@ -330,9 +342,23 @@ func parseRetryAfterBounded(raw string, now time.Time, maxWait time.Duration) ti
 	if raw == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(raw); err == nil {
+	if isASCIIDigits(raw) {
+		maxSecs := int64(maxWait / time.Second)
+		if maxWait%time.Second != 0 {
+			maxSecs++
+		}
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return maxWait
+			}
+			return 0
+		}
 		if secs <= 0 {
 			return 0
+		}
+		if secs >= maxSecs {
+			return maxWait
 		}
 		d := time.Duration(secs) * time.Second
 		if d > maxWait {
@@ -356,6 +382,20 @@ func parseRetryAfterBounded(raw string, now time.Time, maxWait time.Duration) ti
 	return 0
 }
 
+func rateLimitRetryAfter(resp *http.Response, now time.Time, maxWait time.Duration) time.Duration {
+	if maxWait <= 0 {
+		maxWait = maxRateLimitRetryAfter
+	}
+	var ra time.Duration
+	if resp != nil {
+		ra = parseRetryAfterBounded(resp.Header.Get("Retry-After"), now, maxWait)
+	}
+	if ra <= 0 {
+		ra = min(defaultRateLimitRetryAfter, maxWait)
+	}
+	return ra
+}
+
 func mapLendDialError(role string, resp *http.Response, err error, now time.Time) error {
 	var envErr *envelope.Error
 	if errors.As(err, &envErr) {
@@ -370,10 +410,7 @@ func mapLendDialError(role string, resp *http.Response, err error, now time.Time
 			// and never use "busy"/"繁忙" wording (v0.7.0 spec D5.3).
 			return envelope.New(envelope.CodeLendRouteOccupied, "another connection is already handling this lend invitation route (role=%s, status 409)", role)
 		case http.StatusTooManyRequests:
-			retryAfter := parseRetryAfterBounded(resp.Header.Get("Retry-After"), now, maxRateLimitRetryAfter)
-			if retryAfter <= 0 {
-				retryAfter = defaultRateLimitRetryAfter
-			}
+			retryAfter := rateLimitRetryAfter(resp, now, maxRateLimitRetryAfter)
 			return envelope.New(
 				envelope.CodeBrokerRateLimited,
 				"relay broker is at capacity or rate-limiting lend %s connections (status 429)",
@@ -1610,7 +1647,7 @@ func (o *CallerOffer) dialCallerForAttempt(
 		}
 		wait := jitteredBackoff(backoff)
 		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-			if ra := parseRetryAfterBounded(resp.Header.Get("Retry-After"), o.now(), maxBackoff); ra > wait {
+			if ra := rateLimitRetryAfter(resp, o.now(), maxBackoff); ra > wait {
 				wait = ra
 			}
 		}

@@ -86,14 +86,40 @@ func AcquireOutgoingOfferLock(ctx context.Context, stateDir, rid string) (func()
 }
 
 // IsOutgoingOfferActive reports whether a live `borrow` process in stateDir
-// currently holds the advisory outgoing-offer flock for rid. It checks the live
-// flock (LOCK_SH|LOCK_NB) rather than file presence so stale files after a hard
-// kill never false-positive, and it never creates directories or files.
+// currently holds the advisory outgoing-offer flock for rid. It serializes
+// against AcquireOutgoingOfferLock cleanup via a shared flock on
+// outgoing/dispatch.lock when present, checks the live flock (LOCK_SH|LOCK_NB)
+// rather than file presence so stale files after a hard kill never
+// false-positive, and never creates directories or files.
 func IsOutgoingOfferActive(stateDir, rid string) (bool, error) {
 	if stateDir == "" || !v2RIDRe.MatchString(rid) {
 		return false, nil
 	}
-	lockPath := filepath.Join(OutgoingOfferDir(stateDir), OutgoingOfferLockFilename(rid))
+	dir := OutgoingOfferDir(stateDir)
+	dispatchPath := filepath.Join(dir, outgoingDispatchLockFilename)
+	if dfi, derr := os.Lstat(dispatchPath); derr == nil && dfi.Mode()&os.ModeSymlink == 0 && dfi.Mode().IsRegular() {
+		df, oerr := os.Open(dispatchPath)
+		if oerr == nil {
+			defer df.Close()
+			for {
+				ferr := unix.Flock(int(df.Fd()), unix.LOCK_SH)
+				if ferr == nil {
+					defer func() { _ = unix.Flock(int(df.Fd()), unix.LOCK_UN) }()
+					break
+				}
+				if errors.Is(ferr, unix.EINTR) {
+					continue
+				}
+				return false, envelope.New(envelope.CodeInternal, "lock outgoing dispatch %s: %v", dispatchPath, ferr)
+			}
+		} else if !errors.Is(oerr, os.ErrNotExist) {
+			return false, envelope.New(envelope.CodeInternal, "open outgoing dispatch %s: %v", dispatchPath, oerr)
+		}
+	} else if derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		return false, envelope.New(envelope.CodeInternal, "stat outgoing dispatch %s: %v", dispatchPath, derr)
+	}
+
+	lockPath := filepath.Join(dir, OutgoingOfferLockFilename(rid))
 	fi, err := os.Lstat(lockPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil

@@ -254,6 +254,7 @@ type Server struct {
 	onStop           func(ctx context.Context) error
 	unattendedPolicy UnattendedPickerPolicy
 	activeStatePolls int
+	lastPollAt       time.Time
 	idleTimer        *time.Timer
 	idleTimerGen     uint64
 
@@ -339,6 +340,7 @@ func Start(cfg Config) (*Server, error) {
 		onCancel:         cfg.OnCancel,
 		onStop:           cfg.OnStop,
 		unattendedPolicy: unattendedPolicy,
+		lastPollAt:       time.Now(),
 		endedObservedCh:  make(chan struct{}),
 		decisionCh:       make(chan Decision, 1),
 		serveDone:        make(chan struct{}),
@@ -589,8 +591,17 @@ func (s *Server) armIdleTimerLocked() {
 	if s.closed || !s.isPreGrantPhaseLocked() || s.activeStatePolls > 0 {
 		return
 	}
+	remaining := s.unattendedPolicy.Timeout
+	if !s.lastPollAt.IsZero() {
+		elapsed := time.Since(s.lastPollAt)
+		if elapsed >= remaining {
+			remaining = 0
+		} else {
+			remaining -= elapsed
+		}
+	}
 	gen := s.idleTimerGen
-	s.idleTimer = time.AfterFunc(s.unattendedPolicy.Timeout, func() {
+	s.idleTimer = time.AfterFunc(remaining, func() {
 		s.onUnattendedTimeout(gen)
 	})
 }
@@ -598,6 +609,7 @@ func (s *Server) armIdleTimerLocked() {
 func (s *Server) beginStatePoll() {
 	s.mu.Lock()
 	s.activeStatePolls++
+	s.lastPollAt = time.Now()
 	s.stopIdleTimerLocked()
 	s.mu.Unlock()
 }
