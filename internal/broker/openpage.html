@@ -24,19 +24,25 @@ h1{margin:0;font-size:1rem;font-weight:600;letter-spacing:-0.02em;line-height:1.
 .progress-track{position:absolute;left:0;right:0;bottom:-1px;height:2px;background:transparent;overflow:hidden}
 .progress-bar{position:absolute;top:0;left:0;height:100%;width:32%;background:var(--accent);border-radius:999px;animation:sweep 1.3s cubic-bezier(.4,0,.2,1) infinite}
 @keyframes sweep{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
-.shell{max-width:38rem;margin:0 auto;padding:4.5rem 1.5rem 3rem}
+.shell{max-width:38rem;margin:0 auto;padding:2.5rem 1.5rem 2.5rem}
 .panel{animation:enter 240ms cubic-bezier(.22,1,.36,1) both}
 @keyframes enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
 .panel-error{padding:1.4rem 1.5rem;border-radius:10px;background:var(--err-surface)}
 .heading-row{display:flex;align-items:center;gap:.65rem;margin:0 0 .65rem}
 h2{margin:0;font-size:var(--text-heading);font-weight:600;letter-spacing:-0.02em;line-height:1.3;color:var(--ink)}
-.panel.is-opened h2{color:var(--ok)}
+.panel.is-opened h2{color:var(--accent)}
 .panel-error h2{color:var(--err)}
 .spinner{width:1.05rem;height:1.05rem;border-radius:50%;border:2px solid var(--rule);border-top-color:var(--accent);flex:none;animation:spin .72s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 p{margin:0;max-width:56ch}
-.lead{color:var(--ink-secondary);margin-bottom:1.4rem}
-.cta-row{margin-bottom:1.6rem}
+.lead{color:var(--ink-secondary);margin-bottom:1.25rem}
+.roles{display:grid;grid-template-columns:1fr 1fr;gap:.75rem;margin-bottom:1.4rem}
+.role-card{padding:.9rem 1rem;border-radius:10px;border:1px solid var(--rule);background:var(--surface)}
+.role-card.role-owner{border-color:#c6dafc;background:#f4f8ff}
+.role-card.role-caller{border-color:#f3d2c1;background:#fff7f3}
+.role-title{margin:0 0 .35rem;font-size:var(--text-body);font-weight:600;line-height:1.35;color:var(--ink)}
+.role-desc{font-size:var(--text-sm);line-height:1.55;color:var(--ink-secondary)}
+.cta-row{margin-bottom:1.5rem}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:.5rem;min-height:2.625rem;padding:.55rem 1.2rem;border-radius:8px;background:var(--accent);color:var(--accent-ink);text-decoration:none;font:500 var(--text-body)/1.25 var(--font-sans);border:0;cursor:pointer;transition:background-color 150ms cubic-bezier(.22,1,.36,1),color 150ms cubic-bezier(.22,1,.36,1),transform 80ms cubic-bezier(.22,1,.36,1)}
 .btn:hover{background:var(--accent-hover)}
 .btn:active{transform:scale(0.985)}
@@ -51,7 +57,7 @@ code{display:inline-block;font-family:var(--font-mono);font-size:var(--text-sm);
 .err-copy{color:var(--err-ink);margin-top:.2rem}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){.panel{animation:none}.spinner{animation:none;border-color:var(--accent);opacity:.85}.progress-bar{animation:none;width:100%;opacity:.55}.lang-thumb,.btn{transition:none}}
-@media (max-width:600px){.topbar-inner{padding:.65rem 1rem}.shell{padding:2rem 1rem 2.5rem}}
+@media (max-width:600px){.topbar-inner{padding:.65rem 1rem}.shell{padding:1.5rem 1rem 2rem}.roles{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -73,19 +79,30 @@ code{display:inline-block;font-family:var(--font-mono);font-size:var(--text-sm);
 <section id="ready" class="panel" hidden>
 <div id="status-row" class="heading-row" role="status" aria-live="polite" aria-busy="false">
 <span id="spinner" class="spinner" aria-hidden="true" hidden></span>
-<h2 id="status-text">正在本机打开 device-slot…</h2>
+<h2 id="status-text">device-slot 手机借用邀请</h2>
 </div>
-<p id="lead-text" class="lead">你的 Mac 将打开 device-slot；在本地确认前，不会借出任何手机。仅打开你预期的链接。</p>
-<div class="cta-row"><a id="open" class="btn" href="#">打开 device-slot</a></div>
+<p id="lead-text" class="lead">打开此页面不会自动拉起应用，也不会消耗邀请。请先确认你的角色，再决定是否点击下方按钮。</p>
+<div class="roles" id="roles">
+<div class="role-card role-owner">
+<h3 id="role-owner-title" class="role-title">手机持有人</h3>
+<p id="role-owner-desc" class="role-desc">如果你的 Mac 连接着要借出的 Android 手机，且你预期收到此邀请，请点击下方按钮打开本机 device-slot；在本地确认前不会借出任何手机。</p>
+</div>
+<div class="role-card role-caller">
+<h3 id="role-caller-title" class="role-title">发起借用的一方</h3>
+<p id="role-caller-desc" class="role-desc">如果你是发起借用的一方（Caller），请不要点击下方按钮。仅访问本页不会占用邀请，关闭此标签页并将链接发给手机持有人即可。</p>
+</div>
+</div>
+<div class="cta-row"><a id="open" class="btn" href="#">我是手机持有人，打开 device-slot 授权</a></div>
 <div class="divider" aria-hidden="true"></div>
 <div class="hint">
-<div class="hint-row"><span id="hint-p1">未自动打开时，先在 Mac 运行一次</span><code>device-slot lend setup</code></div>
-<div class="hint-row"><span id="hint-p3">完成后点击上方按钮重试。</span></div>
+<div class="hint-row"><span id="hint-p1">点击按钮后若未打开，先在 Mac 运行一次</span><code>device-slot lend setup</code></div>
+<div class="hint-row"><span id="hint-p2-pre">也可在终端运行</span><code>device-slot lend accept</code><span id="hint-p2-post">并粘贴原链接，或使用对方发送的 direct_url。</span></div>
+<div class="hint-row"><span id="hint-p3">完成设置后点击上方按钮重试。</span></div>
 </div>
 </section>
 <section id="invalid" class="panel panel-error" role="alert" hidden>
 <div class="heading-row"><h2 id="invalid-heading">链接无效</h2></div>
-<p id="invalid-text" class="err-copy">此 device-slot 链接不完整或格式无效，请让对方重新发送链接。</p>
+<p id="invalid-text" class="err-copy">此 device-slot 链接不完整或格式无效，请让发起借用的一方重新发送链接。</p>
 </section>
 <noscript><section class="panel panel-error"><div class="heading-row"><h2>需要启用 JavaScript</h2></div><p class="err-copy">此页面需要启用 JavaScript 才能读取链接。This page needs JavaScript to read the link.</p></section></noscript>
 </main>
@@ -288,34 +305,48 @@ var OPEN_COPY = {
   zh: {
     langAttr: "zh-CN",
     langLabel: "语言",
-    statusLaunching: "正在本机打开 device-slot…",
-    statusOpened: "已在本地页面打开 device-slot",
-    statusReady: "准备打开 device-slot",
-    leadDefault: "你的 Mac 将打开 device-slot；在本地确认前，不会借出任何手机。仅打开你预期的链接。",
-    leadOpened: "本地授权页面应已在浏览器中打开，可安全关闭此标签页。如果未看到页面，点击下方重试。",
-    btnLaunching: "正在打开 device-slot…",
-    btnOpen: "打开 device-slot",
-    btnRetry: "重新打开 device-slot",
-    hint1: "未自动打开时，先在 Mac 运行一次",
-    hint3: "完成后点击上方按钮重试。",
+    statusLaunching: "正在请求本机打开 device-slot…",
+    statusOpened: "已请求本机打开 device-slot",
+    statusReady: "device-slot 手机借用邀请",
+    leadDefault: "打开此页面不会自动拉起应用，也不会消耗邀请。请先确认你的角色，再决定是否点击下方按钮。",
+    leadLaunching: "正在向系统请求拉起本机 device-slot；在本地授权页明确确认前，不会借出任何手机。",
+    leadOpened: "已向系统请求拉起本机 device-slot，但尚未授予任何访问权限。请在本机授权页确认；如果未看到窗口，可点击下方按钮重试。",
+    roleOwnerTitle: "手机持有人",
+    roleOwnerDesc: "如果你的 Mac 连接着要借出的 Android 手机，且你预期收到此邀请，请点击下方按钮打开本机 device-slot；在本地确认前不会借出任何手机。",
+    roleCallerTitle: "发起借用的一方",
+    roleCallerDesc: "如果你是发起借用的一方（Caller），请不要点击下方按钮。仅访问本页不会占用邀请，关闭此标签页并将链接发给手机持有人即可。",
+    btnLaunching: "正在请求打开 device-slot…",
+    btnOpen: "我是手机持有人，打开 device-slot 授权",
+    btnRetry: "我是手机持有人，重新打开 device-slot",
+    hint1: "点击按钮后若未打开，先在 Mac 运行一次",
+    hint2Pre: "也可在终端运行",
+    hint2Post: "并粘贴原链接，或使用对方发送的 direct_url。",
+    hint3: "完成设置后点击上方按钮重试。",
     invalidHeading: "链接无效",
-    invalid: "此 device-slot 链接不完整或格式无效，请让对方重新发送链接。"
+    invalid: "此 device-slot 链接不完整或格式无效，请让发起借用的一方重新发送链接。"
   },
   en: {
     langAttr: "en",
     langLabel: "Language",
-    statusLaunching: "Opening device-slot on your Mac…",
-    statusOpened: "Opened in the local device-slot page",
-    statusReady: "Ready to open device-slot",
-    leadDefault: "Your Mac asks to open device-slot. Nothing is approved or lent until you confirm there. Open only a link you expect.",
-    leadOpened: "The local approval page should now be open in your browser, so you can safely close this tab. If nothing opened when you return, click below to try again.",
-    btnLaunching: "Opening device-slot…",
-    btnOpen: "Open device-slot",
-    btnRetry: "Open device-slot again",
-    hint1: "If nothing opens, set up this Mac once:",
-    hint3: "Then click the button above to retry.",
+    statusLaunching: "Requesting device-slot on your Mac…",
+    statusOpened: "Requested device-slot launch on your Mac",
+    statusReady: "device-slot phone-lend invitation",
+    leadDefault: "Opening this page does not launch the app or consume the invitation. Confirm your role below before clicking.",
+    leadLaunching: "Asking your Mac to open device-slot. Nothing is approved or lent until you confirm in the local approval page.",
+    leadOpened: "A launch request was sent to your Mac, and no phone access has been granted yet. Continue in the local approval page, or click below to try again if nothing appeared.",
+    roleOwnerTitle: "Phone owner",
+    roleOwnerDesc: "If the Android phone to lend is connected to this Mac and you expect this invitation, click the button below to open device-slot locally. Nothing is lent until you confirm there.",
+    roleCallerTitle: "Caller",
+    roleCallerDesc: "If you created this link to borrow a phone, do not click the button below. Visiting this page alone does not consume the invitation; close this tab and send the link to the phone owner.",
+    btnLaunching: "Requesting device-slot…",
+    btnOpen: "I am the phone owner, open device-slot to approve",
+    btnRetry: "I am the phone owner, open device-slot again",
+    hint1: "If nothing opens after clicking, set up this Mac once:",
+    hint2Pre: "Terminal fallback: run",
+    hint2Post: "and paste the link on stdin, or use the direct_url sent by the caller.",
+    hint3: "After setup, click the button above to try again.",
     invalidHeading: "Invalid link",
-    invalid: "This device-slot link is incomplete or malformed. Ask the requester to send the link again."
+    invalid: "This device-slot link is incomplete or malformed. Ask the caller to send the link again."
   }
 };
 function byId(id) {
@@ -354,17 +385,36 @@ function main() {
     if (invHeading) invHeading.textContent = c.invalidHeading;
     var invText = byId("invalid-text");
     if (invText) invText.textContent = c.invalid;
+    var roTitle = byId("role-owner-title");
+    var roDesc = byId("role-owner-desc");
+    var rcTitle = byId("role-caller-title");
+    var rcDesc = byId("role-caller-desc");
+    if (roTitle) roTitle.textContent = c.roleOwnerTitle;
+    if (roDesc) roDesc.textContent = c.roleOwnerDesc;
+    if (rcTitle) rcTitle.textContent = c.roleCallerTitle;
+    if (rcDesc) rcDesc.textContent = c.roleCallerDesc;
     var h1 = byId("hint-p1");
+    var h2Pre = byId("hint-p2-pre");
+    var h2Post = byId("hint-p2-post");
     var h3 = byId("hint-p3");
     if (h1) h1.textContent = c.hint1;
+    if (h2Pre) h2Pre.textContent = c.hint2Pre;
+    if (h2Post) h2Post.textContent = c.hint2Post;
     if (h3) h3.textContent = c.hint3;
 
     var readyEl = byId("ready");
     var invalidEl = byId("invalid");
     var openEl = byId("open");
+    var progressTrack = byId("progress-track");
+    var statusRow = byId("status-row");
+    var spinner = byId("spinner");
+    var statusText = byId("status-text");
+    var leadText = byId("lead-text");
     if (viewMode === "invalid") {
       if (readyEl) readyEl.hidden = true;
       if (invalidEl) invalidEl.hidden = false;
+      if (progressTrack) progressTrack.hidden = true;
+      if (spinner) spinner.hidden = true;
       if (openEl) openEl.href = "#";
       return;
     }
@@ -373,18 +423,13 @@ function main() {
     if (invalidEl) invalidEl.hidden = true;
     if (openEl) openEl.href = currentLink;
 
-    var progressTrack = byId("progress-track");
-    var statusRow = byId("status-row");
-    var spinner = byId("spinner");
-    var statusText = byId("status-text");
-    var leadText = byId("lead-text");
     if (viewMode === "launching") {
       if (readyEl) readyEl.className = "panel is-launching";
       if (progressTrack) progressTrack.hidden = false;
       if (spinner) spinner.hidden = false;
       if (statusRow) setAttr(statusRow, "aria-busy", "true");
       if (statusText) statusText.textContent = c.statusLaunching;
-      if (leadText) leadText.textContent = c.leadDefault;
+      if (leadText) leadText.textContent = c.leadLaunching;
       if (openEl) {
         openEl.textContent = c.btnLaunching;
         openEl.className = "btn is-disabled";
@@ -506,7 +551,8 @@ function main() {
     return;
   }
   currentLink = link;
-  triggerLaunch();
+  viewMode = "ready";
+  render();
 }
 if (typeof document !== "undefined") main();
 </script>
