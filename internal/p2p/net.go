@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,15 +25,24 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 )
 
+const (
+	// maxIPv4SrflxSlots reserves up to 2 candidate slots for distinct-egress
+	// IPv4 srflx candidates when STUN is enabled (spec D1.5).
+	maxIPv4SrflxSlots = 2
+)
+
 var (
-	errForbiddenNetOp = errors.New("p2p: operation forbidden by filtered transport.Net")
-	errIneligibleBind = errors.New("p2p: udp4 bind refused for ineligible or non-enumerated address")
+	errForbiddenNetOp    = errors.New("p2p: operation forbidden by filtered transport.Net")
+	errIneligibleBind    = errors.New("p2p: udp4 bind refused for ineligible or non-enumerated address")
+	errNoAllowedSTUNAddr = fmt.Errorf("%w: no allowed STUN IPv4 addresses after filtering", errForbiddenNetOp)
+	errSTUNQuotaExceeded = errors.New("p2p: srflx egress quota reached or duplicate egress IP")
 )
 
 var (
@@ -123,33 +133,117 @@ type localPrefixEntry struct {
 	pointToPoint bool
 }
 
+// addrFamily distinguishes address families in the stable per-interface ×
+// address-family slot allocator (structured so Goal 03 can slot IPv6 host
+// candidates cleanly alongside IPv4).
+type addrFamily uint8
+
+const (
+	familyIPv4 addrFamily = iota + 1
+	familyIPv6
+)
+
+type candidateSlotPolicy struct {
+	TotalMax         int
+	ReserveIPv4Srflx int
+	ReserveIPv6Host  int
+	MaxIPv6Host      int
+}
+
+func (n *FilteredNet) slotPolicy() candidateSlotPolicy {
+	srflxReserve := 0
+	if n.stunHost != "" {
+		srflxReserve = maxIPv4SrflxSlots
+		if srflxReserve >= lend.MaxCandidatesPerSide {
+			srflxReserve = lend.MaxCandidatesPerSide - 1
+		}
+	}
+	return candidateSlotPolicy{
+		TotalMax:         lend.MaxCandidatesPerSide,
+		ReserveIPv4Srflx: srflxReserve,
+		ReserveIPv6Host:  0, // Goal 03 sets 1 when eligible IPv6 host exists
+		MaxIPv6Host:      0, // Goal 03 sets 2
+	}
+}
+
+// ifacePriorityTier assigns a deterministic priority tier to eligible
+// interfaces without blanket-disabling utun or bridge interfaces (spec D1.5).
+func ifacePriorityTier(ifc *transport.Interface) int {
+	if ifc.Flags&net.FlagLoopback != 0 {
+		return 3
+	}
+	lower := strings.ToLower(strings.TrimSpace(ifc.Name))
+	if ifc.Flags&net.FlagPointToPoint != 0 ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "wg") ||
+		strings.HasPrefix(lower, "tailscale") {
+		return 1
+	}
+	if strings.HasPrefix(lower, "en") ||
+		strings.HasPrefix(lower, "eth") ||
+		strings.HasPrefix(lower, "wl") {
+		return 0
+	}
+	return 2
+}
+
+type candidateAddrRecord struct {
+	family addrFamily
+	addr   netip.Addr
+	prefix netip.Prefix
+	raw    net.Addr
+}
+
+type eligibleIface struct {
+	raw   *transport.Interface
+	tier  int
+	isP2P bool
+	v4    []candidateAddrRecord
+	v6    []candidateAddrRecord
+}
+
 // FilteredNet is the repo-owned transport.Net passed to pion/ice AgentConfig
-// (spec §§2, 3, 7). It enforces:
-//   - Interfaces() returns ONLY eligible local unicast IPv4 addresses (dropping
-//     loopback, link-local, multicast, broadcast, unspecified, 198.18.0.0/15,
-//     and any utun interface carrying an address in 198.18.0.0/15).
+// (spec §§2, 3, 7, D1.5, D1.6). It enforces:
+//   - Interfaces() returns ONLY eligible local unicast IPv4 addresses selected
+//     stably per eligible interface × address family (dropping loopback,
+//     link-local, multicast, broadcast, unspecified, 198.18.0.0/15, and any
+//     utun interface carrying an address in 198.18.0.0/15).
 //   - ListenUDP accepts ONLY enumerated local IPv4 addresses with port 0.
 //   - ListenTCP, ListenPacket, Dial, DialUDP, DialTCP, mDNS, and non-STUN DNS
-//     are strictly refused.
-//   - Optional baseNet allows hermetic tests to inject a virtual/loopback
-//     transport.Net while still enforcing all filtering and accounting.
+//     are strictly refused; STUN DNS answers are filtered against denied ranges.
+//   - STUN srflx responses are bounded to <=2 distinct egress IPs so ICE
+//     internal local candidates stay <=8 and pairs <=64.
+//   - Optional baseNet / lookupIP allow hermetic tests to inject virtual
+//     networks and DNS answers while still enforcing all filtering.
 type FilteredNet struct {
-	baseNet       transport.Net // nil => real OS net
-	allowLoopback bool
-	stunHost      string // normalized lowercase host, empty when STUN disabled
-	stunPort      int
+	baseNet           transport.Net // nil => real OS net
+	lookupIP          func(ctx context.Context, network, host string) ([]net.IP, error)
+	allowLoopback     bool
+	stunHost          string // normalized lowercase host, empty when STUN disabled
+	stunPort          int
+	stunGatherTimeout time.Duration
+	maxSTUNSrflx      int
 
 	mu            sync.Mutex
 	enumerated    bool
 	ifaces        []*transport.Interface
 	allowedBind   map[[4]byte]bool
 	localPrefixes map[[4]byte][]localPrefixEntry
-	connsByAddr   map[string]*pinnedUDPConn
+	connsByAddr   map[netip.AddrPort]*pinnedUDPConn
 	openedConns   []*pinnedUDPConn
 
-	udpSocketsOpened atomic.Int64
-	dnsLookups       atomic.Int64
-	refusedOps       atomic.Int64
+	stunMu             sync.Mutex
+	stunServerAddrs    map[netip.AddrPort]struct{}
+	stunAdmittedEgress map[netip.Addr]*pinnedUDPConn
+	stunAdmittedConns  map[*pinnedUDPConn]netip.Addr
+
+	udpSocketsOpened      atomic.Int64
+	dnsLookups            atomic.Int64
+	refusedOps            atomic.Int64
+	stunDNSRefused        atomic.Int64
+	stunResponsesAdmitted atomic.Int64
+	stunResponsesRejected atomic.Int64
 }
 
 var _ transport.Net = (*FilteredNet)(nil)
@@ -158,27 +252,49 @@ var _ transport.Net = (*FilteredNet)(nil)
 type FilteredNetConfig struct {
 	// BaseNet optionally replaces real OS sockets/interfaces for hermetic tests.
 	BaseNet transport.Net
+	// LookupIP optionally replaces net.DefaultResolver.LookupIP for STUN host
+	// resolution in hermetic tests. Production leaves this nil.
+	LookupIP func(ctx context.Context, network, host string) ([]net.IP, error)
 	// AllowLoopback permits 127.0.0.0/8 in hermetic loopback tests ONLY.
 	// Production callers always leave this false.
 	AllowLoopback bool
 	// STUNHost and STUNPort name the sole external host:port allowed for DNS
 	// resolution when STUN is enabled. Leave STUNHost empty when STUN is off.
-	STUNHost string
-	STUNPort int
+	STUNHost          string
+	STUNPort          int
+	STUNGatherTimeout time.Duration
 }
 
 // NewFilteredNet constructs a repo-owned FilteredNet. Production code only
 // invokes this behind the GrantedPath Pre-Grant gate.
 func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
-	return &FilteredNet{
-		baseNet:       cfg.BaseNet,
-		allowLoopback: cfg.AllowLoopback,
-		stunHost:      strings.ToLower(strings.TrimSpace(cfg.STUNHost)),
-		stunPort:      cfg.STUNPort,
-		allowedBind:   map[[4]byte]bool{},
-		localPrefixes: map[[4]byte][]localPrefixEntry{},
-		connsByAddr:   map[string]*pinnedUDPConn{},
+	stunHost := strings.ToLower(strings.TrimSpace(cfg.STUNHost))
+	maxSrflx := 0
+	if stunHost != "" {
+		maxSrflx = maxIPv4SrflxSlots
 	}
+	return &FilteredNet{
+		baseNet:            cfg.BaseNet,
+		lookupIP:           cfg.LookupIP,
+		allowLoopback:      cfg.AllowLoopback,
+		stunHost:           stunHost,
+		stunPort:           cfg.STUNPort,
+		stunGatherTimeout:  cfg.STUNGatherTimeout,
+		maxSTUNSrflx:       maxSrflx,
+		allowedBind:        map[[4]byte]bool{},
+		localPrefixes:      map[[4]byte][]localPrefixEntry{},
+		connsByAddr:        map[netip.AddrPort]*pinnedUDPConn{},
+		stunServerAddrs:    map[netip.AddrPort]struct{}{},
+		stunAdmittedEgress: map[netip.Addr]*pinnedUDPConn{},
+		stunAdmittedConns:  map[*pinnedUDPConn]netip.Addr{},
+	}
+}
+
+func (n *FilteredNet) stunTimeout() time.Duration {
+	if n.stunGatherTimeout > 0 {
+		return n.stunGatherTimeout
+	}
+	return lend.DefaultSTUNGatherTimeout
 }
 
 // UDPSocketsOpened returns how many UDP sockets this FilteredNet opened.
@@ -190,12 +306,16 @@ func (n *FilteredNet) DNSLookups() int64 { return n.dnsLookups.Load() }
 // RefusedOps returns how many forbidden network operations were blocked.
 func (n *FilteredNet) RefusedOps() int64 { return n.refusedOps.Load() }
 
+// STUNDNSRefused returns how many STUN DNS lookups failed closed because all
+// answers fell in denied IP ranges.
+func (n *FilteredNet) STUNDNSRefused() int64 { return n.stunDNSRefused.Load() }
+
 // CloseAll closes every UDP socket opened through this FilteredNet.
 func (n *FilteredNet) CloseAll() {
 	n.mu.Lock()
 	conns := n.openedConns
 	n.openedConns = nil
-	n.connsByAddr = map[string]*pinnedUDPConn{}
+	n.connsByAddr = map[netip.AddrPort]*pinnedUDPConn{}
 	n.mu.Unlock()
 	for _, c := range conns {
 		if c != nil {
@@ -206,63 +326,99 @@ func (n *FilteredNet) CloseAll() {
 
 // LookupUDPConn returns the underlying UDPConn bound to addr (host:port), if any.
 func (n *FilteredNet) LookupUDPConn(addr string) transport.UDPConn {
+	ap, err := netip.ParseAddrPort(strings.TrimSpace(addr))
+	if err != nil {
+		return nil
+	}
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	c := n.connsByAddr[addr]
+	c := n.connsByAddr[ap]
 	if c == nil {
 		return nil
 	}
 	return c.inner
 }
 
-// PinSelectedPair synchronously pins the UDP socket carrying the selected pair
-// so that WriteTo/WriteToUDP/WriteMsgUDP refuse any destination other than
-// remoteAddr and ReadFrom/ReadFromUDP/ReadMsgUDP ignore packets from any other
-// source (spec §2, G3-A4).
+func (n *FilteredNet) lookupPinnedConn(ap netip.AddrPort) *pinnedUDPConn {
+	if !ap.IsValid() {
+		return nil
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.connsByAddr[norm]
+}
+
+// PinSelectedPair synchronously pins the exact local UDP socket carrying the
+// selected pair so that WriteTo/WriteToUDP/WriteMsgUDP refuse any destination
+// other than remoteAddr and ReadFrom/ReadFromUDP/ReadMsgUDP ignore packets from
+// any other source (spec §2, D1.2).
 //
-// For NAT-mapped srflx local candidates whose RelatedAddress() is masked by
-// pion/ice to 0.0.0.0:9, localAddr will not match connsByAddr; PinSelectedPair
-// falls back to locating the exact bound socket that exchanged ICE packets with
-// remoteAddr (or the sole opened socket), returning its underlying inner
-// transport.UDPConn for SetReadBuffer/SetWriteBuffer forwarding.
+// localAddr MUST be the real bound local socket address (the host address for
+// host candidates, or the revealed RelatedAddress for srflx candidates). If
+// localAddr does not match an exact bound socket in connsByAddr, PinSelectedPair
+// fails closed rather than guessing by peer-observation heuristics.
 func (n *FilteredNet) PinSelectedPair(localAddr, remoteAddr *net.UDPAddr) (transport.UDPConn, bool) {
-	if remoteAddr == nil || remoteAddr.IP == nil || remoteAddr.Port <= 0 || remoteAddr.Port > 65535 {
+	locAP, ok := parseUDPAddrPort(localAddr)
+	if !ok || locAP.Addr().IsUnspecified() {
 		return nil, false
 	}
-	remIP, ok := netip.AddrFromSlice(remoteAddr.IP)
-	if !ok {
+	remAP, ok := parseUDPAddrPort(remoteAddr)
+	if !ok || remAP.Addr().IsUnspecified() {
 		return nil, false
 	}
-	remIP = remIP.Unmap()
-	if !remIP.Is4() {
-		return nil, false
-	}
-	ap := netip.AddrPortFrom(remIP, uint16(remoteAddr.Port))
 
 	n.mu.Lock()
-	var c *pinnedUDPConn
-	if localAddr != nil && localAddr.IP != nil && localAddr.Port > 0 {
-		c = n.connsByAddr[localAddr.String()]
-	}
-	if c == nil {
-		// Masked srflx fallback: find the bound socket that actually talked to
-		// remoteAddr during ICE connectivity checks (G3-A4).
-		for _, cand := range n.openedConns {
-			if cand != nil && cand.sawPeer(ap) {
-				c = cand
-				break
-			}
-		}
-	}
-	if c == nil && len(n.openedConns) == 1 {
-		c = n.openedConns[0]
-	}
+	c := n.connsByAddr[locAP]
 	n.mu.Unlock()
 	if c == nil {
 		return nil, false
 	}
-	c.pin.Store(&ap)
+	c.pin.Store(&remAP)
 	return c.inner, true
+}
+
+func (n *FilteredNet) recordSTUNServerAddr(ap netip.AddrPort) {
+	if !ap.IsValid() {
+		return
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	n.stunMu.Lock()
+	n.stunServerAddrs[norm] = struct{}{}
+	n.stunMu.Unlock()
+}
+
+func (n *FilteredNet) isSTUNServerAddr(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	n.stunMu.Lock()
+	_, ok := n.stunServerAddrs[norm]
+	n.stunMu.Unlock()
+	return ok
+}
+
+func (n *FilteredNet) admitSTUNEgress(c *pinnedUDPConn, egressIP netip.Addr) bool {
+	egressIP = egressIP.Unmap()
+	n.stunMu.Lock()
+	defer n.stunMu.Unlock()
+	if _, already := n.stunAdmittedConns[c]; already {
+		return true
+	}
+	if _, dup := n.stunAdmittedEgress[egressIP]; dup {
+		n.stunResponsesRejected.Add(1)
+		return false
+	}
+	if len(n.stunAdmittedEgress) >= n.maxSTUNSrflx {
+		n.stunResponsesRejected.Add(1)
+		return false
+	}
+	n.stunAdmittedEgress[egressIP] = c
+	n.stunAdmittedConns[c] = egressIP
+	n.stunResponsesAdmitted.Add(1)
+	return true
 }
 
 // EligibleLocalIPCount returns the number of eligible local unicast IPv4
@@ -347,20 +503,37 @@ func (n *FilteredNet) Interfaces() ([]*transport.Interface, error) {
 		}
 	}
 
-	filtered := make([]*transport.Interface, 0, len(rawIfaces))
-	allowedBind := map[[4]byte]bool{}
-	localPrefixes := map[[4]byte][]localPrefixEntry{}
-	maxLocalAddrs := lend.MaxCandidatesPerSide
-	if n.stunHost != "" && maxLocalAddrs > 1 {
-		// Reserve 1 slot for the <=1 srflx candidate so gathered local
-		// candidates stay <= MaxCandidatesPerSide (8) and pairs <= 64 (G3-A3).
-		maxLocalAddrs--
+	filtered, allowedBind, localPrefixes := n.selectStableInterfaceSlots(rawIfaces)
+
+	n.mu.Lock()
+	if !n.enumerated {
+		n.ifaces = filtered
+		n.allowedBind = allowedBind
+		n.localPrefixes = localPrefixes
+		n.enumerated = true
+	}
+	out := append([]*transport.Interface(nil), n.ifaces...)
+	n.mu.Unlock()
+	return out, nil
+}
+
+// selectStableInterfaceSlots filters rawIfaces and allocates candidate slots
+// deterministically per eligible interface × address family (spec D1.5).
+// Pass 1 grants one primary address per eligible interface in deterministic
+// priority-tier order; Pass 2 fills any remaining host slots with secondary
+// aliases. Reserving <=2 slots for distinct-egress IPv4 srflx (and leaving
+// the IPv6 family slot hooks ready for Goal 03) keeps local candidates <=8.
+func (n *FilteredNet) selectStableInterfaceSlots(
+	rawIfaces []*transport.Interface,
+) ([]*transport.Interface, map[[4]byte]bool, map[[4]byte][]localPrefixEntry) {
+	policy := n.slotPolicy()
+	maxIPv4Host := policy.TotalMax - policy.ReserveIPv4Srflx - policy.ReserveIPv6Host
+	if maxIPv4Host < 1 && policy.TotalMax >= 1 {
+		maxIPv4Host = 1
 	}
 
+	var candidates []eligibleIface
 	for _, ifc := range rawIfaces {
-		if len(allowedBind) >= maxLocalAddrs {
-			break
-		}
 		if ifc == nil {
 			continue
 		}
@@ -388,22 +561,9 @@ func (n *FilteredNet) Interfaces() ([]*transport.Interface, error) {
 			}
 		}
 
-		// Clear FlagLoopback when allowLoopback is enabled so pion's
-		// localInterfaces includes it only when tests explicitly opt in.
-		flags := ifc.Flags
-		if n.allowLoopback && flags&net.FlagLoopback != 0 {
-			flags &^= net.FlagLoopback
-		}
-		outIface := transport.NewInterface(net.Interface{
-			Index:        ifc.Index,
-			MTU:          ifc.MTU,
-			Name:         ifc.Name,
-			HardwareAddr: ifc.HardwareAddr,
-			Flags:        flags,
-		})
 		isP2P := ifc.Flags&net.FlagPointToPoint != 0 || isUTUNName(ifc.Name)
-
-		kept := 0
+		seenOnIface := map[[4]byte]bool{}
+		var v4Recs []candidateAddrRecord
 		for _, a := range addrs {
 			var (
 				ip     net.IP
@@ -428,9 +588,12 @@ func (n *FilteredNet) Interfaces() ([]*transport.Interface, error) {
 				continue
 			}
 			key := addr4.As4()
-			if !allowedBind[key] && len(allowedBind) >= maxLocalAddrs {
-				break
+			if seenOnIface[key] {
+				continue
 			}
+			seenOnIface[key] = true
+
+			var outAddr net.Addr
 			if ipNet != nil {
 				ones, bits := ipNet.Mask.Size()
 				if bits == 128 && ones >= 96 {
@@ -442,34 +605,114 @@ func (n *FilteredNet) Interfaces() ([]*transport.Interface, error) {
 						prefix = p
 					}
 				}
-				outIface.AddAddress(&net.IPNet{IP: ip4, Mask: net.CIDRMask(ones, 32)})
+				outAddr = &net.IPNet{IP: ip4, Mask: net.CIDRMask(ones, 32)}
 			} else {
-				outIface.AddAddress(&net.IPAddr{IP: ip4})
+				outAddr = &net.IPAddr{IP: ip4}
 			}
-			allowedBind[key] = true
-			if prefix.IsValid() {
-				localPrefixes[key] = append(localPrefixes[key], localPrefixEntry{
-					prefix:       prefix,
-					pointToPoint: isP2P,
-				})
-			}
-			kept++
+			v4Recs = append(v4Recs, candidateAddrRecord{
+				family: familyIPv4,
+				addr:   addr4,
+				prefix: prefix,
+				raw:    outAddr,
+			})
 		}
-		if kept > 0 {
-			filtered = append(filtered, outIface)
+		if len(v4Recs) == 0 {
+			continue
+		}
+		sort.Slice(v4Recs, func(i, j int) bool {
+			return v4Recs[i].addr.Compare(v4Recs[j].addr) < 0
+		})
+		candidates = append(candidates, eligibleIface{
+			raw:   ifc,
+			tier:  ifacePriorityTier(ifc),
+			isP2P: isP2P,
+			v4:    v4Recs,
+		})
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].tier != candidates[j].tier {
+			return candidates[i].tier < candidates[j].tier
+		}
+		if candidates[i].raw.Index != candidates[j].raw.Index {
+			return candidates[i].raw.Index < candidates[j].raw.Index
+		}
+		return candidates[i].raw.Name < candidates[j].raw.Name
+	})
+
+	allowedBind := map[[4]byte]bool{}
+	localPrefixes := map[[4]byte][]localPrefixEntry{}
+	chosen := make([][]candidateAddrRecord, len(candidates))
+
+	addIPv4 := func(idx int, rec candidateAddrRecord) bool {
+		if len(allowedBind) >= maxIPv4Host {
+			return false
+		}
+		key := rec.addr.As4()
+		if allowedBind[key] {
+			return false
+		}
+		allowedBind[key] = true
+		if rec.prefix.IsValid() {
+			localPrefixes[key] = append(localPrefixes[key], localPrefixEntry{
+				prefix:       rec.prefix,
+				pointToPoint: candidates[idx].isP2P,
+			})
+		}
+		chosen[idx] = append(chosen[idx], rec)
+		return true
+	}
+
+	// Pass 1: 1 primary IPv4 address per eligible interface in deterministic order.
+	for i := range candidates {
+		if len(allowedBind) >= maxIPv4Host {
+			break
+		}
+		for _, rec := range candidates[i].v4 {
+			if addIPv4(i, rec) {
+				break
+			}
 		}
 	}
 
-	n.mu.Lock()
-	if !n.enumerated {
-		n.ifaces = filtered
-		n.allowedBind = allowedBind
-		n.localPrefixes = localPrefixes
-		n.enumerated = true
+	// Pass 2: fill any remaining IPv4 host slots with secondary aliases.
+	for i := range candidates {
+		if len(allowedBind) >= maxIPv4Host {
+			break
+		}
+		for _, rec := range candidates[i].v4 {
+			if len(allowedBind) >= maxIPv4Host {
+				break
+			}
+			addIPv4(i, rec)
+		}
 	}
-	out := append([]*transport.Interface(nil), n.ifaces...)
-	n.mu.Unlock()
-	return out, nil
+
+	filtered := make([]*transport.Interface, 0, len(candidates))
+	for i, recs := range chosen {
+		if len(recs) == 0 {
+			continue
+		}
+		ifc := candidates[i].raw
+		// Clear FlagLoopback when allowLoopback is enabled so pion's
+		// localInterfaces includes it only when tests explicitly opt in.
+		flags := ifc.Flags
+		if n.allowLoopback && flags&net.FlagLoopback != 0 {
+			flags &^= net.FlagLoopback
+		}
+		outIface := transport.NewInterface(net.Interface{
+			Index:        ifc.Index,
+			MTU:          ifc.MTU,
+			Name:         ifc.Name,
+			HardwareAddr: ifc.HardwareAddr,
+			Flags:        flags,
+		})
+		for _, rec := range recs {
+			outIface.AddAddress(rec.raw)
+		}
+		filtered = append(filtered, outIface)
+	}
+	return filtered, allowedBind, localPrefixes
 }
 
 func (n *FilteredNet) InterfaceByIndex(index int) (*transport.Interface, error) {
@@ -543,11 +786,11 @@ func (n *FilteredNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport
 	if err != nil {
 		return nil, err
 	}
-	wrapped := &pinnedUDPConn{inner: conn}
+	wrapped := &pinnedUDPConn{inner: conn, owner: n}
 	n.udpSocketsOpened.Add(1)
 	n.mu.Lock()
-	if conn.LocalAddr() != nil {
-		n.connsByAddr[conn.LocalAddr().String()] = wrapped
+	if locAP, ok := parseUDPAddrPort(conn.LocalAddr()); ok {
+		n.connsByAddr[locAP] = wrapped
 	}
 	n.openedConns = append(n.openedConns, wrapped)
 	n.mu.Unlock()
@@ -584,38 +827,91 @@ func (n *FilteredNet) ResolveTCPAddr(string, string) (*net.TCPAddr, error) {
 	return nil, errForbiddenNetOp
 }
 
+func (n *FilteredNet) filterAllowedSTUNIPv4(ips []net.IP) (net.IP, netip.Addr, bool) {
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.Is4() {
+			continue
+		}
+		ip4 := net.IP(addr.AsSlice())
+		if !IsAllowedRemoteIPv4(ip4, n.allowLoopback) {
+			continue
+		}
+		return ip4, addr, true
+	}
+	return nil, netip.Addr{}, false
+}
+
+func (n *FilteredNet) lookupAllowedSTUNIPv4(host string, port int) (net.IP, netip.Addr, error) {
+	var (
+		ips []net.IP
+		err error
+	)
+	if n.lookupIP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), n.stunTimeout())
+		defer cancel()
+		ips, err = n.lookupIP(ctx, "ip4", host)
+	} else if n.baseNet != nil {
+		if port > 0 {
+			var u *net.UDPAddr
+			u, err = n.baseNet.ResolveUDPAddr("udp4", formatHostPort(host, port))
+			if err == nil && u != nil && u.IP != nil {
+				ips = []net.IP{u.IP}
+			}
+		} else {
+			var a *net.IPAddr
+			a, err = n.baseNet.ResolveIPAddr("ip4", host)
+			if err == nil && a != nil && a.IP != nil {
+				ips = []net.IP{a.IP}
+			}
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), n.stunTimeout())
+		defer cancel()
+		ips, err = net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	}
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	ip4, addr, ok := n.filterAllowedSTUNIPv4(ips)
+	if !ok {
+		n.refusedOps.Add(1)
+		n.stunDNSRefused.Add(1)
+		return nil, netip.Addr{}, errNoAllowedSTUNAddr
+	}
+	return ip4, addr, nil
+}
+
 func (n *FilteredNet) ResolveIPAddr(network, address string) (*net.IPAddr, error) {
 	if network != "ip4" && network != "ip" {
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
 	}
-	if ip := net.ParseIP(strings.TrimSpace(address)); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
+	trimmed := strings.TrimSpace(address)
+	if ip := net.ParseIP(trimmed); ip != nil {
+		if ip4, _, ok := n.filterAllowedSTUNIPv4([]net.IP{ip}); ok {
 			return &net.IPAddr{IP: ip4}, nil
 		}
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
 	}
-	if n.stunHost == "" || !strings.EqualFold(strings.TrimSpace(address), n.stunHost) {
+	if n.stunHost == "" || !strings.EqualFold(trimmed, n.stunHost) {
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
 	}
 	n.dnsLookups.Add(1)
-	if n.baseNet != nil {
-		return n.baseNet.ResolveIPAddr("ip4", address)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), lend.DefaultSTUNGatherTimeout)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", strings.TrimSpace(address))
+	ip4, _, err := n.lookupAllowedSTUNIPv4(trimmed, 0)
 	if err != nil {
 		return nil, err
 	}
-	for _, ip := range ips {
-		if ip4 := ip.To4(); ip4 != nil {
-			return &net.IPAddr{IP: ip4}, nil
-		}
-	}
-	return nil, errForbiddenNetOp
+	return &net.IPAddr{IP: ip4}, nil
 }
 
 func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, error) {
@@ -633,12 +929,16 @@ func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, err
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
 	}
-	// Literal IPv4 addresses are allowed without DNS for ICE connectivity checks.
+	// Literal IPv4 addresses are allowed without DNS for ICE connectivity checks
+	// and literal STUN endpoints, subject to the denied-range filter.
 	if ip := net.ParseIP(host); ip != nil {
-		ip4 := ip.To4()
-		if ip4 == nil {
+		ip4, addr, ok := n.filterAllowedSTUNIPv4([]net.IP{ip})
+		if !ok {
 			n.refusedOps.Add(1)
 			return nil, errForbiddenNetOp
+		}
+		if n.stunHost != "" && strings.EqualFold(host, n.stunHost) && port == n.stunPort {
+			n.recordSTUNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
 		}
 		return &net.UDPAddr{IP: ip4, Port: port}, nil
 	}
@@ -648,21 +948,12 @@ func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, err
 		return nil, errForbiddenNetOp
 	}
 	n.dnsLookups.Add(1)
-	if n.baseNet != nil {
-		return n.baseNet.ResolveUDPAddr("udp4", address)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), lend.DefaultSTUNGatherTimeout)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	ip4, addr, err := n.lookupAllowedSTUNIPv4(host, port)
 	if err != nil {
 		return nil, err
 	}
-	for _, ip := range ips {
-		if ip4 := ip.To4(); ip4 != nil {
-			return &net.UDPAddr{IP: ip4, Port: port}, nil
-		}
-	}
-	return nil, errForbiddenNetOp
+	n.recordSTUNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
+	return &net.UDPAddr{IP: ip4, Port: port}, nil
 }
 
 type forbiddenDialer struct{}
@@ -713,18 +1004,17 @@ func formatHostPort(ip string, port int) string {
 }
 
 // pinnedUDPConn wraps a transport.UDPConn returned by FilteredNet.ListenUDP.
-// Before ICE selects a candidate pair, pin is nil, all ICE checks pass through
-// normally, and observed remote peers are recorded so NAT-mapped srflx pairs
-// (whose RelatedAddress is masked to 0.0.0.0:9 by pion/ice) can still resolve
-// their exact local socket. Once PinSelectedPair sets pin, every WriteTo/
-// WriteToUDP/WriteMsgUDP refuses any address other than *pin, and every
-// ReadFrom/ReadFromUDP/ReadMsgUDP drops datagrams from any other source
-// synchronously (spec §2, G3-A4).
+// Before ICE selects a candidate pair, pin is nil and ICE connectivity checks
+// pass through normally while STUN responses are bounded to <=2 distinct egress
+// IPs (spec D1.5). Once PinSelectedPair sets pin on the exact bound local
+// socket, every WriteTo/WriteToUDP/WriteMsgUDP refuses any address other than
+// *pin, and every ReadFrom/ReadFromUDP/ReadMsgUDP drops datagrams from any
+// other source synchronously (spec §2, D1.2).
 type pinnedUDPConn struct {
-	inner     transport.UDPConn
-	pin       atomic.Pointer[netip.AddrPort]
-	seenMu    sync.Mutex
-	seenPeers map[netip.AddrPort]struct{}
+	inner      transport.UDPConn
+	owner      *FilteredNet
+	pin        atomic.Pointer[netip.AddrPort]
+	sentToSTUN atomic.Bool
 }
 
 var _ transport.UDPConn = (*pinnedUDPConn)(nil)
@@ -745,29 +1035,40 @@ func parseUDPAddrPort(addr net.Addr) (netip.AddrPort, bool) {
 	return netip.AddrPortFrom(ip, uint16(u.Port)), true
 }
 
-func (c *pinnedUDPConn) recordPeer(addr net.Addr) {
-	if c.pin.Load() != nil {
+func (c *pinnedUDPConn) noteSTUNOutbound(addr net.Addr) {
+	if c.owner == nil || c.owner.maxSTUNSrflx <= 0 {
 		return
 	}
-	ap, ok := parseUDPAddrPort(addr)
-	if !ok {
-		return
+	if ap, ok := parseUDPAddrPort(addr); ok && c.owner.isSTUNServerAddr(ap) {
+		c.sentToSTUN.Store(true)
 	}
-	c.seenMu.Lock()
-	if c.seenPeers == nil {
-		c.seenPeers = map[netip.AddrPort]struct{}{}
-	}
-	if len(c.seenPeers) < 128 {
-		c.seenPeers[ap] = struct{}{}
-	}
-	c.seenMu.Unlock()
 }
 
-func (c *pinnedUDPConn) sawPeer(ap netip.AddrPort) bool {
-	c.seenMu.Lock()
-	defer c.seenMu.Unlock()
-	_, ok := c.seenPeers[ap]
-	return ok
+func (c *pinnedUDPConn) admitInboundSTUN(addr net.Addr, payload []byte) bool {
+	if !c.sentToSTUN.Load() || c.owner == nil || c.owner.maxSTUNSrflx <= 0 {
+		return true
+	}
+	ap, ok := parseUDPAddrPort(addr)
+	if !ok || !c.owner.isSTUNServerAddr(ap) {
+		return true
+	}
+	if !stun.IsMessage(payload) {
+		return true
+	}
+	var msg stun.Message
+	msg.Raw = payload
+	if err := msg.Decode(); err != nil || msg.Type != stun.BindingSuccess {
+		return true
+	}
+	var xorAddr stun.XORMappedAddress
+	if err := xorAddr.GetFrom(&msg); err != nil {
+		return true
+	}
+	egress, ok := netip.AddrFromSlice(xorAddr.IP)
+	if !ok {
+		return true
+	}
+	return c.owner.admitSTUNEgress(c, egress)
 }
 
 func udpAddrMatchesPin(addr net.Addr, want netip.AddrPort) bool {
@@ -785,8 +1086,8 @@ func (c *pinnedUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			if !udpAddrMatchesPin(addr, *want) {
 				continue
 			}
-		} else {
-			c.recordPeer(addr)
+		} else if !c.admitInboundSTUN(addr, p[:n]) {
+			return 0, nil, errSTUNQuotaExceeded
 		}
 		return n, addr, nil
 	}
@@ -802,8 +1103,8 @@ func (c *pinnedUDPConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
 			if !udpAddrMatchesPin(addr, *want) {
 				continue
 			}
-		} else {
-			c.recordPeer(addr)
+		} else if !c.admitInboundSTUN(addr, b[:n]) {
+			return 0, nil, errSTUNQuotaExceeded
 		}
 		return n, addr, nil
 	}
@@ -819,8 +1120,8 @@ func (c *pinnedUDPConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, 
 			if !udpAddrMatchesPin(addr, *want) {
 				continue
 			}
-		} else {
-			c.recordPeer(addr)
+		} else if !c.admitInboundSTUN(addr, b[:n]) {
+			return 0, 0, 0, nil, errSTUNQuotaExceeded
 		}
 		return n, oobn, flags, addr, nil
 	}
@@ -832,7 +1133,7 @@ func (c *pinnedUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			return 0, errUnpinnedPeerWrite
 		}
 	} else {
-		c.recordPeer(addr)
+		c.noteSTUNOutbound(addr)
 	}
 	return c.inner.WriteTo(p, addr)
 }
@@ -843,7 +1144,7 @@ func (c *pinnedUDPConn) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
 			return 0, errUnpinnedPeerWrite
 		}
 	} else {
-		c.recordPeer(addr)
+		c.noteSTUNOutbound(addr)
 	}
 	return c.inner.WriteToUDP(b, addr)
 }
@@ -854,7 +1155,7 @@ func (c *pinnedUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int,
 			return 0, 0, errUnpinnedPeerWrite
 		}
 	} else {
-		c.recordPeer(addr)
+		c.noteSTUNOutbound(addr)
 	}
 	return c.inner.WriteMsgUDP(b, oob, addr)
 }
