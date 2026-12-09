@@ -541,6 +541,7 @@ type Session struct {
 	onCommit            func(path PathKind, epoch uint64) error
 	onProgress          func(phase ClosePhase, bytes uint64)
 	onDataLaneClosed    func()
+	onPeerAttribution   func(PathAttribution)
 	screenStatsProvider func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
 
 	termMu       sync.Mutex
@@ -549,21 +550,26 @@ type Session struct {
 	termRecvOnce sync.Once
 	termAckCh    chan CtlMessage
 
-	commitMu       sync.Mutex
-	commitAckCh    chan CtlMessage
-	commitDoneCh   chan struct{}
-	commitDoneOnce sync.Once
-	committed      bool
-	committedPath  PathKind
-	committedEpoch uint64
+	commitMu        sync.Mutex
+	commitAckCh     chan CtlMessage
+	commitDoneCh    chan struct{}
+	commitDoneOnce  sync.Once
+	committed       bool
+	commitForbidden bool
+	committedPath   PathKind
+	committedEpoch  uint64
 
-	reportMu    sync.Mutex
-	cause       CloseCause
-	phase       ClosePhase
-	endedAt     time.Duration
-	finalized   bool
-	wsCloseCode int
-	lastAuthAge time.Duration
+	reportMu         sync.Mutex
+	cause            CloseCause
+	phase            ClosePhase
+	endedAt          time.Duration
+	finalized        bool
+	wsCloseCode      int
+	lastAuthAge      time.Duration
+	localAttribution *PathAttribution
+	peerAttribution  *PathAttribution
+	peerAttrCh       chan struct{}
+	peerAttrOnce     sync.Once
 
 	localDataClosed atomic.Bool
 	dataCloseOnce   sync.Once
@@ -659,6 +665,7 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 		onDataLaneClosed: cfg.OnDataLaneClosed,
 		termRecvCh:       make(chan struct{}),
 		commitDoneCh:     make(chan struct{}),
+		peerAttrCh:       make(chan struct{}),
 		dataDone:         make(chan struct{}),
 		ctlDone:          make(chan struct{}),
 		done:             make(chan struct{}),
@@ -795,6 +802,24 @@ func (s *Session) Committed() (PathKind, uint64, bool) {
 	return s.committedPath, s.committedEpoch, s.committed
 }
 
+// ForbidCommitIfUncommitted atomically checks whether a generation-matching
+// Commit has already been accepted on this Session; if not, it permanently
+// forbids future Commit acceptance and returns true. If Commit already won, it
+// returns false so the caller MUST stay on this committed Session (single-Commit
+// invariant against concurrent path_choose{relay} or signaling close).
+func (s *Session) ForbidCommitIfUncommitted() bool {
+	if s == nil {
+		return true
+	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.committed {
+		return false
+	}
+	s.commitForbidden = true
+	return true
+}
+
 // WaitCommit blocks until a generation-matching ctl Commit is accepted on this
 // Session, ctx cancels, or the session closes.
 func (s *Session) WaitCommit(ctx context.Context) (PathKind, uint64, error) {
@@ -823,6 +848,96 @@ func (s *Session) WaitCommit(ctx context.Context) (PathKind, uint64, error) {
 		default:
 		}
 		return "", 0, io.EOF
+	}
+}
+
+// SetupDuration returns the carrier setup duration measured when constructing
+// this Session's LanePair (relay WS dial+handshake or direct carrier setup).
+func (s *Session) SetupDuration() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.setupDuration
+}
+
+// SetLocalAttribution records this side's zero-secret PathAttribution snapshot
+// for inclusion in CloseReport.
+func (s *Session) SetLocalAttribution(attr PathAttribution) {
+	if s == nil {
+		return
+	}
+	san := attr.Sanitized()
+	s.reportMu.Lock()
+	s.localAttribution = &san
+	if s.fallbackReason == "" && san.FallbackReason != "" {
+		s.fallbackReason = san.FallbackReason
+	}
+	s.reportMu.Unlock()
+}
+
+// LocalAttribution returns a sanitized copy of this side's recorded
+// PathAttribution, or nil if none has been set.
+func (s *Session) LocalAttribution() *PathAttribution {
+	if s == nil {
+		return nil
+	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	return copyPathAttribution(s.localAttribution)
+}
+
+// PeerAttribution returns a sanitized copy of the remote peer's post-Commit
+// PathAttribution received over the ctl lane, or nil if none was received.
+func (s *Session) PeerAttribution() *PathAttribution {
+	if s == nil {
+		return nil
+	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	return copyPathAttribution(s.peerAttribution)
+}
+
+// WaitPeerAttribution waits until a valid post-Commit peer attribution message
+// arrives, ctx cancels, or the session closes. Never called during teardown so
+// omitting or lagging attribution never blocks session cleanup.
+func (s *Session) WaitPeerAttribution(ctx context.Context) (PathAttribution, bool) {
+	if s == nil {
+		return PathAttribution{}, false
+	}
+	select {
+	case <-s.peerAttrCh:
+		if attr := s.PeerAttribution(); attr != nil {
+			return *attr, true
+		}
+		return PathAttribution{}, false
+	case <-ctx.Done():
+		return PathAttribution{}, false
+	case <-s.ctlDone:
+		if attr := s.PeerAttribution(); attr != nil {
+			return *attr, true
+		}
+		return PathAttribution{}, false
+	case <-s.closeCh:
+		if attr := s.PeerAttribution(); attr != nil {
+			return *attr, true
+		}
+		return PathAttribution{}, false
+	}
+}
+
+// SetPeerAttributionHandler registers an optional asynchronous callback invoked
+// when the peer's post-Commit zero-secret attribution arrives on ctl.
+func (s *Session) SetPeerAttributionHandler(fn func(PathAttribution)) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.onPeerAttribution = fn
+	s.handlerMu.Unlock()
+	if fn != nil {
+		if attr := s.PeerAttribution(); attr != nil {
+			go fn(*attr)
+		}
 	}
 }
 
@@ -960,6 +1075,9 @@ func (s *Session) CloseReport() CloseReport {
 	finalized := s.finalized
 	endedAt := s.endedAt
 	lastAge := s.lastAuthAge
+	fbReason := s.fallbackReason
+	localAttr := copyPathAttribution(s.localAttribution)
+	peerAttr := copyPathAttribution(s.peerAttribution)
 	s.reportMu.Unlock()
 
 	if wsCode == 0 {
@@ -999,18 +1117,27 @@ func (s *Session) CloseReport() CloseReport {
 	if ssp != nil {
 		scSessions, scTxB, scRxB, scTxF, scRxF, scBudgetHit = ssp()
 	}
+	var negotiateMS, directAttemptMS int64
+	if localAttr != nil {
+		negotiateMS = localAttr.NegotiateMS
+		directAttemptMS = localAttr.DirectAttemptMS
+	}
 	return CloseReport{
 		Cause:           cause,
 		Phase:           phase,
 		Path:            s.Path(),
-		FallbackReason:  s.fallbackReason,
+		FallbackReason:  fbReason,
 		WSCloseCode:     wsCode,
 		TxBytes:         txBytes,
 		RxBytes:         rxBytes,
 		StreamsOpened:   s.streamsOpened.Load(),
-		SetupMS:         s.setupDuration.Milliseconds(),
+		SetupMS:         DurationMS(s.setupDuration),
+		NegotiateMS:     negotiateMS,
+		DirectAttemptMS: directAttemptMS,
 		DurationMS:      dur.Milliseconds(),
 		LastAuthRXAgeMS: lastAge.Milliseconds(),
+		Attribution:     localAttr,
+		PeerAttribution: peerAttr,
 		ScreenSessions:  scSessions,
 		ScreenTxBytes:   scTxB,
 		ScreenRxBytes:   scRxB,
@@ -1441,6 +1568,9 @@ func (s *Session) ctlWriteLoop() {
 		// coalesced data_rx_ack notifications.
 		select {
 		case out := <-s.prioSendCh:
+			if out.msg.Type == CtlTypeAttribution && out.done == nil && s.localDataClosed.Load() {
+				continue
+			}
 			err := s.writeOneCtl(out.msg)
 			if out.done != nil {
 				out.done <- err
@@ -1461,6 +1591,9 @@ func (s *Session) ctlWriteLoop() {
 		case <-s.ctlDone:
 			return
 		case out := <-s.prioSendCh:
+			if out.msg.Type == CtlTypeAttribution && out.done == nil && s.localDataClosed.Load() {
+				continue
+			}
 			err := s.writeOneCtl(out.msg)
 			if out.done != nil {
 				out.done <- err
@@ -1563,6 +1696,10 @@ func (s *Session) ctlReadLoop() {
 				localPath = PathDirectP2P
 			}
 			s.commitMu.Lock()
+			if s.commitForbidden {
+				s.commitMu.Unlock()
+				continue
+			}
 			if s.committed {
 				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch
 				s.commitMu.Unlock()
@@ -1612,6 +1749,32 @@ func (s *Session) ctlReadLoop() {
 				select {
 				case ch <- msg:
 				default:
+				}
+			}
+
+		case CtlTypeAttribution:
+			// Caller -> Owner only, generation-bound, strictly post-Commit.
+			if s.isClient || msg.LeaseID != s.leaseID || msg.Fence != s.fence || msg.Attribution == nil {
+				continue
+			}
+			if _, _, ok := s.Committed(); !ok {
+				continue
+			}
+			san := msg.Attribution.Sanitized()
+			s.reportMu.Lock()
+			first := s.peerAttribution == nil
+			if first {
+				cp := san
+				s.peerAttribution = &cp
+			}
+			s.reportMu.Unlock()
+			if first {
+				s.peerAttrOnce.Do(func() { close(s.peerAttrCh) })
+				s.handlerMu.RLock()
+				cb := s.onPeerAttribution
+				s.handlerMu.RUnlock()
+				if cb != nil {
+					go cb(san)
 				}
 			}
 
@@ -1842,6 +2005,62 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 			return io.EOF
 		}
 	}
+}
+
+// EnqueueAttribution records Caller's zero-secret PathAttribution locally and
+// submits it asynchronously on the independent ctl lane strictly after Commit
+// without blocking session startup (v0.7.0 spec §1 D2). Drops silently if the
+// ctl send queue is saturated or the session is already closing, so optional
+// attribution never delays startup or starves terminal RPCs.
+func (s *Session) EnqueueAttribution(attr PathAttribution) error {
+	if s == nil {
+		return envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	if !s.isClient {
+		return envelope.New(envelope.CodeInvalidInput, "only caller may send ctl attribution")
+	}
+	if _, _, ok := s.Committed(); !ok {
+		return envelope.New(envelope.CodeInvalidInput, "ctl attribution requires committed session")
+	}
+	san := attr.Sanitized()
+	s.SetLocalAttribution(san)
+	if s.localDataClosed.Load() {
+		return nil
+	}
+	s.enqueueCtl(CtlMessage{
+		Type:        CtlTypeAttribution,
+		LeaseID:     s.leaseID,
+		Fence:       s.fence,
+		Attribution: &san,
+	})
+	return nil
+}
+
+// SendAttribution records Caller's zero-secret PathAttribution locally and
+// flushes it synchronously to Owner on the independent ctl lane strictly after
+// Commit (v0.7.0 spec §1 D2). Bounded by ctx; callers should treat send errors
+// as non-fatal so attribution never aborts or stalls a committed session.
+func (s *Session) SendAttribution(ctx context.Context, attr PathAttribution) error {
+	if s == nil {
+		return envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	if !s.isClient {
+		return envelope.New(envelope.CodeInvalidInput, "only caller may send ctl attribution")
+	}
+	if _, _, ok := s.Committed(); !ok {
+		return envelope.New(envelope.CodeInvalidInput, "ctl attribution requires committed session")
+	}
+	san := attr.Sanitized()
+	s.SetLocalAttribution(san)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.sendCtlSync(ctx, CtlMessage{
+		Type:        CtlTypeAttribution,
+		LeaseID:     s.leaseID,
+		Fence:       s.fence,
+		Attribution: &san,
+	})
 }
 
 // SendProgress emits a typed, non-blocking progress notification on the ctl lane.

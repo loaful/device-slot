@@ -22,9 +22,9 @@ import (
 )
 
 const (
-	// ProtocolVersion is the v4 click-to-lend bootstrap + post-Accept signaling
-	// wire protocol version (v0.5.0 spec §3, ALPN device-slot-lend/4).
-	ProtocolVersion = 4
+	// ProtocolVersion is the v5 click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (v0.7.0, ALPN device-slot-lend/5).
+	ProtocolVersion = 5
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
 
@@ -283,7 +283,7 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 		return nil, err
 	}
 	var b []byte
-	b = append(b, "device-slot-lend-request-v4\x00"...)
+	b = append(b, "device-slot-lend-request-v5\x00"...)
 	b = appendU32(b, uint32(req.Version))
 	b = appendLenStr(b, req.RID)
 	b = appendLenStr(b, req.BrokerID)
@@ -379,7 +379,7 @@ func computeGrantDigest(p GrantDigestParams, share bool) ([]byte, error) {
 	if share {
 		b = append(b, "device-slot-share-grant-v1\x00"...)
 	} else {
-		b = append(b, "device-slot-lend-grant-v4\x00"...)
+		b = append(b, "device-slot-lend-grant-v5\x00"...)
 		b = appendLenBytes(b, p.RequestHash)
 	}
 	b = appendLenStr(b, p.RID)

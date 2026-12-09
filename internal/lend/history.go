@@ -12,10 +12,13 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// CloseReport aliases tunnel.CloseReport so packages such as internal/lendui
-// can surface the zero-secret termination summary without importing
-// internal/tunnel directly.
-type CloseReport = tunnel.CloseReport
+// CloseReport and PathAttribution alias tunnel types so packages such as
+// internal/lendui can surface the zero-secret termination summary and two-sided
+// path attribution without importing internal/tunnel directly.
+type (
+	CloseReport     = tunnel.CloseReport
+	PathAttribution = tunnel.PathAttribution
+)
 
 const (
 	// DefaultHistoryLimit caps how many recent ended lends `lend status` returns.
@@ -36,21 +39,23 @@ const (
 // <stateDir>/lend/history.jsonl (0600) so `lend status` and the lend page can
 // display recent ended lends after the ephemeral worker exits.
 type HistoryEntry struct {
-	Timestamp   string       `json:"ts"`
-	LeaseID     string       `json:"lease_id"`
-	Serial      string       `json:"serial"`
-	Model       string       `json:"model,omitempty"`
-	Fence       uint64       `json:"fence"`
-	Rights      Rights       `json:"rights"`
-	CallerFP    string       `json:"caller_fp"`
-	Broker      string       `json:"broker"`
-	Path        string       `json:"path,omitempty"`
-	Cause       string       `json:"cause"`
-	Detail      string       `json:"detail,omitempty"`
-	CloseReport *CloseReport `json:"close_report,omitempty"`
-	StartedAt   string       `json:"started_at"`
-	EndedAt     string       `json:"ended_at"`
-	ExpiresAt   string       `json:"expires_at"`
+	Timestamp         string           `json:"ts"`
+	LeaseID           string           `json:"lease_id"`
+	Serial            string           `json:"serial"`
+	Model             string           `json:"model,omitempty"`
+	Fence             uint64           `json:"fence"`
+	Rights            Rights           `json:"rights"`
+	CallerFP          string           `json:"caller_fp"`
+	Broker            string           `json:"broker"`
+	Path              string           `json:"path,omitempty"`
+	Cause             string           `json:"cause"`
+	Detail            string           `json:"detail,omitempty"`
+	CloseReport       *CloseReport     `json:"close_report,omitempty"`
+	OwnerAttribution  *PathAttribution `json:"owner_attribution,omitempty"`
+	CallerAttribution *PathAttribution `json:"caller_attribution,omitempty"`
+	StartedAt         string           `json:"started_at"`
+	EndedAt           string           `json:"ended_at"`
+	ExpiresAt         string           `json:"expires_at"`
 }
 
 // AppendHistory atomically appends one non-secret terminal lend record to
@@ -63,6 +68,18 @@ func AppendHistory(stateDir string, entry HistoryEntry) error {
 		entry.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
 	entry.Detail = strings.TrimSpace(sanitize.Strip(entry.Detail))
+	if entry.CloseReport != nil {
+		cp := entry.CloseReport.Sanitized()
+		entry.CloseReport = &cp
+	}
+	if entry.OwnerAttribution != nil {
+		cp := entry.OwnerAttribution.Sanitized()
+		entry.OwnerAttribution = &cp
+	}
+	if entry.CallerAttribution != nil {
+		cp := entry.CallerAttribution.Sanitized()
+		entry.CallerAttribution = &cp
+	}
 	dir := LendDir(stateDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return envelope.New(envelope.CodeInternal, "create lend history dir %s: %v", dir, err)

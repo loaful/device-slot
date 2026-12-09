@@ -29,9 +29,11 @@ import (
 )
 
 const (
-	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v4 lend
-	// bootstrap and post-Accept signaling channel (v0.5.0 spec §3).
-	LendALPN = "device-slot-lend/4"
+	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v5 lend
+	// bootstrap and post-Accept signaling channel (v0.7.0 clean-slate bump so
+	// mixed v0.6.0/v0.7.0 builds fail cleanly at TLS ALPN instead of mid-flight
+	// on split FallbackReason enums or the post-Commit ctl attribution RPC).
+	LendALPN = "device-slot-lend/5"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
@@ -144,7 +146,7 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 
 // CallerServerTLSConfig builds the Caller's TLS 1.3 server config presenting a
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
-// with exact ALPN device-slot-lend/2, no resumption, no 0-RTT, and no Web PKI.
+// with exact ALPN device-slot-lend/5, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedRecipientPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeInvalidInput, "caller TLS server requires 32-byte recipient key pin P")
@@ -172,7 +174,7 @@ func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub e
 
 // ProviderClientTLSConfig builds the Provider's TLS 1.3 client config
 // presenting a self-signed cert for P=pub(I) and pinning the Caller's exact
-// server key C, with exact ALPN device-slot-lend/2, no resumption, no 0-RTT,
+// server key C, with exact ALPN device-slot-lend/5, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {
@@ -1577,13 +1579,22 @@ func clampDeadline(ctx context.Context, d time.Time) time.Time {
 }
 
 // closeTLSConn bounds the best-effort TLS close_notify write so closing a
-// half-open or unbuffered stream can never block indefinitely.
+// half-open or unbuffered stream can never block for Go's 5 s default Close
+// deadline.
 func closeTLSConn(c *tls.Conn) {
 	if c == nil {
 		return
 	}
-	_ = c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	// Go's crypto/tls.(*Conn).Close overwrites SetWriteDeadline with 5 s when
+	// writing close_notify; close the underlying NetConn after a short grace
+	// so stalled/unbuffered streams never stall negotiation teardown.
+	timer := time.AfterFunc(50*time.Millisecond, func() {
+		if nc := c.NetConn(); nc != nil {
+			_ = nc.Close()
+		}
+	})
 	_ = c.Close()
+	timer.Stop()
 }
 
 func wrapBootstrapErr(phase string, err error) error {
