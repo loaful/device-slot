@@ -124,17 +124,28 @@ func borrowControlSocket(stateDir, leaseID string) string {
 	return filepath.Join(borrowControlDir(stateDir), leaseID+".sock")
 }
 
+// borrowControlStatus is the reply to a `status <lease>` request on the
+// borrow --hold control socket: the hold deadline and the screen.sock this
+// hold serves ("" without screen rights).
+type borrowControlStatus struct {
+	LeaseID      string `json:"lease_id"`
+	Serial       string `json:"serial"`
+	ExpiresUnix  int64  `json:"expires_unix"`
+	ScreenSocket string `json:"screen_socket,omitempty"`
+}
+
 type borrowControlServer struct {
 	sockPath  string
 	dirPath   string
 	leaseID   string
+	status    borrowControlStatus
 	onRelease func() (confirmed bool)
 	ln        net.Listener
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
 
-func startBorrowControlServer(stateDir, leaseID string, onRelease func() bool) (*borrowControlServer, error) {
+func startBorrowControlServer(stateDir, leaseID string, status borrowControlStatus, onRelease func() bool) (*borrowControlServer, error) {
 	if stateDir == "" || leaseID == "" || onRelease == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "borrow control server requires stateDir, leaseID, and onRelease")
 	}
@@ -190,6 +201,7 @@ func startBorrowControlServer(stateDir, leaseID string, onRelease func() bool) (
 		sockPath:  sockPath,
 		dirPath:   dir,
 		leaseID:   leaseID,
+		status:    status,
 		onRelease: onRelease,
 		ln:        ln,
 	}
@@ -236,7 +248,7 @@ func (s *borrowControlServer) handleConn(conn net.Conn) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) != 2 || fields[0] != "release" {
+	if len(fields) != 2 || (fields[0] != "release" && fields[0] != "status") {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR invalid_input malformed borrow control request\n")
 		return
@@ -244,6 +256,14 @@ func (s *borrowControlServer) handleConn(conn net.Conn) {
 	if fields[1] != s.leaseID {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR fence_mismatch expected lease %s got %s\n", s.leaseID, fields[1])
+		return
+	}
+	if fields[0] == "status" {
+		st := s.status
+		st.LeaseID = s.leaseID
+		raw, _ := json.Marshal(st)
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(conn, "OK %s\n", raw)
 		return
 	}
 	confirmed := s.onRelease()
@@ -255,20 +275,22 @@ func (s *borrowControlServer) handleConn(conn net.Conn) {
 	}
 }
 
-func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) (bool, error) {
+// borrowControlCall sends one `<op> <lease>` line to the borrow --hold
+// control socket and returns its trimmed reply line.
+func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (string, error) {
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
-		return false, envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
+		return "", envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
 	}
 	sockPath := borrowControlSocket(stateDir, leaseID)
 	fi, err := os.Lstat(sockPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, envelope.New(envelope.CodeNotFound, "no active borrow --hold session for lease %s", leaseID)
+		return "", envelope.New(envelope.CodeNotFound, "no active borrow --hold session for lease %s", leaseID)
 	}
 	if err != nil {
-		return false, envelope.New(envelope.CodeInternal, "stat borrow control socket %s: %v", sockPath, err)
+		return "", envelope.New(envelope.CodeInternal, "stat borrow control socket %s: %v", sockPath, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
-		return false, envelope.New(envelope.CodeInvalidInput, "borrow control path %s is not a unix socket", sockPath)
+		return "", envelope.New(envelope.CodeInvalidInput, "borrow control path %s is not a unix socket", sockPath)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, borrowControlDialTimeout)
@@ -277,33 +299,64 @@ func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) 
 	conn, err := d.DialContext(callCtx, "unix", sockPath)
 	if err != nil {
 		if errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT) {
-			return false, envelope.New(envelope.CodeNotFound, "borrow --hold session %s is no longer running", leaseID)
+			return "", envelope.New(envelope.CodeNotFound, "borrow --hold session %s is no longer running", leaseID)
 		}
-		return false, envelope.New(envelope.CodeResourceLocked, "connect borrow --hold session %s: %v", leaseID, err)
+		return "", envelope.New(envelope.CodeResourceLocked, "connect borrow --hold session %s: %v", leaseID, err)
 	}
 	defer conn.Close()
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
-	if _, err := fmt.Fprintf(conn, "release %s\n", leaseID); err != nil {
-		return false, envelope.New(envelope.CodeInternal, "send borrow release request: %v", err)
+	if _, err := fmt.Fprintf(conn, "%s %s\n", op, leaseID); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "send borrow %s request: %v", op, err)
 	}
 	reply, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
-		return false, envelope.New(envelope.CodeInternal, "wait for borrow release acknowledgement: %v", err)
+		return "", envelope.New(envelope.CodeInternal, "wait for borrow %s reply: %v", op, err)
 	}
-	reply = strings.TrimSpace(reply)
+	return strings.TrimSpace(reply), nil
+}
+
+func borrowControlReplyError(reply string) error {
+	if rest, ok := strings.CutPrefix(reply, "ERR "); ok {
+		codeStr, msg, _ := strings.Cut(rest, " ")
+		return envelope.New(envelope.Code(codeStr), "%s", msg)
+	}
+	return envelope.New(envelope.CodeInternal, "unexpected borrow control reply %q", reply)
+}
+
+// requestBorrowControlStatus reads the deadline and screen.sock of the live
+// borrow --hold session for leaseID.
+func requestBorrowControlStatus(ctx context.Context, stateDir, leaseID string) (borrowControlStatus, error) {
+	reply, err := borrowControlCall(ctx, stateDir, leaseID, "status")
+	if err != nil {
+		return borrowControlStatus{}, err
+	}
+	raw, ok := strings.CutPrefix(reply, "OK ")
+	if !ok {
+		return borrowControlStatus{}, borrowControlReplyError(reply)
+	}
+	var st borrowControlStatus
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&st); err != nil || st.LeaseID != leaseID {
+		return borrowControlStatus{}, envelope.New(envelope.CodeInternal, "malformed borrow status reply for lease %s", leaseID)
+	}
+	return st, nil
+}
+
+func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) (bool, error) {
+	reply, err := borrowControlCall(ctx, stateDir, leaseID, "release")
+	if err != nil {
+		return false, err
+	}
 	if reply == "OK confirmed=true" {
 		return true, nil
 	}
 	if reply == "OK confirmed=false" {
 		return false, nil
 	}
-	if rest, ok := strings.CutPrefix(reply, "ERR "); ok {
-		codeStr, msg, _ := strings.Cut(rest, " ")
-		return false, envelope.New(envelope.Code(codeStr), "%s", msg)
-	}
-	return false, envelope.New(envelope.CodeInternal, "unexpected borrow control reply %q", reply)
+	return false, borrowControlReplyError(reply)
 }
 
 // --- borrow run ---
@@ -945,7 +998,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	// owner_revoked/disconnect.
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
-	bctlSrv, err := startBorrowControlServer(stateDir, tk.LeaseID, func() bool {
+	bctlStatus := borrowControlStatus{Serial: tk.Serial, ExpiresUnix: expiresWall.Unix()}
+	if screenProxy != nil {
+		bctlStatus.ScreenSocket = screenProxy.SocketPath()
+	}
+	bctlSrv, err := startBorrowControlServer(stateDir, tk.LeaseID, bctlStatus, func() bool {
 		select {
 		case holdStopCh <- struct{}{}:
 		default:

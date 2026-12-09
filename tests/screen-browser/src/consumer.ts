@@ -26,8 +26,18 @@ import {
   type AckMessage,
   type EndMessage,
   type HelloMessage,
+  type InputMessageInput,
   type VideoFrame,
 } from "./wire.js";
+import {
+  AndroidKey,
+  MAX_TEXT_BYTES,
+  fitScreen,
+  formatRemaining,
+  mapKeyboardEvent,
+  splitUTF8,
+  wheelToScroll,
+} from "./shell.js";
 
 // H.264 FourCC ("h264") matching ScrcpyVideoCodecId.H264 without importing @yume-chan/scrcpy.
 const CODEC_H264 = 0x68323634 as unknown as WebCodecsVideoDecoder.Options["codec"];
@@ -296,6 +306,8 @@ class ReferenceScreenConsumer {
   #waiters: PendingMarkerWaiter[] = [];
   #closed = false;
   #statusEl: HTMLElement | null;
+  /** Called after every state change the UI shell may render. */
+  onChange: (() => void) | null = null;
 
   constructor(
     wsUrl: string,
@@ -400,6 +412,71 @@ class ReferenceScreenConsumer {
       end: this.#end,
       errors: [...this.#errors],
     };
+  }
+
+  /** The latest host hello, or null before the first one. */
+  hello(): HelloMessage | null {
+    return this.#hello;
+  }
+
+  /**
+   * True while the stream is open and the host granted input rights. A
+   * `view` session never sends input records (the bridge and host refuse
+   * them too).
+   */
+  canInput(): boolean {
+    const rights = this.#hello?.rights;
+    return (
+      (rights === "interact" || rights === "debug") &&
+      this.#end === null &&
+      this.#ws.readyState === WebSocket.OPEN
+    );
+  }
+
+  /** Sizes the display element in CSS pixels (the video keeps its aspect). */
+  setDisplaySize(width: number, height: number): void {
+    if (width <= 0 || height <= 0) return;
+    this.#displayEl.style.width = `${width}px`;
+    this.#displayEl.style.height = `${height}px`;
+  }
+
+  /** Presses and releases one Android keycode. */
+  sendKey(keycode: number, metaState = 0): boolean {
+    return (
+      this.#sendInput({ op: "key", action: "down", keycode, meta_state: metaState }) &&
+      this.#sendInput({ op: "key", action: "up", keycode, meta_state: metaState })
+    );
+  }
+
+  /** BACK, or screen-on when the display is off (scrcpy BACK_OR_SCREEN_ON). */
+  sendBackOrScreenOn(): boolean {
+    return (
+      this.#sendInput({ op: "back_or_screen_on", action: "down" }) &&
+      this.#sendInput({ op: "back_or_screen_on", action: "up" })
+    );
+  }
+
+  /** Injects text, split into wire-sized UTF-8 chunks. */
+  sendText(text: string): boolean {
+    for (const chunk of splitUTF8(text, MAX_TEXT_BYTES)) {
+      if (!this.#sendInput({ op: "text", text: chunk })) return false;
+    }
+    return true;
+  }
+
+  #sendInput(fields: Omit<InputMessageInput, "id" | "epoch" | "credit_seq">): boolean {
+    const hello = this.#hello;
+    if (!hello || !this.canInput()) return false;
+    const creditSeq = this.#pacer.takePiggyback();
+    this.#ws.send(
+      encodeInputRecord({
+        ...fields,
+        id: ++this.#nextInputId,
+        epoch: hello.epoch,
+        credit_seq: creditSeq > 0n ? creditSeq : undefined,
+      }),
+    );
+    return true;
   }
 
   samplePixel(nx = 0.5, ny = 0.5): [number, number, number] | null {
@@ -698,40 +775,59 @@ class ReferenceScreenConsumer {
     const inputAllowed = (): boolean =>
       this.#hello?.rights === "interact" || this.#hello?.rights === "debug";
 
+    /** Maps a client point to device pixels for the current hello geometry. */
+    const devicePoint = (ev: MouseEvent): { x: number; y: number; width: number; height: number } | null => {
+      const hello = this.#hello;
+      if (!hello) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
+      return {
+        x: Math.round(nx * hello.width),
+        y: Math.round(ny * hello.height),
+        width: hello.width,
+        height: hello.height,
+      };
+    };
+
     const sendTouch = (
       ev: PointerEvent,
       action: "down" | "move" | "up" | "cancel",
     ): void => {
-      if (!this.#hello || !inputAllowed() || this.#ws.readyState !== WebSocket.OPEN) return;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-
-      const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
-      const ny = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
-      const x = Math.round(nx * this.#hello.width);
-      const y = Math.round(ny * this.#hello.height);
-
+      const pt = devicePoint(ev);
+      if (!pt) return;
       if (action === "down") {
         this.#lastPointerDownAt = performance.now();
         this.#pointerDownSeq++;
       }
-      const id = ++this.#nextInputId;
-      const creditSeq = this.#pacer.takePiggyback();
-      const record = encodeInputRecord({
-        id,
-        epoch: this.#hello.epoch,
+      this.#sendInput({
         op: "touch",
         action,
         pointer_id: BigInt(ev.pointerId || 1),
-        x,
-        y,
-        width: this.#hello.width,
-        height: this.#hello.height,
+        ...pt,
         pressure: action === "down" || action === "move" ? 1 : 0,
-        credit_seq: creditSeq > 0n ? creditSeq : undefined,
       });
-      this.#ws.send(record);
     };
+
+    el.addEventListener(
+      "wheel",
+      (ev) => {
+        ev.preventDefault();
+        const pt = devicePoint(ev);
+        if (!pt) return;
+        const unit =
+          ev.deltaMode === WheelEvent.DOM_DELTA_LINE
+            ? 40
+            : ev.deltaMode === WheelEvent.DOM_DELTA_PAGE
+              ? el.getBoundingClientRect().height
+              : 1;
+        const { h, v } = wheelToScroll(ev.deltaX * unit, ev.deltaY * unit);
+        if (h === 0 && v === 0) return;
+        this.#sendInput({ op: "scroll", ...pt, h_scroll: h, v_scroll: v });
+      },
+      { passive: false },
+    );
 
     el.addEventListener("pointerdown", (ev) => {
       if (!inputAllowed()) return;
@@ -771,6 +867,7 @@ class ReferenceScreenConsumer {
   }
 
   #updateStatus(): void {
+    this.onChange?.();
     if (!this.#statusEl) return;
     this.#statusEl.textContent = JSON.stringify({
       connected: this.#connected,
@@ -783,6 +880,260 @@ class ReferenceScreenConsumer {
       rgb: this.#lastPixelRGB,
       errors: this.#errors.length,
     });
+  }
+}
+
+interface LeaseStateView {
+  lease_id: string;
+  serial: string;
+  expires_unix?: number;
+  release: boolean;
+  note?: string;
+}
+
+interface UIStateView {
+  now_unix: number;
+  released: boolean;
+  lease?: LeaseStateView;
+}
+
+const SESSION_HEADER = "X-Device-Slot-Token";
+const STATE_POLL_MS = 10_000;
+const COUNTDOWN_LOW_SECONDS = 120;
+
+/**
+ * Human-control shell around the consumer: status bar (connection, device,
+ * rights, lease countdown, release), orientation-aware fitting, navigation
+ * keys, text entry, and keyboard routing. A `view` session gets no control
+ * surface and sends no input.
+ */
+class ScreenShell {
+  #consumer: ReferenceScreenConsumer;
+  #session: string;
+  #app: HTMLElement;
+  #stage: HTMLElement;
+  #mount: HTMLElement;
+  #conn: HTMLElement;
+  #device: HTMLElement;
+  #rights: HTMLElement;
+  #countdown: HTMLElement;
+  #release: HTMLButtonElement;
+  #textInput: HTMLInputElement;
+  #notice: HTMLElement;
+  #controls: Array<HTMLButtonElement | HTMLInputElement>;
+  #lease: LeaseStateView | null = null;
+  #stateKnown = false;
+  /** The loopback API stopped answering (screen ui exited): no more polls. */
+  #apiGone = false;
+  #pollTimer = 0;
+  #wasConnected = false;
+  #clockSkewSec = 0;
+  #released = false;
+  #releasing = false;
+  #message = "";
+  #fitKey = "";
+
+  constructor(consumer: ReferenceScreenConsumer, session: string) {
+    this.#consumer = consumer;
+    this.#session = session;
+    const byId = <T extends HTMLElement>(id: string): T => {
+      const el = document.getElementById(id);
+      if (!el) throw new Error(`missing #${id}`);
+      return el as T;
+    };
+    this.#app = byId("screen-app");
+    this.#stage = byId("stage");
+    this.#mount = byId("screen-mount");
+    this.#conn = byId("conn-state");
+    this.#device = byId("device-label");
+    this.#rights = byId("rights-badge");
+    this.#countdown = byId("countdown");
+    this.#release = byId<HTMLButtonElement>("release-btn");
+    this.#textInput = byId<HTMLInputElement>("text-input");
+    this.#notice = byId("notice");
+    this.#controls = Array.from(document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(".ctl"));
+
+    for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"))) {
+      const keycode = Number(btn.dataset.keycode);
+      btn.addEventListener("click", () => {
+        if (keycode === AndroidKey.BACK) consumer.sendBackOrScreenOn();
+        else consumer.sendKey(keycode, 0);
+        this.#mount.focus({ preventScroll: true });
+      });
+    }
+    byId<HTMLFormElement>("text-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const text = this.#textInput.value;
+      if (text === "") return;
+      if (consumer.sendText(text)) this.#textInput.value = "";
+    });
+    // Pointer input calls preventDefault, so focus the screen explicitly:
+    // keyboard events then go to the device until focus moves elsewhere.
+    this.#mount.addEventListener("pointerdown", () => this.#mount.focus({ preventScroll: true }));
+    this.#mount.addEventListener("keydown", (ev) => this.#onKey(ev));
+    this.#release.addEventListener("click", () => void this.#onRelease());
+    // Refit whenever the stage changes size: window resize, orientation
+    // relayout, or the notice/diagnostics rows growing.
+    new ResizeObserver(() => {
+      this.#fitKey = "";
+      this.#fit();
+    }).observe(this.#stage);
+    consumer.onChange = () => this.render();
+    window.setInterval(() => this.#renderCountdown(), 1000);
+    this.#pollTimer = window.setInterval(() => void this.#pollState(), STATE_POLL_MS);
+    void this.#pollState();
+    this.render();
+  }
+
+  #onKey(ev: KeyboardEvent): void {
+    if (ev.isComposing || !this.#consumer.canInput()) return;
+    const mapped = mapKeyboardEvent(ev);
+    if (mapped.kind === "ignore") return;
+    ev.preventDefault();
+    if (mapped.kind === "key") this.#consumer.sendKey(mapped.keycode, mapped.metaState);
+    else this.#consumer.sendText(mapped.text);
+  }
+
+  /** The API is gone for good: stop polling and drop the cached lease. */
+  #endApi(): void {
+    if (this.#apiGone) return;
+    this.#apiGone = true;
+    window.clearInterval(this.#pollTimer);
+    this.#lease = null;
+    this.render();
+  }
+
+  async #pollState(): Promise<void> {
+    if (this.#released || this.#apiGone) return;
+    try {
+      const res = await fetch("/api/state", {
+        headers: { [SESSION_HEADER]: this.#session },
+        credentials: "omit",
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) {
+        this.#endApi(); // the session this page holds is no longer valid
+        return;
+      }
+      if (!res.ok || this.#apiGone) return;
+      const st = (await res.json()) as UIStateView;
+      // The API may have gone (or the lease been released) while the body
+      // was in flight; a stale answer must not restore lease actions.
+      if (this.#apiGone || this.#released) return;
+      this.#clockSkewSec = st.now_unix - Date.now() / 1000;
+      this.#lease = st.lease ?? null;
+      this.#stateKnown = true;
+      if (st.released) this.#released = true;
+      this.render();
+    } catch {
+      // Network failure: screen ui has exited (it exits when the screen
+      // session ends), so its API will not come back.
+      this.#endApi();
+    }
+  }
+
+  async #onRelease(): Promise<void> {
+    if (!this.#lease?.release || this.#released || this.#releasing) return;
+    if (!window.confirm("Release this lease? The screen session ends and the device returns to the pool.")) return;
+    this.#releasing = true;
+    this.render();
+    try {
+      const res = await fetch("/api/release", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", [SESSION_HEADER]: this.#session },
+        body: "{}",
+        credentials: "omit",
+        cache: "no-store",
+      });
+      const body = (await res.json().catch(() => ({}))) as { error?: unknown };
+      if (!res.ok) {
+        throw new Error(typeof body.error === "string" ? body.error : `HTTP ${res.status}`);
+      }
+      this.#released = true;
+      this.#message = "Lease released. You can close this tab.";
+    } catch (err) {
+      this.#message = `Release failed: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      this.#releasing = false;
+    }
+    this.render();
+  }
+
+  #fit(): void {
+    const hello = this.#consumer.hello();
+    if (!hello) return;
+    const key = `${hello.epoch}:${hello.width}x${hello.height}`;
+    if (key === this.#fitKey) return;
+    const orientation = hello.width > hello.height ? "landscape" : "portrait";
+    if (this.#app.dataset.orientation !== orientation) {
+      // The grid changes shape with orientation; lay it out before measuring.
+      this.#app.dataset.orientation = orientation;
+    }
+    const fit = fitScreen(hello.width, hello.height, this.#stage.clientWidth, this.#stage.clientHeight);
+    this.#consumer.setDisplaySize(fit.width, fit.height);
+    this.#fitKey = key;
+  }
+
+  #renderCountdown(): void {
+    const exp = this.#lease?.expires_unix;
+    if (this.#released || exp === undefined) {
+      this.#countdown.textContent =
+        this.#stateKnown && !this.#lease && !this.#released && !this.#apiGone ? "No lease info" : "";
+      this.#countdown.classList.remove("low");
+      return;
+    }
+    const left = exp - (Date.now() / 1000 + this.#clockSkewSec);
+    this.#countdown.textContent = `Lease ${formatRemaining(left)}`;
+    this.#countdown.classList.toggle("low", left < COUNTDOWN_LOW_SECONDS);
+  }
+
+  render(): void {
+    const st = this.#consumer.getState();
+    if (st.connected) {
+      this.#wasConnected = true;
+    } else if (this.#wasConnected) {
+      // The stream dropped: ask the API now whether screen ui is still there
+      // (a WebSocket-only failure keeps the lease and release available).
+      this.#wasConnected = false;
+      void this.#pollState();
+    }
+    const hello = st.hello;
+    const rights = hello?.rights ?? "";
+    const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
+      ? "ended"
+      : st.connected && hello
+        ? "live"
+        : "connecting";
+    this.#app.dataset.rights = rights;
+    this.#app.dataset.phase = phase;
+    this.#conn.textContent =
+      phase === "live"
+        ? "Live"
+        : phase === "connecting"
+          ? "Connecting…"
+          : this.#released
+            ? "Released"
+            : st.end
+              ? `Ended: ${st.end.code}`
+              : "Disconnected";
+    this.#device.textContent = hello
+      ? `${hello.device_name || this.#lease?.serial || "device"} · ${hello.width}×${hello.height}`
+      : "";
+    this.#rights.textContent = rights === "view" ? "View only" : rights;
+    this.#rights.classList.toggle("view", rights === "view");
+    const canInput = phase === "live" && this.#consumer.canInput();
+    for (const el of this.#controls) el.disabled = !canInput;
+    this.#release.hidden = !this.#lease?.release && !this.#released;
+    this.#release.disabled = this.#released || this.#releasing || !this.#lease?.release;
+    this.#release.textContent = this.#released ? "Released" : this.#releasing ? "Releasing…" : "Release lease";
+    this.#renderCountdown();
+    this.#fit();
+    const ack = st.lastInputAck;
+    const ackNote = ack && !ack.ok ? `Last input refused: ${ack.code ?? "error"} ${ack.message ?? ""}`.trim() : "";
+    const endNote = st.end && !this.#released ? `Screen session ended (${st.end.code})${st.end.message ? `: ${st.end.message}` : ""}` : "";
+    const leaseNote = this.#released ? "" : (this.#lease?.note ?? "");
+    const text = [this.#message, endNote, ackNote, leaseNote].filter((s) => s !== "").join("\n");
+    if (this.#notice.textContent !== text) this.#notice.textContent = text;
   }
 }
 
@@ -851,6 +1202,7 @@ async function boot(): Promise<void> {
     mount,
     status,
   );
+  new ScreenShell(consumer, session);
   window.__dsScreen = {
     getState: () => consumer.getState(),
     samplePixel: (nx?: number, ny?: number) => consumer.samplePixel(nx, ny),

@@ -10,6 +10,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/wire.ts", "src/types.ts", "src/consumer.ts"],
+  "include": ["src/wire.ts", "src/types.ts", "src/shell.ts", "src/consumer.ts"],
   "exclude": ["node_modules", "dist"]
 }

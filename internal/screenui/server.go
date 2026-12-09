@@ -35,6 +35,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/sanitize"
 )
 
 //go:embed assets/index.html
@@ -69,7 +70,23 @@ const (
 	maxClientRecordBytes = 64 * 1024        // c2h JSON body cap
 	dialTimeout          = 5 * time.Second
 	jsonHandlerDeadline  = 10 * time.Second
+	// releaseTimeout bounds one Config.Release call (a local lease release or
+	// a borrow --hold teardown).
+	releaseTimeout = 30 * time.Second
 )
+
+// HeaderSessionToken carries the session token on JSON API requests.
+const HeaderSessionToken = "X-Device-Slot-Token"
+
+// Lease describes the lease that serves the bridged screen.sock, when known.
+type Lease struct {
+	LeaseID string
+	Serial  string
+	// ExpiresAt is the lease deadline; zero when unknown.
+	ExpiresAt time.Time
+	// Note explains to the user why release is not offered, when it is not.
+	Note string
+}
 
 // Socket deadlines (variables so tests can shorten them).
 var (
@@ -89,7 +106,30 @@ type Config struct {
 	// SocketPath is the absolute AF_UNIX screen.sock path every WebSocket
 	// stream is bridged to.
 	SocketPath string
-	Now        func() time.Time
+	// Lease, when non-nil, reports the current lease bound to SocketPath (it
+	// is called on every state read so renewals show up). A nil Lease or a
+	// false second result means no lease is known: no countdown.
+	Lease func() (Lease, bool)
+	// Release, when non-nil, releases that lease; the page offers release
+	// only when both Lease and Release are set.
+	Release func(ctx context.Context) error
+	Now     func() time.Time
+}
+
+// LeaseView is the lease part of GET /api/state.
+type LeaseView struct {
+	LeaseID     string `json:"lease_id"`
+	Serial      string `json:"serial"`
+	ExpiresUnix int64  `json:"expires_unix,omitempty"`
+	Release     bool   `json:"release"`
+	Note        string `json:"note,omitempty"`
+}
+
+// StateView is the JSON body of GET /api/state and POST /api/release.
+type StateView struct {
+	NowUnix  int64      `json:"now_unix"`
+	Released bool       `json:"released"`
+	Lease    *LeaseView `json:"lease,omitempty"`
 }
 
 type tokenEntry struct {
@@ -106,9 +146,17 @@ type Server struct {
 	csp      string
 	sockPath string
 	nowFn    func() time.Time
+	leaseFn  func() (Lease, bool)
+	release  func(ctx context.Context) error
 
-	mu           sync.Mutex
-	closed       bool
+	mu        sync.Mutex
+	closed    bool
+	released  bool
+	releasing bool
+	// releaseWG tracks an in-flight /api/release: the release ends the
+	// screen session, which makes the caller Close this server, and Close
+	// must still let that request answer.
+	releaseWG    sync.WaitGroup
 	pendingBoots []tokenEntry
 	sessions     []tokenEntry
 	streams      map[*bridgeStream]struct{}
@@ -144,6 +192,8 @@ func Start(cfg Config) (*Server, error) {
 		csp:      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws://" + host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 		sockPath: cfg.SocketPath,
 		nowFn:    nowFn,
+		leaseFn:  cfg.Lease,
+		release:  cfg.Release,
 		streams:  map[*bridgeStream]struct{}{},
 
 		serveDone: make(chan struct{}),
@@ -206,6 +256,7 @@ func (s *Server) Close() error {
 	for _, st := range streams {
 		st.abort()
 	}
+	s.releaseWG.Wait()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	err := s.httpSrv.Shutdown(shutCtx)
 	shutCancel()
@@ -246,6 +297,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		serveStatic(w, r, "text/css; charset=utf-8", embeddedAppCSS)
 	case "/api/session":
 		s.handleSession(w, r)
+	case "/api/state":
+		s.handleState(w, r)
+	case "/api/release":
+		s.handleRelease(w, r)
 	case "/ws":
 		s.handleWS(w, r)
 	default:
@@ -353,6 +408,123 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	s.sessions = appendBounded(s.sessions, tokenEntry{token: sessionTok, createdAt: s.nowFn().UTC()}, maxActiveSessions)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]string{"token": sessionTok, "subprotocol": WSSubprotocol})
+}
+
+func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) bool {
+	if !s.validSession(r.Header.Get(HeaderSessionToken)) {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	return true
+}
+
+func (s *Server) snapshot() StateView {
+	s.mu.Lock()
+	released := s.released
+	s.mu.Unlock()
+	st := StateView{NowUnix: s.nowFn().Unix(), Released: released}
+	if s.leaseFn != nil {
+		if l, ok := s.leaseFn(); ok {
+			v := &LeaseView{LeaseID: l.LeaseID, Serial: l.Serial, Release: s.release != nil && !released, Note: l.Note}
+			if !l.ExpiresAt.IsZero() {
+				v.ExpiresUnix = l.ExpiresAt.Unix()
+			}
+			st.Lease = v
+		}
+	}
+	return st
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && origin != s.origin {
+		writeJSONError(w, http.StatusForbidden, "origin mismatch")
+		return
+	}
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" {
+		writeJSONError(w, http.StatusForbidden, "same-origin fetch required")
+		return
+	}
+	if len(r.URL.RawQuery) > 0 {
+		writeJSONError(w, http.StatusBadRequest, "unsupported query parameter")
+		return
+	}
+	if !s.requireSession(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.snapshot())
+}
+
+// handleRelease releases the bound lease once. The screen session then ends,
+// its screen.sock disappears, and every bridged stream closes.
+func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutationHeaders(w, r) || !s.requireSession(w, r) {
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(s.nowFn().Add(jsonHandlerDeadline))
+	// Exactly `{}`: a pointer so JSON null (and other shapes) are refused.
+	var empty *struct{}
+	if err := decodeStrictBody(r.Body, &empty); err != nil || empty == nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid release request")
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	// The release may outlast the plain-request WriteTimeout.
+	_ = rc.SetWriteDeadline(time.Now().Add(releaseTimeout + 5*time.Second))
+	// Read the live binding outside the lock (it may touch the filesystem),
+	// then decide under it: a completed or running release wins over a
+	// lookup that raced with it, since the release itself removes the lease.
+	bound := false
+	if s.release != nil && s.leaseFn != nil {
+		_, bound = s.leaseFn()
+	}
+	s.mu.Lock()
+	if s.released {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, s.snapshot())
+		return
+	}
+	if s.releasing {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "release already in progress")
+		return
+	}
+	if !bound {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "no releasable lease is bound to this screen")
+		return
+	}
+	if s.closed {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "screen ui is shutting down")
+		return
+	}
+	s.releasing = true
+	s.releaseWG.Add(1)
+	defer s.releaseWG.Done() // after the response below is written
+	s.mu.Unlock()
+
+	// A closed tab must not cancel a half-done release.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), releaseTimeout)
+	err := s.release(ctx)
+	cancel()
+
+	s.mu.Lock()
+	s.releasing = false
+	if err == nil {
+		s.released = true
+	}
+	s.mu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "release failed: "+sanitize.Strip(envelope.As(err).Message))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.snapshot())
 }
 
 // wsOfferedProtocols returns the client's offered WebSocket subprotocols.

@@ -33,11 +33,13 @@ const VECTORS_PATH = path.resolve(
 let harnessBinDir = "";
 let harnessBinPath = "";
 let deviceSlotBin = "";
+let pageHarnessBin = "";
 
 before(() => {
   harnessBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "ds-sb-harness-"));
   harnessBinPath = path.join(harnessBinDir, "screen.test");
   deviceSlotBin = path.join(harnessBinDir, "device-slot");
+  pageHarnessBin = path.join(harnessBinDir, "screenui.test");
   execFileSync("go", ["test", "-c", "-o", harnessBinPath, "./internal/screen"], {
     cwd: REPO_ROOT,
     stdio: "pipe",
@@ -45,6 +47,12 @@ before(() => {
   // The shipped binary: its embedded WebUI bundle is built from this package's
   // src/ (internal/screenui/assets), so the E2E exercises exactly that bundle.
   execFileSync("go", ["build", "-o", deviceSlotBin, "./cmd/device-slot"], {
+    cwd: REPO_ROOT,
+    stdio: "pipe",
+  });
+  // Page harness for the lease countdown/release half of the UI: a real
+  // internal/screenui Server bound to a fake lease (TestScreenUIPageHarness).
+  execFileSync("go", ["test", "-c", "-o", pageHarnessBin, "./internal/screenui"], {
     cwd: REPO_ROOT,
     stdio: "pipe",
   });
@@ -64,6 +72,7 @@ interface HarnessReady {
   rights: string;
 }
 
+/** One decoded scrcpy control message (or rotation) the fake device saw. */
 interface HarnessTouchEvent {
   event: string;
   action: number;
@@ -73,6 +82,11 @@ interface HarnessTouchEvent {
   width: number;
   height: number;
   marker: string;
+  keycode?: number;
+  meta_state?: number;
+  text?: string;
+  h_scroll?: number;
+  v_scroll?: number;
 }
 
 interface RunningHarness {
@@ -82,7 +96,10 @@ interface RunningHarness {
   stop: () => Promise<number | null>;
 }
 
-async function startScreenHarness(rights = "interact"): Promise<RunningHarness> {
+async function startScreenHarness(
+  rights = "interact",
+  extraEnv: Record<string, string> = {},
+): Promise<RunningHarness> {
   // Scrub harness socket/rights env vars so a pre-set host variable can never
   // cause the harness to touch or unlink an unrelated live screen.sock.
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -91,6 +108,8 @@ async function startScreenHarness(rights = "interact"): Promise<RunningHarness> 
   childEnv.DEVICE_SLOT_SCREEN_BROWSER_HARNESS = "1";
   childEnv.DEVICE_SLOT_SCREEN_HARNESS_RIGHTS = rights;
   childEnv.DEVICE_SLOT_SCREEN_HARNESS_PPID = String(process.pid);
+  delete childEnv.DEVICE_SLOT_SCREEN_HARNESS_ROTATE_FILE;
+  Object.assign(childEnv, extraEnv);
 
   const child = spawn(
     harnessBinPath,
@@ -691,6 +710,258 @@ test(
   },
 );
 
+async function waitUntil(what: string, pred: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+async function openShellPage(browser: Browser, url: string, viewport = { width: 900, height: 600 }) {
+  const page = await browser.newPage({ viewport });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") pageErrors.push(`console: ${msg.text()}`);
+  });
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live", null, {
+    timeout: 15_000,
+  });
+  return { page, pageErrors };
+}
+
+const INPUT_EVENTS = new Set(["touch", "key", "text", "scroll", "back_or_screen_on"]);
+
+test(
+  "screen ui shell drives navigation keys, keyboard, text, and wheel input, and adapts to rotation",
+  { timeout: 60_000 },
+  async () => {
+    const rotateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ds-sb-rot-"));
+    const rotateFile = path.join(rotateDir, "rotate");
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact", { DEVICE_SLOT_SCREEN_HARNESS_ROTATE_FILE: rotateFile });
+      const h = harness;
+      ui = await startScreenUI(h.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const { page, pageErrors } = await openShellPage(browser, ui.info.url);
+
+      // Status bar: live, rights, device, and no lease bound to a bare socket.
+      assert.equal(await page.locator("#conn-state").textContent(), "Live");
+      assert.equal(await page.locator("#rights-badge").textContent(), "interact");
+      assert.match((await page.locator("#device-label").textContent()) ?? "", /320×240/);
+      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "No lease info");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+      assert.equal(await page.locator("#screen-app").getAttribute("data-orientation"), "landscape");
+      assert.equal(await page.locator("#controls").isVisible(), true);
+
+      const eventsSince = (start: number, kind: string) => h.events.slice(start).filter((e) => e.event === kind);
+
+      // Navigation buttons: Home/Recents are keycodes; Back is BACK_OR_SCREEN_ON.
+      let mark = h.events.length;
+      await page.getByRole("button", { name: /Home/ }).click();
+      await waitUntil("HOME key down+up", () => eventsSince(mark, "key").length >= 2);
+      assert.deepEqual(eventsSince(mark, "key").map((e) => [e.action, e.keycode]), [[0, 3], [1, 3]]);
+      mark = h.events.length;
+      await page.getByRole("button", { name: /Recents/ }).click();
+      await waitUntil("APP_SWITCH key", () => eventsSince(mark, "key").length >= 2);
+      assert.deepEqual(eventsSince(mark, "key").map((e) => e.keycode), [187, 187]);
+      mark = h.events.length;
+      await page.getByRole("button", { name: /Back/ }).click();
+      await waitUntil("BACK_OR_SCREEN_ON", () => eventsSince(mark, "back_or_screen_on").length >= 2);
+      assert.deepEqual(eventsSince(mark, "back_or_screen_on").map((e) => e.action), [0, 1]);
+      for (const [keycode, label] of [[25, "Vol −"], [24, "Vol +"], [26, "Power"]] as const) {
+        mark = h.events.length;
+        await page.locator(`button[data-keycode="${keycode}"]`).click();
+        await waitUntil(`${label} key`, () => eventsSince(mark, "key").length >= 2);
+        assert.deepEqual(eventsSince(mark, "key").map((e) => [e.action, e.keycode]), [[0, keycode], [1, keycode]], label);
+      }
+
+      // Text box: one UTF-8 text injection.
+      mark = h.events.length;
+      await page.fill("#text-input", "héllo wörld 你好");
+      await page.click("#text-send");
+      await waitUntil("text injection", () => eventsSince(mark, "text").length >= 1);
+      assert.equal(eventsSince(mark, "text")[0]!.text, "héllo wörld 你好");
+      assert.equal(await page.inputValue("#text-input"), "");
+      // Longer than one 300-byte text record: split on code points, in order.
+      const long = "你好".repeat(60) + "!"; // 361 UTF-8 bytes
+      mark = h.events.length;
+      await page.fill("#text-input", long);
+      await page.click("#text-send");
+      await waitUntil("chunked text", () => eventsSince(mark, "text").map((e) => e.text).join("") === long);
+      const chunks = eventsSince(mark, "text").map((e) => e.text!);
+      assert.ok(chunks.length >= 2, `expected >= 2 text records, got ${chunks.length}`);
+      for (const c of chunks) assert.ok(Buffer.byteLength(c, "utf8") <= 300, `chunk of ${Buffer.byteLength(c, "utf8")} bytes`);
+
+      // Clicking the screen focuses it; keys then go to the device.
+      const box = (await page.locator("#screen-display").boundingBox())!;
+      mark = h.events.length;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await waitUntil("touch down+up", () => eventsSince(mark, "touch").length >= 2);
+      mark = h.events.length;
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Shift+ArrowLeft");
+      await page.keyboard.type("a");
+      await waitUntil("keyboard input", () => eventsSince(mark, "key").length >= 4 && eventsSince(mark, "text").length >= 1);
+      assert.deepEqual(
+        eventsSince(mark, "key").map((e) => [e.action, e.keycode, e.meta_state]),
+        [[0, 66, 0], [1, 66, 0], [0, 21, 1], [1, 21, 1]],
+      );
+      assert.equal(eventsSince(mark, "text")[0]!.text, "a");
+
+      // Tab and Shift+Tab leave the screen (keyboard users are never trapped)
+      // and send nothing to the device.
+      await page.locator("#screen-mount").focus();
+      mark = h.events.length;
+      await page.keyboard.press("Tab");
+      assert.notEqual(await page.evaluate(() => document.activeElement?.id), "screen-mount");
+      await page.locator("#screen-mount").focus();
+      await page.keyboard.press("Shift+Tab");
+      assert.notEqual(await page.evaluate(() => document.activeElement?.id), "screen-mount");
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(h.events.slice(mark).filter((e) => INPUT_EVENTS.has(e.event)), []);
+
+      // Wheel down over the screen scrolls content (negative vertical axis).
+      mark = h.events.length;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.wheel(0, 200);
+      await waitUntil("scroll", () => eventsSince(mark, "scroll").length >= 1);
+      const sc = eventsSince(mark, "scroll")[0]!;
+      assert.ok(sc.v_scroll! < 0 && sc.h_scroll === 0, `unexpected scroll ${JSON.stringify(sc)}`);
+      assert.ok(Math.abs(sc.x - 160) <= 2 && Math.abs(sc.y - 120) <= 2, `scroll at ${sc.x},${sc.y}`);
+      assert.equal(await page.locator("#notice").textContent(), "");
+
+      // Rotation: the device swaps to portrait; the page relayouts from the new hello.
+      fs.writeFileSync(rotateFile, "");
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.orientation === "portrait", null, {
+        timeout: 10_000,
+      });
+      const rotated = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(rotated.hello?.width, 240);
+      assert.equal(rotated.hello?.height, 320);
+      const pbox = (await page.locator("#screen-display").boundingBox())!;
+      assert.ok(pbox.height > pbox.width, `portrait display box ${pbox.width}x${pbox.height}`);
+      assert.ok(Math.abs(pbox.width / pbox.height - 0.75) < 0.02, `aspect ${pbox.width}x${pbox.height}`);
+      // Touch after rotation uses the new geometry.
+      mark = h.events.length;
+      await page.mouse.click(pbox.x + pbox.width / 2, pbox.y + pbox.height / 2);
+      await waitUntil("post-rotation touch", () => eventsSince(mark, "touch").length >= 2);
+      const t0 = eventsSince(mark, "touch")[0]!;
+      assert.deepEqual([t0.width, t0.height], [240, 320]);
+
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) await harness.stop();
+      fs.rmSync(rotateDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "screen ui shell shows a view-rights session read-only and sends no input",
+  { timeout: 45_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("view");
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const { page, pageErrors } = await openShellPage(browser, ui.info.url);
+      assert.equal(await page.locator("#screen-app").getAttribute("data-rights"), "view");
+      assert.equal(await page.locator("#rights-badge").textContent(), "View only");
+      assert.equal(await page.locator("#controls").isVisible(), false);
+
+      const box = (await page.locator("#screen-display").boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await page.keyboard.press("Enter");
+      await page.keyboard.type("x");
+      await page.mouse.wheel(0, 200);
+      await new Promise((r) => setTimeout(r, 500));
+      assert.deepEqual(harness.events.filter((e) => INPUT_EVENTS.has(e.event)), []);
+      // Nothing was sent, so nothing was refused either.
+      const st = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(st.lastInputAck, null);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "screen ui shell shows the lease countdown and releases the lease after confirmation",
+  { timeout: 45_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact");
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: harness.ready.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "90",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      const rl = readline.createInterface({ input: ph.stdout! });
+      rl.on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+
+      browser = await chromium.launch({ headless: true });
+      const { page, pageErrors } = await openShellPage(browser, url);
+      await page.waitForFunction(() => /^Lease 1:[0-3]\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      // Under two minutes left: the countdown is flagged.
+      assert.equal(await page.locator("#countdown.low").count(), 1);
+      const release = page.locator("#release-btn");
+      assert.equal(await release.isVisible(), true);
+      assert.equal(await release.isEnabled(), true);
+
+      // Dismissing the confirmation releases nothing.
+      page.once("dialog", (d) => void d.dismiss());
+      await release.click();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(lines.filter((l) => l === "DS_UI_EVENT=release").length, 0);
+
+      page.once("dialog", (d) => void d.accept());
+      await release.click();
+      await waitUntil("release call", () => lines.includes("DS_UI_EVENT=release"));
+      await page.waitForFunction(() => document.getElementById("conn-state")?.textContent === "Released");
+      assert.equal(await release.isDisabled(), true);
+      assert.match((await page.locator("#notice").textContent()) ?? "", /Lease released/);
+      assert.equal(await page.locator("#countdown").textContent(), "");
+      assert.equal(await page.locator("#controls .ctl").first().isDisabled(), true);
+      assert.equal(lines.filter((l) => l === "DS_UI_EVENT=release").length, 1);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) {
+        const exited = new Promise((r) => pageHarness!.once("exit", r));
+        pageHarness.kill("SIGTERM");
+        await exited;
+      }
+      if (harness) await harness.stop();
+    }
+  },
+);
+
 test(
   "screen ui page for a view-rights screen.sock sends no input when clicked",
   { timeout: 45_000 },
@@ -726,6 +997,139 @@ test(
     } finally {
       if (browser) await browser.close();
       if (ui) await ui.stop("SIGKILL");
+      if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "screen ui page stops polling and drops lease actions once screen ui exits",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact");
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: harness.ready.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "900",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+
+      browser = await chromium.launch({ headless: true });
+      const { page } = await openShellPage(browser, url);
+      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      assert.equal(await page.locator("#release-btn").isVisible(), true);
+
+      // screen ui exits: the stream drops, the page checks the API once,
+      // finds it gone, and stops polling with no stale lease actions left.
+      const exited = new Promise((r) => ph.once("exit", r));
+      ph.kill("SIGTERM");
+      await exited;
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "ended");
+      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+      let statePolls = 0;
+      page.on("request", (req) => {
+        if (new URL(req.url()).pathname === "/api/state") statePolls++;
+      });
+      await new Promise((r) => setTimeout(r, 11_000)); // longer than one poll interval
+      assert.equal(statePolls, 0, "the page kept polling a screen ui that has exited");
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) pageHarness.kill("SIGKILL");
+      if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "a state poll whose body arrives after screen ui exits does not restore lease actions",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact");
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: harness.ready.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "900",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+
+      browser = await chromium.launch({ headless: true });
+      const context = await browser.newContext({ viewport: { width: 900, height: 600 } });
+      // Once armed, the next /api/state response gets its headers at once but
+      // its body only when the test releases it (a poll stuck in res.json()).
+      await context.addInitScript(() => {
+        const realFetch = window.fetch.bind(window);
+        const w = window as unknown as { __holdState?: boolean; __releaseStateBody?: () => void };
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const res = await realFetch(input, init);
+          const path = new URL(String(input instanceof Request ? input.url : input), location.href).pathname;
+          if (path !== "/api/state" || !w.__holdState) return res;
+          w.__holdState = false;
+          const body = new Uint8Array(await res.arrayBuffer());
+          const stream = new ReadableStream<Uint8Array>({
+            start(c) {
+              w.__releaseStateBody = () => {
+                c.enqueue(body);
+                c.close();
+              };
+            },
+          });
+          return new Response(stream, { status: res.status, headers: res.headers });
+        };
+      });
+      const page = await context.newPage();
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""), null, {
+        timeout: 15_000,
+      });
+      await page.evaluate(() => {
+        (window as unknown as { __holdState: boolean }).__holdState = true;
+      });
+      // The next scheduled poll (<= 10 s) gets stuck in res.json().
+      await page.waitForFunction(() => typeof (window as unknown as { __releaseStateBody?: unknown }).__releaseStateBody === "function", null, {
+        timeout: 15_000,
+      });
+
+      const exited = new Promise((r) => ph.once("exit", r));
+      ph.kill("SIGTERM");
+      await exited;
+      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+
+      // The stale body now arrives: it must not bring the lease back.
+      await page.evaluate(() => (window as unknown as { __releaseStateBody: () => void }).__releaseStateBody());
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(await page.locator("#countdown").textContent(), "");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) pageHarness.kill("SIGKILL");
       if (harness) await harness.stop();
     }
   },
