@@ -15,6 +15,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/lendui"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/upgrade"
@@ -62,20 +63,28 @@ type Process struct {
 	// UpstreamDialer optionally overrides the host upstream ADB smart-socket
 	// dialer in Go tests so screen and unpark commands stay strictly hermetic.
 	UpstreamDialer adbbridge.UpstreamDialer
+	// LendUIUnattendedPicker optionally overrides lendui.DefaultUnattendedPickerPolicy()
+	// in Go tests so pre-Grant unattended-picker tests run fast without changing
+	// the shipped 75 s default (spec D5.4 / S3). Main never sets it.
+	LendUIUnattendedPicker *lendui.UnattendedPickerPolicy
+	// LendUILongPollMaxWait optionally overrides lendui's 5 s long-poll wait in Go tests.
+	LendUILongPollMaxWait time.Duration
 }
 
 type cliServices struct {
-	adb               adb.Client
-	ios               ios.Client
-	proc              proc.Inspector
-	executable        func() (string, error)
-	releases          *upgrade.Source
-	mac               MacTools
-	lendPresenter     lend.Presenter
-	allowSyntheticTTY bool
-	nowMono           func() time.Duration
-	directProvider    lend.DirectProvider
-	upstreamDialer    adbbridge.UpstreamDialer
+	adb                    adb.Client
+	ios                    ios.Client
+	proc                   proc.Inspector
+	executable             func() (string, error)
+	releases               *upgrade.Source
+	mac                    MacTools
+	lendPresenter          lend.Presenter
+	allowSyntheticTTY      bool
+	nowMono                func() time.Duration
+	directProvider         lend.DirectProvider
+	upstreamDialer         adbbridge.UpstreamDialer
+	lendUIUnattendedPicker *lendui.UnattendedPickerPolicy
+	lendUILongPollMaxWait  time.Duration
 }
 
 //go:noinline
@@ -280,7 +289,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {

@@ -358,6 +358,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 | code | exit | retryable | meaning |
 |---|---|---|---|
 | `adb_unavailable` | 1 | true | adb binary is missing, not executable, timed out, or exited non-zero |
+| `broker_rate_limited` | 1 | true | the relay broker is at capacity or rate-limiting connections; retry after bounded backoff |
 | `broker_unreachable` | 1 | true | remote broker could not be reached |
 | `dependency_missing` | 1 | false | a required local helper binary (such as ffmpeg) is missing from PATH; check hint for fallback |
 | `internal` | 1 | false | unexpected failure inside device-slot; details or a crash dump say where |
@@ -383,6 +384,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 | `fence_mismatch` | 5 | false | the presented lease id or fence does not match the active generation |
 | `held_by_other` | 5 | false | the slot is leased by another owner or principal; nothing was changed |
 | `lease_expired` | 5 | false | the lease expired before the operation completed |
+| `lend_route_occupied` | 5 | true | another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired |
 | `no_free_slot` | 5 | true | all online matching slots are currently leased; retry or pass --wait |
 | `preempted` | 5 | false | the lease was preempted by the host owner |
 | `resource_locked` | 5 | true | another device-slot process holds the pool lock; retry after details.retry_after_ms |
@@ -393,6 +395,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
 | `capability_not_trusted` | 6 | false | requested capability is disallowed under the executor's trust mode |
 | `executor_isolation_unverified` | 6 | false | executor tenant isolation is unverified and the profile is not enrolled |
 | `guard_refused` | 6 | false | an unattended-run marker refused --force release |
+| `lend_own_invitation` | 6 | false | the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead |
 | `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
 | `share_disabled` | 6 | false | host config has not opted in to device-slot share |
 <!-- END GENERATED: exit-codes -->

@@ -909,6 +909,16 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		return registry.Result{}, perr
 	}
 
+	// Refuse same-state self-open BEFORE any broker dial, loopback UI, or
+	// owner rid dedup/reopen check so the running borrow's rid stays waiting
+	// untouched on the broker (D5.2).
+	if ownErr := lend.CheckNotOwnInvitation(stateDir, inv.RID); ownErr != nil {
+		if guiMode {
+			showLendPrecheckFailureDialog(svc.mac, env.Program, false, ownErr)
+		}
+		return registry.Result{}, ownErr
+	}
+
 	// Fast-fail expired clock or untrusted broker before spawning discovery,
 	// loopback UI, or network activity. When an already-expired invitation link
 	// matches a configured trusted broker in --gui mode, allow owner-private
@@ -952,7 +962,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	)
 	startControl := startControlAdapter
 	if guiMode {
-		guiSess = newGUILendSession(env, svc.mac, stateDir, cfg, adbPort, selfPID, mgr.Proc.Alive, cancelWorker)
+		guiSess = newGUILendSession(env, svc.mac, stateDir, cfg, adbPort, selfPID, mgr.Proc.Alive, cancelWorker, svc.lendUIUnattendedPicker, svc.lendUILongPollMaxWait)
 		presenter = guiSess
 		startControl = guiSess.startControl
 		onRIDLocked = guiSess.onRIDLocked

@@ -40,6 +40,8 @@ const (
 	defaultWaitPingTimeout         = 10 * time.Second
 	defaultReconnectInitialBackoff = 50 * time.Millisecond
 	defaultReconnectMaxBackoff     = 2 * time.Second
+	defaultRateLimitRetryAfter     = 250 * time.Millisecond
+	maxRateLimitRetryAfter         = 2 * time.Second
 	maxBootstrapWSBytes            = 128 * 1024
 	reentryPause                   = 15 * time.Millisecond
 	offerDeadlinePollInterval      = 25 * time.Millisecond
@@ -217,7 +219,7 @@ func WSToNetConn(ctx context.Context, ws *websocket.Conn) net.Conn {
 func DialLendCaller(ctx context.Context, secret *CallerSecret, now time.Time, httpClient *http.Client) (*websocket.Conn, error) {
 	ws, resp, err := dialLendCallerRaw(ctx, secret, now, httpClient)
 	if err != nil {
-		return nil, mapLendDialError("caller", resp, err)
+		return nil, mapLendDialError("caller", resp, err, now)
 	}
 	return ws, nil
 }
@@ -294,7 +296,7 @@ func DialLendHost(ctx context.Context, inv Invitation, configuredBrokers []strin
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
-		return nil, mapLendDialError("host", resp, err)
+		return nil, mapLendDialError("host", resp, err, now)
 	}
 	ws.SetReadLimit(maxBootstrapWSBytes)
 	return ws, nil
@@ -320,7 +322,81 @@ func NewLendDataDialer(brokerURL, dataRouteID string, httpClient *http.Client) (
 	}, nil
 }
 
-func mapLendDialError(role string, resp *http.Response, err error) error {
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRetryAfterBounded(raw string, now time.Time, maxWait time.Duration) time.Duration {
+	if maxWait <= 0 {
+		maxWait = maxRateLimitRetryAfter
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if isASCIIDigits(raw) {
+		maxSecs := int64(maxWait / time.Second)
+		if maxWait%time.Second != 0 {
+			maxSecs++
+		}
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return maxWait
+			}
+			return 0
+		}
+		if secs <= 0 {
+			return 0
+		}
+		if secs >= maxSecs {
+			return maxWait
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxWait {
+			return maxWait
+		}
+		return d
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxWait {
+			return maxWait
+		}
+		return d
+	}
+	return 0
+}
+
+func rateLimitRetryAfter(resp *http.Response, now time.Time, maxWait time.Duration) time.Duration {
+	if maxWait <= 0 {
+		maxWait = maxRateLimitRetryAfter
+	}
+	var ra time.Duration
+	if resp != nil {
+		ra = parseRetryAfterBounded(resp.Header.Get("Retry-After"), now, maxWait)
+	}
+	if ra <= 0 {
+		ra = min(defaultRateLimitRetryAfter, maxWait)
+	}
+	return ra
+}
+
+func mapLendDialError(role string, resp *http.Response, err error, now time.Time) error {
 	var envErr *envelope.Error
 	if errors.As(err, &envErr) {
 		return envErr
@@ -329,8 +405,17 @@ func mapLendDialError(role string, resp *http.Response, err error) error {
 		switch resp.StatusCode {
 		case http.StatusNotFound:
 			return envelope.New(envelope.CodeNotFound, "no caller waiting for lend invitation")
-		case http.StatusConflict, http.StatusTooManyRequests:
-			return envelope.New(envelope.CodeResourceLocked, "broker refused lend %s connection (status %d)", role, resp.StatusCode)
+		case http.StatusConflict:
+			// Never attribute route occupation to Caller, never claim the phone is lent,
+			// and never use "busy"/"繁忙" wording (v0.7.0 spec D5.3).
+			return envelope.New(envelope.CodeLendRouteOccupied, "another connection is already handling this lend invitation route (role=%s, status 409)", role)
+		case http.StatusTooManyRequests:
+			retryAfter := rateLimitRetryAfter(resp, now, maxRateLimitRetryAfter)
+			return envelope.New(
+				envelope.CodeBrokerRateLimited,
+				"relay broker is at capacity or rate-limiting lend %s connections (status 429)",
+				role,
+			).WithDetails(map[string]any{"retry_after_ms": retryAfter.Milliseconds()})
 		case http.StatusBadRequest:
 			return envelope.New(envelope.CodeInvalidInput, "broker rejected lend %s query (status 400)", role)
 		}
@@ -1323,7 +1408,10 @@ func isRetryableReentryCode(err error) bool {
 		return false
 	}
 	switch envelope.As(err).Code {
-	case envelope.CodeResourceLocked, envelope.CodeBrokerUnreachable:
+	case envelope.CodeResourceLocked,
+		envelope.CodeLendRouteOccupied,
+		envelope.CodeBrokerRateLimited,
+		envelope.CodeBrokerUnreachable:
 		return true
 	default:
 		return false
@@ -1542,7 +1630,7 @@ func (o *CallerOffer) dialCallerForAttempt(
 			}
 			return ws, nil
 		}
-		err := mapLendDialError("caller", resp, rawErr)
+		err := mapLendDialError("caller", resp, rawErr, o.now())
 		if isOfferExpired() {
 			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 		}
@@ -1557,7 +1645,13 @@ func (o *CallerOffer) dialCallerForAttempt(
 		if attempt == 0 || !isRetryableReentryDialFailure(resp, rawErr, err) {
 			return nil, err
 		}
-		if serr := sleepOfferContext(offerCtx, parentCtx, isOfferExpired, jitteredBackoff(backoff)); serr != nil {
+		wait := jitteredBackoff(backoff)
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			if ra := rateLimitRetryAfter(resp, o.now(), maxBackoff); ra > wait {
+				wait = ra
+			}
+		}
+		if serr := sleepOfferContext(offerCtx, parentCtx, isOfferExpired, wait); serr != nil {
 			return nil, serr
 		}
 		if backoff < maxBackoff {

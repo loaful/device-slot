@@ -37,6 +37,8 @@ type guiLendSession struct {
 	pidAlive         func(int) bool
 	cancelWorker     context.CancelFunc
 	endDeliveryGrace time.Duration
+	unattendedPicker *lendui.UnattendedPickerPolicy
+	longPollMaxWait  time.Duration
 
 	cancelledConnecting atomic.Bool
 
@@ -59,6 +61,8 @@ func newGUILendSession(
 	selfPID int,
 	pidAlive func(int) bool,
 	cancelWorker context.CancelFunc,
+	unattendedPicker *lendui.UnattendedPickerPolicy,
+	longPollMaxWait time.Duration,
 ) *guiLendSession {
 	return &guiLendSession{
 		env:              env,
@@ -70,6 +74,8 @@ func newGUILendSession(
 		pidAlive:         pidAlive,
 		cancelWorker:     cancelWorker,
 		endDeliveryGrace: defaultLendUIEndGrace,
+		unattendedPicker: unattendedPicker,
+		longPollMaxWait:  longPollMaxWait,
 	}
 }
 
@@ -112,6 +118,8 @@ func (g *guiLendSession) onRIDLocked(ctx context.Context, rid string) (func(), e
 		OnCancel:         g.handleCancelConnecting,
 		OnStop:           g.handleStopFromUI,
 		Now:              g.env.Now,
+		UnattendedPicker: g.unattendedPicker,
+		LongPollMaxWait:  g.longPollMaxWait,
 	})
 	if err != nil {
 		return nil, err
@@ -191,6 +199,8 @@ func (g *guiLendSession) Present(ctx context.Context, prompt lend.ConsentPrompt)
 			RefreshDevices:   g.refreshDevices,
 			OnStop:           g.handleStopFromUI,
 			Now:              g.env.Now,
+			UnattendedPicker: g.unattendedPicker,
+			LongPollMaxWait:  g.longPollMaxWait,
 		})
 		if err != nil {
 			return lend.ConsentSelection{}, err
@@ -397,6 +407,15 @@ func (g *guiLendSession) finish(res lend.WorkerResult, err error) {
 				case envelope.CodeNotFound:
 					cause = "caller_gone"
 					detail = ae.Message
+				case envelope.CodeLendRouteOccupied:
+					cause = "lend_route_occupied"
+					detail = ae.Message
+				case envelope.CodeBrokerRateLimited:
+					cause = "broker_rate_limited"
+					detail = ae.Message
+				case envelope.CodeLendOwnInvitation:
+					cause = "own_invitation"
+					detail = ae.Message
 				case envelope.CodeBrokerUnreachable:
 					cause = "broker_unreachable"
 					detail = ae.Message
@@ -407,7 +426,11 @@ func (g *guiLendSession) finish(res lend.WorkerResult, err error) {
 					cause = "superseded"
 					detail = ae.Message
 				case envelope.CodeResourceLocked:
-					cause = "busy"
+					if lend.IsRIDLocked(err) {
+						cause = "local_duplicate"
+					} else {
+						cause = "resource_locked"
+					}
 					detail = ae.Message
 				case envelope.CodeLeaseNotApproved:
 					cause = "cancelled"
@@ -439,10 +462,22 @@ func (g *guiLendSession) showPrePickerFailure(err error) {
 	switch ae.Code {
 	case envelope.CodeDeviceCodeExpired:
 		body = "This click-to-lend link has expired. Ask the caller to send a new link."
+	case envelope.CodeNotFound:
+		body = "No caller is waiting on the relay for this invitation, or the link was already used. Ask the caller to send a new link."
+	case envelope.CodeLendRouteOccupied:
+		body = "此邀请已有连接正在处理。若误开，请在误开的授权窗口取消，再用同一条未过期的邀请重试。\n\nAnother connection is already handling this invitation. If you opened it by mistake, cancel that approval window and retry with the same unexpired invitation."
+	case envelope.CodeBrokerRateLimited:
+		body = "中继服务当前请求过多或容量已满，请稍等片刻后用同一条未过期的邀请重试。\n\nThe relay broker is temporarily at capacity or rate-limiting connections. Wait a moment and retry with the same unexpired invitation."
+	case envelope.CodeLendOwnInvitation:
+		body = "这是你创建的邀请，请发给手机持有人。\n\nThis invitation was created by a running borrow in this state root. Send the link to the phone owner instead of opening it yourself."
 	case envelope.CodeResourceLocked:
-		body = "This click-to-lend link is already open in another device-slot worker."
+		if lend.IsRIDLocked(err) {
+			body = "此邀请已在本地打开。本机已有另一个 device-slot 授权窗口正在处理这条邀请。\n\nThis click-to-lend link is already open in another local device-slot window."
+		} else {
+			body = "本地设备锁暂时被其他进程持有，请稍后重试。\n\nAnother local device-slot process holds the device lock. Retry in a moment."
+		}
 	case envelope.CodeBrokerUnreachable:
-		body = "Could not reach the relay broker, or the caller is no longer waiting. Ask the caller to send a new link."
+		body = "Could not reach the relay broker. Check your network and retry."
 	default:
 		body = fmt.Sprintf("Could not open click-to-lend request (%s): %s", ae.Code, sanitize.Strip(ae.Message))
 		if ae.NextAction != "" {
@@ -468,6 +503,8 @@ func showLendPrecheckFailureDialog(mac MacTools, program string, untrustedBroker
 		body = fmt.Sprintf("This link points to a broker that is not configured on this Mac, so nothing was contacted.\n\nObtain the exact broker URL from your team's setup instructions (never from an unexpected link), then run in Terminal:\n%s lend setup --broker <team-broker-url>", program)
 	case ae.Code == envelope.CodeDeviceCodeExpired:
 		body = "This click-to-lend link has expired. Ask the caller to send a new link."
+	case ae.Code == envelope.CodeLendOwnInvitation:
+		body = "这是你创建的邀请，请发给手机持有人。\n\nThis invitation was created by a running borrow in this state root. Send the link to the phone owner instead of opening it yourself."
 	default:
 		body = "This click-to-lend link is invalid or cannot be opened. Ask the caller to send a new link."
 	}
