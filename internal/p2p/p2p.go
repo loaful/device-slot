@@ -27,14 +27,13 @@ const (
 	laneTagData byte = 0x01
 	laneTagCtl  byte = 0x02
 
-	iceMaxBindingRequests         uint16 = 7
-	iceCheckInterval                     = 200 * time.Millisecond
-	iceKeepaliveInterval                 = 2 * time.Second
-	iceDisconnectedTimeout               = 10 * time.Second
-	iceFailedTimeout                     = 25 * time.Second
-	hostWaveSettleDelay                  = 50 * time.Millisecond
-	defaultDirectHandshakeTimeout        = 3 * time.Second
-	quicMaxIdleBackstop                  = 90 * time.Second
+	iceMaxBindingRequests  uint16 = 7
+	iceCheckInterval              = 200 * time.Millisecond
+	iceKeepaliveInterval          = 2 * time.Second
+	iceDisconnectedTimeout        = 10 * time.Second
+	iceFailedTimeout              = 25 * time.Second
+	hostWaveSettleDelay           = 50 * time.Millisecond
+	quicMaxIdleBackstop           = 90 * time.Second
 )
 
 // Provider implements lend.DirectProvider using pion/ice v4 + quic-go +
@@ -51,8 +50,9 @@ type Provider struct {
 	// in negative security tests (e.g. wrong pin). Production leaves this nil.
 	DirectTLSConfigOverride func(role string, base *tls.Config) *tls.Config
 	// DirectHandshakeTimeoutOverride optionally overrides the post-selection
-	// QUIC + dual-lane handshake budget (defaults to 3 s, spec D1.4).
-	// Production leaves this zero (Slice 3 wires lend.DirectAttemptParams).
+	// QUIC + dual-lane handshake budget (defaults to p.DirectHandshakeTimeout
+	// or lend.DefaultDirectHandshakeTimeout = 3 s, spec D1.4).
+	// Production leaves this zero.
 	DirectHandshakeTimeoutOverride time.Duration
 	// ICECheckIntervalOverride and ICEMaxBindingRequestsOverride are test-only
 	// overrides used by the D1.1 pacing matrix. Production leaves both zero.
@@ -68,6 +68,10 @@ type Provider struct {
 	// selects a pair, pins the local socket, and registers the pair-change
 	// callback, right before QUIC begins.
 	OnPairSelected func(role string, agent *ice.Agent, pair *ice.CandidatePair)
+	// OnQUICConnected is an optional test observer invoked immediately after
+	// QUIC TLS 1.3 completes and before the dual-lane E2EE handshake begins.
+	// Production leaves this nil.
+	OnQUICConnected func(role string, qConn *quic.Conn)
 	// OnSelectedPairChangeObserved is an optional test observer invoked inside
 	// the production OnSelectedCandidatePairChange callback with whether the
 	// callback aborted the connection.
@@ -88,7 +92,10 @@ func (pr *Provider) resolveHandshakeBudget(p lend.DirectAttemptParams) time.Dura
 	if pr.DirectHandshakeTimeoutOverride > 0 {
 		return pr.DirectHandshakeTimeoutOverride
 	}
-	return defaultDirectHandshakeTimeout
+	if p.DirectHandshakeTimeout > 0 {
+		return p.DirectHandshakeTimeout
+	}
+	return lend.DefaultDirectHandshakeTimeout
 }
 
 func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost string, stunPort int, stunTimeout time.Duration) *FilteredNet {
@@ -237,12 +244,15 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 			return nil, err
 		}
 	}
-	rec := newAttemptRecorder(p.Now)
+	rec := newAttemptRecorder()
 	defer func() {
 		if pr.OnAttemptMetrics != nil {
 			pr.OnAttemptMetrics("caller", rec.snapshot())
 		}
 	}()
+	failResult := func(err error) (*lend.DirectResult, error) {
+		return &lend.DirectResult{Attribution: rec.pathAttribution()}, err
+	}
 	start := time.Now()
 
 	iceBudget := p.DirectTimeout
@@ -265,11 +275,16 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	}()
 
 	// Single Caller signaling reader for Host's candidate waves. Bound strictly
-	// to parent ctx (NEVER cancelled with a local ReadDeadline on return,
+	// to signalingCtx (the outer /v1/lend lifetime context, NEVER directCtx,
 	// because coder/websocket.NetConn terminates the entire WebSocket on a
-	// read deadline, which would break Commit on Host or SendChoose(relay) on
-	// ICE timeout). Detaching via callerDoneCh uncouples the Wave 2 consumer
-	// cleanly while leaving /v1/lend open until NegotiateCallerSession closes it.
+	// read/write deadline when directCtx expires or is cancelled on return,
+	// which would break Commit on Host or SendChoose(relay) on ICE timeout).
+	// Detaching via callerDoneCh uncouples the Wave 2 consumer cleanly while
+	// leaving /v1/lend open until NegotiateCallerSession closes it.
+	signalingCtx := p.SignalingCtx
+	if signalingCtx == nil {
+		signalingCtx = ctx
+	}
 	remoteCandCh := make(chan lend.PathCandidates, 4)
 	sigErrCh := make(chan error, 1)
 	callerDoneCh := make(chan struct{})
@@ -282,7 +297,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	go func() {
 		defer close(remoteCandCh)
 		for {
-			msg, rerr := p.Signaling.ReadMessage(ctx)
+			msg, rerr := p.Signaling.ReadMessage(signalingCtx)
 			if rerr != nil {
 				select {
 				case <-callerDoneCh:
@@ -300,7 +315,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 				case <-callerDoneCh:
 					return
 				case remoteCandCh <- *msg.Candidates:
-				case <-ctx.Done():
+				case <-signalingCtx.Done():
 					return
 				}
 				if msg.Candidates.Complete {
@@ -310,9 +325,9 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		}
 	}()
 
-	iceRes, err := pr.runICENegotiation(iceCtx, ctx, ctx, agent, fnet, stunEnabled, true, p, remoteCandCh, sigErrCh, rec)
+	iceRes, err := pr.runICENegotiation(iceCtx, signalingCtx, ctx, agent, fnet, stunEnabled, true, p, remoteCandCh, sigErrCh, rec)
 	if err != nil {
-		return nil, err
+		return failResult(err)
 	}
 	defer iceRes.stopWaves()
 
@@ -327,7 +342,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	tlsCfg, err := lend.DirectClientTLSConfig(p.CallerPriv, p.ExpectedHostPub, nowFn())
 	if err != nil {
 		_ = pktConn.Close()
-		return nil, err
+		return failResult(err)
 	}
 	if pr.DirectTLSConfigOverride != nil {
 		tlsCfg = pr.DirectTLSConfigOverride("caller", tlsCfg)
@@ -345,32 +360,37 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		_ = qTr.Close()
 	})
 	quicCfg := buildQUICConfig(hsCtx)
+	quicStart := time.Now()
 	qConn, err := qTr.Dial(hsCtx, pktConn.remoteAddr, tlsCfg, quicCfg)
+	rec.markQUICDuration(time.Since(quicStart))
 	if err != nil {
 		_ = qTr.Close()
 		_ = pktConn.Close()
-		return nil, classifyQUICError(ctx, hsCtx, pktConn, p.CheckDeadline, "direct QUIC dial", err, rec)
+		return failResult(classifyQUICError(ctx, hsCtx, pktConn, p.CheckDeadline, "direct QUIC dial", err, rec))
 	}
-	rec.markQUICHandshake()
 	pktConn.SetOnAbort(func() {
 		cancelHS()
 		_ = qConn.CloseWithError(0x1, "ice pair changed")
 		_ = qTr.Close()
 	})
+	if pr.OnQUICConnected != nil {
+		pr.OnQUICConnected("caller", qConn)
+	}
 
 	// Open 2 native QUIC streams: direct-data + direct-ctl bound to path epoch.
 	epoch := p.Epoch
 	if epoch == 0 {
 		epoch = 1
 	}
+	laneStart := time.Now()
 	dataEnc, ctlEnc, err := handshakeCallerQUICLanes(hsCtx, qConn, p, epoch, nowFn())
+	rec.markLaneAuthDuration(time.Since(laneStart))
 	if err != nil {
 		_ = qConn.CloseWithError(0x1, "lane handshake failed")
 		_ = qTr.Close()
 		_ = pktConn.Close()
-		return nil, classifyLaneHandshakeError(ctx, hsCtx, pktConn, p.CheckDeadline, err, rec)
+		return failResult(classifyLaneHandshakeError(ctx, hsCtx, pktConn, p.CheckDeadline, err, rec))
 	}
-	rec.markLaneAuth()
 
 	// Detach Wave 2 consumer and cancel local wave/handshake contexts BEFORE
 	// tunnel.NewSession starts ctlReadLoop, without touching /v1/lend deadlines.
@@ -418,11 +438,11 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	})
 	if err != nil {
 		_ = carrierClose()
-		return nil, err
+		return failResult(err)
 	}
 
 	cleanupOnErr = false
-	return &lend.DirectResult{Session: sess}, nil
+	return &lend.DirectResult{Session: sess, Attribution: rec.pathAttribution()}, nil
 }
 
 // EstablishHost runs the Provider (ICE controlled, QUIC server) direct path
@@ -437,12 +457,15 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 			return nil, err
 		}
 	}
-	rec := newAttemptRecorder(p.Now)
+	rec := newAttemptRecorder()
 	defer func() {
 		if pr.OnAttemptMetrics != nil {
 			pr.OnAttemptMetrics("host", rec.snapshot())
 		}
 	}()
+	failResult := func(err error) (*lend.DirectResult, error) {
+		return &lend.DirectResult{Attribution: rec.pathAttribution()}, err
+	}
 	start := time.Now()
 
 	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout)
@@ -457,9 +480,13 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 		}
 	}()
 
-	iceRes, err := pr.runICENegotiation(ctx, ctx, ctx, agent, fnet, stunEnabled, false, p, remoteCandCh, nil, rec)
+	signalingCtx := p.SignalingCtx
+	if signalingCtx == nil {
+		signalingCtx = ctx
+	}
+	iceRes, err := pr.runICENegotiation(ctx, signalingCtx, ctx, agent, fnet, stunEnabled, false, p, remoteCandCh, nil, rec)
 	if err != nil {
-		return nil, err
+		return failResult(err)
 	}
 	defer iceRes.stopWaves()
 
@@ -474,7 +501,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	tlsCfg, err := lend.DirectServerTLSConfig(p.HostPriv, p.ExpectedCallerPub, nowFn())
 	if err != nil {
 		_ = pktConn.Close()
-		return nil, err
+		return failResult(err)
 	}
 	if pr.DirectTLSConfigOverride != nil {
 		tlsCfg = pr.DirectTLSConfigOverride("host", tlsCfg)
@@ -496,34 +523,39 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	if err != nil {
 		_ = qTr.Close()
 		_ = pktConn.Close()
-		return nil, envelope.New(envelope.CodeInternal, "listen direct QUIC: %v", err)
+		return failResult(envelope.New(envelope.CodeInternal, "listen direct QUIC: %v", err))
 	}
+	quicStart := time.Now()
 	qConn, err := ln.Accept(hsCtx)
+	rec.markQUICDuration(time.Since(quicStart))
 	_ = ln.Close()
 	if err != nil {
 		_ = qTr.Close()
 		_ = pktConn.Close()
-		return nil, classifyQUICError(ctx, hsCtx, pktConn, p.CheckDeadline, "direct QUIC accept", err, rec)
+		return failResult(classifyQUICError(ctx, hsCtx, pktConn, p.CheckDeadline, "direct QUIC accept", err, rec))
 	}
-	rec.markQUICHandshake()
 	pktConn.SetOnAbort(func() {
 		cancelHS()
 		_ = qConn.CloseWithError(0x1, "ice pair changed")
 		_ = qTr.Close()
 	})
+	if pr.OnQUICConnected != nil {
+		pr.OnQUICConnected("host", qConn)
+	}
 
 	epoch := p.Epoch
 	if epoch == 0 {
 		epoch = 1
 	}
+	laneStart := time.Now()
 	dataEnc, ctlEnc, err := handshakeHostQUICLanes(hsCtx, qConn, p, epoch)
+	rec.markLaneAuthDuration(time.Since(laneStart))
 	if err != nil {
 		_ = qConn.CloseWithError(0x1, "lane handshake failed")
 		_ = qTr.Close()
 		_ = pktConn.Close()
-		return nil, classifyLaneHandshakeError(ctx, hsCtx, pktConn, p.CheckDeadline, err, rec)
+		return failResult(classifyLaneHandshakeError(ctx, hsCtx, pktConn, p.CheckDeadline, err, rec))
 	}
-	rec.markLaneAuth()
 
 	iceRes.stopWaves()
 	cancelHS()
@@ -569,11 +601,11 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	})
 	if err != nil {
 		_ = carrierClose()
-		return nil, err
+		return failResult(err)
 	}
 
 	cleanupOnErr = false
-	return &lend.DirectResult{Session: sess}, nil
+	return &lend.DirectResult{Session: sess, Attribution: rec.pathAttribution()}, nil
 }
 
 func (pr *Provider) runICENegotiation(
@@ -591,12 +623,10 @@ func (pr *Provider) runICENegotiation(
 ) (*iceNegotiationResult, error) {
 	expectedHostCount, err := fnet.EligibleLocalIPCount()
 	if err != nil {
-		rec.setFailure(FailureNoCandidates)
-		return nil, &lend.DirectFallbackError{Reason: FailureNoCandidates.fallbackReason(), Err: err}
+		return nil, rec.fallbackError(FailureNoCandidates, err)
 	}
 	if expectedHostCount == 0 {
-		rec.setFailure(FailureNoCandidates)
-		return nil, &lend.DirectFallbackError{Reason: FailureNoCandidates.fallbackReason(), Err: errors.New("no eligible local IPv4 interfaces")}
+		return nil, rec.fallbackError(FailureNoCandidates, errors.New("no eligible local IPv4 interfaces"))
 	}
 
 	ufrag, pwd, err := agent.GetLocalUserCredentials()
@@ -723,11 +753,10 @@ func (pr *Provider) runICENegotiation(
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
 
 	if err := agent.GatherCandidates(); err != nil {
-		rec.setFailure(FailureUDPBlocked)
-		return nil, &lend.DirectFallbackError{Reason: FailureUDPBlocked.fallbackReason(), Err: err}
+		return nil, rec.fallbackError(FailureUDPBlocked, err)
 	}
 
-	waveCtx, cancelWaves := context.WithCancel(sigCtx)
+	waveCtx, cancelWaves := context.WithCancel(parentCtx)
 	var (
 		sendWG        sync.WaitGroup
 		wave2WG       sync.WaitGroup
@@ -749,9 +778,9 @@ func (pr *Provider) runICENegotiation(
 	}()
 
 	// Send Wave 1 immediately once host candidates settle, then Wave 2 (if STUN).
-	// Notice: SendCandidates uses parentCtx (after checking waveCtx.Err()) so
-	// local waveCtx cancellation never triggers SetWriteDeadline on a live
-	// WebSocket connection.
+	// Notice: SendCandidates uses sigCtx (the outer /v1/lend lifetime context,
+	// after checking waveCtx.Err()) so local waveCtx or directCtx cancellation
+	// never triggers SetWriteDeadline on a live WebSocket connection.
 	sendErrCh := make(chan error, 1)
 	sendWG.Add(1)
 	go func() {
@@ -777,7 +806,7 @@ func (pr *Provider) runICENegotiation(
 		wave1Objs := append([]ice.Candidate(nil), hostCandObjs...)
 		gatherMu.Unlock()
 
-		if err := p.Signaling.SendCandidates(parentCtx, lend.PathCandidates{
+		if err := p.Signaling.SendCandidates(sigCtx, lend.PathCandidates{
 			Attempt:    1,
 			Ufrag:      ufrag,
 			Pwd:        pwd,
@@ -845,7 +874,7 @@ func (pr *Provider) runICENegotiation(
 		}
 		gatherMu.Unlock()
 
-		if err := p.Signaling.SendCandidates(parentCtx, lend.PathCandidates{
+		if err := p.Signaling.SendCandidates(sigCtx, lend.PathCandidates{
 			Attempt:    1,
 			Ufrag:      ufrag,
 			Pwd:        pwd,
@@ -947,14 +976,12 @@ func (pr *Provider) runICENegotiation(
 		if parentCtx.Err() != nil {
 			return nil, parentCtx.Err()
 		}
-		rec.setFailure(FailureICETimeout)
-		return nil, &lend.DirectFallbackError{Reason: FailureICETimeout.fallbackReason(), Err: iceCtx.Err()}
+		return nil, rec.fallbackError(FailureICETimeout, iceCtx.Err())
 	}
 
 	// If peer sent complete=true with zero valid candidates, fail fast.
 	if remoteDone && remoteCount == 0 {
-		rec.setFailure(FailureNoCandidates)
-		return nil, &lend.DirectFallbackError{Reason: FailureNoCandidates.fallbackReason(), Err: errors.New("peer advertised zero valid candidates")}
+		return nil, rec.fallbackError(FailureNoCandidates, errors.New("peer advertised zero valid candidates"))
 	}
 
 	// Continue ingesting Wave 2 (if any) concurrently with ICE Dial/Accept AND
@@ -1050,26 +1077,22 @@ func (pr *Provider) runICENegotiation(
 		}
 		select {
 		case <-noRemoteCandsCh:
-			rec.setFailure(FailureNoCandidates)
-			return nil, &lend.DirectFallbackError{Reason: FailureNoCandidates.fallbackReason(), Err: err}
+			return nil, rec.fallbackError(FailureNoCandidates, err)
 		default:
 		}
 		gatherMu.Lock()
 		srflxGathered := len(srflxCands)
 		gatherMu.Unlock()
 		if stunEnabled && srflxGathered == 0 && fnet.STUNDNSRefused() > 0 {
-			rec.setFailure(FailureSTUNUnreachable)
-			return nil, &lend.DirectFallbackError{Reason: FailureSTUNUnreachable.fallbackReason(), Err: err}
+			return nil, rec.fallbackError(FailureSTUNUnreachable, err)
 		}
-		rec.setFailure(FailureICETimeout)
-		return nil, &lend.DirectFallbackError{Reason: FailureICETimeout.fallbackReason(), Err: err}
+		return nil, rec.fallbackError(FailureICETimeout, err)
 	}
 
 	pair, err := agent.GetSelectedCandidatePair()
 	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
 		_ = iceConn.Close()
-		rec.setFailure(FailureICETimeout)
-		return nil, &lend.DirectFallbackError{Reason: FailureICETimeout.fallbackReason(), Err: errors.New("no selected ICE candidate pair")}
+		return nil, rec.fallbackError(FailureICETimeout, errors.New("no selected ICE candidate pair"))
 	}
 	rec.markICESelected(pair.Local, pair.Remote)
 
@@ -1081,8 +1104,7 @@ func (pr *Provider) runICENegotiation(
 	remoteAP, ok := candidateAddrPort(pair.Remote)
 	if !ok {
 		_ = iceConn.Close()
-		rec.setFailure(FailureICETimeout)
-		return nil, &lend.DirectFallbackError{Reason: FailureICETimeout.fallbackReason(), Err: errors.New("selected remote ICE pair has non-literal address")}
+		return nil, rec.fallbackError(FailureICETimeout, errors.New("selected remote ICE pair has non-literal address"))
 	}
 	// Validate selected remote endpoint (including inbound prflx learned during
 	// connectivity checks) against the remote IP and port policy (G3-A3).
@@ -1136,8 +1158,7 @@ func (pr *Provider) runICENegotiation(
 	if curPair, cerr := agent.GetSelectedCandidatePair(); cerr != nil || curPair == nil ||
 		!samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, curPair.Local, curPair.Remote) {
 		pktConn.Abort()
-		rec.setFailure(FailureICEPairAborted)
-		return nil, &lend.DirectFallbackError{Reason: FailureICEPairAborted.fallbackReason(), Err: errPairAborted}
+		return nil, rec.fallbackError(FailureICEPairAborted, errPairAborted)
 	}
 
 	if pr.OnPairSelected != nil {
@@ -1188,7 +1209,7 @@ func samePinnedEndpoint(
 }
 
 func buildQUICConfig(ctx context.Context) *quic.Config {
-	hsTimeout := defaultDirectHandshakeTimeout
+	hsTimeout := lend.DefaultDirectHandshakeTimeout
 	if dl, ok := ctx.Deadline(); ok {
 		if rem := time.Until(dl); rem > 0 {
 			hsTimeout = rem
@@ -1479,12 +1500,11 @@ func classifyQUICError(
 	if errors.As(err, &alertErr) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "%s rejected by TLS alert", phase)
 	}
-	if parentCtx.Err() != nil {
+	if errors.Is(parentCtx.Err(), context.Canceled) {
 		return parentCtx.Err()
 	}
 	if pktConn.Aborted() || errors.Is(err, errPairAborted) {
-		rec.setFailure(FailureICEPairAborted)
-		return &lend.DirectFallbackError{Reason: FailureICEPairAborted.fallbackReason(), Err: err}
+		return rec.fallbackError(FailureICEPairAborted, err)
 	}
 	var idleErr *quic.IdleTimeoutError
 	var netErr net.Error
@@ -1492,11 +1512,9 @@ func classifyQUICError(
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.As(err, &idleErr) ||
 		(errors.As(err, &netErr) && netErr.Timeout()) {
-		rec.setFailure(FailureQUICHandshakeTimeout)
-		return &lend.DirectFallbackError{Reason: FailureQUICHandshakeTimeout.fallbackReason(), Err: err}
+		return rec.fallbackError(FailureQUICHandshakeTimeout, err)
 	}
-	rec.setFailure(FailureQUICFailed)
-	return &lend.DirectFallbackError{Reason: FailureQUICFailed.fallbackReason(), Err: err}
+	return rec.fallbackError(FailureQUICFailed, err)
 }
 
 func classifyLaneHandshakeError(
@@ -1515,13 +1533,11 @@ func classifyLaneHandshakeError(
 	if errors.As(err, &envErr) && isSecurityOrPolicyCode(envErr.Code) {
 		return envErr
 	}
-	if parentCtx.Err() != nil {
+	if errors.Is(parentCtx.Err(), context.Canceled) {
 		return parentCtx.Err()
 	}
 	if pktConn.Aborted() || errors.Is(err, errPairAborted) {
-		rec.setFailure(FailureICEPairAborted)
-		return &lend.DirectFallbackError{Reason: FailureICEPairAborted.fallbackReason(), Err: err}
+		return rec.fallbackError(FailureICEPairAborted, err)
 	}
-	rec.setFailure(FailureLaneHandshakeFailed)
-	return &lend.DirectFallbackError{Reason: FailureLaneHandshakeFailed.fallbackReason(), Err: err}
+	return rec.fallbackError(FailureLaneHandshakeFailed, err)
 }

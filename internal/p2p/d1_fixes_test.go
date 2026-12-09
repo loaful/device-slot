@@ -1608,9 +1608,17 @@ func TestQUICCompletesInOwnBudgetWhenICESelectsNearEndOfICEBudget(t *testing.T) 
 	if callerMetrics.ICESelectedMS < 850 || callerMetrics.ICESelectedMS > iceBudget.Milliseconds() {
 		t.Fatalf("expected ICE selection in [850ms, %dms], got %dms", iceBudget.Milliseconds(), callerMetrics.ICESelectedMS)
 	}
-	if callerMetrics.LaneAuthMS <= iceBudget.Milliseconds() {
-		t.Fatalf("expected post-selection QUIC+lane handshakes to finish AFTER ICE budget (%dms) inside their own budget, got LaneAuthMS=%dms",
-			iceBudget.Milliseconds(), callerMetrics.LaneAuthMS)
+	if callerMetrics.DirectAttemptMS <= iceBudget.Milliseconds() {
+		t.Fatalf("expected post-selection QUIC+lane handshakes to finish AFTER ICE budget (%dms) inside their own budget, got DirectAttemptMS=%dms",
+			iceBudget.Milliseconds(), callerMetrics.DirectAttemptMS)
+	}
+	if callerMetrics.QUICHandshakeMS <= 0 || callerMetrics.LaneAuthMS <= 0 {
+		t.Fatalf("expected nonzero QUIC/lane phase durations, got quic=%dms lane=%dms",
+			callerMetrics.QUICHandshakeMS, callerMetrics.LaneAuthMS)
+	}
+	if rep := cs.CloseReport(); rep.Attribution == nil || rep.Attribution.Phases.ICESelectedMS <= 0 ||
+		rep.Attribution.Phases.QUICMS <= 0 || rep.Attribution.Phases.LaneAuthMS <= 0 || rep.Attribution.Phases.CommitMS <= 0 {
+		t.Fatalf("caller CloseReport missing direct phase attribution: %+v", rep)
 	}
 	if cs.Path() != tunnel.PathDirectP2P {
 		t.Fatalf("path = %q, want direct_p2p", cs.Path())

@@ -609,9 +609,10 @@ func AsDirectFallbackError(err error) (*DirectFallbackError, bool) {
 // for one direct ICE+QUIC establishment attempt.
 type DirectAttemptParams struct {
 	// Token is the unforgeable post-Accept GrantedPath capability.
-	Token     GrantedPath
-	Signaling *SignalingConn
-	Ticket    *tunnel.Ticket
+	Token        GrantedPath
+	Signaling    *SignalingConn
+	SignalingCtx context.Context // optional outer /v1/lend lifetime ctx (never cancelled by directCtx so live WebSockets survive direct fallback/commit)
+	Ticket       *tunnel.Ticket
 
 	// Caller-side credentials (used by EstablishCaller).
 	CallerPriv      ed25519.PrivateKey // Csk

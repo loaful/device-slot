@@ -219,7 +219,7 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 		p.BrokerPairedGrace,
 		p.PostAcceptCap,
 	)
-	postAcceptDeadline := negotiateStart.Add(budgets.PostAcceptCap)
+	postAcceptDeadline := time.Now().Add(budgets.PostAcceptCap)
 	remainingPostAccept := func() time.Duration {
 		rem := time.Until(postAcceptDeadline)
 		if p.LeaseDL != nil {
@@ -345,10 +345,22 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	}
 
 	directStart := time.Now()
-	directCtx, cancelDirect := context.WithTimeout(ctx, budgets.DirectTotal)
+	directBudget := budgets.DirectTotal
+	if rem := remainingPostAccept(); rem <= 0 {
+		if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before direct attempt", tk.LeaseID)
+		}
+		return nil, envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before direct attempt")
+	} else if rem < directBudget {
+		directBudget = rem
+	}
+	sigCtx, cancelSig := context.WithDeadline(ctx, postAcceptDeadline)
+	defer cancelSig()
+	directCtx, cancelDirect := context.WithTimeout(ctx, directBudget)
 	directRes, directErr := p.Direct.EstablishCaller(directCtx, DirectAttemptParams{
 		Token:                  p.Boot.Token,
 		Signaling:              p.Boot.Signaling,
+		SignalingCtx:           sigCtx,
 		Ticket:                 tk,
 		CallerPriv:             p.Secret.CallerPriv,
 		CallerDataPriv:         p.Secret.CallerDataPriv,
@@ -413,7 +425,12 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	fbErr, isReachability := AsDirectFallbackError(directErr)
 	if !isReachability {
 		// Security, pin, binding, fence, deadline, policy, or signaling failure:
-		// NEVER fall back to relay.
+		// NEVER fall back to relay. Normalize bare context cancellation/timeout
+		// to CodeLeaseExpired when the lease deadline has crossed.
+		if p.LeaseDL != nil && p.LeaseDL.IsExpired() &&
+			(errors.Is(directErr, context.DeadlineExceeded) || errors.Is(directErr, context.Canceled)) {
+			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired during direct attempt", tk.LeaseID)
+		}
 		return nil, directErr
 	}
 	if effTransport == TransportDirect {
@@ -553,7 +570,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	)
 	waitCap := budgets.PostAcceptCap
 	handshakeTimeout := budgets.HandshakeTimeout
-	postAcceptDeadline := negotiateStart.Add(waitCap)
+	postAcceptDeadline := time.Now().Add(waitCap)
 	remainingPostAccept := func() time.Duration {
 		rem := time.Until(postAcceptDeadline)
 		if p.LeaseDL != nil {
@@ -732,6 +749,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			res, err := p.Direct.EstablishHost(directCtx, DirectAttemptParams{
 				Token:                  p.Boot.Token,
 				Signaling:              p.Boot.Signaling,
+				SignalingCtx:           sigCtx,
 				Ticket:                 tk,
 				HostPriv:               p.HostPriv,
 				HostEphPriv:            p.HostEphPriv,

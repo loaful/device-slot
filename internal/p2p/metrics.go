@@ -8,12 +8,12 @@ import (
 
 	"github.com/pion/ice/v4"
 
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// DirectFailureKind classifies pure-reachability direct-path failures cleanly
-// along the spec D2 boundaries so Slice 3 can map directly onto the split
-// tunnel.FallbackReason enum with minimal diff.
+// DirectFailureKind classifies pure-reachability direct-path failures along the
+// exact v0.7.0 spec D2 tunnel.FallbackReason boundaries.
 type DirectFailureKind string
 
 const (
@@ -28,18 +28,25 @@ const (
 	FailureUDPBlocked           DirectFailureKind = "udp_blocked"
 )
 
-// fallbackReason maps DirectFailureKind onto the current tunnel.FallbackReason
-// enum (Slice 3 wires directly to the expanded D2 tunnel.FallbackReason set).
+// fallbackReason maps DirectFailureKind 1:1 onto the split D2 tunnel.FallbackReason enum.
 func (k DirectFailureKind) fallbackReason() tunnel.FallbackReason {
 	switch k {
 	case FailureNoCandidates:
 		return tunnel.FallbackNoCandidates
+	case FailureSTUNUnreachable:
+		return tunnel.FallbackSTUNUnreachable
+	case FailureICETimeout:
+		return tunnel.FallbackICETimeout
+	case FailureICEPairAborted:
+		return tunnel.FallbackICEPairAborted
+	case FailureQUICHandshakeTimeout:
+		return tunnel.FallbackQUICHandshakeTimeout
+	case FailureQUICFailed:
+		return tunnel.FallbackQUICFailed
+	case FailureLaneHandshakeFailed:
+		return tunnel.FallbackLaneHandshakeFailed
 	case FailureUDPBlocked:
 		return tunnel.FallbackUDPBlocked
-	case FailureSTUNUnreachable, FailureICETimeout:
-		return tunnel.FallbackICETimeout
-	case FailureICEPairAborted, FailureQUICHandshakeTimeout, FailureQUICFailed, FailureLaneHandshakeFailed:
-		return tunnel.FallbackQUICTimeout
 	default:
 		return tunnel.FallbackICETimeout
 	}
@@ -117,17 +124,12 @@ type DirectAttemptMetrics struct {
 type attemptRecorder struct {
 	mu    sync.Mutex
 	start time.Time
-	now   func() time.Time
 	m     DirectAttemptMetrics
 }
 
-func newAttemptRecorder(nowFn func() time.Time) *attemptRecorder {
-	if nowFn == nil {
-		nowFn = time.Now
-	}
+func newAttemptRecorder() *attemptRecorder {
 	return &attemptRecorder{
-		start: nowFn(),
-		now:   nowFn,
+		start: time.Now(),
 		m: DirectAttemptMetrics{
 			SelectedLocalType:  "unknown",
 			SelectedRemoteType: "unknown",
@@ -137,11 +139,7 @@ func newAttemptRecorder(nowFn func() time.Time) *attemptRecorder {
 }
 
 func (r *attemptRecorder) elapsedMS() int64 {
-	ms := r.now().Sub(r.start).Milliseconds()
-	if ms < 0 {
-		return 0
-	}
-	return ms
+	return tunnel.DurationMS(time.Since(r.start))
 }
 
 func (r *attemptRecorder) recordCollected(c ice.Candidate) {
@@ -189,18 +187,18 @@ func (r *attemptRecorder) markICESelected(local, remote ice.Candidate) {
 	r.mu.Unlock()
 }
 
-func (r *attemptRecorder) markQUICHandshake() {
+func (r *attemptRecorder) markQUICDuration(d time.Duration) {
 	r.mu.Lock()
 	if r.m.QUICHandshakeMS == 0 {
-		r.m.QUICHandshakeMS = max(r.elapsedMS(), 1)
+		r.m.QUICHandshakeMS = max(tunnel.DurationMS(d), 1)
 	}
 	r.mu.Unlock()
 }
 
-func (r *attemptRecorder) markLaneAuth() {
+func (r *attemptRecorder) markLaneAuthDuration(d time.Duration) {
 	r.mu.Lock()
 	if r.m.LaneAuthMS == 0 {
-		r.m.LaneAuthMS = max(r.elapsedMS(), 1)
+		r.m.LaneAuthMS = max(tunnel.DurationMS(d), 1)
 	}
 	r.mu.Unlock()
 }
@@ -217,6 +215,75 @@ func (r *attemptRecorder) snapshot() DirectAttemptMetrics {
 	out := r.m
 	out.DirectAttemptMS = max(r.elapsedMS(), 1)
 	return out
+}
+
+func (r *attemptRecorder) pathAttribution() *tunnel.PathAttribution {
+	return r.snapshot().toPathAttribution()
+}
+
+func (r *attemptRecorder) fallbackError(kind DirectFailureKind, err error) *lend.DirectFallbackError {
+	r.setFailure(kind)
+	return &lend.DirectFallbackError{
+		Reason:      kind.fallbackReason(),
+		Err:         err,
+		Attribution: r.pathAttribution(),
+	}
+}
+
+func clampUint16(n int) uint16 {
+	if n <= 0 {
+		return 0
+	}
+	if n > 0xffff {
+		return 0xffff
+	}
+	return uint16(n)
+}
+
+func (c CandidateTypeCounts) toTunnel() tunnel.CandidateFamilyCounts {
+	return tunnel.CandidateFamilyCounts{
+		IPv4: tunnel.CandidateTypeCounts{
+			Host:  clampUint16(c.IPv4Host),
+			Srflx: clampUint16(c.IPv4Srflx),
+			Prflx: clampUint16(c.IPv4Prflx),
+			Relay: clampUint16(c.IPv4Relay),
+		},
+		IPv6: tunnel.CandidateTypeCounts{
+			Host:  clampUint16(c.IPv6Host),
+			Srflx: clampUint16(c.IPv6Srflx),
+			Prflx: clampUint16(c.IPv6Prflx),
+			Relay: clampUint16(c.IPv6Relay),
+		},
+	}
+}
+
+func (m DirectAttemptMetrics) toPathAttribution() *tunnel.PathAttribution {
+	var reason tunnel.FallbackReason
+	if m.FailureKind != FailureNone {
+		reason = m.FailureKind.fallbackReason()
+	}
+	attr := tunnel.PathAttribution{
+		DirectAttemptMS: m.DirectAttemptMS,
+		Phases: tunnel.PhaseMilestones{
+			GatherMS:          m.GatherMS,
+			FirstRemoteWaveMS: m.FirstRemoteWaveMS,
+			ICESelectedMS:     m.ICESelectedMS,
+			QUICMS:            m.QUICHandshakeMS,
+			LaneAuthMS:        m.LaneAuthMS,
+		},
+		Candidates: tunnel.CandidateCounts{
+			Collected: m.Collected.toTunnel(),
+			Sent:      m.Sent.toTunnel(),
+			Accepted:  m.Accepted.toTunnel(),
+		},
+		SelectedPair: tunnel.SelectedPairAttribution{
+			LocalType:  tunnel.CandidateType(m.SelectedLocalType),
+			RemoteType: tunnel.CandidateType(m.SelectedRemoteType),
+			Family:     tunnel.AddressFamily(m.SelectedFamily),
+		},
+		FallbackReason: reason,
+	}.Sanitized()
+	return &attr
 }
 
 func candidateTypeLabel(c ice.Candidate) string {

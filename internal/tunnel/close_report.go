@@ -106,11 +106,6 @@ const (
 	FallbackQUICFailed           FallbackReason = "quic_failed"
 	FallbackLaneHandshakeFailed  FallbackReason = "lane_handshake_failed"
 	FallbackUDPBlocked           FallbackReason = "udp_blocked"
-
-	// FallbackQUICTimeout is a temporary compile-compatibility alias for
-	// internal/p2p until Slice 3 migrates p2p to the split QUIC/lane reasons
-	// and deletes this constant.
-	FallbackQUICTimeout = FallbackQUICHandshakeTimeout
 )
 
 // Valid reports whether r is empty or one of the closed D2 FallbackReason values.

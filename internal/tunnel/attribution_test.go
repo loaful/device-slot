@@ -27,10 +27,6 @@ func TestFallbackReasonExactD2Allowlist(t *testing.T) {
 			t.Fatalf("FallbackReason %q should be valid", r)
 		}
 	}
-	// Verify temporary alias resolves to the exact split enum string.
-	if FallbackQUICTimeout != FallbackQUICHandshakeTimeout || string(FallbackQUICTimeout) != "quic_handshake_timeout" {
-		t.Fatalf("FallbackQUICTimeout = %q, want quic_handshake_timeout", FallbackQUICTimeout)
-	}
 
 	wantInvalid := []FallbackReason{
 		"quic_timeout",
