@@ -848,6 +848,9 @@ func (pr *Provider) runICENegotiation(
 		maxRemoteForPairs = lend.MaxCandidatesPerSide
 	}
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
+	// Reserve Wave 2 IPv4 srflx slots until the peer signals Complete so early
+	// inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4 srflx.
+	fnet.SetRemoteIPv4SrflxReserve(maxIPv4SrflxSlots)
 
 	if err := agent.GatherCandidates(); err != nil {
 		return nil, rec.fallbackError(FailureUDPBlocked, err)
@@ -1075,42 +1078,70 @@ func (pr *Provider) runICENegotiation(
 			recordSigFatal(envelope.New(envelope.CodeApprovalBindingFailed, "wave 2 ICE credentials mismatch"))
 			return
 		}
-		wave2Added := 0
+		if w.Complete || waveNum >= 2 {
+			fnet.SetRemoteIPv4SrflxReserve(0)
+		}
+		type validatedRemote struct {
+			cand ice.Candidate
+			key  string
+			ap   netip.AddrPort
+		}
+		var v4List, v6List []validatedRemote
 		for _, raw := range w.Candidates {
 			cand, key, verr := ValidateRemoteCandidate(raw, pr.AllowLoopbackForTest)
 			if verr != nil {
 				continue
 			}
-			if waveNum == 2 {
-				if cand.Type() != ice.CandidateTypeServerReflexive || wave2Added >= maxIPv4SrflxSlots {
-					continue
-				}
-			}
-			if cand.NetworkType() == ice.NetworkTypeUDP6 {
-				if cand.Type() != ice.CandidateTypeHost || remoteV6HostCount >= maxIPv6HostSlots {
-					continue
-				}
-			}
-			if remoteSeen[key] {
+			if waveNum == 2 && cand.Type() != ice.CandidateTypeServerReflexive {
 				continue
 			}
 			ap, okAP := candidateAddrPort(cand)
-			if !okAP || !fnet.AdmitRemoteEndpoint(ap) {
+			if !okAP {
 				continue
 			}
-			if aerr := agent.AddRemoteCandidate(cand); aerr != nil {
-				continue
-			}
-			remoteSeen[key] = true
-			remoteCount++
+			item := validatedRemote{cand: cand, key: key, ap: ap}
 			if cand.NetworkType() == ice.NetworkTypeUDP6 {
-				remoteV6HostCount++
-			}
-			rec.recordAccepted(cand)
-			if waveNum == 2 {
-				wave2Added++
+				v6List = append(v6List, item)
+			} else {
+				v4List = append(v4List, item)
 			}
 		}
+
+		// Admit IPv4 candidates BEFORE IPv6 candidates so IPv6 never displaces
+		// Wave 1 IPv4 hosts or Wave 2 IPv4 srflx (spec D3).
+		wave2Added := 0
+		admitList := func(items []validatedRemote) {
+			for _, item := range items {
+				if waveNum == 2 && wave2Added >= maxIPv4SrflxSlots {
+					continue
+				}
+				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
+					if item.cand.Type() != ice.CandidateTypeHost || remoteV6HostCount >= maxIPv6HostSlots {
+						continue
+					}
+				}
+				if remoteSeen[item.key] {
+					continue
+				}
+				if !fnet.AdmitRemoteEndpoint(item.ap) {
+					continue
+				}
+				if aerr := agent.AddRemoteCandidate(item.cand); aerr != nil {
+					continue
+				}
+				remoteSeen[item.key] = true
+				remoteCount++
+				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
+					remoteV6HostCount++
+				}
+				rec.recordAccepted(item.cand)
+				if waveNum == 2 {
+					wave2Added++
+				}
+			}
+		}
+		admitList(v4List)
+		admitList(v6List)
 		if w.Complete || waveNum >= 2 {
 			remoteDone = true
 		}

@@ -70,8 +70,13 @@ var (
 	prefixIPv6DocRFC3849     = netip.MustParsePrefix("2001:db8::/32")
 	prefixIPv6DocRFC9637     = netip.MustParsePrefix("3fff::/20")
 	prefixIPv6BMWG           = netip.MustParsePrefix("2001:2::/48")
+	prefixIPv6ORCHID         = netip.MustParsePrefix("2001:10::/28")
+	prefixIPv6ORCHIDv2       = netip.MustParsePrefix("2001:20::/28")
+	prefixIPv6DRIP           = netip.MustParsePrefix("2001:30::/28")
 	prefixIPv6Teredo         = netip.MustParsePrefix("2001::/32")
 	prefixIPv66to4           = netip.MustParsePrefix("2002::/16")
+	prefixIPv6AS112          = netip.MustParsePrefix("2620:4f:8000::/48")
+	prefixIPv66bone          = netip.MustParsePrefix("3ffe::/16")
 	prefixIPv6Discard        = netip.MustParsePrefix("100::/64")
 )
 
@@ -142,8 +147,13 @@ func isAllowedGlobalIPv6Addr(addr netip.Addr) bool {
 	if prefixIPv6DocRFC3849.Contains(addr) ||
 		prefixIPv6DocRFC9637.Contains(addr) ||
 		prefixIPv6BMWG.Contains(addr) ||
+		prefixIPv6ORCHID.Contains(addr) ||
+		prefixIPv6ORCHIDv2.Contains(addr) ||
+		prefixIPv6DRIP.Contains(addr) ||
 		prefixIPv6Teredo.Contains(addr) ||
-		prefixIPv66to4.Contains(addr) {
+		prefixIPv66to4.Contains(addr) ||
+		prefixIPv6AS112.Contains(addr) ||
+		prefixIPv66bone.Contains(addr) {
 		return false
 	}
 	return addr.IsGlobalUnicast()
@@ -345,6 +355,8 @@ type FilteredNet struct {
 
 	remoteMu           sync.Mutex
 	maxRemoteEndpoints int
+	reservedRemoteV4   int
+	remoteV6Count      int
 	remoteEndpoints    map[netip.AddrPort]struct{}
 
 	stunMu             sync.Mutex
@@ -446,27 +458,57 @@ func (n *FilteredNet) SetMaxRemoteEndpoints(limit int) {
 	n.remoteMu.Unlock()
 }
 
+// SetRemoteIPv4SrflxReserve reserves slots in the shared remote-endpoint
+// budget for pending Wave 2 IPv4 srflx candidates so signaled or inbound
+// IPv6 endpoints never displace Wave 2 IPv4 srflx (spec D3).
+func (n *FilteredNet) SetRemoteIPv4SrflxReserve(reserve int) {
+	if reserve < 0 {
+		reserve = 0
+	}
+	n.remoteMu.Lock()
+	n.reservedRemoteV4 = reserve
+	n.remoteMu.Unlock()
+}
+
 // AdmitRemoteEndpoint admits a canonical remote endpoint into the shared
 // signaled+prflx budget. If ap is already admitted (e.g. prflx -> srflx at
 // the exact same ip:port), its existing slot is reused and true is returned.
+// IPv6 remote endpoints are additionally capped at <= maxIPv6HostSlots (2) and
+// cannot consume slots reserved for pending Wave 2 IPv4 srflx (spec D3).
 func (n *FilteredNet) AdmitRemoteEndpoint(ap netip.AddrPort) bool {
-	if !ap.IsValid() {
+	if !ap.IsValid() || ap.Addr().Zone() != "" {
 		return false
 	}
 	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	n.remoteMu.Lock()
 	defer n.remoteMu.Unlock()
-	if n.maxRemoteEndpoints <= 0 {
-		return true
-	}
 	if _, exists := n.remoteEndpoints[norm]; exists {
 		return true
 	}
-	if len(n.remoteEndpoints) >= n.maxRemoteEndpoints {
+	if norm.Addr().Is6() {
+		if n.remoteV6Count >= maxIPv6HostSlots {
+			n.remoteEndpointsDrop.Add(1)
+			return false
+		}
+		if n.maxRemoteEndpoints > 0 {
+			v6TotalLimit := n.maxRemoteEndpoints - n.reservedRemoteV4
+			if v6TotalLimit < 0 {
+				v6TotalLimit = 0
+			}
+			if len(n.remoteEndpoints) >= v6TotalLimit {
+				n.remoteEndpointsDrop.Add(1)
+				return false
+			}
+		}
+	}
+	if n.maxRemoteEndpoints > 0 && len(n.remoteEndpoints) >= n.maxRemoteEndpoints {
 		n.remoteEndpointsDrop.Add(1)
 		return false
 	}
 	n.remoteEndpoints[norm] = struct{}{}
+	if norm.Addr().Is6() {
+		n.remoteV6Count++
+	}
 	return true
 }
 
@@ -604,6 +646,10 @@ func (n *FilteredNet) isSTUNServerAddr(ap netip.AddrPort) bool {
 
 func (n *FilteredNet) admitSTUNEgress(c *pinnedUDPConn, egressIP netip.Addr) bool {
 	egressIP = egressIP.Unmap()
+	if !egressIP.Is4() {
+		n.stunResponsesRejected.Add(1)
+		return false
+	}
 	n.stunMu.Lock()
 	defer n.stunMu.Unlock()
 	if _, already := n.stunAdmittedConns[c]; already {
@@ -1427,7 +1473,13 @@ func (c *pinnedUDPConn) admitInboundSTUN(addr net.Addr, payload []byte) bool {
 	}
 	egress, ok := netip.AddrFromSlice(xorAddr.IP)
 	if !ok {
-		return true
+		c.owner.stunResponsesRejected.Add(1)
+		return false
+	}
+	egress = egress.Unmap()
+	if !egress.Is4() || !IsAllowedRemoteIPv4(net.IP(egress.AsSlice()), c.owner.allowLoopback) {
+		c.owner.stunResponsesRejected.Add(1)
+		return false
 	}
 	return c.owner.admitSTUNEgress(c, egress)
 }
@@ -1457,7 +1509,7 @@ func (c *pinnedUDPConn) checkInbound(addr net.Addr, payload []byte) inboundVerdi
 	}
 	if c.isIPv6 {
 		ap, ok := parseUDPAddrPort(addr)
-		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) {
+		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) || !IsAllowedRemotePort(int(ap.Port())) {
 			return inboundDrop
 		}
 	}
@@ -1488,7 +1540,7 @@ func (c *pinnedUDPConn) checkOutbound(addr net.Addr, payload []byte) error {
 	}
 	if c.isIPv6 {
 		ap, ok := parseUDPAddrPort(addr)
-		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) {
+		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) || !IsAllowedRemotePort(int(ap.Port())) {
 			return errForbiddenNetOp
 		}
 		if c.owner != nil && c.owner.isSTUNServerAddr(ap) {

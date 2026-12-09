@@ -427,6 +427,189 @@ func TestDualStackAndIPv4OnlyCommitAndSlotPreservation(t *testing.T) {
 		}
 	})
 
+	t.Run("asymmetric_dual_stack_vs_ipv4_only_unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			callerCIDRs []string
+			hostCIDR    string
+			wantPath    tunnel.PathKind
+		}{
+			{
+				name:        "lan",
+				callerCIDRs: []string{"192.168.60.10/24", "2606:4700:6001::10/64"},
+				hostCIDR:    "192.168.60.20/24",
+				wantPath:    tunnel.PathDirectLAN,
+			},
+			{
+				name:        "p2p",
+				callerCIDRs: []string{"10.60.1.10/24", "2606:4700:6001::10/64"},
+				hostCIDR:    "10.60.2.20/24",
+				wantPath:    tunnel.PathDirectP2P,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+				if cerr != nil || herr != nil {
+					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
+				}
+				router := newSimRouter(5 * time.Millisecond)
+				defer router.Close()
+
+				callerProv := &p2p.Provider{
+					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
+						return p2p.NewFilteredNet(cfg)
+					},
+				}
+				hostProv := &p2p.Provider{
+					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDR))
+						return p2p.NewFilteredNet(cfg)
+					},
+				}
+
+				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
+				defer callerSess.Close()
+				defer hostSess.Close()
+
+				if callerSess.Path() != tc.wantPath || hostSess.Path() != tc.wantPath {
+					t.Fatalf("paths = (%s,%s), want (%s,%s)", callerSess.Path(), hostSess.Path(), tc.wantPath, tc.wantPath)
+				}
+				attr := callerSess.CloseReport().Attribution
+				if attr == nil || attr.SelectedPair.Family != tunnel.AddrFamilyIPv4 {
+					t.Fatalf("expected ipv4 selected pair, got %+v", attr)
+				}
+			})
+		}
+	})
+
+	t.Run("dual_stack_ipv6_blocked_commits_ipv4", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			callerCIDRs []string
+			hostCIDRs   []string
+			wantPath    tunnel.PathKind
+		}{
+			{
+				name:        "lan_ipv4_survives_v6_drop",
+				callerCIDRs: []string{"192.168.61.10/24", "2606:4700:6101::10/64"},
+				hostCIDRs:   []string{"192.168.61.20/24", "2606:4700:6102::20/64"},
+				wantPath:    tunnel.PathDirectLAN,
+			},
+			{
+				name:        "p2p_ipv4_survives_v6_drop",
+				callerCIDRs: []string{"10.61.1.10/24", "2606:4700:6101::10/64"},
+				hostCIDRs:   []string{"10.61.2.20/24", "2606:4700:6101::20/64"},
+				wantPath:    tunnel.PathDirectP2P,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+				if cerr != nil || herr != nil {
+					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
+				}
+				router := newSimRouter(5 * time.Millisecond)
+				defer router.Close()
+				blockedV6 := "2606:4700:6101::10"
+				router.dropFromIP.Store(&blockedV6)
+
+				callerProv := &p2p.Provider{
+					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
+						return p2p.NewFilteredNet(cfg)
+					},
+				}
+				hostProv := &p2p.Provider{
+					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDRs...))
+						return p2p.NewFilteredNet(cfg)
+					},
+				}
+
+				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
+				defer callerSess.Close()
+				defer hostSess.Close()
+
+				if callerSess.Path() != tc.wantPath || hostSess.Path() != tc.wantPath {
+					t.Fatalf("paths = (%s,%s), want (%s,%s)", callerSess.Path(), hostSess.Path(), tc.wantPath, tc.wantPath)
+				}
+				attr := callerSess.CloseReport().Attribution
+				if attr == nil || attr.SelectedPair.Family != tunnel.AddrFamilyIPv4 {
+					t.Fatalf("expected ipv4 fallback when IPv6 blocked, got %+v", attr)
+				}
+			})
+		}
+	})
+
+	t.Run("dual_stack_opposite_classification_truthful_path", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			callerCIDRs []string
+			hostCIDRs   []string
+			v4Path      tunnel.PathKind
+			v6Path      tunnel.PathKind
+		}{
+			{
+				name:        "on_link_v4_off_link_v6",
+				callerCIDRs: []string{"192.168.62.10/24", "2606:4700:6201::10/64"},
+				hostCIDRs:   []string{"192.168.62.20/24", "2606:4700:6202::20/64"},
+				v4Path:      tunnel.PathDirectLAN,
+				v6Path:      tunnel.PathDirectP2P,
+			},
+			{
+				name:        "off_link_v4_on_link_v6",
+				callerCIDRs: []string{"10.63.1.10/24", "2606:4700:6301::10/64"},
+				hostCIDRs:   []string{"10.63.2.20/24", "2606:4700:6301::20/64"},
+				v4Path:      tunnel.PathDirectP2P,
+				v6Path:      tunnel.PathDirectLAN,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+				if cerr != nil || herr != nil {
+					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
+				}
+				router := newSimRouter(5 * time.Millisecond)
+				defer router.Close()
+
+				callerProv := &p2p.Provider{
+					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
+						return p2p.NewFilteredNet(cfg)
+					},
+				}
+				hostProv := &p2p.Provider{
+					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDRs...))
+						return p2p.NewFilteredNet(cfg)
+					},
+				}
+
+				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
+				defer callerSess.Close()
+				defer hostSess.Close()
+
+				attr := callerSess.CloseReport().Attribution
+				if attr == nil {
+					t.Fatal("nil caller attribution")
+				}
+				var wantPath tunnel.PathKind
+				switch attr.SelectedPair.Family {
+				case tunnel.AddrFamilyIPv4:
+					wantPath = tc.v4Path
+				case tunnel.AddrFamilyIPv6:
+					wantPath = tc.v6Path
+				default:
+					t.Fatalf("unexpected selected family %q", attr.SelectedPair.Family)
+				}
+				if callerSess.Path() != wantPath || hostSess.Path() != wantPath {
+					t.Fatalf("family=%s committed paths=(%s,%s), want (%s,%s)",
+						attr.SelectedPair.Family, callerSess.Path(), hostSess.Path(), wantPath, wantPath)
+				}
+			})
+		}
+	})
+
 	t.Run("ipv6_slot_caps_and_never_displaces_ipv4", func(t *testing.T) {
 		router := newSimRouter(0)
 		defer router.Close()
@@ -574,10 +757,15 @@ func TestIPv6ExclusionTableLocalAndRemote(t *testing.T) {
 		{name: "doc_3fff_high", addr: "3fff:fff:ffff::1", cidrMask: 64},
 		{name: "bmwg_2001_2", addr: "2001:2::1", cidrMask: 48},
 		{name: "bmwg_2001_2_sub", addr: "2001:2:0:1::1", cidrMask: 64},
+		{name: "orchid_2001_10", addr: "2001:10::1", cidrMask: 28},
+		{name: "orchidv2_2001_20", addr: "2001:20::1", cidrMask: 28},
+		{name: "drip_2001_30", addr: "2001:30::1", cidrMask: 28},
 		{name: "teredo_2001_0", addr: "2001::1", cidrMask: 32},
 		{name: "teredo_client", addr: "2001:0:4136:e378::1", cidrMask: 64},
 		{name: "6to4_2002", addr: "2002::1", cidrMask: 16},
 		{name: "6to4_ipv4_embedded", addr: "2002:c000:0201::1", cidrMask: 64},
+		{name: "as112_2620_4f_8000", addr: "2620:4f:8000::1", cidrMask: 48},
+		{name: "retired_6bone_3ffe", addr: "3ffe::1", cidrMask: 16},
 		{name: "discard_100", addr: "100::1", cidrMask: 64},
 		{name: "discard_100_high", addr: "100::ffff", cidrMask: 64},
 		{name: "outside_2000_slash3_low", addr: "1000::1", cidrMask: 64},
@@ -737,6 +925,26 @@ func TestIPv6ExclusionTableLocalAndRemote(t *testing.T) {
 			if cand.NetworkType() != ice.NetworkTypeUDP6 {
 				t.Errorf("global IPv6 %q NetworkType = %v, want udp6", goodV6, cand.NetworkType())
 			}
+		}
+	})
+
+	// Verify empty-foundation candidates: zoned IPv6 still rejected, while
+	// valid empty-foundation IPv4 and global IPv6 candidates stay accepted (G3S1-F1).
+	t.Run("empty_foundation_zoned_rejected_and_valid_accepted", func(t *testing.T) {
+		if _, _, err := p2p.ValidateRemoteCandidate(
+			"candidate: 1 udp 2122260223 2606:4700:1001::1%en0 45000 typ host generation 0", false,
+		); err == nil {
+			t.Fatal("ValidateRemoteCandidate unexpectedly accepted empty-foundation zoned IPv6 candidate")
+		}
+		if _, _, err := p2p.ValidateRemoteCandidate(
+			"candidate: 1 udp 2122260223 192.168.1.5 45000 typ host", false,
+		); err != nil {
+			t.Fatalf("ValidateRemoteCandidate rejected valid empty-foundation IPv4 candidate: %v", err)
+		}
+		if _, _, err := p2p.ValidateRemoteCandidate(
+			"candidate: 1 udp 2122260223 2606:4700:1001::1 45000 typ host", false,
+		); err != nil {
+			t.Fatalf("ValidateRemoteCandidate rejected valid empty-foundation global IPv6 candidate: %v", err)
 		}
 	})
 
@@ -1008,6 +1216,263 @@ func TestZeroIPv6STUNAndForcedRelayZeroUDP(t *testing.T) {
 		}
 		if netsCreated.Load() != 0 {
 			t.Fatalf("FilteredNet created %d times after direct forced-relay refusal, want 0", netsCreated.Load())
+		}
+	})
+
+	// G3S1-F3: An IPv4 STUN server returning an IPv6 XOR-MAPPED-ADDRESS must be
+	// rejected before pion registers an IPv6 srflx and must not consume IPv4 srflx quota.
+	t.Run("ipv4_stun_returning_ipv6_xor_mapped_addr_rejected_without_consuming_quota", func(t *testing.T) {
+		router := newSimRouter(0)
+		defer router.Close()
+
+		stunBase := newSimEndpointNet(router, makeSimIface(98, "en98", net.FlagUp|net.FlagBroadcast, "198.51.100.55/24"))
+		stunSock, err := stunBase.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(198, 51, 100, 55), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stunPort := stunSock.LocalAddr().(*net.UDPAddr).Port
+		startFakeSTUNServer(t, stunSock, 0, func(from *net.UDPAddr) (net.IP, int) {
+			ip4 := from.IP.To4()
+			if ip4 != nil {
+				switch ip4[2] {
+				case 1:
+					// Malicious/misconfigured IPv4 STUN server returns native IPv6 XOR-MAPPED-ADDRESS.
+					return net.ParseIP("2606:4700:8888::77"), from.Port
+				case 2:
+					return net.IPv4(203, 0, 113, 77), from.Port
+				case 3:
+					return net.IPv4(203, 0, 113, 78), from.Port
+				}
+			}
+			return from.IP, from.Port
+		})
+
+		base := newSimEndpointNet(
+			router,
+			makeSimIface(1, "en1", net.FlagUp|net.FlagBroadcast, "10.96.1.10/24"),
+			makeSimIface(2, "en2", net.FlagUp|net.FlagBroadcast, "10.96.2.10/24"),
+			makeSimIface(3, "en3", net.FlagUp|net.FlagBroadcast, "10.96.3.10/24"),
+		)
+		fn := p2p.NewFilteredNet(p2p.FilteredNetConfig{
+			BaseNet:  base,
+			STUNHost: "198.51.100.55",
+			STUNPort: stunPort,
+		})
+		defer fn.CloseAll()
+
+		stunURI, err := stun.ParseURI(fmt.Sprintf("stun:198.51.100.55:%d", stunPort))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := ice.NewAgentWithOptions(
+			ice.WithUrls([]*stun.URI{stunURI}),
+			ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
+			ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
+			ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}),
+			ice.WithNet(fn),
+			ice.WithInterfaceFilter(func(string) bool { return true }),
+			ice.WithIPFilter(func(net.IP) bool { return true }),
+			ice.WithRemoteIPFilter(p2p.RemoteIPFilter(false)),
+			ice.WithRevealRelatedAddresses(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer agent.Close()
+
+		done := make(chan struct{})
+		_ = agent.OnCandidate(func(c ice.Candidate) {
+			if c == nil {
+				close(done)
+			}
+		})
+		if err := agent.GatherCandidates(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("gather timed out")
+		}
+
+		locals, err := agent.GetLocalCandidates()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v4Srflx []string
+		var v6Srflx int
+		for _, c := range locals {
+			if c.Type() != ice.CandidateTypeServerReflexive {
+				continue
+			}
+			addr := netip.MustParseAddr(c.Address()).Unmap()
+			if addr.Is4() {
+				v4Srflx = append(v4Srflx, addr.String())
+			} else {
+				v6Srflx++
+			}
+		}
+		sort.Strings(v4Srflx)
+		if v6Srflx != 0 {
+			t.Fatalf("pion registered %d IPv6 srflx from IPv4 STUN IPv6 XOR-MAPPED-ADDRESS, want 0", v6Srflx)
+		}
+		if fmt.Sprint(v4Srflx) != "[203.0.113.77 203.0.113.78]" {
+			t.Fatalf("IPv4 srflx = %v, want both [203.0.113.77 203.0.113.78] (rejected IPv6 mapped addr must not consume quota)", v4Srflx)
+		}
+	})
+}
+
+// TestRemoteIPv6CapAndWave2Preservation proves G3S1-F4:
+// (1) an incomplete Wave 1 carrying 2 IPv6 hosts before 6 IPv4 hosts does NOT
+// displace Wave 2 IPv4 srflx, (2) a 3rd inbound IPv6 prflx source is dropped
+// (<=2 IPv6/side), and (3) inbound IPv6 STUN from a forbidden remote port is
+// dropped before reaching pion or consuming remote-endpoint budget.
+func TestRemoteIPv6CapAndWave2Preservation(t *testing.T) {
+	t.Run("incomplete_wave1_v6_does_not_displace_wave2_v4_srflx", func(t *testing.T) {
+		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+		if cerr != nil || herr != nil {
+			t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
+		}
+		router := newSimRouter(5 * time.Millisecond)
+		defer router.Close()
+
+		var hostMetrics atomic.Pointer[p2p.DirectAttemptMetrics]
+		hostProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast,
+					"10.70.1.20/24", "2606:4700:7001::20/64"))
+				return p2p.NewFilteredNet(cfg)
+			},
+			OnAttemptMetrics: func(role string, m p2p.DirectAttemptMetrics) {
+				if role == "host" {
+					cp := m
+					hostMetrics.Store(&cp)
+				}
+			},
+		}
+
+		// Feed Host an incomplete Wave 1 with 2 IPv6 hosts listed BEFORE 6 IPv4
+		// hosts, followed by Wave 2 with 2 IPv4 srflx candidates. Host's attempt
+		// runs briefly then cancels after Wave 2 is ingested so we can inspect
+		// Accepted counts deterministically.
+		remoteCh := make(chan lend.PathCandidates, 2)
+		wave1Cands := []string{
+			"f1 1 udp 2122260223 2606:4700:7002::1 45001 typ host",
+			"f2 1 udp 2122260222 2606:4700:7002::2 45002 typ host",
+			"f3 1 udp 2122194687 10.71.1.1 45003 typ host",
+			"f4 1 udp 2122194686 10.71.1.2 45004 typ host",
+			"f5 1 udp 2122194685 10.71.1.3 45005 typ host",
+			"f6 1 udp 2122194684 10.71.1.4 45006 typ host",
+			"f7 1 udp 2122194683 10.71.1.5 45007 typ host",
+			"f8 1 udp 2122194682 10.71.1.6 45008 typ host",
+		}
+		wave2Cands := []string{
+			"f9 1 udp 1694498815 203.0.113.11 55001 typ srflx raddr 0.0.0.0 rport 9",
+			"f10 1 udp 1694498814 203.0.113.12 55002 typ srflx raddr 0.0.0.0 rport 9",
+		}
+		remoteCh <- lend.PathCandidates{
+			Attempt: 1, Ufrag: "testufrag1234", Pwd: "testpassword1234567890abcd",
+			Candidates: wave1Cands, Complete: false,
+		}
+		remoteCh <- lend.PathCandidates{
+			Attempt: 1, Ufrag: "testufrag1234", Pwd: "testpassword1234567890abcd",
+			Candidates: wave2Cands, Complete: true,
+		}
+		close(remoteCh)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer cancel()
+		_, _ = hostProv.EstablishHost(ctx, lend.DirectAttemptParams{
+			Token:             bp.hostBoot.Token,
+			Signaling:         bp.hostBoot.Signaling,
+			SignalingCtx:      context.Background(),
+			Ticket:            bp.hostBoot.Grant.Ticket,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEphPriv,
+			ExpectedCallerPub: bp.callerSecret.CallerPub,
+			DirectTimeout:     300 * time.Millisecond,
+			CheckDeadline:     bp.leaseDL.Check,
+			CtlCheckDeadline:  bp.ctlDL.Check,
+		}, remoteCh)
+
+		m := hostMetrics.Load()
+		if m == nil {
+			t.Fatal("expected host DirectAttemptMetrics")
+		}
+		if m.Accepted.IPv4Host != 6 {
+			t.Fatalf("Accepted.IPv4Host = %d, want 6", m.Accepted.IPv4Host)
+		}
+		if m.Accepted.IPv4Srflx != 2 {
+			t.Fatalf("Accepted.IPv4Srflx = %d, want 2 (Wave 1 IPv6 must not displace Wave 2 IPv4 srflx)", m.Accepted.IPv4Srflx)
+		}
+		if m.Accepted.IPv6Host != 0 {
+			t.Fatalf("Accepted.IPv6Host = %d, want 0 when 6 IPv4 hosts + 2 reserved srflx fill 8-slot budget", m.Accepted.IPv6Host)
+		}
+	})
+
+	t.Run("inbound_ipv6_prflx_capped_at_2_and_forbidden_ports_dropped", func(t *testing.T) {
+		router := newSimRouter(0)
+		defer router.Close()
+
+		localV6 := net.ParseIP("2606:4700:7101::10")
+		fn := p2p.NewFilteredNet(p2p.FilteredNetConfig{
+			BaseNet: newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, "2606:4700:7101::10/64")),
+		})
+		defer fn.CloseAll()
+		fn.SetMaxRemoteEndpoints(lend.MaxCandidatesPerSide)
+		fn.SetRemoteIPv4SrflxReserve(0)
+
+		rxConn, err := fn.ListenUDP("udp6", &net.UDPAddr{IP: localV6, Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstAddr := rxConn.LocalAddr().(*net.UDPAddr)
+
+		stunReq, err := stun.Build(stun.TransactionID, stun.BindingRequest)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Send inbound IPv6 STUN from forbidden remote ports (53, 5353, 1900):
+		// must be dropped before reaching ReadFromUDP AND must not consume budget.
+		for _, badPort := range []int{53, 5353, 1900} {
+			router.send(
+				&net.UDPAddr{IP: net.ParseIP("2606:4700:7102::1"), Port: badPort},
+				dstAddr,
+				stunReq.Raw,
+			)
+		}
+		_ = rxConn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+		buf := make([]byte, 256)
+		if n, from, rerr := rxConn.ReadFromUDP(buf); rerr == nil {
+			t.Fatalf("ReadFromUDP unexpectedly delivered forbidden-port IPv6 STUN (%d bytes from %v)", n, from)
+		}
+		if got := fn.AdmittedRemoteEndpointCount(); got != 0 {
+			t.Fatalf("AdmittedRemoteEndpointCount after forbidden-port IPv6 STUN = %d, want 0", got)
+		}
+
+		// 2. Send inbound IPv6 STUN from 3 distinct allowed global IPv6 endpoints:
+		// first 2 admitted, 3rd dropped (<=2 IPv6/side).
+		senders := []*net.UDPAddr{
+			{IP: net.ParseIP("2606:4700:7102::11"), Port: 45001},
+			{IP: net.ParseIP("2606:4700:7102::12"), Port: 45002},
+			{IP: net.ParseIP("2606:4700:7102::13"), Port: 45003},
+		}
+		for _, s := range senders {
+			router.send(s, dstAddr, stunReq.Raw)
+		}
+		for i := range 2 {
+			_ = rxConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, _, rerr := rxConn.ReadFromUDP(buf); rerr != nil {
+				t.Fatalf("expected inbound IPv6 prflx #%d to be delivered: %v", i+1, rerr)
+			}
+		}
+		_ = rxConn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+		if n, from, rerr := rxConn.ReadFromUDP(buf); rerr == nil {
+			t.Fatalf("3rd inbound IPv6 prflx unexpectedly delivered (%d bytes from %v)", n, from)
+		}
+		if got := fn.AdmittedRemoteEndpointCount(); got != 2 {
+			t.Fatalf("AdmittedRemoteEndpointCount after 3 IPv6 prflx sources = %d, want 2", got)
 		}
 	})
 }

@@ -112,20 +112,12 @@ func ValidateRemoteCandidate(raw string, allowLoopback bool) (ice.Candidate, str
 	if line == "" || len(line) > 512 {
 		return nil, "", envelope.New(envelope.CodeInvalidInput, "invalid remote candidate length")
 	}
-	// Reject any zoned IPv6 literal BEFORE pion/ice unmarshaling, because
-	// ice.UnmarshalCandidate strips the %zone suffix from cand.Address() while
-	// preserving it on the internal resolved *net.UDPAddr (spec D3).
-	fields := strings.Fields(strings.TrimPrefix(line, "candidate:"))
-	if len(fields) < 8 {
-		return nil, "", envelope.New(envelope.CodeInvalidInput, "malformed remote candidate")
-	}
-	if strings.Contains(fields[4], "%") {
+	// Reject any '%' BEFORE pion/ice unmarshaling: RFC 8839 candidate syntax
+	// never uses '%', and ice.UnmarshalCandidate strips %zone suffixes from
+	// cand.Address() while preserving them on the resolved *net.UDPAddr
+	// (including when an empty foundation shifts whitespace-delimited fields).
+	if strings.Contains(line, "%") {
 		return nil, "", envelope.New(envelope.CodeInvalidInput, "remote candidate zoned IP disallowed by policy")
-	}
-	for i := 6; i+1 < len(fields); i++ {
-		if strings.EqualFold(fields[i], "raddr") && strings.Contains(fields[i+1], "%") {
-			return nil, "", envelope.New(envelope.CodeInvalidInput, "remote candidate zoned related IP disallowed by policy")
-		}
 	}
 	cand, err := ice.UnmarshalCandidate(line)
 	if err != nil {
