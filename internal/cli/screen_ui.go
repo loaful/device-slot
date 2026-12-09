@@ -11,6 +11,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/screenui"
 )
@@ -26,11 +27,13 @@ func screenUIVerb(program string) *registry.Verb {
 		Mutating: true,
 		Flags: screenClientFlags(
 			registry.Flag{Name: "no-open", Kind: registry.FlagBool, Help: "print the single-use launch URL instead of opening the default browser"},
+			registry.Flag{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "lease owner identifier for the page's release button (default: the same owner resolution as release)"},
 		),
 		Guardrails: []string{
 			"binds only tcp4 127.0.0.1:0 for this process; a single-use #boot= fragment (never in argv) becomes an in-memory session token",
 			"exact Host/Origin on every request and WebSocket upgrade; no cookies or CORS; CSP frame-ancestors 'none'",
-			"view-rights sessions are read-only: the bridge refuses every input record",
+			"view-rights sessions are read-only: the bridge refuses every input record and the page shows no controls",
+			"the page shows a lease countdown and a release button only for a lease proven to serve this socket (local lease of the same owner, or this caller's borrow --hold)",
 			"runs until Ctrl-C or the screen session ends (its screen.sock disappears)",
 		},
 		Examples: []string{
@@ -43,15 +46,16 @@ func screenUIVerb(program string) *registry.Verb {
 }
 
 type screenUIInfo struct {
-	Socket     string        `json:"socket"`
-	Origin     string        `json:"origin,omitempty"`
-	URL        string        `json:"url,omitempty"`
-	Opened     bool          `json:"opened"`
-	Rights     screen.Rights `json:"rights,omitempty"`
-	Width      uint32        `json:"width,omitempty"`
-	Height     uint32        `json:"height,omitempty"`
-	DeviceName string        `json:"device_name,omitempty"`
-	DryRun     bool          `json:"dry_run,omitempty"`
+	Socket     string         `json:"socket"`
+	Origin     string         `json:"origin,omitempty"`
+	URL        string         `json:"url,omitempty"`
+	Opened     bool           `json:"opened"`
+	Rights     screen.Rights  `json:"rights,omitempty"`
+	Width      uint32         `json:"width,omitempty"`
+	Height     uint32         `json:"height,omitempty"`
+	DeviceName string         `json:"device_name,omitempty"`
+	Lease      *screenUILease `json:"lease,omitempty"`
+	DryRun     bool           `json:"dry_run,omitempty"`
 }
 
 func textScreenUI(d any) string {
@@ -87,7 +91,13 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	hello := probe.Hello()
 	_ = probe.Close()
 
-	srv, err := screenui.Start(screenui.Config{SocketPath: sockPath, Now: env.Now})
+	lease := resolveScreenUILease(env, in, sockPath, hello.Rights)
+	cfg := screenui.Config{SocketPath: sockPath, Now: env.Now}
+	if lease != nil {
+		cfg.Lease = lease.read
+		cfg.Release = lease.release
+	}
+	srv, err := screenui.Start(cfg)
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -104,6 +114,7 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 		Width:      hello.Width,
 		Height:     hello.Height,
 		DeviceName: hello.DeviceName,
+		Lease:      lease,
 	}
 	var warnings []string
 	if noOpen {

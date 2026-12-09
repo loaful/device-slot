@@ -9,7 +9,7 @@
     "build:embed": "node scripts/build-embed.mjs",
     "build": "npm run build:node && npm run build:embed",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.browser.json",
-    "test:conformance": "node --test dist/test/wire_conformance.test.js",
+    "test:conformance": "node --test dist/test/wire_conformance.test.js dist/test/shell.test.js",
     "test:e2e": "node --test dist/test/chromium_e2e.test.js",
     "test": "npm run typecheck && npm run build && npm run test:conformance && npm run test:e2e"
   },

@@ -89,6 +89,11 @@ type browserFakeADB struct {
 	ln       net.Listener
 	serial   string
 	emitLine func(prefix string, v any)
+	// rotateFile, when set, is polled by the video loop: once it exists the
+	// harness removes it and swaps the session width/height (a device
+	// rotation: new scrcpy session meta, so the host advances the epoch and
+	// sends a new hello).
+	rotateFile string
 
 	mu        sync.Mutex
 	files     map[string][]byte
@@ -117,6 +122,7 @@ func startBrowserFakeADB(t *testing.T, serial string, emitLine func(prefix strin
 		ln:            ln,
 		serial:        serial,
 		emitLine:      emitLine,
+		rotateFile:    strings.TrimSpace(os.Getenv("DEVICE_SLOT_SCREEN_HARNESS_ROTATE_FILE")),
 		files:         map[string][]byte{},
 		procs:         map[int]*fakeProc{},
 		nextPID:       3000,
@@ -468,6 +474,27 @@ func (f *browserFakeADB) serveVideo(inst *browserFakeInstance, conn net.Conn) {
 		return
 	}
 
+	width, height := browserTestWidth, browserTestHeight
+	rotateIfAsked := func() error {
+		if f.rotateFile == "" {
+			return nil
+		}
+		if err := os.Remove(f.rotateFile); err != nil {
+			return nil
+		}
+		width, height = height, width
+		if err := writeFakeScrcpySessionMeta(conn, width, height, false); err != nil {
+			return err
+		}
+		if err := emitKeyframe(true); err != nil {
+			return err
+		}
+		if f.emitLine != nil {
+			f.emitLine("DS_HARNESS_EVENT=", map[string]any{"event": "rotate", "width": width, "height": height})
+		}
+		return nil
+	}
+
 	ticker := time.NewTicker(33 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -476,7 +503,7 @@ func (f *browserFakeADB) serveVideo(inst *browserFakeInstance, conn net.Conn) {
 		case <-inst.stopCh:
 			return
 		case <-inst.resetCh:
-			if err := writeFakeScrcpySessionMeta(conn, browserTestWidth, browserTestHeight, false); err != nil {
+			if err := writeFakeScrcpySessionMeta(conn, width, height, false); err != nil {
 				return
 			}
 			if err := emitKeyframe(true); err != nil {
@@ -487,10 +514,19 @@ func (f *browserFakeADB) serveVideo(inst *browserFakeInstance, conn net.Conn) {
 				return
 			}
 		case <-ticker.C:
+			if err := rotateIfAsked(); err != nil {
+				return
+			}
 			if err := emitNextFrame(); err != nil {
 				return
 			}
 		}
+	}
+}
+
+func (f *browserFakeADB) emitEvent(v map[string]any) {
+	if f.emitLine != nil {
+		f.emitLine("DS_HARNESS_EVENT=", v)
 	}
 }
 
@@ -507,6 +543,13 @@ func (f *browserFakeADB) serveControl(inst *browserFakeInstance, conn net.Conn) 
 			if _, err := io.ReadFull(conn, body); err != nil {
 				return
 			}
+			f.emitEvent(map[string]any{
+				"event":      "key",
+				"action":     body[0],
+				"keycode":    binary.BigEndian.Uint32(body[1:5]),
+				"repeat":     binary.BigEndian.Uint32(body[5:9]),
+				"meta_state": binary.BigEndian.Uint32(body[9:13]),
+			})
 		case ScrcpyTypeInjectText:
 			var lb [4]byte
 			if _, err := io.ReadFull(conn, lb[:]); err != nil {
@@ -517,6 +560,7 @@ func (f *browserFakeADB) serveControl(inst *browserFakeInstance, conn net.Conn) 
 			if _, err := io.ReadFull(conn, txt); err != nil {
 				return
 			}
+			f.emitEvent(map[string]any{"event": "text", "text": string(txt)})
 		case ScrcpyTypeInjectTouchEvent:
 			body := make([]byte, 31)
 			if _, err := io.ReadFull(conn, body); err != nil {
@@ -558,11 +602,21 @@ func (f *browserFakeADB) serveControl(inst *browserFakeInstance, conn net.Conn) 
 			if _, err := io.ReadFull(conn, body); err != nil {
 				return
 			}
+			f.emitEvent(map[string]any{
+				"event":    "scroll",
+				"x":        int32(binary.BigEndian.Uint32(body[0:4])),
+				"y":        int32(binary.BigEndian.Uint32(body[4:8])),
+				"width":    binary.BigEndian.Uint16(body[8:10]),
+				"height":   binary.BigEndian.Uint16(body[10:12]),
+				"h_scroll": int16(binary.BigEndian.Uint16(body[12:14])),
+				"v_scroll": int16(binary.BigEndian.Uint16(body[14:16])),
+			})
 		case ScrcpyTypeBackOrScreenOn:
 			body := make([]byte, 1)
 			if _, err := io.ReadFull(conn, body); err != nil {
 				return
 			}
+			f.emitEvent(map[string]any{"event": "back_or_screen_on", "action": body[0]})
 		case ScrcpyTypeResetVideo:
 			select {
 			case inst.resetCh <- struct{}{}:

@@ -8,10 +8,40 @@
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-  <main id="screen-app">
-    <div id="screen-mount"></div>
-    <div id="screen-status" role="status" aria-live="polite">Connecting…</div>
-  </main>
+  <div id="screen-app" data-orientation="portrait" data-rights="" data-phase="connecting">
+    <header id="status-bar">
+      <span id="conn-state" class="pill">Connecting…</span>
+      <span id="device-label"></span>
+      <span id="rights-badge" class="pill"></span>
+      <span id="countdown" class="pill" title="Lease time left" aria-live="off"></span>
+      <span class="spacer"></span>
+      <button id="release-btn" type="button" hidden>Release lease</button>
+    </header>
+    <main id="stage">
+      <div id="screen-mount" tabindex="0" aria-label="Device screen"></div>
+    </main>
+    <nav id="controls" aria-label="Device controls">
+      <div class="nav-keys">
+        <button type="button" class="ctl" data-keycode="4" title="Back (Esc)">◀ Back</button>
+        <button type="button" class="ctl" data-keycode="3" title="Home">● Home</button>
+        <button type="button" class="ctl" data-keycode="187" title="Recent apps">■ Recents</button>
+        <button type="button" class="ctl" data-keycode="25" title="Volume down">Vol −</button>
+        <button type="button" class="ctl" data-keycode="24" title="Volume up">Vol +</button>
+        <button type="button" class="ctl" data-keycode="26" title="Power">⏻ Power</button>
+      </div>
+      <form id="text-form" class="ctl-form" autocomplete="off">
+        <input id="text-input" class="ctl" type="text" placeholder="Type text to send" spellcheck="false" />
+        <button id="text-send" type="submit" class="ctl">Send</button>
+      </form>
+    </nav>
+    <footer id="detail">
+      <div id="notice" role="status" aria-live="polite"></div>
+      <details id="diagnostics">
+        <summary>Diagnostics</summary>
+        <div id="screen-status">Connecting…</div>
+      </details>
+    </footer>
+  </div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

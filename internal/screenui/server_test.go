@@ -6,13 +6,17 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -508,5 +512,166 @@ func TestStreamLimitAndCloseTearsDown(t *testing.T) {
 func TestStartRequiresAbsoluteSocketPath(t *testing.T) {
 	if _, err := Start(Config{SocketPath: "screen.sock"}); err == nil {
 		t.Fatal("relative socket path accepted")
+	}
+}
+
+func TestStateAndReleaseRequireSessionAndReleaseOnce(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	now := time.Unix(1_800_000_000, 0)
+	expires := now.Add(25 * time.Minute)
+	var releases atomic.Int32
+	releaseErr := atomic.Pointer[error]{}
+	srv, err := Start(Config{
+		SocketPath: fake.path,
+		Now:        func() time.Time { return now },
+		Lease: func() (Lease, bool) {
+			return Lease{LeaseID: "sl-ui1", Serial: "emulator-5554", ExpiresAt: expires}, true
+		},
+		Release: func(context.Context) error {
+			releases.Add(1)
+			if p := releaseErr.Load(); p != nil {
+				return *p
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	token := exchange(t, srv)
+	auth := withHeader(HeaderSessionToken, token)
+
+	// GET /api/state: session token required, cross-origin refused.
+	if resp, b := do(t, srv, http.MethodGet, "/api/state", ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("state without token: %d %s", resp.StatusCode, b)
+	}
+	if resp, b := do(t, srv, http.MethodGet, "/api/state", "", withHeader(HeaderSessionToken, "nope")); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("state with bad token: %d %s", resp.StatusCode, b)
+	}
+	if resp, b := do(t, srv, http.MethodGet, "/api/state", "", auth, withHeader("Origin", "http://evil.example")); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin state: %d %s", resp.StatusCode, b)
+	}
+	if resp, b := do(t, srv, http.MethodGet, "/api/state", "", auth, withHost("localhost:1")); resp.StatusCode != http.StatusMisdirectedRequest && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("wrong-host state: %d %s", resp.StatusCode, b)
+	}
+	resp, b := do(t, srv, http.MethodGet, "/api/state", "", auth)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("state: %d %s", resp.StatusCode, b)
+	}
+	var st StateView
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.NowUnix != now.Unix() || st.Released || st.Lease == nil || st.Lease.ExpiresUnix != expires.Unix() || !st.Lease.Release || st.Lease.LeaseID != "sl-ui1" {
+		t.Fatalf("unexpected state %s", b)
+	}
+
+	// POST /api/release: same mutation guards as /api/session plus the token.
+	guarded := []struct {
+		name string
+		opts []reqOpt
+		want int
+	}{
+		{"no token", sessionPost(srv), http.StatusUnauthorized},
+		{"no origin", []reqOpt{auth, withHeader("Sec-Fetch-Site", "same-origin"), withHeader("Content-Type", "application/json")}, http.StatusForbidden},
+		{"cross site", []reqOpt{auth, withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "cross-site"), withHeader("Content-Type", "application/json")}, http.StatusForbidden},
+		{"form post", []reqOpt{auth, withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "same-origin"), withHeader("Content-Type", "text/plain")}, http.StatusUnsupportedMediaType},
+	}
+	for _, tc := range guarded {
+		if resp, b := do(t, srv, http.MethodPost, "/api/release", "{}", tc.opts...); resp.StatusCode != tc.want {
+			t.Fatalf("release %s: %d %s, want %d", tc.name, resp.StatusCode, b, tc.want)
+		}
+	}
+	if resp, b := do(t, srv, http.MethodPost, "/api/release", `{"x":1}`, sessionPost(srv, auth)...); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("release with unknown field: %d %s", resp.StatusCode, b)
+	}
+	if n := releases.Load(); n != 0 {
+		t.Fatalf("refused requests reached Release %d times", n)
+	}
+
+	// A failed release is reported and can be retried.
+	failure := error(errors.New("owner did not confirm"))
+	releaseErr.Store(&failure)
+	if resp, b := do(t, srv, http.MethodPost, "/api/release", "{}", sessionPost(srv, auth)...); resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(b), "owner did not confirm") {
+		t.Fatalf("failed release: %d %s", resp.StatusCode, b)
+	}
+	releaseErr.Store(nil)
+	resp, b = do(t, srv, http.MethodPost, "/api/release", "{}", sessionPost(srv, auth)...)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("release: %d %s", resp.StatusCode, b)
+	}
+	if err := json.Unmarshal(b, &st); err != nil || !st.Released || st.Lease == nil || st.Lease.Release {
+		t.Fatalf("post-release state %s (%v)", b, err)
+	}
+	// Repeating a successful release is idempotent and never calls Release again.
+	if resp, b := do(t, srv, http.MethodPost, "/api/release", "{}", sessionPost(srv, auth)...); resp.StatusCode != http.StatusOK {
+		t.Fatalf("repeat release: %d %s", resp.StatusCode, b)
+	}
+	if n := releases.Load(); n != 2 {
+		t.Fatalf("Release called %d times, want 2 (one failure, one success)", n)
+	}
+}
+
+func TestReleaseRefusedWithoutBoundLease(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	token := exchange(t, srv)
+	auth := withHeader(HeaderSessionToken, token)
+	resp, b := do(t, srv, http.MethodGet, "/api/state", "", auth)
+	var st StateView
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &st) != nil || st.Lease != nil {
+		t.Fatalf("unbound state: %d %s", resp.StatusCode, b)
+	}
+	if resp, b := do(t, srv, http.MethodPost, "/api/release", "{}", sessionPost(srv, auth)...); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("unbound release: %d %s", resp.StatusCode, b)
+	}
+}
+
+// TestScreenUIPageHarness is the Playwright E2E's page harness for the lease
+// half of the UI (countdown and release), which needs a bound lease: it
+// serves a real Server over the given screen.sock with a fake lease expiring
+// in DEVICE_SLOT_SCREENUI_HARNESS_TTL seconds, prints the launch URL, and
+// reports each release call. It runs only when the E2E asks for it.
+func TestScreenUIPageHarness(t *testing.T) {
+	if os.Getenv("DEVICE_SLOT_SCREENUI_HARNESS") != "1" {
+		t.Skip("set DEVICE_SLOT_SCREENUI_HARNESS=1 to run the screen ui page harness")
+	}
+	sock := os.Getenv("DEVICE_SLOT_SCREENUI_HARNESS_SOCKET")
+	ttl, err := time.ParseDuration(os.Getenv("DEVICE_SLOT_SCREENUI_HARNESS_TTL") + "s")
+	if err != nil {
+		t.Fatalf("DEVICE_SLOT_SCREENUI_HARNESS_TTL: %v", err)
+	}
+	expires := time.Now().Add(ttl)
+	var mu sync.Mutex
+	srv, err := Start(Config{
+		SocketPath: sock,
+		Lease: func() (Lease, bool) {
+			return Lease{LeaseID: "sl-page-harness", Serial: "fake-browser-1", ExpiresAt: expires}, true
+		},
+		Release: func(context.Context) error {
+			mu.Lock()
+			defer mu.Unlock()
+			fmt.Println("DS_UI_EVENT=release")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	u, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	fmt.Printf("DS_UI_READY=%s\n", u)
+	mu.Unlock()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	select {
+	case <-sigCh:
+	case <-time.After(60 * time.Second):
 	}
 }
