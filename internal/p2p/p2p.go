@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -32,7 +33,6 @@ const (
 	iceDisconnectedTimeout               = 10 * time.Second
 	iceFailedTimeout                     = 25 * time.Second
 	hostWaveSettleDelay                  = 50 * time.Millisecond
-	srflxWave2SettleDelay                = 50 * time.Millisecond
 	defaultDirectHandshakeTimeout        = 3 * time.Second
 	quicMaxIdleBackstop                  = 90 * time.Second
 )
@@ -91,8 +91,9 @@ func (pr *Provider) resolveHandshakeBudget(p lend.DirectAttemptParams) time.Dura
 	return defaultDirectHandshakeTimeout
 }
 
-func (pr *Provider) buildFilteredNet(role string, stunHost string, stunPort int, stunTimeout time.Duration) *FilteredNet {
+func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost string, stunPort int, stunTimeout time.Duration) *FilteredNet {
 	cfg := FilteredNetConfig{
+		Context:           ctx,
 		AllowLoopback:     pr.AllowLoopbackForTest,
 		STUNHost:          stunHost,
 		STUNPort:          stunPort,
@@ -114,6 +115,7 @@ func (pr *Provider) buildFilteredNet(role string, stunHost string, stunPort int,
 // and lease UDP sockets (spec §3). It requires a valid, unforgeable post-Accept
 // lend.GrantedPath token whose EffectiveTransport != relay.
 func (pr *Provider) newGrantedICEAgent(
+	ctx context.Context,
 	token lend.GrantedPath,
 	wantRole string,
 	stunURI string,
@@ -153,7 +155,7 @@ func (pr *Provider) newGrantedICEAgent(
 	if stunGatherTimeout <= 0 {
 		stunGatherTimeout = lend.DefaultSTUNGatherTimeout
 	}
-	fnet := pr.buildFilteredNet(wantRole, stunHost, stunPort, stunGatherTimeout)
+	fnet := pr.buildFilteredNet(ctx, wantRole, stunHost, stunPort, stunGatherTimeout)
 
 	candTypes := []ice.CandidateType{ice.CandidateTypeHost}
 	if stunEnabled {
@@ -250,7 +252,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	iceCtx, cancelICE := context.WithTimeout(ctx, iceBudget)
 	defer cancelICE()
 
-	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(p.Token, "caller", p.STUNURI, p.STUNGatherTimeout)
+	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -262,21 +264,31 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		}
 	}()
 
-	// Single Caller signaling reader for Host's candidate waves. Bound to
-	// sigReadCtx (derived from ctx, not iceCtx) so late Wave 2 candidates can
-	// still arrive during QUIC handshake without blocking QUIC startup (D1.3),
-	// and cleanly cancelled + joined before EstablishCaller exits.
+	// Single Caller signaling reader for Host's candidate waves. Bound strictly
+	// to parent ctx (NEVER cancelled with a local ReadDeadline on return,
+	// because coder/websocket.NetConn terminates the entire WebSocket on a
+	// read deadline, which would break Commit on Host or SendChoose(relay) on
+	// ICE timeout). Detaching via callerDoneCh uncouples the Wave 2 consumer
+	// cleanly while leaving /v1/lend open until NegotiateCallerSession closes it.
 	remoteCandCh := make(chan lend.PathCandidates, 4)
 	sigErrCh := make(chan error, 1)
-	sigReadCtx, cancelSigRead := context.WithCancel(ctx)
-	var sigReadWG sync.WaitGroup
-	sigReadWG.Add(1)
+	callerDoneCh := make(chan struct{})
+	var stopCallerReaderOnce sync.Once
+	detachSigReader := func() {
+		stopCallerReaderOnce.Do(func() { close(callerDoneCh) })
+	}
+	defer detachSigReader()
+
 	go func() {
-		defer sigReadWG.Done()
 		defer close(remoteCandCh)
 		for {
-			msg, rerr := p.Signaling.ReadMessage(sigReadCtx)
+			msg, rerr := p.Signaling.ReadMessage(ctx)
 			if rerr != nil {
+				select {
+				case <-callerDoneCh:
+					return
+				default:
+				}
 				select {
 				case sigErrCh <- rerr:
 				default:
@@ -285,8 +297,10 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 			}
 			if msg.Candidates != nil {
 				select {
+				case <-callerDoneCh:
+					return
 				case remoteCandCh <- *msg.Candidates:
-				case <-sigReadCtx.Done():
+				case <-ctx.Done():
 					return
 				}
 				if msg.Candidates.Complete {
@@ -295,16 +309,8 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 			}
 		}
 	}()
-	var stopSigOnce sync.Once
-	stopSigReader := func() {
-		stopSigOnce.Do(func() {
-			cancelSigRead()
-			sigReadWG.Wait()
-		})
-	}
-	defer stopSigReader()
 
-	iceRes, err := pr.runICENegotiation(iceCtx, sigReadCtx, ctx, agent, fnet, stunEnabled, true, p, remoteCandCh, sigErrCh, rec)
+	iceRes, err := pr.runICENegotiation(iceCtx, ctx, ctx, agent, fnet, stunEnabled, true, p, remoteCandCh, sigErrCh, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -366,11 +372,10 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	}
 	rec.markLaneAuth()
 
-	// Ensure all wave-2, signaling, and handshake contexts are cleaned up
-	// BEFORE tunnel.NewSession starts ctlReadLoop so EstablishCaller returns
-	// immediately once the session is active.
+	// Detach Wave 2 consumer and cancel local wave/handshake contexts BEFORE
+	// tunnel.NewSession starts ctlReadLoop, without touching /v1/lend deadlines.
 	iceRes.stopWaves()
-	stopSigReader()
+	detachSigReader()
 	cancelHS()
 
 	var closeOnce sync.Once
@@ -440,7 +445,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}()
 	start := time.Now()
 
-	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(p.Token, "host", p.STUNURI, p.STUNGatherTimeout)
+	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -698,6 +703,25 @@ func (pr *Provider) runICENegotiation(
 		return nil, envelope.New(envelope.CodeInternal, "register ICE OnCandidate: %v", err)
 	}
 
+	// Compute local candidate slots and enforce the shared remote-endpoint
+	// budget (signaled + inbound STUN prflx) BEFORE GatherCandidates so pairs
+	// stay strictly <= MaxCandidatePairs (64) even under >8 prflx senders.
+	localSlots := expectedHostCount
+	if stunEnabled {
+		localSlots += min(expectedHostCount, maxIPv4SrflxSlots)
+	}
+	if localSlots > lend.MaxCandidatesPerSide {
+		localSlots = lend.MaxCandidatesPerSide
+	}
+	if localSlots < 1 {
+		localSlots = 1
+	}
+	maxRemoteForPairs := lend.MaxCandidatePairs / localSlots
+	if maxRemoteForPairs > lend.MaxCandidatesPerSide {
+		maxRemoteForPairs = lend.MaxCandidatesPerSide
+	}
+	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
+
 	if err := agent.GatherCandidates(); err != nil {
 		rec.setFailure(FailureUDPBlocked)
 		return nil, &lend.DirectFallbackError{Reason: FailureUDPBlocked.fallbackReason(), Err: err}
@@ -712,6 +736,7 @@ func (pr *Provider) runICENegotiation(
 	stopWaves := func() {
 		stopWavesOnce.Do(func() {
 			cancelWaves()
+			fnet.CancelDNS()
 			sendWG.Wait()
 			wave2WG.Wait()
 		})
@@ -724,6 +749,9 @@ func (pr *Provider) runICENegotiation(
 	}()
 
 	// Send Wave 1 immediately once host candidates settle, then Wave 2 (if STUN).
+	// Notice: SendCandidates uses parentCtx (after checking waveCtx.Err()) so
+	// local waveCtx cancellation never triggers SetWriteDeadline on a live
+	// WebSocket connection.
 	sendErrCh := make(chan error, 1)
 	sendWG.Add(1)
 	go func() {
@@ -740,13 +768,16 @@ func (pr *Provider) runICENegotiation(
 			return
 		}
 		rec.markGather()
+		if waveCtx.Err() != nil {
+			return
+		}
 
 		gatherMu.Lock()
 		wave1 := append([]string(nil), hostCands...)
 		wave1Objs := append([]ice.Candidate(nil), hostCandObjs...)
 		gatherMu.Unlock()
 
-		if err := p.Signaling.SendCandidates(waveCtx, lend.PathCandidates{
+		if err := p.Signaling.SendCandidates(parentCtx, lend.PathCandidates{
 			Attempt:    1,
 			Ufrag:      ufrag,
 			Pwd:        pwd,
@@ -770,42 +801,35 @@ func (pr *Provider) runICENegotiation(
 		if stunCap <= 0 {
 			stunCap = lend.DefaultSTUNGatherTimeout
 		}
-		stunStart := time.Now()
 		stunTimer := time.NewTimer(stunCap)
-		gotFirstSrflx := false
-		select {
-		case <-srflxFullCh:
-			stunTimer.Stop()
-		case <-gatherDoneCh:
-			stunTimer.Stop()
-		case <-srflxFirstCh:
-			stunTimer.Stop()
-			gotFirstSrflx = true
-		case <-stunTimer.C:
-		case <-waveCtx.Done():
-			stunTimer.Stop()
-			return
+		if expectedHostCount <= 1 || maxSrflx <= 1 {
+			select {
+			case <-srflxFirstCh:
+				stunTimer.Stop()
+			case <-gatherDoneCh:
+				stunTimer.Stop()
+			case <-stunTimer.C:
+			case <-waveCtx.Done():
+				stunTimer.Stop()
+				return
+			}
+		} else {
+			// Multi-homed host: QUIC does not block on Wave 2 (D1.3), so wait up
+			// to STUNGatherTimeout (or until 2 distinct-egress srflx / gatherDone)
+			// instead of cutting Wave 2 short after the first srflx.
+			select {
+			case <-srflxFullCh:
+				stunTimer.Stop()
+			case <-gatherDoneCh:
+				stunTimer.Stop()
+			case <-stunTimer.C:
+			case <-waveCtx.Done():
+				stunTimer.Stop()
+				return
+			}
 		}
-		// Give a brief settle window for a second distinct-egress srflx when
-		// multiple interfaces exist, without stalling on a dead interface.
-		if gotFirstSrflx && expectedHostCount > 1 && maxSrflx > 1 {
-			rem := stunCap - time.Since(stunStart)
-			if rem > srflxWave2SettleDelay {
-				rem = srflxWave2SettleDelay
-			}
-			if rem > 0 {
-				w2Settle := time.NewTimer(rem)
-				select {
-				case <-srflxFullCh:
-					w2Settle.Stop()
-				case <-gatherDoneCh:
-					w2Settle.Stop()
-				case <-w2Settle.C:
-				case <-waveCtx.Done():
-					w2Settle.Stop()
-					return
-				}
-			}
+		if waveCtx.Err() != nil {
+			return
 		}
 
 		gatherMu.Lock()
@@ -821,7 +845,7 @@ func (pr *Provider) runICENegotiation(
 		}
 		gatherMu.Unlock()
 
-		if err := p.Signaling.SendCandidates(waveCtx, lend.PathCandidates{
+		if err := p.Signaling.SendCandidates(parentCtx, lend.PathCandidates{
 			Attempt:    1,
 			Ufrag:      ufrag,
 			Pwd:        pwd,
@@ -841,8 +865,8 @@ func (pr *Provider) runICENegotiation(
 
 	// Receive Wave 1 from peer to get remote (ufrag, pwd) and initial candidates.
 	// Enforce spec §3 & D1.5 caps: <=2 waves, attempt==1, constant (ufrag, pwd),
-	// <=MaxCandidatesPerSide (8) tuples, <=MaxCandidatePairs (64) pairs, and
-	// wave 2 containing <=2 srflx candidates.
+	// <=MaxCandidatesPerSide (8) tuples, <=MaxCandidatePairs (64) pairs (shared
+	// with inbound STUN prflx), and wave 2 containing <=2 srflx candidates.
 	var (
 		remoteUfrag string
 		remotePwd   string
@@ -851,20 +875,6 @@ func (pr *Provider) runICENegotiation(
 		remoteDone  bool
 		waveNum     int
 	)
-	localSlots := expectedHostCount
-	if stunEnabled {
-		localSlots += min(expectedHostCount, maxIPv4SrflxSlots)
-	}
-	if localSlots > lend.MaxCandidatesPerSide {
-		localSlots = lend.MaxCandidatesPerSide
-	}
-	if localSlots < 1 {
-		localSlots = 1
-	}
-	maxRemoteForPairs := lend.MaxCandidatePairs / localSlots
-	if maxRemoteForPairs > lend.MaxCandidatesPerSide {
-		maxRemoteForPairs = lend.MaxCandidatesPerSide
-	}
 	addWave := func(w lend.PathCandidates) {
 		waveNum++
 		if waveNum == 1 {
@@ -878,9 +888,6 @@ func (pr *Provider) runICENegotiation(
 		}
 		wave2Added := 0
 		for _, raw := range w.Candidates {
-			if remoteCount >= maxRemoteForPairs {
-				break
-			}
 			cand, key, verr := ValidateRemoteCandidate(raw, pr.AllowLoopbackForTest)
 			if verr != nil {
 				continue
@@ -891,6 +898,10 @@ func (pr *Provider) runICENegotiation(
 				}
 			}
 			if remoteSeen[key] {
+				continue
+			}
+			ap, okAP := candidateAddrPort(cand)
+			if !okAP || !fnet.AdmitRemoteEndpoint(ap) {
 				continue
 			}
 			if aerr := agent.AddRemoteCandidate(cand); aerr != nil {
@@ -976,13 +987,28 @@ func (pr *Provider) runICENegotiation(
 		}()
 	}
 
-	// Watch for zero remote candidates after Wave 2 completes.
+	// Watch for zero remote candidates after Wave 2 completes OR post-Wave-1
+	// signaling failure (which must abort instead of falling back as ice_timeout).
 	dialCtx, cancelDial := context.WithCancel(iceCtx)
 	defer cancelDial()
+	var sigFatal atomic.Pointer[error]
+	isFatalSigErr := func(serr error) bool {
+		return serr != nil && parentCtx.Err() == nil && !errors.Is(serr, context.Canceled)
+	}
 	go func() {
 		select {
 		case <-noRemoteCandsCh:
 			cancelDial()
+		case serr := <-sigErrCh:
+			if isFatalSigErr(serr) {
+				sigFatal.Store(&serr)
+				cancelDial()
+			}
+		case serr := <-sendErrCh:
+			if isFatalSigErr(serr) {
+				sigFatal.Store(&serr)
+				cancelDial()
+			}
 		case <-dialCtx.Done():
 		}
 	}()
@@ -1002,6 +1028,25 @@ func (pr *Provider) runICENegotiation(
 		}
 		if parentCtx.Err() != nil {
 			return nil, parentCtx.Err()
+		}
+		if sp := sigFatal.Load(); sp != nil && *sp != nil {
+			return nil, *sp
+		}
+		if sigErrCh != nil {
+			select {
+			case serr := <-sigErrCh:
+				if isFatalSigErr(serr) {
+					return nil, serr
+				}
+			default:
+			}
+		}
+		select {
+		case serr := <-sendErrCh:
+			if isFatalSigErr(serr) {
+				return nil, serr
+			}
+		default:
 		}
 		select {
 		case <-noRemoteCandsCh:
@@ -1085,6 +1130,15 @@ func (pr *Provider) runICENegotiation(
 			pr.OnSelectedPairChangeObserved(role, local, remote, !keep)
 		}
 	})
+	// Re-verify selected pair AFTER registering OnSelectedCandidatePairChange
+	// to close any TOCTOU drift window between GetSelectedCandidatePair and
+	// callback registration (spec D1.2).
+	if curPair, cerr := agent.GetSelectedCandidatePair(); cerr != nil || curPair == nil ||
+		!samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, curPair.Local, curPair.Remote) {
+		pktConn.Abort()
+		rec.setFailure(FailureICEPairAborted)
+		return nil, &lend.DirectFallbackError{Reason: FailureICEPairAborted.fallbackReason(), Err: errPairAborted}
+	}
 
 	if pr.OnPairSelected != nil {
 		pr.OnPairSelected(role, agent, pair)

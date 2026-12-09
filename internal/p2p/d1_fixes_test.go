@@ -632,8 +632,9 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 		med50 := measureLAN(50 * time.Millisecond)
 		med200 := measureLAN(0) // production 200 ms
 		t.Logf("lossless LAN median connect latency: 50ms=%s, 200ms=%s", med50, med200)
-		if med200 > 500*time.Millisecond {
-			t.Fatalf("lossless LAN connect latency regressed to %s (>500ms)", med200)
+		maxAllowed := med50*2 + 50*time.Millisecond
+		if med200 > 500*time.Millisecond || med200 > maxAllowed {
+			t.Fatalf("lossless LAN connect latency regressed: 200ms=%s vs 50ms=%s (maxAllowed=%s)", med200, med50, maxAllowed)
 		}
 	})
 
@@ -777,14 +778,21 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 		}
 		cNet := newSimEndpointNet(router, cIfaces...)
 		hNet := newSimEndpointNet(router, hIfaces...)
-		cProv := &p2p.Provider{NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-			cfg.BaseNet = cNet
-			return p2p.NewFilteredNet(cfg)
-		}}
-		hProv := &p2p.Provider{NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-			cfg.BaseNet = hNet
-			return p2p.NewFilteredNet(cfg)
-		}}
+		var cAgentRef, hAgentRef atomic.Pointer[ice.Agent]
+		cProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = cNet
+				return p2p.NewFilteredNet(cfg)
+			},
+			OnICEAgentCreated: func(_ string, a *ice.Agent) { cAgentRef.Store(a) },
+		}
+		hProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = hNet
+				return p2p.NewFilteredNet(cfg)
+			},
+			OnICEAgentCreated: func(_ string, a *ice.Agent) { hAgentRef.Store(a) },
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -805,14 +813,32 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 			})
 		}()
 
-		// Sample packet count at t=2.2s (after 8 checks * 200ms = 1.6s should have
-		// exhausted MaxBindingRequests=7) and at t=3.1s (while still inside DirectTimeout).
+		// Sample packet count AND candidate counts while both agents are live
+		// (at t=2.2s after 8 checks * 200ms = 1.6s exhausted MaxBindingRequests=7,
+		// and at t=3.1s while still inside DirectTimeout).
 		var txAt2200, txAt3100 atomic.Int64
+		var cLocCount, cRemCount, hLocCount, hRemCount atomic.Int64
 		doneSample := make(chan struct{})
 		go func() {
 			defer close(doneSample)
 			time.Sleep(2200 * time.Millisecond)
 			txAt2200.Store(router.packetsTX.Load())
+			if a := cAgentRef.Load(); a != nil {
+				if lc, lerr := a.GetLocalCandidates(); lerr == nil {
+					cLocCount.Store(int64(len(lc)))
+				}
+				if rc, rerr := a.GetRemoteCandidates(); rerr == nil {
+					cRemCount.Store(int64(len(rc)))
+				}
+			}
+			if a := hAgentRef.Load(); a != nil {
+				if lc, lerr := a.GetLocalCandidates(); lerr == nil {
+					hLocCount.Store(int64(len(lc)))
+				}
+				if rc, rerr := a.GetRemoteCandidates(); rerr == nil {
+					hRemCount.Store(int64(len(rc)))
+				}
+			}
 			time.Sleep(900 * time.Millisecond)
 			txAt3100.Store(router.packetsTX.Load())
 		}()
@@ -834,8 +860,18 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 
 		totalTX := router.packetsTX.Load()
 		idleSpin := txAt3100.Load() - txAt2200.Load()
-		t.Logf("64-pair 100%% drop packet budget: totalTX=%d tx@2.2s=%d tx@3.1s=%d idleSpin=%d", totalTX, txAt2200.Load(), txAt3100.Load(), idleSpin)
+		t.Logf("64-pair 100%% drop packet budget: caller(%dx%d=%d pairs) host(%dx%d=%d pairs) totalTX=%d tx@2.2s=%d tx@3.1s=%d idleSpin=%d",
+			cLocCount.Load(), cRemCount.Load(), cLocCount.Load()*cRemCount.Load(),
+			hLocCount.Load(), hRemCount.Load(), hLocCount.Load()*hRemCount.Load(),
+			totalTX, txAt2200.Load(), txAt3100.Load(), idleSpin)
 
+		if cLocCount.Load()*cRemCount.Load() != 64 || hLocCount.Load()*hRemCount.Load() != 64 {
+			t.Fatalf("expected 64 pairs on both sides, got caller=%d host=%d",
+				cLocCount.Load()*cRemCount.Load(), hLocCount.Load()*hRemCount.Load())
+		}
+		if totalTX < 64*8 {
+			t.Fatalf("expected at least 512 check packets across 64 pairs, got totalTX=%d", totalTX)
+		}
 		// 64 pairs * 8 binding requests * 2 sides = 1024 exact upper bound (allow tiny slack for initial race).
 		if totalTX > 1152 {
 			t.Fatalf("64-pair packet budget exceeded: totalTX=%d > 1152", totalTX)

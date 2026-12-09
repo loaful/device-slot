@@ -13,6 +13,7 @@ package p2p
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -219,6 +220,8 @@ type eligibleIface struct {
 type FilteredNet struct {
 	baseNet           transport.Net // nil => real OS net
 	lookupIP          func(ctx context.Context, network, host string) ([]net.IP, error)
+	dnsCtx            context.Context
+	cancelDNS         context.CancelFunc
 	allowLoopback     bool
 	stunHost          string // normalized lowercase host, empty when STUN disabled
 	stunPort          int
@@ -233,8 +236,14 @@ type FilteredNet struct {
 	connsByAddr   map[netip.AddrPort]*pinnedUDPConn
 	openedConns   []*pinnedUDPConn
 
+	remoteMu           sync.Mutex
+	maxRemoteEndpoints int
+	remoteEndpoints    map[netip.AddrPort]struct{}
+
 	stunMu             sync.Mutex
 	stunServerAddrs    map[netip.AddrPort]struct{}
+	stunResolvedIPs    []netip.Addr
+	stunNextIdx        int
 	stunAdmittedEgress map[netip.Addr]*pinnedUDPConn
 	stunAdmittedConns  map[*pinnedUDPConn]netip.Addr
 
@@ -244,12 +253,16 @@ type FilteredNet struct {
 	stunDNSRefused        atomic.Int64
 	stunResponsesAdmitted atomic.Int64
 	stunResponsesRejected atomic.Int64
+	remoteEndpointsDrop   atomic.Int64
 }
 
 var _ transport.Net = (*FilteredNet)(nil)
 
 // FilteredNetConfig configures a repo-owned FilteredNet.
 type FilteredNetConfig struct {
+	// Context binds STUN DNS lookups so attempt cancellation or teardown
+	// aborts blocked DNS promptly (spec D1.6). Nil defaults to context.Background().
+	Context context.Context
 	// BaseNet optionally replaces real OS sockets/interfaces for hermetic tests.
 	BaseNet transport.Net
 	// LookupIP optionally replaces net.DefaultResolver.LookupIP for STUN host
@@ -273,9 +286,16 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 	if stunHost != "" {
 		maxSrflx = maxIPv4SrflxSlots
 	}
+	parent := cfg.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	dnsCtx, cancelDNS := context.WithCancel(parent)
 	return &FilteredNet{
 		baseNet:            cfg.BaseNet,
 		lookupIP:           cfg.LookupIP,
+		dnsCtx:             dnsCtx,
+		cancelDNS:          cancelDNS,
 		allowLoopback:      cfg.AllowLoopback,
 		stunHost:           stunHost,
 		stunPort:           cfg.STUNPort,
@@ -284,6 +304,7 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		allowedBind:        map[[4]byte]bool{},
 		localPrefixes:      map[[4]byte][]localPrefixEntry{},
 		connsByAddr:        map[netip.AddrPort]*pinnedUDPConn{},
+		remoteEndpoints:    map[netip.AddrPort]struct{}{},
 		stunServerAddrs:    map[netip.AddrPort]struct{}{},
 		stunAdmittedEgress: map[netip.Addr]*pinnedUDPConn{},
 		stunAdmittedConns:  map[*pinnedUDPConn]netip.Addr{},
@@ -295,6 +316,57 @@ func (n *FilteredNet) stunTimeout() time.Duration {
 		return n.stunGatherTimeout
 	}
 	return lend.DefaultSTUNGatherTimeout
+}
+
+// CancelDNS cancels any in-flight STUN DNS lookup immediately.
+func (n *FilteredNet) CancelDNS() {
+	if n != nil && n.cancelDNS != nil {
+		n.cancelDNS()
+	}
+}
+
+// SetMaxRemoteEndpoints bounds the total number of distinct remote peer
+// endpoints admitted across both signaled candidates and inbound STUN prflx
+// checks (spec D1.5, keeping local*remote pairs <= 64).
+func (n *FilteredNet) SetMaxRemoteEndpoints(limit int) {
+	if limit < 0 {
+		limit = 0
+	}
+	n.remoteMu.Lock()
+	n.maxRemoteEndpoints = limit
+	n.remoteMu.Unlock()
+}
+
+// AdmitRemoteEndpoint admits a canonical remote endpoint into the shared
+// signaled+prflx budget. If ap is already admitted (e.g. prflx -> srflx at
+// the exact same ip:port), its existing slot is reused and true is returned.
+func (n *FilteredNet) AdmitRemoteEndpoint(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	n.remoteMu.Lock()
+	defer n.remoteMu.Unlock()
+	if n.maxRemoteEndpoints <= 0 {
+		return true
+	}
+	if _, exists := n.remoteEndpoints[norm]; exists {
+		return true
+	}
+	if len(n.remoteEndpoints) >= n.maxRemoteEndpoints {
+		n.remoteEndpointsDrop.Add(1)
+		return false
+	}
+	n.remoteEndpoints[norm] = struct{}{}
+	return true
+}
+
+// AdmittedRemoteEndpointCount returns how many distinct remote endpoints have
+// been admitted across signaled candidates and prflx checks.
+func (n *FilteredNet) AdmittedRemoteEndpointCount() int {
+	n.remoteMu.Lock()
+	defer n.remoteMu.Unlock()
+	return len(n.remoteEndpoints)
 }
 
 // UDPSocketsOpened returns how many UDP sockets this FilteredNet opened.
@@ -310,8 +382,10 @@ func (n *FilteredNet) RefusedOps() int64 { return n.refusedOps.Load() }
 // answers fell in denied IP ranges.
 func (n *FilteredNet) STUNDNSRefused() int64 { return n.stunDNSRefused.Load() }
 
-// CloseAll closes every UDP socket opened through this FilteredNet.
+// CloseAll closes every UDP socket opened through this FilteredNet and cancels
+// any in-flight STUN DNS lookup.
 func (n *FilteredNet) CloseAll() {
+	n.CancelDNS()
 	n.mu.Lock()
 	conns := n.openedConns
 	n.openedConns = nil
@@ -353,7 +427,10 @@ func (n *FilteredNet) lookupPinnedConn(ap netip.AddrPort) *pinnedUDPConn {
 // PinSelectedPair synchronously pins the exact local UDP socket carrying the
 // selected pair so that WriteTo/WriteToUDP/WriteMsgUDP refuse any destination
 // other than remoteAddr and ReadFrom/ReadFromUDP/ReadMsgUDP ignore packets from
-// any other source (spec §2, D1.2).
+// any other source (spec §2, D1.2). Simultaneously blocks all non-STUN datagrams
+// (such as QUIC packets) on every other opened UDP socket so zero QUIC traffic
+// can leak onto an unpinned socket even if pion switches selectedPair before the
+// asynchronous OnSelectedCandidatePairChange callback fires.
 //
 // localAddr MUST be the real bound local socket address (the host address for
 // host candidates, or the revealed RelatedAddress for srflx candidates). If
@@ -371,11 +448,17 @@ func (n *FilteredNet) PinSelectedPair(localAddr, remoteAddr *net.UDPAddr) (trans
 
 	n.mu.Lock()
 	c := n.connsByAddr[locAP]
-	n.mu.Unlock()
 	if c == nil {
+		n.mu.Unlock()
 		return nil, false
 	}
 	c.pin.Store(&remAP)
+	for _, other := range n.openedConns {
+		if other != nil && other != c {
+			other.blockNonSTUN.Store(true)
+		}
+	}
+	n.mu.Unlock()
 	return c.inner, true
 }
 
@@ -827,7 +910,9 @@ func (n *FilteredNet) ResolveTCPAddr(string, string) (*net.TCPAddr, error) {
 	return nil, errForbiddenNetOp
 }
 
-func (n *FilteredNet) filterAllowedSTUNIPv4(ips []net.IP) (net.IP, netip.Addr, bool) {
+func (n *FilteredNet) filterAllowedSTUNIPv4List(ips []net.IP) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	allowed := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
 		if ip == nil {
 			continue
@@ -844,18 +929,25 @@ func (n *FilteredNet) filterAllowedSTUNIPv4(ips []net.IP) (net.IP, netip.Addr, b
 		if !IsAllowedRemoteIPv4(ip4, n.allowLoopback) {
 			continue
 		}
-		return ip4, addr, true
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		allowed = append(allowed, addr)
 	}
-	return nil, netip.Addr{}, false
+	return allowed
 }
 
-func (n *FilteredNet) lookupAllowedSTUNIPv4(host string, port int) (net.IP, netip.Addr, error) {
+func (n *FilteredNet) lookupAllowedSTUNIPv4List(host string, port int) ([]netip.Addr, error) {
+	if err := n.dnsCtx.Err(); err != nil {
+		return nil, err
+	}
 	var (
 		ips []net.IP
 		err error
 	)
 	if n.lookupIP != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), n.stunTimeout())
+		ctx, cancel := context.WithTimeout(n.dnsCtx, n.stunTimeout())
 		defer cancel()
 		ips, err = n.lookupIP(ctx, "ip4", host)
 	} else if n.baseNet != nil {
@@ -873,20 +965,57 @@ func (n *FilteredNet) lookupAllowedSTUNIPv4(host string, port int) (net.IP, neti
 			}
 		}
 	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), n.stunTimeout())
+		ctx, cancel := context.WithTimeout(n.dnsCtx, n.stunTimeout())
 		defer cancel()
 		ips, err = net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	}
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, err
 	}
-	ip4, addr, ok := n.filterAllowedSTUNIPv4(ips)
-	if !ok {
+	allowed := n.filterAllowedSTUNIPv4List(ips)
+	if len(allowed) == 0 {
 		n.refusedOps.Add(1)
 		n.stunDNSRefused.Add(1)
-		return nil, netip.Addr{}, errNoAllowedSTUNAddr
+		return nil, errNoAllowedSTUNAddr
 	}
-	return ip4, addr, nil
+	return allowed, nil
+}
+
+// nextAllowedSTUNIPv4 returns the next allowed IPv4 answer from the filtered
+// STUN DNS list, rotating across retained allowed answers on subsequent calls
+// so multi-interface or retry lookups can try later allowed IPs within budget.
+func (n *FilteredNet) nextAllowedSTUNIPv4(host string, port int, rotate bool) (net.IP, netip.Addr, error) {
+	if rotate {
+		n.stunMu.Lock()
+		if len(n.stunResolvedIPs) > 0 {
+			addr := n.stunResolvedIPs[n.stunNextIdx%len(n.stunResolvedIPs)]
+			n.stunNextIdx++
+			n.stunMu.Unlock()
+			return net.IP(addr.AsSlice()), addr, nil
+		}
+		n.stunMu.Unlock()
+	}
+
+	allowed, err := n.lookupAllowedSTUNIPv4List(host, port)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if port > 0 {
+		for _, a := range allowed {
+			n.recordSTUNServerAddr(netip.AddrPortFrom(a, uint16(port)))
+		}
+	}
+	n.stunMu.Lock()
+	if len(n.stunResolvedIPs) == 0 {
+		n.stunResolvedIPs = append([]netip.Addr(nil), allowed...)
+	}
+	addr := allowed[0]
+	if rotate && len(n.stunResolvedIPs) > 0 {
+		addr = n.stunResolvedIPs[n.stunNextIdx%len(n.stunResolvedIPs)]
+		n.stunNextIdx++
+	}
+	n.stunMu.Unlock()
+	return net.IP(addr.AsSlice()), addr, nil
 }
 
 func (n *FilteredNet) ResolveIPAddr(network, address string) (*net.IPAddr, error) {
@@ -896,8 +1025,8 @@ func (n *FilteredNet) ResolveIPAddr(network, address string) (*net.IPAddr, error
 	}
 	trimmed := strings.TrimSpace(address)
 	if ip := net.ParseIP(trimmed); ip != nil {
-		if ip4, _, ok := n.filterAllowedSTUNIPv4([]net.IP{ip}); ok {
-			return &net.IPAddr{IP: ip4}, nil
+		if allowed := n.filterAllowedSTUNIPv4List([]net.IP{ip}); len(allowed) > 0 {
+			return &net.IPAddr{IP: net.IP(allowed[0].AsSlice())}, nil
 		}
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
@@ -907,7 +1036,7 @@ func (n *FilteredNet) ResolveIPAddr(network, address string) (*net.IPAddr, error
 		return nil, errForbiddenNetOp
 	}
 	n.dnsLookups.Add(1)
-	ip4, _, err := n.lookupAllowedSTUNIPv4(trimmed, 0)
+	ip4, _, err := n.nextAllowedSTUNIPv4(trimmed, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -932,15 +1061,16 @@ func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, err
 	// Literal IPv4 addresses are allowed without DNS for ICE connectivity checks
 	// and literal STUN endpoints, subject to the denied-range filter.
 	if ip := net.ParseIP(host); ip != nil {
-		ip4, addr, ok := n.filterAllowedSTUNIPv4([]net.IP{ip})
-		if !ok {
+		allowed := n.filterAllowedSTUNIPv4List([]net.IP{ip})
+		if len(allowed) == 0 {
 			n.refusedOps.Add(1)
 			return nil, errForbiddenNetOp
 		}
+		addr := allowed[0]
 		if n.stunHost != "" && strings.EqualFold(host, n.stunHost) && port == n.stunPort {
 			n.recordSTUNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
 		}
-		return &net.UDPAddr{IP: ip4, Port: port}, nil
+		return &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: port}, nil
 	}
 	// Hostname resolution is permitted ONLY for the configured local STUN host:port.
 	if n.stunHost == "" || !strings.EqualFold(host, n.stunHost) || port != n.stunPort {
@@ -948,7 +1078,7 @@ func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, err
 		return nil, errForbiddenNetOp
 	}
 	n.dnsLookups.Add(1)
-	ip4, addr, err := n.lookupAllowedSTUNIPv4(host, port)
+	ip4, addr, err := n.nextAllowedSTUNIPv4(host, port, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1004,20 +1134,30 @@ func formatHostPort(ip string, port int) string {
 }
 
 // pinnedUDPConn wraps a transport.UDPConn returned by FilteredNet.ListenUDP.
-// Before ICE selects a candidate pair, pin is nil and ICE connectivity checks
-// pass through normally while STUN responses are bounded to <=2 distinct egress
-// IPs (spec D1.5). Once PinSelectedPair sets pin on the exact bound local
-// socket, every WriteTo/WriteToUDP/WriteMsgUDP refuses any address other than
-// *pin, and every ReadFrom/ReadFromUDP/ReadMsgUDP drops datagrams from any
-// other source synchronously (spec §2, D1.2).
+// Before ICE selects a candidate pair, pin is nil, STUN server srflx responses
+// are bounded to <=2 distinct egress IPs, and inbound ICE STUN checks share the
+// <=8 remote-endpoint budget with signaled candidates (spec D1.5). Once
+// PinSelectedPair sets pin on the selected local socket, that socket enforces
+// exact *pin peer matching synchronously and every other opened socket sets
+// blockNonSTUN so zero QUIC datagrams can traverse an unpinned socket (spec §2,
+// D1.2).
 type pinnedUDPConn struct {
-	inner      transport.UDPConn
-	owner      *FilteredNet
-	pin        atomic.Pointer[netip.AddrPort]
-	sentToSTUN atomic.Bool
+	inner        transport.UDPConn
+	owner        *FilteredNet
+	pin          atomic.Pointer[netip.AddrPort]
+	blockNonSTUN atomic.Bool
+	sentToSTUN   atomic.Bool
 }
 
 var _ transport.UDPConn = (*pinnedUDPConn)(nil)
+
+// isSTUNPacket reports whether payload starts with an RFC 5389/8489 STUN
+// header (two zero MSBs and magic cookie 0x2112A442 in bytes 4..7).
+func isSTUNPacket(payload []byte) bool {
+	return len(payload) >= 20 &&
+		(payload[0]&0xC0) == 0 &&
+		binary.BigEndian.Uint32(payload[4:8]) == 0x2112A442
+}
 
 func parseUDPAddrPort(addr net.Addr) (netip.AddrPort, bool) {
 	u, ok := addr.(*net.UDPAddr)
@@ -1076,20 +1216,67 @@ func udpAddrMatchesPin(addr net.Addr, want netip.AddrPort) bool {
 	return ok && ap == want
 }
 
+type inboundVerdict uint8
+
+const (
+	inboundDeliver inboundVerdict = iota
+	inboundDrop
+	inboundSTUNQuotaErr
+)
+
+func (c *pinnedUDPConn) checkInbound(addr net.Addr, payload []byte) inboundVerdict {
+	if want := c.pin.Load(); want != nil {
+		if !udpAddrMatchesPin(addr, *want) {
+			return inboundDrop
+		}
+		return inboundDeliver
+	}
+	if c.blockNonSTUN.Load() && !isSTUNPacket(payload) {
+		return inboundDrop
+	}
+	if !c.admitInboundSTUN(addr, payload) {
+		return inboundSTUNQuotaErr
+	}
+	// Enforce the shared remote-endpoint budget on inbound peer STUN checks
+	// (preventing >8 prflx remote endpoints from pushing pairs over 64).
+	if c.owner != nil && isSTUNPacket(payload) {
+		if ap, ok := parseUDPAddrPort(addr); ok && !c.owner.isSTUNServerAddr(ap) {
+			if !c.owner.AdmitRemoteEndpoint(ap) {
+				return inboundDrop
+			}
+		}
+	}
+	return inboundDeliver
+}
+
+func (c *pinnedUDPConn) checkOutbound(addr net.Addr, payload []byte) error {
+	if want := c.pin.Load(); want != nil {
+		if !udpAddrMatchesPin(addr, *want) {
+			return errUnpinnedPeerWrite
+		}
+		return nil
+	}
+	if c.blockNonSTUN.Load() && !isSTUNPacket(payload) {
+		return errUnpinnedPeerWrite
+	}
+	c.noteSTUNOutbound(addr)
+	return nil
+}
+
 func (c *pinnedUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.inner.ReadFrom(p)
 		if err != nil {
 			return 0, nil, err
 		}
-		if want := c.pin.Load(); want != nil {
-			if !udpAddrMatchesPin(addr, *want) {
-				continue
-			}
-		} else if !c.admitInboundSTUN(addr, p[:n]) {
+		switch c.checkInbound(addr, p[:n]) {
+		case inboundDrop:
+			continue
+		case inboundSTUNQuotaErr:
 			return 0, nil, errSTUNQuotaExceeded
+		default:
+			return n, addr, nil
 		}
-		return n, addr, nil
 	}
 }
 
@@ -1099,14 +1286,14 @@ func (c *pinnedUDPConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if want := c.pin.Load(); want != nil {
-			if !udpAddrMatchesPin(addr, *want) {
-				continue
-			}
-		} else if !c.admitInboundSTUN(addr, b[:n]) {
+		switch c.checkInbound(addr, b[:n]) {
+		case inboundDrop:
+			continue
+		case inboundSTUNQuotaErr:
 			return 0, nil, errSTUNQuotaExceeded
+		default:
+			return n, addr, nil
 		}
-		return n, addr, nil
 	}
 }
 
@@ -1116,46 +1303,34 @@ func (c *pinnedUDPConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, 
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		if want := c.pin.Load(); want != nil {
-			if !udpAddrMatchesPin(addr, *want) {
-				continue
-			}
-		} else if !c.admitInboundSTUN(addr, b[:n]) {
+		switch c.checkInbound(addr, b[:n]) {
+		case inboundDrop:
+			continue
+		case inboundSTUNQuotaErr:
 			return 0, 0, 0, nil, errSTUNQuotaExceeded
+		default:
+			return n, oobn, flags, addr, nil
 		}
-		return n, oobn, flags, addr, nil
 	}
 }
 
 func (c *pinnedUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if want := c.pin.Load(); want != nil {
-		if !udpAddrMatchesPin(addr, *want) {
-			return 0, errUnpinnedPeerWrite
-		}
-	} else {
-		c.noteSTUNOutbound(addr)
+	if err := c.checkOutbound(addr, p); err != nil {
+		return 0, err
 	}
 	return c.inner.WriteTo(p, addr)
 }
 
 func (c *pinnedUDPConn) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
-	if want := c.pin.Load(); want != nil {
-		if !udpAddrMatchesPin(addr, *want) {
-			return 0, errUnpinnedPeerWrite
-		}
-	} else {
-		c.noteSTUNOutbound(addr)
+	if err := c.checkOutbound(addr, b); err != nil {
+		return 0, err
 	}
 	return c.inner.WriteToUDP(b, addr)
 }
 
 func (c *pinnedUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
-	if want := c.pin.Load(); want != nil {
-		if !udpAddrMatchesPin(addr, *want) {
-			return 0, 0, errUnpinnedPeerWrite
-		}
-	} else {
-		c.noteSTUNOutbound(addr)
+	if err := c.checkOutbound(addr, b); err != nil {
+		return 0, 0, err
 	}
 	return c.inner.WriteMsgUDP(b, oob, addr)
 }
