@@ -774,6 +774,12 @@ test(
       await page.getByRole("button", { name: /Back/ }).click();
       await waitUntil("BACK_OR_SCREEN_ON", () => eventsSince(mark, "back_or_screen_on").length >= 2);
       assert.deepEqual(eventsSince(mark, "back_or_screen_on").map((e) => e.action), [0, 1]);
+      for (const [keycode, label] of [[25, "Vol −"], [24, "Vol +"], [26, "Power"]] as const) {
+        mark = h.events.length;
+        await page.locator(`button[data-keycode="${keycode}"]`).click();
+        await waitUntil(`${label} key`, () => eventsSince(mark, "key").length >= 2);
+        assert.deepEqual(eventsSince(mark, "key").map((e) => [e.action, e.keycode]), [[0, keycode], [1, keycode]], label);
+      }
 
       // Text box: one UTF-8 text injection.
       mark = h.events.length;
@@ -782,6 +788,15 @@ test(
       await waitUntil("text injection", () => eventsSince(mark, "text").length >= 1);
       assert.equal(eventsSince(mark, "text")[0]!.text, "héllo wörld 你好");
       assert.equal(await page.inputValue("#text-input"), "");
+      // Longer than one 300-byte text record: split on code points, in order.
+      const long = "你好".repeat(60) + "!"; // 361 UTF-8 bytes
+      mark = h.events.length;
+      await page.fill("#text-input", long);
+      await page.click("#text-send");
+      await waitUntil("chunked text", () => eventsSince(mark, "text").map((e) => e.text).join("") === long);
+      const chunks = eventsSince(mark, "text").map((e) => e.text!);
+      assert.ok(chunks.length >= 2, `expected >= 2 text records, got ${chunks.length}`);
+      for (const c of chunks) assert.ok(Buffer.byteLength(c, "utf8") <= 300, `chunk of ${Buffer.byteLength(c, "utf8")} bytes`);
 
       // Clicking the screen focuses it; keys then go to the device.
       const box = (await page.locator("#screen-display").boundingBox())!;
@@ -798,6 +813,18 @@ test(
         [[0, 66, 0], [1, 66, 0], [0, 21, 1], [1, 21, 1]],
       );
       assert.equal(eventsSince(mark, "text")[0]!.text, "a");
+
+      // Tab and Shift+Tab leave the screen (keyboard users are never trapped)
+      // and send nothing to the device.
+      await page.locator("#screen-mount").focus();
+      mark = h.events.length;
+      await page.keyboard.press("Tab");
+      assert.notEqual(await page.evaluate(() => document.activeElement?.id), "screen-mount");
+      await page.locator("#screen-mount").focus();
+      await page.keyboard.press("Shift+Tab");
+      assert.notEqual(await page.evaluate(() => document.activeElement?.id), "screen-mount");
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(h.events.slice(mark).filter((e) => INPUT_EVENTS.has(e.event)), []);
 
       // Wheel down over the screen scrolls content (negative vertical axis).
       mark = h.events.length;
@@ -970,6 +997,58 @@ test(
     } finally {
       if (browser) await browser.close();
       if (ui) await ui.stop("SIGKILL");
+      if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "screen ui page stops polling and drops lease actions once screen ui exits",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact");
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: harness.ready.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "900",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+
+      browser = await chromium.launch({ headless: true });
+      const { page } = await openShellPage(browser, url);
+      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      assert.equal(await page.locator("#release-btn").isVisible(), true);
+
+      // screen ui exits: the stream drops, the page checks the API once,
+      // finds it gone, and stops polling with no stale lease actions left.
+      const exited = new Promise((r) => ph.once("exit", r));
+      ph.kill("SIGTERM");
+      await exited;
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "ended");
+      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+      let statePolls = 0;
+      page.on("request", (req) => {
+        if (new URL(req.url()).pathname === "/api/state") statePolls++;
+      });
+      await new Promise((r) => setTimeout(r, 11_000)); // longer than one poll interval
+      assert.equal(statePolls, 0, "the page kept polling a screen ui that has exited");
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) pageHarness.kill("SIGKILL");
       if (harness) await harness.stop();
     }
   },

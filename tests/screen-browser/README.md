@@ -75,6 +75,6 @@ device-slot screen ui --serial <serial>             # opens the default browser 
 device-slot screen ui --socket "$DEVICE_SLOT_SCREEN_SOCKET" --no-open   # prints the single-use URL
 ```
 
-The page shows a lease countdown and a release button only when `screen ui` proves which lease serves the socket: a local lease's own `<state>/leases/<lease-id>/screen.sock` held by the same owner (pass `--owner` if `screen serve` used one), or the `borrow --hold` session whose control socket reports this screen.sock. Any other socket gets the screen and controls without lease actions.
+The page shows a lease countdown and a release button only when `screen ui` proves which lease serves the socket: a local lease's own `<state>/leases/<lease-id>/screen.sock` held by the same owner (pass `--owner` if `screen serve` used one; `--socket` at that path alone is enough to find the lease), or the `borrow --hold` session whose control socket reports this screen.sock (`--lease <borrow id>` alone finds its socket that way). Tab and Shift+Tab always move focus off the screen; they are not sent to the device. Any other socket gets the screen and controls without lease actions.
 
 In the page, `window.__dsScreen` still exposes `getState()`, `measureEcho()`, `samplePixel(nx, ny)`, `waitForPixelMarker(filter, timeoutMs)`, and `waitForNextMarkerAfterPointerDown(filter, timeoutMs)` for latency measurements.

@@ -923,6 +923,10 @@ class ScreenShell {
   #controls: Array<HTMLButtonElement | HTMLInputElement>;
   #lease: LeaseStateView | null = null;
   #stateKnown = false;
+  /** The loopback API stopped answering (screen ui exited): no more polls. */
+  #apiGone = false;
+  #pollTimer = 0;
+  #wasConnected = false;
   #clockSkewSec = 0;
   #released = false;
   #releasing = false;
@@ -976,7 +980,7 @@ class ScreenShell {
     }).observe(this.#stage);
     consumer.onChange = () => this.render();
     window.setInterval(() => this.#renderCountdown(), 1000);
-    window.setInterval(() => void this.#pollState(), STATE_POLL_MS);
+    this.#pollTimer = window.setInterval(() => void this.#pollState(), STATE_POLL_MS);
     void this.#pollState();
     this.render();
   }
@@ -990,15 +994,28 @@ class ScreenShell {
     else this.#consumer.sendText(mapped.text);
   }
 
+  /** The API is gone for good: stop polling and drop the cached lease. */
+  #endApi(): void {
+    if (this.#apiGone) return;
+    this.#apiGone = true;
+    window.clearInterval(this.#pollTimer);
+    this.#lease = null;
+    this.render();
+  }
+
   async #pollState(): Promise<void> {
-    if (this.#released) return;
+    if (this.#released || this.#apiGone) return;
     try {
       const res = await fetch("/api/state", {
         headers: { [SESSION_HEADER]: this.#session },
         credentials: "omit",
         cache: "no-store",
       });
-      if (!res.ok) return;
+      if (res.status === 401 || res.status === 403) {
+        this.#endApi(); // the session this page holds is no longer valid
+        return;
+      }
+      if (!res.ok || this.#apiGone) return;
       const st = (await res.json()) as UIStateView;
       this.#clockSkewSec = st.now_unix - Date.now() / 1000;
       this.#lease = st.lease ?? null;
@@ -1006,7 +1023,9 @@ class ScreenShell {
       if (st.released) this.#released = true;
       this.render();
     } catch {
-      // The bridge exits once the screen session ends; the stream state says so.
+      // Network failure: screen ui has exited (it exits when the screen
+      // session ends), so its API will not come back.
+      this.#endApi();
     }
   }
 
@@ -1055,7 +1074,8 @@ class ScreenShell {
   #renderCountdown(): void {
     const exp = this.#lease?.expires_unix;
     if (this.#released || exp === undefined) {
-      this.#countdown.textContent = this.#stateKnown && !this.#lease && !this.#released ? "No lease info" : "";
+      this.#countdown.textContent =
+        this.#stateKnown && !this.#lease && !this.#released && !this.#apiGone ? "No lease info" : "";
       this.#countdown.classList.remove("low");
       return;
     }
@@ -1066,6 +1086,14 @@ class ScreenShell {
 
   render(): void {
     const st = this.#consumer.getState();
+    if (st.connected) {
+      this.#wasConnected = true;
+    } else if (this.#wasConnected) {
+      // The stream dropped: ask the API now whether screen ui is still there
+      // (a WebSocket-only failure keeps the lease and release available).
+      this.#wasConnected = false;
+      void this.#pollState();
+    }
     const hello = st.hello;
     const rights = hello?.rights ?? "";
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)

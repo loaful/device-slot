@@ -62,7 +62,6 @@ const KEY_TO_ANDROID: Record<string, number> = {
   Enter: AndroidKey.ENTER,
   Backspace: AndroidKey.DEL,
   Delete: AndroidKey.FORWARD_DEL,
-  Tab: AndroidKey.TAB,
   Escape: AndroidKey.ESCAPE,
   ArrowUp: AndroidKey.DPAD_UP,
   ArrowDown: AndroidKey.DPAD_DOWN,
@@ -93,6 +92,7 @@ export type MappedKey =
  * and everything else (bare modifiers, browser shortcuts) is ignored.
  */
 export function mapKeyboardEvent(ev: KeyLike): MappedKey {
+  // Tab stays with the browser so keyboard users can always leave the screen.
   const meta =
     (ev.shiftKey ? AndroidMeta.SHIFT_ON : 0) |
     (ev.altKey ? AndroidMeta.ALT_ON : 0) |

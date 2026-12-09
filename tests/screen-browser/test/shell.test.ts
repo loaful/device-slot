@@ -40,11 +40,14 @@ test("mapKeyboardEvent maps named keys to Android keycodes with meta state", () 
     keycode: AndroidKey.DPAD_LEFT,
     metaState: AndroidMeta.SHIFT_ON,
   });
-  assert.deepEqual(mapKeyboardEvent(key("Tab", { ctrlKey: true, altKey: true })), {
+  assert.deepEqual(mapKeyboardEvent(key("PageDown", { ctrlKey: true, altKey: true })), {
     kind: "key",
-    keycode: AndroidKey.TAB,
+    keycode: AndroidKey.PAGE_DOWN,
     metaState: AndroidMeta.CTRL_ON | AndroidMeta.ALT_ON,
   });
+  // Tab (and Shift+Tab) stay with the browser: focus can always leave the screen.
+  assert.deepEqual(mapKeyboardEvent(key("Tab")), { kind: "ignore" });
+  assert.deepEqual(mapKeyboardEvent(key("Tab", { shiftKey: true })), { kind: "ignore" });
 });
 
 test("mapKeyboardEvent sends printable characters as text and ignores shortcuts and modifiers", () => {

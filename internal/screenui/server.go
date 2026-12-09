@@ -466,8 +466,9 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(s.nowFn().Add(jsonHandlerDeadline))
-	var empty struct{}
-	if err := decodeStrictBody(r.Body, &empty); err != nil {
+	// Exactly `{}`: a pointer so JSON null (and other shapes) are refused.
+	var empty *struct{}
+	if err := decodeStrictBody(r.Body, &empty); err != nil || empty == nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid release request")
 		return
 	}
@@ -475,6 +476,15 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Time{})
 	// The release may outlast the plain-request WriteTimeout.
 	_ = rc.SetWriteDeadline(time.Now().Add(releaseTimeout + 5*time.Second))
+	// A completed release replays before the live lease check: the release
+	// itself removes the lease record.
+	s.mu.Lock()
+	released := s.released
+	s.mu.Unlock()
+	if released {
+		writeJSON(w, http.StatusOK, s.snapshot())
+		return
+	}
 	if s.release == nil || s.leaseFn == nil {
 		writeJSONError(w, http.StatusConflict, "no releasable lease is bound to this screen")
 		return

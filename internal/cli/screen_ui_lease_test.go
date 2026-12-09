@@ -380,3 +380,42 @@ func TestScreenUIViewSessionOffersNoRelease(t *testing.T) {
 		t.Fatalf("screen ui exit %d", got)
 	}
 }
+
+// --socket alone at a local lease's standard path binds that lease.
+func TestScreenUIBindsLocalLeaseFromSocketPathAlone(t *testing.T) {
+	serve := startLiveScreenServe(t, "path-owner")
+	t.Cleanup(func() { _ = requestLeaseRevoke(serve) }) // ends serve even when an assertion fails
+	ui := runScreenUIWithEnv(t, serve.dir, map[string]string{"DEVICE_SLOT_STATE_DIR": serve.dir, "PATH": "/usr/bin:/bin"},
+		"--socket", serve.socket, "--owner", "path-owner")
+	if l := ui.doc.Data.Lease; l == nil || l.Kind != screenUILeaseLocal || l.LeaseID != serve.leaseID || l.Note != "" {
+		t.Fatalf("socket-only screen ui did not bind the local lease: %+v", ui.doc.Data.Lease)
+	}
+	c := newUIClient(t, ui.doc.Data)
+	if st := c.state(); st.Lease == nil || !st.Lease.Release || st.Lease.ExpiresUnix == 0 {
+		t.Fatalf("socket-only state: %+v", st)
+	}
+	if err := requestLeaseRevoke(serve); err != nil {
+		t.Fatal(err)
+	}
+	if got := ui.wait(t); got != 0 {
+		t.Fatalf("screen ui exit %d", got)
+	}
+}
+
+// --lease alone for a borrow --hold finds the hold's screen.sock through its
+// private control socket.
+func TestScreenUIFindsBorrowSocketFromLeaseAlone(t *testing.T) {
+	sock := startCLIScreenSock(t, screen.RightsInteract)
+	startBorrowHoldStub(t, sock.dir, "brw-byid1", sock.path, func() bool { return true })
+	ui := runScreenUIWithEnv(t, sock.dir, map[string]string{"DEVICE_SLOT_STATE_DIR": sock.dir}, "--lease", "brw-byid1")
+	if !ui.doc.OK || ui.doc.Data.Socket != sock.path {
+		t.Fatalf("screen ui --lease <borrow id>: %+v (stderr=%q)", ui.doc, ui.errBuf.String())
+	}
+	if l := ui.doc.Data.Lease; l == nil || l.Kind != screenUILeaseBorrow || l.LeaseID != "brw-byid1" {
+		t.Fatalf("borrow lease not bound: %+v", ui.doc.Data.Lease)
+	}
+	sock.stop()
+	if got := ui.wait(t); got != 0 {
+		t.Fatalf("screen ui exit %d", got)
+	}
+}

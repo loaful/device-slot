@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,16 +94,35 @@ func resolveScreenUILease(env *registry.Env, in registry.Input, sockPath string,
 	return lease
 }
 
+// leaseIDFromLocalSocketPath returns <id> when sockPath is exactly
+// <state>/leases/<id>/screen.sock.
+func leaseIDFromLocalSocketPath(stateDir, sockPath string) string {
+	dir, name := filepath.Split(filepath.Clean(sockPath))
+	if name != "screen.sock" {
+		return ""
+	}
+	dir = filepath.Clean(dir)
+	if filepath.Dir(dir) != filepath.Clean(store.LeasesDir(stateDir)) {
+		return ""
+	}
+	return filepath.Base(dir)
+}
+
 func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *screenUILease {
 	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
 	if err != nil {
 		return nil
 	}
+	sockPath = filepath.Clean(sockPath)
 	leaseID := screenUILeaseCandidate(env, in, stateDir)
+	if leaseID == "" {
+		// --socket (or DEVICE_SLOT_SCREEN_SOCKET) alone: a local lease's own
+		// socket path names its lease; the same path and owner checks follow.
+		leaseID = leaseIDFromLocalSocketPath(stateDir, sockPath)
+	}
 	if leaseID == "" || sanitize.Check(sanitize.ID, leaseID) != "" {
 		return nil
 	}
-	sockPath = filepath.Clean(sockPath)
 
 	if sockPath == filepath.Join(store.LeaseSocketDir(stateDir, leaseID), "screen.sock") {
 		if rec, ok := findLocalLease(stateDir, leaseID); ok {
@@ -180,4 +200,33 @@ func localScreenUILease(env *registry.Env, in registry.Input, stateDir string, r
 		return nil
 	}
 	return lease
+}
+
+// resolveScreenUISocket resolves the socket like the other screen verbs, then
+// lets a lease id that is not a local lease (`--lease <borrow id>`, or
+// DEVICE_SLOT_LEASE) find its borrow --hold screen.sock through the hold's
+// owner-private control socket.
+func resolveScreenUISocket(env *registry.Env, in registry.Input, verbPath []string) (string, error) {
+	sockPath, err := resolveScreenSocket(env, in, verbPath)
+	if err != nil || in.Str("socket") != "" {
+		return sockPath, err
+	}
+	stateDir, serr := StateDir(env.Legacy, env.Getenv, env.Home)
+	if serr != nil {
+		return sockPath, nil
+	}
+	leaseID := leaseIDFromLocalSocketPath(stateDir, sockPath)
+	if leaseID == "" {
+		return sockPath, nil
+	}
+	if _, lerr := os.Lstat(sockPath); !errors.Is(lerr, os.ErrNotExist) {
+		return sockPath, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	st, berr := requestBorrowControlStatus(ctx, stateDir, leaseID)
+	cancel()
+	if berr != nil || st.ScreenSocket == "" || !filepath.IsAbs(st.ScreenSocket) {
+		return sockPath, nil
+	}
+	return filepath.Clean(st.ScreenSocket), nil
 }

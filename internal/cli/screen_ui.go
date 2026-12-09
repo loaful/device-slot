@@ -71,7 +71,7 @@ func textScreenUI(d any) string {
 
 func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"screen", "ui"}
-	sockPath, err := resolveScreenSocket(env, in, path)
+	sockPath, err := resolveScreenUISocket(env, in, path)
 	if err != nil {
 		return registry.Result{}, err
 	}

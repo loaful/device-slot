@@ -801,3 +801,59 @@ func TestSlowReleaseOutlivesHTTPWriteTimeout(t *testing.T) {
 		t.Fatalf("slow release: %d %s", resp.StatusCode, b)
 	}
 }
+
+func TestReleaseBodyMustBeEmptyObject(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	var calls atomic.Int32
+	srv, err := Start(Config{
+		SocketPath: fake.path,
+		Lease:      func() (Lease, bool) { return Lease{LeaseID: "sl-b", Serial: "s"}, true },
+		Release:    func(context.Context) error { calls.Add(1); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	opts := sessionPost(srv, withHeader(HeaderSessionToken, exchange(t, srv)))
+	for _, body := range []string{"null", "[]", `""`, "0", "{} {}", `{"a":1}`} {
+		if resp, b := do(t, srv, http.MethodPost, "/api/release", body, opts...); resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("release body %s: %d %s, want 400", body, resp.StatusCode, b)
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("malformed bodies reached Release %d times", n)
+	}
+}
+
+// The production release removes the lease record it releases; a retry
+// must still get the completed release, not "no releasable lease".
+func TestReleaseReplaysAfterLeaseIsGone(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	var calls atomic.Int32
+	var gone atomic.Bool
+	srv, err := Start(Config{
+		SocketPath: fake.path,
+		Lease: func() (Lease, bool) {
+			if gone.Load() {
+				return Lease{}, false
+			}
+			return Lease{LeaseID: "sl-g", Serial: "s"}, true
+		},
+		Release: func(context.Context) error { calls.Add(1); gone.Store(true); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	opts := sessionPost(srv, withHeader(HeaderSessionToken, exchange(t, srv)))
+	for i := 0; i < 2; i++ {
+		resp, b := do(t, srv, http.MethodPost, "/api/release", "{}", opts...)
+		var st StateView
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &st) != nil || !st.Released {
+			t.Fatalf("release #%d: %d %s", i+1, resp.StatusCode, b)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("Release called %d times, want 1", n)
+	}
+}
