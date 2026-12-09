@@ -40,9 +40,12 @@ type screenUILease struct {
 
 // screenUILeaseCandidate returns the lease id the user pointed at: --lease,
 // the live lease of --serial/--slot, or DEVICE_SLOT_LEASE / ADB_SLOT_LEASE.
-func screenUILeaseCandidate(env *registry.Env, in registry.Input, stateDir string) string {
+// explicit is true whenever any of those selectors was provided (even if
+// malformed or unresolved), so bindScreenUILease never falls back to socket
+// path inference when an explicit selector fails to resolve.
+func screenUILeaseCandidate(env *registry.Env, in registry.Input, stateDir string) (leaseID string, explicit bool) {
 	if id := in.Str("lease"); id != "" {
-		return id
+		return id, true
 	}
 	serial := in.Str("serial")
 	if serial == "" {
@@ -50,15 +53,18 @@ func screenUILeaseCandidate(env *registry.Env, in registry.Input, stateDir strin
 	}
 	if serial != "" {
 		if rec, ok, err := store.ReadLeaseRaw(stateDir, serial); err == nil && ok {
-			return rec.LeaseID
+			return rec.LeaseID, true
 		}
-		return ""
+		return "", true
 	}
 	id, err := scopedLeaseFromEnv(env)
 	if err != nil {
-		return ""
+		return "", true
 	}
-	return id
+	if id != "" {
+		return id, true
+	}
+	return "", false
 }
 
 // findLocalLease returns the lease record whose id is leaseID.
@@ -108,17 +114,71 @@ func leaseIDFromLocalSocketPath(stateDir, sockPath string) string {
 	return filepath.Base(dir)
 }
 
+// canonicalBorrowTmpPath normalizes only the OS `/tmp` symlink alias (e.g.
+// macOS `/private/tmp` -> `/tmp`) when `/tmp` itself resolves to that target,
+// without chasing any symlinks inside the borrow socket path.
+func canonicalBorrowTmpPath(p string) string {
+	p = filepath.Clean(p)
+	realTmp, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		return p
+	}
+	realTmp = filepath.Clean(realTmp)
+	if realTmp == "" || realTmp == "/tmp" {
+		return p
+	}
+	prefix := realTmp + string(filepath.Separator)
+	if rest, ok := strings.CutPrefix(p, prefix); ok {
+		return filepath.Join("/tmp", rest)
+	}
+	return p
+}
+
+// leaseIDFromBorrowSocketPath returns <id> when sockPath matches a borrow
+// session's ephemeral socket path `/tmp/ds-brw-<rand>/leases/<id>/screen.sock`
+// (including the verified OS `/tmp` alias such as `/private/tmp` on macOS).
+// The caller must still prove ownership through the hold's owner-private bctl
+// socket before binding the lease.
+func leaseIDFromBorrowSocketPath(sockPath string) string {
+	dir, name := filepath.Split(canonicalBorrowTmpPath(sockPath))
+	if name != "screen.sock" {
+		return ""
+	}
+	leaseDir := filepath.Clean(dir)
+	leaseID := filepath.Base(leaseDir)
+	if leaseID == "" || leaseID == "." || leaseID == string(filepath.Separator) || sanitize.Check(sanitize.ID, leaseID) != "" {
+		return ""
+	}
+	leasesDir := filepath.Dir(leaseDir)
+	if filepath.Base(leasesDir) != "leases" {
+		return ""
+	}
+	rootDir := filepath.Dir(leasesDir)
+	rootBase := filepath.Base(rootDir)
+	if !strings.HasPrefix(rootBase, "ds-brw-") || len(rootBase) <= len("ds-brw-") {
+		return ""
+	}
+	if filepath.Dir(rootDir) != "/tmp" {
+		return ""
+	}
+	return leaseID
+}
+
 func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *screenUILease {
 	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
 	if err != nil {
 		return nil
 	}
 	sockPath = filepath.Clean(sockPath)
-	leaseID := screenUILeaseCandidate(env, in, stateDir)
-	if leaseID == "" {
+	leaseID, explicit := screenUILeaseCandidate(env, in, stateDir)
+	if !explicit {
 		// --socket (or DEVICE_SLOT_SCREEN_SOCKET) alone: a local lease's own
-		// socket path names its lease; the same path and owner checks follow.
+		// socket path or a borrow --hold's `/tmp/ds-brw-*` socket path names
+		// its candidate lease; the same local/bctl proof and owner checks follow.
 		leaseID = leaseIDFromLocalSocketPath(stateDir, sockPath)
+		if leaseID == "" {
+			leaseID = leaseIDFromBorrowSocketPath(sockPath)
+		}
 	}
 	if leaseID == "" || sanitize.Check(sanitize.ID, leaseID) != "" {
 		return nil
@@ -134,7 +194,7 @@ func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *s
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	st, err := requestBorrowControlStatus(ctx, stateDir, leaseID)
 	cancel()
-	if err != nil || st.ScreenSocket == "" || filepath.Clean(st.ScreenSocket) != sockPath {
+	if err != nil || st.ScreenSocket == "" || canonicalBorrowTmpPath(st.ScreenSocket) != canonicalBorrowTmpPath(sockPath) {
 		return nil
 	}
 	expires := time.Unix(st.ExpiresUnix, 0)

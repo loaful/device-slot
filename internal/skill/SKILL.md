@@ -31,20 +31,53 @@ Use click-to-lend (`borrow`) whenever you work with a human who has an Android p
        -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
      ```
 
-   Pass `--rights info` when you only need read-only device state and fixed properties.
+   Request minimum-privilege `--rights` for the task: `--rights view` for watch-only screen preview, `--rights interact` for screen preview plus touch/key/text input, `--rights debug` (default) when you also need ADB, or `--rights info` for read-only device state and fixed properties (`info` has no screen preview):
+   - Watch-only screen preview (`view` hold):
+
+     <!-- playbook-view-example -->
+     ```sh
+     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --rights view --hold
+     ```
+   - Read-only device info (`info` command):
+
+     <!-- playbook-info-example -->
+     ```sh
+     device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --rights info --ttl <ttl> \
+       -- adb shell getprop ro.product.model
+     ```
 3. **Send `lend_link` 1:1 immediately.** Read stderr until the first JSON line with `"event":"lend_link"` (opening the rendezvous can take a few seconds). **Send the link 1:1** to the phone owner, never in a shared channel (anyone who reads the link first can race the single-use rendezvous and offer a fake device). Include ONLY three items in the first message so it stays clean for humans:
    - The clickable `web_url` Markdown link: `[Lend an Android phone](<web_url>)`
    - `caller_fingerprint` (so the owner can compare it on their local lend page before clicking Grant)
    - `offer_expires_at`
 
    Send `direct_url` (`device-slot://lend?v=2&...`) or the terminal fallback (`device-slot lend accept`, pasting the link on stdin) only if the owner says the web link did not open.
-4. **Wait automatically on the same holder.** Keep reading the same process's output; the owner does not need to reply after clicking Grant. For `borrow --hold`, as soon as stdout emits `data.adb_server_socket`, `data.android_serial`, and `data.device_slot_lease` (with `data.expires_at`), confirm the lease and its expiry time to the user and proceed with your `adb` commands using those exact values (`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`) under the same `DEVICE_SLOT_STATE_DIR` and `HOME`. When done, bind `DEVICE_SLOT_LEASE` to this holder's `data.device_slot_lease` in the release shell (or pass that exact ID to `--lease`) and run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. For `borrow -- <cmd>`, the command runs automatically after Grant and releases on exit. Lends are never renewed (default 15m; owner max defaults to 30m, hard cap 2h).
+
+   **Two links, two people.** Never mix the lend link (for the phone owner) with the screen preview link (for the Caller only):
+
+   | Link | Recipient | Rule |
+   |---|---|---|
+   | `lend_link.web_url` (`https://.../open#...`) | Phone owner, 1:1 private chat | Send only to the phone owner. The Caller (human or agent) must NOT click the owner launch button to start the native approver: only a native host connection occupies the single-use rendezvous route (viewing, previewing, or curling the passive page itself does not). |
+   | `lend_link.direct_url` (`device-slot://lend?...`) | Phone owner | Send only if the phone owner says the web page did not launch the native app. |
+   | `screen ui` (`http://127.0.0.1:<port>/#boot=...`) | Caller ONLY, own browser on the same machine | Single-use loopback URL; never share or log it. On a remote executor, `127.0.0.1` is the executor host. |
+4. **Wait automatically on the same holder.** Keep reading the same process's output; the owner does not need to reply after clicking Grant. For `borrow --hold`, readiness depends on the granted rights:
+   - Under `debug` or `info`, stdout emits `data.adb_server_socket`, `data.android_serial`, and `data.device_slot_lease` (with `data.expires_at`; `debug` also emits `data.device_slot_screen_socket`). Confirm the lease and its expiry time to the user and proceed with your `adb` commands using those exact values (`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`) under the same `DEVICE_SLOT_STATE_DIR` and `HOME`.
+   - Under `view` or `interact`, readiness uses `data.device_slot_screen_socket` (with `data.android_serial`, `data.device_slot_lease`, and `data.expires_at`) and does NOT require `data.adb_server_socket`.
+   - To open the browser screen preview after Grant (`view`, `interact`, or `debug`), read `data.device_slot_lease` and `data.device_slot_screen_socket` from the SAME holder's stdout under the same `DEVICE_SLOT_STATE_DIR` and `HOME`, and run:
+
+     <!-- playbook-screen-ui-example -->
+     ```sh
+     device-slot --json screen ui --socket "$DEVICE_SLOT_SCREEN_SOCKET" --lease "$DEVICE_SLOT_LEASE" --no-open
+     ```
+
+     Local callers may omit `--no-open` to open their default browser directly; otherwise open `data.url` only in the Caller's own browser on the same machine (never share or log it).
+   - When done, bind `DEVICE_SLOT_LEASE` to this holder's `data.device_slot_lease` in the release shell (or pass that exact ID to `--lease`) and run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. For `borrow -- <cmd>`, the command runs automatically after Grant and releases on exit. Lends are never renewed (default 15m; owner max defaults to 30m, hard cap 2h).
 5. **Recover only after explicit exit.** Reuse the same holder while waiting and never start a second `borrow` while the first is still running (`borrow` reconnects across transient broker drops until `offer_expires_at`, and Owner Cancel or closing/reloading the lend page keeps the invitation waiting on the same link). Decide whether to retry only after the process exits with a concrete error. On `device_code_expired`, stop and wait for the user to ask to reopen before starting one fresh `borrow`.
 
 ### Rules
 
+- **Two links, two people.** `lend_link.web_url` (`https://.../open#...`) and fallback `lend_link.direct_url` (`device-slot://lend?...`) go ONLY to the phone owner in 1:1 private chat; the Caller must NOT click the owner launch button to start the native approver (only a native host connection occupies the single-use rendezvous route, whereas viewing/previewing/curling the passive page does not). The `screen ui` URL (`http://127.0.0.1:<port>/#boot=...`) is for the Caller ONLY in their own browser on the same machine — single-use loopback, never share or log it (on a remote executor, `127.0.0.1` is the executor host).
 - **Bounded logs.** Never run an unbounded `adb logcat` or `adb shell logcat` over a remote session: an open stream keeps the metered relay data path busy and holds the lease until its TTL. Take snapshots (`adb logcat -d -t 200`, or `adb logcat -c` before the repro and `adb logcat -d -t 500` after it), or where `timeout` exists, follow a stream for a fixed time (`timeout 15s adb logcat --pid="$PID"`). Bound retry loops too.
-- **Scoped ADB socket.** Rely on `ANDROID_SERIAL` and `ADB_SERVER_SOCKET` (injected for `borrow -- <cmd>`, or passed explicitly from `data.android_serial` and `data.adb_server_socket` for `--hold`). `borrow` always serves stock `adb` through a per-lease `0500` scoped adapter socket, so never unset or override `ADB_SERVER_SOCKET`. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`. Under `debug` rights, `adb forward`, `adb reverse`, and DevTools are refused.
+- **Scoped ADB socket.** Rely on `ANDROID_SERIAL` and `ADB_SERVER_SOCKET` (injected for `borrow -- <cmd>`, or passed explicitly from `data.android_serial` and `data.adb_server_socket` for `--hold` under `debug`/`info`; `view`/`interact` expose only `data.device_slot_screen_socket`). `borrow` always serves stock `adb` through a per-lease `0500` scoped adapter socket, so never unset or override `ADB_SERVER_SOCKET`. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P`. Under `debug` rights, `adb forward`, `adb reverse`, and DevTools are refused.
 - **Secrets and consent.** Never post a lend link in a shared channel, write a ticket or invitation seed to disk, pass `--yes` as consent, or grant/approve on the host's behalf. If stderr must go to a file, use owner-private scratch (mode 0600) and delete it afterwards.
 
 ### Troubleshooting and errors
