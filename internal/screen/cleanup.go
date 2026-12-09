@@ -140,10 +140,10 @@ func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool)
 			"done; " +
 			"rm -f \"$JAR\" 2>/dev/null || true; "
 	}
-	// Fail closed if /proc is unobservable (cannot read /proc or our own /proc/$$/cmdline).
-	procCheck := "scan() { grep -a -l -F 'app_process' \"$PROC\"/[0-9]*/cmdline 2>/dev/null || true; }; " +
-		"if [ ! -d \"$PROC\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
-		"if [ \"$PROC\" = '/proc' ] && ! cat \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; "
+	// Fail closed if /proc is unobservable or grep -a -l -F is unavailable/broken.
+	procCheck := "if [ ! -d \"$PROC\" ] || ! command -v grep >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
+		"if [ \"$PROC\" = '/proc' ] && ! grep -a -l -F '' \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
+		"scan() { grep -a -l -F 'app_process' \"$PROC\"/[0-9]*/cmdline 2>/dev/null || true; }; "
 	cmd := fmt.Sprintf(
 		"%s"+procCheck+
 			"%s"+
