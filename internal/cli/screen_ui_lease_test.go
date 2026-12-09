@@ -492,6 +492,16 @@ func TestLeaseIDFromBorrowSocketPath(t *testing.T) {
 			}
 		})
 	}
+	if realTmp, err := filepath.EvalSymlinks("/tmp"); err == nil && filepath.Clean(realTmp) != "/tmp" {
+		aliasPath := filepath.Join(realTmp, "ds-brw-123456", "leases", "sl-alias1", "screen.sock")
+		if got := leaseIDFromBorrowSocketPath(aliasPath); got != "sl-alias1" {
+			t.Fatalf("leaseIDFromBorrowSocketPath(%q) = %q, want sl-alias1", aliasPath, got)
+		}
+		badPrefix := filepath.Clean(realTmp) + "2/ds-brw-123456/leases/sl-alias1/screen.sock"
+		if got := leaseIDFromBorrowSocketPath(badPrefix); got != "" {
+			t.Fatalf("leaseIDFromBorrowSocketPath(%q) = %q, want empty", badPrefix, got)
+		}
+	}
 }
 
 // F11: `screen ui --socket <borrow screen.sock>` without --lease, --serial/--slot,
@@ -675,6 +685,245 @@ func TestScreenUIBorrowSocketAlonePreservesViewAndSecurityChecks(t *testing.T) {
 		sock.stop()
 		if got := ui.wait(t); got != 0 {
 			t.Fatalf("screen ui exit %d", got)
+		}
+	})
+
+	t.Run("malformed DEVICE_SLOT_LEASE fails closed instead of falling back", func(t *testing.T) {
+		stateDir, err := os.MkdirTemp("/tmp", "ds-brwml-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+		sock := startBorrowLayoutScreenSock(t, "sl-brwmal1", screen.RightsInteract)
+		startBorrowHoldStub(t, stateDir, "sl-brwmal1", sock.path, func() bool { return true })
+
+		ui := runScreenUIWithEnv(t, stateDir, map[string]string{
+			"DEVICE_SLOT_STATE_DIR": stateDir,
+			"DEVICE_SLOT_LEASE":     "bad id with spaces",
+		}, "--socket", sock.path)
+		if ui.doc.Data.Lease != nil {
+			t.Fatalf("bound borrow lease despite malformed DEVICE_SLOT_LEASE: %+v", ui.doc.Data.Lease)
+		}
+		c := newUIClient(t, ui.doc.Data)
+		if st := c.state(); st.Lease != nil {
+			t.Fatalf("state bound lease despite malformed DEVICE_SLOT_LEASE: %+v", st.Lease)
+		}
+		sock.stop()
+		if got := ui.wait(t); got != 0 {
+			t.Fatalf("screen ui exit %d", got)
+		}
+	})
+
+	t.Run("malformed ADB_SLOT_LEASE fails closed instead of falling back", func(t *testing.T) {
+		stateDir, err := os.MkdirTemp("/tmp", "ds-brwma-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+		sock := startBorrowLayoutScreenSock(t, "sl-brwmal2", screen.RightsInteract)
+		startBorrowHoldStub(t, stateDir, "sl-brwmal2", sock.path, func() bool { return true })
+
+		ui := runScreenUIWithEnv(t, stateDir, map[string]string{
+			"DEVICE_SLOT_STATE_DIR": stateDir,
+			"ADB_SLOT_LEASE":        "bad/id",
+		}, "--socket", sock.path)
+		if ui.doc.Data.Lease != nil {
+			t.Fatalf("bound borrow lease despite malformed ADB_SLOT_LEASE: %+v", ui.doc.Data.Lease)
+		}
+		sock.stop()
+		if got := ui.wait(t); got != 0 {
+			t.Fatalf("screen ui exit %d", got)
+		}
+	})
+
+	t.Run("non-existent --serial fails closed instead of falling back", func(t *testing.T) {
+		stateDir, err := os.MkdirTemp("/tmp", "ds-brwns-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+		sock := startBorrowLayoutScreenSock(t, "sl-brwser1", screen.RightsInteract)
+		startBorrowHoldStub(t, stateDir, "sl-brwser1", sock.path, func() bool { return true })
+
+		ui := runScreenUIWithEnv(t, stateDir, map[string]string{
+			"DEVICE_SLOT_STATE_DIR": stateDir,
+		}, "--socket", sock.path, "--serial", "no-such-serial")
+		if ui.doc.Data.Lease != nil {
+			t.Fatalf("bound borrow lease despite non-existent --serial: %+v", ui.doc.Data.Lease)
+		}
+		c := newUIClient(t, ui.doc.Data)
+		if st := c.state(); st.Lease != nil {
+			t.Fatalf("state bound lease despite non-existent --serial: %+v", st.Lease)
+		}
+		sock.stop()
+		if got := ui.wait(t); got != 0 {
+			t.Fatalf("screen ui exit %d", got)
+		}
+	})
+}
+
+func runScreenUIWithEnvAndCwd(t *testing.T, home, cwd string, envMap map[string]string, args ...string) *screenUIRun {
+	t.Helper()
+	pr, pw := io.Pipe()
+	r := &screenUIRun{code: make(chan int, 1), errBuf: &bytes.Buffer{}}
+	go func() {
+		code := Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    append([]string{"screen", "ui", "--json", "--no-open"}, args...),
+			Getenv:  func(k string) string { return envMap[k] },
+			Home:    home,
+			Cwd:     cwd,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: pw, Err: r.errBuf},
+			Proc:    proc.OS{},
+		})
+		_ = pw.Close()
+		r.code <- code
+	}()
+	if err := json.NewDecoder(pr).Decode(&r.doc); err != nil {
+		t.Fatalf("decode screen ui envelope: %v (stderr=%q)", err, r.errBuf.String())
+	}
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+	return r
+}
+
+// S3-F1: relative --socket / DEVICE_SLOT_SCREEN_SOCKET and the OS /tmp symlink
+// alias (macOS /private/tmp) must bind the same borrow lease via bctl without
+// weakening spoof rejection.
+func TestScreenUIBorrowSocketRelativeAndTmpAlias(t *testing.T) {
+	t.Run("relative --socket and DEVICE_SLOT_SCREEN_SOCKET bind borrow lease", func(t *testing.T) {
+		stateDir, err := os.MkdirTemp("/tmp", "ds-brwrel-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+		const leaseID = "sl-brwrel1"
+		sock := startBorrowLayoutScreenSock(t, leaseID, screen.RightsInteract)
+		expires := time.Now().Add(20 * time.Minute).Truncate(time.Second)
+		released := make(chan struct{}, 1)
+		srv, err := startBorrowControlServer(stateDir, leaseID, borrowControlStatus{
+			Serial: "R5CT", ExpiresUnix: expires.Unix(), ScreenSocket: sock.path,
+		}, func() bool {
+			sock.stop()
+			released <- struct{}{}
+			return true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		// Use the EvalSymlinks-resolved cwd (on macOS `/private/tmp/ds-brw-.../leases/<id>`),
+		// matching what os.Getwd() returns inside a borrow socket directory.
+		cwd, err := filepath.EvalSymlinks(filepath.Dir(sock.path))
+		if err != nil {
+			cwd = filepath.Dir(sock.path)
+		}
+
+		uiFlag := runScreenUIWithEnvAndCwd(t, stateDir, cwd, map[string]string{
+			"DEVICE_SLOT_STATE_DIR": stateDir,
+		}, "--socket", "screen.sock")
+		if !uiFlag.doc.OK || uiFlag.doc.Data.Lease == nil || uiFlag.doc.Data.Lease.Kind != screenUILeaseBorrow ||
+			uiFlag.doc.Data.Lease.LeaseID != leaseID || uiFlag.doc.Data.Lease.Note != "" {
+			t.Fatalf("relative --socket did not bind borrow lease: %+v", uiFlag.doc)
+		}
+		cFlag := newUIClient(t, uiFlag.doc.Data)
+		if st := cFlag.state(); st.Lease == nil || !st.Lease.Release || st.Lease.ExpiresUnix != expires.Unix() {
+			t.Fatalf("relative --socket state = %+v", st.Lease)
+		}
+
+		uiEnv := runScreenUIWithEnvAndCwd(t, stateDir, cwd, map[string]string{
+			"DEVICE_SLOT_STATE_DIR":     stateDir,
+			"DEVICE_SLOT_SCREEN_SOCKET": "screen.sock",
+		})
+		if !uiEnv.doc.OK || uiEnv.doc.Data.Lease == nil || uiEnv.doc.Data.Lease.Kind != screenUILeaseBorrow ||
+			uiEnv.doc.Data.Lease.LeaseID != leaseID || uiEnv.doc.Data.Lease.Note != "" {
+			t.Fatalf("relative DEVICE_SLOT_SCREEN_SOCKET did not bind borrow lease: %+v", uiEnv.doc)
+		}
+		cEnv := newUIClient(t, uiEnv.doc.Data)
+		if st := cEnv.state(); st.Lease == nil || !st.Lease.Release || st.Lease.ExpiresUnix != expires.Unix() {
+			t.Fatalf("relative DEVICE_SLOT_SCREEN_SOCKET state = %+v", st.Lease)
+		}
+		if code, body := cEnv.do(http.MethodPost, "/api/release", "{}"); code != http.StatusOK {
+			t.Fatalf("release via relative DEVICE_SLOT_SCREEN_SOCKET: %d %s", code, body)
+		}
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			t.Fatal("release never reached bctl")
+		}
+		if got := uiEnv.wait(t); got != 0 {
+			t.Fatalf("uiEnv exit %d", got)
+		}
+		if got := uiFlag.wait(t); got != 0 {
+			t.Fatalf("uiFlag exit %d", got)
+		}
+	})
+
+	t.Run("OS /tmp symlink alias binds real borrow socket and rejects spoofed dir", func(t *testing.T) {
+		realTmp, err := filepath.EvalSymlinks("/tmp")
+		if err != nil || filepath.Clean(realTmp) == "/tmp" {
+			t.Skip("/tmp is not a symlink alias on this platform")
+		}
+		stateDir, err := os.MkdirTemp("/tmp", "ds-brwal-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+		const leaseID = "sl-brwalias1"
+		realSock := startBorrowLayoutScreenSock(t, leaseID, screen.RightsInteract)
+		fakeSock := startBorrowLayoutScreenSock(t, leaseID, screen.RightsInteract)
+		expires := time.Now().Add(20 * time.Minute).Truncate(time.Second)
+		released := make(chan struct{}, 1)
+		srv, err := startBorrowControlServer(stateDir, leaseID, borrowControlStatus{
+			Serial: "R5CT", ExpiresUnix: expires.Unix(), ScreenSocket: realSock.path,
+		}, func() bool {
+			realSock.stop()
+			released <- struct{}{}
+			return true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		toAlias := func(p string) string {
+			rest, ok := strings.CutPrefix(filepath.Clean(p), "/tmp/")
+			if !ok {
+				t.Fatalf("expected /tmp/ prefix in %q", p)
+			}
+			return filepath.Join(realTmp, rest)
+		}
+
+		// Spoofed ds-brw-* dir under /private/tmp still fails closed.
+		uiFake := runScreenUIWithEnv(t, stateDir, map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}, "--socket", toAlias(fakeSock.path))
+		if uiFake.doc.Data.Lease != nil {
+			t.Fatalf("bound lease for spoofed alias socket: %+v", uiFake.doc.Data.Lease)
+		}
+		fakeSock.stop()
+		if got := uiFake.wait(t); got != 0 {
+			t.Fatalf("uiFake exit %d", got)
+		}
+
+		// Real borrow socket via /private/tmp alias binds countdown and release.
+		uiReal := runScreenUIWithEnv(t, stateDir, map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}, "--socket", toAlias(realSock.path))
+		if !uiReal.doc.OK || uiReal.doc.Data.Lease == nil || uiReal.doc.Data.Lease.Kind != screenUILeaseBorrow ||
+			uiReal.doc.Data.Lease.LeaseID != leaseID || uiReal.doc.Data.Lease.Note != "" {
+			t.Fatalf("alias --socket did not bind borrow lease: %+v", uiReal.doc)
+		}
+		c := newUIClient(t, uiReal.doc.Data)
+		if st := c.state(); st.Lease == nil || !st.Lease.Release || st.Lease.ExpiresUnix != expires.Unix() {
+			t.Fatalf("alias --socket state = %+v", st.Lease)
+		}
+		if code, body := c.do(http.MethodPost, "/api/release", "{}"); code != http.StatusOK {
+			t.Fatalf("release via alias --socket: %d %s", code, body)
+		}
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			t.Fatal("release never reached bctl")
+		}
+		if got := uiReal.wait(t); got != 0 {
+			t.Fatalf("uiReal exit %d", got)
 		}
 	})
 }

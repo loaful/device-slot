@@ -421,7 +421,15 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 	if !inserted {
 		t.Fatalf("playbook info example lacks -- separator: %q", infoArgs)
 	}
-	code, out, errOut = runNativeCLI(t, shortCLIDir(t, "ds-info-ex-"), shortCLIDir(t, "ds-info-home-"), nil, infoDry...)
+	// Inject a hermetic fake adb binary on PATH so --dry-run does not depend on
+	// host PATH having stock adb installed.
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "adb"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runNativeCLI(t, shortCLIDir(t, "ds-info-ex-"), shortCLIDir(t, "ds-info-home-"), map[string]string{
+		"PATH": fakeBin,
+	}, infoDry...)
 	if code != 0 || !strings.Contains(out, `"rights":"info"`) || !strings.Contains(out, `"dry_run":true`) ||
 		!strings.Contains(out, `"broker":"`+wantBroker+`"`) {
 		t.Fatalf("playbook info example dry-run failed: code=%d out=%q err=%q", code, out, errOut)
