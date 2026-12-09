@@ -251,6 +251,7 @@ type FilteredNet struct {
 	dnsLookups            atomic.Int64
 	refusedOps            atomic.Int64
 	stunDNSRefused        atomic.Int64
+	stunRequestsSent      atomic.Int64
 	stunResponsesAdmitted atomic.Int64
 	stunResponsesRejected atomic.Int64
 	remoteEndpointsDrop   atomic.Int64
@@ -381,6 +382,10 @@ func (n *FilteredNet) RefusedOps() int64 { return n.refusedOps.Load() }
 // STUNDNSRefused returns how many STUN DNS lookups failed closed because all
 // answers fell in denied IP ranges.
 func (n *FilteredNet) STUNDNSRefused() int64 { return n.stunDNSRefused.Load() }
+
+// STUNRequestsSent returns how many outbound STUN requests were sent to the
+// resolved local STUN server.
+func (n *FilteredNet) STUNRequestsSent() int64 { return n.stunRequestsSent.Load() }
 
 // CloseAll closes every UDP socket opened through this FilteredNet and cancels
 // any in-flight STUN DNS lookup.
@@ -1181,6 +1186,7 @@ func (c *pinnedUDPConn) noteSTUNOutbound(addr net.Addr) {
 	}
 	if ap, ok := parseUDPAddrPort(addr); ok && c.owner.isSTUNServerAddr(ap) {
 		c.sentToSTUN.Store(true)
+		c.owner.stunRequestsSent.Add(1)
 	}
 }
 

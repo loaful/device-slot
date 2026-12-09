@@ -297,15 +297,14 @@ func TestRealWebSocketSignalingPreservedAcrossDirectAndFallback(t *testing.T) {
 		}()
 
 		cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:              bp.callerBoot,
-			Secret:            bp.callerSecret,
-			DataDialer:        bp.dataDialer,
-			Direct:            cProv,
-			STUNURI:           "stun:198.51.100.99:3478",
-			STUNGatherTimeout: 1800 * time.Millisecond,
-			DirectTimeout:     500 * time.Millisecond,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
+			Boot:          bp.callerBoot,
+			Secret:        bp.callerSecret,
+			DataDialer:    bp.dataDialer,
+			Direct:        cProv,
+			DisableSTUN:   true,
+			DirectTimeout: 500 * time.Millisecond,
+			LeaseDL:       bp.leaseDL,
+			CtlDL:         bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("caller fallback over real WS failed (WebSocket killed?): %v", err)

@@ -349,6 +349,38 @@ func (testNoopLogger) Warnf(string, ...any)  {}
 func (testNoopLogger) Error(string)          {}
 func (testNoopLogger) Errorf(string, ...any) {}
 
+// ephemeralVNet wraps *vnet.Net so Port==0 binds allocate from macOS-like
+// ephemeral ports [49152, 60000] instead of pion/vnet's default [5000, 5999],
+// avoiding random collisions with forbiddenRemotePorts (5060/5061/5351/5353/5355).
+type ephemeralVNet struct {
+	*vnet.Net
+	nextPort atomic.Int32
+}
+
+func wrapEphemeralVNet(n *vnet.Net) *ephemeralVNet {
+	e := &ephemeralVNet{Net: n}
+	e.nextPort.Store(49152)
+	return e
+}
+
+func (e *ephemeralVNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
+	if locAddr != nil && locAddr.Port == 0 {
+		for range 64 {
+			port := int(e.nextPort.Add(1))
+			if port > 60000 {
+				e.nextPort.Store(49152)
+				port = int(e.nextPort.Add(1))
+			}
+			cp := &net.UDPAddr{IP: locAddr.IP, Port: port, Zone: locAddr.Zone}
+			c, err := e.Net.ListenUDP(network, cp)
+			if err == nil {
+				return c, nil
+			}
+		}
+	}
+	return e.Net.ListenUDP(network, locAddr)
+}
+
 // buildVNetRoutedOverlay constructs a two-subnet pion vnet overlay:
 //   - WAN router 198.51.100.0/24 with optional ChunkFilter and MinDelay
 //   - Caller behind EIM/EIF NAT router (LAN 10.10.0.0/24 -> WAN 198.51.100.10)
@@ -358,7 +390,7 @@ func buildVNetRoutedOverlay(
 	t *testing.T,
 	oneWayDelay time.Duration,
 	filter vnet.ChunkFilter,
-) (callerNet, hostNet, stunNet *vnet.Net, wan *vnet.Router) {
+) (callerNet, hostNet, stunNet transport.Net, wan *vnet.Router) {
 	t.Helper()
 	var err error
 	wan, err = vnet.NewRouter(&vnet.RouterConfig{
@@ -389,27 +421,27 @@ func buildVNetRoutedOverlay(
 		t.Fatal(err)
 	}
 
-	callerNet, err = vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.10.0.2"}})
+	rawCallerNet, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.10.0.2"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := nat.AddNet(callerNet); err != nil {
+	if err := nat.AddNet(rawCallerNet); err != nil {
 		t.Fatal(err)
 	}
 
-	hostNet, err = vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"198.51.100.20"}})
+	rawHostNet, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"198.51.100.20"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := wan.AddNet(hostNet); err != nil {
+	if err := wan.AddNet(rawHostNet); err != nil {
 		t.Fatal(err)
 	}
 
-	stunNet, err = vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"198.51.100.30"}})
+	rawStunNet, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"198.51.100.30"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := wan.AddNet(stunNet); err != nil {
+	if err := wan.AddNet(rawStunNet); err != nil {
 		t.Fatal(err)
 	}
 
@@ -417,7 +449,7 @@ func buildVNetRoutedOverlay(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = wan.Stop() })
-	return callerNet, hostNet, stunNet, wan
+	return wrapEphemeralVNet(rawCallerNet), wrapEphemeralVNet(rawHostNet), wrapEphemeralVNet(rawStunNet), wan
 }
 
 // 1. D1.1 (F3): Paced ICE checks — 1 s total startup packet drop commits direct_p2p
@@ -1367,7 +1399,7 @@ func TestEndpointIdentityPairPinPrflxToSrflxAndEndpointChangeAborts(t *testing.T
 }
 
 type srflxOnlyToHostNet struct {
-	*vnet.Net
+	transport.Net
 	stunAddr string
 	hostIP   string
 }

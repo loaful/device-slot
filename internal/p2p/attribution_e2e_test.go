@@ -2,6 +2,9 @@ package p2p_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"net"
 	"net/http/httptest"
@@ -78,6 +81,7 @@ type p2pE2ERunResult struct {
 	historyEntry lend.HistoryEntry
 	activeEvent  lend.ActiveLendInfo
 	rawHistory   string
+	brokerURL    string
 	relayDials   int64
 }
 
@@ -91,6 +95,7 @@ type p2pE2ERunConfig struct {
 	disableSTUN     bool
 	ownerName       string
 	advisoryCommand string
+	releaseReason   string
 	ttl             time.Duration
 	directWaitCap   time.Duration
 	postAcceptCap   time.Duration
@@ -254,8 +259,12 @@ func runRealP2PLendE2E(t *testing.T, cfg p2pE2ERunConfig) p2pE2ERunResult {
 		t.Fatalf("NegotiateCallerSession: %v", err)
 	}
 
+	releaseReason := cfg.releaseReason
+	if releaseReason == "" {
+		releaseReason = "done"
+	}
 	rs := tunnel.NewRemoteSessionWithOptions(tk, callerSess, tunnel.RemoteSessionOptions{})
-	if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {
+	if err := rs.NotifyCallerReleased(ctx, releaseReason); err != nil {
 		t.Fatalf("NotifyCallerReleased: %v", err)
 	}
 	_ = rs.Close()
@@ -289,6 +298,7 @@ func runRealP2PLendE2E(t *testing.T, cfg p2pE2ERunConfig) p2pE2ERunResult {
 		historyEntry: entries[0],
 		activeEvent:  ev,
 		rawHistory:   string(rawHist),
+		brokerURL:    brokerURL,
 		relayDials:   relayDials.Load(),
 	}
 }
@@ -419,6 +429,7 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 		expectSelected   bool
 		expectQUIC       bool
 		expectLaneAuth   bool
+		wantHostFailure  p2p.DirectFailureKind
 		configureOverlay func(t *testing.T) (*p2p.Provider, *p2p.Provider, time.Duration, time.Duration)
 	}{
 		{
@@ -549,11 +560,12 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 			},
 		},
 		{
-			name:           "lane_handshake_failed",
-			wantReason:     tunnel.FallbackLaneHandshakeFailed,
-			expectSelected: true,
-			expectQUIC:     true,
-			expectLaneAuth: true,
+			name:            "lane_handshake_failed",
+			wantReason:      tunnel.FallbackLaneHandshakeFailed,
+			expectSelected:  true,
+			expectQUIC:      true,
+			expectLaneAuth:  true,
+			wantHostFailure: p2p.FailureLaneHandshakeFailed,
 			configureOverlay: func(t *testing.T) (*p2p.Provider, *p2p.Provider, time.Duration, time.Duration) {
 				var dropAfterQUIC atomic.Bool
 				callerNet, hostNet, stunNet, _ := buildVNetRoutedOverlay(t, 5*time.Millisecond, func(_ vnet.Chunk) bool {
@@ -570,6 +582,7 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 					hostQC    *quic.Conn
 					connected atomic.Int32
 				)
+				peerErrText := "forced lane failure 198.51.100.30:54321 " + sentinelIPv6 + " " + sentinelURL + " " + sentinelUser
 				onQUIC := func(role string, qc *quic.Conn) {
 					mu.Lock()
 					if role == "caller" {
@@ -580,8 +593,8 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 					mu.Unlock()
 					if connected.Add(1) == 2 {
 						// Stop packets immediately so dual-lane handshakes cannot finish,
-						// then close both QUIC connections cleanly once both sides enter
-						// lane auth.
+						// then close both QUIC connections cleanly with sentinel-tainted
+						// peer error text once both sides enter lane auth.
 						dropAfterQUIC.Store(true)
 						go func() {
 							time.Sleep(30 * time.Millisecond)
@@ -589,10 +602,10 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 							c, h := callerQC, hostQC
 							mu.Unlock()
 							if h != nil {
-								_ = h.CloseWithError(0x42, "forced lane failure")
+								_ = h.CloseWithError(0x42, peerErrText)
 							}
 							if c != nil {
-								_ = c.CloseWithError(0x42, "forced lane failure")
+								_ = c.CloseWithError(0x42, peerErrText)
 							}
 						}()
 					}
@@ -620,6 +633,18 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cProv, hProv, directTO, hsTO := tc.configureOverlay(t)
 
+			var (
+				hostMetricsMu sync.Mutex
+				hostMetrics   p2p.DirectAttemptMetrics
+				hostRecorded  bool
+			)
+			hProv.OnAttemptMetrics = func(_ string, m p2p.DirectAttemptMetrics) {
+				hostMetricsMu.Lock()
+				hostMetrics = m
+				hostRecorded = true
+				hostMetricsMu.Unlock()
+			}
+
 			out := runRealP2PLendE2E(t, p2pE2ERunConfig{
 				callerProv:      cProv,
 				hostProv:        hProv,
@@ -629,8 +654,31 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 				stunGatherTO:    300 * time.Millisecond,
 				ownerName:       sentinelUser,
 				advisoryCommand: "adb shell echo " + sentinelUser + " " + sentinelIPv6 + " " + sentinelURL,
+				releaseReason:   "done " + sentinelUser + " " + sentinelURL + " " + sentinelIPv6,
 				directWaitCap:   10 * time.Second,
 			})
+
+			hostMetricsMu.Lock()
+			hm, hmOK := hostMetrics, hostRecorded
+			hostMetricsMu.Unlock()
+			if !hmOK {
+				t.Fatal("expected OnAttemptMetrics callback for host")
+			}
+			if hm.GatherMS <= 0 || hm.FirstRemoteWaveMS <= 0 {
+				t.Fatalf("host DirectAttemptMetrics missing gather/wave timings: %+v", hm)
+			}
+			if tc.expectSelected && hm.ICESelectedMS <= 0 {
+				t.Fatalf("host DirectAttemptMetrics expected ICESelectedMS > 0, got %+v", hm)
+			}
+			if tc.expectQUIC && hm.QUICHandshakeMS <= 0 {
+				t.Fatalf("host DirectAttemptMetrics expected QUICHandshakeMS > 0, got %+v", hm)
+			}
+			if tc.expectLaneAuth && hm.LaneAuthMS <= 0 {
+				t.Fatalf("host DirectAttemptMetrics expected LaneAuthMS > 0, got %+v", hm)
+			}
+			if tc.wantHostFailure != "" && hm.FailureKind != tc.wantHostFailure {
+				t.Fatalf("host DirectAttemptMetrics.FailureKind = %q, want %q", hm.FailureKind, tc.wantHostFailure)
+			}
 
 			if out.callerReport.Path != tunnel.PathRelay || out.workerResult.Path != string(tunnel.PathRelay) {
 				t.Fatalf("path = (caller=%q, owner=%q), want relay", out.callerReport.Path, out.workerResult.Path)
@@ -693,8 +741,12 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 				}
 			}
 
-			// Zero-secret sentinel audit over CloseReport, history.jsonl, and events
-			// produced by this actual run.
+			// Zero-secret sentinel audit over CloseReport, full raw history.jsonl
+			// (stripping ONLY exact trusted brokerURL + RFC3339 timestamps), and
+			// events produced by this actual run. Never print raw payloads on failure.
+			if out.historyEntry.Broker != out.brokerURL {
+				t.Fatalf("historyEntry.Broker mismatch (got_len=%d want_len=%d)", len(out.historyEntry.Broker), len(out.brokerURL))
+			}
 			callerRepJSON, err := json.Marshal(out.callerReport)
 			if err != nil {
 				t.Fatalf("marshal caller CloseReport: %v", err)
@@ -703,12 +755,7 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal owner CloseReport: %v", err)
 			}
-			histNoBroker := out.historyEntry
-			histNoBroker.Broker = ""
-			histJSON, err := json.Marshal(histNoBroker)
-			if err != nil {
-				t.Fatalf("marshal history entry: %v", err)
-			}
+			rawHistRedacted := rfc3339Re.ReplaceAllString(strings.ReplaceAll(out.rawHistory, out.brokerURL, ""), "")
 			evNoBroker := out.activeEvent
 			evNoBroker.Broker = ""
 			evNoBroker.ControlSocket = ""
@@ -720,57 +767,78 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 			for label, payload := range map[string]string{
 				"caller_close_report": string(callerRepJSON),
 				"owner_close_report":  string(ownerRepJSON),
-				"history_entry":       rfc3339Re.ReplaceAllString(string(histJSON), ""),
+				"raw_history_jsonl":   rawHistRedacted,
 				"active_event":        rfc3339Re.ReplaceAllString(string(evJSON), ""),
 			} {
-				for _, re := range zeroSecretRegexes {
-					if m := re.FindString(payload); m != "" {
-						t.Fatalf("%s leaked pattern %s match %q in: %s", label, re, m, payload)
+				for idx, re := range zeroSecretRegexes {
+					if re.MatchString(payload) {
+						t.Fatalf("%s leaked zero-secret sentinel pattern #%d (%s)", label, idx, re.String())
 					}
 				}
 			}
-			for _, needle := range rawNeedles {
-				if strings.Contains(out.rawHistory, needle) {
-					t.Fatalf("raw history.jsonl leaked sentinel %q in: %s", needle, out.rawHistory)
+			for idx, needle := range rawNeedles {
+				if strings.Contains(rawHistRedacted, needle) {
+					t.Fatalf("raw history.jsonl leaked sentinel needle #%d", idx)
 				}
 			}
 		})
 	}
 }
 
-// Regression test for G2S1-F7: when remaining lease lifetime is shorter than
-// the 3 s post-selection handshake budget, Caller's post-selection QUIC/lane
-// handshake is strictly clamped by the lease deadline and aborts with
-// CodeLeaseExpired instead of running a full 3 s handshake or falling back.
+// Regression test for G2S1-F7 & G2S3-F5: start with a 3.2 s lease (> 3 s
+// DefaultDirectHandshakeTimeout so ComputeDirectBudgets preserves the full 3 s
+// handshake budget), delay ICE selection so ~1.5-1.8 s of lease remain AFTER
+// ICE selects, then blackhole QUIC. Assert ICE actually selected + QUIC started,
+// and BOTH Caller and Owner abort cleanly at lease expiry (well before
+// ICE_selected + 3 s) with 0 relay dials.
 func TestE2EShortLeaseClampsPostSelectionHandshakeBudget(t *testing.T) {
 	bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
 	if cerr != nil || herr != nil {
 		t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
 	}
 
-	// Override lease deadlines to expire in 1.2 s (< 3 s DefaultDirectHandshakeTimeout).
-	const shortLease = 1200 * time.Millisecond
+	const shortLease = 3200 * time.Millisecond
 	shortExp := time.Now().UTC().Add(shortLease)
 	tk := bp.callerBoot.Grant.Ticket
 	shortLeaseDL := tunnel.NewDualDeadline(tk.LeaseID, shortExp, shortLease, time.Now, nil)
 	shortCtlDL := shortLeaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
-	var dropAfterICE atomic.Bool
+	// Drop UDP packets for the first 1.1 s so ICE selects at ~1.3-1.6 s, leaving
+	// ~1.6-1.9 s (< 3 s DefaultDirectHandshakeTimeout) remaining on the lease.
+	var (
+		dropUntil    atomic.Int64
+		dropAfterICE atomic.Bool
+		selected     atomic.Int32
+	)
+	dropUntil.Store(time.Now().Add(1100 * time.Millisecond).UnixNano())
 	callerNet, hostNet, _, _ := buildVNetRoutedOverlay(t, 5*time.Millisecond, func(_ vnet.Chunk) bool {
-		return !dropAfterICE.Load()
+		if dropAfterICE.Load() {
+			return false
+		}
+		return time.Now().UnixNano() >= dropUntil.Load()
 	})
-	var selected atomic.Int32
 	onPair := func(_ string, _ *ice.Agent, _ *ice.CandidatePair) {
 		if selected.Add(1) >= 2 {
 			dropAfterICE.Store(true)
 		}
 	}
+
+	var (
+		metricsMu     sync.Mutex
+		callerMetrics p2p.DirectAttemptMetrics
+		hostMetrics   p2p.DirectAttemptMetrics
+	)
 	callerProv := &p2p.Provider{
 		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
 			cfg.BaseNet = callerNet
 			return p2p.NewFilteredNet(cfg)
 		},
 		OnPairSelected: onPair,
+		OnAttemptMetrics: func(_ string, m p2p.DirectAttemptMetrics) {
+			metricsMu.Lock()
+			callerMetrics = m
+			metricsMu.Unlock()
+		},
 	}
 	hostProv := &p2p.Provider{
 		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
@@ -778,15 +846,23 @@ func TestE2EShortLeaseClampsPostSelectionHandshakeBudget(t *testing.T) {
 			return p2p.NewFilteredNet(cfg)
 		},
 		OnPairSelected: onPair,
+		OnAttemptMetrics: func(_ string, m p2p.DirectAttemptMetrics) {
+			metricsMu.Lock()
+			hostMetrics = m
+			metricsMu.Unlock()
+		},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	hostDone := make(chan struct{})
+	type hOut struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hostDone := make(chan hOut, 1)
 	go func() {
-		defer close(hostDone)
-		res, _ := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+		res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
 			Boot:                   bp.hostBoot,
 			HostPriv:               bp.hostPriv,
 			HostEphPriv:            bp.hostEphPriv,
@@ -801,6 +877,7 @@ func TestE2EShortLeaseClampsPostSelectionHandshakeBudget(t *testing.T) {
 		if res.Session != nil {
 			_ = res.Session.Close()
 		}
+		hostDone <- hOut{res: res, err: err}
 	}()
 
 	start := time.Now()
@@ -818,18 +895,326 @@ func TestE2EShortLeaseClampsPostSelectionHandshakeBudget(t *testing.T) {
 	if sess != nil {
 		_ = sess.Close()
 	}
-	<-hostDone
+	ho := <-hostDone
 
+	if selected.Load() < 2 {
+		t.Fatalf("expected ICE selection on both sides before lease expiry, got selected=%d", selected.Load())
+	}
+	metricsMu.Lock()
+	cm, hm := callerMetrics, hostMetrics
+	metricsMu.Unlock()
+	if cm.ICESelectedMS < 1000 || cm.QUICHandshakeMS <= 0 {
+		t.Fatalf("expected Caller to select ICE (>=1000ms) and enter QUIC, got %+v", cm)
+	}
+	if hm.ICESelectedMS < 1000 || hm.QUICHandshakeMS <= 0 {
+		t.Fatalf("expected Host to select ICE (>=1000ms) and enter QUIC, got %+v", hm)
+	}
 	if err == nil {
-		t.Fatal("expected short-lease post-selection handshake to abort, got nil error")
+		t.Fatal("expected Caller short-lease post-selection handshake to abort, got nil error")
 	}
 	if gotCode := envelope.As(err).Code; gotCode != envelope.CodeLeaseExpired {
-		t.Fatalf("error code = %q (%v), want lease_expired", gotCode, err)
+		t.Fatalf("caller error code = %q (%v), want lease_expired", gotCode, err)
 	}
-	if elapsed >= 2500*time.Millisecond {
-		t.Fatalf("short-lease post-selection handshake took %s, expected clamping well below 3 s handshake budget", elapsed)
+	if ho.err == nil {
+		t.Fatal("expected Host short-lease post-selection handshake to abort, got nil error")
+	}
+	if ho.res.Cause != tunnel.CauseExpired {
+		t.Fatalf("host cause = %q (err=%v), want expired", ho.res.Cause, ho.err)
+	}
+	// ICE selected >= 1.1 s, so an unclamped 3 s handshake would exceed 4.1 s;
+	// clamping to the 3.2 s lease must finish well before 4.0 s.
+	if elapsed >= 4000*time.Millisecond {
+		t.Fatalf("short-lease post-selection handshake took %s, expected clamping to ~3.2s lease (ice=%dms)", elapsed, cm.ICESelectedMS)
 	}
 	if bp.relayDials.Load() != 0 {
 		t.Fatalf("expired short-lease attempt illegally dialed relay (%d dials)", bp.relayDials.Load())
+	}
+}
+
+// Regression test for G2S3-F1: when ctl lane fails with a security/fence/deadline
+// error and cancels the concurrent data lane, pickLaneHandshakeError preserves
+// the security error so direct negotiation aborts with 0 relay dials on that side
+// (never falling back as lane_handshake_failed). Covers BOTH Host and Caller.
+func TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t *testing.T) {
+	t.Run("host_ctl_fence_mismatch_aborts_without_host_relay_dial", func(t *testing.T) {
+		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+		if cerr != nil || herr != nil {
+			t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+		}
+
+		callerNet, hostNet, _, _ := buildVNetRoutedOverlay(t, 5*time.Millisecond, nil)
+		callerProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = callerNet
+				return p2p.NewFilteredNet(cfg)
+			},
+		}
+		hostProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = hostNet
+				return p2p.NewFilteredNet(cfg)
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var hostRelayDials atomic.Int64
+		hostDialer := func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+			hostRelayDials.Add(1)
+			return bp.dataDialer(dctx, leaseID, channel, role)
+		}
+
+		// Stall data lane briefly while ctl lane fails immediately with CodeFenceMismatch,
+		// forcing data lane to fail with cancellation/close via cancelLanes().
+		ctlFailed := make(chan struct{})
+		var ctlFailOnce sync.Once
+		hostCheckDataFence := func(string, uint64) error {
+			select {
+			case <-ctlFailed:
+			case <-time.After(100 * time.Millisecond):
+			}
+			time.Sleep(30 * time.Millisecond)
+			return nil
+		}
+		hostCheckCtlFence := func(string, uint64) error {
+			ctlFailOnce.Do(func() { close(ctlFailed) })
+			return envelope.New(envelope.CodeFenceMismatch, "simulated ctl fence mismatch")
+		}
+
+		type hOut struct {
+			res lend.HostNegotiateResult
+			err error
+		}
+		hostDone := make(chan hOut, 1)
+		go func() {
+			res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:                   bp.hostBoot,
+				HostPriv:               bp.hostPriv,
+				HostEphPriv:            bp.hostEphPriv,
+				ExpectedCallerPub:      bp.callerSecret.CallerPub,
+				DataDialer:             hostDialer,
+				Direct:                 hostProv,
+				DirectWaitCap:          3 * time.Second,
+				DirectHandshakeTimeout: 2 * time.Second,
+				CheckFence:             hostCheckDataFence,
+				CtlCheckFence:          hostCheckCtlFence,
+				LeaseDL:                bp.leaseDL,
+				CtlDL:                  bp.ctlDL,
+			})
+			if res.Session != nil {
+				_ = res.Session.Close()
+			}
+			hostDone <- hOut{res: res, err: err}
+		}()
+
+		cCtx, cCancel := context.WithTimeout(ctx, 1*time.Second)
+		defer cCancel()
+		sess, cErr := lend.NegotiateCallerSession(cCtx, lend.CallerNegotiateParams{
+			Boot:                   bp.callerBoot,
+			Secret:                 bp.callerSecret,
+			DataDialer:             bp.dataDialer,
+			Direct:                 callerProv,
+			DirectTimeout:          2 * time.Second,
+			DirectHandshakeTimeout: 2 * time.Second,
+			RelayDialTimeout:       500 * time.Millisecond,
+			LeaseDL:                bp.leaseDL,
+			CtlDL:                  bp.ctlDL,
+		})
+		if sess != nil {
+			_ = sess.Close()
+		}
+		ho := <-hostDone
+
+		if ho.err == nil {
+			t.Fatal("expected Host to abort on ctl CodeFenceMismatch, got active session")
+		}
+		if gotCode := envelope.As(ho.err).Code; gotCode != envelope.CodeFenceMismatch {
+			t.Fatalf("host error code = %q (%v), want fence_mismatch", gotCode, ho.err)
+		}
+		if cErr == nil {
+			t.Fatal("expected Caller to fail when Host aborted on ctl CodeFenceMismatch")
+		}
+		if hostRelayDials.Load() != 0 {
+			t.Fatalf("Host ctl fence_mismatch illegally triggered %d relay dials", hostRelayDials.Load())
+		}
+	})
+
+	t.Run("caller_ctl_deadline_aborts_without_relay_dial", func(t *testing.T) {
+		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+		if cerr != nil || herr != nil {
+			t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+		}
+
+		callerNet, hostNet, _, _ := buildVNetRoutedOverlay(t, 5*time.Millisecond, nil)
+		callerProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = callerNet
+				return p2p.NewFilteredNet(cfg)
+			},
+		}
+		hostProv := &p2p.Provider{
+			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+				cfg.BaseNet = hostNet
+				return p2p.NewFilteredNet(cfg)
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Caller's data lane deadline is still live while ctl lane deadline is
+		// already expired -> ctl fails with CodeLeaseExpired and cancels data lane.
+		// pickLaneHandshakeError must preserve CodeLeaseExpired over data's
+		// cancellation so Caller aborts immediately with 0 relay dials.
+		tk := bp.callerBoot.Grant.Ticket
+		expiredCtlDL := tunnel.NewDualDeadline(tk.LeaseID, time.Now().UTC().Add(-1*time.Second), 0, time.Now, nil)
+
+		hostDone := make(chan struct{})
+		go func() {
+			defer close(hostDone)
+			res, _ := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:                   bp.hostBoot,
+				HostPriv:               bp.hostPriv,
+				HostEphPriv:            bp.hostEphPriv,
+				ExpectedCallerPub:      bp.callerSecret.CallerPub,
+				DataDialer:             bp.dataDialer,
+				Direct:                 hostProv,
+				DirectWaitCap:          3 * time.Second,
+				DirectHandshakeTimeout: 2 * time.Second,
+				LeaseDL:                bp.leaseDL,
+				CtlDL:                  bp.ctlDL,
+			})
+			if res.Session != nil {
+				_ = res.Session.Close()
+			}
+		}()
+
+		sess, cErr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:                   bp.callerBoot,
+			Secret:                 bp.callerSecret,
+			DataDialer:             bp.dataDialer,
+			Direct:                 callerProv,
+			DirectTimeout:          2 * time.Second,
+			DirectHandshakeTimeout: 2 * time.Second,
+			LeaseDL:                bp.leaseDL,
+			CtlDL:                  expiredCtlDL,
+		})
+		if sess != nil {
+			_ = sess.Close()
+		}
+		<-hostDone
+
+		if cErr == nil {
+			t.Fatal("expected Caller to abort on ctl CodeLeaseExpired, got active session")
+		}
+		if gotCode := envelope.As(cErr).Code; gotCode != envelope.CodeLeaseExpired {
+			t.Fatalf("caller error code = %q (%v), want lease_expired", gotCode, cErr)
+		}
+		if bp.relayDials.Load() != 0 {
+			t.Fatalf("caller ctl lease_expired illegally triggered %d relay dials", bp.relayDials.Load())
+		}
+	})
+}
+
+// Regression test for G2S3-F2: when Caller presents a wrong Ed25519 certificate
+// to Owner's pinned QUIC server, BOTH Owner and Caller MUST abort promptly with
+// CodeApprovalBindingFailed and 0 relay dials (never falling back as
+// quic_handshake_timeout or lane_handshake_failed).
+func TestE2EWrongCallerEd25519PinAbortsBothSidesWithoutFallback(t *testing.T) {
+	bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+	if cerr != nil || herr != nil {
+		t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+	}
+
+	// Build a rogue Caller TLS config that still pins the real Host key, but
+	// presents a different Ed25519 client key so Owner rejects Caller's pin.
+	_, rogueCallerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueTLS, err := lend.DirectClientTLSConfig(rogueCallerPriv, bp.callerBoot.Grant.HostPubKey, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callerNet, hostNet, _, _ := buildVNetRoutedOverlay(t, 5*time.Millisecond, nil)
+	callerProv := &p2p.Provider{
+		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+			cfg.BaseNet = callerNet
+			return p2p.NewFilteredNet(cfg)
+		},
+		DirectTLSConfigOverride: func(_ string, _ *tls.Config) *tls.Config {
+			return rogueTLS.Clone()
+		},
+	}
+	hostProv := &p2p.Provider{
+		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
+			cfg.BaseNet = hostNet
+			return p2p.NewFilteredNet(cfg)
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	type hOut struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hostDone := make(chan hOut, 1)
+	start := time.Now()
+	go func() {
+		res, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:                   bp.hostBoot,
+			HostPriv:               bp.hostPriv,
+			HostEphPriv:            bp.hostEphPriv,
+			ExpectedCallerPub:      bp.callerSecret.CallerPub,
+			DataDialer:             bp.dataDialer,
+			Direct:                 hostProv,
+			DirectWaitCap:          10 * time.Second,
+			DirectHandshakeTimeout: lend.DefaultDirectHandshakeTimeout,
+			LeaseDL:                bp.leaseDL,
+			CtlDL:                  bp.ctlDL,
+		})
+		if res.Session != nil {
+			_ = res.Session.Close()
+		}
+		hostDone <- hOut{res: res, err: herr}
+	}()
+
+	sess, cErr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot:                   bp.callerBoot,
+		Secret:                 bp.callerSecret,
+		DataDialer:             bp.dataDialer,
+		Direct:                 callerProv,
+		DirectTimeout:          lend.DefaultDirectTimeout,
+		DirectHandshakeTimeout: lend.DefaultDirectHandshakeTimeout,
+		LeaseDL:                bp.leaseDL,
+		CtlDL:                  bp.ctlDL,
+	})
+	if sess != nil {
+		_ = sess.Close()
+	}
+	ho := <-hostDone
+	elapsed := time.Since(start)
+
+	if cErr == nil {
+		t.Fatal("expected Caller to abort on wrong Caller Ed25519 pin, got active session")
+	}
+	if gotCode := envelope.As(cErr).Code; gotCode != envelope.CodeApprovalBindingFailed {
+		t.Fatalf("caller error code = %q (%v), want approval_binding_failed", gotCode, cErr)
+	}
+	if ho.err == nil {
+		t.Fatal("expected Host to abort on wrong Caller Ed25519 pin, got active session")
+	}
+	if gotCode := envelope.As(ho.err).Code; gotCode != envelope.CodeApprovalBindingFailed {
+		t.Fatalf("host error code = %q (%v), want approval_binding_failed", gotCode, ho.err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("TLS pin rejection waited %s (likely hit handshake timeout instead of immediate abort)", elapsed)
+	}
+	if bp.relayDials.Load() != 0 {
+		t.Fatalf("wrong Caller Ed25519 pin illegally triggered %d relay dials", bp.relayDials.Load())
 	}
 }

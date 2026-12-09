@@ -571,8 +571,8 @@ func TestNegotiateSplitBudgetsNearICEExpiryCompletesHandshake(t *testing.T) {
 	if direct.gotCallerHandshake != 400*time.Millisecond {
 		t.Fatalf("EstablishCaller DirectHandshakeTimeout = %s, want 400ms", direct.gotCallerHandshake)
 	}
-	if direct.gotCallerCtxBudget < 450*time.Millisecond || direct.gotCallerCtxBudget > 600*time.Millisecond {
-		t.Fatalf("EstablishCaller ctx remaining = %s, want ~550ms (150ms ICE + 400ms handshake)", direct.gotCallerCtxBudget)
+	if direct.gotCallerCtxBudget <= 550*time.Millisecond || direct.gotCallerCtxBudget > 5*time.Second+50*time.Millisecond {
+		t.Fatalf("EstablishCaller ctx remaining = %s, want bounded by PostAcceptCap (5s) and > 550ms", direct.gotCallerCtxBudget)
 	}
 	if direct.gotHostHandshake != 400*time.Millisecond {
 		t.Fatalf("EstablishHost DirectHandshakeTimeout = %s, want 400ms", direct.gotHostHandshake)

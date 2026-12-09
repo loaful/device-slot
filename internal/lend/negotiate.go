@@ -345,18 +345,30 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	}
 
 	directStart := time.Now()
-	directBudget := budgets.DirectTotal
-	if rem := remainingPostAccept(); rem <= 0 {
+	directDeadline := postAcceptDeadline
+	if p.LeaseDL != nil {
+		lrem := p.LeaseDL.Remaining()
+		if lrem <= 0 {
+			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before direct attempt", tk.LeaseID)
+		}
+		if leaseEnd := time.Now().Add(lrem); leaseEnd.Before(directDeadline) {
+			directDeadline = leaseEnd
+		}
+	}
+	if time.Until(directDeadline) <= 0 {
 		if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before direct attempt", tk.LeaseID)
 		}
 		return nil, envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before direct attempt")
-	} else if rem < directBudget {
-		directBudget = rem
 	}
-	sigCtx, cancelSig := context.WithDeadline(ctx, postAcceptDeadline)
+	sigCtx, cancelSig := context.WithDeadline(ctx, directDeadline)
 	defer cancelSig()
-	directCtx, cancelDirect := context.WithTimeout(ctx, directBudget)
+	// Bind directCtx strictly to min(postAcceptDeadline, leaseDeadline) rather
+	// than budgets.DirectTotal: EstablishCaller enforces budgets.ICETimeout and
+	// budgets.HandshakeTimeout separately, so directCtx expiry ALWAYS means an
+	// outer deadline/cancellation (lease expiry, post-Accept cap, or caller
+	// cancel) and must abort rather than fall back to relay (G2S3-F5).
+	directCtx, cancelDirect := context.WithDeadline(ctx, directDeadline)
 	directRes, directErr := p.Direct.EstablishCaller(directCtx, DirectAttemptParams{
 		Token:                  p.Boot.Token,
 		Signaling:              p.Boot.Signaling,
@@ -425,11 +437,17 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	fbErr, isReachability := AsDirectFallbackError(directErr)
 	if !isReachability {
 		// Security, pin, binding, fence, deadline, policy, or signaling failure:
-		// NEVER fall back to relay. Normalize bare context cancellation/timeout
-		// to CodeLeaseExpired when the lease deadline has crossed.
+		// NEVER fall back to relay. Map outer deadline exhaustion cleanly to
+		// CodeLeaseExpired or CodeBrokerUnreachable (never bare DeadlineExceeded).
 		if p.LeaseDL != nil && p.LeaseDL.IsExpired() &&
 			(errors.Is(directErr, context.DeadlineExceeded) || errors.Is(directErr, context.Canceled)) {
 			return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired during direct attempt", tk.LeaseID)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(directErr, context.DeadlineExceeded) && remainingPostAccept() <= 0 {
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded during direct attempt")
 		}
 		return nil, directErr
 	}
@@ -684,7 +702,17 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		}
 	}
 
-	waitCtx, cancelWait := context.WithTimeout(ctx, waitCap)
+	waitDeadline := postAcceptDeadline
+	if p.LeaseDL != nil {
+		if lrem := p.LeaseDL.Remaining(); lrem <= 0 {
+			attr := mergePathAttribution(nil, time.Since(negotiateStart), 0, 0, 0, "")
+			return HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseExpired, OwnerAttribution: &attr},
+				envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before path commit", tk.LeaseID)
+		} else if leaseEnd := time.Now().Add(lrem); leaseEnd.Before(waitDeadline) {
+			waitDeadline = leaseEnd
+		}
+	}
+	waitCtx, cancelWait := context.WithDeadline(ctx, waitDeadline)
 	defer cancelWait()
 
 	// Single reader goroutine on /v1/lend signaling demultiplexing
@@ -888,6 +916,14 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 				setupDur = directResSess.SetupDuration()
 				_ = directResSess.Close()
 			}
+			if isNonReachabilityHostDirectErr(directResErr, directCanceledByHost.Load()) {
+				cause := tunnel.CausePathNegotiationLost
+				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+					cause = tunnel.CauseExpired
+				}
+				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, SetupDuration: setupDur, OwnerAttribution: &attr}, directResErr
+			}
 			cause := tunnel.CausePathNegotiationLost
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				cause = tunnel.CauseExpired
@@ -911,11 +947,15 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 				_ = directResSess.Close()
 			}
 			cause := tunnel.CausePathNegotiationLost
+			errOut := waitCtx.Err()
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				cause = tunnel.CauseExpired
+				errOut = envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before path commit", tk.LeaseID)
+			} else if ctx.Err() == nil && errors.Is(errOut, context.DeadlineExceeded) {
+				errOut = envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before path commit")
 			}
 			attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
-			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, SetupDuration: setupDur, OwnerAttribution: &attr}, waitCtx.Err()
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, SetupDuration: setupDur, OwnerAttribution: &attr}, errOut
 		}
 	}
 
