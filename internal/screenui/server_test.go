@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +28,9 @@ type fakeScreenSock struct {
 	path   string
 	ln     net.Listener
 	rights string
+	// stall makes the fake stop reading after its hello, like a host busy
+	// on a remote round trip.
+	stall atomic.Bool
 
 	mu     sync.Mutex
 	inputs []map[string]any
@@ -80,6 +85,10 @@ func (f *fakeScreenSock) serve(c net.Conn) {
 		"protocol": "device-slot-screen/1", "rights": f.rights, "codec": "h264",
 		"epoch": 1, "width": 320, "height": 240,
 	}); err != nil {
+		return
+	}
+	if f.stall.Load() {
+		time.Sleep(8 * time.Second)
 		return
 	}
 	var hdr [4]byte
@@ -508,5 +517,101 @@ func TestStreamLimitAndCloseTearsDown(t *testing.T) {
 func TestStartRequiresAbsoluteSocketPath(t *testing.T) {
 	if _, err := Start(Config{SocketPath: "screen.sock"}); err == nil {
 		t.Fatal("relative socket path accepted")
+	}
+}
+
+// setTimeouts shortens the socket deadlines for one test.
+func setTimeouts(t *testing.T, read, write, host time.Duration) {
+	t.Helper()
+	r, w, h := httpReadTimeout, httpWriteTimeout, hostWriteTimeout
+	httpReadTimeout, httpWriteTimeout, hostWriteTimeout = read, write, host
+	t.Cleanup(func() { httpReadTimeout, httpWriteTimeout, hostWriteTimeout = r, w, h })
+}
+
+func TestStalledHTTPClientIsDisconnected(t *testing.T) {
+	setTimeouts(t, 300*time.Millisecond, 300*time.Millisecond, hostWriteTimeout)
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	// A refused request that promises a body it never sends: the server must
+	// not keep the socket (and a goroutine) waiting for it.
+	c, err := net.Dial("tcp4", srv.Host())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := io.WriteString(c, "POST /api/session HTTP/1.1\r\nHost: "+srv.Host()+"\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{"); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	start := time.Now()
+	_, err = io.Copy(io.Discard, c)
+	if err != nil {
+		t.Fatalf("connection still open after %v: %v", time.Since(start), err)
+	}
+}
+
+func TestWebSocketOutlivesHTTPDeadlines(t *testing.T) {
+	setTimeouts(t, 200*time.Millisecond, 200*time.Millisecond, hostWriteTimeout)
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	token := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if typ, _ := readRecord(ctx, t, c); typ != recordHello {
+		t.Fatalf("first record type %d", typ)
+	}
+	time.Sleep(600 * time.Millisecond) // well past both HTTP deadlines
+	sendRecord(ctx, t, c, recordControl, map[string]any{"op": "echo", "nonce": 7})
+	if typ, body := readRecord(ctx, t, c); typ != recordAck || fmt.Sprint(body["echo_nonce"]) != "7" {
+		t.Fatalf("echo after HTTP deadlines: %d %v", typ, body)
+	}
+}
+
+func TestStalledScreenSockFreesStreamSlot(t *testing.T) {
+	setTimeouts(t, httpReadTimeout, httpWriteTimeout, 300*time.Millisecond)
+	fake := startFakeScreenSock(t, "interact")
+	fake.stall.Store(true)
+	srv := startServer(t, fake.path)
+	token := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ, _ := readRecord(ctx, t, c); typ != recordHello {
+		t.Fatalf("first record type %d", typ)
+	}
+	// Fill the AF_UNIX buffer with large input records the host never reads,
+	// then drop the tab.
+	pad := strings.Repeat("x", 60*1024)
+	for i := 1; i <= 32; i++ {
+		var buf bytes.Buffer
+		_ = writeRecord(&buf, recordInput, map[string]any{"id": i, "epoch": 1, "op": "text", "text": pad})
+		wctx, wcancel := context.WithTimeout(ctx, time.Second)
+		err := c.Write(wctx, websocket.MessageBinary, buf.Bytes())
+		wcancel()
+		if err != nil {
+			break // the bridge stopped reading: the AF_UNIX buffer is full
+		}
+	}
+	_ = c.CloseNow()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.mu.Lock()
+		n := len(srv.streams)
+		srv.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d stream(s) still held by a stalled screen.sock after the tab left", n)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

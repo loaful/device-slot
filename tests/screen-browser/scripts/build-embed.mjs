@@ -29,6 +29,11 @@ const result = await build({
   write: false,
   metafile: true,
   logLevel: "warning",
+  // Pin the TypeScript options esbuild honours here instead of discovering
+  // tsconfig.json, so every input that shapes app.js is in this hashed
+  // script or in the manifest below (paths/baseUrl in a tsconfig would
+  // otherwise change resolution without changing any hashed file).
+  tsconfigRaw: { compilerOptions: { useDefineForClassFields: true } },
 });
 if (result.outputFiles.length !== 1) {
   throw new Error(`expected exactly one esbuild output, got ${result.outputFiles.length}`);
@@ -41,13 +46,14 @@ const outputs = new Map([
 ]);
 
 // Repository-owned inputs: every bundled file outside node_modules, the HTML
-// and CSS shell, the lockfile pinning esbuild and the decoder, and this script.
+// and CSS shell, the package manifest and lockfile (resolution fields and the
+// pinned esbuild/decoder versions), and this script.
 const inputPaths = new Set(
   Object.keys(result.metafile.inputs)
     .filter((p) => !p.split("/").includes("node_modules"))
     .map((p) => rel(path.resolve(pkgDir, p))),
 );
-for (const p of ["src/ui/index.html", "src/ui/app.css", "package-lock.json", "scripts/build-embed.mjs"]) {
+for (const p of ["src/ui/index.html", "src/ui/app.css", "package.json", "package-lock.json", "scripts/build-embed.mjs"]) {
   inputPaths.add(rel(path.join(pkgDir, p)));
 }
 

@@ -690,3 +690,43 @@ test(
     }
   },
 );
+
+test(
+  "screen ui page for a view-rights screen.sock sends no input when clicked",
+  { timeout: 45_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("view");
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+      // Count every input record the page puts on the wire.
+      let outgoingInputs = 0;
+      page.on("websocket", (ws) => {
+        ws.on("framesent", (f) => {
+          const p = f.payload;
+          const bytes = typeof p === "string" ? Buffer.from(p) : p;
+          if (bytes.length >= 5 && bytes[4] === 0x03) outgoingInputs++;
+        });
+      });
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => window.__dsScreen?.getState().hello?.rights === "view", null, { timeout: 15_000 });
+      await page.waitForSelector("#screen-display");
+      const box = (await page.locator("#screen-display").boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.move(box.x + 10, box.y + 10);
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(outgoingInputs, 0, "a view page must not send input records");
+      const st = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(st.lastInputAck, null);
+      assert.deepEqual(harness.events, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) await harness.stop();
+    }
+  },
+);

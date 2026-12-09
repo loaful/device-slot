@@ -693,12 +693,16 @@ class ReferenceScreenConsumer {
 
   #bindPointerInput(el: HTMLElement): void {
     const activePointers = new Set<number>();
+    // A view-rights session is read-only in the page too: no capture, no
+    // pointer state, no input records (the bridge and host refuse them anyway).
+    const inputAllowed = (): boolean =>
+      this.#hello?.rights === "interact" || this.#hello?.rights === "debug";
 
     const sendTouch = (
       ev: PointerEvent,
       action: "down" | "move" | "up" | "cancel",
     ): void => {
-      if (!this.#hello || this.#ws.readyState !== WebSocket.OPEN) return;
+      if (!this.#hello || !inputAllowed() || this.#ws.readyState !== WebSocket.OPEN) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
@@ -730,6 +734,7 @@ class ReferenceScreenConsumer {
     };
 
     el.addEventListener("pointerdown", (ev) => {
+      if (!inputAllowed()) return;
       ev.preventDefault();
       activePointers.add(ev.pointerId);
       try {

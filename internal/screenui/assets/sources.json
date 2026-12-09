@@ -2,15 +2,16 @@
   "generator": "tests/screen-browser/scripts/build-embed.mjs",
   "inputs": {
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
-    "tests/screen-browser/scripts/build-embed.mjs": "0cf7c6e503f29815db10702b1095877a7331a2613738d6cbd392c9bdf6faac9e",
-    "tests/screen-browser/src/consumer.ts": "df3cf50c58597ca289cb5a96ed444c86847427235cd175597125c61c338d72cf",
+    "tests/screen-browser/package.json": "927d6b66cd1220fb7d570dbc8cce4a6df028e3693c1782556c14bfeb6c2788b1",
+    "tests/screen-browser/scripts/build-embed.mjs": "86beb092edd83f8a550adebc32db44c0763c891fe97905a35c51048c31f56c3c",
+    "tests/screen-browser/src/consumer.ts": "44d95b4d54a14621a1194cdc643ddc4fd86c9021f078d48ddfebcbbc6d8d4383",
     "tests/screen-browser/src/ui/app.css": "8a069a6dde677b8d7bbbdc9414ec4b5f07ec3d51fa8dfa44e904008e2f976141",
     "tests/screen-browser/src/ui/index.html": "ae579b9ccc3045f069fe957cb3af7d5648109d9c980629b2f0aecb45bbbdd596",
     "tests/screen-browser/src/wire.ts": "a8cd301f47032a83adfb834b8aabf1a210408654d03d37b82280517ff520a958"
   },
   "outputs": {
     "internal/screenui/assets/app.css": "8a069a6dde677b8d7bbbdc9414ec4b5f07ec3d51fa8dfa44e904008e2f976141",
-    "internal/screenui/assets/app.js": "b1e752dd47698f7050d5f5058e3bb7b3b4b0c964a69c2cbb62221adf0a46d05f",
+    "internal/screenui/assets/app.js": "b1001fca03a3be6084e28eaebda0944bcf67596e62e7c11a6d55cbc47020596b",
     "internal/screenui/assets/index.html": "ae579b9ccc3045f069fe957cb3af7d5648109d9c980629b2f0aecb45bbbdd596"
   }
 }

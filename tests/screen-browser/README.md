@@ -35,7 +35,7 @@ The embedded assets must always be built from these sources:
 - `npm run build` rewrites `internal/screenui/assets/` byte-identically from unchanged sources, so `npm run build && git diff --exit-code` proves zero drift.
 - `go test ./internal/screenui` (part of `make gate`, no Node needed) checks `sources.json` against the current sources, the committed assets, and the bytes compiled into the binary.
 
-After editing anything under `src/` (or `package-lock.json`), run `npm run build` and commit `internal/screenui/assets/`.
+After editing anything under `src/` (or `package.json`, `package-lock.json`, `scripts/build-embed.mjs`), run `npm run build` and commit `internal/screenui/assets/`.
 
 ## Running Tests
 
