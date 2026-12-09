@@ -366,10 +366,12 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	}
 	rec.markLaneAuth()
 
-	// Ensure all wave-2 and signaling goroutines exit cleanly before returning
-	// the established session.
+	// Ensure all wave-2, signaling, and handshake contexts are cleaned up
+	// BEFORE tunnel.NewSession starts ctlReadLoop so EstablishCaller returns
+	// immediately once the session is active.
 	iceRes.stopWaves()
 	stopSigReader()
+	cancelHS()
 
 	var closeOnce sync.Once
 	carrierClose := func() error {
@@ -519,6 +521,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	rec.markLaneAuth()
 
 	iceRes.stopWaves()
+	cancelHS()
 
 	var closeOnce sync.Once
 	carrierClose := func() error {
