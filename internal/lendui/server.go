@@ -136,43 +136,47 @@ func deviceSelectionToken(d lend.DeviceOption) string {
 
 // ActiveView describes the currently active lend shown after Grant.
 type ActiveView struct {
-	LeaseID     string      `json:"lease_id"`
-	Serial      string      `json:"serial"`
-	Model       string      `json:"model,omitempty"`
-	Fence       uint64      `json:"fence"`
-	Rights      lend.Rights `json:"rights"`
-	Path        string      `json:"path,omitempty"`
-	StartedAt   string      `json:"started_at"`
-	ExpiresAt   string      `json:"expires_at"`
-	ExpiresUnix int64       `json:"expires_unix"`
-	TTLSec      int         `json:"ttl_sec"`
+	LeaseID          string                `json:"lease_id"`
+	Serial           string                `json:"serial"`
+	Model            string                `json:"model,omitempty"`
+	Fence            uint64                `json:"fence"`
+	Rights           lend.Rights           `json:"rights"`
+	Path             string                `json:"path,omitempty"`
+	FallbackReason   string                `json:"fallback_reason,omitempty"`
+	OwnerAttribution *lend.PathAttribution `json:"owner_attribution,omitempty"`
+	StartedAt        string                `json:"started_at"`
+	ExpiresAt        string                `json:"expires_at"`
+	ExpiresUnix      int64                 `json:"expires_unix"`
+	TTLSec           int                   `json:"ttl_sec"`
 }
 
 // StateSnapshot is the JSON payload returned by GET /api/state and POST mutations.
 type StateSnapshot struct {
-	Version           uint64            `json:"version"`
-	Phase             string            `json:"phase"`
-	NowUnix           int64             `json:"now_unix"`
-	CallerLabel       string            `json:"caller_label"`
-	CallerFingerprint string            `json:"caller_fingerprint"`
-	Broker            string            `json:"broker"`
-	RequestedRights   lend.Rights       `json:"requested_rights"`
-	RequestedTTLSec   int               `json:"requested_ttl_sec"`
-	MaxGrantTTLSec    int               `json:"max_grant_ttl_sec"`
-	EffectiveTTLSec   int               `json:"effective_ttl_sec"`
-	AdvisoryCommand   string            `json:"advisory_command,omitempty"`
-	OfferExpiresAt    string            `json:"offer_expires_at"`
-	OfferExpiresUnix  int64             `json:"offer_expires_unix"`
-	KeepAwakeDefault  bool              `json:"keep_awake_default"`
-	KeepAwakeActive   bool              `json:"keep_awake_active"`
-	KeepAwakeStatus   string            `json:"keep_awake_status,omitempty"`
-	Devices           []DeviceView      `json:"devices"`
-	DiscoveryError    string            `json:"discovery_error,omitempty"`
-	Active            *ActiveView       `json:"active,omitempty"`
-	TerminalCause     string            `json:"terminal_cause,omitempty"`
-	TerminalDetail    string            `json:"terminal_detail,omitempty"`
-	CloseReport       *lend.CloseReport `json:"close_report,omitempty"`
-	EndedAt           string            `json:"ended_at,omitempty"`
+	Version           uint64                `json:"version"`
+	Phase             string                `json:"phase"`
+	NowUnix           int64                 `json:"now_unix"`
+	CallerLabel       string                `json:"caller_label"`
+	CallerFingerprint string                `json:"caller_fingerprint"`
+	Broker            string                `json:"broker"`
+	RequestedRights   lend.Rights           `json:"requested_rights"`
+	RequestedTTLSec   int                   `json:"requested_ttl_sec"`
+	MaxGrantTTLSec    int                   `json:"max_grant_ttl_sec"`
+	EffectiveTTLSec   int                   `json:"effective_ttl_sec"`
+	AdvisoryCommand   string                `json:"advisory_command,omitempty"`
+	OfferExpiresAt    string                `json:"offer_expires_at"`
+	OfferExpiresUnix  int64                 `json:"offer_expires_unix"`
+	KeepAwakeDefault  bool                  `json:"keep_awake_default"`
+	KeepAwakeActive   bool                  `json:"keep_awake_active"`
+	KeepAwakeStatus   string                `json:"keep_awake_status,omitempty"`
+	Devices           []DeviceView          `json:"devices"`
+	DiscoveryError    string                `json:"discovery_error,omitempty"`
+	Active            *ActiveView           `json:"active,omitempty"`
+	TerminalCause     string                `json:"terminal_cause,omitempty"`
+	TerminalDetail    string                `json:"terminal_detail,omitempty"`
+	CloseReport       *lend.CloseReport     `json:"close_report,omitempty"`
+	OwnerAttribution  *lend.PathAttribution `json:"owner_attribution,omitempty"`
+	CallerAttribution *lend.PathAttribution `json:"caller_attribution,omitempty"`
+	EndedAt           string                `json:"ended_at,omitempty"`
 }
 
 type bootEntry struct {
@@ -388,20 +392,36 @@ func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
 		if ttlSec < 0 {
 			ttlSec = 0
 		}
+		var (
+			fbReason  string
+			ownerAttr *lend.PathAttribution
+		)
+		if info.FallbackReason.Valid() {
+			fbReason = string(info.FallbackReason)
+		}
+		if info.OwnerAttribution != nil {
+			cp := info.OwnerAttribution.Sanitized()
+			ownerAttr = &cp
+			if fbReason == "" && cp.FallbackReason != "" {
+				fbReason = string(cp.FallbackReason)
+			}
+		}
 		s.phase = PhaseActive
 		s.keepAwakeActive = keepAwakeActive
 		s.keepAwakeStatus = keepAwakeStatus
 		s.active = &ActiveView{
-			LeaseID:     info.LeaseID,
-			Serial:      info.Serial,
-			Model:       info.Model,
-			Fence:       info.Fence,
-			Rights:      info.Rights,
-			Path:        info.Path,
-			StartedAt:   info.StartedAt.UTC().Format(time.RFC3339),
-			ExpiresAt:   info.ExpiresAt.UTC().Format(time.RFC3339),
-			ExpiresUnix: info.ExpiresAt.UTC().Unix(),
-			TTLSec:      ttlSec,
+			LeaseID:          info.LeaseID,
+			Serial:           info.Serial,
+			Model:            info.Model,
+			Fence:            info.Fence,
+			Rights:           info.Rights,
+			Path:             info.Path,
+			FallbackReason:   fbReason,
+			OwnerAttribution: ownerAttr,
+			StartedAt:        info.StartedAt.UTC().Format(time.RFC3339),
+			ExpiresAt:        info.ExpiresAt.UTC().Format(time.RFC3339),
+			ExpiresUnix:      info.ExpiresAt.UTC().Unix(),
+			TTLSec:           ttlSec,
 		}
 		s.broadcastLocked()
 	}
@@ -571,6 +591,10 @@ func (s *Server) snapshotLocked() StateSnapshot {
 	var actCopy *ActiveView
 	if s.active != nil {
 		c := *s.active
+		if c.OwnerAttribution != nil {
+			cp := c.OwnerAttribution.Sanitized()
+			c.OwnerAttribution = &cp
+		}
 		actCopy = &c
 	}
 	var (
@@ -581,10 +605,22 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		offerExpAt = s.prompt.OfferExpiresAt.UTC().Format(time.RFC3339)
 		offerExpUnix = s.prompt.OfferExpiresAt.UTC().Unix()
 	}
-	var repCopy *lend.CloseReport
+	var (
+		repCopy    *lend.CloseReport
+		ownerAttr  *lend.PathAttribution
+		callerAttr *lend.PathAttribution
+	)
 	if s.closeReport != nil {
-		cp := *s.closeReport
+		cp := s.closeReport.Sanitized()
 		repCopy = &cp
+		if cp.Attribution != nil {
+			oa := cp.Attribution.Sanitized()
+			ownerAttr = &oa
+		}
+		if cp.PeerAttribution != nil {
+			ca := cp.PeerAttribution.Sanitized()
+			callerAttr = &ca
+		}
 	}
 	return StateSnapshot{
 		Version:           s.version,
@@ -609,6 +645,8 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		TerminalCause:     s.terminalCause,
 		TerminalDetail:    s.terminalDetail,
 		CloseReport:       repCopy,
+		OwnerAttribution:  ownerAttr,
+		CallerAttribution: callerAttr,
 		EndedAt:           s.endedAt,
 	}
 }

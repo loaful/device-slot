@@ -2346,3 +2346,261 @@ func TestEmbeddedAssetsMatchSources(t *testing.T) {
 		}
 	}
 }
+
+func TestAttributionSnapshotAndDOMRendering(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	srv, err := lendui.Start(lendui.Config{
+		Prompt: samplePrompt(),
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	launchURL, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootTok := strings.TrimPrefix(launchURL, srv.Origin()+"/#boot=")
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	// Exchange #boot token for in-memory session token.
+	req, _ := http.NewRequest(http.MethodPost, srv.Origin()+"/api/session", strings.NewReader(`{"boot":"`+bootTok+`"}`))
+	req.Header.Set("Origin", srv.Origin())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sessOut)
+	resp.Body.Close()
+	if sessOut.Token == "" {
+		t.Fatal("missing session token")
+	}
+
+	getState := func() lendui.StateSnapshot {
+		sreq, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+		sreq.Header.Set("Origin", srv.Origin())
+		sreq.Header.Set("Sec-Fetch-Site", "same-origin")
+		sreq.Header.Set(lendui.HeaderSessionToken, sessOut.Token)
+		sresp, err := client.Do(sreq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sresp.Body.Close()
+		var snap lendui.StateSnapshot
+		if err := json.NewDecoder(sresp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+
+	ownerAttr := tunnel.PathAttribution{
+		NegotiateMS:     360,
+		DirectAttemptMS: 290,
+		Phases: tunnel.PhaseMilestones{
+			GatherMS:          12,
+			FirstRemoteWaveMS: 25,
+			ICESelectedMS:     90,
+			QUICMS:            180,
+			WSSetupMS:         45,
+			CommitMS:          14,
+		},
+		Candidates: tunnel.CandidateCounts{
+			Collected: tunnel.CandidateFamilyCounts{IPv4: tunnel.CandidateTypeCounts{Host: 2, Srflx: 1}},
+			Sent:      tunnel.CandidateFamilyCounts{IPv4: tunnel.CandidateTypeCounts{Host: 2, Srflx: 1}},
+			Accepted:  tunnel.CandidateFamilyCounts{IPv4: tunnel.CandidateTypeCounts{Host: 1, Srflx: 1}},
+		},
+		SelectedPair: tunnel.SelectedPairAttribution{
+			LocalType:  tunnel.CandidateTypeHost,
+			RemoteType: tunnel.CandidateTypeSrflx,
+			Family:     tunnel.AddrFamilyIPv4,
+		},
+		FallbackReason: tunnel.FallbackQUICHandshakeTimeout,
+	}
+	callerAttr := tunnel.PathAttribution{
+		NegotiateMS:     395,
+		DirectAttemptMS: 310,
+		Phases: tunnel.PhaseMilestones{
+			GatherMS:          18,
+			FirstRemoteWaveMS: 31,
+			ICESelectedMS:     95,
+			QUICMS:            200,
+			WSSetupMS:         52,
+			CommitMS:          16,
+		},
+		Candidates: tunnel.CandidateCounts{
+			Collected: tunnel.CandidateFamilyCounts{IPv4: tunnel.CandidateTypeCounts{Host: 1, Srflx: 1}},
+			Sent:      tunnel.CandidateFamilyCounts{IPv4: tunnel.CandidateTypeCounts{Host: 1, Srflx: 1}},
+			Accepted:  tunnel.CandidateFamilyCounts{IPv4: tunnel.CandidateTypeCounts{Host: 2, Srflx: 1}},
+		},
+		SelectedPair: tunnel.SelectedPairAttribution{
+			LocalType:  tunnel.CandidateTypeSrflx,
+			RemoteType: tunnel.CandidateTypeHost,
+			Family:     tunnel.AddrFamilyIPv4,
+		},
+		FallbackReason: tunnel.FallbackQUICHandshakeTimeout,
+	}
+
+	srv.SetActive(lend.ActiveLendInfo{
+		LeaseID:          "sl-ui-attr",
+		Serial:           "USB-UI-1",
+		Model:            "Pixel_9",
+		Fence:            4,
+		Rights:           lend.RightsDebug,
+		Path:             string(tunnel.PathRelay),
+		FallbackReason:   tunnel.FallbackQUICHandshakeTimeout,
+		OwnerAttribution: &ownerAttr,
+		StartedAt:        now,
+		ExpiresAt:        now.Add(10 * time.Minute),
+	}, lendui.KeepAwakeOff)
+
+	actSnap := getState()
+	if actSnap.Active == nil || actSnap.Active.FallbackReason != string(tunnel.FallbackQUICHandshakeTimeout) {
+		t.Fatalf("active snapshot missing fallback_reason: %+v", actSnap.Active)
+	}
+
+	rep := tunnel.CloseReport{
+		Cause:           tunnel.CauseCallerReleased,
+		Phase:           tunnel.PhaseActive,
+		Path:            tunnel.PathRelay,
+		FallbackReason:  tunnel.FallbackQUICHandshakeTimeout,
+		SetupMS:         45,
+		NegotiateMS:     360,
+		DirectAttemptMS: 290,
+		Attribution:     &ownerAttr,
+		PeerAttribution: &callerAttr,
+	}
+	srv.SetEndedWithReport(lend.CauseCallerReleased, "caller released", now.Add(time.Minute), &rep)
+
+	endSnap := getState()
+	if endSnap.OwnerAttribution == nil || endSnap.CallerAttribution == nil {
+		t.Fatalf("ended snapshot missing separate attributions: owner=%+v caller=%+v", endSnap.OwnerAttribution, endSnap.CallerAttribution)
+	}
+	if endSnap.OwnerAttribution.NegotiateMS != 360 || endSnap.CallerAttribution.NegotiateMS != 395 {
+		t.Fatalf("ended snapshot owner/caller negotiate_ms mismatch: owner=%d caller=%d",
+			endSnap.OwnerAttribution.NegotiateMS, endSnap.CallerAttribution.NegotiateMS)
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping DOM attribution rendering check")
+	}
+	appJS, err := os.ReadFile("assets/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endJSON, err := json.Marshal(endSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actJSON, err := json.Marshal(actSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := fmt.Sprintf(`
+const assert = require("assert");
+const vm = require("vm");
+function makeEl(id) {
+  return {
+    id, hidden: false, disabled: false, textContent: "", className: "",
+    style: {}, children: [], listeners: {},
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    appendChild(c) { this.children.push(c); },
+    focus() {}
+  };
+}
+const ids = [
+  "app","workspace","lang-switch","btn-lang-zh","btn-lang-en","progress-track",
+  "stepper-nav","stepper","step-connect","step-connect-dot","step-connect-label",
+  "step-review","step-review-dot","step-review-label","step-active","step-active-dot",
+  "step-active-label","step-ended","step-ended-dot","step-ended-label",
+  "caller-banner","caller-badge","view-loading","loading-heading","loading-desc",
+  "view-connecting","connecting-heading","connecting-desc","connecting-error",
+  "btn-cancel-connecting","spin-cancel-connecting","label-cancel-connecting",
+  "view-auth-error","auth-error-heading","auth-error-msg","auth-hint-p1","auth-hint-p2","auth-hint-p3",
+  "view-pending","pending-heading","pending-lead","dt-caller","meta-caller",
+  "dt-fp","meta-fp","dt-broker","meta-broker","dt-rights","meta-rights",
+  "dt-deadline","meta-deadline","advisory-block","advisory-label","meta-advisory",
+  "picker-heading","picker-legend","discovery-error","device-list","device-empty",
+  "picker-status","btn-refresh","spin-refresh","label-refresh",
+  "keep-awake","keep-awake-title","keep-awake-desc","consent-text","action-error",
+  "btn-cancel","spin-cancel","label-cancel","btn-deny","spin-deny","label-deny",
+  "btn-grant","spin-grant","label-grant","pending-footnote",
+  "view-granting","granting-heading","granting-desc","granting-error",
+  "btn-stop-granting","spin-stop-granting","label-stop-granting",
+  "view-active","active-heading","countdown-label","active-countdown","active-until",
+  "active-device","dt-active-fp","active-fp","dt-active-rights","active-rights",
+  "dt-active-lease","active-lease","dt-active-path","active-path","dt-active-ka","active-keep-awake","active-error",
+  "btn-stop","spin-stop","label-stop","active-foot-p1","active-foot-p2",
+  "view-ended","ended-heading","ended-summary","ended-detail","ended-meta",
+  "dt-ended-device","ended-device","dt-ended-cause","ended-cause",
+  "dt-ended-path","ended-path-wrap","ended-path",
+  "dt-ended-timing","ended-timing-wrap","ended-timing",
+  "dt-ended-owner-attr","ended-owner-attr-wrap","ended-owner-attr",
+  "dt-ended-caller-attr","ended-caller-attr-wrap","ended-caller-attr",
+  "dt-ended-at","ended-at","ended-footnote"
+];
+const elements = {};
+for (const id of ids) elements[id] = makeEl(id);
+elements["keep-awake"].parentNode = makeEl("keep-awake-row");
+
+const actSnap = %s;
+const endSnap = %s;
+let pollCount = 0;
+const sandbox = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  document: {
+    readyState: "complete",
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    getElementById: (id) => elements[id] || null,
+    createElement: (tag) => makeEl(tag),
+    addEventListener: () => {}
+  },
+  window: {
+    location: { hash: "#boot=" + "a".repeat(48), pathname: "/" },
+    history: { replaceState: () => {} }
+  },
+  fetch: async (url) => {
+    if (url === "/api/session") {
+      return { ok: true, status: 200, json: async () => ({ token: "tok" }) };
+    }
+    pollCount++;
+    const body = pollCount === 1 ? actSnap : endSnap;
+    return { ok: true, status: 200, json: async () => body };
+  }
+};
+vm.runInNewContext(%q, sandbox);
+setTimeout(() => {
+  assert.strictEqual(elements["ended-path"].textContent, "relay (quic_handshake_timeout)");
+  assert.strictEqual(elements["ended-path-wrap"].hidden, false);
+  assert.ok(elements["ended-timing"].textContent.includes("negotiate=360ms"));
+  assert.ok(elements["ended-timing"].textContent.includes("direct=290ms"));
+  assert.ok(elements["ended-timing"].textContent.includes("setup=45ms"));
+  assert.ok(elements["ended-owner-attr"].textContent.includes("neg=360ms"));
+  assert.ok(elements["ended-owner-attr"].textContent.includes("quic=180ms"));
+  assert.ok(elements["ended-owner-attr"].textContent.includes("pair=host/srflx/ipv4"));
+  assert.ok(elements["ended-caller-attr"].textContent.includes("neg=395ms"));
+  assert.ok(elements["ended-caller-attr"].textContent.includes("quic=200ms"));
+  assert.ok(elements["ended-caller-attr"].textContent.includes("pair=srflx/host/ipv4"));
+  // Switch to English and check labels update cleanly.
+  for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
+  assert.strictEqual(elements["dt-ended-owner-attr"].textContent, "Owner attribution");
+  assert.strictEqual(elements["dt-ended-caller-attr"].textContent, "Caller attribution");
+  process.exit(0);
+}, 250);
+`, string(actJSON), string(endJSON), string(appJS))
+
+	cmd := exec.Command(nodePath, "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node DOM attribution test failed: %v\n%s", err, string(out))
+	}
+}

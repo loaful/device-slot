@@ -327,6 +327,12 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if res.CloseReport != nil {
 		ev["close_report"] = res.CloseReport
 	}
+	if res.OwnerAttribution != nil {
+		ev["owner_attribution"] = res.OwnerAttribution
+	}
+	if res.CallerAttribution != nil {
+		ev["caller_attribution"] = res.CallerAttribution
+	}
 	if res.CleanupError != "" {
 		ev["cleanup_error"] = res.CleanupError
 	}
