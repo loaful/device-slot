@@ -1,0 +1,243 @@
+{
+  "version": "v0.5.0-rc1",
+  "base_main_commit": "9f9be6273ebea4e1658990c515f6e44738ade883",
+  "acceptance_code_commit": "1bd40ee",
+  "binary": {
+    "go": "go1.27.4",
+    "cgo_enabled": 0,
+    "target": "darwin/arm64",
+    "stripped_bytes": 14603298,
+    "size_cap_bytes": 14618162,
+    "sha256": "0925385a96974e1af9a94851fc37af0b34f4a337790599a3600ae81acccc5e2c"
+  },
+  "devices": {
+    "physical_phone": {
+      "android_api": 33,
+      "abi": "arm64-v8a",
+      "physical_resolution": "1080x2400",
+      "stream_resolution_direct": "864x1920",
+      "stream_resolution_relay": "460x1024",
+      "display_refresh_ms": 8.33,
+      "motion_bitstream_3s": {
+        "i_frames": 2,
+        "p_frames": 178,
+        "b_frames": 0
+      }
+    },
+    "emulator": {
+      "android_api": 36,
+      "abi": "arm64-v8a",
+      "physical_resolution": "720x1280",
+      "motion_bitstream_3s": {
+        "i_frames": 1,
+        "p_frames": 187,
+        "b_frames": 0
+      }
+    }
+  },
+  "s2_peer_isolation": {
+    "verdict": "proven_both_devices",
+    "view_keyframe_mode": "host_control_reset_video",
+    "fallback_triggered": false,
+    "physical_phone": {
+      "proc_mount_hidepid": "hidepid=2,gid=3009",
+      "selinux_mode": "Enforcing",
+      "cil_untrusted_app_to_shell_connectto_rules": 0,
+      "live_untrusted_app_proc_probe": "ENOENT_NOT_VISIBLE",
+      "live_untrusted_app_abstract_connectto": "DENIED:IOException:Permission denied"
+    },
+    "emulator": {
+      "proc_mount_hidepid": "hidepid=invisible,gid=3009",
+      "selinux_mode": "Enforcing",
+      "live_untrusted_app_proc_probe": "ENOENT_NOT_VISIBLE",
+      "live_untrusted_app_abstract_connectto": "DENIED:IOException:Permission denied",
+      "selinux_avc_denied_connectto_observed": true
+    }
+  },
+  "direct_lan": {
+    "grant_approval": "human_browser_click",
+    "committed_path": "direct_lan",
+    "worker_active_channels": 0,
+    "n": 25,
+    "misses": 0,
+    "timeouts": 0,
+    "t2df_p50_ms": 61.53,
+    "t2df_p95_ms": 65.63,
+    "t2df_max_ms": 74.14,
+    "control_ack_p95_ms": 7.64,
+    "echo_rtt_p50_ms": 6.61,
+    "gate_p95_ms": 200
+  },
+  "direct_lan_busy": {
+    "committed_path": "direct_lan",
+    "n": 25,
+    "misses": 0,
+    "timeouts": 0,
+    "t2df_p50_ms": 66.25,
+    "t2df_p95_ms": 84.12,
+    "degradation_p95_ms": 18.49,
+    "gate_degradation_p95_ms": 100,
+    "concurrent_bulk_install": {
+      "apk_bytes": 214966682,
+      "apk_mib": 205.01,
+      "sha256_prefix": "c5976bf35e39",
+      "hash_match": true,
+      "exit_code": 0,
+      "elapsed_s": 20.55,
+      "logcat_total_lines": 21641,
+      "logcat_5s_buckets_active": 5,
+      "logcat_5s_buckets_total": 5
+    }
+  },
+  "relay": {
+    "grant_approval": "operator_authorized_ego_browser",
+    "committed_path": "relay",
+    "fallback_reason": "forced_relay",
+    "n": 30,
+    "misses": 0,
+    "timeouts": 0,
+    "t2df_p50_ms": 385.06,
+    "t2df_p95_ms": 416.93,
+    "t2df_max_ms": 573.37,
+    "control_ack_p50_ms": 337.06,
+    "control_ack_p95_ms": 367.7,
+    "echo_rtt_p50_ms": 339.24,
+    "echo_rtt_p95_ms": 356.95,
+    "gate_p95_ms": 589.24,
+    "overhead_over_echo_p95_ms": 77.69,
+    "initial_run_note": "Grant A2 initial 25-tap run measured p50=381.02ms / p95=1238.4ms (echo RTT p50=333.21ms) due to harness blocking synchronously on touch-up ack over WAN RTT; Grant A2b (30 taps, async touch-up) measured p50=385.06ms / p95=416.93ms / max=573.37ms with 0 misses and final_epoch=1."
+  },
+  "recovery_p95_ms": 784.58,
+  "recovery_detail": {
+    "gate_ms": 1000,
+    "relay_10_trials": {
+      "n": 10,
+      "timeouts": 0,
+      "p50_ms": 714.23,
+      "p95_ms": 784.58,
+      "max_ms": 784.58
+    },
+    "local_phone_10_trials": {
+      "n": 10,
+      "timeouts": 0,
+      "p50_ms": 152.56,
+      "p95_ms": 160.43,
+      "max_ms": 160.43
+    },
+    "direct_lan_initial_trial": {
+      "n_succeeded": 1,
+      "timeouts": 9,
+      "succeeded_ms": 708.41,
+      "note": "Harness reused one shot connection across 10 trials; fresh-client screen shot --fresh trials succeeded 10/10 locally (160.43ms p95) and over relay (784.58ms p95). Measures RESET_VIDEO fresh-epoch recovery rather than mid-stream packet drop injection."
+    }
+  },
+  "freshness": {
+    "direct_backlog_p50_ms": 0.0,
+    "direct_backlog_p95_ms": 15.03,
+    "direct_valid_frames": 863,
+    "direct_gate_p95_ms": 150,
+    "relay_backlog_p50_ms": 0.0,
+    "relay_backlog_p95_ms": 5.25,
+    "relay_valid_frames": 373,
+    "relay_gate_p95_ms": 250
+  },
+  "static_screen": {
+    "direct_8s_video_pkts": 47,
+    "direct_8s_video_bytes": 37952,
+    "relay_8s_video_pkts": 0,
+    "relay_8s_video_bytes": 0
+  },
+  "relay_30min_budget": {
+    "duration_ms": 1798746,
+    "duration_min": 29.98,
+    "workload": "continuous_60fps_source_20fps_relay_motion",
+    "screen_tx_frames": 34872,
+    "screen_rx_frames": 13106,
+    "total_frames": 47978,
+    "frame_cap": 200000,
+    "frame_cap_pct": 23.99,
+    "screen_tx_bytes": 29329600,
+    "screen_rx_bytes": 403968,
+    "total_bytes": 29733568,
+    "byte_cap": 1073741824,
+    "byte_cap_pct": 2.77,
+    "screen_budget_hit": false,
+    "gate_cap_pct": 30.0
+  },
+  "browser_b": {
+    "renderer_kind": "insertable-stream-video",
+    "gate_p95_ms": 250,
+    "emulator_marker_p50_ms": 40.3,
+    "emulator_marker_p95_ms": 45.5,
+    "emulator_marker_max_ms": 46.8,
+    "emulator_n": 24,
+    "emulator_misses": 1,
+    "emulator_timeouts": 1,
+    "emulator_echo_rtt_p50_ms": 0.2,
+    "emulator_raf_callbacks": 0,
+    "phone_marker_p50_ms": 52.1,
+    "phone_marker_p95_ms": 67.6,
+    "phone_marker_max_ms": 67.6,
+    "phone_n": 21,
+    "phone_misses": 4,
+    "phone_timeouts": 4,
+    "phone_echo_rtt_p50_ms": 0.2,
+    "phone_raf_callbacks": 0
+  },
+  "share_b_remote": {
+    "target": "emulator_api_36",
+    "committed_path": "direct_lan",
+    "rights": "interact",
+    "n": 25,
+    "misses": 0,
+    "timeouts": 0,
+    "t2df_p50_ms": 56.1,
+    "t2df_p95_ms": 66.33,
+    "t2df_max_ms": 72.31,
+    "control_ack_p50_ms": 5.92,
+    "control_ack_p95_ms": 9.45,
+    "echo_rtt_p50_ms": 4.82,
+    "stdin_eof_teardown_ms": 2311.6,
+    "leftover_jars": 0,
+    "leftover_processes": 0
+  },
+  "revoke": {
+    "grant_approval": "operator_authorized_ego_browser",
+    "cause": "owner_revoked",
+    "committed_path": "direct_lan",
+    "host_writes_after_barrier": 0,
+    "taps_before_stop": 42,
+    "screen_tx_frames": 616,
+    "screen_rx_frames": 165
+  },
+  "teardown": {
+    "leftover_processes": 0,
+    "leftover_jars": 0,
+    "fast_cleanup_unpark_ms": 671,
+    "emulator_teardown_ms": 2217,
+    "share_stdin_eof_teardown_ms": 2311.6,
+    "gate_ms": 3000
+  },
+  "optical_c2g_evidence_only": {
+    "gating": false,
+    "external_high_speed_camera_attached": false,
+    "physical_phone_display_refresh_ms": 8.33,
+    "profiles": {
+      "direct_lan": {
+        "t2df_p50_ms": 61.53,
+        "display_vsync_period_ms": 8.33,
+        "estimated_glass_pipeline_note": "T2DF measures Caller input dispatch to decoded frame. Physical phone display refresh period is 8.33 ms (120 Hz); Client display scanout and end-to-end optical glass timing require an external optical photodiode/high-speed camera rig, which was not attached. Recorded strictly as non-gating evidence."
+      },
+      "relay": {
+        "t2df_p50_ms": 385.06,
+        "display_vsync_period_ms": 8.33,
+        "estimated_glass_pipeline_note": "T2DF dominated by 339.24 ms authenticated WAN echo RTT; glass refresh period is 8.33 ms (non-gating evidence)."
+      },
+      "browser_b_phone": {
+        "pointer_to_displayed_marker_p50_ms": 52.1,
+        "display_vsync_period_ms": 8.33,
+        "estimated_glass_pipeline_note": "Measured via native requestVideoFrameCallback presentation time in Chromium (non-gating optical note)."
+      }
+    }
+  }
+}

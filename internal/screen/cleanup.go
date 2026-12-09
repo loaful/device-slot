@@ -55,13 +55,13 @@ func matchProcSnippet(procRoot, jarPath, scidHex string) string {
 			"is_target_proc() { "+
 			"pid=\"$1\"; "+
 			"[ \"$pid\" = \"$$\" ] && return 1; "+
-			"c=$(tr '\\0' '\\n' < \"$PROC/$pid/cmdline\" 2>/dev/null) || return 1; "+
+			"c=$(cat \"$PROC/$pid/cmdline\" 2>/dev/null | tr '\\0' '\\n') || return 1; "+
 			"[ -n \"$c\" ] || return 1; "+
 			"argv0=${c%%%%\"$NL\"*}; "+
 			"case \"$argv0\" in app_process|app_process32|app_process64|*/app_process|*/app_process32|*/app_process64) ;; *) return 1 ;; esac; "+
 			"case \"$NL$c$NL\" in *\"$NL$CLS$NL\"*) ;; *) return 1 ;; esac; "+
 			"case \"$NL$c$NL\" in *\"$NL$SCID$NL\"*) ;; *) return 1 ;; esac; "+
-			"if e=$(tr '\\0' '\\n' < \"$PROC/$pid/environ\" 2>/dev/null) && [ -n \"$e\" ]; then "+
+			"if e=$(cat \"$PROC/$pid/environ\" 2>/dev/null | tr '\\0' '\\n') && [ -n \"$e\" ]; then "+
 			"case \"$NL$e$NL\" in *\"$NL\"CLASSPATH=\"$JAR\"\"$NL\"*) ;; *) return 1 ;; esac; "+
 			"fi; "+
 			"return 0; "+
@@ -129,27 +129,27 @@ func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool)
 	matchFn := matchProcSnippet(procRoot, jarPath, scidHex)
 	var mutPart string
 	if mutate {
-		mutPart = "for p in \"$PROC\"/[0-9]*; do " +
-			"pid=${p##*/}; " +
+		mutPart = "for f in $(scan); do " +
+			"pid=${f%%/cmdline}; pid=${pid##*/}; " +
 			"if is_target_proc \"$pid\"; then kill -TERM \"$pid\" 2>/dev/null || true; fi; " +
 			"done; " +
 			"rm -f \"$JAR\" 2>/dev/null || true; " +
-			"for p in \"$PROC\"/[0-9]*; do " +
-			"pid=${p##*/}; " +
+			"for f in $(scan); do " +
+			"pid=${f%%/cmdline}; pid=${pid##*/}; " +
 			"if is_target_proc \"$pid\"; then kill -KILL \"$pid\" 2>/dev/null || true; fi; " +
 			"done; " +
 			"rm -f \"$JAR\" 2>/dev/null || true; "
 	}
-	// Fail closed if /proc is unobservable (cannot read /proc or our own /proc/$$/cmdline).
-	procCheck := "if [ ! -d \"$PROC\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
-		"if [ \"$PROC\" = '/proc' ] && ! tr '\\0' '\\n' < \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; "
+	// Fail closed if /proc is unobservable or grep -a -l -F is unavailable/broken.
+	procCheck := "if [ ! -d \"$PROC\" ] || ! command -v grep >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
+		"if [ \"$PROC\" = '/proc' ] && ! grep -a -l -F '' \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
+		"scan() { grep -a -l -F 'app_process' \"$PROC\"/[0-9]*/cmdline 2>/dev/null || true; }; "
 	cmd := fmt.Sprintf(
 		"%s"+procCheck+
 			"%s"+
 			"FOUND=''; "+
-			"for p in \"$PROC\"/[0-9]*; do "+
-			"[ -d \"$p\" ] || continue; "+
-			"pid=${p##*/}; "+
+			"for f in $(scan); do "+
+			"pid=${f%%/cmdline}; pid=${pid##*/}; "+
 			"if is_target_proc \"$pid\"; then FOUND=\"$FOUND $pid\"; fi; "+
 			"done; "+
 			"JAR_EXISTS=0; [ -e \"$JAR\" ] && JAR_EXISTS=1; "+
