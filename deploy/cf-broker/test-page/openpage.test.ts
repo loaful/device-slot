@@ -85,8 +85,15 @@ function load(hash: string, search: string, opts?: LoadOptions) {
     spinner: makeEl({ hidden: true }),
     "status-text": makeEl(),
     "lead-text": makeEl(),
-    open: makeEl({ hidden: false, href: "#" }),
+    roles: makeEl(),
+    "role-owner-title": makeEl(),
+    "role-owner-desc": makeEl(),
+    "role-caller-title": makeEl(),
+    "role-caller-desc": makeEl(),
+    open: makeEl({ hidden: false }),
     "hint-p1": makeEl(),
+    "hint-p2-pre": makeEl(),
+    "hint-p2-post": makeEl(),
     "hint-p3": makeEl(),
     invalid: makeEl({ hidden: true }),
     "invalid-heading": makeEl(),
@@ -113,13 +120,28 @@ function load(hash: string, search: string, opts?: LoadOptions) {
       navigations.push(v);
     },
   };
+  const forbiddenStorage = (name: string) =>
+    new Proxy({}, {
+      get(_t, prop) {
+        throw new Error(`${name}.${String(prop)} must not be touched`);
+      },
+      set(_t, prop) {
+        throw new Error(`${name}.${String(prop)} must not be touched`);
+      },
+    });
   const navigator = {
     language: opts?.language ?? "en-US",
     languages: opts?.languages ?? (opts?.language ? [opts.language] : ["en-US"]),
+    sendBeacon() {
+      throw new Error("navigator.sendBeacon must not be called");
+    },
   };
   const window = {
     location,
     navigator,
+    localStorage: forbiddenStorage("localStorage"),
+    sessionStorage: forbiddenStorage("sessionStorage"),
+    indexedDB: forbiddenStorage("indexedDB"),
     history: { replaceState: (_s: unknown, _t: string, url: string) => replaced.push(url) },
     addEventListener(ev: string, fn: () => void) {
       (winListeners[ev] = winListeners[ev] || []).push(fn);
@@ -129,6 +151,12 @@ function load(hash: string, search: string, opts?: LoadOptions) {
     documentElement: { lang: "en" },
     hidden: false,
     visibilityState: "visible",
+    get cookie(): string {
+      throw new Error("document.cookie must not be read");
+    },
+    set cookie(_v: string) {
+      throw new Error("document.cookie must not be written");
+    },
     getElementById: (id: string) => {
       const el = elements[id];
       if (!el) throw new Error(`no element ${id}`);
@@ -146,10 +174,20 @@ function load(hash: string, search: string, opts?: LoadOptions) {
   const clearTimeoutFn = (id: number) => {
     timers.delete(id);
   };
+  const forbiddenCall = (name: string) => () => {
+    throw new Error(`${name} must not be called`);
+  };
   const ctx: Record<string, unknown> = {
     window,
     document,
     navigator,
+    fetch: forbiddenCall("fetch"),
+    XMLHttpRequest: forbiddenCall("XMLHttpRequest"),
+    WebSocket: forbiddenCall("WebSocket"),
+    EventSource: forbiddenCall("EventSource"),
+    localStorage: window.localStorage,
+    sessionStorage: window.sessionStorage,
+    indexedDB: window.indexedDB,
     setTimeout: setTimeoutFn,
     clearTimeout: clearTimeoutFn,
   };
@@ -166,9 +204,18 @@ function load(hash: string, search: string, opts?: LoadOptions) {
       timers.clear();
       for (const [, t] of entries) t.fn();
     },
+    triggerLoad() {
+      for (const fn of docListeners.DOMContentLoaded ?? []) fn();
+      for (const fn of winListeners.load ?? []) fn();
+    },
     triggerVisibilityHidden() {
       document.hidden = true;
       document.visibilityState = "hidden";
+      for (const fn of docListeners.visibilitychange ?? []) fn();
+    },
+    triggerVisibilityVisible() {
+      document.hidden = false;
+      document.visibilityState = "visible";
       for (const fn of docListeners.visibilitychange ?? []) fn();
     },
     triggerBlur() {
@@ -179,8 +226,12 @@ function load(hash: string, search: string, opts?: LoadOptions) {
 }
 
 describe("/open page script", () => {
-  it("uses no unsafe DOM sinks, enforces light-only theme, and omits em-dashes", () => {
-    for (const sink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("]) {
+  it("uses no unsafe DOM sinks, no network/storage APIs, enforces light-only theme, omits em-dashes, and matches HTML IDs", () => {
+    for (const sink of [
+      "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
+      "fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
+      "localStorage", "sessionStorage", "indexedDB", "document.cookie",
+    ]) {
       expect(SCRIPT).not.toContain(sink);
     }
     expect(OPEN_PAGE_HTML).toContain("color-scheme:light");
@@ -189,6 +240,24 @@ describe("/open page script", () => {
     expect(OPEN_PAGE_HTML).not.toContain("—");
     expect(OPEN_PAGE_HTML).not.toContain("provider url-handler");
     expect(OPEN_PAGE_HTML).not.toContain("device-slot://approve");
+    expect(OPEN_PAGE_HTML.toLowerCase()).not.toContain("http-equiv=\"refresh\"");
+    expect(OPEN_PAGE_HTML).toContain('<button type="button" id="open" class="btn">');
+    expect(OPEN_PAGE_HTML).not.toContain('<a id="open"');
+    expect(OPEN_PAGE_HTML).not.toContain("href=");
+    expect(SCRIPT).not.toContain("openEl.href");
+
+    // Every byId("...") call in the script must reference an id present in the HTML markup.
+    const htmlIds = new Set([...OPEN_PAGE_HTML.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!));
+    const scriptIds = [...SCRIPT.matchAll(/\bbyId\("([^"]+)"\)/g)].map((m) => m[1]!);
+    expect(scriptIds.length).toBeGreaterThan(0);
+    for (const id of scriptIds) {
+      expect(htmlIds.has(id), `HTML missing id="${id}"`).toBe(true);
+    }
+
+    // Fallback copy preserves setup, TTY accept, and direct_url guidance.
+    expect(OPEN_PAGE_HTML).toContain("device-slot lend setup");
+    expect(OPEN_PAGE_HTML).toContain("device-slot lend accept");
+    expect(OPEN_PAGE_HTML).toContain("direct_url");
   });
 
   it("refuses retired v1 approve fragments without opening anything", () => {
@@ -197,29 +266,39 @@ describe("/open page script", () => {
     expect(approvalLink(v1Hash, "")).toBe("");
     const page = load(v1Hash, "");
     expect(page.navigations).toEqual([]);
-    expect(page.elements.open!.href).toBe("#");
+    expect(page.elements.open!.href).toBe("");
+    expect(page.elements.open!.getAttribute("href")).toBeNull();
+    expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.ready!.hidden).toBe(true);
     expect(page.elements.invalid!.hidden).toBe(false);
     expect(page.replaced).toEqual(["/slot/open"]);
+    // Clicking the hidden button in invalid state never navigates.
+    page.elements.open!.click();
+    expect(page.navigations).toEqual([]);
   });
 
-  it("maps valid v2 lend fragments to device-slot://lend and refuses invalid ones", () => {
+  it("maps valid v2 lend fragments to device-slot://lend passively without exposing href in the DOM and refuses invalid ones", () => {
     expect(V2_VECTORS.length).toBeGreaterThanOrEqual(30);
     const { approvalLink } = load("", "");
     for (const v of V2_VECTORS) expect(approvalLink(v.hash, v.search), v.name).toBe(v.link);
 
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
     const page = load(ok.hash, ok.search);
-    expect(page.location.href).toBe(ok.link);
-    expect(page.elements.open!.href).toBe(ok.link);
+    expect(page.navigations).toEqual([]);
+    expect(page.location.href).toBe(`https://broker.test/slot/open${ok.search}${ok.hash}`);
+    expect(page.elements.open!.href).toBe("");
+    expect(page.elements.open!.getAttribute("href")).toBeNull();
+    expect(page.elements.open!.disabled).toBe(false);
     expect(page.elements.ready!.hidden).toBe(false);
     expect(page.elements.invalid!.hidden).toBe(true);
     expect(page.replaced).toEqual(["/slot/open"]);
 
     for (const bad of V2_VECTORS.filter((x) => x.link === "")) {
       const bp = load(bad.hash, bad.search);
+      expect(bp.navigations, bad.name).toEqual([]);
       expect(bp.location.href, bad.name).toBe(`https://broker.test/slot/open${bad.search}${bad.hash}`);
-      expect(bp.elements.open!.href, bad.name).toBe("#");
+      expect(bp.elements.open!.href, bad.name).toBe("");
+      expect(bp.elements.open!.disabled, bad.name).toBe(true);
       expect(bp.elements.ready!.hidden, bad.name).toBe(true);
       expect(bp.elements.invalid!.hidden, bad.name).toBe(false);
       expect(bp.replaced, bad.name).toEqual(["/slot/open"]);
@@ -227,14 +306,20 @@ describe("/open page script", () => {
 
     // S1-2: DOM entry point refuses >512-byte web URLs, percent-encoded paths,
     // and bare '?' query delimiters (where location.search === ""), while still
-    // accepting an independent open_origin within 512 bytes.
+    // accepting an independent open_origin within 512 bytes (passively until click).
     const indep = load(ok.hash, "", { pathname: "/open", href: `https://open.pages.example/open${ok.hash}` });
-    expect(indep.location.href).toBe(ok.link);
+    expect(indep.navigations).toEqual([]);
+    expect(indep.elements.open!.href).toBe("");
     expect(indep.elements.ready!.hidden).toBe(false);
+    indep.elements.open!.click();
+    expect(indep.navigations).toEqual([ok.link]);
 
     const loopbackHTTP = load(ok.hash, "", { pathname: "/slot/open", href: `http://127.0.0.1:9000/slot/open${ok.hash}` });
-    expect(loopbackHTTP.location.href).toBe(ok.link);
+    expect(loopbackHTTP.navigations).toEqual([]);
+    expect(loopbackHTTP.elements.open!.href).toBe("");
     expect(loopbackHTTP.elements.ready!.hidden).toBe(false);
+    loopbackHTTP.elements.open!.click();
+    expect(loopbackHTTP.navigations).toEqual([ok.link]);
 
     const longPath = "/" + "a".repeat(320) + "/open";
     for (const tc of [
@@ -245,42 +330,120 @@ describe("/open page script", () => {
       { name: "cleartext non-loopback http page", pathname: "/slot/open", href: `http://independent.example/slot/open${ok.hash}` },
     ]) {
       const p = load(ok.hash, "", { pathname: tc.pathname, href: tc.href });
+      expect(p.navigations, tc.name).toEqual([]);
       expect(p.location.href, tc.name).toBe(tc.href);
-      expect(p.elements.open!.href, tc.name).toBe("#");
+      expect(p.elements.open!.href, tc.name).toBe("");
+      expect(p.elements.open!.disabled, tc.name).toBe(true);
       expect(p.elements.ready!.hidden, tc.name).toBe(true);
       expect(p.elements.invalid!.hidden, tc.name).toBe(false);
     }
   });
 
-  it("defaults to Simplified Chinese and toggles live between zh and en", () => {
+  it("stays passive across load, blur, visibilitychange, and language switch until the explicit owner button is clicked", () => {
+    const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
+    const page = load(ok.hash, "");
+
+    // Immediate fragment stripping with zero navigations and zero timers.
+    expect(page.replaced).toEqual(["/slot/open"]);
+    expect(page.navigations).toEqual([]);
+    expect(page.timers.size).toBe(0);
+    expect(page.elements.ready!.hidden).toBe(false);
+    expect(page.elements.spinner!.hidden).toBe(true);
+    expect(page.elements["progress-track"]!.hidden).toBe(true);
+    expect(page.elements.open!.disabled).toBe(false);
+
+    // Both roles are clearly explained above the fold and the CTA explicitly names the phone owner.
+    expect(page.elements["role-owner-title"]!.textContent).toBe("手机持有人");
+    expect(page.elements["role-caller-title"]!.textContent).toBe("发起借用的一方");
+    expect(page.elements["role-caller-desc"]!.textContent).toContain("不要点击下方按钮");
+    expect(page.elements.open!.textContent).toContain("我是手机持有人");
+
+    // Firing load, blur, visibilitychange (hidden + visible), and language switches causes ZERO navigations.
+    page.triggerLoad();
+    page.triggerBlur();
+    page.triggerVisibilityHidden();
+    page.triggerVisibilityVisible();
+    page.elements["lang-en"]!.click();
+    expect(page.elements["role-owner-title"]!.textContent).toBe("Phone owner");
+    expect(page.elements["role-caller-title"]!.textContent).toBe("Caller");
+    expect(page.elements["role-caller-desc"]!.textContent).toContain("do not click the button below");
+    expect(page.elements.open!.textContent).toContain("I am the phone owner");
+    page.triggerBlur();
+    page.triggerVisibilityHidden();
+    page.elements["lang-zh"]!.click();
+
+    expect(page.navigations).toEqual([]);
+    expect(page.elements.spinner!.hidden).toBe(true);
+    expect(page.elements["progress-track"]!.hidden).toBe(true);
+    expect(page.elements.open!.disabled).toBe(false);
+    expect(page.elements["status-text"]!.textContent).toBe("device-slot 手机借用邀请");
+
+    // Clicking the explicit owner button triggers EXACTLY ONE device-slot:// navigation.
+    const clickRes = page.elements.open!.click();
+    expect(clickRes.prevented).toBe(true);
+    expect(page.navigations).toEqual([ok.link]);
+    expect(page.navigations).toHaveLength(1);
+    expect(page.elements.open!.disabled).toBe(true);
+    expect(page.elements.spinner!.hidden).toBe(false);
+  });
+
+  it("defaults to Simplified Chinese and toggles live between zh and en in ready, launching, and invalid states", () => {
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
 
-    // Defaults to zh-CN even when browser navigator reports en-US
+    // Defaults to zh-CN even when browser navigator reports en-US, starting passively in ready state.
     const page = load(ok.hash, "", { languages: ["en-US"], language: "en-US" });
+    expect(page.navigations).toEqual([]);
     expect(page.document.documentElement.lang).toBe("zh-CN");
     expect(page.elements["lang-zh"]!.getAttribute("aria-pressed")).toBe("true");
     expect(page.elements["lang-en"]!.getAttribute("aria-pressed")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toContain("正在本机打开 device-slot");
-    expect(page.elements.open!.textContent).toContain("正在打开 device-slot");
+    expect(page.elements["status-text"]!.textContent).toBe("device-slot 手机借用邀请");
+    expect(page.elements.open!.textContent).toBe("我是手机持有人，打开 device-slot 授权");
+    expect(page.elements["hint-p2-post"]!.textContent).toContain("direct_url");
 
-    // Live toggle to EN preserves launching lock, progress bar & spinner
+    // Live toggle to EN in ready state updates all copy with zero navigations.
     page.elements["lang-en"]!.click();
     expect(page.document.documentElement.lang).toBe("en");
     expect(page.elements["lang-en"]!.getAttribute("aria-pressed")).toBe("true");
     expect(page.elements["lang-zh"]!.getAttribute("aria-pressed")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toContain("Opening device-slot");
+    expect(page.elements["status-text"]!.textContent).toBe("device-slot phone-lend invitation");
+    expect(page.elements.open!.textContent).toBe("I am the phone owner, open device-slot to approve");
+    expect(page.elements["hint-p2-post"]!.textContent).toContain("direct_url");
+    expect(page.navigations).toEqual([]);
+
+    // Toggle back to zh cleanly, then click owner button to enter launching state.
+    page.elements["lang-zh"]!.click();
+    expect(page.document.documentElement.lang).toBe("zh-CN");
+    expect(page.navigations).toEqual([]);
+
+    page.elements.open!.click();
+    expect(page.navigations).toEqual([ok.link]);
+    expect(page.elements["status-text"]!.textContent).toContain("正在请求本机打开 device-slot");
+    expect(page.elements.open!.textContent).toContain("正在请求打开 device-slot");
+
+    // Live toggle to EN preserves launching lock, progress bar & spinner without extra navigation.
+    page.elements["lang-en"]!.click();
+    expect(page.document.documentElement.lang).toBe("en");
+    expect(page.elements["status-text"]!.textContent).toContain("Requesting device-slot");
     expect(page.elements.spinner!.hidden).toBe(false);
     expect(page.elements["progress-track"]!.hidden).toBe(false);
+    expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
     expect(page.navigations).toHaveLength(1);
 
-    // Toggle back to zh cleanly
+    // Live toggle back to ZH in launching state preserves zh launching copy, lock, and 1 navigation.
     page.elements["lang-zh"]!.click();
     expect(page.document.documentElement.lang).toBe("zh-CN");
-    expect(page.elements["status-text"]!.textContent).toContain("正在本机打开 device-slot");
+    expect(page.elements["status-text"]!.textContent).toContain("正在请求本机打开 device-slot");
+    expect(page.elements.open!.textContent).toContain("正在请求打开 device-slot");
+    expect(page.elements.spinner!.hidden).toBe(false);
+    expect(page.elements["progress-track"]!.hidden).toBe(false);
+    expect(page.elements.open!.disabled).toBe(true);
+    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
+    expect(page.navigations).toHaveLength(1);
 
-    // Invalid link also defaults to Chinese and toggles to English
+    // Invalid link also defaults to Chinese and toggles to English with zero navigations.
     const invPage = load("", "", { languages: ["en-US"], language: "en-US" });
+    expect(invPage.navigations).toEqual([]);
     expect(invPage.document.documentElement.lang).toBe("zh-CN");
     expect(invPage.elements["invalid-heading"]!.textContent).toBe("链接无效");
     expect(invPage.elements["invalid-text"]!.textContent).toContain("链接不完整或格式无效");
@@ -290,11 +453,19 @@ describe("/open page script", () => {
     expect(invPage.elements["invalid-text"]!.textContent).toContain("incomplete or malformed");
   });
 
-  it("locks the launch control across the full cooldown (including after handoff), ignores stale blur after timeout, and uses accurate v2 handoff copy", () => {
+  it("locks the launch control across the full cooldown (including after handoff), ignores stale blur after timeout, and states launch was requested rather than granted", () => {
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
     const page = load(ok.hash, "");
 
-    // Auto-launch starts in locked launching state with progress bar, spinner, and aria-busy
+    // Passive before explicit owner click.
+    expect(page.navigations).toEqual([]);
+    expect(page.elements["progress-track"]!.hidden).toBe(true);
+    expect(page.elements.spinner!.hidden).toBe(true);
+    expect(page.elements["status-row"]!.getAttribute("aria-busy")).toBe("false");
+    expect(page.elements.open!.disabled).toBe(false);
+
+    // Explicit click starts locked launching state with progress bar, spinner, and aria-busy.
+    page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link]);
     expect(page.elements["progress-track"]!.hidden).toBe(false);
     expect(page.elements.spinner!.hidden).toBe(false);
@@ -302,30 +473,31 @@ describe("/open page script", () => {
     expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
 
-    // Rapid duplicate clicks during cooldown are blocked and trigger zero extra navigations
+    // Rapid duplicate clicks during cooldown are blocked and trigger zero extra navigations.
     const c1 = page.elements.open!.click();
     const c2 = page.elements.open!.click();
     expect(c1.prevented).toBe(true);
     expect(c2.prevented).toBe(true);
     expect(page.navigations).toEqual([ok.link]);
 
-    // After cooldown expires with no handoff, retry control unlocks to ready state
+    // After cooldown expires with no handoff, retry control unlocks to ready state.
     page.flushTimers();
     expect(page.elements["progress-track"]!.hidden).toBe(true);
     expect(page.elements.spinner!.hidden).toBe(true);
     expect(page.elements["status-row"]!.getAttribute("aria-busy")).toBe("false");
     expect(page.elements.open!.disabled).toBe(false);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toBe("准备打开 device-slot");
+    expect(page.elements["status-text"]!.textContent).toBe("device-slot 手机借用邀请");
 
-    // S2 regression: late blur or visibilitychange after a no-handoff timeout must NOT flip ready -> opened
+    // S2 regression: late blur or visibilitychange after a no-handoff timeout must NOT flip ready -> opened.
     page.triggerBlur();
     page.triggerVisibilityHidden();
-    expect(page.elements["status-text"]!.textContent).toBe("准备打开 device-slot");
-    expect(page.elements.open!.textContent).toBe("打开 device-slot");
+    expect(page.elements["status-text"]!.textContent).toBe("device-slot 手机借用邀请");
+    expect(page.elements.open!.textContent).toBe("我是手机持有人，打开 device-slot 授权");
     expect(page.elements.open!.disabled).toBe(false);
+    expect(page.navigations).toEqual([ok.link]);
 
-    // Manual retry triggers exactly one launch and re-locks during cooldown
+    // Manual retry triggers exactly one launch and re-locks during cooldown.
     page.elements.open!.click();
     page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link, ok.link]);
@@ -333,42 +505,53 @@ describe("/open page script", () => {
     expect(page.elements.spinner!.hidden).toBe(false);
     expect(page.elements["progress-track"]!.hidden).toBe(false);
 
-    // S1 regression (visibilitychange path): handoff updates copy to opened while keeping cooldown lock active until timer expires
+    // S1 regression (visibilitychange path): handoff copy states only that launch was requested
+    // and that this page itself never grants access (never stale after local approval),
+    // while keeping cooldown lock active until timer expires.
     page.triggerVisibilityHidden();
     expect(page.timers.size).toBe(1);
     expect(page.elements["progress-track"]!.hidden).toBe(true);
     expect(page.elements.spinner!.hidden).toBe(true);
-    expect(page.elements["status-text"]!.textContent).toBe("已在本地页面打开 device-slot");
-    expect(page.elements["lead-text"]!.textContent).toContain("安全关闭此标签页");
-    expect(page.elements.open!.textContent).toBe("重新打开 device-slot");
+    expect(page.elements["status-text"]!.textContent).toBe("已请求本机打开 device-slot");
+    expect(page.elements["lead-text"]!.textContent).toContain("此页面本身不会授予任何访问权限");
+    expect(page.elements["lead-text"]!.textContent).not.toContain("已在本地页面打开");
+    expect(page.elements["lead-text"]!.textContent).not.toContain("尚未授予");
+    expect(page.elements.open!.textContent).toBe("我是手机持有人，重新打开 device-slot");
     expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
-    // Click BEFORE timer expiry is still blocked
+
+    // Click BEFORE timer expiry is still blocked.
     page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link, ok.link]);
-    // After timer expiry, retry button unlocks while opened copy stays intact
+
+    // After timer expiry, retry button unlocks while launch-requested copy stays intact.
     page.flushTimers();
     expect(page.elements.open!.disabled).toBe(false);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toBe("已在本地页面打开 device-slot");
-    // Toggling to EN in opened state updates v2 opened copy cleanly
+    expect(page.elements["status-text"]!.textContent).toBe("已请求本机打开 device-slot");
+
+    // Toggling to EN in handoff state updates truthful launch-requested copy cleanly.
     page.elements["lang-en"]!.click();
-    expect(page.elements["status-text"]!.textContent).toBe("Opened in the local device-slot page");
-    expect(page.elements["lead-text"]!.textContent).toContain("safely close this tab");
-    expect(page.elements.open!.textContent).toBe("Open device-slot again");
-    // Click AFTER timer expiry triggers one fresh launch and re-locks
+    expect(page.elements["status-text"]!.textContent).toBe("Requested device-slot launch on your Mac");
+    expect(page.elements["lead-text"]!.textContent).toContain("This page itself never grants access");
+    expect(page.elements["lead-text"]!.textContent).not.toContain("has been granted yet");
+    expect(page.elements.open!.textContent).toBe("I am the phone owner, open device-slot again");
+
+    // Click AFTER timer expiry triggers one fresh launch and re-locks.
     page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link, ok.link, ok.link]);
     expect(page.elements.open!.disabled).toBe(true);
 
-    // S1 regression (blur path): blur keeps retry disabled until cooldown expires, then allows retry
+    // S1 regression (blur path): blur keeps retry disabled until cooldown expires, then allows retry.
     const blurPage = load(ok.hash, "");
+    expect(blurPage.navigations).toEqual([]);
+    blurPage.elements.open!.click();
     expect(blurPage.navigations).toEqual([ok.link]);
     expect(blurPage.elements.spinner!.hidden).toBe(false);
     blurPage.triggerBlur();
     expect(blurPage.elements.spinner!.hidden).toBe(true);
     expect(blurPage.elements["progress-track"]!.hidden).toBe(true);
-    expect(blurPage.elements["status-text"]!.textContent).toBe("已在本地页面打开 device-slot");
+    expect(blurPage.elements["status-text"]!.textContent).toBe("已请求本机打开 device-slot");
     expect(blurPage.elements.open!.disabled).toBe(true);
     blurPage.elements.open!.click();
     expect(blurPage.navigations).toEqual([ok.link]);

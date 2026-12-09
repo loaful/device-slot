@@ -81,6 +81,45 @@ func TestOpenPageServesStaticFragmentPage(t *testing.T) {
 	}
 }
 
+func TestOpenPageIsPassiveAndExplainsRoles(t *testing.T) {
+	// Zero network, storage, cookie, meta-refresh, or DOM href-exposure primitives anywhere in the page.
+	for _, forbidden := range []string{
+		"fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
+		"localStorage", "sessionStorage", "indexedDB", "document.cookie",
+		`http-equiv="refresh"`, "onload=", "<a id=\"open\"", "openEl.href", "href=",
+	} {
+		if strings.Contains(strings.ToLower(openPageHTML), strings.ToLower(forbidden)) {
+			t.Fatalf("openpage.html must not contain %q", forbidden)
+		}
+	}
+
+	// Both roles, explicit owner button CTA, and direct_url / TTY fallback copy are present.
+	for _, required := range []string{
+		`<button type="button" id="open" class="btn">`,
+		"手机持有人", "发起借用的一方", "Phone owner", "Caller",
+		"我是手机持有人，打开 device-slot 授权",
+		"I am the phone owner, open device-slot to approve",
+		"device-slot lend setup",
+		"device-slot lend accept",
+		"direct_url",
+		"window.history.replaceState",
+	} {
+		if !strings.Contains(openPageHTML, required) {
+			t.Fatalf("openpage.html missing required passive-page content %q", required)
+		}
+	}
+
+	// Only a single location navigation sink exists, and triggerLaunch is invoked only by the click handler.
+	if n := strings.Count(openPageHTML, "window.location.href ="); n != 1 {
+		t.Fatalf("openpage.html has %d window.location.href assignments, want 1", n)
+	}
+	// Count call sites of triggerLaunch() outside its function definition.
+	withoutDef := strings.Replace(openPageHTML, "function triggerLaunch()", "", 1)
+	if n := strings.Count(withoutDef, "triggerLaunch()"); n != 1 {
+		t.Fatalf("openpage.html calls triggerLaunch() %d times, want exactly 1 (inside #open click handler)", n)
+	}
+}
+
 func TestOpenPageRefusesQueriesWithoutEcho(t *testing.T) {
 	ts := openPageServer(t)
 	for _, q := range []string{"code=ABCD-EFGH-JKMN-PQRS", "x=%3Cscript%3Ealert(1)%3C/script%3E", "v=1&host=h&req=apr-0123456789ab", ""} {
