@@ -571,7 +571,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	var stateDir string
-	if hold {
+	if hold || !grantStdin {
 		stateDir, err = StateDir(env.Legacy, env.Getenv, env.Home)
 		if err != nil {
 			return registry.Result{}, err
@@ -664,6 +664,15 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if err != nil {
 			return registry.Result{}, err
 		}
+
+		// Hold an advisory outgoing-offer flock keyed by SHA-256(rid) in this
+		// state root BEFORE dialing/exposing the lend link so any `lend accept`
+		// in the same state root refuses locally with zero broker dial (D5.2).
+		releaseOutgoingLock, err := lend.AcquireOutgoingOfferLock(ctx, stateDir, sec.RID)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		defer releaseOutgoingLock()
 
 		var emitOnce sync.Once
 		offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
@@ -779,8 +788,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	})
 
 	// Ephemeral short root in /tmp ensures the 0500 per-lease adapter directory
-	// always satisfies macOS's 103-byte AF_UNIX path limit and command mode
-	// never writes into HOME or DEVICE_SLOT_STATE_DIR.
+	// always satisfies macOS's 103-byte AF_UNIX path limit and keeps adapter
+	// sockets out of HOME or DEVICE_SLOT_STATE_DIR.
 	sockRoot, err := os.MkdirTemp("/tmp", "ds-brw-*")
 	if err != nil {
 		_ = remoteSess.Close()

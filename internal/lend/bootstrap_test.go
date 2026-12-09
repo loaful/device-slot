@@ -3077,7 +3077,8 @@ func TestWaitForGrantReentryRetriesTransientBrokerErrors(t *testing.T) {
 			wantCode envelope.Code
 		}{
 			{name: "broker_503", status: http.StatusServiceUnavailable, wantCode: envelope.CodeBrokerUnreachable},
-			{name: "broker_409", status: http.StatusConflict, wantCode: envelope.CodeResourceLocked},
+			{name: "broker_409", status: http.StatusConflict, wantCode: envelope.CodeLendRouteOccupied},
+			{name: "broker_429", status: http.StatusTooManyRequests, wantCode: envelope.CodeBrokerRateLimited},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var dials atomic.Int32

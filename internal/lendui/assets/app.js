@@ -231,10 +231,34 @@
             return "该邀请链接已被消耗，请让对方发送新的链接。";
           }
         },
-        busy: {
-          heading: "中继服务繁忙",
+        lend_route_occupied: {
+          heading: "此邀请已有连接正在处理",
           summary: function () {
-            return "中继服务拒绝了此次连接，请稍后让对方重新发送链接。";
+            return "此邀请已有连接正在处理。若误开，请在误开的授权窗口取消，再用同一条未过期的邀请重试。";
+          }
+        },
+        broker_rate_limited: {
+          heading: "中继服务容量已满或触发限流",
+          summary: function () {
+            return "中继服务当前请求过多或容量已满，请稍等片刻后用同一条未过期的邀请重试。";
+          }
+        },
+        local_duplicate: {
+          heading: "此邀请已在本地打开",
+          summary: function () {
+            return "本机已有另一个 device-slot 授权窗口正在处理这条邀请，请切换到已打开的授权窗口继续。";
+          }
+        },
+        own_invitation: {
+          heading: "这是你创建的邀请",
+          summary: function () {
+            return "这是你创建的邀请，请发给手机持有人，不要在发起借用的电脑上打开。";
+          }
+        },
+        resource_locked: {
+          heading: "本地设备锁暂时不可用",
+          summary: function () {
+            return "本机设备锁正被其他进程持有，请稍后重试。";
           }
         },
         failed: {
@@ -478,10 +502,34 @@
             return "This invitation was already consumed. Ask the caller to send a new link.";
           }
         },
-        busy: {
-          heading: "Relay busy or unavailable",
+        lend_route_occupied: {
+          heading: "Invitation already being handled",
           summary: function () {
-            return "The relay refused this lend connection. Ask the caller to retry with a new link.";
+            return "Another connection is already handling this invitation. If you opened it by mistake, cancel that approval window and retry with the same unexpired invitation.";
+          }
+        },
+        broker_rate_limited: {
+          heading: "Relay at capacity or rate-limited",
+          summary: function () {
+            return "The relay broker is temporarily at capacity or rate-limiting connections. Wait a moment and retry with the same unexpired invitation.";
+          }
+        },
+        local_duplicate: {
+          heading: "Invitation already open locally",
+          summary: function () {
+            return "Another local device-slot approval window is already handling this invitation. Switch to that window to continue.";
+          }
+        },
+        own_invitation: {
+          heading: "This is your own invitation",
+          summary: function () {
+            return "This invitation was created by a running borrow on this machine. Send the link to the phone owner instead of opening it yourself.";
+          }
+        },
+        resource_locked: {
+          heading: "Local device lock temporarily held",
+          summary: function () {
+            return "Another local device-slot process holds the device lock. Retry in a moment.";
           }
         },
         failed: {
@@ -506,7 +554,11 @@
     offer_expired: true,
     tls_pin_failed: true,
     superseded: true,
-    busy: true,
+    lend_route_occupied: true,
+    broker_rate_limited: true,
+    local_duplicate: true,
+    own_invitation: true,
+    resource_locked: true,
     liveness_lost: true,
     path_negotiation_lost: true,
     transport_error: true,
@@ -1589,7 +1641,7 @@
         }
         renderState(st);
         if (currentState && currentState.phase !== "ended" && !ctrl.signal.aborted && !authLost) {
-          setTimeout(tick, 50);
+          tick();
         }
       }).catch(function (err) {
         if (ctrl.signal.aborted || authLost || (currentState && currentState.phase === "ended")) return;

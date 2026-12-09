@@ -1182,6 +1182,13 @@ let grantPayloads = [];
 let scheduled = [];
 let nextTimerId = 1;
 let bootSeq = 0;
+let pendingPollDeferred = null;
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
 
 function jsonResp(status, body) {
   return {
@@ -1208,7 +1215,7 @@ const sandbox = {
   Boolean,
   encodeURIComponent,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
-  setTimeout(fn) { const id = nextTimerId++; scheduled.push({ id, fn }); return id; },
+  setTimeout(fn, ms) { const id = nextTimerId++; scheduled.push({ id, fn, ms }); return id; },
   clearTimeout() {},
   setInterval() { return nextTimerId++; },
   clearInterval() {},
@@ -1233,13 +1240,14 @@ const sandbox = {
       grantPayloads.push(payload);
       return jsonResp(200, { ...basePending, version: 4, phase: "granting" });
     }
-    if (url.startsWith("/api/state")) {
+    if (url === "/api/state") {
       const next = stateQueue.shift();
-      if (!next) throw new Error("unexpected extra /api/state call");
-      if (next.failNetwork) {
-        throw new TypeError("Failed to fetch");
-      }
+      if (!next) throw new Error("unexpected extra initial /api/state call");
       return jsonResp(200, next.body);
+    }
+    if (url.startsWith("/api/state?wait_version=")) {
+      pendingPollDeferred = deferred();
+      return pendingPollDeferred.promise;
     }
     return jsonResp(200, basePending);
   }
@@ -1249,8 +1257,22 @@ async function flushMicrotasks() {
   for (let i = 0; i < 15; i++) await Promise.resolve();
 }
 
+async function deliverNextPoll() {
+  assert(pendingPollDeferred !== null, "expected an in-flight long-poll chained immediately");
+  const d = pendingPollDeferred;
+  pendingPollDeferred = null;
+  const next = stateQueue.shift();
+  if (!next) throw new Error("unexpected extra /api/state call");
+  if (next.failNetwork) {
+    d.reject(new TypeError("Failed to fetch"));
+  } else {
+    d.resolve(jsonResp(200, next.body));
+  }
+  await flushMicrotasks();
+}
+
 async function runNextTimer() {
-  assert(scheduled.length > 0, "expected scheduled timer");
+  assert(scheduled.length > 0, "expected scheduled backoff timer");
   const t = scheduled.shift();
   t.fn();
   await flushMicrotasks();
@@ -1259,6 +1281,9 @@ async function runNextTimer() {
 (async () => {
   vm.runInNewContext(code, sandbox);
   await flushMicrotasks();
+  // Deliver background long-poll 1 (swapped device behind same serial -> clears selection).
+  await deliverNextPoll();
+  assert.strictEqual(scheduled.length, 0, "successful long-poll must chain immediately without setTimeout");
 
   // Default language is Simplified Chinese per operator directive; verify Chinese
   // identity-swap warning first, then toggle to English to run all English assertions.
@@ -1273,9 +1298,11 @@ async function runNextTimer() {
   assert(elements["picker-status"].textContent.includes("Selected phone changed"), "expected change warning, got: " + elements["picker-status"].textContent);
 
   // Poll v3 (empty) then v4 (single ready phone returns) -> MUST still NOT auto-select!
-  await runNextTimer(); // v3
+  await deliverNextPoll(); // v3
+  assert.strictEqual(scheduled.length, 0, "v3 poll must chain immediately without setTimeout");
   assert.strictEqual(elements["btn-grant"].disabled, true, "Grant disabled when empty");
-  await runNextTimer(); // v4
+  await deliverNextPoll(); // v4
+  assert.strictEqual(scheduled.length, 0, "v4 poll must chain immediately without setTimeout");
   assert.strictEqual(elements["btn-grant"].disabled, true, "Grant must NOT auto-select replacement after unplug/replug");
 
   // Explicitly select the replacement phone radio -> Grant enables and sends tok-b!
@@ -1289,17 +1316,19 @@ async function runNextTimer() {
   assert.strictEqual(grantPayloads[0].selection_token, "tok-b", "grant must send fresh selection_token");
 
   // Poll v5: active with keep_awake_status=starting (before caffeinate start ack)
-  await runNextTimer();
+  await deliverNextPoll();
   assert.strictEqual(elements["view-active"].hidden, false, "expected view-active");
   assert(elements["active-keep-awake"].textContent.includes("Starting"), "expected Starting keep-awake text, got: " + elements["active-keep-awake"].textContent);
 
   // Poll v6: active with keep_awake_status=ended
-  await runNextTimer();
+  await deliverNextPoll();
   assert(elements["active-keep-awake"].textContent.includes("Ended"), "expected Ended keep-awake text, got: " + elements["active-keep-awake"].textContent);
   sawEndedKAText = true;
 
-  // Poll next: transient network error -> MUST keep view-active visible, view-ended hidden, Stop enabled, inline warning shown!
-  await runNextTimer();
+  // Poll next: transient network error -> MUST keep view-active visible, view-ended hidden, Stop enabled, inline warning shown, AND schedule setTimeout backoff!
+  await deliverNextPoll();
+  assert.strictEqual(scheduled.length, 1, "error branch must schedule setTimeout backoff");
+  assert.strictEqual(scheduled[0].ms, 500, "initial error backoff must be 500ms");
   assert.strictEqual(elements["view-active"].hidden, false, "view-active must stay visible on transient error");
   assert.strictEqual(elements["view-ended"].hidden, true, "view-ended must stay hidden on transient error");
   assert.strictEqual(elements["btn-stop"].disabled, false, "Stop button must remain enabled on transient error");
@@ -1309,12 +1338,14 @@ async function runNextTimer() {
 
   // Retry succeeds with keep_awake_status=unavailable -> clears active-error & shows Unavailable!
   await runNextTimer();
+  await deliverNextPoll();
+  assert.strictEqual(scheduled.length, 0, "recovered poll must chain immediately without setTimeout");
   assert.strictEqual(elements["active-error"].hidden, true, "active-error must clear after poll recovery");
   assert(elements["active-keep-awake"].textContent.includes("Unavailable"), "expected Unavailable keep-awake text, got: " + elements["active-keep-awake"].textContent);
   sawUnavailKAText = true;
 
   // Final poll: confirmed caller_released -> transitions cleanly to view-ended!
-  await runNextTimer();
+  await deliverNextPoll();
   assert.strictEqual(elements["view-ended"].hidden, false, "expected view-ended after confirmed caller_released");
   assert.strictEqual(elements["ended-heading"].textContent, "Caller released");
   assert(sawEndedKAText && sawTransientErrorOnActive && sawUnavailKAText);
@@ -1741,7 +1772,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   h.elements["btn-refresh"].click();
   assert.strictEqual(postCounts["/api/grant"], 1);
   // Concurrent long-poll delivers another pending snapshot -> MUST stay locked while grant is in flight!
-  await h.runTimer();
+  assert.strictEqual(h.scheduled.length, 0, "successful long-poll must chain immediately without setTimeout");
   nextPollDeferred.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3 }));
   await flush();
   assertAllPendingControlsLocked(h.elements, "during grant after concurrent pending long-poll");
@@ -1767,7 +1798,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert.strictEqual(h.elements["granting-error"].textContent, "stop failed during granting");
 
   // 7. Long-poll transitions granting -> active; Stop in active locks & resists concurrent active long-poll.
-  await h.runTimer();
+  assert.strictEqual(h.scheduled.length, 0, "granting long-poll must chain immediately without setTimeout");
   nextPollDeferred.resolve(jsonResp(200, ACTIVE_SNAP));
   await flush();
   assert.strictEqual(h.elements["view-active"].hidden, false);
@@ -1784,7 +1815,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert.strictEqual(h.elements["btn-stop"].disabled, true);
   assert.strictEqual(h.elements["label-stop"].textContent, "正在停止…");
   // Concurrent active long-poll MUST NOT prematurely unlock Stop!
-  await h.runTimer();
+  assert.strictEqual(h.scheduled.length, 0, "active long-poll must chain immediately without setTimeout");
   nextPollDeferred.resolve(jsonResp(200, { ...ACTIVE_SNAP, version: 6 }));
   await flush();
   assert.strictEqual(h.elements["btn-stop"].disabled, true, "Stop must stay locked across concurrent active poll");
@@ -1938,7 +1969,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert(staleActH.elements["picker-status"].textContent.includes("3"), "S8: picker-status should reflect accepted v4 device count (3), got: " + staleActH.elements["picker-status"].textContent);
 
   // S8 sub-case: if newer v5 poll cleared selection with device-change notice, stale manual refresh v4 MUST preserve that change notice!
-  await staleActH.runTimer();
+  assert.strictEqual(staleActH.scheduled.length, 0, "v4 long-poll must chain immediately without setTimeout");
   staleActH.elements["btn-refresh"].click();
   s2Poll.resolve(jsonResp(200, {
     ...PENDING_SNAP,

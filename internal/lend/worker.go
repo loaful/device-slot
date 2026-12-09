@@ -16,6 +16,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/coder/websocket"
+
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
@@ -33,6 +35,9 @@ const (
 	deadlinePollInterval         = 100 * time.Millisecond
 	poolReleaseRetryAttempts     = 2
 	poolReleaseRetryBackoff      = 50 * time.Millisecond
+	defaultHostRateLimitRetries  = 2
+	defaultHostRateLimitInitial  = 250 * time.Millisecond
+	defaultHostRateLimitMax      = 1 * time.Second
 )
 
 // ConsentAction is the device owner's explicit decision on a lend prompt.
@@ -207,6 +212,11 @@ type WorkerConfig struct {
 	TerminalNoticeTimeout time.Duration
 	PoolLockTimeout       time.Duration
 	DispatchLockTimeout   time.Duration
+	// Bounded 429 rate-limit backoff for host broker dials (spec D5.3).
+	// Zero uses defaults (2 retries, 250ms..1s); negative RateLimitMaxRetries disables retries.
+	RateLimitMaxRetries     int
+	RateLimitInitialBackoff time.Duration
+	RateLimitMaxBackoff     time.Duration
 
 	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
@@ -293,6 +303,28 @@ func (c WorkerConfig) dispatchLockTimeout() time.Duration {
 		return c.DispatchLockTimeout
 	}
 	return lock.DefaultTimeout
+}
+
+func (c WorkerConfig) rateLimitBackoffPolicy() (maxRetries int, initial, maxBackoff time.Duration) {
+	if c.RateLimitMaxRetries < 0 {
+		return 0, 0, 0
+	}
+	maxRetries = c.RateLimitMaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultHostRateLimitRetries
+	}
+	maxBackoff = c.RateLimitMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultHostRateLimitMax
+	}
+	initial = c.RateLimitInitialBackoff
+	if initial <= 0 {
+		initial = defaultHostRateLimitInitial
+	}
+	if initial > maxBackoff {
+		initial = maxBackoff
+	}
+	return maxRetries, initial, maxBackoff
 }
 
 //go:noinline
@@ -398,6 +430,12 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 	inv.BrokerURL = matchedBroker
 
+	// Step 1.5: Refuse same-state self-open BEFORE touching rid dedup lock,
+	// loopback UI, or dialing the broker (D5.2).
+	if ownErr := CheckNotOwnInvitation(cfg.StateDir, inv.RID); ownErr != nil {
+		return WorkerResult{}, ownErr
+	}
+
 	// Anchor the pre-Grant wall+monotonic DualDeadline ONCE right after Step 1
 	// (before any lock wait or potentially slow OnRIDLocked browser launch) so
 	// backward wall steps during startup can never reset the monotonic budget.
@@ -457,7 +495,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		return WorkerResult{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 	}
 
-	ws, err := DialLendHost(preGrantCtx, inv, cfg.ConfiguredBrokers, cfg.now(), cfg.HTTPClient)
+	ws, err := dialLendHostWithRateLimitBackoff(preGrantCtx, inv, cfg, offerDL)
 	if err != nil {
 		stopOfferWatch()
 		if preGrantExpired.Load() {
@@ -1247,6 +1285,60 @@ func acquireRIDDedupLock(ctx context.Context, stateDir, rid string, dispatchTime
 			_ = ridHandle.Release()
 		})
 	}, nil
+}
+
+func dialLendHostWithRateLimitBackoff(
+	ctx context.Context,
+	inv Invitation,
+	cfg WorkerConfig,
+	offerDL *tunnel.DualDeadline,
+) (*websocket.Conn, error) {
+	maxRetries, initial, maxBackoff := cfg.rateLimitBackoffPolicy()
+	backoff := initial
+	for attempt := 0; ; attempt++ {
+		if offerDL != nil && offerDL.IsExpired() {
+			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+		}
+		ws, err := DialLendHost(ctx, inv, cfg.ConfiguredBrokers, cfg.now(), cfg.HTTPClient)
+		if err == nil {
+			return ws, nil
+		}
+		ae := envelope.As(err)
+		if ae.Code != envelope.CodeBrokerRateLimited || attempt >= maxRetries {
+			return nil, err
+		}
+		wait := jitteredBackoff(backoff)
+		if m, ok := ae.Details.(map[string]any); ok {
+			if ms, ok := m["retry_after_ms"].(int64); ok && ms > 0 {
+				ra := time.Duration(ms) * time.Millisecond
+				if ra > maxBackoff {
+					ra = maxBackoff
+				}
+				if ra > wait {
+					wait = ra
+				}
+			}
+		}
+		if wait > maxBackoff {
+			wait = maxBackoff
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if offerDL != nil && offerDL.IsExpired() {
+				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
+			}
+			return nil, err
+		case <-timer.C:
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
 }
 
 func watchDualDeadline(ctx context.Context, dl *tunnel.DualDeadline, onExpired func()) {

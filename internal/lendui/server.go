@@ -81,7 +81,35 @@ const (
 	maxActiveSessions = 32
 	longPollMaxWait   = 5 * time.Second
 	tokenRandomBytes  = 32 // 256-bit random tokens
+
+	// DefaultUnattendedPickerTimeout is the v0.7.0 spec D5.4 / S3 proposed
+	// pre-Grant unattended-picker auto-cancel timeout:
+	// 60 s worst-case background-tab timer throttle + 5 s longPollMaxWait + 10 s margin.
+	// S3 is an explicit timeout policy (NOT a tab-closed proof); adjust this
+	// constant or set DefaultUnattendedPickerPolicy().Enabled = false to switch
+	// or disable the policy in one place.
+	DefaultUnattendedPickerTimeout = 75 * time.Second
 )
+
+// UnattendedPickerPolicy configures the explicit pre-Grant unattended-picker
+// auto-cancel policy (v0.7.0 spec D5.4 / S3). Before Grant (during
+// PhaseConnecting or PhasePending), if no authenticated GET /api/state poll is
+// active or arrives for Timeout, the server ends the pre-Grant wait as a silent
+// Cancel so the invitation rid stays unconsumed and re-enterable. Once Grant is
+// submitted (PhaseGranting or PhaseActive), this timer is stopped permanently
+// and closing the tab never interrupts an active lend.
+type UnattendedPickerPolicy struct {
+	Enabled bool
+	Timeout time.Duration
+}
+
+// DefaultUnattendedPickerPolicy returns the default v0.7.0 spec S3 policy.
+func DefaultUnattendedPickerPolicy() UnattendedPickerPolicy {
+	return UnattendedPickerPolicy{
+		Enabled: true,
+		Timeout: DefaultUnattendedPickerTimeout,
+	}
+}
 
 // Config configures one ephemeral loopback lend UI server.
 type Config struct {
@@ -99,6 +127,12 @@ type Config struct {
 	OnCancel func()
 	OnStop   func(ctx context.Context) error
 	Now      func() time.Time
+	// UnattendedPicker optionally overrides DefaultUnattendedPickerPolicy()
+	// (v0.7.0 spec D5.4 / S3). When nil, DefaultUnattendedPickerPolicy() applies.
+	// Passing &UnattendedPickerPolicy{Enabled: false} disables auto-cancel.
+	UnattendedPicker *UnattendedPickerPolicy
+	// LongPollMaxWait optionally overrides longPollMaxWait (5 s) in tests.
+	LongPollMaxWait time.Duration
 }
 
 // Decision is the device owner's explicit decision submitted via the lend page.
@@ -187,12 +221,13 @@ type sessionEntry struct {
 
 // Server serves the ephemeral loopback lend page for one lend worker.
 type Server struct {
-	ln      net.Listener
-	httpSrv *http.Server
-	host    string // literal "127.0.0.1:<port>"
-	origin  string // literal "http://127.0.0.1:<port>"
-	nowFn   func() time.Time
-	refresh func(ctx context.Context) ([]lend.DeviceOption, error)
+	ln           net.Listener
+	httpSrv      *http.Server
+	host         string // literal "127.0.0.1:<port>"
+	origin       string // literal "http://127.0.0.1:<port>"
+	nowFn        func() time.Time
+	refresh      func(ctx context.Context) ([]lend.DeviceOption, error)
+	longPollWait time.Duration
 
 	indexHTML []byte
 	appJS     []byte
@@ -217,6 +252,10 @@ type Server struct {
 	endedAt          string
 	onCancel         func()
 	onStop           func(ctx context.Context) error
+	unattendedPolicy UnattendedPickerPolicy
+	activeStatePolls int
+	idleTimer        *time.Timer
+	idleTimerGen     uint64
 
 	pendingBoots    []bootEntry
 	sessions        []sessionEntry
@@ -258,6 +297,14 @@ func Start(cfg Config) (*Server, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	pollWait := cfg.LongPollMaxWait
+	if pollWait <= 0 {
+		pollWait = longPollMaxWait
+	}
+	unattendedPolicy := DefaultUnattendedPickerPolicy()
+	if cfg.UnattendedPicker != nil {
+		unattendedPolicy = *cfg.UnattendedPicker
+	}
 	var (
 		initPrompt       lend.ConsentPrompt
 		initDevices      []lend.DeviceOption
@@ -276,6 +323,7 @@ func Start(cfg Config) (*Server, error) {
 		origin:           "http://" + host,
 		nowFn:            nowFn,
 		refresh:          cfg.RefreshDevices,
+		longPollWait:     pollWait,
 		indexHTML:        indexHTML,
 		appJS:            appJS,
 		appCSS:           appCSS,
@@ -290,10 +338,14 @@ func Start(cfg Config) (*Server, error) {
 		keepAwakeStatus:  KeepAwakeOff,
 		onCancel:         cfg.OnCancel,
 		onStop:           cfg.OnStop,
+		unattendedPolicy: unattendedPolicy,
 		endedObservedCh:  make(chan struct{}),
 		decisionCh:       make(chan Decision, 1),
 		serveDone:        make(chan struct{}),
 	}
+	s.mu.Lock()
+	s.armIdleTimerLocked()
+	s.mu.Unlock()
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -389,6 +441,7 @@ func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
 			ttlSec = 0
 		}
 		s.phase = PhaseActive
+		s.stopIdleTimerLocked()
 		s.keepAwakeActive = keepAwakeActive
 		s.keepAwakeStatus = keepAwakeStatus
 		s.active = &ActiveView{
@@ -443,6 +496,7 @@ func (s *Server) SetEndedWithReport(cause, detail string, endedAt time.Time, rep
 	if !s.closed {
 		if s.phase != PhaseEnded {
 			s.phase = PhaseEnded
+			s.stopIdleTimerLocked()
 			s.terminalCause = cause
 			s.terminalDetail = strings.TrimSpace(sanitize.Strip(detail))
 			if report != nil {
@@ -498,6 +552,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.stopIdleTimerLocked()
 	s.pendingBoots = nil
 	s.sessions = nil
 	close(s.closedCh)
@@ -512,6 +567,76 @@ func (s *Server) Close() error {
 	}
 	<-s.serveDone
 	return err
+}
+
+func (s *Server) isPreGrantPhaseLocked() bool {
+	return s.phase == PhaseConnecting || s.phase == PhasePending
+}
+
+func (s *Server) stopIdleTimerLocked() {
+	s.idleTimerGen++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *Server) armIdleTimerLocked() {
+	s.stopIdleTimerLocked()
+	if !s.unattendedPolicy.Enabled || s.unattendedPolicy.Timeout <= 0 {
+		return
+	}
+	if s.closed || !s.isPreGrantPhaseLocked() || s.activeStatePolls > 0 {
+		return
+	}
+	gen := s.idleTimerGen
+	s.idleTimer = time.AfterFunc(s.unattendedPolicy.Timeout, func() {
+		s.onUnattendedTimeout(gen)
+	})
+}
+
+func (s *Server) beginStatePoll() {
+	s.mu.Lock()
+	s.activeStatePolls++
+	s.stopIdleTimerLocked()
+	s.mu.Unlock()
+}
+
+func (s *Server) endStatePoll() {
+	s.mu.Lock()
+	if s.activeStatePolls > 0 {
+		s.activeStatePolls--
+	}
+	if s.activeStatePolls == 0 {
+		s.armIdleTimerLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) onUnattendedTimeout(gen uint64) {
+	s.mu.Lock()
+	if s.closed || gen != s.idleTimerGen || !s.isPreGrantPhaseLocked() || s.activeStatePolls > 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.idleTimer = nil
+	wasConnecting := s.phase == PhaseConnecting
+	onCancel := s.onCancel
+	s.phase = PhaseEnded
+	s.terminalCause = "cancelled"
+	s.terminalDetail = "unattended pre-grant picker timed out"
+	s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
+	s.broadcastLocked()
+	s.mu.Unlock()
+
+	s.markEndedObserved()
+	if wasConnecting && onCancel != nil {
+		onCancel()
+	}
+	select {
+	case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionCancel}}:
+	default:
+	}
 }
 
 func (s *Server) markEndedObserved() {
@@ -807,11 +932,14 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		waitVer = v
 	}
 
+	s.beginStatePoll()
+	defer s.endStatePoll()
+
 	s.mu.Lock()
 	if waitVer > 0 && s.version <= waitVer && s.phase != PhaseEnded && !s.closed {
 		ch := s.notifyCh
 		s.mu.Unlock()
-		timer := time.NewTimer(longPollMaxWait)
+		timer := time.NewTimer(s.longPollWait)
 		select {
 		case <-ch:
 			timer.Stop()
@@ -974,6 +1102,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.phase = PhaseGranting
+	s.stopIdleTimerLocked()
 	s.broadcastLocked()
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
@@ -1011,6 +1140,7 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.phase = PhaseEnded
+	s.stopIdleTimerLocked()
 	s.terminalCause = "denied"
 	s.terminalDetail = "denied by device owner"
 	s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
@@ -1044,6 +1174,7 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	wasConnecting := s.phase == PhaseConnecting
 	onCancel := s.onCancel
 	s.phase = PhaseEnded
+	s.stopIdleTimerLocked()
 	s.terminalCause = "cancelled"
 	s.terminalDetail = "cancelled by device owner"
 	s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
