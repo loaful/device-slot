@@ -82,19 +82,20 @@ func TestOpenPageServesStaticFragmentPage(t *testing.T) {
 }
 
 func TestOpenPageIsPassiveAndExplainsRoles(t *testing.T) {
-	// Zero network, storage, cookie, or meta-refresh primitives anywhere in the page.
+	// Zero network, storage, cookie, meta-refresh, or DOM href-exposure primitives anywhere in the page.
 	for _, forbidden := range []string{
 		"fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
 		"localStorage", "sessionStorage", "indexedDB", "document.cookie",
-		`http-equiv="refresh"`, "onload=",
+		`http-equiv="refresh"`, "onload=", "<a id=\"open\"", "openEl.href", "href=",
 	} {
 		if strings.Contains(strings.ToLower(openPageHTML), strings.ToLower(forbidden)) {
 			t.Fatalf("openpage.html must not contain %q", forbidden)
 		}
 	}
 
-	// Both roles, explicit owner CTA, and direct_url / TTY fallback copy are present.
+	// Both roles, explicit owner button CTA, and direct_url / TTY fallback copy are present.
 	for _, required := range []string{
+		`<button type="button" id="open" class="btn">`,
 		"手机持有人", "发起借用的一方", "Phone owner", "Caller",
 		"我是手机持有人，打开 device-slot 授权",
 		"I am the phone owner, open device-slot to approve",

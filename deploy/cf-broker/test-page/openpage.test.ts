@@ -90,7 +90,7 @@ function load(hash: string, search: string, opts?: LoadOptions) {
     "role-owner-desc": makeEl(),
     "role-caller-title": makeEl(),
     "role-caller-desc": makeEl(),
-    open: makeEl({ hidden: false, href: "#" }),
+    open: makeEl({ hidden: false }),
     "hint-p1": makeEl(),
     "hint-p2-pre": makeEl(),
     "hint-p2-post": makeEl(),
@@ -241,6 +241,10 @@ describe("/open page script", () => {
     expect(OPEN_PAGE_HTML).not.toContain("provider url-handler");
     expect(OPEN_PAGE_HTML).not.toContain("device-slot://approve");
     expect(OPEN_PAGE_HTML.toLowerCase()).not.toContain("http-equiv=\"refresh\"");
+    expect(OPEN_PAGE_HTML).toContain('<button type="button" id="open" class="btn">');
+    expect(OPEN_PAGE_HTML).not.toContain('<a id="open"');
+    expect(OPEN_PAGE_HTML).not.toContain("href=");
+    expect(SCRIPT).not.toContain("openEl.href");
 
     // Every byId("...") call in the script must reference an id present in the HTML markup.
     const htmlIds = new Set([...OPEN_PAGE_HTML.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!));
@@ -262,7 +266,9 @@ describe("/open page script", () => {
     expect(approvalLink(v1Hash, "")).toBe("");
     const page = load(v1Hash, "");
     expect(page.navigations).toEqual([]);
-    expect(page.elements.open!.href).toBe("#");
+    expect(page.elements.open!.href).toBe("");
+    expect(page.elements.open!.getAttribute("href")).toBeNull();
+    expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.ready!.hidden).toBe(true);
     expect(page.elements.invalid!.hidden).toBe(false);
     expect(page.replaced).toEqual(["/slot/open"]);
@@ -271,7 +277,7 @@ describe("/open page script", () => {
     expect(page.navigations).toEqual([]);
   });
 
-  it("maps valid v2 lend fragments to device-slot://lend passively and refuses invalid ones", () => {
+  it("maps valid v2 lend fragments to device-slot://lend passively without exposing href in the DOM and refuses invalid ones", () => {
     expect(V2_VECTORS.length).toBeGreaterThanOrEqual(30);
     const { approvalLink } = load("", "");
     for (const v of V2_VECTORS) expect(approvalLink(v.hash, v.search), v.name).toBe(v.link);
@@ -280,7 +286,9 @@ describe("/open page script", () => {
     const page = load(ok.hash, ok.search);
     expect(page.navigations).toEqual([]);
     expect(page.location.href).toBe(`https://broker.test/slot/open${ok.search}${ok.hash}`);
-    expect(page.elements.open!.href).toBe(ok.link);
+    expect(page.elements.open!.href).toBe("");
+    expect(page.elements.open!.getAttribute("href")).toBeNull();
+    expect(page.elements.open!.disabled).toBe(false);
     expect(page.elements.ready!.hidden).toBe(false);
     expect(page.elements.invalid!.hidden).toBe(true);
     expect(page.replaced).toEqual(["/slot/open"]);
@@ -289,7 +297,8 @@ describe("/open page script", () => {
       const bp = load(bad.hash, bad.search);
       expect(bp.navigations, bad.name).toEqual([]);
       expect(bp.location.href, bad.name).toBe(`https://broker.test/slot/open${bad.search}${bad.hash}`);
-      expect(bp.elements.open!.href, bad.name).toBe("#");
+      expect(bp.elements.open!.href, bad.name).toBe("");
+      expect(bp.elements.open!.disabled, bad.name).toBe(true);
       expect(bp.elements.ready!.hidden, bad.name).toBe(true);
       expect(bp.elements.invalid!.hidden, bad.name).toBe(false);
       expect(bp.replaced, bad.name).toEqual(["/slot/open"]);
@@ -300,14 +309,14 @@ describe("/open page script", () => {
     // accepting an independent open_origin within 512 bytes (passively until click).
     const indep = load(ok.hash, "", { pathname: "/open", href: `https://open.pages.example/open${ok.hash}` });
     expect(indep.navigations).toEqual([]);
-    expect(indep.elements.open!.href).toBe(ok.link);
+    expect(indep.elements.open!.href).toBe("");
     expect(indep.elements.ready!.hidden).toBe(false);
     indep.elements.open!.click();
     expect(indep.navigations).toEqual([ok.link]);
 
     const loopbackHTTP = load(ok.hash, "", { pathname: "/slot/open", href: `http://127.0.0.1:9000/slot/open${ok.hash}` });
     expect(loopbackHTTP.navigations).toEqual([]);
-    expect(loopbackHTTP.elements.open!.href).toBe(ok.link);
+    expect(loopbackHTTP.elements.open!.href).toBe("");
     expect(loopbackHTTP.elements.ready!.hidden).toBe(false);
     loopbackHTTP.elements.open!.click();
     expect(loopbackHTTP.navigations).toEqual([ok.link]);
@@ -323,7 +332,8 @@ describe("/open page script", () => {
       const p = load(ok.hash, "", { pathname: tc.pathname, href: tc.href });
       expect(p.navigations, tc.name).toEqual([]);
       expect(p.location.href, tc.name).toBe(tc.href);
-      expect(p.elements.open!.href, tc.name).toBe("#");
+      expect(p.elements.open!.href, tc.name).toBe("");
+      expect(p.elements.open!.disabled, tc.name).toBe(true);
       expect(p.elements.ready!.hidden, tc.name).toBe(true);
       expect(p.elements.invalid!.hidden, tc.name).toBe(false);
     }
@@ -416,6 +426,18 @@ describe("/open page script", () => {
     expect(page.elements["status-text"]!.textContent).toContain("Requesting device-slot");
     expect(page.elements.spinner!.hidden).toBe(false);
     expect(page.elements["progress-track"]!.hidden).toBe(false);
+    expect(page.elements.open!.disabled).toBe(true);
+    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
+    expect(page.navigations).toHaveLength(1);
+
+    // Live toggle back to ZH in launching state preserves zh launching copy, lock, and 1 navigation.
+    page.elements["lang-zh"]!.click();
+    expect(page.document.documentElement.lang).toBe("zh-CN");
+    expect(page.elements["status-text"]!.textContent).toContain("正在请求本机打开 device-slot");
+    expect(page.elements.open!.textContent).toContain("正在请求打开 device-slot");
+    expect(page.elements.spinner!.hidden).toBe(false);
+    expect(page.elements["progress-track"]!.hidden).toBe(false);
+    expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
     expect(page.navigations).toHaveLength(1);
 
@@ -483,15 +505,17 @@ describe("/open page script", () => {
     expect(page.elements.spinner!.hidden).toBe(false);
     expect(page.elements["progress-track"]!.hidden).toBe(false);
 
-    // S1 regression (visibilitychange path): handoff copy states only that launch was requested,
-    // never that access was granted, while keeping cooldown lock active until timer expires.
+    // S1 regression (visibilitychange path): handoff copy states only that launch was requested
+    // and that this page itself never grants access (never stale after local approval),
+    // while keeping cooldown lock active until timer expires.
     page.triggerVisibilityHidden();
     expect(page.timers.size).toBe(1);
     expect(page.elements["progress-track"]!.hidden).toBe(true);
     expect(page.elements.spinner!.hidden).toBe(true);
     expect(page.elements["status-text"]!.textContent).toBe("已请求本机打开 device-slot");
-    expect(page.elements["lead-text"]!.textContent).toContain("尚未授予任何访问权限");
+    expect(page.elements["lead-text"]!.textContent).toContain("此页面本身不会授予任何访问权限");
     expect(page.elements["lead-text"]!.textContent).not.toContain("已在本地页面打开");
+    expect(page.elements["lead-text"]!.textContent).not.toContain("尚未授予");
     expect(page.elements.open!.textContent).toBe("我是手机持有人，重新打开 device-slot");
     expect(page.elements.open!.disabled).toBe(true);
     expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
@@ -509,7 +533,8 @@ describe("/open page script", () => {
     // Toggling to EN in handoff state updates truthful launch-requested copy cleanly.
     page.elements["lang-en"]!.click();
     expect(page.elements["status-text"]!.textContent).toBe("Requested device-slot launch on your Mac");
-    expect(page.elements["lead-text"]!.textContent).toContain("no phone access has been granted yet");
+    expect(page.elements["lead-text"]!.textContent).toContain("This page itself never grants access");
+    expect(page.elements["lead-text"]!.textContent).not.toContain("has been granted yet");
     expect(page.elements.open!.textContent).toBe("I am the phone owner, open device-slot again");
 
     // Click AFTER timer expiry triggers one fresh launch and re-locks.

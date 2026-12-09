@@ -92,7 +92,7 @@ code{display:inline-block;font-family:var(--font-mono);font-size:var(--text-sm);
 <p id="role-caller-desc" class="role-desc">如果你是发起借用的一方（Caller），请不要点击下方按钮。仅访问本页不会占用邀请，关闭此标签页并将链接发给手机持有人即可。</p>
 </div>
 </div>
-<div class="cta-row"><a id="open" class="btn" href="#">我是手机持有人，打开 device-slot 授权</a></div>
+<div class="cta-row"><button type="button" id="open" class="btn">我是手机持有人，打开 device-slot 授权</button></div>
 <div class="divider" aria-hidden="true"></div>
 <div class="hint">
 <div class="hint-row"><span id="hint-p1">点击按钮后若未打开，先在 Mac 运行一次</span><code>device-slot lend setup</code></div>
@@ -309,8 +309,8 @@ var OPEN_COPY = {
     statusOpened: "已请求本机打开 device-slot",
     statusReady: "device-slot 手机借用邀请",
     leadDefault: "打开此页面不会自动拉起应用，也不会消耗邀请。请先确认你的角色，再决定是否点击下方按钮。",
-    leadLaunching: "正在向系统请求拉起本机 device-slot；在本地授权页明确确认前，不会借出任何手机。",
-    leadOpened: "已向系统请求拉起本机 device-slot，但尚未授予任何访问权限。请在本机授权页确认；如果未看到窗口，可点击下方按钮重试。",
+    leadLaunching: "正在向系统请求拉起本机 device-slot。此页面本身不会授予任何访问权限，授权仅在打开的本机 device-slot 页面中进行。",
+    leadOpened: "已向系统请求拉起本机 device-slot。此页面本身不会授予任何访问权限，授权仅在打开的本机 device-slot 页面中进行；如果未看到窗口，可点击下方按钮重试。",
     roleOwnerTitle: "手机持有人",
     roleOwnerDesc: "如果你的 Mac 连接着要借出的 Android 手机，且你预期收到此邀请，请点击下方按钮打开本机 device-slot；在本地确认前不会借出任何手机。",
     roleCallerTitle: "发起借用的一方",
@@ -332,8 +332,8 @@ var OPEN_COPY = {
     statusOpened: "Requested device-slot launch on your Mac",
     statusReady: "device-slot phone-lend invitation",
     leadDefault: "Opening this page does not launch the app or consume the invitation. Confirm your role below before clicking.",
-    leadLaunching: "Asking your Mac to open device-slot. Nothing is approved or lent until you confirm in the local approval page.",
-    leadOpened: "A launch request was sent to your Mac, and no phone access has been granted yet. Continue in the local approval page, or click below to try again if nothing appeared.",
+    leadLaunching: "Asking your Mac to open device-slot. This page itself never grants access; approval happens only in the local device-slot page.",
+    leadOpened: "A launch request was sent to your Mac. This page itself never grants access; approval happens only in the local device-slot page. If nothing appeared, click below to try again.",
     roleOwnerTitle: "Phone owner",
     roleOwnerDesc: "If the Android phone to lend is connected to this Mac and you expect this invitation, click the button below to open device-slot locally. Nothing is lent until you confirm there.",
     roleCallerTitle: "Caller",
@@ -415,13 +415,17 @@ function main() {
       if (invalidEl) invalidEl.hidden = false;
       if (progressTrack) progressTrack.hidden = true;
       if (spinner) spinner.hidden = true;
-      if (openEl) openEl.href = "#";
+      if (openEl) {
+        openEl.disabled = true;
+        openEl.tabIndex = -1;
+        setAttr(openEl, "aria-disabled", "true");
+        setAttr(openEl, "aria-busy", "false");
+      }
       return;
     }
 
     if (readyEl) readyEl.hidden = false;
     if (invalidEl) invalidEl.hidden = true;
-    if (openEl) openEl.href = currentLink;
 
     if (viewMode === "launching") {
       if (readyEl) readyEl.className = "panel is-launching";
