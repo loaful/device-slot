@@ -297,7 +297,12 @@ class ReferenceScreenConsumer {
   #closed = false;
   #statusEl: HTMLElement | null;
 
-  constructor(wsUrl: string, mountEl: HTMLElement, statusEl: HTMLElement | null) {
+  constructor(
+    wsUrl: string,
+    wsProtocols: string[],
+    mountEl: HTMLElement,
+    statusEl: HTMLElement | null,
+  ) {
     this.#statusEl = statusEl;
     if (!WebCodecsVideoDecoder.isSupported) {
       throw new Error("WebCodecs VideoDecoder is not supported in this browser");
@@ -348,7 +353,7 @@ class ReferenceScreenConsumer {
     this.#bindPointerInput(this.#displayEl);
     this.#startFrameObserver();
 
-    this.#ws = new WebSocket(wsUrl);
+    this.#ws = new WebSocket(wsUrl, wsProtocols);
     this.#ws.binaryType = "arraybuffer";
     this.#ws.addEventListener("open", () => {
       this.#connected = true;
@@ -688,12 +693,16 @@ class ReferenceScreenConsumer {
 
   #bindPointerInput(el: HTMLElement): void {
     const activePointers = new Set<number>();
+    // A view-rights session is read-only in the page too: no capture, no
+    // pointer state, no input records (the bridge and host refuse them anyway).
+    const inputAllowed = (): boolean =>
+      this.#hello?.rights === "interact" || this.#hello?.rights === "debug";
 
     const sendTouch = (
       ev: PointerEvent,
       action: "down" | "move" | "up" | "cancel",
     ): void => {
-      if (!this.#hello || this.#ws.readyState !== WebSocket.OPEN) return;
+      if (!this.#hello || !inputAllowed() || this.#ws.readyState !== WebSocket.OPEN) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
@@ -725,6 +734,7 @@ class ReferenceScreenConsumer {
     };
 
     el.addEventListener("pointerdown", (ev) => {
+      if (!inputAllowed()) return;
       ev.preventDefault();
       activePointers.add(ev.pointerId);
       try {
@@ -776,31 +786,71 @@ class ReferenceScreenConsumer {
   }
 }
 
-function extractHashToken(): string {
+/** WebSocket subprotocol negotiated with the Go loopback bridge (internal/screenui). */
+const WS_SUBPROTOCOL = "device-slot-screen.v1";
+
+/**
+ * Reads the single-use `#boot=` fragment and scrubs it from the address bar
+ * before any network request, so a reload or history entry never replays it.
+ */
+function extractBootToken(): string {
   const hash = window.location.hash.startsWith("#")
     ? window.location.hash.slice(1)
     : window.location.hash;
-  const params = new URLSearchParams(hash);
-  const token = params.get("token") ?? "";
-  if (token) {
+  const boot = new URLSearchParams(hash).get("boot") ?? "";
+  if (window.location.hash !== "") {
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
   }
-  return token;
+  return boot;
 }
 
-function boot(): void {
+/** Exchanges the single-use boot token for an in-memory session token. */
+async function exchangeBootToken(boot: string): Promise<string> {
+  const res = await fetch("/api/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ boot }),
+    credentials: "omit",
+    cache: "no-store",
+  });
+  const body = (await res.json().catch(() => ({}))) as { token?: unknown; error?: unknown };
+  if (!res.ok || typeof body.token !== "string" || body.token === "") {
+    throw new Error(
+      typeof body.error === "string" ? body.error : `session exchange failed (HTTP ${res.status})`,
+    );
+  }
+  return body.token;
+}
+
+function showFatal(statusEl: HTMLElement | null, msg: string): void {
+  if (statusEl) statusEl.textContent = msg;
+}
+
+async function boot(): Promise<void> {
   const mount = document.getElementById("screen-mount");
   const status = document.getElementById("screen-status");
   if (!mount) {
     throw new Error("missing #screen-mount container");
   }
-  const token = extractHashToken();
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = token
-    ? `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`
-    : `${proto}//${window.location.host}/ws`;
-
-  const consumer = new ReferenceScreenConsumer(wsUrl, mount, status);
+  const bootToken = extractBootToken();
+  if (!bootToken) {
+    showFatal(status, "This page link was already used. Run `device-slot screen ui` again for a fresh link.");
+    return;
+  }
+  let session: string;
+  try {
+    session = await exchangeBootToken(bootToken);
+  } catch (err) {
+    showFatal(status, `Could not start the screen session: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  const wsUrl = `ws://${window.location.host}/ws`;
+  const consumer = new ReferenceScreenConsumer(
+    wsUrl,
+    [WS_SUBPROTOCOL, `auth.${session}`],
+    mount,
+    status,
+  );
   window.__dsScreen = {
     getState: () => consumer.getState(),
     samplePixel: (nx?: number, ny?: number) => consumer.samplePixel(nx, ny),
@@ -814,8 +864,14 @@ function boot(): void {
   };
 }
 
+function startBoot(): void {
+  void boot().catch((err: unknown) => {
+    showFatal(document.getElementById("screen-status"), err instanceof Error ? err.message : String(err));
+  });
+}
+
 if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", boot, { once: true });
+  document.addEventListener("DOMContentLoaded", startBoot, { once: true });
 } else {
-  boot();
+  startBoot();
 }

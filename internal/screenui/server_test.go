@@ -1,0 +1,617 @@
+package screenui
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// fakeScreenSock is a hermetic AF_UNIX screen.sock speaking just enough
+// device-slot-screen/1: a hello with the configured rights, echo acks for
+// control records, and ok acks for input records (which it records).
+type fakeScreenSock struct {
+	path   string
+	ln     net.Listener
+	rights string
+	// stall makes the fake stop reading after its hello, like a host busy
+	// on a remote round trip.
+	stall atomic.Bool
+
+	mu     sync.Mutex
+	inputs []map[string]any
+	conns  int
+}
+
+func startFakeScreenSock(t *testing.T, rights string) *fakeScreenSock {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ds-sui-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	p := filepath.Join(dir, "screen.sock")
+	ln, err := net.Listen("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeScreenSock{path: p, ln: ln, rights: rights}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.conns++
+			f.mu.Unlock()
+			go f.serve(c)
+		}
+	}()
+	return f
+}
+
+func writeRecord(w io.Writer, typ byte, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	rec := make([]byte, 5+len(body))
+	binary.BigEndian.PutUint32(rec[:4], uint32(1+len(body)))
+	rec[4] = typ
+	copy(rec[5:], body)
+	_, err = w.Write(rec)
+	return err
+}
+
+func (f *fakeScreenSock) serve(c net.Conn) {
+	defer c.Close()
+	if err := writeRecord(c, recordHello, map[string]any{
+		"protocol": "device-slot-screen/1", "rights": f.rights, "codec": "h264",
+		"epoch": 1, "width": 320, "height": 240,
+	}); err != nil {
+		return
+	}
+	if f.stall.Load() {
+		time.Sleep(8 * time.Second)
+		return
+	}
+	var hdr [4]byte
+	for {
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return
+		}
+		buf := make([]byte, binary.BigEndian.Uint32(hdr[:]))
+		if _, err := io.ReadFull(c, buf); err != nil {
+			return
+		}
+		var body map[string]any
+		dec := json.NewDecoder(bytes.NewReader(buf[1:]))
+		dec.UseNumber() // keep uint64 nonces/ids exact
+		_ = dec.Decode(&body)
+		switch buf[0] {
+		case recordControl:
+			if body["op"] == "echo" {
+				_ = writeRecord(c, recordAck, map[string]any{"ok": true, "echo_nonce": body["nonce"]})
+			}
+		case recordInput:
+			f.mu.Lock()
+			f.inputs = append(f.inputs, body)
+			f.mu.Unlock()
+			_ = writeRecord(c, recordAck, map[string]any{"ok": true, "id": body["id"]})
+		}
+	}
+}
+
+func (f *fakeScreenSock) inputCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.inputs)
+}
+
+func startServer(t *testing.T, sock string) *Server {
+	t.Helper()
+	srv, err := Start(Config{SocketPath: sock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
+}
+
+func bootFromURL(t *testing.T, srv *Server, u string) string {
+	t.Helper()
+	prefix := "http://" + srv.Host() + "/#boot="
+	if !strings.HasPrefix(u, prefix) {
+		t.Fatalf("launch URL %q lacks %q", u, prefix)
+	}
+	return strings.TrimPrefix(u, prefix)
+}
+
+type reqOpt func(*http.Request)
+
+func withHeader(k, v string) reqOpt { return func(r *http.Request) { r.Header.Set(k, v) } }
+func withHost(h string) reqOpt      { return func(r *http.Request) { r.Host = h } }
+
+func do(t *testing.T, srv *Server, method, path, body string, opts ...reqOpt) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, srv.Origin()+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range opts {
+		o(req)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp, b
+}
+
+func sessionPost(srv *Server, extra ...reqOpt) []reqOpt {
+	return append([]reqOpt{
+		withHeader("Origin", srv.Origin()),
+		withHeader("Sec-Fetch-Site", "same-origin"),
+		withHeader("Content-Type", "application/json"),
+	}, extra...)
+}
+
+func exchange(t *testing.T, srv *Server) string {
+	t.Helper()
+	u, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, b := do(t, srv, http.MethodPost, "/api/session", `{"boot":"`+bootFromURL(t, srv, u)+`"}`, sessionPost(srv)...)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("session exchange status=%d body=%s", resp.StatusCode, b)
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil || out.Token == "" {
+		t.Fatalf("bad session body %s: %v", b, err)
+	}
+	return out.Token
+}
+
+func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	if !strings.HasPrefix(srv.Host(), "127.0.0.1:") || srv.Origin() != "http://"+srv.Host() {
+		t.Fatalf("unexpected host/origin %q %q", srv.Host(), srv.Origin())
+	}
+	for path, want := range map[string][]byte{"/": embeddedIndexHTML, "/app.js": embeddedAppJS, "/app.css": embeddedAppCSS} {
+		resp, b := do(t, srv, http.MethodGet, path, "")
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(b, want) {
+			t.Fatalf("GET %s status=%d len=%d want len=%d", path, resp.StatusCode, len(b), len(want))
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		for _, frag := range []string{"default-src 'none'", "script-src 'self'", "frame-ancestors 'none'", "connect-src 'self' ws://" + srv.Host() + ";"} {
+			if !strings.Contains(csp, frag) {
+				t.Fatalf("GET %s CSP %q lacks %q", path, csp, frag)
+			}
+		}
+		if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s missing frame/cache headers: %v", path, resp.Header)
+		}
+		for k := range resp.Header {
+			if strings.EqualFold(k, "Set-Cookie") || strings.HasPrefix(strings.ToLower(k), "access-control-") {
+				t.Fatalf("GET %s sets forbidden header %s", path, k)
+			}
+		}
+	}
+	if resp, _ := do(t, srv, http.MethodGet, "/", "", withHost("localhost:"+strings.TrimPrefix(srv.Host(), "127.0.0.1:"))); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong Host status=%d, want 403", resp.StatusCode)
+	}
+	if resp, _ := do(t, srv, http.MethodPost, "/", ""); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST / status=%d, want 405", resp.StatusCode)
+	}
+	if resp, _ := do(t, srv, http.MethodGet, "/healthz", ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown path status=%d, want 404", resp.StatusCode)
+	}
+}
+
+func TestBootExchangeIsSingleUseAndMutationGuarded(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	u, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := bootFromURL(t, srv, u)
+	if len(boot) != 43 {
+		t.Fatalf("boot token %q is not 256-bit base64url", boot)
+	}
+	body := `{"boot":"` + boot + `"}`
+	cases := []struct {
+		name   string
+		method string
+		body   string
+		opts   []reqOpt
+		want   int
+	}{
+		{"GET", http.MethodGet, "", nil, http.StatusMethodNotAllowed},
+		{"no origin", http.MethodPost, body, []reqOpt{withHeader("Sec-Fetch-Site", "same-origin"), withHeader("Content-Type", "application/json")}, http.StatusForbidden},
+		{"cross origin", http.MethodPost, body, []reqOpt{withHeader("Origin", "http://evil.example"), withHeader("Sec-Fetch-Site", "same-origin"), withHeader("Content-Type", "application/json")}, http.StatusForbidden},
+		{"cross site", http.MethodPost, body, []reqOpt{withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "cross-site"), withHeader("Content-Type", "application/json")}, http.StatusForbidden},
+		{"form post", http.MethodPost, body, []reqOpt{withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "same-origin"), withHeader("Content-Type", "text/plain")}, http.StatusUnsupportedMediaType},
+		{"unknown field", http.MethodPost, `{"boot":"` + boot + `","x":1}`, sessionPost(srv), http.StatusBadRequest},
+		{"wrong boot", http.MethodPost, `{"boot":"AAAA"}`, sessionPost(srv), http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		if resp, b := do(t, srv, tc.method, "/api/session", tc.body, tc.opts...); resp.StatusCode != tc.want {
+			t.Fatalf("%s: status=%d body=%s, want %d", tc.name, resp.StatusCode, b, tc.want)
+		}
+	}
+	resp, b := do(t, srv, http.MethodPost, "/api/session", body, sessionPost(srv)...)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first exchange status=%d body=%s", resp.StatusCode, b)
+	}
+	if resp, _ := do(t, srv, http.MethodPost, "/api/session", body, sessionPost(srv)...); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("boot reuse status=%d, want 401", resp.StatusCode)
+	}
+}
+
+func dialWS(ctx context.Context, srv *Server, origin string, protocols ...string) (*websocket.Conn, *http.Response, error) {
+	h := http.Header{}
+	if origin != "" {
+		h.Set("Origin", origin)
+	}
+	return websocket.Dial(ctx, "ws://"+srv.Host()+"/ws", &websocket.DialOptions{
+		HTTPHeader:   h,
+		Subprotocols: protocols,
+	})
+}
+
+func readRecord(ctx context.Context, t *testing.T, c *websocket.Conn) (byte, map[string]any) {
+	t.Helper()
+	typ, msg, err := c.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read: %v", err)
+	}
+	if typ != websocket.MessageBinary || len(msg) < 5 || int(binary.BigEndian.Uint32(msg[:4])) != len(msg)-4 {
+		t.Fatalf("bad ws record framing (%v, %d bytes)", typ, len(msg))
+	}
+	var body map[string]any
+	if err := json.Unmarshal(msg[5:], &body); err != nil {
+		t.Fatalf("record body: %v", err)
+	}
+	return msg[4], body
+}
+
+func sendRecord(ctx context.Context, t *testing.T, c *websocket.Conn, typ byte, v any) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := writeRecord(&buf, typ, v); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Write(ctx, websocket.MessageBinary, buf.Bytes()); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+}
+
+func TestWebSocketUpgradeRefusals(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	tok := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cases := []struct {
+		name      string
+		origin    string
+		protocols []string
+		want      int
+	}{
+		{"no token", srv.Origin(), []string{WSSubprotocol}, http.StatusUnauthorized},
+		{"wrong token", srv.Origin(), []string{WSSubprotocol, "auth.deadbeef"}, http.StatusUnauthorized},
+		{"boot token is not a session", srv.Origin(), []string{WSSubprotocol, "auth." + bootFromURL(t, srv, mustMint(t, srv))}, http.StatusUnauthorized},
+		{"cross origin", "http://evil.example", []string{WSSubprotocol, "auth." + tok}, http.StatusForbidden},
+		{"no origin", "", []string{WSSubprotocol, "auth." + tok}, http.StatusForbidden},
+		{"no subprotocol", srv.Origin(), []string{"auth." + tok}, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		c, resp, err := dialWS(ctx, srv, tc.origin, tc.protocols...)
+		if err == nil {
+			_ = c.CloseNow()
+			t.Fatalf("%s: upgrade unexpectedly succeeded", tc.name)
+		}
+		if resp == nil || resp.StatusCode != tc.want {
+			got := 0
+			if resp != nil {
+				got = resp.StatusCode
+			}
+			t.Fatalf("%s: status=%d, want %d (%v)", tc.name, got, tc.want, err)
+		}
+	}
+	// A refused upgrade never dials screen.sock.
+	fake.mu.Lock()
+	conns := fake.conns
+	fake.mu.Unlock()
+	if conns != 0 {
+		t.Fatalf("refused upgrades dialed screen.sock %d times", conns)
+	}
+}
+
+func mustMint(t *testing.T, srv *Server) string {
+	t.Helper()
+	u, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func TestWebSocketBridgesInteractStream(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	tok := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c, resp, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, "auth."+tok)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.CloseNow()
+	if c.Subprotocol() != WSSubprotocol || resp.Header.Get("Sec-WebSocket-Protocol") != WSSubprotocol {
+		t.Fatalf("negotiated subprotocol %q; the auth token must never be echoed", c.Subprotocol())
+	}
+	typ, hello := readRecord(ctx, t, c)
+	if typ != recordHello || hello["rights"] != "interact" {
+		t.Fatalf("first record %#x %v, want interact hello", typ, hello)
+	}
+	// uint64 beyond 2^53 survives the bridge byte-for-byte.
+	var buf bytes.Buffer
+	_ = writeRecord(&buf, recordControl, json.RawMessage(`{"op":"echo","nonce":9007199254740995}`))
+	if err := c.Write(ctx, websocket.MessageBinary, buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err := c.Read(ctx)
+	if err != nil || !bytes.Contains(msg, []byte(`"echo_nonce":9007199254740995`)) {
+		t.Fatalf("echo ack %q err=%v", msg, err)
+	}
+	sendRecord(ctx, t, c, recordInput, map[string]any{"id": 1, "epoch": 1, "op": "key", "action": "down", "keycode": 4})
+	typ, ack := readRecord(ctx, t, c)
+	if typ != recordAck || ack["ok"] != true || ack["id"] != float64(1) {
+		t.Fatalf("input ack %#x %v", typ, ack)
+	}
+	if fake.inputCount() != 1 {
+		t.Fatalf("fake screen.sock saw %d inputs, want 1", fake.inputCount())
+	}
+}
+
+func TestWebSocketRefusesInputForViewRights(t *testing.T) {
+	fake := startFakeScreenSock(t, "view")
+	srv := startServer(t, fake.path)
+	tok := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, "auth."+tok)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.CloseNow()
+	if typ, hello := readRecord(ctx, t, c); typ != recordHello || hello["rights"] != "view" {
+		t.Fatalf("want view hello, got %#x %v", typ, hello)
+	}
+	for i, op := range []map[string]any{
+		{"id": 7, "epoch": 1, "op": "touch", "action": "down", "x": 1, "y": 1, "width": 320, "height": 240},
+		{"id": 8, "epoch": 1, "op": "text", "text": "hi"},
+	} {
+		sendRecord(ctx, t, c, recordInput, op)
+		typ, ack := readRecord(ctx, t, c)
+		if typ != recordAck || ack["ok"] != false || ack["code"] != "service_not_allowed" || ack["id"] != float64(op["id"].(int)) {
+			t.Fatalf("view input %d ack %#x %v, want service_not_allowed", i, typ, ack)
+		}
+	}
+	// Control records still flow for view sessions.
+	sendRecord(ctx, t, c, recordControl, map[string]any{"op": "echo", "nonce": 5})
+	if typ, ack := readRecord(ctx, t, c); typ != recordAck || ack["echo_nonce"] != float64(5) {
+		t.Fatalf("view echo ack %#x %v", typ, ack)
+	}
+	if n := fake.inputCount(); n != 0 {
+		t.Fatalf("view-tier bridge forwarded %d input records to screen.sock", n)
+	}
+}
+
+func TestWebSocketClosesOnBadFrames(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for name, send := range map[string]func(*websocket.Conn) error{
+		"text frame": func(c *websocket.Conn) error { return c.Write(ctx, websocket.MessageText, []byte("hi")) },
+		"length mismatch": func(c *websocket.Conn) error {
+			return c.Write(ctx, websocket.MessageBinary, []byte{0, 0, 0, 9, recordControl, '{', '}'})
+		},
+		"host-only record type": func(c *websocket.Conn) error {
+			var buf bytes.Buffer
+			_ = writeRecord(&buf, recordHello, map[string]any{})
+			return c.Write(ctx, websocket.MessageBinary, buf.Bytes())
+		},
+	} {
+		tok := exchange(t, srv)
+		c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, "auth."+tok)
+		if err != nil {
+			t.Fatalf("%s: dial: %v", name, err)
+		}
+		readRecord(ctx, t, c)
+		if err := send(c); err != nil {
+			t.Fatalf("%s: send: %v", name, err)
+		}
+		_, _, err = c.Read(ctx)
+		var ce websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code == websocket.StatusNormalClosure {
+			t.Fatalf("%s: want a policy/protocol close, got %v", name, err)
+		}
+		_ = c.CloseNow()
+	}
+}
+
+func TestStreamLimitAndCloseTearsDown(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	srv, err := Start(Config{SocketPath: fake.path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var conns []*websocket.Conn
+	for i := 0; i < maxActiveStreams; i++ {
+		c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, "auth."+tok)
+		if err != nil {
+			t.Fatalf("stream %d: %v", i, err)
+		}
+		readRecord(ctx, t, c)
+		conns = append(conns, c)
+	}
+	if _, resp, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, "auth."+tok); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("stream over limit: err=%v resp=%v, want 429", err, resp)
+	}
+	pending := mustMint(t, srv)
+
+	closed := make(chan error, 1)
+	go func() { closed <- srv.Close() }()
+	select {
+	case <-closed:
+	case <-time.After(8 * time.Second):
+		t.Fatal("Close did not return with live streams")
+	}
+	for i, c := range conns {
+		if _, _, err := c.Read(ctx); err == nil {
+			t.Fatalf("stream %d still readable after Close", i)
+		}
+	}
+	if _, err := srv.MintLaunchURL(); err == nil {
+		t.Fatal("MintLaunchURL succeeded after Close")
+	}
+	if _, err := (&http.Client{Timeout: time.Second}).Get(srv.Origin() + "/"); err == nil {
+		t.Fatal("listener still accepting after Close")
+	}
+	if strings.TrimSpace(pending) == "" {
+		t.Fatal("empty launch URL")
+	}
+}
+
+func TestStartRequiresAbsoluteSocketPath(t *testing.T) {
+	if _, err := Start(Config{SocketPath: "screen.sock"}); err == nil {
+		t.Fatal("relative socket path accepted")
+	}
+}
+
+// setTimeouts shortens the socket deadlines for one test.
+func setTimeouts(t *testing.T, read, write, host time.Duration) {
+	t.Helper()
+	r, w, h := httpReadTimeout, httpWriteTimeout, hostWriteTimeout
+	httpReadTimeout, httpWriteTimeout, hostWriteTimeout = read, write, host
+	t.Cleanup(func() { httpReadTimeout, httpWriteTimeout, hostWriteTimeout = r, w, h })
+}
+
+func TestStalledHTTPClientIsDisconnected(t *testing.T) {
+	setTimeouts(t, 300*time.Millisecond, 300*time.Millisecond, hostWriteTimeout)
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	// A refused request that promises a body it never sends: the server must
+	// not keep the socket (and a goroutine) waiting for it.
+	c, err := net.Dial("tcp4", srv.Host())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := io.WriteString(c, "POST /api/session HTTP/1.1\r\nHost: "+srv.Host()+"\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{"); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	start := time.Now()
+	_, err = io.Copy(io.Discard, c)
+	if err != nil {
+		t.Fatalf("connection still open after %v: %v", time.Since(start), err)
+	}
+}
+
+func TestWebSocketOutlivesHTTPDeadlines(t *testing.T) {
+	setTimeouts(t, 200*time.Millisecond, 200*time.Millisecond, hostWriteTimeout)
+	fake := startFakeScreenSock(t, "interact")
+	srv := startServer(t, fake.path)
+	token := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if typ, _ := readRecord(ctx, t, c); typ != recordHello {
+		t.Fatalf("first record type %d", typ)
+	}
+	time.Sleep(600 * time.Millisecond) // well past both HTTP deadlines
+	sendRecord(ctx, t, c, recordControl, map[string]any{"op": "echo", "nonce": 7})
+	if typ, body := readRecord(ctx, t, c); typ != recordAck || fmt.Sprint(body["echo_nonce"]) != "7" {
+		t.Fatalf("echo after HTTP deadlines: %d %v", typ, body)
+	}
+}
+
+func TestStalledScreenSockFreesStreamSlot(t *testing.T) {
+	setTimeouts(t, httpReadTimeout, httpWriteTimeout, 300*time.Millisecond)
+	fake := startFakeScreenSock(t, "interact")
+	fake.stall.Store(true)
+	srv := startServer(t, fake.path)
+	token := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ, _ := readRecord(ctx, t, c); typ != recordHello {
+		t.Fatalf("first record type %d", typ)
+	}
+	// Fill the AF_UNIX buffer with large input records the host never reads,
+	// then drop the tab.
+	pad := strings.Repeat("x", 60*1024)
+	for i := 1; i <= 32; i++ {
+		var buf bytes.Buffer
+		_ = writeRecord(&buf, recordInput, map[string]any{"id": i, "epoch": 1, "op": "text", "text": pad})
+		wctx, wcancel := context.WithTimeout(ctx, time.Second)
+		err := c.Write(wctx, websocket.MessageBinary, buf.Bytes())
+		wcancel()
+		if err != nil {
+			break // the bridge stopped reading: the AF_UNIX buffer is full
+		}
+	}
+	_ = c.CloseNow()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.mu.Lock()
+		n := len(srv.streams)
+		srv.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d stream(s) still held by a stalled screen.sock after the tab left", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

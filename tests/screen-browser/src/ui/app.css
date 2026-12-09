@@ -1,0 +1,18 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #111;
+  color: #eee;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+#screen-mount {
+  display: inline-block;
+  line-height: 0;
+}
+
+#screen-status {
+  padding: 6px 8px;
+  white-space: pre-wrap;
+}

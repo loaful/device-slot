@@ -260,6 +260,13 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--slot`: alias for --serial
   - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
   - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen ui [--no-open] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — open an embedded loopback WebUI to watch and control a screen.sock in the browser (mutating, --dry-run)
+  - `--no-open`: print the single-use launch URL instead of opening the default browser
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
 - `device-slot broker serve [--listen <addr>] [--path-prefix <path>] [--broker-id <id>] [--dry-run]` — run the routing-only WebSocket relay broker on a single HTTP path prefix (zero lease authority) (read-only, --dry-run)
   - `--listen`: TCP listen address (e.g. 127.0.0.1:8080)
   - `--path-prefix`: URL path prefix served behind a reverse proxy (e.g. /slot)

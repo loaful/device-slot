@@ -233,7 +233,7 @@ func showInfoDialog(ctx context.Context, mac MacTools, title, body string) error
 // and never echoing the URL in any error message.
 func openLendPageURL(ctx context.Context, mac MacTools, rawURL string) error {
 	if !isValidLoopbackBootURL(rawURL) {
-		return envelope.New(envelope.CodeInvalidInput, "refusing to open non-loopback or malformed lend page URL")
+		return envelope.New(envelope.CodeInvalidInput, "refusing to open non-loopback or malformed loopback page URL")
 	}
 	im, ok := mac.(MacInputTools)
 	if !ok {
@@ -247,7 +247,7 @@ func openLendPageURL(ctx context.Context, mac MacTools, rawURL string) error {
 		return noDesktopSession(res)
 	}
 	if strings.TrimSpace(res.Stdout) != "opened" {
-		return envelope.New(envelope.CodeInternal, "could not open lend page in default browser (%s)", clip(strings.TrimSpace(res.Stdout)))
+		return envelope.New(envelope.CodeInternal, "could not open loopback page in default browser (%s)", clip(strings.TrimSpace(res.Stdout)))
 	}
 	return nil
 }
