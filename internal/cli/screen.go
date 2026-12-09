@@ -170,6 +170,7 @@ func screenVerbs(program string) []*registry.Verb {
 			Run:        runScreenWatch,
 			Text:       textScreenWatch,
 		},
+		screenUIVerb(program),
 	}
 }
 

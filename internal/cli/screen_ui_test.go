@@ -1,0 +1,278 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/adbproto"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/screenui"
+)
+
+// cliScreenSock is a live hermetic screen session served on screen.sock.
+type cliScreenSock struct {
+	dir  string
+	path string
+	stop func()
+}
+
+func startCLIScreenSock(t *testing.T, rights screen.Rights) *cliScreenSock {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ds-cliui-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	fakeUp := startCLIFakeScreenUpstream(t, "emulator-5554")
+	bridge, err := adbbridge.New(adbbridge.Config{
+		Meta: adbbridge.LeaseMeta{
+			LeaseID: "sl-cliui1", Slot: "emulator-5554", Serial: "emulator-5554",
+			Fence: 1, Profile: adbproto.ProfileFull, TransportID: 1,
+		},
+		Policy:             adbproto.FullPolicy(),
+		DialUpstream:       fakeUp.dialer(),
+		RevSocketRoot:      filepath.Join(dir, "rev"),
+		DisableExpiryTimer: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := screen.StartSession(context.Background(), screen.SessionConfig{Bridge: bridge, StateDir: dir, Rights: rights})
+	if err != nil {
+		_ = bridge.Close()
+		t.Fatal(err)
+	}
+	srv, err := screen.StartSocketServer(screen.SocketServerConfig{Session: sess, StateDir: dir, LeaseID: "sl-cliui1"})
+	if err != nil {
+		_ = sess.Close()
+		_ = bridge.Close()
+		t.Fatal(err)
+	}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			_ = srv.Close()
+			_ = sess.Close()
+			_ = bridge.Close()
+		})
+	}
+	t.Cleanup(stop)
+	return &cliScreenSock{dir: dir, path: srv.SocketPath(), stop: stop}
+}
+
+// fakeOpenMac records URLs opened through the stdin-only NSWorkspace opener.
+type fakeOpenMac struct {
+	mu     sync.Mutex
+	stdins []string
+	argvs  [][]string
+	fail   bool
+}
+
+func (f *fakeOpenMac) Run(ctx context.Context, tool string, args ...string) (MacToolResult, error) {
+	return MacToolResult{Exit: 1, Stderr: "unexpected tool"}, nil
+}
+
+func (f *fakeOpenMac) RunWithInput(ctx context.Context, stdin io.Reader, tool string, args ...string) (MacToolResult, error) {
+	raw, _ := io.ReadAll(stdin)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stdins = append(f.stdins, strings.TrimSpace(string(raw)))
+	f.argvs = append(f.argvs, append([]string{tool}, args...))
+	if f.fail {
+		return MacToolResult{Stdout: "failed\n"}, nil
+	}
+	return MacToolResult{Stdout: "opened\n"}, nil
+}
+
+type screenUIRun struct {
+	code   chan int
+	errBuf *bytes.Buffer
+	doc    struct {
+		OK       bool         `json:"ok"`
+		Data     screenUIInfo `json:"data"`
+		Warnings []string     `json:"warnings"`
+	}
+}
+
+func runScreenUIAsync(t *testing.T, sock *cliScreenSock, mac MacTools, args ...string) *screenUIRun {
+	t.Helper()
+	pr, pw := io.Pipe()
+	r := &screenUIRun{code: make(chan int, 1), errBuf: &bytes.Buffer{}}
+	go func() {
+		code := Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    append([]string{"screen", "ui", "--json"}, args...),
+			Getenv:  func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": sock.dir}[k] },
+			Home:    sock.dir,
+			Cwd:     sock.dir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: pw, Err: r.errBuf},
+			Mac:     mac,
+		})
+		_ = pw.Close()
+		r.code <- code
+	}()
+	if err := json.NewDecoder(pr).Decode(&r.doc); err != nil {
+		t.Fatalf("decode screen ui envelope: %v (stderr=%q)", err, r.errBuf.String())
+	}
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+	return r
+}
+
+func (r *screenUIRun) wait(t *testing.T) int {
+	t.Helper()
+	select {
+	case c := <-r.code:
+		return c
+	case <-time.After(10 * time.Second):
+		t.Fatal("screen ui did not exit after its screen session ended")
+		return -1
+	}
+}
+
+var bootURLRe = regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]+/#boot=([A-Za-z0-9_-]{43})$`)
+
+func TestScreenUIDryRunAndMissingSocket(t *testing.T) {
+	dir := t.TempDir()
+	reg := BuildFor(registry.DefaultProgram)
+	run := func(args ...string) (int, map[string]any) {
+		var out, errB bytes.Buffer
+		code := Execute(reg, Process{
+			Argv0:   "device-slot",
+			Args:    append([]string{"screen", "ui", "--json"}, args...),
+			Getenv:  func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": dir}[k] },
+			Home:    dir,
+			Cwd:     dir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: &out, Err: &errB},
+		})
+		var doc map[string]any
+		_ = json.Unmarshal(out.Bytes(), &doc)
+		return code, doc
+	}
+	code, doc := run("--socket", "rel/screen.sock", "--dry-run", "--no-open")
+	data, _ := doc["data"].(map[string]any)
+	if code != 0 || data["dry_run"] != true || data["socket"] != filepath.Join(dir, "rel", "screen.sock") || data["opened"] != false {
+		t.Fatalf("dry-run code=%d doc=%v", code, doc)
+	}
+	// No live session: fails before binding a listener, with a screen error.
+	code, doc = run("--socket", filepath.Join(dir, "missing.sock"), "--no-open")
+	if code == 0 || doc["ok"] != false {
+		t.Fatalf("missing socket code=%d doc=%v", code, doc)
+	}
+}
+
+func TestScreenUINoOpenServesBridgeAndExitsWhenSessionEnds(t *testing.T) {
+	sock := startCLIScreenSock(t, screen.RightsInteract)
+	run := runScreenUIAsync(t, sock, nil, "--socket", sock.path, "--no-open")
+	info := run.doc.Data
+	m := bootURLRe.FindStringSubmatch(info.URL)
+	if !run.doc.OK || m == nil || info.Opened || info.Rights != screen.RightsInteract || info.Width == 0 || info.Socket != sock.path {
+		t.Fatalf("unexpected screen ui envelope: %+v", run.doc)
+	}
+	if !strings.HasPrefix(info.URL, info.Origin+"/#boot=") {
+		t.Fatalf("url %q not under origin %q", info.URL, info.Origin)
+	}
+
+	// Boot exchange, then an authenticated WebSocket reaches the live session.
+	req, _ := http.NewRequest(http.MethodPost, info.Origin+"/api/session", strings.NewReader(`{"boot":"`+m[1]+`"}`))
+	req.Header.Set("Origin", info.Origin)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sess)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || sess.Token == "" {
+		t.Fatalf("session exchange status=%d", resp.StatusCode)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(info.Origin, "http")+"/ws", &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Origin": []string{info.Origin}},
+		Subprotocols: []string{screenui.WSSubprotocol, "auth." + sess.Token},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.CloseNow()
+	_, msg, err := ws.Read(ctx)
+	if err != nil || len(msg) < 5 || msg[4] != byte(screen.RecordHello) || int(binary.BigEndian.Uint32(msg[:4])) != len(msg)-4 {
+		t.Fatalf("first ws record: %v (%d bytes)", err, len(msg))
+	}
+	var hello screen.HelloMessage
+	if err := json.Unmarshal(msg[5:], &hello); err != nil || hello.Protocol != screen.WireProtocol || hello.Rights != screen.RightsInteract {
+		t.Fatalf("hello %+v err=%v", hello, err)
+	}
+
+	// Ending the screen session removes screen.sock; screen ui exits 0 and
+	// its listener is gone.
+	sock.stop()
+	if code := run.wait(t); code != 0 {
+		t.Fatalf("screen ui exit=%d, want 0 (stderr=%q)", code, run.errBuf.String())
+	}
+	if _, err := (&http.Client{Timeout: time.Second}).Get(info.Origin + "/"); err == nil {
+		t.Fatal("screen ui listener still serving after exit")
+	}
+}
+
+func TestScreenUIOpensBrowserViaStdinOnly(t *testing.T) {
+	sock := startCLIScreenSock(t, screen.RightsView)
+	mac := &fakeOpenMac{}
+	run := runScreenUIAsync(t, sock, mac, "--socket", sock.path)
+	if !run.doc.OK || !run.doc.Data.Opened || run.doc.Data.URL != "" || run.doc.Data.Rights != screen.RightsView {
+		t.Fatalf("unexpected envelope: %+v", run.doc)
+	}
+	mac.mu.Lock()
+	stdins, argvs := append([]string(nil), mac.stdins...), mac.argvs
+	mac.mu.Unlock()
+	if len(stdins) != 1 || !bootURLRe.MatchString(stdins[0]) || !strings.HasPrefix(stdins[0], run.doc.Data.Origin) {
+		t.Fatalf("opener stdin = %q, want one #boot= URL", stdins)
+	}
+	token := bootURLRe.FindStringSubmatch(stdins[0])[1]
+	port := strings.TrimPrefix(run.doc.Data.Origin, "http://127.0.0.1:")
+	for _, a := range argvs[0] {
+		if strings.Contains(a, token) || strings.Contains(a, port) {
+			t.Fatalf("launch URL leaked into opener argv: %q", argvs[0])
+		}
+	}
+	sock.stop()
+	if code := run.wait(t); code != 0 {
+		t.Fatalf("screen ui exit=%d", code)
+	}
+}
+
+func TestScreenUIPrintsURLWhenBrowserCannotOpen(t *testing.T) {
+	for name, mac := range map[string]MacTools{"no mac tools": nil, "open fails": &fakeOpenMac{fail: true}} {
+		t.Run(name, func(t *testing.T) {
+			sock := startCLIScreenSock(t, screen.RightsInteract)
+			run := runScreenUIAsync(t, sock, mac, "--socket", sock.path)
+			if !run.doc.OK || run.doc.Data.Opened || !bootURLRe.MatchString(run.doc.Data.URL) || len(run.doc.Warnings) != 1 {
+				t.Fatalf("unexpected envelope: %+v", run.doc)
+			}
+			sock.stop()
+			if code := run.wait(t); code != 0 {
+				t.Fatalf("screen ui exit=%d", code)
+			}
+		})
+	}
+}

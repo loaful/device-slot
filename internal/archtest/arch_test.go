@@ -46,6 +46,7 @@ var noExecRoots = []string{
 	"internal/broker",
 	"internal/lend",
 	"internal/lendui",
+	"internal/screenui",
 	"internal/p2p",
 	"internal/screen",
 	// The release client downloads and verifies; delegating to brew and
@@ -740,7 +741,18 @@ func isStringLiteralArg(args []ast.Expr, idx int, want string) bool {
 	return err == nil && val == want
 }
 
+// loopbackUIPkgs are the ephemeral loopback browser UI packages: each binds
+// only literal tcp4 127.0.0.1:0, is imported only by internal/cli, is
+// unreachable from listener-banned closures, and never imports ADB, tunnel,
+// or screen session packages.
+var loopbackUIPkgs = []string{"internal/lendui", "internal/screenui"}
+
 func lendUIHardeningViolations(t *testing.T, root string) []string {
+	t.Helper()
+	return loopbackUIHardeningViolations(t, root, loopbackUIPkgs)
+}
+
+func loopbackUIHardeningViolations(t *testing.T, root string, uiPkgs []string) []string {
 	t.Helper()
 	allFiles := sources(t, root)
 	pkgFiles := map[string][]file{}
@@ -749,11 +761,22 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 	}
 
 	var bad []string
-	if len(pkgFiles["internal/lendui"]) == 0 {
-		bad = append(bad, "internal/lendui: required package has no non-test Go source files")
+	for _, uiPkg := range uiPkgs {
+		bad = append(bad, loopbackUIPackageViolations(allFiles, pkgFiles, uiPkg)...)
+	}
+	bad = append(bad, cliListenerViolations(pkgFiles)...)
+	sort.Strings(bad)
+	return bad
+}
+
+// loopbackUIPackageViolations applies Rules A-C to one loopback UI package.
+func loopbackUIPackageViolations(allFiles []file, pkgFiles map[string][]file, uiPkg string) []string {
+	var bad []string
+	if len(pkgFiles[uiPkg]) == 0 {
+		bad = append(bad, uiPkg+": required package has no non-test Go source files")
 	}
 
-	lendUIImport := module + "/internal/lendui"
+	lendUIImport := module + "/" + uiPkg
 	forbiddenLendUIImports := map[string]bool{
 		module + "/internal/adb":        true,
 		module + "/internal/adbproto":   true,
@@ -764,20 +787,20 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 		"net/http/httputil":             true,
 	}
 
-	// Rule A: internal/lendui may be imported ONLY by internal/cli.
+	// Rule A: the UI package may be imported ONLY by internal/cli.
 	for _, f := range allFiles {
-		if f.rel == "internal/cli" || f.rel == "internal/lendui" {
+		if f.rel == "internal/cli" || f.rel == uiPkg {
 			continue
 		}
 		for _, im := range f.ast.Imports {
 			p, _ := strconv.Unquote(im.Path.Value)
 			if p == lendUIImport {
-				bad = append(bad, f.fset.Position(im.Pos()).String()+" internal/lendui may only be imported by internal/cli (found in "+f.rel+")")
+				bad = append(bad, f.fset.Position(im.Pos()).String()+" "+uiPkg+" may only be imported by internal/cli (found in "+f.rel+")")
 			}
 		}
 	}
 
-	// Rule B: internal/lendui must be transitively unreachable from listener-banned closures.
+	// Rule B: the UI package must be transitively unreachable from listener-banned closures.
 	visited := map[string]bool{}
 	var queue []string
 	for _, p := range noTCPListenPkgs {
@@ -791,8 +814,8 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if cur == "internal/lendui" {
-			bad = append(bad, "internal/lendui: reachable from listener-banned package closure")
+		if cur == uiPkg {
+			bad = append(bad, uiPkg+": reachable from listener-banned package closure")
 		}
 		for _, f := range pkgFiles[cur] {
 			for _, im := range f.ast.Imports {
@@ -808,16 +831,17 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 		}
 	}
 
-	// Rule C: inside internal/lendui, bind ONLY literal tcp4 127.0.0.1:0 and
-	// never import ADB or reverse-proxy packages. Reject both direct calls and
-	// function/method values or ListenConfig references outside the permitted
-	// literal net.Listen("tcp4", "127.0.0.1:0") call position (S2).
-	for _, f := range pkgFiles["internal/lendui"] {
+	// Rule C: inside the UI package, bind ONLY literal tcp4 127.0.0.1:0 and
+	// never import ADB, tunnel, screen, or reverse-proxy packages. Reject both
+	// direct calls and function/method values or ListenConfig references
+	// outside the permitted literal net.Listen("tcp4", "127.0.0.1:0") call
+	// position (S2).
+	for _, f := range pkgFiles[uiPkg] {
 		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
 		for _, im := range f.ast.Imports {
 			p, _ := strconv.Unquote(im.Path.Value)
 			if forbiddenLendUIImports[p] {
-				bad = append(bad, f.fset.Position(im.Pos()).String()+" forbidden import "+p+" in internal/lendui")
+				bad = append(bad, f.fset.Position(im.Pos()).String()+" forbidden import "+p+" in "+uiPkg)
 			}
 		}
 		permittedNetListen := map[*ast.SelectorExpr]bool{}
@@ -845,29 +869,35 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 			if path, name, isQual := qualified(f, sel); isQual {
 				switch {
 				case path == "net" && (name == "ListenTCP" || name == "ListenUDP" || name == "ListenIP" || name == "ListenPacket" || name == "ListenMulticastUDP" || name == "ListenUnix" || name == "ListenUnixgram" || name == "ListenConfig" || name == "FileListener" || name == "FilePacketConn"):
-					bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/lendui")
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in "+uiPkg)
 				case path == "net" && name == "Listen" && !permittedNetListen[sel]:
-					bad = append(bad, f.fset.Position(sel.Pos()).String()+" net.Listen in internal/lendui must only be called directly with literal \"tcp4\", \"127.0.0.1:0\"")
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" net.Listen in "+uiPkg+" must only be called directly with literal \"tcp4\", \"127.0.0.1:0\"")
 				case path == "net/http" && (name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
-					bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/lendui")
+					bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in "+uiPkg)
 				}
 				return true
 			}
 			switch sel.Sel.Name {
 			case "Listen", "ListenPacket", "ListenAndServe", "ListenAndServeTLS", "ServeTLS":
-				bad = append(bad, f.fset.Position(sel.Pos()).String()+" ."+sel.Sel.Name+" forbidden in internal/lendui")
+				bad = append(bad, f.fset.Position(sel.Pos()).String()+" ."+sel.Sel.Name+" forbidden in "+uiPkg)
 			}
 			return true
 		})
 	}
+	return bad
+}
 
+// cliListenerViolations applies Rule D to internal/cli.
+func cliListenerViolations(pkgFiles map[string][]file) []string {
+	var bad []string
 	// Rule D: across the entire internal/cli package (regardless of filename),
 	// no TCP/UDP/HTTP listener or server reference (including function values,
 	// method values, method expressions, and ListenConfig/http.Server types)
 	// may appear except inside the single existing broker server entry point
 	// (`runBrokerServe` in internal/cli/remote.go) and direct AF_UNIX
 	// `net.Listen("unix", ...)` calls. This proves the lend worker serves HTTP
-	// exclusively through internal/lendui (S2).
+	// exclusively through internal/lendui and `screen ui` exclusively through
+	// internal/screenui (S2).
 	for _, f := range pkgFiles["internal/cli"] {
 		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
 		isRemoteFile := filepath.Base(f.path) == "remote.go"
@@ -904,7 +934,7 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 					case path == "net" && name == "Listen" && !permittedUnixListen[sel]:
 						bad = append(bad, f.fset.Position(sel.Pos()).String()+" net.Listen outside direct \"unix\" call forbidden in internal/cli")
 					case path == "net/http" && (name == "Server" || name == "ListenAndServe" || name == "ListenAndServeTLS" || name == "Serve" || name == "ServeTLS"):
-						bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/cli (serve HTTP only from internal/lendui or broker serve)")
+						bad = append(bad, f.fset.Position(sel.Pos()).String()+" "+path+"."+name+" forbidden in internal/cli (serve HTTP only from internal/lendui, internal/screenui, or broker serve)")
 					}
 					return true
 				}
@@ -923,7 +953,7 @@ func lendUIHardeningViolations(t *testing.T, root string) []string {
 
 func TestLendUIHardening(t *testing.T) {
 	if bad := lendUIHardeningViolations(t, moduleRoot(t)); len(bad) > 0 {
-		t.Fatalf("internal/lendui security boundary violation:\n%s", strings.Join(bad, "\n"))
+		t.Fatalf("loopback UI (internal/lendui, internal/screenui) security boundary violation:\n%s", strings.Join(bad, "\n"))
 	}
 }
 
@@ -984,6 +1014,57 @@ func TestLendUIHardeningCatchesPlantedViolations(t *testing.T) {
 		if containsFile(bad, clean) {
 			t.Errorf("clean file %s was flagged:\n%s", clean, strings.Join(bad, "\n"))
 		}
+	}
+}
+
+// TestScreenUIHardeningCatchesPlantedViolations proves Rules A-C guard
+// internal/screenui exactly as they guard internal/lendui, including its ban
+// on importing the screen session package it bridges to.
+func TestScreenUIHardeningCatchesPlantedViolations(t *testing.T) {
+	root := plantModule(t, map[string]string{
+		"internal/screenui/bad1.go":        "package screenui\nimport \"net\"\nfunc A() { _, _ = net.Listen(\"tcp\", \"127.0.0.1:0\") }\n",
+		"internal/screenui/bad2.go":        "package screenui\nimport \"net\"\nfunc B() { _, _ = net.Listen(\"tcp4\", \"0.0.0.0:0\") }\n",
+		"internal/screenui/bad3.go":        "package screenui\nimport \"net/http\"\nfunc C() { _ = http.ListenAndServe(\"127.0.0.1:0\", nil) }\n",
+		"internal/screenui/bad4.go":        "package screenui\nimport _ \"" + module + "/internal/screen\"\n",
+		"internal/screenui/bad5.go":        "package screenui\nimport \"net\"\nfunc E() { var lc net.ListenConfig; _ = lc }\n",
+		"internal/screen/ok.go":            "package screen\nconst X = 1\n",
+		"internal/other/bad_import.go":     "package other\nimport _ \"" + module + "/internal/screenui\"\n",
+		"internal/lend/reach.go":           "package lend\nimport _ \"" + module + "/internal/other\"\n",
+		"internal/screenui/ok.go":          "package screenui\nimport (\n\t\"net\"\n\t\"net/http\"\n)\nfunc OK(s *http.Server) { ln, _ := net.Listen(\"tcp4\", \"127.0.0.1:0\"); _ = s.Serve(ln); _, _ = net.Dial(\"unix\", \"/tmp/s.sock\") }\n",
+		"internal/cli/screen_ui_ok.go":     "package cli\nimport _ \"" + module + "/internal/screenui\"\n",
+		"internal/lendui/ok.go":            "package lendui\nconst X = 1\n",
+		"internal/cli/screen_ui_listen.go": "package cli\nimport \"net\"\nfunc Bad() { _, _ = net.Listen(\"tcp4\", \"127.0.0.1:0\") }\n",
+	})
+	bad := loopbackUIHardeningViolations(t, root, []string{"internal/screenui"})
+	for _, want := range []string{
+		"internal/screenui/bad1.go",
+		"internal/screenui/bad2.go",
+		"internal/screenui/bad3.go",
+		"internal/screenui/bad4.go",
+		"internal/screenui/bad5.go",
+		"internal/other/bad_import.go",
+		"internal/cli/screen_ui_listen.go",
+	} {
+		if !containsFile(bad, want) {
+			t.Errorf("planted violation in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
+		}
+	}
+	reachable := false
+	for _, line := range bad {
+		if strings.Contains(line, "internal/screenui: reachable from listener-banned") {
+			reachable = true
+		}
+	}
+	if !reachable {
+		t.Errorf("planted transitive reachability of internal/screenui not caught; got:\n%s", strings.Join(bad, "\n"))
+	}
+	for _, clean := range []string{"internal/screenui/ok.go", "internal/cli/screen_ui_ok.go"} {
+		if containsFile(bad, clean) {
+			t.Errorf("clean file %s was flagged:\n%s", clean, strings.Join(bad, "\n"))
+		}
+	}
+	if missing := loopbackUIHardeningViolations(t, plantModule(t, map[string]string{"internal/cli/x.go": "package cli\n"}), []string{"internal/screenui"}); len(missing) == 0 || !strings.Contains(strings.Join(missing, "\n"), "internal/screenui: required package has no non-test Go source files") {
+		t.Errorf("missing internal/screenui package not reported: %v", missing)
 	}
 }
 

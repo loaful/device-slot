@@ -2,17 +2,16 @@
   "name": "device-slot-screen-browser",
   "private": true,
   "version": "0.1.0",
-  "description": "Test-only device-slot-screen/1 TypeScript conformance tests, reference WebCodecs browser consumer, and Playwright Chromium E2E gate",
+  "description": "device-slot-screen/1 TypeScript wire codec and browser consumer: the single frontend source embedded into bin/device-slot (`screen ui`), plus conformance tests and the Playwright Chromium E2E gate",
   "type": "module",
   "scripts": {
-    "build:browser": "esbuild src/consumer.ts --bundle --format=esm --target=es2022 --outfile=dist/consumer.js --sourcemap",
     "build:node": "tsc -p tsconfig.json",
-    "build": "npm run build:node && npm run build:browser",
+    "build:embed": "node scripts/build-embed.mjs",
+    "build": "npm run build:node && npm run build:embed",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.browser.json",
     "test:conformance": "node --test dist/test/wire_conformance.test.js",
     "test:e2e": "node --test dist/test/chromium_e2e.test.js",
-    "test": "npm run typecheck && npm run build && npm run test:conformance && npm run test:e2e",
-    "bridge": "npm run build && node dist/src/bridge.js"
+    "test": "npm run typecheck && npm run build && npm run test:conformance && npm run test:e2e"
   },
   "engines": {
     "node": ">=22.0.0"
