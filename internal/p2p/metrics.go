@@ -17,15 +17,15 @@ import (
 type DirectFailureKind string
 
 const (
-	FailureNone                DirectFailureKind = ""
-	FailureNoCandidates        DirectFailureKind = "no_candidates"
-	FailureSTUNUnreachable     DirectFailureKind = "stun_unreachable"
-	FailureICETimeout          DirectFailureKind = "ice_timeout"
-	FailureICEPairAborted      DirectFailureKind = "ice_pair_aborted"
+	FailureNone                 DirectFailureKind = ""
+	FailureNoCandidates         DirectFailureKind = "no_candidates"
+	FailureSTUNUnreachable      DirectFailureKind = "stun_unreachable"
+	FailureICETimeout           DirectFailureKind = "ice_timeout"
+	FailureICEPairAborted       DirectFailureKind = "ice_pair_aborted"
 	FailureQUICHandshakeTimeout DirectFailureKind = "quic_handshake_timeout"
-	FailureQUICFailed          DirectFailureKind = "quic_failed"
-	FailureLaneHandshakeFailed DirectFailureKind = "lane_handshake_failed"
-	FailureUDPBlocked          DirectFailureKind = "udp_blocked"
+	FailureQUICFailed           DirectFailureKind = "quic_failed"
+	FailureLaneHandshakeFailed  DirectFailureKind = "lane_handshake_failed"
+	FailureUDPBlocked           DirectFailureKind = "udp_blocked"
 )
 
 // fallbackReason maps DirectFailureKind onto the current tunnel.FallbackReason

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -1073,17 +1074,12 @@ func (pr *Provider) runICENegotiation(
 		role = "caller"
 	}
 	_ = agent.OnSelectedCandidatePairChange(func(local, remote ice.Candidate) {
-		newLocalAP, okL := candidateLocalSocketAddrPort(local)
-		newRemoteAP, okR := candidateAddrPort(remote)
-		sameEndpoint := okL && okR &&
-			newLocalAP == localSockAP &&
-			fnet.lookupPinnedConn(newLocalAP) == pinnedConn &&
-			newRemoteAP == remoteAP
-		if !sameEndpoint {
+		keep := samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, local, remote)
+		if !keep {
 			pktConn.Abort()
 		}
 		if pr.OnSelectedPairChangeObserved != nil {
-			pr.OnSelectedPairChangeObserved(role, local, remote, !sameEndpoint)
+			pr.OnSelectedPairChangeObserved(role, local, remote, !keep)
 		}
 	})
 
@@ -1108,6 +1104,30 @@ func (pr *Provider) runICENegotiation(
 		pktConn:   pktConn,
 		stopWaves: stopWaves,
 	}, nil
+}
+
+// samePinnedEndpoint reports whether (local, remote) refers to the exact same
+// real local UDP socket and canonical remote AddrPort as the pinned pair.
+// Metadata-only updates (such as prflx -> srflx at the same ip:port) return
+// true; any change to the local socket or remote endpoint returns false.
+func samePinnedEndpoint(
+	fnet *FilteredNet,
+	pinnedLocalAP netip.AddrPort,
+	pinnedConn *pinnedUDPConn,
+	pinnedRemoteAP netip.AddrPort,
+	local, remote ice.Candidate,
+) bool {
+	if fnet == nil || pinnedConn == nil || local == nil || remote == nil {
+		return false
+	}
+	newLocalAP, okL := candidateLocalSocketAddrPort(local)
+	newRemoteAP, okR := candidateAddrPort(remote)
+	if !okL || !okR {
+		return false
+	}
+	return newLocalAP == pinnedLocalAP &&
+		fnet.lookupPinnedConn(newLocalAP) == pinnedConn &&
+		newRemoteAP == pinnedRemoteAP
 }
 
 func buildQUICConfig(ctx context.Context) *quic.Config {
