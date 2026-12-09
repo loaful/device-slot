@@ -55,13 +55,13 @@ func matchProcSnippet(procRoot, jarPath, scidHex string) string {
 			"is_target_proc() { "+
 			"pid=\"$1\"; "+
 			"[ \"$pid\" = \"$$\" ] && return 1; "+
-			"c=$(tr '\\0' '\\n' < \"$PROC/$pid/cmdline\" 2>/dev/null) || return 1; "+
+			"c=$(cat \"$PROC/$pid/cmdline\" 2>/dev/null | tr '\\0' '\\n') || return 1; "+
 			"[ -n \"$c\" ] || return 1; "+
 			"argv0=${c%%%%\"$NL\"*}; "+
 			"case \"$argv0\" in app_process|app_process32|app_process64|*/app_process|*/app_process32|*/app_process64) ;; *) return 1 ;; esac; "+
 			"case \"$NL$c$NL\" in *\"$NL$CLS$NL\"*) ;; *) return 1 ;; esac; "+
 			"case \"$NL$c$NL\" in *\"$NL$SCID$NL\"*) ;; *) return 1 ;; esac; "+
-			"if e=$(tr '\\0' '\\n' < \"$PROC/$pid/environ\" 2>/dev/null) && [ -n \"$e\" ]; then "+
+			"if e=$(cat \"$PROC/$pid/environ\" 2>/dev/null | tr '\\0' '\\n') && [ -n \"$e\" ]; then "+
 			"case \"$NL$e$NL\" in *\"$NL\"CLASSPATH=\"$JAR\"\"$NL\"*) ;; *) return 1 ;; esac; "+
 			"fi; "+
 			"return 0; "+
@@ -142,7 +142,7 @@ func buildCleanupOrVerifyCommand(procRoot, jarPath, scidHex string, mutate bool)
 	}
 	// Fail closed if /proc is unobservable (cannot read /proc or our own /proc/$$/cmdline).
 	procCheck := "if [ ! -d \"$PROC\" ]; then printf '%sproc_unreadable\\n'; exit 0; fi; " +
-		"if [ \"$PROC\" = '/proc' ] && ! tr '\\0' '\\n' < \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; "
+		"if [ \"$PROC\" = '/proc' ] && ! cat \"/proc/$$/cmdline\" >/dev/null 2>&1; then printf '%sproc_unreadable\\n'; exit 0; fi; "
 	cmd := fmt.Sprintf(
 		"%s"+procCheck+
 			"%s"+
