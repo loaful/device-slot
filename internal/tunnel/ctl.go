@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
 )
@@ -15,11 +16,14 @@ const (
 	// maxCtlMessageBytes strictly bounds every control-lane JSON record (spec §5.3).
 	maxCtlMessageBytes = 16 * 1024
 	maxCtlNonceBytes   = 64
+	maxCtlJSONDepth    = 8
+	maxCtlJSONKeys     = 64
 
 	CtlTypeChallenge      = "challenge"
 	CtlTypeAck            = "ack"
 	CtlTypeCommit         = "commit"
 	CtlTypeCommitAck      = "commit_ack"
+	CtlTypeAttribution    = "attribution"
 	CtlTypeOwnerRevoked   = "owner_revoked"
 	CtlTypeCallerReleased = "caller_released"
 	CtlTypeTerminalAck    = "terminal_ack"
@@ -28,19 +32,20 @@ const (
 )
 
 // CtlMessage is a bounded, typed control-lane record carried 1:1 over the
-// independent ctl EncryptedConn (spec §5.3, §5.4).
+// independent ctl EncryptedConn (spec §5.3, §5.4, v0.7.0 spec §1 D2).
 type CtlMessage struct {
-	Type      string     `json:"type"`
-	LeaseID   string     `json:"lease_id,omitempty"`
-	Fence     uint64     `json:"fence,omitempty"`
-	Nonce     string     `json:"nonce,omitempty"`
-	Attempt   uint32     `json:"attempt,omitempty"`
-	Path      PathKind   `json:"path,omitempty"`
-	Epoch     uint64     `json:"epoch,omitempty"`
-	Cause     CloseCause `json:"cause,omitempty"`
-	DataRXSeq uint64     `json:"data_rx_seq,omitempty"`
-	Phase     ClosePhase `json:"phase,omitempty"`
-	Bytes     uint64     `json:"bytes,omitempty"`
+	Type        string           `json:"type"`
+	LeaseID     string           `json:"lease_id,omitempty"`
+	Fence       uint64           `json:"fence,omitempty"`
+	Nonce       string           `json:"nonce,omitempty"`
+	Attempt     uint32           `json:"attempt,omitempty"`
+	Path        PathKind         `json:"path,omitempty"`
+	Epoch       uint64           `json:"epoch,omitempty"`
+	Cause       CloseCause       `json:"cause,omitempty"`
+	DataRXSeq   uint64           `json:"data_rx_seq,omitempty"`
+	Phase       ClosePhase       `json:"phase,omitempty"`
+	Bytes       uint64           `json:"bytes,omitempty"`
+	Attribution *PathAttribution `json:"attribution,omitempty"`
 }
 
 func randomCtlNonce() string {
@@ -65,6 +70,7 @@ func marshalCtlMessage(msg CtlMessage) ([]byte, error) {
 
 func rejectDuplicateJSONKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -73,7 +79,20 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 	if !ok || delim != '{' {
 		return envelope.New(envelope.CodeTicketInvalid, "ctl message must be a JSON object")
 	}
-	seen := map[string]struct{}{}
+	if err := walkCtlJSONObject(dec, 1); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return envelope.New(envelope.CodeTicketInvalid, "trailing data in ctl message")
+	}
+	return nil
+}
+
+func walkCtlJSONObject(dec *json.Decoder, depth int) error {
+	if depth > maxCtlJSONDepth {
+		return envelope.New(envelope.CodeTicketInvalid, "ctl message exceeds maximum JSON depth")
+	}
+	var seen []string
 	for dec.More() {
 		kTok, err := dec.Token()
 		if err != nil {
@@ -83,22 +102,61 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 		if !ok {
 			return envelope.New(envelope.CodeTicketInvalid, "non-string key in ctl message")
 		}
-		if _, dup := seen[key]; dup {
-			return envelope.New(envelope.CodeTicketInvalid, "duplicate key %q in ctl message", key)
+		if len(seen) >= maxCtlJSONKeys {
+			return envelope.New(envelope.CodeTicketInvalid, "ctl message object exceeds maximum key count")
 		}
-		seen[key] = struct{}{}
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
+		for _, prev := range seen {
+			if strings.EqualFold(prev, key) {
+				return envelope.New(envelope.CodeTicketInvalid, "duplicate key %q in ctl message", key)
+			}
+		}
+		seen = append(seen, key)
+		if err := walkCtlJSONValue(dec, depth); err != nil {
 			return err
 		}
 	}
-	if _, err := dec.Token(); err != nil { // closing '}'
+	tok, err := dec.Token()
+	if err != nil {
 		return err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return envelope.New(envelope.CodeTicketInvalid, "trailing data in ctl message")
+	if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+		return envelope.New(envelope.CodeTicketInvalid, "unterminated JSON object in ctl message")
 	}
 	return nil
+}
+
+func walkCtlJSONValue(dec *json.Decoder, depth int) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return walkCtlJSONObject(dec, depth+1)
+	case '[':
+		if depth+1 > maxCtlJSONDepth {
+			return envelope.New(envelope.CodeTicketInvalid, "ctl message exceeds maximum JSON depth")
+		}
+		for dec.More() {
+			if err := walkCtlJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+			return envelope.New(envelope.CodeTicketInvalid, "unterminated JSON array in ctl message")
+		}
+		return nil
+	default:
+		return envelope.New(envelope.CodeTicketInvalid, "unexpected JSON delimiter in ctl message")
+	}
 }
 
 func decodeCtlMessage(raw []byte) (CtlMessage, error) {
@@ -136,6 +194,13 @@ func validateCtlMessage(msg CtlMessage) error {
 	case CtlTypeCommit, CtlTypeCommitAck:
 		if msg.LeaseID == "" || msg.Fence == 0 || !msg.Path.Valid() || msg.Epoch == 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
+		}
+	case CtlTypeAttribution:
+		if msg.LeaseID == "" || msg.Fence == 0 || msg.Attribution == nil {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl attribution message")
+		}
+		if err := msg.Attribution.Validate(); err != nil {
+			return err
 		}
 	case CtlTypeOwnerRevoked, CtlTypeCallerReleased, CtlTypeTerminalAck:
 		if msg.LeaseID == "" || msg.Fence == 0 {
