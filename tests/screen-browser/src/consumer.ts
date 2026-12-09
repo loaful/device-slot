@@ -770,6 +770,10 @@ class ReferenceScreenConsumer {
 
   #bindPointerInput(el: HTMLElement): void {
     const activePointers = new Set<number>();
+    // A view-rights session is read-only in the page too: no capture, no
+    // pointer state, no input records (the bridge and host refuse them anyway).
+    const inputAllowed = (): boolean =>
+      this.#hello?.rights === "interact" || this.#hello?.rights === "debug";
 
     /** Maps a client point to device pixels for the current hello geometry. */
     const devicePoint = (ev: MouseEvent): { x: number; y: number; width: number; height: number } | null => {
@@ -826,6 +830,7 @@ class ReferenceScreenConsumer {
     );
 
     el.addEventListener("pointerdown", (ev) => {
+      if (!inputAllowed()) return;
       ev.preventDefault();
       activePointers.add(ev.pointerId);
       try {

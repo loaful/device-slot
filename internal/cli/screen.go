@@ -446,6 +446,9 @@ func resolveScreenSocket(env *registry.Env, in registry.Input, verbPath []string
 			if why := sanitize.Check(sanitize.Path, envSock); why != "" {
 				return "", envelope.New(envelope.CodeInvalidInput, "DEVICE_SLOT_SCREEN_SOCKET %s", why)
 			}
+			if !filepath.IsAbs(envSock) && env.Cwd != "" {
+				envSock = filepath.Join(env.Cwd, envSock)
+			}
 			return filepath.Clean(envSock), nil
 		}
 	}

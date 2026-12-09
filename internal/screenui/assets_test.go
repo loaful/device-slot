@@ -27,6 +27,7 @@ var requiredManifestInputs = []string{
 	"tests/screen-browser/src/wire.ts",
 	"tests/screen-browser/src/ui/index.html",
 	"tests/screen-browser/src/ui/app.css",
+	"tests/screen-browser/package.json",
 	"tests/screen-browser/package-lock.json",
 	"tests/screen-browser/scripts/build-embed.mjs",
 }

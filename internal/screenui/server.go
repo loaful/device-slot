@@ -88,6 +88,19 @@ type Lease struct {
 	Note string
 }
 
+// Socket deadlines (variables so tests can shorten them).
+var (
+	// httpReadTimeout and httpWriteTimeout bound every plain HTTP request,
+	// authenticated or not. net/http clears both deadlines when a handler
+	// hijacks the connection, so they never cut an upgraded WebSocket.
+	httpReadTimeout  = 10 * time.Second
+	httpWriteTimeout = 15 * time.Second
+	// hostWriteTimeout bounds one browser-to-screen.sock record write; a host
+	// that stops reading for longer loses this viewer, which frees its
+	// stream slot even if the tab is already gone.
+	hostWriteTimeout = 10 * time.Second
+)
+
 // Config configures one loopback screen UI server.
 type Config struct {
 	// SocketPath is the absolute AF_UNIX screen.sock path every WebSocket
@@ -185,11 +198,11 @@ func Start(cfg Config) (*Server, error) {
 
 		serveDone: make(chan struct{}),
 	}
-	// No ReadTimeout/WriteTimeout: they would survive the WebSocket hijack and
-	// cut long-lived streams. JSON handlers set their own deadlines instead.
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    8 << 10,
 	}
@@ -458,7 +471,10 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid release request")
 		return
 	}
-	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	// The release may outlast the plain-request WriteTimeout.
+	_ = rc.SetWriteDeadline(time.Now().Add(releaseTimeout + 5*time.Second))
 	if s.release == nil || s.leaseFn == nil {
 		writeJSONError(w, http.StatusConflict, "no releasable lease is bound to this screen")
 		return
@@ -723,6 +739,7 @@ func (st *bridgeStream) browserToHost(ctx context.Context) {
 			st.finish(websocket.StatusPolicyViolation, "record type not allowed from browser")
 			return
 		}
+		_ = st.uc.SetWriteDeadline(time.Now().Add(hostWriteTimeout))
 		if _, err := st.uc.Write(msg); err != nil {
 			st.finish(websocket.StatusGoingAway, "screen.sock write failed")
 			return

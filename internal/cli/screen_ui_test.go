@@ -276,3 +276,45 @@ func TestScreenUIPrintsURLWhenBrowserCannotOpen(t *testing.T) {
 		})
 	}
 }
+
+// DEVICE_SLOT_SCREEN_SOCKET may be relative, as for the other screen verbs:
+// it resolves against the working directory before the probe and the bridge.
+func TestScreenUIAcceptsRelativeEnvSocket(t *testing.T) {
+	sock := startCLIScreenSock(t, screen.RightsInteract)
+	rel, err := filepath.Rel(sock.dir, sock.path)
+	if err != nil || filepath.IsAbs(rel) {
+		t.Fatalf("rel %q: %v", rel, err)
+	}
+	pr, pw := io.Pipe()
+	errBuf := &bytes.Buffer{}
+	done := make(chan int, 1)
+	go func() {
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": sock.dir, "DEVICE_SLOT_SCREEN_SOCKET": rel}
+		done <- Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    []string{"screen", "ui", "--json", "--no-open"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Home:    sock.dir,
+			Cwd:     sock.dir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: pw, Err: errBuf},
+		})
+		_ = pw.Close()
+	}()
+	var doc struct {
+		OK   bool         `json:"ok"`
+		Data screenUIInfo `json:"data"`
+	}
+	if err := json.NewDecoder(pr).Decode(&doc); err != nil || !doc.OK || doc.Data.Socket != sock.path || doc.Data.URL == "" {
+		t.Fatalf("screen ui with relative env socket: %v %+v (stderr=%q)", err, doc, errBuf.String())
+	}
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+	sock.stop()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("screen ui did not exit")
+	}
+}

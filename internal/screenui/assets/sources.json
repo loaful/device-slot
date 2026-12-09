@@ -2,8 +2,9 @@
   "generator": "tests/screen-browser/scripts/build-embed.mjs",
   "inputs": {
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
-    "tests/screen-browser/scripts/build-embed.mjs": "0cf7c6e503f29815db10702b1095877a7331a2613738d6cbd392c9bdf6faac9e",
-    "tests/screen-browser/src/consumer.ts": "18801cd51050348fb0220e8199547db6d4d1fcf88b93d4434c9abf6c30aace21",
+    "tests/screen-browser/package.json": "be0d6df531cb073155d1b8046bda3854f37a9bf0c8899148ad629cb65602ab6d",
+    "tests/screen-browser/scripts/build-embed.mjs": "86beb092edd83f8a550adebc32db44c0763c891fe97905a35c51048c31f56c3c",
+    "tests/screen-browser/src/consumer.ts": "89fafbea6a31b35c8660945ae9d1629bd89f9cc150c1010beb7b538a2045e2b4",
     "tests/screen-browser/src/shell.ts": "8c990be744f3ce003d8511488e208317e0ab66c938cc0ff672358e69c642bc0c",
     "tests/screen-browser/src/ui/app.css": "0e6057743fcdc6eacb0c2490668dffc5534904e35ddbb0e56758c9cb6931487c",
     "tests/screen-browser/src/ui/index.html": "a0fe5fdecd04d1edb9da42a4a32223b3c42ac1919d78ee742e3bfc722e6688d4",
@@ -11,7 +12,7 @@
   },
   "outputs": {
     "internal/screenui/assets/app.css": "0e6057743fcdc6eacb0c2490668dffc5534904e35ddbb0e56758c9cb6931487c",
-    "internal/screenui/assets/app.js": "fbe59ee8994c417593fd5d60514d96e234c6b3b4bf30bb9957859162a6953ec5",
+    "internal/screenui/assets/app.js": "58a2d8f6a35be230bc8ae01d959535179a2efb843ce2515aa1202806ee19341a",
     "internal/screenui/assets/index.html": "a0fe5fdecd04d1edb9da42a4a32223b3c42ac1919d78ee742e3bfc722e6688d4"
   }
 }
