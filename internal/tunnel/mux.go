@@ -550,13 +550,14 @@ type Session struct {
 	termRecvOnce sync.Once
 	termAckCh    chan CtlMessage
 
-	commitMu       sync.Mutex
-	commitAckCh    chan CtlMessage
-	commitDoneCh   chan struct{}
-	commitDoneOnce sync.Once
-	committed      bool
-	committedPath  PathKind
-	committedEpoch uint64
+	commitMu        sync.Mutex
+	commitAckCh     chan CtlMessage
+	commitDoneCh    chan struct{}
+	commitDoneOnce  sync.Once
+	committed       bool
+	commitForbidden bool
+	committedPath   PathKind
+	committedEpoch  uint64
 
 	reportMu         sync.Mutex
 	cause            CloseCause
@@ -799,6 +800,24 @@ func (s *Session) Committed() (PathKind, uint64, bool) {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 	return s.committedPath, s.committedEpoch, s.committed
+}
+
+// ForbidCommitIfUncommitted atomically checks whether a generation-matching
+// Commit has already been accepted on this Session; if not, it permanently
+// forbids future Commit acceptance and returns true. If Commit already won, it
+// returns false so the caller MUST stay on this committed Session (single-Commit
+// invariant against concurrent path_choose{relay} or signaling close).
+func (s *Session) ForbidCommitIfUncommitted() bool {
+	if s == nil {
+		return true
+	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.committed {
+		return false
+	}
+	s.commitForbidden = true
+	return true
 }
 
 // WaitCommit blocks until a generation-matching ctl Commit is accepted on this
@@ -1549,6 +1568,9 @@ func (s *Session) ctlWriteLoop() {
 		// coalesced data_rx_ack notifications.
 		select {
 		case out := <-s.prioSendCh:
+			if out.msg.Type == CtlTypeAttribution && out.done == nil && s.localDataClosed.Load() {
+				continue
+			}
 			err := s.writeOneCtl(out.msg)
 			if out.done != nil {
 				out.done <- err
@@ -1569,6 +1591,9 @@ func (s *Session) ctlWriteLoop() {
 		case <-s.ctlDone:
 			return
 		case out := <-s.prioSendCh:
+			if out.msg.Type == CtlTypeAttribution && out.done == nil && s.localDataClosed.Load() {
+				continue
+			}
 			err := s.writeOneCtl(out.msg)
 			if out.done != nil {
 				out.done <- err
@@ -1671,6 +1696,10 @@ func (s *Session) ctlReadLoop() {
 				localPath = PathDirectP2P
 			}
 			s.commitMu.Lock()
+			if s.commitForbidden {
+				s.commitMu.Unlock()
+				continue
+			}
 			if s.committed {
 				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch
 				s.commitMu.Unlock()
@@ -1724,10 +1753,10 @@ func (s *Session) ctlReadLoop() {
 			}
 
 		case CtlTypeAttribution:
-			if msg.LeaseID != s.leaseID || msg.Fence != s.fence || msg.Attribution == nil {
+			// Caller -> Owner only, generation-bound, strictly post-Commit.
+			if s.isClient || msg.LeaseID != s.leaseID || msg.Fence != s.fence || msg.Attribution == nil {
 				continue
 			}
-			// Strictly post-Commit: ignore any attribution sent before Commit.
 			if _, _, ok := s.Committed(); !ok {
 				continue
 			}
@@ -1978,13 +2007,48 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 	}
 }
 
-// SendAttribution records this side's zero-secret PathAttribution locally and
-// flushes it to the peer on the independent ctl lane strictly after Commit
-// (v0.7.0 spec §1 D2). Bounded by ctx; callers should treat send errors as
-// non-fatal so attribution never aborts or stalls a committed session.
+// EnqueueAttribution records Caller's zero-secret PathAttribution locally and
+// submits it asynchronously on the independent ctl lane strictly after Commit
+// without blocking session startup (v0.7.0 spec §1 D2). Drops silently if the
+// ctl send queue is saturated or the session is already closing, so optional
+// attribution never delays startup or starves terminal RPCs.
+func (s *Session) EnqueueAttribution(attr PathAttribution) error {
+	if s == nil {
+		return envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	if !s.isClient {
+		return envelope.New(envelope.CodeInvalidInput, "only caller may send ctl attribution")
+	}
+	if _, _, ok := s.Committed(); !ok {
+		return envelope.New(envelope.CodeInvalidInput, "ctl attribution requires committed session")
+	}
+	san := attr.Sanitized()
+	s.SetLocalAttribution(san)
+	if s.localDataClosed.Load() {
+		return nil
+	}
+	s.enqueueCtl(CtlMessage{
+		Type:        CtlTypeAttribution,
+		LeaseID:     s.leaseID,
+		Fence:       s.fence,
+		Attribution: &san,
+	})
+	return nil
+}
+
+// SendAttribution records Caller's zero-secret PathAttribution locally and
+// flushes it synchronously to Owner on the independent ctl lane strictly after
+// Commit (v0.7.0 spec §1 D2). Bounded by ctx; callers should treat send errors
+// as non-fatal so attribution never aborts or stalls a committed session.
 func (s *Session) SendAttribution(ctx context.Context, attr PathAttribution) error {
 	if s == nil {
 		return envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	if !s.isClient {
+		return envelope.New(envelope.CodeInvalidInput, "only caller may send ctl attribution")
+	}
+	if _, _, ok := s.Committed(); !ok {
+		return envelope.New(envelope.CodeInvalidInput, "ctl attribution requires committed session")
 	}
 	san := attr.Sanitized()
 	s.SetLocalAttribution(san)

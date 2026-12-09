@@ -29,10 +29,6 @@ const (
 	// paired grace window.
 	defaultHostSignalingWaitCap = DefaultBrokerPairedGrace
 
-	// defaultAttributionSendTimeout bounds the best-effort post-Commit flush of
-	// Caller's zero-secret PathAttribution on the ctl lane.
-	defaultAttributionSendTimeout = 500 * time.Millisecond
-
 	// commitSignalingRaceGrace avoids a false path_negotiation_lost when
 	// Caller receives CommitAck and closes /v1/lend in the same millisecond
 	// that Provider's select loop wakes.
@@ -69,25 +65,47 @@ func mergePathAttribution(
 	return attr.Sanitized()
 }
 
-func sendCallerAttributionBestEffort(ctx context.Context, sess *tunnel.Session, leaseDL *tunnel.DualDeadline, attr tunnel.PathAttribution) {
+func enqueueCallerAttribution(sess *tunnel.Session, attr tunnel.PathAttribution) {
 	if sess == nil {
 		return
 	}
 	san := attr.Sanitized()
 	sess.SetLocalAttribution(san)
-	budget := defaultAttributionSendTimeout
-	if leaseDL != nil {
-		rem := leaseDL.Remaining()
-		if rem <= 0 {
-			return
-		}
-		if budget > rem {
-			budget = rem
+	// Strictly non-blocking post-Commit enqueue: never blocks Caller session
+	// startup or starves terminal RPCs if the peer stops reading ctl.
+	_ = sess.EnqueueAttribution(san)
+}
+
+func isNonReachabilityHostDirectErr(err error, canceledByHost bool) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := AsDirectFallbackError(err); ok {
+		return false
+	}
+	if canceledByHost && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return false
+	}
+	return true
+}
+
+func tryAdoptCommittedDirect(sess *tunnel.Session, grace time.Duration) bool {
+	if sess == nil {
+		return false
+	}
+	if _, _, ok := sess.Committed(); ok {
+		return true
+	}
+	if grace > 0 {
+		gctx, gcancel := context.WithTimeout(context.Background(), grace)
+		_, _, err := sess.WaitCommit(gctx)
+		gcancel()
+		if err == nil {
+			return true
 		}
 	}
-	attrCtx, cancel := context.WithTimeout(ctx, budget)
-	_ = sess.SendAttribution(attrCtx, san)
-	cancel()
+	// Atomically forbid any future Commit on sess if not already committed.
+	return !sess.ForbidCommitIfUncommitted()
 }
 
 func extractDirectAttribution(res *DirectResult, err error) (*tunnel.PathAttribution, tunnel.FallbackReason) {
@@ -225,16 +243,14 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 		if p.DataDialer == nil {
 			return nil, envelope.New(envelope.CodeInternal, "relay data dialer not configured")
 		}
-		effRelayTimeout := relayTimeout
-		if p.LeaseDL != nil {
-			rem := p.LeaseDL.Remaining()
-			if rem <= 0 {
+		rem := remainingPostAccept()
+		if rem <= 0 {
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
 			}
-			if effRelayTimeout > rem {
-				effRelayTimeout = rem
-			}
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before relay dial")
 		}
+		effRelayTimeout := min(relayTimeout, rem)
 		dialCtx, cancelDial := context.WithTimeout(ctx, effRelayTimeout)
 		defer cancelDial()
 
@@ -275,7 +291,7 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 		}
 		commitDur := time.Since(commitStart)
 		callerAttr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, sess.SetupDuration(), commitDur, reason)
-		sendCallerAttributionBestEffort(ctx, sess, p.LeaseDL, callerAttr)
+		enqueueCallerAttribution(sess, callerAttr)
 		if p.Boot.Signaling != nil {
 			_ = p.Boot.Signaling.Close()
 		}
@@ -386,7 +402,7 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 		}
 		commitDur := time.Since(commitStart)
 		callerAttr := mergePathAttribution(directRes.Attribution, time.Since(negotiateStart), directDur, 0, commitDur, "")
-		sendCallerAttributionBestEffort(ctx, directSess, p.LeaseDL, callerAttr)
+		enqueueCallerAttribution(directSess, callerAttr)
 		if p.Boot.Signaling != nil {
 			_ = p.Boot.Signaling.Close()
 		}
@@ -475,6 +491,7 @@ type HostNegotiateResult struct {
 	Phase            tunnel.ClosePhase
 	Cause            tunnel.CloseCause
 	FallbackReason   tunnel.FallbackReason
+	SetupDuration    time.Duration
 	OwnerAttribution *tunnel.PathAttribution
 }
 
@@ -536,6 +553,17 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	)
 	waitCap := budgets.PostAcceptCap
 	handshakeTimeout := budgets.HandshakeTimeout
+	postAcceptDeadline := negotiateStart.Add(waitCap)
+	remainingPostAccept := func() time.Duration {
+		rem := time.Until(postAcceptDeadline)
+		if p.LeaseDL != nil {
+			lrem := p.LeaseDL.Remaining()
+			if lrem < rem {
+				rem = lrem
+			}
+		}
+		return rem
+	}
 
 	var checkDL, ctlCheckDL tunnel.DeadlineCheck
 	if p.LeaseDL != nil {
@@ -545,24 +573,32 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		ctlCheckDL = p.CtlDL.Check
 	}
 
-	dialAndAwaitRelayCommit := func(reason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (HostNegotiateResult, error) {
+	dialAndAwaitRelayCommit := func(sessionReason, ownerLocalReason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (HostNegotiateResult, error) {
+		ownerReason := ownerLocalReason
+		if sessionReason == tunnel.FallbackForcedRelay {
+			ownerReason = tunnel.FallbackForcedRelay
+		} else if ownerReason == "" {
+			ownerReason = sessionReason
+		}
 		if p.DataDialer == nil {
-			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, 0, 0, reason)
-			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: tunnel.CauseTransportError, FallbackReason: reason, OwnerAttribution: &attr},
+			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, 0, 0, ownerReason)
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: tunnel.CauseTransportError, FallbackReason: sessionReason, OwnerAttribution: &attr},
 				envelope.New(envelope.CodeInternal, "relay data dialer not configured")
 		}
-		effRelayTimeout := relayTimeout
-		if p.LeaseDL != nil {
-			rem := p.LeaseDL.Remaining()
-			if rem <= 0 {
-				attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, 0, 0, reason)
-				return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: tunnel.CauseExpired, FallbackReason: reason, OwnerAttribution: &attr},
-					envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
+		rem := remainingPostAccept()
+		if rem <= 0 {
+			cause := tunnel.CausePathNegotiationLost
+			var err error
+			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+				cause = tunnel.CauseExpired
+				err = envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
+			} else {
+				err = envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before relay dial")
 			}
-			if effRelayTimeout > rem {
-				effRelayTimeout = rem
-			}
+			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, 0, 0, ownerReason)
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: sessionReason, OwnerAttribution: &attr}, err
 		}
+		effRelayTimeout := min(relayTimeout, rem)
 		dialCtx, cancelDial := context.WithTimeout(ctx, effRelayTimeout)
 		defer cancelDial()
 
@@ -583,7 +619,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			Now:              p.Now,
 			NowMono:          p.NowMono,
 			Watchdog:         p.Watchdog,
-			FallbackReason:   reason,
+			FallbackReason:   sessionReason,
 			CheckDeadline:    checkDL,
 			CtlCheckDeadline: ctlCheckDL,
 		})
@@ -592,8 +628,8 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				cause = tunnel.CauseExpired
 			}
-			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, 0, 0, reason)
-			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: reason, OwnerAttribution: &attr}, err
+			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, 0, 0, ownerReason)
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: sessionReason, OwnerAttribution: &attr}, err
 		}
 		commitStart := time.Now()
 		if _, _, err := sess.WaitCommit(dialCtx); err != nil {
@@ -603,23 +639,24 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				cause = tunnel.CauseExpired
 			}
-			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, wsDur, 0, reason)
-			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: reason, OwnerAttribution: &attr}, err
+			attr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, wsDur, 0, ownerReason)
+			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: sessionReason, SetupDuration: wsDur, OwnerAttribution: &attr}, err
 		}
 		commitDur := time.Since(commitStart)
-		ownerAttr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, sess.SetupDuration(), commitDur, reason)
+		ownerAttr := mergePathAttribution(directAttr, time.Since(negotiateStart), directDur, sess.SetupDuration(), commitDur, ownerReason)
 		sess.SetLocalAttribution(ownerAttr)
 		return HostNegotiateResult{
 			Session:          sess,
 			Phase:            tunnel.PhaseActive,
-			FallbackReason:   reason,
+			FallbackReason:   sessionReason,
+			SetupDuration:    sess.SetupDuration(),
 			OwnerAttribution: &ownerAttr,
 		}, nil
 	}
 
 	// Forced relay: NEVER construct ICE (spec §3, §4 rule 7).
 	if effTransport == TransportRelay {
-		return dialAndAwaitRelayCommit(tunnel.FallbackForcedRelay, nil, 0)
+		return dialAndAwaitRelayCommit(tunnel.FallbackForcedRelay, tunnel.FallbackForcedRelay, nil, 0)
 	}
 
 	if p.Direct == nil {
@@ -666,6 +703,11 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 
 	directCtx, cancelDirect := context.WithCancel(waitCtx)
 	defer cancelDirect()
+	var directCanceledByHost atomic.Bool
+	cancelHostDirect := func() {
+		directCanceledByHost.Store(true)
+		cancelDirect()
+	}
 
 	var (
 		directResSess *tunnel.Session
@@ -725,10 +767,22 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	}
 
 	stopDirect := func(sess *tunnel.Session) {
-		cancelDirect()
+		cancelHostDirect()
 		if sess != nil {
 			_ = sess.Close()
 		}
+	}
+
+	finishDirectCommit := func(sess *tunnel.Session, commitDur time.Duration) (HostNegotiateResult, error) {
+		cancelSig()
+		ownerAttr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, commitDur, "")
+		sess.SetLocalAttribution(ownerAttr)
+		return HostNegotiateResult{
+			Session:          sess,
+			Phase:            tunnel.PhaseActive,
+			SetupDuration:    sess.SetupDuration(),
+			OwnerAttribution: &ownerAttr,
+		}, nil
 	}
 
 	// Phase 1: wait for direct session establishment, path_choose{relay},
@@ -739,19 +793,36 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	for directSess == nil {
 		select {
 		case choose := <-chooseCh:
-			cancelDirect()
 			if !directFailed {
+				cancelHostDirect()
 				<-directDoneCh
-				if directResSess != nil {
-					_ = directResSess.Close()
+				directFailed = true
+			}
+			// Atomic single-Commit check: if Commit already won on directResSess,
+			// stay on direct; otherwise permanently forbid future Commit on it.
+			if directResSess != nil {
+				if !directResSess.ForbidCommitIfUncommitted() {
+					return finishDirectCommit(directResSess, 0)
 				}
+				_ = directResSess.Close()
+			}
+			// Preserve non-reachability security/pin/fence/binding errors from
+			// direct setup — NEVER fall back to relay on security failures.
+			if isNonReachabilityHostDirectErr(directResErr, directCanceledByHost.Load()) {
+				cancelSig()
+				cause := tunnel.CausePathNegotiationLost
+				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+					cause = tunnel.CauseExpired
+				}
+				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, OwnerAttribution: &attr}, directResErr
 			}
 			if effTransport == TransportDirect {
 				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
 				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, FallbackReason: directResFB, OwnerAttribution: &attr},
 					envelope.New(envelope.CodeCapabilityUnsupported, "caller sent relay path_choose when effective_transport is direct")
 			}
-			return dialAndAwaitRelayCommit(choose.Reason, directResAttr, directResDur)
+			return dialAndAwaitRelayCommit(choose.Reason, directResFB, directResAttr, directResDur)
 
 		case <-directDoneCh:
 			directFailed = true
@@ -778,41 +849,62 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			directDoneCh = nil
 
 		case serr := <-sigLostCh:
-			cancelDirect()
+			// Brief grace before cancelling EstablishHost in case Caller already
+			// committed on direct and closed /v1/lend just before EstablishHost returned.
 			if !directFailed && directDoneCh != nil {
-				<-directDoneCh
-				if directResSess != nil {
-					_ = directResSess.Close()
+				grace := time.NewTimer(commitSignalingRaceGrace)
+				select {
+				case <-directDoneCh:
+					grace.Stop()
+				case <-grace.C:
+					cancelHostDirect()
+					<-directDoneCh
 				}
+				directFailed = true
+			}
+			if tryAdoptCommittedDirect(directResSess, commitSignalingRaceGrace) {
+				return finishDirectCommit(directResSess, 0)
+			}
+			var setupDur time.Duration
+			if directResSess != nil {
+				setupDur = directResSess.SetupDuration()
+				_ = directResSess.Close()
 			}
 			cause := tunnel.CausePathNegotiationLost
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				cause = tunnel.CauseExpired
 			}
 			attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
-			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, OwnerAttribution: &attr},
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, SetupDuration: setupDur, OwnerAttribution: &attr},
 				envelope.New(envelope.CodeBrokerUnreachable, "/v1/lend signaling lost before commit: %v", serr)
 
 		case <-waitCtx.Done():
-			cancelDirect()
 			if !directFailed && directDoneCh != nil {
+				cancelHostDirect()
 				<-directDoneCh
-				if directResSess != nil {
-					_ = directResSess.Close()
-				}
+				directFailed = true
+			}
+			if directResSess != nil && !directResSess.ForbidCommitIfUncommitted() {
+				return finishDirectCommit(directResSess, 0)
+			}
+			var setupDur time.Duration
+			if directResSess != nil {
+				setupDur = directResSess.SetupDuration()
+				_ = directResSess.Close()
 			}
 			cause := tunnel.CausePathNegotiationLost
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 				cause = tunnel.CauseExpired
 			}
 			attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
-			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, OwnerAttribution: &attr}, waitCtx.Err()
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, SetupDuration: setupDur, OwnerAttribution: &attr}, waitCtx.Err()
 		}
 	}
 
 	// Phase 2: direct QUIC + 2-lane handshakes succeeded. Wait for Caller's
 	// authenticated Commit on direct ctl, OR path_choose{relay}, OR /v1/lend
 	// loss before Commit, OR absolute deadline (spec §4).
+	directSetupDur := directSess.SetupDuration()
 	commitStart := time.Now()
 	commitCh := make(chan error, 1)
 	go func() {
@@ -820,22 +912,11 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		commitCh <- err
 	}()
 
-	finishDirectCommit := func() (HostNegotiateResult, error) {
-		cancelSig()
-		ownerAttr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, time.Since(commitStart), "")
-		directSess.SetLocalAttribution(ownerAttr)
-		return HostNegotiateResult{
-			Session:          directSess,
-			Phase:            tunnel.PhaseActive,
-			OwnerAttribution: &ownerAttr,
-		}, nil
-	}
-
 	select {
 	case cerr := <-commitCh:
 		if cerr == nil {
 			// Authenticated Commit accepted on direct ctl -> ACTIVE(direct)!
-			return finishDirectCommit()
+			return finishDirectCommit(directSess, time.Since(commitStart))
 		}
 		// Direct session died before Commit. Check if Caller already sent
 		// path_choose{relay} (e.g. Caller closed QUIC first, then sent path_choose).
@@ -843,10 +924,10 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		if effTransport == TransportAuto {
 			select {
 			case choose := <-chooseCh:
-				return dialAndAwaitRelayCommit(choose.Reason, directResAttr, directResDur)
+				return dialAndAwaitRelayCommit(choose.Reason, directResFB, directResAttr, directResDur)
 			case serr := <-sigLostCh:
 				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, "")
-				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, OwnerAttribution: &attr},
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, SetupDuration: directSetupDur, OwnerAttribution: &attr},
 					envelope.New(envelope.CodeBrokerUnreachable, "/v1/lend signaling lost after direct drop: %v", serr)
 			case <-waitCtx.Done():
 				cause := tunnel.CausePathNegotiationLost
@@ -854,25 +935,27 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 					cause = tunnel.CauseExpired
 				}
 				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, "")
-				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, OwnerAttribution: &attr}, waitCtx.Err()
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, SetupDuration: directSetupDur, OwnerAttribution: &attr}, waitCtx.Err()
 			}
 		}
 		cancelSig()
 		attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, "")
-		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, OwnerAttribution: &attr}, cerr
+		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, SetupDuration: directSetupDur, OwnerAttribution: &attr}, cerr
 
 	case choose := <-chooseCh:
-		// Check whether Commit already won concurrently before closing direct.
-		if _, _, ok := directSess.Committed(); ok {
-			return finishDirectCommit()
+		// Atomic single-Commit gate under commitMu: either Commit already won
+		// (stay on direct) or future Commit is permanently forbidden before
+		// closing direct and switching to relay.
+		if !directSess.ForbidCommitIfUncommitted() {
+			return finishDirectCommit(directSess, time.Since(commitStart))
 		}
 		stopDirect(directSess)
 		if effTransport == TransportDirect {
 			attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, "")
-			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, OwnerAttribution: &attr},
+			return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, SetupDuration: directSetupDur, OwnerAttribution: &attr},
 				envelope.New(envelope.CodeCapabilityUnsupported, "caller sent relay path_choose when effective_transport is direct")
 		}
-		return dialAndAwaitRelayCommit(choose.Reason, directResAttr, directResDur)
+		return dialAndAwaitRelayCommit(choose.Reason, directResFB, directResAttr, directResDur)
 
 	case serr := <-sigLostCh:
 		// Brief grace in case Caller just received CommitAck and closed /v1/lend
@@ -882,28 +965,37 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		case cerr := <-commitCh:
 			grace.Stop()
 			if cerr == nil {
-				return finishDirectCommit()
+				return finishDirectCommit(directSess, time.Since(commitStart))
 			}
 		case choose := <-chooseCh:
 			grace.Stop()
+			if !directSess.ForbidCommitIfUncommitted() {
+				return finishDirectCommit(directSess, time.Since(commitStart))
+			}
 			stopDirect(directSess)
 			if effTransport == TransportAuto {
-				return dialAndAwaitRelayCommit(choose.Reason, directResAttr, directResDur)
+				return dialAndAwaitRelayCommit(choose.Reason, directResFB, directResAttr, directResDur)
 			}
 		case <-grace.C:
 		}
+		if !directSess.ForbidCommitIfUncommitted() {
+			return finishDirectCommit(directSess, time.Since(commitStart))
+		}
 		stopDirect(directSess)
 		attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, "")
-		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, OwnerAttribution: &attr},
+		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, SetupDuration: directSetupDur, OwnerAttribution: &attr},
 			envelope.New(envelope.CodeBrokerUnreachable, "/v1/lend signaling lost before commit: %v", serr)
 
 	case <-waitCtx.Done():
+		if !directSess.ForbidCommitIfUncommitted() {
+			return finishDirectCommit(directSess, time.Since(commitStart))
+		}
 		stopDirect(directSess)
 		cause := tunnel.CausePathNegotiationLost
 		if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 			cause = tunnel.CauseExpired
 		}
 		attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, "")
-		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, OwnerAttribution: &attr}, waitCtx.Err()
+		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, SetupDuration: directSetupDur, OwnerAttribution: &attr}, waitCtx.Err()
 	}
 }

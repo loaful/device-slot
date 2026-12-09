@@ -690,7 +690,7 @@ func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 
 // DirectServerTLSConfig builds the Provider/Host QUIC TLS 1.3 server config:
 // presents self-signed Ed25519 cert for Hsk, pins Caller's Csk public key C,
-// enforces TLS 1.3, exact ALPN device-slot-data/4, no 0-RTT, no session tickets.
+// enforces TLS 1.3, exact ALPN device-slot-data/6, no 0-RTT, no session tickets.
 func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC server requires 32-byte caller key pin C")
@@ -718,7 +718,7 @@ func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed2551
 
 // DirectClientTLSConfig builds the Caller QUIC TLS 1.3 client config:
 // presents self-signed Ed25519 cert for Csk, pins Host's Hsk public key H,
-// enforces TLS 1.3, exact ALPN device-slot-data/4, no 0-RTT, no session tickets.
+// enforces TLS 1.3, exact ALPN device-slot-data/6, no 0-RTT, no session tickets.
 func DirectClientTLSConfig(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedHostPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC client requires 32-byte host key pin H")

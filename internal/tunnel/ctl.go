@@ -186,6 +186,9 @@ func decodeCtlMessage(raw []byte) (CtlMessage, error) {
 }
 
 func validateCtlMessage(msg CtlMessage) error {
+	if msg.Type != CtlTypeAttribution && msg.Attribution != nil {
+		return envelope.New(envelope.CodeTicketInvalid, "unexpected attribution payload on ctl %s message", msg.Type)
+	}
 	switch msg.Type {
 	case CtlTypeChallenge, CtlTypeAck:
 		if msg.Nonce == "" || len(msg.Nonce) > maxCtlNonceBytes || msg.Attempt == 0 {
@@ -198,6 +201,10 @@ func validateCtlMessage(msg CtlMessage) error {
 	case CtlTypeAttribution:
 		if msg.LeaseID == "" || msg.Fence == 0 || msg.Attribution == nil {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl attribution message")
+		}
+		if msg.Nonce != "" || msg.Attempt != 0 || msg.Path != "" || msg.Epoch != 0 ||
+			msg.Cause != "" || msg.DataRXSeq != 0 || msg.Phase != "" || msg.Bytes != 0 {
+			return envelope.New(envelope.CodeTicketInvalid, "ctl attribution message carries unrelated fields")
 		}
 		if err := msg.Attribution.Validate(); err != nil {
 			return err

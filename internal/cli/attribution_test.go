@@ -16,6 +16,7 @@ import (
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/lendui"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -360,6 +361,26 @@ func TestCLIBorrowAndLendAttributionEventsHistoryAndZeroSecretSentinels(t *testi
 	callerAttrJSON, _ := json.Marshal(rec.CallerAttribution)
 	ownerRepJSON, _ := json.Marshal(rec.CloseReport)
 
+	// Full serialized HistoryEntry with only the existing v0.6.0 broker URL
+	// omitted (RFC3339 timestamps stripped below) to verify zero leakage across
+	// every other field of history.jsonl.
+	recNoBroker := rec
+	recNoBroker.Broker = ""
+	fullHistJSON, _ := json.Marshal(recNoBroker)
+
+	// Serialized lendui StateSnapshot for the ended session (broker omitted).
+	uiSnap := lendui.StateSnapshot{
+		Version:           2,
+		Phase:             lendui.PhaseEnded,
+		TerminalCause:     rec.Cause,
+		TerminalDetail:    rec.Detail,
+		CloseReport:       rec.CloseReport,
+		OwnerAttribution:  rec.OwnerAttribution,
+		CallerAttribution: rec.CallerAttribution,
+		EndedAt:           rec.EndedAt,
+	}
+	uiSnapJSON, _ := json.Marshal(uiSnap)
+
 	rfc3339Re := regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})`)
 	zeroSecretRegexes := []*regexp.Regexp{
 		regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`),
@@ -374,6 +395,8 @@ func TestCLIBorrowAndLendAttributionEventsHistoryAndZeroSecretSentinels(t *testi
 		"owner_close_report": string(ownerRepJSON),
 		"owner_attribution":  string(ownerAttrJSON),
 		"caller_attribution": string(callerAttrJSON),
+		"history_entry":      rfc3339Re.ReplaceAllString(string(fullHistJSON), ""),
+		"lendui_snapshot":    rfc3339Re.ReplaceAllString(string(uiSnapJSON), ""),
 	} {
 		for _, re := range zeroSecretRegexes {
 			if m := re.FindString(payload); m != "" {

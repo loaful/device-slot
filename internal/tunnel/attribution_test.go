@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"regexp"
 	"testing"
 	"time"
@@ -183,6 +184,30 @@ func TestCtlAttributionDecodeStrictness(t *testing.T) {
 		{
 			name: "oversized_candidate_count",
 			raw:  `{"type":"attribution","lease_id":"sl-1","fence":1,"attribution":{"negotiate_ms":5,"candidates":{"collected":{"ipv4":{"host":9999}}},"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
+		},
+		{
+			name: "attribution_with_unrelated_nonce",
+			raw:  `{"type":"attribution","lease_id":"sl-1","fence":1,"nonce":"abc","attribution":{"negotiate_ms":5,"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
+		},
+		{
+			name: "attribution_with_unrelated_path",
+			raw:  `{"type":"attribution","lease_id":"sl-1","fence":1,"path":"relay","attribution":{"negotiate_ms":5,"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
+		},
+		{
+			name: "attribution_with_unrelated_cause",
+			raw:  `{"type":"attribution","lease_id":"sl-1","fence":1,"cause":"caller_released","attribution":{"negotiate_ms":5,"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
+		},
+		{
+			name: "commit_with_unexpected_attribution",
+			raw:  `{"type":"commit","lease_id":"sl-1","fence":1,"path":"relay","epoch":1,"attribution":{"negotiate_ms":5,"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
+		},
+		{
+			name: "challenge_with_unexpected_attribution",
+			raw:  `{"type":"challenge","nonce":"abc","attempt":1,"attribution":{"negotiate_ms":5,"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
+		},
+		{
+			name: "caller_released_with_unexpected_attribution",
+			raw:  `{"type":"caller_released","lease_id":"sl-1","fence":1,"attribution":{"negotiate_ms":5,"selected_pair":{"local_type":"unknown","remote_type":"unknown","family":"unknown"}}}`,
 		},
 	}
 	for _, tc := range rejectCases {
@@ -408,4 +433,157 @@ func TestCloseReportZeroSecretSentinelScrub(t *testing.T) {
 			t.Fatalf("CloseReport leaked sentinel match %q for %s in %s", m, re, text)
 		}
 	}
+}
+
+func TestCtlAttributionRoleAndPostCommitEnforcement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	p := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	defer func() {
+		_ = p.rs.Close()
+		_ = p.hs.Close()
+	}()
+
+	attr := PathAttribution{NegotiateMS: 42, SelectedPair: UnknownSelectedPair()}
+
+	// Caller cannot SendAttribution or EnqueueAttribution before Commit.
+	if err := p.rs.session.SendAttribution(ctx, attr); err == nil {
+		t.Fatal("Caller SendAttribution succeeded before Commit")
+	}
+	if err := p.rs.session.EnqueueAttribution(attr); err == nil {
+		t.Fatal("Caller EnqueueAttribution succeeded before Commit")
+	}
+
+	// Commit session.
+	if err := p.rs.session.SendCommit(ctx, p.rs.session.Path(), 1); err != nil {
+		t.Fatalf("SendCommit: %v", err)
+	}
+	if _, _, err := p.hs.session.WaitCommit(ctx); err != nil {
+		t.Fatalf("WaitCommit: %v", err)
+	}
+
+	// Host cannot SendAttribution or EnqueueAttribution (Caller-only).
+	if err := p.hs.session.SendAttribution(ctx, attr); err == nil {
+		t.Fatal("Host SendAttribution succeeded; must be Caller-only")
+	}
+	if err := p.hs.session.EnqueueAttribution(attr); err == nil {
+		t.Fatal("Host EnqueueAttribution succeeded; must be Caller-only")
+	}
+
+	// Even if a misbehaving Host injects a raw CtlTypeAttribution on ctl,
+	// Caller's ctlReadLoop MUST ignore it (Owner-only receive).
+	if err := p.hs.session.sendCtlSync(ctx, CtlMessage{
+		Type:        CtlTypeAttribution,
+		LeaseID:     p.hs.session.leaseID,
+		Fence:       p.hs.session.fence,
+		Attribution: &attr,
+	}); err != nil {
+		t.Fatalf("host raw attribution write: %v", err)
+	}
+	// Follow with a synchronous challenge/ack barrier (SendProgress) to ensure
+	// Caller's ctlReadLoop has drained the preceding record.
+	if err := p.rs.session.EnqueueAttribution(attr); err != nil {
+		t.Fatalf("Caller EnqueueAttribution: %v", err)
+	}
+	if _, ok := p.hs.session.WaitPeerAttribution(ctx); !ok {
+		t.Fatal("Host did not receive Caller EnqueueAttribution")
+	}
+	if got := p.rs.session.PeerAttribution(); got != nil {
+		t.Fatalf("Caller accepted Host-sent attribution: %+v", got)
+	}
+}
+
+func TestEnqueueAttributionStalledPeerDoesNotBlockStartupOrTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	p := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	defer func() {
+		_ = p.rs.Close()
+		_ = p.hs.Close()
+	}()
+
+	if err := p.rs.session.SendCommit(ctx, p.rs.session.Path(), 1); err != nil {
+		t.Fatalf("SendCommit: %v", err)
+	}
+	if _, _, err := p.hs.session.WaitCommit(ctx); err != nil {
+		t.Fatalf("WaitCommit: %v", err)
+	}
+
+	// Simulate peer stopping reads on ctl right after CommitAck: block writes on
+	// Caller's ctl transport until the conn is closed.
+	p.cCtl.SetOnWrite(func(_ []byte) (int, error, bool) {
+		<-p.cCtl.closedCh
+		return 0, io.ErrClosedPipe, true
+	})
+
+	start := time.Now()
+	if err := p.rs.session.EnqueueAttribution(PathAttribution{
+		NegotiateMS:  123,
+		SelectedPair: UnknownSelectedPair(),
+	}); err != nil {
+		t.Fatalf("EnqueueAttribution: %v", err)
+	}
+	if d := time.Since(start); d > 50*time.Millisecond {
+		t.Fatalf("EnqueueAttribution blocked startup for %s", d)
+	}
+	if got := p.rs.session.LocalAttribution(); got == nil || got.NegotiateMS != 123 {
+		t.Fatalf("LocalAttribution not recorded immediately: %+v", got)
+	}
+
+	// Terminal release remains strictly bounded and teardown completes cleanly.
+	termCtx, termCancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	termStart := time.Now()
+	err := p.rs.NotifyCallerReleased(termCtx, "done")
+	termCancel()
+	if err == nil {
+		t.Fatal("expected bounded timeout on stalled ctl peer")
+	}
+	if d := time.Since(termStart); d > 500*time.Millisecond {
+		t.Fatalf("NotifyCallerReleased exceeded bound on stalled ctl: %s", d)
+	}
+
+	closeStart := time.Now()
+	_ = p.rs.Close()
+	_ = p.hs.Close()
+	if d := time.Since(closeStart); d > 1*time.Second {
+		t.Fatalf("Close() stalled after stalled attribution: %s", d)
+	}
+}
+
+func TestForbidCommitIfUncommittedAtomicity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Case 1: Forbid before Commit -> returns true, subsequent Commit rejected.
+	p1 := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	if !p1.hs.session.ForbidCommitIfUncommitted() {
+		t.Fatal("expected ForbidCommitIfUncommitted=true before Commit")
+	}
+	cctx, ccancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	err := p1.rs.session.SendCommit(cctx, p1.rs.session.Path(), 1)
+	ccancel()
+	if err == nil {
+		t.Fatal("expected SendCommit to fail after Host ForbidCommitIfUncommitted")
+	}
+	if _, _, committed := p1.hs.session.Committed(); committed {
+		t.Fatal("Host unexpectedly marked committed after ForbidCommitIfUncommitted")
+	}
+	_ = p1.rs.Close()
+	_ = p1.hs.Close()
+
+	// Case 2: Commit wins first -> ForbidCommitIfUncommitted returns false.
+	p2 := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	if err := p2.rs.session.SendCommit(ctx, p2.rs.session.Path(), 1); err != nil {
+		t.Fatalf("SendCommit: %v", err)
+	}
+	if _, _, err := p2.hs.session.WaitCommit(ctx); err != nil {
+		t.Fatalf("WaitCommit: %v", err)
+	}
+	if p2.hs.session.ForbidCommitIfUncommitted() {
+		t.Fatal("ForbidCommitIfUncommitted returned true after Commit already won")
+	}
+	_ = p2.rs.Close()
+	_ = p2.hs.Close()
 }

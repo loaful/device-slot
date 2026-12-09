@@ -788,6 +788,7 @@ func serveGrantedHostSession(
 	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
 	var dialFallback tunnel.FallbackReason
 	var dialOwnerAttr *tunnel.PathAttribution
+	var dialSetupDur time.Duration
 	dialStart := time.Now()
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
@@ -916,6 +917,7 @@ func serveGrantedHostSession(
 		dialPhase = negRes.Phase
 		dialFallback = negRes.FallbackReason
 		dialOwnerAttr = negRes.OwnerAttribution
+		dialSetupDur = negRes.SetupDuration
 		hostTr := negRes.Session
 
 		if dialErr != nil || hostTr == nil {
@@ -1092,12 +1094,17 @@ func serveGrantedHostSession(
 			}.Sanitized()
 		}
 		// Preserve setup_ms strictly as carrier setup time (0 when no carrier
-		// completed setup; ws_setup_ms if WS setup completed before commit failed).
+		// completed setup; completed direct or WS carrier setup duration if
+		// carrier connected before Commit failed).
+		setupMS := tunnel.DurationMS(dialSetupDur)
+		if setupMS == 0 {
+			setupMS = ownerAttr.Phases.WSSetupMS
+		}
 		closeReport = tunnel.CloseReport{
 			Cause:           tunnel.CloseCause(chosen.cause),
 			Phase:           dialPhase,
 			FallbackReason:  dialFallback,
-			SetupMS:         ownerAttr.Phases.WSSetupMS,
+			SetupMS:         setupMS,
 			NegotiateMS:     ownerAttr.NegotiateMS,
 			DirectAttemptMS: ownerAttr.DirectAttemptMS,
 			Attribution:     &ownerAttr,

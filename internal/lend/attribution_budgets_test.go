@@ -2,6 +2,9 @@ package lend_test
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -138,6 +141,10 @@ type pipeDirectProvider struct {
 	gotCallerCtxBudget  time.Duration
 	gotHostHandshake    time.Duration
 	callerDelayBeforeOK time.Duration // simulates ICE completing near ICE budget + QUIC/lane inside handshake budget
+	hostDelayAfterSess  time.Duration // optional delay after NewSession on Host before EstablishHost returns
+	hostDelayBeforeErr  time.Duration // optional delay before EstablishHost returns hostErr
+	onHostSessReady     func(*tunnel.Session)
+	dropHostCtlWrites   atomic.Bool
 
 	callerErr                error
 	hostErr                  error
@@ -147,6 +154,18 @@ type pipeDirectProvider struct {
 	pairReadyCh              chan struct{}
 	pairOnce                 sync.Once
 	cData, hData, cCtl, hCtl net.Conn
+}
+
+type dropWriteConn struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (d *dropWriteConn) Write(p []byte) (int, error) {
+	if d.drop != nil && d.drop.Load() {
+		return len(p), nil
+	}
+	return d.Conn.Write(p)
 }
 
 func newPipeDirectProvider() *pipeDirectProvider {
@@ -159,7 +178,9 @@ func newPipeDirectProvider() *pipeDirectProvider {
 func (p *pipeDirectProvider) ensurePipes() {
 	p.pairOnce.Do(func() {
 		p.cData, p.hData = net.Pipe()
-		p.cCtl, p.hCtl = net.Pipe()
+		cCtl, hCtl := net.Pipe()
+		p.cCtl = cCtl
+		p.hCtl = &dropWriteConn{Conn: hCtl, drop: &p.dropHostCtlWrites}
 		close(p.pairReadyCh)
 	})
 }
@@ -260,10 +281,16 @@ func (p *pipeDirectProvider) EstablishHost(ctx context.Context, params lend.Dire
 	herr := p.hostErr
 	hattr := p.hostAttr
 	pathKind := p.directPath
+	errDelay := p.hostDelayBeforeErr
+	afterDelay := p.hostDelayAfterSess
+	onReady := p.onHostSessReady
 	p.mu.Unlock()
 
 	if herr != nil {
-		time.Sleep(15 * time.Millisecond)
+		if errDelay == 0 {
+			errDelay = 15 * time.Millisecond
+		}
+		time.Sleep(errDelay)
 		return &lend.DirectResult{Attribution: hattr}, herr
 	}
 	p.ensurePipes()
@@ -324,6 +351,12 @@ func (p *pipeDirectProvider) EstablishHost(ctx context.Context, params lend.Dire
 	})
 	if err != nil {
 		return nil, err
+	}
+	if onReady != nil {
+		onReady(sess)
+	}
+	if afterDelay > 0 {
+		time.Sleep(afterDelay)
 	}
 	return &lend.DirectResult{Session: sess, Attribution: hattr}, nil
 }
@@ -1011,20 +1044,478 @@ func TestNegotiateZeroSecretSentinelRegex(t *testing.T) {
 	}
 }
 
-func TestNegotiateLostCommitAckAbortsWithoutFallbackAndRespectsPostAcceptCap(t *testing.T) {
+type bootstrappedPair struct {
+	sec        *lend.CallerSecret
+	callerBoot *lend.BootstrapResult
+	hostBoot   *lend.BootstrapResult
+	hostPriv   ed25519.PrivateKey
+	hostEph    *ecdh.PrivateKey
+	leaseDL    *tunnel.DualDeadline
+	ctlDL      *tunnel.DualDeadline
+}
+
+func setupPipeBootstrappedPair(
+	t *testing.T,
+	ctx context.Context,
+	brokerURL string,
+	callerTransport, ownerTransport lend.TransportMode,
+) *bootstrappedPair {
+	t.Helper()
+	sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
+	if err != nil {
+		t.Fatalf("NewCallerSecret: %v", err)
+	}
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo hi", lend.CallerOfferOptions{
+		Transport: callerTransport,
+	})
+	if err != nil {
+		t.Fatalf("NewCallerOffer: %v", err)
+	}
+	cPipe, hPipe := net.Pipe()
+	type cRes struct {
+		boot *lend.BootstrapResult
+		err  error
+	}
+	cCh := make(chan cRes, 1)
+	go func() {
+		br, _, berr := offer.ServeBootstrapConnWithSignaling(ctx, cPipe, func() { _ = cPipe.Close() })
+		cCh <- cRes{boot: br, err: berr}
+	}()
+
+	var (
+		hostPriv ed25519.PrivateKey
+		hostEph  *ecdh.PrivateKey
+	)
+	ownerSTUN := true
+	hBoot, err := lend.RunProviderBootstrapWithSignaling(ctx, hPipe, sec.Invitation(), lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+		g, hp, he, gerr := lend.BuildSignedGrant(req, lend.GrantSpec{
+			Serial:         "USB-PIPE-1",
+			LeaseID:        "sl-pipe-1",
+			Fence:          3,
+			Rights:         lend.RightsDebug,
+			TTL:            2 * time.Minute,
+			IssuedAt:       time.Now().UTC(),
+			OwnerTransport: ownerTransport,
+			OwnerSTUN:      &ownerSTUN,
+		})
+		if gerr != nil {
+			return lend.ProviderDecision{}, gerr
+		}
+		hostPriv = hp
+		hostEph = he
+		return lend.ProviderDecision{Grant: g}, nil
+	})
+	if err != nil {
+		_ = cPipe.Close()
+		_ = hPipe.Close()
+		t.Fatalf("RunProviderBootstrapWithSignaling: %v", err)
+	}
+	cr := <-cCh
+	if cr.err != nil {
+		_ = hBoot.Signaling.Close()
+		t.Fatalf("ServeBootstrapConnWithSignaling: %v", cr.err)
+	}
+	tk := hBoot.Grant.Ticket
+	expWall := time.Unix(tk.ExpiresAtUnix, 0).UTC()
+	ttl := expWall.Sub(time.Unix(tk.IssuedAtUnix, 0).UTC())
+	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expWall, ttl, time.Now, nil)
+	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
+	t.Cleanup(func() {
+		if cr.boot != nil && cr.boot.Signaling != nil {
+			_ = cr.boot.Signaling.Close()
+		}
+		if hBoot != nil && hBoot.Signaling != nil {
+			_ = hBoot.Signaling.Close()
+		}
+	})
+	return &bootstrappedPair{
+		sec:        sec,
+		callerBoot: cr.boot,
+		hostBoot:   hBoot,
+		hostPriv:   hostPriv,
+		hostEph:    hostEph,
+		leaseDL:    leaseDL,
+		ctlDL:      ctlDL,
+	}
+}
+
+func TestNegotiatePostAcceptCapClampsForcedRelayAndLateFallback(t *testing.T) {
+	_, brokerURL := startTestLendBroker(t)
+
+	stalledDialer := tunnel.DataChannelDialer(func(dctx context.Context, _, _, _ string) (*websocket.Conn, error) {
+		<-dctx.Done()
+		return nil, dctx.Err()
+	})
+
+	t.Run("forced_relay_short_post_accept_cap", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportRelay, lend.TransportAuto)
+
+		start := time.Now()
+		if sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:             bp.callerBoot,
+			Secret:           bp.sec,
+			DataDialer:       stalledDialer,
+			RelayDialTimeout: 20 * time.Second,
+			PostAcceptCap:    200 * time.Millisecond,
+			LeaseDL:          bp.leaseDL,
+			CtlDL:            bp.ctlDL,
+		}); err == nil {
+			_ = sess.Close()
+			t.Fatal("expected forced relay caller abort under short PostAcceptCap")
+		}
+		if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+			t.Fatalf("forced relay caller took %s, exceeded 200ms PostAcceptCap", elapsed)
+		}
+
+		hStart := time.Now()
+		if res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              bp.hostBoot,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEph,
+			ExpectedCallerPub: bp.sec.CallerPub,
+			DataDialer:        stalledDialer,
+			RelayDialTimeout:  20 * time.Second,
+			PostAcceptCap:     200 * time.Millisecond,
+			LeaseDL:           bp.leaseDL,
+			CtlDL:             bp.ctlDL,
+		}); err == nil {
+			_ = res.Session.Close()
+			t.Fatal("expected forced relay host abort under short PostAcceptCap")
+		}
+		if elapsed := time.Since(hStart); elapsed > 600*time.Millisecond {
+			t.Fatalf("forced relay host took %s, exceeded 200ms PostAcceptCap", elapsed)
+		}
+	})
+
+	t.Run("late_fallback_near_cap_clamps_relay_dial", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+
+		direct := newPipeDirectProvider()
+		direct.callerDelayBeforeOK = 160 * time.Millisecond
+		direct.callerErr = &lend.DirectFallbackError{Reason: tunnel.FallbackICETimeout, Err: errors.New("ice timeout")}
+		direct.hostErr = &lend.DirectFallbackError{Reason: tunnel.FallbackICETimeout, Err: errors.New("host ice timeout")}
+
+		hDone := make(chan time.Duration, 1)
+		go func() {
+			hs := time.Now()
+			res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:              bp.hostBoot,
+				HostPriv:          bp.hostPriv,
+				HostEphPriv:       bp.hostEph,
+				ExpectedCallerPub: bp.sec.CallerPub,
+				DataDialer:        stalledDialer,
+				Direct:            direct,
+				DirectWaitCap:     320 * time.Millisecond,
+				PostAcceptCap:     320 * time.Millisecond,
+				RelayDialTimeout:  20 * time.Second,
+				LeaseDL:           bp.leaseDL,
+				CtlDL:             bp.ctlDL,
+			})
+			if err == nil && res.Session != nil {
+				_ = res.Session.Close()
+			}
+			hDone <- time.Since(hs)
+		}()
+
+		cStart := time.Now()
+		if sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:                   bp.callerBoot,
+			Secret:                 bp.sec,
+			DataDialer:             stalledDialer,
+			Direct:                 direct,
+			DirectTimeout:          200 * time.Millisecond,
+			DirectHandshakeTimeout: 200 * time.Millisecond,
+			PostAcceptCap:          320 * time.Millisecond,
+			RelayDialTimeout:       20 * time.Second,
+			LeaseDL:                bp.leaseDL,
+			CtlDL:                  bp.ctlDL,
+		}); err == nil {
+			_ = sess.Close()
+			t.Fatal("expected late fallback relay dial to time out inside PostAcceptCap")
+		}
+		if cElapsed := time.Since(cStart); cElapsed > 700*time.Millisecond {
+			t.Fatalf("late fallback caller took %s, exceeded 320ms PostAcceptCap", cElapsed)
+		}
+		if hElapsed := <-hDone; hElapsed > 700*time.Millisecond {
+			t.Fatalf("late fallback host took %s, exceeded 320ms PostAcceptCap", hElapsed)
+		}
+	})
+}
+
+func TestNegotiateHostRacesCommitVsPathChooseAndSecurityErrorAndPhase1SigLost(t *testing.T) {
+	_, brokerURL := startTestLendBroker(t)
+
+	t.Run("phase2_concurrent_commit_vs_path_choose_single_commit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+
+		var relayDials atomic.Int32
+		baseDialer, err := lend.NewLendDataDialer(brokerURL, bp.hostBoot.Grant.DataRouteID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		countingDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+			relayDials.Add(1)
+			return baseDialer(dctx, leaseID, channel, role)
+		})
+
+		direct := newPipeDirectProvider()
+		hostDirectReady := make(chan struct{}, 1)
+		direct.onHostSessReady = func(_ *tunnel.Session) {
+			select {
+			case hostDirectReady <- struct{}{}:
+			default:
+			}
+		}
+
+		type hOut struct {
+			res lend.HostNegotiateResult
+			err error
+		}
+		hCh := make(chan hOut, 1)
+		go func() {
+			r, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:              bp.hostBoot,
+				HostPriv:          bp.hostPriv,
+				HostEphPriv:       bp.hostEph,
+				ExpectedCallerPub: bp.sec.CallerPub,
+				DataDialer:        countingDialer,
+				Direct:            direct,
+				DirectWaitCap:     2 * time.Second,
+				LeaseDL:           bp.leaseDL,
+				CtlDL:             bp.ctlDL,
+			})
+			hCh <- hOut{res: r, err: herr}
+		}()
+
+		cRes, err := direct.EstablishCaller(ctx, lend.DirectAttemptParams{
+			Token:                  bp.callerBoot.Token,
+			Signaling:              bp.callerBoot.Signaling,
+			Ticket:                 bp.callerBoot.Grant.Ticket,
+			CallerPriv:             bp.sec.CallerPriv,
+			CallerDataPriv:         bp.sec.CallerDataPriv,
+			ExpectedHostPub:        bp.callerBoot.Grant.HostPubKey,
+			DirectTimeout:          2 * time.Second,
+			DirectHandshakeTimeout: 2 * time.Second,
+			Epoch:                  1,
+		})
+		if err != nil {
+			t.Fatalf("EstablishCaller: %v", err)
+		}
+		defer cRes.Session.Close()
+		<-hostDirectReady
+
+		// Direct Commit completes -> CommitAck received -> then send
+		// path_choose{relay}; Host MUST stay on direct and NEVER dial relay.
+		if err := cRes.Session.SendCommit(ctx, cRes.Session.Path(), 1); err != nil {
+			t.Fatalf("SendCommit: %v", err)
+		}
+		_ = bp.callerBoot.Signaling.SendChoose(ctx, lend.PathChoose{
+			Path:    tunnel.PathRelay,
+			Attempt: 1,
+			Reason:  tunnel.FallbackICETimeout,
+		})
+
+		ho := <-hCh
+		if ho.err != nil || ho.res.Session == nil {
+			t.Fatalf("expected Host to stay on committed direct session, got err=%v", ho.err)
+		}
+		defer ho.res.Session.Close()
+		if ho.res.Session.Path() != tunnel.PathDirectP2P {
+			t.Fatalf("Host switched path to %q after direct Commit won", ho.res.Session.Path())
+		}
+		if relayDials.Load() != 0 {
+			t.Fatalf("Host illegally dialed relay (%d) after direct Commit won", relayDials.Load())
+		}
+	})
+
+	t.Run("phase1_non_reachability_error_vs_path_choose_aborts", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+
+		var relayDials atomic.Int32
+		baseDialer, err := lend.NewLendDataDialer(brokerURL, bp.hostBoot.Grant.DataRouteID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		countingDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+			relayDials.Add(1)
+			return baseDialer(dctx, leaseID, channel, role)
+		})
+
+		direct := newPipeDirectProvider()
+		direct.hostDelayBeforeErr = 35 * time.Millisecond
+		direct.hostErr = envelope.New(envelope.CodeApprovalBindingFailed, "tls pin mismatch during direct handshake")
+
+		type hOut struct {
+			res lend.HostNegotiateResult
+			err error
+		}
+		hCh := make(chan hOut, 1)
+		go func() {
+			r, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:              bp.hostBoot,
+				HostPriv:          bp.hostPriv,
+				HostEphPriv:       bp.hostEph,
+				ExpectedCallerPub: bp.sec.CallerPub,
+				DataDialer:        countingDialer,
+				Direct:            direct,
+				DirectWaitCap:     2 * time.Second,
+				LeaseDL:           bp.leaseDL,
+				CtlDL:             bp.ctlDL,
+			})
+			hCh <- hOut{res: r, err: herr}
+		}()
+
+		if err := bp.callerBoot.Signaling.SendChoose(ctx, lend.PathChoose{
+			Path:    tunnel.PathRelay,
+			Attempt: 1,
+			Reason:  tunnel.FallbackQUICFailed,
+		}); err != nil {
+			t.Fatalf("SendChoose: %v", err)
+		}
+
+		ho := <-hCh
+		if ho.err == nil {
+			_ = ho.res.Session.Close()
+			t.Fatal("expected Host abort on non-reachability security error, got active session")
+		}
+		if envelope.As(ho.err).Code != envelope.CodeApprovalBindingFailed {
+			t.Fatalf("Host error code = %q (%v), want approval_binding_failed", envelope.As(ho.err).Code, ho.err)
+		}
+		if relayDials.Load() != 0 {
+			t.Fatalf("Host illegally fell back to relay (%d dials) despite security error", relayDials.Load())
+		}
+	})
+
+	t.Run("phase1_sig_lost_after_direct_commit_adopts_direct", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+
+		direct := newPipeDirectProvider()
+		direct.hostDelayAfterSess = 25 * time.Millisecond
+
+		type hOut struct {
+			res lend.HostNegotiateResult
+			err error
+		}
+		hCh := make(chan hOut, 1)
+		go func() {
+			r, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:              bp.hostBoot,
+				HostPriv:          bp.hostPriv,
+				HostEphPriv:       bp.hostEph,
+				ExpectedCallerPub: bp.sec.CallerPub,
+				Direct:            direct,
+				DirectWaitCap:     2 * time.Second,
+				LeaseDL:           bp.leaseDL,
+				CtlDL:             bp.ctlDL,
+			})
+			hCh <- hOut{res: r, err: herr}
+		}()
+
+		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:                   bp.callerBoot,
+			Secret:                 bp.sec,
+			Direct:                 direct,
+			DirectTimeout:          2 * time.Second,
+			DirectHandshakeTimeout: 2 * time.Second,
+			LeaseDL:                bp.leaseDL,
+			CtlDL:                  bp.ctlDL,
+		})
+		if err != nil {
+			t.Fatalf("NegotiateCallerSession: %v", err)
+		}
+		defer cSess.Close()
+
+		ho := <-hCh
+		if ho.err != nil || ho.res.Session == nil {
+			t.Fatalf("Host Phase 1 sigLostCh dropped committed direct session: err=%v", ho.err)
+		}
+		defer ho.res.Session.Close()
+		if ho.res.Session.Path() != tunnel.PathDirectP2P {
+			t.Fatalf("Host path = %q, want direct_p2p", ho.res.Session.Path())
+		}
+	})
+}
+
+func TestNegotiateCallerOwnerDistinctFallbackReasonsPreserved(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	_, brokerURL := startTestLendBroker(t)
-	stateDir := shortWorkerDir(t, "ds-lostack-")
-	upstream := startFakeWorkerUpstream(t, "USB-ACK-1", map[string]string{"ro.product.model": "Pixel_9"})
+	stateDir := shortWorkerDir(t, "ds-distinct-fb-")
+
+	direct := newPipeDirectProvider()
+	direct.callerDelayBeforeOK = 25 * time.Millisecond
+	direct.callerAttr = &tunnel.PathAttribution{
+		Phases: tunnel.PhaseMilestones{GatherMS: 11, ICESelectedMS: 42, QUICMS: 200},
+		SelectedPair: tunnel.SelectedPairAttribution{
+			LocalType: tunnel.CandidateTypeSrflx, RemoteType: tunnel.CandidateTypeHost, Family: tunnel.AddrFamilyIPv4,
+		},
+	}
+	direct.hostAttr = &tunnel.PathAttribution{
+		Phases: tunnel.PhaseMilestones{GatherMS: 9, ICESelectedMS: 40},
+		SelectedPair: tunnel.SelectedPairAttribution{
+			LocalType: tunnel.CandidateTypeHost, RemoteType: tunnel.CandidateTypePrflx, Family: tunnel.AddrFamilyIPv4,
+		},
+	}
+	direct.callerErr = &lend.DirectFallbackError{
+		Reason:      tunnel.FallbackQUICHandshakeTimeout,
+		Err:         errors.New("caller quic handshake timeout"),
+		Attribution: direct.callerAttr,
+	}
+	direct.hostErr = &lend.DirectFallbackError{
+		Reason:      tunnel.FallbackICEPairAborted,
+		Err:         errors.New("host ice pair aborted"),
+		Attribution: direct.hostAttr,
+	}
+
+	callerRep, workerRes, hist := runLendRoundTrip(
+		t, ctx, brokerURL, stateDir,
+		lend.TransportAuto, lend.TransportAuto,
+		1*time.Second, 1*time.Second, 10*time.Second,
+		direct, "",
+	)
+
+	if callerRep.FallbackReason != tunnel.FallbackQUICHandshakeTimeout {
+		t.Fatalf("caller FallbackReason = %q, want quic_handshake_timeout", callerRep.FallbackReason)
+	}
+	if workerRes.CloseReport == nil || workerRes.CloseReport.FallbackReason != tunnel.FallbackQUICHandshakeTimeout {
+		t.Fatalf("session CloseReport.FallbackReason = %+v, want quic_handshake_timeout", workerRes.CloseReport)
+	}
+	if hist.OwnerAttribution == nil || hist.CallerAttribution == nil {
+		t.Fatalf("history missing separate attributions: %+v", hist)
+	}
+	if hist.OwnerAttribution.FallbackReason != tunnel.FallbackICEPairAborted {
+		t.Fatalf("owner_attribution.fallback_reason = %q, want ice_pair_aborted (preserved local owner reason)", hist.OwnerAttribution.FallbackReason)
+	}
+	if hist.CallerAttribution.FallbackReason != tunnel.FallbackQUICHandshakeTimeout {
+		t.Fatalf("caller_attribution.fallback_reason = %q, want quic_handshake_timeout", hist.CallerAttribution.FallbackReason)
+	}
+}
+
+func TestNegotiateDirectCarrierSetupMSPreservedOnCommitFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, brokerURL := startTestLendBroker(t)
+	stateDir := shortWorkerDir(t, "ds-commitfail-")
+	upstream := startFakeWorkerUpstream(t, "USB-CF-1", map[string]string{"ro.product.model": "Pixel_9"})
 
 	sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
 	if err != nil {
 		t.Fatalf("NewCallerSecret: %v", err)
 	}
 	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo hi", lend.CallerOfferOptions{
-		Transport: lend.TransportAuto,
+		Transport: lend.TransportDirect,
 	})
 	if err != nil {
 		t.Fatalf("NewCallerOffer: %v", err)
@@ -1048,25 +1539,25 @@ func TestNegotiateLostCommitAckAbortsWithoutFallbackAndRespectsPostAcceptCap(t *
 	<-waiting
 
 	direct := newPipeDirectProvider()
-	wDone := make(chan struct{})
+	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
-		defer close(wDone)
-		_, _ = lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+		res, _ := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			MaxTTL:            10 * time.Minute,
-			Transport:         lend.TransportAuto,
+			Transport:         lend.TransportDirect,
 			Direct:            direct,
 			DirectWaitCap:     1 * time.Second,
 			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
-				return []lend.DeviceOption{{Serial: "USB-ACK-1", State: "device", TransportID: 2}}, nil
+				return []lend.DeviceOption{{Serial: "USB-CF-1", State: "device", TransportID: 3}}, nil
 			},
 			DialUpstream: upstream.dialer(),
 			StartControl: startTestControl,
 			Presenter: lend.PresenterFunc(func(_ context.Context, _ lend.ConsentPrompt) (lend.ConsentSelection, error) {
-				return lend.ConsentSelection{Action: lend.ActionGrant, Serial: "USB-ACK-1", Rights: lend.RightsDebug, TTL: 2 * time.Minute}, nil
+				return lend.ConsentSelection{Action: lend.ActionGrant, Serial: "USB-CF-1", Rights: lend.RightsDebug, TTL: 2 * time.Minute}, nil
 			}),
 		})
+		wDone <- res
 	}()
 
 	bo := <-bootCh
@@ -1076,49 +1567,188 @@ func TestNegotiateLostCommitAckAbortsWithoutFallbackAndRespectsPostAcceptCap(t *
 	bootRes := bo.res
 	defer bootRes.Signaling.Close()
 
-	var relayDials atomic.Int32
-	baseDialer, err := lend.NewLendDataDialer(brokerURL, bootRes.Grant.DataRouteID, nil)
+	cRes, err := direct.EstablishCaller(ctx, lend.DirectAttemptParams{
+		Token:                  bootRes.Token,
+		Signaling:              bootRes.Signaling,
+		Ticket:                 bootRes.Grant.Ticket,
+		CallerPriv:             sec.CallerPriv,
+		CallerDataPriv:         sec.CallerDataPriv,
+		ExpectedHostPub:        bootRes.Grant.HostPubKey,
+		DirectTimeout:          2 * time.Second,
+		DirectHandshakeTimeout: 2 * time.Second,
+		Epoch:                  1,
+	})
+	if err != nil {
+		t.Fatalf("EstablishCaller: %v", err)
+	}
+	_ = bootRes.Signaling.Close()
+	_ = cRes.Session.Close()
+
+	wRes := <-wDone
+	if wRes.CloseReport == nil {
+		t.Fatal("worker missing CloseReport on post-carrier Commit failure")
+	}
+	if wRes.CloseReport.SetupMS <= 0 {
+		t.Fatalf("expected SetupMS > 0 when direct carrier completed before Commit failure, got %+v", wRes.CloseReport)
+	}
+	if wRes.CloseReport.NegotiateMS <= 0 {
+		t.Fatalf("expected NegotiateMS > 0 on post-carrier Commit failure, got %+v", wRes.CloseReport)
+	}
+}
+
+func TestNegotiateLostCommitAckAbortsWithoutFallbackAndRespectsPostAcceptCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, brokerURL := startTestLendBroker(t)
+	bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+
+	var callerRelayDials, hostRelayDials atomic.Int32
+	baseDialer, err := lend.NewLendDataDialer(brokerURL, bp.hostBoot.Grant.DataRouteID, nil)
 	if err != nil {
 		t.Fatalf("NewLendDataDialer: %v", err)
 	}
-	countingDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-		relayDials.Add(1)
+	callerDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+		callerRelayDials.Add(1)
+		return baseDialer(dctx, leaseID, channel, role)
+	})
+	hostDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+		hostRelayDials.Add(1)
 		return baseDialer(dctx, leaseID, channel, role)
 	})
 
-	tk := bootRes.Grant.Ticket
-	expWall := time.Unix(tk.ExpiresAtUnix, 0).UTC()
-	ttl := expWall.Sub(time.Unix(tk.IssuedAtUnix, 0).UTC())
-	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expWall, ttl, time.Now, nil)
+	direct := newPipeDirectProvider()
+	var hostCommitted atomic.Bool
 
-	// Force Commit to fail after direct setup (simulating lost CommitAck) and
-	// verify: (a) Caller aborts cleanly inside PostAcceptCap, (b) zero relay
-	// fallback occurs (possible-prior-Commit invariant).
+	type hOut struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hCh := make(chan hOut, 1)
+	go func() {
+		res, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              bp.hostBoot,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEph,
+			ExpectedCallerPub: bp.sec.CallerPub,
+			DataDialer:        hostDialer,
+			Direct:            direct,
+			DirectWaitCap:     2 * time.Second,
+			LeaseDL:           bp.leaseDL,
+			CtlDL:             bp.ctlDL,
+			OnHostCommit: func(_ tunnel.PathKind, _ uint64) error {
+				// Owner accepts Commit, then drops CommitAck on hCtl before it
+				// reaches Caller (true possible-prior-Commit / lost CommitAck).
+				hostCommitted.Store(true)
+				direct.dropHostCtlWrites.Store(true)
+				return nil
+			},
+		})
+		hCh <- hOut{res: res, err: herr}
+	}()
+
 	start := time.Now()
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          bootRes,
-		Secret:        sec,
-		DataDialer:    countingDialer,
-		Direct:        direct,
-		PostAcceptCap: 400 * time.Millisecond,
-		LeaseDL:       leaseDL,
-		OnBeforeCommit: func(_ tunnel.PathKind, s *tunnel.Session) error {
-			// Close the ctl carrier right before Commit so CommitAck can never arrive.
-			_ = s.Close()
-			return nil
-		},
+		Boot:                   bp.callerBoot,
+		Secret:                 bp.sec,
+		DataDialer:             callerDialer,
+		Direct:                 direct,
+		DirectTimeout:          200 * time.Millisecond,
+		DirectHandshakeTimeout: 200 * time.Millisecond,
+		PostAcceptCap:          400 * time.Millisecond,
+		LeaseDL:                bp.leaseDL,
+		CtlDL:                  bp.ctlDL,
 	})
 	elapsed := time.Since(start)
 	if err == nil {
 		_ = sess.Close()
-		t.Fatal("expected abort on lost CommitAck, got active session")
+		t.Fatal("expected Caller abort when CommitAck is dropped after Owner Commit")
 	}
-	if relayDials.Load() != 0 {
-		t.Fatalf("lost CommitAck illegally fell back to relay (%d dials)", relayDials.Load())
+	if !hostCommitted.Load() {
+		t.Fatal("Owner never reached OnHostCommit before CommitAck drop")
 	}
-	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("lost CommitAck took %s, expected bounded abort inside PostAcceptCap", elapsed)
+	if elapsed > 700*time.Millisecond {
+		t.Fatalf("lost CommitAck took %s, exceeded bounded 400ms PostAcceptCap", elapsed)
 	}
-	_ = bootRes.Signaling.Close()
-	<-wDone
+	if callerRelayDials.Load() != 0 || hostRelayDials.Load() != 0 {
+		t.Fatalf("lost CommitAck illegally fell back to relay: caller=%d host=%d",
+			callerRelayDials.Load(), hostRelayDials.Load())
+	}
+
+	ho := <-hCh
+	if ho.res.Session != nil {
+		_ = ho.res.Session.Close()
+	}
+}
+
+func TestPreviousALPNsRejectedCleanly(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("lend_alpn_v4_rejected", func(t *testing.T) {
+		sec, err := lend.NewCallerSecret("https://broker.example.test/slot", 5*time.Minute, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pPub, pPriv, err := sec.Invitation().RecipientKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvCfg, err := lend.CallerServerTLSConfig(sec.CallerPriv, pPub, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliCfg, err := lend.ProviderClientTLSConfig(pPriv, sec.CallerPub, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliCfg.NextProtos = []string{"device-slot-lend/4"}
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		srvErrCh := make(chan error, 1)
+		go func() {
+			s := tls.Server(c1, srvCfg)
+			srvErrCh <- s.Handshake()
+		}()
+		cliErr := tls.Client(c2, cliCfg).Handshake()
+		srvErr := <-srvErrCh
+		if cliErr == nil && srvErr == nil {
+			t.Fatal("expected TLS ALPN rejection for previous device-slot-lend/4")
+		}
+	})
+
+	t.Run("direct_alpn_v5_rejected", func(t *testing.T) {
+		hPub, hPriv, err := tunnel.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cPub, cPriv, err := tunnel.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvCfg, err := lend.DirectServerTLSConfig(hPriv, cPub, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliCfg, err := lend.DirectClientTLSConfig(cPriv, hPub, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliCfg.NextProtos = []string{"device-slot-data/5"}
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		srvErrCh := make(chan error, 1)
+		go func() {
+			s := tls.Server(c1, srvCfg)
+			srvErrCh <- s.Handshake()
+		}()
+		cliErr := tls.Client(c2, cliCfg).Handshake()
+		srvErr := <-srvErrCh
+		if cliErr == nil && srvErr == nil {
+			t.Fatal("expected TLS ALPN rejection for previous device-slot-data/5")
+		}
+	})
 }
