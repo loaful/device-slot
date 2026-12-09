@@ -113,3 +113,87 @@ func ValidateRemoteCandidate(raw string, allowLoopback bool) (ice.Candidate, str
 	key := fmt.Sprintf("%s:%s:%d", cand.Type().String(), addr.String(), cand.Port())
 	return cand, key, nil
 }
+
+// candidateAddrPort parses a candidate's canonical transport address (IPv4,
+// unmapped, valid port). Returns ok=false for nil, non-literal, unspecified,
+// or non-IPv4 addresses.
+func candidateAddrPort(c ice.Candidate) (netip.AddrPort, bool) {
+	if c == nil || c.Port() <= 0 || c.Port() > 65535 {
+		return netip.AddrPort{}, false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(c.Address()))
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() || addr.IsUnspecified() {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr, uint16(c.Port())), true
+}
+
+// candidateLocalSocketAddrPort returns the real local UDP socket endpoint
+// bound by FilteredNet for a local ICE candidate:
+//   - for host candidates: (c.Address(), c.Port())
+//   - for reflexive candidates (srflx/prflx) with WithRevealRelatedAddresses():
+//     (c.RelatedAddress().Address, c.RelatedAddress().Port)
+//
+// Rejects masked/unspecified related addresses (0.0.0.0:9) so callers never
+// guess a socket by peer-observation heuristics.
+func candidateLocalSocketAddrPort(c ice.Candidate) (netip.AddrPort, bool) {
+	if c == nil {
+		return netip.AddrPort{}, false
+	}
+	if c.Type() == ice.CandidateTypeHost {
+		return candidateAddrPort(c)
+	}
+	rel := c.RelatedAddress()
+	if rel == nil || rel.Address == "" || rel.Port <= 0 || rel.Port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(rel.Address))
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() || addr.IsUnspecified() {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr, uint16(rel.Port)), true
+}
+
+// marshalOutboundCandidate serializes a local ICE candidate for signaling
+// while keeping related addresses masked per RFC 8839 §5.1 (0.0.0.0:9 / :::9)
+// even when the local ICE agent is configured with WithRevealRelatedAddresses().
+func marshalOutboundCandidate(c ice.Candidate) (string, error) {
+	if c == nil {
+		return "", envelope.New(envelope.CodeInvalidInput, "nil outbound candidate")
+	}
+	if c.Type() == ice.CandidateTypeHost {
+		return c.Marshal(), nil
+	}
+	if c.Type() != ice.CandidateTypeServerReflexive {
+		return "", envelope.New(envelope.CodeInvalidInput, "unsupported outbound candidate type %s", c.Type())
+	}
+	maskAddr := "0.0.0.0"
+	if ip, err := netip.ParseAddr(strings.TrimSpace(c.Address())); err == nil && !ip.Unmap().Is4() {
+		maskAddr = "::"
+	}
+	masked, err := ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
+		Network:    c.NetworkType().String(),
+		Address:    c.Address(),
+		Port:       c.Port(),
+		Component:  c.Component(),
+		Priority:   c.Priority(),
+		Foundation: c.Foundation(),
+		RelAddr:    maskAddr,
+		RelPort:    9,
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, ext := range c.Extensions() {
+		_ = masked.AddExtension(ext)
+	}
+	return masked.Marshal(), nil
+}

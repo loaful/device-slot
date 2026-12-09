@@ -1536,8 +1536,9 @@ func TestAuditHardeningRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cntWithSTUN != lend.MaxCandidatesPerSide-1 {
-			t.Fatalf("EligibleLocalIPCount(with STUN) = %d, want %d", cntWithSTUN, lend.MaxCandidatesPerSide-1)
+		// D1.5 reserves up to 2 slots for distinct-egress IPv4 srflx candidates.
+		if cntWithSTUN != lend.MaxCandidatesPerSide-2 {
+			t.Fatalf("EligibleLocalIPCount(with STUN) = %d, want %d", cntWithSTUN, lend.MaxCandidatesPerSide-2)
 		}
 	})
 
@@ -1619,22 +1620,32 @@ func TestAuditHardeningRegressions(t *testing.T) {
 		}
 		defer cC.Close()
 
-		// Simulate ICE connectivity check traffic exclusively over cA1 <-> cB.
-		if _, err := cA1.WriteTo([]byte("ice-check"), cB.LocalAddr()); err != nil {
+		// Simulate ICE connectivity checks from BOTH local sockets to cB (the
+		// exact multi-homed race that broke the old sawPeer heuristic, D1.2).
+		if _, err := cA0.WriteTo([]byte("ice-check-0"), cB.LocalAddr()); err != nil {
 			t.Fatal(err)
 		}
-		// Now pass a NAT-mapped public srflx localAddr (as when pion masks RelatedAddress to 0.0.0.0:9).
+		if _, err := cA1.WriteTo([]byte("ice-check-1"), cB.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		// Passing an unbound/masked public srflx address MUST fail closed instead
+		// of guessing the first socket that saw the peer (D1.2).
 		srflxPublicLocal := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 55555}
-		inner, ok := fnA.PinSelectedPair(srflxPublicLocal, cB.LocalAddr().(*net.UDPAddr))
+		if inner, ok := fnA.PinSelectedPair(srflxPublicLocal, cB.LocalAddr().(*net.UDPAddr)); ok || inner != nil {
+			t.Fatalf("PinSelectedPair(unbound public srflx) = (%v, %v), want (<nil>, false)", inner, ok)
+		}
+		// Passing the revealed related address of cA1 resolves and pins cA1
+		// deterministically even though cA0 also exchanged traffic with cB.
+		inner, ok := fnA.PinSelectedPair(cA1.LocalAddr().(*net.UDPAddr), cB.LocalAddr().(*net.UDPAddr))
 		if !ok || inner == nil {
-			t.Fatalf("PinSelectedPair(masked srflx) = (%v, %v), want real inner socket", inner, ok)
+			t.Fatalf("PinSelectedPair(revealed related addr) = (%v, %v), want real inner socket", inner, ok)
 		}
 		if inner.LocalAddr().String() != cA1.LocalAddr().String() {
-			t.Fatalf("resolved socket = %s, want %s (socket that exchanged ICE traffic with remote)", inner.LocalAddr(), cA1.LocalAddr())
+			t.Fatalf("resolved socket = %s, want %s (exact related-address socket)", inner.LocalAddr(), cA1.LocalAddr())
 		}
 		// Verify cA1 is now synchronously pinned to cB (rejects writes to cC).
 		if _, err := cA1.WriteTo([]byte("rogue"), cC.LocalAddr()); err == nil {
-			t.Fatal("cA1 allowed write to unpinned peer after masked srflx PinSelectedPair")
+			t.Fatal("cA1 allowed write to unpinned peer after related-address PinSelectedPair")
 		}
 	})
 

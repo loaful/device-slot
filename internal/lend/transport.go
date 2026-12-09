@@ -28,20 +28,27 @@ const (
 	TransportRelay  TransportMode = "relay"
 
 	// DirectALPN is the exact TLS 1.3 ALPN negotiated on the direct QUIC
-	// connection (v0.5.0 spec §3).
-	DirectALPN = "device-slot-data/5"
+	// connection (v0.7.0 clean-slate bump matching LendALPN v5 and ctl
+	// attribution support).
+	DirectALPN = "device-slot-data/6"
 
 	// DefaultSTUNURI is the publicly disclosed default STUN server used for
 	// bounded post-Accept srflx gathering when STUN is enabled (spec §3, §9 C6).
 	DefaultSTUNURI = "stun:stun.cloudflare.com:3478"
 
-	// Direct path timing and candidate bounds (spec §§3, 4).
-	DefaultDirectTimeout     = 5 * time.Second
-	MinDirectTimeout         = 1 * time.Second
-	MaxDirectTimeout         = 30 * time.Second
-	DefaultSTUNGatherTimeout = 1 * time.Second
-	MaxCandidatesPerSide     = 8
-	MaxCandidatePairs        = 64
+	// Direct path timing and candidate bounds (v0.7.0 spec §1 D1.4).
+	// DefaultDirectTimeout is the ICE connect budget (stays 5 s).
+	// DefaultDirectHandshakeTimeout is the independent post-selection budget
+	// for QUIC TLS 1.3 + dual-lane E2EE handshakes.
+	DefaultDirectTimeout            = 5 * time.Second
+	DefaultDirectHandshakeTimeout   = 3 * time.Second
+	MinDirectTimeout                = 1 * time.Second
+	MaxDirectTimeout                = 30 * time.Second
+	DefaultSTUNGatherTimeout        = 1 * time.Second
+	DefaultBrokerPairedGrace        = 35 * time.Second
+	DefaultPostAcceptNegotiationCap = DefaultBrokerPairedGrace
+	MaxCandidatesPerSide            = 8
+	MaxCandidatePairs               = 64
 
 	msgTypePathCandidates = "path_candidates"
 	msgTypePathChoose     = "path_choose"
@@ -504,12 +511,72 @@ func (s *SignalingConn) ReadMessage(ctx context.Context) (SignalingMessage, erro
 
 // --- Direct Path Interface (consumed by internal/lend & internal/cli; implemented by internal/p2p) ---
 
+// DirectBudgets holds the clamped ICE connect budget, post-selection QUIC +
+// dual-lane handshake budget, combined direct attempt cap, and total
+// post-Accept signaling/pre-Commit cap (v0.7.0 spec §1 D1.4).
+type DirectBudgets struct {
+	ICETimeout       time.Duration
+	HandshakeTimeout time.Duration
+	DirectTotal      time.Duration
+	PostAcceptCap    time.Duration
+}
+
+// ComputeDirectBudgets clamps the split ICE connect budget and post-selection
+// QUIC + dual-lane handshake budget against every outer bound: remaining lease
+// lifetime, owner wait cap, broker paired grace, and post-Accept total cap.
+// Pass <= 0 for any optional bound to use its default (or omit leaseRem when
+// unbounded). A negative leaseRem yields all-zero budgets.
+func ComputeDirectBudgets(iceTimeout, handshakeTimeout, leaseRem, ownerWaitCap, brokerPairedGrace, postAcceptCap time.Duration) DirectBudgets {
+	if leaseRem < 0 {
+		return DirectBudgets{}
+	}
+	if iceTimeout <= 0 {
+		iceTimeout = DefaultDirectTimeout
+	}
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = DefaultDirectHandshakeTimeout
+	}
+	capDur := postAcceptCap
+	if capDur <= 0 {
+		capDur = DefaultPostAcceptNegotiationCap
+	}
+	if brokerPairedGrace <= 0 {
+		brokerPairedGrace = DefaultBrokerPairedGrace
+	}
+	if capDur > brokerPairedGrace {
+		capDur = brokerPairedGrace
+	}
+	if ownerWaitCap > 0 && capDur > ownerWaitCap {
+		capDur = ownerWaitCap
+	}
+	if leaseRem > 0 && capDur > leaseRem {
+		capDur = leaseRem
+	}
+	if iceTimeout > capDur {
+		iceTimeout = capDur
+	}
+	if handshakeTimeout > capDur {
+		handshakeTimeout = capDur
+	}
+	directTotal := iceTimeout + handshakeTimeout
+	if directTotal > capDur {
+		directTotal = capDur
+	}
+	return DirectBudgets{
+		ICETimeout:       iceTimeout,
+		HandshakeTimeout: handshakeTimeout,
+		DirectTotal:      directTotal,
+		PostAcceptCap:    capDur,
+	}
+}
+
 // DirectFallbackError classifies a pure reachability failure during direct
 // ICE/QUIC negotiation that permits Caller (in auto mode) to fall back to relay.
 // Security/policy/binding/fence/deadline failures MUST NEVER return this error.
 type DirectFallbackError struct {
-	Reason tunnel.FallbackReason
-	Err    error
+	Reason      tunnel.FallbackReason
+	Err         error
+	Attribution *tunnel.PathAttribution
 }
 
 func (e *DirectFallbackError) Error() string {
@@ -542,9 +609,10 @@ func AsDirectFallbackError(err error) (*DirectFallbackError, bool) {
 // for one direct ICE+QUIC establishment attempt.
 type DirectAttemptParams struct {
 	// Token is the unforgeable post-Accept GrantedPath capability.
-	Token     GrantedPath
-	Signaling *SignalingConn
-	Ticket    *tunnel.Ticket
+	Token        GrantedPath
+	Signaling    *SignalingConn
+	SignalingCtx context.Context // optional outer /v1/lend lifetime ctx (never cancelled by directCtx so live WebSockets survive direct fallback/commit)
+	Ticket       *tunnel.Ticket
 
 	// Caller-side credentials (used by EstablishCaller).
 	CallerPriv      ed25519.PrivateKey // Csk
@@ -563,20 +631,23 @@ type DirectAttemptParams struct {
 	CtlCheckDeadline tunnel.DeadlineCheck
 
 	// Local-only STUN config (never populated from peer).
-	STUNURI           string
-	STUNGatherTimeout time.Duration
-	DirectTimeout     time.Duration
-	Epoch             uint64
-	Watchdog          tunnel.WatchdogConfig
-	Now               func() time.Time
-	NowMono           func() time.Duration
-	OnCommit          func(path tunnel.PathKind, epoch uint64) error
+	STUNURI                string
+	STUNGatherTimeout      time.Duration
+	DirectTimeout          time.Duration // ICE connect budget (default 5 s)
+	DirectHandshakeTimeout time.Duration // post-selection QUIC + dual-lane handshake budget (default 3 s)
+	Epoch                  uint64
+	Watchdog               tunnel.WatchdogConfig
+	Now                    func() time.Time
+	NowMono                func() time.Duration
+	OnCommit               func(path tunnel.PathKind, epoch uint64) error
 }
 
 // DirectResult holds the established direct Session (wrapping 2 native QUIC
-// streams running the unified Goal 02 smux v2 + EncryptedConn + ctl stack).
+// streams running the unified Goal 02 smux v2 + EncryptedConn + ctl stack)
+// and optional zero-secret direct-attempt attribution.
 type DirectResult struct {
-	Session *tunnel.Session
+	Session     *tunnel.Session
+	Attribution *tunnel.PathAttribution
 }
 
 // DirectProvider establishes a direct ICE/QUIC tunnel.Session after Accept.
@@ -620,7 +691,7 @@ func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 
 // DirectServerTLSConfig builds the Provider/Host QUIC TLS 1.3 server config:
 // presents self-signed Ed25519 cert for Hsk, pins Caller's Csk public key C,
-// enforces TLS 1.3, exact ALPN device-slot-data/4, no 0-RTT, no session tickets.
+// enforces TLS 1.3, exact ALPN device-slot-data/6, no 0-RTT, no session tickets.
 func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC server requires 32-byte caller key pin C")
@@ -648,7 +719,7 @@ func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed2551
 
 // DirectClientTLSConfig builds the Caller QUIC TLS 1.3 client config:
 // presents self-signed Ed25519 cert for Csk, pins Host's Hsk public key H,
-// enforces TLS 1.3, exact ALPN device-slot-data/4, no 0-RTT, no session tickets.
+// enforces TLS 1.3, exact ALPN device-slot-data/6, no 0-RTT, no session tickets.
 func DirectClientTLSConfig(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedHostPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC client requires 32-byte host key pin H")

@@ -385,15 +385,16 @@ type lendLinkEvent struct {
 }
 
 type borrowConnectedEvent struct {
-	Event          string                `json:"event"`
-	LeaseID        string                `json:"lease_id"`
-	Serial         string                `json:"serial"`
-	Fence          uint64                `json:"fence"`
-	Rights         lend.Rights           `json:"rights"`
-	Path           string                `json:"path"`
-	FallbackReason tunnel.FallbackReason `json:"fallback_reason,omitempty"`
-	ExpiresAt      string                `json:"expires_at"`
-	TTLSec         int                   `json:"ttl_sec"`
+	Event          string                  `json:"event"`
+	LeaseID        string                  `json:"lease_id"`
+	Serial         string                  `json:"serial"`
+	Fence          uint64                  `json:"fence"`
+	Rights         lend.Rights             `json:"rights"`
+	Path           string                  `json:"path"`
+	FallbackReason tunnel.FallbackReason   `json:"fallback_reason,omitempty"`
+	Attribution    *tunnel.PathAttribution `json:"attribution,omitempty"`
+	ExpiresAt      string                  `json:"expires_at"`
+	TTLSec         int                     `json:"ttl_sec"`
 }
 
 type borrowHoldInfo struct {
@@ -761,6 +762,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Rights:         lend.Rights(tk.Rights),
 		Path:           string(callerTr.Path()),
 		FallbackReason: connRep.FallbackReason,
+		Attribution:    callerTr.LocalAttribution(),
 		ExpiresAt:      expiresWall.Format(time.RFC3339),
 		TTLSec:         int(grantedDur / time.Second),
 	})

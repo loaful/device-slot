@@ -1000,6 +1000,12 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 				if info.Path != "" {
 					ev["path"] = info.Path
 				}
+				if info.FallbackReason != "" {
+					ev["fallback_reason"] = info.FallbackReason
+				}
+				if info.OwnerAttribution != nil {
+					ev["owner_attribution"] = info.OwnerAttribution
+				}
 				enc := json.NewEncoder(env.Streams.Err)
 				enc.SetEscapeHTML(false)
 				_ = enc.Encode(ev)
@@ -1293,8 +1299,30 @@ func textLendStatus(d any) string {
 	if len(o.Recent) > 0 {
 		fmt.Fprintf(&b, "Recent lends: %d\n", len(o.Recent))
 		for _, r := range o.Recent {
-			fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  cause=%s  ended=%s\n",
-				r.Serial, r.LeaseID, r.Fence, r.Rights, r.Cause, r.EndedAt)
+			extra := ""
+			if r.Path != "" {
+				extra += "  path=" + r.Path
+			}
+			var fb string
+			var negMS int64
+			if r.CloseReport != nil {
+				fb = string(r.CloseReport.FallbackReason)
+				negMS = r.CloseReport.NegotiateMS
+			}
+			if fb == "" && r.OwnerAttribution != nil {
+				fb = string(r.OwnerAttribution.FallbackReason)
+			}
+			if negMS == 0 && r.OwnerAttribution != nil {
+				negMS = r.OwnerAttribution.NegotiateMS
+			}
+			if fb != "" {
+				extra += "  fallback=" + fb
+			}
+			if negMS > 0 {
+				extra += fmt.Sprintf("  negotiate_ms=%d", negMS)
+			}
+			fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  cause=%s%s  ended=%s\n",
+				r.Serial, r.LeaseID, r.Fence, r.Rights, r.Cause, extra, r.EndedAt)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")

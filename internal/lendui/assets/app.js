@@ -99,6 +99,10 @@
       activeFoot2: " 重新查看本页。",
       dtEndedDevice: "设备",
       dtEndedCause: "原因代码",
+      dtEndedPath: "连接路径",
+      dtEndedTiming: "建连耗时",
+      dtEndedOwnerAttr: "本机归因",
+      dtEndedCallerAttr: "请求方归因",
       dtEndedAt: "结束时间",
       endedFootnote: "现在可以安全关闭此标签页，本地工作进程与监听端口均已停止。",
       noneDevice: "无",
@@ -370,6 +374,10 @@
       activeFoot2: " from Finder to reopen this page.",
       dtEndedDevice: "Device",
       dtEndedCause: "Cause",
+      dtEndedPath: "Data path",
+      dtEndedTiming: "Setup timing",
+      dtEndedOwnerAttr: "Owner attribution",
+      dtEndedCallerAttr: "Caller attribution",
       dtEndedAt: "Ended at",
       endedFootnote: "You can close this tab safely. The local worker and listener have stopped.",
       noneDevice: "(none)",
@@ -547,6 +555,147 @@
       }
     }
   };
+
+  var VALID_PATHS = {
+    relay: true,
+    direct_lan: true,
+    direct_p2p: true
+  };
+  var VALID_FALLBACK_REASONS = {
+    forced_relay: true,
+    no_candidates: true,
+    stun_unreachable: true,
+    ice_timeout: true,
+    ice_pair_aborted: true,
+    quic_handshake_timeout: true,
+    quic_failed: true,
+    lane_handshake_failed: true,
+    udp_blocked: true
+  };
+  var VALID_CAND_TYPES = {
+    unknown: true,
+    host: true,
+    srflx: true,
+    prflx: true,
+    relay: true
+  };
+  var VALID_FAMILIES = {
+    unknown: true,
+    ipv4: true,
+    ipv6: true
+  };
+
+  function safeEnum(val, allow) {
+    return (typeof val === "string" && allow[val]) ? val : "";
+  }
+
+  function safePosInt(val) {
+    return (typeof val === "number" && isFinite(val) && val > 0) ? Math.floor(val) : 0;
+  }
+
+  function countFamilyTotal(fc) {
+    if (!fc || typeof fc !== "object") return 0;
+    var sum = 0;
+    var fams = ["ipv4", "ipv6"];
+    var types = ["host", "srflx", "prflx", "relay"];
+    for (var i = 0; i < fams.length; i++) {
+      var bucket = fc[fams[i]];
+      if (!bucket || typeof bucket !== "object") continue;
+      for (var j = 0; j < types.length; j++) {
+        sum += safePosInt(bucket[types[j]]);
+      }
+    }
+    return sum;
+  }
+
+  function formatPathSummary(pathVal, fallbackVal, attr) {
+    var p = safeEnum(pathVal, VALID_PATHS);
+    var fb = safeEnum(fallbackVal, VALID_FALLBACK_REASONS);
+    if (!fb && attr && typeof attr === "object") {
+      fb = safeEnum(attr.fallback_reason, VALID_FALLBACK_REASONS);
+    }
+    var pairPart = "";
+    if (attr && attr.selected_pair && typeof attr.selected_pair === "object") {
+      var lt = safeEnum(attr.selected_pair.local_type, VALID_CAND_TYPES) || "unknown";
+      var rt = safeEnum(attr.selected_pair.remote_type, VALID_CAND_TYPES) || "unknown";
+      var fam = safeEnum(attr.selected_pair.family, VALID_FAMILIES) || "unknown";
+      if (lt !== "unknown" || rt !== "unknown" || fam !== "unknown") {
+        pairPart = lt + "/" + rt + " (" + fam + ")";
+      }
+    }
+    if (!p && !fb && !pairPart) return "";
+    var out = p || "unknown";
+    if (fb) {
+      out += " (" + fb + ")";
+    } else if (pairPart) {
+      out += " (" + pairPart + ")";
+    }
+    return out;
+  }
+
+  function formatTimingSummary(rep, ownerAttr) {
+    var parts = [];
+    var neg = safePosInt(rep && rep.negotiate_ms) || safePosInt(ownerAttr && ownerAttr.negotiate_ms);
+    var dir = safePosInt(rep && rep.direct_attempt_ms) || safePosInt(ownerAttr && ownerAttr.direct_attempt_ms);
+    var setup = safePosInt(rep && rep.setup_ms);
+    if (neg > 0) parts.push("negotiate=" + neg + "ms");
+    if (dir > 0) parts.push("direct=" + dir + "ms");
+    if (setup > 0) parts.push("setup=" + setup + "ms");
+    return parts.join(" ");
+  }
+
+  function formatAttributionSummary(attr) {
+    if (!attr || typeof attr !== "object") return "";
+    var parts = [];
+    var neg = safePosInt(attr.negotiate_ms);
+    var dir = safePosInt(attr.direct_attempt_ms);
+    if (neg > 0) parts.push("neg=" + neg + "ms");
+    if (dir > 0) parts.push("dir=" + dir + "ms");
+    var ph = attr.phases;
+    if (ph && typeof ph === "object") {
+      var phaseMap = [
+        ["gather_ms", "gather"],
+        ["first_remote_wave_ms", "wave"],
+        ["ice_selected_ms", "ice"],
+        ["quic_ms", "quic"],
+        ["lane_auth_ms", "lane"],
+        ["ws_setup_ms", "ws"],
+        ["commit_ms", "commit"]
+      ];
+      for (var i = 0; i < phaseMap.length; i++) {
+        var v = safePosInt(ph[phaseMap[i][0]]);
+        if (v > 0) parts.push(phaseMap[i][1] + "=" + v + "ms");
+      }
+    }
+    var cands = attr.candidates;
+    if (cands && typeof cands === "object") {
+      var cTot = countFamilyTotal(cands.collected);
+      var sTot = countFamilyTotal(cands.sent);
+      var aTot = countFamilyTotal(cands.accepted);
+      if (cTot > 0 || sTot > 0 || aTot > 0) {
+        parts.push("cand=" + cTot + "/" + sTot + "/" + aTot);
+      }
+    }
+    var sp = attr.selected_pair;
+    if (sp && typeof sp === "object") {
+      var lt = safeEnum(sp.local_type, VALID_CAND_TYPES) || "unknown";
+      var rt = safeEnum(sp.remote_type, VALID_CAND_TYPES) || "unknown";
+      var fam = safeEnum(sp.family, VALID_FAMILIES) || "unknown";
+      parts.push("pair=" + lt + "/" + rt + "/" + fam);
+    }
+    var fb = safeEnum(attr.fallback_reason, VALID_FALLBACK_REASONS);
+    if (fb) parts.push("fb=" + fb);
+    return parts.join(" ");
+  }
+
+  function setMetaRow(dtId, wrapId, valId, text) {
+    var dt = byId(dtId);
+    var wrap = byId(wrapId);
+    var show = Boolean(text);
+    if (dt) dt.hidden = !show;
+    if (wrap) wrap.hidden = !show;
+    setText(valId, show ? text : "");
+  }
 
   var ERROR_CAUSES = {
     broker_unreachable: true,
@@ -1087,6 +1236,10 @@
 
     setText("dt-ended-device", c.dtEndedDevice);
     setText("dt-ended-cause", c.dtEndedCause);
+    setText("dt-ended-path", c.dtEndedPath);
+    setText("dt-ended-timing", c.dtEndedTiming);
+    setText("dt-ended-owner-attr", c.dtEndedOwnerAttr);
+    setText("dt-ended-caller-attr", c.dtEndedCallerAttr);
     setText("dt-ended-at", c.dtEndedAt);
     setText("ended-footnote", c.endedFootnote);
 
@@ -1550,7 +1703,8 @@
       var effRights = act.rights || st.requested_rights || "";
       setText("active-rights", formatRightsShort(c, effRights));
       setText("active-lease", c.leaseFence(act.lease_id, act.fence));
-      setText("active-path", act.path || "relay");
+      var activePathText = formatPathSummary(act.path || "relay", act.fallback_reason, act.owner_attribution) || (act.path || "relay");
+      setText("active-path", activePathText);
 
       var kaText = c.kaOff;
       if (st.keep_awake_active) {
@@ -1595,9 +1749,20 @@
     }
 
     var metaEl = byId("ended-meta");
-    if (devText || st.terminal_cause) {
+    var rep = st.close_report || null;
+    var ownerAttr = st.owner_attribution || (rep && rep.attribution) || null;
+    var callerAttr = st.caller_attribution || (rep && rep.peer_attribution) || null;
+    var endedPathText = formatPathSummary((rep && rep.path) || (st.active && st.active.path) || "", rep && rep.fallback_reason, ownerAttr);
+    var endedTimingText = formatTimingSummary(rep, ownerAttr);
+    var endedOwnerAttrText = formatAttributionSummary(ownerAttr);
+    var endedCallerAttrText = formatAttributionSummary(callerAttr);
+    if (devText || st.terminal_cause || endedPathText || endedTimingText || endedOwnerAttrText || endedCallerAttrText) {
       setText("ended-device", devText || c.noneDevice);
       setText("ended-cause", st.terminal_cause || "ended");
+      setMetaRow("dt-ended-path", "ended-path-wrap", "ended-path", endedPathText);
+      setMetaRow("dt-ended-timing", "ended-timing-wrap", "ended-timing", endedTimingText);
+      setMetaRow("dt-ended-owner-attr", "ended-owner-attr-wrap", "ended-owner-attr", endedOwnerAttrText);
+      setMetaRow("dt-ended-caller-attr", "ended-caller-attr-wrap", "ended-caller-attr", endedCallerAttrText);
       setText("ended-at", formatLocalDateTime(st.ended_at || ""));
       if (metaEl) metaEl.hidden = false;
     } else if (metaEl) {

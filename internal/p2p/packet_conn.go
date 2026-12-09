@@ -35,6 +35,7 @@ type icePacketConn struct {
 
 	aborted   atomic.Bool
 	closeOnce sync.Once
+	abortMu   sync.Mutex
 	onAbort   func()
 }
 
@@ -62,15 +63,38 @@ func newICEPacketConn(conn *ice.Conn, localAddr, remoteAddr *net.UDPAddr, bufTar
 	}, nil
 }
 
+// Aborted reports whether the adapter was aborted due to a real endpoint change.
+func (c *icePacketConn) Aborted() bool {
+	return c != nil && c.aborted.Load()
+}
+
+// SetOnAbort registers the abort callback race-freely; if Abort already fired,
+// fn is invoked immediately.
+func (c *icePacketConn) SetOnAbort(fn func()) {
+	if c == nil {
+		return
+	}
+	c.abortMu.Lock()
+	c.onAbort = fn
+	already := c.aborted.Load()
+	c.abortMu.Unlock()
+	if already && fn != nil {
+		fn()
+	}
+}
+
 // Abort immediately invalidates the adapter and closes the underlying ICE conn
-// (invoked if pion/ice ever changes the selected candidate pair).
+// (invoked if pion/ice ever changes the real selected endpoint or local socket).
 func (c *icePacketConn) Abort() {
 	if c.aborted.Swap(true) {
 		return
 	}
 	_ = c.conn.Close()
-	if c.onAbort != nil {
-		c.onAbort()
+	c.abortMu.Lock()
+	fn := c.onAbort
+	c.abortMu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
