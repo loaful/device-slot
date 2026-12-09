@@ -145,37 +145,41 @@ type ControlStarter func(stateDir, leaseID string, fence uint64, onRevoke func(r
 
 // ActiveLendInfo summarizes a newly activated lend generation for observers.
 type ActiveLendInfo struct {
-	LeaseID       string    `json:"lease_id"`
-	Serial        string    `json:"serial"`
-	Model         string    `json:"model,omitempty"`
-	Fence         uint64    `json:"fence"`
-	Rights        Rights    `json:"rights"`
-	CallerFP      string    `json:"caller_fp"`
-	Broker        string    `json:"broker"`
-	Path          string    `json:"path,omitempty"`
-	StartedAt     time.Time `json:"started_at"`
-	ExpiresAt     time.Time `json:"expires_at"`
-	ControlSocket string    `json:"control_socket"`
+	LeaseID          string                `json:"lease_id"`
+	Serial           string                `json:"serial"`
+	Model            string                `json:"model,omitempty"`
+	Fence            uint64                `json:"fence"`
+	Rights           Rights                `json:"rights"`
+	CallerFP         string                `json:"caller_fp"`
+	Broker           string                `json:"broker"`
+	Path             string                `json:"path,omitempty"`
+	FallbackReason   tunnel.FallbackReason `json:"fallback_reason,omitempty"`
+	OwnerAttribution *PathAttribution      `json:"owner_attribution,omitempty"`
+	StartedAt        time.Time             `json:"started_at"`
+	ExpiresAt        time.Time             `json:"expires_at"`
+	ControlSocket    string                `json:"control_socket"`
 }
 
 // WorkerResult summarizes the completed lifecycle of one ephemeral lend worker.
 type WorkerResult struct {
-	Granted       bool         `json:"granted"`
-	LeaseID       string       `json:"lease_id,omitempty"`
-	Serial        string       `json:"serial,omitempty"`
-	Model         string       `json:"model,omitempty"`
-	Fence         uint64       `json:"fence,omitempty"`
-	Rights        Rights       `json:"rights,omitempty"`
-	CallerFP      string       `json:"caller_fp,omitempty"`
-	Broker        string       `json:"broker,omitempty"`
-	Path          string       `json:"path,omitempty"`
-	TerminalCause string       `json:"terminal_cause,omitempty"`
-	Detail        string       `json:"detail,omitempty"`
-	CloseReport   *CloseReport `json:"close_report,omitempty"`
-	CleanupError  string       `json:"cleanup_error,omitempty"`
-	StartedAt     string       `json:"started_at,omitempty"`
-	EndedAt       string       `json:"ended_at,omitempty"`
-	ExpiresAt     string       `json:"expires_at,omitempty"`
+	Granted           bool             `json:"granted"`
+	LeaseID           string           `json:"lease_id,omitempty"`
+	Serial            string           `json:"serial,omitempty"`
+	Model             string           `json:"model,omitempty"`
+	Fence             uint64           `json:"fence,omitempty"`
+	Rights            Rights           `json:"rights,omitempty"`
+	CallerFP          string           `json:"caller_fp,omitempty"`
+	Broker            string           `json:"broker,omitempty"`
+	Path              string           `json:"path,omitempty"`
+	TerminalCause     string           `json:"terminal_cause,omitempty"`
+	Detail            string           `json:"detail,omitempty"`
+	CloseReport       *CloseReport     `json:"close_report,omitempty"`
+	OwnerAttribution  *PathAttribution `json:"owner_attribution,omitempty"`
+	CallerAttribution *PathAttribution `json:"caller_attribution,omitempty"`
+	CleanupError      string           `json:"cleanup_error,omitempty"`
+	StartedAt         string           `json:"started_at,omitempty"`
+	EndedAt           string           `json:"ended_at,omitempty"`
+	ExpiresAt         string           `json:"expires_at,omitempty"`
 }
 
 // WorkerConfig configures one ephemeral host lend worker invocation.
@@ -194,19 +198,20 @@ type WorkerConfig struct {
 	HTTPClient        *http.Client
 	OwnerName         string
 
-	Now                   func() time.Time
-	NowMono               func() time.Duration
-	SelfPID               int
-	PIDAlive              func(int) bool
-	Watchdog              tunnel.WatchdogConfig
-	DataDialTimeout       time.Duration
-	DirectWaitCap         time.Duration
-	STUNGatherTimeout     time.Duration
-	AcceptTimeout         time.Duration
-	HandshakeTimeout      time.Duration
-	TerminalNoticeTimeout time.Duration
-	PoolLockTimeout       time.Duration
-	DispatchLockTimeout   time.Duration
+	Now                    func() time.Time
+	NowMono                func() time.Duration
+	SelfPID                int
+	PIDAlive               func(int) bool
+	Watchdog               tunnel.WatchdogConfig
+	DataDialTimeout        time.Duration
+	DirectWaitCap          time.Duration
+	DirectHandshakeTimeout time.Duration
+	STUNGatherTimeout      time.Duration
+	AcceptTimeout          time.Duration
+	HandshakeTimeout       time.Duration
+	TerminalNoticeTimeout  time.Duration
+	PoolLockTimeout        time.Duration
+	DispatchLockTimeout    time.Duration
 
 	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
@@ -782,6 +787,7 @@ func serveGrantedHostSession(
 	var hasChosen bool
 	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
 	var dialFallback tunnel.FallbackReason
+	var dialOwnerAttr *tunnel.PathAttribution
 	dialStart := time.Now()
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
@@ -878,18 +884,19 @@ func serveGrantedHostSession(
 		}
 		if dialErr == nil {
 			negRes, dialErr = NegotiateHostSession(negCtx, HostNegotiateParams{
-				Boot:              bootRes,
-				HostPriv:          granted.hostPriv,
-				HostEphPriv:       granted.hostEphPriv,
-				ExpectedCallerPub: expectedCallerPub,
-				DataDialer:        dataDialer,
-				Direct:            cfg.Direct,
-				STUNURI:           cfg.effectiveSTUNURI(),
-				STUNGatherTimeout: cfg.STUNGatherTimeout,
-				DirectWaitCap:     cfg.DirectWaitCap,
-				RelayDialTimeout:  cfg.dataDialTimeout(),
-				LeaseDL:           leaseDL,
-				CtlDL:             ctlDL,
+				Boot:                   bootRes,
+				HostPriv:               granted.hostPriv,
+				HostEphPriv:            granted.hostEphPriv,
+				ExpectedCallerPub:      expectedCallerPub,
+				DataDialer:             dataDialer,
+				Direct:                 cfg.Direct,
+				STUNURI:                cfg.effectiveSTUNURI(),
+				STUNGatherTimeout:      cfg.STUNGatherTimeout,
+				DirectWaitCap:          cfg.DirectWaitCap,
+				DirectHandshakeTimeout: cfg.DirectHandshakeTimeout,
+				RelayDialTimeout:       cfg.dataDialTimeout(),
+				LeaseDL:                leaseDL,
+				CtlDL:                  ctlDL,
 				CheckFence: func(leaseID string, fence uint64) error {
 					if err := ctlGenCheck(leaseID, fence); err != nil {
 						return err
@@ -908,6 +915,7 @@ func serveGrantedHostSession(
 
 		dialPhase = negRes.Phase
 		dialFallback = negRes.FallbackReason
+		dialOwnerAttr = negRes.OwnerAttribution
 		hostTr := negRes.Session
 
 		if dialErr != nil || hostTr == nil {
@@ -967,18 +975,25 @@ func serveGrantedHostSession(
 				},
 			})
 			if cfg.OnGrantActivated != nil {
+				var actOwnerAttr *PathAttribution
+				if a := hostTr.LocalAttribution(); a != nil {
+					cp := a.Sanitized()
+					actOwnerAttr = &cp
+				}
 				cfg.OnGrantActivated(ActiveLendInfo{
-					LeaseID:       tk.LeaseID,
-					Serial:        tk.Serial,
-					Model:         granted.model,
-					Fence:         tk.Fence,
-					Rights:        granted.rights,
-					CallerFP:      callerFP,
-					Broker:        brokerURL,
-					Path:          string(hostTr.Path()),
-					StartedAt:     granted.startedAt,
-					ExpiresAt:     granted.expiresWall,
-					ControlSocket: store.LeaseControlSocket(cfg.StateDir, tk.LeaseID),
+					LeaseID:          tk.LeaseID,
+					Serial:           tk.Serial,
+					Model:            granted.model,
+					Fence:            tk.Fence,
+					Rights:           granted.rights,
+					CallerFP:         callerFP,
+					Broker:           brokerURL,
+					Path:             string(hostTr.Path()),
+					FallbackReason:   dialFallback,
+					OwnerAttribution: actOwnerAttr,
+					StartedAt:        granted.startedAt,
+					ExpiresAt:        granted.expiresWall,
+					ControlSocket:    store.LeaseControlSocket(cfg.StateDir, tk.LeaseID),
 				})
 			}
 
@@ -1066,11 +1081,26 @@ func serveGrantedHostSession(
 		closeReport = hs.CloseReport()
 	} else {
 		*barrierErr = bridge.Revoke(chosen.code)
+		var ownerAttr tunnel.PathAttribution
+		if dialOwnerAttr != nil {
+			ownerAttr = dialOwnerAttr.Sanitized()
+		} else {
+			ownerAttr = tunnel.PathAttribution{
+				NegotiateMS:    tunnel.DurationMS(time.Since(dialStart)),
+				SelectedPair:   tunnel.UnknownSelectedPair(),
+				FallbackReason: dialFallback,
+			}.Sanitized()
+		}
+		// Preserve setup_ms strictly as carrier setup time (0 when no carrier
+		// completed setup; ws_setup_ms if WS setup completed before commit failed).
 		closeReport = tunnel.CloseReport{
-			Cause:          tunnel.CloseCause(chosen.cause),
-			Phase:          dialPhase,
-			FallbackReason: dialFallback,
-			SetupMS:        time.Since(dialStart).Milliseconds(),
+			Cause:           tunnel.CloseCause(chosen.cause),
+			Phase:           dialPhase,
+			FallbackReason:  dialFallback,
+			SetupMS:         ownerAttr.Phases.WSSetupMS,
+			NegotiateMS:     ownerAttr.NegotiateMS,
+			DirectAttemptMS: ownerAttr.DirectAttemptMS,
+			Attribution:     &ownerAttr,
 		}.Sanitized()
 	}
 	closeBarrier()
@@ -1090,22 +1120,33 @@ func serveGrantedHostSession(
 
 	endedAt := cfg.now().UTC()
 	reportCopy := closeReport
+	var histOwnerAttr, histCallerAttr *PathAttribution
+	if closeReport.Attribution != nil {
+		cp := closeReport.Attribution.Sanitized()
+		histOwnerAttr = &cp
+	}
+	if closeReport.PeerAttribution != nil {
+		cp := closeReport.PeerAttribution.Sanitized()
+		histCallerAttr = &cp
+	}
 	recordCleanupErr(AppendHistory(cfg.StateDir, HistoryEntry{
-		Timestamp:   endedAt.Format(time.RFC3339),
-		LeaseID:     tk.LeaseID,
-		Serial:      tk.Serial,
-		Model:       granted.model,
-		Fence:       tk.Fence,
-		Rights:      granted.rights,
-		CallerFP:    callerFP,
-		Broker:      brokerURL,
-		Path:        string(closeReport.Path),
-		Cause:       string(closeReport.Cause),
-		Detail:      chosen.detail,
-		CloseReport: &reportCopy,
-		StartedAt:   granted.startedAt.Format(time.RFC3339),
-		EndedAt:     endedAt.Format(time.RFC3339),
-		ExpiresAt:   granted.expiresWall.Format(time.RFC3339),
+		Timestamp:         endedAt.Format(time.RFC3339),
+		LeaseID:           tk.LeaseID,
+		Serial:            tk.Serial,
+		Model:             granted.model,
+		Fence:             tk.Fence,
+		Rights:            granted.rights,
+		CallerFP:          callerFP,
+		Broker:            brokerURL,
+		Path:              string(closeReport.Path),
+		Cause:             string(closeReport.Cause),
+		Detail:            chosen.detail,
+		CloseReport:       &reportCopy,
+		OwnerAttribution:  histOwnerAttr,
+		CallerAttribution: histCallerAttr,
+		StartedAt:         granted.startedAt.Format(time.RFC3339),
+		EndedAt:           endedAt.Format(time.RFC3339),
+		ExpiresAt:         granted.expiresWall.Format(time.RFC3339),
 	}))
 	if auditHostID == "" {
 		auditHostID = tk.HostID
@@ -1117,22 +1158,33 @@ func serveGrantedHostSession(
 	_ = bridge.Close()
 
 	resReport := closeReport
+	var resOwnerAttr, resCallerAttr *PathAttribution
+	if histOwnerAttr != nil {
+		cp := *histOwnerAttr
+		resOwnerAttr = &cp
+	}
+	if histCallerAttr != nil {
+		cp := *histCallerAttr
+		resCallerAttr = &cp
+	}
 	res := WorkerResult{
-		Granted:       true,
-		LeaseID:       tk.LeaseID,
-		Serial:        tk.Serial,
-		Model:         granted.model,
-		Fence:         tk.Fence,
-		Rights:        granted.rights,
-		CallerFP:      callerFP,
-		Broker:        brokerURL,
-		Path:          string(closeReport.Path),
-		TerminalCause: string(closeReport.Cause),
-		Detail:        chosen.detail,
-		CloseReport:   &resReport,
-		StartedAt:     granted.startedAt.Format(time.RFC3339),
-		EndedAt:       endedAt.Format(time.RFC3339),
-		ExpiresAt:     granted.expiresWall.Format(time.RFC3339),
+		Granted:           true,
+		LeaseID:           tk.LeaseID,
+		Serial:            tk.Serial,
+		Model:             granted.model,
+		Fence:             tk.Fence,
+		Rights:            granted.rights,
+		CallerFP:          callerFP,
+		Broker:            brokerURL,
+		Path:              string(closeReport.Path),
+		TerminalCause:     string(closeReport.Cause),
+		Detail:            chosen.detail,
+		CloseReport:       &resReport,
+		OwnerAttribution:  resOwnerAttr,
+		CallerAttribution: resCallerAttr,
+		StartedAt:         granted.startedAt.Format(time.RFC3339),
+		EndedAt:           endedAt.Format(time.RFC3339),
+		ExpiresAt:         granted.expiresWall.Format(time.RFC3339),
 	}
 	if cleanupErr != nil {
 		res.CleanupError = cleanupErr.Error()

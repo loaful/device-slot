@@ -29,9 +29,11 @@ import (
 )
 
 const (
-	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v4 lend
-	// bootstrap and post-Accept signaling channel (v0.5.0 spec §3).
-	LendALPN = "device-slot-lend/4"
+	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v5 lend
+	// bootstrap and post-Accept signaling channel (v0.7.0 clean-slate bump so
+	// mixed v0.6.0/v0.7.0 builds fail cleanly at TLS ALPN instead of mid-flight
+	// on split FallbackReason enums or the post-Commit ctl attribution RPC).
+	LendALPN = "device-slot-lend/5"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
