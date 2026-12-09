@@ -28,6 +28,7 @@ const (
 	CodeInternal                  Code = "internal"
 	CodeAdbUnavailable            Code = "adb_unavailable"
 	CodeBrokerUnreachable         Code = "broker_unreachable"
+	CodeBrokerRateLimited         Code = "broker_rate_limited"
 	CodeReleaseUnreachable        Code = "release_unreachable"
 	CodeReleaseVerificationFailed Code = "release_verification_failed"
 	CodeUpgradeFailed             Code = "upgrade_failed"
@@ -58,6 +59,7 @@ const (
 	CodeAlreadyLeased         Code = "already_leased"
 	CodeHeldByOther           Code = "held_by_other"
 	CodeResourceLocked        Code = "resource_locked"
+	CodeLendRouteOccupied     Code = "lend_route_occupied"
 	CodeLeaseExpired          Code = "lease_expired"
 	CodePreempted             Code = "preempted"
 	CodeFenceMismatch         Code = "fence_mismatch"
@@ -73,6 +75,7 @@ const (
 	CodeExecutorIsolationUnverified Code = "executor_isolation_unverified"
 	CodeCapabilityNotTrusted        Code = "capability_not_trusted"
 	CodeShareDisabled               Code = "share_disabled"
+	CodeLendOwnInvitation           Code = "lend_own_invitation"
 )
 
 // CodeInfo is one row of `device-slot schema errors`.
@@ -95,6 +98,7 @@ var codeTable = []CodeInfo{
 	{CodeInternal, 1, false, "unexpected failure inside device-slot; details or a crash dump say where"},
 	{CodeAdbUnavailable, 1, true, "adb binary is missing, not executable, timed out, or exited non-zero"},
 	{CodeBrokerUnreachable, 1, true, "remote broker could not be reached"},
+	{CodeBrokerRateLimited, 1, true, "the relay broker is at capacity or rate-limiting connections; retry after bounded backoff"},
 	{CodeReleaseUnreachable, 1, true, "the release feed or a release asset could not be fetched, or returned an unusable response"},
 	{CodeReleaseVerificationFailed, 1, false, "a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced"},
 	{CodeUpgradeFailed, 1, false, "replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise"},
@@ -125,6 +129,7 @@ var codeTable = []CodeInfo{
 	{CodeAlreadyLeased, 5, false, "this owner already holds a different or offline slot; release it first"},
 	{CodeHeldByOther, 5, false, "the slot is leased by another owner or principal; nothing was changed"},
 	{CodeResourceLocked, 5, true, "another device-slot process holds the pool lock; retry after details.retry_after_ms"},
+	{CodeLendRouteOccupied, 5, true, "another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired"},
 	{CodeLeaseExpired, 5, false, "the lease expired before the operation completed"},
 	{CodePreempted, 5, false, "the lease was preempted by the host owner"},
 	{CodeFenceMismatch, 5, false, "the presented lease id or fence does not match the active generation"},
@@ -140,6 +145,7 @@ var codeTable = []CodeInfo{
 	{CodeExecutorIsolationUnverified, 6, false, "executor tenant isolation is unverified and the profile is not enrolled"},
 	{CodeCapabilityNotTrusted, 6, false, "requested capability is disallowed under the executor's trust mode"},
 	{CodeShareDisabled, 6, false, "host config has not opted in to device-slot share"},
+	{CodeLendOwnInvitation, 6, false, "the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead"},
 }
 
 // ExitClass is one published exit status and what it means.
