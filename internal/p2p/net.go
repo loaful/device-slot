@@ -4,9 +4,10 @@
 // Security boundaries (AST-enforced in internal/archtest):
 //   - Imported ONLY by internal/cli at the composition root.
 //   - Transitively zero os/exec on both linux and darwin (noExecRoots).
-//   - Exactly ONE function (listenEnumeratedUDP4) calls net.ListenUDP, strictly
-//     with literal "udp4", a non-wildcard enumerated local unicast IPv4 address,
-//     and literal port 0. Zero TCP/HTTP/mDNS/wildcard listeners.
+//   - Exactly ONE function (listenEnumeratedUDP) calls net.ListenUDP, strictly
+//     with literal "udp4" or "udp6", a non-wildcard enumerated local unicast
+//     IPv4 or global-unicast IPv6 (2000::/3) address, and literal port 0. Zero
+//     TCP/HTTP/mDNS/wildcard listeners.
 //   - Every ICE agent and lease UDP socket requires an unforgeable post-Accept
 //     lend.GrantedPath token with EffectiveTransport != relay.
 package p2p
@@ -37,11 +38,14 @@ const (
 	// maxIPv4SrflxSlots reserves up to 2 candidate slots for distinct-egress
 	// IPv4 srflx candidates when STUN is enabled (spec D1.5).
 	maxIPv4SrflxSlots = 2
+	// maxIPv6HostSlots caps ordinary global-unicast IPv6 host candidates at 2
+	// per side (and at most 1 per interface), never displacing IPv4 (spec D3).
+	maxIPv6HostSlots = 2
 )
 
 var (
 	errForbiddenNetOp    = errors.New("p2p: operation forbidden by filtered transport.Net")
-	errIneligibleBind    = errors.New("p2p: udp4 bind refused for ineligible or non-enumerated address")
+	errIneligibleBind    = errors.New("p2p: udp bind refused for ineligible or non-enumerated address")
 	errNoAllowedSTUNAddr = fmt.Errorf("%w: no allowed STUN IPv4 addresses after filtering", errForbiddenNetOp)
 	errSTUNQuotaExceeded = errors.New("p2p: srflx egress quota reached or duplicate egress IP")
 )
@@ -55,6 +59,20 @@ var (
 	prefixReserved        = netip.MustParsePrefix("240.0.0.0/4")
 	addrBroadcast         = netip.MustParseAddr("255.255.255.255")
 	addrAlibabaMetadata   = netip.MustParseAddr("100.100.100.200")
+
+	// Strict IPv6 global-unicast filter tables (spec D3).
+	prefixIPv6GlobalUnicast  = netip.MustParsePrefix("2000::/3")
+	prefixIPv6LinkLocal      = netip.MustParsePrefix("fe80::/10")
+	prefixIPv6Multicast      = netip.MustParsePrefix("ff00::/8")
+	prefixIPv6ULA            = netip.MustParsePrefix("fc00::/7")
+	prefixIPv6NAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	prefixIPv6NAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefixIPv6DocRFC3849     = netip.MustParsePrefix("2001:db8::/32")
+	prefixIPv6DocRFC9637     = netip.MustParsePrefix("3fff::/20")
+	prefixIPv6BMWG           = netip.MustParsePrefix("2001:2::/48")
+	prefixIPv6Teredo         = netip.MustParsePrefix("2001::/32")
+	prefixIPv66to4           = netip.MustParsePrefix("2002::/16")
+	prefixIPv6Discard        = netip.MustParsePrefix("100::/64")
 )
 
 // isAllowedLocalIPv4 reports whether ip is an eligible local unicast IPv4
@@ -91,6 +109,74 @@ func isAllowedLocalIPv4(ip net.IP, allowLoopback bool) bool {
 	return true
 }
 
+// isAllowedGlobalIPv6Addr reports whether addr is an ordinary global unicast
+// IPv6 address inside 2000::/3 (spec D3). Never relies solely on
+// netip.Addr.IsGlobalUnicast(): explicitly refuses zoned addresses, IPv4-mapped
+// literals (callers must Unmap() into IPv4 rules), unspecified, loopback,
+// link-local, multicast, ULA fc00::/7, NAT64 64:ff9b::/96 & 64:ff9b:1::/48,
+// documentation 2001:db8::/32 & 3fff::/20, BMWG 2001:2::/48, Teredo 2001::/32,
+// 6to4 2002::/16, discard-only 100::/64, and anything outside 2000::/3.
+func isAllowedGlobalIPv6Addr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() || !addr.Is6() {
+		return false
+	}
+	if addr.IsUnspecified() ||
+		addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsPrivate() {
+		return false
+	}
+	if prefixIPv6LinkLocal.Contains(addr) ||
+		prefixIPv6Multicast.Contains(addr) ||
+		prefixIPv6ULA.Contains(addr) ||
+		prefixIPv6NAT64WellKnown.Contains(addr) ||
+		prefixIPv6NAT64Local.Contains(addr) ||
+		prefixIPv6Discard.Contains(addr) {
+		return false
+	}
+	if !prefixIPv6GlobalUnicast.Contains(addr) {
+		return false
+	}
+	if prefixIPv6DocRFC3849.Contains(addr) ||
+		prefixIPv6DocRFC9637.Contains(addr) ||
+		prefixIPv6BMWG.Contains(addr) ||
+		prefixIPv6Teredo.Contains(addr) ||
+		prefixIPv66to4.Contains(addr) {
+		return false
+	}
+	return addr.IsGlobalUnicast()
+}
+
+// isAllowedLocalIPAddr enforces local/remote IP policy across both IPv4 and
+// ordinary global-unicast IPv6, rejecting any zoned address and unmapping
+// IPv4-mapped IPv6 literals strictly into the IPv4 policy (spec §3, D3).
+func isAllowedLocalIPAddr(addr netip.Addr, allowLoopback bool) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return isAllowedLocalIPv4(net.IP(addr.AsSlice()), allowLoopback)
+	}
+	if addr.Is6() {
+		return isAllowedGlobalIPv6Addr(addr)
+	}
+	return false
+}
+
+func isAllowedLocalIP(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return isAllowedLocalIPAddr(addr, allowLoopback)
+}
+
 func isBenchmark198_18Addr(a net.Addr) bool {
 	var ip net.IP
 	switch v := a.(type) {
@@ -114,19 +200,34 @@ func isUTUNName(name string) bool {
 	return strings.HasPrefix(lower, "utun")
 }
 
-// listenEnumeratedUDP4 is the SINGLE function in internal/p2p permitted to
-// call net.ListenUDP (spec §7, AST-enforced in internal/archtest). It binds
-// strictly "udp4" on a verified enumerated non-wildcard local unicast IPv4
-// address with port 0.
-func listenEnumeratedUDP4(ip net.IP, allowLoopback bool) (*net.UDPConn, error) {
+// listenEnumeratedUDP is the SINGLE function in internal/p2p permitted to
+// call net.ListenUDP (spec §7, D3; AST-enforced in internal/archtest). It binds
+// strictly "udp4" or "udp6" on a verified enumerated non-wildcard local unicast
+// IPv4 or global-unicast IPv6 address with literal port 0.
+func listenEnumeratedUDP(ip net.IP, allowLoopback bool) (*net.UDPConn, error) {
 	if ip == nil {
 		return nil, errIneligibleBind
 	}
-	ip4 := ip.To4()
-	if ip4 == nil || ip4.IsUnspecified() || !isAllowedLocalIPv4(ip4, allowLoopback) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return nil, errIneligibleBind
 	}
-	return net.ListenUDP("udp4", &net.UDPAddr{IP: ip4, Port: 0})
+	addr = addr.Unmap()
+	if addr.Is4() {
+		ip4 := net.IP(addr.AsSlice())
+		if ip4.IsUnspecified() || !isAllowedLocalIPv4(ip4, allowLoopback) {
+			return nil, errIneligibleBind
+		}
+		return net.ListenUDP("udp4", &net.UDPAddr{IP: ip4, Port: 0})
+	}
+	if addr.Is6() {
+		if addr.IsUnspecified() || !isAllowedGlobalIPv6Addr(addr) {
+			return nil, errIneligibleBind
+		}
+		ip6 := net.IP(addr.AsSlice())
+		return net.ListenUDP("udp6", &net.UDPAddr{IP: ip6, Port: 0})
+	}
+	return nil, errIneligibleBind
 }
 
 type localPrefixEntry struct {
@@ -162,8 +263,8 @@ func (n *FilteredNet) slotPolicy() candidateSlotPolicy {
 	return candidateSlotPolicy{
 		TotalMax:         lend.MaxCandidatesPerSide,
 		ReserveIPv4Srflx: srflxReserve,
-		ReserveIPv6Host:  0, // Goal 03 sets 1 when eligible IPv6 host exists
-		MaxIPv6Host:      0, // Goal 03 sets 2
+		ReserveIPv6Host:  0, // IPv6 host fills remaining slots without displacing IPv4 (spec D3)
+		MaxIPv6Host:      maxIPv6HostSlots,
 	}
 }
 
@@ -205,16 +306,20 @@ type eligibleIface struct {
 }
 
 // FilteredNet is the repo-owned transport.Net passed to pion/ice AgentConfig
-// (spec §§2, 3, 7, D1.5, D1.6). It enforces:
-//   - Interfaces() returns ONLY eligible local unicast IPv4 addresses selected
-//     stably per eligible interface × address family (dropping loopback,
-//     link-local, multicast, broadcast, unspecified, 198.18.0.0/15, and any
-//     utun interface carrying an address in 198.18.0.0/15).
-//   - ListenUDP accepts ONLY enumerated local IPv4 addresses with port 0.
-//   - ListenTCP, ListenPacket, Dial, DialUDP, DialTCP, mDNS, and non-STUN DNS
-//     are strictly refused; STUN DNS answers are filtered against denied ranges.
-//   - STUN srflx responses are bounded to <=2 distinct egress IPs so ICE
-//     internal local candidates stay <=8 and pairs <=64.
+// (spec §§2, 3, 7, D1.5, D1.6, D3). It enforces:
+//   - Interfaces() returns ONLY eligible local unicast IPv4 and ordinary
+//     global-unicast IPv6 (2000::/3) addresses selected stably per eligible
+//     interface × address family (dropping loopback, link-local/zoned,
+//     multicast, broadcast, unspecified, ULA, NAT64, documentation, BMWG,
+//     Teredo, 6to4, discard, 198.18.0.0/15, and every address on any utun
+//     interface carrying 198.18.0.0/15). IPv6 host slots (<=1/iface, <=2/side)
+//     never displace IPv4 slots.
+//   - ListenUDP accepts ONLY enumerated local IPv4/IPv6 addresses with port 0.
+//   - ListenTCP, ListenPacket, Dial, DialUDP, DialTCP, mDNS, IPv6 STUN, and
+//     non-STUN DNS are strictly refused; STUN DNS answers are IPv4-only and
+//     filtered against denied ranges.
+//   - STUN srflx responses are IPv4-only and bounded to <=2 distinct egress IPs
+//     so ICE internal local candidates stay <=8 and pairs <=64.
 //   - Optional baseNet / lookupIP allow hermetic tests to inject virtual
 //     networks and DNS answers while still enforcing all filtering.
 type FilteredNet struct {
@@ -228,13 +333,15 @@ type FilteredNet struct {
 	stunGatherTimeout time.Duration
 	maxSTUNSrflx      int
 
-	mu            sync.Mutex
-	enumerated    bool
-	ifaces        []*transport.Interface
-	allowedBind   map[[4]byte]bool
-	localPrefixes map[[4]byte][]localPrefixEntry
-	connsByAddr   map[netip.AddrPort]*pinnedUDPConn
-	openedConns   []*pinnedUDPConn
+	mu               sync.Mutex
+	enumerated       bool
+	ifaces           []*transport.Interface
+	allowedBind      map[netip.Addr]bool
+	allowedIPv4Count int
+	allowedIPv6Count int
+	localPrefixes    map[netip.Addr][]localPrefixEntry
+	connsByAddr      map[netip.AddrPort]*pinnedUDPConn
+	openedConns      []*pinnedUDPConn
 
 	remoteMu           sync.Mutex
 	maxRemoteEndpoints int
@@ -248,6 +355,7 @@ type FilteredNet struct {
 	stunAdmittedConns  map[*pinnedUDPConn]netip.Addr
 
 	udpSocketsOpened      atomic.Int64
+	udp6SocketsOpened     atomic.Int64
 	dnsLookups            atomic.Int64
 	refusedOps            atomic.Int64
 	stunDNSRefused        atomic.Int64
@@ -302,8 +410,8 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		stunPort:           cfg.STUNPort,
 		stunGatherTimeout:  cfg.STUNGatherTimeout,
 		maxSTUNSrflx:       maxSrflx,
-		allowedBind:        map[[4]byte]bool{},
-		localPrefixes:      map[[4]byte][]localPrefixEntry{},
+		allowedBind:        map[netip.Addr]bool{},
+		localPrefixes:      map[netip.Addr][]localPrefixEntry{},
 		connsByAddr:        map[netip.AddrPort]*pinnedUDPConn{},
 		remoteEndpoints:    map[netip.AddrPort]struct{}{},
 		stunServerAddrs:    map[netip.AddrPort]struct{}{},
@@ -372,6 +480,9 @@ func (n *FilteredNet) AdmittedRemoteEndpointCount() int {
 
 // UDPSocketsOpened returns how many UDP sockets this FilteredNet opened.
 func (n *FilteredNet) UDPSocketsOpened() int64 { return n.udpSocketsOpened.Load() }
+
+// UDP6SocketsOpened returns how many udp6 sockets this FilteredNet opened.
+func (n *FilteredNet) UDP6SocketsOpened() int64 { return n.udp6SocketsOpened.Load() }
 
 // DNSLookups returns how many non-literal STUN host resolutions occurred.
 func (n *FilteredNet) DNSLookups() int64 { return n.dnsLookups.Load() }
@@ -450,6 +561,9 @@ func (n *FilteredNet) PinSelectedPair(localAddr, remoteAddr *net.UDPAddr) (trans
 	if !ok || remAP.Addr().IsUnspecified() {
 		return nil, false
 	}
+	if locAP.Addr().Is4() != remAP.Addr().Is4() {
+		return nil, false
+	}
 
 	n.mu.Lock()
 	c := n.connsByAddr[locAP]
@@ -509,8 +623,8 @@ func (n *FilteredNet) admitSTUNEgress(c *pinnedUDPConn, egressIP netip.Addr) boo
 	return true
 }
 
-// EligibleLocalIPCount returns the number of eligible local unicast IPv4
-// addresses discovered by Interfaces().
+// EligibleLocalIPCount returns the total number of eligible local unicast IPv4
+// and global-unicast IPv6 addresses selected by Interfaces().
 func (n *FilteredNet) EligibleLocalIPCount() (int, error) {
 	if _, err := n.Interfaces(); err != nil {
 		return 0, err
@@ -520,33 +634,46 @@ func (n *FilteredNet) EligibleLocalIPCount() (int, error) {
 	return len(n.allowedBind), nil
 }
 
-// IsOnLink reports whether remoteIPStr falls within the on-link IPv4 prefix of
-// the non-point-to-point local interface holding localIPStr (spec §4 rule 8).
+// EligibleLocalIPCounts returns the selected local IPv4 and IPv6 host counts.
+func (n *FilteredNet) EligibleLocalIPCounts() (ipv4Count, ipv6Count int, err error) {
+	if _, err := n.Interfaces(); err != nil {
+		return 0, 0, err
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.allowedIPv4Count, n.allowedIPv6Count, nil
+}
+
+// IsOnLink reports whether remoteIPStr falls within the on-link prefix of the
+// non-point-to-point local interface holding localIPStr (spec §4 rule 8, D3).
 func (n *FilteredNet) IsOnLink(localIPStr, remoteIPStr string) bool {
 	locAddr, err := netip.ParseAddr(strings.TrimSpace(localIPStr))
-	if err != nil {
+	if err != nil || locAddr.Zone() != "" {
 		return false
 	}
 	locAddr = locAddr.Unmap()
 	remAddr, err := netip.ParseAddr(strings.TrimSpace(remoteIPStr))
-	if err != nil {
+	if err != nil || remAddr.Zone() != "" {
 		return false
 	}
 	remAddr = remAddr.Unmap()
-	if !locAddr.Is4() || !remAddr.Is4() {
+	if locAddr.Is4() != remAddr.Is4() {
 		return false
 	}
-	key := locAddr.As4()
 
 	n.mu.Lock()
-	entries := append([]localPrefixEntry(nil), n.localPrefixes[key]...)
+	entries := append([]localPrefixEntry(nil), n.localPrefixes[locAddr]...)
 	n.mu.Unlock()
 
+	hostBits := 32
+	if locAddr.Is6() {
+		hostBits = 128
+	}
 	for _, e := range entries {
 		if e.pointToPoint {
 			continue
 		}
-		if e.prefix.Bits() >= 32 {
+		if e.prefix.Bits() >= hostBits {
 			continue
 		}
 		if e.prefix.Contains(remAddr) {
@@ -591,12 +718,14 @@ func (n *FilteredNet) Interfaces() ([]*transport.Interface, error) {
 		}
 	}
 
-	filtered, allowedBind, localPrefixes := n.selectStableInterfaceSlots(rawIfaces)
+	filtered, allowedBind, localPrefixes, v4Count, v6Count := n.selectStableInterfaceSlots(rawIfaces)
 
 	n.mu.Lock()
 	if !n.enumerated {
 		n.ifaces = filtered
 		n.allowedBind = allowedBind
+		n.allowedIPv4Count = v4Count
+		n.allowedIPv6Count = v6Count
 		n.localPrefixes = localPrefixes
 		n.enumerated = true
 	}
@@ -606,16 +735,18 @@ func (n *FilteredNet) Interfaces() ([]*transport.Interface, error) {
 }
 
 // selectStableInterfaceSlots filters rawIfaces and allocates candidate slots
-// deterministically per eligible interface × address family (spec D1.5).
-// Pass 1 grants one primary address per eligible interface in deterministic
-// priority-tier order; Pass 2 fills any remaining host slots with secondary
-// aliases. Reserving <=2 slots for distinct-egress IPv4 srflx (and leaving
-// the IPv6 family slot hooks ready for Goal 03) keeps local candidates <=8.
+// deterministically per eligible interface × address family (spec D1.5, D3).
+// Pass 1 grants one primary IPv4 address per eligible interface in deterministic
+// priority-tier order; Pass 2 fills any remaining IPv4 host slots with secondary
+// aliases (reserving <=2 slots for distinct-egress IPv4 srflx when STUN is
+// enabled); Pass 3 grants at most one ordinary global-unicast IPv6 host address
+// per interface (<=2 per side) strictly from slots remaining after IPv4 host +
+// reserved IPv4 srflx, never displacing IPv4 slots and keeping local candidates <=8.
 func (n *FilteredNet) selectStableInterfaceSlots(
 	rawIfaces []*transport.Interface,
-) ([]*transport.Interface, map[[4]byte]bool, map[[4]byte][]localPrefixEntry) {
+) ([]*transport.Interface, map[netip.Addr]bool, map[netip.Addr][]localPrefixEntry, int, int) {
 	policy := n.slotPolicy()
-	maxIPv4Host := policy.TotalMax - policy.ReserveIPv4Srflx - policy.ReserveIPv6Host
+	maxIPv4Host := policy.TotalMax - policy.ReserveIPv4Srflx
 	if maxIPv4Host < 1 && policy.TotalMax >= 1 {
 		maxIPv4Host = 1
 	}
@@ -635,7 +766,8 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 		if err != nil || len(addrs) == 0 {
 			continue
 		}
-		// Drop any utun carrying a 198.18.0.0/15 TUN fake-IP address (spec §3).
+		// Drop any utun carrying a 198.18.0.0/15 TUN fake-IP address (spec §3, D3).
+		// Refuses EVERY address on that interface, including any global IPv6.
 		if isUTUNName(ifc.Name) {
 			hasFakeIP := false
 			for _, a := range addrs {
@@ -650,11 +782,13 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 		}
 
 		isP2P := ifc.Flags&net.FlagPointToPoint != 0 || isUTUNName(ifc.Name)
-		seenOnIface := map[[4]byte]bool{}
+		seenOnIface := map[netip.Addr]bool{}
 		var v4Recs []candidateAddrRecord
+		var v6Recs []candidateAddrRecord
 		for _, a := range addrs {
 			var (
 				ip     net.IP
+				zone   string
 				ipNet  *net.IPNet
 				prefix netip.Prefix
 			)
@@ -664,57 +798,98 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 				ipNet = v
 			case *net.IPAddr:
 				ip = v.IP
+				zone = v.Zone
 			default:
 				continue
 			}
-			if !isAllowedLocalIPv4(ip, n.allowLoopback) {
+			if zone != "" || ip == nil {
 				continue
 			}
-			ip4 := ip.To4()
-			addr4, ok := netip.AddrFromSlice(ip4)
+			rawAddr, ok := netip.AddrFromSlice(ip)
 			if !ok {
 				continue
 			}
-			key := addr4.As4()
-			if seenOnIface[key] {
+			addr := rawAddr.Unmap()
+			if seenOnIface[addr] {
 				continue
 			}
-			seenOnIface[key] = true
 
-			var outAddr net.Addr
-			if ipNet != nil {
-				ones, bits := ipNet.Mask.Size()
-				if bits == 128 && ones >= 96 {
-					ones -= 96
-					bits = 32
+			if addr.Is4() {
+				ip4 := net.IP(addr.AsSlice())
+				if !isAllowedLocalIPv4(ip4, n.allowLoopback) {
+					continue
 				}
-				if bits == 32 && ones >= 0 && ones <= 32 {
-					if p, perr := addr4.Prefix(ones); perr == nil {
-						prefix = p
+				seenOnIface[addr] = true
+				var outAddr net.Addr
+				if ipNet != nil {
+					ones, bits := ipNet.Mask.Size()
+					if bits == 128 && ones >= 96 {
+						ones -= 96
+						bits = 32
 					}
+					if bits == 32 && ones >= 0 && ones <= 32 {
+						if p, perr := addr.Prefix(ones); perr == nil {
+							prefix = p
+						}
+						outAddr = &net.IPNet{IP: ip4, Mask: net.CIDRMask(ones, 32)}
+					} else {
+						outAddr = &net.IPAddr{IP: ip4}
+					}
+				} else {
+					outAddr = &net.IPAddr{IP: ip4}
 				}
-				outAddr = &net.IPNet{IP: ip4, Mask: net.CIDRMask(ones, 32)}
-			} else {
-				outAddr = &net.IPAddr{IP: ip4}
+				v4Recs = append(v4Recs, candidateAddrRecord{
+					family: familyIPv4,
+					addr:   addr,
+					prefix: prefix,
+					raw:    outAddr,
+				})
+				continue
 			}
-			v4Recs = append(v4Recs, candidateAddrRecord{
-				family: familyIPv4,
-				addr:   addr4,
-				prefix: prefix,
-				raw:    outAddr,
-			})
+
+			if addr.Is6() {
+				if !isAllowedGlobalIPv6Addr(addr) {
+					continue
+				}
+				seenOnIface[addr] = true
+				ip6 := net.IP(addr.AsSlice())
+				var outAddr net.Addr
+				if ipNet != nil {
+					ones, bits := ipNet.Mask.Size()
+					if bits == 128 && ones >= 0 && ones <= 128 {
+						if p, perr := addr.Prefix(ones); perr == nil {
+							prefix = p
+						}
+						outAddr = &net.IPNet{IP: ip6, Mask: net.CIDRMask(ones, 128)}
+					} else {
+						outAddr = &net.IPAddr{IP: ip6}
+					}
+				} else {
+					outAddr = &net.IPAddr{IP: ip6}
+				}
+				v6Recs = append(v6Recs, candidateAddrRecord{
+					family: familyIPv6,
+					addr:   addr,
+					prefix: prefix,
+					raw:    outAddr,
+				})
+			}
 		}
-		if len(v4Recs) == 0 {
+		if len(v4Recs) == 0 && len(v6Recs) == 0 {
 			continue
 		}
 		sort.Slice(v4Recs, func(i, j int) bool {
 			return v4Recs[i].addr.Compare(v4Recs[j].addr) < 0
+		})
+		sort.Slice(v6Recs, func(i, j int) bool {
+			return v6Recs[i].addr.Compare(v6Recs[j].addr) < 0
 		})
 		candidates = append(candidates, eligibleIface{
 			raw:   ifc,
 			tier:  ifacePriorityTier(ifc),
 			isP2P: isP2P,
 			v4:    v4Recs,
+			v6:    v6Recs,
 		})
 	}
 
@@ -728,21 +903,19 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 		return candidates[i].raw.Name < candidates[j].raw.Name
 	})
 
-	allowedBind := map[[4]byte]bool{}
-	localPrefixes := map[[4]byte][]localPrefixEntry{}
+	allowedBind := map[netip.Addr]bool{}
+	localPrefixes := map[netip.Addr][]localPrefixEntry{}
 	chosen := make([][]candidateAddrRecord, len(candidates))
+	v4Count := 0
+	v6Count := 0
 
-	addIPv4 := func(idx int, rec candidateAddrRecord) bool {
-		if len(allowedBind) >= maxIPv4Host {
+	addAddr := func(idx int, rec candidateAddrRecord) bool {
+		if allowedBind[rec.addr] {
 			return false
 		}
-		key := rec.addr.As4()
-		if allowedBind[key] {
-			return false
-		}
-		allowedBind[key] = true
+		allowedBind[rec.addr] = true
 		if rec.prefix.IsValid() {
-			localPrefixes[key] = append(localPrefixes[key], localPrefixEntry{
+			localPrefixes[rec.addr] = append(localPrefixes[rec.addr], localPrefixEntry{
 				prefix:       rec.prefix,
 				pointToPoint: candidates[idx].isP2P,
 			})
@@ -753,11 +926,12 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 
 	// Pass 1: 1 primary IPv4 address per eligible interface in deterministic order.
 	for i := range candidates {
-		if len(allowedBind) >= maxIPv4Host {
+		if v4Count >= maxIPv4Host {
 			break
 		}
 		for _, rec := range candidates[i].v4 {
-			if addIPv4(i, rec) {
+			if addAddr(i, rec) {
+				v4Count++
 				break
 			}
 		}
@@ -765,14 +939,37 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 
 	// Pass 2: fill any remaining IPv4 host slots with secondary aliases.
 	for i := range candidates {
-		if len(allowedBind) >= maxIPv4Host {
+		if v4Count >= maxIPv4Host {
 			break
 		}
 		for _, rec := range candidates[i].v4 {
-			if len(allowedBind) >= maxIPv4Host {
+			if v4Count >= maxIPv4Host {
 				break
 			}
-			addIPv4(i, rec)
+			if addAddr(i, rec) {
+				v4Count++
+			}
+		}
+	}
+
+	// Pass 3: fill up to <=2 global-unicast IPv6 host slots (at most 1 per
+	// interface) from remaining slots after IPv4 host + actual IPv4 srflx
+	// reserve, NEVER displacing IPv4 host or reserved IPv4 srflx slots (spec D3).
+	effectiveSrflxReserve := min(v4Count, policy.ReserveIPv4Srflx)
+	remainingForV6 := policy.TotalMax - v4Count - effectiveSrflxReserve
+	maxV6 := min(policy.MaxIPv6Host, remainingForV6)
+	if maxV6 < 0 {
+		maxV6 = 0
+	}
+	for i := range candidates {
+		if v6Count >= maxV6 {
+			break
+		}
+		for _, rec := range candidates[i].v6 {
+			if addAddr(i, rec) {
+				v6Count++
+				break // strictly at most 1 IPv6 host per interface
+			}
 		}
 	}
 
@@ -800,7 +997,7 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 		}
 		filtered = append(filtered, outIface)
 	}
-	return filtered, allowedBind, localPrefixes
+	return filtered, allowedBind, localPrefixes, v4Count, v6Count
 }
 
 func (n *FilteredNet) InterfaceByIndex(index int) (*transport.Interface, error) {
@@ -829,19 +1026,29 @@ func (n *FilteredNet) InterfaceByName(name string) (*transport.Interface, error)
 	return nil, envelope.New(envelope.CodeNotFound, "interface %q not found", name)
 }
 
-// ListenUDP enforces that only enumerated local unicast IPv4 addresses with
-// port 0 may be bound (spec §§3, 7).
+// ListenUDP enforces that only enumerated local unicast IPv4 or
+// global-unicast IPv6 (2000::/3) addresses with port 0 and empty zone may be
+// bound (spec §§3, 7, D3).
 func (n *FilteredNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
-	if network != "udp4" && network != "udp" {
+	if network != "udp4" && network != "udp6" && network != "udp" {
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
 	}
-	if locAddr == nil || locAddr.IP == nil || locAddr.Port != 0 {
+	if locAddr == nil || locAddr.IP == nil || locAddr.Port != 0 || locAddr.Zone != "" {
 		n.refusedOps.Add(1)
 		return nil, errIneligibleBind
 	}
-	ip4 := locAddr.IP.To4()
-	if ip4 == nil || ip4.IsUnspecified() || !isAllowedLocalIPv4(ip4, n.allowLoopback) {
+	rawAddr, ok := netip.AddrFromSlice(locAddr.IP)
+	if !ok {
+		n.refusedOps.Add(1)
+		return nil, errIneligibleBind
+	}
+	addr := rawAddr.Unmap()
+	if (network == "udp4" && !addr.Is4()) || (network == "udp6" && !addr.Is6()) {
+		n.refusedOps.Add(1)
+		return nil, errIneligibleBind
+	}
+	if addr.IsUnspecified() || !isAllowedLocalIPAddr(addr, n.allowLoopback) {
 		n.refusedOps.Add(1)
 		return nil, errIneligibleBind
 	}
@@ -849,33 +1056,37 @@ func (n *FilteredNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport
 	if _, err := n.Interfaces(); err != nil {
 		return nil, err
 	}
-	addr4, ok := netip.AddrFromSlice(ip4)
-	if !ok {
-		n.refusedOps.Add(1)
-		return nil, errIneligibleBind
-	}
 	n.mu.Lock()
-	permitted := n.allowedBind[addr4.As4()]
+	permitted := n.allowedBind[addr]
 	n.mu.Unlock()
 	if !permitted {
 		n.refusedOps.Add(1)
 		return nil, errIneligibleBind
 	}
 
+	bindNet := "udp4"
+	if addr.Is6() {
+		bindNet = "udp6"
+	}
+	bindIP := net.IP(addr.AsSlice())
+
 	var (
 		conn transport.UDPConn
 		err  error
 	)
 	if n.baseNet != nil {
-		conn, err = n.baseNet.ListenUDP("udp4", &net.UDPAddr{IP: ip4, Port: 0})
+		conn, err = n.baseNet.ListenUDP(bindNet, &net.UDPAddr{IP: bindIP, Port: 0})
 	} else {
-		conn, err = listenEnumeratedUDP4(ip4, n.allowLoopback)
+		conn, err = listenEnumeratedUDP(bindIP, n.allowLoopback)
 	}
 	if err != nil {
 		return nil, err
 	}
-	wrapped := &pinnedUDPConn{inner: conn, owner: n}
+	wrapped := &pinnedUDPConn{inner: conn, owner: n, isIPv6: addr.Is6()}
 	n.udpSocketsOpened.Add(1)
+	if addr.Is6() {
+		n.udp6SocketsOpened.Add(1)
+	}
 	n.mu.Lock()
 	if locAP, ok := parseUDPAddrPort(conn.LocalAddr()); ok {
 		n.connsByAddr[locAP] = wrapped
@@ -1149,6 +1360,7 @@ func formatHostPort(ip string, port int) string {
 type pinnedUDPConn struct {
 	inner        transport.UDPConn
 	owner        *FilteredNet
+	isIPv6       bool
 	pin          atomic.Pointer[netip.AddrPort]
 	blockNonSTUN atomic.Bool
 	sentToSTUN   atomic.Bool
@@ -1166,7 +1378,7 @@ func isSTUNPacket(payload []byte) bool {
 
 func parseUDPAddrPort(addr net.Addr) (netip.AddrPort, bool) {
 	u, ok := addr.(*net.UDPAddr)
-	if !ok || u == nil || u.Port <= 0 || u.Port > 65535 {
+	if !ok || u == nil || u.Port <= 0 || u.Port > 65535 || u.Zone != "" {
 		return netip.AddrPort{}, false
 	}
 	ip, ok := netip.AddrFromSlice(u.IP)
@@ -1174,14 +1386,14 @@ func parseUDPAddrPort(addr net.Addr) (netip.AddrPort, bool) {
 		return netip.AddrPort{}, false
 	}
 	ip = ip.Unmap()
-	if !ip.Is4() {
+	if !ip.Is4() && !ip.Is6() {
 		return netip.AddrPort{}, false
 	}
 	return netip.AddrPortFrom(ip, uint16(u.Port)), true
 }
 
 func (c *pinnedUDPConn) noteSTUNOutbound(addr net.Addr) {
-	if c.owner == nil || c.owner.maxSTUNSrflx <= 0 {
+	if c.isIPv6 || c.owner == nil || c.owner.maxSTUNSrflx <= 0 {
 		return
 	}
 	if ap, ok := parseUDPAddrPort(addr); ok && c.owner.isSTUNServerAddr(ap) {
@@ -1191,6 +1403,9 @@ func (c *pinnedUDPConn) noteSTUNOutbound(addr net.Addr) {
 }
 
 func (c *pinnedUDPConn) admitInboundSTUN(addr net.Addr, payload []byte) bool {
+	if c.isIPv6 {
+		return true
+	}
 	if !c.sentToSTUN.Load() || c.owner == nil || c.owner.maxSTUNSrflx <= 0 {
 		return true
 	}
@@ -1240,6 +1455,12 @@ func (c *pinnedUDPConn) checkInbound(addr net.Addr, payload []byte) inboundVerdi
 	if c.blockNonSTUN.Load() && !isSTUNPacket(payload) {
 		return inboundDrop
 	}
+	if c.isIPv6 {
+		ap, ok := parseUDPAddrPort(addr)
+		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) {
+			return inboundDrop
+		}
+	}
 	if !c.admitInboundSTUN(addr, payload) {
 		return inboundSTUNQuotaErr
 	}
@@ -1264,6 +1485,16 @@ func (c *pinnedUDPConn) checkOutbound(addr net.Addr, payload []byte) error {
 	}
 	if c.blockNonSTUN.Load() && !isSTUNPacket(payload) {
 		return errUnpinnedPeerWrite
+	}
+	if c.isIPv6 {
+		ap, ok := parseUDPAddrPort(addr)
+		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) {
+			return errForbiddenNetOp
+		}
+		if c.owner != nil && c.owner.isSTUNServerAddr(ap) {
+			return errForbiddenNetOp
+		}
+		return nil
 	}
 	c.noteSTUNOutbound(addr)
 	return nil

@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1112,6 +1113,20 @@ func isWildcardIPExpr(f file, e ast.Expr) bool {
 		if path, name, ok := qualified(f, v); ok && path == "net" && (name == "IPv4zero" || name == "IPv6zero" || name == "IPv6unspecified") {
 			return true
 		}
+	case *ast.CompositeLit:
+		// Reject empty or all-zero net.IP{} / net.IP{0, ...} literals.
+		if path, name, ok := qualified(f, v.Type); ok && path == "net" && name == "IP" {
+			allZero := true
+			for _, elt := range v.Elts {
+				if !isZeroIntLit(elt) {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				return true
+			}
+		}
 	case *ast.CallExpr:
 		if path, name, ok := qualified(f, v.Fun); ok && path == "net" {
 			switch name {
@@ -1120,8 +1135,17 @@ func isWildcardIPExpr(f file, e ast.Expr) bool {
 					return true
 				}
 			case "ParseIP":
-				if isStringLiteralArg(v.Args, 0, "0.0.0.0") || isStringLiteralArg(v.Args, 0, "::") || isStringLiteralArg(v.Args, 0, "") {
-					return true
+				if len(v.Args) >= 1 {
+					if lit, ok := v.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						val, err := strconv.Unquote(lit.Value)
+						if err != nil {
+							return true
+						}
+						addr, perr := netip.ParseAddr(strings.TrimSpace(val))
+						if perr != nil || addr.Zone() != "" || addr.Unmap().IsUnspecified() {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -1129,7 +1153,7 @@ func isWildcardIPExpr(f file, e ast.Expr) bool {
 	return false
 }
 
-func isValidEnumeratedUDP4AddrArg(f file, expr ast.Expr) (bool, string) {
+func isValidEnumeratedUDPAddrArg(f file, expr ast.Expr) (bool, string) {
 	u, ok := expr.(*ast.UnaryExpr)
 	if !ok || u.Op != token.AND {
 		return false, "must pass &net.UDPAddr{IP: <non-wildcard>, Port: 0}"
@@ -1165,6 +1189,8 @@ func isValidEnumeratedUDP4AddrArg(f file, expr ast.Expr) (bool, string) {
 			if !isZeroIntLit(kv.Value) {
 				return false, "non-zero or non-literal Port forbidden in net.ListenUDP (must be literal 0)"
 			}
+		case "Zone":
+			return false, "Zone field forbidden in net.ListenUDP (zoned IPv6 disallowed)"
 		}
 	}
 	if !seenIP {
@@ -1236,10 +1262,13 @@ func p2pHardeningViolations(t *testing.T, root string) []string {
 	}
 
 	// Rule C: inside internal/p2p, zero TCP/HTTP/mDNS/generic listeners, and
-	// net.ListenUDP may appear in AT MOST ONE factory function, strictly as a
-	// direct call `net.ListenUDP("udp4", &net.UDPAddr{IP: <non-wildcard>, Port: 0})`.
-	var listenUDPCount int
+	// net.ListenUDP may appear in AT MOST ONE factory function, strictly as
+	// direct calls `net.ListenUDP("udp4", &net.UDPAddr{IP: <non-wildcard>, Port: 0})`
+	// and/or `net.ListenUDP("udp6", &net.UDPAddr{IP: <non-wildcard>, Port: 0})`
+	// (at most one per address family, spec §7, D3).
+	var firstFactoryFunc string
 	listenUDPFuncs := map[string]bool{}
+	seenNetLits := map[string]int{}
 	for _, f := range pkgFiles["internal/p2p"] {
 		bad = append(bad, dotImports(f, map[string]bool{"net": true, "net/http": true})...)
 		for _, decl := range f.ast.Decls {
@@ -1258,19 +1287,34 @@ func p2pHardeningViolations(t *testing.T, root string) []string {
 					return true
 				}
 				if path, name, isQual := qualified(f, sel); isQual && path == "net" && name == "ListenUDP" {
-					listenUDPCount++
-					listenUDPFuncs[f.path+":"+declName] = true
-					if !isStringLiteralArg(call.Args, 0, "udp4") {
-						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP in internal/p2p must use literal \"udp4\" network")
+					funcKey := f.path + ":" + declName
+					if firstFactoryFunc == "" {
+						firstFactoryFunc = funcKey
+					}
+					listenUDPFuncs[funcKey] = true
+					netLit := ""
+					if isStringLiteralArg(call.Args, 0, "udp4") {
+						netLit = "udp4"
+					} else if isStringLiteralArg(call.Args, 0, "udp6") {
+						netLit = "udp6"
+					}
+					if netLit == "" {
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP in internal/p2p must use literal \"udp4\" or \"udp6\" network")
 					} else if len(call.Args) < 2 {
 						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP missing local address")
-					} else if okAddr, why := isValidEnumeratedUDP4AddrArg(f, call.Args[1]); !okAddr {
+					} else if okAddr, why := isValidEnumeratedUDPAddrArg(f, call.Args[1]); !okAddr {
 						bad = append(bad, f.fset.Position(call.Pos()).String()+" net.ListenUDP in internal/p2p: "+why)
 					} else {
 						permittedListenUDP[sel] = true
 					}
-					if listenUDPCount > 1 {
-						bad = append(bad, f.fset.Position(call.Pos()).String()+" second net.ListenUDP call forbidden in internal/p2p (single factory rule)")
+					if funcKey != firstFactoryFunc {
+						bad = append(bad, f.fset.Position(call.Pos()).String()+" second net.ListenUDP factory function forbidden in internal/p2p (single factory rule)")
+					}
+					if netLit != "" {
+						seenNetLits[netLit]++
+						if seenNetLits[netLit] > 1 {
+							bad = append(bad, f.fset.Position(call.Pos()).String()+" duplicate "+netLit+" net.ListenUDP call forbidden in internal/p2p (single factory rule)")
+						}
 					}
 				}
 				// Check net.ListenConfig.Listen(ctx, net, addr) or .ListenPacket(...) method calls.
@@ -1344,35 +1388,72 @@ func TestP2PHardeningCatchesPlantedViolations(t *testing.T) {
 		t.Errorf("clean files flagged:\n%s", strings.Join(badImp, "\n"))
 	}
 
-	// 2. Second ListenUDP factory in internal/p2p.
-	rootSecond := plantModule(t, map[string]string{
-		"internal/p2p/ok.go":     "package p2p\nimport \"net\"\nfunc f1(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
-		"internal/p2p/second.go": "package p2p\nimport \"net\"\nfunc f2(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+	// 2. Clean single factory supporting both udp4 and udp6 passes, while a
+	// planted second ListenUDP factory (udp4 OR udp6) or duplicate call fails.
+	rootCleanDual := plantModule(t, map[string]string{
+		"internal/p2p/ok.go": "package p2p\nimport \"net\"\nfunc listenOne(ip net.IP, v6 bool) (*net.UDPConn, error) {\n\tif v6 {\n\t\treturn net.ListenUDP(\"udp6\", &net.UDPAddr{IP: ip, Port: 0})\n\t}\n\treturn net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0})\n}\n",
+		"internal/cli/ok.go": "package cli\nimport _ \"" + module + "/internal/p2p\"\n",
 	})
-	badSecond := p2pHardeningViolations(t, rootSecond)
-	if !containsFile(badSecond, "internal/p2p/second.go") {
-		t.Errorf("planted second ListenUDP factory not caught; got:\n%s", strings.Join(badSecond, "\n"))
+	if badClean := p2pHardeningViolations(t, rootCleanDual); len(badClean) > 0 {
+		t.Errorf("clean single dual-stack factory flagged unexpectedly:\n%s", strings.Join(badClean, "\n"))
 	}
 
-	// 3. Non-zero port and non-literal port.
-	rootPort := plantModule(t, map[string]string{
-		"internal/p2p/bad_port1.go": "package p2p\nimport \"net\"\nfunc f1(ip net.IP) { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 5353}) }\n",
-		"internal/p2p/bad_port2.go": "package p2p\nimport \"net\"\nfunc f2(ip net.IP, p int) { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: p}) }\n",
+	rootSecond := plantModule(t, map[string]string{
+		"internal/p2p/ok.go":        "package p2p\nimport \"net\"\nfunc f1(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+		"internal/p2p/second.go":    "package p2p\nimport \"net\"\nfunc f2(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+		"internal/p2p/second_v6.go": "package p2p\nimport \"net\"\nfunc f3(ip net.IP) (*net.UDPConn, error) { return net.ListenUDP(\"udp6\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
 	})
-	badPort := p2pHardeningViolations(t, rootPort)
-	for _, want := range []string{"internal/p2p/bad_port1.go", "internal/p2p/bad_port2.go"} {
-		if !containsFile(badPort, want) {
-			t.Errorf("planted non-zero port in %s not caught; got:\n%s", want, strings.Join(badPort, "\n"))
+	badSecond := p2pHardeningViolations(t, rootSecond)
+	for _, want := range []string{"internal/p2p/second.go", "internal/p2p/second_v6.go"} {
+		if !containsFile(badSecond, want) {
+			t.Errorf("planted second ListenUDP factory in %s not caught; got:\n%s", want, strings.Join(badSecond, "\n"))
 		}
 	}
 
-	// 4. Wildcard addresses (nil, IPv4zero, IPv4(0,0,0,0), omitted IP, ParseIP("0.0.0.0")).
+	rootDupSameFunc := plantModule(t, map[string]string{
+		"internal/p2p/dup.go": "package p2p\nimport \"net\"\nfunc f1(ip net.IP) {\n\t_, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: ip, Port: 0})\n\t_, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: ip, Port: 0})\n}\n",
+	})
+	if badDup := p2pHardeningViolations(t, rootDupSameFunc); !containsFile(badDup, "internal/p2p/dup.go") {
+		t.Errorf("planted duplicate udp6 ListenUDP in same function not caught; got:\n%s", strings.Join(badDup, "\n"))
+	}
+
+	// 3. Non-zero port, non-literal port, generic "udp" network, and zoned udp6.
+	rootPort := plantModule(t, map[string]string{
+		"internal/p2p/bad_port1.go": "package p2p\nimport \"net\"\nfunc f1(ip net.IP) { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: 5353}) }\n",
+		"internal/p2p/bad_port2.go": "package p2p\nimport \"net\"\nfunc f2(ip net.IP, p int) { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: ip, Port: p}) }\n",
+		"internal/p2p/bad_port3.go": "package p2p\nimport \"net\"\nfunc f3(ip net.IP) { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: ip, Port: 5353}) }\n",
+		"internal/p2p/bad_net.go":   "package p2p\nimport \"net\"\nfunc f4(ip net.IP) { _, _ = net.ListenUDP(\"udp\", &net.UDPAddr{IP: ip, Port: 0}) }\n",
+		"internal/p2p/bad_zone.go":  "package p2p\nimport \"net\"\nfunc f5(ip net.IP) { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: ip, Port: 0, Zone: \"en0\"}) }\n",
+	})
+	badPort := p2pHardeningViolations(t, rootPort)
+	for _, want := range []string{
+		"internal/p2p/bad_port1.go",
+		"internal/p2p/bad_port2.go",
+		"internal/p2p/bad_port3.go",
+		"internal/p2p/bad_net.go",
+		"internal/p2p/bad_zone.go",
+	} {
+		if !containsFile(badPort, want) {
+			t.Errorf("planted bad ListenUDP arg in %s not caught; got:\n%s", want, strings.Join(badPort, "\n"))
+		}
+	}
+
+	// 4. Wildcard addresses (IPv4 AND IPv6: nil, IPv4zero, IPv4(0,0,0,0),
+	// IPv6unspecified, IPv6zero, omitted IP, ParseIP("0.0.0.0"), ParseIP("::"),
+	// ParseIP("::0"), empty net.IP{}).
 	rootWild := plantModule(t, map[string]string{
-		"internal/p2p/wild1.go": "package p2p\nimport \"net\"\nfunc w1() { _, _ = net.ListenUDP(\"udp4\", nil) }\n",
-		"internal/p2p/wild2.go": "package p2p\nimport \"net\"\nfunc w2() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.IPv4zero, Port: 0}) }\n",
-		"internal/p2p/wild3.go": "package p2p\nimport \"net\"\nfunc w3() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 0}) }\n",
-		"internal/p2p/wild4.go": "package p2p\nimport \"net\"\nfunc w4() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{Port: 0}) }\n",
-		"internal/p2p/wild5.go": "package p2p\nimport \"net\"\nfunc w5() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.ParseIP(\"0.0.0.0\"), Port: 0}) }\n",
+		"internal/p2p/wild1.go":    "package p2p\nimport \"net\"\nfunc w1() { _, _ = net.ListenUDP(\"udp4\", nil) }\n",
+		"internal/p2p/wild2.go":    "package p2p\nimport \"net\"\nfunc w2() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.IPv4zero, Port: 0}) }\n",
+		"internal/p2p/wild3.go":    "package p2p\nimport \"net\"\nfunc w3() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 0}) }\n",
+		"internal/p2p/wild4.go":    "package p2p\nimport \"net\"\nfunc w4() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{Port: 0}) }\n",
+		"internal/p2p/wild5.go":    "package p2p\nimport \"net\"\nfunc w5() { _, _ = net.ListenUDP(\"udp4\", &net.UDPAddr{IP: net.ParseIP(\"0.0.0.0\"), Port: 0}) }\n",
+		"internal/p2p/wild6_v6.go": "package p2p\nimport \"net\"\nfunc w6() { _, _ = net.ListenUDP(\"udp6\", nil) }\n",
+		"internal/p2p/wild7_v6.go": "package p2p\nimport \"net\"\nfunc w7() { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: net.IPv6unspecified, Port: 0}) }\n",
+		"internal/p2p/wild8_v6.go": "package p2p\nimport \"net\"\nfunc w8() { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: net.IPv6zero, Port: 0}) }\n",
+		"internal/p2p/wild9_v6.go": "package p2p\nimport \"net\"\nfunc w9() { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{Port: 0}) }\n",
+		"internal/p2p/wild10.go":   "package p2p\nimport \"net\"\nfunc w10() { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: net.ParseIP(\"::\"), Port: 0}) }\n",
+		"internal/p2p/wild11.go":   "package p2p\nimport \"net\"\nfunc w11() { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: net.ParseIP(\"::0\"), Port: 0}) }\n",
+		"internal/p2p/wild12.go":   "package p2p\nimport \"net\"\nfunc w12() { _, _ = net.ListenUDP(\"udp6\", &net.UDPAddr{IP: net.IP{}, Port: 0}) }\n",
 	})
 	badWild := p2pHardeningViolations(t, rootWild)
 	for _, want := range []string{
@@ -1381,6 +1462,13 @@ func TestP2PHardeningCatchesPlantedViolations(t *testing.T) {
 		"internal/p2p/wild3.go",
 		"internal/p2p/wild4.go",
 		"internal/p2p/wild5.go",
+		"internal/p2p/wild6_v6.go",
+		"internal/p2p/wild7_v6.go",
+		"internal/p2p/wild8_v6.go",
+		"internal/p2p/wild9_v6.go",
+		"internal/p2p/wild10.go",
+		"internal/p2p/wild11.go",
+		"internal/p2p/wild12.go",
 	} {
 		if !containsFile(badWild, want) {
 			t.Errorf("planted wildcard address in %s not caught; got:\n%s", want, strings.Join(badWild, "\n"))

@@ -193,4 +193,155 @@ func TestMarshalOutboundCandidateMasksRelatedAddress(t *testing.T) {
 	if _, _, err := ValidateRemoteCandidate(wire, false); err != nil {
 		t.Fatalf("masked outbound srflx failed ValidateRemoteCandidate: %v (%q)", err, wire)
 	}
+
+	// Outbound IPv6 srflx must always be refused (spec D3: zero v6 srflx).
+	srflxV6, err := ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
+		Network:    "udp6",
+		Address:    "2606:4700:1001::10",
+		Port:       54321,
+		Component:  1,
+		Foundation: "12346",
+		Priority:   1694498815,
+		RelAddr:    "2606:4700:1001::10",
+		RelPort:    49152,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := marshalOutboundCandidate(srflxV6); err == nil {
+		t.Fatal("marshalOutboundCandidate unexpectedly accepted IPv6 srflx candidate")
+	}
+
+	// Outbound IPv6 host marshals cleanly and round-trips through ValidateRemoteCandidate.
+	hostV6, err := ice.NewCandidateHost(&ice.CandidateHostConfig{
+		Network:    "udp6",
+		Address:    "2606:4700:1001::10",
+		Port:       45678,
+		Component:  1,
+		Foundation: "12347",
+		Priority:   2122260223,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireV6, err := marshalOutboundCandidate(hostV6)
+	if err != nil {
+		t.Fatalf("marshalOutboundCandidate(hostV6): %v", err)
+	}
+	if _, _, err := ValidateRemoteCandidate(wireV6, false); err != nil {
+		t.Fatalf("outbound IPv6 host failed ValidateRemoteCandidate: %v (%q)", err, wireV6)
+	}
 }
+
+func TestSamePinnedEndpointIPv6(t *testing.T) {
+	const (
+		localV6  = "2606:4700:1001::10"
+		remoteV6 = "2606:4700:2002::20"
+	)
+	localIP := net.ParseIP(localV6)
+	ifc := transport.NewInterface(net.Interface{
+		Index: 1, MTU: 1500, Name: "en0", Flags: net.FlagUp | net.FlagBroadcast,
+	})
+	ifc.AddAddress(&net.IPNet{IP: localIP, Mask: net.CIDRMask(64, 128)})
+
+	// Fake UDPConn returning our global IPv6 local address so PinSelectedPair /
+	// samePinnedEndpoint work hermetically without requiring host IPv6 interfaces.
+	nextPort := 45000
+	base := &stubV6IfaceNet{
+		ifaces: []*transport.Interface{ifc},
+		listenFn: func(locAddr *net.UDPAddr) (transport.UDPConn, error) {
+			nextPort++
+			return &fakeLocalUDPConn{local: &net.UDPAddr{IP: append(net.IP(nil), locAddr.IP...), Port: nextPort}}, nil
+		},
+	}
+
+	fn := NewFilteredNet(FilteredNetConfig{BaseNet: base})
+	defer fn.CloseAll()
+
+	c1, err := fn.ListenUDP("udp6", &net.UDPAddr{IP: localIP, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := fn.ListenUDP("udp6", &net.UDPAddr{IP: localIP, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc1 := c1.LocalAddr().(*net.UDPAddr)
+	loc2 := c2.LocalAddr().(*net.UDPAddr)
+	pinnedLocalAP := netip.AddrPortFrom(netip.MustParseAddr(localV6), uint16(loc1.Port))
+	pinnedRemoteAP := netip.MustParseAddrPort("[" + remoteV6 + "]:46000")
+	pinnedConn := fn.lookupPinnedConn(pinnedLocalAP)
+	if pinnedConn == nil {
+		t.Fatal("lookupPinnedConn(IPv6) returned nil")
+	}
+
+	// PinSelectedPair succeeds for matching IPv6 pair and rejects mismatched family.
+	if _, ok := fn.PinSelectedPair(loc1, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 46000}); ok {
+		t.Fatal("PinSelectedPair allowed cross-family v6/v4 pin")
+	}
+	if _, ok := fn.PinSelectedPair(loc1, &net.UDPAddr{IP: net.ParseIP(remoteV6), Port: 46000}); !ok {
+		t.Fatal("PinSelectedPair failed for valid IPv6 pair")
+	}
+
+	localHost1, err := ice.NewCandidateHost(&ice.CandidateHostConfig{
+		Network: "udp6", Address: localV6, Port: loc1.Port, Component: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHost2, err := ice.NewCandidateHost(&ice.CandidateHostConfig{
+		Network: "udp6", Address: localV6, Port: loc2.Port, Component: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteHost, err := ice.NewCandidateHost(&ice.CandidateHostConfig{
+		Network: "udp6", Address: remoteV6, Port: 46000, Component: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remotePrflx, err := ice.NewCandidatePeerReflexive(&ice.CandidatePeerReflexiveConfig{
+		Network: "udp6", Address: remoteV6, Port: 46000, Component: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteDiffPort, err := ice.NewCandidateHost(&ice.CandidateHostConfig{
+		Network: "udp6", Address: remoteV6, Port: 46001, Component: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !samePinnedEndpoint(fn, pinnedLocalAP, pinnedConn, pinnedRemoteAP, localHost1, remoteHost) {
+		t.Fatal("same IPv6 host pair must keep pin")
+	}
+	if !samePinnedEndpoint(fn, pinnedLocalAP, pinnedConn, pinnedRemoteAP, localHost1, remotePrflx) {
+		t.Fatal("same IPv6 remote prflx at identical [ip]:port must keep pin")
+	}
+	if samePinnedEndpoint(fn, pinnedLocalAP, pinnedConn, pinnedRemoteAP, localHost1, remoteDiffPort) {
+		t.Fatal("different IPv6 remote port must abort pin")
+	}
+	if samePinnedEndpoint(fn, pinnedLocalAP, pinnedConn, pinnedRemoteAP, localHost2, remoteHost) {
+		t.Fatal("different IPv6 local socket must abort pin")
+	}
+}
+
+type stubV6IfaceNet struct {
+	stubIfaceNet
+	ifaces   []*transport.Interface
+	listenFn func(*net.UDPAddr) (transport.UDPConn, error)
+}
+
+func (s *stubV6IfaceNet) Interfaces() ([]*transport.Interface, error) { return s.ifaces, nil }
+func (s *stubV6IfaceNet) ListenUDP(_ string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
+	return s.listenFn(locAddr)
+}
+
+type fakeLocalUDPConn struct {
+	transport.UDPConn
+	local *net.UDPAddr
+}
+
+func (f *fakeLocalUDPConn) LocalAddr() net.Addr { return f.local }
+func (f *fakeLocalUDPConn) Close() error        { return nil }

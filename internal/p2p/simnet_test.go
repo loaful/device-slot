@@ -112,13 +112,14 @@ type simRouter struct {
 	burstLen        uint64 // consecutive packets dropped per burst
 	minLossBytes    int    // only apply loss to packets >= minLossBytes (0 = all)
 
-	mu         sync.Mutex
-	sockets    map[netip.AddrPort]*simUDPConn
-	nextPort   uint16
-	txSeq      uint64
-	burstRem   uint64
-	packetsTX  atomic.Int64
-	packetsDrp atomic.Int64
+	mu          sync.Mutex
+	sockets     map[netip.AddrPort]*simUDPConn
+	nextPort    uint16
+	txSeq       uint64
+	burstRem    uint64
+	packetsTX   atomic.Int64
+	packetsV6TX atomic.Int64
+	packetsDrp  atomic.Int64
 
 	queueMu sync.Mutex
 	queue   []simQueuedPacket
@@ -211,14 +212,15 @@ func (r *simRouter) deliverLoop() {
 }
 
 func (r *simRouter) bind(ip net.IP) (*simUDPConn, error) {
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return nil, errors.New("simRouter requires IPv4")
-	}
-	addr, ok := netip.AddrFromSlice(ip4)
+	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
-		return nil, errors.New("invalid IPv4")
+		return nil, errors.New("simRouter: invalid IP")
 	}
+	addr = addr.Unmap()
+	if !addr.Is4() && !addr.Is6() {
+		return nil, errors.New("simRouter: unsupported IP family")
+	}
+	bindIP := net.IP(addr.AsSlice())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for tries := 0; tries < 20000; tries++ {
@@ -231,7 +233,7 @@ func (r *simRouter) bind(ip net.IP) (*simUDPConn, error) {
 		if _, used := r.sockets[ap]; !used {
 			c := &simUDPConn{
 				router: r,
-				local:  &net.UDPAddr{IP: append(net.IP(nil), ip4...), Port: int(port)},
+				local:  &net.UDPAddr{IP: append(net.IP(nil), bindIP...), Port: int(port)},
 				ap:     ap,
 				rxCh:   make(chan simPacket, 2048),
 				closed: make(chan struct{}),
@@ -277,13 +279,23 @@ func (r *simRouter) send(from *net.UDPAddr, to *net.UDPAddr, payload []byte) {
 	if to == nil || to.IP == nil || to.Port <= 0 || to.Port > 65535 {
 		return
 	}
-	ip4 := to.IP.To4()
-	if ip4 == nil {
-		return
-	}
-	addr, ok := netip.AddrFromSlice(ip4)
+	addr, ok := netip.AddrFromSlice(to.IP)
 	if !ok {
 		return
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() && !addr.Is6() {
+		return
+	}
+	if addr.Is6() {
+		r.packetsV6TX.Add(1)
+	}
+	if from != nil && from.IP != nil {
+		if fromAddr, ok := netip.AddrFromSlice(from.IP); ok {
+			if fromAddr.Unmap().Is4() != addr.Is4() {
+				return
+			}
+		}
 	}
 	ap := netip.AddrPortFrom(addr, uint16(to.Port))
 

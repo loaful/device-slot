@@ -45,13 +45,24 @@ func newICEPacketConn(conn *ice.Conn, localAddr, remoteAddr *net.UDPAddr, bufTar
 	if conn == nil || localAddr == nil || remoteAddr == nil {
 		return nil, errors.New("p2p: icePacketConn requires non-nil ice.Conn and pinned addresses")
 	}
+	if localAddr.Zone != "" || remoteAddr.Zone != "" {
+		return nil, errors.New("p2p: zoned addresses are forbidden in icePacketConn")
+	}
+	locIP, ok := netip.AddrFromSlice(localAddr.IP)
+	if !ok {
+		return nil, errors.New("p2p: invalid pinned local IP")
+	}
+	locIP = locIP.Unmap()
 	remIP, ok := netip.AddrFromSlice(remoteAddr.IP)
 	if !ok {
 		return nil, errors.New("p2p: invalid pinned remote IP")
 	}
 	remIP = remIP.Unmap()
-	if !remIP.Is4() || remoteAddr.Port <= 0 || remoteAddr.Port > 65535 {
-		return nil, errors.New("p2p: pinned remote address must be IPv4 with valid port")
+	if (!remIP.Is4() && !remIP.Is6()) || remIP.IsUnspecified() || remoteAddr.Port <= 0 || remoteAddr.Port > 65535 {
+		return nil, errors.New("p2p: pinned remote address must be IPv4 or IPv6 with valid port")
+	}
+	if (!locIP.Is4() && !locIP.Is6()) || locIP.IsUnspecified() || locIP.Is4() != remIP.Is4() {
+		return nil, errors.New("p2p: pinned local and remote address families must match")
 	}
 	return &icePacketConn{
 		conn:       conn,
@@ -124,7 +135,7 @@ func (c *icePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 func (c *icePacketConn) matchesPinnedRemote(addr net.Addr) bool {
 	u, ok := addr.(*net.UDPAddr)
-	if !ok || u == nil || u.Port <= 0 || u.Port > 65535 {
+	if !ok || u == nil || u.Port <= 0 || u.Port > 65535 || u.Zone != "" {
 		return false
 	}
 	ip, ok := netip.AddrFromSlice(u.IP)
@@ -132,7 +143,7 @@ func (c *icePacketConn) matchesPinnedRemote(addr net.Addr) bool {
 		return false
 	}
 	ip = ip.Unmap()
-	if !ip.Is4() {
+	if !ip.Is4() && !ip.Is6() {
 		return false
 	}
 	return netip.AddrPortFrom(ip, uint16(u.Port)) == c.remoteKey
