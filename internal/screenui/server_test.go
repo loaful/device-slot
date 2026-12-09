@@ -857,3 +857,66 @@ func TestReleaseReplaysAfterLeaseIsGone(t *testing.T) {
 		t.Fatalf("Release called %d times, want 1", n)
 	}
 }
+
+// An overlapping retry that reads the lease while the first release is
+// still running, and only learns its result after that release removed the
+// lease, must still report the completed release.
+func TestOverlappingReleaseRetryReplays(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	var leaseCalls, releases atomic.Int32
+	var gone atomic.Bool
+	releaseStarted, finishRelease := make(chan struct{}), make(chan struct{})
+	retryInLease, resumeRetry := make(chan struct{}), make(chan struct{})
+	srv, err := Start(Config{
+		SocketPath: fake.path,
+		Lease: func() (Lease, bool) {
+			if leaseCalls.Add(1) == 2 { // the retry's lookup
+				close(retryInLease)
+				<-resumeRetry
+			}
+			if gone.Load() {
+				return Lease{}, false
+			}
+			return Lease{LeaseID: "sl-o", Serial: "s"}, true
+		},
+		Release: func(context.Context) error {
+			releases.Add(1)
+			close(releaseStarted)
+			<-finishRelease
+			gone.Store(true)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	opts := sessionPost(srv, withHeader(HeaderSessionToken, exchange(t, srv)))
+	type result struct {
+		code int
+		body []byte
+	}
+	post := func() <-chan result {
+		ch := make(chan result, 1)
+		go func() {
+			resp, b := do(t, srv, http.MethodPost, "/api/release", "{}", opts...)
+			ch <- result{resp.StatusCode, b}
+		}()
+		return ch
+	}
+	first := post()
+	<-releaseStarted
+	retry := post()
+	<-retryInLease
+	close(finishRelease)
+	if r := <-first; r.code != http.StatusOK {
+		t.Fatalf("first release: %d %s", r.code, r.body)
+	}
+	close(resumeRetry)
+	if r := <-retry; r.code != http.StatusOK {
+		t.Fatalf("overlapping retry after a completed release: %d %s", r.code, r.body)
+	}
+	if n := releases.Load(); n != 1 {
+		t.Fatalf("Release called %d times, want 1", n)
+	}
+}

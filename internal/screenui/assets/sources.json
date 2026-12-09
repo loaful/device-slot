@@ -4,7 +4,7 @@
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
     "tests/screen-browser/package.json": "be0d6df531cb073155d1b8046bda3854f37a9bf0c8899148ad629cb65602ab6d",
     "tests/screen-browser/scripts/build-embed.mjs": "86beb092edd83f8a550adebc32db44c0763c891fe97905a35c51048c31f56c3c",
-    "tests/screen-browser/src/consumer.ts": "a0692997382580c9c55e4ed718945f38e9a02393bbd740159616543239b3526c",
+    "tests/screen-browser/src/consumer.ts": "7595eef3ee5eb16fb2c3232b7d2ea4abdd17e995b3644f7e400c7860a8caa84a",
     "tests/screen-browser/src/shell.ts": "6636a8ae5abbca68b797b7c3b85e3c3838b07a06c1f2315b1f9c807676965671",
     "tests/screen-browser/src/ui/app.css": "0e6057743fcdc6eacb0c2490668dffc5534904e35ddbb0e56758c9cb6931487c",
     "tests/screen-browser/src/ui/index.html": "a0fe5fdecd04d1edb9da42a4a32223b3c42ac1919d78ee742e3bfc722e6688d4",
@@ -12,7 +12,7 @@
   },
   "outputs": {
     "internal/screenui/assets/app.css": "0e6057743fcdc6eacb0c2490668dffc5534904e35ddbb0e56758c9cb6931487c",
-    "internal/screenui/assets/app.js": "daf1774aa3738354272b12028c014f1fafffd0c0e580193dae38179eb69f75ac",
+    "internal/screenui/assets/app.js": "60b39f2a3133c9b2deea7ea8c090861640fd5437428e78c96b46dd30e764e231",
     "internal/screenui/assets/index.html": "a0fe5fdecd04d1edb9da42a4a32223b3c42ac1919d78ee742e3bfc722e6688d4"
   }
 }

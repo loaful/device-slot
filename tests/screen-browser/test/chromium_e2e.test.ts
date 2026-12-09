@@ -1053,3 +1053,84 @@ test(
     }
   },
 );
+
+test(
+  "a state poll whose body arrives after screen ui exits does not restore lease actions",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact");
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: harness.ready.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "900",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+
+      browser = await chromium.launch({ headless: true });
+      const context = await browser.newContext({ viewport: { width: 900, height: 600 } });
+      // Once armed, the next /api/state response gets its headers at once but
+      // its body only when the test releases it (a poll stuck in res.json()).
+      await context.addInitScript(() => {
+        const realFetch = window.fetch.bind(window);
+        const w = window as unknown as { __holdState?: boolean; __releaseStateBody?: () => void };
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const res = await realFetch(input, init);
+          const path = new URL(String(input instanceof Request ? input.url : input), location.href).pathname;
+          if (path !== "/api/state" || !w.__holdState) return res;
+          w.__holdState = false;
+          const body = new Uint8Array(await res.arrayBuffer());
+          const stream = new ReadableStream<Uint8Array>({
+            start(c) {
+              w.__releaseStateBody = () => {
+                c.enqueue(body);
+                c.close();
+              };
+            },
+          });
+          return new Response(stream, { status: res.status, headers: res.headers });
+        };
+      });
+      const page = await context.newPage();
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""), null, {
+        timeout: 15_000,
+      });
+      await page.evaluate(() => {
+        (window as unknown as { __holdState: boolean }).__holdState = true;
+      });
+      // The next scheduled poll (<= 10 s) gets stuck in res.json().
+      await page.waitForFunction(() => typeof (window as unknown as { __releaseStateBody?: unknown }).__releaseStateBody === "function", null, {
+        timeout: 15_000,
+      });
+
+      const exited = new Promise((r) => ph.once("exit", r));
+      ph.kill("SIGTERM");
+      await exited;
+      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+
+      // The stale body now arrives: it must not bring the lease back.
+      await page.evaluate(() => (window as unknown as { __releaseStateBody: () => void }).__releaseStateBody());
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(await page.locator("#countdown").textContent(), "");
+      assert.equal(await page.locator("#release-btn").isVisible(), false);
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) pageHarness.kill("SIGKILL");
+      if (harness) await harness.stop();
+    }
+  },
+);

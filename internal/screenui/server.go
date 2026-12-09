@@ -476,22 +476,12 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Time{})
 	// The release may outlast the plain-request WriteTimeout.
 	_ = rc.SetWriteDeadline(time.Now().Add(releaseTimeout + 5*time.Second))
-	// A completed release replays before the live lease check: the release
-	// itself removes the lease record.
-	s.mu.Lock()
-	released := s.released
-	s.mu.Unlock()
-	if released {
-		writeJSON(w, http.StatusOK, s.snapshot())
-		return
-	}
-	if s.release == nil || s.leaseFn == nil {
-		writeJSONError(w, http.StatusConflict, "no releasable lease is bound to this screen")
-		return
-	}
-	if _, ok := s.leaseFn(); !ok {
-		writeJSONError(w, http.StatusConflict, "no releasable lease is bound to this screen")
-		return
+	// Read the live binding outside the lock (it may touch the filesystem),
+	// then decide under it: a completed or running release wins over a
+	// lookup that raced with it, since the release itself removes the lease.
+	bound := false
+	if s.release != nil && s.leaseFn != nil {
+		_, bound = s.leaseFn()
 	}
 	s.mu.Lock()
 	if s.released {
@@ -502,6 +492,11 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	if s.releasing {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict, "release already in progress")
+		return
+	}
+	if !bound {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "no releasable lease is bound to this screen")
 		return
 	}
 	if s.closed {

@@ -1017,6 +1017,9 @@ class ScreenShell {
       }
       if (!res.ok || this.#apiGone) return;
       const st = (await res.json()) as UIStateView;
+      // The API may have gone (or the lease been released) while the body
+      // was in flight; a stale answer must not restore lease actions.
+      if (this.#apiGone || this.#released) return;
       this.#clockSkewSec = st.now_unix - Date.now() / 1000;
       this.#lease = st.lease ?? null;
       this.#stateKnown = true;
