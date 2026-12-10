@@ -15,6 +15,7 @@ func TestFallbackReasonExactD2Allowlist(t *testing.T) {
 		FallbackForcedRelay,
 		FallbackNoCandidates,
 		FallbackSTUNUnreachable,
+		FallbackTURNUnreachable,
 		FallbackICETimeout,
 		FallbackICEPairAborted,
 		FallbackQUICHandshakeTimeout,

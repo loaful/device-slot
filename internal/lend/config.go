@@ -61,8 +61,38 @@ type Config struct {
 	Transport    TransportMode `json:"transport,omitempty"`
 	STUNURI      string        `json:"stun_uri,omitempty"`
 	STUN         *bool         `json:"stun,omitempty"`
+	TURNURI      string        `json:"turn_uri,omitempty"`
+	TURNSecret   string        `json:"turn_secret,omitempty"`
 	ShareEnabled bool          `json:"share_enabled,omitempty"`
 	ShareBrokers []string      `json:"share_brokers,omitempty"`
+}
+
+// HasTURN reports whether an owner-side TURN/UDP server URI and shared secret
+// are both configured.
+//
+//go:noinline
+func (c Config) HasTURN() bool {
+	return c.TURNURI != "" && c.TURNSecret != ""
+}
+
+// Redacted returns a copy of c with sensitive owner TURN settings (turn_uri
+// and turn_secret) cleared so CLI JSON/text outputs, dry-run previews, and logs
+// never echo TURN endpoints or secrets.
+func (c Config) Redacted() Config {
+	out := c
+	out.Brokers = append([]string(nil), c.Brokers...)
+	out.ShareBrokers = append([]string(nil), c.ShareBrokers...)
+	if c.KeepAwake != nil {
+		v := *c.KeepAwake
+		out.KeepAwake = &v
+	}
+	if c.STUN != nil {
+		v := *c.STUN
+		out.STUN = &v
+	}
+	out.TURNURI = ""
+	out.TURNSecret = ""
+	return out
 }
 
 // HasLendSetupConfig reports whether any interactive click-to-lend setup
@@ -75,7 +105,9 @@ func (c Config) HasLendSetupConfig() bool {
 		c.ADBPath != "" ||
 		c.Transport != "" ||
 		c.STUN != nil ||
-		c.STUNURI != ""
+		c.STUNURI != "" ||
+		c.TURNURI != "" ||
+		c.TURNSecret != ""
 }
 
 // EffectiveTransport returns the configured owner transport policy (default auto).
@@ -191,6 +223,26 @@ func (c Config) Normalize() (Config, error) {
 	if c.STUN != nil {
 		v := *c.STUN
 		c.STUN = &v
+	}
+	hasTURNURI := c.TURNURI != ""
+	hasTURNSec := c.TURNSecret != ""
+	if hasTURNURI != hasTURNSec {
+		return Config{}, envelope.New(envelope.CodeInvalidInput, "lend config requires both turn_uri and turn_secret together (or neither)")
+	}
+	if hasTURNURI {
+		normTURN, err := ValidateTURNURI(c.TURNURI)
+		if err != nil {
+			return Config{}, err
+		}
+		normSec, err := ValidateTURNSecret(c.TURNSecret)
+		if err != nil {
+			return Config{}, err
+		}
+		c.TURNURI = normTURN
+		c.TURNSecret = normSec
+	} else {
+		c.TURNURI = ""
+		c.TURNSecret = ""
 	}
 	return c, nil
 }

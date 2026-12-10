@@ -628,8 +628,12 @@ type DirectAttemptParams struct {
 	CtlCheckDeadline tunnel.DeadlineCheck
 
 	// Local-only STUN config (never populated from peer).
-	STUNURI                string
-	STUNGatherTimeout      time.Duration
+	STUNURI           string
+	STUNGatherTimeout time.Duration
+	// Owner-only TURN/UDP config (never populated on Caller, never from peer,
+	// and never read or allocated under forced relay or forced direct).
+	TURNURI                string
+	TURNCredential         TURNCredentialProvider
 	DirectTimeout          time.Duration // ICE connect budget (default 5 s)
 	DirectHandshakeTimeout time.Duration // post-selection QUIC + dual-lane handshake budget (default 3 s)
 	Epoch                  uint64

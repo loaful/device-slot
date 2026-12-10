@@ -192,9 +192,11 @@ type WorkerConfig struct {
 	StateDir          string
 	ConfiguredBrokers []string
 	MaxTTL            time.Duration
-	Transport         TransportMode // owner transport policy: auto (default), direct, or relay
-	STUN              *bool         // owner STUN policy: nil/true enabled, false disabled
-	STUNURI           string        // local STUN URI (default DefaultSTUNURI; never from peer)
+	Transport         TransportMode          // owner transport policy: auto (default), direct, or relay
+	STUN              *bool                  // owner STUN policy: nil/true enabled, false disabled
+	STUNURI           string                 // local STUN URI (default DefaultSTUNURI; never from peer)
+	TURNURI           string                 // owner-only TURN/UDP URI (auto mode only; never from peer)
+	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
 	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
 	DialUpstream      adbbridge.UpstreamDialer
@@ -931,6 +933,8 @@ func serveGrantedHostSession(
 				Direct:                 cfg.Direct,
 				STUNURI:                cfg.effectiveSTUNURI(),
 				STUNGatherTimeout:      cfg.STUNGatherTimeout,
+				TURNURI:                cfg.TURNURI,
+				TURNCredential:         cfg.TURNCredential,
 				DirectWaitCap:          cfg.DirectWaitCap,
 				DirectHandshakeTimeout: cfg.DirectHandshakeTimeout,
 				RelayDialTimeout:       cfg.dataDialTimeout(),

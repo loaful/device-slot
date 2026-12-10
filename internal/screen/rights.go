@@ -41,8 +41,9 @@ func (r Rights) AllowsInput() bool {
 type PathClass string
 
 const (
-	PathDirect PathClass = "direct"
-	PathRelay  PathClass = "relay"
+	PathDirect  PathClass = "direct"
+	PathTurnUDP PathClass = "turn_udp"
+	PathRelay   PathClass = "relay"
 )
 
 // PathDefaults holds the maximum allowed encoder settings for one path class.
@@ -52,19 +53,22 @@ type PathDefaults struct {
 	VideoBitRate int
 }
 
-// DefaultsForPath returns the spec §3.4 defaults/ceilings for path.
+// DefaultsForPath returns the spec §3.4 / v0.7.0 D4 defaults/ceilings for path.
+// Only explicit PathDirect uses the 8 Mbps / 60 fps envelope; PathRelay,
+// PathTurnUDP, and any unknown path stay at the conservative relay cap until
+// Goal 05 measures a TURN-specific cap.
 func DefaultsForPath(path PathClass) PathDefaults {
-	if path == PathRelay {
+	if path == PathDirect {
 		return PathDefaults{
-			MaxSize:      1024,
-			MaxFPS:       20,
-			VideoBitRate: 1_000_000,
+			MaxSize:      1920,
+			MaxFPS:       60,
+			VideoBitRate: 8_000_000,
 		}
 	}
 	return PathDefaults{
-		MaxSize:      1920,
-		MaxFPS:       60,
-		VideoBitRate: 8_000_000,
+		MaxSize:      1024,
+		MaxFPS:       20,
+		VideoBitRate: 1_000_000,
 	}
 }
 

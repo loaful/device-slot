@@ -1690,22 +1690,14 @@ func (s *Session) ctlReadLoop() {
 			if msg.Epoch != 1 {
 				continue
 			}
-			// Bind committed path family to the actual carrier lane: a relay
-			// session only accepts PathRelay, and a direct session only accepts
-			// PathDirectLAN or PathDirectP2P.
-			if s.path == PathRelay && msg.Path != PathRelay {
+			// Bind committed path tier strictly to the actual carrier lane
+			// (spec §1 D4): relay matches only relay, turn_udp matches only
+			// turn_udp (never equated with direct or relay), and direct_lan /
+			// direct_p2p match only direct (with conservative direct_lan ->
+			// direct_p2p downgrade, never spoofing direct_lan from remote).
+			localPath, ok := commitPathAgrees(s.path, msg.Path)
+			if !ok {
 				continue
-			}
-			if (s.path == PathDirectLAN || s.path == PathDirectP2P) && msg.Path == PathRelay {
-				continue
-			}
-			// Authoritative local path label (G3-A6): the Host NEVER lets a
-			// remote Caller spoof direct_lan on a direct_p2p session; Host
-			// records its own locally verified s.path (and conservatively
-			// downgrades direct_lan -> direct_p2p if Caller reports direct_p2p).
-			localPath := s.path
-			if localPath == PathDirectLAN && msg.Path == PathDirectP2P {
-				localPath = PathDirectP2P
 			}
 			s.commitMu.Lock()
 			if s.commitForbidden {
@@ -1959,6 +1951,49 @@ func (s *Session) SendTerminal(ctx context.Context, op string, cause CloseCause)
 	}
 }
 
+// commitPathAgrees enforces strict 3-tier path agreement between local and
+// remote Commit / CommitAck labels (v0.7.0 spec §1 D4):
+//   - relay matches ONLY relay
+//   - turn_udp matches ONLY turn_udp (never equated with direct or relay)
+//   - direct_lan / direct_p2p match ONLY direct_lan / direct_p2p, conservatively
+//     downgrading direct_lan -> direct_p2p if either side observed P2P and
+//     never upgrading direct_p2p -> direct_lan from remote.
+func commitPathAgrees(local, remote PathKind) (PathKind, bool) {
+	if !local.Valid() || !remote.Valid() {
+		return "", false
+	}
+	switch local {
+	case PathRelay:
+		if remote != PathRelay {
+			return "", false
+		}
+		return PathRelay, true
+	case PathTurnUDP:
+		if remote != PathTurnUDP {
+			return "", false
+		}
+		return PathTurnUDP, true
+	case PathDirectLAN:
+		switch remote {
+		case PathDirectLAN:
+			return PathDirectLAN, true
+		case PathDirectP2P:
+			return PathDirectP2P, true
+		default:
+			return "", false
+		}
+	case PathDirectP2P:
+		switch remote {
+		case PathDirectLAN, PathDirectP2P:
+			return PathDirectP2P, true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
 // SendCommit sends a generation-bound Commit message on the ctl lane and waits
 // bounded by ctx for the matching CommitAck (used by Goal 03 single-commit).
 func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) error {
@@ -1992,15 +2027,8 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 	for {
 		select {
 		case ack := <-ackCh:
-			sameFamily := (path == PathRelay) == (ack.Path == PathRelay)
-			if sameFamily && ack.Epoch == epoch {
-				// Keep Caller's own local classification, conservatively
-				// downgrading direct_lan -> direct_p2p if Host observed P2P,
-				// and never upgrading direct_p2p -> direct_lan from remote.
-				finalPath := path
-				if finalPath == PathDirectLAN && ack.Path == PathDirectP2P {
-					finalPath = PathDirectP2P
-				}
+			finalPath, ok := commitPathAgrees(path, ack.Path)
+			if ok && ack.Epoch == epoch {
 				s.commitMu.Lock()
 				s.committed = true
 				s.committedPath = finalPath
