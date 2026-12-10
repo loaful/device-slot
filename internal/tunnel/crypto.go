@@ -273,6 +273,8 @@ func newWSFrameConn(ws *websocket.Conn) *wsFrameConn {
 
 func (w *wsFrameConn) SetReadLimit(limit int64) { w.ws.SetReadLimit(limit) }
 
+var errWSTransport = errors.New("websocket transport error")
+
 func (w *wsFrameConn) sanitizeCloseErr(err error) error {
 	if err == nil {
 		return nil
@@ -281,7 +283,18 @@ func (w *wsFrameConn) sanitizeCloseErr(err error) error {
 		w.closeCode.CompareAndSwap(0, int32(code))
 		return websocket.CloseError{Code: code}
 	}
-	return err
+	var envErr *envelope.Error
+	if errors.As(err, &envErr) {
+		return envErr
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return errWSTransport
 }
 
 func (w *wsFrameConn) LastCloseCode() int {

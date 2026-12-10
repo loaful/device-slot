@@ -930,7 +930,8 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 				setupDur = directResSess.SetupDuration()
 				_ = directResSess.Close()
 			}
-			if isNonReachabilityHostDirectErr(directResErr, directCanceledByHost.Load()) {
+			if isNonReachabilityHostDirectErr(directResErr, directCanceledByHost.Load()) ||
+				(effTransport == TransportDirect && !directCanceledByHost.Load() && directResErr != nil) {
 				cause := tunnel.CausePathNegotiationLost
 				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
 					cause = tunnel.CauseExpired

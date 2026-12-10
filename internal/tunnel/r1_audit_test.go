@@ -222,6 +222,9 @@ func TestR1AuditContracts(t *testing.T) {
 				t.Fatalf("wsFrameConn.ReadMessage leaked close reason sentinel: %q", rerr.Error())
 			}
 		}
+		if merr := fc.sanitizeCloseErr(errors.New("malformed close payload: " + sentinel)); merr == nil || strings.Contains(merr.Error(), sentinel) {
+			t.Fatalf("wsFrameConn.sanitizeCloseErr leaked malformed payload sentinel: %v", merr)
+		}
 
 		// Ticket and PathAttribution validation must strip untrusted peer field text.
 		if terr := validateTicketFields(&Ticket{LeaseID: "bad " + sentinel}); terr == nil || strings.Contains(terr.Error(), sentinel) {

@@ -196,7 +196,7 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		baseReq := Request{
 			Type:               msgTypeRequest,
 			Version:            ProtocolVersion,
-			RID:                "aaaaaaaaaaaaaaaaaaaaaa",
+			RID:                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			BrokerID:           "https://broker.example.test/slot",
 			CallerPub:          pub1,
 			RecipientPub:       pub2,
@@ -208,8 +208,8 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 			OfferExpiresAtUnix: time.Now().Add(time.Minute).Unix(),
 		}
 		err = baseReq.Validate()
-		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
-			t.Fatalf("Request.Validate(bad rights) = %v, want CodeInvalidInput", err)
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput || envelope.As(err).Message != "unknown lend rights" {
+			t.Fatalf("Request.Validate(bad rights) = %v, want CodeInvalidInput(unknown lend rights)", err)
 		}
 		if strings.Contains(err.Error(), sentinel) {
 			t.Fatalf("Request.Validate(bad rights) leaked sentinel: %q", err.Error())
@@ -218,8 +218,8 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		baseReq.Rights = RightsInfo
 		baseReq.Transport = TransportMode(sentinel)
 		err = baseReq.Validate()
-		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
-			t.Fatalf("Request.Validate(bad transport) = %v, want CodeInvalidInput", err)
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput || envelope.As(err).Message != "lend request invalid transport" {
+			t.Fatalf("Request.Validate(bad transport) = %v, want CodeInvalidInput(lend request invalid transport)", err)
 		}
 		if strings.Contains(err.Error(), sentinel) {
 			t.Fatalf("Request.Validate(bad transport) leaked sentinel: %q", err.Error())
@@ -234,8 +234,8 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 			EffectiveTransport: TransportMode(sentinel),
 		}
 		_, err = verifyGrantTicketCommon(badGrant, msgTypeGrant, baseReq.CallerDataPub, TransportAuto, time.Now())
-		if err == nil || envelope.As(err).Code != envelope.CodeApprovalBindingFailed {
-			t.Fatalf("verifyGrantTicketCommon(bad transport) = %v, want CodeApprovalBindingFailed", err)
+		if err == nil || envelope.As(err).Code != envelope.CodeApprovalBindingFailed || envelope.As(err).Message != "invalid effective_transport in grant" {
+			t.Fatalf("verifyGrantTicketCommon(bad transport) = %v, want CodeApprovalBindingFailed(invalid effective_transport in grant)", err)
 		}
 		if strings.Contains(err.Error(), sentinel) {
 			t.Fatalf("verifyGrantTicketCommon leaked sentinel: %q", err.Error())

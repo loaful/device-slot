@@ -252,6 +252,10 @@ func TestLendUIUnattendedPreGrantPickerPolicy(t *testing.T) {
 		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, launchURL, srv.Host()))
 		snap := fetchStateSnapshot(t, client, srv, tok, 0)
 
+		// Wait 80ms after the first poll so if the second long-poll never entered
+		// the server handler, the first poll's 240ms timer would fire ~160ms after
+		// pollStart (failing the >=180ms lower bound below).
+		time.Sleep(80 * time.Millisecond)
 		pollStart := time.Now()
 		snap = fetchStateSnapshot(t, client, srv, tok, snap.Version)
 		if snap.Phase != lendui.PhasePending {
@@ -295,6 +299,10 @@ func TestLendUIUnattendedPreGrantPickerPolicy(t *testing.T) {
 		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, launchURL, srv.Host()))
 		snap := fetchStateSnapshot(t, client, srv, tok, 0)
 
+		// Wait 80ms after the first poll so if the second long-poll never entered
+		// the server handler, the first poll's 240ms timer would fire ~160ms after
+		// pollStart (failing the >=180ms lower bound below).
+		time.Sleep(80 * time.Millisecond)
 		pollStart := time.Now()
 		reqCtx, reqCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 		defer reqCancel()
