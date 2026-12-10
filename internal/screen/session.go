@@ -23,6 +23,13 @@ const (
 	// DefaultConnectTimeout bounds each phase of the scrcpy connect handshake
 	// (dummy byte on #1, connect #2, device meta + codec + session meta on #1).
 	DefaultConnectTimeout = 3 * time.Second
+
+	// scrcpy socket #1 retry backoff while scrcpy-server has not bound
+	// localabstract:scrcpy_<scid> yet. The cap bounds how long a session can
+	// sit idle after the server binds; each failed attempt is one cheap
+	// loopback ADB round trip.
+	scrcpyDialBackoffMin = 5 * time.Millisecond
+	scrcpyDialBackoffMax = 50 * time.Millisecond
 )
 
 // SessionConfig configures one host-managed scrcpy-server v5.0.1 screen session.
@@ -182,6 +189,7 @@ type Session struct {
 	deviceName string
 
 	wrapperStream io.ReadWriteCloser
+	wrapperOutput chan struct{} // signalled (non-blocking) on every wrapper stdout line
 	videoStream   io.ReadWriteCloser
 	controlStream io.ReadWriteCloser
 	ctrlWriter    *ControlWriter
@@ -328,6 +336,8 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		done:        make(chan struct{}),
 		barrierDone: make(chan struct{}),
 		pumpDone:    make(chan struct{}),
+
+		wrapperOutput: make(chan struct{}, 1),
 	}
 
 	abortCleanup := func(cause error) (*Session, error) {
@@ -419,6 +429,10 @@ func (s *Session) watchWrapperOutput(r io.Reader, exited chan struct{}) {
 	defer close(exited)
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
+		select {
+		case s.wrapperOutput <- struct{}{}:
+		default:
+		}
 		line := strings.TrimSpace(sc.Text())
 		if pidStr, ok := strings.CutPrefix(line, "DS_SCREEN_PID="); ok {
 			if pid, err := strconv.Atoi(strings.TrimSpace(pidStr)); err == nil && pid > 0 {
@@ -430,10 +444,18 @@ func (s *Session) watchWrapperOutput(r io.Reader, exited chan struct{}) {
 	}
 }
 
+// dialScrcpyWithRetry connects socket #1, retrying while scrcpy-server has not
+// bound its abstract socket yet. Retries back off from scrcpyDialBackoffMin to
+// scrcpyDialBackoffMax. A wrapper stdout line (scrcpy-server logs during
+// startup, shortly before it binds) cuts the pending wait to
+// scrcpyDialBackoffMin and resets the backoff, so a chatty wrapper can never
+// push the retry rate above one attempt per scrcpyDialBackoffMin.
 func (s *Session) dialScrcpyWithRetry(ctx context.Context, timeout time.Duration, wrapperExited <-chan struct{}) (io.ReadWriteCloser, error) {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
-	backoff := 15 * time.Millisecond
+	backoff := scrcpyDialBackoffMin
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -455,15 +477,22 @@ func (s *Session) dialScrcpyWithRetry(ctx context.Context, timeout time.Duration
 		if s.bridge.IsRevoked() {
 			return nil, err
 		}
-		select {
-		case <-wrapperExited:
-			return nil, fmt.Errorf("scrcpy-server wrapper exited before listening (%w)", lastErr)
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff):
-		}
-		if backoff < 100*time.Millisecond {
-			backoff *= 2
+		// Go >= 1.23 timers never deliver a stale tick after Reset.
+		timer.Reset(backoff)
+		backoff = min(backoff*2, scrcpyDialBackoffMax)
+	wait:
+		for {
+			select {
+			case <-wrapperExited:
+				return nil, fmt.Errorf("scrcpy-server wrapper exited before listening (%w)", lastErr)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-s.wrapperOutput:
+				timer.Reset(scrcpyDialBackoffMin)
+				backoff = scrcpyDialBackoffMin
+			case <-timer.C:
+				break wait
+			}
 		}
 	}
 }

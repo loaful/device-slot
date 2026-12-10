@@ -1,9 +1,10 @@
 package screen
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"time"
@@ -13,13 +14,14 @@ import (
 )
 
 const (
-	syncChunkSize = 64 * 1024 // AOSP ADB sync DATA packet maximum
+	syncChunkSize  = 64 * 1024 // AOSP ADB sync DATA packet maximum
+	syncHeaderSize = 8
 )
 
 // pushAndVerifyJar uploads the verified embedded scrcpy-server v5.0.1 jar via
 // ADB `sync:` SEND, then reads it back via ADB `sync:` RECV and verifies its
-// exact byte size and SHA-256 against PinnedJarSHA256 before returning
-// (v0.5.0 spec §3.2 step 3). Zero subprocesses are executed.
+// exact byte size and SHA-256 against PinnedJarSize and PinnedJarSHA256 before
+// returning (v0.5.0 spec §3.2 step 3). Zero subprocesses are executed.
 func pushAndVerifyJar(ctx context.Context, bridge *adbbridge.HostBridge, jarPath string, jarBytes []byte) error {
 	if err := VerifyJarBytes(jarBytes); err != nil {
 		return err
@@ -27,11 +29,12 @@ func pushAndVerifyJar(ctx context.Context, bridge *adbbridge.HostBridge, jarPath
 	if err := syncSendFile(ctx, bridge, jarPath, 0o644, jarBytes); err != nil {
 		return envelope.New(envelope.CodeInternal, "push scrcpy-server jar to %s: %v", jarPath, err)
 	}
-	readBack, err := syncRecvFile(ctx, bridge, jarPath, PinnedJarSize)
+	digest := sha256.New()
+	n, err := syncRecvFile(ctx, bridge, jarPath, PinnedJarSize, digest)
 	if err != nil {
 		return envelope.New(envelope.CodeInternal, "read back scrcpy-server jar from %s: %v", jarPath, err)
 	}
-	if err := VerifyJarBytes(readBack); err != nil {
+	if err := verifyJarSizeAndDigest(n, digest.Sum(nil)); err != nil {
 		return envelope.New(
 			envelope.CodeInternal,
 			"device read-back verification failed for %s: %v",
@@ -41,6 +44,32 @@ func pushAndVerifyJar(ctx context.Context, bridge *adbbridge.HostBridge, jarPath
 	return nil
 }
 
+// verifyJarSizeAndDigest applies VerifyJarBytes' exact size and SHA-256
+// checks to a streamed read-back so the jar never has to be buffered.
+func verifyJarSizeAndDigest(size int64, sum []byte) error {
+	if size != PinnedJarSize {
+		return envelope.New(
+			envelope.CodeInternal,
+			"scrcpy-server jar size mismatch: got %d bytes, want %d",
+			size, PinnedJarSize,
+		)
+	}
+	got := hex.EncodeToString(sum)
+	if got != PinnedJarSHA256 {
+		return envelope.New(
+			envelope.CodeInternal,
+			"scrcpy-server jar SHA-256 mismatch: got %s, want %s",
+			got, PinnedJarSHA256,
+		)
+	}
+	return nil
+}
+
+// syncSendFile pushes data with one stream.Write per sync packet: SEND+spec in
+// one write, DATA header+chunk in one write per chunk, and DONE appended to
+// the final DATA packet. Every Write on a HostBridge stream pays the fence
+// check plus one upstream syscall, so this halves both versus writing headers
+// and payloads separately.
 func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath string, mode uint32, data []byte) error {
 	stream, err := bridge.OpenHostSync(ctx)
 	if err != nil {
@@ -49,32 +78,33 @@ func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath 
 	defer stream.Close()
 
 	spec := fmt.Sprintf("%s,%d", remotePath, mode)
-	if err := writeSyncHeader(stream, "SEND", uint32(len(spec))); err != nil {
-		return err
-	}
-	if _, err := stream.Write([]byte(spec)); err != nil {
+	sendPkt := make([]byte, 0, syncHeaderSize+len(spec))
+	sendPkt = appendSyncHeader(sendPkt, "SEND", uint32(len(spec)))
+	sendPkt = append(sendPkt, spec...)
+	if _, err := stream.Write(sendPkt); err != nil {
 		return err
 	}
 
+	buf := make([]byte, 0, syncHeaderSize+syncChunkSize+syncHeaderSize)
 	for off := 0; off < len(data); off += syncChunkSize {
-		end := off + syncChunkSize
-		if end > len(data) {
-			end = len(data)
-		}
+		end := min(off+syncChunkSize, len(data))
 		chunk := data[off:end]
-		if err := writeSyncHeader(stream, "DATA", uint32(len(chunk))); err != nil {
+		pkt := appendSyncHeader(buf[:0], "DATA", uint32(len(chunk)))
+		pkt = append(pkt, chunk...)
+		if end == len(data) {
+			pkt = appendSyncHeader(pkt, "DONE", uint32(time.Now().Unix()))
+		}
+		if _, err := stream.Write(pkt); err != nil {
 			return err
 		}
-		if _, err := stream.Write(chunk); err != nil {
+	}
+	if len(data) == 0 {
+		if _, err := stream.Write(appendSyncHeader(buf[:0], "DONE", uint32(time.Now().Unix()))); err != nil {
 			return err
 		}
 	}
 
-	if err := writeSyncHeader(stream, "DONE", uint32(time.Now().Unix())); err != nil {
-		return err
-	}
-
-	var resp [8]byte
+	var resp [syncHeaderSize]byte
 	if _, err := io.ReadFull(stream, resp[:]); err != nil {
 		return fmt.Errorf("read sync SEND status: %w", err)
 	}
@@ -93,54 +123,70 @@ func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath 
 	}
 }
 
-func syncRecvFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath string, maxBytes int) ([]byte, error) {
+// syncRecvFile streams remotePath into dst through one reusable chunk buffer
+// and returns the byte count. It fails once the file would exceed maxBytes
+// plus 4 KiB slack, so a hostile or wrong file cannot grow without bound.
+func syncRecvFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath string, maxBytes int, dst io.Writer) (int64, error) {
 	stream, err := bridge.OpenHostSync(ctx)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer stream.Close()
 
-	if err := writeSyncHeader(stream, "RECV", uint32(len(remotePath))); err != nil {
-		return nil, err
-	}
-	if _, err := stream.Write([]byte(remotePath)); err != nil {
-		return nil, err
+	recvPkt := make([]byte, 0, syncHeaderSize+len(remotePath))
+	recvPkt = appendSyncHeader(recvPkt, "RECV", uint32(len(remotePath)))
+	recvPkt = append(recvPkt, remotePath...)
+	if _, err := stream.Write(recvPkt); err != nil {
+		return 0, err
 	}
 
-	var out bytes.Buffer
-	out.Grow(maxBytes)
-	var hdr [8]byte
+	var (
+		total int64
+		hdr   [syncHeaderSize]byte
+		buf   = make([]byte, syncChunkSize)
+	)
 	for {
 		if _, err := io.ReadFull(stream, hdr[:]); err != nil {
-			return nil, fmt.Errorf("read sync RECV packet header: %w", err)
+			return total, fmt.Errorf("read sync RECV packet header: %w", err)
 		}
 		cmd := string(hdr[:4])
 		arg := binary.LittleEndian.Uint32(hdr[4:])
 		switch cmd {
 		case "DATA":
-			if int(arg) > syncChunkSize*2 || out.Len()+int(arg) > maxBytes+4096 {
-				return nil, fmt.Errorf("sync RECV size %d exceeds expected jar bound %d", out.Len()+int(arg), maxBytes)
+			if int64(arg) > syncChunkSize*2 || total+int64(arg) > int64(maxBytes)+4096 {
+				return total, fmt.Errorf("sync RECV size %d exceeds expected jar bound %d", total+int64(arg), maxBytes)
 			}
-			chunk := make([]byte, arg)
-			if _, err := io.ReadFull(stream, chunk); err != nil {
-				return nil, fmt.Errorf("read sync RECV data: %w", err)
+			for remaining := int(arg); remaining > 0; {
+				n := min(remaining, len(buf))
+				if _, err := io.ReadFull(stream, buf[:n]); err != nil {
+					return total, fmt.Errorf("read sync RECV data: %w", err)
+				}
+				if _, err := dst.Write(buf[:n]); err != nil {
+					return total, err
+				}
+				total += int64(n)
+				remaining -= n
 			}
-			out.Write(chunk)
 		case "DONE":
 			_ = writeSyncHeader(stream, "QUIT", 0)
-			return out.Bytes(), nil
+			return total, nil
 		case "FAIL":
 			msg := make([]byte, minUint32(arg, 4096))
 			_, _ = io.ReadFull(stream, msg)
-			return nil, fmt.Errorf("adb sync RECV failed: %s", string(msg))
+			return total, fmt.Errorf("adb sync RECV failed: %s", string(msg))
 		default:
-			return nil, fmt.Errorf("unexpected adb sync RECV packet %q", cmd)
+			return total, fmt.Errorf("unexpected adb sync RECV packet %q", cmd)
 		}
 	}
 }
 
+func appendSyncHeader(dst []byte, cmd string, arg uint32) []byte {
+	dst = append(dst, cmd[:4]...)
+	return binary.LittleEndian.AppendUint32(dst, arg)
+}
+
 func writeSyncHeader(w io.Writer, cmd string, arg uint32) error {
-	var hdr [8]byte
+	var hdr [syncHeaderSize]byte
 	copy(hdr[:4], cmd)
 	binary.LittleEndian.PutUint32(hdr[4:], arg)
 	_, err := w.Write(hdr[:])

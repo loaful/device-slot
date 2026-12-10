@@ -86,6 +86,12 @@ type HostSessionOptions struct {
 	RelayScreenMaxFrames uint64
 	RelayScreenMaxBytes  uint64
 	ScreenHandler        ScreenHostHandler
+	// ScreenPrepare and ScreenPreparedHandler, when BOTH are set, replace
+	// ScreenHandler: device-side preparation runs concurrently with the
+	// dedicated lane dial/handshake instead of after it. When either is nil,
+	// ScreenHandler serves the lane exactly as before.
+	ScreenPrepare         ScreenPrepareFunc
+	ScreenPreparedHandler ScreenPreparedHandler
 }
 
 func encodeRPCError(err error) rpcResponse {
@@ -185,6 +191,8 @@ type HostSession struct {
 	hostAuth           *HostAuth
 	relayDataDialer    DataChannelDialer
 	screenHandler      ScreenHostHandler
+	screenPrepare      ScreenPrepareFunc
+	screenPrepared     ScreenPreparedHandler
 	screenBudget       *ScreenBudget
 	screen             screenTracker
 	screenGen          uint32
@@ -245,6 +253,10 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport StreamT
 		relayDataDialer:   opts.RelayDataDialer,
 		screenHandler:     opts.ScreenHandler,
 		screenBudget:      screenBudget,
+	}
+	if opts.ScreenPrepare != nil && opts.ScreenPreparedHandler != nil {
+		hs.screenPrepare = opts.ScreenPrepare
+		hs.screenPrepared = opts.ScreenPreparedHandler
 	}
 	if sess != nil {
 		setSessionScreenStats(sess, func() (uint64, uint64, uint64, uint64, uint64, bool) {
@@ -661,7 +673,7 @@ func clampScreenEncoder(isRelay bool, reqMaxSize, reqMaxFPS, reqBitRate int) (ma
 }
 
 func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
-	if !h.allowScreen || h.screenHandler == nil {
+	if !h.allowScreen || (h.screenHandler == nil && h.screenPrepare == nil) {
 		replyRPCErr(st, &adbproto.ServiceNotAllowedError{
 			Service: "open_screen",
 			Reason:  "screen capability is not granted for this lease",
@@ -800,6 +812,20 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 			defer cancelPrep()
 		}
 
+		// Device-side preparation overlaps the lane dial/handshake. Every exit
+		// below that does not hand the lane to screenPrepared calls
+		// prep.discard() so abort runs before clearSlot closes laneDone.
+		prep := startScreenPrepare(laneCtx, h.screenPrepare, ScreenOpenInfo{
+			Mode:         mode,
+			Path:         sessionPath,
+			Gen:          gen,
+			Rights:       h.screenRights,
+			MaxSize:      maxSize,
+			MaxFPS:       maxFPS,
+			VideoBitRate: bitRate,
+		})
+		defer prep.release()
+
 		var (
 			videoEnc *EncryptedConn
 			inputEnc *EncryptedConn
@@ -824,6 +850,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		}
 		dialCancel()
 		if derr != nil {
+			prep.discard()
 			return
 		}
 
@@ -845,6 +872,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		h.stateMu.Unlock()
 		if closed {
 			_ = lane.Close()
+			prep.discard()
 			return
 		}
 
@@ -862,7 +890,12 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 			h.screen.mu.Unlock()
 		}()
 
-		_ = h.screenHandler(laneCtx, lane, h.screenBudget)
+		if prep == nil {
+			_ = h.screenHandler(laneCtx, lane, h.screenBudget)
+			return
+		}
+		prepared, perr := prep.wait()
+		_ = h.screenPrepared(laneCtx, lane, h.screenBudget, prepared, perr)
 	}()
 }
 

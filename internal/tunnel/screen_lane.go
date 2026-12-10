@@ -287,6 +287,106 @@ func screenTrackerSnapshot(t *screenTracker, budgetHit bool) (sessions, txB, rxB
 // Returning nil or an error closes the ScreenLane while keeping the lease alive.
 type ScreenHostHandler func(ctx context.Context, lane *ScreenLane, budget *ScreenBudget) error
 
+// ScreenOpenInfo describes one admitted open_screen generation before its
+// dedicated lane exists: everything a host needs to prepare the device-side
+// screen engine (clamped encoder ceilings, rights, path class) without the lane.
+type ScreenOpenInfo struct {
+	Mode         string   // "direct" | "relay"
+	Path         PathKind // negotiated carrier path
+	Gen          uint32
+	Rights       string
+	MaxSize      int
+	MaxFPS       int
+	VideoBitRate int
+}
+
+// IsRelay reports whether the lane for this generation rides a relay WebSocket.
+func (i ScreenOpenInfo) IsRelay() bool { return i.Mode == screenModeRelay }
+
+// UsesRelayEncoderCap mirrors ScreenLane.UsesRelayEncoderCap for the lane this
+// generation will produce.
+func (i ScreenOpenInfo) UsesRelayEncoderCap() bool {
+	return i.IsRelay() || i.Path == PathTurnUDP
+}
+
+// ScreenPrepareFunc starts host-side device preparation for an admitted
+// open_screen generation concurrently with the dedicated lane dial and
+// handshake. It runs only after every open_screen admission check passed and
+// the {ok:true} reply was written. ctx is cancelled when the lane dial or
+// handshake fails, when the lease's data lane closes (RevokeDataBarrier), or
+// when the generation is superseded.
+//
+// On success it returns an opaque prepared value plus abort, which releases
+// every device-side effect of prepared. Ownership rule: when the lane is
+// established, prepared is handed to ScreenPreparedHandler, which then owns it
+// and abort is never called; when the lane is not established, abort is
+// called exactly once before the generation's slot is released. abort may be
+// nil when prepared holds nothing to release.
+type ScreenPrepareFunc func(ctx context.Context, info ScreenOpenInfo) (prepared any, abort func(), err error)
+
+// ScreenPreparedHandler serves one established ScreenLane with the outcome of
+// ScreenPrepareFunc. When prepErr is non-nil, prepared is nil and the handler
+// is responsible for reporting prepErr to the caller over the lane (for
+// example a RecordEnd); when prepErr is nil the handler owns prepared.
+type ScreenPreparedHandler func(ctx context.Context, lane *ScreenLane, budget *ScreenBudget, prepared any, prepErr error) error
+
+// screenPrepareRun tracks one in-flight ScreenPrepareFunc call for a single
+// open_screen generation.
+type screenPrepareRun struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	prepared any
+	abort    func()
+	err      error
+}
+
+// startScreenPrepare launches prepare on a child of parent. It returns nil
+// when prepare is nil (legacy ScreenHandler mode).
+func startScreenPrepare(parent context.Context, prepare ScreenPrepareFunc, info ScreenOpenInfo) *screenPrepareRun {
+	if prepare == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	run := &screenPrepareRun{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(run.done)
+		run.prepared, run.abort, run.err = prepare(ctx, info)
+		if run.err != nil {
+			run.prepared, run.abort = nil, nil
+		}
+	}()
+	return run
+}
+
+// wait blocks until prepare returns and yields its outcome. The prepare
+// context stays live so a successful prepared value keeps working for the
+// handler that now owns it; call release when the generation ends.
+func (r *screenPrepareRun) wait() (any, error) {
+	<-r.done
+	return r.prepared, r.err
+}
+
+// discard cancels an unfinished prepare, waits for it to return, and calls
+// abort when it had succeeded. Used on every path where the lane is not
+// handed to ScreenPreparedHandler.
+func (r *screenPrepareRun) discard() {
+	if r == nil {
+		return
+	}
+	r.cancel()
+	<-r.done
+	if r.err == nil && r.abort != nil {
+		r.abort()
+	}
+}
+
+// release cancels the prepare context once the generation has ended.
+func (r *screenPrepareRun) release() {
+	if r != nil {
+		r.cancel()
+	}
+}
+
 // RelayScreenChannelName returns "screen" for generation 1 and "screen-<gen>"
 // for explicit Caller reopens (valid sanitize.ID, zero broker changes).
 func RelayScreenChannelName(gen uint32) string {
