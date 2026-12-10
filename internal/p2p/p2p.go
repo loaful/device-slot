@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,7 +182,7 @@ func (pr *Provider) newGrantedICEAgent(
 	allowLB := pr.AllowLoopbackForTest
 	opts := []ice.AgentOption{
 		ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
-		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4}),
+		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
 		ice.WithCandidateTypes(candTypes),
 		ice.WithLoggerFactory(noopLoggerFactory{}),
 		ice.WithNet(fnet),
@@ -195,10 +194,10 @@ func (pr *Provider) newGrantedICEAgent(
 		ice.WithSTUNGatherTimeout(stunGatherTimeout),
 		// Non-nil InterfaceFilter + IPFilter guarantees pion/ice v4 takes the
 		// per-address `<ip>:0` branch during srflx gathering rather than wildcard
-		// 0.0.0.0:0 (spec §2 E1.5, gather.go:892-901,999-1019).
+		// 0.0.0.0:0 / [::]:0 (spec §2 E1.5, D3; gather.go:892-901,999-1019).
 		ice.WithInterfaceFilter(func(string) bool { return true }),
 		ice.WithIPFilter(func(ip net.IP) bool {
-			return isAllowedLocalIPv4(ip, allowLB)
+			return isAllowedLocalIP(ip, allowLB)
 		}),
 		ice.WithRemoteIPFilter(RemoteIPFilter(allowLB)),
 		// Reveal real local socket addresses in Candidate.RelatedAddress() for
@@ -702,12 +701,13 @@ func (pr *Provider) runICENegotiation(
 	sigErrCh <-chan error,
 	rec *attemptRecorder,
 ) (*iceNegotiationResult, error) {
-	expectedHostCount, err := fnet.EligibleLocalIPCount()
+	expectedIPv4Host, expectedIPv6Host, err := fnet.EligibleLocalIPCounts()
 	if err != nil {
 		return nil, rec.fallbackError(FailureNoCandidates, err)
 	}
+	expectedHostCount := expectedIPv4Host + expectedIPv6Host
 	if expectedHostCount == 0 {
-		return nil, rec.fallbackError(FailureNoCandidates, errors.New("no eligible local IPv4 interfaces"))
+		return nil, rec.fallbackError(FailureNoCandidates, errors.New("no eligible local IPv4/IPv6 interfaces"))
 	}
 
 	ufrag, pwd, err := agent.GetLocalUserCredentials()
@@ -715,15 +715,17 @@ func (pr *Provider) runICENegotiation(
 		return nil, envelope.New(envelope.CodeInternal, "read ICE credentials: %v", err)
 	}
 
-	// Two-wave bounded local gathering (spec §3, D1.5):
-	// Wave 1: host candidates sent immediately.
-	// Wave 2 (when stunEnabled): <=2 distinct-egress IPv4 srflx candidates
-	// within STUNGatherTimeout + complete=true. Total <= MaxCandidatesPerSide (8).
+	// Two-wave bounded local gathering (spec §3, D1.5, D3):
+	// Wave 1: IPv4 + global-unicast IPv6 host candidates sent immediately.
+	// Wave 2 (when stunEnabled && IPv4 host exists): <=2 distinct-egress IPv4
+	// srflx candidates within STUNGatherTimeout + complete=true (zero v6 STUN
+	// or v6 srflx). Total <= MaxCandidatesPerSide (8).
 	var (
 		gatherMu        sync.Mutex
 		hostCands       []string
 		hostCandObjs    []ice.Candidate
 		hostSeen        = map[string]bool{}
+		v6HostCount     int
 		srflxCands      []string
 		srflxCandObjs   []ice.Candidate
 		srflxSeenEgress = map[string]bool{}
@@ -736,9 +738,10 @@ func (pr *Provider) runICENegotiation(
 		srflxFullCh     = make(chan struct{})
 		srflxFull       bool
 	)
+	effectiveSTUN := stunEnabled && expectedIPv4Host > 0
 	maxSrflx := 0
-	if stunEnabled {
-		maxSrflx = maxIPv4SrflxSlots
+	if effectiveSTUN {
+		maxSrflx = min(expectedIPv4Host, maxIPv4SrflxSlots)
 	}
 	maxHost := lend.MaxCandidatesPerSide - maxSrflx
 	if maxHost < 1 {
@@ -765,7 +768,16 @@ func (pr *Provider) runICENegotiation(
 			if len(hostCands) >= maxHost {
 				return
 			}
-			key := fmt.Sprintf("host:%s:%d", c.Address(), c.Port())
+			ap, okAP := candidateAddrPort(c)
+			if !okAP {
+				return
+			}
+			if ap.Addr().Is6() {
+				if !isAllowedGlobalIPv6Addr(ap.Addr()) || v6HostCount >= maxIPv6HostSlots {
+					return
+				}
+			}
+			key := fmt.Sprintf("host:%s", ap.String())
 			if hostSeen[key] {
 				return
 			}
@@ -776,6 +788,9 @@ func (pr *Provider) runICENegotiation(
 			hostSeen[key] = true
 			hostCands = append(hostCands, wire)
 			hostCandObjs = append(hostCandObjs, c)
+			if ap.Addr().Is6() {
+				v6HostCount++
+			}
 			if len(hostCands) >= expectedHostCount || len(hostCands) >= maxHost {
 				if !hostReady {
 					hostReady = true
@@ -783,14 +798,18 @@ func (pr *Provider) runICENegotiation(
 				}
 			}
 		case ice.CandidateTypeServerReflexive:
-			if !stunEnabled || len(srflxCands) >= maxSrflx {
+			if !effectiveSTUN || len(srflxCands) >= maxSrflx {
 				return
 			}
-			hostKey := fmt.Sprintf("host:%s:%d", c.Address(), c.Port())
+			ap, okAP := candidateAddrPort(c)
+			if !okAP || !ap.Addr().Is4() {
+				return
+			}
+			hostKey := fmt.Sprintf("host:%s", ap.String())
 			if hostSeen[hostKey] {
 				return
 			}
-			egressKey := strings.TrimSpace(c.Address())
+			egressKey := ap.Addr().String()
 			if srflxSeenEgress[egressKey] {
 				return
 			}
@@ -817,10 +836,7 @@ func (pr *Provider) runICENegotiation(
 	// Compute local candidate slots and enforce the shared remote-endpoint
 	// budget (signaled + inbound STUN prflx) BEFORE GatherCandidates so pairs
 	// stay strictly <= MaxCandidatePairs (64) even under >8 prflx senders.
-	localSlots := expectedHostCount
-	if stunEnabled {
-		localSlots += min(expectedHostCount, maxIPv4SrflxSlots)
-	}
+	localSlots := expectedHostCount + maxSrflx
 	if localSlots > lend.MaxCandidatesPerSide {
 		localSlots = lend.MaxCandidatesPerSide
 	}
@@ -832,6 +848,9 @@ func (pr *Provider) runICENegotiation(
 		maxRemoteForPairs = lend.MaxCandidatesPerSide
 	}
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
+	// Reserve Wave 2 IPv4 srflx slots until the peer signals Complete so early
+	// inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4 srflx.
+	fnet.SetRemoteIPv4SrflxReserve(maxIPv4SrflxSlots)
 
 	if err := agent.GatherCandidates(); err != nil {
 		return nil, rec.fallbackError(FailureUDPBlocked, err)
@@ -902,7 +921,7 @@ func (pr *Provider) runICENegotiation(
 			Ufrag:      ufrag,
 			Pwd:        pwd,
 			Candidates: wave1,
-			Complete:   !stunEnabled,
+			Complete:   !effectiveSTUN,
 		}); err != nil {
 			select {
 			case sendErrCh <- err:
@@ -913,7 +932,7 @@ func (pr *Provider) runICENegotiation(
 		for _, c := range wave1Objs {
 			rec.recordSent(c)
 		}
-		if !stunEnabled {
+		if !effectiveSTUN {
 			return
 		}
 
@@ -922,7 +941,7 @@ func (pr *Provider) runICENegotiation(
 			stunCap = lend.DefaultSTUNGatherTimeout
 		}
 		stunTimer := time.NewTimer(stunCap)
-		if expectedHostCount <= 1 || maxSrflx <= 1 {
+		if expectedIPv4Host <= 1 || maxSrflx <= 1 {
 			select {
 			case <-srflxFirstCh:
 				stunTimer.Stop()
@@ -1039,12 +1058,13 @@ func (pr *Provider) runICENegotiation(
 	// <=MaxCandidatesPerSide (8) tuples, <=MaxCandidatePairs (64) pairs (shared
 	// with inbound STUN prflx), and wave 2 containing <=2 srflx candidates.
 	var (
-		remoteUfrag string
-		remotePwd   string
-		remoteSeen  = map[string]bool{}
-		remoteCount int
-		remoteDone  bool
-		waveNum     int
+		remoteUfrag       string
+		remotePwd         string
+		remoteSeen        = map[string]bool{}
+		remoteCount       int
+		remoteV6HostCount int
+		remoteDone        bool
+		waveNum           int
 	)
 	addWave := func(w lend.PathCandidates) {
 		waveNum++
@@ -1058,34 +1078,70 @@ func (pr *Provider) runICENegotiation(
 			recordSigFatal(envelope.New(envelope.CodeApprovalBindingFailed, "wave 2 ICE credentials mismatch"))
 			return
 		}
-		wave2Added := 0
+		if w.Complete || waveNum >= 2 {
+			fnet.SetRemoteIPv4SrflxReserve(0)
+		}
+		type validatedRemote struct {
+			cand ice.Candidate
+			key  string
+			ap   netip.AddrPort
+		}
+		var v4List, v6List []validatedRemote
 		for _, raw := range w.Candidates {
 			cand, key, verr := ValidateRemoteCandidate(raw, pr.AllowLoopbackForTest)
 			if verr != nil {
 				continue
 			}
-			if waveNum == 2 {
-				if cand.Type() != ice.CandidateTypeServerReflexive || wave2Added >= maxIPv4SrflxSlots {
-					continue
-				}
-			}
-			if remoteSeen[key] {
+			if waveNum == 2 && cand.Type() != ice.CandidateTypeServerReflexive {
 				continue
 			}
 			ap, okAP := candidateAddrPort(cand)
-			if !okAP || !fnet.AdmitRemoteEndpoint(ap) {
+			if !okAP {
 				continue
 			}
-			if aerr := agent.AddRemoteCandidate(cand); aerr != nil {
-				continue
-			}
-			remoteSeen[key] = true
-			remoteCount++
-			rec.recordAccepted(cand)
-			if waveNum == 2 {
-				wave2Added++
+			item := validatedRemote{cand: cand, key: key, ap: ap}
+			if cand.NetworkType() == ice.NetworkTypeUDP6 {
+				v6List = append(v6List, item)
+			} else {
+				v4List = append(v4List, item)
 			}
 		}
+
+		// Admit IPv4 candidates BEFORE IPv6 candidates so IPv6 never displaces
+		// Wave 1 IPv4 hosts or Wave 2 IPv4 srflx (spec D3).
+		wave2Added := 0
+		admitList := func(items []validatedRemote) {
+			for _, item := range items {
+				if waveNum == 2 && wave2Added >= maxIPv4SrflxSlots {
+					continue
+				}
+				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
+					if item.cand.Type() != ice.CandidateTypeHost || remoteV6HostCount >= maxIPv6HostSlots {
+						continue
+					}
+				}
+				if remoteSeen[item.key] {
+					continue
+				}
+				if !fnet.AdmitRemoteEndpoint(item.ap) {
+					continue
+				}
+				if aerr := agent.AddRemoteCandidate(item.cand); aerr != nil {
+					continue
+				}
+				remoteSeen[item.key] = true
+				remoteCount++
+				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
+					remoteV6HostCount++
+				}
+				rec.recordAccepted(item.cand)
+				if waveNum == 2 {
+					wave2Added++
+				}
+			}
+		}
+		admitList(v4List)
+		admitList(v6List)
 		if w.Complete || waveNum >= 2 {
 			remoteDone = true
 		}
@@ -1297,9 +1353,9 @@ func (pr *Provider) runICENegotiation(
 		pr.OnPairSelected(role, agent, pair)
 	}
 
-	// Path classification (spec §4 rule 8):
+	// Path classification (spec §4 rule 8, D3):
 	// direct_lan iff BOTH endpoints are host AND remote IP is inside the
-	// selected local non-point-to-point interface's on-link IPv4 prefix.
+	// selected local non-point-to-point interface's on-link prefix.
 	pathKind := tunnel.PathDirectP2P
 	if pair.Local.Type() == ice.CandidateTypeHost &&
 		pair.Remote.Type() == ice.CandidateTypeHost &&
