@@ -125,6 +125,9 @@ func extractDirectAttribution(res *DirectResult, err error) (*tunnel.PathAttribu
 		cp := res.Attribution.Sanitized()
 		attr = &cp
 	}
+	if reason == "" && attr != nil && attr.FallbackReason != "" {
+		reason = attr.FallbackReason
+	}
 	return attr, reason
 }
 
@@ -988,6 +991,12 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	case cerr := <-commitCh:
 		if cerr == nil {
 			// Authenticated Commit accepted on direct ctl -> ACTIVE(direct)!
+			return finishDirectCommit(directSess, time.Since(commitStart))
+		}
+		// Atomic single-Commit check (G4S1-F6): if Commit already won on
+		// directSess concurrently with commitCh error, stay on direct and NEVER
+		// close/fall through to dial a second WS relay session.
+		if !directSess.ForbidCommitIfUncommitted() {
 			return finishDirectCommit(directSess, time.Since(commitStart))
 		}
 		// Direct session died before Commit. Check if Caller already sent

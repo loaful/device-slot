@@ -137,6 +137,7 @@ func (pr *Provider) newGrantedICEAgent(
 	stunGatherTimeout time.Duration,
 	turnURI string,
 	turnCred lend.TURNCredentialProvider,
+	ticketExpiresAtUnix int64,
 	nowFn func() time.Time,
 ) (*ice.Agent, *FilteredNet, bool, bool, error) {
 	if !token.Valid() {
@@ -185,7 +186,8 @@ func (pr *Provider) newGrantedICEAgent(
 		if nowFn != nil {
 			now = nowFn()
 		}
-		cred, err := turnCred(now)
+		credTTL := lend.ComputeTURNCredentialTTL(ticketExpiresAtUnix, now)
+		cred, err := turnCred(now, credTTL)
 		if err != nil {
 			return nil, nil, false, false, err
 		}
@@ -288,6 +290,7 @@ type iceNegotiationResult struct {
 	pktConn           *icePacketConn
 	stopWaves         func()
 	checkSignalingErr func() error
+	recheckPath       func() tunnel.PathKind
 }
 
 // EstablishCaller runs the Caller (ICE controlling, QUIC client) direct path
@@ -321,13 +324,14 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	iceCtx, cancelICE := context.WithTimeout(ctx, iceBudget)
 	defer cancelICE()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Now)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now)
 	if err != nil {
 		return nil, err
 	}
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
+			fnet.AbortTURNPeerOps()
 			_ = agent.Close()
 			fnet.CloseAll()
 		}
@@ -469,6 +473,9 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	// Detach Wave 2 consumer and cancel local wave/handshake contexts BEFORE
 	// tunnel.NewSession starts ctlReadLoop, without touching /v1/lend deadlines.
 	iceRes.stopWaves()
+	if iceRes.recheckPath != nil {
+		pathKind = iceRes.recheckPath()
+	}
 	detachSigReader()
 	cancelHS()
 
@@ -486,10 +493,15 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 			_ = qTr.Close()
 			_ = pktConn.Close()
 			_ = iceConn.Close()
+			fnet.AbortTURNPeerOps()
 			_ = agent.Close()
 			fnet.CloseAll()
 		})
 		return nil
+	}
+	if pathKind == tunnel.PathTurnUDP && p.Token.EffectiveTransport() == lend.TransportDirect {
+		_ = carrierClose()
+		return failResult(envelope.New(envelope.CodeGuardRefused, "TURN relay path disallowed under forced direct transport"))
 	}
 
 	sess, err := tunnel.NewSession(&tunnel.LanePair{
@@ -542,13 +554,14 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}
 	start := time.Now()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Now)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now)
 	if err != nil {
 		return nil, err
 	}
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
+			fnet.AbortTURNPeerOps()
 			_ = agent.Close()
 			fnet.CloseAll()
 		}
@@ -710,6 +723,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 			_ = qTr.Close()
 			_ = pktConn.Close()
 			_ = iceConn.Close()
+			fnet.AbortTURNPeerOps()
 			_ = agent.Close()
 			fnet.CloseAll()
 		})
@@ -941,8 +955,9 @@ func (pr *Provider) runICENegotiation(
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
 	// Reserve Wave 2 IPv4 srflx/relay slots until the peer signals Complete so
 	// early inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4.
+	allowRemoteRelay := isCaller && p.Token.EffectiveTransport() == lend.TransportAuto
 	remoteWave2Reserve := maxIPv4SrflxSlots
-	if isCaller {
+	if allowRemoteRelay {
 		remoteWave2Reserve += maxIPv4RelaySlots
 	}
 	fnet.SetRemoteIPv4SrflxReserve(remoteWave2Reserve)
@@ -1035,9 +1050,11 @@ func (pr *Provider) runICENegotiation(
 		}
 		for _, c := range wave1Objs {
 			rec.recordSent(c)
-		}
-		if relaySentInWave1 {
-			fnet.MarkRelaySignaled()
+			if c.Type() == ice.CandidateTypeRelay {
+				if ap, okAP := candidateAddrPort(c); okAP {
+					fnet.MarkRelayAllocSignaled(ap)
+				}
+			}
 		}
 		if !needWave2 {
 			return
@@ -1128,8 +1145,12 @@ func (pr *Provider) runICENegotiation(
 		for _, c := range wave2Objs {
 			rec.recordSent(c)
 		}
-		if effectiveTURN && !relaySentInWave1 {
-			fnet.MarkRelaySignaled()
+		// Mark ONLY allocations actually flushed in Wave 2 (never when w2RelayObjs
+		// is empty or for unadvertised/late allocations, G4S1-F4).
+		for _, c := range w2RelayObjs {
+			if ap, okAP := candidateAddrPort(c); okAP {
+				fnet.MarkRelayAllocSignaled(ap)
+			}
 		}
 	}()
 
@@ -1189,13 +1210,15 @@ func (pr *Provider) runICENegotiation(
 	// <=MaxCandidatesPerSide (8) tuples, <=MaxCandidatePairs (64) pairs (shared
 	// with inbound STUN prflx), and wave 2 containing <=2 srflx candidates.
 	var (
-		remoteUfrag       string
-		remotePwd         string
-		remoteSeen        = map[string]bool{}
-		remoteCount       int
-		remoteV6HostCount int
-		remoteDone        bool
-		waveNum           int
+		remoteUfrag          string
+		remotePwd            string
+		remoteSeen           = map[string]bool{}
+		remoteCount          int
+		remoteV6HostCount    int
+		remoteDone           bool
+		waveNum              int
+		remoteRelayMu        sync.Mutex
+		signaledRemoteRelays = map[netip.AddrPort]struct{}{}
 	)
 	addWave := func(w lend.PathCandidates) {
 		waveNum++
@@ -1219,12 +1242,12 @@ func (pr *Provider) runICENegotiation(
 		}
 		var v4List, v6List []validatedRemote
 		for _, raw := range w.Candidates {
-			cand, key, verr := ValidateRemoteCandidateWithOptions(raw, pr.AllowLoopbackForTest, isCaller)
+			cand, key, verr := ValidateRemoteCandidateWithOptions(raw, pr.AllowLoopbackForTest, allowRemoteRelay)
 			if verr != nil {
 				continue
 			}
 			if waveNum == 2 {
-				if cand.Type() != ice.CandidateTypeServerReflexive && (!isCaller || cand.Type() != ice.CandidateTypeRelay) {
+				if cand.Type() != ice.CandidateTypeServerReflexive && (!allowRemoteRelay || cand.Type() != ice.CandidateTypeRelay) {
 					continue
 				}
 			}
@@ -1253,7 +1276,7 @@ func (pr *Provider) runICENegotiation(
 							continue
 						}
 					case ice.CandidateTypeRelay:
-						if !isCaller || wave2RelayAdded >= maxIPv4RelaySlots {
+						if !allowRemoteRelay || wave2RelayAdded >= maxIPv4RelaySlots {
 							continue
 						}
 					default:
@@ -1278,6 +1301,11 @@ func (pr *Provider) runICENegotiation(
 				remoteCount++
 				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
 					remoteV6HostCount++
+				}
+				if item.cand.Type() == ice.CandidateTypeRelay {
+					remoteRelayMu.Lock()
+					signaledRemoteRelays[item.ap] = struct{}{}
+					remoteRelayMu.Unlock()
 				}
 				rec.recordAccepted(item.cand)
 				if waveNum == 2 {
@@ -1326,6 +1354,12 @@ func (pr *Provider) runICENegotiation(
 		}
 		if parentCtx.Err() != nil {
 			stopWaves()
+			gatherMu.Lock()
+			relayGathered := len(relayCands)
+			gatherMu.Unlock()
+			if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSFailed() > 0 || fnet.TURNAllocRequests() > 0) {
+				rec.setFailure(FailureTURNUnreachable)
+			}
 			return nil, parentCtx.Err()
 		}
 		return returnFallback(FailureICETimeout, iceCtx.Err())
@@ -1368,26 +1402,36 @@ func (pr *Provider) runICENegotiation(
 
 	// Watch for zero remote candidates after Wave 2 completes OR post-Wave-1
 	// signaling/binding failure (which must abort instead of falling back as
-	// ice_timeout).
+	// ice_timeout). Also abort TURN peer ops on ICE timeout/cancel so a stalled
+	// CreatePermission never blocks Dial/Accept teardown for 25 s (G4S1-F3).
 	dialCtx, cancelDial := context.WithCancel(iceCtx)
 	defer cancelDial()
+	dialDone := make(chan struct{})
 	go func() {
 		select {
+		case <-dialDone:
+			return
 		case <-noRemoteCandsCh:
+			fnet.AbortTURNPeerOps()
 			cancelDial()
 		case <-sigFatalNotify:
+			fnet.AbortTURNPeerOps()
 			cancelDial()
 		case serr := <-sigErrCh:
 			if isFatalSigErr(serr) {
 				recordSigFatal(serr)
+				fnet.AbortTURNPeerOps()
 				cancelDial()
 			}
 		case serr := <-sendErrCh:
 			if isFatalSigErr(serr) {
 				recordSigFatal(serr)
+				fnet.AbortTURNPeerOps()
 				cancelDial()
 			}
-		case <-dialCtx.Done():
+		case <-iceCtx.Done():
+			fnet.AbortTURNPeerOps()
+			cancelDial()
 		}
 	}()
 
@@ -1397,15 +1441,24 @@ func (pr *Provider) runICENegotiation(
 	} else {
 		iceConn, err = agent.Accept(dialCtx, remoteUfrag, remotePwd)
 	}
+	close(dialDone)
 	cancelDial()
 	if err != nil {
+		fnet.AbortTURNPeerOps()
 		stopWaves()
 		if p.CheckDeadline != nil {
 			if derr := p.CheckDeadline(); derr != nil {
 				return nil, derr
 			}
 		}
+		gatherMu.Lock()
+		srflxGathered := len(srflxCands)
+		relayGathered := len(relayCands)
+		gatherMu.Unlock()
 		if parentCtx.Err() != nil {
+			if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSFailed() > 0 || fnet.TURNAllocRequests() > 0) {
+				rec.setFailure(FailureTURNUnreachable)
+			}
 			return nil, parentCtx.Err()
 		}
 		if serr := checkSignalingErr(); serr != nil {
@@ -1416,11 +1469,7 @@ func (pr *Provider) runICENegotiation(
 			return nil, rec.fallbackError(FailureNoCandidates, err)
 		default:
 		}
-		gatherMu.Lock()
-		srflxGathered := len(srflxCands)
-		relayGathered := len(relayCands)
-		gatherMu.Unlock()
-		if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSRefused() > 0 || fnet.TURNAllocRequests() > 0) {
+		if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSFailed() > 0 || fnet.TURNAllocRequests() > 0) {
 			return nil, rec.fallbackError(FailureTURNUnreachable, err)
 		}
 		if stunEnabled && srflxGathered == 0 && (fnet.STUNDNSRefused() > 0 || fnet.STUNRequestsSent() > 0) {
@@ -1476,7 +1525,7 @@ func (pr *Provider) runICENegotiation(
 			stopWaves()
 			return nil, envelope.New(envelope.CodeInternal, "selected local TURN relay candidate missing allocation address")
 		}
-		pinnedOuter, okPin := fnet.PinSelectedRelayPair(remoteAP)
+		pinnedOuter, okPin := fnet.PinSelectedRelayPair(localAllocAP, remoteAP)
 		if !okPin {
 			_ = iceConn.Close()
 			return nil, envelope.New(envelope.CodeInternal, "unable to pin TURN relay peer for selected ICE pair")
@@ -1551,13 +1600,57 @@ func (pr *Provider) runICENegotiation(
 	//   - direct_lan iff BOTH endpoints are host AND remote IP is inside the
 	//     selected local non-point-to-point interface's on-link prefix
 	//   - direct_p2p otherwise
-	pathKind := tunnel.PathDirectP2P
-	if pair.Local.Type() == ice.CandidateTypeRelay || pair.Remote.Type() == ice.CandidateTypeRelay {
-		pathKind = tunnel.PathTurnUDP
-	} else if pair.Local.Type() == ice.CandidateTypeHost &&
-		pair.Remote.Type() == ice.CandidateTypeHost &&
-		fnet.IsOnLink(pair.Local.Address(), pair.Remote.Address()) {
-		pathKind = tunnel.PathDirectLAN
+	classifyPair := func(lp, rp ice.Candidate) tunnel.PathKind {
+		if lp != nil && lp.Type() == ice.CandidateTypeRelay {
+			return tunnel.PathTurnUDP
+		}
+		if rp != nil && rp.Type() == ice.CandidateTypeRelay {
+			return tunnel.PathTurnUDP
+		}
+		if allowRemoteRelay {
+			remoteRelayMu.Lock()
+			_, matchedRelay := signaledRemoteRelays[remoteAP]
+			remoteRelayMu.Unlock()
+			if matchedRelay {
+				return tunnel.PathTurnUDP
+			}
+		}
+		if lp != nil && rp != nil &&
+			lp.Type() == ice.CandidateTypeHost &&
+			rp.Type() == ice.CandidateTypeHost &&
+			fnet.IsOnLink(lp.Address(), rp.Address()) {
+			return tunnel.PathDirectLAN
+		}
+		return tunnel.PathDirectP2P
+	}
+	pathKind := classifyPair(pair.Local, pair.Remote)
+	if pathKind == tunnel.PathTurnUDP && p.Token.EffectiveTransport() == lend.TransportDirect {
+		pktConn.Abort()
+		return nil, envelope.New(envelope.CodeGuardRefused, "TURN relay path disallowed under forced direct transport")
+	}
+
+	recheckPath := func() tunnel.PathKind {
+		// Drain any already-buffered Wave 2 message (called after stopWaves()
+		// joined wave2WG so addWave has sole ownership, G4S1-F4).
+		for !remoteDone {
+			select {
+			case w, ok := <-remoteCandCh:
+				if !ok {
+					remoteDone = true
+					break
+				}
+				addWave(w)
+			default:
+				goto checkedWaves
+			}
+		}
+	checkedWaves:
+		if curPair, cerr := agent.GetSelectedCandidatePair(); cerr == nil && curPair != nil {
+			if curKind := classifyPair(curPair.Local, curPair.Remote); curKind == tunnel.PathTurnUDP {
+				return tunnel.PathTurnUDP
+			}
+		}
+		return classifyPair(pair.Local, pair.Remote)
 	}
 
 	cleanupWavesOnErr = false
@@ -1567,6 +1660,7 @@ func (pr *Provider) runICENegotiation(
 		pktConn:           pktConn,
 		stopWaves:         stopWaves,
 		checkSignalingErr: checkSignalingErr,
+		recheckPath:       recheckPath,
 	}, nil
 }
 

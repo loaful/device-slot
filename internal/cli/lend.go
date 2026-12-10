@@ -338,7 +338,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 	var turnSecretVal string
 	if in.Bool("turn-secret-stdin") {
-		sec, serr := readTURNSecretFromStdin(env.Streams.In)
+		sec, serr := readTURNSecretFromStdin(env.Streams.In, env.Streams.InTTY)
 		if serr != nil {
 			return registry.Result{}, serr
 		}
@@ -1111,14 +1111,17 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	return ok(res)
 }
 
-func readTURNSecretFromStdin(r io.Reader) (string, error) {
+func readTURNSecretFromStdin(r io.Reader, inTTY bool) (string, error) {
+	if inTTY {
+		return "", envelope.New(envelope.CodeUsageError, "--turn-secret-stdin refuses interactive TTY input (pipe or redirect the secret via stdin)")
+	}
 	if r == nil {
 		return "", envelope.New(envelope.CodeInvalidInput, "missing TURN shared secret on stdin")
 	}
 	const maxRead = 1024
 	raw, err := io.ReadAll(io.LimitReader(r, maxRead+1))
 	if err != nil {
-		return "", envelope.New(envelope.CodeInvalidInput, "read TURN shared secret from stdin: %v", err)
+		return "", envelope.New(envelope.CodeInvalidInput, "failed to read TURN shared secret from stdin")
 	}
 	if len(raw) > maxRead {
 		return "", envelope.New(envelope.CodeInvalidInput, "TURN shared secret on stdin exceeds maximum length")
@@ -1136,8 +1139,8 @@ func ownerTURNProviderFor(cfg lend.Config) (string, lend.TURNCredentialProvider)
 		return "", nil
 	}
 	secret := cfg.TURNSecret
-	return cfg.TURNURI, func(now time.Time) (lend.TURNCredential, error) {
-		return lend.DeriveTURNRESTCredential(secret, now, lend.DefaultTURNCredentialTTL)
+	return cfg.TURNURI, func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+		return lend.DeriveTURNRESTCredential(secret, now, ttl)
 	}
 }
 

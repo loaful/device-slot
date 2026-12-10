@@ -72,7 +72,7 @@ type Config struct {
 //
 //go:noinline
 func (c Config) HasTURN() bool {
-	return strings.TrimSpace(c.TURNURI) != "" && strings.TrimSpace(c.TURNSecret) != ""
+	return c.TURNURI != "" && c.TURNSecret != ""
 }
 
 // Redacted returns a copy of c with sensitive owner TURN settings (turn_uri
@@ -224,8 +224,8 @@ func (c Config) Normalize() (Config, error) {
 		v := *c.STUN
 		c.STUN = &v
 	}
-	hasTURNURI := strings.TrimSpace(c.TURNURI) != ""
-	hasTURNSec := strings.TrimSpace(c.TURNSecret) != ""
+	hasTURNURI := c.TURNURI != ""
+	hasTURNSec := c.TURNSecret != ""
 	if hasTURNURI != hasTURNSec {
 		return Config{}, envelope.New(envelope.CodeInvalidInput, "lend config requires both turn_uri and turn_secret together (or neither)")
 	}

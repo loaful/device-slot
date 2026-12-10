@@ -48,18 +48,50 @@ func TestLendSetupTURNConfigValidationAndZeroSecretEcho(t *testing.T) {
 		}
 	}
 
-	// 1. Reject turns:, ?transport=tcp, ?transport=tls, embedded userinfo, half-config, and conflicting flags.
+	// 1. Reject turns:, ?transport=tcp, ?transport=tls, embedded userinfo, query secrets, TTY stdin, half-config, and conflicting flags.
 	for _, badURI := range []string{
 		"turns:turn.example.test:5349",
 		"turn:turn.example.test:3478?transport=tcp",
 		"turn:turn.example.test:3478?transport=tls",
+		"turn:turn.example.test:3478?secret=" + turnSecretSentinel,
 		"turn:alice:pw@turn.example.test:3478",
+		" turn:turn.example.test:3478",
+		"turn:[::ffff:198.51.100.50]:3478",
+		"turn:turn.example.test:+3478",
 	} {
 		code, out, errOut := runSetup(turnSecretSentinel+"\n", "--turn-uri", badURI, "--turn-secret-stdin")
 		if code == 0 {
 			t.Fatalf("lend setup --turn-uri %q succeeded, want error (out=%s)", badURI, out)
 		}
 		assertNoSentinels("invalid_"+badURI, out, errOut)
+	}
+
+	// G4S1-F1: --turn-secret-stdin MUST fail closed when stdin is an interactive TTY
+	// (preventing echoing shared secrets into terminal history/scrollback).
+	{
+		var out, errBuf bytes.Buffer
+		code := cli.Execute(cli.Build(), cli.Process{
+			Argv0: "device-slot",
+			Args:  []string{"--json", "lend", "setup", "--turn-uri", turnURISentinel, "--turn-secret-stdin"},
+			Streams: envelope.Streams{
+				In:    strings.NewReader(turnSecretSentinel + "\n"),
+				InTTY: true,
+				Out:   &out,
+				Err:   &errBuf,
+			},
+			Getenv: func(k string) string {
+				if k == "DEVICE_SLOT_STATE_DIR" {
+					return stateDir
+				}
+				return ""
+			},
+			Home: stateDir,
+		})
+		if code != envelope.ExitCode(envelope.CodeUsageError) {
+			t.Fatalf("TTY --turn-secret-stdin exit code = %d, want usage_error (%d); out=%s err=%s",
+				code, envelope.ExitCode(envelope.CodeUsageError), out.String(), errBuf.String())
+		}
+		assertNoSentinels("tty_turn_secret_stdin", out.String(), errBuf.String())
 	}
 
 	// Missing secret when none persisted fails closed.

@@ -3,6 +3,7 @@ package p2p_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -43,36 +44,42 @@ type inspectingTURNServerConn struct {
 	allocateRequests   atomic.Int64
 	createPermRequests atomic.Int64
 	privatePermSeen    atomic.Int64
+	dropCreatePerm     atomic.Bool
 }
 
 func (c *inspectingTURNServerConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(p)
-	if err == nil && n >= 20 && (p[0]&0xC0) == 0 && binary.BigEndian.Uint32(p[4:8]) == 0x2112A442 {
-		var msg stun.Message
-		msg.Raw = append([]byte(nil), p[:n]...)
-		if msg.Decode() == nil {
-			if msg.Type.Method == stun.MethodAllocate && msg.Type.Class == stun.ClassRequest {
-				c.allocateRequests.Add(1)
-			}
-			if msg.Type.Method == stun.MethodCreatePermission || msg.Type.Method == stun.MethodChannelBind || msg.Type.Method == stun.MethodSend {
-				if msg.Type.Method == stun.MethodCreatePermission && msg.Type.Class == stun.ClassRequest {
-					c.createPermRequests.Add(1)
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(p)
+		if err == nil && n >= 20 && (p[0]&0xC0) == 0 && binary.BigEndian.Uint32(p[4:8]) == 0x2112A442 {
+			var msg stun.Message
+			msg.Raw = append([]byte(nil), p[:n]...)
+			if msg.Decode() == nil {
+				if msg.Type.Method == stun.MethodAllocate && msg.Type.Class == stun.ClassRequest {
+					c.allocateRequests.Add(1)
 				}
-				for _, a := range msg.Attributes {
-					if a.Type == stun.AttrXORPeerAddress && len(a.Value) == 8 && a.Value[1] == 0x01 {
-						ipBits := binary.BigEndian.Uint32(a.Value[4:8]) ^ 0x2112A442
-						var ipBytes [4]byte
-						binary.BigEndian.PutUint32(ipBytes[:], ipBits)
-						peerIP := netip.AddrFrom4(ipBytes)
-						if !p2p.IsPublicRoutableIPv4(peerIP) {
-							c.privatePermSeen.Add(1)
+				if msg.Type.Method == stun.MethodCreatePermission || msg.Type.Method == stun.MethodChannelBind || msg.Type.Method == stun.MethodSend {
+					if msg.Type.Method == stun.MethodCreatePermission && msg.Type.Class == stun.ClassRequest {
+						c.createPermRequests.Add(1)
+						if c.dropCreatePerm.Load() {
+							continue
+						}
+					}
+					for _, a := range msg.Attributes {
+						if a.Type == stun.AttrXORPeerAddress && len(a.Value) == 8 && a.Value[1] == 0x01 {
+							ipBits := binary.BigEndian.Uint32(a.Value[4:8]) ^ 0x2112A442
+							var ipBytes [4]byte
+							binary.BigEndian.PutUint32(ipBytes[:], ipBits)
+							peerIP := netip.AddrFrom4(ipBytes)
+							if !p2p.IsPublicRoutableIPv4(peerIP) {
+								c.privatePermSeen.Add(1)
+							}
 						}
 					}
 				}
 			}
 		}
+		return n, addr, err
 	}
-	return n, addr, err
 }
 
 type inProcessTURNServer struct {
@@ -434,8 +441,8 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 			STUN:              &ownerSTUN,
 			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 			TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-			TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
-				return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+			TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+				return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 			},
 			Direct: hostProv,
 			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
@@ -711,8 +718,8 @@ func TestTurnUDPWSFallbacksAndPublicHostNoSTUN(t *testing.T) {
 				STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 				STUNGatherTimeout: 400 * time.Millisecond,
 				TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-				TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
-					return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+				TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+					return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 				},
 				DirectWaitCap: 12 * time.Second,
 				LeaseDL:       bp.leaseDL,
@@ -835,9 +842,9 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 				Direct:            hostProv,
 				STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 				TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-				TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
+				TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
 					credReads.Add(1)
-					return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+					return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 				},
 				LeaseDL: bp.leaseDL,
 				CtlDL:   bp.ctlDL,
@@ -905,9 +912,9 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 				Direct:            hostProv,
 				STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 				TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-				TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
+				TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
 					credReads.Add(1)
-					return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+					return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 				},
 				LeaseDL: bp.leaseDL,
 				CtlDL:   bp.ctlDL,
@@ -1003,8 +1010,8 @@ func TestTurnUDPInvalidPeerPinAbortsNeverDowngrades(t *testing.T) {
 			Direct:            hostProv,
 			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 			TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-			TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
-				return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+			TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+				return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 			},
 			DirectWaitCap: 10 * time.Second,
 			LeaseDL:       bp.leaseDL,
@@ -1138,8 +1145,8 @@ func TestTurnUDPS2EvidenceLANAllocCountAndLateDirectRace(t *testing.T) {
 				DataDialer:        bp.dataDialer,
 				Direct:            hostProv,
 				TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-				TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
-					return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+				TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+					return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 				},
 				LeaseDL: bp.leaseDL,
 				CtlDL:   bp.ctlDL,
@@ -1227,8 +1234,8 @@ func TestTurnUDPS2EvidenceLANAllocCountAndLateDirectRace(t *testing.T) {
 					Direct:            hostProv,
 					STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 					TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
-					TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
-						return lend.DeriveTURNRESTCredential(turnSecret, now, lend.DefaultTURNCredentialTTL)
+					TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+						return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
 					},
 					LeaseDL: bp.leaseDL,
 					CtlDL:   bp.ctlDL,
@@ -1378,8 +1385,8 @@ func TestTurnUDPZeroSecretAuditAllOutputs(t *testing.T) {
 			STUN:              &ownerSTUN,
 			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
 			TURNURI:           fmt.Sprintf("turn:%s:%d", turnHostSentinel, turnPort),
-			TURNCredential: func(now time.Time) (lend.TURNCredential, error) {
-				c, cerr := lend.DeriveTURNRESTCredential(turnSecretSentinel, now, lend.DefaultTURNCredentialTTL)
+			TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+				c, cerr := lend.DeriveTURNRESTCredential(turnSecretSentinel, now, ttl)
 				if cerr == nil {
 					credMu.Lock()
 					derivedCred = c
@@ -1540,5 +1547,631 @@ func TestTurnUDPZeroSecretAuditAllOutputs(t *testing.T) {
 		if m := ipv4Re.FindString(body); m != "" {
 			t.Errorf("%s leaked IPv4 address %q:\n%s", name, m, body)
 		}
+	}
+}
+
+// --- Regression tests for Goal 04 Codex review findings (G4S1-F3, F4, F8, F9, F10) ---
+
+func blockDirectWANFilter(c vnet.Chunk) bool {
+	src := c.SourceAddr().String()
+	dst := c.DestinationAddr().String()
+	if (strings.HasPrefix(src, "198.51.100.10:") || strings.HasPrefix(src, "198.51.100.11:")) &&
+		strings.HasPrefix(dst, "198.51.100.20:") {
+		return false
+	}
+	if strings.HasPrefix(src, "198.51.100.20:") &&
+		(strings.HasPrefix(dst, "198.51.100.10:") || strings.HasPrefix(dst, "198.51.100.11:")) {
+		return false
+	}
+	return true
+}
+
+func TestTurnUDPCreatePermissionDroppedNeverStallsLANOrCancel(t *testing.T) {
+	// G4S1-F3: When TURN Allocate succeeds but the TURN server drops all
+	// CreatePermission requests, pion/turn's synchronous CreatePermission loop
+	// must NOT stall LAN ICE or hang agent.Close() for 25 s, and Refresh(0)
+	// must still free the allocation cleanly.
+	const (
+		turnSecret = "g4s1-f3-perm-drop-secret"
+		turnIP     = "198.51.100.50"
+		turnPort   = 3478
+		stunIP     = "198.51.100.30"
+		stunPort   = 3478
+	)
+
+	t.Run("lan_direct_not_stalled", func(t *testing.T) {
+		wan, err := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR:          "198.51.100.0/24",
+			LoggerFactory: testNoopLoggerFactory{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lanRouter, err := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR:          "10.55.0.0/24",
+			StaticIPs:     []string{"198.51.100.20"},
+			NATType:       &vnet.NATType{MappingBehavior: vnet.EndpointIndependent, FilteringBehavior: vnet.EndpointIndependent},
+			LoggerFactory: testNoopLoggerFactory{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wan.AddRouter(lanRouter); err != nil {
+			t.Fatal(err)
+		}
+		rawCaller, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.55.0.2"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawHost, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.55.0.3"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lanRouter.AddNet(rawCaller); err != nil {
+			t.Fatal(err)
+		}
+		if err := lanRouter.AddNet(rawHost); err != nil {
+			t.Fatal(err)
+		}
+		rawTurn, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{turnIP}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wan.AddNet(rawTurn); err != nil {
+			t.Fatal(err)
+		}
+		if err := wan.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = wan.Stop() })
+
+		turnSrv := startInProcessVNetTURNServer(t, wrapEphemeralVNet(rawTurn), turnIP, turnPort, turnSecret)
+		turnSrv.conn.dropCreatePerm.Store(true)
+
+		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, true, true)
+		if cerr != nil || herr != nil {
+			t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		callerProv := makeVNetProvider(wrapEphemeralVNet(rawCaller), nil)
+		hostProv := makeVNetProvider(wrapEphemeralVNet(rawHost), nil)
+
+		type hRes struct {
+			res lend.HostNegotiateResult
+			err error
+		}
+		start := time.Now()
+		hCh := make(chan hRes, 1)
+		go func() {
+			r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:              bp.hostBoot,
+				HostPriv:          bp.hostPriv,
+				HostEphPriv:       bp.hostEphPriv,
+				ExpectedCallerPub: bp.callerSecret.CallerPriv.Public().(ed25519.PublicKey),
+				DataDialer:        bp.dataDialer,
+				Direct:            hostProv,
+				TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
+				TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+					return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
+				},
+				DirectWaitCap: 5 * time.Second,
+				LeaseDL:       bp.leaseDL,
+				CtlDL:         bp.ctlDL,
+			})
+			hCh <- hRes{res: r, err: err}
+		}()
+
+		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:          bp.callerBoot,
+			Secret:        bp.callerSecret,
+			DataDialer:    bp.dataDialer,
+			Direct:        callerProv,
+			DirectTimeout: 4 * time.Second,
+			LeaseDL:       bp.leaseDL,
+			CtlDL:         bp.ctlDL,
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("LAN NegotiateCallerSession with dropped TURN CreatePermission failed: %v", err)
+		}
+		if cSess.Path() != tunnel.PathDirectLAN {
+			t.Fatalf("path = %q, want direct_lan", cSess.Path())
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("LAN direct stalled by dropped TURN CreatePermission: elapsed=%v", elapsed)
+		}
+		_ = cSess.Close()
+		ho := <-hCh
+		if ho.err != nil {
+			t.Fatalf("Host negotiate failed: %v", ho.err)
+		}
+		if ho.res.Session != nil {
+			_ = ho.res.Session.Close()
+		}
+		turnSrv.WaitActiveAllocationsZero(t, 3*time.Second)
+	})
+
+	t.Run("cancel_and_close_within_budget", func(t *testing.T) {
+		topo := buildVNetTURNTopology(t, 5*time.Millisecond, false, blockDirectWANFilter)
+		startVNetSTUNResponder(t, topo.stunNet, stunIP, stunPort)
+		turnSrv := startInProcessVNetTURNServer(t, topo.turnNet, turnIP, turnPort, turnSecret)
+		turnSrv.conn.dropCreatePerm.Store(true)
+
+		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, true, true)
+		if cerr != nil || herr != nil {
+			t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		callerProv := makeVNetProvider(topo.callerNet, nil)
+		hostProv := makeVNetProvider(topo.hostNet, nil)
+
+		type hRes struct {
+			res lend.HostNegotiateResult
+			err error
+		}
+		start := time.Now()
+		hCh := make(chan hRes, 1)
+		go func() {
+			r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+				Boot:              bp.hostBoot,
+				HostPriv:          bp.hostPriv,
+				HostEphPriv:       bp.hostEphPriv,
+				ExpectedCallerPub: bp.callerSecret.CallerPriv.Public().(ed25519.PublicKey),
+				DataDialer:        bp.dataDialer,
+				Direct:            hostProv,
+				STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+				STUNGatherTimeout: 400 * time.Millisecond,
+				TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
+				TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+					return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
+				},
+				DirectWaitCap: 6 * time.Second,
+				LeaseDL:       bp.leaseDL,
+				CtlDL:         bp.ctlDL,
+			})
+			hCh <- hRes{res: r, err: err}
+		}()
+
+		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:              bp.callerBoot,
+			Secret:            bp.callerSecret,
+			DataDialer:        bp.dataDialer,
+			Direct:            callerProv,
+			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+			STUNGatherTimeout: 400 * time.Millisecond,
+			DirectTimeout:     1500 * time.Millisecond,
+			LeaseDL:           bp.leaseDL,
+			CtlDL:             bp.ctlDL,
+		})
+		if err != nil {
+			t.Fatalf("NegotiateCallerSession fallback failed: %v", err)
+		}
+		if cSess.Path() != tunnel.PathRelay {
+			t.Fatalf("path = %q, want relay", cSess.Path())
+		}
+		ho := <-hCh
+		elapsed := time.Since(start)
+		_ = cSess.Close()
+		if ho.res.Session != nil {
+			_ = ho.res.Session.Close()
+		}
+		if ho.err != nil {
+			t.Fatalf("NegotiateHostSession fallback failed: %v", ho.err)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("teardown/fallback stalled under dropped CreatePermission: elapsed=%v", elapsed)
+		}
+		if turnSrv.conn.createPermRequests.Load() == 0 {
+			t.Fatal("expected at least 1 CreatePermission request to hit the dropping TURN server")
+		}
+		turnSrv.WaitActiveAllocationsZero(t, 3*time.Second)
+	})
+}
+
+func TestTurnUDPSharedSTUNAndTURNHostPort(t *testing.T) {
+	// G4S1-F8: Standard coturn deployment where STUN and TURN share the exact
+	// same hostname and port (coturn.example.test:3478).
+	const (
+		turnSecret = "g4s1-f8-shared-coturn-secret"
+		coturnHost = "coturn.example.test"
+		coturnIP   = "198.51.100.50"
+		coturnPort = 3478
+	)
+	topo := buildVNetTURNTopology(t, 5*time.Millisecond, false, blockDirectWANFilter)
+	// pion/turn/v5 serves both STUN Binding and TURN Allocate on the same UDP port.
+	turnSrv := startInProcessVNetTURNServer(t, topo.turnNet, coturnIP, coturnPort, turnSecret)
+
+	lookup := func(_ context.Context, _ string, host string) ([]net.IP, error) {
+		if host == coturnHost {
+			return []net.IP{net.ParseIP(coturnIP)}, nil
+		}
+		return nil, fmt.Errorf("unexpected host %q", host)
+	}
+
+	bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, true, true)
+	if cerr != nil || herr != nil {
+		t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	callerProv := makeVNetProvider(topo.callerNet, lookup)
+	hostProv := makeVNetProvider(topo.hostNet, lookup)
+
+	type hRes struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hCh := make(chan hRes, 1)
+	go func() {
+		r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              bp.hostBoot,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEphPriv,
+			ExpectedCallerPub: bp.callerSecret.CallerPriv.Public().(ed25519.PublicKey),
+			DataDialer:        bp.dataDialer,
+			Direct:            hostProv,
+			STUNURI:           fmt.Sprintf("stun:%s:%d", coturnHost, coturnPort),
+			TURNURI:           fmt.Sprintf("turn:%s:%d", coturnHost, coturnPort),
+			TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+				return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
+			},
+			DirectWaitCap: 10 * time.Second,
+			LeaseDL:       bp.leaseDL,
+			CtlDL:         bp.ctlDL,
+		})
+		hCh <- hRes{res: r, err: err}
+	}()
+
+	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot:          bp.callerBoot,
+		Secret:        bp.callerSecret,
+		DataDialer:    bp.dataDialer,
+		Direct:        callerProv,
+		STUNURI:       fmt.Sprintf("stun:%s:%d", coturnHost, coturnPort),
+		DirectTimeout: 6 * time.Second,
+		LeaseDL:       bp.leaseDL,
+		CtlDL:         bp.ctlDL,
+	})
+	if err != nil {
+		t.Fatalf("NegotiateCallerSession with shared STUN+TURN host:port failed: %v", err)
+	}
+	if cSess.Path() != tunnel.PathTurnUDP {
+		t.Fatalf("path = %q, want turn_udp", cSess.Path())
+	}
+	_ = cSess.Close()
+	ho := <-hCh
+	if ho.err != nil {
+		t.Fatalf("NegotiateHostSession failed: %v", ho.err)
+	}
+	if ho.res.Session != nil {
+		_ = ho.res.Session.Close()
+	}
+	turnSrv.WaitActiveAllocationsZero(t, 3*time.Second)
+}
+
+func TestTurnUDPForcedDirectCallerRejectsRemoteRelay(t *testing.T) {
+	// G4S1-F9: Under forced TransportDirect, Caller MUST reject any remote
+	// `typ relay` candidate advertised by the peer and never commit turn_udp.
+	topo := buildVNetTURNTopology(t, 5*time.Millisecond, true, blockDirectWANFilter)
+	bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportDirect, lend.TransportDirect, false, false)
+	if cerr != nil || herr != nil {
+		t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	var callerMetrics p2p.DirectAttemptMetrics
+	callerProv := makeVNetProvider(topo.callerNet, nil)
+	callerProv.OnAttemptMetrics = func(_ string, m p2p.DirectAttemptMetrics) {
+		callerMetrics = m
+	}
+
+	// Peer injects a valid public typ relay candidate directly on /v1/lend.
+	go func() {
+		_ = bp.hostBoot.Signaling.SendCandidates(ctx, lend.PathCandidates{
+			Attempt: 1,
+			Ufrag:   "hostufrag1234",
+			Pwd:     "hostpassword1234567890abcd",
+			Candidates: []string{
+				"candidate:1 1 udp 16777215 198.51.100.50 50123 typ relay raddr 0.0.0.0 rport 9",
+			},
+			Complete: true,
+		})
+	}()
+
+	res, err := callerProv.EstablishCaller(ctx, lend.DirectAttemptParams{
+		Token:           bp.callerBoot.Token,
+		Signaling:       bp.callerBoot.Signaling,
+		SignalingCtx:    ctx,
+		Ticket:          bp.callerBoot.Grant.Ticket,
+		ExpectedHostPub: bp.callerBoot.Grant.HostPubKey,
+		CallerPriv:      bp.callerSecret.CallerPriv,
+		CallerDataPriv:  bp.callerSecret.CallerDataPriv,
+		DirectTimeout:   2 * time.Second,
+		Epoch:           1,
+	})
+	if res != nil && res.Session != nil {
+		_ = res.Session.Close()
+		t.Fatalf("forced direct Caller unexpectedly established session on path %q", res.Session.Path())
+	}
+	if err == nil {
+		t.Fatal("expected forced direct Caller to fail when peer only offers typ relay")
+	}
+	if callerMetrics.Accepted.IPv4Relay != 0 {
+		t.Fatalf("forced direct Caller accepted %d relay candidates, want 0", callerMetrics.Accepted.IPv4Relay)
+	}
+	if fb, ok := lend.AsDirectFallbackError(err); !ok || fb.Reason != tunnel.FallbackNoCandidates {
+		t.Fatalf("expected no_candidates after rejecting relay under forced direct, got err=%v", err)
+	}
+}
+
+type delayWave2PipeConn struct {
+	net.Conn
+	delayActive atomic.Bool
+	delay       time.Duration
+}
+
+func (c *delayWave2PipeConn) Read(p []byte) (int, error) {
+	if c.delayActive.Load() {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Read(p)
+}
+
+func TestTurnUDPUDPBeforeWave2WSOrderingStillCommitsTurnUDP(t *testing.T) {
+	// G4S1-F4: Even when Host's TURN UDP STUN check arrives at Caller BEFORE
+	// Host's Wave 2 WS candidate arrives (so Caller initially observes prflx),
+	// Caller's post-QUIC recheckPath MUST classify turn_udp so Commit matches Host.
+	const (
+		turnSecret = "g4s1-f4-udp-before-ws-secret"
+		stunIP     = "198.51.100.30"
+		stunPort   = 3478
+		turnIP     = "198.51.100.50"
+		turnPort   = 3478
+	)
+	topo := buildVNetTURNTopology(t, 5*time.Millisecond, false, blockDirectWANFilter)
+	startVNetSTUNResponder(t, topo.stunNet, stunIP, stunPort)
+	turnSrv := startInProcessVNetTURNServer(t, topo.turnNet, turnIP, turnPort, turnSecret)
+
+	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(bs.Handler())
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = bs.Close(cctx)
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	brokerURL := ts.URL + "/slot"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC()
+	sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell true", lend.CallerOfferOptions{
+		Transport: lend.TransportAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawC1, c2 := newBufferedTestPipe()
+	c1 := &delayWave2PipeConn{Conn: rawC1, delay: 120 * time.Millisecond}
+	type cRes struct {
+		boot *lend.BootstrapResult
+		err  error
+	}
+	cCh := make(chan cRes, 1)
+	go func() {
+		b, _, berr := offer.ServeBootstrapConnWithSignaling(ctx, c1, func() { _ = c1.Close() })
+		cCh <- cRes{boot: b, err: berr}
+	}()
+
+	var (
+		hostPriv    ed25519.PrivateKey
+		hostEphPriv *ecdh.PrivateKey
+	)
+	oSTUN := true
+	hBoot, err := lend.RunProviderBootstrapWithSignaling(ctx, c2, sec.Invitation(), lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+		g, hp, hep, gerr := lend.BuildSignedGrant(req, lend.GrantSpec{
+			Slot:           "R3CT-G4F4",
+			Serial:         "R3CT-G4F4",
+			Executor:       "lend",
+			LeaseID:        "sl-g4f4-01",
+			Fence:          7,
+			Rights:         lend.RightsDebug,
+			TTL:            2 * time.Minute,
+			IssuedAt:       now,
+			OwnerTransport: lend.TransportAuto,
+			OwnerSTUN:      &oSTUN,
+		})
+		if gerr != nil {
+			return lend.ProviderDecision{}, gerr
+		}
+		hostPriv = hp
+		hostEphPriv = hep
+		return lend.ProviderDecision{Grant: g}, nil
+	})
+	if err != nil {
+		t.Fatalf("RunProviderBootstrapWithSignaling: %v", err)
+	}
+	defer hBoot.Signaling.Close()
+	cr := <-cCh
+	if cr.err != nil {
+		t.Fatalf("ServeBootstrapConnWithSignaling: %v", cr.err)
+	}
+	defer cr.boot.Signaling.Close()
+
+	// Enable read delay on Caller's signaling pipe AFTER bootstrap completes so
+	// Host's TURN UDP STUN checks race ahead of Host's Wave 2 WS frame.
+	c1.delayActive.Store(true)
+
+	dataDialer, err := lend.NewLendDataDialer(brokerURL, hBoot.Grant.DataRouteID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk := cr.boot.Grant.Ticket
+	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, time.Unix(tk.ExpiresAtUnix, 0).UTC(), 2*time.Minute, nil, nil)
+	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
+
+	callerProv := makeVNetProvider(topo.callerNet, nil)
+	callerProv.RelayAcceptanceMinWaitOverride = 50 * time.Millisecond
+	hostProv := makeVNetProvider(topo.hostNet, nil)
+	hostProv.RelayAcceptanceMinWaitOverride = 50 * time.Millisecond
+
+	type hRes struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hCh := make(chan hRes, 1)
+	go func() {
+		r, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              hBoot,
+			HostPriv:          hostPriv,
+			HostEphPriv:       hostEphPriv,
+			ExpectedCallerPub: sec.CallerPriv.Public().(ed25519.PublicKey),
+			DataDialer:        dataDialer,
+			Direct:            hostProv,
+			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+			TURNURI:           fmt.Sprintf("turn:%s:%d", turnIP, turnPort),
+			TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+				return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
+			},
+			DirectWaitCap: 10 * time.Second,
+			LeaseDL:       leaseDL,
+			CtlDL:         ctlDL,
+		})
+		hCh <- hRes{res: r, err: herr}
+	}()
+
+	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot:          cr.boot,
+		Secret:        sec,
+		DataDialer:    dataDialer,
+		Direct:        callerProv,
+		STUNURI:       fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+		DirectTimeout: 6 * time.Second,
+		LeaseDL:       leaseDL,
+		CtlDL:         ctlDL,
+	})
+	if err != nil {
+		t.Fatalf("NegotiateCallerSession under delayed Wave 2 failed: %v", err)
+	}
+	if cSess.Path() != tunnel.PathTurnUDP {
+		t.Fatalf("caller path = %q, want turn_udp", cSess.Path())
+	}
+	_ = cSess.Close()
+	ho := <-hCh
+	if ho.err != nil {
+		t.Fatalf("NegotiateHostSession under delayed Wave 2 failed: %v", ho.err)
+	}
+	if ho.res.Session != nil {
+		if ho.res.Session.Path() != tunnel.PathTurnUDP {
+			t.Fatalf("host path = %q, want turn_udp", ho.res.Session.Path())
+		}
+		_ = ho.res.Session.Close()
+	}
+	turnSrv.WaitActiveAllocationsZero(t, 3*time.Second)
+}
+
+func TestTurnUDPOwnerRecordsTurnUnreachableWhenCancelledByCaller(t *testing.T) {
+	// G4S1-F10: When Owner's TURN DNS/allocation fails and Caller times out
+	// direct and sends path_choose{relay} (cancelling Owner's EstablishHost),
+	// OwnerAttribution MUST still record FallbackTURNUnreachable.
+	const (
+		turnSecret = "g4s1-f10-denied-turn-secret"
+		stunIP     = "198.51.100.30"
+		stunPort   = 3478
+		turnHost   = "turn-denied.example.test"
+	)
+	topo := buildVNetTURNTopology(t, 5*time.Millisecond, false, blockDirectWANFilter)
+	startVNetSTUNResponder(t, topo.stunNet, stunIP, stunPort)
+
+	lookup := func(_ context.Context, _ string, host string) ([]net.IP, error) {
+		if host == turnHost {
+			// Denied Fake-IP range -> TURN DNS refusal.
+			return []net.IP{net.IPv4(198, 18, 0, 5)}, nil
+		}
+		return nil, fmt.Errorf("unexpected host %q", host)
+	}
+
+	bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, true, true)
+	if cerr != nil || herr != nil {
+		t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	callerProv := makeVNetProvider(topo.callerNet, nil)
+	hostProv := makeVNetProvider(topo.hostNet, lookup)
+
+	type hRes struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hCh := make(chan hRes, 1)
+	go func() {
+		r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              bp.hostBoot,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEphPriv,
+			ExpectedCallerPub: bp.callerSecret.CallerPriv.Public().(ed25519.PublicKey),
+			DataDialer:        bp.dataDialer,
+			Direct:            hostProv,
+			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+			STUNGatherTimeout: 400 * time.Millisecond,
+			TURNURI:           fmt.Sprintf("turn:%s:3478", turnHost),
+			TURNCredential: func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+				return lend.DeriveTURNRESTCredential(turnSecret, now, ttl)
+			},
+			DirectWaitCap: 8 * time.Second,
+			LeaseDL:       bp.leaseDL,
+			CtlDL:         bp.ctlDL,
+		})
+		hCh <- hRes{res: r, err: err}
+	}()
+
+	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot:              bp.callerBoot,
+		Secret:            bp.callerSecret,
+		DataDialer:        bp.dataDialer,
+		Direct:            callerProv,
+		STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+		STUNGatherTimeout: 400 * time.Millisecond,
+		DirectTimeout:     1200 * time.Millisecond,
+		LeaseDL:           bp.leaseDL,
+		CtlDL:             bp.ctlDL,
+	})
+	if err != nil {
+		t.Fatalf("NegotiateCallerSession fallback failed: %v", err)
+	}
+	if cSess.Path() != tunnel.PathRelay {
+		t.Fatalf("path = %q, want relay", cSess.Path())
+	}
+	ho := <-hCh
+	_ = cSess.Close()
+	if ho.res.Session != nil {
+		_ = ho.res.Session.Close()
+	}
+	if ho.err != nil {
+		t.Fatalf("NegotiateHostSession fallback failed: %v", ho.err)
+	}
+	if ho.res.OwnerAttribution == nil {
+		t.Fatal("expected non-nil OwnerAttribution on relay fallback")
+	}
+	if ho.res.OwnerAttribution.FallbackReason != tunnel.FallbackTURNUnreachable {
+		t.Fatalf("OwnerAttribution.FallbackReason = %q, want turn_unreachable", ho.res.OwnerAttribution.FallbackReason)
 	}
 }
