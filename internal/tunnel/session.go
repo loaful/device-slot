@@ -1320,6 +1320,13 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		return nil, err
 	}
 
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+	if r.ctx != nil {
+		stopOnSession := context.AfterFunc(r.ctx, cancelDial)
+		defer stopOnSession()
+	}
+
 	var (
 		videoEnc *EncryptedConn
 		inputEnc *EncryptedConn
@@ -1330,7 +1337,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		if sm == nil {
 			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "session does not support direct QUIC screen streams")
 		}
-		videoEnc, inputEnc, err = sm.OpenScreenStreams(ctx, resp.ScreenGen)
+		videoEnc, inputEnc, err = sm.OpenScreenStreams(dialCtx, resp.ScreenGen)
 		if err != nil {
 			return nil, err
 		}
@@ -1342,7 +1349,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		if r.nowFn != nil {
 			now = r.nowFn()
 		}
-		enc, derr := DialCallerScreenLane(ctx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
+		enc, derr := DialCallerScreenLane(dialCtx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
 		if derr != nil {
 			return nil, derr
 		}
