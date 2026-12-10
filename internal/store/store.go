@@ -781,18 +781,27 @@ func reapOrphanControlSockets(stateDir string, liveIDs map[string]bool) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if e.Type()&os.ModeSymlink != 0 || e.IsDir() || !strings.HasSuffix(name, ".sock") {
+		if e.Type()&os.ModeSymlink != 0 || e.IsDir() {
 			continue
 		}
-		leaseID := strings.TrimSuffix(name, ".sock")
+		var leaseID string
+		switch {
+		case strings.HasSuffix(name, ".json"):
+			leaseID = strings.TrimSuffix(name, ".json")
+		case strings.HasSuffix(name, ".sock"):
+			leaseID = strings.TrimSuffix(name, ".sock")
+		default:
+			continue
+		}
 		if !strings.HasPrefix(leaseID, "sl-") || sanitize.Check(sanitize.ID, leaseID) != "" {
 			continue
 		}
 		if liveIDs[leaseID] {
 			continue
 		}
-		_ = os.Remove(filepath.Join(cdir, name))
+		_ = RemoveLeaseControlSocket(stateDir, leaseID)
 	}
+	_ = os.Remove(cdir)
 }
 
 // ReadEffectiveCleanupPending returns the union of persisted cleanup_pending

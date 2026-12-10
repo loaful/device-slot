@@ -43,6 +43,9 @@ func shortWorkerDir(t *testing.T, prefix string) string {
 // transitively free of TCP listeners for archtest).
 type testControlServer struct {
 	sockPath  string
+	tmpDir    string
+	ptrDir    string
+	ptrPath   string
 	leaseID   string
 	fence     uint64
 	onRevoke  func(envelope.Code) error
@@ -53,18 +56,36 @@ type testControlServer struct {
 
 func startTestControl(stateDir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
 	ctlDir := store.ControlSocketDir(stateDir)
-	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+	ptrPath := store.LeaseControlPointerFile(stateDir, leaseID)
+	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, leaseID, "", store.ControlTempPrefix, nil); err != nil {
 		return nil, err
 	}
-	sockPath := store.LeaseControlSocket(stateDir, leaseID)
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	tmpDir, err := os.MkdirTemp("/tmp", store.ControlTempPrefix+"*")
 	if err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(tmpDir, 0o700)
+	sockPath := filepath.Join(tmpDir, store.ControlSocketFilename)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		_ = os.Remove(tmpDir)
+		return nil, err
+	}
 	_ = os.Chmod(sockPath, 0o600)
+	if err := store.WriteControlPointerAtomic(ctlDir, filepath.Base(ptrPath), store.ControlPointer{
+		Socket:  sockPath,
+		LeaseID: leaseID,
+	}); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		_ = os.Remove(tmpDir)
+		return nil, err
+	}
 	cs := &testControlServer{
 		sockPath: sockPath,
+		tmpDir:   tmpDir,
+		ptrDir:   ctlDir,
+		ptrPath:  ptrPath,
 		leaseID:  leaseID,
 		fence:    fence,
 		onRevoke: onRevoke,
@@ -111,18 +132,26 @@ func startTestControl(stateDir, leaseID string, fence uint64, onRevoke func(enve
 	return cs, nil
 }
 
+func (c *testControlServer) SocketPath() string { return c.sockPath }
+
 func (c *testControlServer) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		err = c.ln.Close()
 		_ = os.Remove(c.sockPath)
+		_ = os.Remove(c.tmpDir)
 		c.wg.Wait()
+		store.RemoveControlPointerIfMatches(c.ptrDir, c.ptrPath, c.sockPath)
 	})
 	return err
 }
 
 func requestTestControlRevoke(stateDir, leaseID string, fence uint64, reason envelope.Code) error {
-	conn, err := net.DialTimeout("unix", store.LeaseControlSocket(stateDir, leaseID), 2*time.Second)
+	sockPath, err := store.ResolveLeaseControlSocket(stateDir, leaseID)
+	if err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
 	if err != nil {
 		return err
 	}
