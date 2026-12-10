@@ -31,7 +31,9 @@ import {
 } from "./wire.js";
 import {
   AndroidKey,
+  MAX_SCROLL,
   MAX_TEXT_BYTES,
+  WHEEL_PIXELS_PER_UNIT,
   fitScreen,
   formatRemaining,
   mapKeyboardEvent,
@@ -49,6 +51,18 @@ interface PendingMarkerWaiter {
   resolve: (obs: MarkerObservation) => void;
   reject: (err: Error) => void;
   timer: number;
+}
+
+interface DevicePoint {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  epoch: number;
+}
+
+interface PendingTouchMove extends DevicePoint {
+  wirePointerId: bigint;
 }
 
 function matchesFilter(rgb: [number, number, number], f: PixelFilter): boolean {
@@ -297,6 +311,7 @@ class ReferenceScreenConsumer {
   #rafCallbacks = 0;
   #echoRttMs: number | null = null;
   #lastPixelRGB: [number, number, number] | null = null;
+  #pixelDirty = false;
   #lastPointerDownAt: number | null = null;
   #pointerDownSeq = 0;
   #lastFramePresentedAt: number | null = null;
@@ -306,6 +321,11 @@ class ReferenceScreenConsumer {
   #waiters: PendingMarkerWaiter[] = [];
   #closed = false;
   #statusEl: HTMLElement | null;
+  #statusDirty = false;
+  #statusRafId: number | null = null;
+  #pointerMoveRafId: number | null = null;
+  #wheelRafId: number | null = null;
+  #resetInputState: (() => void) | null = null;
   /** Called after every state change the UI shell may render. */
   onChange: (() => void) | null = null;
 
@@ -321,10 +341,13 @@ class ReferenceScreenConsumer {
     }
 
     this.#probeCanvas = document.createElement("canvas");
+    this.#probeCanvas.width = 1;
+    this.#probeCanvas.height = 1;
     const probeCtx = this.#probeCanvas.getContext("2d", { willReadFrequently: true });
     if (!probeCtx) {
       throw new Error("failed to create 2D probe canvas context");
     }
+    probeCtx.globalCompositeOperation = "copy";
     this.#probeCtx = probeCtx;
 
     let renderer: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer;
@@ -369,7 +392,7 @@ class ReferenceScreenConsumer {
     this.#ws.binaryType = "arraybuffer";
     this.#ws.addEventListener("open", () => {
       this.#connected = true;
-      this.#updateStatus();
+      this.#scheduleStatusUpdate();
     });
     this.#ws.addEventListener("message", (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) {
@@ -387,7 +410,7 @@ class ReferenceScreenConsumer {
         p.reject(new Error("WebSocket closed before echo reply"));
       }
       this.#pendingEchoes.clear();
-      this.#updateStatus();
+      this.#flushStatusNow();
     });
 
     this.#creditTimer = window.setInterval(() => {
@@ -395,7 +418,13 @@ class ReferenceScreenConsumer {
     }, STANDALONE_CREDIT_INTERVAL_MS);
   }
 
-  getState(): ConsumerState {
+  getState(resolvePixel = true): ConsumerState {
+    if (
+      resolvePixel &&
+      (this.#pixelDirty || (this.#lastPixelRGB === null && this.#lastFramePresentedAt !== null))
+    ) {
+      this.#refreshCenterPixel();
+    }
     return {
       connected: this.#connected,
       rendererKind: this.#rendererKind,
@@ -480,34 +509,58 @@ class ReferenceScreenConsumer {
   }
 
   samplePixel(nx = 0.5, ny = 0.5): [number, number, number] | null {
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+    let src: CanvasImageSource;
     let srcW = 0;
     let srcH = 0;
     if (this.#videoEl) {
+      if (this.#videoEl.readyState < 2) return null;
       srcW = this.#videoEl.videoWidth;
       srcH = this.#videoEl.videoHeight;
-      if (srcW === 0 || srcH === 0) return null;
-      if (this.#probeCanvas.width !== srcW || this.#probeCanvas.height !== srcH) {
-        this.#probeCanvas.width = srcW;
-        this.#probeCanvas.height = srcH;
-      }
-      this.#probeCtx.drawImage(this.#videoEl, 0, 0, srcW, srcH);
+      if (srcW <= 0 || srcH <= 0) return null;
+      src = this.#videoEl;
     } else if (this.#displayEl instanceof HTMLCanvasElement) {
       srcW = this.#displayEl.width;
       srcH = this.#displayEl.height;
-      if (srcW === 0 || srcH === 0) return null;
-      if (this.#probeCanvas.width !== srcW || this.#probeCanvas.height !== srcH) {
-        this.#probeCanvas.width = srcW;
-        this.#probeCanvas.height = srcH;
-      }
-      this.#probeCtx.drawImage(this.#displayEl, 0, 0, srcW, srcH);
+      if (srcW <= 0 || srcH <= 0) return null;
+      src = this.#displayEl;
     } else {
       return null;
     }
 
+    if (this.#probeCanvas.width !== 1 || this.#probeCanvas.height !== 1) {
+      this.#probeCanvas.width = 1;
+      this.#probeCanvas.height = 1;
+      this.#probeCtx.globalCompositeOperation = "copy";
+    }
     const px = Math.min(srcW - 1, Math.max(0, Math.floor(nx * srcW)));
     const py = Math.min(srcH - 1, Math.max(0, Math.floor(ny * srcH)));
-    const data = this.#probeCtx.getImageData(px, py, 1, 1).data;
+    this.#probeCtx.drawImage(src, px, py, 1, 1, 0, 0, 1, 1);
+    const data = this.#probeCtx.getImageData(0, 0, 1, 1).data;
     return [data[0]!, data[1]!, data[2]!];
+  }
+
+  #hasPresentedFrameSource(): boolean {
+    if (this.#videoEl) {
+      return (
+        this.#videoEl.readyState >= 2 &&
+        this.#videoEl.videoWidth > 0 &&
+        this.#videoEl.videoHeight > 0
+      );
+    }
+    if (this.#displayEl instanceof HTMLCanvasElement) {
+      return this.#displayEl.width > 0 && this.#displayEl.height > 0;
+    }
+    return false;
+  }
+
+  #refreshCenterPixel(): [number, number, number] | null {
+    const rgb = this.samplePixel(0.5, 0.5);
+    if (rgb !== null) {
+      this.#lastPixelRGB = rgb;
+      this.#pixelDirty = false;
+    }
+    return rgb;
   }
 
   measureEcho(): Promise<{ nonce: string; rttMs: number }> {
@@ -543,6 +596,16 @@ class ReferenceScreenConsumer {
     if (this.#closed) return;
     this.#closed = true;
     window.clearInterval(this.#creditTimer);
+    this.#resetInputState?.();
+    if (this.#statusRafId !== null) {
+      window.cancelAnimationFrame(this.#statusRafId);
+      this.#statusRafId = null;
+    }
+    this.#statusDirty = false;
+    for (const [, p] of this.#pendingEchoes) {
+      p.reject(new Error("consumer closed"));
+    }
+    this.#pendingEchoes.clear();
     for (const w of this.#waiters) {
       window.clearTimeout(w.timer);
       w.reject(new Error("consumer closed"));
@@ -572,6 +635,9 @@ class ReferenceScreenConsumer {
       const timer = window.setTimeout(() => {
         const idx = this.#waiters.findIndex((w) => w.timer === timer);
         if (idx >= 0) this.#waiters.splice(idx, 1);
+        if (this.#pixelDirty || (this.#lastPixelRGB === null && this.#lastFramePresentedAt !== null)) {
+          this.#refreshCenterPixel();
+        }
         reject(
           new Error(
             `timed out waiting for pixel marker after ${timeoutMs}ms (lastRGB=${JSON.stringify(this.#lastPixelRGB)}, rvfc=${this.#videoFrameCallbacks}, raf=${this.#rafCallbacks})`,
@@ -619,12 +685,13 @@ class ReferenceScreenConsumer {
   }
 
   #onPresentedFrame(presentedAt: number, mediaTime: number | null, usedRVFC: boolean): void {
-    const center = this.samplePixel(0.5, 0.5);
-    if (!center) return;
-    this.#lastPixelRGB = center;
+    if (!this.#hasPresentedFrameSource()) return;
     this.#lastFramePresentedAt = presentedAt;
+    this.#pixelDirty = true;
 
     if (this.#waiters.length > 0) {
+      let centerSampled = false;
+      let center: [number, number, number] | null = null;
       const remaining: PendingMarkerWaiter[] = [];
       for (const w of this.#waiters) {
         if (w.requiredPointerDownSeq !== null) {
@@ -641,10 +708,18 @@ class ReferenceScreenConsumer {
           remaining.push(w);
           continue;
         }
-        const rgb =
-          w.filter.nx === undefined && w.filter.ny === undefined
-            ? center
-            : this.samplePixel(w.filter.nx ?? 0.5, w.filter.ny ?? 0.5);
+        const nx = w.filter.nx ?? 0.5;
+        const ny = w.filter.ny ?? 0.5;
+        let rgb: [number, number, number] | null;
+        if (nx === 0.5 && ny === 0.5) {
+          if (!centerSampled) {
+            center = this.#refreshCenterPixel();
+            centerSampled = true;
+          }
+          rgb = center;
+        } else {
+          rgb = this.samplePixel(nx, ny);
+        }
         if (rgb && matchesFilter(rgb, w.filter)) {
           window.clearTimeout(w.timer);
           w.resolve({
@@ -664,7 +739,7 @@ class ReferenceScreenConsumer {
       }
       this.#waiters = remaining;
     }
-    this.#updateStatus();
+    this.#scheduleStatusUpdate();
   }
 
   #onWireFrame(bytes: Uint8Array): void {
@@ -683,7 +758,7 @@ class ReferenceScreenConsumer {
           break;
         case "end":
           this.#end = decoded.value;
-          this.#updateStatus();
+          this.#flushStatusNow();
           break;
         default:
           break;
@@ -708,27 +783,29 @@ class ReferenceScreenConsumer {
       this.#subscribed = true;
       void this.#bootstrapStream();
     }
-    this.#updateStatus();
+    this.#scheduleStatusUpdate();
   }
 
   async #bootstrapStream(): Promise<void> {
     try {
+      if (this.#closed || this.#ws.readyState !== WebSocket.OPEN) return;
+      this.#ws.send(encodeControlRecord({ op: "stream" }));
+      if (this.#videoEl) {
+        void this.#videoEl.play().catch(() => {
+          // autoplay may already be playing
+        });
+      }
       const echo = await this.measureEcho();
       this.#echoRttMs = echo.rttMs;
-      if (this.#ws.readyState !== WebSocket.OPEN) return;
-      this.#ws.send(encodeControlRecord({ op: "stream" }));
+      if (this.#closed || this.#ws.readyState !== WebSocket.OPEN) return;
       this.#ws.send(
         encodeControlRecord({
           op: "credit",
           rtt_ms: Math.max(1, Math.round(echo.rttMs)),
         }),
       );
-      if (this.#videoEl) {
-        await this.#videoEl.play().catch(() => {
-          // autoplay may already be playing
-        });
-      }
     } catch (err) {
+      if (this.#closed || this.#end !== null) return;
       this.#recordError(err instanceof Error ? err.message : String(err));
     }
   }
@@ -756,8 +833,9 @@ class ReferenceScreenConsumer {
     this.#lastInputAck = serializeAck(ack);
     if (!ack.ok) {
       this.#recordError(`input ack failed (${ack.code ?? "unknown"}): ${ack.message ?? ""}`);
+      return;
     }
-    this.#updateStatus();
+    this.#scheduleStatusUpdate();
   }
 
   #flushStandaloneCredit(): void {
@@ -769,14 +847,34 @@ class ReferenceScreenConsumer {
   }
 
   #bindPointerInput(el: HTMLElement): void {
-    const activePointers = new Set<number>();
+    const lastSentCoords = new Map<number, { x: number; y: number; epoch: number }>();
+    const pendingMoves = new Map<number, PendingTouchMove>();
+    let pendingWheelDeltaX = 0;
+    let pendingWheelDeltaY = 0;
+    let pendingWheelPoint: DevicePoint | null = null;
+
+    this.#resetInputState = () => {
+      if (this.#pointerMoveRafId !== null) {
+        window.cancelAnimationFrame(this.#pointerMoveRafId);
+        this.#pointerMoveRafId = null;
+      }
+      if (this.#wheelRafId !== null) {
+        window.cancelAnimationFrame(this.#wheelRafId);
+        this.#wheelRafId = null;
+      }
+      lastSentCoords.clear();
+      pendingMoves.clear();
+      pendingWheelDeltaX = 0;
+      pendingWheelDeltaY = 0;
+      pendingWheelPoint = null;
+    };
+
     // A view-rights session is read-only in the page too: no capture, no
     // pointer state, no input records (the bridge and host refuse them anyway).
-    const inputAllowed = (): boolean =>
-      this.#hello?.rights === "interact" || this.#hello?.rights === "debug";
+    const inputAllowed = (): boolean => this.canInput();
 
     /** Maps a client point to device pixels for the current hello geometry. */
-    const devicePoint = (ev: MouseEvent): { x: number; y: number; width: number; height: number } | null => {
+    const devicePoint = (ev: MouseEvent): DevicePoint | null => {
       const hello = this.#hello;
       if (!hello) return null;
       const rect = el.getBoundingClientRect();
@@ -788,32 +886,88 @@ class ReferenceScreenConsumer {
         y: Math.round(ny * hello.height),
         width: hello.width,
         height: hello.height,
+        epoch: hello.epoch,
       };
     };
 
-    const sendTouch = (
-      ev: PointerEvent,
-      action: "down" | "move" | "up" | "cancel",
-    ): void => {
-      const pt = devicePoint(ev);
-      if (!pt) return;
-      if (action === "down") {
-        this.#lastPointerDownAt = performance.now();
-        this.#pointerDownSeq++;
+    const flushPendingMoves = (): void => {
+      this.#pointerMoveRafId = null;
+      if (this.#closed || pendingMoves.size === 0) {
+        pendingMoves.clear();
+        return;
       }
-      this.#sendInput({
-        op: "touch",
-        action,
-        pointer_id: BigInt(ev.pointerId || 1),
-        ...pt,
-        pressure: action === "down" || action === "move" ? 1 : 0,
-      });
+      for (const [pointerId, mv] of pendingMoves) {
+        pendingMoves.delete(pointerId);
+        const sent = lastSentCoords.get(pointerId);
+        if (!sent) continue;
+        if (this.#hello?.epoch !== mv.epoch) continue;
+        if (mv.x === sent.x && mv.y === sent.y && mv.epoch === sent.epoch) continue;
+        if (
+          this.#sendInput({
+            op: "touch",
+            action: "move",
+            pointer_id: mv.wirePointerId,
+            x: mv.x,
+            y: mv.y,
+            width: mv.width,
+            height: mv.height,
+            pressure: 1,
+          })
+        ) {
+          lastSentCoords.set(pointerId, { x: mv.x, y: mv.y, epoch: mv.epoch });
+        }
+      }
+    };
+
+    const scheduleMoveFlush = (): void => {
+      if (this.#closed || this.#pointerMoveRafId !== null) return;
+      this.#pointerMoveRafId = window.requestAnimationFrame(flushPendingMoves);
+    };
+
+    const MAX_WHEEL_CHUNKS_PER_FRAME = 4;
+    const MAX_CHUNK_WHEEL_PX = MAX_SCROLL * WHEEL_PIXELS_PER_UNIT;
+    const MAX_ACCUM_WHEEL_PX = MAX_WHEEL_CHUNKS_PER_FRAME * MAX_CHUNK_WHEEL_PX;
+
+    const flushPendingWheel = (): void => {
+      this.#wheelRafId = null;
+      const pt = pendingWheelPoint;
+      let remX = pendingWheelDeltaX;
+      let remY = pendingWheelDeltaY;
+      pendingWheelPoint = null;
+      pendingWheelDeltaX = 0;
+      pendingWheelDeltaY = 0;
+      if (this.#closed || !pt || !inputAllowed()) return;
+      if (this.#hello?.epoch !== pt.epoch) return;
+
+      for (let chunk = 0; chunk < MAX_WHEEL_CHUNKS_PER_FRAME; chunk++) {
+        if (remX === 0 && remY === 0) break;
+        const stepX = Math.max(-MAX_CHUNK_WHEEL_PX, Math.min(MAX_CHUNK_WHEEL_PX, remX));
+        const stepY = Math.max(-MAX_CHUNK_WHEEL_PX, Math.min(MAX_CHUNK_WHEEL_PX, remY));
+        remX -= stepX;
+        remY -= stepY;
+        const { h, v } = wheelToScroll(stepX, stepY);
+        if (h === 0 && v === 0) break;
+        if (
+          !this.#sendInput({
+            op: "scroll",
+            x: pt.x,
+            y: pt.y,
+            width: pt.width,
+            height: pt.height,
+            h_scroll: h,
+            v_scroll: v,
+          })
+        ) {
+          break;
+        }
+      }
     };
 
     el.addEventListener(
       "wheel",
       (ev) => {
         ev.preventDefault();
+        if (!inputAllowed()) return;
         const pt = devicePoint(ev);
         if (!pt) return;
         const unit =
@@ -822,9 +976,25 @@ class ReferenceScreenConsumer {
             : ev.deltaMode === WheelEvent.DOM_DELTA_PAGE
               ? el.getBoundingClientRect().height
               : 1;
-        const { h, v } = wheelToScroll(ev.deltaX * unit, ev.deltaY * unit);
-        if (h === 0 && v === 0) return;
-        this.#sendInput({ op: "scroll", ...pt, h_scroll: h, v_scroll: v });
+        const dx = ev.deltaX * unit;
+        const dy = ev.deltaY * unit;
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return;
+        if (pendingWheelPoint && pendingWheelPoint.epoch !== pt.epoch) {
+          pendingWheelDeltaX = 0;
+          pendingWheelDeltaY = 0;
+        }
+        pendingWheelPoint = pt;
+        pendingWheelDeltaX = Math.max(
+          -MAX_ACCUM_WHEEL_PX,
+          Math.min(MAX_ACCUM_WHEEL_PX, pendingWheelDeltaX + dx),
+        );
+        pendingWheelDeltaY = Math.max(
+          -MAX_ACCUM_WHEEL_PX,
+          Math.min(MAX_ACCUM_WHEEL_PX, pendingWheelDeltaY + dy),
+        );
+        if (this.#wheelRafId === null && !this.#closed) {
+          this.#wheelRafId = window.requestAnimationFrame(flushPendingWheel);
+        }
       },
       { passive: false },
     );
@@ -832,41 +1002,138 @@ class ReferenceScreenConsumer {
     el.addEventListener("pointerdown", (ev) => {
       if (!inputAllowed()) return;
       ev.preventDefault();
-      activePointers.add(ev.pointerId);
+      pendingMoves.delete(ev.pointerId);
+      if (pendingMoves.size === 0 && this.#pointerMoveRafId !== null) {
+        window.cancelAnimationFrame(this.#pointerMoveRafId);
+        this.#pointerMoveRafId = null;
+      }
+      const pt = devicePoint(ev);
+      if (!pt) {
+        lastSentCoords.delete(ev.pointerId);
+        return;
+      }
       try {
         el.setPointerCapture(ev.pointerId);
       } catch {
         // ignore synthetic events without capture support
       }
-      sendTouch(ev, "down");
+      this.#lastPointerDownAt = performance.now();
+      this.#pointerDownSeq++;
+      const wirePointerId = BigInt(ev.pointerId || 1);
+      if (
+        this.#sendInput({
+          op: "touch",
+          action: "down",
+          pointer_id: wirePointerId,
+          x: pt.x,
+          y: pt.y,
+          width: pt.width,
+          height: pt.height,
+          pressure: 1,
+        })
+      ) {
+        lastSentCoords.set(ev.pointerId, { x: pt.x, y: pt.y, epoch: pt.epoch });
+      } else {
+        lastSentCoords.delete(ev.pointerId);
+      }
     });
 
     el.addEventListener("pointermove", (ev) => {
-      if (!activePointers.has(ev.pointerId)) return;
+      const sent = lastSentCoords.get(ev.pointerId);
+      if (!sent) return;
       ev.preventDefault();
-      sendTouch(ev, "move");
+      const pt = devicePoint(ev);
+      if (!pt) return;
+      if (pt.x === sent.x && pt.y === sent.y && pt.epoch === sent.epoch) {
+        pendingMoves.delete(ev.pointerId);
+        if (pendingMoves.size === 0 && this.#pointerMoveRafId !== null) {
+          window.cancelAnimationFrame(this.#pointerMoveRafId);
+          this.#pointerMoveRafId = null;
+        }
+        return;
+      }
+      const pending = pendingMoves.get(ev.pointerId);
+      if (pending && pending.x === pt.x && pending.y === pt.y && pending.epoch === pt.epoch) {
+        return;
+      }
+      pendingMoves.set(ev.pointerId, {
+        wirePointerId: BigInt(ev.pointerId || 1),
+        ...pt,
+      });
+      scheduleMoveFlush();
     });
 
-    el.addEventListener("pointerup", (ev) => {
-      if (!activePointers.has(ev.pointerId)) return;
-      ev.preventDefault();
-      activePointers.delete(ev.pointerId);
-      sendTouch(ev, "up");
-    });
+    const finishPointer = (ev: PointerEvent, action: "up" | "cancel"): void => {
+      const sent = lastSentCoords.get(ev.pointerId);
+      if (!sent) return;
+      if (action === "up") {
+        ev.preventDefault();
+      }
+      lastSentCoords.delete(ev.pointerId);
+      const pending = pendingMoves.get(ev.pointerId);
+      pendingMoves.delete(ev.pointerId);
+      if (pendingMoves.size === 0 && this.#pointerMoveRafId !== null) {
+        window.cancelAnimationFrame(this.#pointerMoveRafId);
+        this.#pointerMoveRafId = null;
+      }
+      const pt = devicePoint(ev);
+      if (!pt) return;
+      const wirePointerId = BigInt(ev.pointerId || 1);
+      if (
+        pending &&
+        pending.epoch === pt.epoch &&
+        (pending.x !== pt.x || pending.y !== pt.y) &&
+        (pending.x !== sent.x || pending.y !== sent.y || pending.epoch !== sent.epoch)
+      ) {
+        this.#sendInput({
+          op: "touch",
+          action: "move",
+          pointer_id: pending.wirePointerId,
+          x: pending.x,
+          y: pending.y,
+          width: pending.width,
+          height: pending.height,
+          pressure: 1,
+        });
+      }
+      this.#sendInput({
+        op: "touch",
+        action,
+        pointer_id: wirePointerId,
+        x: pt.x,
+        y: pt.y,
+        width: pt.width,
+        height: pt.height,
+        pressure: 0,
+      });
+    };
 
-    el.addEventListener("pointercancel", (ev) => {
-      if (!activePointers.has(ev.pointerId)) return;
-      activePointers.delete(ev.pointerId);
-      sendTouch(ev, "cancel");
-    });
+    el.addEventListener("pointerup", (ev) => finishPointer(ev, "up"));
+    el.addEventListener("pointercancel", (ev) => finishPointer(ev, "cancel"));
   }
 
   #recordError(msg: string): void {
     this.#errors.push(msg);
-    this.#updateStatus();
+    this.#flushStatusNow();
   }
 
-  #updateStatus(): void {
+  #scheduleStatusUpdate(): void {
+    if (this.#closed) return;
+    this.#statusDirty = true;
+    if (this.#statusRafId !== null) return;
+    this.#statusRafId = window.requestAnimationFrame(() => {
+      this.#statusRafId = null;
+      if (this.#closed || !this.#statusDirty) return;
+      this.#flushStatusNow();
+    });
+  }
+
+  #flushStatusNow(): void {
+    if (this.#statusRafId !== null) {
+      window.cancelAnimationFrame(this.#statusRafId);
+      this.#statusRafId = null;
+    }
+    this.#statusDirty = false;
     this.onChange?.();
     if (!this.#statusEl) return;
     this.#statusEl.textContent = JSON.stringify({
@@ -1088,7 +1355,7 @@ class ScreenShell {
   }
 
   render(): void {
-    const st = this.#consumer.getState();
+    const st = this.#consumer.getState(false);
     if (st.connected) {
       this.#wasConnected = true;
     } else if (this.#wasConnected) {

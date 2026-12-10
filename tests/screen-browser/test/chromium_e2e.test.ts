@@ -7,15 +7,23 @@ import path from "node:path";
 import readline from "node:readline";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
+import util from "node:util";
 import { chromium, type Browser } from "playwright";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import type { ConsumerState, MarkerObservation, VectorDecodeResult } from "../src/types.js";
 import {
+  FlagVideoKeyFrame,
   WIRE_PROTOCOL,
   decodeRawRecord,
   decodeRecord,
+  encodeAckRecord,
   encodeControlRecord,
+  encodeEndRecord,
+  encodeHelloRecord,
   encodeInputRecord,
+  encodeVideoRecord,
+  type ControlMessage,
+  type InputMessage,
 } from "../src/wire.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1131,6 +1139,591 @@ test(
       if (browser) await browser.close();
       if (pageHarness && pageHarness.exitCode === null) pageHarness.kill("SIGKILL");
       if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "ScreenConsumer performs zero GPU->CPU pixel readbacks during normal streaming and lazily samples 1x1 on getState()/samplePixel()",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+
+    try {
+      harness = await startScreenHarness("interact");
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const context = await browser.newContext({ viewport: { width: 640, height: 480 } });
+
+      await context.addInitScript(() => {
+        const w = window as unknown as {
+          __readbackProbe: {
+            drawCalls: number;
+            getImageDataCalls: number;
+            canvasSizes: string[];
+            drawArgsLengths: number[];
+            imageDataRects: Array<[number, number, number, number]>;
+          };
+        };
+        w.__readbackProbe = {
+          drawCalls: 0,
+          getImageDataCalls: 0,
+          canvasSizes: [],
+          drawArgsLengths: [],
+          imageDataRects: [],
+        };
+        const origDraw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function (...args: unknown[]) {
+          w.__readbackProbe.drawCalls++;
+          w.__readbackProbe.canvasSizes.push(`${this.canvas.width}x${this.canvas.height}`);
+          w.__readbackProbe.drawArgsLengths.push(args.length);
+          return (origDraw as (...a: unknown[]) => void).apply(this, args);
+        };
+        const origGet = CanvasRenderingContext2D.prototype.getImageData;
+        CanvasRenderingContext2D.prototype.getImageData = function (
+          sx: number,
+          sy: number,
+          sw: number,
+          sh: number,
+          settings?: ImageDataSettings,
+        ) {
+          w.__readbackProbe.getImageDataCalls++;
+          w.__readbackProbe.imageDataRects.push([sx, sy, sw, sh]);
+          return origGet.call(this, sx, sy, sw, sh, settings);
+        };
+      });
+
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+
+      // Wait for live stream and >= 10 rendered video frames WITHOUT calling getState() or waitForPixelMarker().
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live", null, {
+        timeout: 15_000,
+      });
+      await page.evaluate(async () => {
+        const video = document.querySelector<HTMLVideoElement>("video#screen-display");
+        if (!video) throw new Error("expected <video id='screen-display'>");
+        await new Promise<void>((resolve, reject) => {
+          const timer = window.setTimeout(() => reject(new Error("timed out waiting for 10 rVFC frames")), 10_000);
+          let seen = 0;
+          const step = () => {
+            if (video.readyState >= 2 && video.videoWidth > 0) seen++;
+            if (seen >= 10) {
+              window.clearTimeout(timer);
+              resolve();
+              return;
+            }
+            video.requestVideoFrameCallback(step);
+          };
+          video.requestVideoFrameCallback(step);
+        });
+      });
+
+      type ProbeStats = {
+        drawCalls: number;
+        getImageDataCalls: number;
+        canvasSizes: string[];
+        drawArgsLengths: number[];
+        imageDataRects: Array<[number, number, number, number]>;
+      };
+      const beforeGetState = (await page.evaluate(
+        () => (window as unknown as { __readbackProbe: ProbeStats }).__readbackProbe,
+      )) as ProbeStats;
+
+      assert.equal(beforeGetState.drawCalls, 0, "normal human streaming must execute zero drawImage calls");
+      assert.equal(beforeGetState.getImageDataCalls, 0, "normal human streaming must execute zero getImageData readbacks");
+
+      // Calling getState() lazily performs a single 1x1 pixel readback and returns accurate RGB.
+      const st = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.ok(st.lastFramePresentedAt !== null, "expected lastFramePresentedAt populated while idle");
+      assert.ok(
+        st.lastPixelRGB && st.lastPixelRGB[0] >= 160 && st.lastPixelRGB[1] <= 90 && st.lastPixelRGB[2] <= 90,
+        `expected lazy getState() red pixel, got ${JSON.stringify(st.lastPixelRGB)}`,
+      );
+
+      const afterGetState = (await page.evaluate(
+        () => (window as unknown as { __readbackProbe: ProbeStats }).__readbackProbe,
+      )) as ProbeStats;
+      assert.equal(afterGetState.drawCalls, 1, "getState() should trigger exactly 1 lazy drawImage");
+      assert.equal(afterGetState.getImageDataCalls, 1, "getState() should trigger exactly 1 lazy getImageData");
+      assert.deepEqual(afterGetState.canvasSizes, ["1x1"], "probe canvas must remain permanently 1x1");
+      assert.deepEqual(afterGetState.drawArgsLengths, [9], "samplePixel must use 9-arg single-pixel drawImage");
+      assert.deepEqual(afterGetState.imageDataRects, [[0, 0, 1, 1]], "samplePixel must read 1x1 at (0,0)");
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) assert.equal(await harness.stop(), 0);
+    }
+  },
+);
+
+test(
+  "ScreenConsumer bootstrapStream sends stream immediately without waiting for echo RTT and reports credit rtt_ms once echo replies",
+  { timeout: 30_000 },
+  async () => {
+    const assetsDir = path.join(REPO_ROOT, "internal", "screenui", "assets");
+    const indexHtml = fs.readFileSync(path.join(assetsDir, "index.html"));
+    const appCss = fs.readFileSync(path.join(assetsDir, "app.css"));
+    const appJs = fs.readFileSync(path.join(assetsDir, "app.js"));
+
+    const vectorFile = JSON.parse(fs.readFileSync(VECTORS_PATH, "utf8")) as {
+      valid_records: Array<{ name: string; wire_hex: string }>;
+    };
+    const keyframeWire = Buffer.from(
+      vectorFile.valid_records.find((v) => v.name === "video_keyframe_with_prepended_config")!.wire_hex,
+      "hex",
+    );
+    const decodedKeyframe = decodeRecord(decodeRawRecord(new Uint8Array(keyframeWire), 0).record);
+    assert.equal(decodedKeyframe.kind, "video");
+    const keyframeAnnexB = decodedKeyframe.value.annexb;
+
+    const ONE_WAY_DELAY_MS = 110; // ~220ms simulated WAN RTT
+    const expectedBoot = "b".repeat(43);
+    const expectedToken = "t".repeat(43);
+
+    const receivedControls: Array<{ atMs: number; msg: ControlMessage }> = [];
+    let helloSentAtMs = 0;
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(indexHtml);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/app.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+        res.end(appCss);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/app.js") {
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        res.end(appJs);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/session") {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as { boot?: string };
+          if (parsed.boot !== expectedBoot) {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "bad boot" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ token: expectedToken }));
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ now_unix: Math.floor(Date.now() / 1000), released: false }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const wss = new WebSocketServer({
+      server,
+      path: "/ws",
+      handleProtocols: (protocols) => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+    });
+
+    const timers = new Set<NodeJS.Timeout>();
+    const schedule = (ms: number, fn: () => void) => {
+      const t = setTimeout(() => {
+        timers.delete(t);
+        fn();
+      }, ms);
+      timers.add(t);
+    };
+
+    let creditResolved: ((msg: ControlMessage) => void) | null = null;
+    const creditPromise = new Promise<ControlMessage>((resolve) => {
+      creditResolved = resolve;
+    });
+
+    wss.on("connection", (ws) => {
+      helloSentAtMs = performance.now();
+      schedule(ONE_WAY_DELAY_MS, () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "h264",
+            epoch: 1,
+            width: 320,
+            height: 240,
+            device_name: "WAN_Sim_Phone",
+            initial_credits: 16,
+          }),
+        );
+      });
+
+      ws.on("message", (raw) => {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        // Simulate c2h one-way network propagation delay.
+        schedule(ONE_WAY_DELAY_MS, () => {
+          const rec = decodeRecord(
+            decodeRawRecord(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), 0).record,
+          );
+          if (rec.kind !== "control") return;
+          receivedControls.push({ atMs: performance.now(), msg: rec.value });
+
+          if (rec.value.op === "stream") {
+            schedule(ONE_WAY_DELAY_MS, () => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              ws.send(
+                encodeVideoRecord({
+                  epoch: 1,
+                  seq: 1n,
+                  ptsUs: 1000n,
+                  flags: FlagVideoKeyFrame,
+                  captureAgeMs: 0,
+                  annexb: keyframeAnnexB,
+                }),
+              );
+            });
+          } else if (rec.value.op === "echo" && rec.value.nonce !== undefined) {
+            const nonce = rec.value.nonce;
+            schedule(ONE_WAY_DELAY_MS, () => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              ws.send(encodeAckRecord({ ok: true, echo_nonce: nonce }));
+            });
+          } else if (rec.value.op === "credit" && rec.value.rtt_ms !== undefined) {
+            creditResolved?.(rec.value);
+          }
+        });
+      });
+    });
+
+    let browser: Browser | null = null;
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const url = `http://127.0.0.1:${addr.port}/#boot=${expectedBoot}`;
+
+      browser = await chromium.launch({ headless: true });
+      const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+
+      // Wait for first video packet on the client and time it relative to Hello emission.
+      await page.waitForFunction(() => (window.__dsScreen?.getState().videoPackets ?? 0) >= 1, null, {
+        timeout: 10_000,
+      });
+      const firstVideoElapsedMs = performance.now() - helloSentAtMs;
+
+      // Hello -> client (0.5 RTT) -> stream -> host (0.5 RTT) -> video -> client (0.5 RTT) = 1.5 RTT (~330ms).
+      // The old 2.5-RTT path (echo first, then stream) took >= 550ms!
+      assert.ok(
+        firstVideoElapsedMs < ONE_WAY_DELAY_MS * 4.4,
+        `expected 1-RTT post-Hello bootstrap (<${ONE_WAY_DELAY_MS * 4.4}ms), took ${firstVideoElapsedMs.toFixed(1)}ms`,
+      );
+
+      const creditMsg = await Promise.race([
+        creditPromise,
+        new Promise<ControlMessage>((_, reject) =>
+          setTimeout(() => reject(new Error("timed out waiting for credit rtt_ms")), 5000),
+        ),
+      ]);
+
+      assert.equal(receivedControls[0]?.msg.op, "stream", "op='stream' must arrive BEFORE echo round-trip");
+      assert.equal(receivedControls[1]?.msg.op, "echo", "op='echo' must pipeline right behind op='stream'");
+      assert.ok(
+        Math.abs(receivedControls[1]!.atMs - receivedControls[0]!.atMs) < 50,
+        "stream and echo must be sent in the same turn without 1-RTT serialization",
+      );
+      assert.ok(
+        (creditMsg.rtt_ms ?? 0) >= ONE_WAY_DELAY_MS * 1.6,
+        `expected reported credit rtt_ms >= ${ONE_WAY_DELAY_MS * 1.6}, got ${creditMsg.rtt_ms}`,
+      );
+
+      const st = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.ok((st.echoRttMs ?? 0) >= ONE_WAY_DELAY_MS * 1.6, `expected echoRttMs populated, got ${st.echoRttMs}`);
+      assert.deepEqual(st.errors, []);
+
+      // Verify terminal RecordEnd updates DOM synchronously without waiting on rAF.
+      for (const client of wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(encodeEndRecord({ code: "preempted", message: "owner revoked" }));
+        }
+      }
+      await waitUntil(
+        "terminal preempted status",
+        () => true,
+      );
+      await page.waitForFunction(
+        () => document.getElementById("conn-state")?.textContent === "Ended: preempted",
+        null,
+        { timeout: 5000 },
+      );
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+      if (browser) await browser.close();
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
+
+test(
+  "ScreenConsumer drops sub-pixel click micro-jitter, coalesces 120Hz pointermove and wheel bursts per rAF, splits large wheel flicks within [-16,16], and cancels rAFs on close()",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+
+    try {
+      harness = await startScreenHarness("interact");
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+
+      const sentInputs: InputMessage[] = [];
+      page.on("websocket", (ws) => {
+        ws.on("framesent", (f) => {
+          const p = f.payload;
+          const bytes = typeof p === "string" ? Buffer.from(p) : p;
+          if (bytes.length >= 5 && bytes[4] === 0x03) {
+            const rec = decodeRecord(
+              decodeRawRecord(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), 0).record,
+            );
+            if (rec.kind === "input") {
+              sentInputs.push(rec.value);
+            }
+          }
+        });
+      });
+
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live", null, {
+        timeout: 15_000,
+      });
+
+      // 1. Jittered click: 8 sub-device-pixel moves + 1 move matching final pointerup point -> ONLY down + up (0 moves!).
+      let mark = sentInputs.length;
+      await page.evaluate(async () => {
+        const el = document.getElementById("screen-display")!;
+        const r = el.getBoundingClientRect();
+        // Display box is ~2x device 320x240, so +/-0.15 CSS px stays on the exact same rounded device pixel.
+        const cx = r.left + r.width * 0.5;
+        const cy = r.top + r.height * 0.5;
+        const fire = (type: string, x: number, y: number, pointerId = 7) =>
+          el.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerId,
+              clientX: x,
+              clientY: y,
+              isPrimary: true,
+            }),
+          );
+        fire("pointerdown", cx, cy);
+        for (const [dx, dy] of [
+          [0.05, -0.04],
+          [-0.08, 0.06],
+          [0.11, 0.02],
+          [-0.03, -0.09],
+          [0.07, 0.05],
+          [-0.06, -0.02],
+          [0.04, -0.05],
+          [0.0, 0.0],
+        ] as const) {
+          fire("pointermove", cx + dx, cy + dy);
+        }
+        // Queue a pending move to (cx + 12, cy + 8), then release at that exact same point in the same frame:
+        // redundant pending move must be dropped!
+        fire("pointermove", cx + 12, cy + 8);
+        fire("pointerup", cx + 12, cy + 8);
+        await new Promise((res) => window.requestAnimationFrame(() => window.requestAnimationFrame(res)));
+      });
+
+      const jitterClickInputs = sentInputs.slice(mark);
+      assert.deepEqual(
+        jitterClickInputs.map((m) => m.action),
+        ["down", "up"],
+        `expected jittered click to send only [down, up], got ${util.inspect(jitterClickInputs)}`,
+      );
+
+      // 2. Pending move differing from pointerup / pointercancel flushes BEFORE up / cancel.
+      mark = sentInputs.length;
+      await page.evaluate(async () => {
+        const el = document.getElementById("screen-display")!;
+        const r = el.getBoundingClientRect();
+        const x0 = r.left + r.width * 0.25;
+        const y0 = r.top + r.height * 0.25;
+        const fire = (type: string, x: number, y: number, pointerId: number) =>
+          el.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerId,
+              clientX: x,
+              clientY: y,
+              isPrimary: true,
+            }),
+          );
+        fire("pointerdown", x0, y0, 8);
+        fire("pointermove", x0 + 30, y0 + 20, 8);
+        fire("pointerup", x0 + 60, y0 + 40, 8);
+
+        fire("pointerdown", x0, y0, 9);
+        fire("pointermove", x0 + 25, y0 + 15, 9);
+        fire("pointercancel", x0 + 50, y0 + 30, 9);
+        await new Promise((res) => window.requestAnimationFrame(() => window.requestAnimationFrame(res)));
+      });
+      const distinctTailInputs = sentInputs.slice(mark);
+      assert.deepEqual(
+        distinctTailInputs.map((m) => `${m.pointer_id}:${m.action}`),
+        ["8:down", "8:move", "8:up", "9:down", "9:move", "9:cancel"],
+        `expected distinct pending move flushed before up/cancel, got ${util.inspect(distinctTailInputs)}`,
+      );
+      assert.ok(
+        distinctTailInputs[1]!.x !== distinctTailInputs[2]!.x,
+        "flushed move must carry intermediate point ahead of final up point",
+      );
+
+      // 3. 120Hz 60-event drag across 6 animation frames (10 moves per frame) coalesces 60 moves -> 6 moves!
+      mark = sentInputs.length;
+      await page.evaluate(async () => {
+        const el = document.getElementById("screen-display")!;
+        const r = el.getBoundingClientRect();
+        const startX = r.left + 20;
+        const startY = r.top + 20;
+        const stepX = (r.width - 40) / 60;
+        const stepY = (r.height - 40) / 60;
+        const fire = (type: string, x: number, y: number) =>
+          el.dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 10,
+              clientX: x,
+              clientY: y,
+              isPrimary: true,
+            }),
+          );
+        fire("pointerdown", startX, startY);
+        let idx = 0;
+        for (let frame = 0; frame < 6; frame++) {
+          for (let sub = 0; sub < 10; sub++) {
+            idx++;
+            fire("pointermove", startX + stepX * idx, startY + stepY * idx);
+          }
+          await new Promise((res) => window.requestAnimationFrame(res));
+        }
+        fire("pointerup", startX + stepX * 60, startY + stepY * 60);
+        await new Promise((res) => window.requestAnimationFrame(res));
+      });
+      const dragInputs = sentInputs.slice(mark);
+      const dragMoves = dragInputs.filter((m) => m.action === "move");
+      assert.equal(dragInputs[0]?.action, "down");
+      assert.equal(dragInputs[dragInputs.length - 1]?.action, "up");
+      assert.equal(
+        dragMoves.length,
+        6,
+        `expected 60 high-rate pointermoves over 6 rAFs to coalesce to 6 wire moves, got ${dragMoves.length}`,
+      );
+      assert.equal(dragInputs.length, 8, `expected 8 total wire records (down + 6 moves + up), got ${dragInputs.length}`);
+
+      // 4. Fast trackpad wheel burst: 10 wheel events x 240px = 2400px (-24 scroll units) in 1 frame
+      //    coalesces into 2 wire scroll records [-16, -8] within [-16, 16] preserving exact -24 total delta!
+      mark = sentInputs.length;
+      await page.evaluate(async () => {
+        const el = document.getElementById("screen-display")!;
+        const r = el.getBoundingClientRect();
+        for (let i = 0; i < 10; i++) {
+          el.dispatchEvent(
+            new WheelEvent("wheel", {
+              bubbles: true,
+              cancelable: true,
+              clientX: r.left + r.width * 0.5 + i,
+              clientY: r.top + r.height * 0.5,
+              deltaX: 0,
+              deltaY: 240,
+              deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+            }),
+          );
+        }
+        await new Promise((res) => window.requestAnimationFrame(() => window.requestAnimationFrame(res)));
+      });
+      const wheelInputs = sentInputs.slice(mark).filter((m) => m.op === "scroll");
+      assert.equal(wheelInputs.length, 2, `expected 2400px burst to split into 2 [-16,16] chunks, got ${util.inspect(wheelInputs)}`);
+      assert.deepEqual(
+        wheelInputs.map((m) => m.v_scroll),
+        [-16, -8],
+      );
+      for (const w of wheelInputs) {
+        assert.ok((w.v_scroll ?? 0) >= -16 && (w.v_scroll ?? 0) <= 16);
+      }
+
+      // Verify all input IDs sent across the entire session are strictly monotonic (+1).
+      for (let i = 1; i < sentInputs.length; i++) {
+        assert.equal(sentInputs[i]!.id, sentInputs[i - 1]!.id + 1n, "wire RecordInput.id must stay strictly +1 monotonic");
+      }
+
+      // 5. close() cancels pending move, wheel, and status rAFs so zero late frames escape after close().
+      mark = sentInputs.length;
+      await page.evaluate(async () => {
+        const el = document.getElementById("screen-display")!;
+        const r = el.getBoundingClientRect();
+        el.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 11,
+            clientX: r.left + 10,
+            clientY: r.top + 10,
+          }),
+        );
+        el.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 11,
+            clientX: r.left + 80,
+            clientY: r.top + 80,
+          }),
+        );
+        el.dispatchEvent(
+          new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            clientX: r.left + 50,
+            clientY: r.top + 50,
+            deltaY: 300,
+          }),
+        );
+        window.__dsScreen!.close();
+        await new Promise((res) => window.requestAnimationFrame(() => window.requestAnimationFrame(res)));
+      });
+      const postCloseInputs = sentInputs.slice(mark);
+      // Only the synchronous pointerdown before close() was sent; queued move & wheel rAFs were cancelled.
+      assert.deepEqual(
+        postCloseInputs.map((m) => `${m.op}:${m.action ?? ""}`),
+        ["touch:down"],
+        `expected queued move/wheel rAFs cancelled on close(), got ${util.inspect(postCloseInputs)}`,
+      );
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) assert.equal(await harness.stop(), 0);
     }
   },
 );
