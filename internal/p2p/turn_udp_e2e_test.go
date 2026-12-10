@@ -831,7 +831,11 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 		hostProv := makeVNetProvider(topo.hostNet, nil)
 		hostProv.OnFilteredNetCreated = func(string, *p2p.FilteredNet) { fnetCreated.Add(1) }
 
-		hCh := make(chan error, 1)
+		type hRes struct {
+			sess *tunnel.Session
+			err  error
+		}
+		hCh := make(chan hRes, 1)
 		go func() {
 			r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
 				Boot:              bp.hostBoot,
@@ -849,10 +853,7 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 				LeaseDL: bp.leaseDL,
 				CtlDL:   bp.ctlDL,
 			})
-			if r.Session != nil {
-				_ = r.Session.Close()
-			}
-			hCh <- err
+			hCh <- hRes{sess: r.Session, err: err}
 		}()
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
 			Boot:       bp.callerBoot,
@@ -863,14 +864,27 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 			CtlDL:      bp.ctlDL,
 		})
 		if err != nil {
+			hr := <-hCh
+			if hr.sess != nil {
+				_ = hr.sess.Close()
+			}
 			t.Fatalf("caller forced relay: %v", err)
 		}
 		if cSess.Path() != tunnel.PathRelay {
+			_ = cSess.Close()
+			hr := <-hCh
+			if hr.sess != nil {
+				_ = hr.sess.Close()
+			}
 			t.Fatalf("forced relay path = %q, want relay", cSess.Path())
 		}
 		_ = cSess.Close()
-		if err := <-hCh; err != nil {
-			t.Fatalf("host forced relay: %v", err)
+		hr := <-hCh
+		if hr.sess != nil {
+			_ = hr.sess.Close()
+		}
+		if hr.err != nil {
+			t.Fatalf("host forced relay: %v", hr.err)
 		}
 		if credReads.Load() != 0 {
 			t.Fatalf("forced relay performed %d TURN credential reads, want 0", credReads.Load())
@@ -901,7 +915,11 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 		callerProv := makeVNetProvider(topo.callerNet, nil)
 		hostProv := makeVNetProvider(topo.hostNet, nil)
 
-		hCh := make(chan error, 1)
+		type hRes struct {
+			sess *tunnel.Session
+			err  error
+		}
+		hCh := make(chan hRes, 1)
 		go func() {
 			r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
 				Boot:              bp.hostBoot,
@@ -919,10 +937,7 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 				LeaseDL: bp.leaseDL,
 				CtlDL:   bp.ctlDL,
 			})
-			if r.Session != nil {
-				_ = r.Session.Close()
-			}
-			hCh <- err
+			hCh <- hRes{sess: r.Session, err: err}
 		}()
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
 			Boot:          bp.callerBoot,
@@ -935,14 +950,27 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 			CtlDL:         bp.ctlDL,
 		})
 		if err != nil {
+			hr := <-hCh
+			if hr.sess != nil {
+				_ = hr.sess.Close()
+			}
 			t.Fatalf("caller forced direct: %v", err)
 		}
 		if cSess.Path() != tunnel.PathDirectP2P {
+			_ = cSess.Close()
+			hr := <-hCh
+			if hr.sess != nil {
+				_ = hr.sess.Close()
+			}
 			t.Fatalf("forced direct path = %q, want direct_p2p", cSess.Path())
 		}
 		_ = cSess.Close()
-		if err := <-hCh; err != nil {
-			t.Fatalf("host forced direct: %v", err)
+		hr := <-hCh
+		if hr.sess != nil {
+			_ = hr.sess.Close()
+		}
+		if hr.err != nil {
+			t.Fatalf("host forced direct: %v", hr.err)
 		}
 		if credReads.Load() != 0 {
 			t.Fatalf("forced direct performed %d TURN credential reads, want 0", credReads.Load())
