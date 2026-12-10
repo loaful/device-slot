@@ -258,6 +258,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		upstreamDialer = adbbridge.DefaultUpstreamDialer(adbPort)
 	}
 	ownerSTUN := cfg.EffectiveSTUN()
+	turnURI, turnCred := ownerTURNProviderFor(cfg)
 	// outState: 0=idle, 1=writing grant, 2=aborted before write, 3=grant written.
 	var outState atomic.Int32
 	outFile, hasOutFile := env.Streams.Out.(*os.File)
@@ -281,6 +282,8 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Transport:         cfg.EffectiveTransport(),
 		STUN:              &ownerSTUN,
 		STUNURI:           cfg.EffectiveSTUNURI(),
+		TURNURI:           turnURI,
+		TURNCredential:    turnCred,
 		Direct:            directProviderFor(env),
 		DiscoverDevices:   discover,
 		DialUpstream:      upstreamDialer,

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -502,7 +503,9 @@ type HostNegotiateParams struct {
 	Direct                 DirectProvider
 	STUNURI                string
 	STUNGatherTimeout      time.Duration
-	DirectWaitCap          time.Duration // owner wait cap (default 35 s)
+	TURNURI                string                 // owner-only TURN/UDP URI (auto mode only)
+	TURNCredential         TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
+	DirectWaitCap          time.Duration          // owner wait cap (default 35 s)
 	DirectHandshakeTimeout time.Duration // post-selection QUIC + dual-lane budget (default 3 s)
 	BrokerPairedGrace      time.Duration // optional outer bound (default 35 s)
 	PostAcceptCap          time.Duration // optional outer bound (default 35 s)
@@ -772,6 +775,15 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 				stunURI = DefaultSTUNURI
 			}
 		}
+		// Owner-only TURN/UDP is strictly enabled in effective auto mode:
+		// forced relay never enters EstablishHost, and forced direct never
+		// receives TURN config or allocates TURN (spec §1 D4).
+		turnURI := ""
+		var turnCred TURNCredentialProvider
+		if effTransport == TransportAuto && strings.TrimSpace(p.TURNURI) != "" && p.TURNCredential != nil {
+			turnURI = p.TURNURI
+			turnCred = p.TURNCredential
+		}
 		go func() {
 			defer close(directDoneCh)
 			res, err := p.Direct.EstablishHost(directCtx, DirectAttemptParams{
@@ -788,6 +800,8 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 				CtlCheckDeadline:       ctlCheckDL,
 				STUNURI:                stunURI,
 				STUNGatherTimeout:      p.STUNGatherTimeout,
+				TURNURI:                turnURI,
+				TURNCredential:         turnCred,
 				DirectTimeout:          waitCap,
 				DirectHandshakeTimeout: handshakeTimeout,
 				Epoch:                  1,

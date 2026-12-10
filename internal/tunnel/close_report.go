@@ -76,6 +76,7 @@ const (
 	PathRelay     PathKind = "relay"
 	PathDirectLAN PathKind = "direct_lan"
 	PathDirectP2P PathKind = "direct_p2p"
+	PathTurnUDP   PathKind = "turn_udp"
 )
 
 // Valid reports whether p is one of the closed PathKind enum values.
@@ -83,7 +84,7 @@ const (
 //go:noinline
 func (p PathKind) Valid() bool {
 	switch p {
-	case PathRelay, PathDirectLAN, PathDirectP2P:
+	case PathRelay, PathDirectLAN, PathDirectP2P, PathTurnUDP:
 		return true
 	default:
 		return false
@@ -100,6 +101,7 @@ const (
 	FallbackForcedRelay          FallbackReason = "forced_relay"
 	FallbackNoCandidates         FallbackReason = "no_candidates"
 	FallbackSTUNUnreachable      FallbackReason = "stun_unreachable"
+	FallbackTURNUnreachable      FallbackReason = "turn_unreachable"
 	FallbackICETimeout           FallbackReason = "ice_timeout"
 	FallbackICEPairAborted       FallbackReason = "ice_pair_aborted"
 	FallbackQUICHandshakeTimeout FallbackReason = "quic_handshake_timeout"
@@ -108,7 +110,7 @@ const (
 	FallbackUDPBlocked           FallbackReason = "udp_blocked"
 )
 
-// Valid reports whether r is empty or one of the closed D2 FallbackReason values.
+// Valid reports whether r is empty or one of the closed D2/D4 FallbackReason values.
 //
 //go:noinline
 func (r FallbackReason) Valid() bool {
@@ -117,6 +119,7 @@ func (r FallbackReason) Valid() bool {
 		FallbackForcedRelay,
 		FallbackNoCandidates,
 		FallbackSTUNUnreachable,
+		FallbackTURNUnreachable,
 		FallbackICETimeout,
 		FallbackICEPairAborted,
 		FallbackQUICHandshakeTimeout,

@@ -308,7 +308,7 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--dry-run`: preview listen address and path prefix without binding a socket
 - `device-slot broker status [--broker <url>]` — inspect active data and lend channels on a broker (read-only)
   - `--broker`: broker base URL (or set DEVICE_SLOT_BROKER)
-- `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--keep-awake <name>] [--uninstall] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
+- `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--turn-uri <single_line>] [--turn-secret-stdin] [--clear-turn] [--keep-awake <name>] [--uninstall] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
   - `--broker`: add and trust an exact broker URL (https/wss; loopback http/ws for tests)
   - `--remove-broker`: remove a previously configured broker URL
   - `--adb-path`: record an explicit absolute path to the adb binary for lend discovery
@@ -317,6 +317,9 @@ Run `device-slot` with no command for root help: text at a terminal (or with `--
   - `--transport`: default owner transport policy persisted in lend/config.json: auto (default), direct, or relay
   - `--stun`: local STUN server URI (stun:host[:port]) persisted in lend/config.json and enabling STUN; never accepted from peer
   - `--no-stun`: disable STUN gathering on this host (persisted in lend/config.json; cannot be combined with --stun)
+  - `--turn-uri`: owner-only TURN/UDP server URI (turn:host[:port]) persisted in lend/config.json (UDP only; requires --turn-secret-stdin unless a secret is already saved; never echoed or sent to peer)
+  - `--turn-secret-stdin`: read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation
+  - `--clear-turn`: clear configured TURN URI and shared secret from lend/config.json
   - `--keep-awake`: default keep-awake checkbox state on the macOS lend page: on (default) or off
   - `--uninstall`: macOS: unregister and remove ~/Applications/device-slot Approver.app without modifying lend/config.json
   - `--dry-run`: validate and preview config, applet install/uninstall, and adb health without writing

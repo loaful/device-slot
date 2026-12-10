@@ -49,6 +49,9 @@ func lendVerbs(program string) []*registry.Verb {
 				{Name: "transport", Kind: registry.FlagString, Input: sanitize.Name, Help: "default owner transport policy persisted in lend/config.json: auto (default), direct, or relay"},
 				{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "local STUN server URI (stun:host[:port]) persisted in lend/config.json and enabling STUN; never accepted from peer"},
 				{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering on this host (persisted in lend/config.json; cannot be combined with --stun)"},
+				{Name: "turn-uri", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "owner-only TURN/UDP server URI (turn:host[:port]) persisted in lend/config.json (UDP only; requires --turn-secret-stdin unless a secret is already saved; never echoed or sent to peer)"},
+				{Name: "turn-secret-stdin", Kind: registry.FlagBool, Help: "read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation"},
+				{Name: "clear-turn", Kind: registry.FlagBool, Help: "clear configured TURN URI and shared secret from lend/config.json"},
 				{Name: "keep-awake", Kind: registry.FlagString, Input: sanitize.Name, Help: "default keep-awake checkbox state on the macOS lend page: on (default) or off"},
 				{Name: "uninstall", Kind: registry.FlagBool, Help: "macOS: unregister and remove ~/Applications/device-slot Approver.app without modifying lend/config.json"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install/uninstall, and adb health without writing"},
@@ -160,13 +163,14 @@ type lendSetupApplet struct {
 }
 
 type lendSetupOutput struct {
-	ConfigPath string          `json:"config_path"`
-	Config     lend.Config     `json:"config"`
-	KeepAwake  bool            `json:"keep_awake"`
-	Changed    bool            `json:"changed"`
-	DryRun     bool            `json:"dry_run"`
-	ADB        lendADBHealth   `json:"adb"`
-	Applet     lendSetupApplet `json:"applet"`
+	ConfigPath     string          `json:"config_path"`
+	Config         lend.Config     `json:"config"`
+	KeepAwake      bool            `json:"keep_awake"`
+	TURNConfigured bool            `json:"turn_configured"`
+	Changed        bool            `json:"changed"`
+	DryRun         bool            `json:"dry_run"`
+	ADB            lendADBHealth   `json:"adb"`
+	Applet         lendSetupApplet `json:"applet"`
 }
 
 func guiEnvLookup(stateDir, home string) func(string) string {
@@ -242,7 +246,7 @@ func probeNonStandardLendADB(ctx context.Context, env *registry.Env, stateDir st
 func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"lend", "setup"}
 	if in.Bool("uninstall") {
-		for _, conflict := range []string{"broker", "remove-broker", "adb-path", "clear-adb-path", "max-ttl", "transport", "stun", "no-stun", "keep-awake"} {
+		for _, conflict := range []string{"broker", "remove-broker", "adb-path", "clear-adb-path", "max-ttl", "transport", "stun", "no-stun", "turn-uri", "turn-secret-stdin", "clear-turn", "keep-awake"} {
 			if in.Given(conflict) {
 				return registry.Result{}, registry.UsageFor(env.Program, path, "--uninstall cannot be combined with --%s", conflict)
 			}
@@ -276,11 +280,12 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		repCopy := rep
 		return registry.Result{
 			Data: lendSetupOutput{
-				ConfigPath: lend.ConfigPath(stateDir),
-				Config:     cfg,
-				KeepAwake:  cfg.EffectiveKeepAwake(),
-				Changed:    rep.Changed,
-				DryRun:     dry,
+				ConfigPath:     lend.ConfigPath(stateDir),
+				Config:         cfg.Redacted(),
+				KeepAwake:      cfg.EffectiveKeepAwake(),
+				TURNConfigured: cfg.HasTURN(),
+				Changed:        rep.Changed,
+				DryRun:         dry,
 				Applet: lendSetupApplet{
 					Supported: true,
 					Report:    &repCopy,
@@ -294,6 +299,9 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 	if in.Given("stun") && in.Bool("no-stun") {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--stun and --no-stun cannot be combined")
+	}
+	if in.Bool("clear-turn") && (in.Given("turn-uri") || in.Bool("turn-secret-stdin")) {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--clear-turn cannot be combined with --turn-uri or --turn-secret-stdin")
 	}
 
 	// Validate all independent flags BEFORE any adb probe, lock, or disk I/O (S3).
@@ -319,6 +327,22 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	if in.Bool("no-stun") {
 		v := false
 		stunEnabledVal = &v
+	}
+	var turnURIVal string
+	if in.Given("turn-uri") {
+		normTURN, terr := lend.ValidateTURNURI(in.Str("turn-uri"))
+		if terr != nil {
+			return registry.Result{}, terr
+		}
+		turnURIVal = normTURN
+	}
+	var turnSecretVal string
+	if in.Bool("turn-secret-stdin") {
+		sec, serr := readTURNSecretFromStdin(env.Streams.In)
+		if serr != nil {
+			return registry.Result{}, serr
+		}
+		turnSecretVal = sec
 	}
 	var keepAwakeVal *bool
 	if in.Given("keep-awake") {
@@ -396,7 +420,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		autoADBPath = probeNonStandardLendADB(context.Background(), env, stateDir)
 	}
 
-	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || transportVal != "" || stunURIVal != "" || stunEnabledVal != nil || keepAwakeVal != nil || autoADBPath != ""
+	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || transportVal != "" || stunURIVal != "" || stunEnabledVal != nil || turnURIVal != "" || turnSecretVal != "" || in.Bool("clear-turn") || keepAwakeVal != nil || autoADBPath != ""
 
 	// Serialize mutating load/merge/save under an inode-stable lock so
 	// concurrent `lend setup` calls cannot clobber each other's broker list;
@@ -473,6 +497,19 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		next.STUN = &v
 		mutated = true
 	}
+	if in.Bool("clear-turn") {
+		next.TURNURI = ""
+		next.TURNSecret = ""
+		mutated = true
+	}
+	if turnURIVal != "" {
+		next.TURNURI = turnURIVal
+		mutated = true
+	}
+	if turnSecretVal != "" {
+		next.TURNSecret = turnSecretVal
+		mutated = true
+	}
 	if keepAwakeVal != nil {
 		v := *keepAwakeVal
 		next.KeepAwake = &v
@@ -527,12 +564,13 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			adbHealth := inspectLendADBHealth(context.Background(), env, stateDir, norm, autoRecorded)
 			return registry.Result{
 				Data: lendSetupOutput{
-					ConfigPath: lend.ConfigPath(stateDir),
-					Config:     norm,
-					KeepAwake:  norm.EffectiveKeepAwake(),
-					Changed:    configChanged,
-					DryRun:     dry,
-					ADB:        adbHealth,
+					ConfigPath:     lend.ConfigPath(stateDir),
+					Config:         norm.Redacted(),
+					KeepAwake:      norm.EffectiveKeepAwake(),
+					TURNConfigured: norm.HasTURN(),
+					Changed:        configChanged,
+					DryRun:         dry,
+					ADB:            adbHealth,
 					Applet: lendSetupApplet{
 						Supported:  true,
 						ErrorCode:  envelope.As(aerr).Code,
@@ -569,13 +607,14 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 	res := registry.Result{
 		Data: lendSetupOutput{
-			ConfigPath: lend.ConfigPath(stateDir),
-			Config:     norm,
-			KeepAwake:  norm.EffectiveKeepAwake(),
-			Changed:    configChanged || appletChanged,
-			DryRun:     dry,
-			ADB:        adbHealth,
-			Applet:     appletOut,
+			ConfigPath:     lend.ConfigPath(stateDir),
+			Config:         norm.Redacted(),
+			KeepAwake:      norm.EffectiveKeepAwake(),
+			TURNConfigured: norm.HasTURN(),
+			Changed:        configChanged || appletChanged,
+			DryRun:         dry,
+			ADB:            adbHealth,
+			Applet:         appletOut,
 		},
 		Warnings: warnings,
 	}
@@ -748,6 +787,11 @@ func textLendSetup(d any) string {
 		stunStr = "off"
 	}
 	fmt.Fprintf(&b, "  stun: %s\n", stunStr)
+	turnStr := "off"
+	if o.TURNConfigured {
+		turnStr = "configured"
+	}
+	fmt.Fprintf(&b, "  turn: %s\n", turnStr)
 	keepAwakeStr := "on"
 	if !o.KeepAwake {
 		keepAwakeStr = "off"
@@ -1018,6 +1062,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	}
 
 	ownerSTUN := cfg.EffectiveSTUN()
+	turnURI, turnCred := ownerTURNProviderFor(cfg)
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
 		StateDir:          stateDir,
 		ConfiguredBrokers: cfg.Brokers,
@@ -1025,6 +1070,8 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		Transport:         cfg.EffectiveTransport(),
 		STUN:              &ownerSTUN,
 		STUNURI:           cfg.EffectiveSTUNURI(),
+		TURNURI:           turnURI,
+		TURNCredential:    turnCred,
 		Direct:            directProviderFor(env),
 		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
 			return discoverLendPhysicalAndroidDevices(dctx, env, cfg, adbPort)
@@ -1062,6 +1109,36 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		return registry.Result{}, err
 	}
 	return ok(res)
+}
+
+func readTURNSecretFromStdin(r io.Reader) (string, error) {
+	if r == nil {
+		return "", envelope.New(envelope.CodeInvalidInput, "missing TURN shared secret on stdin")
+	}
+	const maxRead = 1024
+	raw, err := io.ReadAll(io.LimitReader(r, maxRead+1))
+	if err != nil {
+		return "", envelope.New(envelope.CodeInvalidInput, "read TURN shared secret from stdin: %v", err)
+	}
+	if len(raw) > maxRead {
+		return "", envelope.New(envelope.CodeInvalidInput, "TURN shared secret on stdin exceeds maximum length")
+	}
+	s := strings.TrimSuffix(string(raw), "\n")
+	s = strings.TrimSuffix(s, "\r")
+	if strings.ContainsAny(s, "\r\n") {
+		return "", envelope.New(envelope.CodeInvalidInput, "TURN shared secret on stdin must be a single line")
+	}
+	return lend.ValidateTURNSecret(s)
+}
+
+func ownerTURNProviderFor(cfg lend.Config) (string, lend.TURNCredentialProvider) {
+	if !cfg.HasTURN() {
+		return "", nil
+	}
+	secret := cfg.TURNSecret
+	return cfg.TURNURI, func(now time.Time) (lend.TURNCredential, error) {
+		return lend.DeriveTURNRESTCredential(secret, now, lend.DefaultTURNCredentialTTL)
+	}
 }
 
 func readSingleStdinLine(r io.Reader) (string, error) {

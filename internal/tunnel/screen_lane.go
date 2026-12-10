@@ -64,8 +64,9 @@ type ScreenOpenRequest struct {
 type ScreenLane struct {
 	Video        *EncryptedConn
 	Input        *EncryptedConn
-	Mode         string // "direct" | "relay"
-	Channel      string // relay channel name ("screen" or "screen-<gen>")
+	Mode         string   // "direct" | "relay"
+	Path         PathKind // negotiated carrier path ("direct_lan" | "direct_p2p" | "turn_udp" | "relay")
+	Channel      string   // relay channel name ("screen" or "screen-<gen>")
 	Gen          uint32
 	Rights       string
 	MaxSize      int
@@ -75,6 +76,16 @@ type ScreenLane struct {
 
 // IsRelay reports whether this screen lane rides a dedicated relay WebSocket.
 func (l *ScreenLane) IsRelay() bool { return l != nil && l.Mode == screenModeRelay }
+
+// UsesRelayEncoderCap reports whether this screen lane must use the
+// conservative relay encoder ceiling (both WS relay and turn_udp until Goal 05
+// measures a TURN-specific cap, v0.7.0 spec §1 D4).
+func (l *ScreenLane) UsesRelayEncoderCap() bool {
+	if l == nil {
+		return true
+	}
+	return l.IsRelay() || l.Path == PathTurnUDP
+}
 
 // Close terminates both video and input encrypted connections cleanly.
 func (l *ScreenLane) Close() error {

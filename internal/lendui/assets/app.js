@@ -559,12 +559,14 @@
   var VALID_PATHS = {
     relay: true,
     direct_lan: true,
-    direct_p2p: true
+    direct_p2p: true,
+    turn_udp: true
   };
   var VALID_FALLBACK_REASONS = {
     forced_relay: true,
     no_candidates: true,
     stun_unreachable: true,
+    turn_unreachable: true,
     ice_timeout: true,
     ice_pair_aborted: true,
     quic_handshake_timeout: true,

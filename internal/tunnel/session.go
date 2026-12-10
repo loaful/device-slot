@@ -679,7 +679,12 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 
 	screenMux := sessionScreenMux(h.session)
 	isDirect := screenMux != nil
-	maxSize, maxFPS, bitRate, err := clampScreenEncoder(!isDirect, req.MaxSize, req.MaxFPS, req.VideoBitRate)
+	sessionPath := PathRelay
+	if h.session != nil {
+		sessionPath = h.session.Path()
+	}
+	useRelayEncoderCap := !isDirect || sessionPath == PathTurnUDP
+	maxSize, maxFPS, bitRate, err := clampScreenEncoder(useRelayEncoderCap, req.MaxSize, req.MaxFPS, req.VideoBitRate)
 	if err != nil {
 		replyRPCErr(st, err)
 		return
@@ -826,6 +831,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 			Video:        videoEnc,
 			Input:        inputEnc,
 			Mode:         mode,
+			Path:         sessionPath,
 			Channel:      channel,
 			Gen:          gen,
 			Rights:       h.screenRights,
@@ -1160,7 +1166,7 @@ func (r *RemoteSession) CloseReport() CloseReport {
 	return r.session.CloseReport()
 }
 
-// Path returns the session's negotiated path label (`relay`, `direct_lan`, `direct_p2p`).
+// Path returns the session's negotiated path label (`relay`, `direct_lan`, `direct_p2p`, `turn_udp`).
 func (r *RemoteSession) Path() PathKind {
 	if r == nil || r.session == nil {
 		return PathRelay
@@ -1350,6 +1356,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		Video:        videoEnc,
 		Input:        inputEnc,
 		Mode:         resp.ScreenMode,
+		Path:         r.Path(),
 		Channel:      resp.ScreenChannel,
 		Gen:          resp.ScreenGen,
 		Rights:       resp.ScreenRights,

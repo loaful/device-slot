@@ -79,7 +79,7 @@ func borrowVerbs(program string) []*registry.Verb {
 				"opens /v1/lend wait BEFORE emitting one JSON lend_link event on stderr with web_url, direct_url, and caller_fingerprint",
 				"zero interface enumeration, DNS, UDP, or STUN before Grant/Accept; forced --transport relay never constructs ICE on either side",
 				"keeps Csk, I, Xc, session, and ticket strictly in process memory (zero secrets written to disk)",
-				"emits one JSON borrow_connected event on stderr strictly after CommitAck reporting the committed path (direct_lan, direct_p2p, or relay) with zero raw candidates, IPs, or STUN URLs",
+				"emits one JSON borrow_connected event on stderr strictly after CommitAck reporting the committed path (direct_lan, direct_p2p, turn_udp, or relay) with zero raw candidates, IPs, or STUN/TURN URLs",
 				"serves stock adb and/or 0600 screen.sock strictly inside a 0500 per-lease socket directory with no forward, no reverse, DevTools denied, and no renewal",
 				"command mode (`borrow -- <cmd>`) injects DEVICE_SLOT_SCREEN_SOCKET (for view/interact/debug) and/or ADB_SERVER_SOCKET (for info/debug), sends authenticated caller_released on child exit, and propagates child status",
 				"task mode (`borrow --hold`) prints active socket endpoints, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",

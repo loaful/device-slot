@@ -34,6 +34,8 @@ func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler 
 		pathClass := PathDirect
 		if lane.IsRelay() {
 			pathClass = PathRelay
+		} else if lane.UsesRelayEncoderCap() {
+			pathClass = PathTurnUDP
 		}
 		sess, err := StartSession(ctx, SessionConfig{
 			Bridge:              cfg.Bridge,
