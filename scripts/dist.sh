@@ -25,9 +25,9 @@ fi
 
 if [[ -z "${VERSION:-}" ]]; then
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    VERSION="$(git describe --tags --always 2>/dev/null || echo 0.1.0-dev)"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || echo v0.8.0)"
   else
-    VERSION="0.1.0-dev"
+    VERSION="v0.8.0"
   fi
 fi
 
@@ -78,6 +78,9 @@ for target in $DIST_TARGETS; do
   ln -s device-slot "${pkg_dir}/adb-slot"
   cp README.md "${pkg_dir}/README.md"
   cp internal/skill/SKILL.md "${pkg_dir}/SKILL.md"
+  if [[ -d internal/skill/references ]]; then
+    cp -R internal/skill/references "${pkg_dir}/references"
+  fi
   cp internal/skill/ADB_SLOT_SKILL.md "${pkg_dir}/ADB_SLOT_SKILL.md"
 
   tar_name="${pkg_name}.tar.gz"

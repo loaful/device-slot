@@ -15,7 +15,7 @@ import (
 
 // version is set at build time with -ldflags "-X
 // github.com/loaful/device-slot/internal/cli.version=<v>".
-var version = "0.1.0-dev"
+var version = "v0.8.0"
 
 // Build declares every device-slot command with the canonical program name.
 func Build() *registry.Registry {
@@ -63,26 +63,29 @@ func BuildFor(program string) *registry.Registry {
 			},
 			{
 				Path:         []string{"skill", "show"},
-				Summary:      "print the embedded SKILL.md",
+				Summary:      "print the embedded SKILL.md (or a named references/<topic>.md doc)",
 				GroupDefault: true,
+				Args: []registry.Arg{
+					{Name: "topic", Kind: sanitize.SingleLine, Help: "optional reference topic: provider, local-slots, troubleshooting, or commands"},
+				},
 				ForceTextSuccess: func(_ registry.Input, prog string) bool {
 					return prog == registry.LegacyProgram
 				},
-				Examples: []string{program + " skill show --pretty"},
+				Examples: []string{program + " skill show --pretty", program + " skill show provider --pretty"},
 				Run:      runSkillShow,
 				Text:     textSkillShow,
 			},
 			{
 				Path:       []string{"skill", "install"},
-				Summary:    "write SKILL.md to <dir>/device-slot, skills-switch's catalog, or ~/.agents/skills/device-slot",
+				Summary:    "write SKILL.md and references/ to <dir>/device-slot, skills-switch's catalog, or ~/.agents/skills/device-slot",
 				Mutating:   true,
 				Idempotent: true,
 				Flags: []registry.Flag{
-					{Name: "dir", Kind: registry.FlagString, Input: sanitize.Path, Help: "skills directory: write only <dir>/device-slot/SKILL.md"},
+					{Name: "dir", Kind: registry.FlagString, Input: sanitize.Path, Help: "skills directory: write only <dir>/device-slot/SKILL.md and references/"},
 					{Name: "dry-run", Kind: registry.FlagBool, Help: "list the targets and whether each would change; write nothing"},
 				},
 				Guardrails: []string{
-					"writes only <skills dir>/device-slot/SKILL.md, atomically",
+					"writes only <skills dir>/device-slot/SKILL.md and <skills dir>/device-slot/references/*.md, atomically",
 					"rerunning when files already match reports changed: false",
 				},
 				Examples: []string{program + " skill install --dry-run", program + " skill install --dir ./skills"},
@@ -117,15 +120,41 @@ func runSchema(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 // SkillDoc is `device-slot skill show`'s data.
 type SkillDoc struct {
-	Name     string `json:"name"`
-	Markdown string `json:"markdown"`
+	Name       string   `json:"name"`
+	Topic      string   `json:"topic,omitempty"`
+	Markdown   string   `json:"markdown"`
+	References []string `json:"references,omitempty"`
 }
 
-func runSkillShow(env *registry.Env, _ registry.Input) (registry.Result, error) {
+func runSkillShow(env *registry.Env, in registry.Input) (registry.Result, error) {
+	topic := strings.TrimSpace(in.Arg("topic"))
 	if env.Legacy {
+		if topic != "" {
+			return registry.Result{}, registry.UsageFor(env.Program, []string{"skill", "show"}, "adb-slot skill show takes no arguments")
+		}
 		return ok(SkillDoc{Name: registry.LegacyProgram, Markdown: skill.LegacyAdbSlotDoc})
 	}
-	return ok(SkillDoc{Name: skill.Name, Markdown: skill.Doc})
+	if topic == "" {
+		return ok(SkillDoc{
+			Name:       skill.Name,
+			Markdown:   skill.Doc,
+			References: skill.ReferenceNames(),
+		})
+	}
+	refName, body, found := skill.LookupReference(topic)
+	if !found {
+		return registry.Result{}, envelope.New(
+			envelope.CodeNotFound,
+			"unknown skill reference %q (valid topics: %s)",
+			topic, strings.Join(skill.ReferenceNames(), ", "),
+		).WithNextAction(env.Program + " skill show")
+	}
+	return ok(SkillDoc{
+		Name:       skill.Name,
+		Topic:      "references/" + refName,
+		Markdown:   body,
+		References: skill.ReferenceNames(),
+	})
 }
 
 func textSkillShow(d any) string { return d.(SkillDoc).Markdown }

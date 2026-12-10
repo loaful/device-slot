@@ -101,11 +101,26 @@ var (
 	hostWriteTimeout = 10 * time.Second
 )
 
+// PendingView describes a pre-Grant waiting state when `borrow --ui` opens the
+// loopback preview page before the phone owner accepts and grants the lease.
+type PendingView struct {
+	Stage             string `json:"stage"`
+	CallerFingerprint string `json:"caller_fingerprint,omitempty"`
+	Rights            string `json:"rights,omitempty"`
+	OfferExpiresUnix  int64  `json:"offer_expires_unix,omitempty"`
+}
+
 // Config configures one loopback screen UI server.
 type Config struct {
 	// SocketPath is the absolute AF_UNIX screen.sock path every WebSocket
-	// stream is bridged to.
+	// stream is bridged to. Either SocketPath or ResolveSocket is required.
 	SocketPath string
+	// ResolveSocket, when non-nil, dynamically resolves or waits for the
+	// AF_UNIX screen.sock path upon an authenticated /ws upgrade (for example
+	// while `borrow --ui` waits for the phone owner to click Grant).
+	ResolveSocket func(ctx context.Context) (string, error)
+	// Pending, when non-nil, reports pre-Grant waiting metadata on GET /api/state.
+	Pending func() *PendingView
 	// Lease, when non-nil, reports the current lease bound to SocketPath (it
 	// is called on every state read so renewals show up). A nil Lease or a
 	// false second result means no lease is known: no countdown.
@@ -127,9 +142,10 @@ type LeaseView struct {
 
 // StateView is the JSON body of GET /api/state and POST /api/release.
 type StateView struct {
-	NowUnix  int64      `json:"now_unix"`
-	Released bool       `json:"released"`
-	Lease    *LeaseView `json:"lease,omitempty"`
+	NowUnix  int64        `json:"now_unix"`
+	Released bool         `json:"released"`
+	Pending  *PendingView `json:"pending,omitempty"`
+	Lease    *LeaseView   `json:"lease,omitempty"`
 }
 
 type tokenEntry struct {
@@ -139,15 +155,18 @@ type tokenEntry struct {
 
 // Server serves the loopback screen UI for one screen.sock.
 type Server struct {
-	ln       net.Listener
-	httpSrv  *http.Server
-	host     string // literal "127.0.0.1:<port>"
-	origin   string // literal "http://127.0.0.1:<port>"
-	csp      string
-	sockPath string
-	nowFn    func() time.Time
-	leaseFn  func() (Lease, bool)
-	release  func(ctx context.Context) error
+	ln            net.Listener
+	httpSrv       *http.Server
+	host          string // literal "127.0.0.1:<port>"
+	origin        string // literal "http://127.0.0.1:<port>"
+	csp           string
+	sockPath      string
+	resolveSocket func(ctx context.Context) (string, error)
+	pendingFn     func() *PendingView
+	nowFn         func() time.Time
+	leaseFn       func() (Lease, bool)
+	release       func(ctx context.Context) error
+	closeCh       chan struct{}
 
 	mu        sync.Mutex
 	closed    bool
@@ -167,7 +186,16 @@ type Server struct {
 
 // Start binds literal tcp4 127.0.0.1:0 and starts serving the screen UI.
 func Start(cfg Config) (*Server, error) {
-	if !strings.HasPrefix(cfg.SocketPath, "/") {
+	resolveSock := cfg.ResolveSocket
+	if cfg.SocketPath != "" {
+		if !strings.HasPrefix(cfg.SocketPath, "/") {
+			return nil, envelope.New(envelope.CodeInvalidInput, "screen ui requires an absolute screen.sock path")
+		}
+		fixed := cfg.SocketPath
+		if resolveSock == nil {
+			resolveSock = func(context.Context) (string, error) { return fixed, nil }
+		}
+	} else if resolveSock == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "screen ui requires an absolute screen.sock path")
 	}
 	// Literal tcp4 127.0.0.1:0 only (enforced by internal/archtest).
@@ -186,15 +214,18 @@ func Start(cfg Config) (*Server, error) {
 	}
 	host := fmt.Sprintf("127.0.0.1:%d", tcpAddr.Port)
 	s := &Server{
-		ln:       ln,
-		host:     host,
-		origin:   "http://" + host,
-		csp:      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws://" + host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-		sockPath: cfg.SocketPath,
-		nowFn:    nowFn,
-		leaseFn:  cfg.Lease,
-		release:  cfg.Release,
-		streams:  map[*bridgeStream]struct{}{},
+		ln:            ln,
+		host:          host,
+		origin:        "http://" + host,
+		csp:           "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws://" + host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+		sockPath:      cfg.SocketPath,
+		resolveSocket: resolveSock,
+		pendingFn:     cfg.Pending,
+		nowFn:         nowFn,
+		leaseFn:       cfg.Lease,
+		release:       cfg.Release,
+		closeCh:       make(chan struct{}),
+		streams:       map[*bridgeStream]struct{}{},
 
 		serveDone: make(chan struct{}),
 	}
@@ -245,6 +276,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.closeCh)
 	s.pendingBoots = nil
 	s.sessions = nil
 	streams := make([]*bridgeStream, 0, len(s.streams))
@@ -423,6 +455,9 @@ func (s *Server) snapshot() StateView {
 	released := s.released
 	s.mu.Unlock()
 	st := StateView{NowUnix: s.nowFn().Unix(), Released: released}
+	if !released && s.pendingFn != nil {
+		st.Pending = s.pendingFn()
+	}
 	if s.leaseFn != nil {
 		if l, ok := s.leaseFn(); ok {
 			v := &LeaseView{LeaseID: l.LeaseID, Serial: l.Serial, Release: s.release != nil && !released, Note: l.Note}
@@ -614,8 +649,34 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = ws.Close(websocket.StatusPolicyViolation, "subprotocol required")
 		return
 	}
+	st.mu.Lock()
+	if st.aborted {
+		st.mu.Unlock()
+		_ = ws.CloseNow()
+		return
+	}
+	st.ws = ws
+	st.mu.Unlock()
+
+	wsCtx, wsCancel := context.WithCancel(r.Context())
+	stopClose := context.AfterFunc(wsCtx, func() {})
+	_ = stopClose
+	go func() {
+		select {
+		case <-s.closeCh:
+			wsCancel()
+		case <-wsCtx.Done():
+		}
+	}()
+	defer wsCancel()
+
+	sockPath, err := s.resolveSocket(wsCtx)
+	if err != nil || !strings.HasPrefix(sockPath, "/") {
+		_ = ws.Close(websocket.StatusInternalError, "screen.sock unavailable")
+		return
+	}
 	d := net.Dialer{Timeout: dialTimeout}
-	uc, err := d.DialContext(r.Context(), "unix", s.sockPath)
+	uc, err := d.DialContext(wsCtx, "unix", sockPath)
 	if err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "screen.sock unavailable")
 		return

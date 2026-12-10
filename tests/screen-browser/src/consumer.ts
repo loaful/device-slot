@@ -1158,14 +1158,23 @@ interface LeaseStateView {
   note?: string;
 }
 
+interface PendingStateView {
+  stage: string;
+  caller_fingerprint?: string;
+  rights?: string;
+  offer_expires_unix?: number;
+}
+
 interface UIStateView {
   now_unix: number;
   released: boolean;
+  pending?: PendingStateView;
   lease?: LeaseStateView;
 }
 
 const SESSION_HEADER = "X-Device-Slot-Token";
 const STATE_POLL_MS = 10_000;
+const PENDING_POLL_MS = 2_000;
 const COUNTDOWN_LOW_SECONDS = 120;
 
 /**
@@ -1189,6 +1198,8 @@ class ScreenShell {
   #notice: HTMLElement;
   #controls: Array<HTMLButtonElement | HTMLInputElement>;
   #lease: LeaseStateView | null = null;
+  #pending: PendingStateView | null = null;
+  #pollIntervalMs = STATE_POLL_MS;
   #stateKnown = false;
   /** The loopback API stopped answering (screen ui exited): no more polls. */
   #apiGone = false;
@@ -1267,6 +1278,7 @@ class ScreenShell {
     this.#apiGone = true;
     window.clearInterval(this.#pollTimer);
     this.#lease = null;
+    this.#pending = null;
     this.render();
   }
 
@@ -1289,8 +1301,15 @@ class ScreenShell {
       if (this.#apiGone || this.#released) return;
       this.#clockSkewSec = st.now_unix - Date.now() / 1000;
       this.#lease = st.lease ?? null;
+      this.#pending = st.pending ?? null;
       this.#stateKnown = true;
       if (st.released) this.#released = true;
+      const wantPollMs = this.#pending ? PENDING_POLL_MS : STATE_POLL_MS;
+      if (wantPollMs !== this.#pollIntervalMs && !this.#apiGone && !this.#released) {
+        this.#pollIntervalMs = wantPollMs;
+        window.clearInterval(this.#pollTimer);
+        this.#pollTimer = window.setInterval(() => void this.#pollState(), this.#pollIntervalMs);
+      }
       this.render();
     } catch {
       // Network failure: screen ui has exited (it exits when the screen
@@ -1344,8 +1363,15 @@ class ScreenShell {
   #renderCountdown(): void {
     const exp = this.#lease?.expires_unix;
     if (this.#released || exp === undefined) {
+      const offerExp = !this.#released ? this.#pending?.offer_expires_unix : undefined;
+      if (offerExp !== undefined) {
+        const left = offerExp - (Date.now() / 1000 + this.#clockSkewSec);
+        this.#countdown.textContent = `Offer ${formatRemaining(left)}`;
+        this.#countdown.classList.toggle("low", left < COUNTDOWN_LOW_SECONDS);
+        return;
+      }
       this.#countdown.textContent =
-        this.#stateKnown && !this.#lease && !this.#released && !this.#apiGone ? "No lease info" : "";
+        this.#stateKnown && !this.#lease && !this.#pending && !this.#released && !this.#apiGone ? "No lease info" : "";
       this.#countdown.classList.remove("low");
       return;
     }
@@ -1365,7 +1391,8 @@ class ScreenShell {
       void this.#pollState();
     }
     const hello = st.hello;
-    const rights = hello?.rights ?? "";
+    const waitingGrant = !this.#released && st.end === null && hello === null && this.#pending !== null;
+    const rights = hello?.rights ?? this.#pending?.rights ?? "";
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
       ? "ended"
       : st.connected && hello
@@ -1376,16 +1403,20 @@ class ScreenShell {
     this.#conn.textContent =
       phase === "live"
         ? "Live"
-        : phase === "connecting"
-          ? "Connecting…"
-          : this.#released
-            ? "Released"
-            : st.end
-              ? `Ended: ${st.end.code}`
-              : "Disconnected";
+        : waitingGrant
+          ? "Waiting for provider…"
+          : phase === "connecting"
+            ? "Connecting…"
+            : this.#released
+              ? "Released"
+              : st.end
+                ? `Ended: ${st.end.code}`
+                : "Disconnected";
     this.#device.textContent = hello
       ? `${hello.device_name || this.#lease?.serial || "device"} · ${hello.width}×${hello.height}`
-      : "";
+      : waitingGrant && this.#pending?.caller_fingerprint
+        ? `Fingerprint ${this.#pending.caller_fingerprint}`
+        : "";
     this.#rights.textContent = rights === "view" ? "View only" : rights;
     this.#rights.classList.toggle("view", rights === "view");
     const canInput = phase === "live" && this.#consumer.canInput();
@@ -1398,8 +1429,11 @@ class ScreenShell {
     const ack = st.lastInputAck;
     const ackNote = ack && !ack.ok ? `Last input refused: ${ack.code ?? "error"} ${ack.message ?? ""}`.trim() : "";
     const endNote = st.end && !this.#released ? `Screen session ended (${st.end.code})${st.end.message ? `: ${st.end.message}` : ""}` : "";
+    const waitingNote = waitingGrant
+      ? "Share the lend link with the phone owner. Live preview starts automatically when they click Grant."
+      : "";
     const leaseNote = this.#released ? "" : (this.#lease?.note ?? "");
-    const text = [this.#message, endNote, ackNote, leaseNote].filter((s) => s !== "").join("\n");
+    const text = [this.#message, endNote, ackNote, waitingNote, leaseNote].filter((s) => s !== "").join("\n");
     if (this.#notice.textContent !== text) this.#notice.textContent = text;
   }
 }

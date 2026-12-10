@@ -5,7 +5,7 @@ PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
 # VERSION is embedded into `device-slot version` and dist tarball names.
-VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo 0.1.0-dev)
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo v0.8.0)
 
 # verify-cli-contract.sh requires Bash 4.2+; prefer Homebrew/usr-local Bash
 # before falling back to PATH so macOS's default /bin/bash 3.2 does not fail.

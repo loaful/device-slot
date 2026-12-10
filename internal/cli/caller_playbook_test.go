@@ -98,10 +98,10 @@ func runShellExample(t *testing.T, block, wantVerb string, env map[string]string
 }
 
 // TestSkillRoutesRolesFirst keeps the role router at the top of SKILL.md with
-// the 5-step Remote Caller fast path right after it, verifies host dry-run
-// probes and happy-path preflights are forbidden/deferred, checks clean
-// web_url-only first-message guidance, bounded logcat and borrow release rules,
-// and ensures the Host quickstart section remains accurate.
+// the 5-step 1-command Coder SOP right after it, verifies progressive disclosure
+// into references/{provider,local-slots,troubleshooting,commands}.md, checks
+// clean web_url-only first-message guidance, bounded logcat and borrow release
+// rules, and ensures the disclosed Provider reference routes humans to lend setup.
 func TestSkillRoutesRolesFirst(t *testing.T) {
 	var heads []string
 	for _, line := range strings.Split(skill.Doc, "\n") {
@@ -109,14 +109,24 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 			heads = append(heads, h)
 		}
 	}
-	if len(heads) < 2 || heads[0] != "Which role are you?" || heads[1] != "Remote Caller playbook (cloud executor agent)" {
-		t.Fatalf("SKILL.md must open with the role router and then the Remote Caller playbook: %q", heads)
+	if len(heads) != 3 ||
+		heads[0] != "Which role are you?" ||
+		heads[1] != "Coder SOP: remote physical Android phone (1 command)" ||
+		heads[2] != "Disclosed references (`references/`)" {
+		t.Fatalf("SKILL.md must stay focused on role router -> Coder SOP -> Disclosed references: %q", heads)
 	}
-	router := skill.Doc[strings.Index(skill.Doc, "## Which role are you?"):strings.Index(skill.Doc, "## Remote Caller playbook")]
+	// Keep top-level SKILL.md compact (progressive disclosure, <= 160 lines).
+	if nLines := strings.Count(skill.Doc, "\n") + 1; nLines > 160 {
+		t.Errorf("top-level SKILL.md has %d lines; keep <= 160 lines via references/ disclosure", nLines)
+	}
+
+	router := skill.Doc[strings.Index(skill.Doc, "## Which role are you?"):strings.Index(skill.Doc, "## Coder SOP")]
 	for _, want := range []string{
-		"**Remote Caller**",
+		"**Coder / Remote Caller**",
+		"**Provider helper**",
 		"**Local agent**",
-		"**Device-host helper**",
+		"`references/provider.md`",
+		"`references/local-slots.md`",
 		"never clicks Grant, approves, denies, or confirms on the owner's behalf",
 		"`lease`",
 		"`lend setup` (including `--dry-run`)",
@@ -128,12 +138,10 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		}
 	}
 
-	playbook := skill.Doc[strings.Index(skill.Doc, "## Remote Caller playbook"):strings.Index(skill.Doc, "## Local iOS")]
-	rulesIdx := strings.Index(playbook, "### Rules")
-	troubleIdx := strings.Index(playbook, "### Troubleshooting and errors")
-	if rulesIdx < 0 || troubleIdx < 0 || !(rulesIdx < troubleIdx) {
-		t.Fatalf("Remote Caller playbook must order fast path -> ### Rules -> ### Troubleshooting and errors (rules=%d trouble=%d)",
-			rulesIdx, troubleIdx)
+	playbook := skill.Doc[strings.Index(skill.Doc, "## Coder SOP"):strings.Index(skill.Doc, "## Disclosed references")]
+	rulesIdx := strings.Index(playbook, "### Guardrails")
+	if rulesIdx < 0 {
+		t.Fatal("Coder SOP lacks ### Guardrails section")
 	}
 
 	fastPath := playbook[:rulesIdx]
@@ -144,37 +152,38 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		}
 	}
 	if strings.Join(stepNums, ",") != "1,2,3,4,5" {
-		t.Fatalf("Remote Caller fast path must have exactly 5 numbered steps (1..5), got %q", stepNums)
+		t.Fatalf("Coder SOP fast path must have exactly 5 numbered steps (1..5), got %q", stepNums)
 	}
 	for _, want := range []string{
 		"$DEVICE_SLOT_BROKER",
 		"ask the user once immediately",
-		"bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation",
+		"Bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation",
 		"Skip `device-slot version`, `adb version`, and network checks on the happy path",
 		"so the `lend_link` event stays one JSON line on stderr",
+		`device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui`,
 		`device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --hold`,
 		`"` + `event":"lend_link` + `"`,
-		"**Send the link 1:1**",
-		"Include ONLY three items in the first message",
+		"**send the link 1:1**",
+		"ONLY three items",
 		"`web_url` Markdown link",
 		"`caller_fingerprint`",
 		"`offer_expires_at`",
 		"only if the owner says the web link did not open",
 		"`direct_url`",
 		"`device-slot lend accept`",
-		"the owner does not need to reply after clicking Grant",
+		"The owner does not need to reply after clicking Grant",
 		"`data.adb_server_socket`",
 		"`data.android_serial`",
 		"`data.device_slot_lease`",
 		"`data.expires_at`",
-		"bind `DEVICE_SLOT_LEASE` to this holder's `data.device_slot_lease` in the release shell",
+		"bind `DEVICE_SLOT_LEASE` to `data.device_slot_lease` in the release shell",
 		`device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`,
 		"Owner Cancel",
 		"`device_code_expired`",
 		"wait for the user to ask to reopen",
 	} {
 		if !strings.Contains(fastPath, want) {
-			t.Errorf("Remote Caller 5-step fast path lacks %q", want)
+			t.Errorf("Coder 5-step SOP lacks %q", want)
 		}
 	}
 	for _, forbid := range []string{
@@ -182,7 +191,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"Fallbacks, in the same 1:1 message",
 	} {
 		if strings.Contains(fastPath, forbid) {
-			t.Errorf("Remote Caller fast path must not contain %q", forbid)
+			t.Errorf("Coder fast path must not contain %q", forbid)
 		}
 	}
 	webV2 := strings.Index(fastPath, "`web_url` Markdown link")
@@ -192,41 +201,28 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		t.Errorf("borrow fast path must keep web_url first and gate direct_url strictly as a fallback when web_url fails to open")
 	}
 
-	// Verify the Step 2 --hold snippet executes cleanly through sh, honors a
-	// current-turn broker URL bound in the same shell over a conflicting
-	// inherited DEVICE_SLOT_BROKER, and passes borrow --hold --dry-run.
-	holdIdx := strings.Index(fastPath, "```sh\n")
-	if holdIdx < 0 {
-		t.Fatal("Remote Caller fast path lacks the --hold ```sh snippet")
-	}
-	holdRest := fastPath[holdIdx+len("```sh\n"):]
-	holdEnd := strings.Index(holdRest, "```")
-	if holdEnd < 0 {
-		t.Fatal("Remote Caller --hold ```sh snippet is not closed")
-	}
-	if strings.Contains(fastPath[:holdIdx], "<!-- playbook-example -->") {
-		t.Fatal("expected --hold snippet before <!-- playbook-example --> in Step 2")
-	}
+	// Verify the Step 2 default `--ui` snippet executes cleanly through sh,
+	// honors a current-turn broker URL bound in the same shell over a conflicting
+	// inherited DEVICE_SLOT_BROKER, and passes borrow --ui --dry-run.
 	const wantBroker = "https://turn-selected.example.com/slot"
-	boundHoldScript := "DEVICE_SLOT_BROKER=" + sanitize.ShellWord(wantBroker) + "\n" + holdRest[:holdEnd]
-	holdArgs := runShellExample(t, boundHoldScript, "borrow", map[string]string{
-		"DEVICE_SLOT_BROKER": "https://stale-inherited.example.invalid/slot",
+	uiExArgs := playbookExample(t, "<!-- playbook-ui-example -->", "borrow", nil, map[string]string{
+		"DEVICE_SLOT_BROKER": wantBroker,
 	})
-	dryArgs := append(append([]string(nil), holdArgs...), "--dry-run")
+	dryArgs := append(append([]string(nil), uiExArgs...), "--dry-run")
 	code, dryOut, dryErr := runNativeCLI(t, shortCLIDir(t, "ds-hold-ex-"), shortCLIDir(t, "ds-hold-home-"), map[string]string{
 		"DEVICE_SLOT_BROKER": "https://stale-inherited.example.invalid/slot",
 	}, dryArgs[1:]...)
-	if code != 0 || !strings.Contains(dryOut, `"hold":true`) || !strings.Contains(dryOut, `"dry_run":true`) ||
-		!strings.Contains(dryOut, `"broker":"`+wantBroker+`"`) {
-		t.Fatalf("Step 2 --hold snippet failed dry-run or picked wrong broker: code=%d out=%q err=%q", code, dryOut, dryErr)
+	if code != 0 || !strings.Contains(dryOut, `"hold":true`) || !strings.Contains(dryOut, `"ui":true`) ||
+		!strings.Contains(dryOut, `"dry_run":true`) || !strings.Contains(dryOut, `"broker":"`+wantBroker+`"`) {
+		t.Fatalf("Step 2 --ui snippet failed dry-run or picked wrong broker: code=%d out=%q err=%q", code, dryOut, dryErr)
 	}
 
-	// Verify Step 4's embedded borrow release command bound to the current
+	// Verify Step 5's embedded borrow release command bound to the current
 	// holder's lease id overrides any stale inherited DEVICE_SLOT_LEASE.
 	const wantLease = "sl-current-holder"
 	const releaseCmd = `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`
 	if !strings.Contains(fastPath, "`"+releaseCmd+"`") {
-		t.Fatalf("Step 4 lacks exact release command %q", releaseCmd)
+		t.Fatalf("Step 5 lacks exact release command %q", releaseCmd)
 	}
 	boundReleaseScript := "DEVICE_SLOT_LEASE=" + sanitize.ShellWord(wantLease) + "\n" +
 		strings.Replace(releaseCmd, "device-slot ", "device-slot --json ", 1) + "\n"
@@ -238,10 +234,10 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"DEVICE_SLOT_LEASE": "sl-older-session",
 	}, relDryArgs[1:]...)
 	if relCode != 4 || !strings.Contains(relOut, wantLease) || strings.Contains(relOut, "sl-older-session") {
-		t.Fatalf("Step 4 bound borrow release dry-run resolved wrong lease: code=%d out=%q err=%q", relCode, relOut, relErr)
+		t.Fatalf("Step 5 bound borrow release dry-run resolved wrong lease: code=%d out=%q err=%q", relCode, relOut, relErr)
 	}
 
-	rulesAndTrouble := playbook[rulesIdx:]
+	guardrails := playbook[rulesIdx:]
 	for _, want := range []string{
 		"`adb logcat -d -t 200`",
 		"`timeout 15s adb logcat --pid=\"$PID\"`",
@@ -250,6 +246,14 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"`adb connect`",
 		"`adb root`",
 		"`adb -H`/`-P`",
+	} {
+		if !strings.Contains(guardrails, want) {
+			t.Errorf("Guardrails section lacks %q", want)
+		}
+	}
+
+	troubleDoc := skill.References["troubleshooting.md"]
+	for _, want := range []string{
 		"Only when `borrow` or an in-lease `adb` command fails",
 		"`device-slot version`",
 		"`adb version`",
@@ -257,22 +261,19 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"`borrow_ended`",
 		"emits `borrow_ended` on stderr only on abnormal termination",
 	} {
-		if !strings.Contains(rulesAndTrouble, want) {
-			t.Errorf("Rules/Troubleshooting section lacks %q", want)
+		if !strings.Contains(troubleDoc, want) {
+			t.Errorf("references/troubleshooting.md lacks %q", want)
 		}
 	}
 
-	hostStart := strings.Index(skill.Doc, "## Host quickstart")
-	hostEnd := strings.Index(skill.Doc, "## Version and upgrade")
-	if hostStart < 0 || hostEnd < 0 || hostEnd <= hostStart {
-		t.Fatal("SKILL.md missing Host quickstart section")
+	provDoc := skill.References["provider.md"]
+	if !strings.Contains(provDoc, "device-slot lend setup --broker") {
+		t.Errorf("references/provider.md must route humans to lend setup")
 	}
-	hostSec := skill.Doc[hostStart:hostEnd]
-	if !strings.Contains(hostSec, "device-slot lend setup --broker") {
-		t.Errorf("Host quickstart must route humans to lend setup")
-	}
-	if strings.Contains(skill.Doc, "provider serve") || strings.Contains(skill.Doc, "provider setup") || strings.Contains(skill.Doc, "auth login") {
-		t.Errorf("SKILL.md must not document retired Pool commands")
+	for _, doc := range []string{skill.Doc, provDoc, troubleDoc, skill.References["local-slots.md"]} {
+		if strings.Contains(doc, "provider serve") || strings.Contains(doc, "provider setup") || strings.Contains(doc, "auth login") {
+			t.Errorf("skill bundle must not document retired Pool commands")
+		}
 	}
 }
 
@@ -281,14 +282,13 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 // preview rights, view/interact readiness without data.adb_server_socket,
 // and runnable view / info / screen ui (--socket + --lease + --no-open) examples.
 func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
-	playbook := skill.Doc[strings.Index(skill.Doc, "## Remote Caller playbook"):strings.Index(skill.Doc, "## Local iOS")]
-	rulesIdx := strings.Index(playbook, "### Rules")
-	troubleIdx := strings.Index(playbook, "### Troubleshooting and errors")
-	if rulesIdx < 0 || troubleIdx < 0 || !(rulesIdx < troubleIdx) {
-		t.Fatalf("missing Rules/Troubleshooting sections (rules=%d trouble=%d)", rulesIdx, troubleIdx)
+	playbook := skill.Doc[strings.Index(skill.Doc, "## Coder SOP"):strings.Index(skill.Doc, "## Disclosed references")]
+	rulesIdx := strings.Index(playbook, "### Guardrails")
+	if rulesIdx < 0 {
+		t.Fatal("missing ### Guardrails section")
 	}
 	fastPath := playbook[:rulesIdx]
-	rulesSec := playbook[rulesIdx:troubleIdx]
+	rulesSec := playbook[rulesIdx:]
 
 	// Parse the 3-row link table in Step 3.
 	tableAnchor := strings.Index(fastPath, "**Two links, two people.**")
@@ -346,7 +346,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 		t.Errorf("row 2 rule lacks native-launch fallback condition: %q", rows[1][2])
 	}
 
-	// Row 3: screen ui -> Caller ONLY, own browser on the same machine.
+	// Row 3: screen ui -> Coder / Caller ONLY, own browser on the same machine.
 	if !strings.Contains(rows[2][0], "`screen ui`") || !strings.Contains(rows[2][0], "http://127.0.0.1:<port>/#boot=") {
 		t.Errorf("row 3 link = %q, want screen ui loopback URL", rows[2][0])
 	}
@@ -359,7 +359,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 		}
 	}
 
-	// Rules section reiterates the two-link boundary.
+	// Guardrails section reiterates the two-link boundary.
 	for _, want := range []string{
 		"**Two links, two people.**",
 		"`lend_link.web_url`",
@@ -371,7 +371,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 		"remote executor",
 	} {
 		if !strings.Contains(rulesSec, want) {
-			t.Errorf("Rules section lacks %q", want)
+			t.Errorf("Guardrails section lacks %q", want)
 		}
 	}
 
@@ -381,13 +381,13 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 		"`--rights interact`",
 		"`--rights debug`",
 		"`--rights info`",
-		"`info` has no screen preview",
+		"no screen UI",
 		"Under `view` or `interact`, readiness uses `data.device_slot_screen_socket`",
 		"does NOT require `data.adb_server_socket`",
 		"omit `--no-open`",
 	} {
 		if !strings.Contains(fastPath, want) {
-			t.Errorf("Remote Caller fast path lacks %q", want)
+			t.Errorf("Coder fast path lacks %q", want)
 		}
 	}
 
@@ -399,7 +399,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 	viewDry := append(append([]string(nil), viewArgs...), "--dry-run")
 	code, out, errOut := runNativeCLI(t, shortCLIDir(t, "ds-view-ex-"), shortCLIDir(t, "ds-view-home-"), nil, viewDry[1:]...)
 	if code != 0 || !strings.Contains(out, `"rights":"view"`) || !strings.Contains(out, `"hold":true`) ||
-		!strings.Contains(out, `"dry_run":true`) || !strings.Contains(out, `"broker":"`+wantBroker+`"`) {
+		!strings.Contains(out, `"ui":true`) || !strings.Contains(out, `"dry_run":true`) || !strings.Contains(out, `"broker":"`+wantBroker+`"`) {
 		t.Fatalf("playbook view example dry-run failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
@@ -461,13 +461,14 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 // in step with the envelope's closed code table: every backticked name at the
 // head of an Errors entry must be a code.
 func TestCallerPlaybookNamesRealErrorCodes(t *testing.T) {
-	start := strings.Index(skill.Doc, "**Errors.**")
+	troubleDoc := skill.References["troubleshooting.md"]
+	start := strings.Index(troubleDoc, "**Errors.**")
 	if start < 0 {
-		t.Fatal("SKILL.md playbook has no **Errors.** step")
+		t.Fatal("references/troubleshooting.md has no **Errors.** table")
 	}
 	codes := envelope.CodeMap()
 	named := 0
-	for _, line := range strings.Split(skill.Doc[start:], "\n")[1:] {
+	for _, line := range strings.Split(troubleDoc[start:], "\n")[1:] {
 		entry, isEntry := strings.CutPrefix(strings.TrimSpace(line), "- ")
 		if !isEntry {
 			break
@@ -724,5 +725,243 @@ func TestBorrowPlaybookRunsEndToEnd(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("lend accept --gui did not exit after caller release")
+	}
+}
+
+func TestBorrowUIPlaybookOpensWaitingPreviewBeforeGrantAndTransitionsLive(t *testing.T) {
+	hostState, hostHome := shortCLIDir(t, "ds-uipb-host-"), shortCLIDir(t, "ds-uipb-hhome-")
+	callerState, callerHome := shortCLIDir(t, "ds-uipb-call-"), shortCLIDir(t, "ds-uipb-chome-")
+	dev := startPlaybookADB(t)
+	_, adbPort, err := net.SplitHostPort(dev.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, brokerURL := startFakeCLILendBroker(t)
+	if _, err := lend.SaveConfig(hostState, lend.Config{
+		Version:   lend.ConfigVersion,
+		Brokers:   []string{brokerURL},
+		Transport: lend.TransportRelay,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	uiExample := playbookExample(t, "<!-- playbook-ui-example -->", "borrow", nil, map[string]string{
+		"DEVICE_SLOT_BROKER": brokerURL,
+	})
+
+	callerMac := newFakeGUIMacTools()
+	errR, errW := io.Pipe()
+	outR, outW := io.Pipe()
+	callerDone := make(chan int, 1)
+	go func() {
+		defer errW.Close()
+		defer outW.Close()
+		env := map[string]string{
+			"DEVICE_SLOT_STATE_DIR": callerState,
+			"HOME":                  callerHome,
+			"PATH":                  os.Getenv("PATH"),
+			"DEVICE_SLOT_BROKER":    brokerURL,
+		}
+		callerDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    uiExample,
+			Getenv:  func(k string) string { return env[k] },
+			Environ: func() []string { return []string{"PATH=" + os.Getenv("PATH"), "HOME=" + callerHome} },
+			Home:    callerHome,
+			Cwd:     callerHome,
+			Mac:     callerMac,
+			Streams: envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW},
+		})
+	}()
+
+	// Step 1 & 2: Preview UI opens BEFORE Grant, and lend_link arrives on stderr.
+	var callerUIURL string
+	select {
+	case callerUIURL = <-callerMac.openedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for borrow --ui to open coder preview page before Grant")
+	}
+
+	var noticeLine string
+	errSc := bufio.NewScanner(errR)
+	for errSc.Scan() {
+		if strings.Contains(errSc.Text(), `"event":"lend_link"`) {
+			noticeLine = errSc.Text()
+			break
+		}
+	}
+	go func() {
+		for errSc.Scan() {
+		}
+	}()
+
+	var linkEvt struct {
+		Event             string `json:"event"`
+		WebURL            string `json:"web_url"`
+		DirectURL         string `json:"direct_url"`
+		CallerFingerprint string `json:"caller_fingerprint"`
+		OfferExpiresAt    string `json:"offer_expires_at"`
+		ScreenUIOrigin    string `json:"screen_ui_origin"`
+		ScreenUIOpened    *bool  `json:"screen_ui_opened"`
+	}
+	if err := json.Unmarshal([]byte(noticeLine), &linkEvt); err != nil ||
+		linkEvt.WebURL == "" || linkEvt.ScreenUIOrigin == "" ||
+		linkEvt.ScreenUIOpened == nil || !*linkEvt.ScreenUIOpened {
+		t.Fatalf("unexpected borrow --ui lend_link (%v): %q", err, noticeLine)
+	}
+
+	// Verify the coder preview page exchanges #boot= and reports waiting_for_provider BEFORE Grant.
+	browser := &http.Client{Timeout: 5 * time.Second}
+	uiOrigin, uiHash, found := strings.Cut(callerUIURL, "/#boot=")
+	if !found || uiOrigin != linkEvt.ScreenUIOrigin {
+		t.Fatalf("callerUIURL = %q, want %s/#boot=...", callerUIURL, linkEvt.ScreenUIOrigin)
+	}
+	sessReq, _ := http.NewRequest(http.MethodPost, uiOrigin+"/api/session", strings.NewReader(`{"boot":"`+uiHash+`"}`))
+	sessReq.Header.Set("Content-Type", "application/json")
+	sessReq.Header.Set("Origin", uiOrigin)
+	sessReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sessResp, err := browser.Do(sessReq)
+	if err != nil {
+		t.Fatalf("POST /api/session: %v", err)
+	}
+	var sessBody struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(sessResp.Body).Decode(&sessBody)
+	_ = sessResp.Body.Close()
+	if sessResp.StatusCode != 200 || sessBody.Token == "" {
+		t.Fatalf("session exchange status=%d token=%q", sessResp.StatusCode, sessBody.Token)
+	}
+
+	readUIState := func() (pendingStage, pendingFP, leaseID string, canRelease bool) {
+		req, _ := http.NewRequest(http.MethodGet, uiOrigin+"/api/state", nil)
+		req.Header.Set("X-Device-Slot-Token", sessBody.Token)
+		resp, derr := browser.Do(req)
+		if derr != nil {
+			t.Fatalf("GET /api/state: %v", derr)
+		}
+		defer resp.Body.Close()
+		var st struct {
+			Pending *struct {
+				Stage             string `json:"stage"`
+				CallerFingerprint string `json:"caller_fingerprint"`
+			} `json:"pending"`
+			Lease *struct {
+				LeaseID string `json:"lease_id"`
+				Release bool   `json:"release"`
+			} `json:"lease"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+			t.Fatalf("decode /api/state: %v", err)
+		}
+		if st.Pending != nil {
+			pendingStage = st.Pending.Stage
+			pendingFP = st.Pending.CallerFingerprint
+		}
+		if st.Lease != nil {
+			leaseID = st.Lease.LeaseID
+			canRelease = st.Lease.Release
+		}
+		return
+	}
+	pStage, pFP, preLease, _ := readUIState()
+	if pStage != "waiting_for_provider" || pFP != linkEvt.CallerFingerprint || preLease != "" {
+		t.Fatalf("pre-Grant UI state: stage=%q fp=%q lease=%q", pStage, pFP, preLease)
+	}
+
+	// Step 3: Provider opens link and clicks Grant.
+	hostMac := newFakeGUIMacTools()
+	dynADB := &dynamicFakeADB{devices: map[string]adb.DeviceInfo{
+		"USB-PB-UI": {Serial: "USB-PB-UI", State: "device", Props: map[string]string{"model": "Pixel_UI", "transport_id": "1"}},
+	}}
+	hostDone := make(chan int, 1)
+	go func() {
+		hostEnv := map[string]string{
+			"DEVICE_SLOT_STATE_DIR": hostState,
+			"DEVICE_SLOT_ADB_PORT":  adbPort,
+			"HOME":                  hostHome,
+		}
+		hostDone <- cli.Execute(cli.BuildFor("device-slot"), cli.Process{
+			Argv0:   "device-slot",
+			Args:    []string{"--json", "lend", "accept", "--gui"},
+			Getenv:  func(k string) string { return hostEnv[k] },
+			Environ: func() []string { return nil },
+			Home:    hostHome,
+			Cwd:     hostHome,
+			ADB:     dynADB,
+			Mac:     hostMac,
+			Streams: envelope.Streams{In: strings.NewReader(linkEvt.DirectURL + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		})
+	}()
+
+	var hostLaunchURL string
+	select {
+	case hostLaunchURL = <-hostMac.openedCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for provider lend page")
+	}
+	hOrigin, hTok := guiExchangeBoot(t, browser, hostLaunchURL)
+	hSnap := guiWaitPending(t, browser, hOrigin, hTok)
+	if stCode, _ := guiPostJSON(t, browser, hOrigin, hTok, "/api/grant",
+		`{"serial":"USB-PB-UI","selection_token":"`+hSnap.Devices[0].SelectionToken+`","rights":"debug","ttl_sec":300,"keep_awake":false}`); stCode != 200 {
+		t.Fatalf("POST /api/grant status = %d, want 200", stCode)
+	}
+
+	// stdout emits one ready JSON envelope on the same process, and preview UI transitions to active lease.
+	outSc := bufio.NewScanner(outR)
+	if !outSc.Scan() {
+		t.Fatal("borrow --ui stdout closed without ready JSON envelope")
+	}
+	var readyEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			ADBServerSocket        string `json:"adb_server_socket"`
+			DeviceSlotScreenSocket string `json:"device_slot_screen_socket"`
+			AndroidSerial          string `json:"android_serial"`
+			DeviceSlotLease        string `json:"device_slot_lease"`
+			ScreenUIOrigin         string `json:"screen_ui_origin"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(outSc.Bytes(), &readyEnv); err != nil || !readyEnv.OK ||
+		readyEnv.Data.ADBServerSocket == "" || readyEnv.Data.DeviceSlotScreenSocket == "" ||
+		readyEnv.Data.DeviceSlotLease == "" || readyEnv.Data.ScreenUIOrigin != uiOrigin {
+		t.Fatalf("unexpected borrow --ui ready stdout (%v): %s", err, outSc.Text())
+	}
+
+	postStage, _, postLease, canRelease := readUIState()
+	if postStage != "" || postLease != readyEnv.Data.DeviceSlotLease || !canRelease {
+		t.Fatalf("post-Grant UI state: pending=%q lease=%q release=%v", postStage, postLease, canRelease)
+	}
+
+	// Releasing from the preview UI button tears down both borrow --ui and host cleanly.
+	relReq, _ := http.NewRequest(http.MethodPost, uiOrigin+"/api/release", strings.NewReader(`{}`))
+	relReq.Header.Set("Content-Type", "application/json")
+	relReq.Header.Set("Origin", uiOrigin)
+	relReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	relReq.Header.Set("X-Device-Slot-Token", sessBody.Token)
+	relResp, err := browser.Do(relReq)
+	if err != nil {
+		t.Fatalf("POST /api/release: %v", err)
+	}
+	_ = relResp.Body.Close()
+	if relResp.StatusCode != 200 {
+		t.Fatalf("POST /api/release status = %d, want 200", relResp.StatusCode)
+	}
+
+	select {
+	case code := <-callerDone:
+		if code != 0 {
+			t.Fatalf("borrow --ui exit = %d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("borrow --ui did not exit after preview UI release")
+	}
+	select {
+	case hcode := <-hostDone:
+		if hcode != 0 {
+			t.Fatalf("lend accept --gui exit = %d, want 0", hcode)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("lend accept --gui did not exit after preview UI release")
 	}
 }

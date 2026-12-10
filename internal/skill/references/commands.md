@@ -1,0 +1,307 @@
+# Generated CLI Reference
+
+Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; full `schema` JSON off a TTY or `--json`, exit 0). Use `device-slot <group> --help` or `device-slot schema <target>` for progressive inspection.
+
+## Commands
+
+<!-- BEGIN GENERATED: commands -->
+- `device-slot ls [--platform <platform>] [--device-set <path>] [--fields <fields>] [--limit <n>]` — list Android and iOS device slots, live states, active leases, and persisted fences (read-only)
+  - `--platform`: filter slots by platform: android or ios
+  - `--device-set`: CoreSimulator device set directory passed to xcrun simctl --set <dir>
+  - `--fields`: comma-separated item fields to include in JSON output
+  - `--limit`: maximum number of slot items to return
+- `device-slot lease [--platform <platform>] [--phone] [--fold] [--tablet] [--emulator] [--simulator] [--physical] [--serial <id>] [--slot <id>] [--device-set <path>] [--profile <profile>] [--owner <id>] [--bind-pid <n>] [--ttl <duration>] [--wait <duration>] [--export-env] [--takeover] [--replace-lease <id>] [--replace-fence <n>] [--dry-run]` — acquire an idle Android or iOS slot, idempotently re-enter your lease, or take over a named generation (mutating, --dry-run)
+  - `--platform`: select a slot platform: android or ios
+  - `--phone`: select a phone role slot
+  - `--fold`: select a foldable/resizable role slot (Android)
+  - `--tablet`: select a tablet role slot (e.g. iPad simulator)
+  - `--emulator`: select an Android emulator slot
+  - `--simulator`: select an iOS simulator slot
+  - `--physical`: select a physical device slot (Android USB or iOS devicectl)
+  - `--serial`: select an explicit slot serial, simulator UDID, or devicectl identifier
+  - `--slot`: select an explicit slot id (alias for --serial)
+  - `--device-set`: CoreSimulator device set directory passed to xcrun simctl --set <dir>
+  - `--profile`: lease capability profile: full or h5
+  - `--owner`: explicit lease owner/principal identifier
+  - `--bind-pid`: bind lease liveness to an active local PID
+  - `--ttl`: lease time-to-live (1s..4h)
+  - `--wait`: bounded wait for a free slot (0s..10m)
+  - `--export-env`: print shell export lines for eval (fail-fast stderr on error)
+  - `--takeover`: explicitly replace an incumbent lease owned by the same principal
+  - `--replace-lease`: incumbent lease_id expected by --takeover
+  - `--replace-fence`: incumbent fence generation expected by --takeover
+  - `--dry-run`: resolve and preview without creating lock or lease files
+- `device-slot renew [serial] [--owner <id>] [--lease <id>] [--fence <n>] [--ttl <duration>] [--dry-run]` — extend TTL on an active lease without advancing its fence generation (mutating, --dry-run)
+  - `<serial>` (id): optional slot id/serial; defaults to the caller's active lease
+  - `--owner`: explicit lease owner identifier
+  - `--lease`: require active lease_id to match before renewing
+  - `--fence`: require active fence generation to match before renewing
+  - `--ttl`: new lease time-to-live (1s..4h)
+  - `--dry-run`: preview renewal without mutating state
+- `device-slot release [serial] [--owner <id>] [--device-set <path>] [--lease <id>] [--fence <n>] [--force] [--confirm <id>] [--dry-run]` — release an active lease while keeping the persisted per-slot fence intact (mutating, --dry-run, needs --confirm)
+  - `<serial>` (id): optional slot id/serial; required with --force
+  - `--owner`: explicit lease owner identifier
+  - `--device-set`: CoreSimulator device set directory for verifying an unleased simulator serial
+  - `--lease`: scope release to this lease_id (stale generations are ignored)
+  - `--fence`: scope release to this fence generation (stale generations are ignored)
+  - `--force`: release another owner's lease (requires --confirm <serial>; refused when unattended)
+  - `--confirm`: must repeat <serial> to authorize --force (-y/--yes never counts)
+  - `--dry-run`: preview release without mutating state
+- `device-slot doctor [--device-set <path>]` — inspect local adb and xcrun discovery, config validity, active leases, fences, and stale socket directories (read-only)
+  - `--device-set`: CoreSimulator device set directory to inspect
+- `device-slot unpark <slot> [--dry-run]` — verify zero lingering adb reverse mappings on a parked Android slot and clear cleanup_pending (mutating, --dry-run)
+  - `<slot>` (id): parked Android slot serial to verify and unpark
+  - `--dry-run`: verify reverse cleanup and preview unpark without mutating state
+- `device-slot exec [--platform <platform>] [--phone] [--fold] [--tablet] [--emulator] [--simulator] [--physical] [--serial <id>] [--slot <id>] [--device-set <path>] [--profile <profile>] [--scoped] [--enrolled-pkg <packages>] [--chrome-devtools] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--dry-run] -- <cmd...>` — acquire a dedicated one-shot lease, run a command with lease env injected into that child only, and release on exit (mutating, --dry-run)
+  - `--platform`: select a slot platform: android or ios
+  - `--phone`: select a phone role slot
+  - `--fold`: select a foldable/resizable role slot (Android)
+  - `--tablet`: select a tablet role slot (e.g. iPad simulator)
+  - `--emulator`: select an Android emulator slot
+  - `--simulator`: select an iOS simulator slot
+  - `--physical`: select a physical device slot (Android USB or iOS devicectl)
+  - `--serial`: select an explicit slot serial, simulator UDID, or devicectl identifier
+  - `--slot`: select an explicit slot id (alias for --serial)
+  - `--device-set`: CoreSimulator device set directory passed to xcrun simctl --set <dir>
+  - `--profile`: lease capability profile: full or h5 (h5 requires --scoped)
+  - `--scoped`: run Android child against a per-lease scoped ADB adapter socket (sets ADB_SERVER_SOCKET, enforces allowlist and lease deadline)
+  - `--enrolled-pkg`: comma-separated Android package names authorized for --profile h5 WebView DevTools (requires --scoped)
+  - `--chrome-devtools`: allow Chrome DevTools socket under --profile h5 (requires --scoped)
+  - `--owner`: explicit lease owner/principal identifier
+  - `--ttl`: lease deadline time-to-live (1s..4h)
+  - `--wait`: bounded wait for a free slot (0s..10m)
+  - `--dry-run`: resolve command and preview slot selection without acquiring a lease or running the command
+- `device-slot devtools [--phone] [--fold] [--tablet] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--app <id>] [--pid <n>] [--chrome] [--profile <profile>] [--enrolled-pkg <packages>] [--chrome-devtools] [--listen-port <n>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--dry-run]` — expose Android WebView or Chrome DevTools (CDP) on a caller-side loopback endpoint under an exclusive lease; closes with the lease (mutating, --dry-run)
+  - `--phone`: select an Android phone role slot
+  - `--fold`: select an Android foldable/resizable role slot
+  - `--tablet`: select an Android tablet role slot
+  - `--emulator`: select an Android emulator slot
+  - `--physical`: select a physical Android USB device slot
+  - `--serial`: select an explicit Android slot serial
+  - `--slot`: select an explicit slot id (alias for --serial)
+  - `--app`: Android package name whose debuggable WebView DevTools socket to expose
+  - `--pid`: explicit debuggable WebView PID whose DevTools socket to expose
+  - `--chrome`: expose Chrome DevTools (localabstract:chrome_devtools_remote)
+  - `--profile`: lease capability profile: full or h5
+  - `--enrolled-pkg`: comma-separated enrolled Android package names authorized under --profile h5
+  - `--chrome-devtools`: allow Chrome DevTools socket under --profile h5
+  - `--listen-port`: caller-side 127.0.0.1 TCP port for CDP proxy (0 picks an ephemeral port)
+  - `--owner`: explicit lease owner/principal identifier
+  - `--ttl`: lease deadline time-to-live (1s..4h)
+  - `--wait`: bounded wait for a free slot (0s..10m)
+  - `--dry-run`: preview slot and DevTools policy resolution without acquiring a lease or opening a socket
+- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
+  - `--phone`: select Android phone role slot
+  - `--fold`: select Android fold role slot
+  - `--emulator`: select Android emulator slot
+  - `--physical`: select physical Android slot
+  - `--serial`: explicit Android slot serial
+  - `--slot`: alias for --serial
+  - `--owner`: lease owner identifier
+  - `--ttl`: lease TTL (1s..4h)
+  - `--wait`: bounded wait for a free slot
+  - `--rights`: rights: view, interact, or debug
+  - `--max-size`: max video dimension (<= 1920)
+  - `--max-fps`: max video FPS (<= 60)
+  - `--bit-rate`: video bit rate bps (<= 8000000)
+  - `--dry-run`: preview slot and encoder bounds without mutating
+- `device-slot screen tap <x> <y> [--hold-ms <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch tap at (x, y) over screen.sock (mutating, --dry-run)
+  - `<x>` (id): X pixel coordinate
+  - `<y>` (id): Y pixel coordinate
+  - `--hold-ms`: down-to-up dwell ms
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen swipe <x1> <y1> <x2> <y2> [--ms <n>] [--steps <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch swipe from (x1, y1) to (x2, y2) over screen.sock (mutating, --dry-run)
+  - `<x1>` (id): start X
+  - `<y1>` (id): start Y
+  - `<x2>` (id): end X
+  - `<y2>` (id): end Y
+  - `--ms`: swipe duration ms
+  - `--steps`: move steps
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen key <code> [--meta <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject an Android keycode down+up over screen.sock (mutating, --dry-run)
+  - `<code>` (id): Android keycode integer or name (e.g. BACK, HOME, ENTER)
+  - `--meta`: Android KeyEvent metastate
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen text <text> [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject UTF-8 text (1..300 bytes) over screen.sock (mutating, --dry-run)
+  - `<text>` (single_line): UTF-8 text to inject
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen shot [--out <path>] [--format <name>] [--fresh] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — capture the cached current-epoch GOP (or --fresh epoch) as PNG or raw H.264 (mutating, --dry-run)
+  - `-o`, `--out`: output file path (required)
+  - `--format`: output format: png (via ffmpeg) or h264
+  - `--fresh`: force a fresh encoder epoch via RESET_VIDEO first
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen watch [--out <path>] [--format <name>] [--frames <n>] [--duration <duration>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — stream device-slot-screen/1 framed records (or raw H.264) to stdout or a file (read-only, --dry-run)
+  - `-o`, `--out`: output file path (omit for stdout)
+  - `--format`: stream format: wire or h264
+  - `--frames`: stop after N video frames (0 = unbounded)
+  - `--duration`: optional max duration
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot screen ui [--no-open] [--owner <id>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — open an embedded loopback WebUI to watch and control a screen.sock in the browser (mutating, --dry-run)
+  - `--no-open`: print the single-use launch URL instead of opening the default browser
+  - `--owner`: lease owner identifier for the page's release button (default: the same owner resolution as release)
+  - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
+  - `--serial`: resolve screen.sock from the active lease for this serial
+  - `--slot`: alias for --serial
+  - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot broker serve [--listen <addr>] [--path-prefix <path>] [--broker-id <id>] [--dry-run]` — run the routing-only WebSocket relay broker on a single HTTP path prefix (zero lease authority) (read-only, --dry-run)
+  - `--listen`: TCP listen address (e.g. 127.0.0.1:8080)
+  - `--path-prefix`: URL path prefix served behind a reverse proxy (e.g. /slot)
+  - `--broker-id`: optional broker instance identifier
+  - `--dry-run`: preview listen address and path prefix without binding a socket
+- `device-slot broker status [--broker <url>]` — inspect active data and lend channels on a broker (read-only)
+  - `--broker`: broker base URL (or set DEVICE_SLOT_BROKER)
+- `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--turn-uri <single_line>] [--turn-secret-stdin] [--clear-turn] [--keep-awake <name>] [--uninstall] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
+  - `--broker`: add and trust an exact broker URL (https/wss; loopback http/ws for tests)
+  - `--remove-broker`: remove a previously configured broker URL
+  - `--adb-path`: record an explicit absolute path to the adb binary for lend discovery
+  - `--clear-adb-path`: clear a previously recorded adb_path
+  - `--max-ttl`: maximum duration this host will grant per lend (default 30m, hard cap 2h)
+  - `--transport`: default owner transport policy persisted in lend/config.json: auto (default), direct, or relay
+  - `--stun`: local STUN server URI (stun:host[:port]) persisted in lend/config.json and enabling STUN; never accepted from peer
+  - `--no-stun`: disable STUN gathering on this host (persisted in lend/config.json; cannot be combined with --stun)
+  - `--turn-uri`: owner-only TURN/UDP server URI (turn:host[:port]) persisted in lend/config.json (UDP only; requires --turn-secret-stdin unless a secret is already saved; never echoed or sent to peer)
+  - `--turn-secret-stdin`: read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation
+  - `--clear-turn`: clear configured TURN URI and shared secret from lend/config.json
+  - `--keep-awake`: default keep-awake checkbox state on the macOS lend page: on (default) or off
+  - `--uninstall`: macOS: unregister and remove ~/Applications/device-slot Approver.app without modifying lend/config.json
+  - `--dry-run`: validate and preview config, applet install/uninstall, and adb health without writing
+- `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
+  - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
+- `device-slot lend status [--open] [--gui]` — list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS (read-only)
+  - `--open`: macOS: ask each live lend over its LeaseControlSocket for a fresh lend page URL and open it
+  - `--gui`: macOS (with --open): show a native dialog if nothing is currently lent (used by the Finder applet)
+- `device-slot lend stop [slot] [--slot <id>] [--lease <id>] [--fence <n>] [--dry-run]` — stop a live click-to-lend worker via its generation-bound control socket (mutating, --dry-run)
+  - `<slot>` (id): device serial of the live lend to stop (optional when only one lend is active)
+  - `--slot`: device serial of the live lend to stop
+  - `--lease`: require exact matching lease id
+  - `--fence`: require exact matching generation fence
+  - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--grant-stdin] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session (mutating, --dry-run)
+  - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
+  - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
+  - `--rights`: explicit lend rights to request: info, view, interact, or debug (default)
+  - `--ttl`: requested lend duration (10s..2h, default 15m; never renewed)
+  - `--offer-ttl`: how long the invitation waits for owner consent (10s..10m, default 10m)
+  - `--transport`: data-plane path mode after owner Accept: auto (default, ICE/QUIC direct with relay fallback), direct (fail closed if direct unreachable), or relay (never constructs ICE)
+  - `--direct-timeout`: budget for post-Accept ICE/QUIC direct setup before auto fallback or direct failure (1s..30s, default 5s)
+  - `--stun`: local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer
+  - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
+  - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
+  - `--ui`: open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold
+  - `--no-open`: with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser
+  - `--grant-stdin`: connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt
+  - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
+- `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
+  - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)
+  - `--dry-run`: check whether the named borrow --hold control socket exists without releasing
+- `device-slot share [--dry-run]` — issue one single-lease, outbound-only remote share grant from stdin JSON (opt-in) (mutating, --dry-run)
+  - `--dry-run`: validate host config, lend-setup guard, stdin grant JSON, and device attachment without leasing or dialing
+- `device-slot version [--check]` — print the build version; --check also looks up the latest release (read-only)
+  - `--check`: also look up the latest published release and how this install upgrades (network)
+- `device-slot upgrade [--check] [--dry-run]` — upgrade to the latest release: via brew for a Homebrew install, else a checksum-verified atomic replace (mutating, --dry-run)
+  - `--check`: only report the latest release and the upgrade plan; change nothing
+  - `--dry-run`: print the upgrade plan (brew command or download, checksum, and target path); change nothing
+- `device-slot schema [target]` — describe every command, flag, input kind, and exit code as JSON (read-only)
+  - `<target>` (name): a command id such as skill.install, a group name, or errors
+- `device-slot skill show [topic]` — print the embedded SKILL.md (or a named references/<topic>.md doc) (read-only)
+  - `<topic>` (single_line): optional reference topic: provider, local-slots, troubleshooting, or commands
+- `device-slot skill install [--dir <path>] [--dry-run]` — write SKILL.md and references/ to <dir>/device-slot, skills-switch's catalog, or ~/.agents/skills/device-slot (mutating, --dry-run)
+  - `--dir`: skills directory: write only <dir>/device-slot/SKILL.md and references/
+  - `--dry-run`: list the targets and whether each would change; write nothing
+<!-- END GENERATED: commands -->
+
+## Global flags
+
+<!-- BEGIN GENERATED: global-flags -->
+- `--json`: print one JSON envelope on stdout even at a terminal
+- `--pretty`: print human text: data on stdout, diagnostics on stderr, even off a terminal
+- `--no-input`: never prompt; fail with exit 2 instead
+- `-h`, `--help`: show help for the command
+- `-v`, `--version`: print build version
+- `-y`, `--yes`: accepted and ignored; it never confirms a destructive action (use --confirm)
+<!-- END GENERATED: global-flags -->
+
+## Exit codes and errors
+
+<!-- BEGIN GENERATED: exit-codes -->
+| exit | class | meaning |
+|---|---|---|
+| 0 | ok | success, dry-run preview, or idempotent no-op (changed: false) |
+| 1 | runtime | runtime or upstream (adb, broker) failure |
+| 2 | usage | usage error, invalid input/config/duration, or missing --confirm |
+| 3 | auth | authentication or approval failure |
+| 4 | not_found | slot serial, lease, or target does not exist |
+| 5 | conflict | pool locked, no free slot, slot offline, already leased, held by other, or superseded |
+| 6 | guard | unattended guard or security policy refusal |
+| 130 | interrupted | interrupted by SIGINT after cleanup |
+| 143 | terminated | terminated by SIGTERM after cleanup |
+
+| code | exit | retryable | meaning |
+|---|---|---|---|
+| `adb_unavailable` | 1 | true | adb binary is missing, not executable, timed out, or exited non-zero |
+| `broker_rate_limited` | 1 | true | the relay broker is at capacity or rate-limiting connections; retry after bounded backoff |
+| `broker_unreachable` | 1 | true | remote broker could not be reached |
+| `dependency_missing` | 1 | false | a required local helper binary (such as ffmpeg) is missing from PATH; check hint for fallback |
+| `internal` | 1 | false | unexpected failure inside device-slot; details or a crash dump say where |
+| `package_manager_unavailable` | 1 | false | the package manager that owns this install (brew) is missing or exited non-zero; next_action is the command to run yourself |
+| `release_unreachable` | 1 | true | the release feed or a release asset could not be fetched, or returned an unusable response |
+| `release_verification_failed` | 1 | false | a downloaded release failed its SHA256SUMS, archive, or smoke check; nothing was replaced |
+| `upgrade_failed` | 1 | false | replacing the standalone binary failed; the previous binary was kept or restored unless the message says otherwise |
+| `ambiguous_slot` | 2 | false | selector matches multiple candidate slots where one explicit slot is required |
+| `confirmation_required` | 2 | false | a destructive verb ran without a matching --confirm <target>; -y/--yes never counts |
+| `deadline_too_short` | 2 | false | requested lease deadline is too short for the operation |
+| `device_verb_unsafe` | 2 | false | requested device verb is outside the allowed typed verb set |
+| `invalid_input` | 2 | false | a value failed its input kind or config validation; details say which field and why |
+| `usage_error` | 2 | false | unknown command or flag, missing argument, or conflicting flags; next_action names the help page |
+| `approval_binding_failed` | 3 | false | approval key or grant-tuple binding check failed |
+| `device_code_expired` | 3 | true | device-code approval window expired before approval completed |
+| `lease_not_approved` | 3 | false | host owner denied or did not approve the lease request |
+| `ticket_invalid` | 3 | false | lease ticket is malformed, expired, or fails cryptographic verification |
+| `not_found` | 4 | false | the named slot serial, lease, schema topic, or directory does not exist |
+| `slot_not_enrolled` | 4 | false | the named slot is not enrolled for remote or shared-UID access |
+| `already_leased` | 5 | false | this owner already holds a different or offline slot; release it first |
+| `capability_unsupported` | 5 | false | the requested capability or platform mode is not supported |
+| `cleanup_pending` | 5 | false | reverse-mapping cleanup could not be confirmed; slot is parked until verified clean |
+| `fence_mismatch` | 5 | false | the presented lease id or fence does not match the active generation |
+| `held_by_other` | 5 | false | the slot is leased by another owner or principal; nothing was changed |
+| `lease_expired` | 5 | false | the lease expired before the operation completed |
+| `lend_route_occupied` | 5 | true | another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired |
+| `no_free_slot` | 5 | true | all online matching slots are currently leased; retry or pass --wait |
+| `preempted` | 5 | false | the lease was preempted by the host owner |
+| `resource_locked` | 5 | true | another device-slot process holds the pool lock; retry after details.retry_after_ms |
+| `reverse_unsupported` | 5 | false | reverse port forwarding is not supported on this platform or trust mode |
+| `screen_budget_exhausted` | 5 | false | the screen session reached its channel byte or message budget ceiling and ended; the lease remains active |
+| `slot_offline` | 5 | false | no matching slot is online; hint lists how to bring one online |
+| `superseded` | 5 | false | a concurrent or prior transition already replaced the expected lease generation |
+| `capability_not_trusted` | 6 | false | requested capability is disallowed under the executor's trust mode |
+| `executor_isolation_unverified` | 6 | false | executor tenant isolation is unverified and the profile is not enrolled |
+| `guard_refused` | 6 | false | an unattended-run marker refused --force release |
+| `lend_own_invitation` | 6 | false | the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead |
+| `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
+| `share_disabled` | 6 | false | host config has not opted in to device-slot share |
+<!-- END GENERATED: exit-codes -->

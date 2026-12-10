@@ -12,15 +12,17 @@ Lend a physical Android phone attached to your Mac to a remote cloud agent with 
    brew install loaful/tap/device-slot && device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
    ```
    `lend setup` saves the trusted broker URL in `<stateDir>/lend/config.json`, installs or repairs `~/Applications/device-slot Approver.app` bound to the stable CLI path and state root, checks `adb` as a GUI-launched process sees it (recording a non-standard `adb_path` when needed), configures default transport and STUN policy (`--transport auto|direct|relay`, `--stun <uri>`, `--no-stun`; default `auto` with `stun:stun.cloudflare.com:3478`), and sets the default keep-awake checkbox (`--keep-awake on` by default; pass `--keep-awake off` to opt out, or `--dry-run` to preview without writing). Off macOS, the cross-platform config step still works and the macOS applet step reports `capability_unsupported`.
-2. **Remote Caller (cloud executor):**
+2. **Coder / Remote Caller:**
    ```sh
-   # One-shot command (sends caller_released when the command exits)
+   # Default interactive flow (1 command: opens the local phone preview UI immediately
+   # in waiting state, prints lend_link on stderr, and goes Live automatically on Grant):
+   device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui
+
+   # One-shot command (sends caller_released when the command exits):
    device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m \
      -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
 
-   # Task mode (run the holder in its own terminal/job; after Grant it prints JSON
-   # with data.adb_server_socket, data.android_serial, and data.device_slot_lease
-   # and stays running until released, stopped, or expired):
+   # Headless task mode without preview UI:
    device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m --hold
 
    # In a second caller shell (same state dir), pass those printed values:
@@ -51,7 +53,7 @@ Run `device-slot` with no command for root help (text at a terminal, the full `s
 - `device-slot broker [serve|status]` — run the routing-only WebSocket relay broker on a shared reverse-proxy path prefix (e.g. `/slot`, serving `/v1/lend`, `/v1/data`, `/v1/status`, `/healthz`, and `/open`) or inspect active relay channels.
 - `device-slot doctor` — read-only diagnostics for `adb` and `xcrun` (`simctl`/`devicectl`) discovery, config validity, leases, persisted fences, and stale socket directories (`--device-set`).
 - `device-slot schema [target|errors]` — machine-readable CLI and error-code schema (zero I/O: needs no state dir, config, `HOME`, `PATH`, or network).
-- `device-slot skill [show|install]` — print or atomically install the embedded `SKILL.md`.
+- `device-slot skill [show [topic]|install]` — print or atomically install the embedded `SKILL.md` and `references/*.md` progressive-disclosure guides.
 - `device-slot version [--check]` — print build version and capability flags with zero network or config I/O; `--check` also looks up the latest `loaful/device-slot` GitHub Release and reports whether this install is Homebrew-managed (`loaful/tap/device-slot`) or a standalone binary.
 - `device-slot upgrade [--check] [--dry-run]` — move to the latest `loaful/device-slot` release. A Homebrew-managed binary (resolved path inside a Homebrew `Cellar/device-slot` keg) is upgraded only by running `brew upgrade loaful/tap/device-slot`; without `brew` it fails with that command as `next_action`. A standalone binary is replaced by an atomic rename only after the release tarball matches `SHA256SUMS`, the archive holds no entry outside its package directory, and the new binary reports the release version; a failed or interrupted (SIGINT/SIGTERM) post-swap check restores the previous binary, and one upgrade at a time holds the install directory (`resource_locked` otherwise). After `brew upgrade`, the installed version is read through `<prefix>/opt/device-slot` or `<prefix>/bin/device-slot` (never the old keg); a standalone upgrade refuses to act if the binary changed while it was planning. `--check` and `--dry-run` print the plan and change nothing. Not available as `adb-slot`.
 

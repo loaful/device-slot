@@ -66,10 +66,33 @@ func TestTargetsAndInstall(t *testing.T) {
 	if err != nil || string(got) != Doc {
 		t.Fatalf("installed doc mismatch: err=%v", err)
 	}
+	refsRoot := filepath.Join(filepath.Dir(specs[0].Path), "references")
+	for _, refName := range ReferenceNames() {
+		refBytes, rerr := os.ReadFile(filepath.Join(refsRoot, refName))
+		if rerr != nil || string(refBytes) != References[refName] {
+			t.Fatalf("installed reference %s mismatch: err=%v", refName, rerr)
+		}
+	}
 
 	targets, err = Install(specs, false)
 	if err != nil || targets[0].Changed || targets[0].Status != "unchanged" {
 		t.Fatalf("idempotent install should report changed=false: %+v err=%v", targets, err)
+	}
+
+	// Drift in a single references/*.md file must report would_update / updated.
+	if len(ReferenceNames()) > 0 {
+		firstRef := filepath.Join(refsRoot, ReferenceNames()[0])
+		if err := os.WriteFile(firstRef, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		targets, err = Install(specs, true)
+		if err != nil || !targets[0].Changed || targets[0].Status != "would_update" {
+			t.Fatalf("reference drift dry-run: %+v err=%v", targets, err)
+		}
+		targets, err = Install(specs, false)
+		if err != nil || !targets[0].Changed || targets[0].Status != "updated" {
+			t.Fatalf("reference drift repair: %+v err=%v", targets, err)
+		}
 	}
 }
 

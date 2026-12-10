@@ -28,6 +28,7 @@ import (
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/screenui"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -73,6 +74,8 @@ func borrowVerbs(program string) []*registry.Verb {
 				{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Default: lend.DefaultSTUNURI, Help: "local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer"},
 				{Name: "no-stun", Kind: registry.FlagBool, Help: "disable STUN gathering and use host candidates only (cannot be combined with --stun)"},
 				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
+				{Name: "ui", Kind: registry.FlagBool, Help: "open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold"},
+				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser"},
 				{Name: "grant-stdin", Kind: registry.FlagBool, Help: "connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate flags, broker URL, open origin, and command without contacting the broker or creating files"},
 			},
@@ -84,8 +87,10 @@ func borrowVerbs(program string) []*registry.Verb {
 				"serves stock adb and/or 0600 screen.sock strictly inside a 0500 per-lease socket directory with no forward, no reverse, DevTools denied, and no renewal",
 				"command mode (`borrow -- <cmd>`) injects DEVICE_SLOT_SCREEN_SOCKET (for view/interact/debug) and/or ADB_SERVER_SOCKET (for info/debug), sends authenticated caller_released on child exit, and propagates child status",
 				"task mode (`borrow --hold`) prints active socket endpoints, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",
+				"preview mode (`borrow --ui`, implies --hold) binds 127.0.0.1:0 screen WebUI immediately in waiting state before lend_link is emitted, then transitions the open tab to live device control upon CommitAck",
 			},
 			Examples: []string{
+				program + " borrow --broker https://relay.example.com/slot --ui",
 				program + " borrow --broker https://relay.example.com/slot -- adb devices",
 				program + " borrow --broker https://relay.example.com/slot --rights info -- adb get-state",
 				program + " borrow --broker https://relay.example.com/slot --hold",
@@ -432,6 +437,9 @@ type lendLinkEvent struct {
 	Rights            lend.Rights `json:"rights"`
 	TTLSec            int         `json:"ttl_sec"`
 	OfferExpiresAt    string      `json:"offer_expires_at"`
+	ScreenUIOrigin    string      `json:"screen_ui_origin,omitempty"`
+	ScreenUIURL       string      `json:"screen_ui_url,omitempty"`
+	ScreenUIOpened    *bool       `json:"screen_ui_opened,omitempty"`
 }
 
 type borrowConnectedEvent struct {
@@ -460,6 +468,9 @@ type borrowHoldInfo struct {
 	AndroidSerial          string      `json:"android_serial"`
 	DeviceSlotLease        string      `json:"device_slot_lease"`
 	ControlSocket          string      `json:"control_socket"`
+	ScreenUIOrigin         string      `json:"screen_ui_origin,omitempty"`
+	ScreenUIURL            string      `json:"screen_ui_url,omitempty"`
+	ScreenUIOpened         *bool       `json:"screen_ui_opened,omitempty"`
 }
 
 func textBorrowHold(d any) string {
@@ -498,16 +509,179 @@ func writeStderrJSONLine(w interface{ Write([]byte) (int, error) }, v any) {
 	_ = enc.Encode(v)
 }
 
+type borrowUIBridge struct {
+	srv      *screenui.Server
+	noOpen   bool
+	readyCh  chan struct{}
+	readyOne sync.Once
+
+	mu        sync.Mutex
+	sockPath  string
+	sockErr   error
+	pending   *screenui.PendingView
+	lease     *screenui.Lease
+	releaseFn func(context.Context) error
+	launched  bool
+	opened    bool
+	publicURL string
+}
+
+func startBorrowUIBridge(env *registry.Env, noOpen bool) (*borrowUIBridge, error) {
+	b := &borrowUIBridge{
+		noOpen:  noOpen,
+		readyCh: make(chan struct{}),
+	}
+	srv, err := screenui.Start(screenui.Config{
+		Now: env.Now,
+		ResolveSocket: func(ctx context.Context) (string, error) {
+			select {
+			case <-b.readyCh:
+				b.mu.Lock()
+				sp, serr := b.sockPath, b.sockErr
+				b.mu.Unlock()
+				if serr != nil {
+					return "", serr
+				}
+				return sp, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		},
+		Pending: func() *screenui.PendingView {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.pending == nil {
+				return nil
+			}
+			cp := *b.pending
+			return &cp
+		},
+		Lease: func() (screenui.Lease, bool) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.lease == nil {
+				return screenui.Lease{}, false
+			}
+			return *b.lease, true
+		},
+		Release: func(ctx context.Context) error {
+			b.mu.Lock()
+			fn := b.releaseFn
+			b.mu.Unlock()
+			if fn == nil {
+				return envelope.New(envelope.CodeNotFound, "lease is not active yet")
+			}
+			return fn(ctx)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	b.srv = srv
+	return b, nil
+}
+
+func (b *borrowUIBridge) setPending(fp string, rights lend.Rights, offerExpires time.Time) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.pending = &screenui.PendingView{
+		Stage:             "waiting_for_provider",
+		CallerFingerprint: fp,
+		Rights:            string(rights),
+		OfferExpiresUnix:  offerExpires.Unix(),
+	}
+	b.mu.Unlock()
+}
+
+func (b *borrowUIBridge) launchOnce(env *registry.Env) (origin, publicURL string, opened bool, err error) {
+	if b == nil {
+		return "", "", false, nil
+	}
+	b.mu.Lock()
+	if b.launched {
+		origin, publicURL, opened = b.srv.Origin(), b.publicURL, b.opened
+		b.mu.Unlock()
+		return origin, publicURL, opened, nil
+	}
+	b.mu.Unlock()
+
+	launchURL, err := b.srv.MintLaunchURL()
+	if err != nil {
+		return "", "", false, err
+	}
+	svc := servicesOf(env)
+	if !b.noOpen && svc.mac != nil {
+		openCtx, openCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		oerr := openLendPageURL(openCtx, svc.mac, launchURL)
+		openCancel()
+		if oerr == nil {
+			opened = true
+		} else {
+			publicURL = launchURL
+		}
+	} else {
+		publicURL = launchURL
+	}
+
+	b.mu.Lock()
+	b.launched = true
+	b.opened = opened
+	b.publicURL = publicURL
+	b.mu.Unlock()
+	return b.srv.Origin(), publicURL, opened, nil
+}
+
+func (b *borrowUIBridge) activate(sockPath string, lease screenui.Lease, releaseFn func(context.Context) error) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.pending = nil
+	if sockPath == "" {
+		b.sockErr = envelope.New(envelope.CodeCapabilityUnsupported, "granted lease has no screen socket")
+	} else {
+		b.sockPath = sockPath
+		b.lease = &lease
+		b.releaseFn = releaseFn
+	}
+	b.mu.Unlock()
+	b.readyOne.Do(func() { close(b.readyCh) })
+}
+
+func (b *borrowUIBridge) close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.pending = nil
+	if b.sockPath == "" && b.sockErr == nil {
+		b.sockErr = envelope.New(envelope.CodeLeaseExpired, "borrow session ended")
+	}
+	b.mu.Unlock()
+	b.readyOne.Do(func() { close(b.readyCh) })
+	_ = b.srv.Close()
+}
+
 func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"borrow"}
-	hold := in.Bool("hold")
+	ui := in.Bool("ui")
+	noOpen := in.Bool("no-open")
+	if noOpen && !ui {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--no-open requires --ui")
+	}
+	hold := in.Bool("hold") || ui
 	grantStdin := in.Bool("grant-stdin")
 	tail := in.Tail()
+	if ui && len(tail) > 0 {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--ui cannot be combined with -- <cmd>")
+	}
 	if hold && len(tail) > 0 {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--hold cannot be combined with -- <cmd>")
 	}
 	if !hold && len(tail) == 0 {
-		return registry.Result{}, registry.UsageFor(env.Program, path, "provide either --hold or -- <cmd> [args...]")
+		return registry.Result{}, registry.UsageFor(env.Program, path, "provide --ui, --hold, or -- <cmd> [args...]")
 	}
 	if grantStdin {
 		for _, bad := range []string{"open-origin", "rights", "ttl", "offer-ttl"} {
@@ -547,6 +721,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	rights := lend.Rights(in.Str("rights"))
 	if !grantStdin && !rights.Valid() {
 		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "unsupported --rights %q (must be info, view, interact, or debug)", rights)
+	}
+	if ui && !grantStdin && rights == lend.RightsInfo {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--ui requires screen-capable --rights (view, interact, or debug); --rights info has no screen stream")
 	}
 	ttl := in.Duration("ttl")
 	offerTTL := in.Duration("offer-ttl")
@@ -592,6 +769,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			"hold":               hold,
 			"dry_run":            true,
 		}
+		if ui {
+			m["ui"] = true
+			m["opened"] = !noOpen
+		}
 		if len(tail) > 0 {
 			m["command"] = tail
 		}
@@ -631,6 +812,15 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	ctx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
 	defer stopSig()
+
+	var uiBridge *borrowUIBridge
+	if ui {
+		uiBridge, err = startBorrowUIBridge(env, noOpen)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		defer uiBridge.close()
+	}
 
 	var (
 		sec        *lend.CallerSecret
@@ -726,6 +916,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		defer releaseOutgoingLock()
 
 		var emitOnce sync.Once
+		if uiBridge != nil {
+			uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt)
+		}
 		offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
 			Now:          env.Now,
 			NowMono:      svc.nowMono,
@@ -733,9 +926,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			STUNDisabled: noSTUN,
 			OnWaiting: func() {
 				// Emit the single JSON lend_link event strictly AFTER /v1/lend wait
-				// is open (and at most once across any Cancel re-entry).
+				// is open (and at most once across any Cancel re-entry). With --ui,
+				// open the local waiting preview page right before emitting lend_link.
 				emitOnce.Do(func() {
-					writeStderrJSONLine(env.Streams.Err, lendLinkEvent{
+					evt := lendLinkEvent{
 						Event:             "lend_link",
 						WebURL:            webURL,
 						DirectURL:         directURL,
@@ -745,7 +939,15 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 						Rights:            rights,
 						TTLSec:            int(ttl / time.Second),
 						OfferExpiresAt:    sec.ExpiresAt.UTC().Format(time.RFC3339),
-					})
+					}
+					if uiBridge != nil {
+						if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+							evt.ScreenUIOrigin = origin
+							evt.ScreenUIURL = pubURL
+							evt.ScreenUIOpened = &opened
+						}
+					}
+					writeStderrJSONLine(env.Streams.Err, evt)
 				})
 			},
 		})
@@ -1093,6 +1295,35 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	if screenProxy != nil {
 		holdInfo.DeviceSlotScreenSocket = screenProxy.SocketPath()
+	}
+	if uiBridge != nil {
+		sockForUI := ""
+		if screenProxy != nil {
+			sockForUI = screenProxy.SocketPath()
+		}
+		uiBridge.activate(
+			sockForUI,
+			screenui.Lease{LeaseID: tk.LeaseID, Serial: tk.Serial, ExpiresAt: expiresWall},
+			func(rctx context.Context) error {
+				select {
+				case holdStopCh <- struct{}{}:
+				default:
+				}
+				select {
+				case <-teardownDone:
+					return nil
+				case <-rctx.Done():
+					return rctx.Err()
+				}
+			},
+		)
+		if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+			holdInfo.ScreenUIOrigin = origin
+			holdInfo.ScreenUIOpened = &opened
+			if grantStdin && pubURL != "" {
+				holdInfo.ScreenUIURL = pubURL
+			}
+		}
 	}
 	meta := envelope.MetaFor("borrow.run", env.Now(), true)
 	meta.TraceID = env.TraceID
