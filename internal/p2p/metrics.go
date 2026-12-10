@@ -20,6 +20,7 @@ const (
 	FailureNone                 DirectFailureKind = ""
 	FailureNoCandidates         DirectFailureKind = "no_candidates"
 	FailureSTUNUnreachable      DirectFailureKind = "stun_unreachable"
+	FailureTURNUnreachable      DirectFailureKind = "turn_unreachable"
 	FailureICETimeout           DirectFailureKind = "ice_timeout"
 	FailureICEPairAborted       DirectFailureKind = "ice_pair_aborted"
 	FailureQUICHandshakeTimeout DirectFailureKind = "quic_handshake_timeout"
@@ -35,6 +36,8 @@ func (k DirectFailureKind) fallbackReason() tunnel.FallbackReason {
 		return tunnel.FallbackNoCandidates
 	case FailureSTUNUnreachable:
 		return tunnel.FallbackSTUNUnreachable
+	case FailureTURNUnreachable:
+		return tunnel.FallbackTURNUnreachable
 	case FailureICETimeout:
 		return tunnel.FallbackICETimeout
 	case FailureICEPairAborted:

@@ -32,6 +32,7 @@ const (
 	iceKeepaliveInterval             = 2 * time.Second
 	iceDisconnectedTimeout           = 10 * time.Second
 	iceFailedTimeout                 = 25 * time.Second
+	iceRelayAcceptanceMinWait        = 2 * time.Second // S2 = Single-pass (pion default)
 	hostWaveSettleDelay              = 50 * time.Millisecond
 	sendCandidatesWriteCap           = 3 * time.Second
 	hostTLSPinAlertFlushGrace        = 40 * time.Millisecond
@@ -60,6 +61,9 @@ type Provider struct {
 	// overrides used by the D1.1 pacing matrix. Production leaves both zero.
 	ICECheckIntervalOverride      time.Duration
 	ICEMaxBindingRequestsOverride uint16
+	// RelayAcceptanceMinWaitOverride is a test-only override for S2 timing tests.
+	// Production leaves this zero (uses iceRelayAcceptanceMinWait = 2 s).
+	RelayAcceptanceMinWaitOverride time.Duration
 	// OnFilteredNetCreated is an optional test observer hook invoked strictly
 	// after the Pre-Grant gate passes and FilteredNet is constructed.
 	OnFilteredNetCreated func(role string, fn *FilteredNet)
@@ -100,13 +104,15 @@ func (pr *Provider) resolveHandshakeBudget(p lend.DirectAttemptParams) time.Dura
 	return lend.DefaultDirectHandshakeTimeout
 }
 
-func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost string, stunPort int, stunTimeout time.Duration) *FilteredNet {
+func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost string, stunPort int, stunTimeout time.Duration, turnHost string, turnPort int) *FilteredNet {
 	cfg := FilteredNetConfig{
 		Context:           ctx,
 		AllowLoopback:     pr.AllowLoopbackForTest,
 		STUNHost:          stunHost,
 		STUNPort:          stunPort,
 		STUNGatherTimeout: stunTimeout,
+		TURNHost:          turnHost,
+		TURNPort:          turnPort,
 	}
 	var fn *FilteredNet
 	if pr.NetFactory != nil {
@@ -129,46 +135,87 @@ func (pr *Provider) newGrantedICEAgent(
 	wantRole string,
 	stunURI string,
 	stunGatherTimeout time.Duration,
-) (*ice.Agent, *FilteredNet, bool, error) {
+	turnURI string,
+	turnCred lend.TURNCredentialProvider,
+	nowFn func() time.Time,
+) (*ice.Agent, *FilteredNet, bool, bool, error) {
 	if !token.Valid() {
-		return nil, nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "direct ICE requires a valid post-Accept GrantedPath token")
+		return nil, nil, false, false, envelope.New(envelope.CodeApprovalBindingFailed, "direct ICE requires a valid post-Accept GrantedPath token")
 	}
 	if token.Role() != wantRole {
-		return nil, nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "GrantedPath role %q does not match %q", token.Role(), wantRole)
+		return nil, nil, false, false, envelope.New(envelope.CodeApprovalBindingFailed, "GrantedPath role %q does not match %q", token.Role(), wantRole)
 	}
 	if token.EffectiveTransport() == lend.TransportRelay {
-		return nil, nil, false, envelope.New(envelope.CodeGuardRefused, "forced relay forbids constructing direct ICE")
+		return nil, nil, false, false, envelope.New(envelope.CodeGuardRefused, "forced relay forbids constructing direct ICE")
 	}
 
 	var (
 		stunHost    string
 		stunPort    int
-		stunURLs    []*stun.URI
+		turnHost    string
+		turnPort    int
+		iceURLs     []*stun.URI
 		stunEnabled bool
+		turnEnabled bool
 	)
 	if token.EffectiveSTUN() && stunURI != "" {
 		h, port, err := lend.ParseSTUNHostPort(stunURI)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
 		parsed, err := stun.ParseURI(fmt.Sprintf("stun:%s:%d", h, port))
 		if err != nil {
-			return nil, nil, false, envelope.New(envelope.CodeInvalidInput, "invalid local STUN URI")
+			return nil, nil, false, false, envelope.New(envelope.CodeInvalidInput, "invalid local STUN URI")
 		}
 		stunHost = h
 		stunPort = port
-		stunURLs = []*stun.URI{parsed}
+		iceURLs = append(iceURLs, parsed)
 		stunEnabled = true
+	}
+	// Owner-only TURN/UDP relay gathering (spec §1 D4, S1=A, S2=Single-pass):
+	// strictly gated to host role + effective auto transport + configured TURN
+	// URI and credential provider. Forced direct and Caller never invoke
+	// turnCred or allocate TURN.
+	if wantRole == "host" && token.EffectiveTransport() == lend.TransportAuto && turnURI != "" && turnCred != nil {
+		h, port, err := lend.ParseTURNHostPort(turnURI)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		cred, err := turnCred(now)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if cred.Username == "" || cred.Password == "" {
+			return nil, nil, false, false, envelope.New(envelope.CodeInvalidInput, "derived TURN credential missing username or password")
+		}
+		turnHost = h
+		turnPort = port
+		iceURLs = append(iceURLs, &stun.URI{
+			Scheme:   stun.SchemeTypeTURN,
+			Host:     h,
+			Port:     port,
+			Proto:    stun.ProtoTypeUDP,
+			Username: cred.Username,
+			Password: cred.Password,
+		})
+		turnEnabled = true
 	}
 
 	if stunGatherTimeout <= 0 {
 		stunGatherTimeout = lend.DefaultSTUNGatherTimeout
 	}
-	fnet := pr.buildFilteredNet(ctx, wantRole, stunHost, stunPort, stunGatherTimeout)
+	fnet := pr.buildFilteredNet(ctx, wantRole, stunHost, stunPort, stunGatherTimeout, turnHost, turnPort)
 
 	candTypes := []ice.CandidateType{ice.CandidateTypeHost}
 	if stunEnabled {
 		candTypes = append(candTypes, ice.CandidateTypeServerReflexive)
+	}
+	if turnEnabled {
+		candTypes = append(candTypes, ice.CandidateTypeRelay)
 	}
 	maxBind := iceMaxBindingRequests
 	if pr.ICEMaxBindingRequestsOverride > 0 {
@@ -177,6 +224,10 @@ func (pr *Provider) newGrantedICEAgent(
 	checkInt := iceCheckInterval
 	if pr.ICECheckIntervalOverride > 0 {
 		checkInt = pr.ICECheckIntervalOverride
+	}
+	relayMinWait := iceRelayAcceptanceMinWait
+	if pr.RelayAcceptanceMinWaitOverride > 0 {
+		relayMinWait = pr.RelayAcceptanceMinWaitOverride
 	}
 
 	allowLB := pr.AllowLoopbackForTest
@@ -192,9 +243,10 @@ func (pr *Provider) newGrantedICEAgent(
 		ice.WithDisconnectedTimeout(iceDisconnectedTimeout),
 		ice.WithFailedTimeout(iceFailedTimeout),
 		ice.WithSTUNGatherTimeout(stunGatherTimeout),
+		ice.WithRelayAcceptanceMinWait(relayMinWait),
 		// Non-nil InterfaceFilter + IPFilter guarantees pion/ice v4 takes the
-		// per-address `<ip>:0` branch during srflx gathering rather than wildcard
-		// 0.0.0.0:0 / [::]:0 (spec §2 E1.5, D3; gather.go:892-901,999-1019).
+		// per-address `<ip>:0` branch during srflx and relay gathering rather
+		// than wildcard 0.0.0.0:0 / [::]:0 (spec §2 E1.5, D3, D4).
 		ice.WithInterfaceFilter(func(string) bool { return true }),
 		ice.WithIPFilter(func(ip net.IP) bool {
 			return isAllowedLocalIP(ip, allowLB)
@@ -202,11 +254,15 @@ func (pr *Provider) newGrantedICEAgent(
 		ice.WithRemoteIPFilter(RemoteIPFilter(allowLB)),
 		// Reveal real local socket addresses in Candidate.RelatedAddress() for
 		// exact socket pinning; marshalOutboundCandidate masks raddr/rport to
-		// 0.0.0.0:9 on the wire (spec D1.2).
+		// 0.0.0.0:9 on the wire (spec D1.2, D4).
 		ice.WithRevealRelatedAddresses(),
 	}
-	if len(stunURLs) > 0 {
-		opts = append(opts, ice.WithUrls(stunURLs))
+	if turnEnabled {
+		// Restrict TURN client-to-server transport strictly to UDP4 (spec D4).
+		opts = append(opts, ice.WithTURNTransportProtocols([]ice.NetworkType{ice.NetworkTypeUDP4}))
+	}
+	if len(iceURLs) > 0 {
+		opts = append(opts, ice.WithUrls(iceURLs))
 	}
 	if allowLB {
 		opts = append(opts, ice.WithIncludeLoopback())
@@ -215,12 +271,12 @@ func (pr *Provider) newGrantedICEAgent(
 	agent, err := ice.NewAgentWithOptions(opts...)
 	if err != nil {
 		fnet.CloseAll()
-		return nil, nil, false, envelope.New(envelope.CodeInternal, "create ICE agent: %v", err)
+		return nil, nil, false, false, envelope.New(envelope.CodeInternal, "create ICE agent: %v", err)
 	}
 	if pr.OnICEAgentCreated != nil {
 		pr.OnICEAgentCreated(wantRole, agent)
 	}
-	return agent, fnet, stunEnabled, nil
+	return agent, fnet, stunEnabled, turnEnabled, nil
 }
 
 // iceNegotiationResult bundles the selected ICE connection, pinned packet
@@ -265,7 +321,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	iceCtx, cancelICE := context.WithTimeout(ctx, iceBudget)
 	defer cancelICE()
 
-	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +384,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		}
 	}()
 
-	iceRes, err := pr.runICENegotiation(iceCtx, signalingCtx, ctx, agent, fnet, stunEnabled, true, p, remoteCandCh, sigErrCh, rec)
+	iceRes, err := pr.runICENegotiation(iceCtx, signalingCtx, ctx, agent, fnet, stunEnabled, turnEnabled, true, p, remoteCandCh, sigErrCh, rec)
 	if err != nil {
 		return failResult(err)
 	}
@@ -486,7 +542,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}
 	start := time.Now()
 
-	agent, fnet, stunEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -502,7 +558,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	if signalingCtx == nil {
 		signalingCtx = ctx
 	}
-	iceRes, err := pr.runICENegotiation(ctx, signalingCtx, ctx, agent, fnet, stunEnabled, false, p, remoteCandCh, nil, rec)
+	iceRes, err := pr.runICENegotiation(ctx, signalingCtx, ctx, agent, fnet, stunEnabled, turnEnabled, false, p, remoteCandCh, nil, rec)
 	if err != nil {
 		return failResult(err)
 	}
@@ -695,6 +751,7 @@ func (pr *Provider) runICENegotiation(
 	agent *ice.Agent,
 	fnet *FilteredNet,
 	stunEnabled bool,
+	turnEnabled bool,
 	isCaller bool,
 	p lend.DirectAttemptParams,
 	remoteCandCh <-chan lend.PathCandidates,
@@ -715,11 +772,12 @@ func (pr *Provider) runICENegotiation(
 		return nil, envelope.New(envelope.CodeInternal, "read ICE credentials: %v", err)
 	}
 
-	// Two-wave bounded local gathering (spec §3, D1.5, D3):
-	// Wave 1: IPv4 + global-unicast IPv6 host candidates sent immediately.
-	// Wave 2 (when stunEnabled && IPv4 host exists): <=2 distinct-egress IPv4
-	// srflx candidates within STUNGatherTimeout + complete=true (zero v6 STUN
-	// or v6 srflx). Total <= MaxCandidatesPerSide (8).
+	// Two-wave bounded local gathering (spec §3, D1.5, D3, D4):
+	// Wave 1: IPv4 + global-unicast IPv6 host candidates (plus any already-ready
+	// owner TURN relay candidate) sent immediately.
+	// Wave 2 (when STUN and/or owner TURN still pending): <=2 distinct-egress
+	// IPv4 srflx + <=1 owner IPv4 relay within STUNGatherTimeout + complete=true
+	// (zero v6 STUN/srflx/relay). Total <= MaxCandidatesPerSide (8).
 	var (
 		gatherMu        sync.Mutex
 		hostCands       []string
@@ -729,6 +787,9 @@ func (pr *Provider) runICENegotiation(
 		srflxCands      []string
 		srflxCandObjs   []ice.Candidate
 		srflxSeenEgress = map[string]bool{}
+		relayCands      []string
+		relayCandObjs   []ice.Candidate
+		relaySeen       = map[string]bool{}
 		gatherDoneCh    = make(chan struct{})
 		gatherDone      bool
 		hostReadyCh     = make(chan struct{})
@@ -737,13 +798,20 @@ func (pr *Provider) runICENegotiation(
 		srflxFirst      bool
 		srflxFullCh     = make(chan struct{})
 		srflxFull       bool
+		relayFirstCh    = make(chan struct{})
+		relayFirst      bool
 	)
 	effectiveSTUN := stunEnabled && expectedIPv4Host > 0
+	effectiveTURN := turnEnabled && expectedIPv4Host > 0
 	maxSrflx := 0
 	if effectiveSTUN {
 		maxSrflx = min(expectedIPv4Host, maxIPv4SrflxSlots)
 	}
-	maxHost := lend.MaxCandidatesPerSide - maxSrflx
+	maxRelay := 0
+	if effectiveTURN {
+		maxRelay = maxIPv4RelaySlots
+	}
+	maxHost := lend.MaxCandidatesPerSide - maxSrflx - maxRelay
 	if maxHost < 1 {
 		maxHost = 1
 	}
@@ -828,6 +896,29 @@ func (pr *Provider) runICENegotiation(
 				srflxFull = true
 				close(srflxFullCh)
 			}
+		case ice.CandidateTypeRelay:
+			if !effectiveTURN || len(relayCands) >= maxRelay {
+				return
+			}
+			ap, okAP := candidateAddrPort(c)
+			if !okAP || !ap.Addr().Is4() || !IsPublicRoutableIPv4(ap.Addr()) {
+				return
+			}
+			key := fmt.Sprintf("relay:%s", ap.String())
+			if relaySeen[key] {
+				return
+			}
+			wire, merr := marshalOutboundCandidate(c)
+			if merr != nil {
+				return
+			}
+			relaySeen[key] = true
+			relayCands = append(relayCands, wire)
+			relayCandObjs = append(relayCandObjs, c)
+			if !relayFirst {
+				relayFirst = true
+				close(relayFirstCh)
+			}
 		}
 	}); err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "register ICE OnCandidate: %v", err)
@@ -836,7 +927,7 @@ func (pr *Provider) runICENegotiation(
 	// Compute local candidate slots and enforce the shared remote-endpoint
 	// budget (signaled + inbound STUN prflx) BEFORE GatherCandidates so pairs
 	// stay strictly <= MaxCandidatePairs (64) even under >8 prflx senders.
-	localSlots := expectedHostCount + maxSrflx
+	localSlots := expectedHostCount + maxSrflx + maxRelay
 	if localSlots > lend.MaxCandidatesPerSide {
 		localSlots = lend.MaxCandidatesPerSide
 	}
@@ -848,9 +939,13 @@ func (pr *Provider) runICENegotiation(
 		maxRemoteForPairs = lend.MaxCandidatesPerSide
 	}
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
-	// Reserve Wave 2 IPv4 srflx slots until the peer signals Complete so early
-	// inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4 srflx.
-	fnet.SetRemoteIPv4SrflxReserve(maxIPv4SrflxSlots)
+	// Reserve Wave 2 IPv4 srflx/relay slots until the peer signals Complete so
+	// early inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4.
+	remoteWave2Reserve := maxIPv4SrflxSlots
+	if isCaller {
+		remoteWave2Reserve += maxIPv4RelaySlots
+	}
+	fnet.SetRemoteIPv4SrflxReserve(remoteWave2Reserve)
 
 	if err := agent.GatherCandidates(); err != nil {
 		return nil, rec.fallbackError(FailureUDPBlocked, err)
@@ -914,14 +1009,23 @@ func (pr *Provider) runICENegotiation(
 		gatherMu.Lock()
 		wave1 := append([]string(nil), hostCands...)
 		wave1Objs := append([]ice.Candidate(nil), hostCandObjs...)
+		relaySentInWave1 := false
+		if effectiveTURN && len(relayCands) > 0 {
+			for i := 0; i < len(relayCands) && len(wave1) < lend.MaxCandidatesPerSide; i++ {
+				wave1 = append(wave1, relayCands[i])
+				wave1Objs = append(wave1Objs, relayCandObjs[i])
+				relaySentInWave1 = true
+			}
+		}
 		gatherMu.Unlock()
 
+		needWave2 := effectiveSTUN || (effectiveTURN && !relaySentInWave1)
 		if err := sendCandidatesBounded(lend.PathCandidates{
 			Attempt:    1,
 			Ufrag:      ufrag,
 			Pwd:        pwd,
 			Candidates: wave1,
-			Complete:   !effectiveSTUN,
+			Complete:   !needWave2,
 		}); err != nil {
 			select {
 			case sendErrCh <- err:
@@ -932,7 +1036,10 @@ func (pr *Provider) runICENegotiation(
 		for _, c := range wave1Objs {
 			rec.recordSent(c)
 		}
-		if !effectiveSTUN {
+		if relaySentInWave1 {
+			fnet.MarkRelaySignaled()
+		}
+		if !needWave2 {
 			return
 		}
 
@@ -941,32 +1048,40 @@ func (pr *Provider) runICENegotiation(
 			stunCap = lend.DefaultSTUNGatherTimeout
 		}
 		stunTimer := time.NewTimer(stunCap)
-		if expectedIPv4Host <= 1 || maxSrflx <= 1 {
-			select {
-			case <-srflxFirstCh:
-				stunTimer.Stop()
-			case <-gatherDoneCh:
-				stunTimer.Stop()
-			case <-stunTimer.C:
-			case <-waveCtx.Done():
-				stunTimer.Stop()
-				return
+		waitSRFLX := effectiveSTUN
+		waitRelay := effectiveTURN && !relaySentInWave1
+		var srflxWaitCh <-chan struct{}
+		if waitSRFLX {
+			if expectedIPv4Host <= 1 || maxSrflx <= 1 {
+				srflxWaitCh = srflxFirstCh
+			} else {
+				srflxWaitCh = srflxFullCh
 			}
-		} else {
-			// Multi-homed host: QUIC does not block on Wave 2 (D1.3), so wait up
-			// to STUNGatherTimeout (or until 2 distinct-egress srflx / gatherDone)
-			// instead of cutting Wave 2 short after the first srflx.
+		}
+		var relayWaitCh <-chan struct{}
+		if waitRelay {
+			relayWaitCh = relayFirstCh
+		}
+		for waitSRFLX || waitRelay {
 			select {
-			case <-srflxFullCh:
-				stunTimer.Stop()
+			case <-srflxWaitCh:
+				waitSRFLX = false
+				srflxWaitCh = nil
+			case <-relayWaitCh:
+				waitRelay = false
+				relayWaitCh = nil
 			case <-gatherDoneCh:
-				stunTimer.Stop()
+				waitSRFLX = false
+				waitRelay = false
 			case <-stunTimer.C:
+				waitSRFLX = false
+				waitRelay = false
 			case <-waveCtx.Done():
 				stunTimer.Stop()
 				return
 			}
 		}
+		stunTimer.Stop()
 		if waveCtx.Err() != nil {
 			return
 		}
@@ -978,10 +1093,23 @@ func (pr *Provider) runICENegotiation(
 		}
 		var wave2 []string
 		var wave2Objs []ice.Candidate
-		for i := 0; i < len(srflxCands) && i < remSlots; i++ {
+		// Always preserve the reserved slot for owner relay candidates before
+		// filling remaining Wave 2 slots with srflx candidates (spec D4).
+		var w2Relay []string
+		var w2RelayObjs []ice.Candidate
+		if effectiveTURN && !relaySentInWave1 {
+			for i := 0; i < len(relayCands) && i < maxRelay && len(w2Relay) < remSlots; i++ {
+				w2Relay = append(w2Relay, relayCands[i])
+				w2RelayObjs = append(w2RelayObjs, relayCandObjs[i])
+			}
+		}
+		srflxSlots := remSlots - len(w2Relay)
+		for i := 0; i < len(srflxCands) && i < srflxSlots; i++ {
 			wave2 = append(wave2, srflxCands[i])
 			wave2Objs = append(wave2Objs, srflxCandObjs[i])
 		}
+		wave2 = append(wave2, w2Relay...)
+		wave2Objs = append(wave2Objs, w2RelayObjs...)
 		gatherMu.Unlock()
 
 		if err := sendCandidatesBounded(lend.PathCandidates{
@@ -999,6 +1127,9 @@ func (pr *Provider) runICENegotiation(
 		}
 		for _, c := range wave2Objs {
 			rec.recordSent(c)
+		}
+		if effectiveTURN && !relaySentInWave1 {
+			fnet.MarkRelaySignaled()
 		}
 	}()
 
@@ -1088,12 +1219,14 @@ func (pr *Provider) runICENegotiation(
 		}
 		var v4List, v6List []validatedRemote
 		for _, raw := range w.Candidates {
-			cand, key, verr := ValidateRemoteCandidate(raw, pr.AllowLoopbackForTest)
+			cand, key, verr := ValidateRemoteCandidateWithOptions(raw, pr.AllowLoopbackForTest, isCaller)
 			if verr != nil {
 				continue
 			}
-			if waveNum == 2 && cand.Type() != ice.CandidateTypeServerReflexive {
-				continue
+			if waveNum == 2 {
+				if cand.Type() != ice.CandidateTypeServerReflexive && (!isCaller || cand.Type() != ice.CandidateTypeRelay) {
+					continue
+				}
 			}
 			ap, okAP := candidateAddrPort(cand)
 			if !okAP {
@@ -1108,12 +1241,24 @@ func (pr *Provider) runICENegotiation(
 		}
 
 		// Admit IPv4 candidates BEFORE IPv6 candidates so IPv6 never displaces
-		// Wave 1 IPv4 hosts or Wave 2 IPv4 srflx (spec D3).
-		wave2Added := 0
+		// Wave 1 IPv4 hosts or Wave 2 IPv4 srflx/relay (spec D3, D4).
+		wave2SrflxAdded := 0
+		wave2RelayAdded := 0
 		admitList := func(items []validatedRemote) {
 			for _, item := range items {
-				if waveNum == 2 && wave2Added >= maxIPv4SrflxSlots {
-					continue
+				if waveNum == 2 {
+					switch item.cand.Type() {
+					case ice.CandidateTypeServerReflexive:
+						if wave2SrflxAdded >= maxIPv4SrflxSlots {
+							continue
+						}
+					case ice.CandidateTypeRelay:
+						if !isCaller || wave2RelayAdded >= maxIPv4RelaySlots {
+							continue
+						}
+					default:
+						continue
+					}
 				}
 				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
 					if item.cand.Type() != ice.CandidateTypeHost || remoteV6HostCount >= maxIPv6HostSlots {
@@ -1136,7 +1281,11 @@ func (pr *Provider) runICENegotiation(
 				}
 				rec.recordAccepted(item.cand)
 				if waveNum == 2 {
-					wave2Added++
+					if item.cand.Type() == ice.CandidateTypeRelay {
+						wave2RelayAdded++
+					} else {
+						wave2SrflxAdded++
+					}
 				}
 			}
 		}
@@ -1269,7 +1418,11 @@ func (pr *Provider) runICENegotiation(
 		}
 		gatherMu.Lock()
 		srflxGathered := len(srflxCands)
+		relayGathered := len(relayCands)
 		gatherMu.Unlock()
+		if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSRefused() > 0 || fnet.TURNAllocRequests() > 0) {
+			return nil, rec.fallbackError(FailureTURNUnreachable, err)
+		}
 		if stunEnabled && srflxGathered == 0 && (fnet.STUNDNSRefused() > 0 || fnet.STUNRequestsSent() > 0) {
 			return nil, rec.fallbackError(FailureSTUNUnreachable, err)
 		}
@@ -1283,12 +1436,6 @@ func (pr *Provider) runICENegotiation(
 	}
 	rec.markICESelected(pair.Local, pair.Remote)
 
-	localSockAP, ok := candidateLocalSocketAddrPort(pair.Local)
-	if !ok {
-		_ = iceConn.Close()
-		stopWaves()
-		return nil, envelope.New(envelope.CodeInternal, "selected local ICE candidate missing real local socket address")
-	}
 	remoteAP, ok := candidateAddrPort(pair.Remote)
 	if !ok {
 		_ = iceConn.Close()
@@ -1301,20 +1448,70 @@ func (pr *Provider) runICENegotiation(
 		return nil, envelope.New(envelope.CodeGuardRefused, "selected remote ICE endpoint disallowed by policy")
 	}
 
-	localAddr := &net.UDPAddr{IP: net.IP(localSockAP.Addr().AsSlice()), Port: int(localSockAP.Port())}
 	remoteAddr := &net.UDPAddr{IP: net.IP(remoteAP.Addr().AsSlice()), Port: int(remoteAP.Port())}
-
-	// Pin the exact local UDP socket bound by FilteredNet via its revealed
-	// socket address (eliminating the sawPeer heuristic race, spec D1.2).
-	pinnedConn := fnet.lookupPinnedConn(localSockAP)
-	pinnedInner, ok := fnet.PinSelectedPair(localAddr, remoteAddr)
-	if !ok || pinnedConn == nil {
-		_ = iceConn.Close()
-		return nil, envelope.New(envelope.CodeInternal, "unable to pin local UDP socket for selected ICE pair")
+	role := "host"
+	if isCaller {
+		role = "caller"
 	}
-	var bufTarget udpBufferSetter
-	if bs, ok := pinnedInner.(udpBufferSetter); ok {
-		bufTarget = bs
+
+	var (
+		localAddr *net.UDPAddr
+		bufTarget udpBufferSetter
+		keepPair  func(local, remote ice.Candidate) bool
+	)
+
+	if pair.Local.Type() == ice.CandidateTypeRelay {
+		// Owner-only TURN/UDP relay selected (spec §1 D4):
+		// 1. Refuse any private or CGNAT (100.64.0.0/10) remote peer (BOUNDARY #4).
+		if !IsPublicRoutableIPv4(remoteAP.Addr()) {
+			_ = iceConn.Close()
+			return nil, envelope.New(envelope.CodeGuardRefused, "selected TURN relay pair with private or CGNAT remote peer disallowed")
+		}
+		// 2. Pin the inner relayed peer separately from the outer TURN socket so
+		//    TURN Refresh/Data/Deallocate continue uninterrupted while zero QUIC
+		//    traffic can leak onto direct sockets.
+		localAllocAP, okAlloc := candidateAddrPort(pair.Local)
+		if !okAlloc || !localAllocAP.Addr().Is4() {
+			_ = iceConn.Close()
+			stopWaves()
+			return nil, envelope.New(envelope.CodeInternal, "selected local TURN relay candidate missing allocation address")
+		}
+		pinnedOuter, okPin := fnet.PinSelectedRelayPair(remoteAP)
+		if !okPin {
+			_ = iceConn.Close()
+			return nil, envelope.New(envelope.CodeInternal, "unable to pin TURN relay peer for selected ICE pair")
+		}
+		if bs, okBS := pinnedOuter.(udpBufferSetter); okBS {
+			bufTarget = bs
+		}
+		localAddr = &net.UDPAddr{IP: net.IP(localAllocAP.Addr().AsSlice()), Port: int(localAllocAP.Port())}
+		localCandID := pair.Local.ID()
+		keepPair = func(local, remote ice.Candidate) bool {
+			return samePinnedRelayEndpoint(localAllocAP, localCandID, remoteAP, local, remote)
+		}
+	} else {
+		localSockAP, okLoc := candidateLocalSocketAddrPort(pair.Local)
+		if !okLoc {
+			_ = iceConn.Close()
+			stopWaves()
+			return nil, envelope.New(envelope.CodeInternal, "selected local ICE candidate missing real local socket address")
+		}
+		localAddr = &net.UDPAddr{IP: net.IP(localSockAP.Addr().AsSlice()), Port: int(localSockAP.Port())}
+
+		// Pin the exact local UDP socket bound by FilteredNet via its revealed
+		// socket address (eliminating the sawPeer heuristic race, spec D1.2).
+		pinnedConn := fnet.lookupPinnedConn(localSockAP)
+		pinnedInner, okPin := fnet.PinSelectedPair(localAddr, remoteAddr)
+		if !okPin || pinnedConn == nil {
+			_ = iceConn.Close()
+			return nil, envelope.New(envelope.CodeInternal, "unable to pin local UDP socket for selected ICE pair")
+		}
+		if bs, okBS := pinnedInner.(udpBufferSetter); okBS {
+			bufTarget = bs
+		}
+		keepPair = func(local, remote ice.Candidate) bool {
+			return samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, local, remote)
+		}
 	}
 
 	pktConn, err := newICEPacketConn(iceConn, localAddr, remoteAddr, bufTarget, nil)
@@ -1323,16 +1520,12 @@ func (pr *Provider) runICENegotiation(
 		return nil, err
 	}
 
-	// Pin by real local socket identity + canonical remote AddrPort (spec D1.2).
-	// A prflx -> srflx metadata update at the exact same ip:port keeps the pin
-	// with zero aborts; any real local socket or remote endpoint change aborts
+	// Pin by real local socket/allocation identity + canonical remote AddrPort
+	// (spec D1.2, D4). Metadata-only updates (prflx -> srflx at the exact same
+	// ip:port) keep the pin; any real local or remote endpoint change aborts
 	// immediately.
-	role := "host"
-	if isCaller {
-		role = "caller"
-	}
 	_ = agent.OnSelectedCandidatePairChange(func(local, remote ice.Candidate) {
-		keep := samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, local, remote)
+		keep := keepPair(local, remote)
 		if !keep {
 			pktConn.Abort()
 		}
@@ -1344,7 +1537,7 @@ func (pr *Provider) runICENegotiation(
 	// to close any TOCTOU drift window between GetSelectedCandidatePair and
 	// callback registration (spec D1.2).
 	if curPair, cerr := agent.GetSelectedCandidatePair(); cerr != nil || curPair == nil ||
-		!samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, curPair.Local, curPair.Remote) {
+		!keepPair(curPair.Local, curPair.Remote) {
 		pktConn.Abort()
 		return returnFallback(FailureICEPairAborted, errPairAborted)
 	}
@@ -1353,11 +1546,15 @@ func (pr *Provider) runICENegotiation(
 		pr.OnPairSelected(role, agent, pair)
 	}
 
-	// Path classification (spec §4 rule 8, D3):
-	// direct_lan iff BOTH endpoints are host AND remote IP is inside the
-	// selected local non-point-to-point interface's on-link prefix.
+	// Path classification (spec §4 rule 8, D3, D4):
+	//   - turn_udp iff selected pair actually uses a relay candidate (Local or Remote)
+	//   - direct_lan iff BOTH endpoints are host AND remote IP is inside the
+	//     selected local non-point-to-point interface's on-link prefix
+	//   - direct_p2p otherwise
 	pathKind := tunnel.PathDirectP2P
-	if pair.Local.Type() == ice.CandidateTypeHost &&
+	if pair.Local.Type() == ice.CandidateTypeRelay || pair.Remote.Type() == ice.CandidateTypeRelay {
+		pathKind = tunnel.PathTurnUDP
+	} else if pair.Local.Type() == ice.CandidateTypeHost &&
 		pair.Remote.Type() == ice.CandidateTypeHost &&
 		fnet.IsOnLink(pair.Local.Address(), pair.Remote.Address()) {
 		pathKind = tunnel.PathDirectLAN
@@ -1371,6 +1568,30 @@ func (pr *Provider) runICENegotiation(
 		stopWaves:         stopWaves,
 		checkSignalingErr: checkSignalingErr,
 	}, nil
+}
+
+// samePinnedRelayEndpoint reports whether (local, remote) refers to the exact
+// same local TURN allocation identity and canonical remote AddrPort as the
+// pinned relay pair (v0.7.0 spec §1 D4). Metadata-only remote updates (such as
+// prflx -> srflx at the same ip:port) return true; any change to the local
+// allocation or remote endpoint returns false.
+func samePinnedRelayEndpoint(
+	pinnedAllocAP netip.AddrPort,
+	pinnedLocalID string,
+	pinnedRemoteAP netip.AddrPort,
+	local, remote ice.Candidate,
+) bool {
+	if local == nil || remote == nil || local.Type() != ice.CandidateTypeRelay {
+		return false
+	}
+	newAllocAP, okL := candidateAddrPort(local)
+	newRemoteAP, okR := candidateAddrPort(remote)
+	if !okL || !okR {
+		return false
+	}
+	return newAllocAP == pinnedAllocAP &&
+		local.ID() == pinnedLocalID &&
+		newRemoteAP == pinnedRemoteAP
 }
 
 // samePinnedEndpoint reports whether (local, remote) refers to the exact same

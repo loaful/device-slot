@@ -38,6 +38,9 @@ const (
 	// maxIPv4SrflxSlots reserves up to 2 candidate slots for distinct-egress
 	// IPv4 srflx candidates when STUN is enabled (spec D1.5).
 	maxIPv4SrflxSlots = 2
+	// maxIPv4RelaySlots reserves 1 candidate slot for the owner-only TURN/UDP
+	// relay candidate when configured in auto mode (spec D4).
+	maxIPv4RelaySlots = 1
 	// maxIPv6HostSlots caps ordinary global-unicast IPv6 host candidates at 2
 	// per side (and at most 1 per interface), never displacing IPv4 (spec D3).
 	maxIPv6HostSlots = 2
@@ -48,6 +51,7 @@ var (
 	errIneligibleBind    = errors.New("p2p: udp bind refused for ineligible or non-enumerated address")
 	errNoAllowedSTUNAddr = fmt.Errorf("%w: no allowed STUN IPv4 addresses after filtering", errForbiddenNetOp)
 	errSTUNQuotaExceeded = errors.New("p2p: srflx egress quota reached or duplicate egress IP")
+	errRelayNotSignaled  = errors.New("p2p: deferring TURN peer check until relay candidate is signaled")
 )
 
 var (
@@ -258,6 +262,7 @@ const (
 type candidateSlotPolicy struct {
 	TotalMax         int
 	ReserveIPv4Srflx int
+	ReserveIPv4Relay int
 	ReserveIPv6Host  int
 	MaxIPv6Host      int
 }
@@ -270,9 +275,17 @@ func (n *FilteredNet) slotPolicy() candidateSlotPolicy {
 			srflxReserve = lend.MaxCandidatesPerSide - 1
 		}
 	}
+	relayReserve := 0
+	if n.turnHost != "" {
+		relayReserve = maxIPv4RelaySlots
+		if srflxReserve+relayReserve >= lend.MaxCandidatesPerSide {
+			relayReserve = max(lend.MaxCandidatesPerSide-1-srflxReserve, 0)
+		}
+	}
 	return candidateSlotPolicy{
 		TotalMax:         lend.MaxCandidatesPerSide,
 		ReserveIPv4Srflx: srflxReserve,
+		ReserveIPv4Relay: relayReserve,
 		ReserveIPv6Host:  0, // IPv6 host fills remaining slots without displacing IPv4 (spec D3)
 		MaxIPv6Host:      maxIPv6HostSlots,
 	}
@@ -342,6 +355,8 @@ type FilteredNet struct {
 	stunPort          int
 	stunGatherTimeout time.Duration
 	maxSTUNSrflx      int
+	turnHost          string // normalized lowercase owner-only TURN/UDP host, empty when disabled
+	turnPort          int
 
 	mu               sync.Mutex
 	enumerated       bool
@@ -352,6 +367,7 @@ type FilteredNet struct {
 	localPrefixes    map[netip.Addr][]localPrefixEntry
 	connsByAddr      map[netip.AddrPort]*pinnedUDPConn
 	openedConns      []*pinnedUDPConn
+	turnConns        []*turnOuterPacketConn
 
 	remoteMu           sync.Mutex
 	maxRemoteEndpoints int
@@ -365,16 +381,24 @@ type FilteredNet struct {
 	stunNextIdx        int
 	stunAdmittedEgress map[netip.Addr]*pinnedUDPConn
 	stunAdmittedConns  map[*pinnedUDPConn]netip.Addr
+	turnServerAddrs    map[netip.AddrPort]struct{}
+	turnResolvedIPs    []netip.Addr
+	turnNextIdx        int
 
-	udpSocketsOpened      atomic.Int64
-	udp6SocketsOpened     atomic.Int64
-	dnsLookups            atomic.Int64
-	refusedOps            atomic.Int64
-	stunDNSRefused        atomic.Int64
-	stunRequestsSent      atomic.Int64
-	stunResponsesAdmitted atomic.Int64
-	stunResponsesRejected atomic.Int64
-	remoteEndpointsDrop   atomic.Int64
+	relaySignaled          atomic.Bool
+	udpSocketsOpened       atomic.Int64
+	udp6SocketsOpened      atomic.Int64
+	turnSocketsOpened      atomic.Int64
+	dnsLookups             atomic.Int64
+	refusedOps             atomic.Int64
+	stunDNSRefused         atomic.Int64
+	turnDNSRefused         atomic.Int64
+	stunRequestsSent       atomic.Int64
+	turnAllocRequests      atomic.Int64
+	turnPrivatePeerBlocked atomic.Int64
+	stunResponsesAdmitted  atomic.Int64
+	stunResponsesRejected  atomic.Int64
+	remoteEndpointsDrop    atomic.Int64
 }
 
 var _ transport.Net = (*FilteredNet)(nil)
@@ -397,12 +421,18 @@ type FilteredNetConfig struct {
 	STUNHost          string
 	STUNPort          int
 	STUNGatherTimeout time.Duration
+	// TURNHost and TURNPort name the sole owner-only TURN/UDP server allowed
+	// for post-Grant UDP4 resolution and ListenPacket TURN allocation. Empty
+	// when TURN is disabled (always empty on Caller, forced relay, or direct).
+	TURNHost string
+	TURNPort int
 }
 
 // NewFilteredNet constructs a repo-owned FilteredNet. Production code only
 // invokes this behind the GrantedPath Pre-Grant gate.
 func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 	stunHost := strings.ToLower(strings.TrimSpace(cfg.STUNHost))
+	turnHost := strings.ToLower(strings.TrimSpace(cfg.TURNHost))
 	maxSrflx := 0
 	if stunHost != "" {
 		maxSrflx = maxIPv4SrflxSlots
@@ -422,6 +452,8 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		stunPort:           cfg.STUNPort,
 		stunGatherTimeout:  cfg.STUNGatherTimeout,
 		maxSTUNSrflx:       maxSrflx,
+		turnHost:           turnHost,
+		turnPort:           cfg.TURNPort,
 		allowedBind:        map[netip.Addr]bool{},
 		localPrefixes:      map[netip.Addr][]localPrefixEntry{},
 		connsByAddr:        map[netip.AddrPort]*pinnedUDPConn{},
@@ -429,6 +461,7 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		stunServerAddrs:    map[netip.AddrPort]struct{}{},
 		stunAdmittedEgress: map[netip.Addr]*pinnedUDPConn{},
 		stunAdmittedConns:  map[*pinnedUDPConn]netip.Addr{},
+		turnServerAddrs:    map[netip.AddrPort]struct{}{},
 	}
 }
 
@@ -540,18 +573,48 @@ func (n *FilteredNet) STUNDNSRefused() int64 { return n.stunDNSRefused.Load() }
 // resolved local STUN server.
 func (n *FilteredNet) STUNRequestsSent() int64 { return n.stunRequestsSent.Load() }
 
+// TURNSocketsOpened returns how many owner-only outer TURN UDP sockets were opened.
+func (n *FilteredNet) TURNSocketsOpened() int64 { return n.turnSocketsOpened.Load() }
+
+// TURNDNSRefused returns how many TURN DNS lookups failed closed because all
+// answers fell in denied IP ranges.
+func (n *FilteredNet) TURNDNSRefused() int64 { return n.turnDNSRefused.Load() }
+
+// TURNAllocRequests returns how many outbound TURN Allocate requests were sent.
+func (n *FilteredNet) TURNAllocRequests() int64 { return n.turnAllocRequests.Load() }
+
+// TURNPrivatePeersBlocked returns how many TURN CreatePermission / ChannelBind /
+// SendIndication packets targeting private or CGNAT peers were blocked.
+func (n *FilteredNet) TURNPrivatePeersBlocked() int64 { return n.turnPrivatePeerBlocked.Load() }
+
+// MarkRelaySignaled opens outbound TURN peer connectivity checks once the
+// owner's typ relay candidate has been flushed on /v1/lend, preventing Caller
+// from misclassifying early TURN packets as prflx before Wave 1/2 arrives.
+func (n *FilteredNet) MarkRelaySignaled() {
+	if n != nil {
+		n.relaySignaled.Store(true)
+	}
+}
+
 // CloseAll closes every UDP socket opened through this FilteredNet and cancels
-// any in-flight STUN DNS lookup.
+// any in-flight STUN/TURN DNS lookup.
 func (n *FilteredNet) CloseAll() {
 	n.CancelDNS()
 	n.mu.Lock()
 	conns := n.openedConns
+	turnConns := n.turnConns
 	n.openedConns = nil
+	n.turnConns = nil
 	n.connsByAddr = map[netip.AddrPort]*pinnedUDPConn{}
 	n.mu.Unlock()
 	for _, c := range conns {
 		if c != nil {
 			_ = c.Close()
+		}
+	}
+	for _, tc := range turnConns {
+		if tc != nil {
+			_ = tc.Close()
 		}
 	}
 }
@@ -623,6 +686,44 @@ func (n *FilteredNet) PinSelectedPair(localAddr, remoteAddr *net.UDPAddr) (trans
 	return c.inner, true
 }
 
+// PinSelectedRelayPair locks the inner relayed peer endpoint on every outer
+// TURN UDP socket (without pinning the outer socket away from the TURN server,
+// so TURN Refresh / Data / Deallocate continue uninterrupted) and simultaneously
+// blocks all non-STUN datagrams on every direct UDP socket so zero QUIC packets
+// can leak onto direct sockets (v0.7.0 spec §1 D4). Returns an outer UDPConn
+// for SetReadBuffer/SetWriteBuffer forwarding.
+func (n *FilteredNet) PinSelectedRelayPair(remoteAP netip.AddrPort) (transport.UDPConn, bool) {
+	if !remoteAP.IsValid() || remoteAP.Addr().Zone() != "" {
+		return nil, false
+	}
+	remNorm := netip.AddrPortFrom(remoteAP.Addr().Unmap(), remoteAP.Port())
+	if !remNorm.Addr().Is4() || !IsPublicRoutableIPv4(remNorm.Addr()) || !IsAllowedRemotePort(int(remNorm.Port())) {
+		return nil, false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.turnConns) == 0 {
+		return nil, false
+	}
+	var primary transport.UDPConn
+	for _, tc := range n.turnConns {
+		if tc == nil {
+			continue
+		}
+		cp := remNorm
+		tc.innerPeerPin.Store(&cp)
+		if primary == nil {
+			primary = tc.inner
+		}
+	}
+	for _, other := range n.openedConns {
+		if other != nil {
+			other.blockNonSTUN.Store(true)
+		}
+	}
+	return primary, primary != nil
+}
+
 func (n *FilteredNet) recordSTUNServerAddr(ap netip.AddrPort) {
 	if !ap.IsValid() {
 		return
@@ -642,6 +743,31 @@ func (n *FilteredNet) isSTUNServerAddr(ap netip.AddrPort) bool {
 	_, ok := n.stunServerAddrs[norm]
 	n.stunMu.Unlock()
 	return ok
+}
+
+func (n *FilteredNet) recordTURNServerAddr(ap netip.AddrPort) {
+	if !ap.IsValid() {
+		return
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	n.stunMu.Lock()
+	n.turnServerAddrs[norm] = struct{}{}
+	n.stunMu.Unlock()
+}
+
+func (n *FilteredNet) isTURNServerAddr(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	norm := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	n.stunMu.Lock()
+	_, ok := n.turnServerAddrs[norm]
+	n.stunMu.Unlock()
+	return ok
+}
+
+func (n *FilteredNet) isConfiguredServerAddr(ap netip.AddrPort) bool {
+	return n.isSTUNServerAddr(ap) || n.isTURNServerAddr(ap)
 }
 
 func (n *FilteredNet) admitSTUNEgress(c *pinnedUDPConn, egressIP netip.Addr) bool {
@@ -792,7 +918,7 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 	rawIfaces []*transport.Interface,
 ) ([]*transport.Interface, map[netip.Addr]bool, map[netip.Addr][]localPrefixEntry, int, int) {
 	policy := n.slotPolicy()
-	maxIPv4Host := policy.TotalMax - policy.ReserveIPv4Srflx
+	maxIPv4Host := policy.TotalMax - policy.ReserveIPv4Srflx - policy.ReserveIPv4Relay
 	if maxIPv4Host < 1 && policy.TotalMax >= 1 {
 		maxIPv4Host = 1
 	}
@@ -1002,7 +1128,8 @@ func (n *FilteredNet) selectStableInterfaceSlots(
 	// interface) from remaining slots after IPv4 host + actual IPv4 srflx
 	// reserve, NEVER displacing IPv4 host or reserved IPv4 srflx slots (spec D3).
 	effectiveSrflxReserve := min(v4Count, policy.ReserveIPv4Srflx)
-	remainingForV6 := policy.TotalMax - v4Count - effectiveSrflxReserve
+	effectiveRelayReserve := min(v4Count, policy.ReserveIPv4Relay)
+	remainingForV6 := policy.TotalMax - v4Count - effectiveSrflxReserve - effectiveRelayReserve
 	maxV6 := min(policy.MaxIPv6Host, remainingForV6)
 	if maxV6 < 0 {
 		maxV6 = 0
@@ -1142,9 +1269,64 @@ func (n *FilteredNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport
 	return wrapped, nil
 }
 
-func (n *FilteredNet) ListenPacket(string, string) (net.PacketConn, error) {
-	n.refusedOps.Add(1)
-	return nil, errForbiddenNetOp
+// ListenPacket is permitted ONLY for post-Grant, owner-configured TURN/UDP4
+// gathering on an enumerated non-wildcard local IPv4 address with literal port
+// 0 (v0.7.0 spec §1 D4). It delegates strictly to the single listenEnumeratedUDP
+// socket factory and wraps the socket in turnOuterPacketConn so outer UDP goes
+// ONLY to the configured resolved TURN server while inner relayed peers are
+// guarded and pinned separately. When TURN is disabled (Caller, forced relay,
+// forced direct, or unconfigured owner), all ListenPacket calls are refused.
+func (n *FilteredNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	if n.turnHost == "" || network != "udp4" {
+		n.refusedOps.Add(1)
+		return nil, errForbiddenNetOp
+	}
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil || portStr != "0" {
+		n.refusedOps.Add(1)
+		return nil, errIneligibleBind
+	}
+	rawAddr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil || rawAddr.Zone() != "" {
+		n.refusedOps.Add(1)
+		return nil, errIneligibleBind
+	}
+	addr := rawAddr.Unmap()
+	if !addr.Is4() || addr.IsUnspecified() || !isAllowedLocalIPAddr(addr, n.allowLoopback) {
+		n.refusedOps.Add(1)
+		return nil, errIneligibleBind
+	}
+	if _, err := n.Interfaces(); err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	permitted := n.allowedBind[addr]
+	n.mu.Unlock()
+	if !permitted {
+		n.refusedOps.Add(1)
+		return nil, errIneligibleBind
+	}
+	bindIP := net.IP(addr.AsSlice())
+	var conn transport.UDPConn
+	if n.baseNet != nil {
+		conn, err = n.baseNet.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
+	} else {
+		conn, err = listenEnumeratedUDP(bindIP, n.allowLoopback)
+	}
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &turnOuterPacketConn{
+		inner:     conn,
+		owner:     n,
+		chanPeers: map[uint16]netip.AddrPort{},
+	}
+	n.udpSocketsOpened.Add(1)
+	n.turnSocketsOpened.Add(1)
+	n.mu.Lock()
+	n.turnConns = append(n.turnConns, wrapped)
+	n.mu.Unlock()
+	return wrapped, nil
 }
 
 func (n *FilteredNet) ListenTCP(string, *net.TCPAddr) (transport.TCPListener, error) {
@@ -1280,6 +1462,43 @@ func (n *FilteredNet) nextAllowedSTUNIPv4(host string, port int, rotate bool) (n
 	return net.IP(addr.AsSlice()), addr, nil
 }
 
+func (n *FilteredNet) nextAllowedTURNIPv4(host string, port int, rotate bool) (net.IP, netip.Addr, error) {
+	if rotate {
+		n.stunMu.Lock()
+		if len(n.turnResolvedIPs) > 0 {
+			addr := n.turnResolvedIPs[n.turnNextIdx%len(n.turnResolvedIPs)]
+			n.turnNextIdx++
+			n.stunMu.Unlock()
+			return net.IP(addr.AsSlice()), addr, nil
+		}
+		n.stunMu.Unlock()
+	}
+
+	allowed, err := n.lookupAllowedSTUNIPv4List(host, port)
+	if err != nil {
+		if errors.Is(err, errNoAllowedSTUNAddr) {
+			n.turnDNSRefused.Add(1)
+		}
+		return nil, netip.Addr{}, err
+	}
+	if port > 0 {
+		for _, a := range allowed {
+			n.recordTURNServerAddr(netip.AddrPortFrom(a, uint16(port)))
+		}
+	}
+	n.stunMu.Lock()
+	if len(n.turnResolvedIPs) == 0 {
+		n.turnResolvedIPs = append([]netip.Addr(nil), allowed...)
+	}
+	addr := allowed[0]
+	if rotate && len(n.turnResolvedIPs) > 0 {
+		addr = n.turnResolvedIPs[n.turnNextIdx%len(n.turnResolvedIPs)]
+		n.turnNextIdx++
+	}
+	n.stunMu.Unlock()
+	return net.IP(addr.AsSlice()), addr, nil
+}
+
 func (n *FilteredNet) ResolveIPAddr(network, address string) (*net.IPAddr, error) {
 	if network != "ip4" && network != "ip" {
 		n.refusedOps.Add(1)
@@ -1293,16 +1512,24 @@ func (n *FilteredNet) ResolveIPAddr(network, address string) (*net.IPAddr, error
 		n.refusedOps.Add(1)
 		return nil, errForbiddenNetOp
 	}
-	if n.stunHost == "" || !strings.EqualFold(trimmed, n.stunHost) {
-		n.refusedOps.Add(1)
-		return nil, errForbiddenNetOp
+	if n.stunHost != "" && strings.EqualFold(trimmed, n.stunHost) {
+		n.dnsLookups.Add(1)
+		ip4, _, err := n.nextAllowedSTUNIPv4(trimmed, 0, false)
+		if err != nil {
+			return nil, err
+		}
+		return &net.IPAddr{IP: ip4}, nil
 	}
-	n.dnsLookups.Add(1)
-	ip4, _, err := n.nextAllowedSTUNIPv4(trimmed, 0, false)
-	if err != nil {
-		return nil, err
+	if n.turnHost != "" && strings.EqualFold(trimmed, n.turnHost) {
+		n.dnsLookups.Add(1)
+		ip4, _, err := n.nextAllowedTURNIPv4(trimmed, 0, false)
+		if err != nil {
+			return nil, err
+		}
+		return &net.IPAddr{IP: ip4}, nil
 	}
-	return &net.IPAddr{IP: ip4}, nil
+	n.refusedOps.Add(1)
+	return nil, errForbiddenNetOp
 }
 
 func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, error) {
@@ -1321,7 +1548,7 @@ func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, err
 		return nil, errForbiddenNetOp
 	}
 	// Literal IPv4 addresses are allowed without DNS for ICE connectivity checks
-	// and literal STUN endpoints, subject to the denied-range filter.
+	// and literal STUN/TURN endpoints, subject to the denied-range filter.
 	if ip := net.ParseIP(host); ip != nil {
 		allowed := n.filterAllowedSTUNIPv4List([]net.IP{ip})
 		if len(allowed) == 0 {
@@ -1332,20 +1559,33 @@ func (n *FilteredNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, err
 		if n.stunHost != "" && strings.EqualFold(host, n.stunHost) && port == n.stunPort {
 			n.recordSTUNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
 		}
+		if n.turnHost != "" && strings.EqualFold(host, n.turnHost) && port == n.turnPort {
+			n.recordTURNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
+		}
 		return &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: port}, nil
 	}
-	// Hostname resolution is permitted ONLY for the configured local STUN host:port.
-	if n.stunHost == "" || !strings.EqualFold(host, n.stunHost) || port != n.stunPort {
-		n.refusedOps.Add(1)
-		return nil, errForbiddenNetOp
+	// Hostname resolution is permitted ONLY for the configured local STUN or
+	// owner-only TURN host:port.
+	if n.stunHost != "" && strings.EqualFold(host, n.stunHost) && port == n.stunPort {
+		n.dnsLookups.Add(1)
+		ip4, addr, err := n.nextAllowedSTUNIPv4(host, port, true)
+		if err != nil {
+			return nil, err
+		}
+		n.recordSTUNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
+		return &net.UDPAddr{IP: ip4, Port: port}, nil
 	}
-	n.dnsLookups.Add(1)
-	ip4, addr, err := n.nextAllowedSTUNIPv4(host, port, true)
-	if err != nil {
-		return nil, err
+	if n.turnHost != "" && strings.EqualFold(host, n.turnHost) && port == n.turnPort {
+		n.dnsLookups.Add(1)
+		ip4, addr, err := n.nextAllowedTURNIPv4(host, port, true)
+		if err != nil {
+			return nil, err
+		}
+		n.recordTURNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
+		return &net.UDPAddr{IP: ip4, Port: port}, nil
 	}
-	n.recordSTUNServerAddr(netip.AddrPortFrom(addr, uint16(port)))
-	return &net.UDPAddr{IP: ip4, Port: port}, nil
+	n.refusedOps.Add(1)
+	return nil, errForbiddenNetOp
 }
 
 type forbiddenDialer struct{}
@@ -1442,7 +1682,7 @@ func (c *pinnedUDPConn) noteSTUNOutbound(addr net.Addr) {
 	if c.isIPv6 || c.owner == nil || c.owner.maxSTUNSrflx <= 0 {
 		return
 	}
-	if ap, ok := parseUDPAddrPort(addr); ok && c.owner.isSTUNServerAddr(ap) {
+	if ap, ok := parseUDPAddrPort(addr); ok && c.owner.isConfiguredServerAddr(ap) {
 		c.sentToSTUN.Store(true)
 		c.owner.stunRequestsSent.Add(1)
 	}
@@ -1456,7 +1696,7 @@ func (c *pinnedUDPConn) admitInboundSTUN(addr net.Addr, payload []byte) bool {
 		return true
 	}
 	ap, ok := parseUDPAddrPort(addr)
-	if !ok || !c.owner.isSTUNServerAddr(ap) {
+	if !ok || !c.owner.isConfiguredServerAddr(ap) {
 		return true
 	}
 	if !stun.IsMessage(payload) {
@@ -1519,7 +1759,7 @@ func (c *pinnedUDPConn) checkInbound(addr net.Addr, payload []byte) inboundVerdi
 	// Enforce the shared remote-endpoint budget on inbound peer STUN checks
 	// (preventing >8 prflx remote endpoints from pushing pairs over 64).
 	if c.owner != nil && isSTUNPacket(payload) {
-		if ap, ok := parseUDPAddrPort(addr); ok && !c.owner.isSTUNServerAddr(ap) {
+		if ap, ok := parseUDPAddrPort(addr); ok && !c.owner.isConfiguredServerAddr(ap) {
 			if !c.owner.AdmitRemoteEndpoint(ap) {
 				return inboundDrop
 			}
@@ -1543,7 +1783,7 @@ func (c *pinnedUDPConn) checkOutbound(addr net.Addr, payload []byte) error {
 		if !ok || !ap.Addr().Is6() || !isAllowedGlobalIPv6Addr(ap.Addr()) || !IsAllowedRemotePort(int(ap.Port())) {
 			return errForbiddenNetOp
 		}
-		if c.owner != nil && c.owner.isSTUNServerAddr(ap) {
+		if c.owner != nil && c.owner.isConfiguredServerAddr(ap) {
 			return errForbiddenNetOp
 		}
 		return nil
@@ -1634,3 +1874,234 @@ func (c *pinnedUDPConn) SetReadDeadline(t time.Time) error  { return c.inner.Set
 func (c *pinnedUDPConn) SetWriteDeadline(t time.Time) error { return c.inner.SetWriteDeadline(t) }
 func (c *pinnedUDPConn) SetReadBuffer(bytes int) error      { return c.inner.SetReadBuffer(bytes) }
 func (c *pinnedUDPConn) SetWriteBuffer(bytes int) error     { return c.inner.SetWriteBuffer(bytes) }
+
+// turnOuterPacketConn wraps the owner-only outer TURN UDP4 socket returned by
+// FilteredNet.ListenPacket (v0.7.0 spec §1 D4).
+//
+// Security separation:
+//   - Outer UDP packets are strictly restricted to the configured resolved TURN
+//     server IP:port (pinned on first write) so TURN Allocate, Refresh
+//     (including Lifetime=0 deallocation), CreatePermission, ChannelBind,
+//     SendIndication, DataIndication, and ChannelData always reach the TURN
+//     server cleanly.
+//   - Inner relayed peer enforcement (separate from the outer server pin):
+//     1. Private/CGNAT guard (BOUNDARY #4): refuses every CreatePermission,
+//        ChannelBind, or SendIndication whose XOR-PEER-ADDRESS is not a
+//        publicly routable IPv4 address (blocking RFC1918, 100.64.0.0/10,
+//        loopback, link-local, etc.).
+//     2. Relay-signaled gate: defers outbound TURN peer checks until the
+//        owner's typ relay candidate has been flushed on /v1/lend, preventing
+//        Caller from observing TURN packets as prflx before Wave 1/2 arrives.
+//     3. Inner peer pin: once ICE selects the relay pair and PinSelectedRelayPair
+//        sets innerPeerPin, both outbound TURN peer messages/ChannelData and
+//        inbound DataIndication/ChannelData are strictly pinned to *innerPeerPin.
+type turnOuterPacketConn struct {
+	inner        transport.UDPConn
+	owner        *FilteredNet
+	pinnedServer atomic.Pointer[netip.AddrPort]
+	innerPeerPin atomic.Pointer[netip.AddrPort]
+
+	chanMu    sync.RWMutex
+	chanPeers map[uint16]netip.AddrPort
+}
+
+var _ net.PacketConn = (*turnOuterPacketConn)(nil)
+
+func isTURNChannelData(payload []byte) bool {
+	return len(payload) >= 4 && (payload[0]&0xC0) == 0x40
+}
+
+// decodeXORPeerAddrs extracts every IPv4 XOR-PEER-ADDRESS attribute from msg.
+// Returns ok=false if any XOR-PEER-ADDRESS attribute is malformed or non-IPv4.
+func decodeXORPeerAddrs(msg *stun.Message) ([]netip.AddrPort, bool) {
+	var out []netip.AddrPort
+	for _, a := range msg.Attributes {
+		if a.Type != stun.AttrXORPeerAddress {
+			continue
+		}
+		if len(a.Value) != 8 || a.Value[1] != 0x01 {
+			return nil, false
+		}
+		port := binary.BigEndian.Uint16(a.Value[2:4]) ^ 0x2112
+		ipBits := binary.BigEndian.Uint32(a.Value[4:8]) ^ 0x2112A442
+		var ipBytes [4]byte
+		binary.BigEndian.PutUint32(ipBytes[:], ipBits)
+		out = append(out, netip.AddrPortFrom(netip.AddrFrom4(ipBytes), port))
+	}
+	return out, true
+}
+
+func decodeTURNChannelNumber(msg *stun.Message) (uint16, bool) {
+	for _, a := range msg.Attributes {
+		if a.Type == stun.AttrChannelNumber && len(a.Value) >= 2 {
+			return binary.BigEndian.Uint16(a.Value[0:2]), true
+		}
+	}
+	return 0, false
+}
+
+func (c *turnOuterPacketConn) checkOuterDest(addr net.Addr) (netip.AddrPort, error) {
+	ap, ok := parseUDPAddrPort(addr)
+	if !ok || !ap.Addr().Is4() || c.owner == nil || !c.owner.isTURNServerAddr(ap) {
+		if c.owner != nil {
+			c.owner.refusedOps.Add(1)
+		}
+		return netip.AddrPort{}, errForbiddenNetOp
+	}
+	if pinned := c.pinnedServer.Load(); pinned != nil {
+		if *pinned != ap {
+			c.owner.refusedOps.Add(1)
+			return netip.AddrPort{}, errForbiddenNetOp
+		}
+	} else {
+		cp := ap
+		c.pinnedServer.CompareAndSwap(nil, &cp)
+	}
+	return ap, nil
+}
+
+func (c *turnOuterPacketConn) checkOutboundPayload(payload []byte) error {
+	if isTURNChannelData(payload) {
+		chNum := binary.BigEndian.Uint16(payload[0:2])
+		c.chanMu.RLock()
+		peerAP, ok := c.chanPeers[chNum]
+		c.chanMu.RUnlock()
+		if !ok {
+			return errForbiddenNetOp
+		}
+		if !IsPublicRoutableIPv4(peerAP.Addr()) || !IsAllowedRemotePort(int(peerAP.Port())) {
+			c.owner.turnPrivatePeerBlocked.Add(1)
+			return errForbiddenNetOp
+		}
+		if !c.owner.relaySignaled.Load() {
+			return errRelayNotSignaled
+		}
+		if pin := c.innerPeerPin.Load(); pin != nil && peerAP != *pin {
+			return errUnpinnedPeerWrite
+		}
+		return nil
+	}
+	if !isSTUNPacket(payload) {
+		return errForbiddenNetOp
+	}
+	var msg stun.Message
+	msg.Raw = payload
+	if err := msg.Decode(); err != nil {
+		return errForbiddenNetOp
+	}
+	if msg.Type.Method == stun.MethodAllocate && msg.Type.Class == stun.ClassRequest {
+		c.owner.turnAllocRequests.Add(1)
+		return nil
+	}
+	switch msg.Type.Method {
+	case stun.MethodCreatePermission, stun.MethodChannelBind, stun.MethodSend:
+		peers, ok := decodeXORPeerAddrs(&msg)
+		if !ok || len(peers) == 0 {
+			c.owner.turnPrivatePeerBlocked.Add(1)
+			return errForbiddenNetOp
+		}
+		requirePort := msg.Type.Method != stun.MethodCreatePermission
+		pin := c.innerPeerPin.Load()
+		for _, peer := range peers {
+			if !IsPublicRoutableIPv4(peer.Addr()) {
+				c.owner.turnPrivatePeerBlocked.Add(1)
+				return errForbiddenNetOp
+			}
+			if requirePort && !IsAllowedRemotePort(int(peer.Port())) {
+				c.owner.turnPrivatePeerBlocked.Add(1)
+				return errForbiddenNetOp
+			}
+			if pin != nil {
+				if msg.Type.Method == stun.MethodCreatePermission {
+					if peer.Addr() != pin.Addr() {
+						return errUnpinnedPeerWrite
+					}
+				} else if peer != *pin {
+					return errUnpinnedPeerWrite
+				}
+			}
+		}
+		if !c.owner.relaySignaled.Load() {
+			return errRelayNotSignaled
+		}
+		if msg.Type.Method == stun.MethodChannelBind {
+			if chNum, okCh := decodeTURNChannelNumber(&msg); okCh && len(peers) == 1 {
+				c.chanMu.Lock()
+				c.chanPeers[chNum] = peers[0]
+				c.chanMu.Unlock()
+			}
+		}
+	}
+	return nil
+}
+
+func (c *turnOuterPacketConn) allowInbound(addr net.Addr, payload []byte) bool {
+	ap, ok := parseUDPAddrPort(addr)
+	if !ok || !ap.Addr().Is4() || c.owner == nil || !c.owner.isTURNServerAddr(ap) {
+		return false
+	}
+	if pinned := c.pinnedServer.Load(); pinned != nil && *pinned != ap {
+		return false
+	}
+	pin := c.innerPeerPin.Load()
+	if isTURNChannelData(payload) {
+		chNum := binary.BigEndian.Uint16(payload[0:2])
+		c.chanMu.RLock()
+		peerAP, okCh := c.chanPeers[chNum]
+		c.chanMu.RUnlock()
+		if !okCh || !IsPublicRoutableIPv4(peerAP.Addr()) || !IsAllowedRemotePort(int(peerAP.Port())) {
+			return false
+		}
+		if pin != nil && peerAP != *pin {
+			return false
+		}
+		return true
+	}
+	if isSTUNPacket(payload) {
+		var msg stun.Message
+		msg.Raw = payload
+		if err := msg.Decode(); err == nil && msg.Type.Method == stun.MethodData && msg.Type.Class == stun.ClassIndication {
+			peers, okPeers := decodeXORPeerAddrs(&msg)
+			if !okPeers || len(peers) != 1 {
+				return false
+			}
+			peer := peers[0]
+			if !IsPublicRoutableIPv4(peer.Addr()) || !IsAllowedRemotePort(int(peer.Port())) {
+				return false
+			}
+			if pin != nil && peer != *pin {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c *turnOuterPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.inner.ReadFrom(p)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !c.allowInbound(addr, p[:n]) {
+			continue
+		}
+		return n, addr, nil
+	}
+}
+
+func (c *turnOuterPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if _, err := c.checkOuterDest(addr); err != nil {
+		return 0, err
+	}
+	if err := c.checkOutboundPayload(p); err != nil {
+		return 0, err
+	}
+	return c.inner.WriteTo(p, addr)
+}
+
+func (c *turnOuterPacketConn) Close() error                       { return c.inner.Close() }
+func (c *turnOuterPacketConn) LocalAddr() net.Addr                { return c.inner.LocalAddr() }
+func (c *turnOuterPacketConn) SetDeadline(t time.Time) error      { return c.inner.SetDeadline(t) }
+func (c *turnOuterPacketConn) SetReadDeadline(t time.Time) error  { return c.inner.SetReadDeadline(t) }
+func (c *turnOuterPacketConn) SetWriteDeadline(t time.Time) error { return c.inner.SetWriteDeadline(t) }

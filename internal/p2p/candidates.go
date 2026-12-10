@@ -97,17 +97,58 @@ func ValidateRemoteEndpoint(ipStr string, port int, allowLoopback bool) (netip.A
 	return addr, nil
 }
 
+var (
+	prefixRFC1918_10  = netip.MustParsePrefix("10.0.0.0/8")
+	prefixRFC1918_172 = netip.MustParsePrefix("172.16.0.0/12")
+	prefixRFC1918_192 = netip.MustParsePrefix("192.168.0.0/16")
+	prefixCGNAT100_64 = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+// IsPublicRoutableIPv4 reports whether addr is a publicly routable IPv4
+// address eligible to be paired with a local TURN/UDP relay candidate (v0.7.0
+// spec §1 D4, BOUNDARY #4). Strictly excludes RFC1918 (10/8, 172.16/12,
+// 192.168/16), CGNAT (100.64.0.0/10), loopback (127/8), link-local (169.254/16),
+// 0.0.0.0/8, multicast (224/4), 198.18.0.0/15, reserved (240/4), broadcast,
+// and Alibaba metadata (100.100.100.200).
+func IsPublicRoutableIPv4(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return false
+	}
+	if !isAllowedLocalIPv4(net.IP(addr.AsSlice()), false) {
+		return false
+	}
+	if prefixRFC1918_10.Contains(addr) ||
+		prefixRFC1918_172.Contains(addr) ||
+		prefixRFC1918_192.Contains(addr) ||
+		prefixCGNAT100_64.Contains(addr) {
+		return false
+	}
+	return true
+}
+
 // ValidateRemoteCandidate parses and validates one remote ICE candidate string
-// before calling Agent.AddRemoteCandidate (spec §3, D3):
+// before calling Agent.AddRemoteCandidate (spec §3, D3), disallowing relay
+// candidates (used by Host and direct-only validation).
+func ValidateRemoteCandidate(raw string, allowLoopback bool) (ice.Candidate, string, error) {
+	return ValidateRemoteCandidateWithOptions(raw, allowLoopback, false)
+}
+
+// ValidateRemoteCandidateWithOptions parses and validates one remote ICE
+// candidate string before calling Agent.AddRemoteCandidate (spec §3, D3, D4):
 //   - literal IP only (no hostnames, .local mDNS names, or zoned IPv6)
 //   - IPv4-mapped IPv6 normalized first into IPv4 rules
 //   - component 1 (RTP)
-//   - UDP4 (host or srflx) or UDP6 (host ONLY; zero v6 srflx)
+//   - UDP4 (host, srflx, or relay when allowRelay is true — Caller side only)
+//     or UDP6 (host ONLY; zero v6 srflx, zero v6 relay)
 //   - port in [1024, 65535] excluding forbidden service ports
 //   - allowed IPv4 or ordinary global-unicast IPv6 (2000::/3) range
 //
 // Returns the parsed ice.Candidate and a canonical dedup tuple key.
-func ValidateRemoteCandidate(raw string, allowLoopback bool) (ice.Candidate, string, error) {
+func ValidateRemoteCandidateWithOptions(raw string, allowLoopback, allowRelay bool) (ice.Candidate, string, error) {
 	line := strings.TrimSpace(raw)
 	if line == "" || len(line) > 512 {
 		return nil, "", envelope.New(envelope.CodeInvalidInput, "invalid remote candidate length")
@@ -130,6 +171,10 @@ func ValidateRemoteCandidate(raw string, allowLoopback bool) (ice.Candidate, str
 	case ice.NetworkTypeUDP4:
 		switch cand.Type() {
 		case ice.CandidateTypeHost, ice.CandidateTypeServerReflexive:
+		case ice.CandidateTypeRelay:
+			if !allowRelay {
+				return nil, "", envelope.New(envelope.CodeInvalidInput, "unsupported remote candidate type")
+			}
 		default:
 			return nil, "", envelope.New(envelope.CodeInvalidInput, "unsupported remote candidate type")
 		}
@@ -149,6 +194,9 @@ func ValidateRemoteCandidate(raw string, allowLoopback bool) (ice.Candidate, str
 	}
 	if cand.NetworkType() == ice.NetworkTypeUDP6 && (!addr.Is6() || cand.Type() != ice.CandidateTypeHost) {
 		return nil, "", envelope.New(envelope.CodeInvalidInput, "udp6 remote candidate must be global IPv6 host")
+	}
+	if cand.Type() == ice.CandidateTypeRelay && !IsPublicRoutableIPv4(addr) {
+		return nil, "", envelope.New(envelope.CodeInvalidInput, "remote relay candidate must use a publicly routable IPv4 address")
 	}
 	key := fmt.Sprintf("%s:%s", cand.Type().String(), netip.AddrPortFrom(addr, uint16(cand.Port())).String())
 	return cand, key, nil
@@ -203,9 +251,10 @@ func candidateLocalSocketAddrPort(c ice.Candidate) (netip.AddrPort, bool) {
 }
 
 // marshalOutboundCandidate serializes a local ICE candidate for signaling
-// while keeping IPv4 srflx related addresses masked per RFC 8839 §5.1
-// (0.0.0.0:9) even when the local ICE agent uses WithRevealRelatedAddresses().
-// Refuses outbound IPv6 srflx candidates (spec D3: zero v6 srflx).
+// while keeping IPv4 srflx and relay related addresses masked per RFC 8839
+// §5.1 (0.0.0.0:9) even when the local ICE agent uses
+// WithRevealRelatedAddresses(). Refuses outbound IPv6 srflx/relay candidates
+// (spec D3, D4).
 func marshalOutboundCandidate(c ice.Candidate) (string, error) {
 	if c == nil {
 		return "", envelope.New(envelope.CodeInvalidInput, "nil outbound candidate")
@@ -213,28 +262,49 @@ func marshalOutboundCandidate(c ice.Candidate) (string, error) {
 	if c.Type() == ice.CandidateTypeHost {
 		return c.Marshal(), nil
 	}
-	if c.Type() != ice.CandidateTypeServerReflexive {
-		return "", envelope.New(envelope.CodeInvalidInput, "unsupported outbound candidate type %s", c.Type())
-	}
 	ip, err := netip.ParseAddr(strings.TrimSpace(c.Address()))
 	if err != nil || ip.Zone() != "" || !ip.Unmap().Is4() {
-		return "", envelope.New(envelope.CodeInvalidInput, "IPv6 server-reflexive outbound candidates are disallowed")
+		return "", envelope.New(envelope.CodeInvalidInput, "IPv6 non-host outbound candidates are disallowed")
 	}
-	masked, err := ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
-		Network:    c.NetworkType().String(),
-		Address:    c.Address(),
-		Port:       c.Port(),
-		Component:  c.Component(),
-		Priority:   c.Priority(),
-		Foundation: c.Foundation(),
-		RelAddr:    "0.0.0.0",
-		RelPort:    9,
-	})
-	if err != nil {
-		return "", err
+	switch c.Type() {
+	case ice.CandidateTypeServerReflexive:
+		masked, err := ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
+			Network:    c.NetworkType().String(),
+			Address:    c.Address(),
+			Port:       c.Port(),
+			Component:  c.Component(),
+			Priority:   c.Priority(),
+			Foundation: c.Foundation(),
+			RelAddr:    "0.0.0.0",
+			RelPort:    9,
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, ext := range c.Extensions() {
+			_ = masked.AddExtension(ext)
+		}
+		return masked.Marshal(), nil
+	case ice.CandidateTypeRelay:
+		masked, err := ice.NewCandidateRelay(&ice.CandidateRelayConfig{
+			Network:       c.NetworkType().String(),
+			Address:       c.Address(),
+			Port:          c.Port(),
+			Component:     c.Component(),
+			Priority:      c.Priority(),
+			Foundation:    c.Foundation(),
+			RelAddr:       "0.0.0.0",
+			RelPort:       9,
+			RelayProtocol: "udp",
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, ext := range c.Extensions() {
+			_ = masked.AddExtension(ext)
+		}
+		return masked.Marshal(), nil
+	default:
+		return "", envelope.New(envelope.CodeInvalidInput, "unsupported outbound candidate type %s", c.Type())
 	}
-	for _, ext := range c.Extensions() {
-		_ = masked.AddExtension(ext)
-	}
-	return masked.Marshal(), nil
 }
