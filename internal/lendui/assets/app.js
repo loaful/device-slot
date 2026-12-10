@@ -806,6 +806,33 @@
     return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
   }
 
+  var SESSION_STORAGE_KEY = "device-slot-lend-session";
+
+  function readStoredSession() {
+    try {
+      if (window.sessionStorage && typeof window.sessionStorage.getItem === "function") {
+        return window.sessionStorage.getItem(SESSION_STORAGE_KEY) || "";
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  function writeStoredSession(tok) {
+    try {
+      if (window.sessionStorage && typeof window.sessionStorage.setItem === "function") {
+        window.sessionStorage.setItem(SESSION_STORAGE_KEY, tok);
+      }
+    } catch (e) {}
+  }
+
+  function clearStoredSession() {
+    try {
+      if (window.sessionStorage && typeof window.sessionStorage.removeItem === "function") {
+        window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      }
+    } catch (e) {}
+  }
+
   function extractBootToken() {
     var hash = window.location.hash || "";
     try {
@@ -1439,6 +1466,7 @@
     if (currentState && currentState.phase === "ended") return;
     authLost = true;
     sessionToken = "";
+    clearStoredSession();
     busyAction = "";
     stopTimers();
     abortPoll();
@@ -1734,6 +1762,7 @@
 
     // Ended phase
     stopTimers();
+    clearStoredSession();
     showOnly("view-ended");
     var devText = "";
     if (st.active && st.active.serial) {
@@ -2059,15 +2088,25 @@
     wireActions();
     syncInteractionLocks();
     var bootTok = extractBootToken();
-    if (!bootTok) {
-      enterAuthError();
-      return;
-    }
-    apiPost("/api/session", { boot: bootTok }).then(function (res) {
-      if (!res || !res.token) {
-        throw new Error("missing session token");
+    var sessionPromise;
+    if (bootTok) {
+      sessionPromise = apiPost("/api/session", { boot: bootTok }).then(function (res) {
+        if (!res || !res.token) {
+          throw new Error("missing session token");
+        }
+        writeStoredSession(res.token);
+        return res.token;
+      });
+    } else {
+      var stored = readStoredSession();
+      if (!stored) {
+        enterAuthError();
+        return;
       }
-      sessionToken = res.token;
+      sessionPromise = Promise.resolve(stored);
+    }
+    sessionPromise.then(function (tok) {
+      sessionToken = tok;
       return apiGetState(0);
     }).then(function (st) {
       renderState(st);

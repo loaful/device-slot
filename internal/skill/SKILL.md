@@ -18,22 +18,22 @@ Coordinates exclusive local Android and iOS device slots via `flock` and monoton
 The default Caller flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (`Waiting for provider…`), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Grant**, your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
 
 1. **Get the broker URL.** Prefer a broker URL given in the user's current turn, else `$DEVICE_SLOT_BROKER`. If neither is present, ask the user once immediately. Bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation (or pass `--broker`).
-2. **Start one background session directly.** Skip `device-slot version`, `adb version`, and network checks on the happy path (run them only after an error). Put `--json` before `borrow` so the `lend_link` event stays one JSON line on stderr:
-   - **Default interactive preview + ADB hold (1 command, local browser opens immediately in waiting state):**
+2. **Start one background session directly.** Skip `device-slot version`, `adb version`, and network checks on the happy path (run them only after an error). Put `--json` before `borrow` so the `lend_link` event stays one JSON line on stderr, and keep stdout/stderr unfiltered (piping stderr through `jq`/`grep` drops `borrow_connected`, `borrow_ended`, and error envelopes):
+   - **Local interactive preview + ADB hold (1 command, local browser opens immediately in waiting state):**
 
      <!-- playbook-ui-example -->
      ```sh
      device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui
      ```
 
-     On a remote/cloud executor without a local browser, add `--no-open` (puts the single-use loopback URL in `lend_link.screen_ui_url`). Request minimum-privilege `--rights`: `--rights debug` (default: preview + touch/key input + ADB), `--rights interact` (preview + input, no ADB), `--rights view` (watch-only preview), or `--rights info` (read-only props, no screen UI):
+     On a remote/SSH/cloud executor without a local browser, prefer headless `--hold` for ADB-only work, or add `--no-open` to `--ui` if you need the loopback preview (`lend_link.screen_ui_url`). Request minimum-privilege `--rights`: `--rights debug` (default: preview + touch/key input + ADB), `--rights interact` (preview + input, no ADB), `--rights view` (watch-only preview), or `--rights info` (read-only props, no screen UI):
      - Watch-only screen preview (`view`):
 
        <!-- playbook-view-example -->
        ```sh
        device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --rights view --ui
        ```
-     - Headless ADB hold without starting a preview UI:
+     - Headless ADB hold (default on remote/SSH executors, no preview UI):
        ```sh
        device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --hold
        ```
@@ -52,12 +52,14 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
      device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --rights info --ttl <ttl> \
        -- adb shell getprop ro.product.model
      ```
-3. **Send `lend_link` 1:1 to the Provider immediately.** Read stderr until `"event":"lend_link"`. While your `--ui` preview tab waits for Grant, **send the link 1:1** to the phone owner (never in a shared channel) with ONLY three items:
+3. **Send `lend_link` 1:1 to the Provider as a mid-turn update, then stay in this turn.** Read stderr until `"event":"lend_link"`. While your background `borrow` process waits for Grant, **send the link 1:1** to the phone owner (never in a shared channel) with ONLY three items:
    - Clickable `web_url` Markdown link: `[Lend an Android phone](<web_url>)`
    - `caller_fingerprint` (for the owner to match on their approval page before clicking Grant)
    - `offer_expires_at`
 
    Send `direct_url` (`device-slot://lend?v=2&...`) or `device-slot lend accept` (pasting the link on stdin) only if the owner says the web link did not open.
+
+   **Sending the link is a mid-turn progress update, not completion.** Because `--hold` / `--ui` stays alive after Grant instead of exiting, background output cannot wake an idle turn; keep the turn open and continue straight into Step 4.
 
    **Two links, two people.** Never mix the Provider's lend link with the Caller's loopback preview link:
 
@@ -66,7 +68,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
    | `lend_link.web_url` (`https://.../open#...`) | Phone owner (Provider), 1:1 private chat | Send only to the phone owner. The Caller must NOT click the owner launch button to start the native approver: only a native host connection occupies the single-use rendezvous route (viewing, previewing, or curling the passive page does not). |
    | `lend_link.direct_url` (`device-slot://lend?...`) | Phone owner (Provider) | Send only if the phone owner says the web page did not launch the native app. |
    | `screen ui` (`http://127.0.0.1:<port>/#boot=...`) | Caller ONLY, own browser on the same machine | Single-use loopback URL; never share or log it. On a remote executor, `127.0.0.1` is the executor host. |
-4. **Wait on the same process — preview goes Live and endpoints print automatically.** The owner does not need to reply after clicking Grant:
+4. **Keep waiting on the same process in the same turn until connected or exited.** Immediately after sending the link, keep reading that same background process's stdout and stderr until stdout emits the readiness JSON envelope (and stderr emits `borrow_connected`) or the process exits with an error, then report the connected device (or continue the user's task). The owner does not need to reply after clicking Grant:
    - With `--ui`, the open preview tab switches from `Waiting for provider…` to `Live` automatically.
    - Under `debug` or `info`, stdout prints one JSON envelope with `data.adb_server_socket`, `data.android_serial`, `data.device_slot_lease`, and `data.expires_at` (`debug` also prints `data.device_slot_screen_socket`). Run `adb` commands directly with `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` under the same `DEVICE_SLOT_STATE_DIR` and `HOME`.
    - Under `view` or `interact`, readiness uses `data.device_slot_screen_socket` (with `data.android_serial`, `data.device_slot_lease`, `data.expires_at`) and does NOT require `data.adb_server_socket`.

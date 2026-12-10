@@ -1727,3 +1727,82 @@ test(
     }
   },
 );
+
+test(
+  "screen ui recovers seamlessly on same-tab reload via sessionStorage while keeping new tabs unauthenticated and clearing stale tokens",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+
+    try {
+      harness = await startScreenHarness();
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+
+      const context = await browser.newContext({ viewport: { width: 640, height: 480 } });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      // 1. First load exchanges #boot=, scrubs the hash, and streams Live video.
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+      assert.equal(new URL(page.url()).hash, "");
+      const initialObs = (await page.evaluate(async () => {
+        const deadline = Date.now() + 15_000;
+        while (!window.__dsScreen) {
+          if (Date.now() > deadline) throw new Error("window.__dsScreen did not initialize");
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        return window.__dsScreen.waitForPixelMarker({ nx: 0.5, ny: 0.5, minR: 160, maxG: 90, maxB: 90 }, 15_000);
+      })) as MarkerObservation;
+      assert.ok(initialObs.rgb[0] >= 160, `expected initial red frame, got ${initialObs.rgb}`);
+      assert.deepEqual(await context.cookies(), [], "screen ui must set zero cookies");
+
+      // 2. Same-tab reload (Cmd+R) recovers Live video without re-minting #boot=.
+      await page.reload({ waitUntil: "domcontentloaded" });
+      assert.equal(new URL(page.url()).hash, "");
+      const reloadObs = (await page.evaluate(async () => {
+        const deadline = Date.now() + 15_000;
+        while (!window.__dsScreen) {
+          if (Date.now() > deadline) {
+            throw new Error(`reload failed (status: ${document.getElementById("screen-status")?.textContent ?? ""})`);
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        return window.__dsScreen.waitForPixelMarker({ nx: 0.5, ny: 0.5, minR: 160, maxG: 90, maxB: 90 }, 15_000);
+      })) as MarkerObservation;
+      assert.ok(reloadObs.rgb[0] >= 160, `expected red frame after reload, got ${reloadObs.rgb}`);
+      const reloadState = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(reloadState.connected, true);
+
+      // 3. A brand-new tab opening the scrubbed URL has no sessionStorage and stays unauthenticated.
+      const otherTab = await context.newPage();
+      await otherTab.goto(page.url(), { waitUntil: "domcontentloaded" });
+      await otherTab.waitForFunction(
+        () => (document.getElementById("screen-status")?.textContent ?? "").includes("already used"),
+        { timeout: 10_000 },
+      );
+      const otherInitialized = await otherTab.evaluate(() => Boolean(window.__dsScreen));
+      assert.equal(otherInitialized, false, "new tab must not inherit session from another tab");
+
+      // 4. Stale/tampered sessionStorage token gets cleared on 401 and refuses connection.
+      await page.evaluate(() => {
+        window.sessionStorage.setItem("device-slot-screen-session", "stale-invalid-token");
+      });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForFunction(
+        () => (document.getElementById("screen-status")?.textContent ?? "").includes("already used"),
+        { timeout: 10_000 },
+      );
+      const clearedAfter401 = await page.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session"));
+      assert.equal(clearedAfter401, null, "stale sessionStorage token must be cleared after 401");
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) assert.equal(await harness.stop(), 0);
+    }
+  },
+);

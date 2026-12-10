@@ -1486,7 +1486,18 @@ async function flush() {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 }
 
-function bootHarness(fetchImpl) {
+function makeMemoryStorage(initial) {
+  const map = new Map(Object.entries(initial || {}));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+    _map: map
+  };
+}
+
+function bootHarness(fetchImpl, opts) {
+  opts = opts || {};
   const body = { id: "__body__" };
   const document = {
     readyState: "complete",
@@ -1503,6 +1514,7 @@ function bootHarness(fetchImpl) {
   const scheduled = [];
   const intervals = new Map();
   let nextTimerId = 1;
+  const sessionStorage = opts.sessionStorage || makeMemoryStorage();
   const sandbox = {
     console, Date, Math, JSON, Error, RegExp, String, Number, Boolean, encodeURIComponent,
     navigator: { language: "en-US", languages: ["en-US"] },
@@ -1513,8 +1525,9 @@ function bootHarness(fetchImpl) {
     clearInterval(id) { intervals.delete(id); },
     document,
     window: {
-      location: { hash: "#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", pathname: "/" },
-      history: { replaceState() {} }
+      location: { hash: opts.hash !== undefined ? opts.hash : "#boot=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", pathname: "/" },
+      history: { replaceState() {} },
+      sessionStorage
     },
     fetch: fetchImpl
   };
@@ -1524,6 +1537,7 @@ function bootHarness(fetchImpl) {
     document,
     scheduled,
     intervals,
+    sessionStorage,
     async runTimer() {
       assert(scheduled.length > 0, "expected scheduled timer");
       const t = scheduled.shift();
@@ -2186,6 +2200,70 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   s7Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 6 }));
   await flush();
   assert.strictEqual(s7H.document.activeElement, s7H.elements["btn-lang-en"], "S7: must not yank focus away if user moved focus during auto-refresh");
+
+  // === Scenario L: Same-tab reload recovery via sessionStorage (pending + active + 401/ended cleanup + empty tab rejection) ===
+  // L1: Initial boot stores session token in sessionStorage; reloading the same tab (empty hash, same storage)
+  //     skips /api/session and restores the live active view with Stop button.
+  const sharedStorage = makeMemoryStorage();
+  let l1BootCalls = 0;
+  let l1StateTok = "";
+  const l1Init = bootHarness(async (url, req) => {
+    if (url === "/api/session") {
+      l1BootCalls++;
+      return jsonResp(200, { token: "tok-reload-1" });
+    }
+    if (url === "/api/state") return jsonResp(200, { ...PENDING_SNAP, version: 2 });
+    if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
+    throw new Error("unexpected " + url);
+  }, { sessionStorage: sharedStorage });
+  await flush();
+  assert.strictEqual(l1BootCalls, 1);
+  assert.strictEqual(sharedStorage.getItem("device-slot-lend-session"), "tok-reload-1");
+  assert.strictEqual(l1Init.elements["view-pending"].hidden, false);
+
+  const l1Reload = bootHarness(async (url, req) => {
+    if (url === "/api/session") throw new Error("reload must not replay /api/session");
+    if (url === "/api/state") {
+      l1StateTok = req.headers["X-Device-Slot-Token"];
+      return jsonResp(200, { ...ACTIVE_SNAP, version: 5 });
+    }
+    if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
+    throw new Error("unexpected " + url);
+  }, { hash: "", sessionStorage: sharedStorage });
+  await flush();
+  assert.strictEqual(l1StateTok, "tok-reload-1");
+  assert.strictEqual(l1Reload.elements["view-active"].hidden, false, "same-tab reload must restore active view");
+  assert.strictEqual(l1Reload.elements["view-auth-error"].hidden, true);
+
+  // L2: New tab with empty hash and empty sessionStorage stays unauthenticated (zero network calls).
+  let l2Calls = 0;
+  const l2NewTab = bootHarness(async () => {
+    l2Calls++;
+    throw new Error("new tab without boot or stored session must not fetch");
+  }, { hash: "" });
+  await flush();
+  assert.strictEqual(l2Calls, 0);
+  assert.strictEqual(l2NewTab.elements["view-auth-error"].hidden, false);
+
+  // L3: Stale stored token rejected with 401 clears sessionStorage and enters auth-error.
+  const staleStorage = makeMemoryStorage({ "device-slot-lend-session": "tok-stale" });
+  const l3Stale = bootHarness(async (url) => {
+    if (url === "/api/state") return jsonResp(401, { error: "unauthorized" });
+    throw new Error("unexpected " + url);
+  }, { hash: "", sessionStorage: staleStorage });
+  await flush();
+  assert.strictEqual(l3Stale.elements["view-auth-error"].hidden, false);
+  assert.strictEqual(staleStorage.getItem("device-slot-lend-session"), null, "401 must clear stale sessionStorage token");
+
+  // L4: Reaching ended phase clears sessionStorage so closed sessions leave no stored token.
+  const endStorage = makeMemoryStorage({ "device-slot-lend-session": "tok-ending" });
+  const l4End = bootHarness(async (url) => {
+    if (url === "/api/state") return jsonResp(200, { ...ENDED_STOPPED, version: 6 });
+    throw new Error("unexpected " + url);
+  }, { hash: "", sessionStorage: endStorage });
+  await flush();
+  assert.strictEqual(l4End.elements["view-ended"].hidden, false);
+  assert.strictEqual(endStorage.getItem("device-slot-lend-session"), null, "ended phase must clear sessionStorage token");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

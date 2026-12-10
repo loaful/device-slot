@@ -3,9 +3,10 @@
 // by internal/archtest), binds only literal tcp4 127.0.0.1:0 while its worker
 // lives, never exposes an ADB proxy, never sets cookies or CORS headers,
 // enforces exact Host on every request, exchanges a single-use 256-bit #boot=
-// fragment for an in-memory session token required on every state read and
-// POST-only JSON mutation (exact Origin + Sec-Fetch-Site: same-origin), and
-// invalidates every token when closed.
+// fragment for a session token kept in tab-scoped sessionStorage for same-tab
+// reload recovery and required on every state read and POST-only JSON mutation
+// (exact Origin + Sec-Fetch-Site: same-origin), and invalidates every token
+// when closed.
 package lendui
 
 import (

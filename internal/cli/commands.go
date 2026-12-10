@@ -15,7 +15,7 @@ import (
 
 // version is set at build time with -ldflags "-X
 // github.com/loaful/device-slot/internal/cli.version=<v>".
-var version = "v0.8.0"
+var version = "v0.8.2"
 
 // Build declares every device-slot command with the canonical program name.
 func Build() *registry.Registry {

@@ -25,9 +25,9 @@ fi
 
 if [[ -z "${VERSION:-}" ]]; then
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || echo v0.8.0)"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || echo v0.8.2)"
   else
-    VERSION="v0.8.0"
+    VERSION="v0.8.2"
   fi
 fi
 

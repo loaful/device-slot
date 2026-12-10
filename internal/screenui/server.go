@@ -6,8 +6,9 @@
 // binds only literal tcp4 127.0.0.1:0, never imports ADB, tunnel, or screen
 // session packages (it speaks only the device-slot-screen/1 record framing),
 // never sets cookies or CORS headers, enforces exact Host on every request,
-// exchanges a single-use 256-bit #boot= fragment for an in-memory session
-// token (POST-only JSON with exact Origin + Sec-Fetch-Site: same-origin),
+// exchanges a single-use 256-bit #boot= fragment for a session token kept in
+// tab-scoped sessionStorage for same-tab reload recovery (POST-only JSON with
+// exact Origin + Sec-Fetch-Site: same-origin),
 // requires that session token and exact Origin on every WebSocket upgrade, and
 // refuses input records whenever the host advertised view-only rights.
 package screenui

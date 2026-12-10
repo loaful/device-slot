@@ -1276,6 +1276,7 @@ class ScreenShell {
   #endApi(): void {
     if (this.#apiGone) return;
     this.#apiGone = true;
+    clearStoredSession();
     window.clearInterval(this.#pollTimer);
     this.#lease = null;
     this.#pending = null;
@@ -1303,7 +1304,10 @@ class ScreenShell {
       this.#lease = st.lease ?? null;
       this.#pending = st.pending ?? null;
       this.#stateKnown = true;
-      if (st.released) this.#released = true;
+      if (st.released) {
+        this.#released = true;
+        clearStoredSession();
+      }
       const wantPollMs = this.#pending ? PENDING_POLL_MS : STATE_POLL_MS;
       if (wantPollMs !== this.#pollIntervalMs && !this.#apiGone && !this.#released) {
         this.#pollIntervalMs = wantPollMs;
@@ -1336,6 +1340,7 @@ class ScreenShell {
         throw new Error(typeof body.error === "string" ? body.error : `HTTP ${res.status}`);
       }
       this.#released = true;
+      clearStoredSession();
       this.#message = "Lease released. You can close this tab.";
     } catch (err) {
       this.#message = `Release failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -1441,6 +1446,33 @@ class ScreenShell {
 /** WebSocket subprotocol negotiated with the Go loopback bridge (internal/screenui). */
 const WS_SUBPROTOCOL = "device-slot-screen.v1";
 
+/** Tab- and origin-scoped key keeping the exchanged session token across same-tab reloads. */
+const SESSION_STORAGE_KEY = "device-slot-screen-session";
+
+function readStoredSession(): string {
+  try {
+    return window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredSession(token: string): void {
+  try {
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, token);
+  } catch {
+    // Restricted storage falls back to in-memory only.
+  }
+}
+
+function clearStoredSession(): void {
+  try {
+    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors on cleanup.
+  }
+}
+
 /**
  * Reads the single-use `#boot=` fragment and scrubs it from the address bar
  * before any network request, so a reload or history entry never replays it.
@@ -1456,7 +1488,7 @@ function extractBootToken(): string {
   return boot;
 }
 
-/** Exchanges the single-use boot token for an in-memory session token. */
+/** Exchanges the single-use boot token for a session token. */
 async function exchangeBootToken(boot: string): Promise<string> {
   const res = await fetch("/api/session", {
     method: "POST",
@@ -1474,6 +1506,27 @@ async function exchangeBootToken(boot: string): Promise<string> {
   return body.token;
 }
 
+/** Validates a tab-stored session token against GET /api/state after a same-tab reload. */
+async function verifyStoredSession(session: string): Promise<"active" | "released" | "invalid" | "unreachable"> {
+  try {
+    const res = await fetch("/api/state", {
+      headers: { [SESSION_HEADER]: session },
+      credentials: "omit",
+      cache: "no-store",
+    });
+    if (res.status === 401 || res.status === 403 || !res.ok) {
+      return "invalid";
+    }
+    const st = (await res.json().catch(() => null)) as UIStateView | null;
+    if (st?.released) {
+      return "released";
+    }
+    return "active";
+  } catch {
+    return "unreachable";
+  }
+}
+
 function showFatal(statusEl: HTMLElement | null, msg: string): void {
   if (statusEl) statusEl.textContent = msg;
 }
@@ -1485,16 +1538,38 @@ async function boot(): Promise<void> {
     throw new Error("missing #screen-mount container");
   }
   const bootToken = extractBootToken();
-  if (!bootToken) {
-    showFatal(status, "This page link was already used. Run `device-slot screen ui` again for a fresh link.");
-    return;
-  }
-  let session: string;
-  try {
-    session = await exchangeBootToken(bootToken);
-  } catch (err) {
-    showFatal(status, `Could not start the screen session: ${err instanceof Error ? err.message : String(err)}`);
-    return;
+  let session = "";
+  if (bootToken) {
+    try {
+      session = await exchangeBootToken(bootToken);
+      writeStoredSession(session);
+    } catch (err) {
+      showFatal(status, `Could not start the screen session: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+  } else {
+    const stored = readStoredSession();
+    if (!stored) {
+      showFatal(status, "This page link was already used. Run `device-slot screen ui` again for a fresh link.");
+      return;
+    }
+    const check = await verifyStoredSession(stored);
+    if (check === "released") {
+      clearStoredSession();
+      showFatal(status, "Lease released. You can close this tab.");
+      return;
+    }
+    if (check === "unreachable") {
+      clearStoredSession();
+      showFatal(status, "This screen session is no longer running. Run `device-slot screen ui` again for a fresh link.");
+      return;
+    }
+    if (check !== "active") {
+      clearStoredSession();
+      showFatal(status, "This page link was already used. Run `device-slot screen ui` again for a fresh link.");
+      return;
+    }
+    session = stored;
   }
   const wsUrl = `ws://${window.location.host}/ws`;
   const consumer = new ReferenceScreenConsumer(
