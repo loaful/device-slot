@@ -1485,9 +1485,9 @@ func (pr *Provider) runICENegotiation(
 			bufTarget = bs
 		}
 		localAddr = &net.UDPAddr{IP: net.IP(localAllocAP.Addr().AsSlice()), Port: int(localAllocAP.Port())}
-		localCandID := pair.Local.ID()
+		localRelAP, hasLocalRel := candidateLocalSocketAddrPort(pair.Local)
 		keepPair = func(local, remote ice.Candidate) bool {
-			return samePinnedRelayEndpoint(localAllocAP, localCandID, remoteAP, local, remote)
+			return samePinnedRelayEndpoint(localAllocAP, localRelAP, hasLocalRel, remoteAP, local, remote)
 		}
 	} else {
 		localSockAP, okLoc := candidateLocalSocketAddrPort(pair.Local)
@@ -1571,13 +1571,15 @@ func (pr *Provider) runICENegotiation(
 }
 
 // samePinnedRelayEndpoint reports whether (local, remote) refers to the exact
-// same local TURN allocation identity and canonical remote AddrPort as the
-// pinned relay pair (v0.7.0 spec §1 D4). Metadata-only remote updates (such as
-// prflx -> srflx at the same ip:port) return true; any change to the local
-// allocation or remote endpoint returns false.
+// same local TURN allocation endpoint (and its related mapped address) and
+// canonical remote AddrPort as the pinned relay pair (v0.7.0 spec §1 D4).
+// Metadata-only remote updates (such as prflx -> srflx at the same ip:port)
+// return true; any change to the local allocation or remote endpoint returns
+// false.
 func samePinnedRelayEndpoint(
 	pinnedAllocAP netip.AddrPort,
-	pinnedLocalID string,
+	pinnedRelAP netip.AddrPort,
+	hasPinnedRel bool,
 	pinnedRemoteAP netip.AddrPort,
 	local, remote ice.Candidate,
 ) bool {
@@ -1589,9 +1591,13 @@ func samePinnedRelayEndpoint(
 	if !okL || !okR {
 		return false
 	}
-	return newAllocAP == pinnedAllocAP &&
-		local.ID() == pinnedLocalID &&
-		newRemoteAP == pinnedRemoteAP
+	if hasPinnedRel {
+		newRelAP, okRel := candidateLocalSocketAddrPort(local)
+		if !okRel || newRelAP != pinnedRelAP {
+			return false
+		}
+	}
+	return newAllocAP == pinnedAllocAP && newRemoteAP == pinnedRemoteAP
 }
 
 // samePinnedEndpoint reports whether (local, remote) refers to the exact same

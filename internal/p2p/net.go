@@ -1886,15 +1886,15 @@ func (c *pinnedUDPConn) SetWriteBuffer(bytes int) error     { return c.inner.Set
 //     server cleanly.
 //   - Inner relayed peer enforcement (separate from the outer server pin):
 //     1. Private/CGNAT guard (BOUNDARY #4): refuses every CreatePermission,
-//        ChannelBind, or SendIndication whose XOR-PEER-ADDRESS is not a
-//        publicly routable IPv4 address (blocking RFC1918, 100.64.0.0/10,
-//        loopback, link-local, etc.).
+//     ChannelBind, or SendIndication whose XOR-PEER-ADDRESS is not a
+//     publicly routable IPv4 address (blocking RFC1918, 100.64.0.0/10,
+//     loopback, link-local, etc.).
 //     2. Relay-signaled gate: defers outbound TURN peer checks until the
-//        owner's typ relay candidate has been flushed on /v1/lend, preventing
-//        Caller from observing TURN packets as prflx before Wave 1/2 arrives.
+//     owner's typ relay candidate has been flushed on /v1/lend, preventing
+//     Caller from observing TURN packets as prflx before Wave 1/2 arrives.
 //     3. Inner peer pin: once ICE selects the relay pair and PinSelectedRelayPair
-//        sets innerPeerPin, both outbound TURN peer messages/ChannelData and
-//        inbound DataIndication/ChannelData are strictly pinned to *innerPeerPin.
+//     sets innerPeerPin, both outbound TURN peer messages/ChannelData and
+//     inbound DataIndication/ChannelData are strictly pinned to *innerPeerPin.
 type turnOuterPacketConn struct {
 	inner        transport.UDPConn
 	owner        *FilteredNet

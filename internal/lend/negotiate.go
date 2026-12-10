@@ -506,9 +506,9 @@ type HostNegotiateParams struct {
 	TURNURI                string                 // owner-only TURN/UDP URI (auto mode only)
 	TURNCredential         TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	DirectWaitCap          time.Duration          // owner wait cap (default 35 s)
-	DirectHandshakeTimeout time.Duration // post-selection QUIC + dual-lane budget (default 3 s)
-	BrokerPairedGrace      time.Duration // optional outer bound (default 35 s)
-	PostAcceptCap          time.Duration // optional outer bound (default 35 s)
+	DirectHandshakeTimeout time.Duration          // post-selection QUIC + dual-lane budget (default 3 s)
+	BrokerPairedGrace      time.Duration          // optional outer bound (default 35 s)
+	PostAcceptCap          time.Duration          // optional outer bound (default 35 s)
 	RelayDialTimeout       time.Duration
 	LeaseDL                *tunnel.DualDeadline
 	CtlDL                  *tunnel.DualDeadline
