@@ -137,7 +137,7 @@ func (m *Manager) reconcileBeforeAcquire(
 			if revErr == nil {
 				_ = store.DeleteLease(env.StateDir, rec.Serial)
 				_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
-				_ = os.Remove(store.LeaseControlSocket(env.StateDir, rec.LeaseID))
+				_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
 			} else if envelope.As(revErr).Code == envelope.CodeCleanupPending {
 				_ = store.WriteCleanupPending(env.StateDir, rec.Serial, revErr.Error(), m.now())
 				_ = store.MarkLeaseCleanupPending(env.StateDir, rec.Serial, rec.LeaseID, rec.Fence, revErr.Error())
@@ -249,7 +249,7 @@ func (m *Manager) reconcileBeforeAcquire(
 					}
 					_ = store.RemoveLeaseSocketDir(env.StateDir, curRaw.LeaseID)
 					_ = os.RemoveAll(filepath.Join(store.RevSocketDir(env.StateDir), curRaw.LeaseID))
-					_ = os.Remove(store.LeaseControlSocket(env.StateDir, curRaw.LeaseID))
+					_ = store.RemoveLeaseControlSocket(env.StateDir, curRaw.LeaseID)
 				}
 			}
 		}

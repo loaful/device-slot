@@ -222,7 +222,7 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 		}
 		_ = store.RemoveLeaseSocketDir(env.StateDir, curSnap.rawLease.LeaseID)
 		_ = os.RemoveAll(filepath.Join(store.RevSocketDir(env.StateDir), curSnap.rawLease.LeaseID))
-		_ = os.Remove(store.LeaseControlSocket(env.StateDir, curSnap.rawLease.LeaseID))
+		_ = store.RemoveLeaseControlSocket(env.StateDir, curSnap.rawLease.LeaseID)
 		res.ClearedStaleLease = true
 	}
 

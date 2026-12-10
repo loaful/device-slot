@@ -285,7 +285,7 @@ func resolveScreenUISocket(env *registry.Env, in registry.Input, verbPath []stri
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	st, berr := requestBorrowControlStatus(ctx, stateDir, leaseID)
 	cancel()
-	if berr != nil || st.ScreenSocket == "" || !filepath.IsAbs(st.ScreenSocket) {
+	if berr != nil || st.ScreenSocket == "" || !filepath.IsAbs(st.ScreenSocket) || filepath.Base(filepath.Clean(st.ScreenSocket)) != "screen.sock" {
 		return sockPath, nil
 	}
 	return filepath.Clean(st.ScreenSocket), nil

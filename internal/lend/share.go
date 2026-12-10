@@ -18,7 +18,6 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/sanitize"
-	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -486,7 +485,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 				Broker:        req.Broker,
 				StartedAt:     resSlot.startedAt,
 				ExpiresAt:     resSlot.expiresWall,
-				ControlSocket: store.LeaseControlSocket(cfg.StateDir, resSlot.leaseID),
+				ControlSocket: resolveControlSocketPath(resSlot.ctlSrv, cfg.StateDir, resSlot.leaseID),
 			})
 		}
 	}

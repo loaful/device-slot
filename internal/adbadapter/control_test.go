@@ -202,3 +202,132 @@ func TestRIDReopenServerPermissionsValidationAndCleanup(t *testing.T) {
 		t.Fatalf("wire rid mismatch reply = (%q, %v), want ERR fence_mismatch", line, err)
 	}
 }
+
+func TestControlAndRIDReopenServersLongStateDirAndSecurity(t *testing.T) {
+	// Build a ~95-byte stateDir reproducing macOS $TMPDIR/device-slot-preview.XXXXXXXX
+	// where <stateDir>/ctl/<leaseID>.sock would exceed macOS's 103-byte sun_path limit.
+	base := t.TempDir()
+	longState := base
+	for len(longState) < 95 {
+		rem := 95 - len(longState) - 1
+		if rem <= 0 {
+			break
+		}
+		seg := "device-slot-preview-long"
+		if rem < len(seg) {
+			seg = strings.Repeat("p", rem)
+		}
+		longState = filepath.Join(longState, seg)
+	}
+	if err := os.MkdirAll(longState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leaseID := "sl-0123456789abcdef"
+	rid := "0123456789abcdef0123456789abcdef"
+	if len(store.LeaseControlSocket(longState, leaseID)) <= 103 {
+		t.Fatalf("test setup: legacy ctl path len=%d, want >103", len(store.LeaseControlSocket(longState, leaseID)))
+	}
+
+	// 1. ControlServer binds short /tmp/ds-ctl-*/c.sock, serves Reopen & Revoke, and cleans up 100%.
+	var revoked atomic.Bool
+	srv, err := adbadapter.StartControlServerWithOptions(longState, leaseID, 9, adbadapter.ControlOptions{
+		OnRevoke: func(envelope.Code) error {
+			revoked.Store(true)
+			return nil
+		},
+		OnReopen: func() (string, error) {
+			return "http://127.0.0.1:45680/#boot=longstate_0123456789abcdef0123456789abcdef", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartControlServerWithOptions on %d-byte stateDir failed: %v", len(longState), err)
+	}
+	sockPath := srv.SocketPath()
+	tmpDir := filepath.Dir(sockPath)
+	if !strings.HasPrefix(sockPath, "/tmp/ds-ctl-") || !strings.HasSuffix(sockPath, "/c.sock") || len(sockPath) > 103 {
+		t.Fatalf("unexpected bound socket path: %q", sockPath)
+	}
+	if u, err := adbadapter.RequestControlReopen(context.Background(), longState, leaseID, 9); err != nil || !strings.HasPrefix(u, "http://127.0.0.1:45680/#boot=") {
+		t.Fatalf("RequestControlReopen = (%q, %v)", u, err)
+	}
+	if err := adbadapter.RequestControlRevoke(context.Background(), longState, leaseID, 9, envelope.CodePreempted); err != nil || !revoked.Load() {
+		t.Fatalf("RequestControlRevoke = %v (revoked=%v)", err, revoked.Load())
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("ControlServer.Close: %v", err)
+	}
+	if _, err := os.Lstat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("leftover /tmp/ds-ctl-* dir after Close: %s (err=%v)", tmpDir, err)
+	}
+	if _, err := os.Lstat(store.ControlSocketDir(longState)); !os.IsNotExist(err) {
+		t.Fatalf("leftover ctl dir after Close: %v", err)
+	}
+
+	// 2. RIDReopenServer binds short /tmp/ds-ctl-*/c.sock on the same ~95-byte stateDir and cleans up 100%.
+	ridSrv, err := adbadapter.StartRIDReopenServer(longState, rid, func() (string, error) {
+		return "http://127.0.0.1:45681/#boot=ridlong_0123456789abcdef0123456789abcdef", nil
+	})
+	if err != nil {
+		t.Fatalf("StartRIDReopenServer on %d-byte stateDir failed: %v", len(longState), err)
+	}
+	ridTmpDir := filepath.Dir(ridSrv.SocketPath())
+	if got, err := adbadapter.RequestRIDReopen(context.Background(), longState, rid); err != nil || !strings.HasPrefix(got, "http://127.0.0.1:45681/#boot=") {
+		t.Fatalf("RequestRIDReopen = (%q, %v)", got, err)
+	}
+	if err := ridSrv.Close(); err != nil {
+		t.Fatalf("RIDReopenServer.Close: %v", err)
+	}
+	if _, err := os.Lstat(ridTmpDir); !os.IsNotExist(err) {
+		t.Fatalf("leftover /tmp/ds-ctl-* dir after RID Close: %s (err=%v)", ridTmpDir, err)
+	}
+	if _, err := os.Lstat(store.ControlSocketDir(longState)); !os.IsNotExist(err) {
+		t.Fatalf("leftover ctl dir after RID Close: %v", err)
+	}
+
+	// 3. Spoofed pointer never gets dialed and does not block a fresh StartControlServer bind.
+	evilSock := filepath.Join("/tmp", "ds-evil-ctl-"+leaseID+".sock")
+	evilLn, err := net.Listen("unix", evilSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(evilSock, 0o600)
+	var evilDialed atomic.Bool
+	go func() {
+		if c, aerr := evilLn.Accept(); aerr == nil {
+			evilDialed.Store(true)
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = evilLn.Close()
+		_ = os.Remove(evilSock)
+	})
+	ctlDir := store.ControlSocketDir(longState)
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ptrPath := store.LeaseControlPointerFile(longState, leaseID)
+	if err := store.WriteControlPointerAtomic(ctlDir, filepath.Base(ptrPath), store.ControlPointer{
+		Socket:  evilSock,
+		LeaseID: leaseID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := adbadapter.RequestControlRevoke(context.Background(), longState, leaseID, 9, envelope.CodePreempted); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+		t.Fatalf("spoofed RequestControlRevoke = %v, want invalid_input", err)
+	}
+	if evilDialed.Load() {
+		t.Fatalf("RequestControlRevoke dialed spoofed socket %s!", evilSock)
+	}
+	fresh, err := adbadapter.StartControlServer(longState, leaseID, 10, func(envelope.Code) error { return nil })
+	if err != nil {
+		t.Fatalf("StartControlServer blocked by stale/spoofed pointer: %v", err)
+	}
+	_ = fresh.Close()
+	if evilDialed.Load() {
+		t.Fatalf("StartControlServer dialed spoofed socket %s!", evilSock)
+	}
+	if _, err := os.Stat(evilSock); err != nil {
+		t.Fatalf("StartControlServer deleted spoofed socket %s: %v", evilSock, err)
+	}
+}

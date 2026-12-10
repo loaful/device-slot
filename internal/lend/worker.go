@@ -145,8 +145,19 @@ type ControlHandle interface {
 	Close() error
 }
 
-// ControlStarter binds <stateDir>/ctl/<leaseID>.sock for one live lend.
+// ControlStarter binds an owner-private control socket indexed under
+// <stateDir>/ctl/<leaseID>.json for one live lend.
 type ControlStarter func(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (ControlHandle, error)
+
+func resolveControlSocketPath(ctl ControlHandle, stateDir, leaseID string) string {
+	if sp, ok := ctl.(interface{ SocketPath() string }); ok && sp.SocketPath() != "" {
+		return sp.SocketPath()
+	}
+	if p, err := store.ResolveLeaseControlSocket(stateDir, leaseID); err == nil {
+		return p
+	}
+	return ""
+}
 
 // ActiveLendInfo summarizes a newly activated lend generation for observers.
 type ActiveLendInfo struct {
@@ -1037,7 +1048,7 @@ func serveGrantedHostSession(
 					OwnerAttribution: actOwnerAttr,
 					StartedAt:        granted.startedAt,
 					ExpiresAt:        granted.expiresWall,
-					ControlSocket:    store.LeaseControlSocket(cfg.StateDir, tk.LeaseID),
+					ControlSocket:    resolveControlSocketPath(ctlSrv, cfg.StateDir, tk.LeaseID),
 				})
 			}
 

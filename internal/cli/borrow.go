@@ -28,6 +28,7 @@ import (
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -117,11 +118,55 @@ func borrowVerbs(program string) []*registry.Verb {
 // --- borrow control socket helpers (task mode) ---
 
 func borrowControlDir(stateDir string) string {
-	return filepath.Join(stateDir, "bctl")
+	return store.BorrowControlDir(stateDir)
 }
 
-func borrowControlSocket(stateDir, leaseID string) string {
-	return filepath.Join(borrowControlDir(stateDir), leaseID+".sock")
+func borrowControlPointerFile(stateDir, leaseID string) string {
+	return store.BorrowControlPointerFile(stateDir, leaseID)
+}
+
+func probeBorrowUnixSocketDead(sockPath string) bool {
+	c, err := net.DialTimeout("unix", sockPath, 250*time.Millisecond)
+	if err == nil {
+		_ = c.Close()
+		return false
+	}
+	return errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT)
+}
+
+func verifyBorrowConnPeerUID(conn net.Conn) error {
+	uconn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return envelope.New(envelope.CodeInvalidInput, "borrow control connection is not AF_UNIX")
+	}
+	rc, err := uconn.SyscallConn()
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "inspect borrow control peer: %v", err)
+	}
+	var peerErr error
+	if cerr := rc.Control(func(fd uintptr) {
+		peerErr = store.VerifyUnixPeerUID(int(fd))
+	}); cerr != nil {
+		return envelope.New(envelope.CodeInternal, "inspect borrow control peer fd: %v", cerr)
+	}
+	return peerErr
+}
+
+func resolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
+	if sanitize.Check(sanitize.ID, leaseID) != "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
+	}
+	sockPath, err := store.ResolveBorrowControlSocket(stateDir, leaseID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", envelope.New(envelope.CodeNotFound, "no active borrow --hold session for lease %s", leaseID)
+		}
+		if errors.Is(err, store.ErrControlSocketMissing) {
+			return "", envelope.New(envelope.CodeNotFound, "borrow --hold session %s is no longer running", leaseID)
+		}
+		return "", err
+	}
+	return sockPath, nil
 }
 
 // borrowControlStatus is the reply to a `status <lease>` request on the
@@ -136,7 +181,9 @@ type borrowControlStatus struct {
 
 type borrowControlServer struct {
 	sockPath  string
+	tmpDir    string
 	dirPath   string
+	ptrPath   string
 	leaseID   string
 	status    borrowControlStatus
 	onRelease func() (confirmed bool)
@@ -153,53 +200,59 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 		return nil, envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
 	}
 	dir := borrowControlDir(stateDir)
-	sockPath := borrowControlSocket(stateDir, leaseID)
+	ptrPath := borrowControlPointerFile(stateDir, leaseID)
+	if err := store.PrepareControlPointerBind(dir, ptrPath, leaseID, "", store.BorrowControlTempPrefix, probeBorrowUnixSocketDead); err != nil {
+		return nil, err
+	}
+	tmpDir, err := os.MkdirTemp("/tmp", store.BorrowControlTempPrefix+"*")
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "create borrow control temp dir: %v", err)
+	}
+	cleanupTmp := func(ln net.Listener, sock string) {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		store.CleanupControlTempDir(tmpDir, sock)
+	}
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		cleanupTmp(nil, "")
+		return nil, envelope.New(envelope.CodeInternal, "chmod borrow control temp dir %s: %v", tmpDir, err)
+	}
+	if err := store.WriteControlOwnerMarker(tmpDir, store.ControlOwnerTagBorrow(leaseID)); err != nil {
+		cleanupTmp(nil, "")
+		return nil, err
+	}
+	sockPath := filepath.Join(tmpDir, store.ControlSocketFilename)
 	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
+		cleanupTmp(nil, "")
 		return nil, envelope.New(
 			envelope.CodeInvalidInput,
-			"borrow control unix socket path %q is %d bytes (macOS limit %d); set a shorter DEVICE_SLOT_STATE_DIR",
+			"borrow control unix socket path %q is %d bytes (macOS limit %d)",
 			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
 		)
 	}
-	if fi, lerr := os.Lstat(dir); lerr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			return nil, envelope.New(envelope.CodeInvalidInput, "borrow control dir %s must be a real directory", dir)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, envelope.New(envelope.CodeInternal, "stat borrow control dir %s: %v", dir, lerr)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "create borrow control dir %s: %v", dir, err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "chmod borrow control dir %s: %v", dir, err)
-	}
-	if fi, lerr := os.Lstat(sockPath); lerr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
-			return nil, envelope.New(envelope.CodeInvalidInput, "borrow control path %s is not a unix socket", sockPath)
-		}
-		if probe, derr := net.DialTimeout("unix", sockPath, 250*time.Millisecond); derr == nil {
-			_ = probe.Close()
-			return nil, envelope.New(envelope.CodeResourceLocked, "borrow control socket %s is already active", sockPath)
-		}
-		if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, envelope.New(envelope.CodeInternal, "remove stale borrow control socket %s: %v", sockPath, err)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, envelope.New(envelope.CodeInternal, "stat borrow control socket %s: %v", sockPath, lerr)
-	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
+		cleanupTmp(nil, "")
 		return nil, envelope.New(envelope.CodeInternal, "listen borrow control socket %s: %v", sockPath, err)
 	}
 	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		cleanupTmp(ln, sockPath)
 		return nil, envelope.New(envelope.CodeInternal, "chmod borrow control socket %s: %v", sockPath, err)
 	}
+	if err := store.WriteControlPointerAtomic(dir, filepath.Base(ptrPath), store.ControlPointer{
+		Socket:  sockPath,
+		LeaseID: leaseID,
+	}); err != nil {
+		cleanupTmp(ln, sockPath)
+		return nil, err
+	}
+	store.SweepStaleControlPointers(dir, filepath.Base(ptrPath), "", store.BorrowControlTempPrefix, false, probeBorrowUnixSocketDead)
 	srv := &borrowControlServer{
 		sockPath:  sockPath,
+		tmpDir:    tmpDir,
 		dirPath:   dir,
+		ptrPath:   ptrPath,
 		leaseID:   leaseID,
 		status:    status,
 		onRelease: onRelease,
@@ -216,10 +269,9 @@ func (s *borrowControlServer) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		err = s.ln.Close()
-		_ = os.Remove(s.sockPath)
+		store.CleanupControlTempDir(s.tmpDir, s.sockPath)
 		s.wg.Wait()
-		// Remove empty bctl/ dir so zero leftover artifacts remain.
-		_ = os.Remove(s.dirPath)
+		store.RemoveControlPointerIfMatches(s.dirPath, s.ptrPath, s.sockPath)
 	})
 	return err
 }
@@ -276,21 +328,11 @@ func (s *borrowControlServer) handleConn(conn net.Conn) {
 }
 
 // borrowControlCall sends one `<op> <lease>` line to the borrow --hold
-// control socket and returns its trimmed reply line.
-func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (string, error) {
-	if sanitize.Check(sanitize.ID, leaseID) != "" {
-		return "", envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
-	}
-	sockPath := borrowControlSocket(stateDir, leaseID)
-	fi, err := os.Lstat(sockPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", envelope.New(envelope.CodeNotFound, "no active borrow --hold session for lease %s", leaseID)
-	}
+// control socket and returns its trimmed reply line and resolved socket path.
+func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (string, string, error) {
+	sockPath, err := resolveBorrowControlSocket(stateDir, leaseID)
 	if err != nil {
-		return "", envelope.New(envelope.CodeInternal, "stat borrow control socket %s: %v", sockPath, err)
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
-		return "", envelope.New(envelope.CodeInvalidInput, "borrow control path %s is not a unix socket", sockPath)
+		return "", "", err
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, borrowControlDialTimeout)
@@ -299,22 +341,25 @@ func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (strin
 	conn, err := d.DialContext(callCtx, "unix", sockPath)
 	if err != nil {
 		if errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT) {
-			return "", envelope.New(envelope.CodeNotFound, "borrow --hold session %s is no longer running", leaseID)
+			return "", sockPath, envelope.New(envelope.CodeNotFound, "borrow --hold session %s is no longer running", leaseID)
 		}
-		return "", envelope.New(envelope.CodeResourceLocked, "connect borrow --hold session %s: %v", leaseID, err)
+		return "", sockPath, envelope.New(envelope.CodeResourceLocked, "connect borrow --hold session %s: %v", leaseID, err)
 	}
 	defer conn.Close()
+	if err := verifyBorrowConnPeerUID(conn); err != nil {
+		return "", sockPath, err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
 	if _, err := fmt.Fprintf(conn, "%s %s\n", op, leaseID); err != nil {
-		return "", envelope.New(envelope.CodeInternal, "send borrow %s request: %v", op, err)
+		return "", sockPath, envelope.New(envelope.CodeInternal, "send borrow %s request: %v", op, err)
 	}
 	reply, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
-		return "", envelope.New(envelope.CodeInternal, "wait for borrow %s reply: %v", op, err)
+		return "", sockPath, envelope.New(envelope.CodeInternal, "wait for borrow %s reply: %v", op, err)
 	}
-	return strings.TrimSpace(reply), nil
+	return strings.TrimSpace(reply), sockPath, nil
 }
 
 func borrowControlReplyError(reply string) error {
@@ -328,7 +373,7 @@ func borrowControlReplyError(reply string) error {
 // requestBorrowControlStatus reads the deadline and screen.sock of the live
 // borrow --hold session for leaseID.
 func requestBorrowControlStatus(ctx context.Context, stateDir, leaseID string) (borrowControlStatus, error) {
-	reply, err := borrowControlCall(ctx, stateDir, leaseID, "status")
+	reply, _, err := borrowControlCall(ctx, stateDir, leaseID, "status")
 	if err != nil {
 		return borrowControlStatus{}, err
 	}
@@ -346,17 +391,22 @@ func requestBorrowControlStatus(ctx context.Context, stateDir, leaseID string) (
 }
 
 func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) (bool, error) {
-	reply, err := borrowControlCall(ctx, stateDir, leaseID, "release")
+	confirmed, _, err := requestBorrowControlReleaseWithSocket(ctx, stateDir, leaseID)
+	return confirmed, err
+}
+
+func requestBorrowControlReleaseWithSocket(ctx context.Context, stateDir, leaseID string) (bool, string, error) {
+	reply, sockPath, err := borrowControlCall(ctx, stateDir, leaseID, "release")
 	if err != nil {
-		return false, err
+		return false, sockPath, err
 	}
 	if reply == "OK confirmed=true" {
-		return true, nil
+		return true, sockPath, nil
 	}
 	if reply == "OK confirmed=false" {
-		return false, nil
+		return false, sockPath, nil
 	}
-	return false, borrowControlReplyError(reply)
+	return false, sockPath, borrowControlReplyError(reply)
 }
 
 // --- borrow run ---
@@ -1207,18 +1257,10 @@ func runBorrowRelease(env *registry.Env, in registry.Input) (registry.Result, er
 	if err != nil {
 		return registry.Result{}, err
 	}
-	sockPath := borrowControlSocket(stateDir, leaseID)
-
 	if in.Bool("dry-run") {
-		fi, serr := os.Lstat(sockPath)
-		if errors.Is(serr, os.ErrNotExist) {
-			return registry.Result{}, envelope.New(envelope.CodeNotFound, "no active borrow --hold session for lease %s", leaseID)
-		}
+		sockPath, serr := resolveBorrowControlSocket(stateDir, leaseID)
 		if serr != nil {
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "stat borrow control socket %s: %v", sockPath, serr)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
-			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "borrow control path %s is not a unix socket", sockPath)
+			return registry.Result{}, serr
 		}
 		return ok(borrowReleaseOutput{
 			Released:      false,
@@ -1229,7 +1271,7 @@ func runBorrowRelease(env *registry.Env, in registry.Input) (registry.Result, er
 		})
 	}
 
-	confirmed, err := requestBorrowControlRelease(context.Background(), stateDir, leaseID)
+	confirmed, sockPath, err := requestBorrowControlReleaseWithSocket(context.Background(), stateDir, leaseID)
 	if err != nil {
 		return registry.Result{}, err
 	}

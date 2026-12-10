@@ -1250,6 +1250,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 		if rem < 0 {
 			rem = 0
 		}
+		ctlSock, _ := store.ResolveLeaseControlSocket(stateDir, rec.LeaseID)
 		item := activeLendStatus{
 			LeaseID:       rec.LeaseID,
 			Serial:        rec.Serial,
@@ -1258,7 +1259,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			ExpiresAt:     rec.ExpiresAt,
 			TTLSec:        rec.TTLSec,
 			RemainingSec:  rem,
-			ControlSocket: store.LeaseControlSocket(stateDir, rec.LeaseID),
+			ControlSocket: ctlSock,
 		}
 		if rec.Lend != nil {
 			item.Rights = rec.Lend.Rights

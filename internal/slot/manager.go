@@ -1343,7 +1343,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 	// Step 3/4: remove any old lease socket dir & control socket, bump persisted
 	// fence with fsync, and publish the fresh lease generation atomically.
 	_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
-	_ = os.Remove(store.LeaseControlSocket(env.StateDir, rec.LeaseID))
+	_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
 	nextFence, err := store.BumpFence(env.StateDir, spec.Serial, rec.Fence, now)
 	if err != nil {
 		return LeaseResult{}, err
@@ -1800,7 +1800,7 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 				return ReleaseResult{}, err
 			}
 			_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
-			_ = os.Remove(store.LeaseControlSocket(env.StateDir, rec.LeaseID))
+			_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
 		}
 		return ReleaseResult{
 			Serial:        &serial,
@@ -1880,7 +1880,7 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 				return ReleaseResult{}, err
 			}
 			_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
-			_ = os.Remove(store.LeaseControlSocket(env.StateDir, rec.LeaseID))
+			_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
 		}
 		serialCopy := s
 		return ReleaseResult{
@@ -1940,7 +1940,7 @@ func (m *Manager) ReleaseGenerationWithOptions(ctx context.Context, stateDir, se
 	}
 
 	sockErr := store.RemoveLeaseSocketDir(stateDir, leaseID)
-	_ = os.Remove(store.LeaseControlSocket(stateDir, leaseID))
+	_ = store.RemoveLeaseControlSocket(stateDir, leaseID)
 	rec, ok, err := store.ReadLeaseRaw(stateDir, serial)
 	if err != nil {
 		return err

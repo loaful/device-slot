@@ -3,14 +3,18 @@ package adbadapter
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
@@ -20,8 +24,79 @@ import (
 
 const (
 	controlRevokeTimeout = 6 * time.Second
+	controlProbeTimeout  = 250 * time.Millisecond
 	maxControlLineBytes  = 4096
 )
+
+// probeUnixSocketDead returns true ONLY when dialing sockPath fails with
+// ECONNREFUSED or ENOENT (confirming no listener exists). Live sockets and
+// transient errors (such as timeouts) return false so callers fail closed.
+func probeUnixSocketDead(sockPath string) bool {
+	c, err := net.DialTimeout("unix", sockPath, controlProbeTimeout)
+	if err == nil {
+		_ = c.Close()
+		return false
+	}
+	return errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT)
+}
+
+func verifyUnixConnPeerUID(conn net.Conn) error {
+	uconn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return envelope.New(envelope.CodeInvalidInput, "control connection is not AF_UNIX")
+	}
+	rc, err := uconn.SyscallConn()
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "inspect unix control peer: %v", err)
+	}
+	var peerErr error
+	if cerr := rc.Control(func(fd uintptr) {
+		peerErr = store.VerifyUnixPeerUID(int(fd))
+	}); cerr != nil {
+		return envelope.New(envelope.CodeInternal, "inspect unix control peer fd: %v", cerr)
+	}
+	return peerErr
+}
+
+func bindShortUnixControlSocket(tempPrefix, ownerTag string) (tmpDir, sockPath string, ln net.Listener, err error) {
+	tmpDir, err = os.MkdirTemp("/tmp", tempPrefix+"*")
+	if err != nil {
+		return "", "", nil, envelope.New(envelope.CodeInternal, "create control socket temp dir: %v", err)
+	}
+	cleanup := func() {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		store.CleanupControlTempDir(tmpDir, sockPath)
+	}
+	if err = os.Chmod(tmpDir, 0o700); err != nil {
+		cleanup()
+		return "", "", nil, envelope.New(envelope.CodeInternal, "chmod control socket temp dir %s: %v", tmpDir, err)
+	}
+	if err = store.WriteControlOwnerMarker(tmpDir, ownerTag); err != nil {
+		cleanup()
+		return "", "", nil, err
+	}
+	sockPath = filepath.Join(tmpDir, store.ControlSocketFilename)
+	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
+		cleanup()
+		return "", "", nil, envelope.New(
+			envelope.CodeInvalidInput,
+			"control unix socket path %q is %d bytes (macOS limit %d)",
+			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
+		)
+	}
+	ln, err = net.Listen("unix", sockPath)
+	if err != nil {
+		cleanup()
+		return "", "", nil, envelope.New(envelope.CodeInternal, "listen control socket %s: %v", sockPath, err)
+	}
+	if err = os.Chmod(sockPath, 0o600); err != nil {
+		cleanup()
+		return "", "", nil, envelope.New(envelope.CodeInternal, "chmod control socket %s: %v", sockPath, err)
+	}
+	return tmpDir, sockPath, ln, nil
+}
 
 // ControlOptions configures a per-lease ControlServer.
 type ControlOptions struct {
@@ -33,11 +108,16 @@ type ControlOptions struct {
 }
 
 // ControlServer exposes an owner-private 0600 AF_UNIX control socket under
-// <stateDir>/ctl/<leaseID>.sock so generation-named takeover, release,
+// `/tmp/ds-ctl-<rand>/c.sock`, indexed by an atomic 0600 pointer file at
+// `<stateDir>/ctl/<leaseID>.json`, so generation-named takeover, release,
 // post-expiry slot reuse, and Finder reopen synchronously talk to the live
-// holder for one exact (leaseID, fence) generation (spec §4.1, v0.3.0 §7).
+// holder for one exact (leaseID, fence) generation regardless of stateDir
+// path length (spec §4.1, v0.3.0 §7).
 type ControlServer struct {
 	sockPath  string
+	tmpDir    string
+	ptrDir    string
+	ptrPath   string
 	leaseID   string
 	fence     uint64
 	onRevoke  func(reason envelope.Code) error
@@ -47,17 +127,18 @@ type ControlServer struct {
 	wg        sync.WaitGroup
 }
 
-// StartControlServer binds <stateDir>/ctl/<leaseID>.sock (0600 inside 0700 ctl
-// dir) and begins serving revocation requests for (leaseID, fence).
+// StartControlServer binds an owner-private 0600 control socket indexed by
+// <stateDir>/ctl/<leaseID>.json and begins serving revocation requests for
+// (leaseID, fence).
 //
 //go:noinline
 func StartControlServer(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (*ControlServer, error) {
 	return StartControlServerWithOptions(stateDir, leaseID, fence, ControlOptions{OnRevoke: onRevoke})
 }
 
-// StartControlServerWithOptions binds <stateDir>/ctl/<leaseID>.sock (0600
-// inside 0700 ctl dir) and serves revocation and optional reopen requests for
-// (leaseID, fence).
+// StartControlServerWithOptions binds an owner-private 0600 control socket
+// under /tmp/ds-ctl-<rand>/c.sock indexed by <stateDir>/ctl/<leaseID>.json
+// and serves revocation and optional reopen requests for (leaseID, fence).
 func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts ControlOptions) (*ControlServer, error) {
 	if stateDir == "" || leaseID == "" || fence == 0 || opts.OnRevoke == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "control server requires stateDir, leaseID, positive fence, and onRevoke callback")
@@ -66,32 +147,27 @@ func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts 
 		return nil, envelope.New(envelope.CodeInvalidInput, "invalid control socket lease id %q", leaseID)
 	}
 	ctlDir := store.ControlSocketDir(stateDir)
-	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "create control socket dir %s: %v", ctlDir, err)
+	ptrPath := store.LeaseControlPointerFile(stateDir, leaseID)
+	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, leaseID, "", store.ControlTempPrefix, probeUnixSocketDead); err != nil {
+		return nil, err
 	}
-	if err := os.Chmod(ctlDir, 0o700); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "chmod control socket dir %s: %v", ctlDir, err)
-	}
-	sockPath := store.LeaseControlSocket(stateDir, leaseID)
-	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
-		return nil, envelope.New(
-			envelope.CodeInvalidInput,
-			"control unix socket path %q is %d bytes (macOS limit %d); set a shorter DEVICE_SLOT_STATE_DIR",
-			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
-		)
-	}
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	tmpDir, sockPath, ln, err := bindShortUnixControlSocket(store.ControlTempPrefix, store.ControlOwnerTagLease(leaseID))
 	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "listen control socket %s: %v", sockPath, err)
+		return nil, err
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
+	if err := store.WriteControlPointerAtomic(ctlDir, filepath.Base(ptrPath), store.ControlPointer{
+		Socket:  sockPath,
+		LeaseID: leaseID,
+	}); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		return nil, envelope.New(envelope.CodeInternal, "chmod control socket %s: %v", sockPath, err)
+		store.CleanupControlTempDir(tmpDir, sockPath)
+		return nil, err
 	}
 	cs := &ControlServer{
 		sockPath: sockPath,
+		tmpDir:   tmpDir,
+		ptrDir:   ctlDir,
+		ptrPath:  ptrPath,
 		leaseID:  leaseID,
 		fence:    fence,
 		onRevoke: opts.OnRevoke,
@@ -106,14 +182,16 @@ func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts 
 // SocketPath returns the bound control AF_UNIX socket path.
 func (c *ControlServer) SocketPath() string { return c.sockPath }
 
-// Close stops accepting new control connections, unlinks the socket, and waits
-// for in-flight handlers to finish.
+// Close stops accepting new control connections, unlinks the socket and temp
+// dir, removes the pointer file, removes empty ctl dir, and waits for in-flight
+// handlers to finish.
 func (c *ControlServer) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		err = c.ln.Close()
-		_ = os.Remove(c.sockPath)
+		store.CleanupControlTempDir(c.tmpDir, c.sockPath)
 		c.wg.Wait()
+		store.RemoveControlPointerIfMatches(c.ptrDir, c.ptrPath, c.sockPath)
 	})
 	return err
 }
@@ -212,7 +290,17 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 	if reason == "" {
 		reason = envelope.CodePreempted
 	}
-	sockPath := store.LeaseControlSocket(stateDir, leaseID)
+	sockPath, err := store.ResolveLeaseControlSocket(stateDir, leaseID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrControlSocketMissing) {
+			return envelope.New(
+				envelope.CodeResourceLocked,
+				"live scoped lease %s (fence %d) revocation barrier unreachable: %v",
+				leaseID, fence, err,
+			).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
+		}
+		return err
+	}
 	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout)
 	defer cancel()
 
@@ -226,6 +314,9 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 		).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
 	}
 	defer conn.Close()
+	if err := verifyUnixConnPeerUID(conn); err != nil {
+		return err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
@@ -269,7 +360,17 @@ func RequestControlReopen(ctx context.Context, stateDir, leaseID string, fence u
 	if fence == 0 {
 		return "", envelope.New(envelope.CodeInvalidInput, "reopen requires positive fence")
 	}
-	sockPath := store.LeaseControlSocket(stateDir, leaseID)
+	sockPath, err := store.ResolveLeaseControlSocket(stateDir, leaseID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrControlSocketMissing) {
+			return "", envelope.New(
+				envelope.CodeResourceLocked,
+				"live lease %s (fence %d) control socket unreachable: %v",
+				leaseID, fence, err,
+			).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
+		}
+		return "", err
+	}
 	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout)
 	defer cancel()
 
@@ -283,6 +384,9 @@ func RequestControlReopen(ctx context.Context, stateDir, leaseID string, fence u
 		).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
 	}
 	defer conn.Close()
+	if err := verifyUnixConnPeerUID(conn); err != nil {
+		return "", err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
@@ -355,13 +459,17 @@ func isValidLoopbackLaunchURL(u string) bool {
 	return true
 }
 
-// RIDReopenServer exposes an owner-private 0600 AF_UNIX socket at
-// store.RIDReopenSocket(stateDir, rid) (<stateDir>/ctl/r-<22-char-base64url>)
-// so a duplicate click on an already-open click-to-lend invitation reopens the
-// existing worker's single loopback page across connecting, pending, granting,
-// and active phases without popping a duplicate-worker error dialog.
+// RIDReopenServer exposes an owner-private 0600 AF_UNIX socket under
+// `/tmp/ds-ctl-<rand>/c.sock`, indexed by an atomic 0600 pointer file at
+// `<stateDir>/ctl/r-<rid>.json`, so a duplicate click on an already-open
+// click-to-lend invitation reopens the existing worker's single loopback page
+// across connecting, pending, granting, and active phases regardless of
+// stateDir path length.
 type RIDReopenServer struct {
 	sockPath  string
+	tmpDir    string
+	ptrDir    string
+	ptrPath   string
 	rid       string
 	onReopen  func() (string, error)
 	ln        net.Listener
@@ -369,9 +477,10 @@ type RIDReopenServer struct {
 	wg        sync.WaitGroup
 }
 
-// StartRIDReopenServer binds store.RIDReopenSocket(stateDir, rid) (0600 inside
-// 0700 ctl dir) and serves single-use #boot= reopen requests verified against
-// the full 32-hex rid on the wire.
+// StartRIDReopenServer binds an owner-private 0600 socket under
+// `/tmp/ds-ctl-<rand>/c.sock` indexed by `<stateDir>/ctl/r-<rid>.json` and
+// serves single-use #boot= reopen requests verified against the full 32-hex rid
+// on the wire.
 func StartRIDReopenServer(stateDir, rid string, onReopen func() (string, error)) (*RIDReopenServer, error) {
 	if stateDir == "" || onReopen == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "rid reopen server requires stateDir and onReopen callback")
@@ -380,32 +489,28 @@ func StartRIDReopenServer(stateDir, rid string, onReopen func() (string, error))
 		return nil, envelope.New(envelope.CodeInvalidInput, "invalid rid %q for reopen socket", rid)
 	}
 	ctlDir := store.ControlSocketDir(stateDir)
-	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "create control socket dir %s: %v", ctlDir, err)
+	ptrPath := store.RIDReopenPointerFile(stateDir, rid)
+	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, "", rid, store.ControlTempPrefix, probeUnixSocketDead); err != nil {
+		return nil, err
 	}
-	if err := os.Chmod(ctlDir, 0o700); err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "chmod control socket dir %s: %v", ctlDir, err)
-	}
-	sockPath := store.RIDReopenSocket(stateDir, rid)
-	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
-		return nil, envelope.New(
-			envelope.CodeInvalidInput,
-			"rid reopen unix socket path %q is %d bytes (macOS limit %d); set a shorter DEVICE_SLOT_STATE_DIR",
-			sockPath, len(sockPath), adbproto.MaxUnixSocketPathBytes,
-		)
-	}
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	tmpDir, sockPath, ln, err := bindShortUnixControlSocket(store.ControlTempPrefix, store.ControlOwnerTagRID(rid))
 	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "listen rid reopen socket %s: %v", sockPath, err)
+		return nil, err
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
+	if err := store.WriteControlPointerAtomic(ctlDir, filepath.Base(ptrPath), store.ControlPointer{
+		Socket: sockPath,
+		RID:    rid,
+	}); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		return nil, envelope.New(envelope.CodeInternal, "chmod rid reopen socket %s: %v", sockPath, err)
+		store.CleanupControlTempDir(tmpDir, sockPath)
+		return nil, err
 	}
+	store.SweepStaleControlPointers(ctlDir, filepath.Base(ptrPath), "r-", store.ControlTempPrefix, true, probeUnixSocketDead)
 	srv := &RIDReopenServer{
 		sockPath: sockPath,
+		tmpDir:   tmpDir,
+		ptrDir:   ctlDir,
+		ptrPath:  ptrPath,
 		rid:      rid,
 		onReopen: onReopen,
 		ln:       ln,
@@ -418,14 +523,16 @@ func StartRIDReopenServer(stateDir, rid string, onReopen func() (string, error))
 // SocketPath returns the bound AF_UNIX socket path.
 func (s *RIDReopenServer) SocketPath() string { return s.sockPath }
 
-// Close stops accepting reopen requests, unlinks the socket, and waits for
-// in-flight handlers to finish.
+// Close stops accepting reopen requests, unlinks the socket and temp dir,
+// removes the pointer file, removes empty ctl dir, and waits for in-flight
+// handlers to finish.
 func (s *RIDReopenServer) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		err = s.ln.Close()
-		_ = os.Remove(s.sockPath)
+		store.CleanupControlTempDir(s.tmpDir, s.sockPath)
 		s.wg.Wait()
+		store.RemoveControlPointerIfMatches(s.ptrDir, s.ptrPath, s.sockPath)
 	})
 	return err
 }
@@ -490,7 +597,17 @@ func RequestRIDReopen(ctx context.Context, stateDir, rid string) (string, error)
 	if !isValidRIDHex(rid) {
 		return "", envelope.New(envelope.CodeInvalidInput, "invalid rid %q", rid)
 	}
-	sockPath := store.RIDReopenSocket(stateDir, rid)
+	sockPath, err := store.ResolveRIDReopenSocket(stateDir, rid)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrControlSocketMissing) {
+			return "", envelope.New(
+				envelope.CodeResourceLocked,
+				"live lend rid %s reopen socket unreachable: %v",
+				rid, err,
+			).WithDetails(map[string]any{"rid": rid})
+		}
+		return "", err
+	}
 	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout)
 	defer cancel()
 
@@ -504,6 +621,9 @@ func RequestRIDReopen(ctx context.Context, stateDir, rid string) (string, error)
 		).WithDetails(map[string]any{"rid": rid})
 	}
 	defer conn.Close()
+	if err := verifyUnixConnPeerUID(conn); err != nil {
+		return "", err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
