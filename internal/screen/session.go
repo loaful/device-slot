@@ -598,16 +598,27 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 	if initWin <= 0 {
 		initWin = ComputeCreditWindow(0, s.encoder.MaxFPS)
 	}
+	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
+	hello := s.helloFor(epoch, w, h, uint32(initWin))
+	cw := NewCreditWindow(initWin, s.encoder.MaxFPS)
+	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid && len(snapFrames) > 0 && len(snapFrames) <= maxCreditWindow {
+		rseqs := make([]uint64, len(snapFrames))
+		for i, f := range snapFrames {
+			rseqs[i] = f.Seq
+		}
+		cw.SetReplaySeqs(rseqs)
+	}
 	sub := &Subscriber{
 		id:       id,
 		session:  s,
 		shotOnly: shotOnly,
-		credits:  NewCreditWindow(initWin, s.encoder.MaxFPS),
+		credits:  cw,
 		notify:   make(chan struct{}, 1),
 	}
-
-	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
-	hello := s.helloFor(epoch, w, h, uint32(initWin))
+	replayCap := sub.credits.Window()
+	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid {
+		replayCap = maxCreditWindow
+	}
 
 	needReset := false
 	now := s.nowFn()
@@ -653,7 +664,7 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 
 	// Live stream subscriber.
 	sub.enqueueControl(subscriberEvent{hello: &hello})
-	if snapValid && len(snapFrames) <= sub.credits.Window() {
+	if snapValid && len(snapFrames) <= replayCap {
 		// Deliver contiguous cached GOP immediately (only when it fits inside
 		// the subscriber's credit window; never serve a truncated/gapped GOP).
 		for _, f := range snapFrames {

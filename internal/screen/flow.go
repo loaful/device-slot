@@ -7,9 +7,12 @@ import (
 )
 
 const (
-	// ProducerQueueCapacity is the shallow per-subscriber host producer queue
-	// kept strictly separate from the RTT-sized wire credit window (spec §3.2 step 7).
-	ProducerQueueCapacity = 4
+	// ProducerQueueCapacity is the per-subscriber host producer queue kept
+	// strictly separate from the RTT-sized wire credit window (spec §3.2 step 7).
+	// Sized to cushion >= 1 s of 20 fps delta frames while a 120-200 KiB IDR
+	// keyframe serializes over a 1 Mbps WAN/Relay link without firing a spurious
+	// RESET_VIDEO keyframe loop while wire credits are still available.
+	ProducerQueueCapacity = 24
 
 	// MaxStandaloneCreditsPerSecond caps standalone c2h credit messages so the
 	// Cloudflare Worker's bidirectional 200,000-frame cap is never exhausted by
@@ -46,11 +49,11 @@ func ComputeCreditWindow(rtt time.Duration, targetFPS int) int {
 		}
 		return win
 	}
-	feedback := rtt + StandaloneCreditInterval
+	feedback := rtt + 2*StandaloneCreditInterval
 	bdp := feedback.Seconds() * float64(targetFPS)
 	win := int(math.Ceil(bdp * 1.5))
-	if win < minCreditWindow {
-		win = minCreditWindow
+	if win < defaultCreditWindow {
+		win = defaultCreditWindow
 	}
 	if win > maxCreditWindow {
 		win = maxCreditWindow
@@ -64,6 +67,7 @@ type CreditWindow struct {
 	mu          sync.Mutex
 	window      int
 	targetFPS   int
+	replaySeqs  []uint64
 	sentCount   uint64
 	lastSentSeq uint64
 	creditedSeq uint64
@@ -86,11 +90,43 @@ func NewCreditWindow(initial, targetFPS int) *CreditWindow {
 	}
 }
 
+// SetReplaySeqs records the sequence numbers of cached GOP frames replayed at
+// live Subscribe time (produced before the subscriber joined) so they neither
+// starve live frames while queued in sub.queue nor shrink live BDP headroom if
+// UpdateRTT arrives before their cumulative credit returns. Once credited, each
+// replay seq drops out and effectiveWindow converges back to c.window.
+func (c *CreditWindow) SetReplaySeqs(seqs []uint64) {
+	c.mu.Lock()
+	c.replaySeqs = append(c.replaySeqs[:0], seqs...)
+	c.mu.Unlock()
+}
+
+func (c *CreditWindow) effectiveWindowLocked() int {
+	win := c.window
+	if len(c.replaySeqs) > 0 {
+		extra := 0
+		for _, seq := range c.replaySeqs {
+			if seq > c.creditedSeq {
+				extra++
+			}
+		}
+		if extra == 0 {
+			c.replaySeqs = nil
+		} else {
+			win += extra
+			if win > maxCreditWindow {
+				win = maxCreditWindow
+			}
+		}
+	}
+	return win
+}
+
 // Window returns the current in-flight credit limit.
 func (c *CreditWindow) Window() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.window
+	return c.effectiveWindowLocked()
 }
 
 // UpdateRTT resizes the credit window from a freshly measured echo RTT.
@@ -98,7 +134,7 @@ func (c *CreditWindow) UpdateRTT(rtt time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.window = ComputeCreditWindow(rtt, c.targetFPS)
-	return c.window
+	return c.effectiveWindowLocked()
 }
 
 // InFlight returns the number of sent frames not yet covered by cumulative credits.
@@ -113,7 +149,7 @@ func (c *CreditWindow) InFlight() int {
 func (c *CreditWindow) CanSend() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.inFlightSeqs) < c.window
+	return len(c.inFlightSeqs) < c.effectiveWindowLocked()
 }
 
 // OnSend records a video frame sent with sequence number seq.

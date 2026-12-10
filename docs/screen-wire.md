@@ -210,8 +210,8 @@ See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts
 
 ## 6. Flow Control & Credit Semantics
 
-- **Separate queues:** The host keeps a shallow per-subscriber producer queue (`4` frames) strictly separate from the RTT-sized wire credit window (`min = 4`, `default = 16`, `max = 120`). Before `rtt_ms` is reported, a live subscriber initializes its window to `clamp(max(16, ceil(0.25 * targetFPS * 1.5)), 4, 120)` (`23` at 60 fps, `16` at 20 fps).
-- **RTT sizing:** After subscribing, a streaming client SHOULD measure RTT with `RecordControl{op: "echo", nonce}` and report it via `RecordControl{op: "credit", rtt_ms}`. The host sizes the window as `clamp(ceil((rtt + 250ms) * targetFPS * 1.5), 4, 120)`.
+- **Separate queues:** The host keeps a bounded per-subscriber producer queue (`24` frames) strictly separate from the RTT-sized wire credit window (`min = 4`, `default = 16`, `max = 120`). Before `rtt_ms` is reported, a live subscriber initializes its window to `clamp(max(16, ceil(0.25 * targetFPS * 1.5)), 4, 120)` (`23` at 60 fps, `16` at 20 fps), plus temporary pre-RTT headroom for any cached GOP frames replayed at subscribe time.
+- **RTT sizing:** After subscribing, a streaming client SHOULD measure RTT with `RecordControl{op: "echo", nonce}` and report it via `RecordControl{op: "credit", rtt_ms}`. The host sizes the window as `clamp(ceil((rtt + 500ms) * targetFPS * 1.5), 16, 120)`.
 - **Cumulative credits:** Video frames are charged to the wire credit window on send. Clients return cumulative `seq` credits via:
   1. `RecordInput.credit_seq` (piggybacked on input messages; zero extra frames), or
   2. Standalone `RecordAck{seq, ok: true}` or `RecordControl{op: "credit", seq}`, paced to **at most 4 standalone credit messages per second** (`>= 250 ms` interval) so relay sessions stay well under the bidirectional 200,000-frame channel cap.

@@ -989,12 +989,19 @@ func serveGrantedHostSession(
 		} else {
 			dialPhase = tunnel.PhaseActive
 			screenHandler := cfg.ScreenHandler
+			var (
+				screenPrepare         tunnel.ScreenPrepareFunc
+				screenPreparedHandler tunnel.ScreenPreparedHandler
+			)
 			if screenHandler == nil && tk.Capabilities.AllowScreen {
-				screenHandler = screen.NewHostScreenHandler(screen.HostScreenHandlerConfig{
+				hcfg := screen.HostScreenHandlerConfig{
 					Bridge:   bridge,
 					StateDir: cfg.StateDir,
 					Now:      cfg.now,
-				})
+				}
+				screenHandler = screen.NewHostScreenHandler(hcfg)
+				screenPrepare = screen.NewHostScreenPrepare(hcfg)
+				screenPreparedHandler = screen.NewHostScreenPreparedHandler()
 			}
 			hostAuth := &tunnel.HostAuth{
 				Ticket:        tk,
@@ -1012,14 +1019,16 @@ func serveGrantedHostSession(
 				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
 			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
-				RequireCommit:        true,
-				AllowScreen:          tk.Capabilities.AllowScreen,
-				ScreenRights:         tk.Rights,
-				HostAuth:             hostAuth,
-				RelayDataDialer:      dataDialer,
-				RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
-				RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
-				ScreenHandler:        screenHandler,
+				RequireCommit:         true,
+				AllowScreen:           tk.Capabilities.AllowScreen,
+				ScreenRights:          tk.Rights,
+				HostAuth:              hostAuth,
+				RelayDataDialer:       dataDialer,
+				RelayScreenMaxFrames:  cfg.RelayScreenMaxFrames,
+				RelayScreenMaxBytes:   cfg.RelayScreenMaxBytes,
+				ScreenHandler:         screenHandler,
+				ScreenPrepare:         screenPrepare,
+				ScreenPreparedHandler: screenPreparedHandler,
 				OnCallerReleased: func(tunnel.TerminalNotice) {
 					// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 					signalTerm(termSignal{

@@ -264,26 +264,35 @@ func startScreenLendPairWithHandler(
 			return bridge.CheckActive()
 		},
 	}
-	var handler tunnel.ScreenHostHandler
+	var (
+		handler         tunnel.ScreenHostHandler
+		prepare         tunnel.ScreenPrepareFunc
+		preparedHandler tunnel.ScreenPreparedHandler
+	)
 	if tk.Capabilities.AllowScreen {
 		if customHandler != nil {
 			handler = customHandler
 		} else {
-			handler = screen.NewHostScreenHandler(screen.HostScreenHandlerConfig{
+			hcfg := screen.HostScreenHandlerConfig{
 				Bridge:   bridge,
 				StateDir: stateDir,
-			})
+			}
+			handler = screen.NewHostScreenHandler(hcfg)
+			prepare = screen.NewHostScreenPrepare(hcfg)
+			preparedHandler = screen.NewHostScreenPreparedHandler()
 		}
 	}
 	hs := tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
-		RequireCommit:        true,
-		AllowScreen:          tk.Capabilities.AllowScreen,
-		ScreenRights:         tk.Rights,
-		HostAuth:             hostAuth,
-		RelayDataDialer:      dataDialer,
-		RelayScreenMaxFrames: maxFrames,
-		RelayScreenMaxBytes:  maxBytes,
-		ScreenHandler:        handler,
+		RequireCommit:         true,
+		AllowScreen:           tk.Capabilities.AllowScreen,
+		ScreenRights:          tk.Rights,
+		HostAuth:              hostAuth,
+		RelayDataDialer:       dataDialer,
+		RelayScreenMaxFrames:  maxFrames,
+		RelayScreenMaxBytes:   maxBytes,
+		ScreenHandler:         handler,
+		ScreenPrepare:         prepare,
+		ScreenPreparedHandler: preparedHandler,
 	})
 	t.Cleanup(func() { _ = hs.Close() })
 

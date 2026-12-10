@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1058,6 +1059,10 @@ type RemoteSession struct {
 	termNotice     *TerminalNotice
 	onOwnerRevoked func(TerminalNotice)
 
+	featuresMu     sync.Mutex
+	featuresCached bool
+	features       []string
+
 	// Screen lane caller state (v0.5.0 spec §3.1).
 	ticket          *Ticket
 	callerAuth      *CallerAuth
@@ -1443,12 +1448,57 @@ func remoteUnaryRPC(r *RemoteSession, ctx context.Context, req rpcRequest) (rpcR
 	return resp, nil
 }
 
+func (r *RemoteSession) checkCachedSessionLive(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-r.done:
+		return envelope.New(envelope.CodePreempted, "remote session is closed")
+	case <-r.transport.Done():
+		return envelope.New(envelope.CodePreempted, "remote session transport is closed")
+	default:
+	}
+	if _, revoked := r.TerminalNotice(); revoked {
+		return envelope.New(envelope.CodePreempted, "remote session was revoked by owner")
+	}
+	now := time.Now
+	if r.nowFn != nil {
+		now = r.nowFn
+	}
+	r.metaMu.RLock()
+	exp := r.meta.ExpiresAt
+	r.metaMu.RUnlock()
+	if !exp.IsZero() && !now().Before(exp) {
+		return envelope.New(envelope.CodeLeaseExpired, "remote lease has expired")
+	}
+	return nil
+}
+
 func (r *RemoteSession) DeviceFeatures(ctx context.Context) ([]string, error) {
+	if err := r.checkCachedSessionLive(ctx); err != nil {
+		return nil, err
+	}
+	r.featuresMu.Lock()
+	if r.featuresCached {
+		out := slices.Clone(r.features)
+		r.featuresMu.Unlock()
+		return out, nil
+	}
+	r.featuresMu.Unlock()
+
 	resp, err := remoteUnaryRPC(r, ctx, rpcRequest{Op: "device_features"})
 	if err != nil {
 		return nil, err
 	}
-	return resp.Features, nil
+	r.featuresMu.Lock()
+	if !r.featuresCached {
+		r.features = slices.Clone(resp.Features)
+		r.featuresCached = true
+	}
+	out := slices.Clone(r.features)
+	r.featuresMu.Unlock()
+	return out, nil
 }
 
 func (r *RemoteSession) DeviceInfo(ctx context.Context) (adbbridge.DeviceInfo, error) {

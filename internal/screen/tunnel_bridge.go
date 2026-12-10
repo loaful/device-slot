@@ -25,38 +25,101 @@ type HostScreenHandlerConfig struct {
 	InitialCreditWindow int
 }
 
+func startHostScreenSession(ctx context.Context, cfg HostScreenHandlerConfig, rights string, isRelay, usesRelayCap bool, maxSize, maxFPS, bitRate int) (*Session, error) {
+	pathClass := PathDirect
+	if isRelay {
+		pathClass = PathRelay
+	} else if usesRelayCap {
+		pathClass = PathTurnUDP
+	}
+	return StartSession(ctx, SessionConfig{
+		Bridge:              cfg.Bridge,
+		StateDir:            cfg.StateDir,
+		Rights:              Rights(rights),
+		Path:                pathClass,
+		Encoder:             EncoderOptions{MaxSize: maxSize, MaxFPS: maxFPS, VideoBitRate: bitRate},
+		Now:                 cfg.Now,
+		ConnectTimeout:      cfg.ConnectTimeout,
+		TeardownTimeout:     cfg.TeardownTimeout,
+		MaxGOPBytes:         cfg.MaxGOPBytes,
+		InitialCreditWindow: cfg.InitialCreditWindow,
+	})
+}
+
+func writeHostScreenPrepErr(lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget, err error) {
+	if lane == nil || lane.Video == nil {
+		return
+	}
+	ae := envelope.As(err)
+	if raw, merr := encodeJSONRecordBytes(RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message}); merr == nil {
+		f, wb := lane.Video.WireCostForPayload(len(raw))
+		if !lane.IsRelay() || tunnel.TryChargeFinalScreenFrame(budget, f, wb, false) {
+			_, _ = lane.Video.Write(raw)
+		}
+	}
+}
+
+// NewHostScreenPrepare returns a tunnel.ScreenPrepareFunc that boots the
+// host-managed scrcpy-server v5.0.1 Session concurrently with the dedicated
+// Relay or Direct screen lane dial/handshake.
+func NewHostScreenPrepare(cfg HostScreenHandlerConfig) tunnel.ScreenPrepareFunc {
+	return func(ctx context.Context, info tunnel.ScreenOpenInfo) (any, func(), error) {
+		sess, err := startHostScreenSession(
+			ctx,
+			cfg,
+			info.Rights,
+			info.IsRelay(),
+			info.UsesRelayEncoderCap(),
+			info.MaxSize,
+			info.MaxFPS,
+			info.VideoBitRate,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		return sess, func() { _ = sess.CloseWithReason(envelope.CodeSlotOffline) }, nil
+	}
+}
+
+// NewHostScreenPreparedHandler returns a tunnel.ScreenPreparedHandler paired
+// with NewHostScreenPrepare to serve an already-booted screen.Session as soon
+// as the dedicated ScreenLane handshake finishes.
+func NewHostScreenPreparedHandler() tunnel.ScreenPreparedHandler {
+	return func(ctx context.Context, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget, prepared any, prepErr error) error {
+		if prepErr != nil {
+			writeHostScreenPrepErr(lane, budget, prepErr)
+			return prepErr
+		}
+		sess, ok := prepared.(*Session)
+		if !ok || sess == nil {
+			err := envelope.New(envelope.CodeInternal, "missing prepared screen session")
+			writeHostScreenPrepErr(lane, budget, err)
+			return err
+		}
+		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
+		_ = sess.CloseWithReason(endCode)
+		return nil
+	}
+}
+
 // NewHostScreenHandler returns a tunnel.ScreenHostHandler that launches a
 // host-managed scrcpy-server v5.0.1 Session and serves it over the dedicated
 // direct (2 QUIC streams) or relay (/v1/data?channel=screen WS) ScreenLane
 // under credit flow control, per-lease relay budget, and RevokeDataBarrier.
 func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler {
 	return func(ctx context.Context, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget) error {
-		pathClass := PathDirect
-		if lane.IsRelay() {
-			pathClass = PathRelay
-		} else if lane.UsesRelayEncoderCap() {
-			pathClass = PathTurnUDP
-		}
-		sess, err := StartSession(ctx, SessionConfig{
-			Bridge:              cfg.Bridge,
-			StateDir:            cfg.StateDir,
-			Rights:              Rights(lane.Rights),
-			Path:                pathClass,
-			Encoder:             EncoderOptions{MaxSize: lane.MaxSize, MaxFPS: lane.MaxFPS, VideoBitRate: lane.VideoBitRate},
-			Now:                 cfg.Now,
-			ConnectTimeout:      cfg.ConnectTimeout,
-			TeardownTimeout:     cfg.TeardownTimeout,
-			MaxGOPBytes:         cfg.MaxGOPBytes,
-			InitialCreditWindow: cfg.InitialCreditWindow,
-		})
+		sess, err := startHostScreenSession(
+			ctx,
+			cfg,
+			lane.Rights,
+			lane.IsRelay(),
+			lane.UsesRelayEncoderCap(),
+			lane.MaxSize,
+			lane.MaxFPS,
+			lane.VideoBitRate,
+		)
 		if err != nil {
-			ae := envelope.As(err)
-			if raw, merr := encodeJSONRecordBytes(RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message}); merr == nil {
-				f, wb := lane.Video.WireCostForPayload(len(raw))
-				if !lane.IsRelay() || tunnel.TryChargeFinalScreenFrame(budget, f, wb, false) {
-					_, _ = lane.Video.Write(raw)
-				}
-			}
+			writeHostScreenPrepErr(lane, budget, err)
 			return err
 		}
 		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
@@ -1324,7 +1387,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 
 			case "stream":
 				stopSub()
-				sub := make(chan RawRecord, 16)
+				sub := make(chan RawRecord, maxCreditWindow+8)
 				done := make(chan struct{})
 				// Register watcher and emit stream control atomically under
 				// laneWriteMu -> laneMu -> muxMu so stop_stream cannot reorder past it.
@@ -1377,7 +1440,13 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 
 			case "credit":
 				if ctrl.RTTMs > 0 {
-					_ = writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "credit", RTTMs: ctrl.RTTMs})
+					var seq uint64
+					p.laneMu.Lock()
+					if p.pacer != nil {
+						seq = p.pacer.TakePiggyback()
+					}
+					p.laneMu.Unlock()
+					_ = writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "credit", Seq: seq, RTTMs: ctrl.RTTMs})
 				}
 
 			case "shot":

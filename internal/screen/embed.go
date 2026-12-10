@@ -11,6 +11,7 @@
 package screen
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	_ "embed"
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/loaful/device-slot/internal/envelope"
 )
@@ -41,9 +43,7 @@ var embeddedServerJarGZ string
 //go:embed assets/NOTICE
 var EmbeddedNotice string
 
-// VerifyEmbeddedJar decompresses and verifies the compiled-in scrcpy-server
-// v5.0.1 bytes against PinnedJarSize and PinnedJarSHA256 and returns a fresh copy.
-func VerifyEmbeddedJar() ([]byte, error) {
+var verifiedEmbeddedJarOnce = sync.OnceValues(func() ([]byte, error) {
 	zr, err := gzip.NewReader(strings.NewReader(embeddedServerJarGZ))
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "open embedded scrcpy-server jar gzip: %v", err)
@@ -57,6 +57,16 @@ func VerifyEmbeddedJar() ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+})
+
+// VerifyEmbeddedJar decompresses and verifies the compiled-in scrcpy-server
+// v5.0.1 bytes against PinnedJarSize and PinnedJarSHA256 and returns a fresh copy.
+func VerifyEmbeddedJar() ([]byte, error) {
+	b, err := verifiedEmbeddedJarOnce()
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(b), nil
 }
 
 // VerifyJarBytes checks that data has the exact pinned size and SHA-256 digest
