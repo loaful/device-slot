@@ -1407,7 +1407,7 @@ func handshakeCallerQUICLanes(
 		st, err := qConn.OpenStreamSync(laneCtx)
 		if err != nil {
 			cancelLanes()
-			out <- res{err: err}
+			out <- res{err: sanitizeQUICError(err)}
 			return
 		}
 		if dl, ok := laneCtx.Deadline(); ok {
@@ -1416,7 +1416,7 @@ func handshakeCallerQUICLanes(
 		if _, err := st.Write([]byte{tag}); err != nil {
 			_ = st.Close()
 			cancelLanes()
-			out <- res{err: err}
+			out <- res{err: sanitizeQUICError(err)}
 			return
 		}
 		_ = st.SetWriteDeadline(time.Time{})
@@ -1487,7 +1487,7 @@ func handshakeHostQUICLanes(
 			if ctlSt != nil {
 				_ = ctlSt.Close()
 			}
-			return nil, nil, err
+			return nil, nil, sanitizeQUICError(err)
 		}
 		if dl, ok := laneCtx.Deadline(); ok {
 			_ = st.SetReadDeadline(dl)
@@ -1501,7 +1501,7 @@ func handshakeHostQUICLanes(
 			if ctlSt != nil {
 				_ = ctlSt.Close()
 			}
-			return nil, nil, err
+			return nil, nil, sanitizeQUICError(err)
 		}
 		_ = st.SetReadDeadline(time.Time{})
 		switch tag[0] {
@@ -1682,9 +1682,9 @@ func classifyQUICError(
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.As(err, &idleErr) ||
 		(errors.As(err, &netErr) && netErr.Timeout()) {
-		return rec.fallbackError(FailureQUICHandshakeTimeout, err)
+		return rec.fallbackError(FailureQUICHandshakeTimeout, sanitizeQUICError(err))
 	}
-	return rec.fallbackError(FailureQUICFailed, err)
+	return rec.fallbackError(FailureQUICFailed, sanitizeQUICError(err))
 }
 
 func classifyLaneHandshakeError(
@@ -1719,5 +1719,5 @@ func classifyLaneHandshakeError(
 	if pktConn.Aborted() || errors.Is(err, errPairAborted) {
 		return rec.fallbackError(FailureICEPairAborted, err)
 	}
-	return rec.fallbackError(FailureLaneHandshakeFailed, err)
+	return rec.fallbackError(FailureLaneHandshakeFailed, sanitizeQUICError(err))
 }

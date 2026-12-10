@@ -107,7 +107,7 @@ func walkCtlJSONObject(dec *json.Decoder, depth int) error {
 		}
 		for _, prev := range seen {
 			if strings.EqualFold(prev, key) {
-				return envelope.New(envelope.CodeTicketInvalid, "duplicate key %q in ctl message", key)
+				return envelope.New(envelope.CodeTicketInvalid, "duplicate key in ctl message")
 			}
 		}
 		seen = append(seen, key)
@@ -168,13 +168,13 @@ func decodeCtlMessage(raw []byte) (CtlMessage, error) {
 		if errors.As(err, &envErr) {
 			return CtlMessage{}, envErr
 		}
-		return CtlMessage{}, envelope.New(envelope.CodeTicketInvalid, "malformed ctl message: %v", err)
+		return CtlMessage{}, envelope.New(envelope.CodeTicketInvalid, "malformed ctl message")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var msg CtlMessage
 	if err := dec.Decode(&msg); err != nil {
-		return CtlMessage{}, envelope.New(envelope.CodeTicketInvalid, "malformed ctl message: %v", err)
+		return CtlMessage{}, envelope.New(envelope.CodeTicketInvalid, "malformed ctl message")
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return CtlMessage{}, envelope.New(envelope.CodeTicketInvalid, "trailing data in ctl message")
@@ -214,18 +214,18 @@ func validateCtlMessage(msg CtlMessage) error {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
 		}
 		if msg.Cause != "" && !msg.Cause.Valid() {
-			return envelope.New(envelope.CodeTicketInvalid, "invalid ctl terminal cause %q", msg.Cause)
+			return envelope.New(envelope.CodeTicketInvalid, "invalid ctl terminal cause")
 		}
 	case CtlTypeProgress:
 		if msg.Phase != "" && !msg.Phase.Valid() {
-			return envelope.New(envelope.CodeTicketInvalid, "invalid ctl progress phase %q", msg.Phase)
+			return envelope.New(envelope.CodeTicketInvalid, "invalid ctl progress phase")
 		}
 	case CtlTypeDataRXAck:
 		if msg.DataRXSeq == 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "ctl data_rx_ack missing data_rx_seq")
 		}
 	default:
-		return envelope.New(envelope.CodeTicketInvalid, "unknown ctl message type %q", msg.Type)
+		return envelope.New(envelope.CodeTicketInvalid, "unknown ctl message type")
 	}
 	return nil
 }

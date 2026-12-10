@@ -204,8 +204,39 @@ func newQUICStreamConn(stream *quic.Stream, conn *quic.Conn) *quicStreamConn {
 	}
 }
 
-func (s *quicStreamConn) Read(p []byte) (int, error)         { return s.stream.Read(p) }
-func (s *quicStreamConn) Write(p []byte) (int, error)        { return s.stream.Write(p) }
+// sanitizeQUICError strips peer-supplied reason text from QUIC ApplicationError
+// and TransportError values while preserving error codes, Remote flag,
+// IsCryptoError(), and net.ErrClosed unwrapping.
+func sanitizeQUICError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var appErr *quic.ApplicationError
+	if errors.As(err, &appErr) {
+		return &quic.ApplicationError{
+			Remote:    appErr.Remote,
+			ErrorCode: appErr.ErrorCode,
+		}
+	}
+	var trErr *quic.TransportError
+	if errors.As(err, &trErr) {
+		return &quic.TransportError{
+			Remote:    trErr.Remote,
+			FrameType: trErr.FrameType,
+			ErrorCode: trErr.ErrorCode,
+		}
+	}
+	return err
+}
+
+func (s *quicStreamConn) Read(p []byte) (int, error) {
+	n, err := s.stream.Read(p)
+	return n, sanitizeQUICError(err)
+}
+func (s *quicStreamConn) Write(p []byte) (int, error) {
+	n, err := s.stream.Write(p)
+	return n, sanitizeQUICError(err)
+}
 func (s *quicStreamConn) CloseWrite() error                  { return s.stream.Close() }
 func (s *quicStreamConn) Close() error                       { s.stream.CancelRead(0); return s.stream.Close() }
 func (s *quicStreamConn) LocalAddr() net.Addr                { return s.localAddr }

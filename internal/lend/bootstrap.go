@@ -736,7 +736,7 @@ func RunProviderBootstrapWithSignaling(
 			}
 			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "timed out waiting for caller Accept; lease rolled back")
 		}
-		return nil, envelope.New(envelope.CodeLeaseNotApproved, "caller did not Accept grant (%v); lease rolled back", err)
+		return nil, envelope.New(envelope.CodeLeaseNotApproved, "caller did not Accept grant; lease rolled back")
 	}
 	_ = tlsConn.SetReadDeadline(time.Time{})
 
@@ -1270,7 +1270,7 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		}, true, nil
 
 	default:
-		return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected lend decision type %q", msgType)
+		return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected lend decision type")
 	}
 }
 
@@ -1696,8 +1696,15 @@ func wrapBootstrapErr(phase string, err error) error {
 	if errors.As(err, &envErr) {
 		return envErr
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return envelope.New(envelope.CodeBrokerUnreachable, "%s: %v", phase, err)
+	if code := websocket.CloseStatus(err); code != -1 {
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
 	}
-	return envelope.New(envelope.CodeApprovalBindingFailed, "%s: %v", phase, err)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: connection closed", phase)
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "%s: tls alert (%s)", phase, alertErr.Error())
+	}
+	return envelope.New(envelope.CodeApprovalBindingFailed, "%s", phase)
 }

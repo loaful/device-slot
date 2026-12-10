@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5"
+	"github.com/quic-go/quic-go"
 )
 
 type stubIfaceNet struct {
@@ -192,5 +194,42 @@ func TestMarshalOutboundCandidateMasksRelatedAddress(t *testing.T) {
 	}
 	if _, _, err := ValidateRemoteCandidate(wire, false); err != nil {
 		t.Fatalf("masked outbound srflx failed ValidateRemoteCandidate: %v (%q)", err, wire)
+	}
+}
+
+func TestSanitizeQUICErrorPreservesCodesAndCryptoAlerts(t *testing.T) {
+	const sentinel = "PEER-QUIC-SECRET-SENTINEL-81c4"
+
+	appErr := &quic.ApplicationError{
+		Remote:       true,
+		ErrorCode:    0x42,
+		ErrorMessage: sentinel,
+	}
+	sanApp := sanitizeQUICError(appErr)
+	if strings.Contains(sanApp.Error(), sentinel) {
+		t.Fatalf("sanitizeQUICError(ApplicationError) leaked sentinel: %q", sanApp.Error())
+	}
+	var gotApp *quic.ApplicationError
+	if !errors.As(sanApp, &gotApp) || !gotApp.Remote || gotApp.ErrorCode != 0x42 || gotApp.ErrorMessage != "" {
+		t.Fatalf("sanitizeQUICError(ApplicationError) = %#v, want Remote=true Code=0x42 empty msg", gotApp)
+	}
+	if !errors.Is(sanApp, net.ErrClosed) {
+		t.Fatalf("sanitizeQUICError(ApplicationError) lost net.ErrClosed unwrap")
+	}
+
+	cryptoErr := &quic.TransportError{
+		Remote:       true,
+		ErrorCode:    0x0100 + 42, // bad_certificate TLS alert
+		ErrorMessage: sentinel,
+	}
+	sanCrypto := sanitizeQUICError(cryptoErr)
+	if strings.Contains(sanCrypto.Error(), sentinel) {
+		t.Fatalf("sanitizeQUICError(TransportError) leaked sentinel: %q", sanCrypto.Error())
+	}
+	if !isQUICCryptoOrAlertError(sanCrypto) {
+		t.Fatalf("sanitizeQUICError(TransportError) lost IsCryptoError() classification")
+	}
+	if !errors.Is(sanCrypto, net.ErrClosed) {
+		t.Fatalf("sanitizeQUICError(TransportError) lost net.ErrClosed unwrap")
 	}
 }

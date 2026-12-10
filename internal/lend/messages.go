@@ -749,7 +749,7 @@ func checkNoDuplicateJSONKeys(raw []byte) error {
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON")
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
@@ -772,7 +772,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON key: %v", err)
+			return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON key")
 		}
 		key, ok := tok.(string)
 		if !ok {
@@ -783,7 +783,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 		}
 		for _, prev := range seen {
 			if strings.EqualFold(prev, key) {
-				return envelope.New(envelope.CodeApprovalBindingFailed, "duplicate JSON key %q in bootstrap message", key)
+				return envelope.New(envelope.CodeApprovalBindingFailed, "duplicate JSON key in bootstrap message")
 			}
 		}
 		seen = append(seen, key)
@@ -793,7 +793,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON object: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON object")
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "expected closing brace in bootstrap JSON")
@@ -804,7 +804,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 func walkJSONValue(dec *json.Decoder, depth int) error {
 	tok, err := dec.Token()
 	if err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON value: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON value")
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
@@ -824,14 +824,14 @@ func walkJSONValue(dec *json.Decoder, depth int) error {
 		}
 		endTok, err := dec.Token()
 		if err != nil {
-			return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON array: %v", err)
+			return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON array")
 		}
 		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
 			return envelope.New(envelope.CodeApprovalBindingFailed, "expected closing bracket in bootstrap JSON")
 		}
 		return nil
 	default:
-		return envelope.New(envelope.CodeApprovalBindingFailed, "unexpected JSON delimiter %q", delim)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "unexpected JSON delimiter in bootstrap message")
 	}
 }
 
@@ -861,7 +861,7 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON")
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "trailing data in bootstrap JSON")

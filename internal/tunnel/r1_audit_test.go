@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/loaful/device-slot/internal/envelope"
 )
 
 // TestR1AuditContracts verifies G2-A8a (handshake WS close reason stripping),
@@ -127,6 +130,35 @@ func TestR1AuditContracts(t *testing.T) {
 		msg, err := decodeCtlMessage(valid)
 		if err != nil || msg.Type != CtlTypeChallenge || msg.Nonce != "abc" || msg.Attempt != 1 {
 			t.Fatalf("decodeCtlMessage(valid) = (%+v, %v)", msg, err)
+		}
+	})
+
+	t.Run("peer_error_text_stripped_in_handshake_io_and_ctl_decode", func(t *testing.T) {
+		const sentinel = "PEER-ERR-SENTINEL-TUNNEL-6c1b90"
+
+		wrapped := wrapHandshakeIOErr("write tunnel client hello", errors.New("Application error 0x42 (remote): "+sentinel))
+		if envelope.As(wrapped).Code != envelope.CodeBrokerUnreachable {
+			t.Fatalf("wrapHandshakeIOErr code = %q, want %q", envelope.As(wrapped).Code, envelope.CodeBrokerUnreachable)
+		}
+		if strings.Contains(wrapped.Error(), sentinel) {
+			t.Fatalf("wrapHandshakeIOErr leaked peer sentinel: %q", wrapped.Error())
+		}
+
+		badCtlPayloads := [][]byte{
+			[]byte(`{"type":"challenge","nonce":"a","attempt":1,"` + sentinel + `":true}`),
+			[]byte(`{"` + sentinel + `":1,"` + sentinel + `":2}`),
+			[]byte(`{"type":"` + sentinel + `"}`),
+			[]byte(`{"type":"owner_revoked","lease_id":"sl-1","fence":1,"cause":"` + sentinel + `"}`),
+			[]byte(`{"type":"progress","phase":"` + sentinel + `"}`),
+		}
+		for i, raw := range badCtlPayloads {
+			_, err := decodeCtlMessage(raw)
+			if err == nil || envelope.As(err).Code != envelope.CodeTicketInvalid {
+				t.Fatalf("case %d: decodeCtlMessage = %v, want CodeTicketInvalid", i, err)
+			}
+			if strings.Contains(err.Error(), sentinel) {
+				t.Fatalf("case %d: decodeCtlMessage leaked peer sentinel: %q", i, err.Error())
+			}
 		}
 	})
 }

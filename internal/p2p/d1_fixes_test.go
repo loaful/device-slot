@@ -737,12 +737,14 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 		// Delay STUN replies by 550 ms so Wave 2 srflx trickles in late.
 		startFakeSTUNServer(t, stunConn, 550*time.Millisecond, nil)
 
+		cNetWrap := wrapEphemeralVNet(cNet)
+		hNetWrap := wrapEphemeralVNet(hNet)
 		cProv := &p2p.Provider{NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-			cfg.BaseNet = cNet
+			cfg.BaseNet = cNetWrap
 			return p2p.NewFilteredNet(cfg)
 		}}
 		hProv := &p2p.Provider{NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-			cfg.BaseNet = hNet
+			cfg.BaseNet = hNetWrap
 			return p2p.NewFilteredNet(cfg)
 		}}
 
