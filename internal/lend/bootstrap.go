@@ -422,7 +422,19 @@ func mapLendDialError(role string, resp *http.Response, err error, now time.Time
 			return envelope.New(envelope.CodeInvalidInput, "broker rejected lend %s query (status 400)", role)
 		}
 	}
-	return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: %v", role, err)
+	if errors.Is(err, errRedirectsDisabled) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: redirects are disabled", role)
+	}
+	if resp != nil && resp.StatusCode > 0 {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: unexpected broker status %d", role, resp.StatusCode)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: timed out", role)
+	}
+	if errors.Is(err, context.Canceled) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: cancelled", role)
+	}
+	return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: broker unreachable", role)
 }
 
 // ProviderDecision is the owner's decision after reviewing a verified Request.
@@ -736,7 +748,7 @@ func RunProviderBootstrapWithSignaling(
 			}
 			return nil, envelope.New(envelope.CodeDeviceCodeExpired, "timed out waiting for caller Accept; lease rolled back")
 		}
-		return nil, envelope.New(envelope.CodeLeaseNotApproved, "caller did not Accept grant (%v); lease rolled back", err)
+		return nil, envelope.New(envelope.CodeLeaseNotApproved, "caller did not Accept grant; lease rolled back")
 	}
 	_ = tlsConn.SetReadDeadline(time.Time{})
 
@@ -1270,7 +1282,7 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		}, true, nil
 
 	default:
-		return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected lend decision type %q", msgType)
+		return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected lend decision type")
 	}
 }
 
@@ -1697,7 +1709,17 @@ func wrapBootstrapErr(phase string, err error) error {
 		return envErr
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return envelope.New(envelope.CodeBrokerUnreachable, "%s: %v", phase, err)
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: connection closed", phase)
 	}
-	return envelope.New(envelope.CodeApprovalBindingFailed, "%s: %v", phase, err)
+	if code := websocket.CloseStatus(err); code != -1 {
+		if code == websocket.StatusNormalClosure || code == websocket.StatusGoingAway {
+			return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
+		}
+		return envelope.New(envelope.CodeApprovalBindingFailed, "%s: websocket closed (code %d)", phase, int(code))
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "%s: tls alert (%s)", phase, alertErr.Error())
+	}
+	return envelope.New(envelope.CodeApprovalBindingFailed, "%s", phase)
 }

@@ -264,7 +264,7 @@ func openQUICStream(m *quicDataMux, ctx context.Context, tag byte, gen uint32, h
 
 	st, err := m.qConn.OpenStreamSync(openCtx)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeQUICError(err)
 	}
 	streamID := m.nextStreamID.Add(2)
 	var hdr [9]byte
@@ -281,7 +281,7 @@ func openQUICStream(m *quicDataMux, ctx context.Context, tag byte, gen uint32, h
 	if _, err := st.Write(hdr[:hdrLen]); err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
-		return nil, err
+		return nil, sanitizeQUICError(err)
 	}
 	_ = st.SetWriteDeadline(time.Time{})
 
@@ -413,7 +413,7 @@ func (m *quicDataMux) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 	for {
 		st, err := m.qConn.AcceptStream(accCtx)
 		if err != nil {
-			return nil, err
+			return nil, sanitizeQUICError(err)
 		}
 		var hdr [5]byte
 		_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))

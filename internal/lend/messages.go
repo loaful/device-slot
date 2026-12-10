@@ -229,13 +229,13 @@ func (r Request) Validate() error {
 		return envelope.New(envelope.CodeInvalidInput, "unsupported lend rights version %d", r.RightsVersion)
 	}
 	if !r.Rights.Valid() {
-		return envelope.New(envelope.CodeInvalidInput, "unknown lend rights %q", r.Rights)
+		return envelope.New(envelope.CodeInvalidInput, "unknown lend rights")
 	}
 	if r.TTLSec < int(MinLeaseTTL/time.Second) || r.TTLSec > int(MaxLeaseTTL/time.Second) {
 		return envelope.New(envelope.CodeInvalidInput, "lend request ttl_sec %d outside [%d, %d]", r.TTLSec, int(MinLeaseTTL/time.Second), int(MaxLeaseTTL/time.Second))
 	}
 	if !r.Transport.Valid() {
-		return envelope.New(envelope.CodeInvalidInput, "lend request invalid transport %q", r.Transport)
+		return envelope.New(envelope.CodeInvalidInput, "lend request invalid transport")
 	}
 	if r.AdvisoryCommand != "" {
 		if why := sanitize.CheckSingleLine(r.AdvisoryCommand, 512); why != "" {
@@ -621,10 +621,10 @@ func verifyGrantTicketCommon(grant *Grant, wantType string, callerDataPub []byte
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid or non-fresh data_route_id in grant")
 	}
 	if !grant.EffectiveTransport.Valid() {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport %q in grant", grant.EffectiveTransport)
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport in grant")
 	}
 	if reqTransport != "" && reqTransport != TransportAuto && grant.EffectiveTransport != reqTransport {
-		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "grant effective_transport %q conflicts with requested %q", grant.EffectiveTransport, reqTransport)
+		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "grant effective_transport conflicts with requested transport")
 	}
 	if grant.Ticket == nil {
 		return nil, envelope.New(envelope.CodeTicketInvalid, "grant missing ticket")
@@ -749,7 +749,7 @@ func checkNoDuplicateJSONKeys(raw []byte) error {
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON")
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
@@ -772,7 +772,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON key: %v", err)
+			return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON key")
 		}
 		key, ok := tok.(string)
 		if !ok {
@@ -783,7 +783,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 		}
 		for _, prev := range seen {
 			if strings.EqualFold(prev, key) {
-				return envelope.New(envelope.CodeApprovalBindingFailed, "duplicate JSON key %q in bootstrap message", key)
+				return envelope.New(envelope.CodeApprovalBindingFailed, "duplicate JSON key in bootstrap message")
 			}
 		}
 		seen = append(seen, key)
@@ -793,7 +793,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON object: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON object")
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "expected closing brace in bootstrap JSON")
@@ -804,7 +804,7 @@ func walkJSONObject(dec *json.Decoder, depth int) error {
 func walkJSONValue(dec *json.Decoder, depth int) error {
 	tok, err := dec.Token()
 	if err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON value: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON value")
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
@@ -824,14 +824,14 @@ func walkJSONValue(dec *json.Decoder, depth int) error {
 		}
 		endTok, err := dec.Token()
 		if err != nil {
-			return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON array: %v", err)
+			return envelope.New(envelope.CodeApprovalBindingFailed, "unterminated bootstrap JSON array")
 		}
 		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
 			return envelope.New(envelope.CodeApprovalBindingFailed, "expected closing bracket in bootstrap JSON")
 		}
 		return nil
 	default:
-		return envelope.New(envelope.CodeApprovalBindingFailed, "unexpected JSON delimiter %q", delim)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "unexpected JSON delimiter in bootstrap message")
 	}
 }
 
@@ -861,7 +861,7 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON: %v", err)
+		return envelope.New(envelope.CodeApprovalBindingFailed, "invalid bootstrap JSON")
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "trailing data in bootstrap JSON")

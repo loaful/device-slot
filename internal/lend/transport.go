@@ -308,7 +308,7 @@ func (m PathChoose) Validate(expectedRID string) error {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "path_choose rid mismatch")
 	}
 	if m.Path != tunnel.PathRelay {
-		return envelope.New(envelope.CodeInvalidInput, "path_choose only permits path=relay, got %q", m.Path)
+		return envelope.New(envelope.CodeInvalidInput, "path_choose only permits path=relay")
 	}
 	if m.Attempt == 0 {
 		return envelope.New(envelope.CodeInvalidInput, "path_choose attempt must be positive")
@@ -580,11 +580,8 @@ type DirectFallbackError struct {
 }
 
 func (e *DirectFallbackError) Error() string {
-	if e == nil {
+	if e == nil || e.Reason == "" {
 		return "direct path unreachable"
-	}
-	if e.Err != nil {
-		return fmt.Sprintf("direct path unreachable (%s): %v", e.Reason, e.Err)
 	}
 	return fmt.Sprintf("direct path unreachable (%s)", e.Reason)
 }

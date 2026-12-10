@@ -273,13 +273,28 @@ func newWSFrameConn(ws *websocket.Conn) *wsFrameConn {
 
 func (w *wsFrameConn) SetReadLimit(limit int64) { w.ws.SetReadLimit(limit) }
 
-func (w *wsFrameConn) recordCloseErr(err error) {
+var errWSTransport = errors.New("websocket transport error")
+
+func (w *wsFrameConn) sanitizeCloseErr(err error) error {
 	if err == nil {
-		return
+		return nil
 	}
 	if code := websocket.CloseStatus(err); code != -1 {
 		w.closeCode.CompareAndSwap(0, int32(code))
+		return websocket.CloseError{Code: code}
 	}
+	var envErr *envelope.Error
+	if errors.As(err, &envErr) {
+		return envErr
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return errWSTransport
 }
 
 func (w *wsFrameConn) LastCloseCode() int {
@@ -289,8 +304,7 @@ func (w *wsFrameConn) LastCloseCode() int {
 func (w *wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
 	msgType, raw, err := w.ws.Read(ctx)
 	if err != nil {
-		w.recordCloseErr(err)
-		return nil, err
+		return nil, w.sanitizeCloseErr(err)
 	}
 	if msgType != websocket.MessageBinary {
 		return nil, envelope.New(envelope.CodeTicketInvalid, "non-binary tunnel frame")
@@ -301,9 +315,9 @@ func (w *wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
 func (w *wsFrameConn) WriteMessage(ctx context.Context, p []byte) error {
 	err := w.ws.Write(ctx, websocket.MessageBinary, p)
 	if err != nil {
-		w.recordCloseErr(err)
+		return w.sanitizeCloseErr(err)
 	}
-	return err
+	return nil
 }
 
 func (w *wsFrameConn) CloseNow() error { return w.ws.CloseNow() }
@@ -470,6 +484,10 @@ func HandshakeCallerConn(
 }
 
 func wrapHandshakeReadErr(phase string, err error) error {
+	return wrapHandshakeIOErr(phase, err)
+}
+
+func wrapHandshakeIOErr(phase string, err error) error {
 	var envErr *envelope.Error
 	if errors.As(err, &envErr) {
 		return envErr
@@ -477,7 +495,16 @@ func wrapHandshakeReadErr(phase string, err error) error {
 	if code := websocket.CloseStatus(err); code != -1 {
 		return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
 	}
-	return envelope.New(envelope.CodeBrokerUnreachable, "%s: %v", phase, err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: timed out", phase)
+	}
+	if errors.Is(err, context.Canceled) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: cancelled", phase)
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "%s: connection closed", phase)
+	}
+	return envelope.New(envelope.CodeBrokerUnreachable, "%s: transport error", phase)
 }
 
 func handshakeCallerFrame(
@@ -568,7 +595,7 @@ func handshakeCallerFrame(
 		return nil, err
 	}
 	if err := fc.WriteMessage(hsCtx, rawHello); err != nil {
-		return nil, envelope.New(envelope.CodeBrokerUnreachable, "write tunnel client hello: %v", err)
+		return nil, wrapHandshakeIOErr("write tunnel client hello", err)
 	}
 
 	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
@@ -576,14 +603,14 @@ func handshakeCallerFrame(
 	}
 	rawSrv, err := fc.ReadMessage(hsCtx)
 	if err != nil {
-		return nil, wrapHandshakeReadErr("read tunnel server hello", err)
+		return nil, wrapHandshakeIOErr("read tunnel server hello", err)
 	}
 	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
 		return nil, err
 	}
 	var srvHello wsServerHello
 	if err := json.Unmarshal(rawSrv, &srvHello); err != nil {
-		return nil, envelope.New(envelope.CodeTicketInvalid, "unmarshal server hello: %v", err)
+		return nil, envelope.New(envelope.CodeTicketInvalid, "unmarshal server hello failed")
 	}
 	if srvHello.Version != frameVersion ||
 		srvHello.LeaseID != ticket.LeaseID ||
@@ -629,7 +656,7 @@ func handshakeCallerFrame(
 		return nil, err
 	}
 	if err := fc.WriteMessage(hsCtx, rawConfirm); err != nil {
-		return nil, envelope.New(envelope.CodeBrokerUnreachable, "write tunnel client confirm: %v", err)
+		return nil, wrapHandshakeIOErr("write tunnel client confirm", err)
 	}
 	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
 		return nil, err
@@ -700,14 +727,14 @@ func handshakeHostFrame(
 
 	rawHello, err := fc.ReadMessage(hsCtx)
 	if err != nil {
-		return nil, wrapHandshakeReadErr("read tunnel client hello", err)
+		return nil, wrapHandshakeIOErr("read tunnel client hello", err)
 	}
 	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
 		return nil, err
 	}
 	var hello wsClientHello
 	if err := json.Unmarshal(rawHello, &hello); err != nil {
-		return nil, envelope.New(envelope.CodeTicketInvalid, "unmarshal client hello: %v", err)
+		return nil, envelope.New(envelope.CodeTicketInvalid, "unmarshal client hello failed")
 	}
 	if hello.Version != frameVersion ||
 		hello.LeaseID != auth.Ticket.LeaseID ||
@@ -806,7 +833,7 @@ func handshakeHostFrame(
 		return nil, err
 	}
 	if err := fc.WriteMessage(hsCtx, rawSrv); err != nil {
-		return nil, envelope.New(envelope.CodeBrokerUnreachable, "write tunnel server hello: %v", err)
+		return nil, wrapHandshakeIOErr("write tunnel server hello", err)
 	}
 
 	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
@@ -814,14 +841,14 @@ func handshakeHostFrame(
 	}
 	rawConfirm, err := fc.ReadMessage(hsCtx)
 	if err != nil {
-		return nil, wrapHandshakeReadErr("read tunnel client confirm", err)
+		return nil, wrapHandshakeIOErr("read tunnel client confirm", err)
 	}
 	if err := runDeadlineCheck(auth.CheckDeadline); err != nil {
 		return nil, err
 	}
 	var confirm wsClientConfirm
 	if err := json.Unmarshal(rawConfirm, &confirm); err != nil {
-		return nil, envelope.New(envelope.CodeTicketInvalid, "unmarshal client confirm: %v", err)
+		return nil, envelope.New(envelope.CodeTicketInvalid, "unmarshal client confirm failed")
 	}
 	if confirm.Version != frameVersion || subtle.ConstantTimeCompare(confirm.ClientConfirm, keys.clientConfirm) != 1 {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller key confirmation mismatch")
@@ -1313,7 +1340,7 @@ func (c *EncryptedConn) readFrameLocked() (ftype byte, plain []byte, err error) 
 	lid := string(raw[24:hdrLen])
 	if lid != c.leaseID || fence != c.fence || sid != c.streamID {
 		_ = c.Close()
-		return 0, nil, envelope.New(envelope.CodeFenceMismatch, "tunnel frame lease/fence/stream mismatch (got %s/%d/%d, want %s/%d/%d)", lid, fence, sid, c.leaseID, c.fence, c.streamID)
+		return 0, nil, envelope.New(envelope.CodeFenceMismatch, "tunnel frame lease/fence/stream mismatch")
 	}
 	// Authoritative live deadline and fence check BEFORE decrypting or
 	// delivering a single byte (spec §4, X1, v0.3.0 spec §8, v0.4.0 spec §5.1).

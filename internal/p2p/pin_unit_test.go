@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5"
+	"github.com/quic-go/quic-go"
 )
 
 type stubIfaceNet struct {
@@ -345,3 +347,50 @@ type fakeLocalUDPConn struct {
 
 func (f *fakeLocalUDPConn) LocalAddr() net.Addr { return f.local }
 func (f *fakeLocalUDPConn) Close() error        { return nil }
+
+func TestSanitizeQUICErrorPreservesCodesAndCryptoAlerts(t *testing.T) {
+	const sentinel = "PEER-QUIC-SECRET-SENTINEL-81c4"
+
+	appErr := &quic.ApplicationError{
+		Remote:       true,
+		ErrorCode:    0x42,
+		ErrorMessage: sentinel,
+	}
+	sanApp := sanitizeQUICError(appErr)
+	if strings.Contains(sanApp.Error(), sentinel) {
+		t.Fatalf("sanitizeQUICError(ApplicationError) leaked sentinel: %q", sanApp.Error())
+	}
+	var gotApp *quic.ApplicationError
+	if !errors.As(sanApp, &gotApp) || !gotApp.Remote || gotApp.ErrorCode != 0x42 || gotApp.ErrorMessage != "" {
+		t.Fatalf("sanitizeQUICError(ApplicationError) = %#v, want Remote=true Code=0x42 empty msg", gotApp)
+	}
+	if !errors.Is(sanApp, net.ErrClosed) {
+		t.Fatalf("sanitizeQUICError(ApplicationError) lost net.ErrClosed unwrap")
+	}
+
+	cryptoErr := &quic.TransportError{
+		Remote:       true,
+		ErrorCode:    0x0100 + 42, // bad_certificate TLS alert
+		ErrorMessage: sentinel,
+	}
+	sanCrypto := sanitizeQUICError(cryptoErr)
+	if strings.Contains(sanCrypto.Error(), sentinel) {
+		t.Fatalf("sanitizeQUICError(TransportError) leaked sentinel: %q", sanCrypto.Error())
+	}
+	if !isQUICCryptoOrAlertError(sanCrypto) {
+		t.Fatalf("sanitizeQUICError(TransportError) lost IsCryptoError() classification")
+	}
+	if !errors.Is(sanCrypto, net.ErrClosed) {
+		t.Fatalf("sanitizeQUICError(TransportError) lost net.ErrClosed unwrap")
+	}
+
+	// Local TransportError without ErrorMessage (e.g. from local TLS verifier)
+	// MUST stay intact so callers preserve any wrapped cause.
+	localTr := &quic.TransportError{
+		Remote:    false,
+		ErrorCode: 0x0100 + 42,
+	}
+	if got := sanitizeQUICError(localTr); got != localTr {
+		t.Fatalf("sanitizeQUICError(local TransportError) = %#v, want original untouched instance", got)
+	}
+}
