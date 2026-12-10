@@ -3,9 +3,9 @@ package p2p_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +20,8 @@ import (
 // TestE2EDirectCommitQUICApplicationErrorSanitized is the regression test for
 // Codex-F7: when Host terminates the direct QUIC connection with a peer-supplied
 // ApplicationError reason string right as Caller executes SendCommit, Caller
-// aborts with CodeBrokerUnreachable (zero relay fallback) and NEVER leaks the
+// deterministically observes the remote ApplicationError on its QUIC conn,
+// aborts with CodeBrokerUnreachable (zero relay fallback), and NEVER leaks the
 // peer's QUIC ApplicationError text into returned errors, CloseReport, or
 // PathAttribution.
 func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
@@ -32,8 +33,10 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 	}
 
 	var (
-		mu     sync.Mutex
-		hostQC *quic.Conn
+		mu         sync.Mutex
+		callerQC   *quic.Conn
+		hostQC     *quic.Conn
+		directSess *tunnel.Session
 	)
 	lbNet := &loopbackTestNet{}
 	cProv := &p2p.Provider{
@@ -41,6 +44,13 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
 			cfg.BaseNet = lbNet
 			return p2p.NewFilteredNet(cfg)
+		},
+		OnQUICConnected: func(role string, qc *quic.Conn) {
+			if role == "caller" {
+				mu.Lock()
+				callerQC = qc
+				mu.Unlock()
+			}
 		},
 	}
 	hProv := &p2p.Provider{
@@ -84,6 +94,7 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 		hostCh <- hostOut{res: res, err: err}
 	}()
 
+	var observedRemoteAppErr bool
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
 		Boot:          bp.callerBoot,
 		Secret:        bp.callerSecret,
@@ -92,15 +103,27 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 		DirectTimeout: 4 * time.Second,
 		LeaseDL:       bp.leaseDL,
 		CtlDL:         bp.ctlDL,
-		OnBeforeCommit: func(_ tunnel.PathKind, _ *tunnel.Session) error {
+		OnBeforeCommit: func(_ tunnel.PathKind, s *tunnel.Session) error {
 			mu.Lock()
-			qc := hostQC
+			directSess = s
+			hqc, cqc := hostQC, callerQC
 			mu.Unlock()
-			if qc != nil {
-				_ = qc.CloseWithError(0x42, peerSentinel)
+			if hqc == nil || cqc == nil {
+				t.Errorf("expected both QUIC connections before commit, got host=%v caller=%v", hqc != nil, cqc != nil)
+				return nil
 			}
-			// Give the CONNECTION_CLOSE frame a moment to reach Caller before SendCommit.
-			time.Sleep(25 * time.Millisecond)
+			_ = hqc.CloseWithError(0x42, peerSentinel)
+			select {
+			case <-cqc.Context().Done():
+			case <-time.After(3 * time.Second):
+				t.Errorf("caller QUIC conn did not observe remote ApplicationError in time")
+				return nil
+			}
+			var appErr *quic.ApplicationError
+			if errors.As(context.Cause(cqc.Context()), &appErr) &&
+				appErr.Remote && appErr.ErrorCode == 0x42 && appErr.ErrorMessage == peerSentinel {
+				observedRemoteAppErr = true
+			}
 			return nil
 		},
 	})
@@ -109,6 +132,9 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 	}
 	ho := <-hostCh
 
+	if !observedRemoteAppErr {
+		t.Fatal("test setup did not deterministically observe remote QUIC ApplicationError with sentinel on Caller before SendCommit")
+	}
 	if err == nil {
 		t.Fatal("expected Caller direct SendCommit to fail after peer QUIC close")
 	}
@@ -121,6 +147,11 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 	if strings.Contains(err.Error(), peerSentinel) || strings.Contains(envelope.As(err).Message, peerSentinel) {
 		t.Fatalf("caller commit error leaked peer QUIC ApplicationError text: %q", err.Error())
 	}
+	if directSess != nil {
+		if raw, merr := json.Marshal(directSess.CloseReport()); merr == nil && strings.Contains(string(raw), peerSentinel) {
+			t.Fatalf("caller CloseReport leaked peer sentinel: %s", string(raw))
+		}
+	}
 	if ho.err != nil && strings.Contains(ho.err.Error(), peerSentinel) {
 		t.Fatalf("host error leaked peer QUIC ApplicationError text: %q", ho.err.Error())
 	}
@@ -130,9 +161,11 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 }
 
 // TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized verifies that under
-// forced direct transport, a peer QUIC ApplicationError carrying untrusted
-// sentinel text during dual-lane handshake never leaks into Caller or Host
-// returned errors or DirectFallbackError.Error().
+// forced direct transport, when Host alone closes its QUIC connection with a
+// sentinel ApplicationError during dual-lane handshake, Caller observes the
+// remote ApplicationError over the wire yet neither Caller's returned error
+// nor Host's returned DirectFallbackError (including its Unwrap chain) leaks
+// the peer sentinel text.
 func TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized(t *testing.T) {
 	const peerSentinel = "PEER-ERR-SENTINEL-QUIC-LANE-7b2e09"
 
@@ -141,40 +174,23 @@ func TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized(t *testing.T) {
 		t.Fatalf("bootstrap: caller=%v host=%v", cerr, herr)
 	}
 
-	var (
-		mu       sync.Mutex
-		hostQC   *quic.Conn
-		callerQC *quic.Conn
-		both     atomic.Int32
-	)
+	callerQCRdy := make(chan *quic.Conn, 1)
+	hostQCRdy := make(chan *quic.Conn, 1)
 	lbNet := &loopbackTestNet{}
-	onQUIC := func(role string, qc *quic.Conn) {
-		mu.Lock()
-		if role == "host" {
-			hostQC = qc
-		} else {
-			callerQC = qc
-		}
-		mu.Unlock()
-		if both.Add(1) == 2 {
-			mu.Lock()
-			h, c := hostQC, callerQC
-			mu.Unlock()
-			if h != nil {
-				_ = h.CloseWithError(0x43, peerSentinel)
-			}
-			if c != nil {
-				_ = c.CloseWithError(0x43, peerSentinel)
-			}
-		}
-	}
 	cProv := &p2p.Provider{
 		AllowLoopbackForTest: true,
 		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
 			cfg.BaseNet = lbNet
 			return p2p.NewFilteredNet(cfg)
 		},
-		OnQUICConnected: onQUIC,
+		OnQUICConnected: func(role string, qc *quic.Conn) {
+			if role == "caller" {
+				select {
+				case callerQCRdy <- qc:
+				default:
+				}
+			}
+		},
 	}
 	hProv := &p2p.Provider{
 		AllowLoopbackForTest: true,
@@ -182,7 +198,17 @@ func TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized(t *testing.T) {
 			cfg.BaseNet = lbNet
 			return p2p.NewFilteredNet(cfg)
 		},
-		OnQUICConnected: onQUIC,
+		OnQUICConnected: func(role string, qc *quic.Conn) {
+			if role == "host" {
+				// Close ONLY Host's QUIC conn with peerSentinel so Caller genuinely
+				// receives a remote ApplicationError over the wire.
+				_ = qc.CloseWithError(0x43, peerSentinel)
+				select {
+				case hostQCRdy <- qc:
+				default:
+				}
+			}
+		},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -225,6 +251,26 @@ func TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized(t *testing.T) {
 	}
 	ho := <-hostCh
 
+	select {
+	case cqc := <-callerQCRdy:
+		select {
+		case <-cqc.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("caller QUIC context did not close")
+		}
+		var appErr *quic.ApplicationError
+		if !errors.As(context.Cause(cqc.Context()), &appErr) || !appErr.Remote || appErr.ErrorCode != 0x43 || appErr.ErrorMessage != peerSentinel {
+			t.Fatalf("expected caller QUIC context cause to observe remote ApplicationError(0x43, sentinel), got %v", context.Cause(cqc.Context()))
+		}
+	default:
+		t.Fatal("caller did not reach OnQUICConnected")
+	}
+	select {
+	case <-hostQCRdy:
+	default:
+		t.Fatal("host did not reach OnQUICConnected")
+	}
+
 	if err == nil {
 		t.Fatal("expected forced-direct Caller to fail when peer closed QUIC during lane handshake")
 	}
@@ -235,13 +281,16 @@ func TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized(t *testing.T) {
 		t.Fatalf("caller error leaked peer QUIC ApplicationError sentinel: %q", err.Error())
 	}
 	if ho.err == nil {
-		t.Fatal("expected forced-direct Host to fail when peer closed QUIC during lane handshake")
+		t.Fatal("expected forced-direct Host to fail when QUIC closed during lane handshake")
 	}
-	if got := envelope.As(ho.err).Code; got != envelope.CodeBrokerUnreachable {
-		t.Fatalf("host error code = %q (%v), want %q", got, ho.err, envelope.CodeBrokerUnreachable)
+	if fb, ok := lend.AsDirectFallbackError(ho.err); !ok || fb.Reason != tunnel.FallbackLaneHandshakeFailed {
+		t.Fatalf("host forced-direct err = %v, want DirectFallbackError(lane_handshake_failed)", ho.err)
 	}
 	if strings.Contains(ho.err.Error(), peerSentinel) {
 		t.Fatalf("host error leaked peer QUIC ApplicationError sentinel: %q", ho.err.Error())
+	}
+	if unwrapped := errors.Unwrap(ho.err); unwrapped != nil && strings.Contains(unwrapped.Error(), peerSentinel) {
+		t.Fatalf("host DirectFallbackError.Unwrap() leaked peer QUIC ApplicationError sentinel: %q", unwrapped.Error())
 	}
 	if bp.relayDials.Load() != 0 {
 		t.Fatalf("forced direct illegally dialed relay (%d dials)", bp.relayDials.Load())

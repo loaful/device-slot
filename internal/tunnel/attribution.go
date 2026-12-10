@@ -98,13 +98,13 @@ func (p SelectedPairAttribution) Sanitized() SelectedPairAttribution {
 // Validate checks that every enum field in p belongs to its closed allowlist.
 func (p SelectedPairAttribution) Validate() error {
 	if !p.LocalType.Valid() {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution selected_pair.local_type %q", p.LocalType)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution selected_pair.local_type")
 	}
 	if !p.RemoteType.Valid() {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution selected_pair.remote_type %q", p.RemoteType)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution selected_pair.remote_type")
 	}
 	if !p.Family.Valid() {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution selected_pair.family %q", p.Family)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution selected_pair.family")
 	}
 	return nil
 }
@@ -313,7 +313,7 @@ func (a PathAttribution) Validate() error {
 		return err
 	}
 	if !a.FallbackReason.Valid() {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution fallback_reason %q", a.FallbackReason)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid attribution fallback_reason")
 	}
 	return nil
 }

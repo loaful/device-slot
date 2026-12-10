@@ -191,13 +191,13 @@ func VerifyTicketSelfSigned(t *Ticket, now time.Time) error {
 
 func validateTicketFields(t *Ticket) error {
 	if t.LeaseID == "" || sanitize.Check(sanitize.ID, t.LeaseID) != "" {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid lease_id %q in ticket", t.LeaseID)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid lease_id in ticket")
 	}
 	if t.HostID == "" || sanitize.Check(sanitize.ID, t.HostID) != "" {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid host_id %q in ticket", t.HostID)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid host_id in ticket")
 	}
 	if t.Serial == "" || sanitize.Check(sanitize.ID, t.Serial) != "" {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid serial %q in ticket", t.Serial)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid serial in ticket")
 	}
 	if t.Slot == "" {
 		return envelope.New(envelope.CodeTicketInvalid, "empty slot in ticket")
@@ -216,7 +216,7 @@ func validateTicketFields(t *Ticket) error {
 		switch t.Rights {
 		case LendRightsInfo, LendRightsView, LendRightsInteract, LendRightsDebug:
 		default:
-			return envelope.New(envelope.CodeTicketInvalid, "invalid lend rights %q in ticket", t.Rights)
+			return envelope.New(envelope.CodeTicketInvalid, "invalid lend rights in ticket")
 		}
 		if !t.Diskless {
 			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must be diskless")
@@ -228,7 +228,7 @@ func validateTicketFields(t *Ticket) error {
 			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must carry %s label", UnverifiedRemoteCallerLabel)
 		}
 		if t.TrustMode != "shared_uid" {
-			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must enforce shared_uid trust ceiling, got %q", t.TrustMode)
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must enforce shared_uid trust ceiling")
 		}
 		if t.Capabilities.AllowForward || t.Capabilities.AllowReverse || t.Capabilities.AllowChromeDevTools ||
 			!t.Capabilities.DenyDevTools || !t.Capabilities.NonRenewable || len(t.Capabilities.EnrolledPackages) > 0 {
@@ -268,13 +268,13 @@ func validateTicketFields(t *Ticket) error {
 		}
 	}
 	if t.Executor == "" || sanitize.Check(sanitize.ID, t.Executor) != "" {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid executor %q in ticket", t.Executor)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid executor in ticket")
 	}
 	if t.TrustMode == "" {
 		return envelope.New(envelope.CodeTicketInvalid, "empty trust_mode in ticket")
 	}
 	if !isLendTicket && t.Capabilities.Profile != adbproto.ProfileFull && t.Capabilities.Profile != adbproto.ProfileH5 {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile %q in ticket", t.Capabilities.Profile)
+		return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile in ticket")
 	}
 	if len(t.HostPubKey) != ed25519.PublicKeySize {
 		return envelope.New(envelope.CodeTicketInvalid, "invalid host_pub length %d", len(t.HostPubKey))

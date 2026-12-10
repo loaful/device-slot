@@ -229,13 +229,13 @@ func (r Request) Validate() error {
 		return envelope.New(envelope.CodeInvalidInput, "unsupported lend rights version %d", r.RightsVersion)
 	}
 	if !r.Rights.Valid() {
-		return envelope.New(envelope.CodeInvalidInput, "unknown lend rights %q", r.Rights)
+		return envelope.New(envelope.CodeInvalidInput, "unknown lend rights")
 	}
 	if r.TTLSec < int(MinLeaseTTL/time.Second) || r.TTLSec > int(MaxLeaseTTL/time.Second) {
 		return envelope.New(envelope.CodeInvalidInput, "lend request ttl_sec %d outside [%d, %d]", r.TTLSec, int(MinLeaseTTL/time.Second), int(MaxLeaseTTL/time.Second))
 	}
 	if !r.Transport.Valid() {
-		return envelope.New(envelope.CodeInvalidInput, "lend request invalid transport %q", r.Transport)
+		return envelope.New(envelope.CodeInvalidInput, "lend request invalid transport")
 	}
 	if r.AdvisoryCommand != "" {
 		if why := sanitize.CheckSingleLine(r.AdvisoryCommand, 512); why != "" {
@@ -621,10 +621,10 @@ func verifyGrantTicketCommon(grant *Grant, wantType string, callerDataPub []byte
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid or non-fresh data_route_id in grant")
 	}
 	if !grant.EffectiveTransport.Valid() {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport %q in grant", grant.EffectiveTransport)
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport in grant")
 	}
 	if reqTransport != "" && reqTransport != TransportAuto && grant.EffectiveTransport != reqTransport {
-		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "grant effective_transport %q conflicts with requested %q", grant.EffectiveTransport, reqTransport)
+		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "grant effective_transport conflicts with requested transport")
 	}
 	if grant.Ticket == nil {
 		return nil, envelope.New(envelope.CodeTicketInvalid, "grant missing ticket")

@@ -273,13 +273,15 @@ func newWSFrameConn(ws *websocket.Conn) *wsFrameConn {
 
 func (w *wsFrameConn) SetReadLimit(limit int64) { w.ws.SetReadLimit(limit) }
 
-func (w *wsFrameConn) recordCloseErr(err error) {
+func (w *wsFrameConn) sanitizeCloseErr(err error) error {
 	if err == nil {
-		return
+		return nil
 	}
 	if code := websocket.CloseStatus(err); code != -1 {
 		w.closeCode.CompareAndSwap(0, int32(code))
+		return websocket.CloseError{Code: code}
 	}
+	return err
 }
 
 func (w *wsFrameConn) LastCloseCode() int {
@@ -289,8 +291,7 @@ func (w *wsFrameConn) LastCloseCode() int {
 func (w *wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
 	msgType, raw, err := w.ws.Read(ctx)
 	if err != nil {
-		w.recordCloseErr(err)
-		return nil, err
+		return nil, w.sanitizeCloseErr(err)
 	}
 	if msgType != websocket.MessageBinary {
 		return nil, envelope.New(envelope.CodeTicketInvalid, "non-binary tunnel frame")
@@ -301,9 +302,9 @@ func (w *wsFrameConn) ReadMessage(ctx context.Context) ([]byte, error) {
 func (w *wsFrameConn) WriteMessage(ctx context.Context, p []byte) error {
 	err := w.ws.Write(ctx, websocket.MessageBinary, p)
 	if err != nil {
-		w.recordCloseErr(err)
+		return w.sanitizeCloseErr(err)
 	}
-	return err
+	return nil
 }
 
 func (w *wsFrameConn) CloseNow() error { return w.ws.CloseNow() }

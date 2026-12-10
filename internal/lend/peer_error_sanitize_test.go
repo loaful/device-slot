@@ -2,7 +2,10 @@ package lend
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,37 +21,49 @@ import (
 func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.T) {
 	const sentinel = "PEER-ERR-SENTINEL-LEND-4d8a11"
 
-	t.Run("wrapBootstrapErr_strips_ws_close_reason_and_raw_errors", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-			if err != nil {
-				return
-			}
-			_ = ws.Close(websocket.StatusPolicyViolation, sentinel)
-		}))
-		defer srv.Close()
+	t.Run("wrapBootstrapErr_preserves_codes_and_strips_ws_close_reason", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			wsCode   websocket.StatusCode
+			wantCode envelope.Code
+			wantStr  string
+		}{
+			{"policy_violation_stays_binding_failed", websocket.StatusPolicyViolation, envelope.CodeApprovalBindingFailed, "code 1008"},
+			{"going_away_stays_broker_unreachable", websocket.StatusGoingAway, envelope.CodeBrokerUnreachable, "code 1001"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+					if err != nil {
+						return
+					}
+					_ = ws.Close(tc.wsCode, sentinel)
+				}))
+				defer srv.Close()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-		if err != nil {
-			t.Fatalf("dial: %v", err)
-		}
-		defer ws.CloseNow()
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+				if err != nil {
+					t.Fatalf("dial: %v", err)
+				}
+				defer ws.CloseNow()
 
-		_, _, readErr := ws.Read(ctx)
-		if readErr == nil {
-			t.Fatal("expected websocket close error")
-		}
-		wrapped := wrapBootstrapErr("read lend signaling message", readErr)
-		if envelope.As(wrapped).Code != envelope.CodeBrokerUnreachable {
-			t.Fatalf("wrapBootstrapErr(wsClose) code = %q, want %q", envelope.As(wrapped).Code, envelope.CodeBrokerUnreachable)
-		}
-		if !strings.Contains(wrapped.Error(), "code 1008") {
-			t.Fatalf("wrapBootstrapErr(wsClose) = %q, want numeric close code 1008", wrapped.Error())
-		}
-		if strings.Contains(wrapped.Error(), sentinel) {
-			t.Fatalf("wrapBootstrapErr(wsClose) leaked peer sentinel: %q", wrapped.Error())
+				_, _, readErr := ws.Read(ctx)
+				if readErr == nil {
+					t.Fatal("expected websocket close error")
+				}
+				wrapped := wrapBootstrapErr("read lend signaling message", readErr)
+				if envelope.As(wrapped).Code != tc.wantCode {
+					t.Fatalf("wrapBootstrapErr(wsClose) code = %q, want %q", envelope.As(wrapped).Code, tc.wantCode)
+				}
+				if !strings.Contains(wrapped.Error(), tc.wantStr) {
+					t.Fatalf("wrapBootstrapErr(wsClose) = %q, want %q", wrapped.Error(), tc.wantStr)
+				}
+				if strings.Contains(wrapped.Error(), sentinel) {
+					t.Fatalf("wrapBootstrapErr(wsClose) leaked peer sentinel: %q", wrapped.Error())
+				}
+			})
 		}
 
 		rawErr := errors.New("untrusted peer detail: " + sentinel)
@@ -58,6 +73,41 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		}
 		if strings.Contains(wrappedRaw.Error(), sentinel) {
 			t.Fatalf("wrapBootstrapErr(raw) leaked peer sentinel: %q", wrappedRaw.Error())
+		}
+	})
+
+	t.Run("mapLendDialError_strips_broker_handshake_header_text", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close()
+			buf := make([]byte, 2048)
+			_, _ = conn.Read(buf)
+			_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + sentinel + "\r\n\r\n"))
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, resp, rawErr := websocket.Dial(ctx, "ws://"+ln.Addr().String()+"/v1/lend", nil)
+		if rawErr == nil {
+			t.Fatal("expected websocket dial handshake error")
+		}
+		if !strings.Contains(rawErr.Error(), sentinel) {
+			t.Fatalf("expected raw websocket.Dial error to carry broker header sentinel before sanitization, got %q", rawErr.Error())
+		}
+		mapped := mapLendDialError("caller", resp, rawErr, time.Now())
+		if envelope.As(mapped).Code != envelope.CodeBrokerUnreachable {
+			t.Fatalf("mapLendDialError code = %q, want %q", envelope.As(mapped).Code, envelope.CodeBrokerUnreachable)
+		}
+		if strings.Contains(mapped.Error(), sentinel) {
+			t.Fatalf("mapLendDialError leaked broker header sentinel: %q", mapped.Error())
 		}
 	})
 
@@ -104,7 +154,7 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		}
 	})
 
-	t.Run("strict_JSON_and_PathChoose_strip_peer_field_and_value_names", func(t *testing.T) {
+	t.Run("strict_JSON_Request_Grant_and_PathChoose_strip_peer_field_and_value_names", func(t *testing.T) {
 		var dst PathChoose
 		unknownField := []byte(`{"type":"path_choose","v":3,"rid":"r1","path":"relay","attempt":1,"reason":"ice_timeout","` + sentinel + `":1}`)
 		err := decodeStrictJSON(unknownField, &dst)
@@ -138,6 +188,57 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		}
 		if strings.Contains(err.Error(), sentinel) {
 			t.Fatalf("PathChoose.Validate leaked sentinel path: %q", err.Error())
+		}
+
+		pub1, _, _ := ed25519.GenerateKey(rand.Reader)
+		pub2, _, _ := ed25519.GenerateKey(rand.Reader)
+		xPriv, _ := tunnel.GenerateX25519Keypair()
+		baseReq := Request{
+			Type:               msgTypeRequest,
+			Version:            ProtocolVersion,
+			RID:                "aaaaaaaaaaaaaaaaaaaaaa",
+			BrokerID:           "https://broker.example.test/slot",
+			CallerPub:          pub1,
+			RecipientPub:       pub2,
+			CallerDataPub:      xPriv.PublicKey().Bytes(),
+			RightsVersion:      RightsVersion,
+			Rights:             Rights(sentinel),
+			TTLSec:             60,
+			Transport:          TransportAuto,
+			OfferExpiresAtUnix: time.Now().Add(time.Minute).Unix(),
+		}
+		err = baseReq.Validate()
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("Request.Validate(bad rights) = %v, want CodeInvalidInput", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("Request.Validate(bad rights) leaked sentinel: %q", err.Error())
+		}
+
+		baseReq.Rights = RightsInfo
+		baseReq.Transport = TransportMode(sentinel)
+		err = baseReq.Validate()
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("Request.Validate(bad transport) = %v, want CodeInvalidInput", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("Request.Validate(bad transport) leaked sentinel: %q", err.Error())
+		}
+
+		badGrant := &Grant{
+			Type:               msgTypeGrant,
+			Version:            ProtocolVersion,
+			RID:                baseReq.RID,
+			HostPubKey:         pub1,
+			DataRouteID:        "dr-1234567890",
+			EffectiveTransport: TransportMode(sentinel),
+		}
+		_, err = verifyGrantTicketCommon(badGrant, msgTypeGrant, baseReq.CallerDataPub, TransportAuto, time.Now())
+		if err == nil || envelope.As(err).Code != envelope.CodeApprovalBindingFailed {
+			t.Fatalf("verifyGrantTicketCommon(bad transport) = %v, want CodeApprovalBindingFailed", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("verifyGrantTicketCommon leaked sentinel: %q", err.Error())
 		}
 	})
 }

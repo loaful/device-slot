@@ -895,7 +895,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			// - If auto + reachability error: DO NOT switch to relay on our own!
 			//   Keep waiting strictly for Caller's path_choose{relay} or abort on
 			//   /v1/lend loss / absolute deadline (spec §4 rule 2).
-			fbErr, isReach := AsDirectFallbackError(directResErr)
+			_, isReach := AsDirectFallbackError(directResErr)
 			if effTransport == TransportDirect || !isReach {
 				cancelSig()
 				cause := tunnel.CausePathNegotiationLost
@@ -903,11 +903,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 					cause = tunnel.CauseExpired
 				}
 				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
-				retErr := directResErr
-				if isReach {
-					retErr = envelope.New(envelope.CodeBrokerUnreachable, "direct transport unreachable (%s)", fbErr.Reason)
-				}
-				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, OwnerAttribution: &attr}, retErr
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, OwnerAttribution: &attr}, directResErr
 			}
 			// Disable directDoneCh in select and wait solely for chooseCh / sigLostCh / waitCtx.
 			directDoneCh = nil

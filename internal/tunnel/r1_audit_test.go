@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -148,6 +149,7 @@ func TestR1AuditContracts(t *testing.T) {
 			[]byte(`{"type":"challenge","nonce":"a","attempt":1,"` + sentinel + `":true}`),
 			[]byte(`{"` + sentinel + `":1,"` + sentinel + `":2}`),
 			[]byte(`{"type":"` + sentinel + `"}`),
+			[]byte(`{"type":"` + sentinel + `","attribution":{}}`),
 			[]byte(`{"type":"owner_revoked","lease_id":"sl-1","fence":1,"cause":"` + sentinel + `"}`),
 			[]byte(`{"type":"progress","phase":"` + sentinel + `"}`),
 		}
@@ -159,6 +161,78 @@ func TestR1AuditContracts(t *testing.T) {
 			if strings.Contains(err.Error(), sentinel) {
 				t.Fatalf("case %d: decodeCtlMessage leaked peer sentinel: %q", i, err.Error())
 			}
+		}
+
+		// Broker data dialer must strip untrusted broker handshake header values.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close()
+			buf := make([]byte, 2048)
+			_, _ = conn.Read(buf)
+			_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + sentinel + "\r\n\r\n"))
+		}()
+		dialer, err := NewBrokerDataDialer("http://"+ln.Addr().String(), nil)
+		if err != nil {
+			t.Fatalf("NewBrokerDataDialer: %v", err)
+		}
+		dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer dcancel()
+		if _, derr := dialer(dctx, "sl-1", ChannelData, "caller"); derr == nil {
+			t.Fatal("expected broker data dial handshake error")
+		} else {
+			if envelope.As(derr).Code != envelope.CodeBrokerUnreachable {
+				t.Fatalf("dialer err code = %q, want %q", envelope.As(derr).Code, envelope.CodeBrokerUnreachable)
+			}
+			if strings.Contains(derr.Error(), sentinel) {
+				t.Fatalf("NewBrokerDataDialer leaked broker header sentinel: %q", derr.Error())
+			}
+		}
+
+		// Post-handshake wsFrameConn reads must strip peer close reason while
+		// preserving numeric close status.
+		closeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, werr := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if werr != nil {
+				return
+			}
+			_ = ws.Close(websocket.StatusCode(4002), sentinel)
+		}))
+		defer closeSrv.Close()
+		ws, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(closeSrv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial closeSrv: %v", err)
+		}
+		defer ws.CloseNow()
+		fc := newWSFrameConn(ws)
+		if _, rerr := fc.ReadMessage(dctx); rerr == nil {
+			t.Fatal("expected wsFrameConn close error")
+		} else {
+			if websocket.CloseStatus(rerr) != websocket.StatusCode(4002) || fc.LastCloseCode() != 4002 {
+				t.Fatalf("wsFrameConn lost close code: status=%d last=%d", websocket.CloseStatus(rerr), fc.LastCloseCode())
+			}
+			if strings.Contains(rerr.Error(), sentinel) {
+				t.Fatalf("wsFrameConn.ReadMessage leaked close reason sentinel: %q", rerr.Error())
+			}
+		}
+
+		// Ticket and PathAttribution validation must strip untrusted peer field text.
+		if terr := validateTicketFields(&Ticket{LeaseID: "bad " + sentinel}); terr == nil || strings.Contains(terr.Error(), sentinel) {
+			t.Fatalf("validateTicketFields leaked sentinel or returned nil: %v", terr)
+		}
+		badAttr := PathAttribution{
+			SelectedPair:   SelectedPairAttribution{LocalType: CandidateType(sentinel), RemoteType: CandidateTypeHost, Family: AddrFamilyIPv4},
+			FallbackReason: FallbackReason(sentinel),
+		}
+		if aerr := badAttr.Validate(); aerr == nil || strings.Contains(aerr.Error(), sentinel) {
+			t.Fatalf("PathAttribution.Validate leaked sentinel or returned nil: %v", aerr)
 		}
 	})
 }

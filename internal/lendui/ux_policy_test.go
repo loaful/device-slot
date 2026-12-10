@@ -3,6 +3,7 @@ package lendui_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os/exec"
 	"path/filepath"
@@ -299,8 +300,15 @@ func TestLendUIUnattendedPreGrantPickerPolicy(t *testing.T) {
 		defer reqCancel()
 		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.Origin()+"/api/state?wait_version="+jsonNumber(snap.Version), nil)
 		req.Header.Set(lendui.HeaderSessionToken, tok)
-		if resp, derr := client.Do(req); derr == nil {
+		resp, derr := client.Do(req)
+		if resp != nil {
 			resp.Body.Close()
+		}
+		if !errors.Is(derr, context.DeadlineExceeded) {
+			t.Fatalf("mid-poll disconnect err = %v, want context.DeadlineExceeded", derr)
+		}
+		if disconnectDur := time.Since(pollStart); disconnectDur < 95*time.Millisecond {
+			t.Fatalf("expected second long-poll to stay open until ~120ms client cancel, returned in %v", disconnectDur)
 		}
 
 		// After mid-poll disconnect at ~120ms, cancel must fire ~240ms from pollStart (NOT 120ms+240ms = 360ms).

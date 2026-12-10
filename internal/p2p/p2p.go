@@ -1674,7 +1674,7 @@ func classifyQUICError(
 		return parentCtx.Err()
 	}
 	if pktConn.Aborted() || errors.Is(err, errPairAborted) {
-		return rec.fallbackError(FailureICEPairAborted, err)
+		return rec.fallbackError(FailureICEPairAborted, sanitizeQUICError(err))
 	}
 	var idleErr *quic.IdleTimeoutError
 	var netErr net.Error
@@ -1717,7 +1717,7 @@ func classifyLaneHandshakeError(
 		return parentCtx.Err()
 	}
 	if pktConn.Aborted() || errors.Is(err, errPairAborted) {
-		return rec.fallbackError(FailureICEPairAborted, err)
+		return rec.fallbackError(FailureICEPairAborted, sanitizeQUICError(err))
 	}
 	return rec.fallbackError(FailureLaneHandshakeFailed, sanitizeQUICError(err))
 }

@@ -422,7 +422,19 @@ func mapLendDialError(role string, resp *http.Response, err error, now time.Time
 			return envelope.New(envelope.CodeInvalidInput, "broker rejected lend %s query (status 400)", role)
 		}
 	}
-	return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: %v", role, err)
+	if errors.Is(err, errRedirectsDisabled) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: redirects are disabled", role)
+	}
+	if resp != nil && resp.StatusCode > 0 {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: unexpected broker status %d", role, resp.StatusCode)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: timed out", role)
+	}
+	if errors.Is(err, context.Canceled) {
+		return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: cancelled", role)
+	}
+	return envelope.New(envelope.CodeBrokerUnreachable, "dial lend %s: broker unreachable", role)
 }
 
 // ProviderDecision is the owner's decision after reviewing a verified Request.
@@ -1696,11 +1708,14 @@ func wrapBootstrapErr(phase string, err error) error {
 	if errors.As(err, &envErr) {
 		return envErr
 	}
-	if code := websocket.CloseStatus(err); code != -1 {
-		return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
-	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return envelope.New(envelope.CodeBrokerUnreachable, "%s: connection closed", phase)
+	}
+	if code := websocket.CloseStatus(err); code != -1 {
+		if code == websocket.StatusNormalClosure || code == websocket.StatusGoingAway {
+			return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
+		}
+		return envelope.New(envelope.CodeApprovalBindingFailed, "%s: websocket closed (code %d)", phase, int(code))
 	}
 	var alertErr tls.AlertError
 	if errors.As(err, &alertErr) {

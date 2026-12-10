@@ -232,4 +232,14 @@ func TestSanitizeQUICErrorPreservesCodesAndCryptoAlerts(t *testing.T) {
 	if !errors.Is(sanCrypto, net.ErrClosed) {
 		t.Fatalf("sanitizeQUICError(TransportError) lost net.ErrClosed unwrap")
 	}
+
+	// Local TransportError without ErrorMessage (e.g. from local TLS verifier)
+	// MUST stay intact so callers preserve any wrapped cause.
+	localTr := &quic.TransportError{
+		Remote:    false,
+		ErrorCode: 0x0100 + 42,
+	}
+	if got := sanitizeQUICError(localTr); got != localTr {
+		t.Fatalf("sanitizeQUICError(local TransportError) = %#v, want original untouched instance", got)
+	}
 }

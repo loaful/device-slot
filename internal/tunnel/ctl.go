@@ -187,7 +187,7 @@ func decodeCtlMessage(raw []byte) (CtlMessage, error) {
 
 func validateCtlMessage(msg CtlMessage) error {
 	if msg.Type != CtlTypeAttribution && msg.Attribution != nil {
-		return envelope.New(envelope.CodeTicketInvalid, "unexpected attribution payload on ctl %s message", msg.Type)
+		return envelope.New(envelope.CodeTicketInvalid, "unexpected attribution payload on ctl message")
 	}
 	switch msg.Type {
 	case CtlTypeChallenge, CtlTypeAck:

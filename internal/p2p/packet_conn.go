@@ -220,11 +220,14 @@ func sanitizeQUICError(err error) error {
 	}
 	var trErr *quic.TransportError
 	if errors.As(err, &trErr) {
-		return &quic.TransportError{
-			Remote:    trErr.Remote,
-			FrameType: trErr.FrameType,
-			ErrorCode: trErr.ErrorCode,
+		if trErr.Remote || trErr.ErrorMessage != "" {
+			return &quic.TransportError{
+				Remote:    trErr.Remote,
+				FrameType: trErr.FrameType,
+				ErrorCode: trErr.ErrorCode,
+			}
 		}
+		return err
 	}
 	return err
 }

@@ -97,9 +97,21 @@ func NewBrokerDataDialer(brokerBaseURL string, httpClient *http.Client) (DataCha
 			HTTPClient:      httpClient,
 			CompressionMode: websocket.CompressionDisabled,
 		}
-		ws, _, err := websocket.Dial(ctx, endpoint, opts)
+		ws, resp, err := websocket.Dial(ctx, endpoint, opts)
 		if err != nil {
-			return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial broker data channel %s: %v", channel, err)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if resp != nil && resp.StatusCode > 0 {
+				return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial broker data channel %s: unexpected broker status %d", channel, resp.StatusCode)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial broker data channel %s: timed out", channel)
+			}
+			if errors.Is(err, context.Canceled) {
+				return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial broker data channel %s: cancelled", channel)
+			}
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial broker data channel %s: broker unreachable", channel)
 		}
 		ws.SetReadLimit(maxWireMessageSize)
 		return ws, nil
