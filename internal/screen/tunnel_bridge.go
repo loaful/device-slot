@@ -893,33 +893,278 @@ func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord) (delivered, dropped 
 	return delivered, dropped
 }
 
-func roundTripProxyAck(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, ctrl *ControlMessage, in *InputMessage) (AckMessage, error) {
+// sendProxyRequest assigns the next wire id, registers its ack waiter, and
+// writes the record inside one laneWriteMu critical section, so wire
+// RecordInput ids strictly increase in lane write order across every local
+// connection (docs/screen-wire.md §4.3; the host rejects a smaller id with
+// invalid_input). Lock order: laneWriteMu -> muxMu, then laneMu, never nested.
+func sendProxyRequest(p *RemoteProxy, lane *tunnel.ScreenLane, ctrl *ControlMessage, in *InputMessage) (<-chan AckMessage, error) {
 	ch := make(chan AckMessage, 1)
+	p.laneWriteMu.Lock()
+	defer p.laneWriteMu.Unlock()
+
 	p.muxMu.Lock()
 	p.nextReq++
 	key := p.nextReq
 	p.waits[key] = ch
 	p.muxMu.Unlock()
 
-	var err error
+	var (
+		raw []byte
+		err error
+	)
 	if ctrl != nil {
-		ctrl.Nonce = key
-		err = writeProxyRemoteInput(p, lane, RecordControl, ctrl)
+		c := *ctrl
+		c.Nonce = key
+		raw, err = encodeJSONRecordBytes(RecordControl, c)
 	} else {
-		in.ID = key
-		err = writeProxyRemoteInput(p, lane, RecordInput, in)
+		msg := *in
+		msg.ID = key
+		p.laneMu.Lock()
+		if p.pacer != nil {
+			if seq := p.pacer.TakePiggyback(); seq > 0 {
+				msg.CreditSeq = seq
+			}
+		}
+		p.laneMu.Unlock()
+		raw, err = encodeJSONRecordBytes(RecordInput, msg)
+	}
+	if err == nil {
+		_, err = lane.Input.Write(raw)
 	}
 	if err != nil {
 		p.muxMu.Lock()
 		delete(p.waits, key)
 		p.muxMu.Unlock()
-		return AckMessage{}, err
+		return nil, err
 	}
+	return ch, nil
+}
+
+const (
+	// proxyPendingCap bounds the items one local connection may queue ahead
+	// of its lane sender; the local reader blocks when it is full.
+	proxyPendingCap = 256
+	// proxyInflightCap bounds the requests written to the lane whose acks the
+	// connection's responder has not delivered yet.
+	proxyInflightCap = 256
+	// proxyAckDrainTimeout bounds how long a closing connection keeps
+	// delivering acks for requests already written to the lane.
+	proxyAckDrainTimeout = 5 * time.Second
+)
+
+type proxyItemKind uint8
+
+const (
+	proxyItemInput proxyItemKind = iota
+	proxyItemEcho
+	// proxyItemCoalesced is a queued move superseded by a later move for the
+	// same (pointer_id, epoch); it is acked locally and never sent.
+	proxyItemCoalesced
+)
+
+type proxyItem struct {
+	kind   proxyItemKind
+	origID uint64 // local RecordInput.id, or local echo nonce
+	in     InputMessage
+	lane   *tunnel.ScreenLane
+}
+
+func isProxyMove(it proxyItem) bool {
+	return it.kind == proxyItemInput && it.in.Op == "touch" && it.in.Action == "move"
+}
+
+// proxyInputQueue orders one local connection's inputs and echoes between its
+// reader and its single lane sender, coalescing touch moves that pile up
+// while the sender is busy.
+type proxyInputQueue struct {
+	mu     sync.Mutex
+	items  []proxyItem
+	closed bool
+	wake   chan struct{} // sender: items available or closed
+	space  chan struct{} // reader: room freed or closed
+}
+
+func newProxyInputQueue() *proxyInputQueue {
+	return &proxyInputQueue{wake: make(chan struct{}, 1), space: make(chan struct{}, 1)}
+}
+
+func signalProxyQueue(ch chan struct{}) {
 	select {
-	case ack := <-ch:
-		return ack, nil
-	case <-ctx.Done():
-		return AckMessage{}, ctx.Err()
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+var errProxyQueueClosed = envelope.New(envelope.CodeSlotOffline, "screen connection input queue closed")
+
+// push appends it in arrival order. A touch move supersedes the newest
+// still-pending sendable item when that item is a move for the same
+// (pointer_id, epoch): no reliable event can sit between them, because any
+// reliable event would itself be the newest sendable item.
+func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return errProxyQueueClosed
+		}
+		if len(q.items) < proxyPendingCap {
+			if isProxyMove(it) {
+				for j := len(q.items) - 1; j >= 0; j-- {
+					prev := q.items[j]
+					if prev.kind == proxyItemCoalesced {
+						continue
+					}
+					if isProxyMove(prev) && prev.in.PointerID == it.in.PointerID && prev.in.Epoch == it.in.Epoch {
+						q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+					}
+					break
+				}
+			}
+			q.items = append(q.items, it)
+			q.mu.Unlock()
+			signalProxyQueue(q.wake)
+			return nil
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.space:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// pop returns the oldest item; ok is false once the queue is closed and
+// drained, or ctx ends.
+func (q *proxyInputQueue) pop(ctx context.Context) (proxyItem, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			it := q.items[0]
+			q.items[0] = proxyItem{}
+			q.items = q.items[1:]
+			q.mu.Unlock()
+			signalProxyQueue(q.space)
+			return it, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return proxyItem{}, false
+		}
+		select {
+		case <-q.wake:
+		case <-ctx.Done():
+			return proxyItem{}, false
+		}
+	}
+}
+
+// close stops new pushes; the sender still drains what is queued.
+func (q *proxyInputQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	signalProxyQueue(q.wake)
+	signalProxyQueue(q.space)
+}
+
+// abort stops new pushes and discards what is queued.
+func (q *proxyInputQueue) abort() {
+	q.mu.Lock()
+	q.closed = true
+	q.items = nil
+	q.mu.Unlock()
+	signalProxyQueue(q.wake)
+	signalProxyQueue(q.space)
+}
+
+// proxyInflight is one request whose ack the responder owes the local
+// connection, in the order the connection queued it.
+type proxyInflight struct {
+	origID uint64
+	echo   bool
+	ch     <-chan AckMessage
+	ack    *AckMessage // already resolved (coalesced move)
+}
+
+// runProxyInputSender is the only writer of one local connection's inputs and
+// echoes to the lane. It keeps draining queued items after the connection's
+// reader stops (so a quick down/up/close still reaches the host) and exits
+// when the queue is closed and empty, the proxy closes, or a lane write fails.
+func runProxyInputSender(p *RemoteProxy, q *proxyInputQueue, inflight chan<- proxyInflight, writeMu *sync.Mutex, conn net.Conn) {
+	defer close(inflight)
+	for {
+		it, ok := q.pop(p.ctx)
+		if !ok {
+			return
+		}
+		var fl proxyInflight
+		switch it.kind {
+		case proxyItemCoalesced:
+			fl = proxyInflight{origID: it.origID, ack: &AckMessage{OK: true, Coalesced: true}}
+		case proxyItemEcho:
+			ch, err := sendProxyRequest(p, it.lane, &ControlMessage{Op: "echo"}, nil)
+			if err != nil {
+				failProxyConn(q, writeMu, conn, "remote echo failed")
+				return
+			}
+			fl = proxyInflight{origID: it.origID, echo: true, ch: ch}
+		default:
+			ch, err := sendProxyRequest(p, it.lane, nil, &it.in)
+			if err != nil {
+				failProxyConn(q, writeMu, conn, "write remote input failed")
+				return
+			}
+			fl = proxyInflight{origID: it.origID, ch: ch}
+		}
+		select {
+		case inflight <- fl:
+		case <-p.ctx.Done():
+			return
+		}
+	}
+}
+
+func failProxyConn(q *proxyInputQueue, writeMu *sync.Mutex, conn net.Conn, msg string) {
+	q.abort()
+	writeConnEndErr(writeMu, conn, envelope.CodeSlotOffline, msg)
+	_ = conn.Close()
+}
+
+// runProxyAckResponder delivers acks to the local connection in the order the
+// connection queued its requests, rewriting wire ids back to local ids. After
+// a local write failure or ctx end it only drains inflight so the sender
+// never blocks on it.
+func runProxyAckResponder(ctx context.Context, p *RemoteProxy, inflight <-chan proxyInflight, writeMu *sync.Mutex, conn net.Conn, clientEpoch uint32) {
+	dead := false
+	for fl := range inflight {
+		if dead {
+			continue
+		}
+		var ack AckMessage
+		if fl.ack != nil {
+			ack = *fl.ack
+		} else {
+			select {
+			case ack = <-fl.ch:
+			case <-ctx.Done():
+				dead = true
+				continue
+			}
+		}
+		syncProxyHello(p, writeMu, conn, &clientEpoch)
+		if fl.echo {
+			ack.EchoNonce = fl.origID
+		} else {
+			ack.ID, ack.EchoNonce = fl.origID, 0
+		}
+		if writeConnJSON(writeMu, conn, RecordAck, ack) != nil {
+			dead = true
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -966,10 +1211,25 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 	if writeConnJSON(&writeMu, conn, RecordHello, hello) != nil {
 		return
 	}
-	clientEpoch := hello.Epoch
-
 	connCtx, connCancel := context.WithCancel(p.ctx)
 	defer connCancel()
+
+	// Inputs and echoes never wait for a WAN round trip on this reader: the
+	// sender writes them to the lane in order and the responder returns their
+	// acks in the same order as they arrive.
+	queue := newProxyInputQueue()
+	inflight := make(chan proxyInflight, proxyInflightCap)
+	respCtx, respCancel := context.WithCancel(p.ctx)
+	defer respCancel()
+	senderDone, responderDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		runProxyInputSender(p, queue, inflight, &writeMu, conn)
+	}()
+	go func() {
+		defer close(responderDone)
+		runProxyAckResponder(respCtx, p, inflight, &writeMu, conn, hello.Epoch)
+	}()
 
 	var (
 		localSub chan RawRecord
@@ -1008,6 +1268,10 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 		}
 	}
 	defer func() {
+		// release_inputs must follow every input this connection queued, so
+		// wait for the sender to finish writing them to the lane first.
+		queue.close()
+		<-senderDone
 		stopSub()
 		if hadInput {
 			p.laneMu.Lock()
@@ -1016,6 +1280,14 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			if curLane != nil {
 				_ = writeProxyRemoteInput(p, curLane, RecordControl, ControlMessage{Op: "release_inputs"})
 			}
+		}
+		drain := time.NewTimer(proxyAckDrainTimeout)
+		defer drain.Stop()
+		select {
+		case <-responderDone:
+		case <-drain.C:
+			respCancel()
+			<-responderDone
 		}
 	}()
 
@@ -1046,14 +1318,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			}
 			switch ctrl.Op {
 			case "echo":
-				ack, werr := roundTripProxyAck(p, connCtx, lane, &ControlMessage{Op: "echo"}, nil)
-				if werr != nil {
-					writeConnEndErr(&writeMu, conn, envelope.CodeSlotOffline, "remote echo failed")
-					return
-				}
-				syncProxyHello(p, &writeMu, conn, &clientEpoch)
-				ack.EchoNonce = ctrl.Nonce
-				if writeConnJSON(&writeMu, conn, RecordAck, ack) != nil {
+				if queue.push(connCtx, proxyItem{kind: proxyItemEcho, origID: ctrl.Nonce, lane: lane}) != nil {
 					return
 				}
 
@@ -1136,23 +1401,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				continue
 			}
 			hadInput = true
-			origID := in.ID
-			p.laneMu.Lock()
-			if p.pacer != nil {
-				if seq := p.pacer.TakePiggyback(); seq > 0 {
-					in.CreditSeq = seq
-				}
-			}
-			p.laneMu.Unlock()
-
-			ack, werr := roundTripProxyAck(p, connCtx, lane, nil, &in)
-			if werr != nil {
-				writeConnEndErr(&writeMu, conn, envelope.CodeSlotOffline, "write remote input failed")
-				return
-			}
-			syncProxyHello(p, &writeMu, conn, &clientEpoch)
-			ack.ID = origID
-			if writeConnJSON(&writeMu, conn, RecordAck, ack) != nil {
+			if queue.push(connCtx, proxyItem{kind: proxyItemInput, origID: in.ID, in: in, lane: lane}) != nil {
 				return
 			}
 
