@@ -24,8 +24,13 @@ const (
 	// ControlSocketFilename is the fixed socket filename inside each
 	// owner-private `/tmp/ds-*` directory.
 	ControlSocketFilename = "c.sock"
+	// ControlOwnerFilename is the 0600 marker inside `/tmp/ds-*` binding that
+	// temp dir to one exact lease or rid so spoofed pointers can never redirect
+	// dialing or cleanup onto another active control socket.
+	ControlOwnerFilename = "id"
 
 	maxControlPointerBytes = 1024
+	maxControlOwnerBytes   = 128
 	maxControlUnixPath     = 103
 )
 
@@ -45,6 +50,12 @@ type ControlPointer struct {
 // BorrowControlDir returns <stateDir>/bctl.
 func BorrowControlDir(stateDir string) string { return filepath.Join(stateDir, "bctl") }
 
+// LegacyBorrowControlSocket returns the pre-v0.7.1 direct socket path
+// <stateDir>/bctl/<leaseID>.sock.
+func LegacyBorrowControlSocket(stateDir, leaseID string) string {
+	return filepath.Join(BorrowControlDir(stateDir), leaseID+".sock")
+}
+
 // LeaseControlPointerFile returns <stateDir>/ctl/<leaseID>.json.
 func LeaseControlPointerFile(stateDir, leaseID string) string {
 	return filepath.Join(ControlSocketDir(stateDir), leaseID+".json")
@@ -60,12 +71,90 @@ func BorrowControlPointerFile(stateDir, leaseID string) string {
 	return filepath.Join(BorrowControlDir(stateDir), leaseID+".json")
 }
 
+// ControlOwnerTagLease returns the owner-binding marker stored in `/tmp/ds-ctl-*/id` for a lease control server.
+func ControlOwnerTagLease(leaseID string) string { return "lease:" + leaseID }
+
+// ControlOwnerTagRID returns the owner-binding marker stored in `/tmp/ds-ctl-*/id` for a RID reopen server.
+func ControlOwnerTagRID(rid string) string { return "rid:" + rid }
+
+// ControlOwnerTagBorrow returns the owner-binding marker stored in `/tmp/ds-bctl-*/id` for a borrow control server.
+func ControlOwnerTagBorrow(leaseID string) string { return "bctl:" + leaseID }
+
+func ownerTagFor(wantLeaseID, wantRID, tempPrefix string) string {
+	if wantRID != "" {
+		return ControlOwnerTagRID(wantRID)
+	}
+	if tempPrefix == BorrowControlTempPrefix {
+		return ControlOwnerTagBorrow(wantLeaseID)
+	}
+	return ControlOwnerTagLease(wantLeaseID)
+}
+
 func isOwnedByCurrentUID(fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
 		return false
 	}
 	return int(st.Uid) == os.Geteuid()
+}
+
+// WriteControlOwnerMarker writes the 0600 owner-binding marker inside a freshly
+// created `/tmp/ds-*` directory.
+func WriteControlOwnerMarker(tmpDir, ownerTag string) error {
+	if ownerTag == "" || len(ownerTag) > maxControlOwnerBytes {
+		return envelope.New(envelope.CodeInvalidInput, "invalid control owner tag")
+	}
+	markerPath := filepath.Join(tmpDir, ControlOwnerFilename)
+	f, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "create control owner marker %s: %v", markerPath, err)
+	}
+	if _, err := f.WriteString(ownerTag); err != nil {
+		_ = f.Close()
+		_ = os.Remove(markerPath)
+		return envelope.New(envelope.CodeInternal, "write control owner marker %s: %v", markerPath, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(markerPath)
+		return envelope.New(envelope.CodeInternal, "chmod control owner marker %s: %v", markerPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(markerPath)
+		return envelope.New(envelope.CodeInternal, "close control owner marker %s: %v", markerPath, err)
+	}
+	return nil
+}
+
+func verifyControlOwnerMarker(tmpDir, wantOwnerTag string) error {
+	markerPath := filepath.Join(tmpDir, ControlOwnerFilename)
+	mfi, err := os.Lstat(markerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrControlSocketMissing
+		}
+		return envelope.New(envelope.CodeInternal, "stat control owner marker %s: %v", markerPath, err)
+	}
+	if mfi.Mode()&os.ModeSymlink != 0 || !mfi.Mode().IsRegular() || !isOwnedByCurrentUID(mfi) || mfi.Mode().Perm() != 0o600 {
+		return envelope.New(envelope.CodeInvalidInput, "control owner marker %s failed ownership or permission check", markerPath)
+	}
+	f, err := os.OpenFile(markerPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return envelope.New(envelope.CodeInvalidInput, "control owner marker %s must not be a symlink", markerPath)
+		}
+		return err
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil || !ffi.Mode().IsRegular() || !isOwnedByCurrentUID(ffi) || ffi.Mode().Perm() != 0o600 || ffi.Size() <= 0 || ffi.Size() > maxControlOwnerBytes {
+		return envelope.New(envelope.CodeInvalidInput, "control owner marker %s failed verification", markerPath)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxControlOwnerBytes+1))
+	if err != nil || string(raw) != wantOwnerTag {
+		return envelope.New(envelope.CodeInvalidInput, "control owner marker %s mismatch", markerPath)
+	}
+	return nil
 }
 
 // ValidateControlTempSocketPath verifies sockPath has the exact canonical form
@@ -122,11 +211,27 @@ func validateControlPointerDir(dir string) error {
 	return nil
 }
 
-func readValidatedControlPointer(dir, ptrPath, wantLeaseID, wantRID, tempPrefix string) (sockPath, tmpDir string, err error) {
+// openValidatedControlRoot verifies dir is a real 0700 non-symlink directory
+// owned by the current UID and returns an *os.Root confined to that directory.
+func openValidatedControlRoot(dir string) (*os.Root, error) {
 	if err := validateControlPointerDir(dir); err != nil {
-		return "", "", err
+		return nil, err
 	}
-	pfi, err := os.Lstat(ptrPath)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	// Re-check dir after opening root to narrow any symlink-swap window.
+	if err := validateControlPointerDir(dir); err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func readValidatedControlPointerInRoot(root *os.Root, dir, filename, wantLeaseID, wantRID, tempPrefix string) (sockPath, tmpDir string, err error) {
+	ptrPath := filepath.Join(dir, filename)
+	pfi, err := root.Lstat(filename)
 	if err != nil {
 		return "", "", err
 	}
@@ -143,7 +248,7 @@ func readValidatedControlPointer(dir, ptrPath, wantLeaseID, wantRID, tempPrefix 
 		return "", "", envelope.New(envelope.CodeInvalidInput, "control pointer %s has invalid size %d", ptrPath, pfi.Size())
 	}
 
-	f, err := os.OpenFile(ptrPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return "", "", envelope.New(envelope.CodeInvalidInput, "control pointer %s must not be a symlink", ptrPath)
@@ -199,9 +304,9 @@ func readValidatedControlPointer(dir, ptrPath, wantLeaseID, wantRID, tempPrefix 
 }
 
 // ValidateControlSocketTarget checks that tmpDir is a 0700 non-symlink directory
-// owned by the current UID and sockPath is a 0600 non-symlink Unix socket owned
-// by the current UID inside tmpDir.
-func ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix string) error {
+// owned by the current UID, contains a 0600 owner marker matching wantOwnerTag,
+// and sockPath is a 0600 non-symlink Unix socket owned by the current UID.
+func ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix, wantOwnerTag string) error {
 	expectedDir, err := ValidateControlTempSocketPath(sockPath, tempPrefix)
 	if err != nil {
 		return err
@@ -225,6 +330,11 @@ func ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix string) error {
 	if dfi.Mode().Perm() != 0o700 {
 		return envelope.New(envelope.CodeInvalidInput, "control socket dir %s has mode %04o, want 0700", tmpDir, dfi.Mode().Perm())
 	}
+	if wantOwnerTag != "" {
+		if err := verifyControlOwnerMarker(tmpDir, wantOwnerTag); err != nil {
+			return err
+		}
+	}
 	sfi, err := os.Lstat(sockPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -244,24 +354,61 @@ func ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix string) error {
 	return nil
 }
 
-// ResolveControlPointer validates dir, ptrPath, JSON contents, expected ID,
-// temp socket path, temp dir permissions/ownership, and socket permissions/ownership.
-// It returns os.ErrNotExist when dir or ptrPath is absent, ErrControlSocketMissing
-// when a valid pointer references a gone socket, or an envelope error on security
-// or validation failure.
-func ResolveControlPointer(dir, ptrPath, wantLeaseID, wantRID, tempPrefix string) (string, error) {
-	sockPath, tmpDir, err := readValidatedControlPointer(dir, ptrPath, wantLeaseID, wantRID, tempPrefix)
+// resolveLegacyDirectSocket checks a pre-v0.7.1 direct socket entry inside an
+// already-validated root directory so an upgraded CLI can still control live
+// workers started by an older binary.
+func resolveLegacyDirectSocket(root *os.Root, dir, legacyName string) (string, error) {
+	if legacyName == "" {
+		return "", os.ErrNotExist
+	}
+	sfi, err := root.Lstat(legacyName)
 	if err != nil {
 		return "", err
 	}
-	if err := ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix); err != nil {
+	full := filepath.Join(dir, legacyName)
+	if sfi.Mode()&os.ModeSymlink != 0 || sfi.Mode()&os.ModeSocket == 0 {
+		return "", envelope.New(envelope.CodeInvalidInput, "legacy control path %s must be a non-symlink unix socket", full)
+	}
+	if !isOwnedByCurrentUID(sfi) {
+		return "", envelope.New(envelope.CodeInvalidInput, "legacy control socket %s is not owned by current user", full)
+	}
+	if sfi.Mode().Perm() != 0o600 {
+		return "", envelope.New(envelope.CodeInvalidInput, "legacy control socket %s has mode %04o, want 0600", full, sfi.Mode().Perm())
+	}
+	return full, nil
+}
+
+// ResolveControlPointer validates dir, ptrPath, JSON contents, expected ID,
+// temp socket path, temp dir permissions/ownership/owner marker, and socket
+// permissions/ownership. When ptrPath is absent (os.ErrNotExist) and
+// legacyName is non-empty, it falls back to validating that legacy direct socket.
+func ResolveControlPointer(dir, ptrPath, legacyName, wantLeaseID, wantRID, tempPrefix string) (string, error) {
+	root, err := openValidatedControlRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	sockPath, tmpDir, err := readValidatedControlPointerInRoot(root, dir, filepath.Base(ptrPath), wantLeaseID, wantRID, tempPrefix)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && legacyName != "" {
+			if legacyPath, lerr := resolveLegacyDirectSocket(root, dir, legacyName); lerr == nil {
+				return legacyPath, nil
+			} else if !errors.Is(lerr, os.ErrNotExist) {
+				return "", lerr
+			}
+		}
+		return "", err
+	}
+	if err := ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix, ownerTagFor(wantLeaseID, wantRID, tempPrefix)); err != nil {
 		return "", err
 	}
 	return sockPath, nil
 }
 
 // ResolveLeaseControlSocket resolves and validates the active AF_UNIX control
-// socket for leaseID under <stateDir>/ctl/<leaseID>.json.
+// socket for leaseID under <stateDir>/ctl/<leaseID>.json (falling back to
+// legacy <leaseID>.sock only when the .json pointer does not exist).
 func ResolveLeaseControlSocket(stateDir, leaseID string) (string, error) {
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
 		return "", envelope.New(envelope.CodeInvalidInput, "invalid lease id %q", leaseID)
@@ -269,6 +416,7 @@ func ResolveLeaseControlSocket(stateDir, leaseID string) (string, error) {
 	return ResolveControlPointer(
 		ControlSocketDir(stateDir),
 		LeaseControlPointerFile(stateDir, leaseID),
+		leaseID+".sock",
 		leaseID,
 		"",
 		ControlTempPrefix,
@@ -276,7 +424,8 @@ func ResolveLeaseControlSocket(stateDir, leaseID string) (string, error) {
 }
 
 // ResolveRIDReopenSocket resolves and validates the active AF_UNIX RID reopen
-// socket for rid under <stateDir>/ctl/r-<rid>.json.
+// socket for rid under <stateDir>/ctl/r-<rid>.json (falling back to legacy
+// RIDReopenSocket only when the .json pointer does not exist).
 func ResolveRIDReopenSocket(stateDir, rid string) (string, error) {
 	if !isValidControlRIDHex(rid) {
 		return "", envelope.New(envelope.CodeInvalidInput, "invalid rid %q", rid)
@@ -284,6 +433,7 @@ func ResolveRIDReopenSocket(stateDir, rid string) (string, error) {
 	return ResolveControlPointer(
 		ControlSocketDir(stateDir),
 		RIDReopenPointerFile(stateDir, rid),
+		filepath.Base(RIDReopenSocket(stateDir, rid)),
 		"",
 		rid,
 		ControlTempPrefix,
@@ -291,7 +441,8 @@ func ResolveRIDReopenSocket(stateDir, rid string) (string, error) {
 }
 
 // ResolveBorrowControlSocket resolves and validates the active AF_UNIX borrow
-// control socket for leaseID under <stateDir>/bctl/<leaseID>.json.
+// control socket for leaseID under <stateDir>/bctl/<leaseID>.json (falling back
+// to legacy <leaseID>.sock only when the .json pointer does not exist).
 func ResolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
 		return "", envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
@@ -299,6 +450,7 @@ func ResolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
 	return ResolveControlPointer(
 		BorrowControlDir(stateDir),
 		BorrowControlPointerFile(stateDir, leaseID),
+		leaseID+".sock",
 		leaseID,
 		"",
 		BorrowControlTempPrefix,
@@ -319,9 +471,13 @@ func isValidControlRIDHex(rid string) bool {
 }
 
 // RemoveValidatedControlTempDir safely removes a validated owner-private
-// `/tmp/<tempPrefix><rand>` directory and its single non-symlink `c.sock`
-// socket. It never unlinks arbitrary files or non-matching paths.
-func RemoveValidatedControlTempDir(tmpDir, tempPrefix string) {
+// `/tmp/<tempPrefix><rand>` directory and its `c.sock` + `id` marker ONLY when
+// `id` matches wantOwnerTag. It never unlinks arbitrary files or another
+// generation's live socket.
+func RemoveValidatedControlTempDir(tmpDir, tempPrefix, wantOwnerTag string) {
+	if wantOwnerTag == "" {
+		return
+	}
 	sockPath := filepath.Join(tmpDir, ControlSocketFilename)
 	expectedDir, err := ValidateControlTempSocketPath(sockPath, tempPrefix)
 	if err != nil || expectedDir != tmpDir {
@@ -331,23 +487,31 @@ func RemoveValidatedControlTempDir(tmpDir, tempPrefix string) {
 	if err != nil || dfi.Mode()&os.ModeSymlink != 0 || !dfi.IsDir() || !isOwnedByCurrentUID(dfi) || dfi.Mode().Perm() != 0o700 {
 		return
 	}
+	if err := verifyControlOwnerMarker(tmpDir, wantOwnerTag); err != nil {
+		return
+	}
 	if sfi, err := os.Lstat(sockPath); err == nil {
 		if sfi.Mode()&os.ModeSymlink == 0 && sfi.Mode()&os.ModeSocket != 0 && isOwnedByCurrentUID(sfi) {
 			_ = os.Remove(sockPath)
 		}
 	}
+	_ = os.Remove(filepath.Join(tmpDir, ControlOwnerFilename))
 	_ = os.Remove(tmpDir)
 }
 
-// PrepareControlPointerBind validates or creates dir (0700 owned by current UID)
-// and handles any pre-existing pointer file at ptrPath:
-//   - Symlinks, non-regular files, or foreign-owned files fail closed.
-//   - A valid pointer whose socket is still live (probeLive returns true) fails
-//     closed with CodeResourceLocked.
-//   - A stale valid pointer has its validated /tmp temp dir and pointer cleaned.
-//   - A corrupt/spoofed regular pointer file owned by the current UID is unlinked
-//     WITHOUT touching or dialing any path written inside it.
-func PrepareControlPointerBind(dir, ptrPath, wantLeaseID, wantRID, tempPrefix string, probeLive func(sockPath string) bool) error {
+// CleanupControlTempDir removes our own freshly created `/tmp/ds-*` temp dir
+// (`c.sock`, `id`, and empty `tmpDir`).
+func CleanupControlTempDir(tmpDir, sockPath string) {
+	if sockPath != "" {
+		_ = os.Remove(sockPath)
+	}
+	if tmpDir != "" {
+		_ = os.Remove(filepath.Join(tmpDir, ControlOwnerFilename))
+		_ = os.Remove(tmpDir)
+	}
+}
+
+func ensureControlPointerDir(dir string) error {
 	if fi, lerr := os.Lstat(dir); lerr == nil {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			return envelope.New(envelope.CodeInvalidInput, "control pointer dir %s must be a real directory", dir)
@@ -364,11 +528,31 @@ func PrepareControlPointerBind(dir, ptrPath, wantLeaseID, wantRID, tempPrefix st
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return envelope.New(envelope.CodeInternal, "chmod control pointer dir %s: %v", dir, err)
 	}
-	if err := validateControlPointerDir(dir); err != nil {
+	return validateControlPointerDir(dir)
+}
+
+// PrepareControlPointerBind validates or creates dir (0700 owned by current UID)
+// and handles any pre-existing pointer file at ptrPath:
+//   - Symlinks, non-regular files, or foreign-owned files fail closed.
+//   - A valid pointer whose socket is NOT confirmed dead (probeDead returns false
+//     for live sockets or transient errors like timeout) fails closed with
+//     CodeResourceLocked.
+//   - A stale valid pointer whose socket is missing or confirmed dead (ECONNREFUSED/
+//     ENOENT) has its owner-matched /tmp temp dir and pointer cleaned.
+//   - A corrupt/spoofed regular pointer file owned by the current UID is unlinked
+//     WITHOUT touching or dialing any path written inside it.
+func PrepareControlPointerBind(dir, ptrPath, wantLeaseID, wantRID, tempPrefix string, probeDead func(sockPath string) bool) error {
+	if err := ensureControlPointerDir(dir); err != nil {
 		return err
 	}
+	root, err := openValidatedControlRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
-	fi, lerr := os.Lstat(ptrPath)
+	filename := filepath.Base(ptrPath)
+	fi, lerr := root.Lstat(filename)
 	if errors.Is(lerr, os.ErrNotExist) {
 		return nil
 	}
@@ -382,36 +566,59 @@ func PrepareControlPointerBind(dir, ptrPath, wantLeaseID, wantRID, tempPrefix st
 		return envelope.New(envelope.CodeInvalidInput, "control pointer %s is not owned by current user", ptrPath)
 	}
 
-	if oldSock, oldTmpDir, perr := readValidatedControlPointer(dir, ptrPath, wantLeaseID, wantRID, tempPrefix); perr == nil {
-		if ValidateControlSocketTarget(oldTmpDir, oldSock, tempPrefix) == nil && probeLive != nil && probeLive(oldSock) {
-			return envelope.New(envelope.CodeResourceLocked, "control socket %s is already active", oldSock)
+	wantTag := ownerTagFor(wantLeaseID, wantRID, tempPrefix)
+	if oldSock, oldTmpDir, perr := readValidatedControlPointerInRoot(root, dir, filename, wantLeaseID, wantRID, tempPrefix); perr == nil {
+		terr := ValidateControlSocketTarget(oldTmpDir, oldSock, tempPrefix, wantTag)
+		switch {
+		case terr == nil:
+			if probeDead == nil || !probeDead(oldSock) {
+				return envelope.New(envelope.CodeResourceLocked, "control socket %s is already active", oldSock)
+			}
+			RemoveValidatedControlTempDir(oldTmpDir, tempPrefix, wantTag)
+		case errors.Is(terr, ErrControlSocketMissing):
+			RemoveValidatedControlTempDir(oldTmpDir, tempPrefix, wantTag)
+		default:
+			// Target failed security validation (e.g. mismatched owner marker);
+			// never touch or unlink the target directory.
 		}
-		RemoveValidatedControlTempDir(oldTmpDir, tempPrefix)
 	}
-	if err := os.Remove(ptrPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return envelope.New(envelope.CodeInternal, "remove stale control pointer %s: %v", ptrPath, err)
 	}
 	return nil
 }
 
 // WriteControlPointerAtomic atomically writes a 0600 JSON control pointer file
-// inside dir (which must already be a validated 0700 directory).
+// inside dir. If a concurrent Close() removed an empty dir between prepare and
+// publish, dir is safely recreated and re-validated before writing.
 func WriteControlPointerAtomic(dir, filename string, ptr ControlPointer) error {
-	if err := validateControlPointerDir(dir); err != nil {
-		return err
-	}
-	if err := writeJSONAtomic(dir, filename, ptr); err != nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ensureControlPointerDir(dir); err != nil {
+			return err
+		}
+		err := writeJSONAtomic(dir, filename, ptr)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+			continue
+		}
 		return envelope.New(envelope.CodeInternal, "write control pointer %s: %v", filepath.Join(dir, filename), err)
 	}
-	return nil
+	return envelope.New(envelope.CodeInternal, "write control pointer %s failed", filepath.Join(dir, filename))
 }
 
-// RemoveControlPointerIfMatches removes ptrPath only if it is a regular
-// non-symlink file owned by the current UID whose JSON socket equals wantSock,
-// then removes dir if empty.
+// RemoveControlPointerIfMatches removes filename inside validated dir ONLY if
+// it is a regular non-symlink file owned by the current UID whose JSON socket
+// equals wantSock, then removes dir if empty.
 func RemoveControlPointerIfMatches(dir, ptrPath, wantSock string) {
-	if fi, err := os.Lstat(ptrPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && isOwnedByCurrentUID(fi) {
-		if f, oerr := os.OpenFile(ptrPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0); oerr == nil {
+	root, err := openValidatedControlRoot(dir)
+	if err != nil {
+		return
+	}
+	filename := filepath.Base(ptrPath)
+	if fi, serr := root.Lstat(filename); serr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && isOwnedByCurrentUID(fi) {
+		if f, oerr := root.OpenFile(filename, os.O_RDONLY|syscall.O_NOFOLLOW, 0); oerr == nil {
 			raw, rerr := io.ReadAll(io.LimitReader(f, maxControlPointerBytes+1))
 			_ = f.Close()
 			if rerr == nil && len(raw) <= maxControlPointerBytes {
@@ -419,33 +626,104 @@ func RemoveControlPointerIfMatches(dir, ptrPath, wantSock string) {
 				dec := json.NewDecoder(bytes.NewReader(raw))
 				dec.DisallowUnknownFields()
 				if dec.Decode(&ptr) == nil && ptr.Socket == wantSock {
-					_ = os.Remove(ptrPath)
+					_ = root.Remove(filename)
 				}
 			}
 		}
 	}
-	_ = os.Remove(dir)
+	_ = root.Close()
+	if validateControlPointerDir(dir) == nil {
+		_ = os.Remove(dir)
+	}
 }
 
-// RemoveLeaseControlSocket removes the control pointer file (and, only if valid
-// and owner-private under /tmp/ds-ctl-*, its temp dir + socket) plus any legacy
-// <stateDir>/ctl/<leaseID>.sock for leaseID, then removes <stateDir>/ctl if empty.
+// RemoveLeaseControlSocket removes the control pointer file inside validated
+// <stateDir>/ctl (and, only if valid and owner-marker-verified under
+// /tmp/ds-ctl-*, its temp dir + socket) plus any legacy <leaseID>.sock for
+// leaseID, then removes <stateDir>/ctl if empty. Never follows symlinks at
+// <stateDir>/ctl or on child entries.
 func RemoveLeaseControlSocket(stateDir, leaseID string) error {
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
 		return nil
 	}
 	cdir := ControlSocketDir(stateDir)
-	ptrPath := LeaseControlPointerFile(stateDir, leaseID)
-	if fi, err := os.Lstat(ptrPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && isOwnedByCurrentUID(fi) {
-		if _, tmpDir, perr := readValidatedControlPointer(cdir, ptrPath, leaseID, "", ControlTempPrefix); perr == nil {
-			RemoveValidatedControlTempDir(tmpDir, ControlTempPrefix)
+	root, err := openValidatedControlRoot(cdir)
+	if err != nil {
+		return nil
+	}
+	ptrName := leaseID + ".json"
+	if fi, serr := root.Lstat(ptrName); serr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && isOwnedByCurrentUID(fi) {
+		if _, tmpDir, perr := readValidatedControlPointerInRoot(root, cdir, ptrName, leaseID, "", ControlTempPrefix); perr == nil {
+			RemoveValidatedControlTempDir(tmpDir, ControlTempPrefix, ControlOwnerTagLease(leaseID))
 		}
-		_ = os.Remove(ptrPath)
+		_ = root.Remove(ptrName)
 	}
-	legacySock := LeaseControlSocket(stateDir, leaseID)
-	if fi, err := os.Lstat(legacySock); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&os.ModeSocket != 0 && isOwnedByCurrentUID(fi) {
-		_ = os.Remove(legacySock)
+	legacyName := leaseID + ".sock"
+	if fi, serr := root.Lstat(legacyName); serr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&os.ModeSocket != 0 && isOwnedByCurrentUID(fi) {
+		_ = root.Remove(legacyName)
 	}
-	_ = os.Remove(cdir)
+	_ = root.Close()
+	if validateControlPointerDir(cdir) == nil {
+		_ = os.Remove(cdir)
+	}
 	return nil
+}
+
+// SweepStaleControlPointers opportunistically cleans confirmed-dead pointers in
+// dir (used for `bctl/*.json` and `ctl/r-*.json` after SIGKILL where no pool
+// lease file tracks liveness). Only pointers whose validated, owner-matched
+// target is missing or confirmed dead via probeDead (ECONNREFUSED/ENOENT) are
+// removed; live sockets and spoofed targets are never touched.
+func SweepStaleControlPointers(dir, skipFilename, namePrefix, tempPrefix string, isRID bool, probeDead func(sockPath string) bool) {
+	if probeDead == nil {
+		return
+	}
+	root, err := openValidatedControlRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == skipFilename || e.Type()&os.ModeSymlink != 0 || e.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if namePrefix != "" && !strings.HasPrefix(name, namePrefix) {
+			continue
+		}
+		stem := strings.TrimSuffix(strings.TrimPrefix(name, namePrefix), ".json")
+		var wantLease, wantRID string
+		if isRID {
+			if !isValidControlRIDHex(stem) {
+				continue
+			}
+			wantRID = stem
+		} else {
+			if sanitize.Check(sanitize.ID, stem) != "" {
+				continue
+			}
+			wantLease = stem
+		}
+		sockPath, tmpDir, perr := readValidatedControlPointerInRoot(root, dir, name, wantLease, wantRID, tempPrefix)
+		if perr != nil {
+			continue
+		}
+		wantTag := ownerTagFor(wantLease, wantRID, tempPrefix)
+		terr := ValidateControlSocketTarget(tmpDir, sockPath, tempPrefix, wantTag)
+		switch {
+		case errors.Is(terr, ErrControlSocketMissing):
+			RemoveValidatedControlTempDir(tmpDir, tempPrefix, wantTag)
+			_ = root.Remove(name)
+		case terr == nil:
+			if probeDead(sockPath) {
+				RemoveValidatedControlTempDir(tmpDir, tempPrefix, wantTag)
+				_ = root.Remove(name)
+			}
+		}
+	}
 }

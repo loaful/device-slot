@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
@@ -26,16 +28,37 @@ const (
 	maxControlLineBytes  = 4096
 )
 
-func probeUnixSocketLive(sockPath string) bool {
+// probeUnixSocketDead returns true ONLY when dialing sockPath fails with
+// ECONNREFUSED or ENOENT (confirming no listener exists). Live sockets and
+// transient errors (such as timeouts) return false so callers fail closed.
+func probeUnixSocketDead(sockPath string) bool {
 	c, err := net.DialTimeout("unix", sockPath, controlProbeTimeout)
-	if err != nil {
+	if err == nil {
+		_ = c.Close()
 		return false
 	}
-	_ = c.Close()
-	return true
+	return errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT)
 }
 
-func bindShortUnixControlSocket(tempPrefix string) (tmpDir, sockPath string, ln net.Listener, err error) {
+func verifyUnixConnPeerUID(conn net.Conn) error {
+	uconn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return envelope.New(envelope.CodeInvalidInput, "control connection is not AF_UNIX")
+	}
+	rc, err := uconn.SyscallConn()
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "inspect unix control peer: %v", err)
+	}
+	var peerErr error
+	if cerr := rc.Control(func(fd uintptr) {
+		peerErr = store.VerifyUnixPeerUID(int(fd))
+	}); cerr != nil {
+		return envelope.New(envelope.CodeInternal, "inspect unix control peer fd: %v", cerr)
+	}
+	return peerErr
+}
+
+func bindShortUnixControlSocket(tempPrefix, ownerTag string) (tmpDir, sockPath string, ln net.Listener, err error) {
 	tmpDir, err = os.MkdirTemp("/tmp", tempPrefix+"*")
 	if err != nil {
 		return "", "", nil, envelope.New(envelope.CodeInternal, "create control socket temp dir: %v", err)
@@ -44,14 +67,15 @@ func bindShortUnixControlSocket(tempPrefix string) (tmpDir, sockPath string, ln 
 		if ln != nil {
 			_ = ln.Close()
 		}
-		if sockPath != "" {
-			_ = os.Remove(sockPath)
-		}
-		_ = os.Remove(tmpDir)
+		store.CleanupControlTempDir(tmpDir, sockPath)
 	}
 	if err = os.Chmod(tmpDir, 0o700); err != nil {
 		cleanup()
 		return "", "", nil, envelope.New(envelope.CodeInternal, "chmod control socket temp dir %s: %v", tmpDir, err)
+	}
+	if err = store.WriteControlOwnerMarker(tmpDir, ownerTag); err != nil {
+		cleanup()
+		return "", "", nil, err
 	}
 	sockPath = filepath.Join(tmpDir, store.ControlSocketFilename)
 	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
@@ -124,10 +148,10 @@ func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts 
 	}
 	ctlDir := store.ControlSocketDir(stateDir)
 	ptrPath := store.LeaseControlPointerFile(stateDir, leaseID)
-	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, leaseID, "", store.ControlTempPrefix, probeUnixSocketLive); err != nil {
+	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, leaseID, "", store.ControlTempPrefix, probeUnixSocketDead); err != nil {
 		return nil, err
 	}
-	tmpDir, sockPath, ln, err := bindShortUnixControlSocket(store.ControlTempPrefix)
+	tmpDir, sockPath, ln, err := bindShortUnixControlSocket(store.ControlTempPrefix, store.ControlOwnerTagLease(leaseID))
 	if err != nil {
 		return nil, err
 	}
@@ -136,8 +160,7 @@ func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts 
 		LeaseID: leaseID,
 	}); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		_ = os.Remove(tmpDir)
+		store.CleanupControlTempDir(tmpDir, sockPath)
 		return nil, err
 	}
 	cs := &ControlServer{
@@ -166,8 +189,7 @@ func (c *ControlServer) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		err = c.ln.Close()
-		_ = os.Remove(c.sockPath)
-		_ = os.Remove(c.tmpDir)
+		store.CleanupControlTempDir(c.tmpDir, c.sockPath)
 		c.wg.Wait()
 		store.RemoveControlPointerIfMatches(c.ptrDir, c.ptrPath, c.sockPath)
 	})
@@ -292,6 +314,9 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 		).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
 	}
 	defer conn.Close()
+	if err := verifyUnixConnPeerUID(conn); err != nil {
+		return err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
@@ -359,6 +384,9 @@ func RequestControlReopen(ctx context.Context, stateDir, leaseID string, fence u
 		).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence})
 	}
 	defer conn.Close()
+	if err := verifyUnixConnPeerUID(conn); err != nil {
+		return "", err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
@@ -462,10 +490,10 @@ func StartRIDReopenServer(stateDir, rid string, onReopen func() (string, error))
 	}
 	ctlDir := store.ControlSocketDir(stateDir)
 	ptrPath := store.RIDReopenPointerFile(stateDir, rid)
-	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, "", rid, store.ControlTempPrefix, probeUnixSocketLive); err != nil {
+	if err := store.PrepareControlPointerBind(ctlDir, ptrPath, "", rid, store.ControlTempPrefix, probeUnixSocketDead); err != nil {
 		return nil, err
 	}
-	tmpDir, sockPath, ln, err := bindShortUnixControlSocket(store.ControlTempPrefix)
+	tmpDir, sockPath, ln, err := bindShortUnixControlSocket(store.ControlTempPrefix, store.ControlOwnerTagRID(rid))
 	if err != nil {
 		return nil, err
 	}
@@ -474,10 +502,10 @@ func StartRIDReopenServer(stateDir, rid string, onReopen func() (string, error))
 		RID:    rid,
 	}); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		_ = os.Remove(tmpDir)
+		store.CleanupControlTempDir(tmpDir, sockPath)
 		return nil, err
 	}
+	store.SweepStaleControlPointers(ctlDir, filepath.Base(ptrPath), "r-", store.ControlTempPrefix, true, probeUnixSocketDead)
 	srv := &RIDReopenServer{
 		sockPath: sockPath,
 		tmpDir:   tmpDir,
@@ -502,8 +530,7 @@ func (s *RIDReopenServer) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		err = s.ln.Close()
-		_ = os.Remove(s.sockPath)
-		_ = os.Remove(s.tmpDir)
+		store.CleanupControlTempDir(s.tmpDir, s.sockPath)
 		s.wg.Wait()
 		store.RemoveControlPointerIfMatches(s.ptrDir, s.ptrPath, s.sockPath)
 	})
@@ -594,6 +621,9 @@ func RequestRIDReopen(ctx context.Context, stateDir, rid string) (string, error)
 		).WithDetails(map[string]any{"rid": rid})
 	}
 	defer conn.Close()
+	if err := verifyUnixConnPeerUID(conn); err != nil {
+		return "", err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}

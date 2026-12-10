@@ -65,10 +65,14 @@ func startTestControl(stateDir, leaseID string, fence uint64, onRevoke func(enve
 		return nil, err
 	}
 	_ = os.Chmod(tmpDir, 0o700)
+	if err := store.WriteControlOwnerMarker(tmpDir, store.ControlOwnerTagLease(leaseID)); err != nil {
+		store.CleanupControlTempDir(tmpDir, "")
+		return nil, err
+	}
 	sockPath := filepath.Join(tmpDir, store.ControlSocketFilename)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		_ = os.Remove(tmpDir)
+		store.CleanupControlTempDir(tmpDir, "")
 		return nil, err
 	}
 	_ = os.Chmod(sockPath, 0o600)
@@ -77,8 +81,7 @@ func startTestControl(stateDir, leaseID string, fence uint64, onRevoke func(enve
 		LeaseID: leaseID,
 	}); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		_ = os.Remove(tmpDir)
+		store.CleanupControlTempDir(tmpDir, sockPath)
 		return nil, err
 	}
 	cs := &testControlServer{
@@ -138,8 +141,7 @@ func (c *testControlServer) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		err = c.ln.Close()
-		_ = os.Remove(c.sockPath)
-		_ = os.Remove(c.tmpDir)
+		store.CleanupControlTempDir(c.tmpDir, c.sockPath)
 		c.wg.Wait()
 		store.RemoveControlPointerIfMatches(c.ptrDir, c.ptrPath, c.sockPath)
 	})

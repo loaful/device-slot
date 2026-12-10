@@ -125,13 +125,31 @@ func borrowControlPointerFile(stateDir, leaseID string) string {
 	return store.BorrowControlPointerFile(stateDir, leaseID)
 }
 
-func probeBorrowUnixSocketLive(sockPath string) bool {
+func probeBorrowUnixSocketDead(sockPath string) bool {
 	c, err := net.DialTimeout("unix", sockPath, 250*time.Millisecond)
-	if err != nil {
+	if err == nil {
+		_ = c.Close()
 		return false
 	}
-	_ = c.Close()
-	return true
+	return errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT)
+}
+
+func verifyBorrowConnPeerUID(conn net.Conn) error {
+	uconn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return envelope.New(envelope.CodeInvalidInput, "borrow control connection is not AF_UNIX")
+	}
+	rc, err := uconn.SyscallConn()
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "inspect borrow control peer: %v", err)
+	}
+	var peerErr error
+	if cerr := rc.Control(func(fd uintptr) {
+		peerErr = store.VerifyUnixPeerUID(int(fd))
+	}); cerr != nil {
+		return envelope.New(envelope.CodeInternal, "inspect borrow control peer fd: %v", cerr)
+	}
+	return peerErr
 }
 
 func resolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
@@ -183,7 +201,7 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 	}
 	dir := borrowControlDir(stateDir)
 	ptrPath := borrowControlPointerFile(stateDir, leaseID)
-	if err := store.PrepareControlPointerBind(dir, ptrPath, leaseID, "", store.BorrowControlTempPrefix, probeBorrowUnixSocketLive); err != nil {
+	if err := store.PrepareControlPointerBind(dir, ptrPath, leaseID, "", store.BorrowControlTempPrefix, probeBorrowUnixSocketDead); err != nil {
 		return nil, err
 	}
 	tmpDir, err := os.MkdirTemp("/tmp", store.BorrowControlTempPrefix+"*")
@@ -194,14 +212,15 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 		if ln != nil {
 			_ = ln.Close()
 		}
-		if sock != "" {
-			_ = os.Remove(sock)
-		}
-		_ = os.Remove(tmpDir)
+		store.CleanupControlTempDir(tmpDir, sock)
 	}
 	if err := os.Chmod(tmpDir, 0o700); err != nil {
 		cleanupTmp(nil, "")
 		return nil, envelope.New(envelope.CodeInternal, "chmod borrow control temp dir %s: %v", tmpDir, err)
+	}
+	if err := store.WriteControlOwnerMarker(tmpDir, store.ControlOwnerTagBorrow(leaseID)); err != nil {
+		cleanupTmp(nil, "")
+		return nil, err
 	}
 	sockPath := filepath.Join(tmpDir, store.ControlSocketFilename)
 	if len(sockPath) > adbproto.MaxUnixSocketPathBytes {
@@ -228,6 +247,7 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 		cleanupTmp(ln, sockPath)
 		return nil, err
 	}
+	store.SweepStaleControlPointers(dir, filepath.Base(ptrPath), "", store.BorrowControlTempPrefix, false, probeBorrowUnixSocketDead)
 	srv := &borrowControlServer{
 		sockPath:  sockPath,
 		tmpDir:    tmpDir,
@@ -249,8 +269,7 @@ func (s *borrowControlServer) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		err = s.ln.Close()
-		_ = os.Remove(s.sockPath)
-		_ = os.Remove(s.tmpDir)
+		store.CleanupControlTempDir(s.tmpDir, s.sockPath)
 		s.wg.Wait()
 		store.RemoveControlPointerIfMatches(s.dirPath, s.ptrPath, s.sockPath)
 	})
@@ -327,6 +346,9 @@ func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (strin
 		return "", sockPath, envelope.New(envelope.CodeResourceLocked, "connect borrow --hold session %s: %v", leaseID, err)
 	}
 	defer conn.Close()
+	if err := verifyBorrowConnPeerUID(conn); err != nil {
+		return "", sockPath, err
+	}
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}

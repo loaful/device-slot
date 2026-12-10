@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
 func makeLongStateDir(t *testing.T, targetLen int) string {
 	t.Helper()
 	base := t.TempDir()
-	// Ensure base itself isn't already longer than targetLen; build a ~targetLen
-	// nested path resembling macOS $TMPDIR/device-slot-preview.XXXXXXXX.
 	dir := base
 	for len(dir) < targetLen {
 		rem := targetLen - len(dir) - 1
@@ -35,7 +35,7 @@ func makeLongStateDir(t *testing.T, targetLen int) string {
 	return dir
 }
 
-func bindTempControlUnixSocket(t *testing.T, prefix string) (tmpDir, sockPath string, ln net.Listener) {
+func bindTempControlUnixSocket(t *testing.T, prefix, ownerTag string) (tmpDir, sockPath string, ln *net.UnixListener) {
 	t.Helper()
 	var err error
 	tmpDir, err = os.MkdirTemp("/tmp", prefix+"*")
@@ -46,12 +46,19 @@ func bindTempControlUnixSocket(t *testing.T, prefix string) (tmpDir, sockPath st
 		_ = os.RemoveAll(tmpDir)
 		t.Fatal(err)
 	}
+	if ownerTag != "" {
+		if err := WriteControlOwnerMarker(tmpDir, ownerTag); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			t.Fatal(err)
+		}
+	}
 	sockPath = filepath.Join(tmpDir, ControlSocketFilename)
-	ln, err = net.Listen("unix", sockPath)
+	rawLn, err := net.Listen("unix", sockPath)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		t.Fatal(err)
 	}
+	ln = rawLn.(*net.UnixListener)
 	if err := os.Chmod(sockPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.RemoveAll(tmpDir)
@@ -59,10 +66,18 @@ func bindTempControlUnixSocket(t *testing.T, prefix string) (tmpDir, sockPath st
 	}
 	t.Cleanup(func() {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		_ = os.Remove(tmpDir)
+		CleanupControlTempDir(tmpDir, sockPath)
 	})
 	return tmpDir, sockPath, ln
+}
+
+func testProbeDead(sockPath string) bool {
+	c, err := net.DialTimeout("unix", sockPath, 250*time.Millisecond)
+	if err == nil {
+		_ = c.Close()
+		return false
+	}
+	return errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT)
 }
 
 func TestControlPointerSecurityValidation(t *testing.T) {
@@ -70,7 +85,6 @@ func TestControlPointerSecurityValidation(t *testing.T) {
 	leaseID := "sl-0123456789abcdef"
 	rid := "0123456789abcdef0123456789abcdef"
 
-	// Prove a raw <stateDir>/bctl/<leaseID>.sock would exceed macOS 103-byte sun_path.
 	if raw := filepath.Join(BorrowControlDir(stateDir), leaseID+".sock"); len(raw) <= 103 {
 		t.Fatalf("test setup error: raw bctl path len=%d, want >103 (%s)", len(raw), raw)
 	}
@@ -81,7 +95,7 @@ func TestControlPointerSecurityValidation(t *testing.T) {
 	}
 	ptrPath := BorrowControlPointerFile(stateDir, leaseID)
 
-	_, validSock, _ := bindTempControlUnixSocket(t, BorrowControlTempPrefix)
+	_, validSock, _ := bindTempControlUnixSocket(t, BorrowControlTempPrefix, ControlOwnerTagBorrow(leaseID))
 
 	// 1. Valid pointer resolves cleanly on a ~95-byte stateDir.
 	if err := WriteControlPointerAtomic(bctlDir, filepath.Base(ptrPath), ControlPointer{
@@ -111,7 +125,7 @@ func TestControlPointerSecurityValidation(t *testing.T) {
 		"/var/tmp/ds-bctl-abc/c.sock",
 		"/tmp/ds-bctl-abc/other.sock",
 		"/tmp/ds-bctl-abc/../ds-bctl-def/c.sock",
-		"/tmp/ds-ctl-abc/c.sock", // wrong prefix for bctl
+		"/tmp/ds-ctl-abc/c.sock",
 	} {
 		if err := WriteControlPointerAtomic(bctlDir, filepath.Base(ptrPath), ControlPointer{
 			Socket:  badTarget,
@@ -186,10 +200,9 @@ func TestControlPointerSecurityValidation(t *testing.T) {
 	if _, err := ResolveBorrowControlSocket(stateDir, leaseID); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
 		t.Fatalf("symlink pointer resolve err=%v, want invalid_input", err)
 	}
-	if err := PrepareControlPointerBind(bctlDir, ptrPath, leaseID, "", BorrowControlTempPrefix, nil); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+	if err := PrepareControlPointerBind(bctlDir, ptrPath, leaseID, "", BorrowControlTempPrefix, testProbeDead); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
 		t.Fatalf("symlink pointer bind err=%v, want invalid_input", err)
 	}
-	// Symlink target must remain untouched.
 	if _, err := os.Stat(realTarget); err != nil {
 		t.Fatalf("symlink target was touched: %v", err)
 	}
@@ -219,15 +232,20 @@ func TestControlPointerSecurityValidation(t *testing.T) {
 	_ = os.Chmod(tmpDir, 0o700)
 }
 
-func TestControlPointerStaleCleanupAndArbitraryTargetProtection(t *testing.T) {
+func TestControlPointerStaleCleanupSymlinkDirAndCrossLeaseProtection(t *testing.T) {
 	stateDir := makeLongStateDir(t, 95)
 	leaseID := "sl-stale01234567890"
 	bctlDir := BorrowControlDir(stateDir)
 	ptrPath := BorrowControlPointerFile(stateDir, leaseID)
 
-	// Case A: Stale valid pointer to a dead /tmp/ds-bctl-* socket is cleaned up cleanly.
-	staleTmpDir, staleSock, staleLn := bindTempControlUnixSocket(t, BorrowControlTempPrefix)
-	_ = staleLn.Close() // close listener; socket file remains on disk as stale
+	// Case A: Real stale socket inode remaining on disk (ECONNREFUSED) is detected
+	// by real probeDead and cleaned up cleanly.
+	staleTmpDir, staleSock, staleLn := bindTempControlUnixSocket(t, BorrowControlTempPrefix, ControlOwnerTagBorrow(leaseID))
+	staleLn.SetUnlinkOnClose(false)
+	_ = staleLn.Close()
+	if _, err := os.Lstat(staleSock); err != nil {
+		t.Fatalf("expected stale socket inode to remain on disk: %v", err)
+	}
 	if err := os.MkdirAll(bctlDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -237,8 +255,8 @@ func TestControlPointerStaleCleanupAndArbitraryTargetProtection(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareControlPointerBind(bctlDir, ptrPath, leaseID, "", BorrowControlTempPrefix, func(string) bool { return false }); err != nil {
-		t.Fatalf("PrepareControlPointerBind on stale valid pointer failed: %v", err)
+	if err := PrepareControlPointerBind(bctlDir, ptrPath, leaseID, "", BorrowControlTempPrefix, testProbeDead); err != nil {
+		t.Fatalf("PrepareControlPointerBind on ECONNREFUSED stale socket failed: %v", err)
 	}
 	if _, err := os.Lstat(ptrPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale pointer file not removed: %v", err)
@@ -247,13 +265,10 @@ func TestControlPointerStaleCleanupAndArbitraryTargetProtection(t *testing.T) {
 		t.Fatalf("stale /tmp/ds-bctl-* dir not removed: %v", err)
 	}
 
-	// Case B: Spoofed stale pointer pointing to an arbitrary file NEVER deletes that file,
+	// Case B: Spoofed pointer pointing to an arbitrary file NEVER deletes or dials it,
 	// and does not block a fresh bind.
 	sentinel := filepath.Join(t.TempDir(), "do-not-delete.sock")
 	if err := os.WriteFile(sentinel, []byte("precious"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(bctlDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteControlPointerAtomic(bctlDir, filepath.Base(ptrPath), ControlPointer{
@@ -276,55 +291,107 @@ func TestControlPointerStaleCleanupAndArbitraryTargetProtection(t *testing.T) {
 		t.Fatalf("spoofed target sentinel was deleted or modified: %v", err)
 	}
 
-	// Case C: RemoveControlPointerIfMatches preserves a newer pointer.
-	if err := WriteControlPointerAtomic(bctlDir, filepath.Base(ptrPath), ControlPointer{
-		Socket:  "/tmp/ds-bctl-newer/c.sock",
-		LeaseID: leaseID,
+	// Case C: Cross-lease spoofing inside /tmp/ds-ctl-* (pointer for sl-attacker
+	// pointing at live sl-victim's valid /tmp/ds-ctl-*/c.sock): MUST fail resolve
+	// AND MUST NEVER delete sl-victim's socket or temp dir on reap/cleanup!
+	ctlDir := ControlSocketDir(stateDir)
+	victimID := "sl-victim0000000001"
+	attackerID := "sl-attack0000000002"
+	victimTmp, victimSock, _ := bindTempControlUnixSocket(t, ControlTempPrefix, ControlOwnerTagLease(victimID))
+	if err := WriteControlPointerAtomic(ctlDir, attackerID+".json", ControlPointer{
+		Socket:  victimSock,
+		LeaseID: attackerID,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	RemoveControlPointerIfMatches(bctlDir, ptrPath, "/tmp/ds-bctl-older/c.sock")
-	if _, err := os.Stat(ptrPath); err != nil {
-		t.Fatalf("RemoveControlPointerIfMatches deleted newer pointer: %v", err)
+	if _, err := ResolveLeaseControlSocket(stateDir, attackerID); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+		t.Fatalf("cross-lease spoofed pointer resolved with err=%v, want invalid_input", err)
 	}
-	RemoveControlPointerIfMatches(bctlDir, ptrPath, "/tmp/ds-bctl-newer/c.sock")
-	if _, err := os.Stat(bctlDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("empty bctl dir not removed after matching cleanup: %v", err)
+	_ = RemoveLeaseControlSocket(stateDir, attackerID)
+	if _, err := os.Lstat(victimSock); err != nil {
+		t.Fatalf("cross-lease cleanup deleted victim socket %s: %v", victimSock, err)
+	}
+	if _, err := os.Lstat(victimTmp); err != nil {
+		t.Fatalf("cross-lease cleanup deleted victim temp dir %s: %v", victimTmp, err)
 	}
 
-	// Case D: ReadAndReapLeases reaps orphan ctl/*.json pointers + validated /tmp/ds-ctl-* dirs
-	// without deleting arbitrary targets referenced by spoofed pointers.
-	ctlDir := ControlSocketDir(stateDir)
-	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+	// Case D: Symlinked <stateDir>/ctl directory MUST NEVER be followed by
+	// RemoveLeaseControlSocket or ReadAndReapLeases!
+	symState := makeLongStateDir(t, 95)
+	foreignDir := t.TempDir()
+	foreignFile := filepath.Join(foreignDir, "sl-precious00000001.json")
+	if err := os.WriteFile(foreignFile, []byte(`{"important":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(LeasesDir(stateDir), 0o700); err != nil {
+	if err := os.Symlink(foreignDir, ControlSocketDir(symState)); err != nil {
 		t.Fatal(err)
 	}
-	orphanTmp, orphanSock, orphanLn := bindTempControlUnixSocket(t, ControlTempPrefix)
-	_ = orphanLn.Close()
-	if err := WriteControlPointerAtomic(ctlDir, "sl-orphan1111111111.json", ControlPointer{
-		Socket:  orphanSock,
-		LeaseID: "sl-orphan1111111111",
-	}); err != nil {
+	if err := os.MkdirAll(LeasesDir(symState), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteControlPointerAtomic(ctlDir, "sl-spoof2222222222.json", ControlPointer{
-		Socket:  sentinel,
-		LeaseID: "sl-spoof2222222222",
-	}); err != nil {
+	_ = RemoveLeaseControlSocket(symState, "sl-precious00000001")
+	if _, err := ReadAndReapLeases(symState, time.Now(), func(int) bool { return false }, true); err != nil {
+		t.Fatalf("ReadAndReapLeases on symlinked ctl dir: %v", err)
+	}
+	if _, err := os.Stat(foreignFile); err != nil {
+		t.Fatalf("symlinked ctl dir cleanup deleted foreign file %s: %v", foreignFile, err)
+	}
+
+	// Case E: SweepStaleControlPointers cleans dead ECONNREFUSED bctl pointers
+	// while preserving live ones.
+	liveID := "sl-live000000000001"
+	deadID := "sl-dead000000000002"
+	liveTmp, liveSock, _ := bindTempControlUnixSocket(t, BorrowControlTempPrefix, ControlOwnerTagBorrow(liveID))
+	deadTmp, deadSock, deadLn := bindTempControlUnixSocket(t, BorrowControlTempPrefix, ControlOwnerTagBorrow(deadID))
+	deadLn.SetUnlinkOnClose(false)
+	_ = deadLn.Close()
+	if err := WriteControlPointerAtomic(bctlDir, liveID+".json", ControlPointer{Socket: liveSock, LeaseID: liveID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadAndReapLeases(stateDir, time.Now(), func(int) bool { return false }, true); err != nil {
-		t.Fatalf("ReadAndReapLeases: %v", err)
+	if err := WriteControlPointerAtomic(bctlDir, deadID+".json", ControlPointer{Socket: deadSock, LeaseID: deadID}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Lstat(orphanTmp); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("orphan /tmp/ds-ctl-* dir not reaped: %v", err)
+	SweepStaleControlPointers(bctlDir, "", "", BorrowControlTempPrefix, false, testProbeDead)
+	if _, err := os.Lstat(deadTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dead bctl temp dir not swept: %v", err)
 	}
-	if _, err := os.Lstat(ctlDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("empty ctl dir not removed after reap: %v", err)
+	if _, err := os.Lstat(BorrowControlPointerFile(stateDir, deadID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dead bctl pointer not swept: %v", err)
 	}
-	if _, err := os.Stat(sentinel); err != nil {
-		t.Fatalf("reaper deleted arbitrary sentinel target: %v", err)
+	if _, err := os.Lstat(liveTmp); err != nil {
+		t.Fatalf("live bctl temp dir was swept: %v", err)
+	}
+	if _, err := os.Lstat(BorrowControlPointerFile(stateDir, liveID)); err != nil {
+		t.Fatalf("live bctl pointer was swept: %v", err)
+	}
+
+	// Case F: Legacy pre-v0.7.1 direct .sock fallback works ONLY when .json does not exist.
+	shortState, err := os.MkdirTemp("/tmp", "ds-leg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortState) })
+	legCtlDir := ControlSocketDir(shortState)
+	if err := os.MkdirAll(legCtlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legID := "sl-legacy0000000001"
+	legSock := LeaseControlSocket(shortState, legID)
+	legLn, err := net.Listen("unix", legSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(legSock, 0o600)
+	t.Cleanup(func() { _ = legLn.Close() })
+	gotLeg, err := ResolveLeaseControlSocket(shortState, legID)
+	if err != nil || gotLeg != legSock {
+		t.Fatalf("legacy fallback ResolveLeaseControlSocket = (%q, %v), want (%q, nil)", gotLeg, err, legSock)
+	}
+	// If a spoofed .json pointer exists alongside legacy .sock, NEVER fall back!
+	if err := WriteControlPointerAtomic(legCtlDir, legID+".json", ControlPointer{Socket: sentinel, LeaseID: legID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveLeaseControlSocket(shortState, legID); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+		t.Fatalf("spoofed .json fell back to legacy .sock! err=%v", err)
 	}
 }

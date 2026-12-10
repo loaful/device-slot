@@ -155,21 +155,18 @@ func RevSocketDir(stateDir string) string { return filepath.Join(stateDir, "rev"
 //go:noinline
 func ControlSocketDir(stateDir string) string { return filepath.Join(stateDir, "ctl") }
 
-// LeaseControlSocket returns the owner-private AF_UNIX control socket path
-// <stateDir>/ctl/<leaseID>.sock for live scoped lease barrier coordination.
+// LeaseControlSocket returns the legacy pre-v0.7.1 direct control socket path
+// <stateDir>/ctl/<leaseID>.sock. Active control servers now bind short
+// `/tmp/ds-ctl-<rand>/c.sock` sockets indexed by LeaseControlPointerFile.
 //
 //go:noinline
 func LeaseControlSocket(stateDir, leaseID string) string {
 	return filepath.Join(ControlSocketDir(stateDir), leaseID+".sock")
 }
 
-// RIDReopenSocket returns the owner-private AF_UNIX reopen socket path
-// <stateDir>/ctl/r-<22-char-base64url> for an active click-to-lend worker
-// handling invitation rid across connecting, pending, granting, and active
-// phases. The 24-byte basename injectively encodes all 128 bits of the 32-hex
-// rid (zero aliasing) while matching LeaseControlSocket's 24-byte basename
-// (sl-<16hex>.sock) so every supported stateDir fits within macOS's 103-byte
-// sun_path limit.
+// RIDReopenSocket returns the legacy pre-v0.7.1 direct reopen socket path
+// <stateDir>/ctl/r-<22-char-base64url>. Active RID reopen servers now bind
+// short `/tmp/ds-ctl-<rand>/c.sock` sockets indexed by RIDReopenPointerFile.
 func RIDReopenSocket(stateDir, rid string) string {
 	if raw, err := hex.DecodeString(rid); err == nil && len(raw) == 16 {
 		return filepath.Join(ControlSocketDir(stateDir), "r-"+base64.RawURLEncoding.EncodeToString(raw))
@@ -775,6 +772,9 @@ func ReadExpiredLiveScopedLeases(stateDir string, now time.Time, pidAlive func(i
 
 func reapOrphanControlSockets(stateDir string, liveIDs map[string]bool) {
 	cdir := ControlSocketDir(stateDir)
+	if validateControlPointerDir(cdir) != nil {
+		return
+	}
 	entries, err := os.ReadDir(cdir)
 	if err != nil {
 		return
@@ -801,7 +801,9 @@ func reapOrphanControlSockets(stateDir string, liveIDs map[string]bool) {
 		}
 		_ = RemoveLeaseControlSocket(stateDir, leaseID)
 	}
-	_ = os.Remove(cdir)
+	if validateControlPointerDir(cdir) == nil {
+		_ = os.Remove(cdir)
+	}
 }
 
 // ReadEffectiveCleanupPending returns the union of persisted cleanup_pending
