@@ -5,17 +5,17 @@ description: Debug and control a remote physical Android phone in one command (`
 
 # device-slot
 
-Coordinates exclusive local Android and iOS device slots via `flock` and monotonic per-slot fences, and connects a **Coder** (developer or coding agent) to a **Provider's** physical Android phone over end-to-end encrypted P2P QUIC or WebSocket relay (`borrow --ui` + `lend setup`, zero host daemon).
+Coordinates exclusive local Android and iOS device slots via `flock` and monotonic per-slot fences, and connects a **Remote Caller** (developer or coding agent) to a **Provider's** physical Android phone over end-to-end encrypted P2P QUIC or WebSocket relay (`borrow --ui` + `lend setup`, zero host daemon).
 
 ## Which role are you?
 
-- **Coder / Remote Caller** (you need to view, click, or `adb`-debug a remote physical Android phone owned by a human Provider): follow the **Coder SOP** below (`borrow --ui` opens the preview page and mints the Provider link in **one command**). Never run `lease`, `lend setup` (including `--dry-run`), or `lend accept`, and never scan local host config files to guess a broker URL.
+- **Remote Caller** (you need to view, click, or `adb`-debug a remote physical Android phone owned by a human Provider): follow the **Caller SOP** below (`borrow --ui` opens the preview page and mints the Provider link in **one command**). Never run `lease`, `lend setup` (including `--dry-run`), or `lend accept`, and never scan local host config files to guess a broker URL.
 - **Provider helper** (you run on the phone owner's Mac that lends USB Android phones, or an opt-in `share` host): read [`references/provider.md`](references/provider.md) (or `device-slot skill show provider`). Only the owner grants, approves, denies, or confirms on the device host; an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 - **Local agent** (the Android device/emulator or iOS simulator/device is attached to this machine): read [`references/local-slots.md`](references/local-slots.md) (or `device-slot skill show local-slots`) for `ls`, `lease`, `exec`, `devtools`, `screen`, `release`, and `unpark`.
 
-## Coder SOP: remote physical Android phone (1 command)
+## Caller SOP: remote physical Android phone (1 command)
 
-The default Coder flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (`Waiting for provider…`), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Grant**, your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
+The default Caller flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (`Waiting for provider…`), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Grant**, your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
 
 1. **Get the broker URL.** Prefer a broker URL given in the user's current turn, else `$DEVICE_SLOT_BROKER`. If neither is present, ask the user once immediately. Bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation (or pass `--broker`).
 2. **Start one background session directly.** Skip `device-slot version`, `adb version`, and network checks on the happy path (run them only after an error). Put `--json` before `borrow` so the `lend_link` event stays one JSON line on stderr:
@@ -59,13 +59,13 @@ The default Coder flow matches the 3-step human mental model in **one background
 
    Send `direct_url` (`device-slot://lend?v=2&...`) or `device-slot lend accept` (pasting the link on stdin) only if the owner says the web link did not open.
 
-   **Two links, two people.** Never mix the Provider's lend link with the Coder's loopback preview link:
+   **Two links, two people.** Never mix the Provider's lend link with the Caller's loopback preview link:
 
    | Link | Recipient | Rule |
    |---|---|---|
-   | `lend_link.web_url` (`https://.../open#...`) | Phone owner (Provider), 1:1 private chat | Send only to the phone owner. The Coder/Caller must NOT click the owner launch button to start the native approver: only a native host connection occupies the single-use rendezvous route (viewing, previewing, or curling the passive page does not). |
+   | `lend_link.web_url` (`https://.../open#...`) | Phone owner (Provider), 1:1 private chat | Send only to the phone owner. The Caller must NOT click the owner launch button to start the native approver: only a native host connection occupies the single-use rendezvous route (viewing, previewing, or curling the passive page does not). |
    | `lend_link.direct_url` (`device-slot://lend?...`) | Phone owner (Provider) | Send only if the phone owner says the web page did not launch the native app. |
-   | `screen ui` (`http://127.0.0.1:<port>/#boot=...`) | Coder / Caller ONLY, own browser on the same machine | Single-use loopback URL; never share or log it. On a remote executor, `127.0.0.1` is the executor host. |
+   | `screen ui` (`http://127.0.0.1:<port>/#boot=...`) | Caller ONLY, own browser on the same machine | Single-use loopback URL; never share or log it. On a remote executor, `127.0.0.1` is the executor host. |
 4. **Wait on the same process — preview goes Live and endpoints print automatically.** The owner does not need to reply after clicking Grant:
    - With `--ui`, the open preview tab switches from `Waiting for provider…` to `Live` automatically.
    - Under `debug` or `info`, stdout prints one JSON envelope with `data.adb_server_socket`, `data.android_serial`, `data.device_slot_lease`, and `data.expires_at` (`debug` also prints `data.device_slot_screen_socket`). Run `adb` commands directly with `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` under the same `DEVICE_SLOT_STATE_DIR` and `HOME`.
@@ -80,7 +80,7 @@ The default Coder flow matches the 3-step human mental model in **one background
 
 ### Guardrails
 
-- **Two links, two people.** `lend_link.web_url` and fallback `lend_link.direct_url` go ONLY to the phone owner in 1:1 chat; `screen ui` (`http://127.0.0.1:<port>/#boot=...`) is for the Coder/Caller ONLY on the same machine (on a remote executor, `127.0.0.1` is the executor host).
+- **Two links, two people.** `lend_link.web_url` and fallback `lend_link.direct_url` go ONLY to the phone owner in 1:1 chat; `screen ui` (`http://127.0.0.1:<port>/#boot=...`) is for the Caller ONLY on the same machine (on a remote executor, `127.0.0.1` is the executor host).
 - **Bounded logs.** Never run unbounded `adb logcat` or `adb shell logcat` over a remote session; take snapshots (`adb logcat -d -t 200`, or `adb logcat -c` before repro and `adb logcat -d -t 500` after) or bound follow time (`timeout 15s adb logcat --pid="$PID"`).
 - **Scoped ADB socket.** Always pass `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` from the active holder. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P` (`adb forward`, `adb reverse`, and DevTools are refused on remote lends).
 - **Secrets and consent.** Keep links out of group channels, never write tickets or seeds to disk, never pass `--yes` as consent, and never approve on the owner's behalf.

@@ -98,7 +98,7 @@ func runShellExample(t *testing.T, block, wantVerb string, env map[string]string
 }
 
 // TestSkillRoutesRolesFirst keeps the role router at the top of SKILL.md with
-// the 5-step 1-command Coder SOP right after it, verifies progressive disclosure
+// the 5-step 1-command Caller SOP right after it, verifies progressive disclosure
 // into references/{provider,local-slots,troubleshooting,commands}.md, checks
 // clean web_url-only first-message guidance, bounded logcat and borrow release
 // rules, and ensures the disclosed Provider reference routes humans to lend setup.
@@ -111,18 +111,18 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 	}
 	if len(heads) != 3 ||
 		heads[0] != "Which role are you?" ||
-		heads[1] != "Coder SOP: remote physical Android phone (1 command)" ||
+		heads[1] != "Caller SOP: remote physical Android phone (1 command)" ||
 		heads[2] != "Disclosed references (`references/`)" {
-		t.Fatalf("SKILL.md must stay focused on role router -> Coder SOP -> Disclosed references: %q", heads)
+		t.Fatalf("SKILL.md must stay focused on role router -> Caller SOP -> Disclosed references: %q", heads)
 	}
 	// Keep top-level SKILL.md compact (progressive disclosure, <= 160 lines).
 	if nLines := strings.Count(skill.Doc, "\n") + 1; nLines > 160 {
 		t.Errorf("top-level SKILL.md has %d lines; keep <= 160 lines via references/ disclosure", nLines)
 	}
 
-	router := skill.Doc[strings.Index(skill.Doc, "## Which role are you?"):strings.Index(skill.Doc, "## Coder SOP")]
+	router := skill.Doc[strings.Index(skill.Doc, "## Which role are you?"):strings.Index(skill.Doc, "## Caller SOP")]
 	for _, want := range []string{
-		"**Coder / Remote Caller**",
+		"**Remote Caller**",
 		"**Provider helper**",
 		"**Local agent**",
 		"`references/provider.md`",
@@ -138,10 +138,10 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		}
 	}
 
-	playbook := skill.Doc[strings.Index(skill.Doc, "## Coder SOP"):strings.Index(skill.Doc, "## Disclosed references")]
+	playbook := skill.Doc[strings.Index(skill.Doc, "## Caller SOP"):strings.Index(skill.Doc, "## Disclosed references")]
 	rulesIdx := strings.Index(playbook, "### Guardrails")
 	if rulesIdx < 0 {
-		t.Fatal("Coder SOP lacks ### Guardrails section")
+		t.Fatal("Caller SOP lacks ### Guardrails section")
 	}
 
 	fastPath := playbook[:rulesIdx]
@@ -152,7 +152,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		}
 	}
 	if strings.Join(stepNums, ",") != "1,2,3,4,5" {
-		t.Fatalf("Coder SOP fast path must have exactly 5 numbered steps (1..5), got %q", stepNums)
+		t.Fatalf("Caller SOP fast path must have exactly 5 numbered steps (1..5), got %q", stepNums)
 	}
 	for _, want := range []string{
 		"$DEVICE_SLOT_BROKER",
@@ -183,7 +183,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"wait for the user to ask to reopen",
 	} {
 		if !strings.Contains(fastPath, want) {
-			t.Errorf("Coder 5-step SOP lacks %q", want)
+			t.Errorf("Caller 5-step SOP lacks %q", want)
 		}
 	}
 	for _, forbid := range []string{
@@ -191,7 +191,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 		"Fallbacks, in the same 1:1 message",
 	} {
 		if strings.Contains(fastPath, forbid) {
-			t.Errorf("Coder fast path must not contain %q", forbid)
+			t.Errorf("Caller fast path must not contain %q", forbid)
 		}
 	}
 	webV2 := strings.Index(fastPath, "`web_url` Markdown link")
@@ -282,7 +282,7 @@ func TestSkillRoutesRolesFirst(t *testing.T) {
 // preview rights, view/interact readiness without data.adb_server_socket,
 // and runnable view / info / screen ui (--socket + --lease + --no-open) examples.
 func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
-	playbook := skill.Doc[strings.Index(skill.Doc, "## Coder SOP"):strings.Index(skill.Doc, "## Disclosed references")]
+	playbook := skill.Doc[strings.Index(skill.Doc, "## Caller SOP"):strings.Index(skill.Doc, "## Disclosed references")]
 	rulesIdx := strings.Index(playbook, "### Guardrails")
 	if rulesIdx < 0 {
 		t.Fatal("missing ### Guardrails section")
@@ -346,7 +346,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 		t.Errorf("row 2 rule lacks native-launch fallback condition: %q", rows[1][2])
 	}
 
-	// Row 3: screen ui -> Coder / Caller ONLY, own browser on the same machine.
+	// Row 3: screen ui -> Caller ONLY, own browser on the same machine.
 	if !strings.Contains(rows[2][0], "`screen ui`") || !strings.Contains(rows[2][0], "http://127.0.0.1:<port>/#boot=") {
 		t.Errorf("row 3 link = %q, want screen ui loopback URL", rows[2][0])
 	}
@@ -387,7 +387,7 @@ func TestCallerPlaybookTwoLinkTableAndScreenUI(t *testing.T) {
 		"omit `--no-open`",
 	} {
 		if !strings.Contains(fastPath, want) {
-			t.Errorf("Coder fast path lacks %q", want)
+			t.Errorf("Caller fast path lacks %q", want)
 		}
 	}
 
@@ -779,7 +779,7 @@ func TestBorrowUIPlaybookOpensWaitingPreviewBeforeGrantAndTransitionsLive(t *tes
 	select {
 	case callerUIURL = <-callerMac.openedCh:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for borrow --ui to open coder preview page before Grant")
+		t.Fatal("timed out waiting for borrow --ui to open caller preview page before Grant")
 	}
 
 	var noticeLine string
@@ -810,7 +810,7 @@ func TestBorrowUIPlaybookOpensWaitingPreviewBeforeGrantAndTransitionsLive(t *tes
 		t.Fatalf("unexpected borrow --ui lend_link (%v): %q", err, noticeLine)
 	}
 
-	// Verify the coder preview page exchanges #boot= and reports waiting_for_provider BEFORE Grant.
+	// Verify the caller preview page exchanges #boot= and reports waiting_for_provider BEFORE Grant.
 	browser := &http.Client{Timeout: 5 * time.Second}
 	uiOrigin, uiHash, found := strings.Cut(callerUIURL, "/#boot=")
 	if !found || uiOrigin != linkEvt.ScreenUIOrigin {

@@ -12,7 +12,7 @@ Lend a physical Android phone attached to your Mac to a remote cloud agent with 
    brew install loaful/tap/device-slot && device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
    ```
    `lend setup` saves the trusted broker URL in `<stateDir>/lend/config.json`, installs or repairs `~/Applications/device-slot Approver.app` bound to the stable CLI path and state root, checks `adb` as a GUI-launched process sees it (recording a non-standard `adb_path` when needed), configures default transport and STUN policy (`--transport auto|direct|relay`, `--stun <uri>`, `--no-stun`; default `auto` with `stun:stun.cloudflare.com:3478`), and sets the default keep-awake checkbox (`--keep-awake on` by default; pass `--keep-awake off` to opt out, or `--dry-run` to preview without writing). Off macOS, the cross-platform config step still works and the macOS applet step reports `capability_unsupported`.
-2. **Coder / Remote Caller:**
+2. **Remote Caller:**
    ```sh
    # Default interactive flow (1 command: opens the local phone preview UI immediately
    # in waiting state, prints lend_link on stderr, and goes Live automatically on Grant):
