@@ -198,9 +198,13 @@ type DataMux interface {
 // produced by any carrier (relay 2-WS on /v1/data, or Goal 03 direct QUIC)
 // to construct a unified tunnel.Session.
 type LanePair struct {
+	// Data carries smux v2 (relay). It may be nil only when DataMux is set;
+	// LeaseID and Fence then name the lease generation.
 	Data           *EncryptedConn
-	Ctl            *EncryptedConn
-	DataMux        DataMux // optional per-stream native mux (direct QUIC C1); nil => smux v2 on Data
+	Ctl            RecordLane
+	DataMux        DataMux // optional per-stream native mux (direct QUIC); nil => smux v2 on Data
+	LeaseID        string
+	Fence          uint64
 	Path           PathKind
 	FallbackReason FallbackReason
 	SetupDuration  time.Duration
@@ -513,8 +517,8 @@ type ctlOutbound struct {
 // Session implements StreamTransport and is carrier-agnostic (works identically
 // on relay 2-WS lanes and Goal 03's direct 2-QUIC-stream lanes).
 type Session struct {
-	dataEnc        *EncryptedConn
-	ctlEnc         *EncryptedConn
+	dataEnc        RecordLane
+	ctlEnc         RecordLane
 	dataMux        DataMux // non-nil for per-stream native QUIC (C1); nil => smuxSess
 	windowGuard    *smuxWindowGuard
 	smuxSess       *smux.Session
@@ -599,12 +603,18 @@ var _ StreamTransport = (*Session)(nil)
 
 // NewSession constructs a unified session stack over a carrier-supplied LanePair.
 func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
-	if lanes == nil || lanes.Data == nil || lanes.Ctl == nil {
-		return nil, envelope.New(envelope.CodeInvalidInput, "session requires both data and ctl encrypted lanes")
+	if lanes == nil || lanes.Ctl == nil || (lanes.Data == nil && lanes.DataMux == nil) {
+		return nil, envelope.New(envelope.CodeInvalidInput, "session requires a ctl lane and a data lane or data mux")
+	}
+	var dataLane RecordLane = nopLane{}
+	leaseID, fence := lanes.LeaseID, lanes.Fence
+	if lanes.Data != nil {
+		dataLane = lanes.Data
+		leaseID, fence = lanes.Data.LeaseID(), lanes.Data.Fence()
 	}
 	normSMux, smuxCfg, err := cfg.SMux.normalized()
 	if err != nil {
-		_ = lanes.Data.Close()
+		_ = dataLane.Close()
 		_ = lanes.Ctl.Close()
 		return nil, err
 	}
@@ -625,7 +635,7 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 			smuxSess, err = smux.Server(windowGuard, smuxCfg)
 		}
 		if err != nil {
-			_ = lanes.Data.Close()
+			_ = dataLane.Close()
 			_ = lanes.Ctl.Close()
 			return nil, envelope.New(envelope.CodeInternal, "start smux v2 session: %v", err)
 		}
@@ -651,14 +661,14 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 		path = PathRelay
 	}
 	s := &Session{
-		dataEnc:          lanes.Data,
+		dataEnc:          dataLane,
 		ctlEnc:           lanes.Ctl,
 		dataMux:          lanes.DataMux,
 		windowGuard:      windowGuard,
 		smuxSess:         smuxSess,
 		isClient:         lanes.IsClient,
-		leaseID:          lanes.Data.LeaseID(),
-		fence:            lanes.Data.Fence(),
+		leaseID:          leaseID,
+		fence:            fence,
 		path:             path,
 		fallbackReason:   lanes.FallbackReason,
 		setupDuration:    lanes.SetupDuration,
