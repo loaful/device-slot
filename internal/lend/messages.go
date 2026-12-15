@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	// ProtocolVersion is the v5 click-to-lend bootstrap + post-Accept signaling
-	// wire protocol version (v0.7.0, ALPN device-slot-lend/5).
-	ProtocolVersion = 5
+	// ProtocolVersion is the v6 click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (v0.9.0, ALPN device-slot-lend/6).
+	ProtocolVersion = 6
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
 

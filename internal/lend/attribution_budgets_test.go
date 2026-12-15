@@ -1689,7 +1689,7 @@ func TestNegotiateLostCommitAckAbortsWithoutFallbackAndRespectsPostAcceptCap(t *
 func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 	now := time.Now().UTC()
 
-	t.Run("lend_alpn_v4_rejected", func(t *testing.T) {
+	t.Run("lend_alpn_v5_rejected", func(t *testing.T) {
 		sec, err := lend.NewCallerSecret("https://broker.example.test/slot", 5*time.Minute, now)
 		if err != nil {
 			t.Fatal(err)
@@ -1706,7 +1706,7 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cliCfg.NextProtos = []string{"device-slot-lend/4"}
+		cliCfg.NextProtos = []string{"device-slot-lend/5"}
 
 		c1, c2 := net.Pipe()
 		defer c1.Close()
@@ -1719,11 +1719,11 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 		cliErr := tls.Client(c2, cliCfg).Handshake()
 		srvErr := <-srvErrCh
 		if cliErr == nil && srvErr == nil {
-			t.Fatal("expected TLS ALPN rejection for previous device-slot-lend/4")
+			t.Fatal("expected TLS ALPN rejection for previous device-slot-lend/5")
 		}
 	})
 
-	t.Run("direct_alpn_v5_rejected", func(t *testing.T) {
+	t.Run("direct_alpn_v6_rejected", func(t *testing.T) {
 		hPub, hPriv, err := tunnel.GenerateEd25519Keypair()
 		if err != nil {
 			t.Fatal(err)
@@ -1740,7 +1740,7 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cliCfg.NextProtos = []string{"device-slot-data/5"}
+		cliCfg.NextProtos = []string{"device-slot-data/6"}
 
 		c1, c2 := net.Pipe()
 		defer c1.Close()
@@ -1753,7 +1753,7 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 		cliErr := tls.Client(c2, cliCfg).Handshake()
 		srvErr := <-srvErrCh
 		if cliErr == nil && srvErr == nil {
-			t.Fatal("expected TLS ALPN rejection for previous device-slot-data/5")
+			t.Fatal("expected TLS ALPN rejection for previous device-slot-data/6")
 		}
 	})
 }
