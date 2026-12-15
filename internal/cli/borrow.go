@@ -1032,9 +1032,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		callerAuth.Ed25519Priv = sec.CallerPriv
 	}
 	remoteSess := adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
-		CallerAuth:      callerAuth,
-		RelayDataDialer: dataDialer,
-		Now:             env.Now,
+		RelayScreen: tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
+		Now:         env.Now,
 		OnOwnerRevoked: func(n tunnel.TerminalNotice) {
 			select {
 			case ownerRevokedCh <- n:

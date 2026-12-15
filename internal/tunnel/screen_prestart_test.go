@@ -157,8 +157,7 @@ func startPrestartPair(
 	screenOpts(&opts)
 	hs := adbcap.ServeHostSessionWithOptions(bridge, hr.sess, opts)
 	rs := adbcap.NewRemoteSessionWithOptions(tk, cr.sess, adbcap.RemoteSessionOptions{
-		CallerAuth:      &callerAuth,
-		RelayDataDialer: dialer,
+		RelayScreen: tunnel.NewCallerRelayScreenAttacher(dialer, tk, &callerAuth),
 	})
 	t.Cleanup(func() {
 		_ = rs.Close()

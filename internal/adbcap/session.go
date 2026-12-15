@@ -1205,8 +1205,7 @@ type RemoteSession struct {
 
 	// Screen lane caller state (v0.5.0 spec §3.1).
 	ticket          *tunnel.Ticket
-	callerAuth      *tunnel.CallerAuth
-	relayDataDialer tunnel.DataChannelDialer
+	relayScreen     *tunnel.CallerRelayScreenAttacher
 	nowFn           func() time.Time
 	screen          screenTracker
 	screenBudgetHit atomic.Bool
@@ -1215,10 +1214,11 @@ type RemoteSession struct {
 // RemoteSessionOptions configures optional host-revoke notifications and
 // screen lane dialing for NewRemoteSessionWithOptions.
 type RemoteSessionOptions struct {
-	OnOwnerRevoked  func(tunnel.TerminalNotice)
-	CallerAuth      *tunnel.CallerAuth
-	RelayDataDialer tunnel.DataChannelDialer
-	Now             func() time.Time
+	OnOwnerRevoked func(tunnel.TerminalNotice)
+	// RelayScreen dials relay screen video lanes; the driver never holds
+	// the Caller's keys or the broker dialer.
+	RelayScreen *tunnel.CallerRelayScreenAttacher
+	Now         func() time.Time
 }
 
 // Ensure RemoteSession implements adbbridge.LeaseSession at compile time.
@@ -1254,25 +1254,24 @@ func NewRemoteSessionWithOptions(ticket *tunnel.Ticket, transport tunnel.StreamT
 	acceptCtx, acceptCancel := context.WithCancel(context.Background())
 	sess, _ := transport.(*tunnel.Session)
 	rs := &RemoteSession{
-		meta:            meta,
-		hostPub:         append(ed25519.PublicKey(nil), ticket.HostPubKey...),
-		callerPub:       append([]byte(nil), ticket.CallerPubKey...),
-		grantDigest:     append([]byte(nil), ticket.GrantDigest...),
-		transport:       transport,
-		session:         sess,
-		ctx:             ctx,
-		cancel:          cancel,
-		acceptCtx:       acceptCtx,
-		acceptCancel:    acceptCancel,
-		acceptExited:    make(chan struct{}),
-		done:            make(chan struct{}),
-		reverseCbs:      map[uint16]reverseRegistration{},
-		portLocks:       map[uint16]*sync.Mutex{},
-		onOwnerRevoked:  opts.OnOwnerRevoked,
-		ticket:          ticket,
-		callerAuth:      opts.CallerAuth,
-		relayDataDialer: opts.RelayDataDialer,
-		nowFn:           opts.Now,
+		meta:           meta,
+		hostPub:        append(ed25519.PublicKey(nil), ticket.HostPubKey...),
+		callerPub:      append([]byte(nil), ticket.CallerPubKey...),
+		grantDigest:    append([]byte(nil), ticket.GrantDigest...),
+		transport:      transport,
+		session:        sess,
+		ctx:            ctx,
+		cancel:         cancel,
+		acceptCtx:      acceptCtx,
+		acceptCancel:   acceptCancel,
+		acceptExited:   make(chan struct{}),
+		done:           make(chan struct{}),
+		reverseCbs:     map[uint16]reverseRegistration{},
+		portLocks:      map[uint16]*sync.Mutex{},
+		onOwnerRevoked: opts.OnOwnerRevoked,
+		ticket:         ticket,
+		relayScreen:    opts.RelayScreen,
+		nowFn:          opts.Now,
 	}
 	if sess != nil {
 		sess.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
@@ -1529,7 +1528,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 			return nil, err
 		}
 	case tunnel.ScreenModeRelay:
-		if r.relayDataDialer == nil || r.callerAuth == nil || r.ticket == nil {
+		if r.relayScreen == nil {
 			return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured on caller session")
 		}
 		now := time.Now()
@@ -1542,7 +1541,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 		if cerr != nil {
 			return nil, cerr
 		}
-		enc, derr := tunnel.DialCallerScreenLane(dialCtx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
+		enc, derr := r.relayScreen.DialVideo(dialCtx, resp.ScreenChannel, resp.ScreenGen, now)
 		if derr != nil {
 			_ = ctlIn.Close()
 			return nil, derr

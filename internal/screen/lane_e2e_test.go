@@ -303,8 +303,7 @@ func startScreenLendPairWithHandler(
 		CtlCheckDeadline:   ctlDL.Check,
 	}
 	rs := adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
-		CallerAuth:      callerAuth,
-		RelayDataDialer: dataDialer,
+		RelayScreen: tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
 	})
 	t.Cleanup(func() { _ = rs.Close() })
 

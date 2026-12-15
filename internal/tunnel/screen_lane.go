@@ -359,7 +359,48 @@ func NewRelayScreenAttacher(dial DataChannelDialer, auth *HostAuth) *RelayScreen
 // Channel names generation gen's video lane for the open_screen reply.
 func (a *RelayScreenAttacher) Channel(gen uint32) string { return RelayScreenChannelName(gen) }
 
+// RelayScreenVideo is an authenticated relay screen video lane, as a
+// driver sees it: a ScreenConn plus its handshake cost for the budget.
+type RelayScreenVideo interface {
+	ScreenConn
+	HandshakeWireStats() (frames, wireBytes uint64)
+}
+
 // DialVideo dials and authenticates generation gen's video lane.
-func (a *RelayScreenAttacher) DialVideo(ctx context.Context, gen uint32) (*EncryptedConn, error) {
-	return DialHostScreenLane(ctx, a.dial, a.auth, RelayScreenChannelName(gen), gen)
+func (a *RelayScreenAttacher) DialVideo(ctx context.Context, gen uint32) (RelayScreenVideo, error) {
+	enc, err := DialHostScreenLane(ctx, a.dial, a.auth, RelayScreenChannelName(gen), gen)
+	if err != nil {
+		return nil, err
+	}
+	return enc, nil
+}
+
+// CallerRelayScreenAttacher is the Caller side of RelayScreenAttacher: it
+// holds the Caller's handshake keys and the broker dialer in unexported
+// fields.
+type CallerRelayScreenAttacher struct {
+	dial   DataChannelDialer
+	ticket *Ticket
+	auth   CallerAuth
+}
+
+// NewCallerRelayScreenAttacher returns nil when any part is missing.
+func NewCallerRelayScreenAttacher(dial DataChannelDialer, ticket *Ticket, auth *CallerAuth) *CallerRelayScreenAttacher {
+	if dial == nil || ticket == nil || auth == nil {
+		return nil
+	}
+	return &CallerRelayScreenAttacher{dial: dial, ticket: ticket, auth: *auth}
+}
+
+// DialVideo dials generation gen's video lane on the channel the Host
+// named, which must be that generation's relay video channel.
+func (a *CallerRelayScreenAttacher) DialVideo(ctx context.Context, channel string, gen uint32, now time.Time) (ScreenConn, error) {
+	if gen == 0 || channel != RelayScreenChannelName(gen) {
+		return nil, envelope.New(envelope.CodeTicketInvalid, "host named a relay screen channel that is not generation %d's", gen)
+	}
+	enc, err := DialCallerScreenLane(ctx, a.dial, a.ticket, a.auth, channel, gen, now)
+	if err != nil {
+		return nil, err
+	}
+	return enc, nil
 }

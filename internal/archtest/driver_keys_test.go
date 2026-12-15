@@ -28,6 +28,8 @@ func TestDriverSeamCarriesNoKeysOrDialer(t *testing.T) {
 		reflect.TypeFor[hostcap.ServeSpec](),
 		reflect.TypeFor[adbcap.HostSessionOptions](),
 		reflect.TypeFor[tunnel.RelayScreenAttacher](),
+		reflect.TypeFor[adbcap.RemoteSessionOptions](),
+		reflect.TypeFor[tunnel.CallerRelayScreenAttacher](),
 	} {
 		var walk func(path string, ty reflect.Type, depth int)
 		walk = func(path string, ty reflect.Type, depth int) {
