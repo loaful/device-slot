@@ -251,7 +251,7 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 	}
 	n := hxRuns(6, 1000)
 	hxReport(t, fmt.Sprintf("\n### Row R1 (%s)\n\n"+
-		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | egress_after | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|",
 		time.Now().UTC().Format(time.RFC3339)))
 	rng := mrand.New(mrand.NewSource(42))
 	type pair struct{ entry, loss string }
@@ -287,9 +287,9 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 		if r.StopHit == plan.Entry {
 			hits[k]++
 		}
-		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %s |", i, plan.Entry, orDash(r.StopHit), loss,
+		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %s |", i, plan.Entry, orDash(r.StopHit), loss,
 			orDash(r.Outcome), hxMS(r.StopAfterClick), hxMS(r.StopClickToDone), r.PreBarrier, r.PostBarrier,
-			r.HeldChunks, r.LateStale, r.EgressAfter, orDash(r.StopErr+r.CallerErr)))
+			r.HeldChunks, r.LateStale, orDash(r.StopErr+r.CallerErr)))
 		t.Logf("R1 run %d took %s (caller_exit=%d owner_exit=%d cause=%s setup_err=%q)", i, time.Since(t0).Round(time.Millisecond),
 			r.CallerExitCode, r.OwnerExitCode, orDash(r.OwnerCause), r.SetupErr)
 		if !r.StopIssued {
@@ -332,7 +332,7 @@ func hxCheckR1(t *testing.T, i int, entry string, r hxResult) {
 	if entry == "active" {
 		p := r.PreBarrier
 		if r.Outcome != "active_revoked" || p.Admissions == 0 || p.Pings == 0 || p.Writes == 0 || p.Reads == 0 ||
-			p.FramesDelivered == 0 || p.LinesDelivered == 0 || r.HeldChunks == 0 {
+			p.FramesDelivered == 0 || p.LinesDelivered == 0 || p.Egress == 0 || r.HeldChunks == 0 {
 			t.Errorf("run %d: positive control empty before the barrier: outcome=%s %s held_chunks=%d", i, r.Outcome, p, r.HeldChunks)
 		}
 	}

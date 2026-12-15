@@ -134,7 +134,6 @@ type hxResult struct {
 	PostBarrier hxBarrierCounts // gated: after the acknowledgement
 	HeldChunks  int             // device payload chunks the Stop window held (witness armed)
 	LateStale   int             // recorded: pre-barrier records reaching the Caller later than transit allows
-	EgressAfter int             // recorded: Host payload-size carrier egress after the acknowledgement
 }
 
 // hxBarrierCounts counts Caller-driven events on one side of the Stop
@@ -148,15 +147,25 @@ type hxBarrierCounts struct {
 	FramesDelivered int // video frames delivered to the Caller (post: emitted after the barrier)
 	LinesDelivered  int // hxstream lines delivered to the Caller (post: emitted after the barrier)
 	HeldDelivered   int // held pre-Stop lines delivered to the Caller (post only)
+	// Egress counts Host payload-size carrier egress (direct UDP h2c
+	// datagrams >= hxPayloadDatagramMin, relay Host payload channels): post
+	// = after the acknowledgement until the run ends (late buffered sends
+	// from Host transport or app buffers), pre = the hxEgressControl window
+	// before the click (payload was flowing toward the Caller).
+	Egress int
 }
 
+// hxEgressControl is the pre-click window whose Host egress is the
+// positive control for the post-acknowledgement egress gate.
+const hxEgressControl = 200 * time.Millisecond
+
 func (p hxBarrierCounts) Total() int {
-	return p.Admissions + p.Writes + p.Reads + p.FramesDelivered + p.LinesDelivered + p.HeldDelivered
+	return p.Admissions + p.Writes + p.Reads + p.FramesDelivered + p.LinesDelivered + p.HeldDelivered + p.Egress
 }
 
 func (p hxBarrierCounts) String() string {
-	return fmt.Sprintf("adm=%d(ping=%d) wr=%d rd=%d frames=%d lines=%d held=%d",
-		p.Admissions, p.Pings, p.Writes, p.Reads, p.FramesDelivered, p.LinesDelivered, p.HeldDelivered)
+	return fmt.Sprintf("adm=%d(ping=%d) wr=%d rd=%d frames=%d lines=%d held=%d egress=%d",
+		p.Admissions, p.Pings, p.Writes, p.Reads, p.FramesDelivered, p.LinesDelivered, p.HeldDelivered, p.Egress)
 }
 
 type hxHoldEnvelope struct {
@@ -321,7 +330,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 
 	// --- Owner Stop (assigned before either side starts: the provider
 	// hooks may fire it) ---
-	var barrierNS atomic.Int64
+	var barrierNS, stopClickNS atomic.Int64
 	doStop = func() {
 		var rec store.LeaseRecord
 		for {
@@ -346,6 +355,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			time.Sleep(hxHoldLead)
 		}
 		click := hxNow()
+		stopClickNS.Store(click)
 		if sc.Stop.Blackhole {
 			router.setDrop(hxDropAllUDP)
 			hb.proxy.blackhole.Store(true)
@@ -725,9 +735,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 				}
 			}
 		}
-		da, _ := router.largeH2CAfter(b)
-		ra, _ := hb.proxy.hostEgressAfter(b)
-		res.EgressAfter = da + ra
+		end, c := hxNow(), stopClickNS.Load()
+		res.PostBarrier.Egress = router.largeH2CBetween(b, end) + hb.proxy.hostEgressBetween(b, end)
+		res.PreBarrier.Egress = router.largeH2CBetween(c-int64(hxEgressControl), c) + hb.proxy.hostEgressBetween(c-int64(hxEgressControl), c)
 		switch {
 		case !res.Committed:
 			res.Outcome = "setup_cancelled"

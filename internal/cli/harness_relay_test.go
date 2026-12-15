@@ -128,15 +128,13 @@ func startHXTCPProxy(upstream string, prof hxProfile, seed int64, rtt time.Durat
 	return p, nil
 }
 
-// hostEgressAfter counts Host payload-channel chunks sent strictly after ns.
-func (p *hxTCPProxy) hostEgressAfter(ns int64) (after, before int) {
+// hostEgressBetween counts Host payload-channel chunks sent in (lo, hi].
+func (p *hxTCPProxy) hostEgressBetween(lo, hi int64) (n int) {
 	p.egressMu.Lock()
 	defer p.egressMu.Unlock()
 	for _, v := range p.hostEgrNS {
-		if v > ns {
-			after++
-		} else {
-			before++
+		if v > lo && v <= hi {
+			n++
 		}
 	}
 	return
