@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"encoding/json"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -185,7 +186,8 @@ func TestRunShareTransportIDMismatchAndWrongCallerKeyRejected(t *testing.T) {
 
 	// 1. Wrong transport_id fails closed BEFORE bumping fence.
 	if _, err := lend.RunShare(context.Background(), req, lend.WorkerConfig{
-		StateDir: stateDir,
+		HostDriver: androidhost.Driver{},
+		StateDir:   stateDir,
 		DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
 			return []lend.DeviceOption{{Serial: "emulator-5554", State: "device", TransportID: 42}}, nil
 		},
@@ -214,7 +216,8 @@ func TestRunShareTransportIDMismatchAndWrongCallerKeyRejected(t *testing.T) {
 	shareDone := make(chan error, 1)
 	go func() {
 		_, serr := lend.RunShare(context.Background(), req, lend.WorkerConfig{
-			StateDir: stateDir,
+			HostDriver: androidhost.Driver{},
+			StateDir:   stateDir,
 			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{{Serial: "emulator-5554", State: "device", TransportID: 9}}, nil
 			},
@@ -308,7 +311,8 @@ func TestRunShareRelayEnforcesCallerEd25519AndX25519HostSide(t *testing.T) {
 		errCh := make(chan error, 1)
 		go func() {
 			res, serr := lend.RunShare(context.Background(), req, lend.WorkerConfig{
-				StateDir: stateDir,
+				HostDriver: androidhost.Driver{},
+				StateDir:   stateDir,
 				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{Serial: req.Serial, State: "device", TransportID: req.TransportID}}, nil
 				},
@@ -520,7 +524,8 @@ func TestRunShareCancelBeforeHandshakeDirectSignalingAndBlockedEmit(t *testing.T
 
 			go func() {
 				_, serr := lend.RunShare(context.Background(), req, lend.WorkerConfig{
-					StateDir: stateDir,
+					HostDriver: androidhost.Driver{},
+					StateDir:   stateDir,
 					DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
 						return []lend.DeviceOption{{Serial: req.Serial, State: "device", TransportID: req.TransportID}}, nil
 					},

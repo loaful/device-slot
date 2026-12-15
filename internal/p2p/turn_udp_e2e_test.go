@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -436,6 +437,7 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	ownerSTUN := true
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportAuto,
@@ -1408,6 +1410,7 @@ func TestTurnUDPZeroSecretAuditAllOutputs(t *testing.T) {
 	ownerSTUN := true
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportAuto,

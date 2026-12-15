@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"net"
 	"net/http"
@@ -337,6 +338,7 @@ func TestWorkerUntrustedBrokerZeroDialAndZeroFiles(t *testing.T) {
 	inv := sec.Invitation()
 	presenterCalled := false
 	_, err = lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{"https://trusted.example.com/slot"},
@@ -406,6 +408,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	// Attempt 1: Cancel silently (rid stays unconsumed!).
 	var seenDevices []lend.DeviceOption
 	_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
@@ -438,6 +441,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	}, 1)
 	go func() {
 		r, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -548,6 +552,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		w1Done := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -566,6 +571,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 
 		// Concurrent second worker for same rid MUST be refused immediately!
 		_, dupErr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -627,6 +633,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		inv := sec.Invitation()
 		// Empty rights in ConsentSelection MUST fail closed (never default to full).
 		_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -646,6 +653,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		wDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -725,6 +733,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 		<-waiting
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -765,6 +774,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 		<-waiting
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -831,6 +841,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		}, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -938,6 +949,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		wDone := make(chan lend.WorkerResult, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -1017,6 +1029,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		wDone := make(chan lend.WorkerResult, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -1094,6 +1107,7 @@ func TestWorkerFailedAcceptRollsBackPoolLease(t *testing.T) {
 	}()
 
 	_, err = lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
@@ -1194,6 +1208,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1287,6 +1302,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1392,6 +1408,7 @@ func TestWorkerRejectsPhoneDisappearingOrReconnectingUnderPoolLock(t *testing.T)
 			wErrCh := make(chan error, 1)
 			go func() {
 				_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+					HostDriver:        androidhost.Driver{},
 					Transport:         lend.TransportRelay,
 					StateDir:          stateDir,
 					ConfiguredBrokers: []string{brokerURL},
@@ -1479,6 +1496,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 	wDone := make(chan wRes, 1)
 	go func() {
 		r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1557,6 +1575,7 @@ func TestWorkerRIDLockTimeoutPreservesInodeWithoutUnlink(t *testing.T) {
 	wDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:          androidhost.Driver{},
 			Transport:           lend.TransportRelay,
 			StateDir:            stateDir,
 			ConfiguredBrokers:   []string{brokerURL},
@@ -1656,6 +1675,7 @@ func TestWorkerPublishFailureUnblocksControlHandlerAndCleansPartialLease(t *test
 	done := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1788,6 +1808,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	wDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1870,6 +1891,7 @@ func TestWorkerAnchorsOfferDualDeadlineBeforeOnRIDLocked(t *testing.T) {
 
 	var cleaned atomic.Bool
 	_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},

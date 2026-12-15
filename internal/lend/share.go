@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/sanitize"
@@ -409,7 +408,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 
 	resSlot, err := reserveSlotInPool(
 		ctx, cfg.StateDir, req.Serial, req.TransportID, callerFP, req.Broker,
-		req.Rights, adbproto.Profile(caps.Profile), ttl, cfg.poolLockTimeout(),
+		req.Rights, caps.Profile, ttl, cfg.poolLockTimeout(),
 		cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
 		cfg.DiscoverDevices, cfg.StartControl, onControlRevoke, closeBarrier,
 		true, true, "share", "share:",
@@ -419,7 +418,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 	}
 
 	rollbackLease := func(reason string) error {
-		return rollbackReservedSlot(cfg, req.Serial, resSlot, callerFP, "share", "share-local", "share-operator", "share_rolled_back", adbproto.Profile(caps.Profile), reason, closeBarrier)
+		return rollbackReservedSlot(cfg, req.Serial, resSlot, callerFP, "share", "share-local", "share-operator", "share_rolled_back", caps.Profile, reason, closeBarrier)
 	}
 
 	ownerSTUN := cfg.effectiveSTUN()

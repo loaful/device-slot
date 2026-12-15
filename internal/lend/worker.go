@@ -5,7 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"fmt"
-	"github.com/loaful/device-slot/internal/adbcap"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,12 +19,10 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/loaful/device-slot/internal/adbbridge"
-	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/sanitize"
-	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -213,11 +211,15 @@ type WorkerConfig struct {
 	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
 	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
-	DialUpstream      adbbridge.UpstreamDialer
-	StartControl      ControlStarter
-	Presenter         Presenter
-	HTTPClient        *http.Client
-	OwnerName         string
+	DialUpstream      func(ctx context.Context) (net.Conn, error)
+	// HostDriver opens device access and serves the granted capabilities
+	// (internal/androidhost for Android physical devices, wired by
+	// internal/cli). Required.
+	HostDriver   hostcap.Driver
+	StartControl ControlStarter
+	Presenter    Presenter
+	HTTPClient   *http.Client
+	OwnerName    string
 
 	Now                    func() time.Time
 	NowMono                func() time.Duration
@@ -428,6 +430,9 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 	if cfg.DialUpstream == nil {
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires an upstream adb dialer")
+	}
+	if cfg.HostDriver == nil {
+		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires a host driver")
 	}
 	if cfg.StartControl == nil {
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires a control socket starter")
@@ -679,7 +684,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			// anchor the single issuance DualDeadline once (S2-1, S2-4).
 			resSlot, rerr := reserveSlotInPool(
 				pctx, cfg.StateDir, sel.Serial, expectedTransportID, callerFP, inv.BrokerURL,
-				sel.Rights, adbproto.Profile(caps.Profile), sel.TTL, cfg.poolLockTimeout(),
+				sel.Rights, caps.Profile, sel.TTL, cfg.poolLockTimeout(),
 				cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
 				cfg.DiscoverDevices, cfg.StartControl, onControlRevoke, closeBarrier,
 				false, false, "lend", "lend:",
@@ -689,7 +694,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			}
 
 			rollbackLease := func(reason string) error {
-				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", adbproto.Profile(caps.Profile), reason, closeBarrier)
+				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", caps.Profile, reason, closeBarrier)
 			}
 
 			ttlSec := int(sel.TTL / time.Second)
@@ -790,28 +795,20 @@ func serveGrantedHostSession(
 	onBeforeDial func() error,
 ) (WorkerResult, error) {
 	tk := granted.grant.Ticket
-	pol := adbcap.PolicyFor(tk.Capabilities)
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
 
-	bridge, err := adbbridge.New(adbbridge.Config{
-		Meta: adbbridge.LeaseMeta{
-			LeaseID:     tk.LeaseID,
-			Slot:        tk.Slot,
-			Serial:      tk.Serial,
-			Fence:       tk.Fence,
-			Profile:     pol.Profile,
-			ExpiresAt:   granted.expiresWall,
-			DeviceProps: granted.deviceProps,
-		},
-		Policy:                      pol,
+	bridge, err := cfg.HostDriver.OpenDevice(hostcap.DeviceSpec{
+		Ticket:                      tk,
+		ExpiresAt:                   granted.expiresWall,
+		DeviceProps:                 granted.deviceProps,
 		DialUpstream:                cfg.DialUpstream,
+		ExpectedUpstreamTransportID: granted.transportID,
+		StateDir:                    cfg.StateDir,
 		RevSocketRoot:               store.RevSocketDir(cfg.StateDir),
 		Now:                         cfg.now,
 		NowMono:                     cfg.NowMono,
 		CheckDeadline:               leaseDL.Check,
-		ExpectedUpstreamTransportID: granted.transportID,
-		DisableExpiryTimer:          true, // owned by this worker's single-cause supervisor
 	})
 	if err != nil {
 		closeBarrier()
@@ -836,7 +833,7 @@ func serveGrantedHostSession(
 		return WorkerResult{}, err
 	}
 
-	var hs *adbcap.HostSession
+	var hs hostcap.Session
 	var chosen termSignal
 	var hasChosen bool
 	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
@@ -991,21 +988,6 @@ func serveGrantedHostSession(
 			hasChosen = true
 		} else {
 			dialPhase = tunnel.PhaseActive
-			screenHandler := cfg.ScreenHandler
-			var (
-				screenPrepare         tunnel.ScreenPrepareFunc
-				screenPreparedHandler tunnel.ScreenPreparedHandler
-			)
-			if screenHandler == nil && tk.Capabilities.AllowScreen {
-				hcfg := screen.HostScreenHandlerConfig{
-					Bridge:   bridge,
-					StateDir: cfg.StateDir,
-					Now:      cfg.now,
-				}
-				screenHandler = screen.NewHostScreenHandler(hcfg)
-				screenPrepare = screen.NewHostScreenPrepare(hcfg)
-				screenPreparedHandler = screen.NewHostScreenPreparedHandler()
-			}
 			hostAuth := &tunnel.HostAuth{
 				Ticket:        tk,
 				HostPriv:      granted.hostPriv,
@@ -1021,17 +1003,16 @@ func serveGrantedHostSession(
 			if tk.Executor == "share" {
 				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
-			hs = adbcap.ServeHostSessionWithOptions(bridge, hostTr, adbcap.HostSessionOptions{
-				RequireCommit:         true,
-				AllowScreen:           tk.Capabilities.AllowScreen,
-				ScreenRights:          tk.Rights,
-				HostAuth:              hostAuth,
-				RelayDataDialer:       dataDialer,
-				RelayScreenMaxFrames:  cfg.RelayScreenMaxFrames,
-				RelayScreenMaxBytes:   cfg.RelayScreenMaxBytes,
-				ScreenHandler:         screenHandler,
-				ScreenPrepare:         screenPrepare,
-				ScreenPreparedHandler: screenPreparedHandler,
+			var serveErr error
+			hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
+				RequireCommit:        true,
+				HostAuth:             hostAuth,
+				RelayDataDialer:      dataDialer,
+				RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
+				RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
+				StateDir:             cfg.StateDir,
+				Now:                  cfg.now,
+				ScreenHandler:        cfg.ScreenHandler,
 				OnCallerReleased: func(tunnel.TerminalNotice) {
 					// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 					signalTerm(termSignal{
@@ -1041,7 +1022,15 @@ func serveGrantedHostSession(
 					})
 				},
 			})
-			if cfg.OnGrantActivated != nil {
+			if serveErr != nil {
+				// Only a driver/device mismatch fails here: end the grant
+				// on the transport, with no capability ever served.
+				hs = nil
+				_ = hostTr.Close()
+				chosen = termSignal{cause: string(tunnel.CauseTransportError), detail: closedDetailForCause(tunnel.CauseTransportError), code: envelope.As(serveErr).Code}
+				hasChosen = true
+			}
+			if serveErr == nil && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
 				if a := hostTr.LocalAttribution(); a != nil {
 					cp := a.Sanitized()
@@ -1227,7 +1216,7 @@ func serveGrantedHostSession(
 	if auditHostID == "" {
 		auditHostID = tk.HostID
 	}
-	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, tk.Serial, tk.LeaseID, tk.Fence, string(pol.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
+	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, tk.Serial, tk.LeaseID, tk.Fence, string(tk.Capabilities.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()
@@ -1291,7 +1280,7 @@ func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, cal
 }
 
 //go:noinline
-func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant, callerFP, executor, hostID, approver, event string, profile adbproto.Profile, reason string, closeBarrier func()) error {
+func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant, callerFP, executor, hostID, approver, event string, profile tunnel.Profile, reason string, closeBarrier func()) error {
 	// Release any control-socket waiter BEFORE acquiring pool.lock
 	// so slot.Manager takeover never deadlocks.
 	closeBarrier()
@@ -1505,7 +1494,7 @@ func reserveSlotInPool(
 	expectedTransportID uint64,
 	callerFP, brokerURL string,
 	rights Rights,
-	profile adbproto.Profile,
+	profile tunnel.Profile,
 	ttl time.Duration,
 	lockTimeout time.Duration,
 	nowFn func() time.Time,

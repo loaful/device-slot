@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -174,6 +175,7 @@ func runRealP2PLendE2E(t *testing.T, cfg p2pE2ERunConfig) p2pE2ERunResult {
 	ownerSTUN := !cfg.disableSTUN
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:             androidhost.Driver{},
 			StateDir:               stateDir,
 			ConfiguredBrokers:      []string{brokerURL},
 			MaxTTL:                 10 * time.Minute,
