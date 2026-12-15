@@ -612,6 +612,7 @@ func handleHostStream(h *HostSession, st tunnel.Stream) {
 		// closes the stream first, its requester went away: cancel the open
 		// so the service never reaches the device (v0.9.0 spec §11).
 		pf := adbproto.StartPrefetch(st)
+		defer pf.Stop()
 		opCtx, cancelOp := context.WithCancel(h.dataCtx)
 		defer cancelOp()
 		stopWatch := make(chan struct{})
@@ -632,6 +633,7 @@ func handleHostStream(h *HostSession, st tunnel.Stream) {
 			_ = devStream.Close()
 			return
 		}
+		pf.Detach()
 		spliceStreams(h.dataCtx, prefetchedStream{Stream: st, pf: pf}, devStream)
 
 	case "open_reverse":
