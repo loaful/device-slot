@@ -51,9 +51,11 @@ Caller; X3b = all UDP dropped once either side sent its first QUIC datagram;
 X3pin = the Caller presents a Csk that differs from the ticket's pin.
 
 Limits: relay loss is modeled as seeded loss of whole TCP segments, delayed by
-one retransmission timeout, not as a kernel TCP stack. Bandwidth is a
-token-bucket per direction. The fake device emits synthetic frames every 33 ms
-and echoes taps; TTFF is Caller `borrow` start to the first decoded frame.
+one retransmission timeout, not as a kernel TCP stack. Bandwidth is modeled
+as serialization delay per direction (each packet waits until the link is
+free). The fake device emits synthetic frames every 33 ms and echoes taps.
+TTFF runs from the Owner's consent click to the first video wire record the
+Caller reads from `screen.sock`; it includes no H.264 decode or rendering.
 
 ## Rows L0, X1, X2, X3 (30 cold starts each, 10 s window)
 
@@ -78,14 +80,16 @@ history does not say why the direct path failed.
 | X1 | direct_p2p | 858.7 | 92.5 / 109.6 | 599/600 | 39.2 / 151.4 | 0 |
 | X2 | relay (`ice_timeout`) | 5942.8 | 131.9 / 149.3 | 580/600 | 41.4 / 1046.3 | 19 |
 
-Over 600 s the relay path froze for more than 1 s 19 times and lost 20 of 600
-taps; the direct paths did not freeze.
+Over 600 s the relay path froze for more than 1 s 19 times and left 20 of 600
+taps without a matched echo (unmatched at the Caller, not shown to be lost at
+the device); the direct paths did not freeze.
 
 ## R1 Owner Stop (300 runs, `-race`)
 
-Entries cycle Stop during the handshake, at Commit, and while active; each runs
-with the broker path at 0 % loss and with it blackholed (100 %) after the entry
-point. Every (entry, loss) pair was hit 50 times.
+Entries cycle Stop during the handshake, at Commit, and while active, on the
+L0 (direct LAN) scenario; each runs at 0 % loss and with both the direct UDP
+and the broker traffic frozen (100 %) from the click until the Stop returns.
+Every (entry, loss) pair was hit 50 times.
 
 | loss | runs | Stop request -> acknowledgement p50 / p95 / max ms |
 |---|---|---|
@@ -95,14 +99,17 @@ point. Every (entry, loss) pair was hit 50 times.
 Post-acknowledgement events at the observed sinks: 0 in all 300 runs.
 
 What this measures on v0.8.2, and what it does not:
-- The click is the control-socket Stop (`lend stop`), timed to the reply. The
-  GUI Stop calls the same handler but was not driven here.
+- The click is the harness calling the control-socket helper
+  (`adbadapter.RequestControlRevoke`), timed to its reply; it is not the full
+  `lend stop` CLI. The GUI Stop calls the same handler but was not driven
+  here.
 - v0.8.2 answers the Stop only after its teardown sent `owner_revoked` on the
   ctl lane and waited for the peer's `terminal_ack`, bounded by
   `defaultTerminalNoticeTimeout` = 1 s (`internal/lend/worker.go:33`, teardown
   steps 3 and 5 at `worker.go:1118`). With a blackholed broker the reply
-  therefore takes about 1.1 s; at 0 % loss it takes that RPC's round trip over
-  the relay, about 125 ms.
+  therefore takes about 1.1 s. At 0 % loss the committed path is direct, and
+  the reply takes about 125 ms; this file does not break that figure down
+  further.
 - The sinks are the Host's upstream ADB admissions, device writes and reads,
   and frames and lines delivered to the Caller. The Host's application-level
   payload sends (the witness added in Slice 2) did not exist yet, so a
