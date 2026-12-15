@@ -76,6 +76,7 @@ type hxDropFunc func(r *hxRouter, dir hxDir, payload []byte) bool
 type hxPacket struct {
 	data []byte
 	from *net.UDPAddr
+	quic bool
 }
 
 type hxRouter struct {
@@ -97,11 +98,28 @@ type hxRouter struct {
 	drop atomic.Pointer[hxDropFunc]
 
 	// Observability (zero-secret counters).
-	sent        [2]atomic.Int64
-	dropped     [2]atomic.Int64
-	quicSeen    [2]atomic.Int64 // QUIC (non-STUN) datagrams offered per direction
-	firstQUICNS [2]atomic.Int64 // unix-nano of the first QUIC datagram per direction
+	sent          [2]atomic.Int64
+	dropped       [2]atomic.Int64
+	hookDropped   [2]atomic.Int64 // drops decided by the drop predicate (the row's impairment fired)
+	quicSeen      [2]atomic.Int64 // QUIC (non-STUN) datagrams offered per direction
+	quicDelivered [2]atomic.Int64 // QUIC datagrams that reached the far socket per direction
+	firstQUICNS   [2]atomic.Int64 // hxNow of the first QUIC datagram per direction
+
+	egressMu sync.Mutex
+	largeH2C []int64 // hxNow send times of payload-size Host->Caller QUIC datagrams
 }
+
+// hxT0 anchors the harness's single monotonic clock: every cutoff and every
+// sink sample uses hxNow, never wall time.
+var hxT0 = time.Now()
+
+func hxNow() int64 { return int64(time.Since(hxT0)) }
+
+// hxPayloadDatagramMin separates payload-bearing datagrams from control
+// traffic on the direct carrier. The fake device pads every payload record
+// (video frames, hxstream lines, bulk data) well above it, while ACKs,
+// CONNECTION_CLOSE, and ctl terminal notices stay far below it.
+const hxPayloadDatagramMin = 1000
 
 // newHXRouter builds a fabric where every address inside callerPrefix is the
 // Caller and every other address is the Host.
@@ -191,28 +209,44 @@ func (r *hxRouter) send(from, to *net.UDPAddr, payload []byte) {
 		return
 	}
 	dir := r.dirOf(from)
+	now := hxNow()
 	r.sent[dir].Add(1)
-	if !hxIsSTUN(payload) {
+	quic := !hxIsSTUN(payload)
+	if quic {
 		if r.quicSeen[dir].Add(1) == 1 {
-			r.firstQUICNS[dir].Store(time.Now().UnixNano())
+			r.firstQUICNS[dir].Store(now)
+		}
+		if dir == hxH2C && len(payload) >= hxPayloadDatagramMin {
+			r.egressMu.Lock()
+			r.largeH2C = append(r.largeH2C, now)
+			r.egressMu.Unlock()
 		}
 	}
 	if fn := r.drop.Load(); fn != nil && (*fn)(r, dir, payload) {
 		r.dropped[dir].Add(1)
+		r.hookDropped[dir].Add(1)
 		return
 	}
 	ap := netip.AddrPortFrom(addr.Unmap(), uint16(to.Port))
+	pkt := hxPacket{
+		data: append([]byte(nil), payload...),
+		from: &net.UDPAddr{IP: append(net.IP(nil), from.IP...), Port: from.Port},
+		quic: quic,
+	}
 
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	p := r.prof[dir]
 	if p.Loss > 0 && r.rng.Float64() < p.Loss {
-		r.mu.Unlock()
 		r.dropped[dir].Add(1)
 		return
 	}
 	dst := r.sockets[ap]
-	now := time.Now()
-	start := now
+	if dst == nil {
+		return
+	}
+	wall := time.Now()
+	start := wall
 	if p.Mbps > 0 {
 		if r.linkFree[dir].After(start) {
 			start = r.linkFree[dir]
@@ -228,29 +262,39 @@ func (r *hxRouter) send(from, to *net.UDPAddr, payload []byte) {
 	at := start.Add(p.OneWay + jit)
 	// Jitter never reorders: delivery times are monotonic per direction, as
 	// on a single bottleneck queue (spec §13 profiles are RTT/jitter, not
-	// reordering; QUIC would read reordering as loss).
+	// reordering; QUIC would read reordering as loss). Timestamp assignment
+	// and queue insertion happen under the same lock, so concurrent senders
+	// cannot enqueue out of order.
 	if at.Before(r.lastAt[dir]) {
 		at = r.lastAt[dir]
 	}
 	r.lastAt[dir] = at
-	r.mu.Unlock()
-	if dst == nil {
-		return
-	}
-	pkt := hxScheduled{at: at, dst: dst, pkt: hxPacket{
-		data: append([]byte(nil), payload...),
-		from: &net.UDPAddr{IP: append(net.IP(nil), from.IP...), Port: from.Port},
-	}}
 	select {
-	case r.queues[dir] <- pkt:
+	case r.queues[dir] <- hxScheduled{at: at, dst: dst, dir: dir, pkt: pkt}:
 	default:
 		r.dropped[dir].Add(1) // bottleneck queue overflow
 	}
 }
 
+// largeH2CAfter counts Host->Caller QUIC datagrams of payload size sent
+// strictly after ns (hxNow clock): the Host's carrier egress meter.
+func (r *hxRouter) largeH2CAfter(ns int64) (after, before int) {
+	r.egressMu.Lock()
+	defer r.egressMu.Unlock()
+	for _, v := range r.largeH2C {
+		if v > ns {
+			after++
+		} else {
+			before++
+		}
+	}
+	return
+}
+
 type hxScheduled struct {
 	at  time.Time
 	dst *hxUDPConn
+	dir hxDir
 	pkt hxPacket
 }
 
@@ -270,6 +314,9 @@ func (r *hxRouter) runQueue(q <-chan hxScheduled) {
 				case <-r.closed:
 					return
 				}
+			}
+			if s.pkt.quic {
+				r.quicDelivered[s.dir].Add(1)
 			}
 			s.dst.deliver(s.pkt)
 		}
@@ -518,12 +565,12 @@ func (hxTimeoutErr) Temporary() bool { return true }
 // hxDropAllUDP blocks every datagram (X2: UDP blocked, no IPv6/TURN).
 func hxDropAllUDP(*hxRouter, hxDir, []byte) bool { return true }
 
-// hxDropC2HAfterServerFlight drops every Caller->Host datagram once the Host
-// has emitted its first QUIC (non-STUN) datagram, i.e. the server's handshake
-// flight (X3, #27 per agy-10's probe). STUN in either direction passes until
-// then so ICE selects a pair normally.
+// hxDropC2HAfterServerFlight drops every Caller->Host datagram once a Host
+// QUIC (non-STUN) datagram has been delivered to the Caller, i.e. the
+// server's handshake flight arrived (X3, #27 per agy-10's probe). STUN in
+// either direction passes until then so ICE selects a pair normally.
 func hxDropC2HAfterServerFlight(r *hxRouter, dir hxDir, _ []byte) bool {
-	return dir == hxC2H && r.quicSeen[hxH2C].Load() > 0
+	return dir == hxC2H && r.quicDelivered[hxH2C].Load() > 0
 }
 
 // hxDropAllAfterICE drops every datagram in both directions once either side

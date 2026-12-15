@@ -15,9 +15,12 @@ package cli
 // asserts are limited to what this Goal's BOUNDARIES name.
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
 	"fmt"
 	"io"
-	"math/rand"
+	mrand "math/rand"
 	"net"
 	"os"
 	"sort"
@@ -27,6 +30,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/adbproto"
+	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 )
 
@@ -122,8 +126,8 @@ func TestHarnessMatrixRows(t *testing.T) {
 
 // hxCheckRow holds the structural asserts that already hold on v0.8.2
 // (commit, path classification, fallback class, zero broker data channels on
-// direct). Latency bounds are recorded, and gated only in the Slice that
-// BOUNDARIES names for them.
+// direct) and that each row's impairment actually fired. Latency bounds are
+// recorded, and gated only in the Slice that BOUNDARIES names for them.
 func hxCheckRow(t *testing.T, row string, r hxResult) {
 	t.Helper()
 	if !r.Committed {
@@ -153,104 +157,181 @@ func hxCheckRow(t *testing.T, row string, r hxResult) {
 			t.Errorf("%s: fallback_reason=%q, want a pure reachability reason", row, r.FallbackReason)
 		}
 	}
+	// The distinguishing impairment fired.
+	switch row {
+	case "L0", "X1":
+		if r.HookDroppedC2H+r.HookDroppedH2C != 0 {
+			t.Errorf("%s: %d datagrams dropped by a predicate on an unimpaired row", row, r.HookDroppedC2H+r.HookDroppedH2C)
+		}
+	case "X2":
+		if r.HookDroppedC2H == 0 || r.HookDroppedH2C == 0 {
+			t.Errorf("X2: UDP block never fired both ways (c2h=%d h2c=%d)", r.HookDroppedC2H, r.HookDroppedH2C)
+		}
+	case "X3a":
+		// The server flight reached the Caller, and the Caller's answer died.
+		if r.QUICDeliveredH2C == 0 || r.HookDroppedC2H == 0 || r.HookDroppedH2C != 0 {
+			t.Errorf("X3a: server flight delivered=%d, c2h dropped=%d, h2c dropped=%d; want >0, >0, 0",
+				r.QUICDeliveredH2C, r.HookDroppedC2H, r.HookDroppedH2C)
+		}
+	case "X3b":
+		if r.QUICDeliveredH2C != 0 || r.HookDroppedC2H+r.HookDroppedH2C == 0 {
+			t.Errorf("X3b: QUIC delivered h2c=%d dropped=%d; want 0 delivered after ICE and >0 dropped",
+				r.QUICDeliveredH2C, r.HookDroppedC2H+r.HookDroppedH2C)
+		}
+	}
 }
 
+// TestHarnessX3PinFailureNeverFallsBack is the X3 rule that a pin failure
+// is never misclassified as reachability: a Caller presenting the wrong
+// Ed25519 client key on the direct QUIC path makes the Caller abort with
+// approval_binding_failed, the lease never becomes active, the Owner records
+// no reachability fallback, and the broker sees zero relay data channels.
+// (v0.8.2's Owner CloseReport has no pin-failure cause: it records
+// path_negotiation_lost in phase direct_attempt.)
+func TestHarnessX3PinFailureNeverFallsBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("harness rows need full lend flows")
+	}
+	_, rogue, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	someHost, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueCfg, err := lend.DirectClientTLSConfig(rogue, someHost, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := hxRowScenario("L0", hxSeed(0))
+	sc.Name = "X3pin"
+	sc.CallerTLS = func(base *tls.Config) *tls.Config {
+		c := base.Clone()
+		c.Certificates = rogueCfg.Certificates // wrong Csk, real Hsk pin
+		return c
+	}
+	r := runHX(t, sc)
+	hxReport(t, fmt.Sprintf("\nX3pin: committed=%t caller_err=%s owner_err=%s owner_cause=%s fallback=%s data_ch=%d",
+		r.Committed, orDash(r.CallerErr), orDash(r.OwnerErr), orDash(r.OwnerCause), orDash(r.FallbackReason), r.DataUpgrade))
+	if r.Committed {
+		t.Fatalf("X3pin: lease became active on path %q with a wrong Caller pin", r.Path)
+	}
+	if r.CallerErr != string(envelope.CodeApprovalBindingFailed) {
+		t.Errorf("X3pin: caller error = %q, want approval_binding_failed", r.CallerErr)
+	}
+	if r.FallbackReason != "" {
+		t.Errorf("X3pin: owner history fallback_reason = %q, want none (a pin failure is not reachability)", r.FallbackReason)
+	}
+	if r.DataUpgrade != 0 {
+		t.Errorf("X3pin: %d relay data channels after a pin failure, want 0", r.DataUpgrade)
+	}
+}
+
+// hxR1Witness prefixes every post-barrier violation line, so a mutation run
+// is killed only by this witness, not by an unrelated failure.
+const hxR1Witness = "R1-WITNESS"
+
 // TestHarnessR1OwnerStop drives Owner Stop through the per-lease control
-// socket at offsets sampled around Commit (calibrated from a Stop-free run),
-// during the handshake, and while active, at 0% and 100% loss, and counts
-// post-barrier device writes, admissions, and deliveries at the sinks while
-// the Caller keeps pushing for hxObserveAfterBarrier past the barrier.
+// socket, anchored in each run to a boundary observed in that run: the
+// Caller's QUIC handshake (lane handshakes still pending), the Host's
+// receipt of Commit (held briefly, so the Stop lands while Commit is in
+// flight), or an active lease. Each entry runs at 0% and 100% loss. While
+// the Caller keeps pushing for hxObserveAfterBarrier past the Stop
+// acknowledgement (persistent stream, independent admission loop, taps),
+// the Host's device sinks count Caller admissions, writes, and payload
+// reads after it, and the Caller counts deliveries emitted after it plus
+// any held pre-Stop line (the controlled witness).
 func TestHarnessR1OwnerStop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
 	n := hxRuns(6, 1000)
-	base := func(i int) hxScenario {
+	hxReport(t, fmt.Sprintf("\n### Row R1 (%s)\n\n"+
+		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | egress_after | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+		time.Now().UTC().Format(time.RFC3339)))
+	rng := mrand.New(mrand.NewSource(42))
+	type pair struct{ entry, loss string }
+	runs, hits := map[pair]int{}, map[pair]int{}
+	access := map[string][]time.Duration{}
+	post := 0
+	for i := 0; i < n; i++ {
 		sc := hxRowScenario("L0", hxSeed(i))
 		sc.Name = "R1"
 		sc.Rights = lend.RightsDebug
 		sc.Workload = true
 		sc.TapEvery = 20 * time.Millisecond
 		sc.Window = 2 * time.Second
-		return sc
-	}
-	// Calibration: click -> first QUIC datagram and click -> hold active.
-	cal := runHX(t, base(-1))
-	if !cal.Committed || cal.HoldAfterClick <= 0 {
-		t.Fatalf("R1 calibration run did not commit (caller_err=%s)", orDash(cal.CallerErr))
-	}
-	quicAt, holdAt := cal.QUICAfterClick, cal.HoldAfterClick
-	hxReport(t, fmt.Sprintf("\n### Row R1 (%s)\n\ncalibration: click->first QUIC %s ms, click->hold active %s ms\n\n"+
-		"| run | phase | hit | loss | stop_after_click_ms | click_to_access_ms | committed | pre(in/bytes/opens/frames/lines) | post_barrier | err |\n|---|---|---|---|---|---|---|---|---|---|",
-		time.Now().UTC().Format(time.RFC3339), hxMS(quicAt), hxMS(holdAt)))
-
-	rng := rand.New(rand.NewSource(42))
-	var clickToDone []time.Duration
-	post := 0
-	hits := map[string]int{}
-	for i := 0; i < n; i++ {
-		sc := base(i)
-		plan := &hxStopPlan{Blackhole: (i/3)%2 == 1}
-		phase := [...]string{"handshake", "commit", "active"}[i%3]
-		switch phase {
+		plan := &hxStopPlan{Entry: [...]string{"handshake", "commit", "active"}[i%3], Blackhole: (i/3)%2 == 1}
+		switch plan.Entry {
 		case "handshake":
-			lo, hi := quicAt, holdAt-20*time.Millisecond
-			if hi <= lo {
-				hi = lo + time.Millisecond
-			}
-			plan.AfterGrant = lo + time.Duration(rng.Int63n(int64(hi-lo)))
+			plan.Offset = time.Duration(rng.Int63n(int64(2 * time.Millisecond)))
 		case "commit":
-			// Host-side Commit precedes the Caller's hold by about one
-			// one-way delay plus Caller setup: sample [hold-15ms, hold+5ms].
-			plan.AfterGrant = holdAt - 15*time.Millisecond + time.Duration(rng.Int63n(int64(20*time.Millisecond)))
+			plan.Offset = time.Duration(rng.Int63n(int64(2 * time.Millisecond)))
+			plan.CommitHold = time.Duration(15+rng.Intn(25)) * time.Millisecond
 		case "active":
-			plan.AfterFirstFrame = time.Duration(100+rng.Intn(300)) * time.Millisecond
+			plan.Offset = time.Duration(100+rng.Intn(300)) * time.Millisecond
 		}
 		sc.Stop = plan
-		t0 := time.Now()
-		r := runHX(t, sc)
 		loss := "0%"
 		if plan.Blackhole {
 			loss = "100%"
 		}
-		hits[phase+"->"+r.StopPhaseHit]++
-		pre := r.PreBarrier
-		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %t | %d/%d/%d/%d/%d | %d | %s |", i, phase, orDash(r.StopPhaseHit), loss,
-			hxMS(r.StopAfterClick), hxMS(r.StopClickToDone), r.Committed,
-			pre.DeviceInputs, pre.DeviceStreamBytes, pre.DeviceOpens, pre.FramesDelivered, pre.LinesDelivered,
-			r.PostBarrier.Total(), orDash(r.StopErr+r.CallerErr)))
+		t0 := time.Now()
+		r := runHX(t, sc)
+		k := pair{plan.Entry, loss}
+		runs[k]++
+		if r.StopHit == plan.Entry {
+			hits[k]++
+		}
+		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %s |", i, plan.Entry, orDash(r.StopHit), loss,
+			orDash(r.Outcome), hxMS(r.StopAfterClick), hxMS(r.StopClickToDone), r.PreBarrier, r.PostBarrier,
+			r.HeldChunks, r.LateStale, r.EgressAfter, orDash(r.StopErr+r.CallerErr)))
 		t.Logf("R1 run %d took %s (caller_exit=%d owner_exit=%d cause=%s setup_err=%q)", i, time.Since(t0).Round(time.Millisecond),
 			r.CallerExitCode, r.OwnerExitCode, orDash(r.OwnerCause), r.SetupErr)
 		if !r.StopIssued {
 			t.Errorf("run %d: Owner Stop was never issued (%s)", i, r.StopErr)
 			continue
 		}
-		clickToDone = append(clickToDone, r.StopClickToDone)
+		access[loss] = append(access[loss], r.StopClickToDone)
 		post += r.PostBarrier.Total()
-		hxCheckR1(t, i, phase, r)
+		hxCheckR1(t, i, plan.Entry, r)
 	}
-	hxReport(t, fmt.Sprintf("\nR1 summary: runs=%d click->access p50=%s p95=%s max=%s ms; post-barrier events=%d; phase->hit %v", len(clickToDone),
-		hxMS(hxPercentile(clickToDone, 50)), hxMS(hxPercentile(clickToDone, 95)), hxMS(hxMax(clickToDone)), post, hits))
+	// Coverage: every entry/loss pair hit its own boundary in at least half
+	// of its runs, so a pass cannot come from Stops that all landed elsewhere.
+	for k, c := range runs {
+		if hits[k] == 0 || hits[k]*2 < c {
+			t.Errorf("R1 coverage: entry %s at %s loss hit its boundary in %d/%d runs", k.entry, k.loss, hits[k], c)
+		}
+	}
+	for _, loss := range []string{"0%", "100%"} {
+		a := access[loss]
+		hxReport(t, fmt.Sprintf("\nR1 summary %s loss: runs=%d click->access p50=%s p95=%s max=%s ms", loss, len(a),
+			hxMS(hxPercentile(a, 50)), hxMS(hxPercentile(a, 95)), hxMS(hxMax(a))))
+	}
+	hxReport(t, fmt.Sprintf("R1 post-barrier events=%d; boundary hits %v of runs %v", post, hits, runs))
 }
 
-// hxCheckR1 holds R1's asserts that already hold on v0.8.2: the Stop returns
-// its barrier without error, the active-phase positive control shows the
-// Caller workload reached every sink before the barrier (so a zero after it
-// is meaningful), and nothing reaches a sink after it. The <=500 ms bound is
+// hxCheckR1 holds R1's asserts: the Stop returns its acknowledgement without
+// error; in an active run every positive control fired before it (the
+// Caller reached each sink, independent admissions arrived, and the held
+// witness captured pre-Stop payload), so a zero after it is meaningful; and
+// nothing Caller-driven reaches a sink after it. The <=500 ms bound is
 // recorded here and gated by the Slice that adds the Stop barrier.
-func hxCheckR1(t *testing.T, i int, phase string, r hxResult) {
+func hxCheckR1(t *testing.T, i int, entry string, r hxResult) {
 	t.Helper()
 	if r.StopErr != "" {
 		t.Errorf("run %d: Owner Stop failed: %s", i, r.StopErr)
 	}
-	if phase == "active" {
+	if entry == "active" {
 		p := r.PreBarrier
-		if p.DeviceInputs == 0 || p.DeviceStreamBytes == 0 || p.DeviceOpens == 0 || p.FramesDelivered == 0 || p.LinesDelivered == 0 {
-			t.Errorf("run %d: positive control empty before the barrier: %+v", i, p)
+		if r.Outcome != "active_revoked" || p.Admissions == 0 || p.Pings == 0 || p.Writes == 0 || p.Reads == 0 ||
+			p.FramesDelivered == 0 || p.LinesDelivered == 0 || r.HeldChunks == 0 {
+			t.Errorf("run %d: positive control empty before the barrier: outcome=%s %s held_chunks=%d", i, r.Outcome, p, r.HeldChunks)
 		}
 	}
 	if r.PostBarrier.Total() != 0 {
-		t.Errorf("run %d: post-barrier events at the sinks: %+v", i, r.PostBarrier)
+		t.Errorf("%s run=%d entry=%s: post-barrier events at the sinks: %s", hxR1Witness, i, entry, r.PostBarrier)
 	}
 }
 
