@@ -25,8 +25,13 @@ const (
 	// maxCtlScreenPayload bounds one screen record on ctl (input, acks and
 	// their end records are small; video never rides ctl).
 	maxCtlScreenPayload = 4 * 1024
-	// ctlScreenQueue bounds both the send queue and each receiver's buffer.
+	// ctlScreenQueue bounds the send queue (a full queue blocks the writer).
 	ctlScreenQueue = 64
+	// ctlScreenRxQueue bounds each receiver's buffer. The ctl read loop
+	// never blocks on it, so it must hold a full pipelined window: the
+	// screen proxy keeps up to 256 inputs in flight plus credits and acks.
+	// A receiver that still overflows is closed.
+	ctlScreenRxQueue = 1024
 	// maxCtlScreenFrames caps the screen records one lease may move over
 	// ctl (both directions), leaving the broker's 200,000-frame channel cap
 	// room for liveness and terminal traffic for the whole lease.
@@ -74,7 +79,7 @@ func (s *Session) OpenCtlScreenConn(gen uint32) (ScreenConn, error) {
 	if !ok {
 		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "screen input on ctl needs the relay data lane")
 	}
-	c := &ctlScreenConn{s: s, gen: gen, guard: live.CheckLive, rx: make(chan []byte, ctlScreenQueue), closed: make(chan struct{})}
+	c := &ctlScreenConn{s: s, gen: gen, guard: live.CheckLive, rx: make(chan []byte, ctlScreenRxQueue), closed: make(chan struct{})}
 	if err := c.check(); err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -308,4 +309,21 @@ func TestCtlScreenInFlightWriteJoinsTheDataBarrier(t *testing.T) {
 			t.Fatal("held screen record reached the wire after the barrier")
 		}
 	})
+}
+
+// A full pipelined input window (the screen proxy's 256 in-flight inputs
+// plus credits) buffers on a lagging receiver instead of closing it.
+func TestCtlScreenLaggingReceiverHoldsAPipelinedWindow(t *testing.T) {
+	p := newCtlScreenPair(t)
+	_, h := openCtlScreens(t, p, 1)
+	const n = 300
+	for i := 0; i < n; i++ {
+		p.host.deliverCtlScreen(1, []byte{byte(i)}, 64)
+	}
+	buf := make([]byte, 1)
+	for i := 0; i < n; i++ {
+		if _, err := io.ReadFull(h, buf); err != nil || buf[0] != byte(i) {
+			t.Fatalf("record %d: %v %v (receiver closed on a pipelined window)", i, buf, err)
+		}
+	}
 }
