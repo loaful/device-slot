@@ -508,6 +508,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		// before OKAY, cancel the open so the service never reaches the
 		// device (v0.9.0 spec §11).
 		pf := adbproto.StartPrefetch(conn)
+		defer pf.Stop()
 		openCtx, cancelOpen := context.WithCancel(ctx)
 		defer cancelOpen()
 		stopWatch := make(chan struct{})
@@ -538,6 +539,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			_ = stream.Close()
 			return
 		}
+		pf.Detach()
 		spliceADBService(ctx, prefetchedConn{Conn: conn, pf: pf}, stream)
 		return
 	}
