@@ -44,6 +44,7 @@ func startHostScreenSession(ctx context.Context, cfg HostScreenHandlerConfig, ri
 		TeardownTimeout:     cfg.TeardownTimeout,
 		MaxGOPBytes:         cfg.MaxGOPBytes,
 		InitialCreditWindow: cfg.InitialCreditWindow,
+		DeferDeviceCleanup:  true,
 	})
 }
 
@@ -78,7 +79,7 @@ func NewHostScreenPrepare(cfg HostScreenHandlerConfig) tunnel.ScreenPrepareFunc 
 		if err != nil {
 			return nil, nil, err
 		}
-		return sess, func() { _ = sess.CloseWithReason(envelope.CodeSlotOffline) }, nil
+		return sess, func() { sess.CloseDeferringDeviceCleanup(envelope.CodeSlotOffline) }, nil
 	}
 }
 

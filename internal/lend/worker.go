@@ -569,6 +569,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			detail = "lease deadline reached"
 		}
 		signalTerm(termSignal{cause: cause, detail: detail, code: reason})
+		lgate.recordStopCause(tunnel.CloseCause(cause))
 		if inPreGrant.Load() {
 			cancelPreGrant()
 		}
@@ -686,7 +687,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				pctx, cfg.StateDir, sel.Serial, expectedTransportID, callerFP, inv.BrokerURL,
 				sel.Rights, caps.Profile, sel.TTL, cfg.poolLockTimeout(),
 				cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
-				cfg.DiscoverDevices, cfg.StartControl, onControlRevoke,
+				cfg.DiscoverDevices, lgate.controlStarter(cfg.StartControl), onControlRevoke,
 				false, false, "lend", "lend:",
 			)
 			if rerr != nil {
@@ -1023,6 +1024,7 @@ func serveGrantedHostSession(
 			var serveErr error
 			host, serveErr = session.AttachHost(hostTr, gate)
 			if serveErr == nil {
+				lgate.attachHost(host)
 				hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
 					Gate:                 gate,
 					RequireCommit:        true,
@@ -1209,8 +1211,10 @@ func serveGrantedHostSession(
 
 	bridge.WaitCleanup()
 	if bridge.CleanupPending() {
+		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", tk.Serial))
 		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
 	} else {
+		lgate.settleReuse(nil)
 		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
 	}
 
@@ -1745,10 +1749,46 @@ func markLendCleanupPending(stateDir, serial, leaseID string, fence uint64, deta
 type leaseGate struct {
 	*session.Gate
 	dev atomic.Pointer[hostcap.Device]
+
+	// reusable is closed once the worker's device housekeeping finished
+	// and before it takes pool.lock to release the slot: the second phase
+	// of a control-socket revoke (verified cleanup), which every releasing
+	// consumer waits for (review S2-5).
+	reuseOnce sync.Once
+	reusable  chan struct{}
+	reuseErr  error
+
+	// causeMu orders the Stop's cause against the transport attach: the
+	// Stop's cause is recorded on the attached transport the moment the
+	// Stop wins, so a Caller release that follows its acknowledgement
+	// cannot take the attribution (review S2-6).
+	causeMu   sync.Mutex
+	stopCause tunnel.CloseCause
+	host      *session.Host
+}
+
+func (lg *leaseGate) recordStopCause(c tunnel.CloseCause) {
+	lg.causeMu.Lock()
+	defer lg.causeMu.Unlock()
+	if lg.stopCause == "" {
+		lg.stopCause = c
+	}
+	if lg.host != nil {
+		lg.host.RecordCause(lg.stopCause, tunnel.PhaseActive)
+	}
+}
+
+func (lg *leaseGate) attachHost(h *session.Host) {
+	lg.causeMu.Lock()
+	defer lg.causeMu.Unlock()
+	lg.host = h
+	if lg.stopCause != "" {
+		h.RecordCause(lg.stopCause, tunnel.PhaseActive)
+	}
 }
 
 func newLeaseGate() *leaseGate {
-	lg := &leaseGate{}
+	lg := &leaseGate{reusable: make(chan struct{})}
 	lg.Gate = session.NewGate(func() error {
 		if d := lg.dev.Load(); d != nil {
 			return (*d).CheckActive()
@@ -1756,4 +1796,64 @@ func newLeaseGate() *leaseGate {
 		return nil
 	})
 	return lg
+}
+
+// settleReuse publishes the slot's reuse state once: nil when device
+// cleanup was verified, the cleanup error when the slot stays parked.
+func (lg *leaseGate) settleReuse(err error) {
+	lg.reuseOnce.Do(func() {
+		lg.reuseErr = err
+		close(lg.reusable)
+	})
+}
+
+func (lg *leaseGate) awaitReusable(ctx context.Context) error {
+	select {
+	case <-lg.reusable:
+		return lg.reuseErr
+	case <-ctx.Done():
+		return envelope.New(envelope.CodeResourceLocked, "lease cleanup is still running")
+	}
+}
+
+type reusableControl interface {
+	SetAwaitReusable(func(context.Context) error)
+}
+
+// settlingControl settles the reuse state before its control socket
+// closes, so a revoke waiting on it always gets a reply: every worker path
+// closes the control socket only after its last device side effect.
+type settlingControl struct {
+	ControlHandle
+	lg *leaseGate
+}
+
+func (c settlingControl) Close() error {
+	c.lg.settleReuse(nil)
+	return c.ControlHandle.Close()
+}
+
+func (c settlingControl) SocketPath() string {
+	if sp, ok := c.ControlHandle.(interface{ SocketPath() string }); ok {
+		return sp.SocketPath()
+	}
+	return ""
+}
+
+// controlStarter wraps start so the control socket's revoke waits for this
+// lease's verified cleanup before reporting the slot reusable.
+func (lg *leaseGate) controlStarter(start ControlStarter) ControlStarter {
+	if start == nil {
+		return nil
+	}
+	return func(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (ControlHandle, error) {
+		h, err := start(stateDir, leaseID, fence, onRevoke)
+		if err != nil {
+			return nil, err
+		}
+		if r, ok := h.(reusableControl); ok {
+			r.SetAwaitReusable(lg.awaitReusable)
+		}
+		return settlingControl{ControlHandle: h, lg: lg}, nil
+	}
 }

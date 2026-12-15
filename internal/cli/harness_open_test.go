@@ -17,9 +17,21 @@ import (
 // its socket before OKAY. After the dial is released, the service must
 // never reach the device (zero admissions at the Host's device sink). A
 // following open on the same lease is the positive control.
+//
+// The early-input variant (review S2-3 follow-up) writes payload before it
+// closes: a requester that leaves before OKAY is gone whether or not it
+// sent bytes first.
 func TestHarnessAbandonedOpenNeverReachesDevice(t *testing.T) {
-	for _, mode := range []lend.TransportMode{lend.TransportDirect, lend.TransportRelay} {
-		t.Run(string(mode), func(t *testing.T) {
+	for _, tc := range []struct {
+		mode  lend.TransportMode
+		early bool
+	}{{lend.TransportDirect, false}, {lend.TransportRelay, false}, {lend.TransportDirect, true}, {lend.TransportRelay, true}} {
+		mode := tc.mode
+		name := string(mode)
+		if tc.early {
+			name += "-early-input"
+		}
+		t.Run(name, func(t *testing.T) {
 			sinks := newHXSinkLog()
 			sc := hxScenario{
 				Name: "open-" + string(mode), UDP: hxProfileLAN, Broker: hxProfileLAN, LAN: true,
@@ -44,6 +56,12 @@ func TestHarnessAbandonedOpenNeverReachesDevice(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					close(release)
 					t.Fatal("the Host never dialed upstream for the held open")
+				}
+				if tc.early {
+					if _, err := c.Write([]byte("early stdin\n")); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(50 * time.Millisecond)
 				}
 				_ = c.Close()
 				time.Sleep(100 * time.Millisecond)
