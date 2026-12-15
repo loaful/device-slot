@@ -301,3 +301,40 @@ func TestEpochBindingRejectionReachesCallerAsBindingFailure(t *testing.T) {
 		t.Fatalf("caller classified the host's binding rejection as %v (fallback=%v, caller err %T %v, cause %T %v), want approval_binding_failed", got, fb, cerr, cerr, cause, cause)
 	}
 }
+
+// S3-6: closing a direct screen generation unregisters its streams on both
+// ends, so the mux does not retain one entry per generation for the lease.
+func TestClosedScreenGenerationsLeaveTheMux(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	qp := newQUICPair(t, ctx)
+	hostMux := newQUICDataMux(qp.srv, tunnel.FenceGuardConfig{}, false)
+	defer hostMux.Close()
+	callerMux := newQUICDataMux(qp.cli, tunnel.FenceGuardConfig{}, true)
+	defer callerMux.Close()
+	go func() { _, _ = hostMux.AcceptStream(ctx) }() // drives the screen accepts
+
+	for gen := uint32(1); gen <= 3; gen++ {
+		wait, cancelPrep := hostMux.PrepareScreenAccept(gen)
+		cv, cin, err := callerMux.OpenScreenStreams(ctx, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hv, hin, err := wait(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []tunnel.ScreenConn{cv, cin, hv, hin} {
+			_ = c.Close()
+		}
+		cancelPrep()
+	}
+	for name, m := range map[string]*quicDataMux{"host": hostMux, "caller": callerMux} {
+		m.mu.Lock()
+		n := len(m.live)
+		m.mu.Unlock()
+		if n != 0 {
+			t.Errorf("%s mux still holds %d streams after three closed screen generations", name, n)
+		}
+	}
+}

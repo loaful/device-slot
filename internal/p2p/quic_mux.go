@@ -221,7 +221,7 @@ func (m *quicDataMux) OpenScreenStreams(ctx context.Context, gen uint32) (video,
 		m.unregister(v)
 		return nil, nil, err
 	}
-	return v, in, nil
+	return &quicSubstream{FenceGuard: v, mux: m}, &quicSubstream{FenceGuard: in, mux: m}, nil
 }
 
 // PrepareScreenAccept registers a pending screen generation so AcceptStream
@@ -268,7 +268,8 @@ func (m *quicDataMux) PrepareScreenAccept(gen uint32) (wait func(ctx context.Con
 			if v == nil || in == nil {
 				return nil, nil, io.EOF
 			}
-			return v, in, nil
+			// Closing a screen generation unregisters its streams (review S3-6).
+			return &quicSubstream{FenceGuard: v, mux: m}, &quicSubstream{FenceGuard: in, mux: m}, nil
 		case <-m.done:
 			cancel()
 			return nil, nil, io.EOF
