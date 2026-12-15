@@ -258,6 +258,8 @@ func gateMutants() []gateMutant {
 			"TestCtlScreenBufferedInputNotDeliveredAfterFenceRevoked"),
 		ctlScr("C2_ctl_screen_pre_write", "func (o ctlScreenOut) writable() bool {\n\treturn o.conn.check() == nil", "func (o ctlScreenOut) writable() bool {\n\treturn true",
 			"TestCtlScreenNoHostWriteAfterFenceRevoked"),
+		ctlScr("C3_ctl_screen_barrier_join", "\tdefer s.joinCtlScreenWriter()\n", "",
+			"TestCtlScreenInFlightWriteJoinsTheDataBarrier"),
 	)
 	return ms
 }

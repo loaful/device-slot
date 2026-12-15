@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
 )
@@ -33,6 +34,10 @@ const (
 	// ctlScreenFallbackOverhead is the per-record wire estimate when the
 	// ctl lane cannot price a record itself.
 	ctlScreenFallbackOverhead = 64
+	// ctlScreenJoinTimeout bounds how long the data barrier waits for a
+	// screen record already in the ctl writer; past it the ctl lane is
+	// closed so the record cannot complete after the barrier.
+	ctlScreenJoinTimeout = 100 * time.Millisecond
 )
 
 var errCtlScreenClosed = envelope.New(envelope.CodeSlotOffline, "screen input lane closed")
@@ -165,8 +170,51 @@ func (o ctlScreenOut) writable() bool {
 	return o.conn.check() == nil
 }
 
-// closeCtlScreens closes every screen input lane (data barrier, teardown).
+// writeCtlScreen writes one queued screen record if it may still move. The
+// check and the write happen under screenWriteMu, which closeCtlScreens
+// takes after the data lane is marked closed, so no screen record is
+// written after the barrier returns. It reports false when the ctl lane
+// failed.
+func (s *Session) writeCtlScreen(out ctlScreenOut) bool {
+	s.screenWriteMu.Lock()
+	defer s.screenWriteMu.Unlock()
+	if !out.writable() {
+		return true
+	}
+	if err := s.writeOneCtl(out.msg); err != nil {
+		if c := s.ctlEnc.WSCloseCode(); c > 0 {
+			s.recordWSCloseCode(c)
+		}
+		return false
+	}
+	return true
+}
+
+// joinCtlScreenWriter waits for a screen record already in the ctl writer.
+// A writer stuck past ctlScreenJoinTimeout (a stalled peer) gets the ctl
+// lane closed under it: the record fails rather than completes after the
+// barrier, and the session ends on liveness or its other lanes.
+func (s *Session) joinCtlScreenWriter() {
+	joined := make(chan struct{})
+	go func() {
+		s.screenWriteMu.Lock()
+		s.screenWriteMu.Unlock()
+		close(joined)
+	}()
+	t := time.NewTimer(ctlScreenJoinTimeout)
+	defer t.Stop()
+	select {
+	case <-joined:
+	case <-t.C:
+		_ = s.ctlEnc.Close()
+		<-joined
+	}
+}
+
+// closeCtlScreens closes every screen input lane (data barrier, teardown)
+// and joins any screen record the ctl writer already took.
 func (s *Session) closeCtlScreens() {
+	defer s.joinCtlScreenWriter()
 	s.screenMu.Lock()
 	s.screenClosed = true
 	conns := make([]*ctlScreenConn, 0, len(s.screenConns))

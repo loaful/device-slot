@@ -19,6 +19,7 @@ import (
 type ctlScreenPair struct {
 	caller, host *Session
 	revoked      atomic.Bool
+	hostCtl      *writeHookConn // the Host's ctl carrier, for write holds
 }
 
 func newCtlScreenPair(t *testing.T) *ctlScreenPair {
@@ -51,7 +52,9 @@ func newCtlScreenPair(t *testing.T) *ctlScreenPair {
 		return nil
 	}
 	cD, hD := net.Pipe()
-	cC, hC := net.Pipe()
+	cC, rawHC := net.Pipe()
+	hC := newWriteHookConn(rawHC)
+	p.hostCtl = hC
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	callerAuth := CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph}
@@ -232,4 +235,77 @@ func TestCtlScreenFrameCapEndsScreenNotLease(t *testing.T) {
 	if p.caller.localDataClosed.Load() {
 		t.Fatal("cap closed the data lane")
 	}
+}
+
+// holdNextHostCtlWrite holds the Host's next ctl carrier write until release
+// is closed (or the carrier closes), recording when it finished and whether
+// it reached the wire.
+func holdNextHostCtlWrite(p *ctlScreenPair, release <-chan struct{}) (held <-chan struct{}, done <-chan ctlHeldWrite) {
+	heldCh := make(chan struct{})
+	doneCh := make(chan ctlHeldWrite, 1)
+	var once sync.Once
+	p.hostCtl.SetOnWrite(func(b []byte) (int, error, bool) {
+		first := false
+		once.Do(func() { first = true })
+		if !first {
+			return 0, nil, false
+		}
+		close(heldCh)
+		select {
+		case <-release:
+			n, err := p.hostCtl.Conn.Write(b)
+			doneCh <- ctlHeldWrite{at: time.Now(), wrote: err == nil}
+			return n, err, true
+		case <-p.hostCtl.closedCh:
+			doneCh <- ctlHeldWrite{at: time.Now()}
+			return 0, net.ErrClosed, true
+		}
+	})
+	return heldCh, doneCh
+}
+
+type ctlHeldWrite struct {
+	at    time.Time
+	wrote bool
+}
+
+// S3-1: a screen record the ctl writer already took either completes
+// before the data barrier returns or never reaches the wire.
+func TestCtlScreenInFlightWriteJoinsTheDataBarrier(t *testing.T) {
+	t.Run("released", func(t *testing.T) {
+		p := newCtlScreenPair(t)
+		_, h := openCtlScreens(t, p, 1)
+		release := make(chan struct{})
+		held, done := holdNextHostCtlWrite(p, release)
+		if _, err := h.Write([]byte("ack")); err != nil {
+			t.Fatal(err)
+		}
+		<-held
+		go func() { time.Sleep(30 * time.Millisecond); close(release) }()
+		_ = p.host.CloseDataLane()
+		returned := time.Now()
+		w := <-done
+		if w.wrote && w.at.After(returned) {
+			t.Fatalf("screen record reached the ctl carrier %v after the data barrier returned", w.at.Sub(returned))
+		}
+	})
+	t.Run("stuck_peer", func(t *testing.T) {
+		p := newCtlScreenPair(t)
+		_, h := openCtlScreens(t, p, 1)
+		release := make(chan struct{}) // never released
+		held, done := holdNextHostCtlWrite(p, release)
+		if _, err := h.Write([]byte("ack")); err != nil {
+			t.Fatal(err)
+		}
+		<-held
+		start := time.Now()
+		_ = p.host.CloseDataLane()
+		if d := time.Since(start); d > 400*time.Millisecond {
+			t.Fatalf("data barrier waited %v on a stuck ctl write", d)
+		}
+		close(release) // a late release must find the carrier closed
+		if w := <-done; w.wrote {
+			t.Fatal("held screen record reached the wire after the barrier")
+		}
+	})
 }

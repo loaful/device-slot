@@ -557,6 +557,7 @@ type Session struct {
 	// prioSendCh); screenConns are the per-generation receivers.
 	screenSendCh   chan ctlScreenOut
 	screenFrames   atomic.Uint64
+	screenWriteMu  sync.Mutex // held across one screen record's check and write
 	screenMu       sync.Mutex
 	screenConns    map[uint32]*ctlScreenConn
 	screenClosed   bool
@@ -1628,13 +1629,7 @@ func (s *Session) ctlWriteLoop() {
 		// Screen input and acks go before data acks (v0.9.0 spec §12).
 		select {
 		case out := <-s.screenSendCh:
-			if !out.writable() {
-				continue
-			}
-			if err := s.writeOneCtl(out.msg); err != nil {
-				if c := s.ctlEnc.WSCloseCode(); c > 0 {
-					s.recordWSCloseCode(c)
-				}
+			if !s.writeCtlScreen(out) {
 				return
 			}
 			continue
@@ -1647,13 +1642,7 @@ func (s *Session) ctlWriteLoop() {
 		case <-s.ctlDone:
 			return
 		case out := <-s.screenSendCh:
-			if !out.writable() {
-				continue
-			}
-			if err := s.writeOneCtl(out.msg); err != nil {
-				if c := s.ctlEnc.WSCloseCode(); c > 0 {
-					s.recordWSCloseCode(c)
-				}
+			if !s.writeCtlScreen(out) {
 				return
 			}
 		case out := <-s.prioSendCh:
