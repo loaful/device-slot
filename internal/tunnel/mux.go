@@ -768,7 +768,9 @@ func (s *Session) SetHandlers(onTerminal func(TerminalNotice), onCommit func(Pat
 	}
 }
 
-func setSessionScreenStats(s *Session, fn func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)) {
+// SetScreenStats registers the provider of cumulative screen lane counters
+// reported in this Session's CloseReport.
+func (s *Session) SetScreenStats(fn func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)) {
 	if s == nil {
 		return
 	}
@@ -777,7 +779,8 @@ func setSessionScreenStats(s *Session, fn func() (sessions, txB, rxB, txF, rxF u
 	s.handlerMu.Unlock()
 }
 
-func sessionScreenMux(s *Session) ScreenStreamMux {
+// ScreenMux returns the carrier-native screen stream mux, or nil on relay.
+func (s *Session) ScreenMux() ScreenStreamMux {
 	if s == nil || s.dataMux == nil {
 		return nil
 	}
@@ -2338,4 +2341,15 @@ func readLengthPrefixed(r io.Reader, maxLen int) ([]byte, error) {
 		}
 	}
 	return buf, nil
+}
+
+// TerminalNotice is an authenticated, generation-bound terminal intent message
+// sent on the still-open E2EE tunnel (`caller_released` from Caller to Host, or
+// `owner_revoked` from Host to Caller, v0.3.0 spec §5).
+type TerminalNotice struct {
+	Op      string `json:"op"`
+	LeaseID string `json:"lease_id"`
+	Fence   uint64 `json:"fence"`
+	Cause   string `json:"cause,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }

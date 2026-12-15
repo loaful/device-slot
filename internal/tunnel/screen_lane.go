@@ -29,14 +29,15 @@ const (
 	// (>= full 3-frame diskless handshake ~610 B) so failed handshakes never
 	// undercharge and reopens with insufficient remainder fail cleanly with
 	// screen_budget_exhausted without dialing a new WS.
-	minRelayHandshakeFrames uint64 = 3
-	minRelayHandshakeBytes  uint64 = 1024
+	MinRelayHandshakeFrames uint64 = 3
+	MinRelayHandshakeBytes  uint64 = 1024
 
 	// screenRelayStreamIDBase separates relay screen stream IDs from data(0) and ctl(1).
 	screenRelayStreamIDBase uint32 = 100
 
-	screenModeDirect = "direct"
-	screenModeRelay  = "relay"
+	// ScreenModeDirect and ScreenModeRelay name a ScreenLane's carrier mode.
+	ScreenModeDirect = "direct"
+	ScreenModeRelay  = "relay"
 )
 
 // ScreenStreamMux is implemented by carrier-native direct QUIC DataMuxes to
@@ -75,7 +76,7 @@ type ScreenLane struct {
 }
 
 // IsRelay reports whether this screen lane rides a dedicated relay WebSocket.
-func (l *ScreenLane) IsRelay() bool { return l != nil && l.Mode == screenModeRelay }
+func (l *ScreenLane) IsRelay() bool { return l != nil && l.Mode == ScreenModeRelay }
 
 // UsesRelayEncoderCap reports whether this screen lane must use the
 // conservative relay encoder ceiling (both WS relay and turn_udp until Goal 05
@@ -228,59 +229,22 @@ func TryChargeFinalScreenFrame(b *ScreenBudget, frames, wireBytes uint64, markEx
 	return true
 }
 
-func reconcileScreenHandshake(b *ScreenBudget, actualFrames, actualBytes uint64) error {
+// ReconcileScreenHandshake replaces the reserved relay handshake floor with
+// the frames and bytes the handshake actually used.
+func ReconcileScreenHandshake(b *ScreenBudget, actualFrames, actualBytes uint64) error {
 	if b == nil || (b.maxFrames == 0 && b.maxBytes == 0) {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.usedFrames = b.usedFrames + actualFrames - minRelayHandshakeFrames
-	b.usedBytes = b.usedBytes + actualBytes - minRelayHandshakeBytes
+	b.usedFrames = b.usedFrames + actualFrames - MinRelayHandshakeFrames
+	b.usedBytes = b.usedBytes + actualBytes - MinRelayHandshakeBytes
 	if (b.maxFrames > 0 && b.usedFrames+screenBudgetReserveFrames > b.maxFrames) ||
 		(b.maxBytes > 0 && b.usedBytes+screenBudgetReserveBytes > b.maxBytes) {
 		b.exhausted = true
 		return envelope.New(envelope.CodeScreenBudgetExhausted, "per-lease screen channel budget exhausted")
 	}
 	return nil
-}
-
-// screenTracker holds cumulative closed+active screen lane counters shared
-// by HostSession and RemoteSession.
-type screenTracker struct {
-	mu       sync.Mutex
-	sessions uint64
-	active   *ScreenLane
-	txB      uint64
-	rxB      uint64
-	txF      uint64
-	rxF      uint64
-}
-
-func retireScreenTrackerActiveLocked(t *screenTracker) *ScreenLane {
-	prev := t.active
-	t.active = nil
-	if prev != nil {
-		txB, rxB, txF, rxF := prev.Stats()
-		t.txB += txB
-		t.rxB += rxB
-		t.txF += txF
-		t.rxF += rxF
-	}
-	return prev
-}
-
-func screenTrackerSnapshot(t *screenTracker, budgetHit bool) (sessions, txB, rxB, txF, rxF uint64, hit bool) {
-	t.mu.Lock()
-	sessions, txB, rxB, txF, rxF, hit = t.sessions, t.txB, t.rxB, t.txF, t.rxF, budgetHit
-	if t.active != nil {
-		atxB, arxB, atxF, arxF := t.active.Stats()
-		txB += atxB
-		rxB += arxB
-		txF += atxF
-		rxF += arxF
-	}
-	t.mu.Unlock()
-	return
 }
 
 // ScreenHostHandler serves one accepted dedicated ScreenLane on the Host side.
@@ -301,7 +265,7 @@ type ScreenOpenInfo struct {
 }
 
 // IsRelay reports whether the lane for this generation rides a relay WebSocket.
-func (i ScreenOpenInfo) IsRelay() bool { return i.Mode == screenModeRelay }
+func (i ScreenOpenInfo) IsRelay() bool { return i.Mode == ScreenModeRelay }
 
 // UsesRelayEncoderCap mirrors ScreenLane.UsesRelayEncoderCap for the lane this
 // generation will produce.
@@ -329,63 +293,6 @@ type ScreenPrepareFunc func(ctx context.Context, info ScreenOpenInfo) (prepared 
 // is responsible for reporting prepErr to the caller over the lane (for
 // example a RecordEnd); when prepErr is nil the handler owns prepared.
 type ScreenPreparedHandler func(ctx context.Context, lane *ScreenLane, budget *ScreenBudget, prepared any, prepErr error) error
-
-// screenPrepareRun tracks one in-flight ScreenPrepareFunc call for a single
-// open_screen generation.
-type screenPrepareRun struct {
-	cancel   context.CancelFunc
-	done     chan struct{}
-	prepared any
-	abort    func()
-	err      error
-}
-
-// startScreenPrepare launches prepare on a child of parent. It returns nil
-// when prepare is nil (legacy ScreenHandler mode).
-func startScreenPrepare(parent context.Context, prepare ScreenPrepareFunc, info ScreenOpenInfo) *screenPrepareRun {
-	if prepare == nil {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(parent)
-	run := &screenPrepareRun{cancel: cancel, done: make(chan struct{})}
-	go func() {
-		defer close(run.done)
-		run.prepared, run.abort, run.err = prepare(ctx, info)
-		if run.err != nil {
-			run.prepared, run.abort = nil, nil
-		}
-	}()
-	return run
-}
-
-// wait blocks until prepare returns and yields its outcome. The prepare
-// context stays live so a successful prepared value keeps working for the
-// handler that now owns it; call release when the generation ends.
-func (r *screenPrepareRun) wait() (any, error) {
-	<-r.done
-	return r.prepared, r.err
-}
-
-// discard cancels an unfinished prepare, waits for it to return, and calls
-// abort when it had succeeded. Used on every path where the lane is not
-// handed to ScreenPreparedHandler.
-func (r *screenPrepareRun) discard() {
-	if r == nil {
-		return
-	}
-	r.cancel()
-	<-r.done
-	if r.err == nil && r.abort != nil {
-		r.abort()
-	}
-}
-
-// release cancels the prepare context once the generation has ended.
-func (r *screenPrepareRun) release() {
-	if r != nil {
-		r.cancel()
-	}
-}
 
 // RelayScreenChannelName returns "screen" for generation 1 and "screen-<gen>"
 // for explicit Caller reopens (valid sanitize.ID, zero broker changes).

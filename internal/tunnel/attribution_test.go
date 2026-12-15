@@ -220,7 +220,7 @@ func TestSessionCtlAttributionRoundTripAndGuards(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	p := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	p := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
 	defer func() {
 		_ = p.rs.Close()
 		_ = p.hs.Close()
@@ -358,7 +358,7 @@ func TestSessionTeardownNeverBlocksWithoutPeerAttribution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	p := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	p := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
 	if err := p.rs.session.SendCommit(ctx, p.rs.session.Path(), 1); err != nil {
 		t.Fatalf("SendCommit: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestCtlAttributionRoleAndPostCommitEnforcement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	p := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	p := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
 	defer func() {
 		_ = p.rs.Close()
 		_ = p.hs.Close()
@@ -495,7 +495,7 @@ func TestEnqueueAttributionStalledPeerDoesNotBlockStartupOrTeardown(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	p := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	p := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
 	defer func() {
 		_ = p.rs.Close()
 		_ = p.hs.Close()
@@ -554,7 +554,7 @@ func TestForbidCommitIfUncommittedAtomicity(t *testing.T) {
 	defer cancel()
 
 	// Case 1: Forbid before Commit -> returns true, subsequent Commit rejected.
-	p1 := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	p1 := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
 	if !p1.hs.session.ForbidCommitIfUncommitted() {
 		t.Fatal("expected ForbidCommitIfUncommitted=true before Commit")
 	}
@@ -571,7 +571,7 @@ func TestForbidCommitIfUncommittedAtomicity(t *testing.T) {
 	_ = p1.hs.Close()
 
 	// Case 2: Commit wins first -> ForbidCommitIfUncommitted returns false.
-	p2 := buildPairedDirectSession(t, HostSessionOptions{RequireCommit: true}, RemoteSessionOptions{})
+	p2 := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
 	if err := p2.rs.session.SendCommit(ctx, p2.rs.session.Path(), 1); err != nil {
 		t.Fatalf("SendCommit: %v", err)
 	}

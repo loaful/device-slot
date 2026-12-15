@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"math"
 	"net"
@@ -408,7 +409,7 @@ type hostBenchMetrics struct {
 }
 
 // TestTransportBenchHostHelper runs the host daemon half (adbbridge.HostBridge
-// + tunnel.DialHostTransport + tunnel.ServeHostSession) in its own isolated OS
+// + tunnel.DialHostTransport + adbcap.ServeHostSession) in its own isolated OS
 // process so each benchmark configuration and round reports true per-config
 // Host Daemon Max RSS via syscall.Getrusage(RUSAGE_SELF) (S3-07).
 func TestTransportBenchHostHelper(t *testing.T) {
@@ -530,7 +531,7 @@ func TestTransportBenchHostHelper(t *testing.T) {
 		memWG.Wait()
 		t.Fatalf("DialHostTransport: %v", err)
 	}
-	hs := tunnel.ServeHostSession(bridge, ht)
+	hs := adbcap.ServeHostSession(bridge, ht)
 
 	// Wait for parent to close stdin after completing the transfer.
 	_, _ = io.Copy(io.Discard, reader)
@@ -699,7 +700,7 @@ func runSingleTransportBench(
 		Principal:   "bench-caller",
 		CallerLabel: "bench-caller",
 		Capabilities: tunnel.Capabilities{
-			Profile:             adbproto.ProfileFull,
+			Profile:             tunnel.ProfileFull,
 			AllowForward:        true,
 			AllowReverse:        true,
 			AllowChromeDevTools: true,
@@ -815,7 +816,7 @@ func runSingleTransportBench(
 	if err != nil {
 		t.Fatalf("DialCallerTransport (%s r%d): %v", spec.Name, round, err)
 	}
-	remoteSess := tunnel.NewRemoteSession(tk, ct)
+	remoteSess := adbcap.NewRemoteSession(tk, ct)
 	defer func() { _ = remoteSess.Close() }()
 
 	// Measure baseline idle RTT with 3 sequential small shell commands BEFORE bulk transfer.

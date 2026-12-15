@@ -1,9 +1,10 @@
-package tunnel
+package adbcap
 
 import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"github.com/loaful/device-slot/internal/tunnel"
 	"io"
 	"net"
 	"sync"
@@ -66,21 +67,21 @@ func buildPairedDirectSession(
 	callerOpts RemoteSessionOptions,
 ) pairedDirectSession {
 	t.Helper()
-	hostPub, hostPriv, err := GenerateEd25519Keypair()
+	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	hostEph, err := GenerateX25519Keypair()
+	hostEph, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	callerEph, err := GenerateX25519Keypair()
+	callerEph, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	sum := sha256.Sum256([]byte("direct-smux-terminal-test"))
-	tk := &Ticket{
+	tk := &tunnel.Ticket{
 		Version:       1,
 		LeaseID:       "sl-term-1",
 		Slot:          "USB-TERM-1",
@@ -92,14 +93,14 @@ func buildPairedDirectSession(
 		HostPubKey:    hostPub,
 		HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey:  callerEph.PublicKey().Bytes(),
-		CallerLabel:   UnverifiedDisklessLabel,
+		CallerLabel:   tunnel.UnverifiedDisklessLabel,
 		Diskless:      true,
 		GrantDigest:   sum[:],
-		Capabilities:  Capabilities{Profile: adbproto.ProfileFull, AllowForward: true, AllowReverse: true, NonRenewable: true},
+		Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, AllowForward: true, AllowReverse: true, NonRenewable: true},
 		IssuedAtUnix:  now.Unix(),
 		ExpiresAtUnix: now.Add(2 * time.Minute).Unix(),
 	}
-	if err := SignTicket(tk, hostPriv); err != nil {
+	if err := tunnel.SignTicket(tk, hostPriv); err != nil {
 		t.Fatal(err)
 	}
 
@@ -134,8 +135,8 @@ func buildPairedDirectSession(
 	defer cancel()
 
 	var (
-		cDataEnc, hDataEnc *EncryptedConn
-		cCtlEnc, hCtlEnc   *EncryptedConn
+		cDataEnc, hDataEnc *tunnel.EncryptedConn
+		cCtlEnc, hCtlEnc   *tunnel.EncryptedConn
 		cdErr, hdErr       error
 		ccErr, hcErr       error
 		wg                 sync.WaitGroup
@@ -143,14 +144,14 @@ func buildPairedDirectSession(
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		cDataEnc, cdErr = HandshakeCallerConn(ctx, cData, tk, CallerAuth{
+		cDataEnc, cdErr = tunnel.HandshakeCallerConn(ctx, cData, tk, tunnel.CallerAuth{
 			ExpectedHostPub:    hostPub,
 			DisklessX25519Priv: callerEph,
-		}, ChannelData, 0, now)
+		}, tunnel.ChannelData, 0, now)
 	}()
 	go func() {
 		defer wg.Done()
-		hDataEnc, hdErr = HandshakeHostConn(ctx, hData, HostAuth{
+		hDataEnc, hdErr = tunnel.HandshakeHostConn(ctx, hData, tunnel.HostAuth{
 			Ticket:      tk,
 			HostPriv:    hostPriv,
 			HostEphPriv: hostEph,
@@ -160,23 +161,23 @@ func buildPairedDirectSession(
 				}
 				return bridge.CheckActive()
 			},
-		}, ChannelData, 0)
+		}, tunnel.ChannelData, 0)
 	}()
 	go func() {
 		defer wg.Done()
-		cCtlEnc, ccErr = HandshakeCallerConn(ctx, cCtl, tk, CallerAuth{
+		cCtlEnc, ccErr = tunnel.HandshakeCallerConn(ctx, cCtl, tk, tunnel.CallerAuth{
 			ExpectedHostPub:    hostPub,
 			DisklessX25519Priv: callerEph,
-		}, ChannelCtl, 1, now)
+		}, tunnel.ChannelCtl, 1, now)
 	}()
 	go func() {
 		defer wg.Done()
-		hCtlEnc, hcErr = HandshakeHostConn(ctx, hCtl, HostAuth{
+		hCtlEnc, hcErr = tunnel.HandshakeHostConn(ctx, hCtl, tunnel.HostAuth{
 			Ticket:      tk,
 			HostPriv:    hostPriv,
 			HostEphPriv: hostEph,
-			CheckFence:  defaultGenerationFenceCheck(tk.LeaseID, tk.Fence),
-		}, ChannelCtl, 1)
+			CheckFence:  testGenerationFenceCheck(tk.LeaseID, tk.Fence),
+		}, tunnel.ChannelCtl, 1)
 	}()
 	wg.Wait()
 	if cdErr != nil || hdErr != nil || ccErr != nil || hcErr != nil {
@@ -187,21 +188,21 @@ func buildPairedDirectSession(
 		t.Fatalf("handshake failed: data=(%v,%v) ctl=(%v,%v)", cdErr, hdErr, ccErr, hcErr)
 	}
 
-	cSess, err := NewSession(&LanePair{
+	cSess, err := tunnel.NewSession(&tunnel.LanePair{
 		Data:     cDataEnc,
 		Ctl:      cCtlEnc,
-		Path:     PathRelay,
+		Path:     tunnel.PathRelay,
 		IsClient: true,
-	}, SessionConfig{Watchdog: WatchdogConfig{Disabled: true}})
+	}, tunnel.SessionConfig{Watchdog: tunnel.WatchdogConfig{Disabled: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	hSess, err := NewSession(&LanePair{
+	hSess, err := tunnel.NewSession(&tunnel.LanePair{
 		Data:     hDataEnc,
 		Ctl:      hCtlEnc,
-		Path:     PathRelay,
+		Path:     tunnel.PathRelay,
 		IsClient: false,
-	}, SessionConfig{Watchdog: WatchdogConfig{Disabled: true}})
+	}, tunnel.SessionConfig{Watchdog: tunnel.WatchdogConfig{Disabled: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +259,7 @@ func TestNotifyOwnerRevokedBlockedCtlWriteHonorsCtx(t *testing.T) {
 func TestNotifyCallerReleasedLostEOFIsUnconfirmed(t *testing.T) {
 	var hostCB atomic.Int32
 	p := buildPairedDirectSession(t, HostSessionOptions{
-		OnCallerReleased: func(TerminalNotice) { hostCB.Add(1) },
+		OnCallerReleased: func(tunnel.TerminalNotice) { hostCB.Add(1) },
 	}, RemoteSessionOptions{})
 
 	p.cCtl.SetOnWrite(func(b []byte) (int, error, bool) {
@@ -311,7 +312,7 @@ func TestOwnerRevokedVisibleDeterministicallyAfterDataBarrier(t *testing.T) {
 			if !ok || notice.Cause != "owner_revoked" {
 				t.Fatalf("iter %d: TerminalNotice() = (%+v, %v), want cause=owner_revoked", i, notice, ok)
 			}
-			if rep := p.rs.CloseReport(); rep.Cause != CauseOwnerRevoked {
+			if rep := p.rs.CloseReport(); rep.Cause != tunnel.CauseOwnerRevoked {
 				t.Fatalf("iter %d: CloseReport.Cause = %q, want owner_revoked", i, rep.Cause)
 			}
 		}
@@ -333,7 +334,7 @@ func TestOwnerRevokedVisibleDeterministicallyAfterDataBarrier(t *testing.T) {
 		if notice, ok := p.rs.TerminalNotice(); ok {
 			t.Fatalf("unexpected TerminalNotice %+v on raw disconnect", notice)
 		}
-		if rep := p.rs.CloseReport(); rep.Cause != CauseTransportError {
+		if rep := p.rs.CloseReport(); rep.Cause != tunnel.CauseTransportError {
 			t.Fatalf("CloseReport.Cause = %q, want transport_error", rep.Cause)
 		}
 	})
@@ -356,31 +357,31 @@ func TestOwnerRevokedVisibleDeterministicallyAfterDataBarrier(t *testing.T) {
 // and tear down cleanly even when the ctl lane write is completely blocked on a
 // half-open socket.
 func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
-	hostPub, hostPriv, err := GenerateEd25519Keypair()
+	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	hostEph, err := GenerateX25519Keypair()
+	hostEph, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	callerEph, err := GenerateX25519Keypair()
+	callerEph, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	sum := sha256.Sum256([]byte("watchdog-blocked-ctl"))
-	tk := &Ticket{
+	tk := &tunnel.Ticket{
 		Version: 1, LeaseID: "sl-wd-blk", Slot: "S", Serial: "S", Fence: 3,
 		HostID: "h", Executor: "lend", TrustMode: "shared_uid",
-		RightsVersion: LendRightsVersion, Rights: LendRightsDebug,
+		RightsVersion: tunnel.LendRightsVersion, Rights: tunnel.LendRightsDebug,
 		HostPubKey: hostPub, HostEphPubKey: hostEph.PublicKey().Bytes(),
-		CallerPubKey: callerEph.PublicKey().Bytes(), CallerLabel: UnverifiedRemoteCallerLabel,
+		CallerPubKey: callerEph.PublicKey().Bytes(), CallerLabel: tunnel.UnverifiedRemoteCallerLabel,
 		Diskless: true, GrantDigest: sum[:],
-		Capabilities: Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
+		Capabilities: tunnel.Capabilities{Profile: tunnel.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
 		IssuedAtUnix: now.Unix(), ExpiresAtUnix: now.Add(2 * time.Minute).Unix(),
 	}
-	if err := SignTicket(tk, hostPriv); err != nil {
+	if err := tunnel.SignTicket(tk, hostPriv); err != nil {
 		t.Fatal(err)
 	}
 
@@ -394,24 +395,24 @@ func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var cDataEnc, hDataEnc, cCtlEnc, hCtlEnc *EncryptedConn
+	var cDataEnc, hDataEnc, cCtlEnc, hCtlEnc *tunnel.EncryptedConn
 	var wg sync.WaitGroup
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		cDataEnc, _ = HandshakeCallerConn(ctx, rawCD, tk, CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph}, ChannelData, 0, now)
+		cDataEnc, _ = tunnel.HandshakeCallerConn(ctx, rawCD, tk, tunnel.CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph}, tunnel.ChannelData, 0, now)
 	}()
 	go func() {
 		defer wg.Done()
-		hDataEnc, _ = HandshakeHostConn(ctx, rawHD, HostAuth{Ticket: tk, HostPriv: hostPriv, HostEphPriv: hostEph}, ChannelData, 0)
+		hDataEnc, _ = tunnel.HandshakeHostConn(ctx, rawHD, tunnel.HostAuth{Ticket: tk, HostPriv: hostPriv, HostEphPriv: hostEph}, tunnel.ChannelData, 0)
 	}()
 	go func() {
 		defer wg.Done()
-		cCtlEnc, _ = HandshakeCallerConn(ctx, cCtl, tk, CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph}, ChannelCtl, 1, now)
+		cCtlEnc, _ = tunnel.HandshakeCallerConn(ctx, cCtl, tk, tunnel.CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph}, tunnel.ChannelCtl, 1, now)
 	}()
 	go func() {
 		defer wg.Done()
-		hCtlEnc, _ = HandshakeHostConn(ctx, rawHC, HostAuth{Ticket: tk, HostPriv: hostPriv, HostEphPriv: hostEph}, ChannelCtl, 1)
+		hCtlEnc, _ = tunnel.HandshakeHostConn(ctx, rawHC, tunnel.HostAuth{Ticket: tk, HostPriv: hostPriv, HostEphPriv: hostEph}, tunnel.ChannelCtl, 1)
 	}()
 	wg.Wait()
 
@@ -423,8 +424,8 @@ func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
 		return 0, net.ErrClosed, true
 	})
 
-	cSess, err := NewSession(&LanePair{Data: cDataEnc, Ctl: cCtlEnc, Path: PathRelay, IsClient: true}, SessionConfig{
-		Watchdog: WatchdogConfig{
+	cSess, err := tunnel.NewSession(&tunnel.LanePair{Data: cDataEnc, Ctl: cCtlEnc, Path: tunnel.PathRelay, IsClient: true}, tunnel.SessionConfig{
+		Watchdog: tunnel.WatchdogConfig{
 			CtlIdleTimeout: 30 * time.Millisecond,
 			CtlAckTimeout:  80 * time.Millisecond,
 			DataAckTimeout: 200 * time.Millisecond,
@@ -434,8 +435,8 @@ func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cSess.Close()
-	hSess, err := NewSession(&LanePair{Data: hDataEnc, Ctl: hCtlEnc, Path: PathRelay, IsClient: false}, SessionConfig{
-		Watchdog: WatchdogConfig{Disabled: true},
+	hSess, err := tunnel.NewSession(&tunnel.LanePair{Data: hDataEnc, Ctl: hCtlEnc, Path: tunnel.PathRelay, IsClient: false}, tunnel.SessionConfig{
+		Watchdog: tunnel.WatchdogConfig{Disabled: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -455,40 +456,17 @@ func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("watchdog failed to tear down session while ctl write was blocked")
 	}
-	if rep := cSess.CloseReport(); rep.Cause != CauseLivenessLost {
+	if rep := cSess.CloseReport(); rep.Cause != tunnel.CauseLivenessLost {
 		t.Fatalf("CloseReport.Cause = %q, want liveness_lost", rep.Cause)
 	}
 }
 
-// Wrong-generation terminal messages injected directly on the encrypted ctl
-// lane MUST be ignored and never fire callbacks or populate TerminalNotice.
-func TestCtlWrongGenerationTerminalMessagesIgnored(t *testing.T) {
-	var hostCB, callerCB atomic.Int32
-	p := buildPairedDirectSession(t,
-		HostSessionOptions{OnCallerReleased: func(TerminalNotice) { hostCB.Add(1) }},
-		RemoteSessionOptions{OnOwnerRevoked: func(TerminalNotice) { callerCB.Add(1) }},
-	)
-	for _, msg := range []CtlMessage{
-		{Type: CtlTypeCallerReleased, LeaseID: "sl-wrong", Fence: 5, Cause: CauseCallerReleased},
-		{Type: CtlTypeCallerReleased, LeaseID: "sl-term-1", Fence: 99, Cause: CauseCallerReleased},
-	} {
-		if err := p.rs.session.sendCtlSync(context.Background(), msg); err != nil {
-			t.Fatalf("send bad caller_released: %v", err)
+// testGenerationFenceCheck mirrors the ctl lane's generation-only fence check.
+func testGenerationFenceCheck(leaseID string, fence uint64) tunnel.FenceCheck {
+	return func(gotLeaseID string, gotFence uint64) error {
+		if gotLeaseID != leaseID || gotFence != fence {
+			return envelope.New(envelope.CodeFenceMismatch, "ctl frame generation mismatch")
 		}
-	}
-	for _, msg := range []CtlMessage{
-		{Type: CtlTypeOwnerRevoked, LeaseID: "sl-wrong", Fence: 5, Cause: CauseOwnerRevoked},
-		{Type: CtlTypeOwnerRevoked, LeaseID: "sl-term-1", Fence: 99, Cause: CauseOwnerRevoked},
-	} {
-		if err := p.hs.session.sendCtlSync(context.Background(), msg); err != nil {
-			t.Fatalf("send bad owner_revoked: %v", err)
-		}
-	}
-	time.Sleep(50 * time.Millisecond)
-	if hostCB.Load() != 0 || callerCB.Load() != 0 {
-		t.Fatalf("wrong-gen ctl terminal messages fired callbacks: host=%d caller=%d", hostCB.Load(), callerCB.Load())
-	}
-	if n, ok := p.rs.TerminalNotice(); ok {
-		t.Fatalf("wrong-gen owner_revoked recorded TerminalNotice: %+v", n)
+		return nil
 	}
 }

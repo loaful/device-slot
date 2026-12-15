@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -418,7 +419,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 			t.Fatalf("SendCommit: %v", err)
 		}
 		revNotice := make(chan tunnel.TerminalNotice, 1)
-		rs := tunnel.NewRemoteSessionWithOptions(g.Ticket, tr, tunnel.RemoteSessionOptions{
+		rs := adbcap.NewRemoteSessionWithOptions(g.Ticket, tr, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(n tunnel.TerminalNotice) { revNotice <- n },
 		})
 		defer rs.Close()
@@ -715,7 +716,7 @@ func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 		_ = tr2.Close()
 		t.Fatalf("SendCommit: %v", err)
 	}
-	rs2 := tunnel.NewRemoteSession(g2.Ticket, tr2)
+	rs2 := adbcap.NewRemoteSession(g2.Ticket, tr2)
 	defer rs2.Close()
 	defer tr2.Close()
 

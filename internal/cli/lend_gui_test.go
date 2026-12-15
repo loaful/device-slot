@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -420,7 +421,7 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 		t.Fatalf("SendCommit: %v", err)
 	}
 	revCh := make(chan tunnel.TerminalNotice, 1)
-	rs := tunnel.NewRemoteSessionWithOptions(g.Ticket, tr, tunnel.RemoteSessionOptions{
+	rs := adbcap.NewRemoteSessionWithOptions(g.Ticket, tr, adbcap.RemoteSessionOptions{
 		OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n },
 	})
 	defer rs.Close()
@@ -601,7 +602,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 			t.Fatal(err)
 		}
-		rs := tunnel.NewRemoteSession(g.Ticket, tr)
+		rs := adbcap.NewRemoteSession(g.Ticket, tr)
 		defer rs.Close()
 		defer tr.Close()
 
@@ -737,7 +738,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 			t.Fatal(err)
 		}
-		rs := tunnel.NewRemoteSession(g.Ticket, tr)
+		rs := adbcap.NewRemoteSession(g.Ticket, tr)
 		defer rs.Close()
 		defer tr.Close()
 
@@ -834,7 +835,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 			t.Fatal(err)
 		}
-		rs := tunnel.NewRemoteSession(g.Ticket, tr)
+		rs := adbcap.NewRemoteSession(g.Ticket, tr)
 		defer rs.Close()
 		defer tr.Close()
 
@@ -1686,7 +1687,7 @@ func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T
 	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 		t.Fatal(err)
 	}
-	rs := tunnel.NewRemoteSession(g.Ticket, tr)
+	rs := adbcap.NewRemoteSession(g.Ticket, tr)
 	defer rs.Close()
 	defer tr.Close()
 
@@ -1848,7 +1849,7 @@ func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
 	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 		t.Fatal(err)
 	}
-	rs := tunnel.NewRemoteSession(g.Ticket, tr)
+	rs := adbcap.NewRemoteSession(g.Ticket, tr)
 	defer rs.Close()
 	defer tr.Close()
 

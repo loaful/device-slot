@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -676,7 +677,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			// anchor the single issuance DualDeadline once (S2-1, S2-4).
 			resSlot, rerr := reserveSlotInPool(
 				pctx, cfg.StateDir, sel.Serial, expectedTransportID, callerFP, inv.BrokerURL,
-				sel.Rights, caps.Profile, sel.TTL, cfg.poolLockTimeout(),
+				sel.Rights, adbproto.Profile(caps.Profile), sel.TTL, cfg.poolLockTimeout(),
 				cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
 				cfg.DiscoverDevices, cfg.StartControl, onControlRevoke, closeBarrier,
 				false, false, "lend", "lend:",
@@ -686,7 +687,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			}
 
 			rollbackLease := func(reason string) error {
-				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", caps.Profile, reason, closeBarrier)
+				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", adbproto.Profile(caps.Profile), reason, closeBarrier)
 			}
 
 			ttlSec := int(sel.TTL / time.Second)
@@ -787,7 +788,7 @@ func serveGrantedHostSession(
 	onBeforeDial func() error,
 ) (WorkerResult, error) {
 	tk := granted.grant.Ticket
-	pol := tk.Capabilities.ToPolicy()
+	pol := adbcap.PolicyFor(tk.Capabilities)
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
 
@@ -833,7 +834,7 @@ func serveGrantedHostSession(
 		return WorkerResult{}, err
 	}
 
-	var hs *tunnel.HostSession
+	var hs *adbcap.HostSession
 	var chosen termSignal
 	var hasChosen bool
 	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
@@ -1018,7 +1019,7 @@ func serveGrantedHostSession(
 			if tk.Executor == "share" {
 				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
-			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
+			hs = adbcap.ServeHostSessionWithOptions(bridge, hostTr, adbcap.HostSessionOptions{
 				RequireCommit:         true,
 				AllowScreen:           tk.Capabilities.AllowScreen,
 				ScreenRights:          tk.Rights,

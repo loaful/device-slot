@@ -3,6 +3,7 @@ package screen
 import (
 	"context"
 	"encoding/json"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -14,7 +15,7 @@ import (
 )
 
 // HostScreenHandlerConfig configures the host-side screen lane handler wired
-// into tunnel.HostSessionOptions.ScreenHandler.
+// into adbcap.HostSessionOptions.ScreenHandler.
 type HostScreenHandlerConfig struct {
 	Bridge              *adbbridge.HostBridge
 	StateDir            string
@@ -572,7 +573,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 
 // RemoteProxyConfig configures a caller-side per-lease `screen.sock` server.
 type RemoteProxyConfig struct {
-	Session            *tunnel.RemoteSession
+	Session            *adbcap.RemoteSession
 	StateDir           string
 	LeaseID            string
 	ExplicitSocketPath string

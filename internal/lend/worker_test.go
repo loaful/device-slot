@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/http"
@@ -272,7 +273,7 @@ func startTestLendBroker(t *testing.T) (*broker.Server, string) {
 	return bs, ts.URL + "/slot"
 }
 
-func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, grant *lend.Grant, nowFn func() time.Time, nowMono func() time.Duration, opts tunnel.RemoteSessionOptions) (*tunnel.RemoteSession, tunnel.StreamTransport) {
+func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, grant *lend.Grant, nowFn func() time.Time, nowMono func() time.Duration, opts adbcap.RemoteSessionOptions) (*adbcap.RemoteSession, tunnel.StreamTransport) {
 	t.Helper()
 	dialer, err := lend.NewLendDataDialer(brokerURL, grant.DataRouteID, nil)
 	if err != nil {
@@ -306,7 +307,7 @@ func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string
 		_ = tr.Close()
 		t.Fatalf("SendCommit: %v", err)
 	}
-	rs := tunnel.NewRemoteSessionWithOptions(grant.Ticket, tr, opts)
+	rs := adbcap.NewRemoteSessionWithOptions(grant.Ticket, tr, opts)
 	return rs, tr
 }
 
@@ -468,7 +469,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 		t.Fatalf("WaitForGrant after reclick = (%+v, %v)", cr.grant, cr.err)
 	}
 
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.grant, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.grant, nil, nil, adbcap.RemoteSessionOptions{})
 	st, err := rs.OpenService(ctx, "shell:echo hello-lend")
 	if err != nil {
 		t.Fatalf("OpenService over lend tunnel: %v", err)
@@ -661,7 +662,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		if cr.err != nil {
 			t.Fatalf("WaitForGrant(info): %v", cr.err)
 		}
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.g, nil, nil, tunnel.RemoteSessionOptions{})
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.g, nil, nil, adbcap.RemoteSessionOptions{})
 		info, err := rs.DeviceInfo(ctx)
 		if err != nil || info.State != "device" || info.Props["ro.product.model"] != "Pixel_Info" {
 			t.Fatalf("DeviceInfo = (%+v, %v)", info, err)
@@ -850,7 +851,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		}()
 
 		g := <-callerDone
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nowWall, nowMono, tunnel.RemoteSessionOptions{})
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nowWall, nowMono, adbcap.RemoteSessionOptions{})
 		info := <-activated
 
 		// Fire caller_released, owner stop (control socket), and wall-clock
@@ -958,7 +959,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 
 		g := <-callerDone
 		revCh := make(chan tunnel.TerminalNotice, 1)
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n },
 		})
 		defer rs.Close()
@@ -1035,7 +1036,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 
 		g := <-callerDone
 		revCh := make(chan tunnel.TerminalNotice, 1)
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n },
 		})
 		defer rs.Close()
@@ -1214,7 +1215,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 	defer rs.Close()
 	defer tr.Close()
 	<-activated
@@ -1303,7 +1304,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 	// Send the raw invitation link (containing secret I) as caller_released.reason!
 	_ = rs.NotifyCallerReleased(ctx, rawLink)
 	_ = rs.Close()
@@ -1494,7 +1495,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 	defer rs.Close()
 	defer tr.Close()
 	info := <-activated
@@ -1801,7 +1802,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 
 	// First op on approved transport 7 succeeds.
 	st1, err := rs.OpenService(ctx, "shell:echo ok")

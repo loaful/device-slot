@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/http"
@@ -35,8 +36,8 @@ import (
 type testScreenPair struct {
 	upstream   *screen.FakeUpstreamForTest
 	bridge     *adbbridge.HostBridge
-	hostSess   *tunnel.HostSession
-	remoteSess *tunnel.RemoteSession
+	hostSess   *adbcap.HostSession
+	remoteSess *adbcap.RemoteSession
 	proxy      *screen.RemoteProxy
 	hostTr     *tunnel.Session
 	callerTr   *tunnel.Session
@@ -167,11 +168,11 @@ func startScreenLendPairWithHandler(
 			Slot:        tk.Slot,
 			Serial:      tk.Serial,
 			Fence:       tk.Fence,
-			Profile:     tk.Capabilities.Profile,
+			Profile:     adbproto.Profile(tk.Capabilities.Profile),
 			ExpiresAt:   exp,
 			TransportID: 11,
 		},
-		Policy:             tk.Capabilities.ToPolicy(),
+		Policy:             adbcap.PolicyFor(tk.Capabilities),
 		DialUpstream:       upstream.Dialer(),
 		RevSocketRoot:      filepath.Join(stateDir, "rev"),
 		CheckDeadline:      dl.Check,
@@ -282,7 +283,7 @@ func startScreenLendPairWithHandler(
 			preparedHandler = screen.NewHostScreenPreparedHandler()
 		}
 	}
-	hs := tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
+	hs := adbcap.ServeHostSessionWithOptions(bridge, hostTr, adbcap.HostSessionOptions{
 		RequireCommit:         true,
 		AllowScreen:           tk.Capabilities.AllowScreen,
 		ScreenRights:          tk.Rights,
@@ -302,7 +303,7 @@ func startScreenLendPairWithHandler(
 		CheckDeadline:      dl.Check,
 		CtlCheckDeadline:   ctlDL.Check,
 	}
-	rs := tunnel.NewRemoteSessionWithOptions(tk, callerTr, tunnel.RemoteSessionOptions{
+	rs := adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
 		CallerAuth:      callerAuth,
 		RelayDataDialer: dataDialer,
 	})

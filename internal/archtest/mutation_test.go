@@ -84,11 +84,11 @@ func gateMutants() []gateMutant {
 			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
 			Repl:   "\t\treturn nil\n\t}",
 			Also: []gateEdit{{
-				File:   "internal/tunnel/session.go",
+				File:   "internal/adbcap/session.go",
 				Anchor: "\t\tcloseHostActiveScreenLane(h)\n\t\tif screenDone != nil {",
 				Repl:   "\t\t_ = closeHostActiveScreenLane\n\t\tif false && screenDone != nil {",
 			}, {
-				File:   "internal/tunnel/session.go",
+				File:   "internal/adbcap/session.go",
 				Anchor: "\t\tcloseHostDataLane(h)\n\t\th.barrierErr = h.bridge.Revoke(reason)\n\t\th.dataWG.Wait()",
 				Repl:   "\t\t_ = closeHostDataLane\n\t\t_ = reason",
 			}},

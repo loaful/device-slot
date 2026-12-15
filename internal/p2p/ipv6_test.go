@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/netip"
@@ -183,7 +184,7 @@ func TestIPv6OnlyDirectQUICCommitAndData(t *testing.T) {
 	}
 
 	// Graceful close and inspect CloseReport + two-sided PathAttribution.
-	rs := tunnel.NewRemoteSessionWithOptions(bp.callerBoot.Grant.Ticket, callerSess, tunnel.RemoteSessionOptions{})
+	rs := adbcap.NewRemoteSessionWithOptions(bp.callerBoot.Grant.Ticket, callerSess, adbcap.RemoteSessionOptions{})
 	if err := rs.NotifyCallerReleased(ioCtx, "ipv6-test-done"); err != nil {
 		t.Fatalf("NotifyCallerReleased: %v", err)
 	}

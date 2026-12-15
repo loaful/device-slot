@@ -21,7 +21,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
 )
@@ -52,32 +51,32 @@ const (
 // TicketVersion is the current signed lease ticket format version.
 const TicketVersion = 1
 
+// Profile names the effective device-access profile carried in a ticket. The
+// values are the wire strings of adbproto.Profile; Layer 2 keeps its own type
+// so it never imports a driver package (v0.9.0 spec §4).
+type Profile string
+
+// Profile wire values.
+const (
+	ProfileFull   Profile = "full"
+	ProfileH5     Profile = "h5"
+	ProfileInfo   Profile = "info"
+	ProfileScreen Profile = "screen"
+)
+
 // Capabilities encodes the host-authorized effective ADB rights carried in a
 // signed lease ticket. Both the caller adapter and the host bridge enforce this
 // policy, with the host bridge remaining authoritative.
 type Capabilities struct {
-	Profile             adbproto.Profile `json:"profile"`
-	AllowForward        bool             `json:"allow_forward"`
-	AllowReverse        bool             `json:"allow_reverse"`
-	AllowChromeDevTools bool             `json:"allow_chrome_devtools,omitempty"`
-	DenyDevTools        bool             `json:"deny_devtools,omitempty"`
-	EnrolledPackages    []string         `json:"enrolled_packages,omitempty"`
-	NonRenewable        bool             `json:"non_renewable,omitempty"`
-	AllowScreen         bool             `json:"allow_screen,omitempty"`
-	AllowScreenInput    bool             `json:"allow_screen_input,omitempty"`
-}
-
-// ToPolicy converts authorized ticket capabilities into an adbproto.Policy.
-// Empty or unknown profiles are preserved as-is so downstream gates fail closed
-// rather than promoting an empty profile to full.
-func (c Capabilities) ToPolicy() adbproto.Policy {
-	return adbproto.Policy{
-		Profile:             c.Profile,
-		AllowForward:        c.AllowForward,
-		AllowReverse:        c.AllowReverse,
-		AllowChromeDevTools: c.AllowChromeDevTools,
-		DenyDevTools:        c.DenyDevTools,
-	}
+	Profile             Profile  `json:"profile"`
+	AllowForward        bool     `json:"allow_forward"`
+	AllowReverse        bool     `json:"allow_reverse"`
+	AllowChromeDevTools bool     `json:"allow_chrome_devtools,omitempty"`
+	DenyDevTools        bool     `json:"deny_devtools,omitempty"`
+	EnrolledPackages    []string `json:"enrolled_packages,omitempty"`
+	NonRenewable        bool     `json:"non_renewable,omitempty"`
+	AllowScreen         bool     `json:"allow_screen,omitempty"`
+	AllowScreenInput    bool     `json:"allow_screen_input,omitempty"`
 }
 
 // Ticket is a host-minted, host-signed lease authorization carrying the host's
@@ -236,19 +235,19 @@ func validateTicketFields(t *Ticket) error {
 		}
 		switch t.Rights {
 		case LendRightsDebug:
-			if t.Capabilities.Profile != adbproto.ProfileFull || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
+			if t.Capabilities.Profile != ProfileFull || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
 				return envelope.New(envelope.CodeTicketInvalid, "debug lend ticket requires full profile with screen video and input")
 			}
 		case LendRightsInteract:
-			if t.Capabilities.Profile != adbproto.ProfileScreen || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
+			if t.Capabilities.Profile != ProfileScreen || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
 				return envelope.New(envelope.CodeTicketInvalid, "interact lend ticket requires screen profile with video and input")
 			}
 		case LendRightsView:
-			if t.Capabilities.Profile != adbproto.ProfileScreen || !t.Capabilities.AllowScreen || t.Capabilities.AllowScreenInput {
+			if t.Capabilities.Profile != ProfileScreen || !t.Capabilities.AllowScreen || t.Capabilities.AllowScreenInput {
 				return envelope.New(envelope.CodeTicketInvalid, "view lend ticket requires screen profile with video only")
 			}
 		case LendRightsInfo:
-			if t.Capabilities.Profile != adbproto.ProfileInfo || t.Capabilities.AllowScreen || t.Capabilities.AllowScreenInput {
+			if t.Capabilities.Profile != ProfileInfo || t.Capabilities.AllowScreen || t.Capabilities.AllowScreenInput {
 				return envelope.New(envelope.CodeTicketInvalid, "info lend ticket requires info profile without screen")
 			}
 		}
@@ -273,7 +272,7 @@ func validateTicketFields(t *Ticket) error {
 	if t.TrustMode == "" {
 		return envelope.New(envelope.CodeTicketInvalid, "empty trust_mode in ticket")
 	}
-	if !isLendTicket && t.Capabilities.Profile != adbproto.ProfileFull && t.Capabilities.Profile != adbproto.ProfileH5 {
+	if !isLendTicket && t.Capabilities.Profile != ProfileFull && t.Capabilities.Profile != ProfileH5 {
 		return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile in ticket")
 	}
 	if len(t.HostPubKey) != ed25519.PublicKeySize {

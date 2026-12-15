@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"net"
 	"os"
 	"os/signal"
@@ -1029,7 +1030,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if tk.Executor == "share" {
 		callerAuth.Ed25519Priv = sec.CallerPriv
 	}
-	remoteSess := tunnel.NewRemoteSessionWithOptions(tk, callerTr, tunnel.RemoteSessionOptions{
+	remoteSess := adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
 		CallerAuth:      callerAuth,
 		RelayDataDialer: dataDialer,
 		Now:             env.Now,
@@ -1077,7 +1078,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 		adapterSrv, err = adbadapter.Start(adbadapter.Config{
 			Session:       remoteSess,
-			Policy:        tk.Capabilities.ToPolicy(),
+			Policy:        adbcap.PolicyFor(tk.Capabilities),
 			StateDir:      sockRoot,
 			BeforeLockDir: beforeLock,
 		})

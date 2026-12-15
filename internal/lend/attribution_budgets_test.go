@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"net"
 	"os"
 	"regexp"
@@ -482,7 +483,7 @@ func runLendRoundTrip(
 		t.Fatalf("NegotiateCallerSession: %v", err)
 	}
 
-	rs := tunnel.NewRemoteSessionWithOptions(tk, callerSess, tunnel.RemoteSessionOptions{})
+	rs := adbcap.NewRemoteSessionWithOptions(tk, callerSess, adbcap.RemoteSessionOptions{})
 	if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {
 		t.Fatalf("NotifyCallerReleased: %v", err)
 	}
