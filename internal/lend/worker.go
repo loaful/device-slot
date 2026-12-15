@@ -23,6 +23,7 @@ import (
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -820,9 +821,28 @@ func serveGrantedHostSession(
 		return WorkerResult{}, err
 	}
 
+	// The lease's delivery gate (v0.9.0 spec §6.2): its predicate is the
+	// device access's liveness, and the device access is its first sink, so
+	// a Stop before any capability is served still revokes it through the
+	// one barrier.
+	ctlGenCheck := func(leaseID string, fence uint64) error {
+		if leaseID != tk.LeaseID || fence != tk.Fence {
+			return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
+		}
+		return nil
+	}
+	gate := session.NewGate(bridge.CheckActive)
+	_ = gate.RegisterSink(session.Sink{Name: "device", Abort: bridge.Revoke})
+	gateFenceCheck := func(leaseID string, fence uint64) error {
+		if err := ctlGenCheck(leaseID, fence); err != nil {
+			return err
+		}
+		return gate.CheckActive()
+	}
+
 	dataDialer, err := NewLendDataDialer(brokerURL, granted.grant.DataRouteID, cfg.HTTPClient)
 	if err != nil {
-		*barrierErr = bridge.Revoke(envelope.CodeInternal)
+		*barrierErr = gate.Revoke(envelope.CodeInternal, nil)
 		closeBarrier()
 		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
 		_ = ctlSrv.Close()
@@ -834,6 +854,7 @@ func serveGrantedHostSession(
 	}
 
 	var hs hostcap.Session
+	var host *session.Host
 	var chosen termSignal
 	var hasChosen bool
 	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
@@ -914,12 +935,6 @@ func serveGrantedHostSession(
 			}
 		}
 
-		ctlGenCheck := func(leaseID string, fence uint64) error {
-			if leaseID != tk.LeaseID || fence != tk.Fence {
-				return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
-			}
-			return nil
-		}
 		wdCfg := cfg.Watchdog
 		if wdCfg.NowMono == nil {
 			wdCfg.NowMono = cfg.NowMono
@@ -951,16 +966,11 @@ func serveGrantedHostSession(
 				RelayDialTimeout:       cfg.dataDialTimeout(),
 				LeaseDL:                leaseDL,
 				CtlDL:                  ctlDL,
-				CheckFence: func(leaseID string, fence uint64) error {
-					if err := ctlGenCheck(leaseID, fence); err != nil {
-						return err
-					}
-					return bridge.CheckActive()
-				},
-				CtlCheckFence: ctlGenCheck,
-				Watchdog:      wdCfg,
-				Now:           cfg.now,
-				NowMono:       cfg.NowMono,
+				CheckFence:             gateFenceCheck,
+				CtlCheckFence:          ctlGenCheck,
+				Watchdog:               wdCfg,
+				Now:                    cfg.now,
+				NowMono:                cfg.NowMono,
 			})
 		}
 		close(negStop)
@@ -993,18 +1003,15 @@ func serveGrantedHostSession(
 				HostPriv:      granted.hostPriv,
 				HostEphPriv:   granted.hostEphPriv,
 				CheckDeadline: leaseDL.Check,
-				CheckFence: func(leaseID string, fence uint64) error {
-					if err := ctlGenCheck(leaseID, fence); err != nil {
-						return err
-					}
-					return bridge.CheckActive()
-				},
+				CheckFence:    gateFenceCheck,
 			}
 			if tk.Executor == "share" {
 				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
 			var serveErr error
+			host = session.NewHost(hostTr, gate)
 			hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
+				Gate:                 gate,
 				RequireCommit:        true,
 				HostAuth:             hostAuth,
 				RelayDataDialer:      dataDialer,
@@ -1025,7 +1032,7 @@ func serveGrantedHostSession(
 			if serveErr != nil {
 				// Only a driver/device mismatch fails here: end the grant
 				// on the transport, with no capability ever served.
-				hs = nil
+				hs, host = nil, nil
 				_ = hostTr.Close()
 				chosen = termSignal{cause: string(tunnel.CauseTransportError), detail: closedDetailForCause(tunnel.CauseTransportError), code: envelope.As(serveErr).Code}
 				hasChosen = true
@@ -1124,9 +1131,9 @@ func serveGrantedHostSession(
 	//  9. Propagate any remaining cleanup failure rather than reporting success (S2-5).
 	var closeReport CloseReport
 	if hs != nil {
-		hs.EndAdmission()
-		hs.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
-		*barrierErr = hs.RevokeDataBarrier(chosen.code)
+		host.EndAdmission()
+		host.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
+		*barrierErr = host.RevokeAccess(chosen.code)
 		closeBarrier()
 		if chosen.cause == CauseOwnerRevoked || chosen.cause == CauseExpired || chosen.cause == CauseInterrupted {
 			noticeCause := chosen.cause
@@ -1134,13 +1141,13 @@ func serveGrantedHostSession(
 				noticeCause = CauseOwnerRevoked
 			}
 			nctx, ncancel := context.WithTimeout(context.Background(), cfg.terminalNoticeTimeout())
-			_ = hs.NotifyOwnerRevoked(nctx, noticeCause, chosen.detail)
+			_ = host.NotifyOwnerRevoked(nctx, noticeCause)
 			ncancel()
 		}
 		_ = hs.Close()
-		closeReport = hs.CloseReport()
+		closeReport = host.CloseReport()
 	} else {
-		*barrierErr = bridge.Revoke(chosen.code)
+		*barrierErr = gate.Revoke(chosen.code, nil)
 		var ownerAttr tunnel.PathAttribution
 		if dialOwnerAttr != nil {
 			ownerAttr = dialOwnerAttr.Sanitized()

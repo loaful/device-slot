@@ -80,6 +80,7 @@ func (Driver) Serve(dev hostcap.Device, transport *tunnel.Session, spec hostcap.
 		screenPreparedHandler = screen.NewHostScreenPreparedHandler()
 	}
 	return adbcap.ServeHostSessionWithOptions(d.HostBridge, transport, adbcap.HostSessionOptions{
+		Gate:                  spec.Gate,
 		RequireCommit:         spec.RequireCommit,
 		AllowScreen:           tk.Capabilities.AllowScreen,
 		ScreenRights:          tk.Rights,

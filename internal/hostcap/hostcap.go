@@ -4,7 +4,8 @@
 // driver (internal/androidhost for Android physical devices) supplies the
 // device access and the capability service on a committed tunnel.Session.
 //
-// hostcap imports only internal/tunnel and internal/envelope, so neither
+// hostcap imports only internal/session, internal/tunnel, and
+// internal/envelope, so neither
 // internal/lend nor anything that imports it (internal/p2p) reaches the ADB,
 // screen, or iOS packages (enforced by internal/archtest).
 package hostcap
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -56,6 +58,10 @@ type Device interface {
 
 // ServeSpec configures the capability service on a committed Session.
 type ServeSpec struct {
+	// Gate is the lease's delivery gate: the driver registers its sinks on
+	// it and takes a writer permit for every device operation. The access
+	// barrier runs in internal/session, never in the driver.
+	Gate                 *session.Gate
 	RequireCommit        bool
 	HostAuth             *tunnel.HostAuth // carries the signed Ticket
 	RelayDataDialer      tunnel.DataChannelDialer
@@ -70,20 +76,11 @@ type ServeSpec struct {
 	OnCallerReleased func(tunnel.TerminalNotice)
 }
 
-// Session is the capability service running on one committed Session.
+// Session is the capability service running on one committed Session. Its
+// access barrier is the gate's (internal/session); Close tears down what is
+// left after the barrier and waits for every driver goroutine.
 type Session interface {
-	// EndAdmission refuses every new capability stream.
-	EndAdmission()
-	RecordCause(cause tunnel.CloseCause, phase tunnel.ClosePhase)
-	// RevokeDataBarrier completes the access barrier: admission sealed,
-	// every data and screen lane closed, the device access revoked, and
-	// every data writer joined.
-	RevokeDataBarrier(reason envelope.Code) error
-	// NotifyOwnerRevoked sends the terminal owner_revoked notice on the ctl
-	// lane and waits for the Caller's ack, bounded by ctx.
-	NotifyOwnerRevoked(ctx context.Context, cause, detail string) error
 	Close() error
-	CloseReport() tunnel.CloseReport
 }
 
 // Driver opens device access and serves the granted capabilities.

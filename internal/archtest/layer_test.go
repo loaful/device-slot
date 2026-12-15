@@ -16,7 +16,7 @@ const modPath = "github.com/loaful/device-slot/"
 
 // layer2Pkgs are the packages whose transitive closure must stay
 // driver-free.
-var layer2Pkgs = []string{"internal/tunnel", "internal/p2p", "internal/lend", "internal/hostcap", "internal/relayproto"}
+var layer2Pkgs = []string{"internal/session", "internal/tunnel", "internal/p2p", "internal/lend", "internal/hostcap", "internal/relayproto"}
 
 // driverPkgs are the platform driver packages Layer 2 may never reach.
 var driverPkgs = []string{
@@ -87,7 +87,8 @@ func TestLayer2NeverReachesPlatformDriversCatchesPlantedViolations(t *testing.T)
 }
 
 // TestHostcapImportsOnlyTransportTypes keeps the driver seam pure: hostcap
-// imports nothing in the module but internal/tunnel and internal/envelope.
+// imports nothing in the module but internal/session, internal/tunnel, and
+// internal/envelope.
 func TestHostcapImportsOnlyTransportTypes(t *testing.T) {
 	root := moduleRoot(t)
 	cmd := exec.Command("go", "list", "-f", `{{join .Imports "\n"}}`, "./internal/hostcap")
@@ -98,8 +99,8 @@ func TestHostcapImportsOnlyTransportTypes(t *testing.T) {
 	}
 	for _, imp := range strings.Fields(string(b)) {
 		rel, ok := strings.CutPrefix(imp, modPath)
-		if ok && rel != "internal/tunnel" && rel != "internal/envelope" {
-			t.Errorf("internal/hostcap imports %s; only internal/tunnel and internal/envelope are allowed", rel)
+		if ok && rel != "internal/session" && rel != "internal/tunnel" && rel != "internal/envelope" {
+			t.Errorf("internal/hostcap imports %s; only internal/session, internal/tunnel, and internal/envelope are allowed", rel)
 		}
 	}
 }

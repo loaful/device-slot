@@ -95,7 +95,28 @@ func gateMutants() []gateMutant {
 		m.Env = []string{"DEVICE_SLOT_HARNESS_RUNS=9"}
 		return m
 	}
+	gate := func(id, anchor, repl, killer string) gateMutant {
+		return gateMutant{ID: id, File: "internal/session/gate.go", Anchor: anchor, Repl: repl,
+			Pkg: "./internal/session", Run: "^" + killer + "$", Killer: killer}
+	}
 	ms = append(ms,
+		// Session gate (v0.9.0 spec §6.2), one removed check each.
+		gate("S_gate_tombstone",
+			"\tif stopped {\n\t\treturn err\n\t}\n\tif g.check != nil {",
+			"\tif false && stopped {\n\t\treturn err\n\t}\n\tif g.check != nil {",
+			"TestGateCheckActiveFailsAfterStop"),
+		gate("S_gate_acquire_recheck",
+			"\tif g.stopped {\n\t\treturn Permit{}, g.stoppedErr()\n\t}\n\tif g.sealed {\n\t\treturn Permit{}, envelope.New(envelope.CodeLeaseExpired, \"admission ended\")\n\t}",
+			"\t_ = envelope.New",
+			"TestGateAcquireRacingStopIsRefused"),
+		gate("S_gate_join_permits",
+			"\t\tfor g.inflight > 0 {\n\t\t\tg.idle.Wait()\n\t\t}",
+			"",
+			"TestGateRevokeJoinsEveryPermit"),
+		gate("S_gate_sink_after_stop",
+			"\tif g.stopped {\n\t\treturn g.stoppedErr()\n\t}\n\tg.sinks = append(g.sinks, s)",
+			"\tg.sinks = append(g.sinks, s)",
+			"TestGateRegisterSinkRefusedAfterStop"),
 		// R1, public acknowledgement order alone: the Owner Stop control
 		// reply no longer waits for the host data barrier ("access revoked"
 		// is reported while the data plane still runs).
@@ -104,20 +125,25 @@ func gateMutants() []gateMutant {
 			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
 			Repl:   "\t\treturn nil\n\t}",
 		}),
-		// R1, barrier removed: the reply does not wait, and the barrier no
-		// longer closes the screen and data lanes or revokes HostBridge.
+		// R1, barrier removed: the reply does not wait, and the gate's
+		// barrier no longer quiesces sinks, aborts the carrier's data lanes,
+		// or aborts any sink (screen and data lanes, HostBridge).
 		r1("R1_stop_reply_before_data_barrier", gateMutant{
 			File:   "internal/lend/worker.go",
 			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
 			Repl:   "\t\treturn nil\n\t}",
 			Also: []gateEdit{{
-				File:   "internal/adbcap/session.go",
-				Anchor: "\t\tcloseHostActiveScreenLane(h)\n\t\tif screenDone != nil {",
-				Repl:   "\t\t_ = closeHostActiveScreenLane\n\t\tif false && screenDone != nil {",
+				File:   "internal/session/gate.go",
+				Anchor: "\t\tfor _, s := range sinks {\n\t\t\tif s.Quiesce != nil {",
+				Repl:   "\t\tfor _, s := range sinks[:0] {\n\t\t\tif s.Quiesce != nil {",
 			}, {
-				File:   "internal/adbcap/session.go",
-				Anchor: "\t\tcloseHostDataLane(h)\n\t\th.barrierErr = h.bridge.Revoke(reason)\n\t\th.dataWG.Wait()",
-				Repl:   "\t\t_ = closeHostDataLane\n\t\t_ = reason",
+				File:   "internal/session/gate.go",
+				Anchor: "\t\tif abortCarrier != nil {\n\t\t\tabortCarrier()",
+				Repl:   "\t\tif false && abortCarrier != nil {\n\t\t\tabortCarrier()",
+			}, {
+				File:   "internal/session/gate.go",
+				Anchor: "\t\tfor i := len(sinks) - 1; i >= 0; i-- {",
+				Repl:   "\t\tfor i := -1; i >= 0; i-- {",
 			}},
 		}),
 	)
