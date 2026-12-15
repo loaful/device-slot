@@ -21,7 +21,7 @@ func TestPrefetchGoneOnCloseBeforeReply(t *testing.T) {
 	}
 }
 
-func TestPrefetchKeepsEarlyBytesAndHalfClose(t *testing.T) {
+func TestPrefetchKeepsEarlyBytesAndSignalsEnd(t *testing.T) {
 	a, b := net.Pipe()
 	p := StartPrefetch(a)
 	go func() {
@@ -36,9 +36,11 @@ func TestPrefetchKeepsEarlyBytesAndHalfClose(t *testing.T) {
 	if string(got) != "early-more" {
 		t.Fatalf("read %q, want %q", got, "early-more")
 	}
+	// The stream ended before any reply: the requester left even though it
+	// sent early bytes (review S2-3).
 	select {
 	case <-p.Gone():
-		t.Fatal("Gone fired although the requester sent bytes first")
-	default:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Gone not closed after the requester sent early bytes and closed")
 	}
 }
