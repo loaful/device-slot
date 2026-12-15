@@ -747,37 +747,61 @@ func (b *HostBridge) openHostInternalStream(ctx context.Context, service string)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.selectTransport(conn); err != nil {
-		stopAbort()
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := adbproto.SendRequest(conn, service); err != nil {
-		stopAbort()
-		_ = conn.Close()
-		return nil, err
-	}
-	stopAbort()
-	_ = conn.SetDeadline(time.Time{})
-
 	fs := &fencedStream{
 		bridge: b,
 		conn:   conn,
 	}
-
-	b.ioMu.Lock()
-	if b.revoked || b.isExpiredNow() || b.cleanupPend {
-		err := b.closedErrLocked()
-		if b.cleanupPend && !b.revoked {
-			err = envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.cfg.Meta.Serial)
-		}
-		b.ioMu.Unlock()
+	// Admit the stream BEFORE any byte goes upstream (v0.9.0 spec §11): a
+	// Revoke, expiry, park, or requester cancel that landed while the dial
+	// was in flight sends neither the transport selection nor the service
+	// string. Once admitted, Revoke force-closes the stream like any other.
+	if err := b.admitStream(opCtx, fs); err != nil {
+		stopAbort()
 		_ = conn.Close()
 		return nil, err
 	}
-	b.streams[fs] = struct{}{}
-	b.ioMu.Unlock()
+	if err := b.selectTransport(conn); err != nil {
+		stopAbort()
+		_ = fs.Close()
+		return nil, b.openErr(err)
+	}
+	if err := adbproto.SendRequest(conn, service); err != nil {
+		stopAbort()
+		_ = fs.Close()
+		return nil, b.openErr(err)
+	}
+	stopAbort()
+	_ = conn.SetDeadline(time.Time{})
 	return fs, nil
+}
+
+// admitStream registers fs as a live device stream, or refuses it when the
+// bridge was revoked, expired, or parked, or the requester went away.
+func (b *HostBridge) admitStream(opCtx context.Context, fs *fencedStream) error {
+	b.ioMu.Lock()
+	defer b.ioMu.Unlock()
+	if b.revoked || b.isExpiredNow() || b.cleanupPend {
+		if b.cleanupPend && !b.revoked {
+			return envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.cfg.Meta.Serial)
+		}
+		return b.closedErrLocked()
+	}
+	if err := opCtx.Err(); err != nil {
+		return err
+	}
+	b.streams[fs] = struct{}{}
+	return nil
+}
+
+// openErr reports a failed open as the revocation when one raced it, so the
+// requester sees the lease state rather than a closed-socket error.
+func (b *HostBridge) openErr(err error) error {
+	b.ioMu.RLock()
+	defer b.ioMu.RUnlock()
+	if b.revoked {
+		return b.closedErrLocked()
+	}
+	return err
 }
 
 // OpenScrcpySocket opens the exact host-internal abstract socket
@@ -931,36 +955,31 @@ func (b *HostBridge) OpenServiceWithFence(ctx context.Context, fence uint64, ser
 	if err != nil {
 		return nil, err
 	}
-	if err := b.selectTransport(conn); err != nil {
-		stopAbort()
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := adbproto.SendRequest(conn, service); err != nil {
-		stopAbort()
-		_ = conn.Close()
-		return nil, err
-	}
-	stopAbort()
-	_ = conn.SetDeadline(time.Time{})
-
 	fs := &fencedStream{
 		bridge: b,
 		conn:   conn,
 	}
-
-	b.ioMu.Lock()
-	if b.revoked || b.isExpiredNow() || b.cleanupPend {
-		err := b.closedErrLocked()
-		if b.cleanupPend && !b.revoked {
-			err = envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.cfg.Meta.Serial)
-		}
-		b.ioMu.Unlock()
+	// Admit the stream BEFORE any byte goes upstream (v0.9.0 spec §11): a
+	// Revoke, expiry, park, or requester cancel that landed while the dial
+	// was in flight sends neither the transport selection nor the service
+	// string. Once admitted, Revoke force-closes the stream like any other.
+	if err := b.admitStream(opCtx, fs); err != nil {
+		stopAbort()
 		_ = conn.Close()
 		return nil, err
 	}
-	b.streams[fs] = struct{}{}
-	b.ioMu.Unlock()
+	if err := b.selectTransport(conn); err != nil {
+		stopAbort()
+		_ = fs.Close()
+		return nil, b.openErr(err)
+	}
+	if err := adbproto.SendRequest(conn, service); err != nil {
+		stopAbort()
+		_ = fs.Close()
+		return nil, b.openErr(err)
+	}
+	stopAbort()
+	_ = conn.SetDeadline(time.Time{})
 	return fs, nil
 }
 
