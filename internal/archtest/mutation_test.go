@@ -1,0 +1,180 @@
+package archtest
+
+// Guard-removal mutation tests (v0.9.0 spec §5 "a mutation test removes each
+// gate in turn", §13). Each mutant removes exactly one live gate through a
+// `go test -overlay` copy of the source file in a temp dir, so the shipped
+// source carries no gate-disabling switch, and runs the gate's named
+// counterexample: the mutant is killed only when that test prints its own
+// `--- FAIL:` line (a compile error or a different failure does not count).
+//
+// Opt-in because each mutant recompiles a package:
+//
+//	DEVICE_SLOT_RUN_MUTATION=1 go test -count=1 -run TestGateMutationsAreKilled ./internal/archtest
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type gateMutant struct {
+	ID     string
+	File   string // repo-relative source file
+	Anchor string // exact text that must occur exactly once
+	Repl   string
+	Pkg    string // package to test
+	Run    string // -run regexp
+	Killer string // top-level test that must FAIL
+	Env    []string
+	Also   []gateEdit // further edits that belong to the same removed gate
+}
+
+type gateEdit struct{ File, Anchor, Repl string }
+
+// The live EncryptedConn gates each guard two checks (deadline, fence); the
+// mutant removes the whole gate site.
+func encConnGate(id, anchor, killer string) gateMutant {
+	return gateMutant{
+		ID:     id,
+		File:   "internal/tunnel/crypto.go",
+		Anchor: anchor,
+		Repl:   "if false {",
+		Pkg:    "./internal/tunnel",
+		Run:    "^" + killer + "$",
+		Killer: killer,
+	}
+}
+
+func gateMutants() []gateMutant {
+	return []gateMutant{
+		encConnGate("G1_send_pre_seal",
+			"\tif c.closed.Load() {\n\t\treturn errors.New(\"tunnel connection closed\")\n\t}\n\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleSendAfterRevokeDeliversNothing"),
+		encConnGate("G2_read_pre_open",
+			"\t// delivering a single byte (spec §4, X1, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleNoDecryptAfterRevokeAtArrival"),
+		encConnGate("G3_readrecord_top",
+			"\t\tif c.closed.Load() {\n\t\t\treturn nil, io.EOF\n\t\t}\n\t\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleReadRecordRevokedFailsWithoutWireRead"),
+		encConnGate("G4_readrecord_post_decrypt",
+			"\t\t\t// Post-decrypt live check before returning plaintext to caller (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleReadRecordRevokeDuringDecryptDeliversNothing"),
+		encConnGate("G5_read_top_rxbuf",
+			"\t\t// post-revocation plaintext (S1-09, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\t\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleReadRevokedDrainsNothingAndNeverBlocks"),
+		encConnGate("G6_read_post_decrypt",
+			"\t\t\t// Post-decrypt delivery check before handing plaintext to bridge/smux (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing"),
+		encConnGate("G7_substream_admission",
+			"\t\treturn nil, envelope.New(envelope.CodeInvalidInput, \"substream HKDF domain must be non-empty\")\n\t}\n\tif c.checkDeadline != nil {",
+			"TestGateCounterexampleNoSubstreamAdmittedAfterRevoke"),
+		// R1 instrument: the Owner Stop control reply no longer waits for the
+		// host data barrier, and the barrier no longer closes the screen and
+		// data lanes or revokes HostBridge ("Stop forgot the data barrier and
+		// answered early"). The harness must then see Caller bytes reach the
+		// device after the Stop returned.
+		{
+			ID:     "R1_stop_reply_before_data_barrier",
+			File:   "internal/lend/worker.go",
+			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
+			Repl:   "\t\treturn nil\n\t}",
+			Also: []gateEdit{{
+				File:   "internal/tunnel/session.go",
+				Anchor: "\t\tcloseHostActiveScreenLane(h)\n\t\tif screenDone != nil {",
+				Repl:   "\t\t_ = closeHostActiveScreenLane\n\t\tif false && screenDone != nil {",
+			}, {
+				File:   "internal/tunnel/session.go",
+				Anchor: "\t\tcloseHostDataLane(h)\n\t\th.barrierErr = h.bridge.Revoke(reason)\n\t\th.dataWG.Wait()",
+				Repl:   "\t\t_ = closeHostDataLane\n\t\t_ = reason",
+			}},
+			Pkg:    "./internal/cli",
+			Run:    "^TestHarnessR1OwnerStop$",
+			Killer: "TestHarnessR1OwnerStop",
+			Env:    []string{"DEVICE_SLOT_HARNESS_RUNS=9"},
+		},
+	}
+}
+
+// applyMutant rewrites the final "if c.checkDeadline != nil {" of an encConn
+// anchor into the mutant's replacement, keeping the preceding context, and
+// also disables the fence check that immediately follows it.
+func applyMutant(t *testing.T, src string, m gateMutant) string {
+	t.Helper()
+	if n := strings.Count(src, m.Anchor); n != 1 {
+		t.Fatalf("%s: anchor occurs %d times in %s (want exactly 1); the gate moved, update the mutant", m.ID, n, m.File)
+	}
+	if m.File != "internal/tunnel/crypto.go" {
+		return strings.Replace(src, m.Anchor, m.Repl, 1)
+	}
+	const dl = "if c.checkDeadline != nil {"
+	const fc = "if c.checkFence != nil {"
+	i := strings.Index(src, m.Anchor) + len(m.Anchor) - len(dl)
+	rest := src[i+len(dl):]
+	j := strings.Index(rest, fc)
+	if j < 0 || j > 200 {
+		t.Fatalf("%s: fence check does not follow the deadline check", m.ID)
+	}
+	return src[:i] + m.Repl + rest[:j] + m.Repl + rest[j+len(fc):]
+}
+
+func TestGateMutationsAreKilled(t *testing.T) {
+	if os.Getenv("DEVICE_SLOT_RUN_MUTATION") != "1" {
+		t.Skip("set DEVICE_SLOT_RUN_MUTATION=1 to run guard-removal mutation tests")
+	}
+	root := moduleRoot(t)
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not on PATH")
+	}
+	for _, m := range gateMutants() {
+		t.Run(m.ID, func(t *testing.T) {
+			t.Parallel()
+			edits := append([]gateEdit{{File: m.File, Anchor: m.Anchor, Repl: m.Repl}}, m.Also...)
+			files := map[string]string{}
+			var order []string
+			for _, e := range edits {
+				if _, ok := files[e.File]; !ok {
+					raw, err := os.ReadFile(filepath.Join(root, e.File))
+					if err != nil {
+						t.Fatal(err)
+					}
+					files[e.File] = string(raw)
+					order = append(order, e.File)
+				}
+				files[e.File] = applyMutant(t, files[e.File], gateMutant{ID: m.ID, File: e.File, Anchor: e.Anchor, Repl: e.Repl})
+			}
+			dir := t.TempDir()
+			replace := map[string]string{}
+			for i, f := range order {
+				mf := filepath.Join(dir, strconv.Itoa(i)+"_"+filepath.Base(f))
+				if err := os.WriteFile(mf, []byte(files[f]), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				replace[filepath.Join(root, f)] = mf
+			}
+			ov, _ := json.Marshal(map[string]map[string]string{"Replace": replace})
+			ovPath := filepath.Join(dir, "overlay.json")
+			if err := os.WriteFile(ovPath, ov, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(goBin, "test", "-overlay", ovPath, "-count=1", "-run", m.Run, m.Pkg)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), m.Env...)
+			out, _ := cmd.CombinedOutput()
+			text := string(out)
+			if strings.Contains(text, "[build failed]") || strings.Contains(text, "[setup failed]") {
+				t.Fatalf("%s: mutant did not build:\n%s", m.ID, text)
+			}
+			kill := regexp.MustCompile(`(?m)^--- FAIL: ` + regexp.QuoteMeta(m.Killer) + ` `)
+			if !kill.MatchString(text) {
+				t.Fatalf("%s survived: %s did not fail with the gate removed\n%s", m.ID, m.Killer, text)
+			}
+			t.Logf("%s killed by %s", m.ID, m.Killer)
+		})
+	}
+}
