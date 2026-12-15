@@ -669,16 +669,28 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		cancel() // nothing to release; unblock both sides
 	}
 
-	select {
-	case res.CallerExitCode = <-borrowDone:
-	case <-time.After(30 * time.Second):
-		res.CallerExitCode = -1
+	// Join both sides. A side that does not finish is a failed run: cancel
+	// the run context (tearing down both CLIs and their transports), and
+	// never read a side's output it may still be writing.
+	join := func(name string, done <-chan int) (int, bool) {
+		select {
+		case code := <-done:
+			return code, true
+		case <-time.After(30 * time.Second):
+		}
+		cancel()
+		select {
+		case code := <-done:
+			t.Errorf("%s: %s did not finish within 30 s (finished only after cancel, exit %d)", sc.Name, name, code)
+			return code, true
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s: %s did not finish even after cancel", sc.Name, name)
+			return -1, false
+		}
 	}
-	select {
-	case res.OwnerExitCode = <-ownerDone:
-	case <-time.After(30 * time.Second):
-		res.OwnerExitCode = -1
-	}
+	res.CallerExitCode, _ = join("Caller borrow", borrowDone)
+	var ownerJoined bool
+	res.OwnerExitCode, ownerJoined = join("Owner lend accept", ownerDone)
 	workWG.Wait()
 
 	res.CallerQUICAt, res.CallerEstablishedAt = since(callerQUICNS.Load()), since(callerEstNS.Load())
@@ -741,7 +753,11 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res.TapLatency = append(res.TapLatency, tapLat...)
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
-	for _, line := range strings.Split(strings.TrimSpace(provOut.String()), "\n") {
+	ownerOut := ""
+	if ownerJoined {
+		ownerOut = provOut.String() // the Owner's Execute returned: no writer left
+	}
+	for _, line := range strings.Split(strings.TrimSpace(ownerOut), "\n") {
 		var env hxHoldEnvelope
 		if json.Unmarshal([]byte(line), &env) == nil && env.Error != nil {
 			res.OwnerErr = env.Error.Code

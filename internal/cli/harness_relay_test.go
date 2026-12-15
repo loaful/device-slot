@@ -91,9 +91,10 @@ type hxTCPProxy struct {
 	egressMu  sync.Mutex
 	hostEgrNS []int64
 
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	wg    sync.WaitGroup
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed chan struct{} // closed by Close; every wait in the proxy watches it
+	wg     sync.WaitGroup
 }
 
 func startHXTCPProxy(upstream string, prof hxProfile, seed int64, rtt time.Duration) (*hxTCPProxy, error) {
@@ -107,7 +108,7 @@ func startHXTCPProxy(upstream string, prof hxProfile, seed int64, rtt time.Durat
 	if r := rtt * 3 / 2; r > rto {
 		rto = r
 	}
-	p := &hxTCPProxy{ln: ln, upstream: upstream, prof: prof, rto: rto, conns: map[net.Conn]struct{}{}}
+	p := &hxTCPProxy{ln: ln, upstream: upstream, prof: prof, rto: rto, conns: map[net.Conn]struct{}{}, closed: make(chan struct{})}
 	p.seed.Store(seed)
 	p.wg.Add(1)
 	go func() {
@@ -141,19 +142,33 @@ func (p *hxTCPProxy) hostEgressAfter(ns int64) (after, before int) {
 	return
 }
 
-func (p *hxTCPProxy) track(c net.Conn, add bool) {
+// track registers or removes c. Registration after Close took its snapshot
+// is refused and closes c, so no connection outlives the proxy.
+func (p *hxTCPProxy) track(c net.Conn, add bool) bool {
 	p.mu.Lock()
-	if add {
-		p.conns[c] = struct{}{}
-	} else {
+	defer p.mu.Unlock()
+	if !add {
 		delete(p.conns, c)
+		return true
 	}
-	p.mu.Unlock()
+	select {
+	case <-p.closed:
+		_ = c.Close()
+		return false
+	default:
+	}
+	p.conns[c] = struct{}{}
+	return true
 }
 
 func (p *hxTCPProxy) Close() {
 	_ = p.ln.Close()
 	p.mu.Lock()
+	select {
+	case <-p.closed:
+	default:
+		close(p.closed)
+	}
 	for c := range p.conns {
 		_ = c.Close()
 	}
@@ -183,8 +198,11 @@ func (p *hxTCPProxy) serve(client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	p.track(client, true)
-	p.track(up, true)
+	if !p.track(client, true) || !p.track(up, true) {
+		_ = client.Close()
+		_ = up.Close()
+		return
+	}
 	defer func() {
 		p.track(client, false)
 		p.track(up, false)
@@ -252,20 +270,46 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool) {
 					at = lastAt // TCP never reorders
 				}
 				lastAt = at
-				q <- hxChunk{at: at, data: append([]byte(nil), buf[:n]...)}
+				select {
+				case q <- hxChunk{at: at, data: append([]byte(nil), buf[:n]...)}:
+				case <-p.closed:
+					return
+				}
 			}
 			if err != nil {
-				q <- hxChunk{at: lastAt, eof: true}
+				select {
+				case q <- hxChunk{at: lastAt, eof: true}:
+				case <-p.closed:
+				}
 				return
 			}
 		}
 	}()
+	wait := func(d time.Duration) bool {
+		if d <= 0 {
+			return true
+		}
+		tm := time.NewTimer(d)
+		defer tm.Stop()
+		select {
+		case <-tm.C:
+			return true
+		case <-p.closed:
+			return false
+		}
+	}
 	for ch := range q {
 		for p.blackhole.Load() {
-			time.Sleep(2 * time.Millisecond)
+			if !wait(2 * time.Millisecond) {
+				_ = dst.Close()
+				_ = src.Close()
+				return
+			}
 		}
-		if d := time.Until(ch.at); d > 0 {
-			time.Sleep(d)
+		if !wait(time.Until(ch.at)) {
+			_ = dst.Close()
+			_ = src.Close()
+			return
 		}
 		if ch.eof {
 			if tc, ok := dst.(*net.TCPConn); ok {
