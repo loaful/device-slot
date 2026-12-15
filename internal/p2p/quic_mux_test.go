@@ -264,3 +264,40 @@ func TestFenceGuardClearsBytesReadAcrossARevocation(t *testing.T) {
 		}
 	}
 }
+
+// S3-2: a Host that rejects the epoch binding closes with the closed
+// binding code, and the Caller classifies that close as
+// approval_binding_failed, never as a reachability fallback.
+func TestEpochBindingRejectionReachesCallerAsBindingFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	qp := newQUICPair(t, ctx)
+	callerTK := *qp.tk
+	callerTK.Fence++
+	hostDone := make(chan error, 1)
+	go func() {
+		lane, _, err := hostEpochHandshake(ctx, qp.srv, qp.tk, 1, tunnel.FenceGuardConfig{})
+		if lane != nil {
+			_ = lane.Close()
+		}
+		if err != nil {
+			closeLaneHandshake(qp.srv, err)
+		}
+		hostDone <- err
+	}()
+	lane, cerr := callerEpochHandshake(ctx, qp.cli, &callerTK, 1, tunnel.PathDirectLAN, tunnel.FenceGuardConfig{})
+	if lane != nil {
+		_ = lane.Close()
+	}
+	if herr := <-hostDone; envelope.As(herr).Code != envelope.CodeApprovalBindingFailed {
+		t.Fatalf("host err = %v, want approval_binding_failed", herr)
+	}
+	if cerr == nil {
+		t.Fatal("caller completed a handshake the host rejected")
+	}
+	cause := laneCloseCause(ctx, qp.cli, cerr)
+	got := classifyLaneHandshakeError(ctx, ctx, &icePacketConn{}, cause, nil, cerr, newAttemptRecorder())
+	if _, fb := lend.AsDirectFallbackError(got); fb || envelope.As(got).Code != envelope.CodeApprovalBindingFailed {
+		t.Fatalf("caller classified the host's binding rejection as %v (fallback=%v, caller err %T %v, cause %T %v), want approval_binding_failed", got, fb, cerr, cerr, cause, cause)
+	}
+}

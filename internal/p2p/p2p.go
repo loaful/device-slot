@@ -466,8 +466,8 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	ctlLane, err := callerEpochHandshake(hsCtx, qConn, p.Ticket, epoch, pathKind, ctlGuard)
 	rec.markLaneAuthDuration(time.Since(laneStart))
 	if err != nil {
-		qCause := context.Cause(qConn.Context())
-		_ = qConn.CloseWithError(0x1, "lane handshake failed")
+		qCause := laneCloseCause(hsCtx, qConn, err)
+		closeLaneHandshake(qConn, err)
 		_ = qTr.Close()
 		_ = pktConn.Close()
 		iceRes.stopWaves()
@@ -719,8 +719,8 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	ctlLane, _, err := hostEpochHandshake(hsCtx, qConn, p.Ticket, epoch, ctlGuard)
 	rec.markLaneAuthDuration(time.Since(laneStart))
 	if err != nil {
-		qCause := context.Cause(qConn.Context())
-		_ = qConn.CloseWithError(0x1, "lane handshake failed")
+		qCause := laneCloseCause(hsCtx, qConn, err)
+		closeLaneHandshake(qConn, err)
 		_ = qTr.Close()
 		_ = pktConn.Close()
 		iceRes.stopWaves()
@@ -1798,6 +1798,50 @@ func isSecurityOrPolicyCode(code envelope.Code) bool {
 
 // isQUICCryptoOrAlertError reports whether err carries an RFC 9001 CRYPTO_ERROR
 // (0x0100..0x01ff) or TLS alert indicating pin/ALPN/TLS verification rejection.
+// quicCloseBindingRejected is the closed QUIC application code an end uses
+// when it rejects the epoch binding or a security/policy check during the
+// lane handshake, so the peer classifies the close as a binding failure and
+// never as reachability. It carries no reason text.
+const quicCloseBindingRejected quic.ApplicationErrorCode = 0x10
+
+// closeLaneHandshake closes qConn after a failed lane handshake, naming a
+// binding/policy rejection with quicCloseBindingRejected.
+func closeLaneHandshake(qConn *quic.Conn, err error) {
+	var envErr *envelope.Error
+	if errors.As(err, &envErr) && isSecurityOrPolicyCode(envErr.Code) {
+		_ = qConn.CloseWithError(quicCloseBindingRejected, "")
+		return
+	}
+	_ = qConn.CloseWithError(0x1, "lane handshake failed")
+}
+
+// laneCloseGrace bounds how long a failed lane handshake waits for the
+// peer's CONNECTION_CLOSE: a peer that rejected the binding may close the
+// stream (EOF here) a packet before its binding close code arrives.
+const laneCloseGrace = 250 * time.Millisecond
+
+// laneCloseCause is qConn's close cause after a failed lane handshake. A
+// local security/policy error needs no wait; otherwise it waits up to
+// laneCloseGrace (and never past ctx) for the peer's close.
+func laneCloseCause(ctx context.Context, qConn *quic.Conn, err error) error {
+	var envErr *envelope.Error
+	if !(errors.As(err, &envErr) && isSecurityOrPolicyCode(envErr.Code)) {
+		t := time.NewTimer(laneCloseGrace)
+		select {
+		case <-qConn.Context().Done():
+		case <-t.C:
+		case <-ctx.Done():
+		}
+		t.Stop()
+	}
+	return context.Cause(qConn.Context())
+}
+
+func isPeerBindingRejection(err error) bool {
+	var appErr *quic.ApplicationError
+	return errors.As(err, &appErr) && appErr.Remote && appErr.ErrorCode == quicCloseBindingRejected
+}
+
 func isQUICCryptoOrAlertError(err error) bool {
 	if err == nil {
 		return false
@@ -1911,6 +1955,11 @@ func classifyLaneHandshakeError(
 	// stream open/read or on qConn's context cause (G2S3-F2).
 	if isQUICCryptoOrAlertError(err) || isQUICCryptoOrAlertError(qConnCause) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "direct lane handshake rejected by TLS pin or ALPN policy")
+	}
+	// The peer rejected the epoch binding (EpochHello/Ack): never a
+	// reachability failure (spec §13 S1).
+	if isPeerBindingRejection(err) || isPeerBindingRejection(qConnCause) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "direct lane epoch binding rejected by peer")
 	}
 	if parentCtx.Err() != nil {
 		return parentCtx.Err()
