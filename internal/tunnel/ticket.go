@@ -48,8 +48,69 @@ const (
 	LendRightsDebug = "debug"
 )
 
-// TicketVersion is the current signed lease ticket format version.
-const TicketVersion = 1
+// TicketVersion is the current signed lease ticket format version (Ticket v2,
+// v0.9.0 spec §4).
+const TicketVersion = 2
+
+// Platform and DeviceKind bind the device class a ticket authorizes. v0.9.0
+// ships Android physical devices only; every other value fails closed.
+const (
+	PlatformAndroid    = "android"
+	DeviceKindPhysical = "physical"
+)
+
+// CapID names one Layer 3 capability a ticket can grant. The set is closed:
+// a ticket naming any other id fails verification, and a stream naming a
+// capability its ticket does not grant is refused before any driver sees it
+// (default-deny, v0.9.0 spec §4).
+type CapID string
+
+const (
+	// CapInfo serves read-only device state (features, fixed properties).
+	CapInfo CapID = "cap/info"
+	// CapADB serves ADB device services under the ticket's profile policy.
+	CapADB CapID = "cap/adb"
+	// CapScreen serves screen video and, when granted, screen input.
+	CapScreen CapID = "cap/screen"
+)
+
+// ValidCapID reports whether c is in the closed capability set.
+func ValidCapID(c CapID) bool {
+	switch c {
+	case CapInfo, CapADB, CapScreen:
+		return true
+	}
+	return false
+}
+
+// GrantedCaps derives the capability set a ticket grants from its effective
+// Capabilities: cap/info always, cap/adb for the full and h5 profiles (info
+// rights reach fixed properties through cap/info), and cap/screen when screen
+// video is allowed. The result is sorted.
+func GrantedCaps(c Capabilities) []CapID {
+	out := []CapID{CapInfo}
+	if c.Profile == ProfileFull || c.Profile == ProfileH5 {
+		out = append(out, CapADB)
+	}
+	if c.AllowScreen {
+		out = append(out, CapScreen)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// Grants reports whether t grants capability c.
+func (t *Ticket) Grants(c CapID) bool {
+	if t == nil {
+		return false
+	}
+	for _, g := range t.Caps {
+		if g == c {
+			return true
+		}
+	}
+	return false
+}
 
 // Profile names the effective device-access profile carried in a ticket. The
 // values are the wire strings of adbproto.Profile; Layer 2 keeps its own type
@@ -87,6 +148,8 @@ type Capabilities struct {
 // possessing the host's Ed25519 private key.
 type Ticket struct {
 	Version       int               `json:"v"`
+	Platform      string            `json:"platform"`
+	DeviceKind    string            `json:"device_kind"`
 	LeaseID       string            `json:"lease_id"`
 	HostID        string            `json:"host_id"`
 	Slot          string            `json:"slot"`
@@ -98,9 +161,12 @@ type Ticket struct {
 	Executor      string            `json:"executor"`
 	TrustMode     string            `json:"trust_mode"`
 	Capabilities  Capabilities      `json:"capabilities"`
+	Caps          []CapID           `json:"caps"`
+	PathPolicy    string            `json:"path_policy,omitempty"`
 	HostPubKey    []byte            `json:"host_pub"`
 	HostEphPubKey []byte            `json:"host_eph_pub"`
 	CallerPubKey  []byte            `json:"caller_pub"`
+	CallerIDPub   []byte            `json:"caller_id_pub,omitempty"`
 	GrantDigest   []byte            `json:"grant_digest"`
 	IssuedAtUnix  int64             `json:"issued_at"`
 	ExpiresAtUnix int64             `json:"expires_at"`
@@ -137,6 +203,7 @@ func SignTicket(t *Ticket, hostPriv ed25519.PrivateKey) error {
 	}
 	t.Version = TicketVersion
 	t.HostPubKey = append([]byte(nil), hostPriv.Public().(ed25519.PublicKey)...)
+	t.Caps = GrantedCaps(t.Capabilities)
 	if err := validateTicketFields(t); err != nil {
 		return err
 	}
@@ -189,6 +256,26 @@ func VerifyTicketSelfSigned(t *Ticket, now time.Time) error {
 }
 
 func validateTicketFields(t *Ticket) error {
+	if t.Platform != PlatformAndroid {
+		return envelope.New(envelope.CodeTicketInvalid, "unsupported ticket platform")
+	}
+	if t.DeviceKind != DeviceKindPhysical {
+		return envelope.New(envelope.CodeTicketInvalid, "unsupported ticket device kind")
+	}
+	want := GrantedCaps(t.Capabilities)
+	if len(t.Caps) != len(want) {
+		return envelope.New(envelope.CodeTicketInvalid, "ticket caps do not match its capabilities")
+	}
+	for i, c := range t.Caps {
+		if !ValidCapID(c) || c != want[i] {
+			return envelope.New(envelope.CodeTicketInvalid, "ticket caps do not match its capabilities")
+		}
+	}
+	switch t.PathPolicy {
+	case "", "auto", "direct", "relay":
+	default:
+		return envelope.New(envelope.CodeTicketInvalid, "invalid ticket path policy")
+	}
 	if t.LeaseID == "" || sanitize.Check(sanitize.ID, t.LeaseID) != "" {
 		return envelope.New(envelope.CodeTicketInvalid, "invalid lease_id in ticket")
 	}
@@ -228,6 +315,14 @@ func validateTicketFields(t *Ticket) error {
 		}
 		if t.TrustMode != "shared_uid" {
 			return envelope.New(envelope.CodeTicketInvalid, "lend ticket must enforce shared_uid trust ceiling")
+		}
+		if len(t.CallerIDPub) != ed25519.PublicKeySize {
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket requires the caller's 32-byte ed25519 identity key")
+		}
+		switch t.PathPolicy {
+		case "auto", "direct", "relay":
+		default:
+			return envelope.New(envelope.CodeTicketInvalid, "lend ticket requires a path policy")
 		}
 		if t.Capabilities.AllowForward || t.Capabilities.AllowReverse || t.Capabilities.AllowChromeDevTools ||
 			!t.Capabilities.DenyDevTools || !t.Capabilities.NonRenewable || len(t.Capabilities.EnrolledPackages) > 0 {
@@ -297,8 +392,10 @@ func validateTicketFields(t *Ticket) error {
 // binary encoding of every field of t except HostSignature.
 func canonicalTicketPayload(t *Ticket) []byte {
 	var b []byte
-	b = append(b, "device-slot-ticket-v1\x00"...)
+	b = append(b, "device-slot-ticket-v2\x00"...)
 	b = appendUint32(b, uint32(t.Version))
+	b = appendLenStr(b, t.Platform)
+	b = appendLenStr(b, t.DeviceKind)
 	b = appendLenStr(b, t.LeaseID)
 	b = appendLenStr(b, t.HostID)
 	b = appendLenStr(b, t.Slot)
@@ -325,9 +422,16 @@ func canonicalTicketPayload(t *Ticket) []byte {
 		b = appendLenStr(b, p)
 	}
 
+	b = appendUint32(b, uint32(len(t.Caps)))
+	for _, c := range t.Caps {
+		b = appendLenStr(b, string(c))
+	}
+	b = appendLenStr(b, t.PathPolicy)
+
 	b = appendLenBytes(b, t.HostPubKey)
 	b = appendLenBytes(b, t.HostEphPubKey)
 	b = appendLenBytes(b, t.CallerPubKey)
+	b = appendLenBytes(b, t.CallerIDPub)
 	b = appendLenBytes(b, t.GrantDigest)
 	b = appendUint64(b, uint64(t.IssuedAtUnix))
 	b = appendUint64(b, uint64(t.ExpiresAtUnix))

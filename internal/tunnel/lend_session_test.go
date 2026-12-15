@@ -154,6 +154,8 @@ func buildLendTunnelPair(
 	}
 	digest := sha256.Sum256([]byte("lend-test-" + rights))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		LeaseID:       "sl-lendtest01",
 		HostID:        "lend-host-01",
 		Slot:          "USB-LEND-1",
@@ -916,6 +918,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		now := time.Now().UTC()
 		sum := sha256.Sum256([]byte("wrong-gen-rpc"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			Version:       1,
 			LeaseID:       "sl-wronggen-1",
 			Slot:          "USB-LEND-1",
@@ -1062,6 +1065,7 @@ func TestHandshakeEnforcesSplitDeadlineMidFlight(t *testing.T) {
 	baseWall := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	sum := sha256.Sum256([]byte("handshake-midflight-deadline"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		Version:       1,
 		LeaseID:       "sl-hs-dl-1",
 		Slot:          "USB-LEND-1",

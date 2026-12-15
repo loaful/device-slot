@@ -538,7 +538,7 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		return nil, nil, nil, err
 	}
 
-	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
+	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPub, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
 }
 
 //go:noinline
@@ -546,10 +546,12 @@ func signTicketGrant(
 	msgType, rid, brokerID, hostID, slot, serial, executor, leaseID string,
 	fence uint64, rights Rights, caps tunnel.Capabilities,
 	hostPub ed25519.PublicKey, hostPriv ed25519.PrivateKey, hostEphPriv *ecdh.PrivateKey,
-	callerDataPub, digest []byte, issuedUnix, expiresUnix int64, transportID uint64,
+	callerIDPub, callerDataPub, digest []byte, issuedUnix, expiresUnix int64, transportID uint64,
 	dataRouteID string, effTransport TransportMode, effSTUN bool, deviceProps map[string]string,
 ) (*Grant, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	tk := &tunnel.Ticket{
+		Platform:      tunnel.PlatformAndroid,
+		DeviceKind:    tunnel.DeviceKindPhysical,
 		LeaseID:       leaseID,
 		HostID:        hostID,
 		Slot:          slot,
@@ -563,6 +565,8 @@ func signTicketGrant(
 		HostPubKey:    hostPub,
 		HostEphPubKey: hostEphPriv.PublicKey().Bytes(),
 		CallerPubKey:  append([]byte(nil), callerDataPub...),
+		CallerIDPub:   append([]byte(nil), callerIDPub...),
+		PathPolicy:    string(effTransport),
 		GrantDigest:   digest,
 		IssuedAtUnix:  issuedUnix,
 		ExpiresAtUnix: expiresUnix,

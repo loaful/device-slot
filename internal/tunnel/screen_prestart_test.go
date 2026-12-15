@@ -52,6 +52,8 @@ func startPrestartPair(
 	now := time.Now().UTC()
 	digest := sha256.Sum256([]byte("screen-prestart-" + t.Name()))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		LeaseID:       "sl-prestart",
 		HostID:        "lend-host-prestart",
 		Slot:          "USB-RELAY-1",

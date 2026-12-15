@@ -402,6 +402,7 @@ func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, lea
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|full", leaseID, fake.serial, fence)))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       leaseID,
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/" + fake.serial,
@@ -986,6 +987,7 @@ func TestTunnelDroppedFrameRejectedBeforeEOF(t *testing.T) {
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte("gap-test"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       "sl-gap-1",
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/DEV-1",
@@ -1074,6 +1076,7 @@ func TestTunnelMissingHostPinRefused(t *testing.T) {
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte("no-pin"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       "sl-nopin",
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/DEV-1",
@@ -1137,6 +1140,7 @@ func TestTunnelDisklessHandshakeAndRxBufFenceCheck(t *testing.T) {
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte("diskless-hs"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       "sl-dless-1",
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/DEV-1",
@@ -1574,6 +1578,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		grantSum := sha256.Sum256([]byte("forge-test"))
 
 		forged := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			LeaseID:       "sl-forged",
 			HostID:        "mac-host-1",
 			Slot:          "mac-host-1/DEV-SEC-01",
@@ -1635,6 +1640,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		now := time.Now()
 		grantSum := sha256.Sum256([]byte("mitm-c"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			LeaseID:       "sl-mitm-c",
 			HostID:        "mac-host-1",
 			Slot:          "mac-host-1/DEV-1",
@@ -1699,6 +1705,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		now := time.Now()
 		grantSum := sha256.Sum256([]byte("mitm-h"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			LeaseID:       "sl-mitm-h",
 			HostID:        "mac-host-1",
 			Slot:          "mac-host-1/DEV-1",

@@ -689,6 +689,7 @@ func runSingleTransportBench(
 	expiresAt := now.Add(15 * time.Minute)
 	leaseID := fmt.Sprintf("sl-b-%s-r%d", spec.Name, round)
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		Version:     1,
 		LeaseID:     leaseID,
 		HostID:      "bench-host",

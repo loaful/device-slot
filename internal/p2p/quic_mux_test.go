@@ -94,6 +94,8 @@ func TestQUICDataMuxRejectsWrongParityStreamID(t *testing.T) {
 		t.Fatal(err)
 	}
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		Version:       tunnel.TicketVersion,
 		LeaseID:       "sl-parity-1",
 		HostID:        "host-parity-1",

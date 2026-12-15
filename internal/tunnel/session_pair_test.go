@@ -89,6 +89,7 @@ func buildPairedDirectSession(t *testing.T, _ pairOpts, _ pairOpts) pairedSessio
 	now := time.Now().UTC()
 	sum := sha256.Sum256([]byte("direct-smux-terminal-test"))
 	tk := &Ticket{
+		Platform: PlatformAndroid, DeviceKind: DeviceKindPhysical,
 		Version:       1,
 		LeaseID:       "sl-term-1",
 		Slot:          "USB-TERM-1",

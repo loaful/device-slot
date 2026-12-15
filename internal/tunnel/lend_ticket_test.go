@@ -38,6 +38,8 @@ func makeValidLendTicket(t *testing.T, rights string, profile Profile) (*Ticket,
 		caps.AllowScreen = true
 	}
 	tk := &Ticket{
+		Platform: PlatformAndroid, DeviceKind: DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		LeaseID:       "lease-lend-1",
 		HostID:        "lend-host-1",
 		Slot:          "pixel-1",
@@ -76,6 +78,7 @@ func TestV1TicketCanonicalBytesUnchanged(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	digest := sha256.Sum256([]byte("pool-grant"))
 	tk := &Ticket{
+		Platform: PlatformAndroid, DeviceKind: DeviceKindPhysical,
 		LeaseID:       "lease-pool-1",
 		HostID:        "host-1",
 		Slot:          "s1",
