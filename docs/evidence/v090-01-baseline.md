@@ -14,7 +14,8 @@ Every figure here is recorded, not gated. The v0.9.0 figures are in
   teardown.
 - Machine: Apple M5 Pro, 15 cores, macOS (Darwin 27.3), Go 1.27.5. The rows,
   the 300-run `-race` R1 set, and the 600 s runs ran at the same time, so the
-  CPU was contended. The benchmark ran alone afterwards.
+  CPU was contended. The benchmark ran after the other baseline runs, while
+  other test runs on the same machine may still have been active.
 - Scripts: build `cli.test` and `cli-race.test` from the worktree, then run in
   `internal/cli`:
 
