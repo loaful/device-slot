@@ -9,27 +9,30 @@ package cli
 //	        presenter (the "click"), and the fake device as upstream ADB.
 //
 // Measurements come only from the CLI envelopes, screen.sock,
-// ADB_SERVER_SOCKET, the fake device sinks, and the Owner's history.jsonl.
+// ADB_SERVER_SOCKET, the Host's instrumented device sinks, the carrier
+// meters, provider boundary hooks that change no protocol step, and the
+// Owner's history.jsonl.
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
-	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/adbadapter"
@@ -39,6 +42,7 @@ import (
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 type hxScenario struct {
@@ -54,7 +58,11 @@ type hxScenario struct {
 	FrameInterval time.Duration // fake device frame cadence
 	Window        time.Duration // streaming window after the first frame
 	TapEvery      time.Duration // 0 disables taps
-	Workload      bool          // run the ADB hxstream workload (debug rights)
+	Workload      bool          // run the ADB workloads (debug rights)
+
+	// CallerTLS, when non-nil, replaces the Caller's direct QUIC TLS config
+	// (X3 pin-failure row: a Caller presenting the wrong client key).
+	CallerTLS func(base *tls.Config) *tls.Config
 
 	// Stop, when non-nil, replaces the Caller release with an Owner Stop.
 	Stop *hxStopPlan
@@ -64,16 +72,19 @@ type hxScenario struct {
 	Exec func(t *testing.T, hold borrowHoldInfo)
 }
 
-// hxStopPlan schedules an Owner Stop through the per-lease control socket.
+// hxStopPlan schedules an Owner Stop through the per-lease control socket,
+// anchored to a boundary observed in the same run.
 type hxStopPlan struct {
-	// AfterGrant fires the Stop this long after the consent click, whether
-	// or not the lease is active yet (during handshake/commit).
-	AfterGrant time.Duration
-	// AfterFirstFrame, when AfterGrant is zero, fires the Stop this long
-	// after the first video frame (active lease).
-	AfterFirstFrame time.Duration
-	// Blackhole freezes all UDP and broker traffic just before the Stop
-	// (100% loss: a stuck peer).
+	// Entry names the anchor: "handshake" (the Caller's QUIC handshake
+	// completed; lane handshakes still run), "commit" (the Host received the
+	// Caller's Commit; the Host holds it for CommitHold before processing,
+	// so the Stop lands while Commit is in flight), or "active" (the first
+	// video frame reached the Caller and the workloads run).
+	Entry      string
+	Offset     time.Duration // delay after the anchor
+	CommitHold time.Duration // Host-side Commit processing delay (Entry "commit")
+	// Blackhole freezes all UDP and broker traffic at the click (100% loss:
+	// a stuck peer) until the Stop returns.
 	Blackhole bool
 }
 
@@ -96,30 +107,56 @@ type hxResult struct {
 	TapsSent    int
 	DataUpgrade int64 // /v1/data requests seen by the broker
 
+	// Impairment evidence: the row's drop predicate fired, and on which side.
+	HookDroppedC2H, HookDroppedH2C int64
+	QUICDeliveredH2C               int64
+
+	// Boundaries observed in this run (after the consent click).
+	CallerQUICAt        time.Duration
+	CallerEstablishedAt time.Duration
+	HostCommitEnterAt   time.Duration
+	HostCommitDoneAt    time.Duration
+	HoldAfterClick      time.Duration // consent click -> Caller hold envelope (lease active)
+	QUICAfterClick      time.Duration // consent click -> first QUIC datagram on the UDP fabric
+
 	// R1 (Owner Stop) measurements.
 	StopIssued      bool
-	StopClickToDone time.Duration
+	StopClickToDone time.Duration // Stop request -> Stop acknowledgement (access revoked)
 	StopErr         string
-	StopPhaseHit    string        // pre_transport | handshake | active (observed at Stop)
-	StopAfterClick  time.Duration // consent click -> Stop request
-	HoldAfterClick  time.Duration // consent click -> Caller hold envelope (lease active)
-	QUICAfterClick  time.Duration // consent click -> first QUIC datagram on the UDP fabric
-	CallerErr       string        // Caller envelope error code when the hold never became active
-	PreBarrier      hxPostBarrier // positive control: same counters strictly before the barrier
-	SetupErr        string        // screen attach failure recorded under an Owner Stop
-	PostBarrier     hxPostBarrier
+	StopHit         string // boundary the click landed in: pre_transport | handshake | commit | post_commit | active
+	StopAfterClick  time.Duration
+	Outcome         string // setup_cancelled | committed_then_revoked | active_revoked
+	CallerErr       string // Caller envelope error code when the hold never became active
+	OwnerErr        string // Owner `lend accept` envelope error code
+	SetupErr        string // screen attach failure recorded under an Owner Stop
+
+	PreBarrier  hxBarrierCounts // positive control: strictly before the acknowledgement
+	PostBarrier hxBarrierCounts // gated: after the acknowledgement
+	HeldChunks  int             // device payload chunks the Stop window held (witness armed)
+	LateStale   int             // recorded: pre-barrier records reaching the Caller later than transit allows
+	EgressAfter int             // recorded: Host payload-size carrier egress after the acknowledgement
 }
 
-type hxPostBarrier struct {
-	DeviceInputs      int // Caller input events reaching the device after the barrier
-	DeviceStreamBytes int // Caller bytes reaching the device after the barrier
-	DeviceOpens       int // Caller service admissions after the barrier
-	FramesDelivered   int // frames emitted after the barrier that reached the Caller
-	LinesDelivered    int // hxstream lines emitted after the barrier that reached the Caller
+// hxBarrierCounts counts Caller-driven events on one side of the Stop
+// acknowledgement. Device-side figures come from the Host's sink
+// instrumentation; deliveries from the Caller's screen.sock and ADB socket.
+type hxBarrierCounts struct {
+	Admissions      int // Host service opens toward the device for the Caller
+	Pings           int // ... of which independent admission probes (positive control)
+	Writes          int // Host writes of Caller payload to the device
+	Reads           int // Host reads of device payload for the Caller (acceptance)
+	FramesDelivered int // video frames delivered to the Caller (post: emitted after the barrier)
+	LinesDelivered  int // hxstream lines delivered to the Caller (post: emitted after the barrier)
+	HeldDelivered   int // held pre-Stop lines delivered to the Caller (post only)
 }
 
-func (p hxPostBarrier) Total() int {
-	return p.DeviceInputs + p.DeviceStreamBytes + p.DeviceOpens + p.FramesDelivered + p.LinesDelivered
+func (p hxBarrierCounts) Total() int {
+	return p.Admissions + p.Writes + p.Reads + p.FramesDelivered + p.LinesDelivered + p.HeldDelivered
+}
+
+func (p hxBarrierCounts) String() string {
+	return fmt.Sprintf("adm=%d(ping=%d) wr=%d rd=%d frames=%d lines=%d held=%d",
+		p.Admissions, p.Pings, p.Writes, p.Reads, p.FramesDelivered, p.LinesDelivered, p.HeldDelivered)
 }
 
 type hxHoldEnvelope struct {
@@ -131,7 +168,46 @@ type hxHoldEnvelope struct {
 	} `json:"error"`
 }
 
-func hxProvider(r *hxRouter, n *hxEndpointNet) *p2p.Provider {
+// hxDirect wraps the real direct provider to observe the Commit boundary in
+// the current run (and to hold the Host's Commit processing for a Stop
+// anchored there). It changes no protocol step.
+type hxDirect struct {
+	inner *p2p.Provider
+
+	onEstablished func()               // Caller: path selected, Commit about to be sent
+	onCommit      func() time.Duration // Host: Commit received; returns how long to hold it
+	onCommitDone  func()
+}
+
+func (d *hxDirect) EstablishCaller(ctx context.Context, p lend.DirectAttemptParams) (*lend.DirectResult, error) {
+	res, err := d.inner.EstablishCaller(ctx, p)
+	if err == nil && d.onEstablished != nil {
+		d.onEstablished()
+	}
+	return res, err
+}
+
+func (d *hxDirect) EstablishHost(ctx context.Context, p lend.DirectAttemptParams, remote <-chan lend.PathCandidates) (*lend.DirectResult, error) {
+	if d.onCommit != nil {
+		orig := p.OnCommit
+		p.OnCommit = func(path tunnel.PathKind, epoch uint64) error {
+			if hold := d.onCommit(); hold > 0 {
+				time.Sleep(hold)
+			}
+			var err error
+			if orig != nil {
+				err = orig(path, epoch)
+			}
+			if d.onCommitDone != nil {
+				d.onCommitDone()
+			}
+			return err
+		}
+	}
+	return d.inner.EstablishHost(ctx, p, remote)
+}
+
+func hxProvider(n *hxEndpointNet) *p2p.Provider {
 	return &p2p.Provider{
 		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
 			cfg.BaseNet = n
@@ -140,7 +216,14 @@ func hxProvider(r *hxRouter, n *hxEndpointNet) *p2p.Provider {
 	}
 }
 
+// hxDelivery is one payload record the Caller accepted.
+type hxDelivery struct {
+	emitNS, atNS int64
+	frame        bool
+}
+
 // runHX executes one harness run and returns its zero-secret measurements.
+// Every timestamp is on the harness monotonic clock (hxNow).
 func runHX(t *testing.T, sc hxScenario) hxResult {
 	t.Helper()
 	if sc.FrameInterval <= 0 {
@@ -155,6 +238,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res := hxResult{Scenario: sc.Name}
 	serial := "USB-HX-1"
 	dev := startHXDevice(t, serial, sc.FrameInterval)
+	sinks := newHXSinkLog()
 	hb := startHXBroker(t, sc.Broker, sc.Seed)
 
 	callerCIDR, hostCIDR, callerPrefix := "10.91.0.1/24", "10.92.0.1/24", "10.91.0.0/24"
@@ -164,8 +248,61 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	router := newHXRouter(callerPrefix, sc.UDP.oneWay(), sc.UDP.oneWay(), sc.Seed)
 	t.Cleanup(router.Close)
 	router.setDrop(sc.Drop)
-	callerProv := hxProvider(router, newHXEndpointNet(router, "en0", callerCIDR))
-	hostProv := hxProvider(router, newHXEndpointNet(router, "en0", hostCIDR))
+
+	var (
+		clickNS, callerQUICNS, callerEstNS, commitEnterNS, commitDoneNS atomic.Int64
+		firstFrameNS                                                    atomic.Int64
+	)
+	since := func(ns int64) time.Duration {
+		if ns == 0 || clickNS.Load() == 0 {
+			return 0
+		}
+		return time.Duration(ns - clickNS.Load())
+	}
+
+	// Stop anchor: fire the Stop once, Offset after the plan's boundary.
+	var stopWG sync.WaitGroup
+	var stopOnce sync.Once
+	var doStop func()
+	fire := func(entry string) {
+		if sc.Stop == nil || sc.Stop.Entry != entry {
+			return
+		}
+		stopOnce.Do(func() {
+			stopWG.Add(1)
+			go func() {
+				defer stopWG.Done()
+				if sc.Stop.Offset > 0 {
+					time.Sleep(sc.Stop.Offset)
+				}
+				doStop()
+			}()
+		})
+	}
+
+	callerP2P := hxProvider(newHXEndpointNet(router, "en0", callerCIDR))
+	callerP2P.OnQUICConnected = func(role string, _ *quic.Conn) {
+		if role == "caller" {
+			callerQUICNS.CompareAndSwap(0, hxNow())
+			fire("handshake")
+		}
+	}
+	if sc.CallerTLS != nil {
+		callerP2P.DirectTLSConfigOverride = func(_ string, base *tls.Config) *tls.Config { return sc.CallerTLS(base) }
+	}
+	callerProv := &hxDirect{inner: callerP2P, onEstablished: func() { callerEstNS.CompareAndSwap(0, hxNow()) }}
+	hostProv := &hxDirect{
+		inner: hxProvider(newHXEndpointNet(router, "en0", hostCIDR)),
+		onCommit: func() time.Duration {
+			commitEnterNS.CompareAndSwap(0, hxNow())
+			fire("commit")
+			if sc.Stop != nil && sc.Stop.Entry == "commit" {
+				return sc.Stop.CommitHold
+			}
+			return 0
+		},
+		onCommitDone: func() { commitDoneNS.CompareAndSwap(0, hxNow()) },
+	}
 
 	provState := shortCLIStateDir(t, "ds-hx-ps-")
 	provHome := shortCLIStateDir(t, "ds-hx-ph-")
@@ -181,6 +318,66 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 
 	ctx, cancel := context.WithTimeout(context.Background(), sc.Window+90*time.Second)
 	defer cancel()
+
+	// --- Owner Stop (assigned before either side starts: the provider
+	// hooks may fire it) ---
+	var barrierNS atomic.Int64
+	doStop = func() {
+		var rec store.LeaseRecord
+		for {
+			r, ok, rerr := store.ReadLeaseRaw(provState, serial)
+			if rerr == nil && ok && r.LeaseID != "" {
+				rec = r
+				break
+			}
+			if ctx.Err() != nil {
+				res.StopErr = "lease record never appeared"
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		sctx, scancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer scancel()
+		// Arm the held-payload witness shortly before the click, so device
+		// payload emitted before the Stop is already held upstream when the
+		// Stop arrives, even if the Host closes its streams at once.
+		sinks.beginStop()
+		if sc.Stop.Entry == "active" {
+			time.Sleep(hxHoldLead)
+		}
+		click := hxNow()
+		if sc.Stop.Blackhole {
+			router.setDrop(hxDropAllUDP)
+			hb.proxy.blackhole.Store(true)
+		}
+		switch {
+		case firstFrameNS.Load() != 0:
+			res.StopHit = "active"
+		case commitDoneNS.Load() != 0:
+			res.StopHit = "post_commit"
+		case commitEnterNS.Load() != 0 || callerEstNS.Load() != 0:
+			res.StopHit = "commit"
+		case router.quicSeen[hxC2H].Load()+router.quicSeen[hxH2C].Load() > 0 || hb.dataUpgrades.Load() > 0:
+			res.StopHit = "handshake"
+		default:
+			res.StopHit = "pre_transport"
+		}
+		res.StopAfterClick = since(click)
+		serr := adbadapter.RequestControlRevoke(sctx, provState, rec.LeaseID, rec.Fence, envelope.CodePreempted)
+		done := hxNow()
+		barrierNS.Store(done)
+		sinks.endStop()
+		res.StopIssued = true
+		res.StopClickToDone = time.Duration(done - click)
+		if serr != nil {
+			res.StopErr = envelope.As(serr).Message
+		}
+		// Unfreeze so both peers can finish their own teardown promptly.
+		if sc.Stop.Blackhole {
+			router.setDrop(sc.Drop)
+			hb.proxy.blackhole.Store(false)
+		}
+	}
 
 	// --- Caller: borrow --hold ---
 	errR, errW := io.Pipe()
@@ -209,7 +406,6 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 
 	// --- Owner: lend accept ---
-	var clickNS atomic.Int64
 	provEnv := map[string]string{"DEVICE_SLOT_STATE_DIR": provState, "DEVICE_SLOT_ADB_PORT": dev.port(), "HOME": provHome}
 	provADB := borrowTestADBClient{devices: map[string]adb.DeviceInfo{
 		serial: {Serial: serial, State: "device", Props: map[string]string{"model": "Pixel_HX", "transport_id": "1"}},
@@ -226,77 +422,14 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			Cwd:            provHome,
 			ADB:            provADB,
 			DirectProvider: hostProv,
+			UpstreamDialer: hxSinkDialer(dev.addr(), sinks),
 			LendPresenter: lend.PresenterFunc(func(_ context.Context, _ lend.ConsentPrompt) (lend.ConsentSelection, error) {
-				clickNS.Store(time.Now().UnixNano())
+				clickNS.Store(hxNow())
 				return lend.ConsentSelection{Action: lend.ActionGrant, Serial: serial, Rights: sc.Rights, TTL: 20 * time.Minute}, nil
 			}),
 			Streams: envelope.Streams{In: strings.NewReader(linkEv.DirectURL + "\n"), Out: &provOut, Err: io.Discard},
 		})
 	}()
-
-	// --- Owner Stop scheduled from the click (during handshake/commit) ---
-	var stopWG sync.WaitGroup
-	var barrierNS atomic.Int64
-	var holdSeen atomic.Bool
-	doStop := func() {
-		if sc.Stop.Blackhole {
-			router.setDrop(hxDropAllUDP)
-			hb.proxy.blackhole.Store(true)
-		}
-		var rec store.LeaseRecord
-		for {
-			r, ok, rerr := store.ReadLeaseRaw(provState, serial)
-			if rerr == nil && ok && r.LeaseID != "" {
-				rec = r
-				break
-			}
-			if ctx.Err() != nil {
-				res.StopErr = "lease record never appeared"
-				return
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-		sctx, scancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer scancel()
-		click := time.Now()
-		switch {
-		case holdSeen.Load():
-			res.StopPhaseHit = "active"
-		case router.quicSeen[hxC2H].Load()+router.quicSeen[hxH2C].Load() > 0 || hb.dataUpgrades.Load() > 0:
-			res.StopPhaseHit = "handshake"
-		default:
-			res.StopPhaseHit = "pre_transport"
-		}
-		if c := clickNS.Load(); c != 0 {
-			res.StopAfterClick = click.Sub(time.Unix(0, c))
-		}
-		serr := adbadapter.RequestControlRevoke(sctx, provState, rec.LeaseID, rec.Fence, envelope.CodePreempted)
-		done := time.Now()
-		barrierNS.Store(done.UnixNano())
-		res.StopIssued = true
-		res.StopClickToDone = done.Sub(click)
-		if serr != nil {
-			res.StopErr = envelope.As(serr).Message
-		}
-		// Unfreeze so both peers can finish their own teardown promptly.
-		if sc.Stop.Blackhole {
-			router.setDrop(sc.Drop)
-			hb.proxy.blackhole.Store(false)
-		}
-	}
-	if sc.Stop != nil && sc.Stop.AfterGrant > 0 {
-		stopWG.Add(1)
-		go func() {
-			defer stopWG.Done()
-			for clickNS.Load() == 0 && ctx.Err() == nil {
-				time.Sleep(time.Millisecond)
-			}
-			if d := time.Until(time.Unix(0, clickNS.Load()).Add(sc.Stop.AfterGrant)); d > 0 {
-				time.Sleep(d)
-			}
-			doStop()
-		}()
-	}
 
 	// --- Caller hold envelope (lease active) ---
 	type holdOut struct {
@@ -312,18 +445,13 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		}
 		var env hxHoldEnvelope
 		uerr := json.Unmarshal([]byte(line), &env)
-		if uerr == nil && env.OK {
-			holdSeen.Store(true)
-		}
 		holdCh <- holdOut{env: env, err: uerr}
 		_, _ = io.Copy(io.Discard, outR)
 	}()
 	var hold hxHoldEnvelope
 	select {
 	case ho := <-holdCh:
-		if c := clickNS.Load(); c != 0 {
-			res.HoldAfterClick = time.Since(time.Unix(0, c))
-		}
+		res.HoldAfterClick = since(hxNow())
 		switch {
 		case ho.err == nil && ho.env.OK:
 			hold = ho.env
@@ -338,45 +466,36 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 
 	var (
-		callerMu        sync.Mutex
-		frameArrivals   []time.Time
-		framesAfterBar  int
-		linesAfterBar   int
-		framesBeforeBar int
-		linesBeforeBar  int
-		pressureDone    = make(chan struct{})
-		pressureOnce    sync.Once
-		tapSent         = map[uint64]time.Time{}
-		tapLat          []time.Duration
-		firstFrameAt    time.Time
-		workloadStopped atomic.Bool
+		callerMu     sync.Mutex
+		deliveries   []hxDelivery
+		frameArrNS   []int64
+		pressureDone = make(chan struct{})
+		pressureOnce sync.Once
+		tapSent      = map[uint64]int64{}
+		tapLat       []time.Duration
 	)
-	// Caller-side deliveries are classified by the device's emission stamp:
-	// anything emitted after the barrier and still delivered is a violation.
-	countDelivery := func(emitNS int64, frames bool) {
-		b := barrierNS.Load()
-		after := b != 0 && emitNS > b
+	deliver := func(emitNS int64, frame bool) {
 		callerMu.Lock()
-		switch {
-		case frames && after:
-			framesAfterBar++
-		case frames:
-			framesBeforeBar++
-		case after:
-			linesAfterBar++
-		default:
-			linesBeforeBar++
-		}
+		deliveries = append(deliveries, hxDelivery{emitNS: emitNS, atNS: hxNow(), frame: frame})
 		callerMu.Unlock()
 	}
-	endPressure := func() {
-		pressureOnce.Do(func() {
-			close(pressureDone)
-			workloadStopped.Store(true)
-		})
+	endPressure := func() { pressureOnce.Do(func() { close(pressureDone) }) }
+
+	// ADB workloads start as soon as the lease is active, so a Stop anchored
+	// at Commit races fresh admissions too.
+	var workWG sync.WaitGroup
+	if res.Committed && sc.Exec == nil && sc.Workload && hold.Data.ADBServerSocket != "" {
+		workWG.Add(2)
+		go func() {
+			defer workWG.Done()
+			hxRunStreamWorkload(ctx, hold.Data.ADBServerSocket, serial, pressureDone, func(e int64) { deliver(e, false) })
+		}()
+		go func() {
+			defer workWG.Done()
+			hxRunPingLoop(ctx, hold.Data.ADBServerSocket, serial, pressureDone)
+		}()
 	}
 
-	var workWG sync.WaitGroup
 	if res.Committed && sc.Exec != nil {
 		sc.Exec(t, hold.Data)
 	} else if res.Committed && hold.Data.DeviceSlotScreenSocket != "" {
@@ -385,7 +504,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			bail := func(format string, a ...any) {
 				msg := fmt.Sprintf(format, a...)
 				if sc.Stop == nil {
-					t.Fatalf("%s: %s", sc.Name, msg)
+					t.Errorf("%s: %s", sc.Name, msg)
 				}
 				res.SetupErr = msg
 			}
@@ -400,9 +519,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			write := func(typ screen.RecordType, v any) error {
 				wmu.Lock()
 				defer wmu.Unlock()
+				_ = sconn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				return screen.WriteJSONRecord(sconn, typ, v)
 			}
+			_ = sconn.SetReadDeadline(time.Now().Add(10 * time.Second))
 			rec, rerr := screen.ReadRawRecord(sconn)
+			_ = sconn.SetReadDeadline(time.Time{})
 			if rerr != nil || rec.Type != screen.RecordHello {
 				bail("screen hello: type=%d err=%v", rec.Type, rerr)
 				return
@@ -424,7 +546,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					if err != nil {
 						return
 					}
-					now := time.Now()
+					now := hxNow()
 					switch rr.Type {
 					case screen.RecordHello:
 						var h screen.HelloMessage
@@ -440,19 +562,19 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						}
 						tap, emitNS, ok := hxParseMarker(vf.AnnexB)
 						callerMu.Lock()
-						frameArrivals = append(frameArrivals, now)
+						frameArrNS = append(frameArrNS, now)
 						if ok && tap != 0 {
 							if st, sent := tapSent[tap]; sent {
-								tapLat = append(tapLat, now.Sub(st))
+								tapLat = append(tapLat, time.Duration(now-st))
 								delete(tapSent, tap)
 							}
 						}
 						callerMu.Unlock()
 						if ok {
-							countDelivery(emitNS, true)
+							deliver(emitNS, true)
 						}
 						firstOnce.Do(func() {
-							firstFrameAt = now
+							firstFrameNS.Store(now)
 							close(firstFrame)
 						})
 						pacer.NoteReceived(vf.Seq)
@@ -466,28 +588,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}()
 			select {
 			case <-firstFrame:
-				if c := clickNS.Load(); c != 0 {
-					res.TTFF = firstFrameAt.Sub(time.Unix(0, c))
-				}
+				res.TTFF = since(firstFrameNS.Load())
+				fire("active")
 			case <-readerDone:
 			case <-time.After(15 * time.Second):
-			}
-
-			if sc.Workload && hold.Data.ADBServerSocket != "" {
-				workWG.Add(1)
-				go func() {
-					defer workWG.Done()
-					hxRunStreamWorkload(ctx, hold.Data.ADBServerSocket, serial, &workloadStopped, func(emitNS int64) { countDelivery(emitNS, false) })
-				}()
-			}
-
-			if sc.Stop != nil && sc.Stop.AfterGrant == 0 {
-				stopWG.Add(1)
-				go func() {
-					defer stopWG.Done()
-					time.Sleep(sc.Stop.AfterFirstFrame)
-					doStop()
-				}()
 			}
 
 			// Taps: DOWN carries the tap id in x; the device stamps the next frame.
@@ -511,7 +615,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						id++
 						tapID := id%1000 + 1
 						callerMu.Lock()
-						tapSent[tapID] = time.Now()
+						tapSent[tapID] = hxNow()
 						ep := hello.Epoch
 						w, h := uint16(hello.Width), uint16(hello.Height)
 						callerMu.Unlock()
@@ -539,6 +643,13 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			_ = sconn.Close()
 			<-readerDone
 		}()
+	}
+	if sc.Stop != nil && sc.Stop.Entry != "active" {
+		// A Stop anchored before the lease is active fires from the
+		// provider hooks; if its anchor was never reached, say so.
+		if res.Committed || res.CallerErr != "" {
+			stopOnce.Do(func() { res.StopErr = "stop anchor " + sc.Stop.Entry + " never reached" })
+		}
 	}
 	stopWG.Wait()
 	if sc.Stop != nil && !pressureClosed(pressureDone) {
@@ -570,24 +681,58 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	workWG.Wait()
 
-	if b := barrierNS.Load(); b != 0 {
-		in, sb, op := dev.sinkCountsAfter(b)
-		inAll, sbAll, opAll := dev.sinkCountsAfter(0)
-		callerMu.Lock()
-		res.PostBarrier = hxPostBarrier{DeviceInputs: in, DeviceStreamBytes: sb, DeviceOpens: op, FramesDelivered: framesAfterBar, LinesDelivered: linesAfterBar}
-		res.PreBarrier = hxPostBarrier{DeviceInputs: inAll - in, DeviceStreamBytes: sbAll - sb, DeviceOpens: opAll - op, FramesDelivered: framesBeforeBar, LinesDelivered: linesBeforeBar}
-		callerMu.Unlock()
-	}
-	if f := min(router.firstQUICNS[hxC2H].Load(), router.firstQUICNS[hxH2C].Load()); f != 0 && clickNS.Load() != 0 {
-		res.QUICAfterClick = time.Duration(f - clickNS.Load())
-	} else if f := max(router.firstQUICNS[hxC2H].Load(), router.firstQUICNS[hxH2C].Load()); f != 0 && clickNS.Load() != 0 {
-		res.QUICAfterClick = time.Duration(f - clickNS.Load())
-	}
+	res.CallerQUICAt, res.CallerEstablishedAt = since(callerQUICNS.Load()), since(callerEstNS.Load())
+	res.HostCommitEnterAt, res.HostCommitDoneAt = since(commitEnterNS.Load()), since(commitDoneNS.Load())
+	res.HookDroppedC2H, res.HookDroppedH2C = router.hookDropped[hxC2H].Load(), router.hookDropped[hxH2C].Load()
+	res.QUICDeliveredH2C = router.quicDelivered[hxH2C].Load()
 
 	callerMu.Lock()
-	res.Frames = len(frameArrivals)
-	for i := 1; i < len(frameArrivals); i++ {
-		g := frameArrivals[i].Sub(frameArrivals[i-1])
+	if b := barrierNS.Load(); b != 0 {
+		sk := sinks.counts(b)
+		chunks, held := sinks.heldInfo()
+		res.HeldChunks = chunks
+		res.PreBarrier = hxBarrierCounts{Admissions: sk.AdmissionsBefore, Pings: sk.PingsBefore, Writes: sk.WritesBefore, Reads: sk.ReadsBefore}
+		res.PostBarrier = hxBarrierCounts{Admissions: sk.AdmissionsAfter, Writes: sk.WritesAfter, Reads: sk.ReadsAfter}
+		slack := int64(sc.UDP.oneWay().OneWay + sc.UDP.oneWay().Jitter + sc.Broker.RTT/2 + 25*time.Millisecond)
+		for _, dv := range deliveries {
+			switch {
+			case !dv.frame && held[dv.emitNS]:
+				res.PostBarrier.HeldDelivered++
+			case dv.emitNS > b && dv.frame:
+				res.PostBarrier.FramesDelivered++
+			case dv.emitNS > b:
+				res.PostBarrier.LinesDelivered++
+			default:
+				if dv.atNS > b+slack {
+					res.LateStale++
+				}
+				if dv.frame {
+					res.PreBarrier.FramesDelivered++
+				} else {
+					res.PreBarrier.LinesDelivered++
+				}
+			}
+		}
+		da, _ := router.largeH2CAfter(b)
+		ra, _ := hb.proxy.hostEgressAfter(b)
+		res.EgressAfter = da + ra
+		switch {
+		case !res.Committed:
+			res.Outcome = "setup_cancelled"
+		case res.PreBarrier.Admissions == 0 && res.PreBarrier.FramesDelivered == 0:
+			res.Outcome = "committed_then_revoked"
+		default:
+			res.Outcome = "active_revoked"
+		}
+	}
+	if f := min(router.firstQUICNS[hxC2H].Load(), router.firstQUICNS[hxH2C].Load()); f != 0 {
+		res.QUICAfterClick = since(f)
+	} else if f := max(router.firstQUICNS[hxC2H].Load(), router.firstQUICNS[hxH2C].Load()); f != 0 {
+		res.QUICAfterClick = since(f)
+	}
+	res.Frames = len(frameArrNS)
+	for i := 1; i < len(frameArrNS); i++ {
+		g := time.Duration(frameArrNS[i] - frameArrNS[i-1])
 		res.FrameGaps = append(res.FrameGaps, g)
 		if g > time.Second {
 			res.Freezes1s++
@@ -596,6 +741,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res.TapLatency = append(res.TapLatency, tapLat...)
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
+	for _, line := range strings.Split(strings.TrimSpace(provOut.String()), "\n") {
+		var env hxHoldEnvelope
+		if json.Unmarshal([]byte(line), &env) == nil && env.Error != nil {
+			res.OwnerErr = env.Error.Code
+		}
+	}
 
 	if raw, err := os.ReadFile(lend.HistoryPath(provState)); err == nil {
 		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -618,42 +769,51 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	return res
 }
 
-// hxRunStreamWorkload opens hxstream through the Caller's ADB_SERVER_SOCKET,
-// reads stamped lines, and writes a byte every 5 ms. After its stream ends it
-// keeps trying to reopen (new admissions) until stopped, so post-barrier
-// admissions would be observed at the device.
-func hxRunStreamWorkload(ctx context.Context, sockEnv, serial string, stopped *atomic.Bool, onLine func(emitNS int64)) {
-	path := strings.TrimPrefix(sockEnv, "localfilesystem:")
-	for !stopped.Load() && ctx.Err() == nil {
-		conn, err := net.Dial("unix", path)
+// hxDialService opens one ADB service through the Caller's
+// ADB_SERVER_SOCKET with bounded I/O.
+func hxDialService(sockEnv, serial, service string) (net.Conn, error) {
+	conn, err := net.DialTimeout("unix", strings.TrimPrefix(sockEnv, "localfilesystem:"), time.Second)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := adbproto.SendRequest(conn, "host:transport:"+serial); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := adbproto.SendRequest(conn, service); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+// hxRunStreamWorkload keeps one persistent hxstream open through the
+// Caller's ADB_SERVER_SOCKET, reads stamped lines, and writes a byte every
+// 5 ms. When its stream ends it reopens (new admissions) until stopped.
+func hxRunStreamWorkload(ctx context.Context, sockEnv, serial string, stop <-chan struct{}, onLine func(emitNS int64)) {
+	for !pressureClosed(stop) && ctx.Err() == nil {
+		conn, err := hxDialService(sockEnv, serial, hxStreamService)
 		if err != nil {
-			time.Sleep(10 * time.Millisecond)
-			continue
-		}
-		if adbproto.SendRequest(conn, "host:transport:"+serial) != nil || adbproto.SendRequest(conn, hxStreamService) != nil {
-			_ = conn.Close()
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			sc := bufio.NewScanner(conn)
-			for sc.Scan() {
-				if v, ok := strings.CutPrefix(sc.Text(), hxLineMagic); ok {
-					if ns, err := strconv.ParseInt(v, 10, 64); err == nil {
-						onLine(ns)
-					}
-				}
-			}
+			hxScanLines(conn, onLine)
 		}()
 		tick := time.NewTicker(5 * time.Millisecond)
 	loop:
-		for !stopped.Load() {
+		for {
 			select {
+			case <-stop:
+				break loop
 			case <-done:
 				break loop
 			case <-tick.C:
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 				if _, err := conn.Write([]byte{'x'}); err != nil {
 					break loop
 				}
@@ -665,8 +825,36 @@ func hxRunStreamWorkload(ctx context.Context, sockEnv, serial string, stopped *a
 	}
 }
 
+// hxRunPingLoop opens a fresh hxping admission every 25 ms, independent of
+// the persistent stream, until stopped: new admissions keep arriving while
+// an existing stream survives (spec §11).
+func hxRunPingLoop(ctx context.Context, sockEnv, serial string, stop <-chan struct{}) {
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		conn, err := hxDialService(sockEnv, serial, hxPingService)
+		if err != nil {
+			continue
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		_, _ = io.Copy(io.Discard, conn)
+		_ = conn.Close()
+	}
+}
+
+// hxHoldLead is how long before an active-lease click the Stop-window
+// witness starts holding device payload and slowing device writes (Stops
+// anchored at handshake or Commit click at once: no payload flows yet).
+const hxHoldLead = 30 * time.Millisecond
+
 // hxObserveAfterBarrier is how long Caller pressure (taps, ADB writes,
-// reopen attempts) continues after the Owner barrier returns.
+// reopen attempts, fresh admissions) continues after the Owner barrier
+// returns.
 const hxObserveAfterBarrier = 500 * time.Millisecond
 
 func pressureClosed(ch <-chan struct{}) bool {
@@ -739,5 +927,3 @@ func hxReport(t *testing.T, line string) {
 }
 
 func hxSeed(i int) int64 { return int64(1000 + i*7919) }
-
-var _ = rand.Int

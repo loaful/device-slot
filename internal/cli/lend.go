@@ -1076,7 +1076,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
 			return discoverLendPhysicalAndroidDevices(dctx, env, cfg, adbPort)
 		},
-		DialUpstream:     adbbridge.DefaultUpstreamDialer(adbPort),
+		DialUpstream:     lendUpstreamDialer(svc.upstreamDialer, adbPort),
 		StartControl:     startControl,
 		Presenter:        presenter,
 		OwnerName:        ownerName,
@@ -1586,4 +1586,14 @@ func textLendStop(d any) string {
 		return fmt.Sprintf("dry-run: would stop lend on %s (lease=%s fence=%d)", o.Serial, o.LeaseID, o.Fence)
 	}
 	return fmt.Sprintf("stopped lend on %s (lease=%s fence=%d)", o.Serial, o.LeaseID, o.Fence)
+}
+
+// lendUpstreamDialer returns the host upstream ADB dialer for a lend worker:
+// the Process.UpstreamDialer test override when set (as share uses), else
+// the real adb server on adbPort.
+func lendUpstreamDialer(override adbbridge.UpstreamDialer, adbPort string) adbbridge.UpstreamDialer {
+	if override != nil {
+		return override
+	}
+	return adbbridge.DefaultUpstreamDialer(adbPort)
 }

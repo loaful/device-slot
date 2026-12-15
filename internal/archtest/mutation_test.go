@@ -4,8 +4,10 @@ package archtest
 // gate in turn", §13). Each mutant removes exactly one live gate through a
 // `go test -overlay` copy of the source file in a temp dir, so the shipped
 // source carries no gate-disabling switch, and runs the gate's named
-// counterexample: the mutant is killed only when that test prints its own
-// `--- FAIL:` line (a compile error or a different failure does not count).
+// counterexample: the mutant is killed only when the test run exits non-zero,
+// the named (sub)test prints its own `--- FAIL:` line, and, where the
+// mutant names one, the test's dedicated witness line appears (a compile
+// error or an unrelated failure does not count).
 //
 // Opt-in because each mutant recompiles a package:
 //
@@ -23,63 +25,88 @@ import (
 )
 
 type gateMutant struct {
-	ID     string
-	File   string // repo-relative source file
-	Anchor string // exact text that must occur exactly once
-	Repl   string
-	Pkg    string // package to test
-	Run    string // -run regexp
-	Killer string // top-level test that must FAIL
-	Env    []string
-	Also   []gateEdit // further edits that belong to the same removed gate
+	ID      string
+	File    string // repo-relative source file
+	Anchor  string // exact text that must occur exactly once
+	Repl    string
+	Pkg     string // package to test
+	Run     string // -run regexp
+	Killer  string // (sub)test that must FAIL
+	Witness string // substring the killing failure must print (optional)
+	Env     []string
+	Also    []gateEdit // further edits that belong to the same removed gate
 }
 
 type gateEdit struct{ File, Anchor, Repl string }
 
-// The live EncryptedConn gates each guard two checks (deadline, fence); the
-// mutant removes the whole gate site.
-func encConnGate(id, anchor, killer string) gateMutant {
-	return gateMutant{
-		ID:     id,
-		File:   "internal/tunnel/crypto.go",
-		Anchor: anchor,
-		Repl:   "if false {",
-		Pkg:    "./internal/tunnel",
-		Run:    "^" + killer + "$",
-		Killer: killer,
+// Each live EncryptedConn gate site guards two checks (deadline, fence).
+// encConnGates yields one mutant per check: the deadline mutant keeps the
+// fence check and is killed by the deadline-revocation subtest, and the
+// fence mutant keeps the deadline check and is killed by the fence subtest.
+func encConnGates(id, anchor, killer string) []gateMutant {
+	var out []gateMutant
+	for _, check := range []string{"deadline", "fence"} {
+		out = append(out, gateMutant{
+			ID:     id + "/" + check,
+			File:   "internal/tunnel/crypto.go",
+			Anchor: anchor,
+			Repl:   check,
+			Pkg:    "./internal/tunnel",
+			Run:    "^" + killer + "$/^" + check + "$",
+			Killer: killer + "/" + check,
+		})
 	}
+	return out
 }
 
 func gateMutants() []gateMutant {
-	return []gateMutant{
-		encConnGate("G1_send_pre_seal",
+	var ms []gateMutant
+	for _, g := range []struct{ id, anchor, killer string }{
+		{"G1_send_pre_seal",
 			"\tif c.closed.Load() {\n\t\treturn errors.New(\"tunnel connection closed\")\n\t}\n\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleSendAfterRevokeDeliversNothing"),
-		encConnGate("G2_read_pre_open",
+			"TestGateCounterexampleSendAfterRevokeDeliversNothing"},
+		{"G2_read_pre_open",
 			"\t// delivering a single byte (spec §4, X1, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleNoDecryptAfterRevokeAtArrival"),
-		encConnGate("G3_readrecord_top",
+			"TestGateCounterexampleNoDecryptAfterRevokeAtArrival"},
+		{"G3_readrecord_top",
 			"\t\tif c.closed.Load() {\n\t\t\treturn nil, io.EOF\n\t\t}\n\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRecordRevokedFailsWithoutWireRead"),
-		encConnGate("G4_readrecord_post_decrypt",
+			"TestGateCounterexampleReadRecordRevokedFailsWithoutWireRead"},
+		{"G4_readrecord_post_decrypt",
 			"\t\t\t// Post-decrypt live check before returning plaintext to caller (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRecordRevokeDuringDecryptDeliversNothing"),
-		encConnGate("G5_read_top_rxbuf",
+			"TestGateCounterexampleReadRecordRevokeDuringDecryptDeliversNothing"},
+		{"G5_read_top_rxbuf",
 			"\t\t// post-revocation plaintext (S1-09, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRevokedDrainsNothingAndNeverBlocks"),
-		encConnGate("G6_read_post_decrypt",
+			"TestGateCounterexampleReadRevokedDrainsNothingAndNeverBlocks"},
+		{"G6_read_post_decrypt",
 			"\t\t\t// Post-decrypt delivery check before handing plaintext to bridge/smux (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing"),
-		encConnGate("G7_substream_admission",
+			"TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing"},
+		{"G7_substream_admission",
 			"\t\treturn nil, envelope.New(envelope.CodeInvalidInput, \"substream HKDF domain must be non-empty\")\n\t}\n\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleNoSubstreamAdmittedAfterRevoke"),
-		// R1 instrument: the Owner Stop control reply no longer waits for the
-		// host data barrier, and the barrier no longer closes the screen and
-		// data lanes or revokes HostBridge ("Stop forgot the data barrier and
-		// answered early"). The harness must then see Caller bytes reach the
-		// device after the Stop returned.
-		{
-			ID:     "R1_stop_reply_before_data_barrier",
+			"TestGateCounterexampleNoSubstreamAdmittedAfterRevoke"},
+	} {
+		ms = append(ms, encConnGates(g.id, g.anchor, g.killer)...)
+	}
+	r1 := func(id string, m gateMutant) gateMutant {
+		m.ID = id
+		m.Pkg = "./internal/cli"
+		m.Run = "^TestHarnessR1OwnerStop$"
+		m.Killer = "TestHarnessR1OwnerStop"
+		m.Witness = "R1-WITNESS"
+		m.Env = []string{"DEVICE_SLOT_HARNESS_RUNS=9"}
+		return m
+	}
+	ms = append(ms,
+		// R1, public acknowledgement order alone: the Owner Stop control
+		// reply no longer waits for the host data barrier ("access revoked"
+		// is reported while the data plane still runs).
+		r1("R1_ack_before_barrier", gateMutant{
+			File:   "internal/lend/worker.go",
+			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
+			Repl:   "\t\treturn nil\n\t}",
+		}),
+		// R1, barrier removed: the reply does not wait, and the barrier no
+		// longer closes the screen and data lanes or revokes HostBridge.
+		r1("R1_stop_reply_before_data_barrier", gateMutant{
 			File:   "internal/lend/worker.go",
 			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
 			Repl:   "\t\treturn nil\n\t}",
@@ -92,17 +119,14 @@ func gateMutants() []gateMutant {
 				Anchor: "\t\tcloseHostDataLane(h)\n\t\th.barrierErr = h.bridge.Revoke(reason)\n\t\th.dataWG.Wait()",
 				Repl:   "\t\t_ = closeHostDataLane\n\t\t_ = reason",
 			}},
-			Pkg:    "./internal/cli",
-			Run:    "^TestHarnessR1OwnerStop$",
-			Killer: "TestHarnessR1OwnerStop",
-			Env:    []string{"DEVICE_SLOT_HARNESS_RUNS=9"},
-		},
-	}
+		}),
+	)
+	return ms
 }
 
-// applyMutant rewrites the final "if c.checkDeadline != nil {" of an encConn
-// anchor into the mutant's replacement, keeping the preceding context, and
-// also disables the fence check that immediately follows it.
+// applyMutant applies one edit. For an EncryptedConn gate site (Repl is
+// "deadline" or "fence") it disables exactly that check: the deadline check
+// that ends the anchor, or the fence check that immediately follows it.
 func applyMutant(t *testing.T, src string, m gateMutant) string {
 	t.Helper()
 	if n := strings.Count(src, m.Anchor); n != 1 {
@@ -119,7 +143,14 @@ func applyMutant(t *testing.T, src string, m gateMutant) string {
 	if j < 0 || j > 200 {
 		t.Fatalf("%s: fence check does not follow the deadline check", m.ID)
 	}
-	return src[:i] + m.Repl + rest[:j] + m.Repl + rest[j+len(fc):]
+	switch m.Repl {
+	case "deadline":
+		return src[:i] + "if false {" + rest
+	case "fence":
+		return src[:i] + dl + rest[:j] + "if false {" + rest[j+len(fc):]
+	}
+	t.Fatalf("%s: unknown EncryptedConn check %q", m.ID, m.Repl)
+	return ""
 }
 
 func TestGateMutationsAreKilled(t *testing.T) {
@@ -165,14 +196,22 @@ func TestGateMutationsAreKilled(t *testing.T) {
 			cmd := exec.Command(goBin, "test", "-overlay", ovPath, "-count=1", "-run", m.Run, m.Pkg)
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), m.Env...)
-			out, _ := cmd.CombinedOutput()
+			out, runErr := cmd.CombinedOutput()
 			text := string(out)
 			if strings.Contains(text, "[build failed]") || strings.Contains(text, "[setup failed]") {
 				t.Fatalf("%s: mutant did not build:\n%s", m.ID, text)
 			}
-			kill := regexp.MustCompile(`(?m)^--- FAIL: ` + regexp.QuoteMeta(m.Killer) + ` `)
-			if !kill.MatchString(text) {
-				t.Fatalf("%s survived: %s did not fail with the gate removed\n%s", m.ID, m.Killer, text)
+			kill := regexp.MustCompile(`(?m)^\s*--- FAIL: ` + regexp.QuoteMeta(m.Killer) + ` `)
+			if runErr == nil || !kill.MatchString(text) {
+				t.Fatalf("%s survived: %s did not fail with the gate removed (exit err=%v)\n%s", m.ID, m.Killer, runErr, text)
+			}
+			if m.Witness != "" && !strings.Contains(text, m.Witness) {
+				t.Fatalf("%s: %s failed without its %s witness line, so the kill is not attributable\n%s", m.ID, m.Killer, m.Witness, text)
+			}
+			for _, line := range strings.Split(text, "\n") {
+				if m.Witness != "" && strings.Contains(line, m.Witness) {
+					t.Logf("%s witness: %s", m.ID, strings.TrimSpace(line))
+				}
 			}
 			t.Logf("%s killed by %s", m.ID, m.Killer)
 		})

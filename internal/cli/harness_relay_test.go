@@ -2,15 +2,19 @@ package cli
 
 // Hermetic network-impairment harness, WS/TCP half (v0.9.0 spec §13): an
 // in-process routing-only broker behind a bidirectional TCP impairment proxy
-// (per-connection one-way delay, jitter, bandwidth, and a blackhole switch),
-// plus a request counter that sees every /v1/data and /v1/lend upgrade.
+// (per-connection one-way delay, jitter, bandwidth, seeded segment loss
+// modelled as a retransmission delay, and a blackhole switch), plus request
+// counters for every /v1/data and /v1/lend upgrade and a Host egress meter
+// on relay payload channels.
 
 import (
+	"bytes"
 	"context"
 	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +34,9 @@ type hxBroker struct {
 }
 
 // startHXBroker starts the broker and an impairment proxy whose per-leg
-// one-way delay is prof.OneWay/2, so Caller<->Host through the broker sees
-// prof's full one-way delay.
+// one-way delay is a quarter RTT, so Caller<->Host through the broker sees
+// the profile's full RTT. Path loss applies on each leg at half the
+// profile's rate, so end to end it matches the profile.
 func startHXBroker(t *testing.T, prof hxPathProfile, seed int64) *hxBroker {
 	t.Helper()
 	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
@@ -49,8 +54,8 @@ func startHXBroker(t *testing.T, prof hxPathProfile, seed int64) *hxBroker {
 		}
 		inner.ServeHTTP(w, r)
 	}))
-	leg := hxProfile{OneWay: prof.RTT / 4, Jitter: prof.Jit / 2, Mbps: prof.Mbps}
-	px, err := startHXTCPProxy(ts.Listener.Addr().String(), leg, seed)
+	leg := hxProfile{OneWay: prof.RTT / 4, Jitter: prof.Jit / 2, Mbps: prof.Mbps, Loss: prof.Loss / 2}
+	px, err := startHXTCPProxy(ts.Listener.Addr().String(), leg, seed, prof.RTT)
 	if err != nil {
 		ts.Close()
 		t.Fatal(err)
@@ -68,25 +73,41 @@ func startHXBroker(t *testing.T, prof hxPathProfile, seed int64) *hxBroker {
 	return hb
 }
 
+// hxTCPSegment is the loss granularity of the TCP model (one MSS).
+const hxTCPSegment = 1460
+
 type hxTCPProxy struct {
 	ln       net.Listener
 	upstream string
 	prof     hxProfile
+	rto      time.Duration // delay a lost segment (and everything behind it) incurs
 	seed     atomic.Int64
 
 	blackhole atomic.Bool // hold every byte (TCP blackhole) while set
+
+	// Host egress on relay payload channels (/v1/data with role=host and a
+	// channel other than ctl): hxNow times of every chunk read from the Host
+	// after its upgrade request, the relay twin of hxRouter.largeH2C.
+	egressMu  sync.Mutex
+	hostEgrNS []int64
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 	wg    sync.WaitGroup
 }
 
-func startHXTCPProxy(upstream string, prof hxProfile, seed int64) (*hxTCPProxy, error) {
+func startHXTCPProxy(upstream string, prof hxProfile, seed int64, rtt time.Duration) (*hxTCPProxy, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	p := &hxTCPProxy{ln: ln, upstream: upstream, prof: prof, conns: map[net.Conn]struct{}{}}
+	// Linux's minimum RTO (200 ms), or 1.5 RTT when larger: a lost segment
+	// costs at least one retransmission timeout.
+	rto := 200 * time.Millisecond
+	if r := rtt * 3 / 2; r > rto {
+		rto = r
+	}
+	p := &hxTCPProxy{ln: ln, upstream: upstream, prof: prof, rto: rto, conns: map[net.Conn]struct{}{}}
 	p.seed.Store(seed)
 	p.wg.Add(1)
 	go func() {
@@ -104,6 +125,20 @@ func startHXTCPProxy(upstream string, prof hxProfile, seed int64) (*hxTCPProxy, 
 		}
 	}()
 	return p, nil
+}
+
+// hostEgressAfter counts Host payload-channel chunks sent strictly after ns.
+func (p *hxTCPProxy) hostEgressAfter(ns int64) (after, before int) {
+	p.egressMu.Lock()
+	defer p.egressMu.Unlock()
+	for _, v := range p.hostEgrNS {
+		if v > ns {
+			after++
+		} else {
+			before++
+		}
+	}
+	return
 }
 
 func (p *hxTCPProxy) track(c net.Conn, add bool) {
@@ -126,6 +161,22 @@ func (p *hxTCPProxy) Close() {
 	p.wg.Wait()
 }
 
+// hxIsHostPayloadUpgrade reports whether an HTTP upgrade request opens a
+// Host-side relay payload channel (/v1/data, role=host, channel != ctl).
+func hxIsHostPayloadUpgrade(head []byte) bool {
+	line, _, _ := bytes.Cut(head, []byte("\r\n"))
+	parts := strings.Fields(string(line))
+	if len(parts) < 2 {
+		return false
+	}
+	u, err := url.Parse(parts[1])
+	if err != nil || !strings.HasSuffix(u.Path, "/v1/data") {
+		return false
+	}
+	q := u.Query()
+	return q.Get("role") == "host" && q.Get("channel") != "" && q.Get("channel") != "ctl"
+}
+
 func (p *hxTCPProxy) serve(client net.Conn) {
 	up, err := net.Dial("tcp4", p.upstream)
 	if err != nil {
@@ -140,8 +191,8 @@ func (p *hxTCPProxy) serve(client net.Conn) {
 	}()
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1)) }()
-	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1)) }()
+	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true) }()
+	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false) }()
 	wg.Wait()
 	_ = client.Close()
 	_ = up.Close()
@@ -154,18 +205,30 @@ type hxChunk struct {
 }
 
 // pipe copies src->dst through a timestamped FIFO, preserving byte order
-// (TCP) while adding propagation delay, jitter, and serialization delay.
-func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64) {
+// (TCP) while adding propagation delay, jitter, serialization delay, and a
+// retransmission delay for each lost segment that also holds back every byte
+// behind it (head-of-line blocking). fromClient marks the client->broker
+// direction, where the Host egress meter applies.
+func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool) {
 	rng := rand.New(rand.NewSource(seed))
 	q := make(chan hxChunk, 4096)
 	go func() {
 		defer close(q)
 		var linkFree, lastAt time.Time
+		first, meter := true, false
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := src.Read(buf)
 			now := time.Now()
 			if n > 0 {
+				if fromClient && first {
+					meter = hxIsHostPayloadUpgrade(buf[:n])
+				} else if meter && n >= hxPayloadDatagramMin {
+					p.egressMu.Lock()
+					p.hostEgrNS = append(p.hostEgrNS, hxNow())
+					p.egressMu.Unlock()
+				}
+				first = false
 				start := now
 				if p.prof.Mbps > 0 {
 					if linkFree.After(start) {
@@ -177,6 +240,13 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64) {
 				at := start.Add(p.prof.OneWay)
 				if p.prof.Jitter > 0 {
 					at = at.Add(time.Duration(rng.Int63n(int64(2*p.prof.Jitter))) - p.prof.Jitter)
+				}
+				if p.prof.Loss > 0 {
+					for seg := 0; seg < n; seg += hxTCPSegment {
+						if rng.Float64() < p.prof.Loss {
+							at = at.Add(p.rto)
+						}
+					}
 				}
 				if at.Before(lastAt) {
 					at = lastAt // TCP never reorders
@@ -192,7 +262,7 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64) {
 	}()
 	for ch := range q {
 		for p.blackhole.Load() {
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(2 * time.Millisecond)
 		}
 		if d := time.Until(ch.at); d > 0 {
 			time.Sleep(d)
