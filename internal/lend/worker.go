@@ -31,7 +31,9 @@ import (
 
 const (
 	defaultWorkerDataDialTimeout = tunnel.DefaultRelayDialTimeout
-	defaultTerminalNoticeTimeout = 1 * time.Second
+	// defaultTerminalNoticeTimeout bounds the post-barrier owner_revoked ack
+	// wait (v0.9.0 spec §10.3: <=250 ms, never before the access barrier).
+	defaultTerminalNoticeTimeout = 250 * time.Millisecond
 	defaultPhoneVerifyTimeout    = 2 * time.Second
 	deadlinePollInterval         = 100 * time.Millisecond
 	poolReleaseRetryAttempts     = 2
@@ -1116,14 +1118,17 @@ func serveGrantedHostSession(
 		}
 	}
 
-	// Single ordered teardown (spec §5.3):
+	// Single ordered teardown (spec §5.3, v0.9.0 spec §10):
 	//  1. End admission immediately.
 	//  2. Close device access, close data lane, and complete revocation barrier
 	//     BEFORE sending owner_revoked on ctl (so zero ADB bytes can pass).
-	//  3. Send generation-bound owner_revoked on independent ctl lane with
-	//     bounded wait for peer terminal_ack (timeout = unconfirmed, never hostage).
-	//  4. Close ctl lane & finalize zero-secret CloseReport.
-	//  5. Release control-socket waiter (barrierDone) BEFORE acquiring pool.lock.
+	//  3. Release the control-socket waiter (barrierDone): the access barrier
+	//     is complete, so the Stop may now report "access revoked". Nothing
+	//     after this point waits on the network before the acknowledgement.
+	//  4. Send generation-bound owner_revoked on independent ctl lane with
+	//     bounded (<=250 ms) wait for peer terminal_ack (timeout = unconfirmed,
+	//     never hostage).
+	//  5. Close ctl lane & finalize zero-secret CloseReport.
 	//  6. Generation-conditioned pool release (with bounded retry) keeping fence.
 	//  7. Record local history (with CloseReport) and audit once.
 	//  8. Always close control socket and bridge even on cleanup failure.
@@ -1133,6 +1138,7 @@ func serveGrantedHostSession(
 		hs.EndAdmission()
 		hs.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
 		*barrierErr = hs.RevokeDataBarrier(chosen.code)
+		closeBarrier()
 		if chosen.cause == CauseOwnerRevoked || chosen.cause == CauseExpired || chosen.cause == CauseInterrupted {
 			noticeCause := chosen.cause
 			if noticeCause == CauseInterrupted {

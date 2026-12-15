@@ -228,6 +228,9 @@ func TestHarnessX3PinFailureNeverFallsBack(t *testing.T) {
 	}
 }
 
+// hxR1AccessBound is the Owner Stop click-to-access SLO (spec §10.5).
+const hxR1AccessBound = 500 * time.Millisecond
+
 // hxR1Witness prefixes every post-barrier violation line, so a mutation run
 // is killed only by this witness, not by an unrelated failure.
 const hxR1Witness = "R1-WITNESS"
@@ -316,12 +319,15 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 // error; in an active run every positive control fired before it (the
 // Caller reached each sink, independent admissions arrived, and the held
 // witness captured pre-Stop payload), so a zero after it is meaningful; and
-// nothing Caller-driven reaches a sink after it. The <=500 ms bound is
-// recorded here and gated by the Slice that adds the Stop barrier.
+// nothing Caller-driven reaches a sink after it; and the Stop request is
+// acknowledged within hxR1AccessBound at 0% and 100% loss (spec §10.5).
 func hxCheckR1(t *testing.T, i int, entry string, r hxResult) {
 	t.Helper()
 	if r.StopErr != "" {
 		t.Errorf("run %d: Owner Stop failed: %s", i, r.StopErr)
+	}
+	if r.StopClickToDone > hxR1AccessBound {
+		t.Errorf("run %d entry=%s: click to access revoked took %s, want <= %s", i, entry, r.StopClickToDone, hxR1AccessBound)
 	}
 	if entry == "active" {
 		p := r.PreBarrier
