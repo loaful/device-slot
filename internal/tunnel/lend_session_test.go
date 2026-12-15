@@ -22,6 +22,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -1007,7 +1008,8 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			{"op": "caller_released", "lease_id": "sl-other", "fence": tk.Fence},
 			{"op": "caller_released", "lease_id": tk.LeaseID, "fence": tk.Fence + 1},
 		} {
-			st, err := callerTr.OpenStream(ctx)
+			// v0.9.0: every data-lane stream opens with its typed header.
+			st, err := session.OpenStream(ctx, callerTr, tunnel.DirCallerToHost, tunnel.CapADB, tunnel.StreamData)
 			if err != nil {
 				t.Fatalf("caller OpenStream: %v", err)
 			}
@@ -1025,7 +1027,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			{"op": "owner_revoked", "lease_id": "sl-other", "fence": tk.Fence},
 			{"op": "owner_revoked", "lease_id": tk.LeaseID, "fence": tk.Fence + 1},
 		} {
-			st, err := hostTr.OpenStream(ctx)
+			st, err := session.OpenStream(ctx, hostTr, tunnel.DirHostToCaller, tunnel.CapADB, tunnel.StreamData)
 			if err != nil {
 				t.Fatalf("host OpenStream: %v", err)
 			}

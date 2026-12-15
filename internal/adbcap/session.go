@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,6 +67,10 @@ type HostSessionOptions struct {
 	// RevokeDataBarrier runs the gate's access barrier. Nil makes a private
 	// gate over the bridge's CheckActive.
 	Gate *session.Gate
+	// Granted is the ticket's capability grant predicate (Ticket.Grants);
+	// streams naming any other capability are refused before a handler
+	// runs. Nil derives the grant from the bridge's profile and AllowScreen.
+	Granted func(tunnel.CapID) bool
 
 	BeforeFirstStream func() error
 	// OnCallerReleased is invoked asynchronously outside HostSession's handler
@@ -156,6 +161,7 @@ type HostSession struct {
 	transport tunnel.StreamTransport
 	session   *tunnel.Session
 	gate      *session.Gate
+	dispatch  *session.Dispatcher
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -310,6 +316,29 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 			nil,
 		)
 	}
+	granted := opts.Granted
+	if granted == nil {
+		// No ticket predicate (direct ServeHostSession use): grant what
+		// a ticket for this bridge's policy would (tunnel.GrantedCaps).
+		caps := tunnel.GrantedCaps(tunnel.Capabilities{Profile: tunnel.Profile(bridge.LeaseInfo().Profile), AllowScreen: opts.AllowScreen})
+		granted = func(c tunnel.CapID) bool {
+			for _, g := range caps {
+				if g == c {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	hs.dispatch = session.NewDispatcher(hs.gate, granted, tunnel.DirCallerToHost)
+	for _, c := range []tunnel.CapID{tunnel.CapInfo, tunnel.CapADB, tunnel.CapScreen} {
+		_ = hs.dispatch.Handle(c, func(_ context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
+			handleHostStream(hs, hdr, st)
+		})
+	}
+	hs.dispatch.SetRefuse(func(_ tunnel.StreamHeader, st tunnel.Stream, reason error) {
+		refuseHostStream(hs, st, reason)
+	})
 	hs.wg.Add(1)
 	hs.dataWG.Add(1)
 	go watchHostBridgeDone(hs)
@@ -552,7 +581,7 @@ func runHostAcceptLoop(h *HostSession) {
 		h.servedStreams.Add(1)
 		go func(s tunnel.Stream) {
 			defer h.dataWG.Done()
-			handleHostStream(h, s)
+			h.dispatch.Dispatch(h.dataCtx, s)
 		}(st)
 	}
 }
@@ -562,7 +591,30 @@ func replyRPCErr(st tunnel.Stream, err error) {
 	_ = writeRPC(st, encodeRPCError(err))
 }
 
-func handleHostStream(h *HostSession, st tunnel.Stream) {
+// handleHostStream serves one admitted stream: internal/session's
+// dispatcher already checked the ticket grant for hdr.Cap and holds the
+// gate's writer permit for this stream's lifetime.
+// refuseHostStream answers a stream the dispatcher refused with the error
+// the Caller's operation would have met, reading its request but touching
+// nothing on the device.
+func refuseHostStream(h *HostSession, st tunnel.Stream, reason error) {
+	_ = st.SetDeadline(time.Now().Add(2 * time.Second))
+	var req rpcRequest
+	if err := readRPC(st, &req); err != nil {
+		return
+	}
+	switch {
+	case h.admissionEnded.Load():
+		reason = envelope.New(envelope.CodePreempted, "lease %s is ending; new operations are refused", h.bridge.LeaseInfo().LeaseID)
+	case envelope.As(reason).Code == envelope.CodeGuardRefused && strings.Contains(req.Op, "reverse"):
+		reason = envelope.New(envelope.CodeReverseUnsupported, "reverse is not granted on this lease")
+	case envelope.As(reason).Code == envelope.CodeGuardRefused && req.Op == "open_screen":
+		reason = &adbproto.ServiceNotAllowedError{Service: "open_screen", Reason: "screen capability is not granted for this lease"}
+	}
+	replyRPCErr(st, reason)
+}
+
+func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream) {
 	defer st.Close()
 	var req rpcRequest
 	if err := readRPC(st, &req); err != nil {
@@ -572,13 +624,14 @@ func handleHostStream(h *HostSession, st tunnel.Stream) {
 		replyRPCErr(st, envelope.New(envelope.CodeFenceMismatch, "presented fence %d does not match active fence %d", req.Fence, h.bridge.Fence()))
 		return
 	}
-	permit, perr := h.gate.Acquire()
-	if perr != nil || h.admissionEnded.Load() {
-		permit.Release()
+	if h.admissionEnded.Load() {
 		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease %s is ending; new operations are refused", h.bridge.LeaseInfo().LeaseID))
 		return
 	}
-	defer permit.Release()
+	if want := opCap(req.Op, h.bridge.LeaseInfo().Profile); want != hdr.Cap {
+		replyRPCErr(st, envelope.New(envelope.CodeGuardRefused, "operation %q is not served on capability %s", sanitizeOp(req.Op), hdr.Cap))
+		return
+	}
 	if h.requireCommit {
 		if h.session == nil {
 			replyRPCErr(st, envelope.New(envelope.CodeGuardRefused, "lease %s requires ctl commit before device operations", h.bridge.LeaseInfo().LeaseID))
@@ -1068,7 +1121,7 @@ func handleHostReverseAccept(h *HostSession, portCtx context.Context, devicePort
 		return
 	}
 	openCtx, cancel := context.WithTimeout(portCtx, 10*time.Second)
-	st, err := h.transport.OpenStream(openCtx)
+	st, err := session.OpenStream(openCtx, h.transport, tunnel.DirHostToCaller, tunnel.CapADB, tunnel.StreamData)
 	cancel()
 	if err != nil {
 		return
@@ -1337,6 +1390,14 @@ func acceptRemoteReverseLoop(r *RemoteSession) {
 		r.wg.Add(1)
 		go func(s tunnel.Stream) {
 			defer r.wg.Done()
+			_ = s.SetDeadline(time.Now().Add(10 * time.Second))
+			hdr, herr := tunnel.ReadStreamHeader(s)
+			if herr != nil || hdr.Cap != tunnel.CapADB || hdr.Kind != tunnel.StreamData ||
+				hdr.Dir != tunnel.DirHostToCaller || hdr.Epoch != session.Epoch || !r.ticket.Grants(tunnel.CapADB) {
+				_ = s.Close()
+				return
+			}
+			_ = s.SetDeadline(time.Time{})
 			var req rpcRequest
 			if err := readRPC(s, &req); err != nil {
 				_ = s.Close()
@@ -1493,7 +1554,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 
 func remoteUnaryRPC(r *RemoteSession, ctx context.Context, req rpcRequest) (rpcResponse, error) {
 	req.Fence = r.meta.Fence
-	st, err := r.transport.OpenStream(ctx)
+	st, err := openRemoteStream(r, ctx, req.Op)
 	if err != nil {
 		return rpcResponse{}, err
 	}
@@ -1583,7 +1644,7 @@ func (r *RemoteSession) DeviceInfo(ctx context.Context) (adbbridge.DeviceInfo, e
 }
 
 func (r *RemoteSession) OpenService(ctx context.Context, service string) (io.ReadWriteCloser, error) {
-	st, err := r.transport.OpenStream(ctx)
+	st, err := openRemoteStream(r, ctx, "open_service")
 	if err != nil {
 		return nil, err
 	}
@@ -1662,7 +1723,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	r.reverseCbs[devicePort] = reverseRegistration{gen: gen, cb: onAccept}
 	r.revMu.Unlock()
 
-	st, err := r.transport.OpenStream(ctx)
+	st, err := openRemoteStream(r, ctx, "open_reverse")
 	if err != nil {
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		return err
@@ -1976,3 +2037,43 @@ type prefetchedStream struct {
 }
 
 func (s prefetchedStream) Read(b []byte) (int, error) { return s.pf.Read(b) }
+
+// opCap names the capability an RPC operation is served on. Under info
+// rights, open_service reaches only host-built fixed properties, so it is a
+// cap/info operation.
+func opCap(op string, profile adbproto.Profile) tunnel.CapID {
+	switch op {
+	case "device_features", "device_info":
+		return tunnel.CapInfo
+	case "open_service", "list_devtools":
+		// Under info rights the bridge's allowlist serves the read-only
+		// subset (allowed getprop services, an empty DevTools list).
+		if profile == adbproto.ProfileInfo {
+			return tunnel.CapInfo
+		}
+		return tunnel.CapADB
+	case "open_screen":
+		return tunnel.CapScreen
+	default:
+		return tunnel.CapADB
+	}
+}
+
+func sanitizeOp(op string) string {
+	if len(op) > 32 {
+		op = op[:32]
+	}
+	for i := 0; i < len(op); i++ {
+		if c := op[i]; c < 'a' || c > 'z' {
+			if c != '_' {
+				return "invalid"
+			}
+		}
+	}
+	return op
+}
+
+// openRemoteStream opens a Caller->Host stream for op on r's transport.
+func openRemoteStream(r *RemoteSession, ctx context.Context, op string) (tunnel.Stream, error) {
+	return session.OpenStream(ctx, r.transport, tunnel.DirCallerToHost, opCap(op, r.meta.Profile), tunnel.StreamData)
+}

@@ -81,6 +81,7 @@ func (Driver) Serve(dev hostcap.Device, transport *tunnel.Session, spec hostcap.
 	}
 	return adbcap.ServeHostSessionWithOptions(d.HostBridge, transport, adbcap.HostSessionOptions{
 		Gate:                  spec.Gate,
+		Granted:               tk.Grants,
 		RequireCommit:         spec.RequireCommit,
 		AllowScreen:           tk.Capabilities.AllowScreen,
 		ScreenRights:          tk.Rights,
