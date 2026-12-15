@@ -1070,20 +1070,20 @@ func (c *EncryptedConn) HandshakeWireStats() (frames, wireBytes uint64) {
 // screen input on ctl, v0.9.0 spec §12).
 func (c *EncryptedConn) CheckLive() error {
 	if c.closed.Load() {
-		return errors.New("tunnel connection closed")
+		return errCtlScreenLaneClosed
 	}
-	if c.checkDeadline != nil {
-		if err := c.checkDeadline(); err != nil {
+	if dl := c.checkDeadline; dl != nil {
+		if err := dl(); err != nil {
 			return err
 		}
 	}
-	if c.checkFence != nil {
-		if err := c.checkFence(c.leaseID, c.fence); err != nil {
-			return err
-		}
+	if fc := c.checkFence; fc != nil {
+		return fc(c.leaseID, c.fence)
 	}
 	return nil
 }
+
+var errCtlScreenLaneClosed = errors.New("tunnel connection closed")
 
 func (c *EncryptedConn) WireCostForPayload(payloadLen int) (frames, wireBytes uint64) {
 	if payloadLen <= 0 {
