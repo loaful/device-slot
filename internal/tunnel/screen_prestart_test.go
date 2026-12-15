@@ -52,6 +52,8 @@ func startPrestartPair(
 	now := time.Now().UTC()
 	digest := sha256.Sum256([]byte("screen-prestart-" + t.Name()))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		LeaseID:       "sl-prestart",
 		HostID:        "lend-host-prestart",
 		Slot:          "USB-RELAY-1",
@@ -148,16 +150,14 @@ func startPrestartPair(
 		hostScreenDialer = hostScreenDialWrap(dialer)
 	}
 	opts := adbcap.HostSessionOptions{
-		AllowScreen:     true,
-		ScreenRights:    tk.Rights,
-		HostAuth:        &hostAuth,
-		RelayDataDialer: hostScreenDialer,
+		AllowScreen:  true,
+		ScreenRights: tk.Rights,
+		RelayScreen:  tunnel.NewRelayScreenAttacher(hostScreenDialer, &hostAuth),
 	}
 	screenOpts(&opts)
 	hs := adbcap.ServeHostSessionWithOptions(bridge, hr.sess, opts)
 	rs := adbcap.NewRemoteSessionWithOptions(tk, cr.sess, adbcap.RemoteSessionOptions{
-		CallerAuth:      &callerAuth,
-		RelayDataDialer: dialer,
+		RelayScreen: tunnel.NewCallerRelayScreenAttacher(dialer, tk, &callerAuth),
 	})
 	t.Cleanup(func() {
 		_ = rs.Close()
@@ -172,7 +172,7 @@ func startPrestartPair(
 func delayHostScreenDial(d time.Duration) func(tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 	return func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 		return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-			if strings.HasPrefix(channel, tunnel.ChannelScreen) {
+			if strings.HasPrefix(channel, "v") {
 				var wait <-chan time.Time
 				if d >= 0 {
 					wait = time.After(d)
@@ -376,7 +376,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 			probe.install(o, func(context.Context, uint32) error { return nil }, gate)
 		}, func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 			return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-				if strings.HasPrefix(channel, tunnel.ChannelScreen) && failDial.Load() {
+				if strings.HasPrefix(channel, "v") && failDial.Load() {
 					time.Sleep(50 * time.Millisecond)
 					return nil, errors.New("simulated host screen dial failure")
 				}

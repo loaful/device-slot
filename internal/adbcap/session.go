@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,6 +67,10 @@ type HostSessionOptions struct {
 	// RevokeDataBarrier runs the gate's access barrier. Nil makes a private
 	// gate over the bridge's CheckActive.
 	Gate *session.Gate
+	// Granted is the ticket's capability grant predicate (Ticket.Grants);
+	// streams naming any other capability are refused before a handler
+	// runs. Nil derives the grant from the bridge's profile and AllowScreen.
+	Granted func(tunnel.CapID) bool
 
 	BeforeFirstStream func() error
 	// OnCallerReleased is invoked asynchronously outside HostSession's handler
@@ -79,10 +84,11 @@ type HostSessionOptions struct {
 	RequireCommit bool
 
 	// Screen lane configuration (v0.5.0 spec §3.1, §3.4).
-	AllowScreen          bool
-	ScreenRights         string
-	HostAuth             *tunnel.HostAuth
-	RelayDataDialer      tunnel.DataChannelDialer
+	AllowScreen  bool
+	ScreenRights string
+	// RelayScreen attaches relay screen video lanes; nil means no relay
+	// screen. The driver never holds handshake keys or the broker dialer.
+	RelayScreen          *tunnel.RelayScreenAttacher
 	RelayScreenMaxFrames uint64
 	RelayScreenMaxBytes  uint64
 	ScreenHandler        tunnel.ScreenHostHandler
@@ -156,6 +162,7 @@ type HostSession struct {
 	transport tunnel.StreamTransport
 	session   *tunnel.Session
 	gate      *session.Gate
+	dispatch  *session.Dispatcher
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -187,8 +194,7 @@ type HostSession struct {
 	// Dedicated screen lane state (registered with RevokeDataBarrier).
 	allowScreen        bool
 	screenRights       string
-	hostAuth           *tunnel.HostAuth
-	relayDataDialer    tunnel.DataChannelDialer
+	relayScreen        *tunnel.RelayScreenAttacher
 	screenHandler      tunnel.ScreenHostHandler
 	screenPrepare      tunnel.ScreenPrepareFunc
 	screenPrepared     tunnel.ScreenPreparedHandler
@@ -248,8 +254,7 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 		requireCommit:     opts.RequireCommit,
 		allowScreen:       opts.AllowScreen,
 		screenRights:      opts.ScreenRights,
-		hostAuth:          opts.HostAuth,
-		relayDataDialer:   opts.RelayDataDialer,
+		relayScreen:       opts.RelayScreen,
 		screenHandler:     opts.ScreenHandler,
 		screenBudget:      screenBudget,
 	}
@@ -310,6 +315,29 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 			nil,
 		)
 	}
+	granted := opts.Granted
+	if granted == nil {
+		// No ticket predicate (direct ServeHostSession use): grant what
+		// a ticket for this bridge's policy would (tunnel.GrantedCaps).
+		caps := tunnel.GrantedCaps(tunnel.Capabilities{Profile: tunnel.Profile(bridge.LeaseInfo().Profile), AllowScreen: opts.AllowScreen})
+		granted = func(c tunnel.CapID) bool {
+			for _, g := range caps {
+				if g == c {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	hs.dispatch = session.NewDispatcher(hs.gate, granted, tunnel.DirCallerToHost)
+	for _, c := range []tunnel.CapID{tunnel.CapInfo, tunnel.CapADB, tunnel.CapScreen} {
+		_ = hs.dispatch.Handle(c, func(_ context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
+			handleHostStream(hs, hdr, st)
+		})
+	}
+	hs.dispatch.SetRefuse(func(_ tunnel.StreamHeader, st tunnel.Stream, reason error) {
+		refuseHostStream(hs, st, reason)
+	})
 	hs.wg.Add(1)
 	hs.dataWG.Add(1)
 	go watchHostBridgeDone(hs)
@@ -552,7 +580,7 @@ func runHostAcceptLoop(h *HostSession) {
 		h.servedStreams.Add(1)
 		go func(s tunnel.Stream) {
 			defer h.dataWG.Done()
-			handleHostStream(h, s)
+			h.dispatch.Dispatch(h.dataCtx, s)
 		}(st)
 	}
 }
@@ -562,7 +590,30 @@ func replyRPCErr(st tunnel.Stream, err error) {
 	_ = writeRPC(st, encodeRPCError(err))
 }
 
-func handleHostStream(h *HostSession, st tunnel.Stream) {
+// handleHostStream serves one admitted stream: internal/session's
+// dispatcher already checked the ticket grant for hdr.Cap and holds the
+// gate's writer permit for this stream's lifetime.
+// refuseHostStream answers a stream the dispatcher refused with the error
+// the Caller's operation would have met, reading its request but touching
+// nothing on the device.
+func refuseHostStream(h *HostSession, st tunnel.Stream, reason error) {
+	_ = st.SetDeadline(time.Now().Add(2 * time.Second))
+	var req rpcRequest
+	if err := readRPC(st, &req); err != nil {
+		return
+	}
+	switch {
+	case h.admissionEnded.Load():
+		reason = envelope.New(envelope.CodePreempted, "lease %s is ending; new operations are refused", h.bridge.LeaseInfo().LeaseID)
+	case envelope.As(reason).Code == envelope.CodeGuardRefused && strings.Contains(req.Op, "reverse"):
+		reason = envelope.New(envelope.CodeReverseUnsupported, "reverse is not granted on this lease")
+	case envelope.As(reason).Code == envelope.CodeGuardRefused && req.Op == "open_screen":
+		reason = &adbproto.ServiceNotAllowedError{Service: "open_screen", Reason: "screen capability is not granted for this lease"}
+	}
+	replyRPCErr(st, reason)
+}
+
+func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream) {
 	defer st.Close()
 	var req rpcRequest
 	if err := readRPC(st, &req); err != nil {
@@ -572,13 +623,14 @@ func handleHostStream(h *HostSession, st tunnel.Stream) {
 		replyRPCErr(st, envelope.New(envelope.CodeFenceMismatch, "presented fence %d does not match active fence %d", req.Fence, h.bridge.Fence()))
 		return
 	}
-	permit, perr := h.gate.Acquire()
-	if perr != nil || h.admissionEnded.Load() {
-		permit.Release()
+	if h.admissionEnded.Load() {
 		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease %s is ending; new operations are refused", h.bridge.LeaseInfo().LeaseID))
 		return
 	}
-	defer permit.Release()
+	if want := opCap(req.Op, h.bridge.LeaseInfo().Profile); want != hdr.Cap {
+		replyRPCErr(st, envelope.New(envelope.CodeGuardRefused, "operation %q is not served on capability %s", sanitizeOp(req.Op), hdr.Cap))
+		return
+	}
 	if h.requireCommit {
 		if h.session == nil {
 			replyRPCErr(st, envelope.New(envelope.CodeGuardRefused, "lease %s requires ctl commit before device operations", h.bridge.LeaseInfo().LeaseID))
@@ -798,7 +850,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			return
 		}
 		if !isDirect {
-			if h.relayDataDialer == nil || h.hostAuth == nil {
+			if h.relayScreen == nil {
 				h.screen.mu.Unlock()
 				replyRPCErr(st, envelope.New(envelope.CodeInternal, "relay screen dialer not configured"))
 				return
@@ -844,15 +896,31 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	var (
 		mode       string
 		channel    string
-		waitDirect func(ctx context.Context) (video, input *tunnel.EncryptedConn, err error)
+		waitDirect func(ctx context.Context) (video, input tunnel.ScreenConn, err error)
 		cancelPrep func()
+		relayInput tunnel.ScreenConn
 	)
 	if isDirect {
 		mode = tunnel.ScreenModeDirect
 		waitDirect, cancelPrep = screenMux.PrepareScreenAccept(gen)
 	} else {
 		mode = tunnel.ScreenModeRelay
-		channel = tunnel.RelayScreenChannelName(gen)
+		channel = h.relayScreen.Channel(gen)
+		// Relay input and acks ride the ctl lane (v0.9.0 spec §12); the
+		// lane is registered before the reply so no early input is lost.
+		if h.session == nil {
+			replyRPCErr(st, envelope.New(envelope.CodeCapabilityUnsupported, "relay screen needs the session ctl lane"))
+			clearSlot()
+			return
+		}
+		ctlIn, err := h.session.OpenCtlScreenConn(gen)
+		if err != nil {
+			replyRPCErr(st, err)
+			clearSlot()
+			return
+		}
+		relayInput = ctlIn
+		cancelPrep = func() { _ = ctlIn.Close() }
 	}
 
 	// Bound the RPC write deadline so a wedged caller stream cannot stall reopen/teardown.
@@ -895,18 +963,18 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		defer prep.release()
 
 		var (
-			videoEnc *tunnel.EncryptedConn
-			inputEnc *tunnel.EncryptedConn
+			videoEnc tunnel.ScreenConn
+			inputEnc tunnel.ScreenConn
 			derr     error
 		)
 		dialCtx, dialCancel := context.WithTimeout(laneCtx, tunnel.DefaultRelayDialTimeout)
 		if isDirect {
 			videoEnc, inputEnc, derr = waitDirect(dialCtx)
 		} else {
-			enc, err := tunnel.DialHostScreenLane(dialCtx, h.relayDataDialer, *h.hostAuth, channel, gen)
+			enc, err := h.relayScreen.DialVideo(dialCtx, gen)
 			if err == nil {
 				videoEnc = enc
-				inputEnc = enc
+				inputEnc = relayInput
 				hsF, hsB := enc.HandshakeWireStats()
 				if berr := tunnel.ReconcileScreenHandshake(h.screenBudget, hsF, hsB); berr != nil {
 					_ = enc.Close()
@@ -1070,7 +1138,7 @@ func handleHostReverseAccept(h *HostSession, portCtx context.Context, devicePort
 		return
 	}
 	openCtx, cancel := context.WithTimeout(portCtx, 10*time.Second)
-	st, err := h.transport.OpenStream(openCtx)
+	st, err := session.OpenStream(openCtx, h.transport, tunnel.DirHostToCaller, tunnel.CapADB, tunnel.StreamData)
 	cancel()
 	if err != nil {
 		return
@@ -1137,8 +1205,7 @@ type RemoteSession struct {
 
 	// Screen lane caller state (v0.5.0 spec §3.1).
 	ticket          *tunnel.Ticket
-	callerAuth      *tunnel.CallerAuth
-	relayDataDialer tunnel.DataChannelDialer
+	relayScreen     *tunnel.CallerRelayScreenAttacher
 	nowFn           func() time.Time
 	screen          screenTracker
 	screenBudgetHit atomic.Bool
@@ -1147,10 +1214,11 @@ type RemoteSession struct {
 // RemoteSessionOptions configures optional host-revoke notifications and
 // screen lane dialing for NewRemoteSessionWithOptions.
 type RemoteSessionOptions struct {
-	OnOwnerRevoked  func(tunnel.TerminalNotice)
-	CallerAuth      *tunnel.CallerAuth
-	RelayDataDialer tunnel.DataChannelDialer
-	Now             func() time.Time
+	OnOwnerRevoked func(tunnel.TerminalNotice)
+	// RelayScreen dials relay screen video lanes; the driver never holds
+	// the Caller's keys or the broker dialer.
+	RelayScreen *tunnel.CallerRelayScreenAttacher
+	Now         func() time.Time
 }
 
 // Ensure RemoteSession implements adbbridge.LeaseSession at compile time.
@@ -1186,25 +1254,24 @@ func NewRemoteSessionWithOptions(ticket *tunnel.Ticket, transport tunnel.StreamT
 	acceptCtx, acceptCancel := context.WithCancel(context.Background())
 	sess, _ := transport.(*tunnel.Session)
 	rs := &RemoteSession{
-		meta:            meta,
-		hostPub:         append(ed25519.PublicKey(nil), ticket.HostPubKey...),
-		callerPub:       append([]byte(nil), ticket.CallerPubKey...),
-		grantDigest:     append([]byte(nil), ticket.GrantDigest...),
-		transport:       transport,
-		session:         sess,
-		ctx:             ctx,
-		cancel:          cancel,
-		acceptCtx:       acceptCtx,
-		acceptCancel:    acceptCancel,
-		acceptExited:    make(chan struct{}),
-		done:            make(chan struct{}),
-		reverseCbs:      map[uint16]reverseRegistration{},
-		portLocks:       map[uint16]*sync.Mutex{},
-		onOwnerRevoked:  opts.OnOwnerRevoked,
-		ticket:          ticket,
-		callerAuth:      opts.CallerAuth,
-		relayDataDialer: opts.RelayDataDialer,
-		nowFn:           opts.Now,
+		meta:           meta,
+		hostPub:        append(ed25519.PublicKey(nil), ticket.HostPubKey...),
+		callerPub:      append([]byte(nil), ticket.CallerPubKey...),
+		grantDigest:    append([]byte(nil), ticket.GrantDigest...),
+		transport:      transport,
+		session:        sess,
+		ctx:            ctx,
+		cancel:         cancel,
+		acceptCtx:      acceptCtx,
+		acceptCancel:   acceptCancel,
+		acceptExited:   make(chan struct{}),
+		done:           make(chan struct{}),
+		reverseCbs:     map[uint16]reverseRegistration{},
+		portLocks:      map[uint16]*sync.Mutex{},
+		onOwnerRevoked: opts.OnOwnerRevoked,
+		ticket:         ticket,
+		relayScreen:    opts.RelayScreen,
+		nowFn:          opts.Now,
 	}
 	if sess != nil {
 		sess.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
@@ -1339,6 +1406,14 @@ func acceptRemoteReverseLoop(r *RemoteSession) {
 		r.wg.Add(1)
 		go func(s tunnel.Stream) {
 			defer r.wg.Done()
+			_ = s.SetDeadline(time.Now().Add(10 * time.Second))
+			hdr, herr := tunnel.ReadStreamHeader(s)
+			if herr != nil || hdr.Cap != tunnel.CapADB || hdr.Kind != tunnel.StreamData ||
+				hdr.Dir != tunnel.DirHostToCaller || hdr.Epoch != session.Epoch || !r.ticket.Grants(tunnel.CapADB) {
+				_ = s.Close()
+				return
+			}
+			_ = s.SetDeadline(time.Time{})
 			var req rpcRequest
 			if err := readRPC(s, &req); err != nil {
 				_ = s.Close()
@@ -1411,8 +1486,9 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 }
 
 // OpenScreen executes the `open_screen` tunnel RPC and establishes the
-// dedicated screen lane: two typed native QUIC streams on direct, or one
-// dedicated `/v1/data?channel=screen` WebSocket on relay (NO smux).
+// dedicated screen lane: two typed native QUIC streams on direct, or the
+// video-only `/v1/data?channel=v1-<gen>` WebSocket plus the ctl lane's
+// screen class for input and acks on relay (NO smux).
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
@@ -1438,8 +1514,8 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 	}
 
 	var (
-		videoEnc *tunnel.EncryptedConn
-		inputEnc *tunnel.EncryptedConn
+		videoEnc tunnel.ScreenConn
+		inputEnc tunnel.ScreenConn
 	)
 	switch resp.ScreenMode {
 	case tunnel.ScreenModeDirect:
@@ -1452,19 +1528,26 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 			return nil, err
 		}
 	case tunnel.ScreenModeRelay:
-		if r.relayDataDialer == nil || r.callerAuth == nil || r.ticket == nil {
+		if r.relayScreen == nil {
 			return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured on caller session")
 		}
 		now := time.Now()
 		if r.nowFn != nil {
 			now = r.nowFn()
 		}
-		enc, derr := tunnel.DialCallerScreenLane(dialCtx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
+		// Input and acks ride the ctl lane (v0.9.0 spec §12); register the
+		// generation before the video lane so no host ack is dropped.
+		ctlIn, cerr := r.session.OpenCtlScreenConn(resp.ScreenGen)
+		if cerr != nil {
+			return nil, cerr
+		}
+		enc, derr := r.relayScreen.DialVideo(dialCtx, resp.ScreenChannel, resp.ScreenGen, now)
 		if derr != nil {
+			_ = ctlIn.Close()
 			return nil, derr
 		}
 		videoEnc = enc
-		inputEnc = enc
+		inputEnc = ctlIn
 	default:
 		return nil, envelope.New(envelope.CodeInternal, "host returned unknown screen mode %q", resp.ScreenMode)
 	}
@@ -1495,7 +1578,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 
 func remoteUnaryRPC(r *RemoteSession, ctx context.Context, req rpcRequest) (rpcResponse, error) {
 	req.Fence = r.meta.Fence
-	st, err := r.transport.OpenStream(ctx)
+	st, err := openRemoteStream(r, ctx, req.Op)
 	if err != nil {
 		return rpcResponse{}, err
 	}
@@ -1585,7 +1668,7 @@ func (r *RemoteSession) DeviceInfo(ctx context.Context) (adbbridge.DeviceInfo, e
 }
 
 func (r *RemoteSession) OpenService(ctx context.Context, service string) (io.ReadWriteCloser, error) {
-	st, err := r.transport.OpenStream(ctx)
+	st, err := openRemoteStream(r, ctx, "open_service")
 	if err != nil {
 		return nil, err
 	}
@@ -1664,7 +1747,7 @@ func (r *RemoteSession) OpenReverse(ctx context.Context, devicePort uint16, onAc
 	r.reverseCbs[devicePort] = reverseRegistration{gen: gen, cb: onAccept}
 	r.revMu.Unlock()
 
-	st, err := r.transport.OpenStream(ctx)
+	st, err := openRemoteStream(r, ctx, "open_reverse")
 	if err != nil {
 		deleteRemoteReverseIfGen(r, devicePort, gen)
 		return err
@@ -1978,3 +2061,44 @@ type prefetchedStream struct {
 }
 
 func (s prefetchedStream) Read(b []byte) (int, error) { return s.pf.Read(b) }
+
+// opCap names the capability an RPC operation is served on. Under info
+// rights, open_service reaches only host-built fixed properties, so it is a
+// cap/info operation.
+func opCap(op string, profile adbproto.Profile) tunnel.CapID {
+	if op == "open_screen" {
+		return tunnel.CapScreen
+	}
+	// Under info and screen-only rights the bridge's profile policy serves
+	// the reduced form of each op (allowlisted getprop, empty lists, no-op
+	// close) or refuses it with its own code, so every op but the screen
+	// rides cap/info, the one device capability those tickets grant.
+	if profile != adbproto.ProfileFull && profile != adbproto.ProfileH5 {
+		return tunnel.CapInfo
+	}
+	switch op {
+	case "device_features", "device_info":
+		return tunnel.CapInfo
+	default:
+		return tunnel.CapADB
+	}
+}
+
+func sanitizeOp(op string) string {
+	if len(op) > 32 {
+		op = op[:32]
+	}
+	for i := 0; i < len(op); i++ {
+		if c := op[i]; c < 'a' || c > 'z' {
+			if c != '_' {
+				return "invalid"
+			}
+		}
+	}
+	return op
+}
+
+// openRemoteStream opens a Caller->Host stream for op on r's transport.
+func openRemoteStream(r *RemoteSession, ctx context.Context, op string) (tunnel.Stream, error) {
+	return session.OpenStream(ctx, r.transport, tunnel.DirCallerToHost, opCap(op, r.meta.Profile), tunnel.StreamData)
+}

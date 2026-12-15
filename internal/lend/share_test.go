@@ -249,7 +249,7 @@ func TestRunShareTransportIDMismatchAndWrongCallerKeyRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	_, dialErr := tunnel.DialCallerTransport(dialCtx, grant.Ticket, tunnel.CallerAuth{
+	_, dialErr := tunnel.DialCallerTransport(dialCtx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
 		ExpectedHostPub:    grant.HostPubKey,
 		DisklessX25519Priv: wrongXC,
 	}, tunnel.MuxConfig{DialData: dataDialer})
@@ -361,7 +361,7 @@ func TestRunShareRelayEnforcesCallerEd25519AndX25519HostSide(t *testing.T) {
 			t.Fatal(err)
 		}
 		dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, dialErr := tunnel.DialCallerTransport(dialCtx, grant.Ticket, tunnel.CallerAuth{
+		_, dialErr := tunnel.DialCallerTransport(dialCtx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
 			ExpectedHostPub:    grant.HostPubKey,
 			DisklessX25519Priv: xcPriv,
 			Ed25519Priv:        wrongEdPriv,
@@ -400,7 +400,7 @@ func TestRunShareRelayEnforcesCallerEd25519AndX25519HostSide(t *testing.T) {
 			t.Fatal(err)
 		}
 		dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, dialErr := tunnel.DialCallerTransport(dialCtx, grant.Ticket, tunnel.CallerAuth{
+		_, dialErr := tunnel.DialCallerTransport(dialCtx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
 			ExpectedHostPub:    grant.HostPubKey,
 			DisklessX25519Priv: xcPriv,
 		}, tunnel.MuxConfig{DialData: dataDialer})

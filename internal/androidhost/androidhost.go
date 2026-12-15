@@ -60,10 +60,10 @@ func (Driver) Serve(dev hostcap.Device, transport *tunnel.Session, spec hostcap.
 	if !ok {
 		return nil, envelope.New(envelope.CodeInternal, "android host driver can only serve a device it opened")
 	}
-	if spec.HostAuth == nil || spec.HostAuth.Ticket == nil {
+	if spec.Ticket == nil {
 		return nil, envelope.New(envelope.CodeInternal, "android host driver needs the signed ticket")
 	}
-	tk := spec.HostAuth.Ticket
+	tk := spec.Ticket
 	screenHandler := spec.ScreenHandler
 	var (
 		screenPrepare         tunnel.ScreenPrepareFunc
@@ -81,11 +81,11 @@ func (Driver) Serve(dev hostcap.Device, transport *tunnel.Session, spec hostcap.
 	}
 	return adbcap.ServeHostSessionWithOptions(d.HostBridge, transport, adbcap.HostSessionOptions{
 		Gate:                  spec.Gate,
+		Granted:               tk.Grants,
 		RequireCommit:         spec.RequireCommit,
 		AllowScreen:           tk.Capabilities.AllowScreen,
 		ScreenRights:          tk.Rights,
-		HostAuth:              spec.HostAuth,
-		RelayDataDialer:       spec.RelayDataDialer,
+		RelayScreen:           spec.RelayScreen,
 		RelayScreenMaxFrames:  spec.RelayScreenMaxFrames,
 		RelayScreenMaxBytes:   spec.RelayScreenMaxBytes,
 		ScreenHandler:         screenHandler,

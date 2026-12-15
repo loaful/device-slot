@@ -1017,6 +1017,7 @@ func serveGrantedHostSession(
 				HostEphPriv:   granted.hostEphPriv,
 				CheckDeadline: leaseDL.Check,
 				CheckFence:    gateFenceCheck,
+				Route:         granted.grant.DataRouteID,
 			}
 			if tk.Executor == "share" {
 				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
@@ -1028,8 +1029,8 @@ func serveGrantedHostSession(
 				hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
 					Gate:                 gate,
 					RequireCommit:        true,
-					HostAuth:             hostAuth,
-					RelayDataDialer:      dataDialer,
+					Ticket:               tk,
+					RelayScreen:          tunnel.NewRelayScreenAttacher(dataDialer, hostAuth),
 					RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
 					RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
 					StateDir:             cfg.StateDir,

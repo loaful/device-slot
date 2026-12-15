@@ -22,6 +22,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -154,6 +155,8 @@ func buildLendTunnelPair(
 	}
 	digest := sha256.Sum256([]byte("lend-test-" + rights))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		LeaseID:       "sl-lendtest01",
 		HostID:        "lend-host-01",
 		Slot:          "USB-LEND-1",
@@ -916,6 +919,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		now := time.Now().UTC()
 		sum := sha256.Sum256([]byte("wrong-gen-rpc"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			Version:       1,
 			LeaseID:       "sl-wronggen-1",
 			Slot:          "USB-LEND-1",
@@ -1004,7 +1008,8 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			{"op": "caller_released", "lease_id": "sl-other", "fence": tk.Fence},
 			{"op": "caller_released", "lease_id": tk.LeaseID, "fence": tk.Fence + 1},
 		} {
-			st, err := callerTr.OpenStream(ctx)
+			// v0.9.0: every data-lane stream opens with its typed header.
+			st, err := session.OpenStream(ctx, callerTr, tunnel.DirCallerToHost, tunnel.CapADB, tunnel.StreamData)
 			if err != nil {
 				t.Fatalf("caller OpenStream: %v", err)
 			}
@@ -1022,7 +1027,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			{"op": "owner_revoked", "lease_id": "sl-other", "fence": tk.Fence},
 			{"op": "owner_revoked", "lease_id": tk.LeaseID, "fence": tk.Fence + 1},
 		} {
-			st, err := hostTr.OpenStream(ctx)
+			st, err := session.OpenStream(ctx, hostTr, tunnel.DirHostToCaller, tunnel.CapADB, tunnel.StreamData)
 			if err != nil {
 				t.Fatalf("host OpenStream: %v", err)
 			}
@@ -1062,6 +1067,7 @@ func TestHandshakeEnforcesSplitDeadlineMidFlight(t *testing.T) {
 	baseWall := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	sum := sha256.Sum256([]byte("handshake-midflight-deadline"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		Version:       1,
 		LeaseID:       "sl-hs-dl-1",
 		Slot:          "USB-LEND-1",

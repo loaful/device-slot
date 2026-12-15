@@ -18,7 +18,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +28,7 @@ import (
 )
 
 const (
-	frameVersion       = 1
+	frameVersion       = FrameVersion
 	frameTypeData      = 1
 	frameTypeEOF       = 2
 	frameTypeClose     = 3
@@ -200,6 +199,8 @@ type CallerAuth struct {
 	// the independent ctl lane (allowing bounded terminal delivery after data
 	// barrier expiry per spec §5.3). Defaults to CheckDeadline when nil.
 	CtlCheckDeadline DeadlineCheck
+	// Route is the broker data route both ends dial (bound in the transcript).
+	Route string
 }
 
 // HostAuth carries the host's cryptographic credentials for one live lease.
@@ -212,6 +213,7 @@ type HostAuth struct {
 	CheckDeadline         DeadlineCheck
 	CtlCheckFence         FenceCheck    // generation-only check for ctl lane (independent of bridge.CheckActive, spec §5.3)
 	CtlCheckDeadline      DeadlineCheck // bounded deadline for ctl lane; defaults to CheckDeadline when nil
+	Route                 string        // broker data route both ends dial (bound in the transcript)
 }
 
 type wsClientHello struct {
@@ -569,9 +571,9 @@ func handshakeCallerFrame(
 		if err != nil {
 			return nil, envelope.New(envelope.CodeInternal, "derive diskless proof key: %v", err)
 		}
-		hello.ClientProof = computeHMAC(proofKey, clientHelloSigningBytes(hello, ticket))
+		hello.ClientProof = computeHMAC(proofKey, clientHelloSigningBytes(hello, ticket, auth.Route))
 		if len(auth.Ed25519Priv) == ed25519.PrivateKeySize {
-			hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket))
+			hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket, auth.Route))
 		}
 	} else {
 		if len(auth.Ed25519Priv) != ed25519.PrivateKeySize {
@@ -585,7 +587,7 @@ func handshakeCallerFrame(
 		if err != nil {
 			return nil, envelope.New(envelope.CodeTicketInvalid, "compute enrolled lease dh: %v", err)
 		}
-		hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket))
+		hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket, auth.Route))
 	}
 
 	rawHello, err := json.Marshal(hello)
@@ -624,7 +626,7 @@ func handshakeCallerFrame(
 		return nil, envelope.New(envelope.CodeTicketInvalid, "malformed server hello")
 	}
 
-	transcript := handshakeTranscript(hello, srvHello, ticket)
+	transcript := handshakeTranscript(hello, srvHello, ticket, auth.Route)
 	if !ed25519.Verify(ed25519.PublicKey(ticket.HostPubKey), transcript, srvHello.HostSig) {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "host handshake signature failed (possible broker key substitution)")
 	}
@@ -669,7 +671,6 @@ func handshakeCallerFrame(
 	}
 	ec.isClient = true
 	ec.channel = channel
-	ec.substreamMaster = keys.substreamMaster
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
 	return ec, nil
@@ -771,14 +772,14 @@ func handshakeHostFrame(
 		if err != nil {
 			return nil, envelope.New(envelope.CodeInternal, "derive diskless proof key: %v", err)
 		}
-		expectedProof := computeHMAC(proofKey, clientHelloSigningBytes(hello, auth.Ticket))
+		expectedProof := computeHMAC(proofKey, clientHelloSigningBytes(hello, auth.Ticket, auth.Route))
 		if subtle.ConstantTimeCompare(hello.ClientProof, expectedProof) != 1 {
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller diskless proof verification failed")
 		}
 		if len(auth.ExpectedCallerEd25519) > 0 {
 			if len(auth.ExpectedCallerEd25519) != ed25519.PublicKeySize ||
 				len(hello.CallerSig) != ed25519.SignatureSize ||
-				!ed25519.Verify(auth.ExpectedCallerEd25519, clientHelloSigningBytes(hello, auth.Ticket), hello.CallerSig) {
+				!ed25519.Verify(auth.ExpectedCallerEd25519, clientHelloSigningBytes(hello, auth.Ticket, auth.Route), hello.CallerSig) {
 				return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller ed25519 signature verification failed")
 			}
 		}
@@ -786,7 +787,7 @@ func handshakeHostFrame(
 		if len(hello.CallerSig) != ed25519.SignatureSize {
 			return nil, envelope.New(envelope.CodeTicketInvalid, "missing caller signature in client hello")
 		}
-		if !ed25519.Verify(ed25519.PublicKey(auth.Ticket.CallerPubKey), clientHelloSigningBytes(hello, auth.Ticket), hello.CallerSig) {
+		if !ed25519.Verify(ed25519.PublicKey(auth.Ticket.CallerPubKey), clientHelloSigningBytes(hello, auth.Ticket, auth.Route), hello.CallerSig) {
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller ed25519 signature verification failed (possible broker key substitution)")
 		}
 		leaseDH, err = auth.HostEphPriv.ECDH(cEphPub)
@@ -818,7 +819,7 @@ func handshakeHostFrame(
 		HostEphPub: hEphPriv.PublicKey().Bytes(),
 		HostNonce:  hNonce,
 	}
-	transcript := handshakeTranscript(hello, srvHello, auth.Ticket)
+	transcript := handshakeTranscript(hello, srvHello, auth.Ticket, auth.Route)
 	keys, err := deriveSessionKeys(ephDH, leaseDH, transcript, auth.Ticket.LeaseID, auth.Ticket.Fence, channel, streamID)
 	if err != nil {
 		return nil, err
@@ -871,19 +872,17 @@ func handshakeHostFrame(
 	}
 	ec.isClient = false
 	ec.channel = channel
-	ec.hostPayload = !strings.Contains(channel, ChannelCtl)
-	ec.substreamMaster = keys.substreamMaster
+	ec.hostPayload = !IsRelayCtlChannel(channel)
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
 	return ec, nil
 }
 
 type derivedKeys struct {
-	c2hKey          []byte
-	h2cKey          []byte
-	clientConfirm   []byte
-	serverConfirm   []byte
-	substreamMaster []byte
+	c2hKey        []byte
+	h2cKey        []byte
+	clientConfirm []byte
+	serverConfirm []byte
 }
 
 func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence uint64, channel string, streamID uint32) (derivedKeys, error) {
@@ -908,23 +907,24 @@ func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence 
 	if err != nil {
 		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf confirm-s: %v", err)
 	}
-	sub, err := hkdf.Key(sha256.New, ikm, transcript, baseInfo+"|substream", 32)
-	if err != nil {
-		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf substream: %v", err)
-	}
 	return derivedKeys{
-		c2hKey:          c2h,
-		h2cKey:          h2c,
-		clientConfirm:   cc,
-		serverConfirm:   sc,
-		substreamMaster: sub,
+		c2hKey:        c2h,
+		h2cKey:        h2c,
+		clientConfirm: cc,
+		serverConfirm: sc,
 	}, nil
 }
 
-func clientHelloSigningBytes(h wsClientHello, t *Ticket) []byte {
+// clientHelloSigningBytes binds the relay lane's version, ticket digest,
+// broker route, lease generation, lane+attempt+generation (the channel
+// name, e.g. "c1", "d1", "v1-2") and stream id (v0.9.0 spec §5).
+func clientHelloSigningBytes(h wsClientHello, t *Ticket, route string) []byte {
 	var b []byte
-	b = append(b, "device-slot-hs-client-v1\x00"...)
+	b = append(b, "device-slot-hs-client-v2\x00"...)
 	b = appendUint32(b, uint32(h.Version))
+	digest := TicketDigest(t)
+	b = appendLenBytes(b, digest[:])
+	b = appendLenStr(b, route)
 	b = appendLenStr(b, h.LeaseID)
 	b = appendUint64(b, h.Fence)
 	b = appendLenStr(b, h.Channel)
@@ -937,10 +937,10 @@ func clientHelloSigningBytes(h wsClientHello, t *Ticket) []byte {
 	return b
 }
 
-func handshakeTranscript(ch wsClientHello, sh wsServerHello, t *Ticket) []byte {
+func handshakeTranscript(ch wsClientHello, sh wsServerHello, t *Ticket, route string) []byte {
 	h := sha256.New()
-	_, _ = h.Write([]byte("device-slot-hs-transcript-v1\x00"))
-	_, _ = h.Write(clientHelloSigningBytes(ch, t))
+	_, _ = h.Write([]byte("device-slot-hs-transcript-v2\x00"))
+	_, _ = h.Write(clientHelloSigningBytes(ch, t, route))
 	_, _ = h.Write(appendLenBytes(nil, ch.CallerSig))
 	_, _ = h.Write(appendLenBytes(nil, ch.ClientProof))
 	_, _ = h.Write(appendLenBytes(nil, sh.HostEphPub))
@@ -969,9 +969,6 @@ type EncryptedConn struct {
 	channel       string
 	checkFence    FenceCheck
 	checkDeadline DeadlineCheck
-
-	substreamMu     sync.Mutex
-	substreamMaster []byte
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1068,6 +1065,26 @@ func (c *EncryptedConn) HandshakeWireStats() (frames, wireBytes uint64) {
 
 // WireCostForPayload returns the exact encrypted frame count and wire byte size
 // that Write(payload) will emit on this EncryptedConn.
+// CheckLive runs this lane's live deadline and fence checks without moving
+// a record, for traffic that rides another lane on this lane's behalf (relay
+// screen input on ctl, v0.9.0 spec §12).
+func (c *EncryptedConn) CheckLive() error {
+	if c.closed.Load() {
+		return errCtlScreenLaneClosed
+	}
+	if dl := c.checkDeadline; dl != nil {
+		if err := dl(); err != nil {
+			return err
+		}
+	}
+	if fc := c.checkFence; fc != nil {
+		return fc(c.leaseID, c.fence)
+	}
+	return nil
+}
+
+var errCtlScreenLaneClosed = errors.New("tunnel connection closed")
+
 func (c *EncryptedConn) WireCostForPayload(payloadLen int) (frames, wireBytes uint64) {
 	if payloadLen <= 0 {
 		return 1, uint64(fixedHeaderSize + len(c.leaseID) + c.txAEAD.Overhead())
@@ -1075,69 +1092,6 @@ func (c *EncryptedConn) WireCostForPayload(payloadLen int) (frames, wireBytes ui
 	chunks := (payloadLen + maxFramePayload - 1) / maxFramePayload
 	overhead := fixedHeaderSize + len(c.leaseID) + c.txAEAD.Overhead()
 	return uint64(chunks), uint64(chunks*overhead + payloadLen)
-}
-
-// DeriveSubstream constructs an independent per-ADB-stream EncryptedConn bound
-// to this handshaked lane's grant-derived substream master secret (spec §9 C1).
-// Each substream gets unique directional AES-256-GCM keys, its own strict
-// consecutive frame counters, and the same live pre-AEAD.Open CheckFence and
-// CheckDeadline enforcement as the parent lane.
-func (c *EncryptedConn) DeriveSubstream(conn net.Conn, streamID uint32) (*EncryptedConn, error) {
-	return c.DeriveNamedSubstream(conn, streamID, "substream")
-}
-
-// DeriveNamedSubstream constructs an independent EncryptedConn with HKDF domain
-// separation (e.g. "substream", "screen-video", "screen-input") bound to this
-// handshaked lane's substream master secret.
-func (c *EncryptedConn) DeriveNamedSubstream(conn net.Conn, streamID uint32, domain string) (*EncryptedConn, error) {
-	if c == nil || conn == nil {
-		return nil, envelope.New(envelope.CodeInvalidInput, "nil parent or substream connection")
-	}
-	if streamID < 2 {
-		return nil, envelope.New(envelope.CodeInvalidInput, "substream id %d must be >= 2", streamID)
-	}
-	if domain == "" {
-		return nil, envelope.New(envelope.CodeInvalidInput, "substream HKDF domain must be non-empty")
-	}
-	if c.checkDeadline != nil {
-		if err := c.checkDeadline(); err != nil {
-			return nil, err
-		}
-	}
-	if c.checkFence != nil {
-		if err := c.checkFence(c.leaseID, c.fence); err != nil {
-			return nil, err
-		}
-	}
-	c.substreamMu.Lock()
-	if c.closed.Load() || len(c.substreamMaster) != 32 {
-		c.substreamMu.Unlock()
-		return nil, io.EOF
-	}
-	master := append([]byte(nil), c.substreamMaster...)
-	c.substreamMu.Unlock()
-	defer clear(master)
-
-	info := fmt.Sprintf("device-slot-%s-v1|%s|%d|%s|%d", domain, c.leaseID, c.fence, c.channel, streamID)
-	c2h, err := hkdf.Key(sha256.New, master, nil, info+"|c2h", 32)
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "hkdf %s c2h: %v", domain, err)
-	}
-	h2c, err := hkdf.Key(sha256.New, master, nil, info+"|h2c", 32)
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "hkdf %s h2c: %v", domain, err)
-	}
-	txKey, rxKey := h2c, c2h
-	if c.isClient {
-		txKey, rxKey = c2h, h2c
-	}
-	sub, err := newEncryptedConn(newNetFrameConn(conn), c.leaseID, c.fence, streamID, txKey, rxKey, c.checkFence, c.checkDeadline)
-	if err != nil {
-		return nil, err
-	}
-	sub.isClient = c.isClient
-	sub.hostPayload = c.hostPayload
-	return sub, nil
 }
 
 func newEncryptedConn(
@@ -1560,10 +1514,6 @@ func (c *EncryptedConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	c.substreamMu.Lock()
-	clear(c.substreamMaster)
-	c.substreamMaster = nil
-	c.substreamMu.Unlock()
 	c.cancel()
 	return c.fc.CloseNow()
 }

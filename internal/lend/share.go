@@ -193,7 +193,7 @@ func BuildSignedShareGrant(req ShareRequest, spec GrantSpec, transportID uint64)
 		return nil, nil, nil, err
 	}
 
-	return signTicketGrant(msgTypeShareGrant, rid, req.Broker, hostID, req.Serial, req.Serial, "share", spec.LeaseID, spec.Fence, req.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerDataPubKey, digest, issuedUnix, expiresUnix, transportID, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
+	return signTicketGrant(msgTypeShareGrant, rid, req.Broker, hostID, req.Serial, req.Serial, "share", spec.LeaseID, spec.Fence, req.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPubKey, req.CallerDataPubKey, digest, issuedUnix, expiresUnix, transportID, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
 }
 
 // ParseShareGrantJSON strictly parses either a raw share Grant JSON object or a

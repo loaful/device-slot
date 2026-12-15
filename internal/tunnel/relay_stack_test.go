@@ -540,6 +540,8 @@ func dialRelayTestPair(
 	now := time.Now().UTC()
 	digest := sha256.Sum256([]byte("relay-stack-test-" + t.Name()))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		LeaseID:       "sl-relaytest",
 		HostID:        "lend-host-relay",
 		Slot:          "USB-RELAY-1",
@@ -1157,6 +1159,8 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		now := time.Now().UTC()
 		digest := sha256.Sum256([]byte("malicious-flood"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+			CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 			LeaseID:       "sl-flood",
 			HostID:        "lend-host-flood",
 			Slot:          "USB-RELAY-1",
@@ -1377,6 +1381,8 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		now := time.Now().UTC()
 		digest := sha256.Sum256([]byte("over-window-flood"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+			CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 			LeaseID:       "sl-overwin",
 			HostID:        "lend-host-overwin",
 			Slot:          "USB-RELAY-1",
@@ -1715,6 +1721,8 @@ func TestSessionUnitContracts(t *testing.T) {
 		now := time.Now().UTC()
 		digest := sha256.Sum256([]byte("128k-record"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+			CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 			Version: 1, LeaseID: "sl-128k", HostID: "h", Slot: "S", Serial: "S", Fence: 1,
 			Diskless: true, Executor: "lend", TrustMode: "shared_uid",
 			CallerLabel:   tunnel.UnverifiedRemoteCallerLabel,

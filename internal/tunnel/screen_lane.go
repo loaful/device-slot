@@ -10,9 +10,6 @@ import (
 )
 
 const (
-	// ChannelScreen is the dedicated relay /v1/data channel name for the first
-	// screen session on a lease (v0.5.0 spec §3.1, §3.4).
-	ChannelScreen = "screen"
 
 	// DefaultRelayScreenMaxFrames and DefaultRelayScreenMaxBytes match one
 	// Cloudflare Worker channel's caps (counting both directions, spec §3.4).
@@ -45,8 +42,8 @@ const (
 // acks h2c), each with its own HKDF-derived EncryptedConn keys and counters
 // (v0.5.0 spec §3.1).
 type ScreenStreamMux interface {
-	PrepareScreenAccept(gen uint32) (wait func(ctx context.Context) (video, input *EncryptedConn, err error), cancel func())
-	OpenScreenStreams(ctx context.Context, gen uint32) (video, input *EncryptedConn, err error)
+	PrepareScreenAccept(gen uint32) (wait func(ctx context.Context) (video, input ScreenConn, err error), cancel func())
+	OpenScreenStreams(ctx context.Context, gen uint32) (video, input ScreenConn, err error)
 }
 
 // ScreenOpenRequest carries optional caller-requested encoder ceilings for the
@@ -60,11 +57,11 @@ type ScreenOpenRequest struct {
 
 // ScreenLane represents one active dedicated screen data lane between Host and
 // Caller. On direct QUIC, Video and Input are two separate typed native QUIC
-// EncryptedConns; on relay, Video == Input is one dedicated /v1/data?channel=screen
+// streams behind FenceGuards; on relay, Video == Input is one dedicated /v1/data?channel=screen
 // WebSocket EncryptedConn without smux.
 type ScreenLane struct {
-	Video        *EncryptedConn
-	Input        *EncryptedConn
+	Video        ScreenConn
+	Input        ScreenConn
 	Mode         string   // "direct" | "relay"
 	Path         PathKind // negotiated carrier path ("direct_lan" | "direct_p2p" | "turn_udp" | "relay")
 	Channel      string   // relay channel name ("screen" or "screen-<gen>")
@@ -294,13 +291,10 @@ type ScreenPrepareFunc func(ctx context.Context, info ScreenOpenInfo) (prepared 
 // example a RecordEnd); when prepErr is nil the handler owns prepared.
 type ScreenPreparedHandler func(ctx context.Context, lane *ScreenLane, budget *ScreenBudget, prepared any, prepErr error) error
 
-// RelayScreenChannelName returns "screen" for generation 1 and "screen-<gen>"
-// for explicit Caller reopens (valid sanitize.ID, zero broker changes).
+// RelayScreenChannelName returns "v<a>-<gen>", the relay screen video
+// channel of screen generation gen on attempt RelayAttempt (v0.9.0 spec §14).
 func RelayScreenChannelName(gen uint32) string {
-	if gen <= 1 {
-		return ChannelScreen
-	}
-	return fmt.Sprintf("%s-%d", ChannelScreen, gen)
+	return fmt.Sprintf("v%d-%d", RelayAttempt, gen)
 }
 
 // DialHostScreenLane dials the dedicated relay /v1/data?channel=screen WS for
@@ -339,6 +333,73 @@ func DialCallerScreenLane(ctx context.Context, dialer DataChannelDialer, ticket 
 	enc, err := HandshakeCaller(ctx, ws, ticket, auth, channel, screenRelayStreamIDBase+gen, now)
 	if err != nil {
 		_ = ws.CloseNow()
+		return nil, err
+	}
+	return enc, nil
+}
+
+// RelayScreenAttacher opens a Host's relay screen video lanes for a
+// capability driver. It holds the Host's handshake keys and broker dialer
+// in unexported fields, so a driver attaches screen lanes without ever
+// seeing keys, the dialer, or how lanes are named (v0.9.0 spec §4).
+type RelayScreenAttacher struct {
+	dial DataChannelDialer
+	auth HostAuth
+}
+
+// NewRelayScreenAttacher returns nil when either part is missing (no relay
+// screen on this lease).
+func NewRelayScreenAttacher(dial DataChannelDialer, auth *HostAuth) *RelayScreenAttacher {
+	if dial == nil || auth == nil || auth.Ticket == nil {
+		return nil
+	}
+	return &RelayScreenAttacher{dial: dial, auth: *auth}
+}
+
+// Channel names generation gen's video lane for the open_screen reply.
+func (a *RelayScreenAttacher) Channel(gen uint32) string { return RelayScreenChannelName(gen) }
+
+// RelayScreenVideo is an authenticated relay screen video lane, as a
+// driver sees it: a ScreenConn plus its handshake cost for the budget.
+type RelayScreenVideo interface {
+	ScreenConn
+	HandshakeWireStats() (frames, wireBytes uint64)
+}
+
+// DialVideo dials and authenticates generation gen's video lane.
+func (a *RelayScreenAttacher) DialVideo(ctx context.Context, gen uint32) (RelayScreenVideo, error) {
+	enc, err := DialHostScreenLane(ctx, a.dial, a.auth, RelayScreenChannelName(gen), gen)
+	if err != nil {
+		return nil, err
+	}
+	return enc, nil
+}
+
+// CallerRelayScreenAttacher is the Caller side of RelayScreenAttacher: it
+// holds the Caller's handshake keys and the broker dialer in unexported
+// fields.
+type CallerRelayScreenAttacher struct {
+	dial   DataChannelDialer
+	ticket *Ticket
+	auth   CallerAuth
+}
+
+// NewCallerRelayScreenAttacher returns nil when any part is missing.
+func NewCallerRelayScreenAttacher(dial DataChannelDialer, ticket *Ticket, auth *CallerAuth) *CallerRelayScreenAttacher {
+	if dial == nil || ticket == nil || auth == nil {
+		return nil
+	}
+	return &CallerRelayScreenAttacher{dial: dial, ticket: ticket, auth: *auth}
+}
+
+// DialVideo dials generation gen's video lane on the channel the Host
+// named, which must be that generation's relay video channel.
+func (a *CallerRelayScreenAttacher) DialVideo(ctx context.Context, channel string, gen uint32, now time.Time) (ScreenConn, error) {
+	if gen == 0 || channel != RelayScreenChannelName(gen) {
+		return nil, envelope.New(envelope.CodeTicketInvalid, "host named a relay screen channel that is not generation %d's", gen)
+	}
+	enc, err := DialCallerScreenLane(ctx, a.dial, a.ticket, a.auth, channel, gen, now)
+	if err != nil {
 		return nil, err
 	}
 	return enc, nil

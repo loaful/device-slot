@@ -187,7 +187,7 @@ func hxIsHostPayloadUpgrade(head []byte) bool {
 		return false
 	}
 	q := u.Query()
-	return q.Get("role") == "host" && q.Get("channel") != "" && q.Get("channel") != "ctl"
+	return q.Get("role") == "host" && q.Get("channel") != "" && !strings.HasPrefix(q.Get("channel"), "c")
 }
 
 func (p *hxTCPProxy) serve(client net.Conn) {

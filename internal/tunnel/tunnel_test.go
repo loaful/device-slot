@@ -402,6 +402,7 @@ func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, lea
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|full", leaseID, fake.serial, fence)))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       leaseID,
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/" + fake.serial,
@@ -700,7 +701,7 @@ func TestTunnelE2E(t *testing.T) {
 			}
 			ephBob, _ := tunnel.GenerateX25519Keypair()
 			rawBobHello, _ := json.Marshal(map[string]any{
-				"v":              1,
+				"v":              tunnel.FrameVersion,
 				"lease_id":       tk.LeaseID,
 				"fence":          tk.Fence,
 				"channel":        "bob-direct",
@@ -914,7 +915,7 @@ func (o *faultObserver) OnDataFrame(leaseID, channel, direction string, raw []by
 	defer o.mu.Unlock()
 
 	if o.corruptChannel != "" && !o.corruptedMatch && channel == o.corruptChannel && direction == o.corruptDir {
-		if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == 1 && hdr.Counter == o.corruptCounter && len(cp) > 32 {
+		if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == tunnel.FrameVersion && hdr.Counter == o.corruptCounter && len(cp) > 32 {
 			o.corruptedMatch = true
 			cp[len(cp)-1] ^= 0xff
 			return cp, false
@@ -933,19 +934,19 @@ func (o *faultObserver) OnDataFrame(leaseID, channel, direction string, raw []by
 			}
 		}
 		if o.dropCounterC2H != 0 && !o.droppedCounter {
-			if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == 1 && hdr.Counter == o.dropCounterC2H {
+			if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == tunnel.FrameVersion && hdr.Counter == o.dropCounterC2H {
 				o.droppedCounter = true
 				return nil, true
 			}
 		}
 		if o.tamperHeader && len(cp) > 22 {
-			if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == 1 && hdr.Counter >= 1 {
+			if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == tunnel.FrameVersion && hdr.Counter >= 1 {
 				cp[21] ^= 0x01
 				return cp, false
 			}
 		}
 		if o.tamperCiphertext && len(cp) > 40 {
-			if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == 1 && hdr.Counter >= 1 {
+			if hdr, err := tunnel.ParseWireFrameHeader(cp); err == nil && hdr.Version == tunnel.FrameVersion && hdr.Counter >= 1 {
 				// Flip the last byte of the GCM authentication tag without touching the header.
 				cp[len(cp)-1] ^= 0x80
 				return cp, false
@@ -953,7 +954,7 @@ func (o *faultObserver) OnDataFrame(leaseID, channel, direction string, raw []by
 		}
 		if o.replayOnce && !o.replayed && len(o.capturedC2H) >= 5 {
 			for _, prev := range o.capturedC2H[:len(o.capturedC2H)-1] {
-				if hdr, err := tunnel.ParseWireFrameHeader(prev); err == nil && hdr.Version == 1 && hdr.Counter >= 1 {
+				if hdr, err := tunnel.ParseWireFrameHeader(prev); err == nil && hdr.Version == tunnel.FrameVersion && hdr.Counter >= 1 {
 					o.replayed = true
 					return append([]byte(nil), prev...), false
 				}
@@ -986,6 +987,7 @@ func TestTunnelDroppedFrameRejectedBeforeEOF(t *testing.T) {
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte("gap-test"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       "sl-gap-1",
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/DEV-1",
@@ -1074,6 +1076,7 @@ func TestTunnelMissingHostPinRefused(t *testing.T) {
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte("no-pin"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       "sl-nopin",
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/DEV-1",
@@ -1137,6 +1140,7 @@ func TestTunnelDisklessHandshakeAndRxBufFenceCheck(t *testing.T) {
 	now := time.Now()
 	grantSum := sha256.Sum256([]byte("diskless-hs"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		LeaseID:       "sl-dless-1",
 		HostID:        "mac-host-1",
 		Slot:          "mac-host-1/DEV-1",
@@ -1574,6 +1578,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		grantSum := sha256.Sum256([]byte("forge-test"))
 
 		forged := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			LeaseID:       "sl-forged",
 			HostID:        "mac-host-1",
 			Slot:          "mac-host-1/DEV-SEC-01",
@@ -1635,6 +1640,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		now := time.Now()
 		grantSum := sha256.Sum256([]byte("mitm-c"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			LeaseID:       "sl-mitm-c",
 			HostID:        "mac-host-1",
 			Slot:          "mac-host-1/DEV-1",
@@ -1699,6 +1705,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		now := time.Now()
 		grantSum := sha256.Sum256([]byte("mitm-h"))
 		tk := &tunnel.Ticket{
+			Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 			LeaseID:       "sl-mitm-h",
 			HostID:        "mac-host-1",
 			Slot:          "mac-host-1/DEV-1",

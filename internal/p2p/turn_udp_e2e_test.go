@@ -533,12 +533,11 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	}
 
 	rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{
-		CallerAuth: &tunnel.CallerAuth{
+		RelayScreen: tunnel.NewCallerRelayScreenAttacher(countingDialer, tk, &tunnel.CallerAuth{
 			ExpectedHostPub:    bo.res.Grant.HostPubKey,
 			DisklessX25519Priv: sec.CallerDataPriv,
 			CheckDeadline:      leaseDL.Check,
-		},
-		RelayDataDialer: countingDialer,
+		}),
 	})
 
 	// 1. Move an ADB round trip end to end through the TURN/UDP QUIC tunnel.

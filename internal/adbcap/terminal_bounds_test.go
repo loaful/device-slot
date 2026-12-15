@@ -82,6 +82,7 @@ func buildPairedDirectSession(
 	now := time.Now().UTC()
 	sum := sha256.Sum256([]byte("direct-smux-terminal-test"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
 		Version:       1,
 		LeaseID:       "sl-term-1",
 		Slot:          "USB-TERM-1",
@@ -372,6 +373,8 @@ func TestWatchdogFiresAndCancelsWhileCtlWriteBlocked(t *testing.T) {
 	now := time.Now().UTC()
 	sum := sha256.Sum256([]byte("watchdog-blocked-ctl"))
 	tk := &tunnel.Ticket{
+		Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+		CallerIDPub: make([]byte, 32), PathPolicy: "relay",
 		Version: 1, LeaseID: "sl-wd-blk", Slot: "S", Serial: "S", Fence: 3,
 		HostID: "h", Executor: "lend", TrustMode: "shared_uid",
 		RightsVersion: tunnel.LendRightsVersion, Rights: tunnel.LendRightsDebug,

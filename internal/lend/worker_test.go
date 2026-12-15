@@ -284,7 +284,7 @@ func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string
 	ttl := expiresWall.Sub(time.Unix(grant.Ticket.IssuedAtUnix, 0).UTC())
 	dl := tunnel.NewDualDeadline(grant.Ticket.LeaseID, expiresWall, ttl, nowFn, nowMono)
 	ctlDL := dl.WithGrace(tunnel.DefaultCtlTerminalGrace)
-	tr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{
+	tr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
 		ExpectedHostPub:    grant.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
 		CheckDeadline:      dl.Check,

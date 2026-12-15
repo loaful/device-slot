@@ -653,7 +653,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			rec, rerr := screen.ReadRawRecord(sconn)
 			_ = sconn.SetReadDeadline(time.Time{})
 			if rerr != nil || rec.Type != screen.RecordHello {
-				bail("screen hello: type=%d err=%v", rec.Type, rerr)
+				bail("screen hello: type=%d err=%v body=%.200q", rec.Type, rerr, rec.Body)
 				return
 			}
 			var hello screen.HelloMessage // guarded by callerMu

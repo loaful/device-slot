@@ -33,7 +33,7 @@ const (
 	// bootstrap and post-Accept signaling channel (v0.7.0 clean-slate bump so
 	// mixed v0.6.0/v0.7.0 builds fail cleanly at TLS ALPN instead of mid-flight
 	// on split FallbackReason enums or the post-Commit ctl attribution RPC).
-	LendALPN = "device-slot-lend/5"
+	LendALPN = "device-slot-lend/6"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
@@ -148,7 +148,7 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 
 // CallerServerTLSConfig builds the Caller's TLS 1.3 server config presenting a
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
-// with exact ALPN device-slot-lend/5, no resumption, no 0-RTT, and no Web PKI.
+// with exact ALPN device-slot-lend/6, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedRecipientPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeInvalidInput, "caller TLS server requires 32-byte recipient key pin P")
@@ -176,7 +176,7 @@ func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub e
 
 // ProviderClientTLSConfig builds the Provider's TLS 1.3 client config
 // presenting a self-signed cert for P=pub(I) and pinning the Caller's exact
-// server key C, with exact ALPN device-slot-lend/5, no resumption, no 0-RTT,
+// server key C, with exact ALPN device-slot-lend/6, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {

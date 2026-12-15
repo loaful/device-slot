@@ -586,6 +586,7 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 					connected atomic.Int32
 				)
 				peerErrText := "forced lane failure 198.51.100.30:54321 " + sentinelIPv6 + " " + sentinelURL + " " + sentinelUser
+				dropping := make(chan struct{})
 				onQUIC := func(role string, qc *quic.Conn) {
 					mu.Lock()
 					if role == "caller" {
@@ -594,11 +595,23 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 						hostQC = qc
 					}
 					mu.Unlock()
+					if role == "caller" {
+						// v0.9.0: the Host's half of the epoch handshake is one
+						// read and one write, so hold the Caller's EpochHello
+						// until packets stop and both sides fail in lane auth.
+						defer func() {
+							select {
+							case <-dropping:
+							case <-time.After(2 * time.Second):
+							}
+						}()
+					}
 					if connected.Add(1) == 2 {
 						// Stop packets immediately so dual-lane handshakes cannot finish,
 						// then close both QUIC connections cleanly with sentinel-tainted
 						// peer error text once both sides enter lane auth.
 						dropAfterQUIC.Store(true)
+						close(dropping)
 						go func() {
 							time.Sleep(30 * time.Millisecond)
 							mu.Lock()
