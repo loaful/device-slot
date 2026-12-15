@@ -2044,18 +2044,19 @@ func (s prefetchedStream) Read(b []byte) (int, error) { return s.pf.Read(b) }
 // rights, open_service reaches only host-built fixed properties, so it is a
 // cap/info operation.
 func opCap(op string, profile adbproto.Profile) tunnel.CapID {
+	if op == "open_screen" {
+		return tunnel.CapScreen
+	}
+	// Under info and screen-only rights the bridge's profile policy serves
+	// the reduced form of each op (allowlisted getprop, empty lists, no-op
+	// close) or refuses it with its own code, so every op but the screen
+	// rides cap/info, the one device capability those tickets grant.
+	if profile != adbproto.ProfileFull && profile != adbproto.ProfileH5 {
+		return tunnel.CapInfo
+	}
 	switch op {
 	case "device_features", "device_info":
 		return tunnel.CapInfo
-	case "open_service", "list_devtools":
-		// Under info rights the bridge's allowlist serves the read-only
-		// subset (allowed getprop services, an empty DevTools list).
-		if profile == adbproto.ProfileInfo {
-			return tunnel.CapInfo
-		}
-		return tunnel.CapADB
-	case "open_screen":
-		return tunnel.CapScreen
 	default:
 		return tunnel.CapADB
 	}
