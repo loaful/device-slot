@@ -124,60 +124,93 @@ func TestHarnessMatrixRows(t *testing.T) {
 	}
 }
 
+// hxL0TTFFMax is the L0 LAN TTFF gate (spec §13, Goal 01 BOUNDARIES: the
+// L0 LAN TTFF gates in Goal 01; X2/X3 TTFF stay recorded only).
+const hxL0TTFFMax = 1500 * time.Millisecond
+
 // hxCheckRow holds the structural asserts that already hold on v0.8.2
 // (commit, path classification, fallback class, zero broker data channels on
-// direct) and that each row's impairment actually fired. Latency bounds are
-// recorded, and gated only in the Slice that BOUNDARIES names for them.
+// direct), that each row's impairment actually fired, and the L0 TTFF gate.
+// Other latency bounds are recorded only.
 func hxCheckRow(t *testing.T, row string, r hxResult) {
 	t.Helper()
+	for _, p := range hxRowProblems(row, r) {
+		t.Error(p)
+	}
+}
+
+func hxRowProblems(row string, r hxResult) []string {
+	var out []string
+	errf := func(format string, a ...any) { out = append(out, fmt.Sprintf(format, a...)) }
 	if !r.Committed {
-		t.Errorf("%s: lease never became active (caller_err=%s)", row, orDash(r.CallerErr))
-		return
+		errf("%s: lease never became active (caller_err=%s)", row, orDash(r.CallerErr))
+		return out
 	}
 	if r.Frames == 0 {
-		t.Errorf("%s: no video frame reached screen.sock", row)
+		errf("%s: no video frame reached screen.sock", row)
 	}
 	switch row {
 	case "L0":
 		if r.Path != "direct_lan" || r.DataUpgrade != 0 {
-			t.Errorf("L0: path=%q data_channels=%d, want direct_lan with 0 broker data channels", r.Path, r.DataUpgrade)
+			errf("L0: path=%q data_channels=%d, want direct_lan with 0 broker data channels", r.Path, r.DataUpgrade)
+		}
+		if r.TTFF <= 0 || r.TTFF > hxL0TTFFMax {
+			errf("L0: TTFF %s, want 0 < TTFF <= %s (consent click to first screen.sock video record)", hxMS(r.TTFF), hxMS(hxL0TTFFMax))
 		}
 	case "X1":
 		if r.Path != "direct_p2p" || r.DataUpgrade != 0 {
-			t.Errorf("X1: path=%q data_channels=%d, want direct_p2p with 0 broker data channels", r.Path, r.DataUpgrade)
+			errf("X1: path=%q data_channels=%d, want direct_p2p with 0 broker data channels", r.Path, r.DataUpgrade)
 		}
 	case "X2", "X3a", "X3b":
 		if r.Path != "relay" {
-			t.Errorf("%s: path=%q, want relay", row, r.Path)
+			errf("%s: path=%q, want relay", row, r.Path)
 		}
 		// Reachability fallback only: never a security/pin classification.
 		switch r.FallbackReason {
 		case "ice_timeout", "ice_failed", "quic_handshake_timeout", "lane_handshake_failed", "no_candidates", "direct_timeout":
 		default:
-			t.Errorf("%s: fallback_reason=%q, want a pure reachability reason", row, r.FallbackReason)
+			errf("%s: fallback_reason=%q, want a pure reachability reason", row, r.FallbackReason)
 		}
 	}
 	// The distinguishing impairment fired.
 	switch row {
 	case "L0", "X1":
 		if r.HookDroppedC2H+r.HookDroppedH2C != 0 {
-			t.Errorf("%s: %d datagrams dropped by a predicate on an unimpaired row", row, r.HookDroppedC2H+r.HookDroppedH2C)
+			errf("%s: %d datagrams dropped by a predicate on an unimpaired row", row, r.HookDroppedC2H+r.HookDroppedH2C)
 		}
 	case "X2":
 		if r.HookDroppedC2H == 0 || r.HookDroppedH2C == 0 {
-			t.Errorf("X2: UDP block never fired both ways (c2h=%d h2c=%d)", r.HookDroppedC2H, r.HookDroppedH2C)
+			errf("X2: UDP block never fired both ways (c2h=%d h2c=%d)", r.HookDroppedC2H, r.HookDroppedH2C)
 		}
 	case "X3a":
 		// The server flight reached the Caller, and the Caller's answer died.
 		if r.QUICDeliveredH2C == 0 || r.HookDroppedC2H == 0 || r.HookDroppedH2C != 0 {
-			t.Errorf("X3a: server flight delivered=%d, c2h dropped=%d, h2c dropped=%d; want >0, >0, 0",
+			errf("X3a: server flight delivered=%d, c2h dropped=%d, h2c dropped=%d; want >0, >0, 0",
 				r.QUICDeliveredH2C, r.HookDroppedC2H, r.HookDroppedH2C)
 		}
 	case "X3b":
 		if r.QUICDeliveredH2C != 0 || r.HookDroppedC2H+r.HookDroppedH2C == 0 {
-			t.Errorf("X3b: QUIC delivered h2c=%d dropped=%d; want 0 delivered after ICE and >0 dropped",
+			errf("X3b: QUIC delivered h2c=%d dropped=%d; want 0 delivered after ICE and >0 dropped",
 				r.QUICDeliveredH2C, r.HookDroppedC2H+r.HookDroppedH2C)
 		}
+	}
+	return out
+}
+
+// The L0 TTFF gate fails a row whose first frame is late.
+func TestHarnessL0TTFFGateFailsALateFirstFrame(t *testing.T) {
+	ok := hxResult{Committed: true, Frames: 1, Path: "direct_lan", TTFF: 400 * time.Millisecond}
+	if p := hxRowProblems("L0", ok); len(p) != 0 {
+		t.Fatalf("on-time L0 row flagged: %v", p)
+	}
+	late := ok
+	late.TTFF = hxL0TTFFMax + time.Millisecond
+	if p := hxRowProblems("L0", late); len(p) != 1 || !strings.Contains(p[0], "TTFF") {
+		t.Fatalf("late L0 row problems = %v, want one TTFF problem", p)
+	}
+	x2 := hxResult{Committed: true, Frames: 1, Path: "relay", FallbackReason: "ice_timeout", TTFF: 9 * time.Second, HookDroppedC2H: 1, HookDroppedH2C: 1}
+	if p := hxRowProblems("X2", x2); len(p) != 0 {
+		t.Fatalf("X2 TTFF must stay recorded only: %v", p)
 	}
 }
 
