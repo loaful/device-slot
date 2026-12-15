@@ -82,3 +82,10 @@ func (p *RemoteProxy) ActiveLaneForTest() *tunnel.ScreenLane {
 func (p *RemoteProxy) CloseRemoteLaneForTest(end *EndMessage) {
 	closeProxyRemoteLane(p, end)
 }
+
+// InstanceCountForTest counts the scrcpy-server instances ever launched.
+func (f *FakeUpstreamForTest) InstanceCountForTest() int {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return len(f.inner.instances)
+}

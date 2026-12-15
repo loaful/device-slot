@@ -399,6 +399,10 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 				_ = writeJSON(RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed input record: " + err.Error()})
 				continue
 			}
+			if StaleStreamGen(in.StreamGen, s.session.StreamGen()) {
+				_ = writeJSON(RecordAck, AckMessage{ID: in.ID, OK: false, Interrupted: true, StreamGen: in.StreamGen})
+				continue
+			}
 			subMu.Lock()
 			cid := clientID
 			if cid == 0 {

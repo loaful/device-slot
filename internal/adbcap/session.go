@@ -91,7 +91,12 @@ type HostSessionOptions struct {
 	RelayScreen          *tunnel.RelayScreenAttacher
 	RelayScreenMaxFrames uint64
 	RelayScreenMaxBytes  uint64
-	ScreenHandler        tunnel.ScreenHostHandler
+	// ScreenBudget, when non-nil, is the lease-scoped screen budget shared by
+	// every carrier of the lease (v0.9.0 spec §14: reopening a screen or
+	// moving to a new epoch never resets it). Nil makes one for this session
+	// from RelayScreenMaxFrames/RelayScreenMaxBytes.
+	ScreenBudget  *tunnel.ScreenBudget
+	ScreenHandler tunnel.ScreenHostHandler
 	// ScreenPrepare and ScreenPreparedHandler, when BOTH are set, replace
 	// ScreenHandler: device-side preparation runs concurrently with the
 	// dedicated lane dial/handshake instead of after it. When either is nil,
@@ -205,6 +210,16 @@ type HostSession struct {
 	activeScreenDone   chan struct{}
 }
 
+// NewLeaseScreenBudget returns the per-lease screen budget: a relay lease
+// gets the relay caps (or the configured ones), a direct lease is unlimited
+// unless caps are configured.
+func NewLeaseScreenBudget(relay bool, maxFrames, maxBytes uint64) *tunnel.ScreenBudget {
+	if relay && maxFrames == 0 && maxBytes == 0 {
+		return tunnel.NewScreenBudget(tunnel.DefaultRelayScreenMaxFrames, tunnel.DefaultRelayScreenMaxBytes)
+	}
+	return tunnel.NewScreenBudget(maxFrames, maxBytes)
+}
+
 // ServeHostSession starts serving bridge over transport in background
 // goroutines. Call Revoke() or Close() to tear down synchronously.
 func ServeHostSession(bridge *adbbridge.HostBridge, transport tunnel.StreamTransport) *HostSession {
@@ -225,19 +240,9 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 	ctx, cancel := context.WithCancel(context.Background())
 	dataCtx, dataCancel := context.WithCancel(ctx)
 	sess, _ := transport.(*tunnel.Session)
-	var screenBudget *tunnel.ScreenBudget
-	if sess.ScreenMux() == nil {
-		maxF := opts.RelayScreenMaxFrames
-		maxB := opts.RelayScreenMaxBytes
-		if maxF == 0 && maxB == 0 {
-			maxF = tunnel.DefaultRelayScreenMaxFrames
-			maxB = tunnel.DefaultRelayScreenMaxBytes
-		}
-		screenBudget = tunnel.NewScreenBudget(maxF, maxB)
-	} else if opts.RelayScreenMaxFrames > 0 || opts.RelayScreenMaxBytes > 0 {
-		screenBudget = tunnel.NewScreenBudget(opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
-	} else {
-		screenBudget = tunnel.NewScreenBudget(0, 0)
+	screenBudget := opts.ScreenBudget
+	if screenBudget == nil {
+		screenBudget = NewLeaseScreenBudget(sess.ScreenMux() == nil, opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
 	}
 	hs := &HostSession{
 		bridge:            bridge,

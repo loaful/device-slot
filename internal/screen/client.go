@@ -106,6 +106,9 @@ func (c *Client) SendInput(ctx context.Context, msg InputMessage) (AckMessage, e
 	if msg.CreditSeq == 0 {
 		msg.CreditSeq = c.pacer.TakePiggyback()
 	}
+	if msg.StreamGen == "" {
+		msg.StreamGen = c.hello.StreamGen
+	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.conn.SetDeadline(dl)
 		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
@@ -131,6 +134,9 @@ func (c *Client) SendInput(ctx context.Context, msg InputMessage) (AckMessage, e
 			var ack AckMessage
 			if derr := DecodeJSONRecord(rec.Body, &ack); derr != nil {
 				return AckMessage{}, envelope.New(envelope.CodeInternal, "decode screen ack: %v", derr)
+			}
+			if ack.Interrupted {
+				return ack, envelope.New(envelope.CodeSuperseded, "screen input interrupted by a carrier switch; resend it")
 			}
 			if !ack.OK {
 				code := ack.Code
@@ -178,6 +184,9 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 		} else if rec.Type == RecordAck {
 			var ack AckMessage
 			if derr := DecodeJSONRecord(rec.Body, &ack); derr == nil && ack.EchoNonce == nonce {
+				if ack.Interrupted {
+					return 0, envelope.New(envelope.CodeSuperseded, "screen echo interrupted by a carrier switch")
+				}
 				return time.Since(start), nil
 			}
 		} else if rec.Type == RecordEnd {

@@ -27,6 +27,11 @@ const (
 	RecordAck     RecordType = 0x04
 	RecordControl RecordType = 0x05
 	RecordEnd     RecordType = 0x06
+	// RecordStatus (h2c, JSON) is a non-terminal link status record: the
+	// screen.sock proxy of a remote lease announces a carrier switch or
+	// reconnect and its recovery (v0.9.0 spec §11). Local screen servers
+	// never send it.
+	RecordStatus RecordType = 0x07
 )
 
 // Video record flag bits in RecordVideo header.
@@ -53,6 +58,13 @@ type HelloMessage struct {
 	Height         uint32 `json:"height"`
 	DeviceName     string `json:"device_name,omitempty"`
 	InitialCredits uint32 `json:"initial_credits,omitempty"`
+	// StreamGen identifies the capture attachment this Hello belongs to: a
+	// decimal uint64 (JSON string for JS uint64 fidelity), >= 1, that
+	// strictly increases every time a lease-scoped capture is attached to a
+	// new screen lane or restarted (v0.9.0 spec §11). Clients echo it on
+	// every input, control, and credit record so a stale record queued
+	// before a switch can never act on the new attachment.
+	StreamGen string `json:"stream_gen,omitempty"`
 }
 
 // VideoFrame is the decoded payload of RecordVideo (h2c).
@@ -87,6 +99,7 @@ type InputMessage struct {
 	HScroll      float32 `json:"h_scroll,omitempty"`
 	VScroll      float32 `json:"v_scroll,omitempty"`
 	CreditSeq    uint64  `json:"credit_seq,omitempty"` // piggybacked cumulative video credit
+	StreamGen    string  `json:"stream_gen,omitempty"` // echoed Hello.stream_gen
 }
 
 // AckMessage is the JSON body of RecordAck (h2c input ack / echo reply, or c2h
@@ -99,6 +112,14 @@ type AckMessage struct {
 	Message   string        `json:"message,omitempty"`
 	Coalesced bool          `json:"coalesced,omitempty"`
 	EchoNonce uint64        `json:"echo_nonce,omitempty"`
+	// StreamGen is echoed on c2h credit acks; on h2c it names the
+	// attachment an interrupted request belonged to.
+	StreamGen string `json:"stream_gen,omitempty"`
+	// Interrupted (h2c, with ok=false and no code) means the request was
+	// not executed because its stream generation ended (a carrier switch
+	// or reconnect). It is not an error: the client drops the request and
+	// resumes on the next Hello.
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // ControlMessage is the JSON body of RecordControl (c2h).
@@ -108,6 +129,78 @@ type ControlMessage struct {
 	Seq   uint64 `json:"seq,omitempty"`
 	Nonce uint64 `json:"nonce,omitempty"`
 	RTTMs uint32 `json:"rtt_ms,omitempty"`
+	// StreamGen echoes Hello.stream_gen (optional on local servers).
+	StreamGen string `json:"stream_gen,omitempty"`
+}
+
+// Link states and reasons a RecordStatus may carry (closed sets).
+const (
+	StatusSwitching    = "switching"
+	StatusReconnecting = "reconnecting"
+	StatusLive         = "live"
+
+	StatusReasonCarrierLost = "carrier_lost"
+	StatusReasonLaneLost    = "lane_lost"
+	StatusReasonPlanned     = "planned_switch"
+	StatusReasonDegraded    = "degraded"
+	StatusReasonUpgrade     = "upgrade"
+	StatusReasonRecovered   = "recovered"
+)
+
+// StatusMessage is the JSON body of RecordStatus (h2c). It carries no peer
+// text, addresses, URLs, candidates, keys, or identifiers.
+type StatusMessage struct {
+	State  string `json:"state"`            // switching | reconnecting | live
+	Path   string `json:"path,omitempty"`   // direct_lan | direct_p2p | turn_udp | relay
+	RTTMs  uint32 `json:"rtt_ms,omitempty"` // smoothed carrier RTT when known
+	Reason string `json:"reason,omitempty"` // closed reason enum
+}
+
+// Valid reports whether m uses only the closed vocabularies.
+func (m StatusMessage) Valid() bool {
+	switch m.State {
+	case StatusSwitching, StatusReconnecting, StatusLive:
+	default:
+		return false
+	}
+	switch m.Path {
+	case "", "direct_lan", "direct_p2p", "turn_udp", "relay":
+	default:
+		return false
+	}
+	switch m.Reason {
+	case "", StatusReasonCarrierLost, StatusReasonLaneLost, StatusReasonPlanned, StatusReasonDegraded, StatusReasonUpgrade, StatusReasonRecovered:
+	default:
+		return false
+	}
+	return true
+}
+
+// FormatStreamGen renders a stream generation for the wire.
+func FormatStreamGen(g uint64) string { return strconv.FormatUint(g, 10) }
+
+// ParseStreamGen parses a wire stream generation: a canonical decimal
+// uint64 >= 1 (no sign, no leading zeros).
+func ParseStreamGen(s string) (uint64, bool) {
+	if s == "" || len(s) > 20 || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	g, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || g == 0 {
+		return 0, false
+	}
+	return g, true
+}
+
+// StaleStreamGen reports whether a c2h record echoing echoed (empty: not
+// echoed) belongs to an attachment other than current. A client that does
+// not echo the generation is treated as current.
+func StaleStreamGen(echoed string, current uint64) bool {
+	if echoed == "" {
+		return false
+	}
+	g, ok := ParseStreamGen(echoed)
+	return !ok || g != current
 }
 
 // EndMessage is the JSON body of RecordEnd (h2c).

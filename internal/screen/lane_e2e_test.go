@@ -46,7 +46,12 @@ type testScreenPair struct {
 	sockRoot   string
 	brokerURL  string
 	dialedChs  *sync.Map
+	parking    *screen.HostParking
 }
+
+// screenPairParking makes the pair's Host hold its capture in a lease-scoped
+// HostParking, as the Android driver does (v0.9.0 spec §11).
+type screenPairParking struct{ parking *screen.HostParking }
 
 func startScreenLendPair(
 	t *testing.T,
@@ -69,8 +74,13 @@ func startScreenLendPairWithHandler(
 	openReq tunnel.ScreenOpenRequest,
 	dialerWrap func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer,
 	customHandler tunnel.ScreenHostHandler,
+	opts ...screenPairParking,
 ) *testScreenPair {
 	t.Helper()
+	var parking *screen.HostParking
+	for _, o := range opts {
+		parking = o.parking
+	}
 	if upstream == nil {
 		upstream = screen.StartFakeUpstreamForTest(t, "USB-SCR-LANE")
 	}
@@ -277,6 +287,7 @@ func startScreenLendPairWithHandler(
 			hcfg := screen.HostScreenHandlerConfig{
 				Bridge:   bridge,
 				StateDir: stateDir,
+				Parking:  parking,
 			}
 			handler = screen.NewHostScreenHandler(hcfg)
 			prepare = screen.NewHostScreenPrepare(hcfg)
@@ -335,6 +346,7 @@ func startScreenLendPairWithHandler(
 		sockRoot:   sockRoot,
 		brokerURL:  brokerURL,
 		dialedChs:  dialedChs,
+		parking:    parking,
 	}
 }
 

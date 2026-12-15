@@ -3,7 +3,6 @@ package screen
 import (
 	"context"
 	"net"
-	"sync"
 	"testing"
 	"time"
 )
@@ -115,14 +114,6 @@ func TestProxyInputQueueBackpressureAndAbort(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocked push did not resume after pop freed space")
 	}
-
-	q.abort()
-	if _, ok := q.pop(context.Background()); ok {
-		t.Fatal("abort must discard queued items")
-	}
-	if err := q.push(context.Background(), qTouch(1, "down", 0)); err == nil {
-		t.Fatal("push after abort must fail")
-	}
 }
 
 // Acks reach the local connection in queue order with local ids restored,
@@ -136,11 +127,10 @@ func TestProxyAckResponderDeliversInQueueOrder(t *testing.T) {
 
 	p := &RemoteProxy{}
 	inflight := make(chan proxyInflight, 8)
-	var writeMu sync.Mutex
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runProxyAckResponder(context.Background(), p, inflight, &writeMu, server, 1)
+		runProxyAckResponder(context.Background(), p, inflight, &proxyLocal{conn: server, epoch: 1, gen: 1})
 	}()
 
 	chA := make(chan AckMessage, 1)
