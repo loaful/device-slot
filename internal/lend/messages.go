@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/tunnel"
@@ -134,7 +133,7 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 	switch r {
 	case RightsDebug:
 		return tunnel.Capabilities{
-			Profile:             adbproto.ProfileFull,
+			Profile:             tunnel.ProfileFull,
 			AllowForward:        false,
 			AllowReverse:        false,
 			AllowChromeDevTools: false,
@@ -145,7 +144,7 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 		}, nil
 	case RightsInteract:
 		return tunnel.Capabilities{
-			Profile:             adbproto.ProfileScreen,
+			Profile:             tunnel.ProfileScreen,
 			AllowForward:        false,
 			AllowReverse:        false,
 			AllowChromeDevTools: false,
@@ -156,7 +155,7 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 		}, nil
 	case RightsView:
 		return tunnel.Capabilities{
-			Profile:             adbproto.ProfileScreen,
+			Profile:             tunnel.ProfileScreen,
 			AllowForward:        false,
 			AllowReverse:        false,
 			AllowChromeDevTools: false,
@@ -167,7 +166,7 @@ func (r Rights) Capabilities() (tunnel.Capabilities, error) {
 		}, nil
 	case RightsInfo:
 		return tunnel.Capabilities{
-			Profile:             adbproto.ProfileInfo,
+			Profile:             tunnel.ProfileInfo,
 			AllowForward:        false,
 			AllowReverse:        false,
 			AllowChromeDevTools: false,

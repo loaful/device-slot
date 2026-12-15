@@ -10,7 +10,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
-func makeValidLendTicket(t *testing.T, rights string, profile adbproto.Profile) (*Ticket, []byte) {
+func makeValidLendTicket(t *testing.T, rights string, profile Profile) (*Ticket, []byte) {
 	t.Helper()
 	hostPub, hostPriv, err := GenerateEd25519Keypair()
 	if err != nil {
@@ -85,7 +85,7 @@ func TestV1TicketCanonicalBytesUnchanged(t *testing.T) {
 		CallerLabel:   "alice",
 		Executor:      "exec-1",
 		TrustMode:     "isolated_network",
-		Capabilities:  Capabilities{Profile: adbproto.ProfileFull, AllowForward: true, AllowReverse: true},
+		Capabilities:  Capabilities{Profile: ProfileFull, AllowForward: true, AllowReverse: true},
 		HostPubKey:    hostPub,
 		HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey:  callerPub,
@@ -111,12 +111,12 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		rights  string
-		profile adbproto.Profile
+		profile Profile
 	}{
-		{name: "debug", rights: LendRightsDebug, profile: adbproto.ProfileFull},
-		{name: "interact", rights: LendRightsInteract, profile: adbproto.ProfileScreen},
-		{name: "view", rights: LendRightsView, profile: adbproto.ProfileScreen},
-		{name: "info", rights: LendRightsInfo, profile: adbproto.ProfileInfo},
+		{name: "debug", rights: LendRightsDebug, profile: ProfileFull},
+		{name: "interact", rights: LendRightsInteract, profile: ProfileScreen},
+		{name: "view", rights: LendRightsView, profile: ProfileScreen},
+		{name: "info", rights: LendRightsInfo, profile: ProfileInfo},
 	} {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
 			tk, hostPriv := makeValidLendTicket(t, tc.rights, tc.profile)
@@ -129,7 +129,7 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 			if !bytes.Contains(canonicalTicketPayload(tk), []byte("lend-rights-v2\x00")) {
 				t.Fatalf("lend ticket payload missing lend-rights-v2 domain separator")
 			}
-			pol := tk.Capabilities.ToPolicy()
+			pol := adbproto.Policy{Profile: adbproto.Profile(tk.Capabilities.Profile), DenyDevTools: tk.Capabilities.DenyDevTools}
 			if tc.rights == LendRightsInfo || tc.rights == LendRightsView || tc.rights == LendRightsInteract {
 				if err := pol.AuthorizeDeviceService(t.Context(), "shell:id"); err == nil {
 					t.Fatalf("%s policy unexpectedly allowed shell:id", tc.rights)
@@ -163,37 +163,37 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 		{name: "deny_devtools_false", mutate: func(tk *Ticket) { tk.Capabilities.DenyDevTools = false }},
 		{name: "renewable", mutate: func(tk *Ticket) { tk.Capabilities.NonRenewable = false }},
 		{name: "enrolled_packages", mutate: func(tk *Ticket) { tk.Capabilities.EnrolledPackages = []string{"com.example.app"} }},
-		{name: "debug_with_h5_profile", mutate: func(tk *Ticket) { tk.Capabilities.Profile = adbproto.ProfileH5 }},
-		{name: "debug_with_info_profile", mutate: func(tk *Ticket) { tk.Capabilities.Profile = adbproto.ProfileInfo }},
+		{name: "debug_with_h5_profile", mutate: func(tk *Ticket) { tk.Capabilities.Profile = ProfileH5 }},
+		{name: "debug_with_info_profile", mutate: func(tk *Ticket) { tk.Capabilities.Profile = ProfileInfo }},
 		{name: "debug_without_screen", mutate: func(tk *Ticket) { tk.Capabilities.AllowScreen = false; tk.Capabilities.AllowScreenInput = false }},
 		{name: "info_with_full_profile", mutate: func(tk *Ticket) {
 			tk.Rights = LendRightsInfo
-			tk.Capabilities.Profile = adbproto.ProfileFull
+			tk.Capabilities.Profile = ProfileFull
 			tk.Capabilities.AllowScreen = false
 			tk.Capabilities.AllowScreenInput = false
 		}},
 		{name: "info_with_screen", mutate: func(tk *Ticket) {
 			tk.Rights = LendRightsInfo
-			tk.Capabilities.Profile = adbproto.ProfileInfo
+			tk.Capabilities.Profile = ProfileInfo
 			tk.Capabilities.AllowScreen = true
 			tk.Capabilities.AllowScreenInput = false
 		}},
 		{name: "view_with_input", mutate: func(tk *Ticket) {
 			tk.Rights = LendRightsView
-			tk.Capabilities.Profile = adbproto.ProfileScreen
+			tk.Capabilities.Profile = ProfileScreen
 			tk.Capabilities.AllowScreen = true
 			tk.Capabilities.AllowScreenInput = true
 		}},
 		{name: "view_with_info_profile", mutate: func(tk *Ticket) {
 			tk.Rights = LendRightsView
-			tk.Capabilities.Profile = adbproto.ProfileInfo
+			tk.Capabilities.Profile = ProfileInfo
 			tk.Capabilities.AllowScreen = true
 			tk.Capabilities.AllowScreenInput = false
 		}},
-		{name: "interact_with_full_profile", mutate: func(tk *Ticket) { tk.Rights = LendRightsInteract; tk.Capabilities.Profile = adbproto.ProfileFull }},
+		{name: "interact_with_full_profile", mutate: func(tk *Ticket) { tk.Rights = LendRightsInteract; tk.Capabilities.Profile = ProfileFull }},
 		{name: "interact_without_input", mutate: func(tk *Ticket) {
 			tk.Rights = LendRightsInteract
-			tk.Capabilities.Profile = adbproto.ProfileScreen
+			tk.Capabilities.Profile = ProfileScreen
 			tk.Capabilities.AllowScreenInput = false
 		}},
 		{name: "screen_input_without_video", mutate: func(tk *Ticket) { tk.Capabilities.AllowScreen = false; tk.Capabilities.AllowScreenInput = true }},
@@ -201,7 +201,7 @@ func TestLendTicketInvariantsAndCeiling(t *testing.T) {
 
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			tk, hostPriv := makeValidLendTicket(t, LendRightsDebug, adbproto.ProfileFull)
+			tk, hostPriv := makeValidLendTicket(t, LendRightsDebug, ProfileFull)
 			tc.mutate(tk)
 			err := SignTicket(tk, hostPriv)
 			if err == nil {

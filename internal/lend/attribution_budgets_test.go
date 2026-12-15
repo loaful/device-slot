@@ -7,6 +7,8 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"net"
 	"os"
 	"regexp"
@@ -415,6 +417,7 @@ func runLendRoundTrip(
 	wCh := make(chan wOut, 1)
 	go func() {
 		res, err := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:             androidhost.Driver{},
 			StateDir:               stateDir,
 			ConfiguredBrokers:      []string{brokerURL},
 			MaxTTL:                 10 * time.Minute,
@@ -482,7 +485,7 @@ func runLendRoundTrip(
 		t.Fatalf("NegotiateCallerSession: %v", err)
 	}
 
-	rs := tunnel.NewRemoteSessionWithOptions(tk, callerSess, tunnel.RemoteSessionOptions{})
+	rs := adbcap.NewRemoteSessionWithOptions(tk, callerSess, adbcap.RemoteSessionOptions{})
 	if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {
 		t.Fatalf("NotifyCallerReleased: %v", err)
 	}
@@ -862,6 +865,7 @@ func TestNegotiateAbortFailuresNeverFallBack(t *testing.T) {
 			wDone := make(chan lend.WorkerResult, 1)
 			go func() {
 				res, _ := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+					HostDriver:        androidhost.Driver{},
 					StateDir:          stateDir,
 					ConfiguredBrokers: []string{brokerURL},
 					MaxTTL:            10 * time.Minute,
@@ -1542,6 +1546,7 @@ func TestNegotiateDirectCarrierSetupMSPreservedOnCommitFailure(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, _ := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			MaxTTL:            10 * time.Minute,

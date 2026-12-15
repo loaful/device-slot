@@ -344,7 +344,7 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 			if cres.grant.DataRouteID == "" || cres.grant.DataRouteID == secret.RID {
 				t.Fatalf("expected fresh opaque data_route_id distinct from rid, got %q", cres.grant.DataRouteID)
 			}
-			if cres.grant.Ticket.Capabilities.Profile != tc.wantProfile {
+			if adbproto.Profile(cres.grant.Ticket.Capabilities.Profile) != tc.wantProfile {
 				t.Fatalf("expected profile %q, got %q", tc.wantProfile, cres.grant.Ticket.Capabilities.Profile)
 			}
 			if cres.grant.Ticket.CallerLabel != tunnel.UnverifiedRemoteCallerLabel || !cres.grant.Ticket.Diskless {

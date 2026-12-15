@@ -9,6 +9,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -435,6 +437,7 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	ownerSTUN := true
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportAuto,
@@ -529,7 +532,7 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 		t.Fatalf("expected 0 WS relay dials on turn_udp commit, got %d", relayDials.Load())
 	}
 
-	rs := tunnel.NewRemoteSessionWithOptions(tk, sess, tunnel.RemoteSessionOptions{
+	rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{
 		CallerAuth: &tunnel.CallerAuth{
 			ExpectedHostPub:    bo.res.Grant.HostPubKey,
 			DisklessX25519Priv: sec.CallerDataPriv,
@@ -1407,6 +1410,7 @@ func TestTurnUDPZeroSecretAuditAllOutputs(t *testing.T) {
 	ownerSTUN := true
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			Transport:         lend.TransportAuto,

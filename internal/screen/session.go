@@ -52,6 +52,12 @@ type SessionConfig struct {
 	// OnAfterPush, if set in tests, runs right after push+read-back and before
 	// launching the wrapper.
 	OnAfterPush func(rec store.ScreenJournalRecord) error
+	// DeferDeviceCleanup makes a failed startup close its device streams
+	// synchronously but hand the device verification and journal to the
+	// HostBridge's deferred cleanup (joined before slot reuse), so an Owner
+	// Stop during startup never waits on device housekeeping. Standalone
+	// sessions leave it false and clean up synchronously.
+	DeferDeviceCleanup bool
 }
 
 type subscriberEvent struct {
@@ -215,7 +221,8 @@ type Session struct {
 	pumpDone    chan struct{}
 	wrapperDone chan struct{}
 	closeOnce   sync.Once
-	closeErr    error
+	cleanOnce   sync.Once
+	cleanErr    error
 	closed      atomic.Bool
 }
 
@@ -341,7 +348,12 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 
 	abortCleanup := func(cause error) (*Session, error) {
-		_ = s.abortAndCleanDevice()
+		if cfg.DeferDeviceCleanup {
+			s.closeDeviceStreams()
+			s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
+			return nil, cause
+		}
+		_ = s.cleanDevice()
 		return nil, cause
 	}
 
@@ -1152,6 +1164,26 @@ func (s *Session) Close() error {
 //     removes journal only when confirmed clean, else keeps journal + parks
 //     cleanup_pending and returns CodeCleanupPending.
 func (s *Session) CloseWithReason(reason envelope.Code) error {
+	s.closePayload(reason)
+	return s.cleanDevice()
+}
+
+// CloseDeferringDeviceCleanup runs steps 1-3 of CloseWithReason (every
+// payload path stopped and joined) and hands steps 4-5 (device
+// verification, journal) to the HostBridge's deferred cleanup, which the
+// lease owner joins before releasing the slot. The Owner Stop access
+// barrier therefore never waits on device housekeeping (v0.9.0 spec §10.3).
+func (s *Session) CloseDeferringDeviceCleanup(reason envelope.Code) {
+	s.closePayload(reason)
+	s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
+}
+
+func (s *Session) cleanDevice() error {
+	s.cleanOnce.Do(func() { s.cleanErr = s.abortAndCleanDevice() })
+	return s.cleanErr
+}
+
+func (s *Session) closePayload(reason envelope.Code) {
 	if reason == "" {
 		reason = envelope.CodeLeaseExpired
 	}
@@ -1182,12 +1214,17 @@ func (s *Session) CloseWithReason(reason envelope.Code) error {
 		}
 		s.RevokeDataBarrier(reason, "screen session closed")
 		<-s.pumpDone
-		s.closeErr = s.abortAndCleanDevice()
 	})
-	return s.closeErr
 }
 
 func (s *Session) abortAndCleanDevice() error {
+	s.closeDeviceStreams()
+	return s.verifyDeviceClean()
+}
+
+// closeDeviceStreams closes every device stream of the session and joins
+// the wrapper output watcher: after it, no device byte reaches any path.
+func (s *Session) closeDeviceStreams() {
 	if s.videoStream != nil {
 		_ = s.videoStream.Close()
 	}
@@ -1203,7 +1240,11 @@ func (s *Session) abortAndCleanDevice() error {
 	if s.wrapperDone != nil {
 		<-s.wrapperDone
 	}
+}
 
+// verifyDeviceClean verifies the server process and jar are gone and drops
+// the session's journal entry, or parks the slot as cleanup_pending.
+func (s *Session) verifyDeviceClean() error {
 	// Verify exact absence of server process (by scid) and jar (by exact path)
 	// within TeardownTimeout (3 s).
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.TeardownTimeout)

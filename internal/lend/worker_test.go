@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"net"
 	"net/http"
@@ -272,7 +274,7 @@ func startTestLendBroker(t *testing.T) (*broker.Server, string) {
 	return bs, ts.URL + "/slot"
 }
 
-func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, grant *lend.Grant, nowFn func() time.Time, nowMono func() time.Duration, opts tunnel.RemoteSessionOptions) (*tunnel.RemoteSession, tunnel.StreamTransport) {
+func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, grant *lend.Grant, nowFn func() time.Time, nowMono func() time.Duration, opts adbcap.RemoteSessionOptions) (*adbcap.RemoteSession, tunnel.StreamTransport) {
 	t.Helper()
 	dialer, err := lend.NewLendDataDialer(brokerURL, grant.DataRouteID, nil)
 	if err != nil {
@@ -306,7 +308,7 @@ func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string
 		_ = tr.Close()
 		t.Fatalf("SendCommit: %v", err)
 	}
-	rs := tunnel.NewRemoteSessionWithOptions(grant.Ticket, tr, opts)
+	rs := adbcap.NewRemoteSessionWithOptions(grant.Ticket, tr, opts)
 	return rs, tr
 }
 
@@ -336,6 +338,7 @@ func TestWorkerUntrustedBrokerZeroDialAndZeroFiles(t *testing.T) {
 	inv := sec.Invitation()
 	presenterCalled := false
 	_, err = lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{"https://trusted.example.com/slot"},
@@ -405,6 +408,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	// Attempt 1: Cancel silently (rid stays unconsumed!).
 	var seenDevices []lend.DeviceOption
 	_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
@@ -437,6 +441,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	}, 1)
 	go func() {
 		r, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -468,7 +473,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 		t.Fatalf("WaitForGrant after reclick = (%+v, %v)", cr.grant, cr.err)
 	}
 
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.grant, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.grant, nil, nil, adbcap.RemoteSessionOptions{})
 	st, err := rs.OpenService(ctx, "shell:echo hello-lend")
 	if err != nil {
 		t.Fatalf("OpenService over lend tunnel: %v", err)
@@ -547,6 +552,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		w1Done := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -565,6 +571,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 
 		// Concurrent second worker for same rid MUST be refused immediately!
 		_, dupErr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -626,6 +633,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		inv := sec.Invitation()
 		// Empty rights in ConsentSelection MUST fail closed (never default to full).
 		_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -645,6 +653,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		wDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -661,7 +670,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		if cr.err != nil {
 			t.Fatalf("WaitForGrant(info): %v", cr.err)
 		}
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.g, nil, nil, tunnel.RemoteSessionOptions{})
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, cr.g, nil, nil, adbcap.RemoteSessionOptions{})
 		info, err := rs.DeviceInfo(ctx)
 		if err != nil || info.State != "device" || info.Props["ro.product.model"] != "Pixel_Info" {
 			t.Fatalf("DeviceInfo = (%+v, %v)", info, err)
@@ -724,6 +733,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 		<-waiting
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -764,6 +774,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 		<-waiting
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -830,6 +841,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		}, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -850,7 +862,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		}()
 
 		g := <-callerDone
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nowWall, nowMono, tunnel.RemoteSessionOptions{})
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nowWall, nowMono, adbcap.RemoteSessionOptions{})
 		info := <-activated
 
 		// Fire caller_released, owner stop (control socket), and wall-clock
@@ -937,6 +949,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		wDone := make(chan lend.WorkerResult, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -958,7 +971,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 
 		g := <-callerDone
 		revCh := make(chan tunnel.TerminalNotice, 1)
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n },
 		})
 		defer rs.Close()
@@ -1016,6 +1029,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		wDone := make(chan lend.WorkerResult, 1)
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:        androidhost.Driver{},
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -1035,7 +1049,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 
 		g := <-callerDone
 		revCh := make(chan tunnel.TerminalNotice, 1)
-		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{
+		rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n },
 		})
 		defer rs.Close()
@@ -1093,6 +1107,7 @@ func TestWorkerFailedAcceptRollsBackPoolLease(t *testing.T) {
 	}()
 
 	_, err = lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
@@ -1193,6 +1208,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1214,7 +1230,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 	defer rs.Close()
 	defer tr.Close()
 	<-activated
@@ -1286,6 +1302,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	wDone := make(chan lend.WorkerResult, 1)
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1303,7 +1320,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 	// Send the raw invitation link (containing secret I) as caller_released.reason!
 	_ = rs.NotifyCallerReleased(ctx, rawLink)
 	_ = rs.Close()
@@ -1391,6 +1408,7 @@ func TestWorkerRejectsPhoneDisappearingOrReconnectingUnderPoolLock(t *testing.T)
 			wErrCh := make(chan error, 1)
 			go func() {
 				_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+					HostDriver:        androidhost.Driver{},
 					Transport:         lend.TransportRelay,
 					StateDir:          stateDir,
 					ConfiguredBrokers: []string{brokerURL},
@@ -1478,6 +1496,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 	wDone := make(chan wRes, 1)
 	go func() {
 		r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1494,7 +1513,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 	defer rs.Close()
 	defer tr.Close()
 	info := <-activated
@@ -1556,6 +1575,7 @@ func TestWorkerRIDLockTimeoutPreservesInodeWithoutUnlink(t *testing.T) {
 	wDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:          androidhost.Driver{},
 			Transport:           lend.TransportRelay,
 			StateDir:            stateDir,
 			ConfiguredBrokers:   []string{brokerURL},
@@ -1655,6 +1675,7 @@ func TestWorkerPublishFailureUnblocksControlHandlerAndCleansPartialLease(t *test
 	done := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1787,6 +1808,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	wDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1801,7 +1823,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	}()
 
 	g := <-callerDone
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, tunnel.RemoteSessionOptions{})
+	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
 
 	// First op on approved transport 7 succeeds.
 	st1, err := rs.OpenService(ctx, "shell:echo ok")
@@ -1869,6 +1891,7 @@ func TestWorkerAnchorsOfferDualDeadlineBeforeOnRIDLocked(t *testing.T) {
 
 	var cleaned atomic.Bool
 	_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},

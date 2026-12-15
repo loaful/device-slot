@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/http"
@@ -112,12 +113,12 @@ func buildLendTunnelPair(
 	brokerURL string,
 	upstream adbbridge.UpstreamDialer,
 	hostCfg, callerCfg tunnel.MuxConfig,
-	hostOpts tunnel.HostSessionOptions,
-	callerOpts tunnel.RemoteSessionOptions,
+	hostOpts adbcap.HostSessionOptions,
+	callerOpts adbcap.RemoteSessionOptions,
 	hostNow func() time.Time,
 	hostMono func() time.Duration,
 	ttl time.Duration,
-) (*adbbridge.HostBridge, *tunnel.HostSession, *tunnel.RemoteSession, *tunnel.Ticket) {
+) (*adbbridge.HostBridge, *adbcap.HostSession, *adbcap.RemoteSession, *tunnel.Ticket) {
 	t.Helper()
 	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
 	if err != nil {
@@ -165,7 +166,7 @@ func buildLendTunnelPair(
 		RightsVersion: tunnel.LendRightsVersion,
 		Rights:        rights,
 		Capabilities: tunnel.Capabilities{
-			Profile:          prof,
+			Profile:          tunnel.Profile(prof),
 			DenyDevTools:     true,
 			NonRenewable:     true,
 			AllowScreen:      allowScreen,
@@ -192,7 +193,7 @@ func buildLendTunnelPair(
 			ExpiresAt:   time.Unix(tk.ExpiresAtUnix, 0).UTC(),
 			TransportID: 1,
 		},
-		Policy:             tk.Capabilities.ToPolicy(),
+		Policy:             adbcap.PolicyFor(tk.Capabilities),
 		DialUpstream:       upstream,
 		RevSocketRoot:      t.TempDir(),
 		DisableExpiryTimer: true,
@@ -257,8 +258,8 @@ func buildLendTunnelPair(
 		t.Fatalf("dial transports: host=%v caller=%v", hr.err, cr.err)
 	}
 
-	hs := tunnel.ServeHostSessionWithOptions(bridge, hr.tr, hostOpts)
-	rs := tunnel.NewRemoteSessionWithOptions(tk, cr.tr, callerOpts)
+	hs := adbcap.ServeHostSessionWithOptions(bridge, hr.tr, hostOpts)
+	rs := adbcap.NewRemoteSessionWithOptions(tk, cr.tr, callerOpts)
 	t.Cleanup(func() {
 		_ = rs.Close()
 		_ = hs.Revoke(envelope.CodeLeaseExpired)
@@ -267,12 +268,12 @@ func buildLendTunnelPair(
 }
 
 func TestCapabilitiesToPolicyDoesNotDefaultEmptyToFull(t *testing.T) {
-	pol := (tunnel.Capabilities{}).ToPolicy()
+	pol := adbcap.PolicyFor(tunnel.Capabilities{})
 	if pol.Profile != "" {
-		t.Fatalf("empty Capabilities.ToPolicy().Profile = %q, want empty", pol.Profile)
+		t.Fatalf("empty adbcap.PolicyFor(Capabilities{}).Profile = %q, want empty", pol.Profile)
 	}
 	if err := pol.AuthorizeDeviceService(context.Background(), "shell:id"); err == nil {
-		t.Fatalf("empty Capabilities.ToPolicy() allowed shell:id")
+		t.Fatalf("empty adbcap.PolicyFor(Capabilities{}) allowed shell:id")
 	}
 }
 
@@ -297,7 +298,7 @@ func TestHostEnforcesInfoAndDebugRightsAgainstCustomCaller(t *testing.T) {
 	t.Run("info_rights", func(t *testing.T) {
 		_, _, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsInfo, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		ctx := context.Background()
@@ -348,7 +349,7 @@ func TestHostEnforcesInfoAndDebugRightsAgainstCustomCaller(t *testing.T) {
 	t.Run("debug_rights_ceiling", func(t *testing.T) {
 		_, _, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		ctx := context.Background()
@@ -412,7 +413,7 @@ func TestEncryptedConnPerFrameSplitWallAndMonotonicDeadlines(t *testing.T) {
 			_, _, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 				tunnel.MuxConfig{Now: nowWall, CheckDeadline: hostDL.Check},
 				tunnel.MuxConfig{Now: nowWall, CheckDeadline: callerDL.Check},
-				tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+				adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 				nowWall, nowMono, ttl,
 			)
 			// Frame 1 succeeds while alive on both clocks.
@@ -476,7 +477,7 @@ func TestDataWebSocketPingDetectsHalfOpenDeadLink(t *testing.T) {
 	_, _, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 120 * time.Millisecond, DataAckTimeout: 200 * time.Millisecond}},
 		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 120 * time.Millisecond, DataAckTimeout: 200 * time.Millisecond}},
-		tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+		adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		nil, nil, 2*time.Minute,
 	)
 	time.Sleep(110 * time.Millisecond)
@@ -563,7 +564,7 @@ func TestDataWebSocketPingDetectsHalfOpenDeadLink(t *testing.T) {
 	_, _, rsFrozen, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, freezeBrokerURL, upstream.dialer(),
 		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 40 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
 		tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 40 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
-		tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+		adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		nil, nil, 2*time.Minute,
 	)
 	// Confirm tunnel works before half-open freeze.
@@ -604,7 +605,7 @@ func TestDataWebSocketPingDetectsHalfOpenDeadLink(t *testing.T) {
 		_, _, rsPart, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, pBrokerURL, upstream.dialer(),
 			tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
 			tunnel.MuxConfig{Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 30 * time.Millisecond, CtlAckTimeout: 80 * time.Millisecond, DataAckTimeout: 150 * time.Millisecond}},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		stPart, err := rsPart.OpenService(context.Background(), "shell:echo pre-partition")
@@ -645,17 +646,17 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 	t.Run("caller_released_no_deadlock", func(t *testing.T) {
 		relCh := make(chan tunnel.TerminalNotice, 1)
 		revokedCh := make(chan struct{})
-		var hs *tunnel.HostSession
+		var hs *adbcap.HostSession
 		_, hs, rs, tk := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{
+			adbcap.HostSessionOptions{
 				OnCallerReleased: func(n tunnel.TerminalNotice) {
 					relCh <- n
 					_ = hs.Revoke(envelope.CodeLeaseExpired)
 					close(revokedCh)
 				},
 			},
-			tunnel.RemoteSessionOptions{},
+			adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 
@@ -687,12 +688,12 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		relCh := make(chan tunnel.TerminalNotice, 1)
 		_, hs, rs, tk := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{
+			adbcap.HostSessionOptions{
 				OnCallerReleased: func(n tunnel.TerminalNotice) {
 					relCh <- n
 				},
 			},
-			tunnel.RemoteSessionOptions{},
+			adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		defer hs.Revoke(envelope.CodeLeaseExpired)
@@ -720,8 +721,8 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		revCh := make(chan tunnel.TerminalNotice, 1)
 		_, hs, rs, tk := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{},
-			tunnel.RemoteSessionOptions{
+			adbcap.HostSessionOptions{},
+			adbcap.RemoteSessionOptions{
 				OnOwnerRevoked: func(n tunnel.TerminalNotice) {
 					revCh <- n
 				},
@@ -759,7 +760,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 	t.Run("lost_terminal_frame_never_holds_slot", func(t *testing.T) {
 		_, hs, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		_ = rs.Close()
@@ -796,7 +797,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		sBrokerURL := "ws" + strings.TrimPrefix(sts.URL, "http") + "/slot"
 		bridge, hs, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, sBrokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		defer rs.Close()
@@ -835,13 +836,13 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		firstCh := make(chan struct{}, 2)
 		_, hs, rs, _ := buildLendTunnelPair(t, tunnel.LendRightsDebug, brokerURL, upstream.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{
+			adbcap.HostSessionOptions{
 				OnCallerReleased: func(tunnel.TerminalNotice) {
 					count.Add(1)
 					firstCh <- struct{}{}
 				},
 			},
-			tunnel.RemoteSessionOptions{},
+			adbcap.RemoteSessionOptions{},
 			nil, nil, 2*time.Minute,
 		)
 		defer hs.Revoke(envelope.CodeLeaseExpired)
@@ -929,7 +930,7 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 			CallerLabel:   tunnel.UnverifiedDisklessLabel,
 			Diskless:      true,
 			GrantDigest:   sum[:],
-			Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull, AllowForward: true, AllowReverse: true, NonRenewable: true},
+			Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, AllowForward: true, AllowReverse: true, NonRenewable: true},
 			IssuedAtUnix:  now.Unix(),
 			ExpiresAtUnix: now.Add(2 * time.Minute).Unix(),
 		}
@@ -988,11 +989,11 @@ func TestBidirectionalTerminalRPCsAndLostFrame(t *testing.T) {
 		defer bridge.Close()
 
 		var hostCB, callerCB atomic.Int32
-		hs := tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
+		hs := adbcap.ServeHostSessionWithOptions(bridge, hostTr, adbcap.HostSessionOptions{
 			OnCallerReleased: func(tunnel.TerminalNotice) { hostCB.Add(1) },
 		})
 		defer hs.Revoke(envelope.CodeLeaseExpired)
-		rs := tunnel.NewRemoteSessionWithOptions(tk, callerTr, tunnel.RemoteSessionOptions{
+		rs := adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(tunnel.TerminalNotice) { callerCB.Add(1) },
 		})
 		defer rs.Close()
@@ -1075,7 +1076,7 @@ func TestHandshakeEnforcesSplitDeadlineMidFlight(t *testing.T) {
 		CallerLabel:   tunnel.UnverifiedDisklessLabel,
 		Diskless:      true,
 		GrantDigest:   sum[:],
-		Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull, AllowForward: true, AllowReverse: true, NonRenewable: true},
+		Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, AllowForward: true, AllowReverse: true, NonRenewable: true},
 		IssuedAtUnix:  baseWall.Unix(),
 		ExpiresAtUnix: baseWall.Add(60 * time.Second).Unix(),
 	}

@@ -3,6 +3,7 @@ package lend_test
 import (
 	"context"
 	"errors"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"net"
 	"net/http"
 	"os"
@@ -235,6 +236,7 @@ func TestRunWorkerRefusesOwnInvitationBeforeBrokerDial(t *testing.T) {
 
 	dummyCfg := func(dir string) lend.WorkerConfig {
 		return lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          dir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
@@ -338,6 +340,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		}
 		defer ownerLock.Release()
 		_, errDup := lend.RunWorker(context.Background(), sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
@@ -396,6 +399,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		}
 		mkCfg := func() lend.WorkerConfig {
 			return lend.WorkerConfig{
+				HostDriver:              androidhost.Driver{},
 				StateDir:                t.TempDir(),
 				ConfiguredBrokers:       []string{brokerURL},
 				RateLimitMaxRetries:     2,
@@ -661,6 +665,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		errCh := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver:              androidhost.Driver{},
 				StateDir:                t.TempDir(),
 				ConfiguredBrokers:       []string{brokerURL},
 				RateLimitMaxRetries:     2,

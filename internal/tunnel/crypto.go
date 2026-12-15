@@ -18,6 +18,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -870,6 +871,7 @@ func handshakeHostFrame(
 	}
 	ec.isClient = false
 	ec.channel = channel
+	ec.hostPayload = !strings.Contains(channel, ChannelCtl)
 	ec.substreamMaster = keys.substreamMaster
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
@@ -963,6 +965,7 @@ type EncryptedConn struct {
 	fence         uint64
 	streamID      uint32
 	isClient      bool
+	hostPayload   bool // Host side of a data or screen lane (observed by ObserveHostPayloadWrites)
 	channel       string
 	checkFence    FenceCheck
 	checkDeadline DeadlineCheck
@@ -1128,7 +1131,13 @@ func (c *EncryptedConn) DeriveNamedSubstream(conn net.Conn, streamID uint32, dom
 	if c.isClient {
 		txKey, rxKey = c2h, h2c
 	}
-	return newEncryptedConn(newNetFrameConn(conn), c.leaseID, c.fence, streamID, txKey, rxKey, c.checkFence, c.checkDeadline)
+	sub, err := newEncryptedConn(newNetFrameConn(conn), c.leaseID, c.fence, streamID, txKey, rxKey, c.checkFence, c.checkDeadline)
+	if err != nil {
+		return nil, err
+	}
+	sub.isClient = c.isClient
+	sub.hostPayload = c.hostPayload
+	return sub, nil
 }
 
 func newEncryptedConn(
@@ -1239,6 +1248,11 @@ func (c *EncryptedConn) writeFrameLocked(ftype byte, payload []byte) error {
 	frame := c.txAEAD.Seal(hdr, nonce[:], payload, hdr)
 	c.txScratch = frame
 	c.lastTXSeq.Store(counter)
+	if c.hostPayload && ftype == frameTypeData && len(payload) > 0 {
+		if obs := hostPayloadObserver.Load(); obs != nil {
+			(*obs)(len(payload))
+		}
+	}
 	c.hookMu.RLock()
 	onTX := c.onTX
 	c.hookMu.RUnlock()
@@ -1582,4 +1596,16 @@ func ParseWireFrameHeader(raw []byte) (WireFrameHeader, error) {
 		Fence:     binary.BigEndian.Uint64(raw[14:22]),
 		LeaseID:   string(raw[24 : 24+lidLen]),
 	}, nil
+}
+
+var hostPayloadObserver atomic.Pointer[func(n int)]
+
+// ObserveHostPayloadWrites installs fn, called with the plaintext length of
+// every payload record the Host side of a data or screen lane is about to
+// send (after the record's gate checks passed), and returns a func that
+// removes it. It is a test seam for the Owner Stop barrier witness; nothing
+// in the shipped binary installs an observer.
+func ObserveHostPayloadWrites(fn func(n int)) (restore func()) {
+	hostPayloadObserver.Store(&fn)
+	return func() { hostPayloadObserver.CompareAndSwap(&fn, nil) }
 }

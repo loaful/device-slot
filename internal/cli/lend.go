@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"os"
 	"os/signal"
@@ -1064,6 +1065,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	ownerSTUN := cfg.EffectiveSTUN()
 	turnURI, turnCred := ownerTURNProviderFor(cfg)
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		StateDir:          stateDir,
 		ConfiguredBrokers: cfg.Brokers,
 		MaxTTL:            cfg.EffectiveMaxTTL(),

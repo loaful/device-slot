@@ -276,16 +276,14 @@ func (r *hxRouter) send(from, to *net.UDPAddr, payload []byte) {
 	}
 }
 
-// largeH2CAfter counts Host->Caller QUIC datagrams of payload size sent
-// strictly after ns (hxNow clock): the Host's carrier egress meter.
-func (r *hxRouter) largeH2CAfter(ns int64) (after, before int) {
+// largeH2CBetween counts Host->Caller QUIC datagrams of payload size sent
+// in (lo, hi] (hxNow clock): the Host's direct carrier egress meter.
+func (r *hxRouter) largeH2CBetween(lo, hi int64) (n int) {
 	r.egressMu.Lock()
 	defer r.egressMu.Unlock()
 	for _, v := range r.largeH2C {
-		if v > ns {
-			after++
-		} else {
-			before++
+		if v > lo && v <= hi {
+			n++
 		}
 	}
 	return

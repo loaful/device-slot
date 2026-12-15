@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,8 +25,11 @@ import (
 
 const (
 	controlRevokeTimeout = 6 * time.Second
-	controlProbeTimeout  = 250 * time.Millisecond
-	maxControlLineBytes  = 4096
+	// controlReuseTimeout bounds the second revoke phase: the holder's
+	// verified device cleanup after the access barrier.
+	controlReuseTimeout = 20 * time.Second
+	controlProbeTimeout = 250 * time.Millisecond
+	maxControlLineBytes = 4096
 )
 
 // probeUnixSocketDead returns true ONLY when dialing sockPath fails with
@@ -122,6 +126,7 @@ type ControlServer struct {
 	fence     uint64
 	onRevoke  func(reason envelope.Code) error
 	onReopen  func() (string, error)
+	reusable  atomic.Pointer[func(context.Context) error]
 	ln        net.Listener
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -177,6 +182,16 @@ func StartControlServerWithOptions(stateDir, leaseID string, fence uint64, opts 
 	cs.wg.Add(1)
 	go cs.acceptLoop()
 	return cs, nil
+}
+
+// SetAwaitReusable installs the second revoke phase: after the access
+// barrier (reply "ACCESS"), the revoke reply waits for fn, which returns
+// once the holder's device cleanup is verified (nil: the slot may be
+// reused) or failed (the slot stays parked), and before the holder takes
+// pool.lock. Call it before the lease record that names this socket is
+// published.
+func (c *ControlServer) SetAwaitReusable(fn func(context.Context) error) {
+	c.reusable.Store(&fn)
 }
 
 // SocketPath returns the bound control AF_UNIX socket path.
@@ -270,20 +285,45 @@ func (c *ControlServer) handleConn(conn net.Conn) {
 	if len(fields) >= 4 && fields[3] != "" {
 		reason = envelope.Code(fields[3])
 	}
-	if rerr := c.onRevoke(reason); rerr != nil {
-		ae := envelope.As(rerr)
+	writeErr := func(err error) {
+		ae := envelope.As(err)
 		msg := strings.ReplaceAll(strings.ReplaceAll(ae.Message, "\n", " "), "\r", " ")
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR %s %s\n", ae.Code, msg)
+	}
+	if rerr := c.onRevoke(reason); rerr != nil {
+		writeErr(rerr)
 		return
+	}
+	// Phase 1: the access barrier completed. Phase 2: the slot is reusable
+	// (verified cleanup), which every releasing consumer waits for.
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprintf(conn, "ACCESS\n")
+	if fn := c.reusable.Load(); fn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), controlReuseTimeout)
+		err := (*fn)(ctx)
+		cancel()
+		if err != nil {
+			writeErr(err)
+			return
+		}
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, _ = fmt.Fprintf(conn, "OK\n")
 }
 
 // RequestControlRevoke synchronously invokes a live scoped holder's revocation
-// barrier and device reverse cleanup via its AF_UNIX control socket.
+// barrier and device reverse cleanup via its AF_UNIX control socket. It
+// returns nil only once the holder reports the slot reusable (verified
+// cleanup), so a caller may release or reuse the slot afterwards.
 func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence uint64, reason envelope.Code) error {
+	return RequestControlRevokeAccess(ctx, stateDir, leaseID, fence, reason, nil)
+}
+
+// RequestControlRevokeAccess is RequestControlRevoke that also calls
+// onAccess as soon as the holder reports its access barrier complete
+// (before verified cleanup).
+func RequestControlRevokeAccess(ctx context.Context, stateDir, leaseID string, fence uint64, reason envelope.Code, onAccess func()) error {
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
 		return envelope.New(envelope.CodeInvalidInput, "invalid lease id %q", leaseID)
 	}
@@ -301,7 +341,7 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 		}
 		return err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, controlRevokeTimeout+controlReuseTimeout)
 	defer cancel()
 
 	var d net.Dialer
@@ -327,7 +367,8 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 			leaseID, err,
 		)
 	}
-	reply, err := bufio.NewReader(conn).ReadString('\n')
+	br := bufio.NewReader(io.LimitReader(conn, 2*maxControlLineBytes))
+	reply, err := br.ReadString('\n')
 	if err != nil {
 		return envelope.New(
 			envelope.CodeResourceLocked,
@@ -336,8 +377,32 @@ func RequestControlRevoke(ctx context.Context, stateDir, leaseID string, fence u
 		)
 	}
 	reply = strings.TrimSpace(reply)
+	accessed := false
+	if reply == "ACCESS" {
+		accessed = true
+		if onAccess != nil {
+			onAccess()
+		}
+		if reply, err = br.ReadString('\n'); err != nil {
+			return envelope.New(
+				envelope.CodeResourceLocked,
+				"live scoped lease %s revoked access but did not confirm verified cleanup: %v",
+				leaseID, err,
+			).WithDetails(map[string]any{"lease_id": leaseID, "fence": fence, "access_revoked": true})
+		}
+		reply = strings.TrimSpace(reply)
+	}
 	if reply == "OK" {
 		return nil
+	}
+	if rest, ok := strings.CutPrefix(reply, "ERR "); ok && accessed {
+		codeStr, detail, _ := strings.Cut(rest, " ")
+		code := envelope.Code(codeStr)
+		if code == "" {
+			code = envelope.CodeInternal
+		}
+		return envelope.New(code, "access revoked; %s", strings.TrimSpace(detail)).
+			WithDetails(map[string]any{"lease_id": leaseID, "fence": fence, "access_revoked": true})
 	}
 	if rest, ok := strings.CutPrefix(reply, "ERR "); ok {
 		codeStr, detail, _ := strings.Cut(rest, " ")

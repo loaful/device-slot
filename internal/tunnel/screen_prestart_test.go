@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"slices"
 	"strings"
@@ -23,13 +24,13 @@ import (
 // prestartPair is one relay lease with screen capability whose host screen
 // options and host-side screen-channel dialer are supplied by the test.
 type prestartPair struct {
-	hs *tunnel.HostSession
-	rs *tunnel.RemoteSession
+	hs *adbcap.HostSession
+	rs *adbcap.RemoteSession
 }
 
 func startPrestartPair(
 	t *testing.T,
-	screenOpts func(o *tunnel.HostSessionOptions),
+	screenOpts func(o *adbcap.HostSessionOptions),
 	hostScreenDialWrap func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer,
 ) prestartPair {
 	t.Helper()
@@ -63,7 +64,7 @@ func startPrestartPair(
 		RightsVersion: tunnel.LendRightsVersion,
 		Rights:        tunnel.LendRightsDebug,
 		Capabilities: tunnel.Capabilities{
-			Profile:          adbproto.ProfileFull,
+			Profile:          tunnel.ProfileFull,
 			DenyDevTools:     true,
 			NonRenewable:     true,
 			AllowScreen:      true,
@@ -90,7 +91,7 @@ func startPrestartPair(
 			ExpiresAt:   now.Add(15 * time.Minute),
 			TransportID: 1,
 		},
-		Policy:             tk.Capabilities.ToPolicy(),
+		Policy:             adbcap.PolicyFor(tk.Capabilities),
 		DialUpstream:       up.dialer(),
 		RevSocketRoot:      t.TempDir(),
 		DisableExpiryTimer: true,
@@ -146,15 +147,15 @@ func startPrestartPair(
 	if hostScreenDialWrap != nil {
 		hostScreenDialer = hostScreenDialWrap(dialer)
 	}
-	opts := tunnel.HostSessionOptions{
+	opts := adbcap.HostSessionOptions{
 		AllowScreen:     true,
 		ScreenRights:    tk.Rights,
 		HostAuth:        &hostAuth,
 		RelayDataDialer: hostScreenDialer,
 	}
 	screenOpts(&opts)
-	hs := tunnel.ServeHostSessionWithOptions(bridge, hr.sess, opts)
-	rs := tunnel.NewRemoteSessionWithOptions(tk, cr.sess, tunnel.RemoteSessionOptions{
+	hs := adbcap.ServeHostSessionWithOptions(bridge, hr.sess, opts)
+	rs := adbcap.NewRemoteSessionWithOptions(tk, cr.sess, adbcap.RemoteSessionOptions{
 		CallerAuth:      &callerAuth,
 		RelayDataDialer: dialer,
 	})
@@ -209,7 +210,7 @@ func serveReady(lane *tunnel.ScreenLane) {
 
 // openUntilReady returns the caller-observed time from open_screen to the
 // first host byte on the screen lane.
-func openUntilReady(t *testing.T, rs *tunnel.RemoteSession) time.Duration {
+func openUntilReady(t *testing.T, rs *adbcap.RemoteSession) time.Duration {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -242,7 +243,7 @@ func TestScreenPrepareOverlapsLaneDial(t *testing.T) {
 		prepDelay = 300 * time.Millisecond
 		runs      = 5
 	)
-	legacy := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+	legacy := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 		o.ScreenHandler = func(ctx context.Context, lane *tunnel.ScreenLane, _ *tunnel.ScreenBudget) error {
 			if err := sleepCtx(ctx, prepDelay); err != nil {
 				return err
@@ -253,7 +254,7 @@ func TestScreenPrepareOverlapsLaneDial(t *testing.T) {
 	}, delayHostScreenDial(dialDelay))
 
 	var handled atomic.Int32
-	overlapped := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+	overlapped := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 		o.ScreenPrepare = func(ctx context.Context, info tunnel.ScreenOpenInfo) (any, func(), error) {
 			if !info.IsRelay() || info.Gen == 0 || info.MaxFPS == 0 {
 				return nil, nil, errors.New("ScreenOpenInfo missing admitted generation fields")
@@ -322,7 +323,7 @@ func (p *prepareProbe) snapshot(gen uint32) (started bool, aborts int, handled b
 
 // install wires the probe into opts. prepare decides each gen's outcome;
 // abortGate, when non-nil, holds every abort until it is closed.
-func (p *prepareProbe) install(o *tunnel.HostSessionOptions, prepare func(ctx context.Context, gen uint32) error, abortGate <-chan struct{}) {
+func (p *prepareProbe) install(o *adbcap.HostSessionOptions, prepare func(ctx context.Context, gen uint32) error, abortGate <-chan struct{}) {
 	o.ScreenPrepare = func(ctx context.Context, info tunnel.ScreenOpenInfo) (any, func(), error) {
 		p.mu.Lock()
 		p.started[info.Gen] = time.Now()
@@ -371,7 +372,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 		gate := make(chan struct{})
 		var failDial atomic.Bool
 		failDial.Store(true)
-		pair := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+		pair := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 			probe.install(o, func(context.Context, uint32) error { return nil }, gate)
 		}, func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 			return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
@@ -430,7 +431,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 
 	t.Run("prepare_failure_reported_through_handler", func(t *testing.T) {
 		probe := newPrepareProbe()
-		pair := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+		pair := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 			probe.install(o, func(context.Context, uint32) error {
 				return envelope.New(envelope.CodeSlotOffline, "simulated scrcpy-server launch failure")
 			}, nil)
@@ -454,7 +455,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 
 	t.Run("revoke_after_prepare_aborts_before_barrier_returns", func(t *testing.T) {
 		probe := newPrepareProbe()
-		pair := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+		pair := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 			probe.install(o, func(context.Context, uint32) error { return nil }, nil)
 		}, delayHostScreenDial(-1))
 		openDone := make(chan error, 1)
@@ -486,7 +487,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 
 	t.Run("revoke_cancels_inflight_prepare", func(t *testing.T) {
 		probe := newPrepareProbe()
-		pair := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+		pair := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 			probe.install(o, func(ctx context.Context, _ uint32) error {
 				<-ctx.Done()
 				return ctx.Err()
@@ -526,7 +527,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 
 	t.Run("prepare_without_handler_keeps_screen_handler", func(t *testing.T) {
 		var legacyServed atomic.Bool
-		pair := startPrestartPair(t, func(o *tunnel.HostSessionOptions) {
+		pair := startPrestartPair(t, func(o *adbcap.HostSessionOptions) {
 			o.ScreenPrepare = func(context.Context, tunnel.ScreenOpenInfo) (any, func(), error) {
 				t.Error("ScreenPrepare must stay unused without ScreenPreparedHandler")
 				return nil, nil, nil

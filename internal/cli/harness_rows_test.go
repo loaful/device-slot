@@ -228,9 +228,19 @@ func TestHarnessX3PinFailureNeverFallsBack(t *testing.T) {
 	}
 }
 
+// hxR1AccessBound is the Owner Stop click-to-access SLO (spec §10.5).
+const hxR1AccessBound = 500 * time.Millisecond
+
 // hxR1Witness prefixes every post-barrier violation line, so a mutation run
 // is killed only by this witness, not by an unrelated failure.
 const hxR1Witness = "R1-WITNESS"
+
+// Every R1 run makes device screen cleanup and the Owner's lend_active
+// event slow (review S2-1, S2-2): neither may sit on the access barrier.
+const (
+	hxR1SlowCleanup     = 750 * time.Millisecond
+	hxR1SlowActiveEvent = time.Second
+)
 
 // TestHarnessR1OwnerStop drives Owner Stop through the per-lease control
 // socket, anchored in each run to a boundary observed in that run: the
@@ -246,9 +256,9 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	n := hxRuns(6, 1000)
+	n := hxRuns(10, 1000)
 	hxReport(t, fmt.Sprintf("\n### Row R1 (%s)\n\n"+
-		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | egress_after | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|",
 		time.Now().UTC().Format(time.RFC3339)))
 	rng := mrand.New(mrand.NewSource(42))
 	type pair struct{ entry, loss string }
@@ -262,7 +272,16 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 		sc.Workload = true
 		sc.TapEvery = 20 * time.Millisecond
 		sc.Window = 2 * time.Second
-		plan := &hxStopPlan{Entry: [...]string{"handshake", "commit", "active"}[i%3], Blackhole: (i/3)%2 == 1}
+		// Entries cycle over the direct boundaries, an active Stop on a
+		// forced-relay lease (review S2-4: the barrier on RelayCarrier), and
+		// a Stop while the Host's screen is still starting (review S2-1).
+		entry := [...]string{"handshake", "commit", "active", "relay-active", "screen_startup"}[i%5]
+		plan := &hxStopPlan{Entry: entry, Blackhole: (i/5)%2 == 1,
+			SlowCleanup: hxR1SlowCleanup, SlowActiveEvent: hxR1SlowActiveEvent}
+		if entry == "relay-active" {
+			plan.Entry = "active"
+			sc.Transport = lend.TransportRelay
+		}
 		switch plan.Entry {
 		case "handshake":
 			plan.Offset = time.Duration(rng.Int63n(int64(2 * time.Millisecond)))
@@ -279,14 +298,14 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 		}
 		t0 := time.Now()
 		r := runHX(t, sc)
-		k := pair{plan.Entry, loss}
+		k := pair{entry, loss}
 		runs[k]++
 		if r.StopHit == plan.Entry {
 			hits[k]++
 		}
-		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %s |", i, plan.Entry, orDash(r.StopHit), loss,
+		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %s |", i, entry, orDash(r.StopHit), loss,
 			orDash(r.Outcome), hxMS(r.StopAfterClick), hxMS(r.StopClickToDone), r.PreBarrier, r.PostBarrier,
-			r.HeldChunks, r.LateStale, r.EgressAfter, orDash(r.StopErr+r.CallerErr)))
+			r.HeldChunks, r.LateStale, orDash(r.StopErr+r.CallerErr)))
 		t.Logf("R1 run %d took %s (caller_exit=%d owner_exit=%d cause=%s setup_err=%q)", i, time.Since(t0).Round(time.Millisecond),
 			r.CallerExitCode, r.OwnerExitCode, orDash(r.OwnerCause), r.SetupErr)
 		if !r.StopIssued {
@@ -316,17 +335,26 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 // error; in an active run every positive control fired before it (the
 // Caller reached each sink, independent admissions arrived, and the held
 // witness captured pre-Stop payload), so a zero after it is meaningful; and
-// nothing Caller-driven reaches a sink after it. The <=500 ms bound is
-// recorded here and gated by the Slice that adds the Stop barrier.
+// nothing Caller-driven reaches a sink after it; and the Stop request is
+// acknowledged within hxR1AccessBound at 0% and 100% loss (spec §10.5).
 func hxCheckR1(t *testing.T, i int, entry string, r hxResult) {
 	t.Helper()
 	if r.StopErr != "" {
 		t.Errorf("run %d: Owner Stop failed: %s", i, r.StopErr)
 	}
+	// The Owner Stop wins every R1 run (the Caller releases only after the
+	// acknowledgement), so the Owner's history must attribute the end to it
+	// (review S2-6).
+	if r.Committed && r.OwnerCause != "owner_revoked" {
+		t.Errorf("run %d entry=%s: owner history cause = %q, want owner_revoked", i, entry, r.OwnerCause)
+	}
+	if r.StopClickToDone > hxR1AccessBound {
+		t.Errorf("run %d entry=%s: click to access revoked took %s, want <= %s", i, entry, r.StopClickToDone, hxR1AccessBound)
+	}
 	if entry == "active" {
 		p := r.PreBarrier
 		if r.Outcome != "active_revoked" || p.Admissions == 0 || p.Pings == 0 || p.Writes == 0 || p.Reads == 0 ||
-			p.FramesDelivered == 0 || p.LinesDelivered == 0 || r.HeldChunks == 0 {
+			p.FramesDelivered == 0 || p.LinesDelivered == 0 || p.HostSends == 0 || r.HeldChunks == 0 {
 			t.Errorf("run %d: positive control empty before the barrier: outcome=%s %s held_chunks=%d", i, r.Outcome, p, r.HeldChunks)
 		}
 	}

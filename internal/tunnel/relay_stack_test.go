@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/http"
@@ -520,9 +521,9 @@ func dialRelayTestPair(
 	brokerURL string,
 	upstream adbbridge.UpstreamDialer,
 	hostCfg, callerCfg tunnel.MuxConfig,
-	hostOpts tunnel.HostSessionOptions,
-	callerOpts tunnel.RemoteSessionOptions,
-) (*adbbridge.HostBridge, *tunnel.Session, *tunnel.Session, *tunnel.HostSession, *tunnel.RemoteSession, *tunnel.Ticket) {
+	hostOpts adbcap.HostSessionOptions,
+	callerOpts adbcap.RemoteSessionOptions,
+) (*adbbridge.HostBridge, *tunnel.Session, *tunnel.Session, *adbcap.HostSession, *adbcap.RemoteSession, *tunnel.Ticket) {
 	t.Helper()
 	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
 	if err != nil {
@@ -551,7 +552,7 @@ func dialRelayTestPair(
 		RightsVersion: tunnel.LendRightsVersion,
 		Rights:        tunnel.LendRightsDebug,
 		Capabilities: tunnel.Capabilities{
-			Profile:          adbproto.ProfileFull,
+			Profile:          tunnel.ProfileFull,
 			DenyDevTools:     true,
 			NonRenewable:     true,
 			AllowScreen:      true,
@@ -578,7 +579,7 @@ func dialRelayTestPair(
 			ExpiresAt:   now.Add(15 * time.Minute),
 			TransportID: 1,
 		},
-		Policy:             tk.Capabilities.ToPolicy(),
+		Policy:             adbcap.PolicyFor(tk.Capabilities),
 		DialUpstream:       upstream,
 		RevSocketRoot:      t.TempDir(),
 		DisableExpiryTimer: true,
@@ -641,8 +642,8 @@ func dialRelayTestPair(
 		t.Fatalf("dial relay pair: host=%v caller=%v", hr.err, cr.err)
 	}
 
-	hs := tunnel.ServeHostSessionWithOptions(bridge, hr.sess, hostOpts)
-	rs := tunnel.NewRemoteSessionWithOptions(tk, cr.sess, callerOpts)
+	hs := adbcap.ServeHostSessionWithOptions(bridge, hr.sess, hostOpts)
+	rs := adbcap.NewRemoteSessionWithOptions(tk, cr.sess, callerOpts)
 	t.Cleanup(func() {
 		_ = rs.Close()
 		_ = hs.Revoke(envelope.CodeLeaseExpired)
@@ -654,7 +655,7 @@ func dialRelayTestPair(
 // uploadADBSyncShaped streams totalBytes in 65,544 B adb-sync-shaped chunks,
 // calls CloseWrite() twice (proving idempotency), and verifies the device's
 // OKAY <sha256> <bytes> reply after half-close.
-func uploadADBSyncShaped(t *testing.T, rs *tunnel.RemoteSession, totalBytes int64) (string, time.Duration) {
+func uploadADBSyncShaped(t *testing.T, rs *adbcap.RemoteSession, totalBytes int64) (string, time.Duration) {
 	t.Helper()
 	const chunkSize = 65544 // 8-byte adb sync DATA header + 64 KiB payload
 	unit := make([]byte, 512*1024)
@@ -730,7 +731,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, _, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		var stallWG sync.WaitGroup
 		stallDone := make(chan struct{})
@@ -772,7 +773,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, _, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 
 		const bulkBytes int64 = 6 * 1024 * 1024 // ~22 s at 270 KiB/s (24x stream window)
@@ -852,7 +853,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, hSess, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		st, err := rs.OpenService(context.Background(), "shell:echo pre-blackhole")
 		if err != nil {
@@ -900,7 +901,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, _, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		st, err := rs.OpenService(context.Background(), "shell:echo pre-drop")
 		if err != nil {
@@ -941,7 +942,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up.pauseSignal = make(chan struct{})
 		_, _, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 
 		// Write 512 KiB (> 256 KiB MaxStreamBuffer) so caller smux blocks on flow
@@ -994,7 +995,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, _, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 
 		done := make(chan struct{})
@@ -1035,8 +1036,8 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		revCh := make(chan tunnel.TerminalNotice, 1)
 		bridge1, _, _, hs1, rs1, _ := dialRelayTestPair(t, relay1.BrokerURL(), up1.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{},
-			tunnel.RemoteSessionOptions{OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n }},
+			adbcap.HostSessionOptions{},
+			adbcap.RemoteSessionOptions{OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n }},
 		)
 
 		// Saturate data lane at 270 KiB/s.
@@ -1097,8 +1098,8 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		relCh := make(chan tunnel.TerminalNotice, 1)
 		_, _, _, _, rs2, _ := dialRelayTestPair(t, relay2.BrokerURL(), up2.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{OnCallerReleased: func(n tunnel.TerminalNotice) { relCh <- n }},
-			tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{OnCallerReleased: func(n tunnel.TerminalNotice) { relCh <- n }},
+			adbcap.RemoteSessionOptions{},
 		)
 		sat2, err := rs2.OpenService(context.Background(), "abb_exec:package\x00install")
 		if err != nil {
@@ -1167,7 +1168,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 			TrustMode:     "shared_uid",
 			RightsVersion: tunnel.LendRightsVersion,
 			Rights:        tunnel.LendRightsDebug,
-			Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
+			Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
 			HostPubKey:    hostPub,
 			HostEphPubKey: hostEph.PublicKey().Bytes(),
 			CallerPubKey:  callerEph.PublicKey().Bytes(),
@@ -1181,7 +1182,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		}
 		bridge, err := adbbridge.New(adbbridge.Config{
 			Meta:               adbbridge.LeaseMeta{LeaseID: tk.LeaseID, Slot: tk.Slot, Serial: tk.Serial, Fence: tk.Fence, Profile: adbproto.ProfileFull, ExpiresAt: now.Add(5 * time.Minute), TransportID: 1},
-			Policy:             tk.Capabilities.ToPolicy(),
+			Policy:             adbcap.PolicyFor(tk.Capabilities),
 			DialUpstream:       up.dialer(),
 			RevSocketRoot:      t.TempDir(),
 			DisableExpiryTimer: true,
@@ -1235,7 +1236,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		if hr.err != nil {
 			t.Fatalf("DialHostTransport: %v", hr.err)
 		}
-		hs := tunnel.ServeHostSession(bridge, hr.s)
+		hs := adbcap.ServeHostSession(bridge, hr.s)
 		defer hs.Close()
 
 		// Wrap caller ctl lane in a minimal Session? Even cleaner: keep lanes.Data
@@ -1326,7 +1327,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, hSess, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		st, err := rs.OpenService(context.Background(), "shell:echo pre-data-drop")
 		if err != nil {
@@ -1387,7 +1388,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 			TrustMode:     "shared_uid",
 			RightsVersion: tunnel.LendRightsVersion,
 			Rights:        tunnel.LendRightsDebug,
-			Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
+			Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
 			HostPubKey:    hostPub,
 			HostEphPubKey: hostEph.PublicKey().Bytes(),
 			CallerPubKey:  callerEph.PublicKey().Bytes(),
@@ -1403,7 +1404,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		defer close(up.pauseSignal)
 		bridge, err := adbbridge.New(adbbridge.Config{
 			Meta:               adbbridge.LeaseMeta{LeaseID: tk.LeaseID, Slot: tk.Slot, Serial: tk.Serial, Fence: tk.Fence, Profile: adbproto.ProfileFull, ExpiresAt: now.Add(5 * time.Minute), TransportID: 1},
-			Policy:             tk.Capabilities.ToPolicy(),
+			Policy:             adbcap.PolicyFor(tk.Capabilities),
 			DialUpstream:       up.dialer(),
 			RevSocketRoot:      t.TempDir(),
 			DisableExpiryTimer: true,
@@ -1527,7 +1528,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, _, cSess, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		const numBulks = 4
 		const eachBytes int64 = 512 * 1024 // 4 * 512 KiB = 2 MiB (~7.6 s at 270 KiB/s)
@@ -1618,7 +1619,7 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, hSess, cSess, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{RequireCommit: true}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{RequireCommit: true}, adbcap.RemoteSessionOptions{},
 		)
 		// Before Commit: OpenService MUST fail with guard_refused.
 		if st, err := rs.OpenService(context.Background(), "shell:echo pre-commit"); err == nil {
@@ -1676,12 +1677,12 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		defer close(blockAsync)
 		_, _, _, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{
+			adbcap.HostSessionOptions{
 				OnCallerReleased: func(tunnel.TerminalNotice) {
 					<-blockAsync // intentionally stall async handler
 				},
 			},
-			tunnel.RemoteSessionOptions{},
+			adbcap.RemoteSessionOptions{},
 		)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1718,7 +1719,7 @@ func TestSessionUnitContracts(t *testing.T) {
 			Diskless: true, Executor: "lend", TrustMode: "shared_uid",
 			CallerLabel:   tunnel.UnverifiedRemoteCallerLabel,
 			RightsVersion: tunnel.LendRightsVersion, Rights: tunnel.LendRightsDebug,
-			Capabilities: tunnel.Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
+			Capabilities: tunnel.Capabilities{Profile: tunnel.ProfileFull, DenyDevTools: true, NonRenewable: true, AllowScreen: true, AllowScreenInput: true},
 			HostPubKey:   hostPub, HostEphPubKey: hostEph.PublicKey().Bytes(),
 			CallerPubKey: callerEph.PublicKey().Bytes(), GrantDigest: digest[:],
 			IssuedAtUnix: now.Unix(), ExpiresAtUnix: now.Add(time.Minute).Unix(),
@@ -1776,7 +1777,7 @@ func TestSessionUnitContracts(t *testing.T) {
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
 		_, hSess, cSess, _, _, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		committed := make(chan struct {
 			p tunnel.PathKind
@@ -1852,7 +1853,7 @@ func TestWranglerDevRelayMeasurement(t *testing.T) {
 	t.Run("64MiB_upload_and_frames_per_MiB", func(t *testing.T) {
 		_, hSess, cSess, hs, rs, _ := dialRelayTestPair(t, brokerURL, up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		commitCtx, commitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := cSess.SendCommit(commitCtx, tunnel.PathRelay, 1); err != nil {
@@ -1896,7 +1897,7 @@ func TestWranglerDevRelayMeasurement(t *testing.T) {
 	t.Run("concurrent_shell_during_upload", func(t *testing.T) {
 		_, _, cSess, _, rs, _ := dialRelayTestPair(t, brokerURL, up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		commitCtx, commitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := cSess.SendCommit(commitCtx, tunnel.PathRelay, 1); err != nil {
@@ -1944,8 +1945,8 @@ func TestWranglerDevRelayMeasurement(t *testing.T) {
 		relCh := make(chan tunnel.TerminalNotice, 1)
 		_, _, cSess, hs, rs, _ := dialRelayTestPair(t, brokerURL, up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{OnCallerReleased: func(n tunnel.TerminalNotice) { relCh <- n }},
-			tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{OnCallerReleased: func(n tunnel.TerminalNotice) { relCh <- n }},
+			adbcap.RemoteSessionOptions{},
 		)
 		commitCtx, commitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := cSess.SendCommit(commitCtx, tunnel.PathRelay, 1); err != nil {
@@ -1969,7 +1970,7 @@ func TestWranglerDevRelayMeasurement(t *testing.T) {
 		// Abrupt host close without terminal notice -> caller observes close promptly.
 		_, _, cSess2, hs2, rs2, _ := dialRelayTestPair(t, brokerURL, up.dialer(),
 			tunnel.MuxConfig{}, tunnel.MuxConfig{},
-			tunnel.HostSessionOptions{}, tunnel.RemoteSessionOptions{},
+			adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
 		)
 		commitCtx2, commitCancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := cSess2.SendCommit(commitCtx2, tunnel.PathRelay, 1); err != nil {

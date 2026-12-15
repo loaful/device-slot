@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,19 +19,20 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/loaful/device-slot/internal/adbbridge"
-	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/sanitize"
-	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
 	defaultWorkerDataDialTimeout = tunnel.DefaultRelayDialTimeout
-	defaultTerminalNoticeTimeout = 1 * time.Second
+	// defaultTerminalNoticeTimeout bounds the post-barrier owner_revoked ack
+	// wait (v0.9.0 spec §10.3: <=250 ms, never before the access barrier).
+	defaultTerminalNoticeTimeout = 250 * time.Millisecond
 	defaultPhoneVerifyTimeout    = 2 * time.Second
 	deadlinePollInterval         = 100 * time.Millisecond
 	poolReleaseRetryAttempts     = 2
@@ -210,11 +212,15 @@ type WorkerConfig struct {
 	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
 	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
-	DialUpstream      adbbridge.UpstreamDialer
-	StartControl      ControlStarter
-	Presenter         Presenter
-	HTTPClient        *http.Client
-	OwnerName         string
+	DialUpstream      func(ctx context.Context) (net.Conn, error)
+	// HostDriver opens device access and serves the granted capabilities
+	// (internal/androidhost for Android physical devices, wired by
+	// internal/cli). Required.
+	HostDriver   hostcap.Driver
+	StartControl ControlStarter
+	Presenter    Presenter
+	HTTPClient   *http.Client
+	OwnerName    string
 
 	Now                    func() time.Time
 	NowMono                func() time.Duration
@@ -426,6 +432,9 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	if cfg.DialUpstream == nil {
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires an upstream adb dialer")
 	}
+	if cfg.HostDriver == nil {
+		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires a host driver")
+	}
 	if cfg.StartControl == nil {
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires a control socket starter")
 	}
@@ -545,10 +554,10 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		default:
 		}
 	}
-	barrierDone := make(chan struct{})
-	var closeBarrierOnce sync.Once
-	closeBarrier := func() { closeBarrierOnce.Do(func() { close(barrierDone) }) }
-	var barrierErr error
+	// The lease's delivery gate exists before the control socket, so a Stop
+	// at handler arrival sets the tombstone and runs the access barrier
+	// itself (v0.9.0 spec §10.1), whatever the supervisor is blocked on.
+	lgate := newLeaseGate()
 	var inPreGrant atomic.Bool
 	inPreGrant.Store(true)
 
@@ -560,11 +569,11 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			detail = "lease deadline reached"
 		}
 		signalTerm(termSignal{cause: cause, detail: detail, code: reason})
+		lgate.recordStopCause(tunnel.CloseCause(cause))
 		if inPreGrant.Load() {
 			cancelPreGrant()
 		}
-		<-barrierDone
-		return barrierErr
+		return lgate.Revoke(reason)
 	}
 
 	var granted *reservedGrant
@@ -678,7 +687,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				pctx, cfg.StateDir, sel.Serial, expectedTransportID, callerFP, inv.BrokerURL,
 				sel.Rights, caps.Profile, sel.TTL, cfg.poolLockTimeout(),
 				cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
-				cfg.DiscoverDevices, cfg.StartControl, onControlRevoke, closeBarrier,
+				cfg.DiscoverDevices, lgate.controlStarter(cfg.StartControl), onControlRevoke,
 				false, false, "lend", "lend:",
 			)
 			if rerr != nil {
@@ -686,7 +695,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			}
 
 			rollbackLease := func(reason string) error {
-				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", caps.Profile, reason, closeBarrier)
+				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", caps.Profile, reason)
 			}
 
 			ttlSec := int(sel.TTL / time.Second)
@@ -774,7 +783,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 	// Step 5: Post-Accept live lend phase sharing the EXACT issuance-anchored
 	// DualDeadline (S2-1) and pre-bound ControlServer.
-	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, nil, granted, termCh, signalTerm, closeBarrier, &barrierErr, "lend", "lend-local", cfg.ownerName(), "lend_ended", nil)
+	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, nil, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended", nil)
 }
 
 func serveGrantedHostSession(
@@ -782,36 +791,27 @@ func serveGrantedHostSession(
 	brokerURL, callerFP string, expectedCallerPub ed25519.PublicKey,
 	bootResIn *BootstrapResult, dialBoot func(context.Context, tunnel.DataChannelDialer) (*BootstrapResult, error),
 	granted *reservedGrant, termCh <-chan termSignal, signalTerm func(termSignal),
-	closeBarrier func(), barrierErr *error,
+	lgate *leaseGate,
 	auditExecutor, auditHostID, auditApprover, auditEndedEvent string,
 	onBeforeDial func() error,
 ) (WorkerResult, error) {
 	tk := granted.grant.Ticket
-	pol := tk.Capabilities.ToPolicy()
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
 
-	bridge, err := adbbridge.New(adbbridge.Config{
-		Meta: adbbridge.LeaseMeta{
-			LeaseID:     tk.LeaseID,
-			Slot:        tk.Slot,
-			Serial:      tk.Serial,
-			Fence:       tk.Fence,
-			Profile:     pol.Profile,
-			ExpiresAt:   granted.expiresWall,
-			DeviceProps: granted.deviceProps,
-		},
-		Policy:                      pol,
+	bridge, err := cfg.HostDriver.OpenDevice(hostcap.DeviceSpec{
+		Ticket:                      tk,
+		ExpiresAt:                   granted.expiresWall,
+		DeviceProps:                 granted.deviceProps,
 		DialUpstream:                cfg.DialUpstream,
+		ExpectedUpstreamTransportID: granted.transportID,
+		StateDir:                    cfg.StateDir,
 		RevSocketRoot:               store.RevSocketDir(cfg.StateDir),
 		Now:                         cfg.now,
 		NowMono:                     cfg.NowMono,
 		CheckDeadline:               leaseDL.Check,
-		ExpectedUpstreamTransportID: granted.transportID,
-		DisableExpiryTimer:          true, // owned by this worker's single-cause supervisor
 	})
 	if err != nil {
-		closeBarrier()
 		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
 		_ = ctlSrv.Close()
 		if relErr != nil {
@@ -820,10 +820,34 @@ func serveGrantedHostSession(
 		return WorkerResult{}, err
 	}
 
+	// The lease's delivery gate (v0.9.0 spec §6.2): its predicate is now
+	// the device access's liveness, and the device access is its first
+	// sink, so a Stop before any capability is served still revokes it
+	// through the one barrier. A Stop that already passed the barrier
+	// snapshot refuses the sink: revoke the device here and serve nothing.
+	ctlGenCheck := func(leaseID string, fence uint64) error {
+		if leaseID != tk.LeaseID || fence != tk.Fence {
+			return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
+		}
+		return nil
+	}
+	gate := lgate.Gate
+	lgate.dev.Store(&bridge)
+	stoppedBeforeServe := false
+	if serr := gate.RegisterSink(session.Sink{Name: "device", Abort: bridge.Revoke}); serr != nil {
+		_ = bridge.Revoke(envelope.As(serr).Code)
+		stoppedBeforeServe = true
+	}
+	gateFenceCheck := func(leaseID string, fence uint64) error {
+		if err := ctlGenCheck(leaseID, fence); err != nil {
+			return err
+		}
+		return gate.CheckActive()
+	}
+
 	dataDialer, err := NewLendDataDialer(brokerURL, granted.grant.DataRouteID, cfg.HTTPClient)
 	if err != nil {
-		*barrierErr = bridge.Revoke(envelope.CodeInternal)
-		closeBarrier()
+		_ = gate.Revoke(envelope.CodeInternal)
 		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
 		_ = ctlSrv.Close()
 		_ = bridge.Close()
@@ -833,9 +857,19 @@ func serveGrantedHostSession(
 		return WorkerResult{}, err
 	}
 
-	var hs *tunnel.HostSession
+	var hs hostcap.Session
+	var host *session.Host
 	var chosen termSignal
 	var hasChosen bool
+	if stoppedBeforeServe {
+		chosen = termSignal{cause: CauseOwnerRevoked, detail: "stopped before serving", code: envelope.CodePreempted}
+		select {
+		case sig := <-termCh:
+			chosen = sig
+		default:
+		}
+		hasChosen = true
+	}
 	var dialPhase tunnel.ClosePhase = tunnel.PhaseRelayDial
 	var dialFallback tunnel.FallbackReason
 	var dialOwnerAttr *tunnel.PathAttribution
@@ -914,12 +948,6 @@ func serveGrantedHostSession(
 			}
 		}
 
-		ctlGenCheck := func(leaseID string, fence uint64) error {
-			if leaseID != tk.LeaseID || fence != tk.Fence {
-				return envelope.New(envelope.CodeFenceMismatch, "frame generation (%s,%d) does not match active (%s,%d)", leaseID, fence, tk.LeaseID, tk.Fence)
-			}
-			return nil
-		}
 		wdCfg := cfg.Watchdog
 		if wdCfg.NowMono == nil {
 			wdCfg.NowMono = cfg.NowMono
@@ -951,16 +979,11 @@ func serveGrantedHostSession(
 				RelayDialTimeout:       cfg.dataDialTimeout(),
 				LeaseDL:                leaseDL,
 				CtlDL:                  ctlDL,
-				CheckFence: func(leaseID string, fence uint64) error {
-					if err := ctlGenCheck(leaseID, fence); err != nil {
-						return err
-					}
-					return bridge.CheckActive()
-				},
-				CtlCheckFence: ctlGenCheck,
-				Watchdog:      wdCfg,
-				Now:           cfg.now,
-				NowMono:       cfg.NowMono,
+				CheckFence:             gateFenceCheck,
+				CtlCheckFence:          ctlGenCheck,
+				Watchdog:               wdCfg,
+				Now:                    cfg.now,
+				NowMono:                cfg.NowMono,
 			})
 		}
 		close(negStop)
@@ -988,57 +1011,59 @@ func serveGrantedHostSession(
 			hasChosen = true
 		} else {
 			dialPhase = tunnel.PhaseActive
-			screenHandler := cfg.ScreenHandler
-			var (
-				screenPrepare         tunnel.ScreenPrepareFunc
-				screenPreparedHandler tunnel.ScreenPreparedHandler
-			)
-			if screenHandler == nil && tk.Capabilities.AllowScreen {
-				hcfg := screen.HostScreenHandlerConfig{
-					Bridge:   bridge,
-					StateDir: cfg.StateDir,
-					Now:      cfg.now,
-				}
-				screenHandler = screen.NewHostScreenHandler(hcfg)
-				screenPrepare = screen.NewHostScreenPrepare(hcfg)
-				screenPreparedHandler = screen.NewHostScreenPreparedHandler()
-			}
 			hostAuth := &tunnel.HostAuth{
 				Ticket:        tk,
 				HostPriv:      granted.hostPriv,
 				HostEphPriv:   granted.hostEphPriv,
 				CheckDeadline: leaseDL.Check,
-				CheckFence: func(leaseID string, fence uint64) error {
-					if err := ctlGenCheck(leaseID, fence); err != nil {
-						return err
-					}
-					return bridge.CheckActive()
-				},
+				CheckFence:    gateFenceCheck,
 			}
 			if tk.Executor == "share" {
 				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
-			hs = tunnel.ServeHostSessionWithOptions(bridge, hostTr, tunnel.HostSessionOptions{
-				RequireCommit:         true,
-				AllowScreen:           tk.Capabilities.AllowScreen,
-				ScreenRights:          tk.Rights,
-				HostAuth:              hostAuth,
-				RelayDataDialer:       dataDialer,
-				RelayScreenMaxFrames:  cfg.RelayScreenMaxFrames,
-				RelayScreenMaxBytes:   cfg.RelayScreenMaxBytes,
-				ScreenHandler:         screenHandler,
-				ScreenPrepare:         screenPrepare,
-				ScreenPreparedHandler: screenPreparedHandler,
-				OnCallerReleased: func(tunnel.TerminalNotice) {
-					// Host-owned constant detail: never persist caller-supplied free text (S2-3).
-					signalTerm(termSignal{
-						cause:  CauseCallerReleased,
-						detail: "caller released",
-						code:   envelope.CodeLeaseExpired,
-					})
-				},
-			})
-			if cfg.OnGrantActivated != nil {
+			var serveErr error
+			host, serveErr = session.AttachHost(hostTr, gate)
+			if serveErr == nil {
+				lgate.attachHost(host)
+				hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
+					Gate:                 gate,
+					RequireCommit:        true,
+					HostAuth:             hostAuth,
+					RelayDataDialer:      dataDialer,
+					RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
+					RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
+					StateDir:             cfg.StateDir,
+					Now:                  cfg.now,
+					ScreenHandler:        cfg.ScreenHandler,
+					OnCallerReleased: func(tunnel.TerminalNotice) {
+						// Host-owned constant detail: never persist caller-supplied free text (S2-3).
+						signalTerm(termSignal{
+							cause:  CauseCallerReleased,
+							detail: "caller released",
+							code:   envelope.CodeLeaseExpired,
+						})
+					},
+				})
+			} else {
+				// Stop passed the barrier snapshot while the carrier was
+				// committing: it never serves.
+				_ = hostTr.Close()
+				chosen = termSignal{cause: CauseOwnerRevoked, detail: "stopped before serving", code: envelope.CodePreempted}
+				if sig := earlySig.Load(); sig != nil {
+					chosen = *sig
+				}
+				hs, host = nil, nil
+				hasChosen = true
+			}
+			if serveErr != nil && !hasChosen {
+				// Only a driver/device mismatch fails here: end the grant
+				// on the transport, with no capability ever served.
+				hs, host = nil, nil
+				_ = hostTr.Close()
+				chosen = termSignal{cause: string(tunnel.CauseTransportError), detail: closedDetailForCause(tunnel.CauseTransportError), code: envelope.As(serveErr).Code}
+				hasChosen = true
+			}
+			if serveErr == nil && !gate.Stopped() && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
 				if a := hostTr.LocalAttribution(); a != nil {
 					cp := a.Sanitized()
@@ -1115,36 +1140,40 @@ func serveGrantedHostSession(
 		}
 	}
 
-	// Single ordered teardown (spec §5.3):
+	// Single ordered teardown (spec §5.3, v0.9.0 spec §10):
 	//  1. End admission immediately.
-	//  2. Close device access, close data lane, and complete revocation barrier
-	//     BEFORE sending owner_revoked on ctl (so zero ADB bytes can pass).
-	//  3. Send generation-bound owner_revoked on independent ctl lane with
-	//     bounded wait for peer terminal_ack (timeout = unconfirmed, never hostage).
-	//  4. Close ctl lane & finalize zero-secret CloseReport.
-	//  5. Release control-socket waiter (barrierDone) BEFORE acquiring pool.lock.
+	//  2. Run (or, when the Stop handler already runs it, wait for) the
+	//     gate's access barrier BEFORE sending owner_revoked on ctl (so zero
+	//     ADB bytes can pass). A Stop's acknowledgement is that barrier's
+	//     completion in the handler itself; nothing here gates it.
+	//  3. Join deferred device housekeeping (screen cleanup) before any
+	//     pool release, so slot reuse still waits for verified cleanup.
+	//  4. Send generation-bound owner_revoked on independent ctl lane with
+	//     bounded (<=250 ms) wait for peer terminal_ack (timeout = unconfirmed,
+	//     never hostage).
+	//  5. Close ctl lane & finalize zero-secret CloseReport.
 	//  6. Generation-conditioned pool release (with bounded retry) keeping fence.
 	//  7. Record local history (with CloseReport) and audit once.
 	//  8. Always close control socket and bridge even on cleanup failure.
 	//  9. Propagate any remaining cleanup failure rather than reporting success (S2-5).
 	var closeReport CloseReport
 	if hs != nil {
-		hs.EndAdmission()
-		hs.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
-		*barrierErr = hs.RevokeDataBarrier(chosen.code)
+		host.EndAdmission()
+		host.RecordCause(tunnel.CloseCause(chosen.cause), tunnel.PhaseTeardown)
+		_ = host.RevokeAccess(chosen.code)
 		if chosen.cause == CauseOwnerRevoked || chosen.cause == CauseExpired || chosen.cause == CauseInterrupted {
 			noticeCause := chosen.cause
 			if noticeCause == CauseInterrupted {
 				noticeCause = CauseOwnerRevoked
 			}
 			nctx, ncancel := context.WithTimeout(context.Background(), cfg.terminalNoticeTimeout())
-			_ = hs.NotifyOwnerRevoked(nctx, noticeCause, chosen.detail)
+			_ = host.NotifyOwnerRevoked(nctx, noticeCause)
 			ncancel()
 		}
 		_ = hs.Close()
-		closeReport = hs.CloseReport()
+		closeReport = host.CloseReport()
 	} else {
-		*barrierErr = bridge.Revoke(chosen.code)
+		_ = gate.Revoke(chosen.code)
 		var ownerAttr tunnel.PathAttribution
 		if dialOwnerAttr != nil {
 			ownerAttr = dialOwnerAttr.Sanitized()
@@ -1172,7 +1201,6 @@ func serveGrantedHostSession(
 			Attribution:     &ownerAttr,
 		}.Sanitized()
 	}
-	closeBarrier()
 
 	var cleanupErr error
 	recordCleanupErr := func(err error) {
@@ -1181,9 +1209,12 @@ func serveGrantedHostSession(
 		}
 	}
 
+	bridge.WaitCleanup()
 	if bridge.CleanupPending() {
+		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", tk.Serial))
 		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
 	} else {
+		lgate.settleReuse(nil)
 		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
 	}
 
@@ -1220,7 +1251,7 @@ func serveGrantedHostSession(
 	if auditHostID == "" {
 		auditHostID = tk.HostID
 	}
-	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, tk.Serial, tk.LeaseID, tk.Fence, string(pol.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
+	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, tk.Serial, tk.LeaseID, tk.Fence, string(tk.Capabilities.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()
@@ -1284,10 +1315,7 @@ func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, cal
 }
 
 //go:noinline
-func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant, callerFP, executor, hostID, approver, event string, profile adbproto.Profile, reason string, closeBarrier func()) error {
-	// Release any control-socket waiter BEFORE acquiring pool.lock
-	// so slot.Manager takeover never deadlocks.
-	closeBarrier()
+func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant, callerFP, executor, hostID, approver, event string, profile tunnel.Profile, reason string) error {
 	relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, serial, resSlot.leaseID, resSlot.fence, cfg.poolLockTimeout())
 	if resSlot.ctlSrv != nil {
 		_ = resSlot.ctlSrv.Close()
@@ -1498,7 +1526,7 @@ func reserveSlotInPool(
 	expectedTransportID uint64,
 	callerFP, brokerURL string,
 	rights Rights,
-	profile adbproto.Profile,
+	profile tunnel.Profile,
 	ttl time.Duration,
 	lockTimeout time.Duration,
 	nowFn func() time.Time,
@@ -1508,7 +1536,6 @@ func reserveSlotInPool(
 	discover func(context.Context) ([]DeviceOption, error),
 	startControl ControlStarter,
 	onRevoke func(envelope.Code) error,
-	closeBarrier func(),
 	allowEmulator bool,
 	requireTransportID bool,
 	transport string,
@@ -1649,12 +1676,10 @@ func reserveSlotInPool(
 		if cur, ok, rerr := store.ReadLeaseRaw(stateDir, serial); rerr == nil && ok && cur.LeaseID == leaseID && cur.Fence == fence {
 			_ = store.DeleteLease(stateDir, serial)
 		}
-		// Release pool.lock and unblock any waiting control handler BEFORE
-		// joining ctlSrv.Close() so failed publication can never deadlock (S2-8).
+		// Release pool.lock BEFORE joining ctlSrv.Close() so failed
+		// publication can never deadlock (S2-8); the control handler never
+		// waits on this worker (its Stop runs the gate's barrier itself).
 		releasePoolLock()
-		if closeBarrier != nil {
-			closeBarrier()
-		}
 		_ = ctlSrv.Close()
 		return reservedGrant{}, err
 	}
@@ -1717,4 +1742,118 @@ func markLendCleanupPending(stateDir, serial, leaseID string, fence uint64, deta
 	defer h.Release()
 	_ = store.MarkLeaseCleanupPending(stateDir, serial, leaseID, fence, detail)
 	return store.WriteCleanupPending(stateDir, serial, detail, now)
+}
+
+// leaseGate is the lease's session.Gate whose predicate follows the device
+// access once it is open.
+type leaseGate struct {
+	*session.Gate
+	dev atomic.Pointer[hostcap.Device]
+
+	// reusable is closed once the worker's device housekeeping finished
+	// and before it takes pool.lock to release the slot: the second phase
+	// of a control-socket revoke (verified cleanup), which every releasing
+	// consumer waits for (review S2-5).
+	reuseOnce sync.Once
+	reusable  chan struct{}
+	reuseErr  error
+
+	// causeMu orders the Stop's cause against the transport attach: the
+	// Stop's cause is recorded on the attached transport the moment the
+	// Stop wins, so a Caller release that follows its acknowledgement
+	// cannot take the attribution (review S2-6).
+	causeMu   sync.Mutex
+	stopCause tunnel.CloseCause
+	host      *session.Host
+}
+
+func (lg *leaseGate) recordStopCause(c tunnel.CloseCause) {
+	lg.causeMu.Lock()
+	defer lg.causeMu.Unlock()
+	if lg.stopCause == "" {
+		lg.stopCause = c
+	}
+	if lg.host != nil {
+		lg.host.RecordCause(lg.stopCause, tunnel.PhaseActive)
+	}
+}
+
+func (lg *leaseGate) attachHost(h *session.Host) {
+	lg.causeMu.Lock()
+	defer lg.causeMu.Unlock()
+	lg.host = h
+	if lg.stopCause != "" {
+		h.RecordCause(lg.stopCause, tunnel.PhaseActive)
+	}
+}
+
+func newLeaseGate() *leaseGate {
+	lg := &leaseGate{reusable: make(chan struct{})}
+	lg.Gate = session.NewGate(func() error {
+		if d := lg.dev.Load(); d != nil {
+			return (*d).CheckActive()
+		}
+		return nil
+	})
+	return lg
+}
+
+// settleReuse publishes the slot's reuse state once: nil when device
+// cleanup was verified, the cleanup error when the slot stays parked.
+func (lg *leaseGate) settleReuse(err error) {
+	lg.reuseOnce.Do(func() {
+		lg.reuseErr = err
+		close(lg.reusable)
+	})
+}
+
+func (lg *leaseGate) awaitReusable(ctx context.Context) error {
+	select {
+	case <-lg.reusable:
+		return lg.reuseErr
+	case <-ctx.Done():
+		return envelope.New(envelope.CodeResourceLocked, "lease cleanup is still running")
+	}
+}
+
+type reusableControl interface {
+	SetAwaitReusable(func(context.Context) error)
+}
+
+// settlingControl settles the reuse state before its control socket
+// closes, so a revoke waiting on it always gets a reply: every worker path
+// closes the control socket only after its last device side effect.
+type settlingControl struct {
+	ControlHandle
+	lg *leaseGate
+}
+
+func (c settlingControl) Close() error {
+	c.lg.settleReuse(nil)
+	return c.ControlHandle.Close()
+}
+
+func (c settlingControl) SocketPath() string {
+	if sp, ok := c.ControlHandle.(interface{ SocketPath() string }); ok {
+		return sp.SocketPath()
+	}
+	return ""
+}
+
+// controlStarter wraps start so the control socket's revoke waits for this
+// lease's verified cleanup before reporting the slot reusable.
+func (lg *leaseGate) controlStarter(start ControlStarter) ControlStarter {
+	if start == nil {
+		return nil
+	}
+	return func(stateDir, leaseID string, fence uint64, onRevoke func(reason envelope.Code) error) (ControlHandle, error) {
+		h, err := start(stateDir, leaseID, fence, onRevoke)
+		if err != nil {
+			return nil, err
+		}
+		if r, ok := h.(reusableControl); ok {
+			r.SetAwaitReusable(lg.awaitReusable)
+		}
+		return settlingControl{ControlHandle: h, lg: lg}, nil
+	}
 }

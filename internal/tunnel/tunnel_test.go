@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"io"
 	"net"
 	"net/http"
@@ -392,7 +393,7 @@ func makePairKeys(t *testing.T) (hostPub ed25519.PublicKey, hostPriv ed25519.Pri
 	return
 }
 
-func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, leaseID string, fence uint64, ttl time.Duration, hostPriv ed25519.PrivateKey, callerPub ed25519.PublicKey, callerPriv ed25519.PrivateKey) (*adbbridge.HostBridge, *tunnel.HostSession, *tunnel.RemoteSession, *tunnel.Ticket) {
+func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, leaseID string, fence uint64, ttl time.Duration, hostPriv ed25519.PrivateKey, callerPub ed25519.PublicKey, callerPriv ed25519.PrivateKey) (*adbbridge.HostBridge, *adbcap.HostSession, *adbcap.RemoteSession, *tunnel.Ticket) {
 	t.Helper()
 	hostEph, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
@@ -410,7 +411,7 @@ func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, lea
 		CallerLabel:   "alice",
 		Executor:      "isolated-ws",
 		TrustMode:     "isolated_network",
-		Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull, AllowForward: true, AllowReverse: true},
+		Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, AllowForward: true, AllowReverse: true},
 		HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey:  append([]byte(nil), callerPub...),
 		GrantDigest:   grantSum[:],
@@ -487,8 +488,8 @@ func startTunnelStack(t *testing.T, brokerURL string, fake *fakeUpstreamADB, lea
 		_ = callerTr.Close()
 		t.Fatalf("DialHostTransport: %v", hr.err)
 	}
-	hostSess := tunnel.ServeHostSession(bridge, hr.tr)
-	remoteSess := tunnel.NewRemoteSession(tk, callerTr)
+	hostSess := adbcap.ServeHostSession(bridge, hr.tr)
+	remoteSess := adbcap.NewRemoteSession(tk, callerTr)
 	return bridge, hostSess, remoteSess, tk
 }
 
@@ -525,7 +526,7 @@ func TestTunnelE2E(t *testing.T) {
 			callerState := shortTmpDir(t, "dsc-*")
 			adapter, err := adbadapter.Start(adbadapter.Config{
 				Session:  remoteSess,
-				Policy:   tk.Capabilities.ToPolicy(),
+				Policy:   adbcap.PolicyFor(tk.Capabilities),
 				StateDir: callerState,
 			})
 			if err != nil {
@@ -745,7 +746,7 @@ func TestTunnelReverseCancelReconciliation(t *testing.T) {
 			callerState := shortTmpDir(t, "dsrc-*")
 			adapter, err := adbadapter.Start(adbadapter.Config{
 				Session:  remoteSess,
-				Policy:   tk.Capabilities.ToPolicy(),
+				Policy:   adbcap.PolicyFor(tk.Capabilities),
 				StateDir: callerState,
 			})
 			if err != nil {
@@ -994,7 +995,7 @@ func TestTunnelDroppedFrameRejectedBeforeEOF(t *testing.T) {
 		CallerLabel:   "alice",
 		Executor:      "isolated-ws",
 		TrustMode:     "isolated_network",
-		Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull},
+		Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull},
 		HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey:  alicePub,
 		GrantDigest:   grantSum[:],
@@ -1082,7 +1083,7 @@ func TestTunnelMissingHostPinRefused(t *testing.T) {
 		CallerLabel:   "alice",
 		Executor:      "isolated-ws",
 		TrustMode:     "isolated_network",
-		Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull},
+		Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull},
 		HostEphPubKey: rogueEph.PublicKey().Bytes(),
 		CallerPubKey:  alicePub,
 		GrantDigest:   grantSum[:],
@@ -1145,7 +1146,7 @@ func TestTunnelDisklessHandshakeAndRxBufFenceCheck(t *testing.T) {
 		CallerLabel:   tunnel.UnverifiedDisklessLabel,
 		Executor:      "shared-exec",
 		TrustMode:     "shared_uid",
-		Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull, DenyDevTools: true, NonRenewable: true},
+		Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull, DenyDevTools: true, NonRenewable: true},
 		HostEphPubKey: hostEph.PublicKey().Bytes(),
 		CallerPubKey:  callerDiskless.PublicKey().Bytes(),
 		GrantDigest:   grantSum[:],
@@ -1582,7 +1583,7 @@ func TestBrokerUntrusted(t *testing.T) {
 			CallerLabel:   "alice",
 			Executor:      "isolated-ws",
 			TrustMode:     "isolated_network",
-			Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull},
+			Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull},
 			HostEphPubKey: hostEph.PublicKey().Bytes(),
 			CallerPubKey:  alicePub,
 			GrantDigest:   grantSum[:],
@@ -1597,7 +1598,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		}
 
 		real := *forged
-		real.Capabilities.Profile = adbproto.ProfileH5
+		real.Capabilities.Profile = tunnel.ProfileH5
 		if err := tunnel.SignTicket(&real, hostPriv); err != nil {
 			t.Fatal(err)
 		}
@@ -1606,7 +1607,7 @@ func TestBrokerUntrusted(t *testing.T) {
 		}
 
 		tamperedProfile := real
-		tamperedProfile.Capabilities.Profile = adbproto.ProfileFull
+		tamperedProfile.Capabilities.Profile = tunnel.ProfileFull
 		if err := tunnel.VerifyTicket(&tamperedProfile, hostPub, now); err == nil {
 			t.Fatal("broker-escalated ticket profile (h5->full) was accepted")
 		}
@@ -1643,7 +1644,7 @@ func TestBrokerUntrusted(t *testing.T) {
 			CallerLabel:   "alice",
 			Executor:      "isolated-ws",
 			TrustMode:     "isolated_network",
-			Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull},
+			Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull},
 			HostEphPubKey: hostEph.PublicKey().Bytes(),
 			CallerPubKey:  alicePub,
 			GrantDigest:   grantSum[:],
@@ -1707,7 +1708,7 @@ func TestBrokerUntrusted(t *testing.T) {
 			CallerLabel:   "alice",
 			Executor:      "isolated-ws",
 			TrustMode:     "isolated_network",
-			Capabilities:  tunnel.Capabilities{Profile: adbproto.ProfileFull},
+			Capabilities:  tunnel.Capabilities{Profile: tunnel.ProfileFull},
 			HostEphPubKey: hostEph.PublicKey().Bytes(),
 			CallerPubKey:  alicePub,
 			GrantDigest:   grantSum[:],

@@ -76,6 +76,14 @@ type hxDevice struct {
 	conns    map[net.Conn]struct{}
 	closing  chan struct{}
 
+	// cleanupDelay (ns) delays each screen-cleanup verification reply.
+	cleanupDelay atomic.Int64
+	// holdDummy, when set, holds the scrcpy video socket's dummy byte until
+	// it is closed (a Stop during screen startup); onVideoConnect runs when
+	// the video socket connects.
+	holdDummy      chan struct{}
+	onVideoConnect func()
+
 	// afterAccept, when set (tests of the device itself), runs between
 	// Accept and registration.
 	afterAccept atomic.Pointer[func()]
@@ -277,6 +285,12 @@ func (d *hxDevice) serveStream(conn net.Conn) {
 func (d *hxDevice) handleShell(conn net.Conn, cmd string) {
 	_ = adbproto.WriteOKAY(conn)
 	if strings.Contains(cmd, "DS_SCREEN_CLEAN=1") {
+		if delay := time.Duration(d.cleanupDelay.Load()); delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-d.closing:
+			}
+		}
 		jm := cliReJar.FindStringSubmatch(cmd)
 		scid, okS := cliExtractScid(cmd)
 		if len(jm) != 2 || !okS {
@@ -353,6 +367,16 @@ func (d *hxDevice) handleScrcpy(conn net.Conn, scid string) {
 }
 
 func (d *hxDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan struct{}) {
+	if d.onVideoConnect != nil {
+		d.onVideoConnect()
+	}
+	if d.holdDummy != nil {
+		select {
+		case <-d.holdDummy:
+		case <-d.closing:
+			return
+		}
+	}
 	_, _ = conn.Write([]byte{0})
 	select {
 	case <-sec:
@@ -602,10 +626,15 @@ type hxSinkLog struct {
 	release    chan struct{} // closed at the acknowledgement
 	heldStamps map[int64]bool
 	heldChunks int
+
+	// dialHold, when armed, blocks every new Host upstream dial until it is
+	// closed; dialEntered receives once per held dial.
+	dialHold    atomic.Pointer[chan struct{}]
+	dialEntered chan struct{}
 }
 
 func newHXSinkLog() *hxSinkLog {
-	return &hxSinkLog{release: make(chan struct{}), heldStamps: map[int64]bool{}}
+	return &hxSinkLog{release: make(chan struct{}), heldStamps: map[int64]bool{}, dialEntered: make(chan struct{}, 16)}
 }
 
 // beginStop opens the Stop window (at the click).
@@ -713,6 +742,17 @@ func (l *hxSinkLog) counts(barrier int64) hxSinkCounts {
 // fake device and instruments every connection.
 func hxSinkDialer(addr string, log *hxSinkLog) func(context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
+		if hold := log.dialHold.Load(); hold != nil {
+			select {
+			case log.dialEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-*hold:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "tcp4", addr)
 		if err != nil {
@@ -827,4 +867,17 @@ func hxScanLines(r io.Reader, onLine func(emitNS int64)) {
 			onLine(ns)
 		}
 	}
+}
+
+// admissionsOf counts device admissions of kind.
+func (l *hxSinkLog) admissionsOf(kind hxSinkKind) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, e := range l.events {
+		if e.admission && e.kind == kind {
+			n++
+		}
+	}
+	return n
 }

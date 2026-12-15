@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"os"
 	"os/signal"
@@ -276,6 +277,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	res, runErr := lend.RunShare(ctx, req, lend.WorkerConfig{
+		HostDriver:        androidhost.Driver{},
 		StateDir:          stateDir,
 		ConfiguredBrokers: cfg.ShareBrokers,
 		MaxTTL:            cfg.EffectiveMaxTTL(),

@@ -3,6 +3,7 @@ package screen
 import (
 	"context"
 	"encoding/json"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -14,7 +15,7 @@ import (
 )
 
 // HostScreenHandlerConfig configures the host-side screen lane handler wired
-// into tunnel.HostSessionOptions.ScreenHandler.
+// into adbcap.HostSessionOptions.ScreenHandler.
 type HostScreenHandlerConfig struct {
 	Bridge              *adbbridge.HostBridge
 	StateDir            string
@@ -43,6 +44,7 @@ func startHostScreenSession(ctx context.Context, cfg HostScreenHandlerConfig, ri
 		TeardownTimeout:     cfg.TeardownTimeout,
 		MaxGOPBytes:         cfg.MaxGOPBytes,
 		InitialCreditWindow: cfg.InitialCreditWindow,
+		DeferDeviceCleanup:  true,
 	})
 }
 
@@ -77,7 +79,7 @@ func NewHostScreenPrepare(cfg HostScreenHandlerConfig) tunnel.ScreenPrepareFunc 
 		if err != nil {
 			return nil, nil, err
 		}
-		return sess, func() { _ = sess.CloseWithReason(envelope.CodeSlotOffline) }, nil
+		return sess, func() { sess.CloseDeferringDeviceCleanup(envelope.CodeSlotOffline) }, nil
 	}
 }
 
@@ -97,7 +99,7 @@ func NewHostScreenPreparedHandler() tunnel.ScreenPreparedHandler {
 			return err
 		}
 		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
-		_ = sess.CloseWithReason(endCode)
+		sess.CloseDeferringDeviceCleanup(endCode)
 		return nil
 	}
 }
@@ -123,7 +125,7 @@ func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler 
 			return err
 		}
 		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
-		_ = sess.CloseWithReason(endCode)
+		sess.CloseDeferringDeviceCleanup(endCode)
 		return nil
 	}
 }
@@ -572,7 +574,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 
 // RemoteProxyConfig configures a caller-side per-lease `screen.sock` server.
 type RemoteProxyConfig struct {
-	Session            *tunnel.RemoteSession
+	Session            *adbcap.RemoteSession
 	StateDir           string
 	LeaseID            string
 	ExplicitSocketPath string

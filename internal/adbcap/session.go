@@ -1,10 +1,12 @@
-package tunnel
+package adbcap
 
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -14,6 +16,8 @@ import (
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/session"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
@@ -55,25 +59,20 @@ type rpcResponse struct {
 	VideoBitRate  int                        `json:"video_bit_rate,omitempty"`
 }
 
-// TerminalNotice is an authenticated, generation-bound terminal intent message
-// sent on the still-open E2EE tunnel (`caller_released` from Caller to Host, or
-// `owner_revoked` from Host to Caller, v0.3.0 spec §5).
-type TerminalNotice struct {
-	Op      string `json:"op"`
-	LeaseID string `json:"lease_id"`
-	Fence   uint64 `json:"fence"`
-	Cause   string `json:"cause,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-}
-
 // HostSessionOptions configures optional hooks for ServeHostSessionWithOptions.
 type HostSessionOptions struct {
+	// Gate is the lease's Layer 2 delivery gate. HostSession registers its
+	// device sink on it and takes a writer permit for every device operation;
+	// RevokeDataBarrier runs the gate's access barrier. Nil makes a private
+	// gate over the bridge's CheckActive.
+	Gate *session.Gate
+
 	BeforeFirstStream func() error
 	// OnCallerReleased is invoked asynchronously outside HostSession's handler
 	// WaitGroup when the authenticated caller sends a generation-matching
 	// caller_released RPC, so invoking Revoke from the supervisor never deadlocks
 	// joining the RPC handler itself (v0.3.0 spec §5).
-	OnCallerReleased func(TerminalNotice)
+	OnCallerReleased func(tunnel.TerminalNotice)
 	// RequireCommit, when true, rejects any ADB data stream until a
 	// generation-matching ctl Commit has been accepted on the Session (spec §4
 	// rule 5, G2-A1).
@@ -82,17 +81,17 @@ type HostSessionOptions struct {
 	// Screen lane configuration (v0.5.0 spec §3.1, §3.4).
 	AllowScreen          bool
 	ScreenRights         string
-	HostAuth             *HostAuth
-	RelayDataDialer      DataChannelDialer
+	HostAuth             *tunnel.HostAuth
+	RelayDataDialer      tunnel.DataChannelDialer
 	RelayScreenMaxFrames uint64
 	RelayScreenMaxBytes  uint64
-	ScreenHandler        ScreenHostHandler
+	ScreenHandler        tunnel.ScreenHostHandler
 	// ScreenPrepare and ScreenPreparedHandler, when BOTH are set, replace
 	// ScreenHandler: device-side preparation runs concurrently with the
 	// dedicated lane dial/handshake instead of after it. When either is nil,
 	// ScreenHandler serves the lane exactly as before.
-	ScreenPrepare         ScreenPrepareFunc
-	ScreenPreparedHandler ScreenPreparedHandler
+	ScreenPrepare         tunnel.ScreenPrepareFunc
+	ScreenPreparedHandler tunnel.ScreenPreparedHandler
 }
 
 func encodeRPCError(err error) rpcResponse {
@@ -135,11 +134,11 @@ func writeRPC(w io.Writer, v any) error {
 	if err != nil {
 		return err
 	}
-	return writeLengthPrefixed(w, raw)
+	return writeRPCFrame(w, raw)
 }
 
 func readRPC(r io.Reader, dst any) error {
-	raw, err := readLengthPrefixed(r, maxRPCHeaderBytes)
+	raw, err := readRPCFrame(r, maxRPCHeaderBytes)
 	if err != nil {
 		return err
 	}
@@ -154,24 +153,23 @@ func readRPC(r io.Reader, dst any) error {
 // generation-bound owner_revoked notice before Close() tears down ctl (spec §5.3).
 type HostSession struct {
 	bridge    *adbbridge.HostBridge
-	transport StreamTransport
-	session   *Session
+	transport tunnel.StreamTransport
+	session   *tunnel.Session
+	gate      *session.Gate
 
 	ctx        context.Context
 	cancel     context.CancelFunc
 	dataCtx    context.Context
 	dataCancel context.CancelFunc
 
-	stateMu     sync.Mutex
-	closed      bool
-	dataClosed  bool
-	inBarrier   atomic.Bool
-	barrierOnce sync.Once
-	barrierErr  error
-	closeOnce   sync.Once
-	closeErr    error
-	dataWG      sync.WaitGroup
-	wg          sync.WaitGroup
+	stateMu    sync.Mutex
+	closed     bool
+	dataClosed bool
+	inBarrier  atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+	dataWG     sync.WaitGroup
+	wg         sync.WaitGroup
 
 	revMu       sync.Mutex
 	portLocks   map[uint16]*sync.Mutex
@@ -184,17 +182,17 @@ type HostSession struct {
 	firstMu           sync.Mutex
 	firstCommitted    bool
 	beforeFirstStream func() error
-	onCallerReleased  func(TerminalNotice)
+	onCallerReleased  func(tunnel.TerminalNotice)
 
 	// Dedicated screen lane state (registered with RevokeDataBarrier).
 	allowScreen        bool
 	screenRights       string
-	hostAuth           *HostAuth
-	relayDataDialer    DataChannelDialer
-	screenHandler      ScreenHostHandler
-	screenPrepare      ScreenPrepareFunc
-	screenPrepared     ScreenPreparedHandler
-	screenBudget       *ScreenBudget
+	hostAuth           *tunnel.HostAuth
+	relayDataDialer    tunnel.DataChannelDialer
+	screenHandler      tunnel.ScreenHostHandler
+	screenPrepare      tunnel.ScreenPrepareFunc
+	screenPrepared     tunnel.ScreenPreparedHandler
+	screenBudget       *tunnel.ScreenBudget
 	screen             screenTracker
 	screenGen          uint32
 	activeScreenCancel context.CancelFunc
@@ -203,7 +201,7 @@ type HostSession struct {
 
 // ServeHostSession starts serving bridge over transport in background
 // goroutines. Call Revoke() or Close() to tear down synchronously.
-func ServeHostSession(bridge *adbbridge.HostBridge, transport StreamTransport) *HostSession {
+func ServeHostSession(bridge *adbbridge.HostBridge, transport tunnel.StreamTransport) *HostSession {
 	return ServeHostSessionWithOptions(bridge, transport, HostSessionOptions{})
 }
 
@@ -211,29 +209,29 @@ func ServeHostSession(bridge *adbbridge.HostBridge, transport StreamTransport) *
 // beforeFirstStream (if non-nil) synchronously before serving the first logical
 // stream. Returning a non-nil error rejects the stream and closes transport so
 // a retiring candidate session can never execute work after handoff.
-func ServeHostSessionWithHook(bridge *adbbridge.HostBridge, transport StreamTransport, beforeFirstStream func() error) *HostSession {
+func ServeHostSessionWithHook(bridge *adbbridge.HostBridge, transport tunnel.StreamTransport, beforeFirstStream func() error) *HostSession {
 	return ServeHostSessionWithOptions(bridge, transport, HostSessionOptions{BeforeFirstStream: beforeFirstStream})
 }
 
 // ServeHostSessionWithOptions starts serving bridge over transport with optional
 // first-stream and caller-release callbacks.
-func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport StreamTransport, opts HostSessionOptions) *HostSession {
+func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.StreamTransport, opts HostSessionOptions) *HostSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	dataCtx, dataCancel := context.WithCancel(ctx)
-	sess, _ := transport.(*Session)
-	var screenBudget *ScreenBudget
-	if sessionScreenMux(sess) == nil {
+	sess, _ := transport.(*tunnel.Session)
+	var screenBudget *tunnel.ScreenBudget
+	if sess.ScreenMux() == nil {
 		maxF := opts.RelayScreenMaxFrames
 		maxB := opts.RelayScreenMaxBytes
 		if maxF == 0 && maxB == 0 {
-			maxF = DefaultRelayScreenMaxFrames
-			maxB = DefaultRelayScreenMaxBytes
+			maxF = tunnel.DefaultRelayScreenMaxFrames
+			maxB = tunnel.DefaultRelayScreenMaxBytes
 		}
-		screenBudget = NewScreenBudget(maxF, maxB)
+		screenBudget = tunnel.NewScreenBudget(maxF, maxB)
 	} else if opts.RelayScreenMaxFrames > 0 || opts.RelayScreenMaxBytes > 0 {
-		screenBudget = NewScreenBudget(opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
+		screenBudget = tunnel.NewScreenBudget(opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
 	} else {
-		screenBudget = NewScreenBudget(0, 0)
+		screenBudget = tunnel.NewScreenBudget(0, 0)
 	}
 	hs := &HostSession{
 		bridge:            bridge,
@@ -259,14 +257,30 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport StreamT
 		hs.screenPrepare = opts.ScreenPrepare
 		hs.screenPrepared = opts.ScreenPreparedHandler
 	}
+	hs.gate = opts.Gate
+	if hs.gate == nil {
+		// Private gate (no lend worker): this session's data lanes are its
+		// only carrier.
+		hs.gate = session.NewGate(bridge.CheckActive)
+		_ = hs.gate.AttachCarrier(func() {
+			if sess != nil {
+				_ = sess.CloseDataLane()
+			}
+		})
+	}
+	if err := hs.gate.RegisterSink(session.Sink{Name: "adb", Quiesce: hs.quiesceForBarrier, Abort: hs.abortForBarrier}); err != nil {
+		// Stop already passed the barrier snapshot: serve nothing.
+		hs.admissionEnded.Store(true)
+		_ = closeHostTransport(hs)
+	}
 	if sess != nil {
-		setSessionScreenStats(sess, func() (uint64, uint64, uint64, uint64, uint64, bool) {
+		sess.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
 			return screenTrackerSnapshot(&hs.screen, hs.screenBudget != nil && hs.screenBudget.Exhausted())
 		})
 		// Synchronous pre-ack hook ensures EndAdmission is already true BEFORE
 		// terminal_ack is written back on ctl for caller_released (G2-A2).
-		sess.SetTerminalSyncHook(func(notice TerminalNotice) {
-			if notice.Op != CtlTypeCallerReleased {
+		sess.SetTerminalSyncHook(func(notice tunnel.TerminalNotice) {
+			if notice.Op != tunnel.CtlTypeCallerReleased {
 				return
 			}
 			meta := hs.bridge.LeaseInfo()
@@ -276,8 +290,8 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport StreamT
 			hs.EndAdmission()
 		})
 		sess.SetHandlers(
-			func(notice TerminalNotice) {
-				if notice.Op != CtlTypeCallerReleased {
+			func(notice tunnel.TerminalNotice) {
+				if notice.Op != tunnel.CtlTypeCallerReleased {
 					return
 				}
 				meta := hs.bridge.LeaseInfo()
@@ -310,54 +324,63 @@ func (h *HostSession) EndAdmission() {
 		return
 	}
 	h.admissionEnded.Store(true)
+	h.gate.SealAdmission()
 }
 
 // RecordCause sets the authoritative CloseCause on the underlying Session.
-func (h *HostSession) RecordCause(cause CloseCause, phase ClosePhase) {
+func (h *HostSession) RecordCause(cause tunnel.CloseCause, phase tunnel.ClosePhase) {
 	if h != nil && h.session != nil {
 		h.session.RecordCause(cause, phase)
 	}
 }
 
 // CloseReport returns the zero-secret CloseReport from the underlying Session.
-func (h *HostSession) CloseReport() CloseReport {
+func (h *HostSession) CloseReport() tunnel.CloseReport {
 	if h == nil || h.session == nil {
-		return CloseReport{Cause: CauseTransportError, Phase: PhaseTeardown}.Sanitized()
+		return tunnel.CloseReport{Cause: tunnel.CauseTransportError, Phase: tunnel.PhaseTeardown}.Sanitized()
 	}
 	return h.session.CloseReport()
 }
 
-// RevokeDataBarrier executes spec §5.3 step 2: stops new admission, closes ONLY
-// the data lane (leaving ctl open), cancels all in-flight data/reverse handlers,
-// runs HostBridge.Revoke (device access barrier + reverse cleanup), and waits
-// for every data handler to exit before returning.
+// RevokeDataBarrier runs the gate's access barrier (v0.9.0 spec §10.2)
+// with this session's data lanes as the carrier: stop admission, quiesce and
+// close the screen lane, close ONLY the data lane (ctl stays open for
+// NotifyOwnerRevoked), cancel in-flight data/reverse handlers, run
+// HostBridge.Revoke, and join every handler and writer permit.
 func (h *HostSession) RevokeDataBarrier(reason envelope.Code) error {
 	if h == nil {
 		return nil
 	}
 	h.EndAdmission()
-	h.barrierOnce.Do(func() {
-		h.inBarrier.Store(true)
-		// Halt any active screen lane WITHOUT taking any blocking lock, giving
-		// bounded time (~300 ms) for held touches/keys to flush synthetic
-		// UP/CANCEL before revoking HostBridge. Then closeDataLane cancels
-		// dataCtx (unblocking any in-flight open_screen), revokes HostBridge,
-		// and joins all data/screen goroutines unconditionally.
-		h.screen.mu.Lock()
-		screenDone := h.activeScreenDone
-		h.screen.mu.Unlock()
-		closeHostActiveScreenLane(h)
-		if screenDone != nil {
-			select {
-			case <-screenDone:
-			case <-time.After(300 * time.Millisecond):
-			}
+	return h.gate.Revoke(reason)
+}
+
+// quiesceForBarrier halts any active screen lane WITHOUT taking any blocking
+// lock, giving bounded time (~300 ms) for held touches/keys to flush
+// synthetic UP/CANCEL before the device access is revoked.
+func (h *HostSession) quiesceForBarrier() {
+	h.admissionEnded.Store(true)
+	h.inBarrier.Store(true)
+	h.screen.mu.Lock()
+	screenDone := h.activeScreenDone
+	h.screen.mu.Unlock()
+	closeHostActiveScreenLane(h)
+	if screenDone != nil {
+		select {
+		case <-screenDone:
+		case <-time.After(300 * time.Millisecond):
 		}
-		closeHostDataLane(h)
-		h.barrierErr = h.bridge.Revoke(reason)
-		h.dataWG.Wait()
-	})
-	return h.barrierErr
+	}
+}
+
+// abortForBarrier cancels dataCtx (unblocking any in-flight open_screen),
+// revokes the HostBridge, and joins all data/screen goroutines
+// unconditionally.
+func (h *HostSession) abortForBarrier(reason envelope.Code) error {
+	closeHostDataLane(h)
+	err := h.bridge.Revoke(reason)
+	h.dataWG.Wait()
+	return err
 }
 
 // NotifyOwnerRevoked sends an authenticated, generation-bound `owner_revoked`
@@ -381,11 +404,11 @@ func (h *HostSession) NotifyOwnerRevoked(ctx context.Context, cause, _ string) e
 	if h.session == nil {
 		return envelope.New(envelope.CodeInternal, "host session has no ctl lane")
 	}
-	c := CloseCause(cause)
+	c := tunnel.CloseCause(cause)
 	if !c.Valid() {
-		c = CauseOwnerRevoked
+		c = tunnel.CauseOwnerRevoked
 	}
-	return h.session.SendTerminal(ctx, CtlTypeOwnerRevoked, c)
+	return h.session.SendTerminal(ctx, tunnel.CtlTypeOwnerRevoked, c)
 }
 
 // ServedStreams returns the number of logical tunnel streams accepted by h.
@@ -527,7 +550,7 @@ func runHostAcceptLoop(h *HostSession) {
 			h.firstMu.Unlock()
 		}
 		h.servedStreams.Add(1)
-		go func(s Stream) {
+		go func(s tunnel.Stream) {
 			defer h.dataWG.Done()
 			handleHostStream(h, s)
 		}(st)
@@ -535,11 +558,11 @@ func runHostAcceptLoop(h *HostSession) {
 }
 
 //go:noinline
-func replyRPCErr(st Stream, err error) {
+func replyRPCErr(st tunnel.Stream, err error) {
 	_ = writeRPC(st, encodeRPCError(err))
 }
 
-func handleHostStream(h *HostSession, st Stream) {
+func handleHostStream(h *HostSession, st tunnel.Stream) {
 	defer st.Close()
 	var req rpcRequest
 	if err := readRPC(st, &req); err != nil {
@@ -549,10 +572,13 @@ func handleHostStream(h *HostSession, st Stream) {
 		replyRPCErr(st, envelope.New(envelope.CodeFenceMismatch, "presented fence %d does not match active fence %d", req.Fence, h.bridge.Fence()))
 		return
 	}
-	if h.admissionEnded.Load() {
+	permit, perr := h.gate.Acquire()
+	if perr != nil || h.admissionEnded.Load() {
+		permit.Release()
 		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease %s is ending; new operations are refused", h.bridge.LeaseInfo().LeaseID))
 		return
 	}
+	defer permit.Release()
 	if h.requireCommit {
 		if h.session == nil {
 			replyRPCErr(st, envelope.New(envelope.CodeGuardRefused, "lease %s requires ctl commit before device operations", h.bridge.LeaseInfo().LeaseID))
@@ -582,7 +608,23 @@ func handleHostStream(h *HostSession, st Stream) {
 		_ = writeRPC(st, rpcResponse{OK: true, DeviceInfo: &info})
 
 	case "open_service":
-		devStream, err := h.bridge.OpenServiceWithFence(h.dataCtx, req.Fence, req.Service)
+		// The Caller sends nothing on this stream until the reply; if it
+		// closes the stream first, its requester went away: cancel the open
+		// so the service never reaches the device (v0.9.0 spec §11).
+		pf := adbproto.StartPrefetch(st)
+		defer pf.Stop()
+		opCtx, cancelOp := context.WithCancel(h.dataCtx)
+		defer cancelOp()
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-pf.Gone():
+				cancelOp()
+			case <-stopWatch:
+			}
+		}()
+		devStream, err := h.bridge.OpenServiceWithFence(opCtx, req.Fence, req.Service)
+		close(stopWatch)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -591,7 +633,8 @@ func handleHostStream(h *HostSession, st Stream) {
 			_ = devStream.Close()
 			return
 		}
-		spliceStreams(h.dataCtx, st, devStream)
+		pf.Detach()
+		spliceStreams(h.dataCtx, prefetchedStream{Stream: st, pf: pf}, devStream)
 
 	case "open_reverse":
 		handleHostOpenReverse(h, st, req)
@@ -645,7 +688,7 @@ func closeHostActiveScreenLane(h *HostSession) {
 }
 
 // ScreenBudget returns the per-lease screen budget tracker (for tests and telemetry).
-func (h *HostSession) ScreenBudget() *ScreenBudget {
+func (h *HostSession) ScreenBudget() *tunnel.ScreenBudget {
 	if h == nil {
 		return nil
 	}
@@ -673,7 +716,7 @@ func clampScreenEncoder(isRelay bool, reqMaxSize, reqMaxFPS, reqBitRate int) (ma
 	return maxSize, maxFPS, bitRate, nil
 }
 
-func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
+func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	if !h.allowScreen || (h.screenHandler == nil && h.screenPrepare == nil) {
 		replyRPCErr(st, &adbproto.ServiceNotAllowedError{
 			Service: "open_screen",
@@ -685,18 +728,25 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		replyRPCErr(st, err)
 		return
 	}
+	// A previous screen's device cleanup runs off the Stop barrier
+	// (HostBridge.GoCleanup); a reopen waits for it, bounded by the lease's
+	// data context so a Stop never waits on it.
+	if err := h.bridge.WaitCleanupContext(h.dataCtx); err != nil {
+		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+		return
+	}
 	if h.bridge.CleanupPending() {
 		replyRPCErr(st, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial))
 		return
 	}
 
-	screenMux := sessionScreenMux(h.session)
+	screenMux := h.session.ScreenMux()
 	isDirect := screenMux != nil
-	sessionPath := PathRelay
+	sessionPath := tunnel.PathRelay
 	if h.session != nil {
 		sessionPath = h.session.Path()
 	}
-	useRelayEncoderCap := !isDirect || sessionPath == PathTurnUDP
+	useRelayEncoderCap := !isDirect || sessionPath == tunnel.PathTurnUDP
 	maxSize, maxFPS, bitRate, err := clampScreenEncoder(useRelayEncoderCap, req.MaxSize, req.MaxFPS, req.VideoBitRate)
 	if err != nil {
 		replyRPCErr(st, err)
@@ -706,10 +756,11 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 	// Serialize concurrent open_screen RPCs without holding any mutex across
 	// <-prevDone or writeRPC so Owner Stop (RevokeDataBarrier) can NEVER block.
 	var (
-		gen        uint32
-		laneCtx    context.Context
-		laneCancel context.CancelFunc
-		laneDone   chan struct{}
+		gen         uint32
+		laneCtx     context.Context
+		laneCancel  context.CancelFunc
+		laneDone    chan struct{}
+		releaseLane func()
 	)
 	for {
 		h.screen.mu.Lock()
@@ -724,6 +775,14 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 			}
 			select {
 			case <-prevDone:
+				if err := h.bridge.WaitCleanupContext(h.dataCtx); err != nil {
+					replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+					return
+				}
+				if h.bridge.CleanupPending() {
+					replyRPCErr(st, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial))
+					return
+				}
 				continue
 			case <-h.dataCtx.Done():
 				replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
@@ -746,11 +805,17 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 			}
 			// Reserve full handshake floor BEFORE replying {ok:true} so failed
 			// handshakes stay charged and insufficient-remainder reopens fail cleanly.
-			if err := h.screenBudget.AdmitTX(minRelayHandshakeFrames, minRelayHandshakeBytes); err != nil {
+			if err := h.screenBudget.AdmitTX(tunnel.MinRelayHandshakeFrames, tunnel.MinRelayHandshakeBytes); err != nil {
 				h.screen.mu.Unlock()
 				replyRPCErr(st, err)
 				return
 			}
+		}
+		lanePermit, perr := h.gate.Acquire()
+		if perr != nil {
+			h.screen.mu.Unlock()
+			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
+			return
 		}
 		h.screenGen++
 		gen = h.screenGen
@@ -759,6 +824,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
 		h.dataWG.Add(1)
 		h.screen.mu.Unlock()
+		releaseLane = lanePermit.Release
 		break
 	}
 
@@ -771,21 +837,22 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		h.screen.mu.Unlock()
 		laneCancel()
 		close(laneDone)
+		releaseLane()
 		h.dataWG.Done()
 	}
 
 	var (
 		mode       string
 		channel    string
-		waitDirect func(ctx context.Context) (video, input *EncryptedConn, err error)
+		waitDirect func(ctx context.Context) (video, input *tunnel.EncryptedConn, err error)
 		cancelPrep func()
 	)
 	if isDirect {
-		mode = screenModeDirect
+		mode = tunnel.ScreenModeDirect
 		waitDirect, cancelPrep = screenMux.PrepareScreenAccept(gen)
 	} else {
-		mode = screenModeRelay
-		channel = RelayScreenChannelName(gen)
+		mode = tunnel.ScreenModeRelay
+		channel = tunnel.RelayScreenChannelName(gen)
 	}
 
 	// Bound the RPC write deadline so a wedged caller stream cannot stall reopen/teardown.
@@ -816,7 +883,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		// Device-side preparation overlaps the lane dial/handshake. Every exit
 		// below that does not hand the lane to screenPrepared calls
 		// prep.discard() so abort runs before clearSlot closes laneDone.
-		prep := startScreenPrepare(laneCtx, h.screenPrepare, ScreenOpenInfo{
+		prep := startScreenPrepare(laneCtx, h.screenPrepare, tunnel.ScreenOpenInfo{
 			Mode:         mode,
 			Path:         sessionPath,
 			Gen:          gen,
@@ -828,20 +895,20 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 		defer prep.release()
 
 		var (
-			videoEnc *EncryptedConn
-			inputEnc *EncryptedConn
+			videoEnc *tunnel.EncryptedConn
+			inputEnc *tunnel.EncryptedConn
 			derr     error
 		)
-		dialCtx, dialCancel := context.WithTimeout(laneCtx, DefaultRelayDialTimeout)
+		dialCtx, dialCancel := context.WithTimeout(laneCtx, tunnel.DefaultRelayDialTimeout)
 		if isDirect {
 			videoEnc, inputEnc, derr = waitDirect(dialCtx)
 		} else {
-			enc, err := DialHostScreenLane(dialCtx, h.relayDataDialer, *h.hostAuth, channel, gen)
+			enc, err := tunnel.DialHostScreenLane(dialCtx, h.relayDataDialer, *h.hostAuth, channel, gen)
 			if err == nil {
 				videoEnc = enc
 				inputEnc = enc
 				hsF, hsB := enc.HandshakeWireStats()
-				if berr := reconcileScreenHandshake(h.screenBudget, hsF, hsB); berr != nil {
+				if berr := tunnel.ReconcileScreenHandshake(h.screenBudget, hsF, hsB); berr != nil {
 					_ = enc.Close()
 					derr = berr
 				}
@@ -855,7 +922,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 			return
 		}
 
-		lane := &ScreenLane{
+		lane := &tunnel.ScreenLane{
 			Video:        videoEnc,
 			Input:        inputEnc,
 			Mode:         mode,
@@ -908,7 +975,7 @@ func handleHostOpenScreen(h *HostSession, st Stream, req rpcRequest) {
 //     cancelled before committing, Host rolls back via CloseReverse BEFORE
 //     releasing the per-port lock so no orphaned device mapping can survive
 //     and any unconfirmed cleanup parks cleanup_pending (S1-01).
-func handleHostOpenReverse(h *HostSession, st Stream, req rpcRequest) {
+func handleHostOpenReverse(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	unlock := lockHostPort(h, req.DevicePort)
 	defer unlock()
 
@@ -966,7 +1033,7 @@ func handleHostOpenReverse(h *HostSession, st Stream, req rpcRequest) {
 	_ = writeRPC(st, rpcResponse{OK: true})
 }
 
-func handleHostCloseReverse(h *HostSession, st Stream, req rpcRequest) {
+func handleHostCloseReverse(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	unlock := lockHostPort(h, req.DevicePort)
 	defer unlock()
 
@@ -993,6 +1060,11 @@ func handleHostReverseAccept(h *HostSession, portCtx context.Context, devicePort
 	h.stateMu.Unlock()
 	defer h.dataWG.Done()
 	defer devStream.Close()
+	permit, perr := h.gate.Acquire()
+	if perr != nil {
+		return
+	}
+	defer permit.Release()
 
 	if h.bridge.IsRevoked() {
 		return
@@ -1038,8 +1110,8 @@ type RemoteSession struct {
 	hostPub     ed25519.PublicKey
 	callerPub   []byte
 	grantDigest []byte
-	transport   StreamTransport
-	session     *Session
+	transport   tunnel.StreamTransport
+	session     *tunnel.Session
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -1056,17 +1128,17 @@ type RemoteSession struct {
 	wg         sync.WaitGroup
 
 	termMu         sync.Mutex
-	termNotice     *TerminalNotice
-	onOwnerRevoked func(TerminalNotice)
+	termNotice     *tunnel.TerminalNotice
+	onOwnerRevoked func(tunnel.TerminalNotice)
 
 	featuresMu     sync.Mutex
 	featuresCached bool
 	features       []string
 
 	// Screen lane caller state (v0.5.0 spec §3.1).
-	ticket          *Ticket
-	callerAuth      *CallerAuth
-	relayDataDialer DataChannelDialer
+	ticket          *tunnel.Ticket
+	callerAuth      *tunnel.CallerAuth
+	relayDataDialer tunnel.DataChannelDialer
 	nowFn           func() time.Time
 	screen          screenTracker
 	screenBudgetHit atomic.Bool
@@ -1075,9 +1147,9 @@ type RemoteSession struct {
 // RemoteSessionOptions configures optional host-revoke notifications and
 // screen lane dialing for NewRemoteSessionWithOptions.
 type RemoteSessionOptions struct {
-	OnOwnerRevoked  func(TerminalNotice)
-	CallerAuth      *CallerAuth
-	RelayDataDialer DataChannelDialer
+	OnOwnerRevoked  func(tunnel.TerminalNotice)
+	CallerAuth      *tunnel.CallerAuth
+	RelayDataDialer tunnel.DataChannelDialer
 	Now             func() time.Time
 }
 
@@ -1085,12 +1157,12 @@ type RemoteSessionOptions struct {
 var _ adbbridge.LeaseSession = (*RemoteSession)(nil)
 
 // NewRemoteSession builds a caller-side LeaseSession bound to ticket and transport.
-func NewRemoteSession(ticket *Ticket, transport StreamTransport) *RemoteSession {
+func NewRemoteSession(ticket *tunnel.Ticket, transport tunnel.StreamTransport) *RemoteSession {
 	return NewRemoteSessionWithOptions(ticket, transport, RemoteSessionOptions{})
 }
 
 // NewRemoteSessionWithOptions builds a caller-side LeaseSession with terminal-notice hooks.
-func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts RemoteSessionOptions) *RemoteSession {
+func NewRemoteSessionWithOptions(ticket *tunnel.Ticket, transport tunnel.StreamTransport, opts RemoteSessionOptions) *RemoteSession {
 	props := make(map[string]string, len(ticket.DeviceProps))
 	for k, v := range ticket.DeviceProps {
 		props[k] = v
@@ -1104,7 +1176,7 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 		Slot:             ticket.Slot,
 		Serial:           ticket.Serial,
 		Fence:            ticket.Fence,
-		Profile:          ticket.Capabilities.Profile,
+		Profile:          adbproto.Profile(ticket.Capabilities.Profile),
 		ExpiresAt:        time.Unix(ticket.ExpiresAtUnix, 0).UTC(),
 		TransportID:      tid,
 		DeviceProps:      props,
@@ -1112,7 +1184,7 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	acceptCtx, acceptCancel := context.WithCancel(context.Background())
-	sess, _ := transport.(*Session)
+	sess, _ := transport.(*tunnel.Session)
 	rs := &RemoteSession{
 		meta:            meta,
 		hostPub:         append(ed25519.PublicKey(nil), ticket.HostPubKey...),
@@ -1135,12 +1207,12 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 		nowFn:           opts.Now,
 	}
 	if sess != nil {
-		setSessionScreenStats(sess, func() (uint64, uint64, uint64, uint64, uint64, bool) {
+		sess.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
 			return screenTrackerSnapshot(&rs.screen, rs.screenBudgetHit.Load())
 		})
 		sess.SetHandlers(
-			func(notice TerminalNotice) {
-				if notice.Op != CtlTypeOwnerRevoked {
+			func(notice tunnel.TerminalNotice) {
+				if notice.Op != tunnel.CtlTypeOwnerRevoked {
 					return
 				}
 				if notice.LeaseID != rs.meta.LeaseID || notice.Fence != rs.meta.Fence {
@@ -1169,11 +1241,11 @@ func NewRemoteSessionWithOptions(ticket *Ticket, transport StreamTransport, opts
 	return rs
 }
 
-// TerminalNotice returns the first authenticated, generation-bound owner_revoked
+// tunnel.TerminalNotice returns the first authenticated, generation-bound owner_revoked
 // notice received from the host over the ctl lane, if any.
-func (r *RemoteSession) TerminalNotice() (TerminalNotice, bool) {
+func (r *RemoteSession) TerminalNotice() (tunnel.TerminalNotice, bool) {
 	if r == nil {
-		return TerminalNotice{}, false
+		return tunnel.TerminalNotice{}, false
 	}
 	r.termMu.Lock()
 	n := r.termNotice
@@ -1182,32 +1254,32 @@ func (r *RemoteSession) TerminalNotice() (TerminalNotice, bool) {
 		return *n, true
 	}
 	if r.session != nil {
-		if sn, ok := r.session.TerminalNotice(); ok && sn.Op == CtlTypeOwnerRevoked {
+		if sn, ok := r.session.TerminalNotice(); ok && sn.Op == tunnel.CtlTypeOwnerRevoked {
 			return sn, true
 		}
 	}
-	return TerminalNotice{}, false
+	return tunnel.TerminalNotice{}, false
 }
 
 // RecordCause sets the authoritative CloseCause on the underlying Session.
-func (r *RemoteSession) RecordCause(cause CloseCause, phase ClosePhase) {
+func (r *RemoteSession) RecordCause(cause tunnel.CloseCause, phase tunnel.ClosePhase) {
 	if r != nil && r.session != nil {
 		r.session.RecordCause(cause, phase)
 	}
 }
 
 // CloseReport returns the zero-secret CloseReport from the underlying Session.
-func (r *RemoteSession) CloseReport() CloseReport {
+func (r *RemoteSession) CloseReport() tunnel.CloseReport {
 	if r == nil || r.session == nil {
-		return CloseReport{Cause: CauseTransportError, Phase: PhaseTeardown}.Sanitized()
+		return tunnel.CloseReport{Cause: tunnel.CauseTransportError, Phase: tunnel.PhaseTeardown}.Sanitized()
 	}
 	return r.session.CloseReport()
 }
 
 // Path returns the session's negotiated path label (`relay`, `direct_lan`, `direct_p2p`, `turn_udp`).
-func (r *RemoteSession) Path() PathKind {
+func (r *RemoteSession) Path() tunnel.PathKind {
 	if r == nil || r.session == nil {
-		return PathRelay
+		return tunnel.PathRelay
 	}
 	return r.session.Path()
 }
@@ -1227,7 +1299,7 @@ func (r *RemoteSession) NotifyCallerReleased(ctx context.Context, _ string) erro
 	if r.session == nil {
 		return envelope.New(envelope.CodeInternal, "remote session has no ctl lane")
 	}
-	return r.session.SendTerminal(ctx, CtlTypeCallerReleased, CauseCallerReleased)
+	return r.session.SendTerminal(ctx, tunnel.CtlTypeCallerReleased, tunnel.CauseCallerReleased)
 }
 
 func lockRemotePort(r *RemoteSession, port uint16) func() {
@@ -1265,7 +1337,7 @@ func acceptRemoteReverseLoop(r *RemoteSession) {
 			return
 		}
 		r.wg.Add(1)
-		go func(s Stream) {
+		go func(s tunnel.Stream) {
 			defer r.wg.Done()
 			var req rpcRequest
 			if err := readRPC(s, &req); err != nil {
@@ -1341,7 +1413,7 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 // OpenScreen executes the `open_screen` tunnel RPC and establishes the
 // dedicated screen lane: two typed native QUIC streams on direct, or one
 // dedicated `/v1/data?channel=screen` WebSocket on relay (NO smux).
-func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (*ScreenLane, error) {
+func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
@@ -1366,12 +1438,12 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 	}
 
 	var (
-		videoEnc *EncryptedConn
-		inputEnc *EncryptedConn
+		videoEnc *tunnel.EncryptedConn
+		inputEnc *tunnel.EncryptedConn
 	)
 	switch resp.ScreenMode {
-	case screenModeDirect:
-		sm := sessionScreenMux(r.session)
+	case tunnel.ScreenModeDirect:
+		sm := r.session.ScreenMux()
 		if sm == nil {
 			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "session does not support direct QUIC screen streams")
 		}
@@ -1379,7 +1451,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		if err != nil {
 			return nil, err
 		}
-	case screenModeRelay:
+	case tunnel.ScreenModeRelay:
 		if r.relayDataDialer == nil || r.callerAuth == nil || r.ticket == nil {
 			return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured on caller session")
 		}
@@ -1387,7 +1459,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		if r.nowFn != nil {
 			now = r.nowFn()
 		}
-		enc, derr := DialCallerScreenLane(dialCtx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
+		enc, derr := tunnel.DialCallerScreenLane(dialCtx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
 		if derr != nil {
 			return nil, derr
 		}
@@ -1397,7 +1469,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req ScreenOpenRequest) (
 		return nil, envelope.New(envelope.CodeInternal, "host returned unknown screen mode %q", resp.ScreenMode)
 	}
 
-	lane := &ScreenLane{
+	lane := &tunnel.ScreenLane{
 		Video:        videoEnc,
 		Input:        inputEnc,
 		Mode:         resp.ScreenMode,
@@ -1775,3 +1847,134 @@ func spliceStreams(ctx context.Context, a, b io.ReadWriteCloser) {
 	_ = a.Close()
 	_ = b.Close()
 }
+
+// screenTracker holds cumulative closed+active screen lane counters shared
+// by HostSession and RemoteSession.
+type screenTracker struct {
+	mu       sync.Mutex
+	sessions uint64
+	active   *tunnel.ScreenLane
+	txB      uint64
+	rxB      uint64
+	txF      uint64
+	rxF      uint64
+}
+
+func retireScreenTrackerActiveLocked(t *screenTracker) *tunnel.ScreenLane {
+	prev := t.active
+	t.active = nil
+	if prev != nil {
+		txB, rxB, txF, rxF := prev.Stats()
+		t.txB += txB
+		t.rxB += rxB
+		t.txF += txF
+		t.rxF += rxF
+	}
+	return prev
+}
+
+func screenTrackerSnapshot(t *screenTracker, budgetHit bool) (sessions, txB, rxB, txF, rxF uint64, hit bool) {
+	t.mu.Lock()
+	sessions, txB, rxB, txF, rxF, hit = t.sessions, t.txB, t.rxB, t.txF, t.rxF, budgetHit
+	if t.active != nil {
+		atxB, arxB, atxF, arxF := t.active.Stats()
+		txB += atxB
+		rxB += arxB
+		txF += atxF
+		rxF += arxF
+	}
+	t.mu.Unlock()
+	return
+}
+
+// screenPrepareRun tracks one in-flight tunnel.ScreenPrepareFunc call for a single
+// open_screen generation.
+type screenPrepareRun struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	prepared any
+	abort    func()
+	err      error
+}
+
+// startScreenPrepare launches prepare on a child of parent. It returns nil
+// when prepare is nil (legacy ScreenHandler mode).
+func startScreenPrepare(parent context.Context, prepare tunnel.ScreenPrepareFunc, info tunnel.ScreenOpenInfo) *screenPrepareRun {
+	if prepare == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	run := &screenPrepareRun{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(run.done)
+		run.prepared, run.abort, run.err = prepare(ctx, info)
+		if run.err != nil {
+			run.prepared, run.abort = nil, nil
+		}
+	}()
+	return run
+}
+
+// wait blocks until prepare returns and yields its outcome. The prepare
+// context stays live so a successful prepared value keeps working for the
+// handler that now owns it; call release when the generation ends.
+func (r *screenPrepareRun) wait() (any, error) {
+	<-r.done
+	return r.prepared, r.err
+}
+
+// discard cancels an unfinished prepare, waits for it to return, and calls
+// abort when it had succeeded. Used on every path where the lane is not
+// handed to ScreenPreparedHandler.
+func (r *screenPrepareRun) discard() {
+	if r == nil {
+		return
+	}
+	r.cancel()
+	<-r.done
+	if r.err == nil && r.abort != nil {
+		r.abort()
+	}
+}
+
+// release cancels the prepare context once the generation has ended.
+func (r *screenPrepareRun) release() {
+	if r != nil {
+		r.cancel()
+	}
+}
+
+func writeRPCFrame(w io.Writer, body []byte) error {
+	buf := make([]byte, 4+len(body))
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(body)))
+	copy(buf[4:], body)
+	_, err := w.Write(buf)
+	return err
+}
+
+func readRPCFrame(r io.Reader, maxLen int) ([]byte, error) {
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	if int(n) > maxLen {
+		return nil, fmt.Errorf("control frame length %d exceeds max %d", n, maxLen)
+	}
+	buf := make([]byte, n)
+	if n > 0 {
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+// prefetchedStream reads through an open's read-ahead and keeps the
+// stream's half-close and deadline.
+type prefetchedStream struct {
+	tunnel.Stream
+	pf *adbproto.Prefetch
+}
+
+func (s prefetchedStream) Read(b []byte) (int, error) { return s.pf.Read(b) }
