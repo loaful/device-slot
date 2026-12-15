@@ -398,6 +398,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 			cause, detail = CauseExpired, "lease deadline reached"
 		}
 		signalTerm(termSignal{cause: cause, detail: detail, code: reason})
+		lgate.recordStopCause(tunnel.CloseCause(cause))
 		return lgate.Revoke(reason)
 	}
 
@@ -405,7 +406,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 		ctx, cfg.StateDir, req.Serial, req.TransportID, callerFP, req.Broker,
 		req.Rights, caps.Profile, ttl, cfg.poolLockTimeout(),
 		cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
-		cfg.DiscoverDevices, cfg.StartControl, onControlRevoke,
+		cfg.DiscoverDevices, lgate.controlStarter(cfg.StartControl), onControlRevoke,
 		true, true, "share", "share:",
 	)
 	if err != nil {

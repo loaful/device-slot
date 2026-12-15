@@ -78,6 +78,11 @@ type hxDevice struct {
 
 	// cleanupDelay (ns) delays each screen-cleanup verification reply.
 	cleanupDelay atomic.Int64
+	// holdDummy, when set, holds the scrcpy video socket's dummy byte until
+	// it is closed (a Stop during screen startup); onVideoConnect runs when
+	// the video socket connects.
+	holdDummy      chan struct{}
+	onVideoConnect func()
 
 	// afterAccept, when set (tests of the device itself), runs between
 	// Accept and registration.
@@ -362,6 +367,16 @@ func (d *hxDevice) handleScrcpy(conn net.Conn, scid string) {
 }
 
 func (d *hxDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan struct{}) {
+	if d.onVideoConnect != nil {
+		d.onVideoConnect()
+	}
+	if d.holdDummy != nil {
+		select {
+		case <-d.holdDummy:
+		case <-d.closing:
+			return
+		}
+	}
 	_, _ = conn.Write([]byte{0})
 	select {
 	case <-sec:

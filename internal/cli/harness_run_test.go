@@ -90,6 +90,13 @@ type hxStopPlan struct {
 	// Blackhole freezes all UDP and broker traffic at the click (100% loss:
 	// a stuck peer) until the Stop returns.
 	Blackhole bool
+	// ViaCLI stops through the public `lend stop` command instead of the
+	// control-socket helper.
+	ViaCLI bool
+	// ReleaseAtAccess makes the Caller release its hold the moment the
+	// Owner's access barrier is acknowledged, racing the Owner's teardown
+	// (review S2-6: the end must still be attributed to the Owner Stop).
+	ReleaseAtAccess bool
 	// SlowCleanup delays every device screen-cleanup verification by this
 	// long (spec §10.5 "slow disk": device housekeeping is not on the
 	// access barrier).
@@ -133,13 +140,16 @@ type hxResult struct {
 	// R1 (Owner Stop) measurements.
 	StopIssued      bool
 	StopClickToDone time.Duration // Stop request -> Stop acknowledgement (access revoked)
-	StopErr         string
-	StopHit         string // boundary the click landed in: pre_transport | handshake | commit | post_commit | active
-	StopAfterClick  time.Duration
-	Outcome         string // setup_cancelled | committed_then_revoked | active_revoked
-	CallerErr       string // Caller envelope error code when the hold never became active
-	OwnerErr        string // Owner `lend accept` envelope error code
-	SetupErr        string // screen attach failure recorded under an Owner Stop
+	// JournalAfterStop counts the Owner's screen journal entries for the
+	// slot when a CLI Stop returned (Stop.ViaCLI): verified cleanup leaves 0.
+	JournalAfterStop int
+	StopErr          string
+	StopHit          string // boundary the click landed in: pre_transport | handshake | commit | post_commit | active
+	StopAfterClick   time.Duration
+	Outcome          string // setup_cancelled | committed_then_revoked | active_revoked
+	CallerErr        string // Caller envelope error code when the hold never became active
+	OwnerErr         string // Owner `lend accept` envelope error code
+	SetupErr         string // screen attach failure recorded under an Owner Stop
 
 	PreBarrier  hxBarrierCounts // positive control: strictly before the acknowledgement
 	PostBarrier hxBarrierCounts // gated: after the acknowledgement
@@ -264,6 +274,15 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res := hxResult{Scenario: sc.Name}
 	serial := "USB-HX-1"
 	dev := startHXDevice(t, serial, sc.FrameInterval)
+	var videoConnectNS atomic.Int64
+	var releaseDummy func()
+	if sc.Stop != nil && sc.Stop.Entry == "screen_startup" {
+		hold := make(chan struct{})
+		var once sync.Once
+		releaseDummy = func() { once.Do(func() { close(hold) }) }
+		dev.holdDummy = hold
+		defer releaseDummy()
+	}
 	var ownerErr io.Writer = io.Discard
 	if sc.Stop != nil {
 		dev.cleanupDelay.Store(int64(sc.Stop.SlowCleanup))
@@ -304,6 +323,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		if sc.Stop == nil || sc.Stop.Entry != entry {
 			return
 		}
+		if entry == "screen_startup" {
+			defer func() {
+				// The device answers only after the Stop returned.
+				go func() { stopWG.Wait(); releaseDummy() }()
+			}()
+		}
 		stopOnce.Do(func() {
 			stopWG.Add(1)
 			go func() {
@@ -316,6 +341,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		})
 	}
 
+	if releaseDummy != nil {
+		dev.onVideoConnect = func() {
+			videoConnectNS.CompareAndSwap(0, hxNow())
+			fire("screen_startup")
+		}
+	}
 	callerP2P := hxProvider(newHXEndpointNet(router, "en0", callerCIDR))
 	callerP2P.OnQUICConnected = func(role string, _ *quic.Conn) {
 		if role == "caller" {
@@ -342,8 +373,15 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 
 	provState := shortCLIStateDir(t, "ds-hx-ps-")
 	provHome := shortCLIStateDir(t, "ds-hx-ph-")
+	// Owner environment (also used by a CLI Stop).
+	provEnv := map[string]string{"DEVICE_SLOT_STATE_DIR": provState, "DEVICE_SLOT_ADB_PORT": dev.port(), "HOME": provHome}
+	provADB := borrowTestADBClient{devices: map[string]adb.DeviceInfo{
+		serial: {Serial: serial, State: "device", Props: map[string]string{"model": "Pixel_HX", "transport_id": "1"}},
+	}}
+
 	callState := shortCLIStateDir(t, "ds-hx-cs-")
 	callHome := shortCLIStateDir(t, "ds-hx-ch-")
+	callEnv := map[string]string{"DEVICE_SLOT_STATE_DIR": callState, "HOME": callHome, "PATH": os.Getenv("PATH")}
 	if _, err := lend.SaveConfig(provState, lend.Config{
 		Version:   lend.ConfigVersion,
 		Brokers:   []string{hb.URL},
@@ -358,6 +396,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	// --- Owner Stop (assigned before either side starts: the provider
 	// hooks may fire it) ---
 	var barrierNS, stopClickNS atomic.Int64
+	var holdLease atomic.Pointer[string]
+	var accessRelease sync.WaitGroup
 	var sendMu sync.Mutex
 	var hostSends []int64
 	restoreObserver := tunnel.ObserveHostPayloadWrites(func(int) {
@@ -408,6 +448,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			hb.proxy.blackhole.Store(true)
 		}
 		switch {
+		case sc.Stop.Entry == "screen_startup" && videoConnectNS.Load() != 0 && firstFrameNS.Load() == 0:
+			res.StopHit = "screen_startup"
 		case firstFrameNS.Load() != 0:
 			res.StopHit = "active"
 		case commitDoneNS.Load() != 0:
@@ -420,9 +462,40 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			res.StopHit = "pre_transport"
 		}
 		res.StopAfterClick = since(click)
-		serr := adbadapter.RequestControlRevoke(sctx, provState, rec.LeaseID, rec.Fence, envelope.CodePreempted)
-		done := hxNow()
-		barrierNS.Store(done)
+		var serr error
+		if sc.Stop.ViaCLI {
+			// The public `lend stop` command: it returns only after the
+			// holder reports verified cleanup, then releases the slot.
+			var out, errOut bytes.Buffer
+			code := Execute(BuildFor("device-slot"), Process{
+				Argv0: "device-slot", Args: []string{"--json", "lend", "stop", serial},
+				Getenv: func(k string) string { return provEnv[k] }, Environ: func() []string { return nil },
+				Home: provHome, Cwd: provHome, ADB: provADB,
+				Streams: envelope.Streams{In: strings.NewReader(""), Out: &out, Err: &errOut},
+			})
+			barrierNS.Store(hxNow())
+			if code != 0 {
+				serr = envelope.New(envelope.CodeInternal, "lend stop exit %d: %s", code, strings.TrimSpace(out.String()))
+			}
+			journal, _ := store.ReadScreenJournalsForSerial(provState, serial)
+			res.JournalAfterStop = len(journal)
+		} else {
+			serr = adbadapter.RequestControlRevokeAccess(sctx, provState, rec.LeaseID, rec.Fence, envelope.CodePreempted, func() {
+				barrierNS.Store(hxNow())
+				if lease := holdLease.Load(); sc.Stop.ReleaseAtAccess && lease != nil {
+					accessRelease.Add(1)
+					go func() {
+						defer accessRelease.Done()
+						_ = execBorrowTestProc(envProcess("device-slot", []string{"borrow", "release", "--lease", *lease, "--json"},
+							callHome, callEnv, envelope.Streams{Out: io.Discard, Err: io.Discard}))
+					}()
+				}
+			})
+			if barrierNS.Load() == 0 {
+				barrierNS.Store(hxNow())
+			}
+		}
+		done := barrierNS.Load()
 		sinks.endStop()
 		res.StopIssued = true
 		res.StopClickToDone = time.Duration(done - click)
@@ -439,7 +512,6 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	// --- Caller: borrow --hold ---
 	errR, errW := io.Pipe()
 	outR, outW := io.Pipe()
-	callEnv := map[string]string{"DEVICE_SLOT_STATE_DIR": callState, "HOME": callHome, "PATH": os.Getenv("PATH")}
 	borrowDone := make(chan int, 1)
 	go func() {
 		defer errW.Close()
@@ -463,10 +535,6 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 
 	// --- Owner: lend accept ---
-	provEnv := map[string]string{"DEVICE_SLOT_STATE_DIR": provState, "DEVICE_SLOT_ADB_PORT": dev.port(), "HOME": provHome}
-	provADB := borrowTestADBClient{devices: map[string]adb.DeviceInfo{
-		serial: {Serial: serial, State: "device", Props: map[string]string{"model": "Pixel_HX", "transport_id": "1"}},
-	}}
 	var provOut bytes.Buffer
 	ownerDone := make(chan int, 1)
 	go func() {
@@ -512,6 +580,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		switch {
 		case ho.err == nil && ho.env.OK:
 			hold = ho.env
+			lease := ho.env.Data.LeaseID
+			holdLease.Store(&lease)
 			res.Committed = true
 			res.Path = ho.env.Data.Path
 		case ho.err == nil && ho.env.Error != nil:
@@ -709,6 +779,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		}
 	}
 	stopWG.Wait()
+	accessRelease.Wait()
 	if sc.Stop != nil && !pressureClosed(pressureDone) {
 		time.Sleep(hxObserveAfterBarrier)
 	}

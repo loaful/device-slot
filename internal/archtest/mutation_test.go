@@ -100,6 +100,10 @@ func gateMutants() []gateMutant {
 		m.Witness = "click to access revoked took"
 		return m
 	}
+	harness := func(id, file, anchor, repl, killer, witness string) gateMutant {
+		return gateMutant{ID: id, File: file, Anchor: anchor, Repl: repl, Pkg: "./internal/cli",
+			Run: "^" + killer + "$", Killer: killer, Witness: witness}
+	}
 	openMutant := func(id, file, anchor, repl string) gateMutant {
 		return gateMutant{ID: id, File: file, Anchor: anchor, Repl: repl, Pkg: "./internal/cli",
 			Run: "^TestHarnessAbandonedOpenNeverReachesDevice$", Killer: "TestHarnessAbandonedOpenNeverReachesDevice",
@@ -185,6 +189,25 @@ func gateMutants() []gateMutant {
 			Anchor: "missing prepared screen session\")\n\t\t\twriteHostScreenPrepErr(lane, budget, err)\n\t\t\treturn err\n\t\t}\n\t\tendCode := ServeSessionOverLane(ctx, sess, lane, budget)\n\t\tsess.CloseDeferringDeviceCleanup(endCode)",
 			Repl:   "missing prepared screen session\")\n\t\t\twriteHostScreenPrepErr(lane, budget, err)\n\t\t\treturn err\n\t\t}\n\t\tendCode := ServeSessionOverLane(ctx, sess, lane, budget)\n\t\t_ = sess.CloseWithReason(endCode)",
 		}),
+		// R1 bound (review S2-1 follow-up): a Stop during screen startup
+		// waits on the startup rollback's device verification again.
+		r1bound("R1_startup_cleanup_on_barrier", gateMutant{
+			File:   "internal/screen/session.go",
+			Anchor: "\t\tif cfg.DeferDeviceCleanup {",
+			Repl:   "\t\tif false && cfg.DeferDeviceCleanup {",
+		}),
+		// Review S2-5: the control-socket revoke no longer waits for the
+		// holder's verified cleanup, so `lend stop` releases a slot whose
+		// screen cleanup is still unverified.
+		harness("L_stop_releases_before_cleanup", "internal/lend/worker.go",
+			"\t\t\tr.SetAwaitReusable(lg.awaitReusable)", "\t\t\t_ = r",
+			"TestHarnessLendStopWaitsForVerifiedCleanup", "still unverified"),
+		// Review S2-6: the Stop's cause is no longer recorded when it wins,
+		// so a Caller release after the acknowledgement takes the history.
+		harness("L_stop_cause_unrecorded", "internal/lend/worker.go",
+			"\t\tlgate.recordStopCause(tunnel.CloseCause(cause))\n\t\tif inPreGrant.Load() {",
+			"\t\tif inPreGrant.Load() {",
+			"TestHarnessOwnerStopAttributedWhenCallerReleasesAtAccess", "want owner_revoked"),
 		// Spec §11 (review S2-3): an open whose requester left before OKAY
 		// still reaches the device when either side ignores it.
 		openMutant("O_adapter_ignores_requester", "internal/adbadapter/server.go",

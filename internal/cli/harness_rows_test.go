@@ -256,7 +256,7 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	n := hxRuns(8, 1000)
+	n := hxRuns(10, 1000)
 	hxReport(t, fmt.Sprintf("\n### Row R1 (%s)\n\n"+
 		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|",
 		time.Now().UTC().Format(time.RFC3339)))
@@ -272,10 +272,11 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 		sc.Workload = true
 		sc.TapEvery = 20 * time.Millisecond
 		sc.Window = 2 * time.Second
-		// Entries cycle over the direct boundaries plus an active Stop on a
-		// forced-relay lease (review S2-4: the barrier on RelayCarrier).
-		entry := [...]string{"handshake", "commit", "active", "relay-active"}[i%4]
-		plan := &hxStopPlan{Entry: entry, Blackhole: (i/4)%2 == 1,
+		// Entries cycle over the direct boundaries, an active Stop on a
+		// forced-relay lease (review S2-4: the barrier on RelayCarrier), and
+		// a Stop while the Host's screen is still starting (review S2-1).
+		entry := [...]string{"handshake", "commit", "active", "relay-active", "screen_startup"}[i%5]
+		plan := &hxStopPlan{Entry: entry, Blackhole: (i/5)%2 == 1,
 			SlowCleanup: hxR1SlowCleanup, SlowActiveEvent: hxR1SlowActiveEvent}
 		if entry == "relay-active" {
 			plan.Entry = "active"
@@ -340,6 +341,12 @@ func hxCheckR1(t *testing.T, i int, entry string, r hxResult) {
 	t.Helper()
 	if r.StopErr != "" {
 		t.Errorf("run %d: Owner Stop failed: %s", i, r.StopErr)
+	}
+	// The Owner Stop wins every R1 run (the Caller releases only after the
+	// acknowledgement), so the Owner's history must attribute the end to it
+	// (review S2-6).
+	if r.Committed && r.OwnerCause != "owner_revoked" {
+		t.Errorf("run %d entry=%s: owner history cause = %q, want owner_revoked", i, entry, r.OwnerCause)
 	}
 	if r.StopClickToDone > hxR1AccessBound {
 		t.Errorf("run %d entry=%s: click to access revoked took %s, want <= %s", i, entry, r.StopClickToDone, hxR1AccessBound)
