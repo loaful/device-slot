@@ -489,3 +489,9 @@ func appendLenStr(b []byte, s string) []byte {
 	b = appendUint32(b, uint32(len(s)))
 	return append(b, s...)
 }
+
+// TicketDigest is the SHA-256 of the ticket's canonical signed payload: the
+// handle carriers bind their transcripts to (v0.9.0 spec §5).
+func TicketDigest(t *Ticket) [32]byte {
+	return sha256.Sum256(canonicalTicketPayload(t))
+}

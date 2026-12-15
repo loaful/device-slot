@@ -897,7 +897,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	var (
 		mode       string
 		channel    string
-		waitDirect func(ctx context.Context) (video, input *tunnel.EncryptedConn, err error)
+		waitDirect func(ctx context.Context) (video, input tunnel.ScreenConn, err error)
 		cancelPrep func()
 	)
 	if isDirect {
@@ -948,8 +948,8 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		defer prep.release()
 
 		var (
-			videoEnc *tunnel.EncryptedConn
-			inputEnc *tunnel.EncryptedConn
+			videoEnc tunnel.ScreenConn
+			inputEnc tunnel.ScreenConn
 			derr     error
 		)
 		dialCtx, dialCancel := context.WithTimeout(laneCtx, tunnel.DefaultRelayDialTimeout)
@@ -1499,8 +1499,8 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 	}
 
 	var (
-		videoEnc *tunnel.EncryptedConn
-		inputEnc *tunnel.EncryptedConn
+		videoEnc tunnel.ScreenConn
+		inputEnc tunnel.ScreenConn
 	)
 	switch resp.ScreenMode {
 	case tunnel.ScreenModeDirect:

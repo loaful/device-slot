@@ -669,7 +669,6 @@ func handshakeCallerFrame(
 	}
 	ec.isClient = true
 	ec.channel = channel
-	ec.substreamMaster = keys.substreamMaster
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
 	return ec, nil
@@ -872,18 +871,16 @@ func handshakeHostFrame(
 	ec.isClient = false
 	ec.channel = channel
 	ec.hostPayload = !strings.Contains(channel, ChannelCtl)
-	ec.substreamMaster = keys.substreamMaster
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
 	return ec, nil
 }
 
 type derivedKeys struct {
-	c2hKey          []byte
-	h2cKey          []byte
-	clientConfirm   []byte
-	serverConfirm   []byte
-	substreamMaster []byte
+	c2hKey        []byte
+	h2cKey        []byte
+	clientConfirm []byte
+	serverConfirm []byte
 }
 
 func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence uint64, channel string, streamID uint32) (derivedKeys, error) {
@@ -908,16 +905,11 @@ func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence 
 	if err != nil {
 		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf confirm-s: %v", err)
 	}
-	sub, err := hkdf.Key(sha256.New, ikm, transcript, baseInfo+"|substream", 32)
-	if err != nil {
-		return derivedKeys{}, envelope.New(envelope.CodeInternal, "hkdf substream: %v", err)
-	}
 	return derivedKeys{
-		c2hKey:          c2h,
-		h2cKey:          h2c,
-		clientConfirm:   cc,
-		serverConfirm:   sc,
-		substreamMaster: sub,
+		c2hKey:        c2h,
+		h2cKey:        h2c,
+		clientConfirm: cc,
+		serverConfirm: sc,
 	}, nil
 }
 
@@ -969,9 +961,6 @@ type EncryptedConn struct {
 	channel       string
 	checkFence    FenceCheck
 	checkDeadline DeadlineCheck
-
-	substreamMu     sync.Mutex
-	substreamMaster []byte
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1075,69 +1064,6 @@ func (c *EncryptedConn) WireCostForPayload(payloadLen int) (frames, wireBytes ui
 	chunks := (payloadLen + maxFramePayload - 1) / maxFramePayload
 	overhead := fixedHeaderSize + len(c.leaseID) + c.txAEAD.Overhead()
 	return uint64(chunks), uint64(chunks*overhead + payloadLen)
-}
-
-// DeriveSubstream constructs an independent per-ADB-stream EncryptedConn bound
-// to this handshaked lane's grant-derived substream master secret (spec §9 C1).
-// Each substream gets unique directional AES-256-GCM keys, its own strict
-// consecutive frame counters, and the same live pre-AEAD.Open CheckFence and
-// CheckDeadline enforcement as the parent lane.
-func (c *EncryptedConn) DeriveSubstream(conn net.Conn, streamID uint32) (*EncryptedConn, error) {
-	return c.DeriveNamedSubstream(conn, streamID, "substream")
-}
-
-// DeriveNamedSubstream constructs an independent EncryptedConn with HKDF domain
-// separation (e.g. "substream", "screen-video", "screen-input") bound to this
-// handshaked lane's substream master secret.
-func (c *EncryptedConn) DeriveNamedSubstream(conn net.Conn, streamID uint32, domain string) (*EncryptedConn, error) {
-	if c == nil || conn == nil {
-		return nil, envelope.New(envelope.CodeInvalidInput, "nil parent or substream connection")
-	}
-	if streamID < 2 {
-		return nil, envelope.New(envelope.CodeInvalidInput, "substream id %d must be >= 2", streamID)
-	}
-	if domain == "" {
-		return nil, envelope.New(envelope.CodeInvalidInput, "substream HKDF domain must be non-empty")
-	}
-	if c.checkDeadline != nil {
-		if err := c.checkDeadline(); err != nil {
-			return nil, err
-		}
-	}
-	if c.checkFence != nil {
-		if err := c.checkFence(c.leaseID, c.fence); err != nil {
-			return nil, err
-		}
-	}
-	c.substreamMu.Lock()
-	if c.closed.Load() || len(c.substreamMaster) != 32 {
-		c.substreamMu.Unlock()
-		return nil, io.EOF
-	}
-	master := append([]byte(nil), c.substreamMaster...)
-	c.substreamMu.Unlock()
-	defer clear(master)
-
-	info := fmt.Sprintf("device-slot-%s-v1|%s|%d|%s|%d", domain, c.leaseID, c.fence, c.channel, streamID)
-	c2h, err := hkdf.Key(sha256.New, master, nil, info+"|c2h", 32)
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "hkdf %s c2h: %v", domain, err)
-	}
-	h2c, err := hkdf.Key(sha256.New, master, nil, info+"|h2c", 32)
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "hkdf %s h2c: %v", domain, err)
-	}
-	txKey, rxKey := h2c, c2h
-	if c.isClient {
-		txKey, rxKey = c2h, h2c
-	}
-	sub, err := newEncryptedConn(newNetFrameConn(conn), c.leaseID, c.fence, streamID, txKey, rxKey, c.checkFence, c.checkDeadline)
-	if err != nil {
-		return nil, err
-	}
-	sub.isClient = c.isClient
-	sub.hostPayload = c.hostPayload
-	return sub, nil
 }
 
 func newEncryptedConn(
@@ -1560,10 +1486,6 @@ func (c *EncryptedConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	c.substreamMu.Lock()
-	clear(c.substreamMaster)
-	c.substreamMaster = nil
-	c.substreamMu.Unlock()
 	c.cancel()
 	return c.fc.CloseNow()
 }

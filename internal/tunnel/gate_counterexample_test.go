@@ -11,7 +11,6 @@ package tunnel
 // race with (message arrival, AEAD Open), never by counting gate calls.
 
 import (
-	"bytes"
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
@@ -288,26 +287,6 @@ func TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing(t *testing.T) 
 		}
 		if n > 0 || err == nil {
 			t.Fatalf("delivered %d bytes (%q, err=%v) after revocation during decrypt", n, buf[:n], err)
-		}
-	})
-}
-
-// G7: DeriveSubstream pre-derive gate. A revoked parent must not admit a new
-// substream.
-func TestGateCounterexampleNoSubstreamAdmittedAfterRevoke(t *testing.T) {
-	ceRevocations(t, func(t *testing.T, newPair func(*testing.T) *cePair) {
-		p := newPair(t)
-		p.a.substreamMaster = bytes.Repeat([]byte{7}, 32)
-		p.ga.revoked.Store(true)
-		x, y := net.Pipe()
-		defer x.Close()
-		defer y.Close()
-		sub, err := p.a.DeriveNamedSubstream(x, 2, "ce-domain")
-		if sub != nil {
-			_ = sub.Close()
-		}
-		if err == nil {
-			t.Fatal("DeriveSubstream admitted a new substream after revocation")
 		}
 	})
 }

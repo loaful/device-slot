@@ -188,7 +188,7 @@ func triggerPumpBudgetExhausted(p *hostLanePump) {
 	p.cancel()
 }
 
-func writePumpChecked(p *hostLanePump, ec *tunnel.EncryptedConn, raw []byte) bool {
+func writePumpChecked(p *hostLanePump, ec tunnel.ScreenConn, raw []byte) bool {
 	if p.isRelay && p.budget != nil {
 		f, wb := ec.WireCostForPayload(len(raw))
 		if len(raw) >= 5 && RecordType(raw[4]) == RecordEnd {
@@ -854,7 +854,7 @@ func dispatchProxyAck(p *RemoteProxy, ack AckMessage) {
 	}
 }
 
-func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec *tunnel.EncryptedConn, lctx context.Context, videoStream bool) {
+func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.ScreenConn, lctx context.Context, videoStream bool) {
 	defer p.wg.Done()
 	for {
 		rec, err := ReadRawRecord(ec)

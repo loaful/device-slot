@@ -2,11 +2,11 @@ package p2p
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -447,13 +447,23 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		pr.OnQUICConnected("caller", qConn)
 	}
 
-	// Open 2 native QUIC streams: direct-data + direct-ctl bound to path epoch.
+	// Single-layer QUIC (v0.9.0 spec §5): the ctl stream's EpochHello /
+	// EpochHelloAck binds this TLS session to the ticket, fence, attempt and
+	// path; the candidate is ready only after the Host's Ack verifies.
 	epoch := p.Epoch
 	if epoch == 0 {
 		epoch = 1
 	}
+	// The Hello binds the path as classified now; the later Commit binds
+	// the final one (recheckPath may only run after stopWaves).
+	ctlDeadline := p.CheckDeadline
+	if p.CtlCheckDeadline != nil {
+		ctlDeadline = p.CtlCheckDeadline
+	}
+	dataGuard := tunnel.FenceGuardConfig{LeaseID: p.Ticket.LeaseID, Fence: p.Ticket.Fence, CheckDeadline: p.CheckDeadline}
+	ctlGuard := tunnel.FenceGuardConfig{LeaseID: p.Ticket.LeaseID, Fence: p.Ticket.Fence, CheckDeadline: ctlDeadline}
 	laneStart := time.Now()
-	dataEnc, ctlEnc, err := handshakeCallerQUICLanes(hsCtx, qConn, p, epoch, nowFn())
+	ctlLane, err := callerEpochHandshake(hsCtx, qConn, p.Ticket, epoch, pathKind, ctlGuard)
 	rec.markLaneAuthDuration(time.Since(laneStart))
 	if err != nil {
 		qCause := context.Cause(qConn.Context())
@@ -505,9 +515,10 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	}
 
 	sess, err := tunnel.NewSession(&tunnel.LanePair{
-		Data:          dataEnc,
-		Ctl:           ctlEnc,
-		DataMux:       newQUICDataMux(qConn, dataEnc, true, p.Watchdog.DataAckTimeout),
+		Ctl:           ctlLane,
+		DataMux:       newQUICDataMux(qConn, dataGuard, true),
+		LeaseID:       p.Ticket.LeaseID,
+		Fence:         p.Ticket.Fence,
 		Path:          pathKind,
 		SetupDuration: time.Since(start),
 		IsClient:      true,
@@ -585,7 +596,14 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	tlsCfg, err := lend.DirectServerTLSConfig(p.HostPriv, p.ExpectedCallerPub, nowFn())
+	// The Host pins the Caller identity the ticket it signed binds
+	// (Ticket v2 CallerIDPub), never a key from elsewhere.
+	callerPin := ed25519.PublicKey(p.Ticket.CallerIDPub)
+	if len(callerPin) != ed25519.PublicKeySize || (p.ExpectedCallerPub != nil && !callerPin.Equal(p.ExpectedCallerPub)) {
+		_ = pktConn.Close()
+		return failResult(envelope.New(envelope.CodeApprovalBindingFailed, "ticket does not bind the Caller identity this attempt expects"))
+	}
+	tlsCfg, err := lend.DirectServerTLSConfig(p.HostPriv, callerPin, nowFn())
 	if err != nil {
 		_ = pktConn.Close()
 		return failResult(err)
@@ -688,8 +706,17 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	if epoch == 0 {
 		epoch = 1
 	}
+	ctlFence, ctlDeadline := p.CheckFence, p.CheckDeadline
+	if p.CtlCheckFence != nil {
+		ctlFence = p.CtlCheckFence
+	}
+	if p.CtlCheckDeadline != nil {
+		ctlDeadline = p.CtlCheckDeadline
+	}
+	dataGuard := tunnel.FenceGuardConfig{LeaseID: p.Ticket.LeaseID, Fence: p.Ticket.Fence, CheckFence: p.CheckFence, CheckDeadline: p.CheckDeadline}
+	ctlGuard := tunnel.FenceGuardConfig{LeaseID: p.Ticket.LeaseID, Fence: p.Ticket.Fence, CheckFence: ctlFence, CheckDeadline: ctlDeadline}
 	laneStart := time.Now()
-	dataEnc, ctlEnc, err := handshakeHostQUICLanes(hsCtx, qConn, p, epoch)
+	ctlLane, _, err := hostEpochHandshake(hsCtx, qConn, p.Ticket, epoch, ctlGuard)
 	rec.markLaneAuthDuration(time.Since(laneStart))
 	if err != nil {
 		qCause := context.Cause(qConn.Context())
@@ -731,9 +758,10 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}
 
 	sess, err := tunnel.NewSession(&tunnel.LanePair{
-		Data:          dataEnc,
-		Ctl:           ctlEnc,
-		DataMux:       newQUICDataMux(qConn, dataEnc, false, p.Watchdog.DataAckTimeout),
+		Ctl:           ctlLane,
+		DataMux:       newQUICDataMux(qConn, dataGuard, false),
+		LeaseID:       p.Ticket.LeaseID,
+		Fence:         p.Ticket.Fence,
 		Path:          pathKind,
 		SetupDuration: time.Since(start),
 		IsClient:      false,
@@ -1748,212 +1776,6 @@ func buildQUICConfig(ctx context.Context) *quic.Config {
 		InitialConnectionReceiveWindow: initConnWin,
 		MaxConnectionReceiveWindow:     maxConnWin,
 	}
-}
-
-func handshakeCallerQUICLanes(
-	ctx context.Context,
-	qConn *quic.Conn,
-	p lend.DirectAttemptParams,
-	epoch uint64,
-	now time.Time,
-) (*tunnel.EncryptedConn, *tunnel.EncryptedConn, error) {
-	dataChannel := fmt.Sprintf("direct-data/%d", epoch)
-	ctlChannel := fmt.Sprintf("direct-ctl/%d", epoch)
-
-	dataAuth := tunnel.CallerAuth{
-		ExpectedHostPub:    p.ExpectedHostPub,
-		DisklessX25519Priv: p.CallerDataPriv,
-		CheckDeadline:      p.CheckDeadline,
-	}
-	ctlAuth := dataAuth
-	if p.CtlCheckDeadline != nil {
-		ctlAuth.CheckDeadline = p.CtlCheckDeadline
-	}
-
-	laneCtx, cancelLanes := context.WithCancel(ctx)
-	defer cancelLanes()
-
-	type res struct {
-		enc *tunnel.EncryptedConn
-		err error
-	}
-	dataCh := make(chan res, 1)
-	ctlCh := make(chan res, 1)
-
-	openLane := func(tag byte, chName string, streamID uint32, auth tunnel.CallerAuth, out chan<- res) {
-		st, err := qConn.OpenStreamSync(laneCtx)
-		if err != nil {
-			cancelLanes()
-			out <- res{err: sanitizeQUICError(err)}
-			return
-		}
-		if dl, ok := laneCtx.Deadline(); ok {
-			_ = st.SetWriteDeadline(dl)
-		}
-		if _, err := st.Write([]byte{tag}); err != nil {
-			_ = st.Close()
-			cancelLanes()
-			out <- res{err: sanitizeQUICError(err)}
-			return
-		}
-		_ = st.SetWriteDeadline(time.Time{})
-		enc, err := tunnel.HandshakeCallerConn(laneCtx, newQUICStreamConn(st, qConn), p.Ticket, auth, chName, streamID, now)
-		if err != nil {
-			_ = st.Close()
-			cancelLanes()
-			out <- res{err: err}
-			return
-		}
-		out <- res{enc: enc}
-	}
-
-	go openLane(laneTagData, dataChannel, 0, dataAuth, dataCh)
-	go openLane(laneTagCtl, ctlChannel, 1, ctlAuth, ctlCh)
-
-	dRes := <-dataCh
-	cRes := <-ctlCh
-	if dRes.err != nil || cRes.err != nil {
-		if dRes.enc != nil {
-			_ = dRes.enc.Close()
-		}
-		if cRes.enc != nil {
-			_ = cRes.enc.Close()
-		}
-		return nil, nil, pickLaneHandshakeError(dRes.err, cRes.err)
-	}
-	return dRes.enc, cRes.enc, nil
-}
-
-func handshakeHostQUICLanes(
-	ctx context.Context,
-	qConn *quic.Conn,
-	p lend.DirectAttemptParams,
-	epoch uint64,
-) (*tunnel.EncryptedConn, *tunnel.EncryptedConn, error) {
-	dataChannel := fmt.Sprintf("direct-data/%d", epoch)
-	ctlChannel := fmt.Sprintf("direct-ctl/%d", epoch)
-
-	dataAuth := tunnel.HostAuth{
-		Ticket:        p.Ticket,
-		HostPriv:      p.HostPriv,
-		HostEphPriv:   p.HostEphPriv,
-		CheckFence:    p.CheckFence,
-		CheckDeadline: p.CheckDeadline,
-	}
-	ctlAuth := dataAuth
-	if p.CtlCheckFence != nil {
-		ctlAuth.CheckFence = p.CtlCheckFence
-	}
-	if p.CtlCheckDeadline != nil {
-		ctlAuth.CheckDeadline = p.CtlCheckDeadline
-	}
-
-	laneCtx, cancelLanes := context.WithCancel(ctx)
-	defer cancelLanes()
-
-	var (
-		dataSt *quic.Stream
-		ctlSt  *quic.Stream
-	)
-	for dataSt == nil || ctlSt == nil {
-		st, err := qConn.AcceptStream(laneCtx)
-		if err != nil {
-			if dataSt != nil {
-				_ = dataSt.Close()
-			}
-			if ctlSt != nil {
-				_ = ctlSt.Close()
-			}
-			return nil, nil, sanitizeQUICError(err)
-		}
-		if dl, ok := laneCtx.Deadline(); ok {
-			_ = st.SetReadDeadline(dl)
-		}
-		var tag [1]byte
-		if _, err := io.ReadFull(st, tag[:]); err != nil {
-			_ = st.Close()
-			if dataSt != nil {
-				_ = dataSt.Close()
-			}
-			if ctlSt != nil {
-				_ = ctlSt.Close()
-			}
-			return nil, nil, sanitizeQUICError(err)
-		}
-		_ = st.SetReadDeadline(time.Time{})
-		switch tag[0] {
-		case laneTagData:
-			if dataSt != nil {
-				_ = st.Close()
-				_ = dataSt.Close()
-				if ctlSt != nil {
-					_ = ctlSt.Close()
-				}
-				return nil, nil, envelope.New(envelope.CodeApprovalBindingFailed, "duplicate direct-data QUIC stream")
-			}
-			dataSt = st
-		case laneTagCtl:
-			if ctlSt != nil {
-				_ = st.Close()
-				_ = ctlSt.Close()
-				if dataSt != nil {
-					_ = dataSt.Close()
-				}
-				return nil, nil, envelope.New(envelope.CodeApprovalBindingFailed, "duplicate direct-ctl QUIC stream")
-			}
-			ctlSt = st
-		default:
-			_ = st.Close()
-			if dataSt != nil {
-				_ = dataSt.Close()
-			}
-			if ctlSt != nil {
-				_ = ctlSt.Close()
-			}
-			return nil, nil, envelope.New(envelope.CodeApprovalBindingFailed, "unknown direct QUIC lane tag 0x%02x", tag[0])
-		}
-	}
-
-	type res struct {
-		enc *tunnel.EncryptedConn
-		err error
-	}
-	dataCh := make(chan res, 1)
-	ctlCh := make(chan res, 1)
-
-	go func() {
-		enc, err := tunnel.HandshakeHostConn(laneCtx, newQUICStreamConn(dataSt, qConn), dataAuth, dataChannel, 0)
-		if err != nil {
-			_ = dataSt.Close()
-			cancelLanes()
-			dataCh <- res{err: err}
-			return
-		}
-		dataCh <- res{enc: enc}
-	}()
-	go func() {
-		enc, err := tunnel.HandshakeHostConn(laneCtx, newQUICStreamConn(ctlSt, qConn), ctlAuth, ctlChannel, 1)
-		if err != nil {
-			_ = ctlSt.Close()
-			cancelLanes()
-			ctlCh <- res{err: err}
-			return
-		}
-		ctlCh <- res{enc: enc}
-	}()
-
-	dRes := <-dataCh
-	cRes := <-ctlCh
-	if dRes.err != nil || cRes.err != nil {
-		if dRes.enc != nil {
-			_ = dRes.enc.Close()
-		}
-		if cRes.enc != nil {
-			_ = cRes.enc.Close()
-		}
-		return nil, nil, pickLaneHandshakeError(dRes.err, cRes.err)
-	}
-	return dRes.enc, cRes.enc, nil
 }
 
 // isSecurityOrPolicyCode reports whether code must NEVER fall back to relay

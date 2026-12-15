@@ -45,8 +45,8 @@ const (
 // acks h2c), each with its own HKDF-derived EncryptedConn keys and counters
 // (v0.5.0 spec §3.1).
 type ScreenStreamMux interface {
-	PrepareScreenAccept(gen uint32) (wait func(ctx context.Context) (video, input *EncryptedConn, err error), cancel func())
-	OpenScreenStreams(ctx context.Context, gen uint32) (video, input *EncryptedConn, err error)
+	PrepareScreenAccept(gen uint32) (wait func(ctx context.Context) (video, input ScreenConn, err error), cancel func())
+	OpenScreenStreams(ctx context.Context, gen uint32) (video, input ScreenConn, err error)
 }
 
 // ScreenOpenRequest carries optional caller-requested encoder ceilings for the
@@ -60,11 +60,11 @@ type ScreenOpenRequest struct {
 
 // ScreenLane represents one active dedicated screen data lane between Host and
 // Caller. On direct QUIC, Video and Input are two separate typed native QUIC
-// EncryptedConns; on relay, Video == Input is one dedicated /v1/data?channel=screen
+// streams behind FenceGuards; on relay, Video == Input is one dedicated /v1/data?channel=screen
 // WebSocket EncryptedConn without smux.
 type ScreenLane struct {
-	Video        *EncryptedConn
-	Input        *EncryptedConn
+	Video        ScreenConn
+	Input        ScreenConn
 	Mode         string   // "direct" | "relay"
 	Path         PathKind // negotiated carrier path ("direct_lan" | "direct_p2p" | "turn_udp" | "relay")
 	Channel      string   // relay channel name ("screen" or "screen-<gen>")

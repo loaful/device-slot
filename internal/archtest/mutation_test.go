@@ -80,9 +80,6 @@ func gateMutants() []gateMutant {
 		{"G6_read_post_decrypt",
 			"\t\t\t// Post-decrypt delivery check before handing plaintext to bridge/smux (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
 			"TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing"},
-		{"G7_substream_admission",
-			"\t\treturn nil, envelope.New(envelope.CodeInvalidInput, \"substream HKDF domain must be non-empty\")\n\t}\n\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleNoSubstreamAdmittedAfterRevoke"},
 	} {
 		ms = append(ms, encConnGates(g.id, g.anchor, g.killer)...)
 	}
@@ -214,6 +211,30 @@ func gateMutants() []gateMutant {
 			"\t\t\tcase <-pf.Gone():\n\t\t\t\tcancelOpen()", "\t\t\tcase <-pf.Gone():\n\t\t\t\t_ = cancelOpen"),
 		openMutant("O_host_ignores_requester", "internal/adbcap/session.go",
 			"\t\t\tcase <-pf.Gone():\n\t\t\t\tcancelOp()", "\t\t\tcase <-pf.Gone():\n\t\t\t\t_ = cancelOp"),
+	)
+	// FenceGuard (v0.9.0 spec §6.2): each check site of the single-layer
+	// QUIC stream gate, killed by its counterexample on both checks.
+	fg := func(id, anchor, repl, killer string) gateMutant {
+		return gateMutant{ID: id, File: "internal/tunnel/fenceguard.go", Anchor: anchor, Repl: repl,
+			Pkg: "./internal/tunnel", Run: "^" + killer + "$", Killer: killer}
+	}
+	ms = append(ms,
+		fg("F1_fenceguard_pre_read",
+			"func (g *FenceGuard) Read(p []byte) (int, error) {\n\tif err := g.check(); err != nil {\n\t\treturn 0, err\n\t}\n",
+			"func (g *FenceGuard) Read(p []byte) (int, error) {\n",
+			"TestFenceGuardRevokedReadLeavesTheStreamUnread"),
+		fg("F2_fenceguard_post_read",
+			"\tif cerr := g.check(); cerr != nil {\n\t\tclear(p[:n])\n\t\treturn 0, cerr\n\t}\n",
+			"",
+			"TestFenceGuardRevokeDuringReadDeliversNothing"),
+		fg("F2_fenceguard_post_read_clear",
+			"\t\tclear(p[:n])\n",
+			"",
+			"TestFenceGuardRevokeDuringReadDeliversNothing"),
+		fg("F3_fenceguard_pre_write",
+			"func (g *FenceGuard) Write(p []byte) (int, error) {\n\tif err := g.check(); err != nil {\n\t\treturn 0, err\n\t}\n",
+			"func (g *FenceGuard) Write(p []byte) (int, error) {\n",
+			"TestFenceGuardRevokedWriteSendsNothing"),
 	)
 	return ms
 }
