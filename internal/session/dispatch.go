@@ -106,6 +106,11 @@ func (d *Dispatcher) Dispatch(ctx context.Context, st tunnel.Stream) {
 		}
 	}
 	switch {
+	case h.Kind != tunnel.StreamData:
+		// Screen video/input and ctl traffic never ride the dispatched
+		// mux: they have their own typed seams (spec §4).
+		refused(envelope.New(envelope.CodeGuardRefused, "stream kind %d is not served by the dispatcher", h.Kind))
+		return
 	case h.Dir != d.inbound:
 		refused(envelope.New(envelope.CodeGuardRefused, "stream direction %d is not accepted here", h.Dir))
 		return

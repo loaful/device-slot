@@ -75,6 +75,9 @@ func TestDispatcherIsDefaultDeny(t *testing.T) {
 		{"not_granted", func(h *tunnel.StreamHeader) { h.Cap = tunnel.CapADB }},
 		{"no_handler", func(h *tunnel.StreamHeader) { h.Cap = tunnel.CapScreen }},
 		{"wrong_direction", func(h *tunnel.StreamHeader) { h.Dir = tunnel.DirHostToCaller }},
+		{"screen_video_kind", func(h *tunnel.StreamHeader) { h.Kind = tunnel.StreamScreenVideo }},
+		{"screen_input_kind", func(h *tunnel.StreamHeader) { h.Kind = tunnel.StreamScreenInput }},
+		{"ctl_expedited_kind", func(h *tunnel.StreamHeader) { h.Kind = tunnel.StreamCtlExpedited }},
 		{"stale_epoch", func(h *tunnel.StreamHeader) { h.Epoch = Epoch + 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
