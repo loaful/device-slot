@@ -179,7 +179,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), sc.Window+90*time.Second)
 	defer cancel()
 
 	// --- Caller: borrow --hold ---
@@ -192,7 +192,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		defer outW.Close()
 		p := envProcess("device-slot", []string{
 			"borrow", "--broker", hb.URL, "--rights", string(sc.Rights),
-			"--transport", string(sc.Transport), "--ttl", "5m", "--hold", "--json",
+			"--transport", string(sc.Transport), "--ttl", "30m", "--hold", "--json",
 		}, callHome, callEnv, envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW})
 		p.DirectProvider = callerProv
 		borrowDone <- execBorrowTestProc(p)
@@ -228,7 +228,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			DirectProvider: hostProv,
 			LendPresenter: lend.PresenterFunc(func(_ context.Context, _ lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				clickNS.Store(time.Now().UnixNano())
-				return lend.ConsentSelection{Action: lend.ActionGrant, Serial: serial, Rights: sc.Rights, TTL: 4 * time.Minute}, nil
+				return lend.ConsentSelection{Action: lend.ActionGrant, Serial: serial, Rights: sc.Rights, TTL: 20 * time.Minute}, nil
 			}),
 			Streams: envelope.Streams{In: strings.NewReader(linkEv.DirectURL + "\n"), Out: &provOut, Err: io.Discard},
 		})

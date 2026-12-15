@@ -6,7 +6,10 @@ package cli
 // row, >= 1000 R1 Stop runs) are opt-in:
 //
 //	DEVICE_SLOT_HARNESS_LONG=1 DEVICE_SLOT_HARNESS_REPORT=/tmp/hx.md \
-//	  go test -race -count=1 -timeout 120m -run 'TestHarness' ./internal/cli
+//	  go test -race -count=1 -timeout 240m -run 'TestHarness' ./internal/cli
+//
+// DEVICE_SLOT_HARNESS_RUNS overrides the run count, and
+// DEVICE_SLOT_HARNESS_WINDOW (e.g. 600s) the streaming window of one run.
 //
 // Recorded figures (TTFF, p95, gaps) are reported, never tuned; gating
 // asserts are limited to what this Goal's BOUNDARIES name.
@@ -66,6 +69,10 @@ func hxRowScenario(row string, seed int64) hxScenario {
 	}
 	if hxLong() {
 		base.Window = 10 * time.Second
+	}
+	if d, err := time.ParseDuration(os.Getenv("DEVICE_SLOT_HARNESS_WINDOW")); err == nil && d > 0 {
+		base.Window = d // seeded long runs, e.g. 600s
+		base.TapEvery = time.Second
 	}
 	return base
 }
