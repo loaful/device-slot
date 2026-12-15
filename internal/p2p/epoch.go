@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
+	"io"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -121,6 +123,17 @@ func isDirectPathKind(p tunnel.PathKind) bool {
 	return false
 }
 
+// peerEndedEpochStream reports whether err is the peer ending the epoch
+// stream on this authenticated connection (a FIN or a RESET_STREAM it
+// sent), as opposed to silence or a local deadline.
+func peerEndedEpochStream(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var se *quic.StreamError
+	return errors.As(err, &se) && se.Remote
+}
+
 // epochFailure is the fail-closed error for a confirmation that does not
 // verify: never a relay fallback.
 func epochFailure(what string) error {
@@ -157,6 +170,12 @@ func callerEpochHandshake(ctx context.Context, qConn *quic.Conn, tk *tunnel.Tick
 	raw, err := lane.ReadRecord(epochMaxRecordBytes)
 	if err != nil {
 		_ = lane.Close()
+		if peerEndedEpochStream(err) {
+			// The authenticated Host ended the exchange without an Ack: it
+			// refused the binding (its close code may still be in flight).
+			// Only silence is reachability (review S3-2).
+			return nil, epochFailure("host ended the exchange without an ack")
+		}
 		return nil, err
 	}
 	m, err := decodeEpochMsg(raw)

@@ -338,3 +338,51 @@ func TestClosedScreenGenerationsLeaveTheMux(t *testing.T) {
 		}
 	}
 }
+
+// S3-2 follow-up: the Host's binding close may arrive late (or never); the
+// Caller still fails closed on the Host ending the epoch stream without an
+// Ack, while a silent Host stays a reachability failure.
+func TestEpochStreamEndedWithoutAckFailsClosedEvenIfTheCloseIsLate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t.Run("rejected_close_delayed", func(t *testing.T) {
+		qp := newQUICPair(t, ctx)
+		callerTK := *qp.tk
+		callerTK.Fence++
+		go func() {
+			lane, _, err := hostEpochHandshake(ctx, qp.srv, qp.tk, 1, tunnel.FenceGuardConfig{})
+			if lane != nil {
+				_ = lane.Close()
+			}
+			if err != nil {
+				time.Sleep(laneCloseGrace + 100*time.Millisecond) // the close arrives after the grace
+				closeLaneHandshake(qp.srv, err)
+			}
+		}()
+		lane, cerr := callerEpochHandshake(ctx, qp.cli, &callerTK, 1, tunnel.PathDirectLAN, tunnel.FenceGuardConfig{})
+		if lane != nil {
+			_ = lane.Close()
+		}
+		got := classifyLaneHandshakeError(ctx, ctx, &icePacketConn{}, laneCloseCause(ctx, qp.cli, cerr), nil, cerr, newAttemptRecorder())
+		if _, fb := lend.AsDirectFallbackError(got); fb || envelope.As(got).Code != envelope.CodeApprovalBindingFailed {
+			t.Fatalf("late binding close classified as %v (fallback=%v, caller err %v)", got, fb, cerr)
+		}
+	})
+	t.Run("silent_host_stays_reachability", func(t *testing.T) {
+		qp := newQUICPair(t, ctx)
+		go func() { _, _ = qp.srv.AcceptStream(ctx) }() // takes the stream, never answers
+		hsCtx, hsCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer hsCancel()
+		lane, cerr := callerEpochHandshake(hsCtx, qp.cli, qp.tk, 1, tunnel.PathDirectLAN, tunnel.FenceGuardConfig{})
+		if lane != nil {
+			_ = lane.Close()
+		}
+		if cerr == nil {
+			t.Fatal("handshake completed against a silent host")
+		}
+		got := classifyLaneHandshakeError(ctx, hsCtx, &icePacketConn{}, laneCloseCause(hsCtx, qp.cli, cerr), nil, cerr, newAttemptRecorder())
+		if _, fb := lend.AsDirectFallbackError(got); !fb {
+			t.Fatalf("silent host classified as %v, want a reachability fallback", got)
+		}
+	})
+}
