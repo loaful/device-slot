@@ -98,7 +98,7 @@ func NewHostScreenPreparedHandler() tunnel.ScreenPreparedHandler {
 			return err
 		}
 		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
-		_ = sess.CloseWithReason(endCode)
+		sess.CloseDeferringDeviceCleanup(endCode)
 		return nil
 	}
 }
@@ -124,7 +124,7 @@ func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler 
 			return err
 		}
 		endCode := ServeSessionOverLane(ctx, sess, lane, budget)
-		_ = sess.CloseWithReason(endCode)
+		sess.CloseDeferringDeviceCleanup(endCode)
 		return nil
 	}
 }

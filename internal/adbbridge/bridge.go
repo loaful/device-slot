@@ -114,9 +114,12 @@ type HostBridge struct {
 	done       chan struct{}
 	revokeOnce sync.Once
 	revokeDone chan struct{}
-	revokeErr  error
-	stopTimer  func() bool
-	timerGen   uint64
+
+	// cleanupWG joins deferred device housekeeping (GoCleanup).
+	cleanupWG sync.WaitGroup
+	revokeErr error
+	stopTimer func() bool
+	timerGen  uint64
 }
 
 type reverseEntry struct {
@@ -369,6 +372,36 @@ func (b *HostBridge) IsRevoked() bool {
 	b.ioMu.RLock()
 	defer b.ioMu.RUnlock()
 	return b.revoked || b.isExpiredNow()
+}
+
+// GoCleanup runs device housekeeping (verified cleanup, journal) off the
+// access barrier; WaitCleanup joins it. The lease owner calls WaitCleanup
+// before it releases or reuses the slot, and CleanupPending is only read
+// after that join.
+func (b *HostBridge) GoCleanup(fn func()) {
+	b.cleanupWG.Add(1)
+	go func() {
+		defer b.cleanupWG.Done()
+		fn()
+	}()
+}
+
+// WaitCleanup joins every GoCleanup started so far.
+func (b *HostBridge) WaitCleanup() { b.cleanupWG.Wait() }
+
+// WaitCleanupContext is WaitCleanup bounded by ctx.
+func (b *HostBridge) WaitCleanupContext(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		b.cleanupWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // CleanupPending reports whether reverse-mapping removal failed confirmation

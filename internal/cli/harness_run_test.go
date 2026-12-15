@@ -70,6 +70,10 @@ type hxScenario struct {
 	// Exec, when non-nil, runs against the active lease instead of the
 	// screen window (transport benchmark).
 	Exec func(t *testing.T, hold borrowHoldInfo)
+
+	// Sinks, when non-nil, is the Host device sink log to use (tests that
+	// inspect or steer the Host's device dials from Exec).
+	Sinks *hxSinkLog
 }
 
 // hxStopPlan schedules an Owner Stop through the per-lease control socket,
@@ -86,6 +90,13 @@ type hxStopPlan struct {
 	// Blackhole freezes all UDP and broker traffic at the click (100% loss:
 	// a stuck peer) until the Stop returns.
 	Blackhole bool
+	// SlowCleanup delays every device screen-cleanup verification by this
+	// long (spec §10.5 "slow disk": device housekeeping is not on the
+	// access barrier).
+	SlowCleanup time.Duration
+	// SlowActiveEvent delays the Owner's lend_active event write by this
+	// long (the barrier must not wait on activation I/O).
+	SlowActiveEvent time.Duration
 }
 
 type hxResult struct {
@@ -147,11 +158,17 @@ type hxBarrierCounts struct {
 	FramesDelivered int // video frames delivered to the Caller (post: emitted after the barrier)
 	LinesDelivered  int // hxstream lines delivered to the Caller (post: emitted after the barrier)
 	HeldDelivered   int // held pre-Stop lines delivered to the Caller (post only)
+	// HostSends counts payload records the Host side of a data or screen
+	// lane accepted for sending (tunnel.ObserveHostPayloadWrites, after the
+	// record's gate checks): post = after the acknowledgement until the run
+	// ends, pre = the hxEgressControl window before the click. This is the
+	// gated Host output witness on both carriers.
+	HostSends int
 	// Egress counts Host payload-size carrier egress (direct UDP h2c
-	// datagrams >= hxPayloadDatagramMin, relay Host payload channels): post
-	// = after the acknowledgement until the run ends (late buffered sends
-	// from Host transport or app buffers), pre = the hxEgressControl window
-	// before the click (payload was flowing toward the Caller).
+	// datagrams >= hxPayloadDatagramMin, relay Host payload channels) over
+	// the same windows. Diagnostic only: a size cutoff is not a delivery
+	// boundary, and QUIC may retransmit bytes it accepted before the
+	// barrier.
 	Egress int
 }
 
@@ -160,12 +177,12 @@ type hxBarrierCounts struct {
 const hxEgressControl = 200 * time.Millisecond
 
 func (p hxBarrierCounts) Total() int {
-	return p.Admissions + p.Writes + p.Reads + p.FramesDelivered + p.LinesDelivered + p.HeldDelivered + p.Egress
+	return p.Admissions + p.Writes + p.Reads + p.FramesDelivered + p.LinesDelivered + p.HeldDelivered + p.HostSends
 }
 
 func (p hxBarrierCounts) String() string {
-	return fmt.Sprintf("adm=%d(ping=%d) wr=%d rd=%d frames=%d lines=%d held=%d egress=%d",
-		p.Admissions, p.Pings, p.Writes, p.Reads, p.FramesDelivered, p.LinesDelivered, p.HeldDelivered, p.Egress)
+	return fmt.Sprintf("adm=%d(ping=%d) wr=%d rd=%d frames=%d lines=%d held=%d sends=%d egress=%d",
+		p.Admissions, p.Pings, p.Writes, p.Reads, p.FramesDelivered, p.LinesDelivered, p.HeldDelivered, p.HostSends, p.Egress)
 }
 
 type hxHoldEnvelope struct {
@@ -247,7 +264,17 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res := hxResult{Scenario: sc.Name}
 	serial := "USB-HX-1"
 	dev := startHXDevice(t, serial, sc.FrameInterval)
-	sinks := newHXSinkLog()
+	var ownerErr io.Writer = io.Discard
+	if sc.Stop != nil {
+		dev.cleanupDelay.Store(int64(sc.Stop.SlowCleanup))
+		if sc.Stop.SlowActiveEvent > 0 {
+			ownerErr = hxSlowWriter{delay: sc.Stop.SlowActiveEvent, match: []byte("lend_active"), closing: dev.closing}
+		}
+	}
+	sinks := sc.Sinks
+	if sinks == nil {
+		sinks = newHXSinkLog()
+	}
 	hb := startHXBroker(t, sc.Broker, sc.Seed)
 
 	callerCIDR, hostCIDR, callerPrefix := "10.91.0.1/24", "10.92.0.1/24", "10.91.0.0/24"
@@ -331,6 +358,26 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	// --- Owner Stop (assigned before either side starts: the provider
 	// hooks may fire it) ---
 	var barrierNS, stopClickNS atomic.Int64
+	var sendMu sync.Mutex
+	var hostSends []int64
+	restoreObserver := tunnel.ObserveHostPayloadWrites(func(int) {
+		now := hxNow()
+		sendMu.Lock()
+		hostSends = append(hostSends, now)
+		sendMu.Unlock()
+	})
+	defer restoreObserver()
+	sendsBetween := func(lo, hi int64) int {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		n := 0
+		for _, ts := range hostSends {
+			if ts > lo && ts <= hi {
+				n++
+			}
+		}
+		return n
+	}
 	doStop = func() {
 		var rec store.LeaseRecord
 		for {
@@ -437,7 +484,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 				clickNS.Store(hxNow())
 				return lend.ConsentSelection{Action: lend.ActionGrant, Serial: serial, Rights: sc.Rights, TTL: 20 * time.Minute}, nil
 			}),
-			Streams: envelope.Streams{In: strings.NewReader(linkEv.DirectURL + "\n"), Out: &provOut, Err: io.Discard},
+			Streams: envelope.Streams{In: strings.NewReader(linkEv.DirectURL + "\n"), Out: &provOut, Err: ownerErr},
 		})
 	}()
 
@@ -738,6 +785,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		end, c := hxNow(), stopClickNS.Load()
 		res.PostBarrier.Egress = router.largeH2CBetween(b, end) + hb.proxy.hostEgressBetween(b, end)
 		res.PreBarrier.Egress = router.largeH2CBetween(c-int64(hxEgressControl), c) + hb.proxy.hostEgressBetween(c-int64(hxEgressControl), c)
+		res.PostBarrier.HostSends = sendsBetween(b, end)
+		res.PreBarrier.HostSends = sendsBetween(c-int64(hxEgressControl), c)
 		switch {
 		case !res.Committed:
 			res.Outcome = "setup_cancelled"
@@ -953,3 +1002,21 @@ func hxReport(t *testing.T, line string) {
 }
 
 func hxSeed(i int) int64 { return int64(1000 + i*7919) }
+
+// hxSlowWriter delays every write that contains match (a slow terminal or
+// pipe under the Owner's event stream), discarding the bytes.
+type hxSlowWriter struct {
+	delay   time.Duration
+	match   []byte
+	closing <-chan struct{}
+}
+
+func (w hxSlowWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, w.match) {
+		select {
+		case <-time.After(w.delay):
+		case <-w.closing:
+		}
+	}
+	return len(p), nil
+}

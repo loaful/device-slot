@@ -215,7 +215,8 @@ type Session struct {
 	pumpDone    chan struct{}
 	wrapperDone chan struct{}
 	closeOnce   sync.Once
-	closeErr    error
+	cleanOnce   sync.Once
+	cleanErr    error
 	closed      atomic.Bool
 }
 
@@ -1152,6 +1153,26 @@ func (s *Session) Close() error {
 //     removes journal only when confirmed clean, else keeps journal + parks
 //     cleanup_pending and returns CodeCleanupPending.
 func (s *Session) CloseWithReason(reason envelope.Code) error {
+	s.closePayload(reason)
+	return s.cleanDevice()
+}
+
+// CloseDeferringDeviceCleanup runs steps 1-3 of CloseWithReason (every
+// payload path stopped and joined) and hands steps 4-5 (device
+// verification, journal) to the HostBridge's deferred cleanup, which the
+// lease owner joins before releasing the slot. The Owner Stop access
+// barrier therefore never waits on device housekeeping (v0.9.0 spec §10.3).
+func (s *Session) CloseDeferringDeviceCleanup(reason envelope.Code) {
+	s.closePayload(reason)
+	s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
+}
+
+func (s *Session) cleanDevice() error {
+	s.cleanOnce.Do(func() { s.cleanErr = s.abortAndCleanDevice() })
+	return s.cleanErr
+}
+
+func (s *Session) closePayload(reason envelope.Code) {
 	if reason == "" {
 		reason = envelope.CodeLeaseExpired
 	}
@@ -1182,9 +1203,7 @@ func (s *Session) CloseWithReason(reason envelope.Code) error {
 		}
 		s.RevokeDataBarrier(reason, "screen session closed")
 		<-s.pumpDone
-		s.closeErr = s.abortAndCleanDevice()
 	})
-	return s.closeErr
 }
 
 func (s *Session) abortAndCleanDevice() error {

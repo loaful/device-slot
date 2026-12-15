@@ -95,6 +95,16 @@ func gateMutants() []gateMutant {
 		m.Env = []string{"DEVICE_SLOT_HARNESS_RUNS=9"}
 		return m
 	}
+	r1bound := func(id string, m gateMutant) gateMutant {
+		m = r1(id, m)
+		m.Witness = "click to access revoked took"
+		return m
+	}
+	openMutant := func(id, file, anchor, repl string) gateMutant {
+		return gateMutant{ID: id, File: file, Anchor: anchor, Repl: repl, Pkg: "./internal/cli",
+			Run: "^TestHarnessAbandonedOpenNeverReachesDevice$", Killer: "TestHarnessAbandonedOpenNeverReachesDevice",
+			Witness: "abandoned open reached the device"}
+	}
 	gate := func(id, anchor, repl, killer string) gateMutant {
 		return gateMutant{ID: id, File: "internal/session/gate.go", Anchor: anchor, Repl: repl,
 			Pkg: "./internal/session", Run: "^" + killer + "$", Killer: killer}
@@ -117,20 +127,35 @@ func gateMutants() []gateMutant {
 			"\tif g.stopped {\n\t\treturn g.stoppedErr()\n\t}\n\tg.sinks = append(g.sinks, s)",
 			"\tg.sinks = append(g.sinks, s)",
 			"TestGateRegisterSinkRefusedAfterStop"),
-		// R1, public acknowledgement order alone: the Owner Stop control
-		// reply no longer waits for the host data barrier ("access revoked"
-		// is reported while the data plane still runs).
+		gate("S_gate_carrier_abort",
+			"\t\tfor _, abort := range carriers {",
+			"\t\tfor _, abort := range carriers[:0] {",
+			"TestGateRevokeOrder"),
+		gate("S_gate_carrier_after_stop",
+			"\tif g.stopped {\n\t\treturn g.stoppedErr()\n\t}\n\tg.carriers = append(g.carriers, abortData)",
+			"\tg.carriers = append(g.carriers, abortData)",
+			"TestGateAttachCarrierRefusedAfterStop"),
+		// Sink aborts removed: at the R1 seam the tombstone, the carrier
+		// abort, and the permit join already stop every payload, so this
+		// step's own witness is the barrier order test.
+		gate("S_gate_sink_abort",
+			"\t\tfor i := len(sinks) - 1; i >= 0; i-- {",
+			"\t\tfor i := -1; i >= 0; i-- {",
+			"TestGateRevokeOrder"),
+		// R1, public acknowledgement order alone: the Stop handler replies
+		// while the barrier still runs ("access revoked" is reported while
+		// the data plane still runs).
 		r1("R1_ack_before_barrier", gateMutant{
 			File:   "internal/lend/worker.go",
-			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
-			Repl:   "\t\treturn nil\n\t}",
+			Anchor: "\t\treturn lgate.Revoke(reason)\n\t}",
+			Repl:   "\t\tgo lgate.Revoke(reason)\n\t\treturn nil\n\t}",
 		}),
-		// R1, barrier removed: the reply does not wait, and the gate's
-		// barrier no longer quiesces sinks, aborts the carrier's data lanes,
-		// or aborts any sink (screen and data lanes, HostBridge).
+		// R1, barrier removed: the handler does not run it, and the gate's
+		// barrier no longer quiesces sinks, aborts carriers, or aborts any
+		// sink (screen and data lanes, HostBridge).
 		r1("R1_stop_reply_before_data_barrier", gateMutant{
 			File:   "internal/lend/worker.go",
-			Anchor: "\t\t<-barrierDone\n\t\treturn barrierErr\n\t}",
+			Anchor: "\t\treturn lgate.Revoke(reason)\n\t}",
 			Repl:   "\t\treturn nil\n\t}",
 			Also: []gateEdit{{
 				File:   "internal/session/gate.go",
@@ -138,14 +163,34 @@ func gateMutants() []gateMutant {
 				Repl:   "\t\tfor _, s := range sinks[:0] {\n\t\t\tif s.Quiesce != nil {",
 			}, {
 				File:   "internal/session/gate.go",
-				Anchor: "\t\tif abortCarrier != nil {\n\t\t\tabortCarrier()",
-				Repl:   "\t\tif false && abortCarrier != nil {\n\t\t\tabortCarrier()",
+				Anchor: "\t\tfor _, abort := range carriers {",
+				Repl:   "\t\tfor _, abort := range carriers[:0] {",
 			}, {
 				File:   "internal/session/gate.go",
 				Anchor: "\t\tfor i := len(sinks) - 1; i >= 0; i-- {",
 				Repl:   "\t\tfor i := -1; i >= 0; i-- {",
 			}},
 		}),
+		// R1 bound (review S2-2): the Stop waits for the supervisor's
+		// barrier, which is blocked behind the slow lend_active event.
+		r1bound("R1_stop_waits_for_supervisor", gateMutant{
+			File:   "internal/lend/worker.go",
+			Anchor: "\t\treturn lgate.Revoke(reason)\n\t}",
+			Repl:   "\t\t<-lgate.Done()\n\t\treturn nil\n\t}",
+		}),
+		// R1 bound (review S2-1): device screen cleanup back on the barrier
+		// join (synchronous CloseWithReason in the prepared handler).
+		r1bound("R1_screen_cleanup_on_barrier", gateMutant{
+			File:   "internal/screen/tunnel_bridge.go",
+			Anchor: "missing prepared screen session\")\n\t\t\twriteHostScreenPrepErr(lane, budget, err)\n\t\t\treturn err\n\t\t}\n\t\tendCode := ServeSessionOverLane(ctx, sess, lane, budget)\n\t\tsess.CloseDeferringDeviceCleanup(endCode)",
+			Repl:   "missing prepared screen session\")\n\t\t\twriteHostScreenPrepErr(lane, budget, err)\n\t\t\treturn err\n\t\t}\n\t\tendCode := ServeSessionOverLane(ctx, sess, lane, budget)\n\t\t_ = sess.CloseWithReason(endCode)",
+		}),
+		// Spec §11 (review S2-3): an open whose requester left before OKAY
+		// still reaches the device when either side ignores it.
+		openMutant("O_adapter_ignores_requester", "internal/adbadapter/server.go",
+			"\t\t\tcase <-pf.Gone():\n\t\t\t\tcancelOpen()", "\t\t\tcase <-pf.Gone():\n\t\t\t\t_ = cancelOpen"),
+		openMutant("O_host_ignores_requester", "internal/adbcap/session.go",
+			"\t\t\tcase <-pf.Gone():\n\t\t\t\tcancelOp()", "\t\t\tcase <-pf.Gone():\n\t\t\t\t_ = cancelOp"),
 	)
 	return ms
 }

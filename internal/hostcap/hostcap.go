@@ -51,6 +51,10 @@ type Device interface {
 	Revoke(reason envelope.Code) error
 	// Done is closed when the device access is revoked.
 	Done() <-chan struct{}
+	// WaitCleanup joins device housekeeping the driver deferred off the
+	// access barrier; call it before CleanupPending and before the slot is
+	// released.
+	WaitCleanup()
 	// CleanupPending reports device-side cleanup that could not be verified.
 	CleanupPending() bool
 	Close() error

@@ -16,7 +16,7 @@ func TestGateCheckActiveFailsAfterStop(t *testing.T) {
 	if err := g.CheckActive(); err != nil {
 		t.Fatalf("live gate: %v", err)
 	}
-	_ = g.Revoke(envelope.CodePreempted, nil)
+	_ = g.Revoke(envelope.CodePreempted)
 	err := g.CheckActive()
 	if err == nil {
 		t.Fatal("CheckActive admitted payload after the Stop tombstone")
@@ -57,7 +57,7 @@ func TestGateAcquireRacingStopIsRefused(t *testing.T) {
 	}()
 	<-entered
 	revoked := make(chan struct{})
-	go func() { _ = g.Revoke(envelope.CodePreempted, nil); close(revoked) }()
+	go func() { _ = g.Revoke(envelope.CodePreempted); close(revoked) }()
 	select {
 	case <-revoked:
 	case <-time.After(gateWait):
@@ -76,7 +76,7 @@ func TestGateRevokeJoinsEveryPermit(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { _ = g.Revoke(envelope.CodePreempted, nil); close(done) }()
+	go func() { _ = g.Revoke(envelope.CodePreempted); close(done) }()
 	select {
 	case <-done:
 		t.Fatal("barrier completed while a writer permit was still held")
@@ -112,14 +112,22 @@ func TestGateSealAdmissionRefusesNewPermitsOnly(t *testing.T) {
 	p.Release()
 }
 
+func TestGateAttachCarrierRefusedAfterStop(t *testing.T) {
+	g := NewGate(nil)
+	_ = g.Revoke(envelope.CodePreempted)
+	if err := g.AttachCarrier(func() {}); err == nil {
+		t.Fatal("a carrier attached after the barrier snapshot")
+	}
+}
+
 func TestGateRegisterSinkRefusedAfterStop(t *testing.T) {
 	g := NewGate(nil)
-	_ = g.Revoke(envelope.CodePreempted, nil)
+	_ = g.Revoke(envelope.CodePreempted)
 	aborted := false
 	if err := g.RegisterSink(Sink{Name: "late", Abort: func(envelope.Code) error { aborted = true; return nil }}); err == nil {
 		t.Fatal("a sink registered after the barrier snapshot")
 	}
-	_ = g.Revoke(envelope.CodePreempted, nil)
+	_ = g.Revoke(envelope.CodePreempted)
 	if aborted {
 		t.Fatal("late sink ran")
 	}
@@ -139,7 +147,10 @@ func TestGateRevokeOrder(t *testing.T) {
 	}
 	add("device")
 	add("driver")
-	if err := g.Revoke(envelope.CodePreempted, func() { order = append(order, "carrier") }); err != nil {
+	if err := g.AttachCarrier(func() { order = append(order, "carrier") }); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Revoke(envelope.CodePreempted); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"quiesce:device", "quiesce:driver", "carrier", "abort:driver", "abort:device"}
@@ -151,7 +162,7 @@ func TestGateRevokeOrder(t *testing.T) {
 			t.Fatalf("order = %v, want %v", order, want)
 		}
 	}
-	if err := g.Revoke(envelope.CodeInternal, func() { order = append(order, "again") }); err != nil || len(order) != len(want) {
+	if err := g.Revoke(envelope.CodeInternal); err != nil || len(order) != len(want) {
 		t.Fatalf("second Revoke re-ran the barrier: %v", order)
 	}
 }
@@ -161,7 +172,7 @@ func TestGateRevokeReportsFirstSinkError(t *testing.T) {
 	first := envelope.New(envelope.CodeCleanupPending, "device")
 	_ = g.RegisterSink(Sink{Name: "device", Abort: func(envelope.Code) error { return first }})
 	_ = g.RegisterSink(Sink{Name: "driver", Abort: func(envelope.Code) error { return envelope.New(envelope.CodeInternal, "driver") }})
-	if err := g.Revoke(envelope.CodePreempted, nil); envelope.As(err).Message != "driver" {
+	if err := g.Revoke(envelope.CodePreempted); envelope.As(err).Message != "driver" {
 		t.Fatalf("Revoke = %v, want the first abort's error (driver aborts first)", err)
 	}
 }

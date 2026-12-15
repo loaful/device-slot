@@ -38,6 +38,7 @@ type Gate struct {
 	inflight int
 	idle     *sync.Cond
 	sinks    []Sink
+	carriers []func()
 
 	revokeOnce sync.Once
 	revokeErr  error
@@ -140,6 +141,19 @@ func (g *Gate) RegisterSink(s Sink) error {
 	return nil
 }
 
+// AttachCarrier registers the data-lane abort of a carrier that is about to
+// serve. It is refused after the tombstone: a carrier that finished its
+// setup after Stop must be closed by its caller and never serve.
+func (g *Gate) AttachCarrier(abortData func()) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return g.stoppedErr()
+	}
+	g.carriers = append(g.carriers, abortData)
+	return nil
+}
+
 // Stopped reports whether the tombstone is set.
 func (g *Gate) Stopped() bool {
 	g.mu.Lock()
@@ -151,18 +165,20 @@ func (g *Gate) Stopped() bool {
 func (g *Gate) Done() <-chan struct{} { return g.done }
 
 // Revoke runs the access barrier once (spec §10.2): set the tombstone and
-// seal admission under the lock, quiesce every sink, abort the carrier's
-// data streams, abort every sink (each joins its own writers), then join
-// every writer permit. When Revoke returns, the barrier is complete: no
-// permit is outstanding and no sink accepts a write. Later calls return the
-// first result.
-func (g *Gate) Revoke(reason envelope.Code, abortCarrier func()) error {
+// seal admission under the lock, quiesce every sink, abort every attached
+// carrier's data streams, abort every sink (each joins its own writers),
+// then join every writer permit. When Revoke returns, the barrier is
+// complete: no permit is outstanding and no sink accepts a write. It is
+// safe to call from the Stop handler itself; concurrent and later calls
+// wait for and return the first result.
+func (g *Gate) Revoke(reason envelope.Code) error {
 	g.revokeOnce.Do(func() {
 		g.mu.Lock()
 		g.stopped = true
 		g.sealed = true
 		g.reason = reason
 		sinks := append([]Sink(nil), g.sinks...)
+		carriers := append([]func(){}, g.carriers...)
 		g.mu.Unlock()
 
 		for _, s := range sinks {
@@ -170,8 +186,8 @@ func (g *Gate) Revoke(reason envelope.Code, abortCarrier func()) error {
 				s.Quiesce()
 			}
 		}
-		if abortCarrier != nil {
-			abortCarrier()
+		for _, abort := range carriers {
+			abort()
 		}
 		// Abort in reverse registration order, like defer: a driver
 		// registered on top of the device access aborts before it.

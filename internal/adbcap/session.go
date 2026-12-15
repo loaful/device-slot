@@ -259,7 +259,14 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 	}
 	hs.gate = opts.Gate
 	if hs.gate == nil {
+		// Private gate (no lend worker): this session's data lanes are its
+		// only carrier.
 		hs.gate = session.NewGate(bridge.CheckActive)
+		_ = hs.gate.AttachCarrier(func() {
+			if sess != nil {
+				_ = sess.CloseDataLane()
+			}
+		})
 	}
 	if err := hs.gate.RegisterSink(session.Sink{Name: "adb", Quiesce: hs.quiesceForBarrier, Abort: hs.abortForBarrier}); err != nil {
 		// Stop already passed the barrier snapshot: serve nothing.
@@ -345,11 +352,7 @@ func (h *HostSession) RevokeDataBarrier(reason envelope.Code) error {
 		return nil
 	}
 	h.EndAdmission()
-	return h.gate.Revoke(reason, func() {
-		if h.session != nil {
-			_ = h.session.CloseDataLane()
-		}
-	})
+	return h.gate.Revoke(reason)
 }
 
 // quiesceForBarrier halts any active screen lane WITHOUT taking any blocking
@@ -605,7 +608,22 @@ func handleHostStream(h *HostSession, st tunnel.Stream) {
 		_ = writeRPC(st, rpcResponse{OK: true, DeviceInfo: &info})
 
 	case "open_service":
-		devStream, err := h.bridge.OpenServiceWithFence(h.dataCtx, req.Fence, req.Service)
+		// The Caller sends nothing on this stream until the reply; if it
+		// closes the stream first, its requester went away: cancel the open
+		// so the service never reaches the device (v0.9.0 spec §11).
+		pf := adbproto.StartPrefetch(st)
+		opCtx, cancelOp := context.WithCancel(h.dataCtx)
+		defer cancelOp()
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-pf.Gone():
+				cancelOp()
+			case <-stopWatch:
+			}
+		}()
+		devStream, err := h.bridge.OpenServiceWithFence(opCtx, req.Fence, req.Service)
+		close(stopWatch)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -614,7 +632,7 @@ func handleHostStream(h *HostSession, st tunnel.Stream) {
 			_ = devStream.Close()
 			return
 		}
-		spliceStreams(h.dataCtx, st, devStream)
+		spliceStreams(h.dataCtx, prefetchedStream{Stream: st, pf: pf}, devStream)
 
 	case "open_reverse":
 		handleHostOpenReverse(h, st, req)
@@ -708,6 +726,13 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		replyRPCErr(st, err)
 		return
 	}
+	// A previous screen's device cleanup runs off the Stop barrier
+	// (HostBridge.GoCleanup); a reopen waits for it, bounded by the lease's
+	// data context so a Stop never waits on it.
+	if err := h.bridge.WaitCleanupContext(h.dataCtx); err != nil {
+		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+		return
+	}
 	if h.bridge.CleanupPending() {
 		replyRPCErr(st, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial))
 		return
@@ -748,6 +773,14 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			}
 			select {
 			case <-prevDone:
+				if err := h.bridge.WaitCleanupContext(h.dataCtx); err != nil {
+					replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+					return
+				}
+				if h.bridge.CleanupPending() {
+					replyRPCErr(st, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", h.bridge.LeaseInfo().Serial))
+					return
+				}
 				continue
 			case <-h.dataCtx.Done():
 				replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
@@ -1934,3 +1967,12 @@ func readRPCFrame(r io.Reader, maxLen int) ([]byte, error) {
 	}
 	return buf, nil
 }
+
+// prefetchedStream reads through an open's read-ahead and keeps the
+// stream's half-close and deadline.
+type prefetchedStream struct {
+	tunnel.Stream
+	pf *adbproto.Prefetch
+}
+
+func (s prefetchedStream) Read(b []byte) (int, error) { return s.pf.Read(b) }

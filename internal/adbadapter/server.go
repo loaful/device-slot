@@ -504,7 +504,22 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 
-		stream, err := s.session.OpenService(ctx, req)
+		// Watch the requester while the open is in flight: if it goes away
+		// before OKAY, cancel the open so the service never reaches the
+		// device (v0.9.0 spec §11).
+		pf := adbproto.StartPrefetch(conn)
+		openCtx, cancelOpen := context.WithCancel(ctx)
+		defer cancelOpen()
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-pf.Gone():
+				cancelOpen()
+			case <-stopWatch:
+			}
+		}()
+		stream, err := s.session.OpenService(openCtx, req)
+		close(stopWatch)
 		if err != nil {
 			if sna, ok := adbproto.IsServiceNotAllowed(err); ok {
 				_ = adbproto.WriteServiceNotAllowed(conn, sna)
@@ -513,11 +528,17 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			return
 		}
+		select {
+		case <-pf.Gone():
+			_ = stream.Close()
+			return
+		default:
+		}
 		if err := adbproto.WriteOKAY(conn); err != nil {
 			_ = stream.Close()
 			return
 		}
-		spliceADBService(ctx, conn, stream)
+		spliceADBService(ctx, prefetchedConn{Conn: conn, pf: pf}, stream)
 		return
 	}
 }
@@ -1111,4 +1132,20 @@ func (s *Server) isClosed() bool {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	return s.closed
+}
+
+// prefetchedConn reads through the open's read-ahead.
+type prefetchedConn struct {
+	net.Conn
+	pf *adbproto.Prefetch
+}
+
+func (c prefetchedConn) Read(b []byte) (int, error) { return c.pf.Read(b) }
+
+// CloseWrite forwards the half-close spliceADBService relies on.
+func (c prefetchedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
 }

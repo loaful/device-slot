@@ -15,9 +15,18 @@ type Host struct {
 	tr   *tunnel.Session
 }
 
-// NewHost binds gate to the committed transport tr.
-func NewHost(tr *tunnel.Session, gate *Gate) *Host {
-	return &Host{gate: gate, tr: tr}
+// AttachHost binds gate to the committed transport tr and attaches tr's
+// data lanes as the carrier the barrier aborts. It fails once the gate is
+// stopped; the caller then closes tr, which never serves.
+func AttachHost(tr *tunnel.Session, gate *Gate) (*Host, error) {
+	if err := gate.AttachCarrier(func() {
+		if tr != nil {
+			_ = tr.CloseDataLane()
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return &Host{gate: gate, tr: tr}, nil
 }
 
 // Gate returns the gate drivers register sinks and take permits on.
@@ -41,15 +50,10 @@ func (h *Host) CloseReport() tunnel.CloseReport {
 	return h.tr.CloseReport()
 }
 
-// RevokeAccess runs the access barrier (spec §10.2) with the transport's
-// data lanes as the carrier to abort. The ctl lane stays open for
-// NotifyOwnerRevoked.
+// RevokeAccess runs (or waits for) the access barrier (spec §10.2). The
+// ctl lane stays open for NotifyOwnerRevoked.
 func (h *Host) RevokeAccess(reason envelope.Code) error {
-	return h.gate.Revoke(reason, func() {
-		if h.tr != nil {
-			_ = h.tr.CloseDataLane()
-		}
-	})
+	return h.gate.Revoke(reason)
 }
 
 // NotifyOwnerRevoked sends the generation-bound owner_revoked notice on the

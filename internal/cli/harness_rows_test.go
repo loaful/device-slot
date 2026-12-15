@@ -235,6 +235,13 @@ const hxR1AccessBound = 500 * time.Millisecond
 // is killed only by this witness, not by an unrelated failure.
 const hxR1Witness = "R1-WITNESS"
 
+// Every R1 run makes device screen cleanup and the Owner's lend_active
+// event slow (review S2-1, S2-2): neither may sit on the access barrier.
+const (
+	hxR1SlowCleanup     = 750 * time.Millisecond
+	hxR1SlowActiveEvent = time.Second
+)
+
 // TestHarnessR1OwnerStop drives Owner Stop through the per-lease control
 // socket, anchored in each run to a boundary observed in that run: the
 // Caller's QUIC handshake (lane handshakes still pending), the Host's
@@ -249,7 +256,7 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	n := hxRuns(6, 1000)
+	n := hxRuns(8, 1000)
 	hxReport(t, fmt.Sprintf("\n### Row R1 (%s)\n\n"+
 		"| run | entry | hit | loss | outcome | stop_after_click_ms | click_to_access_ms | pre | post | held_chunks | late_stale | err |\n|---|---|---|---|---|---|---|---|---|---|---|---|",
 		time.Now().UTC().Format(time.RFC3339)))
@@ -265,7 +272,15 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 		sc.Workload = true
 		sc.TapEvery = 20 * time.Millisecond
 		sc.Window = 2 * time.Second
-		plan := &hxStopPlan{Entry: [...]string{"handshake", "commit", "active"}[i%3], Blackhole: (i/3)%2 == 1}
+		// Entries cycle over the direct boundaries plus an active Stop on a
+		// forced-relay lease (review S2-4: the barrier on RelayCarrier).
+		entry := [...]string{"handshake", "commit", "active", "relay-active"}[i%4]
+		plan := &hxStopPlan{Entry: entry, Blackhole: (i/4)%2 == 1,
+			SlowCleanup: hxR1SlowCleanup, SlowActiveEvent: hxR1SlowActiveEvent}
+		if entry == "relay-active" {
+			plan.Entry = "active"
+			sc.Transport = lend.TransportRelay
+		}
 		switch plan.Entry {
 		case "handshake":
 			plan.Offset = time.Duration(rng.Int63n(int64(2 * time.Millisecond)))
@@ -282,12 +297,12 @@ func TestHarnessR1OwnerStop(t *testing.T) {
 		}
 		t0 := time.Now()
 		r := runHX(t, sc)
-		k := pair{plan.Entry, loss}
+		k := pair{entry, loss}
 		runs[k]++
 		if r.StopHit == plan.Entry {
 			hits[k]++
 		}
-		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %s |", i, plan.Entry, orDash(r.StopHit), loss,
+		hxReport(t, fmt.Sprintf("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %s |", i, entry, orDash(r.StopHit), loss,
 			orDash(r.Outcome), hxMS(r.StopAfterClick), hxMS(r.StopClickToDone), r.PreBarrier, r.PostBarrier,
 			r.HeldChunks, r.LateStale, orDash(r.StopErr+r.CallerErr)))
 		t.Logf("R1 run %d took %s (caller_exit=%d owner_exit=%d cause=%s setup_err=%q)", i, time.Since(t0).Round(time.Millisecond),
@@ -332,7 +347,7 @@ func hxCheckR1(t *testing.T, i int, entry string, r hxResult) {
 	if entry == "active" {
 		p := r.PreBarrier
 		if r.Outcome != "active_revoked" || p.Admissions == 0 || p.Pings == 0 || p.Writes == 0 || p.Reads == 0 ||
-			p.FramesDelivered == 0 || p.LinesDelivered == 0 || p.Egress == 0 || r.HeldChunks == 0 {
+			p.FramesDelivered == 0 || p.LinesDelivered == 0 || p.HostSends == 0 || r.HeldChunks == 0 {
 			t.Errorf("run %d: positive control empty before the barrier: outcome=%s %s held_chunks=%d", i, r.Outcome, p, r.HeldChunks)
 		}
 	}

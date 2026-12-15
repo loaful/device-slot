@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"sync"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -391,10 +390,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 		default:
 		}
 	}
-	barrierDone := make(chan struct{})
-	var closeBarrierOnce sync.Once
-	closeBarrier := func() { closeBarrierOnce.Do(func() { close(barrierDone) }) }
-	var barrierErr error
+	lgate := newLeaseGate()
 
 	onControlRevoke := func(reason envelope.Code) error {
 		cause, detail := CauseOwnerRevoked, "stopped via control socket"
@@ -402,15 +398,14 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 			cause, detail = CauseExpired, "lease deadline reached"
 		}
 		signalTerm(termSignal{cause: cause, detail: detail, code: reason})
-		<-barrierDone
-		return barrierErr
+		return lgate.Revoke(reason)
 	}
 
 	resSlot, err := reserveSlotInPool(
 		ctx, cfg.StateDir, req.Serial, req.TransportID, callerFP, req.Broker,
 		req.Rights, caps.Profile, ttl, cfg.poolLockTimeout(),
 		cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
-		cfg.DiscoverDevices, cfg.StartControl, onControlRevoke, closeBarrier,
+		cfg.DiscoverDevices, cfg.StartControl, onControlRevoke,
 		true, true, "share", "share:",
 	)
 	if err != nil {
@@ -418,7 +413,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 	}
 
 	rollbackLease := func(reason string) error {
-		return rollbackReservedSlot(cfg, req.Serial, resSlot, callerFP, "share", "share-local", "share-operator", "share_rolled_back", caps.Profile, reason, closeBarrier)
+		return rollbackReservedSlot(cfg, req.Serial, resSlot, callerFP, "share", "share-local", "share-operator", "share_rolled_back", caps.Profile, reason)
 	}
 
 	ownerSTUN := cfg.effectiveSTUN()
@@ -492,5 +487,5 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 
 	return serveGrantedHostSession(ctx, cfg, req.Broker, callerFP, req.CallerPubKey, nil, func(dctx context.Context, dataDialer tunnel.DataChannelDialer) (*BootstrapResult, error) {
 		return dialShareSignalingHost(dctx, dataDialer, grant, hostPriv, req.CallerPubKey, cfg.dataDialTimeout(), cfg.now())
-	}, granted, termCh, signalTerm, closeBarrier, &barrierErr, "share", "", "share-operator", "share_ended", onBeforeDial)
+	}, granted, termCh, signalTerm, lgate, "share", "", "share-operator", "share_ended", onBeforeDial)
 }
