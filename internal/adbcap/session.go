@@ -84,10 +84,11 @@ type HostSessionOptions struct {
 	RequireCommit bool
 
 	// Screen lane configuration (v0.5.0 spec §3.1, §3.4).
-	AllowScreen          bool
-	ScreenRights         string
-	HostAuth             *tunnel.HostAuth
-	RelayDataDialer      tunnel.DataChannelDialer
+	AllowScreen  bool
+	ScreenRights string
+	// RelayScreen attaches relay screen video lanes; nil means no relay
+	// screen. The driver never holds handshake keys or the broker dialer.
+	RelayScreen          *tunnel.RelayScreenAttacher
 	RelayScreenMaxFrames uint64
 	RelayScreenMaxBytes  uint64
 	ScreenHandler        tunnel.ScreenHostHandler
@@ -193,8 +194,7 @@ type HostSession struct {
 	// Dedicated screen lane state (registered with RevokeDataBarrier).
 	allowScreen        bool
 	screenRights       string
-	hostAuth           *tunnel.HostAuth
-	relayDataDialer    tunnel.DataChannelDialer
+	relayScreen        *tunnel.RelayScreenAttacher
 	screenHandler      tunnel.ScreenHostHandler
 	screenPrepare      tunnel.ScreenPrepareFunc
 	screenPrepared     tunnel.ScreenPreparedHandler
@@ -254,8 +254,7 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 		requireCommit:     opts.RequireCommit,
 		allowScreen:       opts.AllowScreen,
 		screenRights:      opts.ScreenRights,
-		hostAuth:          opts.HostAuth,
-		relayDataDialer:   opts.RelayDataDialer,
+		relayScreen:       opts.RelayScreen,
 		screenHandler:     opts.ScreenHandler,
 		screenBudget:      screenBudget,
 	}
@@ -851,7 +850,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			return
 		}
 		if !isDirect {
-			if h.relayDataDialer == nil || h.hostAuth == nil {
+			if h.relayScreen == nil {
 				h.screen.mu.Unlock()
 				replyRPCErr(st, envelope.New(envelope.CodeInternal, "relay screen dialer not configured"))
 				return
@@ -906,7 +905,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		waitDirect, cancelPrep = screenMux.PrepareScreenAccept(gen)
 	} else {
 		mode = tunnel.ScreenModeRelay
-		channel = tunnel.RelayScreenChannelName(gen)
+		channel = h.relayScreen.Channel(gen)
 		// Relay input and acks ride the ctl lane (v0.9.0 spec §12); the
 		// lane is registered before the reply so no early input is lost.
 		if h.session == nil {
@@ -972,7 +971,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		if isDirect {
 			videoEnc, inputEnc, derr = waitDirect(dialCtx)
 		} else {
-			enc, err := tunnel.DialHostScreenLane(dialCtx, h.relayDataDialer, *h.hostAuth, channel, gen)
+			enc, err := h.relayScreen.DialVideo(dialCtx, gen)
 			if err == nil {
 				videoEnc = enc
 				inputEnc = relayInput

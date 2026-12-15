@@ -150,10 +150,9 @@ func startPrestartPair(
 		hostScreenDialer = hostScreenDialWrap(dialer)
 	}
 	opts := adbcap.HostSessionOptions{
-		AllowScreen:     true,
-		ScreenRights:    tk.Rights,
-		HostAuth:        &hostAuth,
-		RelayDataDialer: hostScreenDialer,
+		AllowScreen:  true,
+		ScreenRights: tk.Rights,
+		RelayScreen:  tunnel.NewRelayScreenAttacher(hostScreenDialer, &hostAuth),
 	}
 	screenOpts(&opts)
 	hs := adbcap.ServeHostSessionWithOptions(bridge, hr.sess, opts)

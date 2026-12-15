@@ -337,3 +337,29 @@ func DialCallerScreenLane(ctx context.Context, dialer DataChannelDialer, ticket 
 	}
 	return enc, nil
 }
+
+// RelayScreenAttacher opens a Host's relay screen video lanes for a
+// capability driver. It holds the Host's handshake keys and broker dialer
+// in unexported fields, so a driver attaches screen lanes without ever
+// seeing keys, the dialer, or how lanes are named (v0.9.0 spec §4).
+type RelayScreenAttacher struct {
+	dial DataChannelDialer
+	auth HostAuth
+}
+
+// NewRelayScreenAttacher returns nil when either part is missing (no relay
+// screen on this lease).
+func NewRelayScreenAttacher(dial DataChannelDialer, auth *HostAuth) *RelayScreenAttacher {
+	if dial == nil || auth == nil || auth.Ticket == nil {
+		return nil
+	}
+	return &RelayScreenAttacher{dial: dial, auth: *auth}
+}
+
+// Channel names generation gen's video lane for the open_screen reply.
+func (a *RelayScreenAttacher) Channel(gen uint32) string { return RelayScreenChannelName(gen) }
+
+// DialVideo dials and authenticates generation gen's video lane.
+func (a *RelayScreenAttacher) DialVideo(ctx context.Context, gen uint32) (*EncryptedConn, error) {
+	return DialHostScreenLane(ctx, a.dial, a.auth, RelayScreenChannelName(gen), gen)
+}

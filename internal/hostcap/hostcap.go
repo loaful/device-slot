@@ -65,10 +65,13 @@ type ServeSpec struct {
 	// Gate is the lease's delivery gate: the driver registers its sinks on
 	// it and takes a writer permit for every device operation. The access
 	// barrier runs in internal/session, never in the driver.
-	Gate                 *session.Gate
-	RequireCommit        bool
-	HostAuth             *tunnel.HostAuth // carries the signed Ticket
-	RelayDataDialer      tunnel.DataChannelDialer
+	Gate          *session.Gate
+	RequireCommit bool
+	// Ticket is the signed grant (no keys).
+	Ticket *tunnel.Ticket
+	// RelayScreen attaches relay screen video lanes without exposing the
+	// Host's keys or the broker dialer; nil on a lease with no relay.
+	RelayScreen          *tunnel.RelayScreenAttacher
 	RelayScreenMaxFrames uint64
 	RelayScreenMaxBytes  uint64
 	StateDir             string

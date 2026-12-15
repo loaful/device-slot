@@ -1029,8 +1029,8 @@ func serveGrantedHostSession(
 				hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
 					Gate:                 gate,
 					RequireCommit:        true,
-					HostAuth:             hostAuth,
-					RelayDataDialer:      dataDialer,
+					Ticket:               tk,
+					RelayScreen:          tunnel.NewRelayScreenAttacher(dataDialer, hostAuth),
 					RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
 					RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
 					StateDir:             cfg.StateDir,
