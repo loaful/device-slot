@@ -247,6 +247,18 @@ func gateMutants() []gateMutant {
 		relayBind("B1_relay_route_binding", "\tb = appendLenStr(b, route)\n", "\t_ = route\n", "other_route"),
 		relayBind("B2_relay_ticket_digest_binding", "\tb = appendLenBytes(b, digest[:])\n", "\t_ = digest\n", "tampered_ticket"),
 	)
+	// Relay screen input on ctl carries the data plane's guards (v0.9.0
+	// spec §12): pre-delivery, receipt, and pre-write checks.
+	ctlScr := func(id, anchor, repl, killer string) gateMutant {
+		return gateMutant{ID: id, File: "internal/tunnel/ctl_screen.go", Anchor: anchor, Repl: repl, Pkg: "./internal/tunnel",
+			Run: "^" + killer + "$", Killer: killer}
+	}
+	ms = append(ms,
+		ctlScr("C1_ctl_screen_pre_delivery", "\t// Pre-delivery check: nothing received before a barrier is returned\n\t// after it.\n\tif err := c.check(); err != nil {", "\tif err := error(nil); err != nil {",
+			"TestCtlScreenBufferedInputNotDeliveredAfterFenceRevoked"),
+		ctlScr("C2_ctl_screen_pre_write", "func (o ctlScreenOut) writable() bool {\n\treturn o.conn.check() == nil", "func (o ctlScreenOut) writable() bool {\n\treturn true",
+			"TestCtlScreenNoHostWriteAfterFenceRevoked"),
+	)
 	return ms
 }
 

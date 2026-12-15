@@ -552,7 +552,14 @@ type Session struct {
 
 	acceptCh chan Stream
 
-	prioSendCh     chan ctlOutbound
+	prioSendCh chan ctlOutbound
+	// screenSendCh queues relay screen input/ack records (expedited, below
+	// prioSendCh); screenConns are the per-generation receivers.
+	screenSendCh   chan ctlScreenOut
+	screenFrames   atomic.Uint64
+	screenMu       sync.Mutex
+	screenConns    map[uint32]*ctlScreenConn
+	screenClosed   bool
 	dataAckWakeCh  chan struct{}
 	pendingDataSeq atomic.Uint64
 	ctlWriteCancel context.CancelFunc
@@ -685,6 +692,7 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 		startedAt:        nowMono(),
 		acceptCh:         make(chan Stream, normSMux.MaxConcurrentStreams),
 		prioSendCh:       make(chan ctlOutbound, 64),
+		screenSendCh:     make(chan ctlScreenOut, ctlScreenQueue),
 		dataAckWakeCh:    make(chan struct{}, 1),
 		ctlWriteCtx:      ctlWriteCtx,
 		ctlWriteCancel:   ctlWriteCancel,
@@ -1193,6 +1201,7 @@ func (s *Session) CloseDataLane() error {
 func (s *Session) closeDataLaneInternal() error {
 	var err error
 	s.dataCloseOnce.Do(func() {
+		s.closeCtlScreens()
 		if s.dataMux != nil {
 			_ = s.dataMux.Close()
 		}
@@ -1616,12 +1625,37 @@ func (s *Session) ctlWriteLoop() {
 			continue
 		default:
 		}
+		// Screen input and acks go before data acks (v0.9.0 spec §12).
+		select {
+		case out := <-s.screenSendCh:
+			if !out.writable() {
+				continue
+			}
+			if err := s.writeOneCtl(out.msg); err != nil {
+				if c := s.ctlEnc.WSCloseCode(); c > 0 {
+					s.recordWSCloseCode(c)
+				}
+				return
+			}
+			continue
+		default:
+		}
 
 		select {
 		case <-s.ctlWriteCtx.Done():
 			return
 		case <-s.ctlDone:
 			return
+		case out := <-s.screenSendCh:
+			if !out.writable() {
+				continue
+			}
+			if err := s.writeOneCtl(out.msg); err != nil {
+				if c := s.ctlEnc.WSCloseCode(); c > 0 {
+					s.recordWSCloseCode(c)
+				}
+				return
+			}
 		case out := <-s.prioSendCh:
 			if out.msg.Type == CtlTypeAttribution && out.done == nil && s.localDataClosed.Load() {
 				continue
@@ -1693,6 +1727,9 @@ func (s *Session) ctlReadLoop() {
 
 		case CtlTypeDataRXAck:
 			s.watchdog.OnPeerDataRXAck(msg.DataRXSeq)
+
+		case CtlTypeScreen:
+			s.deliverCtlScreen(msg.Gen, msg.Screen, len(raw))
 
 		case CtlTypeProgress:
 			s.handlerMu.RLock()

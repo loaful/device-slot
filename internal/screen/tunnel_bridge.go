@@ -344,7 +344,11 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	if sess == nil || lane == nil || lane.Video == nil || lane.Input == nil {
 		return envelope.CodeInternal
 	}
-	isRelay := lane.IsRelay() || lane.Video == lane.Input
+	// isRelay charges the relay screen budget; shared is a lane whose video
+	// and input/acks ride one conn (never in v0.9.0: relay input and acks
+	// ride the ctl lane, spec §12, direct uses two QUIC streams).
+	isRelay := lane.IsRelay()
+	shared := lane.Video == lane.Input
 	laneCtx, laneCancel := context.WithCancel(ctx)
 	defer laneCancel()
 
@@ -362,7 +366,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		initEpoch: initHello.Epoch,
 	}
 	ackCh := p.hiCh
-	if !isRelay {
+	if !shared {
 		p.inputAckCh = make(chan []byte, 128)
 		ackCh = p.inputAckCh
 	}
@@ -370,7 +374,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	var writerWG sync.WaitGroup
 	writerWG.Add(1)
 	go runPumpVideoWriter(p, &writerWG)
-	if !isRelay {
+	if !shared {
 		writerWG.Add(1)
 		go func() {
 			defer writerWG.Done()
@@ -408,7 +412,7 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 			if !p.budgetHit.Load() {
 				endMsg := EndMessage{Code: code, Message: msg}
 				sendPumpJSON(p, p.hiCh, RecordEnd, endMsg)
-				if !isRelay {
+				if !shared {
 					sendPumpJSON(p, p.inputAckCh, RecordEnd, endMsg)
 				}
 			}
@@ -719,7 +723,7 @@ func ensureProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenL
 	p.wg.Add(2)
 	go readProxyRemoteLoop(p, lane, lane.Video, lctx, true)
 	go runProxyCreditPacer(p, lane, lctx)
-	if !lane.IsRelay() && lane.Input != lane.Video {
+	if lane.Input != lane.Video {
 		p.wg.Add(1)
 		go readProxyRemoteLoop(p, lane, lane.Input, lctx, false)
 	}

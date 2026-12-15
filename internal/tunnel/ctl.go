@@ -29,6 +29,9 @@ const (
 	CtlTypeTerminalAck    = "terminal_ack"
 	CtlTypeProgress       = "progress"
 	CtlTypeDataRXAck      = "data_rx_ack"
+	// CtlTypeScreen carries one relay screen input or ack record (v0.9.0
+	// spec §12).
+	CtlTypeScreen = "screen"
 )
 
 // CtlMessage is a bounded, typed control-lane record carried 1:1 over the
@@ -46,6 +49,8 @@ type CtlMessage struct {
 	Phase       ClosePhase       `json:"phase,omitempty"`
 	Bytes       uint64           `json:"bytes,omitempty"`
 	Attribution *PathAttribution `json:"attribution,omitempty"`
+	Gen         uint32           `json:"gen,omitempty"`
+	Screen      []byte           `json:"screen,omitempty"`
 }
 
 func randomCtlNonce() string {
@@ -189,6 +194,9 @@ func validateCtlMessage(msg CtlMessage) error {
 	if msg.Type != CtlTypeAttribution && msg.Attribution != nil {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected attribution payload on ctl message")
 	}
+	if msg.Type != CtlTypeScreen && (msg.Screen != nil || msg.Gen != 0) {
+		return envelope.New(envelope.CodeTicketInvalid, "unexpected screen payload on ctl message")
+	}
 	switch msg.Type {
 	case CtlTypeChallenge, CtlTypeAck:
 		if msg.Nonce == "" || len(msg.Nonce) > maxCtlNonceBytes || msg.Attempt == 0 {
@@ -223,6 +231,12 @@ func validateCtlMessage(msg CtlMessage) error {
 	case CtlTypeDataRXAck:
 		if msg.DataRXSeq == 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "ctl data_rx_ack missing data_rx_seq")
+		}
+	case CtlTypeScreen:
+		if msg.Gen == 0 || len(msg.Screen) == 0 || len(msg.Screen) > maxCtlScreenPayload ||
+			msg.LeaseID != "" || msg.Fence != 0 || msg.Nonce != "" || msg.Attempt != 0 || msg.Path != "" ||
+			msg.Epoch != 0 || msg.Cause != "" || msg.DataRXSeq != 0 || msg.Phase != "" || msg.Bytes != 0 {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl screen message")
 		}
 	default:
 		return envelope.New(envelope.CodeTicketInvalid, "unknown ctl message type")

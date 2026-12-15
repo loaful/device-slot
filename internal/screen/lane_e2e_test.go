@@ -924,6 +924,8 @@ type countingWSRelay struct {
 	c2hBytes   atomic.Uint64
 	dataFrames atomic.Uint64
 	dataBytes  atomic.Uint64
+	ctlFrames  atomic.Uint64
+	ctlBytes   atomic.Uint64
 	h2cPaceMu  sync.Mutex
 	h2cNext    time.Time
 	c2hPaceMu  sync.Mutex
@@ -1030,9 +1032,16 @@ func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay ti
 					if oneWayDelay > 0 {
 						deliverAt = deliverAt.Add(oneWayDelay)
 					}
-				} else if ch == tunnel.ChannelData {
-					r.dataFrames.Add(1)
-					r.dataBytes.Add(uint64(len(msg)))
+				} else if ch == tunnel.ChannelData || tunnel.IsRelayCtlChannel(ch) {
+					// Relay screen input and acks ride ctl (v0.9.0 spec §12),
+					// so ctl shares the link's delay and bandwidth too.
+					if ch == tunnel.ChannelData {
+						r.dataFrames.Add(1)
+						r.dataBytes.Add(uint64(len(msg)))
+					} else {
+						r.ctlFrames.Add(1)
+						r.ctlBytes.Add(uint64(len(msg)))
+					}
 					// Share each direction's bandwidth bucket between screen and data
 					// so bulk ADB contends with screen on the same physical link.
 					if role == "host" {
@@ -1360,13 +1369,22 @@ func TestScreenLaneRelay2HourMessageEnvelope(t *testing.T) {
 	if budF == 0 || budB == 0 {
 		t.Fatalf("host ScreenBudget recorded zero: frames=%d bytes=%d", budF, budB)
 	}
-	diffF := int64(totF) - int64(budF)
-	if diffF < -2 || diffF > 2 {
-		t.Fatalf("host ScreenBudget frame drift vs actual WS meter: budget=%d ws=%d", budF, totF)
+	// v0.9.0 spec §12: relay screen input and acks ride ctl c1, so the
+	// screen's actual traffic is the v1-<gen> meter plus the screen records
+	// the host moved over ctl (c1 also carries liveness and terminal
+	// records, so its meter bounds the screen bytes from above).
+	ctlScreenF := pair.hostTr.CtlScreenFrames()
+	ctlF, ctlB := meter.ctlFrames.Load(), meter.ctlBytes.Load()
+	t.Logf("  ctl_screen_records=%d ctl_ws_frames=%d ctl_ws_bytes=%d", ctlScreenF, ctlF, ctlB)
+	if ctlScreenF == 0 || ctlScreenF > ctlF {
+		t.Fatalf("ctl screen records %d not within c1 WS frames %d", ctlScreenF, ctlF)
 	}
-	diffB := int64(totB) - int64(budB)
-	if diffB < -16*1024 || diffB > 16*1024 {
-		t.Fatalf("host ScreenBudget byte drift vs actual WS meter: budget=%d ws=%d", budB, totB)
+	diffF := int64(totF+ctlScreenF) - int64(budF)
+	if diffF < -2 || diffF > 2 {
+		t.Fatalf("host ScreenBudget frame drift vs actual WS meter: budget=%d ws=%d (v=%d ctl_screen=%d)", budF, totF+ctlScreenF, totF, ctlScreenF)
+	}
+	if budB < totB-16*1024 || budB > totB+ctlB+16*1024 {
+		t.Fatalf("host ScreenBudget bytes %d outside [v=%d, v+c1=%d] (+-16 KiB)", budB, totB, totB+ctlB)
 	}
 }
 

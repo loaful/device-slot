@@ -1065,6 +1065,26 @@ func (c *EncryptedConn) HandshakeWireStats() (frames, wireBytes uint64) {
 
 // WireCostForPayload returns the exact encrypted frame count and wire byte size
 // that Write(payload) will emit on this EncryptedConn.
+// CheckLive runs this lane's live deadline and fence checks without moving
+// a record, for traffic that rides another lane on this lane's behalf (relay
+// screen input on ctl, v0.9.0 spec §12).
+func (c *EncryptedConn) CheckLive() error {
+	if c.closed.Load() {
+		return errors.New("tunnel connection closed")
+	}
+	if c.checkDeadline != nil {
+		if err := c.checkDeadline(); err != nil {
+			return err
+		}
+	}
+	if c.checkFence != nil {
+		if err := c.checkFence(c.leaseID, c.fence); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *EncryptedConn) WireCostForPayload(payloadLen int) (frames, wireBytes uint64) {
 	if payloadLen <= 0 {
 		return 1, uint64(fixedHeaderSize + len(c.leaseID) + c.txAEAD.Overhead())

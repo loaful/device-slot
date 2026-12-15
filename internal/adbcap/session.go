@@ -899,6 +899,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		channel    string
 		waitDirect func(ctx context.Context) (video, input tunnel.ScreenConn, err error)
 		cancelPrep func()
+		relayInput tunnel.ScreenConn
 	)
 	if isDirect {
 		mode = tunnel.ScreenModeDirect
@@ -906,6 +907,21 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	} else {
 		mode = tunnel.ScreenModeRelay
 		channel = tunnel.RelayScreenChannelName(gen)
+		// Relay input and acks ride the ctl lane (v0.9.0 spec §12); the
+		// lane is registered before the reply so no early input is lost.
+		if h.session == nil {
+			replyRPCErr(st, envelope.New(envelope.CodeCapabilityUnsupported, "relay screen needs the session ctl lane"))
+			clearSlot()
+			return
+		}
+		ctlIn, err := h.session.OpenCtlScreenConn(gen)
+		if err != nil {
+			replyRPCErr(st, err)
+			clearSlot()
+			return
+		}
+		relayInput = ctlIn
+		cancelPrep = func() { _ = ctlIn.Close() }
 	}
 
 	// Bound the RPC write deadline so a wedged caller stream cannot stall reopen/teardown.
@@ -959,7 +975,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			enc, err := tunnel.DialHostScreenLane(dialCtx, h.relayDataDialer, *h.hostAuth, channel, gen)
 			if err == nil {
 				videoEnc = enc
-				inputEnc = enc
+				inputEnc = relayInput
 				hsF, hsB := enc.HandshakeWireStats()
 				if berr := tunnel.ReconcileScreenHandshake(h.screenBudget, hsF, hsB); berr != nil {
 					_ = enc.Close()
@@ -1472,8 +1488,9 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 }
 
 // OpenScreen executes the `open_screen` tunnel RPC and establishes the
-// dedicated screen lane: two typed native QUIC streams on direct, or one
-// dedicated `/v1/data?channel=screen` WebSocket on relay (NO smux).
+// dedicated screen lane: two typed native QUIC streams on direct, or the
+// video-only `/v1/data?channel=v1-<gen>` WebSocket plus the ctl lane's
+// screen class for input and acks on relay (NO smux).
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
@@ -1520,12 +1537,19 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 		if r.nowFn != nil {
 			now = r.nowFn()
 		}
+		// Input and acks ride the ctl lane (v0.9.0 spec §12); register the
+		// generation before the video lane so no host ack is dropped.
+		ctlIn, cerr := r.session.OpenCtlScreenConn(resp.ScreenGen)
+		if cerr != nil {
+			return nil, cerr
+		}
 		enc, derr := tunnel.DialCallerScreenLane(dialCtx, r.relayDataDialer, r.ticket, *r.callerAuth, resp.ScreenChannel, resp.ScreenGen, now)
 		if derr != nil {
+			_ = ctlIn.Close()
 			return nil, derr
 		}
 		videoEnc = enc
-		inputEnc = enc
+		inputEnc = ctlIn
 	default:
 		return nil, envelope.New(envelope.CodeInternal, "host returned unknown screen mode %q", resp.ScreenMode)
 	}
