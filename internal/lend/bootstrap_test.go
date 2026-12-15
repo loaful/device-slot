@@ -308,6 +308,7 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 				hostPriv = hPriv
 				hostAuth = tunnel.HostAuth{
 					Ticket:      g.Ticket,
+					Route:       g.DataRouteID,
 					HostPriv:    hostPriv,
 					HostEphPriv: hEph,
 					CheckFence: func(leaseID string, fence uint64) error {
@@ -369,7 +370,7 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 				hostTCh <- hostTRes{tr: tr, err: terr}
 			}()
 
-			callerTr, err := tunnel.DialCallerTransport(ctx, cres.grant.Ticket, tunnel.CallerAuth{
+			callerTr, err := tunnel.DialCallerTransport(ctx, cres.grant.Ticket, tunnel.CallerAuth{Route: cres.grant.DataRouteID,
 				DisklessX25519Priv: secret.CallerDataPriv,
 				ExpectedHostPub:    cres.grant.HostPubKey,
 			}, muxCfg)
@@ -1753,6 +1754,7 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 		}
 		hostAuth = tunnel.HostAuth{
 			Ticket:      g.Ticket,
+			Route:       g.DataRouteID,
 			HostPriv:    hPriv,
 			HostEphPriv: hEph,
 			CheckFence:  func(string, uint64) error { return nil },
@@ -1788,7 +1790,7 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 		}
 		hostTrCh <- tr
 	}()
-	callerTr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{
+	callerTr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
 		DisklessX25519Priv: secret.CallerDataPriv,
 		ExpectedHostPub:    grant.HostPubKey,
 	}, muxCfg)

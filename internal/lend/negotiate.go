@@ -277,6 +277,7 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 			DisklessX25519Priv: p.Secret.CallerDataPriv,
 			CheckDeadline:      checkDL,
 			CtlCheckDeadline:   ctlCheckDL,
+			Route:              grant.DataRouteID,
 		}
 		if tk.Executor == "share" {
 			callerAuth.Ed25519Priv = p.Secret.CallerPriv
@@ -665,6 +666,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			CtlCheckFence:    p.CtlCheckFence,
 			CheckDeadline:    checkDL,
 			CtlCheckDeadline: ctlCheckDL,
+			Route:            grant.DataRouteID,
 		}
 		if tk.Executor == "share" {
 			hostAuth.ExpectedCallerEd25519 = p.ExpectedCallerPub

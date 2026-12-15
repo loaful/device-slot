@@ -36,9 +36,16 @@ const (
 	// session while sustained SYN floods still trip data-lane protection.
 	excessBurstResetWindow = 2 * time.Second
 
-	// Relay channel names on /v1/data (spec §5.3).
-	ChannelData = "data"
-	ChannelCtl  = "ctl"
+	// Relay channel names on /v1/data (v0.9.0 spec §14): c<a> ctl, d<a>
+	// data, v<a>-<gen> screen video, for attempt a. Goal 01 runs a single
+	// epoch, so a is always RelayAttempt.
+	RelayAttempt = 1
+
+	// FrameVersion is the relay E2EE frame and handshake version (2 since
+	// v0.9.0: the transcript binds the ticket digest and route).
+	FrameVersion = 2
+	ChannelCtl   = "c1"
+	ChannelData  = "d1"
 
 	// DefaultRelayDialTimeout is the single unified budget covering WS dial,
 	// rendezvous, E2EE handshakes, and session activation (spec §4.6).
@@ -229,8 +236,8 @@ type SessionConfig struct {
 	OnDataLaneClosed func()
 }
 
-// MuxConfig configures dialing a relay Session over /v1/data (`channel=data`
-// and `channel=ctl`).
+// MuxConfig configures dialing a relay Session over /v1/data (`channel=d1`
+// and `channel=c1`).
 type MuxConfig struct {
 	DialData       DataChannelDialer
 	Now            func() time.Time
@@ -2363,3 +2370,6 @@ type TerminalNotice struct {
 	Cause   string `json:"cause,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 }
+
+// IsRelayCtlChannel reports whether channel names a relay ctl lane (c<a>).
+func IsRelayCtlChannel(channel string) bool { return strings.HasPrefix(channel, "c") }

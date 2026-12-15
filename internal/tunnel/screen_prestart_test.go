@@ -174,7 +174,7 @@ func startPrestartPair(
 func delayHostScreenDial(d time.Duration) func(tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 	return func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 		return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-			if strings.HasPrefix(channel, tunnel.ChannelScreen) {
+			if strings.HasPrefix(channel, "v") {
 				var wait <-chan time.Time
 				if d >= 0 {
 					wait = time.After(d)
@@ -378,7 +378,7 @@ func TestScreenPrepareLifecycle(t *testing.T) {
 			probe.install(o, func(context.Context, uint32) error { return nil }, gate)
 		}, func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 			return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-				if strings.HasPrefix(channel, tunnel.ChannelScreen) && failDial.Load() {
+				if strings.HasPrefix(channel, "v") && failDial.Load() {
 					time.Sleep(50 * time.Millisecond)
 					return nil, errors.New("simulated host screen dial failure")
 				}

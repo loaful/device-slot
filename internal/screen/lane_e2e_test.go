@@ -511,7 +511,7 @@ func TestScreenLaneDirectQUICEndToEndAndBarrier(t *testing.T) {
 	assertZeroSecretCloseReport(t, cRep, secretText, "127.0.0.1", "stun:", "USB-SCR-LANE")
 }
 
-// Proves Goal 02 relay `/v1/data?channel=screen` (no smux) and the complete
+// Proves Goal 02 relay `/v1/data?channel=v1-1` (no smux) and the complete
 // spec §3.3 capability matrix for info, view, interact, and debug, plus relay
 // encoder defaults (1024/20/1M) and clamping.
 func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
@@ -566,12 +566,12 @@ func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
 		}
 		defer cl.Close()
 
-		// Verify dedicated relay channel=screen WS was dialed (NO smux).
-		if _, ok := pair.dialedChs.Load("screen:host"); !ok {
-			t.Fatalf("expected host to dial /v1/data?channel=screen")
+		// Verify dedicated relay channel=v1-1 WS was dialed (NO smux).
+		if _, ok := pair.dialedChs.Load("v1-1:host"); !ok {
+			t.Fatalf("expected host to dial /v1/data?channel=v1-1")
 		}
-		if _, ok := pair.dialedChs.Load("screen:caller"); !ok {
-			t.Fatalf("expected caller to dial /v1/data?channel=screen")
+		if _, ok := pair.dialedChs.Load("v1-1:caller"); !ok {
+			t.Fatalf("expected caller to dial /v1/data?channel=v1-1")
 		}
 
 		// Verify relay defaults clamped to 1024/20/1M.
@@ -712,7 +712,7 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 			t.Fatalf("expected non-zero unexhausted budget after gen1, got frames=%d exhausted=%v", usedAfterGen1, exhausted)
 		}
 
-		// Close remote screen lane and explicitly reopen (channel=screen-2).
+		// Close remote screen lane and explicitly reopen (channel=v1-2).
 		pair.proxy.CloseRemoteLaneForTest(&screen.EndMessage{Code: envelope.CodeSlotOffline, Message: "client reopen test"})
 		cl2, err := screen.Dial(ctx, pair.proxy.SocketPath())
 		if err != nil {
@@ -722,7 +722,7 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 		if _, err := cl2.Shot(ctx, false); err != nil {
 			t.Fatalf("Shot gen2: %v", err)
 		}
-		if _, ok := pair.dialedChs.Load("screen-2:caller"); !ok {
+		if _, ok := pair.dialedChs.Load("v1-2:caller"); !ok {
 			t.Fatalf("expected reopened session to dial channel screen-2")
 		}
 		usedAfterGen2, _, _ := pair.hostSess.ScreenBudget().Used()
@@ -778,7 +778,7 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 		if _, err := pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{}); err == nil || envelope.As(err).Code != envelope.CodeScreenBudgetExhausted {
 			t.Fatalf("reopen after budget exhaustion = %v, want screen_budget_exhausted", err)
 		}
-		if _, dialed := pair.dialedChs.Load("screen-2:host"); dialed {
+		if _, dialed := pair.dialedChs.Load("v1-2:host"); dialed {
 			t.Fatalf("host unexpectedly dialed screen-2 after budget exhaustion")
 		}
 		if _, err := screen.Dial(ctx, pair.proxy.SocketPath()); err == nil || envelope.As(err).Code != envelope.CodeScreenBudgetExhausted {
@@ -815,7 +815,7 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 		if _, err := pair.remoteSess.OpenScreen(ctx, tunnel.ScreenOpenRequest{}); err == nil || envelope.As(err).Code != envelope.CodeScreenBudgetExhausted {
 			t.Fatalf("insufficient reopen = %v, want screen_budget_exhausted", err)
 		}
-		if _, dialed := pair.dialedChs.Load("screen-2:host"); dialed {
+		if _, dialed := pair.dialedChs.Load("v1-2:host"); dialed {
 			t.Fatalf("host dialed screen-2 despite insufficient remaining handshake budget")
 		}
 
@@ -824,7 +824,7 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 		failScreen.Store(true)
 		pair2 := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, nil, 10, 1<<20, tunnel.ScreenOpenRequest{}, func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
 			return func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-				if failScreen.Load() && role == "host" && (channel == "screen" || strings.HasPrefix(channel, "screen-")) {
+				if failScreen.Load() && role == "host" && strings.HasPrefix(channel, "v") {
 					return nil, errors.New("injected relay screen dial failure")
 				}
 				return base(dctx, leaseID, channel, role)
@@ -840,7 +840,7 @@ func TestScreenLaneRelayPerLeaseBudgetAndReopen(t *testing.T) {
 	})
 }
 
-// Proves RevokeDataBarrier over Relay `/v1/data?channel=screen`: held touches/keys
+// Proves RevokeDataBarrier over Relay `/v1/data?channel=v1-1`: held touches/keys
 // flush synthetic UP/CANCEL to the device BEFORE RevokeDataBarrier returns, after
 // barrier return there are zero newly admitted host writes/injections, device cleanup
 // completes, and owner_revoked still delivers over independent ctl.
@@ -1015,7 +1015,7 @@ func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay ti
 					return
 				}
 				deliverAt := time.Now()
-				if ch == "screen" || strings.HasPrefix(ch, "screen-") {
+				if strings.HasPrefix(ch, "v") {
 					if role == "host" {
 						r.h2cFrames.Add(1)
 						r.h2cBytes.Add(uint64(len(msg)))
@@ -1030,7 +1030,7 @@ func startCountingWSRelay(t *testing.T, upstreamBrokerURL string, oneWayDelay ti
 					if oneWayDelay > 0 {
 						deliverAt = deliverAt.Add(oneWayDelay)
 					}
-				} else if ch == "data" {
+				} else if ch == tunnel.ChannelData {
 					r.dataFrames.Add(1)
 					r.dataBytes.Add(uint64(len(msg)))
 					// Share each direction's bandwidth bucket between screen and data
@@ -1085,7 +1085,7 @@ func (r *countingWSRelay) dialer(routeID string) tunnel.DataChannelDialer {
 }
 
 // Hermetic relay saturation test (spec §3.4): continuously blasts 20 fps ~6.25 KB
-// video (1 Mbps) over the single full-duplex `/v1/data?channel=screen` WS under
+// video (1 Mbps) over the single full-duplex `/v1/data?channel=v1-1` WS under
 // 20 ms one-way delay + 1.25 Mbps h2c pacing while concurrently pumping bulk ADB
 // on `channel=data`, and proves input->ack latency does NOT stall behind video.
 func TestScreenLaneRelaySaturationInputLatency(t *testing.T) {
@@ -1238,7 +1238,7 @@ func TestScreenLaneRelaySaturationInputLatency(t *testing.T) {
 
 // Hermetic 2-hour relay message envelope verification (spec §3.4):
 // Measures ACTUAL encrypted WebSocket binary frames and wire bytes in BOTH
-// directions on `/v1/data?channel=screen` over a real 3-second continuous-motion
+// directions on `/v1/data?channel=v1-1` over a real 3-second continuous-motion
 // 20 fps / 1 Mbps session (including 3-frame E2EE handshake, Hello, Stream setup,
 // 6,250 B video payloads, <=4/s standalone credits, and interactive inputs), and
 // verifies exact per-frame wire overhead and 2-hour (7,200 s) totals against the

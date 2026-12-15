@@ -18,7 +18,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +28,7 @@ import (
 )
 
 const (
-	frameVersion       = 1
+	frameVersion       = FrameVersion
 	frameTypeData      = 1
 	frameTypeEOF       = 2
 	frameTypeClose     = 3
@@ -200,6 +199,8 @@ type CallerAuth struct {
 	// the independent ctl lane (allowing bounded terminal delivery after data
 	// barrier expiry per spec §5.3). Defaults to CheckDeadline when nil.
 	CtlCheckDeadline DeadlineCheck
+	// Route is the broker data route both ends dial (bound in the transcript).
+	Route string
 }
 
 // HostAuth carries the host's cryptographic credentials for one live lease.
@@ -212,6 +213,7 @@ type HostAuth struct {
 	CheckDeadline         DeadlineCheck
 	CtlCheckFence         FenceCheck    // generation-only check for ctl lane (independent of bridge.CheckActive, spec §5.3)
 	CtlCheckDeadline      DeadlineCheck // bounded deadline for ctl lane; defaults to CheckDeadline when nil
+	Route                 string        // broker data route both ends dial (bound in the transcript)
 }
 
 type wsClientHello struct {
@@ -569,9 +571,9 @@ func handshakeCallerFrame(
 		if err != nil {
 			return nil, envelope.New(envelope.CodeInternal, "derive diskless proof key: %v", err)
 		}
-		hello.ClientProof = computeHMAC(proofKey, clientHelloSigningBytes(hello, ticket))
+		hello.ClientProof = computeHMAC(proofKey, clientHelloSigningBytes(hello, ticket, auth.Route))
 		if len(auth.Ed25519Priv) == ed25519.PrivateKeySize {
-			hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket))
+			hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket, auth.Route))
 		}
 	} else {
 		if len(auth.Ed25519Priv) != ed25519.PrivateKeySize {
@@ -585,7 +587,7 @@ func handshakeCallerFrame(
 		if err != nil {
 			return nil, envelope.New(envelope.CodeTicketInvalid, "compute enrolled lease dh: %v", err)
 		}
-		hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket))
+		hello.CallerSig = ed25519.Sign(auth.Ed25519Priv, clientHelloSigningBytes(hello, ticket, auth.Route))
 	}
 
 	rawHello, err := json.Marshal(hello)
@@ -624,7 +626,7 @@ func handshakeCallerFrame(
 		return nil, envelope.New(envelope.CodeTicketInvalid, "malformed server hello")
 	}
 
-	transcript := handshakeTranscript(hello, srvHello, ticket)
+	transcript := handshakeTranscript(hello, srvHello, ticket, auth.Route)
 	if !ed25519.Verify(ed25519.PublicKey(ticket.HostPubKey), transcript, srvHello.HostSig) {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "host handshake signature failed (possible broker key substitution)")
 	}
@@ -770,14 +772,14 @@ func handshakeHostFrame(
 		if err != nil {
 			return nil, envelope.New(envelope.CodeInternal, "derive diskless proof key: %v", err)
 		}
-		expectedProof := computeHMAC(proofKey, clientHelloSigningBytes(hello, auth.Ticket))
+		expectedProof := computeHMAC(proofKey, clientHelloSigningBytes(hello, auth.Ticket, auth.Route))
 		if subtle.ConstantTimeCompare(hello.ClientProof, expectedProof) != 1 {
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller diskless proof verification failed")
 		}
 		if len(auth.ExpectedCallerEd25519) > 0 {
 			if len(auth.ExpectedCallerEd25519) != ed25519.PublicKeySize ||
 				len(hello.CallerSig) != ed25519.SignatureSize ||
-				!ed25519.Verify(auth.ExpectedCallerEd25519, clientHelloSigningBytes(hello, auth.Ticket), hello.CallerSig) {
+				!ed25519.Verify(auth.ExpectedCallerEd25519, clientHelloSigningBytes(hello, auth.Ticket, auth.Route), hello.CallerSig) {
 				return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller ed25519 signature verification failed")
 			}
 		}
@@ -785,7 +787,7 @@ func handshakeHostFrame(
 		if len(hello.CallerSig) != ed25519.SignatureSize {
 			return nil, envelope.New(envelope.CodeTicketInvalid, "missing caller signature in client hello")
 		}
-		if !ed25519.Verify(ed25519.PublicKey(auth.Ticket.CallerPubKey), clientHelloSigningBytes(hello, auth.Ticket), hello.CallerSig) {
+		if !ed25519.Verify(ed25519.PublicKey(auth.Ticket.CallerPubKey), clientHelloSigningBytes(hello, auth.Ticket, auth.Route), hello.CallerSig) {
 			return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller ed25519 signature verification failed (possible broker key substitution)")
 		}
 		leaseDH, err = auth.HostEphPriv.ECDH(cEphPub)
@@ -817,7 +819,7 @@ func handshakeHostFrame(
 		HostEphPub: hEphPriv.PublicKey().Bytes(),
 		HostNonce:  hNonce,
 	}
-	transcript := handshakeTranscript(hello, srvHello, auth.Ticket)
+	transcript := handshakeTranscript(hello, srvHello, auth.Ticket, auth.Route)
 	keys, err := deriveSessionKeys(ephDH, leaseDH, transcript, auth.Ticket.LeaseID, auth.Ticket.Fence, channel, streamID)
 	if err != nil {
 		return nil, err
@@ -870,7 +872,7 @@ func handshakeHostFrame(
 	}
 	ec.isClient = false
 	ec.channel = channel
-	ec.hostPayload = !strings.Contains(channel, ChannelCtl)
+	ec.hostPayload = !IsRelayCtlChannel(channel)
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
 	return ec, nil
@@ -913,10 +915,16 @@ func deriveSessionKeys(ephDH, leaseDH, transcript []byte, leaseID string, fence 
 	}, nil
 }
 
-func clientHelloSigningBytes(h wsClientHello, t *Ticket) []byte {
+// clientHelloSigningBytes binds the relay lane's version, ticket digest,
+// broker route, lease generation, lane+attempt+generation (the channel
+// name, e.g. "c1", "d1", "v1-2") and stream id (v0.9.0 spec §5).
+func clientHelloSigningBytes(h wsClientHello, t *Ticket, route string) []byte {
 	var b []byte
-	b = append(b, "device-slot-hs-client-v1\x00"...)
+	b = append(b, "device-slot-hs-client-v2\x00"...)
 	b = appendUint32(b, uint32(h.Version))
+	digest := TicketDigest(t)
+	b = appendLenBytes(b, digest[:])
+	b = appendLenStr(b, route)
 	b = appendLenStr(b, h.LeaseID)
 	b = appendUint64(b, h.Fence)
 	b = appendLenStr(b, h.Channel)
@@ -929,10 +937,10 @@ func clientHelloSigningBytes(h wsClientHello, t *Ticket) []byte {
 	return b
 }
 
-func handshakeTranscript(ch wsClientHello, sh wsServerHello, t *Ticket) []byte {
+func handshakeTranscript(ch wsClientHello, sh wsServerHello, t *Ticket, route string) []byte {
 	h := sha256.New()
-	_, _ = h.Write([]byte("device-slot-hs-transcript-v1\x00"))
-	_, _ = h.Write(clientHelloSigningBytes(ch, t))
+	_, _ = h.Write([]byte("device-slot-hs-transcript-v2\x00"))
+	_, _ = h.Write(clientHelloSigningBytes(ch, t, route))
 	_, _ = h.Write(appendLenBytes(nil, ch.CallerSig))
 	_, _ = h.Write(appendLenBytes(nil, ch.ClientProof))
 	_, _ = h.Write(appendLenBytes(nil, sh.HostEphPub))

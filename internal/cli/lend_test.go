@@ -407,7 +407,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
 			ExpectedHostPub:    g.HostPubKey,
 			DisklessX25519Priv: sec.CallerDataPriv,
 		}, tunnel.MuxConfig{DialData: dialer})
@@ -705,7 +705,7 @@ func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr2, err := tunnel.DialCallerTransport(ctx, g2.Ticket, tunnel.CallerAuth{
+	tr2, err := tunnel.DialCallerTransport(ctx, g2.Ticket, tunnel.CallerAuth{Route: g2.DataRouteID,
 		ExpectedHostPub:    g2.HostPubKey,
 		DisklessX25519Priv: sec2.CallerDataPriv,
 	}, tunnel.MuxConfig{DialData: dialer2})

@@ -1026,6 +1026,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		DisklessX25519Priv: sec.CallerDataPriv,
 		CheckDeadline:      leaseDL.Check,
 		CtlCheckDeadline:   ctlDL.Check,
+		Route:              grant.DataRouteID,
 	}
 	if tk.Executor == "share" {
 		callerAuth.Ed25519Priv = sec.CallerPriv

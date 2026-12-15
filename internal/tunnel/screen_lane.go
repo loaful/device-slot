@@ -10,9 +10,6 @@ import (
 )
 
 const (
-	// ChannelScreen is the dedicated relay /v1/data channel name for the first
-	// screen session on a lease (v0.5.0 spec §3.1, §3.4).
-	ChannelScreen = "screen"
 
 	// DefaultRelayScreenMaxFrames and DefaultRelayScreenMaxBytes match one
 	// Cloudflare Worker channel's caps (counting both directions, spec §3.4).
@@ -294,13 +291,10 @@ type ScreenPrepareFunc func(ctx context.Context, info ScreenOpenInfo) (prepared 
 // example a RecordEnd); when prepErr is nil the handler owns prepared.
 type ScreenPreparedHandler func(ctx context.Context, lane *ScreenLane, budget *ScreenBudget, prepared any, prepErr error) error
 
-// RelayScreenChannelName returns "screen" for generation 1 and "screen-<gen>"
-// for explicit Caller reopens (valid sanitize.ID, zero broker changes).
+// RelayScreenChannelName returns "v<a>-<gen>", the relay screen video
+// channel of screen generation gen on attempt RelayAttempt (v0.9.0 spec §14).
 func RelayScreenChannelName(gen uint32) string {
-	if gen <= 1 {
-		return ChannelScreen
-	}
-	return fmt.Sprintf("%s-%d", ChannelScreen, gen)
+	return fmt.Sprintf("v%d-%d", RelayAttempt, gen)
 }
 
 // DialHostScreenLane dials the dedicated relay /v1/data?channel=screen WS for

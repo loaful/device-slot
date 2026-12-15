@@ -409,7 +409,7 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
 		ExpectedHostPub:    g.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
 	}, tunnel.MuxConfig{DialData: dialer})
@@ -592,7 +592,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 
 		g := <-grantCh
 		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
 			ExpectedHostPub:    g.HostPubKey,
 			DisklessX25519Priv: sec.CallerDataPriv,
 		}, tunnel.MuxConfig{DialData: dialer})
@@ -731,7 +731,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		}
 		g := <-grantCh
 		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
+		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID, ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -828,7 +828,7 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		}
 		g := <-grantCh
 		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
+		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID, ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1677,7 +1677,7 @@ func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T
 	}
 	g := <-grantCh
 	dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
 		ExpectedHostPub:    g.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
 	}, tunnel.MuxConfig{DialData: dialer})
@@ -1839,7 +1839,7 @@ func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
 	}
 	g := <-grantCh
 	dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
+	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
 		ExpectedHostPub:    g.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
 	}, tunnel.MuxConfig{DialData: dialer})

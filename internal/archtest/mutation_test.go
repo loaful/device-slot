@@ -236,6 +236,17 @@ func gateMutants() []gateMutant {
 			"func (g *FenceGuard) Write(p []byte) (int, error) {\n",
 			"TestFenceGuardRevokedWriteSendsNothing"),
 	)
+	// Relay transcript binding (v0.9.0 spec §5, S1): the ticket digest and
+	// the broker route are bound in the signed client hello and transcript.
+	relayBind := func(id, anchor, repl, sub string) gateMutant {
+		return gateMutant{ID: id, File: "internal/tunnel/crypto.go", Anchor: anchor, Repl: repl, Pkg: "./internal/tunnel",
+			Run:    "^TestRelayHandshakeBindsTicketRouteLaneAndAttempt$/^" + sub + "$",
+			Killer: "TestRelayHandshakeBindsTicketRouteLaneAndAttempt/" + sub}
+	}
+	ms = append(ms,
+		relayBind("B1_relay_route_binding", "\tb = appendLenStr(b, route)\n", "\t_ = route\n", "other_route"),
+		relayBind("B2_relay_ticket_digest_binding", "\tb = appendLenBytes(b, digest[:])\n", "\t_ = digest\n", "tampered_ticket"),
+	)
 	return ms
 }
 
@@ -247,7 +258,7 @@ func applyMutant(t *testing.T, src string, m gateMutant) string {
 	if n := strings.Count(src, m.Anchor); n != 1 {
 		t.Fatalf("%s: anchor occurs %d times in %s (want exactly 1); the gate moved, update the mutant", m.ID, n, m.File)
 	}
-	if m.File != "internal/tunnel/crypto.go" {
+	if m.File != "internal/tunnel/crypto.go" || (m.Repl != "deadline" && m.Repl != "fence") {
 		return strings.Replace(src, m.Anchor, m.Repl, 1)
 	}
 	const dl = "if c.checkDeadline != nil {"
