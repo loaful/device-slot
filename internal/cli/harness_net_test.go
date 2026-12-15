@@ -102,7 +102,7 @@ type hxRouter struct {
 	dropped       [2]atomic.Int64
 	hookDropped   [2]atomic.Int64 // drops decided by the drop predicate (the row's impairment fired)
 	quicSeen      [2]atomic.Int64 // QUIC (non-STUN) datagrams offered per direction
-	quicDelivered [2]atomic.Int64 // QUIC datagrams that reached the far socket per direction
+	quicDelivered [2]atomic.Int64 // QUIC datagrams placed in the far socket's receive buffer per direction
 	firstQUICNS   [2]atomic.Int64 // hxNow of the first QUIC datagram per direction
 
 	egressMu sync.Mutex
@@ -315,10 +315,9 @@ func (r *hxRouter) runQueue(q <-chan hxScheduled) {
 					return
 				}
 			}
-			if s.pkt.quic {
+			if s.dst.deliver(s.pkt) && s.pkt.quic {
 				r.quicDelivered[s.dir].Add(1)
 			}
-			s.dst.deliver(s.pkt)
 		}
 	}
 }
@@ -432,15 +431,19 @@ type hxUDPConn struct {
 
 var _ transport.UDPConn = (*hxUDPConn)(nil)
 
-func (c *hxUDPConn) deliver(p hxPacket) {
+// deliver hands p to the socket's receive buffer and reports whether it got
+// there (a closed socket or a full buffer drops it, like real UDP).
+func (c *hxUDPConn) deliver(p hxPacket) bool {
 	select {
 	case <-c.closed:
-		return
+		return false
 	default:
 	}
 	select {
 	case c.rxCh <- p:
-	default: // receive-buffer overflow drops, like real UDP
+		return true
+	default:
+		return false
 	}
 }
 

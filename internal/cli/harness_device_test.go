@@ -76,6 +76,10 @@ type hxDevice struct {
 	conns    map[net.Conn]struct{}
 	closing  chan struct{}
 
+	// afterAccept, when set (tests of the device itself), runs between
+	// Accept and registration.
+	afterAccept atomic.Pointer[func()]
+
 	pendingTap atomic.Uint64 // tap id to stamp on the next emitted frame
 
 	framesEmitted atomic.Int64
@@ -113,10 +117,22 @@ func startHXDevice(t *testing.T, serial string, frameInterval time.Duration) *hx
 			if err != nil {
 				return
 			}
+			if fn := d.afterAccept.Load(); fn != nil {
+				(*fn)()
+			}
+			// Register under the shutdown lock: a connection accepted after
+			// shutdown took its snapshot is closed here, never left blocked.
 			d.mu.Lock()
+			select {
+			case <-d.closing:
+				d.mu.Unlock()
+				_ = c.Close()
+				continue
+			default:
+			}
 			d.conns[c] = struct{}{}
-			d.mu.Unlock()
 			d.wg.Add(1)
+			d.mu.Unlock()
 			go func(nc net.Conn) {
 				defer d.wg.Done()
 				defer func() {
