@@ -31,6 +31,8 @@ CASES=(
   "Candidate C_noseal inv:SingleDeliverable"
   "Candidate C_nostale inv:SingleDeliverable"
   "Candidate C_nojoinloss inv:NoZombieServe"
+  "JoinLost J_full clean"
+  "JoinLost J_noidentity inv:NoUnjoinedDrop"
   "RecoveryGen RG_full clean"
   "RecoveryGen RG_noprev inv:Intersect"
   "RecoveryGen RG_selfconfirm inv:Intersect"

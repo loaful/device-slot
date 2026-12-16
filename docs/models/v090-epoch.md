@@ -183,6 +183,25 @@ that fails:
   while that candidate is lost in turn.
 - `TestLinkDroppedCandidateEndsTheHostRound`: a dropped candidate ends
   the Host's round (prepare `stop`).
+- `TestLinkHostCandidateFailureEndsTheCallerDialAtOnce`: a Host candidate
+  attempt that fails sends prepare `stop`, so the Caller's dial ends at once
+  (without it the Caller waited out its 20 s budget).
+
+## JoinLost.tla: two Commits joining retired work at once
+
+Before the Host acks a Commit it joins the work of every carrier retired so
+far (`Link.joinLost`). A governed switch and a recovery may join at the same
+time. In codex S3-1 the two joiners shared one lost-work list and the first
+to finish cleared it: the second's iteration panicked, and work retired
+after the first joiner took its snapshot was never joined. The invariant:
+
+- `NoUnjoinedDrop`: a retired carrier's work leaves the lost list only after
+  a joiner joined it.
+
+| Config | Guard removed | Counterexample | Code witness |
+| --- | --- | --- | --- |
+| `J_full` | none | clean (645 states) | |
+| `J_noidentity` | a joiner removes exactly the works it joined, by identity | `JoinStart(switch), Retire(1), JoinEnd(switch)`: carrier 1 retired after the switch's snapshot and was dropped unjoined | `TestJoinLostConcurrentJoinersRemoveOnlyWhatTheyJoined` (fails with the identity removal reverted) |
 
 ## What the models leave out
 
