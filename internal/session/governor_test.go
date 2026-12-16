@@ -26,14 +26,14 @@ func steady(rtt time.Duration, loss float64) pathProfile {
 // prepared candidate comes up one second after it was started, like a
 // carrier the ladder found.
 type govSim struct {
-	g        *Governor
-	profiles map[tunnel.PathKind]pathProfile
-	stall    func(s int) time.Time // media-stall clock per second (zero: none)
-	ready    int                   // second the current candidate becomes ready
-	emptyCand bool                 // candidate bins resolve no echo
-	actions  []Action
-	maxLedge int
-	sec      int
+	g         *Governor
+	profiles  map[tunnel.PathKind]pathProfile
+	stall     func(s int) time.Time // media-stall clock per second (zero: none)
+	ready     int                   // second the current candidate becomes ready
+	emptyCand bool                  // candidate bins resolve no echo
+	actions   []Action
+	maxLedge  int
+	sec       int
 }
 
 func newGovSim(cfg GovernorConfig, profiles map[tunnel.PathKind]pathProfile) *govSim {
@@ -603,7 +603,9 @@ func TestGovernorEmptyCandidateBinsNeverQualify(t *testing.T) {
 // the previous second's comparison.
 func TestGovernorDegradeDecidesOnTheSameSecondCandidateBin(t *testing.T) {
 	g := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathRelay}, SiblingCapture: true})
-	bad := func(sec float64) Bin { return Bin{At: at(sec), MedianRTT: ms(5), Loss: 0.3, LossValid: true, Samples: 4} }
+	bad := func(sec float64) Bin {
+		return Bin{At: at(sec), MedianRTT: ms(5), Loss: 0.3, LossValid: true, Samples: 4}
+	}
 	good := func(sec float64) *Bin { return &Bin{At: at(sec), MedianRTT: ms(40), Samples: 4} }
 	var acts []Action
 	acts = append(acts, g.Observe(bad(1), nil)...)
