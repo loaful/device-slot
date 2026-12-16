@@ -62,8 +62,8 @@ type hxScenario struct {
 	TapEvery      time.Duration // 0 disables taps
 	// DragHz, when > 0, replaces taps with a continuous drag: a DOWN, MOVEs
 	// at DragHz for 900 ms, and an UP, every second (spec §14 wire meter).
-	DragHz int
-	Workload      bool          // run the ADB workloads (debug rights)
+	DragHz   int
+	Workload bool // run the ADB workloads (debug rights)
 
 	// CallerTLS, when non-nil, replaces the Caller's direct QUIC TLS config
 	// (X3 pin-failure row: a Caller presenting the wrong client key).
