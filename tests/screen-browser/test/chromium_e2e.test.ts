@@ -829,7 +829,31 @@ test(
           }
           w.__decodeHeld = [];
         };
+        // Withhold every presentation callback of the new generation too: a
+        // frame drawn into the track is not yet on screen (review G2 S1-5).
+        const p = window as unknown as { __presentHeld: [VideoFrameRequestCallback, VideoFrameCallbackMetadata][]; __holdPresent: boolean; __releasePresent: () => void };
+        p.__presentHeld = [];
+        p.__holdPresent = true;
+        const rvfc = HTMLVideoElement.prototype.requestVideoFrameCallback;
+        HTMLVideoElement.prototype.requestVideoFrameCallback = function (this: HTMLVideoElement, cb: VideoFrameRequestCallback) {
+          return rvfc.call(this, (now, md) => {
+            if (p.__holdPresent && window.__dsScreen!.getState().streamGen === "2") {
+              p.__presentHeld.push([cb, md]);
+              return;
+            }
+            cb(now, md);
+          });
+        };
+        p.__releasePresent = () => {
+          p.__holdPresent = false;
+          for (const [cb, md] of p.__presentHeld) cb(performance.now(), md);
+          p.__presentHeld = [];
+        };
       });
+      // Let the observer's pending callback (registered before the patch)
+      // fire on a gen 1 frame, so every later one goes through the patch.
+      const cbs0 = ((await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState).videoFrameCallbacks;
+      await page.waitForFunction((n) => window.__dsScreen!.getState().videoFrameCallbacks > n + 1, cbs0, { timeout: 10_000 });
 
       fs.writeFileSync(cutFile, "");
       await waitUntil("lane cut report", () => h.cuts.length >= 1, 15_000);
@@ -847,6 +871,11 @@ test(
       const live = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
       assert.equal(live.inputHeld, true, "input released before the new generation's IDR was on screen");
       await page.evaluate(() => (window as unknown as { __releaseDecode: () => void }).__releaseDecode());
+      await page.waitForFunction(() => (window as unknown as { __presentHeld: unknown[] }).__presentHeld.length > 0, null, { timeout: 15_000 });
+      await new Promise((r) => setTimeout(r, 300));
+      const drawn = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(drawn.inputHeld, true, "input released before a frame of the new generation was presented");
+      await page.evaluate(() => (window as unknown as { __releasePresent: () => void }).__releasePresent());
       await page.waitForFunction(
         () => {
           const st = window.__dsScreen!.getState();

@@ -632,30 +632,25 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	_ = lane.Close()
 	close(ackPipe)
 	<-ackDone
-	stopPumpLiveSub(p)
 	p.subMu.Lock()
 	cid := p.clientID
 	p.subMu.Unlock()
 	wedged := false
 	if cid != 0 {
-		// Retire this attachment at the device writer before anything else:
-		// none of its queued inputs may reach the device after the lane is
-		// gone, and a reattach must not race a write still in progress. A
-		// write that cannot settle within the bound means a wedged control
-		// socket: the capture is closed rather than parked (spec §11).
+		// Retire this attachment at the device writer before anything else
+		// can write for it (the unsubscribe below included): none of its
+		// queued inputs may reach the device after the lane is gone, and a
+		// reattach must not race a write still in progress. Then release
+		// what the device holds for it, which follows accepted writes only.
+		// A write or release that cannot finish within the bound means a
+		// wedged control socket: the capture is closed rather than parked
+		// (spec §11).
 		wedged = !sess.retireClient(cid, attachRetireBound)
-		// Bound input release identically to CloseWithReason so a wedged ADB
-		// control stream can never hang Owner Stop or teardown.
-		relDone := make(chan struct{})
-		go func() {
-			defer close(relDone)
-			sess.ReleaseClientInputs(cid)
-		}()
-		select {
-		case <-relDone:
-		case <-time.After(200 * time.Millisecond):
+		if !sess.releaseRetired(cid, attachRetireBound) {
+			wedged = true
 		}
 	}
+	stopPumpLiveSub(p)
 	p.shotWG.Wait()
 	writerWG.Wait()
 	<-watchDone

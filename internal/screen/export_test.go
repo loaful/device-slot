@@ -171,4 +171,8 @@ func HoldControlWriteForTest(hp *HostParking, marker []byte, hold time.Duration)
 
 // SetBeforeResumeForTest runs fn after a replacement lane opened (its Hello
 // read and its readers started) and before the proxy publishes it.
+// SetBeforeShotWriteForTest runs fn after a shot was admitted, before its
+// request is written to the lane.
+func (p *RemoteProxy) SetBeforeShotWriteForTest(fn func()) { p.beforeShotWrite.Store(&fn) }
+
 func (p *RemoteProxy) SetBeforeResumeForTest(fn func()) { p.beforeResume.Store(&fn) }

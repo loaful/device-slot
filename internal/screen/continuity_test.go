@@ -601,6 +601,11 @@ func TestScreenContinuityReplacementLostBeforeResumeKeepsReconnecting(t *testing
 	if n := countType(recs, screen.RecordEnd); n != 0 {
 		t.Fatalf("the page got %d End records: %s", n, describeRecords(recs))
 	}
+	// The replacement died before it was published: the page never sees
+	// its generation (review G2 S1-2, round 2).
+	if i := lastHelloIndex(recs, "2"); i >= 0 {
+		t.Fatalf("the page got the Hello of a replacement lane that was already gone: %s", describeRecords(recs))
+	}
 	if d := killer.dialed(); d != 3 {
 		t.Fatalf("relay screen video lanes dialed = %d, want 3", d)
 	}
@@ -785,4 +790,182 @@ func TestScreenContinuityStuckLocalNeverBlocksOtherWatchers(t *testing.T) {
 	if d := killer.dialed(); d != 2 {
 		t.Fatalf("relay screen video lanes dialed = %d, want 2", d)
 	}
+}
+
+// A streaming attachment with a key held: the teardown of its lost lane must
+// retire the attachment before anything can write for it, so a text queued
+// behind a stalled write never reaches the device, and the held key is still
+// released on the device (review G2 S1-1, round 2).
+func TestScreenContinuityStreamingAttachmentRetiresBeforeRelease(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-RETIRE2")
+	up.SetContinuous(20*time.Millisecond, 512)
+	var lateWrites, keyUps atomic.Int64
+	up.SetOnControlWrite(func(op uint8, raw []byte) {
+		if bytes.Contains(raw, []byte("late-text")) {
+			lateWrites.Add(1)
+		}
+		if op == 0 && len(raw) >= 2 && raw[1] == 1 {
+			keyUps.Add(1)
+		}
+	})
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	var hello screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[0].Body, &hello)
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+	lc.waitFor(5*time.Second, "video on gen 1", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= 3 })
+
+	nAcks := countType(func() []screen.RawRecord { r, _ := lc.snapshot(); return r }(), screen.RecordAck)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 1, Epoch: hello.Epoch, StreamGen: "1", Op: "key", Action: "down", Keycode: 29})
+	recs = lc.waitFor(5*time.Second, "key down ack", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) > nAcks })
+	if ack := lastAck(recs); ack.ID != 1 || !ack.OK {
+		t.Fatalf("key down ack = %+v, want ok", ack)
+	}
+	held, queued := screen.HoldControlWriteForTest(parking, []byte("hold-text"), 500*time.Millisecond)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 2, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "hold-text"})
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held device write never started")
+	}
+	heldAt := time.Now()
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 3, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "late-text"})
+	for deadline := time.Now().Add(5 * time.Second); queued() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the second text never queued behind the held write")
+		}
+	}
+	cutAt := len(func() []screen.RawRecord { r, _ := lc.snapshot(); return r }())
+	killer.killLast(t)
+	lc.waitFor(10*time.Second, "gen 2 hello", func(r []screen.RawRecord) bool { return lastHelloIndex(r[cutAt:], "2") >= 0 })
+	time.Sleep(time.Until(heldAt.Add(time.Second)))
+	if n := lateWrites.Load(); n != 0 {
+		t.Fatalf("a text queued under the lost streaming attachment reached the device %d time(s)", n)
+	}
+}
+
+// A key whose DOWN reached the device and whose UP was still queued when the
+// lane was lost is released on the device before the capture is reused: the
+// release follows what the device received, not what was queued (review G2
+// S1-1, round 2).
+func TestScreenContinuityDroppedUpStillReleasesTheDevice(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-UPREL")
+	up.SetContinuous(20*time.Millisecond, 512)
+	var keyUps atomic.Int64
+	up.SetOnControlWrite(func(op uint8, raw []byte) {
+		if op == 0 && len(raw) >= 2 && raw[1] == 1 {
+			keyUps.Add(1)
+		}
+	})
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	var hello screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[0].Body, &hello)
+
+	nAcks := countType(recs, screen.RecordAck)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 1, Epoch: hello.Epoch, StreamGen: "1", Op: "key", Action: "down", Keycode: 29})
+	recs = lc.waitFor(5*time.Second, "key down ack", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) > nAcks })
+	if ack := lastAck(recs); ack.ID != 1 || !ack.OK {
+		t.Fatalf("key down ack = %+v, want ok", ack)
+	}
+	// An unrelated write stalls inside the retire bound; the UP queues behind it.
+	held, queued := screen.HoldControlWriteForTest(parking, []byte("hold-text"), 150*time.Millisecond)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 2, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "hold-text"})
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held device write never started")
+	}
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 3, Epoch: hello.Epoch, StreamGen: "1", Op: "key", Action: "up", Keycode: 29})
+	for deadline := time.Now().Add(5 * time.Second); queued() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the key up never queued behind the held write")
+		}
+	}
+	cutAt := len(func() []screen.RawRecord { r, _ := lc.snapshot(); return r }())
+	killer.killLast(t)
+	lc.waitFor(10*time.Second, "gen 2 hello", func(r []screen.RawRecord) bool { return lastHelloIndex(r[cutAt:], "2") >= 0 })
+	time.Sleep(300 * time.Millisecond)
+	if n := keyUps.Load(); n != 1 {
+		s, r := parking.Stats()
+		t.Fatalf("device key UPs = %d, want exactly 1 for the key held when the lane was lost (starts=%d resumes=%d)", n, s, r)
+	}
+}
+
+// A connection that sent input only under an older generation never
+// releases the current attachment when it closes: its release is bound to
+// the generation that admitted its input (review G2 S1-3, round 2).
+func TestScreenContinuityOldGenerationCloseNeverReleasesCurrentInput(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-OLDREL")
+	up.SetContinuous(20*time.Millisecond, 512)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	a := dialLocalScreen(t, pair.proxy.SocketPath())
+	b := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := a.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	var h1 screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[0].Body, &h1)
+	a.send(screen.RecordInput, screen.InputMessage{ID: 1, Epoch: h1.Epoch, StreamGen: "1", Op: "text", Text: "gen1"})
+	a.waitFor(5*time.Second, "gen 1 text ack", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) >= 1 })
+
+	h2 := cutToGen2(t, b, killer)
+	var rel releaseLog
+	rel.attach(up)
+	b.send(screen.RecordInput, screen.InputMessage{ID: 10, Epoch: h2.Epoch, StreamGen: "2", Op: "touch", Action: "down", PointerID: 5, X: 10, Y: 20, Width: uint16(h2.Width), Height: uint16(h2.Height), Pressure: 1})
+	recs = b.waitFor(5*time.Second, "gen 2 down ack", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) >= 1 })
+	if ack := lastAck(recs); ack.ID != 10 || !ack.OK {
+		t.Fatalf("gen 2 touch down ack = %+v, want ok", ack)
+	}
+	_ = a.conn.Close()
+	time.Sleep(400 * time.Millisecond)
+	if n := rel.touchUp.Load(); n != 0 {
+		t.Fatalf("closing a connection with only gen 1 input released the gen 2 touch (%d CANCEL/UP)", n)
+	}
+}
+
+// A shot admitted on a live lane whose lane is lost before its request is
+// written ends superseded and retryable, like one cut while it runs (review
+// G2 S1-6, round 2).
+func TestScreenContinuityShotCutAfterAdmissionIsSuperseded(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-SHOTCUT")
+	up.SetContinuous(20*time.Millisecond, 512)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+
+	var once sync.Once
+	pair.proxy.SetBeforeShotWriteForTest(func() {
+		once.Do(func() {
+			killer.killLast(t)
+			for deadline := time.Now().Add(5 * time.Second); pair.proxy.ActiveLaneForTest() != nil && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cl, err := screen.Dial(ctx, pair.proxy.SocketPath())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer cl.Close()
+	_, err = cl.Shot(ctx, false)
+	ae := envelope.As(err)
+	if err == nil || ae.Code != envelope.CodeSuperseded || !ae.Retryable {
+		t.Fatalf("shot cut after admission = %v (code %q retryable %v), want retryable superseded", err, ae.Code, ae.Retryable)
+	}
+	lc.waitFor(10*time.Second, "gen 2 after the cut", func(r []screen.RawRecord) bool { return lastHelloIndex(r, "2") >= 0 })
 }

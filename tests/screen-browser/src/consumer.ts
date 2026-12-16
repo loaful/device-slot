@@ -337,6 +337,14 @@ class ReferenceScreenConsumer {
    * IDR (never a frame still queued from the previous one).
    */
   #genRendered = true;
+  /**
+   * On the video element path a drawn frame is only handed to the track:
+   * input waits until the element presents a frame submitted after the
+   * current generation's first draw started (presentation time on the same
+   * clock), never a frame of the previous generation still on screen.
+   */
+  #genPresented = true;
+  #genDrawStart = 0;
   #decoderGen = 0;
   /** Frames rendered by the decoders of earlier generations. */
   #framesBase = 0;
@@ -697,6 +705,10 @@ class ReferenceScreenConsumer {
             ? metadata.presentationTime
             : now;
         this.#onPresentedFrame(presentedAt, metadata.mediaTime, true);
+        if (!this.#genPresented && this.#genDrawStart > 0 && presentedAt >= this.#genDrawStart) {
+          this.#genPresented = true;
+          this.#maybeReleaseInput();
+        }
         video.requestVideoFrameCallback(onFrame);
       };
       video.requestVideoFrameCallback(onFrame);
@@ -823,6 +835,10 @@ class ReferenceScreenConsumer {
       this.#decoder.dispose();
       [this.#decoder, this.#writer] = this.#newDecoder();
       this.#genRendered = false;
+      this.#genDrawStart = 0;
+      // The canvas shows a frame once it is drawn; the video element only
+      // once it presents one (see #genPresented).
+      this.#genPresented = this.#videoEl === null;
       this.#pacer = new CreditPacer(() => performance.now());
       this.#resetInputState?.();
       this.#inputHeld = true;
@@ -885,6 +901,7 @@ class ReferenceScreenConsumer {
         },
         draw: async (frame: globalThis.VideoFrame) => {
           if (gen !== this.#decoderGen) return;
+          if (this.#genDrawStart === 0) this.#genDrawStart = performance.now();
           await inner.draw(frame);
           this.#onDrawn(gen);
         },
@@ -906,7 +923,7 @@ class ReferenceScreenConsumer {
 
   #maybeReleaseInput(): void {
     const st = this.#carrierStatus?.state;
-    if (this.#inputHeld && this.#genRendered && (st === undefined || st === "live")) {
+    if (this.#inputHeld && this.#genRendered && this.#genPresented && (st === undefined || st === "live")) {
       this.#inputHeld = false;
       this.#scheduleStatusUpdate();
     }

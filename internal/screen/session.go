@@ -756,6 +756,15 @@ func (s *Session) Unsubscribe(sub *Subscriber) {
 // write of its attachment that is already in progress.
 const attachRetireBound = 200 * time.Millisecond
 
+// releaseRetired releases what the device holds for a retired attachment:
+// see ControlWriter.ReleaseRetired.
+func (s *Session) releaseRetired(clientID uint64, bound time.Duration) bool {
+	if s.ctrlWriter == nil {
+		return true
+	}
+	return s.ctrlWriter.ReleaseRetired(clientID, bound)
+}
+
 // retireClient ends clientID's attachment at the device writer: see
 // ControlWriter.Retire.
 func (s *Session) retireClient(clientID uint64, bound time.Duration) bool {
@@ -820,15 +829,12 @@ func (s *Session) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) 
 		return ackCh, lastID
 	}
 	switch {
-	case opcode == ScrcpyTypeInjectTouchEvent && isMove:
-		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
-		coalesced, resCh = s.ctrlWriter.SubmitMove(clientID, msg.PointerID, msg.Epoch, payload)
 	case opcode == ScrcpyTypeInjectTouchEvent:
-		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
-		resCh = s.ctrlWriter.SubmitTouchReliable(clientID, msg.PointerID, msg.Epoch, payload)
+		// Pressed state is recorded when the device accepted the write, so
+		// a release after a lost attachment matches what the device holds.
+		coalesced, resCh = s.ctrlWriter.submitPointer(clientID, msg.PointerID, msg.Epoch, isMove, payload, touchAct, ptrState)
 	case opcode == ScrcpyTypeInjectKeycode:
-		s.ctrlWriter.TrackKey(clientID, keyAct, msg.Keycode, msg.MetaState)
-		resCh = s.ctrlWriter.SubmitClientReliable(clientID, payload)
+		resCh = s.ctrlWriter.submitKey(clientID, payload, keyAct, msg.Keycode, msg.MetaState)
 	default:
 		resCh = s.ctrlWriter.SubmitClientReliable(clientID, payload)
 	}

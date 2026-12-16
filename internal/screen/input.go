@@ -26,6 +26,10 @@ type inputWriteItem struct {
 	epoch       uint32
 	waiters     []chan error
 	isHostReset bool
+	// track applies this write's pressed-state change once the device
+	// accepted it (nil: none), so the pressed state is what the device
+	// received, never what was only queued.
+	track func()
 }
 
 // ControlWriter serializes every write to the scrcpy control socket through a
@@ -109,6 +113,9 @@ func (cw *ControlWriter) run() {
 		if w != nil && len(item.payload) > 0 {
 			_, err = w.Write(item.payload)
 		}
+		if err == nil && item.track != nil {
+			item.track()
+		}
 		cw.mu.Lock()
 		cw.cur, cw.curDone = nil, nil
 		cw.mu.Unlock()
@@ -163,11 +170,11 @@ func (cw *ControlWriter) EnqueueReliable(payload []byte) error {
 }
 
 func (cw *ControlWriter) submitTouch(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte) <-chan error {
-	_, ch := cw.submitItem(clientID, pointerID, epoch, isMove, payload)
+	_, ch := cw.submitItem(clientID, pointerID, epoch, isMove, payload, nil)
 	return ch
 }
 
-func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte) (bool, <-chan error) {
+func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte, track func()) (bool, <-chan error) {
 	ch := make(chan error, 1)
 	coalesced := false
 	cw.mu.Lock()
@@ -187,6 +194,7 @@ func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint
 			it := cw.queue[i]
 			if it.isMove && it.clientID == clientID && it.pointerID == pointerID && it.epoch == epoch {
 				it.payload = payload
+				it.track = track
 				it.waiters = append(it.waiters, ch)
 				coalesced = true
 				break
@@ -204,6 +212,7 @@ func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint
 			pointerID: pointerID,
 			epoch:     epoch,
 			waiters:   []chan error{ch},
+			track:     track,
 		})
 	}
 	cw.cond.Signal()
@@ -265,7 +274,20 @@ func (cw *ControlWriter) Retire(clientID uint64, bound time.Duration) (settled b
 // exact same (clientID, pointerID, epoch) if no reliable event for that
 // client+pointer intervenes. Returns (coalesced, resultCh).
 func (cw *ControlWriter) SubmitMove(clientID uint64, pointerID int64, epoch uint32, payload []byte) (bool, <-chan error) {
-	return cw.submitItem(clientID, pointerID, epoch, true, payload)
+	return cw.submitItem(clientID, pointerID, epoch, true, payload, nil)
+}
+
+// submitPointer enqueues a caller touch whose pressed state is recorded
+// when the device accepted it.
+func (cw *ControlWriter) submitPointer(clientID uint64, pointerID int64, epoch uint32, isMove bool, payload []byte, action uint8, st pressedPointer) (bool, <-chan error) {
+	return cw.submitItem(clientID, pointerID, epoch, isMove, payload, func() { cw.TrackPointer(clientID, action, pointerID, st) })
+}
+
+// submitKey enqueues a caller key event whose pressed state is recorded when
+// the device accepted it.
+func (cw *ControlWriter) submitKey(clientID uint64, payload []byte, action uint8, keycode, meta int32) <-chan error {
+	_, ch := cw.submitItem(clientID, noPointer, 0, false, payload, func() { cw.TrackKey(clientID, action, keycode, meta) })
+	return ch
 }
 
 // EnqueueMove submits a touch MOVE event and waits for its write result.
@@ -339,14 +361,44 @@ func (cw *ControlWriter) TrackKey(clientID uint64, action uint8, keycode, metaSt
 // every still-pressed key held by clientID while the lease generation is still
 // active (v0.5.0 spec §3.2 step 8).
 func (cw *ControlWriter) ReleaseClientInputs(clientID uint64) {
+	ptrs, keys := cw.takePressed(clientID)
+	cw.emitReleases(ptrs, keys)
+}
+
+// takePressed removes and returns clientID's pressed pointers and keys. After
+// Retire settled, nothing of clientID's can still change them, so the
+// snapshot is exactly what the device holds for that attachment.
+func (cw *ControlWriter) takePressed(clientID uint64) (map[int64]pressedPointer, map[int32]int32) {
 	cw.pressedMu.Lock()
+	defer cw.pressedMu.Unlock()
 	ptrs := cw.pressedPtrs[clientID]
 	delete(cw.pressedPtrs, clientID)
 	keys := cw.pressedKeys[clientID]
 	delete(cw.pressedKeys, clientID)
-	cw.pressedMu.Unlock()
+	return ptrs, keys
+}
 
-	cw.emitReleases(ptrs, keys)
+// ReleaseRetired releases what the device holds for a retired attachment
+// within bound. released is false when the release writes did not finish
+// in time (the control socket is wedged): the capture must not be reused.
+func (cw *ControlWriter) ReleaseRetired(clientID uint64, bound time.Duration) (released bool) {
+	ptrs, keys := cw.takePressed(clientID)
+	if len(ptrs) == 0 && len(keys) == 0 {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cw.emitReleases(ptrs, keys)
+	}()
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // ReleaseAllInputs releases every pressed pointer and key across all clients

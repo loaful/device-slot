@@ -81,6 +81,9 @@ type RemoteProxy struct {
 	interrupts uint64
 
 	beforeResume atomic.Pointer[func()] // test hook, unset in production
+	// beforeShotWrite runs after a shot took shotQueueMu, before its
+	// request is written (test hook, unset in production).
+	beforeShotWrite atomic.Pointer[func()]
 
 	muxMu       sync.Mutex
 	nextReq     uint64
@@ -394,19 +397,31 @@ func writeProxyRemoteInput(p *RemoteProxy, lane *tunnel.ScreenLane, typ RecordTy
 	return err
 }
 
+// writeProxyLaneIfGen writes one record to the installed lane only while gen
+// is still its generation, checked under laneMu with laneWriteMu held across
+// the write: a reattach (which takes laneWriteMu first) cannot slip between
+// the check and the side effect.
+func writeProxyLaneIfGen(p *RemoteProxy, gen uint64, typ RecordType, v any) error {
+	raw, err := encodeJSONRecordBytes(typ, v)
+	if err != nil {
+		return err
+	}
+	p.laneWriteMu.Lock()
+	defer p.laneWriteMu.Unlock()
+	p.laneMu.Lock()
+	lane, cur := p.lane, p.streamGen
+	p.laneMu.Unlock()
+	if lane == nil || cur != gen {
+		return errProxySuspended
+	}
+	_, err = lane.Input.Write(raw)
+	return err
+}
+
 func (p *RemoteProxy) isCurrentLane(lane *tunnel.ScreenLane) bool {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
 	return p.lane == lane
-}
-
-func (p *RemoteProxy) laneGen(lane *tunnel.ScreenLane) string {
-	p.laneMu.Lock()
-	defer p.laneMu.Unlock()
-	if p.lane != lane {
-		return ""
-	}
-	return FormatStreamGen(p.streamGen)
 }
 
 func tryProxyResync(p *RemoteProxy, lane *tunnel.ScreenLane) {
@@ -506,7 +521,19 @@ func failProxyWaits(p *RemoteProxy, end *EndMessage) {
 // closeProxyRemoteLane ends the screen for every local connection: the
 // lease ended, the Host ended the screen, or a reconnect gave up.
 func closeProxyRemoteLane(p *RemoteProxy, end *EndMessage) {
+	closeProxyLaneIf(p, nil, end)
+}
+
+// closeProxyLaneIf is closeProxyRemoteLane restricted to only (when non-nil):
+// it acts only while only is still the installed lane, checked under the
+// same lock that detaches it, so the End of a replaced lane never ends a
+// newer attachment.
+func closeProxyLaneIf(p *RemoteProxy, only *tunnel.ScreenLane, end *EndMessage) {
 	p.laneMu.Lock()
+	if only != nil && p.lane != only {
+		p.laneMu.Unlock()
+		return
+	}
 	lane, cancel := detachProxyLaneLocked(p)
 	p.hasHello = false
 	wasSuspended := p.suspended
@@ -702,16 +729,11 @@ func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessa
 	}
 	gen, _ := ParseStreamGen(hello.StreamGen)
 	raw, _ := json.Marshal(hello)
-	streaming := false
-	deliverProxyLocals(p, RawRecord{Type: RecordHello, Body: raw}, func(l *proxyLocal) {
-		l.mu.Lock()
-		l.epoch, l.gen = hello.Epoch, gen
-		l.mu.Unlock()
-		if _, ok := p.streamSubs[l]; ok {
-			streaming = true
-		}
-	})
+	rec := RawRecord{Type: RecordHello, Body: raw}
 
+	// The current-lane check, the Hello to every local connection, and the
+	// end of the suspend are one transition (lock order laneWriteMu ->
+	// laneMu -> muxMu): a lane that died first publishes nothing.
 	p.laneWriteMu.Lock()
 	p.laneMu.Lock()
 	if p.lane != lane || !p.suspended {
@@ -719,6 +741,20 @@ func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessa
 		p.laneWriteMu.Unlock()
 		return false
 	}
+	streaming, evicted := false, false
+	p.muxMu.Lock()
+	for l := range p.locals {
+		l.mu.Lock()
+		l.epoch, l.gen = hello.Epoch, gen
+		l.mu.Unlock()
+		if _, ok := p.streamSubs[l]; ok {
+			streaming = true
+		}
+		if l.enqueueLocked(rec) {
+			evicted = true
+		}
+	}
+	p.muxMu.Unlock()
 	ready := p.laneReady
 	p.suspended, p.laneReady = false, nil
 	if streaming {
@@ -733,6 +769,9 @@ func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessa
 	p.laneWriteMu.Unlock()
 	if ready != nil {
 		close(ready)
+	}
+	if evicted {
+		markProxyResync(p)
 	}
 	if !streaming {
 		broadcastProxyStatus(p, StatusMessage{State: StatusLive, Path: p.linkPath(), Reason: StatusReasonRecovered})
@@ -869,7 +908,7 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			if end.Code == envelope.CodeScreenBudgetExhausted {
 				p.cfg.Session.MarkScreenBudgetHit()
 			}
-			closeProxyRemoteLane(p, &end)
+			closeProxyLaneIf(p, lane, &end)
 			return
 		}
 	}
@@ -1325,38 +1364,48 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 
 	var (
 		streaming bool
-		hadInput  bool
+		// inputGen is the newest stream generation this connection sent
+		// input under (0: none). Its release_inputs is bound to that
+		// generation: inputs of an older attachment were already retired
+		// and released by the Host, and must never release the current
+		// one (spec §11).
+		inputGen uint64
 	)
-	stopSub := func() {
-		if streaming {
-			p.muxMu.Lock()
-			delete(p.streamSubs, l)
-			p.muxMu.Unlock()
-			streaming = false
-
-			// Re-check watcher count AFTER draining under laneWriteMu -> laneMu -> muxMu
-			// so a newly joined watcher cannot be killed by a stale stop_stream and a
-			// queued resync cannot restart streaming after stop_stream.
-			p.laneWriteMu.Lock()
-			p.laneMu.Lock()
-			p.muxMu.Lock()
-			empty := len(p.streamSubs) == 0
-			p.muxMu.Unlock()
-			var stopLane *tunnel.ScreenLane
-			if empty && p.remoteStream {
-				p.remoteStream = false
-				p.resyncPending = false
-				stopLane = p.lane
-			}
-			genStr := FormatStreamGen(p.streamGen)
-			p.laneMu.Unlock()
-			if stopLane != nil {
-				if rawStop, err := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stop_stream", StreamGen: genStr}); err == nil {
-					_, _ = stopLane.Input.Write(rawStop)
-				}
-			}
-			p.laneWriteMu.Unlock()
+	// stopSubLocked unsubscribes this connection; the caller holds
+	// laneWriteMu (so no reattach can interleave) and not laneMu. It
+	// rechecks the watcher count under laneMu -> muxMu so a newly joined
+	// watcher cannot be killed by a stale stop_stream and a queued resync
+	// cannot restart streaming after stop_stream.
+	stopSubLocked := func() {
+		if !streaming {
+			return
 		}
+		p.muxMu.Lock()
+		delete(p.streamSubs, l)
+		p.muxMu.Unlock()
+		streaming = false
+		p.laneMu.Lock()
+		p.muxMu.Lock()
+		empty := len(p.streamSubs) == 0
+		p.muxMu.Unlock()
+		var stopLane *tunnel.ScreenLane
+		if empty && p.remoteStream {
+			p.remoteStream = false
+			p.resyncPending = false
+			stopLane = p.lane
+		}
+		genStr := FormatStreamGen(p.streamGen)
+		p.laneMu.Unlock()
+		if stopLane != nil {
+			if rawStop, err := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stop_stream", StreamGen: genStr}); err == nil {
+				_, _ = stopLane.Input.Write(rawStop)
+			}
+		}
+	}
+	stopSub := func() {
+		p.laneWriteMu.Lock()
+		stopSubLocked()
+		p.laneWriteMu.Unlock()
 	}
 	defer func() {
 		// release_inputs must follow every input this connection queued, so
@@ -1364,10 +1413,8 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 		queue.close()
 		<-senderDone
 		stopSub()
-		if hadInput {
-			if curLane, gen := p.currentLane(); curLane != nil {
-				_ = writeProxyRemoteInput(p, curLane, RecordControl, ControlMessage{Op: "release_inputs", StreamGen: FormatStreamGen(gen)})
-			}
+		if inputGen != 0 {
+			_ = writeProxyLaneIfGen(p, inputGen, RecordControl, ControlMessage{Op: "release_inputs", StreamGen: FormatStreamGen(inputGen)})
 		}
 		drain := time.NewTimer(proxyAckDrainTimeout)
 		defer drain.Stop()
@@ -1415,16 +1462,23 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					writeConnAckErr(&l.writeMu, conn, envelope.CodeInvalidInput, errNoStreamGen)
 					continue
 				}
+				// The generation check, the unsubscribe, and the new
+				// subscription run under one laneWriteMu hold: a stale
+				// stream request never touches the current attachment's
+				// subscription, and a reattach cannot slip in between
+				// (spec §11). Lock order laneWriteMu -> laneMu -> muxMu.
+				p.laneWriteMu.Lock()
 				if gen != p.currentGen() {
-					// A stale stream request never touches the current
-					// attachment's subscription (spec §11).
+					p.laneWriteMu.Unlock()
 					continue
 				}
-				stopSub()
-				// Register watcher and emit stream control atomically under
-				// laneWriteMu -> laneMu -> muxMu so stop_stream cannot reorder past it.
-				p.laneWriteMu.Lock()
+				stopSubLocked()
 				p.laneMu.Lock()
+				if gen != p.streamGen {
+					p.laneMu.Unlock()
+					p.laneWriteMu.Unlock()
+					continue
+				}
 				p.muxMu.Lock()
 				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()
@@ -1470,7 +1524,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					writeConnEndErr(&l.writeMu, conn, envelope.CodeSuperseded, "screen lane reconnecting; retry after the next hello")
 					return
 				}
-				if err := handleProxyRemoteShot(p, connCtx, lane, ctrl.Fresh, &l.writeMu, conn); err != nil {
+				if err := handleProxyRemoteShot(p, connCtx, gen, ctrl.Fresh, &l.writeMu, conn); err != nil {
 					ae := envelope.As(err)
 					writeConnEndErr(&l.writeMu, conn, ae.Code, ae.Message)
 					return
@@ -1494,7 +1548,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				_ = writeConnJSON(&l.writeMu, conn, RecordAck, AckMessage{ID: in.ID, OK: false, Code: envelope.CodeInvalidInput, Message: errNoStreamGen})
 				continue
 			}
-			hadInput = true
+			inputGen = max(inputGen, gen)
 			if queue.push(connCtx, proxyItem{kind: proxyItemInput, origID: in.ID, in: in, gen: gen}) != nil {
 				return
 			}
@@ -1514,9 +1568,20 @@ func laneGenOf(p *RemoteProxy, lane *tunnel.ScreenLane) uint64 {
 	return p.streamGen
 }
 
-func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, fresh bool, writeMu *sync.Mutex, conn net.Conn) error {
+// errShotSuperseded ends a shot whose attachment was lost before or while it
+// ran: an unconfirmed outcome, retryable after the next Hello (spec §11).
+var errShotSuperseded = envelope.New(envelope.CodeSuperseded, "screen lane reconnecting; retry after the next hello")
+
+// handleProxyRemoteShot runs one shot on the attachment of generation gen. A
+// lane lost before the request is written (waiting for shotQueueMu or
+// laneWriteMu included) or while writing it ends the shot superseded, like a
+// lane lost while it runs (failProxyWaits).
+func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fresh bool, writeMu *sync.Mutex, conn net.Conn) error {
 	p.shotQueueMu.Lock()
 	defer p.shotQueueMu.Unlock()
+	if fn := p.beforeShotWrite.Load(); fn != nil {
+		(*fn)()
+	}
 
 	frames := make(chan RawRecord, 32)
 	done := make(chan AckMessage, 1)
@@ -1533,8 +1598,8 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, lane *tunnel.Scr
 		p.muxMu.Unlock()
 	}()
 
-	if err := writeProxyRemoteInput(p, lane, RecordControl, ControlMessage{Op: "shot", Fresh: fresh, Nonce: nonce, StreamGen: p.laneGen(lane)}); err != nil {
-		return envelope.New(envelope.CodeSlotOffline, "send remote shot request: %v", err)
+	if err := writeProxyLaneIfGen(p, gen, RecordControl, ControlMessage{Op: "shot", Fresh: fresh, Nonce: nonce, StreamGen: FormatStreamGen(gen)}); err != nil {
+		return errShotSuperseded
 	}
 	for {
 		select {
