@@ -45,7 +45,7 @@ func hxGovernorScenario(row string, seed int64) (hxScenario, *atomic.Int64) {
 	case "D1loss15": // at the threshold: measured bins straddle 15% (recorded)
 		sc.Impair = impair(8 * time.Second)
 		sc.Impair.Drop = hxDropCounted(3, 20)
-	case "D1loss20": // above, gate closed: refused and counted
+	case "D1loss20": // above, but 1 s bins measure 13-21%: recorded, gate closed
 		sc.Impair = impair(8 * time.Second)
 		sc.Impair.Drop = hxDropCounted(4, 20)
 	case "D1loss25": // above, gate closed
@@ -208,13 +208,19 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 			add("want no governor activity: %d candidates, %d commits, %d suppressed, %d crossings",
 				r.govCount(session.ActStartCandidate), commits, suppressed, r.Crossings)
 		}
-	case "D1loss15":
-		// At the threshold the measured loss straddles 15% bin to bin:
-		// whatever the governor decides, the gate keeps the path serving.
-		if commits != 0 || r.Crossings != 0 {
-			add("at the threshold: %d commits, %d crossings, want none (gate closed)", commits, r.Crossings)
+	case "D1loss15", "D1loss20":
+		// Near the threshold the measured loss straddles 15% bin to bin
+		// (QUIC never declares an ack-only packet lost, and losses land in
+		// the bin that detects them: 20% on the wire reads 0.13-0.21 per
+		// second), so one low bin restarts the 4-bin run and the decision
+		// time is recorded, not gated. Whatever the governor decides, the
+		// gate keeps the path serving.
+		if commits != 0 || r.Crossings != 0 || suppressed > 1 ||
+			(suppressed == 1 && decision.Ev.Reason != string(session.SuppressCrossTier)) {
+			add("near the threshold: %d commits, %d crossings, %d refused (%q), want no crossing and at most one cross-tier refusal",
+				commits, r.Crossings, suppressed, decision.Ev.Reason)
 		}
-	case "D1loss20", "D1loss25", "D1rtt250":
+	case "D1loss25", "D1rtt250":
 		// Refused once per episode, the current path keeps serving.
 		if suppressed != 1 || decision.Ev.Reason != string(session.SuppressCrossTier) || commits != 0 || r.Crossings != 0 {
 			add("want one cross-tier refusal and no crossing: %d refused (%q), %d switched, %d crossings",
