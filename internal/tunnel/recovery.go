@@ -19,8 +19,17 @@ type RelayRecovery struct {
 	// Guard is installed on every candidate carrier before it reads ctl
 	// (the Host floor check, §6.3).
 	Guard func(path PathKind, base, epoch uint64) error
-	// Ladder overrides ladder timings (tests).
+	// Ladder overrides ladder timings (tests) and carries CommitWait.
 	Ladder LadderConfig
+	// Names names the lanes (RecoveryNames when zero).
+	Names LadderNames
+}
+
+func (r RelayRecovery) names() LadderNames {
+	if r.Names.Ctl == nil {
+		return RecoveryNames()
+	}
+	return r.Names
 }
 
 const recoveryConnectBound = time.Second
@@ -42,9 +51,15 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 		role = "caller"
 	}
 	ws, err := r.Mux.DialData(cctx, r.Ticket.LeaseID, channel, role)
+	bound := cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	cancel()
 	if err != nil {
-		return nil, false, err
+		// A connect bound that ran out may have left the upgrade in
+		// flight: the broker can still park this socket as this side's
+		// own ghost, so the ladder treats it like a socket lost without
+		// a close (a later 1008 there is retried, not trusted). Only an
+		// immediate failure is this side's own connect failure.
+		return nil, bound, err
 	}
 	lane := uint32(0)
 	if ctl {
@@ -84,7 +99,7 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 // carrier dials the data lane that goes with a paired ladder ctl and
 // starts the uncommitted carrier.
 func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error) {
-	data, _, err := r.handshake(ctx, LadderDataChannel(rgen, slot), false)
+	data, _, err := r.handshake(ctx, r.names().Data(rgen, slot), false)
 	if err != nil {
 		_ = ctl.Close()
 		return nil, err
@@ -109,7 +124,7 @@ func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uin
 }
 
 func (r RelayRecovery) ladder(rgens []uint64) LadderConfig {
-	return r.CtlLadder(rgens, LadderChannel)
+	return r.CtlLadder(rgens, r.names().Ctl)
 }
 
 // CtlLadder is the ladder that pairs authenticated ctl lanes named by
@@ -148,7 +163,7 @@ func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, erro
 // relay or ctx ends; the Caller dials once.
 func (r RelayRecovery) DialPaired(ctx context.Context, rgen uint64, slot int) (*Session, error) {
 	for {
-		ctl, _, err := r.handshake(ctx, LadderChannel(rgen, slot), true)
+		ctl, _, err := r.handshake(ctx, r.names().Ctl(rgen, slot), true)
 		if err == nil {
 			return r.carrier(ctx, ctl, rgen, slot)
 		}
@@ -182,7 +197,11 @@ func DialHostCarrier(ctx context.Context, cfg LadderConfig, build func(ctx conte
 				close(failed)
 				return
 			}
-			cctx, ccancel := context.WithTimeout(ctx, recoveryCommitBound)
+			wait := cfg.CommitWait
+			if wait <= 0 {
+				wait = recoveryCommitBound
+			}
+			cctx, ccancel := context.WithTimeout(ctx, wait)
 			_, _, err = c.WaitCommit(cctx)
 			ccancel()
 			if err != nil {

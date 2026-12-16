@@ -168,6 +168,13 @@ func (c *CreditWindow) OnSend(seq uint64) {
 	}
 }
 
+// LastSent is the highest video sequence sent.
+func (c *CreditWindow) LastSent() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSentSeq
+}
+
 // StalledFor reports how long the video direction has been busy without
 // a peer receipt (spec §9 Dead: outstanding sent bytes and no
 // authenticated receipt): the age of the oldest uncredited frame, or the

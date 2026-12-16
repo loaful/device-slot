@@ -74,6 +74,10 @@ type ScreenLane struct {
 	// Host\'s video direction was busy with no Caller credit for 4 s (spec
 	// §9 busy-direction rule; codex S2-6).
 	OnStalled func()
+	// OnSent, when set, receives the highest video sequence the Host wrote
+	// on this lane (at most 4 Hz): the Host confirmation of the Caller's
+	// media-stall clock (spec §9).
+	OnSent func(seq uint64)
 }
 
 // IsRelay reports whether this screen lane rides a dedicated relay WebSocket.

@@ -499,6 +499,8 @@ type borrowEndedEvent struct {
 	Cause            string              `json:"cause"`
 	CloseReport      *tunnel.CloseReport `json:"close_report,omitempty"`
 	ReleaseConfirmed *bool               `json:"release_confirmed,omitempty"`
+	// Governor counts the lease's governed switches and refusals.
+	Governor *borrowGovernorSummary `json:"governor,omitempty"`
 }
 
 func writeStderrJSONLine(w interface{ Write([]byte) (int, error) }, v any) {
@@ -1112,6 +1114,23 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 
+	// Health governance (v0.9.0 spec §9): the governor ends with the Link.
+	govIn := callerGovernorInputs{Interfaces: interfaceDigest(negParams.Direct, lend.CallerRecoveryParams(negParams).Token)}
+	var shed func()
+	if screenProxy != nil {
+		proxy := screenProxy
+		govIn.Media, govIn.InputAck, shed = proxy.Media, proxy.InputAcks, proxy.ShedBacklog
+		callerTr.SetNoteHandler(func(n tunnel.Note) {
+			if n.Type == tunnel.CtlTypeScreenTx {
+				proxy.NoteHostSent(n.Gen, n.Sent)
+			}
+		})
+	}
+	govIn.Tally = newGovernorTally(tk.LeaseID, func(v any) { writeStderrJSONLine(env.Streams.Err, v) }, shed)
+	govCtx, govCancel := context.WithCancel(ctx)
+	defer govCancel()
+	_ = startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, govIn)
+
 	var (
 		teardownOnce     sync.Once
 		releaseConfirmed atomic.Bool
@@ -1212,6 +1231,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 					Path:        string(rep.Path),
 					Cause:       string(rep.Cause),
 					CloseReport: &rep,
+					Governor:    govIn.Tally.summary(),
 				}
 				if unconfirmed {
 					f := false
@@ -1400,6 +1420,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Path:        string(rep.Path),
 		Cause:       string(rep.Cause),
 		CloseReport: &rep,
+		Governor:    govIn.Tally.summary(),
 	}
 	if sendRelease {
 		ev.ReleaseConfirmed = &confirmed

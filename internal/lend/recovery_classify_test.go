@@ -25,6 +25,9 @@ func TestClassifyRecoveryErrKeepsOnlyReachabilityRecoverable(t *testing.T) {
 		{"pin", live, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC accept rejected by TLS pin or ALPN policy"), true},
 		{"plain", live, errors.New("unexpected"), true},
 		{"reachability", live, &DirectFallbackError{Reason: tunnel.FallbackICETimeout, Err: errors.New("ice")}, false},
+		// The peer's pair ended (its attempt failed and closed the lane)
+		// before this side completed anything: reachability, not a pin.
+		{"signaling-lost", live, envelope.New(envelope.CodeBrokerUnreachable, "read lend signaling message: connection closed"), false},
 		{"deadline", live, context.DeadlineExceeded, false},
 		{"own-cancel", gone, envelope.New(envelope.CodeApprovalBindingFailed, "closed while cancelled"), false},
 	}

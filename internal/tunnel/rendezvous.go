@@ -43,10 +43,37 @@ func LadderDataChannel(rgen uint64, s int) string { return fmt.Sprintf("rd-%d-%d
 // lease data (spec §7, §8).
 func LadderSignalChannel(rgen uint64, s int) string { return fmt.Sprintf("rs-%d-%d", rgen, s) }
 
+// LadderNames names the ctl, data and signaling lanes of one ladder.
+type LadderNames struct {
+	Ctl, Data, Signal func(rgen uint64, s int) string
+	// Candidate is the Caller's candidate sequence (0 for recovery).
+	Candidate uint32
+}
+
+// RecoveryNames are the recovery ladder's lanes (rv-, rd-, rs-).
+func RecoveryNames() LadderNames {
+	return LadderNames{Ctl: LadderChannel, Data: LadderDataChannel, Signal: LadderSignalChannel}
+}
+
+// CandidateNames are the lanes of governed candidate seq (v0.9.0 spec §9):
+// gv-/gd-/gs-<rgen>-<seq>-<s>, disjoint from the recovery ladder, so a
+// candidate prepared while the carrier lives never pairs with a recovery
+// socket and a re-tried candidate never pairs with a stale one.
+func CandidateNames(seq uint32) LadderNames {
+	return LadderNames{
+		Ctl:       func(rgen uint64, s int) string { return fmt.Sprintf("gv-%d-%d-%d", rgen, seq, s) },
+		Data:      func(rgen uint64, s int) string { return fmt.Sprintf("gd-%d-%d-%d", rgen, seq, s) },
+		Signal:    func(rgen uint64, s int) string { return fmt.Sprintf("gs-%d-%d-%d", rgen, seq, s) },
+		Candidate: seq,
+	}
+}
+
 // LadderTry dials and authenticates one slot. connected reports whether the
-// broker accepted the WebSocket (a failure before that is this side's own
-// connect failure). A broker close before the handshake finished is visible
-// through RelayCloseCode(err).
+// broker may hold this attempt's socket: it accepted the WebSocket, or the
+// connect bound ran out with the upgrade possibly in flight (an immediate
+// failure is this side's own connect failure and leaves nothing at the
+// broker). A broker close before the handshake finished is visible through
+// RelayCloseCode(err).
 type LadderTry func(ctx context.Context, channel string) (conn *EncryptedConn, connected bool, err error)
 
 // LadderConfig configures DialLadder.
@@ -72,6 +99,10 @@ type LadderConfig struct {
 	Now func() time.Time
 	// Channel names slot s of generation rgen (default LadderChannel).
 	Channel func(rgen uint64, s int) string
+	// CommitWait is how long the Host keeps a paired carrier waiting for
+	// the Caller's Commit (default 3 s; a governed candidate waits while
+	// the Caller measures it).
+	CommitWait time.Duration
 }
 
 // LadderResult is the pair DialLadder returned.
@@ -207,10 +238,19 @@ func DialLadder(ctx context.Context, cfg LadderConfig) (LadderResult, error) {
 			}
 		}()
 	}
+	// fill runs the window: the opened+1 lowest slots from s_base that no
+	// 1008 excluded. An excluded slot gives its place to the next one, so
+	// a slot kept by an ambiguous refusal (this side's own possible ghost,
+	// retried until the pending TTL) never keeps the window from reaching
+	// a slot that can pair (codex S3-10; Rendezvous.tla Skip).
 	fill := func(rgen uint64) {
 		r := rungs[rgen]
-		for s := r.base; s <= r.base+r.opened; s++ {
-			if !r.refused[s] && !r.running[s] {
+		for s, n := r.base, 0; n <= r.opened; s++ {
+			if r.refused[s] {
+				continue
+			}
+			n++
+			if !r.running[s] {
 				r.running[s] = true
 				startSlot(rgen, s)
 			}

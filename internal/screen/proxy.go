@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,12 @@ type RemoteProxy struct {
 	resyncPending bool
 	pacer         *CreditPacer
 	lastResync    time.Time
+	// Media-stall clock (spec §9): the highest video sequence received on
+	// the current lane, when its last complete frame arrived, and the
+	// highest sequence the Host confirmed it sent on that lane.
+	rxSeq       uint64
+	lastVideoAt time.Time
+	hostSent    uint64
 	// suspended: the screen lane was lost with the lease alive; a single
 	// reconnect loop is running and every local connection stays open.
 	suspended  bool
@@ -88,7 +95,8 @@ type RemoteProxy struct {
 	muxMu       sync.Mutex
 	nextReq     uint64
 	waits       map[uint64]proxyWait
-	lastAckAt   time.Time // the last Host ack of any request (a receipt)
+	lastAckAt   time.Time       // the last Host ack of any request (a receipt)
+	inputLat    []time.Duration // discrete input -> executed ack since InputAcks
 	shotNonce   uint64
 	shotFrames  chan RawRecord
 	shotDone    chan AckMessage
@@ -99,9 +107,29 @@ type RemoteProxy struct {
 
 // proxyWait is one request written to the lane whose ack is owed.
 type proxyWait struct {
-	ch  chan AckMessage
-	gen uint64
-	at  time.Time // when the request was written
+	ch       chan AckMessage
+	gen      uint64
+	at       time.Time // when the request was written
+	discrete bool      // a DOWN/UP/CANCEL touch, a key or a text input
+}
+
+// proxyInputLatCap bounds the discrete input latencies kept between two
+// InputAcks reads.
+const proxyInputLatCap = 64
+
+// discreteInput reports a discrete input (spec §9: DOWN/UP/CANCEL/KEY/
+// TEXT); MOVE and SCROLL acks are cumulative and never count.
+func discreteInput(in *InputMessage) bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case "touch":
+		return in.Action != "move"
+	case "key", "text":
+		return true
+	}
+	return false
 }
 
 // proxyLocal is one local screen.sock connection.
@@ -378,6 +406,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	p.hello, p.hasHello, p.remoteStream = hello, true, false
 	p.streamGen = gen
 	p.pacer = NewCreditPacer(p.nowFn)
+	p.rxSeq, p.hostSent, p.lastVideoAt = 0, 0, p.nowFn()
 	p.wg.Add(2)
 	go readProxyRemoteLoop(p, lane, lane.Video, lctx, true)
 	go runProxyCreditPacer(p, lane, lctx)
@@ -692,6 +721,12 @@ func deliverProxyLocals(p *RemoteProxy, rec RawRecord, before func(*proxyLocal))
 	}
 }
 
+// ShedBacklog skips the remote screen to a fresh keyframe (spec §9: a
+// suppressed switch sheds the backlog while the incumbent keeps serving):
+// queued frames are dropped until it arrives, through the same bounded
+// resync a local connection's drop uses.
+func (p *RemoteProxy) ShedBacklog() { markProxyResync(p) }
+
 // markProxyResync asks the current lane for a fresh keyframe after video was
 // dropped for a local connection.
 func markProxyResync(p *RemoteProxy) {
@@ -844,6 +879,9 @@ func dispatchProxyAck(p *RemoteProxy, ack AckMessage) {
 		if w, ok := p.waits[key]; ok {
 			delete(p.waits, key)
 			ch = w.ch
+			if w.discrete && ack.OK && !ack.Interrupted && len(p.inputLat) < proxyInputLatCap {
+				p.inputLat = append(p.inputLat, p.lastAckAt.Sub(w.at))
+			}
 		} else if ack.EchoNonce != 0 && p.shotDone != nil && p.shotNonce == ack.EchoNonce {
 			ch = p.shotDone
 			p.shotNonce, p.shotFrames, p.shotDone = 0, nil, nil
@@ -910,6 +948,12 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			if !p.isCurrentLane(lane) {
 				return
 			}
+			p.laneMu.Lock()
+			if p.lane == lane {
+				p.rxSeq = max(p.rxSeq, vf.Seq)
+				p.lastVideoAt = p.nowFn()
+			}
+			p.laneMu.Unlock()
 			delivered, dropped := fanoutProxyStreamRecord(p, rec)
 			if dropped {
 				p.laneMu.Lock()
@@ -1013,7 +1057,7 @@ func sendProxyRequest(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, ctrl 
 	p.muxMu.Lock()
 	p.nextReq++
 	key := p.nextReq
-	p.waits[key] = proxyWait{ch: ch, gen: gen, at: p.nowFn()}
+	p.waits[key] = proxyWait{ch: ch, gen: gen, at: p.nowFn(), discrete: ctrl == nil && discreteInput(in)}
 	p.muxMu.Unlock()
 
 	var (
@@ -1679,4 +1723,40 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 			return ctx.Err()
 		}
 	}
+}
+
+// NoteHostSent records the Host's confirmation that it wrote video up to
+// seq on screen lane gen (a screen_tx note).
+func (p *RemoteProxy) NoteHostSent(gen uint32, seq uint64) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.lane != nil && p.lane.Gen == gen && seq > p.hostSent {
+		p.hostSent = seq
+	}
+}
+
+// InputAcks feeds the governor's input arm (spec §9): the median discrete
+// input -> executed ack latency and the count since the last call.
+func (p *RemoteProxy) InputAcks() (time.Duration, int) {
+	p.muxMu.Lock()
+	lat := p.inputLat
+	p.inputLat = nil
+	p.muxMu.Unlock()
+	if len(lat) == 0 {
+		return 0, 0
+	}
+	slices.Sort(lat)
+	return lat[len(lat)/2], len(lat)
+}
+
+// Media feeds the media-stall clock (spec §9): the time of the last
+// complete frame, and whether the Host confirmed frames this side has not
+// received (owed); zero without a remote screen.
+func (p *RemoteProxy) Media() (lastFrame time.Time, owed bool) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.lane == nil || !p.remoteStream {
+		return time.Time{}, false
+	}
+	return p.lastVideoAt, p.hostSent > p.rxSeq
 }

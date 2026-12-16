@@ -579,6 +579,10 @@ type Session struct {
 	onCommit            func(path PathKind, epoch uint64) error
 	commitGuard         func(path PathKind, base, epoch uint64) error
 	onProgress          func(phase ClosePhase, bytes uint64)
+	onNote              func(Note)
+	pathStats           func() PathStats
+	echoes              echoWaiters
+	peerSent, peerLost  atomic.Uint64
 	onDataLaneClosed    func()
 	onPeerAttribution   func(PathAttribution)
 	screenStatsProvider func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
@@ -1774,6 +1778,30 @@ func (s *Session) ctlReadLoop() {
 
 		case CtlTypeDataRXAck:
 			s.watchdog.OnPeerDataRXAck(msg.DataRXSeq)
+
+		case CtlTypeEcho:
+			s.enqueueCtl(CtlMessage{Type: CtlTypeEchoAck, Nonce: msg.Nonce})
+
+		case CtlTypeEchoAck:
+			s.onEchoAck(msg.Nonce)
+
+		case CtlTypePrepare:
+			// Only the Caller starts candidates; from the Host only a stop
+			// (its round for that candidate ended) reaches the Caller.
+			if !s.isClient || msg.Phase == CtlPhaseStop {
+				s.deliverNote(Note{Type: CtlTypePrepare, Path: msg.Path, Seq: msg.Attempt, Stop: msg.Phase == CtlPhaseStop})
+			}
+
+		case CtlTypePathStats:
+			if s.isClient {
+				s.peerSent.Store(msg.Bytes)
+				s.peerLost.Store(msg.DataRXSeq)
+			}
+
+		case CtlTypeScreenTx:
+			if s.isClient {
+				s.deliverNote(Note{Type: CtlTypeScreenTx, Gen: msg.Gen, Sent: msg.Bytes})
+			}
 
 		case CtlTypeScreen:
 			s.deliverCtlScreen(msg.Gen, msg.Screen, len(raw))

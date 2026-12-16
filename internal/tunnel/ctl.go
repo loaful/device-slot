@@ -35,6 +35,17 @@ const (
 	// CtlTypeScreen carries one relay screen input or ack record (v0.9.0
 	// spec §12).
 	CtlTypeScreen = "screen"
+	// Governance (v0.9.0 spec §9): paired echoes, the candidate prepare
+	// note, and the Host's confirmed screen video sequence.
+	CtlTypeEcho     = "echo"
+	CtlTypeEchoAck  = "echo_ack"
+	CtlTypePrepare  = "prepare"
+	CtlTypeScreenTx = "screen_tx"
+	// CtlTypePathStats is the Host's cumulative QUIC packets sent (Bytes)
+	// and lost (DataRXSeq) on this carrier, at 4 Hz: the Host
+	// sends the bulk of a lease's packets, so the Caller's bin loss covers
+	// both directions.
+	CtlTypePathStats = "path_stats"
 )
 
 // CtlMessage is a bounded, typed control-lane record carried 1:1 over the
@@ -201,7 +212,7 @@ func validateCtlMessage(msg CtlMessage) error {
 	if msg.Type != CtlTypeAttribution && msg.Attribution != nil {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected attribution payload on ctl message")
 	}
-	if msg.Type != CtlTypeScreen && (msg.Screen != nil || msg.Gen != 0) {
+	if msg.Type != CtlTypeScreen && msg.Screen != nil || msg.Type != CtlTypeScreen && msg.Type != CtlTypeScreenTx && msg.Gen != 0 {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected screen payload on ctl message")
 	}
 	if msg.Type != CtlTypeCommit && msg.Type != CtlTypeCommitAck && msg.Type != CtlTypeCommitConfirm && msg.Base != 0 {
@@ -247,6 +258,26 @@ func validateCtlMessage(msg CtlMessage) error {
 			msg.LeaseID != "" || msg.Fence != 0 || msg.Nonce != "" || msg.Attempt != 0 || msg.Path != "" ||
 			msg.Epoch != 0 || msg.Cause != "" || msg.DataRXSeq != 0 || msg.Phase != "" || msg.Bytes != 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl screen message")
+		}
+	case CtlTypeEcho, CtlTypeEchoAck:
+		if msg.Nonce == "" || len(msg.Nonce) > maxCtlNonceBytes || msg.LeaseID != "" || msg.Fence != 0 ||
+			msg.Attempt != 0 || msg.Path != "" || msg.Epoch != 0 || msg.Bytes != 0 || msg.DataRXSeq != 0 {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
+		}
+	case CtlTypePrepare:
+		if !msg.Path.Valid() || msg.Attempt == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||
+			msg.Epoch != 0 || msg.Bytes != 0 || msg.DataRXSeq != 0 || (msg.Phase != "" && msg.Phase != CtlPhaseStop) {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl prepare message")
+		}
+	case CtlTypePathStats:
+		if msg.Bytes == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 || msg.Attempt != 0 ||
+			msg.Path != "" || msg.Epoch != 0 || msg.Gen != 0 || msg.Phase != "" {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl path_stats message")
+		}
+	case CtlTypeScreenTx:
+		if msg.Gen == 0 || msg.Bytes == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||
+			msg.Attempt != 0 || msg.Path != "" || msg.Epoch != 0 || msg.DataRXSeq != 0 {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl screen_tx message")
 		}
 	default:
 		return envelope.New(envelope.CodeTicketInvalid, "unknown ctl message type")

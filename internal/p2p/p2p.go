@@ -3,12 +3,16 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +130,45 @@ func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost 
 	return fn
 }
 
+// LocalInterfaces returns a digest of the eligible local addresses a
+// direct candidate would gather from (FilteredNet's selection), for the
+// governor's interface-change signal (v0.9.0 spec §9: a local interface
+// change resets the upgrade trial backoff). Post-Grant only and never
+// under forced relay; it opens no socket, and only the digest leaves.
+func (pr *Provider) LocalInterfaces(token lend.GrantedPath) (string, error) {
+	if !token.Valid() {
+		return "", envelope.New(envelope.CodeApprovalBindingFailed, "interface enumeration requires a valid post-Accept GrantedPath token")
+	}
+	if token.EffectiveTransport() == lend.TransportRelay {
+		return "", envelope.New(envelope.CodeGuardRefused, "forced relay forbids interface enumeration")
+	}
+	cfg := FilteredNetConfig{Context: context.Background(), AllowLoopback: pr.AllowLoopbackForTest}
+	var fn *FilteredNet
+	if pr.NetFactory != nil {
+		fn = pr.NetFactory(cfg)
+	} else {
+		fn = NewFilteredNet(cfg)
+	}
+	defer fn.CloseAll()
+	ifs, err := fn.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	var addrs []string
+	for _, ifc := range ifs {
+		as, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range as {
+			addrs = append(addrs, ifc.Name+"/"+a.String())
+		}
+	}
+	slices.Sort(addrs)
+	sum := sha256.Sum256([]byte(strings.Join(addrs, "\n")))
+	return hex.EncodeToString(sum[:8]), nil
+}
+
 // newGrantedICEAgent is the SINGLE constructor in internal/p2p for ICE agents
 // and lease UDP sockets (spec §3). It requires a valid, unforgeable post-Accept
 // lend.GrantedPath token whose EffectiveTransport != relay.
@@ -139,6 +182,7 @@ func (pr *Provider) newGrantedICEAgent(
 	turnCred lend.TURNCredentialProvider,
 	ticketExpiresAtUnix int64,
 	nowFn func() time.Time,
+	class lend.PathClass,
 ) (*ice.Agent, *FilteredNet, bool, bool, error) {
 	if !token.Valid() {
 		return nil, nil, false, false, envelope.New(envelope.CodeApprovalBindingFailed, "direct ICE requires a valid post-Accept GrantedPath token")
@@ -177,7 +221,7 @@ func (pr *Provider) newGrantedICEAgent(
 	// strictly gated to host role + effective auto transport + configured TURN
 	// URI and credential provider. Forced direct and Caller never invoke
 	// turnCred or allocate TURN.
-	if wantRole == "host" && token.EffectiveTransport() == lend.TransportAuto && turnURI != "" && turnCred != nil {
+	if wantRole == "host" && token.EffectiveTransport() == lend.TransportAuto && turnURI != "" && turnCred != nil && class != lend.ClassDirect {
 		h, port, err := lend.ParseTURNHostPort(turnURI)
 		if err != nil {
 			return nil, nil, false, false, err
@@ -207,6 +251,12 @@ func (pr *Provider) newGrantedICEAgent(
 		turnEnabled = true
 	}
 
+	if wantRole == "host" && class == lend.ClassTURN && !turnEnabled {
+		// Before any socket: a TURN candidate on an owner without TURN is
+		// a reachability failure the governor steps past.
+		return nil, nil, false, false, &lend.DirectFallbackError{Reason: tunnel.FallbackTURNUnreachable,
+			Err: envelope.New(envelope.CodeSlotOffline, "no owner TURN/UDP for a TURN candidate")}
+	}
 	if stunGatherTimeout <= 0 {
 		stunGatherTimeout = lend.DefaultSTUNGatherTimeout
 	}
@@ -218,6 +268,11 @@ func (pr *Provider) newGrantedICEAgent(
 	}
 	if turnEnabled {
 		candTypes = append(candTypes, ice.CandidateTypeRelay)
+	}
+	if wantRole == "host" && class == lend.ClassTURN {
+		// A TURN candidate: the owner offers only its relay, so every pair
+		// runs through TURN (no host or srflx check can win).
+		candTypes = []ice.CandidateType{ice.CandidateTypeRelay}
 	}
 	maxBind := iceMaxBindingRequests
 	if pr.ICEMaxBindingRequestsOverride > 0 {
@@ -324,7 +379,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	iceCtx, cancelICE := context.WithTimeout(ctx, iceBudget)
 	defer cancelICE()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now, p.Class)
 	if err != nil {
 		return nil, err
 	}
@@ -537,6 +592,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		_ = carrierClose()
 		return failResult(err)
 	}
+	sess.SetPathStats(quicPathStats(qConn))
 
 	cleanupOnErr = false
 	return &lend.DirectResult{Session: sess, Attribution: rec.pathAttribution()}, nil
@@ -565,7 +621,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}
 	start := time.Now()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now, p.Class)
 	if err != nil {
 		return nil, err
 	}
@@ -782,6 +838,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 		_ = carrierClose()
 		return failResult(err)
 	}
+	sess.SetPathStats(quicPathStats(qConn))
 
 	cleanupOnErr = false
 	return &lend.DirectResult{Session: sess, Attribution: rec.pathAttribution()}, nil
@@ -984,7 +1041,8 @@ func (pr *Provider) runICENegotiation(
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
 	// Reserve Wave 2 IPv4 srflx/relay slots until the peer signals Complete so
 	// early inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4.
-	allowRemoteRelay := isCaller && p.Token.EffectiveTransport() == lend.TransportAuto
+	allowRemoteRelay := isCaller && p.Token.EffectiveTransport() == lend.TransportAuto && p.Class != lend.ClassDirect
+	onlyRemoteRelay := isCaller && allowRemoteRelay && p.Class == lend.ClassTURN
 	remoteWave2Reserve := maxIPv4SrflxSlots
 	if allowRemoteRelay {
 		remoteWave2Reserve += maxIPv4RelaySlots
@@ -1274,6 +1332,9 @@ func (pr *Provider) runICENegotiation(
 			cand, key, verr := ValidateRemoteCandidateWithOptions(raw, pr.AllowLoopbackForTest, allowRemoteRelay)
 			if verr != nil {
 				continue
+			}
+			if onlyRemoteRelay && cand.Type() != ice.CandidateTypeRelay {
+				continue // a TURN candidate pairs only through the owner's relay
 			}
 			if waveNum == 2 {
 				if cand.Type() != ice.CandidateTypeServerReflexive && (!allowRemoteRelay || cand.Type() != ice.CandidateTypeRelay) {
@@ -1969,4 +2030,13 @@ func classifyLaneHandshakeError(
 		return rec.fallbackError(FailureICEPairAborted, sanitizeQUICError(err))
 	}
 	return rec.fallbackError(FailureLaneHandshakeFailed, sanitizeQUICError(err))
+}
+
+// quicPathStats is the governor's loss source on a direct carrier (v0.9.0
+// spec §9): cumulative packets sent and lost plus the smoothed RTT.
+func quicPathStats(c *quic.Conn) func() tunnel.PathStats {
+	return func() tunnel.PathStats {
+		st := c.ConnectionStats()
+		return tunnel.PathStats{PacketsSent: st.PacketsSent, PacketsLost: st.PacketsLost, SmoothedRTT: st.SmoothedRTT, OK: true}
+	}
 }

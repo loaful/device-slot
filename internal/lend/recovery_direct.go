@@ -31,11 +31,18 @@ type DirectRecovery struct {
 // recoveryAttempt is the EpochHello attempt of the carrier built on the
 // signaling pair (rgen, slot): both sides derive it from the pair they
 // found, and it never collides with the activation attempt 1.
-func recoveryAttempt(rgen uint64, slot int) (uint64, error) {
-	if rgen >= 1<<15 || slot < 0 || slot >= 1<<16 {
+//
+// A governed candidate (seq > 0) sets the top slot bit and its sequence,
+// so its attempt never equals a recovery attempt of the same pair.
+func recoveryAttempt(rgen uint64, slot int, seq uint32) (uint64, error) {
+	if rgen >= 1<<15 || slot < 0 || slot >= 1<<8 || seq >= 1<<7 {
 		return 0, envelope.New(envelope.CodeInternal, "recovery attempt out of range")
 	}
-	return (rgen+1)<<16 | uint64(slot), nil
+	s := uint64(slot)
+	if seq > 0 {
+		s |= 1<<15 | uint64(seq)<<8
+	}
+	return (rgen+1)<<16 | s, nil
 }
 
 // recoverySignal is a SignalingConn transport over an authenticated ladder
@@ -61,14 +68,19 @@ func (d DirectRecovery) signaling(ctx context.Context, conn *tunnel.EncryptedCon
 }
 
 // classifyRecoveryErr marks a direct attempt's failure fatal unless it is a
-// pure reachability failure (DirectFallbackError) or the round's own
-// cancellation, the activation rule (isNonReachabilityHostDirectErr): a
+// pure reachability failure (DirectFallbackError), the loss of the paired
+// signaling lane (broker_unreachable: the peer's pair ended, e.g. its own
+// attempt failed, before this side completed anything), or the round's
+// own cancellation, the activation rule (isNonReachabilityHostDirectErr): a
 // pin, binding, fence or policy failure never falls back to relay.
 func classifyRecoveryErr(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
 	if _, ok := AsDirectFallbackError(err); ok {
+		return err
+	}
+	if envelope.As(err).Code == envelope.CodeBrokerUnreachable {
 		return err
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -82,7 +94,7 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 	if err := d.ready(); err != nil {
 		return nil, err
 	}
-	cfg := d.Ladder.CtlLadder(rgens, tunnel.LadderSignalChannel)
+	cfg := d.Ladder.CtlLadder(rgens, d.names().Signal)
 	if d.Ladder.Caller != nil {
 		res, err := tunnel.DialLadder(ctx, cfg)
 		if err != nil {
@@ -95,6 +107,14 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 	})
 }
 
+// names are the ladder's lanes (RecoveryNames, or a governed candidate's).
+func (d DirectRecovery) names() tunnel.LadderNames {
+	if d.Ladder.Names.Signal == nil {
+		return tunnel.RecoveryNames()
+	}
+	return d.Ladder.Names
+}
+
 func (d DirectRecovery) ready() error {
 	if d.Provider == nil || !d.Params.Token.sealed {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "direct recovery requires a post-Accept GrantedPath and a direct provider")
@@ -104,7 +124,7 @@ func (d DirectRecovery) ready() error {
 
 // callerOn runs the Caller's direct attempt over a paired signaling lane.
 func (d DirectRecovery) callerOn(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int) (*tunnel.Session, error) {
-	attempt, err := recoveryAttempt(rgen, slot)
+	attempt, err := recoveryAttempt(rgen, slot, d.names().Candidate)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -126,7 +146,7 @@ func (d DirectRecovery) callerOn(ctx context.Context, conn *tunnel.EncryptedConn
 
 // hostOn runs the Host's direct attempt over a paired signaling lane.
 func (d DirectRecovery) hostOn(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int, guard func(tunnel.PathKind, uint64, uint64) error) (*tunnel.Session, error) {
-	attempt, err := recoveryAttempt(rgen, slot)
+	attempt, err := recoveryAttempt(rgen, slot, d.names().Candidate)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -192,7 +212,7 @@ func (a AutoRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tunne
 	if err := a.Direct.ready(); err != nil {
 		return nil, err
 	}
-	cfg := a.Direct.Ladder.CtlLadder(rgens, tunnel.LadderSignalChannel)
+	cfg := a.Direct.Ladder.CtlLadder(rgens, a.Direct.names().Signal)
 	if a.Direct.Ladder.Caller != nil {
 		res, err := tunnel.DialLadder(ctx, cfg)
 		if err != nil {

@@ -1051,7 +1051,33 @@ func serveGrantedHostSession(
 					}.Dial(rctx, r.RGens(), r.Guard)
 				}
 			}
+			// Governed candidates (v0.9.0 spec §9): the Caller asks for one
+			// over ctl; it pairs on the candidate ladder and waits for the
+			// Caller's Commit while it is measured. Forced relay and a
+			// lease without a direct provider have nothing to govern.
+			var candidate func(context.Context, session.Round, tunnel.PathKind) (session.Carrier, error)
+			if mode := granted.grant.EffectiveTransport; mode != TransportRelay && cfg.Direct != nil {
+				candidate = func(rctx context.Context, r session.Round, path tunnel.PathKind) (session.Carrier, error) {
+					rr := ladder(r.Guard)
+					rr.Names = tunnel.CandidateNames(r.Candidate)
+					rr.Ladder.CommitWait = r.CommitWait
+					if path == tunnel.PathRelay {
+						if mode == TransportDirect {
+							return nil, envelope.New(envelope.CodeGuardRefused, "relay candidate under forced direct transport")
+						}
+						return rr.Dial(rctx, r.RGens())
+					}
+					params := HostRecoveryParams(negParams)
+					params.Class = CandidateClass(path)
+					return DirectRecovery{
+						Ladder:   rr,
+						Provider: cfg.Direct,
+						Params:   params,
+					}.Dial(rctx, r.RGens(), r.Guard)
+				}
+			}
 			hostTr = session.NewLink(negRes.Session, session.LinkConfig{
+				Candidate:     candidate,
 				Recover:       recover,
 				LeaseDeadline: func() time.Time { return time.Now().Add(leaseDL.Remaining()) },
 				Admit: func() error {

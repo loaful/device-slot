@@ -647,8 +647,12 @@ type DirectAttemptParams struct {
 	STUNGatherTimeout time.Duration
 	// Owner-only TURN/UDP config (never populated on Caller, never from peer,
 	// and never read or allocated under forced relay or forced direct).
-	TURNURI                string
-	TURNCredential         TURNCredentialProvider
+	TURNURI        string
+	TURNCredential TURNCredentialProvider
+	// Class restricts a governed candidate's ICE pairs (v0.9.0 spec §9
+	// order direct -> TURN -> relay): ClassTURN pairs only with the owner's
+	// TURN relay candidates, ClassDirect never allocates or accepts TURN.
+	Class                  PathClass
 	DirectTimeout          time.Duration // ICE connect budget (default 5 s)
 	DirectHandshakeTimeout time.Duration // post-selection QUIC + dual-lane handshake budget (default 3 s)
 	Epoch                  uint64
@@ -671,6 +675,28 @@ type DirectResult struct {
 
 // DirectProvider establishes a direct ICE/QUIC tunnel.Session after Accept.
 // Implemented exclusively by internal/p2p and injected from internal/cli.
+// PathClass restricts the ICE pairs of a direct attempt.
+type PathClass string
+
+const (
+	// ClassAny pairs on any allowed candidate (epoch 1 and recovery).
+	ClassAny PathClass = ""
+	// ClassDirect pairs only host/srflx candidates: no TURN allocation.
+	ClassDirect PathClass = "direct"
+	// ClassTURN pairs only with the owner's TURN relay candidates.
+	ClassTURN PathClass = "turn"
+)
+
+// CandidateClass is the ICE class of a governed candidate for path: a
+// TURN candidate pairs only through the owner's relay, a direct-tier one
+// never uses TURN.
+func CandidateClass(path tunnel.PathKind) PathClass {
+	if path == tunnel.PathTurnUDP {
+		return ClassTURN
+	}
+	return ClassDirect
+}
+
 type DirectProvider interface {
 	// EstablishCaller runs ICE (controlling) + QUIC client + 2-lane handshakes
 	// and returns a unified tunnel.Session ready for Caller's single Commit.

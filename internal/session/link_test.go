@@ -34,6 +34,14 @@ type linkFixture struct {
 	hostAdmit   func() error
 	hostGuard   func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error
 	callerRound func(n int, before bool)
+	// candidates enables governed candidates on the relay candidate ladder.
+	candidates bool
+	// hostCandidateDone, when set, observes each Host candidate dial ending.
+	hostCandidateDone func()
+	// callerCandidateErr, when set, fails every Caller candidate dial.
+	callerCandidateErr error
+	// hostCandidateErr, when set, fails every Host candidate dial at once.
+	hostCandidateErr error
 	// hostGrace, when set, overrides the Host's grace window.
 	hostGrace time.Duration
 	// callerRecover, when set, wraps the Caller's recovery dial.
@@ -149,6 +157,29 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 					f.callerRound(n, false)
 				}
 				return c, err
+			}
+		}
+		if f.candidates {
+			cfg.Candidate = func(ctx context.Context, r session.Round, _ tunnel.PathKind) (session.Carrier, error) {
+				rr := tunnel.RelayRecovery{Ticket: f.tk, Mux: f.mux, Guard: r.Guard, Names: tunnel.CandidateNames(r.Candidate)}
+				rr.Ladder.CommitWait = r.CommitWait
+				if isCaller {
+					a := f.callerAuth
+					rr.Caller = &a
+				} else {
+					a := f.hostAuth
+					rr.Host = &a
+				}
+				if isCaller && f.callerCandidateErr != nil {
+					return nil, f.callerCandidateErr
+				}
+				if !isCaller && f.hostCandidateErr != nil {
+					return nil, f.hostCandidateErr
+				}
+				if !isCaller && f.hostCandidateDone != nil {
+					defer f.hostCandidateDone()
+				}
+				return rr.Dial(ctx, r.RGens())
 			}
 		}
 		if recover && isCaller && f.callerRecover != nil {

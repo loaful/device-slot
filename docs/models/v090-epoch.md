@@ -31,7 +31,11 @@ Last run (TLC 1.7.4, `-workers 1 -checkpoint 0`):
 | `S_redial_go`, `S_redial_cf` | clean | 15,936 |
 | `S_redial_cf_dead` | clean | 28,825 |
 | `LV_redial_go`, `LV_redial_cf` | clean (`EventuallyPaired` holds) | 15,936 |
-| `LV_nosuspect_go` | deadlock (never pairs) | 198,106 |
+| `LV_nosuspect_go` | deadlock (never pairs) | 453,503 |
+| `LV_bound_go`, `LV_bound_cf` | clean (`EventuallyPaired` holds) | 15,936 |
+| `LV_boundunmarked_go` | deadlock (never pairs) | 231,368 |
+| `LV_deadbound_cf` | clean (`EventuallyPaired` holds without the suspicion clearing) | 51,003 |
+| `LV_deadbound_cf_noskip` | `EventuallyPaired` violated | 16,867 |
 | `L_naive_go` | deadlock (never pairs) | 268,469 |
 | `L_lowest_go` | `SocketBound` violated | 23,076 |
 
@@ -139,18 +143,97 @@ The shipped rule is `redial` (`internal/tunnel/rendezvous.go`):
   same slot.
 - A 1008 on a slot where this side lost a socket within the pending TTL may
   be its own ghost, so the side retries it.
+- A connect that ran out its 1 s bound counts as such a lost socket: the
+  upgrade may still have been in flight and land later as this side's own
+  ghost (`BoundGhost`; `RelayRecovery.handshake` reports the bound as
+  `connected`). Only an immediate failure is this side's own connect
+  failure.
+- The window is the `opened+1` lowest slots from `s_base` that no 1008
+  excluded (`Skip`): an excluded slot gives its place to the next one, so
+  a suspect slot retried until the pending TTL never keeps the window from
+  a slot that can pair (codex S3-10). `ClearFair = FALSE` checks pairing
+  without relying on the suspicion ever clearing, which is the 20 s TTL
+  that would overrun the 30 s grace.
 
 | Config | Rule | Result |
 | --- | --- | --- |
 | `S_redial_go`, `S_redial_cf`, `S_redial_cf_dead` | `redial` | `TypeOK` and `SocketBound` (at most 3 waiting sockets per side) hold |
 | `LV_redial_go`, `LV_redial_cf` | `redial` | `EventuallyPaired` holds under fairness |
 | `LV_nosuspect_go` | `remedy` (a refusal is always trusted) | deadlock: its own ghost excludes the slot the peer waits on |
+| `LV_bound_go`, `LV_bound_cf` | `redial`, `BoundGhost = "suspect"` | `EventuallyPaired` holds |
+| `LV_boundunmarked_go` | `redial`, `BoundGhost = "unmarked"` (the code before f2aecf8) | deadlock: a side's bound ghost draws a 1008 it trusts, it excludes the slot the peer waits on, and the two windows end up disjoint, both full, never paired |
+| `LV_deadbound_cf` | `redial` + `Skip`, CF, slots 0..2 dead, `BoundGhost = "suspect"`, no suspicion clearing | `EventuallyPaired` holds: the window reaches slot 3 past the suspect slot 0 |
+| `LV_deadbound_cf_noskip` | the same without `Skip` (the code before the S3-10 fix) | `EventuallyPaired` violated: slot 0 is suspect, 1 and 2 are excluded, and the window `{0}` never reaches 3 until the TTL clears 0 |
 | `L_naive_go` | `naive` (advance on any close) | deadlock: the peers drift apart and never pair |
 | `L_lowest_go` | `lowest` (window = lowest unrefused slots) | `SocketBound` violated |
 
 Code witnesses: `TestLadder*` in `internal/tunnel/rendezvous_test.go`. With the
 naive rule the ladder never pairs, and `TestLadderHostRedialsAfterFailedPairs`
 covers the Host that re-dials after failed pairs.
+`TestLadderWindowSkipsExcludedSlotsPastASuspectBase` (codex S3-10) runs
+`DialLadder` with slots 0..2 refused for both roles and the Host's first
+connect on slot 0 out of its bound: both pair on slot 3 in 0.6 s; with
+the old window the Host never leaves slot 0 (6 s deadline, the TTL is
+20 s).
+`TestLadderConnectBoundGhostsKeepTheLaddersTogether` replays the bound ghost
+through the real `RelayRecovery.CtlLadder` and broker: the Host's first
+connect on each of rv-1-0..2 runs out its bound and its upgrade lands
+afterwards. With the fix both pair (5.1 s, 4/4); with the bound reported as an
+own connect failure the Host excludes 0..2 and both ladders run out their
+15 s (4/4). This is the F1relay15 gate failure (2 of 40 runs on S2 and on S3
+before the fix): the harness proxy holds every byte during the blackhole and
+delivers the held upgrades when it heals.
+
+## Candidate.tla: a governed candidate prepared while the carrier serves
+
+The S3 governor prepares a make-before-break candidate (`gv-`/`gd-`/`gs-`
+lanes) while the current carrier serves, then commits it through the same
+Commit/Ack (`internal/session/candidate.go`). The Host retires the replaced
+carrier's work, joins it within 2 s, and only then acks. A Cut can kill the
+serving carrier at any point. Recovery then installs a fresh carrier with
+only its own work; EpochRegistry already checks the sealing and joining
+behind that step. The invariants:
+
+- `SingleDeliverable`: only the serving carrier has admitted, unjoined
+  work.
+- `NoZombieServe`: a carrier whose work tracker was ended never keeps
+  serving.
+
+| Config | Guard removed | Counterexample | Code witness |
+| --- | --- | --- | --- |
+| `C_full` | none | clean (129 states) | |
+| `C_noseal` | the candidate admits no payload before its Commit | `Prepare`: the candidate and the serving carrier both deliver | the dispatcher's commit admission gate; `TestLinkGovernedSwitchIsMakeBeforeBreak` |
+| `C_nostale` | `Link.Switch` refuses a candidate prepared against a carrier that no longer serves | `Prepare, Cut, Recover, SwitchJoined`: the Host retires the dead carrier, not the serving one, whose writer outlives the crossing | `TestLinkGovernedSwitchRefusesAStaleCandidate` |
+| `C_nojoinloss` | a failed join declares the replaced carrier lost (`guardCandidate`) | `Prepare, SwitchJoinFails`: the reset carrier keeps serving and closes every new stream | `TestLinkFailedSwitchJoinLeavesAWorkingLease` (fails with the guard removed: epoch 2 is never reached in 15 s) |
+
+The model has no notion of time or concurrent rounds. Two timing rules
+around the candidate are therefore tested only in Go, each with a mutant
+that fails:
+
+- `TestLinkStaleRecoveryEndsOnceACandidateReplacedItsCarrier`: a stale
+  recovery round returns once a candidate replaced its carrier, even
+  while that candidate is lost in turn.
+- `TestLinkDroppedCandidateEndsTheHostRound`: a dropped candidate ends
+  the Host's round (prepare `stop`).
+- `TestLinkHostCandidateFailureEndsTheCallerDialAtOnce`: a Host candidate
+  attempt that fails sends prepare `stop`, so the Caller's dial ends at once
+  (without it the Caller waited out its 20 s budget).
+
+## JoinLost.tla: two Commits joining retired work at once
+
+Before the Host acks a Commit it joins the work of every carrier retired so
+far (`Link.joinLost`). A governed switch and a recovery may join at the same
+time. In codex S3-1 the two joiners shared one lost-work list and the first
+to finish cleared it: the second's iteration panicked, and work retired
+after the first joiner took its snapshot was never joined. The invariant:
+
+- `NoUnjoinedDrop`: a retired carrier's work leaves the lost list only after
+  a joiner joined it.
+
+| Config | Guard removed | Counterexample | Code witness |
+| --- | --- | --- | --- |
+| `J_full` | none | clean (645 states) | |
+| `J_noidentity` | a joiner removes exactly the works it joined, by identity | `JoinStart(switch), Retire(1), JoinEnd(switch)`: carrier 1 retired after the switch's snapshot and was dropped unjoined | `TestJoinLostConcurrentJoinersRemoveOnlyWhatTheyJoined` (fails with the identity removal reverted) |
 
 ## What the models leave out
 

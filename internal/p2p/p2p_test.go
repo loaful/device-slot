@@ -209,6 +209,14 @@ func TestPreGrantZeroSocketAndZeroSTUN(t *testing.T) {
 		t.Fatalf("FilteredNet created %d times before Grant/Accept, want 0", netsCreated.Load())
 	}
 
+	// The governor's interface digest is gated the same way (codex S3-5).
+	if _, err := prov.LocalInterfaces(lend.GrantedPath{}); err == nil || envelope.As(err).Code != envelope.CodeApprovalBindingFailed {
+		t.Fatalf("LocalInterfaces with empty GrantedPath = %v, want approval_binding_failed", err)
+	}
+	if netsCreated.Load() != 0 {
+		t.Fatalf("FilteredNet created %d times before Grant/Accept, want 0", netsCreated.Load())
+	}
+
 	// Also prove Deny during bootstrap creates zero FilteredNet / sockets / STUN.
 	sec, err := lend.NewCallerSecret("https://broker.example.com/slot", 5*time.Minute, time.Now())
 	if err != nil {
@@ -569,6 +577,12 @@ func TestForcedRelayZeroICESocketsAndConflictFailClosed(t *testing.T) {
 			iceCreated.Add(1)
 			return p2p.NewFilteredNet(cfg)
 		},
+	}
+	if _, err := guardProv.LocalInterfaces(bp.callerBoot.Token); err == nil || envelope.As(err).Code != envelope.CodeGuardRefused {
+		t.Fatalf("LocalInterfaces under forced relay = %v, want guard_refused", err)
+	}
+	if iceCreated.Load() != 0 {
+		t.Fatalf("forced relay enumerated interfaces (%d FilteredNets)", iceCreated.Load())
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

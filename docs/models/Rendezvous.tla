@@ -20,10 +20,17 @@
      "redial" - "suspect", and a pairing that fails (the peer was a ghost)
                 changes nothing: the broker frees the channel when the
                 attempt closes and the side re-dials the same s. Only a 1008
-                refusal excludes a slot and advances s_base. *)
+                refusal excludes a slot and advances s_base.
+   BoundGhost selects what a connect that runs out its bound does when the
+   upgrade was still in flight (the network delivers it later, so the
+   broker parks this side's own ghost): "none" leaves it out; "unmarked"
+   treats it as this side's own connect failure (the code before the
+   F1relay15 fix: the later 1008 there is trusted and the slot excluded);
+   "suspect" treats it like a socket lost without a close (the fix:
+   RelayRecovery.handshake reports a bound that ran out as connected). *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxS, MaxFail, Broker, Rule, InitDead
+CONSTANTS MaxS, MaxFail, Broker, Rule, InitDead, BoundGhost, Skip, ClearFair
 
 Peers == {"A", "B"}
 S == 0..MaxS
@@ -52,6 +59,7 @@ Lowest(X, k) == IF k = 0 \/ X = {} THEN {} ELSE {Min(X)} \cup Lowest(X \ {Min(X)
 
 Window(p) ==
   IF Rule = "lowest" THEN Lowest(S \ refused[p], opened[p] + 1)
+  ELSE IF Skip THEN Lowest({s \in S : base[p] <= s} \ refused[p], opened[p] + 1)
   ELSE {s \in S : base[p] <= s /\ s <= base[p] + opened[p]} \ refused[p]
 
 \* p's socket on s is refused or closed by the broker.
@@ -122,6 +130,16 @@ ConnectFail(p, s) ==   \* the side's own connect fails before the broker
   /\ UNCHANGED <<chan, present, waiting, opened, paired>>
   /\ UNCHANGED suspect
 
+BoundExpire(p, s) ==  \* the connect bound runs out; the upgrade lands later
+  /\ BoundGhost # "none"
+  /\ fails < MaxFail /\ present[p] /\ ~paired
+  /\ s \in Window(p) /\ s \notin waiting[p] /\ chan[s] \in {"free", "dead"}
+  /\ fails' = fails + 1
+  /\ chan' = [chan EXCEPT ![s] = IF chan[s] = "dead" THEN "dead" ELSE G(p)]
+  /\ suspect' = IF BoundGhost = "suspect" THEN [suspect EXCEPT ![p] = @ \cup {s}] ELSE suspect
+  /\ IF Rule = "naive" THEN OnClose(p, s) ELSE UNCHANGED <<refused, base>>
+  /\ UNCHANGED <<present, waiting, opened, paired>>
+
 GhostExpire(s) ==      \* the broker's pending timeout drops a ghost
   /\ chan[s] \in {"gA", "gB"}
   /\ chan' = [chan EXCEPT ![s] = "free"]
@@ -151,7 +169,8 @@ Done == paired /\ UNCHANGED vars
 Next ==
   \/ \E p \in Peers : Arrive(p) \/ Timer(p)
   \/ \E p \in Peers, s \in S :
-       Dial(p, s) \/ LoseTCP(p, s) \/ ConnectFail(p, s) \/ Retry(p, s) \/ CloseOutside(p, s)
+       Dial(p, s) \/ LoseTCP(p, s) \/ ConnectFail(p, s) \/ BoundExpire(p, s)
+       \/ Retry(p, s) \/ CloseOutside(p, s)
        \/ SuspectClear(p, s)
   \/ \E s \in S : GhostExpire(s)
   \/ Done
@@ -159,7 +178,7 @@ Next ==
 Fairness ==
   /\ \A p \in Peers : WF_vars(Arrive(p)) /\ WF_vars(Timer(p))
   /\ \A p \in Peers, s \in S : WF_vars(Dial(p, s)) /\ SF_vars(Retry(p, s)) /\ WF_vars(CloseOutside(p, s))
-       /\ WF_vars(SuspectClear(p, s))
+       /\ (ClearFair => WF_vars(SuspectClear(p, s)))
   /\ \A s \in S : WF_vars(GhostExpire(s))
 
 Spec == Init /\ [][Next]_vars /\ Fairness

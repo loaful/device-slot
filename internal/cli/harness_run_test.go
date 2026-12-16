@@ -78,6 +78,34 @@ type hxScenario struct {
 
 	// Cut, when non-nil, blackholes every path mid-lease (failover rows).
 	Cut *hxCutPlan
+	// Impair, when non-nil, impairs the UDP fabric mid-lease without an
+	// outage (governor rows D1-D3).
+	Impair *hxImpairPlan
+	// SiblingCapture opens the governor's cross-tier capture gate for the
+	// run (test injection; the shipped default is closed).
+	SiblingCapture bool
+}
+
+// hxImpairPlan impairs the direct path After the first video frame, For a
+// while, then restores it: an extra drop predicate, extra one-way delay,
+// and reordering (a fraction of datagrams delayed past later ones).
+type hxImpairPlan struct {
+	After, For time.Duration
+	Drop       hxDropFunc
+	Extra      time.Duration
+	Reorder    *hxReorder
+	// Schedule, when set, drives the impairment itself for For (soak
+	// rows): it may set the router's drop, extra delay and reorder.
+	Schedule func(r *hxRouter, base hxDropFunc, d time.Duration)
+}
+
+// hxGovAction is one governor action seen in a run (hxNow clock).
+type hxGovAction struct {
+	At     int64
+	Kind   session.ActionKind
+	Path   tunnel.PathKind
+	Switch session.SwitchKind
+	Reason session.Suppression
 }
 
 // hxCutPlan blackholes the broker path and the UDP fabric After the first
@@ -121,6 +149,12 @@ type hxStopPlan struct {
 	SlowActiveEvent time.Duration
 }
 
+// hxPathEvent is one borrow_path event the Caller printed.
+type hxPathEvent struct {
+	AtNS int64
+	Ev   borrowPathEvent
+}
+
 type hxResult struct {
 	Scenario string
 
@@ -154,9 +188,28 @@ type hxResult struct {
 	UDPSent                      int64
 	ChannelsAfterCut             []string
 	EndCauseCaller, EndCauseHost string
-	Crossings                    int  // carriers published after the activation (Caller)
-	HelloGens                    int  // distinct screen stream generations seen
-	LeaseSurvived                bool // the Caller hold stayed active through the cut
+	Crossings                    int // carriers published after the activation (Caller)
+	// Governor rows: the impairment onset (hxNow), every governor action,
+	// and each received frame's arrival and device emit times.
+	ImpairNS    int64
+	CrossNS     int64 // the Caller's first crossing (hxNow)
+	Gov         []hxGovAction
+	FrameArrNS  []int64
+	FrameEmitNS []int64
+	FrameGen    []string // the stream generation each frame arrived under
+	Captures    int      // distinct scrcpy captures (scids) the device served
+	// PathEvents are the Caller's borrow_path events (hxNow at receipt)
+	// and EndedGovernor its borrow_ended governor summary.
+	PathEvents    []hxPathEvent
+	EndedGovernor *borrowGovernorSummary
+	// ScreenEndNS is when screen.sock delivered a RecordEnd (0: none) and
+	// ReleaseNS when the Caller release began; ErrAcks counts acks that
+	// carried an error code (what the browser consumer counts as errors;
+	// an interrupted ack is not one).
+	ScreenEndNS, ReleaseNS int64
+	ErrAcks                int
+	HelloGens              int  // distinct screen stream generations seen
+	LeaseSurvived          bool // the Caller hold stayed active through the cut
 	// CutToCaller and CutToHost are the relay bytes delivered toward each
 	// role in the first 2 s of a cut (one-way rows).
 	CutToCaller, CutToHost int64
@@ -457,6 +510,29 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	var endCallerCause, endHostCause atomic.Value
 	var crossings atomic.Int32
 	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
+	var impairNS, crossNS atomic.Int64
+	var govMu sync.Mutex
+	var gov []hxGovAction
+	governorObserver = func(a session.Action) {
+		govMu.Lock()
+		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason})
+		govMu.Unlock()
+	}
+	governorSiblingCapture = sc.SiblingCapture
+	var bins []string
+	governorBinObserver = func(cand bool, path tunnel.PathKind, b session.Bin) {
+		govMu.Lock()
+		bins = append(bins, fmt.Sprintf("%.1f cand=%t %s rtt=%s loss=%.2f/%t miss=%d", float64(hxNow())/1e9, cand, path, b.MedianRTT.Round(time.Millisecond), b.Loss, b.LossValid, b.Misses))
+		govMu.Unlock()
+	}
+	defer func() {
+		governorObserver, governorBinObserver, governorSiblingCapture = nil, nil, false
+		if os.Getenv("HX_DEBUG_GOV") != "" {
+			for _, l := range bins {
+				t.Log(l)
+			}
+		}
+	}()
 	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
 		now := hxNow()
 		switch {
@@ -466,6 +542,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			lossHostNS.CompareAndSwap(0, now)
 		case ev.Kind == "crossing" && ev.Caller:
 			crossings.Add(1)
+			crossNS.CompareAndSwap(0, now)
 			recoveredPath.Store(string(ev.Path))
 		case ev.Kind == "end" && ev.Caller:
 			if endCallerNS.CompareAndSwap(0, now) {
@@ -602,7 +679,39 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	if err != nil {
 		t.Fatalf("%s: read lend_link: %v", sc.Name, err)
 	}
-	go func() { _, _ = io.Copy(io.Discard, errScan) }()
+	var (
+		pathMu     sync.Mutex
+		pathEvents []hxPathEvent
+		endedGov   *borrowGovernorSummary
+	)
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		for {
+			line, err := errScan.ReadString('\n')
+			if line != "" {
+				var ev struct {
+					Event string `json:"event"`
+					borrowPathEvent
+					Governor *borrowGovernorSummary `json:"governor"`
+				}
+				if json.Unmarshal([]byte(line), &ev) == nil {
+					pathMu.Lock()
+					switch ev.Event {
+					case "borrow_path":
+						ev.borrowPathEvent.Event = ev.Event
+						pathEvents = append(pathEvents, hxPathEvent{AtNS: hxNow(), Ev: ev.borrowPathEvent})
+					case "borrow_ended":
+						endedGov = ev.Governor
+					}
+					pathMu.Unlock()
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	var linkEv lendLinkEvent
 	if err := json.Unmarshal([]byte(linkLine), &linkEv); err != nil || linkEv.DirectURL == "" {
 		t.Fatalf("%s: bad lend_link %q: %v", sc.Name, linkLine, err)
@@ -670,6 +779,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		callerMu   sync.Mutex
 		deliveries []hxDelivery
 		frameArrNS []int64
+		frameEmit  []int64
+		frameGen   []string
 		// freshNS is the first frame after the restore that the device
 		// emitted after the restore under the generation current at its
 		// receipt; probeNS is when the frame executing the post-restore
@@ -795,6 +906,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						tap, emitNS, ok := hxParseMarker(vf.AnnexB)
 						callerMu.Lock()
 						frameArrNS = append(frameArrNS, now)
+						if ok {
+							frameEmit = append(frameEmit, emitNS)
+						} else {
+							frameEmit = append(frameEmit, 0)
+						}
+						frameGen = append(frameGen, hello.StreamGen)
 						if vf.Flags&screen.FlagVideoKeyFrame != 0 {
 							keyGens[hello.StreamGen] = true
 						}
@@ -832,7 +949,17 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						if seq, ok := pacer.TakeStandalone(); ok {
 							_ = write(screen.RecordAck, screen.AckMessage{Seq: seq, OK: true})
 						}
+					case screen.RecordAck:
+						var a screen.AckMessage
+						if screen.DecodeJSONRecord(rr.Body, &a) == nil && !a.OK && a.Code != "" {
+							callerMu.Lock()
+							res.ErrAcks++
+							callerMu.Unlock()
+						}
 					case screen.RecordEnd:
+						callerMu.Lock()
+						res.ScreenEndNS = now
+						callerMu.Unlock()
 						return
 					}
 				}
@@ -845,6 +972,31 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			case <-time.After(15 * time.Second):
 			}
 			var cutWG sync.WaitGroup
+			if sc.Impair != nil && firstFrameNS.Load() != 0 {
+				cutWG.Add(1)
+				go func() {
+					defer cutWG.Done()
+					time.Sleep(sc.Impair.After)
+					impairNS.Store(hxNow())
+					if sc.Impair.Schedule != nil {
+						sc.Impair.Schedule(router, sc.Drop, sc.Impair.For)
+						router.setDrop(sc.Drop)
+						router.extra.Store(0)
+						router.reorder.Store(nil)
+						return
+					}
+					base, extra := sc.Drop, sc.Impair.Drop
+					router.setDrop(func(r *hxRouter, dir hxDir, p []byte) bool {
+						return base != nil && base(r, dir, p) || extra != nil && extra(r, dir, p)
+					})
+					router.extra.Store(int64(sc.Impair.Extra))
+					router.reorder.Store(sc.Impair.Reorder)
+					time.Sleep(sc.Impair.For)
+					router.setDrop(sc.Drop)
+					router.extra.Store(0)
+					router.reorder.Store(nil)
+				}()
+			}
 			if sc.Cut != nil && firstFrameNS.Load() != 0 {
 				cutWG.Add(1)
 				go func() {
@@ -1039,6 +1191,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	// (instead of waiting out the liveness watchdog). It is local (bctl) and
 	// never decides any R1 figure: those are taken at the Owner and the sinks.
 	if res.Committed {
+		callerMu.Lock()
+		res.ReleaseNS = hxNow()
+		callerMu.Unlock()
 		var relOut bytes.Buffer
 		_ = execBorrowTestProc(envProcess("device-slot", []string{"borrow", "release", "--lease", hold.Data.LeaseID, "--json"},
 			callHome, callEnv, envelope.Streams{Out: &relOut, Err: io.Discard}))
@@ -1067,6 +1222,13 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		}
 	}
 	res.CallerExitCode, _ = join("Caller borrow", borrowDone)
+	select {
+	case <-stderrDone:
+	case <-time.After(5 * time.Second):
+	}
+	pathMu.Lock()
+	res.PathEvents, res.EndedGovernor = pathEvents, endedGov
+	pathMu.Unlock()
 	var ownerJoined bool
 	res.OwnerExitCode, ownerJoined = join("Owner lend accept", ownerDone)
 	workWG.Wait()
@@ -1124,6 +1286,18 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	res.Frames = len(frameArrNS)
 	res.Crossings = int(crossings.Load())
+	res.ImpairNS = impairNS.Load()
+	res.CrossNS = crossNS.Load()
+	govMu.Lock()
+	res.Gov = append([]hxGovAction(nil), gov...)
+	govMu.Unlock()
+	// callerMu is held here (result assembly).
+	res.FrameArrNS = append([]int64(nil), frameArrNS...)
+	res.FrameEmitNS = append([]int64(nil), frameEmit...)
+	res.FrameGen = append([]string(nil), frameGen...)
+	dev.mu.Lock()
+	res.Captures = len(dev.accepts)
+	dev.mu.Unlock()
 	res.UDPSent = router.sent[0].Load() + router.sent[1].Load()
 	if c := cutNS.Load(); c != 0 {
 		res.ChannelsAfterCut = hb.proxy.channelsAfter(c)
