@@ -143,9 +143,9 @@ type hxResult struct {
 	// lease ended inside the outage (F2), with the Link's end cause.
 	EndAfterLossCaller, EndAfterLossHost time.Duration
 	EndCauseCaller, EndCauseHost         string
-	Crossings                      int           // carriers published after the activation (Caller)
-	HelloGens                      int           // distinct screen stream generations seen
-	LeaseSurvived                  bool          // the Caller hold stayed active through the cut
+	Crossings                            int  // carriers published after the activation (Caller)
+	HelloGens                            int  // distinct screen stream generations seen
+	LeaseSurvived                        bool // the Caller hold stayed active through the cut
 	// The ADB stream open across the cut: whether it ended (EOF or error)
 	// and how long after the cut, and the stamped lines it carried after
 	// the restore (a stream that survived an undeclared blip keeps going).
