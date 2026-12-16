@@ -27,10 +27,11 @@ func newCarrierWork(parent context.Context, epoch uint64) *carrierWork {
 	return &carrierWork{ctx: ctx, cancel: cancel, epoch: epoch, streams: map[*epochStream]struct{}{}}
 }
 
-// wrap tracks st until it is closed. A stream that arrives after the
-// carrier was lost is closed at once.
-func (w *carrierWork) wrap(st tunnel.Stream) tunnel.Stream {
-	es := &epochStream{Stream: st, w: w}
+// wrap tracks st until it is closed. joined streams (accepted ones, whose
+// handler runs on this side) are also joined before the next epoch. A
+// stream that arrives after the carrier was lost is closed at once.
+func (w *carrierWork) wrap(st tunnel.Stream, joined bool) tunnel.Stream {
+	es := &epochStream{Stream: st, w: w, joined: joined}
 	w.mu.Lock()
 	if w.ended {
 		w.mu.Unlock()
@@ -38,7 +39,9 @@ func (w *carrierWork) wrap(st tunnel.Stream) tunnel.Stream {
 		return es
 	}
 	w.streams[es] = struct{}{}
-	w.wg.Add(1)
+	if joined {
+		w.wg.Add(1)
+	}
 	w.mu.Unlock()
 	return es
 }
@@ -79,8 +82,9 @@ func (w *carrierWork) join(ctx context.Context) error {
 // carrier is lost.
 type epochStream struct {
 	tunnel.Stream
-	w    *carrierWork
-	once sync.Once
+	w      *carrierWork
+	joined bool
+	once   sync.Once
 }
 
 func (s *epochStream) Close() error {
@@ -90,7 +94,7 @@ func (s *epochStream) Close() error {
 		_, tracked := s.w.streams[s]
 		delete(s.w.streams, s)
 		s.w.mu.Unlock()
-		if tracked {
+		if tracked && s.joined {
 			s.w.wg.Done()
 		}
 	})

@@ -1067,3 +1067,52 @@ func TestScreenContinuityWedgedWriterClosesTheCapturePromptly(t *testing.T) {
 		t.Fatalf("captures started = %d, want a fresh capture after the wedged one", s)
 	}
 }
+
+// Review of codex S2-6: the busy video rule watches receipts from the
+// Caller's proxy, not the local viewer. A viewer that stops reading
+// screen.sock for longer than the 4 s bound while the screen moves never
+// makes the Host declare the carrier lost.
+func TestScreenContinuityStalledLocalViewerNeverDeclaresTheCarrierLost(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-SLOWVIEW")
+	up.SetContinuous(20*time.Millisecond, 32*1024) // fills the local socket buffers
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, nil, nil,
+		screenPairParking{parking: screen.NewHostParking(5 * time.Second)})
+	conn, err := net.Dial("unix", pair.proxy.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rec, err := screen.ReadRawRecord(conn)
+	if err != nil || rec.Type != screen.RecordHello {
+		t.Fatalf("hello: type=%d err=%v", rec.Type, err)
+	}
+	if err := screen.WriteJSONRecord(conn, screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	for videos := 0; videos < 3; {
+		r, err := screen.ReadRawRecord(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Type == screen.RecordVideo {
+			videos++
+		}
+	}
+	// The viewer stops reading; the device keeps producing frames.
+	select {
+	case <-pair.hostTr.Done():
+		t.Fatalf("carrier ended while the local viewer was stalled (cause %s)", pair.hostTr.CloseReport().Cause)
+	case <-time.After(7 * time.Second):
+	}
+	// The viewer resumes and still gets fresh video.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for videos := 0; videos < 3; {
+		r, err := screen.ReadRawRecord(conn)
+		if err != nil {
+			t.Fatalf("after the stall: %v", err)
+		}
+		if r.Type == screen.RecordVideo {
+			videos++
+		}
+	}
+}

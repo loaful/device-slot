@@ -177,14 +177,16 @@ func (l *Link) workFor(c Carrier) *carrierWork {
 func (l *Link) retireWork(c Carrier) {
 	l.mu.Lock()
 	w := l.work[c]
-	delete(l.work, c)
-	if w != nil {
+	if w == nil {
+		// No stream rode c yet: leave an ended tracker, so a stream that
+		// still arrives from c is closed at once (never tracked anew).
+		w = newCarrierWork(l.ctx, 0)
+		l.work[c] = w
+	} else {
 		l.lost = append(l.lost, w)
 	}
 	l.mu.Unlock()
-	if w != nil {
-		w.reset()
-	}
+	w.reset()
 }
 
 // joinLost waits for every handler of a lost carrier to return.
@@ -546,7 +548,9 @@ func (l *Link) OpenStream(ctx context.Context) (tunnel.Stream, error) {
 	}
 	st, err := c.OpenStream(ctx)
 	if err == nil {
-		return l.workFor(c).wrap(st), nil
+		// An opened stream is reset with its carrier; it runs no handler
+		// on this side, so the Host join does not wait for it.
+		return l.workFor(c).wrap(st, false), nil
 	}
 	if l.cfg.Recover != nil && ctx.Err() == nil {
 		// A transport failure (not a typed refusal such as the stream cap)
@@ -574,7 +578,7 @@ func (l *Link) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 		c, _, changed := l.current()
 		st, err := c.AcceptStream(ctx)
 		if err == nil {
-			return l.workFor(c).wrap(st), nil
+			return l.workFor(c).wrap(st, true), nil
 		}
 		if ctx.Err() != nil {
 			return nil, err

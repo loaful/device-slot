@@ -149,6 +149,10 @@ type hxResult struct {
 	// EndAfterLoss* is each side's loss declaration -> Link end when the
 	// lease ended inside the outage (F2), with the Link's end cause.
 	EndAfterLossCaller, EndAfterLossHost time.Duration
+	// UDPSent counts every datagram offered to the fabric during the run;
+	// ChannelsAfterCut lists the relay channels opened after the cut.
+	UDPSent          int64
+	ChannelsAfterCut []string
 	EndCauseCaller, EndCauseHost         string
 	Crossings                            int  // carriers published after the activation (Caller)
 	HelloGens                            int  // distinct screen stream generations seen
@@ -1091,6 +1095,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	res.Frames = len(frameArrNS)
 	res.Crossings = int(crossings.Load())
+	res.UDPSent = router.sent[0].Load() + router.sent[1].Load()
+	if c := cutNS.Load(); c != 0 {
+		res.ChannelsAfterCut = hb.proxy.channelsAfter(c)
+	}
 	if c, r := cutNS.Load(), restoreNS.Load(); c != 0 && r != 0 {
 		if v := lossCallerNS.Load(); v != 0 {
 			res.CutDetectCaller = time.Duration(v - c)

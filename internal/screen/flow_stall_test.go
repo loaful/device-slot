@@ -1,6 +1,8 @@
 package screen
 
 import (
+	"errors"
+	"io"
 	"testing"
 	"time"
 )
@@ -28,5 +30,15 @@ func TestCreditWindowStalledForCountsOnlyAFullWindow(t *testing.T) {
 	c.OnSend(6) // full again
 	if d := c.StalledFor(time.Now().Add(time.Second)); d > 2*time.Second {
 		t.Fatalf("a window that just refilled stalled %v", d)
+	}
+}
+
+// codex S2-5: a release the writer could not write (a closed control
+// socket) did not release the device either.
+func TestReleaseRetiredReportsAFailedReleaseAsNotReleased(t *testing.T) {
+	cw := NewControlWriter(io.Discard)
+	cw.StopAccepting(errors.New("control socket closed"))
+	if cw.ReleaseRetired(7, 200*time.Millisecond) {
+		t.Fatal("ReleaseRetired reported released after the writer refused the release")
 	}
 }

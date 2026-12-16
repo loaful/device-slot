@@ -8,6 +8,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,6 +229,22 @@ func TestHarnessFailoverRows(t *testing.T) {
 				}
 				if sc.Transport == lend.TransportDirect && r.RecoveredPath != "" && r.RecoveredPath == "relay" {
 					t.Errorf("%s: a forced-direct lease recovered onto the relay", row)
+				}
+				// Forced paths hold through recovery (GrantedPath, codex
+				// S2-8): forced relay never touches UDP, and forced direct
+				// opens only encrypted ICE signaling lanes on the broker.
+				if sc.Transport == lend.TransportRelay && r.UDPSent != 0 {
+					t.Errorf("%s: forced relay sent %d UDP datagrams", row, r.UDPSent)
+				}
+				if sc.Transport == lend.TransportDirect {
+					for _, ch := range r.ChannelsAfterCut {
+						if !strings.HasPrefix(ch, "rs-") {
+							t.Errorf("%s: forced direct opened relay channel %q after the cut", row, ch)
+						}
+					}
+					if len(r.ChannelsAfterCut) == 0 {
+						t.Errorf("%s: forced direct recovery opened no signaling lane", row)
+					}
 				}
 				for _, prob := range hxFailoverProblems(row, r, *sc.Cut, mttrMax) {
 					t.Error(prob)

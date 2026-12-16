@@ -564,3 +564,51 @@ func TestLinkHostJoinsLostCarrierHandlersBeforeTheNextEpoch(t *testing.T) {
 	waitEpoch(t, caller, 2, 5*time.Second)
 	roundTrip(t, caller, host, "epoch-2")
 }
+
+// codex S2 round 2 (review of the S2-4 fix): a stream a lost carrier
+// still hands out after the Link retired it is closed at once and never
+// tracked anew, and a Host-opened stream is reset with its carrier without
+// holding the join.
+func TestLinkRetiredCarrierStreamsAreClosedAndOpenedStreamsDoNotHoldTheJoin(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 40*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// A Host-opened stream that its owner never closes.
+	accepted := make(chan tunnel.Stream, 1)
+	go func() {
+		st, err := caller.AcceptStream(ctx)
+		if err == nil {
+			accepted <- st
+		}
+	}()
+	hst, err := host.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hst.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case cst := <-accepted:
+		defer cst.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("caller never accepted the Host-opened stream")
+	}
+	sctx := hst.(interface{ Context() context.Context }).Context()
+	first := f.firstHost
+	f.bs.DisconnectAll()
+	select {
+	case <-sctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Host-opened stream's carrier context never ended")
+	}
+	// The unclosed Host-opened stream does not hold the Host back.
+	waitEpoch(t, host, 2, 15*time.Second)
+	waitEpoch(t, caller, 2, 5*time.Second)
+	// A late stream from the retired carrier is closed at once.
+	if !session.WrapRetiredForTest(host, first) {
+		t.Fatal("a stream from the retired carrier was tracked anew instead of closed")
+	}
+	roundTrip(t, caller, host, "epoch-2")
+}

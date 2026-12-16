@@ -88,6 +88,10 @@ type hxTCPProxy struct {
 	// only (F3 partial blackholes).
 	hold atomic.Pointer[hxHold]
 
+	// chans logs every relay channel a peer opened, with its hxNow.
+	chanMu sync.Mutex
+	chans  []hxChanOpen
+
 	// Host egress on relay payload channels (/v1/data with role=host and a
 	// channel other than ctl): hxNow times of every chunk read from the Host
 	// after its upgrade request, the relay twin of hxRouter.largeH2C.
@@ -208,6 +212,24 @@ func hxUpgradeChannel(head []byte) string {
 	return u.Query().Get("channel")
 }
 
+type hxChanOpen struct {
+	ns int64
+	ch string
+}
+
+// channelsAfter lists the relay channels opened after ns.
+func (p *hxTCPProxy) channelsAfter(ns int64) []string {
+	p.chanMu.Lock()
+	defer p.chanMu.Unlock()
+	var out []string
+	for _, c := range p.chans {
+		if c.ns > ns {
+			out = append(out, c.ch)
+		}
+	}
+	return out
+}
+
 // hxHold selects the relay conns a partial blackhole holds: channels with
 // one of Prefixes ("" = every channel), in both directions or only toward
 // the peers (ToPeerOnly: broker -> client).
@@ -280,6 +302,11 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channe
 					meter = hxIsHostPayloadUpgrade(buf[:n])
 					ch := hxUpgradeChannel(buf[:n])
 					channel.Store(&ch)
+					if ch != "" {
+						p.chanMu.Lock()
+						p.chans = append(p.chans, hxChanOpen{ns: hxNow(), ch: ch})
+						p.chanMu.Unlock()
+					}
 				} else if meter && n >= hxPayloadDatagramMin {
 					p.egressMu.Lock()
 					p.hostEgrNS = append(p.hostEgrNS, hxNow())

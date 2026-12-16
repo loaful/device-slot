@@ -707,7 +707,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		spliceStreams(ctx, prefetchedStream{Stream: st, pf: pf}, devStream)
 
 	case "open_reverse":
-		handleHostOpenReverse(h, st, req)
+		handleHostOpenReverse(h, ctx, st, req)
 
 	case "close_reverse":
 		handleHostCloseReverse(h, st, req)
@@ -1062,11 +1062,15 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 //     cancelled before committing, Host rolls back via CloseReverse BEFORE
 //     releasing the per-port lock so no orphaned device mapping can survive
 //     and any unconfirmed cleanup parks cleanup_pending (S1-01).
-func handleHostOpenReverse(h *HostSession, st tunnel.Stream, req rpcRequest) {
+//
+// handleHostOpenReverse runs the two-phase reverse open. ctx ends with the
+// lease's data plane or the carrier the RPC stream rides; the reverse port
+// itself is lease-scoped (portCtx).
+func handleHostOpenReverse(h *HostSession, ctx context.Context, st tunnel.Stream, req rpcRequest) {
 	unlock := lockHostPort(h, req.DevicePort)
 	defer unlock()
 
-	rpcCtx, rpcCancel := context.WithCancel(h.dataCtx)
+	rpcCtx, rpcCancel := context.WithCancel(ctx)
 	defer rpcCancel()
 
 	commitCh := make(chan bool, 1)
@@ -1104,7 +1108,7 @@ func handleHostOpenReverse(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	var committed bool
 	select {
 	case committed = <-commitCh:
-	case <-h.dataCtx.Done():
+	case <-ctx.Done():
 		_ = st.Close()
 		committed = <-commitCh
 	}

@@ -345,6 +345,18 @@ func makeVNetProvider(base transport.Net, lookupIP func(context.Context, string,
 // the production default (0) for the X5 row.
 var turnE2EHEDelay time.Duration = -1
 
+// turnE2EWantRelay runs the race with the fast loopback relay, which is
+// Host-confirmed before TURN.
+var turnE2EWantRelay bool
+
+// A relay that wins the Happy Eyeballs race frees the TURN allocation the
+// owner made for it.
+func TestTurnUDPAllocationFreedWhenRelayWins(t *testing.T) {
+	turnE2EHEDelay, turnE2EWantRelay = 0, true
+	defer func() { turnE2EHEDelay, turnE2EWantRelay = -1, false }()
+	TestTurnUDPE2EScreenADBAndAllocationFreed(t)
+}
+
 // x5RelaySetup is the X5 profile's relay WS setup time: slower than the
 // vnet TURN path (about 2.1 s), so TURN is Host-confirmed first.
 const x5RelaySetup = 2 * time.Second
@@ -530,7 +542,7 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	}
 	countingDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
 		relayDials.Add(1)
-		if turnE2EHEDelay >= 0 {
+		if turnE2EHEDelay >= 0 && !turnE2EWantRelay {
 			// X5 profile: the relay WS setup is slower than TURN (spec §13).
 			select {
 			case <-time.After(x5RelaySetup):
@@ -556,6 +568,32 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession over TURN failed: %v", err)
+	}
+	if turnE2EWantRelay {
+		// The Happy Eyeballs relay was Host-confirmed first: the TURN
+		// allocation the owner made for the race is freed with it.
+		if sess.Path() != tunnel.PathRelay {
+			_ = sess.Close()
+			t.Fatalf("caller committed path = %q, want relay (fast relay profile)", sess.Path())
+		}
+		rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{})
+		relCtx, relCancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := rs.NotifyCallerReleased(relCtx, "done"); err != nil {
+			relCancel()
+			t.Fatalf("NotifyCallerReleased over relay: %v", err)
+		}
+		relCancel()
+		_ = rs.Close()
+		if wo := <-workerCh; wo.err != nil {
+			t.Fatalf("RunWorker: %v", wo.err)
+		}
+		turnSrv.WaitActiveAllocationsZero(t, 3*time.Second)
+		if turnSrv.allocationsCreated.Load() < 1 || turnSrv.allocationsDeleted.Load() != turnSrv.allocationsCreated.Load() {
+			t.Fatalf("relay won: TURN allocations created=%d deleted=%d, want >=1 and all freed",
+				turnSrv.allocationsCreated.Load(), turnSrv.allocationsDeleted.Load())
+		}
+		t.Logf("relay won the race; %d TURN allocation(s) freed", turnSrv.allocationsDeleted.Load())
+		return
 	}
 	if sess.Path() != tunnel.PathTurnUDP {
 		_ = sess.Close()
