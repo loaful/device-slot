@@ -1,0 +1,570 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// DefaultGrace bounds how long a lease waits for a replacement carrier after
+// the first loss declaration (v0.9.0 spec §8): never past the lease deadline.
+const DefaultGrace = 30 * time.Second
+
+// Carrier is one authenticated carrier: a tunnel.Session bound to one attempt
+// that commits exactly once.
+type Carrier = *tunnel.Session
+
+// Round describes one recovery attempt handed to a RecoverFunc.
+type Round struct {
+	// RGen counts confirmed recoveries (the rendezvous generation, §8).
+	RGen uint64
+	// Unconfirmed is true when this side's last recovery ack was never
+	// confirmed by the peer: the ladder then dials RGen-1 and RGen.
+	Unconfirmed bool
+	// Attempt numbers the carriers of this lease (1 is the activation).
+	Attempt uint32
+}
+
+// RecoverFunc dials one replacement carrier (§8): an authenticated carrier
+// that has not committed yet. It is called again after an error until the
+// grace window ends, the lease ends, or Stop.
+type RecoverFunc func(ctx context.Context, round Round) (Carrier, error)
+
+// LinkConfig configures a Link.
+type LinkConfig struct {
+	// Caller is true on the borrowing side: it issues epochs and commits;
+	// the Host follows and validates (spec §6.1).
+	Caller bool
+	// Recover, when nil, makes a lost carrier end the lease (the Goal 01
+	// single-carrier behaviour).
+	Recover RecoverFunc
+	// Grace is the recovery window from the first loss declaration
+	// (DefaultGrace when zero); it never extends past LeaseDeadline.
+	Grace         time.Duration
+	LeaseDeadline func() time.Time
+	// Admit is the lease predicate (live lease, fence, no Stop) checked
+	// under the link lock right before a replacement carrier is published.
+	Admit func() error
+	// CommitTimeout bounds one recovery Commit/Ack (default 3 s).
+	CommitTimeout time.Duration
+	Now           func() time.Time
+	// OnCrossing runs once a replacement carrier was published, with the
+	// new epoch (telemetry and tests).
+	OnCrossing func(epoch uint64, path tunnel.PathKind)
+}
+
+type linkPhase int
+
+const (
+	linkActive linkPhase = iota
+	linkRecovering
+	linkEnded
+)
+
+// errReconnecting answers a new stream open while no carrier serves: it
+// fails at once and is retryable, never queued (spec §11).
+var errReconnecting = envelope.New(envelope.CodeSlotOffline, "carrier reconnecting").WithRetryable(true)
+
+// Link is the lease-scoped session over successive carriers (spec §6, §8,
+// §11). Its Done closes only when the logical session ends: Stop, a
+// terminal notice, Close, or a grace window that ran out. A lost carrier
+// resets the streams it carried; new opens fail retryable until a
+// replacement carrier committed the next epoch.
+type Link struct {
+	cfg LinkConfig
+
+	mu       sync.Mutex
+	cur      Carrier
+	attempt  uint32
+	phase    linkPhase
+	sealed   bool
+	issued   uint64 // Caller: highest epoch issued (i)
+	floor    uint64 // Host: highest epoch committed or burned (h)
+	rgen     uint64
+	unconf   bool
+	changed  chan struct{}
+	cause    tunnel.CloseCause
+	causePh  tunnel.ClosePhase
+	lossAt   time.Time
+	recovers int
+
+	// handlers re-applied to every carrier
+	onTerminal    func(tunnel.TerminalNotice)
+	onCommit      func(tunnel.PathKind, uint64) error
+	onProgress    func(tunnel.ClosePhase, uint64)
+	onDataClosed  func()
+	onTermSync    func(tunnel.TerminalNotice)
+	screenStats   func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
+	termNotice    *tunnel.TerminalNotice
+	recoverCancel context.CancelFunc
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	doneOnce      sync.Once
+	wg            sync.WaitGroup
+}
+
+var _ tunnel.LeaseLink = (*Link)(nil)
+
+// NewLink wraps the activation carrier, which committed epoch 1.
+func NewLink(first Carrier, cfg LinkConfig) *Link {
+	if cfg.Grace <= 0 {
+		cfg.Grace = DefaultGrace
+	}
+	if cfg.CommitTimeout <= 0 {
+		cfg.CommitTimeout = 3 * time.Second
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &Link{
+		cfg:     cfg,
+		cur:     first,
+		attempt: 1,
+		issued:  1,
+		floor:   1,
+		changed: make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+	}
+	l.prepare(first)
+	l.wg.Add(1)
+	go l.watch(first)
+	return l
+}
+
+// prepare installs the lease-level handlers and the Host commit guard on c.
+func (l *Link) prepare(c Carrier) {
+	l.mu.Lock()
+	onTerm, onCommit, onProg, onData := l.onTerminal, l.onCommit, l.onProgress, l.onDataClosed
+	sync, stats := l.onTermSync, l.screenStats
+	l.mu.Unlock()
+	c.SetHandlers(l.terminalSeen(onTerm), onCommit, onProg, onData)
+	if sync != nil {
+		c.SetTerminalSyncHook(sync)
+	}
+	if stats != nil {
+		c.SetScreenStats(stats)
+	}
+	if !l.cfg.Caller {
+		c.SetCommitGuard(l.guardCommit)
+	}
+}
+
+// terminalSeen records a terminal notice at the lease level before the
+// driver's handler runs: a carrier that closes after one ends the lease.
+func (l *Link) terminalSeen(next func(tunnel.TerminalNotice)) func(tunnel.TerminalNotice) {
+	return func(n tunnel.TerminalNotice) {
+		l.mu.Lock()
+		if l.termNotice == nil {
+			cp := n
+			l.termNotice = &cp
+		}
+		l.mu.Unlock()
+		if next != nil {
+			next(n)
+		}
+	}
+}
+
+// guardCommit is the Host floor check (spec §6.3): Commit(base, epoch) is
+// accepted only for epoch = base+1 above the floor, with the floor in
+// {base-1, base}; accepting advances the floor (burning base when the floor
+// was base-1). It runs under the carrier's commit lock.
+func (l *Link) guardCommit(_ tunnel.PathKind, base, epoch uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.phase == linkEnded || l.sealed {
+		return errors.New("lease ended")
+	}
+	if epoch != base+1 || epoch <= l.floor || (l.floor != base && l.floor+1 != base) {
+		return errors.New("commit outside the recovery floor")
+	}
+	if l.cfg.Admit != nil {
+		if err := l.cfg.Admit(); err != nil {
+			return err
+		}
+	}
+	l.floor = epoch
+	return nil
+}
+
+// watch waits for carrier c to end and decides between recovery and the
+// end of the lease.
+func (l *Link) watch(c Carrier) {
+	defer l.wg.Done()
+	select {
+	case <-c.Done():
+	case <-l.ctx.Done():
+		return
+	}
+	l.mu.Lock()
+	if l.cur != c || l.phase == linkEnded {
+		l.mu.Unlock()
+		return
+	}
+	terminal := l.termNotice != nil
+	if n, ok := c.TerminalNotice(); ok && !terminal {
+		cp := n
+		l.termNotice, terminal = &cp, true
+	}
+	if terminal || l.cfg.Recover == nil || l.sealed {
+		l.mu.Unlock()
+		l.end()
+		return
+	}
+	if l.phase == linkActive {
+		l.phase = linkRecovering
+		l.lossAt = l.cfg.Now()
+	}
+	lossAt := l.lossAt
+	l.mu.Unlock()
+	l.recover(lossAt)
+}
+
+// graceEnd is the end of the recovery window that started at lossAt.
+func (l *Link) graceEnd(lossAt time.Time) time.Time {
+	end := lossAt.Add(l.cfg.Grace)
+	if l.cfg.LeaseDeadline != nil {
+		if dl := l.cfg.LeaseDeadline(); !dl.IsZero() && dl.Before(end) {
+			end = dl
+		}
+	}
+	return end
+}
+
+// recover dials replacement carriers until one commits the next epoch, the
+// grace window ends, or the lease ends (spec §8).
+func (l *Link) recover(lossAt time.Time) {
+	ctx, cancel := context.WithDeadline(l.ctx, l.graceEnd(lossAt))
+	l.mu.Lock()
+	l.recoverCancel = cancel
+	l.mu.Unlock()
+	defer cancel()
+	for {
+		if ctx.Err() != nil {
+			l.mu.Lock()
+			if l.phase != linkEnded && l.cause == "" && l.ctx.Err() == nil {
+				l.cause, l.causePh = tunnel.CauseLivenessLost, tunnel.PhaseActive
+			}
+			l.mu.Unlock()
+			l.end()
+			return
+		}
+		l.mu.Lock()
+		l.attempt++
+		round := Round{RGen: l.rgen, Unconfirmed: l.unconf, Attempt: l.attempt}
+		l.mu.Unlock()
+		c, err := l.cfg.Recover(ctx, round)
+		if err != nil {
+			continue
+		}
+		if l.install(ctx, c) {
+			return
+		}
+		_ = c.Close()
+	}
+}
+
+// install commits the next epoch on c (Caller) or waits for the Caller's
+// Commit on it (Host), then publishes c as the serving carrier.
+func (l *Link) install(ctx context.Context, c Carrier) bool {
+	l.prepare(c)
+	cctx, cancel := context.WithTimeout(ctx, l.cfg.CommitTimeout)
+	defer cancel()
+	if l.cfg.Caller {
+		l.mu.Lock()
+		base := l.issued
+		l.issued++ // issued before sending: never rolls back (§6.3)
+		epoch := l.issued
+		l.mu.Unlock()
+		if err := c.SendCommitFrom(cctx, c.Path(), base, epoch); err != nil {
+			return false
+		}
+	} else if _, _, err := c.WaitCommit(cctx); err != nil {
+		return false
+	}
+	_, epoch, ok := c.Committed()
+	if !ok {
+		return false
+	}
+	l.mu.Lock()
+	if l.phase == linkEnded || l.sealed {
+		l.mu.Unlock()
+		return false
+	}
+	if l.cfg.Admit != nil {
+		if err := l.cfg.Admit(); err != nil {
+			l.mu.Unlock()
+			return false
+		}
+	}
+	old := l.cur
+	l.cur = c
+	l.phase = linkActive
+	l.rgen++
+	l.unconf = !l.cfg.Caller // the Host's ack is confirmed by later Caller traffic
+	l.recovers++
+	ch := l.changed
+	l.changed = make(chan struct{})
+	l.mu.Unlock()
+	close(ch)
+	if old != nil && old != c {
+		_ = old.Close()
+	}
+	l.wg.Add(1)
+	go l.watch(c)
+	if l.cfg.OnCrossing != nil {
+		l.cfg.OnCrossing(epoch, c.Path())
+	}
+	return true
+}
+
+// end ends the logical session once.
+func (l *Link) end() {
+	l.doneOnce.Do(func() {
+		l.mu.Lock()
+		l.phase = linkEnded
+		cur := l.cur
+		if l.recoverCancel != nil {
+			l.recoverCancel()
+		}
+		ch := l.changed
+		l.changed = make(chan struct{})
+		l.mu.Unlock()
+		l.cancel()
+		close(ch)
+		if cur != nil {
+			_ = cur.Close()
+		}
+		close(l.done)
+	})
+}
+
+// current returns the serving carrier and whether it serves now.
+func (l *Link) current() (Carrier, bool, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.cur, l.phase == linkActive, l.changed
+}
+
+// Epoch is the committed epoch of the serving carrier.
+func (l *Link) Epoch() uint64 {
+	c, _, _ := l.current()
+	_, e, _ := c.Committed()
+	return e
+}
+
+// CarrierChanged closes when a replacement carrier is published or the
+// lease ends (screen.CarrierNotifier).
+func (l *Link) CarrierChanged() <-chan struct{} {
+	_, _, ch := l.current()
+	return ch
+}
+
+// Recoveries counts published replacement carriers.
+func (l *Link) Recoveries() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.recovers
+}
+
+// OpenStream opens a data stream on the serving carrier; while none serves
+// it fails at once, retryable.
+func (l *Link) OpenStream(ctx context.Context) (tunnel.Stream, error) {
+	c, live, _ := l.current()
+	if !live {
+		select {
+		case <-l.done:
+			return nil, envelope.New(envelope.CodeLeaseExpired, "lease ended")
+		default:
+		}
+		return nil, errReconnecting
+	}
+	return c.OpenStream(ctx)
+}
+
+// AcceptStream accepts the next inbound data stream across carriers: a lost
+// carrier's error is absorbed until the lease ends.
+func (l *Link) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
+	for {
+		c, _, changed := l.current()
+		st, err := c.AcceptStream(ctx)
+		if err == nil {
+			return st, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		select {
+		case <-l.done:
+			return nil, err
+		default:
+		}
+		if nc, _, _ := l.current(); nc != c {
+			continue
+		}
+		select {
+		case <-changed:
+		case <-l.done:
+			return nil, err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// Done closes when the logical session ended.
+func (l *Link) Done() <-chan struct{} { return l.done }
+
+// Close ends the lease and closes the serving carrier.
+func (l *Link) Close() error {
+	l.end()
+	l.wg.Wait()
+	return nil
+}
+
+// Seal stops every future carrier publication (Owner Stop, revoke): a
+// recovery in flight can no longer install a carrier.
+func (l *Link) Seal() {
+	l.mu.Lock()
+	l.sealed = true
+	cancel := l.recoverCancel
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (l *Link) Path() tunnel.PathKind {
+	c, _, _ := l.current()
+	return c.Path()
+}
+
+func (l *Link) Committed() (tunnel.PathKind, uint64, bool) {
+	c, _, _ := l.current()
+	return c.Committed()
+}
+
+func (l *Link) ScreenMux() tunnel.ScreenStreamMux {
+	c, live, _ := l.current()
+	if !live {
+		return nil
+	}
+	return c.ScreenMux()
+}
+
+func (l *Link) OpenCtlScreenConn(gen uint32) (tunnel.ScreenConn, error) {
+	c, live, _ := l.current()
+	if !live {
+		return nil, errReconnecting
+	}
+	return c.OpenCtlScreenConn(gen)
+}
+
+// CloseDataLane aborts the serving carrier's data streams and seals the
+// link: it is the data-plane barrier (Owner Stop, revoke, teardown).
+func (l *Link) CloseDataLane() error {
+	l.Seal()
+	c, _, _ := l.current()
+	return c.CloseDataLane()
+}
+
+func (l *Link) SetHandlers(onTerminal func(tunnel.TerminalNotice), onCommit func(tunnel.PathKind, uint64) error, onProgress func(tunnel.ClosePhase, uint64), onDataLaneClosed func()) {
+	l.mu.Lock()
+	if onTerminal != nil {
+		l.onTerminal = onTerminal
+	}
+	if onCommit != nil {
+		l.onCommit = onCommit
+	}
+	if onProgress != nil {
+		l.onProgress = onProgress
+	}
+	if onDataLaneClosed != nil {
+		l.onDataClosed = onDataLaneClosed
+	}
+	onTerm := l.onTerminal
+	c := l.cur
+	l.mu.Unlock()
+	c.SetHandlers(l.terminalSeen(onTerm), onCommit, onProgress, onDataLaneClosed)
+}
+
+func (l *Link) SetTerminalSyncHook(fn func(tunnel.TerminalNotice)) {
+	l.mu.Lock()
+	l.onTermSync = fn
+	c := l.cur
+	l.mu.Unlock()
+	c.SetTerminalSyncHook(fn)
+}
+
+func (l *Link) SetScreenStats(fn func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)) {
+	l.mu.Lock()
+	l.screenStats = fn
+	c := l.cur
+	l.mu.Unlock()
+	c.SetScreenStats(fn)
+}
+
+func (l *Link) TerminalNotice() (tunnel.TerminalNotice, bool) {
+	l.mu.Lock()
+	n := l.termNotice
+	c := l.cur
+	l.mu.Unlock()
+	if n != nil {
+		return *n, true
+	}
+	return c.TerminalNotice()
+}
+
+// SendTerminal sends a terminal RPC on the serving carrier; during a
+// recovery it waits for the replacement carrier within ctx.
+func (l *Link) SendTerminal(ctx context.Context, op string, cause tunnel.CloseCause) error {
+	for {
+		c, live, changed := l.current()
+		if live {
+			return c.SendTerminal(ctx, op, cause)
+		}
+		select {
+		case <-changed:
+		case <-l.done:
+			return envelope.New(envelope.CodeLeaseExpired, "lease ended")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (l *Link) RecordCause(cause tunnel.CloseCause, phase tunnel.ClosePhase) {
+	l.mu.Lock()
+	if l.cause == "" {
+		l.cause, l.causePh = cause, phase
+	}
+	c := l.cur
+	l.mu.Unlock()
+	c.RecordCause(cause, phase)
+}
+
+// CloseReport is the serving (or last) carrier's report, with the cause the
+// lease recorded (a grace window that ran out is liveness_lost).
+func (l *Link) CloseReport() tunnel.CloseReport {
+	l.mu.Lock()
+	c, cause, ph := l.cur, l.cause, l.causePh
+	l.mu.Unlock()
+	rep := c.CloseReport()
+	if cause != "" {
+		rep.Cause, rep.Phase = cause, ph
+	}
+	return rep
+}
+
+func (l *Link) LocalAttribution() *tunnel.PathAttribution {
+	c, _, _ := l.current()
+	return c.LocalAttribution()
+}
