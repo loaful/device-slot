@@ -655,18 +655,18 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 
 	var (
-		callerMu     sync.Mutex
-		deliveries   []hxDelivery
-		frameArrNS   []int64
+		callerMu   sync.Mutex
+		deliveries []hxDelivery
+		frameArrNS []int64
 		// freshNS is the first frame after the restore that the device
 		// emitted after the restore under the generation current at its
 		// receipt; probeNS is when the frame executing the post-restore
 		// probe tap arrived (codex S2-10).
 		freshNS, probeNS int64
-		pressureDone = make(chan struct{})
-		pressureOnce sync.Once
-		tapSent      = map[uint64]int64{}
-		tapLat       []time.Duration
+		pressureDone     = make(chan struct{})
+		pressureOnce     sync.Once
+		tapSent          = map[uint64]int64{}
+		tapLat           []time.Duration
 	)
 	deliver := func(emitNS int64, frame bool) {
 		callerMu.Lock()
