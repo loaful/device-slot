@@ -183,6 +183,7 @@ type hxResult struct {
 	// Governor rows: the impairment onset (hxNow), every governor action,
 	// and each received frame's arrival and device emit times.
 	ImpairNS      int64
+	CrossNS       int64 // the Caller's first crossing (hxNow)
 	Gov           []hxGovAction
 	FrameArrNS    []int64
 	FrameEmitNS   []int64
@@ -484,7 +485,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	var endCallerCause, endHostCause atomic.Value
 	var crossings atomic.Int32
 	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
-	var impairNS atomic.Int64
+	var impairNS, crossNS atomic.Int64
 	var govMu sync.Mutex
 	var gov []hxGovAction
 	governorObserver = func(a session.Action) {
@@ -493,7 +494,20 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		govMu.Unlock()
 	}
 	governorSiblingCapture = sc.SiblingCapture
-	defer func() { governorObserver, governorSiblingCapture = nil, false }()
+	var bins []string
+	governorBinObserver = func(cand bool, path tunnel.PathKind, b session.Bin) {
+		govMu.Lock()
+		bins = append(bins, fmt.Sprintf("%.1f cand=%t %s rtt=%s loss=%.2f/%t miss=%d", float64(hxNow())/1e9, cand, path, b.MedianRTT.Round(time.Millisecond), b.Loss, b.LossValid, b.Misses))
+		govMu.Unlock()
+	}
+	defer func() {
+		governorObserver, governorBinObserver, governorSiblingCapture = nil, nil, false
+		if os.Getenv("HX_DEBUG_GOV") != "" {
+			for _, l := range bins {
+				t.Log(l)
+			}
+		}
+	}()
 	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
 		now := hxNow()
 		switch {
@@ -503,6 +517,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			lossHostNS.CompareAndSwap(0, now)
 		case ev.Kind == "crossing" && ev.Caller:
 			crossings.Add(1)
+			crossNS.CompareAndSwap(0, now)
 			recoveredPath.Store(string(ev.Path))
 		case ev.Kind == "end" && ev.Caller:
 			if endCallerNS.CompareAndSwap(0, now) {
@@ -1161,6 +1176,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res.Frames = len(frameArrNS)
 	res.Crossings = int(crossings.Load())
 	res.ImpairNS = impairNS.Load()
+	res.CrossNS = crossNS.Load()
 	govMu.Lock()
 	res.Gov = append([]hxGovAction(nil), gov...)
 	govMu.Unlock()

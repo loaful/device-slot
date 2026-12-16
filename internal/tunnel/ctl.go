@@ -41,6 +41,11 @@ const (
 	CtlTypeEchoAck  = "echo_ack"
 	CtlTypePrepare  = "prepare"
 	CtlTypeScreenTx = "screen_tx"
+	// CtlTypePathStats is the Host's cumulative QUIC packets sent (Bytes)
+	// and lost (DataRXSeq) on this carrier, at 4 Hz: the Host
+	// sends the bulk of a lease's packets, so the Caller's bin loss covers
+	// both directions.
+	CtlTypePathStats = "path_stats"
 )
 
 // CtlMessage is a bounded, typed control-lane record carried 1:1 over the
@@ -263,6 +268,11 @@ func validateCtlMessage(msg CtlMessage) error {
 		if !msg.Path.Valid() || msg.Attempt == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||
 			msg.Epoch != 0 || msg.Bytes != 0 || msg.DataRXSeq != 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl prepare message")
+		}
+	case CtlTypePathStats:
+		if msg.Bytes == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 || msg.Attempt != 0 ||
+			msg.Path != "" || msg.Epoch != 0 || msg.Gen != 0 || msg.Phase != "" {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl path_stats message")
 		}
 	case CtlTypeScreenTx:
 		if msg.Gen == 0 || msg.Bytes == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||

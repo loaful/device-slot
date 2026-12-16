@@ -1,0 +1,248 @@
+package cli
+
+import (
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/session"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// Governor rows (v0.9.0 spec §9, §13 D1-D3, U1) on the hermetic harness:
+// auto mode on direct_lan (or relay first for U1), impairing the UDP
+// fabric without an outage. Without the two-encoder spike the cross-tier
+// capture gate is closed: a voluntary direct -> relay degrade or relay ->
+// direct upgrade is refused and counted while the current path keeps
+// serving, and a measured media stall still crosses. The "open" rows open
+// the gate by test injection to exercise the commit path.
+
+const hxImpairOnset = 3 * time.Second
+
+// hxGovernorScenario returns the row's scenario and, for U1 rows, where
+// the UDP opening time (hxNow) is stored.
+func hxGovernorScenario(row string, seed int64) (hxScenario, *atomic.Int64) {
+	opened := new(atomic.Int64)
+	sc := hxScenario{
+		Name:          row,
+		Broker:        hxPathProfile{RTT: 40 * time.Millisecond},
+		UDP:           hxProfileLAN,
+		LAN:           true,
+		Rights:        lend.RightsDebug,
+		Seed:          seed,
+		FrameInterval: 33 * time.Millisecond,
+	}
+	impair := func(d time.Duration) *hxImpairPlan { return &hxImpairPlan{After: hxImpairOnset, For: d} }
+	switch row {
+	case "D1loss10": // below the 15% threshold: no candidate
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Drop = hxDropCounted(2, 20)
+	case "D1loss15": // at the threshold: measured bins straddle 15% (recorded)
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Drop = hxDropCounted(3, 20)
+	case "D1loss20": // above, gate closed: refused and counted
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Drop = hxDropCounted(4, 20)
+	case "D1loss25": // above, gate closed
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Drop = hxDropCounted(5, 20)
+	case "D1loss25open": // above, gate opened: degrade commits
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Drop = hxDropCounted(5, 20)
+		sc.SiblingCapture = true
+	case "D1rtt250": // +250 ms RTT, gate closed
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Extra = 125 * time.Millisecond
+	case "D1rtt250open": // +250 ms RTT, gate opened
+		sc.Impair = impair(8 * time.Second)
+		sc.Impair.Extra = 125 * time.Millisecond
+		sc.SiblingCapture = true
+	case "D2": // datagrams > 400 B dropped: video stalls, ctl healthy
+		sc.Impair = impair(10 * time.Second)
+		sc.Impair.Drop = hxDropLarger(400)
+	case "D3": // spurious reordering on QUIC
+		sc.Impair = impair(20 * time.Second)
+		sc.Impair.Reorder = &hxReorder{P: 0.05, By: 30 * time.Millisecond}
+	case "U1": // relay first, UDP opens at 20 s, gate closed
+		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
+	case "U1open": // relay first, UDP opens at 20 s, gate opened
+		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
+		sc.SiblingCapture = true
+	default:
+		panic("unknown row " + row)
+	}
+	if sc.Impair != nil {
+		sc.Window = sc.Impair.After + sc.Impair.For + 6*time.Second
+	} else {
+		sc.Window = 45 * time.Second
+	}
+	return sc, opened
+}
+
+func (r hxResult) govFirst(kind session.ActionKind) (hxGovAction, bool) {
+	for _, a := range r.Gov {
+		if a.Kind == kind {
+			return a, true
+		}
+	}
+	return hxGovAction{}, false
+}
+
+func (r hxResult) govCount(kind session.ActionKind) int {
+	n := 0
+	for _, a := range r.Gov {
+		if a.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// freshAfter is the arrival of the first frame the device emitted after ns.
+func (r hxResult) freshAfter(ns int64) int64 {
+	for i, e := range r.FrameEmitNS {
+		if e > ns {
+			return r.FrameArrNS[i]
+		}
+	}
+	return 0
+}
+
+func hxSince(from, to int64) time.Duration {
+	if from == 0 || to == 0 {
+		return 0
+	}
+	return time.Duration(to - from)
+}
+
+func TestHarnessGovernorRows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("harness rows need full lend flows")
+	}
+	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | shells after | owner cause |\n|---|---|---|---|---|---|---|---|---|")
+	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1open"}
+	for _, row := range rows {
+		t.Run(row, func(t *testing.T) {
+			n := hxRuns(1, 10)
+			for i := 0; i < n; i++ {
+				sc, opened := hxGovernorScenario(row, hxSeed(i))
+				r := runHX(t, sc)
+				start, _ := r.govFirst(session.ActStartCandidate)
+				decision, decided := r.govFirst(session.ActCommit)
+				if !decided {
+					decision, decided = r.govFirst(session.ActSuppressed)
+				}
+				onset := r.ImpairNS
+				if onset == 0 {
+					onset = opened.Load() // U1 rows: the UDP opening
+				}
+				desc := "-"
+				if decided {
+					desc = string(decision.Kind) + " " + string(decision.Switch) + " " + string(decision.Path)
+					if decision.Reason != "" {
+						desc += " (" + string(decision.Reason) + ")"
+					}
+				}
+				fresh := time.Duration(0)
+				if decided && decision.Kind == session.ActCommit {
+					fresh = hxSince(onset, r.freshAfter(decision.At))
+				}
+				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %d/%d | %s |", row, r.Path,
+					hxMS(hxSince(onset, start.At)), hxMS(hxSince(onset, decision.At)), desc, r.Crossings,
+					hxMS(fresh), r.PostShellOK, r.PostShellTried, r.OwnerCause))
+				for _, p := range hxGovernorProblems(row, sc, r, onset, start, decision, decided) {
+					t.Error(p)
+				}
+			}
+		})
+	}
+}
+
+func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, start, decision hxGovAction, decided bool) []string {
+	var p []string
+	add := func(format string, a ...any) { p = append(p, row+": "+fmt.Sprintf(format, a...)) }
+	if !r.Committed {
+		add("never committed (caller err %q)", r.CallerErr)
+		return p
+	}
+	if r.CallerExitCode != 0 || r.OwnerCause != lend.CauseCallerReleased {
+		add("lease did not survive: caller exit %d, owner cause %q", r.CallerExitCode, r.OwnerCause)
+	}
+	commits := r.govCount(session.ActCommit)
+	suppressed := r.govCount(session.ActSuppressed)
+	switch row {
+	case "D1loss10", "D3":
+		if r.govCount(session.ActStartCandidate) != 0 || commits != 0 || suppressed != 0 || r.Crossings != 0 {
+			add("want no governor activity: %d candidates, %d commits, %d suppressed, %d crossings",
+				r.govCount(session.ActStartCandidate), commits, suppressed, r.Crossings)
+		}
+	case "D1loss15":
+		// At the threshold the measured loss straddles 15% bin to bin:
+		// whatever the governor decides, the gate keeps the path serving.
+		if commits != 0 || r.Crossings != 0 {
+			add("at the threshold: %d commits, %d crossings, want none (gate closed)", commits, r.Crossings)
+		}
+	case "D1loss20", "D1loss25", "D1rtt250":
+		// Refused once per episode, the current path keeps serving.
+		if suppressed != 1 || decision.Reason != session.SuppressCrossTier || commits != 0 || r.Crossings != 0 {
+			add("want one cross-tier refusal and no crossing: %d suppressed (%q), %d commits, %d crossings",
+				suppressed, decision.Reason, commits, r.Crossings)
+		}
+		if d := hxSince(onset, decision.At); !decided || d > 5*time.Second {
+			add("degrade decision %v after onset, want <= 5 s", d)
+		}
+		if r.Path != string(tunnel.PathDirectLAN) {
+			add("epoch 1 on %q, want direct_lan", r.Path)
+		}
+	case "D1loss25open", "D1rtt250open":
+		if commits != 1 || decision.Switch != session.SwitchDegrade || decision.Path != tunnel.PathRelay || r.Crossings != 1 {
+			add("want one relay degrade: %d commits (%q to %q), %d crossings", commits, decision.Switch, decision.Path, r.Crossings)
+		}
+		if d := hxSince(onset, decision.At); !decided || d > 5*time.Second {
+			add("degrade %v after onset, want <= 5 s", d)
+		}
+		if r.freshAfter(decision.At) == 0 {
+			add("no fresh frame after the degrade")
+		}
+	case "D2":
+		if d := hxSince(onset, start.At); start.At == 0 || d > 1800*time.Millisecond+hxGovTick {
+			add("candidate started %v after onset, want by +1.8 s", d)
+		}
+		// A recovery: the prepared candidate crosses either by the stall
+		// commit or as the replacement of the carrier the watchdog lost.
+		if r.Crossings != 1 {
+			add("crossings = %d, want exactly 1", r.Crossings)
+		}
+		if d := hxSince(onset, r.CrossNS); r.CrossNS == 0 || d > 4500*time.Millisecond {
+			add("crossing %v after onset, want by +4.5 s", d)
+		}
+		if d := hxSince(onset, r.freshAfter(r.CrossNS)); r.freshAfter(r.CrossNS) == 0 || d > 5500*time.Millisecond {
+			add("first fresh frame %v after onset, want by +5.5 s", d)
+		}
+	case "U1":
+		if r.Path != string(tunnel.PathRelay) || r.Crossings != 0 || commits != 0 {
+			add("want relay serving throughout: path %q, %d crossings, %d commits", r.Path, r.Crossings, commits)
+		}
+		if decision.Kind != session.ActSuppressed || decision.Switch != session.SwitchUpgrade || decision.Reason != session.SuppressCrossTier {
+			add("want a qualified upgrade refused at the cross-tier gate, got %+v", decision)
+		}
+	case "U1open":
+		if commits != 1 || decision.Switch != session.SwitchUpgrade || r.Crossings != 1 {
+			add("want one upgrade: %d commits (%q), %d crossings", commits, decision.Switch, r.Crossings)
+		}
+		if decision.Path == tunnel.PathRelay {
+			add("upgraded onto relay")
+		}
+		// First trial on late ICE, then every 15 s: qualification (3 bins)
+		// within one trial period after the opening.
+		if d := hxSince(onset, decision.At); d <= 0 || d > 20*time.Second {
+			add("upgrade %v after UDP opened, want within 20 s", d)
+		}
+	}
+	return p
+}
+
+// hxGovTick is the governor's evaluation cadence (one echo interval).
+const hxGovTick = session.GovEchoInterval

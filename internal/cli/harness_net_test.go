@@ -584,10 +584,18 @@ func (hxTimeoutErr) Temporary() bool { return true }
 // fabric saw (ICE starts at t=0 of the race), then passes everything (X4:
 // late ICE).
 func hxDropUDPUntil(d time.Duration) hxDropFunc {
+	return hxDropUDPUntilMark(d, nil)
+}
+
+// hxDropUDPUntilMark is hxDropUDPUntil that stores the opening time
+// (hxNow) in opened.
+func hxDropUDPUntilMark(d time.Duration, opened *atomic.Int64) hxDropFunc {
 	var first atomic.Int64
 	return func(*hxRouter, hxDir, []byte) bool {
 		now := hxNow()
-		first.CompareAndSwap(0, now)
+		if first.CompareAndSwap(0, now) && opened != nil {
+			opened.Store(now + int64(d))
+		}
 		return time.Duration(now-first.Load()) < d
 	}
 }
@@ -609,6 +617,19 @@ func hxDropRandom(p float64, seed int64) hxDropFunc {
 		mu.Lock()
 		defer mu.Unlock()
 		return rng.Float64() < p
+	}
+}
+
+// hxDropCounted drops k of every n QUIC datagrams per direction, spread
+// evenly (an exact loss fraction for the threshold rows).
+func hxDropCounted(k, n int) hxDropFunc {
+	var count [2]atomic.Int64
+	return func(_ *hxRouter, dir hxDir, payload []byte) bool {
+		if hxIsSTUN(payload) {
+			return false
+		}
+		i := int(count[dir].Add(1)-1) % n
+		return i*k%n < k
 	}
 }
 

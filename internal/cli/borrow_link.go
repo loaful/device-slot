@@ -105,7 +105,7 @@ var governorSiblingCapture = false
 
 // startCallerGovernor runs the Caller's governor over l for the lease;
 // stall is the screen proxy's media-stall clock (nil without a screen).
-func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, stall func() time.Time) <-chan session.GovernorReport {
+func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, stall func() (time.Time, bool)) <-chan session.GovernorReport {
 	out := make(chan session.GovernorReport, 1)
 	paths := governedPaths(mode, haveDirect)
 	if len(paths) < 2 {
@@ -118,16 +118,21 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 		out <- session.RunGovernor(ctx, l, session.GovernorRun{
 			Paths:          paths,
 			SiblingCapture: governorSiblingCapture,
-			Stall:          stall,
+			Media:          stall,
 			UpgradeOnStart: upgrade,
 			OnAction:       governorObserver,
+			OnBin:          governorBinObserver,
 		})
 	}()
 	return out
 }
 
-// governorObserver observes governor actions (tests).
-var governorObserver func(session.Action)
+// governorObserver and governorBinObserver observe governor actions and
+// bins (tests).
+var (
+	governorObserver    func(session.Action)
+	governorBinObserver func(candidate bool, path tunnel.PathKind, b session.Bin)
+)
 
 // effectiveTransport is the lease's negotiated transport mode.
 func effectiveTransport(forced lend.TransportMode, grant *lend.Grant) lend.TransportMode {

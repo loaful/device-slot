@@ -1113,10 +1113,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	// Health governance (v0.9.0 spec §9): the governor ends with the Link.
-	var stall func() time.Time
+	var stall func() (time.Time, bool)
 	if screenProxy != nil {
 		proxy := screenProxy
-		stall = proxy.StallSince
+		stall = proxy.Media
 		callerTr.SetNoteHandler(func(n tunnel.Note) {
 			if n.Type == tunnel.CtlTypeScreenTx {
 				proxy.NoteHostSent(n.Gen, n.Sent)

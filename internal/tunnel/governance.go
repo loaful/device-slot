@@ -21,6 +21,9 @@ type PathStats struct {
 	PacketsLost uint64
 	SmoothedRTT time.Duration
 	OK          bool
+	// PeerSent and PeerLost are the Host's last reported counters on the
+	// Caller (path_stats); zero on the Host.
+	PeerSent, PeerLost uint64
 }
 
 // Note is a governance note delivered to the note handler.
@@ -50,6 +53,29 @@ func (s *Session) SetPathStats(fn func() PathStats) {
 	s.handlerMu.Lock()
 	s.pathStats = fn
 	s.handlerMu.Unlock()
+	if !s.isClient && fn != nil {
+		go s.reportPathStats(fn)
+	}
+}
+
+// pathStatsInterval is the Host's path_stats cadence.
+const pathStatsInterval = 250 * time.Millisecond
+
+// reportPathStats sends the Host's cumulative QUIC counters to the Caller
+// until the carrier ends.
+func (s *Session) reportPathStats(fn func() PathStats) {
+	t := time.NewTicker(pathStatsInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+			if st := fn(); st.OK && st.PacketsSent > 0 {
+				s.enqueueCtl(CtlMessage{Type: CtlTypePathStats, Bytes: st.PacketsSent, DataRXSeq: st.PacketsLost})
+			}
+		}
+	}
 }
 
 // PathStats returns the carrier's transport stats (OK false on relay).
@@ -63,7 +89,12 @@ func (s *Session) PathStats() PathStats {
 	if fn == nil {
 		return PathStats{}
 	}
-	return fn()
+	st := fn()
+	if s.isClient {
+		// The other direction: the Host's last reported counters.
+		st.PeerSent, st.PeerLost = s.peerSent.Load(), s.peerLost.Load()
+	}
+	return st
 }
 
 // SetNoteHandler installs the receiver of governance notes.

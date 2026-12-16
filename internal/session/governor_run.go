@@ -16,9 +16,13 @@ type GovernorRun struct {
 	Paths []tunnel.PathKind
 	// SiblingCapture opens the cross-tier capture gate (see GovernorConfig).
 	SiblingCapture bool
-	// Stall returns the media-stall clock (zero: not stalled); nil when
-	// the lease carries no screen.
-	Stall func() time.Time
+	// Media returns the time of the last complete frame and whether the
+	// Host confirmed frames the Caller has not received (owed); nil when
+	// the lease carries no screen. The stall clock starts at the last
+	// complete frame when frames are owed, or when the carrier went quiet
+	// (no echo answered for GovEchoMiss) while video was flowing: a
+	// screen_tx lost with the frames cannot hide the stall.
+	Media func() (lastFrame time.Time, owed bool)
 	// InputAck returns the median discrete input -> ack latency and the
 	// input count since the last call; nil when unknown.
 	InputAck func() (time.Duration, int)
@@ -29,6 +33,8 @@ type GovernorRun struct {
 	Now func() time.Time
 	// OnAction observes every governor action (telemetry and tests).
 	OnAction func(Action)
+	// OnBin observes every 1 s bin of the active path and the candidate.
+	OnBin func(candidate bool, path tunnel.PathKind, b Bin)
 }
 
 // GovernorReport is the runner's zero-secret outcome.
@@ -43,6 +49,7 @@ type GovernorReport struct {
 // echoSampler collects one path's echoes for the current 1 s bin.
 type echoSampler struct {
 	mu     sync.Mutex
+	lastOK time.Time // the last answered echo's send time
 	rtts   []time.Duration
 	misses int
 	sent   int
@@ -50,7 +57,7 @@ type echoSampler struct {
 	have   bool
 }
 
-func (e *echoSampler) record(rtt time.Duration, ok bool) {
+func (e *echoSampler) record(at time.Time, rtt time.Duration, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.sent++
@@ -58,7 +65,32 @@ func (e *echoSampler) record(rtt time.Duration, ok bool) {
 		e.misses++
 		return
 	}
+	if at.After(e.lastOK) {
+		e.lastOK = at
+	}
 	e.rtts = append(e.rtts, rtt)
+}
+
+func (e *echoSampler) answeredAt() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastOK
+}
+
+// stallSince is the media-stall clock (zero: not stalled).
+func stallSince(now, lastFrame time.Time, owed bool, lastEcho time.Time) time.Time {
+	if lastFrame.IsZero() {
+		return time.Time{}
+	}
+	if owed {
+		return lastFrame
+	}
+	// Quiet carrier: video flowed within a second of the last answered
+	// echo, and nothing has answered since.
+	if !lastEcho.IsZero() && now.Sub(lastEcho) >= GovEchoMiss && !lastFrame.Before(lastEcho.Add(-time.Second)) {
+		return lastFrame
+	}
+	return time.Time{}
 }
 
 // bin closes the current bin of c.
@@ -78,7 +110,19 @@ func (e *echoSampler) bin(at time.Time, c Carrier) Bin {
 	switch {
 	case st.OK:
 		if e.have {
-			b.Loss, b.LossValid = LossFraction(e.stats.PacketsLost, st.PacketsLost, e.stats.PacketsSent, st.PacketsSent)
+			// Per direction, the worse one: the Caller sends mostly
+			// ack-only packets, which QUIC never declares lost, so its own
+			// fraction understates loss; the Host's video packets carry it.
+			l1, ok1 := LossFraction(e.stats.PacketsLost, st.PacketsLost, e.stats.PacketsSent, st.PacketsSent)
+			l2, ok2 := LossFraction(e.stats.PeerLost, st.PeerLost, e.stats.PeerSent, st.PeerSent)
+			switch {
+			case ok1 && ok2:
+				b.Loss, b.LossValid = max(l1, l2), true
+			case ok1:
+				b.Loss, b.LossValid = l1, true
+			case ok2:
+				b.Loss, b.LossValid = l2, true
+			}
 		}
 		e.stats, e.have = st, true
 	case sent >= 3:
@@ -144,8 +188,9 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 		if c := r.candidate(); c != nil {
 			r.probe(ctx, c, r.candS)
 		}
-		if cfg.Stall != nil {
-			g.MediaStall(cfg.Stall())
+		if cfg.Media != nil {
+			lf, owed := cfg.Media()
+			g.MediaStall(stallSince(now, lf, owed, r.activeS.answeredAt()))
 		}
 		n++
 		if n%4 != 0 {
@@ -156,9 +201,16 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 		if cfg.InputAck != nil {
 			ab.InputAck, ab.Inputs = cfg.InputAck()
 		}
+		if cfg.OnBin != nil {
+			cfg.OnBin(false, r.active.Path(), ab)
+		}
 		r.apply(ctx, g.ObserveActive(ab))
 		if c := r.candidate(); c != nil {
-			r.apply(ctx, g.ObserveCandidate(r.candS.bin(now, c), ab))
+			cb := r.candS.bin(now, c)
+			if cfg.OnBin != nil {
+				cfg.OnBin(true, c.Path(), cb)
+			}
+			r.apply(ctx, g.ObserveCandidate(cb, ab))
 		}
 		if m := g.LedgerCount(now); m > r.maxLedger {
 			r.maxLedger = m
@@ -192,11 +244,12 @@ func (r *govRunner) candidate() Carrier {
 
 // probe sends one echo on c without blocking the tick.
 func (r *govRunner) probe(ctx context.Context, c Carrier, s *echoSampler) {
+	sent := r.cfg.Now()
 	go func() {
 		ectx, cancel := context.WithTimeout(ctx, 2*GovEchoMiss)
 		defer cancel()
 		rtt, err := c.Echo(ectx)
-		s.record(rtt, err == nil)
+		s.record(sent, rtt, err == nil)
 	}()
 }
 

@@ -582,6 +582,7 @@ type Session struct {
 	onNote              func(Note)
 	pathStats           func() PathStats
 	echoes              echoWaiters
+	peerSent, peerLost  atomic.Uint64
 	onDataLaneClosed    func()
 	onPeerAttribution   func(PathAttribution)
 	screenStatsProvider func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
@@ -1789,6 +1790,12 @@ func (s *Session) ctlReadLoop() {
 			// ignored.
 			if !s.isClient {
 				s.deliverNote(Note{Type: CtlTypePrepare, Path: msg.Path, Seq: msg.Attempt})
+			}
+
+		case CtlTypePathStats:
+			if s.isClient {
+				s.peerSent.Store(msg.Bytes)
+				s.peerLost.Store(msg.DataRXSeq)
 			}
 
 		case CtlTypeScreenTx:

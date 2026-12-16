@@ -1650,14 +1650,14 @@ func (p *RemoteProxy) NoteHostSent(gen uint32, seq uint64) {
 	}
 }
 
-// StallSince is the media-stall clock (spec §9): the time of the last
-// complete frame while the Host has confirmed frames this side has not
-// received; zero when the picture is not stalled.
-func (p *RemoteProxy) StallSince() time.Time {
+// Media feeds the media-stall clock (spec §9): the time of the last
+// complete frame, and whether the Host confirmed frames this side has not
+// received (owed); zero without a remote screen.
+func (p *RemoteProxy) Media() (lastFrame time.Time, owed bool) {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
-	if p.lane == nil || !p.remoteStream || p.hostSent <= p.rxSeq {
-		return time.Time{}
+	if p.lane == nil || !p.remoteStream {
+		return time.Time{}, false
 	}
-	return p.lastVideoAt
+	return p.lastVideoAt, p.hostSent > p.rxSeq
 }

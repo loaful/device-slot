@@ -481,3 +481,32 @@ func TestGovernorP1bFlappingStaysInTheLedger(t *testing.T) {
 		})
 	}
 }
+
+// The stall clock starts at the last complete frame when frames are owed,
+// or when the carrier went quiet while video flowed (screen_tx lost with
+// the frames); an idle screen with live echoes is not a stall.
+func TestStallSince(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	frame := t0
+	cases := []struct {
+		name     string
+		now      time.Time
+		owed     bool
+		lastEcho time.Time
+		want     time.Time
+	}{
+		{"owed", t0.Add(2 * time.Second), true, t0.Add(2 * time.Second), frame},
+		{"idle screen, echoes live", t0.Add(5 * time.Second), false, t0.Add(5 * time.Second), time.Time{}},
+		{"quiet carrier while video flowed", t0.Add(2 * time.Second), false, t0.Add(200 * time.Millisecond), frame},
+		{"quiet only briefly", t0.Add(500 * time.Millisecond), false, t0.Add(100 * time.Millisecond), time.Time{}},
+		{"quiet long after the screen idled", t0.Add(10 * time.Second), false, t0.Add(5 * time.Second), time.Time{}},
+	}
+	for _, c := range cases {
+		if got := stallSince(c.now, frame, c.owed, c.lastEcho); !got.Equal(c.want) {
+			t.Errorf("%s: stall since %v, want %v", c.name, got, c.want)
+		}
+	}
+	if got := stallSince(t0, time.Time{}, true, t0); !got.IsZero() {
+		t.Errorf("no frame yet: %v, want zero", got)
+	}
+}
