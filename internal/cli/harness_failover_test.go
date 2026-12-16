@@ -55,9 +55,11 @@ func hxFailoverScenario(row string, seed int64) hxScenario {
 	case "F3data": // the activation data lane only
 		sc.Transport, sc.Cut = lend.TransportRelay, cut(6*time.Second)
 		sc.Cut.Hold = &hxHold{Prefixes: []string{"d1"}}
-	case "F3oneway": // every channel, broker -> peers only
+	case "F3oneway": // every channel, broker -> Host only
 		sc.Transport, sc.Cut = lend.TransportRelay, cut(6*time.Second)
-		sc.Cut.Hold = &hxHold{Prefixes: []string{""}, ToPeerOnly: true}
+		// Broker -> Host only: Caller -> Host is lost end to end while
+		// Host -> Caller keeps flowing (codex S2-15).
+		sc.Cut.Hold = &hxHold{Prefixes: []string{""}, ToPeerOnly: true, Role: "host"}
 	case "F1direct5": // forced direct: recovery over ICE signaled on the ladder
 		sc.Transport = lend.TransportDirect
 		sc.UDP, sc.LAN = hxProfileLAN, true
@@ -226,6 +228,14 @@ func TestHarnessFailoverRows(t *testing.T) {
 				mttrMax := hxRelayMTTRMax
 				if r.RecoveredPath != "" && r.RecoveredPath != "relay" {
 					mttrMax = hxDirectMTTRMax
+				}
+				if row == "F3oneway" {
+					// One end-to-end direction only (codex S2-15): nothing
+					// reaches the Host, while Host -> Caller keeps flowing,
+					// and both peers still declare the carrier lost.
+					if r.CutToHost != 0 || r.CutToCaller == 0 {
+						t.Errorf("%s: during the cut %d bytes reached the Host (want 0) and %d the Caller (want > 0)", row, r.CutToHost, r.CutToCaller)
+					}
 				}
 				if sc.Transport == lend.TransportDirect && r.RecoveredPath != "" && r.RecoveredPath == "relay" {
 					t.Errorf("%s: a forced-direct lease recovered onto the relay", row)
