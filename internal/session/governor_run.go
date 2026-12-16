@@ -125,7 +125,7 @@ func stallSince(now, lastFrame time.Time, owed bool, lastEcho time.Time) time.Ti
 // bin closes the current bin of c.
 func (e *echoSampler) bin(at time.Time, st tunnel.PathStats) Bin {
 	var rtts, late []time.Duration
-	misses := 0
+	misses, pending := 0, 0
 	e.mu.Lock()
 	keep := e.probes[:0]
 	for _, p := range e.probes {
@@ -142,13 +142,16 @@ func (e *echoSampler) bin(at time.Time, st tunnel.PathStats) Bin {
 			late = append(late, max(GovEchoMiss, d))
 		default:
 			keep = append(keep, p) // still young: the next bin
+			if p.sent.Before(at) {
+				pending++
+			}
 		}
 	}
 	clear(e.probes[len(keep):])
 	e.probes = keep
 	e.mu.Unlock()
 	sent := len(rtts) + misses
-	b := Bin{At: at, Misses: misses, Samples: sent}
+	b := Bin{At: at, Misses: misses, Samples: sent, Pending: pending}
 	if len(rtts) > 0 {
 		slices.Sort(rtts)
 		b.MedianRTT = rtts[len(rtts)/2]

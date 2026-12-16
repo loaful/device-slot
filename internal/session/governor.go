@@ -106,6 +106,10 @@ type Bin struct {
 	// SRTT is the carrier's QUIC smoothed RTT at the bin's close (zero on
 	// relay, whose severe RTT is the ctl echo median).
 	SRTT time.Duration
+	// Pending counts this second's echoes, sent before At, that were still
+	// unresolved at the close: they resolve into a later bin, so the
+	// second is incomplete (codex S3-3).
+	Pending int
 }
 
 // LossFraction derives one bin's QUIC loss from two stats snapshots:
@@ -223,6 +227,7 @@ type Governor struct {
 	pending       *govPending              // a commit the runner has not reported
 	downSkip      map[tunnel.PathKind]bool // degrade targets failed this episode
 	candUnhealthy int
+	candUndecided bool // the last candidate bin was an incomplete second
 	iceReady      bool
 	iceSignaled   bool // ICEReady ran: its first trial was due at once
 	nextTrial     time.Time
@@ -463,6 +468,14 @@ func (g *Governor) observeCandidate(c, inc Bin) {
 		g.candHealthy, g.candQual, g.candClean = 0, 0, time.Time{}
 		return
 	}
+	if c.Pending > 0 {
+		// An incomplete second: an echo sent in it may still miss, and
+		// that miss lands in a later bin. It neither qualifies nor resets,
+		// and no voluntary Commit is decided on it (codex S3-3).
+		g.candUndecided = true
+		return
+	}
+	g.candUndecided = false
 	clean := c.Misses == 0 && !(c.LossValid && c.Loss >= govBadLoss) && c.MedianRTT < govBadRTT
 	if !clean {
 		g.candClean = time.Time{}
@@ -603,7 +616,7 @@ func (g *Governor) tickDegrade(t time.Time, stalled bool) {
 		kind = SwitchStall
 	case sev:
 		kind = SwitchSevere
-	case g.badRun >= govSwitchBad && g.candHealthy >= govCandHealthy:
+	case g.badRun >= govSwitchBad && g.candHealthy >= govCandHealthy && !g.candUndecided:
 		kind = SwitchDegrade
 	}
 	if kind == "" || (g.suppressed && kind.Voluntary()) {
@@ -637,7 +650,7 @@ func (g *Governor) tickUpgrade(t time.Time) {
 		bound += govRequalifyClean
 	}
 	clean := !requal || (!g.candClean.IsZero() && t.Sub(g.candClean) >= govRequalifyClean)
-	if g.candQual >= govQualifyBins && clean {
+	if g.candQual >= govQualifyBins && clean && !g.candUndecided {
 		g.commit(t, SwitchUpgrade)
 		return
 	}
@@ -648,7 +661,7 @@ func (g *Governor) tickUpgrade(t time.Time) {
 }
 
 func (g *Governor) startCandidate(t time.Time, p tunnel.PathKind, kind SwitchKind) {
-	g.cand, g.candKind, g.candReady, g.candSince = p, kind, false, t
+	g.cand, g.candKind, g.candReady, g.candSince, g.candUndecided = p, kind, false, t, false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
 	g.candUnhealthy = 0
 	g.out = append(g.out, Action{Kind: ActStartCandidate, At: t, Path: p, Switch: kind})
@@ -663,7 +676,7 @@ func (g *Governor) stopCandidate(t time.Time) {
 }
 
 func (g *Governor) clearCandidate() {
-	g.cand, g.candKind, g.candReady = "", "", false
+	g.cand, g.candKind, g.candReady, g.candUndecided = "", "", false, false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
 	g.candUnhealthy = 0
 }

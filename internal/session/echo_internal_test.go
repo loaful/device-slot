@@ -52,3 +52,49 @@ func TestEchoSamplerCarriesLateDelayAndSmoothedRTT(t *testing.T) {
 		t.Fatalf("bin SRTT = %v, want the carrier's smoothed RTT", b.SRTT)
 	}
 }
+
+// codex S3-3 follow-up: the fourth candidate echo of the third qualifying
+// second is still unresolved when that second's bin closes, and later
+// misses. The incomplete second must not complete the qualification: no
+// upgrade Commit on it, and the miss resets the count in the next bin.
+func TestGovernorIncompleteCandidateSecondNeverQualifies(t *testing.T) {
+	g := NewGovernor(GovernorConfig{Active: tunnel.PathRelay, Paths: []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathRelay}, SiblingCapture: true})
+	var acts []Action
+	acts = append(acts, g.ICEReady(at(0))...)
+	acts = append(acts, g.Tick(at(0.1))...)
+	acts = append(acts, g.CandidateReady(at(0.2), tunnel.PathDirectLAN)...)
+	cand, inc := &echoSampler{}, &echoSampler{}
+	var held *echoProbe
+	for sec := 1; sec <= 4; sec++ {
+		end := at(float64(sec))
+		for i := 0; i < 4; i++ {
+			sent := end.Add(-time.Second + time.Duration(i)*250*time.Millisecond)
+			inc.finish(inc.start(sent), 100*time.Millisecond, true)
+			p := cand.start(sent)
+			if sec == 3 && i == 3 {
+				held = p // the fourth echo of the third second: still in flight
+				continue
+			}
+			cand.finish(p, 2*time.Millisecond, true)
+		}
+		cb := cand.bin(end, tunnel.PathStats{})
+		ib := inc.bin(end, tunnel.PathStats{})
+		if sec == 3 && cb.Pending != 1 {
+			t.Fatalf("second 3 candidate bin = %+v, want one pending echo", cb)
+		}
+		step := g.Observe(ib, &cb)
+		for _, tk := range []float64{0.25, 0.5, 0.75} {
+			step = append(step, g.Tick(end.Add(time.Duration(tk*float64(time.Second))))...)
+		}
+		for _, a := range step {
+			if a.Kind == ActCommit {
+				t.Fatalf("second %d: committed %+v on an incomplete qualification (held echo outcome unknown)", sec, a)
+			}
+		}
+		acts = append(acts, step...)
+		if sec == 3 {
+			cand.finish(held, 0, false) // it misses
+		}
+	}
+	_ = acts
+}
