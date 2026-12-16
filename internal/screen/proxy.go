@@ -63,6 +63,8 @@ type RemoteProxy struct {
 	cfg   RemoteProxyConfig
 	nowFn func() time.Time
 
+	relayPacer proxyPacer // the relay lane's aggregate continuous-input clock (spec §14)
+
 	openMu       sync.Mutex
 	laneMu       sync.Mutex
 	lane         *tunnel.ScreenLane
@@ -1519,15 +1521,56 @@ func isProxyContinuous(it proxyItem) bool {
 	return it.kind == proxyItemInput && ContinuousInput(&it.in)
 }
 
-// popPaced is pop, except that a MOVE or scroll at the head waits until
-// notBefore while nothing else is queued behind it: a discrete event (or
-// a move of another pointer) behind it releases it at once, so pacing
-// never delays a DOWN/UP/KEY/TEXT.
-func (q *proxyInputQueue) popPaced(ctx context.Context, notBefore time.Time, now func() time.Time) (proxyItem, bool) {
+// proxyPacer is the relay lane's one continuous-input clock (spec §14):
+// every local connection's sender claims its MOVE/SCROLL slot from it, so
+// the carrier carries <= 20 Hz of continuous input in aggregate.
+type proxyPacer struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// claim takes the next continuous slot at now (zero) or reports how long
+// until it is free; force takes it at once (a discrete event is waiting
+// behind the move, and pacing never delays a discrete event).
+func (pc *proxyPacer) claim(now time.Time, force bool) time.Duration {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if !force && !pc.last.IsZero() {
+		if wait := pc.last.Add(proxyRelayContinuousGap).Sub(now); wait > 0 {
+			return wait
+		}
+	}
+	pc.last = now
+	return 0
+}
+
+// popPaced is pop, except that with a pacer (relay) a MOVE or scroll at the
+// head goes out only once it claims the pacer's slot. A discrete event
+// (DOWN/UP/KEY/TEXT, an echo) queued behind it releases it at once, so
+// pacing never delays a discrete event; a continuous event behind it never
+// does. Eligibility is rechecked on every wake, including an arrival at an
+// empty queue.
+func (q *proxyInputQueue) popPaced(ctx context.Context, pacer *proxyPacer, now func() time.Time) (proxyItem, bool) {
 	for {
 		q.mu.Lock()
-		if len(q.items) > 0 && isProxyContinuous(q.items[0]) {
-			if wait := notBefore.Sub(now()); wait > 0 && !slices.ContainsFunc(q.items[1:], func(it proxyItem) bool { return it.kind != proxyItemCoalesced }) {
+		if len(q.items) == 0 {
+			closed := q.closed
+			q.mu.Unlock()
+			if closed {
+				return proxyItem{}, false
+			}
+			select {
+			case <-q.wake:
+			case <-ctx.Done():
+				return proxyItem{}, false
+			}
+			continue
+		}
+		if pacer != nil && isProxyContinuous(q.items[0]) {
+			discrete := slices.ContainsFunc(q.items[1:], func(it proxyItem) bool {
+				return it.kind != proxyItemCoalesced && !isProxyContinuous(it)
+			})
+			if wait := pacer.claim(now(), discrete); wait > 0 {
 				q.mu.Unlock()
 				t := time.NewTimer(wait)
 				select {
@@ -1541,8 +1584,12 @@ func (q *proxyInputQueue) popPaced(ctx context.Context, notBefore time.Time, now
 				continue
 			}
 		}
+		it := q.items[0]
+		q.items[0] = proxyItem{}
+		q.items = q.items[1:]
 		q.mu.Unlock()
-		return q.pop(ctx)
+		signalProxyQueue(q.space)
+		return it, true
 	}
 }
 
@@ -1580,18 +1627,14 @@ func interruptedAck(gen uint64) *AckMessage {
 // answered as interrupted and never written (spec §11).
 func runProxyInputSender(p *RemoteProxy, q *proxyInputQueue, inflight chan<- proxyInflight) {
 	defer close(inflight)
-	var lastContinuous time.Time
 	for {
-		var notBefore time.Time
-		if lane, _ := p.currentLane(); lane != nil && lane.IsRelay() && !lastContinuous.IsZero() {
-			notBefore = lastContinuous.Add(proxyRelayContinuousGap)
+		var pacer *proxyPacer
+		if lane, _ := p.currentLane(); lane != nil && lane.IsRelay() {
+			pacer = &p.relayPacer
 		}
-		it, ok := q.popPaced(p.ctx, notBefore, p.nowFn)
+		it, ok := q.popPaced(p.ctx, pacer, p.nowFn)
 		if !ok {
 			return
-		}
-		if isProxyContinuous(it) {
-			lastContinuous = p.nowFn()
 		}
 		var fl proxyInflight
 		switch it.kind {

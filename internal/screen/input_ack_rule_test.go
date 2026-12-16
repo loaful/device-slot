@@ -3,6 +3,8 @@ package screen
 import (
 	"bytes"
 	"context"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -136,12 +138,12 @@ func TestProxyInputQueueRelayPacesMovesAndNeverDelaysDiscrete(t *testing.T) {
 	move := func(id uint64, x int32) proxyItem {
 		return proxyItem{kind: proxyItemInput, origID: id, gen: 1, in: InputMessage{Op: "touch", Action: "move", PointerID: 1, X: x, Epoch: 1}}
 	}
+	pacer := &proxyPacer{last: time.Now()} // a move just went out
 	if err := q.push(ctx, move(1, 10)); err != nil {
 		t.Fatal(err)
 	}
-	notBefore := time.Now().Add(proxyRelayContinuousGap)
 	start := time.Now()
-	got, ok := q.popPaced(ctx, notBefore, time.Now)
+	got, ok := q.popPaced(ctx, pacer, time.Now)
 	if !ok || got.origID != 1 {
 		t.Fatalf("popPaced = %+v %t", got, ok)
 	}
@@ -149,12 +151,12 @@ func TestProxyInputQueueRelayPacesMovesAndNeverDelaysDiscrete(t *testing.T) {
 		t.Fatalf("a move was released after %v, want >= %v (<= 20 Hz)", d, proxyRelayContinuousGap)
 	}
 
-	// A move held for pacing, then a DOWN behind it: both go out at once.
+	// A move held for pacing, then an UP behind it: both go out at once.
 	_ = q.push(ctx, move(2, 20))
 	_ = q.push(ctx, proxyItem{kind: proxyItemInput, origID: 3, gen: 1, in: InputMessage{Op: "touch", Action: "up", PointerID: 1, Epoch: 1}})
 	start = time.Now()
-	a, _ := q.popPaced(ctx, time.Now().Add(time.Second), time.Now)
-	b, _ := q.popPaced(ctx, time.Now().Add(time.Second), time.Now)
+	a, _ := q.popPaced(ctx, pacer, time.Now)
+	b, _ := q.popPaced(ctx, pacer, time.Now)
 	if a.origID != 2 || b.origID != 3 {
 		t.Fatalf("order = %d, %d; want 2, 3", a.origID, b.origID)
 	}
@@ -168,12 +170,83 @@ func TestProxyInputQueueRelayPacesMovesAndNeverDelaysDiscrete(t *testing.T) {
 	_ = q.push(ctx, move(6, 50))
 	var sent []uint64
 	for i := 0; i < 3; i++ {
-		it, _ := q.popPaced(ctx, time.Time{}, time.Now)
+		it, _ := q.popPaced(ctx, nil, time.Now)
 		if it.kind != proxyItemCoalesced {
 			sent = append(sent, it.origID)
 		}
 	}
 	if len(sent) != 1 || sent[0] != 6 {
 		t.Fatalf("sent moves %v, want only the newest [6]", sent)
+	}
+}
+
+// Spec §14: the relay pacing holds for a move that arrives at an empty
+// queue (the sender was already waiting), and for the carrier as a whole:
+// two local connections dragging at once share one <= 20 Hz clock, and a
+// move of another pointer never releases a paced one (codex-02 S3).
+func TestProxyRelayPacingHoldsForArrivalsAndAcrossLocals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	move := func(id uint64, ptr int64) proxyItem {
+		return proxyItem{kind: proxyItemInput, origID: id, gen: 1, in: InputMessage{Op: "touch", Action: "move", PointerID: ptr, Epoch: 1}}
+	}
+	const tol = 5 * time.Millisecond
+
+	// An arrival at an empty queue.
+	t0 := time.Now()
+	pacer := &proxyPacer{last: t0}
+	q := newProxyInputQueue()
+	popped := make(chan time.Time, 1)
+	go func() {
+		if _, ok := q.popPaced(ctx, pacer, time.Now); ok {
+			popped <- time.Now()
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = q.push(ctx, move(1, 1))
+	if at := <-popped; at.Sub(t0) < proxyRelayContinuousGap-tol {
+		t.Fatalf("a move arriving at an empty queue went out %v after the previous one, want >= %v", at.Sub(t0), proxyRelayContinuousGap)
+	}
+
+	// Two local connections, each dragging two pointers every 5 ms.
+	pacer = &proxyPacer{}
+	var mu sync.Mutex
+	var sent []time.Time
+	var wg sync.WaitGroup
+	for l := 0; l < 2; l++ {
+		lq := newProxyInputQueue()
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for {
+				it, ok := lq.popPaced(ctx, pacer, time.Now)
+				if !ok {
+					return
+				}
+				if it.kind != proxyItemCoalesced {
+					mu.Lock()
+					sent = append(sent, time.Now())
+					mu.Unlock()
+				}
+			}
+		}()
+		go func(l int) {
+			defer wg.Done()
+			defer lq.close()
+			for i := 0; i < 100; i++ {
+				_ = lq.push(ctx, move(uint64(i), int64(2*l+i%2)))
+				time.Sleep(5 * time.Millisecond)
+			}
+		}(l)
+	}
+	wg.Wait()
+	slices.SortFunc(sent, func(a, b time.Time) int { return a.Compare(b) })
+	for i := 1; i < len(sent); i++ {
+		if d := sent[i].Sub(sent[i-1]); d < proxyRelayContinuousGap-tol {
+			t.Fatalf("continuous inputs %d and %d went out %v apart across two locals, want >= %v (<= 20 Hz per carrier)", i-1, i, d, proxyRelayContinuousGap)
+		}
+	}
+	if len(sent) < 5 {
+		t.Fatalf("only %d moves went out", len(sent))
 	}
 }
