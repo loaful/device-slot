@@ -78,6 +78,31 @@ type hxScenario struct {
 
 	// Cut, when non-nil, blackholes every path mid-lease (failover rows).
 	Cut *hxCutPlan
+	// Impair, when non-nil, impairs the UDP fabric mid-lease without an
+	// outage (governor rows D1-D3).
+	Impair *hxImpairPlan
+	// SiblingCapture opens the governor's cross-tier capture gate for the
+	// run (test injection; the shipped default is closed).
+	SiblingCapture bool
+}
+
+// hxImpairPlan impairs the direct path After the first video frame, For a
+// while, then restores it: an extra drop predicate, extra one-way delay,
+// and reordering (a fraction of datagrams delayed past later ones).
+type hxImpairPlan struct {
+	After, For time.Duration
+	Drop       hxDropFunc
+	Extra      time.Duration
+	Reorder    *hxReorder
+}
+
+// hxGovAction is one governor action seen in a run (hxNow clock).
+type hxGovAction struct {
+	At     int64
+	Kind   session.ActionKind
+	Path   tunnel.PathKind
+	Switch session.SwitchKind
+	Reason session.Suppression
 }
 
 // hxCutPlan blackholes the broker path and the UDP fabric After the first
@@ -155,6 +180,12 @@ type hxResult struct {
 	ChannelsAfterCut             []string
 	EndCauseCaller, EndCauseHost string
 	Crossings                    int  // carriers published after the activation (Caller)
+	// Governor rows: the impairment onset (hxNow), every governor action,
+	// and each received frame's arrival and device emit times.
+	ImpairNS    int64
+	Gov         []hxGovAction
+	FrameArrNS  []int64
+	FrameEmitNS []int64
 	HelloGens                    int  // distinct screen stream generations seen
 	LeaseSurvived                bool // the Caller hold stayed active through the cut
 	// The ADB stream open across the cut: whether it ended (EOF or error)
@@ -453,6 +484,16 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	var endCallerCause, endHostCause atomic.Value
 	var crossings atomic.Int32
 	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
+	var impairNS atomic.Int64
+	var govMu sync.Mutex
+	var gov []hxGovAction
+	governorObserver = func(a session.Action) {
+		govMu.Lock()
+		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason})
+		govMu.Unlock()
+	}
+	governorSiblingCapture = sc.SiblingCapture
+	defer func() { governorObserver, governorSiblingCapture = nil, false }()
 	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
 		now := hxNow()
 		switch {
@@ -666,6 +707,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		callerMu   sync.Mutex
 		deliveries []hxDelivery
 		frameArrNS []int64
+		frameEmit  []int64
 		// freshNS is the first frame after the restore that the device
 		// emitted after the restore under the generation current at its
 		// receipt; probeNS is when the frame executing the post-restore
@@ -790,6 +832,11 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						tap, emitNS, ok := hxParseMarker(vf.AnnexB)
 						callerMu.Lock()
 						frameArrNS = append(frameArrNS, now)
+						if ok {
+							frameEmit = append(frameEmit, emitNS)
+						} else {
+							frameEmit = append(frameEmit, 0)
+						}
 						if r := restoreNS.Load(); r != 0 && freshNS == 0 && ok && emitNS > r && hello.StreamGen == *curGen.Load() {
 							freshNS = now
 						}
@@ -827,6 +874,24 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			case <-time.After(15 * time.Second):
 			}
 			var cutWG sync.WaitGroup
+			if sc.Impair != nil && firstFrameNS.Load() != 0 {
+				cutWG.Add(1)
+				go func() {
+					defer cutWG.Done()
+					time.Sleep(sc.Impair.After)
+					impairNS.Store(hxNow())
+					base, extra := sc.Drop, sc.Impair.Drop
+					router.setDrop(func(r *hxRouter, dir hxDir, p []byte) bool {
+						return base != nil && base(r, dir, p) || extra != nil && extra(r, dir, p)
+					})
+					router.extra.Store(int64(sc.Impair.Extra))
+					router.reorder.Store(sc.Impair.Reorder)
+					time.Sleep(sc.Impair.For)
+					router.setDrop(sc.Drop)
+					router.extra.Store(0)
+					router.reorder.Store(nil)
+				}()
+			}
 			if sc.Cut != nil && firstFrameNS.Load() != 0 {
 				cutWG.Add(1)
 				go func() {
@@ -1095,6 +1160,14 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	res.Frames = len(frameArrNS)
 	res.Crossings = int(crossings.Load())
+	res.ImpairNS = impairNS.Load()
+	govMu.Lock()
+	res.Gov = append([]hxGovAction(nil), gov...)
+	govMu.Unlock()
+	callerMu.Lock()
+	res.FrameArrNS = append([]int64(nil), frameArrNS...)
+	res.FrameEmitNS = append([]int64(nil), frameEmit...)
+	callerMu.Unlock()
 	res.UDPSent = router.sent[0].Load() + router.sent[1].Load()
 	if c := cutNS.Load(); c != 0 {
 		res.ChannelsAfterCut = hb.proxy.channelsAfter(c)

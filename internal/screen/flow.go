@@ -169,6 +169,13 @@ func (c *CreditWindow) OnSend(seq uint64) {
 	}
 }
 
+// LastSent is the highest video sequence sent.
+func (c *CreditWindow) LastSent() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSentSeq
+}
+
 // StalledFor reports how long the video direction has been busy without
 // progress: the window is full, and it has been full and uncredited for
 // the returned duration (0 when frames can still be sent). A static screen

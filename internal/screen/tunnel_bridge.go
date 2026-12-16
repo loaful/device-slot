@@ -466,6 +466,7 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 			defer writerWG.Done()
 			tick := time.NewTicker(screenBusyCheck)
 			defer tick.Stop()
+			var reported uint64
 			for {
 				select {
 				case <-laneCtx.Done():
@@ -474,6 +475,12 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 					p.subMu.Lock()
 					sub := p.activeSub
 					p.subMu.Unlock()
+					if sub != nil && lane.OnSent != nil {
+						if seq := sub.credits.LastSent(); seq > reported {
+							reported = seq
+							lane.OnSent(seq)
+						}
+					}
 					if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
 						lane.OnStalled()
 						laneCancel()

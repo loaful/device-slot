@@ -537,6 +537,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		_ = carrierClose()
 		return failResult(err)
 	}
+	sess.SetPathStats(quicPathStats(qConn))
 
 	cleanupOnErr = false
 	return &lend.DirectResult{Session: sess, Attribution: rec.pathAttribution()}, nil
@@ -782,6 +783,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 		_ = carrierClose()
 		return failResult(err)
 	}
+	sess.SetPathStats(quicPathStats(qConn))
 
 	cleanupOnErr = false
 	return &lend.DirectResult{Session: sess, Attribution: rec.pathAttribution()}, nil
@@ -1969,4 +1971,13 @@ func classifyLaneHandshakeError(
 		return rec.fallbackError(FailureICEPairAborted, sanitizeQUICError(err))
 	}
 	return rec.fallbackError(FailureLaneHandshakeFailed, sanitizeQUICError(err))
+}
+
+// quicPathStats is the governor's loss source on a direct carrier (v0.9.0
+// spec §9): cumulative packets sent and lost plus the smoothed RTT.
+func quicPathStats(c *quic.Conn) func() tunnel.PathStats {
+	return func() tunnel.PathStats {
+		st := c.ConnectionStats()
+		return tunnel.PathStats{PacketsSent: st.PacketsSent, PacketsLost: st.PacketsLost, SmoothedRTT: st.SmoothedRTT, OK: true}
+	}
 }

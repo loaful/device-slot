@@ -408,6 +408,14 @@ func (h *HostSession) quiesceForBarrier() {
 
 // declareCarrierLost ends the serving carrier as lost when a direction
 // outside the data mux stalled (spec §9).
+// noteScreenSent confirms sent video to the Caller's media-stall clock
+// over the serving carrier's ctl (spec §9).
+func (h *HostSession) noteScreenSent(gen uint32, seq uint64) {
+	if t, ok := h.session.(interface{ SendScreenTx(uint32, uint64) }); ok {
+		t.SendScreenTx(gen, seq)
+	}
+}
+
 func (h *HostSession) declareCarrierLost() {
 	switch t := h.session.(type) {
 	case interface{ DeclareCarrierLost() }:
@@ -1021,6 +1029,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			VideoBitRate: bitRate,
 			OnStalled:    h.declareCarrierLost,
 		}
+		lane.OnSent = func(seq uint64) { h.noteScreenSent(gen, seq) }
 
 		h.stateMu.Lock()
 		closed := h.closed || h.dataClosed

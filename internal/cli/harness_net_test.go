@@ -96,6 +96,10 @@ type hxRouter struct {
 	wg        sync.WaitGroup
 
 	drop atomic.Pointer[hxDropFunc]
+	// extra adds one-way delay (ns); reorder delays a fraction of datagrams
+	// past later ones (governor rows).
+	extra   atomic.Int64
+	reorder atomic.Pointer[hxReorder]
 
 	// Observability (zero-secret counters).
 	sent          [2]atomic.Int64
@@ -259,7 +263,20 @@ func (r *hxRouter) send(from, to *net.UDPAddr, payload []byte) {
 	if p.Jitter > 0 {
 		jit = time.Duration(r.rng.Int63n(int64(2*p.Jitter))) - p.Jitter
 	}
-	at := start.Add(p.OneWay + jit)
+	at := start.Add(p.OneWay + jit + time.Duration(r.extra.Load()))
+	if ro := r.reorder.Load(); ro != nil && quic && r.rng.Float64() < ro.P {
+		// Delivered after datagrams sent later: reordering, not loss.
+		time.AfterFunc(time.Until(at.Add(ro.By)), func() {
+			select {
+			case <-r.closed:
+			default:
+				if dst.deliver(pkt) {
+					r.quicDelivered[dir].Add(1)
+				}
+			}
+		})
+		return
+	}
 	// Jitter never reorders: delivery times are monotonic per direction, as
 	// on a single bottleneck queue (spec §13 profiles are RTT/jitter, not
 	// reordering; QUIC would read reordering as loss). Timestamp assignment
@@ -573,6 +590,32 @@ func hxDropUDPUntil(d time.Duration) hxDropFunc {
 		first.CompareAndSwap(0, now)
 		return time.Duration(now-first.Load()) < d
 	}
+}
+
+// hxReorder delays fraction P of QUIC datagrams by By past later ones.
+type hxReorder struct {
+	P  float64
+	By time.Duration
+}
+
+// hxDropRandom drops fraction p of QUIC datagrams in both directions.
+func hxDropRandom(p float64, seed int64) hxDropFunc {
+	var mu sync.Mutex
+	rng := rand.New(rand.NewSource(seed))
+	return func(_ *hxRouter, _ hxDir, payload []byte) bool {
+		if hxIsSTUN(payload) {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return rng.Float64() < p
+	}
+}
+
+// hxDropLarger drops every QUIC datagram larger than n bytes (D2:
+// size-dependent loss; ctl stays healthy).
+func hxDropLarger(n int) hxDropFunc {
+	return func(_ *hxRouter, _ hxDir, payload []byte) bool { return !hxIsSTUN(payload) && len(payload) > n }
 }
 
 // hxDropAllUDP blocks every datagram (X2: UDP blocked, no IPv6/TURN).

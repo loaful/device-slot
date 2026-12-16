@@ -73,6 +73,12 @@ type RemoteProxy struct {
 	resyncPending bool
 	pacer         *CreditPacer
 	lastResync    time.Time
+	// Media-stall clock (spec §9): the highest video sequence received on
+	// the current lane, when its last complete frame arrived, and the
+	// highest sequence the Host confirmed it sent on that lane.
+	rxSeq       uint64
+	lastVideoAt time.Time
+	hostSent    uint64
 	// suspended: the screen lane was lost with the lease alive; a single
 	// reconnect loop is running and every local connection stays open.
 	suspended  bool
@@ -376,6 +382,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	p.hello, p.hasHello, p.remoteStream = hello, true, false
 	p.streamGen = gen
 	p.pacer = NewCreditPacer(p.nowFn)
+	p.rxSeq, p.hostSent, p.lastVideoAt = 0, 0, p.nowFn()
 	p.wg.Add(2)
 	go readProxyRemoteLoop(p, lane, lane.Video, lctx, true)
 	go runProxyCreditPacer(p, lane, lctx)
@@ -856,6 +863,12 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			if !p.isCurrentLane(lane) {
 				return
 			}
+			p.laneMu.Lock()
+			if p.lane == lane {
+				p.rxSeq = max(p.rxSeq, vf.Seq)
+				p.lastVideoAt = p.nowFn()
+			}
+			p.laneMu.Unlock()
 			delivered, dropped := fanoutProxyStreamRecord(p, rec)
 			if dropped {
 				p.laneMu.Lock()
@@ -1625,4 +1638,26 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 			return ctx.Err()
 		}
 	}
+}
+
+// NoteHostSent records the Host's confirmation that it wrote video up to
+// seq on screen lane gen (a screen_tx note).
+func (p *RemoteProxy) NoteHostSent(gen uint32, seq uint64) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.lane != nil && p.lane.Gen == gen && seq > p.hostSent {
+		p.hostSent = seq
+	}
+}
+
+// StallSince is the media-stall clock (spec §9): the time of the last
+// complete frame while the Host has confirmed frames this side has not
+// received; zero when the picture is not stalled.
+func (p *RemoteProxy) StallSince() time.Time {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if p.lane == nil || !p.remoteStream || p.hostSent <= p.rxSeq {
+		return time.Time{}
+	}
+	return p.lastVideoAt
 }

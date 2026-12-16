@@ -64,9 +64,70 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 			Params:   lend.CallerRecoveryParams(p.neg),
 		}.Dial(ctx, r.RGens(), nil)
 	}
-	cfg.Recover = callerRecoverFor(effectiveTransport(p.forced, p.grant), p.direct != nil, relay, direct)
+	mode := effectiveTransport(p.forced, p.grant)
+	cfg.Recover = callerRecoverFor(mode, p.direct != nil, relay, direct)
+	if len(governedPaths(mode, p.direct != nil)) > 1 {
+		cfg.Candidate = func(ctx context.Context, r session.Round, path tunnel.PathKind) (session.Carrier, error) {
+			rr := ladder()
+			rr.Names = tunnel.CandidateNames(r.Candidate)
+			if path == tunnel.PathRelay {
+				return rr.Dial(ctx, r.RGens())
+			}
+			return lend.DirectRecovery{
+				Ladder:   rr,
+				Provider: p.direct,
+				Params:   lend.CallerRecoveryParams(p.neg),
+			}.Dial(ctx, r.RGens(), nil)
+		}
+	}
 	return session.NewLink(first, cfg)
 }
+
+// governedPaths are the paths the governor may move between (v0.9.0 spec
+// §9): auto with a direct provider spans direct and relay; forced direct
+// stays within the direct tier (direct_p2p -> direct_lan); forced relay
+// and a lease without a direct provider have nothing to govern. TURN is
+// reached only through ICE inside a direct-class candidate.
+func governedPaths(mode lend.TransportMode, haveDirect bool) []tunnel.PathKind {
+	switch {
+	case !haveDirect || mode == lend.TransportRelay:
+		return nil
+	case mode == lend.TransportDirect:
+		return []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathDirectP2P}
+	}
+	return []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathDirectP2P, tunnel.PathRelay}
+}
+
+// governorSiblingCapture opens the cross-tier capture gate. It stays false
+// until the two-encoder real-hardware spike passed (Goal 02 BOUNDARIES):
+// voluntary cross-tier cuts are refused and counted. Tests set it.
+var governorSiblingCapture = false
+
+// startCallerGovernor runs the Caller's governor over l for the lease;
+// stall is the screen proxy's media-stall clock (nil without a screen).
+func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, stall func() time.Time) <-chan session.GovernorReport {
+	out := make(chan session.GovernorReport, 1)
+	paths := governedPaths(mode, haveDirect)
+	if len(paths) < 2 {
+		close(out)
+		return out
+	}
+	cur := l.Current()
+	upgrade := cur != nil && cur.Path() == tunnel.PathRelay
+	go func() {
+		out <- session.RunGovernor(ctx, l, session.GovernorRun{
+			Paths:          paths,
+			SiblingCapture: governorSiblingCapture,
+			Stall:          stall,
+			UpgradeOnStart: upgrade,
+			OnAction:       governorObserver,
+		})
+	}()
+	return out
+}
+
+// governorObserver observes governor actions (tests).
+var governorObserver func(session.Action)
 
 // effectiveTransport is the lease's negotiated transport mode.
 func effectiveTransport(forced lend.TransportMode, grant *lend.Grant) lend.TransportMode {

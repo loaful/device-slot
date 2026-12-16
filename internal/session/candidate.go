@@ -51,6 +51,26 @@ func (l *Link) Switch(ctx context.Context, from, cand Carrier) error {
 	return nil
 }
 
+// SendScreenTx forwards the Host's sent-video confirmation on the serving
+// carrier.
+func (l *Link) SendScreenTx(gen uint32, seq uint64) {
+	if c := l.Current(); c != nil {
+		c.SendScreenTx(gen, seq)
+	}
+}
+
+// SetNoteHandler installs the lease-level receiver of the Host's
+// screen_tx notes on every carrier (Caller).
+func (l *Link) SetNoteHandler(fn func(tunnel.Note)) {
+	l.mu.Lock()
+	l.onNote = fn
+	cur := l.cur
+	l.mu.Unlock()
+	if cur != nil && l.cfg.Caller {
+		cur.SetNoteHandler(fn)
+	}
+}
+
 // Current returns the serving carrier (nil while none serves).
 func (l *Link) Current() Carrier {
 	c, ok, _ := l.current()
