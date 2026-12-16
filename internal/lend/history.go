@@ -53,9 +53,13 @@ type HistoryEntry struct {
 	CloseReport       *CloseReport     `json:"close_report,omitempty"`
 	OwnerAttribution  *PathAttribution `json:"owner_attribution,omitempty"`
 	CallerAttribution *PathAttribution `json:"caller_attribution,omitempty"`
-	StartedAt         string           `json:"started_at"`
-	EndedAt           string           `json:"ended_at"`
-	ExpiresAt         string           `json:"expires_at"`
+	// Link is the lease's final zero-secret link status (v0.9.0 spec §11):
+	// the last serving path and epoch, and how many reconnects and switches
+	// the lease went through.
+	Link      *LinkStatus `json:"link,omitempty"`
+	StartedAt string      `json:"started_at"`
+	EndedAt   string      `json:"ended_at"`
+	ExpiresAt string      `json:"expires_at"`
 }
 
 // AppendHistory atomically appends one non-secret terminal lend record to
@@ -75,6 +79,10 @@ func AppendHistory(stateDir string, entry HistoryEntry) error {
 	if entry.OwnerAttribution != nil {
 		cp := entry.OwnerAttribution.Sanitized()
 		entry.OwnerAttribution = &cp
+	}
+	if entry.Link != nil {
+		cp := entry.Link.Sanitized()
+		entry.Link = &cp
 	}
 	if entry.CallerAttribution != nil {
 		cp := entry.CallerAttribution.Sanitized()

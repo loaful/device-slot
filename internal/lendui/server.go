@@ -179,10 +179,13 @@ type ActiveView struct {
 	Path             string                `json:"path,omitempty"`
 	FallbackReason   string                `json:"fallback_reason,omitempty"`
 	OwnerAttribution *lend.PathAttribution `json:"owner_attribution,omitempty"`
-	StartedAt        string                `json:"started_at"`
-	ExpiresAt        string                `json:"expires_at"`
-	ExpiresUnix      int64                 `json:"expires_unix"`
-	TTLSec           int                   `json:"ttl_sec"`
+	// Link is the live zero-secret link telemetry (path, epoch, RTT,
+	// reconnects), refreshed by RefreshLink.
+	Link        *lend.LinkStatus `json:"link,omitempty"`
+	StartedAt   string           `json:"started_at"`
+	ExpiresAt   string           `json:"expires_at"`
+	ExpiresUnix int64            `json:"expires_unix"`
+	TTLSec      int              `json:"ttl_sec"`
 }
 
 // StateSnapshot is the JSON payload returned by GET /api/state and POST mutations.
@@ -251,6 +254,7 @@ type Server struct {
 	keepAwakeActive  bool
 	keepAwakeStatus  string
 	active           *ActiveView
+	linkFn           func() lend.LinkStatus
 	terminalCause    string
 	terminalDetail   string
 	closeReport      *lend.CloseReport
@@ -479,9 +483,38 @@ func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
 			ExpiresUnix:      info.ExpiresAt.UTC().Unix(),
 			TTLSec:           ttlSec,
 		}
+		s.linkFn = info.Link
+		if info.Link != nil {
+			ls := info.Link().Sanitized()
+			s.active.Link = &ls
+		}
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
+}
+
+// RefreshLink re-reads the active lend's link telemetry and wakes the
+// page's state readers when it changed. It reports false once the page is
+// no longer active (closed, ended, or no link to read): the caller's
+// refresh loop then stops.
+func (s *Server) RefreshLink() bool {
+	s.mu.Lock()
+	fn, active := s.linkFn, !s.closed && s.phase == PhaseActive && s.active != nil
+	s.mu.Unlock()
+	if !active || fn == nil {
+		return false
+	}
+	ls := fn().Sanitized() // outside s.mu: it reads the lease's link
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.phase != PhaseActive || s.active == nil {
+		return false
+	}
+	if s.active.Link == nil || *s.active.Link != ls {
+		s.active.Link = &ls
+		s.broadcastLocked()
+	}
+	return true
 }
 
 // SetKeepAwakeState updates the truthful runtime state of the worker's

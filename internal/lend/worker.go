@@ -176,6 +176,9 @@ type ActiveLendInfo struct {
 	StartedAt        time.Time             `json:"started_at"`
 	ExpiresAt        time.Time             `json:"expires_at"`
 	ControlSocket    string                `json:"control_socket"`
+	// Link reads the lease's live zero-secret link telemetry (nil when
+	// unknown); never serialized.
+	Link func() LinkStatus `json:"-"`
 }
 
 // WorkerResult summarizes the completed lifecycle of one ephemeral lend worker.
@@ -859,6 +862,7 @@ func serveGrantedHostSession(
 
 	var hs hostcap.Session
 	var host *session.Host
+	var hostLink *session.Link // the lease's link, for its telemetry
 	var chosen termSignal
 	var hasChosen bool
 	if stoppedBeforeServe {
@@ -1087,6 +1091,7 @@ func serveGrantedHostSession(
 					return leaseDL.Check()
 				},
 			})
+			hostLink = hostTr
 		}
 
 		if dialErr != nil || hostTr == nil {
@@ -1177,6 +1182,7 @@ func serveGrantedHostSession(
 					StartedAt:        granted.startedAt,
 					ExpiresAt:        granted.expiresWall,
 					ControlSocket:    resolveControlSocketPath(ctlSrv, cfg.StateDir, tk.LeaseID),
+					Link:             func() LinkStatus { return LinkStatusOf(hostTr.Telemetry()) },
 				})
 			}
 
@@ -1323,6 +1329,12 @@ func serveGrantedHostSession(
 		cp := closeReport.PeerAttribution.Sanitized()
 		histCallerAttr = &cp
 	}
+	var histLink *LinkStatus
+	if hostLink != nil {
+		ls := LinkStatusOf(hostLink.Telemetry())
+		ls.State, ls.RTTMs = session.LinkStateEnded, 0
+		histLink = &ls
+	}
 	recordCleanupErr(AppendHistory(cfg.StateDir, HistoryEntry{
 		Timestamp:         endedAt.Format(time.RFC3339),
 		LeaseID:           tk.LeaseID,
@@ -1338,6 +1350,7 @@ func serveGrantedHostSession(
 		CloseReport:       &reportCopy,
 		OwnerAttribution:  histOwnerAttr,
 		CallerAttribution: histCallerAttr,
+		Link:              histLink,
 		StartedAt:         granted.startedAt.Format(time.RFC3339),
 		EndedAt:           endedAt.Format(time.RFC3339),
 		ExpiresAt:         granted.expiresWall.Format(time.RFC3339),

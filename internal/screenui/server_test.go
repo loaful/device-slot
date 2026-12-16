@@ -532,7 +532,8 @@ func TestStateAndReleaseRequireSessionAndReleaseOnce(t *testing.T) {
 		SocketPath: fake.path,
 		Now:        func() time.Time { return now },
 		Lease: func() (Lease, bool) {
-			return Lease{LeaseID: "sl-ui1", Serial: "emulator-5554", ExpiresAt: expires}, true
+			return Lease{LeaseID: "sl-ui1", Serial: "emulator-5554", ExpiresAt: expires,
+				Link: &LinkView{State: "live", Path: "203.0.113.7:4433", Epoch: 3, RTTMs: 112, Reconnects: 1}}, true
 		},
 		Release: func(context.Context) error {
 			releases.Add(1)
@@ -572,6 +573,11 @@ func TestStateAndReleaseRequireSessionAndReleaseOnce(t *testing.T) {
 	}
 	if st.NowUnix != now.Unix() || st.Released || st.Lease == nil || st.Lease.ExpiresUnix != expires.Unix() || !st.Lease.Release || st.Lease.LeaseID != "sl-ui1" {
 		t.Fatalf("unexpected state %s", b)
+	}
+	// The zero-secret link telemetry: a value outside the closed path
+	// enum never reaches the page.
+	if l := st.Lease.Link; l == nil || *l != (LinkView{State: "live", Epoch: 3, RTTMs: 112, Reconnects: 1}) {
+		t.Fatalf("lease link = %+v", st.Lease.Link)
 	}
 
 	// POST /api/release: same mutation guards as /api/session plus the token.

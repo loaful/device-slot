@@ -87,6 +87,37 @@ type Lease struct {
 	ExpiresAt time.Time
 	// Note explains to the user why release is not offered, when it is not.
 	Note string
+	// Link is the lease's zero-secret link telemetry (nil: not a remote
+	// lease, or unknown).
+	Link *LinkView
+}
+
+// LinkView is the zero-secret link telemetry of a remote lease on GET
+// /api/state (v0.9.0 spec §11): closed enums and counters only.
+type LinkView struct {
+	State      string `json:"state"`
+	Path       string `json:"path,omitempty"`
+	Epoch      uint64 `json:"epoch,omitempty"`
+	RTTMs      uint32 `json:"rtt_ms,omitempty"`
+	Reconnects int    `json:"reconnects"`
+	Switches   int    `json:"switches"`
+}
+
+// sanitized keeps only the closed vocabularies; ok is false when the
+// state is unknown (nothing is shown).
+func (v LinkView) sanitized() (LinkView, bool) {
+	switch v.State {
+	case "live", "reconnecting", "ended":
+	default:
+		return LinkView{}, false
+	}
+	switch v.Path {
+	case "", "direct_lan", "direct_p2p", "turn_udp", "relay":
+	default:
+		v.Path = ""
+	}
+	v.Reconnects, v.Switches = max(v.Reconnects, 0), max(v.Switches, 0)
+	return v, true
 }
 
 // Socket deadlines (variables so tests can shorten them).
@@ -134,11 +165,12 @@ type Config struct {
 
 // LeaseView is the lease part of GET /api/state.
 type LeaseView struct {
-	LeaseID     string `json:"lease_id"`
-	Serial      string `json:"serial"`
-	ExpiresUnix int64  `json:"expires_unix,omitempty"`
-	Release     bool   `json:"release"`
-	Note        string `json:"note,omitempty"`
+	LeaseID     string    `json:"lease_id"`
+	Serial      string    `json:"serial"`
+	ExpiresUnix int64     `json:"expires_unix,omitempty"`
+	Release     bool      `json:"release"`
+	Note        string    `json:"note,omitempty"`
+	Link        *LinkView `json:"link,omitempty"`
 }
 
 // StateView is the JSON body of GET /api/state and POST /api/release.
@@ -464,6 +496,11 @@ func (s *Server) snapshot() StateView {
 			v := &LeaseView{LeaseID: l.LeaseID, Serial: l.Serial, Release: s.release != nil && !released, Note: l.Note}
 			if !l.ExpiresAt.IsZero() {
 				v.ExpiresUnix = l.ExpiresAt.Unix()
+			}
+			if l.Link != nil {
+				if lv, ok := l.Link.sanitized(); ok {
+					v.Link = &lv
+				}
 			}
 			st.Lease = v
 		}

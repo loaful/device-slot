@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -199,8 +200,30 @@ func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *s
 	}
 	expires := time.Unix(st.ExpiresUnix, 0)
 	lease := &screenUILease{Kind: screenUILeaseBorrow, LeaseID: leaseID, Serial: st.Serial}
+	// The link telemetry is live: re-read through the borrow --hold
+	// control socket at most once per borrowLinkPoll, keeping the last
+	// answer when a read fails.
+	var (
+		linkMu   sync.Mutex
+		link     = st.Link
+		linkRead = time.Now()
+	)
 	lease.read = func() (screenui.Lease, bool) {
-		return screenui.Lease{LeaseID: leaseID, Serial: st.Serial, ExpiresAt: expires, Note: lease.Note}, true
+		out := screenui.Lease{LeaseID: leaseID, Serial: st.Serial, ExpiresAt: expires, Note: lease.Note}
+		linkMu.Lock()
+		defer linkMu.Unlock()
+		if time.Since(linkRead) >= borrowLinkPoll {
+			linkRead = time.Now()
+			rctx, rcancel := context.WithTimeout(context.Background(), borrowLinkPoll)
+			if cur, err := requestBorrowControlStatus(rctx, stateDir, leaseID); err == nil {
+				link = cur.Link
+			}
+			rcancel()
+		}
+		if link != nil {
+			out.Link = screenLinkView(*link)
+		}
+		return out, true
 	}
 	lease.release = func(ctx context.Context) error {
 		confirmed, err := requestBorrowControlRelease(ctx, stateDir, leaseID)
@@ -214,6 +237,10 @@ func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *s
 	}
 	return lease
 }
+
+// borrowLinkPoll bounds how often the screen page re-reads a borrow
+// lease's link telemetry over its control socket.
+const borrowLinkPoll = time.Second
 
 func localScreenUILease(env *registry.Env, in registry.Input, stateDir string, rec store.LeaseRecord) *screenUILease {
 	lease := &screenUILease{Kind: screenUILeaseLocal, LeaseID: rec.LeaseID, Serial: rec.Serial}

@@ -302,9 +302,27 @@ func (g *guiLendSession) onGrantActivated(info lend.ActiveLendInfo) {
 			initKAStatus = lendui.KeepAwakeStarting
 		}
 		srv.SetActive(info, initKAStatus)
+		if info.Link != nil {
+			go refreshLendLink(srv)
+		}
 	}
 	if canStartKA {
 		g.startKeepAwakeOnce(secs)
+	}
+}
+
+// lendLinkRefresh is how often the lend page's link telemetry is re-read.
+const lendLinkRefresh = time.Second
+
+// refreshLendLink keeps the lend page's link telemetry current until the
+// page leaves the active state.
+func refreshLendLink(srv *lendui.Server) {
+	t := time.NewTicker(lendLinkRefresh)
+	defer t.Stop()
+	for range t.C {
+		if !srv.RefreshLink() {
+			return
+		}
 	}
 }
 

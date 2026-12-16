@@ -32,10 +32,12 @@ import {
   MAX_TEXT_BYTES,
   WHEEL_PIXELS_PER_UNIT,
   fitScreen,
+  formatLinkState,
   formatRemaining,
   mapKeyboardEvent,
   splitUTF8,
   wheelToScroll,
+  type LinkStateView,
 } from "./shell.js";
 
 /**
@@ -1234,7 +1236,9 @@ interface LeaseStateView {
   expires_unix?: number;
   release: boolean;
   note?: string;
+  link?: LinkStateView;
 }
+
 
 interface PendingStateView {
   stage: string;
@@ -1271,6 +1275,8 @@ class ScreenShell {
   #device: HTMLElement;
   #rights: HTMLElement;
   #countdown: HTMLElement;
+  #linkState: HTMLElement;
+  #lastCarrier: string | undefined;
   #release: HTMLButtonElement;
   #textInput: HTMLInputElement;
   #notice: HTMLElement;
@@ -1304,6 +1310,7 @@ class ScreenShell {
     this.#device = byId("device-label");
     this.#rights = byId("rights-badge");
     this.#countdown = byId("countdown");
+    this.#linkState = byId("link-state");
     this.#release = byId<HTMLButtonElement>("release-btn");
     this.#textInput = byId<HTMLInputElement>("text-input");
     this.#notice = byId("notice");
@@ -1477,6 +1484,12 @@ class ScreenShell {
     const waitingGrant = !this.#released && st.end === null && hello === null && this.#pending !== null;
     const rights = hello?.rights ?? this.#pending?.rights ?? "";
     const carrier = st.carrierStatus?.state;
+    if (carrier !== this.#lastCarrier) {
+      // A carrier change (a switch or a reconnect ended): read the new
+      // path, epoch and round trip now rather than at the next poll.
+      this.#lastCarrier = carrier;
+      if (this.#stateKnown) void this.#pollState();
+    }
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
       ? "ended"
       : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
@@ -1515,6 +1528,9 @@ class ScreenShell {
     this.#release.disabled = this.#released || this.#releasing || !this.#lease?.release;
     this.#release.textContent = this.#released ? "Released" : this.#releasing ? "Releasing…" : "Release lease";
     this.#renderCountdown();
+    const linkText = this.#released ? "" : formatLinkState(this.#lease?.link);
+    if (this.#linkState.textContent !== linkText) this.#linkState.textContent = linkText;
+    this.#linkState.hidden = linkText === "";
     this.#fit();
     const ack = st.lastInputAck;
     const ackNote = ack && !ack.ok ? `Last input refused: ${ack.code ?? "error"} ${ack.message ?? ""}`.trim() : "";

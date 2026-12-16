@@ -897,6 +897,10 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		if err != nil || len(hist) != 1 {
 			t.Fatalf("expected exactly 1 history entry from simultaneous termination, got (%d, %v)", len(hist), err)
 		}
+		// The final zero-secret link status (v0.9.0 spec §11).
+		if l := hist[0].Link; l == nil || l.State != "ended" || l.Path == "" || l.Epoch < 1 || l.RTTMs != 0 {
+			t.Fatalf("history link = %+v, want ended on a committed path at epoch >= 1", l)
+		}
 		audits, err := store.ReadAudit(stateDir)
 		if err != nil {
 			t.Fatal(err)

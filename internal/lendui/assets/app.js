@@ -94,6 +94,13 @@
       dtActiveRights: "已授权限",
       dtActiveLease: "租约与代际",
       dtActivePath: "连接路径",
+      dtActiveLink: "链路状态",
+      linkLive: "在线",
+      linkReconnecting: "重连中",
+      linkEnded: "已结束",
+      linkEpoch: function (n) { return "第 " + n + " 代"; },
+      linkReconnects: function (n) { return "重连 " + n + " 次"; },
+      linkSwitches: function (n) { return "切换 " + n + " 次"; },
       dtActiveKA: "防休眠状态",
       activeFoot1: "关闭此标签页不会中断借出，直到到期或对方释放。随时可从访达打开 ",
       activeFoot2: " 重新查看本页。",
@@ -369,6 +376,13 @@
       dtActiveRights: "Rights",
       dtActiveLease: "Lease / Fence",
       dtActivePath: "Data path",
+      dtActiveLink: "Link",
+      linkLive: "live",
+      linkReconnecting: "reconnecting",
+      linkEnded: "ended",
+      linkEpoch: function (n) { return "epoch " + n; },
+      linkReconnects: function (n) { return n + (n === 1 ? " reconnect" : " reconnects"); },
+      linkSwitches: function (n) { return n + (n === 1 ? " switch" : " switches"); },
       dtActiveKA: "Keep-awake",
       activeFoot1: "Closing this tab keeps the lend running until the deadline or caller release. Open ",
       activeFoot2: " from Finder to reopen this page.",
@@ -688,6 +702,32 @@
     var fb = safeEnum(attr.fallback_reason, VALID_FALLBACK_REASONS);
     if (fb) parts.push("fb=" + fb);
     return parts.join(" ");
+  }
+
+  var VALID_LINK_STATES = {
+    live: true,
+    reconnecting: true,
+    ended: true
+  };
+
+  // formatLinkSummary renders the zero-secret link telemetry (closed enums
+  // and counters only): state, path, epoch, RTT, reconnects and switches.
+  function formatLinkSummary(c, link) {
+    if (!link || typeof link !== "object") return "";
+    var state = safeEnum(link.state, VALID_LINK_STATES);
+    if (!state) return "";
+    var parts = [state === "live" ? c.linkLive : (state === "reconnecting" ? c.linkReconnecting : c.linkEnded)];
+    var path = safeEnum(link.path, VALID_PATHS);
+    if (path) parts.push(path);
+    var epoch = safePosInt(link.epoch);
+    if (epoch) parts.push(c.linkEpoch(epoch));
+    var rtt = safePosInt(link.rtt_ms);
+    if (rtt) parts.push(rtt + " ms");
+    var rc = typeof link.reconnects === "number" && link.reconnects >= 0 ? Math.floor(link.reconnects) : 0;
+    var sw = typeof link.switches === "number" && link.switches >= 0 ? Math.floor(link.switches) : 0;
+    parts.push(c.linkReconnects(rc));
+    parts.push(c.linkSwitches(sw));
+    return parts.join(" · ");
   }
 
   function setMetaRow(dtId, wrapId, valId, text) {
@@ -1259,6 +1299,7 @@
     setText("dt-active-rights", c.dtActiveRights);
     setText("dt-active-lease", c.dtActiveLease);
     setText("dt-active-path", c.dtActivePath);
+    setText("dt-active-link", c.dtActiveLink);
     setText("dt-active-ka", c.dtActiveKA);
     setText("active-foot-p1", c.activeFoot1);
     setText("active-foot-p2", c.activeFoot2);
@@ -1735,6 +1776,7 @@
       setText("active-lease", c.leaseFence(act.lease_id, act.fence));
       var activePathText = formatPathSummary(act.path || "relay", act.fallback_reason, act.owner_attribution) || (act.path || "relay");
       setText("active-path", activePathText);
+      setMetaRow("dt-active-link", "active-link-wrap", "active-link", formatLinkSummary(c, act.link));
 
       var kaText = c.kaOff;
       if (st.keep_awake_active) {
