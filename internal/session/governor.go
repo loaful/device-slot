@@ -92,6 +92,9 @@ type Bin struct {
 	LossValid bool
 	MedianRTT time.Duration
 	Misses    int
+	// Samples is the number of echoes the bin resolved (answered plus
+	// missed); a bin with none says nothing about the path.
+	Samples int
 	// InputAck is the median discrete input -> executed ack latency over
 	// Inputs discrete inputs in the bin.
 	InputAck time.Duration
@@ -210,6 +213,7 @@ type Governor struct {
 	lastCommit   time.Time
 	upgradedOnce bool
 	ledger       []time.Time
+	pending      *govPending // a commit the runner has not reported
 	iceReady     bool
 	nextTrial    time.Time
 	trialFails   int
@@ -264,6 +268,7 @@ func (g *Governor) LedgerCount(t time.Time) int {
 // Outage records a dead carrier recovered onto path: an outage commit is
 // exempt from the ledger and the cooldown, and resets the active history.
 func (g *Governor) Outage(at time.Time, path tunnel.PathKind) []Action {
+	g.pending = nil
 	g.stopCandidate(at)
 	g.active = path
 	g.resetActive()
@@ -355,8 +360,30 @@ func (g *Governor) bad(b Bin) bool {
 	return false
 }
 
+// Valid reports a bin that resolved at least one echo.
+func (b Bin) Valid() bool { return b.Samples > 0 }
+
+// Observe feeds the active bin and, with a candidate, the candidate's bin
+// of the same second, then evaluates once: a commit is never decided on
+// the previous second's candidate comparison (codex S3-3).
+func (g *Governor) Observe(active Bin, cand *Bin) []Action {
+	g.observeActive(active)
+	if cand != nil {
+		g.observeCandidate(*cand, active)
+	}
+	return g.Tick(active.At)
+}
+
 // ObserveActive feeds one active-path bin.
 func (g *Governor) ObserveActive(b Bin) []Action {
+	g.observeActive(b)
+	return g.Tick(b.At)
+}
+
+func (g *Governor) observeActive(b Bin) {
+	if !b.Valid() {
+		return // nothing resolved: neither bad nor a healthy baseline sample
+	}
 	if g.bad(b) {
 		g.badRun++
 	} else {
@@ -374,7 +401,6 @@ func (g *Governor) ObserveActive(b Bin) []Action {
 		g.severeRT = 0
 	}
 	g.last, g.haveLast = b, true
-	return g.Tick(b.At)
 }
 
 // ObserveCandidate feeds the candidate's bin with the incumbent's bin of
@@ -382,6 +408,20 @@ func (g *Governor) ObserveActive(b Bin) []Action {
 func (g *Governor) ObserveCandidate(c, inc Bin) []Action {
 	if g.cand == "" || !g.candReady {
 		return g.flush()
+	}
+	g.observeCandidate(c, inc)
+	return g.Tick(c.At)
+}
+
+func (g *Governor) observeCandidate(c, inc Bin) {
+	if g.cand == "" || !g.candReady {
+		return
+	}
+	if !c.Valid() || !inc.Valid() {
+		// No comparison this second: a candidate qualifies only on
+		// resolved echoes of both paths.
+		g.candHealthy, g.candQual, g.candClean = 0, 0, time.Time{}
+		return
 	}
 	clean := c.Misses == 0 && !(c.LossValid && c.Loss >= govBadLoss) && c.MedianRTT < govBadRTT
 	if !clean {
@@ -405,7 +445,6 @@ func (g *Governor) ObserveCandidate(c, inc Bin) []Action {
 			g.candQual = 0
 		}
 	}
-	return g.Tick(c.At)
 }
 
 func lossOf(b Bin) float64 {
@@ -464,6 +503,9 @@ func (g *Governor) target(down bool) tunnel.PathKind {
 
 // Tick evaluates the timers at t.
 func (g *Governor) Tick(t time.Time) []Action {
+	if g.pending != nil {
+		return g.flush() // one switch at a time
+	}
 	stalled := g.stalledFor(t) >= govStallWarn
 	if (g.badRun >= govPrepareBad || stalled) && g.candKind != SwitchDegrade {
 		if target := g.target(true); target != "" {
@@ -592,7 +634,10 @@ func (g *Governor) suppress(t time.Time, kind SwitchKind, r Suppression) {
 }
 
 // commit applies the cross-tier gate, the cooldown and the ledger, then
-// commits the candidate.
+// asks the runner to commit the candidate. Nothing is charged here: the
+// switch is a reservation until SwitchDone reports the wire exchange
+// (codex S3-2), so a refused Commit costs no ledger entry, cooldown or
+// penalty, and the ledger holds actual crossing times.
 func (g *Governor) commit(t time.Time, kind SwitchKind) {
 	target := g.cand
 	if kind.Voluntary() && PathTier(target) != PathTier(g.active) && !g.cfg.SiblingCapture {
@@ -609,6 +654,36 @@ func (g *Governor) commit(t time.Time, kind SwitchKind) {
 			g.suppress(t, kind, SuppressLedger)
 			return
 		}
+	}
+	g.pending = &govPending{kind: kind, from: g.active, target: target}
+	g.out = append(g.out, Action{Kind: ActCommit, At: t, Path: target, Switch: kind})
+	g.clearCandidate()
+}
+
+// SwitchPending reports a commit the runner has not reported yet.
+func (g *Governor) SwitchPending() bool { return g.pending != nil }
+
+// SwitchDone reports the outcome of the pending commit at t: on success t
+// is the crossing (the CommitAck), and the ledger, cooldown, penalty and
+// active path move; on failure the reservation is released and nothing
+// is charged (an upgrade waits one trial interval).
+func (g *Governor) SwitchDone(t time.Time, ok bool, path tunnel.PathKind) []Action {
+	p := g.pending
+	g.pending = nil
+	if p == nil {
+		return g.flush()
+	}
+	if !ok {
+		if p.kind == SwitchUpgrade {
+			g.nextTrial = t.Add(govTrialEvery)
+		}
+		return g.flush()
+	}
+	kind, from, target := p.kind, p.from, p.target
+	if path != "" {
+		target = path // the published path
+	}
+	if kind == SwitchDegrade || kind == SwitchUpgrade {
 		g.ledger = append(g.ledger, t)
 		cut := 0
 		for cut < len(g.ledger) && !g.ledger[cut].After(t.Add(-govLedgerWindow)) {
@@ -616,9 +691,7 @@ func (g *Governor) commit(t time.Time, kind SwitchKind) {
 		}
 		g.ledger = g.ledger[cut:]
 	}
-	from := g.active
 	g.stats.Commits[kind]++
-	g.out = append(g.out, Action{Kind: ActCommit, At: t, Path: target, Switch: kind})
 	if kind == SwitchUpgrade {
 		g.upgradedOnce = true
 		g.trialFails = 0
@@ -636,8 +709,13 @@ func (g *Governor) commit(t time.Time, kind SwitchKind) {
 	g.nextTrial = t.Add(govTrialEvery)
 	g.lastCommit = t
 	g.active = target
-	g.clearCandidate()
 	g.resetActive()
+	return g.flush()
+}
+
+type govPending struct {
+	kind         SwitchKind
+	from, target tunnel.PathKind
 }
 
 func (g *Governor) resetActive() {

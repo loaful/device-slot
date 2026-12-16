@@ -35,6 +35,9 @@ type GovernorRun struct {
 	OnAction func(Action)
 	// OnBin observes every 1 s bin of the active path and the candidate.
 	OnBin func(candidate bool, path tunnel.PathKind, b Bin)
+	// OnSwitch observes each governed crossing at its CommitAck, with the
+	// published path.
+	OnSwitch func(kind SwitchKind, path tunnel.PathKind, at time.Time)
 }
 
 // GovernorReport is the runner's zero-secret outcome.
@@ -46,29 +49,43 @@ type GovernorReport struct {
 	MaxLedger int
 }
 
-// echoSampler collects one path's echoes for the current 1 s bin.
+// echoSampler collects one path's echoes. Each echo counts exactly once,
+// in the first bin that closes after it resolved: answered, or older than
+// GovEchoMiss (a miss whatever its later answer). An echo still young at
+// a bin's close waits for the next bin, so a bin never reads an
+// unresolved echo as healthy (codex S3-3).
 type echoSampler struct {
 	mu     sync.Mutex
 	lastOK time.Time // the last answered echo's send time
-	rtts   []time.Duration
-	misses int
-	sent   int
+	probes []*echoProbe
 	stats  tunnel.PathStats
 	have   bool
 }
 
-func (e *echoSampler) record(at time.Time, rtt time.Duration, ok bool) {
+type echoProbe struct {
+	sent time.Time
+	done bool
+	ok   bool
+	rtt  time.Duration
+}
+
+// start records an echo sent at sent.
+func (e *echoSampler) start(sent time.Time) *echoProbe {
+	p := &echoProbe{sent: sent}
+	e.mu.Lock()
+	e.probes = append(e.probes, p)
+	e.mu.Unlock()
+	return p
+}
+
+// finish records p's outcome.
+func (e *echoSampler) finish(p *echoProbe, rtt time.Duration, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.sent++
-	if !ok || rtt > GovEchoMiss {
-		e.misses++
-		return
+	p.done, p.ok, p.rtt = true, ok, rtt
+	if ok && rtt <= GovEchoMiss && p.sent.After(e.lastOK) {
+		e.lastOK = p.sent
 	}
-	if at.After(e.lastOK) {
-		e.lastOK = at
-	}
-	e.rtts = append(e.rtts, rtt)
 }
 
 func (e *echoSampler) answeredAt() time.Time {
@@ -94,19 +111,32 @@ func stallSince(now, lastFrame time.Time, owed bool, lastEcho time.Time) time.Ti
 }
 
 // bin closes the current bin of c.
-func (e *echoSampler) bin(at time.Time, c Carrier) Bin {
+func (e *echoSampler) bin(at time.Time, st tunnel.PathStats) Bin {
+	var rtts []time.Duration
+	misses := 0
 	e.mu.Lock()
-	rtts, misses, sent := e.rtts, e.misses, e.sent
-	e.rtts, e.misses, e.sent = nil, 0, 0
+	keep := e.probes[:0]
+	for _, p := range e.probes {
+		switch {
+		case p.done && p.ok && p.rtt <= GovEchoMiss:
+			rtts = append(rtts, p.rtt)
+		case p.done || at.Sub(p.sent) > GovEchoMiss:
+			misses++ // failed, late, or unanswered past the miss bound
+		default:
+			keep = append(keep, p) // still young: the next bin
+		}
+	}
+	clear(e.probes[len(keep):])
+	e.probes = keep
 	e.mu.Unlock()
-	b := Bin{At: at, Misses: misses}
+	sent := len(rtts) + misses
+	b := Bin{At: at, Misses: misses, Samples: sent}
 	if len(rtts) > 0 {
 		slices.Sort(rtts)
 		b.MedianRTT = rtts[len(rtts)/2]
 	} else if sent > 0 {
 		b.MedianRTT = GovEchoMiss // every echo late: at least the miss bound
 	}
-	st := c.PathStats()
 	switch {
 	case st.OK:
 		if e.have {
@@ -197,21 +227,23 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 			r.apply(ctx, g.Tick(now))
 			continue
 		}
-		ab := r.activeS.bin(now, r.active)
+		ab := r.activeS.bin(now, r.active.PathStats())
 		if cfg.InputAck != nil {
 			ab.InputAck, ab.Inputs = cfg.InputAck()
 		}
 		if cfg.OnBin != nil {
 			cfg.OnBin(false, r.active.Path(), ab)
 		}
-		r.apply(ctx, g.ObserveActive(ab))
+		var cb *Bin
 		if c := r.candidate(); c != nil {
-			cb := r.candS.bin(now, c)
+			b := r.candS.bin(now, c.PathStats())
 			if cfg.OnBin != nil {
-				cfg.OnBin(true, c.Path(), cb)
+				cfg.OnBin(true, c.Path(), b)
 			}
-			r.apply(ctx, g.ObserveCandidate(cb, ab))
+			cb = &b
 		}
+		// Both bins of the second are consumed before any decision.
+		r.apply(ctx, g.Observe(ab, cb))
 		if m := g.LedgerCount(now); m > r.maxLedger {
 			r.maxLedger = m
 		}
@@ -245,11 +277,12 @@ func (r *govRunner) candidate() Carrier {
 // probe sends one echo on c without blocking the tick.
 func (r *govRunner) probe(ctx context.Context, c Carrier, s *echoSampler) {
 	sent := r.cfg.Now()
+	p := s.start(sent)
 	go func() {
 		ectx, cancel := context.WithTimeout(ctx, 2*GovEchoMiss)
 		defer cancel()
 		rtt, err := c.Echo(ectx)
-		s.record(sent, rtt, err == nil)
+		s.finish(p, rtt, err == nil)
 	}()
 }
 
@@ -321,17 +354,25 @@ func (r *govRunner) apply(ctx context.Context, acts []Action) {
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err := r.l.Switch(cctx, r.active, c)
 			cancel()
+			now := r.cfg.Now()
 			if err != nil {
 				r.l.DropCandidate(c)
 				_ = c.Close()
-				r.resync(ctx)
+				acts = append(acts, r.g.SwitchDone(now, false, "")...)
+				if cur := r.l.Current(); cur != nil && cur != r.active {
+					r.resync(ctx) // the carrier changed under the Switch
+				}
 				continue
 			}
 			if a.Switch == SwitchDegrade || a.Switch == SwitchUpgrade {
-				r.commits = append(r.commits, a.At)
+				r.commits = append(r.commits, now)
 			}
 			r.active = c
 			r.activeS = &echoSampler{}
+			if r.cfg.OnSwitch != nil {
+				r.cfg.OnSwitch(a.Switch, c.Path(), now)
+			}
+			acts = append(acts, r.g.SwitchDone(now, true, c.Path())...)
 		}
 	}
 }

@@ -30,6 +30,7 @@ type govSim struct {
 	profiles map[tunnel.PathKind]pathProfile
 	stall    func(s int) time.Time // media-stall clock per second (zero: none)
 	ready    int                   // second the current candidate becomes ready
+	emptyCand bool                 // candidate bins resolve no echo
 	actions  []Action
 	maxLedge int
 	sec      int
@@ -44,6 +45,10 @@ func (s *govSim) apply(acts []Action, sec int) {
 		s.actions = append(s.actions, a)
 		if a.Kind == ActStartCandidate {
 			s.ready = sec + 1
+		}
+		if a.Kind == ActCommit {
+			// The wire exchange: acked at once on the proposed path.
+			s.apply(s.g.SwitchDone(a.At, true, a.Path), sec)
 		}
 	}
 }
@@ -98,7 +103,7 @@ func TestGovernorBadBinThresholds(t *testing.T) {
 		}
 	}
 	// The 2x baseline rule is floored at 100 ms.
-	g.ObserveActive(Bin{At: at(1), MedianRTT: ms(40)})
+	g.ObserveActive(Bin{At: at(1), MedianRTT: ms(40), Samples: 4})
 	if g.bad(Bin{At: at(2), MedianRTT: ms(99)}) {
 		t.Error("99 ms over a 40 ms baseline is bad; the rule is floored at 100 ms")
 	}
@@ -106,7 +111,7 @@ func TestGovernorBadBinThresholds(t *testing.T) {
 		t.Error("100 ms over a 40 ms baseline is not bad")
 	}
 	g2 := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN})
-	g2.ObserveActive(Bin{At: at(1), MedianRTT: ms(70)})
+	g2.ObserveActive(Bin{At: at(1), MedianRTT: ms(70), Samples: 4})
 	if g2.bad(Bin{At: at(2), MedianRTT: ms(139)}) || !g2.bad(Bin{At: at(2), MedianRTT: ms(140)}) {
 		t.Error("2x baseline over 70 ms is not 140 ms")
 	}
@@ -284,7 +289,11 @@ func TestGovernorLedgerAndCooldown(t *testing.T) {
 	force := func(sec float64, kind SwitchKind, to tunnel.PathKind) []Action {
 		g.cand, g.candKind, g.candReady = to, kind, true
 		g.commit(at(sec), kind)
-		return g.flush()
+		out := g.flush()
+		if len(out) > 0 && out[0].Kind == ActCommit {
+			g.SwitchDone(at(sec), true, to)
+		}
+		return out
 	}
 	if a := force(10, SwitchDegrade, tunnel.PathTurnUDP); a[0].Kind != ActCommit {
 		t.Fatalf("first: %+v", a)
@@ -365,7 +374,8 @@ func boolInt(b bool) int {
 	return 0
 }
 
-// run1 runs second sec.
+// run1 runs second sec the way the runner does: both bins of the second,
+// then one evaluation (Governor.Observe).
 func (s *govSim) run1(sec int) {
 	s.sec = sec
 	t := at(float64(sec))
@@ -374,17 +384,24 @@ func (s *govSim) run1(sec int) {
 	}
 	active := s.profiles[s.g.Active()](sec)
 	active.At = t
-	s.apply(s.g.ObserveActive(active), sec)
+	if active.Samples == 0 {
+		active.Samples = 4 // four resolved echoes per second
+	}
+	var cb *Bin
 	if cand, _ := s.g.Candidate(); cand != "" {
 		if sec >= s.ready && !s.g.candReady {
 			s.apply(s.g.CandidateReady(t, cand), sec)
 		}
-		if s.g.candReady {
+		if cand, _ := s.g.Candidate(); cand != "" && s.g.candReady {
 			c := s.profiles[cand](sec)
 			c.At = t
-			s.apply(s.g.ObserveCandidate(c, s.profiles[s.g.Active()](sec)), sec)
+			if c.Samples == 0 && !s.emptyCand {
+				c.Samples = 4
+			}
+			cb = &c
 		}
 	}
+	s.apply(s.g.Observe(active, cb), sec)
 	if n := s.g.LedgerCount(t); n > s.maxLedge {
 		s.maxLedge = n
 	}
@@ -508,5 +525,102 @@ func TestStallSince(t *testing.T) {
 	}
 	if got := stallSince(t0, time.Time{}, true, t0); !got.IsZero() {
 		t.Errorf("no frame yet: %v, want zero", got)
+	}
+}
+
+// The ledger charges a switch only at its CommitAck (codex S3-2): a
+// refused Commit costs no ledger entry, cooldown or commit count, and an
+// Ack delayed across the window edge is charged at the crossing, so no
+// trailing 600 s window ever holds three actual crossings.
+func TestGovernorLedgerChargesOnlyAcknowledgedCrossings(t *testing.T) {
+	newG := func() *Governor {
+		return NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathTurnUDP, tunnel.PathRelay}, SiblingCapture: true})
+	}
+	decide := func(g *Governor, sec float64, kind SwitchKind, to tunnel.PathKind) Action {
+		g.cand, g.candKind, g.candReady = to, kind, true
+		g.commit(at(sec), kind)
+		out := g.flush()
+		if len(out) == 0 {
+			t.Fatalf("no decision at %v", sec)
+		}
+		return out[0]
+	}
+	g := newG()
+	if a := decide(g, 10, SwitchDegrade, tunnel.PathTurnUDP); a.Kind != ActCommit {
+		t.Fatalf("first: %+v", a)
+	}
+	if !g.SwitchPending() {
+		t.Fatal("a decided commit is not pending")
+	}
+	g.SwitchDone(at(11), false, "")
+	if n := g.LedgerCount(at(11)); n != 0 || g.Stats().Commits[SwitchDegrade] != 0 || g.Active() != tunnel.PathDirectLAN {
+		t.Fatalf("a refused Commit was charged: ledger %d, commits %d, active %s", n, g.Stats().Commits[SwitchDegrade], g.Active())
+	}
+	if a := decide(g, 12, SwitchDegrade, tunnel.PathTurnUDP); a.Kind != ActCommit {
+		t.Fatalf("after a refused Commit: %+v, want commit (no cooldown)", a)
+	}
+
+	g = newG()
+	for _, c := range []struct {
+		decide, ack float64
+		to          tunnel.PathKind
+		kind        SwitchKind
+	}{{0, 2, tunnel.PathTurnUDP, SwitchDegrade}, {200, 201, tunnel.PathDirectLAN, SwitchUpgrade}} {
+		if a := decide(g, c.decide, c.kind, c.to); a.Kind != ActCommit {
+			t.Fatalf("decision at %v: %+v", c.decide, a)
+		}
+		g.SwitchDone(at(c.ack), true, c.to)
+	}
+	// At 600 the crossing at 2 is still inside (0, 600]: a third commit
+	// would put three crossings in (1, 601].
+	if a := decide(g, 600, SwitchDegrade, tunnel.PathTurnUDP); a.Kind != ActSuppressed || a.Reason != SuppressLedger {
+		t.Fatalf("decision at 600 with acks at 2 and 201: %+v, want ledger", a)
+	}
+	if n := g.LedgerCount(at(601)); n != 2 {
+		t.Fatalf("ledger at 601 = %d, want 2", n)
+	}
+}
+
+// A candidate whose bins resolved no echo never qualifies an upgrade: an
+// empty bin is not a 0 ms bin (codex S3-3).
+func TestGovernorEmptyCandidateBinsNeverQualify(t *testing.T) {
+	s := upgradeSim(ms(110), ms(10), true)
+	s.emptyCand = true
+	s.apply(s.g.ICEReady(at(0)), 0)
+	s.run(40)
+	if n := len(s.commits()); n != 0 {
+		t.Fatalf("%d commits on empty candidate bins: %+v", n, s.commits())
+	}
+	if s.count(ActStartCandidate) == 0 {
+		t.Fatal("no upgrade trial ran")
+	}
+}
+
+// The commit is decided on the candidate's bin of the same second: a
+// candidate that worsens in the commit second is not committed. A media
+// stall warms the candidate before the 4th bad bin and clears, so the
+// earlier order (active bin, decision, then candidate bin) committed on
+// the previous second's comparison.
+func TestGovernorDegradeDecidesOnTheSameSecondCandidateBin(t *testing.T) {
+	g := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathRelay}, SiblingCapture: true})
+	bad := func(sec float64) Bin { return Bin{At: at(sec), MedianRTT: ms(5), Loss: 0.3, LossValid: true, Samples: 4} }
+	good := func(sec float64) *Bin { return &Bin{At: at(sec), MedianRTT: ms(40), Samples: 4} }
+	var acts []Action
+	acts = append(acts, g.Observe(bad(1), nil)...)
+	g.MediaStall(at(0))
+	acts = append(acts, g.Tick(at(1.9))...) // stall warn: the candidate starts
+	if c, _ := g.Candidate(); c == "" {
+		t.Fatal("no candidate on the stall warning")
+	}
+	acts = append(acts, g.CandidateReady(at(1.95), tunnel.PathRelay)...)
+	acts = append(acts, g.Observe(bad(2), good(2))...)
+	acts = append(acts, g.Observe(bad(3), good(3))...)
+	g.MediaStall(time.Time{}) // frames resume at 3.5 s
+	worse := &Bin{At: at(4), MedianRTT: ms(400), Misses: 2, Samples: 4}
+	acts = append(acts, g.Observe(bad(4), worse)...) // the 4th bad bin
+	for _, a := range acts {
+		if a.Kind == ActCommit {
+			t.Fatalf("committed at %v on the previous second's candidate bin", a.At.Sub(govT0))
+		}
 	}
 }

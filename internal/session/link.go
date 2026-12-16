@@ -224,8 +224,21 @@ func (l *Link) joinLost(ctx context.Context) error {
 			return err
 		}
 	}
+	// Remove exactly the works joined here, by identity: a candidate
+	// guard and a recovery round may join concurrently, and a carrier may
+	// be retired while this join ran (codex S3-1).
+	joined := make(map[*carrierWork]bool, len(lost))
+	for _, w := range lost {
+		joined[w] = true
+	}
 	l.mu.Lock()
-	l.lost = l.lost[len(lost):]
+	keep := make([]*carrierWork, 0, len(l.lost))
+	for _, w := range l.lost {
+		if !joined[w] {
+			keep = append(keep, w)
+		}
+	}
+	l.lost = keep
 	l.mu.Unlock()
 	return nil
 }

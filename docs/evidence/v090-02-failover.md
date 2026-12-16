@@ -148,7 +148,81 @@ The other F3 cases are covered by models and unit tests, not harness rows:
 
 ## D1-D3, U1, P1a, P1b: the governor (Slice S3)
 
-Pending in Slice S3.
+The governor (`internal/session/governor.go`, runner `governor_run.go`)
+runs on the Caller. It builds 1 s bins from 4 Hz paired echoes and from
+QUIC loss in both directions; the Host reports its own sent and lost counts
+over ctl as `path_stats` at 4 Hz. It degrades through make-before-break
+candidates on `gv-`/`gd-`/`gs-` lanes. The cross-tier gate is closed in the
+shipped binary, so every voluntary direct <-> relay switch is refused and
+counted (`docs/evidence/v090-02-cross-tier-capture.md`). The `*open` rows
+force the gate open to time a real voluntary commit. Harness: auto mode on
+`direct_lan` with a relay candidate. Times are ms after the impairment
+onset; for U1 they are after direct became reachable again. "Fresh frame"
+is the first frame the device emitted after the commit, under a new stream
+generation.
+
+```bash
+cd internal/cli
+go test -race -count=1 -v -run 'TestHarnessGovernorRows' .
+DEVICE_SLOT_HARNESS_SOAK=1 go test -race -count=1 -v -timeout 40m -run 'TestHarnessGovernorSoak' .   # opt-in, 2 x 600 s
+go test -race -count=1 -v -run 'TestGovernor|TestStallSince' ../session
+```
+
+GOVROWS_PLACEHOLDER
+
+Gates asserted by the rows:
+
+- D1 below threshold (10%, 15%) and D3 (both paths impaired, no better
+  candidate): no candidate commit.
+- D1 above threshold (20%, 25% loss; +250 ms RTT): a candidate is ready by
+  about +2 s (2 bad bins), and the decision falls at about +4 s (4 bad
+  bins). With the gate closed that decision is a `cross_tier` refusal
+  and direct keeps serving; with the gate forced open it is a degrade
+  commit, with a fresh frame by +5.5 s.
+- D2 (media stall on a carrier whose echoes still answer): the stall
+  candidate at +1.8 s and the commit at +3.8 s, exempt from the gate and
+  the ledger. Relay serves, the capture restarts under the relay cap
+  (2 captures), and a fresh frame arrives by +5.5 s.
+- U1: an upgrade trial qualifies on 3 clean bins. With the gate closed
+  it is refused once and backs off 120 s; with the gate forced open it
+  commits.
+
+### Commit and no-op counts, ledger
+
+The exact `(t-600 s, t]` ledger allows at most 2 non-outage switches.
+Unit-level runs of the full 600 s schedules
+(`internal/session/governor_test.go`):
+
+| row | schedule | gate | commits | suppressed (`cross_tier`) | trials / fails | no-ops | ledger max |
+|---|---|---|---|---|---|---|---|
+| P1a | sine RTT 38-95 ms + 2% loss | open | 0 | 0 | 0 | 0 | 0 |
+| P1b | 40 s clean / 8 s 20% loss | open | 1 degrade | 0 | 5 / 4 | 0 | 1 |
+| P1b | loss 0/30% toggling every 5 s | open | 1 degrade | 0 | 5 / 4 | 0 | 1 |
+| P1b | 40 s clean / 8 s 20% loss | closed | 0 | 12 | 0 / 0 | 12 | 0 |
+
+`TestGovernorLedgerAndCooldown` checks a third switch inside 600 s
+(refused `ledger`), the 20 s cooldown, and that an outage recovery is
+exempt. `TestGovernorPostDegradeRequalification` checks the 60/120/240 s
+penalty and the 60 s clean span.
+
+Harness soak, with the gate forced open (`TestHarnessGovernorSoak`,
+600 s each):
+
+SOAKROWS_PLACEHOLDER
+
+### Detection and MTTR on the governor rows
+
+The governor does not detect outages; that is liveness (F rows). For a
+voluntary degrade, "detection" is the decision time and "MTTR" is
+decision to fresh frame:
+
+- D1loss25open: decision +3915, fresh +4244 (329 ms).
+- D2: decision +3950, fresh +4200 (250 ms).
+- U1open: decision +3794, fresh +3943 (149 ms).
+
+The ≤250 ms glitch is recorded only, as the contract says. A forced-open
+cross-tier commit includes a capture restart, which is the glitch the
+sibling capture would remove.
 
 ## Repeatability and the gate
 
