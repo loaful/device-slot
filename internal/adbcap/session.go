@@ -406,6 +406,17 @@ func (h *HostSession) quiesceForBarrier() {
 	}
 }
 
+// declareCarrierLost ends the serving carrier as lost when a direction
+// outside the data mux stalled (spec §9).
+func (h *HostSession) declareCarrierLost() {
+	switch t := h.session.(type) {
+	case interface{ DeclareCarrierLost() }:
+		t.DeclareCarrierLost()
+	case interface{ DeclareLivenessLost() }:
+		t.DeclareLivenessLost()
+	}
+}
+
 // abortForBarrier cancels dataCtx (unblocking any in-flight open_screen),
 // revokes the HostBridge, and joins all data/screen goroutines
 // unconditionally.
@@ -1008,6 +1019,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			MaxSize:      maxSize,
 			MaxFPS:       maxFPS,
 			VideoBitRate: bitRate,
+			OnStalled:    h.declareCarrierLost,
 		}
 
 		h.stateMu.Lock()

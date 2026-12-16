@@ -44,6 +44,9 @@ func hxFailoverScenario(row string, seed int64) hxScenario {
 	case "F1auto5": // auto mode on direct_lan; recovery races direct and relay
 		sc.UDP, sc.LAN = hxProfileLAN, true
 		sc.Cut = cut(5 * time.Second)
+	case "F3screen": // relay screen video only; ctl and data healthy
+		sc.Transport, sc.Cut = lend.TransportRelay, cut(6*time.Second)
+		sc.Cut.ScreenOnly = true
 	case "F1direct5": // forced direct: recovery over ICE signaled on the ladder
 		sc.Transport = lend.TransportDirect
 		sc.UDP, sc.LAN = hxProfileLAN, true
@@ -194,7 +197,7 @@ func TestHarnessFailoverRows(t *testing.T) {
 		t.Skip("harness rows need full lend flows")
 	}
 	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | recovered path | detect caller | detect host | MTTR (frame/input) | crossings | gens | in-flight stream | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
-	for _, row := range []string{"F1relay0.5", "F1relay2", "F1relay5", "F1relay15", "F1auto5", "F1direct5"} {
+	for _, row := range []string{"F1relay0.5", "F1relay2", "F1relay5", "F1relay15", "F1auto5", "F1direct5", "F3screen"} {
 		t.Run(row, func(t *testing.T) {
 			// Serial: the Link event observer is process-wide.
 			n := hxRuns(1, 10)

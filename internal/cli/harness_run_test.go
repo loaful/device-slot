@@ -85,6 +85,9 @@ type hxScenario struct {
 type hxCutPlan struct {
 	After time.Duration
 	For   time.Duration
+	// ScreenOnly holds only the relay screen video channels (v1-<gen>):
+	// ctl and data stay healthy (spec §13 F3 screen only).
+	ScreenOnly bool
 }
 
 // hxStopPlan schedules an Owner Stop through the per-lease control socket,
@@ -852,11 +855,16 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					}
 					time.Sleep(sc.Cut.After)
 					cutNS.Store(hxNow())
-					router.setDrop(hxDropAllUDP)
-					hb.proxy.blackhole.Store(true)
+					if sc.Cut.ScreenOnly {
+						hb.proxy.blackholeScreen.Store(true)
+					} else {
+						router.setDrop(hxDropAllUDP)
+						hb.proxy.blackhole.Store(true)
+					}
 					time.Sleep(sc.Cut.For)
 					router.setDrop(sc.Drop)
 					hb.proxy.blackhole.Store(false)
+					hb.proxy.blackholeScreen.Store(false)
 					restore := hxNow()
 					restoreNS.Store(restore)
 					// Live again = a distinct frame the device emitted after the

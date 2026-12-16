@@ -394,6 +394,13 @@ func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 // (no End was owed: a carrier switch, a reconnect, or a lane drop), so a
 // lease-scoped capture may be parked instead of closed. reattach makes the
 // first live subscribe start from a fresh IDR instead of the cached GOP.
+// screenBusyTimeout is the spec §9 busy-direction bound for the video
+// direction; screenBusyCheck is how often the pump checks it.
+const (
+	screenBusyTimeout = 4 * time.Second
+	screenBusyCheck   = 250 * time.Millisecond
+)
+
 func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget, reattach bool) (endCode envelope.Code, lost bool) {
 	if sess == nil || lane == nil || lane.Video == nil || lane.Input == nil {
 		return envelope.CodeInternal, false
@@ -448,6 +455,34 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	}
 
 	sendPumpJSON(p, p.hiCh, RecordHello, initHello)
+
+	if lane.OnStalled != nil {
+		// Busy video direction (spec §9): the credit window full with no
+		// Caller credit for screenBusyTimeout means the lane carries
+		// nothing although the ctl lane may be healthy; the carrier is
+		// declared lost and the lease recovers (codex S2-6).
+		writerWG.Add(1)
+		go func() {
+			defer writerWG.Done()
+			tick := time.NewTicker(screenBusyCheck)
+			defer tick.Stop()
+			for {
+				select {
+				case <-laneCtx.Done():
+					return
+				case now := <-tick.C:
+					p.subMu.Lock()
+					sub := p.activeSub
+					p.subMu.Unlock()
+					if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
+						lane.OnStalled()
+						laneCancel()
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	if !shared {
 		// The video conn is h2c only: a read returns only when the Caller

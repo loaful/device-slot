@@ -600,6 +600,16 @@ func (l *Link) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 // Done closes when the logical session ended.
 func (l *Link) Done() <-chan struct{} { return l.done }
 
+// DeclareCarrierLost ends the serving carrier as lost (a busy direction
+// outside the data mux stalled, spec §9); the lease recovers.
+func (l *Link) DeclareCarrierLost() {
+	c, live, _ := l.current()
+	if !live {
+		return
+	}
+	c.DeclareLivenessLost()
+}
+
 // Close ends the lease and closes the serving carrier.
 func (l *Link) Close() error {
 	l.end()

@@ -84,6 +84,9 @@ type hxTCPProxy struct {
 	seed     atomic.Int64
 
 	blackhole atomic.Bool // hold every byte (TCP blackhole) while set
+	// blackholeScreen holds every byte of relay screen video channels
+	// (v1-<gen>) only.
+	blackholeScreen atomic.Bool
 
 	// Host egress on relay payload channels (/v1/data with role=host and a
 	// channel other than ctl): hxNow times of every chunk read from the Host
@@ -190,6 +193,21 @@ func hxIsHostPayloadUpgrade(head []byte) bool {
 	return q.Get("role") == "host" && q.Get("channel") != "" && !strings.HasPrefix(q.Get("channel"), "c")
 }
 
+// hxIsScreenUpgrade reports whether an HTTP upgrade request opens a relay
+// screen video channel (/v1/data, channel v<attempt>-<gen>).
+func hxIsScreenUpgrade(head []byte) bool {
+	line, _, _ := bytes.Cut(head, []byte("\r\n"))
+	parts := strings.Fields(string(line))
+	if len(parts) < 2 {
+		return false
+	}
+	u, err := url.Parse(parts[1])
+	if err != nil || !strings.HasSuffix(u.Path, "/v1/data") {
+		return false
+	}
+	return strings.HasPrefix(u.Query().Get("channel"), "v")
+}
+
 func (p *hxTCPProxy) serve(client net.Conn) {
 	up, err := net.Dial("tcp4", p.upstream)
 	if err != nil {
@@ -206,9 +224,10 @@ func (p *hxTCPProxy) serve(client net.Conn) {
 		p.track(up, false)
 	}()
 	var wg sync.WaitGroup
+	var screen atomic.Bool // this conn opened a relay screen video channel
 	wg.Add(2)
-	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true) }()
-	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false) }()
+	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true, &screen) }()
+	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false, &screen) }()
 	wg.Wait()
 	_ = client.Close()
 	_ = up.Close()
@@ -225,7 +244,7 @@ type hxChunk struct {
 // retransmission delay for each lost segment that also holds back every byte
 // behind it (head-of-line blocking). fromClient marks the client->broker
 // direction, where the Host egress meter applies.
-func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool) {
+func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, screen *atomic.Bool) {
 	rng := rand.New(rand.NewSource(seed))
 	q := make(chan hxChunk, 4096)
 	go func() {
@@ -239,6 +258,7 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool) {
 			if n > 0 {
 				if fromClient && first {
 					meter = hxIsHostPayloadUpgrade(buf[:n])
+					screen.Store(hxIsScreenUpgrade(buf[:n]))
 				} else if meter && n >= hxPayloadDatagramMin {
 					p.egressMu.Lock()
 					p.hostEgrNS = append(p.hostEgrNS, hxNow())
@@ -297,7 +317,7 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool) {
 		}
 	}
 	for ch := range q {
-		for p.blackhole.Load() {
+		for p.blackhole.Load() || (p.blackholeScreen.Load() && screen.Load()) {
 			if !wait(2 * time.Millisecond) {
 				_ = dst.Close()
 				_ = src.Close()

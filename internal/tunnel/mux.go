@@ -2143,6 +2143,16 @@ func (s *Session) livenessActive() bool {
 	return n > 0
 }
 
+// DeclareLivenessLost ends this carrier as lost (spec §9): a busy
+// direction outside the data mux (the screen video) made no progress.
+func (s *Session) DeclareLivenessLost() {
+	if s == nil {
+		return
+	}
+	s.recordCauseLocked(CauseLivenessLost, PhaseActive)
+	s.beginTeardown()
+}
+
 // SetPairedRGen records the rendezvous generation this recovery carrier was
 // paired on (v0.9.0 spec §8): the next generation is derived from it.
 func (s *Session) SetPairedRGen(rgen uint64) { s.pairedRGen.Store(rgen + 1) }
