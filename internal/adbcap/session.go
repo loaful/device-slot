@@ -157,7 +157,7 @@ func readRPC(r io.Reader, dst any) error {
 }
 
 // HostSession serves one live HostBridge over a StreamTransport (typically
-// *tunnel.Session). RevokeDataBarrier() executes the data-plane revocation
+// a tunnel.LeaseLink). RevokeDataBarrier() executes the data-plane revocation
 // barrier (closing the data lane, cancelling in-flight ADB handlers, running
 // HostBridge.Revoke, and joining data handlers) while leaving the independent
 // ctl lane open so NotifyOwnerRevoked() can deliver and await ack for a
@@ -165,7 +165,7 @@ func readRPC(r io.Reader, dst any) error {
 type HostSession struct {
 	bridge    *adbbridge.HostBridge
 	transport tunnel.StreamTransport
-	session   *tunnel.Session
+	session   tunnel.LeaseLink
 	gate      *session.Gate
 	dispatch  *session.Dispatcher
 
@@ -239,10 +239,10 @@ func ServeHostSessionWithHook(bridge *adbbridge.HostBridge, transport tunnel.Str
 func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.StreamTransport, opts HostSessionOptions) *HostSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	dataCtx, dataCancel := context.WithCancel(ctx)
-	sess, _ := transport.(*tunnel.Session)
+	sess, _ := transport.(tunnel.LeaseLink)
 	screenBudget := opts.ScreenBudget
 	if screenBudget == nil {
-		screenBudget = NewLeaseScreenBudget(sess.ScreenMux() == nil, opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
+		screenBudget = NewLeaseScreenBudget(sess == nil || sess.ScreenMux() == nil, opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
 	}
 	hs := &HostSession{
 		bridge:            bridge,
@@ -1184,7 +1184,7 @@ type RemoteSession struct {
 	callerPub   []byte
 	grantDigest []byte
 	transport   tunnel.StreamTransport
-	session     *tunnel.Session
+	session     tunnel.LeaseLink
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -1257,7 +1257,7 @@ func NewRemoteSessionWithOptions(ticket *tunnel.Ticket, transport tunnel.StreamT
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	acceptCtx, acceptCancel := context.WithCancel(context.Background())
-	sess, _ := transport.(*tunnel.Session)
+	sess, _ := transport.(tunnel.LeaseLink)
 	rs := &RemoteSession{
 		meta:           meta,
 		hostPub:        append(ed25519.PublicKey(nil), ticket.HostPubKey...),

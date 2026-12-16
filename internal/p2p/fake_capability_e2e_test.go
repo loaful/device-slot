@@ -42,7 +42,7 @@ func (s *fakeCapSession) Close() error {
 	return nil
 }
 
-func (d *fakeCapDriver) Serve(_ hostcap.Device, transport *tunnel.Session, spec hostcap.ServeSpec) (hostcap.Session, error) {
+func (d *fakeCapDriver) Serve(_ hostcap.Device, transport tunnel.LeaseLink, spec hostcap.ServeSpec) (hostcap.Session, error) {
 	disp := session.NewDispatcher(spec.Gate, spec.Ticket.Grants, tunnel.DirCallerToHost)
 	if err := disp.Handle(tunnel.CapInfo, func(_ context.Context, _ tunnel.StreamHeader, st tunnel.Stream) {
 		d.echoes.Add(1)

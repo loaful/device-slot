@@ -570,6 +570,7 @@ type Session struct {
 	onTerminalSync      func(TerminalNotice)
 	onTerminal          func(TerminalNotice)
 	onCommit            func(path PathKind, epoch uint64) error
+	commitGuard         func(path PathKind, base, epoch uint64) error
 	onProgress          func(phase ClosePhase, bytes uint64)
 	onDataLaneClosed    func()
 	onPeerAttribution   func(PathAttribution)
@@ -1732,8 +1733,14 @@ func (s *Session) ctlReadLoop() {
 			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
 				continue
 			}
-			// v0.4.0 single-commit accepts strictly epoch == 1 (G3-A6).
-			if msg.Epoch != 1 {
+			// Without a commit guard a carrier accepts only the activation
+			// commit (epoch 1, base 0; G3-A6). A lease-scoped coordinator
+			// installs a guard that validates later epochs against its floor
+			// (v0.9.0 spec §6.3); each carrier still commits exactly once.
+			s.handlerMu.RLock()
+			guard := s.commitGuard
+			s.handlerMu.RUnlock()
+			if guard == nil && (msg.Epoch != 1 || msg.Base != 0) {
 				continue
 			}
 			// Bind committed path tier strictly to the actual carrier lane
@@ -1769,6 +1776,12 @@ func (s *Session) ctlReadLoop() {
 			s.handlerMu.RLock()
 			cb := s.onCommit
 			s.handlerMu.RUnlock()
+			if guard != nil {
+				if gerr := guard(localPath, msg.Base, msg.Epoch); gerr != nil {
+					s.commitMu.Unlock()
+					continue
+				}
+			}
 			if cb != nil {
 				if cerr := cb(localPath, msg.Epoch); cerr != nil {
 					s.commitMu.Unlock()
@@ -2043,11 +2056,29 @@ func commitPathAgrees(local, remote PathKind) (PathKind, bool) {
 // SendCommit sends a generation-bound Commit message on the ctl lane and waits
 // bounded by ctx for the matching CommitAck (used by Goal 03 single-commit).
 func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) error {
+	return s.SendCommitFrom(ctx, path, epoch-1, epoch)
+}
+
+// SetCommitGuard installs the Host-side validator for Commit(base, epoch)
+// on this carrier (v0.9.0 spec §6.3). It runs under the carrier's commit
+// lock before the commit is accepted; an error drops the Commit unanswered.
+func (s *Session) SetCommitGuard(fn func(path PathKind, base, epoch uint64) error) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.commitGuard = fn
+	s.handlerMu.Unlock()
+}
+
+// SendCommitFrom sends Commit(base, epoch) and waits for its identical ack:
+// base is the highest epoch the Caller issued before this one.
+func (s *Session) SendCommitFrom(ctx context.Context, path PathKind, base, epoch uint64) error {
 	if s == nil {
 		return envelope.New(envelope.CodeInvalidInput, "nil session")
 	}
-	if !path.Valid() || epoch == 0 {
-		return envelope.New(envelope.CodeInvalidInput, "invalid commit path %q or epoch %d", path, epoch)
+	if !path.Valid() || epoch == 0 || base >= epoch {
+		return envelope.New(envelope.CodeInvalidInput, "invalid commit path %q or epoch %d (base %d)", path, epoch, base)
 	}
 	ackCh := make(chan CtlMessage, 1)
 	s.commitMu.Lock()
@@ -2067,6 +2098,7 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 		Fence:   s.fence,
 		Path:    path,
 		Epoch:   epoch,
+		Base:    base,
 	}); err != nil {
 		return err
 	}
