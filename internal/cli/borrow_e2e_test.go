@@ -1841,9 +1841,11 @@ exit 9
 			}
 			<-provDone
 		} else {
-			// Abruptly shut down the broker without owner_revoked so transport drops.
+			// Abruptly shut down the broker without owner_revoked so the
+			// carrier drops; the lease stays in its reconnect window (v0.9.0
+			// spec §8), so the provider ends only after its grace.
 			_ = brokerSrv.Close(context.Background())
-			<-provDone
+			defer func() { <-provDone }()
 		}
 
 		// Give caller's transport watcher a beat to observe EOF before child exits.
@@ -1870,9 +1872,10 @@ exit 9
 		if code != 9 {
 			t.Fatalf("child exit = %d, want 9", code)
 		}
-		validDrop := ev.Cause == lend.CauseBrokerClosed || ev.Cause == lend.CauseTransportError
-		if ev.Event != "borrow_ended" || !validDrop || ev.ReleaseConfirmed == nil || *ev.ReleaseConfirmed {
-			t.Fatalf("borrow_ended = %+v, want cause=broker_closed|transport_error release_confirmed=false", ev)
+		// The child exited while the lease was reconnecting: the Caller
+		// released it, and no carrier could confirm the release.
+		if ev.Event != "borrow_ended" || ev.Cause != lend.CauseCallerReleased || ev.ReleaseConfirmed == nil || *ev.ReleaseConfirmed {
+			t.Fatalf("borrow_ended = %+v, want cause=caller_released release_confirmed=false", ev)
 		}
 		if ev.CloseReport == nil || ev.CloseReport.Path != tunnel.PathRelay {
 			t.Fatalf("borrow_ended missing CloseReport: %+v", ev)

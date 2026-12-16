@@ -23,6 +23,8 @@ type linkFixture struct {
 	callerAuth tunnel.CallerAuth
 	hostAuth   tunnel.HostAuth
 	mux        tunnel.MuxConfig
+
+	firstCaller, firstHost *tunnel.Session
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -116,6 +118,7 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 		}
 		return cfg
 	}
+	f.firstCaller, f.firstHost = cs, h.s
 	caller = session.NewLink(cs, cfgFor(true))
 	host = session.NewLink(h.s, cfgFor(false))
 	t.Cleanup(func() {
@@ -266,4 +269,45 @@ func TestLinkWithoutRecoveryEndsWithTheCarrier(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("lease survived a lost carrier without recovery")
 	}
+}
+
+// Frames lost after a ladder socket paired (a partition that heals inside
+// the grace window): the stalled handshake is re-dialed, so the lease
+// recovers soon after the partition heals instead of at grace end.
+func TestLinkRecoversAfterAPartitionHeals(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 20*time.Second, true)
+	f.bs.SetPartition(true)
+	f.bs.DisconnectAll()
+	time.Sleep(2 * time.Second)
+	f.bs.SetPartition(false)
+	healed := time.Now()
+	waitEpoch(t, caller, 2, 6*time.Second)
+	waitEpoch(t, host, 2, 6*time.Second)
+	t.Logf("recovered %v after the partition healed", time.Since(healed).Round(time.Millisecond))
+	if d := time.Since(healed); d > 4*time.Second {
+		t.Fatalf("recovered %v after the partition healed, want <= 4 s", d)
+	}
+	roundTrip(t, caller, host, "after-partition")
+}
+
+// A carrier that ended for a non-reachability cause (here its lease
+// deadline) ends the lease with that cause: no recovery is attempted.
+func TestLinkNonReachabilityEndIsNotRecovered(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 10*time.Second, true)
+	f.firstHost.RecordCause(tunnel.CauseExpired, tunnel.PhaseActive)
+	_ = f.firstHost.Close()
+	select {
+	case <-host.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("host lease kept recovering after an expired carrier")
+	}
+	if c := host.CloseReport().Cause; c != tunnel.CauseExpired {
+		t.Fatalf("host cause = %s, want expired", c)
+	}
+	if n := host.Recoveries(); n != 0 {
+		t.Fatalf("host recoveries = %d, want 0", n)
+	}
+	_ = caller
 }

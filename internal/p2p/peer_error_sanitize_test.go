@@ -96,13 +96,14 @@ func TestE2EDirectCommitQUICApplicationErrorSanitized(t *testing.T) {
 
 	var observedRemoteAppErr bool
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          bp.callerBoot,
-		Secret:        bp.callerSecret,
-		DataDialer:    bp.dataDialer,
-		Direct:        cProv,
-		DirectTimeout: 4 * time.Second,
-		LeaseDL:       bp.leaseDL,
-		CtlDL:         bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             cProv,
+		DirectTimeout:      4 * time.Second,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 		OnBeforeCommit: func(_ tunnel.PathKind, s *tunnel.Session) error {
 			mu.Lock()
 			directSess = s
@@ -238,13 +239,14 @@ func TestE2EDirectLaneHandshakeQUICApplicationErrorSanitized(t *testing.T) {
 	}()
 
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          bp.callerBoot,
-		Secret:        bp.callerSecret,
-		DataDialer:    bp.dataDialer,
-		Direct:        cProv,
-		DirectTimeout: 4 * time.Second,
-		LeaseDL:       bp.leaseDL,
-		CtlDL:         bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             cProv,
+		DirectTimeout:      4 * time.Second,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	if sess != nil {
 		_ = sess.Close()

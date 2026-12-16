@@ -19,13 +19,13 @@ const (
 	maxCtlJSONDepth    = 8
 	maxCtlJSONKeys     = 64
 
-	CtlTypeChallenge      = "challenge"
-	CtlTypeAck            = "ack"
-	CtlTypeCommit         = "commit"
-	CtlTypeCommitAck      = "commit_ack"
+	CtlTypeChallenge = "challenge"
+	CtlTypeAck       = "ack"
+	CtlTypeCommit    = "commit"
+	CtlTypeCommitAck = "commit_ack"
 	// CtlTypeCommitConfirm is the Caller's first record after an identical
 	// CommitAck: it tells the Host its ack arrived (v0.9.0 spec §8 rgen).
-	CtlTypeCommitConfirm = "commit_confirm"
+	CtlTypeCommitConfirm  = "commit_confirm"
 	CtlTypeAttribution    = "attribution"
 	CtlTypeOwnerRevoked   = "owner_revoked"
 	CtlTypeCallerReleased = "caller_released"

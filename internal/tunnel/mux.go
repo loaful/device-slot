@@ -549,6 +549,7 @@ type Session struct {
 	streamsOpened     atomic.Uint64
 	activeOpened      atomic.Int64
 	activeAccepted    atomic.Int64
+	livenessHold      atomic.Int32
 	excessMu          sync.Mutex
 	consecutiveExcess int
 	lastExcessAt      time.Duration
@@ -734,6 +735,7 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 			s.recordCauseLocked(CauseLivenessLost, PhaseActive)
 			s.beginTeardown()
 		},
+		s.livenessActive,
 	)
 
 	// Install record-layer observability hooks for liveness tracking.
@@ -2071,6 +2073,26 @@ func commitPathAgrees(local, remote PathKind) (PathKind, bool) {
 // bounded by ctx for the matching CommitAck (used by Goal 03 single-commit).
 func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) error {
 	return s.SendCommitFrom(ctx, path, epoch-1, epoch)
+}
+
+// livenessActive reports an open data stream or screen on this carrier
+// (v0.9.0 spec §9: active carriers run the 1 s challenge cadence).
+func (s *Session) livenessActive() bool {
+	if s.activeOpened.Load() > 0 || s.activeAccepted.Load() > 0 || s.livenessHold.Load() > 0 {
+		return true
+	}
+	s.screenMu.Lock()
+	n := len(s.screenConns)
+	s.screenMu.Unlock()
+	return n > 0
+}
+
+// HoldLive keeps this carrier on the active liveness cadence until the
+// returned release runs (a screen served outside the ctl lane, a UI).
+func (s *Session) HoldLive() (release func()) {
+	s.livenessHold.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { s.livenessHold.Add(-1) }) }
 }
 
 // CommitConfirmed closes on the Host once the Caller confirmed it received

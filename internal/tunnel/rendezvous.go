@@ -59,7 +59,10 @@ type LadderConfig struct {
 	// OnPaired, when set, receives every authenticated pair (Host side: the
 	// Caller decides which one carries the Commit) and DialLadder keeps going
 	// until ctx ends; when nil DialLadder returns the first pair.
-	OnPaired func(conn *EncryptedConn, rgen uint64, s int)
+	// It returns a channel closed when that pair failed before the Caller
+	// committed on it; the slot is then dialed again (the Caller re-dials
+	// a closed pairing on the same slot).
+	OnPaired func(conn *EncryptedConn, rgen uint64, s int) <-chan struct{}
 	// Now is the monotonic clock (tests).
 	Now func() time.Time
 }
@@ -152,6 +155,16 @@ func DialLadder(ctx context.Context, cfg LadderConfig) (LadderResult, error) {
 					return
 				}
 				if err == nil {
+					if cfg.OnPaired != nil {
+						failed := cfg.OnPaired(conn, rgen, s)
+						select {
+						case <-failed:
+							n = -1 // re-dial this slot at once
+							continue
+						case <-ctx.Done():
+							return
+						}
+					}
 					select {
 					case events <- ladderEvent{rgen: rgen, slot: s, conn: conn}:
 					case <-ctx.Done():
@@ -233,10 +246,6 @@ func DialLadder(ctx context.Context, cfg LadderConfig) (LadderResult, error) {
 					}
 				}
 				fill(ev.rgen)
-				continue
-			}
-			if cfg.OnPaired != nil {
-				cfg.OnPaired(ev.conn, ev.rgen, ev.slot)
 				continue
 			}
 			return LadderResult{Conn: ev.conn, RGen: ev.rgen, Slot: ev.slot}, nil

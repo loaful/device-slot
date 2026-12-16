@@ -181,7 +181,8 @@ func runFakeCapability(t *testing.T, mode lend.TransportMode) {
 	expWall := time.Unix(tk.ExpiresAtUnix, 0).UTC()
 	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expWall, expWall.Sub(time.Unix(tk.IssuedAtUnix, 0)), time.Now, nil)
 	callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot: bo.res, Secret: sec, DataDialer: dataDialer, Direct: callerProv, DisableSTUN: true,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bo.res, Secret: sec, DataDialer: dataDialer, Direct: callerProv, DisableSTUN: true,
 		LeaseDL: leaseDL, CtlDL: leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace),
 	})
 	if err != nil {

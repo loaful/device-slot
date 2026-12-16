@@ -60,16 +60,17 @@ func negotiateTestPair(
 	}()
 
 	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:              bp.callerBoot,
-		Secret:            bp.callerSecret,
-		DataDialer:        bp.dataDialer,
-		Direct:            callerProv,
-		DirectTimeout:     5 * time.Second,
-		STUNURI:           stunURI,
-		STUNGatherTimeout: 500 * time.Millisecond,
-		DisableSTUN:       disableSTUN,
-		LeaseDL:           bp.leaseDL,
-		CtlDL:             bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             callerProv,
+		DirectTimeout:      5 * time.Second,
+		STUNURI:            stunURI,
+		STUNGatherTimeout:  500 * time.Millisecond,
+		DisableSTUN:        disableSTUN,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession: %v", err)

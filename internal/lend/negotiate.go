@@ -148,7 +148,14 @@ func extractDirectAttribution(res *DirectResult, err error) (*tunnel.PathAttribu
 // CallerNegotiateParams configures Caller-side post-Accept path convergence
 // (spec §4, v0.7.0 spec §1 D1.4 & D2). Caller is the sole decision maker with
 // a single-write atomic choice (undecided -> direct | relay).
+// DefaultHappyEyeballsDelay is when an unresolved auto-mode direct attempt
+// gets a parallel relay dial (v0.9.0 spec §7).
+const DefaultHappyEyeballsDelay = 700 * time.Millisecond
+
 type CallerNegotiateParams struct {
+	// HappyEyeballsDelay overrides DefaultHappyEyeballsDelay; negative
+	// disables the parallel relay dial (tests).
+	HappyEyeballsDelay     time.Duration
 	Boot                   *BootstrapResult
 	Secret                 *CallerSecret
 	DataDialer             tunnel.DataChannelDialer
@@ -257,20 +264,20 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 		ctlCheckDL = p.CtlDL.Check
 	}
 
-	dialAndCommitRelay := func(reason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (*tunnel.Session, error) {
+	// dialRelay dials and authenticates the relay carrier without committing.
+	dialRelay := func(rctx context.Context, reason tunnel.FallbackReason) (*tunnel.Session, context.CancelFunc, error) {
 		if p.DataDialer == nil {
-			return nil, envelope.New(envelope.CodeInternal, "relay data dialer not configured")
+			return nil, nil, envelope.New(envelope.CodeInternal, "relay data dialer not configured")
 		}
 		rem := remainingPostAccept()
 		if rem <= 0 {
 			if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
-				return nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
+				return nil, nil, envelope.New(envelope.CodeLeaseExpired, "lend lease %s expired before relay dial", tk.LeaseID)
 			}
-			return nil, envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before relay dial")
+			return nil, nil, envelope.New(envelope.CodeBrokerUnreachable, "post-accept negotiation cap exceeded before relay dial")
 		}
 		effRelayTimeout := min(relayTimeout, rem)
-		dialCtx, cancelDial := context.WithTimeout(ctx, effRelayTimeout)
-		defer cancelDial()
+		dialCtx, cancelDial := context.WithTimeout(rctx, effRelayTimeout)
 
 		callerAuth := tunnel.CallerAuth{
 			ExpectedHostPub:    grant.HostPubKey,
@@ -292,8 +299,13 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 			CtlCheckDeadline: ctlCheckDL,
 		})
 		if err != nil {
-			return nil, err
+			cancelDial()
+			return nil, nil, err
 		}
+		return sess, cancelDial, nil
+	}
+	// commitRelay commits epoch 1 on a dialed relay carrier.
+	commitRelay := func(sess *tunnel.Session, dialCtx context.Context, reason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (*tunnel.Session, error) {
 		if p.OnBeforeCommit != nil {
 			if herr := p.OnBeforeCommit(tunnel.PathRelay, sess); herr != nil {
 				_ = sess.Close()
@@ -315,6 +327,16 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 			_ = p.Boot.Signaling.Close()
 		}
 		return sess, nil
+	}
+	dialAndCommitRelay := func(reason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (*tunnel.Session, error) {
+		sess, cancelDial, err := dialRelay(ctx, reason)
+		if err != nil {
+			return nil, err
+		}
+		defer cancelDial()
+		dctx, dcancel := context.WithTimeout(ctx, relayTimeout)
+		defer dcancel()
+		return commitRelay(sess, dctx, reason, directAttr, directDur)
 	}
 
 	// Single-write atomic decision variable (spec §4 rule 1).
@@ -388,26 +410,152 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 	// outer deadline/cancellation (lease expiry, post-Accept cap, or caller
 	// cancel) and must abort rather than fall back to relay (G2S3-F5).
 	directCtx, cancelDirect := context.WithDeadline(ctx, directDeadline)
-	directRes, directErr := p.Direct.EstablishCaller(directCtx, DirectAttemptParams{
-		Token:                  p.Boot.Token,
-		Signaling:              p.Boot.Signaling,
-		SignalingCtx:           sigCtx,
-		Ticket:                 tk,
-		CallerPriv:             p.Secret.CallerPriv,
-		CallerDataPriv:         p.Secret.CallerDataPriv,
-		ExpectedHostPub:        grant.HostPubKey,
-		CheckDeadline:          checkDL,
-		CtlCheckDeadline:       ctlCheckDL,
-		STUNURI:                stunURI,
-		STUNGatherTimeout:      p.STUNGatherTimeout,
-		DirectTimeout:          budgets.ICETimeout,
-		DirectHandshakeTimeout: budgets.HandshakeTimeout,
-		Epoch:                  1,
-		Watchdog:               p.Watchdog,
-		Now:                    p.Now,
-		NowMono:                p.NowMono,
-	})
+	type directOut struct {
+		res *DirectResult
+		err error
+	}
+	directCh := make(chan directOut, 1)
+	go func() {
+		r, e := p.Direct.EstablishCaller(directCtx, DirectAttemptParams{
+			Token:                  p.Boot.Token,
+			Signaling:              p.Boot.Signaling,
+			SignalingCtx:           sigCtx,
+			Ticket:                 tk,
+			CallerPriv:             p.Secret.CallerPriv,
+			CallerDataPriv:         p.Secret.CallerDataPriv,
+			ExpectedHostPub:        grant.HostPubKey,
+			CheckDeadline:          checkDL,
+			CtlCheckDeadline:       ctlCheckDL,
+			STUNURI:                stunURI,
+			STUNGatherTimeout:      p.STUNGatherTimeout,
+			DirectTimeout:          budgets.ICETimeout,
+			DirectHandshakeTimeout: budgets.HandshakeTimeout,
+			Epoch:                  1,
+			Watchdog:               p.Watchdog,
+			Now:                    p.Now,
+			NowMono:                p.NowMono,
+		})
+		directCh <- directOut{r, e}
+	}()
+
+	// Happy Eyeballs (v0.9.0 spec §7): in auto mode, at 700 ms unresolved
+	// the Caller sends path_choose{relay_dial} and dials relay while ICE
+	// keeps running; the first carrier ready is committed as epoch 1.
+	var (
+		directRes *DirectResult
+		directErr error
+	)
+	type relayOut struct {
+		sess   *tunnel.Session
+		cancel context.CancelFunc
+		err    error
+	}
+	var relayCh chan relayOut
+	relayCtx, cancelRelay := context.WithCancel(ctx)
+	defer cancelRelay()
+	var heC <-chan time.Time
+	if effTransport == TransportAuto && p.Boot.Signaling != nil && p.DataDialer != nil {
+		delay := p.HappyEyeballsDelay
+		if delay == 0 {
+			delay = DefaultHappyEyeballsDelay
+		}
+		if delay > 0 {
+			heTimer := time.NewTimer(delay)
+			defer heTimer.Stop()
+			heC = heTimer.C
+		}
+	}
+	startRelay := func() error {
+		cctx, ccancel := context.WithTimeout(ctx, min(defaultHandshakeTimeout, max(remainingPostAccept(), time.Millisecond)))
+		err := p.Boot.Signaling.SendChoose(cctx, PathChoose{Path: tunnel.PathRelay, Attempt: 1, Reason: tunnel.FallbackRelayDial})
+		ccancel()
+		if err != nil {
+			return sanitizeSignalingError("send relay_dial failed", err)
+		}
+		relayCh = make(chan relayOut, 1)
+		go func() {
+			sess, c, err := dialRelay(relayCtx, tunnel.FallbackRelayDial)
+			relayCh <- relayOut{sess, c, err}
+		}()
+		return nil
+	}
+	directPending := true
+	var relayErr error
+race:
+	for {
+		select {
+		case d := <-directCh:
+			directPending = false
+			directRes, directErr = d.res, d.err
+			if directErr == nil && directRes != nil && directRes.Session != nil {
+				break race // direct first: the relay dial is cancelled below
+			}
+			if relayCh == nil {
+				break race // the pre-race fallback rules apply
+			}
+			if _, reach := AsDirectFallbackError(directErr); !reach {
+				break race // security/policy failure: abort, never relay
+			}
+			if relayErr != nil {
+				break race
+			}
+		case <-heC:
+			heC = nil
+			if directPending && relayCh == nil {
+				if err := startRelay(); err != nil {
+					cancelDirect()
+					<-directCh
+					return nil, err
+				}
+			}
+		case r := <-relayCh:
+			relayCh = nil
+			if r.err != nil {
+				relayErr = r.err
+				if !directPending {
+					cancelDirect()
+					return nil, r.err
+				}
+				continue
+			}
+			// Relay is ready first: it carries epoch 1, and ICE stops (its
+			// signaling reads run on sigCtx, so both are cancelled).
+			cancelDirect()
+			cancelSig()
+			if directPending {
+				if d := <-directCh; d.res != nil && d.res.Session != nil {
+					_ = d.res.Session.Close()
+				}
+			}
+			if !choice.CompareAndSwap(choiceUndecided, choiceRelay) {
+				_ = r.sess.Close()
+				r.cancel()
+				return nil, envelope.New(envelope.CodeInternal, "caller path choice already locked")
+			}
+			defer r.cancel()
+			cctx, ccancel := context.WithTimeout(ctx, relayTimeout)
+			defer ccancel()
+			return commitRelay(r.sess, cctx, tunnel.FallbackRelayDial, nil, time.Since(directStart))
+		}
+	}
 	cancelDirect()
+	if relayCh != nil || relayErr != nil {
+		// The race started and direct decided it: drop the relay attempt.
+		cancelRelay()
+		if relayCh != nil {
+			if r := <-relayCh; r.sess != nil {
+				_ = r.sess.Close()
+				r.cancel()
+			}
+		}
+		if directErr != nil {
+			if _, reach := AsDirectFallbackError(directErr); reach {
+				if relayErr != nil {
+					return nil, relayErr
+				}
+			}
+		}
+	}
 	directDur := time.Since(directStart)
 	if directErr == nil && directRes != nil && directRes.Session != nil {
 		// Lock choice=direct permanently; NEVER send path_choose after this.
@@ -629,7 +777,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		ctlCheckDL = p.CtlDL.Check
 	}
 
-	dialAndAwaitRelayCommit := func(sessionReason, ownerLocalReason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (HostNegotiateResult, error) {
+	dialAndAwaitRelayCommitIn := func(rctx context.Context, sessionReason, ownerLocalReason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (HostNegotiateResult, error) {
 		ownerReason := ownerLocalReason
 		if sessionReason == tunnel.FallbackForcedRelay {
 			ownerReason = tunnel.FallbackForcedRelay
@@ -655,7 +803,7 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: cause, FallbackReason: sessionReason, OwnerAttribution: &attr}, err
 		}
 		effRelayTimeout := min(relayTimeout, rem)
-		dialCtx, cancelDial := context.WithTimeout(ctx, effRelayTimeout)
+		dialCtx, cancelDial := context.WithTimeout(rctx, effRelayTimeout)
 		defer cancelDial()
 
 		hostAuth := tunnel.HostAuth{
@@ -711,6 +859,10 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		}, nil
 	}
 
+	dialAndAwaitRelayCommit := func(sessionReason, ownerLocalReason tunnel.FallbackReason, directAttr *tunnel.PathAttribution, directDur time.Duration) (HostNegotiateResult, error) {
+		return dialAndAwaitRelayCommitIn(ctx, sessionReason, ownerLocalReason, directAttr, directDur)
+	}
+
 	// Forced relay: NEVER construct ICE (spec §3, §4 rule 7).
 	if effTransport == TransportRelay {
 		return dialAndAwaitRelayCommit(tunnel.FallbackForcedRelay, tunnel.FallbackForcedRelay, nil, 0)
@@ -763,7 +915,11 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			}
 			if msg.Choose != nil {
 				chooseCh <- *msg.Choose
-				return
+				if msg.Choose.Reason != tunnel.FallbackRelayDial {
+					return
+				}
+				// Happy Eyeballs: ICE keeps running, so later candidate
+				// waves are still read.
 			}
 		}
 	}()
@@ -864,6 +1020,118 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		}, nil
 	}
 
+	// hostRace runs the Host half of Happy Eyeballs (v0.9.0 spec §7): on
+	// path_choose{relay_dial} it dials relay while ICE keeps running, and
+	// takes whichever carrier the Caller commits on; the other one stops.
+	// sess is the established, uncommitted direct carrier (nil while ICE
+	// still runs or after it failed), commitCh its pending WaitCommit.
+	hostRace := func(sess *tunnel.Session, commitCh <-chan error) (HostNegotiateResult, error) {
+		raceCtx, raceCancel := context.WithCancel(ctx)
+		defer raceCancel()
+		type relayRes struct {
+			res HostNegotiateResult
+			err error
+		}
+		relayCh := make(chan relayRes, 1)
+		go func() {
+			r, err := dialAndAwaitRelayCommitIn(raceCtx, tunnel.FallbackRelayDial, tunnel.FallbackRelayDial, directResAttr, directResDur)
+			relayCh <- relayRes{r, err}
+		}()
+		dDone := directDoneCh
+		if sess != nil {
+			dDone = nil
+		}
+		dropRelay := func() {
+			raceCancel()
+			if r := <-relayCh; r.res.Session != nil {
+				_ = r.res.Session.Close()
+			}
+		}
+		for {
+			select {
+			case <-dDone:
+				dDone = nil
+				if directResErr == nil && directResSess != nil {
+					sess = directResSess
+					ch := make(chan error, 1)
+					go func(s *tunnel.Session) {
+						_, _, err := s.WaitCommit(waitCtx)
+						ch <- err
+					}(sess)
+					commitCh = ch
+					continue
+				}
+				if isNonReachabilityHostDirectErr(directResErr, directCanceledByHost.Load()) {
+					dropRelay()
+					cancelSig()
+					attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
+					return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, FallbackReason: directResFB, OwnerAttribution: &attr}, directResErr
+				}
+				if relayCh == nil {
+					cancelSig()
+					attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
+					return HostNegotiateResult{Phase: tunnel.PhaseRelayDial, Cause: tunnel.CausePathNegotiationLost, FallbackReason: directResFB, OwnerAttribution: &attr}, directResErr
+				}
+			case cerr := <-commitCh:
+				commitCh = nil
+				if cerr == nil || !sess.ForbidCommitIfUncommitted() {
+					dropRelay()
+					return finishDirectCommit(sess, 0)
+				}
+				_ = sess.Close()
+				sess = nil
+			case r := <-relayCh:
+				if r.err == nil {
+					// Relay committed: ICE stops (a later upgrade path).
+					if sess != nil {
+						if !sess.ForbidCommitIfUncommitted() {
+							_ = r.res.Session.Close()
+							return finishDirectCommit(sess, 0)
+						}
+						stopDirect(sess)
+					} else {
+						cancelHostDirect()
+						if dDone != nil {
+							<-dDone
+						}
+						if directResSess != nil {
+							_ = directResSess.Close()
+						}
+					}
+					cancelSig()
+					return r.res, nil
+				}
+				if sess == nil && dDone == nil {
+					cancelSig()
+					return r.res, r.err
+				}
+				relayCh = nil
+			case <-waitCtx.Done():
+				dropRelayIfRunning := relayCh != nil
+				raceCancel()
+				if dropRelayIfRunning {
+					if r := <-relayCh; r.res.Session != nil {
+						_ = r.res.Session.Close()
+					}
+				}
+				if sess != nil {
+					stopDirect(sess)
+				} else {
+					cancelHostDirect()
+					if dDone != nil {
+						<-dDone
+					}
+				}
+				cause := tunnel.CausePathNegotiationLost
+				if p.LeaseDL != nil && p.LeaseDL.IsExpired() {
+					cause = tunnel.CauseExpired
+				}
+				attr := mergePathAttribution(directResAttr, time.Since(negotiateStart), directResDur, 0, 0, directResFB)
+				return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: cause, FallbackReason: directResFB, OwnerAttribution: &attr}, waitCtx.Err()
+			}
+		}
+	}
+
 	// Phase 1: wait for direct session establishment, path_choose{relay},
 	// /v1/lend loss, or absolute deadline/cancellation.
 	var directSess *tunnel.Session
@@ -872,6 +1140,9 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 	for directSess == nil {
 		select {
 		case choose := <-chooseCh:
+			if choose.Reason == tunnel.FallbackRelayDial && !directFailed && effTransport == TransportAuto {
+				return hostRace(nil, nil)
+			}
 			if !directFailed {
 				cancelHostDirect()
 				<-directDoneCh
@@ -1041,6 +1312,9 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 		return HostNegotiateResult{Phase: tunnel.PhaseDirectAttempt, Cause: tunnel.CausePathNegotiationLost, SetupDuration: directSetupDur, OwnerAttribution: &attr}, cerr
 
 	case choose := <-chooseCh:
+		if choose.Reason == tunnel.FallbackRelayDial && effTransport == TransportAuto {
+			return hostRace(directSess, commitCh)
+		}
 		// Atomic single-Commit gate under commitMu: either Commit already won
 		// (stay on direct) or future Commit is permanently forbidden before
 		// closing direct and switching to relay.

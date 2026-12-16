@@ -266,3 +266,43 @@ func TestBrokerCloseCodesMatchTheLadderPremise(t *testing.T) {
 		t.Fatalf("rendezvous timeout close = %v (%v), want 1000", code, err)
 	}
 }
+
+// The Host keeps a slot after a pair that failed before the Caller
+// committed on it: repeated failed pairs inside one outage are re-dialed on
+// the same slot instead of burning the window.
+func TestLadderHostRedialsAfterFailedPairs(t *testing.T) {
+	f := newLadderFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pairs := make(chan int, 16)
+	hostDone := make(chan error, 1)
+	go func() {
+		_, err := tunnel.DialLadder(ctx, tunnel.LadderConfig{
+			RGens: []uint64{1},
+			Try:   f.try("host", nil),
+			OnPaired: func(conn *tunnel.EncryptedConn, _ uint64, s int) <-chan struct{} {
+				_ = conn.Close() // the pair fails before any Commit
+				pairs <- s
+				failed := make(chan struct{})
+				close(failed)
+				return failed
+			},
+		})
+		hostDone <- err
+	}()
+	const want = 5
+	for i := 0; i < want; i++ {
+		res, err := tunnel.DialLadder(ctx, tunnel.LadderConfig{RGens: []uint64{1}, Try: f.try("caller", nil)})
+		if err != nil {
+			t.Fatalf("caller pair %d: %v", i, err)
+		}
+		_ = res.Conn.Close()
+		select {
+		case <-pairs:
+		case <-ctx.Done():
+			t.Fatalf("host saw %d pairs, want %d", i, want)
+		}
+	}
+	cancel()
+	<-hostDone
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -67,6 +68,8 @@ type LinkConfig struct {
 	// new epoch (telemetry and tests).
 	OnCrossing func(epoch uint64, path tunnel.PathKind)
 }
+
+const recoverRetryPause = 100 * time.Millisecond
 
 type linkPhase int
 
@@ -194,8 +197,14 @@ func (l *Link) guardCommit(_ tunnel.PathKind, base, epoch uint64) error {
 	if l.phase == linkEnded || l.sealed {
 		return errors.New("lease ended")
 	}
-	if epoch != base+1 || epoch <= l.floor || (l.floor != base && l.floor+1 != base) {
-		return errors.New("commit outside the recovery floor")
+	// Folded reconciliation (docs/models/v090-epoch.md): Commit(e) carries
+	// base = e-1, the Caller's previous epoch, and is accepted only above
+	// the floor; accepting it burns every epoch the Caller gave up. There is
+	// no (i, h) window: the Caller never rolls i back, so after two lost
+	// Commits the floor trails base by more than one (EpochRegistry
+	// ER_window: Recoverable is violated with the window).
+	if epoch != base+1 || epoch <= l.floor {
+		return errors.New("commit at or below the recovery floor")
 	}
 	if l.cfg.Admit != nil {
 		if err := l.cfg.Admit(); err != nil {
@@ -225,7 +234,19 @@ func (l *Link) watch(c Carrier) {
 		cp := n
 		l.termNotice, terminal = &cp, true
 	}
-	if terminal || l.cfg.Recover == nil || l.sealed {
+	// Only a reachability loss is recovered (spec §8); a deadline, fence,
+	// binding or policy end of the carrier ends the lease with its cause.
+	reachability := recoverableCause(c.CloseReport().Cause)
+	admitErr := error(nil)
+	if l.cfg.Admit != nil {
+		admitErr = l.cfg.Admit()
+	}
+	if terminal || l.cfg.Recover == nil || l.sealed || !reachability || admitErr != nil {
+		if admitErr != nil && l.cause == "" {
+			if ae := envelope.As(admitErr); ae.Code == envelope.CodeLeaseExpired {
+				l.cause, l.causePh = tunnel.CauseExpired, tunnel.PhaseActive
+			}
+		}
 		l.mu.Unlock()
 		l.end()
 		return
@@ -236,7 +257,18 @@ func (l *Link) watch(c Carrier) {
 	}
 	lossAt := l.lossAt
 	l.mu.Unlock()
+	l.observe("loss", 0, c.CloseReport().Cause)
 	l.recover(lossAt)
+}
+
+// recoverableCause reports a carrier end that a replacement carrier can
+// cure: lost liveness, a transport error, or a closed broker connection.
+func recoverableCause(c tunnel.CloseCause) bool {
+	switch c {
+	case tunnel.CauseLivenessLost, tunnel.CauseTransportError, tunnel.CauseBrokerClosed, "":
+		return true
+	}
+	return false
 }
 
 // graceEnd is the end of the recovery window that started at lossAt.
@@ -262,7 +294,14 @@ func (l *Link) recover(lossAt time.Time) {
 		if ctx.Err() != nil {
 			l.mu.Lock()
 			if l.phase != linkEnded && l.cause == "" && l.ctx.Err() == nil {
+				// The window ran out: the lease deadline when it capped
+				// the window, the carrier's liveness otherwise.
 				l.cause, l.causePh = tunnel.CauseLivenessLost, tunnel.PhaseActive
+				if l.cfg.LeaseDeadline != nil {
+					if dl := l.cfg.LeaseDeadline(); !dl.IsZero() && !l.cfg.Now().Before(dl) {
+						l.cause = tunnel.CauseExpired
+					}
+				}
 			}
 			l.mu.Unlock()
 			l.end()
@@ -275,8 +314,19 @@ func (l *Link) recover(lossAt time.Time) {
 			round.Guard = l.guardCommit
 		}
 		l.mu.Unlock()
+		started := l.cfg.Now()
 		c, err := l.cfg.Recover(ctx, round)
 		if err != nil {
+			// A round that failed at once (a refused handshake, a lease
+			// predicate) is retried after a short pause, never spun.
+			if l.cfg.Now().Sub(started) < recoverRetryPause {
+				t := time.NewTimer(recoverRetryPause)
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+					t.Stop()
+				}
+			}
 			continue
 		}
 		if l.install(ctx, c) {
@@ -351,6 +401,7 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	}
 	l.wg.Add(1)
 	go l.watch(c)
+	l.observe("crossing", epoch, "")
 	if l.cfg.OnCrossing != nil {
 		l.cfg.OnCrossing(epoch, c.Path())
 	}
@@ -615,4 +666,31 @@ func (l *Link) CloseReport() tunnel.CloseReport {
 func (l *Link) LocalAttribution() *tunnel.PathAttribution {
 	c, _, _ := l.current()
 	return c.LocalAttribution()
+}
+
+// LinkEvent is one observable step of a Link (test seam; zero secrets).
+type LinkEvent struct {
+	Caller bool
+	// Kind is "loss" (a carrier loss entered recovery), "crossing" (a
+	// replacement carrier published Epoch), or "end".
+	Kind  string
+	Epoch uint64
+	Cause tunnel.CloseCause
+	At    time.Time
+}
+
+var linkObserver atomic.Pointer[func(LinkEvent)]
+
+// ObserveLinkEvents installs fn for every Link's events and returns a func
+// that removes it. It is a test seam for the failover matrix; nothing in
+// the shipped binary installs an observer.
+func ObserveLinkEvents(fn func(LinkEvent)) (restore func()) {
+	linkObserver.Store(&fn)
+	return func() { linkObserver.CompareAndSwap(&fn, nil) }
+}
+
+func (l *Link) observe(kind string, epoch uint64, cause tunnel.CloseCause) {
+	if fn := linkObserver.Load(); fn != nil {
+		(*fn)(LinkEvent{Caller: l.cfg.Caller, Kind: kind, Epoch: epoch, Cause: cause, At: time.Now()})
+	}
 }

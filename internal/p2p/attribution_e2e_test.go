@@ -101,6 +101,18 @@ type p2pE2ERunConfig struct {
 	ttl             time.Duration
 	directWaitCap   time.Duration
 	postAcceptCap   time.Duration
+	// heDelay sets the Caller's Happy Eyeballs relay dial delay; zero or
+	// negative keeps the race off (heDelayOrOff).
+	heDelay time.Duration
+}
+
+// heDelayOrOff keeps the Happy Eyeballs race off unless a test asks for
+// it: these e2e tests witness the direct/TURN machinery.
+func heDelayOrOff(d time.Duration) time.Duration {
+	if d == 0 {
+		return -1
+	}
+	return d
 }
 
 func runRealP2PLendE2E(t *testing.T, cfg p2pE2ERunConfig) p2pE2ERunResult {
@@ -240,6 +252,7 @@ func runRealP2PLendE2E(t *testing.T, cfg p2pE2ERunConfig) p2pE2ERunResult {
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
 	callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		HappyEyeballsDelay:     heDelayOrOff(cfg.heDelay),
 		Boot:                   bootRes,
 		Secret:                 sec,
 		DataDialer:             countingDialer,
@@ -344,6 +357,9 @@ func TestE2ELateICESelectionCompletesInsideSplitHandshakeBudget(t *testing.T) {
 		handshakeTO:    lend.DefaultDirectHandshakeTimeout,
 		disableSTUN:    true,
 		directWaitCap:  10 * time.Second,
+		// The split ICE/handshake budget is what this witnesses; with the
+		// Happy Eyeballs relay the loopback relay would win first (X4 rows).
+		heDelay: -1,
 	})
 
 	if out.relayDials != 0 {
@@ -672,6 +688,10 @@ func TestE2EForcedFailuresTwoSidedAttributionAndSentinels(t *testing.T) {
 				advisoryCommand: "adb shell echo " + sentinelUser + " " + sentinelIPv6 + " " + sentinelURL,
 				releaseReason:   "done " + sentinelUser + " " + sentinelURL + " " + sentinelIPv6,
 				directWaitCap:   10 * time.Second,
+				// Each case forces one direct failure class and checks its
+				// two-sided attribution on the confirmed-reachability fallback
+				// path; the Happy Eyeballs relay would win first and hide it.
+				heDelay: -1,
 			})
 
 			hostMetricsMu.Lock()
@@ -898,6 +918,7 @@ func TestE2EShortLeaseClampsPostSelectionHandshakeBudget(t *testing.T) {
 
 	start := time.Now()
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
 		Boot:                   bp.callerBoot,
 		Secret:                 bp.callerSecret,
 		DataDialer:             bp.dataDialer,
@@ -1027,6 +1048,7 @@ func TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t *testing.T) {
 		cCtx, cCancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cCancel()
 		sess, cErr := lend.NegotiateCallerSession(cCtx, lend.CallerNegotiateParams{
+			HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
 			Boot:                   bp.callerBoot,
 			Secret:                 bp.callerSecret,
 			DataDialer:             bp.dataDialer,
@@ -1107,6 +1129,7 @@ func TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t *testing.T) {
 		}()
 
 		sess, cErr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
 			Boot:                   bp.callerBoot,
 			Secret:                 bp.callerSecret,
 			DataDialer:             bp.dataDialer,
@@ -1200,6 +1223,7 @@ func TestE2EWrongCallerEd25519PinAbortsBothSidesWithoutFallback(t *testing.T) {
 	}()
 
 	sess, cErr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
 		Boot:                   bp.callerBoot,
 		Secret:                 bp.callerSecret,
 		DataDialer:             bp.dataDialer,

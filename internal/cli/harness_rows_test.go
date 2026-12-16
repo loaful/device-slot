@@ -128,6 +128,10 @@ func TestHarnessMatrixRows(t *testing.T) {
 // L0 LAN TTFF gates in Goal 01; X2/X3 TTFF stay recorded only).
 const hxL0TTFFMax = 1500 * time.Millisecond
 
+// hxRelayTTFFMax is the X2/X3 relay TTFF gate (v0.9.0 Goal 02 BOUNDARIES,
+// spec §13: relay epoch 1 within 4.5 s).
+const hxRelayTTFFMax = 4500 * time.Millisecond
+
 // hxCheckRow holds the structural asserts that already hold on v0.8.2
 // (commit, path classification, fallback class, zero broker data channels on
 // direct), that each row's impairment actually fired, and the L0 TTFF gate.
@@ -166,10 +170,16 @@ func hxRowProblems(row string, r hxResult) []string {
 			errf("%s: path=%q, want relay", row, r.Path)
 		}
 		// Reachability fallback only: never a security/pin classification.
+		// relay_dial: the Happy Eyeballs relay was Host-confirmed first.
 		switch r.FallbackReason {
-		case "ice_timeout", "ice_failed", "quic_handshake_timeout", "lane_handshake_failed", "no_candidates", "direct_timeout":
+		case "ice_timeout", "ice_failed", "quic_handshake_timeout", "lane_handshake_failed", "no_candidates", "direct_timeout", "relay_dial":
 		default:
 			errf("%s: fallback_reason=%q, want a pure reachability reason", row, r.FallbackReason)
+		}
+		// v0.9.0 Goal 02 gate (spec §13 X2/X3): relay epoch 1 with no
+		// 5 s ICE wait.
+		if r.TTFF <= 0 || r.TTFF > hxRelayTTFFMax {
+			errf("%s: TTFF %s, want 0 < TTFF <= %s", row, hxMS(r.TTFF), hxMS(hxRelayTTFFMax))
 		}
 	}
 	// The distinguishing impairment fired.

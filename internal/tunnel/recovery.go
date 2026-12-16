@@ -25,6 +25,16 @@ type RelayRecovery struct {
 
 const recoveryConnectBound = time.Second
 
+// recoveryCommitBound is how long the Host waits on a paired carrier for
+// the Caller's Commit before it re-dials the slot.
+const recoveryCommitBound = 3 * time.Second
+
+// recoveryHandshakeBound ends a ladder socket whose handshake has not
+// finished (a peer that never arrived, or frames lost after pairing): the
+// slot is then re-dialed (redial rule), so a stalled pairing never holds a
+// slot for the whole grace window.
+const recoveryHandshakeBound = 2500 * time.Millisecond
+
 func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) (*EncryptedConn, bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, recoveryConnectBound)
 	role := "host"
@@ -40,6 +50,9 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 	if ctl {
 		lane = 1
 	}
+	hctx, hcancel := context.WithTimeout(ctx, recoveryHandshakeBound)
+	defer hcancel()
+	ctx = hctx
 	var enc *EncryptedConn
 	if r.Caller != nil {
 		auth := *r.Caller
@@ -114,14 +127,20 @@ func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, erro
 	defer cancel()
 	won := make(chan *Session, 1)
 	cfg := r.ladder(rgens)
-	cfg.OnPaired = func(ctl *EncryptedConn, rgen uint64, slot int) {
+	cfg.OnPaired = func(ctl *EncryptedConn, rgen uint64, slot int) <-chan struct{} {
+		failed := make(chan struct{})
 		go func() {
 			c, err := r.carrier(ctx, ctl, rgen, slot)
 			if err != nil {
+				close(failed)
 				return
 			}
-			if _, _, err := c.WaitCommit(ctx); err != nil {
+			cctx, ccancel := context.WithTimeout(ctx, recoveryCommitBound)
+			_, _, err = c.WaitCommit(cctx)
+			ccancel()
+			if err != nil {
 				_ = c.Close()
+				close(failed)
 				return
 			}
 			select {
@@ -130,6 +149,7 @@ func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, erro
 				_ = c.Close()
 			}
 		}()
+		return failed
 	}
 	ladderDone := make(chan error, 1)
 	go func() {

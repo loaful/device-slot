@@ -515,13 +515,14 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 		}()
 
 		callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        callerProv,
-			DirectTimeout: 5 * time.Second,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			DirectTimeout:      5 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("caller negotiate: %v", err)
@@ -633,13 +634,14 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 					hCh <- r
 				}()
 				cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-					Boot:          bp.callerBoot,
-					Secret:        bp.callerSecret,
-					DataDialer:    bp.dataDialer,
-					Direct:        cProv,
-					DirectTimeout: 5 * time.Second,
-					LeaseDL:       bp.leaseDL,
-					CtlDL:         bp.ctlDL,
+					HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+					Boot:               bp.callerBoot,
+					Secret:             bp.callerSecret,
+					DataDialer:         bp.dataDialer,
+					Direct:             cProv,
+					DirectTimeout:      5 * time.Second,
+					LeaseDL:            bp.leaseDL,
+					CtlDL:              bp.ctlDL,
 				})
 				elapsed := time.Since(t0)
 				if err != nil {
@@ -772,15 +774,16 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 		}()
 
 		cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:              bp.callerBoot,
-			Secret:            bp.callerSecret,
-			DataDialer:        bp.dataDialer,
-			Direct:            cProv,
-			STUNURI:           "stun:198.51.100.30:3478",
-			STUNGatherTimeout: 1200 * time.Millisecond,
-			DirectTimeout:     5 * time.Second,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             cProv,
+			STUNURI:            "stun:198.51.100.30:3478",
+			STUNGatherTimeout:  1200 * time.Millisecond,
+			DirectTimeout:      5 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("caller late trickle: %v", err)
@@ -878,13 +881,14 @@ func TestPacedICEChecksVNet1sDropAndMatrix(t *testing.T) {
 		}()
 
 		_, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        cProv,
-			DirectTimeout: 3200 * time.Millisecond,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             cProv,
+			DirectTimeout:      3200 * time.Millisecond,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err == nil {
 			t.Fatal("expected forced direct to fail under 100% UDP drop")
@@ -1090,15 +1094,16 @@ func TestEndpointIdentityPairPinPrflxToSrflxAndEndpointChangeAborts(t *testing.T
 		}()
 
 		callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:              bp.callerBoot,
-			Secret:            bp.callerSecret,
-			DataDialer:        bp.dataDialer,
-			Direct:            callerProv,
-			STUNURI:           "stun:198.51.100.30:3478",
-			STUNGatherTimeout: 1 * time.Second,
-			DirectTimeout:     5 * time.Second,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			STUNURI:            "stun:198.51.100.30:3478",
+			STUNGatherTimeout:  1 * time.Second,
+			DirectTimeout:      5 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			releaseOnce.Do(func() { close(releaseWave2) })
@@ -1254,13 +1259,14 @@ func TestEndpointIdentityPairPinPrflxToSrflxAndEndpointChangeAborts(t *testing.T
 		}()
 
 		callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        callerProv,
-			DirectTimeout: 5 * time.Second,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			DirectTimeout:      5 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("caller negotiate: %v", err)
@@ -1522,15 +1528,16 @@ func TestQUICStartsImmediatelyWithoutWaitingForWave2(t *testing.T) {
 	}()
 
 	cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:              bp.callerBoot,
-		Secret:            bp.callerSecret,
-		DataDialer:        bp.dataDialer,
-		Direct:            cProv,
-		STUNURI:           "stun:198.51.100.99:3478",
-		STUNGatherTimeout: 1800 * time.Millisecond,
-		DirectTimeout:     5 * time.Second,
-		LeaseDL:           bp.leaseDL,
-		CtlDL:             bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             cProv,
+		STUNURI:            "stun:198.51.100.99:3478",
+		STUNGatherTimeout:  1800 * time.Millisecond,
+		DirectTimeout:      5 * time.Second,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 		OnBeforeCommit: func(path tunnel.PathKind, _ *tunnel.Session) error {
 			t.Logf("OnBeforeCommit at %s path=%s", time.Since(t0), path)
 			return nil
@@ -1619,13 +1626,14 @@ func TestQUICCompletesInOwnBudgetWhenICESelectsNearEndOfICEBudget(t *testing.T) 
 
 	const iceBudget = 1650 * time.Millisecond
 	cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          bp.callerBoot,
-		Secret:        bp.callerSecret,
-		DataDialer:    bp.dataDialer,
-		Direct:        callerProv,
-		DirectTimeout: iceBudget,
-		LeaseDL:       bp.leaseDL,
-		CtlDL:         bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             callerProv,
+		DirectTimeout:      iceBudget,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("caller failed when ICE finished near ICE budget end (metrics=%+v): %v", callerMetrics, err)

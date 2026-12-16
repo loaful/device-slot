@@ -6,20 +6,25 @@ import (
 )
 
 const (
-	// DefaultCtlIdleTimeout sends a ctl challenge after 10 s with no
-	// authenticated inbound ctl traffic (spec §5.4).
+	// Idle carriers (no open stream, no screen; v0.9.0 spec §9): a ctl
+	// challenge after 10 s with no authenticated inbound ctl traffic, dead
+	// 10 s later (20 s in all).
 	DefaultCtlIdleTimeout = 10 * time.Second
-	// DefaultCtlAckTimeout tears down the session if no matching ctl ack
-	// arrives within 20 s of sending a challenge (spec §5.4). Set to 19.5 s
-	// (500 ms scheduling headroom) so 10 s + ack timeout stays strictly <= 30 s
-	// under -race and OS timer jitter while remaining > 2x a 9 s stall.
-	DefaultCtlAckTimeout = 19500 * time.Millisecond
-	// DefaultDataAckTimeout tears down the session if any transmitted data-lane
-	// record goes without an authenticated peer RX seq report over ctl for 30 s
-	// (spec §5.4). Set to 29.5 s (500 ms scheduling headroom) so one-way data
-	// loss always tears down strictly <= 30 s while remaining > 3x a 9 s stall.
-	// Unsent bytes queued behind smux flow control are never tracked.
-	DefaultDataAckTimeout = 29500 * time.Millisecond
+	DefaultCtlAckTimeout  = 10 * time.Second
+	// DefaultDataAckTimeout bounds an idle carrier's transmitted data-lane
+	// record without an authenticated peer RX report (20 s). Unsent bytes
+	// queued behind smux flow control are never tracked.
+	DefaultDataAckTimeout = 20 * time.Second
+
+	// Active carriers (an open stream or screen; v0.9.0 spec §9): an
+	// authenticated nonce challenge every 1 s whose reply expires 1 s after
+	// its scheduled send (a stalled writer counts); 3 consecutive misses
+	// (3.0-4.05 s from a blackhole) or 4 s with transmitted data-lane bytes
+	// and no authenticated peer receipt declare the carrier dead.
+	DefaultActiveInterval      = time.Second
+	DefaultActiveReplyDeadline = time.Second
+	DefaultActiveMisses        = 3
+	DefaultBusyAckTimeout      = 4 * time.Second
 	// DefaultDataRXReportInterval bounds coalescing of data_rx_ack reports so
 	// steady bulk uploads emit ~2 tiny ctl frames/sec while idle/single frames
 	// report immediately.
@@ -34,6 +39,10 @@ type WatchdogConfig struct {
 	CtlIdleTimeout       time.Duration
 	CtlAckTimeout        time.Duration
 	DataAckTimeout       time.Duration
+	ActiveInterval       time.Duration
+	ActiveReplyDeadline  time.Duration
+	ActiveMisses         int
+	BusyAckTimeout       time.Duration
 	DataRXReportInterval time.Duration
 	TickInterval         time.Duration
 	// NowMono returns a monotonically non-decreasing duration. Defaults to
@@ -58,14 +67,26 @@ func (c WatchdogConfig) normalized() WatchdogConfig {
 	if out.DataRXReportInterval <= 0 {
 		out.DataRXReportInterval = DefaultDataRXReportInterval
 	}
+	if out.ActiveInterval <= 0 {
+		out.ActiveInterval = DefaultActiveInterval
+	}
+	if out.ActiveReplyDeadline <= 0 {
+		out.ActiveReplyDeadline = DefaultActiveReplyDeadline
+	}
+	if out.ActiveMisses <= 0 {
+		out.ActiveMisses = DefaultActiveMisses
+	}
+	if out.BusyAckTimeout <= 0 {
+		out.BusyAckTimeout = DefaultBusyAckTimeout
+	}
 	if out.TickInterval <= 0 {
-		minWindow := min(out.CtlIdleTimeout, out.CtlAckTimeout, out.DataAckTimeout, out.DataRXReportInterval)
+		minWindow := min(out.CtlIdleTimeout, out.CtlAckTimeout, out.DataAckTimeout, out.DataRXReportInterval, out.ActiveInterval, out.ActiveReplyDeadline, out.BusyAckTimeout)
 		tick := minWindow / 4
 		if tick <= 0 {
 			tick = 5 * time.Millisecond
 		}
-		if tick > 100*time.Millisecond {
-			tick = 100 * time.Millisecond
+		if tick > 50*time.Millisecond {
+			tick = 50 * time.Millisecond
 		}
 		out.TickInterval = tick
 	}
@@ -74,6 +95,12 @@ func (c WatchdogConfig) normalized() WatchdogConfig {
 		out.NowMono = func() time.Duration { return time.Since(start) }
 	}
 	return out
+}
+
+type activeChallenge struct {
+	nonce   string
+	attempt uint32
+	sched   time.Duration
 }
 
 type dataTXBucket struct {
@@ -89,6 +116,8 @@ type livenessWatchdog struct {
 	sendChallenge func(nonce string, attempt uint32)
 	sendDataRXAck func(seq uint64)
 	onLost        func()
+	// isActive reports an open stream or screen (nil: always idle).
+	isActive func() bool
 
 	mu               sync.Mutex
 	stopped          bool
@@ -99,9 +128,18 @@ type livenessWatchdog struct {
 	challengeAttempt uint32
 	challengeSentAt  time.Duration
 
+	// Active mode: challenges scheduled every ActiveInterval, each expiring
+	// ActiveReplyDeadline after its scheduled send.
+	wasActive   bool
+	nextSched   time.Duration
+	outstanding []activeChallenge
+	misses      int
+
 	// Data-lane TX tracking: only transmitted records awaiting peer auth RX.
 	peerDataRXSeq uint64
 	pendingDataTX []dataTXBucket
+	// lastReceipt is when the peer last acknowledged new data-lane records.
+	lastReceipt time.Duration
 
 	// Local data-lane RX reporting (coalesced over ctl).
 	localDataRXSeq    uint64
@@ -118,6 +156,7 @@ func newLivenessWatchdog(
 	sendChallenge func(nonce string, attempt uint32),
 	sendDataRXAck func(seq uint64),
 	onLost func(),
+	isActive func() bool,
 ) *livenessWatchdog {
 	norm := cfg.normalized()
 	now := norm.NowMono()
@@ -126,6 +165,7 @@ func newLivenessWatchdog(
 		sendChallenge:    sendChallenge,
 		sendDataRXAck:    sendDataRXAck,
 		onLost:           onLost,
+		isActive:         isActive,
 		lastCtlAuthRX:    now,
 		lastAnyAuthRX:    now,
 		lastDataRXReport: now - norm.DataRXReportInterval, // first RX reports immediately
@@ -184,6 +224,19 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 	if w.challengePending && w.challengeNonce == nonce && w.challengeAttempt == attempt {
 		w.challengePending = false
 		w.challengeNonce = ""
+		w.misses = 0
+	}
+	for i, c := range w.outstanding {
+		if c.nonce != nonce || c.attempt != attempt {
+			continue
+		}
+		w.outstanding = append(w.outstanding[:i], w.outstanding[i+1:]...)
+		if now < c.sched+w.cfg.ActiveReplyDeadline {
+			w.misses = 0
+		} else {
+			w.misses++
+		}
+		break
 	}
 	if peerDataSeq > 0 {
 		w.advancePeerDataRXLocked(peerDataSeq)
@@ -293,6 +346,7 @@ func (w *livenessWatchdog) advancePeerDataRXLocked(seq uint64) {
 		return
 	}
 	w.peerDataRXSeq = seq
+	w.lastReceipt = w.cfg.NowMono()
 	drop := 0
 	for drop < len(w.pendingDataTX) && w.pendingDataTX[drop].seq <= seq {
 		drop++
@@ -332,14 +386,60 @@ func (w *livenessWatchdog) step() bool {
 		livenessLost bool
 	)
 
+	// Evaluated outside w.mu: the predicate takes Session locks.
+	active := w.isActive != nil && w.isActive()
 	w.mu.Lock()
 	if w.stopped {
 		w.mu.Unlock()
 		return true
 	}
 
-	// 1. Check in-flight ctl challenge timeout (<= CtlAckTimeout).
-	if w.challengePending {
+	if active != w.wasActive {
+		// A mode change carries what is outstanding into the new mode, so
+		// streams that open and close during a blackhole never postpone
+		// detection: an idle challenge becomes an active one scheduled at
+		// its send, and active challenges become the idle challenge sent at
+		// the oldest of them. Misses are kept.
+		w.wasActive = active
+		if active {
+			if w.challengePending {
+				w.outstanding = append(w.outstanding, activeChallenge{nonce: w.challengeNonce, attempt: w.challengeAttempt, sched: w.challengeSentAt})
+				w.challengePending = false
+				w.challengeNonce = ""
+			}
+			w.nextSched = now
+		} else if len(w.outstanding) > 0 {
+			oldest := w.outstanding[0]
+			w.challengePending = true
+			w.challengeNonce = oldest.nonce
+			w.challengeAttempt = max(w.challengeAttempt, oldest.attempt)
+			w.challengeSentAt = oldest.sched
+			w.outstanding = w.outstanding[:0]
+		}
+	}
+
+	// 1. Ctl challenges: scheduled every second while active, after the
+	// idle timeout otherwise.
+	if active {
+		for len(w.outstanding) > 0 && now >= w.outstanding[0].sched+w.cfg.ActiveReplyDeadline {
+			w.outstanding = w.outstanding[1:]
+			w.misses++
+		}
+		if w.misses >= w.cfg.ActiveMisses {
+			livenessLost = true
+		} else if now >= w.nextSched {
+			w.challengeAttempt++
+			c := activeChallenge{nonce: randomCtlNonce(), attempt: w.challengeAttempt, sched: w.nextSched}
+			w.outstanding = append(w.outstanding, c)
+			w.nextSched += w.cfg.ActiveInterval
+			if w.nextSched <= now {
+				w.nextSched = now + w.cfg.ActiveInterval
+			}
+			sendChal = true
+			chalNonce = c.nonce
+			chalAttempt = c.attempt
+		}
+	} else if w.challengePending {
 		if now-w.challengeSentAt >= w.cfg.CtlAckTimeout {
 			livenessLost = true
 		}
@@ -353,9 +453,18 @@ func (w *livenessWatchdog) step() bool {
 		chalAttempt = w.challengeAttempt
 	}
 
-	// 2. Check oldest unacknowledged transmitted data-lane record (<= DataAckTimeout).
+	// 2. Check oldest unacknowledged transmitted data-lane record: 4 s on
+	// a busy carrier, DataAckTimeout on an idle one.
 	if !livenessLost && len(w.pendingDataTX) > 0 {
-		if now-w.pendingDataTX[0].sentAt >= w.cfg.DataAckTimeout {
+		if active {
+			// Busy direction: records outstanding for 4 s and no new
+			// authenticated peer receipt for 4 s. A deep but moving queue
+			// (smux windows on a slow relay) keeps receipts coming.
+			lim := w.cfg.BusyAckTimeout
+			if now-w.pendingDataTX[0].sentAt >= lim && now-max(w.lastReceipt, w.pendingDataTX[0].sentAt) >= lim {
+				livenessLost = true
+			}
+		} else if now-w.pendingDataTX[0].sentAt >= w.cfg.DataAckTimeout {
 			livenessLost = true
 		}
 	}

@@ -41,6 +41,7 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -74,6 +75,16 @@ type hxScenario struct {
 	// Sinks, when non-nil, is the Host device sink log to use (tests that
 	// inspect or steer the Host's device dials from Exec).
 	Sinks *hxSinkLog
+
+	// Cut, when non-nil, blackholes every path mid-lease (failover rows).
+	Cut *hxCutPlan
+}
+
+// hxCutPlan blackholes the broker path and the UDP fabric After the first
+// video frame, For a while, then restores both (v0.9.0 matrix F1-F3).
+type hxCutPlan struct {
+	After time.Duration
+	For   time.Duration
 }
 
 // hxStopPlan schedules an Owner Stop through the per-lease control socket,
@@ -124,6 +135,13 @@ type hxResult struct {
 	TapLatency  []time.Duration
 	TapsSent    int
 	DataUpgrade int64 // /v1/data requests seen by the broker
+
+	// Failover (Cut rows), measured from the cut and from the restore.
+	CutDetectCaller, CutDetectHost time.Duration // cut -> each side declared the carrier lost
+	CutMTTR                        time.Duration // restore -> first video frame after the restore
+	Crossings                      int           // carriers published after the activation (Caller)
+	HelloGens                      int           // distinct screen stream generations seen
+	LeaseSurvived                  bool          // the Caller hold stayed active through the cut
 
 	// Impairment evidence: the row's drop predicate fired, and on which side.
 	HookDroppedC2H, HookDroppedH2C int64
@@ -407,6 +425,20 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		sendMu.Unlock()
 	})
 	defer restoreObserver()
+	var cutNS, restoreNS, lossCallerNS, lossHostNS atomic.Int64
+	var crossings atomic.Int32
+	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
+		now := hxNow()
+		switch {
+		case ev.Kind == "loss" && ev.Caller:
+			lossCallerNS.CompareAndSwap(0, now)
+		case ev.Kind == "loss":
+			lossHostNS.CompareAndSwap(0, now)
+		case ev.Kind == "crossing" && ev.Caller:
+			crossings.Add(1)
+		}
+	})
+	defer restoreLinkObs()
 	sendsBetween := func(lo, hi int64) int {
 		sendMu.Lock()
 		defer sendMu.Unlock()
@@ -679,6 +711,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			_ = screen.DecodeJSONRecord(rec.Body, &hello)
 			g0 := hello.StreamGen
 			curGen.Store(&g0)
+			gens := map[string]bool{g0: true}
 			if err := write(screen.RecordControl, screen.ControlMessage{Op: "stream"}); err != nil {
 				bail("stream: %v", err)
 				return
@@ -701,6 +734,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						if screen.DecodeJSONRecord(rr.Body, &h) == nil {
 							callerMu.Lock()
 							hello = h
+							gens[h.StreamGen] = true
 							callerMu.Unlock()
 							g := h.StreamGen
 							curGen.Store(&g)
@@ -743,6 +777,27 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			case <-readerDone:
 			case <-time.After(15 * time.Second):
 			}
+			var cutWG sync.WaitGroup
+			if sc.Cut != nil && firstFrameNS.Load() != 0 {
+				cutWG.Add(1)
+				go func() {
+					defer cutWG.Done()
+					time.Sleep(sc.Cut.After)
+					cutNS.Store(hxNow())
+					router.setDrop(hxDropAllUDP)
+					hb.proxy.blackhole.Store(true)
+					time.Sleep(sc.Cut.For)
+					router.setDrop(sc.Drop)
+					hb.proxy.blackhole.Store(false)
+					restoreNS.Store(hxNow())
+				}()
+			}
+			defer func() {
+				cutWG.Wait()
+				callerMu.Lock()
+				res.HelloGens = len(gens)
+				callerMu.Unlock()
+			}()
 
 			// Taps: DOWN carries the tap id in x; the device stamps the next frame.
 			var tapWG sync.WaitGroup
@@ -896,6 +951,21 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		res.QUICAfterClick = since(f)
 	}
 	res.Frames = len(frameArrNS)
+	if c, r := cutNS.Load(), restoreNS.Load(); c != 0 && r != 0 {
+		if v := lossCallerNS.Load(); v != 0 {
+			res.CutDetectCaller = time.Duration(v - c)
+		}
+		if v := lossHostNS.Load(); v != 0 {
+			res.CutDetectHost = time.Duration(v - c)
+		}
+		for _, at := range frameArrNS {
+			if at > r {
+				res.CutMTTR = time.Duration(at - r)
+				break
+			}
+		}
+		res.Crossings = int(crossings.Load())
+	}
 	for i := 1; i < len(frameArrNS); i++ {
 		g := time.Duration(frameArrNS[i] - frameArrNS[i-1])
 		res.FrameGaps = append(res.FrameGaps, g)

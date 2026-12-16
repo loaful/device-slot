@@ -994,7 +994,44 @@ func serveGrantedHostSession(
 		dialFallback = negRes.FallbackReason
 		dialOwnerAttr = negRes.OwnerAttribution
 		dialSetupDur = negRes.SetupDuration
-		hostTr := negRes.Session
+		var hostTr *session.Link
+		if negRes.Session != nil {
+			// The lease-scoped session over successive carriers (v0.9.0
+			// spec §6, §8): a lost relay carrier is replaced through the
+			// rendezvous ladder within the grace window; Done closes only
+			// when the logical session ends.
+			recAuth := tunnel.HostAuth{
+				Ticket:           tk,
+				HostPriv:         granted.hostPriv,
+				HostEphPriv:      granted.hostEphPriv,
+				CheckFence:       gateFenceCheck,
+				CheckDeadline:    leaseDL.Check,
+				CtlCheckFence:    ctlGenCheck,
+				CtlCheckDeadline: ctlDL.Check,
+				Route:            granted.grant.DataRouteID,
+			}
+			if tk.Executor == "share" {
+				recAuth.ExpectedCallerEd25519 = expectedCallerPub
+			}
+			hostTr = session.NewLink(negRes.Session, session.LinkConfig{
+				Recover: func(rctx context.Context, r session.Round) (session.Carrier, error) {
+					a := recAuth
+					return tunnel.RelayRecovery{
+						Ticket: tk,
+						Host:   &a,
+						Mux:    tunnel.MuxConfig{DialData: dataDialer, Watchdog: wdCfg, Now: cfg.Now, NowMono: cfg.NowMono},
+						Guard:  r.Guard,
+					}.Dial(rctx, r.RGens())
+				},
+				LeaseDeadline: func() time.Time { return time.Now().Add(leaseDL.Remaining()) },
+				Admit: func() error {
+					if gate.Stopped() {
+						return envelope.New(envelope.CodePreempted, "owner stopped the lease")
+					}
+					return leaseDL.Check()
+				},
+			})
+		}
 
 		if dialErr != nil || hostTr == nil {
 			if sig := earlySig.Load(); sig != nil {

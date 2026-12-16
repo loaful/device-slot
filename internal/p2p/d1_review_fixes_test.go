@@ -223,15 +223,16 @@ func TestRealWebSocketSignalingPreservedAcrossDirectAndFallback(t *testing.T) {
 		}()
 
 		cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:              bp.callerBoot,
-			Secret:            bp.callerSecret,
-			DataDialer:        bp.dataDialer,
-			Direct:            cProv,
-			STUNURI:           "stun:198.51.100.99:3478",
-			STUNGatherTimeout: 1800 * time.Millisecond,
-			DirectTimeout:     5 * time.Second,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             cProv,
+			STUNURI:            "stun:198.51.100.99:3478",
+			STUNGatherTimeout:  1800 * time.Millisecond,
+			DirectTimeout:      5 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		elapsed := time.Since(t0)
 		if err != nil {
@@ -297,14 +298,15 @@ func TestRealWebSocketSignalingPreservedAcrossDirectAndFallback(t *testing.T) {
 		}()
 
 		cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        cProv,
-			DisableSTUN:   true,
-			DirectTimeout: 500 * time.Millisecond,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             cProv,
+			DisableSTUN:        true,
+			DirectTimeout:      500 * time.Millisecond,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("caller fallback over real WS failed (WebSocket killed?): %v", err)
@@ -653,15 +655,16 @@ func TestWave2IncludesSecondDistinctEgressSrflxArrivingAt200ms(t *testing.T) {
 	}()
 
 	cs, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:              bp.callerBoot,
-		Secret:            bp.callerSecret,
-		DataDialer:        bp.dataDialer,
-		Direct:            cProv,
-		STUNURI:           stunURI,
-		STUNGatherTimeout: 1 * time.Second,
-		DirectTimeout:     5 * time.Second,
-		LeaseDL:           bp.leaseDL,
-		CtlDL:             bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             cProv,
+		STUNURI:            stunURI,
+		STUNGatherTimeout:  1 * time.Second,
+		DirectTimeout:      5 * time.Second,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("caller negotiate: %v", err)
@@ -817,15 +820,16 @@ func TestPostWave1SignalingFailureAbortsWithoutRelayFallback(t *testing.T) {
 
 	t0 := time.Now()
 	_, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:              bp.callerBoot,
-		Secret:            bp.callerSecret,
-		DataDialer:        bp.dataDialer,
-		Direct:            cProv,
-		STUNURI:           "stun:198.51.100.99:3478",
-		STUNGatherTimeout: 3 * time.Second,
-		DirectTimeout:     2500 * time.Millisecond,
-		LeaseDL:           bp.leaseDL,
-		CtlDL:             bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             cProv,
+		STUNURI:            "stun:198.51.100.99:3478",
+		STUNGatherTimeout:  3 * time.Second,
+		DirectTimeout:      2500 * time.Millisecond,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	elapsed := time.Since(t0)
 	<-hDone
