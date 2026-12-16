@@ -89,3 +89,30 @@ func TestSessionCommitRejectsDirectTurnMismatchAndNeverDowngrades(t *testing.T) 
 		t.Fatalf("committed path downgraded after conflicting re-commit: host=%q caller=%q", p.hs.session.Path(), p.rs.session.Path())
 	}
 }
+
+// codex S2-9: the commit identity is (path, base, epoch). A replayed Commit
+// with the same epoch but another base is a different commit: the Host
+// neither acks it nor confirms on it.
+func TestSessionCommitIdentityIncludesBase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
+	defer func() {
+		_ = p.rs.Close()
+		_ = p.hs.Close()
+	}()
+	p.hs.session.SetCommitGuard(func(PathKind, uint64, uint64) error { return nil })
+	if err := p.rs.session.SendCommitFrom(ctx, PathRelay, 1, 2); err != nil {
+		t.Fatalf("SendCommitFrom(base 1, epoch 2): %v", err)
+	}
+	// The identical replay is acked again (idempotent).
+	if err := p.rs.session.SendCommitFrom(ctx, PathRelay, 1, 2); err != nil {
+		t.Fatalf("identical replay not acked: %v", err)
+	}
+	short, shortCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	err := p.rs.session.SendCommitFrom(short, PathRelay, 0, 2)
+	shortCancel()
+	if err == nil {
+		t.Fatal("a Commit(base 0, epoch 2) was acked by a carrier committed at (base 1, epoch 2)")
+	}
+}

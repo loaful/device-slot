@@ -599,6 +599,7 @@ type Session struct {
 	commitForbidden bool
 	committedPath   PathKind
 	committedEpoch  uint64
+	committedBase   uint64
 
 	reportMu         sync.Mutex
 	cause            CloseCause
@@ -1814,7 +1815,8 @@ func (s *Session) ctlReadLoop() {
 				continue
 			}
 			if s.committed {
-				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch
+				// The commit identity is (path, base, epoch) (codex S2-9).
+				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch && s.committedBase == msg.Base
 				s.commitMu.Unlock()
 				if !same {
 					// Reject conflicting re-commit (G2-A1): keep first committed (path, epoch).
@@ -1826,6 +1828,7 @@ func (s *Session) ctlReadLoop() {
 					Fence:   s.fence,
 					Path:    localPath,
 					Epoch:   msg.Epoch,
+					Base:    msg.Base,
 				})
 				continue
 			}
@@ -1847,6 +1850,7 @@ func (s *Session) ctlReadLoop() {
 			s.committed = true
 			s.committedPath = localPath
 			s.committedEpoch = msg.Epoch
+			s.committedBase = msg.Base
 			s.commitMu.Unlock()
 			s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
 			s.enqueueCtl(CtlMessage{
@@ -1855,13 +1859,17 @@ func (s *Session) ctlReadLoop() {
 				Fence:   s.fence,
 				Path:    localPath,
 				Epoch:   msg.Epoch,
+				Base:    msg.Base,
 			})
 
 		case CtlTypeCommitConfirm:
 			if s.isClient || msg.LeaseID != s.leaseID || msg.Fence != s.fence {
 				continue
 			}
-			if _, epoch, ok := s.Committed(); ok && epoch == msg.Epoch {
+			s.commitMu.Lock()
+			match := s.committed && s.committedEpoch == msg.Epoch && s.committedBase == msg.Base
+			s.commitMu.Unlock()
+			if match {
 				s.confirmOnce.Do(func() { close(s.confirmCh) })
 			}
 
@@ -2207,11 +2215,12 @@ func (s *Session) SendCommitFrom(ctx context.Context, path PathKind, base, epoch
 		select {
 		case ack := <-ackCh:
 			finalPath, ok := commitPathAgrees(path, ack.Path)
-			if ok && ack.Epoch == epoch {
+			if ok && ack.Epoch == epoch && ack.Base == base {
 				s.commitMu.Lock()
 				s.committed = true
 				s.committedPath = finalPath
 				s.committedEpoch = epoch
+				s.committedBase = base
 				s.commitMu.Unlock()
 				s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
 				s.enqueueCtl(CtlMessage{Type: CtlTypeCommitConfirm, LeaseID: s.leaseID, Fence: s.fence, Path: finalPath, Epoch: epoch, Base: base})
