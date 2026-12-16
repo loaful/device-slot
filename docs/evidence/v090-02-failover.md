@@ -314,8 +314,11 @@ sibling capture would remove.
 - The cross-tier sibling capture is not built (gate closed, see
   `v090-02-cross-tier-capture.md`), and the same-tier warm screen lane
   before a voluntary Commit (spec §11, codex S3-7) is not implemented: a
-  same-tier switch restarts nothing but opens its screen lane after the
-  Commit (measured gaps 138-200 ms).
+  same-tier switch keeps the one parked capture but opens its screen lane
+  and requests a fresh IDR only after the Commit. No row times a same-tier
+  governed switch: the governor rows' decision-to-fresh-frame gaps
+  (D1loss25open, D1rtt250open, D2, U1open) are all cross-tier crossings
+  with a capture restart. This is held for est9 (Blocked on me).
 - F3 rows run on relay only. A screen-only or one-direction hold on the
   direct QUIC path, an address or interface change, and clock skew have no
   hermetic harness row.
