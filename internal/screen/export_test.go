@@ -120,11 +120,24 @@ func BrowserTestGeometry() (uint32, uint32) { return browserTestWidth, browserTe
 
 // holdWriter stalls the first write containing marker for hold (a slow or
 // wedged control socket), or until the capture ends.
+// closeNotifyRWC reports when the capture closes its control socket.
+type closeNotifyRWC struct {
+	io.ReadWriteCloser
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *closeNotifyRWC) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.ReadWriteCloser.Close()
+}
+
 type holdWriter struct {
 	inner  io.Writer
 	marker []byte
 	hold   time.Duration
 	ended  <-chan struct{}
+	closed <-chan struct{} // the control socket was closed
 	heldCh chan struct{}
 	once   sync.Once
 }
@@ -140,6 +153,8 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 			case <-t.C:
 			case <-h.ended:
 				return 0, io.ErrClosedPipe
+			case <-h.closed:
+				return 0, io.ErrClosedPipe // a closed socket fails the stuck write
 			}
 		}
 	}
@@ -157,7 +172,11 @@ func HoldControlWriteForTest(hp *HostParking, marker []byte, hold time.Duration)
 		panic("HoldControlWriteForTest: no capture")
 	}
 	cw := sess.ctrlWriter
-	h := &holdWriter{marker: marker, hold: hold, ended: sess.Done(), heldCh: make(chan struct{})}
+	closed := make(chan struct{})
+	sess.mu.Lock()
+	sess.controlStream = &closeNotifyRWC{ReadWriteCloser: sess.controlStream, closed: closed}
+	sess.mu.Unlock()
+	h := &holdWriter{marker: marker, hold: hold, ended: sess.Done(), closed: closed, heldCh: make(chan struct{})}
 	cw.mu.Lock()
 	h.inner = cw.w
 	cw.w = h

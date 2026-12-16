@@ -1028,3 +1028,42 @@ func TestScreenContinuityCaptureCloseReleasesQueuedDown(t *testing.T) {
 		t.Fatalf("device key UPs after closing the capture = %d, want 1", n)
 	}
 }
+
+// codex S2-5: a device write stuck past the retire bound when the lane is
+// lost closes the capture without the teardown queuing behind the stuck
+// writer; the Caller reattaches to a fresh capture promptly instead of
+// after the stall.
+func TestScreenContinuityWedgedWriterClosesTheCapturePromptly(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-WEDGE")
+	up.SetContinuous(20*time.Millisecond, 512)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	var hello screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[0].Body, &hello)
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+	lc.waitFor(5*time.Second, "video on gen 1", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= 3 })
+	const stall = 6 * time.Second
+	held, _ := screen.HoldControlWriteForTest(parking, []byte("wedge-text"), stall)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 1, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "wedge-text"})
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held device write never started")
+	}
+	cutAt := len(func() []screen.RawRecord { r, _ := lc.snapshot(); return r }())
+	killed := time.Now()
+	killer.killLast(t)
+	lc.waitFor(stall+5*time.Second, "gen 2 hello", func(r []screen.RawRecord) bool { return lastHelloIndex(r[cutAt:], "2") >= 0 })
+	if d := time.Since(killed); d > 2*time.Second {
+		t.Fatalf("reattached %v after the lane loss; the teardown waited on the wedged writer (stall %v)", d, stall)
+	} else {
+		t.Logf("reattached %v after the lane loss", d)
+	}
+	if s, _ := parking.Stats(); s < 2 {
+		t.Fatalf("captures started = %d, want a fresh capture after the wedged one", s)
+	}
+}

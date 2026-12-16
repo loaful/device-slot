@@ -646,8 +646,15 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		// wedged control socket: the capture is closed rather than parked
 		// (spec §11).
 		wedged = !sess.retireClient(cid, attachRetireBound)
-		if !sess.releaseRetired(cid, attachRetireBound) {
+		if !wedged && !sess.releaseRetired(cid, attachRetireBound) {
 			wedged = true
+		}
+		if wedged {
+			// Close the capture before anything else waits on its writer:
+			// the barrier closes the device streams (unblocking the stuck
+			// write) and joins the writer, so the unsubscribe below cannot
+			// queue behind it (codex S2-5).
+			sess.RevokeDataBarrier(envelope.CodeInternal, "screen control socket wedged")
 		}
 	}
 	stopPumpLiveSub(p)
