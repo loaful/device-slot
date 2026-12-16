@@ -202,6 +202,12 @@ type hxResult struct {
 	// and EndedGovernor its borrow_ended governor summary.
 	PathEvents    []hxPathEvent
 	EndedGovernor *borrowGovernorSummary
+	// ScreenEndNS is when screen.sock delivered a RecordEnd (0: none) and
+	// ReleaseNS when the Caller release began; ErrAcks counts acks that
+	// carried an error code (what the browser consumer counts as errors;
+	// an interrupted ack is not one).
+	ScreenEndNS, ReleaseNS int64
+	ErrAcks                int
 	HelloGens     int  // distinct screen stream generations seen
 	LeaseSurvived bool // the Caller hold stayed active through the cut
 	// CutToCaller and CutToHost are the relay bytes delivered toward each
@@ -943,7 +949,17 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						if seq, ok := pacer.TakeStandalone(); ok {
 							_ = write(screen.RecordAck, screen.AckMessage{Seq: seq, OK: true})
 						}
+					case screen.RecordAck:
+						var a screen.AckMessage
+						if screen.DecodeJSONRecord(rr.Body, &a) == nil && !a.OK && a.Code != "" {
+							callerMu.Lock()
+							res.ErrAcks++
+							callerMu.Unlock()
+						}
 					case screen.RecordEnd:
+						callerMu.Lock()
+						res.ScreenEndNS = now
+						callerMu.Unlock()
 						return
 					}
 				}
@@ -1175,6 +1191,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	// (instead of waiting out the liveness watchdog). It is local (bctl) and
 	// never decides any R1 figure: those are taken at the Owner and the sinks.
 	if res.Committed {
+		callerMu.Lock()
+		res.ReleaseNS = hxNow()
+		callerMu.Unlock()
 		var relOut bytes.Buffer
 		_ = execBorrowTestProc(envProcess("device-slot", []string{"borrow", "release", "--lease", hold.Data.LeaseID, "--json"},
 			callHome, callEnv, envelope.Streams{Out: &relOut, Err: io.Discard}))

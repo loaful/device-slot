@@ -189,6 +189,15 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 	if g := r.EndedGovernor; commits+suppressed > 0 && (g == nil || sumCounts(g.Switched) != commits || sumCounts(g.Refused) != suppressed) {
 		add("borrow_ended governor = %+v, want %d switched and %d refused", g, commits, suppressed)
 	}
+	// What the browser page sees across a governed crossing or refusal
+	// (spec §11): screen.sock never ends before the release, and no ack
+	// carries an error code (interrupted acks are not errors).
+	if r.ScreenEndNS != 0 && (r.ReleaseNS == 0 || r.ScreenEndNS < r.ReleaseNS) {
+		add("screen.sock ended %s after onset, before the release", hxMS(hxSince(onset, r.ScreenEndNS)))
+	}
+	if r.ErrAcks != 0 {
+		add("%d screen acks carried an error code", r.ErrAcks)
+	}
 	// A refusal leaves the current path serving: frames keep arriving.
 	if decided && decision.Ev.Action == "refused" && commits == 0 && r.framesAfter(decision.AtNS) == 0 {
 		add("no frame after the refusal: the incumbent stopped serving")
