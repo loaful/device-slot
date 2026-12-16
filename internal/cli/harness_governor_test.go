@@ -249,14 +249,8 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if r.Path != string(tunnel.PathDirectLAN) {
 			add("epoch 1 on %q, want direct_lan", r.Path)
 		}
-	case "D1loss25open", "D1rtt250open":
-		if row == "D1rtt250open" {
-			p = append(p, hxGlitchProblems(row, r)...)
-		}
-		// D1loss25open is recorded, not gated: its incumbent loses 25% of
-		// its packets, and the Host's join of that carrier's work before
-		// the CommitAck lands outside the prediction (a miss listed in
-		// docs/evidence/v090-03-slo-matrix.md).
+	case "D1rtt250open":
+		p = append(p, hxGlitchProblems(row, r)...)
 		if commits != 1 || decision.Ev.Switch != string(session.SwitchDegrade) || decision.Ev.Path != string(tunnel.PathRelay) || r.Crossings != 1 {
 			add("want one relay degrade: %d switched (%q to %q), %d crossings", commits, decision.Ev.Switch, decision.Ev.Path, r.Crossings)
 		}
@@ -265,6 +259,34 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		}
 		if r.freshAfter(decision.AtNS) == 0 {
 			add("no fresh frame after the degrade")
+		}
+	case "D1loss25open":
+		// Spec §12: under 25% incumbent loss the picture arrives in bursts,
+		// so the predicted cut gap straddles the budget and the degrade is
+		// often deferred (counted, candidate kept warm) before it crosses.
+		// The decision a user sees is the first switch or deferral, within
+		// 5 s; the row crosses at most once, onto relay, with a fresh frame
+		// after it. The cut gap is recorded, not gated (a miss listed in
+		// docs/evidence/v090-03-slo-matrix.md).
+		first, firstOK := r.pathFirst("deferred")
+		if sw, ok := r.pathFirst("switched"); ok && (!firstOK || sw.AtNS < first.AtNS) {
+			first, firstOK = sw, true
+		}
+		if d := hxSince(onset, first.AtNS); !firstOK || d > 5*time.Second {
+			add("degrade decision %v after onset, want <= 5 s", d)
+		}
+		if commits > 1 || r.Crossings > 1 || commits != r.Crossings {
+			add("want at most one relay degrade: %d switched, %d crossings", commits, r.Crossings)
+		}
+		if sw, ok := r.pathFirst("switched"); ok {
+			if sw.Ev.Switch != string(session.SwitchDegrade) || sw.Ev.Path != string(tunnel.PathRelay) {
+				add("switched %q to %q, want a degrade to relay", sw.Ev.Switch, sw.Ev.Path)
+			}
+			if r.freshAfter(sw.AtNS) == 0 {
+				add("no fresh frame after the degrade")
+			}
+		} else if r.pathCount("deferred") == 0 {
+			add("neither crossed nor deferred")
 		}
 	case "D2":
 		if d := hxSince(onset, start.At); start.At == 0 || d > 1800*time.Millisecond {
