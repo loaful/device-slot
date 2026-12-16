@@ -148,3 +148,40 @@ func TestLocalStreamReRequestKeepsHeldInputs(t *testing.T) {
 	_ = cl.Close()
 	waitUntil(t, 2*time.Second, released)
 }
+
+// Spec §12: the proxy holds at most proxyLocalQueueCap (8) records for a
+// local connection that does not read, whatever the credit window lets
+// the Host send; on overflow it evicts that connection's video to the
+// next keyframe and counts the evicted frames as consumed.
+func TestProxyLocalQueueBoundedAndEvictsToKeyframe(t *testing.T) {
+	p := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{}, nowFn: time.Now}
+	l := newProxyLocal(nil)
+	p.streamSubs[l] = struct{}{}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	overflowAt := uint64(0)
+	for seq := uint64(2); seq <= 40 && overflowAt == 0; seq++ {
+		if _, dropped, _ := fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false); dropped {
+			overflowAt = seq
+		}
+		if n := len(l.out); n > 8 {
+			t.Fatalf("proxy holds %d records for a non-reading local, cap 8", n)
+		}
+	}
+	if overflowAt == 0 || overflowAt > 9 {
+		t.Fatalf("overflow at seq %d, want by the 9th record (spec §12: <= 8 queued)", overflowAt)
+	}
+	p.muxMu.Lock()
+	consumed, awaitKey := l.consumed, l.awaitKey
+	p.muxMu.Unlock()
+	if !awaitKey || consumed != overflowAt || len(l.out) != 0 {
+		t.Fatalf("after overflow: awaitKey %t, consumed %d (want %d), %d queued (want 0)", awaitKey, consumed, overflowAt, len(l.out))
+	}
+	// Deltas are skipped (and consumed) until the next keyframe, which is
+	// queued alone.
+	if _, _, skipped := fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, overflowAt+1, false); !skipped || len(l.out) != 0 {
+		t.Fatalf("a delta after the eviction was queued (skipped %t, %d queued)", skipped, len(l.out))
+	}
+	if delivered, _, _ := fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, overflowAt+2, true); !delivered || len(l.out) != 1 {
+		t.Fatalf("the next keyframe was not queued alone (delivered %t, %d queued)", delivered, len(l.out))
+	}
+}
