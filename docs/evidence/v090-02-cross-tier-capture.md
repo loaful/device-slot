@@ -15,10 +15,16 @@ feasibility gate stays closed.
   is `false` in the shipped binary and is passed to `session.RunGovernor` as
   `GovernorRun.SiblingCapture`.
 - With the gate closed, `session.Governor` refuses every voluntary
-  cross-tier degrade or upgrade with suppression `cross_tier`. It counts
-  the refusal once per episode in `Stats().Suppressed[cross_tier]`, emits an
-  `ActSuppressed` action, keeps the candidate warm, and keeps the current
-  path serving. After a refused upgrade it backs off 120 s.
+  cross-tier degrade or upgrade (direct <-> TURN or relay; TURN is its own
+  tier, so direct -> TURN is cross-tier too) with suppression `cross_tier`.
+  It counts the refusal once per episode in `Stats().Suppressed[cross_tier]`,
+  keeps the candidate warm, and keeps the current path serving. After a
+  refused upgrade it backs off 120 s.
+- The refusal is visible to the user: `borrow` prints
+  `{"event":"borrow_path","action":"refused","switch":"degrade","path":"relay","reason":"cross_tier","refused":{"cross_tier":1}}`
+  on stderr, `borrow_ended` carries the totals under `governor`, and a
+  refused degrade skips the screen to a fresh keyframe
+  (`RemoteProxy.ShedBacklog`) instead of playing a backlog (codex S3-8).
 - Hard recovery is not gated: an outage recovery or a media-stall commit
   (`SwitchStall`, not voluntary) still crosses tiers. On the Host,
   `screen.HostParking.acquire` reattaches the parked capture only when the
@@ -34,23 +40,22 @@ feasibility gate stays closed.
 ## Hermetic result
 
 From `TestHarnessGovernorRows` (`internal/cli/harness_governor_test.go`),
-auto mode on direct_lan with a relay candidate:
-
-Run 2026-12-16 (`/tmp/agent-scratch/g2/s3-rows.log`; D2 and D1loss25open
-rerun with the capture count). Times are ms after the impairment onset
-(U1: after the direct path became reachable). "Fresh frame" is the first
-frame emitted after the commit under a new stream generation.
+auto mode on direct_lan with a relay candidate, run on S3 tip `f2aecf8` (2026-12-16). Times are ms
+after the impairment onset (U1: after the direct path became reachable).
+"Fresh frame" is the first frame emitted after the commit under a new
+stream generation. Every refusal is also a `borrow_path` refused event and
+is counted in `borrow_ended.governor`.
 
 | row | gate | candidate | decision at | decision | crossings | fresh frame | scrcpy captures |
 |---|---|---|---|---|---|---|---|
-| D1loss20 (20% loss) | closed | 1954.7 | 3954.5 | refused `cross_tier`, direct keeps serving | 0 | - | 1 |
-| D1loss25 (25% loss) | closed | 1952.4 | 3952.1 | refused `cross_tier` | 0 | - | 1 |
-| D1rtt250 (+250 ms RTT) | closed | 1959.2 | 3958.6 | refused `cross_tier` | 0 | - | 1 |
-| D2 (media stall) | closed | 1950.6 | 3950.4 | commit `stall` to relay (exempt: hard path) | 1 | 4199.9 | 2 |
-| U1 (direct back) | closed | (warm) | 3811.8 | refused `cross_tier` upgrade | 0 | - | 1 |
-| D1loss25open | forced open | 1916.2 | 3915.4 | commit degrade to relay | 1 | 4243.9 | 2 |
-| D1rtt250open | forced open | 1958.4 | 3958.4 | commit degrade to relay | 1 | 4195.5 | 2 |
-| U1open | forced open | (warm) | 3793.8 | commit upgrade to direct_lan | 1 | 3942.6 | 2 |
+| D1loss20 (20% loss) | closed | 1954.1 | 3953.3 | refused `cross_tier`, direct keeps serving | 0 | - | 1 |
+| D1loss25 (25% loss) | closed | 1958.1 | 3958.2 | refused `cross_tier` | 0 | - | 1 |
+| D1rtt250 (+250 ms RTT) | closed | 1955.1 | 3954.3 | refused `cross_tier` | 0 | - | 1 |
+| D2 (media stall) | closed | 1797.4 | 3926.9 | commit `stall` to relay (exempt: hard path) | 1 | 4043.8 | 2 |
+| U1 (direct back) | closed | (warm) | 3791.6 | refused `cross_tier` upgrade | 0 | - | 1 |
+| D1loss25open | forced open | 1941.6 | 4069.4 | commit degrade to relay | 1 | 4270.2 | 2 |
+| D1rtt250open | forced open | 1944.0 | 4086.8 | commit degrade to relay | 1 | 4183.4 | 2 |
+| U1open | forced open | (warm) | 3805.7 | commit upgrade to direct_lan | 1 | 3958.2 | 2 |
 
 The fallback is exercised by D2: with the gate closed, a media stall is
 a hard cut, so it crosses to relay, and the Host restarts the capture

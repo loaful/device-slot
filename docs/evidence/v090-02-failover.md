@@ -9,8 +9,9 @@ case, so `make gate` fails when a gated row misses.
 
 - Machine: Apple M5 Pro, 15 cores, macOS (Darwin 27.3), Go 1.27.5, with
   other test runs active, so the CPU was contended.
-- Each figure below comes from one `-race` run on the Slice tip named in its
-  section. `DEVICE_SLOT_HARNESS_RUNS=<n>` repeats every row n times, and
+- Each figure below comes from the `make gate` run (`-race`) on S3 tip
+  `f2aecf8` with `DEVICE_SLOT_HARNESS_REPORT` set, unless a section names
+  another run. `DEVICE_SLOT_HARNESS_RUNS=<n>` repeats every row n times, and
   `DEVICE_SLOT_HARNESS_REPORT=<file>` appends the tables the tests print.
 - Times are milliseconds. "detect" is cut to loss declaration on each side.
   "MTTR" is restore to live, which is the later of two events: the first
@@ -33,9 +34,9 @@ carrier is epoch 1.
 
 | row | impairment | path | reason | TTFF |
 |---|---|---|---|---|
-| X2 | every UDP datagram dropped | relay | relay_dial | 1640.1 |
-| X3a | the Caller's QUIC answer dropped after the server flight | relay | relay_dial | 1637.7 |
-| X3b | every datagram dropped after ICE | relay | relay_dial | 1642.5 |
+| X2 | every UDP datagram dropped | relay | relay_dial | 1688.0 |
+| X3a | the Caller's QUIC answer dropped after the server flight | relay | relay_dial | 1691.5 |
+| X3b | every datagram dropped after ICE | relay | relay_dial | 1641.5 |
 
 `TestHarnessX3PinFailureNeverFallsBack` passes: a Caller presenting the wrong
 client key aborts and never falls back to relay. The production-default race
@@ -49,16 +50,20 @@ the direct attempt reports a pin failure after relay was ready (codex S2-3).
 
 UDP is dropped until 0.71, 2 or 5 s after the first datagram, then passes.
 
-| row | ICE reachable at | epoch 1 path | reason | TTFF | commits |
-|---|---|---|---|---|---|
-| X4a | 0.71 s | relay | relay_dial | 1651.6 | 1 |
-| X4b | 2 s | relay | relay_dial | 1650.0 | 1 |
-| X4c | 5 s | relay | relay_dial | 1650.3 | 1 |
+| row | ICE reachable at | window | epoch 1 path | reason | TTFF | commits | upgrade refused (`cross_tier`) |
+|---|---|---|---|---|---|---|---|
+| X4a | 0.71 s | 15 s | relay | relay_dial | 1654.6 | 1 | 1 |
+| X4b | 2 s | 15 s | relay | relay_dial | 1646.7 | 1 | 1 |
+| X4c | 5 s | 30 s | relay | relay_dial | 1690.4 | 1 | 0 |
 
 On this fabric, ICE reachable at 0.71 s still loses to the relay: pion's
 check pacing completes the pair after the relay is Host-confirmed. The spec
 allows either carrier for X4a. The upgrade after qualification is the S3
-governor (row U1).
+governor: each X4 row requires an upgrade trial toward the late direct path
+and zero crossings, and a trial that qualified is refused `cross_tier` and
+reported as a `borrow_path` refused event (codex S3-9). Whether the trial
+qualifies inside its 10 s bound depends on load: X4c's did not on this run,
+which the row accepts (no flap).
 
 ## X5: TURN first (gate: TTFF ≤3.5 s with turn_udp first; zero TURN under forced direct)
 
@@ -82,20 +87,20 @@ checks that every TURN allocation the owner made for the race is deleted.
 
 | row | outage | recovered path | detect caller | detect host | MTTR (frame/input) | crossings | stream gens | in-flight ADB stream | shells after | owner cause |
 |---|---|---|---|---|---|---|---|---|---|---|
-| F1relay0.5 | 500 | - | - | - | 920.0 (865.0/920.0) | 0 | 1 | survived | 10/10 | caller_released |
-| F1relay2 | 2000 | - | - | - | 102.3 (32.2/102.3) | 0 | 1 | survived | 10/10 | caller_released |
-| F1relay5 | 5000 | relay | 3851.0 | 3822.9 | 970.5 (896.8/970.5) | 1 | 2 | EOF +3850.9 | 10/10 | caller_released |
-| F1relay15 | 15000 | relay | 3852.7 | 3874.7 | 1956.0 (1901.1/1956.0) | 1 | 2 | EOF +3852.5 | 10/10 | caller_released |
-| F1auto5 | 5000 | relay | 3083.5 | 4078.5 | 1094.2 (1028.7/1094.2) | 1 | 2 | EOF +2982.9 | 10/10 | caller_released |
-| F1direct5 | 5000 | direct_lan | 4117.7 | 3114.9 | 933.2 (898.9/933.2) | 1 | 2 | EOF +4017.0 | 10/10 | caller_released |
+| F1relay0.5 | 500 | - | - | - | 909.7 (855.1/909.7) | 0 | 1 | survived | 10/10 | caller_released |
+| F1relay2 | 2000 | - | - | - | 100.4 (31.4/100.4) | 0 | 1 | survived | 10/10 | caller_released |
+| F1relay5 | 5000 | relay | 3796.0 | 3863.1 | 930.1 (860.1/930.1) | 1 | 2 | EOF +3792.1 | 10/10 | caller_released |
+| F1relay15 | 15000 | relay | 3797.1 | 3869.8 | 1919.5 (1853.7/1919.5) | 1 | 2 | EOF +3797.0 | 10/10 | caller_released |
+| F1auto5 | 5000 | direct_lan | 3128.0 | 4072.6 | 934.3 (909.1/934.3) | 1 | 2 | EOF +3027.3 | 10/10 | caller_released |
+| F1direct5 | 5000 | direct_lan | 4123.0 | 3168.9 | 933.2 (904.7/933.2) | 1 | 2 | EOF +4022.6 | 10/10 | caller_released |
 
 A blip of 2 s or less is never declared. Nothing changes: no crossing, one
 stream generation, and the ADB stream open across it keeps its lines. A
 declared outage ends the ADB stream open across it with EOF, and that stream
 carries no line after the restore, so nothing is replayed. The next 10
 `adb shell` calls all succeed. In auto mode the recovery races direct at 0
-and relay at 700 ms. Across six repeated runs it recovered onto relay five
-times and onto direct_lan once. Forced direct recovers only over ICE that
+and relay at 700 ms; it lands on either (relay five times and direct_lan
+once across six S2 runs; direct_lan on this gate run). Forced direct recovers only over ICE that
 is signaled on the encrypted `rs-<rgen>-<s>` ladder, and a recovery onto
 relay is a test error.
 
@@ -103,8 +108,8 @@ relay is a test error.
 
 | row | outage | detect caller | detect host | end caller | end host | crossings | MTTR | shells after | owner cause |
 |---|---|---|---|---|---|---|---|---|---|
-| F2relay31 | 31000 | 3847.2 | 3819.4 | - | - | 1 | 899.8 | 10/10 | caller_released |
-| F2relay36 | 36000 | 3856.8 | 3877.6 | 30000.4 liveness_lost | 30000.2 liveness_lost | 0 | - | - | liveness_lost |
+| F2relay31 | 31000 | 3798.3 | 3821.8 | - | - | 1 | 1926.4 | 10/10 | caller_released |
+| F2relay36 | 36000 | 3844.5 | 3866.0 | 30000.2 liveness_lost | 30000.1 liveness_lost | 0 | - | - | liveness_lost |
 
 `borrow --hold` exits 0 for every end cause and reports the cause in
 `borrow_ended` (Goal 01 contract), so the row checks the owner's cause.
@@ -117,10 +122,10 @@ at declaration + 6.0 s with a 6 s grace. With the old restart it ended at
 
 | row | held | detect caller | detect host | MTTR (frame/input) | crossings | shells after | owner cause |
 |---|---|---|---|---|---|---|---|
-| F3screen | relay screen video `v1-*` only | 4645.5 | 4642.2 | 215.9 (143.3/215.9) | 1 | 10/10 | caller_released |
-| F3ctl | activation ctl `c1` only | 3801.8 | 4802.3 | 104.2 (39.5/104.2) | 1 | 10/10 | caller_released |
-| F3data | activation data `d1` only | 4376.5 | 4375.8 | 99.1 (32.5/99.1) | 1 | 10/10 | caller_released |
-| F3oneway | every channel, broker to Host only (Host -> Caller asserted flowing) | 3803.5 | 3874.3 | 931.3 (855.0/931.3) | 1 | 10/10 | caller_released |
+| F3screen | relay screen video `v1-*` only | 4393.2 | 4392.6 | 227.7 (150.4/227.7) | 1 | 10/10 | caller_released |
+| F3ctl | activation ctl `c1` only | 3835.2 | 4835.9 | 98.7 (32.8/98.7) | 1 | 10/10 | caller_released |
+| F3data | activation data `d1` only | 4371.1 | 4370.1 | 96.7 (31.2/96.7) | 1 | 10/10 | caller_released |
+| F3oneway | every channel, broker to Host only (Host -> Caller asserted flowing) | 3789.5 | 3862.4 | 916.3 (837.6/916.3) | 1 | 10/10 | caller_released |
 
 F3screen relies on the busy video direction (codex S2-6). When the Host's
 credit window has been full and uncredited for 4 s, the Host declares the
@@ -132,7 +137,8 @@ The other F3 cases are covered by models and unit tests, not harness rows:
 
 | case | witness |
 |---|---|
-| stale pending WS, ghost paired DO, one peer losing `rv` sockets s=0..2 | `docs/models/Rendezvous.tla` (configs `S_redial_*`, `LV_redial_*`, `LV_nosuspect_go`, `L_naive_go`, `L_lowest_go`); `internal/tunnel` ladder tests |
+| a connect that ran out its bound leaving this side's own ghost (the F1relay15 gate failure) | `TestLadderConnectBoundGhostsKeepTheLaddersTogether`; `LV_bound_*` hold, `LV_boundunmarked_go` deadlocks |
+| stale pending WS, ghost paired DO, one peer losing `rv` sockets s=0..2 | `docs/models/Rendezvous.tla` (configs `S_redial_*`, `LV_redial_*`, `LV_bound_*`, `LV_boundunmarked_go`, `LV_nosuspect_go`, `L_naive_go`, `L_lowest_go`); `internal/tunnel` ladder tests |
 | two consecutive lost recovery acks | `TestLinkRecoversAfterTwoLostAcks` (codex S2-1) |
 
 ## F4: outage during Commit (gate: never two deliverable epochs)
@@ -168,7 +174,25 @@ DEVICE_SLOT_HARNESS_SOAK=1 go test -race -count=1 -v -timeout 40m -run 'TestHarn
 go test -race -count=1 -v -run 'TestGovernor|TestStallSince' ../session
 ```
 
-GOVROWS_PLACEHOLDER
+| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | captures | owner cause |
+|---|---|---|---|---|---|---|---|---|
+| D1loss10 | direct_lan | - | - | - | 0 | - | 1 | caller_released |
+| D1loss15 | direct_lan | - | - | - | 0 | - | 1 | caller_released |
+| D1loss20 | direct_lan | 1954.1 | 3953.3 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
+| D1loss25 | direct_lan | 1958.1 | 3958.2 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
+| D1rtt250 | direct_lan | 1955.1 | 3954.3 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
+| D1loss25open | direct_lan | 1941.6 | 4069.4 | switched degrade relay | 1 | 4270.2 | 2 | caller_released |
+| D1rtt250open | direct_lan | 1944.0 | 4086.8 | switched degrade relay | 1 | 4183.4 | 2 | caller_released |
+| D2 | direct_lan | 1797.4 | 3926.9 | switched stall relay | 1 | 4043.8 | 2 | caller_released |
+| D3 | direct_lan | - | - | - | 0 | - | 1 | caller_released |
+| U1 | relay | ready before onset | 3791.6 | refused upgrade direct_lan (cross_tier) | 0 | - | 1 | caller_released |
+| U1open | relay | ready before onset | 3805.7 | switched upgrade direct_lan | 1 | 3958.2 | 2 | caller_released |
+
+Each refusal and switch above is also a `borrow_path` event on the Caller's
+stderr, and `borrow_ended.governor` carries the same counts; the rows
+require both, and require frames after a refusal (the backlog is shed to a
+fresh keyframe, codex S3-8). No row ended `screen.sock` or returned an
+error-coded ack across a governed crossing (codex S3-9).
 
 Gates asserted by the rows:
 
@@ -216,9 +240,10 @@ The governor does not detect outages; that is liveness (F rows). For a
 voluntary degrade, "detection" is the decision time and "MTTR" is
 decision to fresh frame:
 
-- D1loss25open: decision +3915, fresh +4244 (329 ms).
-- D2: decision +3950, fresh +4200 (250 ms).
-- U1open: decision +3794, fresh +3943 (149 ms).
+- D1loss25open: decision +4069.4, fresh +4270.2 (201 ms).
+- D1rtt250open: decision +4086.8, fresh +4183.4 (97 ms).
+- D2: decision +3926.9, fresh +4043.8 (117 ms).
+- U1open: decision +3805.7, fresh +3958.2 (152 ms).
 
 The ≤250 ms glitch is recorded only, as the contract says. A forced-open
 cross-tier commit includes a capture restart, which is the glitch the
@@ -234,6 +259,18 @@ sibling capture would remove.
   An earlier gate run on the same tip failed once in
   `TestS3_1_UnsentAcceptWriteFailurePreservesRIDAndSingleAccept`
   (`internal/lend`, untouched by this Slice; 8/8 passes alone): a load flake.
+
+- F1relay15 failed 2 of 40 runs on S2 (`804cc5f`) and on S3 before
+  `f2aecf8`, and failed the first S3 `make gate`: the lease ended
+  `liveness_lost` with no replacement carrier. Broker and ladder traces
+  showed the two ladders split after the heal (Host on `rv-0-3..5`, Caller
+  on `rv-0-0..1`): connects that ran out their bound during the blackhole
+  landed later as each side's own ghosts, and the side trusted the 1008
+  there (`docs/models/v090-epoch.md`, `BoundGhost`). After the fix:
+  F1relay15 with `DEVICE_SLOT_HARNESS_RUNS=30` in two concurrent processes,
+  60/60 recovered, MTTR p50 965 ms, max 1989 ms.
+- `make gate` on `f2aecf8`: exit 0, `internal/cli` 931 s,
+  `verify-cli-contract` 372 checks.
 
 ## Review round 3 (codex S2-6, S2-7, S2-9 to S2-15)
 
@@ -256,6 +293,17 @@ sibling capture would remove.
   spec allows either carrier, but no run shows direct first at 0.71 s.
 - X5 needs the arranged slow relay profile (2 s WS setup). On the default
   loopback relay, TURN is not first.
+- The governor rows run with impaired direct and a healthy relay. Sustained
+  QUIC smoothed RTT of 1 s (the severe arm) has a unit test
+  (`TestGovernorSevereRTTReadsTheSmoothedRTT`) but no harness row.
+- No Chromium (`screen ui`) run crosses a governed switch: the browser
+  suite runs on a fixed carrier, and the harness rows check `screen.sock`
+  (no end, no error-coded ack) instead.
+- The cross-tier sibling capture is not built (gate closed, see
+  `v090-02-cross-tier-capture.md`), and the same-tier warm screen lane
+  before a voluntary Commit (spec §11, codex S3-7) is not implemented: a
+  same-tier switch restarts nothing but opens its screen lane after the
+  Commit (measured gaps 138-200 ms).
 - F3 rows run on relay only. A screen-only or one-direction hold on the
   direct QUIC path, an address or interface change, and clock skew have no
   hermetic harness row.
