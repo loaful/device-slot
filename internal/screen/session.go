@@ -224,7 +224,17 @@ type Session struct {
 	cleanOnce   sync.Once
 	cleanErr    error
 	closed      atomic.Bool
+
+	// streamGen is the current attachment generation advertised on every
+	// Hello (v0.9.0 spec §11): 1 for a local session, set by the lease's
+	// HostParking for each remote attachment.
+	streamGen atomic.Uint64
 }
+
+// StreamGen returns the current attachment generation.
+func (s *Session) StreamGen() uint64 { return s.streamGen.Load() }
+
+func (s *Session) setStreamGen(g uint64) { s.streamGen.Store(g) }
 
 // StartSession launches a verified scrcpy-server v5.0.1 session for cfg.Bridge
 // following every step of v0.5.0 spec §3.2:
@@ -346,6 +356,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 
 		wrapperOutput: make(chan struct{}, 1),
 	}
+	s.streamGen.Store(1)
 
 	abortCleanup := func(cause error) (*Session, error) {
 		if cfg.DeferDeviceCleanup {
@@ -557,6 +568,7 @@ func (s *Session) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
 		Height:         h,
 		DeviceName:     s.deviceName,
 		InitialCredits: initCredits,
+		StreamGen:      FormatStreamGen(s.streamGen.Load()),
 	}
 }
 
@@ -595,6 +607,17 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 // subscriber receives the current-epoch cached GOP (or waits for a fresh epoch
 // when fresh is true or cache is invalid) and then receives RecordEnd{code:"ok"}.
 func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
+	return s.subscribe(shotOnly, fresh, false)
+}
+
+// subscribeReattach attaches a live subscriber that never replays the cached
+// GOP: a cross-epoch reattach starts from config plus a fresh IDR (v0.9.0
+// spec §11-§12, "Join vs reattach").
+func (s *Session) subscribeReattach() (*Subscriber, error) {
+	return s.subscribe(false, false, true)
+}
+
+func (s *Session) subscribe(shotOnly, fresh, noReplay bool) (*Subscriber, error) {
 	s.mu.Lock()
 	if s.barrierClosed {
 		code := s.endCode
@@ -613,6 +636,9 @@ func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
 	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
 	hello := s.helloFor(epoch, w, h, uint32(initWin))
 	cw := NewCreditWindow(initWin, s.encoder.MaxFPS)
+	if noReplay {
+		snapValid, snapFrames = false, nil
+	}
 	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid && len(snapFrames) > 0 && len(snapFrames) <= maxCreditWindow {
 		rseqs := make([]uint64, len(snapFrames))
 		for i, f := range snapFrames {
@@ -726,6 +752,28 @@ func (s *Session) Unsubscribe(sub *Subscriber) {
 	}
 }
 
+// attachRetireBound bounds how long a lost lane's teardown waits for a device
+// write of its attachment that is already in progress.
+const attachRetireBound = 200 * time.Millisecond
+
+// releaseRetired releases what the device holds for a retired attachment:
+// see ControlWriter.ReleaseRetired.
+func (s *Session) releaseRetired(clientID uint64, bound time.Duration) bool {
+	if s.ctrlWriter == nil {
+		return true
+	}
+	return s.ctrlWriter.ReleaseRetired(clientID, bound)
+}
+
+// retireClient ends clientID's attachment at the device writer: see
+// ControlWriter.Retire.
+func (s *Session) retireClient(clientID uint64, bound time.Duration) bool {
+	if s.ctrlWriter == nil {
+		return true
+	}
+	return s.ctrlWriter.Retire(clientID, bound)
+}
+
 // ReleaseClientInputs releases any pressed pointers and keys held by clientID
 // while the lease generation is still active (used for input-only connections).
 func (s *Session) ReleaseClientInputs(clientID uint64) {
@@ -781,17 +829,14 @@ func (s *Session) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) 
 		return ackCh, lastID
 	}
 	switch {
-	case opcode == ScrcpyTypeInjectTouchEvent && isMove:
-		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
-		coalesced, resCh = s.ctrlWriter.SubmitMove(clientID, msg.PointerID, msg.Epoch, payload)
 	case opcode == ScrcpyTypeInjectTouchEvent:
-		s.ctrlWriter.TrackPointer(clientID, touchAct, msg.PointerID, ptrState)
-		resCh = s.ctrlWriter.SubmitTouchReliable(clientID, msg.PointerID, msg.Epoch, payload)
+		// Pressed state is recorded when the device accepted the write, so
+		// a release after a lost attachment matches what the device holds.
+		coalesced, resCh = s.ctrlWriter.submitPointer(clientID, msg.PointerID, msg.Epoch, isMove, payload, touchAct, ptrState)
 	case opcode == ScrcpyTypeInjectKeycode:
-		s.ctrlWriter.TrackKey(clientID, keyAct, msg.Keycode, msg.MetaState)
-		resCh = s.ctrlWriter.SubmitReliable(payload)
+		resCh = s.ctrlWriter.submitKey(clientID, payload, keyAct, msg.Keycode, msg.MetaState)
 	default:
-		resCh = s.ctrlWriter.SubmitReliable(payload)
+		resCh = s.ctrlWriter.SubmitClientReliable(clientID, payload)
 	}
 	s.inputMu.Unlock()
 
@@ -1176,6 +1221,17 @@ func (s *Session) CloseWithReason(reason envelope.Code) error {
 func (s *Session) CloseDeferringDeviceCleanup(reason envelope.Code) {
 	s.closePayload(reason)
 	s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
+}
+
+// closeInCleanup hands the whole close (payload, then device cleanup) to the
+// HostBridge's deferred cleanup. The cleanup is registered before it
+// returns, so a lease owner that joins WaitCleanup afterwards always waits
+// for it, while the caller (an access barrier, a timer) never blocks on it.
+func (s *Session) closeInCleanup(reason envelope.Code) {
+	s.bridge.GoCleanup(func() {
+		s.closePayload(reason)
+		_ = s.cleanDevice()
+	})
 }
 
 func (s *Session) cleanDevice() error {

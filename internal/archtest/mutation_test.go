@@ -179,12 +179,18 @@ func gateMutants() []gateMutant {
 			Anchor: "\t\treturn lgate.Revoke(reason)\n\t}",
 			Repl:   "\t\t<-lgate.Done()\n\t\treturn nil\n\t}",
 		}),
-		// R1 bound (review S2-1): device screen cleanup back on the barrier
-		// join (synchronous CloseWithReason in the prepared handler).
-		r1bound("R1_screen_cleanup_on_barrier", gateMutant{
-			File:   "internal/screen/tunnel_bridge.go",
-			Anchor: "missing prepared screen session\")\n\t\t\twriteHostScreenPrepErr(lane, budget, err)\n\t\t\treturn err\n\t\t}\n\t\tendCode := ServeSessionOverLane(ctx, sess, lane, budget)\n\t\tsess.CloseDeferringDeviceCleanup(endCode)",
-			Repl:   "missing prepared screen session\")\n\t\t\twriteHostScreenPrepErr(lane, budget, err)\n\t\t\treturn err\n\t\t}\n\t\tendCode := ServeSessionOverLane(ctx, sess, lane, budget)\n\t\t_ = sess.CloseWithReason(endCode)",
+		// R1 bound (review S2-1, moved to the v0.9.0 lease-scoped capture):
+		// device screen cleanup back on the barrier join, through the
+		// parking's Stop close and the attachment's final close.
+		r1bound("R1_screen_park_close_on_barrier", gateMutant{
+			File:   "internal/screen/park.go",
+			Anchor: "\t\tsess.closeInCleanup(reason)",
+			Repl:   "\t\t_ = sess.CloseWithReason(reason)",
+			Also: []gateEdit{{
+				File:   "internal/screen/park.go",
+				Anchor: "\thp.sess, hp.attached = nil, false\n\thp.mu.Unlock()\n\tsess.CloseDeferringDeviceCleanup(endCode)",
+				Repl:   "\thp.sess, hp.attached = nil, false\n\thp.mu.Unlock()\n\t_ = sess.CloseWithReason(endCode)",
+			}},
 		}),
 		// R1 bound (review S2-1 follow-up): a Stop during screen startup
 		// waits on the startup rollback's device verification again.

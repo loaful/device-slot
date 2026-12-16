@@ -1,4 +1,4 @@
-import type { HelloMessage } from "./wire.js";
+import type { HelloMessage, StatusMessage } from "./wire.js";
 
 export interface SerializedAckMessage {
   id?: string;
@@ -8,6 +8,8 @@ export interface SerializedAckMessage {
   message?: string;
   coalesced?: boolean;
   echo_nonce?: string;
+  stream_gen?: string;
+  interrupted?: boolean;
 }
 
 export interface MarkerObservation {
@@ -36,6 +38,13 @@ export interface ConsumerState {
   lastInputAck: SerializedAckMessage | null;
   end: { code: string; message?: string } | null;
   errors: string[];
+  /** The current Hello's stream generation. */
+  streamGen: string | null;
+  /** How many times a new stream generation replaced the previous one. */
+  streamGenChanges: number;
+  carrierStatus: StatusMessage | null;
+  inputHeld: boolean;
+  interruptedAcks: number;
 }
 
 export interface PixelFilter {

@@ -94,6 +94,7 @@ func TestWireConformanceConstants(t *testing.T) {
 		"ack":     RecordAck,
 		"control": RecordControl,
 		"end":     RecordEnd,
+		"status":  RecordStatus,
 	}
 	for name, want := range wantTypes {
 		if got := vf.Constants.RecordTypes[name]; got != int(want) {
@@ -126,8 +127,9 @@ func TestWireConformanceValidVectors(t *testing.T) {
 			var reencoded bytes.Buffer
 			switch tc.Kind {
 			case "hello":
-				var got, want HelloMessage
-				if err := DecodeJSONRecord(raw.Body, &got); err != nil {
+				var want HelloMessage
+				got, err := DecodeHelloRecord(raw.Body)
+				if err != nil {
 					t.Fatalf("DecodeJSONRecord(hello): %v", err)
 				}
 				if err := DecodeJSONRecord(tc.Payload, &want); err != nil {
@@ -235,6 +237,22 @@ func TestWireConformanceValidVectors(t *testing.T) {
 					t.Fatalf("WriteJSONRecord(end): %v", err)
 				}
 
+			case "status":
+				var want StatusMessage
+				got, err := DecodeStatusRecord(raw.Body)
+				if err != nil {
+					t.Fatalf("DecodeStatusRecord: %v", err)
+				}
+				if err := DecodeJSONRecord(tc.Payload, &want); err != nil {
+					t.Fatalf("decode vector payload: %v", err)
+				}
+				if got != want {
+					t.Fatalf("status mismatch:\n got: %+v\nwant: %+v", got, want)
+				}
+				if err := WriteJSONRecord(&reencoded, RecordStatus, got); err != nil {
+					t.Fatalf("WriteJSONRecord(status): %v", err)
+				}
+
 			default:
 				t.Fatalf("unknown vector kind %q", tc.Kind)
 			}
@@ -276,8 +294,7 @@ func TestWireConformanceInvalidVectors(t *testing.T) {
 					t.Fatalf("expected DecodeVideoRecord error (%s)", tc.Reason)
 				}
 			case "hello":
-				var dst HelloMessage
-				if derr := DecodeJSONRecord(raw.Body, &dst); derr == nil {
+				if _, derr := DecodeHelloRecord(raw.Body); derr == nil {
 					t.Fatalf("expected DecodeJSONRecord(hello) error (%s)", tc.Reason)
 				}
 			case "input":
@@ -300,9 +317,13 @@ func TestWireConformanceInvalidVectors(t *testing.T) {
 				if derr := DecodeJSONRecord(raw.Body, &dst); derr == nil {
 					t.Fatalf("expected DecodeJSONRecord(end) error (%s)", tc.Reason)
 				}
+			case "status":
+				if _, derr := DecodeStatusRecord(raw.Body); derr == nil {
+					t.Fatalf("expected DecodeStatusRecord error (%s)", tc.Reason)
+				}
 			case "unknown":
 				switch raw.Type {
-				case RecordHello, RecordVideo, RecordInput, RecordAck, RecordControl, RecordEnd:
+				case RecordHello, RecordVideo, RecordInput, RecordAck, RecordControl, RecordEnd, RecordStatus:
 					t.Fatalf("expected unknown record type (%s), got valid 0x%02x", tc.Reason, raw.Type)
 				}
 			default:

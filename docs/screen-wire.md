@@ -29,7 +29,7 @@ Every record on the wire uses the following big-endian framing:
 - **Minimum length:** `1` (`length == 0` MUST be rejected).
 - **Maximum record length (`maxWireRecordBytes`):** `8 * 1024 * 1024 + 64` (`8,388,672` bytes). Any record with `length > 8,388,672` MUST be rejected.
 - **Non-video body cap (`maxControlRecordBody`):** For every `type != 0x02` (`RecordVideo`), `len(body)` (`length - 1`) MUST be `<= 65,536` (`64 * 1024`) bytes. Larger non-video records MUST be rejected.
-- **Strict JSON decoding:** All JSON record bodies (`0x01`, `0x03`, `0x04`, `0x05`, `0x06`) are UTF-8 JSON objects decoded with unknown fields rejected (matching Go `json.Decoder.DisallowUnknownFields()`). Unsigned integer fields (`uint32`/`uint64`) MUST reject negative or fractional values, signed integer fields MUST reject fractional values, and 64-bit integer fields (`id`, `seq`, `credit_seq`, `nonce`, `echo_nonce`, `pointer_id`) MUST preserve full 64-bit integer precision (e.g., `BigInt` in JavaScript/TypeScript rather than IEEE-754 `Number`). Consumers SHOULD also reject top-level `null`, non-object payloads, and trailing tokens after the JSON object.
+- **Strict JSON decoding:** All JSON record bodies (`0x01`, `0x03`, `0x04`, `0x05`, `0x06`, `0x07`) are UTF-8 JSON objects decoded with unknown fields rejected (matching Go `json.Decoder.DisallowUnknownFields()`). Unsigned integer fields (`uint32`/`uint64`) MUST reject negative or fractional values, signed integer fields MUST reject fractional values, and 64-bit integer fields (`id`, `seq`, `credit_seq`, `nonce`, `echo_nonce`, `pointer_id`) MUST preserve full 64-bit integer precision (e.g., `BigInt` in JavaScript/TypeScript rather than IEEE-754 `Number`). Consumers SHOULD also reject top-level `null`, non-object payloads, and trailing tokens after the JSON object.
 
 ## 3. Record Types
 
@@ -41,6 +41,7 @@ Every record on the wire uses the following big-endian framing:
 | `0x04` | `RecordAck` | `h2c` / `c2h` | JSON | `h2c`: input control-socket write ack or echo reply; `c2h`: standalone cumulative video credit |
 | `0x05` | `RecordControl` | `c2h` | JSON | Subscription & session control: `stream`, `shot`, `credit`, `echo` |
 | `0x06` | `RecordEnd` | `h2c` | JSON | Terminal stream/shot completion (`code: "ok"`) or session error/revocation |
+| `0x07` | `RecordStatus` | `h2c` | JSON | Transient carrier status (`switching`, `reconnecting`, `live`); never terminal, never an error |
 
 Unknown record types MUST be rejected by consumers; on `c2h`, the host responds with `RecordAck{ok: false, code: "service_not_allowed"}`.
 
@@ -59,7 +60,8 @@ Sent immediately upon connection accept and again whenever the geometry or encod
   "width": 1080,
   "height": 2400,
   "device_name": "Pixel 8",
-  "initial_credits": 16
+  "initial_credits": 16,
+  "stream_gen": "1"
 }
 ```
 
@@ -72,6 +74,7 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 | `width` | uint32 | yes | Active display width in pixels |
 | `height` | uint32 | yes | Active display height in pixels |
 | `device_name` | string | no | Sanitized device label (omitted when empty) |
+| `stream_gen` | string | no | Stream generation: canonical decimal uint64 `>= 1`, no leading zeros. A new value means a new attachment of the same lease-scoped capture (see §4.8); the client restarts its decoder from the next config + IDR. Every host sends it, and a client echoes it on every lane-scoped record (§4.5) |
 | `initial_credits` | uint32 | no | Baseline initial credit window advertised in the connect `hello` (`16` by default; omitted or `0` on mid-stream epoch updates). Note: upon `op: "stream"`, the subscriber's actual initial wire credit window is computed from `targetFPS` via `max(16, ceil(0.25 * targetFPS * 1.5))` (e.g., `23` at 60 fps direct, `16` at 20 fps relay) and resized when `rtt_ms` is reported. |
 
 ### 4.2 `RecordVideo` (`0x02`, `h2c`, Binary)
@@ -159,6 +162,8 @@ Any other `op`, or any `scrcpy_opcode` outside `0..4` (including `RESET_VIDEO` `
 | `message` | string | `h2c` | Human-readable error detail when `ok == false` |
 | `coalesced` | bool | `h2c` | `true` if a `touch` `move` was coalesced into a later pending move |
 | `echo_nonce` | uint64 | `h2c` | Echoed nonce replying to `RecordControl{op: "echo", nonce}` |
+| `stream_gen` | string | both | `c2h`: the `Hello.stream_gen` a credit belongs to; `h2c`: the generation an interrupted request was sent under |
+| `interrupted` | bool | `h2c` | `true` when the request was lost with a screen lane (`ok: false`, no `code`). It is not an error, but the outcome is **unconfirmed**: an input already handed to the device writer when its lane was lost may or may not have reached the device, and nothing retries it automatically. An input echoing an older `stream_gen` is never executed. An echo can be re-sent |
 
 An input `RecordAck{id, ok: true}` means the host has written the encoded control message to the device's `scrcpy` control socket. It does **not** claim the visual effect has already appeared on screen.
 
@@ -173,6 +178,8 @@ An input `RecordAck{id, ok: true}` means the host has written the encoded contro
 
 Unknown `op` values return `RecordAck{ok: false, code: "service_not_allowed"}`.
 
+Every `RecordControl`, `RecordInput`, and `c2h` credit `RecordAck` carries `stream_gen` (string), echoing the latest `Hello.stream_gen`. A remote lease's `screen.sock` refuses a record without it (`invalid_input`; an untagged credit is dropped). No record that echoes another generation acts on the current attachment: an input is answered `RecordAck{id, ok: false, interrupted: true}` and reaches no device, a stale `stream` or `credit` is dropped before it touches any subscription, a stale `shot` ends with `RecordEnd{code: "superseded"}`, and `echo` is still answered.
+
 ### 4.6 `RecordEnd` (`0x06`, `h2c`, JSON)
 
 ```json
@@ -185,6 +192,32 @@ Unknown `op` values return `RecordAck{ok: false, code: "service_not_allowed"}`.
 | `message` | string | no | Optional terminal reason |
 
 On live streams, any `RecordEnd` indicates the stream has terminated and the server will close the connection.
+
+### 4.7 `RecordStatus` (`0x07`, `h2c`, JSON)
+
+```json
+{"state": "reconnecting", "path": "relay", "reason": "lane_lost"}
+```
+
+| Field | JSON Type | Required | Description |
+|---|---|---|---|
+| `state` | string | yes | `"switching"` (make-before-break path change in progress), `"reconnecting"` (the screen lane was lost with the lease alive), or `"live"` (the new attachment delivered its first keyframe) |
+| `path` | string | no | Committed carrier class: `"direct_lan"`, `"direct_p2p"`, `"turn_udp"`, or `"relay"` |
+| `rtt_ms` | uint32 | no | Smoothed carrier RTT when known |
+| `reason` | string | no | `"carrier_lost"`, `"lane_lost"`, `"planned_switch"`, `"degraded"`, `"upgrade"`, or `"recovered"` |
+
+Every field is a closed enum; unknown values and unknown fields are rejected. A status record never ends the stream and never carries an error: consumers show it as transient state, keep the connection, and hold new input while the state is not `live`. It carries no address, candidate, URL, or credential.
+
+### 4.8 Lease-scoped continuity (`stream_gen`)
+
+A screen lane can be lost while its lease stays alive (a relay screen WebSocket closes, direct screen streams reset, or, from v0.9.0 Slice 2, the carrier itself changes). The capture is lease-scoped, so none of these ends the screen:
+
+1. The Host parks its one capture (scrcpy keeps running, held touches and keys are released once, the parked capture is closed by Owner Stop, lease end, device loss, or a 30 s TTL with no lane attached).
+2. The Caller keeps `screen.sock` and every local connection open. It answers every input or echo it still owes as `interrupted` (an unconfirmed outcome, §4.4), ends a `shot` in flight or issued during the gap at once with `RecordEnd{code: "superseded"}` (retry after the next `RecordHello`; a shot is never held for the replacement), sends `RecordStatus{state: "reconnecting"}`, and drops video still queued from the lost attachment. Each local connection has its own bounded queue: one that stops reading drops media or is closed alone and never delays another.
+   The Host retires the lost attachment at the device writer before anything else writes for it: inputs of that attachment still queued are dropped, then every pointer and key the device received as pressed for it (pressed state follows accepted writes, never queued ones) is released. A device write or release still in progress after 200 ms closes the capture instead of parking it (the next lane starts a fresh capture). A local connection's `release_inputs` is bound to the newest `stream_gen` it sent input under, so closing a connection that only had input on an older attachment never releases the current one.
+3. On reattach the Host advances `stream_gen` and resends `RecordHello`. A streaming connection then receives the config and a fresh IDR first (never a replay of the old GOP), then `RecordStatus{state: "live"}`. A replacement lane lost before it went live publishes nothing (its `RecordHello` is never sent) and is reopened by the same reconnect loop. A shot admitted on an attachment that is lost before or while its request is written ends `superseded` as well. Consumers restart decoding on the new generation and keep new input held until a frame of that generation is presented (on a video element: a presentation submitted after that generation's first draw began).
+
+`RecordEnd` stays the only terminal record: it is sent for Stop, lease end, budget exhaustion, device loss, or a reconnect that gave up, never for a lost lane alone.
 
 ## 5. Epochs, SPS/PPS Prepend, and WebCodecs Integration
 
@@ -216,6 +249,7 @@ See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts
   1. `RecordInput.credit_seq` (piggybacked on input messages; zero extra frames), or
   2. Standalone `RecordAck{seq, ok: true}` or `RecordControl{op: "credit", seq}`, paced to **at most 4 standalone credit messages per second** (`>= 250 ms` interval) so relay sessions stay well under the bidirectional 200,000-frame channel cap.
 - **Clamping:** Credits above the host's `lastSentSeq` are clamped to `lastSentSeq`; a client cannot pre-credit unsent frames.
+- **Generations:** Credits are counted per stream generation. A credit echoing another `stream_gen` is dropped, and a client resets its credit pacer when `Hello.stream_gen` changes.
 - **Backpressure recovery:** When the wire credit window or producer queue is exceeded, the host drops queued video frames, marks the subscriber `awaitingKeyframe`, sends a rate-limited host `RESET_VIDEO` (`<= 1/s`), and resumes on the next keyframe once credit space opens.
 
 ## 7. Error Codes & Transport Failure Semantics
@@ -236,7 +270,7 @@ See `tests/screen-browser/src/wire.ts` and `tests/screen-browser/src/consumer.ts
 | `"ok"` | `RecordEnd` | Normal completion of a `shot` request |
 | `"invalid_input"` | `RecordAck` | Malformed `input`/`control` JSON, unknown JSON field, negative/fractional unsigned integer, non-monotonic `input.id`, out-of-bounds coordinates, invalid action/keycode, empty or >300 B text |
 | `"service_not_allowed"` | `RecordAck` | Input on `"view"` rights, disallowed `op` or `scrcpy_opcode`, unknown `control.op`, or unknown `c2h` record type |
-| `"superseded"` | `RecordAck` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry) |
+| `"superseded"` | `RecordAck`, `RecordEnd` | `input.epoch` does not match active geometry `epoch` (re-read latest `RecordHello` and retry); on `RecordEnd` of a `shot`, the screen lane is reconnecting or the shot echoed an old `stream_gen` (retry after the next `RecordHello`) |
 | `"preempted"` | `RecordEnd`, `RecordAck` | Lease revoked or preempted by host owner; zero further host writes occur after barrier |
 | `"lease_expired"` | `RecordEnd`, `RecordAck` | Lease TTL expired or session closed cleanly |
 | `"slot_offline"` | `RecordEnd` | Device disconnected or `scrcpy-server` video stream ended unexpectedly |

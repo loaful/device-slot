@@ -8,7 +8,7 @@ import readline from "node:readline";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import util from "node:util";
-import { chromium, type Browser } from "playwright";
+import { chromium, type Browser, type Page } from "playwright";
 import { WebSocket, WebSocketServer } from "ws";
 import type { ConsumerState, MarkerObservation, VectorDecodeResult } from "../src/types.js";
 import {
@@ -97,16 +97,56 @@ interface HarnessTouchEvent {
   v_scroll?: number;
 }
 
+/** Parking counters the lane harness reports after each lane cut. */
+interface HarnessCut {
+  cut: number;
+  starts: number;
+  resumes: number;
+  instances: number;
+  lanes: number;
+}
+
 interface RunningHarness {
   ready: HarnessReady;
   events: HarnessTouchEvent[];
+  cuts: HarnessCut[];
   child: ChildProcess;
   stop: () => Promise<number | null>;
+}
+
+// armPostClickMarker arms a post-pointerdown marker waiter in the page and
+// returns only once it is armed, so the caller clicks after it. An unawaited
+// page.evaluate and a page.mouse.click are independent CDP commands, and
+// Blink runs input ahead of a queued script task while frames stream: the
+// click's pointerdown can then land before the waiter is armed, and the waiter
+// waits for a pointerdown that never comes (it fails on main too, about 2 in
+// 15 runs, as "timed out waiting for pixel marker" with the marker shown).
+async function armPostClickMarker(
+  page: Page,
+  filter: { minR?: number; maxR?: number; minG?: number; maxG?: number; maxB?: number },
+  timeoutMs: number,
+): Promise<() => Promise<MarkerObservation>> {
+  await page.evaluate(
+    ({ filter, timeoutMs }) => {
+      const p = window.__dsScreen!.waitForPixelMarker(
+        { nx: 0.5, ny: 0.5, ...filter, afterNextPointerDown: true },
+        timeoutMs,
+      );
+      p.catch(() => {}); // rejected only on timeout, which the await below reports
+      (window as unknown as { __dsArmedMarker: Promise<unknown> }).__dsArmedMarker = p;
+    },
+    { filter, timeoutMs },
+  );
+  return () =>
+    page.evaluate(
+      () => (window as unknown as { __dsArmedMarker: Promise<unknown> }).__dsArmedMarker,
+    ) as Promise<MarkerObservation>;
 }
 
 async function startScreenHarness(
   rights = "interact",
   extraEnv: Record<string, string> = {},
+  testName = "TestScreenBrowserHarness",
 ): Promise<RunningHarness> {
   // Scrub harness socket/rights env vars so a pre-set host variable can never
   // cause the harness to touch or unlink an unrelated live screen.sock.
@@ -117,11 +157,12 @@ async function startScreenHarness(
   childEnv.DEVICE_SLOT_SCREEN_HARNESS_RIGHTS = rights;
   childEnv.DEVICE_SLOT_SCREEN_HARNESS_PPID = String(process.pid);
   delete childEnv.DEVICE_SLOT_SCREEN_HARNESS_ROTATE_FILE;
+  delete childEnv.DEVICE_SLOT_SCREEN_HARNESS_CUT_FILE;
   Object.assign(childEnv, extraEnv);
 
   const child = spawn(
     harnessBinPath,
-    ["-test.run", "^TestScreenBrowserHarness$", "-test.v"],
+    ["-test.run", `^${testName}$`, "-test.v"],
     {
       cwd: REPO_ROOT,
       env: childEnv,
@@ -130,6 +171,7 @@ async function startScreenHarness(
   );
 
   const events: HarnessTouchEvent[] = [];
+  const cuts: HarnessCut[] = [];
   const stderrChunks: string[] = [];
   child.stderr?.on("data", (d: Buffer) => stderrChunks.push(d.toString("utf8")));
 
@@ -177,6 +219,10 @@ async function startScreenHarness(
         if (evIdx >= 0) {
           events.push(JSON.parse(line.slice(evIdx + "DS_HARNESS_EVENT=".length)) as HarnessTouchEvent);
         }
+        const cutIdx = line.indexOf("DS_HARNESS_CUT=");
+        if (cutIdx >= 0) {
+          cuts.push(JSON.parse(line.slice(cutIdx + "DS_HARNESS_CUT=".length)) as HarnessCut);
+        }
       });
 
       child.once("exit", (code, sig) => {
@@ -195,7 +241,7 @@ async function startScreenHarness(
     throw err;
   }
 
-  return { ready, events, child, stop };
+  return { ready, events, cuts, child, stop };
 }
 
 interface ScreenUIReady {
@@ -454,15 +500,9 @@ test(
       const targetY = displayBox.y + displayBox.height * 0.4;
       const prevCallbacks = initialState.videoFrameCallbacks;
 
-      const greenPromise = page.evaluate(() =>
-        window.__dsScreen!.waitForPixelMarker(
-          { nx: 0.5, ny: 0.5, maxR: 90, minG: 160, maxB: 90, afterNextPointerDown: true },
-          15_000,
-        ),
-      ) as Promise<MarkerObservation>;
-
+      const greenMarker = await armPostClickMarker(page, { maxR: 90, minG: 160, maxB: 90 }, 15_000);
       await page.mouse.click(targetX, targetY);
-      const greenObs = await greenPromise;
+      const greenObs = await greenMarker();
 
       assert.equal(greenObs.usedRequestVideoFrameCallback, true);
       assert.ok(greenObs.videoFrameCallbacks > prevCallbacks, "expected fresh rVFC callback after click");
@@ -494,14 +534,9 @@ test(
       assert.equal(downEv.marker, "green");
 
       // 5. Second tap toggles GREEN -> RED with post-click rVFC measurement.
-      const redAgainPromise = page.evaluate(() =>
-        window.__dsScreen!.waitForPixelMarker(
-          { nx: 0.5, ny: 0.5, minR: 160, maxG: 90, maxB: 90, afterNextPointerDown: true },
-          15_000,
-        ),
-      ) as Promise<MarkerObservation>;
+      const redAgainMarker = await armPostClickMarker(page, { minR: 160, maxG: 90, maxB: 90 }, 15_000);
       await page.mouse.click(displayBox.x + displayBox.width * 0.25, displayBox.y + displayBox.height * 0.75);
-      const redAgainObs = await redAgainPromise;
+      const redAgainObs = await redAgainMarker();
       assert.equal(redAgainObs.usedRequestVideoFrameCallback, true);
       assert.ok(redAgainObs.videoFrameCallbacks > greenObs.videoFrameCallbacks);
       assert.ok(redAgainObs.pointerToDisplayedMs !== null && redAgainObs.pointerToDisplayedMs >= 0);
@@ -741,6 +776,171 @@ async function openShellPage(browser: Browser, url: string, viewport = { width: 
 }
 
 const INPUT_EVENTS = new Set(["touch", "key", "text", "scroll", "back_or_screen_on"]);
+
+test(
+  "a lost screen lane keeps the page: new stream generation, transient status, zero page errors, no reload",
+  { timeout: 90_000 },
+  async () => {
+    const cutDir = fs.mkdtempSync(path.join(os.tmpdir(), "ds-sb-cut-"));
+    const cutFile = path.join(cutDir, "cut");
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness(
+        "interact",
+        { DEVICE_SLOT_SCREEN_HARNESS_CUT_FILE: cutFile },
+        "TestScreenBrowserLaneHarness",
+      );
+      const h = harness;
+      ui = await startScreenUI(h.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const { page, pageErrors } = await openShellPage(browser, ui.info.url);
+      await page.waitForFunction(() => (window.__dsScreen?.getState().decodedFrames ?? 0) > 0, null, { timeout: 15_000 });
+      const first = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(first.streamGen, "1");
+      assert.equal(first.carrierStatus, null);
+
+      // The page must survive the cut without a reload: a window marker and
+      // a status-bar history prove both.
+      await page.evaluate(() => {
+        (window as unknown as { __noReload: number }).__noReload = 42;
+        const seen: string[] = [];
+        (window as unknown as { __connSeen: string[] }).__connSeen = seen;
+        const el = document.getElementById("conn-state")!;
+        new MutationObserver(() => seen.push(el.textContent ?? "")).observe(el, {
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+      });
+
+      // Hold a touch across the cut.
+      const box = (await page.locator("#screen-display").boundingBox())!;
+      const touchesSince = (start: number) => h.events.slice(start).filter((e) => e.event === "touch");
+      let mark = h.events.length;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await waitUntil("held touch down", () => touchesSince(mark).length >= 1);
+      assert.equal(touchesSince(mark)[0]!.action, 0);
+      mark = h.events.length;
+
+      // Withhold every decode of the new generation: input must stay held
+      // while its IDR is not on screen, even once the carrier reports live.
+      await page.evaluate(() => {
+        const w = window as unknown as { __decodeHeld: unknown[][]; __holding: boolean };
+        w.__decodeHeld = [];
+        w.__holding = true;
+        const proto = VideoDecoder.prototype;
+        const decode = proto.decode;
+        proto.decode = function (this: VideoDecoder, ...args: Parameters<VideoDecoder["decode"]>) {
+          if (w.__holding && window.__dsScreen!.getState().streamGen === "2") {
+            w.__decodeHeld.push([this, ...args]);
+            return;
+          }
+          return decode.apply(this, args);
+        };
+        (window as unknown as { __releaseDecode: () => void }).__releaseDecode = () => {
+          w.__holding = false;
+          for (const [dec, ...args] of w.__decodeHeld) {
+            decode.apply(dec as VideoDecoder, args as Parameters<VideoDecoder["decode"]>);
+          }
+          w.__decodeHeld = [];
+        };
+        // Withhold every presentation callback of the new generation too: a
+        // frame drawn into the track is not yet on screen (review G2 S1-5).
+        const p = window as unknown as { __presentHeld: [VideoFrameRequestCallback, VideoFrameCallbackMetadata][]; __holdPresent: boolean; __releasePresent: () => void };
+        p.__presentHeld = [];
+        p.__holdPresent = true;
+        const rvfc = HTMLVideoElement.prototype.requestVideoFrameCallback;
+        HTMLVideoElement.prototype.requestVideoFrameCallback = function (this: HTMLVideoElement, cb: VideoFrameRequestCallback) {
+          return rvfc.call(this, (now, md) => {
+            if (p.__holdPresent && window.__dsScreen!.getState().streamGen === "2") {
+              p.__presentHeld.push([cb, md]);
+              return;
+            }
+            cb(now, md);
+          });
+        };
+        p.__releasePresent = () => {
+          p.__holdPresent = false;
+          for (const [cb, md] of p.__presentHeld) cb(performance.now(), md);
+          p.__presentHeld = [];
+        };
+      });
+      // Let the observer's pending callback (registered before the patch)
+      // fire on a gen 1 frame, so every later one goes through the patch.
+      const cbs0 = ((await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState).videoFrameCallbacks;
+      await page.waitForFunction((n) => window.__dsScreen!.getState().videoFrameCallbacks > n + 1, cbs0, { timeout: 10_000 });
+
+      fs.writeFileSync(cutFile, "");
+      await waitUntil("lane cut report", () => h.cuts.length >= 1, 15_000);
+      assert.deepEqual(h.cuts[0], { cut: 1, starts: 1, resumes: 1, instances: 1, lanes: 2 });
+      await page.waitForFunction(
+        () => {
+          const st = window.__dsScreen!.getState();
+          const held = (window as unknown as { __decodeHeld: unknown[] }).__decodeHeld.length;
+          return st.streamGen === "2" && st.carrierStatus?.state === "live" && held > 0;
+        },
+        null,
+        { timeout: 15_000 },
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      const live = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(live.inputHeld, true, "input released before the new generation's IDR was on screen");
+      await page.evaluate(() => (window as unknown as { __releaseDecode: () => void }).__releaseDecode());
+      await page.waitForFunction(() => (window as unknown as { __presentHeld: unknown[] }).__presentHeld.length > 0, null, { timeout: 15_000 });
+      await new Promise((r) => setTimeout(r, 300));
+      const drawn = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(drawn.inputHeld, true, "input released before a frame of the new generation was presented");
+      await page.evaluate(() => (window as unknown as { __releasePresent: () => void }).__releasePresent());
+      await page.waitForFunction(
+        () => {
+          const st = window.__dsScreen!.getState();
+          return st.streamGen === "2" && st.carrierStatus?.state === "live" && !st.inputHeld;
+        },
+        null,
+        { timeout: 15_000 },
+      );
+      // The host released the held touch exactly once; releasing the mouse
+      // afterwards sends nothing for a gesture of the old generation.
+      await waitUntil("host-side touch release", () => touchesSince(mark).length >= 1);
+      await page.mouse.up();
+      await new Promise((r) => setTimeout(r, 300));
+      const released = touchesSince(mark);
+      assert.equal(released.length, 1, `touches after the cut: ${JSON.stringify(released)}`);
+      assert.ok(released[0]!.action === 1 || released[0]!.action === 3, `release action ${released[0]!.action}`);
+
+      const decodedBefore = ((await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState).decodedFrames;
+      await page.waitForFunction(
+        (n) => window.__dsScreen!.getState().decodedFrames > n,
+        decodedBefore,
+        { timeout: 10_000 },
+      );
+      const after = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(after.end, null);
+      assert.deepEqual(after.errors, []);
+      assert.equal(after.streamGenChanges, 1);
+      assert.equal(await page.evaluate(() => (window as unknown as { __noReload?: number }).__noReload), 42);
+      const connSeen = (await page.evaluate(() => (window as unknown as { __connSeen: string[] }).__connSeen)) as string[];
+      assert.ok(connSeen.includes("Reconnecting…"), `status bar history ${JSON.stringify(connSeen)}`);
+      assert.equal(await page.locator("#conn-state").textContent(), "Live");
+
+      // Input works on the new generation.
+      mark = h.events.length;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await waitUntil("post-switch touch down+up", () => touchesSince(mark).length >= 2);
+      assert.deepEqual(touchesSince(mark).map((e) => e.action), [0, 1]);
+      assert.equal(await page.locator("#notice").textContent(), "");
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (ui) await ui.stop("SIGKILL");
+      if (harness) await harness.stop();
+      fs.rmSync(cutDir, { recursive: true, force: true });
+    }
+  },
+);
 
 test(
   "screen ui shell drives navigation keys, keyboard, text, and wheel input, and adapts to rotation",

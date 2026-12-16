@@ -46,6 +46,21 @@ type testScreenPair struct {
 	sockRoot   string
 	brokerURL  string
 	dialedChs  *sync.Map
+	parking    *screen.HostParking
+}
+
+// screenPairParking makes the pair's Host hold its capture in a lease-scoped
+// HostParking, as the Android driver does (v0.9.0 spec §11). device, when
+// set, replaces the fake upstream ADB (the browser harness's fake device).
+type screenPairParking struct {
+	parking *screen.HostParking
+	device  screenPairDevice
+}
+
+type screenPairDevice interface {
+	Serial() string
+	Dialer() adbbridge.UpstreamDialer
+	TransportID() uint64
 }
 
 func startScreenLendPair(
@@ -69,10 +84,25 @@ func startScreenLendPairWithHandler(
 	openReq tunnel.ScreenOpenRequest,
 	dialerWrap func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer,
 	customHandler tunnel.ScreenHostHandler,
+	opts ...screenPairParking,
 ) *testScreenPair {
 	t.Helper()
-	if upstream == nil {
+	var parking *screen.HostParking
+	var dev screenPairDevice
+	for _, o := range opts {
+		parking, dev = o.parking, o.device
+	}
+	if parking == nil {
+		// The shipped Android driver always holds the capture in a
+		// lease-scoped parking; so does every pair by default.
+		parking = screen.NewHostParking(0)
+	}
+	t.Cleanup(func() { parking.Close(envelope.CodeLeaseExpired) })
+	if upstream == nil && dev == nil {
 		upstream = screen.StartFakeUpstreamForTest(t, "USB-SCR-LANE")
+	}
+	if dev == nil {
+		dev = upstream
 	}
 
 	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
@@ -128,8 +158,8 @@ func startScreenLendPairWithHandler(
 			props = map[string]string{"ro.product.model": "Fake_Pixel_8"}
 		}
 		g, hp, hep, gerr := lend.BuildSignedGrant(req, lend.GrantSpec{
-			Slot:           upstream.Serial(),
-			Serial:         upstream.Serial(),
+			Slot:           dev.Serial(),
+			Serial:         dev.Serial(),
 			Executor:       "lend",
 			LeaseID:        "sl-scrlane01",
 			Fence:          7,
@@ -170,10 +200,10 @@ func startScreenLendPairWithHandler(
 			Fence:       tk.Fence,
 			Profile:     adbproto.Profile(tk.Capabilities.Profile),
 			ExpiresAt:   exp,
-			TransportID: 11,
+			TransportID: dev.TransportID(),
 		},
 		Policy:             adbcap.PolicyFor(tk.Capabilities),
-		DialUpstream:       upstream.Dialer(),
+		DialUpstream:       dev.Dialer(),
 		RevSocketRoot:      filepath.Join(stateDir, "rev"),
 		CheckDeadline:      dl.Check,
 		DisableExpiryTimer: true,
@@ -277,6 +307,7 @@ func startScreenLendPairWithHandler(
 			hcfg := screen.HostScreenHandlerConfig{
 				Bridge:   bridge,
 				StateDir: stateDir,
+				Parking:  parking,
 			}
 			handler = screen.NewHostScreenHandler(hcfg)
 			prepare = screen.NewHostScreenPrepare(hcfg)
@@ -335,6 +366,7 @@ func startScreenLendPairWithHandler(
 		sockRoot:   sockRoot,
 		brokerURL:  brokerURL,
 		dialedChs:  dialedChs,
+		parking:    parking,
 	}
 }
 

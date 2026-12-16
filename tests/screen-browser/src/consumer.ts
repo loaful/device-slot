@@ -28,6 +28,7 @@ import {
   type HelloMessage,
   type InputMessageInput,
   type VideoFrame,
+  type StatusMessage,
 } from "./wire.js";
 import {
   AndroidKey,
@@ -279,6 +280,14 @@ async function decodeConformanceVideoVectors(
   }
 }
 
+/** An owed request lost with a screen lane (ack `interrupted`): not an error. */
+export class InterruptedError extends Error {
+  constructor() {
+    super("interrupted by a screen lane switch");
+    this.name = "InterruptedError";
+  }
+}
+
 class ReferenceScreenConsumer {
   #ws: WebSocket;
   #decoder: WebCodecsVideoDecoder;
@@ -317,6 +326,31 @@ class ReferenceScreenConsumer {
   #lastFramePresentedAt: number | null = null;
   #lastInputAck: SerializedAckMessage | null = null;
   #end: EndMessage | null = null;
+  /** Transient carrier status (record 0x07); null until the first one. */
+  #carrierStatus: StatusMessage | null = null;
+  /** Input is held from a reconnect until the new generation renders an IDR. */
+  #inputHeld = false;
+  /**
+   * Whether the current stream generation has a frame on screen. Each
+   * generation decodes on its own decoder, so a draw by the current decoder
+   * is by construction a frame of the current generation, starting from its
+   * IDR (never a frame still queued from the previous one).
+   */
+  #genRendered = true;
+  /**
+   * On the video element path a drawn frame is only handed to the track:
+   * input waits until the element presents a frame submitted after the
+   * current generation's first draw started (presentation time on the same
+   * clock), never a frame of the previous generation still on screen.
+   */
+  #genPresented = true;
+  #genDrawStart = 0;
+  #decoderGen = 0;
+  /** Frames rendered by the decoders of earlier generations. */
+  #framesBase = 0;
+  #renderer!: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer;
+  #streamGenChanges = 0;
+  #interruptedAcks = 0;
   #errors: string[] = [];
   #waiters: PendingMarkerWaiter[] = [];
   #closed = false;
@@ -379,11 +413,8 @@ class ReferenceScreenConsumer {
       renderer = new BitmapVideoFrameRenderer(canvas);
     }
 
-    this.#decoder = new WebCodecsVideoDecoder({
-      codec: CODEC_H264,
-      renderer,
-    });
-    this.#writer = this.#decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>;
+    this.#renderer = renderer;
+    [this.#decoder, this.#writer] = this.#newDecoder();
 
     this.#bindPointerInput(this.#displayEl);
     this.#startFrameObserver();
@@ -430,7 +461,7 @@ class ReferenceScreenConsumer {
       rendererKind: this.#rendererKind,
       hello: this.#hello,
       videoPackets: this.#videoPackets,
-      decodedFrames: this.#decoder.framesRendered,
+      decodedFrames: this.#framesBase + this.#decoder.framesRendered,
       videoFrameCallbacks: this.#videoFrameCallbacks,
       rafCallbacks: this.#rafCallbacks,
       echoRttMs: this.#echoRttMs,
@@ -440,6 +471,11 @@ class ReferenceScreenConsumer {
       lastInputAck: this.#lastInputAck,
       end: this.#end,
       errors: [...this.#errors],
+      streamGen: this.#hello?.stream_gen ?? null,
+      streamGenChanges: this.#streamGenChanges,
+      carrierStatus: this.#carrierStatus,
+      inputHeld: this.#inputHeld,
+      interruptedAcks: this.#interruptedAcks,
     };
   }
 
@@ -458,6 +494,7 @@ class ReferenceScreenConsumer {
     return (
       (rights === "interact" || rights === "debug") &&
       this.#end === null &&
+      !this.#inputHeld &&
       this.#ws.readyState === WebSocket.OPEN
     );
   }
@@ -503,6 +540,7 @@ class ReferenceScreenConsumer {
         id: ++this.#nextInputId,
         epoch: hello.epoch,
         credit_seq: creditSeq > 0n ? creditSeq : undefined,
+        stream_gen: hello.stream_gen,
       }),
     );
     return true;
@@ -572,7 +610,7 @@ class ReferenceScreenConsumer {
         return;
       }
       this.#pendingEchoes.set(nonce, { sentAt, resolve, reject });
-      this.#ws.send(encodeControlRecord({ op: "echo", nonce }));
+      this.#ws.send(encodeControlRecord({ op: "echo", nonce, stream_gen: this.#hello?.stream_gen }));
     });
   }
 
@@ -667,6 +705,10 @@ class ReferenceScreenConsumer {
             ? metadata.presentationTime
             : now;
         this.#onPresentedFrame(presentedAt, metadata.mediaTime, true);
+        if (!this.#genPresented && this.#genDrawStart > 0 && presentedAt >= this.#genDrawStart) {
+          this.#genPresented = true;
+          this.#maybeReleaseInput();
+        }
         video.requestVideoFrameCallback(onFrame);
       };
       video.requestVideoFrameCallback(onFrame);
@@ -675,7 +717,7 @@ class ReferenceScreenConsumer {
 
     const onRaf = (now: number) => {
       if (this.#closed) return;
-      if (this.#decoder.framesRendered > 0) {
+      if (this.#framesBase + this.#decoder.framesRendered > 0) {
         this.#rafCallbacks++;
         this.#onPresentedFrame(now, null, false);
       }
@@ -760,6 +802,9 @@ class ReferenceScreenConsumer {
           this.#end = decoded.value;
           this.#flushStatusNow();
           break;
+        case "status":
+          this.#onStatus(decoded.value);
+          break;
         default:
           break;
       }
@@ -775,8 +820,29 @@ class ReferenceScreenConsumer {
       return;
     }
     const epochChanged = this.#hello !== null && this.#hello.epoch !== hello.epoch;
+    const genChanged = this.#hello !== null && this.#hello.stream_gen !== hello.stream_gen;
     this.#hello = hello;
-    if (epochChanged) {
+    if (genChanged) {
+      // A new stream generation is a new attachment of the capture (v0.9.0
+      // §11): restart the decoder from the fresh config + IDR, forget the old
+      // generation's credits, and drop every gesture the host already
+      // released. Input stays held until that IDR is rendered.
+      this.#streamGenChanges++;
+      this.#feedState.configuredEpoch = 0;
+      this.#feedState.configuredParams = null;
+      this.#feedState.awaitingKeyframe = true;
+      this.#framesBase += this.#decoder.framesRendered;
+      this.#decoder.dispose();
+      [this.#decoder, this.#writer] = this.#newDecoder();
+      this.#genRendered = false;
+      this.#genDrawStart = 0;
+      // The canvas shows a frame once it is drawn; the video element only
+      // once it presents one (see #genPresented).
+      this.#genPresented = this.#videoEl === null;
+      this.#pacer = new CreditPacer(() => performance.now());
+      this.#resetInputState?.();
+      this.#inputHeld = true;
+    } else if (epochChanged) {
       this.#feedState.awaitingKeyframe = true;
     }
     if (!this.#subscribed) {
@@ -789,7 +855,7 @@ class ReferenceScreenConsumer {
   async #bootstrapStream(): Promise<void> {
     try {
       if (this.#closed || this.#ws.readyState !== WebSocket.OPEN) return;
-      this.#ws.send(encodeControlRecord({ op: "stream" }));
+      this.#ws.send(encodeControlRecord({ op: "stream", stream_gen: this.#hello?.stream_gen }));
       if (this.#videoEl) {
         void this.#videoEl.play().catch(() => {
           // autoplay may already be playing
@@ -802,10 +868,11 @@ class ReferenceScreenConsumer {
         encodeControlRecord({
           op: "credit",
           rtt_ms: Math.max(1, Math.round(echo.rttMs)),
+          stream_gen: this.#hello?.stream_gen,
         }),
       );
     } catch (err) {
-      if (this.#closed || this.#end !== null) return;
+      if (this.#closed || this.#end !== null || err instanceof InterruptedError) return;
       this.#recordError(err instanceof Error ? err.message : String(err));
     }
   }
@@ -814,12 +881,83 @@ class ReferenceScreenConsumer {
     this.#videoPackets++;
     this.#pacer.noteReceived(frame.seq);
     this.#flushStandaloneCredit();
-    feedVideoFrameToWebCodecs(frame, this.#feedState, this.#writer, (msg) =>
-      this.#recordError(msg),
-    );
+    const writer = this.#writer;
+    feedVideoFrameToWebCodecs(frame, this.#feedState, writer, (msg) => {
+      // A write still pending on a retired generation's decoder fails
+      // when that decoder is disposed: not an error of this page.
+      if (writer === this.#writer) this.#recordError(msg);
+    });
+  }
+
+  /** A decoder bound to the next generation, drawing through the shared renderer. */
+  #newDecoder(): [WebCodecsVideoDecoder, WritableStreamDefaultWriter<unknown>] {
+    const gen = ++this.#decoderGen;
+    const inner = this.#renderer;
+    const decoder = new WebCodecsVideoDecoder({
+      codec: CODEC_H264,
+      renderer: {
+        setSize: (width: number, height: number) => {
+          if (gen === this.#decoderGen) inner.setSize(width, height);
+        },
+        draw: async (frame: globalThis.VideoFrame) => {
+          if (gen !== this.#decoderGen) return;
+          if (this.#genDrawStart === 0) this.#genDrawStart = performance.now();
+          await inner.draw(frame);
+          this.#onDrawn(gen);
+        },
+      },
+    });
+    return [decoder, decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>];
+  }
+
+  /**
+   * A frame of decoder generation `gen` was drawn. Input held across a
+   * reconnect is released only once the current generation has a frame on
+   * screen and the carrier is live.
+   */
+  #onDrawn(gen: number): void {
+    if (gen !== this.#decoderGen) return;
+    this.#genRendered = true;
+    this.#maybeReleaseInput();
+  }
+
+  #maybeReleaseInput(): void {
+    const st = this.#carrierStatus?.state;
+    if (this.#inputHeld && this.#genRendered && this.#genPresented && (st === undefined || st === "live")) {
+      this.#inputHeld = false;
+      this.#scheduleStatusUpdate();
+    }
+  }
+
+  /** A carrier status is transient: it never ends the screen or counts as an error. */
+  #onStatus(st: StatusMessage): void {
+    this.#carrierStatus = st;
+    if (st.state !== "live") {
+      // Gestures in flight were released by the host; nothing new is sent
+      // until the next generation is live.
+      this.#resetInputState?.();
+      this.#inputHeld = true;
+    } else {
+      this.#maybeReleaseInput();
+    }
+    this.#flushStatusNow();
   }
 
   #onAck(ack: AckMessage): void {
+    if (ack.interrupted) {
+      // Lost with a screen lane: not an error. An owed echo is settled as
+      // interrupted; an input is simply not retried (gestures were released).
+      this.#interruptedAcks++;
+      if (ack.echo_nonce !== undefined) {
+        const pending = this.#pendingEchoes.get(ack.echo_nonce);
+        if (pending) {
+          this.#pendingEchoes.delete(ack.echo_nonce);
+          pending.reject(new InterruptedError());
+        }
+      }
+      this.#scheduleStatusUpdate();
+      return;
+    }
     if (ack.echo_nonce !== undefined) {
       const pending = this.#pendingEchoes.get(ack.echo_nonce);
       if (pending) {
@@ -842,7 +980,7 @@ class ReferenceScreenConsumer {
     if (this.#ws.readyState !== WebSocket.OPEN) return;
     const seq = this.#pacer.takeStandalone();
     if (seq !== null && seq > 0n) {
-      this.#ws.send(encodeAckRecord({ seq, ok: true }));
+      this.#ws.send(encodeAckRecord({ seq, ok: true, stream_gen: this.#hello?.stream_gen }));
     }
   }
 
@@ -861,6 +999,13 @@ class ReferenceScreenConsumer {
       if (this.#wheelRafId !== null) {
         window.cancelAnimationFrame(this.#wheelRafId);
         this.#wheelRafId = null;
+      }
+      for (const pointerId of lastSentCoords.keys()) {
+        try {
+          if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
+        } catch {
+          // the pointer may already be gone
+        }
       }
       lastSentCoords.clear();
       pendingMoves.clear();
@@ -1146,6 +1291,8 @@ class ReferenceScreenConsumer {
       rafCallbacks: this.#rafCallbacks,
       rgb: this.#lastPixelRGB,
       errors: this.#errors.length,
+      streamGen: this.#hello?.stream_gen ?? null,
+      carrier: this.#carrierStatus?.state ?? null,
     });
   }
 }
@@ -1398,17 +1545,24 @@ class ScreenShell {
     const hello = st.hello;
     const waitingGrant = !this.#released && st.end === null && hello === null && this.#pending !== null;
     const rights = hello?.rights ?? this.#pending?.rights ?? "";
+    const carrier = st.carrierStatus?.state;
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
       ? "ended"
-      : st.connected && hello
-        ? "live"
-        : "connecting";
+      : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
+        ? carrier
+        : st.connected && hello
+          ? "live"
+          : "connecting";
     this.#app.dataset.rights = rights;
     this.#app.dataset.phase = phase;
     this.#conn.textContent =
       phase === "live"
         ? "Live"
-        : waitingGrant
+        : phase === "reconnecting"
+          ? "Reconnecting…"
+          : phase === "switching"
+            ? "Switching path…"
+            : waitingGrant
           ? "Waiting for provider…"
           : phase === "connecting"
             ? "Connecting…"

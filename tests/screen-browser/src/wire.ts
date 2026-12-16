@@ -16,6 +16,7 @@ export const RecordType = {
   Ack: 0x04,
   Control: 0x05,
   End: 0x06,
+  Status: 0x07,
 } as const;
 
 export type RecordTypeValue = (typeof RecordType)[keyof typeof RecordType];
@@ -57,6 +58,8 @@ export interface HelloMessage {
   height: number;
   device_name?: string;
   initial_credits?: number;
+  /** Stream generation (canonical decimal, >= 1); a new one restarts the decoder. */
+  stream_gen?: string;
 }
 
 export interface VideoFrame {
@@ -89,6 +92,7 @@ export interface InputMessage {
   h_scroll?: number;
   v_scroll?: number;
   credit_seq?: bigint;
+  stream_gen?: string;
 }
 
 export interface InputMessageInput {
@@ -112,6 +116,7 @@ export interface InputMessageInput {
   h_scroll?: number;
   v_scroll?: number;
   credit_seq?: Uint64Input;
+  stream_gen?: string;
 }
 
 export interface AckMessage {
@@ -122,6 +127,9 @@ export interface AckMessage {
   message?: string;
   coalesced?: boolean;
   echo_nonce?: bigint;
+  stream_gen?: string;
+  /** The request was lost with a screen lane: not an error, resend it. */
+  interrupted?: boolean;
 }
 
 export interface AckMessageInput {
@@ -132,6 +140,8 @@ export interface AckMessageInput {
   message?: string;
   coalesced?: boolean;
   echo_nonce?: Uint64Input;
+  stream_gen?: string;
+  interrupted?: boolean;
 }
 
 export interface ControlMessage {
@@ -140,6 +150,7 @@ export interface ControlMessage {
   seq?: bigint;
   nonce?: bigint;
   rtt_ms?: number;
+  stream_gen?: string;
 }
 
 export interface ControlMessageInput {
@@ -148,6 +159,33 @@ export interface ControlMessageInput {
   seq?: Uint64Input;
   nonce?: Uint64Input;
   rtt_ms?: number;
+  stream_gen?: string;
+}
+
+export const StatusState = {
+  Switching: "switching",
+  Reconnecting: "reconnecting",
+  Live: "live",
+} as const;
+
+export const STATUS_STATES = new Set<string>(["switching", "reconnecting", "live"]);
+export const STATUS_PATHS = new Set<string>(["", "direct_lan", "direct_p2p", "turn_udp", "relay"]);
+export const STATUS_REASONS = new Set<string>([
+  "",
+  "carrier_lost",
+  "lane_lost",
+  "planned_switch",
+  "degraded",
+  "upgrade",
+  "recovered",
+]);
+
+/** Transient carrier status (record 0x07): never an error, never an End. */
+export interface StatusMessage {
+  state: "switching" | "reconnecting" | "live" | string;
+  path?: string;
+  rtt_ms?: number;
+  reason?: string;
 }
 
 export interface EndMessage {
@@ -166,7 +204,8 @@ export type DecodedRecord =
   | { kind: "input"; type: typeof RecordType.Input; value: InputMessage }
   | { kind: "ack"; type: typeof RecordType.Ack; value: AckMessage }
   | { kind: "control"; type: typeof RecordType.Control; value: ControlMessage }
-  | { kind: "end"; type: typeof RecordType.End; value: EndMessage };
+  | { kind: "end"; type: typeof RecordType.End; value: EndMessage }
+  | { kind: "status"; type: typeof RecordType.Status; value: StatusMessage };
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -335,6 +374,7 @@ const HELLO_FIELDS = new Set([
   "height",
   "device_name",
   "initial_credits",
+  "stream_gen",
 ]);
 
 const INPUT_FIELDS = new Set([
@@ -358,6 +398,7 @@ const INPUT_FIELDS = new Set([
   "h_scroll",
   "v_scroll",
   "credit_seq",
+  "stream_gen",
 ]);
 
 const ACK_FIELDS = new Set([
@@ -368,9 +409,37 @@ const ACK_FIELDS = new Set([
   "message",
   "coalesced",
   "echo_nonce",
+  "stream_gen",
+  "interrupted",
 ]);
 
-const CONTROL_FIELDS = new Set(["op", "fresh", "seq", "nonce", "rtt_ms"]);
+const CONTROL_FIELDS = new Set(["op", "fresh", "seq", "nonce", "rtt_ms", "stream_gen"]);
+
+const STATUS_FIELDS = new Set(["state", "path", "rtt_ms", "reason"]);
+
+const STREAM_GEN_RE = /^[1-9][0-9]{0,19}$/;
+const MAX_STREAM_GEN = 0xffffffffffffffffn;
+
+/** Validates a canonical stream generation (decimal uint64 >= 1, no leading zeros). */
+export function isValidStreamGen(v: string): boolean {
+  return STREAM_GEN_RE.test(v) && BigInt(v) <= MAX_STREAM_GEN;
+}
+
+function asStreamGen(v: unknown): string | undefined {
+  const s = asString(v, "stream_gen", true);
+  if (s === undefined || s === "") return undefined;
+  if (!isValidStreamGen(s)) {
+    throw new WireError(`field "stream_gen" must be a canonical decimal generation >= 1 (got ${s})`);
+  }
+  return s;
+}
+
+function checkStreamGen(v: string): string {
+  if (!isValidStreamGen(v)) {
+    throw new WireError(`field "stream_gen" must be a canonical decimal generation >= 1 (got ${v})`);
+  }
+  return v;
+}
 
 const END_FIELDS = new Set(["code", "message"]);
 
@@ -647,6 +716,8 @@ export function decodeHelloBody(body: Uint8Array): HelloMessage {
   if (initCredits !== undefined && initCredits !== 0) {
     out.initial_credits = initCredits;
   }
+  const gen = asStreamGen(obj.stream_gen);
+  if (gen !== undefined) out.stream_gen = gen;
   return out;
 }
 
@@ -665,6 +736,7 @@ export function encodeHelloRecord(msg: HelloMessage): Uint8Array {
   if (msg.initial_credits) {
     entries.push(["initial_credits", checkUint(msg.initial_credits, MAX_UINT32, "initial_credits")]);
   }
+  if (msg.stream_gen) entries.push(["stream_gen", checkStreamGen(msg.stream_gen)]);
   return encodeRawRecord(RecordType.Hello, encodeFlatJSONObject(entries));
 }
 
@@ -736,6 +808,8 @@ export function decodeInputBody(body: Uint8Array): InputMessage {
   if (vScroll) out.v_scroll = vScroll;
   const creditSeq = asUint64(obj.credit_seq, "credit_seq", true);
   if (creditSeq !== undefined && creditSeq !== 0n) out.credit_seq = creditSeq;
+  const gen = asStreamGen(obj.stream_gen);
+  if (gen !== undefined) out.stream_gen = gen;
   return out;
 }
 
@@ -770,6 +844,7 @@ export function encodeInputRecord(msg: InputMessageInput): Uint8Array {
     const cs = toUint64(msg.credit_seq, "credit_seq");
     if (cs !== 0n) entries.push(["credit_seq", cs]);
   }
+  if (msg.stream_gen) entries.push(["stream_gen", checkStreamGen(msg.stream_gen)]);
   return encodeRawRecord(RecordType.Input, encodeFlatJSONObject(entries));
 }
 
@@ -790,6 +865,10 @@ export function decodeAckBody(body: Uint8Array): AckMessage {
   if (coalesced) out.coalesced = coalesced;
   const echoNonce = asUint64(obj.echo_nonce, "echo_nonce", true);
   if (echoNonce !== undefined && echoNonce !== 0n) out.echo_nonce = echoNonce;
+  const gen = asStreamGen(obj.stream_gen);
+  if (gen !== undefined) out.stream_gen = gen;
+  const interrupted = asBoolean(obj.interrupted, "interrupted", true);
+  if (interrupted) out.interrupted = true;
   return out;
 }
 
@@ -811,6 +890,8 @@ export function encodeAckRecord(msg: AckMessageInput): Uint8Array {
     const nonce = toUint64(msg.echo_nonce, "echo_nonce");
     if (nonce !== 0n) entries.push(["echo_nonce", nonce]);
   }
+  if (msg.stream_gen) entries.push(["stream_gen", checkStreamGen(msg.stream_gen)]);
+  if (msg.interrupted) entries.push(["interrupted", true]);
   return encodeRawRecord(RecordType.Ack, encodeFlatJSONObject(entries));
 }
 
@@ -827,6 +908,8 @@ export function decodeControlBody(body: Uint8Array): ControlMessage {
   if (nonce !== undefined && nonce !== 0n) out.nonce = nonce;
   const rttMs = asUint(obj.rtt_ms, MAX_UINT32, "rtt_ms", true);
   if (rttMs) out.rtt_ms = rttMs;
+  const gen = asStreamGen(obj.stream_gen);
+  if (gen !== undefined) out.stream_gen = gen;
   return out;
 }
 
@@ -842,6 +925,7 @@ export function encodeControlRecord(msg: ControlMessageInput): Uint8Array {
     if (nonce !== 0n) entries.push(["nonce", nonce]);
   }
   if (msg.rtt_ms) entries.push(["rtt_ms", checkUint(msg.rtt_ms, MAX_UINT32, "rtt_ms")]);
+  if (msg.stream_gen) entries.push(["stream_gen", checkStreamGen(msg.stream_gen)]);
   return encodeRawRecord(RecordType.Control, encodeFlatJSONObject(entries));
 }
 
@@ -861,6 +945,43 @@ export function encodeEndRecord(msg: EndMessage): Uint8Array {
   return encodeRawRecord(RecordType.End, encodeFlatJSONObject(entries));
 }
 
+export function decodeStatusBody(body: Uint8Array): StatusMessage {
+  const obj = parseStrictJSONObject(body, STATUS_FIELDS, "status");
+  const state = asString(obj.state, "state")!;
+  if (!STATUS_STATES.has(state)) {
+    throw new WireError(`unknown status state "${state}"`);
+  }
+  const out: StatusMessage = { state };
+  const path = asString(obj.path, "path", true);
+  if (path !== undefined && !STATUS_PATHS.has(path)) {
+    throw new WireError(`unknown status path "${path}"`);
+  }
+  if (path) out.path = path;
+  const rttMs = asUint(obj.rtt_ms, MAX_UINT32, "rtt_ms", true);
+  if (rttMs) out.rtt_ms = rttMs;
+  const reason = asString(obj.reason, "reason", true);
+  if (reason !== undefined && !STATUS_REASONS.has(reason)) {
+    throw new WireError(`unknown status reason "${reason}"`);
+  }
+  if (reason) out.reason = reason;
+  return out;
+}
+
+export function encodeStatusRecord(msg: StatusMessage): Uint8Array {
+  if (!STATUS_STATES.has(msg.state)) throw new WireError(`unknown status state "${msg.state}"`);
+  const entries: Array<[string, string | number | boolean | bigint]> = [["state", msg.state]];
+  if (msg.path) {
+    if (!STATUS_PATHS.has(msg.path)) throw new WireError(`unknown status path "${msg.path}"`);
+    entries.push(["path", msg.path]);
+  }
+  if (msg.rtt_ms) entries.push(["rtt_ms", checkUint(msg.rtt_ms, MAX_UINT32, "rtt_ms")]);
+  if (msg.reason) {
+    if (!STATUS_REASONS.has(msg.reason)) throw new WireError(`unknown status reason "${msg.reason}"`);
+    entries.push(["reason", msg.reason]);
+  }
+  return encodeRawRecord(RecordType.Status, encodeFlatJSONObject(entries));
+}
+
 export function decodeRecord(raw: RawRecord): DecodedRecord {
   switch (raw.type) {
     case RecordType.Hello:
@@ -875,6 +996,8 @@ export function decodeRecord(raw: RawRecord): DecodedRecord {
       return { kind: "control", type: RecordType.Control, value: decodeControlBody(raw.body) };
     case RecordType.End:
       return { kind: "end", type: RecordType.End, value: decodeEndBody(raw.body) };
+    case RecordType.Status:
+      return { kind: "status", type: RecordType.Status, value: decodeStatusBody(raw.body) };
     default:
       throw new WireError(
         `unsupported screen wire record type 0x${raw.type.toString(16).padStart(2, "0")}`,

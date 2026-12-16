@@ -25,13 +25,16 @@ import {
   encodeEndRecord,
   encodeHelloRecord,
   encodeInputRecord,
+  encodeStatusRecord,
   encodeVideoRecord,
+  isValidStreamGen,
   splitAnnexBParameterSets,
   type AckMessage,
   type ControlMessage,
   type EndMessage,
   type HelloMessage,
   type InputMessage,
+  type StatusMessage,
 } from "../src/wire.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,7 +54,7 @@ const VECTORS_PATH = path.resolve(
 interface ValidVector {
   name: string;
   record_type: number;
-  kind: "hello" | "video" | "input" | "ack" | "control" | "end";
+  kind: "hello" | "video" | "input" | "ack" | "control" | "end" | "status";
   wire_hex: string;
   payload?: Record<string, unknown>;
   video?: {
@@ -128,6 +131,7 @@ test("wire constants match shared conformance vector file", () => {
   assert.equal(vectors.constants.record_types.ack, RecordType.Ack);
   assert.equal(vectors.constants.record_types.control, RecordType.Control);
   assert.equal(vectors.constants.record_types.end, RecordType.End);
+  assert.equal(vectors.constants.record_types.status, RecordType.Status);
 });
 
 test("all valid conformance vectors round-trip byte-for-byte", async (t) => {
@@ -174,6 +178,10 @@ test("all valid conformance vectors round-trip byte-for-byte", async (t) => {
           assert.deepEqual(decoded.value, tc.payload as unknown as EndMessage);
           reencoded = encodeEndRecord(decoded.value);
           break;
+        case "status":
+          assert.deepEqual(decoded.value, tc.payload as unknown as StatusMessage);
+          reencoded = encodeStatusRecord(decoded.value);
+          break;
       }
 
       assert.equal(
@@ -206,6 +214,16 @@ test("all invalid conformance vectors are strictly rejected", async (t) => {
       );
     });
   }
+});
+
+test("stream_gen is a canonical decimal uint64 >= 1 and encoders refuse anything else", () => {
+  for (const ok of ["1", "2", "42", "18446744073709551615"]) assert.ok(isValidStreamGen(ok), ok);
+  for (const bad of ["", "0", "01", "-1", "1.0", " 1", "18446744073709551616", "123456789012345678901"]) {
+    assert.ok(!isValidStreamGen(bad), bad);
+  }
+  assert.throws(() => encodeControlRecord({ op: "stream", stream_gen: "01" }), WireError);
+  assert.throws(() => encodeInputRecord({ id: 1, epoch: 1, op: "text", text: "x", stream_gen: "0" }), WireError);
+  assert.throws(() => encodeStatusRecord({ state: "degraded" }), WireError);
 });
 
 test("encoders reject negative, fractional, and out-of-range integer fields", () => {

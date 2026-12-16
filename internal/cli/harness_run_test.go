@@ -643,9 +643,28 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}
 			defer sconn.Close()
 			var wmu sync.Mutex
+			// curGen is the latest Hello's stream_gen: like every shipped
+			// client, the harness echoes it on each lane-scoped record (a
+			// remote screen.sock refuses records without it).
+			var curGen atomic.Pointer[string]
 			write := func(typ screen.RecordType, v any) error {
 				wmu.Lock()
 				defer wmu.Unlock()
+				gen := ""
+				if g := curGen.Load(); g != nil {
+					gen = *g
+				}
+				switch m := v.(type) {
+				case screen.ControlMessage:
+					m.StreamGen = gen
+					v = m
+				case screen.InputMessage:
+					m.StreamGen = gen
+					v = m
+				case screen.AckMessage:
+					m.StreamGen = gen
+					v = m
+				}
 				_ = sconn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				return screen.WriteJSONRecord(sconn, typ, v)
 			}
@@ -658,6 +677,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}
 			var hello screen.HelloMessage // guarded by callerMu
 			_ = screen.DecodeJSONRecord(rec.Body, &hello)
+			g0 := hello.StreamGen
+			curGen.Store(&g0)
 			if err := write(screen.RecordControl, screen.ControlMessage{Op: "stream"}); err != nil {
 				bail("stream: %v", err)
 				return
@@ -681,6 +702,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 							callerMu.Lock()
 							hello = h
 							callerMu.Unlock()
+							g := h.StreamGen
+							curGen.Store(&g)
 						}
 					case screen.RecordVideo:
 						vf, err := screen.DecodeVideoRecord(rr.Body)

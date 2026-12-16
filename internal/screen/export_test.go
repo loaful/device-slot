@@ -1,7 +1,10 @@
 package screen
 
 import (
+	"bytes"
+	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,3 +85,94 @@ func (p *RemoteProxy) ActiveLaneForTest() *tunnel.ScreenLane {
 func (p *RemoteProxy) CloseRemoteLaneForTest(end *EndMessage) {
 	closeProxyRemoteLane(p, end)
 }
+
+// InstanceCountForTest counts the scrcpy-server instances ever launched.
+func (f *FakeUpstreamForTest) InstanceCountForTest() int {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return len(f.inner.instances)
+}
+
+// TransportID is the transport id the fake upstream answers host:tport with.
+func (f *FakeUpstreamForTest) TransportID() uint64 { return 11 }
+
+// BrowserFakeUpstreamForTest exposes the browser harness's fake device (real
+// H.264 RED/GREEN frames, DS_HARNESS_EVENT touch log) to package screen_test.
+type BrowserFakeUpstreamForTest struct{ inner *browserFakeADB }
+
+func StartBrowserFakeUpstreamForTest(t *testing.T, serial string, emit func(prefix string, v any)) *BrowserFakeUpstreamForTest {
+	return &BrowserFakeUpstreamForTest{inner: startBrowserFakeADB(t, serial, emit)}
+}
+
+func (f *BrowserFakeUpstreamForTest) Serial() string                   { return f.inner.serial }
+func (f *BrowserFakeUpstreamForTest) Dialer() adbbridge.UpstreamDialer { return f.inner.dialer() }
+func (f *BrowserFakeUpstreamForTest) TransportID() uint64              { return 21 }
+
+// InstanceCount counts the scrcpy-server instances ever launched.
+func (f *BrowserFakeUpstreamForTest) InstanceCount() int {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return len(f.inner.instances)
+}
+
+// BrowserTestGeometry returns the harness frame size.
+func BrowserTestGeometry() (uint32, uint32) { return browserTestWidth, browserTestHeight }
+
+// holdWriter stalls the first write containing marker for hold (a slow or
+// wedged control socket), or until the capture ends.
+type holdWriter struct {
+	inner  io.Writer
+	marker []byte
+	hold   time.Duration
+	ended  <-chan struct{}
+	heldCh chan struct{}
+	once   sync.Once
+}
+
+func (h *holdWriter) Write(b []byte) (int, error) {
+	if bytes.Contains(b, h.marker) {
+		first := false
+		h.once.Do(func() { first = true; close(h.heldCh) })
+		if first {
+			t := time.NewTimer(h.hold)
+			defer t.Stop()
+			select {
+			case <-t.C:
+			case <-h.ended:
+				return 0, io.ErrClosedPipe
+			}
+		}
+	}
+	return h.inner.Write(b)
+}
+
+// HoldControlWriteForTest makes the device writer of the lease's current
+// capture stall the first write containing marker for hold. held closes once
+// that write started; queued reports how many writes wait behind it.
+func HoldControlWriteForTest(hp *HostParking, marker []byte, hold time.Duration) (held <-chan struct{}, queued func() int) {
+	hp.mu.Lock()
+	sess := hp.sess
+	hp.mu.Unlock()
+	if sess == nil {
+		panic("HoldControlWriteForTest: no capture")
+	}
+	cw := sess.ctrlWriter
+	h := &holdWriter{marker: marker, hold: hold, ended: sess.Done(), heldCh: make(chan struct{})}
+	cw.mu.Lock()
+	h.inner = cw.w
+	cw.w = h
+	cw.mu.Unlock()
+	return h.heldCh, func() int {
+		cw.mu.Lock()
+		defer cw.mu.Unlock()
+		return len(cw.queue)
+	}
+}
+
+// SetBeforeResumeForTest runs fn after a replacement lane opened (its Hello
+// read and its readers started) and before the proxy publishes it.
+// SetBeforeShotWriteForTest runs fn after a shot was admitted, before its
+// request is written to the lane.
+func (p *RemoteProxy) SetBeforeShotWriteForTest(fn func()) { p.beforeShotWrite.Store(&fn) }
+
+func (p *RemoteProxy) SetBeforeResumeForTest(fn func()) { p.beforeResume.Store(&fn) }

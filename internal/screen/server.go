@@ -352,6 +352,9 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 				_ = writeJSON(RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed control record"})
 				continue
 			}
+			if ctrl.Op != "echo" && StaleStreamGen(ctrl.StreamGen, s.session.StreamGen()) {
+				continue
+			}
 			switch ctrl.Op {
 			case "stream":
 				if err := startSub(false, ctrl.Fresh); err != nil {
@@ -383,7 +386,7 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 
 		case RecordAck:
 			var ack AckMessage
-			if err := DecodeJSONRecord(rec.Body, &ack); err != nil {
+			if err := DecodeJSONRecord(rec.Body, &ack); err != nil || StaleStreamGen(ack.StreamGen, s.session.StreamGen()) {
 				continue
 			}
 			subMu.Lock()
@@ -397,6 +400,10 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 			var in InputMessage
 			if err := DecodeJSONRecord(rec.Body, &in); err != nil {
 				_ = writeJSON(RecordAck, AckMessage{OK: false, Code: envelope.CodeInvalidInput, Message: "malformed input record: " + err.Error()})
+				continue
+			}
+			if StaleStreamGen(in.StreamGen, s.session.StreamGen()) {
+				_ = writeJSON(RecordAck, AckMessage{ID: in.ID, OK: false, Interrupted: true, StreamGen: in.StreamGen})
 				continue
 			}
 			subMu.Lock()
