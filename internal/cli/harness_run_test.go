@@ -139,6 +139,10 @@ type hxResult struct {
 	// Failover (Cut rows), measured from the cut and from the restore.
 	CutDetectCaller, CutDetectHost time.Duration // cut -> each side declared the carrier lost
 	CutMTTR                        time.Duration // restore -> first video frame after the restore
+	// EndAfterLoss* is each side's loss declaration -> Link end when the
+	// lease ended inside the outage (F2), with the Link's end cause.
+	EndAfterLossCaller, EndAfterLossHost time.Duration
+	EndCauseCaller, EndCauseHost         string
 	Crossings                      int           // carriers published after the activation (Caller)
 	HelloGens                      int           // distinct screen stream generations seen
 	LeaseSurvived                  bool          // the Caller hold stayed active through the cut
@@ -434,7 +438,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		sendMu.Unlock()
 	})
 	defer restoreObserver()
-	var cutNS, restoreNS, lossCallerNS, lossHostNS atomic.Int64
+	var cutNS, restoreNS, lossCallerNS, lossHostNS, endCallerNS, endHostNS atomic.Int64
+	var endCallerCause, endHostCause atomic.Value
 	var crossings atomic.Int32
 	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
 	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
@@ -447,6 +452,14 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		case ev.Kind == "crossing" && ev.Caller:
 			crossings.Add(1)
 			recoveredPath.Store(string(ev.Path))
+		case ev.Kind == "end" && ev.Caller:
+			if endCallerNS.CompareAndSwap(0, now) {
+				endCallerCause.Store(string(ev.Cause))
+			}
+		case ev.Kind == "end":
+			if endHostNS.CompareAndSwap(0, now) {
+				endHostCause.Store(string(ev.Cause))
+			}
 		}
 		if os.Getenv("HX_DEBUG_LINK") != "" {
 			t.Logf("DEBUG link event caller=%t kind=%s epoch=%d path=%s cause=%s", ev.Caller, ev.Kind, ev.Epoch, ev.Path, ev.Cause)
@@ -1049,6 +1062,15 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		res.Crossings = int(crossings.Load())
 		if p, ok := recoveredPath.Load().(string); ok {
 			res.RecoveredPath = p
+		}
+		// A lease that ended inside the outage: loss declaration -> end.
+		if v, l := endCallerNS.Load(), lossCallerNS.Load(); v != 0 && l != 0 && v < r {
+			res.EndAfterLossCaller = time.Duration(v - l)
+			res.EndCauseCaller, _ = endCallerCause.Load().(string)
+		}
+		if v, l := endHostNS.Load(), lossHostNS.Load(); v != 0 && l != 0 && v < r {
+			res.EndAfterLossHost = time.Duration(v - l)
+			res.EndCauseHost, _ = endHostCause.Load().(string)
 		}
 	}
 	for i := 1; i < len(frameArrNS); i++ {

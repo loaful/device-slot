@@ -48,6 +48,12 @@ func hxFailoverScenario(row string, seed int64) hxScenario {
 		sc.Transport = lend.TransportDirect
 		sc.UDP, sc.LAN = hxProfileLAN, true
 		sc.Cut = cut(5 * time.Second)
+	// Spec §13 F2: an outage inside the 30 s grace heals; one past it ends
+	// the lease liveness_lost at declaration + 30 s.
+	case "F2relay31":
+		sc.Transport, sc.Cut = lend.TransportRelay, cut(31*time.Second)
+	case "F2relay36":
+		sc.Transport, sc.Cut = lend.TransportRelay, cut(36*time.Second)
 	default:
 		panic("unknown row " + row)
 	}
@@ -110,6 +116,71 @@ func hxFailoverProblems(row string, r hxResult, cut hxCutPlan, mttrMax time.Dura
 		add("screen never reattached under a new stream generation (%d gens)", r.HelloGens)
 	}
 	return p
+}
+
+// hxGraceEndSlack bounds an F2 end around declaration + 30 s.
+const hxGraceEndSlack = time.Second
+
+// hxGraceExpiryProblems checks an outage past the grace window: both sides
+// declared the loss, nothing was published, and each side ended
+// liveness_lost at its declaration + 30 s.
+func hxGraceExpiryProblems(row string, r hxResult) []string {
+	var p []string
+	add := func(format string, a ...any) { p = append(p, row+": "+fmt.Sprintf(format, a...)) }
+	if !r.Committed {
+		add("never committed (caller err %q)", r.CallerErr)
+		return p
+	}
+	if r.Crossings != 0 {
+		add("%d replacement carriers published during an outage past grace", r.Crossings)
+	}
+	for side, v := range map[string]struct {
+		d     time.Duration
+		cause string
+	}{"caller": {r.EndAfterLossCaller, r.EndCauseCaller}, "host": {r.EndAfterLossHost, r.EndCauseHost}} {
+		if v.d == 0 {
+			add("%s did not end inside the outage", side)
+			continue
+		}
+		if v.cause != "liveness_lost" {
+			add("%s ended %q, want liveness_lost", side, v.cause)
+		}
+		if lo, hi := 30*time.Second-hxGraceEndSlack, 30*time.Second+hxGraceEndSlack; v.d < lo || v.d > hi {
+			add("%s ended %v after its declaration, want 30 s ± %v", side, v.d, hxGraceEndSlack)
+		}
+	}
+	// borrow --hold exits 0 for every end cause and reports it in
+	// borrow_ended (Goal 01); the owner records the lease's end cause.
+	if r.OwnerCause != "liveness_lost" {
+		add("owner cause %q, want liveness_lost", r.OwnerCause)
+	}
+	return p
+}
+
+func TestHarnessGraceRows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("harness rows need full lend flows")
+	}
+	hxReport(t, "\n### Grace rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | detect caller | detect host | end caller | end host | crossings | MTTR | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|")
+	for _, row := range []string{"F2relay31", "F2relay36"} {
+		t.Run(row, func(t *testing.T) {
+			sc := hxFailoverScenario(row, hxSeed(0))
+			r := runHX(t, sc)
+			hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s %s | %s %s | %d | %s | %d/%d | %d | %s |", row, hxMS(sc.Cut.For),
+				hxMS(r.CutDetectCaller), hxMS(r.CutDetectHost), hxMS(r.EndAfterLossCaller), r.EndCauseCaller,
+				hxMS(r.EndAfterLossHost), r.EndCauseHost, r.Crossings, hxMS(r.CutMTTR), r.PostShellOK, r.PostShellTried,
+				r.CallerExitCode, r.OwnerCause))
+			var probs []string
+			if row == "F2relay31" {
+				probs = hxFailoverProblems(row, r, *sc.Cut, hxRelayMTTRMax)
+			} else {
+				probs = hxGraceExpiryProblems(row, r)
+			}
+			for _, prob := range probs {
+				t.Error(prob)
+			}
+		})
+	}
 }
 
 func TestHarnessFailoverRows(t *testing.T) {

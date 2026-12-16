@@ -253,7 +253,12 @@ func (l *Link) watch(c Carrier) {
 	}
 	if l.phase == linkActive {
 		l.phase = linkRecovering
-		l.lossAt = l.cfg.Now()
+		// A Host carrier the Caller never confirmed did not end the
+		// outage: its window still runs from the first declaration
+		// (codex S2-7), so it cannot extend grace past loss + Grace.
+		if !l.unconf || l.lossAt.IsZero() {
+			l.lossAt = l.cfg.Now()
+		}
 	}
 	lossAt := l.lossAt
 	l.mu.Unlock()
@@ -359,7 +364,9 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 		return false
 	}
 	l.mu.Lock()
-	if l.phase == linkEnded || l.sealed {
+	// A carrier that committed after the window or the lease ran out is
+	// not published (codex S2-7).
+	if l.phase == linkEnded || l.sealed || ctx.Err() != nil {
 		l.mu.Unlock()
 		return false
 	}
@@ -421,6 +428,7 @@ func (l *Link) end() {
 		l.mu.Lock()
 		l.phase = linkEnded
 		cur := l.cur
+		cause := l.cause
 		if l.recoverCancel != nil {
 			l.recoverCancel()
 		}
@@ -433,6 +441,7 @@ func (l *Link) end() {
 			_ = cur.Close()
 		}
 		close(l.done)
+		l.observe("end", 0, cause, "")
 	})
 }
 

@@ -469,3 +469,48 @@ func TestLinkRecoversAfterTwoLostAcks(t *testing.T) {
 	}
 	roundTrip(t, caller, host, "epoch-4")
 }
+
+// codex S2-7: the Host accepts a replacement carrier whose ack never
+// reaches the Caller, and the partition never heals. That unconfirmed
+// carrier must not restart the Host's window: the Host ends liveness_lost
+// near the first declaration + Grace, not a full Grace after the
+// unconfirmed carrier dies too.
+func TestLinkUnconfirmedCarrierKeepsTheFirstGraceWindow(t *testing.T) {
+	const grace = 6 * time.Second
+	f := newLinkFixture(t)
+	f.hostGuard = func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error {
+		return func(p tunnel.PathKind, base, epoch uint64) error {
+			err := next(p, base, epoch)
+			if err == nil {
+				f.bs.SetPartition(true) // the ack is lost and nothing heals
+			}
+			return err
+		}
+	}
+	var lossAt atomic.Int64
+	restore := session.ObserveLinkEvents(func(e session.LinkEvent) {
+		if !e.Caller && e.Kind == "loss" {
+			lossAt.CompareAndSwap(0, time.Now().UnixNano())
+		}
+	})
+	defer restore()
+	caller, host := f.pair(t, grace, true)
+	roundTrip(t, caller, host, "epoch-1")
+	f.bs.DisconnectAll()
+	waitEpoch(t, host, 2, 10*time.Second)
+	select {
+	case <-host.Done():
+	case <-time.After(60 * time.Second):
+		t.Fatal("host never ended")
+	}
+	ended := time.Now()
+	if c := host.CloseReport().Cause; c != tunnel.CauseLivenessLost {
+		t.Fatalf("host cause = %s, want liveness_lost", c)
+	}
+	first := time.Unix(0, lossAt.Load())
+	if over := ended.Sub(first); over > grace+1500*time.Millisecond {
+		t.Fatalf("host ended %v after the first loss declaration; the unconfirmed carrier extended grace %v", over, grace)
+	} else {
+		t.Logf("host ended %v after the first loss declaration (grace %v)", over, grace)
+	}
+}
