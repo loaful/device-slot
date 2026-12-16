@@ -368,13 +368,13 @@ func TestHarnessGovernorSoak(t *testing.T) {
 				time.Sleep(8 * time.Second)
 			}
 		},
-		// The second P1b schedule: 20% loss toggling every 5 s.
+		// The second P1b schedule: 0/30% loss toggling every 5 s (codex S3-9).
 		"P1b5s": func(r *hxRouter, base hxDropFunc, d time.Duration) {
 			start := time.Now()
 			for time.Since(start) < d {
 				r.setDrop(base)
 				time.Sleep(5 * time.Second)
-				r.setDrop(hxCombineDrop(base, hxDropCounted(4, 20)))
+				r.setDrop(hxCombineDrop(base, hxDropCounted(6, 20)))
 				time.Sleep(5 * time.Second)
 			}
 		},
@@ -419,6 +419,11 @@ func TestHarnessGovernorSoak(t *testing.T) {
 			}
 			if row != "P1a" && (commits > 2 || maxLedger > 2) {
 				t.Errorf("P1b: %d commits, ledger max %d, want <= 2", commits, maxLedger)
+			}
+			// Every epoch change is a governed switch: an outage recovery
+			// during the soak is a miss, not a pass (codex S3-9).
+			if r.Crossings != commits {
+				t.Errorf("%s: %d crossings, %d governed switches: a crossing the governor did not make", row, r.Crossings, commits)
 			}
 		})
 	}

@@ -465,6 +465,7 @@ func TestGovernorP1bFlappingStaysInTheLedger(t *testing.T) {
 	cases := []struct {
 		name              string
 		lossy             func(sec int) bool
+		loss              float64
 		commits, suppress int
 		siblings          bool
 		// noOps counts degrade candidates dropped because the path
@@ -472,9 +473,9 @@ func TestGovernorP1bFlappingStaysInTheLedger(t *testing.T) {
 		// once and its candidate dropped when the loss ends.
 		noOps int
 	}{
-		{"40/8 gate open", func(s int) bool { return s%48 >= 40 }, 1, 0, true, 0},
-		{"0/30 every 5 s gate open", func(s int) bool { return (s/5)%2 == 1 }, 1, 0, true, 0},
-		{"40/8 gate closed", func(s int) bool { return s%48 >= 40 }, 0, 12, false, 12},
+		{"40/8 gate open", func(s int) bool { return s%48 >= 40 }, 0.20, 1, 0, true, 0},
+		{"0/30 every 5 s gate open", func(s int) bool { return (s/5)%2 == 1 }, 0.30, 1, 0, true, 0},
+		{"40/8 gate closed", func(s int) bool { return s%48 >= 40 }, 0.20, 0, 12, false, 12},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -482,7 +483,7 @@ func TestGovernorP1bFlappingStaysInTheLedger(t *testing.T) {
 				map[tunnel.PathKind]pathProfile{
 					tunnel.PathDirectLAN: func(sec int) Bin {
 						if c.lossy(sec) {
-							return Bin{MedianRTT: ms(5), Loss: 0.20, LossValid: true}
+							return Bin{MedianRTT: ms(5), Loss: c.loss, LossValid: true}
 						}
 						return Bin{MedianRTT: ms(5), LossValid: true}
 					},
