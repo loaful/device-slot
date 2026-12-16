@@ -122,6 +122,7 @@ var governorSiblingCapture = false
 type callerGovernorInputs struct {
 	Media      func() (time.Time, bool)
 	KeySerial  func() time.Duration
+	Viewing    func() bool
 	InputAck   func() (time.Duration, int)
 	Interfaces func() string
 	// Tally reports and counts the governor's decisions (nil: none).
@@ -240,6 +241,7 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 			SiblingCapture: governorSiblingCapture,
 			Media:          in.Media,
 			KeySerial:      in.KeySerial,
+			Viewing:        in.Viewing,
 			InputAck:       in.InputAck,
 			UpgradeOnStart: upgrade,
 			Interfaces:     in.Interfaces,

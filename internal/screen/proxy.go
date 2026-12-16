@@ -2161,6 +2161,14 @@ func (p *RemoteProxy) KeySerial() time.Duration {
 	return p.keySerial
 }
 
+// Viewing reports whether a local connection is streaming the screen (the
+// governor's glitch budget guards only a picture someone watches).
+func (p *RemoteProxy) Viewing() bool {
+	p.muxMu.Lock()
+	defer p.muxMu.Unlock()
+	return len(p.streamSubs) > 0
+}
+
 // Media feeds the media-stall clock (spec §9): the time of the last
 // complete frame, and whether the Host confirmed frames this side has not
 // received (owed); zero without a remote screen.

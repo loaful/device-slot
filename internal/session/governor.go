@@ -351,6 +351,12 @@ func (g *Governor) Picture(lastFrame time.Time, keySerial time.Duration) {
 	g.picture, g.lastFrame, g.keySerial = true, lastFrame, keySerial
 }
 
+// NoPicture reports that no local viewer is streaming: no glitch budget
+// applies to a cut.
+func (g *Governor) NoPicture() {
+	g.picture, g.lastFrame, g.keySerial = false, time.Time{}, 0
+}
+
 // PredictGlitch is the predicted picture gap of a cut at t; ok is false
 // when a term is unknown (no frame, no keyframe, no candidate RTT), and
 // an unknown term never reads as zero.
