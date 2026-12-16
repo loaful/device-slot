@@ -31,6 +31,66 @@ type hxBroker struct {
 	lendUpgrades atomic.Int64 // /v1/lend requests (bootstrap + signaling)
 
 	proxy *hxTCPProxy
+	// wire counts every WebSocket message the broker splices, per relay
+	// channel and direction (spec §14 wire meter).
+	wire *hxWireMeter
+}
+
+// hxWireCount is one channel direction's spliced messages and bytes.
+type hxWireCount struct{ Msgs, Bytes int64 }
+
+// hxWireMeter is the broker Observer behind the spec §14 wire meter: it
+// counts the messages the broker actually relays, at the same boundary the
+// deployed broker's per-channel frame cap counts (cf-broker DATA_MAX_FRAMES,
+// incoming frames of both peers).
+type hxWireMeter struct {
+	mu     sync.Mutex
+	counts map[string]hxWireCount // channel + "|" + direction
+}
+
+func (m *hxWireMeter) OnDataFrame(lease, channel, direction string, raw []byte) ([]byte, bool) {
+	if lease == "lend" {
+		channel = "lend" // /v1/lend signaling (the channel is its rendezvous id)
+	}
+	m.mu.Lock()
+	k := channel + "|" + direction
+	c := m.counts[k]
+	c.Msgs++
+	c.Bytes += int64(len(raw))
+	m.counts[k] = c
+	m.mu.Unlock()
+	return nil, false
+}
+
+// snapshot copies the counts so far.
+func (m *hxWireMeter) snapshot() map[string]hxWireCount {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]hxWireCount, len(m.counts))
+	for k, v := range m.counts {
+		out[k] = v
+	}
+	return out
+}
+
+// hxWireClass groups a relay channel name into the spec §14 classes: c
+// (c1: liveness, credits, screen input and acks), d (d1: ADB), v (v1-<gen>:
+// screen video), rv (rendezvous ladder), g (governor candidate lanes), or
+// the name itself.
+func hxWireClass(channel string) string {
+	switch {
+	case channel == "c1":
+		return "c"
+	case channel == "d1":
+		return "d"
+	case strings.HasPrefix(channel, "v1-"):
+		return "v"
+	case strings.HasPrefix(channel, "rv-"):
+		return "rv"
+	case strings.HasPrefix(channel, "gv-"), strings.HasPrefix(channel, "gd-"), strings.HasPrefix(channel, "gs-"):
+		return "g"
+	}
+	return channel
 }
 
 // startHXBroker starts the broker and an impairment proxy whose per-leg
@@ -39,11 +99,12 @@ type hxBroker struct {
 // profile's rate, so end to end it matches the profile.
 func startHXBroker(t *testing.T, prof hxPathProfile, seed int64) *hxBroker {
 	t.Helper()
-	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
+	wire := &hxWireMeter{counts: map[string]hxWireCount{}}
+	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot", Observer: wire})
 	if err != nil {
 		t.Fatal(err)
 	}
-	hb := &hxBroker{}
+	hb := &hxBroker{wire: wire}
 	inner := bs.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
