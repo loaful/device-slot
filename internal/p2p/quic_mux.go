@@ -59,8 +59,7 @@ type quicDataMux struct {
 	// of a tap and its frame.
 	inputAt  atomic.Int64
 	bulkMu   sync.Mutex
-	bulkFrom time.Time
-	bulkSent int
+	bulkLog  []bulkWrite // bulk writes within the trailing smoothed RTT
 	srtt     func() time.Duration
 	nowFn    func() time.Time
 }
@@ -81,26 +80,31 @@ func (m *quicDataMux) inputActive(now time.Time) bool {
 	return at != 0 && now.Sub(time.Unix(0, at)) < bulkInputActive
 }
 
-// paceBulk waits until n more bulk bytes fit the per-RTT budget while
-// input is active (a no-op otherwise).
+// bulkWrite is one paced bulk write: when it was admitted and its size.
+type bulkWrite struct {
+	at time.Time
+	n  int
+}
+
+// paceBulk waits until n more bulk bytes fit the budget while input is
+// active (a no-op otherwise): at most bulkBudget bytes written within any
+// trailing smoothed RTT (spec §12's "<= 512 KiB unacked" trial constant).
+// quic-go exposes no per-stream acknowledgement state, so the bytes written
+// within the last SRTT stand in for the bytes in flight; under loss a
+// retransmitted byte stays unacked longer than this counts it. The bound
+// is mux-wide, so it also holds per stream.
 func (m *quicDataMux) paceBulk(n int) error {
 	for {
 		now := m.nowFn()
 		if !m.inputActive(now) {
 			return nil
 		}
-		rtt := max(m.srtt(), bulkMinRTT)
 		m.bulkMu.Lock()
-		if now.Sub(m.bulkFrom) >= rtt {
-			m.bulkFrom, m.bulkSent = now, 0
-		}
-		if m.bulkSent == 0 || m.bulkSent+n <= bulkBudget {
-			m.bulkSent += n
-			m.bulkMu.Unlock()
+		wait := m.admitBulkLocked(now, max(m.srtt(), bulkMinRTT), n)
+		m.bulkMu.Unlock()
+		if wait <= 0 {
 			return nil
 		}
-		wait := m.bulkFrom.Add(rtt).Sub(now)
-		m.bulkMu.Unlock()
 		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
@@ -109,6 +113,26 @@ func (m *quicDataMux) paceBulk(n int) error {
 			return io.EOF
 		}
 	}
+}
+
+// admitBulkLocked admits n bytes at now when the writes within the trailing
+// rtt leave room (a first write always fits), else returns how long until
+// the oldest of them leaves the window.
+func (m *quicDataMux) admitBulkLocked(now time.Time, rtt time.Duration, n int) time.Duration {
+	drop := 0
+	for drop < len(m.bulkLog) && now.Sub(m.bulkLog[drop].at) >= rtt {
+		drop++
+	}
+	m.bulkLog = append(m.bulkLog[:0], m.bulkLog[drop:]...)
+	sum := 0
+	for _, w := range m.bulkLog {
+		sum += w.n
+	}
+	if sum == 0 || sum+n <= bulkBudget {
+		m.bulkLog = append(m.bulkLog, bulkWrite{at: now, n: n})
+		return 0
+	}
+	return max(m.bulkLog[0].at.Add(rtt).Sub(now), time.Millisecond)
 }
 
 var (
