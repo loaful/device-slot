@@ -1154,6 +1154,9 @@ test(
       await page.waitForFunction(() => /^Lease 1:[0-3]\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
       // Under two minutes left: the countdown is flagged.
       assert.equal(await page.locator("#countdown.low").count(), 1);
+      // The lease's zero-secret link telemetry from /api/state.
+      assert.equal(await page.locator("#link-state").textContent(), "relay · epoch 2 · 112 ms · 1 reconnect");
+      assert.equal(await page.locator("#link-state").isVisible(), true);
       const release = page.locator("#release-btn");
       assert.equal(await release.isVisible(), true);
       assert.equal(await release.isEnabled(), true);
@@ -1171,6 +1174,7 @@ test(
       assert.equal(await release.isDisabled(), true);
       assert.match((await page.locator("#notice").textContent()) ?? "", /Lease released/);
       assert.equal(await page.locator("#countdown").textContent(), "");
+      assert.equal(await page.locator("#link-state").isVisible(), false);
       assert.equal(await page.locator("#controls .ctl").first().isDisabled(), true);
       assert.equal(lines.filter((l) => l === "DS_UI_EVENT=release").length, 1);
       assert.deepEqual(pageErrors, []);

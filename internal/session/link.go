@@ -949,8 +949,9 @@ type LinkTelemetry struct {
 	State string // live | reconnecting | ended
 	Path  tunnel.PathKind
 	Epoch uint64
-	// RTT is the serving carrier's smoothed RTT: QUIC's on a direct or
-	// TURN carrier, the ctl liveness challenges' on relay (zero: unknown).
+	// RTT is the serving carrier's smoothed RTT while live: QUIC's on a
+	// direct or TURN carrier, the ctl liveness challenges' on relay (zero:
+	// unknown, reconnecting or ended).
 	RTT        time.Duration
 	Reconnects int // carriers a recovery published after a loss
 	Switches   int // governed crossings
@@ -972,6 +973,9 @@ func (l *Link) Telemetry() LinkTelemetry {
 	}
 	t.Path = c.Path()
 	_, t.Epoch, _ = c.Committed()
+	if t.State != LinkStateLive {
+		return t // a lost or ended carrier's RTT is no longer the link's
+	}
 	if st := c.PathStats(); st.OK && st.SmoothedRTT > 0 {
 		t.RTT = st.SmoothedRTT
 	} else {

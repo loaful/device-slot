@@ -89,7 +89,7 @@ func borrowVerbs(program string) []*registry.Verb {
 				"command mode (`borrow -- <cmd>`) injects DEVICE_SLOT_SCREEN_SOCKET (for view/interact/debug) and/or ADB_SERVER_SOCKET (for info/debug), sends authenticated caller_released on child exit, and propagates child status",
 				"task mode (`borrow --hold`) prints active socket endpoints, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",
 				"preview mode (`borrow --ui`, implies --hold) binds 127.0.0.1:0 screen WebUI immediately in waiting state before lend_link is emitted, then transitions the open tab to live device control upon CommitAck",
-				"a path switch or reconnect keeps the lease, sockets, and preview tab but ends every in-flight ADB stream with EOF and no replay (a running `adb install` fails, a following `adb logcat` stops): re-run it; a new open while nothing is serving fails at once as retryable instead of waiting",
+				"a path switch or reconnect keeps the lease, sockets, and preview tab but ends every in-flight ADB stream with EOF and no replay (a running `adb install` fails, a streaming `adb logcat` stops): re-run it; a new open while nothing is serving fails at once as retryable instead of waiting",
 			},
 			Examples: []string{
 				program + " borrow --broker https://relay.example.com/slot --ui",

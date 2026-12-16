@@ -660,7 +660,8 @@ func TestScreenUIPageHarness(t *testing.T) {
 	srv, err := Start(Config{
 		SocketPath: sock,
 		Lease: func() (Lease, bool) {
-			return Lease{LeaseID: "sl-page-harness", Serial: "fake-browser-1", ExpiresAt: expires}, true
+			return Lease{LeaseID: "sl-page-harness", Serial: "fake-browser-1", ExpiresAt: expires,
+				Link: &LinkView{State: "live", Path: "relay", Epoch: 2, RTTMs: 112, Reconnects: 1}}, true
 		},
 		Release: func(context.Context) error {
 			mu.Lock()
