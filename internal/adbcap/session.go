@@ -1554,6 +1554,17 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 // video-only `/v1/data?channel=v1-<gen>` WebSocket plus the ctl lane's
 // screen class for input and acks on relay (NO smux).
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
+	// The carrier this lane is opened on: a stall of its input direction
+	// ends that carrier only (codex S2-6, S2-12). A crossing before the
+	// reply leaves an older epoch, whose report is then ignored.
+	var onStalled func()
+	if l, ok := r.session.(interface {
+		Epoch() uint64
+		DeclareCarrierLostAt(uint64)
+	}); ok {
+		epoch := l.Epoch()
+		onStalled = func() { l.DeclareCarrierLostAt(epoch) }
+	}
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
@@ -1627,6 +1638,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 		MaxSize:      resp.MaxSize,
 		MaxFPS:       resp.MaxFPS,
 		VideoBitRate: resp.VideoBitRate,
+		OnStalled:    onStalled,
 	}
 
 	r.screen.mu.Lock()
