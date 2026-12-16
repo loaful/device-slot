@@ -95,10 +95,17 @@ func (l *Link) DropCandidate(c Carrier) {
 // is serialized with recovery: one Commit is in flight at a time. A
 // candidate may replace a carrier that was just lost (the recovery stops).
 func (l *Link) Switch(ctx context.Context, from, cand Carrier) error {
+	return l.SwitchNotify(ctx, from, cand, nil)
+}
+
+// SwitchNotify is Switch with onPublish run at the publication instant,
+// before the replaced carrier's teardown (the governor's ledger and the
+// borrow_path event time the crossing there, codex S3-2).
+func (l *Link) SwitchNotify(ctx context.Context, from, cand Carrier, onPublish func()) error {
 	if !l.cfg.Caller {
 		return envelope.New(envelope.CodeServiceNotAllowed, "only the Caller switches")
 	}
-	if !l.install(ctx, cand, from, false) {
+	if !l.installNotify(ctx, cand, from, false, onPublish) {
 		return envelope.New(envelope.CodeSlotOffline, "switch not committed").WithRetryable(true)
 	}
 	return nil

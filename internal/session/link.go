@@ -492,6 +492,13 @@ func (l *Link) tookOver(from Carrier) bool {
 // Commit in flight at a time), and the Host publishes only an epoch above
 // the published one (the Caller decides; the Host follows).
 func (l *Link) install(ctx context.Context, c Carrier, from Carrier, viaRecovery bool) bool {
+	return l.installNotify(ctx, c, from, viaRecovery, nil)
+}
+
+// installNotify is install with onPublish run once the carrier is
+// published, before the replaced carrier closes (its teardown can wait on
+// goroutines): the crossing's own instant.
+func (l *Link) installNotify(ctx context.Context, c Carrier, from Carrier, viaRecovery bool, onPublish func()) bool {
 	if l.cfg.Caller {
 		l.installMu.Lock()
 		defer l.installMu.Unlock()
@@ -602,6 +609,9 @@ func (l *Link) install(ctx context.Context, c Carrier, from Carrier, viaRecovery
 	l.changed = make(chan struct{})
 	l.mu.Unlock()
 	close(ch)
+	if onPublish != nil {
+		onPublish()
+	}
 	if candCancel != nil {
 		candCancel()
 	}

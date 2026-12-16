@@ -356,3 +356,42 @@ func TestLinkHostCandidateFailureEndsTheCallerDialAtOnce(t *testing.T) {
 	}
 	roundTrip(t, caller, host, "epoch-1")
 }
+
+// The crossing's instant is its publication, not the replaced carrier's
+// teardown (codex S3-2): SwitchNotify runs onPublish with the candidate
+// already serving and the old carrier not yet closed, so the governor's
+// ledger and the borrow_path event never include the teardown time.
+func TestLinkSwitchNotifyRunsAtPublicationBeforeTheOldCarrierCloses(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	caller, _ := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	from := caller.Current()
+	cand, err := caller.PrepareCandidate(ctx, tunnel.PathRelay)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	var calls int
+	var serving, oldOpen bool
+	err = caller.SwitchNotify(ctx, from, cand, func() {
+		calls++
+		serving = caller.Current() == cand
+		select {
+		case <-from.Done():
+		default:
+			oldOpen = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("switch: %v", err)
+	}
+	if calls != 1 || !serving || !oldOpen {
+		t.Fatalf("onPublish calls %d, candidate serving %v, old carrier still open %v; want 1, true, true", calls, serving, oldOpen)
+	}
+	select {
+	case <-from.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced carrier never closed")
+	}
+}

@@ -410,9 +410,13 @@ func (r *govRunner) apply(ctx context.Context, acts []Action) {
 			r.candS = &echoSampler{}
 			r.mu.Unlock()
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := r.l.Switch(cctx, r.active, c)
+			var pubAt time.Time
+			err := r.l.SwitchNotify(cctx, r.active, c, func() { pubAt = r.cfg.Now() })
 			cancel()
 			now := r.cfg.Now()
+			if err == nil && !pubAt.IsZero() {
+				now = pubAt // the crossing, not the old carrier's teardown
+			}
 			if err != nil {
 				r.l.DropCandidate(c)
 				_ = c.Close()
