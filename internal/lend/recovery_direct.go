@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -59,6 +60,23 @@ func (d DirectRecovery) signaling(ctx context.Context, conn *tunnel.EncryptedCon
 	return sig
 }
 
+// classifyRecoveryErr marks a direct attempt's failure fatal unless it is a
+// pure reachability failure (DirectFallbackError) or the round's own
+// cancellation, the activation rule (isNonReachabilityHostDirectErr): a
+// pin, binding, fence or policy failure never falls back to relay.
+func classifyRecoveryErr(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if _, ok := AsDirectFallbackError(err); ok {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return session.Fatal(err)
+}
+
 // Dial returns the next replacement direct carrier.
 func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tunnel.PathKind, uint64, uint64) error) (*tunnel.Session, error) {
 	if d.Provider == nil || !d.Params.Token.sealed {
@@ -81,7 +99,7 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 		p.Epoch = attempt
 		out, err := d.Provider.EstablishCaller(ctx, p)
 		if err != nil {
-			return nil, err
+			return nil, classifyRecoveryErr(ctx, err)
 		}
 		if out == nil || out.Session == nil {
 			return nil, errors.New("direct recovery returned no carrier")
@@ -127,7 +145,7 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 			if err == nil {
 				err = errors.New("direct recovery returned no carrier")
 			}
-			return nil, err
+			return nil, classifyRecoveryErr(pctx, err)
 		}
 		// The signaling lane ends with the recovery round.
 		context.AfterFunc(ctx, cancel)

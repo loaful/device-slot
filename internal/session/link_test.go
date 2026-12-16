@@ -34,6 +34,8 @@ type linkFixture struct {
 	hostAdmit   func() error
 	hostGuard   func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error
 	callerRound func(n int, before bool)
+	// callerRecover, when set, wraps the Caller's recovery dial.
+	callerRecover func(next session.RecoverFunc) session.RecoverFunc
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -143,6 +145,9 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 				}
 				return c, err
 			}
+		}
+		if recover && isCaller && f.callerRecover != nil {
+			cfg.Recover = f.callerRecover(cfg.Recover)
 		}
 		return cfg
 	}

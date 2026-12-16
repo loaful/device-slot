@@ -382,6 +382,16 @@ func (l *Link) recover(lossAt time.Time) {
 		l.mu.Unlock()
 		started := l.cfg.Now()
 		c, err := l.cfg.Recover(ctx, round)
+		if IsFatal(err) {
+			// A pin, binding, fence or policy failure: no path may cure it.
+			l.mu.Lock()
+			if l.cause == "" {
+				l.cause, l.causePh = tunnel.CausePathNegotiationLost, tunnel.PhaseActive
+			}
+			l.mu.Unlock()
+			l.end()
+			return
+		}
 		if err != nil {
 			// A round that failed at once (a refused handshake, a lease
 			// predicate) is retried after a short pause, never spun.
