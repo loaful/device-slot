@@ -972,6 +972,24 @@ func TestE2EShortLeaseClampsPostSelectionHandshakeBudget(t *testing.T) {
 // error and cancels the concurrent data lane, pickLaneHandshakeError preserves
 // the security error so direct negotiation aborts with 0 relay dials on that side
 // (never falling back as lane_handshake_failed). Covers BOTH Host and Caller.
+// securityHEDelay is the Caller's Happy Eyeballs delay in the security
+// abort tests below: off for the direct machinery, and the production
+// default (0) in their *UnderHappyEyeballs wrappers (codex S2 round 1: a
+// security or policy failure aborts under the race too, never relay).
+var securityHEDelay time.Duration = -1
+
+func TestE2ECtlLaneSecurityErrorAbortsUnderHappyEyeballs(t *testing.T) {
+	securityHEDelay = 0
+	defer func() { securityHEDelay = -1 }()
+	TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t)
+}
+
+func TestE2EWrongCallerPinAbortsUnderHappyEyeballs(t *testing.T) {
+	securityHEDelay = 0
+	defer func() { securityHEDelay = -1 }()
+	TestE2EWrongCallerEd25519PinAbortsBothSidesWithoutFallback(t)
+}
+
 func TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t *testing.T) {
 	t.Run("host_ctl_fence_mismatch_aborts_without_host_relay_dial", func(t *testing.T) {
 		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
@@ -1048,7 +1066,7 @@ func TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t *testing.T) {
 		cCtx, cCancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cCancel()
 		sess, cErr := lend.NegotiateCallerSession(cCtx, lend.CallerNegotiateParams{
-			HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
+			HappyEyeballsDelay:     securityHEDelay, // off, and the production race in the *UnderHappyEyeballs wrappers
 			Boot:                   bp.callerBoot,
 			Secret:                 bp.callerSecret,
 			DataDialer:             bp.dataDialer,
@@ -1129,7 +1147,7 @@ func TestE2ECtlLaneSecurityErrorOverridesDataCancelAndAborts(t *testing.T) {
 		}()
 
 		sess, cErr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
+			HappyEyeballsDelay:     securityHEDelay, // off, and the production race in the *UnderHappyEyeballs wrappers
 			Boot:                   bp.callerBoot,
 			Secret:                 bp.callerSecret,
 			DataDialer:             bp.dataDialer,
@@ -1223,7 +1241,7 @@ func TestE2EWrongCallerEd25519PinAbortsBothSidesWithoutFallback(t *testing.T) {
 	}()
 
 	sess, cErr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
+		HappyEyeballsDelay:     securityHEDelay, // off, and the production race in the *UnderHappyEyeballs wrappers
 		Boot:                   bp.callerBoot,
 		Secret:                 bp.callerSecret,
 		DataDialer:             bp.dataDialer,

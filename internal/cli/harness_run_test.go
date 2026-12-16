@@ -1089,6 +1089,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		res.QUICAfterClick = since(f)
 	}
 	res.Frames = len(frameArrNS)
+	res.Crossings = int(crossings.Load())
 	if c, r := cutNS.Load(), restoreNS.Load(); c != 0 && r != 0 {
 		if v := lossCallerNS.Load(); v != 0 {
 			res.CutDetectCaller = time.Duration(v - c)
@@ -1105,7 +1106,6 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		if freshNS != 0 && (probeNS != 0 || sc.Rights == lend.RightsView) {
 			res.CutMTTR = time.Duration(max(freshNS, probeNS) - r)
 		}
-		res.Crossings = int(crossings.Load())
 		if p, ok := recoveredPath.Load().(string); ok {
 			res.RecoveredPath = p
 		}

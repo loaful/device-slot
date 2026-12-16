@@ -340,6 +340,30 @@ func makeVNetProvider(base transport.Net, lookupIP func(context.Context, string,
 
 // --- Test 1 (DONE WHEN): turn_udp E2E + screen bytes + ADB round trip + confirmed release + freed allocation ---
 
+// turnE2EHEDelay is the Caller's Happy Eyeballs delay in
+// TestTurnUDPE2EScreenADBAndAllocationFreed: off for the machinery test,
+// the production default (0) for the X5 row.
+var turnE2EHEDelay time.Duration = -1
+
+// x5RelaySetup is the X5 profile's relay WS setup time: slower than the
+// vnet TURN path (about 2.1 s), so TURN is Host-confirmed first.
+const x5RelaySetup = 2 * time.Second
+
+// x5CommitMax is the spec §13 X5 bound (TTFF <= 3.5 s with turn_udp first).
+const x5CommitMax = 3500 * time.Millisecond
+
+// X5 (spec §13): direct UDP pairs blocked, owner TURN/UDP configured, auto
+// mode, production Happy Eyeballs, and a relay slower than TURN: turn_udp is
+// the first committed path within 3.5 s (the relay attempt started at
+// 700 ms is dropped), and the allocation is freed. Zero TURN
+// allocations under forced direct is
+// TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes.
+func TestX5TurnUDPFirstUnderHappyEyeballs(t *testing.T) {
+	turnE2EHEDelay = 0
+	defer func() { turnE2EHEDelay = -1 }()
+	TestTurnUDPE2EScreenADBAndAllocationFreed(t)
+}
+
 func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	const (
 		turnIP     = "198.51.100.50"
@@ -506,11 +530,20 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	}
 	countingDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
 		relayDials.Add(1)
+		if turnE2EHEDelay >= 0 {
+			// X5 profile: the relay WS setup is slower than TURN (spec §13).
+			select {
+			case <-time.After(x5RelaySetup):
+			case <-dctx.Done():
+				return nil, dctx.Err()
+			}
+		}
 		return rawDialer(dctx, leaseID, channel, role)
 	})
 
+	negStart := time.Now()
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
+		HappyEyeballsDelay:     turnE2EHEDelay, // off: the direct/TURN machinery; X5 runs the race
 		Boot:                   bo.res,
 		Secret:                 sec,
 		DataDialer:             countingDialer,
@@ -528,9 +561,17 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 		_ = sess.Close()
 		t.Fatalf("caller committed path = %q, want %q", sess.Path(), tunnel.PathTurnUDP)
 	}
-	if relayDials.Load() != 0 {
+	if relayDials.Load() != 0 && turnE2EHEDelay < 0 {
 		_ = sess.Close()
 		t.Fatalf("expected 0 WS relay dials on turn_udp commit, got %d", relayDials.Load())
+	}
+	if d := time.Since(negStart); turnE2EHEDelay >= 0 {
+		// X5: TURN Host-confirmed before the Happy Eyeballs relay.
+		if d > x5CommitMax {
+			_ = sess.Close()
+			t.Fatalf("X5: turn_udp committed %v after Accept, want <= %v", d, x5CommitMax)
+		}
+		t.Logf("X5: turn_udp committed %v after Accept (production Happy Eyeballs %v)", d, lend.DefaultHappyEyeballsDelay)
 	}
 
 	rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{

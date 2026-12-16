@@ -64,6 +64,12 @@ func hxRowScenario(row string, seed int64) hxScenario {
 		base.UDP = hxProfileDirectP2P
 	case "X2":
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropAllUDP
+	case "X4a": // spec §13 X4: ICE late at 0.71 s / 2 s / 5 s
+		base.UDP, base.Drop = hxProfileDirectP2P, hxDropUDPUntil(710*time.Millisecond)
+	case "X4b":
+		base.UDP, base.Drop = hxProfileDirectP2P, hxDropUDPUntil(2*time.Second)
+	case "X4c":
+		base.UDP, base.Drop = hxProfileDirectP2P, hxDropUDPUntil(5*time.Second)
 	case "X3a":
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropC2HAfterServerFlight
 	case "X3b":
@@ -165,6 +171,26 @@ func hxRowProblems(row string, r hxResult) []string {
 		if r.Path != "direct_p2p" || r.DataUpgrade != 0 {
 			errf("X1: path=%q data_channels=%d, want direct_p2p with 0 broker data channels", r.Path, r.DataUpgrade)
 		}
+	case "X4a":
+		if r.Path != "direct_p2p" && r.Path != "relay" {
+			errf("X4a: path=%q, want the first Host-confirmed of direct_p2p or relay", r.Path)
+		}
+		if r.Crossings != 0 {
+			errf("X4a: %d commits after epoch 1 without an outage, want 0", r.Crossings)
+		}
+		if r.Path == "relay" && r.TTFF > hxRelayTTFFMax {
+			errf("X4a: relay epoch 1 TTFF %s > %s", hxMS(r.TTFF), hxMS(hxRelayTTFFMax))
+		}
+	case "X4b", "X4c":
+		if r.Path != "relay" || r.FallbackReason != "relay_dial" {
+			errf("%s: path=%q reason=%q, want relay committed first by the Happy Eyeballs relay_dial", row, r.Path, r.FallbackReason)
+		}
+		if r.Crossings != 0 {
+			errf("%s: %d commits after epoch 1 without an outage, want 0", row, r.Crossings)
+		}
+		if r.TTFF > hxRelayTTFFMax {
+			errf("%s: relay epoch 1 TTFF %s > %s", row, hxMS(r.TTFF), hxMS(hxRelayTTFFMax))
+		}
 	case "X2", "X3a", "X3b":
 		if r.Path != "relay" {
 			errf("%s: path=%q, want relay", row, r.Path)
@@ -208,6 +234,29 @@ func hxRowProblems(row string, r hxResult) []string {
 }
 
 // The L0 and X2 TTFF gates fail a row whose first frame is late.
+// TestHarnessLateICERows runs spec §13 X4: ICE that only becomes reachable
+// at 0.71/2/5 s. Epoch 1 is the first Host-confirmed carrier (a direct pair
+// at 0.71 s may beat the relay still dialing; at 2 s and 5 s the Happy
+// Eyeballs relay commits first), the lease commits once (the S3 upgrade
+// adds at most one more), and the relay epoch 1 stays inside 4.5 s.
+func TestHarnessLateICERows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("harness rows need full lend flows")
+	}
+	hxReport(t, "\n### Rows X4 ("+time.Now().UTC().Format(time.RFC3339)+")\n\n"+hxRowHeader)
+	for _, row := range []string{"X4a", "X4b", "X4c"} {
+		t.Run(row, func(t *testing.T) {
+			for i := 0; i < hxRuns(1, 10); i++ {
+				r := runHX(t, hxRowScenario(row, hxSeed(i)))
+				hxReport(t, hxRowLine(r)+fmt.Sprintf(" commits %d |", 1+r.Crossings))
+				for _, p := range hxRowProblems(row, r) {
+					t.Error(p)
+				}
+			}
+		})
+	}
+}
+
 func TestHarnessL0TTFFGateFailsALateFirstFrame(t *testing.T) {
 	ok := hxResult{Committed: true, Frames: 1, Path: "direct_lan", TTFF: 400 * time.Millisecond}
 	if p := hxRowProblems("L0", ok); len(p) != 0 {
