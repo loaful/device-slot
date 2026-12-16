@@ -514,3 +514,53 @@ func TestLinkUnconfirmedCarrierKeepsTheFirstGraceWindow(t *testing.T) {
 		t.Logf("host ended %v after the first loss declaration (grace %v)", over, grace)
 	}
 }
+
+// codex S2-4 (EpochRegistry GJoin): a lost carrier's streams are reset and
+// their context ends, and the Host accepts the next epoch only after every
+// handler of the lost carrier returned.
+func TestLinkHostJoinsLostCarrierHandlersBeforeTheNextEpoch(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 40*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	accepted := make(chan tunnel.Stream, 1)
+	go func() {
+		st, err := host.AcceptStream(ctx)
+		if err == nil {
+			accepted <- st
+		}
+	}()
+	cst, err := caller.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cst.Close()
+	if _, err := cst.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var hst tunnel.Stream
+	select {
+	case hst = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("host never accepted the stream")
+	}
+	sctx := hst.(interface{ Context() context.Context }).Context()
+	if e := hst.(interface{ Epoch() uint64 }).Epoch(); e != 1 {
+		t.Fatalf("stream epoch = %d, want 1", e)
+	}
+	// The handler of hst does not return until released.
+	f.bs.DisconnectAll()
+	select {
+	case <-sctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lost carrier's stream context never ended")
+	}
+	time.Sleep(3 * time.Second) // recovery would have committed by now
+	if e := host.Epoch(); e != 1 {
+		t.Fatalf("host accepted epoch %d while a handler of the lost carrier still ran", e)
+	}
+	_ = hst.Close() // the handler returns
+	waitEpoch(t, host, 2, 10*time.Second)
+	waitEpoch(t, caller, 2, 5*time.Second)
+	roundTrip(t, caller, host, "epoch-2")
+}

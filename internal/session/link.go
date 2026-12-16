@@ -105,6 +105,8 @@ type Link struct {
 	causePh  tunnel.ClosePhase
 	lossAt   time.Time
 	recovers int
+	work     map[Carrier]*carrierWork // streams per carrier (GJoin)
+	lost     []*carrierWork           // lost carriers' work not yet joined
 
 	// handlers re-applied to every carrier
 	onTerminal    func(tunnel.TerminalNotice)
@@ -143,6 +145,7 @@ func NewLink(first Carrier, cfg LinkConfig) *Link {
 		issued:  1,
 		floor:   1,
 		changed: make(chan struct{}),
+		work:    map[Carrier]*carrierWork{},
 		ctx:     ctx,
 		cancel:  cancel,
 		done:    make(chan struct{}),
@@ -151,6 +154,53 @@ func NewLink(first Carrier, cfg LinkConfig) *Link {
 	l.wg.Add(1)
 	go l.watch(first)
 	return l
+}
+
+// workFor returns the stream tracker of carrier c.
+func (l *Link) workFor(c Carrier) *carrierWork {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.work[c]
+	if w == nil {
+		epoch := uint64(1)
+		if _, e, ok := c.Committed(); ok {
+			epoch = e
+		}
+		w = newCarrierWork(l.ctx, epoch)
+		l.work[c] = w
+	}
+	return w
+}
+
+// retireWork resets the streams carrier c carried and queues them for the
+// join before the next epoch (codex S2-4).
+func (l *Link) retireWork(c Carrier) {
+	l.mu.Lock()
+	w := l.work[c]
+	delete(l.work, c)
+	if w != nil {
+		l.lost = append(l.lost, w)
+	}
+	l.mu.Unlock()
+	if w != nil {
+		w.reset()
+	}
+}
+
+// joinLost waits for every handler of a lost carrier to return.
+func (l *Link) joinLost(ctx context.Context) error {
+	l.mu.Lock()
+	lost := append([]*carrierWork(nil), l.lost...)
+	l.mu.Unlock()
+	for _, w := range lost {
+		if err := w.join(ctx); err != nil {
+			return err
+		}
+	}
+	l.mu.Lock()
+	l.lost = l.lost[len(lost):]
+	l.mu.Unlock()
+	return nil
 }
 
 // prepare installs the lease-level handlers and the Host commit guard on c.
@@ -224,6 +274,8 @@ func (l *Link) watch(c Carrier) {
 	case <-l.ctx.Done():
 		return
 	}
+	// Crossings reset in-flight streams (spec §11).
+	l.retireWork(c)
 	l.mu.Lock()
 	if l.cur != c || l.phase == linkEnded {
 		l.mu.Unlock()
@@ -311,6 +363,13 @@ func (l *Link) recover(lossAt time.Time) {
 			l.mu.Unlock()
 			l.end()
 			return
+		}
+		if !l.cfg.Caller {
+			// The Host joins every handler of a lost carrier before it can
+			// accept the next epoch (EpochRegistry GJoin, codex S2-4).
+			if err := l.joinLost(ctx); err != nil {
+				continue
+			}
 		}
 		l.mu.Lock()
 		l.attempt++
@@ -486,7 +545,10 @@ func (l *Link) OpenStream(ctx context.Context) (tunnel.Stream, error) {
 		return nil, errReconnecting
 	}
 	st, err := c.OpenStream(ctx)
-	if err != nil && l.cfg.Recover != nil && ctx.Err() == nil {
+	if err == nil {
+		return l.workFor(c).wrap(st), nil
+	}
+	if l.cfg.Recover != nil && ctx.Err() == nil {
 		// A transport failure (not a typed refusal such as the stream cap)
 		// means the carrier died under this open before watch saw it: the
 		// open fails promptly and retryable while the lease recovers (§11).
@@ -512,7 +574,7 @@ func (l *Link) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 		c, _, changed := l.current()
 		st, err := c.AcceptStream(ctx)
 		if err == nil {
-			return st, nil
+			return l.workFor(c).wrap(st), nil
 		}
 		if ctx.Err() != nil {
 			return nil, err

@@ -336,8 +336,8 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 	}
 	hs.dispatch = session.NewDispatcher(hs.gate, granted, tunnel.DirCallerToHost)
 	for _, c := range []tunnel.CapID{tunnel.CapInfo, tunnel.CapADB, tunnel.CapScreen} {
-		_ = hs.dispatch.Handle(c, func(_ context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
-			handleHostStream(hs, hdr, st)
+		_ = hs.dispatch.Handle(c, func(ctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
+			handleHostStream(hs, ctx, hdr, st)
 		})
 	}
 	hs.dispatch.SetRefuse(func(_ tunnel.StreamHeader, st tunnel.Stream, reason error) {
@@ -618,7 +618,9 @@ func refuseHostStream(h *HostSession, st tunnel.Stream, reason error) {
 	replyRPCErr(st, reason)
 }
 
-func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream) {
+// handleHostStream serves one RPC stream. ctx ends with the lease's data
+// plane or with the carrier the stream rides (a crossing), whichever first.
+func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
 	defer st.Close()
 	var req rpcRequest
 	if err := readRPC(st, &req); err != nil {
@@ -649,7 +651,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 
 	switch req.Op {
 	case "device_features":
-		feats, err := h.bridge.DeviceFeatures(h.dataCtx)
+		feats, err := h.bridge.DeviceFeatures(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -657,7 +659,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 		_ = writeRPC(st, rpcResponse{OK: true, Features: feats})
 
 	case "device_info":
-		info, err := h.bridge.DeviceInfo(h.dataCtx)
+		info, err := h.bridge.DeviceInfo(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -670,7 +672,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 		// so the service never reaches the device (v0.9.0 spec §11).
 		pf := adbproto.StartPrefetch(st)
 		defer pf.Stop()
-		opCtx, cancelOp := context.WithCancel(h.dataCtx)
+		opCtx, cancelOp := context.WithCancel(ctx)
 		defer cancelOp()
 		stopWatch := make(chan struct{})
 		go func() {
@@ -691,7 +693,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 			return
 		}
 		pf.Detach()
-		spliceStreams(h.dataCtx, prefetchedStream{Stream: st, pf: pf}, devStream)
+		spliceStreams(ctx, prefetchedStream{Stream: st, pf: pf}, devStream)
 
 	case "open_reverse":
 		handleHostOpenReverse(h, st, req)

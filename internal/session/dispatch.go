@@ -114,8 +114,8 @@ func (d *Dispatcher) Dispatch(ctx context.Context, st tunnel.Stream) {
 	case h.Dir != d.inbound:
 		refused(envelope.New(envelope.CodeGuardRefused, "stream direction %d is not accepted here", h.Dir))
 		return
-	case h.Epoch != Epoch:
-		refused(envelope.New(envelope.CodeFenceMismatch, "stream epoch %d is not the committed epoch", h.Epoch))
+	case h.Epoch != streamEpoch(st):
+		refused(envelope.New(envelope.CodeFenceMismatch, "stream epoch %d is not the epoch of its carrier", h.Epoch))
 		return
 	case d.granted == nil || !d.granted(h.Cap):
 		refused(envelope.New(envelope.CodeGuardRefused, "capability %s is not granted", h.Cap))
@@ -135,6 +135,14 @@ func (d *Dispatcher) Dispatch(ctx context.Context, st tunnel.Stream) {
 	}
 	defer permit.Release()
 	d.served.Add(1)
+	if cctx := streamContext(st); cctx != nil {
+		// The handler's work ends with the carrier the stream rides.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(cctx, cancel)
+		defer stop()
+	}
 	handler(ctx, h, st)
 }
 
@@ -159,13 +167,15 @@ var openIDs atomic.Uint64
 
 // OpenStream opens a stream on tr for capability c and writes its header.
 func OpenStream(ctx context.Context, tr tunnel.StreamTransport, dir tunnel.StreamDir, c tunnel.CapID, kind tunnel.StreamKind) (tunnel.Stream, error) {
-	h := tunnel.StreamHeader{Epoch: Epoch, OpenID: openIDs.Add(1), Cap: c, Kind: kind, Dir: dir}
-	hdr, err := tunnel.AppendStreamHeader(nil, h)
+	st, err := tr.OpenStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	st, err := tr.OpenStream(ctx)
+	// The header names the epoch of the carrier the stream rides.
+	h := tunnel.StreamHeader{Epoch: streamEpoch(st), OpenID: openIDs.Add(1), Cap: c, Kind: kind, Dir: dir}
+	hdr, err := tunnel.AppendStreamHeader(nil, h)
 	if err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	if _, err := st.Write(hdr); err != nil {
