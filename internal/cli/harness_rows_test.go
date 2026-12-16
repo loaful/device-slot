@@ -207,7 +207,7 @@ func hxRowProblems(row string, r hxResult) []string {
 	return out
 }
 
-// The L0 TTFF gate fails a row whose first frame is late.
+// The L0 and X2 TTFF gates fail a row whose first frame is late.
 func TestHarnessL0TTFFGateFailsALateFirstFrame(t *testing.T) {
 	ok := hxResult{Committed: true, Frames: 1, Path: "direct_lan", TTFF: 400 * time.Millisecond}
 	if p := hxRowProblems("L0", ok); len(p) != 0 {
@@ -218,9 +218,14 @@ func TestHarnessL0TTFFGateFailsALateFirstFrame(t *testing.T) {
 	if p := hxRowProblems("L0", late); len(p) != 1 || !strings.Contains(p[0], "TTFF") {
 		t.Fatalf("late L0 row problems = %v, want one TTFF problem", p)
 	}
-	x2 := hxResult{Committed: true, Frames: 1, Path: "relay", FallbackReason: "ice_timeout", TTFF: 9 * time.Second, HookDroppedC2H: 1, HookDroppedH2C: 1}
+	// v0.9.0 Goal 02 gates X2/X3 TTFF at 4.5 s (Goal 01 recorded it only).
+	x2 := hxResult{Committed: true, Frames: 1, Path: "relay", FallbackReason: "relay_dial", TTFF: 1600 * time.Millisecond, HookDroppedC2H: 1, HookDroppedH2C: 1}
 	if p := hxRowProblems("X2", x2); len(p) != 0 {
-		t.Fatalf("X2 TTFF must stay recorded only: %v", p)
+		t.Fatalf("on-time X2 row flagged: %v", p)
+	}
+	x2.TTFF = 9 * time.Second
+	if p := hxRowProblems("X2", x2); len(p) != 1 || !strings.Contains(p[0], "TTFF") {
+		t.Fatalf("late X2 row problems = %v, want one TTFF problem", p)
 	}
 }
 

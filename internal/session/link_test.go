@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,14 @@ type linkFixture struct {
 	mux        tunnel.MuxConfig
 
 	firstCaller, firstHost *tunnel.Session
+
+	// Optional hooks, set before pair: the Host's lease predicate, a wrap
+	// of the Host's Commit guard, and a hook around each Caller recovery
+	// dial (n counts the Caller's recovery rounds from 1; before is true
+	// ahead of the dial).
+	hostAdmit   func() error
+	hostGuard   func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error
+	callerRound func(n int, before bool)
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -101,11 +110,19 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 	if err := cs.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
 		t.Fatalf("commit 1: %v", err)
 	}
+	var callerRounds atomic.Int32
 	cfgFor := func(isCaller bool) session.LinkConfig {
 		cfg := session.LinkConfig{Caller: isCaller, Grace: grace}
+		if !isCaller {
+			cfg.Admit = f.hostAdmit
+		}
 		if recover {
 			cfg.Recover = func(ctx context.Context, r session.Round) (session.Carrier, error) {
-				rr := tunnel.RelayRecovery{Ticket: f.tk, Mux: f.mux, Guard: r.Guard}
+				guard := r.Guard
+				if !isCaller && f.hostGuard != nil && guard != nil {
+					guard = f.hostGuard(guard)
+				}
+				rr := tunnel.RelayRecovery{Ticket: f.tk, Mux: f.mux, Guard: guard}
 				if isCaller {
 					a := f.callerAuth
 					rr.Caller = &a
@@ -113,7 +130,18 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 					a := f.hostAuth
 					rr.Host = &a
 				}
-				return rr.Dial(ctx, r.RGens())
+				if !isCaller {
+					return rr.Dial(ctx, r.RGens())
+				}
+				n := int(callerRounds.Add(1))
+				if f.callerRound != nil {
+					f.callerRound(n, true)
+				}
+				c, err := rr.Dial(ctx, r.RGens())
+				if f.callerRound != nil && err == nil {
+					f.callerRound(n, false)
+				}
+				return c, err
 			}
 		}
 		return cfg
@@ -310,4 +338,98 @@ func TestLinkNonReachabilityEndIsNotRecovered(t *testing.T) {
 		t.Fatalf("host recoveries = %d, want 0", n)
 	}
 	_ = caller
+}
+
+// Owner Stop that lands after the Host guard accepted a recovery Commit and
+// before the Host published the carrier: the carrier is never published
+// (EpochRegistry GStopRecheck; ER_nostoprecheck is the trace without it).
+func TestLinkStopBetweenGuardAndPublish(t *testing.T) {
+	f := newLinkFixture(t)
+	var stopped, accepted atomic.Bool
+	f.hostAdmit = func() error {
+		if stopped.Load() {
+			return envelope.New(envelope.CodePreempted, "access revoked")
+		}
+		return nil
+	}
+	f.hostGuard = func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error {
+		return func(p tunnel.PathKind, base, epoch uint64) error {
+			err := next(p, base, epoch)
+			if err == nil {
+				accepted.Store(true)
+				stopped.Store(true) // Stop arrives right after the guard accepted
+			}
+			return err
+		}
+	}
+	var hostCrossings atomic.Int32
+	restore := session.ObserveLinkEvents(func(e session.LinkEvent) {
+		if e.Kind == "crossing" && !e.Caller {
+			hostCrossings.Add(1)
+		}
+	})
+	defer restore()
+	caller, host := f.pair(t, 10*time.Second, true)
+	f.bs.DisconnectAll()
+	waitEpoch(t, caller, 2, 5*time.Second) // the Caller got its CommitAck
+	if !accepted.Load() {
+		t.Fatal("host guard never accepted Commit(2)")
+	}
+	time.Sleep(500 * time.Millisecond)
+	if e := host.Epoch(); e != 1 {
+		t.Fatalf("host epoch = %d after Stop, want 1 (nothing published)", e)
+	}
+	if n := hostCrossings.Load(); n != 0 {
+		t.Fatalf("host crossings = %d after Stop, want 0", n)
+	}
+	if n := host.Recoveries(); n != 0 {
+		t.Fatalf("host recoveries = %d after Stop, want 0", n)
+	}
+}
+
+// Spec §13 F4 at the Link: Ack(2) lost, then Commit(3) lost, then the
+// network restores. The lease recovers on epoch 4 on both sides, epoch 3 is
+// burned, and both sides agree on the served epoch (EpochRegistry
+// ER_witness is this trace).
+func TestLinkRecoversAfterLostAckThenLostCommit(t *testing.T) {
+	f := newLinkFixture(t)
+	var ackDropped atomic.Bool
+	f.hostGuard = func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error {
+		return func(p tunnel.PathKind, base, epoch uint64) error {
+			err := next(p, base, epoch)
+			if err == nil && epoch == 2 {
+				f.bs.SetPartition(true) // CommitAck(2) is dropped
+				ackDropped.Store(true)
+			}
+			if epoch == 3 {
+				t.Errorf("host received Commit(3); it was to be dropped")
+			}
+			return err
+		}
+	}
+	f.callerRound = func(n int, before bool) {
+		switch {
+		case n == 2 && before:
+			f.bs.SetPartition(false) // the ladder pairs again
+		case n == 2 && !before:
+			f.bs.SetPartition(true) // Commit(3) is dropped
+		case n == 3 && before:
+			f.bs.SetPartition(false) // restore
+		}
+	}
+	caller, host := f.pair(t, 30*time.Second, true)
+	roundTrip(t, caller, host, "epoch-1")
+	f.bs.DisconnectAll()
+	waitEpoch(t, caller, 4, 20*time.Second)
+	waitEpoch(t, host, 4, 5*time.Second)
+	if !ackDropped.Load() {
+		t.Fatal("CommitAck(2) was never dropped")
+	}
+	if c, h := caller.Epoch(), host.Epoch(); c != 4 || h != 4 {
+		t.Fatalf("epochs caller=%d host=%d, want 4 and 4", c, h)
+	}
+	if n := caller.Recoveries(); n != 1 {
+		t.Fatalf("caller recoveries = %d, want 1 (epochs 2 and 3 never published)", n)
+	}
+	roundTrip(t, caller, host, "epoch-4")
 }

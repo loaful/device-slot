@@ -13,12 +13,12 @@ fi
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/ds-tlc.XXXXXX")"
 trap 'rm -rf "$OUT"' EXIT
 
-# module config expectation [distinct states of the clean run]
-#   clean            : "No error has been found" (see the retry note below)
+# module config expectation
+#   clean            : "No error has been found" (see the reportSuccess note below)
 #   inv:<Name>       : invariant <Name> violated
 #   deadlock         : a deadlock (the ladder never pairs) is reached
 CASES=(
-  "EpochRegistry ER_full clean 158419"
+  "EpochRegistry ER_full clean"
   "EpochRegistry ER_witness inv:NotDoubleAmbiguousRecovered"
   "EpochRegistry ER_nofreeze inv:SingleDeliverable"
   "EpochRegistry ER_nojoin inv:SingleDeliverable"
@@ -27,42 +27,42 @@ CASES=(
   "EpochRegistry ER_nostoprecheck inv:StopSupremacy"
   "EpochRegistry ER_nostopjoin inv:StopSupremacy"
   "EpochRegistry ER_window inv:Recoverable"
-  "RecoveryGen RG_full clean 56"
+  "RecoveryGen RG_full clean"
   "RecoveryGen RG_noprev inv:Intersect"
   "RecoveryGen RG_selfconfirm inv:Intersect"
-  "Rendezvous S_redial_go clean 15936"
-  "Rendezvous S_redial_cf clean 15936"
-  "Rendezvous S_redial_cf_dead clean 28825"
-  "Rendezvous LV_redial_go clean 15936"
-  "Rendezvous LV_redial_cf clean 15936"
+  "Rendezvous S_redial_go clean"
+  "Rendezvous S_redial_cf clean"
+  "Rendezvous S_redial_cf_dead clean"
+  "Rendezvous LV_redial_go clean"
+  "Rendezvous LV_redial_cf clean"
   "Rendezvous LV_nosuspect_go deadlock"
   "Rendezvous L_naive_go deadlock"
   "Rendezvous L_lowest_go inv:SocketBound"
 )
 fail=0
 for c in "${CASES[@]}"; do
-  read -r mod cfg want pinned <<<"$c"
+  read -r mod cfg want <<<"$c"
   log="$OUT/$cfg.out"
-  # TLC 1.7.4 intermittently throws "ArithmeticException: Division by zero"
-  # after the search completed (0 states left on queue, no violation
-  # printed); such a run is retried, up to 5 times. If every try throws, a
-  # run that still shows a completed search with exactly the pinned distinct
-  # state count of the clean run counts as clean.
-  for try in 1 2 3 4 5; do
-    rm -rf "$OUT/$cfg.meta"
-    java -cp "$JAR" tlc2.TLC -workers 1 -checkpoint 0 \
-      -metadir "$OUT/$cfg.meta" -config "$cfg.cfg" "$mod.tla" >"$log" 2>&1 || true
-    grep -q "unexpected exception" "$log" || break
-  done
+  # TLC 1.7.4 often throws "ArithmeticException: Division by zero" inside
+  # AbstractChecker.reportSuccess (BigDecimal.divide), and then prints
+  # "unexpected exception" instead of "No error has been found".
+  # ModelChecker.modelCheckImpl calls reportSuccess only after the search
+  # finished and the final liveness check returned success (javap: finalCheck
+  # at bci 647, reportSuccess at bci 772), so that throw means a clean run.
+  # The JVM exception log names the throwing method.
+  rm -rf "$OUT/$cfg.meta"
+  java "-Xlog:exceptions=info:file=$OUT/$cfg.exc" -cp "$JAR" tlc2.TLC \
+    -workers 1 -checkpoint 0 -metadir "$OUT/$cfg.meta" \
+    -config "$cfg.cfg" "$mod.tla" >"$log" 2>&1 || true
   distinct="$(grep -oE '[0-9]+ distinct states found' "$log" | tail -1 | awk '{print $1}' || true)"
-  if grep -q "unexpected exception" "$log" && [[ -n "${pinned:-}" && "$distinct" == "$pinned" ]] &&
-    grep -q " 0 states left on queue" "$log" &&
-    ! grep -qE 'is violated|Deadlock reached|Temporal properties were violated' "$log"; then
+  if grep -q "No error has been found" "$log"; then
+    got="clean"
+  elif grep -q "unexpected exception" "$log" &&
+    ! grep -qE 'is violated|Deadlock reached|Temporal properties were violated' "$log" &&
+    grep -A1 "ArithmeticException" "$OUT/$cfg.exc" | grep -q "'reportSuccess'"; then
     got="clean"
   elif grep -q "unexpected exception" "$log"; then
     got="exception"
-  elif grep -q "No error has been found" "$log"; then
-    got="clean"
   elif v="$(grep -oE 'Invariant [A-Za-z]+ is violated' "$log" | head -1)" && [[ -n "$v" ]]; then
     got="inv:$(awk '{print $2}' <<<"$v")"
   elif grep -q "Deadlock reached" "$log"; then

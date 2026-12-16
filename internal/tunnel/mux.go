@@ -815,12 +815,57 @@ func (s *Session) SetScreenStats(fn func() (sessions, txB, rxB, txF, rxF uint64,
 }
 
 // ScreenMux returns the carrier-native screen stream mux, or nil on relay.
+// A screen served on it holds the carrier on the active liveness cadence
+// (spec §9) until its video stream closes, as a ctl-lane screen does.
 func (s *Session) ScreenMux() ScreenStreamMux {
 	if s == nil || s.dataMux == nil {
 		return nil
 	}
-	sm, _ := s.dataMux.(ScreenStreamMux)
-	return sm
+	sm, ok := s.dataMux.(ScreenStreamMux)
+	if !ok {
+		return nil
+	}
+	return livenessScreenMux{inner: sm, s: s}
+}
+
+type livenessScreenMux struct {
+	inner ScreenStreamMux
+	s     *Session
+}
+
+func (m livenessScreenMux) PrepareScreenAccept(gen uint32) (func(ctx context.Context) (ScreenConn, ScreenConn, error), func()) {
+	wait, cancel := m.inner.PrepareScreenAccept(gen)
+	return func(ctx context.Context) (ScreenConn, ScreenConn, error) {
+		video, input, err := wait(ctx)
+		if err != nil {
+			return video, input, err
+		}
+		return m.held(video), input, nil
+	}, cancel
+}
+
+func (m livenessScreenMux) OpenScreenStreams(ctx context.Context, gen uint32) (ScreenConn, ScreenConn, error) {
+	video, input, err := m.inner.OpenScreenStreams(ctx, gen)
+	if err != nil {
+		return video, input, err
+	}
+	return m.held(video), input, nil
+}
+
+func (m livenessScreenMux) held(video ScreenConn) ScreenConn {
+	return &heldScreenConn{ScreenConn: video, release: m.s.HoldLive()}
+}
+
+// heldScreenConn releases its liveness hold when the screen's video stream
+// closes.
+type heldScreenConn struct {
+	ScreenConn
+	release func()
+}
+
+func (c *heldScreenConn) Close() error {
+	c.release()
+	return c.ScreenConn.Close()
 }
 
 // SetTerminalSyncHook registers a fast, non-blocking synchronous hook invoked

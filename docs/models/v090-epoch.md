@@ -35,12 +35,16 @@ Last run (TLC 1.7.4, `-workers 1 -checkpoint 0`):
 | `L_naive_go` | deadlock (never pairs) | 268,469 |
 | `L_lowest_go` | `SocketBound` violated | 23,076 |
 
-TLC 1.7.4 sometimes throws `ArithmeticException: Division by zero` after a
-search has already finished, with 0 states left on the queue and no
-violation printed. `run.sh` retries such a run up to five times. If every
-try throws, it counts the run as clean only when the run shows a finished
-search with exactly the distinct-state count pinned in the table.
-`-checkpoint 0` makes the exception rarer but does not remove it.
+On this machine TLC 1.7.4 threw `ArithmeticException: Division by zero` on
+most clean runs (`ER_full`: 0 of 4 printed "No error has been found", with or
+without `-checkpoint 0`). The JVM exception log
+(`-Xlog:exceptions=info`) shows the throw inside
+`AbstractChecker.reportSuccess` (`BigDecimal.divide`). `javap -c` on
+`ModelChecker.modelCheckImpl` shows that method is called only after the
+search finished and the final liveness check returned success (`finalCheck`
+at bci 647, `reportSuccess` at bci 772). `run.sh` therefore counts a run as
+clean when it prints no violation and the exception log shows the throw in
+`reportSuccess`. Any other exception fails the row.
 
 ## EpochRegistry.tla: registry, gate, Stop, two ambiguous cuts
 
@@ -70,11 +74,11 @@ Invariants:
 
 | Guard (constant) | Code | Removed: counterexample (actions) |
 | --- | --- | --- |
-| `GFreeze`: the Caller freezes old delivery before sending Commit | S3 governor switch; in recovery the Caller delivers nothing while `Recovering` (`internal/session/link.go` `recover`) | `CallerBeginSwitch, HostValidateCommit, HostPublish`: the Caller still delivers epoch 1 while the Host serves epoch 2 |
+| `GFreeze`: the Caller freezes old delivery before sending Commit | pending: the voluntary switch is the S3 governor. In recovery the old carrier is already dead, so there is nothing to freeze | `CallerBeginSwitch, HostValidateCommit, HostPublish`: the Caller still delivers epoch 1 while the Host serves epoch 2 |
 | `GJoin`: the Host joins old-epoch writers before it publishes | `Gate.SealAdmission` plus permit join (`internal/session/gate.go`) | same three steps: an old-epoch writer is still in flight when epoch 2 is published |
-| `GRecoverySeal`: the Host seals active data when it enters recovery | `Link.watch` / `CloseDataLane` (`internal/session/link.go`) | `Cut, HostDetectLoss`: a recovering Host still admits payload |
+| `GRecoverySeal`: the Host seals active data when it enters recovery | a dead carrier ends its own data mux; `Link.OpenStream` refuses with retryable `reconnecting` until a carrier is installed (`internal/session/link.go`); witness `TestLinkOpenDuringRecoveryFailsPromptlyRetryable` | `Cut, HostDetectLoss`: a recovering Host still admits payload |
 | `GFloor`: accept `Commit(e)` only for `e > h` | `Link.guardCommit` (`internal/session/link.go`) | `CallerBeginSwitch, HostValidateCommit, CallerResendCommit, HostPublish, CallerAck, CallerBeginSwitch, HostValidateCommit, HostPublish, CallerAck, HostValidateCommit, HostPublish`: a late retransmit of `Commit(2)` reinstalls a burned epoch |
-| `GStopRecheck`: the Host rechecks Stop under the gate before it publishes | `Admit` (`gate.Stopped`) in `guardCommit` and again in `install` | `CallerBeginSwitch, HostValidateCommit, OwnerStop, HostPublishAfterStop`: an epoch validated before Stop is published after it |
+| `GStopRecheck`: the Host rechecks Stop under the gate before it publishes | `Admit` (`gate.Stopped`) in `guardCommit` and again in `install`; witness `TestLinkStopBetweenGuardAndPublish` | `CallerBeginSwitch, HostValidateCommit, OwnerStop, HostPublishAfterStop`: an epoch validated before Stop is published after it |
 | `GStopJoin`: Owner Stop joins every in-flight writer (the barrier) | `Gate.Revoke` (`internal/session/gate.go`) | `OwnerStop`: an in-flight writer on the served epoch outlives Stop |
 | `GWindow` (added, not shipped): the Host also requires `h` in `{e-2, e-1}` | removed from `guardCommit`; witness `TestGuardCommitFolded` (`internal/session/link_guard_test.go`) | `CallerBeginSwitch, Cut, CallerDetectLoss, CallerRecoverCommit, Cut, CallerDetectLoss, CallerRecoverCommit, HostDetectLoss`: after two lost Commits `h = 1`, and `Commit(4)` is refused forever |
 

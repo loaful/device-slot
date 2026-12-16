@@ -142,6 +142,14 @@ type hxResult struct {
 	Crossings                      int           // carriers published after the activation (Caller)
 	HelloGens                      int           // distinct screen stream generations seen
 	LeaseSurvived                  bool          // the Caller hold stayed active through the cut
+	// The ADB stream open across the cut: whether it ended (EOF or error)
+	// and how long after the cut, and the stamped lines it carried after
+	// the restore (a stream that survived an undeclared blip keeps going).
+	InflightEnded             bool
+	InflightEndAfterCut       time.Duration
+	InflightLinesAfterRestore int
+	// Fresh ADB shells after the screen was live again: tried and succeeded.
+	PostShellTried, PostShellOK int
 
 	// Impairment evidence: the row's drop predicate fired, and on which side.
 	HookDroppedC2H, HookDroppedH2C int64
@@ -782,6 +790,33 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 				cutWG.Add(1)
 				go func() {
 					defer cutWG.Done()
+					// One ADB stream is open across the cut (spec §13 F1:
+					// older ops EOF without replay; an undeclared blip
+					// changes nothing).
+					var inflightWG sync.WaitGroup
+					var inflight net.Conn
+					var afterRestore atomic.Int64
+					var closing atomic.Bool // the harness closes a surviving stream itself
+					if hold.Data.ADBServerSocket != "" {
+						if c, err := hxDialService(hold.Data.ADBServerSocket, serial, hxStreamService); err == nil {
+							inflight = c
+							inflightWG.Add(1)
+							go func() {
+								defer inflightWG.Done()
+								hxScanLines(c, func(int64) {
+									if restoreNS.Load() != 0 {
+										afterRestore.Add(1)
+									}
+								})
+								if cut := cutNS.Load(); cut != 0 && !closing.Load() {
+									callerMu.Lock()
+									res.InflightEnded = true
+									res.InflightEndAfterCut = time.Duration(hxNow() - cut)
+									callerMu.Unlock()
+								}
+							}()
+						}
+					}
 					time.Sleep(sc.Cut.After)
 					cutNS.Store(hxNow())
 					router.setDrop(hxDropAllUDP)
@@ -789,7 +824,48 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					time.Sleep(sc.Cut.For)
 					router.setDrop(sc.Drop)
 					hb.proxy.blackhole.Store(false)
-					restoreNS.Store(hxNow())
+					restore := hxNow()
+					restoreNS.Store(restore)
+					// Fresh shells once the picture is live again (or 10 s).
+					live := time.Now().Add(10 * time.Second)
+					for time.Now().Before(live) {
+						callerMu.Lock()
+						n := len(frameArrNS)
+						fresh := n > 0 && frameArrNS[n-1] > restore
+						callerMu.Unlock()
+						if fresh {
+							break
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+					if hold.Data.ADBServerSocket != "" {
+						tried, ok := 0, 0
+						for i := 0; i < 10; i++ {
+							tried++
+							c, err := hxDialService(hold.Data.ADBServerSocket, serial, hxPingService)
+							if err != nil {
+								continue
+							}
+							_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+							b, rerr := io.ReadAll(c)
+							_ = c.Close()
+							if rerr == nil && bytes.Contains(b, []byte("pong")) {
+								ok++
+							}
+						}
+						callerMu.Lock()
+						res.PostShellTried, res.PostShellOK = tried, ok
+						callerMu.Unlock()
+					}
+					if inflight != nil {
+						time.Sleep(300 * time.Millisecond) // a surviving stream keeps emitting
+						closing.Store(true)
+						_ = inflight.Close()
+						inflightWG.Wait()
+						callerMu.Lock()
+						res.InflightLinesAfterRestore = int(afterRestore.Load())
+						callerMu.Unlock()
+					}
 				}()
 			}
 			defer func() {

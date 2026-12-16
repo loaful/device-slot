@@ -518,10 +518,11 @@ race:
 				}
 				continue
 			}
-			// Relay is ready first: it carries epoch 1, and ICE stops (its
-			// signaling reads run on sigCtx, so both are cancelled).
+			// Relay is ready first and carries epoch 1. This attempt's ICE
+			// stops; keeping ICE as an upgrade candidate is the S3 governor's
+			// job (spec §7). directCh is read only while the attempt is
+			// still pending (a finished attempt was already received).
 			cancelDirect()
-			cancelSig()
 			if directPending {
 				if d := <-directCh; d.res != nil && d.res.Session != nil {
 					_ = d.res.Session.Close()
