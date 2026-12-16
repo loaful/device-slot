@@ -57,11 +57,11 @@ type quicDataMux struct {
 	// writes go out in <= bulkChunk pieces and <= bulkBudget per smoothed
 	// RTT, so a bulk transfer never fills the congestion window in front
 	// of a tap and its frame.
-	inputAt  atomic.Int64
-	bulkMu   sync.Mutex
-	bulkLog  []bulkWrite // bulk writes within the trailing smoothed RTT
-	srtt     func() time.Duration
-	nowFn    func() time.Time
+	inputAt atomic.Int64
+	bulkMu  sync.Mutex
+	bulkLog []bulkWrite // bulk writes within the trailing smoothed RTT
+	srtt    func() time.Duration
+	nowFn   func() time.Time
 }
 
 const (
