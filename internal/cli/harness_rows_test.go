@@ -66,10 +66,13 @@ func hxRowScenario(row string, seed int64) hxScenario {
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropAllUDP
 	case "X4a": // spec §13 X4: ICE late at 0.71 s / 2 s / 5 s
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropUDPUntil(710*time.Millisecond)
+		base.Window = 15 * time.Second
 	case "X4b":
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropUDPUntil(2*time.Second)
+		base.Window = 15 * time.Second // the first trial on late ICE qualifies (S3)
 	case "X4c":
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropUDPUntil(5*time.Second)
+		base.Window = 30 * time.Second // the first trial fails; the next runs 15 s later
 	case "X3a":
 		base.UDP, base.Drop = hxProfileDirectP2P, hxDropC2HAfterServerFlight
 	case "X3b":
@@ -181,12 +184,20 @@ func hxRowProblems(row string, r hxResult) []string {
 		if r.Path == "relay" && r.TTFF > hxRelayTTFFMax {
 			errf("X4a: relay epoch 1 TTFF %s > %s", hxMS(r.TTFF), hxMS(hxRelayTTFFMax))
 		}
+		if e, ok := r.pathFirst("refused"); r.Path == "relay" && (!ok || e.Ev.Switch != "upgrade" || e.Ev.Reason != "cross_tier") {
+			errf("X4a: relay epoch 1, want the direct upgrade refused at the cross-tier gate, events %+v", r.PathEvents)
+		}
 	case "X4b", "X4c":
 		if r.Path != "relay" || r.FallbackReason != "relay_dial" {
 			errf("%s: path=%q reason=%q, want relay committed first by the Happy Eyeballs relay_dial", row, r.Path, r.FallbackReason)
 		}
 		if r.Crossings != 0 {
 			errf("%s: %d commits after epoch 1 without an outage, want 0", row, r.Crossings)
+		}
+		// The late ICE path qualifies as an upgrade; with the cross-tier
+		// gate closed the governor refuses it, reported (codex S3-9).
+		if e, ok := r.pathFirst("refused"); !ok || e.Ev.Switch != "upgrade" || e.Ev.Reason != "cross_tier" {
+			errf("%s: want the late direct upgrade refused at the cross-tier gate, events %+v, governor %+v", row, r.PathEvents, r.Gov)
 		}
 		if r.TTFF > hxRelayTTFFMax {
 			errf("%s: relay epoch 1 TTFF %s > %s", row, hxMS(r.TTFF), hxMS(hxRelayTTFFMax))
