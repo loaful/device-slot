@@ -386,3 +386,38 @@ func TestEpochStreamEndedWithoutAckFailsClosedEvenIfTheCloseIsLate(t *testing.T)
 		}
 	})
 }
+
+// A Write blocked on flow control returns once its stream is closed and the
+// connection is gone (a screen pump on a lost direct carrier must not
+// outlive it).
+func TestQUICStreamCloseUnblocksAFlowControlledWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	qp := newQUICPair(t, ctx)
+	st, err := qp.cli.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := newQUICStreamConn(st, qp.cli)
+	// The peer accepts the stream but never reads it.
+	go func() { _, _ = qp.srv.AcceptStream(ctx) }()
+	written := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			if _, err := conn.Write(buf); err != nil {
+				written <- err
+				return
+			}
+		}
+	}()
+	time.Sleep(500 * time.Millisecond) // the window fills; Write blocks
+	_ = conn.Close()
+	_ = qp.cli.CloseWithError(0, "carrier lost")
+	select {
+	case err := <-written:
+		t.Logf("blocked write returned: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("a Write blocked on flow control outlived Close and the connection")
+	}
+}

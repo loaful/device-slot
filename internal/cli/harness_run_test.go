@@ -148,6 +148,7 @@ type hxResult struct {
 	InflightEnded             bool
 	InflightEndAfterCut       time.Duration
 	InflightLinesAfterRestore int
+	RecoveredPath             string // path of the Caller's last replacement carrier
 	// Fresh ADB shells after the screen was live again: tried and succeeded.
 	PostShellTried, PostShellOK int
 
@@ -435,6 +436,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	defer restoreObserver()
 	var cutNS, restoreNS, lossCallerNS, lossHostNS atomic.Int64
 	var crossings atomic.Int32
+	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
 	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
 		now := hxNow()
 		switch {
@@ -444,6 +446,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			lossHostNS.CompareAndSwap(0, now)
 		case ev.Kind == "crossing" && ev.Caller:
 			crossings.Add(1)
+			recoveredPath.Store(string(ev.Path))
+		}
+		if os.Getenv("HX_DEBUG_LINK") != "" {
+			t.Logf("DEBUG link event caller=%t kind=%s epoch=%d path=%s cause=%s", ev.Caller, ev.Kind, ev.Epoch, ev.Path, ev.Cause)
 		}
 	})
 	defer restoreLinkObs()
@@ -1041,6 +1047,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}
 		}
 		res.Crossings = int(crossings.Load())
+		if p, ok := recoveredPath.Load().(string); ok {
+			res.RecoveredPath = p
+		}
 	}
 	for i := 1; i < len(frameArrNS); i++ {
 		g := time.Duration(frameArrNS[i] - frameArrNS[i-1])

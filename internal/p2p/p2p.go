@@ -772,10 +772,11 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 			MaxStreamBuffer:      tunnel.DefaultDirectStreamBuffer,
 			MaxConcurrentStreams: tunnel.DefaultDirectMaxConcurrentStreams,
 		},
-		Watchdog: p.Watchdog,
-		Now:      p.Now,
-		NowMono:  p.NowMono,
-		OnCommit: p.OnCommit,
+		Watchdog:    p.Watchdog,
+		Now:         p.Now,
+		NowMono:     p.NowMono,
+		OnCommit:    p.OnCommit,
+		CommitGuard: p.CommitGuard,
 	})
 	if err != nil {
 		_ = carrierClose()

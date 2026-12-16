@@ -251,8 +251,18 @@ func (s *quicStreamConn) Write(p []byte) (int, error) {
 	n, err := s.stream.Write(p)
 	return n, sanitizeQUICError(err)
 }
-func (s *quicStreamConn) CloseWrite() error                  { return s.stream.Close() }
-func (s *quicStreamConn) Close() error                       { s.stream.CancelRead(0); return s.stream.Close() }
+func (s *quicStreamConn) CloseWrite() error { return s.stream.Close() }
+
+// Close ends both directions. A Write blocked on flow control is expired
+// first: quic-go v0.66 does not wake a writer when Close (FIN) runs, and once
+// FIN is queued a later connection shutdown no longer fails that Write, so
+// the writer would block forever (a screen pump on a lost direct carrier).
+// The deadline wakes it without a RESET (CancelWrite stays unused).
+func (s *quicStreamConn) Close() error {
+	_ = s.stream.SetWriteDeadline(time.Unix(1, 0))
+	s.stream.CancelRead(0)
+	return s.stream.Close()
+}
 func (s *quicStreamConn) LocalAddr() net.Addr                { return s.localAddr }
 func (s *quicStreamConn) RemoteAddr() net.Addr               { return s.remoteAddr }
 func (s *quicStreamConn) SetDeadline(t time.Time) error      { return s.stream.SetDeadline(t) }

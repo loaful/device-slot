@@ -928,8 +928,9 @@ func serveGrantedHostSession(
 		}()
 
 		var (
-			negRes  HostNegotiateResult
-			dialErr error
+			negRes    HostNegotiateResult
+			negParams HostNegotiateParams
+			dialErr   error
 		)
 		if onBeforeDial != nil {
 			if negCtx.Err() != nil {
@@ -963,7 +964,7 @@ func serveGrantedHostSession(
 			}
 		}
 		if dialErr == nil {
-			negRes, dialErr = NegotiateHostSession(negCtx, HostNegotiateParams{
+			negParams = HostNegotiateParams{
 				Boot:                   bootRes,
 				HostPriv:               granted.hostPriv,
 				HostEphPriv:            granted.hostEphPriv,
@@ -984,7 +985,8 @@ func serveGrantedHostSession(
 				Watchdog:               wdCfg,
 				Now:                    cfg.now,
 				NowMono:                cfg.NowMono,
-			})
+			}
+			negRes, dialErr = NegotiateHostSession(negCtx, negParams)
 		}
 		close(negStop)
 		cancelNeg()
@@ -1013,16 +1015,38 @@ func serveGrantedHostSession(
 			if tk.Executor == "share" {
 				recAuth.ExpectedCallerEd25519 = expectedCallerPub
 			}
+			ladder := func(guard func(tunnel.PathKind, uint64, uint64) error) tunnel.RelayRecovery {
+				a := recAuth
+				return tunnel.RelayRecovery{
+					Ticket: tk,
+					Host:   &a,
+					Mux:    tunnel.MuxConfig{DialData: dataDialer, Watchdog: wdCfg, Now: cfg.Now, NowMono: cfg.NowMono},
+					Guard:  guard,
+				}
+			}
+			relay := func(rctx context.Context, r session.Round) (session.Carrier, error) {
+				return ladder(r.Guard).Dial(rctx, r.RGens())
+			}
+			direct := func(rctx context.Context, r session.Round) (session.Carrier, error) {
+				return DirectRecovery{
+					Ladder:   ladder(r.Guard),
+					Provider: cfg.Direct,
+					Params:   HostRecoveryParams(negParams),
+				}.Dial(rctx, r.RGens(), r.Guard)
+			}
+			var recover session.RecoverFunc
+			switch mode := granted.grant.EffectiveTransport; {
+			case mode == TransportRelay || cfg.Direct == nil && mode != TransportDirect:
+				recover = relay
+			case mode == TransportDirect && cfg.Direct != nil:
+				recover = direct
+			case mode == TransportDirect:
+				// No direct provider: a forced-direct lease is not recovered.
+			default:
+				recover = session.RaceRecover(direct, relay, session.DefaultRaceDelay, false)
+			}
 			hostTr = session.NewLink(negRes.Session, session.LinkConfig{
-				Recover: func(rctx context.Context, r session.Round) (session.Carrier, error) {
-					a := recAuth
-					return tunnel.RelayRecovery{
-						Ticket: tk,
-						Host:   &a,
-						Mux:    tunnel.MuxConfig{DialData: dataDialer, Watchdog: wdCfg, Now: cfg.Now, NowMono: cfg.NowMono},
-						Guard:  r.Guard,
-					}.Dial(rctx, r.RGens())
-				},
+				Recover:       recover,
 				LeaseDeadline: func() time.Time { return time.Now().Add(leaseDL.Remaining()) },
 				Admit: func() error {
 					if gate.Stopped() {

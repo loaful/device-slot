@@ -257,7 +257,7 @@ func (l *Link) watch(c Carrier) {
 	}
 	lossAt := l.lossAt
 	l.mu.Unlock()
-	l.observe("loss", 0, c.CloseReport().Cause)
+	l.observe("loss", 0, c.CloseReport().Cause, "")
 	l.recover(lossAt)
 }
 
@@ -401,7 +401,7 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	}
 	l.wg.Add(1)
 	go l.watch(c)
-	l.observe("crossing", epoch, "")
+	l.observe("crossing", epoch, "", c.Path())
 	if l.cfg.OnCrossing != nil {
 		l.cfg.OnCrossing(epoch, c.Path())
 	}
@@ -676,7 +676,9 @@ type LinkEvent struct {
 	Kind  string
 	Epoch uint64
 	Cause tunnel.CloseCause
-	At    time.Time
+	// Path is the replacement carrier's path (crossing only).
+	Path tunnel.PathKind
+	At   time.Time
 }
 
 var linkObserver atomic.Pointer[func(LinkEvent)]
@@ -689,8 +691,8 @@ func ObserveLinkEvents(fn func(LinkEvent)) (restore func()) {
 	return func() { linkObserver.CompareAndSwap(&fn, nil) }
 }
 
-func (l *Link) observe(kind string, epoch uint64, cause tunnel.CloseCause) {
+func (l *Link) observe(kind string, epoch uint64, cause tunnel.CloseCause, path tunnel.PathKind) {
 	if fn := linkObserver.Load(); fn != nil {
-		(*fn)(LinkEvent{Caller: l.cfg.Caller, Kind: kind, Epoch: epoch, Cause: cause, At: time.Now()})
+		(*fn)(LinkEvent{Caller: l.cfg.Caller, Kind: kind, Epoch: epoch, Cause: cause, Path: path, At: time.Now()})
 	}
 }

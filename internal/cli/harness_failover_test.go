@@ -41,7 +41,11 @@ func hxFailoverScenario(row string, seed int64) hxScenario {
 		sc.Transport, sc.Cut = lend.TransportRelay, cut(5*time.Second)
 	case "F1relay15":
 		sc.Transport, sc.Cut = lend.TransportRelay, cut(15*time.Second)
-	case "F1auto5": // auto mode on direct_lan; the replacement is the relay
+	case "F1auto5": // auto mode on direct_lan; recovery races direct and relay
+		sc.UDP, sc.LAN = hxProfileLAN, true
+		sc.Cut = cut(5 * time.Second)
+	case "F1direct5": // forced direct: recovery over ICE signaled on the ladder
+		sc.Transport = lend.TransportDirect
 		sc.UDP, sc.LAN = hxProfileLAN, true
 		sc.Cut = cut(5 * time.Second)
 	default:
@@ -112,8 +116,8 @@ func TestHarnessFailoverRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | detect caller | detect host | MTTR | crossings | gens | in-flight stream | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|")
-	for _, row := range []string{"F1relay0.5", "F1relay2", "F1relay5", "F1relay15", "F1auto5"} {
+	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | recovered path | detect caller | detect host | MTTR | crossings | gens | in-flight stream | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
+	for _, row := range []string{"F1relay0.5", "F1relay2", "F1relay5", "F1relay15", "F1auto5", "F1direct5"} {
 		t.Run(row, func(t *testing.T) {
 			// Serial: the Link event observer is process-wide.
 			n := hxRuns(1, 10)
@@ -124,11 +128,18 @@ func TestHarnessFailoverRows(t *testing.T) {
 				if r.InflightEnded {
 					inflight = "EOF +" + hxMS(r.InflightEndAfterCut)
 				}
-				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %d | %s | %d/%d | %d | %s |", row, hxMS(sc.Cut.For),
+				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %d | %d | %s | %d/%d | %d | %s |", row, hxMS(sc.Cut.For), r.RecoveredPath,
 					hxMS(r.CutDetectCaller), hxMS(r.CutDetectHost), hxMS(r.CutMTTR), r.Crossings, r.HelloGens,
 					inflight, r.PostShellOK, r.PostShellTried, r.CallerExitCode, r.OwnerCause))
-				// Every replacement here is the relay (WS bound).
-				for _, prob := range hxFailoverProblems(row, r, *sc.Cut, hxRelayMTTRMax) {
+				// Live within 3 s on a direct/TURN replacement, 4 s on relay.
+				mttrMax := hxRelayMTTRMax
+				if r.RecoveredPath != "" && r.RecoveredPath != "relay" {
+					mttrMax = hxDirectMTTRMax
+				}
+				if sc.Transport == lend.TransportDirect && r.RecoveredPath != "" && r.RecoveredPath == "relay" {
+					t.Errorf("%s: a forced-direct lease recovered onto the relay", row)
+				}
+				for _, prob := range hxFailoverProblems(row, r, *sc.Cut, mttrMax) {
 					t.Error(prob)
 				}
 			}

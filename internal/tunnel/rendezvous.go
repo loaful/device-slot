@@ -38,6 +38,11 @@ func LadderChannel(rgen uint64, s int) string { return fmt.Sprintf("rv-%d-%d", r
 // LadderDataChannel names the data lane that goes with ladder channel ch.
 func LadderDataChannel(rgen uint64, s int) string { return fmt.Sprintf("rd-%d-%d", rgen, s) }
 
+// LadderSignalChannel names the signaling ladder of a direct recovery: an
+// authenticated ctl lane that carries only encrypted ICE signaling, never
+// lease data (spec §7, §8).
+func LadderSignalChannel(rgen uint64, s int) string { return fmt.Sprintf("rs-%d-%d", rgen, s) }
+
 // LadderTry dials and authenticates one slot. connected reports whether the
 // broker accepted the WebSocket (a failure before that is this side's own
 // connect failure). A broker close before the handshake finished is visible
@@ -65,6 +70,8 @@ type LadderConfig struct {
 	OnPaired func(conn *EncryptedConn, rgen uint64, s int) <-chan struct{}
 	// Now is the monotonic clock (tests).
 	Now func() time.Time
+	// Channel names slot s of generation rgen (default LadderChannel).
+	Channel func(rgen uint64, s int) string
 }
 
 // LadderResult is the pair DialLadder returned.
@@ -104,6 +111,10 @@ func DialLadder(ctx context.Context, cfg LadderConfig) (LadderResult, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	channel := cfg.Channel
+	if channel == nil {
+		channel = LadderChannel
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	events := make(chan ladderEvent, 16)
 	var wg sync.WaitGroup
@@ -133,7 +144,7 @@ func DialLadder(ctx context.Context, cfg LadderConfig) (LadderResult, error) {
 	lost := map[string]time.Time{} // channel -> last lost-without-close
 
 	startSlot := func(rgen uint64, s int) {
-		ch := LadderChannel(rgen, s)
+		ch := channel(rgen, s)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

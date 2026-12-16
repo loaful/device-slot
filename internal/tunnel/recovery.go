@@ -104,10 +104,19 @@ func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uin
 }
 
 func (r RelayRecovery) ladder(rgens []uint64) LadderConfig {
+	return r.CtlLadder(rgens, LadderChannel)
+}
+
+// CtlLadder is the ladder that pairs authenticated ctl lanes named by
+// channel (LadderChannel for a relay carrier, LadderSignalChannel for the
+// signaling lane of a direct recovery). Each lane runs the same mutually
+// authenticated handshake, bound to its channel name.
+func (r RelayRecovery) CtlLadder(rgens []uint64, channel func(rgen uint64, s int) string) LadderConfig {
 	cfg := r.Ladder
 	cfg.RGens = rgens
-	cfg.Try = func(ctx context.Context, channel string) (*EncryptedConn, bool, error) {
-		return r.handshake(ctx, channel, true)
+	cfg.Channel = channel
+	cfg.Try = func(ctx context.Context, ch string) (*EncryptedConn, bool, error) {
+		return r.handshake(ctx, ch, true)
 	}
 	return cfg
 }
@@ -123,14 +132,22 @@ func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, erro
 		}
 		return r.carrier(ctx, res.Conn, res.RGen, res.Slot)
 	}
+	return DialHostCarrier(ctx, r.ladder(rgens), r.carrier)
+}
+
+// DialHostCarrier runs the Host side of a recovery ladder: build turns each
+// authenticated ctl pair into an uncommitted carrier, and the first carrier
+// the Caller commits on is returned (the Caller decides, §6.3). A pair whose
+// carrier fails, or that sees no Commit within the commit bound, is closed
+// and its slot dialed again.
+func DialHostCarrier(ctx context.Context, cfg LadderConfig, build func(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error)) (*Session, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	won := make(chan *Session, 1)
-	cfg := r.ladder(rgens)
 	cfg.OnPaired = func(ctl *EncryptedConn, rgen uint64, slot int) <-chan struct{} {
 		failed := make(chan struct{})
 		go func() {
-			c, err := r.carrier(ctx, ctl, rgen, slot)
+			c, err := build(ctx, ctl, rgen, slot)
 			if err != nil {
 				close(failed)
 				return
