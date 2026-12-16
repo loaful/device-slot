@@ -134,6 +134,10 @@ type livenessWatchdog struct {
 	nextSched   time.Duration
 	outstanding []activeChallenge
 	misses      int
+	// rtt is the smoothed round trip of answered liveness challenges (an
+	// EWMA, 1/8 weight; zero until the first answer): the carrier RTT a
+	// relay path reports in its zero-secret link telemetry.
+	rtt time.Duration
 
 	// Data-lane TX tracking: only transmitted records awaiting peer auth RX.
 	peerDataRXSeq uint64
@@ -225,11 +229,13 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 		w.challengePending = false
 		w.challengeNonce = ""
 		w.misses = 0
+		w.sampleRTTLocked(now - w.challengeSentAt)
 	}
 	for i, c := range w.outstanding {
 		if c.nonce != nonce || c.attempt != attempt {
 			continue
 		}
+		w.sampleRTTLocked(now - c.sched)
 		w.outstanding = append(w.outstanding[:i], w.outstanding[i+1:]...)
 		if now < c.sched+w.cfg.ActiveReplyDeadline {
 			w.misses = 0
@@ -242,6 +248,27 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 		w.advancePeerDataRXLocked(peerDataSeq)
 	}
 	w.mu.Unlock()
+}
+
+func (w *livenessWatchdog) sampleRTTLocked(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if w.rtt == 0 {
+		w.rtt = d
+		return
+	}
+	w.rtt += (d - w.rtt) / 8
+}
+
+// RTT is the smoothed liveness-challenge round trip (zero: none answered).
+func (w *livenessWatchdog) RTT() time.Duration {
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.rtt
 }
 
 // OnDataTX records that data-lane EncryptedConn record seq has been sealed and

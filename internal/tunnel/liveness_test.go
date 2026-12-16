@@ -147,3 +147,27 @@ func TestLivenessFlappingStreamsDoNotPostponeDetection(t *testing.T) {
 		t.Fatalf("detection = %v with flapping activity, want <= 6 s", d)
 	}
 }
+
+// The relay link telemetry's RTT: an active carrier's answered liveness
+// challenges measure the round trip (20 ms each way here), on both sides.
+func TestLivenessChallengesMeasureCtlRTT(t *testing.T) {
+	relay := startEmulatedSlowRelay(t, 4<<20, 20*time.Millisecond)
+	up := startRelayTestUpstream(t, "USB-RELAY-1")
+	_, hSess, cSess, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
+		tunnel.MuxConfig{}, tunnel.MuxConfig{},
+		adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
+	)
+	st, err := rs.OpenService(context.Background(), "shell:paused_sink")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	time.Sleep(3500 * time.Millisecond)
+	for name, s := range map[string]*tunnel.Session{"caller": cSess, "host": hSess} {
+		rtt := s.CtlRTT()
+		t.Logf("%s ctl rtt %v", name, rtt)
+		if rtt < 30*time.Millisecond || rtt > 400*time.Millisecond {
+			t.Fatalf("%s ctl rtt = %v, want about 40 ms over a 20 ms one-way relay", name, rtt)
+		}
+	}
+}
