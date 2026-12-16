@@ -713,7 +713,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		handleHostCloseReverse(h, st, req)
 
 	case "list_reverse":
-		ports, err := h.bridge.ListReverse(h.dataCtx)
+		ports, err := h.bridge.ListReverse(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -721,7 +721,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		_ = writeRPC(st, rpcResponse{OK: true, Ports: ports})
 
 	case "list_devtools":
-		targets, err := h.bridge.ListDevToolsTargets(h.dataCtx)
+		targets, err := h.bridge.ListDevToolsTargets(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -729,7 +729,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		_ = writeRPC(st, rpcResponse{OK: true, Targets: targets})
 
 	case "auth_webview_pid":
-		allowed, err := h.bridge.AuthorizeWebViewPID(h.dataCtx, req.PID)
+		allowed, err := h.bridge.AuthorizeWebViewPID(ctx, req.PID)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -831,6 +831,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		laneCancel  context.CancelFunc
 		laneDone    chan struct{}
 		releaseLane func()
+		releaseWork func()
 	)
 	for {
 		h.screen.mu.Lock()
@@ -887,9 +888,30 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
 			return
 		}
+		// The attachment holds its carrier's join until its pump and
+		// device writer quiesced (clearSlot): the Host never accepts the
+		// next epoch while this lane's input can still reach the device
+		// (EpochRegistry GJoin, codex S2-4). The lane ends with its
+		// carrier; the lease-scoped capture parks.
+		holdRelease, held := session.HoldStreamWork(st)
+		if !held {
+			h.screen.mu.Unlock()
+			lanePermit.Release()
+			replyRPCErr(st, envelope.New(envelope.CodePreempted, "the carrier of this screen open was lost"))
+			return
+		}
 		h.screenGen++
 		gen = h.screenGen
 		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
+		if cctx := session.StreamContext(st); cctx != nil {
+			stopCarrierWatch := context.AfterFunc(cctx, laneCancel)
+			release := holdRelease
+			holdRelease = func() {
+				stopCarrierWatch()
+				release()
+			}
+		}
+		releaseWork = holdRelease
 		laneDone = make(chan struct{})
 		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
 		h.dataWG.Add(1)
@@ -909,6 +931,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		close(laneDone)
 		releaseLane()
 		h.dataWG.Done()
+		releaseWork()
 	}
 
 	var (

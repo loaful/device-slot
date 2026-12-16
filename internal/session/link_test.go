@@ -617,3 +617,60 @@ func TestLinkRetiredCarrierStreamsAreClosedAndOpenedStreamsDoNotHoldTheJoin(t *t
 	}
 	roundTrip(t, caller, host, "epoch-2")
 }
+
+// codex S2-4 (round 3): a handler that hands its work to a goroutine (a
+// screen attachment) holds the carrier's join past its own return: the
+// Host accepts the next epoch only after that work released it, and the
+// hold is refused on a carrier already lost.
+func TestLinkHostJoinWaitsForWorkHeldPastTheHandler(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 40*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	type held struct {
+		release func()
+		sctx    context.Context
+	}
+	got := make(chan held, 1)
+	go func() {
+		st, err := host.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		release, ok := session.HoldStreamWork(st)
+		if !ok {
+			t.Error("hold refused on a live carrier")
+			return
+		}
+		got <- held{release, session.StreamContext(st)}
+		_ = st.Close() // the handler returns; its work goes on
+	}()
+	cst, err := caller.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cst.Close()
+	if _, err := cst.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var h held
+	select {
+	case h = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("host never accepted the stream")
+	}
+	f.bs.DisconnectAll()
+	select {
+	case <-h.sctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held work's carrier context never ended")
+	}
+	time.Sleep(3 * time.Second) // recovery would have committed by now
+	if e := host.Epoch(); e != 1 {
+		t.Fatalf("host accepted epoch %d while work of the lost carrier was still held", e)
+	}
+	h.release()
+	waitEpoch(t, host, 2, 10*time.Second)
+	waitEpoch(t, caller, 2, 5*time.Second)
+	roundTrip(t, caller, host, "epoch-2")
+}

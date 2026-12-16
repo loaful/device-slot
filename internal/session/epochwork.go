@@ -101,6 +101,40 @@ func (s *epochStream) Close() error {
 	return err
 }
 
+// hold adds one unit of the carrier's join for work that outlives the
+// stream's own handler (a screen attachment's pump and device writer).
+// It fails once the carrier was lost.
+func (s *epochStream) hold() (func(), bool) {
+	w := s.w
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ended || !s.joined {
+		return nil, false
+	}
+	// The stream's own unit is still held (its handler is running), so the
+	// counter is above zero: Add never races a Wait that saw zero.
+	w.wg.Add(1)
+	var once sync.Once
+	return func() { once.Do(w.wg.Done) }, true
+}
+
+// HoldStreamWork keeps the carrier that st arrived on from being joined
+// until release is called: a handler that hands work to a goroutine (a
+// screen attachment) holds it until that work quiesced, so the Host never
+// accepts the next epoch while it can still reach the device (spec §11,
+// EpochRegistry GJoin). ok is false when the carrier was already lost; a
+// stream outside a Link holds nothing.
+func HoldStreamWork(st tunnel.Stream) (release func(), ok bool) {
+	if es, isEpoch := st.(*epochStream); isEpoch {
+		return es.hold()
+	}
+	return func() {}, true
+}
+
+// StreamContext is the context of the carrier st arrived on: it ends when
+// that carrier is lost. A stream outside a Link has none (nil).
+func StreamContext(st tunnel.Stream) context.Context { return streamContext(st) }
+
 // Epoch is the committed epoch of the carrier this stream rides.
 func (s *epochStream) Epoch() uint64 { return s.w.epoch }
 
