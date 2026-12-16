@@ -92,6 +92,12 @@ func startScreenLendPairWithHandler(
 	for _, o := range opts {
 		parking, dev = o.parking, o.device
 	}
+	if parking == nil {
+		// The shipped Android driver always holds the capture in a
+		// lease-scoped parking; so does every pair by default.
+		parking = screen.NewHostParking(0)
+	}
+	t.Cleanup(func() { parking.Close(envelope.CodeLeaseExpired) })
 	if upstream == nil && dev == nil {
 		upstream = screen.StartFakeUpstreamForTest(t, "USB-SCR-LANE")
 	}

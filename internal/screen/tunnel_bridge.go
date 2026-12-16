@@ -84,11 +84,15 @@ func NewHostScreenPrepare(cfg HostScreenHandlerConfig) tunnel.ScreenPrepareFunc 
 			)
 		}
 		if cfg.Parking != nil {
-			tier := parkTier{
-				rights:  Rights(info.Rights),
-				path:    screenPathClass(info.IsRelay(), info.UsesRelayEncoderCap()),
-				encoder: EncoderOptions{MaxSize: info.MaxSize, MaxFPS: info.MaxFPS, VideoBitRate: info.VideoBitRate},
+			// A capture is compatible across carriers with the same rights
+			// and the same resolved encoder envelope: relay and TURN share
+			// one tier (spec §11), direct is another.
+			enc, err := ResolveEncoderOptions(screenPathClass(info.IsRelay(), info.UsesRelayEncoderCap()),
+				EncoderOptions{MaxSize: info.MaxSize, MaxFPS: info.MaxFPS, VideoBitRate: info.VideoBitRate})
+			if err != nil {
+				return nil, nil, err
 			}
+			tier := parkTier{rights: Rights(info.Rights), encoder: enc}
 			a, err := cfg.Parking.acquire(ctx, cfg, tier, start)
 			if err != nil {
 				return nil, nil, err

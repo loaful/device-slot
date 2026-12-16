@@ -13,10 +13,10 @@ import (
 const DefaultParkTTL = 30 * time.Second
 
 // parkTier is what a parked capture must match to be reattached: the same
-// rights and the same encoder tier (direct versus relay/TURN caps, spec P6).
+// rights and the same resolved encoder envelope (the direct tier versus the
+// shared relay/TURN cap, spec §11), never the carrier itself.
 type parkTier struct {
 	rights  Rights
-	path    PathClass
 	encoder EncoderOptions
 }
 

@@ -324,8 +324,32 @@ func runScreenContinuity(t *testing.T, transport lend.TransportMode) {
 	}
 	hi := lastHelloIndex(recs, "2")
 	vids := videoAfter(recs, hi)
-	if len(vids) == 0 || vids[0].Flags&(screen.FlagVideoConfig|screen.FlagVideoKeyFrame) == 0 {
-		t.Fatalf("first frame after the gen 2 hello is not config/IDR: %s", describeRecords(recs[hi:]))
+	// The new attachment starts from a fresh config + IDR, never a replay of
+	// the cached GOP: its first decodable frame is a keyframe (the fake
+	// device carries SPS/PPS inline), and every frame is newer than anything
+	// sent before the cut (a replay resends cached seqs).
+	var maxPre uint64
+	for _, vf := range videoAfter(recs[:cutAt], -1) {
+		if vf.Seq > maxPre {
+			maxPre = vf.Seq
+		}
+	}
+	if len(vids) == 0 {
+		t.Fatalf("no video after the gen 2 hello: %s", describeRecords(recs[hi:]))
+	}
+	for _, vf := range vids {
+		if vf.Flags&screen.FlagVideoConfig != 0 {
+			continue
+		}
+		if vf.Flags&screen.FlagVideoKeyFrame == 0 {
+			t.Fatalf("first decodable frame after the gen 2 hello is not an IDR: %s", describeRecords(recs[hi:]))
+		}
+		break
+	}
+	for _, vf := range vids {
+		if vf.Flags&screen.FlagVideoConfig == 0 && vf.Seq <= maxPre {
+			t.Fatalf("gen 2 replayed frame seq %d sent before the cut (max %d): %s", vf.Seq, maxPre, describeRecords(recs[hi:]))
+		}
 	}
 	lc.waitFor(5*time.Second, "video on gen 2", func(r []screen.RawRecord) bool { return len(videoAfter(r, hi)) >= 5 })
 
