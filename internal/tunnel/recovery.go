@@ -51,9 +51,15 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 		role = "caller"
 	}
 	ws, err := r.Mux.DialData(cctx, r.Ticket.LeaseID, channel, role)
+	bound := cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	cancel()
 	if err != nil {
-		return nil, false, err
+		// A connect bound that ran out may have left the upgrade in
+		// flight: the broker can still park this socket as this side's
+		// own ghost, so the ladder treats it like a socket lost without
+		// a close (a later 1008 there is retried, not trusted). Only an
+		// immediate failure is this side's own connect failure.
+		return nil, bound, err
 	}
 	lane := uint32(0)
 	if ctl {

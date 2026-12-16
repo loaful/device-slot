@@ -20,10 +20,17 @@
      "redial" - "suspect", and a pairing that fails (the peer was a ghost)
                 changes nothing: the broker frees the channel when the
                 attempt closes and the side re-dials the same s. Only a 1008
-                refusal excludes a slot and advances s_base. *)
+                refusal excludes a slot and advances s_base.
+   BoundGhost selects what a connect that runs out its bound does when the
+   upgrade was still in flight (the network delivers it later, so the
+   broker parks this side's own ghost): "none" leaves it out; "unmarked"
+   treats it as this side's own connect failure (the code before the
+   F1relay15 fix: the later 1008 there is trusted and the slot excluded);
+   "suspect" treats it like a socket lost without a close (the fix:
+   RelayRecovery.handshake reports a bound that ran out as connected). *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxS, MaxFail, Broker, Rule, InitDead
+CONSTANTS MaxS, MaxFail, Broker, Rule, InitDead, BoundGhost
 
 Peers == {"A", "B"}
 S == 0..MaxS
@@ -122,6 +129,16 @@ ConnectFail(p, s) ==   \* the side's own connect fails before the broker
   /\ UNCHANGED <<chan, present, waiting, opened, paired>>
   /\ UNCHANGED suspect
 
+BoundExpire(p, s) ==  \* the connect bound runs out; the upgrade lands later
+  /\ BoundGhost # "none"
+  /\ fails < MaxFail /\ present[p] /\ ~paired
+  /\ s \in Window(p) /\ s \notin waiting[p] /\ chan[s] = "free"
+  /\ fails' = fails + 1
+  /\ chan' = [chan EXCEPT ![s] = G(p)]
+  /\ suspect' = IF BoundGhost = "suspect" THEN [suspect EXCEPT ![p] = @ \cup {s}] ELSE suspect
+  /\ IF Rule = "naive" THEN OnClose(p, s) ELSE UNCHANGED <<refused, base>>
+  /\ UNCHANGED <<present, waiting, opened, paired>>
+
 GhostExpire(s) ==      \* the broker's pending timeout drops a ghost
   /\ chan[s] \in {"gA", "gB"}
   /\ chan' = [chan EXCEPT ![s] = "free"]
@@ -151,7 +168,8 @@ Done == paired /\ UNCHANGED vars
 Next ==
   \/ \E p \in Peers : Arrive(p) \/ Timer(p)
   \/ \E p \in Peers, s \in S :
-       Dial(p, s) \/ LoseTCP(p, s) \/ ConnectFail(p, s) \/ Retry(p, s) \/ CloseOutside(p, s)
+       Dial(p, s) \/ LoseTCP(p, s) \/ ConnectFail(p, s) \/ BoundExpire(p, s)
+       \/ Retry(p, s) \/ CloseOutside(p, s)
        \/ SuspectClear(p, s)
   \/ \E s \in S : GhostExpire(s)
   \/ Done

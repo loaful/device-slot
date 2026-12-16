@@ -42,6 +42,9 @@ CASES=(
   "Rendezvous LV_redial_go clean"
   "Rendezvous LV_redial_cf clean"
   "Rendezvous LV_nosuspect_go deadlock"
+  "Rendezvous LV_bound_go clean"
+  "Rendezvous LV_bound_cf clean"
+  "Rendezvous LV_boundunmarked_go deadlock"
   "Rendezvous L_naive_go deadlock"
   "Rendezvous L_lowest_go inv:SocketBound"
 )

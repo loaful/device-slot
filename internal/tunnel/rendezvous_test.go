@@ -306,3 +306,67 @@ func TestLadderHostRedialsAfterFailedPairs(t *testing.T) {
 	cancel()
 	<-hostDone
 }
+
+// F1relay15 under load (v0.9.0 spec §8): during a blackhole the Host's
+// connect runs out its 1 s bound with the upgrade still in flight, and the
+// network delivers it later, so the broker parks the Host's own ghost on
+// each of rv-1-0..2. The Host must retry the 1008 it then meets there as
+// its own ghost (the slot is suspect), not exclude the slots: excluding
+// them moves its window to 3..5, while the Caller, arriving later, pairs
+// with the dead ghosts, re-dials 0..2, and the two never meet.
+func TestLadderConnectBoundGhostsKeepTheLaddersTogether(t *testing.T) {
+	f := newLadderFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	var ghosts []*websocket.Conn
+	timedOut := map[string]bool{}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, g := range ghosts {
+			_ = g.CloseNow()
+		}
+	})
+	held := func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+		mu.Lock()
+		first := !timedOut[channel]
+		timedOut[channel] = true
+		mu.Unlock()
+		if !first {
+			return f.dial(dctx, leaseID, channel, role)
+		}
+		<-dctx.Done() // the connect bound runs out ...
+		// ... and the held upgrade reaches the broker after all.
+		g, err := f.dial(context.Background(), leaseID, channel, role)
+		if err == nil {
+			mu.Lock()
+			ghosts = append(ghosts, g)
+			mu.Unlock()
+		}
+		return nil, dctx.Err()
+	}
+	host := tunnel.RelayRecovery{Ticket: f.tk, Mux: tunnel.MuxConfig{DialData: held},
+		Host: &tunnel.HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph, Route: f.route}}
+	caller := tunnel.RelayRecovery{Ticket: f.tk, Mux: tunnel.MuxConfig{DialData: f.dial},
+		Caller: &tunnel.CallerAuth{ExpectedHostPub: f.tk.HostPubKey, DisklessX25519Priv: f.callerEph, Route: f.route}}
+	start := time.Now()
+	hOut := runLadder(ctx, start, 0, host.CtlLadder([]uint64{1}, tunnel.LadderChannel))
+	cOut := runLadder(ctx, start, 2500*time.Millisecond, caller.CtlLadder([]uint64{1}, tunnel.LadderChannel))
+	h, c := <-hOut, <-cOut
+	if h.err != nil || c.err != nil {
+		t.Fatalf("host %v (%v), caller %v (%v): the ladders split after the Host's own ghosts", h.err, h.at, c.err, c.at)
+	}
+	if h.res.Slot != c.res.Slot {
+		t.Fatalf("host slot %d, caller slot %d", h.res.Slot, c.res.Slot)
+	}
+	_ = h.res.Conn.Close()
+	_ = c.res.Conn.Close()
+	mu.Lock()
+	n := len(ghosts)
+	mu.Unlock()
+	if n < 3 {
+		t.Fatalf("%d Host ghosts reached the broker, want one on each of rv-1-0..2", n)
+	}
+	t.Logf("paired on slot %d at %v after %d Host ghosts", h.res.Slot, h.at, n)
+}

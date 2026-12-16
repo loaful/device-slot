@@ -69,9 +69,11 @@ func CandidateNames(seq uint32) LadderNames {
 }
 
 // LadderTry dials and authenticates one slot. connected reports whether the
-// broker accepted the WebSocket (a failure before that is this side's own
-// connect failure). A broker close before the handshake finished is visible
-// through RelayCloseCode(err).
+// broker may hold this attempt's socket: it accepted the WebSocket, or the
+// connect bound ran out with the upgrade possibly in flight (an immediate
+// failure is this side's own connect failure and leaves nothing at the
+// broker). A broker close before the handshake finished is visible through
+// RelayCloseCode(err).
 type LadderTry func(ctx context.Context, channel string) (conn *EncryptedConn, connected bool, err error)
 
 // LadderConfig configures DialLadder.

@@ -32,6 +32,8 @@ Last run (TLC 1.7.4, `-workers 1 -checkpoint 0`):
 | `S_redial_cf_dead` | clean | 28,825 |
 | `LV_redial_go`, `LV_redial_cf` | clean (`EventuallyPaired` holds) | 15,936 |
 | `LV_nosuspect_go` | deadlock (never pairs) | 198,106 |
+| `LV_bound_go`, `LV_bound_cf` | clean (`EventuallyPaired` holds) | 15,936 |
+| `LV_boundunmarked_go` | deadlock (never pairs) | 117,386 |
 | `L_naive_go` | deadlock (never pairs) | 268,469 |
 | `L_lowest_go` | `SocketBound` violated | 23,076 |
 
@@ -139,18 +141,33 @@ The shipped rule is `redial` (`internal/tunnel/rendezvous.go`):
   same slot.
 - A 1008 on a slot where this side lost a socket within the pending TTL may
   be its own ghost, so the side retries it.
+- A connect that ran out its 1 s bound counts as such a lost socket: the
+  upgrade may still have been in flight and land later as this side's own
+  ghost (`BoundGhost`; `RelayRecovery.handshake` reports the bound as
+  `connected`). Only an immediate failure is this side's own connect
+  failure.
 
 | Config | Rule | Result |
 | --- | --- | --- |
 | `S_redial_go`, `S_redial_cf`, `S_redial_cf_dead` | `redial` | `TypeOK` and `SocketBound` (at most 3 waiting sockets per side) hold |
 | `LV_redial_go`, `LV_redial_cf` | `redial` | `EventuallyPaired` holds under fairness |
 | `LV_nosuspect_go` | `remedy` (a refusal is always trusted) | deadlock: its own ghost excludes the slot the peer waits on |
+| `LV_bound_go`, `LV_bound_cf` | `redial`, `BoundGhost = "suspect"` | `EventuallyPaired` holds; a bound ghost reaches only states a lost waiting socket already reaches (same 15,936) |
+| `LV_boundunmarked_go` | `redial`, `BoundGhost = "unmarked"` (the code before the fix) | deadlock: A's bound ghost on 0 draws a trusted 1008 (A excludes 0, `s_base` 1), B's on 1 the same (B excludes 1); A ends waiting on {1, 3}, B on {0, 2}, both windows full, never paired |
 | `L_naive_go` | `naive` (advance on any close) | deadlock: the peers drift apart and never pair |
 | `L_lowest_go` | `lowest` (window = lowest unrefused slots) | `SocketBound` violated |
 
 Code witnesses: `TestLadder*` in `internal/tunnel/rendezvous_test.go`. With the
 naive rule the ladder never pairs, and `TestLadderHostRedialsAfterFailedPairs`
 covers the Host that re-dials after failed pairs.
+`TestLadderConnectBoundGhostsKeepTheLaddersTogether` replays the bound ghost
+through the real `RelayRecovery.CtlLadder` and broker: the Host's first
+connect on each of rv-1-0..2 runs out its bound and its upgrade lands
+afterwards. With the fix both pair (5.1 s, 4/4); with the bound reported as an
+own connect failure the Host excludes 0..2 and both ladders run out their
+15 s (4/4). This is the F1relay15 gate failure (2 of 40 runs on S2 and on S3
+before the fix): the harness proxy holds every byte during the blackhole and
+delivers the held upgrades when it heals.
 
 ## Candidate.tla: a governed candidate prepared while the carrier serves
 
