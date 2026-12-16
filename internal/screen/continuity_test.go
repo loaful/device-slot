@@ -449,3 +449,32 @@ func TestScreenContinuityStopClosesParkedCapture(t *testing.T) {
 		t.Fatalf("scrcpy-server launched %d times after Stop closed the parking, want 1", n)
 	}
 }
+
+// A Stop that closes a parked capture registers its cleanup before it
+// returns: the lease owner's WaitCleanup right after it already finds the
+// scrcpy-server gone (no slot release with screen cleanup still running).
+func TestScreenContinuityStopCleanupJoinedByWaitCleanup(t *testing.T) {
+	for i := 0; i < 5; i++ {
+		up := screen.StartFakeUpstreamForTest(t, "USB-SCR-JOIN")
+		up.SetContinuous(20*time.Millisecond, 512)
+		parking := screen.NewHostParking(time.Minute)
+		pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, nil, nil,
+			screenPairParking{parking: parking})
+		lc := dialLocalScreen(t, pair.proxy.SocketPath())
+		lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+		scid, _, _, _ := up.LastInstanceInfo()
+		_ = pair.proxy.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		for !parking.Parked() {
+			if time.Now().After(deadline) {
+				t.Fatal("capture was not parked after its lane closed")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		parking.Close("preempted")
+		pair.bridge.WaitCleanup()
+		if up.HasAliveScrcpy(scid) {
+			t.Fatalf("run %d: WaitCleanup returned with the parked scrcpy-server still alive", i)
+		}
+	}
+}

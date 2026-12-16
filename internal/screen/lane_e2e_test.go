@@ -50,8 +50,18 @@ type testScreenPair struct {
 }
 
 // screenPairParking makes the pair's Host hold its capture in a lease-scoped
-// HostParking, as the Android driver does (v0.9.0 spec §11).
-type screenPairParking struct{ parking *screen.HostParking }
+// HostParking, as the Android driver does (v0.9.0 spec §11). device, when
+// set, replaces the fake upstream ADB (the browser harness's fake device).
+type screenPairParking struct {
+	parking *screen.HostParking
+	device  screenPairDevice
+}
+
+type screenPairDevice interface {
+	Serial() string
+	Dialer() adbbridge.UpstreamDialer
+	TransportID() uint64
+}
 
 func startScreenLendPair(
 	t *testing.T,
@@ -78,11 +88,15 @@ func startScreenLendPairWithHandler(
 ) *testScreenPair {
 	t.Helper()
 	var parking *screen.HostParking
+	var dev screenPairDevice
 	for _, o := range opts {
-		parking = o.parking
+		parking, dev = o.parking, o.device
 	}
-	if upstream == nil {
+	if upstream == nil && dev == nil {
 		upstream = screen.StartFakeUpstreamForTest(t, "USB-SCR-LANE")
+	}
+	if dev == nil {
+		dev = upstream
 	}
 
 	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
@@ -138,8 +152,8 @@ func startScreenLendPairWithHandler(
 			props = map[string]string{"ro.product.model": "Fake_Pixel_8"}
 		}
 		g, hp, hep, gerr := lend.BuildSignedGrant(req, lend.GrantSpec{
-			Slot:           upstream.Serial(),
-			Serial:         upstream.Serial(),
+			Slot:           dev.Serial(),
+			Serial:         dev.Serial(),
 			Executor:       "lend",
 			LeaseID:        "sl-scrlane01",
 			Fence:          7,
@@ -180,10 +194,10 @@ func startScreenLendPairWithHandler(
 			Fence:       tk.Fence,
 			Profile:     adbproto.Profile(tk.Capabilities.Profile),
 			ExpiresAt:   exp,
-			TransportID: 11,
+			TransportID: dev.TransportID(),
 		},
 		Policy:             adbcap.PolicyFor(tk.Capabilities),
-		DialUpstream:       upstream.Dialer(),
+		DialUpstream:       dev.Dialer(),
 		RevSocketRoot:      filepath.Join(stateDir, "rev"),
 		CheckDeadline:      dl.Check,
 		DisableExpiryTimer: true,

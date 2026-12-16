@@ -58,8 +58,10 @@ func NewHostParking(ttl time.Duration) *HostParking {
 
 // Close ends the parking for good (Owner Stop, lease end): no capture is
 // attached or started afterwards. A capture it still holds is closed off the
-// caller's goroutine, with device cleanup deferred, so the access barrier
-// never waits on screen housekeeping (spec §10.3).
+// caller's goroutine, so the access barrier never waits on screen
+// housekeeping (spec §10.3), but the close is registered with the bridge's
+// deferred cleanup before Close returns: the lease owner's WaitCleanup
+// always joins it before the slot is released.
 func (hp *HostParking) Close(reason envelope.Code) {
 	if hp == nil {
 		return
@@ -81,7 +83,7 @@ func (hp *HostParking) Close(reason envelope.Code) {
 		if reason == "" {
 			reason = envelope.CodePreempted
 		}
-		go sess.CloseDeferringDeviceCleanup(reason)
+		sess.closeInCleanup(reason)
 	}
 }
 
@@ -214,6 +216,8 @@ func (hp *HostParking) expire(sess *Session, seq uint64) {
 		return
 	}
 	hp.sess, hp.timer = nil, nil
+	// Registered under mu: a Close that returns after this point has the
+	// cleanup to join, and one that ran first left nothing to expire.
+	sess.closeInCleanup(envelope.CodeLeaseExpired)
 	hp.mu.Unlock()
-	sess.CloseDeferringDeviceCleanup(envelope.CodeLeaseExpired)
 }

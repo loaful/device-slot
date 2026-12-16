@@ -176,6 +176,34 @@ func (m StatusMessage) Valid() bool {
 	return true
 }
 
+// DecodeStatusRecord strictly decodes a RecordStatus body: unknown fields and
+// values outside the closed state/path/reason enums are refused.
+func DecodeStatusRecord(body []byte) (StatusMessage, error) {
+	var st StatusMessage
+	if err := DecodeJSONRecord(body, &st); err != nil {
+		return StatusMessage{}, err
+	}
+	if !st.Valid() {
+		return StatusMessage{}, fmt.Errorf("status record outside the closed state/path/reason enums")
+	}
+	return st, nil
+}
+
+// DecodeHelloRecord strictly decodes a RecordHello body; a stream_gen, when
+// present, must be canonical.
+func DecodeHelloRecord(body []byte) (HelloMessage, error) {
+	var h HelloMessage
+	if err := DecodeJSONRecord(body, &h); err != nil {
+		return HelloMessage{}, err
+	}
+	if h.StreamGen != "" {
+		if _, ok := ParseStreamGen(h.StreamGen); !ok {
+			return HelloMessage{}, fmt.Errorf("hello stream_gen %q is not a canonical generation", h.StreamGen)
+		}
+	}
+	return h, nil
+}
+
 // FormatStreamGen renders a stream generation for the wire.
 func FormatStreamGen(g uint64) string { return strconv.FormatUint(g, 10) }
 

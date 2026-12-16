@@ -1204,6 +1204,17 @@ func (s *Session) CloseDeferringDeviceCleanup(reason envelope.Code) {
 	s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
 }
 
+// closeInCleanup hands the whole close (payload, then device cleanup) to the
+// HostBridge's deferred cleanup. The cleanup is registered before it
+// returns, so a lease owner that joins WaitCleanup afterwards always waits
+// for it, while the caller (an access barrier, a timer) never blocks on it.
+func (s *Session) closeInCleanup(reason envelope.Code) {
+	s.bridge.GoCleanup(func() {
+		s.closePayload(reason)
+		_ = s.cleanDevice()
+	})
+}
+
 func (s *Session) cleanDevice() error {
 	s.cleanOnce.Do(func() { s.cleanErr = s.abortAndCleanDevice() })
 	return s.cleanErr

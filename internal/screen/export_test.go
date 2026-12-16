@@ -89,3 +89,28 @@ func (f *FakeUpstreamForTest) InstanceCountForTest() int {
 	defer f.inner.mu.Unlock()
 	return len(f.inner.instances)
 }
+
+// TransportID is the transport id the fake upstream answers host:tport with.
+func (f *FakeUpstreamForTest) TransportID() uint64 { return 11 }
+
+// BrowserFakeUpstreamForTest exposes the browser harness's fake device (real
+// H.264 RED/GREEN frames, DS_HARNESS_EVENT touch log) to package screen_test.
+type BrowserFakeUpstreamForTest struct{ inner *browserFakeADB }
+
+func StartBrowserFakeUpstreamForTest(t *testing.T, serial string, emit func(prefix string, v any)) *BrowserFakeUpstreamForTest {
+	return &BrowserFakeUpstreamForTest{inner: startBrowserFakeADB(t, serial, emit)}
+}
+
+func (f *BrowserFakeUpstreamForTest) Serial() string                   { return f.inner.serial }
+func (f *BrowserFakeUpstreamForTest) Dialer() adbbridge.UpstreamDialer { return f.inner.dialer() }
+func (f *BrowserFakeUpstreamForTest) TransportID() uint64              { return 21 }
+
+// InstanceCount counts the scrcpy-server instances ever launched.
+func (f *BrowserFakeUpstreamForTest) InstanceCount() int {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return len(f.inner.instances)
+}
+
+// BrowserTestGeometry returns the harness frame size.
+func BrowserTestGeometry() (uint32, uint32) { return browserTestWidth, browserTestHeight }
