@@ -221,6 +221,7 @@ type Governor struct {
 	downSkip      map[tunnel.PathKind]bool // degrade targets failed this episode
 	candUnhealthy int
 	iceReady      bool
+	iceSignaled   bool // ICEReady ran: its first trial was due at once
 	nextTrial     time.Time
 	trialFails    int
 	degradedAt    map[Tier]time.Time // tier -> last degrade out of it
@@ -233,8 +234,12 @@ type Governor struct {
 // NewGovernor starts governing cfg.Active.
 func NewGovernor(cfg GovernorConfig) *Governor {
 	return &Governor{
-		cfg:        cfg,
-		active:     cfg.Active,
+		cfg:    cfg,
+		active: cfg.Active,
+		// A lease that activated on a direct or TURN path proved ICE
+		// reachable: its trials run on the periodic schedule from the
+		// start; a relay activation waits for ICEReady (codex S3-5).
+		iceReady:   cfg.Active != tunnel.PathRelay,
 		degradedAt: map[Tier]time.Time{},
 		penalty:    govPenaltyBase,
 		stats:      GovernorStats{Commits: map[SwitchKind]int{}, Suppressed: map[Suppression]int{}},
@@ -284,8 +289,8 @@ func (g *Governor) Outage(at time.Time, path tunnel.PathKind) []Action {
 // ICEReady records that a direct candidate became reachable (late initial
 // ICE readiness): the first upgrade trial runs at once, without cooldown.
 func (g *Governor) ICEReady(at time.Time) []Action {
-	if !g.iceReady {
-		g.iceReady = true
+	if !g.iceSignaled {
+		g.iceReady, g.iceSignaled = true, true
 		g.nextTrial = at
 	}
 	return g.Tick(at)
@@ -589,7 +594,13 @@ func (g *Governor) tickDegrade(t time.Time, stalled bool) {
 func (g *Governor) tickUpgrade(t time.Time) {
 	if g.cand == "" {
 		up := g.target(false)
-		if up == "" || !g.iceReady || g.badRun != 0 || g.nextTrial.IsZero() || t.Before(g.nextTrial) {
+		if up == "" || !g.iceReady || g.badRun != 0 {
+			return
+		}
+		if g.nextTrial.IsZero() {
+			g.nextTrial = t.Add(govTrialEvery) // the periodic schedule starts
+		}
+		if t.Before(g.nextTrial) {
 			return
 		}
 		if at, ok := g.degradedAt[PathTier(up)]; ok && t.Sub(at) < g.penalty {

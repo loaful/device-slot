@@ -1125,7 +1125,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	govCtx, govCancel := context.WithCancel(ctx)
 	defer govCancel()
-	_ = startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, stall)
+	_ = startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, stall,
+		interfaceDigest(negParams.Direct, lend.CallerRecoveryParams(negParams).Token))
 
 	var (
 		teardownOnce     sync.Once

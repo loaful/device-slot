@@ -29,6 +29,11 @@ type GovernorRun struct {
 	// UpgradeOnStart runs the first upgrade trial at once (late initial
 	// ICE: epoch 1 committed below the best allowed path).
 	UpgradeOnStart bool
+	// Interfaces returns a digest of the local addresses a direct
+	// candidate would gather from; a change resets the upgrade trial
+	// backoff (spec §9). nil or "" when unknown. Polled every
+	// GovInterfacePoll.
+	Interfaces func() string
 	// Now is the clock (tests).
 	Now func() time.Time
 	// OnAction observes every governor action (telemetry and tests).
@@ -39,6 +44,13 @@ type GovernorRun struct {
 	// published path.
 	OnSwitch func(kind SwitchKind, path tunnel.PathKind, at time.Time)
 }
+
+// GovInterfacePoll is how often the runner reads the local interface
+// digest.
+const (
+	GovInterfacePoll  = 2 * time.Second
+	govInterfaceTicks = int(GovInterfacePoll / GovEchoInterval)
+)
 
 // GovernorReport is the runner's zero-secret outcome.
 type GovernorReport struct {
@@ -188,6 +200,10 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 	tick := time.NewTicker(GovEchoInterval)
 	defer tick.Stop()
 	n := 0
+	ifaces := ""
+	if cfg.Interfaces != nil {
+		ifaces = cfg.Interfaces()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -223,6 +239,14 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 			g.MediaStall(stallSince(now, lf, owed, r.activeS.answeredAt()))
 		}
 		n++
+		if cfg.Interfaces != nil && n%govInterfaceTicks == 0 {
+			if cur := cfg.Interfaces(); cur != "" && cur != ifaces {
+				if ifaces != "" {
+					r.apply(ctx, g.InterfaceChange(now))
+				}
+				ifaces = cur
+			}
+		}
 		if n%4 != 0 {
 			r.apply(ctx, g.Tick(now))
 			continue

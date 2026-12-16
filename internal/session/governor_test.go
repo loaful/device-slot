@@ -692,3 +692,46 @@ func TestGovernorDegradeStepsThroughTURNToRelay(t *testing.T) {
 		}
 	})
 }
+
+// Upgrade trials run on every improvable tier (codex S3-5): a lease that
+// activated on TURN trials direct on the periodic schedule without any
+// ICEReady, and a lease that degraded from direct to relay trials direct
+// again once the post-degrade penalty passed.
+func TestGovernorTrialsRunOnEveryImprovableTier(t *testing.T) {
+	firstTrial := func(s *govSim, after int) (int, tunnel.PathKind) {
+		for _, a := range s.actions {
+			if a.Kind == ActStartCandidate && a.Switch == SwitchUpgrade && !a.At.Before(at(float64(after))) {
+				return int(a.At.Sub(govT0) / time.Second), a.Path
+			}
+		}
+		return -1, ""
+	}
+	t.Run("initial-turn", func(t *testing.T) {
+		s := newGovSim(GovernorConfig{Active: tunnel.PathTurnUDP, Paths: []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathTurnUDP, tunnel.PathRelay}, SiblingCapture: true},
+			map[tunnel.PathKind]pathProfile{tunnel.PathTurnUDP: steady(ms(60), 0), tunnel.PathDirectLAN: steady(ms(60), 0)})
+		s.run(40)
+		if sec, p := firstTrial(s, 0); sec < 0 || sec > 17 || p != tunnel.PathDirectLAN {
+			t.Fatalf("first trial from TURN at %ds to %q, want direct_lan within the 15 s schedule", sec, p)
+		}
+	})
+	t.Run("after-degrade", func(t *testing.T) {
+		healthy := steady(ms(10), 0)
+		s := newGovSim(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathRelay}, SiblingCapture: true},
+			map[tunnel.PathKind]pathProfile{
+				tunnel.PathDirectLAN: func(sec int) Bin {
+					if sec <= 10 {
+						return Bin{MedianRTT: ms(10), Loss: 0.3, LossValid: true}
+					}
+					return healthy(sec)
+				},
+				tunnel.PathRelay: steady(ms(80), 0),
+			})
+		s.run(150)
+		if c := s.commits(); len(c) == 0 || c[0].Path != tunnel.PathRelay {
+			t.Fatalf("commits = %+v, want a degrade to relay first", c)
+		}
+		if sec, p := firstTrial(s, 0); sec < 0 || p != tunnel.PathDirectLAN {
+			t.Fatalf("no direct trial after the degrade (first %ds %q)", sec, p)
+		}
+	})
+}

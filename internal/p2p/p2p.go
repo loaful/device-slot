@@ -3,12 +3,16 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,6 +128,45 @@ func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost 
 		pr.OnFilteredNetCreated(role, fn)
 	}
 	return fn
+}
+
+// LocalInterfaces returns a digest of the eligible local addresses a
+// direct candidate would gather from (FilteredNet's selection), for the
+// governor's interface-change signal (v0.9.0 spec §9: a local interface
+// change resets the upgrade trial backoff). Post-Grant only and never
+// under forced relay; it opens no socket, and only the digest leaves.
+func (pr *Provider) LocalInterfaces(token lend.GrantedPath) (string, error) {
+	if !token.Valid() {
+		return "", envelope.New(envelope.CodeApprovalBindingFailed, "interface enumeration requires a valid post-Accept GrantedPath token")
+	}
+	if token.EffectiveTransport() == lend.TransportRelay {
+		return "", envelope.New(envelope.CodeGuardRefused, "forced relay forbids interface enumeration")
+	}
+	cfg := FilteredNetConfig{Context: context.Background(), AllowLoopback: pr.AllowLoopbackForTest}
+	var fn *FilteredNet
+	if pr.NetFactory != nil {
+		fn = pr.NetFactory(cfg)
+	} else {
+		fn = NewFilteredNet(cfg)
+	}
+	defer fn.CloseAll()
+	ifs, err := fn.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	var addrs []string
+	for _, ifc := range ifs {
+		as, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range as {
+			addrs = append(addrs, ifc.Name+"/"+a.String())
+		}
+	}
+	slices.Sort(addrs)
+	sum := sha256.Sum256([]byte(strings.Join(addrs, "\n")))
+	return hex.EncodeToString(sum[:8]), nil
 }
 
 // newGrantedICEAgent is the SINGLE constructor in internal/p2p for ICE agents

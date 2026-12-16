@@ -116,7 +116,7 @@ var governorSiblingCapture = false
 
 // startCallerGovernor runs the Caller's governor over l for the lease;
 // stall is the screen proxy's media-stall clock (nil without a screen).
-func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, stall func() (time.Time, bool)) <-chan session.GovernorReport {
+func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, stall func() (time.Time, bool), ifaces func() string) <-chan session.GovernorReport {
 	out := make(chan session.GovernorReport, 1)
 	paths := governedPaths(mode, haveDirect)
 	if len(paths) < 2 {
@@ -131,11 +131,31 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 			SiblingCapture: governorSiblingCapture,
 			Media:          stall,
 			UpgradeOnStart: upgrade,
+			Interfaces:     ifaces,
 			OnAction:       governorObserver,
 			OnBin:          governorBinObserver,
 		})
 	}()
 	return out
+}
+
+// interfaceDigest is the governor's local interface-change signal through
+// the direct provider (post-Grant, never under forced relay); nil when the
+// provider has none.
+func interfaceDigest(direct lend.DirectProvider, token lend.GrantedPath) func() string {
+	w, ok := direct.(interface {
+		LocalInterfaces(lend.GrantedPath) (string, error)
+	})
+	if !ok || !token.Valid() || token.EffectiveTransport() == lend.TransportRelay {
+		return nil
+	}
+	return func() string {
+		d, err := w.LocalInterfaces(token)
+		if err != nil {
+			return ""
+		}
+		return d
+	}
 }
 
 // governorObserver and governorBinObserver observe governor actions and
