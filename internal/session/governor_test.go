@@ -676,6 +676,27 @@ func TestGovernorDegradeStepsThroughTURNToRelay(t *testing.T) {
 			t.Fatalf("next episode candidates = %v, want [turn_udp]", s)
 		}
 	})
+	// Both lower tiers fail: no degrade candidate is left, so only a
+	// healthy incumbent can end the episode, and the next episode must try
+	// both again (codex S3-4).
+	t.Run("both-failed", func(t *testing.T) {
+		g := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: paths, SiblingCapture: true})
+		for sec := 1; sec <= 2; sec++ {
+			g.Observe(bad(float64(sec)), nil)
+		}
+		g.CandidateFailed(at(2.2), tunnel.PathTurnUDP)
+		if s := starts(g.CandidateFailed(at(2.4), tunnel.PathRelay)); len(s) != 0 {
+			t.Fatalf("after both tiers failed: %v, want none left", s)
+		}
+		g.Observe(Bin{At: at(3), MedianRTT: ms(5), LossValid: true, Samples: 4}, nil)
+		var again []Action
+		for sec := 4; sec <= 5; sec++ {
+			again = append(again, g.Observe(bad(float64(sec)), nil)...)
+		}
+		if s := starts(again); len(s) != 1 || s[0] != tunnel.PathTurnUDP {
+			t.Fatalf("next episode candidates = %v, want [turn_udp]", s)
+		}
+	})
 	t.Run("unqualified", func(t *testing.T) {
 		g := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: paths, SiblingCapture: true})
 		var acts []Action

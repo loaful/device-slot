@@ -552,6 +552,11 @@ func (g *Governor) Tick(t time.Time) []Action {
 		return g.flush() // one switch at a time
 	}
 	stalled := g.stalledFor(t) >= govStallWarn
+	if g.badRun == 0 && !stalled {
+		// The incumbent is healthy: the degrade episode ended, whether or
+		// not a candidate is left to stop (codex S3-4).
+		g.downSkip = nil
+	}
 	if (g.badRun >= govPrepareBad || stalled) && g.candKind != SwitchDegrade {
 		if target := g.target(true); target != "" {
 			if g.cand != "" {
