@@ -34,6 +34,8 @@ type linkFixture struct {
 	hostAdmit   func() error
 	hostGuard   func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error
 	callerRound func(n int, before bool)
+	// hostGrace, when set, overrides the Host's grace window.
+	hostGrace time.Duration
 	// callerRecover, when set, wraps the Caller's recovery dial.
 	callerRecover func(next session.RecoverFunc) session.RecoverFunc
 }
@@ -117,6 +119,9 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 		cfg := session.LinkConfig{Caller: isCaller, Grace: grace}
 		if !isCaller {
 			cfg.Admit = f.hostAdmit
+			if f.hostGrace > 0 {
+				cfg.Grace = f.hostGrace
+			}
 		}
 		if recover {
 			cfg.Recover = func(ctx context.Context, r session.Round) (session.Carrier, error) {
@@ -695,4 +700,40 @@ func TestLinkLateStallReportOfAnOlderCarrierNeverEndsItsReplacement(t *testing.T
 	waitEpoch(t, host, 3, 10*time.Second)
 	waitEpoch(t, caller, 3, 5*time.Second)
 	roundTrip(t, caller, host, "epoch-3")
+}
+
+// codex S2-7 (round 3): the grace window binds a Host carrier the Caller
+// never confirmed. The partition starts right after the Host acked
+// Commit(2): the Host publishes epoch 2 provisionally, but its lease ends
+// at loss + grace, not after the new carrier's own liveness timeout.
+func TestLinkHostUnconfirmedCarrierNeverOutlivesTheWindow(t *testing.T) {
+	f := newLinkFixture(t)
+	f.hostGuard = func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error {
+		return func(p tunnel.PathKind, base, epoch uint64) error {
+			err := next(p, base, epoch)
+			if err == nil && epoch == 2 {
+				f.bs.SetPartition(true) // CommitAck(2) and the confirmation are lost
+			}
+			return err
+		}
+	}
+	const grace = 1500 * time.Millisecond
+	f.hostGrace = grace
+	caller, host := f.pair(t, 30*time.Second, true)
+	roundTrip(t, caller, host, "epoch-1")
+	cut := time.Now()
+	f.bs.DisconnectAll()
+	select {
+	case <-host.Done():
+	case <-time.After(grace + 4*time.Second):
+		t.Fatal("host lease never ended")
+	}
+	took := time.Since(cut)
+	t.Logf("host lease ended %v after the loss at epoch %d", took, host.Epoch())
+	if took > grace+700*time.Millisecond {
+		t.Fatalf("host lease ended %v after the loss, want by grace %v (+700 ms)", took, grace)
+	}
+	if c := host.CloseReport().Cause; c != tunnel.CauseLivenessLost {
+		t.Fatalf("host cause = %q, want liveness_lost", c)
+	}
 }

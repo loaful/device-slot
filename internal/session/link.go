@@ -462,9 +462,21 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	l.unconf = !l.cfg.Caller
 	l.recovers++
 	if !l.cfg.Caller {
+		// The window still binds a carrier the Caller has not confirmed:
+		// unconfirmed at the window's end, it did not end the outage and
+		// is lost (lossAt stays, so the lease ends; codex S2-7 round 3).
+		var expire <-chan time.Time
+		var stop func() bool
+		if dl, ok := ctx.Deadline(); ok {
+			t := time.NewTimer(time.Until(dl))
+			expire, stop = t.C, t.Stop
+		}
 		l.wg.Add(1)
 		go func(rgen uint64) {
 			defer l.wg.Done()
+			if stop != nil {
+				defer stop()
+			}
 			select {
 			case <-c.CommitConfirmed():
 				l.mu.Lock()
@@ -472,6 +484,17 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 					l.unconf = false
 				}
 				l.mu.Unlock()
+			case <-expire:
+				select {
+				case <-c.CommitConfirmed():
+					l.mu.Lock()
+					if l.rgen == rgen {
+						l.unconf = false
+					}
+					l.mu.Unlock()
+				default:
+					c.DeclareLivenessLost()
+				}
 			case <-c.Done():
 			case <-l.ctx.Done():
 			}
