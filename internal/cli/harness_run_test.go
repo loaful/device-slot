@@ -179,15 +179,15 @@ type hxResult struct {
 	UDPSent                      int64
 	ChannelsAfterCut             []string
 	EndCauseCaller, EndCauseHost string
-	Crossings                    int  // carriers published after the activation (Caller)
+	Crossings                    int // carriers published after the activation (Caller)
 	// Governor rows: the impairment onset (hxNow), every governor action,
 	// and each received frame's arrival and device emit times.
-	ImpairNS    int64
-	Gov         []hxGovAction
-	FrameArrNS  []int64
-	FrameEmitNS []int64
-	HelloGens                    int  // distinct screen stream generations seen
-	LeaseSurvived                bool // the Caller hold stayed active through the cut
+	ImpairNS      int64
+	Gov           []hxGovAction
+	FrameArrNS    []int64
+	FrameEmitNS   []int64
+	HelloGens     int  // distinct screen stream generations seen
+	LeaseSurvived bool // the Caller hold stayed active through the cut
 	// The ADB stream open across the cut: whether it ended (EOF or error)
 	// and how long after the cut, and the stamped lines it carried after
 	// the restore (a stream that survived an undeclared blip keeps going).
