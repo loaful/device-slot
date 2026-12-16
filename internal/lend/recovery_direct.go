@@ -79,8 +79,8 @@ func classifyRecoveryErr(ctx context.Context, err error) error {
 
 // Dial returns the next replacement direct carrier.
 func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tunnel.PathKind, uint64, uint64) error) (*tunnel.Session, error) {
-	if d.Provider == nil || !d.Params.Token.sealed {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct recovery requires a post-Accept GrantedPath and a direct provider")
+	if err := d.ready(); err != nil {
+		return nil, err
 	}
 	cfg := d.Ladder.CtlLadder(rgens, tunnel.LadderSignalChannel)
 	if d.Ladder.Caller != nil {
@@ -88,70 +88,171 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 		if err != nil {
 			return nil, err
 		}
-		attempt, err := recoveryAttempt(res.RGen, res.Slot)
+		return d.callerOn(ctx, res.Conn, res.RGen, res.Slot)
+	}
+	return tunnel.DialHostCarrier(ctx, cfg, func(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int) (*tunnel.Session, error) {
+		return d.hostOn(ctx, conn, rgen, slot, guard)
+	})
+}
+
+func (d DirectRecovery) ready() error {
+	if d.Provider == nil || !d.Params.Token.sealed {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "direct recovery requires a post-Accept GrantedPath and a direct provider")
+	}
+	return nil
+}
+
+// callerOn runs the Caller's direct attempt over a paired signaling lane.
+func (d DirectRecovery) callerOn(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int) (*tunnel.Session, error) {
+	attempt, err := recoveryAttempt(rgen, slot)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	p := d.Params
+	p.Signaling = d.signaling(ctx, conn)
+	p.SignalingCtx = ctx
+	p.Epoch = attempt
+	out, err := d.Provider.EstablishCaller(ctx, p)
+	if err != nil {
+		return nil, classifyRecoveryErr(ctx, err)
+	}
+	if out == nil || out.Session == nil {
+		return nil, errors.New("direct recovery returned no carrier")
+	}
+	out.Session.SetPairedRGen(rgen)
+	return out.Session, nil
+}
+
+// hostOn runs the Host's direct attempt over a paired signaling lane.
+func (d DirectRecovery) hostOn(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int, guard func(tunnel.PathKind, uint64, uint64) error) (*tunnel.Session, error) {
+	attempt, err := recoveryAttempt(rgen, slot)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	// The pair's own context: a failed pair closes its signaling lane.
+	pctx, cancel := context.WithCancel(ctx)
+	sig := d.signaling(pctx, conn)
+	cands := make(chan PathCandidates, 4)
+	go func() {
+		defer close(cands)
+		for {
+			msg, err := sig.ReadMessage(pctx)
+			if err != nil {
+				return
+			}
+			if msg.Candidates == nil {
+				continue
+			}
+			select {
+			case cands <- *msg.Candidates:
+			case <-pctx.Done():
+				return
+			}
+		}
+	}()
+	p := d.Params
+	p.Signaling = sig
+	p.SignalingCtx = pctx
+	p.Epoch = attempt
+	p.CommitGuard = guard
+	out, err := d.Provider.EstablishHost(pctx, p, cands)
+	if err != nil || out == nil || out.Session == nil {
+		cancel()
+		if err == nil {
+			err = errors.New("direct recovery returned no carrier")
+		}
+		return nil, classifyRecoveryErr(pctx, err)
+	}
+	// The signaling lane ends with the recovery round.
+	context.AfterFunc(ctx, cancel)
+	out.Session.SetPairedRGen(rgen)
+	return out.Session, nil
+}
+
+// AutoRecovery is the recovery of an auto lease (spec §7, §8): both sides
+// pair once on the windowed signaling ladder, then race the direct attempt
+// on that lane (t=0) against the relay carrier dialed by name from the
+// same rgen and slot (the Caller at Delay or at a direct reachability
+// failure; the Host at once). A side holds one windowed ladder per rgen
+// (<= 3 waiting sockets), never one per path (codex S2-13).
+type AutoRecovery struct {
+	Direct DirectRecovery
+	Relay  tunnel.RelayRecovery
+	Delay  time.Duration
+}
+
+// autoHostCommitBound is how long the Host keeps a pair's two attempts
+// waiting for the Caller's Commit before the slot is dialed again.
+const autoHostCommitBound = 4 * time.Second
+
+// Dial returns the next replacement carrier the Caller committed on.
+func (a AutoRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tunnel.PathKind, uint64, uint64) error) (*tunnel.Session, error) {
+	if err := a.Direct.ready(); err != nil {
+		return nil, err
+	}
+	cfg := a.Direct.Ladder.CtlLadder(rgens, tunnel.LadderSignalChannel)
+	if a.Direct.Ladder.Caller != nil {
+		res, err := tunnel.DialLadder(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		direct := func(ctx context.Context, _ session.Round) (session.Carrier, error) {
+			return asCarrier(a.Direct.callerOn(ctx, res.Conn, res.RGen, res.Slot))
+		}
+		relay := func(ctx context.Context, _ session.Round) (session.Carrier, error) {
+			return asCarrier(a.Relay.DialPaired(ctx, res.RGen, res.Slot))
+		}
+		c, err := session.RaceRecover(direct, relay, a.Delay, true)(ctx, session.Round{})
 		if err != nil {
 			_ = res.Conn.Close()
 			return nil, err
 		}
-		p := d.Params
-		p.Signaling = d.signaling(ctx, res.Conn)
-		p.SignalingCtx = ctx
-		p.Epoch = attempt
-		out, err := d.Provider.EstablishCaller(ctx, p)
-		if err != nil {
-			return nil, classifyRecoveryErr(ctx, err)
-		}
-		if out == nil || out.Session == nil {
-			return nil, errors.New("direct recovery returned no carrier")
-		}
-		out.Session.SetPairedRGen(res.RGen)
-		return out.Session, nil
+		return c, nil
 	}
 	return tunnel.DialHostCarrier(ctx, cfg, func(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int) (*tunnel.Session, error) {
-		attempt, err := recoveryAttempt(rgen, slot)
+		// Each attempt returns only a carrier the Caller committed on, so
+		// the first one is the Caller's choice.
+		committed := func(build func(context.Context) (*tunnel.Session, error)) session.RecoverFunc {
+			return func(ctx context.Context, _ session.Round) (session.Carrier, error) {
+				s, err := build(ctx)
+				if err != nil {
+					return nil, err
+				}
+				cctx, cancel := context.WithTimeout(ctx, autoHostCommitBound)
+				defer cancel()
+				if _, _, err := s.WaitCommit(cctx); err != nil {
+					_ = s.Close()
+					return nil, err
+				}
+				return s, nil
+			}
+		}
+		direct := committed(func(ctx context.Context) (*tunnel.Session, error) {
+			return a.Direct.hostOn(ctx, conn, rgen, slot, guard)
+		})
+		relay := committed(func(ctx context.Context) (*tunnel.Session, error) {
+			r := a.Relay
+			r.Guard = guard
+			return r.DialPaired(ctx, rgen, slot)
+		})
+		pctx, cancel := context.WithTimeout(ctx, autoHostCommitBound+tunnel.DefaultRelayDialTimeout)
+		defer cancel()
+		c, err := session.RaceRecover(direct, relay, a.Delay, false)(pctx, session.Round{})
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
-		// The pair's own context: a failed pair closes its signaling lane.
-		pctx, cancel := context.WithCancel(ctx)
-		sig := d.signaling(pctx, conn)
-		cands := make(chan PathCandidates, 4)
-		go func() {
-			defer close(cands)
-			for {
-				msg, err := sig.ReadMessage(pctx)
-				if err != nil {
-					return
-				}
-				if msg.Candidates == nil {
-					continue
-				}
-				select {
-				case cands <- *msg.Candidates:
-				case <-pctx.Done():
-					return
-				}
-			}
-		}()
-		p := d.Params
-		p.Signaling = sig
-		p.SignalingCtx = pctx
-		p.Epoch = attempt
-		p.CommitGuard = guard
-		out, err := d.Provider.EstablishHost(pctx, p, cands)
-		if err != nil || out == nil || out.Session == nil {
-			cancel()
-			if err == nil {
-				err = errors.New("direct recovery returned no carrier")
-			}
-			return nil, classifyRecoveryErr(pctx, err)
-		}
-		// The signaling lane ends with the recovery round.
-		context.AfterFunc(ctx, cancel)
-		out.Session.SetPairedRGen(rgen)
-		return out.Session, nil
+		return c, nil
 	})
+}
+
+func asCarrier(s *tunnel.Session, err error) (session.Carrier, error) {
+	if err == nil && s == nil {
+		err = errors.New("recovery returned no carrier")
+	}
+	return s, err
 }
 
 // CallerRecoveryParams is the Caller's direct attempt template for

@@ -140,6 +140,31 @@ func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, erro
 	return DialHostCarrier(ctx, r.ladder(rgens), r.carrier)
 }
 
+// DialPaired dials the relay carrier for a pair found on another ladder
+// family: auto recovery pairs once on the windowed signaling ladder, and
+// the relay lanes go by name from that pair's rgen and slot, so a side
+// never holds two windowed ladders per rgen (spec §8 socket bound, codex
+// S2-13). The Host keeps one named waiting socket until the Caller starts
+// relay or ctx ends; the Caller dials once.
+func (r RelayRecovery) DialPaired(ctx context.Context, rgen uint64, slot int) (*Session, error) {
+	for {
+		ctl, _, err := r.handshake(ctx, LadderChannel(rgen, slot), true)
+		if err == nil {
+			return r.carrier(ctx, ctl, rgen, slot)
+		}
+		if r.Caller != nil || ctx.Err() != nil {
+			return nil, err
+		}
+		t := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
 // DialHostCarrier runs the Host side of a recovery ladder: build turns each
 // authenticated ctl pair into an uncommitted carrier, and the first carrier
 // the Caller commits on is returned (the Caller decides, §6.3). A pair whose

@@ -64,7 +64,14 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 			Params:   lend.CallerRecoveryParams(p.neg),
 		}.Dial(ctx, r.RGens(), nil)
 	}
-	cfg.Recover = callerRecoverFor(effectiveTransport(p.forced, p.grant), p.direct != nil, relay, direct)
+	auto := func(ctx context.Context, r session.Round) (session.Carrier, error) {
+		return lend.AutoRecovery{
+			Direct: lend.DirectRecovery{Ladder: ladder(), Provider: p.direct, Params: lend.CallerRecoveryParams(p.neg)},
+			Relay:  ladder(),
+			Delay:  session.DefaultRaceDelay,
+		}.Dial(ctx, r.RGens(), nil)
+	}
+	cfg.Recover = callerRecoverFor(effectiveTransport(p.forced, p.grant), p.direct != nil, relay, direct, auto)
 	return session.NewLink(first, cfg)
 }
 
@@ -82,7 +89,7 @@ func effectiveTransport(forced lend.TransportMode, grant *lend.Grant) lend.Trans
 // callerRecoverFor picks the Caller's recovery by transport mode. Without a
 // direct provider, forced direct has no recovery and auto recovers over
 // the relay.
-func callerRecoverFor(mode lend.TransportMode, haveDirect bool, relay, direct session.RecoverFunc) session.RecoverFunc {
+func callerRecoverFor(mode lend.TransportMode, haveDirect bool, relay, direct, auto session.RecoverFunc) session.RecoverFunc {
 	switch {
 	case mode == lend.TransportRelay:
 		return relay
@@ -91,7 +98,7 @@ func callerRecoverFor(mode lend.TransportMode, haveDirect bool, relay, direct se
 	case mode == lend.TransportDirect:
 		return nil
 	case haveDirect:
-		return session.RaceRecover(direct, relay, session.DefaultRaceDelay, true)
+		return auto
 	default:
 		return relay
 	}

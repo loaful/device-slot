@@ -1043,7 +1043,13 @@ func serveGrantedHostSession(
 			case mode == TransportDirect:
 				// No direct provider: a forced-direct lease is not recovered.
 			default:
-				recover = session.RaceRecover(direct, relay, session.DefaultRaceDelay, false)
+				recover = func(rctx context.Context, r session.Round) (session.Carrier, error) {
+					return AutoRecovery{
+						Direct: DirectRecovery{Ladder: ladder(r.Guard), Provider: cfg.Direct, Params: HostRecoveryParams(negParams)},
+						Relay:  ladder(r.Guard),
+						Delay:  session.DefaultRaceDelay,
+					}.Dial(rctx, r.RGens(), r.Guard)
+				}
 			}
 			hostTr = session.NewLink(negRes.Session, session.LinkConfig{
 				Recover:       recover,
