@@ -467,11 +467,14 @@ func TestGovernorP1bFlappingStaysInTheLedger(t *testing.T) {
 		lossy             func(sec int) bool
 		commits, suppress int
 		siblings          bool
-		wantMinNoOps      int
+		// noOps counts degrade candidates dropped because the path
+		// recovered: with the gate closed each 8 s episode is refused
+		// once and its candidate dropped when the loss ends.
+		noOps int
 	}{
 		{"40/8 gate open", func(s int) bool { return s%48 >= 40 }, 1, 0, true, 0},
 		{"0/30 every 5 s gate open", func(s int) bool { return (s/5)%2 == 1 }, 1, 0, true, 0},
-		{"40/8 gate closed", func(s int) bool { return s%48 >= 40 }, 0, 12, false, 0},
+		{"40/8 gate closed", func(s int) bool { return s%48 >= 40 }, 0, 12, false, 12},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -495,6 +498,9 @@ func TestGovernorP1bFlappingStaysInTheLedger(t *testing.T) {
 			}
 			if len(s.commits()) != c.commits || st.Suppressed[SuppressCrossTier] != c.suppress {
 				t.Fatalf("commits=%d suppressed=%v, want %d and %d cross-tier", len(s.commits()), st.Suppressed, c.commits, c.suppress)
+			}
+			if st.NoOps != c.noOps {
+				t.Fatalf("no-ops = %d, want %d", st.NoOps, c.noOps)
 			}
 		})
 	}

@@ -141,9 +141,11 @@ func TestHarnessGovernorRows(t *testing.T) {
 				sc, opened := hxGovernorScenario(row, hxSeed(i))
 				r := runHX(t, sc)
 				start, _ := r.govFirst(session.ActStartCandidate)
-				decision, decided := r.govFirst(session.ActCommit)
+				// The decision a user sees: the crossing at its CommitAck
+				// on the published path, else the refusal (borrow_path).
+				decision, decided := r.pathFirst("switched")
 				if !decided {
-					decision, decided = r.govFirst(session.ActSuppressed)
+					decision, decided = r.pathFirst("refused")
 				}
 				onset := r.ImpairNS
 				if onset == 0 {
@@ -151,17 +153,17 @@ func TestHarnessGovernorRows(t *testing.T) {
 				}
 				desc := "-"
 				if decided {
-					desc = string(decision.Kind) + " " + string(decision.Switch) + " " + string(decision.Path)
-					if decision.Reason != "" {
-						desc += " (" + string(decision.Reason) + ")"
+					desc = decision.Ev.Action + " " + decision.Ev.Switch + " " + decision.Ev.Path
+					if decision.Ev.Reason != "" {
+						desc += " (" + decision.Ev.Reason + ")"
 					}
 				}
 				fresh := time.Duration(0)
-				if decided && decision.Kind == session.ActCommit {
-					fresh = hxSince(onset, r.freshAfter(decision.At))
+				if decided && decision.Ev.Action == "switched" {
+					fresh = hxSince(onset, r.freshAfter(decision.AtNS))
 				}
 				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %d | %s |", row, r.Path,
-					hxMS(hxSince(onset, start.At)), hxMS(hxSince(onset, decision.At)), desc, r.Crossings,
+					hxMS(hxSince(onset, start.At)), hxMS(hxSince(onset, decision.AtNS)), desc, r.Crossings,
 					hxMS(fresh), r.Captures, r.OwnerCause))
 				for _, p := range hxGovernorProblems(row, sc, r, onset, start, decision, decided) {
 					t.Error(p)
@@ -171,7 +173,7 @@ func TestHarnessGovernorRows(t *testing.T) {
 	}
 }
 
-func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, start, decision hxGovAction, decided bool) []string {
+func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, start hxGovAction, decision hxPathEvent, decided bool) []string {
 	var p []string
 	add := func(format string, a ...any) { p = append(p, row+": "+fmt.Sprintf(format, a...)) }
 	if !r.Committed {
@@ -181,8 +183,16 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 	if r.CallerExitCode != 0 || r.OwnerCause != lend.CauseCallerReleased {
 		add("lease did not survive: caller exit %d, owner cause %q", r.CallerExitCode, r.OwnerCause)
 	}
-	commits := r.govCount(session.ActCommit)
-	suppressed := r.govCount(session.ActSuppressed)
+	commits := r.pathCount("switched")
+	suppressed := r.pathCount("refused")
+	// The counts a user reads on borrow_ended match the events.
+	if g := r.EndedGovernor; commits+suppressed > 0 && (g == nil || sumCounts(g.Switched) != commits || sumCounts(g.Refused) != suppressed) {
+		add("borrow_ended governor = %+v, want %d switched and %d refused", g, commits, suppressed)
+	}
+	// A refusal leaves the current path serving: frames keep arriving.
+	if decided && decision.Ev.Action == "refused" && commits == 0 && r.framesAfter(decision.AtNS) == 0 {
+		add("no frame after the refusal: the incumbent stopped serving")
+	}
 	switch row {
 	case "D1loss10", "D3":
 		if r.govCount(session.ActStartCandidate) != 0 || commits != 0 || suppressed != 0 || r.Crossings != 0 {
@@ -197,28 +207,28 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		}
 	case "D1loss20", "D1loss25", "D1rtt250":
 		// Refused once per episode, the current path keeps serving.
-		if suppressed != 1 || decision.Reason != session.SuppressCrossTier || commits != 0 || r.Crossings != 0 {
-			add("want one cross-tier refusal and no crossing: %d suppressed (%q), %d commits, %d crossings",
-				suppressed, decision.Reason, commits, r.Crossings)
+		if suppressed != 1 || decision.Ev.Reason != string(session.SuppressCrossTier) || commits != 0 || r.Crossings != 0 {
+			add("want one cross-tier refusal and no crossing: %d refused (%q), %d switched, %d crossings",
+				suppressed, decision.Ev.Reason, commits, r.Crossings)
 		}
-		if d := hxSince(onset, decision.At); !decided || d > 5*time.Second {
+		if d := hxSince(onset, decision.AtNS); !decided || d > 5*time.Second {
 			add("degrade decision %v after onset, want <= 5 s", d)
 		}
 		if r.Path != string(tunnel.PathDirectLAN) {
 			add("epoch 1 on %q, want direct_lan", r.Path)
 		}
 	case "D1loss25open", "D1rtt250open":
-		if commits != 1 || decision.Switch != session.SwitchDegrade || decision.Path != tunnel.PathRelay || r.Crossings != 1 {
-			add("want one relay degrade: %d commits (%q to %q), %d crossings", commits, decision.Switch, decision.Path, r.Crossings)
+		if commits != 1 || decision.Ev.Switch != string(session.SwitchDegrade) || decision.Ev.Path != string(tunnel.PathRelay) || r.Crossings != 1 {
+			add("want one relay degrade: %d switched (%q to %q), %d crossings", commits, decision.Ev.Switch, decision.Ev.Path, r.Crossings)
 		}
-		if d := hxSince(onset, decision.At); !decided || d > 5*time.Second {
-			add("degrade %v after onset, want <= 5 s", d)
+		if d := hxSince(onset, decision.AtNS); !decided || d > 5*time.Second {
+			add("degrade crossing %v after onset, want <= 5 s", d)
 		}
-		if r.freshAfter(decision.At) == 0 {
+		if r.freshAfter(decision.AtNS) == 0 {
 			add("no fresh frame after the degrade")
 		}
 	case "D2":
-		if d := hxSince(onset, start.At); start.At == 0 || d > 1800*time.Millisecond+hxGovTick {
+		if d := hxSince(onset, start.At); start.At == 0 || d > 1800*time.Millisecond {
 			add("candidate started %v after onset, want by +1.8 s", d)
 		}
 		// A recovery: the prepared candidate crosses either by the stall
@@ -241,27 +251,66 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if r.Path != string(tunnel.PathRelay) || r.Crossings != 0 || commits != 0 {
 			add("want relay serving throughout: path %q, %d crossings, %d commits", r.Path, r.Crossings, commits)
 		}
-		if decision.Kind != session.ActSuppressed || decision.Switch != session.SwitchUpgrade || decision.Reason != session.SuppressCrossTier {
-			add("want a qualified upgrade refused at the cross-tier gate, got %+v", decision)
+		if decision.Ev.Action != "refused" || decision.Ev.Switch != string(session.SwitchUpgrade) || decision.Ev.Reason != string(session.SuppressCrossTier) {
+			add("want a qualified upgrade refused at the cross-tier gate, got %+v", decision.Ev)
 		}
 	case "U1open":
-		if commits != 1 || decision.Switch != session.SwitchUpgrade || r.Crossings != 1 {
-			add("want one upgrade: %d commits (%q), %d crossings", commits, decision.Switch, r.Crossings)
+		if commits != 1 || decision.Ev.Switch != string(session.SwitchUpgrade) || r.Crossings != 1 {
+			add("want one upgrade: %d switched (%q), %d crossings", commits, decision.Ev.Switch, r.Crossings)
 		}
-		if decision.Path == tunnel.PathRelay {
-			add("upgraded onto relay")
+		if decision.Ev.Path == string(tunnel.PathRelay) || decision.Ev.Path == "" {
+			add("upgraded onto %q, want a direct path", decision.Ev.Path)
 		}
 		// First trial on late ICE, then every 15 s: qualification (3 bins)
 		// within one trial period after the opening.
-		if d := hxSince(onset, decision.At); d <= 0 || d > 20*time.Second {
-			add("upgrade %v after UDP opened, want within 20 s", d)
+		if d := hxSince(onset, decision.AtNS); d <= 0 || d > 20*time.Second {
+			add("upgrade crossing %v after UDP opened, want within 20 s", d)
+		}
+		if r.freshAfter(decision.AtNS) == 0 {
+			add("no fresh frame after the upgrade")
 		}
 	}
 	return p
 }
 
-// hxGovTick is the governor's evaluation cadence (one echo interval).
-const hxGovTick = session.GovEchoInterval
+// pathFirst is the Caller's first borrow_path event with action.
+func (r hxResult) pathFirst(action string) (hxPathEvent, bool) {
+	for _, e := range r.PathEvents {
+		if e.Ev.Action == action {
+			return e, true
+		}
+	}
+	return hxPathEvent{}, false
+}
+
+func (r hxResult) pathCount(action string) int {
+	n := 0
+	for _, e := range r.PathEvents {
+		if e.Ev.Action == action {
+			n++
+		}
+	}
+	return n
+}
+
+// framesAfter counts the frames that arrived after ns.
+func (r hxResult) framesAfter(ns int64) int {
+	n := 0
+	for _, a := range r.FrameArrNS {
+		if a > ns {
+			n++
+		}
+	}
+	return n
+}
+
+func sumCounts(m map[string]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
 
 // hxSoakEnv opts into the 600 s soak rows P1a/P1b on the harness (the
 // always-on simulations are TestGovernorP1aJitterNeverSwitches and
@@ -275,9 +324,12 @@ func hxCombineDrop(a, b hxDropFunc) hxDropFunc {
 }
 
 // TestHarnessGovernorSoak runs P1a (sine jitter 38-95 ms RTT plus 2% loss,
-// 0 switches) and P1b (40 s clean / 8 s 20% loss, <= 2 commits and the
-// ledger never above 2 per 600 s) for 600 s each, gate forced open so
-// every decision is a real commit.
+// 0 switches) and P1b under both schedules (40 s clean / 8 s 20% loss, and
+// 20% loss toggling every 5 s; <= 2 commits and the ledger never above 2
+// per 600 s) for 600 s each, gate forced open so every decision is a real
+// commit. The three rows take ~32 min: run with an explicit Go timeout,
+//
+//	DEVICE_SLOT_HARNESS_SOAK=1 go test ./internal/cli -run TestHarnessGovernorSoak -timeout 40m
 func TestHarnessGovernorSoak(t *testing.T) {
 	if os.Getenv(hxSoakEnv) == "" {
 		t.Skip("set " + hxSoakEnv + "=1 for the 600 s soak rows")
@@ -307,8 +359,18 @@ func TestHarnessGovernorSoak(t *testing.T) {
 				time.Sleep(8 * time.Second)
 			}
 		},
+		// The second P1b schedule: 20% loss toggling every 5 s.
+		"P1b5s": func(r *hxRouter, base hxDropFunc, d time.Duration) {
+			start := time.Now()
+			for time.Since(start) < d {
+				r.setDrop(base)
+				time.Sleep(5 * time.Second)
+				r.setDrop(hxCombineDrop(base, hxDropCounted(4, 20)))
+				time.Sleep(5 * time.Second)
+			}
+		},
 	}
-	for _, row := range []string{"P1a", "P1b"} {
+	for _, row := range []string{"P1a", "P1b", "P1b5s"} {
 		t.Run(row, func(t *testing.T) {
 			sc, _ := hxGovernorScenario("D3", 1)
 			sc.Name = row
@@ -316,11 +378,13 @@ func TestHarnessGovernorSoak(t *testing.T) {
 			sc.Impair = &hxImpairPlan{After: hxImpairOnset, For: soak, Schedule: rows[row]}
 			sc.Window = hxImpairOnset + soak + 6*time.Second
 			r := runHX(t, sc)
-			commits := r.govCount(session.ActCommit)
+			commits := r.pathCount("switched")
+			// The ledger holds voluntary degrades and upgrades only: stall
+			// and severe switches are exempt (est9 §18 D2).
 			var at []int64
-			for _, a := range r.Gov {
-				if a.Kind == session.ActCommit && a.Switch != session.SwitchStall {
-					at = append(at, a.At)
+			for _, e := range r.PathEvents {
+				if e.Ev.Action == "switched" && (e.Ev.Switch == string(session.SwitchDegrade) || e.Ev.Switch == string(session.SwitchUpgrade)) {
+					at = append(at, e.AtNS)
 				}
 			}
 			maxLedger := 0
@@ -344,7 +408,7 @@ func TestHarnessGovernorSoak(t *testing.T) {
 			if row == "P1a" && commits != 0 {
 				t.Errorf("P1a: %d commits under sine jitter + 2%% loss, want 0", commits)
 			}
-			if row == "P1b" && (commits > 2 || maxLedger > 2) {
+			if row != "P1a" && (commits > 2 || maxLedger > 2) {
 				t.Errorf("P1b: %d commits, ledger max %d, want <= 2", commits, maxLedger)
 			}
 		})

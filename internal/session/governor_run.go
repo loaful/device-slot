@@ -214,12 +214,39 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 	if cfg.Interfaces != nil {
 		ifaces = cfg.Interfaces()
 	}
+	// The stall marks (+1.8 s warning, +3.8 s severe) fire on their own
+	// timer: on the 250 ms tick alone they land up to a tick late.
+	stallT := time.NewTimer(time.Hour)
+	stallT.Stop()
+	defer stallT.Stop()
+	media := func(now time.Time) {
+		if cfg.Media == nil {
+			return
+		}
+		lf, owed := cfg.Media()
+		since := stallSince(now, lf, owed, r.activeS.answeredAt())
+		g.MediaStall(since)
+		if since.IsZero() {
+			return
+		}
+		for _, mark := range []time.Duration{govStallWarn, govStallSevere} {
+			if d := since.Add(mark).Sub(now); d > 0 && d < GovEchoInterval {
+				stallT.Reset(d)
+				break
+			}
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return r.report()
 		case <-l.Done():
 			return r.report()
+		case <-stallT.C:
+			now := cfg.Now()
+			media(now)
+			r.apply(ctx, g.Tick(now))
+			continue
 		case <-tick.C:
 		}
 		now := cfg.Now()
@@ -244,10 +271,7 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 		if c := r.candidate(); c != nil {
 			r.probe(ctx, c, r.candS)
 		}
-		if cfg.Media != nil {
-			lf, owed := cfg.Media()
-			g.MediaStall(stallSince(now, lf, owed, r.activeS.answeredAt()))
-		}
+		media(now)
 		n++
 		if cfg.Interfaces != nil && n%govInterfaceTicks == 0 {
 			if cur := cfg.Interfaces(); cur != "" && cur != ifaces {

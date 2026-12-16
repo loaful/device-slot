@@ -721,6 +721,12 @@ func deliverProxyLocals(p *RemoteProxy, rec RawRecord, before func(*proxyLocal))
 	}
 }
 
+// ShedBacklog skips the remote screen to a fresh keyframe (spec §9: a
+// suppressed switch sheds the backlog while the incumbent keeps serving):
+// queued frames are dropped until it arrives, through the same bounded
+// resync a local connection's drop uses.
+func (p *RemoteProxy) ShedBacklog() { markProxyResync(p) }
+
 // markProxyResync asks the current lane for a fresh keyframe after video was
 // dropped for a local connection.
 func markProxyResync(p *RemoteProxy) {

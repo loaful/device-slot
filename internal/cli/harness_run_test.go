@@ -149,6 +149,12 @@ type hxStopPlan struct {
 	SlowActiveEvent time.Duration
 }
 
+// hxPathEvent is one borrow_path event the Caller printed.
+type hxPathEvent struct {
+	AtNS int64
+	Ev   borrowPathEvent
+}
+
 type hxResult struct {
 	Scenario string
 
@@ -185,15 +191,19 @@ type hxResult struct {
 	Crossings                    int // carriers published after the activation (Caller)
 	// Governor rows: the impairment onset (hxNow), every governor action,
 	// and each received frame's arrival and device emit times.
-	ImpairNS      int64
-	CrossNS       int64 // the Caller's first crossing (hxNow)
-	Gov           []hxGovAction
-	FrameArrNS    []int64
-	FrameEmitNS   []int64
-	FrameGen      []string // the stream generation each frame arrived under
-	Captures      int      // distinct scrcpy captures (scids) the device served
-	HelloGens     int      // distinct screen stream generations seen
-	LeaseSurvived bool     // the Caller hold stayed active through the cut
+	ImpairNS    int64
+	CrossNS     int64 // the Caller's first crossing (hxNow)
+	Gov         []hxGovAction
+	FrameArrNS  []int64
+	FrameEmitNS []int64
+	FrameGen    []string // the stream generation each frame arrived under
+	Captures    int      // distinct scrcpy captures (scids) the device served
+	// PathEvents are the Caller's borrow_path events (hxNow at receipt)
+	// and EndedGovernor its borrow_ended governor summary.
+	PathEvents    []hxPathEvent
+	EndedGovernor *borrowGovernorSummary
+	HelloGens     int  // distinct screen stream generations seen
+	LeaseSurvived bool // the Caller hold stayed active through the cut
 	// CutToCaller and CutToHost are the relay bytes delivered toward each
 	// role in the first 2 s of a cut (one-way rows).
 	CutToCaller, CutToHost int64
@@ -663,7 +673,39 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	if err != nil {
 		t.Fatalf("%s: read lend_link: %v", sc.Name, err)
 	}
-	go func() { _, _ = io.Copy(io.Discard, errScan) }()
+	var (
+		pathMu     sync.Mutex
+		pathEvents []hxPathEvent
+		endedGov   *borrowGovernorSummary
+	)
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		for {
+			line, err := errScan.ReadString('\n')
+			if line != "" {
+				var ev struct {
+					Event string `json:"event"`
+					borrowPathEvent
+					Governor *borrowGovernorSummary `json:"governor"`
+				}
+				if json.Unmarshal([]byte(line), &ev) == nil {
+					pathMu.Lock()
+					switch ev.Event {
+					case "borrow_path":
+						ev.borrowPathEvent.Event = ev.Event
+						pathEvents = append(pathEvents, hxPathEvent{AtNS: hxNow(), Ev: ev.borrowPathEvent})
+					case "borrow_ended":
+						endedGov = ev.Governor
+					}
+					pathMu.Unlock()
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	var linkEv lendLinkEvent
 	if err := json.Unmarshal([]byte(linkLine), &linkEv); err != nil || linkEv.DirectURL == "" {
 		t.Fatalf("%s: bad lend_link %q: %v", sc.Name, linkLine, err)
@@ -1161,6 +1203,13 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		}
 	}
 	res.CallerExitCode, _ = join("Caller borrow", borrowDone)
+	select {
+	case <-stderrDone:
+	case <-time.After(5 * time.Second):
+	}
+	pathMu.Lock()
+	res.PathEvents, res.EndedGovernor = pathEvents, endedGov
+	pathMu.Unlock()
 	var ownerJoined bool
 	res.OwnerExitCode, ownerJoined = join("Owner lend accept", ownerDone)
 	workWG.Wait()

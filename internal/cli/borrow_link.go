@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/loaful/device-slot/internal/lend"
@@ -121,6 +123,86 @@ type callerGovernorInputs struct {
 	Media      func() (time.Time, bool)
 	InputAck   func() (time.Duration, int)
 	Interfaces func() string
+	// Tally reports and counts the governor's decisions (nil: none).
+	Tally *governorTally
+}
+
+// borrowPathEvent is one governed path decision on stderr (zero-secret:
+// path classes and closed enums only). A refused switch leaves the
+// current path serving; refused counts the lease's refusals by reason.
+type borrowPathEvent struct {
+	Event   string         `json:"event"` // "borrow_path"
+	LeaseID string         `json:"lease_id"`
+	Action  string         `json:"action"` // "switched" or "refused"
+	Switch  string         `json:"switch"` // degrade, upgrade, stall, severe
+	Path    string         `json:"path"`   // the path switched to, or the refused target
+	Reason  string         `json:"reason,omitempty"`
+	Refused map[string]int `json:"refused,omitempty"`
+}
+
+// borrowGovernorSummary is the lease's governed decisions on borrow_ended.
+type borrowGovernorSummary struct {
+	Switched map[string]int `json:"switched,omitempty"`
+	Refused  map[string]int `json:"refused,omitempty"`
+}
+
+// governorTally reports each governed crossing and refusal as a
+// borrow_path event, counts them for borrow_ended, and sheds the screen
+// backlog when a degrade is refused (spec §9: suppressed switches are
+// reported, backlog is shed, and monitoring continues).
+type governorTally struct {
+	leaseID string
+	emit    func(any)
+	shed    func()
+
+	mu       sync.Mutex
+	switched map[string]int
+	refused  map[string]int
+}
+
+func newGovernorTally(leaseID string, emit func(any), shed func()) *governorTally {
+	return &governorTally{leaseID: leaseID, emit: emit, shed: shed, switched: map[string]int{}, refused: map[string]int{}}
+}
+
+func (t *governorTally) onAction(a session.Action) {
+	if t == nil || a.Kind != session.ActSuppressed {
+		return
+	}
+	t.mu.Lock()
+	t.refused[string(a.Reason)]++
+	counts := maps.Clone(t.refused)
+	t.mu.Unlock()
+	if a.Switch != session.SwitchUpgrade && t.shed != nil {
+		t.shed() // the bad path keeps serving: skip its backlog
+	}
+	if t.emit != nil {
+		t.emit(borrowPathEvent{Event: "borrow_path", LeaseID: t.leaseID, Action: "refused", Switch: string(a.Switch), Path: string(a.Path), Reason: string(a.Reason), Refused: counts})
+	}
+}
+
+func (t *governorTally) onSwitch(kind session.SwitchKind, path tunnel.PathKind, _ time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.switched[string(kind)]++
+	t.mu.Unlock()
+	if t.emit != nil {
+		t.emit(borrowPathEvent{Event: "borrow_path", LeaseID: t.leaseID, Action: "switched", Switch: string(kind), Path: string(path)})
+	}
+}
+
+// summary is nil when the governor decided nothing.
+func (t *governorTally) summary() *borrowGovernorSummary {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.switched) == 0 && len(t.refused) == 0 {
+		return nil
+	}
+	return &borrowGovernorSummary{Switched: maps.Clone(t.switched), Refused: maps.Clone(t.refused)}
 }
 
 // startCallerGovernor runs the Caller's governor over l for the lease.
@@ -141,8 +223,14 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 			InputAck:       in.InputAck,
 			UpgradeOnStart: upgrade,
 			Interfaces:     in.Interfaces,
-			OnAction:       governorObserver,
-			OnBin:          governorBinObserver,
+			OnAction: func(a session.Action) {
+				in.Tally.onAction(a)
+				if governorObserver != nil {
+					governorObserver(a)
+				}
+			},
+			OnSwitch: in.Tally.onSwitch,
+			OnBin:    governorBinObserver,
 		})
 	}()
 	return out
