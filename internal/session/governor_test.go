@@ -94,7 +94,8 @@ func TestGovernorBadBinThresholds(t *testing.T) {
 		{"rtt below 180 ms", Bin{MedianRTT: ms(179)}, false},
 		{"rtt at 180 ms", Bin{MedianRTT: ms(180)}, true},
 		{"2 slow inputs", Bin{MedianRTT: ms(20), Inputs: 2, InputAck: ms(400)}, false},
-		{"3 inputs at 200 ms", Bin{MedianRTT: ms(20), Inputs: 3, InputAck: ms(200)}, true},
+		{"3 inputs at 200 ms, ctl confirms", Bin{MedianRTT: ms(100), Inputs: 3, InputAck: ms(200)}, true},
+		{"3 inputs at 200 ms, slow device", Bin{MedianRTT: ms(20), Inputs: 3, InputAck: ms(200)}, false},
 	}
 	for _, c := range cases {
 		c.b.At = at(1)
@@ -734,4 +735,50 @@ func TestGovernorTrialsRunOnEveryImprovableTier(t *testing.T) {
 			t.Fatalf("no direct trial after the degrade (first %ds %q)", sec, p)
 		}
 	})
+}
+
+// The severe RTT reads QUIC's smoothed RTT (spec §9: srtt >= 1 s for
+// 2 s): echoes the ctl lane answers under the miss bound cannot hide a
+// sustained 1 s path RTT (codex S3-6).
+func TestGovernorSevereRTTReadsTheSmoothedRTT(t *testing.T) {
+	slow := func(sec int) Bin {
+		if sec < 10 {
+			return Bin{MedianRTT: ms(10), LossValid: true}
+		}
+		return Bin{MedianRTT: ms(300), SRTT: ms(1100), LossValid: true}
+	}
+	s := newGovSim(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: leasePaths, SiblingCapture: true},
+		map[tunnel.PathKind]pathProfile{tunnel.PathDirectLAN: slow, tunnel.PathRelay: steady(ms(250), 0)})
+	s.run(16)
+	cm := s.commits()
+	if len(cm) != 1 || cm[0].Switch != SwitchSevere {
+		t.Fatalf("commits = %+v, want one severe (srtt 1.1 s; relay is no comparative gain)", cm)
+	}
+}
+
+// The input arm (spec §9): >= 3 discrete inputs with a >= 200 ms median
+// executed ack make a bad bin only while the ctl echoes confirm the
+// network carries the delay; a slow device on a healthy path never
+// degrades (codex S3-6).
+func TestGovernorInputArmNeedsCtlCorroboration(t *testing.T) {
+	run := func(echo time.Duration) *govSim {
+		p := func(sec int) Bin {
+			if sec < 10 {
+				return Bin{MedianRTT: ms(80), LossValid: true}
+			}
+			return Bin{MedianRTT: echo, LossValid: true, InputAck: ms(260), Inputs: 5}
+		}
+		s := newGovSim(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: leasePaths, SiblingCapture: true},
+			map[tunnel.PathKind]pathProfile{tunnel.PathDirectLAN: p, tunnel.PathRelay: steady(ms(40), 0)})
+		s.run(20)
+		return s
+	}
+	if s := run(ms(85)); s.count(ActStartCandidate) != 0 {
+		t.Fatalf("slow device on a healthy path: %d candidates, want 0", s.count(ActStartCandidate))
+	}
+	// 140 ms echoes on an 80 ms baseline: under every RTT arm (180 ms,
+	// 2x baseline), so only the corroborated input arm makes the bins bad.
+	if s := run(ms(140)); s.count(ActStartCandidate) == 0 {
+		t.Fatal("network-delayed inputs: no degrade candidate")
+	}
 }

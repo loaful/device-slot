@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,7 +95,8 @@ type RemoteProxy struct {
 	muxMu       sync.Mutex
 	nextReq     uint64
 	waits       map[uint64]proxyWait
-	lastAckAt   time.Time // the last Host ack of any request (a receipt)
+	lastAckAt   time.Time       // the last Host ack of any request (a receipt)
+	inputLat    []time.Duration // discrete input -> executed ack since InputAcks
 	shotNonce   uint64
 	shotFrames  chan RawRecord
 	shotDone    chan AckMessage
@@ -105,9 +107,29 @@ type RemoteProxy struct {
 
 // proxyWait is one request written to the lane whose ack is owed.
 type proxyWait struct {
-	ch  chan AckMessage
-	gen uint64
-	at  time.Time // when the request was written
+	ch       chan AckMessage
+	gen      uint64
+	at       time.Time // when the request was written
+	discrete bool      // a DOWN/UP/CANCEL touch, a key or a text input
+}
+
+// proxyInputLatCap bounds the discrete input latencies kept between two
+// InputAcks reads.
+const proxyInputLatCap = 64
+
+// discreteInput reports a discrete input (spec §9: DOWN/UP/CANCEL/KEY/
+// TEXT); MOVE and SCROLL acks are cumulative and never count.
+func discreteInput(in *InputMessage) bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case "touch":
+		return in.Action != "move"
+	case "key", "text":
+		return true
+	}
+	return false
 }
 
 // proxyLocal is one local screen.sock connection.
@@ -851,6 +873,9 @@ func dispatchProxyAck(p *RemoteProxy, ack AckMessage) {
 		if w, ok := p.waits[key]; ok {
 			delete(p.waits, key)
 			ch = w.ch
+			if w.discrete && ack.OK && !ack.Interrupted && len(p.inputLat) < proxyInputLatCap {
+				p.inputLat = append(p.inputLat, p.lastAckAt.Sub(w.at))
+			}
 		} else if ack.EchoNonce != 0 && p.shotDone != nil && p.shotNonce == ack.EchoNonce {
 			ch = p.shotDone
 			p.shotNonce, p.shotFrames, p.shotDone = 0, nil, nil
@@ -1026,7 +1051,7 @@ func sendProxyRequest(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, ctrl 
 	p.muxMu.Lock()
 	p.nextReq++
 	key := p.nextReq
-	p.waits[key] = proxyWait{ch: ch, gen: gen, at: p.nowFn()}
+	p.waits[key] = proxyWait{ch: ch, gen: gen, at: p.nowFn(), discrete: ctrl == nil && discreteInput(in)}
 	p.muxMu.Unlock()
 
 	var (
@@ -1702,6 +1727,20 @@ func (p *RemoteProxy) NoteHostSent(gen uint32, seq uint64) {
 	if p.lane != nil && p.lane.Gen == gen && seq > p.hostSent {
 		p.hostSent = seq
 	}
+}
+
+// InputAcks feeds the governor's input arm (spec §9): the median discrete
+// input -> executed ack latency and the count since the last call.
+func (p *RemoteProxy) InputAcks() (time.Duration, int) {
+	p.muxMu.Lock()
+	lat := p.inputLat
+	p.inputLat = nil
+	p.muxMu.Unlock()
+	if len(lat) == 0 {
+		return 0, 0
+	}
+	slices.Sort(lat)
+	return lat[len(lat)/2], len(lat)
 }
 
 // Media feeds the media-stall clock (spec §9): the time of the last

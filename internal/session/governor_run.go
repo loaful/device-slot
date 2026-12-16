@@ -124,7 +124,7 @@ func stallSince(now, lastFrame time.Time, owed bool, lastEcho time.Time) time.Ti
 
 // bin closes the current bin of c.
 func (e *echoSampler) bin(at time.Time, st tunnel.PathStats) Bin {
-	var rtts []time.Duration
+	var rtts, late []time.Duration
 	misses := 0
 	e.mu.Lock()
 	keep := e.probes[:0]
@@ -134,6 +134,12 @@ func (e *echoSampler) bin(at time.Time, st tunnel.PathStats) Bin {
 			rtts = append(rtts, p.rtt)
 		case p.done || at.Sub(p.sent) > GovEchoMiss:
 			misses++ // failed, late, or unanswered past the miss bound
+			// Its delay: the late answer's RTT, else its age (a bound).
+			d := at.Sub(p.sent)
+			if p.done && p.ok {
+				d = p.rtt
+			}
+			late = append(late, max(GovEchoMiss, d))
 		default:
 			keep = append(keep, p) // still young: the next bin
 		}
@@ -147,10 +153,14 @@ func (e *echoSampler) bin(at time.Time, st tunnel.PathStats) Bin {
 		slices.Sort(rtts)
 		b.MedianRTT = rtts[len(rtts)/2]
 	} else if sent > 0 {
-		b.MedianRTT = GovEchoMiss // every echo late: at least the miss bound
+		// Every echo late: their median delay, so a path whose echoes all
+		// take over 1 s can meet the severe RTT (codex S3-6).
+		slices.Sort(late)
+		b.MedianRTT = late[len(late)/2]
 	}
 	switch {
 	case st.OK:
+		b.SRTT = st.SmoothedRTT
 		if e.have {
 			// Per direction, the worse one: the Caller sends mostly
 			// ack-only packets, which QUIC never declares lost, so its own

@@ -103,6 +103,9 @@ type Bin struct {
 	// Inputs discrete inputs in the bin.
 	InputAck time.Duration
 	Inputs   int
+	// SRTT is the carrier's QUIC smoothed RTT at the bin's close (zero on
+	// relay, whose severe RTT is the ctl echo median).
+	SRTT time.Duration
 }
 
 // LossFraction derives one bin's QUIC loss from two stats snapshots:
@@ -376,12 +379,25 @@ func (g *Governor) bad(b Bin) bool {
 		return true
 	case base > 0 && b.MedianRTT >= max(govBaselineFloor, 2*base):
 		return true
-	case b.Inputs >= govBadInputMin && b.InputAck >= govBadInputAck:
+	case b.Inputs >= govBadInputMin && b.InputAck >= govBadInputAck && 2*b.MedianRTT >= b.InputAck:
+		// Slow discrete inputs count only while the same second's ctl
+		// echoes confirm the network carries at least half the delay: a
+		// slow device on a healthy path is never a bad bin (codex S3-6).
 		return true
 	case g.stalledFor(b.At) >= govStallWarn:
 		return true
 	}
 	return false
+}
+
+// severeRTT is the bin's RTT for the severe predicate (spec §9: srtt >=
+// 1 s for 2 s): QUIC's smoothed RTT on a direct or TURN carrier, the ctl
+// echo median on relay.
+func (b Bin) severeRTT() time.Duration {
+	if b.SRTT > 0 {
+		return b.SRTT
+	}
+	return b.MedianRTT
 }
 
 // Valid reports a bin that resolved at least one echo.
@@ -419,7 +435,7 @@ func (g *Governor) observeActive(b Bin) {
 		}
 		g.healthy = g.healthy[cut:]
 	}
-	if b.MedianRTT >= govSevereRTT {
+	if b.severeRTT() >= govSevereRTT {
 		g.severeRT++
 	} else {
 		g.severeRT = 0

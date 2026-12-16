@@ -32,3 +32,23 @@ func TestEchoSamplerCountsEachEchoOnceAcrossBins(t *testing.T) {
 		t.Fatalf("bin 3 = %+v, want invalid (only a young echo)", b)
 	}
 }
+
+// A bin whose echoes are all late carries their median delay (not the
+// 500 ms miss bound), and a QUIC carrier's bin carries its smoothed RTT
+// (codex S3-6).
+func TestEchoSamplerCarriesLateDelayAndSmoothedRTT(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	e := &echoSampler{}
+	for i := 0; i < 3; i++ {
+		p := e.start(t0.Add(time.Duration(i) * 10 * time.Millisecond))
+		e.finish(p, 1200*time.Millisecond, true)
+	}
+	e.start(t0) // unanswered, 1.5 s old at the close
+	b := e.bin(t0.Add(1500*time.Millisecond), tunnel.PathStats{OK: true, SmoothedRTT: 1100 * time.Millisecond})
+	if b.Misses != 4 || b.MedianRTT < 1200*time.Millisecond {
+		t.Fatalf("bin = %+v, want 4 late echoes with a median delay >= 1.2 s", b)
+	}
+	if b.SRTT != 1100*time.Millisecond {
+		t.Fatalf("bin SRTT = %v, want the carrier's smoothed RTT", b.SRTT)
+	}
+}

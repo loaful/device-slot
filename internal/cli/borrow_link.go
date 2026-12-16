@@ -114,9 +114,17 @@ func governedPaths(mode lend.TransportMode, haveDirect bool) []tunnel.PathKind {
 // voluntary cross-tier cuts are refused and counted. Tests set it.
 var governorSiblingCapture = false
 
-// startCallerGovernor runs the Caller's governor over l for the lease;
-// stall is the screen proxy's media-stall clock (nil without a screen).
-func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, stall func() (time.Time, bool), ifaces func() string) <-chan session.GovernorReport {
+// callerGovernorInputs are the governor's lease-local signals: the screen
+// proxy's media-stall clock and discrete input latencies (nil without a
+// screen) and the local interface digest (nil without a direct provider).
+type callerGovernorInputs struct {
+	Media      func() (time.Time, bool)
+	InputAck   func() (time.Duration, int)
+	Interfaces func() string
+}
+
+// startCallerGovernor runs the Caller's governor over l for the lease.
+func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, in callerGovernorInputs) <-chan session.GovernorReport {
 	out := make(chan session.GovernorReport, 1)
 	paths := governedPaths(mode, haveDirect)
 	if len(paths) < 2 {
@@ -129,9 +137,10 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 		out <- session.RunGovernor(ctx, l, session.GovernorRun{
 			Paths:          paths,
 			SiblingCapture: governorSiblingCapture,
-			Media:          stall,
+			Media:          in.Media,
+			InputAck:       in.InputAck,
 			UpgradeOnStart: upgrade,
-			Interfaces:     ifaces,
+			Interfaces:     in.Interfaces,
 			OnAction:       governorObserver,
 			OnBin:          governorBinObserver,
 		})
