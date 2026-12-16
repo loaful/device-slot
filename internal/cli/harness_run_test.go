@@ -94,6 +94,9 @@ type hxImpairPlan struct {
 	Drop       hxDropFunc
 	Extra      time.Duration
 	Reorder    *hxReorder
+	// Schedule, when set, drives the impairment itself for For (soak
+	// rows): it may set the router's drop, extra delay and reorder.
+	Schedule func(r *hxRouter, base hxDropFunc, d time.Duration)
 }
 
 // hxGovAction is one governor action seen in a run (hxNow clock).
@@ -187,8 +190,10 @@ type hxResult struct {
 	Gov           []hxGovAction
 	FrameArrNS    []int64
 	FrameEmitNS   []int64
-	HelloGens     int  // distinct screen stream generations seen
-	LeaseSurvived bool // the Caller hold stayed active through the cut
+	FrameGen      []string // the stream generation each frame arrived under
+	Captures      int      // distinct scrcpy captures (scids) the device served
+	HelloGens     int      // distinct screen stream generations seen
+	LeaseSurvived bool     // the Caller hold stayed active through the cut
 	// CutToCaller and CutToHost are the relay bytes delivered toward each
 	// role in the first 2 s of a cut (one-way rows).
 	CutToCaller, CutToHost int64
@@ -727,6 +732,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		deliveries []hxDelivery
 		frameArrNS []int64
 		frameEmit  []int64
+		frameGen   []string
 		// freshNS is the first frame after the restore that the device
 		// emitted after the restore under the generation current at its
 		// receipt; probeNS is when the frame executing the post-restore
@@ -857,6 +863,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						} else {
 							frameEmit = append(frameEmit, 0)
 						}
+						frameGen = append(frameGen, hello.StreamGen)
 						if vf.Flags&screen.FlagVideoKeyFrame != 0 {
 							keyGens[hello.StreamGen] = true
 						}
@@ -913,6 +920,13 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					defer cutWG.Done()
 					time.Sleep(sc.Impair.After)
 					impairNS.Store(hxNow())
+					if sc.Impair.Schedule != nil {
+						sc.Impair.Schedule(router, sc.Drop, sc.Impair.For)
+						router.setDrop(sc.Drop)
+						router.extra.Store(0)
+						router.reorder.Store(nil)
+						return
+					}
 					base, extra := sc.Drop, sc.Impair.Drop
 					router.setDrop(func(r *hxRouter, dir hxDir, p []byte) bool {
 						return base != nil && base(r, dir, p) || extra != nil && extra(r, dir, p)
@@ -1212,6 +1226,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	// callerMu is held here (result assembly).
 	res.FrameArrNS = append([]int64(nil), frameArrNS...)
 	res.FrameEmitNS = append([]int64(nil), frameEmit...)
+	res.FrameGen = append([]string(nil), frameGen...)
+	dev.mu.Lock()
+	res.Captures = len(dev.accepts)
+	dev.mu.Unlock()
 	res.UDPSent = router.sent[0].Load() + router.sent[1].Load()
 	if c := cutNS.Load(); c != 0 {
 		res.ChannelsAfterCut = hb.proxy.channelsAfter(c)

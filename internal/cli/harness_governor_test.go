@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"math"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,10 +102,18 @@ func (r hxResult) govCount(kind session.ActionKind) int {
 	return n
 }
 
-// freshAfter is the arrival of the first frame the device emitted after ns.
+// freshAfter is the arrival of the first frame the device emitted after
+// ns under a stream generation other than the one serving at ns (a
+// crossing reattaches the screen under a new generation; codex S2-10).
 func (r hxResult) freshAfter(ns int64) int64 {
+	old := ""
+	for i, a := range r.FrameArrNS {
+		if a <= ns {
+			old = r.FrameGen[i]
+		}
+	}
 	for i, e := range r.FrameEmitNS {
-		if e > ns {
+		if e > ns && r.FrameGen[i] != old {
 			return r.FrameArrNS[i]
 		}
 	}
@@ -121,7 +131,7 @@ func TestHarnessGovernorRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | shells after | owner cause |\n|---|---|---|---|---|---|---|---|---|")
+	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | captures | owner cause |\n|---|---|---|---|---|---|---|---|---|")
 	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1open"}
 	for _, row := range rows {
 		t.Run(row, func(t *testing.T) {
@@ -149,9 +159,9 @@ func TestHarnessGovernorRows(t *testing.T) {
 				if decided && decision.Kind == session.ActCommit {
 					fresh = hxSince(onset, r.freshAfter(decision.At))
 				}
-				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %d/%d | %s |", row, r.Path,
+				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %d | %s |", row, r.Path,
 					hxMS(hxSince(onset, start.At)), hxMS(hxSince(onset, decision.At)), desc, r.Crossings,
-					hxMS(fresh), r.PostShellOK, r.PostShellTried, r.OwnerCause))
+					hxMS(fresh), r.Captures, r.OwnerCause))
 				for _, p := range hxGovernorProblems(row, sc, r, onset, start, decision, decided) {
 					t.Error(p)
 				}
@@ -221,6 +231,11 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if d := hxSince(onset, r.freshAfter(r.CrossNS)); r.freshAfter(r.CrossNS) == 0 || d > 5500*time.Millisecond {
 			add("first fresh frame %v after onset, want by +5.5 s", d)
 		}
+		// Hard cross-tier recovery with the gate closed restarts the
+		// capture under the target (relay) cap: a second scrcpy capture.
+		if r.Captures != 2 {
+			add("scrcpy captures = %d, want 2 (a restart under the relay cap)", r.Captures)
+		}
 	case "U1":
 		if r.Path != string(tunnel.PathRelay) || r.Crossings != 0 || commits != 0 {
 			add("want relay serving throughout: path %q, %d crossings, %d commits", r.Path, r.Crossings, commits)
@@ -246,3 +261,84 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 
 // hxGovTick is the governor's evaluation cadence (one echo interval).
 const hxGovTick = session.GovEchoInterval
+
+// hxSoakEnv opts into the 600 s soak rows P1a/P1b on the harness (the
+// always-on simulations are TestGovernorP1aJitterNeverSwitches and
+// TestGovernorP1bFlappingStaysInTheLedger in internal/session).
+const hxSoakEnv = "DEVICE_SLOT_HARNESS_SOAK"
+
+func hxCombineDrop(a, b hxDropFunc) hxDropFunc {
+	return func(r *hxRouter, dir hxDir, p []byte) bool {
+		return a != nil && a(r, dir, p) || b != nil && b(r, dir, p)
+	}
+}
+
+// TestHarnessGovernorSoak runs P1a (sine jitter 38-95 ms RTT plus 2% loss,
+// 0 switches) and P1b (40 s clean / 8 s 20% loss, <= 2 commits and the
+// ledger never above 2 per 600 s) for 600 s each, gate forced open so
+// every decision is a real commit.
+func TestHarnessGovernorSoak(t *testing.T) {
+	if os.Getenv(hxSoakEnv) == "" {
+		t.Skip("set " + hxSoakEnv + "=1 for the 600 s soak rows")
+	}
+	const soak = 600 * time.Second
+	rows := map[string]func(r *hxRouter, base hxDropFunc, d time.Duration){
+		"P1a": func(r *hxRouter, base hxDropFunc, d time.Duration) {
+			r.setDrop(hxCombineDrop(base, hxDropRandom(0.02, 7)))
+			start := time.Now()
+			for time.Since(start) < d {
+				// RTT 38-95 ms: one-way extra 19-47.5 ms over a 20 s sine.
+				ph := 2 * math.Pi * float64(time.Since(start)) / float64(20*time.Second)
+				r.extra.Store(int64(time.Duration(33.25e6 + 14.25e6*math.Sin(ph))))
+				time.Sleep(100 * time.Millisecond)
+			}
+		},
+		"P1b": func(r *hxRouter, base hxDropFunc, d time.Duration) {
+			start := time.Now()
+			for time.Since(start) < d {
+				r.setDrop(base)
+				time.Sleep(40 * time.Second)
+				r.setDrop(hxCombineDrop(base, hxDropCounted(4, 20)))
+				time.Sleep(8 * time.Second)
+			}
+		},
+	}
+	for _, row := range []string{"P1a", "P1b"} {
+		t.Run(row, func(t *testing.T) {
+			sc, _ := hxGovernorScenario("D3", 1)
+			sc.Name = row
+			sc.SiblingCapture = true
+			sc.Impair = &hxImpairPlan{After: hxImpairOnset, For: soak, Schedule: rows[row]}
+			sc.Window = hxImpairOnset + soak + 6*time.Second
+			r := runHX(t, sc)
+			commits := r.govCount(session.ActCommit)
+			var at []int64
+			for _, a := range r.Gov {
+				if a.Kind == session.ActCommit && a.Switch != session.SwitchStall {
+					at = append(at, a.At)
+				}
+			}
+			maxLedger := 0
+			for i := range at {
+				n := 0
+				for j := range at {
+					if at[j] <= at[i] && at[i]-at[j] < int64(600*time.Second) {
+						n++
+					}
+				}
+				maxLedger = max(maxLedger, n)
+			}
+			hxReport(t, fmt.Sprintf("| %s soak | %s | commits %d | ledger max %d | crossings %d | candidates %d | owner cause %s |",
+				row, r.Path, commits, maxLedger, r.Crossings, r.govCount(session.ActStartCandidate), r.OwnerCause))
+			if !r.Committed || r.OwnerCause != lend.CauseCallerReleased {
+				t.Fatalf("%s: lease did not survive (caller err %q, owner cause %q)", row, r.CallerErr, r.OwnerCause)
+			}
+			if row == "P1a" && commits != 0 {
+				t.Errorf("P1a: %d commits under sine jitter + 2%% loss, want 0", commits)
+			}
+			if row == "P1b" && (commits > 2 || maxLedger > 2) {
+				t.Errorf("P1b: %d commits, ledger max %d, want <= 2", commits, maxLedger)
+			}
+		})
+	}
+}

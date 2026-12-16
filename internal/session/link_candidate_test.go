@@ -259,3 +259,75 @@ func TestLinkFatalCandidateFailureEndsTheLease(t *testing.T) {
 		t.Fatalf("cause = %q, want path_negotiation_lost", c)
 	}
 }
+
+// A recovery round whose lost carrier was replaced by a governed candidate
+// ends at its next check even while that candidate is lost in turn: the
+// stale round neither dials again nor reads its own cancelled window as
+// the lease's (which would end the lease liveness_lost while the
+// candidate's own recovery runs).
+func TestLinkStaleRecoveryEndsOnceACandidateReplacedItsCarrier(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	var calls atomic.Int32
+	started := [3]chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	release1, release2 := make(chan struct{}), make(chan struct{})
+	f.callerRecover = func(next session.RecoverFunc) session.RecoverFunc {
+		return func(ctx context.Context, r session.Round) (session.Carrier, error) {
+			n := calls.Add(1)
+			if n <= 3 {
+				close(started[n-1])
+			}
+			switch n {
+			case 1:
+				// A dial slow to honor its cancelled round.
+				select {
+				case <-release1:
+				case <-time.After(15 * time.Second):
+				}
+				return nil, errors.New("unreachable")
+			case 2:
+				select {
+				case <-release2:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return next(ctx, r)
+		}
+	}
+	caller, host := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	a := caller.Current()
+	b, err := caller.PrepareCandidate(ctx, tunnel.PathRelay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.DeclareLivenessLost()
+	f.firstHost.DeclareLivenessLost()
+	<-started[0] // the round for a is dialing
+	if err := caller.Switch(ctx, a, b); err != nil {
+		t.Fatalf("switch after loss: %v", err)
+	}
+	waitEpoch(t, host, 2, 5*time.Second)
+	hb := host.Current()
+	b.DeclareLivenessLost()
+	hb.DeclareLivenessLost()
+	<-started[1] // b's own round is dialing
+	close(release1)
+	select {
+	case <-started[2]:
+		t.Fatal("the stale round for the replaced carrier dialed again while the candidate's own recovery ran")
+	case <-time.After(time.Second):
+	}
+	close(release2)
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-caller.Done():
+		t.Fatalf("the stale round ended the lease: %s", caller.CloseReport().Cause)
+	default:
+	}
+	waitEpoch(t, caller, 3, 10*time.Second)
+	waitEpoch(t, host, 3, 5*time.Second)
+	roundTrip(t, caller, host, "epoch-3")
+}
