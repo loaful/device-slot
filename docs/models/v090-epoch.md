@@ -75,7 +75,7 @@ Invariants:
 | Guard (constant) | Code | Removed: counterexample (actions) |
 | --- | --- | --- |
 | `GFreeze`: the Caller freezes old delivery before sending Commit | pending: the voluntary switch is the S3 governor. In recovery the old carrier is already dead, so there is nothing to freeze | `CallerBeginSwitch, HostValidateCommit, HostPublish`: the Caller still delivers epoch 1 while the Host serves epoch 2 |
-| `GJoin`: the Host joins old-epoch writers before it publishes | `Gate.SealAdmission` plus permit join (`internal/session/gate.go`) | same three steps: an old-epoch writer is still in flight when epoch 2 is published |
+| `GJoin`: the Host joins old-epoch writers before it publishes | `Link.retireWork` resets a lost carrier's streams and cancels their context, and `Link.joinLost` joins every handler before each Host recovery round, so no Commit for the next epoch is accepted while one runs (`internal/session/epochwork.go`, `internal/session/link.go`); typed stream headers carry the carrier's epoch and the dispatcher checks it; witness `TestLinkHostJoinsLostCarrierHandlersBeforeTheNextEpoch` | same three steps: an old-epoch writer is still in flight when epoch 2 is published |
 | `GRecoverySeal`: the Host seals active data when it enters recovery | a dead carrier ends its own data mux; `Link.OpenStream` refuses with retryable `reconnecting` until a carrier is installed (`internal/session/link.go`); witness `TestLinkOpenDuringRecoveryFailsPromptlyRetryable` | `Cut, HostDetectLoss`: a recovering Host still admits payload |
 | `GFloor`: accept `Commit(e)` only for `e > h` | `Link.guardCommit` (`internal/session/link.go`) | `CallerBeginSwitch, HostValidateCommit, CallerResendCommit, HostPublish, CallerAck, CallerBeginSwitch, HostValidateCommit, HostPublish, CallerAck, HostValidateCommit, HostPublish`: a late retransmit of `Commit(2)` reinstalls a burned epoch |
 | `GStopRecheck`: the Host rechecks Stop under the gate before it publishes | `Admit` (`gate.Stopped`) in `guardCommit` and again in `install`; witness `TestLinkStopBetweenGuardAndPublish` | `CallerBeginSwitch, HostValidateCommit, OwnerStop, HostPublishAfterStop`: an epoch validated before Stop is published after it |
@@ -98,12 +98,21 @@ CallerAck`.
 
 ## RecoveryGen.tla: the recovery generation both sides dial
 
-A side moves to `rgen + 1` only after a recovery Commit/CommitAck succeeded on
-the paired ctl. The Host's Ack stays unconfirmed until the Caller's
+A side moves to `r + 1`, where `r` is the rgen the pair was found on, only
+after a recovery Commit/CommitAck succeeded on the paired ctl (the model's
+`hR = paired.r + 1`). The Host's Ack stays unconfirmed until the Caller's
 `commit_confirm` arrives, and while it is unconfirmed the Host dials both
-`rgen - 1` and `rgen`. Code: `Round.RGens` and the `CommitConfirmed` wait in
-`internal/session/link.go`, and `commit_confirm` in `internal/tunnel/mux.go`.
-The invariant `Intersect` says the two dial sets always share an rgen.
+`rgen - 1` and `rgen`. Code: the carrier records its paired rgen
+(`Session.SetPairedRGen`, set by `RelayRecovery` and `DirectRecovery`),
+`Link.install` sets `rgen = paired + 1`, and `Round.RGens` plus the
+`CommitConfirmed` wait are in `internal/session/link.go`; `commit_confirm`
+is in `internal/tunnel/mux.go`. The invariant `Intersect` says the two dial
+sets always share an rgen.
+
+An earlier build incremented `rgen` on every accept regardless of the pair.
+codex-02 (S2-1) executed the split the model rules out: two lost acks in a
+row left the Host two generations ahead. `TestLinkRecoversAfterTwoLostAcks`
+fails with that increment and passes with the paired rgen.
 
 | Config | Guard removed | Counterexample |
 | --- | --- | --- |
