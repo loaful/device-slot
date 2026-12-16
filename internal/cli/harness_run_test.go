@@ -123,6 +123,7 @@ type hxGovAction struct {
 	Path   tunnel.PathKind
 	Switch session.SwitchKind
 	Reason session.Suppression
+	Glitch time.Duration // the governor's predicted picture gap (spec §12)
 }
 
 // hxCutPlan blackholes the broker path and the UDP fabric After the first
@@ -544,7 +545,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	var gov []hxGovAction
 	governorObserver = func(a session.Action) {
 		govMu.Lock()
-		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason})
+		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason, Glitch: a.Glitch})
 		govMu.Unlock()
 	}
 	governorSiblingCapture = sc.SiblingCapture

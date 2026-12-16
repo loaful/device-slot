@@ -121,6 +121,7 @@ var governorSiblingCapture = false
 // screen) and the local interface digest (nil without a direct provider).
 type callerGovernorInputs struct {
 	Media      func() (time.Time, bool)
+	KeySerial  func() time.Duration
 	InputAck   func() (time.Duration, int)
 	Interfaces func() string
 	// Tally reports and counts the governor's decisions (nil: none).
@@ -133,17 +134,21 @@ type callerGovernorInputs struct {
 type borrowPathEvent struct {
 	Event   string         `json:"event"` // "borrow_path"
 	LeaseID string         `json:"lease_id"`
-	Action  string         `json:"action"` // "switched" or "refused"
+	Action  string         `json:"action"` // "switched", "refused", or "deferred" (glitch_budget)
 	Switch  string         `json:"switch"` // degrade, upgrade, stall, severe
 	Path    string         `json:"path"`   // the path switched to, or the refused target
 	Reason  string         `json:"reason,omitempty"`
 	Refused map[string]int `json:"refused,omitempty"`
+	// Deferred counts the lease's glitch-budget deferrals (spec §12): the
+	// cut waits, warm, for a picture gap within 250 ms.
+	Deferred int `json:"deferred,omitempty"`
 }
 
 // borrowGovernorSummary is the lease's governed decisions on borrow_ended.
 type borrowGovernorSummary struct {
 	Switched map[string]int `json:"switched,omitempty"`
 	Refused  map[string]int `json:"refused,omitempty"`
+	Deferred int            `json:"deferred,omitempty"`
 }
 
 // governorTally reports each governed crossing and refusal as a
@@ -158,6 +163,7 @@ type governorTally struct {
 	mu       sync.Mutex
 	switched map[string]int
 	refused  map[string]int
+	deferred int
 }
 
 func newGovernorTally(leaseID string, emit func(any), shed func()) *governorTally {
@@ -166,6 +172,19 @@ func newGovernorTally(leaseID string, emit func(any), shed func()) *governorTall
 
 func (t *governorTally) onAction(a session.Action) {
 	if t == nil || a.Kind != session.ActSuppressed {
+		return
+	}
+	if a.Reason == session.SuppressGlitchBudget {
+		t.mu.Lock()
+		t.deferred++
+		n := t.deferred
+		t.mu.Unlock()
+		if a.Switch != session.SwitchUpgrade && t.shed != nil {
+			t.shed() // the bad path keeps serving: skip its backlog
+		}
+		if t.emit != nil {
+			t.emit(borrowPathEvent{Event: "borrow_path", LeaseID: t.leaseID, Action: "deferred", Switch: string(a.Switch), Path: string(a.Path), Reason: string(a.Reason), Deferred: n})
+		}
 		return
 	}
 	t.mu.Lock()
@@ -199,10 +218,10 @@ func (t *governorTally) summary() *borrowGovernorSummary {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.switched) == 0 && len(t.refused) == 0 {
+	if len(t.switched) == 0 && len(t.refused) == 0 && t.deferred == 0 {
 		return nil
 	}
-	return &borrowGovernorSummary{Switched: maps.Clone(t.switched), Refused: maps.Clone(t.refused)}
+	return &borrowGovernorSummary{Switched: maps.Clone(t.switched), Refused: maps.Clone(t.refused), Deferred: t.deferred}
 }
 
 // startCallerGovernor runs the Caller's governor over l for the lease.
@@ -220,6 +239,7 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 			Paths:          paths,
 			SiblingCapture: governorSiblingCapture,
 			Media:          in.Media,
+			KeySerial:      in.KeySerial,
 			InputAck:       in.InputAck,
 			UpgradeOnStart: upgrade,
 			Interfaces:     in.Interfaces,

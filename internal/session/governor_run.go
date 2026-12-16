@@ -23,6 +23,11 @@ type GovernorRun struct {
 	// (no echo answered for GovEchoMiss) while video was flowing: a
 	// screen_tx lost with the frames cannot hide the stall.
 	Media func() (lastFrame time.Time, owed bool)
+	// KeySerial returns the observed serialization of the last keyframe
+	// on the active path (its arrival minus the previous record's), the
+	// glitch budget's IDR term (spec §12); zero when none was observed.
+	// Used only with Media.
+	KeySerial func() time.Duration
 	// InputAck returns the median discrete input -> ack latency and the
 	// input count since the last call; nil when unknown.
 	InputAck func() (time.Duration, int)
@@ -227,6 +232,11 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 			return
 		}
 		lf, owed := cfg.Media()
+		var ks time.Duration
+		if cfg.KeySerial != nil {
+			ks = cfg.KeySerial()
+		}
+		g.Picture(lf, ks)
 		since := stallSince(now, lf, owed, r.activeS.answeredAt())
 		g.MediaStall(since)
 		if since.IsZero() {

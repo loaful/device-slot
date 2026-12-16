@@ -65,6 +65,27 @@ func TestHostQueueBoundedThroughKeyframeSerializationThenIDRJump(t *testing.T) {
 	if n != 1 || head.Seq != seq || sub.Jumps() == 0 {
 		t.Fatalf("after the IDR jump: %d queued, last seq %d (want 1, %d), jumps %d", n, head.Seq, seq, sub.Jumps())
 	}
+
+	// The byte cap binds inside the serialization bound too: 16 KiB deltas
+	// behind an uncredited IDR overflow at HostQueueBytes, far below 240.
+	big := &Subscriber{credits: NewCreditWindow(4, fps), notify: make(chan struct{}, 1)}
+	big.credits.OnSendKey(1)
+	big.mu.Lock()
+	defer big.mu.Unlock()
+	const deltaBytes = 16 << 10
+	admitted := 0
+	for s := uint64(2); s < 2+uint64(limit); s++ {
+		if big.admitLiveLocked(&VideoFrame{Seq: s, AnnexB: make([]byte, deltaBytes)}, now) {
+			break
+		}
+		admitted++
+		if _, b, _ := big.queuedVideoLocked(); b > HostQueueBytes {
+			t.Fatalf("host queue holds %d bytes behind an uncredited IDR, cap %d", b, HostQueueBytes)
+		}
+	}
+	if want := HostQueueBytes / deltaBytes; admitted != want {
+		t.Fatalf("admitted %d x 16 KiB deltas before the byte cap, want %d", admitted, want)
+	}
 }
 
 // A live `stream` re-request (the page asking for a fresh keyframe after an

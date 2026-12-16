@@ -46,6 +46,19 @@ const (
 	govPenaltyMax      = 240 * time.Second
 	govPenaltyReset    = 10 * time.Minute
 	govRequalifyClean  = 60 * time.Second
+	// GlitchBudget bounds the predicted picture gap of a voluntary cut
+	// from a live picture (spec §12): last frame age + cut processing +
+	// candidate RTT + IDR serialization + present.
+	GlitchBudget = 250 * time.Millisecond
+	// GlitchCutProcessing is the cut's own processing beyond one candidate
+	// RTT: the Host joining the replaced carrier's work before its
+	// CommitAck, the screen reattach on the new carrier, and the encoder's
+	// reset to an IDR. Calibrated on the hermetic harness (TestHarness-
+	// GovernorRows *open rows, 2026-12-16): commit -> CommitAck took one
+	// candidate RTT + 86-104 ms, CommitAck -> fresh frame 90-150 ms.
+	GlitchCutProcessing = 100 * time.Millisecond
+	// GlitchPresent is one 60 Hz display refresh: decode and present.
+	GlitchPresent = 17 * time.Millisecond
 
 	// GovTrialBound ends an upgrade trial that did not qualify (a trial
 	// into a tier the session degraded from adds the 60 s clean span).
@@ -149,6 +162,10 @@ const (
 	SuppressLedger    Suppression = "ledger"
 	SuppressCrossTier Suppression = "cross_tier"
 	SuppressCooldown  Suppression = "cooldown"
+	// SuppressGlitchBudget defers a voluntary cut whose predicted picture
+	// gap exceeds GlitchBudget (spec §12): the candidate stays warm and
+	// the cut commits once the budget is met. Counted once per candidate.
+	SuppressGlitchBudget Suppression = "glitch_budget"
 )
 
 // ActionKind is what the governor asks its runner to do.
@@ -168,6 +185,9 @@ type Action struct {
 	Path   tunnel.PathKind
 	Switch SwitchKind
 	Reason Suppression
+	// Glitch is the predicted picture gap of a voluntary commit or a
+	// glitch-budget deferral (zero: not predicted, such as a stall).
+	Glitch time.Duration
 }
 
 // GovernorConfig configures a Governor.
@@ -220,6 +240,14 @@ type Governor struct {
 	suppressed bool
 
 	stallSince time.Time
+	// The picture, for the glitch budget (spec §12): the last complete
+	// frame and the observed serialization of the last keyframe; picture
+	// false when the lease carries no screen (no budget applies).
+	picture    bool
+	lastFrame  time.Time
+	keySerial  time.Duration
+	candRTT    time.Duration // the candidate's last resolved median RTT
+	deferCount bool          // this candidate's deferral was counted
 
 	lastCommit    time.Time
 	upgradedOnce  bool
@@ -315,6 +343,24 @@ func (g *Governor) InterfaceChange(at time.Time) []Action {
 // received while the Host confirmed sent frames and ctl is alive (zero:
 // not stalled).
 func (g *Governor) MediaStall(since time.Time) { g.stallSince = since }
+
+// Picture feeds the glitch budget (spec §12): the last complete frame and
+// the observed serialization of the last keyframe on the active path, the
+// IDR's cost after a cut on a shared bottleneck (zero: not observed yet).
+func (g *Governor) Picture(lastFrame time.Time, keySerial time.Duration) {
+	g.picture, g.lastFrame, g.keySerial = true, lastFrame, keySerial
+}
+
+// PredictGlitch is the predicted picture gap of a cut at t; ok is false
+// when a term is unknown (no frame, no keyframe, no candidate RTT), and
+// an unknown term never reads as zero.
+func (g *Governor) PredictGlitch(t time.Time) (time.Duration, bool) {
+	if g.lastFrame.IsZero() || g.keySerial <= 0 || g.candRTT <= 0 {
+		return 0, false
+	}
+	age := max(t.Sub(g.lastFrame), 0)
+	return age + GlitchCutProcessing + g.candRTT + g.keySerial + GlitchPresent, true
+}
 
 // CandidateReady reports that the prepared candidate carrier is up on
 // path. A direct-class candidate may land on another direct path than the
@@ -476,6 +522,9 @@ func (g *Governor) observeCandidate(c, inc Bin) {
 		return
 	}
 	g.candUndecided = false
+	if c.MedianRTT > 0 {
+		g.candRTT = c.MedianRTT
+	}
 	clean := c.Misses == 0 && !(c.LossValid && c.Loss >= govBadLoss) && c.MedianRTT < govBadRTT
 	if !clean {
 		g.candClean = time.Time{}
@@ -661,6 +710,7 @@ func (g *Governor) tickUpgrade(t time.Time) {
 }
 
 func (g *Governor) startCandidate(t time.Time, p tunnel.PathKind, kind SwitchKind) {
+	g.candRTT, g.deferCount = 0, false
 	g.cand, g.candKind, g.candReady, g.candSince, g.candUndecided = p, kind, false, t, false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
 	g.candUnhealthy = 0
@@ -676,6 +726,7 @@ func (g *Governor) stopCandidate(t time.Time) {
 }
 
 func (g *Governor) clearCandidate() {
+	g.candRTT, g.deferCount = 0, false
 	g.cand, g.candKind, g.candReady, g.candUndecided = "", "", false, false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
 	g.candUnhealthy = 0
@@ -738,8 +789,26 @@ func (g *Governor) commit(t time.Time, kind SwitchKind) {
 			return
 		}
 	}
+	var glitch time.Duration
+	if kind.Voluntary() && g.picture {
+		// Spec §12: a voluntary cut from a live picture commits only
+		// within the glitch budget; otherwise it is deferred and counted,
+		// with the candidate kept warm and re-evaluated every tick. Only
+		// a measured media stall (SwitchStall) or a dead carrier (Outage)
+		// is exempt.
+		est, known := g.PredictGlitch(t)
+		if !known || est > GlitchBudget {
+			if !g.deferCount {
+				g.deferCount = true
+				g.stats.Suppressed[SuppressGlitchBudget]++
+				g.out = append(g.out, Action{Kind: ActSuppressed, At: t, Path: target, Switch: kind, Reason: SuppressGlitchBudget, Glitch: est})
+			}
+			return
+		}
+		glitch = est
+	}
 	g.pending = &govPending{kind: kind, from: g.active, target: target}
-	g.out = append(g.out, Action{Kind: ActCommit, At: t, Path: target, Switch: kind})
+	g.out = append(g.out, Action{Kind: ActCommit, At: t, Path: target, Switch: kind, Glitch: glitch})
 	g.clearCandidate()
 }
 

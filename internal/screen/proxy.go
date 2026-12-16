@@ -86,6 +86,11 @@ type RemoteProxy struct {
 	rxSeq       uint64
 	lastVideoAt time.Time
 	hostSent    uint64
+	// The glitch budget's IDR term (spec §12): when the previous record of
+	// the current lane arrived, and the last keyframe's arrival minus it
+	// (its serialization, or more when it followed an idle gap).
+	lastRecordAt time.Time
+	keySerial    time.Duration
 	// suspended: the screen lane was lost with the lease alive; a single
 	// reconnect loop is running and every local connection stays open.
 	suspended  bool
@@ -532,6 +537,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		p.pacer.SetCadence(CreditCadenceDirect)
 	}
 	p.rxSeq, p.hostSent, p.lastVideoAt = 0, 0, p.nowFn()
+	p.lastRecordAt = time.Time{} // keySerial stays: the last observation
 	p.muxMu.Lock()
 	for l := range p.locals {
 		l.offered, l.consumed, l.awaitKey, l.watermarks, l.stalled = 0, 0, false, false, false
@@ -1143,6 +1149,14 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			}
 			return
 		}
+		prevAt := time.Time{}
+		if videoStream {
+			p.laneMu.Lock()
+			if p.lane == lane {
+				prevAt, p.lastRecordAt = p.lastRecordAt, p.nowFn()
+			}
+			p.laneMu.Unlock()
+		}
 		switch rec.Type {
 		case RecordHello:
 			var h HelloMessage
@@ -1187,6 +1201,9 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			if p.lane == lane {
 				p.rxSeq = max(p.rxSeq, vf.Seq)
 				p.lastVideoAt = p.nowFn()
+				if vf.Flags&FlagVideoKeyFrame != 0 && !prevAt.IsZero() {
+					p.keySerial = p.lastVideoAt.Sub(prevAt)
+				}
 			}
 			p.laneMu.Unlock()
 			delivered, dropped, skipped := fanoutProxyStreamRecord(p, rec, vf.Seq, (vf.Flags&FlagVideoKeyFrame) != 0)
@@ -2082,6 +2099,14 @@ func (p *RemoteProxy) InputAcks() (time.Duration, int) {
 	}
 	slices.Sort(lat)
 	return lat[len(lat)/2], len(lat)
+}
+
+// KeySerial feeds the glitch budget's IDR term (spec §12): the observed
+// serialization of the last keyframe received (zero: none yet).
+func (p *RemoteProxy) KeySerial() time.Duration {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	return p.keySerial
 }
 
 // Media feeds the media-stall clock (spec §9): the time of the last
