@@ -86,6 +86,7 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 		if out == nil || out.Session == nil {
 			return nil, errors.New("direct recovery returned no carrier")
 		}
+		out.Session.SetPairedRGen(res.RGen)
 		return out.Session, nil
 	}
 	return tunnel.DialHostCarrier(ctx, cfg, func(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int) (*tunnel.Session, error) {
@@ -130,6 +131,7 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 		}
 		// The signaling lane ends with the recovery round.
 		context.AfterFunc(ctx, cancel)
+		out.Session.SetPairedRGen(rgen)
 		return out.Session, nil
 	})
 }

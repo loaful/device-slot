@@ -522,10 +522,40 @@ race:
 			// stops; keeping ICE as an upgrade candidate is the S3 governor's
 			// job (spec §7). directCh is read only while the attempt is
 			// still pending (a finished attempt was already received).
+			// A direct result that is already in hand wins over relay when it
+			// succeeded and aborts the lease when it failed on security or
+			// policy; so does a security/policy failure the cancelled attempt
+			// still reports (codex S2-3).
+			if directPending {
+				select {
+				case d := <-directCh:
+					directPending = false
+					if d.err == nil && d.res != nil && d.res.Session != nil {
+						directRes, directErr = d.res, nil
+						_ = r.sess.Close()
+						r.cancel()
+						break race
+					}
+					if _, reach := AsDirectFallbackError(d.err); d.err != nil && !reach {
+						directRes, directErr = d.res, d.err
+						_ = r.sess.Close()
+						r.cancel()
+						break race
+					}
+				default:
+				}
+			}
 			cancelDirect()
 			if directPending {
-				if d := <-directCh; d.res != nil && d.res.Session != nil {
+				d := <-directCh
+				if d.res != nil && d.res.Session != nil {
 					_ = d.res.Session.Close()
+				}
+				if _, reach := AsDirectFallbackError(d.err); d.err != nil && !reach &&
+					!errors.Is(d.err, context.Canceled) && !errors.Is(d.err, context.DeadlineExceeded) {
+					_ = r.sess.Close()
+					r.cancel()
+					return nil, d.err
 				}
 			}
 			if !choice.CompareAndSwap(choiceUndecided, choiceRelay) {
@@ -1034,19 +1064,34 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			err error
 		}
 		relayCh := make(chan relayRes, 1)
+		// The direct attempt's attribution is read only once it finished
+		// (its goroutine writes it before closing directDoneCh).
+		var startAttr *tunnel.PathAttribution
+		var startDur time.Duration
+		select {
+		case <-directDoneCh:
+			startAttr, startDur = directResAttr, directResDur
+		default:
+		}
 		go func() {
-			r, err := dialAndAwaitRelayCommitIn(raceCtx, tunnel.FallbackRelayDial, tunnel.FallbackRelayDial, directResAttr, directResDur)
+			r, err := dialAndAwaitRelayCommitIn(raceCtx, tunnel.FallbackRelayDial, tunnel.FallbackRelayDial, startAttr, startDur)
 			relayCh <- relayRes{r, err}
 		}()
 		dDone := directDoneCh
 		if sess != nil {
 			dDone = nil
 		}
+		// dropRelay retires the relay attempt only while it is pending: a
+		// relay that already failed has delivered its result (relayCh nil).
 		dropRelay := func() {
 			raceCancel()
+			if relayCh == nil {
+				return
+			}
 			if r := <-relayCh; r.res.Session != nil {
 				_ = r.res.Session.Close()
 			}
+			relayCh = nil
 		}
 		for {
 			select {

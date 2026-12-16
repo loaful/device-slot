@@ -546,10 +546,13 @@ type Session struct {
 
 	watchdog *livenessWatchdog
 
-	streamsOpened     atomic.Uint64
-	activeOpened      atomic.Int64
-	activeAccepted    atomic.Int64
-	livenessHold      atomic.Int32
+	streamsOpened  atomic.Uint64
+	activeOpened   atomic.Int64
+	activeAccepted atomic.Int64
+	livenessHold   atomic.Int32
+	// pairedRGen is 1 + the rendezvous generation this recovery carrier was
+	// paired on (0: not a recovery carrier).
+	pairedRGen        atomic.Uint64
 	excessMu          sync.Mutex
 	consecutiveExcess int
 	lastExcessAt      time.Duration
@@ -2130,6 +2133,19 @@ func (s *Session) livenessActive() bool {
 	n := len(s.screenConns)
 	s.screenMu.Unlock()
 	return n > 0
+}
+
+// SetPairedRGen records the rendezvous generation this recovery carrier was
+// paired on (v0.9.0 spec §8): the next generation is derived from it.
+func (s *Session) SetPairedRGen(rgen uint64) { s.pairedRGen.Store(rgen + 1) }
+
+// PairedRGen reports the rendezvous generation this carrier was paired on.
+func (s *Session) PairedRGen() (uint64, bool) {
+	v := s.pairedRGen.Load()
+	if v == 0 {
+		return 0, false
+	}
+	return v - 1, true
 }
 
 // HoldLive keeps this carrier on the active liveness cadence until the

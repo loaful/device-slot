@@ -433,3 +433,39 @@ func TestLinkRecoversAfterLostAckThenLostCommit(t *testing.T) {
 	}
 	roundTrip(t, caller, host, "epoch-4")
 }
+
+// codex S2-1: two consecutive lost recovery acks. The Host crossed epochs 2
+// and 3 without the Caller confirming either; it must still dial the
+// generation the Caller dials (the next rgen follows the paired one), so
+// the lease recovers on epoch 4.
+func TestLinkRecoversAfterTwoLostAcks(t *testing.T) {
+	f := newLinkFixture(t)
+	var dropped atomic.Int32
+	f.hostGuard = func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error {
+		return func(p tunnel.PathKind, base, epoch uint64) error {
+			err := next(p, base, epoch)
+			if err == nil && (epoch == 2 || epoch == 3) {
+				f.bs.SetPartition(true) // CommitAck(epoch) is dropped
+				dropped.Add(1)
+			}
+			return err
+		}
+	}
+	f.callerRound = func(n int, before bool) {
+		if before {
+			f.bs.SetPartition(false)
+		}
+	}
+	caller, host := f.pair(t, 40*time.Second, true)
+	roundTrip(t, caller, host, "epoch-1")
+	f.bs.DisconnectAll()
+	waitEpoch(t, caller, 4, 25*time.Second)
+	waitEpoch(t, host, 4, 5*time.Second)
+	if n := dropped.Load(); n != 2 {
+		t.Fatalf("dropped acks = %d, want 2", n)
+	}
+	if c, h := caller.Epoch(), host.Epoch(); c != 4 || h != 4 {
+		t.Fatalf("epochs caller=%d host=%d, want 4 and 4", c, h)
+	}
+	roundTrip(t, caller, host, "epoch-4")
+}

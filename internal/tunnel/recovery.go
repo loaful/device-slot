@@ -89,7 +89,7 @@ func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uin
 		_ = ctl.Close()
 		return nil, err
 	}
-	return NewSession(&LanePair{
+	sess, err := NewSession(&LanePair{
 		Data:     data,
 		Ctl:      ctl,
 		Path:     PathRelay,
@@ -101,6 +101,11 @@ func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uin
 		NowMono:     r.Mux.NowMono,
 		CommitGuard: r.Guard,
 	})
+	if err != nil {
+		return nil, err
+	}
+	sess.SetPairedRGen(rgen)
+	return sess, nil
 }
 
 func (r RelayRecovery) ladder(rgens []uint64) LadderConfig {

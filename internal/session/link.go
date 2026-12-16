@@ -372,7 +372,14 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	old := l.cur
 	l.cur = c
 	l.phase = linkActive
-	l.rgen++
+	// The next generation follows the one this pair was found on (spec §8,
+	// RecoveryGen.tla hR = r + 1): a Host whose acks were lost twice stays
+	// within one generation of the Caller instead of drifting away.
+	if r, ok := c.PairedRGen(); ok {
+		l.rgen = r + 1
+	} else {
+		l.rgen++
+	}
 	// The Host's ack stays unconfirmed until the Caller's commit_confirm.
 	l.unconf = !l.cfg.Caller
 	l.recovers++
