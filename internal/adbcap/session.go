@@ -157,7 +157,7 @@ func readRPC(r io.Reader, dst any) error {
 }
 
 // HostSession serves one live HostBridge over a StreamTransport (typically
-// *tunnel.Session). RevokeDataBarrier() executes the data-plane revocation
+// a tunnel.LeaseLink). RevokeDataBarrier() executes the data-plane revocation
 // barrier (closing the data lane, cancelling in-flight ADB handlers, running
 // HostBridge.Revoke, and joining data handlers) while leaving the independent
 // ctl lane open so NotifyOwnerRevoked() can deliver and await ack for a
@@ -165,7 +165,7 @@ func readRPC(r io.Reader, dst any) error {
 type HostSession struct {
 	bridge    *adbbridge.HostBridge
 	transport tunnel.StreamTransport
-	session   *tunnel.Session
+	session   tunnel.LeaseLink
 	gate      *session.Gate
 	dispatch  *session.Dispatcher
 
@@ -239,10 +239,10 @@ func ServeHostSessionWithHook(bridge *adbbridge.HostBridge, transport tunnel.Str
 func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.StreamTransport, opts HostSessionOptions) *HostSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	dataCtx, dataCancel := context.WithCancel(ctx)
-	sess, _ := transport.(*tunnel.Session)
+	sess, _ := transport.(tunnel.LeaseLink)
 	screenBudget := opts.ScreenBudget
 	if screenBudget == nil {
-		screenBudget = NewLeaseScreenBudget(sess.ScreenMux() == nil, opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
+		screenBudget = NewLeaseScreenBudget(sess == nil || sess.ScreenMux() == nil, opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
 	}
 	hs := &HostSession{
 		bridge:            bridge,
@@ -336,8 +336,8 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 	}
 	hs.dispatch = session.NewDispatcher(hs.gate, granted, tunnel.DirCallerToHost)
 	for _, c := range []tunnel.CapID{tunnel.CapInfo, tunnel.CapADB, tunnel.CapScreen} {
-		_ = hs.dispatch.Handle(c, func(_ context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
-			handleHostStream(hs, hdr, st)
+		_ = hs.dispatch.Handle(c, func(ctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
+			handleHostStream(hs, ctx, hdr, st)
 		})
 	}
 	hs.dispatch.SetRefuse(func(_ tunnel.StreamHeader, st tunnel.Stream, reason error) {
@@ -403,6 +403,35 @@ func (h *HostSession) quiesceForBarrier() {
 		case <-screenDone:
 		case <-time.After(300 * time.Millisecond):
 		}
+	}
+}
+
+// carrierLostFor returns the stall report of work admitted on st: it ends
+// the carrier st arrived on, and only while that carrier still serves (a
+// late report from a lost lane never ends its replacement, codex S2-12).
+func (h *HostSession) carrierLostFor(st tunnel.Stream) func() {
+	es, ok := st.(interface{ Epoch() uint64 })
+	if !ok {
+		return h.declareCarrierLost
+	}
+	epoch := es.Epoch()
+	return func() {
+		if t, ok := h.session.(interface{ DeclareCarrierLostAt(uint64) }); ok {
+			t.DeclareCarrierLostAt(epoch)
+			return
+		}
+		h.declareCarrierLost()
+	}
+}
+
+// declareCarrierLost ends the serving carrier as lost when a direction
+// outside the data mux stalled (spec §9).
+func (h *HostSession) declareCarrierLost() {
+	switch t := h.session.(type) {
+	case interface{ DeclareCarrierLost() }:
+		t.DeclareCarrierLost()
+	case interface{ DeclareLivenessLost() }:
+		t.DeclareLivenessLost()
 	}
 }
 
@@ -618,7 +647,9 @@ func refuseHostStream(h *HostSession, st tunnel.Stream, reason error) {
 	replyRPCErr(st, reason)
 }
 
-func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream) {
+// handleHostStream serves one RPC stream. ctx ends with the lease's data
+// plane or with the carrier the stream rides (a crossing), whichever first.
+func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
 	defer st.Close()
 	var req rpcRequest
 	if err := readRPC(st, &req); err != nil {
@@ -649,7 +680,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 
 	switch req.Op {
 	case "device_features":
-		feats, err := h.bridge.DeviceFeatures(h.dataCtx)
+		feats, err := h.bridge.DeviceFeatures(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -657,7 +688,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 		_ = writeRPC(st, rpcResponse{OK: true, Features: feats})
 
 	case "device_info":
-		info, err := h.bridge.DeviceInfo(h.dataCtx)
+		info, err := h.bridge.DeviceInfo(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -670,7 +701,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 		// so the service never reaches the device (v0.9.0 spec §11).
 		pf := adbproto.StartPrefetch(st)
 		defer pf.Stop()
-		opCtx, cancelOp := context.WithCancel(h.dataCtx)
+		opCtx, cancelOp := context.WithCancel(ctx)
 		defer cancelOp()
 		stopWatch := make(chan struct{})
 		go func() {
@@ -691,16 +722,16 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 			return
 		}
 		pf.Detach()
-		spliceStreams(h.dataCtx, prefetchedStream{Stream: st, pf: pf}, devStream)
+		spliceStreams(ctx, prefetchedStream{Stream: st, pf: pf}, devStream)
 
 	case "open_reverse":
-		handleHostOpenReverse(h, st, req)
+		handleHostOpenReverse(h, ctx, st, req)
 
 	case "close_reverse":
 		handleHostCloseReverse(h, st, req)
 
 	case "list_reverse":
-		ports, err := h.bridge.ListReverse(h.dataCtx)
+		ports, err := h.bridge.ListReverse(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -708,7 +739,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 		_ = writeRPC(st, rpcResponse{OK: true, Ports: ports})
 
 	case "list_devtools":
-		targets, err := h.bridge.ListDevToolsTargets(h.dataCtx)
+		targets, err := h.bridge.ListDevToolsTargets(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -716,7 +747,7 @@ func handleHostStream(h *HostSession, hdr tunnel.StreamHeader, st tunnel.Stream)
 		_ = writeRPC(st, rpcResponse{OK: true, Targets: targets})
 
 	case "auth_webview_pid":
-		allowed, err := h.bridge.AuthorizeWebViewPID(h.dataCtx, req.PID)
+		allowed, err := h.bridge.AuthorizeWebViewPID(ctx, req.PID)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -818,6 +849,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		laneCancel  context.CancelFunc
 		laneDone    chan struct{}
 		releaseLane func()
+		releaseWork func()
 	)
 	for {
 		h.screen.mu.Lock()
@@ -874,9 +906,30 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
 			return
 		}
+		// The attachment holds its carrier's join until its pump and
+		// device writer quiesced (clearSlot): the Host never accepts the
+		// next epoch while this lane's input can still reach the device
+		// (EpochRegistry GJoin, codex S2-4). The lane ends with its
+		// carrier; the lease-scoped capture parks.
+		holdRelease, held := session.HoldStreamWork(st)
+		if !held {
+			h.screen.mu.Unlock()
+			lanePermit.Release()
+			replyRPCErr(st, envelope.New(envelope.CodePreempted, "the carrier of this screen open was lost"))
+			return
+		}
 		h.screenGen++
 		gen = h.screenGen
 		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
+		if cctx := session.StreamContext(st); cctx != nil {
+			stopCarrierWatch := context.AfterFunc(cctx, laneCancel)
+			release := holdRelease
+			holdRelease = func() {
+				stopCarrierWatch()
+				release()
+			}
+		}
+		releaseWork = holdRelease
 		laneDone = make(chan struct{})
 		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
 		h.dataWG.Add(1)
@@ -896,6 +949,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		close(laneDone)
 		releaseLane()
 		h.dataWG.Done()
+		releaseWork()
 	}
 
 	var (
@@ -1006,6 +1060,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			MaxSize:      maxSize,
 			MaxFPS:       maxFPS,
 			VideoBitRate: bitRate,
+			OnStalled:    h.carrierLostFor(st),
 		}
 
 		h.stateMu.Lock()
@@ -1048,11 +1103,15 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 //     cancelled before committing, Host rolls back via CloseReverse BEFORE
 //     releasing the per-port lock so no orphaned device mapping can survive
 //     and any unconfirmed cleanup parks cleanup_pending (S1-01).
-func handleHostOpenReverse(h *HostSession, st tunnel.Stream, req rpcRequest) {
+//
+// handleHostOpenReverse runs the two-phase reverse open. ctx ends with the
+// lease's data plane or the carrier the RPC stream rides; the reverse port
+// itself is lease-scoped (portCtx).
+func handleHostOpenReverse(h *HostSession, ctx context.Context, st tunnel.Stream, req rpcRequest) {
 	unlock := lockHostPort(h, req.DevicePort)
 	defer unlock()
 
-	rpcCtx, rpcCancel := context.WithCancel(h.dataCtx)
+	rpcCtx, rpcCancel := context.WithCancel(ctx)
 	defer rpcCancel()
 
 	commitCh := make(chan bool, 1)
@@ -1090,7 +1149,7 @@ func handleHostOpenReverse(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	var committed bool
 	select {
 	case committed = <-commitCh:
-	case <-h.dataCtx.Done():
+	case <-ctx.Done():
 		_ = st.Close()
 		committed = <-commitCh
 	}
@@ -1184,7 +1243,7 @@ type RemoteSession struct {
 	callerPub   []byte
 	grantDigest []byte
 	transport   tunnel.StreamTransport
-	session     *tunnel.Session
+	session     tunnel.LeaseLink
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -1257,7 +1316,7 @@ func NewRemoteSessionWithOptions(ticket *tunnel.Ticket, transport tunnel.StreamT
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	acceptCtx, acceptCancel := context.WithCancel(context.Background())
-	sess, _ := transport.(*tunnel.Session)
+	sess, _ := transport.(tunnel.LeaseLink)
 	rs := &RemoteSession{
 		meta:           meta,
 		hostPub:        append(ed25519.PublicKey(nil), ticket.HostPubKey...),
@@ -1495,6 +1554,17 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 // video-only `/v1/data?channel=v1-<gen>` WebSocket plus the ctl lane's
 // screen class for input and acks on relay (NO smux).
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
+	// The carrier this lane is opened on: a stall of its input direction
+	// ends that carrier only (codex S2-6, S2-12). A crossing before the
+	// reply leaves an older epoch, whose report is then ignored.
+	var onStalled func()
+	if l, ok := r.session.(interface {
+		Epoch() uint64
+		DeclareCarrierLostAt(uint64)
+	}); ok {
+		epoch := l.Epoch()
+		onStalled = func() { l.DeclareCarrierLostAt(epoch) }
+	}
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
@@ -1568,6 +1638,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 		MaxSize:      resp.MaxSize,
 		MaxFPS:       resp.MaxFPS,
 		VideoBitRate: resp.VideoBitRate,
+		OnStalled:    onStalled,
 	}
 
 	r.screen.mu.Lock()

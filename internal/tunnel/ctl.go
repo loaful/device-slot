@@ -19,10 +19,13 @@ const (
 	maxCtlJSONDepth    = 8
 	maxCtlJSONKeys     = 64
 
-	CtlTypeChallenge      = "challenge"
-	CtlTypeAck            = "ack"
-	CtlTypeCommit         = "commit"
-	CtlTypeCommitAck      = "commit_ack"
+	CtlTypeChallenge = "challenge"
+	CtlTypeAck       = "ack"
+	CtlTypeCommit    = "commit"
+	CtlTypeCommitAck = "commit_ack"
+	// CtlTypeCommitConfirm is the Caller's first record after an identical
+	// CommitAck: it tells the Host its ack arrived (v0.9.0 spec §8 rgen).
+	CtlTypeCommitConfirm  = "commit_confirm"
 	CtlTypeAttribution    = "attribution"
 	CtlTypeOwnerRevoked   = "owner_revoked"
 	CtlTypeCallerReleased = "caller_released"
@@ -37,13 +40,17 @@ const (
 // CtlMessage is a bounded, typed control-lane record carried 1:1 over the
 // independent ctl EncryptedConn (spec §5.3, §5.4, v0.7.0 spec §1 D2).
 type CtlMessage struct {
-	Type        string           `json:"type"`
-	LeaseID     string           `json:"lease_id,omitempty"`
-	Fence       uint64           `json:"fence,omitempty"`
-	Nonce       string           `json:"nonce,omitempty"`
-	Attempt     uint32           `json:"attempt,omitempty"`
-	Path        PathKind         `json:"path,omitempty"`
-	Epoch       uint64           `json:"epoch,omitempty"`
+	Type    string   `json:"type"`
+	LeaseID string   `json:"lease_id,omitempty"`
+	Fence   uint64   `json:"fence,omitempty"`
+	Nonce   string   `json:"nonce,omitempty"`
+	Attempt uint32   `json:"attempt,omitempty"`
+	Path    PathKind `json:"path,omitempty"`
+	Epoch   uint64   `json:"epoch,omitempty"`
+	// Base is the highest epoch the Caller issued before this Commit (0 for
+	// the activation commit); the Host accepts Commit(base, epoch) only for
+	// epoch = base+1 with its floor in {base-1, base} (v0.9.0 spec §6.3).
+	Base        uint64           `json:"base,omitempty"`
 	Cause       CloseCause       `json:"cause,omitempty"`
 	DataRXSeq   uint64           `json:"data_rx_seq,omitempty"`
 	Phase       ClosePhase       `json:"phase,omitempty"`
@@ -197,13 +204,16 @@ func validateCtlMessage(msg CtlMessage) error {
 	if msg.Type != CtlTypeScreen && (msg.Screen != nil || msg.Gen != 0) {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected screen payload on ctl message")
 	}
+	if msg.Type != CtlTypeCommit && msg.Type != CtlTypeCommitAck && msg.Type != CtlTypeCommitConfirm && msg.Base != 0 {
+		return envelope.New(envelope.CodeTicketInvalid, "unexpected commit base on ctl message")
+	}
 	switch msg.Type {
 	case CtlTypeChallenge, CtlTypeAck:
 		if msg.Nonce == "" || len(msg.Nonce) > maxCtlNonceBytes || msg.Attempt == 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
 		}
-	case CtlTypeCommit, CtlTypeCommitAck:
-		if msg.LeaseID == "" || msg.Fence == 0 || !msg.Path.Valid() || msg.Epoch == 0 {
+	case CtlTypeCommit, CtlTypeCommitAck, CtlTypeCommitConfirm:
+		if msg.LeaseID == "" || msg.Fence == 0 || !msg.Path.Valid() || msg.Epoch == 0 || msg.Base >= msg.Epoch {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
 		}
 	case CtlTypeAttribution:

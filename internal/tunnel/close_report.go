@@ -108,6 +108,10 @@ const (
 	FallbackQUICFailed           FallbackReason = "quic_failed"
 	FallbackLaneHandshakeFailed  FallbackReason = "lane_handshake_failed"
 	FallbackUDPBlocked           FallbackReason = "udp_blocked"
+	// FallbackRelayDial: the Happy Eyeballs relay dial (v0.9.0 spec §7),
+	// sent at 700 ms unresolved while ICE keeps running; as a committed
+	// path's reason, relay was Host-confirmed first.
+	FallbackRelayDial FallbackReason = "relay_dial"
 )
 
 // Valid reports whether r is empty or one of the closed D2/D4 FallbackReason values.
@@ -125,7 +129,8 @@ func (r FallbackReason) Valid() bool {
 		FallbackQUICHandshakeTimeout,
 		FallbackQUICFailed,
 		FallbackLaneHandshakeFailed,
-		FallbackUDPBlocked:
+		FallbackUDPBlocked,
+		FallbackRelayDial:
 		return true
 	default:
 		return false

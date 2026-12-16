@@ -986,7 +986,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expiresWall, remainingTTL, env.Now, svc.nowMono)
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
-	callerTr, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+	negParams := lend.CallerNegotiateParams{
 		Boot:             bootRes,
 		Secret:           sec,
 		DataDialer:       dataDialer,
@@ -999,10 +999,24 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Now:              env.Now,
 		NowMono:          svc.nowMono,
 		DisableSTUN:      noSTUN,
-	})
+	}
+	firstCarrier, err := lend.NegotiateCallerSession(ctx, negParams)
 	if err != nil {
 		return registry.Result{}, err
 	}
+	callerTr := newCallerLink(firstCarrier, callerLinkParams{
+		ticket:  tk,
+		secret:  sec,
+		grant:   grant,
+		dialer:  dataDialer,
+		forced:  transportMode,
+		leaseDL: leaseDL,
+		ctlDL:   ctlDL,
+		now:     env.Now,
+		nowMono: svc.nowMono,
+		direct:  negParams.Direct,
+		neg:     negParams,
+	})
 
 	// Emit borrow_connected on stderr strictly AFTER CommitAck (spec §4 rule 8;
 	// zero raw candidates, IPs, STUN URLs, or peer error text).

@@ -1,0 +1,215 @@
+package tunnel
+
+import (
+	"context"
+	"time"
+)
+
+// RelayRecovery builds replacement relay carriers for one side of a lease
+// (v0.9.0 spec §8): it pairs on the rendezvous ladder, keeps the paired
+// rv-<rgen>-<s> lane as the new ctl lane, dials the data lane rd-<rgen>-<s>,
+// and returns an uncommitted carrier. Every lane runs a fresh mutually
+// authenticated handshake bound to its channel name.
+type RelayRecovery struct {
+	Ticket *Ticket
+	// Exactly one of Caller or Host is set.
+	Caller *CallerAuth
+	Host   *HostAuth
+	Mux    MuxConfig
+	// Guard is installed on every candidate carrier before it reads ctl
+	// (the Host floor check, §6.3).
+	Guard func(path PathKind, base, epoch uint64) error
+	// Ladder overrides ladder timings (tests).
+	Ladder LadderConfig
+}
+
+const recoveryConnectBound = time.Second
+
+// recoveryCommitBound is how long the Host waits on a paired carrier for
+// the Caller's Commit before it re-dials the slot.
+const recoveryCommitBound = 3 * time.Second
+
+// recoveryHandshakeBound ends a ladder socket whose handshake has not
+// finished (a peer that never arrived, or frames lost after pairing): the
+// slot is then re-dialed (redial rule), so a stalled pairing never holds a
+// slot for the whole grace window.
+const recoveryHandshakeBound = 2500 * time.Millisecond
+
+func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) (*EncryptedConn, bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, recoveryConnectBound)
+	role := "host"
+	if r.Caller != nil {
+		role = "caller"
+	}
+	ws, err := r.Mux.DialData(cctx, r.Ticket.LeaseID, channel, role)
+	cancel()
+	if err != nil {
+		return nil, false, err
+	}
+	lane := uint32(0)
+	if ctl {
+		lane = 1
+	}
+	hctx, hcancel := context.WithTimeout(ctx, recoveryHandshakeBound)
+	defer hcancel()
+	ctx = hctx
+	var enc *EncryptedConn
+	if r.Caller != nil {
+		auth := *r.Caller
+		if ctl && auth.CtlCheckDeadline != nil {
+			auth.CheckDeadline = auth.CtlCheckDeadline
+		}
+		enc, err = HandshakeCaller(ctx, ws, r.Ticket, auth, channel, lane, r.Mux.now())
+	} else {
+		auth := *r.Host
+		if ctl {
+			if auth.CtlCheckFence != nil {
+				auth.CheckFence = auth.CtlCheckFence
+			} else {
+				auth.CheckFence = defaultGenerationFenceCheck(auth.Ticket.LeaseID, auth.Ticket.Fence)
+			}
+			if auth.CtlCheckDeadline != nil {
+				auth.CheckDeadline = auth.CtlCheckDeadline
+			}
+		}
+		enc, err = HandshakeHost(ctx, ws, auth, channel, lane)
+	}
+	if err != nil {
+		_ = ws.CloseNow()
+		return nil, true, err
+	}
+	return enc, true, nil
+}
+
+// carrier dials the data lane that goes with a paired ladder ctl and
+// starts the uncommitted carrier.
+func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error) {
+	data, _, err := r.handshake(ctx, LadderDataChannel(rgen, slot), false)
+	if err != nil {
+		_ = ctl.Close()
+		return nil, err
+	}
+	sess, err := NewSession(&LanePair{
+		Data:     data,
+		Ctl:      ctl,
+		Path:     PathRelay,
+		IsClient: r.Caller != nil,
+	}, SessionConfig{
+		SMux:        r.Mux.SMux,
+		Watchdog:    r.Mux.Watchdog,
+		Now:         r.Mux.Now,
+		NowMono:     r.Mux.NowMono,
+		CommitGuard: r.Guard,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sess.SetPairedRGen(rgen)
+	return sess, nil
+}
+
+func (r RelayRecovery) ladder(rgens []uint64) LadderConfig {
+	return r.CtlLadder(rgens, LadderChannel)
+}
+
+// CtlLadder is the ladder that pairs authenticated ctl lanes named by
+// channel (LadderChannel for a relay carrier, LadderSignalChannel for the
+// signaling lane of a direct recovery). Each lane runs the same mutually
+// authenticated handshake, bound to its channel name.
+func (r RelayRecovery) CtlLadder(rgens []uint64, channel func(rgen uint64, s int) string) LadderConfig {
+	cfg := r.Ladder
+	cfg.RGens = rgens
+	cfg.Channel = channel
+	cfg.Try = func(ctx context.Context, ch string) (*EncryptedConn, bool, error) {
+		return r.handshake(ctx, ch, true)
+	}
+	return cfg
+}
+
+// Dial returns the next replacement carrier. The Caller takes the first
+// authenticated pair; the Host keeps every pair it finds and returns the
+// first carrier the Caller committed on (the Caller decides).
+func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, error) {
+	if r.Caller != nil {
+		res, err := DialLadder(ctx, r.ladder(rgens))
+		if err != nil {
+			return nil, err
+		}
+		return r.carrier(ctx, res.Conn, res.RGen, res.Slot)
+	}
+	return DialHostCarrier(ctx, r.ladder(rgens), r.carrier)
+}
+
+// DialPaired dials the relay carrier for a pair found on another ladder
+// family: auto recovery pairs once on the windowed signaling ladder, and
+// the relay lanes go by name from that pair's rgen and slot, so a side
+// never holds two windowed ladders per rgen (spec §8 socket bound, codex
+// S2-13). The Host keeps one named waiting socket until the Caller starts
+// relay or ctx ends; the Caller dials once.
+func (r RelayRecovery) DialPaired(ctx context.Context, rgen uint64, slot int) (*Session, error) {
+	for {
+		ctl, _, err := r.handshake(ctx, LadderChannel(rgen, slot), true)
+		if err == nil {
+			return r.carrier(ctx, ctl, rgen, slot)
+		}
+		if r.Caller != nil || ctx.Err() != nil {
+			return nil, err
+		}
+		t := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// DialHostCarrier runs the Host side of a recovery ladder: build turns each
+// authenticated ctl pair into an uncommitted carrier, and the first carrier
+// the Caller commits on is returned (the Caller decides, §6.3). A pair whose
+// carrier fails, or that sees no Commit within the commit bound, is closed
+// and its slot dialed again.
+func DialHostCarrier(ctx context.Context, cfg LadderConfig, build func(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error)) (*Session, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	won := make(chan *Session, 1)
+	cfg.OnPaired = func(ctl *EncryptedConn, rgen uint64, slot int) <-chan struct{} {
+		failed := make(chan struct{})
+		go func() {
+			c, err := build(ctx, ctl, rgen, slot)
+			if err != nil {
+				close(failed)
+				return
+			}
+			cctx, ccancel := context.WithTimeout(ctx, recoveryCommitBound)
+			_, _, err = c.WaitCommit(cctx)
+			ccancel()
+			if err != nil {
+				_ = c.Close()
+				close(failed)
+				return
+			}
+			select {
+			case won <- c:
+			default:
+				_ = c.Close()
+			}
+		}()
+		return failed
+	}
+	ladderDone := make(chan error, 1)
+	go func() {
+		_, err := DialLadder(ctx, cfg)
+		ladderDone <- err
+	}()
+	select {
+	case c := <-won:
+		cancel()
+		<-ladderDone
+		return c, nil
+	case <-ctx.Done():
+		<-ladderDone
+		return nil, ctx.Err()
+	}
+}

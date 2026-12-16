@@ -105,7 +105,7 @@ func (Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 }
 
 // Serve runs the ADB and screen capabilities on the committed transport.
-func (Driver) Serve(dev hostcap.Device, transport *tunnel.Session, spec hostcap.ServeSpec) (hostcap.Session, error) {
+func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap.ServeSpec) (hostcap.Session, error) {
 	d, ok := dev.(device)
 	if !ok {
 		return nil, envelope.New(envelope.CodeInternal, "android host driver can only serve a device it opened")

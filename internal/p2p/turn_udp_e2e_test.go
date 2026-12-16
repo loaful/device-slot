@@ -340,6 +340,43 @@ func makeVNetProvider(base transport.Net, lookupIP func(context.Context, string,
 
 // --- Test 1 (DONE WHEN): turn_udp E2E + screen bytes + ADB round trip + confirmed release + freed allocation ---
 
+// turnE2EHEDelay is the Caller's Happy Eyeballs delay in
+// TestTurnUDPE2EScreenADBAndAllocationFreed: off for the machinery test,
+// the production default (0) for the X5 row.
+var turnE2EHEDelay time.Duration = -1
+
+// turnE2EWantRelay runs the race with the fast loopback relay, which is
+// Host-confirmed before TURN.
+var turnE2EWantRelay bool
+
+// A relay that wins the Happy Eyeballs race frees the TURN allocation the
+// owner made for it.
+func TestTurnUDPAllocationFreedWhenRelayWins(t *testing.T) {
+	turnE2EHEDelay, turnE2EWantRelay = 0, true
+	defer func() { turnE2EHEDelay, turnE2EWantRelay = -1, false }()
+	TestTurnUDPE2EScreenADBAndAllocationFreed(t)
+}
+
+// x5RelaySetup is the X5 profile's relay WS setup time: slower than the
+// vnet TURN path (about 2.1 s), so TURN is Host-confirmed first.
+const x5RelaySetup = 2 * time.Second
+
+// x5CommitMax is the spec §13 X5 bound (TTFF <= 3.5 s with turn_udp first),
+// applied to the commit and to the first screen frame.
+const x5CommitMax = 3500 * time.Millisecond
+
+// X5 (spec §13): direct UDP pairs blocked, owner TURN/UDP configured, auto
+// mode, production Happy Eyeballs, and a relay slower than TURN: turn_udp is
+// the first committed path within 3.5 s (the relay attempt started at
+// 700 ms is dropped), and the allocation is freed. Zero TURN
+// allocations under forced direct is
+// TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes.
+func TestX5TurnUDPFirstUnderHappyEyeballs(t *testing.T) {
+	turnE2EHEDelay = 0
+	defer func() { turnE2EHEDelay = -1 }()
+	TestTurnUDPE2EScreenADBAndAllocationFreed(t)
+}
+
 func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	const (
 		turnIP     = "198.51.100.50"
@@ -506,10 +543,20 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	}
 	countingDialer := tunnel.DataChannelDialer(func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
 		relayDials.Add(1)
+		if turnE2EHEDelay >= 0 && !turnE2EWantRelay {
+			// X5 profile: the relay WS setup is slower than TURN (spec §13).
+			select {
+			case <-time.After(x5RelaySetup):
+			case <-dctx.Done():
+				return nil, dctx.Err()
+			}
+		}
 		return rawDialer(dctx, leaseID, channel, role)
 	})
 
+	negStart := time.Now()
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		HappyEyeballsDelay:     turnE2EHEDelay, // off: the direct/TURN machinery; X5 runs the race
 		Boot:                   bo.res,
 		Secret:                 sec,
 		DataDialer:             countingDialer,
@@ -523,13 +570,47 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession over TURN failed: %v", err)
 	}
+	if turnE2EWantRelay {
+		// The Happy Eyeballs relay was Host-confirmed first: the TURN
+		// allocation the owner made for the race is freed with it.
+		if sess.Path() != tunnel.PathRelay {
+			_ = sess.Close()
+			t.Fatalf("caller committed path = %q, want relay (fast relay profile)", sess.Path())
+		}
+		rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{})
+		relCtx, relCancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := rs.NotifyCallerReleased(relCtx, "done"); err != nil {
+			relCancel()
+			t.Fatalf("NotifyCallerReleased over relay: %v", err)
+		}
+		relCancel()
+		_ = rs.Close()
+		if wo := <-workerCh; wo.err != nil {
+			t.Fatalf("RunWorker: %v", wo.err)
+		}
+		turnSrv.WaitActiveAllocationsZero(t, 3*time.Second)
+		if turnSrv.allocationsCreated.Load() < 1 || turnSrv.allocationsDeleted.Load() != turnSrv.allocationsCreated.Load() {
+			t.Fatalf("relay won: TURN allocations created=%d deleted=%d, want >=1 and all freed",
+				turnSrv.allocationsCreated.Load(), turnSrv.allocationsDeleted.Load())
+		}
+		t.Logf("relay won the race; %d TURN allocation(s) freed", turnSrv.allocationsDeleted.Load())
+		return
+	}
 	if sess.Path() != tunnel.PathTurnUDP {
 		_ = sess.Close()
 		t.Fatalf("caller committed path = %q, want %q", sess.Path(), tunnel.PathTurnUDP)
 	}
-	if relayDials.Load() != 0 {
+	if relayDials.Load() != 0 && turnE2EHEDelay < 0 {
 		_ = sess.Close()
 		t.Fatalf("expected 0 WS relay dials on turn_udp commit, got %d", relayDials.Load())
+	}
+	if d := time.Since(negStart); turnE2EHEDelay >= 0 {
+		// X5: TURN Host-confirmed before the Happy Eyeballs relay.
+		if d > x5CommitMax {
+			_ = sess.Close()
+			t.Fatalf("X5: turn_udp committed %v after Accept, want <= %v", d, x5CommitMax)
+		}
+		t.Logf("X5: turn_udp committed %v after Accept (production Happy Eyeballs %v)", d, lend.DefaultHappyEyeballsDelay)
 	}
 
 	rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{
@@ -540,21 +621,7 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 		}),
 	})
 
-	// 1. Move an ADB round trip end to end through the TURN/UDP QUIC tunnel.
-	adbSt, err := rs.OpenService(ctx, "shell:echo turn-adb-ok")
-	if err != nil {
-		t.Fatalf("ADB OpenService over turn_udp: %v", err)
-	}
-	adbOut, err := io.ReadAll(adbSt)
-	_ = adbSt.Close()
-	if err != nil {
-		t.Fatalf("read ADB response over turn_udp: %v", err)
-	}
-	if string(adbOut) != "turn-adb:echo turn-adb-ok\n" {
-		t.Fatalf("ADB output over turn_udp = %q, want %q", string(adbOut), "turn-adb:echo turn-adb-ok\n")
-	}
-
-	// 2. Move encrypted screen bytes over the dedicated QUIC screen lane AND
+	// 1. Move encrypted screen bytes over the dedicated QUIC screen lane AND
 	// verify turn_udp clamps encoder to the relay ceiling (1024/20/1Mbps), NOT direct (1920/60/8Mbps)!
 	screenLane, err := rs.OpenScreen(ctx, tunnel.ScreenOpenRequest{
 		MaxSize:      1920,
@@ -580,6 +647,14 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	if !bytes.Equal(gotPayload, wantPayload) {
 		t.Fatalf("screen payload corrupted over turn_udp")
 	}
+	if ttff := time.Since(negStart); turnE2EHEDelay >= 0 {
+		// X5 gates TTFF (codex S2-14): Accept to the first screen frame over
+		// turn_udp, the first committed path; ADB work follows the frame.
+		if ttff > x5CommitMax {
+			t.Fatalf("X5: first screen frame %v after Accept over turn_udp, want <= %v", ttff, x5CommitMax)
+		}
+		t.Logf("X5: first screen frame %v after Accept over turn_udp", ttff)
+	}
 	if _, err := screenLane.Input.Write([]byte("tap:500,500")); err != nil {
 		t.Fatalf("write encrypted screen input over turn_udp: %v", err)
 	}
@@ -588,6 +663,20 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 		t.Fatalf("read encrypted screen input echo over turn_udp: %v", err)
 	}
 	_ = screenLane.Close()
+
+	// 2. Move an ADB round trip end to end through the TURN/UDP QUIC tunnel.
+	adbSt, err := rs.OpenService(ctx, "shell:echo turn-adb-ok")
+	if err != nil {
+		t.Fatalf("ADB OpenService over turn_udp: %v", err)
+	}
+	adbOut, err := io.ReadAll(adbSt)
+	_ = adbSt.Close()
+	if err != nil {
+		t.Fatalf("read ADB response over turn_udp: %v", err)
+	}
+	if string(adbOut) != "turn-adb:echo turn-adb-ok\n" {
+		t.Fatalf("ADB output over turn_udp = %q, want %q", string(adbOut), "turn-adb:echo turn-adb-ok\n")
+	}
 
 	// 3. Confirmed release + clean teardown.
 	relCtx, relCancel := context.WithTimeout(ctx, 2*time.Second)
@@ -731,16 +820,17 @@ func TestTurnUDPWSFallbacksAndPublicHostNoSTUN(t *testing.T) {
 		}()
 
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:              bp.callerBoot,
-			Secret:            bp.callerSecret,
-			DataDialer:        bp.dataDialer,
-			Direct:            callerProv,
-			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-			STUNGatherTimeout: 400 * time.Millisecond,
-			DisableSTUN:       disableCallerSTUN,
-			DirectTimeout:     3500 * time.Millisecond,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+			STUNGatherTimeout:  400 * time.Millisecond,
+			DisableSTUN:        disableCallerSTUN,
+			DirectTimeout:      3500 * time.Millisecond,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("NegotiateCallerSession: %v", err)
@@ -858,12 +948,13 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 			hCh <- hRes{sess: r.Session, err: err}
 		}()
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:       bp.callerBoot,
-			Secret:     bp.callerSecret,
-			DataDialer: bp.dataDialer,
-			Direct:     callerProv,
-			LeaseDL:    bp.leaseDL,
-			CtlDL:      bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			hr := <-hCh
@@ -942,14 +1033,15 @@ func TestTurnUDPZeroAllocationsAndZeroCredReadsUnderForcedModes(t *testing.T) {
 			hCh <- hRes{sess: r.Session, err: err}
 		}()
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        callerProv,
-			STUNURI:       fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-			DirectTimeout: 4 * time.Second,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+			DirectTimeout:      4 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			hr := <-hCh
@@ -1054,6 +1146,7 @@ func TestTurnUDPInvalidPeerPinAbortsNeverDowngrades(t *testing.T) {
 	}()
 
 	cSess, cerr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		HappyEyeballsDelay:     -1, // direct/TURN machinery under test; the race has its own rows
 		Boot:                   bp.callerBoot,
 		Secret:                 bp.callerSecret,
 		DataDialer:             bp.dataDialer,
@@ -1184,13 +1277,14 @@ func TestTurnUDPS2EvidenceLANAllocCountAndLateDirectRace(t *testing.T) {
 			hCh <- hRes{res: r, err: err}
 		}()
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        callerProv,
-			DirectTimeout: 5 * time.Second,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			DirectTimeout:      5 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("LAN negotiate: %v", err)
@@ -1273,14 +1367,15 @@ func TestTurnUDPS2EvidenceLANAllocCountAndLateDirectRace(t *testing.T) {
 				hCh <- hRes{res: r, err: err}
 			}()
 			cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-				Boot:          bp.callerBoot,
-				Secret:        bp.callerSecret,
-				DataDialer:    bp.dataDialer,
-				Direct:        callerProv,
-				STUNURI:       fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-				DirectTimeout: 6 * time.Second,
-				LeaseDL:       bp.leaseDL,
-				CtlDL:         bp.ctlDL,
+				HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+				Boot:               bp.callerBoot,
+				Secret:             bp.callerSecret,
+				DataDialer:         bp.dataDialer,
+				Direct:             callerProv,
+				STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+				DirectTimeout:      6 * time.Second,
+				LeaseDL:            bp.leaseDL,
+				CtlDL:              bp.ctlDL,
 			})
 			if err != nil {
 				t.Fatalf("late-direct negotiate (block=%s): %v", directBlockDur, err)
@@ -1472,14 +1567,15 @@ func TestTurnUDPZeroSecretAuditAllOutputs(t *testing.T) {
 	}
 
 	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          bo.res,
-		Secret:        sec,
-		DataDialer:    dataDialer,
-		Direct:        callerProv,
-		STUNURI:       fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-		DirectTimeout: 6 * time.Second,
-		LeaseDL:       leaseDL,
-		CtlDL:         ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bo.res,
+		Secret:             sec,
+		DataDialer:         dataDialer,
+		Direct:             callerProv,
+		STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+		DirectTimeout:      6 * time.Second,
+		LeaseDL:            leaseDL,
+		CtlDL:              ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession: %v", err)
@@ -1695,13 +1791,14 @@ func TestTurnUDPCreatePermissionDroppedNeverStallsLANOrCancel(t *testing.T) {
 		}()
 
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:          bp.callerBoot,
-			Secret:        bp.callerSecret,
-			DataDialer:    bp.dataDialer,
-			Direct:        callerProv,
-			DirectTimeout: 4 * time.Second,
-			LeaseDL:       bp.leaseDL,
-			CtlDL:         bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			DirectTimeout:      4 * time.Second,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		elapsed := time.Since(start)
 		if err != nil {
@@ -1768,15 +1865,16 @@ func TestTurnUDPCreatePermissionDroppedNeverStallsLANOrCancel(t *testing.T) {
 		}()
 
 		cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:              bp.callerBoot,
-			Secret:            bp.callerSecret,
-			DataDialer:        bp.dataDialer,
-			Direct:            callerProv,
-			STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-			STUNGatherTimeout: 400 * time.Millisecond,
-			DirectTimeout:     1500 * time.Millisecond,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
+			HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+			Boot:               bp.callerBoot,
+			Secret:             bp.callerSecret,
+			DataDialer:         bp.dataDialer,
+			Direct:             callerProv,
+			STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+			STUNGatherTimeout:  400 * time.Millisecond,
+			DirectTimeout:      1500 * time.Millisecond,
+			LeaseDL:            bp.leaseDL,
+			CtlDL:              bp.ctlDL,
 		})
 		if err != nil {
 			t.Fatalf("NegotiateCallerSession fallback failed: %v", err)
@@ -1859,14 +1957,15 @@ func TestTurnUDPSharedSTUNAndTURNHostPort(t *testing.T) {
 	}()
 
 	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          bp.callerBoot,
-		Secret:        bp.callerSecret,
-		DataDialer:    bp.dataDialer,
-		Direct:        callerProv,
-		STUNURI:       fmt.Sprintf("stun:%s:%d", coturnHost, coturnPort),
-		DirectTimeout: 6 * time.Second,
-		LeaseDL:       bp.leaseDL,
-		CtlDL:         bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             callerProv,
+		STUNURI:            fmt.Sprintf("stun:%s:%d", coturnHost, coturnPort),
+		DirectTimeout:      6 * time.Second,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession with shared STUN+TURN host:port failed: %v", err)
@@ -2088,14 +2187,15 @@ func TestTurnUDPUDPBeforeWave2WSOrderingStillCommitsTurnUDP(t *testing.T) {
 	}()
 
 	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:          cr.boot,
-		Secret:        sec,
-		DataDialer:    dataDialer,
-		Direct:        callerProv,
-		STUNURI:       fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-		DirectTimeout: 6 * time.Second,
-		LeaseDL:       leaseDL,
-		CtlDL:         ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               cr.boot,
+		Secret:             sec,
+		DataDialer:         dataDialer,
+		Direct:             callerProv,
+		STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+		DirectTimeout:      6 * time.Second,
+		LeaseDL:            leaseDL,
+		CtlDL:              ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession under delayed Wave 2 failed: %v", err)
@@ -2175,15 +2275,16 @@ func TestTurnUDPOwnerRecordsTurnUnreachableWhenCancelledByCaller(t *testing.T) {
 	}()
 
 	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot:              bp.callerBoot,
-		Secret:            bp.callerSecret,
-		DataDialer:        bp.dataDialer,
-		Direct:            callerProv,
-		STUNURI:           fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
-		STUNGatherTimeout: 400 * time.Millisecond,
-		DirectTimeout:     1200 * time.Millisecond,
-		LeaseDL:           bp.leaseDL,
-		CtlDL:             bp.ctlDL,
+		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
+		Boot:               bp.callerBoot,
+		Secret:             bp.callerSecret,
+		DataDialer:         bp.dataDialer,
+		Direct:             callerProv,
+		STUNURI:            fmt.Sprintf("stun:%s:%d", stunIP, stunPort),
+		STUNGatherTimeout:  400 * time.Millisecond,
+		DirectTimeout:      1200 * time.Millisecond,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
 	})
 	if err != nil {
 		t.Fatalf("NegotiateCallerSession fallback failed: %v", err)

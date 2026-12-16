@@ -563,6 +563,18 @@ func (hxTimeoutErr) Temporary() bool { return true }
 
 // --- Drop predicates for §13 rows ---
 
+// hxDropUDPUntil blocks every datagram until d after the first one the
+// fabric saw (ICE starts at t=0 of the race), then passes everything (X4:
+// late ICE).
+func hxDropUDPUntil(d time.Duration) hxDropFunc {
+	var first atomic.Int64
+	return func(*hxRouter, hxDir, []byte) bool {
+		now := hxNow()
+		first.CompareAndSwap(0, now)
+		return time.Duration(now-first.Load()) < d
+	}
+}
+
 // hxDropAllUDP blocks every datagram (X2: UDP blocked, no IPv6/TURN).
 func hxDropAllUDP(*hxRouter, hxDir, []byte) bool { return true }
 

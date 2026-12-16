@@ -455,8 +455,10 @@ func (cw *ControlWriter) ReleaseRetired(clientID uint64, bound time.Duration) (r
 	t := time.NewTimer(bound)
 	defer t.Stop()
 	select {
-	case <-done:
-		return true
+	case err := <-done:
+		// A release the writer could not write (a closed or failed control
+		// socket) did not release the device either (codex S2-5).
+		return err == nil
 	case <-t.C:
 		return false
 	}

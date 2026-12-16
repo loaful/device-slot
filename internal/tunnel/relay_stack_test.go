@@ -990,8 +990,12 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		}
 	})
 
-	// 6. No false teardown during 9 s stalls (two 9 s stalls during 270 KiB/s transfer).
-	t.Run("no_false_teardown_during_9s_stalls", func(t *testing.T) {
+	// 6. No false teardown during sub-threshold stalls (two 1.8 s stalls
+	// during a 270 KiB/s transfer). v0.9.0 spec §9 declares an active
+	// carrier dead after 3 consecutive missed 1 s challenges, so a stall
+	// shorter than 2 s misses at most 2; a longer stall is a dead carrier
+	// that the lease-scoped session recovers from (internal/session).
+	t.Run("no_false_teardown_during_sub_threshold_stalls", func(t *testing.T) {
 		t.Parallel()
 		relay := startEmulatedSlowRelay(t, relayCapBps, 40*time.Millisecond)
 		up := startRelayTestUpstream(t, "USB-RELAY-1")
@@ -1004,28 +1008,28 @@ func TestEmulatedSlowStallingRelaySessionStack(t *testing.T) {
 		go func() {
 			defer close(done)
 			time.Sleep(1 * time.Second)
-			relay.StallAll(9 * time.Second)
-			time.Sleep(11 * time.Second)
-			relay.StallAll(9 * time.Second)
+			relay.StallAll(1800 * time.Millisecond)
+			time.Sleep(4 * time.Second)
+			relay.StallAll(1800 * time.Millisecond)
 		}()
 
 		_, dur := uploadADBSyncShaped(t, rs, 2*1024*1024)
 		<-done
 		select {
 		case <-rs.Done():
-			t.Fatalf("session falsely tore down during 9s stalls: %+v", rs.CloseReport())
+			t.Fatalf("session falsely tore down during sub-threshold stalls: %+v", rs.CloseReport())
 		default:
 		}
-		st, err := rs.OpenService(context.Background(), "shell:echo after-9s-stalls")
+		st, err := rs.OpenService(context.Background(), "shell:echo after-stalls")
 		if err != nil {
-			t.Fatalf("shell after 9s stalls: %v", err)
+			t.Fatalf("shell after sub-threshold stalls: %v", err)
 		}
 		out, _ := io.ReadAll(st)
 		_ = st.Close()
-		if string(out) != "after-9s-stalls\n" {
+		if string(out) != "after-stalls\n" {
 			t.Fatalf("post-stall shell got %q", string(out))
 		}
-		t.Logf("2 MiB + two 9s stalls completed cleanly in %v", dur.Round(time.Millisecond))
+		t.Logf("2 MiB + two 1.8 s stalls completed cleanly in %v", dur.Round(time.Millisecond))
 	})
 
 	// 7. Terminal intent + ack delivered while data lane is saturated AND after

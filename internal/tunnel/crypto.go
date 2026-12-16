@@ -486,6 +486,27 @@ func HandshakeCallerConn(
 	return handshakeCallerFrame(ctx, newNetFrameConn(conn), ticket, auth, channel, streamID, now)
 }
 
+// closeCodeError keeps the broker's WebSocket close code of a failed
+// handshake next to its envelope (the rendezvous ladder tells a 1008
+// refusal from a closed pairing, v0.9.0 spec §8).
+type closeCodeError struct {
+	code int
+	err  *envelope.Error
+}
+
+func (e *closeCodeError) Error() string { return e.err.Error() }
+func (e *closeCodeError) Unwrap() error { return e.err }
+
+// RelayCloseCode returns the WebSocket close code a broker sent before a
+// relay handshake completed, or -1.
+func RelayCloseCode(err error) int {
+	var ce *closeCodeError
+	if errors.As(err, &ce) {
+		return ce.code
+	}
+	return -1
+}
+
 func wrapHandshakeReadErr(phase string, err error) error {
 	return wrapHandshakeIOErr(phase, err)
 }
@@ -496,7 +517,7 @@ func wrapHandshakeIOErr(phase string, err error) error {
 		return envErr
 	}
 	if code := websocket.CloseStatus(err); code != -1 {
-		return envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))
+		return &closeCodeError{code: int(code), err: envelope.New(envelope.CodeBrokerUnreachable, "%s: websocket closed (code %d)", phase, int(code))}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return envelope.New(envelope.CodeBrokerUnreachable, "%s: timed out", phase)

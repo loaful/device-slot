@@ -73,6 +73,10 @@ type CreditWindow struct {
 	creditedSeq uint64
 	// seqOrder maps sent sequence numbers currently in flight (monotonically increasing).
 	inFlightSeqs []uint64
+	inFlightAt   []time.Time // send time of each in-flight frame
+	// lastCredit is when the Caller last credited a frame (the
+	// busy-direction rule, spec §9).
+	lastCredit time.Time
 }
 
 // NewCreditWindow initializes a CreditWindow with an explicit starting window
@@ -160,7 +164,26 @@ func (c *CreditWindow) OnSend(seq uint64) {
 	c.lastSentSeq = seq
 	if seq > c.creditedSeq {
 		c.inFlightSeqs = append(c.inFlightSeqs, seq)
+		c.inFlightAt = append(c.inFlightAt, time.Now())
 	}
+}
+
+// StalledFor reports how long the video direction has been busy without
+// a peer receipt (spec §9 Dead: outstanding sent bytes and no
+// authenticated receipt): the age of the oldest uncredited frame, or the
+// time since the last credit when that is later. 0 with nothing in
+// flight: a static screen never stalls, at any frame rate (codex S2-6).
+func (c *CreditWindow) StalledFor(now time.Time) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.inFlightAt) == 0 {
+		return 0
+	}
+	since := c.inFlightAt[0]
+	if c.lastCredit.After(since) {
+		since = c.lastCredit
+	}
+	return now.Sub(since)
 }
 
 // OnCredit advances the cumulative credited sequence number (from either a
@@ -176,6 +199,7 @@ func (c *CreditWindow) OnCredit(seq uint64) {
 	if seq <= c.creditedSeq {
 		return
 	}
+	c.lastCredit = time.Now()
 	c.creditedSeq = seq
 	// Drop all in-flight entries <= creditedSeq.
 	cut := 0
@@ -184,6 +208,7 @@ func (c *CreditWindow) OnCredit(seq uint64) {
 	}
 	if cut > 0 {
 		c.inFlightSeqs = append(c.inFlightSeqs[:0], c.inFlightSeqs[cut:]...)
+		c.inFlightAt = append(c.inFlightAt[:0], c.inFlightAt[cut:]...)
 	}
 }
 

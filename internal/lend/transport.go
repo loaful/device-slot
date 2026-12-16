@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -328,9 +329,10 @@ type SignalingMessage struct {
 // SignalingConn owns the open mutually pinned TLS 1.3 `/v1/lend` connection
 // after Accept until Caller closes it after path commit (spec §3).
 type SignalingConn struct {
-	rid     string
-	tlsConn *tls.Conn
-	cleanup func()
+	rid       string
+	conn      signalConn
+	closeConn func()
+	cleanup   func()
 
 	writeMu   sync.Mutex
 	readMu    sync.Mutex
@@ -338,12 +340,23 @@ type SignalingConn struct {
 	closedCh  chan struct{}
 }
 
+// signalConn is the transport under a SignalingConn: the mutually pinned
+// TLS 1.3 /v1/lend conn at activation, or the authenticated signaling ladder
+// lane of a direct recovery.
+type signalConn interface {
+	io.Reader
+	io.Writer
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
 func newSignalingConn(rid string, tlsConn *tls.Conn, cleanup func()) *SignalingConn {
 	return &SignalingConn{
-		rid:      rid,
-		tlsConn:  tlsConn,
-		cleanup:  cleanup,
-		closedCh: make(chan struct{}),
+		rid:       rid,
+		conn:      tlsConn,
+		closeConn: func() { closeTLSConn(tlsConn) },
+		cleanup:   cleanup,
+		closedCh:  make(chan struct{}),
 	}
 }
 
@@ -362,7 +375,9 @@ func (s *SignalingConn) Close() error {
 	}
 	s.closeOnce.Do(func() {
 		close(s.closedCh)
-		closeTLSConn(s.tlsConn)
+		if s.closeConn != nil {
+			s.closeConn()
+		}
 		if s.cleanup != nil {
 			s.cleanup()
 		}
@@ -372,7 +387,7 @@ func (s *SignalingConn) Close() error {
 
 // SendCandidates writes one validated PathCandidates wave onto `/v1/lend`.
 func (s *SignalingConn) SendCandidates(ctx context.Context, msg PathCandidates) error {
-	if s == nil || s.tlsConn == nil {
+	if s == nil || s.conn == nil {
 		return envelope.New(envelope.CodeBrokerUnreachable, "signaling channel closed")
 	}
 	msg.Type = msgTypePathCandidates
@@ -386,7 +401,7 @@ func (s *SignalingConn) SendCandidates(ctx context.Context, msg PathCandidates) 
 
 // SendChoose writes one validated PathChoose{relay} message onto `/v1/lend`.
 func (s *SignalingConn) SendChoose(ctx context.Context, msg PathChoose) error {
-	if s == nil || s.tlsConn == nil {
+	if s == nil || s.conn == nil {
 		return envelope.New(envelope.CodeBrokerUnreachable, "signaling channel closed")
 	}
 	msg.Type = msgTypePathChoose
@@ -410,25 +425,25 @@ func (s *SignalingConn) writeFrame(ctx context.Context, v any) error {
 		stop   func() bool
 	)
 	if dl, ok := ctx.Deadline(); ok {
-		_ = s.tlsConn.SetWriteDeadline(dl)
+		_ = s.conn.SetWriteDeadline(dl)
 	} else {
-		_ = s.tlsConn.SetWriteDeadline(time.Now().Add(defaultHandshakeTimeout))
+		_ = s.conn.SetWriteDeadline(time.Now().Add(defaultHandshakeTimeout))
 	}
 	if ctx.Done() != nil {
 		doneCh = make(chan struct{})
 		stop = context.AfterFunc(ctx, func() {
 			defer close(doneCh)
-			_ = s.tlsConn.SetWriteDeadline(time.Unix(1, 0))
+			_ = s.conn.SetWriteDeadline(time.Unix(1, 0))
 		})
 	}
 	defer func() {
 		if stop != nil && !stop() {
 			<-doneCh
 		}
-		_ = s.tlsConn.SetWriteDeadline(time.Time{})
+		_ = s.conn.SetWriteDeadline(time.Time{})
 	}()
 
-	if err := writeBootstrapFrame(s.tlsConn, v); err != nil {
+	if err := writeBootstrapFrame(s.conn, v); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -440,7 +455,7 @@ func (s *SignalingConn) writeFrame(ctx context.Context, v any) error {
 // ReadMessage reads and strictly decodes the next post-Accept signaling message
 // from `/v1/lend`.
 func (s *SignalingConn) ReadMessage(ctx context.Context) (SignalingMessage, error) {
-	if s == nil || s.tlsConn == nil {
+	if s == nil || s.conn == nil {
 		return SignalingMessage{}, envelope.New(envelope.CodeBrokerUnreachable, "signaling channel closed")
 	}
 	if err := ctx.Err(); err != nil {
@@ -454,25 +469,25 @@ func (s *SignalingConn) ReadMessage(ctx context.Context) (SignalingMessage, erro
 		stop   func() bool
 	)
 	if dl, ok := ctx.Deadline(); ok {
-		_ = s.tlsConn.SetReadDeadline(dl)
+		_ = s.conn.SetReadDeadline(dl)
 	} else {
-		_ = s.tlsConn.SetReadDeadline(time.Time{})
+		_ = s.conn.SetReadDeadline(time.Time{})
 	}
 	if ctx.Done() != nil {
 		doneCh = make(chan struct{})
 		stop = context.AfterFunc(ctx, func() {
 			defer close(doneCh)
-			_ = s.tlsConn.SetReadDeadline(time.Unix(1, 0))
+			_ = s.conn.SetReadDeadline(time.Unix(1, 0))
 		})
 	}
 	defer func() {
 		if stop != nil && !stop() {
 			<-doneCh
 		}
-		_ = s.tlsConn.SetReadDeadline(time.Time{})
+		_ = s.conn.SetReadDeadline(time.Time{})
 	}()
 
-	raw, err := readBootstrapRaw(s.tlsConn)
+	raw, err := readBootstrapRaw(s.conn)
 	if err != nil {
 		if ctx.Err() != nil {
 			return SignalingMessage{}, ctx.Err()
@@ -641,6 +656,9 @@ type DirectAttemptParams struct {
 	Now                    func() time.Time
 	NowMono                func() time.Duration
 	OnCommit               func(path tunnel.PathKind, epoch uint64) error
+	// CommitGuard is the Host floor check for a recovery carrier (v0.9.0
+	// spec §6.3), installed on the Session before it reads ctl.
+	CommitGuard func(path tunnel.PathKind, base, epoch uint64) error
 }
 
 // DirectResult holds the established direct Session (wrapping 2 native QUIC

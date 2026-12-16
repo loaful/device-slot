@@ -443,6 +443,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 	if !exists {
 		if len(s.pendingData) >= s.cfg.MaxPendingRend {
 			s.mu.Unlock()
+			_ = ws.Close(websocket.StatusTryAgainLater, "broker pending rendezvous limit reached")
 			return
 		}
 		pc = &pendingChannel{
@@ -468,6 +469,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 				delete(s.pendingData, key)
 			}
 			s.mu.Unlock()
+			_ = ws.Close(websocket.StatusNormalClosure, "rendezvous timed out")
 			return
 		case <-s.closeCh:
 			timer.Stop()
@@ -494,11 +496,15 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Second peer arrives: verify complementary role and active channel bound.
+	// Second peer arrives: verify complementary role and active channel
+	// bound. A duplicate role or a third socket is refused with 1008, like
+	// the Worker (the rendezvous ladder tells a refusal from a closed
+	// pairing by this code, v0.9.0 spec §8).
 	var peerWS *websocket.Conn
 	if role == relayproto.RoleHost {
 		if pc.hostWS != nil || pc.callerWS == nil {
 			s.mu.Unlock()
+			_ = ws.Close(websocket.StatusPolicyViolation, "data channel already has this peer")
 			return
 		}
 		pc.hostWS = ws
@@ -506,6 +512,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if pc.callerWS != nil || pc.hostWS == nil {
 			s.mu.Unlock()
+			_ = ws.Close(websocket.StatusPolicyViolation, "data channel already has this peer")
 			return
 		}
 		pc.callerWS = ws
@@ -517,6 +524,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		close(pc.done)
 		close(pc.ready)
 		s.mu.Unlock()
+		_ = ws.Close(websocket.StatusTryAgainLater, "broker active data channel limit reached")
 		return
 	}
 	close(pc.ready)

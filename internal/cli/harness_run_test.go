@@ -41,6 +41,7 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -74,6 +75,20 @@ type hxScenario struct {
 	// Sinks, when non-nil, is the Host device sink log to use (tests that
 	// inspect or steer the Host's device dials from Exec).
 	Sinks *hxSinkLog
+
+	// Cut, when non-nil, blackholes every path mid-lease (failover rows).
+	Cut *hxCutPlan
+}
+
+// hxCutPlan blackholes the broker path and the UDP fabric After the first
+// video frame, For a while, then restores both (v0.9.0 matrix F1-F3).
+type hxCutPlan struct {
+	After time.Duration
+	For   time.Duration
+	// Hold, when set, holds only the relay channels it selects instead of
+	// every path (spec §13 F3: screen only, ctl only, data only, one
+	// direction).
+	Hold *hxHold
 }
 
 // hxStopPlan schedules an Owner Stop through the per-lease control socket,
@@ -124,6 +139,36 @@ type hxResult struct {
 	TapLatency  []time.Duration
 	TapsSent    int
 	DataUpgrade int64 // /v1/data requests seen by the broker
+
+	// Failover (Cut rows), measured from the cut and from the restore.
+	CutDetectCaller, CutDetectHost time.Duration // cut -> each side declared the carrier lost
+	// CutMTTR is restore -> live: the later of the first fresh
+	// current-generation frame (CutFrameMTTR) and the frame executing a
+	// post-restore input (CutInputMTTR).
+	CutMTTR, CutFrameMTTR, CutInputMTTR time.Duration
+	// EndAfterLoss* is each side's loss declaration -> Link end when the
+	// lease ended inside the outage (F2), with the Link's end cause.
+	EndAfterLossCaller, EndAfterLossHost time.Duration
+	// UDPSent counts every datagram offered to the fabric during the run;
+	// ChannelsAfterCut lists the relay channels opened after the cut.
+	UDPSent                      int64
+	ChannelsAfterCut             []string
+	EndCauseCaller, EndCauseHost string
+	Crossings                    int  // carriers published after the activation (Caller)
+	HelloGens                    int  // distinct screen stream generations seen
+	LeaseSurvived                bool // the Caller hold stayed active through the cut
+	// CutToCaller and CutToHost are the relay bytes delivered toward each
+	// role in the first 2 s of a cut (one-way rows).
+	CutToCaller, CutToHost int64
+	// The ADB stream open across the cut: whether it ended (EOF or error)
+	// and how long after the cut, and the stamped lines it carried after
+	// the restore (a stream that survived an undeclared blip keeps going).
+	InflightEnded             bool
+	InflightEndAfterCut       time.Duration
+	InflightLinesAfterRestore int
+	RecoveredPath             string // path of the Caller's last replacement carrier
+	// Fresh ADB shells after the screen was live again: tried and succeeded.
+	PostShellTried, PostShellOK int
 
 	// Impairment evidence: the row's drop predicate fired, and on which side.
 	HookDroppedC2H, HookDroppedH2C int64
@@ -407,6 +452,35 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		sendMu.Unlock()
 	})
 	defer restoreObserver()
+	var cutNS, restoreNS, lossCallerNS, lossHostNS, endCallerNS, endHostNS atomic.Int64
+	var cutGen atomic.Pointer[string] // the stream generation at the cut
+	var endCallerCause, endHostCause atomic.Value
+	var crossings atomic.Int32
+	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
+	restoreLinkObs := session.ObserveLinkEvents(func(ev session.LinkEvent) {
+		now := hxNow()
+		switch {
+		case ev.Kind == "loss" && ev.Caller:
+			lossCallerNS.CompareAndSwap(0, now)
+		case ev.Kind == "loss":
+			lossHostNS.CompareAndSwap(0, now)
+		case ev.Kind == "crossing" && ev.Caller:
+			crossings.Add(1)
+			recoveredPath.Store(string(ev.Path))
+		case ev.Kind == "end" && ev.Caller:
+			if endCallerNS.CompareAndSwap(0, now) {
+				endCallerCause.Store(string(ev.Cause))
+			}
+		case ev.Kind == "end":
+			if endHostNS.CompareAndSwap(0, now) {
+				endHostCause.Store(string(ev.Cause))
+			}
+		}
+		if os.Getenv("HX_DEBUG_LINK") != "" {
+			t.Logf("DEBUG link event caller=%t kind=%s epoch=%d path=%s cause=%s", ev.Caller, ev.Kind, ev.Epoch, ev.Path, ev.Cause)
+		}
+	})
+	defer restoreLinkObs()
 	sendsBetween := func(lo, hi int64) int {
 		sendMu.Lock()
 		defer sendMu.Unlock()
@@ -593,13 +667,18 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 
 	var (
-		callerMu     sync.Mutex
-		deliveries   []hxDelivery
-		frameArrNS   []int64
-		pressureDone = make(chan struct{})
-		pressureOnce sync.Once
-		tapSent      = map[uint64]int64{}
-		tapLat       []time.Duration
+		callerMu   sync.Mutex
+		deliveries []hxDelivery
+		frameArrNS []int64
+		// freshNS is the first frame after the restore that the device
+		// emitted after the restore under the generation current at its
+		// receipt; probeNS is when the frame executing the post-restore
+		// probe tap arrived (codex S2-10).
+		freshNS, probeNS int64
+		pressureDone     = make(chan struct{})
+		pressureOnce     sync.Once
+		tapSent          = map[uint64]int64{}
+		tapLat           []time.Duration
 	)
 	deliver := func(emitNS int64, frame bool) {
 		callerMu.Lock()
@@ -679,10 +758,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			_ = screen.DecodeJSONRecord(rec.Body, &hello)
 			g0 := hello.StreamGen
 			curGen.Store(&g0)
+			gens := map[string]bool{g0: true}
 			if err := write(screen.RecordControl, screen.ControlMessage{Op: "stream"}); err != nil {
 				bail("stream: %v", err)
 				return
 			}
+			keyGens := map[string]bool{} // generations whose keyframe arrived (callerMu)
 			firstFrame := make(chan struct{})
 			var firstOnce sync.Once
 			readerDone := make(chan struct{})
@@ -701,6 +782,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						if screen.DecodeJSONRecord(rr.Body, &h) == nil {
 							callerMu.Lock()
 							hello = h
+							gens[h.StreamGen] = true
 							callerMu.Unlock()
 							g := h.StreamGen
 							curGen.Store(&g)
@@ -713,6 +795,25 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						tap, emitNS, ok := hxParseMarker(vf.AnnexB)
 						callerMu.Lock()
 						frameArrNS = append(frameArrNS, now)
+						if vf.Flags&screen.FlagVideoKeyFrame != 0 {
+							keyGens[hello.StreamGen] = true
+						}
+						// Provenance (codex S2-10): after a declared loss a
+						// fresh frame belongs to a new live generation whose
+						// keyframe arrived (decodable), and the probe executes
+						// under that same generation; an undeclared blip keeps
+						// its generation.
+						current := true
+						if lossCallerNS.Load() != 0 {
+							cg := cutGen.Load()
+							current = cg != nil && hello.StreamGen != *cg && keyGens[hello.StreamGen]
+						}
+						if r := restoreNS.Load(); r != 0 && freshNS == 0 && ok && emitNS > r && current {
+							freshNS = now
+						}
+						if ok && tap == hxProbeTap && probeNS == 0 && restoreNS.Load() != 0 && current {
+							probeNS = now
+						}
 						if ok && tap != 0 {
 							if st, sent := tapSent[tap]; sent {
 								tapLat = append(tapLat, time.Duration(now-st))
@@ -743,6 +844,132 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			case <-readerDone:
 			case <-time.After(15 * time.Second):
 			}
+			var cutWG sync.WaitGroup
+			if sc.Cut != nil && firstFrameNS.Load() != 0 {
+				cutWG.Add(1)
+				go func() {
+					defer cutWG.Done()
+					// One ADB stream is open across the cut (spec §13 F1:
+					// older ops EOF without replay; an undeclared blip
+					// changes nothing).
+					var inflightWG sync.WaitGroup
+					var inflight net.Conn
+					var afterRestore atomic.Int64
+					var closing atomic.Bool // the harness closes a surviving stream itself
+					if hold.Data.ADBServerSocket != "" {
+						if c, err := hxDialService(hold.Data.ADBServerSocket, serial, hxStreamService); err == nil {
+							inflight = c
+							inflightWG.Add(1)
+							go func() {
+								defer inflightWG.Done()
+								hxScanLines(c, func(int64) {
+									if restoreNS.Load() != 0 {
+										afterRestore.Add(1)
+									}
+								})
+								if cut := cutNS.Load(); cut != 0 && !closing.Load() {
+									callerMu.Lock()
+									res.InflightEnded = true
+									res.InflightEndAfterCut = time.Duration(hxNow() - cut)
+									callerMu.Unlock()
+								}
+							}()
+						}
+					}
+					time.Sleep(sc.Cut.After)
+					if g := curGen.Load(); g != nil {
+						cutGen.Store(g)
+					}
+					cutNS.Store(hxNow())
+					c0, h0 := hb.proxy.toCaller.Load(), hb.proxy.toHost.Load()
+					if sc.Cut.Hold != nil {
+						hb.proxy.hold.Store(sc.Cut.Hold)
+					} else {
+						router.setDrop(hxDropAllUDP)
+						hb.proxy.blackhole.Store(true)
+					}
+					// Bytes still delivered toward each role in the first 2 s
+					// of the cut, before any detection (F3oneway).
+					early := min(2*time.Second, sc.Cut.For)
+					time.Sleep(early)
+					callerMu.Lock()
+					res.CutToCaller, res.CutToHost = hb.proxy.toCaller.Load()-c0, hb.proxy.toHost.Load()-h0
+					callerMu.Unlock()
+					time.Sleep(sc.Cut.For - early)
+					router.setDrop(sc.Drop)
+					hb.proxy.blackhole.Store(false)
+					hb.proxy.hold.Store(nil)
+					restore := hxNow()
+					restoreNS.Store(restore)
+					// Live again = a distinct frame the device emitted after the
+					// restore under the current generation, plus one input that
+					// executed (its frame came back); then fresh shells (or 10 s).
+					live := time.Now().Add(10 * time.Second)
+					waitFor := func(cond func() bool) bool {
+						for time.Now().Before(live) {
+							callerMu.Lock()
+							ok := cond()
+							callerMu.Unlock()
+							if ok {
+								return true
+							}
+							time.Sleep(10 * time.Millisecond)
+						}
+						return false
+					}
+					if waitFor(func() bool { return freshNS != 0 }) && sc.Rights != lend.RightsView {
+						// Probe taps until one executes: the first may still
+						// race the reattachment.
+						for probeID := uint64(1 << 40); time.Now().Before(live); probeID += 2 {
+							callerMu.Lock()
+							ep, w, h := hello.Epoch, uint16(hello.Width), uint16(hello.Height)
+							done := probeNS != 0
+							callerMu.Unlock()
+							if done {
+								break
+							}
+							_ = write(screen.RecordInput, screen.InputMessage{ID: probeID, Epoch: ep, Op: "touch", Action: "down", X: int32(hxProbeTap), Y: 100, Width: w, Height: h, Pressure: 1})
+							_ = write(screen.RecordInput, screen.InputMessage{ID: probeID + 1, Epoch: ep, Op: "touch", Action: "up", X: int32(hxProbeTap), Y: 100, Width: w, Height: h})
+							t0 := time.Now()
+							waitFor(func() bool { return probeNS != 0 || time.Since(t0) > 300*time.Millisecond })
+						}
+					}
+					if hold.Data.ADBServerSocket != "" {
+						tried, ok := 0, 0
+						for i := 0; i < 10; i++ {
+							tried++
+							c, err := hxDialService(hold.Data.ADBServerSocket, serial, hxPingService)
+							if err != nil {
+								continue
+							}
+							_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+							b, rerr := io.ReadAll(c)
+							_ = c.Close()
+							if rerr == nil && bytes.Contains(b, []byte("pong")) {
+								ok++
+							}
+						}
+						callerMu.Lock()
+						res.PostShellTried, res.PostShellOK = tried, ok
+						callerMu.Unlock()
+					}
+					if inflight != nil {
+						time.Sleep(300 * time.Millisecond) // a surviving stream keeps emitting
+						closing.Store(true)
+						_ = inflight.Close()
+						inflightWG.Wait()
+						callerMu.Lock()
+						res.InflightLinesAfterRestore = int(afterRestore.Load())
+						callerMu.Unlock()
+					}
+				}()
+			}
+			defer func() {
+				cutWG.Wait()
+				callerMu.Lock()
+				res.HelloGens = len(gens)
+				callerMu.Unlock()
+			}()
 
 			// Taps: DOWN carries the tap id in x; the device stamps the next frame.
 			var tapWG sync.WaitGroup
@@ -896,6 +1123,40 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		res.QUICAfterClick = since(f)
 	}
 	res.Frames = len(frameArrNS)
+	res.Crossings = int(crossings.Load())
+	res.UDPSent = router.sent[0].Load() + router.sent[1].Load()
+	if c := cutNS.Load(); c != 0 {
+		res.ChannelsAfterCut = hb.proxy.channelsAfter(c)
+	}
+	if c, r := cutNS.Load(), restoreNS.Load(); c != 0 && r != 0 {
+		if v := lossCallerNS.Load(); v != 0 {
+			res.CutDetectCaller = time.Duration(v - c)
+		}
+		if v := lossHostNS.Load(); v != 0 {
+			res.CutDetectHost = time.Duration(v - c)
+		}
+		if freshNS != 0 {
+			res.CutFrameMTTR = time.Duration(freshNS - r)
+		}
+		if probeNS != 0 {
+			res.CutInputMTTR = time.Duration(probeNS - r)
+		}
+		if freshNS != 0 && (probeNS != 0 || sc.Rights == lend.RightsView) {
+			res.CutMTTR = time.Duration(max(freshNS, probeNS) - r)
+		}
+		if p, ok := recoveredPath.Load().(string); ok {
+			res.RecoveredPath = p
+		}
+		// A lease that ended inside the outage: loss declaration -> end.
+		if v, l := endCallerNS.Load(), lossCallerNS.Load(); v != 0 && l != 0 && v < r {
+			res.EndAfterLossCaller = time.Duration(v - l)
+			res.EndCauseCaller, _ = endCallerCause.Load().(string)
+		}
+		if v, l := endHostNS.Load(), lossHostNS.Load(); v != 0 && l != 0 && v < r {
+			res.EndAfterLossHost = time.Duration(v - l)
+			res.EndCauseHost, _ = endHostCause.Load().(string)
+		}
+	}
 	for i := 1; i < len(frameArrNS); i++ {
 		g := time.Duration(frameArrNS[i] - frameArrNS[i-1])
 		res.FrameGaps = append(res.FrameGaps, g)

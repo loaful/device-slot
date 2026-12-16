@@ -1757,3 +1757,126 @@ func TestPreviousALPNsRejectedCleanly(t *testing.T) {
 		}
 	})
 }
+
+// codex S2-2: in auto mode the Caller signals relay_dial early, the Host's
+// relay dial fails, and the direct attempt then completes and commits. The
+// Host must return the direct session, not wait on the finished relay dial.
+func TestNegotiateHostRelayFailsThenDirectCommits(t *testing.T) {
+	_, brokerURL := startTestLendBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+	failDialer := tunnel.DataChannelDialer(func(context.Context, string, string, string) (*websocket.Conn, error) {
+		return nil, errors.New("relay unreachable")
+	})
+	direct := newPipeDirectProvider()
+	direct.callerDelayBeforeOK = 400 * time.Millisecond
+
+	type hOut struct {
+		res lend.HostNegotiateResult
+		err error
+	}
+	hCh := make(chan hOut, 1)
+	go func() {
+		r, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              bp.hostBoot,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEph,
+			ExpectedCallerPub: bp.sec.CallerPub,
+			DataDialer:        failDialer,
+			Direct:            direct,
+			DirectWaitCap:     3 * time.Second,
+			LeaseDL:           bp.leaseDL,
+			CtlDL:             bp.ctlDL,
+		})
+		hCh <- hOut{res: r, err: herr}
+	}()
+	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot:               bp.callerBoot,
+		Secret:             bp.sec,
+		DataDialer:         failDialer,
+		Direct:             direct,
+		HappyEyeballsDelay: 50 * time.Millisecond,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
+	})
+	if err != nil {
+		t.Fatalf("caller: %v", err)
+	}
+	defer cSess.Close()
+	if p := cSess.Path(); p == tunnel.PathRelay {
+		t.Fatalf("caller committed %s, want direct", p)
+	}
+	select {
+	case h := <-hCh:
+		if h.err != nil {
+			t.Fatalf("host: %v", h.err)
+		}
+		defer h.res.Session.Close()
+		if p := h.res.Session.Path(); p == tunnel.PathRelay {
+			t.Fatalf("host committed %s, want direct", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host did not return after the direct commit (waiting on a finished relay dial)")
+	}
+}
+
+// lateSecurityCaller is a direct provider whose Caller attempt reports a
+// security failure after relay is ready, even when cancelled.
+type lateSecurityCaller struct {
+	*pipeDirectProvider
+	after time.Duration
+}
+
+func (l lateSecurityCaller) EstablishCaller(context.Context, lend.DirectAttemptParams) (*lend.DirectResult, error) {
+	time.Sleep(l.after)
+	return &lend.DirectResult{}, envelope.New(envelope.CodeApprovalBindingFailed, "tls pin mismatch")
+}
+
+// codex S2-3: relay commits first under Happy Eyeballs while the direct
+// attempt then reports a security/policy failure: the lease aborts instead
+// of committing relay.
+func TestNegotiateCallerRelayWinStillAbortsOnDirectSecurityError(t *testing.T) {
+	_, brokerURL := startTestLendBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
+	dialer, err := lend.NewLendDataDialer(brokerURL, bp.hostBoot.Grant.DataRouteID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := lateSecurityCaller{pipeDirectProvider: newPipeDirectProvider(), after: 1500 * time.Millisecond}
+	go func() {
+		r, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
+			Boot:              bp.hostBoot,
+			HostPriv:          bp.hostPriv,
+			HostEphPriv:       bp.hostEph,
+			ExpectedCallerPub: bp.sec.CallerPub,
+			DataDialer:        dialer,
+			Direct:            direct,
+			DirectWaitCap:     3 * time.Second,
+			LeaseDL:           bp.leaseDL,
+			CtlDL:             bp.ctlDL,
+		})
+		if herr == nil && r.Session != nil {
+			_ = r.Session.Close()
+		}
+	}()
+	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot:               bp.callerBoot,
+		Secret:             bp.sec,
+		DataDialer:         dialer,
+		Direct:             direct,
+		HappyEyeballsDelay: 50 * time.Millisecond,
+		LeaseDL:            bp.leaseDL,
+		CtlDL:              bp.ctlDL,
+	})
+	if err == nil {
+		p := sess.Path()
+		_ = sess.Close()
+		t.Fatalf("caller committed %s despite a direct security failure", p)
+	}
+	if c := envelope.As(err).Code; c != envelope.CodeApprovalBindingFailed {
+		t.Fatalf("caller error code = %v (%v), want approval_binding_failed", c, err)
+	}
+}

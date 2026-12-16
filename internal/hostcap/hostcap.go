@@ -95,5 +95,5 @@ type Driver interface {
 	OpenDevice(spec DeviceSpec) (Device, error)
 	// Serve starts the capability service for dev (a Device this driver
 	// opened) on the committed transport.
-	Serve(dev Device, transport *tunnel.Session, spec ServeSpec) (Session, error)
+	Serve(dev Device, transport tunnel.LeaseLink, spec ServeSpec) (Session, error)
 }

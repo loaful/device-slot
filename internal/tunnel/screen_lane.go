@@ -70,6 +70,10 @@ type ScreenLane struct {
 	MaxSize      int
 	MaxFPS       int
 	VideoBitRate int
+	// OnStalled, when set, declares the carrier this lane rides lost: the
+	// Host\'s video direction was busy with no Caller credit for 4 s (spec
+	// §9 busy-direction rule; codex S2-6).
+	OnStalled func()
 }
 
 // IsRelay reports whether this screen lane rides a dedicated relay WebSocket.

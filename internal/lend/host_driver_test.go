@@ -30,7 +30,7 @@ func (d *refusingDriver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, er
 	return dev, err
 }
 
-func (d *refusingDriver) Serve(hostcap.Device, *tunnel.Session, hostcap.ServeSpec) (hostcap.Session, error) {
+func (d *refusingDriver) Serve(hostcap.Device, tunnel.LeaseLink, hostcap.ServeSpec) (hostcap.Session, error) {
 	d.served.Add(1)
 	return nil, envelope.New(envelope.CodeInternal, "driver refuses this device")
 }

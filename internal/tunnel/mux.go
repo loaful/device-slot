@@ -234,6 +234,9 @@ type SessionConfig struct {
 	OnCommit         func(path PathKind, epoch uint64) error
 	OnProgress       func(phase ClosePhase, bytes uint64)
 	OnDataLaneClosed func()
+	// CommitGuard validates Commit(base, epoch) from the first ctl record on
+	// (see Session.SetCommitGuard).
+	CommitGuard func(path PathKind, base, epoch uint64) error
 }
 
 // MuxConfig configures dialing a relay Session over /v1/data (`channel=d1`
@@ -543,9 +546,13 @@ type Session struct {
 
 	watchdog *livenessWatchdog
 
-	streamsOpened     atomic.Uint64
-	activeOpened      atomic.Int64
-	activeAccepted    atomic.Int64
+	streamsOpened  atomic.Uint64
+	activeOpened   atomic.Int64
+	activeAccepted atomic.Int64
+	livenessHold   atomic.Int32
+	// pairedRGen is 1 + the rendezvous generation this recovery carrier was
+	// paired on (0: not a recovery carrier).
+	pairedRGen        atomic.Uint64
 	excessMu          sync.Mutex
 	consecutiveExcess int
 	lastExcessAt      time.Duration
@@ -570,6 +577,7 @@ type Session struct {
 	onTerminalSync      func(TerminalNotice)
 	onTerminal          func(TerminalNotice)
 	onCommit            func(path PathKind, epoch uint64) error
+	commitGuard         func(path PathKind, base, epoch uint64) error
 	onProgress          func(phase ClosePhase, bytes uint64)
 	onDataLaneClosed    func()
 	onPeerAttribution   func(PathAttribution)
@@ -584,11 +592,14 @@ type Session struct {
 	commitMu        sync.Mutex
 	commitAckCh     chan CtlMessage
 	commitDoneCh    chan struct{}
+	confirmCh       chan struct{} // Host: closed on the Caller's commit_confirm
+	confirmOnce     sync.Once
 	commitDoneOnce  sync.Once
 	committed       bool
 	commitForbidden bool
 	committedPath   PathKind
 	committedEpoch  uint64
+	committedBase   uint64
 
 	reportMu         sync.Mutex
 	cause            CloseCause
@@ -699,16 +710,17 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 		ctlWriteCancel:   ctlWriteCancel,
 		onTerminal:       cfg.OnTerminal,
 		onCommit:         cfg.OnCommit,
+		commitGuard:      cfg.CommitGuard,
 		onProgress:       cfg.OnProgress,
 		onDataLaneClosed: cfg.OnDataLaneClosed,
 		termRecvCh:       make(chan struct{}),
-		commitDoneCh:     make(chan struct{}),
-		peerAttrCh:       make(chan struct{}),
-		dataDone:         make(chan struct{}),
-		ctlDone:          make(chan struct{}),
-		done:             make(chan struct{}),
-		closeCh:          make(chan struct{}),
-		phase:            PhaseActive,
+		commitDoneCh:     make(chan struct{}), confirmCh: make(chan struct{}),
+		peerAttrCh: make(chan struct{}),
+		dataDone:   make(chan struct{}),
+		ctlDone:    make(chan struct{}),
+		done:       make(chan struct{}),
+		closeCh:    make(chan struct{}),
+		phase:      PhaseActive,
 	}
 
 	s.watchdog = newLivenessWatchdog(
@@ -727,6 +739,7 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 			s.recordCauseLocked(CauseLivenessLost, PhaseActive)
 			s.beginTeardown()
 		},
+		s.livenessActive,
 	)
 
 	// Install record-layer observability hooks for liveness tracking.
@@ -806,12 +819,57 @@ func (s *Session) SetScreenStats(fn func() (sessions, txB, rxB, txF, rxF uint64,
 }
 
 // ScreenMux returns the carrier-native screen stream mux, or nil on relay.
+// A screen served on it holds the carrier on the active liveness cadence
+// (spec §9) until its video stream closes, as a ctl-lane screen does.
 func (s *Session) ScreenMux() ScreenStreamMux {
 	if s == nil || s.dataMux == nil {
 		return nil
 	}
-	sm, _ := s.dataMux.(ScreenStreamMux)
-	return sm
+	sm, ok := s.dataMux.(ScreenStreamMux)
+	if !ok {
+		return nil
+	}
+	return livenessScreenMux{inner: sm, s: s}
+}
+
+type livenessScreenMux struct {
+	inner ScreenStreamMux
+	s     *Session
+}
+
+func (m livenessScreenMux) PrepareScreenAccept(gen uint32) (func(ctx context.Context) (ScreenConn, ScreenConn, error), func()) {
+	wait, cancel := m.inner.PrepareScreenAccept(gen)
+	return func(ctx context.Context) (ScreenConn, ScreenConn, error) {
+		video, input, err := wait(ctx)
+		if err != nil {
+			return video, input, err
+		}
+		return m.held(video), input, nil
+	}, cancel
+}
+
+func (m livenessScreenMux) OpenScreenStreams(ctx context.Context, gen uint32) (ScreenConn, ScreenConn, error) {
+	video, input, err := m.inner.OpenScreenStreams(ctx, gen)
+	if err != nil {
+		return video, input, err
+	}
+	return m.held(video), input, nil
+}
+
+func (m livenessScreenMux) held(video ScreenConn) ScreenConn {
+	return &heldScreenConn{ScreenConn: video, release: m.s.HoldLive()}
+}
+
+// heldScreenConn releases its liveness hold when the screen's video stream
+// closes.
+type heldScreenConn struct {
+	ScreenConn
+	release func()
+}
+
+func (c *heldScreenConn) Close() error {
+	c.release()
+	return c.ScreenConn.Close()
 }
 
 // SetTerminalSyncHook registers a fast, non-blocking synchronous hook invoked
@@ -1732,8 +1790,14 @@ func (s *Session) ctlReadLoop() {
 			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
 				continue
 			}
-			// v0.4.0 single-commit accepts strictly epoch == 1 (G3-A6).
-			if msg.Epoch != 1 {
+			// Without a commit guard a carrier accepts only the activation
+			// commit (epoch 1, base 0; G3-A6). A lease-scoped coordinator
+			// installs a guard that validates later epochs against its floor
+			// (v0.9.0 spec §6.3); each carrier still commits exactly once.
+			s.handlerMu.RLock()
+			guard := s.commitGuard
+			s.handlerMu.RUnlock()
+			if guard == nil && (msg.Epoch != 1 || msg.Base != 0) {
 				continue
 			}
 			// Bind committed path tier strictly to the actual carrier lane
@@ -1751,7 +1815,8 @@ func (s *Session) ctlReadLoop() {
 				continue
 			}
 			if s.committed {
-				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch
+				// The commit identity is (path, base, epoch) (codex S2-9).
+				same := s.committedPath == localPath && s.committedEpoch == msg.Epoch && s.committedBase == msg.Base
 				s.commitMu.Unlock()
 				if !same {
 					// Reject conflicting re-commit (G2-A1): keep first committed (path, epoch).
@@ -1763,12 +1828,19 @@ func (s *Session) ctlReadLoop() {
 					Fence:   s.fence,
 					Path:    localPath,
 					Epoch:   msg.Epoch,
+					Base:    msg.Base,
 				})
 				continue
 			}
 			s.handlerMu.RLock()
 			cb := s.onCommit
 			s.handlerMu.RUnlock()
+			if guard != nil {
+				if gerr := guard(localPath, msg.Base, msg.Epoch); gerr != nil {
+					s.commitMu.Unlock()
+					continue
+				}
+			}
 			if cb != nil {
 				if cerr := cb(localPath, msg.Epoch); cerr != nil {
 					s.commitMu.Unlock()
@@ -1778,6 +1850,7 @@ func (s *Session) ctlReadLoop() {
 			s.committed = true
 			s.committedPath = localPath
 			s.committedEpoch = msg.Epoch
+			s.committedBase = msg.Base
 			s.commitMu.Unlock()
 			s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
 			s.enqueueCtl(CtlMessage{
@@ -1786,7 +1859,20 @@ func (s *Session) ctlReadLoop() {
 				Fence:   s.fence,
 				Path:    localPath,
 				Epoch:   msg.Epoch,
+				Base:    msg.Base,
 			})
+
+		case CtlTypeCommitConfirm:
+			if s.isClient || msg.LeaseID != s.leaseID || msg.Fence != s.fence {
+				continue
+			}
+			s.commitMu.Lock()
+			// The full committed tuple (codex S2-9): path, base and epoch.
+			match := s.committed && s.committedPath == msg.Path && s.committedEpoch == msg.Epoch && s.committedBase == msg.Base
+			s.commitMu.Unlock()
+			if match {
+				s.confirmOnce.Do(func() { close(s.confirmCh) })
+			}
 
 		case CtlTypeCommitAck:
 			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
@@ -2043,11 +2129,76 @@ func commitPathAgrees(local, remote PathKind) (PathKind, bool) {
 // SendCommit sends a generation-bound Commit message on the ctl lane and waits
 // bounded by ctx for the matching CommitAck (used by Goal 03 single-commit).
 func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) error {
+	return s.SendCommitFrom(ctx, path, epoch-1, epoch)
+}
+
+// livenessActive reports an open data stream or screen on this carrier
+// (v0.9.0 spec §9: active carriers run the 1 s challenge cadence).
+func (s *Session) livenessActive() bool {
+	if s.activeOpened.Load() > 0 || s.activeAccepted.Load() > 0 || s.livenessHold.Load() > 0 {
+		return true
+	}
+	s.screenMu.Lock()
+	n := len(s.screenConns)
+	s.screenMu.Unlock()
+	return n > 0
+}
+
+// DeclareLivenessLost ends this carrier as lost (spec §9): a busy
+// direction outside the data mux (the screen video) made no progress.
+func (s *Session) DeclareLivenessLost() {
+	if s == nil {
+		return
+	}
+	s.recordCauseLocked(CauseLivenessLost, PhaseActive)
+	s.beginTeardown()
+}
+
+// SetPairedRGen records the rendezvous generation this recovery carrier was
+// paired on (v0.9.0 spec §8): the next generation is derived from it.
+func (s *Session) SetPairedRGen(rgen uint64) { s.pairedRGen.Store(rgen + 1) }
+
+// PairedRGen reports the rendezvous generation this carrier was paired on.
+func (s *Session) PairedRGen() (uint64, bool) {
+	v := s.pairedRGen.Load()
+	if v == 0 {
+		return 0, false
+	}
+	return v - 1, true
+}
+
+// HoldLive keeps this carrier on the active liveness cadence until the
+// returned release runs (a screen served outside the ctl lane, a UI).
+func (s *Session) HoldLive() (release func()) {
+	s.livenessHold.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { s.livenessHold.Add(-1) }) }
+}
+
+// CommitConfirmed closes on the Host once the Caller confirmed it received
+// this carrier's CommitAck.
+func (s *Session) CommitConfirmed() <-chan struct{} { return s.confirmCh }
+
+// SetCommitGuard installs the Host-side validator for Commit(base, epoch)
+// on this carrier (v0.9.0 spec §6.3). It runs under the carrier's commit
+// lock before the commit is accepted; an error drops the Commit unanswered.
+func (s *Session) SetCommitGuard(fn func(path PathKind, base, epoch uint64) error) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.commitGuard = fn
+	s.handlerMu.Unlock()
+}
+
+// SendCommitFrom sends Commit(base, epoch) and waits for its identical ack:
+// base is the highest epoch the Caller issued before this one.
+func (s *Session) SendCommitFrom(ctx context.Context, path PathKind, base, epoch uint64) error {
 	if s == nil {
 		return envelope.New(envelope.CodeInvalidInput, "nil session")
 	}
-	if !path.Valid() || epoch == 0 {
-		return envelope.New(envelope.CodeInvalidInput, "invalid commit path %q or epoch %d", path, epoch)
+	if !path.Valid() || epoch == 0 || base >= epoch {
+		return envelope.New(envelope.CodeInvalidInput, "invalid commit path %q or epoch %d (base %d)", path, epoch, base)
 	}
 	ackCh := make(chan CtlMessage, 1)
 	s.commitMu.Lock()
@@ -2067,6 +2218,7 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 		Fence:   s.fence,
 		Path:    path,
 		Epoch:   epoch,
+		Base:    base,
 	}); err != nil {
 		return err
 	}
@@ -2074,13 +2226,15 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 		select {
 		case ack := <-ackCh:
 			finalPath, ok := commitPathAgrees(path, ack.Path)
-			if ok && ack.Epoch == epoch {
+			if ok && ack.Epoch == epoch && ack.Base == base {
 				s.commitMu.Lock()
 				s.committed = true
 				s.committedPath = finalPath
 				s.committedEpoch = epoch
+				s.committedBase = base
 				s.commitMu.Unlock()
 				s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
+				s.enqueueCtl(CtlMessage{Type: CtlTypeCommitConfirm, LeaseID: s.leaseID, Fence: s.fence, Path: finalPath, Epoch: epoch, Base: base})
 				return nil
 			}
 		case <-ctx.Done():
