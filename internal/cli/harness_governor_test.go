@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -281,15 +282,19 @@ func TestHarnessGovernorSoak(t *testing.T) {
 	if os.Getenv(hxSoakEnv) == "" {
 		t.Skip("set " + hxSoakEnv + "=1 for the 600 s soak rows")
 	}
-	const soak = 600 * time.Second
+	soak := 600 * time.Second
+	if n, err := strconv.Atoi(os.Getenv(hxSoakEnv)); err == nil && n > 1 {
+		soak = time.Duration(n) * time.Second // a shorter diagnostic soak
+	}
 	rows := map[string]func(r *hxRouter, base hxDropFunc, d time.Duration){
 		"P1a": func(r *hxRouter, base hxDropFunc, d time.Duration) {
 			r.setDrop(hxCombineDrop(base, hxDropRandom(0.02, 7)))
 			start := time.Now()
 			for time.Since(start) < d {
-				// RTT 38-95 ms: one-way extra 19-47.5 ms over a 20 s sine.
+				// Path RTT 38-95 ms over a 20 s sine: the fabric's own
+				// ~10 ms RTT plus a one-way extra of 14-42.5 ms.
 				ph := 2 * math.Pi * float64(time.Since(start)) / float64(20*time.Second)
-				r.extra.Store(int64(time.Duration(33.25e6 + 14.25e6*math.Sin(ph))))
+				r.extra.Store(int64(time.Duration(28.25e6 + 14.25e6*math.Sin(ph))))
 				time.Sleep(100 * time.Millisecond)
 			}
 		},
