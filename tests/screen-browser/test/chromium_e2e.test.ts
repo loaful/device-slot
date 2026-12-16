@@ -143,6 +143,21 @@ async function armPostClickMarker(
     ) as Promise<MarkerObservation>;
 }
 
+/**
+ * Test-only pixel probes: the page reads pixels back only when this runs
+ * before it loads (spec §12: zero production readback).
+ */
+function enablePixelProbes(): void {
+  window.__dsScreenProbes = true;
+}
+
+/** A page with the test-only pixel probes enabled. */
+async function newProbePage(browser: Browser, options: Parameters<Browser["newPage"]>[0]): Promise<Page> {
+  const page = await browser.newPage(options);
+  await page.addInitScript(enablePixelProbes);
+  return page;
+}
+
 async function startScreenHarness(
   rights = "interact",
   extraEnv: Record<string, string> = {},
@@ -157,6 +172,7 @@ async function startScreenHarness(
   childEnv.DEVICE_SLOT_SCREEN_HARNESS_RIGHTS = rights;
   childEnv.DEVICE_SLOT_SCREEN_HARNESS_PPID = String(process.pid);
   delete childEnv.DEVICE_SLOT_SCREEN_HARNESS_ROTATE_FILE;
+  delete childEnv.DEVICE_SLOT_SCREEN_HARNESS_FRAME_MS;
   delete childEnv.DEVICE_SLOT_SCREEN_HARNESS_CUT_FILE;
   Object.assign(childEnv, extraEnv);
 
@@ -414,7 +430,7 @@ test(
       assert.match(ui.info.url, /^http:\/\/127\.0\.0\.1:\d+\/#boot=[A-Za-z0-9_-]{43}$/);
       browser = await chromium.launch({ headless: true });
 
-      const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+      const page = await newProbePage(browser, { viewport: { width: 640, height: 480 } });
       const pageErrors: string[] = [];
       page.on("pageerror", (err) => pageErrors.push(err.message));
       page.on("console", (msg) => {
@@ -762,7 +778,7 @@ async function waitUntil(what: string, pred: () => boolean, timeoutMs = 10_000):
 }
 
 async function openShellPage(browser: Browser, url: string, viewport = { width: 900, height: 600 }) {
-  const page = await browser.newPage({ viewport });
+  const page = await newProbePage(browser, { viewport });
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
   page.on("console", (msg) => {
@@ -1181,7 +1197,7 @@ test(
       harness = await startScreenHarness("view");
       ui = await startScreenUI(harness.ready.socket);
       browser = await chromium.launch({ headless: true });
-      const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+      const page = await newProbePage(browser, { viewport: { width: 640, height: 480 } });
       // Count every input record the page puts on the wire.
       let outgoingInputs = 0;
       page.on("websocket", (ws) => {
@@ -1289,6 +1305,7 @@ test(
 
       browser = await chromium.launch({ headless: true });
       const context = await browser.newContext({ viewport: { width: 900, height: 600 } });
+      await context.addInitScript(enablePixelProbes);
       // Once armed, the next /api/state response gets its headers at once but
       // its body only when the test releases it (a poll stuck in res.json()).
       await context.addInitScript(() => {
@@ -1356,6 +1373,7 @@ test(
       ui = await startScreenUI(harness.ready.socket);
       browser = await chromium.launch({ headless: true });
       const context = await browser.newContext({ viewport: { width: 640, height: 480 } });
+      await context.addInitScript(enablePixelProbes);
 
       await context.addInitScript(() => {
         const w = window as unknown as {
@@ -1613,7 +1631,7 @@ test(
       const url = `http://127.0.0.1:${addr.port}/#boot=${expectedBoot}`;
 
       browser = await chromium.launch({ headless: true });
-      const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+      const page = await newProbePage(browser, { viewport: { width: 640, height: 480 } });
       await page.goto(url, { waitUntil: "domcontentloaded" });
 
       // Wait for first video packet on the client and time it relative to Hello emission.
@@ -1689,7 +1707,7 @@ test(
       harness = await startScreenHarness("interact");
       ui = await startScreenUI(harness.ready.socket);
       browser = await chromium.launch({ headless: true });
-      const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+      const page = await newProbePage(browser, { viewport: { width: 900, height: 600 } });
 
       const sentInputs: InputMessage[] = [];
       page.on("websocket", (ws) => {
@@ -1942,6 +1960,7 @@ test(
       browser = await chromium.launch({ headless: true });
 
       const context = await browser.newContext({ viewport: { width: 640, height: 480 } });
+      await context.addInitScript(enablePixelProbes);
       const page = await context.newPage();
       const pageErrors: string[] = [];
       page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -2003,6 +2022,200 @@ test(
       if (browser) await browser.close();
       if (ui) await ui.stop("SIGKILL");
       if (harness) assert.equal(await harness.stop(), 0);
+    }
+  },
+);
+
+/** Waits for the page's consumer and its first drawn frame. */
+async function waitForFirstFrame(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const deadline = Date.now() + 15_000;
+    while (!window.__dsScreen || window.__dsScreen.getState().decodedFrames < 1) {
+      if (Date.now() > deadline) {
+        throw new Error(
+          `no frame drawn (status: ${document.getElementById("screen-status")?.textContent ?? "<none>"})`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  });
+}
+
+/**
+ * Counts every pixel readback API a page could use: production must make
+ * zero calls (spec §12).
+ */
+function instrumentReadback(): void {
+  const w = window as unknown as { __dsReadbacks: Record<string, number> };
+  w.__dsReadbacks = {};
+  const wrap = (proto: object | undefined, name: string, label: string) => {
+    if (!proto) return;
+    const orig = (proto as Record<string, unknown>)[name];
+    if (typeof orig !== "function") return;
+    (proto as Record<string, unknown>)[name] = function (this: unknown, ...args: unknown[]) {
+      w.__dsReadbacks[label] = (w.__dsReadbacks[label] ?? 0) + 1;
+      return (orig as (...a: unknown[]) => unknown).apply(this, args);
+    };
+  };
+  wrap(globalThis.CanvasRenderingContext2D?.prototype, "getImageData", "2d.getImageData");
+  wrap(globalThis.OffscreenCanvasRenderingContext2D?.prototype, "getImageData", "offscreen.getImageData");
+  wrap(globalThis.WebGLRenderingContext?.prototype, "readPixels", "webgl.readPixels");
+  wrap(globalThis.WebGL2RenderingContext?.prototype, "readPixels", "webgl2.readPixels");
+  wrap(globalThis.VideoFrame?.prototype, "copyTo", "VideoFrame.copyTo");
+  wrap(globalThis.HTMLCanvasElement?.prototype, "toDataURL", "canvas.toDataURL");
+  wrap(globalThis.HTMLCanvasElement?.prototype, "toBlob", "canvas.toBlob");
+  wrap(globalThis, "createImageBitmap", "createImageBitmap");
+}
+
+test(
+  "idle input at 60 fps: the page presents the device cadence with no 250 ms credit floor, <=2 frames outstanding, and zero production readback",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact", { DEVICE_SLOT_SCREEN_HARNESS_FRAME_MS: "16" });
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      // A production page: no pixel probes.
+      const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+      await page.addInitScript(instrumentReadback);
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page);
+      await new Promise((r) => setTimeout(r, 1000)); // warm-up
+
+      const s0 = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      const t0 = Date.now();
+      await new Promise((r) => setTimeout(r, 4000));
+      const s1 = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      const secs = (Date.now() - t0) / 1000;
+      const packetsFps = (s1.videoPackets - s0.videoPackets) / secs;
+      const drawnFps = (s1.decodedFrames - s0.decodedFrames) / secs;
+      const presentedFps = (s1.videoFrameCallbacks - s0.videoFrameCallbacks) / secs;
+      const readbacks = (await page.evaluate(
+        () => (window as unknown as { __dsReadbacks: Record<string, number> }).__dsReadbacks,
+      )) as Record<string, number>;
+      console.log(
+        JSON.stringify({
+          e2e: "idle-input-60fps",
+          packets_fps: Number(packetsFps.toFixed(1)),
+          drawn_fps: Number(drawnFps.toFixed(1)),
+          presented_fps: Number(presentedFps.toFixed(1)),
+          decoder_max_queue: s1.decoderMaxQueue,
+          decoder_max_pending: s1.decoderMaxPending,
+          decoder_max_ingress: s1.decoderMaxIngress,
+          frames_dropped: s1.framesDropped,
+          frames_dropped_before_window: s0.framesDropped,
+          keyframe_requests: s1.keyframeRequests,
+          readbacks,
+        }),
+      );
+      assert.equal(s1.pixelProbes, false, "a production page must not enable pixel probes");
+      assert.deepEqual(readbacks, {}, `production page read pixels back: ${JSON.stringify(readbacks)}`);
+      assert.equal(s1.lastPixelRGB, null);
+      // The device emits ~60 fps (16 ms ticks). A 250 ms credit floor with a
+      // 10..19 frame window caps delivery near 40 fps.
+      assert.ok(packetsFps >= 54, `video packets ${packetsFps.toFixed(1)} fps < 54 (credit floor?)`);
+      assert.ok(drawnFps >= 54, `drawn ${drawnFps.toFixed(1)} fps < 54`);
+      assert.ok(presentedFps >= 45, `presented ${presentedFps.toFixed(1)} fps < 45`);
+      assert.ok(
+        s1.decoderMaxQueue >= 1 && s1.decoderMaxQueue <= 2,
+        `decoder queue max ${s1.decoderMaxQueue}, want 1..2`,
+      );
+      assert.ok(s1.decoderMaxPending <= 4, `decoder pending max ${s1.decoderMaxPending} > 4`);
+      assert.ok(s1.decoderMaxIngress <= 120, `ingress max ${s1.decoderMaxIngress} > 120`);
+      // From the page load on: an idle stream never drops a frame or asks
+      // for a keyframe (the bootstrap replay waits in the bounded ingress).
+      assert.equal(s1.framesDropped, 0, "an idle 60 fps stream drops nothing");
+      assert.equal(s1.keyframeRequests, 0, "an idle 60 fps stream never asks for a keyframe");
+      assert.deepEqual(s1.errors, []);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await Promise.allSettled([
+        browser ? browser.close() : Promise.resolve(),
+        ui ? ui.stop() : Promise.resolve(null),
+      ]);
+      if (harness) assert.equal(await harness.stop(), 0, "Go screen harness did not exit cleanly");
+    }
+  },
+);
+
+test(
+  "a stalled tab applies backpressure (the host never streams the stall into the page) and resumes to live input-to-glass",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      harness = await startScreenHarness("interact", { DEVICE_SLOT_SCREEN_HARNESS_FRAME_MS: "16" });
+      ui = await startScreenUI(harness.ready.socket);
+      browser = await chromium.launch({ headless: true });
+      const page = await newProbePage(browser, { viewport: { width: 640, height: 480 } });
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page);
+      await new Promise((r) => setTimeout(r, 500));
+
+      // Stall the tab's main thread for 3 s: it reads nothing and reports no
+      // watermark meanwhile. The device keeps producing ~190 frames.
+      const stall = (await page.evaluate(() => {
+        const before = window.__dsScreen!.getState().videoPackets;
+        const end = performance.now() + 3000;
+        while (performance.now() < end) {
+          // busy: a stalled tab
+        }
+        return before;
+      })) as number;
+      const resumedAt = Date.now();
+      await new Promise((r) => setTimeout(r, 250));
+      const afterBurst = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      const burst = afterBurst.videoPackets - stall;
+
+      // Live again: a tap reaches the glass promptly after the resume.
+      const box = await page.locator("#screen-display").boundingBox();
+      assert.ok(box);
+      const green = await armPostClickMarker(page, { maxR: 90, minG: 160, maxB: 90 }, 10_000);
+      await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+      const obs = await green();
+      const resumeToGreenMs = Date.now() - resumedAt;
+      const st = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      console.log(
+        JSON.stringify({
+          e2e: "stalled-tab-backpressure",
+          stall_ms: 3000,
+          packets_in_first_250ms_after_resume: burst,
+          pointer_to_displayed_ms: Number(obs.pointerToDisplayedMs?.toFixed(1)),
+          resume_to_green_ms: resumeToGreenMs,
+          decoder_max_queue: st.decoderMaxQueue,
+          decoder_max_pending: st.decoderMaxPending,
+          decoder_max_ingress: st.decoderMaxIngress,
+          frames_dropped: st.framesDropped,
+          keyframe_requests: st.keyframeRequests,
+        }),
+      );
+      // Without backpressure the whole stall (~190 frames) would be queued
+      // for the page; the credit window bounds it to about one window plus
+      // the live frames of the 250 ms after the resume.
+      assert.ok(burst <= 80, `${burst} video packets reached the page right after a 3 s stall (no backpressure?)`);
+      assert.ok(st.decoderMaxQueue <= 2, `decoder queue max ${st.decoderMaxQueue} > 2`);
+      assert.ok(st.decoderMaxPending <= 4, `decoder pending max ${st.decoderMaxPending} > 4`);
+      assert.ok(
+        obs.pointerToDisplayedMs !== null && obs.pointerToDisplayedMs < 1000,
+        `tap-to-visible after the resume ${obs.pointerToDisplayedMs} ms`,
+      );
+      assert.deepEqual(st.errors, []);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await Promise.allSettled([
+        browser ? browser.close() : Promise.resolve(),
+        ui ? ui.stop() : Promise.resolve(null),
+      ]);
+      if (harness) assert.equal(await harness.stop(), 0, "Go screen harness did not exit cleanly");
     }
   },
 );

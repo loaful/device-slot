@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,6 +95,9 @@ type browserFakeADB struct {
 	// rotation: new scrcpy session meta, so the host advances the epoch and
 	// sends a new hello).
 	rotateFile string
+	// frameInterval is the device frame cadence (DEVICE_SLOT_SCREEN_HARNESS_FRAME_MS,
+	// default 33 ms; 16 gives the idle-input 60 fps row).
+	frameInterval time.Duration
 
 	mu        sync.Mutex
 	files     map[string][]byte
@@ -123,6 +127,7 @@ func startBrowserFakeADB(t *testing.T, serial string, emitLine func(prefix strin
 		serial:        serial,
 		emitLine:      emitLine,
 		rotateFile:    strings.TrimSpace(os.Getenv("DEVICE_SLOT_SCREEN_HARNESS_ROTATE_FILE")),
+		frameInterval: browserHarnessFrameInterval(),
 		files:         map[string][]byte{},
 		procs:         map[int]*fakeProc{},
 		nextPID:       3000,
@@ -452,7 +457,7 @@ func (f *browserFakeADB) serveVideo(inst *browserFakeInstance, conn net.Conn) {
 		if err := writeFakeScrcpyPacket(conn, false, true, pts, idr); err != nil {
 			return err
 		}
-		pts += 33333
+		pts += uint64(f.frameInterval / time.Microsecond)
 		deltaIdx = 0
 		return nil
 	}
@@ -466,7 +471,7 @@ func (f *browserFakeADB) serveVideo(inst *browserFakeInstance, conn net.Conn) {
 		if err := writeFakeScrcpyPacket(conn, false, false, pts, delta); err != nil {
 			return err
 		}
-		pts += 33333
+		pts += uint64(f.frameInterval / time.Microsecond)
 		return nil
 	}
 
@@ -495,7 +500,7 @@ func (f *browserFakeADB) serveVideo(inst *browserFakeInstance, conn net.Conn) {
 		return nil
 	}
 
-	ticker := time.NewTicker(33 * time.Millisecond)
+	ticker := time.NewTicker(f.frameInterval)
 	defer ticker.Stop()
 
 	for {
@@ -783,4 +788,12 @@ func TestScreenBrowserHarness(t *testing.T) {
 	case <-sess.Done():
 	case <-safetyTimer.C:
 	}
+}
+
+// browserHarnessFrameInterval is DEVICE_SLOT_SCREEN_HARNESS_FRAME_MS (1..1000), else 33 ms.
+func browserHarnessFrameInterval() time.Duration {
+	if ms, err := strconv.Atoi(strings.TrimSpace(os.Getenv("DEVICE_SLOT_SCREEN_HARNESS_FRAME_MS"))); err == nil && ms >= 1 && ms <= 1000 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 33 * time.Millisecond
 }

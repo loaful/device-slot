@@ -1,8 +1,8 @@
 import {
   BitmapVideoFrameRenderer,
   InsertableStreamVideoFrameRenderer,
-  WebCodecsVideoDecoder,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
+import { ScreenDecoder, type FrameSink } from "./decoder.js";
 import type {
   ConsumerState,
   MarkerObservation,
@@ -11,18 +11,14 @@ import type {
   VectorDecodeResult,
 } from "./types.js";
 import {
-  CreditPacer,
-  FlagVideoConfig,
-  FlagVideoKeyFrame,
-  STANDALONE_CREDIT_INTERVAL_MS,
+  CONSUMED_ACK_DELAY_MS,
+  ConsumedWatermark,
   WIRE_PROTOCOL,
-  bytesEqual,
   decodeRawRecord,
   decodeRecord,
   encodeAckRecord,
   encodeControlRecord,
   encodeInputRecord,
-  splitAnnexBParameterSets,
   type AckMessage,
   type EndMessage,
   type HelloMessage,
@@ -42,8 +38,17 @@ import {
   wheelToScroll,
 } from "./shell.js";
 
-// H.264 FourCC ("h264") matching ScrcpyVideoCodecId.H264 without importing @yume-chan/scrcpy.
-const CODEC_H264 = 0x68323634 as unknown as WebCodecsVideoDecoder.Options["codec"];
+/**
+ * Test-only pixel probes (spec §12: zero production readback). Playwright
+ * sets `window.__dsScreenProbes` before the page loads; production never
+ * reads pixels back.
+ */
+function pixelProbesEnabled(): boolean {
+  return typeof window !== "undefined" && window.__dsScreenProbes === true;
+}
+
+/** Fresh keyframe requests after an overflow are spaced at least this far apart. */
+const KEYFRAME_REQUEST_INTERVAL_MS = 1000;
 
 interface PendingMarkerWaiter {
   filter: PixelFilter;
@@ -100,103 +105,6 @@ function hexToBytes(hex: string): Uint8Array {
 }
 
 /**
- * Feeds one `device-slot-screen/1` `VideoFrame` into a `@yume-chan/scrcpy-decoder-webcodecs`
- * writer, enforcing epoch/config invariants and handling same-epoch repeat SPS/PPS safely.
- */
-interface DecoderFeedState {
-  configuredEpoch: number;
-  configuredParams: Uint8Array | null;
-  awaitingKeyframe: boolean;
-}
-
-function feedVideoFrameToWebCodecs(
-  frame: VideoFrame,
-  state: DecoderFeedState,
-  writer: WritableStreamDefaultWriter<unknown>,
-  onError: (msg: string) => void,
-): void {
-  const isConfig = (frame.flags & FlagVideoConfig) !== 0;
-  const isKey = (frame.flags & FlagVideoKeyFrame) !== 0;
-
-  const sendConfig = (epoch: number, configBytes: Uint8Array) => {
-    const copy = new Uint8Array(configBytes.byteLength);
-    copy.set(configBytes);
-    state.configuredEpoch = epoch;
-    state.configuredParams = copy;
-    // WebCodecs H26xDecoder resets `#configured = false` on every `configuration`
-    // packet, so the next media chunk MUST be a keyframe.
-    state.awaitingKeyframe = true;
-    void writer.write({ type: "configuration", data: copy }).catch((err) => onError(String(err)));
-  };
-
-  if (isConfig) {
-    // Same-epoch identical repeat SPS/PPS (e.g. host emitting standalone config
-    // while already decoding that epoch) must NOT reset the decoder mid-GOP.
-    if (
-      frame.epoch === state.configuredEpoch &&
-      state.configuredParams !== null &&
-      bytesEqual(frame.annexb, state.configuredParams) &&
-      !state.awaitingKeyframe
-    ) {
-      return;
-    }
-    sendConfig(frame.epoch, frame.annexb);
-    return;
-  }
-
-  if (isKey) {
-    const { config, slices } = splitAnnexBParameterSets(frame.annexb);
-    const needsConfigure =
-      state.configuredEpoch !== frame.epoch ||
-      state.configuredParams === null ||
-      (config !== null && !bytesEqual(config, state.configuredParams));
-
-    if (needsConfigure && config !== null) {
-      sendConfig(frame.epoch, config);
-      if (slices.byteLength === 0) {
-        return;
-      }
-      state.awaitingKeyframe = false;
-      void writer
-        .write({
-          type: "data",
-          keyframe: true,
-          pts: frame.ptsUs,
-          data: slices,
-        })
-        .catch((err) => onError(String(err)));
-      return;
-    }
-
-    if (state.configuredParams === null) {
-      return;
-    }
-    state.awaitingKeyframe = false;
-    void writer
-      .write({
-        type: "data",
-        keyframe: true,
-        pts: frame.ptsUs,
-        data: slices.byteLength > 0 ? slices : frame.annexb,
-      })
-      .catch((err) => onError(String(err)));
-    return;
-  }
-
-  if (state.awaitingKeyframe || state.configuredParams === null) {
-    return;
-  }
-  void writer
-    .write({
-      type: "data",
-      keyframe: false,
-      pts: frame.ptsUs,
-      data: frame.annexb,
-    })
-    .catch((err) => onError(String(err)));
-}
-
-/**
  * Standalone conformance verifier: decodes raw `device-slot-screen/1` wire
  * record hex strings directly with `@yume-chan/scrcpy-decoder-webcodecs` in
  * Chromium and returns the decoded dimensions, frame count, and center RGB.
@@ -204,6 +112,9 @@ function feedVideoFrameToWebCodecs(
 async function decodeConformanceVideoVectors(
   wireHexRecords: string[],
 ): Promise<VectorDecodeResult> {
+  if (!pixelProbesEnabled()) {
+    throw new Error("pixel probes are disabled (test-only)");
+  }
   const errors: string[] = [];
   const canvas = document.createElement("canvas");
   const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
@@ -237,16 +148,12 @@ async function decodeConformanceVideoVectors(
     },
   };
 
-  const decoder = new WebCodecsVideoDecoder({
-    codec: CODEC_H264,
-    renderer,
+  const decoder = new ScreenDecoder(renderer, {
+    onConsumed: () => {},
+    onDrawn: () => {},
+    onNeedKeyframe: () => {},
+    onError: (msg) => errors.push(msg),
   });
-  const writer = decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>;
-  const feedState: DecoderFeedState = {
-    configuredEpoch: 0,
-    configuredParams: null,
-    awaitingKeyframe: true,
-  };
 
   try {
     for (const hex of wireHexRecords) {
@@ -255,7 +162,7 @@ async function decodeConformanceVideoVectors(
       if (decoded.kind !== "video") {
         throw new Error(`expected video record, got ${decoded.kind}`);
       }
-      feedVideoFrameToWebCodecs(decoded.value, feedState, writer, (msg) => errors.push(msg));
+      decoder.feed(decoded.value);
     }
 
     // Wait briefly for WebCodecs async output callbacks to flush drawn frames.
@@ -271,11 +178,6 @@ async function decodeConformanceVideoVectors(
       errors,
     };
   } finally {
-    try {
-      writer.releaseLock();
-    } catch {
-      // ignore
-    }
     decoder.dispose();
   }
 }
@@ -290,16 +192,18 @@ export class InterruptedError extends Error {
 
 class ReferenceScreenConsumer {
   #ws: WebSocket;
-  #decoder: WebCodecsVideoDecoder;
-  #writer: WritableStreamDefaultWriter<unknown>;
+  #decoder: ScreenDecoder;
   #videoEl: HTMLVideoElement | null = null;
   #displayEl: HTMLElement;
   #rendererKind: "insertable-stream-video" | "bitmap-canvas";
   #probeCanvas: HTMLCanvasElement;
   #probeCtx: CanvasRenderingContext2D;
 
-  #pacer = new CreditPacer(() => performance.now());
+  #water = new ConsumedWatermark(() => performance.now());
   #creditTimer: number;
+  #probes = pixelProbesEnabled();
+  #keyframeRequests = 0;
+  #lastKeyframeRequestAt = -Infinity;
   #nextInputId = 0n;
   #nextEchoNonce = 1n;
   #pendingEchoes = new Map<
@@ -310,11 +214,6 @@ class ReferenceScreenConsumer {
   #hello: HelloMessage | null = null;
   #connected = false;
   #subscribed = false;
-  #feedState: DecoderFeedState = {
-    configuredEpoch: 0,
-    configuredParams: null,
-    awaitingKeyframe: true,
-  };
   #videoPackets = 0;
   #videoFrameCallbacks = 0;
   #rafCallbacks = 0;
@@ -370,7 +269,7 @@ class ReferenceScreenConsumer {
     statusEl: HTMLElement | null,
   ) {
     this.#statusEl = statusEl;
-    if (!WebCodecsVideoDecoder.isSupported) {
+    if (typeof VideoDecoder === "undefined") {
       throw new Error("WebCodecs VideoDecoder is not supported in this browser");
     }
 
@@ -414,7 +313,7 @@ class ReferenceScreenConsumer {
     }
 
     this.#renderer = renderer;
-    [this.#decoder, this.#writer] = this.#newDecoder();
+    this.#decoder = this.#newDecoder();
 
     this.#bindPointerInput(this.#displayEl);
     this.#startFrameObserver();
@@ -446,12 +345,18 @@ class ReferenceScreenConsumer {
 
     this.#creditTimer = window.setInterval(() => {
       this.#flushStandaloneCredit();
-    }, STANDALONE_CREDIT_INTERVAL_MS);
+    }, CONSUMED_ACK_DELAY_MS / 4);
+
+    // A visibility resume fast-forwards to live (spec §12).
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") this.#requestKeyframe(true);
+    });
   }
 
   getState(resolvePixel = true): ConsumerState {
     if (
       resolvePixel &&
+      this.#probes &&
       (this.#pixelDirty || (this.#lastPixelRGB === null && this.#lastFramePresentedAt !== null))
     ) {
       this.#refreshCenterPixel();
@@ -461,7 +366,7 @@ class ReferenceScreenConsumer {
       rendererKind: this.#rendererKind,
       hello: this.#hello,
       videoPackets: this.#videoPackets,
-      decodedFrames: this.#framesBase + this.#decoder.framesRendered,
+      decodedFrames: this.#framesBase + this.#decoder.framesDrawn,
       videoFrameCallbacks: this.#videoFrameCallbacks,
       rafCallbacks: this.#rafCallbacks,
       echoRttMs: this.#echoRttMs,
@@ -476,6 +381,13 @@ class ReferenceScreenConsumer {
       carrierStatus: this.#carrierStatus,
       inputHeld: this.#inputHeld,
       interruptedAcks: this.#interruptedAcks,
+      consumedSeq: this.#water.consumed.toString(10),
+      decoderMaxQueue: this.#decoder.maxQueue,
+      decoderMaxPending: this.#decoder.maxPending,
+      decoderMaxIngress: this.#decoder.maxIngress,
+      framesDropped: this.#decoder.framesDropped,
+      keyframeRequests: this.#keyframeRequests,
+      pixelProbes: this.#probes,
     };
   }
 
@@ -533,7 +445,7 @@ class ReferenceScreenConsumer {
   #sendInput(fields: Omit<InputMessageInput, "id" | "epoch" | "credit_seq">): boolean {
     const hello = this.#hello;
     if (!hello || !this.canInput()) return false;
-    const creditSeq = this.#pacer.takePiggyback();
+    const creditSeq = this.#water.takePiggyback();
     this.#ws.send(
       encodeInputRecord({
         ...fields,
@@ -547,6 +459,7 @@ class ReferenceScreenConsumer {
   }
 
   samplePixel(nx = 0.5, ny = 0.5): [number, number, number] | null {
+    if (!this.#probes) return null;
     if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
     let src: CanvasImageSource;
     let srcW = 0;
@@ -668,6 +581,10 @@ class ReferenceScreenConsumer {
     timeoutMs: number,
   ): Promise<MarkerObservation> {
     return new Promise((resolve, reject) => {
+      if (!this.#probes) {
+        reject(new Error("pixel probes are disabled (test-only)"));
+        return;
+      }
       // Never reuse a stale cached frame when waiting on a post-pointerdown
       // marker transition; always resolve from a fresh frame callback!
       const timer = window.setTimeout(() => {
@@ -717,7 +634,7 @@ class ReferenceScreenConsumer {
 
     const onRaf = (now: number) => {
       if (this.#closed) return;
-      if (this.#framesBase + this.#decoder.framesRendered > 0) {
+      if (this.#framesBase + this.#decoder.framesDrawn > 0) {
         this.#rafCallbacks++;
         this.#onPresentedFrame(now, null, false);
       }
@@ -729,9 +646,9 @@ class ReferenceScreenConsumer {
   #onPresentedFrame(presentedAt: number, mediaTime: number | null, usedRVFC: boolean): void {
     if (!this.#hasPresentedFrameSource()) return;
     this.#lastFramePresentedAt = presentedAt;
-    this.#pixelDirty = true;
+    this.#pixelDirty = this.#probes;
 
-    if (this.#waiters.length > 0) {
+    if (this.#probes && this.#waiters.length > 0) {
       let centerSampled = false;
       let center: [number, number, number] | null = null;
       const remaining: PendingMarkerWaiter[] = [];
@@ -828,23 +745,19 @@ class ReferenceScreenConsumer {
       // generation's credits, and drop every gesture the host already
       // released. Input stays held until that IDR is rendered.
       this.#streamGenChanges++;
-      this.#feedState.configuredEpoch = 0;
-      this.#feedState.configuredParams = null;
-      this.#feedState.awaitingKeyframe = true;
-      this.#framesBase += this.#decoder.framesRendered;
+      this.#framesBase += this.#decoder.framesDrawn;
       this.#decoder.dispose();
-      [this.#decoder, this.#writer] = this.#newDecoder();
+      this.#decoder = this.#newDecoder();
       this.#genRendered = false;
       this.#genDrawStart = 0;
       // The canvas shows a frame once it is drawn; the video element only
       // once it presents one (see #genPresented).
       this.#genPresented = this.#videoEl === null;
-      this.#pacer = new CreditPacer(() => performance.now());
+      this.#water = new ConsumedWatermark(() => performance.now());
       this.#resetInputState?.();
       this.#inputHeld = true;
-    } else if (epochChanged) {
-      this.#feedState.awaitingKeyframe = true;
     }
+    void epochChanged; // a new epoch arrives as config + IDR; the decoder reconfigures on it
     if (!this.#subscribed) {
       this.#subscribed = true;
       void this.#bootstrapStream();
@@ -879,35 +792,51 @@ class ReferenceScreenConsumer {
 
   #onVideo(frame: VideoFrame): void {
     this.#videoPackets++;
-    this.#pacer.noteReceived(frame.seq);
-    this.#flushStandaloneCredit();
-    const writer = this.#writer;
-    feedVideoFrameToWebCodecs(frame, this.#feedState, writer, (msg) => {
-      // A write still pending on a retired generation's decoder fails
-      // when that decoder is disposed: not an error of this page.
-      if (writer === this.#writer) this.#recordError(msg);
-    });
+    this.#decoder.feed(frame);
   }
 
   /** A decoder bound to the next generation, drawing through the shared renderer. */
-  #newDecoder(): [WebCodecsVideoDecoder, WritableStreamDefaultWriter<unknown>] {
+  #newDecoder(): ScreenDecoder {
     const gen = ++this.#decoderGen;
     const inner = this.#renderer;
-    const decoder = new WebCodecsVideoDecoder({
-      codec: CODEC_H264,
-      renderer: {
-        setSize: (width: number, height: number) => {
-          if (gen === this.#decoderGen) inner.setSize(width, height);
-        },
-        draw: async (frame: globalThis.VideoFrame) => {
-          if (gen !== this.#decoderGen) return;
-          if (this.#genDrawStart === 0) this.#genDrawStart = performance.now();
-          await inner.draw(frame);
-          this.#onDrawn(gen);
-        },
+    const sink: FrameSink = {
+      setSize: (width: number, height: number) => {
+        if (gen === this.#decoderGen) inner.setSize(width, height);
+      },
+      draw: async (frame: globalThis.VideoFrame) => {
+        if (gen !== this.#decoderGen) return;
+        if (this.#genDrawStart === 0) this.#genDrawStart = performance.now();
+        await inner.draw(frame);
+      },
+    };
+    return new ScreenDecoder(sink, {
+      onConsumed: (seq) => {
+        if (gen !== this.#decoderGen) return;
+        const report = this.#water.consume(seq);
+        if (report !== null) this.#sendCredit(report);
+      },
+      onDrawn: () => this.#onDrawn(gen),
+      onNeedKeyframe: () => {
+        if (gen === this.#decoderGen) this.#requestKeyframe(false);
+      },
+      onError: (msg) => {
+        // A retired generation's decoder failing is not an error of this page.
+        if (gen === this.#decoderGen) this.#recordError(msg);
       },
     });
-    return [decoder, decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>];
+  }
+
+  /**
+   * Asks for a fresh keyframe (a `stream` re-request with `fresh`), at most
+   * once per KEYFRAME_REQUEST_INTERVAL_MS; a visibility resume always asks.
+   */
+  #requestKeyframe(resume: boolean): void {
+    if (!this.#subscribed || this.#end !== null || this.#ws.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    if (!resume && now - this.#lastKeyframeRequestAt < KEYFRAME_REQUEST_INTERVAL_MS) return;
+    this.#lastKeyframeRequestAt = now;
+    this.#keyframeRequests++;
+    this.#ws.send(encodeControlRecord({ op: "stream", fresh: true, stream_gen: this.#hello?.stream_gen }));
   }
 
   /**
@@ -977,11 +906,13 @@ class ReferenceScreenConsumer {
   }
 
   #flushStandaloneCredit(): void {
-    if (this.#ws.readyState !== WebSocket.OPEN) return;
-    const seq = this.#pacer.takeStandalone();
-    if (seq !== null && seq > 0n) {
-      this.#ws.send(encodeAckRecord({ seq, ok: true, stream_gen: this.#hello?.stream_gen }));
-    }
+    const seq = this.#water.due();
+    if (seq !== null) this.#sendCredit(seq);
+  }
+
+  #sendCredit(seq: bigint): void {
+    if (this.#ws.readyState !== WebSocket.OPEN || seq <= 0n) return;
+    this.#ws.send(encodeAckRecord({ seq, ok: true, stream_gen: this.#hello?.stream_gen }));
   }
 
   #bindPointerInput(el: HTMLElement): void {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -50,6 +51,64 @@ type quicDataMux struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	done      chan struct{}
+
+	// Bulk pacing while screen input is active (spec §12): inputAt is the
+	// last screen-input activity (UnixNano); while it is recent, ADB stream
+	// writes go out in <= bulkChunk pieces and <= bulkBudget per smoothed
+	// RTT, so a bulk transfer never fills the congestion window in front
+	// of a tap and its frame.
+	inputAt  atomic.Int64
+	bulkMu   sync.Mutex
+	bulkFrom time.Time
+	bulkSent int
+	srtt     func() time.Duration
+	nowFn    func() time.Time
+}
+
+const (
+	bulkInputActive = 500 * time.Millisecond
+	bulkChunk       = 32 << 10
+	bulkBudget      = 512 << 10
+	bulkMinRTT      = 5 * time.Millisecond
+)
+
+// noteInput records screen-input activity on this connection.
+func (m *quicDataMux) noteInput() { m.inputAt.Store(m.nowFn().UnixNano()) }
+
+// inputActive reports screen-input activity within bulkInputActive.
+func (m *quicDataMux) inputActive(now time.Time) bool {
+	at := m.inputAt.Load()
+	return at != 0 && now.Sub(time.Unix(0, at)) < bulkInputActive
+}
+
+// paceBulk waits until n more bulk bytes fit the per-RTT budget while
+// input is active (a no-op otherwise).
+func (m *quicDataMux) paceBulk(n int) error {
+	for {
+		now := m.nowFn()
+		if !m.inputActive(now) {
+			return nil
+		}
+		rtt := max(m.srtt(), bulkMinRTT)
+		m.bulkMu.Lock()
+		if now.Sub(m.bulkFrom) >= rtt {
+			m.bulkFrom, m.bulkSent = now, 0
+		}
+		if m.bulkSent == 0 || m.bulkSent+n <= bulkBudget {
+			m.bulkSent += n
+			m.bulkMu.Unlock()
+			return nil
+		}
+		wait := m.bulkFrom.Add(rtt).Sub(now)
+		m.bulkMu.Unlock()
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-m.done:
+			t.Stop()
+			return io.EOF
+		}
+	}
 }
 
 var (
@@ -71,6 +130,8 @@ func newQUICDataMux(qConn *quic.Conn, guardCfg tunnel.FenceGuardConfig, isClient
 		ctx:           ctx,
 		cancel:        cancel,
 		done:          make(chan struct{}),
+		srtt:          func() time.Duration { return qConn.ConnectionStats().SmoothedRTT },
+		nowFn:         time.Now,
 	}
 	go func() {
 		select {
@@ -202,7 +263,7 @@ func (m *quicDataMux) OpenStream(ctx context.Context) (tunnel.Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &quicSubstream{FenceGuard: g, mux: m}, nil
+	return &quicSubstream{FenceGuard: g, mux: m, kind: laneTagStream}, nil
 }
 
 // OpenScreenStreams opens the two typed screen streams for gen (video h2c;
@@ -221,7 +282,7 @@ func (m *quicDataMux) OpenScreenStreams(ctx context.Context, gen uint32) (video,
 		m.unregister(v)
 		return nil, nil, err
 	}
-	return &quicSubstream{FenceGuard: v, mux: m}, &quicSubstream{FenceGuard: in, mux: m}, nil
+	return &quicSubstream{FenceGuard: v, mux: m, kind: laneTagScreenVideo}, &quicSubstream{FenceGuard: in, mux: m, kind: laneTagScreenInput}, nil
 }
 
 // PrepareScreenAccept registers a pending screen generation so AcceptStream
@@ -269,7 +330,7 @@ func (m *quicDataMux) PrepareScreenAccept(gen uint32) (wait func(ctx context.Con
 				return nil, nil, io.EOF
 			}
 			// Closing a screen generation unregisters its streams (review S3-6).
-			return &quicSubstream{FenceGuard: v, mux: m}, &quicSubstream{FenceGuard: in, mux: m}, nil
+			return &quicSubstream{FenceGuard: v, mux: m, kind: laneTagScreenVideo}, &quicSubstream{FenceGuard: in, mux: m, kind: laneTagScreenInput}, nil
 		case <-m.done:
 			cancel()
 			return nil, nil, io.EOF
@@ -323,7 +384,7 @@ func (m *quicDataMux) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 			if err := m.register(g); err != nil {
 				return nil, err
 			}
-			return &quicSubstream{FenceGuard: g, mux: m}, nil
+			return &quicSubstream{FenceGuard: g, mux: m, kind: laneTagStream}, nil
 		}
 
 		var genBuf [4]byte
@@ -373,6 +434,41 @@ type quicSubstream struct {
 	*tunnel.FenceGuard
 	mux       *quicDataMux
 	closeOnce sync.Once
+	// kind is laneTagStream (ADB bulk, paced while input is active) or a
+	// screen tag (laneTagScreenInput carries the input activity marks).
+	kind byte
+}
+
+func (s *quicSubstream) Write(p []byte) (int, error) {
+	if s.kind == laneTagStream && s.mux.inputActive(s.mux.nowFn()) {
+		return s.writePaced(p)
+	}
+	return s.FenceGuard.Write(p)
+}
+
+// NoteInputActivity marks screen-input activity on this connection. The
+// screen layer calls it for input records only: credits, echoes and stream
+// control on the same stream never count (tunnel.NoteInputActivity).
+func (s *quicSubstream) NoteInputActivity() {
+	if s.kind == laneTagScreenInput {
+		s.mux.noteInput()
+	}
+}
+
+func (s *quicSubstream) writePaced(p []byte) (int, error) {
+	written := 0
+	for written < len(p) {
+		chunk := min(len(p)-written, bulkChunk)
+		if err := s.mux.paceBulk(chunk); err != nil {
+			return written, err
+		}
+		n, err := s.FenceGuard.Write(p[written : written+chunk])
+		written += n
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
 }
 
 func (s *quicSubstream) Close() error {

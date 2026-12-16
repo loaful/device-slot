@@ -64,10 +64,13 @@ type subscriberEvent struct {
 	hello *HelloMessage
 	video *VideoFrame
 	end   *EndMessage
+	at    time.Time // when a live video frame was queued (age pressure)
 }
 
-// Subscriber receives framed device-slot-screen/1 events from a Session with
-// independent shallow producer queuing and RTT-sized wire credit enforcement.
+// Subscriber receives framed device-slot-screen/1 events from a Session: an
+// evictable host video queue (HostQueueFrames, HostQueueBytes) decoupled
+// from the RTT-sized wire credit window, which is charged only when a frame
+// is popped for the wire (v0.9.0 spec §12).
 type Subscriber struct {
 	id         uint64
 	session    *Session
@@ -76,30 +79,50 @@ type Subscriber struct {
 
 	credits *CreditWindow
 
-	mu                sync.Mutex
-	closed            bool
-	awaitingKeyframe  bool
-	needResetOnCredit bool
-	minEpoch          uint32
-	queue             []subscriberEvent // shallow producer queue (cap ProducerQueueCapacity for live frames)
-	notify            chan struct{}
-	droppedCount      uint64
+	mu               sync.Mutex
+	closed           bool
+	awaitingKeyframe bool
+	minEpoch         uint32
+	queue            []subscriberEvent // evictable host queue (HostQueueFrames / HostQueueBytes of live video)
+	notify           chan struct{}
+	droppedCount     uint64
+	jumps            uint64 // IDR jumps: queued video evicted in favor of a fresher keyframe
+	// resetOwed: the queue overflowed while a keyframe was still in flight
+	// (sent, not credited). The RESET_VIDEO waits for its credit, so a
+	// bottleneck carries one keyframe at a time instead of a reset loop
+	// (spec §12: one bounded keyframe serialization).
+	resetOwed bool
 }
 
 // Events returns a channel signaled whenever events are queued or closed.
 func (sub *Subscriber) Events() <-chan struct{} { return sub.notify }
 
 // NextEvent pops the next queued event, or returns (zero, false) when closed.
-// Video frames are charged to the wire credit window upon pop (wire send) so
-// unsent frames dropped from the shallow producer queue never leak credits.
+// A live video frame is popped only while the wire credit window has room,
+// and is charged to it on pop (the lane's one writer sends it next), so
+// frames evicted from the host queue never leak credits. Control events
+// queued behind a frame wait with it (order is kept).
 func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
 	for {
 		sub.mu.Lock()
 		if len(sub.queue) > 0 {
 			ev := sub.queue[0]
+			if ev.video != nil && !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
+				sub.mu.Unlock()
+				select {
+				case <-sub.notify:
+				case <-ctx.Done():
+					return subscriberEvent{}, false
+				}
+				continue
+			}
 			sub.queue = sub.queue[1:]
 			if ev.video != nil {
-				sub.credits.OnSend(ev.video.Seq)
+				if ev.video.Flags&FlagVideoKeyFrame != 0 {
+					sub.credits.OnSendKey(ev.video.Seq)
+				} else {
+					sub.credits.OnSend(ev.video.Seq)
+				}
 			}
 			sub.mu.Unlock()
 			return ev, true
@@ -118,21 +141,123 @@ func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
 	}
 }
 
-// OnCredit advances this subscriber's cumulative video credit window. If a
-// previous RESET_VIDEO IDR was dropped while credits were exhausted and credit
-// space is now available, triggers a rate-limited RESET_VIDEO so a static
-// screen never hangs waiting for a keyframe.
+// OnCredit advances this subscriber's cumulative video credit window and
+// wakes a writer waiting for credit.
 func (sub *Subscriber) OnCredit(seq uint64) {
 	sub.credits.OnCredit(seq)
 	sub.mu.Lock()
-	trigger := sub.needResetOnCredit && !sub.closed && sub.awaitingKeyframe && sub.credits.CanSend()
-	if trigger {
-		sub.needResetOnCredit = false
+	reset := sub.resetOwed && !sub.closed && sub.awaitingKeyframe && !sub.credits.KeyInFlight()
+	if reset || !sub.awaitingKeyframe {
+		sub.resetOwed = false
 	}
 	sub.mu.Unlock()
-	if trigger && sub.session != nil {
+	if reset && sub.session != nil {
 		sub.session.requestResetVideo()
 	}
+	select {
+	case sub.notify <- struct{}{}:
+	default:
+	}
+}
+
+// SetCadence sizes this subscriber's credit window for the credit issuer
+// cadence of its lane (spec §12: 80 ms on QUIC, 250 ms on relay).
+func (sub *Subscriber) SetCadence(cadence time.Duration) {
+	sub.credits.SetCadence(cadence, sub.session == nil || sub.session.cfg.InitialCreditWindow <= 0)
+}
+
+// Jumps returns how many times queued video was evicted in favor of a
+// fresher keyframe.
+func (sub *Subscriber) Jumps() uint64 {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.jumps
+}
+
+// queuedVideoLocked counts the live video frames and bytes queued, and the
+// queue time of the oldest one.
+func (sub *Subscriber) queuedVideoLocked() (frames, bytes int, oldest time.Time) {
+	for _, ev := range sub.queue {
+		if ev.video == nil || ev.at.IsZero() {
+			// A cached-GOP replay frame (queued with no live time) is
+			// bounded by maxReplayFrames and its own credit, not by the
+			// live queue.
+			continue
+		}
+		if frames == 0 {
+			oldest = ev.at
+		}
+		frames++
+		bytes += len(ev.video.AnnexB)
+	}
+	return frames, bytes, oldest
+}
+
+// admitLiveLocked queues one live frame under the host queue bounds (spec
+// §12). A keyframe arriving under pressure (the queue full, or its oldest
+// frame queued HostQueueAgePressure ago) evicts every queued frame before
+// it: the IDR jump. A delta that does not fit first evicts the frames
+// before the freshest queued keyframe; if there is none, or it still does
+// not fit, every queued frame is dropped and the subscriber waits for the
+// next keyframe. needReset asks for a rate-limited RESET_VIDEO.
+func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset bool) {
+	frames, bytes, oldest := sub.queuedVideoLocked()
+	key := vf.Flags&FlagVideoKeyFrame != 0
+	// Contiguous deltas are allowed through one bounded keyframe
+	// serialization (spec §12): while a sent keyframe is still uncredited,
+	// the deltas behind it may exceed the 16-frame cap up to the busy
+	// bound's video (SerializationFrames) and the byte cap. Once it is
+	// credited the 16-frame cap applies again: a backlog that no longer
+	// fits jumps to the next keyframe rather than draining seconds of
+	// stale deltas (B2: lower glass latency on a saturated link).
+	frameCap := HostQueueFrames
+	if !key && sub.credits.KeyInFlight() {
+		frameCap = sub.credits.SerializationFrames()
+	}
+	fits := frames+1 <= frameCap && bytes+len(vf.AnnexB) <= HostQueueBytes
+	switch {
+	case key && frames > 0 && (!fits || now.Sub(oldest) >= HostQueueAgePressure):
+		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
+		sub.jumps++
+	case !key && !fits:
+		if sub.evictBeforeLastKeyLocked() {
+			frames, bytes, _ = sub.queuedVideoLocked()
+			if frames+1 <= HostQueueFrames && bytes+len(vf.AnnexB) <= HostQueueBytes {
+				break
+			}
+		}
+		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
+		sub.droppedCount++
+		sub.awaitingKeyframe = true
+		return true
+	}
+	sub.queue = append(sub.queue, subscriberEvent{video: vf, at: now})
+	return false
+}
+
+// evictBeforeLastKeyLocked drops the queued video before the freshest
+// queued keyframe (keeping control events), reporting whether it found one.
+func (sub *Subscriber) evictBeforeLastKeyLocked() bool {
+	last := -1
+	for i, ev := range sub.queue {
+		if ev.video != nil && ev.video.Flags&FlagVideoKeyFrame != 0 {
+			last = i
+		}
+	}
+	if last <= 0 {
+		return last == 0
+	}
+	kept := make([]subscriberEvent, 0, len(sub.queue))
+	for i, ev := range sub.queue {
+		if i < last && ev.video != nil {
+			sub.droppedCount++
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	sub.queue = kept
+	sub.jumps++
+	return true
 }
 
 // UpdateRTT updates this subscriber's RTT-sized credit window.
@@ -577,7 +702,7 @@ func (s *Session) Info() HelloMessage {
 	s.mu.Lock()
 	epoch, w, h := s.gop.State()
 	s.mu.Unlock()
-	initCredits := uint32(defaultCreditWindow)
+	initCredits := uint32(ComputeCreditWindow(0, CreditCadenceDirect, s.encoder.MaxFPS))
 	if s.cfg.InitialCreditWindow > 0 {
 		initCredits = uint32(s.cfg.InitialCreditWindow)
 	}
@@ -607,17 +732,24 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 // subscriber receives the current-epoch cached GOP (or waits for a fresh epoch
 // when fresh is true or cache is invalid) and then receives RecordEnd{code:"ok"}.
 func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
-	return s.subscribe(shotOnly, fresh, false)
+	return s.subscribe(shotOnly, fresh, false, nil)
+}
+
+// resubscribe replaces prev's live subscription on the same lane: the new
+// subscriber keeps prev's in-flight credit accounting, and a keyframe
+// already in flight defers the fresh RESET_VIDEO until it is credited.
+func (s *Session) resubscribe(fresh bool, prev *Subscriber) (*Subscriber, error) {
+	return s.subscribe(false, fresh, false, prev)
 }
 
 // subscribeReattach attaches a live subscriber that never replays the cached
 // GOP: a cross-epoch reattach starts from config plus a fresh IDR (v0.9.0
 // spec §11-§12, "Join vs reattach").
 func (s *Session) subscribeReattach() (*Subscriber, error) {
-	return s.subscribe(false, false, true)
+	return s.subscribe(false, false, true, nil)
 }
 
-func (s *Session) subscribe(shotOnly, fresh, noReplay bool) (*Subscriber, error) {
+func (s *Session) subscribe(shotOnly, fresh, noReplay bool, prev *Subscriber) (*Subscriber, error) {
 	s.mu.Lock()
 	if s.barrierClosed {
 		code := s.endCode
@@ -631,15 +763,20 @@ func (s *Session) subscribe(shotOnly, fresh, noReplay bool) (*Subscriber, error)
 	id := s.nextSubID
 	initWin := s.cfg.InitialCreditWindow
 	if initWin <= 0 {
-		initWin = ComputeCreditWindow(0, s.encoder.MaxFPS)
+		initWin = ComputeCreditWindow(0, CreditCadenceDirect, s.encoder.MaxFPS)
 	}
 	epoch, w, h, snapFrames, snapValid := s.gop.Snapshot()
 	hello := s.helloFor(epoch, w, h, uint32(initWin))
 	cw := NewCreditWindow(initWin, s.encoder.MaxFPS)
+	if prev != nil {
+		cw.inherit(prev.credits)
+		// A resync never replays the cached GOP: it waits for a fresh IDR.
+		noReplay = true
+	}
 	if noReplay {
 		snapValid, snapFrames = false, nil
 	}
-	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid && len(snapFrames) > 0 && len(snapFrames) <= maxCreditWindow {
+	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid && len(snapFrames) > 0 && len(snapFrames) <= maxReplayFrames {
 		rseqs := make([]uint64, len(snapFrames))
 		for i, f := range snapFrames {
 			rseqs[i] = f.Seq
@@ -655,7 +792,7 @@ func (s *Session) subscribe(shotOnly, fresh, noReplay bool) (*Subscriber, error)
 	}
 	replayCap := sub.credits.Window()
 	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid {
-		replayCap = maxCreditWindow
+		replayCap = maxReplayFrames
 	}
 
 	needReset := false
@@ -727,6 +864,9 @@ func (s *Session) subscribe(shotOnly, fresh, noReplay bool) (*Subscriber, error)
 		sub.awaitingKeyframe = true
 		needReset = true
 	}
+	if needReset && prev != nil && cw.KeyInFlight() {
+		sub.resetOwed, needReset = true, false
+	}
 	s.subs[id] = sub
 	s.mu.Unlock()
 
@@ -750,6 +890,19 @@ func (s *Session) Unsubscribe(sub *Subscriber) {
 	if !barrierClosed && s.ctrlWriter != nil {
 		s.ctrlWriter.ReleaseClientInputs(sub.id)
 	}
+}
+
+// retireSubscriber ends sub's stream for a re-request on the same
+// connection (a fresh keyframe, a resync). Unlike Unsubscribe it never
+// releases the connection's inputs: a held gesture survives it.
+func (s *Session) retireSubscriber(sub *Subscriber) {
+	if sub == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.subs, sub.id)
+	s.mu.Unlock()
+	sub.closeWithEnd(nil)
 }
 
 // attachRetireBound bounds how long a lost lane's teardown waits for a device
@@ -967,7 +1120,7 @@ func (s *Session) pumpVideo() {
 				}
 				// Emit explicit config frame for consumers expecting config records
 				// in addition to keyframe-prepended config.
-				if !sub.awaitingKeyframe && sub.credits.InFlight()+countQueuedVideo(sub.queue) < sub.credits.Window() {
+				if frames, _, _ := sub.queuedVideoLocked(); !sub.awaitingKeyframe && frames < HostQueueFrames {
 					vf := VideoFrame{
 						Epoch:  epoch,
 						Seq:    seq,
@@ -1023,50 +1176,27 @@ func (s *Session) pumpVideo() {
 				continue
 			}
 
-			// Live subscriber: enforce shallow producer queue AND wire credit window.
+			// Live subscriber: the evictable host queue (spec §12). Credit
+			// is not checked here: the writer waits for it on pop.
 			sub.mu.Lock()
 			if sub.closed {
 				sub.mu.Unlock()
 				continue
 			}
-			videoQueued := countQueuedVideo(sub.queue)
-			hasCredit := sub.credits.InFlight()+videoQueued < sub.credits.Window()
 			if sub.awaitingKeyframe {
 				if !frame.KeyFrame || (sub.minEpoch > 0 && frame.Epoch < sub.minEpoch) {
 					sub.droppedCount++
 					sub.mu.Unlock()
 					continue
 				}
-				if !hasCredit {
-					// Reset IDR arrived before credit returned: mark so OnCredit
-					// triggers a fresh RESET_VIDEO once credit space opens.
-					sub.needResetOnCredit = true
-					sub.droppedCount++
-					sub.mu.Unlock()
-					continue
-				}
 				sub.awaitingKeyframe = false
-				sub.needResetOnCredit = false
 				sub.minEpoch = 0
 			}
-
-			// Check wire credit window and shallow producer queue limit.
-			if !hasCredit || videoQueued >= ProducerQueueCapacity {
-				// Beyond window: drop queued video packets, require fresh
-				// epoch/keyframe, and trigger rate-limited RESET_VIDEO.
-				sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
-				sub.droppedCount++
-				sub.awaitingKeyframe = true
-				needReset = true
-				sub.mu.Unlock()
-				continue
-			}
-
 			flags := uint8(0)
 			if frame.KeyFrame {
 				flags |= FlagVideoKeyFrame
 			}
-			vf := VideoFrame{
+			vf := &VideoFrame{
 				Epoch:        frame.Epoch,
 				Seq:          frame.Seq,
 				PTS:          frame.PTS,
@@ -1074,7 +1204,13 @@ func (s *Session) pumpVideo() {
 				CaptureAgeMs: 0,
 				AnnexB:       frame.AnnexB,
 			}
-			sub.queue = append(sub.queue, subscriberEvent{video: &vf})
+			if sub.admitLiveLocked(vf, now) {
+				if sub.credits.KeyInFlight() {
+					sub.resetOwed = true
+				} else {
+					needReset = true
+				}
+			}
 			sub.mu.Unlock()
 			select {
 			case sub.notify <- struct{}{}:

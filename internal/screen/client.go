@@ -318,7 +318,7 @@ type WatchStats struct {
 
 // Watch streams the screen session to out in either framed `device-slot-screen/1`
 // wire format (rawH264=false) or raw Annex-B H.264 (rawH264=true), returning
-// cumulative credits at most 4 times per second. Stops after maxFrames (>0),
+// its consumed watermark every 2 frames or within 40 ms. Stops after maxFrames (>0),
 // ctx cancellation, or server RecordEnd.
 func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFrames int) (WatchStats, error) {
 	h0 := c.Hello()
@@ -359,10 +359,17 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 	})
 	defer stopCancel()
 
-	// Background credit pacer: at most 4 standalone credit acks/second.
+	// Consumed watermark (spec §12): every 2 frames written to out, or
+	// within 40 ms of the last unreported one.
+	var water ConsumedWatermark
+	report := func(seq uint64) {
+		c.writeMu.Lock()
+		_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true, StreamGen: c.streamGen()})
+		c.writeMu.Unlock()
+	}
 	paceDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(StandaloneCreditInterval)
+		ticker := time.NewTicker(ConsumedAckDelay / 4)
 		defer ticker.Stop()
 		for {
 			select {
@@ -370,11 +377,9 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 				return
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				if seq, ok := c.pacer.TakeStandalone(); ok {
-					c.writeMu.Lock()
-					_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true, StreamGen: c.streamGen()})
-					c.writeMu.Unlock()
+			case now := <-ticker.C:
+				if seq, ok := water.Due(now); ok {
+					report(seq)
 				}
 			}
 		}
@@ -393,6 +398,9 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 		case RecordHello:
 			var h HelloMessage
 			if DecodeJSONRecord(rec.Body, &h) == nil {
+				if h.StreamGen != c.streamGen() {
+					water.Reset() // a new generation counts its seqs afresh
+				}
 				c.noteHello(h)
 				stats.Epoch = h.Epoch
 				stats.Width = h.Width
@@ -409,12 +417,6 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			if derr != nil {
 				return stats, envelope.New(envelope.CodeInternal, "decode watch video: %v", derr)
 			}
-			c.pacer.NoteReceived(vf.Seq)
-			if seq, ok := c.pacer.TakeStandalone(); ok {
-				c.writeMu.Lock()
-				_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true, StreamGen: c.streamGen()})
-				c.writeMu.Unlock()
-			}
 			stats.Epoch = vf.Epoch
 			stats.LastSeq = vf.Seq
 			if rawH264 {
@@ -428,6 +430,9 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 					return stats, err
 				}
 				stats.Bytes += int64(5 + len(rec.Body))
+			}
+			if seq, ok := water.Consume(vf.Seq, time.Now()); ok {
+				report(seq)
 			}
 			if (vf.Flags & FlagVideoConfig) == 0 {
 				stats.Frames++

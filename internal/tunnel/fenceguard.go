@@ -22,6 +22,21 @@ type GuardedRaw interface {
 
 // ScreenConn is one screen lane direction as the screen bridge uses it: an
 // EncryptedConn on relay, a FenceGuard on direct QUIC.
+// InputActivityNoter is a screen input conn whose carrier paces bulk
+// traffic while screen input is active (direct QUIC, spec §12).
+type InputActivityNoter interface {
+	NoteInputActivity()
+}
+
+// NoteInputActivity tells c's carrier that a screen input record was just
+// sent or received on it (a no-op for carriers that do not pace bulk).
+// Credits, echoes and stream control never count as input.
+func NoteInputActivity(c ScreenConn) {
+	if n, ok := c.(InputActivityNoter); ok {
+		n.NoteInputActivity()
+	}
+}
+
 type ScreenConn interface {
 	io.ReadWriteCloser
 	TxBytes() uint64

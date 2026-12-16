@@ -1,0 +1,129 @@
+package screen
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adbproto"
+)
+
+// Spec §12 host queue: deltas pass one bounded keyframe serialization (a
+// sent, uncredited IDR) up to the 4 s busy bound's video, never more; with the keyframe
+// credited the queue holds <= HostQueueFrames; a keyframe under pressure
+// jumps the queue to itself.
+func TestHostQueueBoundedThroughKeyframeSerializationThenIDRJump(t *testing.T) {
+	const fps = 60
+	sub := &Subscriber{credits: NewCreditWindow(4, fps), notify: make(chan struct{}, 1)}
+	sub.credits.OnSendKey(1) // the IDR is on the wire, uncredited
+	now := time.Now()
+	limit := sub.credits.SerializationFrames()
+	if limit != 4*fps {
+		t.Fatalf("serialization bound = %d frames, want %d (4 s at %d fps)", limit, 4*fps, fps)
+	}
+	delta := func(seq uint64) *VideoFrame { return &VideoFrame{Seq: seq, AnnexB: make([]byte, 600)} } // 240 x 600 B < HostQueueBytes
+
+	sub.mu.Lock()
+	reset := false
+	seq := uint64(2)
+	for ; seq < 2+10*fps && !reset; seq++ { // 10 s of deltas with no credit
+		reset = sub.admitLiveLocked(delta(seq), now.Add(time.Duration(seq)*time.Second/fps))
+		if n, _, _ := sub.queuedVideoLocked(); n > limit {
+			sub.mu.Unlock()
+			t.Fatalf("host queue holds %d frames behind an uncredited IDR, bound %d", n, limit)
+		}
+	}
+	sub.mu.Unlock()
+	if !reset || seq-2 != uint64(limit)+1 {
+		t.Fatalf("overflow after %d deltas (reset=%t), want after %d", seq-2, reset, limit+1)
+	}
+
+	// The IDR credited: the 16-frame cap applies again.
+	sub.credits.OnCredit(1)
+	sub.mu.Lock()
+	sub.awaitingKeyframe = false
+	for i := 0; i < 3*HostQueueFrames; i++ {
+		seq++
+		sub.admitLiveLocked(delta(seq), now)
+		if n, _, _ := sub.queuedVideoLocked(); n > HostQueueFrames {
+			sub.mu.Unlock()
+			t.Fatalf("host queue holds %d frames, cap %d", n, HostQueueFrames)
+		}
+	}
+	// A keyframe at a full queue: the IDR jump leaves only it.
+	sub.awaitingKeyframe = false
+	for len(sub.queue) < HostQueueFrames {
+		seq++
+		sub.queue = append(sub.queue, subscriberEvent{video: delta(seq), at: now})
+	}
+	seq++
+	sub.admitLiveLocked(&VideoFrame{Seq: seq, Flags: FlagVideoKeyFrame, AnnexB: make([]byte, 4096)}, now.Add(time.Second))
+	n, _, _ := sub.queuedVideoLocked()
+	head := sub.queue[len(sub.queue)-1].video
+	sub.mu.Unlock()
+	if n != 1 || head.Seq != seq || sub.Jumps() == 0 {
+		t.Fatalf("after the IDR jump: %d queued, last seq %d (want 1, %d), jumps %d", n, head.Seq, seq, sub.Jumps())
+	}
+}
+
+// A live `stream` re-request (the page asking for a fresh keyframe after an
+// overflow or a visibility resume) replaces the video subscription only: a
+// held touch is never cancelled, and a later disconnect still releases it.
+func TestLocalStreamReRequestKeepsHeldInputs(t *testing.T) {
+	fake := startFakeUpstreamADB(t, "emulator-5554")
+	bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-rereq", 1)
+	defer bridge.Close()
+	sess, err := StartSession(context.Background(), SessionConfig{Bridge: bridge, StateDir: t.TempDir(), Rights: RightsInteract})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	sockPath := filepath.Join(shortTempDir(t), "screen.sock")
+	srv, err := StartSocketServer(SocketServerConfig{Session: sess, ExplicitSocketPath: sockPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cl, err := Dial(context.Background(), sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := func(m ControlMessage) {
+		cl.writeMu.Lock()
+		defer cl.writeMu.Unlock()
+		if err := WriteJSONRecord(cl.conn, RecordControl, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	released := func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if fake.lastInst == nil {
+			return false
+		}
+		fake.lastInst.mu.Lock()
+		defer fake.lastInst.mu.Unlock()
+		for _, m := range fake.lastInst.ctrlMsgs {
+			if m[0] == ScrcpyTypeInjectTouchEvent && (m[1] == AndroidActionCancel || m[1] == AndroidActionUp) {
+				return true
+			}
+		}
+		return false
+	}
+
+	control(ControlMessage{Op: "stream", StreamGen: cl.streamGen()})
+	if _, err := cl.SendInput(context.Background(), InputMessage{ID: 1, Epoch: 1, Op: "touch", Action: "down", PointerID: 7, X: 50, Y: 60}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		control(ControlMessage{Op: "stream", Fresh: true, StreamGen: cl.streamGen()})
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if released() {
+		t.Fatal("a live stream re-request cancelled the held touch")
+	}
+	_ = cl.Close()
+	waitUntil(t, 2*time.Second, released)
+}

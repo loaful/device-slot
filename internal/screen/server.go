@@ -279,14 +279,33 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 			if done != nil {
 				<-done
 			}
-		} else if cid != 0 {
+		}
+		if cid != 0 && (sub == nil || sub.id != cid) {
+			// Inputs are held under the connection's first client id.
 			s.session.ReleaseClientInputs(cid)
 		}
 	}
 	defer stopSub()
 
 	startSub := func(shotOnly, fresh bool) error {
-		stopSub()
+		subMu.Lock()
+		prev, prevDone := activeSub, subDone
+		live := prev != nil && !prev.shotOnly && !shotOnly
+		if live {
+			activeSub, subDone = nil, nil
+		}
+		subMu.Unlock()
+		if live {
+			// A live re-request (a fresh keyframe after a page overflow or a
+			// visibility resume) replaces the video subscription only: the
+			// connection keeps its client id and every held input.
+			s.session.retireSubscriber(prev)
+			if prevDone != nil {
+				<-prevDone
+			}
+		} else {
+			stopSub()
+		}
 		sub, err := s.session.Subscribe(shotOnly, fresh)
 		if err != nil {
 			ae := envelope.As(err)
@@ -296,7 +315,9 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		done := make(chan struct{})
 		subMu.Lock()
 		activeSub = sub
-		clientID = sub.id
+		if clientID == 0 {
+			clientID = sub.id
+		}
 		subDone = done
 		subMu.Unlock()
 

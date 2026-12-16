@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ConsumedWatermark,
   CreditPacer,
   FlagVideoConfig,
   FlagVideoKeyFrame,
@@ -335,4 +336,26 @@ test("CreditPacer caps standalone credits at 4/s and preserves >2^53 uint64 prec
   // New frame after cooldown -> exact bigint allowed.
   pacer.noteReceived(largeC);
   assert.equal(pacer.takeStandalone(), largeC);
+});
+
+test("ConsumedWatermark reports every 2 frames or within 40 ms, piggybacks, and keeps >2^53 precision", () => {
+  let now = 0;
+  const w = new ConsumedWatermark(() => now);
+  const big = 9007199254740995n;
+  assert.equal(w.consume(big), null); // 1 unreported frame
+  now += 10;
+  assert.equal(w.due(), null); // not yet 40 ms
+  assert.equal(w.consume(big + 1n), big + 1n); // the 2nd frame reports
+  assert.equal(w.consume(big + 1n), null); // not an advance
+  assert.equal(w.consume(big + 2n), null);
+  now += 39;
+  assert.equal(w.due(), null);
+  now += 1;
+  assert.equal(w.due(), big + 2n); // 40 ms after the oldest unreported frame
+  assert.equal(w.due(), null);
+  assert.equal(w.consume(big + 5n), null);
+  assert.equal(w.takePiggyback(), big + 5n); // an input carries it at once
+  now += 100;
+  assert.equal(w.due(), null); // nothing left unreported
+  assert.equal(w.consumed, big + 5n);
 });
