@@ -1164,10 +1164,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	govMu.Lock()
 	res.Gov = append([]hxGovAction(nil), gov...)
 	govMu.Unlock()
-	callerMu.Lock()
+	// callerMu is held here (result assembly).
 	res.FrameArrNS = append([]int64(nil), frameArrNS...)
 	res.FrameEmitNS = append([]int64(nil), frameEmit...)
-	callerMu.Unlock()
 	res.UDPSent = router.sent[0].Load() + router.sent[1].Load()
 	if c := cutNS.Load(); c != 0 {
 		res.ChannelsAfterCut = hb.proxy.channelsAfter(c)
