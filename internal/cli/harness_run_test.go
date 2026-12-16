@@ -208,8 +208,8 @@ type hxResult struct {
 	// an interrupted ack is not one).
 	ScreenEndNS, ReleaseNS int64
 	ErrAcks                int
-	HelloGens     int  // distinct screen stream generations seen
-	LeaseSurvived bool // the Caller hold stayed active through the cut
+	HelloGens              int  // distinct screen stream generations seen
+	LeaseSurvived          bool // the Caller hold stayed active through the cut
 	// CutToCaller and CutToHost are the relay bytes delivered toward each
 	// role in the first 2 s of a cut (one-way rows).
 	CutToCaller, CutToHost int64
