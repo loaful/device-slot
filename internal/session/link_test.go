@@ -34,6 +34,8 @@ type linkFixture struct {
 	hostAdmit   func() error
 	hostGuard   func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error
 	callerRound func(n int, before bool)
+	// candidates enables governed candidates on the relay candidate ladder.
+	candidates bool
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -142,6 +144,20 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 					f.callerRound(n, false)
 				}
 				return c, err
+			}
+		}
+		if f.candidates {
+			cfg.Candidate = func(ctx context.Context, r session.Round, _ tunnel.PathKind) (session.Carrier, error) {
+				rr := tunnel.RelayRecovery{Ticket: f.tk, Mux: f.mux, Guard: r.Guard, Names: tunnel.CandidateNames(r.Candidate)}
+				rr.Ladder.CommitWait = r.CommitWait
+				if isCaller {
+					a := f.callerAuth
+					rr.Caller = &a
+				} else {
+					a := f.hostAuth
+					rr.Host = &a
+				}
+				return rr.Dial(ctx, r.RGens())
 			}
 		}
 		return cfg

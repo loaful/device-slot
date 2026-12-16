@@ -30,11 +30,18 @@ type DirectRecovery struct {
 // recoveryAttempt is the EpochHello attempt of the carrier built on the
 // signaling pair (rgen, slot): both sides derive it from the pair they
 // found, and it never collides with the activation attempt 1.
-func recoveryAttempt(rgen uint64, slot int) (uint64, error) {
-	if rgen >= 1<<15 || slot < 0 || slot >= 1<<16 {
+//
+// A governed candidate (seq > 0) sets the top slot bit and its sequence,
+// so its attempt never equals a recovery attempt of the same pair.
+func recoveryAttempt(rgen uint64, slot int, seq uint32) (uint64, error) {
+	if rgen >= 1<<15 || slot < 0 || slot >= 1<<8 || seq >= 1<<7 {
 		return 0, envelope.New(envelope.CodeInternal, "recovery attempt out of range")
 	}
-	return (rgen+1)<<16 | uint64(slot), nil
+	s := uint64(slot)
+	if seq > 0 {
+		s |= 1<<15 | uint64(seq)<<8
+	}
+	return (rgen+1)<<16 | s, nil
 }
 
 // recoverySignal is a SignalingConn transport over an authenticated ladder
@@ -64,13 +71,17 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 	if d.Provider == nil || !d.Params.Token.sealed {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct recovery requires a post-Accept GrantedPath and a direct provider")
 	}
-	cfg := d.Ladder.CtlLadder(rgens, tunnel.LadderSignalChannel)
+	names := d.Ladder.Names
+	if names.Signal == nil {
+		names = tunnel.RecoveryNames()
+	}
+	cfg := d.Ladder.CtlLadder(rgens, names.Signal)
 	if d.Ladder.Caller != nil {
 		res, err := tunnel.DialLadder(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
-		attempt, err := recoveryAttempt(res.RGen, res.Slot)
+		attempt, err := recoveryAttempt(res.RGen, res.Slot, names.Candidate)
 		if err != nil {
 			_ = res.Conn.Close()
 			return nil, err
@@ -90,7 +101,7 @@ func (d DirectRecovery) Dial(ctx context.Context, rgens []uint64, guard func(tun
 		return out.Session, nil
 	}
 	return tunnel.DialHostCarrier(ctx, cfg, func(ctx context.Context, conn *tunnel.EncryptedConn, rgen uint64, slot int) (*tunnel.Session, error) {
-		attempt, err := recoveryAttempt(rgen, slot)
+		attempt, err := recoveryAttempt(rgen, slot, names.Candidate)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err

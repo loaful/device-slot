@@ -579,6 +579,9 @@ type Session struct {
 	onCommit            func(path PathKind, epoch uint64) error
 	commitGuard         func(path PathKind, base, epoch uint64) error
 	onProgress          func(phase ClosePhase, bytes uint64)
+	onNote              func(Note)
+	pathStats           func() PathStats
+	echoes              echoWaiters
 	onDataLaneClosed    func()
 	onPeerAttribution   func(PathAttribution)
 	screenStatsProvider func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
@@ -1774,6 +1777,24 @@ func (s *Session) ctlReadLoop() {
 
 		case CtlTypeDataRXAck:
 			s.watchdog.OnPeerDataRXAck(msg.DataRXSeq)
+
+		case CtlTypeEcho:
+			s.enqueueCtl(CtlMessage{Type: CtlTypeEchoAck, Nonce: msg.Nonce})
+
+		case CtlTypeEchoAck:
+			s.onEchoAck(msg.Nonce)
+
+		case CtlTypePrepare:
+			// Only the Host starts candidates; a prepare from the Host is
+			// ignored.
+			if !s.isClient {
+				s.deliverNote(Note{Type: CtlTypePrepare, Path: msg.Path, Seq: msg.Attempt})
+			}
+
+		case CtlTypeScreenTx:
+			if s.isClient {
+				s.deliverNote(Note{Type: CtlTypeScreenTx, Gen: msg.Gen, Sent: msg.Bytes})
+			}
 
 		case CtlTypeScreen:
 			s.deliverCtlScreen(msg.Gen, msg.Screen, len(raw))

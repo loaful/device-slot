@@ -1,0 +1,148 @@
+package tunnel
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+)
+
+// Governance primitives (v0.9.0 spec §9): paired echoes for per-path RTT
+// and late-echo measurement on committed and candidate carriers, the
+// Caller's prepare note that starts a candidate on the Host, the Host's
+// screen_tx note that confirms sent video for the media-stall clock, and
+// the carrier's transport stats.
+
+// PathStats is a carrier transport snapshot: cumulative QUIC packets sent
+// and lost plus the smoothed RTT. OK is false on relay carriers.
+type PathStats struct {
+	PacketsSent uint64
+	PacketsLost uint64
+	SmoothedRTT time.Duration
+	OK          bool
+}
+
+// Note is a governance note delivered to the note handler.
+type Note struct {
+	// Type is CtlTypePrepare or CtlTypeScreenTx.
+	Type string
+	// Path and Seq of a prepare: the candidate path class and the
+	// Caller's candidate sequence.
+	Path PathKind
+	Seq  uint32
+	// Gen and Sent of a screen_tx: the screen generation and the highest
+	// video sequence the Host wrote to the lane.
+	Gen  uint32
+	Sent uint64
+}
+
+type echoWaiters struct {
+	mu sync.Mutex
+	m  map[string]chan struct{}
+}
+
+// SetPathStats installs the carrier's transport stats source (direct QUIC).
+func (s *Session) SetPathStats(fn func() PathStats) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.pathStats = fn
+	s.handlerMu.Unlock()
+}
+
+// PathStats returns the carrier's transport stats (OK false on relay).
+func (s *Session) PathStats() PathStats {
+	if s == nil {
+		return PathStats{}
+	}
+	s.handlerMu.RLock()
+	fn := s.pathStats
+	s.handlerMu.RUnlock()
+	if fn == nil {
+		return PathStats{}
+	}
+	return fn()
+}
+
+// SetNoteHandler installs the receiver of governance notes.
+func (s *Session) SetNoteHandler(fn func(Note)) {
+	if s == nil {
+		return
+	}
+	s.handlerMu.Lock()
+	s.onNote = fn
+	s.handlerMu.Unlock()
+}
+
+func (s *Session) deliverNote(n Note) {
+	s.handlerMu.RLock()
+	fn := s.onNote
+	s.handlerMu.RUnlock()
+	if fn != nil {
+		fn(n)
+	}
+}
+
+// Echo measures one ctl round trip on this carrier; it works before Commit
+// so a candidate can be measured against the incumbent.
+func (s *Session) Echo(ctx context.Context) (time.Duration, error) {
+	if s == nil {
+		return 0, envelope.New(envelope.CodeInvalidInput, "nil session")
+	}
+	nonce := randomCtlNonce()
+	ch := make(chan struct{})
+	s.echoes.mu.Lock()
+	if s.echoes.m == nil {
+		s.echoes.m = map[string]chan struct{}{}
+	}
+	if len(s.echoes.m) >= 16 {
+		s.echoes.mu.Unlock()
+		return 0, envelope.New(envelope.CodeSlotOffline, "too many echoes in flight").WithRetryable(true)
+	}
+	s.echoes.m[nonce] = ch
+	s.echoes.mu.Unlock()
+	defer func() {
+		s.echoes.mu.Lock()
+		delete(s.echoes.m, nonce)
+		s.echoes.mu.Unlock()
+	}()
+	start := time.Now()
+	s.enqueueCtl(CtlMessage{Type: CtlTypeEcho, Nonce: nonce})
+	select {
+	case <-ch:
+		return time.Since(start), nil
+	case <-s.done:
+		return 0, envelope.New(envelope.CodeSlotOffline, "carrier closed").WithRetryable(true)
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (s *Session) onEchoAck(nonce string) {
+	s.echoes.mu.Lock()
+	ch := s.echoes.m[nonce]
+	delete(s.echoes.m, nonce)
+	s.echoes.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// SendPrepare asks the Host to start candidate seq on path class path.
+func (s *Session) SendPrepare(path PathKind, seq uint32) error {
+	if s == nil || !path.Valid() || seq == 0 {
+		return envelope.New(envelope.CodeInvalidInput, "invalid prepare")
+	}
+	s.enqueueCtl(CtlMessage{Type: CtlTypePrepare, Path: path, Attempt: seq})
+	return nil
+}
+
+// SendScreenTx confirms the highest video sequence written for gen.
+func (s *Session) SendScreenTx(gen uint32, sent uint64) {
+	if s == nil || gen == 0 || sent == 0 {
+		return
+	}
+	s.enqueueCtl(CtlMessage{Type: CtlTypeScreenTx, Gen: gen, Bytes: sent})
+}

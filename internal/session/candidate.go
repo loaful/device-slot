@@ -1,0 +1,116 @@
+package session
+
+import (
+	"context"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// Governed candidates (v0.9.0 spec §9, make-before-break): the Caller asks
+// the Host to prepare a candidate on a path over the serving carrier's ctl
+// (prepare), both sides pair it on the candidate ladder (gv-/gd-/gs-), the
+// Caller measures it with paired echoes, and a Switch commits it as the
+// next epoch through the same Commit/Ack as a recovery. The Host resets
+// and joins the replaced carrier's handlers before it acks the Commit.
+
+const maxCandidateSeq = 127
+
+// PrepareCandidate dials a candidate on path while the current carrier
+// serves. The candidate is authenticated and uncommitted; the caller of
+// PrepareCandidate owns it until Switch or Close.
+func (l *Link) PrepareCandidate(ctx context.Context, path tunnel.PathKind) (Carrier, error) {
+	if !l.cfg.Caller || l.cfg.Candidate == nil {
+		return nil, envelope.New(envelope.CodeServiceNotAllowed, "governed switches are not enabled")
+	}
+	l.mu.Lock()
+	cur, phase := l.cur, l.phase
+	l.candSeq = l.candSeq%maxCandidateSeq + 1
+	round := Round{RGen: l.rgen, Candidate: l.candSeq}
+	l.mu.Unlock()
+	if phase != linkActive || cur == nil {
+		return nil, errReconnecting
+	}
+	if err := cur.SendPrepare(path, round.Candidate); err != nil {
+		return nil, err
+	}
+	return l.cfg.Candidate(ctx, round, path)
+}
+
+// Switch commits cand as the next epoch if from still serves (Caller). It
+// is serialized with recovery: one Commit is in flight at a time. A
+// candidate may replace a carrier that was just lost (the recovery stops).
+func (l *Link) Switch(ctx context.Context, from, cand Carrier) error {
+	if !l.cfg.Caller {
+		return envelope.New(envelope.CodeServiceNotAllowed, "only the Caller switches")
+	}
+	if !l.install(ctx, cand, from, false) {
+		return envelope.New(envelope.CodeSlotOffline, "switch not committed").WithRetryable(true)
+	}
+	return nil
+}
+
+// Current returns the serving carrier (nil while none serves).
+func (l *Link) Current() Carrier {
+	c, ok, _ := l.current()
+	if !ok {
+		return nil
+	}
+	return c
+}
+
+// hostPrepare starts the Host side of candidate n.Seq announced on from.
+// One candidate round runs at a time; a newer prepare replaces it.
+func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
+	l.mu.Lock()
+	if l.cfg.Candidate == nil || l.cur != from || l.phase != linkActive || l.sealed {
+		l.mu.Unlock()
+		return
+	}
+	if l.candCancel != nil {
+		l.candCancel()
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, HostCandidateBound)
+	l.candCancel = cancel
+	round := Round{
+		RGen:        l.rgen,
+		Unconfirmed: l.unconf,
+		Candidate:   n.Seq,
+		CommitWait:  HostCandidateBound,
+		Guard:       l.guardCandidate(from),
+	}
+	l.mu.Unlock()
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		defer cancel()
+		c, err := l.cfg.Candidate(ctx, round, n.Path)
+		if err != nil {
+			return
+		}
+		if !l.install(ctx, c, from, false) {
+			_ = c.Close()
+		}
+	}()
+}
+
+// guardCandidate is the Host's Commit guard on a candidate: the floor
+// check, then the replaced carrier's streams are reset and its accepted
+// handlers joined before the Commit is acked (EpochRegistry GJoin).
+func (l *Link) guardCandidate(from Carrier) func(tunnel.PathKind, uint64, uint64) error {
+	return func(path tunnel.PathKind, base, epoch uint64) error {
+		if err := l.guardCommit(path, base, epoch); err != nil {
+			return err
+		}
+		l.retireWork(from)
+		jctx, cancel := context.WithTimeout(l.ctx, candidateJoinBound)
+		defer cancel()
+		return l.joinLost(jctx)
+	}
+}
+
+// candidateJoinBound bounds the join of a replaced carrier's handlers: a
+// handler that does not return after its streams were reset fails the
+// Commit, which the Caller then retries or recovers.
+const candidateJoinBound = 2 * time.Second

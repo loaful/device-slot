@@ -43,6 +43,31 @@ func LadderDataChannel(rgen uint64, s int) string { return fmt.Sprintf("rd-%d-%d
 // lease data (spec §7, §8).
 func LadderSignalChannel(rgen uint64, s int) string { return fmt.Sprintf("rs-%d-%d", rgen, s) }
 
+// LadderNames names the ctl, data and signaling lanes of one ladder.
+type LadderNames struct {
+	Ctl, Data, Signal func(rgen uint64, s int) string
+	// Candidate is the Caller's candidate sequence (0 for recovery).
+	Candidate uint32
+}
+
+// RecoveryNames are the recovery ladder's lanes (rv-, rd-, rs-).
+func RecoveryNames() LadderNames {
+	return LadderNames{Ctl: LadderChannel, Data: LadderDataChannel, Signal: LadderSignalChannel}
+}
+
+// CandidateNames are the lanes of governed candidate seq (v0.9.0 spec §9):
+// gv-/gd-/gs-<rgen>-<seq>-<s>, disjoint from the recovery ladder, so a
+// candidate prepared while the carrier lives never pairs with a recovery
+// socket and a re-tried candidate never pairs with a stale one.
+func CandidateNames(seq uint32) LadderNames {
+	return LadderNames{
+		Ctl:       func(rgen uint64, s int) string { return fmt.Sprintf("gv-%d-%d-%d", rgen, seq, s) },
+		Data:      func(rgen uint64, s int) string { return fmt.Sprintf("gd-%d-%d-%d", rgen, seq, s) },
+		Signal:    func(rgen uint64, s int) string { return fmt.Sprintf("gs-%d-%d-%d", rgen, seq, s) },
+		Candidate: seq,
+	}
+}
+
 // LadderTry dials and authenticates one slot. connected reports whether the
 // broker accepted the WebSocket (a failure before that is this side's own
 // connect failure). A broker close before the handshake finished is visible
@@ -72,6 +97,10 @@ type LadderConfig struct {
 	Now func() time.Time
 	// Channel names slot s of generation rgen (default LadderChannel).
 	Channel func(rgen uint64, s int) string
+	// CommitWait is how long the Host keeps a paired carrier waiting for
+	// the Caller's Commit (default 3 s; a governed candidate waits while
+	// the Caller measures it).
+	CommitWait time.Duration
 }
 
 // LadderResult is the pair DialLadder returned.

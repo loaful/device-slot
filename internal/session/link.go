@@ -31,6 +31,12 @@ type Round struct {
 	// Guard is the Host floor check: a RecoverFunc installs it on every
 	// candidate carrier before that carrier reads ctl (nil on the Caller).
 	Guard func(path tunnel.PathKind, base, epoch uint64) error
+	// Candidate is the Caller's candidate sequence of a governed candidate
+	// round (0 for recovery): its lanes are tunnel.CandidateNames.
+	Candidate uint32
+	// CommitWait is how long the Host keeps a paired candidate waiting for
+	// the Caller's Commit (0: the recovery bound).
+	CommitWait time.Duration
 }
 
 // RGens lists the rendezvous generations to dial this round (§8).
@@ -67,7 +73,15 @@ type LinkConfig struct {
 	// OnCrossing runs once a replacement carrier was published, with the
 	// new epoch (telemetry and tests).
 	OnCrossing func(epoch uint64, path tunnel.PathKind)
+	// Candidate dials a governed candidate on path (relay, or a direct
+	// path class) while the current carrier serves (v0.9.0 spec §9,
+	// make-before-break). Nil disables governed switches.
+	Candidate func(ctx context.Context, round Round, path tunnel.PathKind) (Carrier, error)
 }
+
+// HostCandidateBound bounds a Host candidate round: the longest trial (a
+// requalification with its 60 s clean span) plus setup.
+const HostCandidateBound = 90 * time.Second
 
 const recoverRetryPause = 100 * time.Millisecond
 
@@ -107,6 +121,13 @@ type Link struct {
 	recovers int
 	work     map[Carrier]*carrierWork // streams per carrier (GJoin)
 	lost     []*carrierWork           // lost carriers' work not yet joined
+	pubEpoch uint64                   // epoch of the published carrier
+	candSeq  uint32                   // Caller: last candidate sequence
+	// candCancel ends the Host's candidate round.
+	candCancel context.CancelFunc
+	// installMu serializes the Caller's Commit-and-publish: one epoch is
+	// in flight at a time, so publish order is commit order.
+	installMu sync.Mutex
 
 	// handlers re-applied to every carrier
 	onTerminal    func(tunnel.TerminalNotice)
@@ -139,16 +160,17 @@ func NewLink(first Carrier, cfg LinkConfig) *Link {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &Link{
-		cfg:     cfg,
-		cur:     first,
-		attempt: 1,
-		issued:  1,
-		floor:   1,
-		changed: make(chan struct{}),
-		work:    map[Carrier]*carrierWork{},
-		ctx:     ctx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
+		cfg:      cfg,
+		cur:      first,
+		attempt:  1,
+		issued:   1,
+		floor:    1,
+		pubEpoch: 1,
+		changed:  make(chan struct{}),
+		work:     map[Carrier]*carrierWork{},
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
 	}
 	l.prepare(first)
 	l.wg.Add(1)
@@ -220,6 +242,11 @@ func (l *Link) prepare(c Carrier) {
 	}
 	if !l.cfg.Caller {
 		c.SetCommitGuard(l.guardCommit)
+		c.SetNoteHandler(func(n tunnel.Note) {
+			if n.Type == tunnel.CtlTypePrepare {
+				l.hostPrepare(c, n)
+			}
+		})
 	}
 }
 
@@ -349,7 +376,13 @@ func (l *Link) recover(lossAt time.Time) {
 	l.recoverCancel = cancel
 	l.mu.Unlock()
 	defer cancel()
+	l.mu.Lock()
+	from := l.cur
+	l.mu.Unlock()
 	for {
+		if l.tookOver(from) {
+			return // a governed candidate replaced the lost carrier
+		}
 		if ctx.Err() != nil {
 			l.mu.Lock()
 			if l.phase != linkEnded && l.cause == "" && l.ctx.Err() == nil {
@@ -395,16 +428,36 @@ func (l *Link) recover(lossAt time.Time) {
 			}
 			continue
 		}
-		if l.install(ctx, c) {
+		if l.install(ctx, c, from, true) {
 			return
 		}
 		_ = c.Close()
 	}
 }
 
+// tookOver reports that a carrier other than from now serves.
+func (l *Link) tookOver(from Carrier) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.cur != from && l.phase == linkActive
+}
+
 // install commits the next epoch on c (Caller) or waits for the Caller's
-// Commit on it (Host), then publishes c as the serving carrier.
-func (l *Link) install(ctx context.Context, c Carrier) bool {
+// Commit on it (Host), then publishes c as the serving carrier. from is the
+// carrier c replaces: the Caller commits only while from still serves (one
+// Commit in flight at a time), and the Host publishes only an epoch above
+// the published one (the Caller decides; the Host follows).
+func (l *Link) install(ctx context.Context, c Carrier, from Carrier, viaRecovery bool) bool {
+	if l.cfg.Caller {
+		l.installMu.Lock()
+		defer l.installMu.Unlock()
+		l.mu.Lock()
+		stale := l.cur != from || l.phase == linkEnded
+		l.mu.Unlock()
+		if stale {
+			return false
+		}
+	}
 	l.prepare(c)
 	cctx, cancel := context.WithTimeout(ctx, l.cfg.CommitTimeout)
 	defer cancel()
@@ -427,7 +480,7 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	l.mu.Lock()
 	// A carrier that committed after the window or the lease ran out is
 	// not published (codex S2-7).
-	if l.phase == linkEnded || l.sealed || ctx.Err() != nil {
+	if l.phase == linkEnded || l.sealed || ctx.Err() != nil || epoch <= l.pubEpoch {
 		l.mu.Unlock()
 		return false
 	}
@@ -439,7 +492,16 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	}
 	old := l.cur
 	l.cur = c
+	l.pubEpoch = epoch
+	wasRecovering := l.phase == linkRecovering
 	l.phase = linkActive
+	recoverCancel := l.recoverCancel
+	var candCancel context.CancelFunc
+	if viaRecovery {
+		// A recovered carrier ends the Host's candidate round: its
+		// candidate was prepared against a carrier that no longer serves.
+		candCancel, l.candCancel = l.candCancel, nil
+	}
 	// The next generation follows the one this pair was found on (spec §8,
 	// RecoveryGen.tla hR = r + 1): a Host whose acks were lost twice stays
 	// within one generation of the Caller instead of drifting away.
@@ -471,6 +533,14 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	l.changed = make(chan struct{})
 	l.mu.Unlock()
 	close(ch)
+	if candCancel != nil {
+		candCancel()
+	}
+	if wasRecovering && !viaRecovery && recoverCancel != nil {
+		// A carrier other than the recovery's own replaced the lost one:
+		// the recovery round stops (it never ends the lease for this).
+		recoverCancel()
+	}
 	if old != nil && old != c {
 		_ = old.Close()
 	}

@@ -292,11 +292,21 @@ func (g *Governor) InterfaceChange(at time.Time) []Action {
 // not stalled).
 func (g *Governor) MediaStall(since time.Time) { g.stallSince = since }
 
-// CandidateReady reports that the prepared candidate carrier is up.
+// CandidateReady reports that the prepared candidate carrier is up on
+// path. A direct-class candidate may land on another direct path than the
+// one asked for; one that does not move in the candidate's direction (a
+// degrade that landed back on the active tier rank) failed.
 func (g *Governor) CandidateReady(at time.Time, path tunnel.PathKind) []Action {
-	if path == g.cand && g.cand != "" {
-		g.candReady = true
+	if g.cand == "" {
+		return g.flush()
 	}
+	ar, r := pathRank(g.active), pathRank(path)
+	ok := path != g.active && (g.candKind == SwitchDegrade && r > ar || g.candKind == SwitchUpgrade && (r < ar ||
+		r == ar && g.active == tunnel.PathDirectP2P && path == tunnel.PathDirectLAN))
+	if !ok {
+		return g.CandidateFailed(at, g.cand)
+	}
+	g.cand, g.candReady = path, true
 	return g.Tick(at)
 }
 
