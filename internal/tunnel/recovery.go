@@ -1,0 +1,148 @@
+package tunnel
+
+import (
+	"context"
+	"time"
+)
+
+// RelayRecovery builds replacement relay carriers for one side of a lease
+// (v0.9.0 spec §8): it pairs on the rendezvous ladder, keeps the paired
+// rv-<rgen>-<s> lane as the new ctl lane, dials the data lane rd-<rgen>-<s>,
+// and returns an uncommitted carrier. Every lane runs a fresh mutually
+// authenticated handshake bound to its channel name.
+type RelayRecovery struct {
+	Ticket *Ticket
+	// Exactly one of Caller or Host is set.
+	Caller *CallerAuth
+	Host   *HostAuth
+	Mux    MuxConfig
+	// Guard is installed on every candidate carrier before it reads ctl
+	// (the Host floor check, §6.3).
+	Guard func(path PathKind, base, epoch uint64) error
+	// Ladder overrides ladder timings (tests).
+	Ladder LadderConfig
+}
+
+const recoveryConnectBound = time.Second
+
+func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) (*EncryptedConn, bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, recoveryConnectBound)
+	role := "host"
+	if r.Caller != nil {
+		role = "caller"
+	}
+	ws, err := r.Mux.DialData(cctx, r.Ticket.LeaseID, channel, role)
+	cancel()
+	if err != nil {
+		return nil, false, err
+	}
+	lane := uint32(0)
+	if ctl {
+		lane = 1
+	}
+	var enc *EncryptedConn
+	if r.Caller != nil {
+		auth := *r.Caller
+		if ctl && auth.CtlCheckDeadline != nil {
+			auth.CheckDeadline = auth.CtlCheckDeadline
+		}
+		enc, err = HandshakeCaller(ctx, ws, r.Ticket, auth, channel, lane, r.Mux.now())
+	} else {
+		auth := *r.Host
+		if ctl {
+			if auth.CtlCheckFence != nil {
+				auth.CheckFence = auth.CtlCheckFence
+			} else {
+				auth.CheckFence = defaultGenerationFenceCheck(auth.Ticket.LeaseID, auth.Ticket.Fence)
+			}
+			if auth.CtlCheckDeadline != nil {
+				auth.CheckDeadline = auth.CtlCheckDeadline
+			}
+		}
+		enc, err = HandshakeHost(ctx, ws, auth, channel, lane)
+	}
+	if err != nil {
+		_ = ws.CloseNow()
+		return nil, true, err
+	}
+	return enc, true, nil
+}
+
+// carrier dials the data lane that goes with a paired ladder ctl and
+// starts the uncommitted carrier.
+func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error) {
+	data, _, err := r.handshake(ctx, LadderDataChannel(rgen, slot), false)
+	if err != nil {
+		_ = ctl.Close()
+		return nil, err
+	}
+	return NewSession(&LanePair{
+		Data:     data,
+		Ctl:      ctl,
+		Path:     PathRelay,
+		IsClient: r.Caller != nil,
+	}, SessionConfig{
+		SMux:        r.Mux.SMux,
+		Watchdog:    r.Mux.Watchdog,
+		Now:         r.Mux.Now,
+		NowMono:     r.Mux.NowMono,
+		CommitGuard: r.Guard,
+	})
+}
+
+func (r RelayRecovery) ladder(rgens []uint64) LadderConfig {
+	cfg := r.Ladder
+	cfg.RGens = rgens
+	cfg.Try = func(ctx context.Context, channel string) (*EncryptedConn, bool, error) {
+		return r.handshake(ctx, channel, true)
+	}
+	return cfg
+}
+
+// Dial returns the next replacement carrier. The Caller takes the first
+// authenticated pair; the Host keeps every pair it finds and returns the
+// first carrier the Caller committed on (the Caller decides).
+func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, error) {
+	if r.Caller != nil {
+		res, err := DialLadder(ctx, r.ladder(rgens))
+		if err != nil {
+			return nil, err
+		}
+		return r.carrier(ctx, res.Conn, res.RGen, res.Slot)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	won := make(chan *Session, 1)
+	cfg := r.ladder(rgens)
+	cfg.OnPaired = func(ctl *EncryptedConn, rgen uint64, slot int) {
+		go func() {
+			c, err := r.carrier(ctx, ctl, rgen, slot)
+			if err != nil {
+				return
+			}
+			if _, _, err := c.WaitCommit(ctx); err != nil {
+				_ = c.Close()
+				return
+			}
+			select {
+			case won <- c:
+			default:
+				_ = c.Close()
+			}
+		}()
+	}
+	ladderDone := make(chan error, 1)
+	go func() {
+		_, err := DialLadder(ctx, cfg)
+		ladderDone <- err
+	}()
+	select {
+	case c := <-won:
+		cancel()
+		<-ladderDone
+		return c, nil
+	case <-ctx.Done():
+		<-ladderDone
+		return nil, ctx.Err()
+	}
+}

@@ -27,6 +27,17 @@ type Round struct {
 	Unconfirmed bool
 	// Attempt numbers the carriers of this lease (1 is the activation).
 	Attempt uint32
+	// Guard is the Host floor check: a RecoverFunc installs it on every
+	// candidate carrier before that carrier reads ctl (nil on the Caller).
+	Guard func(path tunnel.PathKind, base, epoch uint64) error
+}
+
+// RGens lists the rendezvous generations to dial this round (§8).
+func (r Round) RGens() []uint64 {
+	if r.Unconfirmed && r.RGen > 0 {
+		return []uint64{r.RGen - 1, r.RGen}
+	}
+	return []uint64{r.RGen}
 }
 
 // RecoverFunc dials one replacement carrier (§8): an authenticated carrier
@@ -260,6 +271,9 @@ func (l *Link) recover(lossAt time.Time) {
 		l.mu.Lock()
 		l.attempt++
 		round := Round{RGen: l.rgen, Unconfirmed: l.unconf, Attempt: l.attempt}
+		if !l.cfg.Caller {
+			round.Guard = l.guardCommit
+		}
 		l.mu.Unlock()
 		c, err := l.cfg.Recover(ctx, round)
 		if err != nil {
@@ -309,8 +323,25 @@ func (l *Link) install(ctx context.Context, c Carrier) bool {
 	l.cur = c
 	l.phase = linkActive
 	l.rgen++
-	l.unconf = !l.cfg.Caller // the Host's ack is confirmed by later Caller traffic
+	// The Host's ack stays unconfirmed until the Caller's commit_confirm.
+	l.unconf = !l.cfg.Caller
 	l.recovers++
+	if !l.cfg.Caller {
+		l.wg.Add(1)
+		go func(rgen uint64) {
+			defer l.wg.Done()
+			select {
+			case <-c.CommitConfirmed():
+				l.mu.Lock()
+				if l.rgen == rgen {
+					l.unconf = false
+				}
+				l.mu.Unlock()
+			case <-c.Done():
+			case <-l.ctx.Done():
+			}
+		}(l.rgen)
+	}
 	ch := l.changed
 	l.changed = make(chan struct{})
 	l.mu.Unlock()
@@ -387,7 +418,24 @@ func (l *Link) OpenStream(ctx context.Context) (tunnel.Stream, error) {
 		}
 		return nil, errReconnecting
 	}
-	return c.OpenStream(ctx)
+	st, err := c.OpenStream(ctx)
+	if err != nil && l.cfg.Recover != nil && ctx.Err() == nil {
+		// A transport failure (not a typed refusal such as the stream cap)
+		// means the carrier died under this open before watch saw it: the
+		// open fails promptly and retryable while the lease recovers (§11).
+		var ee *envelope.Error
+		l.mu.Lock()
+		sealed := l.sealed
+		l.mu.Unlock()
+		if !errors.As(err, &ee) && !sealed {
+			select {
+			case <-l.done:
+			default:
+				return nil, errReconnecting
+			}
+		}
+	}
+	return st, err
 }
 
 // AcceptStream accepts the next inbound data stream across carriers: a lost

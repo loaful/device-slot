@@ -234,6 +234,9 @@ type SessionConfig struct {
 	OnCommit         func(path PathKind, epoch uint64) error
 	OnProgress       func(phase ClosePhase, bytes uint64)
 	OnDataLaneClosed func()
+	// CommitGuard validates Commit(base, epoch) from the first ctl record on
+	// (see Session.SetCommitGuard).
+	CommitGuard func(path PathKind, base, epoch uint64) error
 }
 
 // MuxConfig configures dialing a relay Session over /v1/data (`channel=d1`
@@ -585,6 +588,8 @@ type Session struct {
 	commitMu        sync.Mutex
 	commitAckCh     chan CtlMessage
 	commitDoneCh    chan struct{}
+	confirmCh       chan struct{} // Host: closed on the Caller's commit_confirm
+	confirmOnce     sync.Once
 	commitDoneOnce  sync.Once
 	committed       bool
 	commitForbidden bool
@@ -700,16 +705,17 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 		ctlWriteCancel:   ctlWriteCancel,
 		onTerminal:       cfg.OnTerminal,
 		onCommit:         cfg.OnCommit,
+		commitGuard:      cfg.CommitGuard,
 		onProgress:       cfg.OnProgress,
 		onDataLaneClosed: cfg.OnDataLaneClosed,
 		termRecvCh:       make(chan struct{}),
-		commitDoneCh:     make(chan struct{}),
-		peerAttrCh:       make(chan struct{}),
-		dataDone:         make(chan struct{}),
-		ctlDone:          make(chan struct{}),
-		done:             make(chan struct{}),
-		closeCh:          make(chan struct{}),
-		phase:            PhaseActive,
+		commitDoneCh:     make(chan struct{}), confirmCh: make(chan struct{}),
+		peerAttrCh: make(chan struct{}),
+		dataDone:   make(chan struct{}),
+		ctlDone:    make(chan struct{}),
+		done:       make(chan struct{}),
+		closeCh:    make(chan struct{}),
+		phase:      PhaseActive,
 	}
 
 	s.watchdog = newLivenessWatchdog(
@@ -1801,6 +1807,14 @@ func (s *Session) ctlReadLoop() {
 				Epoch:   msg.Epoch,
 			})
 
+		case CtlTypeCommitConfirm:
+			if s.isClient || msg.LeaseID != s.leaseID || msg.Fence != s.fence {
+				continue
+			}
+			if _, epoch, ok := s.Committed(); ok && epoch == msg.Epoch {
+				s.confirmOnce.Do(func() { close(s.confirmCh) })
+			}
+
 		case CtlTypeCommitAck:
 			if msg.LeaseID != s.leaseID || msg.Fence != s.fence {
 				continue
@@ -2059,6 +2073,10 @@ func (s *Session) SendCommit(ctx context.Context, path PathKind, epoch uint64) e
 	return s.SendCommitFrom(ctx, path, epoch-1, epoch)
 }
 
+// CommitConfirmed closes on the Host once the Caller confirmed it received
+// this carrier's CommitAck.
+func (s *Session) CommitConfirmed() <-chan struct{} { return s.confirmCh }
+
 // SetCommitGuard installs the Host-side validator for Commit(base, epoch)
 // on this carrier (v0.9.0 spec §6.3). It runs under the carrier's commit
 // lock before the commit is accepted; an error drops the Commit unanswered.
@@ -2113,6 +2131,7 @@ func (s *Session) SendCommitFrom(ctx context.Context, path PathKind, base, epoch
 				s.committedEpoch = epoch
 				s.commitMu.Unlock()
 				s.commitDoneOnce.Do(func() { close(s.commitDoneCh) })
+				s.enqueueCtl(CtlMessage{Type: CtlTypeCommitConfirm, LeaseID: s.leaseID, Fence: s.fence, Path: finalPath, Epoch: epoch, Base: base})
 				return nil
 			}
 		case <-ctx.Done():

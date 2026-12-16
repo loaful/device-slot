@@ -23,6 +23,9 @@ const (
 	CtlTypeAck            = "ack"
 	CtlTypeCommit         = "commit"
 	CtlTypeCommitAck      = "commit_ack"
+	// CtlTypeCommitConfirm is the Caller's first record after an identical
+	// CommitAck: it tells the Host its ack arrived (v0.9.0 spec §8 rgen).
+	CtlTypeCommitConfirm = "commit_confirm"
 	CtlTypeAttribution    = "attribution"
 	CtlTypeOwnerRevoked   = "owner_revoked"
 	CtlTypeCallerReleased = "caller_released"
@@ -201,7 +204,7 @@ func validateCtlMessage(msg CtlMessage) error {
 	if msg.Type != CtlTypeScreen && (msg.Screen != nil || msg.Gen != 0) {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected screen payload on ctl message")
 	}
-	if msg.Type != CtlTypeCommit && msg.Type != CtlTypeCommitAck && msg.Base != 0 {
+	if msg.Type != CtlTypeCommit && msg.Type != CtlTypeCommitAck && msg.Type != CtlTypeCommitConfirm && msg.Base != 0 {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected commit base on ctl message")
 	}
 	switch msg.Type {
@@ -209,7 +212,7 @@ func validateCtlMessage(msg CtlMessage) error {
 		if msg.Nonce == "" || len(msg.Nonce) > maxCtlNonceBytes || msg.Attempt == 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
 		}
-	case CtlTypeCommit, CtlTypeCommitAck:
+	case CtlTypeCommit, CtlTypeCommitAck, CtlTypeCommitConfirm:
 		if msg.LeaseID == "" || msg.Fence == 0 || !msg.Path.Valid() || msg.Epoch == 0 || msg.Base >= msg.Epoch {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl %s message", msg.Type)
 		}
