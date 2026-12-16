@@ -61,6 +61,10 @@ func hxFailoverScenario(row string, seed int64) hxScenario {
 	return sc
 }
 
+// hxProbeTap is the tap id of the post-restore input probe: inside the
+// 1080 px fake display, outside the 1..1000 ids of the tap workload.
+const hxProbeTap = 1050
+
 // hxBlipMax is the longest outage that may miss no challenge (spec §13
 // F1: a 0.5-2 s drop must then change nothing).
 const hxBlipMax = 2 * time.Second
@@ -107,10 +111,12 @@ func hxFailoverProblems(row string, r hxResult, cut hxCutPlan, mttrMax time.Dura
 	if r.Crossings < 1 {
 		add("no replacement carrier was published")
 	}
-	if r.CutMTTR == 0 {
-		add("no video frame after the outage")
+	if r.CutFrameMTTR == 0 {
+		add("no fresh current-generation frame after the outage")
+	} else if r.CutInputMTTR == 0 {
+		add("no input executed after the outage")
 	} else if r.CutMTTR > mttrMax {
-		add("MTTR %v > %v", r.CutMTTR, mttrMax)
+		add("MTTR %v > %v (frame %v, input %v)", r.CutMTTR, mttrMax, r.CutFrameMTTR, r.CutInputMTTR)
 	}
 	if r.HelloGens < 2 {
 		add("screen never reattached under a new stream generation (%d gens)", r.HelloGens)
@@ -187,7 +193,7 @@ func TestHarnessFailoverRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | recovered path | detect caller | detect host | MTTR | crossings | gens | in-flight stream | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
+	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | recovered path | detect caller | detect host | MTTR (frame/input) | crossings | gens | in-flight stream | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
 	for _, row := range []string{"F1relay0.5", "F1relay2", "F1relay5", "F1relay15", "F1auto5", "F1direct5"} {
 		t.Run(row, func(t *testing.T) {
 			// Serial: the Link event observer is process-wide.
@@ -200,7 +206,7 @@ func TestHarnessFailoverRows(t *testing.T) {
 					inflight = "EOF +" + hxMS(r.InflightEndAfterCut)
 				}
 				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %d | %d | %s | %d/%d | %d | %s |", row, hxMS(sc.Cut.For), r.RecoveredPath,
-					hxMS(r.CutDetectCaller), hxMS(r.CutDetectHost), hxMS(r.CutMTTR), r.Crossings, r.HelloGens,
+					hxMS(r.CutDetectCaller), hxMS(r.CutDetectHost), hxMS(r.CutMTTR)+" ("+hxMS(r.CutFrameMTTR)+"/"+hxMS(r.CutInputMTTR)+")", r.Crossings, r.HelloGens,
 					inflight, r.PostShellOK, r.PostShellTried, r.CallerExitCode, r.OwnerCause))
 				// Live within 3 s on a direct/TURN replacement, 4 s on relay.
 				mttrMax := hxRelayMTTRMax

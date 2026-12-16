@@ -138,7 +138,10 @@ type hxResult struct {
 
 	// Failover (Cut rows), measured from the cut and from the restore.
 	CutDetectCaller, CutDetectHost time.Duration // cut -> each side declared the carrier lost
-	CutMTTR                        time.Duration // restore -> first video frame after the restore
+	// CutMTTR is restore -> live: the later of the first fresh
+	// current-generation frame (CutFrameMTTR) and the frame executing a
+	// post-restore input (CutInputMTTR).
+	CutMTTR, CutFrameMTTR, CutInputMTTR time.Duration
 	// EndAfterLoss* is each side's loss declaration -> Link end when the
 	// lease ended inside the outage (F2), with the Link's end cause.
 	EndAfterLossCaller, EndAfterLossHost time.Duration
@@ -655,6 +658,11 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		callerMu     sync.Mutex
 		deliveries   []hxDelivery
 		frameArrNS   []int64
+		// freshNS is the first frame after the restore that the device
+		// emitted after the restore under the generation current at its
+		// receipt; probeNS is when the frame executing the post-restore
+		// probe tap arrived (codex S2-10).
+		freshNS, probeNS int64
 		pressureDone = make(chan struct{})
 		pressureOnce sync.Once
 		tapSent      = map[uint64]int64{}
@@ -774,6 +782,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						tap, emitNS, ok := hxParseMarker(vf.AnnexB)
 						callerMu.Lock()
 						frameArrNS = append(frameArrNS, now)
+						if r := restoreNS.Load(); r != 0 && freshNS == 0 && ok && emitNS > r && hello.StreamGen == *curGen.Load() {
+							freshNS = now
+						}
+						if ok && tap == hxProbeTap && probeNS == 0 && restoreNS.Load() != 0 {
+							probeNS = now
+						}
 						if ok && tap != 0 {
 							if st, sent := tapSent[tap]; sent {
 								tapLat = append(tapLat, time.Duration(now-st))
@@ -845,17 +859,38 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					hb.proxy.blackhole.Store(false)
 					restore := hxNow()
 					restoreNS.Store(restore)
-					// Fresh shells once the picture is live again (or 10 s).
+					// Live again = a distinct frame the device emitted after the
+					// restore under the current generation, plus one input that
+					// executed (its frame came back); then fresh shells (or 10 s).
 					live := time.Now().Add(10 * time.Second)
-					for time.Now().Before(live) {
-						callerMu.Lock()
-						n := len(frameArrNS)
-						fresh := n > 0 && frameArrNS[n-1] > restore
-						callerMu.Unlock()
-						if fresh {
-							break
+					waitFor := func(cond func() bool) bool {
+						for time.Now().Before(live) {
+							callerMu.Lock()
+							ok := cond()
+							callerMu.Unlock()
+							if ok {
+								return true
+							}
+							time.Sleep(10 * time.Millisecond)
 						}
-						time.Sleep(20 * time.Millisecond)
+						return false
+					}
+					if waitFor(func() bool { return freshNS != 0 }) && sc.Rights != lend.RightsView {
+						// Probe taps until one executes: the first may still
+						// race the reattachment.
+						for probeID := uint64(1 << 40); time.Now().Before(live); probeID += 2 {
+							callerMu.Lock()
+							ep, w, h := hello.Epoch, uint16(hello.Width), uint16(hello.Height)
+							done := probeNS != 0
+							callerMu.Unlock()
+							if done {
+								break
+							}
+							_ = write(screen.RecordInput, screen.InputMessage{ID: probeID, Epoch: ep, Op: "touch", Action: "down", X: int32(hxProbeTap), Y: 100, Width: w, Height: h, Pressure: 1})
+							_ = write(screen.RecordInput, screen.InputMessage{ID: probeID + 1, Epoch: ep, Op: "touch", Action: "up", X: int32(hxProbeTap), Y: 100, Width: w, Height: h})
+							t0 := time.Now()
+							waitFor(func() bool { return probeNS != 0 || time.Since(t0) > 300*time.Millisecond })
+						}
 					}
 					if hold.Data.ADBServerSocket != "" {
 						tried, ok := 0, 0
@@ -1053,11 +1088,14 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		if v := lossHostNS.Load(); v != 0 {
 			res.CutDetectHost = time.Duration(v - c)
 		}
-		for _, at := range frameArrNS {
-			if at > r {
-				res.CutMTTR = time.Duration(at - r)
-				break
-			}
+		if freshNS != 0 {
+			res.CutFrameMTTR = time.Duration(freshNS - r)
+		}
+		if probeNS != 0 {
+			res.CutInputMTTR = time.Duration(probeNS - r)
+		}
+		if freshNS != 0 && (probeNS != 0 || sc.Rights == lend.RightsView) {
+			res.CutMTTR = time.Duration(max(freshNS, probeNS) - r)
 		}
 		res.Crossings = int(crossings.Load())
 		if p, ok := recoveredPath.Load().(string); ok {
