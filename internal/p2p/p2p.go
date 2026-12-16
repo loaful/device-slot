@@ -139,6 +139,7 @@ func (pr *Provider) newGrantedICEAgent(
 	turnCred lend.TURNCredentialProvider,
 	ticketExpiresAtUnix int64,
 	nowFn func() time.Time,
+	class lend.PathClass,
 ) (*ice.Agent, *FilteredNet, bool, bool, error) {
 	if !token.Valid() {
 		return nil, nil, false, false, envelope.New(envelope.CodeApprovalBindingFailed, "direct ICE requires a valid post-Accept GrantedPath token")
@@ -177,7 +178,7 @@ func (pr *Provider) newGrantedICEAgent(
 	// strictly gated to host role + effective auto transport + configured TURN
 	// URI and credential provider. Forced direct and Caller never invoke
 	// turnCred or allocate TURN.
-	if wantRole == "host" && token.EffectiveTransport() == lend.TransportAuto && turnURI != "" && turnCred != nil {
+	if wantRole == "host" && token.EffectiveTransport() == lend.TransportAuto && turnURI != "" && turnCred != nil && class != lend.ClassDirect {
 		h, port, err := lend.ParseTURNHostPort(turnURI)
 		if err != nil {
 			return nil, nil, false, false, err
@@ -218,6 +219,15 @@ func (pr *Provider) newGrantedICEAgent(
 	}
 	if turnEnabled {
 		candTypes = append(candTypes, ice.CandidateTypeRelay)
+	}
+	if wantRole == "host" && class == lend.ClassTURN {
+		// A TURN candidate: the owner offers only its relay, so every pair
+		// runs through TURN (no host or srflx check can win).
+		if !turnEnabled {
+			return nil, nil, false, false, &lend.DirectFallbackError{Reason: tunnel.FallbackTURNUnreachable,
+				Err: envelope.New(envelope.CodeSlotOffline, "no owner TURN/UDP for a TURN candidate")}
+		}
+		candTypes = []ice.CandidateType{ice.CandidateTypeRelay}
 	}
 	maxBind := iceMaxBindingRequests
 	if pr.ICEMaxBindingRequestsOverride > 0 {
@@ -324,7 +334,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	iceCtx, cancelICE := context.WithTimeout(ctx, iceBudget)
 	defer cancelICE()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now, p.Class)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +576,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}
 	start := time.Now()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now, p.Class)
 	if err != nil {
 		return nil, err
 	}
@@ -986,7 +996,8 @@ func (pr *Provider) runICENegotiation(
 	fnet.SetMaxRemoteEndpoints(maxRemoteForPairs)
 	// Reserve Wave 2 IPv4 srflx/relay slots until the peer signals Complete so
 	// early inbound IPv6 prflx or Wave 1 IPv6 hosts cannot displace Wave 2 IPv4.
-	allowRemoteRelay := isCaller && p.Token.EffectiveTransport() == lend.TransportAuto
+	allowRemoteRelay := isCaller && p.Token.EffectiveTransport() == lend.TransportAuto && p.Class != lend.ClassDirect
+	onlyRemoteRelay := isCaller && allowRemoteRelay && p.Class == lend.ClassTURN
 	remoteWave2Reserve := maxIPv4SrflxSlots
 	if allowRemoteRelay {
 		remoteWave2Reserve += maxIPv4RelaySlots
@@ -1276,6 +1287,9 @@ func (pr *Provider) runICENegotiation(
 			cand, key, verr := ValidateRemoteCandidateWithOptions(raw, pr.AllowLoopbackForTest, allowRemoteRelay)
 			if verr != nil {
 				continue
+			}
+			if onlyRemoteRelay && cand.Type() != ice.CandidateTypeRelay {
+				continue // a TURN candidate pairs only through the owner's relay
 			}
 			if waveNum == 2 {
 				if cand.Type() != ice.CandidateTypeServerReflexive && (!allowRemoteRelay || cand.Type() != ice.CandidateTypeRelay) {
