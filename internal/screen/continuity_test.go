@@ -969,3 +969,62 @@ func TestScreenContinuityShotCutAfterAdmissionIsSuperseded(t *testing.T) {
 	}
 	lc.waitFor(10*time.Second, "gen 2 after the cut", func(r []screen.RawRecord) bool { return lastHelloIndex(r, "2") >= 0 })
 }
+
+// releaseAfterQueuedDown holds an unrelated device write, queues a key DOWN
+// behind it, runs release, and returns the device key UP count once the
+// writer drained: a release follows every write queued before it, so a
+// DOWN accepted after the release was requested is still released.
+func releaseAfterQueuedDown(t *testing.T, release func(pair *testScreenPair, lc *localScreenConn, parking *screen.HostParking)) int64 {
+	t.Helper()
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-QREL")
+	up.SetContinuous(20*time.Millisecond, 512)
+	var keyUps atomic.Int64
+	up.SetOnControlWrite(func(op uint8, raw []byte) {
+		if op == 0 && len(raw) >= 2 && raw[1] == 1 {
+			keyUps.Add(1)
+		}
+	})
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, nil, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	var hello screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[0].Body, &hello)
+	held, queued := screen.HoldControlWriteForTest(parking, []byte("hold-text"), 100*time.Millisecond)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 1, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "hold-text"})
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held device write never started")
+	}
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 2, Epoch: hello.Epoch, StreamGen: "1", Op: "key", Action: "down", Keycode: 29})
+	for deadline := time.Now().Add(5 * time.Second); queued() == 0; time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the key down never queued behind the held write")
+		}
+	}
+	release(pair, lc, parking)
+	time.Sleep(500 * time.Millisecond)
+	return keyUps.Load()
+}
+
+// Closing the only local connection releases a key whose DOWN was still
+// queued when the release was requested (advisor, G2 S1 round 2).
+func TestScreenContinuityLocalCloseReleasesQueuedDown(t *testing.T) {
+	n := releaseAfterQueuedDown(t, func(_ *testScreenPair, lc *localScreenConn, _ *screen.HostParking) { _ = lc.conn.Close() })
+	if n != 1 {
+		t.Fatalf("device key UPs after closing the connection = %d, want 1", n)
+	}
+}
+
+// Closing the capture (Owner Stop path) releases a key whose DOWN was still
+// queued when the session began closing.
+func TestScreenContinuityCaptureCloseReleasesQueuedDown(t *testing.T) {
+	n := releaseAfterQueuedDown(t, func(_ *testScreenPair, _ *localScreenConn, parking *screen.HostParking) {
+		parking.Close(envelope.CodePreempted)
+	})
+	if n != 1 {
+		t.Fatalf("device key UPs after closing the capture = %d, want 1", n)
+	}
+}

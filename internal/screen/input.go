@@ -30,6 +30,16 @@ type inputWriteItem struct {
 	// accepted it (nil: none), so the pressed state is what the device
 	// received, never what was only queued.
 	track func()
+	// release, when set, makes this item a release: the writer takes the
+	// pressed state when it dequeues the item (after every earlier queued
+	// write was accepted or failed) and writes a CANCEL/UP for each entry.
+	release *releaseSpec
+}
+
+// releaseSpec selects whose pressed inputs a release item frees.
+type releaseSpec struct {
+	clientID uint64
+	all      bool
 }
 
 // ControlWriter serializes every write to the scrcpy control socket through a
@@ -110,7 +120,16 @@ func (cw *ControlWriter) run() {
 		cw.mu.Unlock()
 
 		var err error
-		if w != nil && len(item.payload) > 0 {
+		if item.release != nil {
+			for _, payload := range cw.releasePayloads(item.release) {
+				if w == nil {
+					continue
+				}
+				if _, err = w.Write(payload); err != nil {
+					break
+				}
+			}
+		} else if w != nil && len(item.payload) > 0 {
 			_, err = w.Write(item.payload)
 		}
 		if err == nil && item.track != nil {
@@ -199,7 +218,7 @@ func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint
 				coalesced = true
 				break
 			}
-			if !it.isMove && it.clientID == clientID && it.pointerID == pointerID {
+			if it.release != nil || (!it.isMove && it.clientID == clientID && it.pointerID == pointerID) {
 				break
 			}
 		}
@@ -361,8 +380,58 @@ func (cw *ControlWriter) TrackKey(clientID uint64, action uint8, keycode, metaSt
 // every still-pressed key held by clientID while the lease generation is still
 // active (v0.5.0 spec §3.2 step 8).
 func (cw *ControlWriter) ReleaseClientInputs(clientID uint64) {
-	ptrs, keys := cw.takePressed(clientID)
-	cw.emitReleases(ptrs, keys)
+	<-cw.submitRelease(&releaseSpec{clientID: clientID})
+}
+
+// submitRelease queues a release item behind every write already queued, so
+// the pressed state it frees includes inputs accepted until it runs.
+func (cw *ControlWriter) submitRelease(spec *releaseSpec) <-chan error {
+	ch := make(chan error, 1)
+	cw.mu.Lock()
+	if cw.closed {
+		err := cw.closedErrLocked()
+		cw.mu.Unlock()
+		ch <- err
+		return ch
+	}
+	cw.queue = append(cw.queue, &inputWriteItem{release: spec, pointerID: noPointer, waiters: []chan error{ch}})
+	cw.cond.Signal()
+	cw.mu.Unlock()
+	return ch
+}
+
+// releasePayloads takes the pressed state spec selects and encodes one
+// CANCEL per pointer and one UP per key. Only the writer goroutine calls it.
+func (cw *ControlWriter) releasePayloads(spec *releaseSpec) [][]byte {
+	var ptrSets []map[int64]pressedPointer
+	var keySets []map[int32]int32
+	if spec.all {
+		cw.pressedMu.Lock()
+		for _, m := range cw.pressedPtrs {
+			ptrSets = append(ptrSets, m)
+		}
+		for _, m := range cw.pressedKeys {
+			keySets = append(keySets, m)
+		}
+		cw.pressedPtrs = map[uint64]map[int64]pressedPointer{}
+		cw.pressedKeys = map[uint64]map[int32]int32{}
+		cw.pressedMu.Unlock()
+	} else {
+		ptrs, keys := cw.takePressed(spec.clientID)
+		ptrSets, keySets = []map[int64]pressedPointer{ptrs}, []map[int32]int32{keys}
+	}
+	var out [][]byte
+	for _, ptrs := range ptrSets {
+		for pid, p := range ptrs {
+			out = append(out, EncodeScrcpyInjectTouch(AndroidActionCancel, pid, p.x, p.y, p.width, p.height, 0, 0, 0))
+		}
+	}
+	for _, keys := range keySets {
+		for kc, meta := range keys {
+			out = append(out, EncodeScrcpyInjectKeycode(AndroidActionUp, kc, 0, meta))
+		}
+	}
+	return out
 }
 
 // takePressed removes and returns clientID's pressed pointers and keys. After
@@ -382,15 +451,7 @@ func (cw *ControlWriter) takePressed(clientID uint64) (map[int64]pressedPointer,
 // within bound. released is false when the release writes did not finish
 // in time (the control socket is wedged): the capture must not be reused.
 func (cw *ControlWriter) ReleaseRetired(clientID uint64, bound time.Duration) (released bool) {
-	ptrs, keys := cw.takePressed(clientID)
-	if len(ptrs) == 0 && len(keys) == 0 {
-		return true
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		cw.emitReleases(ptrs, keys)
-	}()
+	done := cw.submitRelease(&releaseSpec{clientID: clientID})
 	t := time.NewTimer(bound)
 	defer t.Stop()
 	select {
@@ -405,30 +466,7 @@ func (cw *ControlWriter) ReleaseRetired(clientID uint64, bound time.Duration) (r
 // while the lease generation is still held (called on orderly disconnect/revoke
 // before the data barrier closes the control socket).
 func (cw *ControlWriter) ReleaseAllInputs() {
-	cw.pressedMu.Lock()
-	allPtrs := cw.pressedPtrs
-	cw.pressedPtrs = map[uint64]map[int64]pressedPointer{}
-	allKeys := cw.pressedKeys
-	cw.pressedKeys = map[uint64]map[int32]int32{}
-	cw.pressedMu.Unlock()
-
-	for _, ptrs := range allPtrs {
-		cw.emitReleases(ptrs, nil)
-	}
-	for _, keys := range allKeys {
-		cw.emitReleases(nil, keys)
-	}
-}
-
-func (cw *ControlWriter) emitReleases(ptrs map[int64]pressedPointer, keys map[int32]int32) {
-	for pid, p := range ptrs {
-		payload := EncodeScrcpyInjectTouch(AndroidActionCancel, pid, p.x, p.y, p.width, p.height, 0, 0, 0)
-		_ = cw.EnqueueTouchReliable(0, pid, p.epoch, payload)
-	}
-	for kc, meta := range keys {
-		payload := EncodeScrcpyInjectKeycode(AndroidActionUp, kc, 0, meta)
-		_ = cw.EnqueueReliable(payload)
-	}
+	<-cw.submitRelease(&releaseSpec{all: true})
 }
 
 // StopAccepting synchronously prevents any new control writes from being
