@@ -406,6 +406,24 @@ func (h *HostSession) quiesceForBarrier() {
 	}
 }
 
+// carrierLostFor returns the stall report of work admitted on st: it ends
+// the carrier st arrived on, and only while that carrier still serves (a
+// late report from a lost lane never ends its replacement, codex S2-12).
+func (h *HostSession) carrierLostFor(st tunnel.Stream) func() {
+	es, ok := st.(interface{ Epoch() uint64 })
+	if !ok {
+		return h.declareCarrierLost
+	}
+	epoch := es.Epoch()
+	return func() {
+		if t, ok := h.session.(interface{ DeclareCarrierLostAt(uint64) }); ok {
+			t.DeclareCarrierLostAt(epoch)
+			return
+		}
+		h.declareCarrierLost()
+	}
+}
+
 // declareCarrierLost ends the serving carrier as lost when a direction
 // outside the data mux stalled (spec §9).
 func (h *HostSession) declareCarrierLost() {
@@ -1042,7 +1060,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			MaxSize:      maxSize,
 			MaxFPS:       maxFPS,
 			VideoBitRate: bitRate,
-			OnStalled:    h.declareCarrierLost,
+			OnStalled:    h.carrierLostFor(st),
 		}
 
 		h.stateMu.Lock()

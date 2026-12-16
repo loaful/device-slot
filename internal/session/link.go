@@ -624,6 +624,21 @@ func (l *Link) DeclareCarrierLost() {
 	c.DeclareLivenessLost()
 }
 
+// DeclareCarrierLostAt is DeclareCarrierLost for the carrier that
+// committed epoch: a late report from the work of an older carrier (a
+// lost screen lane's stall watcher) never ends its replacement (codex
+// S2-12).
+func (l *Link) DeclareCarrierLostAt(epoch uint64) {
+	c, live, _ := l.current()
+	if !live {
+		return
+	}
+	if _, e, ok := c.Committed(); !ok || e != epoch {
+		return
+	}
+	c.DeclareLivenessLost()
+}
+
 // Close ends the lease and closes the serving carrier.
 func (l *Link) Close() error {
 	l.end()

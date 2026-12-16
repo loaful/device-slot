@@ -674,3 +674,25 @@ func TestLinkHostJoinWaitsForWorkHeldPastTheHandler(t *testing.T) {
 	waitEpoch(t, caller, 2, 5*time.Second)
 	roundTrip(t, caller, host, "epoch-2")
 }
+
+// codex S2-12: a stall report bound to an older carrier (a lost screen
+// lane's watcher firing after the replacement was published) never ends
+// the replacement; a report bound to the serving carrier still does.
+func TestLinkLateStallReportOfAnOlderCarrierNeverEndsItsReplacement(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 20*time.Second, true)
+	roundTrip(t, caller, host, "epoch-1")
+	f.bs.DisconnectAll()
+	waitEpoch(t, host, 2, 10*time.Second)
+	waitEpoch(t, caller, 2, 5*time.Second)
+	host.DeclareCarrierLostAt(1) // the old lane's late report
+	time.Sleep(time.Second)
+	if e := host.Epoch(); e != 2 {
+		t.Fatalf("host epoch = %d after a late report of epoch 1, want 2", e)
+	}
+	roundTrip(t, caller, host, "epoch-2")
+	host.DeclareCarrierLostAt(2)
+	waitEpoch(t, host, 3, 10*time.Second)
+	waitEpoch(t, caller, 3, 5*time.Second)
+	roundTrip(t, caller, host, "epoch-3")
+}
