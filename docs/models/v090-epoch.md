@@ -31,9 +31,11 @@ Last run (TLC 1.7.4, `-workers 1 -checkpoint 0`):
 | `S_redial_go`, `S_redial_cf` | clean | 15,936 |
 | `S_redial_cf_dead` | clean | 28,825 |
 | `LV_redial_go`, `LV_redial_cf` | clean (`EventuallyPaired` holds) | 15,936 |
-| `LV_nosuspect_go` | deadlock (never pairs) | 198,106 |
+| `LV_nosuspect_go` | deadlock (never pairs) | 453,503 |
 | `LV_bound_go`, `LV_bound_cf` | clean (`EventuallyPaired` holds) | 15,936 |
-| `LV_boundunmarked_go` | deadlock (never pairs) | 117,386 |
+| `LV_boundunmarked_go` | deadlock (never pairs) | 231,368 |
+| `LV_deadbound_cf` | clean (`EventuallyPaired` holds without the suspicion clearing) | 51,003 |
+| `LV_deadbound_cf_noskip` | `EventuallyPaired` violated | 16,867 |
 | `L_naive_go` | deadlock (never pairs) | 268,469 |
 | `L_lowest_go` | `SocketBound` violated | 23,076 |
 
@@ -146,20 +148,33 @@ The shipped rule is `redial` (`internal/tunnel/rendezvous.go`):
   ghost (`BoundGhost`; `RelayRecovery.handshake` reports the bound as
   `connected`). Only an immediate failure is this side's own connect
   failure.
+- The window is the `opened+1` lowest slots from `s_base` that no 1008
+  excluded (`Skip`): an excluded slot gives its place to the next one, so
+  a suspect slot retried until the pending TTL never keeps the window from
+  a slot that can pair (codex S3-10). `ClearFair = FALSE` checks pairing
+  without relying on the suspicion ever clearing, which is the 20 s TTL
+  that would overrun the 30 s grace.
 
 | Config | Rule | Result |
 | --- | --- | --- |
 | `S_redial_go`, `S_redial_cf`, `S_redial_cf_dead` | `redial` | `TypeOK` and `SocketBound` (at most 3 waiting sockets per side) hold |
 | `LV_redial_go`, `LV_redial_cf` | `redial` | `EventuallyPaired` holds under fairness |
 | `LV_nosuspect_go` | `remedy` (a refusal is always trusted) | deadlock: its own ghost excludes the slot the peer waits on |
-| `LV_bound_go`, `LV_bound_cf` | `redial`, `BoundGhost = "suspect"` | `EventuallyPaired` holds; a bound ghost reaches only states a lost waiting socket already reaches (same 15,936) |
-| `LV_boundunmarked_go` | `redial`, `BoundGhost = "unmarked"` (the code before the fix) | deadlock: A's bound ghost on 0 draws a trusted 1008 (A excludes 0, `s_base` 1), B's on 1 the same (B excludes 1); A ends waiting on {1, 3}, B on {0, 2}, both windows full, never paired |
+| `LV_bound_go`, `LV_bound_cf` | `redial`, `BoundGhost = "suspect"` | `EventuallyPaired` holds |
+| `LV_boundunmarked_go` | `redial`, `BoundGhost = "unmarked"` (the code before f2aecf8) | deadlock: a side's bound ghost draws a 1008 it trusts, it excludes the slot the peer waits on, and the two windows end up disjoint, both full, never paired |
+| `LV_deadbound_cf` | `redial` + `Skip`, CF, slots 0..2 dead, `BoundGhost = "suspect"`, no suspicion clearing | `EventuallyPaired` holds: the window reaches slot 3 past the suspect slot 0 |
+| `LV_deadbound_cf_noskip` | the same without `Skip` (the code before the S3-10 fix) | `EventuallyPaired` violated: slot 0 is suspect, 1 and 2 are excluded, and the window `{0}` never reaches 3 until the TTL clears 0 |
 | `L_naive_go` | `naive` (advance on any close) | deadlock: the peers drift apart and never pair |
 | `L_lowest_go` | `lowest` (window = lowest unrefused slots) | `SocketBound` violated |
 
 Code witnesses: `TestLadder*` in `internal/tunnel/rendezvous_test.go`. With the
 naive rule the ladder never pairs, and `TestLadderHostRedialsAfterFailedPairs`
 covers the Host that re-dials after failed pairs.
+`TestLadderWindowSkipsExcludedSlotsPastASuspectBase` (codex S3-10) runs
+`DialLadder` with slots 0..2 refused for both roles and the Host's first
+connect on slot 0 out of its bound: both pair on slot 3 in 0.6 s; with
+the old window the Host never leaves slot 0 (6 s deadline, the TTL is
+20 s).
 `TestLadderConnectBoundGhostsKeepTheLaddersTogether` replays the bound ghost
 through the real `RelayRecovery.CtlLadder` and broker: the Host's first
 connect on each of rv-1-0..2 runs out its bound and its upgrade lands

@@ -30,7 +30,7 @@
    RelayRecovery.handshake reports a bound that ran out as connected). *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxS, MaxFail, Broker, Rule, InitDead, BoundGhost
+CONSTANTS MaxS, MaxFail, Broker, Rule, InitDead, BoundGhost, Skip, ClearFair
 
 Peers == {"A", "B"}
 S == 0..MaxS
@@ -59,6 +59,7 @@ Lowest(X, k) == IF k = 0 \/ X = {} THEN {} ELSE {Min(X)} \cup Lowest(X \ {Min(X)
 
 Window(p) ==
   IF Rule = "lowest" THEN Lowest(S \ refused[p], opened[p] + 1)
+  ELSE IF Skip THEN Lowest({s \in S : base[p] <= s} \ refused[p], opened[p] + 1)
   ELSE {s \in S : base[p] <= s /\ s <= base[p] + opened[p]} \ refused[p]
 
 \* p's socket on s is refused or closed by the broker.
@@ -132,9 +133,9 @@ ConnectFail(p, s) ==   \* the side's own connect fails before the broker
 BoundExpire(p, s) ==  \* the connect bound runs out; the upgrade lands later
   /\ BoundGhost # "none"
   /\ fails < MaxFail /\ present[p] /\ ~paired
-  /\ s \in Window(p) /\ s \notin waiting[p] /\ chan[s] = "free"
+  /\ s \in Window(p) /\ s \notin waiting[p] /\ chan[s] \in {"free", "dead"}
   /\ fails' = fails + 1
-  /\ chan' = [chan EXCEPT ![s] = G(p)]
+  /\ chan' = [chan EXCEPT ![s] = IF chan[s] = "dead" THEN "dead" ELSE G(p)]
   /\ suspect' = IF BoundGhost = "suspect" THEN [suspect EXCEPT ![p] = @ \cup {s}] ELSE suspect
   /\ IF Rule = "naive" THEN OnClose(p, s) ELSE UNCHANGED <<refused, base>>
   /\ UNCHANGED <<present, waiting, opened, paired>>
@@ -177,7 +178,7 @@ Next ==
 Fairness ==
   /\ \A p \in Peers : WF_vars(Arrive(p)) /\ WF_vars(Timer(p))
   /\ \A p \in Peers, s \in S : WF_vars(Dial(p, s)) /\ SF_vars(Retry(p, s)) /\ WF_vars(CloseOutside(p, s))
-       /\ WF_vars(SuspectClear(p, s))
+       /\ (ClearFair => WF_vars(SuspectClear(p, s)))
   /\ \A s \in S : WF_vars(GhostExpire(s))
 
 Spec == Init /\ [][Next]_vars /\ Fairness

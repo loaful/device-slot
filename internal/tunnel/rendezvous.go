@@ -238,10 +238,19 @@ func DialLadder(ctx context.Context, cfg LadderConfig) (LadderResult, error) {
 			}
 		}()
 	}
+	// fill runs the window: the opened+1 lowest slots from s_base that no
+	// 1008 excluded. An excluded slot gives its place to the next one, so
+	// a slot kept by an ambiguous refusal (this side's own possible ghost,
+	// retried until the pending TTL) never keeps the window from reaching
+	// a slot that can pair (codex S3-10; Rendezvous.tla Skip).
 	fill := func(rgen uint64) {
 		r := rungs[rgen]
-		for s := r.base; s <= r.base+r.opened; s++ {
-			if !r.refused[s] && !r.running[s] {
+		for s, n := r.base, 0; n <= r.opened; s++ {
+			if r.refused[s] {
+				continue
+			}
+			n++
+			if !r.running[s] {
 				r.running[s] = true
 				startSlot(rgen, s)
 			}
