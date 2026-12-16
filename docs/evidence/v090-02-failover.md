@@ -60,10 +60,11 @@ check pacing completes the pair after the relay is Host-confirmed. The spec
 allows either carrier for X4a. The upgrade after qualification is the S3
 governor (row U1).
 
-## X5: TURN first (gate: turn_udp commit ≤3.5 s, turn_udp first; zero TURN under forced direct)
+## X5: TURN first (gate: TTFF ≤3.5 s with turn_udp first; zero TURN under forced direct)
 
-The X5 test gates the commit time, not TTFF: it reads the first screen payload
-over the committed carrier but does not time it (listed under Misses).
+The X5 test gates both the turn_udp commit and Accept -> first screen frame
+over turn_udp at 3.5 s: it opens the screen before any ADB work. One run on
+the review-fix tip: commit 2.21 s, first frame 2.27 s.
 
 | check | result |
 |---|---|
@@ -119,7 +120,7 @@ at declaration + 6.0 s with a 6 s grace. With the old restart it ended at
 | F3screen | relay screen video `v1-*` only | 4645.5 | 4642.2 | 215.9 (143.3/215.9) | 1 | 10/10 | caller_released |
 | F3ctl | activation ctl `c1` only | 3801.8 | 4802.3 | 104.2 (39.5/104.2) | 1 | 10/10 | caller_released |
 | F3data | activation data `d1` only | 4376.5 | 4375.8 | 99.1 (32.5/99.1) | 1 | 10/10 | caller_released |
-| F3oneway | every channel, broker to peers only | 3803.5 | 3874.3 | 931.3 (855.0/931.3) | 1 | 10/10 | caller_released |
+| F3oneway | every channel, broker to Host only (Host -> Caller asserted flowing) | 3803.5 | 3874.3 | 931.3 (855.0/931.3) | 1 | 10/10 | caller_released |
 
 F3screen relies on the busy video direction (codex S2-6). When the Host's
 credit window has been full and uncredited for 4 s, the Host declares the
@@ -160,12 +161,25 @@ Pending in Slice S3.
   `TestS3_1_UnsentAcceptWriteFailurePreservesRIDAndSingleAccept`
   (`internal/lend`, untouched by this Slice; 8/8 passes alone): a load flake.
 
+## Review round 3 (codex S2-6, S2-7, S2-9 to S2-15)
+
+| id | change | witness (fails before the fix) |
+|---|---|---|
+| S2-11 | A completed pin/binding/fence/policy failure of the direct recovery attempt is `session.Fatal`; the race returns it without starting or keeping relay, and Link ends the lease `path_negotiation_lost` | `TestRaceRecoverFatalDirectFailureNeverFallsBackToRelay`, `TestLinkEndsTheLeaseOnAFatalRecoveryFailure`, `TestClassifyRecoveryErrKeepsOnlyReachabilityRecoverable` |
+| S2-4 | The screen attachment holds its carrier's join (`session.HoldStreamWork`) until its pump, device writer and lane quiesced; its lane context ends with the carrier | `TestLinkHostJoinWaitsForWorkHeldPastTheHandler` (session seam; the adbcap use is located, no end-to-end held-device-write row) |
+| S2-12 | A stall report ends only the carrier its lane was opened on (`Link.DeclareCarrierLostAt`) | `TestLinkLateStallReportOfAnOlderCarrierNeverEndsItsReplacement` |
+| S2-7 | An unconfirmed Host carrier is lost at loss + grace | `TestLinkHostUnconfirmedCarrierNeverOutlivesTheWindow` (1.50 s against 3.01 s without the fix, grace 1.5 s) |
+| S2-13 | Auto recovery pairs once on the windowed `rs-` ladder; relay `rv-`/`rd-` go by name from the paired slot | `TestAutoRecoveryHoldsOneWindowedLadderPerRGen` (≤3 per rgen, ≤6 nested; 6 for one rgen with the old two-ladder race) |
+| S2-6 | Busy direction on outstanding age: video on the Host (oldest uncredited frame), input on the Caller (oldest unanswered request) | `TestCreditWindowStallsOnOutstandingAgeWithoutAFullWindow`, `TestProxyInputStalledForOutstandingRequests` |
+| S2-9 | `commit_confirm` matches path, base and epoch | `TestSessionCommitConfirmMatchesTheFullTuple` |
+| S2-10 | After a declared loss, a fresh frame and the probe count only under a new generation whose keyframe arrived | harness rows (F1/F3 pass under the stricter rule) |
+| S2-14 | X5 gates first-frame TTFF | `TestX5TurnUDPFirstUnderHappyEyeballs` |
+| S2-15 | F3oneway loses one end-to-end direction only | `TestHarnessFailoverRows/F3oneway` |
+
 ## Misses
 
 - X4a: the direct pair at 0.71 s never beat the relay on this fabric. The
   spec allows either carrier, but no run shows direct first at 0.71 s.
-- X5 gates the turn_udp commit time (2.13-2.16 s against 3.5 s), not
-  first-frame TTFF; the first payload is read but not timed.
 - X5 needs the arranged slow relay profile (2 s WS setup). On the default
   loopback relay, TURN is not first.
 - F3 rows run on relay only. A screen-only or one-direction hold on the
