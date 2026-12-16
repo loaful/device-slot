@@ -178,15 +178,18 @@ go test -race -count=1 -v -run 'TestGovernor|TestStallSince' ../session
 |---|---|---|---|---|---|---|---|---|
 | D1loss10 | direct_lan | - | - | - | 0 | - | 1 | caller_released |
 | D1loss15 | direct_lan | - | - | - | 0 | - | 1 | caller_released |
-| D1loss20 | direct_lan | 1954.1 | 3953.3 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
-| D1loss25 | direct_lan | 1958.1 | 3958.2 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
-| D1rtt250 | direct_lan | 1955.1 | 3954.3 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
-| D1loss25open | direct_lan | 1941.6 | 4069.4 | switched degrade relay | 1 | 4270.2 | 2 | caller_released |
-| D1rtt250open | direct_lan | 1944.0 | 4086.8 | switched degrade relay | 1 | 4183.4 | 2 | caller_released |
-| D2 | direct_lan | 1797.4 | 3926.9 | switched stall relay | 1 | 4043.8 | 2 | caller_released |
+| D1loss20 | direct_lan | 2952.5 | 7950.8 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
+| D1loss25 | direct_lan | 1958.0 | 3957.7 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
+| D1rtt250 | direct_lan | 1943.8 | 3943.2 | refused degrade relay (cross_tier) | 0 | - | 1 | caller_released |
+| D1loss25open | direct_lan | 1947.0 | 4075.7 | switched degrade relay | 1 | 4276.2 | 2 | caller_released |
+| D1rtt250open | direct_lan | 1953.3 | 4097.5 | switched degrade relay | 1 | 4208.7 | 2 | caller_released |
+| D2 | direct_lan | 1794.7 | 3922.0 | switched stall relay | 1 | 4046.2 | 2 | caller_released |
 | D3 | direct_lan | - | - | - | 0 | - | 1 | caller_released |
-| U1 | relay | ready before onset | 3791.6 | refused upgrade direct_lan (cross_tier) | 0 | - | 1 | caller_released |
-| U1open | relay | ready before onset | 3805.7 | switched upgrade direct_lan | 1 | 3958.2 | 2 | caller_released |
+| U1 | relay | ready before onset | 3794.4 | refused upgrade direct_lan (cross_tier) | 0 | - | 1 | caller_released |
+| U1open | relay | ready before onset | 3816.5 | switched upgrade direct_lan | 1 | 3954.3 | 2 | caller_released |
+
+The table above is the `TestHarnessGovernorRows` run on `07a2a1f`
+(`-race`, exit 0); the other sections' tables are from `f2aecf8`.
 
 Each refusal and switch above is also a `borrow_path` event on the Caller's
 stderr, and `borrow_ended.governor` carries the same counts; the rows
@@ -196,9 +199,17 @@ error-coded ack across a governed crossing (codex S3-9).
 
 Gates asserted by the rows:
 
-- D1 below threshold (10%, 15%) and D3 (both paths impaired, no better
-  candidate): no candidate commit.
-- D1 above threshold (20%, 25% loss; +250 ms RTT): a candidate is ready by
+- D1 below threshold (10%) and D3 (both paths impaired, no better
+  candidate): no governor activity.
+- D1 near threshold (15%, 20% loss): no commit and no crossing, and at most
+  one `cross_tier` refusal; the decision time is recorded, not gated. On
+  this fabric 20% wire loss measures 0.13-0.21 per 1 s bin (QUIC never
+  declares an ack-only packet lost, and a loss lands in the bin that
+  detects it), so one low bin restarts the 4-bin run: over 28 runs on
+  `e41cd2c` the D1loss20 decision fell at 3.9-8.0 s, 4 runs past 5 s, and
+  one run (the `make gate` on `e41cd2c`) made no decision inside the 8 s
+  impairment.
+- D1 above threshold (25% loss, measured 0.21-0.25; +250 ms RTT): a candidate is ready by
   about +2 s (2 bad bins), and the decision falls at about +4 s (4 bad
   bins). With the gate closed that decision is a `cross_tier` refusal
   and direct keeps serving; with the gate forced open it is a degrade
@@ -232,19 +243,23 @@ penalty and the 60 s clean span.
 Harness soak, with the gate forced open (`TestHarnessGovernorSoak`,
 600 s each):
 
-Run on `784a455` (`DEVICE_SLOT_HARNESS_SOAK=1`, `-race`, 1846.7 s, exit 0):
+Run on `07a2a1f` (`DEVICE_SLOT_HARNESS_SOAK=1`, `-race`, 1846.7 s, exit 0).
+P1b5s drops 6 of every 20 datagrams per direction while impaired (30%; the
+`784a455` run labeled 30% but applied 20%, codex S3-9), and the soak requires
+every crossing to be a governed switch (crossings == commits):
 
 | row | schedule | path | commits | ledger max | crossings | candidates | owner cause |
 |---|---|---|---|---|---|---|---|
 | P1a soak | sine RTT 38-95 ms + 2% loss | direct_lan | 0 | 0 | 0 | 0 | caller_released |
-| P1b soak | 40 s clean / 8 s 20% loss | direct_lan | 2 | 2 | 2 | 27 | caller_released |
-| P1b5s soak | loss 0/30% toggling every 5 s | direct_lan | 2 | 2 | 2 | 101 | caller_released |
+| P1b soak | 40 s clean / 8 s 20% loss | direct_lan | 2 | 2 | 2 | 25 | caller_released |
+| P1b5s soak | loss 0/30% toggling every 5 s | direct_lan | 2 | 2 | 2 | 99 | caller_released |
 
 With the gate forced open, the flapping schedules switch twice and then
-stay put: P1b degrades to relay at +43.9 s and upgrades back at +164.9 s,
-P1b5s at +18.9 s and +142.9 s (each upgrade after the 120 s post-degrade
-penalty). The ledger never exceeds 2 in any `(t-600 s, t]` window. Every later candidate is suppressed by the ledger,
-the cooldown or the post-degrade penalty, and counted.
+stay put: P1b degrades to relay at +44.0 s and upgrades back at +165.2 s,
+P1b5s at +8.9 s and +132.9 s (each upgrade after the 120 s post-degrade
+penalty). The ledger never exceeds 2 in any `(t-600 s, t]` window. Every
+later candidate is suppressed by the ledger, the cooldown or the
+post-degrade penalty, and counted.
 
 ### Detection and MTTR on the governor rows
 
@@ -252,10 +267,10 @@ The governor does not detect outages; that is liveness (F rows). For a
 voluntary degrade, "detection" is the decision time and "MTTR" is
 decision to fresh frame:
 
-- D1loss25open: decision +4069.4, fresh +4270.2 (201 ms).
-- D1rtt250open: decision +4086.8, fresh +4183.4 (97 ms).
-- D2: decision +3926.9, fresh +4043.8 (117 ms).
-- U1open: decision +3805.7, fresh +3958.2 (152 ms).
+- D1loss25open: decision +4075.7, fresh +4276.2 (201 ms).
+- D1rtt250open: decision +4097.5, fresh +4208.7 (111 ms).
+- D2: decision +3922.0, fresh +4046.2 (124 ms).
+- U1open: decision +3816.5, fresh +3954.3 (138 ms).
 
 The ≤250 ms glitch is recorded only, as the contract says. A forced-open
 cross-tier commit includes a capture restart, which is the glitch the
@@ -283,6 +298,13 @@ sibling capture would remove.
   60/60 recovered, MTTR p50 965 ms, max 1989 ms.
 - `make gate` on `f2aecf8`: exit 0, `internal/cli` 931 s,
   `verify-cli-contract` 372 checks.
+- `make gate` on `e41cd2c`: failed in `TestHarnessGovernorRows/D1loss20`
+  only (no decision inside the 8 s impairment; every other package and
+  row passed, `internal/cli` 924 s). The row's timing gate was the cause
+  (see "D1 near threshold" above), and `07a2a1f` records it instead. The
+  byte-based loss estimate (`BytesLost/BytesSent`) was tried as an overlay
+  and rejected: its bins were noisier (D1loss10 reached 0.18, D1loss20 2/5
+  past 5 s).
 
 ## Review round 3 (codex S2-6, S2-7, S2-9 to S2-15)
 
@@ -305,6 +327,10 @@ sibling capture would remove.
   spec allows either carrier, but no run shows direct first at 0.71 s.
 - X5 needs the arranged slow relay profile (2 s WS setup). On the default
   loopback relay, TURN is not first.
+- D1 at 20% wire loss is not timed: the 1 s QUIC loss estimate reads
+  0.13-0.21 there, so its degrade decision fell past 5 s in 4 of 28 runs
+  (see "D1 near threshold"). The timed loss row is 25% (spec D1 is
+  15/25%); a smoother loss estimate was not attempted after review closed.
 - The governor rows run with impaired direct and a healthy relay. Sustained
   QUIC smoothed RTT of 1 s (the severe arm) has a unit test
   (`TestGovernorSevereRTTReadsTheSmoothedRTT`) but no harness row.

@@ -40,7 +40,7 @@ feasibility gate stays closed.
 ## Hermetic result
 
 From `TestHarnessGovernorRows` (`internal/cli/harness_governor_test.go`),
-auto mode on direct_lan with a relay candidate, run on S3 tip `f2aecf8` (2026-12-16). Times are ms
+auto mode on direct_lan with a relay candidate, run on S3 tip `07a2a1f` (2026-12-16). Times are ms
 after the impairment onset (U1: after the direct path became reachable).
 "Fresh frame" is the first frame emitted after the commit under a new
 stream generation. Every refusal is also a `borrow_path` refused event and
@@ -48,14 +48,14 @@ is counted in `borrow_ended.governor`.
 
 | row | gate | candidate | decision at | decision | crossings | fresh frame | scrcpy captures |
 |---|---|---|---|---|---|---|---|
-| D1loss20 (20% loss) | closed | 1954.1 | 3953.3 | refused `cross_tier`, direct keeps serving | 0 | - | 1 |
-| D1loss25 (25% loss) | closed | 1958.1 | 3958.2 | refused `cross_tier` | 0 | - | 1 |
-| D1rtt250 (+250 ms RTT) | closed | 1955.1 | 3954.3 | refused `cross_tier` | 0 | - | 1 |
-| D2 (media stall) | closed | 1797.4 | 3926.9 | commit `stall` to relay (exempt: hard path) | 1 | 4043.8 | 2 |
-| U1 (direct back) | closed | (warm) | 3791.6 | refused `cross_tier` upgrade | 0 | - | 1 |
-| D1loss25open | forced open | 1941.6 | 4069.4 | commit degrade to relay | 1 | 4270.2 | 2 |
-| D1rtt250open | forced open | 1944.0 | 4086.8 | commit degrade to relay | 1 | 4183.4 | 2 |
-| U1open | forced open | (warm) | 3805.7 | commit upgrade to direct_lan | 1 | 3958.2 | 2 |
+| D1loss20 (20% loss, recorded) | closed | 2952.5 | 7950.8 | refused `cross_tier`, direct keeps serving | 0 | - | 1 |
+| D1loss25 (25% loss) | closed | 1958.0 | 3957.7 | refused `cross_tier` | 0 | - | 1 |
+| D1rtt250 (+250 ms RTT) | closed | 1943.8 | 3943.2 | refused `cross_tier` | 0 | - | 1 |
+| D2 (media stall) | closed | 1794.7 | 3922.0 | commit `stall` to relay (exempt: hard path) | 1 | 4046.2 | 2 |
+| U1 (direct back) | closed | (warm) | 3794.4 | refused `cross_tier` upgrade | 0 | - | 1 |
+| D1loss25open | forced open | 1947.0 | 4075.7 | commit degrade to relay | 1 | 4276.2 | 2 |
+| D1rtt250open | forced open | 1953.3 | 4097.5 | commit degrade to relay | 1 | 4208.7 | 2 |
+| U1open | forced open | (warm) | 3816.5 | commit upgrade to direct_lan | 1 | 3954.3 | 2 |
 
 The fallback is exercised by D2: with the gate closed, a media stall is
 a hard cut, so it crosses to relay, and the Host restarts the capture
