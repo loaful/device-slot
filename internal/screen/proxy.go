@@ -1462,17 +1462,13 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					writeConnAckErr(&l.writeMu, conn, envelope.CodeInvalidInput, errNoStreamGen)
 					continue
 				}
-				// The generation check, the unsubscribe, and the new
-				// subscription run under one laneWriteMu hold: a stale
+				// The generation check and the (re)subscription are one
+				// critical section (laneWriteMu -> laneMu -> muxMu): a stale
 				// stream request never touches the current attachment's
 				// subscription, and a reattach cannot slip in between
-				// (spec §11). Lock order laneWriteMu -> laneMu -> muxMu.
+				// (spec §11). A re-request keeps this connection subscribed;
+				// the Host restarts its subscription on every stream.
 				p.laneWriteMu.Lock()
-				if gen != p.currentGen() {
-					p.laneWriteMu.Unlock()
-					continue
-				}
-				stopSubLocked()
 				p.laneMu.Lock()
 				if gen != p.streamGen {
 					p.laneMu.Unlock()
