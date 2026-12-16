@@ -306,7 +306,15 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		} else {
 			stopSub()
 		}
-		sub, err := s.session.Subscribe(shotOnly, fresh)
+		var sub *Subscriber
+		var err error
+		if live {
+			// The re-request keeps the frames still in flight charged and
+			// waits for a fresh IDR (spec §12), like a remote lane's.
+			sub, err = s.session.resubscribe(fresh, prev)
+		} else {
+			sub, err = s.session.Subscribe(shotOnly, fresh)
+		}
 		if err != nil {
 			ae := envelope.As(err)
 			_ = writeJSON(RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})

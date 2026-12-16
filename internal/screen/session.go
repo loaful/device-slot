@@ -193,6 +193,26 @@ func (sub *Subscriber) queuedVideoLocked() (frames, bytes int, oldest time.Time)
 	return frames, bytes, oldest
 }
 
+// headKeyBytesLocked is the size of the keyframe at the head of the live
+// queue (zero when the head is a delta or nothing is queued). The byte cap
+// bounds the video queued behind it: a keyframe is always admitted (alone,
+// after an IDR jump), so a valid IDR larger than HostQueueBytes reaches the
+// wire instead of being evicted by its own first delta into a reset loop.
+// The queue then holds at most that one keyframe (scrcpy caps a frame at
+// 8 MiB) plus HostQueueBytes of video.
+func (sub *Subscriber) headKeyBytesLocked() int {
+	for _, ev := range sub.queue {
+		if ev.video == nil || ev.at.IsZero() {
+			continue
+		}
+		if ev.video.Flags&FlagVideoKeyFrame != 0 {
+			return len(ev.video.AnnexB)
+		}
+		return 0
+	}
+	return 0
+}
+
 // admitLiveLocked queues one live frame under the host queue bounds (spec
 // §12). A keyframe arriving under pressure (the queue full, or its oldest
 // frame queued HostQueueAgePressure ago) evicts every queued frame before
@@ -202,6 +222,7 @@ func (sub *Subscriber) queuedVideoLocked() (frames, bytes int, oldest time.Time)
 // next keyframe. needReset asks for a rate-limited RESET_VIDEO.
 func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset bool) {
 	frames, bytes, oldest := sub.queuedVideoLocked()
+	bytes -= sub.headKeyBytesLocked()
 	key := vf.Flags&FlagVideoKeyFrame != 0
 	// Contiguous deltas are allowed through one bounded keyframe
 	// serialization (spec §12): while a sent keyframe is still uncredited,
@@ -222,6 +243,7 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 	case !key && !fits:
 		if sub.evictBeforeLastKeyLocked() {
 			frames, bytes, _ = sub.queuedVideoLocked()
+			bytes -= sub.headKeyBytesLocked()
 			if frames+1 <= HostQueueFrames && bytes+len(vf.AnnexB) <= HostQueueBytes {
 				break
 			}
@@ -902,6 +924,26 @@ func (s *Session) retireSubscriber(sub *Subscriber) {
 	s.mu.Lock()
 	delete(s.subs, sub.id)
 	s.mu.Unlock()
+	sub.retire()
+}
+
+// retire ends sub for a re-request: video it queued but never sent is
+// dropped (a frame of the old subscription never reaches the wire after the
+// re-request, and its writer hands off at once instead of draining a full
+// window of obsolete frames), and the writer wakes. Control events stay.
+func (sub *Subscriber) retire() {
+	sub.mu.Lock()
+	if !sub.closed {
+		kept := sub.queue[:0]
+		for _, ev := range sub.queue {
+			if ev.video == nil {
+				kept = append(kept, ev)
+			}
+		}
+		clear(sub.queue[len(kept):])
+		sub.queue = kept
+	}
+	sub.mu.Unlock()
 	sub.closeWithEnd(nil)
 }
 
