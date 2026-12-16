@@ -8,7 +8,7 @@ import readline from "node:readline";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import util from "node:util";
-import { chromium, type Browser } from "playwright";
+import { chromium, type Browser, type Page } from "playwright";
 import { WebSocket, WebSocketServer } from "ws";
 import type { ConsumerState, MarkerObservation, VectorDecodeResult } from "../src/types.js";
 import {
@@ -112,6 +112,35 @@ interface RunningHarness {
   cuts: HarnessCut[];
   child: ChildProcess;
   stop: () => Promise<number | null>;
+}
+
+// armPostClickMarker arms a post-pointerdown marker waiter in the page and
+// returns only once it is armed, so the caller clicks after it. An unawaited
+// page.evaluate and a page.mouse.click are independent CDP commands, and
+// Blink runs input ahead of a queued script task while frames stream: the
+// click's pointerdown can then land before the waiter is armed, and the waiter
+// waits for a pointerdown that never comes (it fails on main too, about 2 in
+// 15 runs, as "timed out waiting for pixel marker" with the marker shown).
+async function armPostClickMarker(
+  page: Page,
+  filter: { minR?: number; maxR?: number; minG?: number; maxG?: number; maxB?: number },
+  timeoutMs: number,
+): Promise<() => Promise<MarkerObservation>> {
+  await page.evaluate(
+    ({ filter, timeoutMs }) => {
+      const p = window.__dsScreen!.waitForPixelMarker(
+        { nx: 0.5, ny: 0.5, ...filter, afterNextPointerDown: true },
+        timeoutMs,
+      );
+      p.catch(() => {}); // rejected only on timeout, which the await below reports
+      (window as unknown as { __dsArmedMarker: Promise<unknown> }).__dsArmedMarker = p;
+    },
+    { filter, timeoutMs },
+  );
+  return () =>
+    page.evaluate(
+      () => (window as unknown as { __dsArmedMarker: Promise<unknown> }).__dsArmedMarker,
+    ) as Promise<MarkerObservation>;
 }
 
 async function startScreenHarness(
@@ -471,15 +500,9 @@ test(
       const targetY = displayBox.y + displayBox.height * 0.4;
       const prevCallbacks = initialState.videoFrameCallbacks;
 
-      const greenPromise = page.evaluate(() =>
-        window.__dsScreen!.waitForPixelMarker(
-          { nx: 0.5, ny: 0.5, maxR: 90, minG: 160, maxB: 90, afterNextPointerDown: true },
-          15_000,
-        ),
-      ) as Promise<MarkerObservation>;
-
+      const greenMarker = await armPostClickMarker(page, { maxR: 90, minG: 160, maxB: 90 }, 15_000);
       await page.mouse.click(targetX, targetY);
-      const greenObs = await greenPromise;
+      const greenObs = await greenMarker();
 
       assert.equal(greenObs.usedRequestVideoFrameCallback, true);
       assert.ok(greenObs.videoFrameCallbacks > prevCallbacks, "expected fresh rVFC callback after click");
@@ -511,14 +534,9 @@ test(
       assert.equal(downEv.marker, "green");
 
       // 5. Second tap toggles GREEN -> RED with post-click rVFC measurement.
-      const redAgainPromise = page.evaluate(() =>
-        window.__dsScreen!.waitForPixelMarker(
-          { nx: 0.5, ny: 0.5, minR: 160, maxG: 90, maxB: 90, afterNextPointerDown: true },
-          15_000,
-        ),
-      ) as Promise<MarkerObservation>;
+      const redAgainMarker = await armPostClickMarker(page, { minR: 160, maxG: 90, maxB: 90 }, 15_000);
       await page.mouse.click(displayBox.x + displayBox.width * 0.25, displayBox.y + displayBox.height * 0.75);
-      const redAgainObs = await redAgainPromise;
+      const redAgainObs = await redAgainMarker();
       assert.equal(redAgainObs.usedRequestVideoFrameCallback, true);
       assert.ok(redAgainObs.videoFrameCallbacks > greenObs.videoFrameCallbacks);
       assert.ok(redAgainObs.pointerToDisplayedMs !== null && redAgainObs.pointerToDisplayedMs >= 0);
