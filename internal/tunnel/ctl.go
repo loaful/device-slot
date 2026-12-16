@@ -266,7 +266,7 @@ func validateCtlMessage(msg CtlMessage) error {
 		}
 	case CtlTypePrepare:
 		if !msg.Path.Valid() || msg.Attempt == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||
-			msg.Epoch != 0 || msg.Bytes != 0 || msg.DataRXSeq != 0 {
+			msg.Epoch != 0 || msg.Bytes != 0 || msg.DataRXSeq != 0 || (msg.Phase != "" && msg.Phase != CtlPhaseStop) {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl prepare message")
 		}
 	case CtlTypePathStats:

@@ -262,6 +262,9 @@ func (r *govRunner) dropCandidate() {
 	if cancel != nil {
 		cancel()
 	}
+	if c != nil || cancel != nil {
+		r.l.DropCandidate(c)
+	}
 	if c != nil {
 		_ = c.Close()
 	}
@@ -319,6 +322,7 @@ func (r *govRunner) apply(ctx context.Context, acts []Action) {
 			err := r.l.Switch(cctx, r.active, c)
 			cancel()
 			if err != nil {
+				r.l.DropCandidate(c)
 				_ = c.Close()
 				r.resync(ctx)
 				continue

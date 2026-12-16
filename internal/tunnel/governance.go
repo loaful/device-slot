@@ -34,6 +34,8 @@ type Note struct {
 	// Caller's candidate sequence.
 	Path PathKind
 	Seq  uint32
+	// Stop ends the Host's round of candidate Seq (the Caller dropped it).
+	Stop bool
 	// Gen and Sent of a screen_tx: the screen generation and the highest
 	// video sequence the Host wrote to the lane.
 	Gen  uint32
@@ -168,6 +170,19 @@ func (s *Session) SendPrepare(path PathKind, seq uint32) error {
 	}
 	s.enqueueCtl(CtlMessage{Type: CtlTypePrepare, Path: path, Attempt: seq})
 	return nil
+}
+
+// CtlPhaseStop is the phase of a prepare that ends candidate Attempt's
+// Host round.
+const CtlPhaseStop = "stop"
+
+// SendPrepareStop tells the Host the Caller dropped candidate seq: its
+// candidate round ends at once instead of re-dialing until its bound.
+func (s *Session) SendPrepareStop(path PathKind, seq uint32) {
+	if s == nil || !path.Valid() || seq == 0 {
+		return
+	}
+	s.enqueueCtl(CtlMessage{Type: CtlTypePrepare, Path: path, Attempt: seq, Phase: CtlPhaseStop})
 }
 
 // SendScreenTx confirms the highest video sequence written for gen.

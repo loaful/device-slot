@@ -36,6 +36,10 @@ type linkFixture struct {
 	callerRound func(n int, before bool)
 	// candidates enables governed candidates on the relay candidate ladder.
 	candidates bool
+	// hostCandidateDone, when set, observes each Host candidate dial ending.
+	hostCandidateDone func()
+	// callerCandidateErr, when set, fails every Caller candidate dial.
+	callerCandidateErr error
 	// hostGrace, when set, overrides the Host's grace window.
 	hostGrace time.Duration
 	// callerRecover, when set, wraps the Caller's recovery dial.
@@ -163,6 +167,12 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 				} else {
 					a := f.hostAuth
 					rr.Host = &a
+				}
+				if isCaller && f.callerCandidateErr != nil {
+					return nil, f.callerCandidateErr
+				}
+				if !isCaller && f.hostCandidateDone != nil {
+					defer f.hostCandidateDone()
 				}
 				return rr.Dial(ctx, r.RGens())
 			}

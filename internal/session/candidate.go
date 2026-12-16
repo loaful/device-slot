@@ -27,6 +27,7 @@ func (l *Link) PrepareCandidate(ctx context.Context, path tunnel.PathKind) (Carr
 	l.mu.Lock()
 	cur, phase := l.cur, l.phase
 	l.candSeq = l.candSeq%maxCandidateSeq + 1
+	l.candPath = path
 	round := Round{RGen: l.rgen, Candidate: l.candSeq}
 	l.mu.Unlock()
 	if phase != linkActive || cur == nil {
@@ -35,7 +36,39 @@ func (l *Link) PrepareCandidate(ctx context.Context, path tunnel.PathKind) (Carr
 	if err := cur.SendPrepare(path, round.Candidate); err != nil {
 		return nil, err
 	}
-	return l.cfg.Candidate(ctx, round, path)
+	c, err := l.cfg.Candidate(ctx, round, path)
+	if err != nil {
+		// The Host's round for this candidate ends with the attempt.
+		l.StopCandidate(path, round.Candidate)
+		if IsFatal(err) {
+			// A completed pin, binding, fence or policy failure on a
+			// candidate path is the activation rule's abort (codex S2-11
+			// class): the lease ends; no path may cure it.
+			l.failFatal()
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// StopCandidate tells the Host the Caller dropped candidate seq on path,
+// so the Host's round ends (the candidate carrier is the caller's to close).
+func (l *Link) StopCandidate(path tunnel.PathKind, seq uint32) {
+	if c := l.Current(); c != nil && l.cfg.Caller {
+		c.SendPrepareStop(path, seq)
+	}
+}
+
+// DropCandidate ends the Host's round of the last prepared candidate
+// unless c (that candidate) now serves; the caller still closes c.
+func (l *Link) DropCandidate(c Carrier) {
+	l.mu.Lock()
+	serving := c != nil && l.cur == c
+	path, seq := l.candPath, l.candSeq
+	l.mu.Unlock()
+	if !serving && seq != 0 {
+		l.StopCandidate(path, seq)
+	}
 }
 
 // Switch commits cand as the next epoch if from still serves (Caller). It
@@ -83,6 +116,20 @@ func (l *Link) Current() Carrier {
 // hostPrepare starts the Host side of candidate n.Seq announced on from.
 // One candidate round runs at a time; a newer prepare replaces it.
 func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
+	if n.Stop {
+		l.mu.Lock()
+		cancel := l.candCancel
+		if l.candRound != n.Seq {
+			cancel = nil
+		} else {
+			l.candCancel = nil
+		}
+		l.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
 	l.mu.Lock()
 	if l.cfg.Candidate == nil || l.cur != from || l.phase != linkActive || l.sealed {
 		l.mu.Unlock()
@@ -92,7 +139,7 @@ func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
 		l.candCancel()
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, HostCandidateBound)
-	l.candCancel = cancel
+	l.candCancel, l.candRound = cancel, n.Seq
 	round := Round{
 		RGen:        l.rgen,
 		Unconfirmed: l.unconf,
@@ -126,7 +173,15 @@ func (l *Link) guardCandidate(from Carrier) func(tunnel.PathKind, uint64, uint64
 		l.retireWork(from)
 		jctx, cancel := context.WithTimeout(l.ctx, candidateJoinBound)
 		defer cancel()
-		return l.joinLost(jctx)
+		if err := l.joinLost(jctx); err != nil {
+			// from's work was reset and can no longer serve: a carrier
+			// left serving with an ended tracker would close every new
+			// stream at once while its liveness looks healthy. It is lost,
+			// and the lease recovers.
+			from.DeclareLivenessLost()
+			return err
+		}
+		return nil
 	}
 }
 

@@ -126,6 +126,8 @@ type Link struct {
 	onNote   func(tunnel.Note)        // Caller: screen_tx receiver
 	// candCancel ends the Host's candidate round.
 	candCancel context.CancelFunc
+	candRound  uint32          // the Host's candidate round (its Caller sequence)
+	candPath   tunnel.PathKind // the Caller's last prepared candidate path
 	// installMu serializes the Caller's Commit-and-publish: one epoch is
 	// in flight at a time, so publish order is commit order.
 	installMu sync.Mutex
@@ -356,6 +358,17 @@ func (l *Link) watch(c Carrier) {
 	l.recover(lossAt)
 }
 
+// failFatal ends the lease on a completed non-reachability failure of a
+// recovery or candidate attempt (path_negotiation_lost).
+func (l *Link) failFatal() {
+	l.mu.Lock()
+	if l.cause == "" {
+		l.cause, l.causePh = tunnel.CausePathNegotiationLost, tunnel.PhaseActive
+	}
+	l.mu.Unlock()
+	l.end()
+}
+
 // recoverableCause reports a carrier end that a replacement carrier can
 // cure: lost liveness, a transport error, or a closed broker connection.
 func recoverableCause(c tunnel.CloseCause) bool {
@@ -426,12 +439,7 @@ func (l *Link) recover(lossAt time.Time) {
 		c, err := l.cfg.Recover(ctx, round)
 		if IsFatal(err) {
 			// A pin, binding, fence or policy failure: no path may cure it.
-			l.mu.Lock()
-			if l.cause == "" {
-				l.cause, l.causePh = tunnel.CausePathNegotiationLost, tunnel.PhaseActive
-			}
-			l.mu.Unlock()
-			l.end()
+			l.failFatal()
 			return
 		}
 		if err != nil {
@@ -458,7 +466,10 @@ func (l *Link) recover(lossAt time.Time) {
 func (l *Link) tookOver(from Carrier) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.cur != from && l.phase == linkActive
+	// The carrier alone: a candidate that replaced from and was lost in
+	// turn leaves the phase recovering, and its own loss runs the next
+	// recovery; this round's from is gone either way.
+	return l.cur != from
 }
 
 // install commits the next epoch on c (Caller) or waits for the Caller's

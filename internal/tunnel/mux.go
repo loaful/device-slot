@@ -1789,7 +1789,7 @@ func (s *Session) ctlReadLoop() {
 			// Only the Host starts candidates; a prepare from the Host is
 			// ignored.
 			if !s.isClient {
-				s.deliverNote(Note{Type: CtlTypePrepare, Path: msg.Path, Seq: msg.Attempt})
+				s.deliverNote(Note{Type: CtlTypePrepare, Path: msg.Path, Seq: msg.Attempt, Stop: msg.Phase == CtlPhaseStop})
 			}
 
 		case CtlTypePathStats:
