@@ -647,8 +647,8 @@ type DirectAttemptParams struct {
 	STUNGatherTimeout time.Duration
 	// Owner-only TURN/UDP config (never populated on Caller, never from peer,
 	// and never read or allocated under forced relay or forced direct).
-	TURNURI                string
-	TURNCredential         TURNCredentialProvider
+	TURNURI        string
+	TURNCredential TURNCredentialProvider
 	// Class restricts a governed candidate's ICE pairs (v0.9.0 spec §9
 	// order direct -> TURN -> relay): ClassTURN pairs only with the owner's
 	// TURN relay candidates, ClassDirect never allocates or accepts TURN.
