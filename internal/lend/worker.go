@@ -1067,10 +1067,12 @@ func serveGrantedHostSession(
 						}
 						return rr.Dial(rctx, r.RGens())
 					}
+					params := HostRecoveryParams(negParams)
+					params.Class = CandidateClass(path)
 					return DirectRecovery{
 						Ladder:   rr,
 						Provider: cfg.Direct,
-						Params:   HostRecoveryParams(negParams),
+						Params:   params,
 					}.Dial(rctx, r.RGens(), r.Guard)
 				}
 			}

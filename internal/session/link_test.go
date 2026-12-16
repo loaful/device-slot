@@ -40,6 +40,8 @@ type linkFixture struct {
 	hostCandidateDone func()
 	// callerCandidateErr, when set, fails every Caller candidate dial.
 	callerCandidateErr error
+	// hostCandidateErr, when set, fails every Host candidate dial at once.
+	hostCandidateErr error
 	// hostGrace, when set, overrides the Host's grace window.
 	hostGrace time.Duration
 	// callerRecover, when set, wraps the Caller's recovery dial.
@@ -170,6 +172,9 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 				}
 				if isCaller && f.callerCandidateErr != nil {
 					return nil, f.callerCandidateErr
+				}
+				if !isCaller && f.hostCandidateErr != nil {
+					return nil, f.hostCandidateErr
 				}
 				if !isCaller && f.hostCandidateDone != nil {
 					defer f.hostCandidateDone()

@@ -331,3 +331,28 @@ func TestLinkStaleRecoveryEndsOnceACandidateReplacedItsCarrier(t *testing.T) {
 	waitEpoch(t, host, 3, 5*time.Second)
 	roundTrip(t, caller, host, "epoch-3")
 }
+
+// A Host whose candidate attempt fails at once (a TURN candidate on an
+// owner without TURN) ends the Caller's dial at once with a reachability
+// error, so the governor prepares the next tier instead of waiting out the
+// Caller's dial budget (codex S3-4).
+func TestLinkHostCandidateFailureEndsTheCallerDialAtOnce(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	f.hostCandidateErr = errors.New("no owner TURN/UDP")
+	caller, host := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := caller.PrepareCandidate(ctx, tunnel.PathTurnUDP)
+	if err == nil {
+		t.Fatal("a candidate the Host failed was prepared")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("the Caller's dial ended %v after the Host failed, want at once", d)
+	}
+	if session.IsFatal(err) {
+		t.Fatalf("a Host reachability failure ended the lease: %v", err)
+	}
+	roundTrip(t, caller, host, "epoch-1")
+}

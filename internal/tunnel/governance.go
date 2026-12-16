@@ -176,8 +176,10 @@ func (s *Session) SendPrepare(path PathKind, seq uint32) error {
 // Host round.
 const CtlPhaseStop = "stop"
 
-// SendPrepareStop tells the Host the Caller dropped candidate seq: its
-// candidate round ends at once instead of re-dialing until its bound.
+// SendPrepareStop ends candidate seq's round on the peer: from the Caller,
+// the Host stops re-dialing it; from the Host, the Caller's candidate dial
+// ends at once (the Host's attempt failed, e.g. a TURN candidate without
+// owner TURN), so the governor can prepare the next tier.
 func (s *Session) SendPrepareStop(path PathKind, seq uint32) {
 	if s == nil || !path.Valid() || seq == 0 {
 		return

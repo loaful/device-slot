@@ -126,8 +126,11 @@ type Link struct {
 	onNote   func(tunnel.Note)        // Caller: screen_tx receiver
 	// candCancel ends the Host's candidate round.
 	candCancel context.CancelFunc
-	candRound  uint32          // the Host's candidate round (its Caller sequence)
-	candPath   tunnel.PathKind // the Caller's last prepared candidate path
+	candRound  uint32             // the Host's candidate round (its Caller sequence)
+	candDial   context.CancelFunc // Caller: ends the candidate dial in flight
+	candDialSq uint32             // Caller: that dial's sequence
+	candEnded  bool               // Caller: the Host ended that dial's round
+	candPath   tunnel.PathKind    // the Caller's last prepared candidate path
 	// installMu serializes the Caller's Commit-and-publish: one epoch is
 	// in flight at a time, so publish order is commit order.
 	installMu sync.Mutex
@@ -260,9 +263,7 @@ func (l *Link) prepare(c Carrier) {
 		l.mu.Lock()
 		onNote := l.onNote
 		l.mu.Unlock()
-		if onNote != nil {
-			c.SetNoteHandler(onNote)
-		}
+		c.SetNoteHandler(l.callerNote(onNote))
 	}
 	if !l.cfg.Caller {
 		c.SetCommitGuard(l.guardCommit)

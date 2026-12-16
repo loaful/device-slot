@@ -626,3 +626,69 @@ func TestGovernorDegradeDecidesOnTheSameSecondCandidateBin(t *testing.T) {
 		}
 	}
 }
+
+// Degrade order direct -> TURN -> relay (spec §9, codex S3-4): the first
+// degrade candidate below direct is TURN; a TURN candidate that fails
+// (no owner TURN) or never qualifies hands over to relay at once, and the
+// skipped tier returns in the next episode.
+func TestGovernorDegradeStepsThroughTURNToRelay(t *testing.T) {
+	paths := []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathTurnUDP, tunnel.PathRelay}
+	bad := func(sec float64) Bin {
+		return Bin{At: at(sec), MedianRTT: ms(5), Loss: 0.3, LossValid: true, Samples: 4}
+	}
+	starts := func(acts []Action) []tunnel.PathKind {
+		var out []tunnel.PathKind
+		for _, a := range acts {
+			if a.Kind == ActStartCandidate {
+				out = append(out, a.Path)
+			}
+		}
+		return out
+	}
+	t.Run("failed", func(t *testing.T) {
+		g := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: paths, SiblingCapture: true})
+		var acts []Action
+		for sec := 1; sec <= 2; sec++ {
+			acts = append(acts, g.Observe(bad(float64(sec)), nil)...)
+		}
+		if s := starts(acts); len(s) != 1 || s[0] != tunnel.PathTurnUDP {
+			t.Fatalf("first degrade candidates = %v, want [turn_udp]", s)
+		}
+		next := g.CandidateFailed(at(2.2), tunnel.PathTurnUDP)
+		if s := starts(next); len(s) != 1 || s[0] != tunnel.PathRelay {
+			t.Fatalf("after the TURN candidate failed: %v, want [relay] at once", s)
+		}
+		// The episode ends (a clean bin), and the next one tries TURN again.
+		g.CandidateReady(at(2.5), tunnel.PathRelay)
+		g.Observe(Bin{At: at(3), MedianRTT: ms(5), LossValid: true, Samples: 4}, nil)
+		var again []Action
+		for sec := 4; sec <= 5; sec++ {
+			again = append(again, g.Observe(bad(float64(sec)), nil)...)
+		}
+		if s := starts(again); len(s) != 1 || s[0] != tunnel.PathTurnUDP {
+			t.Fatalf("next episode candidates = %v, want [turn_udp]", s)
+		}
+	})
+	t.Run("unqualified", func(t *testing.T) {
+		g := NewGovernor(GovernorConfig{Active: tunnel.PathDirectLAN, Paths: paths, SiblingCapture: true})
+		var acts []Action
+		for sec := 1; sec <= 2; sec++ {
+			acts = append(acts, g.Observe(bad(float64(sec)), nil)...)
+		}
+		acts = append(acts, g.CandidateReady(at(2.5), tunnel.PathTurnUDP)...)
+		lossy := func(sec float64) *Bin {
+			return &Bin{At: at(sec), MedianRTT: ms(5), Loss: 0.3, LossValid: true, Samples: 4}
+		}
+		for sec := 3; sec <= 5; sec++ {
+			acts = append(acts, g.Observe(bad(float64(sec)), lossy(float64(sec)))...)
+		}
+		if s := starts(acts); len(s) != 2 || s[0] != tunnel.PathTurnUDP || s[1] != tunnel.PathRelay {
+			t.Fatalf("candidates = %v, want [turn_udp relay] (TURN shares the lossy path)", s)
+		}
+		for _, a := range acts {
+			if a.Kind == ActCommit {
+				t.Fatalf("committed the unqualified candidate: %+v", a)
+			}
+		}
+	})
+}

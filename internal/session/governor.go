@@ -8,16 +8,20 @@ import (
 
 // Governor thresholds (v0.9.0 spec §9, exact trial values).
 const (
-	govBadLoss         = 0.15
-	govBadRTT          = 180 * time.Millisecond
-	govBaselineFloor   = 100 * time.Millisecond
-	govBaselineWindow  = 60 * time.Second
-	govBadInputAck     = 200 * time.Millisecond
-	govBadInputMin     = 3
-	govPrepareBad      = 2
-	govSwitchBad       = 4
-	govCandHealthy     = 2
-	govCandMaxRTT      = 180 * time.Millisecond
+	govBadLoss        = 0.15
+	govBadRTT         = 180 * time.Millisecond
+	govBaselineFloor  = 100 * time.Millisecond
+	govBaselineWindow = 60 * time.Second
+	govBadInputAck    = 200 * time.Millisecond
+	govBadInputMin    = 3
+	govPrepareBad     = 2
+	govSwitchBad      = 4
+	govCandHealthy    = 2
+	govCandMaxRTT     = 180 * time.Millisecond
+	// govCandUnqualified fails a degrade candidate after this many
+	// consecutive resolved unhealthy bins, so the next lower tier is tried
+	// (direct -> TURN -> relay).
+	govCandUnqualified = 3
 	govDegradeRTTGain  = 25 * time.Millisecond
 	govDegradeLossGain = 0.10
 	govSevereLoss      = 0.50
@@ -210,15 +214,17 @@ type Governor struct {
 
 	stallSince time.Time
 
-	lastCommit   time.Time
-	upgradedOnce bool
-	ledger       []time.Time
-	pending      *govPending // a commit the runner has not reported
-	iceReady     bool
-	nextTrial    time.Time
-	trialFails   int
-	degradedAt   map[Tier]time.Time // tier -> last degrade out of it
-	penalty      time.Duration
+	lastCommit    time.Time
+	upgradedOnce  bool
+	ledger        []time.Time
+	pending       *govPending              // a commit the runner has not reported
+	downSkip      map[tunnel.PathKind]bool // degrade targets failed this episode
+	candUnhealthy int
+	iceReady      bool
+	nextTrial     time.Time
+	trialFails    int
+	degradedAt    map[Tier]time.Time // tier -> last degrade out of it
+	penalty       time.Duration
 
 	stats GovernorStats
 	out   []Action
@@ -318,10 +324,23 @@ func (g *Governor) CandidateReady(at time.Time, path tunnel.PathKind) []Action {
 // CandidateFailed reports that the candidate could not be set up or died.
 func (g *Governor) CandidateFailed(at time.Time, path tunnel.PathKind) []Action {
 	if path == g.cand && g.cand != "" {
-		g.failTrial(at)
-		g.stopCandidate(at)
+		g.failCandidate(at)
+		return g.Tick(at) // a degrade episode prepares the next tier at once
 	}
 	return g.flush()
+}
+
+// failCandidate ends the candidate as failed: an upgrade trial backs off;
+// a degrade target is skipped for the rest of the episode.
+func (g *Governor) failCandidate(at time.Time) {
+	if g.candKind == SwitchDegrade {
+		if g.downSkip == nil {
+			g.downSkip = map[tunnel.PathKind]bool{}
+		}
+		g.downSkip[g.cand] = true
+	}
+	g.failTrial(at)
+	g.stopCandidate(at)
 }
 
 // baseline is the minimum healthy 1 s median over the prior 60 s.
@@ -435,8 +454,10 @@ func (g *Governor) observeCandidate(c, inc Bin) {
 			(inc.LossValid && inc.Loss-lossOf(c) >= govDegradeLossGain)
 		if c.MedianRTT <= govCandMaxRTT && c.Misses == 0 && gain {
 			g.candHealthy++
+			g.candUnhealthy = 0
 		} else {
 			g.candHealthy = 0
+			g.candUnhealthy++
 		}
 	case SwitchUpgrade:
 		if g.qualifies(c, inc) {
@@ -489,6 +510,9 @@ func (g *Governor) target(down bool) tunnel.PathKind {
 			continue
 		}
 		r := pathRank(p)
+		if down && g.downSkip[p] {
+			continue // failed this episode: the next lower tier
+		}
 		switch {
 		case down && r > ar && (bestRank < 0 || r < bestRank):
 			best, bestRank = p, r
@@ -529,10 +553,22 @@ func (g *Governor) tickDegrade(t time.Time, stalled bool) {
 		// The active path recovered: the prepared candidate was a no-op.
 		g.stats.NoOps++
 		g.stopCandidate(t)
+		g.downSkip = nil // the episode ended
 		return
 	}
 	if !g.candReady {
 		return
+	}
+	if g.candUnhealthy >= govCandUnqualified {
+		// Never qualified: the next lower tier (an outage-grade stall or
+		// severe loss still crosses on whatever is ready, below).
+		if sev, _ := g.severe(t); !sev {
+			g.failCandidate(t)
+			if target := g.target(true); target != "" {
+				g.startCandidate(t, target, SwitchDegrade)
+			}
+			return
+		}
 	}
 	sev, stall := g.severe(t)
 	var kind SwitchKind
@@ -582,6 +618,7 @@ func (g *Governor) tickUpgrade(t time.Time) {
 func (g *Governor) startCandidate(t time.Time, p tunnel.PathKind, kind SwitchKind) {
 	g.cand, g.candKind, g.candReady, g.candSince = p, kind, false, t
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
+	g.candUnhealthy = 0
 	g.out = append(g.out, Action{Kind: ActStartCandidate, At: t, Path: p, Switch: kind})
 }
 
@@ -596,6 +633,7 @@ func (g *Governor) stopCandidate(t time.Time) {
 func (g *Governor) clearCandidate() {
 	g.cand, g.candKind, g.candReady = "", "", false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
+	g.candUnhealthy = 0
 }
 
 func (g *Governor) failTrial(t time.Time) {
@@ -719,6 +757,7 @@ type govPending struct {
 }
 
 func (g *Governor) resetActive() {
+	g.downSkip = nil
 	g.healthy, g.badRun, g.severeRT, g.haveLast = nil, 0, 0, false
 	g.stallSince = time.Time{}
 }

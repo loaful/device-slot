@@ -687,6 +687,16 @@ const (
 	ClassTURN PathClass = "turn"
 )
 
+// CandidateClass is the ICE class of a governed candidate for path: a
+// TURN candidate pairs only through the owner's relay, a direct-tier one
+// never uses TURN.
+func CandidateClass(path tunnel.PathKind) PathClass {
+	if path == tunnel.PathTurnUDP {
+		return ClassTURN
+	}
+	return ClassDirect
+}
+
 type DirectProvider interface {
 	// EstablishCaller runs ICE (controlling) + QUIC client + 2-lane handshakes
 	// and returns a unified tunnel.Session ready for Caller's single Commit.

@@ -36,7 +36,27 @@ func (l *Link) PrepareCandidate(ctx context.Context, path tunnel.PathKind) (Carr
 	if err := cur.SendPrepare(path, round.Candidate); err != nil {
 		return nil, err
 	}
-	c, err := l.cfg.Candidate(ctx, round, path)
+	dctx, cancel := context.WithCancel(ctx)
+	l.mu.Lock()
+	l.candDial, l.candDialSq, l.candEnded = cancel, round.Candidate, false
+	l.mu.Unlock()
+	c, err := l.cfg.Candidate(dctx, round, path)
+	l.mu.Lock()
+	ended := l.candEnded && l.candDialSq == round.Candidate
+	if l.candDialSq == round.Candidate {
+		l.candDial = nil
+	}
+	l.mu.Unlock()
+	cancel()
+	if err == nil && ended {
+		_ = c.Close()
+		c, err = nil, envelope.New(envelope.CodeSlotOffline, "the Host ended the candidate round").WithRetryable(true)
+	}
+	if err != nil && ended {
+		// The Host's attempt failed (a reachability outcome on its side):
+		// never fatal here; the governor prepares the next tier.
+		return nil, envelope.New(envelope.CodeSlotOffline, "the Host ended the candidate round").WithRetryable(true)
+	}
 	if err != nil {
 		// The Host's round for this candidate ends with the attempt.
 		l.StopCandidate(path, round.Candidate)
@@ -100,8 +120,36 @@ func (l *Link) SetNoteHandler(fn func(tunnel.Note)) {
 	cur := l.cur
 	l.mu.Unlock()
 	if cur != nil && l.cfg.Caller {
-		cur.SetNoteHandler(fn)
+		cur.SetNoteHandler(l.callerNote(fn))
 	}
+}
+
+// callerNote routes the Host's notes on the Caller: a prepare stop ends
+// the candidate dial it names; every other note goes to fn.
+func (l *Link) callerNote(fn func(tunnel.Note)) func(tunnel.Note) {
+	return func(n tunnel.Note) {
+		if n.Type == tunnel.CtlTypePrepare {
+			if n.Stop {
+				l.hostEndedCandidate(n.Seq)
+			}
+			return
+		}
+		if fn != nil {
+			fn(n)
+		}
+	}
+}
+
+func (l *Link) hostEndedCandidate(seq uint32) {
+	l.mu.Lock()
+	cancel := l.candDial
+	if l.candDialSq != seq || cancel == nil {
+		l.mu.Unlock()
+		return
+	}
+	l.candEnded = true
+	l.mu.Unlock()
+	cancel()
 }
 
 // Current returns the serving carrier (nil while none serves).
@@ -153,11 +201,17 @@ func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
 		defer l.wg.Done()
 		defer cancel()
 		c, err := l.cfg.Candidate(ctx, round, n.Path)
-		if err != nil {
+		if err == nil && l.install(ctx, c, from, false) {
 			return
 		}
-		if !l.install(ctx, c, from, false) {
+		if c != nil {
 			_ = c.Close()
+		}
+		// The round ended without a Commit: tell the Caller, whose dial
+		// would otherwise wait out its own budget (a TURN candidate on an
+		// owner without TURN fails here at once).
+		if l.Current() == from {
+			from.SendPrepareStop(n.Path, n.Seq)
 		}
 	}()
 }

@@ -208,6 +208,12 @@ func (pr *Provider) newGrantedICEAgent(
 		turnEnabled = true
 	}
 
+	if wantRole == "host" && class == lend.ClassTURN && !turnEnabled {
+		// Before any socket: a TURN candidate on an owner without TURN is
+		// a reachability failure the governor steps past.
+		return nil, nil, false, false, &lend.DirectFallbackError{Reason: tunnel.FallbackTURNUnreachable,
+			Err: envelope.New(envelope.CodeSlotOffline, "no owner TURN/UDP for a TURN candidate")}
+	}
 	if stunGatherTimeout <= 0 {
 		stunGatherTimeout = lend.DefaultSTUNGatherTimeout
 	}
@@ -223,10 +229,6 @@ func (pr *Provider) newGrantedICEAgent(
 	if wantRole == "host" && class == lend.ClassTURN {
 		// A TURN candidate: the owner offers only its relay, so every pair
 		// runs through TURN (no host or srflx check can win).
-		if !turnEnabled {
-			return nil, nil, false, false, &lend.DirectFallbackError{Reason: tunnel.FallbackTURNUnreachable,
-				Err: envelope.New(envelope.CodeSlotOffline, "no owner TURN/UDP for a TURN candidate")}
-		}
 		candTypes = []ice.CandidateType{ice.CandidateTypeRelay}
 	}
 	maxBind := iceMaxBindingRequests

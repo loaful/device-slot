@@ -68,14 +68,19 @@ func (d DirectRecovery) signaling(ctx context.Context, conn *tunnel.EncryptedCon
 }
 
 // classifyRecoveryErr marks a direct attempt's failure fatal unless it is a
-// pure reachability failure (DirectFallbackError) or the round's own
-// cancellation, the activation rule (isNonReachabilityHostDirectErr): a
+// pure reachability failure (DirectFallbackError), the loss of the paired
+// signaling lane (broker_unreachable: the peer's pair ended, e.g. its own
+// attempt failed, before this side completed anything), or the round's
+// own cancellation, the activation rule (isNonReachabilityHostDirectErr): a
 // pin, binding, fence or policy failure never falls back to relay.
 func classifyRecoveryErr(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
 	if _, ok := AsDirectFallbackError(err); ok {
+		return err
+	}
+	if envelope.As(err).Code == envelope.CodeBrokerUnreachable {
 		return err
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

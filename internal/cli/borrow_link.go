@@ -80,10 +80,12 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 			if path == tunnel.PathRelay {
 				return rr.Dial(ctx, r.RGens())
 			}
+			params := lend.CallerRecoveryParams(p.neg)
+			params.Class = lend.CandidateClass(path)
 			return lend.DirectRecovery{
 				Ladder:   rr,
 				Provider: p.direct,
-				Params:   lend.CallerRecoveryParams(p.neg),
+				Params:   params,
 			}.Dial(ctx, r.RGens(), nil)
 		}
 	}
@@ -91,10 +93,12 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 }
 
 // governedPaths are the paths the governor may move between (v0.9.0 spec
-// §9): auto with a direct provider spans direct and relay; forced direct
-// stays within the direct tier (direct_p2p -> direct_lan); forced relay
-// and a lease without a direct provider have nothing to govern. TURN is
-// reached only through ICE inside a direct-class candidate.
+// §9): auto with a direct provider spans direct, the owner's TURN and
+// relay (degrade order direct -> TURN -> relay; a TURN candidate on an
+// owner without TURN fails at once and the next tier is prepared); forced
+// direct stays within the direct tier (direct_p2p -> direct_lan, never
+// TURN); forced relay and a lease without a direct provider have nothing
+// to govern.
 func governedPaths(mode lend.TransportMode, haveDirect bool) []tunnel.PathKind {
 	switch {
 	case !haveDirect || mode == lend.TransportRelay:
@@ -102,7 +106,7 @@ func governedPaths(mode lend.TransportMode, haveDirect bool) []tunnel.PathKind {
 	case mode == lend.TransportDirect:
 		return []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathDirectP2P}
 	}
-	return []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathDirectP2P, tunnel.PathRelay}
+	return []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathDirectP2P, tunnel.PathTurnUDP, tunnel.PathRelay}
 }
 
 // governorSiblingCapture opens the cross-tier capture gate. It stays false

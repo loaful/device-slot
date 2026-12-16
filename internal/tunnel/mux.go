@@ -1786,9 +1786,9 @@ func (s *Session) ctlReadLoop() {
 			s.onEchoAck(msg.Nonce)
 
 		case CtlTypePrepare:
-			// Only the Host starts candidates; a prepare from the Host is
-			// ignored.
-			if !s.isClient {
+			// Only the Caller starts candidates; from the Host only a stop
+			// (its round for that candidate ended) reaches the Caller.
+			if !s.isClient || msg.Phase == CtlPhaseStop {
 				s.deliverNote(Note{Type: CtlTypePrepare, Path: msg.Path, Seq: msg.Attempt, Stop: msg.Phase == CtlPhaseStop})
 			}
 
