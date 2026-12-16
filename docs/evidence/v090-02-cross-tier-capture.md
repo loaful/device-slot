@@ -63,7 +63,7 @@ sibling exists.
 
 Unit coverage in `internal/session/governor_test.go`:
 
-- `TestGovernorCrossTierGate`: with the gate closed, a degrade episode is
+- `TestGovernorCrossTierGateRefusesOnceAndStallStillCrosses`: with the gate closed, a degrade episode is
   refused once and counted; a media stall still crosses.
 - `TestGovernorP1bFlappingStaysInTheLedger` (gate closed): 40 s clean /
   8 s 20% loss gives 0 commits, 12 `cross_tier` refusals and 12 no-ops

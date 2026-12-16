@@ -152,6 +152,38 @@ Code witnesses: `TestLadder*` in `internal/tunnel/rendezvous_test.go`. With the
 naive rule the ladder never pairs, and `TestLadderHostRedialsAfterFailedPairs`
 covers the Host that re-dials after failed pairs.
 
+## Candidate.tla: a governed candidate prepared while the carrier serves
+
+The S3 governor prepares a make-before-break candidate (`gv-`/`gd-`/`gs-`
+lanes) while the current carrier serves, then commits it through the same
+Commit/Ack (`internal/session/candidate.go`). The Host retires the replaced
+carrier's work, joins it within 2 s, and only then acks. A Cut can kill the
+serving carrier at any point. Recovery then installs a fresh carrier with
+only its own work; EpochRegistry already checks the sealing and joining
+behind that step. The invariants:
+
+- `SingleDeliverable`: only the serving carrier has admitted, unjoined
+  work.
+- `NoZombieServe`: a carrier whose work tracker was ended never keeps
+  serving.
+
+| Config | Guard removed | Counterexample | Code witness |
+| --- | --- | --- | --- |
+| `C_full` | none | clean (129 states) | |
+| `C_noseal` | the candidate admits no payload before its Commit | `Prepare`: the candidate and the serving carrier both deliver | the dispatcher's commit admission gate; `TestLinkGovernedSwitchIsMakeBeforeBreak` |
+| `C_nostale` | `Link.Switch` refuses a candidate prepared against a carrier that no longer serves | `Prepare, Cut, Recover, SwitchJoined`: the Host retires the dead carrier, not the serving one, whose writer outlives the crossing | `TestLinkGovernedSwitchRefusesAStaleCandidate` |
+| `C_nojoinloss` | a failed join declares the replaced carrier lost (`guardCandidate`) | `Prepare, SwitchJoinFails`: the reset carrier keeps serving and closes every new stream | `TestLinkFailedSwitchJoinLeavesAWorkingLease` (fails with the guard removed: epoch 2 is never reached in 15 s) |
+
+The model has no notion of time or concurrent rounds. Two timing rules
+around the candidate are therefore tested only in Go, each with a mutant
+that fails:
+
+- `TestLinkStaleRecoveryEndsOnceACandidateReplacedItsCarrier`: a stale
+  recovery round returns once a candidate replaced its carrier, even
+  while that candidate is lost in turn.
+- `TestLinkDroppedCandidateEndsTheHostRound`: a dropped candidate ends
+  the Host's round (prepare `stop`).
+
 ## What the models leave out
 
 - Time. Liveness detection (1 s challenge, three misses, the 4 s busy rule),

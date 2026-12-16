@@ -328,6 +328,9 @@ func TestHarnessGovernorSoak(t *testing.T) {
 				}
 				maxLedger = max(maxLedger, n)
 			}
+			for _, a := range r.Gov {
+				t.Logf("%s gov +%s %v %v %v %v", row, hxMS(time.Duration(a.At-r.ImpairNS)), a.Kind, a.Switch, a.Path, a.Reason)
+			}
 			hxReport(t, fmt.Sprintf("| %s soak | %s | commits %d | ledger max %d | crossings %d | candidates %d | owner cause %s |",
 				row, r.Path, commits, maxLedger, r.Crossings, r.govCount(session.ActStartCandidate), r.OwnerCause))
 			if !r.Committed || r.OwnerCause != lend.CauseCallerReleased {
