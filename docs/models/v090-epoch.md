@@ -121,7 +121,11 @@ fails with that increment and passes with the paired rgen.
 
 ## Rendezvous.tla: the ladder inside one rgen
 
-This model covers the clock-free ladder `rv-<rgen>-<s>` against both brokers.
+This model covers the clock-free ladder `rv-<rgen>-<s>` against both brokers. The same windowed ladder runs on `rs-<rgen>-<s>` (direct signaling) under
+forced direct and under auto recovery; an auto recovery pairs once on `rs-`
+and dials the relay `rv-`/`rd-` lanes by name from the paired rgen and slot
+(`lend.AutoRecovery`), so a side runs one windowed ladder per rgen and
+`SocketBound` applies to the lease as a whole, not per path (codex S2-13).
 `*_go` is the Go broker: a duplicate role is refused with 1008 and the
 pending socket closes. `*_cf` is the CF Worker, which adds a dead paired
 Durable Object (`InitDead`). Stale state is included: a ghost waiting socket

@@ -116,3 +116,33 @@ func TestSessionCommitIdentityIncludesBase(t *testing.T) {
 		t.Fatal("a Commit(base 0, epoch 2) was acked by a carrier committed at (base 1, epoch 2)")
 	}
 }
+
+// codex S2-9 (round 3): the Host confirms only the full committed tuple; a
+// commit_confirm naming another path never confirms the carrier.
+func TestSessionCommitConfirmMatchesTheFullTuple(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := buildPairedDirectSession(t, pairOpts{RequireCommit: true}, pairOpts{})
+	defer func() {
+		_ = p.rs.Close()
+		_ = p.hs.Close()
+	}()
+	cs, hs := p.rs.session, p.hs.session
+	hs.SetCommitGuard(func(PathKind, uint64, uint64) error { return nil })
+	cs.enqueueCtl(CtlMessage{Type: CtlTypeCommit, LeaseID: cs.leaseID, Fence: cs.fence, Path: PathRelay, Epoch: 2, Base: 1})
+	if _, _, err := hs.WaitCommit(ctx); err != nil {
+		t.Fatalf("host never committed: %v", err)
+	}
+	cs.enqueueCtl(CtlMessage{Type: CtlTypeCommitConfirm, LeaseID: cs.leaseID, Fence: cs.fence, Path: PathDirectLAN, Epoch: 2, Base: 1})
+	select {
+	case <-hs.CommitConfirmed():
+		t.Fatal("a confirm naming direct_lan confirmed a relay commit")
+	case <-time.After(300 * time.Millisecond):
+	}
+	cs.enqueueCtl(CtlMessage{Type: CtlTypeCommitConfirm, LeaseID: cs.leaseID, Fence: cs.fence, Path: PathRelay, Epoch: 2, Base: 1})
+	select {
+	case <-hs.CommitConfirmed():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the matching confirm never confirmed the carrier")
+	}
+}

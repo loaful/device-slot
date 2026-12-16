@@ -406,6 +406,24 @@ func (h *HostSession) quiesceForBarrier() {
 	}
 }
 
+// carrierLostFor returns the stall report of work admitted on st: it ends
+// the carrier st arrived on, and only while that carrier still serves (a
+// late report from a lost lane never ends its replacement, codex S2-12).
+func (h *HostSession) carrierLostFor(st tunnel.Stream) func() {
+	es, ok := st.(interface{ Epoch() uint64 })
+	if !ok {
+		return h.declareCarrierLost
+	}
+	epoch := es.Epoch()
+	return func() {
+		if t, ok := h.session.(interface{ DeclareCarrierLostAt(uint64) }); ok {
+			t.DeclareCarrierLostAt(epoch)
+			return
+		}
+		h.declareCarrierLost()
+	}
+}
+
 // declareCarrierLost ends the serving carrier as lost when a direction
 // outside the data mux stalled (spec §9).
 // noteScreenSent confirms sent video to the Caller's media-stall clock
@@ -721,7 +739,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		handleHostCloseReverse(h, st, req)
 
 	case "list_reverse":
-		ports, err := h.bridge.ListReverse(h.dataCtx)
+		ports, err := h.bridge.ListReverse(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -729,7 +747,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		_ = writeRPC(st, rpcResponse{OK: true, Ports: ports})
 
 	case "list_devtools":
-		targets, err := h.bridge.ListDevToolsTargets(h.dataCtx)
+		targets, err := h.bridge.ListDevToolsTargets(ctx)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -737,7 +755,7 @@ func handleHostStream(h *HostSession, ctx context.Context, hdr tunnel.StreamHead
 		_ = writeRPC(st, rpcResponse{OK: true, Targets: targets})
 
 	case "auth_webview_pid":
-		allowed, err := h.bridge.AuthorizeWebViewPID(h.dataCtx, req.PID)
+		allowed, err := h.bridge.AuthorizeWebViewPID(ctx, req.PID)
 		if err != nil {
 			replyRPCErr(st, err)
 			return
@@ -839,6 +857,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		laneCancel  context.CancelFunc
 		laneDone    chan struct{}
 		releaseLane func()
+		releaseWork func()
 	)
 	for {
 		h.screen.mu.Lock()
@@ -895,9 +914,30 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
 			return
 		}
+		// The attachment holds its carrier's join until its pump and
+		// device writer quiesced (clearSlot): the Host never accepts the
+		// next epoch while this lane's input can still reach the device
+		// (EpochRegistry GJoin, codex S2-4). The lane ends with its
+		// carrier; the lease-scoped capture parks.
+		holdRelease, held := session.HoldStreamWork(st)
+		if !held {
+			h.screen.mu.Unlock()
+			lanePermit.Release()
+			replyRPCErr(st, envelope.New(envelope.CodePreempted, "the carrier of this screen open was lost"))
+			return
+		}
 		h.screenGen++
 		gen = h.screenGen
 		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
+		if cctx := session.StreamContext(st); cctx != nil {
+			stopCarrierWatch := context.AfterFunc(cctx, laneCancel)
+			release := holdRelease
+			holdRelease = func() {
+				stopCarrierWatch()
+				release()
+			}
+		}
+		releaseWork = holdRelease
 		laneDone = make(chan struct{})
 		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
 		h.dataWG.Add(1)
@@ -917,6 +957,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		close(laneDone)
 		releaseLane()
 		h.dataWG.Done()
+		releaseWork()
 	}
 
 	var (
@@ -1027,7 +1068,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			MaxSize:      maxSize,
 			MaxFPS:       maxFPS,
 			VideoBitRate: bitRate,
-			OnStalled:    h.declareCarrierLost,
+			OnStalled:    h.carrierLostFor(st),
 		}
 		lane.OnSent = func(seq uint64) { h.noteScreenSent(gen, seq) }
 
@@ -1522,6 +1563,17 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 // video-only `/v1/data?channel=v1-<gen>` WebSocket plus the ctl lane's
 // screen class for input and acks on relay (NO smux).
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
+	// The carrier this lane is opened on: a stall of its input direction
+	// ends that carrier only (codex S2-6, S2-12). A crossing before the
+	// reply leaves an older epoch, whose report is then ignored.
+	var onStalled func()
+	if l, ok := r.session.(interface {
+		Epoch() uint64
+		DeclareCarrierLostAt(uint64)
+	}); ok {
+		epoch := l.Epoch()
+		onStalled = func() { l.DeclareCarrierLostAt(epoch) }
+	}
 	if r == nil {
 		return nil, envelope.New(envelope.CodeInternal, "nil remote session")
 	}
@@ -1595,6 +1647,7 @@ func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenReq
 		MaxSize:      resp.MaxSize,
 		MaxFPS:       resp.MaxFPS,
 		VideoBitRate: resp.VideoBitRate,
+		OnStalled:    onStalled,
 	}
 
 	r.screen.mu.Lock()

@@ -87,6 +87,9 @@ type hxTCPProxy struct {
 	// hold, when set, holds the bytes of the relay channels it selects
 	// only (F3 partial blackholes).
 	hold atomic.Pointer[hxHold]
+	// toPeer counts bytes delivered toward each role's peer socket
+	// (broker -> client), F3oneway's witness of the open direction.
+	toCaller, toHost atomic.Int64
 
 	// chans logs every relay channel a peer opened, with its hxNow.
 	chanMu sync.Mutex
@@ -212,6 +215,20 @@ func hxUpgradeChannel(head []byte) string {
 	return u.Query().Get("channel")
 }
 
+// hxUpgradeRole returns the role an HTTP upgrade request names, or "".
+func hxUpgradeRole(head []byte) string {
+	line, _, _ := bytes.Cut(head, []byte("\r\n"))
+	parts := strings.Fields(string(line))
+	if len(parts) < 2 {
+		return ""
+	}
+	u, err := url.Parse(parts[1])
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("role")
+}
+
 type hxChanOpen struct {
 	ns int64
 	ch string
@@ -236,10 +253,16 @@ func (p *hxTCPProxy) channelsAfter(ns int64) []string {
 type hxHold struct {
 	Prefixes   []string
 	ToPeerOnly bool
+	// Role, when set, holds only that role's conns ("caller" or "host"):
+	// with ToPeerOnly one end-to-end direction alone is lost.
+	Role string
 }
 
-func (h *hxHold) holds(channel *string, fromClient bool) bool {
+func (h *hxHold) holds(channel, role *string, fromClient bool) bool {
 	if h == nil || channel == nil || (h.ToPeerOnly && fromClient) {
+		return false
+	}
+	if h.Role != "" && (role == nil || *role != h.Role) {
 		return false
 	}
 	for _, p := range h.Prefixes {
@@ -266,10 +289,10 @@ func (p *hxTCPProxy) serve(client net.Conn) {
 		p.track(up, false)
 	}()
 	var wg sync.WaitGroup
-	var channel atomic.Pointer[string] // the relay channel this conn opened
+	var channel, role atomic.Pointer[string] // the relay channel and role this conn opened
 	wg.Add(2)
-	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true, &channel) }()
-	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false, &channel) }()
+	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true, &channel, &role) }()
+	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false, &channel, &role) }()
 	wg.Wait()
 	_ = client.Close()
 	_ = up.Close()
@@ -286,7 +309,7 @@ type hxChunk struct {
 // retransmission delay for each lost segment that also holds back every byte
 // behind it (head-of-line blocking). fromClient marks the client->broker
 // direction, where the Host egress meter applies.
-func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channel *atomic.Pointer[string]) {
+func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channel, role *atomic.Pointer[string]) {
 	rng := rand.New(rand.NewSource(seed))
 	q := make(chan hxChunk, 4096)
 	go func() {
@@ -300,7 +323,8 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channe
 			if n > 0 {
 				if fromClient && first {
 					meter = hxIsHostPayloadUpgrade(buf[:n])
-					ch := hxUpgradeChannel(buf[:n])
+					ch, rl := hxUpgradeChannel(buf[:n]), hxUpgradeRole(buf[:n])
+					role.Store(&rl)
 					channel.Store(&ch)
 					if ch != "" {
 						p.chanMu.Lock()
@@ -365,7 +389,7 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channe
 		}
 	}
 	for ch := range q {
-		for p.blackhole.Load() || p.hold.Load().holds(channel.Load(), fromClient) {
+		for p.blackhole.Load() || p.hold.Load().holds(channel.Load(), role.Load(), fromClient) {
 			if !wait(2 * time.Millisecond) {
 				_ = dst.Close()
 				_ = src.Close()
@@ -386,6 +410,12 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channe
 		if _, err := dst.Write(ch.data); err != nil {
 			_ = dst.Close()
 			_ = src.Close()
+		} else if !fromClient {
+			if r := role.Load(); r != nil && *r == "caller" {
+				p.toCaller.Add(int64(len(ch.data)))
+			} else if r != nil && *r == "host" {
+				p.toHost.Add(int64(len(ch.data)))
+			}
 		}
 	}
 }

@@ -94,6 +94,7 @@ type RemoteProxy struct {
 	muxMu       sync.Mutex
 	nextReq     uint64
 	waits       map[uint64]proxyWait
+	lastAckAt   time.Time // the last Host ack of any request (a receipt)
 	shotNonce   uint64
 	shotFrames  chan RawRecord
 	shotDone    chan AckMessage
@@ -106,6 +107,7 @@ type RemoteProxy struct {
 type proxyWait struct {
 	ch  chan AckMessage
 	gen uint64
+	at  time.Time // when the request was written
 }
 
 // proxyLocal is one local screen.sock connection.
@@ -386,11 +388,62 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	p.wg.Add(2)
 	go readProxyRemoteLoop(p, lane, lane.Video, lctx, true)
 	go runProxyCreditPacer(p, lane, lctx)
+	if lane.OnStalled != nil {
+		p.wg.Add(1)
+		go watchProxyInput(p, lane, gen, lctx, lcancel)
+	}
 	if lane.Input != lane.Video {
 		p.wg.Add(1)
 		go readProxyRemoteLoop(p, lane, lane.Input, lctx, false)
 	}
 	return lane, hello, nil
+}
+
+// proxyInputStallTimeout is the spec §9 busy-direction bound for the input
+// direction: requests outstanding with no Host receipt (ack) for this long
+// declare the carrier lost.
+const proxyInputStallTimeout = 4 * time.Second
+
+// inputStalledFor is how long the input direction of gen has been busy
+// without a receipt: the age of the oldest unanswered request, or the time
+// since the last ack when that is later; 0 with nothing outstanding.
+func (p *RemoteProxy) inputStalledFor(now time.Time, gen uint64) time.Duration {
+	p.muxMu.Lock()
+	defer p.muxMu.Unlock()
+	var oldest time.Time
+	for _, w := range p.waits {
+		if w.gen == gen && (oldest.IsZero() || w.at.Before(oldest)) {
+			oldest = w.at
+		}
+	}
+	if oldest.IsZero() {
+		return 0
+	}
+	if p.lastAckAt.After(oldest) {
+		oldest = p.lastAckAt
+	}
+	return now.Sub(oldest)
+}
+
+// watchProxyInput declares the lane's carrier lost when its input
+// direction is busy without a receipt (codex S2-6): the Host's ack path
+// can die while video and ctl still flow.
+func watchProxyInput(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, lctx context.Context, lcancel context.CancelFunc) {
+	defer p.wg.Done()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-lctx.Done():
+			return
+		case <-tick.C:
+			if p.inputStalledFor(p.nowFn(), gen) >= proxyInputStallTimeout {
+				lane.OnStalled()
+				lcancel()
+				return
+			}
+		}
+	}
 }
 
 func writeProxyRemoteInput(p *RemoteProxy, lane *tunnel.ScreenLane, typ RecordType, v any) error {
@@ -788,6 +841,7 @@ func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessa
 
 func dispatchProxyAck(p *RemoteProxy, ack AckMessage) {
 	p.muxMu.Lock()
+	p.lastAckAt = p.nowFn()
 	var ch chan AckMessage
 	key := ack.EchoNonce
 	if key == 0 {
@@ -972,7 +1026,7 @@ func sendProxyRequest(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, ctrl 
 	p.muxMu.Lock()
 	p.nextReq++
 	key := p.nextReq
-	p.waits[key] = proxyWait{ch: ch, gen: gen}
+	p.waits[key] = proxyWait{ch: ch, gen: gen, at: p.nowFn()}
 	p.muxMu.Unlock()
 
 	var (

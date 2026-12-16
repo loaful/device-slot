@@ -361,7 +361,8 @@ func TestTurnUDPAllocationFreedWhenRelayWins(t *testing.T) {
 // vnet TURN path (about 2.1 s), so TURN is Host-confirmed first.
 const x5RelaySetup = 2 * time.Second
 
-// x5CommitMax is the spec §13 X5 bound (TTFF <= 3.5 s with turn_udp first).
+// x5CommitMax is the spec §13 X5 bound (TTFF <= 3.5 s with turn_udp first),
+// applied to the commit and to the first screen frame.
 const x5CommitMax = 3500 * time.Millisecond
 
 // X5 (spec §13): direct UDP pairs blocked, owner TURN/UDP configured, auto
@@ -620,21 +621,7 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 		}),
 	})
 
-	// 1. Move an ADB round trip end to end through the TURN/UDP QUIC tunnel.
-	adbSt, err := rs.OpenService(ctx, "shell:echo turn-adb-ok")
-	if err != nil {
-		t.Fatalf("ADB OpenService over turn_udp: %v", err)
-	}
-	adbOut, err := io.ReadAll(adbSt)
-	_ = adbSt.Close()
-	if err != nil {
-		t.Fatalf("read ADB response over turn_udp: %v", err)
-	}
-	if string(adbOut) != "turn-adb:echo turn-adb-ok\n" {
-		t.Fatalf("ADB output over turn_udp = %q, want %q", string(adbOut), "turn-adb:echo turn-adb-ok\n")
-	}
-
-	// 2. Move encrypted screen bytes over the dedicated QUIC screen lane AND
+	// 1. Move encrypted screen bytes over the dedicated QUIC screen lane AND
 	// verify turn_udp clamps encoder to the relay ceiling (1024/20/1Mbps), NOT direct (1920/60/8Mbps)!
 	screenLane, err := rs.OpenScreen(ctx, tunnel.ScreenOpenRequest{
 		MaxSize:      1920,
@@ -660,6 +647,14 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 	if !bytes.Equal(gotPayload, wantPayload) {
 		t.Fatalf("screen payload corrupted over turn_udp")
 	}
+	if ttff := time.Since(negStart); turnE2EHEDelay >= 0 {
+		// X5 gates TTFF (codex S2-14): Accept to the first screen frame over
+		// turn_udp, the first committed path; ADB work follows the frame.
+		if ttff > x5CommitMax {
+			t.Fatalf("X5: first screen frame %v after Accept over turn_udp, want <= %v", ttff, x5CommitMax)
+		}
+		t.Logf("X5: first screen frame %v after Accept over turn_udp", ttff)
+	}
 	if _, err := screenLane.Input.Write([]byte("tap:500,500")); err != nil {
 		t.Fatalf("write encrypted screen input over turn_udp: %v", err)
 	}
@@ -668,6 +663,20 @@ func TestTurnUDPE2EScreenADBAndAllocationFreed(t *testing.T) {
 		t.Fatalf("read encrypted screen input echo over turn_udp: %v", err)
 	}
 	_ = screenLane.Close()
+
+	// 2. Move an ADB round trip end to end through the TURN/UDP QUIC tunnel.
+	adbSt, err := rs.OpenService(ctx, "shell:echo turn-adb-ok")
+	if err != nil {
+		t.Fatalf("ADB OpenService over turn_udp: %v", err)
+	}
+	adbOut, err := io.ReadAll(adbSt)
+	_ = adbSt.Close()
+	if err != nil {
+		t.Fatalf("read ADB response over turn_udp: %v", err)
+	}
+	if string(adbOut) != "turn-adb:echo turn-adb-ok\n" {
+		t.Fatalf("ADB output over turn_udp = %q, want %q", string(adbOut), "turn-adb:echo turn-adb-ok\n")
+	}
 
 	// 3. Confirmed release + clean teardown.
 	relCtx, relCancel := context.WithTimeout(ctx, 2*time.Second)

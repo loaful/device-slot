@@ -1895,7 +1895,8 @@ func (s *Session) ctlReadLoop() {
 				continue
 			}
 			s.commitMu.Lock()
-			match := s.committed && s.committedEpoch == msg.Epoch && s.committedBase == msg.Base
+			// The full committed tuple (codex S2-9): path, base and epoch.
+			match := s.committed && s.committedPath == msg.Path && s.committedEpoch == msg.Epoch && s.committedBase == msg.Base
 			s.commitMu.Unlock()
 			if match {
 				s.confirmOnce.Do(func() { close(s.confirmCh) })

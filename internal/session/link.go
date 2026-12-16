@@ -424,6 +424,16 @@ func (l *Link) recover(lossAt time.Time) {
 		l.mu.Unlock()
 		started := l.cfg.Now()
 		c, err := l.cfg.Recover(ctx, round)
+		if IsFatal(err) {
+			// A pin, binding, fence or policy failure: no path may cure it.
+			l.mu.Lock()
+			if l.cause == "" {
+				l.cause, l.causePh = tunnel.CausePathNegotiationLost, tunnel.PhaseActive
+			}
+			l.mu.Unlock()
+			l.end()
+			return
+		}
 		if err != nil {
 			// A round that failed at once (a refused handshake, a lease
 			// predicate) is retried after a short pause, never spun.
@@ -523,9 +533,23 @@ func (l *Link) install(ctx context.Context, c Carrier, from Carrier, viaRecovery
 	l.unconf = !l.cfg.Caller
 	l.recovers++
 	if !l.cfg.Caller {
+		// The window still binds a carrier the Caller has not confirmed:
+		// unconfirmed at the window's end, it did not end the outage and
+		// is lost (lossAt stays, so the lease ends; codex S2-7 round 3).
+		// The window is loss + grace whichever path ended the outage (a
+		// recovery round or a candidate that replaced the lost carrier).
+		var expire <-chan time.Time
+		var stop func() bool
+		if wasRecovering && !l.lossAt.IsZero() {
+			t := time.NewTimer(l.graceEnd(l.lossAt).Sub(l.cfg.Now()))
+			expire, stop = t.C, t.Stop
+		}
 		l.wg.Add(1)
 		go func(rgen uint64) {
 			defer l.wg.Done()
+			if stop != nil {
+				defer stop()
+			}
 			select {
 			case <-c.CommitConfirmed():
 				l.mu.Lock()
@@ -533,6 +557,17 @@ func (l *Link) install(ctx context.Context, c Carrier, from Carrier, viaRecovery
 					l.unconf = false
 				}
 				l.mu.Unlock()
+			case <-expire:
+				select {
+				case <-c.CommitConfirmed():
+					l.mu.Lock()
+					if l.rgen == rgen {
+						l.unconf = false
+					}
+					l.mu.Unlock()
+				default:
+					c.DeclareLivenessLost()
+				}
 			case <-c.Done():
 			case <-l.ctx.Done():
 			}
@@ -688,6 +723,21 @@ func (l *Link) Done() <-chan struct{} { return l.done }
 func (l *Link) DeclareCarrierLost() {
 	c, live, _ := l.current()
 	if !live {
+		return
+	}
+	c.DeclareLivenessLost()
+}
+
+// DeclareCarrierLostAt is DeclareCarrierLost for the carrier that
+// committed epoch: a late report from the work of an older carrier (a
+// lost screen lane's stall watcher) never ends its replacement (codex
+// S2-12).
+func (l *Link) DeclareCarrierLostAt(epoch uint64) {
+	c, live, _ := l.current()
+	if !live {
+		return
+	}
+	if _, e, ok := c.Committed(); !ok || e != epoch {
 		return
 	}
 	c.DeclareLivenessLost()

@@ -36,6 +36,10 @@ type linkFixture struct {
 	callerRound func(n int, before bool)
 	// candidates enables governed candidates on the relay candidate ladder.
 	candidates bool
+	// hostGrace, when set, overrides the Host's grace window.
+	hostGrace time.Duration
+	// callerRecover, when set, wraps the Caller's recovery dial.
+	callerRecover func(next session.RecoverFunc) session.RecoverFunc
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -117,6 +121,9 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 		cfg := session.LinkConfig{Caller: isCaller, Grace: grace}
 		if !isCaller {
 			cfg.Admit = f.hostAdmit
+			if f.hostGrace > 0 {
+				cfg.Grace = f.hostGrace
+			}
 		}
 		if recover {
 			cfg.Recover = func(ctx context.Context, r session.Round) (session.Carrier, error) {
@@ -159,6 +166,9 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 				}
 				return rr.Dial(ctx, r.RGens())
 			}
+		}
+		if recover && isCaller && f.callerRecover != nil {
+			cfg.Recover = f.callerRecover(cfg.Recover)
 		}
 		return cfg
 	}
@@ -627,4 +637,119 @@ func TestLinkRetiredCarrierStreamsAreClosedAndOpenedStreamsDoNotHoldTheJoin(t *t
 		t.Fatal("a stream from the retired carrier was tracked anew instead of closed")
 	}
 	roundTrip(t, caller, host, "epoch-2")
+}
+
+// codex S2-4 (round 3): a handler that hands its work to a goroutine (a
+// screen attachment) holds the carrier's join past its own return: the
+// Host accepts the next epoch only after that work released it, and the
+// hold is refused on a carrier already lost.
+func TestLinkHostJoinWaitsForWorkHeldPastTheHandler(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 40*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	type held struct {
+		release func()
+		sctx    context.Context
+	}
+	got := make(chan held, 1)
+	go func() {
+		st, err := host.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		release, ok := session.HoldStreamWork(st)
+		if !ok {
+			t.Error("hold refused on a live carrier")
+			return
+		}
+		got <- held{release, session.StreamContext(st)}
+		_ = st.Close() // the handler returns; its work goes on
+	}()
+	cst, err := caller.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cst.Close()
+	if _, err := cst.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var h held
+	select {
+	case h = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("host never accepted the stream")
+	}
+	f.bs.DisconnectAll()
+	select {
+	case <-h.sctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held work's carrier context never ended")
+	}
+	time.Sleep(3 * time.Second) // recovery would have committed by now
+	if e := host.Epoch(); e != 1 {
+		t.Fatalf("host accepted epoch %d while work of the lost carrier was still held", e)
+	}
+	h.release()
+	waitEpoch(t, host, 2, 10*time.Second)
+	waitEpoch(t, caller, 2, 5*time.Second)
+	roundTrip(t, caller, host, "epoch-2")
+}
+
+// codex S2-12: a stall report bound to an older carrier (a lost screen
+// lane's watcher firing after the replacement was published) never ends
+// the replacement; a report bound to the serving carrier still does.
+func TestLinkLateStallReportOfAnOlderCarrierNeverEndsItsReplacement(t *testing.T) {
+	f := newLinkFixture(t)
+	caller, host := f.pair(t, 20*time.Second, true)
+	roundTrip(t, caller, host, "epoch-1")
+	f.bs.DisconnectAll()
+	waitEpoch(t, host, 2, 10*time.Second)
+	waitEpoch(t, caller, 2, 5*time.Second)
+	host.DeclareCarrierLostAt(1) // the old lane's late report
+	time.Sleep(time.Second)
+	if e := host.Epoch(); e != 2 {
+		t.Fatalf("host epoch = %d after a late report of epoch 1, want 2", e)
+	}
+	roundTrip(t, caller, host, "epoch-2")
+	host.DeclareCarrierLostAt(2)
+	waitEpoch(t, host, 3, 10*time.Second)
+	waitEpoch(t, caller, 3, 5*time.Second)
+	roundTrip(t, caller, host, "epoch-3")
+}
+
+// codex S2-7 (round 3): the grace window binds a Host carrier the Caller
+// never confirmed. The partition starts right after the Host acked
+// Commit(2): the Host publishes epoch 2 provisionally, but its lease ends
+// at loss + grace, not after the new carrier's own liveness timeout.
+func TestLinkHostUnconfirmedCarrierNeverOutlivesTheWindow(t *testing.T) {
+	f := newLinkFixture(t)
+	f.hostGuard = func(next func(tunnel.PathKind, uint64, uint64) error) func(tunnel.PathKind, uint64, uint64) error {
+		return func(p tunnel.PathKind, base, epoch uint64) error {
+			err := next(p, base, epoch)
+			if err == nil && epoch == 2 {
+				f.bs.SetPartition(true) // CommitAck(2) and the confirmation are lost
+			}
+			return err
+		}
+	}
+	const grace = 1500 * time.Millisecond
+	f.hostGrace = grace
+	caller, host := f.pair(t, 30*time.Second, true)
+	roundTrip(t, caller, host, "epoch-1")
+	cut := time.Now()
+	f.bs.DisconnectAll()
+	select {
+	case <-host.Done():
+	case <-time.After(grace + 4*time.Second):
+		t.Fatal("host lease never ended")
+	}
+	took := time.Since(cut)
+	t.Logf("host lease ended %v after the loss at epoch %d", took, host.Epoch())
+	if took > grace+700*time.Millisecond {
+		t.Fatalf("host lease ended %v after the loss, want by grace %v (+700 ms)", took, grace)
+	}
+	if c := host.CloseReport().Cause; c != tunnel.CauseLivenessLost {
+		t.Fatalf("host cause = %q, want liveness_lost", c)
+	}
 }

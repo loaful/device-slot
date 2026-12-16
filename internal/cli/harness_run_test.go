@@ -189,6 +189,9 @@ type hxResult struct {
 	FrameEmitNS   []int64
 	HelloGens     int  // distinct screen stream generations seen
 	LeaseSurvived bool // the Caller hold stayed active through the cut
+	// CutToCaller and CutToHost are the relay bytes delivered toward each
+	// role in the first 2 s of a cut (one-way rows).
+	CutToCaller, CutToHost int64
 	// The ADB stream open across the cut: whether it ended (EOF or error)
 	// and how long after the cut, and the stamped lines it carried after
 	// the restore (a stream that survived an undeclared blip keeps going).
@@ -482,6 +485,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	})
 	defer restoreObserver()
 	var cutNS, restoreNS, lossCallerNS, lossHostNS, endCallerNS, endHostNS atomic.Int64
+	var cutGen atomic.Pointer[string] // the stream generation at the cut
 	var endCallerCause, endHostCause atomic.Value
 	var crossings atomic.Int32
 	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
@@ -816,6 +820,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 				bail("stream: %v", err)
 				return
 			}
+			keyGens := map[string]bool{} // generations whose keyframe arrived (callerMu)
 			firstFrame := make(chan struct{})
 			var firstOnce sync.Once
 			readerDone := make(chan struct{})
@@ -852,10 +857,23 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						} else {
 							frameEmit = append(frameEmit, 0)
 						}
-						if r := restoreNS.Load(); r != 0 && freshNS == 0 && ok && emitNS > r && hello.StreamGen == *curGen.Load() {
+						if vf.Flags&screen.FlagVideoKeyFrame != 0 {
+							keyGens[hello.StreamGen] = true
+						}
+						// Provenance (codex S2-10): after a declared loss a
+						// fresh frame belongs to a new live generation whose
+						// keyframe arrived (decodable), and the probe executes
+						// under that same generation; an undeclared blip keeps
+						// its generation.
+						current := true
+						if lossCallerNS.Load() != 0 {
+							cg := cutGen.Load()
+							current = cg != nil && hello.StreamGen != *cg && keyGens[hello.StreamGen]
+						}
+						if r := restoreNS.Load(); r != 0 && freshNS == 0 && ok && emitNS > r && current {
 							freshNS = now
 						}
-						if ok && tap == hxProbeTap && probeNS == 0 && restoreNS.Load() != 0 {
+						if ok && tap == hxProbeTap && probeNS == 0 && restoreNS.Load() != 0 && current {
 							probeNS = now
 						}
 						if ok && tap != 0 {
@@ -939,14 +957,25 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						}
 					}
 					time.Sleep(sc.Cut.After)
+					if g := curGen.Load(); g != nil {
+						cutGen.Store(g)
+					}
 					cutNS.Store(hxNow())
+					c0, h0 := hb.proxy.toCaller.Load(), hb.proxy.toHost.Load()
 					if sc.Cut.Hold != nil {
 						hb.proxy.hold.Store(sc.Cut.Hold)
 					} else {
 						router.setDrop(hxDropAllUDP)
 						hb.proxy.blackhole.Store(true)
 					}
-					time.Sleep(sc.Cut.For)
+					// Bytes still delivered toward each role in the first 2 s
+					// of the cut, before any detection (F3oneway).
+					early := min(2*time.Second, sc.Cut.For)
+					time.Sleep(early)
+					callerMu.Lock()
+					res.CutToCaller, res.CutToHost = hb.proxy.toCaller.Load()-c0, hb.proxy.toHost.Load()-h0
+					callerMu.Unlock()
+					time.Sleep(sc.Cut.For - early)
 					router.setDrop(sc.Drop)
 					hb.proxy.blackhole.Store(false)
 					hb.proxy.hold.Store(nil)
