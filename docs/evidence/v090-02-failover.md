@@ -232,7 +232,19 @@ penalty and the 60 s clean span.
 Harness soak, with the gate forced open (`TestHarnessGovernorSoak`,
 600 s each):
 
-SOAKROWS_PLACEHOLDER
+Run on `784a455` (`DEVICE_SLOT_HARNESS_SOAK=1`, `-race`, 1846.7 s, exit 0):
+
+| row | schedule | path | commits | ledger max | crossings | candidates | owner cause |
+|---|---|---|---|---|---|---|---|
+| P1a soak | sine RTT 38-95 ms + 2% loss | direct_lan | 0 | 0 | 0 | 0 | caller_released |
+| P1b soak | 40 s clean / 8 s 20% loss | direct_lan | 2 | 2 | 2 | 27 | caller_released |
+| P1b5s soak | loss 0/30% toggling every 5 s | direct_lan | 2 | 2 | 2 | 101 | caller_released |
+
+With the gate forced open, the flapping schedules switch twice and then
+stay put: P1b degrades to relay at +43.9 s and upgrades back at +164.9 s,
+P1b5s at +18.9 s and +142.9 s (each upgrade after the 120 s post-degrade
+penalty). The ledger never exceeds 2 in any `(t-600 s, t]` window. Every later candidate is suppressed by the ledger,
+the cooldown or the post-degrade penalty, and counted.
 
 ### Detection and MTTR on the governor rows
 
