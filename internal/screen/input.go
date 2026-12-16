@@ -2,7 +2,9 @@ package screen
 
 import (
 	"io"
+	"math"
 	"sync"
+	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
 )
@@ -45,6 +47,13 @@ type ControlWriter struct {
 	doneCh   chan struct{}
 	writeErr error
 
+	// cur is the item being written right now (nil between writes); curDone
+	// closes when that write returns. retired holds client handles whose
+	// attachment ended: their writes are refused from then on.
+	cur     *inputWriteItem
+	curDone chan struct{}
+	retired map[uint64]struct{}
+
 	// Pressed state tracked per client handle so disconnecting one client
 	// releases only its pressed pointers/keys, and tearing down the session
 	// releases all remaining pressed pointers/keys before barrier close.
@@ -60,6 +69,7 @@ func NewControlWriter(w io.Writer) *ControlWriter {
 		doneCh:      make(chan struct{}),
 		pressedPtrs: map[uint64]map[int64]pressedPointer{},
 		pressedKeys: map[uint64]map[int32]int32{},
+		retired:     map[uint64]struct{}{},
 	}
 	cw.cond = sync.NewCond(&cw.mu)
 	go cw.run()
@@ -90,12 +100,19 @@ func (cw *ControlWriter) run() {
 		}
 		item := cw.queue[0]
 		cw.queue = cw.queue[1:]
+		done := make(chan struct{})
+		cw.cur, cw.curDone = item, done
+		w := cw.w
 		cw.mu.Unlock()
 
 		var err error
-		if cw.w != nil && len(item.payload) > 0 {
-			_, err = cw.w.Write(item.payload)
+		if w != nil && len(item.payload) > 0 {
+			_, err = w.Write(item.payload)
 		}
+		cw.mu.Lock()
+		cw.cur, cw.curDone = nil, nil
+		cw.mu.Unlock()
+		close(done)
 		for _, ch := range item.waiters {
 			ch <- err
 		}
@@ -129,6 +146,16 @@ func (cw *ControlWriter) SubmitReliable(payload []byte) <-chan error {
 	return cw.submitTouch(0, 0, 0, false, payload)
 }
 
+// noPointer tags a caller write that is not a touch: it belongs to its
+// client's attachment (Retire drops it) but is no MOVE coalescing boundary.
+const noPointer int64 = math.MinInt64
+
+// SubmitClientReliable enqueues an ordered, reliable non-touch control
+// message (key, text, scroll, back) owned by clientID's attachment.
+func (cw *ControlWriter) SubmitClientReliable(clientID uint64, payload []byte) <-chan error {
+	return cw.submitTouch(clientID, noPointer, 0, false, payload)
+}
+
 // EnqueueReliable submits an ordered, reliable control message and blocks until
 // it has been written to the scrcpy control socket (or fails/closes).
 func (cw *ControlWriter) EnqueueReliable(payload []byte) error {
@@ -148,6 +175,11 @@ func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint
 		err := cw.closedErrLocked()
 		cw.mu.Unlock()
 		ch <- err
+		return false, ch
+	}
+	if _, gone := cw.retired[clientID]; gone && clientID != 0 {
+		cw.mu.Unlock()
+		ch <- errAttachmentRetired
 		return false, ch
 	}
 	if isMove {
@@ -177,6 +209,55 @@ func (cw *ControlWriter) submitItem(clientID uint64, pointerID int64, epoch uint
 	cw.cond.Signal()
 	cw.mu.Unlock()
 	return coalesced, ch
+}
+
+// errAttachmentRetired answers a write of an attachment that has ended.
+var errAttachmentRetired = envelope.New(envelope.CodeSuperseded, "screen attachment ended")
+
+// Retire ends clientID's attachment at the device writer (v0.9.0 spec §11):
+// its queued writes are dropped and answered errAttachmentRetired, later
+// writes for it are refused, and a write of it in progress is joined for up
+// to bound. settled is false when that write is still blocked after bound:
+// the control socket is wedged and the capture must not be reattached.
+// Client handle 0 (host-originated writes) is never retired.
+func (cw *ControlWriter) Retire(clientID uint64, bound time.Duration) (settled bool) {
+	if clientID == 0 {
+		return true
+	}
+	cw.mu.Lock()
+	cw.retired[clientID] = struct{}{}
+	var dropped []chan error
+	kept := cw.queue[:0]
+	for _, it := range cw.queue {
+		if it.clientID == clientID {
+			dropped = append(dropped, it.waiters...)
+			continue
+		}
+		kept = append(kept, it)
+	}
+	for i := len(kept); i < len(cw.queue); i++ {
+		cw.queue[i] = nil
+	}
+	cw.queue = kept
+	var inflight chan struct{}
+	if cw.cur != nil && cw.cur.clientID == clientID {
+		inflight = cw.curDone
+	}
+	cw.mu.Unlock()
+	for _, ch := range dropped {
+		ch <- errAttachmentRetired
+	}
+	if inflight == nil {
+		return true
+	}
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	select {
+	case <-inflight:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // SubmitMove synchronously enqueues a touch MOVE event for

@@ -632,7 +632,14 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	p.subMu.Lock()
 	cid := p.clientID
 	p.subMu.Unlock()
+	wedged := false
 	if cid != 0 {
+		// Retire this attachment at the device writer before anything else:
+		// none of its queued inputs may reach the device after the lane is
+		// gone, and a reattach must not race a write still in progress. A
+		// write that cannot settle within the bound means a wedged control
+		// socket: the capture is closed rather than parked (spec §11).
+		wedged = !sess.retireClient(cid, attachRetireBound)
 		// Bound input release identically to CloseWithReason so a wedged ADB
 		// control stream can never hang Owner Stop or teardown.
 		relDone := make(chan struct{})
@@ -652,6 +659,6 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	p.endMu.Lock()
 	code := p.endCode
 	p.endMu.Unlock()
-	lost = !sessionEnded(sess) && !p.budgetHit.Load() && !p.subFailed.Load()
+	lost = !wedged && !sessionEnded(sess) && !p.budgetHit.Load() && !p.subFailed.Load()
 	return code, lost
 }

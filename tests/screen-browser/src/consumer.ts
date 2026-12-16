@@ -330,6 +330,17 @@ class ReferenceScreenConsumer {
   #carrierStatus: StatusMessage | null = null;
   /** Input is held from a reconnect until the new generation renders an IDR. */
   #inputHeld = false;
+  /**
+   * Whether the current stream generation has a frame on screen. Each
+   * generation decodes on its own decoder, so a draw by the current decoder
+   * is by construction a frame of the current generation, starting from its
+   * IDR (never a frame still queued from the previous one).
+   */
+  #genRendered = true;
+  #decoderGen = 0;
+  /** Frames rendered by the decoders of earlier generations. */
+  #framesBase = 0;
+  #renderer!: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer;
   #streamGenChanges = 0;
   #interruptedAcks = 0;
   #errors: string[] = [];
@@ -394,11 +405,8 @@ class ReferenceScreenConsumer {
       renderer = new BitmapVideoFrameRenderer(canvas);
     }
 
-    this.#decoder = new WebCodecsVideoDecoder({
-      codec: CODEC_H264,
-      renderer,
-    });
-    this.#writer = this.#decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>;
+    this.#renderer = renderer;
+    [this.#decoder, this.#writer] = this.#newDecoder();
 
     this.#bindPointerInput(this.#displayEl);
     this.#startFrameObserver();
@@ -445,7 +453,7 @@ class ReferenceScreenConsumer {
       rendererKind: this.#rendererKind,
       hello: this.#hello,
       videoPackets: this.#videoPackets,
-      decodedFrames: this.#decoder.framesRendered,
+      decodedFrames: this.#framesBase + this.#decoder.framesRendered,
       videoFrameCallbacks: this.#videoFrameCallbacks,
       rafCallbacks: this.#rafCallbacks,
       echoRttMs: this.#echoRttMs,
@@ -697,7 +705,7 @@ class ReferenceScreenConsumer {
 
     const onRaf = (now: number) => {
       if (this.#closed) return;
-      if (this.#decoder.framesRendered > 0) {
+      if (this.#framesBase + this.#decoder.framesRendered > 0) {
         this.#rafCallbacks++;
         this.#onPresentedFrame(now, null, false);
       }
@@ -811,6 +819,10 @@ class ReferenceScreenConsumer {
       this.#feedState.configuredEpoch = 0;
       this.#feedState.configuredParams = null;
       this.#feedState.awaitingKeyframe = true;
+      this.#framesBase += this.#decoder.framesRendered;
+      this.#decoder.dispose();
+      [this.#decoder, this.#writer] = this.#newDecoder();
+      this.#genRendered = false;
       this.#pacer = new CreditPacer(() => performance.now());
       this.#resetInputState?.();
       this.#inputHeld = true;
@@ -853,10 +865,48 @@ class ReferenceScreenConsumer {
     this.#videoPackets++;
     this.#pacer.noteReceived(frame.seq);
     this.#flushStandaloneCredit();
-    feedVideoFrameToWebCodecs(frame, this.#feedState, this.#writer, (msg) =>
-      this.#recordError(msg),
-    );
-    if (this.#inputHeld && !this.#feedState.awaitingKeyframe && this.#carrierStatus?.state !== "reconnecting") {
+    const writer = this.#writer;
+    feedVideoFrameToWebCodecs(frame, this.#feedState, writer, (msg) => {
+      // A write still pending on a retired generation's decoder fails
+      // when that decoder is disposed: not an error of this page.
+      if (writer === this.#writer) this.#recordError(msg);
+    });
+  }
+
+  /** A decoder bound to the next generation, drawing through the shared renderer. */
+  #newDecoder(): [WebCodecsVideoDecoder, WritableStreamDefaultWriter<unknown>] {
+    const gen = ++this.#decoderGen;
+    const inner = this.#renderer;
+    const decoder = new WebCodecsVideoDecoder({
+      codec: CODEC_H264,
+      renderer: {
+        setSize: (width: number, height: number) => {
+          if (gen === this.#decoderGen) inner.setSize(width, height);
+        },
+        draw: async (frame: globalThis.VideoFrame) => {
+          if (gen !== this.#decoderGen) return;
+          await inner.draw(frame);
+          this.#onDrawn(gen);
+        },
+      },
+    });
+    return [decoder, decoder.writable.getWriter() as WritableStreamDefaultWriter<unknown>];
+  }
+
+  /**
+   * A frame of decoder generation `gen` was drawn. Input held across a
+   * reconnect is released only once the current generation has a frame on
+   * screen and the carrier is live.
+   */
+  #onDrawn(gen: number): void {
+    if (gen !== this.#decoderGen) return;
+    this.#genRendered = true;
+    this.#maybeReleaseInput();
+  }
+
+  #maybeReleaseInput(): void {
+    const st = this.#carrierStatus?.state;
+    if (this.#inputHeld && this.#genRendered && (st === undefined || st === "live")) {
       this.#inputHeld = false;
       this.#scheduleStatusUpdate();
     }
@@ -870,8 +920,8 @@ class ReferenceScreenConsumer {
       // until the next generation is live.
       this.#resetInputState?.();
       this.#inputHeld = true;
-    } else if (!this.#feedState.awaitingKeyframe) {
-      this.#inputHeld = false;
+    } else {
+      this.#maybeReleaseInput();
     }
     this.#flushStatusNow();
   }

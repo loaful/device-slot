@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -79,6 +80,8 @@ type RemoteProxy struct {
 	laneReady  chan struct{} // closed when a lane is installed after a suspend
 	interrupts uint64
 
+	beforeResume atomic.Pointer[func()] // test hook, unset in production
+
 	muxMu       sync.Mutex
 	nextReq     uint64
 	waits       map[uint64]proxyWait
@@ -86,7 +89,7 @@ type RemoteProxy struct {
 	shotFrames  chan RawRecord
 	shotDone    chan AckMessage
 	shotQueueMu sync.Mutex
-	streamSubs  map[chan RawRecord]struct{}
+	streamSubs  map[*proxyLocal]struct{} // locals that stream video
 	locals      map[*proxyLocal]struct{}
 }
 
@@ -103,16 +106,97 @@ type proxyLocal struct {
 	mu      sync.Mutex
 	epoch   uint32 // geometry epoch of the last Hello written
 	gen     uint64 // stream generation of the last Hello written
-	// sub is the connection's stream queue while it streams (guarded by
-	// RemoteProxy.muxMu): records that must stay ordered with its video
-	// (Hello, Status) go through it.
-	sub chan RawRecord
+	// out is the connection's one ordered queue for Hello, Status, End and
+	// video, drained by its own writer: delivering to it never waits on
+	// this or any other socket. Producers hold RemoteProxy.muxMu.
+	out      chan RawRecord
+	failOnce sync.Once
 }
 
-func (l *proxyLocal) view() (uint32, uint64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.epoch, l.gen
+// proxyLocalQueueCap holds a full credit window of video plus room for the
+// control records ordered with it.
+const proxyLocalQueueCap = maxCreditWindow + 16
+
+func newProxyLocal(conn net.Conn) *proxyLocal {
+	return &proxyLocal{conn: conn, out: make(chan RawRecord, proxyLocalQueueCap)}
+}
+
+// fail closes a connection that cannot keep up, alone: its reader and
+// writer end, every other connection is untouched.
+func (l *proxyLocal) fail() {
+	l.failOnce.Do(func() { _ = l.conn.Close() })
+}
+
+// enqueueLocked queues a non-video record for l in order with its video
+// (muxMu held). A full queue first evicts its queued video (the client is
+// saturated: its media drops, a resync follows); a queue still full of
+// control records fails l alone. evicted reports dropped video.
+func (l *proxyLocal) enqueueLocked(rec RawRecord) (evicted bool) {
+	select {
+	case l.out <- rec:
+		return false
+	default:
+	}
+	evicted = evictQueuedVideo(l.out)
+	select {
+	case l.out <- rec:
+	default:
+		l.fail()
+	}
+	return evicted
+}
+
+// evictQueuedVideo drops the video queued in ch and keeps every other record
+// in order (callers hold muxMu, so nothing else is queued meanwhile).
+func evictQueuedVideo(ch chan RawRecord) (dropped bool) {
+	var kept []RawRecord
+	for {
+		select {
+		case r := <-ch:
+			if r.Type == RecordVideo {
+				dropped = true
+				continue
+			}
+			kept = append(kept, r)
+			continue
+		default:
+		}
+		break
+	}
+	for _, r := range kept {
+		ch <- r
+	}
+	return dropped
+}
+
+// runProxyLocalWriter writes l's queue to its socket until the connection
+// ends, a write fails, or an End is written.
+func runProxyLocalWriter(l *proxyLocal, ctx context.Context, cancel context.CancelFunc) {
+	for {
+		select {
+		case r := <-l.out:
+			if writeConnRaw(&l.writeMu, l.conn, r) != nil {
+				cancel()
+				return
+			}
+			switch r.Type {
+			case RecordHello:
+				var h HelloMessage
+				if DecodeJSONRecord(r.Body, &h) == nil {
+					g, _ := ParseStreamGen(h.StreamGen)
+					l.mu.Lock()
+					l.epoch, l.gen = h.Epoch, g
+					l.mu.Unlock()
+				}
+			case RecordEnd:
+				cancel()
+				_ = l.conn.Close()
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // StartRemoteProxy binds `0600` AF_UNIX `screen.sock` and serves local clients.
@@ -136,7 +220,7 @@ func StartRemoteProxy(cfg RemoteProxyConfig) (*RemoteProxy, error) {
 		cfg:            cfg,
 		nowFn:          nowFn,
 		waits:          map[uint64]proxyWait{},
-		streamSubs:     map[chan RawRecord]struct{}{},
+		streamSubs:     map[*proxyLocal]struct{}{},
 		locals:         map[*proxyLocal]struct{}{},
 	}
 	p.wg.Add(2)
@@ -310,6 +394,12 @@ func writeProxyRemoteInput(p *RemoteProxy, lane *tunnel.ScreenLane, typ RecordTy
 	return err
 }
 
+func (p *RemoteProxy) isCurrentLane(lane *tunnel.ScreenLane) bool {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	return p.lane == lane
+}
+
 func (p *RemoteProxy) laneGen(lane *tunnel.ScreenLane) string {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
@@ -398,7 +488,9 @@ func failProxyWaits(p *RemoteProxy, end *EndMessage) {
 		delete(p.waits, k)
 	}
 	if p.shotDone != nil {
-		code, msg := envelope.CodeSlotOffline, "screen lane reconnecting"
+		// A shot cut by a lane loss is retried by the caller after the
+		// next Hello (docs/screen-wire.md §4.8).
+		code, msg := envelope.CodeSuperseded, "screen lane reconnecting"
 		if end != nil {
 			code, msg = end.Code, end.Message
 		}
@@ -440,11 +532,8 @@ func closeProxyRemoteLane(p *RemoteProxy, end *EndMessage) {
 
 	failProxyWaits(p, end)
 	p.muxMu.Lock()
-	for ch := range p.streamSubs {
-		select {
-		case ch <- endRec:
-		default:
-		}
+	for l := range p.streamSubs {
+		l.enqueueLocked(endRec)
 	}
 	p.muxMu.Unlock()
 }
@@ -502,46 +591,49 @@ func broadcastProxyStatus(p *RemoteProxy, st StatusMessage) {
 	deliverProxyLocals(p, RawRecord{Type: RecordStatus, Body: raw}, nil)
 }
 
-// deliverProxyLocals hands rec to every local connection in order with its
-// video: through its stream queue while it streams, else written directly.
-// before, when non-nil, runs for each connection first (under no lock).
+// deliverProxyLocals queues rec for every local connection, in order with
+// its video; it never waits on a socket. before, when non-nil, runs for each
+// connection first (muxMu held). A connection whose queued video had to be
+// evicted is resynced from the next keyframe.
 func deliverProxyLocals(p *RemoteProxy, rec RawRecord, before func(*proxyLocal)) {
 	p.muxMu.Lock()
-	var direct []*proxyLocal
+	evicted := false
 	for l := range p.locals {
 		if before != nil {
 			before(l)
 		}
-		if l.sub != nil {
-			select {
-			case l.sub <- rec:
-				continue
-			default:
-			}
+		if l.enqueueLocked(rec) {
+			evicted = true
 		}
-		direct = append(direct, l)
 	}
 	p.muxMu.Unlock()
-	for _, l := range direct {
-		_ = writeConnRaw(&l.writeMu, l.conn, rec)
+	if evicted {
+		markProxyResync(p)
+	}
+}
+
+// markProxyResync asks the current lane for a fresh keyframe after video was
+// dropped for a local connection.
+func markProxyResync(p *RemoteProxy) {
+	p.laneMu.Lock()
+	lane := p.lane
+	if lane != nil && p.remoteStream {
+		p.resyncPending = true
+	}
+	p.laneMu.Unlock()
+	if lane != nil {
+		go tryProxyResync(p, lane)
 	}
 }
 
 // drainProxyStreams discards video still queued for the local connections
 // when a lane is lost: frames of the ended attachment must never be written
-// after the next Hello.
+// after the next Hello. Queued control records stay.
 func drainProxyStreams(p *RemoteProxy) {
 	p.muxMu.Lock()
 	defer p.muxMu.Unlock()
-	for ch := range p.streamSubs {
-		for {
-			select {
-			case <-ch:
-				continue
-			default:
-			}
-			break
-		}
+	for l := range p.streamSubs {
+		evictQueuedVideo(l.out)
 	}
 }
 
@@ -571,11 +663,16 @@ func runProxyReconnect(p *RemoteProxy) {
 			}
 		}
 		p.openMu.Lock()
-		_, hello, err := openProxyRemoteLane(p, p.ctx)
+		lane, hello, err := openProxyRemoteLane(p, p.ctx)
 		p.openMu.Unlock()
 		if err == nil {
-			resumeProxyLocals(p, hello)
-			return
+			if resumeProxyLocals(p, lane, hello) {
+				return
+			}
+			// The replacement died before it was published: its reader
+			// detached it while the proxy was still suspended, so this loop
+			// is still the one that reopens.
+			err = &proxyOpenError{err: envelope.New(envelope.CodeSlotOffline, "replacement screen lane lost")}
 		}
 		if p.ctx.Err() != nil {
 			return
@@ -593,10 +690,16 @@ func runProxyReconnect(p *RemoteProxy) {
 	}
 }
 
-// resumeProxyLocals finishes a reconnect: every local connection gets the
-// new Hello (new stream generation), streaming resumes from a fresh IDR,
-// and the status turns live once the first keyframe is delivered.
-func resumeProxyLocals(p *RemoteProxy, hello HelloMessage) {
+// resumeProxyLocals finishes a reconnect onto lane: every local connection
+// gets the new Hello (new stream generation), streaming resumes from a fresh
+// IDR, and the status turns live once the first keyframe is delivered. It
+// publishes the end of the suspend only while lane is still the installed
+// one and reports whether it did; otherwise the lane died first and the
+// caller's reconnect loop goes on.
+func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessage) bool {
+	if fn := p.beforeResume.Load(); fn != nil {
+		(*fn)()
+	}
 	gen, _ := ParseStreamGen(hello.StreamGen)
 	raw, _ := json.Marshal(hello)
 	streaming := false
@@ -604,21 +707,25 @@ func resumeProxyLocals(p *RemoteProxy, hello HelloMessage) {
 		l.mu.Lock()
 		l.epoch, l.gen = hello.Epoch, gen
 		l.mu.Unlock()
-		if l.sub != nil {
+		if _, ok := p.streamSubs[l]; ok {
 			streaming = true
 		}
 	})
 
 	p.laneWriteMu.Lock()
 	p.laneMu.Lock()
-	lane := p.lane
+	if p.lane != lane || !p.suspended {
+		p.laneMu.Unlock()
+		p.laneWriteMu.Unlock()
+		return false
+	}
 	ready := p.laneReady
 	p.suspended, p.laneReady = false, nil
-	if streaming && lane != nil {
+	if streaming {
 		p.remoteStream, p.awaitLive = true, true
 	}
 	p.laneMu.Unlock()
-	if streaming && lane != nil {
+	if streaming {
 		if raw, err := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stream", Fresh: true, StreamGen: hello.StreamGen}); err == nil {
 			_, _ = lane.Input.Write(raw)
 		}
@@ -630,6 +737,7 @@ func resumeProxyLocals(p *RemoteProxy, hello HelloMessage) {
 	if !streaming {
 		broadcastProxyStatus(p, StatusMessage{State: StatusLive, Path: p.linkPath(), Reason: StatusReasonRecovered})
 	}
+	return true
 }
 
 func dispatchProxyAck(p *RemoteProxy, ack AckMessage) {
@@ -672,12 +780,14 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 		switch rec.Type {
 		case RecordHello:
 			var h HelloMessage
-			if DecodeJSONRecord(rec.Body, &h) == nil {
-				p.laneMu.Lock()
-				if p.lane == lane {
-					p.hello = h
-				}
-				p.laneMu.Unlock()
+			p.laneMu.Lock()
+			current := p.lane == lane
+			if current && DecodeJSONRecord(rec.Body, &h) == nil {
+				p.hello = h
+			}
+			p.laneMu.Unlock()
+			if !current {
+				return
 			}
 			if videoStream {
 				fanoutProxyStreamRecord(p, rec)
@@ -703,6 +813,9 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 					}
 				}
 				continue
+			}
+			if !p.isCurrentLane(lane) {
+				return
 			}
 			delivered, dropped := fanoutProxyStreamRecord(p, rec)
 			if dropped {
@@ -746,6 +859,11 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			}
 
 		case RecordEnd:
+			if !p.isCurrentLane(lane) {
+				// An End of a lane already replaced never ends the
+				// newer attachment.
+				return
+			}
 			var end EndMessage
 			_ = DecodeJSONRecord(rec.Body, &end)
 			if end.Code == envelope.CodeScreenBudgetExhausted {
@@ -759,9 +877,17 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 
 func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord) (delivered, dropped bool) {
 	p.muxMu.Lock()
-	for ch := range p.streamSubs {
+	for l := range p.streamSubs {
+		if rec.Type != RecordVideo {
+			// A mid-stream Hello is never dropped with the media.
+			if l.enqueueLocked(rec) {
+				dropped = true
+			}
+			delivered = true
+			continue
+		}
 		select {
-		case ch <- rec:
+		case l.out <- rec:
 			delivered = true
 		default:
 			dropped = true
@@ -842,8 +968,6 @@ const (
 	// proxyAckDrainTimeout bounds how long a closing connection keeps
 	// delivering acks for requests already written to the lane.
 	proxyAckDrainTimeout = 5 * time.Second
-	// proxyShotWait bounds how long a shot waits for a reconnecting lane.
-	proxyShotWait = 10 * time.Second
 )
 
 type proxyItemKind uint8
@@ -1111,20 +1235,27 @@ func syncProxyHello(p *RemoteProxy, l *proxyLocal) {
 	}
 }
 
-// itemGen is the stream generation a local record belongs to: the one it
-// echoes, or the connection's current one when it echoes none. A malformed
-// echo is stale (0).
-func itemGen(echoed string, l *proxyLocal) uint64 {
+// localGen parses the stream_gen a local record echoes. A remote lease's
+// screen.sock requires it on every lane-scoped record (ok false when
+// absent); a malformed one is stale (0).
+func localGen(echoed string) (gen uint64, ok bool) {
 	if echoed == "" {
-		_, gen := l.view()
-		return gen
+		return 0, false
 	}
-	g, ok := ParseStreamGen(echoed)
-	if !ok {
-		return 0
+	g, valid := ParseStreamGen(echoed)
+	if !valid {
+		return 0, true
 	}
-	return g
+	return g, true
 }
+
+func (p *RemoteProxy) currentGen() uint64 {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	return p.streamGen
+}
+
+const errNoStreamGen = "stream_gen is required on this screen.sock"
 
 func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 	_, hello, err := ensureProxyRemoteLane(p, p.ctx)
@@ -1145,23 +1276,35 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 		return
 	}
 	gen, _ := ParseStreamGen(hello.StreamGen)
-	l := &proxyLocal{conn: conn, epoch: hello.Epoch, gen: gen}
-	if writeConnJSON(&l.writeMu, conn, RecordHello, hello) != nil {
-		return
+	l := newProxyLocal(conn)
+	l.epoch, l.gen = hello.Epoch, gen
+	helloRaw, _ := json.Marshal(hello)
+	l.out <- RawRecord{Type: RecordHello, Body: helloRaw}
+	if suspended {
+		if raw, err := json.Marshal(StatusMessage{State: StatusReconnecting, Path: p.linkPath(), Reason: StatusReasonLaneLost}); err == nil {
+			l.out <- RawRecord{Type: RecordStatus, Body: raw}
+		}
 	}
+	connCtx, connCancel := context.WithCancel(p.ctx)
+	defer connCancel()
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		runProxyLocalWriter(l, connCtx, connCancel)
+	}()
 	p.muxMu.Lock()
 	p.locals[l] = struct{}{}
 	p.muxMu.Unlock()
 	defer func() {
 		p.muxMu.Lock()
 		delete(p.locals, l)
+		delete(p.streamSubs, l)
 		p.muxMu.Unlock()
+		connCancel()
+		<-writerDone
 	}()
-	if suspended {
-		_ = writeConnJSON(&l.writeMu, conn, RecordStatus, StatusMessage{State: StatusReconnecting, Path: p.linkPath(), Reason: StatusReasonLaneLost})
-	}
-	connCtx, connCancel := context.WithCancel(p.ctx)
-	defer connCancel()
+	stopCtx := context.AfterFunc(connCtx, func() { _ = conn.SetReadDeadline(time.Unix(1, 0)) })
+	defer stopCtx()
 
 	// Inputs and echoes never wait for a WAN round trip on this reader: the
 	// sender writes them to the lane in order and the responder returns their
@@ -1181,21 +1324,15 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 	}()
 
 	var (
-		localSub chan RawRecord
-		subDone  chan struct{}
-		hadInput bool
+		streaming bool
+		hadInput  bool
 	)
 	stopSub := func() {
-		if localSub != nil {
+		if streaming {
 			p.muxMu.Lock()
-			delete(p.streamSubs, localSub)
-			if l.sub == localSub {
-				l.sub = nil
-			}
-			close(localSub)
+			delete(p.streamSubs, l)
 			p.muxMu.Unlock()
-			<-subDone
-			localSub, subDone = nil, nil
+			streaming = false
 
 			// Re-check watcher count AFTER draining under laneWriteMu -> laneMu -> muxMu
 			// so a newly joined watcher cannot be killed by a stale stop_stream and a
@@ -1263,22 +1400,35 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			}
 			switch ctrl.Op {
 			case "echo":
-				if queue.push(connCtx, proxyItem{kind: proxyItemEcho, origID: ctrl.Nonce, gen: itemGen(ctrl.StreamGen, l)}) != nil {
+				gen, ok := localGen(ctrl.StreamGen)
+				if !ok {
+					writeConnAckErr(&l.writeMu, conn, envelope.CodeInvalidInput, errNoStreamGen)
+					continue
+				}
+				if queue.push(connCtx, proxyItem{kind: proxyItemEcho, origID: ctrl.Nonce, gen: gen}) != nil {
 					return
 				}
 
 			case "stream":
+				gen, ok := localGen(ctrl.StreamGen)
+				if !ok {
+					writeConnAckErr(&l.writeMu, conn, envelope.CodeInvalidInput, errNoStreamGen)
+					continue
+				}
+				if gen != p.currentGen() {
+					// A stale stream request never touches the current
+					// attachment's subscription (spec §11).
+					continue
+				}
 				stopSub()
-				sub := make(chan RawRecord, maxCreditWindow+8)
-				done := make(chan struct{})
 				// Register watcher and emit stream control atomically under
 				// laneWriteMu -> laneMu -> muxMu so stop_stream cannot reorder past it.
 				p.laneWriteMu.Lock()
 				p.laneMu.Lock()
 				p.muxMu.Lock()
-				p.streamSubs[sub] = struct{}{}
-				l.sub = sub
+				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()
+				streaming = true
 				curLane := p.lane
 				alreadyStreaming := p.remoteStream
 				genStr := FormatStreamGen(p.streamGen)
@@ -1296,41 +1446,8 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				}
 				p.laneWriteMu.Unlock()
 
-				localSub, subDone = sub, done
-				go func() {
-					defer close(done)
-					for {
-						select {
-						case r, ok := <-sub:
-							if !ok {
-								return
-							}
-							if writeConnRaw(&l.writeMu, conn, r) != nil {
-								connCancel()
-								return
-							}
-							if r.Type == RecordHello {
-								var h HelloMessage
-								if DecodeJSONRecord(r.Body, &h) == nil {
-									g, _ := ParseStreamGen(h.StreamGen)
-									l.mu.Lock()
-									l.epoch, l.gen = h.Epoch, g
-									l.mu.Unlock()
-								}
-							}
-							if r.Type == RecordEnd {
-								connCancel()
-								_ = conn.Close()
-								return
-							}
-						case <-connCtx.Done():
-							return
-						}
-					}
-				}()
-
 			case "credit":
-				if ctrl.RTTMs > 0 && lane != nil && itemGen(ctrl.StreamGen, l) == laneGenOf(p, lane) {
+				if gen, ok := localGen(ctrl.StreamGen); ok && ctrl.RTTMs > 0 && lane != nil && gen == laneGenOf(p, lane) {
 					var seq uint64
 					p.laneMu.Lock()
 					if p.pacer != nil {
@@ -1342,11 +1459,15 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				}
 
 			case "shot":
-				if lane == nil {
-					lane = waitProxyLane(p, connCtx)
+				gen, ok := localGen(ctrl.StreamGen)
+				if !ok {
+					writeConnEndErr(&l.writeMu, conn, envelope.CodeInvalidInput, errNoStreamGen)
+					return
 				}
-				if lane == nil {
-					writeConnEndErr(&l.writeMu, conn, envelope.CodeSlotOffline, "screen lane reconnecting")
+				// A shot is never held across a lane gap: it fails at once,
+				// retryable after the next Hello (spec §11).
+				if lane == nil || gen != laneGenOf(p, lane) {
+					writeConnEndErr(&l.writeMu, conn, envelope.CodeSuperseded, "screen lane reconnecting; retry after the next hello")
 					return
 				}
 				if err := handleProxyRemoteShot(p, connCtx, lane, ctrl.Fresh, &l.writeMu, conn); err != nil {
@@ -1368,8 +1489,13 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				writeConnAckErr(&l.writeMu, conn, envelope.CodeInvalidInput, "malformed input record")
 				continue
 			}
+			gen, ok := localGen(in.StreamGen)
+			if !ok {
+				_ = writeConnJSON(&l.writeMu, conn, RecordAck, AckMessage{ID: in.ID, OK: false, Code: envelope.CodeInvalidInput, Message: errNoStreamGen})
+				continue
+			}
 			hadInput = true
-			if queue.push(connCtx, proxyItem{kind: proxyItemInput, origID: in.ID, in: in, gen: itemGen(in.StreamGen, l)}) != nil {
+			if queue.push(connCtx, proxyItem{kind: proxyItemInput, origID: in.ID, in: in, gen: gen}) != nil {
 				return
 			}
 
@@ -1386,26 +1512,6 @@ func laneGenOf(p *RemoteProxy, lane *tunnel.ScreenLane) uint64 {
 		return 0
 	}
 	return p.streamGen
-}
-
-// waitProxyLane waits, bounded, for a reconnecting lane to come back.
-func waitProxyLane(p *RemoteProxy, ctx context.Context) *tunnel.ScreenLane {
-	p.laneMu.Lock()
-	ready := p.laneReady
-	lane := p.lane
-	p.laneMu.Unlock()
-	if lane != nil || ready == nil {
-		return lane
-	}
-	t := time.NewTimer(proxyShotWait)
-	defer t.Stop()
-	select {
-	case <-ready:
-	case <-t.C:
-	case <-ctx.Done():
-	}
-	lane, _ = p.currentLane()
-	return lane
 }
 
 func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, lane *tunnel.ScreenLane, fresh bool, writeMu *sync.Mutex, conn net.Conn) error {

@@ -752,6 +752,19 @@ func (s *Session) Unsubscribe(sub *Subscriber) {
 	}
 }
 
+// attachRetireBound bounds how long a lost lane's teardown waits for a device
+// write of its attachment that is already in progress.
+const attachRetireBound = 200 * time.Millisecond
+
+// retireClient ends clientID's attachment at the device writer: see
+// ControlWriter.Retire.
+func (s *Session) retireClient(clientID uint64, bound time.Duration) bool {
+	if s.ctrlWriter == nil {
+		return true
+	}
+	return s.ctrlWriter.Retire(clientID, bound)
+}
+
 // ReleaseClientInputs releases any pressed pointers and keys held by clientID
 // while the lease generation is still active (used for input-only connections).
 func (s *Session) ReleaseClientInputs(clientID uint64) {
@@ -815,9 +828,9 @@ func (s *Session) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) 
 		resCh = s.ctrlWriter.SubmitTouchReliable(clientID, msg.PointerID, msg.Epoch, payload)
 	case opcode == ScrcpyTypeInjectKeycode:
 		s.ctrlWriter.TrackKey(clientID, keyAct, msg.Keycode, msg.MetaState)
-		resCh = s.ctrlWriter.SubmitReliable(payload)
+		resCh = s.ctrlWriter.SubmitClientReliable(clientID, payload)
 	default:
-		resCh = s.ctrlWriter.SubmitReliable(payload)
+		resCh = s.ctrlWriter.SubmitClientReliable(clientID, payload)
 	}
 	s.inputMu.Unlock()
 

@@ -205,6 +205,14 @@ func NewCreditPacer(now func() time.Time) *CreditPacer {
 	return &CreditPacer{now: now}
 }
 
+// Reset forgets every received and credited seq: a new stream generation
+// counts credits afresh (docs/screen-wire.md §6).
+func (p *CreditPacer) Reset() {
+	p.mu.Lock()
+	p.receivedSeq, p.lastSentSeq = 0, 0
+	p.mu.Unlock()
+}
+
 // NoteReceived records a received video frame sequence number.
 func (p *CreditPacer) NoteReceived(seq uint64) {
 	p.mu.Lock()

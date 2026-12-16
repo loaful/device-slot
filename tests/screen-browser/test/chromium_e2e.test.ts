@@ -807,9 +807,46 @@ test(
       assert.equal(touchesSince(mark)[0]!.action, 0);
       mark = h.events.length;
 
+      // Withhold every decode of the new generation: input must stay held
+      // while its IDR is not on screen, even once the carrier reports live.
+      await page.evaluate(() => {
+        const w = window as unknown as { __decodeHeld: unknown[][]; __holding: boolean };
+        w.__decodeHeld = [];
+        w.__holding = true;
+        const proto = VideoDecoder.prototype;
+        const decode = proto.decode;
+        proto.decode = function (this: VideoDecoder, ...args: Parameters<VideoDecoder["decode"]>) {
+          if (w.__holding && window.__dsScreen!.getState().streamGen === "2") {
+            w.__decodeHeld.push([this, ...args]);
+            return;
+          }
+          return decode.apply(this, args);
+        };
+        (window as unknown as { __releaseDecode: () => void }).__releaseDecode = () => {
+          w.__holding = false;
+          for (const [dec, ...args] of w.__decodeHeld) {
+            decode.apply(dec as VideoDecoder, args as Parameters<VideoDecoder["decode"]>);
+          }
+          w.__decodeHeld = [];
+        };
+      });
+
       fs.writeFileSync(cutFile, "");
       await waitUntil("lane cut report", () => h.cuts.length >= 1, 15_000);
       assert.deepEqual(h.cuts[0], { cut: 1, starts: 1, resumes: 1, instances: 1, lanes: 2 });
+      await page.waitForFunction(
+        () => {
+          const st = window.__dsScreen!.getState();
+          const held = (window as unknown as { __decodeHeld: unknown[] }).__decodeHeld.length;
+          return st.streamGen === "2" && st.carrierStatus?.state === "live" && held > 0;
+        },
+        null,
+        { timeout: 15_000 },
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      const live = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(live.inputHeld, true, "input released before the new generation's IDR was on screen");
+      await page.evaluate(() => (window as unknown as { __releaseDecode: () => void }).__releaseDecode());
       await page.waitForFunction(
         () => {
           const st = window.__dsScreen!.getState();

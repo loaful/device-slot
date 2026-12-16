@@ -14,6 +14,7 @@ import (
 // Client speaks `device-slot-screen/1` over a local per-lease `screen.sock`.
 type Client struct {
 	conn    net.Conn
+	genMu   sync.Mutex
 	hello   HelloMessage
 	writeMu sync.Mutex
 	nextID  uint64
@@ -78,8 +79,31 @@ func Dial(ctx context.Context, sockPath string) (*Client, error) {
 	}, nil
 }
 
-// Hello returns the initial HelloMessage received on connect.
-func (c *Client) Hello() HelloMessage { return c.hello }
+// Hello returns the latest HelloMessage received.
+func (c *Client) Hello() HelloMessage {
+	c.genMu.Lock()
+	defer c.genMu.Unlock()
+	return c.hello
+}
+
+// noteHello records a Hello; a new stream generation resets the credit pacer.
+func (c *Client) noteHello(h HelloMessage) {
+	c.genMu.Lock()
+	changed := h.StreamGen != c.hello.StreamGen
+	c.hello = h
+	c.genMu.Unlock()
+	if changed {
+		c.pacer.Reset()
+	}
+}
+
+// streamGen is the generation every lane-scoped record echoes: the latest
+// Hello's (docs/screen-wire.md §4.4).
+func (c *Client) streamGen() string {
+	c.genMu.Lock()
+	defer c.genMu.Unlock()
+	return c.hello.StreamGen
+}
 
 // Close closes the underlying Unix socket connection.
 func (c *Client) Close() error {
@@ -107,7 +131,7 @@ func (c *Client) SendInput(ctx context.Context, msg InputMessage) (AckMessage, e
 		msg.CreditSeq = c.pacer.TakePiggyback()
 	}
 	if msg.StreamGen == "" {
-		msg.StreamGen = c.hello.StreamGen
+		msg.StreamGen = c.streamGen()
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.conn.SetDeadline(dl)
@@ -128,7 +152,7 @@ func (c *Client) SendInput(ctx context.Context, msg InputMessage) (AckMessage, e
 		case RecordHello:
 			var h HelloMessage
 			if DecodeJSONRecord(rec.Body, &h) == nil {
-				c.hello = h
+				c.noteHello(h)
 			}
 		case RecordAck:
 			var ack AckMessage
@@ -166,7 +190,7 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 		_ = c.conn.SetDeadline(dl)
 		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 	}
-	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "echo", Nonce: nonce})
+	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "echo", Nonce: nonce, StreamGen: c.streamGen()})
 	c.writeMu.Unlock()
 	if err != nil {
 		return 0, envelope.New(envelope.CodeInternal, "write screen echo: %v", err)
@@ -179,7 +203,7 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 		if rec.Type == RecordHello {
 			var h HelloMessage
 			if DecodeJSONRecord(rec.Body, &h) == nil {
-				c.hello = h
+				c.noteHello(h)
 			}
 		} else if rec.Type == RecordAck {
 			var ack AckMessage
@@ -221,18 +245,19 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 		_ = c.conn.SetDeadline(dl)
 		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 	}
-	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "shot", Fresh: fresh})
+	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "shot", Fresh: fresh, StreamGen: c.streamGen()})
 	c.writeMu.Unlock()
 	if err != nil {
 		return ShotResult{}, envelope.New(envelope.CodeInternal, "send shot request: %v", err)
 	}
 
+	h0 := c.Hello()
 	var (
 		buf bytes.Buffer
 		res = ShotResult{
-			Epoch:  c.hello.Epoch,
-			Width:  c.hello.Width,
-			Height: c.hello.Height,
+			Epoch:  h0.Epoch,
+			Width:  h0.Width,
+			Height: h0.Height,
 		}
 	)
 	for {
@@ -264,7 +289,13 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 				return ShotResult{}, envelope.New(envelope.CodeInternal, "decode shot end: %v", derr)
 			}
 			if end.Code != "" && end.Code != "ok" {
-				return ShotResult{}, envelope.New(end.Code, "screen shot ended: %s", end.Message)
+				e := envelope.New(end.Code, "screen shot ended: %s", end.Message)
+				if end.Code == envelope.CodeSuperseded {
+					// The screen lane is reconnecting or moved to a new
+					// stream generation: the same shot succeeds later.
+					e = e.WithRetryable(true)
+				}
+				return ShotResult{}, e
 			}
 			if buf.Len() == 0 {
 				return ShotResult{}, envelope.New(envelope.CodeInternal, "screen shot returned zero video bytes")
@@ -290,13 +321,14 @@ type WatchStats struct {
 // cumulative credits at most 4 times per second. Stops after maxFrames (>0),
 // ctx cancellation, or server RecordEnd.
 func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFrames int) (WatchStats, error) {
+	h0 := c.Hello()
 	stats := WatchStats{
-		Epoch:  c.hello.Epoch,
-		Width:  c.hello.Width,
-		Height: c.hello.Height,
+		Epoch:  h0.Epoch,
+		Width:  h0.Width,
+		Height: h0.Height,
 	}
 	if !rawH264 {
-		if err := WriteJSONRecord(out, RecordHello, c.hello); err != nil {
+		if err := WriteJSONRecord(out, RecordHello, h0); err != nil {
 			return stats, envelope.New(envelope.CodeInternal, "write watch hello: %v", err)
 		}
 	}
@@ -313,9 +345,9 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 	}
 
 	c.writeMu.Lock()
-	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "stream"})
+	err := WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "stream", StreamGen: c.streamGen()})
 	if err == nil && rttMs > 0 {
-		_ = WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "credit", RTTMs: rttMs})
+		_ = WriteJSONRecord(c.conn, RecordControl, ControlMessage{Op: "credit", RTTMs: rttMs, StreamGen: c.streamGen()})
 	}
 	c.writeMu.Unlock()
 	if err != nil {
@@ -341,7 +373,7 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			case <-ticker.C:
 				if seq, ok := c.pacer.TakeStandalone(); ok {
 					c.writeMu.Lock()
-					_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true})
+					_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true, StreamGen: c.streamGen()})
 					c.writeMu.Unlock()
 				}
 			}
@@ -361,6 +393,7 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 		case RecordHello:
 			var h HelloMessage
 			if DecodeJSONRecord(rec.Body, &h) == nil {
+				c.noteHello(h)
 				stats.Epoch = h.Epoch
 				stats.Width = h.Width
 				stats.Height = h.Height
@@ -379,7 +412,7 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			c.pacer.NoteReceived(vf.Seq)
 			if seq, ok := c.pacer.TakeStandalone(); ok {
 				c.writeMu.Lock()
-				_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true})
+				_ = WriteJSONRecord(c.conn, RecordAck, AckMessage{Seq: seq, OK: true, StreamGen: c.streamGen()})
 				c.writeMu.Unlock()
 			}
 			stats.Epoch = vf.Epoch

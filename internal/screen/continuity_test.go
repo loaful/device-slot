@@ -7,6 +7,7 @@ package screen_test
 // a fresh IDR.
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
@@ -476,5 +478,287 @@ func TestScreenContinuityStopCleanupJoinedByWaitCleanup(t *testing.T) {
 		if up.HasAliveScrcpy(scid) {
 			t.Fatalf("run %d: WaitCleanup returned with the parked scrcpy-server still alive", i)
 		}
+	}
+}
+
+// An input the Host queued for the device under an attachment whose lane is
+// then lost never reaches the device afterwards (review G2 S1-1): the lost
+// attachment is retired at the device writer, and a write of it that cannot
+// settle within the bound closes the capture instead of parking it.
+func TestScreenContinuityQueuedInputNeverOutlivesItsAttachment(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-RETIRE")
+	up.SetContinuous(20*time.Millisecond, 512)
+	var lateWrites atomic.Int64
+	up.SetOnControlWrite(func(op uint8, raw []byte) {
+		if bytes.Contains(raw, []byte("late-text")) {
+			lateWrites.Add(1)
+		}
+	})
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	var hello screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[0].Body, &hello)
+
+	// The first write stalls past the retire bound (200 ms), as on a wedged
+	// control socket.
+	held, queued := screen.HoldControlWriteForTest(parking, []byte("hold-text"), time.Second)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 1, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "hold-text"})
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first device write never started")
+	}
+	heldAt := time.Now()
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 2, Epoch: hello.Epoch, StreamGen: "1", Op: "text", Text: "late-text"})
+	deadline := time.Now().Add(5 * time.Second)
+	for queued() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the second input never queued behind the held write")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cutAt := len(func() []screen.RawRecord { r, _ := lc.snapshot(); return r }())
+	killer.killLast(t)
+	lc.waitFor(10*time.Second, "gen 2 hello", func(r []screen.RawRecord) bool { return lastHelloIndex(r[cutAt:], "2") >= 0 })
+	// Past the stalled write, whatever still queued behind it would be written.
+	time.Sleep(time.Until(heldAt.Add(1500 * time.Millisecond)))
+
+	if n := lateWrites.Load(); n != 0 {
+		s, r := parking.Stats()
+		t.Fatalf("an input queued under the lost attachment reached the device %d time(s) (starts=%d resumes=%d)", n, s, r)
+	}
+	// The held write outlived the retire bound: the capture was closed and
+	// a fresh one started rather than reattached over a wedged writer.
+	if starts, resumes := parking.Stats(); starts != 2 || resumes != 0 {
+		t.Fatalf("capture starts=%d resumes=%d, want a restart (2, 0) after a wedged device write", starts, resumes)
+	}
+}
+
+// A replacement lane that dies after its Hello but before the proxy
+// publishes it never strands the page (review G2 S1-2): the same reconnect
+// loop keeps reopening until a lane goes live.
+func TestScreenContinuityReplacementLostBeforeResumeKeepsReconnecting(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-REPL")
+	up.SetContinuous(20*time.Millisecond, 512)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+	lc.waitFor(5*time.Second, "video on gen 1", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= 3 })
+
+	var once sync.Once
+	pair.proxy.SetBeforeResumeForTest(func() {
+		once.Do(func() {
+			// Kill the replacement and wait until its reader detached it.
+			killer.killLast(t)
+			deadline := time.Now().Add(5 * time.Second)
+			for pair.proxy.ActiveLaneForTest() != nil && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+	})
+	killer.killLast(t)
+
+	recs := lc.waitFor(15*time.Second, "a live lane after the replacement died", func(r []screen.RawRecord) bool {
+		hi := lastHelloIndex(r, "3")
+		st := statusStates(r)
+		return hi >= 0 && len(videoAfter(r, hi)) >= 3 && len(st) > 0 && st[len(st)-1] == screen.StatusLive
+	})
+	if n := countType(recs, screen.RecordEnd); n != 0 {
+		t.Fatalf("the page got %d End records: %s", n, describeRecords(recs))
+	}
+	if d := killer.dialed(); d != 3 {
+		t.Fatalf("relay screen video lanes dialed = %d, want 3", d)
+	}
+}
+
+// lastAck decodes the last RecordAck in recs.
+func lastAck(recs []screen.RawRecord) screen.AckMessage {
+	var ack screen.AckMessage
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Type == screen.RecordAck {
+			_ = screen.DecodeJSONRecord(recs[i].Body, &ack)
+			break
+		}
+	}
+	return ack
+}
+
+// cutToGen2 streams gen 1 on lc, cuts the relay video lane, and returns the
+// gen 2 Hello once the stream is live again.
+func cutToGen2(t *testing.T, lc *localScreenConn, killer *laneKiller) screen.HelloMessage {
+	t.Helper()
+	lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+	lc.waitFor(5*time.Second, "video on gen 1", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= 3 })
+	killer.killLast(t)
+	recs := lc.waitFor(10*time.Second, "gen 2 live", func(r []screen.RawRecord) bool {
+		hi := lastHelloIndex(r, "2")
+		st := statusStates(r)
+		return hi >= 0 && len(videoAfter(r, hi)) >= 2 && len(st) > 0 && st[len(st)-1] == screen.StatusLive
+	})
+	var h screen.HelloMessage
+	_ = screen.DecodeJSONRecord(recs[lastHelloIndex(recs, "2")].Body, &h)
+	return h
+}
+
+// A record echoing an older generation never acts on the current attachment,
+// and a remote screen.sock refuses lane-scoped records without stream_gen
+// (review G2 S1-3).
+func TestScreenContinuityStaleControlNeverTouchesNewAttachment(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-STALE")
+	up.SetContinuous(20*time.Millisecond, 512)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	h2 := cutToGen2(t, lc, killer)
+
+	var rel releaseLog
+	rel.attach(up)
+	recs, _ := lc.snapshot()
+	nAcks := countType(recs, screen.RecordAck)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 10, Epoch: h2.Epoch, StreamGen: "2", Op: "touch", Action: "down", PointerID: 5, X: 10, Y: 20, Width: uint16(h2.Width), Height: uint16(h2.Height), Pressure: 1})
+	recs = lc.waitFor(5*time.Second, "gen 2 down ack", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) > nAcks })
+	if ack := lastAck(recs); ack.ID != 10 || !ack.OK {
+		t.Fatalf("gen 2 touch down ack = %+v, want ok", ack)
+	}
+
+	// A stale stream request: no unsubscribe, so no CANCEL for the held
+	// gen 2 touch, and the stream keeps flowing.
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+	time.Sleep(300 * time.Millisecond)
+	if n := rel.touchUp.Load(); n != 0 {
+		t.Fatalf("a stale stream control released the gen 2 touch (%d CANCEL/UP)", n)
+	}
+	recs, _ = lc.snapshot()
+	nVid := countType(recs, screen.RecordVideo)
+	lc.waitFor(5*time.Second, "video still flowing", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) > nVid+2 })
+
+	// Records without stream_gen are refused.
+	recs, _ = lc.snapshot()
+	nAcks = countType(recs, screen.RecordAck)
+	lc.send(screen.RecordInput, screen.InputMessage{ID: 11, Epoch: h2.Epoch, Op: "key", Action: "down", Keycode: 4})
+	recs = lc.waitFor(5*time.Second, "untagged input refused", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) > nAcks })
+	if ack := lastAck(recs); ack.ID != 11 || ack.OK || ack.Code != "invalid_input" {
+		t.Fatalf("untagged input ack = %+v, want invalid_input", ack)
+	}
+	nAcks = countType(recs, screen.RecordAck)
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream"})
+	recs = lc.waitFor(5*time.Second, "untagged stream refused", func(r []screen.RawRecord) bool { return countType(r, screen.RecordAck) > nAcks })
+	if ack := lastAck(recs); ack.OK || ack.Code != "invalid_input" {
+		t.Fatalf("untagged stream ack = %+v, want invalid_input", ack)
+	}
+	if n := rel.touchUp.Load(); n != 0 {
+		t.Fatalf("a refused record released the gen 2 touch (%d CANCEL/UP)", n)
+	}
+}
+
+// A shot issued while the screen lane is reconnecting fails at once with a
+// retryable superseded, never held for the replacement (review G2 S1-6).
+func TestScreenContinuityShotDuringGapFailsPromptly(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-SHOTGAP")
+	up.SetContinuous(20*time.Millisecond, 512)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	pair.proxy.SetBeforeResumeForTest(func() {
+		once.Do(func() { close(entered); <-gate })
+	})
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+	killer.killLast(t)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the replacement lane never opened")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cl, err := screen.Dial(ctx, pair.proxy.SocketPath())
+	if err != nil {
+		t.Fatalf("dial during the gap: %v", err)
+	}
+	defer cl.Close()
+	start := time.Now()
+	_, err = cl.Shot(ctx, false)
+	took := time.Since(start)
+	ae := envelope.As(err)
+	if err == nil || ae.Code != envelope.CodeSuperseded || !ae.Retryable {
+		t.Fatalf("shot during the gap = %v (code %q retryable %v), want retryable superseded", err, ae.Code, ae.Retryable)
+	}
+	if took > time.Second {
+		t.Fatalf("shot during the gap took %v, want a prompt failure", took)
+	}
+	close(gate)
+	lc.waitFor(10*time.Second, "gen 2 after the gap", func(r []screen.RawRecord) bool { return lastHelloIndex(r, "2") >= 0 })
+}
+
+// A local client that stops reading never holds back another one's
+// reconnect (review G2 S1-4): each connection has its own bounded, ordered
+// queue, and a saturated one drops media or fails alone.
+func TestScreenContinuityStuckLocalNeverBlocksOtherWatchers(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-STUCK")
+	up.SetContinuous(10*time.Millisecond, 8192)
+	killer := &laneKiller{}
+	parking := screen.NewHostParking(5 * time.Second)
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, killer.wrap, nil,
+		screenPairParking{parking: parking})
+
+	watcher := dialLocalScreen(t, pair.proxy.SocketPath())
+	watcher.waitFor(5*time.Second, "watcher hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
+	watcher.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
+
+	// The stuck client streams and never reads after its Hello.
+	stuck, err := net.Dial("unix", pair.proxy.SocketPath())
+	if err != nil {
+		t.Fatalf("dial stuck client: %v", err)
+	}
+	defer stuck.Close()
+	if rec, err := screen.ReadRawRecord(stuck); err != nil || rec.Type != screen.RecordHello {
+		t.Fatalf("stuck client hello: %+v %v", rec, err)
+	}
+	if err := screen.WriteJSONRecord(stuck, screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"}); err != nil {
+		t.Fatalf("stuck client stream: %v", err)
+	}
+	// The stuck client's queue overflows: its drops resync the stream (the
+	// watcher sees a resync Hello + IDR).
+	watcher.waitFor(10*time.Second, "the stuck client saturated", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 3 })
+
+	recs, _ := watcher.snapshot()
+	cutAt := len(recs)
+	killer.killLast(t)
+	watcher.waitFor(10*time.Second, "watcher reconnects past the stuck client", func(r []screen.RawRecord) bool {
+		after := r[cutAt:]
+		st := statusStates(after)
+		hi := lastHelloIndex(after, "2")
+		return hi >= 0 && len(videoAfter(after, hi)) > 0 && len(st) > 0 && st[0] == screen.StatusReconnecting
+	})
+	if d := killer.dialed(); d != 2 {
+		t.Fatalf("relay screen video lanes dialed = %d, want 2", d)
 	}
 }

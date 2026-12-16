@@ -48,9 +48,29 @@ func dialRawProxy(t *testing.T, ctx context.Context, sock string) *rawProxyConn 
 	return &rawProxyConn{conn: conn, hello: h}
 }
 
+// write stamps the Hello's stream_gen on lane-scoped records, as every
+// shipped client does (a remote screen.sock refuses records without it).
 func (c *rawProxyConn) write(typ screen.RecordType, v any) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	gen := c.hello.StreamGen
+	switch m := v.(type) {
+	case screen.ControlMessage:
+		if m.StreamGen == "" {
+			m.StreamGen = gen
+		}
+		v = m
+	case screen.InputMessage:
+		if m.StreamGen == "" {
+			m.StreamGen = gen
+		}
+		v = m
+	case screen.AckMessage:
+		if m.StreamGen == "" {
+			m.StreamGen = gen
+		}
+		v = m
+	}
 	return screen.WriteJSONRecord(c.conn, typ, v)
 }
 
@@ -65,7 +85,9 @@ func (c *rawProxyConn) nextAck() (screen.AckMessage, error) {
 		case screen.RecordHello:
 			var h screen.HelloMessage
 			if screen.DecodeJSONRecord(rec.Body, &h) == nil {
+				c.wmu.Lock()
 				c.hello = h
+				c.wmu.Unlock()
 			}
 		case screen.RecordAck:
 			var ack screen.AckMessage

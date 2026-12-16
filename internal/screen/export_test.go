@@ -1,7 +1,10 @@
 package screen
 
 import (
+	"bytes"
+	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,3 +117,58 @@ func (f *BrowserFakeUpstreamForTest) InstanceCount() int {
 
 // BrowserTestGeometry returns the harness frame size.
 func BrowserTestGeometry() (uint32, uint32) { return browserTestWidth, browserTestHeight }
+
+// holdWriter stalls the first write containing marker for hold (a slow or
+// wedged control socket), or until the capture ends.
+type holdWriter struct {
+	inner  io.Writer
+	marker []byte
+	hold   time.Duration
+	ended  <-chan struct{}
+	heldCh chan struct{}
+	once   sync.Once
+}
+
+func (h *holdWriter) Write(b []byte) (int, error) {
+	if bytes.Contains(b, h.marker) {
+		first := false
+		h.once.Do(func() { first = true; close(h.heldCh) })
+		if first {
+			t := time.NewTimer(h.hold)
+			defer t.Stop()
+			select {
+			case <-t.C:
+			case <-h.ended:
+				return 0, io.ErrClosedPipe
+			}
+		}
+	}
+	return h.inner.Write(b)
+}
+
+// HoldControlWriteForTest makes the device writer of the lease's current
+// capture stall the first write containing marker for hold. held closes once
+// that write started; queued reports how many writes wait behind it.
+func HoldControlWriteForTest(hp *HostParking, marker []byte, hold time.Duration) (held <-chan struct{}, queued func() int) {
+	hp.mu.Lock()
+	sess := hp.sess
+	hp.mu.Unlock()
+	if sess == nil {
+		panic("HoldControlWriteForTest: no capture")
+	}
+	cw := sess.ctrlWriter
+	h := &holdWriter{marker: marker, hold: hold, ended: sess.Done(), heldCh: make(chan struct{})}
+	cw.mu.Lock()
+	h.inner = cw.w
+	cw.w = h
+	cw.mu.Unlock()
+	return h.heldCh, func() int {
+		cw.mu.Lock()
+		defer cw.mu.Unlock()
+		return len(cw.queue)
+	}
+}
+
+// SetBeforeResumeForTest runs fn after a replacement lane opened (its Hello
+// read and its readers started) and before the proxy publishes it.
+func (p *RemoteProxy) SetBeforeResumeForTest(fn func()) { p.beforeResume.Store(&fn) }
