@@ -979,12 +979,20 @@ func drainProxyStreams(p *RemoteProxy) {
 func runProxyReconnect(p *RemoteProxy) {
 	defer p.wg.Done()
 	deadline := p.nowFn().Add(p.cfg.ReconnectBudget)
+	carrierChanged := func() <-chan struct{} {
+		if cn, ok := p.cfg.Session.(CarrierNotifier); ok {
+			return cn.CarrierChanged()
+		}
+		return nil
+	}
+	// changed is taken before each open, not after it fails: a carrier
+	// published while an attempt was failing on the one it replaced (the
+	// Host publishes and closes the old carrier before the Caller's Commit
+	// returns) must skip the backoff, not wait on the next carrier's
+	// channel (spec §12 glitch budget).
+	var changed <-chan struct{}
 	for attempt := 0; ; attempt++ {
 		wait := proxyBackoff[min(attempt, len(proxyBackoff)-1)]
-		var changed <-chan struct{}
-		if cn, ok := p.cfg.Session.(CarrierNotifier); ok {
-			changed = cn.CarrierChanged()
-		}
 		if wait > 0 {
 			t := time.NewTimer(wait)
 			select {
@@ -999,6 +1007,7 @@ func runProxyReconnect(p *RemoteProxy) {
 				return
 			}
 		}
+		changed = carrierChanged()
 		p.openMu.Lock()
 		lane, hello, err := openProxyRemoteLane(p, p.ctx)
 		p.openMu.Unlock()
