@@ -190,10 +190,14 @@ type hxResult struct {
 	Freezes1s int
 	// TailGap is the observation window's end minus the last frame: a
 	// stream that went dark at the end shows no closing inter-frame gap.
-	TailGap     time.Duration
-	TapLatency  []time.Duration
-	TapsSent    int
-	DataUpgrade int64 // /v1/data requests seen by the broker
+	TailGap    time.Duration
+	TapLatency []time.Duration
+	TapsSent   int
+	// TapTimeouts counts taps never seen on a frame though sent at least
+	// hxTapObserve before the window ended; TapsCensored the unseen ones
+	// sent later, which the window ended too soon to judge.
+	TapTimeouts, TapsCensored int
+	DataUpgrade               int64 // /v1/data requests seen by the broker
 
 	// Failover (Cut rows), measured from the cut and from the restore.
 	CutDetectCaller, CutDetectHost time.Duration // cut -> each side declared the carrier lost
@@ -1466,6 +1470,15 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		res.TailGap = max(time.Duration(end-frameArrNS[len(frameArrNS)-1]), 0)
 	}
 	res.TapLatency = append(res.TapLatency, tapLat...)
+	if end := windowEndNS.Load(); end != 0 {
+		for _, st := range tapSent {
+			if end-st >= int64(hxTapObserve) {
+				res.TapTimeouts++
+			} else {
+				res.TapsCensored++
+			}
+		}
+	}
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
 	ownerOut := ""
