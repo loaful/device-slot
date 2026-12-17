@@ -203,6 +203,8 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 			CallerDataPub:      xPriv.PublicKey().Bytes(),
 			RightsVersion:      RightsVersion,
 			Rights:             Rights(sentinel),
+			Platform:           PlatformFilterAll,
+			Kind:               KindFilterAny,
 			TTLSec:             60,
 			Transport:          TransportAuto,
 			OfferExpiresAtUnix: time.Now().Add(time.Minute).Unix(),
@@ -216,6 +218,26 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		}
 
 		baseReq.Rights = RightsInfo
+		baseReq.Platform = PlatformFilter(sentinel)
+		err = baseReq.Validate()
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput || envelope.As(err).Message != "lend request invalid platform" {
+			t.Fatalf("Request.Validate(bad platform) = %v, want CodeInvalidInput(lend request invalid platform)", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("Request.Validate(bad platform) leaked sentinel: %q", err.Error())
+		}
+
+		baseReq.Platform = PlatformFilterAll
+		baseReq.Kind = KindFilter(sentinel)
+		err = baseReq.Validate()
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput || envelope.As(err).Message != "lend request invalid kind" {
+			t.Fatalf("Request.Validate(bad kind) = %v, want CodeInvalidInput(lend request invalid kind)", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("Request.Validate(bad kind) leaked sentinel: %q", err.Error())
+		}
+
+		baseReq.Kind = KindFilterAny
 		baseReq.Transport = TransportMode(sentinel)
 		err = baseReq.Validate()
 		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput || envelope.As(err).Message != "lend request invalid transport" {

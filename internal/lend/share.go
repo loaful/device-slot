@@ -170,6 +170,10 @@ func BuildSignedShareGrant(req ShareRequest, spec GrantSpec, transportID uint64)
 	rid := hex.EncodeToString(ridBuf[:])
 	hostID := "share-" + tunnel.KeyFingerprint(hostPub)
 
+	platform, deviceKind, err := resolveGrantPlatformKind(spec.Platform, spec.DeviceKind, req.Serial)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	digest, err := ComputeShareGrantDigest(GrantDigestParams{
 		RID:                rid,
 		BrokerID:           req.Broker,
@@ -177,10 +181,14 @@ func BuildSignedShareGrant(req ShareRequest, spec GrantSpec, transportID uint64)
 		CallerDataPub:      req.CallerDataPubKey,
 		HostDataPub:        hostEphPriv.PublicKey().Bytes(),
 		HostPubKey:         hostPub,
+		Platform:           platform,
+		DeviceKind:         deviceKind,
 		Serial:             req.Serial,
 		TransportID:        transportID,
 		RightsVersion:      RightsVersion,
 		Rights:             req.Rights,
+		AllowScreen:        caps.AllowScreen,
+		AllowScreenInput:   caps.AllowScreenInput,
 		LeaseID:            spec.LeaseID,
 		Fence:              spec.Fence,
 		IssuedAtUnix:       issuedUnix,
@@ -193,7 +201,7 @@ func BuildSignedShareGrant(req ShareRequest, spec GrantSpec, transportID uint64)
 		return nil, nil, nil, err
 	}
 
-	return signTicketGrant(msgTypeShareGrant, rid, req.Broker, hostID, req.Serial, req.Serial, "share", spec.LeaseID, spec.Fence, req.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPubKey, req.CallerDataPubKey, digest, issuedUnix, expiresUnix, transportID, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
+	return signTicketGrant(msgTypeShareGrant, rid, req.Broker, hostID, platform, deviceKind, req.Serial, req.Serial, "share", spec.LeaseID, spec.Fence, req.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPubKey, req.CallerDataPubKey, digest, issuedUnix, expiresUnix, transportID, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
 }
 
 // ParseShareGrantJSON strictly parses either a raw share Grant JSON object or a
@@ -259,10 +267,14 @@ func VerifyShareGrant(grant *Grant, callerPub ed25519.PublicKey, callerDataPub [
 		CallerDataPub:      callerDataPub,
 		HostDataPub:        tk.HostEphPubKey,
 		HostPubKey:         grant.HostPubKey,
+		Platform:           tk.Platform,
+		DeviceKind:         tk.DeviceKind,
 		Serial:             tk.Serial,
 		TransportID:        tk.TransportID,
 		RightsVersion:      tk.RightsVersion,
 		Rights:             Rights(tk.Rights),
+		AllowScreen:        tk.Capabilities.AllowScreen,
+		AllowScreenInput:   tk.Capabilities.AllowScreenInput,
 		LeaseID:            tk.LeaseID,
 		Fence:              tk.Fence,
 		IssuedAtUnix:       tk.IssuedAtUnix,
@@ -402,13 +414,28 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 		return lgate.Revoke(reason)
 	}
 
-	resSlot, err := reserveSlotInPool(
-		ctx, cfg.StateDir, req.Serial, req.TransportID, callerFP, req.Broker,
-		req.Rights, caps.Profile, ttl, cfg.poolLockTimeout(),
-		cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
-		cfg.DiscoverDevices, lgate.controlStarter(cfg.StartControl), onControlRevoke,
-		true, true, "share", "share:",
-	)
+	resSlot, err := reserveSlotInPool(ctx, reserveRequest{
+		stateDir:            cfg.StateDir,
+		serial:              req.Serial,
+		expectedPlatform:    tunnel.PlatformAndroid,
+		expectedTransportID: req.TransportID,
+		callerFP:            callerFP,
+		brokerURL:           req.Broker,
+		rights:              req.Rights,
+		requireScreen:       true,
+		ttl:                 ttl,
+		lockTimeout:         cfg.poolLockTimeout(),
+		nowFn:               cfg.now,
+		nowMono:             cfg.NowMono,
+		selfPID:             cfg.selfPID(),
+		pidAlive:            cfg.pidAlive,
+		discover:            cfg.DiscoverDevices,
+		startControl:        lgate.controlStarter(cfg.StartControl),
+		onRevoke:            onControlRevoke,
+		requireTransportID:  true,
+		transport:           "share",
+		ownerPrefix:         "share:",
+	})
 	if err != nil {
 		return WorkerResult{}, err
 	}
@@ -419,10 +446,12 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 
 	ownerSTUN := cfg.effectiveSTUN()
 	var grantProps map[string]string
-	if req.Rights.AllowsADB() {
+	if req.Rights.AllowsDeviceProps() {
 		grantProps = resSlot.deviceProps
 	}
 	grant, hostPriv, hostEphPriv, err := BuildSignedShareGrant(req, GrantSpec{
+		Platform:       resSlot.platform,
+		DeviceKind:     resSlot.deviceKind,
 		Slot:           req.Serial,
 		Serial:         req.Serial,
 		Executor:       "share",
@@ -442,7 +471,7 @@ func RunShare(ctx context.Context, req ShareRequest, cfg WorkerConfig) (WorkerRe
 		return WorkerResult{}, err
 	}
 
-	if aerr := appendSessionAudit(cfg, "share_granted", grant.Ticket.HostID, "share-operator", "share", callerFP, req.Serial, resSlot.leaseID, resSlot.fence, string(caps.Profile), []string{string(req.Rights)}, "", fmt.Sprintf("ttl=%ds transport_id=%d broker=%s", req.TTLSec, resSlot.transportID, req.Broker)); aerr != nil {
+	if aerr := appendSessionAudit(cfg, "share_granted", grant.Ticket.HostID, "share-operator", "share", callerFP, RedactedDeviceID(resSlot.platform, req.Serial), resSlot.platform, resSlot.deviceKind, leaseCodecFor(resSlot.platform, resSlot.caps), "", resSlot.leaseID, resSlot.fence, string(caps.Profile), []string{string(req.Rights)}, "", fmt.Sprintf("ttl=%ds transport_id=%d broker=%s", req.TTLSec, resSlot.transportID, req.Broker)); aerr != nil {
 		if rbErr := rollbackLease("audit_persistence_failed"); rbErr != nil {
 			return WorkerResult{}, envelope.New(envelope.CodeInternal, "persist share audit entry: %v (rollback failed: %v)", aerr, rbErr)
 		}

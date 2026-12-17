@@ -296,7 +296,7 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo hi", lend.CallerOfferOptions{Transport: lend.TransportRelay})
+	offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo hi", lend.CallerOfferOptions{Transport: lend.TransportRelay, Kind: lend.KindFilterPhysical})
 	if err != nil {
 		t.Fatal(err)
 	}

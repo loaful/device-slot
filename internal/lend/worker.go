@@ -51,18 +51,96 @@ const (
 	ActionGrant  ConsentAction = "grant"
 )
 
-// DeviceOption describes one physical Android phone shown in the lend picker.
-// Emulators and iOS devices are never included (spec §6).
+// DeviceOption describes one host device shown in the lend picker across all
+// four supported kinds: android/{physical,emulator} and ios/{physical,simulator}
+// (v1.0.0 spec §1.2, §2.2).
 type DeviceOption struct {
-	Serial      string            `json:"serial"`
-	State       string            `json:"state"` // "device" | "unauthorized" | "offline" | ...
-	Model       string            `json:"model,omitempty"`
-	Product     string            `json:"product,omitempty"`
-	Device      string            `json:"device,omitempty"`
-	TransportID uint64            `json:"transport_id,omitempty"`
-	Props       map[string]string `json:"props,omitempty"`
-	Busy        bool              `json:"busy,omitempty"`
-	BusyReason  string            `json:"busy_reason,omitempty"`
+	Platform       string                 `json:"platform,omitempty"`    // "android" | "ios"
+	DeviceKind     string                 `json:"device_kind,omitempty"` // "physical" | "emulator" | "simulator"
+	Serial         string                 `json:"serial"`
+	State          string                 `json:"state"` // Android: "device"|"unauthorized"|"offline"; iOS sim: "booted"|"shutdown"; iOS phys: "device"|"locked"|"offline"
+	Model          string                 `json:"model,omitempty"`
+	Product        string                 `json:"product,omitempty"`
+	Device         string                 `json:"device,omitempty"`
+	OSVersion      string                 `json:"os_version,omitempty"`
+	TransportID    uint64                 `json:"transport_id,omitempty"`
+	DeviceSet      string                 `json:"device_set,omitempty"`
+	CoreDeviceID   string                 `json:"core_device_id,omitempty"`
+	RequiresBoot   bool                   `json:"requires_boot,omitempty"`
+	WDAEligibility hostcap.WDAEligibility `json:"wda_eligibility,omitempty"`
+	Props          map[string]string      `json:"props,omitempty"`
+	Busy           bool                   `json:"busy,omitempty"`
+	BusyReason     string                 `json:"busy_reason,omitempty"`
+}
+
+// DeviceOptionFromDiscovered adapts a platform-neutral hostcap.DiscoveredDevice
+// into a lend picker DeviceOption.
+func DeviceOptionFromDiscovered(d hostcap.DiscoveredDevice) DeviceOption {
+	var props map[string]string
+	if len(d.Props) > 0 {
+		props = make(map[string]string, len(d.Props))
+		for k, v := range d.Props {
+			props[k] = v
+		}
+	}
+	opt := DeviceOption{
+		Platform:       d.Platform,
+		DeviceKind:     d.DeviceKind,
+		Serial:         d.Serial,
+		State:          d.State,
+		Model:          d.Model,
+		Product:        d.Product,
+		Device:         d.Device,
+		OSVersion:      d.OSVersion,
+		TransportID:    d.TransportID,
+		DeviceSet:      d.DeviceSet,
+		CoreDeviceID:   d.CoreDeviceID,
+		RequiresBoot:   d.RequiresBoot,
+		WDAEligibility: d.WDAEligibility,
+		Props:          props,
+	}
+	opt.Platform = opt.EffectivePlatform()
+	opt.DeviceKind = opt.EffectiveDeviceKind()
+	if opt.TransportID == 0 {
+		opt.TransportID = opt.EffectiveTransportID()
+	}
+	return opt
+}
+
+// EffectivePlatform returns d.Platform if set, else tunnel.PlatformAndroid.
+func (d DeviceOption) EffectivePlatform() string {
+	if d.Platform != "" {
+		return d.Platform
+	}
+	return tunnel.PlatformAndroid
+}
+
+// EffectiveDeviceKind returns d.DeviceKind if set; for Android it infers
+// emulator vs physical from the serial prefix.
+func (d DeviceOption) EffectiveDeviceKind() string {
+	if d.DeviceKind != "" {
+		return d.DeviceKind
+	}
+	if d.EffectivePlatform() == tunnel.PlatformAndroid {
+		if strings.HasPrefix(d.Serial, "emulator-") {
+			return tunnel.DeviceKindEmulator
+		}
+		return tunnel.DeviceKindPhysical
+	}
+	return ""
+}
+
+// IsVirtual reports whether d is an Android emulator or iOS simulator.
+func (d DeviceOption) IsVirtual() bool {
+	return IsVirtualDevice(d.EffectiveDeviceKind(), d.Serial)
+}
+
+// ScreenEligible reports whether d can satisfy cap/screen pre-Grant (spec §7).
+func (d DeviceOption) ScreenEligible() bool {
+	if d.EffectivePlatform() == tunnel.PlatformIOS {
+		return d.WDAEligibility == hostcap.WDAEligible
+	}
+	return true
 }
 
 // EffectiveTransportID returns d.TransportID if set, else parses
@@ -95,9 +173,25 @@ func (d DeviceOption) DisplayName() string {
 	}
 }
 
-// Ready reports whether the phone is online and free to be lent right now.
+// Ready reports whether the device is selectable and free to be lent right now.
+// Shutdown iOS simulators with RequiresBoot=true are ready (booted on Grant).
 func (d DeviceOption) Ready() bool {
-	return d.State == "device" && !d.Busy
+	if d.Busy {
+		return false
+	}
+	plat := d.EffectivePlatform()
+	kind := d.EffectiveDeviceKind()
+	switch plat {
+	case tunnel.PlatformAndroid:
+		return d.State == "device"
+	case tunnel.PlatformIOS:
+		if kind == tunnel.DeviceKindSimulator {
+			return d.State == "booted" || d.State == "device" || (d.State == "shutdown" && d.RequiresBoot)
+		}
+		return d.State == "device"
+	default:
+		return false
+	}
 }
 
 // ConsentPrompt carries every verified field rendered by a lend Presenter.
@@ -108,6 +202,9 @@ type ConsentPrompt struct {
 	CallerFingerprint string         `json:"caller_fingerprint"`
 	CallerLabel       string         `json:"caller_label"`
 	RequestedRights   Rights         `json:"requested_rights"`
+	PlatformFilter    PlatformFilter `json:"platform_filter,omitempty"`
+	KindFilter        KindFilter     `json:"kind_filter,omitempty"`
+	RequireScreen     bool           `json:"require_screen,omitempty"`
 	RequestedTTL      time.Duration  `json:"requested_ttl"`
 	MaxGrantTTL       time.Duration  `json:"max_grant_ttl"`
 	AdvisoryCommand   string         `json:"advisory_command,omitempty"`
@@ -118,12 +215,17 @@ type ConsentPrompt struct {
 
 // ConsentSelection is the owner's decision returned by a Presenter.
 type ConsentSelection struct {
-	Action      ConsentAction
-	Serial      string        // required for ActionGrant
-	TransportID uint64        // optional fresh adb transport_id observed by live picker at Grant
-	Rights      Rights        // explicit subset of RequestedRights; required for ActionGrant
-	TTL         time.Duration // bounded by [MinLeaseTTL, MaxGrantTTL]; required for ActionGrant
-	Reason      string        // optional for ActionDeny (wire Deny message only; not persisted verbatim)
+	Action       ConsentAction
+	Serial       string        // required for ActionGrant
+	Platform     string        // optional; inferred from discovered device when empty
+	DeviceKind   string        // optional; inferred from discovered device when empty
+	TransportID  uint64        // optional fresh adb transport_id observed by live picker at Grant
+	DeviceSet    string        // optional iOS simulator CoreSimulator --set path
+	CoreDeviceID string        // optional iOS physical CoreDevice identifier
+	Rights       Rights        // explicit subset of RequestedRights; required for ActionGrant
+	TTL          time.Duration // bounded by [MinLeaseTTL, MaxGrantTTL]; required for ActionGrant
+	DenyCode     envelope.Code // optional structured Deny code for ActionDeny
+	Reason       string        // optional for ActionDeny (closed enum or owner denial; never untrusted free text persisted)
 }
 
 // Presenter displays a verified ConsentPrompt to the device owner and returns
@@ -163,19 +265,22 @@ func resolveControlSocketPath(ctl ControlHandle, stateDir, leaseID string) strin
 
 // ActiveLendInfo summarizes a newly activated lend generation for observers.
 type ActiveLendInfo struct {
-	LeaseID          string                `json:"lease_id"`
-	Serial           string                `json:"serial"`
-	Model            string                `json:"model,omitempty"`
-	Fence            uint64                `json:"fence"`
-	Rights           Rights                `json:"rights"`
-	CallerFP         string                `json:"caller_fp"`
-	Broker           string                `json:"broker"`
-	Path             string                `json:"path,omitempty"`
-	FallbackReason   tunnel.FallbackReason `json:"fallback_reason,omitempty"`
-	OwnerAttribution *PathAttribution      `json:"owner_attribution,omitempty"`
-	StartedAt        time.Time             `json:"started_at"`
-	ExpiresAt        time.Time             `json:"expires_at"`
-	ControlSocket    string                `json:"control_socket"`
+	LeaseID          string                 `json:"lease_id"`
+	Platform         string                 `json:"platform,omitempty"`
+	DeviceKind       string                 `json:"device_kind,omitempty"`
+	WDAEligibility   hostcap.WDAEligibility `json:"wda_eligibility,omitempty"`
+	Serial           string                 `json:"serial"`
+	Model            string                 `json:"model,omitempty"`
+	Fence            uint64                 `json:"fence"`
+	Rights           Rights                 `json:"rights"`
+	CallerFP         string                 `json:"caller_fp"`
+	Broker           string                 `json:"broker"`
+	Path             string                 `json:"path,omitempty"`
+	FallbackReason   tunnel.FallbackReason  `json:"fallback_reason,omitempty"`
+	OwnerAttribution *PathAttribution       `json:"owner_attribution,omitempty"`
+	StartedAt        time.Time              `json:"started_at"`
+	ExpiresAt        time.Time              `json:"expires_at"`
+	ControlSocket    string                 `json:"control_socket"`
 	// Link reads the lease's live zero-secret link telemetry (nil when
 	// unknown); never serialized.
 	Link func() LinkStatus `json:"-"`
@@ -183,24 +288,27 @@ type ActiveLendInfo struct {
 
 // WorkerResult summarizes the completed lifecycle of one ephemeral lend worker.
 type WorkerResult struct {
-	Granted           bool             `json:"granted"`
-	LeaseID           string           `json:"lease_id,omitempty"`
-	Serial            string           `json:"serial,omitempty"`
-	Model             string           `json:"model,omitempty"`
-	Fence             uint64           `json:"fence,omitempty"`
-	Rights            Rights           `json:"rights,omitempty"`
-	CallerFP          string           `json:"caller_fp,omitempty"`
-	Broker            string           `json:"broker,omitempty"`
-	Path              string           `json:"path,omitempty"`
-	TerminalCause     string           `json:"terminal_cause,omitempty"`
-	Detail            string           `json:"detail,omitempty"`
-	CloseReport       *CloseReport     `json:"close_report,omitempty"`
-	OwnerAttribution  *PathAttribution `json:"owner_attribution,omitempty"`
-	CallerAttribution *PathAttribution `json:"caller_attribution,omitempty"`
-	CleanupError      string           `json:"cleanup_error,omitempty"`
-	StartedAt         string           `json:"started_at,omitempty"`
-	EndedAt           string           `json:"ended_at,omitempty"`
-	ExpiresAt         string           `json:"expires_at,omitempty"`
+	Granted           bool                   `json:"granted"`
+	LeaseID           string                 `json:"lease_id,omitempty"`
+	Platform          string                 `json:"platform,omitempty"`
+	DeviceKind        string                 `json:"device_kind,omitempty"`
+	WDAEligibility    hostcap.WDAEligibility `json:"wda_eligibility,omitempty"`
+	Serial            string                 `json:"serial,omitempty"`
+	Model             string                 `json:"model,omitempty"`
+	Fence             uint64                 `json:"fence,omitempty"`
+	Rights            Rights                 `json:"rights,omitempty"`
+	CallerFP          string                 `json:"caller_fp,omitempty"`
+	Broker            string                 `json:"broker,omitempty"`
+	Path              string                 `json:"path,omitempty"`
+	TerminalCause     string                 `json:"terminal_cause,omitempty"`
+	Detail            string                 `json:"detail,omitempty"`
+	CloseReport       *CloseReport           `json:"close_report,omitempty"`
+	OwnerAttribution  *PathAttribution       `json:"owner_attribution,omitempty"`
+	CallerAttribution *PathAttribution       `json:"caller_attribution,omitempty"`
+	CleanupError      string                 `json:"cleanup_error,omitempty"`
+	StartedAt         string                 `json:"started_at,omitempty"`
+	EndedAt           string                 `json:"ended_at,omitempty"`
+	ExpiresAt         string                 `json:"expires_at,omitempty"`
 }
 
 // WorkerConfig configures one ephemeral host lend worker invocation.
@@ -382,20 +490,27 @@ func (c WorkerConfig) ownerName() string {
 }
 
 type reservedGrant struct {
-	leaseID     string
-	fence       uint64
-	grant       *Grant
-	hostPriv    ed25519.PrivateKey
-	hostEphPriv *ecdh.PrivateKey
-	leaseDL     *tunnel.DualDeadline
-	ctlSrv      ControlHandle
-	rights      Rights
-	ttl         time.Duration
-	startedAt   time.Time
-	expiresWall time.Time
-	model       string
-	transportID uint64
-	deviceProps map[string]string
+	leaseID        string
+	fence          uint64
+	platform       string
+	deviceKind     string
+	caps           tunnel.Capabilities
+	wdaEligibility hostcap.WDAEligibility
+	deviceSet      string
+	coreDeviceID   string
+	requiresBoot   bool
+	grant          *Grant
+	hostPriv       ed25519.PrivateKey
+	hostEphPriv    *ecdh.PrivateKey
+	leaseDL        *tunnel.DualDeadline
+	ctlSrv         ControlHandle
+	rights         Rights
+	ttl            time.Duration
+	startedAt      time.Time
+	expiresWall    time.Time
+	model          string
+	transportID    uint64
+	deviceProps    map[string]string
 }
 
 type termSignal struct {
@@ -431,9 +546,6 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 	}
 	if cfg.DiscoverDevices == nil {
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires device discovery")
-	}
-	if cfg.DialUpstream == nil {
-		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires an upstream adb dialer")
 	}
 	if cfg.HostDriver == nil {
 		return WorkerResult{}, envelope.New(envelope.CodeInternal, "lend worker requires a host driver")
@@ -600,7 +712,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			}, nil
 		}
 		devices, discErr := cfg.DiscoverDevices(pctx)
-		devices = filterAndAnnotateDevices(pctx, cfg.StateDir, devices, cfg.now(), cfg.pidAlive)
+		devices = FilterAndAnnotateDevicesForFilter(pctx, cfg.StateDir, devices, req.Platform, req.Kind, cfg.now(), cfg.pidAlive)
 
 		maxGrantTTL := min(time.Duration(req.TTLSec)*time.Second, cfg.effectiveMaxTTL(), MaxLeaseTTL)
 		prompt := ConsentPrompt{
@@ -609,6 +721,9 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			CallerFingerprint: callerFP,
 			CallerLabel:       tunnel.UnverifiedRemoteCallerLabel,
 			RequestedRights:   req.Rights,
+			PlatformFilter:    req.Platform,
+			KindFilter:        req.Kind,
+			RequireScreen:     req.RequireScreen,
 			RequestedTTL:      time.Duration(req.TTLSec) * time.Second,
 			MaxGrantTTL:       maxGrantTTL,
 			AdvisoryCommand:   req.AdvisoryCommand,
@@ -632,6 +747,23 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			return ProviderDecision{}, nil
 
 		case ActionDeny:
+			denyReason := "denied by device owner"
+			denyCode := sel.DenyCode
+			auditDetail := "denied by owner"
+			if IsClosedDenyReason(sel.Reason) {
+				denyReason = sel.Reason
+				auditDetail = sel.Reason
+				if denyCode == "" {
+					switch sel.Reason {
+					case DenyReasonVirtualDeviceExclusive:
+						denyCode = envelope.CodeResourceLocked
+					case DenyReasonWDAUnavailable:
+						denyCode = envelope.CodeCapabilityUnsupported
+					case DenyReasonNoMatchingDevice:
+						denyCode = envelope.CodeNotFound
+					}
+				}
+			}
 			// Never persist caller/untrusted free text verbatim (S2-3).
 			_ = store.AppendAudit(cfg.StateDir, store.AuditEntry{
 				Event:                   "lend_denied",
@@ -642,16 +774,16 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				Executor:                "lend",
 				TrustMode:               "shared_uid",
 				DeviceActionAttribution: "none",
-				Detail:                  "denied by owner",
+				Detail:                  auditDetail,
 			}, cfg.now)
-			return ProviderDecision{Deny: true, DenyReason: "denied by device owner"}, nil
+			return ProviderDecision{Deny: true, DenyCode: denyCode, DenyReason: denyReason}, nil
 
 		case ActionGrant:
 			if offerDL.IsExpired() {
 				return ProviderDecision{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired before grant")
 			}
-			if sel.Serial == "" || sanitize.Check(sanitize.ID, sel.Serial) != "" || strings.HasPrefix(sel.Serial, "emulator-") {
-				return ProviderDecision{}, envelope.New(envelope.CodeCapabilityUnsupported, "lend supports only physical Android phones (invalid serial %q)", sel.Serial)
+			if sel.Serial == "" || sanitize.Check(sanitize.ID, sel.Serial) != "" {
+				return ProviderDecision{}, envelope.New(envelope.CodeInvalidInput, "grant requires a valid device serial")
 			}
 			if !sel.Rights.Valid() {
 				return ProviderDecision{}, envelope.New(envelope.CodeInvalidInput, "grant requires explicit rights (info, view, interact, or debug), got %q", sel.Rights)
@@ -663,48 +795,94 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				return ProviderDecision{}, envelope.New(envelope.CodeInvalidInput, "granted ttl %s outside [%s, %s]", sel.TTL, MinLeaseTTL, maxGrantTTL)
 			}
 
-			caps, cerr := sel.Rights.Capabilities()
-			if cerr != nil {
-				return ProviderDecision{}, cerr
-			}
-
-			// Remember the transport_id observed when the owner picked the
-			// phone so a disconnect/reconnect during pool.lock contention is
-			// rejected inside the locked reservation transaction (S2-4). Prefer
-			// the fresh TransportID captured by a live-refreshing picker when
-			// set (e.g. after hot-plug or unauthorized -> device transition).
+			// Remember the device identity observed when the owner picked the
+			// device so any disconnect/reconnect or identity swap during
+			// pool.lock contention is rejected inside the locked reservation
+			// transaction (v0.9.0 S2-4, v1.0.0 spec §2.2).
 			expectedTransportID := sel.TransportID
-			if expectedTransportID == 0 {
-				for _, d := range devices {
-					if d.Serial == sel.Serial {
+			expectedPlatform := sel.Platform
+			expectedDeviceKind := sel.DeviceKind
+			expectedDeviceSet := sel.DeviceSet
+			expectedCoreDeviceID := sel.CoreDeviceID
+			for _, d := range devices {
+				if d.Serial == sel.Serial {
+					if expectedTransportID == 0 {
 						expectedTransportID = d.EffectiveTransportID()
-						break
 					}
+					if expectedPlatform == "" {
+						expectedPlatform = d.EffectivePlatform()
+					}
+					if expectedDeviceKind == "" {
+						expectedDeviceKind = d.EffectiveDeviceKind()
+					}
+					if expectedDeviceSet == "" {
+						expectedDeviceSet = d.DeviceSet
+					}
+					if expectedCoreDeviceID == "" {
+						expectedCoreDeviceID = d.CoreDeviceID
+					}
+					break
 				}
 			}
 
-			// Verify selected phone + transport INSIDE pool.lock (bounded),
-			// bump fence, bind 0600 control socket, write pool lease, and
-			// anchor the single issuance DualDeadline once (S2-1, S2-4).
-			resSlot, rerr := reserveSlotInPool(
-				pctx, cfg.StateDir, sel.Serial, expectedTransportID, callerFP, inv.BrokerURL,
-				sel.Rights, caps.Profile, sel.TTL, cfg.poolLockTimeout(),
-				cfg.now, cfg.NowMono, cfg.selfPID(), cfg.pidAlive,
-				cfg.DiscoverDevices, lgate.controlStarter(cfg.StartControl), onControlRevoke,
-				false, false, "lend", "lend:",
-			)
+			// Verify selected device identity + symmetric virtual-device mutex
+			// INSIDE pool.lock (bounded), bump fence, bind 0600 control socket,
+			// write pool lease, and anchor the single issuance DualDeadline
+			// once (v0.9.0 S2-1/S2-4, v1.0.0 spec §§2.2, 2.3, 3).
+			resSlot, rerr := reserveSlotInPool(pctx, reserveRequest{
+				stateDir:             cfg.StateDir,
+				serial:               sel.Serial,
+				expectedPlatform:     expectedPlatform,
+				expectedDeviceKind:   expectedDeviceKind,
+				expectedTransportID:  expectedTransportID,
+				expectedDeviceSet:    expectedDeviceSet,
+				expectedCoreDeviceID: expectedCoreDeviceID,
+				reqPlatformFilter:    req.Platform,
+				reqKindFilter:        req.Kind,
+				callerFP:             callerFP,
+				brokerURL:            inv.BrokerURL,
+				rights:               sel.Rights,
+				requireScreen:        req.RequireScreen,
+				ttl:                  sel.TTL,
+				lockTimeout:          cfg.poolLockTimeout(),
+				nowFn:                cfg.now,
+				nowMono:              cfg.NowMono,
+				selfPID:              cfg.selfPID(),
+				pidAlive:             cfg.pidAlive,
+				discover:             cfg.DiscoverDevices,
+				startControl:         lgate.controlStarter(cfg.StartControl),
+				onRevoke:             onControlRevoke,
+				requireTransportID:   false,
+				transport:            "lend",
+				ownerPrefix:          "lend:",
+			})
 			if rerr != nil {
+				if IsVirtualMutexError(rerr) {
+					return ProviderDecision{
+						Deny:       true,
+						DenyCode:   envelope.CodeResourceLocked,
+						DenyReason: DenyReasonVirtualDeviceExclusive,
+					}, nil
+				}
+				if IsWDAUnavailableError(rerr) {
+					return ProviderDecision{
+						Deny:       true,
+						DenyCode:   envelope.CodeCapabilityUnsupported,
+						DenyReason: DenyReasonWDAUnavailable,
+					}, nil
+				}
 				return ProviderDecision{}, rerr
 			}
 
 			rollbackLease := func(reason string) error {
-				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", caps.Profile, reason)
+				return rollbackReservedSlot(cfg, sel.Serial, resSlot, callerFP, "lend", "lend-local", cfg.ownerName(), "lend_rolled_back", resSlot.caps.Profile, reason)
 			}
 
 			ttlSec := int(sel.TTL / time.Second)
+			codec := leaseCodecFor(resSlot.platform, resSlot.caps)
 			// Mandatory audit persistence BEFORE transmitting Grant; failure
 			// rolls back the pool lease while preserving the bumped fence.
-			if aerr := appendSessionAudit(cfg, "lend_granted", "lend-local", cfg.ownerName(), "lend", callerFP, sel.Serial, resSlot.leaseID, resSlot.fence, string(caps.Profile), []string{string(sel.Rights)}, "anyone using the caller's computer account", fmt.Sprintf("ttl=%ds broker=%s", ttlSec, inv.BrokerURL)); aerr != nil {
+			if aerr := appendSessionAudit(cfg, "lend_granted", "lend-local", cfg.ownerName(), "lend", callerFP, RedactedDeviceID(resSlot.platform, sel.Serial), resSlot.platform, resSlot.deviceKind, codec, string(resSlot.wdaEligibility), resSlot.leaseID, resSlot.fence, string(resSlot.caps.Profile), []string{string(sel.Rights)}, "anyone using the caller's computer account", fmt.Sprintf("ttl=%ds broker=%s", ttlSec, inv.BrokerURL)); aerr != nil {
 				if rbErr := rollbackLease("audit_persistence_failed"); rbErr != nil {
 					return ProviderDecision{}, envelope.New(envelope.CodeInternal, "persist lend audit entry: %v (rollback release also failed: %v)", aerr, rbErr)
 				}
@@ -713,11 +891,14 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 			ownerSTUN := cfg.effectiveSTUN()
 			var grantProps map[string]string
-			if sel.Rights.AllowsADB() {
+			if sel.Rights.AllowsDeviceProps() {
 				// Spec §3.3: fixed props are exposed only for info and debug, never view or interact.
 				grantProps = resSlot.deviceProps
 			}
 			grant, hostPriv, hostEphPriv, gerr := BuildSignedGrant(req, GrantSpec{
+				Platform:       resSlot.platform,
+				DeviceKind:     resSlot.deviceKind,
+				WDAEligibility: resSlot.wdaEligibility,
 				Slot:           sel.Serial,
 				Serial:         sel.Serial,
 				Executor:       "lend",
@@ -808,6 +989,9 @@ func serveGrantedHostSession(
 		DeviceProps:                 granted.deviceProps,
 		DialUpstream:                cfg.DialUpstream,
 		ExpectedUpstreamTransportID: granted.transportID,
+		DeviceSet:                   granted.deviceSet,
+		CoreDeviceID:                granted.coreDeviceID,
+		RequiresBoot:                granted.requiresBoot,
 		StateDir:                    cfg.StateDir,
 		RevSocketRoot:               store.RevSocketDir(cfg.StateDir),
 		Now:                         cfg.now,
@@ -1170,6 +1354,9 @@ func serveGrantedHostSession(
 				}
 				cfg.OnGrantActivated(ActiveLendInfo{
 					LeaseID:          tk.LeaseID,
+					Platform:         tk.Platform,
+					DeviceKind:       tk.DeviceKind,
+					WDAEligibility:   granted.wdaEligibility,
 					Serial:           tk.Serial,
 					Model:            granted.model,
 					Fence:            tk.Fence,
@@ -1311,8 +1498,8 @@ func serveGrantedHostSession(
 
 	bridge.WaitCleanup()
 	if bridge.CleanupPending() {
-		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", tk.Serial))
-		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
+		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
 	} else {
 		lgate.settleReuse(nil)
 		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
@@ -1335,10 +1522,16 @@ func serveGrantedHostSession(
 		ls = ls.Ended()
 		histLink = &ls
 	}
+	redactedID := RedactedDeviceID(tk.Platform, tk.Serial)
+	codec := leaseCodecFor(tk.Platform, tk.Capabilities)
 	recordCleanupErr(AppendHistory(cfg.StateDir, HistoryEntry{
 		Timestamp:         endedAt.Format(time.RFC3339),
 		LeaseID:           tk.LeaseID,
-		Serial:            tk.Serial,
+		Platform:          tk.Platform,
+		DeviceKind:        tk.DeviceKind,
+		Codec:             codec,
+		WDA:               string(granted.wdaEligibility),
+		Serial:            redactedID,
 		Model:             granted.model,
 		Fence:             tk.Fence,
 		Rights:            granted.rights,
@@ -1358,7 +1551,7 @@ func serveGrantedHostSession(
 	if auditHostID == "" {
 		auditHostID = tk.HostID
 	}
-	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, tk.Serial, tk.LeaseID, tk.Fence, string(tk.Capabilities.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
+	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, redactedID, tk.Platform, tk.DeviceKind, codec, string(granted.wdaEligibility), tk.LeaseID, tk.Fence, string(tk.Capabilities.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()
@@ -1377,6 +1570,9 @@ func serveGrantedHostSession(
 	res := WorkerResult{
 		Granted:           true,
 		LeaseID:           tk.LeaseID,
+		Platform:          tk.Platform,
+		DeviceKind:        tk.DeviceKind,
+		WDAEligibility:    granted.wdaEligibility,
 		Serial:            tk.Serial,
 		Model:             granted.model,
 		Fence:             tk.Fence,
@@ -1400,8 +1596,18 @@ func serveGrantedHostSession(
 	return res, nil
 }
 
+func leaseCodecFor(platform string, caps tunnel.Capabilities) string {
+	if !caps.AllowScreen {
+		return ""
+	}
+	if platform == tunnel.PlatformIOS {
+		return "mjpeg"
+	}
+	return "h264"
+}
+
 //go:noinline
-func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, callerFP, slot, leaseID string, fence uint64, profile string, rights []string, audience, detail string) error {
+func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, callerFP, slot, platform, deviceKind, codec, wda, leaseID string, fence uint64, profile string, rights []string, audience, detail string) error {
 	return store.AppendAudit(cfg.StateDir, store.AuditEntry{
 		Event:                   event,
 		HostID:                  hostID,
@@ -1412,6 +1618,10 @@ func appendSessionAudit(cfg WorkerConfig, event, hostID, approver, executor, cal
 		TrustMode:               "shared_uid",
 		Audience:                audience,
 		Slot:                    slot,
+		Platform:                platform,
+		DeviceKind:              deviceKind,
+		Codec:                   codec,
+		WDA:                     wda,
 		LeaseID:                 leaseID,
 		Fence:                   fence,
 		Profile:                 profile,
@@ -1427,7 +1637,7 @@ func rollbackReservedSlot(cfg WorkerConfig, serial string, resSlot reservedGrant
 	if resSlot.ctlSrv != nil {
 		_ = resSlot.ctlSrv.Close()
 	}
-	_ = appendSessionAudit(cfg, event, hostID, approver, executor, callerFP, serial, resSlot.leaseID, resSlot.fence, string(profile), nil, "", reason)
+	_ = appendSessionAudit(cfg, event, hostID, approver, executor, callerFP, RedactedDeviceID(resSlot.platform, serial), resSlot.platform, resSlot.deviceKind, leaseCodecFor(resSlot.platform, resSlot.caps), string(resSlot.wdaEligibility), resSlot.leaseID, resSlot.fence, string(profile), nil, "", reason)
 	return relErr
 }
 
@@ -1584,14 +1794,32 @@ func watchDualDeadline(ctx context.Context, dl *tunnel.DualDeadline, onExpired f
 	}
 }
 
-// FilterAndAnnotateDevices filters out emulators and annotates each physical
-// Android phone with live pool lease / cleanup_pending / revocation-pending
-// busy status without creating any state directory or lock file.
+// FilterAndAnnotateDevices annotates discovered host devices (all four kinds)
+// with live pool lease / cleanup_pending / revocation-pending / virtual-device
+// mutex busy status without creating any state directory or lock file.
 func FilterAndAnnotateDevices(ctx context.Context, stateDir string, devices []DeviceOption, now time.Time, pidAlive func(int) bool) []DeviceOption {
-	return filterAndAnnotateDevices(ctx, stateDir, devices, now, pidAlive)
+	return FilterAndAnnotateDevicesForFilter(ctx, stateDir, devices, PlatformFilterAll, KindFilterAny, now, pidAlive)
 }
 
-func filterAndAnnotateDevices(ctx context.Context, stateDir string, devices []DeviceOption, now time.Time, pidAlive func(int) bool) []DeviceOption {
+// FilterAndAnnotateDevicesForFilter filters discovered host devices against the
+// Caller's (platFilter, kindFilter) and annotates every matching device under
+// pool.lock (LOCK_SH) using the exact same CheckVirtualDeviceMutex predicate
+// enforced by reserveSlotInPool (v1.0.0 spec §§1.4, 3).
+func FilterAndAnnotateDevicesForFilter(
+	ctx context.Context,
+	stateDir string,
+	devices []DeviceOption,
+	platFilter PlatformFilter,
+	kindFilter KindFilter,
+	now time.Time,
+	pidAlive func(int) bool,
+) []DeviceOption {
+	if platFilter == "" {
+		platFilter = PlatformFilterAll
+	}
+	if kindFilter == "" {
+		kindFilter = KindFilterAny
+	}
 	h, err := lock.AcquireIfExists(ctx, stateDir, lock.DefaultTimeout)
 	if err == nil {
 		defer h.Release()
@@ -1606,7 +1834,15 @@ func filterAndAnnotateDevices(ctx context.Context, stateDir string, devices []De
 
 	out := make([]DeviceOption, 0, len(devices))
 	for _, d := range devices {
-		if d.Serial == "" || strings.HasPrefix(d.Serial, "emulator-") {
+		if d.Serial == "" {
+			continue
+		}
+		d.Platform = d.EffectivePlatform()
+		d.DeviceKind = d.EffectiveDeviceKind()
+		if !tunnel.ValidPlatformDeviceKind(d.Platform, d.DeviceKind) {
+			continue
+		}
+		if !platFilter.Matches(d.Platform) || !kindFilter.Matches(d.DeviceKind) {
 			continue
 		}
 		if d.TransportID == 0 {
@@ -1621,34 +1857,45 @@ func filterAndAnnotateDevices(ctx context.Context, stateDir string, devices []De
 		} else if cur, busy := live[d.Serial]; busy {
 			d.Busy = true
 			d.BusyReason = fmt.Sprintf("leased by %s (%s)", cur.Owner, cur.LeaseID)
+		} else if blocked, _ := CheckVirtualDeviceMutex(d.Serial, d.DeviceKind, live, effCleanup, expScoped); blocked {
+			d.Busy = true
+			d.BusyReason = DenyReasonVirtualDeviceExclusive
 		}
 		out = append(out, d)
 	}
 	return out
 }
 
-func reserveSlotInPool(
-	ctx context.Context,
-	stateDir, serial string,
-	expectedTransportID uint64,
-	callerFP, brokerURL string,
-	rights Rights,
-	profile tunnel.Profile,
-	ttl time.Duration,
-	lockTimeout time.Duration,
-	nowFn func() time.Time,
-	nowMono func() time.Duration,
-	selfPID int,
-	pidAlive func(int) bool,
-	discover func(context.Context) ([]DeviceOption, error),
-	startControl ControlStarter,
-	onRevoke func(envelope.Code) error,
-	allowEmulator bool,
-	requireTransportID bool,
-	transport string,
-	ownerPrefix string,
-) (reservedGrant, error) {
-	h, err := lock.Acquire(ctx, stateDir, lockTimeout)
+type reserveRequest struct {
+	stateDir             string
+	serial               string
+	expectedPlatform     string
+	expectedDeviceKind   string
+	expectedTransportID  uint64
+	expectedDeviceSet    string
+	expectedCoreDeviceID string
+	reqPlatformFilter    PlatformFilter
+	reqKindFilter        KindFilter
+	callerFP             string
+	brokerURL            string
+	rights               Rights
+	requireScreen        bool
+	ttl                  time.Duration
+	lockTimeout          time.Duration
+	nowFn                func() time.Time
+	nowMono              func() time.Duration
+	selfPID              int
+	pidAlive             func(int) bool
+	discover             func(context.Context) ([]DeviceOption, error)
+	startControl         ControlStarter
+	onRevoke             func(envelope.Code) error
+	requireTransportID   bool
+	transport            string
+	ownerPrefix          string
+}
+
+func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, error) {
+	h, err := lock.Acquire(ctx, r.stateDir, r.lockTimeout)
 	if err != nil {
 		return reservedGrant{}, err
 	}
@@ -1661,40 +1908,46 @@ func reserveSlotInPool(
 	}
 	defer releasePoolLock()
 
-	now := nowFn().UTC()
-	live, err := store.ReadAndReapLeases(stateDir, now, pidAlive, true)
+	now := r.nowFn().UTC()
+	live, err := store.ReadAndReapLeases(r.stateDir, now, r.pidAlive, true)
 	if err != nil {
 		return reservedGrant{}, err
 	}
-	effCleanup, err := store.ReadEffectiveCleanupPending(stateDir, now, pidAlive)
+	effCleanup, err := store.ReadEffectiveCleanupPending(r.stateDir, now, r.pidAlive)
 	if err != nil {
 		return reservedGrant{}, err
 	}
-	if cp, parked := effCleanup[serial]; parked {
-		return reservedGrant{}, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", serial, cp.Detail)
+	if cp, parked := effCleanup[r.serial]; parked {
+		return reservedGrant{}, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", RedactedDeviceID(cp.Platform, r.serial), cp.Detail)
 	}
-	expScoped, err := store.ReadExpiredLiveScopedLeases(stateDir, now, pidAlive)
+	expScoped, err := store.ReadExpiredLiveScopedLeases(r.stateDir, now, r.pidAlive)
 	if err != nil {
 		return reservedGrant{}, err
 	}
 	for _, rec := range expScoped {
-		if rec.Serial == serial {
-			return reservedGrant{}, envelope.New(envelope.CodeResourceLocked, "slot %s expired scoped lease %s (fence %d) has not completed revocation barrier", serial, rec.LeaseID, rec.Fence)
+		if rec.Serial == r.serial {
+			return reservedGrant{}, envelope.New(envelope.CodeResourceLocked, "slot %s expired scoped lease %s (fence %d) has not completed revocation barrier", RedactedDeviceID(rec.Platform, r.serial), rec.LeaseID, rec.Fence)
 		}
 	}
-	if cur, busy := live[serial]; busy {
-		return reservedGrant{}, envelope.New(envelope.CodeHeldByOther, "slot %s is currently leased by %s (lease %s, fence %d)", serial, cur.Owner, cur.LeaseID, cur.Fence)
+	if cur, busy := live[r.serial]; busy {
+		return reservedGrant{}, envelope.New(envelope.CodeHeldByOther, "slot %s is currently leased by %s (lease %s, fence %d)", RedactedDeviceID(cur.Platform, r.serial), cur.Owner, cur.LeaseID, cur.Fence)
 	}
-	if rawRec, hasRaw, rerr := store.ReadLeaseRaw(stateDir, serial); rerr == nil && hasRaw {
+	if rawRec, hasRaw, rerr := store.ReadLeaseRaw(r.stateDir, r.serial); rerr == nil && hasRaw {
 		if store.HasPendingReverseCleanup(rawRec) {
-			return reservedGrant{}, envelope.New(envelope.CodeCleanupPending, "slot %s has unconfirmed reverse cleanup from lease %s", serial, rawRec.LeaseID)
+			return reservedGrant{}, envelope.New(envelope.CodeCleanupPending, "slot %s has unconfirmed reverse cleanup from lease %s", RedactedDeviceID(rawRec.Platform, r.serial), rawRec.LeaseID)
 		}
+	}
+	// Early symmetric virtual-device mutex check BEFORE discovery or fence bump
+	// (catches M1 unconditionally and M2 whenever target kind is already known).
+	if blocked, _ := CheckVirtualDeviceMutex(r.serial, r.expectedDeviceKind, live, effCleanup, expScoped); blocked {
+		return reservedGrant{}, VirtualMutexError()
 	}
 
-	// Re-verify the chosen physical phone and its transport identity INSIDE
-	// pool.lock with a bounded observation BEFORE bumping the fence (S2-4).
+	// Re-verify the chosen device and its platform-specific transport identity
+	// INSIDE pool.lock with a bounded observation BEFORE bumping the fence
+	// (v0.9.0 S2-4, v1.0.0 spec §2.2).
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, defaultPhoneVerifyTimeout)
-	freshDevices, derr := discover(verifyCtx)
+	freshDevices, derr := r.discover(verifyCtx)
 	verifyCancel()
 	if derr != nil {
 		return reservedGrant{}, derr
@@ -1702,47 +1955,105 @@ func reserveSlotInPool(
 	var chosen *DeviceOption
 	for i := range freshDevices {
 		d := &freshDevices[i]
-		if !allowEmulator && strings.HasPrefix(d.Serial, "emulator-") {
-			continue
-		}
-		if d.Serial == serial {
+		if d.Serial == r.serial {
 			chosen = d
 			break
 		}
 	}
 	if chosen == nil {
-		return reservedGrant{}, envelope.New(envelope.CodeNotFound, "selected Android device %s is no longer attached", serial)
+		return reservedGrant{}, envelope.New(envelope.CodeNotFound, "selected device is no longer attached")
 	}
-	if chosen.State != "device" {
-		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s is %s (must be device)", serial, chosen.State)
+
+	plat := chosen.EffectivePlatform()
+	kind := chosen.EffectiveDeviceKind()
+	if !tunnel.ValidPlatformDeviceKind(plat, kind) {
+		return reservedGrant{}, envelope.New(envelope.CodeCapabilityUnsupported, "selected device has unsupported platform/kind")
 	}
-	observedTID := chosen.EffectiveTransportID()
-	if requireTransportID && (expectedTransportID == 0 || observedTID == 0 || observedTID != expectedTransportID) {
-		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport_id mismatch (want %d, got %d)", serial, expectedTransportID, observedTID)
+	if r.expectedPlatform != "" && plat != r.expectedPlatform {
+		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device platform changed; retry approval")
 	}
-	if expectedTransportID > 0 && observedTID != expectedTransportID {
-		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected phone %s adb transport changed or disappeared (%d -> %d); retry approval", serial, expectedTransportID, observedTID)
+	if r.expectedDeviceKind != "" && kind != r.expectedDeviceKind {
+		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device kind changed; retry approval")
+	}
+	if r.reqPlatformFilter != "" && !r.reqPlatformFilter.Matches(plat) {
+		return reservedGrant{}, envelope.New(envelope.CodeInvalidInput, "selected device does not match requested platform filter")
+	}
+	if r.reqKindFilter != "" && !r.reqKindFilter.Matches(kind) {
+		return reservedGrant{}, envelope.New(envelope.CodeInvalidInput, "selected device does not match requested kind filter")
+	}
+
+	// Full symmetric virtual-device mutex check with freshly verified kind
+	// BEFORE bumping the fence (v1.0.0 spec §3).
+	if blocked, _ := CheckVirtualDeviceMutex(r.serial, kind, live, effCleanup, expScoped); blocked {
+		return reservedGrant{}, VirtualMutexError()
+	}
+
+	// Platform-specific identity & readiness re-verification (v1.0.0 spec §2.2).
+	var observedTID uint64
+	switch plat {
+	case tunnel.PlatformAndroid:
+		if chosen.State != "device" {
+			return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s is %s (must be device)", r.serial, chosen.State)
+		}
+		observedTID = chosen.EffectiveTransportID()
+		if r.requireTransportID && (r.expectedTransportID == 0 || observedTID == 0 || observedTID != r.expectedTransportID) {
+			return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport_id mismatch (want %d, got %d)", r.serial, r.expectedTransportID, observedTID)
+		}
+		if r.expectedTransportID > 0 && observedTID != r.expectedTransportID {
+			return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport changed or disappeared (%d -> %d); retry approval", r.serial, r.expectedTransportID, observedTID)
+		}
+	case tunnel.PlatformIOS:
+		if kind == tunnel.DeviceKindSimulator {
+			if chosen.State != "booted" && chosen.State != "device" && !(chosen.State == "shutdown" && chosen.RequiresBoot) {
+				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator is %s", chosen.State)
+			}
+			if chosen.DeviceSet == "" {
+				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator is missing device_set binding")
+			}
+			if r.expectedDeviceSet != "" && chosen.DeviceSet != r.expectedDeviceSet {
+				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator device_set changed; retry approval")
+			}
+		} else {
+			if chosen.State != "device" {
+				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS device is %s (must be device)", chosen.State)
+			}
+			if chosen.CoreDeviceID == "" {
+				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS physical device is missing CoreDevice identifier")
+			}
+			if r.expectedCoreDeviceID != "" && chosen.CoreDeviceID != r.expectedCoreDeviceID {
+				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS physical device CoreDevice identifier changed; retry approval")
+			}
+		}
+	}
+
+	if plat == tunnel.PlatformIOS && chosen.WDAEligibility != "" && !hostcap.ValidWDAEligibility(chosen.WDAEligibility) {
+		return reservedGrant{}, envelope.New(envelope.CodeInternal, "invalid iOS WDA eligibility from discovery")
+	}
+	wdaEligible := plat == tunnel.PlatformAndroid || chosen.WDAEligibility == hostcap.WDAEligible
+	caps, cerr := r.rights.CapabilitiesFor(plat, wdaEligible, r.requireScreen)
+	if cerr != nil {
+		return reservedGrant{}, cerr
 	}
 
 	leaseID, err := store.NewLeaseID()
 	if err != nil {
 		return reservedGrant{}, err
 	}
-	grantNow := nowFn().UTC()
-	ttlSec := int(ttl / time.Second)
+	grantNow := r.nowFn().UTC()
+	ttlSec := int(r.ttl / time.Second)
 	expiresWall := time.Unix(grantNow.Unix()+int64(ttlSec), 0).UTC()
 	// Anchor the wall+monotonic DualDeadline ONCE at issuance so Accept delay
 	// and bridge attach count against the exact same monotonic budget (S2-1).
-	leaseDL := tunnel.NewDualDeadline(leaseID, expiresWall, ttl, nowFn, nowMono)
+	leaseDL := tunnel.NewDualDeadline(leaseID, expiresWall, r.ttl, r.nowFn, r.nowMono)
 
-	fence, err := store.BumpFence(stateDir, serial, 0, grantNow)
+	fence, err := store.BumpFence(r.stateDir, r.serial, 0, grantNow)
 	if err != nil {
 		return reservedGrant{}, err
 	}
 
 	// Bind the 0600 control socket BEFORE writing leases/<serial>.json so no
 	// pre-Accept pool lease ever exists without a live revocation barrier.
-	ctlSrv, err := startControl(stateDir, leaseID, fence, onRevoke)
+	ctlSrv, err := r.startControl(r.stateDir, leaseID, fence, r.onRevoke)
 	if err != nil {
 		return reservedGrant{}, err
 	}
@@ -1752,36 +2063,38 @@ func reserveSlotInPool(
 	for k, v := range chosen.Props {
 		propsCopy[k] = v
 	}
-	kind := "physical"
-	if strings.HasPrefix(serial, "emulator-") {
-		kind = "emulator"
+	pid := r.selfPID
+	udid := ""
+	if plat == tunnel.PlatformIOS {
+		udid = r.serial
 	}
-	pid := selfPID
 	rec := store.LeaseRecord{
 		LeaseID:      leaseID,
-		Serial:       serial,
-		Slot:         serial,
-		Platform:     "android",
+		Serial:       r.serial,
+		Slot:         r.serial,
+		Platform:     plat,
 		Kind:         kind,
-		Owner:        ownerPrefix + callerFP,
+		DeviceSet:    chosen.DeviceSet,
+		UDID:         udid,
+		Owner:        r.ownerPrefix + r.callerFP,
 		Principal:    tunnel.UnverifiedRemoteCallerLabel,
 		PID:          &pid,
 		Fence:        fence,
-		Transport:    transport,
-		Profile:      string(profile),
+		Transport:    r.transport,
+		Profile:      string(caps.Profile),
 		Scoped:       true,
-		Lend:         &store.LendLeaseMeta{Rights: string(rights), CallerFP: callerFP, Broker: brokerURL, Model: model},
+		Lend:         &store.LendLeaseMeta{Rights: string(r.rights), CallerFP: r.callerFP, Broker: r.brokerURL, Model: model},
 		CreatedAt:    grantNow.Format(time.RFC3339),
 		TTLSec:       ttlSec,
 		ExpiresEpoch: expiresWall.Unix(),
 		ExpiresAt:    expiresWall.Format(time.RFC3339),
 	}
-	if err := store.WriteLeaseAtomic(stateDir, serial, rec); err != nil {
+	if err := store.WriteLeaseAtomic(r.stateDir, r.serial, rec); err != nil {
 		// WriteLeaseAtomic may fail after atomic rename (e.g. dir fsync);
 		// clean up any partially published exact (leaseID, fence) record while
 		// still holding pool.lock, keeping the bumped fence.
-		if cur, ok, rerr := store.ReadLeaseRaw(stateDir, serial); rerr == nil && ok && cur.LeaseID == leaseID && cur.Fence == fence {
-			_ = store.DeleteLease(stateDir, serial)
+		if cur, ok, rerr := store.ReadLeaseRaw(r.stateDir, r.serial); rerr == nil && ok && cur.LeaseID == leaseID && cur.Fence == fence {
+			_ = store.DeleteLease(r.stateDir, r.serial)
 		}
 		// Release pool.lock BEFORE joining ctlSrv.Close() so failed
 		// publication can never deadlock (S2-8); the control handler never
@@ -1791,15 +2104,22 @@ func reserveSlotInPool(
 		return reservedGrant{}, err
 	}
 	return reservedGrant{
-		leaseID:     leaseID,
-		fence:       fence,
-		startedAt:   grantNow,
-		expiresWall: expiresWall,
-		leaseDL:     leaseDL,
-		ctlSrv:      ctlSrv,
-		model:       model,
-		transportID: observedTID,
-		deviceProps: propsCopy,
+		leaseID:        leaseID,
+		fence:          fence,
+		platform:       plat,
+		deviceKind:     kind,
+		caps:           caps,
+		wdaEligibility: chosen.WDAEligibility,
+		deviceSet:      chosen.DeviceSet,
+		coreDeviceID:   chosen.CoreDeviceID,
+		requiresBoot:   chosen.RequiresBoot,
+		startedAt:      grantNow,
+		expiresWall:    expiresWall,
+		leaseDL:        leaseDL,
+		ctlSrv:         ctlSrv,
+		model:          model,
+		transportID:    observedTID,
+		deviceProps:    propsCopy,
 	}, nil
 }
 
@@ -1841,14 +2161,14 @@ func releaseLendSlotInPool(stateDir, serial, leaseID string, fence uint64, lockT
 	return store.DeleteLease(stateDir, serial)
 }
 
-func markLendCleanupPending(stateDir, serial, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {
+func markLendCleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {
 	h, err := lock.Acquire(context.Background(), stateDir, lockTimeout)
 	if err != nil {
 		return err
 	}
 	defer h.Release()
 	_ = store.MarkLeaseCleanupPending(stateDir, serial, leaseID, fence, detail)
-	return store.WriteCleanupPending(stateDir, serial, detail, now)
+	return store.WriteCleanupPendingWithMeta(stateDir, serial, platform, kind, true, detail, now)
 }
 
 // leaseGate is the lease's session.Gate whose predicate follows the device

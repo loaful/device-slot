@@ -86,6 +86,9 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 	fmt.Fprintf(p.errOut, "  Fingerprint: %s\n", prompt.CallerFingerprint)
 	fmt.Fprintf(p.errOut, "  Broker:      %s\n", prompt.Broker)
 	fmt.Fprintf(p.errOut, "  Rights:      %s\n", prompt.RequestedRights)
+	if prompt.PlatformFilter != "" || prompt.KindFilter != "" {
+		fmt.Fprintf(p.errOut, "  Filter:      platform=%s kind=%s\n", prompt.PlatformFilter, prompt.KindFilter)
+	}
 	if effectiveTTL < prompt.RequestedTTL {
 		fmt.Fprintf(p.errOut, "  Duration:    %s (until %s local; clamped from requested %s)\n",
 			effectiveTTL.Round(time.Second), untilLocal, prompt.RequestedTTL.Round(time.Second))
@@ -101,7 +104,7 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 		fmt.Fprintf(p.errOut, "  ADB error:   %s\n", sanitize.Strip(prompt.DiscoveryErr))
 	}
 
-	fmt.Fprintf(p.errOut, "\nPhysical Android phones:\n")
+	fmt.Fprintf(p.errOut, "\nAvailable devices:\n")
 	var readyIndices []int
 	if len(prompt.Devices) == 0 {
 		fmt.Fprintf(p.errOut, "  (none detected)\n")
@@ -112,19 +115,23 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 		switch {
 		case d.Busy:
 			status = "busy (" + sanitize.Strip(d.BusyReason) + ")"
-		case d.State == "device":
-			status = "ready"
+		case d.Ready():
+			if d.RequiresBoot && d.State == "shutdown" {
+				status = "shutdown (boots on grant)"
+			} else {
+				status = "ready"
+			}
 			readyIndices = append(readyIndices, i)
 		case d.State == "unauthorized":
 			status = "unauthorized (accept the USB debugging prompt on the phone)"
 		case d.State == "offline":
 			status = "offline"
 		}
-		fmt.Fprintf(p.errOut, "  [%d] %s (%s) — %s\n", idx, sanitize.Strip(d.DisplayName()), d.Serial, status)
+		fmt.Fprintf(p.errOut, "  [%d] [%s/%s] %s (%s) — %s\n", idx, d.EffectivePlatform(), d.EffectiveDeviceKind(), sanitize.Strip(d.DisplayName()), d.Serial, status)
 	}
 
 	if len(readyIndices) == 0 {
-		fmt.Fprintf(p.errOut, "\nNo ready physical Android phone available.\n")
+		fmt.Fprintf(p.errOut, "\nNo ready matching device available.\n")
 		fmt.Fprintf(p.errOut, "Type \"deny\" to refuse, or press Enter to Cancel [Cancel]: ")
 		ans, ok := p.lr.nextCtx(ctx)
 		if !ok {
@@ -164,6 +171,13 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 	case lend.RightsDebug:
 		fmt.Fprintf(p.errOut, "Grant full ADB debugging on %s\n", model)
 		fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, run, and read app data on this phone until %s (includes ADB shell, pushing/running binaries, and screen view/input). Apps installed or changes made remain after the lend ends.\n", untilLocal)
+		if chosen.IsVirtual() {
+			if chosen.EffectivePlatform() == "ios" {
+				fmt.Fprintf(p.errOut, "Notice: Debug rights let the borrower run programs on this Mac as you.\n")
+			} else {
+				fmt.Fprintf(p.errOut, "Notice: Virtual device can reach this Mac's loopback services under Debug rights.\n")
+			}
+		}
 		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant full ADB debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
 	case lend.RightsInteract:
 		fmt.Fprintf(p.errOut, "Grant screen view and input on %s until %s (touch/key/text/scroll; no clipboard or ADB shell).\n", model, untilLocal)
@@ -183,10 +197,15 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 	switch strings.ToLower(ans) {
 	case "grant":
 		return lend.ConsentSelection{
-			Action: lend.ActionGrant,
-			Serial: chosen.Serial,
-			Rights: prompt.RequestedRights,
-			TTL:    effectiveTTL,
+			Action:       lend.ActionGrant,
+			Serial:       chosen.Serial,
+			Platform:     chosen.EffectivePlatform(),
+			DeviceKind:   chosen.EffectiveDeviceKind(),
+			TransportID:  chosen.EffectiveTransportID(),
+			DeviceSet:    chosen.DeviceSet,
+			CoreDeviceID: chosen.CoreDeviceID,
+			Rights:       prompt.RequestedRights,
+			TTL:          effectiveTTL,
 		}, nil
 	case "deny":
 		return lend.ConsentSelection{

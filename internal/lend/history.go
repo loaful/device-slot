@@ -41,6 +41,10 @@ const (
 type HistoryEntry struct {
 	Timestamp         string           `json:"ts"`
 	LeaseID           string           `json:"lease_id"`
+	Platform          string           `json:"platform,omitempty"`
+	DeviceKind        string           `json:"device_kind,omitempty"`
+	Codec             string           `json:"codec,omitempty"`
+	WDA               string           `json:"wda,omitempty"`
 	Serial            string           `json:"serial"`
 	Model             string           `json:"model,omitempty"`
 	Fence             uint64           `json:"fence"`

@@ -29,11 +29,10 @@ import (
 )
 
 const (
-	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v5 lend
-	// bootstrap and post-Accept signaling channel (v0.7.0 clean-slate bump so
-	// mixed v0.6.0/v0.7.0 builds fail cleanly at TLS ALPN instead of mid-flight
-	// on split FallbackReason enums or the post-Commit ctl attribution RPC).
-	LendALPN = "device-slot-lend/6"
+	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v7 lend
+	// bootstrap and post-Accept signaling channel (v1.0.0 clean-slate bump for
+	// platform/kind/require_screen Request fields and four-kind lending).
+	LendALPN = "device-slot-lend/7"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
@@ -148,7 +147,7 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 
 // CallerServerTLSConfig builds the Caller's TLS 1.3 server config presenting a
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
-// with exact ALPN device-slot-lend/6, no resumption, no 0-RTT, and no Web PKI.
+// with exact ALPN device-slot-lend/7, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedRecipientPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeInvalidInput, "caller TLS server requires 32-byte recipient key pin P")
@@ -176,7 +175,7 @@ func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub e
 
 // ProviderClientTLSConfig builds the Provider's TLS 1.3 client config
 // presenting a self-signed cert for P=pub(I) and pinning the Caller's exact
-// server key C, with exact ALPN device-slot-lend/6, no resumption, no 0-RTT,
+// server key C, with exact ALPN device-slot-lend/7, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {
@@ -639,10 +638,24 @@ func RunProviderBootstrapWithSignaling(
 			var drain [1]byte
 			_, _ = tlsConn.Read(drain[:])
 		}
+		if decision.DenyCode == envelope.CodeResourceLocked && deny.Reason == DenyReasonVirtualDeviceExclusive {
+			return nil, VirtualMutexError()
+		}
 		if decision.DenyCode == envelope.CodeCapabilityUnsupported {
+			if deny.Reason == DenyReasonWDAUnavailable {
+				return nil, WDAUnavailableError()
+			}
 			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "%s", strings.TrimSpace(decision.DenyReason))
 		}
-		return nil, envelope.New(denyCode, "lend request denied by device owner")
+		if decision.DenyCode == envelope.CodeNotFound && deny.Reason == DenyReasonNoMatchingDevice {
+			return nil, envelope.New(envelope.CodeNotFound, "no matching device").
+				WithDetails(map[string]any{"reason": DenyReasonNoMatchingDevice})
+		}
+		err := envelope.New(denyCode, "lend request denied by device owner")
+		if IsClosedDenyReason(deny.Reason) {
+			err = err.WithDetails(map[string]any{"reason": deny.Reason})
+		}
+		return nil, err
 	}
 	if decision.Grant == nil {
 		// Silent Cancel/Escape/timeout: send nothing so Caller may re-enter wait.
@@ -850,6 +863,13 @@ type CallerOfferOptions struct {
 	Transport TransportMode
 	// STUNDisabled disables STUN gathering when true (default false -> stun=true).
 	STUNDisabled bool
+	// Platform filters eligible remote devices by platform (default all).
+	Platform PlatformFilter
+	// Kind filters eligible remote devices by kind class (default any).
+	Kind KindFilter
+	// RequireScreen requires the granted lease to include cap/screen. Always
+	// forced true for view/interact rights and rejected for info rights.
+	RequireScreen bool
 }
 
 // NewCallerOffer constructs a CallerOffer binding secret and requested rights/TTL.
@@ -870,6 +890,21 @@ func NewCallerOffer(secret *CallerSecret, rights Rights, ttl time.Duration, advi
 	if !transportMode.Valid() {
 		return nil, envelope.New(envelope.CodeInvalidInput, "unsupported transport %q", transportMode)
 	}
+	platFilter := opts.Platform
+	if platFilter == "" {
+		platFilter = PlatformFilterAll
+	}
+	if !platFilter.Valid() {
+		return nil, envelope.New(envelope.CodeInvalidInput, "unsupported platform filter %q", platFilter)
+	}
+	kindFilter := opts.Kind
+	if kindFilter == "" {
+		kindFilter = KindFilterAny
+	}
+	if !kindFilter.Valid() {
+		return nil, envelope.New(envelope.CodeInvalidInput, "unsupported kind filter %q", kindFilter)
+	}
+	reqScreen := opts.RequireScreen || rights == RightsView || rights == RightsInteract
 	req := Request{
 		Type:               msgTypeRequest,
 		Version:            ProtocolVersion,
@@ -880,6 +915,9 @@ func NewCallerOffer(secret *CallerSecret, rights Rights, ttl time.Duration, advi
 		CallerDataPub:      append([]byte(nil), secret.CallerDataPriv.PublicKey().Bytes()...),
 		RightsVersion:      RightsVersion,
 		Rights:             rights,
+		Platform:           platFilter,
+		Kind:               kindFilter,
+		RequireScreen:      reqScreen,
 		TTLSec:             int(ttl / time.Second),
 		Transport:          transportMode,
 		STUN:               !opts.STUNDisabled,
@@ -1219,10 +1257,15 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 			reason = "device owner denied the lend request"
 		}
 		code := envelope.CodeLeaseNotApproved
-		if deny.Code == envelope.CodeCapabilityUnsupported {
-			code = envelope.CodeCapabilityUnsupported
+		switch deny.Code {
+		case envelope.CodeCapabilityUnsupported, envelope.CodeResourceLocked, envelope.CodeNotFound, envelope.CodeLeaseNotApproved:
+			code = deny.Code
 		}
-		return nil, true, envelope.New(code, "%s", reason)
+		derr := envelope.New(code, "%s", reason)
+		if IsClosedDenyReason(deny.Reason) {
+			derr = derr.WithDetails(map[string]any{"reason": deny.Reason})
+		}
+		return nil, true, derr
 
 	case msgTypeGrant:
 		var g Grant
@@ -1581,7 +1624,7 @@ func (o *CallerOffer) WaitForGrantWithSignaling(ctx context.Context, httpClient 
 		}
 
 		if terminal {
-			if isOfferExpired() && res == nil && envelope.As(berr).Code != envelope.CodeLeaseNotApproved && envelope.As(berr).Code != envelope.CodeSuperseded {
+			if isOfferExpired() && res == nil && !o.IsConsumed() {
 				return nil, envelope.New(envelope.CodeDeviceCodeExpired, "lend invitation expired")
 			}
 			return res, berr

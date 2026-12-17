@@ -166,7 +166,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 	discover := func(dctx context.Context) ([]lend.DeviceOption, error) {
-		return discoverAndroidDeviceOptions(dctx, env, cfg, adbPort, true)
+		return discoverLendAndroidDevices(dctx, env, cfg, adbPort)
 	}
 	if in.Bool("dry-run") {
 		if len(cfg.ShareBrokers) > 0 {

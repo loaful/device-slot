@@ -1,7 +1,7 @@
-// Package androidhost is the hostcap.Driver for Android physical devices:
-// device access through adbbridge.HostBridge, ADB and screen capabilities
-// through internal/adbcap and internal/screen. Only internal/cli (the
-// composition root) and tests wire it into the lend worker.
+// Package androidhost is the hostcap.Driver and hostcap.Discoverer for Android
+// physical devices and emulators: device access through adbbridge.HostBridge,
+// ADB and screen capabilities through internal/adbcap and internal/screen. Only
+// internal/cli (the composition root) and tests wire it into the lend worker.
 package androidhost
 
 import (
@@ -16,7 +16,7 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// Driver is the Android physical-device hostcap.Driver.
+// Driver is the Android (physical and emulator) hostcap.Driver.
 type Driver struct{}
 
 var _ hostcap.Driver = Driver{}
@@ -76,6 +76,9 @@ func (d device) Close() error {
 func (Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 	if spec.Ticket == nil {
 		return nil, envelope.New(envelope.CodeInternal, "android host driver needs a ticket")
+	}
+	if spec.DialUpstream == nil {
+		return nil, envelope.New(envelope.CodeInternal, "android host driver needs an upstream adb dialer")
 	}
 	tk := spec.Ticket
 	pol := adbcap.PolicyFor(tk.Capabilities)
