@@ -23,6 +23,7 @@ var driverPkgs = []string{
 	"internal/adb", "internal/adbproto", "internal/adbbridge", "internal/adbadapter",
 	"internal/adbcap", "internal/androidhost", "internal/screen",
 	"internal/ios", "internal/ioscap", "internal/ioshost",
+	"internal/usbmux", "internal/wda",
 }
 
 func goListDeps(t *testing.T, root, goos string, pkgs ...string) map[string][]string {
