@@ -162,3 +162,38 @@ export function formatRemaining(seconds: number): string {
   const pad = (n: number) => n.toString().padStart(2, "0");
   return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
 }
+
+/** Zero-secret link telemetry of a remote lease (closed enums, counters). */
+export interface LinkStateView {
+  state: string;
+  path?: string;
+  epoch?: number;
+  rtt_ms?: number;
+  reconnects: number;
+  switches: number;
+}
+
+const LINK_STATES = new Set(["live", "reconnecting", "ended"]);
+const LINK_PATHS = new Set(["direct_lan", "direct_p2p", "turn_udp", "relay"]);
+
+/**
+ * formatLinkState renders a lease's link telemetry for the status bar:
+ * path, epoch, round trip and reconnects. Anything outside the closed
+ * vocabularies is dropped; an unknown state shows nothing.
+ */
+export function formatLinkState(link: LinkStateView | undefined | null): string {
+  if (!link || !LINK_STATES.has(link.state)) return "";
+  const count = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
+  const parts: string[] = [];
+  if (typeof link.path === "string" && LINK_PATHS.has(link.path)) parts.push(link.path);
+  const epoch = count(link.epoch);
+  if (epoch) parts.push(`epoch ${epoch}`);
+  const rtt = count(link.rtt_ms);
+  if (rtt) parts.push(`${rtt} ms`);
+  const rc = count(link.reconnects);
+  parts.push(rc === 1 ? "1 reconnect" : `${rc} reconnects`);
+  const sw = count(link.switches);
+  if (sw) parts.push(sw === 1 ? "1 switch" : `${sw} switches`);
+  if (link.state !== "live") parts.unshift(link.state);
+  return parts.join(" · ");
+}

@@ -119,11 +119,14 @@ type Link struct {
 	causePh  tunnel.ClosePhase
 	lossAt   time.Time
 	recovers int
-	work     map[Carrier]*carrierWork // streams per carrier (GJoin)
-	lost     []*carrierWork           // lost carriers' work not yet joined
-	pubEpoch uint64                   // epoch of the published carrier
-	candSeq  uint32                   // Caller: last candidate sequence
-	onNote   func(tunnel.Note)        // Caller: screen_tx receiver
+	// reconnects counts carriers a recovery published; switches the
+	// governed crossings (link telemetry).
+	reconnects, switches int
+	work                 map[Carrier]*carrierWork // streams per carrier (GJoin)
+	lost                 []*carrierWork           // lost carriers' work not yet joined
+	pubEpoch             uint64                   // epoch of the published carrier
+	candSeq              uint32                   // Caller: last candidate sequence
+	onNote               func(tunnel.Note)        // Caller: screen_tx receiver
 	// candCancel ends the Host's candidate round.
 	candCancel context.CancelFunc
 	candRound  uint32             // the Host's candidate round (its Caller sequence)
@@ -564,6 +567,14 @@ func (l *Link) installNotify(ctx context.Context, c Carrier, from Carrier, viaRe
 	// The Host's ack stays unconfirmed until the Caller's commit_confirm.
 	l.unconf = !l.cfg.Caller
 	l.recovers++
+	// Classified by the install's origin, not the phase: a governed
+	// candidate may replace an incumbent that was lost a moment before it
+	// committed, and it is still a switch.
+	if viaRecovery {
+		l.reconnects++
+	} else {
+		l.switches++
+	}
 	if !l.cfg.Caller {
 		// The window still binds a carrier the Caller has not confirmed:
 		// unconfirmed at the window's end, it did not end the outage and
@@ -922,6 +933,55 @@ func (l *Link) CloseReport() tunnel.CloseReport {
 func (l *Link) LocalAttribution() *tunnel.PathAttribution {
 	c, _, _ := l.current()
 	return c.LocalAttribution()
+}
+
+// Link states of the telemetry.
+const (
+	LinkStateLive         = "live"
+	LinkStateReconnecting = "reconnecting"
+	LinkStateEnded        = "ended"
+)
+
+// LinkTelemetry is the lease's zero-secret link status (v0.9.0 spec §11):
+// closed enums and counters only, never an address, URL, candidate, key
+// or peer text.
+type LinkTelemetry struct {
+	State string // live | reconnecting | ended
+	Path  tunnel.PathKind
+	Epoch uint64
+	// RTT is the serving carrier's smoothed RTT while live: QUIC's on a
+	// direct or TURN carrier, the ctl liveness challenges' on relay (zero:
+	// unknown, reconnecting or ended).
+	RTT        time.Duration
+	Reconnects int // carriers a recovery published after a loss
+	Switches   int // governed crossings
+}
+
+// Telemetry reads the link's current zero-secret status.
+func (l *Link) Telemetry() LinkTelemetry {
+	l.mu.Lock()
+	c, phase := l.cur, l.phase
+	t := LinkTelemetry{Reconnects: l.reconnects, Switches: l.switches}
+	l.mu.Unlock()
+	switch phase {
+	case linkActive:
+		t.State = LinkStateLive
+	case linkEnded:
+		t.State = LinkStateEnded
+	default:
+		t.State = LinkStateReconnecting
+	}
+	t.Path = c.Path()
+	_, t.Epoch, _ = c.Committed()
+	if t.State != LinkStateLive {
+		return t // a lost or ended carrier's RTT is no longer the link's
+	}
+	if st := c.PathStats(); st.OK && st.SmoothedRTT > 0 {
+		t.RTT = st.SmoothedRTT
+	} else {
+		t.RTT = c.CtlRTT()
+	}
+	return t
 }
 
 // LinkEvent is one observable step of a Link (test seam; zero secrets).

@@ -84,6 +84,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
 
 - **Two links, two people.** `lend_link.web_url` and fallback `lend_link.direct_url` go ONLY to the phone owner in 1:1 chat; `screen ui` (`http://127.0.0.1:<port>/#boot=...`) is for the Caller ONLY on the same machine (on a remote executor, `127.0.0.1` is the executor host).
 - **Bounded logs.** Never run unbounded `adb logcat` or `adb shell logcat` over a remote session; take snapshots (`adb logcat -d -t 200`, or `adb logcat -c` before repro and `adb logcat -d -t 500` after) or bound follow time (`timeout 15s adb logcat --pid="$PID"`).
+- **Path switches end ADB streams; retry them.** A held lease survives a path switch or reconnect, but every ADB stream in flight at the crossing ends with EOF (no replay): a running `adb install` fails and a streaming `adb logcat` stops. Re-run the command; while nothing is serving, a new `adb` open fails at once with a retryable error instead of waiting. The lease, `ADB_SERVER_SOCKET`, `DEVICE_SLOT_SCREEN_SOCKET`, and the preview tab stay valid.
 - **Scoped ADB socket.** Always pass `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` from the active holder. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P` (`adb forward`, `adb reverse`, and DevTools are refused on remote lends).
 - **Secrets and consent.** Keep links out of group channels, never write tickets or seeds to disk, never pass `--yes` as consent, and never approve on the owner's behalf.
 

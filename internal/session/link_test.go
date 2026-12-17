@@ -270,6 +270,20 @@ func TestLinkRecoversAcrossSuccessiveCarrierLosses(t *testing.T) {
 	if n := caller.Recoveries(); n != 2 {
 		t.Fatalf("caller recoveries = %d, want 2", n)
 	}
+	// The zero-secret link telemetry both UIs and history read (§11).
+	for name, l := range map[string]*session.Link{"caller": caller, "host": host} {
+		got := l.Telemetry()
+		got.RTT = 0 // measured; asserted in internal/tunnel
+		want := session.LinkTelemetry{State: session.LinkStateLive, Path: tunnel.PathRelay, Epoch: 3, Reconnects: 2}
+		if got != want {
+			t.Fatalf("%s telemetry = %+v, want %+v", name, got, want)
+		}
+	}
+	_ = caller.Close()
+	<-caller.Done()
+	if st := caller.Telemetry().State; st != session.LinkStateEnded {
+		t.Fatalf("telemetry state after close = %q, want ended", st)
+	}
 }
 
 // New opens while no carrier serves fail at once and are retryable (§11).

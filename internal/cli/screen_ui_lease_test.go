@@ -19,6 +19,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/screen"
@@ -255,8 +256,11 @@ func TestBorrowControlStatusBindsHoldScreenSocket(t *testing.T) {
 	screenSock := filepath.Join(dir, "brw", "screen.sock")
 	expires := time.Now().Add(20 * time.Minute).Truncate(time.Second)
 	released := make(chan struct{}, 1)
+	var linkMu sync.Mutex
+	link := lend.LinkStatus{State: "live", Path: "direct_p2p", Epoch: 1, RTTMs: 31}
 	srv, err := startBorrowControlServer(dir, "brw-lease1", borrowControlStatus{
 		Serial: "R5CT", ExpiresUnix: expires.Unix(), ScreenSocket: screenSock,
+		linkFn: func() lend.LinkStatus { linkMu.Lock(); defer linkMu.Unlock(); return link },
 	}, func() bool {
 		released <- struct{}{}
 		return true
@@ -269,6 +273,16 @@ func TestBorrowControlStatusBindsHoldScreenSocket(t *testing.T) {
 	st, err := requestBorrowControlStatus(context.Background(), dir, "brw-lease1")
 	if err != nil || st.LeaseID != "brw-lease1" || st.ExpiresUnix != expires.Unix() || st.ScreenSocket != screenSock || st.Serial != "R5CT" {
 		t.Fatalf("status = %+v, %v", st, err)
+	}
+	// The live zero-secret link telemetry is read at each status call.
+	if st.Link == nil || *st.Link != link {
+		t.Fatalf("status link = %+v, want %+v", st.Link, link)
+	}
+	linkMu.Lock()
+	link = lend.LinkStatus{State: "reconnecting", Path: "relay", Epoch: 2, Reconnects: 1}
+	linkMu.Unlock()
+	if st, err := requestBorrowControlStatus(context.Background(), dir, "brw-lease1"); err != nil || st.Link == nil || *st.Link != link {
+		t.Fatalf("status link after a reconnect = %+v, %v", st.Link, err)
 	}
 	if _, err := requestBorrowControlStatus(context.Background(), dir, "brw-other"); envelope.As(err).Code != envelope.CodeNotFound {
 		t.Fatalf("status of an unknown hold: %v", err)

@@ -99,6 +99,16 @@ func (s *Session) PathStats() PathStats {
 	return st
 }
 
+// CtlRTT is the carrier's smoothed ctl liveness-challenge round trip
+// (zero until a challenge was answered): on relay, where PathStats has no
+// transport RTT, it is the carrier RTT of the link telemetry.
+func (s *Session) CtlRTT() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.watchdog.RTT()
+}
+
 // SetNoteHandler installs the receiver of governance notes.
 func (s *Session) SetNoteHandler(fn func(Note)) {
 	if s == nil {

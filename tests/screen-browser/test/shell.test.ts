@@ -6,6 +6,7 @@ import {
   MAX_SCROLL,
   MAX_TEXT_BYTES,
   fitScreen,
+  formatLinkState,
   formatRemaining,
   mapKeyboardEvent,
   splitUTF8,
@@ -93,4 +94,17 @@ test("formatRemaining renders lease time left", () => {
   assert.equal(formatRemaining(90), "1:30");
   assert.equal(formatRemaining(3600), "1:00:00");
   assert.equal(formatRemaining(7322), "2:02:02");
+});
+
+test("formatLinkState shows path, epoch, round trip and reconnects, and only closed enums", () => {
+  assert.equal(
+    formatLinkState({ state: "live", path: "relay", epoch: 3, rtt_ms: 112, reconnects: 1, switches: 2 }),
+    "relay · epoch 3 · 112 ms · 1 reconnect · 2 switches",
+  );
+  assert.equal(formatLinkState({ state: "live", path: "direct_lan", epoch: 1, reconnects: 0, switches: 0 }), "direct_lan · epoch 1 · 0 reconnects");
+  assert.equal(formatLinkState({ state: "reconnecting", path: "turn_udp", epoch: 2, reconnects: 0, switches: 0 }), "reconnecting · turn_udp · epoch 2 · 0 reconnects");
+  // Anything outside the closed vocabularies never reaches the page.
+  assert.equal(formatLinkState({ state: "live", path: "203.0.113.7:4433", epoch: 1, reconnects: 0, switches: 0 }), "epoch 1 · 0 reconnects");
+  assert.equal(formatLinkState({ state: "<b>x</b>", path: "relay", reconnects: 0, switches: 0 }), "");
+  assert.equal(formatLinkState(undefined), "");
 });

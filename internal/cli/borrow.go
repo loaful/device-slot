@@ -89,6 +89,7 @@ func borrowVerbs(program string) []*registry.Verb {
 				"command mode (`borrow -- <cmd>`) injects DEVICE_SLOT_SCREEN_SOCKET (for view/interact/debug) and/or ADB_SERVER_SOCKET (for info/debug), sends authenticated caller_released on child exit, and propagates child status",
 				"task mode (`borrow --hold`) prints active socket endpoints, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",
 				"preview mode (`borrow --ui`, implies --hold) binds 127.0.0.1:0 screen WebUI immediately in waiting state before lend_link is emitted, then transitions the open tab to live device control upon CommitAck",
+				"a path switch or reconnect keeps the lease, sockets, and preview tab but ends every in-flight ADB stream with EOF and no replay (a running `adb install` fails, a streaming `adb logcat` stops): re-run it; a new open while nothing is serving fails at once as retryable instead of waiting",
 			},
 			Examples: []string{
 				program + " borrow --broker https://relay.example.com/slot --ui",
@@ -183,6 +184,11 @@ type borrowControlStatus struct {
 	Serial       string `json:"serial"`
 	ExpiresUnix  int64  `json:"expires_unix"`
 	ScreenSocket string `json:"screen_socket,omitempty"`
+	// Link is the lease's live zero-secret link telemetry (v0.9.0 spec
+	// §11), read at each status call.
+	Link *lend.LinkStatus `json:"link,omitempty"`
+	// linkFn reads Link (nil: none); never serialized.
+	linkFn func() lend.LinkStatus
 }
 
 type borrowControlServer struct {
@@ -319,6 +325,10 @@ func (s *borrowControlServer) handleConn(conn net.Conn) {
 	if fields[0] == "status" {
 		st := s.status
 		st.LeaseID = s.leaseID
+		if st.linkFn != nil {
+			ls := st.linkFn().Sanitized()
+			st.Link = &ls
+		}
 		raw, _ := json.Marshal(st)
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "OK %s\n", raw)
@@ -523,6 +533,7 @@ type borrowUIBridge struct {
 	sockErr   error
 	pending   *screenui.PendingView
 	lease     *screenui.Lease
+	linkFn    func() lend.LinkStatus
 	releaseFn func(context.Context) error
 	launched  bool
 	opened    bool
@@ -565,7 +576,11 @@ func startBorrowUIBridge(env *registry.Env, noOpen bool) (*borrowUIBridge, error
 			if b.lease == nil {
 				return screenui.Lease{}, false
 			}
-			return *b.lease, true
+			l := *b.lease
+			if b.linkFn != nil {
+				l.Link = screenLinkView(b.linkFn())
+			}
+			return l, true
 		},
 		Release: func(ctx context.Context) error {
 			b.mu.Lock()
@@ -636,7 +651,13 @@ func (b *borrowUIBridge) launchOnce(env *registry.Env) (origin, publicURL string
 	return b.srv.Origin(), publicURL, opened, nil
 }
 
-func (b *borrowUIBridge) activate(sockPath string, lease screenui.Lease, releaseFn func(context.Context) error) {
+// screenLinkView carries a lease's link telemetry to the screen page.
+func screenLinkView(ls lend.LinkStatus) *screenui.LinkView {
+	ls = ls.Sanitized()
+	return &screenui.LinkView{State: ls.State, Path: ls.Path, Epoch: ls.Epoch, RTTMs: ls.RTTMs, Reconnects: ls.Reconnects, Switches: ls.Switches}
+}
+
+func (b *borrowUIBridge) activate(sockPath string, lease screenui.Lease, linkFn func() lend.LinkStatus, releaseFn func(context.Context) error) {
 	if b == nil {
 		return
 	}
@@ -647,6 +668,7 @@ func (b *borrowUIBridge) activate(sockPath string, lease screenui.Lease, release
 	} else {
 		b.sockPath = sockPath
 		b.lease = &lease
+		b.linkFn = linkFn
 		b.releaseFn = releaseFn
 	}
 	b.mu.Unlock()
@@ -1310,7 +1332,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	// owner_revoked/disconnect.
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
-	bctlStatus := borrowControlStatus{Serial: tk.Serial, ExpiresUnix: expiresWall.Unix()}
+	linkNow := func() lend.LinkStatus { return lend.LinkStatusOf(callerTr.Telemetry()) }
+	bctlStatus := borrowControlStatus{Serial: tk.Serial, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}
@@ -1353,6 +1376,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		uiBridge.activate(
 			sockForUI,
 			screenui.Lease{LeaseID: tk.LeaseID, Serial: tk.Serial, ExpiresAt: expiresWall},
+			linkNow,
 			func(rctx context.Context) error {
 				select {
 				case holdStopCh <- struct{}{}:

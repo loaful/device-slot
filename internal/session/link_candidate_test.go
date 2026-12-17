@@ -90,6 +90,9 @@ func TestLinkGovernedSwitchIsMakeBeforeBreak(t *testing.T) {
 	if caller.Recoveries() != 1 {
 		t.Fatalf("crossings = %d, want 1", caller.Recoveries())
 	}
+	if tm := caller.Telemetry(); tm.Switches != 1 || tm.Reconnects != 0 || tm.Epoch != 2 || tm.State != session.LinkStateLive {
+		t.Fatalf("telemetry after a governed switch = %+v, want 1 switch, 0 reconnects, epoch 2, live", tm)
+	}
 }
 
 // A stale switch (the carrier it was prepared against no longer serves)

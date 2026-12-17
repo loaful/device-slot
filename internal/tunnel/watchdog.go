@@ -100,7 +100,8 @@ func (c WatchdogConfig) normalized() WatchdogConfig {
 type activeChallenge struct {
 	nonce   string
 	attempt uint32
-	sched   time.Duration
+	sched   time.Duration // its liveness deadline counts from here
+	sentAt  time.Duration // when it was handed to the ctl lane (the RTT start)
 }
 
 type dataTXBucket struct {
@@ -127,6 +128,10 @@ type livenessWatchdog struct {
 	challengeNonce   string
 	challengeAttempt uint32
 	challengeSentAt  time.Duration
+	// challengeRTTFrom is when the pending idle challenge was handed to
+	// the ctl lane: its answer samples the RTT from here, never from a
+	// schedule a late watchdog step fell behind.
+	challengeRTTFrom time.Duration
 
 	// Active mode: challenges scheduled every ActiveInterval, each expiring
 	// ActiveReplyDeadline after its scheduled send.
@@ -134,6 +139,10 @@ type livenessWatchdog struct {
 	nextSched   time.Duration
 	outstanding []activeChallenge
 	misses      int
+	// rtt is the smoothed round trip of answered liveness challenges (an
+	// EWMA, 1/8 weight; zero until the first answer): the carrier RTT a
+	// relay path reports in its zero-secret link telemetry.
+	rtt time.Duration
 
 	// Data-lane TX tracking: only transmitted records awaiting peer auth RX.
 	peerDataRXSeq uint64
@@ -225,11 +234,13 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 		w.challengePending = false
 		w.challengeNonce = ""
 		w.misses = 0
+		w.sampleRTTLocked(now - w.challengeRTTFrom)
 	}
 	for i, c := range w.outstanding {
 		if c.nonce != nonce || c.attempt != attempt {
 			continue
 		}
+		w.sampleRTTLocked(now - c.sentAt)
 		w.outstanding = append(w.outstanding[:i], w.outstanding[i+1:]...)
 		if now < c.sched+w.cfg.ActiveReplyDeadline {
 			w.misses = 0
@@ -242,6 +253,27 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 		w.advancePeerDataRXLocked(peerDataSeq)
 	}
 	w.mu.Unlock()
+}
+
+func (w *livenessWatchdog) sampleRTTLocked(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if w.rtt == 0 {
+		w.rtt = d
+		return
+	}
+	w.rtt += (d - w.rtt) / 8
+}
+
+// RTT is the smoothed liveness-challenge round trip (zero: none answered).
+func (w *livenessWatchdog) RTT() time.Duration {
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.rtt
 }
 
 // OnDataTX records that data-lane EncryptedConn record seq has been sealed and
@@ -403,7 +435,7 @@ func (w *livenessWatchdog) step() bool {
 		w.wasActive = active
 		if active {
 			if w.challengePending {
-				w.outstanding = append(w.outstanding, activeChallenge{nonce: w.challengeNonce, attempt: w.challengeAttempt, sched: w.challengeSentAt})
+				w.outstanding = append(w.outstanding, activeChallenge{nonce: w.challengeNonce, attempt: w.challengeAttempt, sched: w.challengeSentAt, sentAt: w.challengeRTTFrom})
 				w.challengePending = false
 				w.challengeNonce = ""
 			}
@@ -414,6 +446,7 @@ func (w *livenessWatchdog) step() bool {
 			w.challengeNonce = oldest.nonce
 			w.challengeAttempt = max(w.challengeAttempt, oldest.attempt)
 			w.challengeSentAt = oldest.sched
+			w.challengeRTTFrom = oldest.sentAt
 			w.outstanding = w.outstanding[:0]
 		}
 	}
@@ -429,7 +462,7 @@ func (w *livenessWatchdog) step() bool {
 			livenessLost = true
 		} else if now >= w.nextSched {
 			w.challengeAttempt++
-			c := activeChallenge{nonce: randomCtlNonce(), attempt: w.challengeAttempt, sched: w.nextSched}
+			c := activeChallenge{nonce: randomCtlNonce(), attempt: w.challengeAttempt, sched: w.nextSched, sentAt: now}
 			w.outstanding = append(w.outstanding, c)
 			w.nextSched += w.cfg.ActiveInterval
 			if w.nextSched <= now {
@@ -446,7 +479,7 @@ func (w *livenessWatchdog) step() bool {
 	} else if now-w.lastCtlAuthRX >= w.cfg.CtlIdleTimeout {
 		w.challengeAttempt++
 		w.challengeNonce = randomCtlNonce()
-		w.challengeSentAt = now
+		w.challengeSentAt, w.challengeRTTFrom = now, now
 		w.challengePending = true
 		sendChal = true
 		chalNonce = w.challengeNonce

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -21,6 +22,7 @@ import {
   encodeEndRecord,
   encodeHelloRecord,
   encodeInputRecord,
+  encodeStatusRecord,
   encodeVideoRecord,
   type ControlMessage,
   type InputMessage,
@@ -1154,6 +1156,9 @@ test(
       await page.waitForFunction(() => /^Lease 1:[0-3]\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
       // Under two minutes left: the countdown is flagged.
       assert.equal(await page.locator("#countdown.low").count(), 1);
+      // The lease's zero-secret link telemetry from /api/state.
+      assert.equal(await page.locator("#link-state").textContent(), "relay · epoch 2 · 112 ms · 1 reconnect");
+      assert.equal(await page.locator("#link-state").isVisible(), true);
       const release = page.locator("#release-btn");
       assert.equal(await release.isVisible(), true);
       assert.equal(await release.isEnabled(), true);
@@ -1171,6 +1176,7 @@ test(
       assert.equal(await release.isDisabled(), true);
       assert.match((await page.locator("#notice").textContent()) ?? "", /Lease released/);
       assert.equal(await page.locator("#countdown").textContent(), "");
+      assert.equal(await page.locator("#link-state").isVisible(), false);
       assert.equal(await page.locator("#controls .ctl").first().isDisabled(), true);
       assert.equal(lines.filter((l) => l === "DS_UI_EVENT=release").length, 1);
       assert.deepEqual(pageErrors, []);
@@ -1182,6 +1188,162 @@ test(
         await exited;
       }
       if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "screen ui shell re-reads the link after a carrier change even when the first read is still cached",
+  { timeout: 45_000 },
+  async () => {
+    // A fake screen.sock that sends a Hello, then the carrier statuses the
+    // test pushes; the page harness serves a borrow-like link that flips
+    // when flipFile exists and is re-read at most once per second.
+    const dir = fs.mkdtempSync(path.join("/tmp", "ds-sb-link-"));
+    const sock = path.join(dir, "s.sock");
+    const flipFile = path.join(dir, "flip");
+    const conns: net.Socket[] = [];
+    const server = net.createServer((c) => {
+      conns.push(c);
+      c.on("error", () => {});
+      c.write(
+        encodeHelloRecord({ protocol: WIRE_PROTOCOL, rights: "interact", codec: "h264", epoch: 1, width: 320, height: 640, stream_gen: "1" }),
+      );
+    });
+    await new Promise<void>((r) => server.listen(sock, r));
+    const status = (state: string) => {
+      for (const c of conns) c.write(encodeStatusRecord({ state, path: state === "live" ? "relay" : "direct_lan" }));
+    };
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: sock,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "900",
+          DEVICE_SLOT_SCREENUI_HARNESS_LINK_FLIP_FILE: flipFile,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+      browser = await chromium.launch({ headless: true });
+      const { page, pageErrors } = await openShellPage(browser, url);
+      const linkText = () => page.locator("#link-state").textContent();
+      await page.waitForFunction(() => (document.getElementById("link-state")?.textContent ?? "").startsWith("reconnecting · direct_lan"));
+      await new Promise((r) => setTimeout(r, 1_300)); // the initial read's cache expired
+      await waitUntil("a local connection", () => conns.length > 0, 10_000);
+      status("reconnecting"); // read now: caches the reconnecting link
+      await new Promise((r) => setTimeout(r, 200));
+      fs.writeFileSync(flipFile, "");
+      status("live"); // read within the cached second: still the old link
+      const t0 = Date.now();
+      await page.waitForFunction(
+        () => (document.getElementById("link-state")?.textContent ?? "").startsWith("relay · epoch 2"),
+        undefined,
+        { timeout: 4_000 },
+      );
+      assert.ok(Date.now() - t0 < 4_000, `link updated after ${Date.now() - t0} ms`);
+      assert.equal(await linkText(), "relay · epoch 2 · 112 ms · 1 reconnect");
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) {
+        const exited = new Promise((r) => pageHarness!.once("exit", r));
+        pageHarness.kill("SIGTERM");
+        await exited;
+      }
+      for (const c of conns) c.destroy();
+      await new Promise((r) => server.close(() => r(undefined)));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "screen ui shell re-reads the link when the carrier changed before its first state answer applied",
+  { timeout: 45_000 },
+  async () => {
+    // codex-02 S2-1 round 2: the first /api/state answer (reconnecting on
+    // direct_lan) is held while the link flips to relay and the live
+    // status arrives; once that stale answer applies, the shell must still
+    // read the new link instead of waiting for the 10 s poll.
+    const dir = fs.mkdtempSync(path.join("/tmp", "ds-sb-link2-"));
+    const sock = path.join(dir, "s.sock");
+    const flipFile = path.join(dir, "flip");
+    const conns: net.Socket[] = [];
+    const server = net.createServer((c) => {
+      conns.push(c);
+      c.on("error", () => {});
+      c.write(
+        encodeHelloRecord({ protocol: WIRE_PROTOCOL, rights: "interact", codec: "h264", epoch: 1, width: 320, height: 640, stream_gen: "1" }),
+      );
+    });
+    await new Promise<void>((r) => server.listen(sock, r));
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+    try {
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: sock,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "900",
+          DEVICE_SLOT_SCREENUI_HARNESS_LINK_FLIP_FILE: flipFile,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+      browser = await chromium.launch({ headless: true });
+      const page = await newProbePage(browser, { viewport: { width: 900, height: 600 } });
+      const pageErrors: string[] = [];
+      page.on("pageerror", (e) => pageErrors.push(String(e)));
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let held = false;
+      let firstFetched = false;
+      await page.route("**/api/state", async (route) => {
+        if (held) return route.continue();
+        held = true;
+        const response = await route.fetch(); // reconnecting on direct_lan, now
+        firstFetched = true;
+        await released;
+        await route.fulfill({ response });
+      });
+      await page.goto(url);
+      await waitUntil("the first state answer fetched", () => firstFetched, 10_000);
+      await waitUntil("a local connection", () => conns.length > 0, 10_000);
+      fs.writeFileSync(flipFile, "");
+      for (const c of conns) c.write(encodeStatusRecord({ state: "live", path: "relay" }));
+      await new Promise((r) => setTimeout(r, 300)); // the shell observed the live status
+      release();
+      await page.waitForFunction(
+        () => (document.getElementById("link-state")?.textContent ?? "").startsWith("relay · epoch 2"),
+        undefined,
+        { timeout: 4_000 },
+      );
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) {
+        const exited = new Promise((r) => pageHarness!.once("exit", r));
+        pageHarness.kill("SIGTERM");
+        await exited;
+      }
+      for (const c of conns) c.destroy();
+      await new Promise((r) => server.close(() => r(undefined)));
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   },
 );
