@@ -1151,7 +1151,19 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	govIn.Tally = newGovernorTally(tk.LeaseID, func(v any) { writeStderrJSONLine(env.Streams.Err, v) }, shed)
 	govCtx, govCancel := context.WithCancel(ctx)
 	defer govCancel()
-	_ = startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, govIn)
+	govDone := startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, govIn)
+	// stopGovernor ends the governor and waits for it, so no path decision
+	// runs while the lease ends: closing the screen endpoints makes a
+	// deferred voluntary cut exempt (no viewer), and a Commit then racing
+	// caller_released would move the Host to an epoch the release never
+	// reaches.
+	stopGovernor := func() {
+		govCancel()
+		select {
+		case <-govDone:
+		case <-time.After(governorStopBound):
+		}
+	}
 
 	var (
 		teardownOnce     sync.Once
@@ -1166,6 +1178,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			//     (bounded; EOF/timeout = release unconfirmed).
 			//  3. Close tunnel session + transport.
 			//  4. Remove ephemeral 0500 socket root cleanly.
+			// The governor stops first: no path decision after this point.
+			stopGovernor()
 			closeBorrowEndpoints(adapterSrv, screenProxy)
 			if cause.Valid() {
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
