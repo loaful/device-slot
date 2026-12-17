@@ -1,6 +1,7 @@
 package lendui_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -97,6 +98,11 @@ func TestLinkTelemetrySnapshotRefreshAndDOMRendering(t *testing.T) {
 	if srv.RefreshLink() {
 		t.Fatal("RefreshLink kept running after the lend ended")
 	}
+	// The terminal snapshot never says live nor carries a stale RTT
+	// (codex-02 S2-3).
+	if end := getState(); end.Active != nil && end.Active.Link != nil && (end.Active.Link.State != "ended" || end.Active.Link.RTTMs != 0) {
+		t.Fatalf("terminal link = %+v, want state ended with no RTT", *end.Active.Link)
+	}
 
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
@@ -186,10 +192,17 @@ setTimeout(() => {
   assert.strictEqual(elements["active-link-wrap"].hidden, false);
   for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
   assert.strictEqual(elements["dt-active-link"].textContent, "Link");
+  // The activation path is labeled as such, so it never reads as a second
+  // current path beside the live link (codex-02 S2-2).
+  assert.strictEqual(elements["dt-active-path"].textContent, "Initial path");
   process.exit(0);
 }, 250);
 `, string(actJSON), string(appJS))
-	if out, err := exec.Command(nodePath, "-e", script).CombinedOutput(); err != nil {
+	// Bounded: a page script that never reaches process.exit must not
+	// outlive the test as an orphan spinning a core.
+	nodeCtx, cancelNode := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelNode()
+	if out, err := exec.CommandContext(nodeCtx, nodePath, "-e", script).CombinedOutput(); err != nil {
 		t.Fatalf("node DOM link test failed: %v\n%s", err, string(out))
 	}
 }

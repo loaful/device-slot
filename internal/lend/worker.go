@@ -1332,7 +1332,7 @@ func serveGrantedHostSession(
 	var histLink *LinkStatus
 	if hostLink != nil {
 		ls := LinkStatusOf(hostLink.Telemetry())
-		ls.State, ls.RTTMs = session.LinkStateEnded, 0
+		ls = ls.Ended()
 		histLink = &ls
 	}
 	recordCleanupErr(AppendHistory(cfg.StateDir, HistoryEntry{
