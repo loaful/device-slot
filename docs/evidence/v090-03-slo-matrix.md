@@ -240,15 +240,18 @@ rows gate ≤6 pending and ≤6 paired:
 
 ## Readiness
 
-| check | commit | result |
-|---|---|---|
-| `make gate` | `b24adae` | PASS (`verify-cli-contract: PASS (372 checks)`); the run before it failed once on D1loss25 (see above) |
-| `npm --prefix tests/screen-browser test` | `b24adae` | PASS: 81 conformance/shell/decoder, 18 Chromium e2e |
-| `npm --prefix deploy/cf-broker test` | `b24adae` | PASS: 70 unit, 6 page |
-| `go test -count=1 ./internal/cli -run TestSkillDoesNotDrift` | `b24adae` | PASS |
-| `docs/models/run.sh` | `b24adae` | 31/31 configs as expected |
-| `make dist` | `d17f05e` | PASS twice from the clean tree: four tarballs and `SHA256SUMS`; the binaries are reproducible (darwin/arm64 `37986e55…` both times); the tarballs differ by tar/gzip timestamps (`scripts/dist.sh`, pre-existing); names carry the Makefile fallback `v0.8.2` until est9 tags v0.9.0. `docs/evidence` is not in the tarballs |
-| field run (`v090-field-runbook.md`) | | not run: needs est9 and a physical phone |
+All at `d65cbcb`, the S3 tip after the final review fixes. The commit
+after it edits only this section.
+
+| check | result |
+|---|---|
+| `make gate` | PASS (`verify-cli-contract: PASS (372 checks)`). One earlier run at `b24adae` failed on D1loss25 (see "Post-fix rows") and the next passed |
+| `npm --prefix tests/screen-browser test` | PASS: 81 conformance/shell/decoder, 18 Chromium e2e |
+| `npm --prefix deploy/cf-broker test` | PASS: 70 unit, 6 page |
+| `go test -count=1 ./internal/cli -run TestSkillDoesNotDrift` | PASS |
+| `docs/models/run.sh` | 31/31 configs as expected (at `b24adae`; no model input changed since) |
+| `make dist` | PASS twice from the clean tree: four tarballs and `SHA256SUMS`. The binaries are reproducible (darwin/arm64 `5f01388d…` both times). The tarballs differ only in tar/gzip timestamps (`scripts/dist.sh`, pre-existing). Names carry the Makefile fallback `v0.8.2` until est9 tags v0.9.0. `docs/evidence` is not in the tarballs |
+| field run (`v090-field-runbook.md`) | not run: needs est9 and a physical phone |
 
 ## Per-run tables (long-A, `bf31cc3`)
 
