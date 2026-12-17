@@ -1295,6 +1295,8 @@ class ScreenShell {
   #apiGone = false;
   #pollTimer = 0;
   #linkTimer = 0;
+  /** A carrier change seen before the first /api/state answer applied. */
+  #carrierChangePending = false;
   /** Polls started and the newest one applied: an older answer never replaces a newer one. */
   #pollSeq = 0;
   #pollApplied = 0;
@@ -1379,6 +1381,13 @@ class ScreenShell {
     this.render();
   }
 
+  /** Reads /api/state now and once more after the link cache expired. */
+  #refreshLink(): void {
+    void this.#pollState();
+    window.clearTimeout(this.#linkTimer);
+    this.#linkTimer = window.setTimeout(() => void this.#pollState(), LINK_TRAILING_POLL_MS);
+  }
+
   async #pollState(): Promise<void> {
     if (this.#released || this.#apiGone) return;
     const seq = ++this.#pollSeq;
@@ -1403,6 +1412,12 @@ class ScreenShell {
       this.#lease = st.lease ?? null;
       this.#pending = st.pending ?? null;
       this.#stateKnown = true;
+      if (this.#carrierChangePending) {
+        // The carrier changed while this first answer was in flight: it
+        // may predate the change, so read again now and after the cache.
+        this.#carrierChangePending = false;
+        this.#refreshLink();
+      }
       if (st.released) {
         this.#released = true;
         clearStoredSession();
@@ -1503,9 +1518,9 @@ class ScreenShell {
       // path, epoch and round trip now rather than at the next poll.
       this.#lastCarrier = carrier;
       if (this.#stateKnown) {
-        void this.#pollState();
-        window.clearTimeout(this.#linkTimer);
-        this.#linkTimer = window.setTimeout(() => void this.#pollState(), LINK_TRAILING_POLL_MS);
+        this.#refreshLink();
+      } else {
+        this.#carrierChangePending = true;
       }
     }
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
