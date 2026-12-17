@@ -63,6 +63,8 @@ type RemoteProxy struct {
 	cfg   RemoteProxyConfig
 	nowFn func() time.Time
 
+	relayPacer proxyPacer // the relay lane's aggregate continuous-input clock (spec §14)
+
 	openMu       sync.Mutex
 	laneMu       sync.Mutex
 	lane         *tunnel.ScreenLane
@@ -87,10 +89,11 @@ type RemoteProxy struct {
 	lastVideoAt time.Time
 	hostSent    uint64
 	// The glitch budget's IDR term (spec §12): when the previous record of
-	// the current lane arrived, and the last keyframe's arrival minus it
-	// (its serialization, or more when it followed an idle gap).
+	// the current lane arrived, and the last keyframes' arrivals minus it
+	// (their serialization, or more when one followed an idle gap).
 	lastRecordAt time.Time
-	keySerial    time.Duration
+	keySerials   [proxyKeySerialSamples]time.Duration
+	keySerialN   int
 	// suspended: the screen lane was lost with the lease alive; a single
 	// reconnect loop is running and every local connection stays open.
 	suspended  bool
@@ -165,10 +168,16 @@ type proxyLocal struct {
 	// so it skips deltas until the next keyframe.
 	offered, consumed uint64
 	awaitKey          bool
-	// progressAt is when consumed last caught up or advanced: a connection
-	// that reports watermarks but has made no progress on what it was
-	// offered for proxyLocalStallEvict is a stalled reader.
+	// progressAt is when consumed last caught up or advanced, or l reported
+	// a higher watermark than before (reported): a connection that reports
+	// watermarks but has made no progress on what it was offered for
+	// proxyLocalStallEvict is a stalled reader. A reader draining what sat
+	// on its socket across an eviction reports watermarks below consumed
+	// and is reading, not stalled.
 	progressAt time.Time
+	reported   uint64
+	// silent: evicted for proxyLocalStallEvict and no watermark since.
+	silent bool
 	// stalled: evicted for proxyLocalStallEvict and silent since. A
 	// stalled reader never asks the Host for a fresh IDR; its next
 	// watermark (it reads again) clears it.
@@ -185,7 +194,26 @@ type proxyLocal struct {
 	// (lock-free: the writer never takes muxMu, which fanout holds while
 	// it waits for room in this queue).
 	written atomic.Uint64
+	// taken is the highest video seq the writer took from the queue,
+	// stored before its socket write: a frame taken but not yet written
+	// was handed to l, not discarded.
+	taken atomic.Uint64
+	// discards are the video ranges the proxy discarded for l (evicted
+	// before its writer took them) while frames it was handed are still
+	// unconsumed, in seq order. Its watermark skips a range only once it
+	// consumed everything before it, so the WAN credit never runs ahead of
+	// a frame l may still present (spec §12). Bounded by
+	// proxyLocalDiscardRanges; past it a range is not recorded and the
+	// watermark waits there until the 1 s stall eviction.
+	discards []proxyDiscard
 }
+
+// proxyDiscard is one discarded video range: from..to, recorded when the
+// writer had taken through takenAt.
+type proxyDiscard struct{ from, to, takenAt uint64 }
+
+// proxyLocalDiscardRanges bounds proxyLocal.discards.
+const proxyLocalDiscardRanges = 16
 
 // proxyLocalQueueCap bounds one local connection's queue (spec §12: <= 8
 // records); a full queue evicts its video and the connection resumes at
@@ -281,8 +309,61 @@ func (l *proxyLocal) offerVideo(rec RawRecord) bool {
 // counts as consumed, and l waits for the next keyframe (muxMu held).
 func (l *proxyLocal) dropForLocked(seq uint64) {
 	l.offered = max(l.offered, seq)
-	l.consumed = l.offered
+	l.discardLocked(l.offered)
 	l.awaitKey = true
+}
+
+// discardLocked records that the video offered to l through seq and not
+// handed to its socket will never be presented (muxMu held). A consumer
+// that reports no watermark consumed what it was handed, so it counts as
+// consumed at once; so does a watermark consumer that consumed all it was
+// handed, or one evicted as stalled and silent since. Otherwise the range waits for its watermark (discards): it
+// extends the newest range when the writer took nothing since, and starts
+// a new one after the last frame the writer took otherwise.
+func (l *proxyLocal) discardLocked(through uint64) {
+	tk := l.taken.Load()
+	// A reader evicted as stalled and silent since never holds the credit
+	// (the 1 s stall policy): what is discarded for it counts at once.
+	if !l.watermarks || l.silent || l.consumed >= tk {
+		l.consumed = max(l.consumed, through)
+		l.applyDiscardsLocked()
+		return
+	}
+	if n := len(l.discards); n > 0 && l.discards[n-1].takenAt == tk {
+		l.discards[n-1].to = max(l.discards[n-1].to, through)
+		return
+	}
+	if through <= tk || len(l.discards) >= proxyLocalDiscardRanges {
+		return
+	}
+	l.discards = append(l.discards, proxyDiscard{from: tk + 1, to: through, takenAt: tk})
+}
+
+// applyDiscardsLocked advances consumed over every discarded range it
+// reached (muxMu held).
+func (l *proxyLocal) applyDiscardsLocked() {
+	for len(l.discards) > 0 && l.consumed+1 >= l.discards[0].from {
+		l.consumed = max(l.consumed, l.discards[0].to)
+		l.discards = l.discards[1:]
+	}
+	if len(l.discards) == 0 {
+		l.discards = nil
+	}
+}
+
+// noteWatermarkLocked takes a consumed watermark l reported (a standalone
+// RecordAck or a credit_seq on its input; muxMu held): never past what it
+// was offered, and over a discarded range only once it consumed what came
+// before it.
+func (l *proxyLocal) noteWatermarkLocked(seq uint64, now time.Time) {
+	l.watermarks, l.stalled, l.silent = true, false, false
+	before := l.consumed
+	l.consumed = max(l.consumed, min(seq, l.offered))
+	l.applyDiscardsLocked()
+	if l.consumed > before || seq > l.reported {
+		l.progressAt = now
+	}
+	l.reported = max(l.reported, seq)
 }
 
 // markStalledLocked records that l stopped keeping up (its queue overflowed
@@ -314,7 +395,12 @@ func evictStalledLocalsLocked(p *RemoteProxy, now time.Time) bool {
 	for l := range p.streamSubs {
 		if l.watermarks && l.offered > l.consumed && now.Sub(l.progressAt) >= proxyLocalStallEvict {
 			evictQueuedVideo(l.out)
-			l.dropForLocked(0)
+			// Unlike an overflow discard, a stall counts everything
+			// offered as consumed, including what sits on the socket:
+			// a reader silent for a second never holds the credit window.
+			l.consumed = l.offered
+			l.discards, l.silent = nil, true
+			l.awaitKey = true
 			l.progressAt = now
 			l.markStalledLocked()
 			evicted = true
@@ -329,6 +415,9 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 	for {
 		select {
 		case r := <-l.out:
+			if r.Type == RecordVideo && len(r.Body) >= 12 {
+				l.taken.Store(binary.BigEndian.Uint64(r.Body[4:12]))
+			}
 			if writeConnRaw(&l.writeMu, l.conn, r) != nil {
 				cancel()
 				return
@@ -537,11 +626,13 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		p.pacer.SetCadence(CreditCadenceDirect)
 	}
 	p.rxSeq, p.hostSent, p.lastVideoAt = 0, 0, p.nowFn()
-	p.lastRecordAt = time.Time{} // keySerial stays: the last observation
+	p.lastRecordAt = time.Time{} // the keySerials stay: the last observations
 	p.muxMu.Lock()
 	for l := range p.locals {
 		l.offered, l.consumed, l.awaitKey, l.watermarks, l.stalled = 0, 0, false, false, false
+		l.discards, l.reported, l.silent = nil, 0, false
 		l.written.Store(0)
+		l.taken.Store(0)
 	}
 	p.muxMu.Unlock()
 	p.wg.Add(2)
@@ -1211,7 +1302,8 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 				p.rxSeq = max(p.rxSeq, vf.Seq)
 				p.lastVideoAt = p.nowFn()
 				if vf.Flags&FlagVideoKeyFrame != 0 && !prevAt.IsZero() {
-					p.keySerial = p.lastVideoAt.Sub(prevAt)
+					p.keySerials[p.keySerialN%proxyKeySerialSamples] = p.lastVideoAt.Sub(prevAt)
+					p.keySerialN++
 				}
 			}
 			p.laneMu.Unlock()
@@ -1293,17 +1385,22 @@ func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord, seq uint64, key bool
 			continue
 		}
 		evictQueuedVideo(l.out)
-		l.dropForLocked(seq)
 		l.markStalledLocked()
 		dropped = true
 		if key {
 			select {
 			case l.out <- rec:
+				// The keyframe is queued: only what came before it was
+				// discarded, and it stays outstanding until consumed.
+				l.offered = max(l.offered, seq)
+				l.discardLocked(seq - 1)
 				l.awaitKey = false
 				delivered = true
+				continue
 			default:
 			}
 		}
+		l.dropForLocked(seq)
 	}
 	p.muxMu.Unlock()
 	return delivered, dropped, skipped
@@ -1349,11 +1446,10 @@ func sendProxyRequest(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, ctrl 
 		msg := *in
 		msg.ID = key
 		msg.StreamGen = genStr
+		msg.CreditSeq = 0 // only the issuer's own piggyback crosses the WAN
 		p.laneMu.Lock()
 		if p.pacer != nil {
-			if seq := p.pacer.TakePiggyback(); seq > 0 {
-				msg.CreditSeq = seq
-			}
+			msg.CreditSeq = p.pacer.TakePiggyback()
 		}
 		p.laneMu.Unlock()
 		raw, err = encodeJSONRecordBytes(RecordInput, msg)
@@ -1430,10 +1526,12 @@ func signalProxyQueue(ch chan struct{}) {
 
 var errProxyQueueClosed = envelope.New(envelope.CodeSlotOffline, "screen connection input queue closed")
 
-// push appends it in arrival order. A touch move supersedes the newest
-// still-pending sendable item when that item is a move for the same
-// (pointer_id, epoch, gen): no reliable event can sit between them, because
-// any reliable event would itself be the newest sendable item.
+// push appends it in arrival order. A touch move supersedes the pending
+// move of the same (pointer_id, epoch, gen) when only moves of other
+// pointers lie between them, and a scroll absorbs the pending scroll past
+// moves: no discrete event or echo is ever crossed. A run of moves ahead of
+// a discrete event is thus at most one move per pointer, each of which the
+// relay pacer spaces 50 ms apart (spec §14, codex-02 S3).
 func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 	for {
 		q.mu.Lock()
@@ -1448,10 +1546,15 @@ func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 					if prev.kind == proxyItemCoalesced {
 						continue
 					}
-					if isProxyMove(prev) && prev.in.PointerID == it.in.PointerID && prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
-						q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+					if isProxyMove(prev) && prev.in.PointerID == it.in.PointerID {
+						if prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
+							q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+						}
+						break
 					}
-					break
+					if !isProxyMove(prev) {
+						break // never cross a scroll, a discrete event or an echo
+					}
 				}
 			}
 			if it.kind == proxyItemInput && it.in.Op == "scroll" {
@@ -1462,12 +1565,17 @@ func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 					if prev.kind == proxyItemCoalesced {
 						continue
 					}
-					if prev.kind == proxyItemInput && prev.in.Op == "scroll" && prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
-						it.in.HScroll = max(-16, min(16, it.in.HScroll+prev.in.HScroll))
-						it.in.VScroll = max(-16, min(16, it.in.VScroll+prev.in.VScroll))
-						q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+					if prev.kind == proxyItemInput && prev.in.Op == "scroll" {
+						if prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
+							it.in.HScroll = max(-16, min(16, it.in.HScroll+prev.in.HScroll))
+							it.in.VScroll = max(-16, min(16, it.in.VScroll+prev.in.VScroll))
+							q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+						}
+						break
 					}
-					break
+					if !isProxyContinuous(prev) {
+						break
+					}
 				}
 			}
 			q.items = append(q.items, it)
@@ -1519,15 +1627,56 @@ func isProxyContinuous(it proxyItem) bool {
 	return it.kind == proxyItemInput && ContinuousInput(&it.in)
 }
 
-// popPaced is pop, except that a MOVE or scroll at the head waits until
-// notBefore while nothing else is queued behind it: a discrete event (or
-// a move of another pointer) behind it releases it at once, so pacing
-// never delays a DOWN/UP/KEY/TEXT.
-func (q *proxyInputQueue) popPaced(ctx context.Context, notBefore time.Time, now func() time.Time) (proxyItem, bool) {
+// proxyPacer is the relay lane's one continuous-input clock (spec §14):
+// every local connection's sender claims its MOVE/SCROLL slot from it, so
+// the carrier carries <= 20 Hz of continuous input in aggregate.
+type proxyPacer struct {
+	mu      sync.Mutex
+	last    time.Time
+	onClaim func(time.Time) // tests: every slot taken, under mu
+}
+
+// claim takes the next continuous slot at now (zero) or reports how long
+// until it is free. The 50 ms spacing is hard: a discrete event queued
+// behind a move waits for it (at most one move per pointer and one scroll,
+// see push), and is itself never paced.
+func (pc *proxyPacer) claim(now time.Time) time.Duration {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if !pc.last.IsZero() {
+		if wait := pc.last.Add(proxyRelayContinuousGap).Sub(now); wait > 0 {
+			return wait
+		}
+	}
+	pc.last = now
+	if pc.onClaim != nil {
+		pc.onClaim(now)
+	}
+	return 0
+}
+
+// popPaced is pop, except that with a pacer (relay) a MOVE or scroll at the
+// head goes out only once it claims the pacer's slot; nothing queued behind
+// it releases it early. Eligibility is rechecked on every wake, including
+// an arrival at an empty queue.
+func (q *proxyInputQueue) popPaced(ctx context.Context, pacer *proxyPacer, now func() time.Time) (proxyItem, bool) {
 	for {
 		q.mu.Lock()
-		if len(q.items) > 0 && isProxyContinuous(q.items[0]) {
-			if wait := notBefore.Sub(now()); wait > 0 && !slices.ContainsFunc(q.items[1:], func(it proxyItem) bool { return it.kind != proxyItemCoalesced }) {
+		if len(q.items) == 0 {
+			closed := q.closed
+			q.mu.Unlock()
+			if closed {
+				return proxyItem{}, false
+			}
+			select {
+			case <-q.wake:
+			case <-ctx.Done():
+				return proxyItem{}, false
+			}
+			continue
+		}
+		if pacer != nil && isProxyContinuous(q.items[0]) {
+			if wait := pacer.claim(now()); wait > 0 {
 				q.mu.Unlock()
 				t := time.NewTimer(wait)
 				select {
@@ -1541,8 +1690,12 @@ func (q *proxyInputQueue) popPaced(ctx context.Context, notBefore time.Time, now
 				continue
 			}
 		}
+		it := q.items[0]
+		q.items[0] = proxyItem{}
+		q.items = q.items[1:]
 		q.mu.Unlock()
-		return q.pop(ctx)
+		signalProxyQueue(q.space)
+		return it, true
 	}
 }
 
@@ -1580,18 +1733,14 @@ func interruptedAck(gen uint64) *AckMessage {
 // answered as interrupted and never written (spec §11).
 func runProxyInputSender(p *RemoteProxy, q *proxyInputQueue, inflight chan<- proxyInflight) {
 	defer close(inflight)
-	var lastContinuous time.Time
 	for {
-		var notBefore time.Time
-		if lane, _ := p.currentLane(); lane != nil && lane.IsRelay() && !lastContinuous.IsZero() {
-			notBefore = lastContinuous.Add(proxyRelayContinuousGap)
+		var pacer *proxyPacer
+		if lane, _ := p.currentLane(); lane != nil && lane.IsRelay() {
+			pacer = &p.relayPacer
 		}
-		it, ok := q.popPaced(p.ctx, notBefore, p.nowFn)
+		it, ok := q.popPaced(p.ctx, pacer, p.nowFn)
 		if !ok {
 			return
-		}
-		if isProxyContinuous(it) {
-			lastContinuous = p.nowFn()
 		}
 		var fl proxyInflight
 		switch it.kind {
@@ -1915,6 +2064,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					// What streamed before this connection joined is not
 					// owed by it.
 					l.offered, l.consumed, l.awaitKey, l.progressAt = p.rxSeq, p.rxSeq, false, p.nowFn()
+					l.discards, l.reported, l.silent = nil, 0, false
 				}
 				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()
@@ -1984,10 +2134,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			}
 			p.muxMu.Lock()
 			if _, ok := p.streamSubs[l]; ok {
-				l.watermarks, l.stalled = true, false
-				if c := min(ack.Seq, l.offered); c > l.consumed {
-					l.consumed, l.progressAt = c, p.nowFn()
-				}
+				l.noteWatermarkLocked(ack.Seq, p.nowFn())
 			}
 			p.muxMu.Unlock()
 			noteProxyConsumed(p)
@@ -2004,6 +2151,20 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				continue
 			}
 			inputGen = max(inputGen, gen)
+			if in.CreditSeq > 0 {
+				// A piggybacked consumed watermark feeds the same issuer
+				// as a standalone one; the WAN input carries the issuer's
+				// own piggyback, never this raw value (spec §12).
+				if lane != nil && gen == laneGenOf(p, lane) {
+					p.muxMu.Lock()
+					if _, ok := p.streamSubs[l]; ok {
+						l.noteWatermarkLocked(in.CreditSeq, p.nowFn())
+					}
+					p.muxMu.Unlock()
+					noteProxyConsumed(p)
+				}
+				in.CreditSeq = 0
+			}
 			if queue.push(connCtx, proxyItem{kind: proxyItemInput, origID: in.ID, in: in, gen: gen}) != nil {
 				return
 			}
@@ -2110,12 +2271,33 @@ func (p *RemoteProxy) InputAcks() (time.Duration, int) {
 	return lat[len(lat)/2], len(lat)
 }
 
-// KeySerial feeds the glitch budget's IDR term (spec §12): the observed
-// serialization of the last keyframe received (zero: none yet).
+// proxyKeySerialSamples is how many keyframe observations the IDR term
+// keeps.
+const proxyKeySerialSamples = 4
+
+// KeySerial feeds the glitch budget's IDR term (spec §12): the longest
+// observed serialization of the last proxyKeySerialSamples keyframes
+// (zero: none yet). One observation is the keyframe's arrival minus the
+// previous record's; on a lossy carrier frames arrive in bursts after a
+// retransmission and a keyframe can land microseconds after its
+// predecessor, so a single sample understates the term. The maximum over
+// recent keyframes keeps the prediction conservative.
 func (p *RemoteProxy) KeySerial() time.Duration {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
-	return p.keySerial
+	var ks time.Duration
+	for i := range min(p.keySerialN, proxyKeySerialSamples) {
+		ks = max(ks, p.keySerials[i])
+	}
+	return ks
+}
+
+// Viewing reports whether a local connection is streaming the screen (the
+// governor's glitch budget guards only a picture someone watches).
+func (p *RemoteProxy) Viewing() bool {
+	p.muxMu.Lock()
+	defer p.muxMu.Unlock()
+	return len(p.streamSubs) > 0
 }
 
 // Media feeds the media-stall clock (spec §9): the time of the last

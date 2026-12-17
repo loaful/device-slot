@@ -261,13 +261,14 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 			add("no fresh frame after the degrade")
 		}
 	case "D1loss25open":
-		// Spec §12: under 25% incumbent loss the picture arrives in bursts,
-		// so the predicted cut gap straddles the budget and the degrade is
-		// often deferred (counted, candidate kept warm) before it crosses.
-		// The decision a user sees is the first switch or deferral, within
-		// 5 s; the row crosses at most once, onto relay, with a fresh frame
-		// after it. The cut gap is recorded, not gated (a miss listed in
-		// docs/evidence/v090-03-slo-matrix.md).
+		// Spec §12: under 25% incumbent loss the predicted cut gap often
+		// exceeds the budget, so the degrade may be deferred (counted, the
+		// candidate kept warm) instead of crossing. The decision a user
+		// sees is the first switch or deferral, within 5 s; a deferral
+		// carries a prediction over the budget or an unknown term; a cut
+		// that is admitted meets the glitch budget like any voluntary cut;
+		// the row crosses at most once, onto relay. D1rtt250open is the
+		// within-budget row whose degrade must cross within 5 s.
 		first, firstOK := r.pathFirst("deferred")
 		if sw, ok := r.pathFirst("switched"); ok && (!firstOK || sw.AtNS < first.AtNS) {
 			first, firstOK = sw, true
@@ -275,10 +276,16 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if d := hxSince(onset, first.AtNS); !firstOK || d > 5*time.Second {
 			add("degrade decision %v after onset, want <= 5 s", d)
 		}
+		for _, a := range r.Gov {
+			if a.Kind == session.ActSuppressed && a.Reason == session.SuppressGlitchBudget && a.Glitch != 0 && a.Glitch <= session.GlitchBudget {
+				add("deferred with a predicted glitch %s within the %s budget", hxMS(a.Glitch), hxMS(session.GlitchBudget))
+			}
+		}
 		if commits > 1 || r.Crossings > 1 || commits != r.Crossings {
 			add("want at most one relay degrade: %d switched, %d crossings", commits, r.Crossings)
 		}
 		if sw, ok := r.pathFirst("switched"); ok {
+			p = append(p, hxGlitchProblems(row, r)...)
 			if sw.Ev.Switch != string(session.SwitchDegrade) || sw.Ev.Path != string(tunnel.PathRelay) {
 				add("switched %q to %q, want a degrade to relay", sw.Ev.Switch, sw.Ev.Path)
 			}

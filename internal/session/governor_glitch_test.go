@@ -177,3 +177,46 @@ func TestGlitchBudgetDegradeDeferredAndStallExempt(t *testing.T) {
 		t.Fatalf("outage recovery left %q active", g.Active())
 	}
 }
+
+// A screen-capable lease nobody watches is never held by the glitch budget:
+// the proxy's Media has no frame then, which while viewing is an unknown
+// term that defers, so the runner feeds no picture at all (codex-02 S6).
+func TestGlitchBudgetIgnoresAScreenNobodyWatches(t *testing.T) {
+	for _, viewing := range []bool{false, true} {
+		s := newGovSim(GovernorConfig{Active: tunnel.PathRelay, Paths: sameTier}, map[tunnel.PathKind]pathProfile{
+			tunnel.PathRelay:   steady(ms(110), 0),
+			tunnel.PathTurnUDP: steady(ms(40), 0),
+		})
+		cfg := GovernorRun{
+			Media:     func() (time.Time, bool) { return time.Time{}, false },
+			KeySerial: func() time.Duration { return 0 },
+			Viewing:   func() bool { return viewing },
+		}
+		s.feed = func(int) { feedPicture(s.g, cfg, time.Time{}) }
+		s.apply(s.g.ICEReady(at(0)), 0)
+		s.run(10)
+		n, deferred := len(s.commits()), s.g.Stats().Suppressed[SuppressGlitchBudget]
+		if !viewing && (n != 1 || deferred != 0) {
+			t.Fatalf("no viewer: %d commits, %d glitch deferrals; want the upgrade unbudgeted", n, deferred)
+		}
+		if viewing && (n != 0 || deferred != 1) {
+			t.Fatalf("a viewer with no frame yet: %d commits, %d deferrals; want it deferred (unknown term)", n, deferred)
+		}
+	}
+}
+
+// A lossy incumbent widens the prediction by GlitchLossMargin: its frames
+// arrive in retransmission bursts and the Host's join of its work runs
+// long, so the lossless terms understate the cut.
+func TestGlitchBudgetPredictionWidensOnALossyIncumbent(t *testing.T) {
+	now := at(100)
+	g := NewGovernor(GovernorConfig{Active: tunnel.PathTurnUDP, Paths: sameTier})
+	g.Picture(now.Add(-ms(10)), ms(40))
+	g.candRTT = ms(40)
+	clean, _ := g.PredictGlitch(now)
+	g.observeActive(Bin{At: now, Samples: 4, MedianRTT: ms(40), Loss: 0.2, LossValid: true})
+	lossy, known := g.PredictGlitch(now)
+	if !known || lossy-clean != GlitchLossMargin {
+		t.Fatalf("lossy prediction %v vs clean %v, want +%v", lossy, clean, GlitchLossMargin)
+	}
+}

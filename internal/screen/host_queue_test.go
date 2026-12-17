@@ -185,3 +185,89 @@ func TestProxyLocalQueueBoundedAndEvictsToKeyframe(t *testing.T) {
 		t.Fatalf("the next keyframe was not queued alone (delivered %t, %d queued)", delivered, len(l.out))
 	}
 }
+
+// A re-request (stream after an overflow or a visibility resume) ends the
+// old subscription without draining its unsent video: with the credit
+// window full behind an IDR, the queued delta never reaches the wire, and
+// the writer sees the subscription end at once.
+func TestRetiredSubscriberDropsUnsentVideo(t *testing.T) {
+	sub := &Subscriber{credits: NewCreditWindow(1, 20), notify: make(chan struct{}, 1)}
+	now := time.Now()
+	sub.mu.Lock()
+	sub.admitLiveLocked(&VideoFrame{Seq: 1, Flags: FlagVideoKeyFrame, AnnexB: make([]byte, 4096)}, now)
+	sub.mu.Unlock()
+	if ev, ok := sub.NextEvent(context.Background()); !ok || ev.video == nil || ev.video.Seq != 1 {
+		t.Fatalf("first pop: %+v %t, want the IDR", ev, ok)
+	}
+	sub.mu.Lock()
+	sub.admitLiveLocked(&VideoFrame{Seq: 2, AnnexB: make([]byte, 600)}, now)
+	sub.mu.Unlock()
+	sub.retire()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for {
+		ev, ok := sub.NextEvent(ctx)
+		if !ok {
+			break
+		}
+		if ev.video != nil {
+			t.Fatalf("a retired subscription sent queued frame %d", ev.video.Seq)
+		}
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the retired subscription's writer did not end")
+	}
+}
+
+// A valid IDR larger than HostQueueBytes is queued alone and survives the
+// deltas behind it up to the byte cap; it is never evicted by its own
+// first delta (which would loop on RESET_VIDEO at a full window).
+func TestOversizedKeyframeQueuedAloneAndKept(t *testing.T) {
+	sub := &Subscriber{credits: NewCreditWindow(4, 20), notify: make(chan struct{}, 1)}
+	sub.credits.OnSendKey(1)
+	sub.credits.OnSend(2)
+	sub.credits.OnSend(3)
+	sub.credits.OnSend(4) // window full: nothing pops
+	now := time.Now()
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.queue = append(sub.queue, subscriberEvent{video: &VideoFrame{Seq: 5, AnnexB: make([]byte, 600)}, at: now})
+	big := &VideoFrame{Seq: 6, Flags: FlagVideoKeyFrame, AnnexB: make([]byte, HostQueueBytes+1)}
+	if sub.admitLiveLocked(big, now) {
+		t.Fatal("an oversized keyframe requested a reset")
+	}
+	if n, _, _ := sub.queuedVideoLocked(); n != 1 {
+		t.Fatalf("%d frames queued after the oversized IDR, want it alone", n)
+	}
+	for seq := uint64(7); seq < 7+HostQueueFrames-1; seq++ {
+		if sub.admitLiveLocked(&VideoFrame{Seq: seq, AnnexB: make([]byte, 16<<10)}, now) {
+			t.Fatalf("delta %d behind the oversized IDR dropped the queue", seq)
+		}
+	}
+	if head := sub.queue[0].video; head.Seq != 6 {
+		t.Fatalf("queue head %d, want the oversized IDR 6", head.Seq)
+	}
+	_, bytes, _ := sub.queuedVideoLocked()
+	if bytes-len(big.AnnexB) > HostQueueBytes {
+		t.Fatalf("%d bytes queued behind the IDR, cap %d", bytes-len(big.AnnexB), HostQueueBytes)
+	}
+}
+
+// The oversized-IDR exemption is narrow (codex-02 S8 round 2): a keyframe
+// that fits HostQueueBytes counts against the cap, so a 300 KiB IDR and a
+// 240 KiB delta never stand queued together.
+func TestOrdinaryKeyframeCountsAgainstTheByteCap(t *testing.T) {
+	sub := &Subscriber{credits: NewCreditWindow(4, 20), notify: make(chan struct{}, 1)}
+	sub.credits.OnSendKey(1)
+	sub.credits.OnSend(2)
+	sub.credits.OnSend(3)
+	sub.credits.OnSend(4) // window full: nothing pops
+	now := time.Now()
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.admitLiveLocked(&VideoFrame{Seq: 5, Flags: FlagVideoKeyFrame, AnnexB: make([]byte, 300<<10)}, now)
+	sub.admitLiveLocked(&VideoFrame{Seq: 6, AnnexB: make([]byte, 240<<10)}, now)
+	if _, bytes, _ := sub.queuedVideoLocked(); bytes > HostQueueBytes {
+		t.Fatalf("%d KiB queued, cap %d KiB", bytes>>10, HostQueueBytes>>10)
+	}
+}

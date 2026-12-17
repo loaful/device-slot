@@ -57,12 +57,11 @@ type quicDataMux struct {
 	// writes go out in <= bulkChunk pieces and <= bulkBudget per smoothed
 	// RTT, so a bulk transfer never fills the congestion window in front
 	// of a tap and its frame.
-	inputAt  atomic.Int64
-	bulkMu   sync.Mutex
-	bulkFrom time.Time
-	bulkSent int
-	srtt     func() time.Duration
-	nowFn    func() time.Time
+	inputAt atomic.Int64
+	bulkMu  sync.Mutex
+	bulkLog []bulkWrite // bulk writes within the trailing bulkHistory
+	srtt    func() time.Duration
+	nowFn   func() time.Time
 }
 
 const (
@@ -70,6 +69,10 @@ const (
 	bulkChunk       = 32 << 10
 	bulkBudget      = 512 << 10
 	bulkMinRTT      = 5 * time.Millisecond
+	// bulkHistory is how long bulk writes are remembered, independent of
+	// the RTT: an SRTT that grows still sees what was written within it
+	// (codex-02 S9 round 2). The window is capped at it.
+	bulkHistory = time.Second
 )
 
 // noteInput records screen-input activity on this connection.
@@ -81,26 +84,31 @@ func (m *quicDataMux) inputActive(now time.Time) bool {
 	return at != 0 && now.Sub(time.Unix(0, at)) < bulkInputActive
 }
 
-// paceBulk waits until n more bulk bytes fit the per-RTT budget while
-// input is active (a no-op otherwise).
+// bulkWrite is one paced bulk write: when it was admitted and its size.
+type bulkWrite struct {
+	at time.Time
+	n  int
+}
+
+// paceBulk waits until n more bulk bytes fit the budget while input is
+// active (a no-op otherwise): at most bulkBudget bytes written within any
+// trailing smoothed RTT (spec §12's "<= 512 KiB unacked" trial constant).
+// quic-go exposes no per-stream acknowledgement state, so the bytes written
+// within the last SRTT stand in for the bytes in flight; under loss a
+// retransmitted byte stays unacked longer than this counts it. The bound
+// is mux-wide, so it also holds per stream.
 func (m *quicDataMux) paceBulk(n int) error {
 	for {
 		now := m.nowFn()
 		if !m.inputActive(now) {
 			return nil
 		}
-		rtt := max(m.srtt(), bulkMinRTT)
 		m.bulkMu.Lock()
-		if now.Sub(m.bulkFrom) >= rtt {
-			m.bulkFrom, m.bulkSent = now, 0
-		}
-		if m.bulkSent == 0 || m.bulkSent+n <= bulkBudget {
-			m.bulkSent += n
-			m.bulkMu.Unlock()
+		wait := m.admitBulkLocked(now, max(m.srtt(), bulkMinRTT), n)
+		m.bulkMu.Unlock()
+		if wait <= 0 {
 			return nil
 		}
-		wait := m.bulkFrom.Add(rtt).Sub(now)
-		m.bulkMu.Unlock()
 		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
@@ -109,6 +117,34 @@ func (m *quicDataMux) paceBulk(n int) error {
 			return io.EOF
 		}
 	}
+}
+
+// admitBulkLocked admits n bytes at now when the writes within the trailing
+// rtt (at most bulkHistory) leave room (a first write always fits), else
+// returns how long until the oldest of them leaves the window. Writes are
+// kept for bulkHistory whatever the rtt, so a window that widens with the
+// SRTT counts every write inside it.
+func (m *quicDataMux) admitBulkLocked(now time.Time, rtt time.Duration, n int) time.Duration {
+	rtt = min(rtt, bulkHistory)
+	drop := 0
+	for drop < len(m.bulkLog) && now.Sub(m.bulkLog[drop].at) >= bulkHistory {
+		drop++
+	}
+	m.bulkLog = append(m.bulkLog[:0], m.bulkLog[drop:]...)
+	first, sum := -1, 0
+	for i, w := range m.bulkLog {
+		if now.Sub(w.at) < rtt {
+			if first < 0 {
+				first = i
+			}
+			sum += w.n
+		}
+	}
+	if sum == 0 || sum+n <= bulkBudget {
+		m.bulkLog = append(m.bulkLog, bulkWrite{at: now, n: n})
+		return 0
+	}
+	return max(m.bulkLog[first].at.Add(rtt).Sub(now), time.Millisecond)
 }
 
 var (

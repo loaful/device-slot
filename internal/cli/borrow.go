@@ -1141,7 +1141,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	var shed func()
 	if screenProxy != nil {
 		proxy := screenProxy
-		govIn.Media, govIn.KeySerial, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.InputAcks, proxy.ShedBacklog
+		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
 		callerTr.SetNoteHandler(func(n tunnel.Note) {
 			if n.Type == tunnel.CtlTypeScreenTx {
 				proxy.NoteHostSent(n.Gen, n.Sent)

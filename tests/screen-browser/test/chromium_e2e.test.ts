@@ -2205,7 +2205,7 @@ test(
         s1.decoderMaxQueue >= 1 && s1.decoderMaxQueue <= 2,
         `decoder queue max ${s1.decoderMaxQueue}, want 1..2`,
       );
-      assert.ok(s1.decoderMaxPending <= 4, `decoder pending max ${s1.decoderMaxPending} > 4`);
+      assert.ok(s1.decoderMaxPending <= 2, `decoder pending max ${s1.decoderMaxPending} > 2 (spec §12: <= 2 outstanding)`);
       assert.ok(s1.decoderMaxIngress <= 120, `ingress max ${s1.decoderMaxIngress} > 120`);
       // From the page load on: an idle stream never drops a frame or asks
       // for a keyframe (the bootstrap replay waits in the bounded ingress).

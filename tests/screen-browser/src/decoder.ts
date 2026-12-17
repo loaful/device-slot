@@ -15,10 +15,12 @@ import {
 /** The decoder queue (`VideoDecoder.decodeQueueSize`) never exceeds this (spec §12: ≤2). */
 export const MAX_DECODE_QUEUE = 2;
 /**
- * Frames submitted and not yet output (queue plus the codec pipeline) are
- * bounded too, so a decoder that stops emitting cannot accumulate frames.
+ * Live chunks submitted and not yet output (queue plus the codec pipeline):
+ * at most 2 outstanding (spec §12), so a decoder that stops emitting cannot
+ * accumulate frames. A recovery keyframe that finds them blocked resets the
+ * decoder instead of waiting behind the work it supersedes.
  */
-export const MAX_DECODE_PENDING = 4;
+export const MAX_DECODE_PENDING = 2;
 /**
  * Wire frames waiting to enter the decoder: one cached-GOP bootstrap replay
  * (the host's maxReplayFrames). They are not consumed, so they hold the
@@ -89,6 +91,17 @@ export class ScreenDecoder {
   #height = 0;
   /** Wire frames in arrival order, waiting for room in the decoder queue. */
   #ingress: WireVideoFrame[] = [];
+  /** A keyframe jumped a backlog: if the decoder is blocked, reset it for it. */
+  #recovering = false;
+  /**
+   * Seqs fed and neither presented nor dropped yet. The consumed watermark
+   * covers only a contiguous prefix: it never passes a frame still waiting
+   * (in ingress, in the decoder, or being drawn), so a drop never credits
+   * frames that may still be presented.
+   */
+  #inflight = new Set<bigint>();
+  #maxDone = 0n;
+  #reported = 0n;
 
   framesDrawn = 0;
   /** Frames decoded but replaced before they were drawn. */
@@ -122,14 +135,17 @@ export class ScreenDecoder {
     if (this.#disposed) return;
     const isConfig = (frame.flags & FlagVideoConfig) !== 0;
     const isKey = (frame.flags & FlagVideoKeyFrame) !== 0;
-    if (isKey && this.#ingress.length > 0) {
-      // The IDR jump: frames still waiting are superseded by this keyframe.
+    this.#inflight.add(frame.seq);
+    if (isKey && (this.#ingress.length > 0 || this.#awaitingKeyframe)) {
+      // The IDR jump: frames still waiting are superseded by this keyframe,
+      // and a decoder still blocked on older work is reset for it.
       this.framesJumped += this.#dropIngress();
+      this.#recovering = true;
     } else if (!isConfig && this.#ingress.length >= MAX_INGRESS_FRAMES) {
       // Overflow: drop to the next keyframe, never queue more.
       this.framesDropped += this.#dropIngress() + 1;
       this.#awaitingKeyframe = true;
-      this.#hooks.onConsumed(frame.seq);
+      this.#finish(frame.seq);
       this.#hooks.onNeedKeyframe();
       return;
     }
@@ -147,7 +163,7 @@ export class ScreenDecoder {
         kept.push(f);
       } else {
         dropped++;
-        this.#hooks.onConsumed(f.seq);
+        this.#finish(f.seq);
       }
     }
     this.#ingress = kept;
@@ -160,8 +176,15 @@ export class ScreenDecoder {
       const head = this.#ingress[0]!;
       const media = (head.flags & FlagVideoConfig) === 0;
       if (media && ((this.#decoder?.decodeQueueSize ?? 0) >= MAX_DECODE_QUEUE || this.#pending.size >= MAX_DECODE_PENDING)) {
-        return; // resumed by the decoder's dequeue or output
+        if (!(this.#recovering && (head.flags & FlagVideoKeyFrame) !== 0)) {
+          return; // resumed by the decoder's dequeue or output
+        }
+        // A recovery keyframe never waits behind the work it supersedes:
+        // the blocked decoder is reset, its outstanding chunks dropped.
+        this.framesJumped += this.#pending.size;
+        this.#resetDecoder();
       }
+      if (media && (head.flags & FlagVideoKeyFrame) !== 0) this.#recovering = false;
       this.#ingress.shift();
       this.#process(head);
     }
@@ -176,7 +199,7 @@ export class ScreenDecoder {
       if (!(c && c.epoch === frame.epoch && bytesEqual(c.raw, frame.annexb) && !this.#awaitingKeyframe)) {
         this.#setConfig(frame.epoch, frame.annexb);
       }
-      this.#hooks.onConsumed(frame.seq);
+      this.#finish(frame.seq);
       return;
     }
     if (isKey) {
@@ -186,7 +209,7 @@ export class ScreenDecoder {
         this.#setConfig(frame.epoch, config);
       }
       if (this.#config === null || (config !== null && slices.byteLength === 0)) {
-        this.#hooks.onConsumed(frame.seq);
+        this.#finish(frame.seq);
         return;
       }
       this.#decodeKey(slices.byteLength > 0 ? slices : frame.annexb, frame.seq);
@@ -194,16 +217,50 @@ export class ScreenDecoder {
     }
     if (this.#awaitingKeyframe || !this.#configured) {
       this.framesDropped++;
-      this.#hooks.onConsumed(frame.seq);
+      this.#finish(frame.seq);
       return;
     }
     this.#decode(frame.annexb, "delta", frame.seq);
+  }
+
+  /**
+   * Marks seq presented or dropped and reports the consumed watermark: the
+   * highest seq with nothing at or below it still in flight.
+   */
+  #finish(seq: bigint): void {
+    if (this.#disposed) return;
+    this.#inflight.delete(seq);
+    if (seq > this.#maxDone) this.#maxDone = seq;
+    let min: bigint | null = null;
+    for (const s of this.#inflight) {
+      if (min === null || s < min) min = s;
+    }
+    const w = min !== null && min <= this.#maxDone ? min - 1n : this.#maxDone;
+    if (w > this.#reported) {
+      this.#reported = w;
+      this.#hooks.onConsumed(w);
+    }
+  }
+
+  /** Resets a blocked decoder (its late outputs are closed, never drawn). */
+  #resetDecoder(): void {
+    const d = this.#decoder;
+    if (d && d.state === "configured") {
+      try {
+        d.reset();
+      } catch {
+        // closed under us: the next keyframe creates a new one
+      }
+    }
+    this.#dropPending();
+    this.#configured = false;
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#ingress = [];
+    this.#inflight.clear();
     this.#closeDecoder();
     this.#next?.frame.close();
     this.#next = null;
@@ -258,7 +315,7 @@ export class ScreenDecoder {
 
   #dropPending(): void {
     for (const seq of this.#pending.values()) {
-      this.#hooks.onConsumed(seq);
+      this.#finish(seq);
     }
     this.#pending.clear();
   }
@@ -272,7 +329,7 @@ export class ScreenDecoder {
         d.configure({ codec: c.codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
       } catch (err) {
         this.#hooks.onError(`configure ${c.codec}: ${err instanceof Error ? err.message : String(err)}`);
-        this.#hooks.onConsumed(seq);
+        this.#finish(seq);
         return;
       }
       this.#configured = true;
@@ -295,7 +352,7 @@ export class ScreenDecoder {
       this.maxQueue = Math.max(this.maxQueue, d.decodeQueueSize);
     } catch (err) {
       this.#pending.delete(ts);
-      this.#hooks.onConsumed(seq);
+      this.#finish(seq);
       this.#hooks.onError(`decode: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -312,7 +369,7 @@ export class ScreenDecoder {
       if (this.#next) {
         this.#next.frame.close();
         this.framesReplaced++;
-        this.#hooks.onConsumed(this.#next.seq);
+        this.#finish(this.#next.seq);
       }
       this.#next = { frame, seq };
       return;
@@ -342,7 +399,7 @@ export class ScreenDecoder {
           cur.frame.close();
         }
         this.framesDrawn++;
-        this.#hooks.onConsumed(cur.seq);
+        this.#finish(cur.seq);
         this.#hooks.onDrawn();
         cur = this.#next;
         this.#next = null;
