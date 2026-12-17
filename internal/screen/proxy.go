@@ -168,10 +168,16 @@ type proxyLocal struct {
 	// so it skips deltas until the next keyframe.
 	offered, consumed uint64
 	awaitKey          bool
-	// progressAt is when consumed last caught up or advanced: a connection
-	// that reports watermarks but has made no progress on what it was
-	// offered for proxyLocalStallEvict is a stalled reader.
+	// progressAt is when consumed last caught up or advanced, or l reported
+	// a higher watermark than before (reported): a connection that reports
+	// watermarks but has made no progress on what it was offered for
+	// proxyLocalStallEvict is a stalled reader. A reader draining what sat
+	// on its socket across an eviction reports watermarks below consumed
+	// and is reading, not stalled.
 	progressAt time.Time
+	reported   uint64
+	// silent: evicted for proxyLocalStallEvict and no watermark since.
+	silent bool
 	// stalled: evicted for proxyLocalStallEvict and silent since. A
 	// stalled reader never asks the Host for a fresh IDR; its next
 	// watermark (it reads again) clears it.
@@ -311,12 +317,14 @@ func (l *proxyLocal) dropForLocked(seq uint64) {
 // handed to its socket will never be presented (muxMu held). A consumer
 // that reports no watermark consumed what it was handed, so it counts as
 // consumed at once; so does a watermark consumer that consumed all it was
-// handed. Otherwise the range waits for its watermark (discards): it
+// handed, or one evicted as stalled and silent since. Otherwise the range waits for its watermark (discards): it
 // extends the newest range when the writer took nothing since, and starts
 // a new one after the last frame the writer took otherwise.
 func (l *proxyLocal) discardLocked(through uint64) {
 	tk := l.taken.Load()
-	if !l.watermarks || l.consumed >= tk {
+	// A reader evicted as stalled and silent since never holds the credit
+	// (the 1 s stall policy): what is discarded for it counts at once.
+	if !l.watermarks || l.silent || l.consumed >= tk {
 		l.consumed = max(l.consumed, through)
 		l.applyDiscardsLocked()
 		return
@@ -348,13 +356,14 @@ func (l *proxyLocal) applyDiscardsLocked() {
 // was offered, and over a discarded range only once it consumed what came
 // before it.
 func (l *proxyLocal) noteWatermarkLocked(seq uint64, now time.Time) {
-	l.watermarks, l.stalled = true, false
+	l.watermarks, l.stalled, l.silent = true, false, false
 	before := l.consumed
 	l.consumed = max(l.consumed, min(seq, l.offered))
 	l.applyDiscardsLocked()
-	if l.consumed > before {
+	if l.consumed > before || seq > l.reported {
 		l.progressAt = now
 	}
+	l.reported = max(l.reported, seq)
 }
 
 // markStalledLocked records that l stopped keeping up (its queue overflowed
@@ -390,7 +399,7 @@ func evictStalledLocalsLocked(p *RemoteProxy, now time.Time) bool {
 			// offered as consumed, including what sits on the socket:
 			// a reader silent for a second never holds the credit window.
 			l.consumed = l.offered
-			l.discards = nil
+			l.discards, l.silent = nil, true
 			l.awaitKey = true
 			l.progressAt = now
 			l.markStalledLocked()
@@ -621,7 +630,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	p.muxMu.Lock()
 	for l := range p.locals {
 		l.offered, l.consumed, l.awaitKey, l.watermarks, l.stalled = 0, 0, false, false, false
-		l.discards = nil
+		l.discards, l.reported, l.silent = nil, 0, false
 		l.written.Store(0)
 		l.taken.Store(0)
 	}
@@ -2055,7 +2064,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					// What streamed before this connection joined is not
 					// owed by it.
 					l.offered, l.consumed, l.awaitKey, l.progressAt = p.rxSeq, p.rxSeq, false, p.nowFn()
-					l.discards = nil
+					l.discards, l.reported, l.silent = nil, 0, false
 				}
 				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()

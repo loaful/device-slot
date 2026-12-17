@@ -309,3 +309,89 @@ func TestProxyKeySerialIsTheRecentMaximum(t *testing.T) {
 		t.Fatalf("KeySerial = %v, want the 40 ms sample aged out (20 ms)", got)
 	}
 }
+
+// A reader that resumes after a stall eviction first drains what sat on
+// its socket, reporting watermarks below what the eviction counted as
+// consumed: it is reading, so the next 1 s eviction (which would make it
+// wait for a keyframe, B2r1 ~4 s to a fresh frame) does not come.
+func TestProxyResumedReaderBelowConsumedIsNotStalled(t *testing.T) {
+	now := time.Now()
+	l := newProxyLocal(nil)
+	l.watermarks = true
+	p := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{l: {}}, nowFn: func() time.Time { return now }}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 4; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	for len(l.out) > 0 {
+		<-l.out
+	}
+	l.taken.Store(4)
+	l.written.Store(4)
+	p.muxMu.Lock()
+	l.noteWatermarkLocked(1, now)
+	p.muxMu.Unlock()
+	for seq := uint64(5); seq <= 7; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	now = now.Add(proxyLocalStallEvict)
+	p.muxMu.Lock()
+	if !evictStalledLocalsLocked(p, now) {
+		t.Fatal("a reader silent for 1 s was not evicted")
+	}
+	p.muxMu.Unlock()
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 8, true) // the next keyframe
+	for seq := uint64(9); seq <= 10; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	// It resumes: frames 2-4 from its socket, reported 200 ms apart.
+	for _, seq := range []uint64{2, 3, 4} {
+		now = now.Add(400 * time.Millisecond)
+		p.muxMu.Lock()
+		l.noteWatermarkLocked(seq, now)
+		evicted := evictStalledLocalsLocked(p, now)
+		p.muxMu.Unlock()
+		if evicted {
+			t.Fatalf("a reader reporting watermark %d was evicted as stalled", seq)
+		}
+	}
+}
+
+// A reader evicted as stalled and silent since never holds the WAN credit:
+// video discarded for it while a frame it was handed sits mid-write on its
+// socket counts at once, so the credit is not frozen for another second
+// (B2r1: the resumed reader's fresh frame came ~0.8 s later otherwise).
+func TestProxySilentEvictedReaderNeverHoldsTheCredit(t *testing.T) {
+	now := time.Now()
+	l := newProxyLocal(nil)
+	l.watermarks = true
+	p := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{l: {}}, nowFn: func() time.Time { return now }}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 2, false)
+	now = now.Add(proxyLocalStallEvict)
+	p.muxMu.Lock()
+	evictStalledLocalsLocked(p, now)
+	p.muxMu.Unlock()
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 3, true)
+	for len(l.out) > 0 {
+		<-l.out
+	}
+	l.taken.Store(3) // keyframe 3 mid-write on the stalled socket
+	for seq := uint64(4); seq <= 12; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	p.muxMu.Lock()
+	w, off := proxyWatermarkLocked(p), l.offered
+	p.muxMu.Unlock()
+	if w != off {
+		t.Fatalf("watermark %d for a silent evicted reader, want %d (everything offered)", w, off)
+	}
+	// Once it reports again, the discard rule holds for it.
+	p.muxMu.Lock()
+	l.noteWatermarkLocked(3, now)
+	silent := l.silent
+	p.muxMu.Unlock()
+	if silent {
+		t.Fatal("a reader reporting a watermark is still silent")
+	}
+}
