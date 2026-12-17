@@ -216,7 +216,7 @@ Recovery at the tip (`b24adae`), 3 runs each:
 | `npm --prefix deploy/cf-broker test` | `b24adae` | PASS: 70 unit, 6 page |
 | `go test -count=1 ./internal/cli -run TestSkillDoesNotDrift` | `b24adae` | PASS |
 | `docs/models/run.sh` | `b24adae` | 31/31 configs as expected |
-| `make dist` | DIST_COMMIT | DIST_RESULT |
+| `make dist` | `d17f05e` | PASS twice from the clean tree: four tarballs and `SHA256SUMS`; the binaries are reproducible (darwin/arm64 `37986e55…` both times); the tarballs differ by tar/gzip timestamps (`scripts/dist.sh`, pre-existing); names carry the Makefile fallback `v0.8.2` until est9 tags v0.9.0. `docs/evidence` is not in the tarballs |
 | field run (`v090-field-runbook.md`) | | not run: needs est9 and a physical phone |
 
 ## Per-run tables (long-A, `bf31cc3`)
