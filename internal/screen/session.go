@@ -193,19 +193,19 @@ func (sub *Subscriber) queuedVideoLocked() (frames, bytes int, oldest time.Time)
 	return frames, bytes, oldest
 }
 
-// headKeyBytesLocked is the size of the keyframe at the head of the live
-// queue (zero when the head is a delta or nothing is queued). The byte cap
-// bounds the video queued behind it: a keyframe is always admitted (alone,
-// after an IDR jump), so a valid IDR larger than HostQueueBytes reaches the
-// wire instead of being evicted by its own first delta into a reset loop.
-// The queue then holds at most that one keyframe (scrcpy caps a frame at
-// 8 MiB) plus HostQueueBytes of video.
+// headKeyBytesLocked is the size of an oversized keyframe (larger than
+// HostQueueBytes alone) at the head of the live queue, else 0: the byte
+// cap then bounds the video queued behind it, so a valid IDR over 512 KiB
+// reaches the wire instead of being evicted by its own first delta into a
+// reset loop. The queue then holds at most that one keyframe (scrcpy caps a
+// frame at 8 MiB) plus HostQueueBytes of video; every keyframe that fits
+// the cap counts against it like any frame (codex-02 S8 round 2).
 func (sub *Subscriber) headKeyBytesLocked() int {
 	for _, ev := range sub.queue {
 		if ev.video == nil || ev.at.IsZero() {
 			continue
 		}
-		if ev.video.Flags&FlagVideoKeyFrame != 0 {
+		if ev.video.Flags&FlagVideoKeyFrame != 0 && len(ev.video.AnnexB) > HostQueueBytes {
 			return len(ev.video.AnnexB)
 		}
 		return 0

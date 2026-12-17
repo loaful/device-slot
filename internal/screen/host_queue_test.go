@@ -252,3 +252,22 @@ func TestOversizedKeyframeQueuedAloneAndKept(t *testing.T) {
 		t.Fatalf("%d bytes queued behind the IDR, cap %d", bytes-len(big.AnnexB), HostQueueBytes)
 	}
 }
+
+// The oversized-IDR exemption is narrow (codex-02 S8 round 2): a keyframe
+// that fits HostQueueBytes counts against the cap, so a 300 KiB IDR and a
+// 240 KiB delta never stand queued together.
+func TestOrdinaryKeyframeCountsAgainstTheByteCap(t *testing.T) {
+	sub := &Subscriber{credits: NewCreditWindow(4, 20), notify: make(chan struct{}, 1)}
+	sub.credits.OnSendKey(1)
+	sub.credits.OnSend(2)
+	sub.credits.OnSend(3)
+	sub.credits.OnSend(4) // window full: nothing pops
+	now := time.Now()
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.admitLiveLocked(&VideoFrame{Seq: 5, Flags: FlagVideoKeyFrame, AnnexB: make([]byte, 300<<10)}, now)
+	sub.admitLiveLocked(&VideoFrame{Seq: 6, AnnexB: make([]byte, 240<<10)}, now)
+	if _, bytes, _ := sub.queuedVideoLocked(); bytes > HostQueueBytes {
+		t.Fatalf("%d KiB queued, cap %d KiB", bytes>>10, HostQueueBytes>>10)
+	}
+}

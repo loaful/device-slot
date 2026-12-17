@@ -9,9 +9,9 @@ import (
 const (
 	// HostQueueFrames and HostQueueBytes bound the per-subscriber host video
 	// queue, kept strictly separate from the wire credit window (v0.9.0 spec
-	// §12): at most 16 unsent frames and 512 KiB behind the head keyframe
-	// (a keyframe is always admitted, so a valid IDR over 512 KiB is queued
-	// alone instead of evicted by its first delta). On overflow the host jumps
+	// §12): at most 16 unsent frames and 512 KiB (behind the head keyframe
+	// when that keyframe alone exceeds 512 KiB: a valid oversized IDR is
+	// queued alone instead of evicted by its first delta). On overflow the host jumps
 	// to the freshest complete SPS/PPS+IDR (or drops every queued frame and
 	// waits for the next keyframe), never dropping an arbitrary P-frame
 	// while still sending its dependents.
