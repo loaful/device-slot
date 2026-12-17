@@ -59,7 +59,7 @@ type ChannelEvent string
 
 const (
 	ChannelPending      ChannelEvent = "pending"       // a first peer reserved the channel
-	ChannelPendingGone  ChannelEvent = "pending_gone"  // a reserved first peer stopped waiting (paired or not)
+	ChannelPendingGone  ChannelEvent = "pending_gone"  // a reserved channel left the pending table (paired, timed out, or its peer left)
 	ChannelPaired       ChannelEvent = "paired"        // the second peer completed the splice
 	ChannelClosed       ChannelEvent = "closed"        // a paired splice ended
 	ChannelRejected429  ChannelEvent = "rejected_429"  // refused before the upgrade (active channel limit)
@@ -70,7 +70,10 @@ const (
 // ChannelObserver is optionally implemented by an Observer to see the
 // /v1/data channel lifecycle (spec §14 meter: pending and paired peaks,
 // including stale sockets, and 429/1013/1008 counts). Production servers
-// leave Observer nil.
+// leave Observer nil. Pending, PendingGone and Paired are reported with
+// the broker's rendezvous lock held, at the mutation they describe, so the
+// observed occupancy is the broker's own; the observer must not block or
+// call back into the Server.
 type ChannelObserver interface {
 	OnDataChannel(leaseID, channel string, ev ChannelEvent)
 }
@@ -486,39 +489,38 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 			pc.callerWS = ws
 		}
 		s.pendingData[key] = pc
-		s.mu.Unlock()
 		s.noteChannel(leaseID, channel, ChannelPending)
+		s.mu.Unlock()
 
 		// First peer waits for its partner to arrive, bounded by RendezvousTimeout.
 		timer := time.NewTimer(s.cfg.RendezvousTimeout)
 		select {
 		case <-pc.ready:
 			timer.Stop()
-			s.noteChannel(leaseID, channel, ChannelPendingGone)
 		case <-timer.C:
-			s.noteChannel(leaseID, channel, ChannelPendingGone)
 			s.mu.Lock()
 			if s.pendingData[key] == pc {
 				delete(s.pendingData, key)
+				s.noteChannel(leaseID, channel, ChannelPendingGone)
 			}
 			s.mu.Unlock()
 			_ = ws.Close(websocket.StatusNormalClosure, "rendezvous timed out")
 			return
 		case <-s.closeCh:
 			timer.Stop()
-			s.noteChannel(leaseID, channel, ChannelPendingGone)
 			s.mu.Lock()
 			if s.pendingData[key] == pc {
 				delete(s.pendingData, key)
+				s.noteChannel(leaseID, channel, ChannelPendingGone)
 			}
 			s.mu.Unlock()
 			return
 		case <-ctx.Done():
 			timer.Stop()
-			s.noteChannel(leaseID, channel, ChannelPendingGone)
 			s.mu.Lock()
 			if s.pendingData[key] == pc {
 				delete(s.pendingData, key)
+				s.noteChannel(leaseID, channel, ChannelPendingGone)
 			}
 			s.mu.Unlock()
 			return
@@ -556,6 +558,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		peerWS = pc.hostWS
 	}
 	delete(s.pendingData, key)
+	s.noteChannel(leaseID, channel, ChannelPendingGone)
 	if int(s.activeSplic.Add(1)) > s.cfg.MaxActiveChannels {
 		s.activeSplic.Add(-1)
 		close(pc.done)
@@ -566,8 +569,8 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	close(pc.ready)
-	s.mu.Unlock()
 	s.noteChannel(leaseID, channel, ChannelPaired)
+	s.mu.Unlock()
 	defer s.noteChannel(leaseID, channel, ChannelClosed)
 
 	defer s.activeSplic.Add(-1)
