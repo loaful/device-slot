@@ -1,0 +1,178 @@
+package screen
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// captureScreenConn records what the proxy writes to a lane.
+type captureScreenConn struct {
+	tunnel.ScreenConn
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *captureScreenConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(b)
+}
+
+// Spec §12: the WAN input carries only the issuer's own piggyback, never
+// the raw credit_seq a local connection put on its input (codex-02 S5).
+func TestProxyWANPiggybackComesOnlyFromTheIssuer(t *testing.T) {
+	in := &captureScreenConn{}
+	lane := &tunnel.ScreenLane{Input: in, Mode: "relay"}
+	p := &RemoteProxy{nowFn: time.Now, waits: map[uint64]proxyWait{}, streamSubs: map[*proxyLocal]struct{}{}}
+	p.lane, p.streamGen, p.pacer = lane, 1, NewCreditPacer(nil)
+	send := func() uint64 {
+		t.Helper()
+		in.mu.Lock()
+		in.buf.Reset()
+		in.mu.Unlock()
+		if _, err := sendProxyRequest(p, lane, 1, nil, &InputMessage{Op: "touch", Action: "down", PointerID: 1, Epoch: 1, CreditSeq: 900}); err != nil {
+			t.Fatal(err)
+		}
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		rec, err := ReadRawRecord(&in.buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg InputMessage
+		if err := DecodeJSONRecord(rec.Body, &msg); err != nil {
+			t.Fatal(err)
+		}
+		return msg.CreditSeq
+	}
+	if got := send(); got != 0 {
+		t.Fatalf("WAN credit_seq %d with a zero proxy watermark, want 0 (the local's raw 900 must not pass)", got)
+	}
+	p.pacer.NoteReceived(5)
+	if got := send(); got != 5 {
+		t.Fatalf("WAN credit_seq %d, want the issuer's watermark 5", got)
+	}
+}
+
+// Spec §12: on a local queue overflow the watermark advances only over the
+// video discarded for it. A keyframe re-queued after the eviction stays
+// outstanding, and frames already handed to the socket wait for the
+// local's own watermark (codex-02 S5).
+func TestProxyOverflowWatermarkCoversOnlyDiscardedVideo(t *testing.T) {
+	p := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{}, nowFn: time.Now}
+	l := newProxyLocal(nil)
+	l.watermarks = true
+	p.streamSubs[l] = struct{}{}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 8; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	if _, dropped, _ := fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 9, true); !dropped || len(l.out) != 1 {
+		t.Fatalf("keyframe 9 at a full queue: dropped %t, %d queued; want the eviction and 9 alone", dropped, len(l.out))
+	}
+	p.muxMu.Lock()
+	w := proxyWatermarkLocked(p)
+	p.muxMu.Unlock()
+	if w != 8 {
+		t.Fatalf("watermark %d with keyframe 9 still queued, want 8 (only 1-8 were discarded)", w)
+	}
+
+	// Handed 1-4 to the socket, consumed 2; 5-8 evicted by overflow delta 9.
+	l2 := newProxyLocal(nil)
+	l2.watermarks = true
+	p2 := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{l2: {}}, nowFn: time.Now}
+	fanoutProxyStreamRecord(p2, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 4; seq++ {
+		fanoutProxyStreamRecord(p2, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	for len(l2.out) > 0 {
+		<-l2.out // the writer handed them to the socket
+	}
+	l2.written.Store(4)
+	p2.muxMu.Lock()
+	l2.noteWatermarkLocked(2, time.Now())
+	p2.muxMu.Unlock()
+	for seq := uint64(5); seq <= 13; seq++ {
+		fanoutProxyStreamRecord(p2, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	wm := func() uint64 {
+		p2.muxMu.Lock()
+		defer p2.muxMu.Unlock()
+		return proxyWatermarkLocked(p2)
+	}
+	if w := wm(); w != 2 {
+		t.Fatalf("watermark %d after the eviction, want 2: frames 3-4 are on the socket, unconsumed", w)
+	}
+	p2.muxMu.Lock()
+	l2.noteWatermarkLocked(3, time.Now())
+	p2.muxMu.Unlock()
+	if w := wm(); w != 3 {
+		t.Fatalf("watermark %d, want 3", w)
+	}
+	p2.muxMu.Lock()
+	l2.noteWatermarkLocked(4, time.Now())
+	through := l2.offered
+	p2.muxMu.Unlock()
+	if w := wm(); w != through {
+		t.Fatalf("watermark %d once 1-4 are consumed, want %d (the discarded range follows)", w, through)
+	}
+}
+
+// Spec §12: a local connection that reports its consumed watermark only on
+// its inputs (the browser piggybacks while the user drags, and then sends
+// no standalone RecordAck) still advances the one WAN credit issuer
+// (codex-02 S5).
+func TestProxyLocalPiggybackFeedsTheIssuer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wire := &captureScreenConn{}
+	lane := &tunnel.ScreenLane{Input: wire, Mode: "relay"}
+	p := &RemoteProxy{
+		unixConnServer: &unixConnServer{ctx: ctx, cancel: cancel},
+		nowFn:          time.Now,
+		waits:          map[uint64]proxyWait{},
+		streamSubs:     map[*proxyLocal]struct{}{},
+		locals:         map[*proxyLocal]struct{}{},
+		creditKick:     make(chan struct{}, 1),
+	}
+	p.lane, p.hasHello, p.streamGen = lane, true, 1
+	p.hello = HelloMessage{Epoch: 1, StreamGen: FormatStreamGen(1)}
+	p.pacer = NewCreditPacer(nil)
+	local, remote := net.Pipe()
+	defer local.Close()
+	go handleProxyLocalConn(p, remote)
+	go func() { // the local reads everything it is handed
+		for {
+			if _, err := ReadRawRecord(local); err != nil {
+				return
+			}
+		}
+	}()
+	gen := FormatStreamGen(1)
+	if err := WriteJSONRecord(local, RecordControl, ControlMessage{Op: "stream", StreamGen: gen}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		p.muxMu.Lock()
+		defer p.muxMu.Unlock()
+		return len(p.streamSubs) == 1
+	})
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 3; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	if err := WriteJSONRecord(local, RecordInput, InputMessage{ID: 1, Epoch: 1, Op: "touch", Action: "down", PointerID: 1, CreditSeq: 3, StreamGen: gen}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		p.muxMu.Lock()
+		defer p.muxMu.Unlock()
+		return proxyWatermarkLocked(p) == 3
+	})
+}

@@ -187,6 +187,12 @@ type proxyLocal struct {
 	// (lock-free: the writer never takes muxMu, which fanout holds while
 	// it waits for room in this queue).
 	written atomic.Uint64
+	// discardFrom..discardTo: video the proxy discarded for l (evicted
+	// before its writer handed it to the socket) while frames it was
+	// handed are still unconsumed. Its watermark skips the range only once
+	// it consumed everything before it, so the WAN credit never runs ahead
+	// of a frame l may still present (spec §12).
+	discardFrom, discardTo uint64
 }
 
 // proxyLocalQueueCap bounds one local connection's queue (spec §12: <= 8
@@ -283,8 +289,41 @@ func (l *proxyLocal) offerVideo(rec RawRecord) bool {
 // counts as consumed, and l waits for the next keyframe (muxMu held).
 func (l *proxyLocal) dropForLocked(seq uint64) {
 	l.offered = max(l.offered, seq)
-	l.consumed = l.offered
+	l.discardLocked(l.offered)
 	l.awaitKey = true
+}
+
+// discardLocked records that the video offered to l through seq and not
+// handed to its socket will never be presented (muxMu held). A consumer
+// that reports no watermark consumed what it was handed, so it counts as
+// consumed at once; so does a watermark consumer that consumed all it was
+// handed. Otherwise the range waits for its watermark (discardFrom).
+func (l *proxyLocal) discardLocked(through uint64) {
+	w := l.written.Load()
+	if !l.watermarks || l.consumed >= w {
+		l.consumed = max(l.consumed, through)
+		return
+	}
+	if l.discardTo == 0 {
+		l.discardFrom = w + 1
+	}
+	l.discardTo = max(l.discardTo, through)
+}
+
+// noteWatermarkLocked takes a consumed watermark l reported (a standalone
+// RecordAck or a credit_seq on its input; muxMu held): never past what it
+// was offered, and over a discarded range only once it consumed what came
+// before it.
+func (l *proxyLocal) noteWatermarkLocked(seq uint64, now time.Time) {
+	l.watermarks, l.stalled = true, false
+	c := min(seq, l.offered)
+	if l.discardTo > 0 && c+1 >= l.discardFrom {
+		c = max(c, l.discardTo)
+		l.discardFrom, l.discardTo = 0, 0
+	}
+	if c > l.consumed {
+		l.consumed, l.progressAt = c, now
+	}
 }
 
 // markStalledLocked records that l stopped keeping up (its queue overflowed
@@ -1295,17 +1334,22 @@ func fanoutProxyStreamRecord(p *RemoteProxy, rec RawRecord, seq uint64, key bool
 			continue
 		}
 		evictQueuedVideo(l.out)
-		l.dropForLocked(seq)
 		l.markStalledLocked()
 		dropped = true
 		if key {
 			select {
 			case l.out <- rec:
+				// The keyframe is queued: only what came before it was
+				// discarded, and it stays outstanding until consumed.
+				l.offered = max(l.offered, seq)
+				l.discardLocked(seq - 1)
 				l.awaitKey = false
 				delivered = true
+				continue
 			default:
 			}
 		}
+		l.dropForLocked(seq)
 	}
 	p.muxMu.Unlock()
 	return delivered, dropped, skipped
@@ -1351,11 +1395,10 @@ func sendProxyRequest(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, ctrl 
 		msg := *in
 		msg.ID = key
 		msg.StreamGen = genStr
+		msg.CreditSeq = 0 // only the issuer's own piggyback crosses the WAN
 		p.laneMu.Lock()
 		if p.pacer != nil {
-			if seq := p.pacer.TakePiggyback(); seq > 0 {
-				msg.CreditSeq = seq
-			}
+			msg.CreditSeq = p.pacer.TakePiggyback()
 		}
 		p.laneMu.Unlock()
 		raw, err = encodeJSONRecordBytes(RecordInput, msg)
@@ -2027,10 +2070,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 			}
 			p.muxMu.Lock()
 			if _, ok := p.streamSubs[l]; ok {
-				l.watermarks, l.stalled = true, false
-				if c := min(ack.Seq, l.offered); c > l.consumed {
-					l.consumed, l.progressAt = c, p.nowFn()
-				}
+				l.noteWatermarkLocked(ack.Seq, p.nowFn())
 			}
 			p.muxMu.Unlock()
 			noteProxyConsumed(p)
@@ -2047,6 +2087,20 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				continue
 			}
 			inputGen = max(inputGen, gen)
+			if in.CreditSeq > 0 {
+				// A piggybacked consumed watermark feeds the same issuer
+				// as a standalone one; the WAN input carries the issuer's
+				// own piggyback, never this raw value (spec §12).
+				if lane != nil && gen == laneGenOf(p, lane) {
+					p.muxMu.Lock()
+					if _, ok := p.streamSubs[l]; ok {
+						l.noteWatermarkLocked(in.CreditSeq, p.nowFn())
+					}
+					p.muxMu.Unlock()
+					noteProxyConsumed(p)
+				}
+				in.CreditSeq = 0
+			}
 			if queue.push(connCtx, proxyItem{kind: proxyItemInput, origID: in.ID, in: in, gen: gen}) != nil {
 				return
 			}
