@@ -59,7 +59,7 @@ type quicDataMux struct {
 	// of a tap and its frame.
 	inputAt atomic.Int64
 	bulkMu  sync.Mutex
-	bulkLog []bulkWrite // bulk writes within the trailing smoothed RTT
+	bulkLog []bulkWrite // bulk writes within the trailing bulkHistory
 	srtt    func() time.Duration
 	nowFn   func() time.Time
 }
@@ -69,6 +69,10 @@ const (
 	bulkChunk       = 32 << 10
 	bulkBudget      = 512 << 10
 	bulkMinRTT      = 5 * time.Millisecond
+	// bulkHistory is how long bulk writes are remembered, independent of
+	// the RTT: an SRTT that grows still sees what was written within it
+	// (codex-02 S9 round 2). The window is capped at it.
+	bulkHistory = time.Second
 )
 
 // noteInput records screen-input activity on this connection.
@@ -116,23 +120,31 @@ func (m *quicDataMux) paceBulk(n int) error {
 }
 
 // admitBulkLocked admits n bytes at now when the writes within the trailing
-// rtt leave room (a first write always fits), else returns how long until
-// the oldest of them leaves the window.
+// rtt (at most bulkHistory) leave room (a first write always fits), else
+// returns how long until the oldest of them leaves the window. Writes are
+// kept for bulkHistory whatever the rtt, so a window that widens with the
+// SRTT counts every write inside it.
 func (m *quicDataMux) admitBulkLocked(now time.Time, rtt time.Duration, n int) time.Duration {
+	rtt = min(rtt, bulkHistory)
 	drop := 0
-	for drop < len(m.bulkLog) && now.Sub(m.bulkLog[drop].at) >= rtt {
+	for drop < len(m.bulkLog) && now.Sub(m.bulkLog[drop].at) >= bulkHistory {
 		drop++
 	}
 	m.bulkLog = append(m.bulkLog[:0], m.bulkLog[drop:]...)
-	sum := 0
-	for _, w := range m.bulkLog {
-		sum += w.n
+	first, sum := -1, 0
+	for i, w := range m.bulkLog {
+		if now.Sub(w.at) < rtt {
+			if first < 0 {
+				first = i
+			}
+			sum += w.n
+		}
 	}
 	if sum == 0 || sum+n <= bulkBudget {
 		m.bulkLog = append(m.bulkLog, bulkWrite{at: now, n: n})
 		return 0
 	}
-	return max(m.bulkLog[0].at.Add(rtt).Sub(now), time.Millisecond)
+	return max(m.bulkLog[first].at.Add(rtt).Sub(now), time.Millisecond)
 }
 
 var (

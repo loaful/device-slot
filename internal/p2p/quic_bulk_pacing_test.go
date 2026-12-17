@@ -86,3 +86,28 @@ func TestQUICBulkPacingBudgetSlides(t *testing.T) {
 		t.Fatalf("only %d writes admitted over 5 RTTs: the budget never slid", len(admitted))
 	}
 }
+
+// A window that widens with the SRTT still counts what was written inside
+// it (codex-02 S9 round 2): 480 KiB at 0 ms and 32 KiB at 10 ms under a
+// 10 ms SRTT leave no room at 11 ms once the SRTT is 100 ms.
+func TestQUICBulkPacingRemembersWritesWhenTheRTTGrows(t *testing.T) {
+	m := &quicDataMux{done: make(chan struct{})}
+	start := time.Unix(1000, 0)
+	for i := 0; i < 15; i++ {
+		if w := m.admitBulkLocked(start, 10*time.Millisecond, bulkChunk); w > 0 {
+			t.Fatalf("write %d at 0 ms waited %v", i, w)
+		}
+	}
+	if w := m.admitBulkLocked(start.Add(10*time.Millisecond), 10*time.Millisecond, bulkChunk); w > 0 {
+		t.Fatalf("the write at 10 ms waited %v", w)
+	}
+	admitted := 0
+	for i := 0; i < 15; i++ {
+		if m.admitBulkLocked(start.Add(11*time.Millisecond), 100*time.Millisecond, bulkChunk) <= 0 {
+			admitted++
+		}
+	}
+	if admitted > 0 {
+		t.Fatalf("%d KiB more admitted at 11 ms with 512 KiB written within the 100 ms SRTT", admitted*bulkChunk>>10)
+	}
+}
