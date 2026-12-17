@@ -94,6 +94,7 @@ func TestProxyOverflowWatermarkCoversOnlyDiscardedVideo(t *testing.T) {
 	for len(l2.out) > 0 {
 		<-l2.out // the writer handed them to the socket
 	}
+	l2.taken.Store(4)
 	l2.written.Store(4)
 	p2.muxMu.Lock()
 	l2.noteWatermarkLocked(2, time.Now())
@@ -124,6 +125,81 @@ func TestProxyOverflowWatermarkCoversOnlyDiscardedVideo(t *testing.T) {
 	}
 }
 
+// Two evictions separated by a keyframe the local was handed stay two
+// ranges (codex-02 S5 round 2): an honest watermark below that keyframe
+// skips only the first range, and a frame the writer took but has not
+// finished writing is never inside a discarded range.
+func TestProxyWatermarkKeepsDisjointDiscardRanges(t *testing.T) {
+	l := newProxyLocal(nil)
+	l.watermarks = true
+	p := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{l: {}}, nowFn: time.Now}
+	wm := func() uint64 {
+		p.muxMu.Lock()
+		defer p.muxMu.Unlock()
+		return proxyWatermarkLocked(p)
+	}
+	note := func(seq uint64) {
+		p.muxMu.Lock()
+		l.noteWatermarkLocked(seq, time.Now())
+		p.muxMu.Unlock()
+	}
+	take := func(through uint64) {
+		for len(l.out) > 0 {
+			<-l.out
+		}
+		l.taken.Store(through)
+		l.written.Store(through)
+	}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 4; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	take(4)
+	note(2)
+	for seq := uint64(5); seq <= 13; seq++ { // 13 overflows: 5-13 discarded
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 14, true)
+	take(14)                                  // keyframe 14 handed to the socket
+	for seq := uint64(15); seq <= 23; seq++ { // 23 overflows: 15-23 discarded
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	note(4)
+	if w := wm(); w != 13 {
+		t.Fatalf("watermark %d after consuming 1-4, want 13 (keyframe 14 is on the socket, unconsumed)", w)
+	}
+	note(14)
+	if w, off := wm(), l.offered; w != off {
+		t.Fatalf("watermark %d after consuming 14, want %d", w, off)
+	}
+
+	// Taken but not yet written: the writer holds 4 while 5-13 overflow.
+	l2 := newProxyLocal(nil)
+	l2.watermarks = true
+	p2 := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{l2: {}}, nowFn: time.Now}
+	fanoutProxyStreamRecord(p2, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 4; seq++ {
+		fanoutProxyStreamRecord(p2, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	for len(l2.out) > 0 {
+		<-l2.out
+	}
+	l2.taken.Store(4)
+	l2.written.Store(3) // frame 4 is mid-write
+	p2.muxMu.Lock()
+	l2.noteWatermarkLocked(3, time.Now())
+	p2.muxMu.Unlock()
+	for seq := uint64(5); seq <= 13; seq++ {
+		fanoutProxyStreamRecord(p2, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	p2.muxMu.Lock()
+	w2 := proxyWatermarkLocked(p2)
+	p2.muxMu.Unlock()
+	if w2 != 3 {
+		t.Fatalf("watermark %d with frame 4 taken by the writer, want 3", w2)
+	}
+}
+
 // A watermark-reporting local silent for proxyLocalStallEvict counts
 // everything offered as consumed, frames on its socket included, so a
 // stalled tab never freezes the WAN credit until the Host's 4 s busy rule
@@ -140,6 +216,7 @@ func TestProxyStalledLocalReleasesTheCreditWindow(t *testing.T) {
 	for len(l.out) > 0 {
 		<-l.out // handed to the socket, never consumed: the reader stalled
 	}
+	l.taken.Store(4)
 	l.written.Store(4)
 	p.muxMu.Lock()
 	l.noteWatermarkLocked(1, now)

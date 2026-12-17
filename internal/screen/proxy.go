@@ -188,13 +188,26 @@ type proxyLocal struct {
 	// (lock-free: the writer never takes muxMu, which fanout holds while
 	// it waits for room in this queue).
 	written atomic.Uint64
-	// discardFrom..discardTo: video the proxy discarded for l (evicted
-	// before its writer handed it to the socket) while frames it was
-	// handed are still unconsumed. Its watermark skips the range only once
-	// it consumed everything before it, so the WAN credit never runs ahead
-	// of a frame l may still present (spec §12).
-	discardFrom, discardTo uint64
+	// taken is the highest video seq the writer took from the queue,
+	// stored before its socket write: a frame taken but not yet written
+	// was handed to l, not discarded.
+	taken atomic.Uint64
+	// discards are the video ranges the proxy discarded for l (evicted
+	// before its writer took them) while frames it was handed are still
+	// unconsumed, in seq order. Its watermark skips a range only once it
+	// consumed everything before it, so the WAN credit never runs ahead of
+	// a frame l may still present (spec §12). Bounded by
+	// proxyLocalDiscardRanges; past it a range is not recorded and the
+	// watermark waits there until the 1 s stall eviction.
+	discards []proxyDiscard
 }
+
+// proxyDiscard is one discarded video range: from..to, recorded when the
+// writer had taken through takenAt.
+type proxyDiscard struct{ from, to, takenAt uint64 }
+
+// proxyLocalDiscardRanges bounds proxyLocal.discards.
+const proxyLocalDiscardRanges = 16
 
 // proxyLocalQueueCap bounds one local connection's queue (spec §12: <= 8
 // records); a full queue evicts its video and the connection resumes at
@@ -298,17 +311,36 @@ func (l *proxyLocal) dropForLocked(seq uint64) {
 // handed to its socket will never be presented (muxMu held). A consumer
 // that reports no watermark consumed what it was handed, so it counts as
 // consumed at once; so does a watermark consumer that consumed all it was
-// handed. Otherwise the range waits for its watermark (discardFrom).
+// handed. Otherwise the range waits for its watermark (discards): it
+// extends the newest range when the writer took nothing since, and starts
+// a new one after the last frame the writer took otherwise.
 func (l *proxyLocal) discardLocked(through uint64) {
-	w := l.written.Load()
-	if !l.watermarks || l.consumed >= w {
+	tk := l.taken.Load()
+	if !l.watermarks || l.consumed >= tk {
 		l.consumed = max(l.consumed, through)
+		l.applyDiscardsLocked()
 		return
 	}
-	if l.discardTo == 0 {
-		l.discardFrom = w + 1
+	if n := len(l.discards); n > 0 && l.discards[n-1].takenAt == tk {
+		l.discards[n-1].to = max(l.discards[n-1].to, through)
+		return
 	}
-	l.discardTo = max(l.discardTo, through)
+	if through <= tk || len(l.discards) >= proxyLocalDiscardRanges {
+		return
+	}
+	l.discards = append(l.discards, proxyDiscard{from: tk + 1, to: through, takenAt: tk})
+}
+
+// applyDiscardsLocked advances consumed over every discarded range it
+// reached (muxMu held).
+func (l *proxyLocal) applyDiscardsLocked() {
+	for len(l.discards) > 0 && l.consumed+1 >= l.discards[0].from {
+		l.consumed = max(l.consumed, l.discards[0].to)
+		l.discards = l.discards[1:]
+	}
+	if len(l.discards) == 0 {
+		l.discards = nil
+	}
 }
 
 // noteWatermarkLocked takes a consumed watermark l reported (a standalone
@@ -317,13 +349,11 @@ func (l *proxyLocal) discardLocked(through uint64) {
 // before it.
 func (l *proxyLocal) noteWatermarkLocked(seq uint64, now time.Time) {
 	l.watermarks, l.stalled = true, false
-	c := min(seq, l.offered)
-	if l.discardTo > 0 && c+1 >= l.discardFrom {
-		c = max(c, l.discardTo)
-		l.discardFrom, l.discardTo = 0, 0
-	}
-	if c > l.consumed {
-		l.consumed, l.progressAt = c, now
+	before := l.consumed
+	l.consumed = max(l.consumed, min(seq, l.offered))
+	l.applyDiscardsLocked()
+	if l.consumed > before {
+		l.progressAt = now
 	}
 }
 
@@ -360,7 +390,7 @@ func evictStalledLocalsLocked(p *RemoteProxy, now time.Time) bool {
 			// offered as consumed, including what sits on the socket:
 			// a reader silent for a second never holds the credit window.
 			l.consumed = l.offered
-			l.discardFrom, l.discardTo = 0, 0
+			l.discards = nil
 			l.awaitKey = true
 			l.progressAt = now
 			l.markStalledLocked()
@@ -376,6 +406,9 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 	for {
 		select {
 		case r := <-l.out:
+			if r.Type == RecordVideo && len(r.Body) >= 12 {
+				l.taken.Store(binary.BigEndian.Uint64(r.Body[4:12]))
+			}
 			if writeConnRaw(&l.writeMu, l.conn, r) != nil {
 				cancel()
 				return
@@ -588,8 +621,9 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	p.muxMu.Lock()
 	for l := range p.locals {
 		l.offered, l.consumed, l.awaitKey, l.watermarks, l.stalled = 0, 0, false, false, false
-		l.discardFrom, l.discardTo = 0, 0
+		l.discards = nil
 		l.written.Store(0)
+		l.taken.Store(0)
 	}
 	p.muxMu.Unlock()
 	p.wg.Add(2)
@@ -2021,7 +2055,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					// What streamed before this connection joined is not
 					// owed by it.
 					l.offered, l.consumed, l.awaitKey, l.progressAt = p.rxSeq, p.rxSeq, false, p.nowFn()
-					l.discardFrom, l.discardTo = 0, 0
+					l.discards = nil
 				}
 				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()
