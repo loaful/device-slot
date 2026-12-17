@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -64,23 +65,33 @@ type hxChannelLife struct {
 	R429, R1013, R1008      int
 	// Refused1008 counts the 1008 refusals per channel class (hxWireClass).
 	Refused1008 map[string]int
+	// PendingBy is the pending count per channel class at the overall
+	// pending peak.
+	PendingBy  map[string]int
+	pendingNow map[string]int
 }
 
 func (l hxChannelLife) String() string {
-	by := ""
-	if len(l.Refused1008) > 0 {
-		keys := make([]string, 0, len(l.Refused1008))
-		for k := range l.Refused1008 {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			by += fmt.Sprintf(" %s:%d", k, l.Refused1008[k])
-		}
-		by = " (1008 by class:" + by + ")"
+	return fmt.Sprintf("pending %d (max %s) / paired %d; 429/1013/1008 %d/%d/%d%s%s",
+		l.PendingPeak, hxMS(l.PendingMax), l.PairedPeak, l.R429, l.R1013, l.R1008,
+		hxByClass(" (pending at peak:", l.PendingBy), hxByClass(" (1008 by class:", l.Refused1008))
+}
+
+// hxByClass formats a per-class count map in class order ("" when empty).
+func hxByClass(label string, m map[string]int) string {
+	if len(m) == 0 {
+		return ""
 	}
-	return fmt.Sprintf("pending %d (max %s) / paired %d; 429/1013/1008 %d/%d/%d%s",
-		l.PendingPeak, hxMS(l.PendingMax), l.PairedPeak, l.R429, l.R1013, l.R1008, by)
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := label
+	for _, k := range keys {
+		out += fmt.Sprintf(" %s:%d", k, m[k])
+	}
+	return out + ")"
 }
 
 func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEvent) {
@@ -91,10 +102,18 @@ func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEven
 	switch ev {
 	case broker.ChannelPending:
 		l.Pending++
-		l.PendingPeak = max(l.PendingPeak, l.Pending)
+		if l.pendingNow == nil {
+			l.pendingNow = map[string]int{}
+		}
+		l.pendingNow[hxWireClass(channel)]++
+		if l.Pending > l.PendingPeak {
+			l.PendingPeak = l.Pending
+			l.PendingBy = maps.Clone(l.pendingNow)
+		}
 		m.since[k] = time.Now()
 	case broker.ChannelPendingGone:
 		l.Pending--
+		l.pendingNow[hxWireClass(channel)]--
 		if at, ok := m.since[k]; ok {
 			l.PendingMax = max(l.PendingMax, time.Since(at))
 			delete(m.since, k)
@@ -125,12 +144,7 @@ func (m *hxWireMeter) lifecycle() hxChannelLife {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l := m.life
-	if l.Refused1008 != nil {
-		l.Refused1008 = make(map[string]int, len(m.life.Refused1008))
-		for k, v := range m.life.Refused1008 {
-			l.Refused1008[k] = v
-		}
-	}
+	l.Refused1008, l.PendingBy, l.pendingNow = maps.Clone(l.Refused1008), maps.Clone(l.PendingBy), nil
 	return l
 }
 
