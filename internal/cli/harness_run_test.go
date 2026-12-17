@@ -184,10 +184,13 @@ type hxResult struct {
 	CallerExitCode int
 	OwnerExitCode  int
 
-	TTFF        time.Duration // consent click -> first fresh video frame at screen.sock
-	Frames      int
-	FrameGaps   []time.Duration
-	Freezes1s   int
+	TTFF      time.Duration // consent click -> first fresh video frame at screen.sock
+	Frames    int
+	FrameGaps []time.Duration
+	Freezes1s int
+	// TailGap is the observation window's end minus the last frame: a
+	// stream that went dark at the end shows no closing inter-frame gap.
+	TailGap     time.Duration
 	TapLatency  []time.Duration
 	TapsSent    int
 	DataUpgrade int64 // /v1/data requests seen by the broker
@@ -807,6 +810,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	case <-ctx.Done():
 	}
 
+	var windowEndNS atomic.Int64 // when the observation window closed (hxNow)
 	var (
 		callerMu   sync.Mutex
 		deliveries []hxDelivery
@@ -1281,6 +1285,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			case <-time.After(sc.Window):
 			case <-readerDone:
 			}
+			windowEndNS.Store(hxNow())
 			stopWG.Wait()
 			if sc.Stop != nil {
 				time.Sleep(hxObserveAfterBarrier) // pressure continues past the barrier
@@ -1456,6 +1461,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		if g > time.Second {
 			res.Freezes1s++
 		}
+	}
+	if end := windowEndNS.Load(); end != 0 && len(frameArrNS) > 0 {
+		res.TailGap = max(time.Duration(end-frameArrNS[len(frameArrNS)-1]), 0)
 	}
 	res.TapLatency = append(res.TapLatency, tapLat...)
 	callerMu.Unlock()

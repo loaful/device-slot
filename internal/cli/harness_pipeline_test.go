@@ -5,10 +5,10 @@ package cli
 // reader). Short rows run under every `go test ./...`, so `make gate` fails
 // on a miss. The 600 s and 30-cold-start runs are opt-in:
 //
-//	DEVICE_SLOT_HARNESS_SOAK=1 DEVICE_SLOT_HARNESS_REPORT=/tmp/hx.md \
-//	  go test -count=1 -timeout 300m -run 'TestHarnessPipelineSoak' ./internal/cli
+//	DEVICE_SLOT_HARNESS_LONG=1 DEVICE_SLOT_HARNESS_WINDOW=600s DEVICE_SLOT_HARNESS_REPORT=/tmp/hx.md \
+//	  go test -count=1 -timeout 300m -run 'TestHarnessPipelineRows' ./internal/cli
 //
-// Tap-to-visible here is the Go harness measure: a tap written to
+// Tap-to-socket here is the Go harness measure (not glass): a tap written to
 // screen.sock -> the first video record whose marker names that tap read
 // back from screen.sock. It includes the Caller proxy, the carrier, the
 // Host pump and the fake device, and no H.264 decode or present (the
@@ -17,6 +17,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -211,21 +212,55 @@ func hxPipelineProblems(row string, r hxResult) []string {
 	if len(r.TapLatency) < 270 {
 		errf("%s: %d paired tap markers, want >= 270 of %d", row, len(r.TapLatency), r.TapsSent)
 	}
-	if p := hxPercentile(r.TapLatency, 95); p > tap {
-		errf("%s: tap-to-visible p95 %s > %s", row, hxMS(p), hxMS(tap))
+	// Timeouts count as failures (spec §13): a tap sent and never seen on
+	// a frame counts as an unbounded latency, at the end of the run.
+	lat := slices.Clone(r.TapLatency)
+	for range max(r.TapsSent-len(r.TapLatency), 0) {
+		lat = append(lat, hxTapTimeout)
 	}
-	first, last := hxThirds(r.TapLatency)
+	if p := hxPercentile(lat, 95); p > tap {
+		errf("%s: tap-to-socket p95 %s > %s (%d of %d taps unpaired)", row, hxMS(p), hxMS(tap), r.TapsSent-len(r.TapLatency), r.TapsSent)
+	}
+	first, last := hxThirds(lat)
 	if d := hxPercentile(last, 95) - hxPercentile(first, 95); d > hxSLODrift {
 		errf("%s: p95 drift %s (first third %s, last third %s) > %s", row, hxMS(d), hxMS(hxPercentile(first, 95)), hxMS(hxPercentile(last, 95)), hxMS(hxSLODrift))
 	}
 	if g := hxPercentile(r.FrameGaps, 95); g > gap {
 		errf("%s: inter-frame gap p95 %s > %s", row, hxMS(g), hxMS(gap))
 	}
-	if r.Freezes1s != 0 {
-		errf("%s: %d freezes over 1 s", row, r.Freezes1s)
+	if r.Freezes1s != 0 || r.TailGap > time.Second {
+		errf("%s: %d freezes over 1 s, %s from the last frame to the window's end", row, r.Freezes1s, hxMS(r.TailGap))
 	}
 	if strings.HasPrefix(row, "B1") && r.UploadTook <= 0 {
 		errf("%s: the concurrent upload did not finish", row)
 	}
 	return out
+}
+
+// hxTapTimeout stands for a tap that never appeared on a frame: it fails
+// any latency gate it reaches.
+const hxTapTimeout = time.Hour
+
+// The pipeline gate counts a tap never seen on a frame as a timeout, and a
+// stream that goes dark before the window ends as a freeze (spec §13:
+// timeouts count as failures; codex-02 S10).
+func TestHarnessPipelineGateCountsTimeoutsAndATrailingFreeze(t *testing.T) {
+	good := hxResult{Committed: true, Frames: 3000, Path: "direct_lan", TTFF: time.Second, TapsSent: 300}
+	for range 300 {
+		good.TapLatency = append(good.TapLatency, 20*time.Millisecond)
+		good.FrameGaps = append(good.FrameGaps, 16*time.Millisecond)
+	}
+	if p := hxPipelineProblems("L0p", good); len(p) != 0 {
+		t.Fatalf("a clean run fails the gate: %v", p)
+	}
+	missing := good
+	missing.TapLatency = good.TapLatency[:280] // 20 of 300 taps never seen
+	if p := hxPipelineProblems("L0p", missing); !slices.ContainsFunc(p, func(s string) bool { return strings.Contains(s, "unpaired") }) {
+		t.Fatalf("20 unpaired taps of 300 pass the p95 gate: %v", p)
+	}
+	dark := good
+	dark.TailGap = 3 * time.Second
+	if p := hxPipelineProblems("L0p", dark); !slices.ContainsFunc(p, func(s string) bool { return strings.Contains(s, "window's end") }) {
+		t.Fatalf("a stream dark for its last 3 s passes the freeze gate: %v", p)
+	}
 }

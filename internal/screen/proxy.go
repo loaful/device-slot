@@ -89,10 +89,11 @@ type RemoteProxy struct {
 	lastVideoAt time.Time
 	hostSent    uint64
 	// The glitch budget's IDR term (spec §12): when the previous record of
-	// the current lane arrived, and the last keyframe's arrival minus it
-	// (its serialization, or more when it followed an idle gap).
+	// the current lane arrived, and the last keyframes' arrivals minus it
+	// (their serialization, or more when one followed an idle gap).
 	lastRecordAt time.Time
-	keySerial    time.Duration
+	keySerials   [proxyKeySerialSamples]time.Duration
+	keySerialN   int
 	// suspended: the screen lane was lost with the lease alive; a single
 	// reconnect loop is running and every local connection stays open.
 	suspended  bool
@@ -578,10 +579,11 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		p.pacer.SetCadence(CreditCadenceDirect)
 	}
 	p.rxSeq, p.hostSent, p.lastVideoAt = 0, 0, p.nowFn()
-	p.lastRecordAt = time.Time{} // keySerial stays: the last observation
+	p.lastRecordAt = time.Time{} // the keySerials stay: the last observations
 	p.muxMu.Lock()
 	for l := range p.locals {
 		l.offered, l.consumed, l.awaitKey, l.watermarks, l.stalled = 0, 0, false, false, false
+		l.discardFrom, l.discardTo = 0, 0
 		l.written.Store(0)
 	}
 	p.muxMu.Unlock()
@@ -1252,7 +1254,8 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 				p.rxSeq = max(p.rxSeq, vf.Seq)
 				p.lastVideoAt = p.nowFn()
 				if vf.Flags&FlagVideoKeyFrame != 0 && !prevAt.IsZero() {
-					p.keySerial = p.lastVideoAt.Sub(prevAt)
+					p.keySerials[p.keySerialN%proxyKeySerialSamples] = p.lastVideoAt.Sub(prevAt)
+					p.keySerialN++
 				}
 			}
 			p.laneMu.Unlock()
@@ -1568,8 +1571,9 @@ func isProxyContinuous(it proxyItem) bool {
 // every local connection's sender claims its MOVE/SCROLL slot from it, so
 // the carrier carries <= 20 Hz of continuous input in aggregate.
 type proxyPacer struct {
-	mu   sync.Mutex
-	last time.Time
+	mu      sync.Mutex
+	last    time.Time
+	onClaim func(time.Time) // tests: every slot taken, under mu
 }
 
 // claim takes the next continuous slot at now (zero) or reports how long
@@ -1584,6 +1588,9 @@ func (pc *proxyPacer) claim(now time.Time, force bool) time.Duration {
 		}
 	}
 	pc.last = now
+	if pc.onClaim != nil {
+		pc.onClaim(now)
+	}
 	return 0
 }
 
@@ -2001,6 +2008,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					// What streamed before this connection joined is not
 					// owed by it.
 					l.offered, l.consumed, l.awaitKey, l.progressAt = p.rxSeq, p.rxSeq, false, p.nowFn()
+					l.discardFrom, l.discardTo = 0, 0
 				}
 				p.streamSubs[l] = struct{}{}
 				p.muxMu.Unlock()
@@ -2207,12 +2215,25 @@ func (p *RemoteProxy) InputAcks() (time.Duration, int) {
 	return lat[len(lat)/2], len(lat)
 }
 
-// KeySerial feeds the glitch budget's IDR term (spec §12): the observed
-// serialization of the last keyframe received (zero: none yet).
+// proxyKeySerialSamples is how many keyframe observations the IDR term
+// keeps.
+const proxyKeySerialSamples = 4
+
+// KeySerial feeds the glitch budget's IDR term (spec §12): the longest
+// observed serialization of the last proxyKeySerialSamples keyframes
+// (zero: none yet). One observation is the keyframe's arrival minus the
+// previous record's; on a lossy carrier frames arrive in bursts after a
+// retransmission and a keyframe can land microseconds after its
+// predecessor, so a single sample understates the term. The maximum over
+// recent keyframes keeps the prediction conservative.
 func (p *RemoteProxy) KeySerial() time.Duration {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
-	return p.keySerial
+	var ks time.Duration
+	for i := range min(p.keySerialN, proxyKeySerialSamples) {
+		ks = max(ks, p.keySerials[i])
+	}
+	return ks
 }
 
 // Viewing reports whether a local connection is streaming the screen (the

@@ -208,10 +208,15 @@ func TestProxyRelayPacingHoldsForArrivalsAndAcrossLocals(t *testing.T) {
 		t.Fatalf("a move arriving at an empty queue went out %v after the previous one, want >= %v", at.Sub(t0), proxyRelayContinuousGap)
 	}
 
-	// Two local connections, each dragging two pointers every 5 ms.
-	pacer = &proxyPacer{}
+	// Two local connections, each dragging two pointers every 5 ms; the
+	// pacer's own claim times are the send times.
 	var mu sync.Mutex
 	var sent []time.Time
+	pacer = &proxyPacer{onClaim: func(at time.Time) {
+		mu.Lock()
+		sent = append(sent, at)
+		mu.Unlock()
+	}}
 	var wg sync.WaitGroup
 	for l := 0; l < 2; l++ {
 		lq := newProxyInputQueue()
@@ -219,14 +224,8 @@ func TestProxyRelayPacingHoldsForArrivalsAndAcrossLocals(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for {
-				it, ok := lq.popPaced(ctx, pacer, time.Now)
-				if !ok {
+				if _, ok := lq.popPaced(ctx, pacer, time.Now); !ok {
 					return
-				}
-				if it.kind != proxyItemCoalesced {
-					mu.Lock()
-					sent = append(sent, time.Now())
-					mu.Unlock()
 				}
 			}
 		}()

@@ -59,6 +59,14 @@ const (
 	GlitchCutProcessing = 100 * time.Millisecond
 	// GlitchPresent is one 60 Hz display refresh: decode and present.
 	GlitchPresent = 17 * time.Millisecond
+	// GlitchLossMargin is added while the incumbent's last bin is lossy
+	// (>= govBadLoss): frames then arrive in retransmission bursts, so the
+	// last frame age and the IDR term are noisy, and the Host's join of the
+	// lossy carrier's work before its CommitAck runs long. Calibrated on
+	// the hermetic harness (TestHarnessGovernorRows/D1loss25open x10,
+	// 2026-12-17): measured minus predicted gap reached +56 ms under 25%
+	// loss, against <= +20 ms on the lossless rows.
+	GlitchLossMargin = 60 * time.Millisecond
 
 	// GovTrialBound ends an upgrade trial that did not qualify (a trial
 	// into a tier the session degraded from adds the 60 s clean span).
@@ -365,7 +373,11 @@ func (g *Governor) PredictGlitch(t time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	age := max(t.Sub(g.lastFrame), 0)
-	return age + GlitchCutProcessing + g.candRTT + g.keySerial + GlitchPresent, true
+	est := age + GlitchCutProcessing + g.candRTT + g.keySerial + GlitchPresent
+	if g.haveLast && g.last.LossValid && g.last.Loss >= govBadLoss {
+		est += GlitchLossMargin
+	}
+	return est, true
 }
 
 // CandidateReady reports that the prepared candidate carrier is up on

@@ -176,3 +176,27 @@ func TestProxyLocalPiggybackFeedsTheIssuer(t *testing.T) {
 		return proxyWatermarkLocked(p) == 3
 	})
 }
+
+// Spec §12's IDR term is the longest of the last keyframe observations: a
+// keyframe that landed in a burst microseconds after its predecessor never
+// makes the cut look cheaper than the recent ones (codex-02 S1/S7).
+func TestProxyKeySerialIsTheRecentMaximum(t *testing.T) {
+	p := &RemoteProxy{}
+	if p.KeySerial() != 0 {
+		t.Fatal("KeySerial without an observation is not zero (unknown)")
+	}
+	for _, d := range []time.Duration{40 * time.Millisecond, 13 * time.Microsecond} {
+		p.keySerials[p.keySerialN%proxyKeySerialSamples] = d
+		p.keySerialN++
+	}
+	if got := p.KeySerial(); got != 40*time.Millisecond {
+		t.Fatalf("KeySerial = %v after 40 ms and a 13 us burst sample, want 40 ms", got)
+	}
+	for range proxyKeySerialSamples {
+		p.keySerials[p.keySerialN%proxyKeySerialSamples] = 20 * time.Millisecond
+		p.keySerialN++
+	}
+	if got := p.KeySerial(); got != 20*time.Millisecond {
+		t.Fatalf("KeySerial = %v, want the 40 ms sample aged out (20 ms)", got)
+	}
+}

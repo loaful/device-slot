@@ -204,3 +204,19 @@ func TestGlitchBudgetIgnoresAScreenNobodyWatches(t *testing.T) {
 		}
 	}
 }
+
+// A lossy incumbent widens the prediction by GlitchLossMargin: its frames
+// arrive in retransmission bursts and the Host's join of its work runs
+// long, so the lossless terms understate the cut.
+func TestGlitchBudgetPredictionWidensOnALossyIncumbent(t *testing.T) {
+	now := at(100)
+	g := NewGovernor(GovernorConfig{Active: tunnel.PathTurnUDP, Paths: sameTier})
+	g.Picture(now.Add(-ms(10)), ms(40))
+	g.candRTT = ms(40)
+	clean, _ := g.PredictGlitch(now)
+	g.observeActive(Bin{At: now, Samples: 4, MedianRTT: ms(40), Loss: 0.2, LossValid: true})
+	lossy, known := g.PredictGlitch(now)
+	if !known || lossy-clean != GlitchLossMargin {
+		t.Fatalf("lossy prediction %v vs clean %v, want +%v", lossy, clean, GlitchLossMargin)
+	}
+}
