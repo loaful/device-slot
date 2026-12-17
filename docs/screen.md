@@ -72,8 +72,6 @@ Served over a per-lease `0600` AF_UNIX socket `<stateDir>/leases/<leaseID>/scree
 
 ## CLI Usage
 
-Legacy `adb-slot` stays Android-only and exposes no `screen` verbs.
-
 ```sh
 # Start a local screen session for an Android slot (prints JSON startup info with socket path)
 device-slot screen serve --serial emulator-5554

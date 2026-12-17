@@ -18,7 +18,7 @@ import (
 )
 
 func execBorrowTestProc(p Process) int {
-	return Execute(BuildFor(ProgramFromArgv0(p.Argv0)), p)
+	return Execute(Build(), p)
 }
 
 func envProcess(argv0 string, args []string, home string, envMap map[string]string, streams envelope.Streams) Process {

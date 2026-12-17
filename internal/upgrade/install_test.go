@@ -69,8 +69,34 @@ func TestDownloadVerifiesChecksumAndExtractsOnlyTheBinary(t *testing.T) {
 	if fi, _ := os.Stat(got); fi.Mode().Perm() != 0o755 {
 		t.Fatalf("extracted mode %v, want 0755", fi.Mode().Perm())
 	}
-	if _, err := os.Lstat(filepath.Join(work, "adb-slot")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(work, "README.md")); !os.IsNotExist(err) {
 		t.Fatal("only the device-slot binary may be extracted")
+	}
+	assertNothingOutside(t, root, work)
+}
+
+func TestDownloadSkipsNonBinarySymlinkEntries(t *testing.T) {
+	bin := upgradetest.ScriptReporting(tag)
+	entries := append(upgradetest.DistEntries(tag, goos, goarch, bin), upgradetest.Entry{
+		Name: pkg + "/extra-link",
+		Link: "device-slot",
+	})
+	srv := upgradetest.Serve(t, upgradetest.Release{Tag: tag, GOOS: goos, GOARCH: goarch, Entries: entries})
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := srv.Source().Download(context.Background(), tag, goos, goarch, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(got)
+	if err != nil || string(b) != bin {
+		t.Fatalf("extracted %q (%v), want the tarball's device-slot", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(work, "extra-link")); !os.IsNotExist(err) {
+		t.Fatal("synthetic symlink entry must not be extracted")
 	}
 	assertNothingOutside(t, root, work)
 }

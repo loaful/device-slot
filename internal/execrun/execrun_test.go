@@ -15,12 +15,12 @@ import (
 )
 
 func TestBuildChildEnvInjectsAndStripsWithoutMutatingBase(t *testing.T) {
-	base := []string{"PATH=/usr/bin:/bin", "ANDROID_SERIAL=old", "DEVICE_SLOT_LEASE=stale"}
+	base := []string{"PATH=/usr/bin:/bin", "ANDROID_SERIAL=old", "SIMULATOR_UDID=stale"}
 	origCopy := append([]string(nil), base...)
 	got := BuildChildEnv(base, map[string]string{
-		"ANDROID_SERIAL": "emulator-5554",
-		"ADB_SLOT_LEASE": "sl-abc",
-	}, []string{"DEVICE_SLOT_LEASE"})
+		"ANDROID_SERIAL":    "emulator-5554",
+		"DEVICE_SLOT_LEASE": "sl-abc",
+	}, []string{"SIMULATOR_UDID"})
 
 	// Base slice must not be mutated.
 	for i := range base {
@@ -33,11 +33,11 @@ func TestBuildChildEnvInjectsAndStripsWithoutMutatingBase(t *testing.T) {
 		k, v, _ := strings.Cut(kv, "=")
 		envMap[k] = v
 	}
-	if envMap["ANDROID_SERIAL"] != "emulator-5554" || envMap["ADB_SLOT_LEASE"] != "sl-abc" {
+	if envMap["ANDROID_SERIAL"] != "emulator-5554" || envMap["DEVICE_SLOT_LEASE"] != "sl-abc" {
 		t.Fatalf("unexpected injected env: %v", envMap)
 	}
-	if _, ok := envMap["DEVICE_SLOT_LEASE"]; ok {
-		t.Fatalf("stale DEVICE_SLOT_LEASE was not stripped: %v", envMap)
+	if _, ok := envMap["SIMULATOR_UDID"]; ok {
+		t.Fatalf("stale SIMULATOR_UDID was not stripped: %v", envMap)
 	}
 	if _, ok := envMap["ADB_SERVER_SOCKET"]; ok {
 		t.Fatalf("ADB_SERVER_SOCKET should not be present: %v", envMap)
@@ -52,12 +52,12 @@ func TestRunPropagatesExitStatusAndRunsCleanup(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	cleaned := false
 	code, err := Run(shPath, Request{
-		Command: []string{"sh", "-c", `printf "%s|%s|%s" "$ANDROID_SERIAL" "$ADB_SLOT_LEASE" "${ADB_SERVER_SOCKET:-unset}"; exit 42`},
+		Command: []string{"sh", "-c", `printf "%s|%s|%s" "$ANDROID_SERIAL" "$DEVICE_SLOT_LEASE" "${ADB_SERVER_SOCKET:-unset}"; exit 42`},
 		BaseEnv: []string{"PATH=/bin:/usr/bin"},
 		PathEnv: "/bin:/usr/bin",
 		InjectEnv: map[string]string{
-			"ANDROID_SERIAL": "emulator-5554",
-			"ADB_SLOT_LEASE": "sl-test42",
+			"ANDROID_SERIAL":    "emulator-5554",
+			"DEVICE_SLOT_LEASE": "sl-test42",
 		},
 		Streams: envelope.Streams{Out: &out, Err: &errBuf},
 	}, func() error {

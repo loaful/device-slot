@@ -44,15 +44,12 @@ type poolSnapshot struct {
 	DefaultSet string
 }
 
-func specsFromConfig(cfg []store.SlotConfig, legacy bool, defaultSet, home, cwd string) ([]SlotSpec, error) {
+func specsFromConfig(cfg []store.SlotConfig, defaultSet, home, cwd string) ([]SlotSpec, error) {
 	out := make([]SlotSpec, 0, len(cfg))
 	for _, c := range cfg {
 		plat := Platform(c.Platform)
 		if plat == "" {
 			plat = PlatformAndroid
-		}
-		if legacy && plat != PlatformAndroid {
-			continue
 		}
 		ds := c.DeviceSet
 		if plat == PlatformIOS && c.Kind == string(KindSimulator) {
@@ -136,10 +133,10 @@ func (m *Manager) discoverPool(ctx context.Context, env RuntimeEnv, cfgRaw []sto
 	// Validate adb port early whenever Android might be queried so bad port
 	// configuration always fails loudly with invalid_input.
 	needAndroid := true
-	needIOSSim := !env.Legacy
-	needIOSPhys := !env.Legacy
+	needIOSSim := true
+	needIOSPhys := true
 
-	if !env.Legacy && scope.DeviceSet != "" {
+	if scope.DeviceSet != "" {
 		normSet, err := ios.NormalizePath(scope.DeviceSet, env.Home, env.Cwd, "--device-set")
 		if err != nil {
 			return poolSnapshot{}, err
@@ -153,24 +150,22 @@ func (m *Manager) discoverPool(ctx context.Context, env RuntimeEnv, cfgRaw []sto
 		}
 	}
 
-	if !env.Legacy {
-		if scope.Platform == PlatformAndroid || scope.Kind == string(KindEmulator) || scope.Role == string(RoleFold) {
-			needIOSSim = false
-			needIOSPhys = false
-		}
-		if scope.Platform == PlatformIOS || scope.Kind == string(KindSimulator) {
-			needAndroid = false
-		}
-		if scope.Kind == string(KindSimulator) {
-			needIOSPhys = false
-		}
-		if scope.Kind == string(KindPhysical) {
-			needIOSSim = false
-		}
+	if scope.Platform == PlatformAndroid || scope.Kind == string(KindEmulator) || scope.Role == string(RoleFold) {
+		needIOSSim = false
+		needIOSPhys = false
+	}
+	if scope.Platform == PlatformIOS || scope.Kind == string(KindSimulator) {
+		needAndroid = false
+	}
+	if scope.Kind == string(KindSimulator) {
+		needIOSPhys = false
+	}
+	if scope.Kind == string(KindPhysical) {
+		needIOSSim = false
 	}
 
 	var defaultSet string
-	if needIOSSim || (!env.Legacy && hasCfg) {
+	if needIOSSim || hasCfg {
 		var err error
 		defaultSet, err = ios.ResolveDeviceSet(scope.DeviceSet, env.Getenv, env.Home, env.Cwd)
 		if err != nil {
@@ -183,7 +178,7 @@ func (m *Manager) discoverPool(ctx context.Context, env RuntimeEnv, cfgRaw []sto
 	var scopedCfgSpecs []SlotSpec
 	if hasCfg {
 		var err error
-		cfgSpecs, err = specsFromConfig(cfgRaw, env.Legacy, defaultSet, env.Home, env.Cwd)
+		cfgSpecs, err = specsFromConfig(cfgRaw, defaultSet, env.Home, env.Cwd)
 		if err != nil {
 			return poolSnapshot{}, err
 		}
@@ -216,7 +211,7 @@ func (m *Manager) discoverPool(ctx context.Context, env RuntimeEnv, cfgRaw []sto
 	explicitBadADBPath := false
 	if needAndroid {
 		var portErr error
-		adbPort, portErr = adb.Port(env.Legacy, env.Getenv)
+		adbPort, portErr = adb.Port(env.Getenv)
 		if portErr != nil {
 			return poolSnapshot{}, portErr
 		}
@@ -236,7 +231,7 @@ func (m *Manager) discoverPool(ctx context.Context, env RuntimeEnv, cfgRaw []sto
 		androidOK = adbErr == nil
 	} else {
 		// Preserve port string for error messages if needed.
-		if p, err := adb.Port(env.Legacy, env.Getenv); err == nil {
+		if p, err := adb.Port(env.Getenv); err == nil {
 			snap.ADBPort = p
 		}
 	}
@@ -287,11 +282,7 @@ func (m *Manager) discoverPool(ctx context.Context, env RuntimeEnv, cfgRaw []sto
 	iosErr := firstIOSError(xcrunErr, simErr, physErr)
 
 	// Decide whether discovery failed loudly or degraded cleanly across platforms.
-	if env.Legacy {
-		if !androidOK {
-			return poolSnapshot{}, adbErr
-		}
-	} else if hasCfg {
+	if hasCfg {
 		if needAndroid && !androidOK {
 			return poolSnapshot{}, adbErr
 		}
@@ -673,8 +664,8 @@ func LeaseExports(platform Platform, kind, serial, deviceSet, udid, leaseID stri
 		return exp
 	}
 	return map[string]string{
-		"ANDROID_SERIAL": serial,
-		"ADB_SLOT_LEASE": leaseID,
+		"ANDROID_SERIAL":    serial,
+		"DEVICE_SLOT_LEASE": leaseID,
 	}
 }
 

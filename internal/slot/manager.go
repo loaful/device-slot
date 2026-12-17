@@ -73,7 +73,6 @@ func (m *Manager) pollInterval() time.Duration {
 // RuntimeEnv carries the invocation's isolated environment parameters.
 type RuntimeEnv struct {
 	Program  string
-	Legacy   bool
 	StateDir string
 	Home     string
 	Cwd      string
@@ -102,9 +101,9 @@ func UnattendedBy(getenv func(string) string) string {
 	return ""
 }
 
-// ResolveOwnerAndPID resolves owner and bound PID using adb-slot's exact rule.
+// ResolveOwnerAndPID resolves owner and bound PID from flags, DEVICE_SLOT_OWNER,
+// implicit agent/session env markers, or the ancestor process PID.
 func ResolveOwnerAndPID(
-	legacy bool,
 	explicitOwner string,
 	explicitBindPID *int,
 	getenv func(string) string,
@@ -120,18 +119,13 @@ func ResolveOwnerAndPID(
 		return explicitOwner, explicitBindPID, nil
 	}
 	if getenv != nil {
-		ownerKeys := []string{"DEVICE_SLOT_OWNER", "ADB_SLOT_OWNER"}
-		if legacy {
-			ownerKeys = []string{"ADB_SLOT_OWNER", "DEVICE_SLOT_OWNER"}
-		}
-		for _, k := range ownerKeys {
-			if raw := strings.TrimSpace(getenv(k)); raw != "" {
-				if why := sanitize.Check(sanitize.ID, raw); why != "" {
-					return "", nil, envelope.New(envelope.CodeInvalidInput, "%s %s", k, why).
-						WithDetails(map[string]any{"field": k, "reason": why})
-				}
-				return raw, explicitBindPID, nil
+		const k = "DEVICE_SLOT_OWNER"
+		if raw := strings.TrimSpace(getenv(k)); raw != "" {
+			if why := sanitize.Check(sanitize.ID, raw); why != "" {
+				return "", nil, envelope.New(envelope.CodeInvalidInput, "%s %s", k, why).
+					WithDetails(map[string]any{"field": k, "reason": why})
 			}
+			return raw, explicitBindPID, nil
 		}
 	}
 
@@ -256,7 +250,7 @@ func projectMap(m map[string]any, fields []string) map[string]any {
 // List inspects the slot pool, live Android/iOS states, active leases, and
 // persisted fences. It creates nothing when the state directory does not exist.
 func (m *Manager) List(ctx context.Context, env RuntimeEnv, opts ListOptions) (ListResult, error) {
-	cfgPath := store.ConfigPath(env.Legacy, env.Getenv, env.Home)
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
 	cfgSlots, hasCfg, err := store.LoadConfigSlots(cfgPath)
 	if err != nil {
 		return ListResult{}, err
@@ -264,9 +258,7 @@ func (m *Manager) List(ctx context.Context, env RuntimeEnv, opts ListOptions) (L
 	platFilter := opts.Platform
 	kindFilter := ""
 	explicitSet := ""
-	if env.Legacy {
-		platFilter = PlatformAndroid
-	} else if opts.DeviceSet != "" {
+	if opts.DeviceSet != "" {
 		explicitSet, err = ios.NormalizePath(opts.DeviceSet, env.Home, env.Cwd, "--device-set")
 		if err != nil {
 			return ListResult{}, err
@@ -504,22 +496,14 @@ func (m *Manager) buildSlotItem(env RuntimeEnv, sp SlotSpec, liveMap map[string]
 		// Cleanup-pending always takes precedence in slot state even when the
 		// parking occurred on a still-live lease record, while preserving the
 		// incumbent metadata above (S6).
-		if env.Legacy {
-			item.State = "offline"
-		} else {
-			item.State = string(StateAbsent)
-		}
+		item.State = string(StateAbsent)
 		item.Absent = AbsentCleanupPending
 	} else if leased {
 		item.State = string(StateLeased)
 	} else if present && st.Online {
 		item.State = string(StateFree)
 	} else {
-		if env.Legacy {
-			item.State = "offline"
-		} else {
-			item.State = string(StateAbsent)
-		}
+		item.State = string(StateAbsent)
 		switch {
 		case !present:
 			item.Absent = AbsentUnplugged
@@ -598,53 +582,46 @@ func (m *Manager) Acquire(ctx context.Context, env RuntimeEnv, opts AcquireOptio
 	platFilter := opts.Platform
 	kindFilter := opts.Kind
 	explicitSet := ""
-	if env.Legacy {
-		platFilter = PlatformAndroid
-	} else {
-		if opts.DeviceSet != "" {
-			var err error
-			explicitSet, err = ios.NormalizePath(opts.DeviceSet, env.Home, env.Cwd, "--device-set")
-			if err != nil {
-				return LeaseResult{}, err
-			}
-			if platFilter == "" {
-				platFilter = PlatformIOS
-			}
-			if kindFilter == "" {
-				kindFilter = string(KindSimulator)
-			}
+	if opts.DeviceSet != "" {
+		var err error
+		explicitSet, err = ios.NormalizePath(opts.DeviceSet, env.Home, env.Cwd, "--device-set")
+		if err != nil {
+			return LeaseResult{}, err
 		}
-		if platFilter == "" && kindFilter == string(KindSimulator) {
+		if platFilter == "" {
 			platFilter = PlatformIOS
-		} else if platFilter == "" && (kindFilter == string(KindEmulator) || opts.Role == string(RoleFold)) {
-			platFilter = PlatformAndroid
 		}
+		if kindFilter == "" {
+			kindFilter = string(KindSimulator)
+		}
+	}
+	if platFilter == "" && kindFilter == string(KindSimulator) {
+		platFilter = PlatformIOS
+	} else if platFilter == "" && (kindFilter == string(KindEmulator) || opts.Role == string(RoleFold)) {
+		platFilter = PlatformAndroid
 	}
 
 	// Refuse remote iOS requests fail-closed before any I/O or lock acquisition.
 	if isRemoteTransport(opts.Transport) && platFilter == PlatformIOS {
 		return LeaseResult{}, remoteUnsupportedError(env.prog(), opts.Transport, PlatformIOS, opts.Serial)
 	}
-	if opts.Profile == ProfileH5 && (!opts.AllowScopedH5 || env.Legacy || platFilter == PlatformIOS) {
+	if opts.Profile == ProfileH5 && (!opts.AllowScopedH5 || platFilter == PlatformIOS) {
 		return LeaseResult{}, checkLocalProfile(env.prog(), opts.Profile)
 	}
 	if opts.TTL <= 0 {
 		opts.TTL = DefaultTTL
 	}
-	cfgPath := store.ConfigPath(env.Legacy, env.Getenv, env.Home)
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
 	cfgSlots, hasCfg, err := store.LoadConfigSlots(cfgPath)
 	if err != nil {
 		return LeaseResult{}, err
 	}
 	if hasCfg {
-		var defaultSet string
-		if !env.Legacy {
-			defaultSet, err = ios.ResolveDeviceSet(opts.DeviceSet, env.Getenv, env.Home, env.Cwd)
-			if err != nil {
-				return LeaseResult{}, err
-			}
+		defaultSet, err := ios.ResolveDeviceSet(opts.DeviceSet, env.Getenv, env.Home, env.Cwd)
+		if err != nil {
+			return LeaseResult{}, err
 		}
-		cfgSpecs, err := specsFromConfig(cfgSlots, env.Legacy, defaultSet, env.Home, env.Cwd)
+		cfgSpecs, err := specsFromConfig(cfgSlots, defaultSet, env.Home, env.Cwd)
 		if err != nil {
 			return LeaseResult{}, err
 		}
@@ -656,7 +633,7 @@ func (m *Manager) Acquire(ctx context.Context, env RuntimeEnv, opts AcquireOptio
 			return LeaseResult{}, err
 		}
 	}
-	owner, boundPID, err := ResolveOwnerAndPID(env.Legacy, opts.Owner, opts.BindPID, env.Getenv, m.Proc)
+	owner, boundPID, err := ResolveOwnerAndPID(opts.Owner, opts.BindPID, env.Getenv, m.Proc)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -833,9 +810,6 @@ func (m *Manager) tryAcquireOnce(
 		sort.Strings(heldSerials)
 		for _, heldSerial := range heldSerials {
 			rec := live[heldSerial]
-			if env.Legacy && rec.Platform != "" && rec.Platform != string(PlatformAndroid) {
-				continue
-			}
 			if rec.Owner != owner {
 				continue
 			}
@@ -1072,9 +1046,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 	platFilter := opts.Platform
 	kindFilter := ""
 	explicitSet := ""
-	if env.Legacy {
-		platFilter = PlatformAndroid
-	} else if opts.DeviceSet != "" {
+	if opts.DeviceSet != "" {
 		var err error
 		explicitSet, err = ios.NormalizePath(opts.DeviceSet, env.Home, env.Cwd, "--device-set")
 		if err != nil {
@@ -1094,20 +1066,17 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 	if opts.TTL <= 0 {
 		opts.TTL = DefaultTTL
 	}
-	cfgPath := store.ConfigPath(env.Legacy, env.Getenv, env.Home)
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
 	cfgSlots, hasCfg, err := store.LoadConfigSlots(cfgPath)
 	if err != nil {
 		return LeaseResult{}, err
 	}
 	if hasCfg {
-		var defaultSet string
-		if !env.Legacy {
-			defaultSet, err = ios.ResolveDeviceSet(opts.DeviceSet, env.Getenv, env.Home, env.Cwd)
-			if err != nil {
-				return LeaseResult{}, err
-			}
+		defaultSet, err := ios.ResolveDeviceSet(opts.DeviceSet, env.Getenv, env.Home, env.Cwd)
+		if err != nil {
+			return LeaseResult{}, err
 		}
-		cfgSpecs, err := specsFromConfig(cfgSlots, env.Legacy, defaultSet, env.Home, env.Cwd)
+		cfgSpecs, err := specsFromConfig(cfgSlots, defaultSet, env.Home, env.Cwd)
 		if err != nil {
 			return LeaseResult{}, err
 		}
@@ -1119,7 +1088,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 			return LeaseResult{}, err
 		}
 	}
-	owner, boundPID, err := ResolveOwnerAndPID(env.Legacy, opts.Owner, opts.BindPID, env.Getenv, m.Proc)
+	owner, boundPID, err := ResolveOwnerAndPID(opts.Owner, opts.BindPID, env.Getenv, m.Proc)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1407,19 +1376,16 @@ func (m *Manager) Renew(ctx context.Context, env RuntimeEnv, opts RenewOptions) 
 	if opts.TTL <= 0 {
 		opts.TTL = DefaultTTL
 	}
-	cfgPath := store.ConfigPath(env.Legacy, env.Getenv, env.Home)
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
 	cfgSlots, hasCfg, err := store.LoadConfigSlots(cfgPath)
 	if err != nil {
 		return RenewResult{}, err
 	}
 	cfgSerials := map[string]bool{}
 	for _, s := range cfgSlots {
-		if env.Legacy && s.Platform != "" && s.Platform != string(PlatformAndroid) {
-			continue
-		}
 		cfgSerials[s.Serial] = true
 	}
-	owner, _, err := ResolveOwnerAndPID(env.Legacy, opts.Owner, nil, env.Getenv, m.Proc)
+	owner, _, err := ResolveOwnerAndPID(opts.Owner, nil, env.Getenv, m.Proc)
 	if err != nil {
 		return RenewResult{}, err
 	}
@@ -1455,7 +1421,7 @@ func (m *Manager) Renew(ctx context.Context, env RuntimeEnv, opts RenewOptions) 
 	found := false
 	if opts.Serial != "" {
 		rec, ok := live[opts.Serial]
-		if !ok || (env.Legacy && rec.Platform != "" && rec.Platform != string(PlatformAndroid)) {
+		if !ok {
 			if hasCfg && !cfgSerials[opts.Serial] {
 				return RenewResult{}, envelope.New(envelope.CodeNotFound, "unknown slot serial %q", opts.Serial).
 					WithNextAction(env.prog() + " ls")
@@ -1479,9 +1445,6 @@ func (m *Manager) Renew(ctx context.Context, env RuntimeEnv, opts RenewOptions) 
 		sort.Strings(serials)
 		for _, s := range serials {
 			rec := live[s]
-			if env.Legacy && rec.Platform != "" && rec.Platform != string(PlatformAndroid) {
-				continue
-			}
 			if rec.Owner == owner {
 				if opts.LeaseID != "" && rec.LeaseID != opts.LeaseID {
 					continue
@@ -1495,9 +1458,6 @@ func (m *Manager) Renew(ctx context.Context, env RuntimeEnv, opts RenewOptions) 
 			if opts.LeaseID != "" {
 				for _, s := range serials {
 					rec := live[s]
-					if env.Legacy && rec.Platform != "" && rec.Platform != string(PlatformAndroid) {
-						continue
-					}
 					if rec.Owner == owner {
 						return RenewResult{}, envelope.New(
 							envelope.CodeFenceMismatch,
@@ -1516,7 +1476,7 @@ func (m *Manager) Renew(ctx context.Context, env RuntimeEnv, opts RenewOptions) 
 	if !genScoped && chosen.ReplacedLeaseID != "" {
 		return RenewResult{}, envelope.New(
 			envelope.CodeFenceMismatch,
-			"slot %s holds a takeover-replaced lease (fence %d); specify --lease or --fence (or set DEVICE_SLOT_LEASE/ADB_SLOT_LEASE)",
+			"slot %s holds a takeover-replaced lease (fence %d); specify --lease or --fence (or set DEVICE_SLOT_LEASE)",
 			chosen.Serial, chosen.Fence,
 		).WithNextAction(env.prog() + " ls").
 			WithDetails(map[string]any{
@@ -1621,9 +1581,8 @@ type ReleaseResult struct {
 // the active lease (spec §4.1).
 func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptions) (ReleaseResult, error) {
 	// Validate unattended guard BEFORE touching config, adb/xcrun, or state dir.
-	// Legacy adb-slot enforces this on --force --dry-run too; native mode allows
-	// read-only dry-run previews (R5/R6).
-	if opts.Force && (env.Legacy || !opts.DryRun) {
+	// --dry-run stays a read-only preview (R5/R6).
+	if opts.Force && !opts.DryRun {
 		if guardKey := UnattendedBy(env.Getenv); guardKey != "" {
 			return ReleaseResult{}, envelope.New(
 				envelope.CodeGuardRefused,
@@ -1637,19 +1596,16 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 		}
 	}
 
-	cfgPath := store.ConfigPath(env.Legacy, env.Getenv, env.Home)
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
 	cfgSlots, hasCfg, err := store.LoadConfigSlots(cfgPath)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
 	cfgSerials := map[string]bool{}
 	for _, s := range cfgSlots {
-		if env.Legacy && s.Platform != "" && s.Platform != string(PlatformAndroid) {
-			continue
-		}
 		cfgSerials[s.Serial] = true
 	}
-	owner, _, err := ResolveOwnerAndPID(env.Legacy, opts.Owner, nil, env.Getenv, m.Proc)
+	owner, _, err := ResolveOwnerAndPID(opts.Owner, nil, env.Getenv, m.Proc)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
@@ -1686,9 +1642,6 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 	if opts.Serial != "" {
 		serial := opts.Serial
 		rec, ok := live[serial]
-		if ok && env.Legacy && rec.Platform != "" && rec.Platform != string(PlatformAndroid) {
-			ok = false
-		}
 		if !ok {
 			if genScoped {
 				return ReleaseResult{
@@ -1748,14 +1701,13 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 			).WithNextAction(fmt.Sprintf("%s release %s --force --confirm %s", env.prog(), serial, serial))
 		}
 
-		// A takeover-replaced lease requires generation proof on release
-		// (under either device-slot or adb-slot on a shared state root) so an
+		// A takeover-replaced lease requires generation proof on release so an
 		// unscoped late release from the old generation cannot delete the
-		// takeover winner (spec §4.1, §8.1).
+		// takeover winner (spec §4.1).
 		if !opts.Force && !genScoped && rec.ReplacedLeaseID != "" {
 			return ReleaseResult{}, envelope.New(
 				envelope.CodeFenceMismatch,
-				"slot %s holds a takeover-replaced lease (fence %d); pass --lease or --fence (or set DEVICE_SLOT_LEASE/ADB_SLOT_LEASE)",
+				"slot %s holds a takeover-replaced lease (fence %d); pass --lease or --fence (or set DEVICE_SLOT_LEASE)",
 				serial, rec.Fence,
 			).WithNextAction(env.prog() + " ls").
 				WithDetails(map[string]any{
@@ -1822,9 +1774,6 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 	sort.Strings(serials)
 	for _, s := range serials {
 		rec := live[s]
-		if env.Legacy && rec.Platform != "" && rec.Platform != string(PlatformAndroid) {
-			continue
-		}
 		if rec.Owner != owner {
 			continue
 		}
@@ -1835,7 +1784,7 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 		} else if rec.ReplacedLeaseID != "" {
 			return ReleaseResult{}, envelope.New(
 				envelope.CodeFenceMismatch,
-				"slot %s holds a takeover-replaced lease (fence %d); pass --lease or --fence (or set DEVICE_SLOT_LEASE/ADB_SLOT_LEASE)",
+				"slot %s holds a takeover-replaced lease (fence %d); pass --lease or --fence (or set DEVICE_SLOT_LEASE)",
 				s, rec.Fence,
 			).WithNextAction(env.prog() + " ls").
 				WithDetails(map[string]any{
@@ -2003,17 +1952,13 @@ func (m *Manager) Doctor(ctx context.Context, env RuntimeEnv) (DoctorResult, err
 
 // DoctorWithOptions runs read-only diagnostics with explicit simulator device-set selection.
 func (m *Manager) DoctorWithOptions(ctx context.Context, env RuntimeEnv, opts DoctorOptions) (DoctorResult, error) {
-	port, portErr := adb.Port(env.Legacy, env.Getenv)
+	port, portErr := adb.Port(env.Getenv)
 	if portErr != nil {
 		return DoctorResult{}, portErr
 	}
-	var simSet string
-	if !env.Legacy {
-		var setErr error
-		simSet, setErr = ios.ResolveDeviceSet(opts.DeviceSet, env.Getenv, env.Home, env.Cwd)
-		if setErr != nil {
-			return DoctorResult{}, setErr
-		}
+	simSet, setErr := ios.ResolveDeviceSet(opts.DeviceSet, env.Getenv, env.Home, env.Cwd)
+	if setErr != nil {
+		return DoctorResult{}, setErr
 	}
 
 	res := DoctorResult{
@@ -2026,7 +1971,7 @@ func (m *Manager) DoctorWithOptions(ctx context.Context, env RuntimeEnv, opts Do
 		Checks:             []DoctorCheck{},
 	}
 
-	cfgPath := store.ConfigPath(env.Legacy, env.Getenv, env.Home)
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
 	cfgSlots, hasCfg, cfgErr := store.LoadConfigSlots(cfgPath)
 	cfgHasAndroid := false
 	cfgHasIOSSim := false
@@ -2038,7 +1983,7 @@ func (m *Manager) DoctorWithOptions(ctx context.Context, env RuntimeEnv, opts Do
 		res.ConfigSource = "invalid"
 		res.Checks = append(res.Checks, DoctorCheck{Name: "config", Status: "error", Detail: cfgErr.Error()})
 	case hasCfg:
-		cfgSpecs, specErr := specsFromConfig(cfgSlots, env.Legacy, simSet, env.Home, env.Cwd)
+		cfgSpecs, specErr := specsFromConfig(cfgSlots, simSet, env.Home, env.Cwd)
 		if specErr != nil {
 			res.Healthy = false
 			res.ConfigSource = "invalid"
@@ -2078,7 +2023,7 @@ func (m *Manager) DoctorWithOptions(ctx context.Context, env RuntimeEnv, opts Do
 	}
 	if adbErr != nil {
 		status := "warn"
-		if env.Legacy || explicitADBPath || cfgHasAndroid {
+		if explicitADBPath || cfgHasAndroid {
 			status = "error"
 			res.Healthy = false
 		}
@@ -2097,105 +2042,103 @@ func (m *Manager) DoctorWithOptions(ctx context.Context, env RuntimeEnv, opts Do
 	}
 
 	iosHealthy := false
-	if !env.Legacy {
-		var xcrunPath string
-		var xcrunErr error
-		if m.IOS == nil {
-			xcrunErr = ios.ErrXcrunNotFound
-		} else {
-			xcrunPath, xcrunErr = m.IOS.FindXcrun(env.Getenv)
+	var xcrunPath string
+	var xcrunErr error
+	if m.IOS == nil {
+		xcrunErr = ios.ErrXcrunNotFound
+	} else {
+		xcrunPath, xcrunErr = m.IOS.FindXcrun(env.Getenv)
+	}
+	if xcrunErr != nil {
+		status := "warn"
+		if cfgHasIOSSim || cfgHasIOSPhys {
+			status = "error"
+			res.Healthy = false
 		}
-		if xcrunErr != nil {
+		detail := xcrunErr.Error()
+		if errors.Is(xcrunErr, ios.ErrXcrunNotFound) {
+			detail = "xcrun not found on PATH (local iOS discovery disabled)"
+		}
+		res.Checks = append(res.Checks, DoctorCheck{Name: "xcrun_binary", Status: status, Detail: detail})
+	} else {
+		res.XcrunPath = xcrunPath
+		res.Checks = append(res.Checks, DoctorCheck{Name: "xcrun_binary", Status: "ok", Detail: xcrunPath})
+
+		setsToCheck := []string{simSet}
+		if cfgHasIOSSim && opts.DeviceSet == "" {
+			setsToCheck = cfgSimSets
+		}
+		var passedSets []string
+		var failedSets []string
+		for _, ds := range setsToCheck {
+			sims, simErr := m.IOS.ListSimulators(ctx, xcrunPath, ds)
+			if simErr != nil {
+				failedSets = append(failedSets, fmt.Sprintf("%s: %s", ds, simErr.Error()))
+				continue
+			}
+			iosHealthy = true
+			booted := 0
+			avail := 0
+			for _, s := range sims {
+				if !s.Available {
+					continue
+				}
+				avail++
+				if ok, _, _ := ios.SimulatorOnlineState(s); ok {
+					booted++
+				}
+			}
+			passedSets = append(passedSets, fmt.Sprintf("%s (%d available, %d booted)", ds, avail, booted))
+		}
+		if len(failedSets) > 0 {
 			status := "warn"
-			if cfgHasIOSSim || cfgHasIOSPhys {
+			if cfgHasIOSSim {
 				status = "error"
 				res.Healthy = false
 			}
-			detail := xcrunErr.Error()
-			if errors.Is(xcrunErr, ios.ErrXcrunNotFound) {
-				detail = "xcrun not found on PATH (local iOS discovery disabled)"
+			detail := "failed: " + strings.Join(failedSets, "; ")
+			if len(passedSets) > 0 {
+				detail = "ok: " + strings.Join(passedSets, "; ") + "; " + detail
 			}
-			res.Checks = append(res.Checks, DoctorCheck{Name: "xcrun_binary", Status: status, Detail: detail})
+			res.Checks = append(res.Checks, DoctorCheck{Name: "ios_simulators", Status: status, Detail: detail})
 		} else {
-			res.XcrunPath = xcrunPath
-			res.Checks = append(res.Checks, DoctorCheck{Name: "xcrun_binary", Status: "ok", Detail: xcrunPath})
-
-			setsToCheck := []string{simSet}
-			if cfgHasIOSSim && opts.DeviceSet == "" {
-				setsToCheck = cfgSimSets
-			}
-			var passedSets []string
-			var failedSets []string
-			for _, ds := range setsToCheck {
-				sims, simErr := m.IOS.ListSimulators(ctx, xcrunPath, ds)
-				if simErr != nil {
-					failedSets = append(failedSets, fmt.Sprintf("%s: %s", ds, simErr.Error()))
-					continue
-				}
-				iosHealthy = true
-				booted := 0
-				avail := 0
-				for _, s := range sims {
-					if !s.Available {
-						continue
-					}
-					avail++
-					if ok, _, _ := ios.SimulatorOnlineState(s); ok {
-						booted++
-					}
-				}
-				passedSets = append(passedSets, fmt.Sprintf("%s (%d available, %d booted)", ds, avail, booted))
-			}
-			if len(failedSets) > 0 {
-				status := "warn"
-				if cfgHasIOSSim {
-					status = "error"
-					res.Healthy = false
-				}
-				detail := "failed: " + strings.Join(failedSets, "; ")
-				if len(passedSets) > 0 {
-					detail = "ok: " + strings.Join(passedSets, "; ") + "; " + detail
-				}
-				res.Checks = append(res.Checks, DoctorCheck{Name: "ios_simulators", Status: status, Detail: detail})
-			} else {
-				res.Checks = append(res.Checks, DoctorCheck{
-					Name:   "ios_simulators",
-					Status: "ok",
-					Detail: strings.Join(passedSets, "; "),
-				})
-			}
-
-			phys, physErr := m.IOS.ListPhysicalDevices(ctx, xcrunPath)
-			if physErr != nil {
-				status := "warn"
-				if cfgHasIOSPhys {
-					status = "error"
-					res.Healthy = false
-				}
-				res.Checks = append(res.Checks, DoctorCheck{Name: "ios_devices", Status: status, Detail: physErr.Error()})
-			} else {
-				iosHealthy = true
-				online := 0
-				for _, d := range phys {
-					if ok, _, _ := ios.PhysicalOnlineState(d); ok {
-						online++
-					}
-				}
-				res.Checks = append(res.Checks, DoctorCheck{
-					Name:   "ios_devices",
-					Status: "ok",
-					Detail: fmt.Sprintf("%d physical iOS device(s) (%d online)", len(phys), online),
-				})
-			}
+			res.Checks = append(res.Checks, DoctorCheck{
+				Name:   "ios_simulators",
+				Status: "ok",
+				Detail: strings.Join(passedSets, "; "),
+			})
 		}
-		res.Checks = append(res.Checks, DoctorCheck{
-			Name:   "ios_remote",
-			Status: "ok",
-			Detail: "unsupported (local-only; remote iOS lease requests fail with capability_unsupported)",
-		})
-		if !adbHealthy && !iosHealthy {
-			res.Healthy = false
+
+		phys, physErr := m.IOS.ListPhysicalDevices(ctx, xcrunPath)
+		if physErr != nil {
+			status := "warn"
+			if cfgHasIOSPhys {
+				status = "error"
+				res.Healthy = false
+			}
+			res.Checks = append(res.Checks, DoctorCheck{Name: "ios_devices", Status: status, Detail: physErr.Error()})
+		} else {
+			iosHealthy = true
+			online := 0
+			for _, d := range phys {
+				if ok, _, _ := ios.PhysicalOnlineState(d); ok {
+					online++
+				}
+			}
+			res.Checks = append(res.Checks, DoctorCheck{
+				Name:   "ios_devices",
+				Status: "ok",
+				Detail: fmt.Sprintf("%d physical iOS device(s) (%d online)", len(phys), online),
+			})
 		}
+	}
+	res.Checks = append(res.Checks, DoctorCheck{
+		Name:   "ios_remote",
+		Status: "ok",
+		Detail: "unsupported (local-only; remote iOS lease requests fail with capability_unsupported)",
+	})
+	if !adbHealthy && !iosHealthy {
+		res.Healthy = false
 	}
 
 	live, err := store.ReadAndReapLeases(env.StateDir, m.now(), m.pidAlive, false)
@@ -2208,9 +2151,6 @@ func (m *Manager) DoctorWithOptions(ctx context.Context, env RuntimeEnv, opts Do
 		for _, r := range live {
 			if r.LeaseID != "" {
 				liveIDs[r.LeaseID] = true
-			}
-			if env.Legacy && r.Platform != "" && r.Platform != string(PlatformAndroid) {
-				continue
 			}
 			visibleLeases++
 		}

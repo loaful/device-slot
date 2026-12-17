@@ -156,7 +156,7 @@ type Slot struct {
 	Fence        uint64       `json:"fence"`
 }
 
-// DefaultTTL and bounds match adb-slot (30m default, 4h max) and §8.3.
+// DefaultTTL and lease duration/wait bounds (30m default, 4h max).
 const (
 	DefaultTTL = 30 * time.Minute
 	MinTTL     = 1 * time.Second

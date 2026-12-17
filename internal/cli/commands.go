@@ -4,7 +4,6 @@ package cli
 
 import (
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -22,26 +21,21 @@ func Build() *registry.Registry {
 	return BuildFor(registry.DefaultProgram)
 }
 
-// BuildFor declares every command using program ("device-slot" or "adb-slot").
+// BuildFor declares every command using program (defaulting to "device-slot").
 func BuildFor(program string) *registry.Registry {
 	if program == "" {
 		program = registry.DefaultProgram
 	}
 	verbs := append(slotVerbs(program), execVerb(program))
-	groups := []registry.Group{
-		{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"},
-	}
-	if program != registry.LegacyProgram {
-		verbs = append(verbs, devtoolsVerb(program))
-		verbs = append(verbs, screenVerbs(program)...)
-		verbs = append(verbs, brokerVerbs(program)...)
-		verbs = append(verbs, lendVerbs(program)...)
-		verbs = append(verbs, borrowVerbs(program)...)
-		verbs = append(verbs, shareVerb(program))
-		groups = append([]registry.Group{screenGroup()}, brokerGroups()...)
-		groups = append(groups, lendGroup(), borrowGroup())
-		groups = append(groups, registry.Group{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"})
-	}
+	verbs = append(verbs, devtoolsVerb(program))
+	verbs = append(verbs, screenVerbs(program)...)
+	verbs = append(verbs, brokerVerbs(program)...)
+	verbs = append(verbs, lendVerbs(program)...)
+	verbs = append(verbs, borrowVerbs(program)...)
+	verbs = append(verbs, shareVerb(program))
+	groups := append([]registry.Group{screenGroup()}, brokerGroups()...)
+	groups = append(groups, lendGroup(), borrowGroup())
+	groups = append(groups, registry.Group{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"})
 	r := &registry.Registry{
 		Program: program,
 		Groups:  groups,
@@ -68,9 +62,6 @@ func BuildFor(program string) *registry.Registry {
 				Args: []registry.Arg{
 					{Name: "topic", Kind: sanitize.SingleLine, Help: "optional reference topic: provider, local-slots, troubleshooting, or commands"},
 				},
-				ForceTextSuccess: func(_ registry.Input, prog string) bool {
-					return prog == registry.LegacyProgram
-				},
 				Examples: []string{program + " skill show --pretty", program + " skill show provider --pretty"},
 				Run:      runSkillShow,
 				Text:     textSkillShow,
@@ -92,10 +83,6 @@ func BuildFor(program string) *registry.Registry {
 				Run:      runSkillInstall,
 			},
 		}...),
-	}
-	if program == registry.LegacyProgram {
-		// adb-slot stays Android-only and offline: it has no upgrade verb.
-		r.Verbs = slices.DeleteFunc(r.Verbs, func(v *registry.Verb) bool { return v.ID() == "upgrade" })
 	}
 	if err := r.Validate(); err != nil {
 		panic("registry: " + err.Error())
@@ -128,12 +115,6 @@ type SkillDoc struct {
 
 func runSkillShow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	topic := strings.TrimSpace(in.Arg("topic"))
-	if env.Legacy {
-		if topic != "" {
-			return registry.Result{}, registry.UsageFor(env.Program, []string{"skill", "show"}, "adb-slot skill show takes no arguments")
-		}
-		return ok(SkillDoc{Name: registry.LegacyProgram, Markdown: skill.LegacyAdbSlotDoc})
-	}
 	if topic == "" {
 		return ok(SkillDoc{
 			Name:       skill.Name,

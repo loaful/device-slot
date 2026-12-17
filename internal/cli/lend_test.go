@@ -563,7 +563,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 	})
 }
 
-func TestLendStatusReadOnlyAndLegacyAdbSlotExcludesLend(t *testing.T) {
+func TestLendStatusReadOnly(t *testing.T) {
 	// Missing stateDir stays untouched by `lend status`.
 	state := filepath.Join(shortCLIDir(t, "ds-lstat-ro-"), "never-created")
 	home := shortCLIDir(t, "ds-lstat-hm-")
@@ -583,15 +583,6 @@ func TestLendStatusReadOnlyAndLegacyAdbSlotExcludesLend(t *testing.T) {
 	}
 	if _, err := os.Stat(state); !os.IsNotExist(err) {
 		t.Fatalf("read-only lend status created stateDir: %v", err)
-	}
-
-	// Legacy `adb-slot` MUST NOT expose `lend` group or verbs.
-	legacyReg := cli.BuildFor("adb-slot")
-	if legacyReg.Find("lend.accept") != nil || legacyReg.Find("lend.setup") != nil || legacyReg.Find("lend.status") != nil || legacyReg.Find("lend.stop") != nil {
-		t.Fatalf("legacy adb-slot exposed lend verbs")
-	}
-	if _, err := legacyReg.SchemaOf("lend"); err == nil {
-		t.Fatalf("legacy adb-slot exposed lend schema")
 	}
 }
 

@@ -119,7 +119,7 @@ func startControlAdapter(dir, leaseID string, fence uint64, onRevoke func(envelo
 }
 
 func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -156,7 +156,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 			req.Serial,
 		).WithHint("use click-to-lend (`lend accept`) for physical phones on a lend-configured host, or target an emulator-* serial")
 	}
-	adbPort, err := adb.Port(env.Legacy, env.Getenv)
+	adbPort, err := adb.Port(env.Getenv)
 	if err != nil {
 		return registry.Result{}, err
 	}

@@ -57,7 +57,7 @@ var (
 )
 
 // AncestorPID walks parent processes so agent/terminal leases survive short
-// subshell tool invocations, matching adb-slot's ancestor PID rule.
+// subshell tool invocations.
 func (o OS) AncestorPID() int {
 	ppid := os.Getppid()
 	shellCandidate := 0

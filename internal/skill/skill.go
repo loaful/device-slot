@@ -27,10 +27,6 @@ var embeddedSkillsGZ string
 // Doc is the embedded device-slot SKILL.md.
 var Doc string
 
-// LegacyAdbSlotDoc is the embedded adb-slot compatibility SKILL.md printed
-// when the binary is invoked as adb-slot.
-var LegacyAdbSlotDoc string
-
 // References holds the embedded progressive-disclosure files under
 // device-slot/references/<filename> (keyed by base filename, e.g. "provider.md").
 var References map[string]string
@@ -50,12 +46,12 @@ func init() {
 		panic("skill: embedded skill bundle exceeds size limit")
 	}
 	parts := strings.Split(string(b), "\x00")
-	if len(parts) < 2 || len(parts)%2 != 0 {
+	if len(parts) < 1 || len(parts)%2 != 1 {
 		panic("skill: corrupt embedded skill bundle")
 	}
-	Doc, LegacyAdbSlotDoc = parts[0], parts[1]
-	refs := make(map[string]string, (len(parts)-2)/2)
-	for i := 2; i < len(parts); i += 2 {
+	Doc = parts[0]
+	refs := make(map[string]string, (len(parts)-1)/2)
+	for i := 1; i < len(parts); i += 2 {
 		name := parts[i]
 		if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "." || name == ".." {
 			panic("skill: invalid embedded reference name: " + name)
@@ -87,18 +83,16 @@ func LookupReference(target string) (name, body string, ok bool) {
 	return clean, b, true
 }
 
-// PackBundle serializes Doc, LegacyAdbSlotDoc, and sorted References into the
-// deterministic null-delimited payload compressed inside skills.gz.
-func PackBundle(doc, legacy string, refs map[string]string) []byte {
+// PackBundle serializes Doc and sorted References into the deterministic
+// null-delimited payload compressed inside skills.gz.
+func PackBundle(doc string, refs map[string]string) []byte {
 	names := slices.Sorted(maps.Keys(refs))
-	total := len(doc) + 1 + len(legacy)
+	total := len(doc)
 	for _, n := range names {
 		total += 1 + len(n) + 1 + len(refs[n])
 	}
 	out := make([]byte, 0, total)
 	out = append(out, doc...)
-	out = append(out, 0)
-	out = append(out, legacy...)
 	for _, n := range names {
 		out = append(out, 0)
 		out = append(out, n...)

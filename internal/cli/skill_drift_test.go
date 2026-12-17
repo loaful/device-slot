@@ -53,7 +53,7 @@ func readSkillReferencesFromDisk(t *testing.T, dir string) map[string]string {
 
 // TestSkillDoesNotDrift regenerates references/commands.md's commands,
 // global-flags, and exit-codes sections from the registry and fails when the
-// embedded skill bundle (SKILL.md + ADB_SLOT_SKILL.md + references/*.md) differs.
+// embedded skill bundle (SKILL.md + references/*.md) differs.
 // After adding or changing a verb or skill doc, run:
 //
 //	go test ./internal/cli -run TestSkillDoesNotDrift -update
@@ -91,12 +91,8 @@ func TestSkillDoesNotDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		legacyRaw, err := os.ReadFile("../skill/ADB_SLOT_SKILL.md")
-		if err != nil {
-			t.Fatal(err)
-		}
 		refs := readSkillReferencesFromDisk(t, refsDir)
-		bundle := skill.PackBundle(string(docRaw), string(legacyRaw), refs)
+		bundle := skill.PackBundle(string(docRaw), refs)
 		gz, err := gzipBytesDeterministic(bundle)
 		if err != nil {
 			t.Fatal(err)
@@ -112,11 +108,6 @@ func TestSkillDoesNotDrift(t *testing.T) {
 		t.Fatal(err)
 	} else if string(raw) != skill.Doc {
 		t.Fatalf("embedded skills.gz drifted from internal/skill/SKILL.md; run go test ./internal/cli -run TestSkillDoesNotDrift -update")
-	}
-	if raw, err := os.ReadFile("../skill/ADB_SLOT_SKILL.md"); err != nil {
-		t.Fatal(err)
-	} else if string(raw) != skill.LegacyAdbSlotDoc {
-		t.Fatalf("embedded skills.gz drifted from internal/skill/ADB_SLOT_SKILL.md; run go test ./internal/cli -run TestSkillDoesNotDrift -update")
 	}
 	diskRefs := readSkillReferencesFromDisk(t, refsDir)
 	if len(diskRefs) != len(skill.References) {

@@ -75,13 +75,11 @@ for target in $DIST_TARGETS; do
     go build -trimpath -ldflags "$LDFLAGS" \
     -o "${pkg_dir}/device-slot" ./cmd/device-slot
   chmod 0755 "${pkg_dir}/device-slot"
-  ln -s device-slot "${pkg_dir}/adb-slot"
   cp README.md "${pkg_dir}/README.md"
   cp internal/skill/SKILL.md "${pkg_dir}/SKILL.md"
   if [[ -d internal/skill/references ]]; then
     cp -R internal/skill/references "${pkg_dir}/references"
   fi
-  cp internal/skill/ADB_SLOT_SKILL.md "${pkg_dir}/ADB_SLOT_SKILL.md"
 
   tar_name="${pkg_name}.tar.gz"
   COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -czf "${STAGE_OUT}/${tar_name}" "$pkg_name"
@@ -91,7 +89,11 @@ for target in $DIST_TARGETS; do
     echo "unexpected AppleDouble entry in ${tar_name}" >&2
     exit 1
   fi
-  for want in device-slot adb-slot README.md SKILL.md ADB_SLOT_SKILL.md; do
+  if printf '%s\n' "$listing" | grep -q 'adb-slot'; then
+    echo "unexpected adb-slot entry in ${tar_name}" >&2
+    exit 1
+  fi
+  for want in device-slot README.md SKILL.md; do
     if ! has_tar_entry "$listing" "${pkg_name}/${want}"; then
       echo "missing ${pkg_name}/${want} in ${tar_name}" >&2
       exit 1
@@ -119,11 +121,6 @@ if [[ -f "$host_tar" ]]; then
   ver_json="$("${verify_dir}/${host_pkg}/device-slot" version --json)"
   if [[ "$ver_json" != *"\"version\":\"${VERSION}\""* ]]; then
     echo "packaged device-slot version mismatch: ${ver_json}" >&2
-    exit 1
-  fi
-  leg_json="$("${verify_dir}/${host_pkg}/adb-slot" version --json)"
-  if [[ "$leg_json" != *"\"name\":\"adb-slot\""* ]]; then
-    echo "packaged adb-slot symlink identity mismatch: ${leg_json}" >&2
     exit 1
   fi
 fi

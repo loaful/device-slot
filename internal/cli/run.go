@@ -121,36 +121,21 @@ func Main() int {
 	if runtime.GOOS == "darwin" {
 		p.Mac = newExecMacTools(home, os.Getenv("TMPDIR"))
 	}
-	return Execute(BuildFor(ProgramFromArgv0(p.Argv0)), p)
-}
-
-// ProgramFromArgv0 returns "adb-slot" when invoked as adb-slot, otherwise "device-slot".
-func ProgramFromArgv0(argv0 string) string {
-	if filepath.Base(argv0) == registry.LegacyProgram {
-		return registry.LegacyProgram
-	}
-	return registry.DefaultProgram
+	return Execute(Build(), p)
 }
 
 // StateDir resolves the state root without touching the filesystem.
-func StateDir(legacy bool, getenv func(string) string, home string) (string, error) {
-	keys := []string{"DEVICE_SLOT_STATE_DIR", "ADB_SLOT_STATE_DIR"}
-	defaultDir := ".device-slot"
-	if legacy {
-		keys = []string{"ADB_SLOT_STATE_DIR", "DEVICE_SLOT_STATE_DIR"}
-		defaultDir = ".adb-slot"
-	}
+func StateDir(getenv func(string) string, home string) (string, error) {
+	const key = "DEVICE_SLOT_STATE_DIR"
 	if getenv != nil {
-		for _, k := range keys {
-			if raw := strings.TrimSpace(getenv(k)); raw != "" {
-				return expandHome(raw, home), nil
-			}
+		if raw := strings.TrimSpace(getenv(key)); raw != "" {
+			return expandHome(raw, home), nil
 		}
 	}
 	if home == "" {
-		return "", envelope.New(envelope.CodeUsageError, "HOME is unset and no state directory override (%s) was provided", keys[0])
+		return "", envelope.New(envelope.CodeUsageError, "HOME is unset and no state directory override (%s) was provided", key)
 	}
-	return filepath.Join(home, defaultDir), nil
+	return filepath.Join(home, ".device-slot"), nil
 }
 
 func expandHome(p, home string) string {
@@ -186,9 +171,8 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	}
 	program := reg.Program
 	if program == "" {
-		program = ProgramFromArgv0(p.Argv0)
+		program = registry.DefaultProgram
 	}
-	legacy := program == registry.LegacyProgram
 
 	format := envelope.FormatJSON
 	if p.Streams.OutTTY {
@@ -199,7 +183,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	var parsedFlags []string
 	defer func() {
 		if r := recover(); r != nil {
-			code = crashed(program, legacy, p, meta, parsedFlags, format, r)
+			code = crashed(program, p, meta, parsedFlags, format, r)
 		}
 	}()
 	write := func(r envelope.Response, render envelope.Renderer) int {
@@ -243,7 +227,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		return fail(err, inv.Verb, inv.Group)
 	}
 	if g.Version {
-		if !legacy && (inv.Verb != nil || inv.Group != "") {
+		if inv.Verb != nil || inv.Group != "" {
 			return fail(reg.Usage(nil, "--version cannot be combined with a command; run `%s version`", program), nil, "")
 		}
 		inv.Verb = reg.Find("version")
@@ -277,7 +261,6 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	}
 	env := &registry.Env{
 		Program:  program,
-		Legacy:   legacy,
 		Getenv:   p.Getenv,
 		Environ:  p.Environ,
 		Home:     p.Home,
@@ -307,9 +290,9 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	return write(r, verb.Text)
 }
 
-// traceID reads DEVICE_SLOT_TRACE_ID, then ADB_SLOT_TRACE_ID, then AGENT_TRACE_ID.
+// traceID reads DEVICE_SLOT_TRACE_ID, then AGENT_TRACE_ID.
 func traceID(getenv func(string) string) string {
-	for _, k := range []string{"DEVICE_SLOT_TRACE_ID", "ADB_SLOT_TRACE_ID", "AGENT_TRACE_ID"} {
+	for _, k := range []string{"DEVICE_SLOT_TRACE_ID", "AGENT_TRACE_ID"} {
 		if v := strings.TrimSpace(getenv(k)); v != "" {
 			return v
 		}
@@ -321,13 +304,13 @@ func traceID(getenv func(string) string) string {
 // 2 would read as a usage error) and writes a redacted crash dump in the state
 // directory when one is available. It never echoes the panic value or raw argv
 // values to stdout, stderr, or the crash dump (spec §8.3 / R7).
-func crashed(program string, legacy bool, p Process, meta envelope.Meta, parsedFlags []string, format envelope.Format, r any) int {
+func crashed(program string, p Process, meta envelope.Meta, parsedFlags []string, format envelope.Format, r any) int {
 	e := envelope.New(envelope.CodeInternal, "device-slot encountered an unexpected internal panic").
 		WithNextAction(program + " --help")
 	if parsedFlags == nil {
 		parsedFlags = []string{}
 	}
-	if dir, err := StateDir(legacy, p.Getenv, p.Home); err == nil {
+	if dir, err := StateDir(p.Getenv, p.Home); err == nil {
 		path := filepath.Join(dir, "crash", "last-crash.json")
 		if err := writeCrash(path, map[string]any{
 			"ts":         p.Now().UTC().Format(time.RFC3339),

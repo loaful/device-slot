@@ -1,6 +1,6 @@
 // Package store owns durable local state under the state root: config JSON
-// loading, atomic lease records (compatible with adb-slot), persisted monotonic
-// per-slot fences (fsync'd before any grant), and stale lease/socket-dir reaping.
+// loading, atomic lease records, persisted monotonic per-slot fences (fsync'd
+// before any grant), and stale lease/socket-dir reaping.
 package store
 
 import (
@@ -74,7 +74,6 @@ type LendLeaseMeta struct {
 }
 
 // LeaseRecord is the persisted JSON shape at <stateDir>/leases/<serial>.json.
-// Field names stay wire-compatible with adb-slot while adding spec §3/§4 fields.
 type LeaseRecord struct {
 	LeaseID         string                `json:"lease_id"`
 	Serial          string                `json:"serial"`
@@ -201,20 +200,12 @@ func LeaseSocketDir(stateDir, leaseID string) string {
 }
 
 // ConfigPath resolves the optional slot pool config JSON file path.
-func ConfigPath(legacy bool, getenv func(string) string, home string) string {
+func ConfigPath(getenv func(string) string, home string) string {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
-	keys := []string{"DEVICE_SLOT_CONFIG", "ADB_SLOT_CONFIG"}
-	subDir := "device-slot"
-	if legacy {
-		keys = []string{"ADB_SLOT_CONFIG", "DEVICE_SLOT_CONFIG"}
-		subDir = "adb-slot"
-	}
-	for _, k := range keys {
-		if raw := strings.TrimSpace(getenv(k)); raw != "" {
-			return expandPath(raw, home)
-		}
+	if raw := strings.TrimSpace(getenv("DEVICE_SLOT_CONFIG")); raw != "" {
+		return expandPath(raw, home)
 	}
 	cfgRoot := strings.TrimSpace(getenv("XDG_CONFIG_HOME"))
 	if cfgRoot != "" {
@@ -224,7 +215,7 @@ func ConfigPath(legacy bool, getenv func(string) string, home string) string {
 	} else {
 		return ""
 	}
-	return filepath.Join(cfgRoot, subDir, "config.json")
+	return filepath.Join(cfgRoot, "device-slot", "config.json")
 }
 
 // LoadConfigSlots reads and strictly validates a slot pool JSON config file.
@@ -1299,7 +1290,7 @@ func DeleteLease(stateDir, serial string) error {
 	return nil
 }
 
-// NewLeaseID generates a unique lease identifier with adb-slot's "sl-" prefix.
+// NewLeaseID generates a unique lease identifier with the native "sl-" prefix.
 func NewLeaseID() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {

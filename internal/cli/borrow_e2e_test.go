@@ -624,7 +624,7 @@ func TestBorrowTaskModeHoldSeparateInvocationsAndReleaseAndOwnerStop(t *testing.
 	})
 }
 
-func TestBorrowRightsInfoDenyCancelReclickAndLegacyParity(t *testing.T) {
+func TestBorrowRightsInfoDenyCancelReclick(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
 	_, brokerURL := startBorrowE2EBroker(t)
 	adbPort := startBorrowE2EUpstreamADB(t, "USB-E2E-INFO", "OTHER-PHONE", map[string]string{
@@ -788,19 +788,6 @@ echo "INFO_OK:$MODEL"
 			t.Fatalf("borrow after deny = (%d, %s), want exit 3 lease_not_approved", bc, callOut.String())
 		}
 	})
-
-	// 3. Legacy `adb-slot` exposes neither `borrow` nor `lend`.
-	t.Run("legacy_adb_slot_excludes_borrow_and_lend", func(t *testing.T) {
-		leg := BuildFor("adb-slot")
-		for _, id := range []string{"borrow", "borrow.run", "borrow.release", "lend", "lend.setup", "lend.accept", "lend.status", "lend.stop"} {
-			if leg.Find(strings.Split(id, ".")...) != nil {
-				t.Errorf("legacy adb-slot exposed verb %q", id)
-			}
-			if _, err := leg.SchemaOf(id); err == nil {
-				t.Errorf("legacy adb-slot exposed schema %q", id)
-			}
-		}
-	})
 }
 
 // TestLendBorrowRealBinaryPTYEndToEnd runs the full two-state-root flow with
@@ -814,7 +801,7 @@ func TestLendBorrowRealBinaryPTYEndToEnd(t *testing.T) {
 		t.Skipf("python3 required for PTY-driven E2E test: %v", err)
 	}
 	adbBin := requireRealADBBinary(t)
-	bin, _ := testBinaries(t)
+	bin := testBinaries(t)
 	_, brokerURL := startBorrowE2EBroker(t)
 	adbPort := startBorrowE2EUpstreamADB(t, "USB-PTY-E2E", "OTHER-PHONE", map[string]string{
 		"ro.product.model":         "Pixel_9_Pro",

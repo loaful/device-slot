@@ -19,7 +19,6 @@ import (
 )
 
 func slotVerbs(program string) []*registry.Verb {
-	legacy := program == registry.LegacyProgram
 	lsSummary := "list Android and iOS device slots, live states, active leases, and persisted fences"
 	lsFlags := []registry.Flag{
 		{Name: "platform", Kind: registry.FlagString, Input: sanitize.Platform, Help: "filter slots by platform: android or ios"},
@@ -63,7 +62,7 @@ func slotVerbs(program string) []*registry.Verb {
 	}
 	leaseGuardrails := []string{
 		"choose at most one target selector (--phone, --fold, --tablet, --emulator, --simulator, --physical, --serial, --slot); --platform and --device-set narrow compatible selectors",
-		"--export-env unsets inactive managed lease variables and prints explicit ANDROID_SERIAL/ADB_SLOT_LEASE, SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE (never 'booted'); cannot be combined with --dry-run",
+		"--export-env unsets inactive managed lease variables and prints explicit ANDROID_SERIAL/DEVICE_SLOT_LEASE, SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE (never 'booted'); cannot be combined with --dry-run",
 		"remote iOS config entries fail closed with capability_unsupported (exit 5)",
 		"--takeover requires --slot/--serial, --replace-lease, and --replace-fence; concurrent racers receive superseded and other principals receive held_by_other",
 		"persists a monotonic per-slot fence on disk before granting any new lease",
@@ -98,69 +97,6 @@ func slotVerbs(program string) []*registry.Verb {
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory to inspect"},
 	}
 
-	if legacy {
-		lsSummary = "list Android device slots, live adb states, active leases, and persisted fences"
-		lsFlags = []registry.Flag{
-			{Name: "fields", Kind: registry.FlagString, Input: sanitize.Fields, Help: "comma-separated item fields to include in JSON output"},
-			{Name: "limit", Kind: registry.FlagInt, Min: 1, Help: "maximum number of slot items to return"},
-		}
-		lsGuardrails = []string{
-			"read-only: never mutates lease files, fences, or subdirectories",
-			"reports total and truncated in-band when --limit truncates results",
-		}
-		lsExamples = []string{program + " ls", program + " ls --fields serial,state,owner --limit 2"}
-
-		leaseSummary = "acquire an idle Android slot, idempotently re-enter your lease, or take over a named generation"
-		leaseFlags = []registry.Flag{
-			{Name: "phone", Kind: registry.FlagBool, Help: "select a phone role slot"},
-			{Name: "fold", Kind: registry.FlagBool, Help: "select a foldable/resizable role slot"},
-			{Name: "emulator", Kind: registry.FlagBool, Help: "select an emulator slot"},
-			{Name: "physical", Kind: registry.FlagBool, Help: "select a physical USB device slot"},
-			{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial"},
-			{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
-			{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5"},
-			{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner/principal identifier"},
-			{Name: "bind-pid", Kind: registry.FlagInt, Min: 1, Help: "bind lease liveness to an active local PID"},
-			{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "lease time-to-live (1s..4h)"},
-			{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "bounded wait for a free slot (0s..10m)"},
-			{Name: "export-env", Kind: registry.FlagBool, Help: "print shell export lines for eval (fail-fast stderr on error)"},
-			{Name: "takeover", Kind: registry.FlagBool, Help: "explicitly replace an incumbent lease owned by the same principal"},
-			{Name: "replace-lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "incumbent lease_id expected by --takeover"},
-			{Name: "replace-fence", Kind: registry.FlagUint64, Min: 1, Help: "incumbent fence generation expected by --takeover"},
-			{Name: "dry-run", Kind: registry.FlagBool, Help: "resolve and preview without creating lock or lease files"},
-		}
-		leaseGuardrails = []string{
-			"choose at most one selector (--phone, --fold, --emulator, --physical, --serial, --slot)",
-			"--export-env cannot be combined with --dry-run",
-			"--takeover requires --slot/--serial, --replace-lease, and --replace-fence; concurrent racers receive superseded and other principals receive held_by_other",
-			"persists a monotonic per-slot fence on disk before granting any new lease",
-		}
-		leaseExamples = []string{
-			program + " lease --owner worker-1",
-			program + " lease --fold --wait 10s --ttl 15m",
-			program + " lease --export-env",
-			program + " lease --slot emulator-5554 --takeover --replace-lease sl-1234abcd --replace-fence 1 --owner worker-1",
-		}
-
-		releaseFlags = []registry.Flag{
-			{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner identifier"},
-			{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "scope release to this lease_id (stale generations are ignored)"},
-			{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "scope release to this fence generation (stale generations are ignored)"},
-			{Name: "force", Kind: registry.FlagBool, Help: "release another owner's lease (requires --confirm <serial>; refused when unattended)"},
-			{Name: "confirm", Kind: registry.FlagString, Input: sanitize.ID, Help: "must repeat <serial> to authorize --force (-y/--yes never counts)"},
-			{Name: "dry-run", Kind: registry.FlagBool, Help: "preview release without mutating state"},
-		}
-		renewFlags = []registry.Flag{
-			{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner identifier"},
-			{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "require active lease_id to match before renewing"},
-			{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "require active fence generation to match before renewing"},
-			{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "new lease time-to-live (1s..4h)"},
-			{Name: "dry-run", Kind: registry.FlagBool, Help: "preview renewal without mutating state"},
-		}
-
-		doctorSummary = "inspect local adb discovery, config validity, active leases, fences, and stale socket directories"
-		doctorFlags = nil
-	}
 	verbs := []*registry.Verb{
 		{
 			Path:       []string{"ls"},
@@ -238,9 +174,7 @@ func slotVerbs(program string) []*registry.Verb {
 			Run:      runDoctor,
 			Text:     textDoctor,
 		},
-	}
-	if !legacy {
-		verbs = append(verbs, &registry.Verb{
+		{
 			Path:       []string{"unpark"},
 			Summary:    "verify zero lingering adb reverse mappings on a parked Android slot and clear cleanup_pending",
 			Mutating:   true,
@@ -262,7 +196,7 @@ func slotVerbs(program string) []*registry.Verb {
 			},
 			Run:  runUnpark,
 			Text: textUnpark,
-		})
+		},
 	}
 	return verbs
 }
@@ -316,11 +250,6 @@ func parseSlotSelectors(env *registry.Env, verbPath []string, in registry.Input)
 	if filterCount > 1 {
 		return slotSelectors{}, registry.UsageFor(env.Program, verbPath, "choose at most one of --phone, --fold, --tablet, --emulator, --simulator, --physical, --serial, --slot")
 	}
-	if env.Legacy {
-		if sel.platform == slot.PlatformIOS || sel.kind == string(slot.KindSimulator) || sel.deviceSet != "" {
-			return slotSelectors{}, registry.UsageFor(env.Program, verbPath, "iOS selectors (--platform ios, --simulator, --device-set) are only supported via device-slot, not legacy adb-slot")
-		}
-	}
 	if sel.platform == slot.PlatformAndroid && sel.kind == string(slot.KindSimulator) {
 		return slotSelectors{}, registry.UsageFor(env.Program, verbPath, "--simulator is only valid for platform ios")
 	}
@@ -349,7 +278,7 @@ func hasFlagBeforeDD(args []string, flag string) bool {
 }
 
 func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return nil, slot.RuntimeEnv{}, err
 	}
@@ -380,7 +309,7 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 		VerifyReverseClean: func(ctx context.Context, serial string) error {
 			dialer := svc.upstreamDialer
 			if dialer == nil {
-				adbPort, portErr := adb.Port(env.Legacy, env.Getenv)
+				adbPort, portErr := adb.Port(env.Getenv)
 				if portErr != nil {
 					return portErr
 				}
@@ -391,7 +320,7 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 		VerifyScreenClean: func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error {
 			dialer := svc.upstreamDialer
 			if dialer == nil {
-				adbPort, portErr := adb.Port(env.Legacy, env.Getenv)
+				adbPort, portErr := adb.Port(env.Getenv)
 				if portErr != nil {
 					return portErr
 				}
@@ -402,7 +331,6 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 	}
 	rt := slot.RuntimeEnv{
 		Program:  env.Program,
-		Legacy:   env.Legacy,
 		StateDir: stateDir,
 		Home:     env.Home,
 		Cwd:      env.Cwd,
@@ -413,15 +341,11 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 
 type lsOutput struct {
 	slot.ListResult
-	legacy bool
 }
 
 func runLS(env *registry.Env, in registry.Input) (registry.Result, error) {
 	platform := slot.Platform(in.Str("platform"))
 	deviceSet := in.Str("device-set")
-	if env.Legacy && (platform == slot.PlatformIOS || deviceSet != "") {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"ls"}, "iOS filters (--platform ios, --device-set) are only supported via device-slot, not legacy adb-slot")
-	}
 	if platform == slot.PlatformAndroid && deviceSet != "" {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"ls"}, "--device-set is only valid for iOS simulators")
 	}
@@ -443,7 +367,7 @@ func runLS(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return registry.Result{Data: lsOutput{ListResult: res, legacy: env.Legacy}, Warnings: res.Warnings}, nil
+	return registry.Result{Data: lsOutput{ListResult: res}, Warnings: res.Warnings}, nil
 }
 
 func textLS(d any) string {
@@ -454,17 +378,6 @@ func textLS(d any) string {
 		if len(item.Serial) > serialW {
 			serialW = len(item.Serial)
 		}
-	}
-	if out.legacy {
-		lines := []string{fmt.Sprintf("%-*s %-9s %-9s %-7s %s", serialW, "SERIAL", "ROLE", "ADB", "STATE", "OWNER")}
-		for _, item := range res.RawItems {
-			owner := "-"
-			if item.Owner != nil && *item.Owner != "" {
-				owner = *item.Owner
-			}
-			lines = append(lines, fmt.Sprintf("%-*s %-9s %-9s %-7s %s", serialW, item.Serial, item.Role, item.ADBState, item.State, owner))
-		}
-		return strings.Join(lines, "\n")
 	}
 	lines := []string{fmt.Sprintf("%-*s %-8s %-9s %-9s %-12s %-7s %s", serialW, "SERIAL", "PLATFORM", "KIND", "ROLE", "DEVICE", "STATE", "OWNER")}
 	for _, item := range res.RawItems {
@@ -484,7 +397,6 @@ func textLS(d any) string {
 type leaseOutput struct {
 	slot.LeaseResult
 	exportEnv bool
-	legacy    bool
 }
 
 func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -563,7 +475,7 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return ok(leaseOutput{LeaseResult: res, exportEnv: exportEnv, legacy: env.Legacy})
+	return ok(leaseOutput{LeaseResult: res, exportEnv: exportEnv})
 }
 
 func shellSingleQuote(v string) string {
@@ -577,7 +489,7 @@ func orderedExportKeys(res slot.LeaseResult) []string {
 		}
 		return []string{"IOS_DEVICE_ID", "IOS_DEVICE_UDID", "DEVICE_SLOT_LEASE"}
 	}
-	return []string{"ANDROID_SERIAL", "ADB_SLOT_LEASE"}
+	return []string{"ANDROID_SERIAL", "DEVICE_SLOT_LEASE"}
 }
 
 func leaseExportsFor(res slot.LeaseResult) map[string]string {
@@ -596,20 +508,17 @@ func textLease(d any) string {
 	if out.exportEnv {
 		exports := leaseExportsFor(out.LeaseResult)
 		var lines []string
-		// In native mode, unset inactive managed lease variables before applying
-		// the new exports so switching platforms or optional IOS_DEVICE_UDID in
-		// one shell never leaves stale DEVICE_SLOT_LEASE or device IDs behind.
-		// Legacy adb-slot preserves its exact two-line export ABI.
-		if !out.legacy {
-			var toUnset []string
-			for _, k := range allLeaseEnvKeys {
-				if v, ok := exports[k]; !ok || v == "" {
-					toUnset = append(toUnset, k)
-				}
+		// Unset inactive managed lease variables before applying the new exports
+		// so switching platforms or optional IOS_DEVICE_UDID in one shell never
+		// leaves stale device IDs behind.
+		var toUnset []string
+		for _, k := range allLeaseEnvKeys {
+			if v, ok := exports[k]; !ok || v == "" {
+				toUnset = append(toUnset, k)
 			}
-			if len(toUnset) > 0 {
-				lines = append(lines, "unset "+strings.Join(toUnset, " "))
-			}
+		}
+		if len(toUnset) > 0 {
+			lines = append(lines, "unset "+strings.Join(toUnset, " "))
 		}
 		for _, k := range orderedExportKeys(out.LeaseResult) {
 			if v, ok := exports[k]; ok && v != "" {
@@ -625,22 +534,16 @@ func scopedLeaseFromEnv(env *registry.Env) (string, error) {
 	if env.Getenv == nil {
 		return "", nil
 	}
-	keys := []string{"DEVICE_SLOT_LEASE", "ADB_SLOT_LEASE"}
-	if env.Legacy {
-		keys = []string{"ADB_SLOT_LEASE", "DEVICE_SLOT_LEASE"}
+	const k = "DEVICE_SLOT_LEASE"
+	raw := strings.TrimSpace(env.Getenv(k))
+	if raw == "" {
+		return "", nil
 	}
-	for _, k := range keys {
-		raw := strings.TrimSpace(env.Getenv(k))
-		if raw == "" {
-			continue
-		}
-		if why := sanitize.Check(sanitize.ID, raw); why != "" {
-			return "", envelope.New(envelope.CodeInvalidInput, "%s %s", k, why).
-				WithDetails(map[string]any{"field": k, "reason": why})
-		}
-		return raw, nil
+	if why := sanitize.Check(sanitize.ID, raw); why != "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "%s %s", k, why).
+			WithDetails(map[string]any{"field": k, "reason": why})
 	}
-	return "", nil
+	return raw, nil
 }
 
 func runRenew(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -677,9 +580,6 @@ func textRenew(d any) string {
 
 func runRelease(env *registry.Env, in registry.Input) (registry.Result, error) {
 	deviceSet := in.Str("device-set")
-	if env.Legacy && deviceSet != "" {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"release"}, "--device-set is only supported via device-slot, not legacy adb-slot")
-	}
 	force := in.Bool("force")
 	confirm := in.Str("confirm")
 	leaseID := in.Str("lease")
@@ -729,9 +629,6 @@ func textRelease(d any) string {
 
 func runDoctor(env *registry.Env, in registry.Input) (registry.Result, error) {
 	deviceSet := in.Str("device-set")
-	if env.Legacy && deviceSet != "" {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"doctor"}, "--device-set is only supported via device-slot, not legacy adb-slot")
-	}
 	mgr, rt, err := managerFor(env)
 	if err != nil {
 		return registry.Result{}, err

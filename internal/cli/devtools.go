@@ -141,7 +141,7 @@ func runDevTools(env *registry.Env, in registry.Input) (registry.Result, error) 
 	if err != nil {
 		return registry.Result{}, err
 	}
-	adbPort, err := adb.Port(rt.Legacy, rt.Getenv)
+	adbPort, err := adb.Port(rt.Getenv)
 	if err != nil {
 		return registry.Result{}, err
 	}

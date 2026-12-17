@@ -59,11 +59,7 @@ func flagLine(f Flag) string {
 func (r *Registry) HelpRoot() string {
 	prog := r.prog()
 	var b strings.Builder
-	if prog == LegacyProgram {
-		fmt.Fprintf(&b, "%s coordinates exclusive Android device slot leases with per-slot fencing.\n\n", prog)
-	} else {
-		fmt.Fprintf(&b, "%s coordinates exclusive Android and iOS device slot leases with per-slot fencing.\n\n", prog)
-	}
+	fmt.Fprintf(&b, "%s coordinates exclusive Android and iOS device slot leases with per-slot fencing.\n\n", prog)
 	fmt.Fprintf(&b, "Usage: %s [global flags] <command> [args]\n\nCommands:\n", prog)
 	done := map[string]bool{}
 	for _, v := range r.Verbs {
@@ -232,7 +228,7 @@ func nonNil(s []string) []string {
 
 // Schema is `<program> schema`: every verb, global flags, input kinds, and
 // stream contract. Keeps both `commands` (array) and `verbs` (map) plus
-// `slot_source` for adb-slot schema parity.
+// `slot_source`.
 type Schema struct {
 	Name            string                `json:"name"`
 	CLI             string                `json:"cli"`
@@ -253,34 +249,8 @@ type ErrorsSchema struct {
 	Errors    map[envelope.Code]envelope.CodeSummary `json:"errors"`
 }
 
-// LegacyExitClass matches adb-slot's published exit_codes object entry.
-type LegacyExitClass struct {
-	Name    string `json:"name"`
-	Meaning string `json:"meaning"`
-}
-
-// LegacyCodeSummary matches adb-slot's published errors map entry.
-type LegacyCodeSummary struct {
-	Exit      int  `json:"exit"`
-	Retryable bool `json:"retryable"`
-}
-
-// LegacyErrorsSchema is `adb-slot schema errors` (spec §8.1).
-type LegacyErrorsSchema struct {
-	ExitCodes map[string]LegacyExitClass          `json:"exit_codes"`
-	Errors    map[envelope.Code]LegacyCodeSummary `json:"errors"`
-}
-
-// LegacySchema is `adb-slot schema`, preserving adb-slot's top-level exit_codes
-// object and error map alongside the registry declarations.
-type LegacySchema struct {
-	Schema
-	ExitCodes map[string]LegacyExitClass          `json:"exit_codes"`
-	Errors    map[envelope.Code]LegacyCodeSummary `json:"errors"`
-}
-
 // SchemaAll describes the whole registry without touching config, state, or network.
-func (r *Registry) SchemaAll(version string) any {
+func (r *Registry) SchemaAll(version string) Schema {
 	prog := r.prog()
 	s := Schema{
 		Name:            prog,
@@ -305,22 +275,14 @@ func (r *Registry) SchemaAll(version string) any {
 		s.Commands = append(s.Commands, vs)
 		s.Verbs[v.ID()] = vs
 		if v.GroupDefault && len(v.Path) == 2 {
-			// Expose group default (e.g. "skill") directly in verbs map for adb-slot parity.
+			// Expose group default (e.g. "skill") directly in verbs map.
 			s.Verbs[v.Path[0]] = vs
-		}
-	}
-	if prog == LegacyProgram {
-		leg := LegacySchemaErrors()
-		return LegacySchema{
-			Schema:    s,
-			ExitCodes: leg.ExitCodes,
-			Errors:    leg.Errors,
 		}
 	}
 	return s
 }
 
-// SchemaErrors returns the native device-slot closed exit-code and error-code table.
+// SchemaErrors returns the closed exit-code and error-code table.
 func SchemaErrors() ErrorsSchema {
 	return ErrorsSchema{
 		ExitCodes: envelope.ExitClasses(),
@@ -329,51 +291,11 @@ func SchemaErrors() ErrorsSchema {
 	}
 }
 
-// LegacySchemaErrors returns the exact adb-slot exit map {0,1,2,4,5,6} and
-// legacy error-code map (spec §8.1).
-func LegacySchemaErrors() LegacyErrorsSchema {
-	exitMap := map[string]LegacyExitClass{
-		"0": {Name: "ok", Meaning: "Success, dry-run preview, or idempotent no-op"},
-		"1": {Name: "runtime", Meaning: "Runtime or adb failure"},
-		"2": {Name: "usage", Meaning: "Usage error, invalid input/config/duration, or missing confirmation"},
-		"4": {Name: "not_found", Meaning: "Slot serial or lease not found"},
-		"5": {Name: "conflict", Meaning: "Pool locked, no free slot, slot offline, already leased, or held by another"},
-		"6": {Name: "guard", Meaning: "Unattended guard refused --force release"},
-	}
-	legacyCodes := []envelope.Code{
-		envelope.CodeAdbUnavailable,
-		envelope.CodeInternal,
-		envelope.CodeInvalidInput,
-		envelope.CodeUsageError,
-		envelope.CodeConfirmationRequired,
-		envelope.CodeNotFound,
-		envelope.CodeResourceLocked,
-		envelope.CodeAlreadyLeased,
-		envelope.CodeNoFreeSlot,
-		envelope.CodeSlotOffline,
-		envelope.CodeHeldByOther,
-		envelope.CodeGuardRefused,
-	}
-	full := envelope.CodeMap()
-	errMap := make(map[envelope.Code]LegacyCodeSummary, len(legacyCodes))
-	for _, c := range legacyCodes {
-		info := full[c]
-		errMap[c] = LegacyCodeSummary{Exit: info.Exit, Retryable: info.Retryable}
-	}
-	return LegacyErrorsSchema{
-		ExitCodes: exitMap,
-		Errors:    errMap,
-	}
-}
-
 // SchemaOf describes one target: "errors", a verb id ("skill.install"), or a
 // group name (its verbs).
 func (r *Registry) SchemaOf(target string) (any, error) {
 	prog := r.prog()
 	if target == "errors" {
-		if prog == LegacyProgram {
-			return LegacySchemaErrors(), nil
-		}
 		return SchemaErrors(), nil
 	}
 	if v := r.Find(strings.Split(target, ".")...); v != nil {

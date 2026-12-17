@@ -56,13 +56,13 @@ func readFile(t *testing.T, p string) string {
 }
 
 // standaloneInstall is a temp "device-slot" reporting v0.1.0, next to an
-// adb-slot symlink as a release tarball installs it.
+// unrelated sibling symlink to verify upgrade does not disturb siblings.
 func standaloneInstall(t *testing.T) (dir, exe string) {
 	t.Helper()
 	dir = t.TempDir()
 	exe = filepath.Join(dir, "device-slot")
 	writeExec(t, exe, upgradetest.ScriptReporting("v0.1.0"))
-	if err := os.Symlink("device-slot", filepath.Join(dir, "adb-slot")); err != nil {
+	if err := os.Symlink("device-slot", filepath.Join(dir, "ds-link")); err != nil {
 		t.Fatal(err)
 	}
 	return dir, exe
@@ -134,8 +134,8 @@ func TestUpgradeReplacesStandaloneBinaryAfterVerification(t *testing.T) {
 	if fi, _ := os.Stat(exe); fi.Mode().Perm() != 0o755 {
 		t.Fatalf("replaced binary mode %v", fi.Mode().Perm())
 	}
-	if target, err := os.Readlink(filepath.Join(dir, "adb-slot")); err != nil || target != "device-slot" {
-		t.Fatalf("adb-slot symlink disturbed: %q %v", target, err)
+	if target, err := os.Readlink(filepath.Join(dir, "ds-link")); err != nil || target != "device-slot" {
+		t.Fatalf("sibling symlink disturbed: %q %v", target, err)
 	}
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 2 {
@@ -293,15 +293,8 @@ func TestUpgradeHomebrewWithoutBrewFailsWithNextAction(t *testing.T) {
 	}
 }
 
-func TestUpgradeIsNativeOnly(t *testing.T) {
-	code, out, _ := runWith(t, "adb-slot", []string{"upgrade", "--check"}, Process{})
-	if code != 2 {
-		t.Fatalf("adb-slot upgrade must be a usage error: code=%d out=%s", code, out)
-	}
-	if _, out, _ := runWith(t, "adb-slot", []string{"schema"}, Process{}); strings.Contains(out, `"upgrade"`) {
-		t.Fatal("adb-slot schema lists upgrade")
-	}
-	code, out, _ = runWith(t, "device-slot", []string{"upgrade"}, Process{})
+func TestUpgradeWithoutReleaseSourceFailsClosed(t *testing.T) {
+	code, out, _ := runWith(t, "device-slot", []string{"upgrade"}, Process{})
 	if d := decodeUpgrade(t, out); code != 1 || d.Error == nil || d.Error.Code != string(envelope.CodeInternal) {
 		t.Fatalf("upgrade without a release source must fail without dialing out: code=%d out=%s", code, out)
 	}

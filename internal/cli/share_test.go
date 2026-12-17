@@ -112,8 +112,7 @@ func TestShareDisabledByDefaultAndSchemaExclusion(t *testing.T) {
 		t.Fatalf("share_enabled=false got code=%d out=%s", code, out.String())
 	}
 
-	// 3. device-slot schema exposes "share" with ONLY --dry-run (no argv secret flags);
-	// adb-slot schema does NOT expose "share".
+	// 3. device-slot schema exposes "share" with ONLY --dry-run (no argv secret flags).
 	dsReg := BuildFor("device-slot")
 	shareVerb := dsReg.Find("share")
 	if shareVerb == nil {
@@ -121,9 +120,6 @@ func TestShareDisabledByDefaultAndSchemaExclusion(t *testing.T) {
 	}
 	if len(shareVerb.Flags) != 1 || shareVerb.Flags[0].Name != "dry-run" {
 		t.Fatalf("share flags = %+v, want only --dry-run (no argv secrets)", shareVerb.Flags)
-	}
-	if BuildFor("adb-slot").Find("share") != nil {
-		t.Fatal("adb-slot must not expose share verb")
 	}
 }
 

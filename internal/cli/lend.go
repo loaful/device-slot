@@ -232,7 +232,7 @@ func probeNonStandardLendADB(ctx context.Context, env *registry.Env, stateDir st
 	if guiErr == nil && filepath.Clean(guiPath) == shellPath {
 		return ""
 	}
-	guiPort, perr := adb.Port(env.Legacy, guiGetenv)
+	guiPort, perr := adb.Port(guiGetenv)
 	if perr != nil {
 		return ""
 	}
@@ -259,7 +259,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				"uninstalling the macOS click-to-lend applet requires macOS",
 			).WithNextAction(env.Program + " lend setup --help")
 		}
-		stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+		stateDir, err := StateDir(env.Getenv, env.Home)
 		if err != nil {
 			return registry.Result{}, err
 		}
@@ -401,7 +401,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		maxTTLSec = int(dur / time.Second)
 	}
 
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -715,7 +715,7 @@ func inspectLendADBHealth(ctx context.Context, env *registry.Env, stateDir strin
 		health.Error = err.Error()
 	} else {
 		health.ResolvedPath = adbPath
-		adbPort, perr := adb.Port(env.Legacy, env.Getenv)
+		adbPort, perr := adb.Port(env.Getenv)
 		if perr != nil {
 			health.Error = perr.Error()
 		} else if devs, derr := discoverLendPhysicalAndroidDevices(ctx, env, cfg, adbPort); derr != nil {
@@ -732,7 +732,7 @@ func inspectLendADBHealth(ctx context.Context, env *registry.Env, stateDir strin
 		guiAvail := false
 		guiGetenv := guiEnvLookup(stateDir, env.Home)
 		guiClient := guiADBClientFor(env, stateDir)
-		guiPort, gperr := adb.Port(env.Legacy, guiGetenv)
+		guiPort, gperr := adb.Port(guiGetenv)
 		if gperr != nil {
 			health.GUIError = gperr.Error()
 		} else {
@@ -866,7 +866,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		}
 	}
 
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -874,7 +874,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	if err != nil {
 		return registry.Result{}, err
 	}
-	adbPort, err := adb.Port(env.Legacy, env.Getenv)
+	adbPort, err := adb.Port(env.Getenv)
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -1233,7 +1233,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			WithNextAction(env.Program + " lend status")
 	}
 
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -1439,7 +1439,7 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 	hasFence := in.Given("fence")
 	fenceFilter := in.Uint64("fence")
 
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}

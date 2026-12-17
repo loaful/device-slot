@@ -519,8 +519,8 @@ func TestLeaseIDFromBorrowSocketPath(t *testing.T) {
 }
 
 // F11: `screen ui --socket <borrow screen.sock>` without --lease, --serial/--slot,
-// or DEVICE_SLOT_LEASE/ADB_SLOT_LEASE env vars must prove and bind the same
-// borrow lease (countdown + release) via bctl as passing --lease.
+// or DEVICE_SLOT_LEASE env var must prove and bind the same borrow lease
+// (countdown + release) via bctl as passing --lease.
 func TestScreenUIBindsBorrowLeaseFromSocketPathAlone(t *testing.T) {
 	stateDir, err := os.MkdirTemp("/tmp", "ds-brwst-")
 	if err != nil {
@@ -544,7 +544,7 @@ func TestScreenUIBindsBorrowLeaseFromSocketPathAlone(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	// Clean environment: only DEVICE_SLOT_STATE_DIR, no DEVICE_SLOT_LEASE / ADB_SLOT_LEASE.
+	// Clean environment: only DEVICE_SLOT_STATE_DIR, no DEVICE_SLOT_LEASE.
 	cleanEnv := map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}
 
 	// First inspect the --lease baseline on the same borrow hold.
@@ -721,28 +721,6 @@ func TestScreenUIBorrowSocketAlonePreservesViewAndSecurityChecks(t *testing.T) {
 		c := newUIClient(t, ui.doc.Data)
 		if st := c.state(); st.Lease != nil {
 			t.Fatalf("state bound lease despite malformed DEVICE_SLOT_LEASE: %+v", st.Lease)
-		}
-		sock.stop()
-		if got := ui.wait(t); got != 0 {
-			t.Fatalf("screen ui exit %d", got)
-		}
-	})
-
-	t.Run("malformed ADB_SLOT_LEASE fails closed instead of falling back", func(t *testing.T) {
-		stateDir, err := os.MkdirTemp("/tmp", "ds-brwma-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
-		sock := startBorrowLayoutScreenSock(t, "sl-brwmal2", screen.RightsInteract)
-		startBorrowHoldStub(t, stateDir, "sl-brwmal2", sock.path, func() bool { return true })
-
-		ui := runScreenUIWithEnv(t, stateDir, map[string]string{
-			"DEVICE_SLOT_STATE_DIR": stateDir,
-			"ADB_SLOT_LEASE":        "bad/id",
-		}, "--socket", sock.path)
-		if ui.doc.Data.Lease != nil {
-			t.Fatalf("bound borrow lease despite malformed ADB_SLOT_LEASE: %+v", ui.doc.Data.Lease)
 		}
 		sock.stop()
 		if got := ui.wait(t); got != 0 {

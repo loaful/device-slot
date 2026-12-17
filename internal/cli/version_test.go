@@ -38,7 +38,7 @@ func runWith(t *testing.T, argv0 string, args []string, p Process) (int, string,
 	p.Home, p.Cwd = "/nonexistent", t.TempDir()
 	p.Now = func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) }
 	p.Streams = envelope.Streams{Out: &out, Err: &errBuf}
-	code := Execute(BuildFor(ProgramFromArgv0(argv0)), p)
+	code := Execute(Build(), p)
 	return code, out.String(), errBuf.String()
 }
 
@@ -173,17 +173,8 @@ func TestVersionCheckWithoutReleaseSourceNeverDialsOut(t *testing.T) {
 	}
 }
 
-func TestLegacyVersionHasNoCheckFlag(t *testing.T) {
-	var hits atomic.Int32
-	code, out, _ := runWith(t, "adb-slot", []string{"version", "--check"}, Process{Releases: releaseFeed(t, "v9.9.9", &hits)})
-	if code != 2 || hits.Load() != 0 {
-		t.Fatalf("adb-slot version --check must be a usage error with no request: code=%d hits=%d out=%s", code, hits.Load(), out)
-	}
-	code, out, _ = runWith(t, "adb-slot", []string{"schema", "version"}, Process{})
-	if code != 0 || strings.Contains(out, `"check"`) {
-		t.Fatalf("adb-slot schema version must not list --check: %s", out)
-	}
-	code, out, _ = runWith(t, "device-slot", []string{"schema", "version"}, Process{})
+func TestVersionSchemaListsCheckFlag(t *testing.T) {
+	code, out, _ := runWith(t, "device-slot", []string{"schema", "version"}, Process{})
 	if code != 0 || !strings.Contains(out, `"name":"check"`) {
 		t.Fatalf("device-slot schema version must list --check: %s", out)
 	}

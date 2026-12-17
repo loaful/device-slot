@@ -829,7 +829,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	var stateDir string
 	if hold || !grantStdin {
-		stateDir, err = StateDir(env.Legacy, env.Getenv, env.Home)
+		stateDir, err = StateDir(env.Getenv, env.Home)
 		if err != nil {
 			return registry.Result{}, err
 		}
@@ -1558,7 +1558,7 @@ func runBorrowRelease(env *registry.Env, in registry.Input) (registry.Result, er
 	if why := sanitize.Check(sanitize.ID, leaseID); why != "" {
 		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "lease %q %s", leaseID, why)
 	}
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
 	}
