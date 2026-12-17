@@ -18,15 +18,22 @@ for device latency. The consented physical-device run is
     contains S1 at `3e733ef` and S2 at `5ac7401`):
     `DEVICE_SLOT_HARNESS_LONG=1 DEVICE_SLOT_HARNESS_REPORT=<file> go test -race -count=1 -v -run TestHarness ./internal/cli`.
     It ran the 30 cold starts per TTFF row, 10 runs of each failover and
-    governor row, 3 pipeline runs of 300 paired taps each (~300 s windows),
+    governor row, 3 pipeline runs per row in 30 s windows (the default;
+    `DEVICE_SLOT_HARNESS_WINDOW` was not set): 300 taps sent one per 100 ms,
+    298-300 of them seen, on B1/L0p/X1p, and 120 taps one per 250 ms on B2,
     R1 x1000, and 3 runs of each wire row.
+  - The pipeline rows measure at `screen.sock` (the harness's reader is the
+    local socket client; tap-to-presented is the marker's first frame read
+    there), not at a browser's presentation. Browser presentation is gated
+    separately by `npm --prefix tests/screen-browser test` (Chromium e2e)
+    and, on a real device, by the field runbook.
   - **tip**: the rows that changed after long-A, at the commit named in
     each table: the U1b2open release fix `0b67c7f`, the glitch margin
     `554c5b5`, and the broker channel meter `0532a96` and later.
 - est9 waived the multi-hour reruns after the post-long-A fixes (operator
   hub:140, 2026-12-17). So these spec §13 measurement rules did not run in
   Goal 03:
-  - 3 seeded 600 s runs per profile. The pipeline rows ran ~300 s windows.
+  - 3 seeded 600 s runs per profile. The pipeline rows ran 30 s windows.
   - The 600 s P1a/P1b harness soak. Goal 02's soak stands,
     `docs/evidence/v090-02-failover.md` "D1-D3, U1, P1a, P1b".
   - A rerun of long-A on the tip.
@@ -65,7 +72,7 @@ cd ../.. && bash docs/models/run.sh
 | U1 | upgrade after qualification; glitch ≤250 ms | closed gate: 10/10 refused `cross_tier`; U1open: 10/10 upgraded, measured gaps 53-92; U1b2open (B2 at the governor): deferred 30/30 at tip | PASS | long-A, tip `0b67c7f` |
 | P1a | 0 switches over 600 s | not rerun in Goal 03 (waived); Goal 02 soak: 0 | PASS (Goal 02) | Goal 02 |
 | P1b | ≤2 non-outage commits in any 600 s | not rerun in Goal 03 (waived); Goal 02 soak within the ledger | PASS (Goal 02) | Goal 02 |
-| B1 | p95 tiers 120/250/450; last-minute p95 within one refresh of the first; 0 freezes; p95 gap ≤100/150 | LAN: tap p95 56.7-57.7 (first/last third 57.9/25.2), gap p95 18.1, 0 freezes, 32 MiB upload 5.5 s; relay: tap p95 148-167, gap p95 58.1, 0 freezes, upload 30.1-30.8 s | PASS for ~300 s windows; the 10 min window did not run (waived) | long-A |
+| B1 | p95 tiers 120/250/450; last-minute p95 within one refresh of the first; 0 freezes; p95 gap ≤100/150 | at `screen.sock`, 30 s windows: LAN: tap p95 56.7-57.7 (first/last third 57.9/25.2), gap p95 18.1, 0 freezes, 32 MiB upload 5.5 s; relay: tap p95 148-167, gap p95 58.1, 0 freezes, upload 30.1-30.8 s | PASS on the harness assertions (tiers, freezes, gaps, first/last-third drift); the 10 min window and its last-minute drift are unverified (not run, waived); browser presentation under load unverified until the field run | long-A |
 | B2 | no unbounded queue; credit issuer not floored at 250 ms; deferred cuts counted | the gated B2 rows pass (bounded host queue, proxy credit issuer); B2r1 (1 Mbps) and B2r4 (4 Mbps) report the picture they can carry; U1b2open defers and counts the cut 30/30 | PASS; B2r1 picture figures listed | long-A, tip |
 | R1 | click→access ≤500 ms (max); 0 post-barrier deliveries, writes or admissions | 1000 runs (5 entries x 0%/100% loss, 100 each): max 57.8 (p95 19.3 / 19.8); 0 post-barrier events; every entry hit its boundary 100/100 | PASS; 1 positive-control miss (see Misses) | long-A |
 | S1 | fail closed; never a reachability fallback | the Goal 01 S1 cases (wrong pins, tampered transcript, replay/reorder, cross-attempt splice, mixed versions) pass at the tip | PASS | tip |
@@ -76,7 +83,7 @@ cd ../.. && bash docs/models/run.sh
 Accepting any of these as a known exception is est9's call.
 
 1. **The 600 s measurement rule did not run in Goal 03.** The rule asks for
-   3 seeded 600 s runs per profile; the pipeline rows ran ~300 s windows,
+   3 seeded 600 s runs per profile; the pipeline rows ran 30 s windows,
    and the B1 10 min window and the P1 soak were not rerun. est9 waived the
    reruns (hub:140).
 2. **Recovery holds more broker channels than §14's figures.** During a

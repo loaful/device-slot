@@ -80,10 +80,16 @@ IDLE_S=60 TAPS=30 TAP_MS=1000 node scripts/field-probe.mjs > /tmp/field-row.json
   `document.addEventListener("click", (e) => console.log("click_at_ms", Math.round(performance.timeOrigin + e.timeStamp)), true)`.
 - TTFF = `first_frame_at_ms` (Caller) − `click_at_ms` (Provider) − (Caller
   offset − Provider offset).
+- No picture within `FIRST_FRAME_TIMEOUT_MS` (default 60 s) of the page
+  opening prints `first_frame_at_ms: null` with a `miss` and exits 1: record
+  the row's TTFF as a miss.
 - `taps`: n sent, measured, timeouts (each a miss), p50/p95/max
   tap-to-presented in ms. `gaps`: p95 and max between consecutive presented
   frames from the first one on, and freezes over 1 s. `gaps_during_taps`: the
-  same over the tap window only.
+  same plus freezes over the tap window only, whose wall-clock bounds are
+  `tap_window`. `echo` (with `ECHOES=n`): screen echo round trips in ms.
+- `HOLD=1` waits for Enter after the idle watch, so a load (B1's upload) can
+  start before the first tap.
 
 ## 3. Rows
 
@@ -94,8 +100,8 @@ p95 and max for every latency, and count each timeout as a miss.
 |---|---|---|---|
 | L0 | Both Macs on the same LAN, `--transport auto` (expect `direct_lan`). The probe with `IDLE_S=60 TAPS=30` | TTFF, `taps`, `gaps`, freezes | TTFF ≤1.5 s; p95 ≤120 ms; gap p95 ≤100 ms; 0 freezes |
 | X1 | Caller on another network, `--transport auto` (expect `direct_p2p`, or `turn_udp` if the owner configured TURN). The probe with `IDLE_S=10 TAPS=30` | committed path, TTFF, `taps` | direct commit; TTFF ≤3.5 s; p95 ≤250 ms |
-| X2 | Same networks, `--transport relay`. The probe with `IDLE_S=10 TAPS=30`; then `window.__dsScreen.measureEcho()` ten times in the page console | TTFF, `taps`, echo RTT | relay; TTFF ≤4.5 s; p95 ≤450 ms |
-| B1 | L0 setup. Start `adb push <32 MiB file> /data/local/tmp/` over the lease's `ADB_SERVER_SOCKET`, then the probe with `IDLE_S=0 TAPS=30` | `taps` and `gaps_during_taps` during the upload, upload time, freezes | p95 ≤120 ms (LAN) / ≤450 ms (relay); 0 freezes |
+| X2 | Same networks, `--transport relay`. The probe with `IDLE_S=10 TAPS=30 ECHOES=10` | TTFF, `taps`, `echo` | relay; TTFF ≤4.5 s; p95 ≤450 ms |
+| B1 | L0 setup. The probe with `IDLE_S=10 TAPS=30 HOLD=1`, opened before Grant as usual. When it prints `armed`, start `adb push <32 MiB file> /data/local/tmp/` over the lease's `ADB_SERVER_SOCKET` in another terminal, note its start time, and press Enter in the probe's terminal. If the upload ends before `tap_window.end_ms`, use a larger file and repeat | `taps`, `gaps_during_taps` (p95, max, `freezes_over_1s`), upload start and end against `tap_window` | p95 ≤120 ms (LAN) / ≤450 ms (relay); 0 freezes during the taps |
 | D1 | X1 setup. In Network Link Conditioner on the Caller Mac, add 25% loss, or +250 ms RTT, for 10 s, then remove it | `borrow_path` events on stderr (`refused`/`deferred`/`switched`, reason), picture continuity | degrade decision ≤5 s; the shipped cross-tier gate is closed, so expect one `refused` `cross_tier` with the current path still serving |
 | F1 | X1 setup with a streaming `adb logcat` running. Turn the Caller's Wi-Fi off for 5 s, then 15 s, then on | time from Wi-Fi on to a fresh picture and a working tap; `RecordStatus` on the page (`reconnecting` → `live`); `adb shell true` right after | lease alive; Live ≤3 s (direct) / ≤4 s (relay); the running `logcat` ends with EOF (no replay) and the next `adb shell` works |
 | R1 | Any row. Click Stop on the Provider's lend page while tapping | Caller `borrow_ended` cause `owner_revoked`; on the device, no touches after the Stop (the marker app's counter) | access ends ≤500 ms after the click; 0 later device writes |
@@ -104,12 +110,15 @@ p95 and max for every latency, and count each timeout as a miss.
 **W1 accounting.** ScreenBudget is the Host's per-lease ceiling, so read one
 side only: the Provider's `<state>/lend/history.jsonl` (its last line's
 `close_report`). Do not add the Caller's figures; they count the same records
-from the other end. The Host's charged frames are `screen_tx_frames +
-screen_rx_frames` (video out, input and credits in). `screen_tx_bytes +
-screen_rx_bytes` are payload bytes; the budget charges wire bytes, which add
-the record framing and AEAD overhead, so the byte projection is a lower bound.
-Project frames and bytes per 2 h as `value × 7200 / (duration_ms / 1000)` and
-report whichever cap runs out first. The Caller's own record of the same lease
+from the other end. `screen_tx_frames + screen_rx_frames` (video out, input
+and credits in) count the Host screen lane's frames; `screen_tx_bytes +
+screen_rx_bytes` its payload bytes. The budget also charges the relay
+handshake (at least 3 frames / 1 KiB), the record framing and AEAD overhead,
+and frames admitted before a failed write, and it keeps a 2-frame / 4 KiB
+reserve, so both projections are lower bounds and the lifetime an upper
+bound. Project frames and bytes per 2 h as `value × 7200 / (duration_ms /
+1000)` plus 5 frames / 5 KiB, and report whichever cap runs out first, as a
+bound. The Caller's own record of the same lease
 is the `close_report` inside the `borrow_ended` event on its stderr; keep it
 for the cause and path, not for the budget.
 
