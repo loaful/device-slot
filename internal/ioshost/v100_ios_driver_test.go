@@ -1215,3 +1215,181 @@ exit 0
 		}
 	})
 }
+
+// TestS31StartupStopRaceAndPermitsBeforeShutdown verifies S3-1 Round 2:
+//   - Concurrent Gate.Revoke overlapping Driver.OpenDevice (RequiresBoot=true)
+//     is race-free under -race because bootDone/bootedByLease are immutable
+//     before sink registration;
+//   - Post-barrier ShutdownSimulator NEVER runs while an admitted Gate writer
+//     permit is still held inside Gate.Revoke, running only in WaitCleanup
+//     strictly after the complete access barrier.
+func TestS31StartupStopRaceAndPermitsBeforeShutdown(t *testing.T) {
+	const (
+		simUDID = "DDDDDDDD-1111-2222-3333-444455556666"
+		simSet  = "/tmp/ds-s31r2-simset"
+	)
+
+	t.Run("concurrent_gate_revoke_during_open_device_race_free", func(t *testing.T) {
+		tmp := shortTempDir(t, "ds-s31r2a-")
+		fakeXcrun := filepath.Join(tmp, "xcrun")
+		script := `#!/bin/sh
+set -eu
+tool="$1"; shift
+if [ "$tool" = "simctl" ]; then
+  shift; shift
+  sub="$1"; shift
+  case "$sub" in
+    bootstatus)
+      echo "Booting"
+      sleep 0.05
+      echo "Finished"
+      exit 0
+      ;;
+    shutdown)
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+`
+		if err := os.WriteFile(fakeXcrun, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := ioshost.Driver{
+			Ops:       ios.Runner{Environ: []string{"PATH=/usr/bin:/bin"}},
+			XcrunPath: fakeXcrun,
+		}
+		tk := &tunnel.Ticket{
+			LeaseID:    "sl-race-open",
+			Serial:     simUDID,
+			Platform:   tunnel.PlatformIOS,
+			DeviceKind: tunnel.DeviceKindSimulator,
+			Fence:      1,
+		}
+		for i := 0; i < 20; i++ {
+			g := session.NewGate(nil)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = g.Revoke(envelope.CodePreempted)
+			}()
+			dev, err := drv.OpenDevice(hostcap.DeviceSpec{
+				Ticket:       tk,
+				DeviceSet:    simSet,
+				RequiresBoot: true,
+				Gate:         g,
+			})
+			wg.Wait()
+			if err == nil && dev != nil {
+				dev.WaitCleanup()
+				_ = dev.Close()
+			}
+		}
+	})
+
+	t.Run("shutdown_waits_until_all_gate_writer_permits_released", func(t *testing.T) {
+		tmp := shortTempDir(t, "ds-s31r2b-")
+		shutMarker := filepath.Join(tmp, "shutdown.ran")
+		fakeXcrun := filepath.Join(tmp, "xcrun")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+tool="$1"; shift
+if [ "$tool" = "simctl" ]; then
+  shift; shift
+  sub="$1"; shift
+  case "$sub" in
+    bootstatus)
+      echo "Finished"
+      exit 0
+      ;;
+    shutdown)
+      touch %q
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+`, shutMarker)
+		if err := os.WriteFile(fakeXcrun, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		g := session.NewGate(nil)
+		bootReady := make(chan struct{}, 1)
+		drv := ioshost.Driver{
+			Ops:       ios.Runner{Environ: []string{"PATH=/usr/bin:/bin"}},
+			XcrunPath: fakeXcrun,
+		}
+		dev, err := drv.OpenDevice(hostcap.DeviceSpec{
+			Ticket: &tunnel.Ticket{
+				LeaseID:    "sl-permit-order",
+				Serial:     simUDID,
+				Platform:   tunnel.PlatformIOS,
+				DeviceKind: tunnel.DeviceKindSimulator,
+				Fence:      1,
+			},
+			DeviceSet:    simSet,
+			RequiresBoot: true,
+			Gate:         g,
+			OnBootPhase: func(p string) {
+				if p == "ready" {
+					select {
+					case bootReady <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenDevice: %v", err)
+		}
+		select {
+		case <-bootReady:
+		case <-time.After(5 * time.Second):
+			t.Fatal("boot did not reach ready")
+		}
+
+		// Hold an admitted writer permit while Gate.Revoke runs!
+		permit, err := g.Acquire()
+		if err != nil {
+			t.Fatalf("g.Acquire: %v", err)
+		}
+		revokeDone := make(chan error, 1)
+		go func() {
+			revokeDone <- g.Revoke(envelope.CodePreempted)
+		}()
+
+		// Wait for device.Revoke to finish inside Gate.Revoke, while Gate.Revoke
+		// is still blocked waiting on `permit`.
+		select {
+		case <-dev.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("device.Revoke did not fire")
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		// ShutdownSimulator MUST NOT have started while permit is still held!
+		if _, err := os.Stat(shutMarker); err == nil {
+			permit.Release()
+			t.Fatal("ShutdownSimulator ran BEFORE Gate writer permit was released")
+		}
+		select {
+		case err := <-revokeDone:
+			t.Fatalf("Gate.Revoke returned while writer permit was still held: %v", err)
+		default:
+		}
+
+		// Release writer permit -> Gate.Revoke finishes -> WaitCleanup runs ShutdownSimulator.
+		permit.Release()
+		if err := <-revokeDone; err != nil {
+			t.Fatalf("Gate.Revoke: %v", err)
+		}
+		dev.WaitCleanup()
+		if _, err := os.Stat(shutMarker); err != nil {
+			t.Fatalf("ShutdownSimulator did not run in WaitCleanup: %v", err)
+		}
+		if err := dev.Close(); err != nil {
+			t.Fatalf("dev.Close: %v", err)
+		}
+	})
+}

@@ -43,15 +43,16 @@ type device struct {
 	revoked        bool
 	revokeReason   envelope.Code
 	done           chan struct{}
+	gate           *session.Gate
 	registeredGate map[*session.Gate]bool
 
 	cleanupOnce    sync.Once
-	cleanupDone    chan struct{}
 	cleanupPending atomic.Bool
 	cleanupErrMu   sync.Mutex
 	cleanupErr     error
 
 	bootedByLease bool
+	bootAttempted atomic.Bool
 	bootDone      chan struct{}
 	bootMu        sync.Mutex
 	bootPhase     string
@@ -107,6 +108,24 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		return nil, envelope.New(envelope.CodeInternal, "chmod iOS staging dir: %v", err)
 	}
 
+	willBoot := target.IsSimulator && spec.RequiresBoot
+	var permit session.Permit
+	if willBoot && spec.Gate != nil {
+		p, perr := spec.Gate.Acquire()
+		if perr != nil {
+			_ = os.RemoveAll(stagingDir)
+			return nil, perr
+		}
+		permit = p
+	}
+
+	var bootDone chan struct{}
+	initPhase := "ready"
+	if willBoot {
+		bootDone = make(chan struct{})
+		initPhase = "starting"
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	dev := &device{
 		ops:            ops,
@@ -120,37 +139,40 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		ctx:            ctx,
 		cancel:         cancel,
 		done:           make(chan struct{}),
-		cleanupDone:    make(chan struct{}),
+		gate:           spec.Gate,
 		registeredGate: map[*session.Gate]bool{},
-		bootPhase:      "ready",
+		bootedByLease:  willBoot,
+		bootDone:       bootDone,
+		bootPhase:      initPhase,
 	}
 
 	if spec.Gate != nil {
 		if err := dev.registerGateSink(spec.Gate); err != nil {
-			_ = dev.Close()
+			permit.Release()
+			if dev.bootDone != nil {
+				close(dev.bootDone)
+			}
+			cancel()
+			_ = os.RemoveAll(stagingDir)
 			return nil, err
 		}
 	}
 
 	// Shutdown iOS simulators boot on Grant under the lease gate (spec §2.2, §4.2).
-	if target.IsSimulator && spec.RequiresBoot {
-		dev.bootedByLease = true
-		dev.bootDone = make(chan struct{})
-		dev.bootPhase = "starting"
-
-		var permit session.Permit
-		if spec.Gate != nil {
-			p, perr := spec.Gate.Acquire()
-			if perr != nil {
-				close(dev.bootDone)
-				_ = dev.Close()
-				return nil, perr
-			}
-			permit = p
-		}
+	// bootedByLease and bootDone are immutable before registerGateSink so a
+	// concurrent Stop never races initialization.
+	if willBoot {
 		go func() {
 			defer permit.Release()
 			defer close(dev.bootDone)
+			if dev.tracker.Stopped() || dev.ctx.Err() != nil {
+				dev.bootMu.Lock()
+				dev.bootErr = dev.CheckActive()
+				dev.bootPhase = "failed"
+				dev.bootMu.Unlock()
+				return
+			}
+			dev.bootAttempted.Store(true)
 			onPhase := func(phase string) {
 				dev.bootMu.Lock()
 				dev.bootPhase = phase
@@ -245,8 +267,9 @@ func (d *device) CheckActive() error {
 // process group (-pgid), and joins cmd.Wait() for every started child BEFORE
 // returning (v1.0.0 spec §4.2, Owner Stop <= 500 ms). Post-barrier inert
 // housekeeping (staging dir removal and simulator shutdown if booted by this
-// lease) is launched asynchronously outside the access barrier and joined by
-// WaitCleanup before the pool lease is released.
+// lease) is NEVER started inside Revoke so no housekeeping runs while Gate
+// writer permits are still draining; WaitCleanup owns running and joining it
+// strictly after the complete access barrier and before pool lease release.
 func (d *device) Revoke(reason envelope.Code) error {
 	d.mu.Lock()
 	first := !d.revoked
@@ -261,44 +284,39 @@ func (d *device) Revoke(reason envelope.Code) error {
 	if first {
 		close(d.done)
 	}
-	d.startCleanup()
 	return err
 }
 
 // Done is closed when Revoke completes.
 func (d *device) Done() <-chan struct{} { return d.done }
 
-func (d *device) startCleanup() {
-	d.cleanupOnce.Do(func() {
-		go func() {
-			defer close(d.cleanupDone)
-			if d.bootDone != nil {
-				<-d.bootDone
-			}
-			if d.stagingDir != "" {
-				_ = os.RemoveAll(d.stagingDir)
-			}
-			if d.bootedByLease && d.target.IsSimulator {
-				shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				err := d.ops.ShutdownSimulator(shutCtx, d.xcrunPath, d.target.DeviceSet, d.target.UDID)
-				cancel()
-				if err != nil {
-					d.cleanupPending.Store(true)
-					d.cleanupErrMu.Lock()
-					d.cleanupErr = err
-					d.cleanupErrMu.Unlock()
-				}
-			}
-		}()
-	})
-}
-
-// WaitCleanup joins the post-barrier housekeeping goroutine (boot goroutine
-// drain, staging dir removal, and simulator shutdown when booted by this lease)
+// WaitCleanup runs and joins post-barrier housekeeping (waiting for the full
+// Gate barrier if stopped, draining the boot goroutine, removing the staging
+// directory, and shutting down the simulator when this lease attempted boot)
 // BEFORE the host worker releases or reuses the pool slot.
 func (d *device) WaitCleanup() {
-	d.startCleanup()
-	<-d.cleanupDone
+	d.cleanupOnce.Do(func() {
+		if d.gate != nil && d.gate.Stopped() {
+			<-d.gate.Done()
+		}
+		if d.bootDone != nil {
+			<-d.bootDone
+		}
+		if d.stagingDir != "" {
+			_ = os.RemoveAll(d.stagingDir)
+		}
+		if d.bootedByLease && d.bootAttempted.Load() && d.target.IsSimulator {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			err := d.ops.ShutdownSimulator(shutCtx, d.xcrunPath, d.target.DeviceSet, d.target.UDID)
+			cancel()
+			if err != nil {
+				d.cleanupPending.Store(true)
+				d.cleanupErrMu.Lock()
+				d.cleanupErr = err
+				d.cleanupErrMu.Unlock()
+			}
+		}
+	})
 }
 
 // CleanupPending reports whether post-barrier device cleanup (such as shutting

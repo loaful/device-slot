@@ -120,3 +120,52 @@ func TestGovernanceCtlMessagesValidate(t *testing.T) {
 		}
 	}
 }
+
+// TestBootPhaseEarlyBufferRetainsTerminalAfterNineMessages verifies S3-5 Round 2:
+// when >8 alternating boot_phase ctl notes arrive before the Caller installs a
+// note handler, the bounded buffer retains the initial phase and MUST retain
+// the terminal ready/failed state instead of dropping it.
+func TestBootPhaseEarlyBufferRetainsTerminalAfterNineMessages(t *testing.T) {
+	p := buildPairedDirectSession(t, pairOpts{}, pairOpts{})
+	caller, host := p.rs.session, p.hs.session
+	defer caller.Close()
+	defer host.Close()
+
+	seq := []string{
+		BootPhaseStarting,
+		BootPhaseBooting,
+		BootPhaseMigration,
+		BootPhaseBooting,
+		BootPhaseMigration,
+		BootPhaseBooting,
+		BootPhaseMigration,
+		BootPhaseBooting,
+		BootPhaseReady,
+	}
+	for _, ph := range seq {
+		host.SendBootPhase(ph)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Flush ctl ordering via paired Echo before attaching Caller note handler.
+	if _, err := caller.Echo(ctx); err != nil {
+		t.Fatalf("Echo: %v", err)
+	}
+
+	var got []string
+	caller.SetNoteHandler(func(n Note) {
+		if n.Type == CtlTypeBootPhase {
+			got = append(got, n.BootPhase)
+		}
+	})
+	if len(got) == 0 || len(got) > maxPendingBootNotes {
+		t.Fatalf("drained boot_phase len = %d (%v), want 1..%d", len(got), got, maxPendingBootNotes)
+	}
+	if got[0] != BootPhaseStarting {
+		t.Fatalf("first drained phase = %q (%v), want %q", got[0], got, BootPhaseStarting)
+	}
+	if got[len(got)-1] != BootPhaseReady {
+		t.Fatalf("last drained phase = %q (%v), want %q (terminal state dropped)", got[len(got)-1], got, BootPhaseReady)
+	}
+}

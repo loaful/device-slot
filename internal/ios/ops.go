@@ -1152,7 +1152,7 @@ func (r Runner) PushFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 		if dir != "." && dir != "" {
 			tmpRel = path.Join(dir, tmpRel)
 		}
-		f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return 0, envelope.New(envelope.CodeInvalidInput, "create temporary file in app data container failed")
 		}
@@ -1163,14 +1163,47 @@ func (r Runner) PushFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 			}
 		}()
 		n, cerr := io.Copy(f, io.LimitReader(src, maxBytes+1))
-		closeErr := f.Close()
 		if cerr != nil {
+			_ = f.Close()
 			return n, envelope.New(envelope.CodeInternal, "write file into app data container failed")
 		}
 		if n > maxBytes {
+			_ = f.Close()
 			return n, envelope.New(envelope.CodeInvalidInput, "pushed file exceeds %d byte cap", maxBytes)
 		}
-		if closeErr != nil {
+		if tracker != nil && tracker.Stopped() {
+			_ = f.Close()
+			return n, envelope.New(envelope.CodePreempted, "access revoked")
+		}
+		// Keep staged payload strictly 0600 during upload; on publication
+		// preserve an existing target's permissions inside os.Root and apply
+		// kernel umask (0666 &^ umask) for newly created files.
+		targetPerm := os.FileMode(0o600)
+		if existing, stErr := root.Stat(cleanRel); stErr == nil {
+			targetPerm = existing.Mode().Perm()
+		} else if errors.Is(stErr, os.ErrNotExist) {
+			var probeRnd [8]byte
+			if _, rerr := rand.Read(probeRnd[:]); rerr == nil {
+				probeRel := ".ds-mode-" + hex.EncodeToString(probeRnd[:])
+				if dir != "." && dir != "" {
+					probeRel = path.Join(dir, probeRel)
+				}
+				if pf, perr := root.OpenFile(probeRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666); perr == nil {
+					if pst, pserr := pf.Stat(); pserr == nil {
+						targetPerm = pst.Mode().Perm()
+					}
+					_ = pf.Close()
+					_ = root.Remove(probeRel)
+				}
+			}
+		}
+		if targetPerm != 0o600 {
+			if chErr := f.Chmod(targetPerm); chErr != nil {
+				_ = f.Close()
+				return n, envelope.New(envelope.CodeInternal, "set pushed file mode failed")
+			}
+		}
+		if closeErr := f.Close(); closeErr != nil {
 			return n, envelope.New(envelope.CodeInternal, "close pushed file failed")
 		}
 		if tracker != nil && tracker.Stopped() {

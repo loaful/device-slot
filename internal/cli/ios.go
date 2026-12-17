@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -555,11 +557,6 @@ func runIOSLogs(env *registry.Env, in registry.Input) (registry.Result, error) {
 			return registry.Result{}, envelope.New(envelope.CodeInternal, "create temporary logs output near %s: %v", outPath, ferr)
 		}
 		tmpPath = f.Name()
-		if cerr := f.Chmod(0o600); cerr != nil {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod temporary logs output: %v", cerr)
-		}
 		tmpFile = f
 		dst = f
 	}
@@ -580,9 +577,9 @@ func runIOSLogs(env *registry.Env, in registry.Input) (registry.Result, error) {
 			_ = os.Remove(tmpPath)
 			return registry.Result{}, envelope.New(envelope.CodeInternal, "close temporary logs output: %v", cerr)
 		}
-		if rerr := os.Rename(tmpPath, outPath); rerr != nil {
+		if rerr := publishPrivateTempFile(tmpPath, outPath, 0o600); rerr != nil {
 			_ = os.Remove(tmpPath)
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "move logs output into %s: %v", outPath, rerr)
+			return registry.Result{}, rerr
 		}
 		return ok(map[string]any{"op": ioscap.OpLogs, "bundle_id": bundleID, "out": outFlag})
 	}
@@ -674,11 +671,6 @@ func runIOSPull(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, envelope.New(envelope.CodeInternal, "create temporary pull destination near %s: %v", localPath, err)
 	}
 	tmpPath := tmpFile.Name()
-	if err := tmpFile.Chmod(0o644); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod temporary pull destination: %v", err)
-	}
 	ctx, cancel := iosOpContext()
 	defer cancel()
 	n, perr := ioscap.NewLocalClient(sock).Pull(ctx, bundleID, relPath, tmpFile)
@@ -691,9 +683,9 @@ func runIOSPull(env *registry.Env, in registry.Input) (registry.Result, error) {
 		_ = os.Remove(tmpPath)
 		return registry.Result{}, envelope.New(envelope.CodeInternal, "close temporary pull destination: %v", cerr)
 	}
-	if err := os.Rename(tmpPath, localPath); err != nil {
+	if err := publishPrivateTempFile(tmpPath, localPath, 0o666); err != nil {
 		_ = os.Remove(tmpPath)
-		return registry.Result{}, envelope.New(envelope.CodeInternal, "move pulled file into %s: %v", localPath, err)
+		return registry.Result{}, err
 	}
 	return ok(map[string]any{
 		"op":          ioscap.OpPull,
@@ -702,6 +694,60 @@ func runIOSPull(env *registry.Env, in registry.Input) (registry.Result, error) {
 		"local_path":  localPath,
 		"bytes":       n,
 	})
+}
+
+// publishPrivateTempFile atomically renames a 0600 temporary file onto destPath
+// while preserving an existing destination file's permissions and respecting
+// the process umask when creating a new file (without exposing payload bytes
+// under a broader mode during transfer or mutating process-global umask).
+func publishPrivateTempFile(tmpPath, destPath string, createMode os.FileMode) error {
+	targetPerm := createMode & 0o777
+	if st, err := os.Stat(destPath); err == nil {
+		targetPerm = st.Mode().Perm()
+	} else if os.IsNotExist(err) {
+		if createMode == 0o600 {
+			targetPerm = 0o600
+		} else {
+			if umaskPerm, ok := probeUmaskFilePerm(filepath.Dir(destPath), createMode); ok {
+				targetPerm = umaskPerm
+			} else {
+				targetPerm = 0o600
+			}
+		}
+	} else {
+		return envelope.New(envelope.CodeInternal, "stat destination %s: %v", destPath, err)
+	}
+	if targetPerm != 0o600 {
+		if err := os.Chmod(tmpPath, targetPerm); err != nil {
+			return envelope.New(envelope.CodeInternal, "chmod destination %s: %v", destPath, err)
+		}
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return envelope.New(envelope.CodeInternal, "move output into %s: %v", destPath, err)
+	}
+	return nil
+}
+
+// probeUmaskFilePerm creates and immediately removes an empty 0-byte file with
+// createMode to read the exact kernel-applied (createMode &^ umask) permission
+// without touching process-global umask.
+func probeUmaskFilePerm(dir string, createMode os.FileMode) (os.FileMode, bool) {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return 0, false
+	}
+	probePath := filepath.Join(dir, ".device-slot-mode-"+hex.EncodeToString(rnd[:]))
+	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, createMode)
+	if err != nil {
+		return 0, false
+	}
+	st, serr := f.Stat()
+	_ = f.Close()
+	_ = os.Remove(probePath)
+	if serr != nil {
+		return 0, false
+	}
+	return st.Mode().Perm(), true
 }
 
 func runIOSPush(env *registry.Env, in registry.Input) (registry.Result, error) {

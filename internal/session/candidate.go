@@ -164,8 +164,8 @@ func (l *Link) callerNote() func(tunnel.Note) {
 		}
 		l.mu.Lock()
 		fn := l.onNote
-		if fn == nil && n.Type == tunnel.CtlTypeBootPhase && len(l.pendingBootNotes) < 8 {
-			l.pendingBootNotes = append(l.pendingBootNotes, n)
+		if fn == nil && n.Type == tunnel.CtlTypeBootPhase {
+			l.pendingBootNotes = tunnel.AppendBoundedBootNote(l.pendingBootNotes, n)
 		}
 		l.mu.Unlock()
 		if fn != nil {

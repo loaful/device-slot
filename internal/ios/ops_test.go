@@ -673,5 +673,28 @@ printf '%%s\n' %q
 	if ents, _ := os.ReadDir(docsDir); len(ents) != 1 || ents[0].Name() != "existing.txt" {
 		t.Fatalf("leftover temp files after size cap error: %v", ents)
 	}
+
+	// Case 3 (S3-3 Round 2): Successful push over an existing 0600 file MUST
+	// preserve 0600 permissions rather than widening to 0644.
+	if err := os.Chmod(targetFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := runner.PushFile(context.Background(), tracker, fakeXcrun, simTarget, "com.example.demo", "Documents/existing.txt", tmp, strings.NewReader("updated-secret"), 1024); err != nil || n != 14 {
+		t.Fatalf("PushFile over 0600 target = (%d, %v)", n, err)
+	}
+	got, rerr = os.ReadFile(targetFile)
+	if rerr != nil || string(got) != "updated-secret" {
+		t.Fatalf("updated 0600 target content = (%q, %v)", got, rerr)
+	}
+	st, serr := os.Stat(targetFile)
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("PushFile widened existing 0600 destination to %#o", st.Mode().Perm())
+	}
+	if ents, _ := os.ReadDir(docsDir); len(ents) != 1 || ents[0].Name() != "existing.txt" {
+		t.Fatalf("leftover temp files after 0600 push: %v", ents)
+	}
 	_ = io.EOF
 }

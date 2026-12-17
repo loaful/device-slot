@@ -130,11 +130,29 @@ func (s *Session) SetNoteHandler(fn func(Note)) {
 	}
 }
 
+const maxPendingBootNotes = 8
+
+// AppendBoundedBootNote appends a CtlTypeBootPhase note to a bounded buffer,
+// coalescing consecutive duplicates and dropping oldest intermediate entries
+// when full so the initial phase and latest/terminal state (ready/failed) are
+// never lost.
+func AppendBoundedBootNote(buf []Note, n Note) []Note {
+	if len(buf) > 0 && buf[len(buf)-1].BootPhase == n.BootPhase {
+		return buf
+	}
+	if len(buf) >= maxPendingBootNotes {
+		copy(buf[1:], buf[2:])
+		buf[len(buf)-1] = n
+		return buf
+	}
+	return append(buf, n)
+}
+
 func (s *Session) deliverNote(n Note) {
 	s.handlerMu.Lock()
 	fn := s.onNote
-	if fn == nil && s.isClient && n.Type == CtlTypeBootPhase && len(s.pendingBootNotes) < 8 {
-		s.pendingBootNotes = append(s.pendingBootNotes, n)
+	if fn == nil && s.isClient && n.Type == CtlTypeBootPhase {
+		s.pendingBootNotes = AppendBoundedBootNote(s.pendingBootNotes, n)
 	}
 	s.handlerMu.Unlock()
 	if fn != nil {

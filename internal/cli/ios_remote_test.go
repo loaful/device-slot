@@ -268,6 +268,29 @@ exit 99
 	if got, err := os.ReadFile(pullFile); err != nil || string(got) != "hello-ios" {
 		t.Fatalf("pulled file = (%q, %v)", got, err)
 	}
+	// S3-2 Round 2: pulling into an existing 0600 destination MUST preserve 0600.
+	privPull := filepath.Join(callerHome, "private-pull.txt")
+	if err := os.WriteFile(privPull, []byte("old-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := runIOSCLI(t, "pull", "com.example.cli", "Documents/hello.txt", privPull, "--json"); code != 0 {
+		t.Fatalf("ios pull over 0600 = (%d, %s)", code, out)
+	}
+	if st, err := os.Stat(privPull); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("ios pull over 0600 widened mode: (%#o, %v)", st.Mode().Perm(), err)
+	}
+	// Verify new pull file respects kernel umask (matches 0666 O_CREATE).
+	refFile := filepath.Join(callerHome, "umask-ref.txt")
+	rf, err := os.OpenFile(refFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refSt, _ := rf.Stat()
+	_ = rf.Close()
+	_ = os.Remove(refFile)
+	if pullSt, err := os.Stat(pullFile); err != nil || pullSt.Mode().Perm() != refSt.Mode().Perm() {
+		t.Fatalf("new ios pull mode = %#o, want umask-applied %#o (err=%v)", pullSt.Mode().Perm(), refSt.Mode().Perm(), err)
+	}
 	pushSrc := filepath.Join(callerHome, "upload.txt")
 	if err := os.WriteFile(pushSrc, []byte("uploaded-ok"), 0o644); err != nil {
 		t.Fatal(err)
@@ -486,6 +509,13 @@ EOF
     bootstatus)
       echo "Monitoring boot status"
       echo "Waiting on data migration"
+      echo "Booting simulator"
+      echo "Waiting on data migration"
+      echo "Booting simulator"
+      echo "Waiting on data migration"
+      echo "Booting simulator"
+      echo "Waiting on data migration"
+      echo "Booting simulator"
       while [ ! -f %q ]; do
         sleep 0.02
       done

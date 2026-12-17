@@ -1006,23 +1006,38 @@ func serveGrantedHostSession(
 	ctlSrv := granted.ctlSrv
 
 	var (
-		bootPhaseMu sync.Mutex
-		bootPhases  []string
-		bootLink    *session.Link
+		bootPhaseMu  sync.Mutex
+		bootPhases   []string
+		bootTerminal bool
+		bootLink     *session.Link
 	)
 	onBootPhase := func(phase string) {
 		if !tunnel.ValidBootPhase(phase) {
 			return
 		}
 		bootPhaseMu.Lock()
+		if bootTerminal {
+			bootPhaseMu.Unlock()
+			return
+		}
 		if len(bootPhases) == 0 || bootPhases[len(bootPhases)-1] != phase {
-			bootPhases = append(bootPhases, phase)
+			if len(bootPhases) >= 8 {
+				copy(bootPhases[1:], bootPhases[2:])
+				bootPhases[len(bootPhases)-1] = phase
+			} else {
+				bootPhases = append(bootPhases, phase)
+			}
 		}
-		lnk := bootLink
+		if phase == tunnel.BootPhaseReady || phase == tunnel.BootPhaseFailed {
+			bootTerminal = true
+		}
+		if bootLink != nil {
+			// Serialize live sends with replay under bootPhaseMu so a live
+			// phase can never overtake replayed history or leave a stale
+			// non-terminal phase after ready/failed (enqueueCtl is non-blocking).
+			bootLink.SendBootPhase(phase)
+		}
 		bootPhaseMu.Unlock()
-		if lnk != nil {
-			lnk.SendBootPhase(phase)
-		}
 		if cfg.OnBootPhase != nil {
 			cfg.OnBootPhase(phase)
 		}
@@ -1403,12 +1418,11 @@ func serveGrantedHostSession(
 			}
 			if serveErr == nil && !gate.Stopped() {
 				bootPhaseMu.Lock()
-				bootLink = hostTr
-				replay := append([]string(nil), bootPhases...)
-				bootPhaseMu.Unlock()
-				for _, p := range replay {
+				for _, p := range bootPhases {
 					hostTr.SendBootPhase(p)
 				}
+				bootLink = hostTr
+				bootPhaseMu.Unlock()
 			}
 			if serveErr == nil && !gate.Stopped() && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
