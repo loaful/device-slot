@@ -65,8 +65,10 @@ const (
 	// lossy carrier's work before its CommitAck runs long. Calibrated on
 	// the hermetic harness (TestHarnessGovernorRows/D1loss25open x10,
 	// 2026-12-17): measured minus predicted gap reached +56 ms under 25%
-	// loss, against <= +20 ms on the lossless rows.
-	GlitchLossMargin = 60 * time.Millisecond
+	// loss, against <= +20 ms on the lossless rows; at 60 ms a cut predicted
+	// at 245.2 ms measured 252.5 ms under make gate's load (+67.3 ms before
+	// the margin), so the margin keeps ~13 ms above that.
+	GlitchLossMargin = 80 * time.Millisecond
 
 	// GovTrialBound ends an upgrade trial that did not qualify (a trial
 	// into a tier the session degraded from adds the 60 s clean span).
