@@ -119,7 +119,7 @@ Exit classes (`device-slot schema errors`):
 
 `device-slot` v1.0.0 retires `adb-slot` compatibility mode and automatic lookup of `ADB_SLOT_*` environment variables, `~/.adb-slot`, and `${XDG_CONFIG_HOME:-~/.config}/adb-slot`. Local Android leases export `DEVICE_SLOT_LEASE` instead of `ADB_SLOT_LEASE`.
 
-`device-slot` never reads or deletes `~/.adb-slot`, and it resolves `~/.device-slot` (or `DEVICE_SLOT_STATE_DIR`) as its state root. Before removing any obsolete alias, stop older `adb-slot` writers and wait for active leases to drain, then check whether `~/.device-slot` (or `DEVICE_SLOT_STATE_DIR`) symlinks to `~/.adb-slot`: preserve the canonical state directory and its persisted `fences/` intact—either keep pointing `DEVICE_SLOT_STATE_DIR` at it, or remove the symlink and move the canonical directory to `~/.device-slot`—before deleting any leftover `adb-slot` binary symlink or unused `~/.adb-slot` / `~/.config/adb-slot` path.
+The CLI uses `DEVICE_SLOT_STATE_DIR` when set, or `~/.device-slot` by default, and never looks up `~/.adb-slot` automatically. Before removing any obsolete alias, stop older `adb-slot` writers and wait for active leases to drain, then check whether `~/.device-slot` (or `DEVICE_SLOT_STATE_DIR`) symlinks to `~/.adb-slot`: preserve the canonical state directory and its persisted `fences/` intact—either keep pointing `DEVICE_SLOT_STATE_DIR` at it, or remove the symlink and move the canonical directory to `~/.device-slot`—before deleting any leftover `adb-slot` binary symlink or unused `~/.adb-slot` / `~/.config/adb-slot` path.
 
 ## Development and verification
 
