@@ -142,7 +142,7 @@ func TestHarnessGovernorRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | predicted / measured cut gap | deferred | captures | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|")
+	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | predicted / measured cut gap | deferred | captures | owner cause | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
 	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1open", "U1b2open"}
 	for _, row := range rows {
 		t.Run(row, func(t *testing.T) {
@@ -179,9 +179,12 @@ func TestHarnessGovernorRows(t *testing.T) {
 				if os.Getenv("HX_DEBUG_CUT") != "" {
 					t.Logf("DEBUG cut %s", r.cutTimeline())
 				}
-				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %s / %s | %d | %d | %s |", row, r.Path,
+				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %s / %s | %d | %d | %s | %s |", row, r.Path,
 					hxMS(hxSince(onset, start.At)), hxMS(hxSince(onset, decision.AtNS)), desc, r.Crossings,
-					hxMS(fresh), hxMS(pred), hxMS(gap), r.pathCount("deferred"), r.Captures, r.OwnerCause))
+					hxMS(fresh), hxMS(pred), hxMS(gap), r.pathCount("deferred"), r.Captures, r.OwnerCause, r.Channels))
+				for _, p := range hxChannelProblems(row, r.Channels, 6, 6) {
+					t.Error(p)
+				}
 				for _, p := range hxGovernorProblems(row, sc, r, onset, start, decision, decided) {
 					t.Error(p)
 				}

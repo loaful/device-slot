@@ -10,11 +10,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +35,162 @@ type hxBroker struct {
 	lendUpgrades atomic.Int64 // /v1/lend requests (bootstrap + signaling)
 
 	proxy *hxTCPProxy
+	// wire counts every WebSocket message the broker splices, per relay
+	// channel and direction (spec §14 wire meter).
+	wire *hxWireMeter
+}
+
+// hxWireCount is one channel direction's spliced messages and bytes.
+type hxWireCount struct{ Msgs, Bytes int64 }
+
+// hxWireMeter is the broker Observer behind the spec §14 wire meter: it
+// counts the messages the broker actually relays, at the same boundary the
+// deployed broker's per-channel frame cap counts (cf-broker DATA_MAX_FRAMES,
+// incoming frames of both peers).
+type hxWireMeter struct {
+	mu     sync.Mutex
+	counts map[string]hxWireCount // channel + "|" + direction
+	life   hxChannelLife
+	since  map[string]time.Time // lease/channel -> when its first peer reserved it
+}
+
+// hxChannelLife is the broker's /v1/data channel lifecycle over a run (spec
+// §14 meter): the peaks of reserved-but-unpaired channels (stale sockets
+// included) and of paired splices, the longest a channel stayed pending,
+// and the refusals by code.
+type hxChannelLife struct {
+	Pending, Paired         int
+	PendingPeak, PairedPeak int
+	PendingMax              time.Duration
+	R429, R1013, R1008      int
+	// Refused1008 counts the 1008 refusals per channel class (hxWireClass).
+	Refused1008 map[string]int
+	// PendingBy is the pending count per channel class at the overall
+	// pending peak.
+	PendingBy  map[string]int
+	pendingNow map[string]int
+}
+
+func (l hxChannelLife) String() string {
+	return fmt.Sprintf("pending %d (max %s) / paired %d; 429/1013/1008 %d/%d/%d%s%s",
+		l.PendingPeak, hxMS(l.PendingMax), l.PairedPeak, l.R429, l.R1013, l.R1008,
+		hxByClass(" (pending at peak:", l.PendingBy), hxByClass(" (1008 by class:", l.Refused1008))
+}
+
+// hxByClass formats a per-class count map in class order ("" when empty).
+func hxByClass(label string, m map[string]int) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := label
+	for _, k := range keys {
+		out += fmt.Sprintf(" %s:%d", k, m[k])
+	}
+	return out + ")"
+}
+
+func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := &m.life
+	k := lease + "/" + channel
+	switch ev {
+	case broker.ChannelPending:
+		l.Pending++
+		if l.pendingNow == nil {
+			l.pendingNow = map[string]int{}
+		}
+		l.pendingNow[hxWireClass(channel)]++
+		if l.Pending > l.PendingPeak {
+			l.PendingPeak = l.Pending
+			l.PendingBy = maps.Clone(l.pendingNow)
+		}
+		m.since[k] = time.Now()
+	case broker.ChannelPendingGone:
+		l.Pending--
+		l.pendingNow[hxWireClass(channel)]--
+		if at, ok := m.since[k]; ok {
+			l.PendingMax = max(l.PendingMax, time.Since(at))
+			delete(m.since, k)
+		}
+	case broker.ChannelPaired:
+		l.Paired++
+		l.PairedPeak = max(l.PairedPeak, l.Paired)
+	case broker.ChannelClosed:
+		l.Paired--
+	case broker.ChannelRejected429:
+		l.R429++
+	case broker.ChannelRejected1013:
+		l.R1013++
+	case broker.ChannelRejected1008:
+		l.R1008++
+		if l.Refused1008 == nil {
+			l.Refused1008 = map[string]int{}
+		}
+		l.Refused1008[hxWireClass(channel)]++
+		if os.Getenv("HX_DEBUG_CHAN") != "" && l.R1008 <= 20 {
+			fmt.Fprintf(os.Stderr, "DEBUG chan 1008 %s %s at %d ms\n", lease, channel, hxNow()/1e6)
+		}
+	}
+}
+
+// lifecycle copies the channel lifecycle so far.
+func (m *hxWireMeter) lifecycle() hxChannelLife {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.life
+	l.Refused1008, l.PendingBy, l.pendingNow = maps.Clone(l.Refused1008), maps.Clone(l.PendingBy), nil
+	return l
+}
+
+func (m *hxWireMeter) OnDataFrame(lease, channel, direction string, raw []byte) ([]byte, bool) {
+	if lease == "lend" {
+		channel = "lend" // /v1/lend signaling (the channel is its rendezvous id)
+	}
+	m.mu.Lock()
+	k := channel + "|" + direction
+	c := m.counts[k]
+	c.Msgs++
+	c.Bytes += int64(len(raw))
+	m.counts[k] = c
+	m.mu.Unlock()
+	return nil, false
+}
+
+// snapshot copies the counts so far.
+func (m *hxWireMeter) snapshot() map[string]hxWireCount {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]hxWireCount, len(m.counts))
+	for k, v := range m.counts {
+		out[k] = v
+	}
+	return out
+}
+
+// hxWireClass groups a relay channel name into the spec §14 classes: c
+// (c1: liveness, credits, screen input and acks), d (d1: ADB), v (v1-<gen>:
+// screen video), rv (rendezvous ladder), g (governor candidate lanes), or
+// the name itself.
+func hxWireClass(channel string) string {
+	switch {
+	case channel == "c1":
+		return "c"
+	case channel == "d1":
+		return "d"
+	case strings.HasPrefix(channel, "v1-"):
+		return "v"
+	case strings.HasPrefix(channel, "rv-"):
+		return "rv"
+	case strings.HasPrefix(channel, "gv-"), strings.HasPrefix(channel, "gd-"), strings.HasPrefix(channel, "gs-"):
+		return "g"
+	}
+	return channel
 }
 
 // startHXBroker starts the broker and an impairment proxy whose per-leg
@@ -39,11 +199,12 @@ type hxBroker struct {
 // profile's rate, so end to end it matches the profile.
 func startHXBroker(t *testing.T, prof hxPathProfile, seed int64) *hxBroker {
 	t.Helper()
-	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
+	wire := &hxWireMeter{counts: map[string]hxWireCount{}, since: map[string]time.Time{}}
+	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot", Observer: wire})
 	if err != nil {
 		t.Fatal(err)
 	}
-	hb := &hxBroker{}
+	hb := &hxBroker{wire: wire}
 	inner := bs.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

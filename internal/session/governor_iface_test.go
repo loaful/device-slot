@@ -76,3 +76,50 @@ func TestRunGovernorInterfaceChangeResetsTheTrialBackoff(t *testing.T) {
 		t.Fatalf("second trial %v after the first, want the 15 s schedule (starts %v)", gap, starts)
 	}
 }
+
+// A cancelled governor returns at once, even while it prepares a candidate:
+// the Caller's lease end (borrow teardown, governorStopBound) waits for it
+// before closing anything, so no path decision races caller_released.
+func TestRunGovernorReturnsPromptlyOnCancelWhilePreparingACandidate(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	caller, _ := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		session.RunGovernor(ctx, caller, session.GovernorRun{
+			Paths:          []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathRelay},
+			SiblingCapture: true,
+			UpgradeOnStart: true,
+			OnAction: func(a session.Action) {
+				if a.Kind == session.ActStartCandidate {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("no candidate was started")
+	}
+	at := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunGovernor still running 2 s after cancel")
+	}
+	if d := time.Since(at); d > 500*time.Millisecond {
+		t.Fatalf("RunGovernor returned %s after cancel, want < 500 ms", d)
+	}
+	if cur := caller.Current(); cur == nil || cur.Path() != tunnel.PathRelay {
+		t.Fatalf("serving %v after a cancelled governor, want the relay incumbent", cur)
+	}
+}

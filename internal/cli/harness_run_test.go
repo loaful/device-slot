@@ -62,7 +62,10 @@ type hxScenario struct {
 	FrameInterval time.Duration // fake device frame cadence
 	Window        time.Duration // streaming window after the first frame
 	TapEvery      time.Duration // 0 disables taps
-	Workload      bool          // run the ADB workloads (debug rights)
+	// DragHz, when > 0, replaces taps with a continuous drag: a DOWN, MOVEs
+	// at DragHz for 900 ms, and an UP, every second (spec §14 wire meter).
+	DragHz   int
+	Workload bool // run the ADB workloads (debug rights)
 
 	// CallerTLS, when non-nil, replaces the Caller's direct QUIC TLS config
 	// (X3 pin-failure row: a Caller presenting the wrong client key).
@@ -184,10 +187,27 @@ type hxPathEvent struct {
 type hxResult struct {
 	Scenario string
 
+	// WireWindow is the relay wire meter over the streaming window (the
+	// counts at its end minus those at its start), and WireWindowDur the
+	// window's measured length (spec §14).
+	WireWindow    map[string]hxWireCount
+	WireWindowDur time.Duration
+	// Moves counts the drag MOVEs written to screen.sock.
+	Moves int
+	// Channels is the broker's /v1/data channel lifecycle over the run.
+	Channels hxChannelLife
+
 	Committed      bool
 	Path           string
 	FallbackReason string
 	OwnerCause     string
+	// OwnerScreen is the Owner's close_report screen counters (the Host
+	// ScreenLane's authenticated frames and payload bytes, both directions,
+	// across the whole lease) and the lease's duration.
+	OwnerScreen struct {
+		Frames, Bytes uint64
+		Dur           time.Duration
+	}
 	OwnerAttr      map[string]any
 	CallerExitCode int
 	OwnerExitCode  int
@@ -1266,9 +1286,62 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 				callerMu.Unlock()
 			}()
 
+			wireStart, wireStartAt := hb.wire.snapshot(), time.Now()
+			wireEnd := func() {
+				end := hb.wire.snapshot()
+				for k, v := range wireStart {
+					e := end[k]
+					e.Msgs -= v.Msgs
+					e.Bytes -= v.Bytes
+					end[k] = e
+				}
+				callerMu.Lock()
+				res.WireWindow, res.WireWindowDur = end, time.Since(wireStartAt)
+				callerMu.Unlock()
+			}
 			// Taps: DOWN carries the tap id in x; the device stamps the next frame.
 			var tapWG sync.WaitGroup
-			if sc.TapEvery > 0 && sc.Rights != lend.RightsView {
+			if sc.DragHz > 0 && sc.Rights != lend.RightsView {
+				tapWG.Add(1)
+				go func() {
+					defer tapWG.Done()
+					var id uint64
+					deadline := time.Now().Add(sc.Window)
+					step := time.Second / time.Duration(sc.DragHz)
+					for time.Now().Before(deadline) {
+						callerMu.Lock()
+						ep := hello.Epoch
+						w, h := uint16(hello.Width), uint16(hello.Height)
+						callerMu.Unlock()
+						cycle := time.Now()
+						id++
+						if write(screen.RecordInput, screen.InputMessage{ID: id, Epoch: ep, Op: "touch", Action: "down", X: 10, Y: 100, Width: w, Height: h, Pressure: 1}) != nil {
+							return
+						}
+						x := int32(10)
+						for time.Since(cycle) < 900*time.Millisecond {
+							select {
+							case <-pressureDone:
+								return
+							case <-time.After(step):
+							}
+							id++
+							x = x%int32(max(w, 20)-10) + 1
+							if write(screen.RecordInput, screen.InputMessage{ID: id, Epoch: ep, Op: "touch", Action: "move", X: x, Y: 100, Width: w, Height: h, Pressure: 1}) != nil {
+								return
+							}
+							callerMu.Lock()
+							res.Moves++
+							callerMu.Unlock()
+						}
+						id++
+						_ = write(screen.RecordInput, screen.InputMessage{ID: id, Epoch: ep, Op: "touch", Action: "up", X: x, Y: 100, Width: w, Height: h})
+						if d := time.Until(cycle.Add(time.Second)); d > 0 {
+							time.Sleep(d)
+						}
+					}
+				}()
+			} else if sc.TapEvery > 0 && sc.Rights != lend.RightsView {
 				tapWG.Add(1)
 				go func() {
 					defer tapWG.Done()
@@ -1312,6 +1385,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					callerMu.Unlock()
 				}
 			}
+			wireEnd()
 			windowEndNS.Store(hxNow())
 			stopWG.Wait()
 			if sc.Stop != nil {
@@ -1509,6 +1583,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
+	res.Channels = hb.wire.lifecycle()
 	ownerOut := ""
 	if ownerJoined {
 		ownerOut = provOut.String() // the Owner's Execute returned: no writer left
@@ -1529,6 +1604,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}
 			if v, ok := h["cause"].(string); ok {
 				res.OwnerCause = v
+			}
+			if cr, ok := h["close_report"].(map[string]any); ok {
+				num := func(k string) uint64 { f, _ := cr[k].(float64); return uint64(f) }
+				res.OwnerScreen.Frames = num("screen_tx_frames") + num("screen_rx_frames")
+				res.OwnerScreen.Bytes = num("screen_tx_bytes") + num("screen_rx_bytes")
+				res.OwnerScreen.Dur = time.Duration(num("duration_ms")) * time.Millisecond
 			}
 			if a, ok := h["owner_attribution"].(map[string]any); ok {
 				res.OwnerAttr = a
