@@ -16,6 +16,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,6 +97,12 @@ type hxScenario struct {
 	GOPFrames            int
 	Upload               int
 	ReaderStall          *hxReaderStall
+}
+
+// hxTapSample is one judged tap: when it was sent (hxNow) and its latency.
+type hxTapSample struct {
+	sent int64
+	lat  time.Duration
 }
 
 // hxReaderStall stops reading screen.sock After the first frame, For a
@@ -197,7 +205,14 @@ type hxResult struct {
 	// hxTapObserve before the window ended; TapsCensored the unseen ones
 	// sent later, which the window ended too soon to judge.
 	TapTimeouts, TapsCensored int
-	DataUpgrade               int64 // /v1/data requests seen by the broker
+	// TapSeries is every judged tap in the order it was sent: its latency,
+	// or hxTapTimeout for a timed-out one (spec §13: timeouts count as
+	// failures, in the time bin they happened).
+	TapSeries []time.Duration
+	// WindowShort is how much of the streaming window was lost to the
+	// screen reader ending early (an EOF before the window elapsed).
+	WindowShort time.Duration
+	DataUpgrade int64 // /v1/data requests seen by the broker
 
 	// Failover (Cut rows), measured from the cut and from the restore.
 	CutDetectCaller, CutDetectHost time.Duration // cut -> each side declared the carrier lost
@@ -830,6 +845,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		pressureOnce     sync.Once
 		tapSent          = map[uint64]int64{}
 		tapLat           []time.Duration
+		tapJudged        []hxTapSample
 	)
 	deliver := func(emitNS int64, frame bool) {
 		callerMu.Lock()
@@ -1017,6 +1033,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 							for id, st := range tapSent {
 								if inj, did := dev.tapInjectedAt(id); did && inj >= st && inj <= emitNS {
 									tapLat = append(tapLat, time.Duration(now-st))
+									tapJudged = append(tapJudged, hxTapSample{sent: st, lat: time.Duration(now - st)})
 									delete(tapSent, id)
 								}
 							}
@@ -1285,9 +1302,15 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					}
 				}()
 			}
+			windowStart := time.Now()
 			select {
 			case <-time.After(sc.Window):
 			case <-readerDone:
+				if sc.Stop == nil {
+					callerMu.Lock()
+					res.WindowShort = max(sc.Window-time.Since(windowStart), 0)
+					callerMu.Unlock()
+				}
 			}
 			windowEndNS.Store(hxNow())
 			stopWG.Wait()
@@ -1474,10 +1497,15 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		for _, st := range tapSent {
 			if end-st >= int64(hxTapObserve) {
 				res.TapTimeouts++
+				tapJudged = append(tapJudged, hxTapSample{sent: st, lat: hxTapTimeout})
 			} else {
 				res.TapsCensored++
 			}
 		}
+	}
+	slices.SortStableFunc(tapJudged, func(a, b hxTapSample) int { return cmp.Compare(a.sent, b.sent) })
+	for _, ts := range tapJudged {
+		res.TapSeries = append(res.TapSeries, ts.lat)
 	}
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
