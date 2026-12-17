@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,11 +62,25 @@ type hxChannelLife struct {
 	PendingPeak, PairedPeak int
 	PendingMax              time.Duration
 	R429, R1013, R1008      int
+	// Refused1008 counts the 1008 refusals per channel class (hxWireClass).
+	Refused1008 map[string]int
 }
 
 func (l hxChannelLife) String() string {
-	return fmt.Sprintf("pending %d (max %s) / paired %d; 429/1013/1008 %d/%d/%d",
-		l.PendingPeak, hxMS(l.PendingMax), l.PairedPeak, l.R429, l.R1013, l.R1008)
+	by := ""
+	if len(l.Refused1008) > 0 {
+		keys := make([]string, 0, len(l.Refused1008))
+		for k := range l.Refused1008 {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			by += fmt.Sprintf(" %s:%d", k, l.Refused1008[k])
+		}
+		by = " (1008 by class:" + by + ")"
+	}
+	return fmt.Sprintf("pending %d (max %s) / paired %d; 429/1013/1008 %d/%d/%d%s",
+		l.PendingPeak, hxMS(l.PendingMax), l.PairedPeak, l.R429, l.R1013, l.R1008, by)
 }
 
 func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEvent) {
@@ -94,6 +110,13 @@ func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEven
 		l.R1013++
 	case broker.ChannelRejected1008:
 		l.R1008++
+		if l.Refused1008 == nil {
+			l.Refused1008 = map[string]int{}
+		}
+		l.Refused1008[hxWireClass(channel)]++
+		if os.Getenv("HX_DEBUG_CHAN") != "" && l.R1008 <= 20 {
+			fmt.Fprintf(os.Stderr, "DEBUG chan 1008 %s %s at %d ms\n", lease, channel, hxNow()/1e6)
+		}
 	}
 }
 
@@ -101,7 +124,14 @@ func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEven
 func (m *hxWireMeter) lifecycle() hxChannelLife {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.life
+	l := m.life
+	if l.Refused1008 != nil {
+		l.Refused1008 = make(map[string]int, len(m.life.Refused1008))
+		for k, v := range m.life.Refused1008 {
+			l.Refused1008[k] = v
+		}
+	}
+	return l
 }
 
 func (m *hxWireMeter) OnDataFrame(lease, channel, direction string, raw []byte) ([]byte, bool) {
