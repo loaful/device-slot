@@ -89,7 +89,7 @@ func (g *guiLendSession) refreshDevices(rctx context.Context) ([]lend.DeviceOpti
 	g.mu.Lock()
 	pf, kf := g.platformFilter, g.kindFilter
 	g.mu.Unlock()
-	return lend.FilterAndAnnotateDevicesForFilter(rctx, g.stateDir, devs, pf, kf, g.env.Now(), g.pidAlive), nil
+	return lend.FilterAndAnnotateDevicesForFilter(rctx, g.stateDir, devs, pf, kf, g.env.Now(), g.pidAlive)
 }
 
 func (g *guiLendSession) handleCancelConnecting() {

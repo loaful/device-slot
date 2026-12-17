@@ -3,11 +3,14 @@ package lend_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -1222,4 +1226,350 @@ func (d *raceHoldDriver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, er
 
 func (d *raceHoldDriver) Serve(hostcap.Device, tunnel.LeaseLink, hostcap.ServeSpec) (hostcap.Session, error) {
 	return nil, errors.New("unused")
+}
+
+// TestS2ReviewFixesRegressions locks in regression proofs for S2 review findings
+// S2-2 (preview fails closed on LOCK_EX contention), S2-4 (strict closed wire
+// Deny validation with zero peer text echo and no_matching_device emission),
+// and S2-5 (WDAEligibility flip between picker and locked reservation refused).
+func TestS2ReviewFixesRegressions(t *testing.T) {
+	t.Run("S2_2_preview_fails_closed_under_pool_lock_contention", func(t *testing.T) {
+		stateDir := shortWorkerDir(t, "ds-s22-prev-")
+		held, err := lock.Acquire(context.Background(), stateDir, lock.DefaultTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Release()
+
+		devs := []lend.DeviceOption{
+			{Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindEmulator, Serial: "emulator-5554", State: "device", TransportID: 1},
+			{Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical, Serial: "USB-1", State: "device", TransportID: 2},
+		}
+
+		// FilterAndAnnotateDevicesForFilter must fail closed with error when LOCK_SH cannot be acquired.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		out, ferr := lend.FilterAndAnnotateDevicesForFilter(shortCtx, stateDir, devs, lend.PlatformFilterAll, lend.KindFilterAny, time.Now().UTC(), nil)
+		if ferr == nil {
+			t.Fatalf("FilterAndAnnotateDevicesForFilter succeeded while LOCK_EX held: %+v", out)
+		}
+		if len(out) != 0 {
+			t.Fatalf("expected empty list on lock error, got %+v", out)
+		}
+
+		// FilterAndAnnotateDevices must never mark any row ready when pool state cannot be read.
+		shortCtx2, cancel2 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel2()
+		fallback := lend.FilterAndAnnotateDevices(shortCtx2, stateDir, devs, time.Now().UTC(), nil)
+		for _, d := range fallback {
+			if d.Ready() || !d.Busy || d.BusyReason != "pool_state_unavailable" {
+				t.Fatalf("FilterAndAnnotateDevices under LOCK_EX leaked ready row: %+v", d)
+			}
+		}
+	})
+
+	t.Run("S2_4_wire_deny_strict_closed_enum_and_zero_peer_text", func(t *testing.T) {
+		_, brokerURL := startTestLendBroker(t)
+		const sentinel = "UNTRUSTED-PEER-DENY-SENTINEL-9f2b"
+
+		writeRawFrame := func(w io.Writer, payload []byte) error {
+			var hdr [4]byte
+			binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+			if _, err := w.Write(hdr[:]); err != nil {
+				return err
+			}
+			_, err := w.Write(payload)
+			return err
+		}
+		readRawFrame := func(r io.Reader) ([]byte, error) {
+			var hdr [4]byte
+			if _, err := io.ReadFull(r, hdr[:]); err != nil {
+				return nil, err
+			}
+			n := binary.BigEndian.Uint32(hdr[:])
+			buf := make([]byte, n)
+			_, err := io.ReadFull(r, buf)
+			return buf, err
+		}
+
+		cases := []struct {
+			name         string
+			code         envelope.Code
+			reason       string
+			wantErrCode  envelope.Code
+			wantConsumed bool
+			wantDetail   string
+		}{
+			{
+				name:         "free_text_reason_on_lease_not_approved_rejected",
+				code:         envelope.CodeLeaseNotApproved,
+				reason:       sentinel,
+				wantErrCode:  envelope.CodeApprovalBindingFailed,
+				wantConsumed: false,
+			},
+			{
+				name:         "mismatched_resource_locked_empty_reason_rejected",
+				code:         envelope.CodeResourceLocked,
+				reason:       "",
+				wantErrCode:  envelope.CodeApprovalBindingFailed,
+				wantConsumed: false,
+			},
+			{
+				name:         "mismatched_resource_locked_wrong_reason_rejected",
+				code:         envelope.CodeResourceLocked,
+				reason:       lend.DenyReasonNoMatchingDevice,
+				wantErrCode:  envelope.CodeApprovalBindingFailed,
+				wantConsumed: false,
+			},
+			{
+				name:         "unknown_code_rejected",
+				code:         envelope.Code("bogus_code"),
+				reason:       "",
+				wantErrCode:  envelope.CodeApprovalBindingFailed,
+				wantConsumed: false,
+			},
+			{
+				name:         "valid_no_matching_device_accepted",
+				code:         envelope.CodeNotFound,
+				reason:       lend.DenyReasonNoMatchingDevice,
+				wantErrCode:  envelope.CodeNotFound,
+				wantConsumed: true,
+				wantDetail:   lend.DenyReasonNoMatchingDevice,
+			},
+			{
+				name:         "valid_transport_incompatible_accepted",
+				code:         envelope.CodeCapabilityUnsupported,
+				reason:       lend.DenyReasonTransportIncompatible,
+				wantErrCode:  envelope.CodeCapabilityUnsupported,
+				wantConsumed: true,
+				wantDetail:   lend.DenyReasonTransportIncompatible,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				now := time.Now().UTC()
+				sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				offer, err := lend.NewCallerOffer(sec, lend.RightsInfo, time.Minute, "", lend.CallerOfferOptions{
+					Transport: lend.TransportRelay,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cConn, hConn := net.Pipe()
+				defer cConn.Close()
+				defer hConn.Close()
+
+				type attemptRes struct {
+					terminal bool
+					err      error
+				}
+				callerCh := make(chan attemptRes, 1)
+				go func() {
+					_, term, gerr := offer.ServeBootstrapConn(ctx, cConn)
+					callerCh <- attemptRes{terminal: term, err: gerr}
+				}()
+
+				inv := sec.Invitation()
+				_, pPriv, err := inv.RecipientKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cliTLS, err := lend.ProviderClientTLSConfig(pPriv, inv.CallerPub, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tlsConn := tls.Client(hConn, cliTLS)
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					t.Fatalf("tls client handshake: %v", err)
+				}
+				if _, err := readRawFrame(tlsConn); err != nil {
+					t.Fatalf("read Request: %v", err)
+				}
+				rawDeny, _ := json.Marshal(lend.Deny{
+					Type:    "deny",
+					Version: lend.ProtocolVersion,
+					RID:     inv.RID,
+					Code:    tc.code,
+					Reason:  tc.reason,
+				})
+				if err := writeRawFrame(tlsConn, rawDeny); err != nil {
+					t.Fatalf("write Deny: %v", err)
+				}
+				_ = tlsConn.Close()
+
+				res := <-callerCh
+				if res.err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				ae := envelope.As(res.err)
+				if ae.Code != tc.wantErrCode {
+					t.Fatalf("caller error = %v (code=%s), want %s", res.err, ae.Code, tc.wantErrCode)
+				}
+				if strings.Contains(ae.Message, sentinel) {
+					t.Fatalf("caller error echoed untrusted peer sentinel: %q", ae.Message)
+				}
+				if res.terminal != tc.wantConsumed || offer.IsConsumed() != tc.wantConsumed {
+					t.Fatalf("terminal=%v consumed=%v, want %v", res.terminal, offer.IsConsumed(), tc.wantConsumed)
+				}
+				if tc.wantDetail != "" {
+					m, _ := ae.Details.(map[string]any)
+					if got, _ := m["reason"].(string); got != tc.wantDetail {
+						t.Fatalf("error details = %+v, want reason=%q", ae.Details, tc.wantDetail)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("S2_4_worker_emits_no_matching_device_on_empty_picker_deny", func(t *testing.T) {
+		_, brokerURL := startTestLendBroker(t)
+		stateDir := shortWorkerDir(t, "ds-s24-nomatch-")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		now := time.Now().UTC()
+
+		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
+		waiting := make(chan struct{}, 2)
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, time.Minute, "", lend.CallerOfferOptions{
+			Platform:  lend.PlatformFilterIOS,
+			Kind:      lend.KindFilterPhysical,
+			Transport: lend.TransportRelay,
+			OnWaiting: func() {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+			},
+		})
+		callerErrCh := make(chan error, 1)
+		go func() {
+			_, gerr := offer.WaitForGrant(ctx, nil)
+			callerErrCh <- gerr
+		}()
+		<-waiting
+
+		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        &mutexStubDriver{},
+			Transport:         lend.TransportRelay,
+			StateDir:          stateDir,
+			ConfiguredBrokers: []string{brokerURL},
+			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
+			StartControl:      startTestControl,
+			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
+				if len(p.Devices) != 0 {
+					t.Errorf("expected empty matching devices, got %+v", p.Devices)
+				}
+				return lend.ConsentSelection{
+					Action:   lend.ActionDeny,
+					DenyCode: envelope.CodeNotFound,
+					Reason:   lend.DenyReasonNoMatchingDevice,
+				}, nil
+			}),
+		})
+		if werr == nil || !lend.IsNoMatchingDeviceError(werr) {
+			t.Fatalf("worker err = %v, want not_found/no_matching_device", werr)
+		}
+		cerr := <-callerErrCh
+		if cerr == nil || !lend.IsNoMatchingDeviceError(cerr) {
+			t.Fatalf("caller err = %v, want not_found/no_matching_device", cerr)
+		}
+	})
+
+	t.Run("S2_5_wda_eligibility_flip_under_pool_lock_refused", func(t *testing.T) {
+		_, brokerURL := startTestLendBroker(t)
+		stateDir := shortWorkerDir(t, "ds-s25-wda-")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		now := time.Now().UTC()
+
+		const simUDID = "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
+		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
+		waiting := make(chan struct{}, 2)
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, time.Minute, "", lend.CallerOfferOptions{
+			Platform:      lend.PlatformFilterIOS,
+			Kind:          lend.KindFilterSimulator,
+			RequireScreen: false,
+			Transport:     lend.TransportRelay,
+			OnWaiting: func() {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+			},
+		})
+		offerCtx, offerCancel := context.WithCancel(ctx)
+		defer offerCancel()
+		callerGotGrant := make(chan bool, 1)
+		go func() {
+			g, _ := offer.WaitForGrant(offerCtx, nil)
+			callerGotGrant <- (g != nil)
+		}()
+		<-waiting
+
+		var mu sync.Mutex
+		curElig := hostcap.WDANotBuilt
+		var heldLock *lock.Handle
+
+		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			HostDriver:        &mutexStubDriver{},
+			Transport:         lend.TransportRelay,
+			StateDir:          stateDir,
+			ConfiguredBrokers: []string{brokerURL},
+			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				mu.Lock()
+				e := curElig
+				mu.Unlock()
+				return []lend.DeviceOption{{
+					Platform:       tunnel.PlatformIOS,
+					DeviceKind:     tunnel.DeviceKindSimulator,
+					Serial:         simUDID,
+					State:          "booted",
+					Model:          "iPhone 17 Pro",
+					DeviceSet:      "/tmp/sim-set",
+					WDAEligibility: e,
+				}}, nil
+			},
+			StartControl: startTestControl,
+			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
+				var lerr error
+				heldLock, lerr = lock.Acquire(ctx, stateDir, lock.DefaultTimeout)
+				if lerr != nil {
+					return lend.ConsentSelection{}, lerr
+				}
+				go func() {
+					time.Sleep(60 * time.Millisecond)
+					mu.Lock()
+					curElig = hostcap.WDAEligible
+					mu.Unlock()
+					_ = heldLock.Release()
+				}()
+				return lend.ConsentSelection{
+					Action:         lend.ActionGrant,
+					Serial:         simUDID,
+					Platform:       tunnel.PlatformIOS,
+					DeviceKind:     tunnel.DeviceKindSimulator,
+					DeviceSet:      "/tmp/sim-set",
+					WDAEligibility: hostcap.WDANotBuilt,
+					Rights:         lend.RightsDebug,
+					TTL:            30 * time.Second,
+				}, nil
+			}),
+		})
+		offerCancel()
+		if werr == nil || envelope.As(werr).Code != envelope.CodeSlotOffline {
+			t.Fatalf("WDAEligibility flip worker err = %v, want slot_offline", werr)
+		}
+		if <-callerGotGrant {
+			t.Fatalf("caller unexpectedly received Grant after WDAEligibility widened under lock")
+		}
+		if f, _ := store.ReadFence(stateDir, simUDID); f != 0 {
+			t.Fatalf("fence bumped to %d despite WDAEligibility mismatch", f)
+		}
+	})
 }

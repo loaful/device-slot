@@ -215,17 +215,18 @@ type ConsentPrompt struct {
 
 // ConsentSelection is the owner's decision returned by a Presenter.
 type ConsentSelection struct {
-	Action       ConsentAction
-	Serial       string        // required for ActionGrant
-	Platform     string        // optional; inferred from discovered device when empty
-	DeviceKind   string        // optional; inferred from discovered device when empty
-	TransportID  uint64        // optional fresh adb transport_id observed by live picker at Grant
-	DeviceSet    string        // optional iOS simulator CoreSimulator --set path
-	CoreDeviceID string        // optional iOS physical CoreDevice identifier
-	Rights       Rights        // explicit subset of RequestedRights; required for ActionGrant
-	TTL          time.Duration // bounded by [MinLeaseTTL, MaxGrantTTL]; required for ActionGrant
-	DenyCode     envelope.Code // optional structured Deny code for ActionDeny
-	Reason       string        // optional for ActionDeny (closed enum or owner denial; never untrusted free text persisted)
+	Action         ConsentAction
+	Serial         string                 // required for ActionGrant
+	Platform       string                 // optional; inferred from discovered device when empty
+	DeviceKind     string                 // optional; inferred from discovered device when empty
+	TransportID    uint64                 // optional fresh adb transport_id observed by live picker at Grant
+	DeviceSet      string                 // optional iOS simulator CoreSimulator --set path
+	CoreDeviceID   string                 // optional iOS physical CoreDevice identifier
+	WDAEligibility hostcap.WDAEligibility // optional iOS pre-Grant WDA eligibility observed at Grant
+	Rights         Rights                 // explicit subset of RequestedRights; required for ActionGrant
+	TTL            time.Duration          // bounded by [MinLeaseTTL, MaxGrantTTL]; required for ActionGrant
+	DenyCode       envelope.Code          // optional structured Deny code for ActionDeny
+	Reason         string                 // optional for ActionDeny (closed enum or owner denial; never untrusted free text persisted)
 }
 
 // Presenter displays a verified ConsentPrompt to the device owner and returns
@@ -708,11 +709,20 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			return ProviderDecision{
 				Deny:       true,
 				DenyCode:   envelope.CodeCapabilityUnsupported,
-				DenyReason: envelope.As(ierr).Message,
+				DenyReason: DenyReasonTransportIncompatible,
 			}, nil
 		}
 		devices, discErr := cfg.DiscoverDevices(pctx)
-		devices = FilterAndAnnotateDevicesForFilter(pctx, cfg.StateDir, devices, req.Platform, req.Kind, cfg.now(), cfg.pidAlive)
+		if discErr == nil {
+			var annErr error
+			devices, annErr = FilterAndAnnotateDevicesForFilter(pctx, cfg.StateDir, devices, req.Platform, req.Kind, cfg.now(), cfg.pidAlive)
+			if annErr != nil {
+				devices = nil
+				discErr = annErr
+			}
+		} else {
+			devices = nil
+		}
 
 		maxGrantTTL := min(time.Duration(req.TTLSec)*time.Second, cfg.effectiveMaxTTL(), MaxLeaseTTL)
 		prompt := ConsentPrompt{
@@ -747,21 +757,19 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			return ProviderDecision{}, nil
 
 		case ActionDeny:
-			denyReason := "denied by device owner"
-			denyCode := sel.DenyCode
+			denyCode := envelope.CodeLeaseNotApproved
+			denyReason := ""
 			auditDetail := "denied by owner"
 			if IsClosedDenyReason(sel.Reason) {
 				denyReason = sel.Reason
 				auditDetail = sel.Reason
-				if denyCode == "" {
-					switch sel.Reason {
-					case DenyReasonVirtualDeviceExclusive:
-						denyCode = envelope.CodeResourceLocked
-					case DenyReasonWDAUnavailable:
-						denyCode = envelope.CodeCapabilityUnsupported
-					case DenyReasonNoMatchingDevice:
-						denyCode = envelope.CodeNotFound
-					}
+				switch sel.Reason {
+				case DenyReasonVirtualDeviceExclusive:
+					denyCode = envelope.CodeResourceLocked
+				case DenyReasonWDAUnavailable, DenyReasonTransportIncompatible:
+					denyCode = envelope.CodeCapabilityUnsupported
+				case DenyReasonNoMatchingDevice:
+					denyCode = envelope.CodeNotFound
 				}
 			}
 			// Never persist caller/untrusted free text verbatim (S2-3).
@@ -804,6 +812,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			expectedDeviceKind := sel.DeviceKind
 			expectedDeviceSet := sel.DeviceSet
 			expectedCoreDeviceID := sel.CoreDeviceID
+			expectedWDAEligibility := sel.WDAEligibility
 			for _, d := range devices {
 				if d.Serial == sel.Serial {
 					if expectedTransportID == 0 {
@@ -821,6 +830,9 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 					if expectedCoreDeviceID == "" {
 						expectedCoreDeviceID = d.CoreDeviceID
 					}
+					if expectedWDAEligibility == "" {
+						expectedWDAEligibility = d.WDAEligibility
+					}
 					break
 				}
 			}
@@ -830,31 +842,32 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 			// write pool lease, and anchor the single issuance DualDeadline
 			// once (v0.9.0 S2-1/S2-4, v1.0.0 spec §§2.2, 2.3, 3).
 			resSlot, rerr := reserveSlotInPool(pctx, reserveRequest{
-				stateDir:             cfg.StateDir,
-				serial:               sel.Serial,
-				expectedPlatform:     expectedPlatform,
-				expectedDeviceKind:   expectedDeviceKind,
-				expectedTransportID:  expectedTransportID,
-				expectedDeviceSet:    expectedDeviceSet,
-				expectedCoreDeviceID: expectedCoreDeviceID,
-				reqPlatformFilter:    req.Platform,
-				reqKindFilter:        req.Kind,
-				callerFP:             callerFP,
-				brokerURL:            inv.BrokerURL,
-				rights:               sel.Rights,
-				requireScreen:        req.RequireScreen,
-				ttl:                  sel.TTL,
-				lockTimeout:          cfg.poolLockTimeout(),
-				nowFn:                cfg.now,
-				nowMono:              cfg.NowMono,
-				selfPID:              cfg.selfPID(),
-				pidAlive:             cfg.pidAlive,
-				discover:             cfg.DiscoverDevices,
-				startControl:         lgate.controlStarter(cfg.StartControl),
-				onRevoke:             onControlRevoke,
-				requireTransportID:   false,
-				transport:            "lend",
-				ownerPrefix:          "lend:",
+				stateDir:               cfg.StateDir,
+				serial:                 sel.Serial,
+				expectedPlatform:       expectedPlatform,
+				expectedDeviceKind:     expectedDeviceKind,
+				expectedTransportID:    expectedTransportID,
+				expectedDeviceSet:      expectedDeviceSet,
+				expectedCoreDeviceID:   expectedCoreDeviceID,
+				expectedWDAEligibility: expectedWDAEligibility,
+				reqPlatformFilter:      req.Platform,
+				reqKindFilter:          req.Kind,
+				callerFP:               callerFP,
+				brokerURL:              inv.BrokerURL,
+				rights:                 sel.Rights,
+				requireScreen:          req.RequireScreen,
+				ttl:                    sel.TTL,
+				lockTimeout:            cfg.poolLockTimeout(),
+				nowFn:                  cfg.now,
+				nowMono:                cfg.NowMono,
+				selfPID:                cfg.selfPID(),
+				pidAlive:               cfg.pidAlive,
+				discover:               cfg.DiscoverDevices,
+				startControl:           lgate.controlStarter(cfg.StartControl),
+				onRevoke:               onControlRevoke,
+				requireTransportID:     false,
+				transport:              "lend",
+				ownerPrefix:            "lend:",
 			})
 			if rerr != nil {
 				if IsVirtualMutexError(rerr) {
@@ -869,6 +882,13 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 						Deny:       true,
 						DenyCode:   envelope.CodeCapabilityUnsupported,
 						DenyReason: DenyReasonWDAUnavailable,
+					}, nil
+				}
+				if IsNoMatchingDeviceError(rerr) {
+					return ProviderDecision{
+						Deny:       true,
+						DenyCode:   envelope.CodeNotFound,
+						DenyReason: DenyReasonNoMatchingDevice,
 					}, nil
 				}
 				return ProviderDecision{}, rerr
@@ -1796,15 +1816,47 @@ func watchDualDeadline(ctx context.Context, dl *tunnel.DualDeadline, onExpired f
 
 // FilterAndAnnotateDevices annotates discovered host devices (all four kinds)
 // with live pool lease / cleanup_pending / revocation-pending / virtual-device
-// mutex busy status without creating any state directory or lock file.
+// mutex busy status without creating any state directory or lock file. When
+// pool state cannot be read (e.g. LOCK_SH timeout or corrupt lease store), it
+// fails closed by marking every returned device busy so no device appears ready.
 func FilterAndAnnotateDevices(ctx context.Context, stateDir string, devices []DeviceOption, now time.Time, pidAlive func(int) bool) []DeviceOption {
-	return FilterAndAnnotateDevicesForFilter(ctx, stateDir, devices, PlatformFilterAll, KindFilterAny, now, pidAlive)
+	out, err := FilterAndAnnotateDevicesForFilter(ctx, stateDir, devices, PlatformFilterAll, KindFilterAny, now, pidAlive)
+	if err != nil {
+		return markDevicesPoolUnavailable(devices, PlatformFilterAll, KindFilterAny)
+	}
+	return out
+}
+
+func markDevicesPoolUnavailable(devices []DeviceOption, platFilter PlatformFilter, kindFilter KindFilter) []DeviceOption {
+	out := make([]DeviceOption, 0, len(devices))
+	for _, d := range devices {
+		if d.Serial == "" {
+			continue
+		}
+		d.Platform = d.EffectivePlatform()
+		d.DeviceKind = d.EffectiveDeviceKind()
+		if !tunnel.ValidPlatformDeviceKind(d.Platform, d.DeviceKind) {
+			continue
+		}
+		if !platFilter.Matches(d.Platform) || !kindFilter.Matches(d.DeviceKind) {
+			continue
+		}
+		if d.TransportID == 0 {
+			d.TransportID = d.EffectiveTransportID()
+		}
+		d.Busy = true
+		d.BusyReason = "pool_state_unavailable"
+		out = append(out, d)
+	}
+	return out
 }
 
 // FilterAndAnnotateDevicesForFilter filters discovered host devices against the
 // Caller's (platFilter, kindFilter) and annotates every matching device under
 // pool.lock (LOCK_SH) using the exact same CheckVirtualDeviceMutex predicate
-// enforced by reserveSlotInPool (v1.0.0 spec §§1.4, 3).
+// enforced by reserveSlotInPool (v1.0.0 spec §§1.4, 3). It fails closed on any
+// pool.lock or lease-store read error so locked/corrupt pool state never marks
+// a conflicting device ready.
 func FilterAndAnnotateDevicesForFilter(
 	ctx context.Context,
 	stateDir string,
@@ -1813,7 +1865,7 @@ func FilterAndAnnotateDevicesForFilter(
 	kindFilter KindFilter,
 	now time.Time,
 	pidAlive func(int) bool,
-) []DeviceOption {
+) ([]DeviceOption, error) {
 	if platFilter == "" {
 		platFilter = PlatformFilterAll
 	}
@@ -1821,12 +1873,23 @@ func FilterAndAnnotateDevicesForFilter(
 		kindFilter = KindFilterAny
 	}
 	h, err := lock.AcquireIfExists(ctx, stateDir, lock.DefaultTimeout)
-	if err == nil {
-		defer h.Release()
+	if err != nil {
+		return nil, err
 	}
-	live, _ := store.ReadAndReapLeases(stateDir, now, pidAlive, false)
-	effCleanup, _ := store.ReadEffectiveCleanupPending(stateDir, now, pidAlive)
-	expScoped, _ := store.ReadExpiredLiveScopedLeases(stateDir, now, pidAlive)
+	defer h.Release()
+
+	live, err := store.ReadAndReapLeases(stateDir, now, pidAlive, false)
+	if err != nil {
+		return nil, err
+	}
+	effCleanup, err := store.ReadEffectiveCleanupPending(stateDir, now, pidAlive)
+	if err != nil {
+		return nil, err
+	}
+	expScoped, err := store.ReadExpiredLiveScopedLeases(stateDir, now, pidAlive)
+	if err != nil {
+		return nil, err
+	}
 	expSet := make(map[string]store.LeaseRecord, len(expScoped))
 	for _, rec := range expScoped {
 		expSet[rec.Serial] = rec
@@ -1863,35 +1926,36 @@ func FilterAndAnnotateDevicesForFilter(
 		}
 		out = append(out, d)
 	}
-	return out
+	return out, nil
 }
 
 type reserveRequest struct {
-	stateDir             string
-	serial               string
-	expectedPlatform     string
-	expectedDeviceKind   string
-	expectedTransportID  uint64
-	expectedDeviceSet    string
-	expectedCoreDeviceID string
-	reqPlatformFilter    PlatformFilter
-	reqKindFilter        KindFilter
-	callerFP             string
-	brokerURL            string
-	rights               Rights
-	requireScreen        bool
-	ttl                  time.Duration
-	lockTimeout          time.Duration
-	nowFn                func() time.Time
-	nowMono              func() time.Duration
-	selfPID              int
-	pidAlive             func(int) bool
-	discover             func(context.Context) ([]DeviceOption, error)
-	startControl         ControlStarter
-	onRevoke             func(envelope.Code) error
-	requireTransportID   bool
-	transport            string
-	ownerPrefix          string
+	stateDir               string
+	serial                 string
+	expectedPlatform       string
+	expectedDeviceKind     string
+	expectedTransportID    uint64
+	expectedDeviceSet      string
+	expectedCoreDeviceID   string
+	expectedWDAEligibility hostcap.WDAEligibility
+	reqPlatformFilter      PlatformFilter
+	reqKindFilter          KindFilter
+	callerFP               string
+	brokerURL              string
+	rights                 Rights
+	requireScreen          bool
+	ttl                    time.Duration
+	lockTimeout            time.Duration
+	nowFn                  func() time.Time
+	nowMono                func() time.Duration
+	selfPID                int
+	pidAlive               func(int) bool
+	discover               func(context.Context) ([]DeviceOption, error)
+	startControl           ControlStarter
+	onRevoke               func(envelope.Code) error
+	requireTransportID     bool
+	transport              string
+	ownerPrefix            string
 }
 
 func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, error) {
@@ -1961,6 +2025,26 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 		}
 	}
 	if chosen == nil {
+		hasOtherMatch := false
+		for i := range freshDevices {
+			d := freshDevices[i]
+			if d.Serial == "" {
+				continue
+			}
+			dp := d.EffectivePlatform()
+			dk := d.EffectiveDeviceKind()
+			if !tunnel.ValidPlatformDeviceKind(dp, dk) {
+				continue
+			}
+			if (r.reqPlatformFilter == "" || r.reqPlatformFilter.Matches(dp)) &&
+				(r.reqKindFilter == "" || r.reqKindFilter.Matches(dk)) {
+				hasOtherMatch = true
+				break
+			}
+		}
+		if !hasOtherMatch {
+			return reservedGrant{}, NoMatchingDeviceError()
+		}
 		return reservedGrant{}, envelope.New(envelope.CodeNotFound, "selected device is no longer attached")
 	}
 
@@ -2028,6 +2112,9 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 
 	if plat == tunnel.PlatformIOS && chosen.WDAEligibility != "" && !hostcap.ValidWDAEligibility(chosen.WDAEligibility) {
 		return reservedGrant{}, envelope.New(envelope.CodeInternal, "invalid iOS WDA eligibility from discovery")
+	}
+	if plat == tunnel.PlatformIOS && r.expectedWDAEligibility != "" && chosen.WDAEligibility != r.expectedWDAEligibility {
+		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS device WDA eligibility changed; retry approval")
 	}
 	wdaEligible := plat == tunnel.PlatformAndroid || chosen.WDAEligibility == hostcap.WDAEligible
 	caps, cerr := r.rights.CapabilitiesFor(plat, wdaEligible, r.requireScreen)

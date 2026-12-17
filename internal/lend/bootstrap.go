@@ -620,15 +620,25 @@ func RunProviderBootstrapWithSignaling(
 	}
 	if decision.Deny {
 		denyCode := decision.DenyCode
-		if denyCode == "" {
+		denyReason := strings.TrimSpace(decision.DenyReason)
+		if denyCode == "" || denyCode == envelope.CodeLeaseNotApproved {
+			if denyReason != "" && IsClosedDenyReason(denyReason) {
+				return nil, envelope.New(envelope.CodeInternal, "invalid structured lend deny decision")
+			}
+			// Never transmit arbitrary free text on lend/7 Deny frames.
 			denyCode = envelope.CodeLeaseNotApproved
+			denyReason = ""
+		}
+		wireCode, wireReason, localErr, ok := validateWireDeny(denyCode, denyReason)
+		if !ok {
+			return nil, envelope.New(envelope.CodeInternal, "invalid structured lend deny decision")
 		}
 		deny := Deny{
 			Type:    msgTypeDeny,
 			Version: ProtocolVersion,
 			RID:     inv.RID,
-			Code:    decision.DenyCode,
-			Reason:  strings.TrimSpace(decision.DenyReason),
+			Code:    wireCode,
+			Reason:  wireReason,
 		}
 		_ = tlsConn.SetWriteDeadline(clampDeadline(ctx, time.Now().Add(opts.handshakeTimeout())))
 		if writeErr := writeBootstrapFrame(tlsConn, deny); writeErr == nil {
@@ -638,24 +648,10 @@ func RunProviderBootstrapWithSignaling(
 			var drain [1]byte
 			_, _ = tlsConn.Read(drain[:])
 		}
-		if decision.DenyCode == envelope.CodeResourceLocked && deny.Reason == DenyReasonVirtualDeviceExclusive {
-			return nil, VirtualMutexError()
+		if wireCode == envelope.CodeLeaseNotApproved {
+			return nil, envelope.New(envelope.CodeLeaseNotApproved, "lend request denied by device owner")
 		}
-		if decision.DenyCode == envelope.CodeCapabilityUnsupported {
-			if deny.Reason == DenyReasonWDAUnavailable {
-				return nil, WDAUnavailableError()
-			}
-			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "%s", strings.TrimSpace(decision.DenyReason))
-		}
-		if decision.DenyCode == envelope.CodeNotFound && deny.Reason == DenyReasonNoMatchingDevice {
-			return nil, envelope.New(envelope.CodeNotFound, "no matching device").
-				WithDetails(map[string]any{"reason": DenyReasonNoMatchingDevice})
-		}
-		err := envelope.New(denyCode, "lend request denied by device owner")
-		if IsClosedDenyReason(deny.Reason) {
-			err = err.WithDetails(map[string]any{"reason": deny.Reason})
-		}
-		return nil, err
+		return nil, localErr
 	}
 	if decision.Grant == nil {
 		// Silent Cancel/Escape/timeout: send nothing so Caller may re-enter wait.
@@ -1249,23 +1245,16 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		if deny.Version != ProtocolVersion || deny.RID != o.Secret.RID {
 			return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "lend deny rid/version mismatch")
 		}
+		_, _, localErr, valid := validateWireDeny(deny.Code, deny.Reason)
+		if !valid {
+			// Reject unknown codes, arbitrary peer text, or mismatched (Code, Reason)
+			// pairs fail-closed without echoing peer text or consuming rid.
+			return nil, false, envelope.New(envelope.CodeApprovalBindingFailed, "invalid lend deny code or reason")
+		}
 		if ok, alreadyConsumed := o.consumeDeny(); !ok {
 			return nil, alreadyConsumed, envelope.New(envelope.CodeSuperseded, "lend invitation rid already accepting or consumed")
 		}
-		reason := strings.TrimSpace(deny.Reason)
-		if reason == "" || sanitize.CheckSingleLine(reason, 256) != "" {
-			reason = "device owner denied the lend request"
-		}
-		code := envelope.CodeLeaseNotApproved
-		switch deny.Code {
-		case envelope.CodeCapabilityUnsupported, envelope.CodeResourceLocked, envelope.CodeNotFound, envelope.CodeLeaseNotApproved:
-			code = deny.Code
-		}
-		derr := envelope.New(code, "%s", reason)
-		if IsClosedDenyReason(deny.Reason) {
-			derr = derr.WithDetails(map[string]any{"reason": deny.Reason})
-		}
-		return nil, true, derr
+		return nil, true, localErr
 
 	case msgTypeGrant:
 		var g Grant

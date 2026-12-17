@@ -149,3 +149,38 @@ func IsWDAUnavailableError(err error) bool {
 	r, _ := m["reason"].(string)
 	return r == DenyReasonWDAUnavailable
 }
+
+// NoMatchingDeviceError returns the canonical not_found error with detail
+// reason no_matching_device (v1.0.0 spec §2.3).
+func NoMatchingDeviceError() error {
+	return envelope.New(
+		envelope.CodeNotFound,
+		"no matching ready device available on host",
+	).WithDetails(map[string]any{"reason": DenyReasonNoMatchingDevice})
+}
+
+// IsNoMatchingDeviceError reports whether err is a no_matching_device refusal.
+func IsNoMatchingDeviceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	ae := envelope.As(err)
+	if ae.Code != envelope.CodeNotFound {
+		return false
+	}
+	m, ok := ae.Details.(map[string]any)
+	if !ok {
+		return false
+	}
+	r, _ := m["reason"].(string)
+	return r == DenyReasonNoMatchingDevice
+}
+
+// TransportIncompatibleError returns the canonical capability_unsupported error
+// with closed detail reason transport_incompatible.
+func TransportIncompatibleError() error {
+	return envelope.New(
+		envelope.CodeCapabilityUnsupported,
+		"requested transport mode is incompatible with host transport policy",
+	).WithDetails(map[string]any{"reason": DenyReasonTransportIncompatible})
+}

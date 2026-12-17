@@ -3,10 +3,14 @@ package lendui_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"os/exec"
 	"testing"
 	"time"
 
+	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lendui"
@@ -134,5 +138,272 @@ func TestLendUIFourKindSelectionTokenAndEmulatorGrant(t *testing.T) {
 	}
 	if dec.Selection.Serial != "emulator-5554" || dec.Selection.Platform != tunnel.PlatformAndroid || dec.Selection.DeviceKind != tunnel.DeviceKindEmulator || dec.Selection.TransportID != 4 {
 		t.Fatalf("unexpected selection: %+v", dec.Selection)
+	}
+}
+
+// TestLendUIVirtualDebugNoticeDOM verifies S2-1 (v1.0.0 spec §3): selecting an
+// Android emulator or iOS simulator under Debug rights renders the required
+// platform-specific virtual-device notice in consent-text, while physical
+// devices and non-Debug rights do not.
+func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name          string
+		rights        lend.Rights
+		dev           lend.DeviceOption
+		wantSubstring string
+		forbidSubstr  string
+	}{
+		{
+			name:   "android_emulator_debug_shows_loopback_notice",
+			rights: lend.RightsDebug,
+			dev: lend.DeviceOption{
+				Platform:    tunnel.PlatformAndroid,
+				DeviceKind:  tunnel.DeviceKindEmulator,
+				Serial:      "emulator-5554",
+				State:       "device",
+				Model:       "sdk_gphone64_arm64",
+				TransportID: 4,
+			},
+			wantSubstring: "Virtual device can reach this Mac's loopback services under Debug rights",
+			forbidSubstr:  "run programs on this Mac as you",
+		},
+		{
+			name:   "ios_simulator_debug_shows_host_exec_notice",
+			rights: lend.RightsDebug,
+			dev: lend.DeviceOption{
+				Platform:       tunnel.PlatformIOS,
+				DeviceKind:     tunnel.DeviceKindSimulator,
+				Serial:         "589C0CBE-9DBE-4537-8961-C899FAAAF66C",
+				State:          "shutdown",
+				Model:          "iPhone 17 Pro",
+				DeviceSet:      "/tmp/sim-set",
+				RequiresBoot:   true,
+				WDAEligibility: hostcap.WDANotBuilt,
+			},
+			wantSubstring: "Debug rights let the borrower run programs on this Mac as you",
+			forbidSubstr:  "loopback services",
+		},
+		{
+			name:   "android_physical_debug_hides_virtual_notices",
+			rights: lend.RightsDebug,
+			dev: lend.DeviceOption{
+				Platform:    tunnel.PlatformAndroid,
+				DeviceKind:  tunnel.DeviceKindPhysical,
+				Serial:      "USB-PHYS-1",
+				State:       "device",
+				Model:       "Pixel_9",
+				TransportID: 5,
+			},
+			forbidSubstr: "loopback services",
+		},
+		{
+			name:   "android_emulator_view_hides_debug_notice",
+			rights: lend.RightsView,
+			dev: lend.DeviceOption{
+				Platform:    tunnel.PlatformAndroid,
+				DeviceKind:  tunnel.DeviceKindEmulator,
+				Serial:      "emulator-5554",
+				State:       "device",
+				Model:       "sdk_gphone64_arm64",
+				TransportID: 4,
+			},
+			forbidSubstr: "loopback services",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := lend.ConsentPrompt{
+				RID:               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Broker:            "https://relay.example.com/slot",
+				CallerFingerprint: "0123456789abcdef",
+				CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+				RequestedRights:   tc.rights,
+				PlatformFilter:    lend.PlatformFilterAll,
+				KindFilter:        lend.KindFilterAny,
+				RequestedTTL:      10 * time.Minute,
+				MaxGrantTTL:       30 * time.Minute,
+				OfferExpiresAt:    now.Add(5 * time.Minute),
+				Devices:           []lend.DeviceOption{tc.dev},
+			}
+			srv, err := lendui.Start(lendui.Config{
+				Prompt: prompt,
+				Now:    func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			client := &http.Client{Timeout: 3 * time.Second}
+			jsResp, err := client.Get(srv.Origin() + "/app.js")
+			if err != nil {
+				t.Fatal(err)
+			}
+			appJS, err := io.ReadAll(jsResp.Body)
+			jsResp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			u, _ := srv.MintLaunchURL()
+			tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+			req, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+			req.Header.Set(lendui.HeaderSessionToken, tok)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapJSON, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			script := fmt.Sprintf(`
+const vm = require("vm");
+const assert = require("assert");
+function makeEl(id) {
+  return {
+    id, hidden: false, disabled: false, checked: false, textContent: "", className: "",
+    style: {}, children: [], listeners: {},
+    get firstChild() { return this.children[0] || null; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    appendChild(c) { this.children.push(c); },
+    focus() {}
+  };
+}
+const ids = [
+  "app","workspace","lang-switch","btn-lang-zh","btn-lang-en","progress-track",
+  "stepper-nav","stepper","step-connect","step-connect-dot","step-connect-label",
+  "step-review","step-review-dot","step-review-label","step-active","step-active-dot",
+  "step-active-label","step-ended","step-ended-dot","step-ended-label",
+  "caller-banner","caller-badge","view-loading","loading-heading","loading-desc",
+  "view-connecting","connecting-heading","connecting-desc","connecting-error",
+  "btn-cancel-connecting","spin-cancel-connecting","label-cancel-connecting",
+  "view-auth-error","auth-error-heading","auth-error-msg","auth-hint-p1","auth-hint-p2","auth-hint-p3",
+  "view-pending","pending-heading","pending-lead","dt-caller","meta-caller",
+  "dt-fp","meta-fp","dt-broker","meta-broker","dt-rights","meta-rights",
+  "dt-deadline","meta-deadline","advisory-block","advisory-label","meta-advisory",
+  "picker-heading","picker-legend","discovery-error","device-list","device-empty",
+  "picker-status","btn-refresh","spin-refresh","label-refresh",
+  "keep-awake","keep-awake-title","keep-awake-desc","consent-text","action-error",
+  "btn-cancel","spin-cancel","label-cancel","btn-deny","spin-deny","label-deny",
+  "btn-grant","spin-grant","label-grant","pending-footnote",
+  "view-granting","granting-heading","granting-desc","granting-error",
+  "btn-stop-granting","spin-stop-granting","label-stop-granting",
+  "view-active","active-heading","countdown-label","active-countdown","active-until",
+  "active-device","dt-active-fp","active-fp","dt-active-rights","active-rights",
+  "dt-active-lease","active-lease","dt-active-path","active-path","dt-active-link","active-link-wrap","active-link","dt-active-ka","active-keep-awake","active-error",
+  "btn-stop","spin-stop","label-stop","active-foot-p1","active-foot-p2",
+  "view-ended","ended-heading","ended-summary","ended-detail","ended-meta",
+  "dt-ended-device","ended-device","dt-ended-cause","ended-cause",
+  "dt-ended-path","ended-path-wrap","ended-path",
+  "dt-ended-timing","ended-timing-wrap","ended-timing",
+  "dt-ended-owner-attr","ended-owner-attr-wrap","ended-owner-attr",
+  "dt-ended-caller-attr","ended-caller-attr-wrap","ended-caller-attr",
+  "dt-ended-at","ended-at","ended-footnote"
+];
+const elements = {};
+for (const id of ids) elements[id] = makeEl(id);
+elements["keep-awake"].parentNode = makeEl("keep-awake-row");
+const snap = %s;
+let polled = 0;
+const sandbox = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  document: {
+    readyState: "complete",
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    getElementById: (id) => elements[id] || null,
+    createElement: (tag) => makeEl(tag),
+    addEventListener: () => {}
+  },
+  window: {
+    location: { hash: "#boot=" + "a".repeat(48), pathname: "/" },
+    history: { replaceState: () => {} }
+  },
+  fetch: async (url) => {
+    if (url === "/api/session") {
+      return { ok: true, status: 200, json: async () => ({ token: "tok" }) };
+    }
+    if (polled++ === 0) return { ok: true, status: 200, json: async () => snap };
+    return new Promise(() => {});
+  }
+};
+vm.runInNewContext(%q, sandbox);
+setTimeout(() => {
+  const want = %q;
+  const forbid = %q;
+  for (const lang of ["zh", "en"]) {
+    if (lang === "en") {
+      for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
+    }
+    const text = elements["consent-text"].textContent;
+    if (want) {
+      assert.ok(text.includes(want), lang + ": consent-text missing " + want + "; got: " + text);
+    }
+    if (forbid) {
+      assert.ok(!text.includes(forbid), lang + ": consent-text unexpectedly contains " + forbid + "; got: " + text);
+    }
+  }
+  process.exit(0);
+}, 250);
+`, string(snapJSON), string(appJS), tc.wantSubstring, tc.forbidSubstr)
+
+			nodeCtx, cancelNode := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancelNode()
+			if out, err := exec.CommandContext(nodeCtx, nodePath, "-e", script).CombinedOutput(); err != nil {
+				t.Fatalf("node DOM virtual notice test failed: %v\n%s", err, string(out))
+			}
+		})
+	}
+}
+
+// TestLendUIEmptyPickerDenyEmitsNoMatchingDevice verifies S2-4: denying when
+// zero matching devices exist emits the structured not_found / no_matching_device
+// selection instead of generic owner denial.
+func TestLendUIEmptyPickerDenyEmitsNoMatchingDevice(t *testing.T) {
+	now := time.Now().UTC()
+	prompt := lend.ConsentPrompt{
+		RID:               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Broker:            "https://relay.example.com/slot",
+		CallerFingerprint: "0123456789abcdef",
+		CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+		RequestedRights:   lend.RightsDebug,
+		PlatformFilter:    lend.PlatformFilterIOS,
+		KindFilter:        lend.KindFilterPhysical,
+		RequestedTTL:      10 * time.Minute,
+		MaxGrantTTL:       30 * time.Minute,
+		OfferExpiresAt:    now.Add(5 * time.Minute),
+		Devices:           nil,
+	}
+	srv, err := lendui.Start(lendui.Config{Prompt: prompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	u, _ := srv.MintLaunchURL()
+	tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+	resp, raw := doAuthedPOST(t, client, srv, tok, "/api/deny", `{}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/deny = %d: %s", resp.StatusCode, raw)
+	}
+	dec, err := srv.WaitDecision(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Selection.Action != lend.ActionDeny || dec.Selection.DenyCode != envelope.CodeNotFound || dec.Selection.Reason != lend.DenyReasonNoMatchingDevice {
+		t.Fatalf("empty picker deny selection = %+v, want (deny, not_found, no_matching_device)", dec.Selection)
 	}
 }

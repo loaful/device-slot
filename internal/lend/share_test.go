@@ -210,10 +210,13 @@ func TestRunShareTransportIDMismatchAndWrongCallerKeyRejected(t *testing.T) {
 	if len(all) != 2 || all[0].DeviceKind != "emulator" || all[1].DeviceKind != "physical" {
 		t.Fatalf("default lend picker should include both emulator and physical, got %+v", all)
 	}
-	physOnly := lend.FilterAndAnnotateDevicesForFilter(context.Background(), stateDir, []lend.DeviceOption{
+	physOnly, ferr := lend.FilterAndAnnotateDevicesForFilter(context.Background(), stateDir, []lend.DeviceOption{
 		{Serial: "emulator-5554", State: "device", TransportID: 9},
 		{Serial: "USB-PHYS-1", State: "device", TransportID: 10},
 	}, lend.PlatformFilterAll, lend.KindFilterPhysical, time.Now(), nil)
+	if ferr != nil {
+		t.Fatalf("FilterAndAnnotateDevicesForFilter: %v", ferr)
+	}
 	if len(physOnly) != 1 || physOnly[0].Serial != "USB-PHYS-1" {
 		t.Fatalf("physical-filtered lend picker must exclude emulator-*, got %+v", physOnly)
 	}

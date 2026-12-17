@@ -56,4 +56,4 @@ device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
   - **iOS simulator**: `SIMULATOR_UDID`, `SIMULATOR_DEVICE_SET`, `DEVICE_SLOT_LEASE` -> run `xcrun simctl --set "$SIMULATOR_DEVICE_SET" <verb> "$SIMULATOR_UDID" ...`
   - **Physical iOS device**: `IOS_DEVICE_ID` (for `xcrun devicectl ... --device "$IOS_DEVICE_ID"`), `IOS_DEVICE_UDID` (when reported), `DEVICE_SLOT_LEASE`
   - **Android**: `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE` (plus `ADB_SERVER_SOCKET` under `exec --scoped`)
-- **Remote iOS refusal**: remote iOS is unsupported and fails closed with `capability_unsupported` (exit 5); click-to-lend lists physical Android phones only.
+- **Remote iOS refusal (local pool)**: configured `"transport": "remote"` local-pool iOS slots fail closed with `capability_unsupported` (exit 5); click-to-lend admits Android physical phones and Android emulators under the host-wide virtual-device mutex.

@@ -198,6 +198,82 @@ func TestShareLendSetupGuardRefusesPhysicalAllowsEmulator(t *testing.T) {
 			t.Fatalf("emulator-* with lend brokers should be allowed, got code=%d out=%s", code, out)
 		}
 	})
+
+	// Case D (S2-3): share --dry-run enforces CheckVirtualDeviceMutex (M1) and
+	// expired-scoped revocation barriers, matching live share refusal.
+	t.Run("dry_run_enforces_virtual_mutex_and_expired_scoped", func(t *testing.T) {
+		home := t.TempDir()
+		stateDir := filepath.Join(home, "state")
+		if _, err := lend.SaveConfig(stateDir, lend.Config{Version: 1, ShareEnabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		pid := os.Getpid()
+		// Seed a live local lease on emulator-5554 -> M1 blocks dry-run on USB-PHYS-1.
+		if err := store.WriteLeaseAtomic(stateDir, "emulator-5554", store.LeaseRecord{
+			LeaseID:      "lse-local-emu-dry",
+			Serial:       "emulator-5554",
+			Slot:         "emulator-5554",
+			Platform:     "android",
+			Kind:         "emulator",
+			Owner:        "local-owner",
+			PID:          &pid,
+			Fence:        1,
+			Transport:    "local",
+			Scoped:       true,
+			ExpiresEpoch: now.Add(10 * time.Minute).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		code, out := runDry(t, home, stateDir, "USB-PHYS-1", 11)
+		if code != 5 {
+			t.Fatalf("share --dry-run under M1 virtual mutex: code=%d out=%s, want exit 5", code, out)
+		}
+		var envDoc struct {
+			Error *struct {
+				Code    string         `json:"code"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(out), &envDoc); err != nil {
+			t.Fatalf("decode dry-run JSON %q: %v", out, err)
+		}
+		if envDoc.Error == nil || envDoc.Error.Code != string(envelope.CodeResourceLocked) {
+			t.Fatalf("share --dry-run under M1 error = %+v, want resource_locked", envDoc.Error)
+		}
+		if reason, _ := envDoc.Error.Details["reason"].(string); reason != lend.DenyReasonVirtualDeviceExclusive {
+			t.Fatalf("share --dry-run under M1 details = %+v, want reason=virtual_device_exclusive", envDoc.Error.Details)
+		}
+		_ = store.DeleteLease(stateDir, "emulator-5554")
+
+		// Seed an expired live scoped lease on USB-PHYS-1 -> dry-run refuses with resource_locked.
+		if err := store.WriteLeaseAtomic(stateDir, "USB-PHYS-1", store.LeaseRecord{
+			LeaseID:      "lse-exp-scoped-dry",
+			Serial:       "USB-PHYS-1",
+			Slot:         "USB-PHYS-1",
+			Platform:     "android",
+			Kind:         "physical",
+			Owner:        "local-owner",
+			PID:          &pid,
+			Fence:        2,
+			Transport:    "local",
+			Scoped:       true,
+			ExpiresEpoch: now.Add(-1 * time.Minute).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		code, out = runDry(t, home, stateDir, "USB-PHYS-1", 11)
+		if code != 5 {
+			t.Fatalf("share --dry-run with expired live scoped lease: code=%d out=%s, want exit 5", code, out)
+		}
+		envDoc.Error = nil
+		if err := json.Unmarshal([]byte(out), &envDoc); err != nil {
+			t.Fatalf("decode dry-run JSON %q: %v", out, err)
+		}
+		if envDoc.Error == nil || envDoc.Error.Code != string(envelope.CodeResourceLocked) {
+			t.Fatalf("share --dry-run expired scoped error = %+v, want resource_locked", envDoc.Error)
+		}
+	})
 }
 
 func TestShareAndBorrowGrantStdinRelayScreenAndEOFRevoke(t *testing.T) {

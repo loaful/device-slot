@@ -33,6 +33,7 @@ const (
 	DenyReasonNoMatchingDevice       = "no_matching_device"
 	DenyReasonVirtualDeviceExclusive = "virtual_device_exclusive"
 	DenyReasonWDAUnavailable         = "wda_unavailable"
+	DenyReasonTransportIncompatible  = "transport_incompatible"
 
 	// MinLeaseTTL and MaxLeaseTTL bound requested and granted lend durations (spec §6).
 	MinLeaseTTL     = 10 * time.Second
@@ -236,14 +237,49 @@ func (f KindFilter) Matches(deviceKind string) bool {
 	}
 }
 
-// IsClosedDenyReason reports whether reason is one of the structured spec §2.3
-// Deny reason enum values.
+// IsClosedDenyReason reports whether reason is one of the structured closed
+// Deny reason enum values carried on lend/7 wire Deny frames.
 func IsClosedDenyReason(reason string) bool {
 	switch reason {
-	case DenyReasonNoMatchingDevice, DenyReasonVirtualDeviceExclusive, DenyReasonWDAUnavailable:
+	case DenyReasonNoMatchingDevice, DenyReasonVirtualDeviceExclusive, DenyReasonWDAUnavailable, DenyReasonTransportIncompatible:
 		return true
 	default:
 		return false
+	}
+}
+
+// validateWireDeny strictly validates a (Code, Reason) pair on a lend/7 wire
+// Deny frame and returns its normalized wire fields plus a locally authored
+// envelope error (never echoing peer-supplied text). Any unrecognized code,
+// free-text reason, or mismatched (Code, Reason) pair fails closed.
+func validateWireDeny(code envelope.Code, reason string) (wireCode envelope.Code, wireReason string, localErr error, ok bool) {
+	switch code {
+	case "", envelope.CodeLeaseNotApproved:
+		if reason != "" {
+			return "", "", nil, false
+		}
+		return envelope.CodeLeaseNotApproved, "", envelope.New(envelope.CodeLeaseNotApproved, "device owner denied the lend request"), true
+	case envelope.CodeResourceLocked:
+		if reason != DenyReasonVirtualDeviceExclusive {
+			return "", "", nil, false
+		}
+		return envelope.CodeResourceLocked, DenyReasonVirtualDeviceExclusive, VirtualMutexError(), true
+	case envelope.CodeCapabilityUnsupported:
+		switch reason {
+		case DenyReasonWDAUnavailable:
+			return envelope.CodeCapabilityUnsupported, DenyReasonWDAUnavailable, WDAUnavailableError(), true
+		case DenyReasonTransportIncompatible:
+			return envelope.CodeCapabilityUnsupported, DenyReasonTransportIncompatible, TransportIncompatibleError(), true
+		default:
+			return "", "", nil, false
+		}
+	case envelope.CodeNotFound:
+		if reason != DenyReasonNoMatchingDevice {
+			return "", "", nil, false
+		}
+		return envelope.CodeNotFound, DenyReasonNoMatchingDevice, NoMatchingDeviceError(), true
+	default:
+		return "", "", nil, false
 	}
 }
 

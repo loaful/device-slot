@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/sanitize"
 )
@@ -138,7 +139,10 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
 		}
 		if strings.EqualFold(ans, "deny") {
-			return lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}, nil
+			if len(prompt.Devices) == 0 && prompt.DiscoveryErr == "" {
+				return lend.ConsentSelection{Action: lend.ActionDeny, DenyCode: envelope.CodeNotFound, Reason: lend.DenyReasonNoMatchingDevice}, nil
+			}
+			return lend.ConsentSelection{Action: lend.ActionDeny}, nil
 		}
 		return lend.ConsentSelection{Action: lend.ActionCancel}, nil
 	}
@@ -151,7 +155,7 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 			return lend.ConsentSelection{Action: lend.ActionCancel}, nil
 		}
 		if strings.EqualFold(ans, "deny") {
-			return lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}, nil
+			return lend.ConsentSelection{Action: lend.ActionDeny}, nil
 		}
 		num, err := strconv.Atoi(ans)
 		if err != nil || num < 1 || num > len(prompt.Devices) {
@@ -197,20 +201,20 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 	switch strings.ToLower(ans) {
 	case "grant":
 		return lend.ConsentSelection{
-			Action:       lend.ActionGrant,
-			Serial:       chosen.Serial,
-			Platform:     chosen.EffectivePlatform(),
-			DeviceKind:   chosen.EffectiveDeviceKind(),
-			TransportID:  chosen.EffectiveTransportID(),
-			DeviceSet:    chosen.DeviceSet,
-			CoreDeviceID: chosen.CoreDeviceID,
-			Rights:       prompt.RequestedRights,
-			TTL:          effectiveTTL,
+			Action:         lend.ActionGrant,
+			Serial:         chosen.Serial,
+			Platform:       chosen.EffectivePlatform(),
+			DeviceKind:     chosen.EffectiveDeviceKind(),
+			TransportID:    chosen.EffectiveTransportID(),
+			DeviceSet:      chosen.DeviceSet,
+			CoreDeviceID:   chosen.CoreDeviceID,
+			WDAEligibility: chosen.WDAEligibility,
+			Rights:         prompt.RequestedRights,
+			TTL:            effectiveTTL,
 		}, nil
 	case "deny":
 		return lend.ConsentSelection{
 			Action: lend.ActionDeny,
-			Reason: "denied by device owner",
 		}, nil
 	default:
 		return lend.ConsentSelection{Action: lend.ActionCancel}, nil

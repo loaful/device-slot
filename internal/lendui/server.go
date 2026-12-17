@@ -1229,15 +1229,16 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 
 	dec := Decision{
 		Selection: lend.ConsentSelection{
-			Action:       lend.ActionGrant,
-			Serial:       req.Serial,
-			Platform:     matched.EffectivePlatform(),
-			DeviceKind:   matched.EffectiveDeviceKind(),
-			TransportID:  matched.EffectiveTransportID(),
-			DeviceSet:    matched.DeviceSet,
-			CoreDeviceID: matched.CoreDeviceID,
-			Rights:       req.Rights,
-			TTL:          ttl,
+			Action:         lend.ActionGrant,
+			Serial:         req.Serial,
+			Platform:       matched.EffectivePlatform(),
+			DeviceKind:     matched.EffectiveDeviceKind(),
+			TransportID:    matched.EffectiveTransportID(),
+			DeviceSet:      matched.DeviceSet,
+			CoreDeviceID:   matched.CoreDeviceID,
+			WDAEligibility: matched.WDAEligibility,
+			Rights:         req.Rights,
+			TTL:            ttl,
 		},
 		KeepAwake: req.KeepAwake,
 	}
@@ -1263,6 +1264,7 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "request is no longer pending")
 		return
 	}
+	noMatch := len(s.devices) == 0 && s.discoveryErr == ""
 	s.phase = PhaseEnded
 	s.stopIdleTimerLocked()
 	s.terminalCause = "denied"
@@ -1272,8 +1274,13 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
+	sel := lend.ConsentSelection{Action: lend.ActionDeny}
+	if noMatch {
+		sel.DenyCode = envelope.CodeNotFound
+		sel.Reason = lend.DenyReasonNoMatchingDevice
+	}
 	select {
-	case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}}:
+	case s.decisionCh <- Decision{Selection: sel}:
 	default:
 	}
 	writeJSON(w, http.StatusOK, snap)
