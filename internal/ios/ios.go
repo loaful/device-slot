@@ -1,12 +1,15 @@
-// Package ios is the sole local Apple device discovery runner. It locates
-// xcrun on PATH and executes strictly the two read-only list commands allowed
-// by spec §3/§6:
+// Package ios is the sole local Apple xcrun runner (execOwner).
 //
-//   - xcrun simctl [--set <dir>] list -j
-//   - xcrun devicectl list devices --json-output - --timeout 5
-//
-// It never boots, installs, launches, terminates, or erases any simulator or
-// device, and never relies on the nondeterministic "booted" selector.
+// For local slot discovery (`slot.Manager`), it runs strictly the two read-only
+// list commands (`xcrun simctl --set <dir> list -j` and `xcrun devicectl list
+// devices --json-output - --timeout 5`). For remote `cap/ios` sessions
+// (`internal/ioshost`), it exposes the widened v1.0.0 spec §4.2 operation
+// allowlist (bootstatus, shutdown, info, listapps, install, uninstall, launch,
+// terminate, logs, screenshot, pull/push) running every child in its own
+// process group tracked by a ProcessTracker sink. Every simulator call passes
+// `--set <dir>`, never uses `booted`, never passes `-` as a screenshot path,
+// never passes a leading-`/` path to `simctl spawn`, and never runs a shell or
+// Caller-supplied executable.
 package ios
 
 import (

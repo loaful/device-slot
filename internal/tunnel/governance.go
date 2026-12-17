@@ -26,9 +26,9 @@ type PathStats struct {
 	PeerSent, PeerLost uint64
 }
 
-// Note is a governance note delivered to the note handler.
+// Note is a governance or lifecycle note delivered to the note handler.
 type Note struct {
-	// Type is CtlTypePrepare or CtlTypeScreenTx.
+	// Type is CtlTypePrepare, CtlTypeScreenTx, or CtlTypeBootPhase.
 	Type string
 	// Path and Seq of a prepare: the candidate path class and the
 	// Caller's candidate sequence.
@@ -40,6 +40,8 @@ type Note struct {
 	// video sequence the Host wrote to the lane.
 	Gen  uint32
 	Sent uint64
+	// BootPhase of a boot_phase note: closed simulator boot phase enum.
+	BootPhase string
 }
 
 type echoWaiters struct {
@@ -109,20 +111,50 @@ func (s *Session) CtlRTT() time.Duration {
 	return s.watchdog.RTT()
 }
 
-// SetNoteHandler installs the receiver of governance notes.
+// SetNoteHandler installs the receiver of governance and lifecycle notes,
+// flushing any buffered early boot_phase notes on the Caller side.
 func (s *Session) SetNoteHandler(fn func(Note)) {
 	if s == nil {
 		return
 	}
 	s.handlerMu.Lock()
 	s.onNote = fn
+	var pending []Note
+	if fn != nil && len(s.pendingBootNotes) > 0 {
+		pending = s.pendingBootNotes
+		s.pendingBootNotes = nil
+	}
 	s.handlerMu.Unlock()
+	for _, n := range pending {
+		fn(n)
+	}
+}
+
+const maxPendingBootNotes = 8
+
+// AppendBoundedBootNote appends a CtlTypeBootPhase note to a bounded buffer,
+// coalescing consecutive duplicates and dropping oldest intermediate entries
+// when full so the initial phase and latest/terminal state (ready/failed) are
+// never lost.
+func AppendBoundedBootNote(buf []Note, n Note) []Note {
+	if len(buf) > 0 && buf[len(buf)-1].BootPhase == n.BootPhase {
+		return buf
+	}
+	if len(buf) >= maxPendingBootNotes {
+		copy(buf[1:], buf[2:])
+		buf[len(buf)-1] = n
+		return buf
+	}
+	return append(buf, n)
 }
 
 func (s *Session) deliverNote(n Note) {
-	s.handlerMu.RLock()
+	s.handlerMu.Lock()
 	fn := s.onNote
-	s.handlerMu.RUnlock()
+	if fn == nil && s.isClient && n.Type == CtlTypeBootPhase {
+		s.pendingBootNotes = AppendBoundedBootNote(s.pendingBootNotes, n)
+	}
+	s.handlerMu.Unlock()
 	if fn != nil {
 		fn(n)
 	}
@@ -203,4 +235,12 @@ func (s *Session) SendScreenTx(gen uint32, sent uint64) {
 		return
 	}
 	s.enqueueCtl(CtlMessage{Type: CtlTypeScreenTx, Gen: gen, Bytes: sent})
+}
+
+// SendBootPhase streams a closed-enum simulator boot phase from Host to Caller.
+func (s *Session) SendBootPhase(phase string) {
+	if s == nil || s.isClient || !ValidBootPhase(phase) {
+		return
+	}
+	s.enqueueCtl(CtlMessage{Type: CtlTypeBootPhase, BootPhase: phase})
 }

@@ -21,7 +21,8 @@ var layer2Pkgs = []string{"internal/session", "internal/tunnel", "internal/p2p",
 // driverPkgs are the platform driver packages Layer 2 may never reach.
 var driverPkgs = []string{
 	"internal/adb", "internal/adbproto", "internal/adbbridge", "internal/adbadapter",
-	"internal/adbcap", "internal/androidhost", "internal/screen", "internal/ios",
+	"internal/adbcap", "internal/androidhost", "internal/screen",
+	"internal/ios", "internal/ioscap", "internal/ioshost",
 }
 
 func goListDeps(t *testing.T, root, goos string, pkgs ...string) map[string][]string {
@@ -123,6 +124,29 @@ func TestAndroidHostImportedOnlyByCLI(t *testing.T) {
 		for _, imp := range f[1:] {
 			if imp == modPath+"internal/androidhost" && f[0] != modPath+"internal/cli" {
 				t.Errorf("%s imports internal/androidhost; only internal/cli may", f[0])
+			}
+		}
+	}
+}
+
+// TestIOSHostImportedOnlyByCLI: the iOS driver is wired only at the
+// composition root (tests may import it), mirroring TestAndroidHostImportedOnlyByCLI.
+func TestIOSHostImportedOnlyByCLI(t *testing.T) {
+	root := moduleRoot(t)
+	cmd := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Imports " "}}`, "./...")
+	cmd.Dir = root
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list: %v\n%s", err, b)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		for _, imp := range f[1:] {
+			if imp == modPath+"internal/ioshost" && f[0] != modPath+"internal/cli" {
+				t.Errorf("%s imports internal/ioshost; only internal/cli may", f[0])
 			}
 		}
 	}

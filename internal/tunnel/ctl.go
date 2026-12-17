@@ -46,7 +46,27 @@ const (
 	// sends the bulk of a lease's packets, so the Caller's bin loss covers
 	// both directions.
 	CtlTypePathStats = "path_stats"
+	// CtlTypeBootPhase streams closed-enum iOS simulator boot-on-grant phase
+	// transitions from Host to Caller (v1.0.0 spec §§2.2, 4.2).
+	CtlTypeBootPhase = "boot_phase"
+
+	// Closed simulator boot phase values carried on CtlTypeBootPhase.
+	BootPhaseStarting  = "starting"
+	BootPhaseBooting   = "booting"
+	BootPhaseMigration = "migration"
+	BootPhaseReady     = "ready"
+	BootPhaseFailed    = "failed"
 )
+
+// ValidBootPhase reports whether p is a closed-enum simulator boot phase.
+func ValidBootPhase(p string) bool {
+	switch p {
+	case BootPhaseStarting, BootPhaseBooting, BootPhaseMigration, BootPhaseReady, BootPhaseFailed:
+		return true
+	default:
+		return false
+	}
+}
 
 // CtlMessage is a bounded, typed control-lane record carried 1:1 over the
 // independent ctl EncryptedConn (spec §5.3, §5.4, v0.7.0 spec §1 D2).
@@ -69,6 +89,7 @@ type CtlMessage struct {
 	Attribution *PathAttribution `json:"attribution,omitempty"`
 	Gen         uint32           `json:"gen,omitempty"`
 	Screen      []byte           `json:"screen,omitempty"`
+	BootPhase   string           `json:"boot_phase,omitempty"`
 }
 
 func randomCtlNonce() string {
@@ -218,6 +239,9 @@ func validateCtlMessage(msg CtlMessage) error {
 	if msg.Type != CtlTypeCommit && msg.Type != CtlTypeCommitAck && msg.Type != CtlTypeCommitConfirm && msg.Base != 0 {
 		return envelope.New(envelope.CodeTicketInvalid, "unexpected commit base on ctl message")
 	}
+	if msg.Type != CtlTypeBootPhase && msg.BootPhase != "" {
+		return envelope.New(envelope.CodeTicketInvalid, "unexpected boot_phase on ctl message")
+	}
 	switch msg.Type {
 	case CtlTypeChallenge, CtlTypeAck:
 		if msg.Nonce == "" || len(msg.Nonce) > maxCtlNonceBytes || msg.Attempt == 0 {
@@ -278,6 +302,12 @@ func validateCtlMessage(msg CtlMessage) error {
 		if msg.Gen == 0 || msg.Bytes == 0 || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||
 			msg.Attempt != 0 || msg.Path != "" || msg.Epoch != 0 || msg.DataRXSeq != 0 {
 			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl screen_tx message")
+		}
+	case CtlTypeBootPhase:
+		if !ValidBootPhase(msg.BootPhase) || msg.Nonce != "" || msg.LeaseID != "" || msg.Fence != 0 ||
+			msg.Attempt != 0 || msg.Path != "" || msg.Epoch != 0 || msg.Cause != "" ||
+			msg.DataRXSeq != 0 || msg.Phase != "" || msg.Bytes != 0 {
+			return envelope.New(envelope.CodeTicketInvalid, "malformed ctl boot_phase message")
 		}
 	default:
 		return envelope.New(envelope.CodeTicketInvalid, "unknown ctl message type")

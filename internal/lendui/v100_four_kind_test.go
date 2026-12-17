@@ -512,3 +512,218 @@ func TestLendUIRefreshFailureFailsClosedAndBlocksGrant(t *testing.T) {
 		t.Fatalf("grant after recovery refresh = %d (%s), want 200", r.StatusCode, raw)
 	}
 }
+
+// TestLendUIIOSDebugConsentCopyDOM verifies S3-6: under Debug rights for iOS
+// devices whose wda_eligibility != eligible, both zh and en consent copy,
+// requested-rights summary, and Grant CTA honestly describe CLI-only iOS
+// debugging without claiming ADB shell or screen view/input, while keeping the
+// simulator-only host-exec notice.
+func TestLendUIIOSDebugConsentCopyDOM(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name         string
+		dev          lend.DeviceOption
+		wantENNotice bool
+	}{
+		{
+			name: "ios_simulator_debug_cli_only_with_host_exec_notice",
+			dev: lend.DeviceOption{
+				Platform:       tunnel.PlatformIOS,
+				DeviceKind:     tunnel.DeviceKindSimulator,
+				Serial:         "589C0CBE-9DBE-4537-8961-C899FAAAF66C",
+				State:          "shutdown",
+				Model:          "iPhone 17 Pro",
+				DeviceSet:      "/tmp/sim-set",
+				RequiresBoot:   true,
+				WDAEligibility: hostcap.WDANotBuilt,
+			},
+			wantENNotice: true,
+		},
+		{
+			name: "ios_physical_debug_cli_only_without_simulator_notice",
+			dev: lend.DeviceOption{
+				Platform:       tunnel.PlatformIOS,
+				DeviceKind:     tunnel.DeviceKindPhysical,
+				Serial:         "00008140-001122334455",
+				State:          "device",
+				Model:          "QA iPhone",
+				CoreDeviceID:   "CORE-1",
+				WDAEligibility: hostcap.WDANotBuilt,
+			},
+			wantENNotice: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := lend.ConsentPrompt{
+				RID:               "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				Broker:            "https://relay.example.com/slot",
+				CallerFingerprint: "0123456789abcdef",
+				CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+				RequestedRights:   lend.RightsDebug,
+				PlatformFilter:    lend.PlatformFilterIOS,
+				KindFilter:        lend.KindFilterAny,
+				RequestedTTL:      10 * time.Minute,
+				MaxGrantTTL:       30 * time.Minute,
+				OfferExpiresAt:    now.Add(5 * time.Minute),
+				Devices:           []lend.DeviceOption{tc.dev},
+			}
+			srv, err := lendui.Start(lendui.Config{
+				Prompt: prompt,
+				Now:    func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			client := &http.Client{Timeout: 3 * time.Second}
+			jsResp, err := client.Get(srv.Origin() + "/app.js")
+			if err != nil {
+				t.Fatal(err)
+			}
+			appJS, err := io.ReadAll(jsResp.Body)
+			jsResp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			u, _ := srv.MintLaunchURL()
+			tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+			req, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+			req.Header.Set(lendui.HeaderSessionToken, tok)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapJSON, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			script := fmt.Sprintf(`
+const vm = require("vm");
+const assert = require("assert");
+function makeEl(id) {
+  return {
+    id, hidden: false, disabled: false, checked: false, textContent: "", className: "",
+    style: {}, children: [], listeners: {},
+    get firstChild() { return this.children[0] || null; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    appendChild(c) { this.children.push(c); },
+    focus() {}
+  };
+}
+const ids = [
+  "app","workspace","lang-switch","btn-lang-zh","btn-lang-en","progress-track",
+  "stepper-nav","stepper","step-connect","step-connect-dot","step-connect-label",
+  "step-review","step-review-dot","step-review-label","step-active","step-active-dot",
+  "step-active-label","step-ended","step-ended-dot","step-ended-label",
+  "caller-banner","caller-badge","view-loading","loading-heading","loading-desc",
+  "view-connecting","connecting-heading","connecting-desc","connecting-error",
+  "btn-cancel-connecting","spin-cancel-connecting","label-cancel-connecting",
+  "view-auth-error","auth-error-heading","auth-error-msg","auth-hint-p1","auth-hint-p2","auth-hint-p3",
+  "view-pending","pending-heading","pending-lead","dt-caller","meta-caller",
+  "dt-fp","meta-fp","dt-broker","meta-broker","dt-rights","meta-rights",
+  "dt-deadline","meta-deadline","advisory-block","advisory-label","meta-advisory",
+  "picker-heading","picker-legend","discovery-error","device-list","device-empty",
+  "picker-status","btn-refresh","spin-refresh","label-refresh",
+  "keep-awake","keep-awake-title","keep-awake-desc","consent-text","action-error",
+  "btn-cancel","spin-cancel","label-cancel","btn-deny","spin-deny","label-deny",
+  "btn-grant","spin-grant","label-grant","pending-footnote",
+  "view-granting","granting-heading","granting-desc","granting-error",
+  "btn-stop-granting","spin-stop-granting","label-stop-granting",
+  "view-active","active-heading","countdown-label","active-countdown","active-until",
+  "active-device","dt-active-fp","active-fp","dt-active-rights","active-rights",
+  "dt-active-lease","active-lease","dt-active-path","active-path","dt-active-link","active-link-wrap","active-link","dt-active-ka","active-keep-awake","active-error",
+  "btn-stop","spin-stop","label-stop","active-foot-p1","active-foot-p2",
+  "view-ended","ended-heading","ended-summary","ended-detail","ended-meta",
+  "dt-ended-device","ended-device","dt-ended-cause","ended-cause",
+  "dt-ended-path","ended-path-wrap","ended-path",
+  "dt-ended-timing","ended-timing-wrap","ended-timing",
+  "dt-ended-owner-attr","ended-owner-attr-wrap","ended-owner-attr",
+  "dt-ended-caller-attr","ended-caller-attr-wrap","ended-caller-attr",
+  "dt-ended-at","ended-at","ended-footnote"
+];
+const elements = {};
+for (const id of ids) elements[id] = makeEl(id);
+elements["keep-awake"].parentNode = makeEl("keep-awake-row");
+const snap = %s;
+let polled = 0;
+const sandbox = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  document: {
+    readyState: "complete",
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    getElementById: (id) => elements[id] || null,
+    createElement: (tag) => makeEl(tag),
+    addEventListener: () => {}
+  },
+  window: {
+    location: { hash: "#boot=" + "a".repeat(48), pathname: "/" },
+    history: { replaceState: () => {} }
+  },
+  fetch: async (url) => {
+    if (url === "/api/session") {
+      return { ok: true, status: 200, json: async () => ({ token: "tok" }) };
+    }
+    if (polled++ === 0) return { ok: true, status: 200, json: async () => snap };
+    return new Promise(() => {});
+  }
+};
+vm.runInNewContext(%q, sandbox);
+setTimeout(() => {
+  const wantNotice = %v;
+  // ZH checks
+  const zhConsent = elements["consent-text"].textContent;
+  const zhMeta = elements["meta-rights"].textContent;
+  const zhGrant = elements["label-grant"].textContent;
+  assert.ok(!zhConsent.includes("ADB"), "zh consent-text mentions ADB: " + zhConsent);
+  assert.ok(!zhMeta.includes("ADB"), "zh meta-rights mentions ADB: " + zhMeta);
+  assert.ok(!zhGrant.includes("ADB"), "zh grant label mentions ADB: " + zhGrant);
+  assert.ok(!zhConsent.includes("查看和操作屏幕"), "zh consent promises screen: " + zhConsent);
+  assert.ok(zhConsent.includes("仅 CLI"), "zh consent missing CLI-only note: " + zhConsent);
+  assert.ok(zhGrant.includes("远程 iOS CLI 调试"), "zh grant missing iOS CLI label: " + zhGrant);
+  if (wantNotice) {
+    assert.ok(zhConsent.includes("run programs on this Mac as you"), "zh missing sim notice: " + zhConsent);
+  } else {
+    assert.ok(!zhConsent.includes("run programs on this Mac as you"), "zh unexpected sim notice: " + zhConsent);
+  }
+  // Switch to EN
+  for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
+  const enConsent = elements["consent-text"].textContent;
+  const enMeta = elements["meta-rights"].textContent;
+  const enGrant = elements["label-grant"].textContent;
+  assert.ok(!enConsent.includes("ADB"), "en consent-text mentions ADB: " + enConsent);
+  assert.ok(!enMeta.includes("ADB"), "en meta-rights mentions ADB: " + enMeta);
+  assert.ok(!enGrant.includes("ADB"), "en grant label mentions ADB: " + enGrant);
+  assert.ok(!enConsent.includes("screen view/input"), "en consent promises screen: " + enConsent);
+  assert.ok(enConsent.includes("CLI-only"), "en consent missing CLI-only: " + enConsent);
+  assert.ok(enGrant.includes("Grant iOS CLI debugging on"), "en grant missing iOS CLI label: " + enGrant);
+  if (wantNotice) {
+    assert.ok(enConsent.includes("run programs on this Mac as you"), "en missing sim notice: " + enConsent);
+  } else {
+    assert.ok(!enConsent.includes("run programs on this Mac as you"), "en unexpected sim notice: " + enConsent);
+  }
+  process.exit(0);
+}, 250);
+`, string(snapJSON), string(appJS), tc.wantENNotice)
+
+			nodeCtx, cancelNode := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancelNode()
+			if out, err := exec.CommandContext(nodeCtx, nodePath, "-e", script).CombinedOutput(); err != nil {
+				t.Fatalf("node DOM iOS debug consent test failed: %v\n%s", err, string(out))
+			}
+		})
+	}
+}

@@ -173,16 +173,30 @@ func (p *ttyLendPresenter) Present(ctx context.Context, prompt lend.ConsentPromp
 	fmt.Fprintf(p.errOut, "\n")
 	switch prompt.RequestedRights {
 	case lend.RightsDebug:
-		fmt.Fprintf(p.errOut, "Grant full ADB debugging on %s\n", model)
-		fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, run, and read app data on this phone until %s (includes ADB shell, pushing/running binaries, and screen view/input). Apps installed or changes made remain after the lend ends.\n", untilLocal)
-		if chosen.IsVirtual() {
-			if chosen.EffectivePlatform() == "ios" {
-				fmt.Fprintf(p.errOut, "Notice: Debug rights let the borrower run programs on this Mac as you.\n")
+		if chosen.EffectivePlatform() == "ios" {
+			if chosen.ScreenEligible() {
+				fmt.Fprintf(p.errOut, "Grant remote iOS debugging on %s\n", model)
+				fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, launch, inspect apps/logs, read/write app data, and view/control the screen on this iOS device until %s. Apps installed or changes made remain after the lend ends.\n", untilLocal)
+				if chosen.IsVirtual() {
+					fmt.Fprintf(p.errOut, "Notice: Debug rights let the borrower run programs on this Mac as you.\n")
+				}
+				fmt.Fprintf(p.errOut, "Type \"grant\" to Grant remote iOS debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
 			} else {
+				fmt.Fprintf(p.errOut, "Grant remote iOS CLI debugging on %s\n", model)
+				fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, launch, inspect apps/logs, capture screenshots, and read/write app data on this iOS device until %s (CLI-only; no live screen stream). Apps installed or changes made remain after the lend ends.\n", untilLocal)
+				if chosen.IsVirtual() {
+					fmt.Fprintf(p.errOut, "Notice: Debug rights let the borrower run programs on this Mac as you.\n")
+				}
+				fmt.Fprintf(p.errOut, "Type \"grant\" to Grant remote iOS CLI debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
+			}
+		} else {
+			fmt.Fprintf(p.errOut, "Grant full ADB debugging on %s\n", model)
+			fmt.Fprintf(p.errOut, "Anyone using the caller's computer account can install, run, and read app data on this phone until %s (includes ADB shell, pushing/running binaries, and screen view/input). Apps installed or changes made remain after the lend ends.\n", untilLocal)
+			if chosen.IsVirtual() {
 				fmt.Fprintf(p.errOut, "Notice: Virtual device can reach this Mac's loopback services under Debug rights.\n")
 			}
+			fmt.Fprintf(p.errOut, "Type \"grant\" to Grant full ADB debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
 		}
-		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant full ADB debugging on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)
 	case lend.RightsInteract:
 		fmt.Fprintf(p.errOut, "Grant screen view and input on %s until %s (touch/key/text/scroll; no clipboard or ADB shell).\n", model, untilLocal)
 		fmt.Fprintf(p.errOut, "Type \"grant\" to Grant screen view and input on %s, \"deny\" to refuse, or press Enter to Cancel [Cancel]: ", model)

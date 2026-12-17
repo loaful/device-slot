@@ -50,6 +50,7 @@ var noExecRoots = []string{
 	"internal/screenui",
 	"internal/p2p",
 	"internal/screen",
+	"internal/ioscap",
 	// The release client downloads and verifies; delegating to brew and
 	// smoke-running a new binary stay in internal/cli via internal/execrun.
 	"internal/upgrade",
@@ -64,6 +65,7 @@ var noTCPListenPkgs = []string{
 	"internal/tunnel",
 	"internal/lend",
 	"internal/screen",
+	"internal/ioscap",
 	"internal/upgrade",
 }
 

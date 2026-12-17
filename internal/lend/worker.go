@@ -356,6 +356,9 @@ type WorkerConfig struct {
 
 	OnRIDLocked      func(ctx context.Context, rid string) (cleanup func(), err error)
 	OnGrantActivated func(ActiveLendInfo)
+	// OnBootPhase observes closed-enum simulator boot-on-grant transitions on
+	// the Host (in addition to streaming them to the Caller over ctl).
+	OnBootPhase func(phase string)
 	// Share-only callbacks (nil for interactive lend).
 	OnGrantIssued func(grant *Grant, info ActiveLendInfo) error
 	CancelCh      <-chan struct{}
@@ -1002,6 +1005,44 @@ func serveGrantedHostSession(
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
 
+	var (
+		bootPhaseMu  sync.Mutex
+		bootPhases   []string
+		bootTerminal bool
+		bootLink     *session.Link
+	)
+	onBootPhase := func(phase string) {
+		if !tunnel.ValidBootPhase(phase) {
+			return
+		}
+		bootPhaseMu.Lock()
+		if bootTerminal {
+			bootPhaseMu.Unlock()
+			return
+		}
+		if len(bootPhases) == 0 || bootPhases[len(bootPhases)-1] != phase {
+			if len(bootPhases) >= 8 {
+				copy(bootPhases[1:], bootPhases[2:])
+				bootPhases[len(bootPhases)-1] = phase
+			} else {
+				bootPhases = append(bootPhases, phase)
+			}
+		}
+		if phase == tunnel.BootPhaseReady || phase == tunnel.BootPhaseFailed {
+			bootTerminal = true
+		}
+		if bootLink != nil {
+			// Serialize live sends with replay under bootPhaseMu so a live
+			// phase can never overtake replayed history or leave a stale
+			// non-terminal phase after ready/failed (enqueueCtl is non-blocking).
+			bootLink.SendBootPhase(phase)
+		}
+		bootPhaseMu.Unlock()
+		if cfg.OnBootPhase != nil {
+			cfg.OnBootPhase(phase)
+		}
+	}
+
 	bridge, err := cfg.HostDriver.OpenDevice(hostcap.DeviceSpec{
 		Ticket:                      tk,
 		ExpiresAt:                   granted.expiresWall,
@@ -1011,6 +1052,8 @@ func serveGrantedHostSession(
 		DeviceSet:                   granted.deviceSet,
 		CoreDeviceID:                granted.coreDeviceID,
 		RequiresBoot:                granted.requiresBoot,
+		OnBootPhase:                 onBootPhase,
+		Gate:                        lgate.Gate,
 		StateDir:                    cfg.StateDir,
 		RevSocketRoot:               store.RevSocketDir(cfg.StateDir),
 		Now:                         cfg.now,
@@ -1054,7 +1097,15 @@ func serveGrantedHostSession(
 	dataDialer, err := NewLendDataDialer(brokerURL, granted.grant.DataRouteID, cfg.HTTPClient)
 	if err != nil {
 		_ = gate.Revoke(envelope.CodeInternal)
-		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
+		bridge.WaitCleanup()
+		var relErr error
+		if bridge.CleanupPending() {
+			lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
+			relErr = markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout())
+		} else {
+			lgate.settleReuse(nil)
+			relErr = releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
+		}
 		_ = ctlSrv.Close()
 		_ = bridge.Close()
 		if relErr != nil {
@@ -1365,6 +1416,14 @@ func serveGrantedHostSession(
 				chosen = termSignal{cause: string(tunnel.CauseTransportError), detail: closedDetailForCause(tunnel.CauseTransportError), code: envelope.As(serveErr).Code}
 				hasChosen = true
 			}
+			if serveErr == nil && !gate.Stopped() {
+				bootPhaseMu.Lock()
+				for _, p := range bootPhases {
+					hostTr.SendBootPhase(p)
+				}
+				bootLink = hostTr
+				bootPhaseMu.Unlock()
+			}
 			if serveErr == nil && !gate.Stopped() && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
 				if a := hostTr.LocalAttribution(); a != nil {
@@ -1518,7 +1577,7 @@ func serveGrantedHostSession(
 	bridge.WaitCleanup()
 	if bridge.CleanupPending() {
 		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
-		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "reverse cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
 	} else {
 		lgate.settleReuse(nil)
 		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
@@ -1574,7 +1633,7 @@ func serveGrantedHostSession(
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()
-	_ = bridge.Close()
+	recordCleanupErr(bridge.Close())
 
 	resReport := closeReport
 	var resOwnerAttr, resCallerAttr *PathAttribution
