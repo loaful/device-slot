@@ -1483,10 +1483,12 @@ func signalProxyQueue(ch chan struct{}) {
 
 var errProxyQueueClosed = envelope.New(envelope.CodeSlotOffline, "screen connection input queue closed")
 
-// push appends it in arrival order. A touch move supersedes the newest
-// still-pending sendable item when that item is a move for the same
-// (pointer_id, epoch, gen): no reliable event can sit between them, because
-// any reliable event would itself be the newest sendable item.
+// push appends it in arrival order. A touch move supersedes the pending
+// move of the same (pointer_id, epoch, gen) when only moves of other
+// pointers lie between them, and a scroll absorbs the pending scroll past
+// moves: no discrete event or echo is ever crossed. A run of moves ahead of
+// a discrete event is thus at most one move per pointer, each of which the
+// relay pacer spaces 50 ms apart (spec §14, codex-02 S3).
 func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 	for {
 		q.mu.Lock()
@@ -1501,10 +1503,15 @@ func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 					if prev.kind == proxyItemCoalesced {
 						continue
 					}
-					if isProxyMove(prev) && prev.in.PointerID == it.in.PointerID && prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
-						q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+					if isProxyMove(prev) && prev.in.PointerID == it.in.PointerID {
+						if prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
+							q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+						}
+						break
 					}
-					break
+					if !isProxyMove(prev) {
+						break // never cross a scroll, a discrete event or an echo
+					}
 				}
 			}
 			if it.kind == proxyItemInput && it.in.Op == "scroll" {
@@ -1515,12 +1522,17 @@ func (q *proxyInputQueue) push(ctx context.Context, it proxyItem) error {
 					if prev.kind == proxyItemCoalesced {
 						continue
 					}
-					if prev.kind == proxyItemInput && prev.in.Op == "scroll" && prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
-						it.in.HScroll = max(-16, min(16, it.in.HScroll+prev.in.HScroll))
-						it.in.VScroll = max(-16, min(16, it.in.VScroll+prev.in.VScroll))
-						q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+					if prev.kind == proxyItemInput && prev.in.Op == "scroll" {
+						if prev.in.Epoch == it.in.Epoch && prev.gen == it.gen {
+							it.in.HScroll = max(-16, min(16, it.in.HScroll+prev.in.HScroll))
+							it.in.VScroll = max(-16, min(16, it.in.VScroll+prev.in.VScroll))
+							q.items[j] = proxyItem{kind: proxyItemCoalesced, origID: prev.origID}
+						}
+						break
 					}
-					break
+					if !isProxyContinuous(prev) {
+						break
+					}
 				}
 			}
 			q.items = append(q.items, it)
@@ -1582,12 +1594,13 @@ type proxyPacer struct {
 }
 
 // claim takes the next continuous slot at now (zero) or reports how long
-// until it is free; force takes it at once (a discrete event is waiting
-// behind the move, and pacing never delays a discrete event).
-func (pc *proxyPacer) claim(now time.Time, force bool) time.Duration {
+// until it is free. The 50 ms spacing is hard: a discrete event queued
+// behind a move waits for it (at most one move per pointer and one scroll,
+// see push), and is itself never paced.
+func (pc *proxyPacer) claim(now time.Time) time.Duration {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	if !force && !pc.last.IsZero() {
+	if !pc.last.IsZero() {
 		if wait := pc.last.Add(proxyRelayContinuousGap).Sub(now); wait > 0 {
 			return wait
 		}
@@ -1600,11 +1613,9 @@ func (pc *proxyPacer) claim(now time.Time, force bool) time.Duration {
 }
 
 // popPaced is pop, except that with a pacer (relay) a MOVE or scroll at the
-// head goes out only once it claims the pacer's slot. A discrete event
-// (DOWN/UP/KEY/TEXT, an echo) queued behind it releases it at once, so
-// pacing never delays a discrete event; a continuous event behind it never
-// does. Eligibility is rechecked on every wake, including an arrival at an
-// empty queue.
+// head goes out only once it claims the pacer's slot; nothing queued behind
+// it releases it early. Eligibility is rechecked on every wake, including
+// an arrival at an empty queue.
 func (q *proxyInputQueue) popPaced(ctx context.Context, pacer *proxyPacer, now func() time.Time) (proxyItem, bool) {
 	for {
 		q.mu.Lock()
@@ -1622,10 +1633,7 @@ func (q *proxyInputQueue) popPaced(ctx context.Context, pacer *proxyPacer, now f
 			continue
 		}
 		if pacer != nil && isProxyContinuous(q.items[0]) {
-			discrete := slices.ContainsFunc(q.items[1:], func(it proxyItem) bool {
-				return it.kind != proxyItemCoalesced && !isProxyContinuous(it)
-			})
-			if wait := pacer.claim(now(), discrete); wait > 0 {
+			if wait := pacer.claim(now()); wait > 0 {
 				q.mu.Unlock()
 				t := time.NewTimer(wait)
 				select {
