@@ -1257,6 +1257,12 @@ interface UIStateView {
 const SESSION_HEADER = "X-Device-Slot-Token";
 const STATE_POLL_MS = 10_000;
 const PENDING_POLL_MS = 2_000;
+/**
+ * A carrier change is read again after this long: `screen ui` re-reads a
+ * borrow --hold lease's link at most once a second, so the immediate read
+ * may still return the cached old path.
+ */
+const LINK_TRAILING_POLL_MS = 1_200;
 const COUNTDOWN_LOW_SECONDS = 120;
 
 /**
@@ -1288,6 +1294,10 @@ class ScreenShell {
   /** The loopback API stopped answering (screen ui exited): no more polls. */
   #apiGone = false;
   #pollTimer = 0;
+  #linkTimer = 0;
+  /** Polls started and the newest one applied: an older answer never replaces a newer one. */
+  #pollSeq = 0;
+  #pollApplied = 0;
   #wasConnected = false;
   #clockSkewSec = 0;
   #released = false;
@@ -1363,6 +1373,7 @@ class ScreenShell {
     this.#apiGone = true;
     clearStoredSession();
     window.clearInterval(this.#pollTimer);
+    window.clearTimeout(this.#linkTimer);
     this.#lease = null;
     this.#pending = null;
     this.render();
@@ -1370,6 +1381,7 @@ class ScreenShell {
 
   async #pollState(): Promise<void> {
     if (this.#released || this.#apiGone) return;
+    const seq = ++this.#pollSeq;
     try {
       const res = await fetch("/api/state", {
         headers: { [SESSION_HEADER]: this.#session },
@@ -1385,6 +1397,8 @@ class ScreenShell {
       // The API may have gone (or the lease been released) while the body
       // was in flight; a stale answer must not restore lease actions.
       if (this.#apiGone || this.#released) return;
+      if (seq < this.#pollApplied) return; // a newer poll already answered
+      this.#pollApplied = seq;
       this.#clockSkewSec = st.now_unix - Date.now() / 1000;
       this.#lease = st.lease ?? null;
       this.#pending = st.pending ?? null;
@@ -1488,7 +1502,11 @@ class ScreenShell {
       // A carrier change (a switch or a reconnect ended): read the new
       // path, epoch and round trip now rather than at the next poll.
       this.#lastCarrier = carrier;
-      if (this.#stateKnown) void this.#pollState();
+      if (this.#stateKnown) {
+        void this.#pollState();
+        window.clearTimeout(this.#linkTimer);
+        this.#linkTimer = window.setTimeout(() => void this.#pollState(), LINK_TRAILING_POLL_MS);
+      }
     }
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
       ? "ended"

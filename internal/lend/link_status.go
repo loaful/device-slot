@@ -46,7 +46,7 @@ func rttMs(d time.Duration) uint32 {
 		return 0
 	}
 	ms := (d + time.Millisecond/2) / time.Millisecond
-	return uint32(min(max(ms, 1), 60_000))
+	return uint32(min(max(ms, 1), maxLinkRTTMs))
 }
 
 // Sanitized drops any value outside the closed vocabularies.
@@ -62,5 +62,16 @@ func (s LinkStatus) Sanitized() LinkStatus {
 		s.Path = ""
 	}
 	s.Reconnects, s.Switches = max(s.Reconnects, 0), max(s.Switches, 0)
+	s.RTTMs = min(s.RTTMs, maxLinkRTTMs)
+	return s
+}
+
+// maxLinkRTTMs bounds a reported RTT (one minute).
+const maxLinkRTTMs = 60_000
+
+// Ended is s as the final status of a link that is over: state ended and
+// no RTT (nothing is measured any more).
+func (s LinkStatus) Ended() LinkStatus {
+	s.State, s.RTTMs = session.LinkStateEnded, 0
 	return s
 }

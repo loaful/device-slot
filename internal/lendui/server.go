@@ -567,6 +567,11 @@ func (s *Server) SetEndedWithReport(cause, detail string, endedAt time.Time, rep
 			if s.keepAwakeStatus == KeepAwakeActive || s.keepAwakeStatus == KeepAwakeStarting {
 				s.keepAwakeStatus = KeepAwakeEnded
 			}
+			if s.active != nil && s.active.Link != nil {
+				// The lend is over: the last telemetry is final, never live.
+				ended := s.active.Link.Ended()
+				s.active.Link = &ended
+			}
 			s.broadcastLocked()
 		}
 	}

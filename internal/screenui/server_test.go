@@ -657,11 +657,38 @@ func TestScreenUIPageHarness(t *testing.T) {
 	}
 	expires := time.Now().Add(ttl)
 	var mu sync.Mutex
+	// DEVICE_SLOT_SCREENUI_HARNESS_LINK_FLIP_FILE: the link reads as a
+	// reconnecting direct_lan epoch 1 until that file exists, then as the
+	// live relay epoch 2, re-read at most once per second like a borrow
+	// --hold lease's link over its control socket.
+	flipFile := os.Getenv("DEVICE_SLOT_SCREENUI_HARNESS_LINK_FLIP_FILE")
+	live := LinkView{State: "live", Path: "relay", Epoch: 2, RTTMs: 112, Reconnects: 1}
+	var (
+		linkMu   sync.Mutex
+		link     = live
+		linkRead time.Time
+	)
+	readLink := func() LinkView {
+		if flipFile == "" {
+			return live
+		}
+		linkMu.Lock()
+		defer linkMu.Unlock()
+		if time.Since(linkRead) >= time.Second {
+			linkRead = time.Now()
+			if _, err := os.Stat(flipFile); err == nil {
+				link = live
+			} else {
+				link = LinkView{State: "reconnecting", Path: "direct_lan", Epoch: 1}
+			}
+		}
+		return link
+	}
 	srv, err := Start(Config{
 		SocketPath: sock,
 		Lease: func() (Lease, bool) {
-			return Lease{LeaseID: "sl-page-harness", Serial: "fake-browser-1", ExpiresAt: expires,
-				Link: &LinkView{State: "live", Path: "relay", Epoch: 2, RTTMs: 112, Reconnects: 1}}, true
+			l := readLink()
+			return Lease{LeaseID: "sl-page-harness", Serial: "fake-browser-1", ExpiresAt: expires, Link: &l}, true
 		},
 		Release: func(context.Context) error {
 			mu.Lock()

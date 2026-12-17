@@ -117,6 +117,7 @@ func (v LinkView) sanitized() (LinkView, bool) {
 		v.Path = ""
 	}
 	v.Reconnects, v.Switches = max(v.Reconnects, 0), max(v.Switches, 0)
+	v.RTTMs = min(v.RTTMs, 60_000) // one minute
 	return v, true
 }
 
