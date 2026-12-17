@@ -114,18 +114,34 @@ func hxWireLine(r hxResult) string {
 		return fmt.Sprintf("%.0f (%.0f%%) / %.0f MiB (%.0f%%)", msgs[cl]*g, 100*msgs[cl]*g/hxChannelCap,
 			bytes[cl]*g/(1<<20), 100*bytes[cl]*g/hxChannelByteCap)
 	}
-	var sbF, sbB float64
-	if d := r.OwnerScreen.Dur.Seconds(); d > 0 {
-		sbF, sbB = float64(r.OwnerScreen.Frames)/d, float64(r.OwnerScreen.Bytes)/d
-	}
-	maxF, maxB := float64(tunnel.DefaultRelayScreenMaxFrames), float64(tunnel.DefaultRelayScreenMaxBytes)
-	return fmt.Sprintf("| %s | %s | %.1f | %d / %d | %.2f (%s) | %.2f | %.2f | %s | %s | %s | %s | %.1f / %.1f KiB | %.0f (%.0f%%) / %.0f MiB (%.0f%%) | %s | %s |",
+	return fmt.Sprintf("| %s | %s | %.1f | %d / %d | %.2f (%s) | %.2f | %.2f | %s | %s | %s | %s | %s | %s | %s |",
 		r.Scenario, orDash(r.Path), r.WireWindowDur.Seconds(), r.TapsSent, r.Moves,
 		msgs["c"], hxWireDirs(r, "c"), msgs["v"], msgs["d"], orDash(strings.Join(other, ", ")),
-		proj("c"), proj("v"),
+		proj("c"), proj("d"), proj("v"),
 		hxWireLasts(msgs["c"], hxChannelCap, bytes["c"], hxChannelByteCap)+" / "+hxWireLasts(msgs["v"], hxChannelCap, bytes["v"], hxChannelByteCap),
-		sbF, sbB/1024, sbF*g, 100*sbF*g/maxF, sbB*g/(1<<20), 100*sbB*g/maxB,
-		hxWireLasts(sbF, maxF, sbB, maxB), r.Channels)
+		hxScreenBudgetBound(r), r.Channels)
+}
+
+// hxScreenBudgetBound projects the lease's ScreenBudget use onto a 2 h
+// grant from the Owner's close_report screen counters. Those count the Host
+// ScreenLane's authenticated frames and payload bytes; the budget also
+// charges the relay handshake, the record framing and AEAD overhead, and
+// keeps a 2-frame / 4 KiB reserve, so the projection is a lower bound on
+// the charge and the lifetime an upper bound ("n/a" without the counters).
+func hxScreenBudgetBound(r hxResult) string {
+	d := r.OwnerScreen.Dur.Seconds()
+	if d <= 0 || r.OwnerScreen.Frames == 0 {
+		return "n/a (no Owner close_report screen counters)"
+	}
+	g := hxGrant.Seconds()
+	maxF, maxB := float64(tunnel.DefaultRelayScreenMaxFrames), float64(tunnel.DefaultRelayScreenMaxBytes)
+	// The fixed charges a single screen open adds over the grant.
+	fixF := float64(tunnel.MinRelayHandshakeFrames + 2)
+	fixB := float64(tunnel.MinRelayHandshakeBytes + 4096)
+	f := float64(r.OwnerScreen.Frames)/d*g + fixF
+	b := float64(r.OwnerScreen.Bytes)/d*g + fixB
+	return fmt.Sprintf(">= %.0f (%.0f%%) / >= %.0f MiB (%.0f%%); lasts <= %s",
+		f, 100*f/maxF, b/(1<<20), 100*b/maxB, hxWireLasts(f/g, maxF, b/g, maxB))
 }
 
 // hxChannelProblems gates a run's broker channel lifecycle on spec §14:
@@ -197,6 +213,9 @@ func hxWireProblems(row string, r hxResult, window time.Duration) []string {
 		errf("wire window %s of %s observed", hxMS(r.WireWindowDur), hxMS(window))
 		return out
 	}
+	if r.OwnerScreen.Dur <= 0 || r.OwnerScreen.Frames == 0 {
+		errf("no Owner close_report screen counters: the ScreenBudget projection has no input")
+	}
 	msgs, _ := hxWireRates(r)
 	if v := msgs["v"]; v < 20*0.95 || v > 20*1.05 {
 		errf("v %.2f msgs/s, want the 20 fps stream", v)
@@ -229,7 +248,7 @@ func hxWireProblems(row string, r hxResult, window time.Duration) []string {
 	return out
 }
 
-const hxWireHeader = "| row | path | window_s | taps / moves sent | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | v per 2 h: frames / MiB | c / v channel lasts | ScreenBudget charged (Host, whole lease): frames/s / KiB/s | ScreenBudget per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | ScreenBudget lasts | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+const hxWireHeader = "| row | path | window_s | taps / moves sent | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | d per 2 h | v per 2 h | c / v channel lasts | ScreenBudget per 2 h (lower bound: Host screen lane counters + handshake + reserve) | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 
 // TestHarnessWireMeterRows measures the relay wire per channel (spec §14).
 func TestHarnessWireMeterRows(t *testing.T) {
@@ -250,6 +269,22 @@ func TestHarnessWireMeterRows(t *testing.T) {
 	}
 }
 
+// The ScreenBudget column is a bound, and says n/a without the Owner's
+// counters rather than projecting zero use as lasting the grant.
+func TestHarnessScreenBudgetBoundIsALowerBoundOrNA(t *testing.T) {
+	if got := hxScreenBudgetBound(hxResult{}); !strings.HasPrefix(got, "n/a") {
+		t.Fatalf("absent counters print %q, want n/a", got)
+	}
+	var r hxResult
+	r.OwnerScreen.Frames, r.OwnerScreen.Bytes, r.OwnerScreen.Dur = 300, 300<<10, 10*time.Second
+	got := hxScreenBudgetBound(r)
+	// 30 frames/s over 2 h is 216,000 frames plus the handshake and the
+	// reserve: over the 200k cap in about 111 min.
+	if !strings.HasPrefix(got, ">= 216005 (108%)") || !strings.Contains(got, "lasts <= 111 min") {
+		t.Fatalf("bound = %q", got)
+	}
+}
+
 // The wire gate fails an unmeasured or short window, a lease whose screen
 // never streamed, an absent offered load, a drag that is not paced and
 // acked cumulatively (30 Hz MOVEs with one ack each), a fourth channel
@@ -261,6 +296,7 @@ func TestHarnessWireGateFailsWhatTheSpecStructureForbids(t *testing.T) {
 		r := hxResult{WireWindowDur: win, TapsSent: 10, Moves: 300, WireWindow: map[string]hxWireCount{
 			"c1|c2h": {Msgs: c / 2}, "c1|h2c": {Msgs: c / 2}, "v1-1|h2c": {Msgs: 200},
 		}}
+		r.OwnerScreen.Frames, r.OwnerScreen.Bytes, r.OwnerScreen.Dur = 250, 250<<10, win
 		if mut != nil {
 			mut(&r)
 		}
@@ -276,13 +312,14 @@ func TestHarnessWireGateFailsWhatTheSpecStructureForbids(t *testing.T) {
 		row string
 		r   hxResult
 	}{
-		"empty window": {"W1drag", hxResult{}},
-		"short window": {"W1view", mk(120, func(r *hxResult) { r.WireWindowDur = win / 2 })},
-		"no video":     {"W1view", mk(120, func(r *hxResult) { delete(r.WireWindow, "v1-1|h2c") })},
-		"no drag":      {"W1drag", mk(120, func(r *hxResult) { r.Moves = 0 })},
-		"no taps":      {"W1tap", mk(120, func(r *hxResult) { r.TapsSent = 0 })},
-		"unpaced drag": {"W1drag", mk(720, nil)},
-		"fourth class": {"W1view", mk(120, func(r *hxResult) { r.WireWindow["gv-1-1-1|c2h"] = hxWireCount{Msgs: 5} })},
+		"empty window":             {"W1drag", hxResult{}},
+		"short window":             {"W1view", mk(120, func(r *hxResult) { r.WireWindowDur = win / 2 })},
+		"no video":                 {"W1view", mk(120, func(r *hxResult) { delete(r.WireWindow, "v1-1|h2c") })},
+		"no Owner screen counters": {"W1view", mk(120, func(r *hxResult) { r.OwnerScreen = hxResult{}.OwnerScreen })},
+		"no drag":                  {"W1drag", mk(120, func(r *hxResult) { r.Moves = 0 })},
+		"no taps":                  {"W1tap", mk(120, func(r *hxResult) { r.TapsSent = 0 })},
+		"unpaced drag":             {"W1drag", mk(720, nil)},
+		"fourth class":             {"W1view", mk(120, func(r *hxResult) { r.WireWindow["gv-1-1-1|c2h"] = hxWireCount{Msgs: 5} })},
 		"second v channel": {"W1view", mk(120, func(r *hxResult) {
 			r.WireWindow["v1-1|h2c"] = hxWireCount{Msgs: 100}
 			r.WireWindow["v1-2|h2c"] = hxWireCount{Msgs: 100}
