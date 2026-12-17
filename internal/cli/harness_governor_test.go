@@ -73,6 +73,16 @@ func hxGovernorScenario(row string, seed int64) (hxScenario, *atomic.Int64) {
 	case "U1open": // relay first, UDP opens at 20 s, gate opened
 		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
 		sc.SiblingCapture = true
+	case "U1b2open":
+		// B2 at the governor (spec §12, §13 B2): U1open behind a shared
+		// 1 Mbps bottleneck with 200 KiB IDRs. The IDR alone serializes
+		// for ~1.6 s, so the qualified upgrade must be deferred and
+		// counted, never cut.
+		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
+		sc.SiblingCapture = true
+		sc.Broker = hxPathProfile{Name: "relay_1mbps", RTT: 110 * time.Millisecond, Jit: 8 * time.Millisecond, Mbps: 1}
+		sc.UDP = hxPathProfile{Name: "lan_1mbps", RTT: 8 * time.Millisecond, Jit: 1 * time.Millisecond, Mbps: 1}
+		sc.IDRBytes, sc.GOPFrames = 200<<10, 80
 	default:
 		panic("unknown row " + row)
 	}
@@ -132,8 +142,8 @@ func TestHarnessGovernorRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | captures | owner cause |\n|---|---|---|---|---|---|---|---|---|")
-	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1open"}
+	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | predicted / measured cut gap | deferred | captures | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|")
+	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1open", "U1b2open"}
 	for _, row := range rows {
 		t.Run(row, func(t *testing.T) {
 			n := hxRuns(1, 10)
@@ -146,6 +156,9 @@ func TestHarnessGovernorRows(t *testing.T) {
 				decision, decided := r.pathFirst("switched")
 				if !decided {
 					decision, decided = r.pathFirst("refused")
+				}
+				if !decided {
+					decision, decided = r.pathFirst("deferred")
 				}
 				onset := r.ImpairNS
 				if onset == 0 {
@@ -162,9 +175,13 @@ func TestHarnessGovernorRows(t *testing.T) {
 				if decided && decision.Ev.Action == "switched" {
 					fresh = hxSince(onset, r.freshAfter(decision.AtNS))
 				}
-				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %d | %s |", row, r.Path,
+				pred, gap := r.cutGlitch()
+				if os.Getenv("HX_DEBUG_CUT") != "" {
+					t.Logf("DEBUG cut %s", r.cutTimeline())
+				}
+				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %d | %s | %s / %s | %d | %d | %s |", row, r.Path,
 					hxMS(hxSince(onset, start.At)), hxMS(hxSince(onset, decision.AtNS)), desc, r.Crossings,
-					hxMS(fresh), r.Captures, r.OwnerCause))
+					hxMS(fresh), hxMS(pred), hxMS(gap), r.pathCount("deferred"), r.Captures, r.OwnerCause))
 				for _, p := range hxGovernorProblems(row, sc, r, onset, start, decision, decided) {
 					t.Error(p)
 				}
@@ -232,7 +249,8 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if r.Path != string(tunnel.PathDirectLAN) {
 			add("epoch 1 on %q, want direct_lan", r.Path)
 		}
-	case "D1loss25open", "D1rtt250open":
+	case "D1rtt250open":
+		p = append(p, hxGlitchProblems(row, r)...)
 		if commits != 1 || decision.Ev.Switch != string(session.SwitchDegrade) || decision.Ev.Path != string(tunnel.PathRelay) || r.Crossings != 1 {
 			add("want one relay degrade: %d switched (%q to %q), %d crossings", commits, decision.Ev.Switch, decision.Ev.Path, r.Crossings)
 		}
@@ -241,6 +259,41 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		}
 		if r.freshAfter(decision.AtNS) == 0 {
 			add("no fresh frame after the degrade")
+		}
+	case "D1loss25open":
+		// Spec §12: under 25% incumbent loss the predicted cut gap often
+		// exceeds the budget, so the degrade may be deferred (counted, the
+		// candidate kept warm) instead of crossing. The decision a user
+		// sees is the first switch or deferral, within 5 s; a deferral
+		// carries a prediction over the budget or an unknown term; a cut
+		// that is admitted meets the glitch budget like any voluntary cut;
+		// the row crosses at most once, onto relay. D1rtt250open is the
+		// within-budget row whose degrade must cross within 5 s.
+		first, firstOK := r.pathFirst("deferred")
+		if sw, ok := r.pathFirst("switched"); ok && (!firstOK || sw.AtNS < first.AtNS) {
+			first, firstOK = sw, true
+		}
+		if d := hxSince(onset, first.AtNS); !firstOK || d > 5*time.Second {
+			add("degrade decision %v after onset, want <= 5 s", d)
+		}
+		for _, a := range r.Gov {
+			if a.Kind == session.ActSuppressed && a.Reason == session.SuppressGlitchBudget && a.Glitch != 0 && a.Glitch <= session.GlitchBudget {
+				add("deferred with a predicted glitch %s within the %s budget", hxMS(a.Glitch), hxMS(session.GlitchBudget))
+			}
+		}
+		if commits > 1 || r.Crossings > 1 || commits != r.Crossings {
+			add("want at most one relay degrade: %d switched, %d crossings", commits, r.Crossings)
+		}
+		if sw, ok := r.pathFirst("switched"); ok {
+			p = append(p, hxGlitchProblems(row, r)...)
+			if sw.Ev.Switch != string(session.SwitchDegrade) || sw.Ev.Path != string(tunnel.PathRelay) {
+				add("switched %q to %q, want a degrade to relay", sw.Ev.Switch, sw.Ev.Path)
+			}
+			if r.freshAfter(sw.AtNS) == 0 {
+				add("no fresh frame after the degrade")
+			}
+		} else if r.pathCount("deferred") == 0 {
+			add("neither crossed nor deferred")
 		}
 	case "D2":
 		if d := hxSince(onset, start.At); start.At == 0 || d > 1800*time.Millisecond {
@@ -269,7 +322,21 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if decision.Ev.Action != "refused" || decision.Ev.Switch != string(session.SwitchUpgrade) || decision.Ev.Reason != string(session.SuppressCrossTier) {
 			add("want a qualified upgrade refused at the cross-tier gate, got %+v", decision.Ev)
 		}
+	case "U1b2open":
+		deferred := r.pathCount("deferred")
+		if commits != 0 || r.Crossings != 0 || deferred == 0 {
+			add("want the qualified upgrade deferred, never cut: %d deferred, %d switched, %d crossings", deferred, commits, r.Crossings)
+		}
+		if g := r.EndedGovernor; g == nil || g.Deferred != deferred {
+			add("borrow_ended governor = %+v, want %d deferred", g, deferred)
+		}
+		if first, ok := r.pathFirst("deferred"); ok && (first.Ev.Reason != string(session.SuppressGlitchBudget) || first.Ev.Switch != string(session.SwitchUpgrade)) {
+			add("deferral %+v, want a glitch_budget upgrade", first.Ev)
+		} else if ok && r.framesAfter(first.AtNS) == 0 {
+			add("no frame after the deferral: the incumbent stopped serving")
+		}
 	case "U1open":
+		p = append(p, hxGlitchProblems(row, r)...)
 		if commits != 1 || decision.Ev.Switch != string(session.SwitchUpgrade) || r.Crossings != 1 {
 			add("want one upgrade: %d switched (%q), %d crossings", commits, decision.Ev.Switch, r.Crossings)
 		}
@@ -306,6 +373,85 @@ func (r hxResult) pathCount(action string) int {
 		}
 	}
 	return n
+}
+
+// hxGlitchSlack bounds how far the measured cut gap may exceed the
+// governor's prediction: a larger miss makes the precondition decorative.
+const hxGlitchSlack = 50 * time.Millisecond
+
+// hxGlitchProblems gates a voluntary cut's picture gap (spec §12, §13 D1
+// and U1): <= 250 ms where the budget allowed it, and within the
+// prediction plus hxGlitchSlack.
+func hxGlitchProblems(row string, r hxResult) []string {
+	pred, gap := r.cutGlitch()
+	switch {
+	case pred == 0:
+		return []string{row + ": no predicted glitch on the voluntary commit"}
+	case gap > session.GlitchBudget:
+		return []string{fmt.Sprintf("%s: voluntary cut gap %s > %s budget (predicted %s)", row, hxMS(gap), hxMS(session.GlitchBudget), hxMS(pred))}
+	case gap > pred+hxGlitchSlack:
+		return []string{fmt.Sprintf("%s: voluntary cut gap %s exceeds the prediction %s by more than %s", row, hxMS(gap), hxMS(pred), hxMS(hxGlitchSlack))}
+	}
+	return nil
+}
+
+// cutGlitch is the governor's predicted picture gap of the first voluntary
+// commit and the measured one (spec §12): the longest gap between frame
+// arrivals from the last frame before the commit through the first fresh
+// frame after the crossing (zero, zero without such a commit).
+func (r hxResult) cutGlitch() (predicted, measured time.Duration) {
+	var commit hxGovAction
+	for _, a := range r.Gov {
+		if a.Kind == session.ActCommit && a.Switch.Voluntary() {
+			commit = a
+			break
+		}
+	}
+	if commit.At == 0 || r.CrossNS == 0 {
+		return 0, 0
+	}
+	fresh := r.freshAfter(r.CrossNS)
+	if fresh == 0 {
+		return commit.Glitch, time.Duration(1<<63 - 1)
+	}
+	prev := int64(0)
+	for _, a := range r.FrameArrNS {
+		if a <= commit.At {
+			prev = a
+			continue
+		}
+		if a > fresh {
+			break
+		}
+		if prev != 0 {
+			measured = max(measured, time.Duration(a-prev))
+		}
+		prev = a
+	}
+	return commit.Glitch, measured
+}
+
+// cutTimeline lays out the first voluntary cut relative to its commit
+// action: the frame arrivals around it, the crossing and the fresh frame.
+func (r hxResult) cutTimeline() string {
+	var commit hxGovAction
+	for _, a := range r.Gov {
+		if a.Kind == session.ActCommit && a.Switch.Voluntary() {
+			commit = a
+			break
+		}
+	}
+	if commit.At == 0 {
+		return "no voluntary commit"
+	}
+	rel := func(ns int64) string { return hxMS(time.Duration(ns - commit.At)) }
+	var arr []string
+	for _, a := range r.FrameArrNS {
+		if d := a - commit.At; d > -int64(300*time.Millisecond) && d < int64(500*time.Millisecond) {
+			arr = append(arr, rel(a))
+		}
+	}
+	return fmt.Sprintf("predicted %s cross %s fresh %s arrivals %v", hxMS(commit.Glitch), rel(r.CrossNS), rel(r.freshAfter(r.CrossNS)), arr)
 }
 
 // framesAfter counts the frames that arrived after ns.

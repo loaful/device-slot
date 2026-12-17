@@ -65,6 +65,9 @@ type hxDevice struct {
 
 	frameInterval time.Duration
 	gopFrames     int
+	// idrPad and deltaPad, when > 0, replace hxPayloadPad for keyframes
+	// and delta frames (set before the first scrcpy connection).
+	idrPad, deltaPad int
 
 	mu       sync.Mutex
 	files    map[string][]byte
@@ -89,6 +92,10 @@ type hxDevice struct {
 	afterAccept atomic.Pointer[func()]
 
 	pendingTap atomic.Uint64 // tap id to stamp on the next emitted frame
+	// tapInjected maps a tap id to when the device injected it (hxNow):
+	// the tap is visible on every frame emitted after that, so a dropped
+	// marker frame never hides it.
+	tapInjected sync.Map
 
 	framesEmitted atomic.Int64
 	linesEmitted  atomic.Int64
@@ -399,7 +406,13 @@ func (d *hxDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan str
 	cfgB, _ := hex.DecodeString(cliTestH264ConfigHex)
 	idrB, _ := hex.DecodeString(cliTestH264IDRHex)
 	deltaB, _ := hex.DecodeString(cliTestH264DeltaHex)
-	pad := bytes.Repeat([]byte{0xAA}, hxPayloadPad)
+	padFor := func(n int) []byte {
+		if n <= 0 {
+			n = hxPayloadPad
+		}
+		return bytes.Repeat([]byte{0xAA}, n)
+	}
+	keyPad, deltaPad := padFor(d.idrPad), padFor(d.deltaPad)
 
 	var pts uint64
 	writePkt := func(cfg, key bool, data []byte) error {
@@ -418,6 +431,10 @@ func (d *hxDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan str
 			copy(tr[0:4], hxMarkerMagic)
 			binary.BigEndian.PutUint64(tr[4:12], d.pendingTap.Swap(0))
 			binary.BigEndian.PutUint64(tr[12:20], uint64(hxNow()))
+			pad := deltaPad
+			if key {
+				pad = keyPad
+			}
 			data = append(append(append([]byte(nil), data...), pad...), tr[:]...)
 			d.framesEmitted.Add(1)
 		}
@@ -477,7 +494,9 @@ func (d *hxDevice) serveControl(conn net.Conn, rst chan struct{}) {
 			_, _ = io.ReadFull(conn, body)
 			// body[0] = action (0 = DOWN); x at body[9:13] carries the tap id.
 			if body[0] == 0 {
-				d.pendingTap.Store(uint64(binary.BigEndian.Uint32(body[9:13])))
+				id := uint64(binary.BigEndian.Uint32(body[9:13]))
+				d.tapInjected.Store(id, hxNow())
+				d.pendingTap.Store(id)
 			}
 		case screen.ScrcpyTypeInjectScrollEvent:
 			_, _ = io.ReadFull(conn, make([]byte, 20))
@@ -880,4 +899,13 @@ func (l *hxSinkLog) admissionsOf(kind hxSinkKind) int {
 		}
 	}
 	return n
+}
+
+// tapInjectedAt is when the device injected tap id (hxNow), if it did.
+func (d *hxDevice) tapInjectedAt(id uint64) (int64, bool) {
+	v, ok := d.tapInjected.Load(id)
+	if !ok {
+		return 0, false
+	}
+	return v.(int64), true
 }

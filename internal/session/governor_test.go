@@ -31,6 +31,8 @@ type govSim struct {
 	stall     func(s int) time.Time // media-stall clock per second (zero: none)
 	ready     int                   // second the current candidate becomes ready
 	emptyCand bool                  // candidate bins resolve no echo
+	picture   func(s int) (lastFrame time.Time, keySerial time.Duration)
+	feed      func(s int) // replaces picture: the runner's own feed
 	actions   []Action
 	maxLedge  int
 	sec       int
@@ -382,6 +384,11 @@ func (s *govSim) run1(sec int) {
 	t := at(float64(sec))
 	if s.stall != nil {
 		s.g.MediaStall(s.stall(sec))
+	}
+	if s.feed != nil {
+		s.feed(sec)
+	} else if s.picture != nil {
+		s.g.Picture(s.picture(sec))
 	}
 	active := s.profiles[s.g.Active()](sec)
 	active.At = t

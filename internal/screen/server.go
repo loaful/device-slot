@@ -279,15 +279,42 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 			if done != nil {
 				<-done
 			}
-		} else if cid != 0 {
+		}
+		if cid != 0 && (sub == nil || sub.id != cid) {
+			// Inputs are held under the connection's first client id.
 			s.session.ReleaseClientInputs(cid)
 		}
 	}
 	defer stopSub()
 
 	startSub := func(shotOnly, fresh bool) error {
-		stopSub()
-		sub, err := s.session.Subscribe(shotOnly, fresh)
+		subMu.Lock()
+		prev, prevDone := activeSub, subDone
+		live := prev != nil && !prev.shotOnly && !shotOnly
+		if live {
+			activeSub, subDone = nil, nil
+		}
+		subMu.Unlock()
+		if live {
+			// A live re-request (a fresh keyframe after a page overflow or a
+			// visibility resume) replaces the video subscription only: the
+			// connection keeps its client id and every held input.
+			s.session.retireSubscriber(prev)
+			if prevDone != nil {
+				<-prevDone
+			}
+		} else {
+			stopSub()
+		}
+		var sub *Subscriber
+		var err error
+		if live {
+			// The re-request keeps the frames still in flight charged and
+			// waits for a fresh IDR (spec §12), like a remote lane's.
+			sub, err = s.session.resubscribe(fresh, prev)
+		} else {
+			sub, err = s.session.Subscribe(shotOnly, fresh)
+		}
 		if err != nil {
 			ae := envelope.As(err)
 			_ = writeJSON(RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
@@ -296,7 +323,9 @@ func handleSocketConn(s *SocketServer, conn net.Conn) {
 		done := make(chan struct{})
 		subMu.Lock()
 		activeSub = sub
-		clientID = sub.id
+		if clientID == 0 {
+			clientID = sub.id
+		}
 		subDone = done
 		subMu.Unlock()
 

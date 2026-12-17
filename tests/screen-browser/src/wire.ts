@@ -1068,6 +1068,66 @@ export function bytesEqual(a: Uint8Array | null, b: Uint8Array | null): boolean 
   return true;
 }
 
+/** A consumed watermark is reported every this many frames (spec §12)... */
+export const CONSUMED_ACK_FRAMES = 2;
+/** ...or within this long of the oldest unreported frame. */
+export const CONSUMED_ACK_DELAY_MS = 40;
+
+/**
+ * The page's consumed watermark (spec §12): the highest video seq it
+ * presented or dropped, reported as RecordAck{seq} every 2 frames or within
+ * 40 ms. It travels only over the loopback WebSocket and screen.sock; the
+ * Caller proxy's one path-paced issuer turns it into WAN credit.
+ */
+export class ConsumedWatermark {
+  #consumed = 0n;
+  #reported = 0n;
+  #count = 0;
+  #pendingAt = 0;
+  #now: () => number;
+
+  constructor(now: () => number = () => Date.now()) {
+    this.#now = now;
+  }
+
+  /** The highest seq consumed so far. */
+  get consumed(): bigint {
+    return this.#consumed;
+  }
+
+  /** Records seq as consumed; returns the watermark to report, if due. */
+  consume(seq: bigint): bigint | null {
+    if (seq <= this.#consumed) return null;
+    this.#consumed = seq;
+    if (this.#count === 0) this.#pendingAt = this.#now();
+    this.#count++;
+    if (this.#count < CONSUMED_ACK_FRAMES) return null;
+    return this.#take();
+  }
+
+  /** The watermark to report once an unreported frame waited CONSUMED_ACK_DELAY_MS. */
+  due(): bigint | null {
+    if (this.#count === 0 || this.#now() - this.#pendingAt < CONSUMED_ACK_DELAY_MS) return null;
+    return this.#take();
+  }
+
+  /** The watermark to piggyback on an input record (0n before any frame). */
+  takePiggyback(): bigint {
+    if (this.#consumed > this.#reported) {
+      this.#reported = this.#consumed;
+      this.#count = 0;
+    }
+    return this.#consumed;
+  }
+
+  #take(): bigint | null {
+    this.#count = 0;
+    if (this.#consumed <= this.#reported) return null;
+    this.#reported = this.#consumed;
+    return this.#consumed;
+  }
+}
+
 /**
  * Caller-side credit pacer enforcing <= 4 standalone credit messages/second
  * while allowing immediate zero-cost piggybacking on input messages.

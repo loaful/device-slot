@@ -7,58 +7,70 @@ import (
 )
 
 const (
-	// ProducerQueueCapacity is the per-subscriber host producer queue kept
-	// strictly separate from the RTT-sized wire credit window (spec §3.2 step 7).
-	// Sized to cushion >= 1 s of 20 fps delta frames while a 120-200 KiB IDR
-	// keyframe serializes over a 1 Mbps WAN/Relay link without firing a spurious
-	// RESET_VIDEO keyframe loop while wire credits are still available.
-	ProducerQueueCapacity = 24
+	// HostQueueFrames and HostQueueBytes bound the per-subscriber host video
+	// queue, kept strictly separate from the wire credit window (v0.9.0 spec
+	// §12): at most 16 unsent frames and 512 KiB (behind the head keyframe
+	// when that keyframe alone exceeds 512 KiB: a valid oversized IDR is
+	// queued alone instead of evicted by its first delta). On overflow the host jumps
+	// to the freshest complete SPS/PPS+IDR (or drops every queued frame and
+	// waits for the next keyframe), never dropping an arbitrary P-frame
+	// while still sending its dependents.
+	HostQueueFrames = 16
+	HostQueueBytes  = 512 << 10
 
-	// MaxStandaloneCreditsPerSecond caps standalone c2h credit messages so the
-	// Cloudflare Worker's bidirectional 200,000-frame cap is never exhausted by
-	// per-frame ACKs (v0.5.0 spec §3.2 step 7, §3.4).
+	// HostQueueAgePressure is the queue age that counts as pressure: a
+	// keyframe arriving while the oldest unsent frame waited this long
+	// replaces everything queued before it.
+	HostQueueAgePressure = 100 * time.Millisecond
+
+	// MaxStandaloneCreditsPerSecond caps standalone c2h credit messages on
+	// relay so the Cloudflare Worker's bidirectional 200,000-frame cap is
+	// never exhausted by per-frame ACKs (spec §12, §14).
 	MaxStandaloneCreditsPerSecond = 4
 
 	// StandaloneCreditInterval is the minimum spacing between standalone c2h
-	// credit messages (250 ms = at most 4/s).
+	// credit messages on relay (250 ms = at most 4/s).
 	StandaloneCreditInterval = time.Second / MaxStandaloneCreditsPerSecond
+
+	// CreditCadenceDirect and CreditCadenceRelay are the WAN credit
+	// issuer's standalone cadence per path class (spec §12): 80 ms on QUIC,
+	// 250 ms (<= 4/s) on relay. Credits also ride every input for free.
+	CreditCadenceDirect = 80 * time.Millisecond
+	CreditCadenceRelay  = StandaloneCreditInterval
 
 	// ResetVideoMinInterval enforces at most one host RESET_VIDEO per second.
 	ResetVideoMinInterval = time.Second
 
-	minCreditWindow     = 4
-	defaultCreditWindow = 16
-	maxCreditWindow     = 120
+	// creditConsumeSlack is the consumer's own share of the credit loop:
+	// the consumed watermark is sent every 2 frames or within 40 ms, plus
+	// the present.
+	creditConsumeSlack = 50 * time.Millisecond
+	// creditAssumedRTT sizes the window before the first RTT report.
+	creditAssumedRTT = 150 * time.Millisecond
+
+	minCreditWindow = 4
+	// maxReplayFrames bounds the cached-GOP bootstrap replay on the
+	// initial local subscribe.
+	maxReplayFrames = 120
 )
 
-// ComputeCreditWindow sizes the in-flight wire credit window from measured RTT
-// plus the standalone credit return cadence (250 ms at <= 4/s) and target FPS
-// so low-RTT direct (60 fps) and high-RTT relay (20 fps) both sustain full
-// frame rate without tripping RESET_VIDEO (v0.5.0 spec §3.2 step 7).
-func ComputeCreditWindow(rtt time.Duration, targetFPS int) int {
+// ComputeCreditWindow sizes the in-flight wire credit window (spec §12):
+// ceil((RTT + cadence + consumer slack) x FPS) + 2 frames, capped by the
+// path budget of one second of video in flight. An unknown RTT (<= 0)
+// assumes 150 ms; an unknown cadence assumes the direct cadence.
+func ComputeCreditWindow(rtt, cadence time.Duration, targetFPS int) int {
 	if targetFPS <= 0 {
 		targetFPS = 20
 	}
+	if cadence <= 0 {
+		cadence = CreditCadenceDirect
+	}
 	if rtt <= 0 {
-		win := int(math.Ceil(StandaloneCreditInterval.Seconds() * float64(targetFPS) * 1.5))
-		if win < defaultCreditWindow {
-			win = defaultCreditWindow
-		}
-		if win > maxCreditWindow {
-			win = maxCreditWindow
-		}
-		return win
+		rtt = creditAssumedRTT
 	}
-	feedback := rtt + 2*StandaloneCreditInterval
-	bdp := feedback.Seconds() * float64(targetFPS)
-	win := int(math.Ceil(bdp * 1.5))
-	if win < defaultCreditWindow {
-		win = defaultCreditWindow
-	}
-	if win > maxCreditWindow {
-		win = maxCreditWindow
-	}
-	return win
+	win := int(math.Ceil((rtt+cadence+creditConsumeSlack).Seconds()*float64(targetFPS))) + 2
+	budget := max(targetFPS, minCreditWindow)
+	return min(max(win, minCreditWindow), budget)
 }
 
 // CreditWindow tracks in-flight video frames for one subscriber, separating
@@ -67,9 +79,11 @@ type CreditWindow struct {
 	mu          sync.Mutex
 	window      int
 	targetFPS   int
+	cadence     time.Duration
 	replaySeqs  []uint64
 	sentCount   uint64
 	lastSentSeq uint64
+	lastKeySeq  uint64 // the last keyframe sent
 	creditedSeq uint64
 	// seqOrder maps sent sequence numbers currently in flight (monotonically increasing).
 	inFlightSeqs []uint64
@@ -80,17 +94,30 @@ type CreditWindow struct {
 }
 
 // NewCreditWindow initializes a CreditWindow with an explicit starting window
-// (or defaultCreditWindow if initial <= 0).
+// (or the pre-RTT window at the direct cadence if initial <= 0).
 func NewCreditWindow(initial, targetFPS int) *CreditWindow {
-	if initial <= 0 {
-		initial = defaultCreditWindow
-	}
 	if targetFPS <= 0 {
 		targetFPS = 20
+	}
+	if initial <= 0 {
+		initial = ComputeCreditWindow(0, CreditCadenceDirect, targetFPS)
 	}
 	return &CreditWindow{
 		window:    initial,
 		targetFPS: targetFPS,
+		cadence:   CreditCadenceDirect,
+	}
+}
+
+// SetCadence sets the credit issuer's cadence of the lane this window
+// serves (CreditCadenceRelay or CreditCadenceDirect). An explicit initial
+// window stays until the first RTT report.
+func (c *CreditWindow) SetCadence(cadence time.Duration, resize bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cadence = cadence
+	if resize {
+		c.window = ComputeCreditWindow(0, cadence, c.targetFPS)
 	}
 }
 
@@ -118,8 +145,8 @@ func (c *CreditWindow) effectiveWindowLocked() int {
 			c.replaySeqs = nil
 		} else {
 			win += extra
-			if win > maxCreditWindow {
-				win = maxCreditWindow
+			if win > maxReplayFrames {
+				win = maxReplayFrames
 			}
 		}
 	}
@@ -137,7 +164,7 @@ func (c *CreditWindow) Window() int {
 func (c *CreditWindow) UpdateRTT(rtt time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.window = ComputeCreditWindow(rtt, c.targetFPS)
+	c.window = ComputeCreditWindow(rtt, c.cadence, c.targetFPS)
 	return c.effectiveWindowLocked()
 }
 
@@ -166,6 +193,56 @@ func (c *CreditWindow) OnSend(seq uint64) {
 		c.inFlightSeqs = append(c.inFlightSeqs, seq)
 		c.inFlightAt = append(c.inFlightAt, time.Now())
 	}
+}
+
+// inherit takes over prev's in-flight accounting: a re-subscription of the
+// same lane (a resync) keeps every frame still in flight charged, so it
+// never opens a second window on a bottleneck.
+func (c *CreditWindow) inherit(prev *CreditWindow) {
+	if prev == nil || prev == c {
+		return
+	}
+	prev.mu.Lock()
+	seqs := append([]uint64(nil), prev.inFlightSeqs...)
+	at := append([]time.Time(nil), prev.inFlightAt...)
+	replay := append([]uint64(nil), prev.replaySeqs...)
+	window, cadence := prev.window, prev.cadence
+	sent, key, credited, last := prev.lastSentSeq, prev.lastKeySeq, prev.creditedSeq, prev.lastCredit
+	prev.mu.Unlock()
+	c.mu.Lock()
+	c.inFlightSeqs, c.inFlightAt, c.replaySeqs = seqs, at, replay
+	c.window, c.cadence = window, cadence
+	c.lastSentSeq, c.lastKeySeq, c.creditedSeq, c.lastCredit = sent, key, credited, last
+	c.mu.Unlock()
+}
+
+// OnSendKey records a keyframe sent with sequence number seq.
+func (c *CreditWindow) OnSendKey(seq uint64) {
+	c.OnSend(seq)
+	c.mu.Lock()
+	c.lastKeySeq = seq
+	c.mu.Unlock()
+}
+
+// maxSerializationFrames caps SerializationFrames (4 s at 60 fps).
+const maxSerializationFrames = 240
+
+// SerializationFrames bounds the deltas a host queue holds behind one
+// keyframe serialization (spec §12): the video of the Host's busy bound
+// (screenBusyTimeout, 4 s: a keyframe uncredited that long declares the
+// carrier lost), at most maxSerializationFrames; HostQueueBytes still
+// applies. A 200 KiB IDR at 1 Mbps serializes for ~1.6-3 s (B2).
+func (c *CreditWindow) SerializationFrames() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return min(max(c.targetFPS*int(screenBusyTimeout/time.Second), HostQueueFrames), maxSerializationFrames)
+}
+
+// KeyInFlight reports a sent keyframe the Caller has not credited yet.
+func (c *CreditWindow) KeyInFlight() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastKeySeq > c.creditedSeq
 }
 
 // LastSent is the highest video sequence sent.
@@ -219,22 +296,32 @@ func (c *CreditWindow) OnCredit(seq uint64) {
 	}
 }
 
-// CreditPacer enforces the caller-side <= 4 standalone credit messages/second
-// cap while allowing immediate piggybacking on input messages.
+// CreditPacer is the rate primitive of the Caller's WAN credit issuer (v0.9.0
+// spec §12): it holds the cumulative watermark to credit, piggybacks it on
+// every input for free, and spaces standalone credit messages by the
+// path's cadence (80 ms on QUIC, 250 ms = <= 4/s on relay).
 type CreditPacer struct {
 	mu             sync.Mutex
 	receivedSeq    uint64
 	lastSentSeq    uint64
 	lastStandalone time.Time
+	cadence        time.Duration
 	now            func() time.Time
 }
 
-// NewCreditPacer creates a caller-side CreditPacer.
+// NewCreditPacer creates a CreditPacer at the relay cadence (<= 4/s).
 func NewCreditPacer(now func() time.Time) *CreditPacer {
 	if now == nil {
 		now = time.Now
 	}
-	return &CreditPacer{now: now}
+	return &CreditPacer{now: now, cadence: StandaloneCreditInterval}
+}
+
+// SetCadence sets the minimum spacing of standalone credits.
+func (p *CreditPacer) SetCadence(d time.Duration) {
+	p.mu.Lock()
+	p.cadence = d
+	p.mu.Unlock()
 }
 
 // Reset forgets every received and credited seq: a new stream generation
@@ -245,7 +332,7 @@ func (p *CreditPacer) Reset() {
 	p.mu.Unlock()
 }
 
-// NoteReceived records a received video frame sequence number.
+// NoteReceived raises the watermark to credit to seq.
 func (p *CreditPacer) NoteReceived(seq uint64) {
 	p.mu.Lock()
 	if seq > p.receivedSeq {
@@ -265,9 +352,9 @@ func (p *CreditPacer) TakePiggyback() uint64 {
 	return p.receivedSeq
 }
 
-// TakeStandalone returns (seq, true) if new frames have arrived since the last
-// credit and at least StandaloneCreditInterval (250 ms) has elapsed since the
-// previous standalone credit message.
+// TakeStandalone returns (seq, true) if the watermark advanced since the
+// last credit and at least the cadence elapsed since the previous standalone
+// credit message.
 func (p *CreditPacer) TakeStandalone() (uint64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -275,10 +362,75 @@ func (p *CreditPacer) TakeStandalone() (uint64, bool) {
 		return 0, false
 	}
 	now := p.now()
-	if !p.lastStandalone.IsZero() && now.Sub(p.lastStandalone) < StandaloneCreditInterval {
+	if !p.lastStandalone.IsZero() && now.Sub(p.lastStandalone) < p.cadence {
 		return 0, false
 	}
 	p.lastSentSeq = p.receivedSeq
 	p.lastStandalone = now
 	return p.receivedSeq, true
+}
+
+const (
+	// ConsumedAckFrames and ConsumedAckDelay pace a local consumer's
+	// consumed watermark (spec §12): a RecordAck{seq} every 2 frames, or
+	// within 40 ms of the last unreported frame. It travels only over
+	// screen.sock, at zero WAN cost.
+	ConsumedAckFrames = 2
+	ConsumedAckDelay  = 40 * time.Millisecond
+)
+
+// ConsumedWatermark paces one local consumer's consumed watermark: the
+// highest video seq it presented or dropped.
+type ConsumedWatermark struct {
+	mu        sync.Mutex
+	consumed  uint64
+	reported  uint64
+	count     int       // frames consumed since the last report
+	pendingAt time.Time // when the oldest unreported frame was consumed
+}
+
+// Reset forgets the watermark (a new stream generation).
+func (w *ConsumedWatermark) Reset() {
+	w.mu.Lock()
+	w.consumed, w.reported, w.count, w.pendingAt = 0, 0, 0, time.Time{}
+	w.mu.Unlock()
+}
+
+// Consume records seq as consumed at now and returns the watermark to
+// report when ConsumedAckFrames frames are unreported.
+func (w *ConsumedWatermark) Consume(seq uint64, now time.Time) (uint64, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if seq <= w.consumed {
+		return 0, false
+	}
+	w.consumed = seq
+	if w.count == 0 {
+		w.pendingAt = now
+	}
+	w.count++
+	if w.count < ConsumedAckFrames {
+		return 0, false
+	}
+	return w.takeLocked()
+}
+
+// Due returns the watermark to report when an unreported frame has waited
+// ConsumedAckDelay (call it on a timer finer than the delay).
+func (w *ConsumedWatermark) Due(now time.Time) (uint64, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.count == 0 || now.Sub(w.pendingAt) < ConsumedAckDelay {
+		return 0, false
+	}
+	return w.takeLocked()
+}
+
+func (w *ConsumedWatermark) takeLocked() (uint64, bool) {
+	w.count, w.pendingAt = 0, time.Time{}
+	if w.consumed <= w.reported {
+		return 0, false
+	}
+	w.reported = w.consumed
+	return w.consumed, true
 }

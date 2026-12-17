@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { MAX_DECODE_PENDING, ScreenDecoder } from "../src/decoder.js";
+import { FlagVideoConfig, FlagVideoKeyFrame, type VideoFrame as WireVideoFrame } from "../src/wire.js";
+
+// A VideoDecoder test double that accepts chunks and withholds every output
+// (a saturated or stuck hardware decoder).
+class StuckDecoder {
+  static all: StuckDecoder[] = [];
+  state = "unconfigured";
+  decodeQueueSize = 0;
+  chunks: { type: string; timestamp: number }[] = [];
+  resets = 0;
+  constructor(_init: unknown) {
+    StuckDecoder.all.push(this);
+  }
+  configure(): void {
+    this.state = "configured";
+  }
+  decode(c: { type: string; timestamp: number }): void {
+    this.chunks.push(c);
+  }
+  reset(): void {
+    this.state = "unconfigured";
+    this.resets++;
+  }
+  close(): void {
+    this.state = "closed";
+  }
+  addEventListener(): void {}
+}
+
+class Chunk {
+  type: string;
+  timestamp: number;
+  constructor(init: { type: string; timestamp: number }) {
+    this.type = init.type;
+    this.timestamp = init.timestamp;
+  }
+}
+
+const sps = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0xaa];
+const pps = [0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
+const frame = (seq: number, flags: number, nal: number[]): WireVideoFrame => ({
+  epoch: 1,
+  seq: BigInt(seq),
+  ptsUs: BigInt(seq) * 16_000n,
+  flags,
+  captureAgeMs: 0,
+  annexb: Uint8Array.from(nal),
+});
+const config = (seq: number) => frame(seq, FlagVideoConfig, [...sps, ...pps]);
+const key = (seq: number) => frame(seq, FlagVideoKeyFrame, [0, 0, 0, 1, 0x65, 0x88, 0x84]);
+const delta = (seq: number) => frame(seq, 0, [0, 0, 0, 1, 0x41, 0x9a]);
+
+// Spec §12: at most 2 live chunks outstanding; a recovery keyframe resets a
+// decoder blocked on older work instead of waiting behind it; and the
+// consumed watermark covers only a contiguous presented-or-dropped prefix,
+// never a frame still waiting in the decoder (codex-02 S4).
+test("a stuck decoder holds <= 2 chunks, a recovery IDR resets it, and the watermark never passes a pending frame", () => {
+  const g = globalThis as Record<string, unknown>;
+  const saved = { VideoDecoder: g.VideoDecoder, EncodedVideoChunk: g.EncodedVideoChunk };
+  g.VideoDecoder = StuckDecoder;
+  g.EncodedVideoChunk = Chunk;
+  StuckDecoder.all = [];
+  try {
+    const consumed: bigint[] = [];
+    const dec = new ScreenDecoder(
+      { setSize() {}, async draw() {} },
+      { onConsumed: (s) => consumed.push(s), onDrawn() {}, onNeedKeyframe() {}, onError: (m) => assert.fail(m) },
+    );
+    dec.feed(config(1));
+    dec.feed(key(2));
+    for (let s = 3; s <= 6; s++) dec.feed(delta(s));
+    assert.ok(dec.outstanding <= MAX_DECODE_PENDING && MAX_DECODE_PENDING === 2, `outstanding ${dec.outstanding}`);
+    // 2 and 3 are in the decoder: nothing past the config is consumed.
+    assert.ok(consumed.every((s) => s <= 1n), `watermarks ${consumed.join(",")} passed pending seq 2`);
+
+    dec.feed(key(7)); // the recovery keyframe: 4-6 jump, the blocked decoder resets
+    const d = StuckDecoder.all.at(-1)!;
+    assert.equal(d.resets, 1, "the blocked decoder was not reset for the recovery keyframe");
+    assert.equal(d.chunks.at(-1)?.type, "key", "the recovery keyframe was not submitted");
+    assert.ok(dec.maxPending <= 2, `max outstanding ${dec.maxPending} > 2`);
+    // 2-6 were dropped (none presented, none pending): the watermark is 6,
+    // never 7 (still in the decoder).
+    assert.equal(consumed.at(-1), 6n);
+    for (let i = 1; i < consumed.length; i++) assert.ok(consumed[i]! > consumed[i - 1]!, "watermark went backwards");
+  } finally {
+    g.VideoDecoder = saved.VideoDecoder;
+    g.EncodedVideoChunk = saved.EncodedVideoChunk;
+  }
+});

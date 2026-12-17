@@ -33,3 +33,24 @@ func TestGovernorTallyReportsRefusalsAndShedsOnARefusedDegrade(t *testing.T) {
 		t.Fatal("an idle governor printed a summary")
 	}
 }
+
+// A glitch-budget deferral (spec §12) is its own action: reported as
+// "deferred" with the running count, never as a refusal, and counted on
+// borrow_ended; a deferred degrade sheds the backlog like a refused one.
+func TestGovernorTallyReportsGlitchDeferrals(t *testing.T) {
+	var events []borrowPathEvent
+	sheds := 0
+	tl := newGovernorTally("sl-1", func(v any) { events = append(events, v.(borrowPathEvent)) }, func() { sheds++ })
+	tl.onAction(session.Action{Kind: session.ActSuppressed, Path: tunnel.PathRelay, Switch: session.SwitchDegrade, Reason: session.SuppressGlitchBudget})
+	tl.onAction(session.Action{Kind: session.ActSuppressed, Path: tunnel.PathTurnUDP, Switch: session.SwitchUpgrade, Reason: session.SuppressGlitchBudget})
+	if sheds != 1 {
+		t.Fatalf("sheds = %d, want 1 (the deferred degrade only)", sheds)
+	}
+	if len(events) != 2 || events[0].Action != "deferred" || events[0].Reason != "glitch_budget" || events[0].Deferred != 1 ||
+		events[1].Deferred != 2 || len(events[1].Refused) != 0 {
+		t.Fatalf("events = %+v", events)
+	}
+	if sum := tl.summary(); sum == nil || sum.Deferred != 2 || len(sum.Refused) != 0 {
+		t.Fatalf("summary = %+v, want 2 deferred and no refusal", sum)
+	}
+}

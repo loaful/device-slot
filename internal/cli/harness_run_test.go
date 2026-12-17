@@ -16,6 +16,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -25,7 +26,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +87,28 @@ type hxScenario struct {
 	// SiblingCapture opens the governor's cross-tier capture gate for the
 	// run (test injection; the shipped default is closed).
 	SiblingCapture bool
+
+	// Pipeline rows (spec §13 B1/B2): the fake device's IDR and delta
+	// payload sizes (0: hxPayloadPad), its natural keyframe interval in
+	// frames (0: 60), a concurrent bulk upload of Upload bytes through the
+	// Caller's ADB socket (debug rights) started with the window, and a
+	// screen.sock reader stall (a stalled browser tab).
+	IDRBytes, DeltaBytes int
+	GOPFrames            int
+	Upload               int
+	ReaderStall          *hxReaderStall
+}
+
+// hxTapSample is one judged tap: when it was sent (hxNow) and its latency.
+type hxTapSample struct {
+	sent int64
+	lat  time.Duration
+}
+
+// hxReaderStall stops reading screen.sock After the first frame, For a
+// while (spec §13 B2 browser stall and resume).
+type hxReaderStall struct {
+	After, For time.Duration
 }
 
 // hxImpairPlan impairs the direct path After the first video frame, For a
@@ -106,6 +131,7 @@ type hxGovAction struct {
 	Path   tunnel.PathKind
 	Switch session.SwitchKind
 	Reason session.Suppression
+	Glitch time.Duration // the governor's predicted picture gap (spec §12)
 }
 
 // hxCutPlan blackholes the broker path and the UDP fabric After the first
@@ -166,12 +192,26 @@ type hxResult struct {
 	CallerExitCode int
 	OwnerExitCode  int
 
-	TTFF        time.Duration // consent click -> first fresh video frame at screen.sock
-	Frames      int
-	FrameGaps   []time.Duration
-	Freezes1s   int
-	TapLatency  []time.Duration
-	TapsSent    int
+	TTFF      time.Duration // consent click -> first fresh video frame at screen.sock
+	Frames    int
+	FrameGaps []time.Duration
+	Freezes1s int
+	// TailGap is the observation window's end minus the last frame: a
+	// stream that went dark at the end shows no closing inter-frame gap.
+	TailGap    time.Duration
+	TapLatency []time.Duration
+	TapsSent   int
+	// TapTimeouts counts taps never seen on a frame though sent at least
+	// hxTapObserve before the window ended; TapsCensored the unseen ones
+	// sent later, which the window ended too soon to judge.
+	TapTimeouts, TapsCensored int
+	// TapSeries is every judged tap in the order it was sent: its latency,
+	// or hxTapTimeout for a timed-out one (spec §13: timeouts count as
+	// failures, in the time bin they happened).
+	TapSeries []time.Duration
+	// WindowShort is how much of the streaming window was lost to the
+	// screen reader ending early (an EOF before the window elapsed).
+	WindowShort time.Duration
 	DataUpgrade int64 // /v1/data requests seen by the broker
 
 	// Failover (Cut rows), measured from the cut and from the restore.
@@ -248,6 +288,13 @@ type hxResult struct {
 	CallerErr        string // Caller envelope error code when the hold never became active
 	OwnerErr         string // Owner `lend accept` envelope error code
 	SetupErr         string // screen attach failure recorded under an Owner Stop
+	// Pipeline rows: how long the concurrent upload took, and reader
+	// resume -> the first frame the device emitted after the resume.
+	UploadTook, StallResumeFresh time.Duration
+	// StallResumeNS is when a stalled reader resumed (hxNow), 0 without one.
+	StallResumeNS int64
+	// Losses lists every carrier loss declaration (side@ms-after-click:cause).
+	Losses []string
 
 	PreBarrier  hxBarrierCounts // positive control: strictly before the acknowledgement
 	PostBarrier hxBarrierCounts // gated: after the acknowledgement
@@ -372,6 +419,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res := hxResult{Scenario: sc.Name}
 	serial := "USB-HX-1"
 	dev := startHXDevice(t, serial, sc.FrameInterval)
+	dev.idrPad, dev.deltaPad = sc.IDRBytes, sc.DeltaBytes
+	if sc.GOPFrames > 0 {
+		dev.gopFrames = sc.GOPFrames
+	}
 	var videoConnectNS atomic.Int64
 	var releaseDummy func()
 	if sc.Stop != nil && sc.Stop.Entry == "screen_startup" {
@@ -506,6 +557,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	})
 	defer restoreObserver()
 	var cutNS, restoreNS, lossCallerNS, lossHostNS, endCallerNS, endHostNS atomic.Int64
+	var lossLog hxStringLog
 	var cutGen atomic.Pointer[string] // the stream generation at the cut
 	var endCallerCause, endHostCause atomic.Value
 	var crossings atomic.Int32
@@ -515,7 +567,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	var gov []hxGovAction
 	governorObserver = func(a session.Action) {
 		govMu.Lock()
-		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason})
+		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason, Glitch: a.Glitch})
 		govMu.Unlock()
 	}
 	governorSiblingCapture = sc.SiblingCapture
@@ -538,8 +590,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		switch {
 		case ev.Kind == "loss" && ev.Caller:
 			lossCallerNS.CompareAndSwap(0, now)
+			lossLog.Add(fmt.Sprintf("caller@%s:%s", hxMS(since(now)), ev.Cause))
 		case ev.Kind == "loss":
 			lossHostNS.CompareAndSwap(0, now)
+			lossLog.Add(fmt.Sprintf("host@%s:%s", hxMS(since(now)), ev.Cause))
 		case ev.Kind == "crossing" && ev.Caller:
 			crossings.Add(1)
 			crossNS.CompareAndSwap(0, now)
@@ -775,6 +829,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	case <-ctx.Done():
 	}
 
+	var windowEndNS atomic.Int64 // when the observation window closed (hxNow)
 	var (
 		callerMu   sync.Mutex
 		deliveries []hxDelivery
@@ -790,6 +845,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		pressureOnce     sync.Once
 		tapSent          = map[uint64]int64{}
 		tapLat           []time.Duration
+		tapJudged        []hxTapSample
 	)
 	deliver := func(emitNS int64, frame bool) {
 		callerMu.Lock()
@@ -825,6 +881,16 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 				}
 				res.SetupErr = msg
 			}
+			// stallUntil (hxNow) pauses the screen.sock reader; the first
+			// frame the device emitted after the resume arrives at
+			// stallFreshNS.
+			var stallUntil, stallResumeNS, stallFreshNS atomic.Int64
+			defer func() {
+				res.StallResumeNS = stallResumeNS.Load()
+				if r, f := res.StallResumeNS, stallFreshNS.Load(); r != 0 && f != 0 {
+					res.StallResumeFresh = time.Duration(f - r)
+				}
+			}()
 			var d net.Dialer
 			sconn, derr := d.DialContext(ctx, "unix", hold.Data.DeviceSlotScreenSocket)
 			if derr != nil {
@@ -880,8 +946,33 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			readerDone := make(chan struct{})
 			go func() {
 				defer close(readerDone)
-				pacer := screen.NewCreditPacer(nil)
+				// Consumed watermarks (spec §12): like the browser, the
+				// reader returns the highest seq it consumed every 2 frames
+				// or within 40 ms, at zero WAN cost.
+				var water screen.ConsumedWatermark
+				flushDone := make(chan struct{})
+				defer close(flushDone)
+				go func() {
+					tick := time.NewTicker(screen.ConsumedAckDelay / 4)
+					defer tick.Stop()
+					for {
+						select {
+						case <-flushDone:
+							return
+						case now := <-tick.C:
+							if stallUntil.Load() > hxNow() {
+								continue // a stalled reader reports nothing
+							}
+							if seq, ok := water.Due(now); ok {
+								_ = write(screen.RecordAck, screen.AckMessage{Seq: seq, OK: true})
+							}
+						}
+					}
+				}()
 				for {
+					if until := stallUntil.Load(); until != 0 && hxNow() < until {
+						time.Sleep(time.Duration(until - hxNow()))
+					}
 					rr, err := screen.ReadRawRecord(sconn)
 					if err != nil {
 						return
@@ -891,6 +982,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					case screen.RecordHello:
 						var h screen.HelloMessage
 						if screen.DecodeJSONRecord(rr.Body, &h) == nil {
+							if g := curGen.Load(); g == nil || *g != h.StreamGen {
+								water.Reset()
+							}
 							callerMu.Lock()
 							hello = h
 							gens[h.StreamGen] = true
@@ -931,10 +1025,17 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						if ok && tap == hxProbeTap && probeNS == 0 && restoreNS.Load() != 0 && current {
 							probeNS = now
 						}
-						if ok && tap != 0 {
-							if st, sent := tapSent[tap]; sent {
-								tapLat = append(tapLat, time.Duration(now-st))
-								delete(tapSent, tap)
+						if ok {
+							// Tap-to-visible: a tap is visible on the first frame
+							// read that the device emitted after injecting it (the
+							// screen change persists; a dropped marker frame does
+							// not hide it).
+							for id, st := range tapSent {
+								if inj, did := dev.tapInjectedAt(id); did && inj >= st && inj <= emitNS {
+									tapLat = append(tapLat, time.Duration(now-st))
+									tapJudged = append(tapJudged, hxTapSample{sent: st, lat: time.Duration(now - st)})
+									delete(tapSent, id)
+								}
 							}
 						}
 						callerMu.Unlock()
@@ -945,8 +1046,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 							firstFrameNS.Store(now)
 							close(firstFrame)
 						})
-						pacer.NoteReceived(vf.Seq)
-						if seq, ok := pacer.TakeStandalone(); ok {
+						if r := stallResumeNS.Load(); r != 0 && ok && emitNS > r && stallFreshNS.Load() == 0 {
+							stallFreshNS.Store(now)
+						}
+						if seq, ok := water.Consume(vf.Seq, time.Now()); ok {
 							_ = write(screen.RecordAck, screen.AckMessage{Seq: seq, OK: true})
 						}
 					case screen.RecordAck:
@@ -972,6 +1075,46 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			case <-time.After(15 * time.Second):
 			}
 			var cutWG sync.WaitGroup
+			if st := sc.ReaderStall; st != nil && firstFrameNS.Load() != 0 {
+				cutWG.Add(1)
+				go func() {
+					defer cutWG.Done()
+					time.Sleep(st.After)
+					start := hxNow()
+					stallUntil.Store(start + int64(st.For))
+					time.Sleep(st.For)
+					stallResumeNS.Store(start + int64(st.For))
+				}()
+			}
+			if sc.Upload > 0 && firstFrameNS.Load() != 0 && hold.Data.ADBServerSocket != "" {
+				cutWG.Add(1)
+				go func() {
+					defer cutWG.Done()
+					c, err := hxDialService(hold.Data.ADBServerSocket, serial, hxSinkService+strconv.Itoa(sc.Upload))
+					if err != nil {
+						t.Errorf("%s: upload dial: %v", sc.Name, err)
+						return
+					}
+					defer c.Close()
+					t0 := time.Now()
+					buf := make([]byte, 256*1024)
+					for sent := 0; sent < sc.Upload; sent += len(buf) {
+						if _, err := c.Write(buf[:min(len(buf), sc.Upload-sent)]); err != nil {
+							t.Errorf("%s: upload: %v", sc.Name, err)
+							return
+						}
+					}
+					ack := make([]byte, 3)
+					_ = c.SetReadDeadline(time.Now().Add(sc.Window + 30*time.Second))
+					if _, err := io.ReadFull(c, ack); err != nil || string(ack) != "ok\n" {
+						t.Errorf("%s: upload ack %q: %v", sc.Name, ack, err)
+						return
+					}
+					callerMu.Lock()
+					res.UploadTook = time.Since(t0)
+					callerMu.Unlock()
+				}()
+			}
 			if sc.Impair != nil && firstFrameNS.Load() != 0 {
 				cutWG.Add(1)
 				go func() {
@@ -1159,10 +1302,17 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					}
 				}()
 			}
+			windowStart := time.Now()
 			select {
 			case <-time.After(sc.Window):
 			case <-readerDone:
+				if sc.Stop == nil {
+					callerMu.Lock()
+					res.WindowShort = max(sc.Window-time.Since(windowStart), 0)
+					callerMu.Unlock()
+				}
 			}
+			windowEndNS.Store(hxNow())
 			stopWG.Wait()
 			if sc.Stop != nil {
 				time.Sleep(hxObserveAfterBarrier) // pressure continues past the barrier
@@ -1290,6 +1440,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	res.CrossNS = crossNS.Load()
 	govMu.Lock()
 	res.Gov = append([]hxGovAction(nil), gov...)
+	res.Losses = lossLog.All()
 	govMu.Unlock()
 	// callerMu is held here (result assembly).
 	res.FrameArrNS = append([]int64(nil), frameArrNS...)
@@ -1338,7 +1489,24 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			res.Freezes1s++
 		}
 	}
+	if end := windowEndNS.Load(); end != 0 && len(frameArrNS) > 0 {
+		res.TailGap = max(time.Duration(end-frameArrNS[len(frameArrNS)-1]), 0)
+	}
 	res.TapLatency = append(res.TapLatency, tapLat...)
+	if end := windowEndNS.Load(); end != 0 {
+		for _, st := range tapSent {
+			if end-st >= int64(hxTapObserve) {
+				res.TapTimeouts++
+				tapJudged = append(tapJudged, hxTapSample{sent: st, lat: hxTapTimeout})
+			} else {
+				res.TapsCensored++
+			}
+		}
+	}
+	slices.SortStableFunc(tapJudged, func(a, b hxTapSample) int { return cmp.Compare(a.sent, b.sent) })
+	for _, ts := range tapJudged {
+		res.TapSeries = append(res.TapSeries, ts.lat)
+	}
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
 	ownerOut := ""
@@ -1548,4 +1716,22 @@ func (w hxSlowWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// hxStringLog is a goroutine-safe append-only list of strings.
+type hxStringLog struct {
+	mu sync.Mutex
+	v  []string
+}
+
+func (l *hxStringLog) Add(s string) {
+	l.mu.Lock()
+	l.v = append(l.v, s)
+	l.mu.Unlock()
+}
+
+func (l *hxStringLog) All() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.v...)
 }

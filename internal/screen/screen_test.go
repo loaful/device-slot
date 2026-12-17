@@ -421,9 +421,10 @@ func TestGOPCacheOverflowInvalidatesAndNeverReplaysGappedDeltas(t *testing.T) {
 }
 
 func TestCreditFlowControlWindowDropAndResetRecovery(t *testing.T) {
-	// Verify RTT window sizing: 500ms @ 20fps >= 10 frames in flight.
-	if win := ComputeCreditWindow(500*time.Millisecond, 20); win < 10 {
-		t.Fatalf("ComputeCreditWindow(500ms, 20) = %d, want >= 10", win)
+	// Verify RTT window sizing (v0.9.0 spec §12): 500 ms relay @ 20 fps
+	// covers RTT + the 250 ms relay cadence, within the 1 s path budget.
+	if win := ComputeCreditWindow(500*time.Millisecond, CreditCadenceRelay, 20); win < 17 || win > 20 {
+		t.Fatalf("ComputeCreditWindow(500ms, relay, 20) = %d, want 17..20", win)
 	}
 
 	// Verify caller CreditPacer caps standalone credits to <= 4/s while
@@ -504,8 +505,10 @@ func TestCreditFlowControlWindowDropAndResetRecovery(t *testing.T) {
 	readCancel()
 
 	// Now wire credit window (2) is completely full with zero credits returned.
-	// Flood 6 more deltas; host must drop them and emit rate-limited RESET_VIDEO!
-	for i := 0; i < 6; i++ {
+	// The IDR is on the wire uncredited, so the deltas behind it pass one
+	// bounded keyframe serialization (v0.9.0 spec §12); flood past that
+	// bound: the host must drop the queue and emit a rate-limited RESET_VIDEO.
+	for i := 0; i < sub.credits.SerializationFrames()+2; i++ {
 		_ = writeFakeScrcpyPacket(vc, false, false, uint64(3000+i*1000), deltaBytes)
 	}
 
@@ -513,7 +516,7 @@ func TestCreditFlowControlWindowDropAndResetRecovery(t *testing.T) {
 		return sub.DroppedFrames() > 0 && sess.ResetVideoCount() >= 1
 	})
 
-	// Rate limit: even after 6 dropped frames in <1s, ResetVideoCount must stay <= 2.
+	// Rate limit: even after a burst of dropped frames in <1s, ResetVideoCount must stay <= 2.
 	if rc := sess.ResetVideoCount(); rc > 2 {
 		t.Fatalf("RESET_VIDEO not rate-limited: sent %d in <1s", rc)
 	}
@@ -1264,16 +1267,24 @@ func TestCleanupShellScriptNoSelfMatchAndJarBinding(t *testing.T) {
 
 func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.T) {
 	// 1. OnCredit above lastSentSeq must clamp to lastSentSeq and never pre-credit future frames.
-	//    And ComputeCreditWindow must include standalone credit cadence (250 ms @ <=4/s) + RTT
-	//    so 20 fps relay and 60 fps direct never stall at low RTT.
-	if w60 := ComputeCreditWindow(1*time.Millisecond, 60); w60 < 20 {
-		t.Fatalf("ComputeCreditWindow(1ms, 60fps) = %d, want >= 20 to sustain 60fps at 250ms credit cadence", w60)
-	}
-	if w20 := ComputeCreditWindow(1*time.Millisecond, 20); w20 < 8 {
-		t.Fatalf("ComputeCreditWindow(1ms, 20fps) = %d, want >= 8 to sustain 20fps at 250ms credit cadence", w20)
-	}
-	if w500 := ComputeCreditWindow(500*time.Millisecond, 20); w500 < 15 {
-		t.Fatalf("ComputeCreditWindow(500ms, 20fps) = %d, want >= 15", w500)
+	//    And ComputeCreditWindow is ceil((RTT + cadence + consumer slack) x
+	//    FPS) + 2, capped at one second of video (v0.9.0 spec §12): 80 ms on
+	//    QUIC, 250 ms on relay, never the old 16..120 frames.
+	for _, c := range []struct {
+		rtt, cadence time.Duration
+		fps, want    int
+	}{
+		{8 * time.Millisecond, CreditCadenceDirect, 60, 11},  // LAN: (8+80+50) ms x 60 = 8.3 -> 9 + 2
+		{70 * time.Millisecond, CreditCadenceDirect, 60, 14}, // direct_p2p: 200 ms x 60 = 12 + 2
+		{110 * time.Millisecond, CreditCadenceRelay, 20, 11}, // relay: 410 ms x 20 = 8.2 -> 9 + 2
+		{300 * time.Millisecond, CreditCadenceRelay, 20, 14}, // B2: 600 ms x 20 = 12 + 2
+		{2 * time.Second, CreditCadenceRelay, 20, 20},        // capped at 1 s of video
+		{0, CreditCadenceDirect, 60, 19},                     // pre-RTT: assumes 150 ms
+		{1 * time.Millisecond, CreditCadenceDirect, 2, 4},    // floor
+	} {
+		if got := ComputeCreditWindow(c.rtt, c.cadence, c.fps); got != c.want {
+			t.Fatalf("ComputeCreditWindow(%s, %s, %d) = %d, want %d", c.rtt, c.cadence, c.fps, got, c.want)
+		}
 	}
 	cw := NewCreditWindow(2, 20)
 	cw.OnSend(1)
@@ -1336,8 +1347,9 @@ func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.
 	}
 	cancel1()
 
-	// Exceed window with delta -> sub enters awaitingKeyframe.
-	// Then emit a reset IDR BEFORE credit returns -> it gets dropped and sets needResetOnCredit!
+	// The window (1) is full: a delta and a reset IDR arriving before
+	// credit returns are queued, never popped (credit is decoupled from
+	// the host queue and charged on pop, v0.9.0 spec §12).
 	_ = writeFakeScrcpyPacket(vc, false, false, 2000, deltaBytes)
 	_ = writeFakeScrcpySessionMeta(vc, 1080, 2400, false)
 	_ = writeFakeScrcpyPacket(vc, true, false, 0, cfgBytes)
@@ -1345,11 +1357,26 @@ func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.
 	waitUntil(t, 2*time.Second, func() bool {
 		sub.mu.Lock()
 		defer sub.mu.Unlock()
-		return sub.needResetOnCredit
+		for _, ev := range sub.queue {
+			if ev.video != nil && ev.video.Flags&FlagVideoKeyFrame != 0 {
+				return true
+			}
+		}
+		return false
 	})
+	blocked, cancelBlocked := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	for {
+		ev, ok := sub.NextEvent(blocked)
+		if !ok {
+			break
+		}
+		if ev.video != nil {
+			t.Fatalf("video seq %d popped with the credit window full", ev.video.Seq)
+		}
+	}
+	cancelBlocked()
 
-	// Now return credit on a static screen: OnCredit MUST trigger a fresh RESET_VIDEO
-	// (either immediately or after 1s rate-limit timer) and deliver the recovered IDR!
+	// Credit returns on a static screen: the queued reset IDR is delivered.
 	sub.OnCredit(firstSeq)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1358,10 +1385,12 @@ func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.
 	for !recovered {
 		ev, ok := sub.NextEvent(ctx2)
 		if !ok {
-			t.Fatalf("static screen hung after credit returned post-dropped-IDR")
+			t.Fatalf("static screen hung after credit returned")
 		}
 		if ev.video != nil && (ev.video.Flags&FlagVideoKeyFrame) != 0 && ev.video.Epoch >= 3 {
 			recovered = true
+		} else if ev.video != nil {
+			sub.OnCredit(ev.video.Seq)
 		}
 	}
 

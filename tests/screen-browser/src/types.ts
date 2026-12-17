@@ -45,6 +45,20 @@ export interface ConsumerState {
   carrierStatus: StatusMessage | null;
   inputHeld: boolean;
   interruptedAcks: number;
+  /** The consumed watermark (presented or dropped), as a decimal string. */
+  consumedSeq: string;
+  /** The largest decoder queue (`decodeQueueSize`) of the current decoder (spec §12: ≤2). */
+  decoderMaxQueue: number;
+  /** Most frames ever submitted and not yet output by the current decoder (≤4). */
+  decoderMaxPending: number;
+  /** The longest the page's ingress queue in front of the decoder got (≤120). */
+  decoderMaxIngress: number;
+  /** Deltas the page dropped (decoder full, or no keyframe yet). */
+  framesDropped: number;
+  /** Fresh keyframes the page asked for after an overflow or a resume. */
+  keyframeRequests: number;
+  /** Whether test-only pixel probes are enabled (never in production). */
+  pixelProbes: boolean;
 }
 
 export interface PixelFilter {
@@ -89,5 +103,10 @@ export interface ScreenConsumerHandle {
 declare global {
   interface Window {
     __dsScreen?: ScreenConsumerHandle;
+    /**
+     * Test-only: set before the page loads (Playwright `addInitScript`) to
+     * enable the pixel probes. Production never reads pixels back.
+     */
+    __dsScreenProbes?: boolean;
   }
 }

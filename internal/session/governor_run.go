@@ -23,6 +23,15 @@ type GovernorRun struct {
 	// (no echo answered for GovEchoMiss) while video was flowing: a
 	// screen_tx lost with the frames cannot hide the stall.
 	Media func() (lastFrame time.Time, owed bool)
+	// KeySerial returns the observed serialization of the last keyframe
+	// on the active path (its arrival minus the previous record's), the
+	// glitch budget's IDR term (spec §12); zero when none was observed.
+	// Used only with Media.
+	KeySerial func() time.Duration
+	// Viewing reports whether a local viewer is streaming the screen; the
+	// glitch budget guards only a live picture, so a screen-capable lease
+	// nobody watches is never held by it. nil: viewing whenever Media is set.
+	Viewing func() bool
 	// InputAck returns the median discrete input -> ack latency and the
 	// input count since the last call; nil when unknown.
 	InputAck func() (time.Duration, int)
@@ -227,6 +236,7 @@ func RunGovernor(ctx context.Context, l *Link, cfg GovernorRun) GovernorReport {
 			return
 		}
 		lf, owed := cfg.Media()
+		feedPicture(g, cfg, lf)
 		since := stallSince(now, lf, owed, r.activeS.answeredAt())
 		g.MediaStall(since)
 		if since.IsZero() {
@@ -464,4 +474,20 @@ func (r *govRunner) later(fn func() []Action) {
 
 func (r *govRunner) report() GovernorReport {
 	return GovernorReport{Stats: r.g.Stats(), Commits: append([]time.Time(nil), r.commits...), MaxLedger: r.maxLedger}
+}
+
+// feedPicture gives g the glitch budget's picture terms (spec §12): the
+// last frame and keyframe serialization while a local viewer streams, and
+// no picture otherwise. A missing frame or keyframe while viewing stays
+// an unknown term (the stream is bootstrapping), which defers.
+func feedPicture(g *Governor, cfg GovernorRun, lastFrame time.Time) {
+	if cfg.Viewing != nil && !cfg.Viewing() {
+		g.NoPicture()
+		return
+	}
+	var ks time.Duration
+	if cfg.KeySerial != nil {
+		ks = cfg.KeySerial()
+	}
+	g.Picture(lastFrame, ks)
 }

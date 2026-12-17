@@ -334,15 +334,31 @@ func pumpSubEvents(p *hostLanePump, sub *Subscriber, shot bool, nonce uint64) {
 }
 
 func startPumpLiveSub(p *hostLanePump, fresh bool) {
-	stopPumpLiveSub(p)
+	p.subMu.Lock()
+	prev, prevDone := p.activeSub, p.subDone
+	p.activeSub, p.subDone = nil, nil
+	p.subMu.Unlock()
+	if prev != nil {
+		// A re-request replaces the video subscription only: inputs held
+		// under p.clientID stay held (a resync never cancels a drag).
+		p.sess.retireSubscriber(prev)
+		if prevDone != nil {
+			<-prevDone
+		}
+	}
 	var (
 		sub *Subscriber
 		err error
 	)
-	if p.reattach {
+	switch {
+	case p.reattach:
 		p.reattach = false
 		sub, err = p.sess.subscribeReattach()
-	} else {
+	case prev != nil:
+		// A re-request on this lane (a Caller resync) keeps the frames
+		// still in flight charged (spec §12).
+		sub, err = p.sess.resubscribe(fresh, prev)
+	default:
 		sub, err = p.sess.Subscribe(false, fresh)
 	}
 	if err != nil {
@@ -351,6 +367,13 @@ func startPumpLiveSub(p *hostLanePump, fresh bool) {
 		p.subFailed.Store(true)
 		p.cancel()
 		return
+	}
+	if prev == nil {
+		if p.isRelay {
+			sub.SetCadence(CreditCadenceRelay)
+		} else {
+			sub.SetCadence(CreditCadenceDirect)
+		}
 	}
 	done := make(chan struct{})
 	p.subMu.Lock()
@@ -538,18 +561,11 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		}
 	}()
 
-	ackPipe := make(chan (<-chan AckMessage), 64)
+	ackPipe := make(chan pumpAck, 64)
 	ackDone := make(chan struct{})
 	go func() {
 		defer close(ackDone)
-		for ch := range ackPipe {
-			select {
-			case ack := <-ch:
-				sendPumpJSON(p, ackCh, RecordAck, ack)
-			case <-laneCtx.Done():
-				return
-			}
-		}
+		runPumpAcks(p, ackPipe, ackCh, laneCtx)
 	}()
 
 	var prevRxF, prevRxB, lastID uint64
@@ -630,6 +646,7 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 			}
 
 		case RecordInput:
+			tunnel.NoteInputActivity(lane.Input) // paces direct QUIC bulk (spec §12)
 			var in InputMessage
 			if DecodeJSONRecord(rec.Body, &in) != nil {
 				sendPumpAckErr(p, ackCh, envelope.CodeInvalidInput, "malformed input record")
@@ -641,7 +658,7 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 				done := make(chan AckMessage, 1)
 				done <- AckMessage{ID: in.ID, OK: false, Interrupted: true, StreamGen: in.StreamGen}
 				select {
-				case ackPipe <- done:
+				case ackPipe <- pumpAck{ch: done}:
 				case <-laneCtx.Done():
 				}
 				continue
@@ -661,7 +678,7 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 			ackChIn, nextID := sess.SubmitInput(cid, lastID, in)
 			lastID = nextID
 			select {
-			case ackPipe <- ackChIn:
+			case ackPipe <- pumpAck{ch: ackChIn, continuous: ContinuousInput(&in)}:
 			case <-laneCtx.Done():
 			}
 
@@ -709,4 +726,82 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 	p.endMu.Unlock()
 	lost = !wedged && !sessionEnded(sess) && !p.budgetHit.Load() && !p.subFailed.Load()
 	return code, lost
+}
+
+// pumpAck is one input whose ack the lane owes, in input order.
+type pumpAck struct {
+	ch         <-chan AckMessage
+	continuous bool // a touch MOVE or a scroll (spec §14)
+}
+
+// ContinuousInput reports a touch MOVE or a scroll: acked cumulatively
+// (spec §14), never one ack per event.
+func ContinuousInput(in *InputMessage) bool {
+	return in != nil && (in.Op == "scroll" || in.Op == "touch" && in.Action == "move")
+}
+
+// runPumpAcks writes the lane's input acks in input order (spec §14). A
+// discrete input (DOWN/UP/CANCEL/KEY/TEXT) and every failure is acked at
+// once, one ack per event. A successful MOVE or scroll is acked
+// cumulatively: an ack for id X covers every earlier continuous input
+// (the Caller resolves them), so its own ack is held and written only if
+// no later ack followed within one credit tick (80 ms on QUIC, 250 ms on
+// relay).
+func runPumpAcks(p *hostLanePump, pipe <-chan pumpAck, out chan []byte, ctx context.Context) {
+	tick := CreditCadenceDirect
+	if p.isRelay {
+		tick = CreditCadenceRelay
+	}
+	var (
+		held    *AckMessage
+		flushAt <-chan time.Time
+		timer   *time.Timer
+	)
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer, flushAt = nil, nil
+		}
+	}
+	defer stopTimer()
+	flush := func() {
+		if held != nil {
+			sendPumpJSON(p, out, RecordAck, *held)
+			held = nil
+		}
+		stopTimer()
+	}
+	for {
+		select {
+		case pa, ok := <-pipe:
+			if !ok {
+				flush()
+				return
+			}
+			var ack AckMessage
+			select {
+			case ack = <-pa.ch:
+			case <-ctx.Done():
+				return
+			}
+			if pa.continuous && ack.OK && !ack.Interrupted {
+				a := ack
+				held = &a
+				if timer == nil {
+					timer = time.NewTimer(tick)
+					flushAt = timer.C
+				}
+				continue
+			}
+			// This ack covers every continuous input held before it.
+			held = nil
+			stopTimer()
+			sendPumpJSON(p, out, RecordAck, ack)
+		case <-flushAt:
+			timer, flushAt = nil, nil
+			flush()
+		case <-ctx.Done():
+			return
+		}
+	}
 }

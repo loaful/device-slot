@@ -1558,6 +1558,21 @@ func (r *RemoteSession) MarkScreenBudgetHit() {
 	}
 }
 
+// CarrierChanged forwards the lease link's carrier notification (it
+// implements screen.CarrierNotifier): the channel closes once the carrier
+// serving at the call is replaced, so a suspended screen proxy reopens on
+// the replacement at once instead of after its backoff (spec §12 glitch
+// budget). A session without a multi-carrier link returns nil.
+func (r *RemoteSession) CarrierChanged() <-chan struct{} {
+	if r == nil {
+		return nil
+	}
+	if l, ok := r.session.(interface{ CarrierChanged() <-chan struct{} }); ok {
+		return l.CarrierChanged()
+	}
+	return nil
+}
+
 // OpenScreen executes the `open_screen` tunnel RPC and establishes the
 // dedicated screen lane: two typed native QUIC streams on direct, or the
 // video-only `/v1/data?channel=v1-<gen>` WebSocket plus the ctl lane's
