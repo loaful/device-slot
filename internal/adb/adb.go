@@ -1,7 +1,7 @@
 // Package adb is the sole local Android ADB discovery runner. It locates the
-// adb binary using adb-slot's deterministic fallback chain, lists attached
-// devices with `adb -P <port> devices -l`, queries emulator AVD names, and
-// derives sorted Android slot descriptors.
+// adb binary using a deterministic fallback chain, lists attached devices with
+// `adb -P <port> devices -l`, queries emulator AVD names, and derives sorted
+// Android slot descriptors.
 package adb
 
 import (
@@ -72,18 +72,11 @@ func DefaultSystemSearchDirs() []string {
 	return []string{"/usr/local/bin"}
 }
 
-// Port resolves and validates DEVICE_SLOT_ADB_PORT / ADB_SLOT_ADB_PORT.
-func Port(legacy bool, getenv func(string) string) (string, error) {
-	keys := []string{"DEVICE_SLOT_ADB_PORT", "ADB_SLOT_ADB_PORT"}
-	if legacy {
-		keys = []string{"ADB_SLOT_ADB_PORT", "DEVICE_SLOT_ADB_PORT"}
-	}
+// Port resolves and validates DEVICE_SLOT_ADB_PORT.
+func Port(getenv func(string) string) (string, error) {
+	const k = "DEVICE_SLOT_ADB_PORT"
 	if getenv != nil {
-		for _, k := range keys {
-			raw := strings.TrimSpace(getenv(k))
-			if raw == "" {
-				continue
-			}
+		if raw := strings.TrimSpace(getenv(k)); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n <= 0 || n > 65535 {
 				return "", envelope.New(envelope.CodeInvalidInput, "%s must be 1..65535, got %q", k, raw).
@@ -95,7 +88,7 @@ func Port(legacy bool, getenv func(string) string) (string, error) {
 	return DefaultPort, nil
 }
 
-// FindBinary locates adb in adb-slot's exact order:
+// FindBinary locates adb in deterministic order:
 //  1. $ADB_PATH (must be executable if set)
 //  2. adb on $PATH
 //  3. $ANDROID_HOME/platform-tools/adb
@@ -268,8 +261,8 @@ func BackendFor(kind, serial string) string {
 	return "usb:" + serial
 }
 
-// DiscoverSlots converts parsed adb devices into sorted SlotSpecs matching
-// adb-slot's role inference, label rules, and deterministic ordering.
+// DiscoverSlots converts parsed adb devices into sorted SlotSpecs with
+// deterministic role inference, label rules, and ordering.
 func DiscoverSlots(devices map[string]DeviceInfo, avdLookup func(serial string) string) []SlotSpec {
 	out := make([]SlotSpec, 0, len(devices))
 	for _, dev := range devices {

@@ -183,7 +183,7 @@ func TestIOSSimulatorDiscoveryLeaseRenewReleaseAndExecEndToEnd(t *testing.T) {
 		sb.deviceSlot,
 	)
 	shCmd := exec.Command("/bin/sh", "-c", evalScript)
-	shCmd.Env = sb.envList("", iosEnv, true)
+	shCmd.Env = sb.envList("", iosEnv)
 	shOut, err := shCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("shell eval lease failed: %v\noutput=%s", err, shOut)
@@ -344,7 +344,7 @@ func TestIOSPhysicalDeviceDiscoveryLeaseRenewReleaseAndExecEndToEnd(t *testing.T
 		sb.deviceSlot,
 	)
 	shCmd := exec.Command("/bin/sh", "-c", evalScript)
-	shCmd.Env = sb.envList("", iosEnv, true)
+	shCmd.Env = sb.envList("", iosEnv)
 	shOut, err := shCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("physical iOS shell eval lease failed: %v\noutput=%s", err, shOut)
@@ -432,13 +432,11 @@ func TestIOSRemoteRefusedViaCLI(t *testing.T) {
 	}
 }
 
-func TestIOSSelectorValidationAndLegacyAdbSlotIsolation(t *testing.T) {
+func TestIOSSelectorValidation(t *testing.T) {
 	sb := newSandbox(t)
 	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
 		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\n",
 	})
-	xcrunLog := filepath.Join(sb.tmp, "legacy-xcrun.log")
-	makeFakeXcrun(t, sb.xcrunDir, fakeXcrunOpts{argsLogPath: xcrunLog})
 
 	badCombos := [][]string{
 		{"lease", "--platform", "android", "--simulator"},
@@ -460,58 +458,9 @@ func TestIOSSelectorValidationAndLegacyAdbSlotIsolation(t *testing.T) {
 		}
 	}
 
-	// Legacy adb-slot refuses iOS flags and never invokes xcrun on ls / lease / doctor.
-	for _, args := range [][]string{
-		{"ls", "--platform", "ios"},
-		{"lease", "--simulator"},
-		{"lease", "--platform", "ios"},
-		{"doctor", "--device-set", "/tmp/set"},
-	} {
-		code, out, errOut := sb.runAdbSlot(args, fakeADB, nil)
-		if code != 2 || asMap(t, parseJSONStrict(t, out, errOut)["error"])["code"] != "usage_error" {
-			t.Fatalf("adb-slot %v got code=%d out=%q err=%q, want exit 2 usage_error", args, code, out, errOut)
-		}
-	}
-	for _, args := range [][]string{{"ls"}, {"doctor"}, {"lease", "--dry-run", "--owner", "legacy"}} {
-		code, out, errOut := sb.runAdbSlot(args, fakeADB, nil)
-		if code != 0 {
-			t.Fatalf("adb-slot %v failed: code=%d out=%q err=%q", args, code, out, errOut)
-		}
-	}
-	if _, err := os.Stat(xcrunLog); !os.IsNotExist(err) {
-		t.Fatalf("legacy adb-slot unexpectedly invoked xcrun: log exists at %s", xcrunLog)
-	}
-
-	// S4 regression: legacy adb-slot self-description (version, help, schema)
-	// must stay strictly Android-only without advertising iOS capabilities or flags.
-	code, out, errOut := sb.runAdbSlot([]string{"version"}, fakeADB, nil)
-	if code != 0 {
-		t.Fatalf("adb-slot version failed: code=%d out=%q err=%q", code, out, errOut)
-	}
-	if strings.Contains(out, "local_ios_leasing") {
-		t.Fatalf("adb-slot version unexpectedly advertised local_ios_leasing: %s", out)
-	}
-	code, out, errOut = sb.runDeviceSlot([]string{"version"}, fakeADB, nil)
+	code, out, errOut := sb.runDeviceSlot([]string{"version"}, fakeADB, nil)
 	if code != 0 || !strings.Contains(out, "local_ios_leasing") {
 		t.Fatalf("device-slot version should advertise local_ios_leasing: code=%d out=%q err=%q", code, out, errOut)
-	}
-	code, out, errOut = sb.runAdbSlot([]string{"lease", "--help", "--pretty"}, fakeADB, nil)
-	if code != 0 {
-		t.Fatalf("adb-slot lease --help failed: code=%d out=%q err=%q", code, out, errOut)
-	}
-	for _, forbidden := range []string{"--platform", "--simulator", "--device-set"} {
-		if strings.Contains(out, forbidden) {
-			t.Fatalf("adb-slot lease --help unexpectedly advertised %q:\n%s", forbidden, out)
-		}
-	}
-	code, out, errOut = sb.runAdbSlot([]string{"schema", "lease"}, fakeADB, nil)
-	if code != 0 {
-		t.Fatalf("adb-slot schema lease failed: code=%d out=%q err=%q", code, out, errOut)
-	}
-	for _, forbidden := range []string{`"platform"`, `"simulator"`, `"device-set"`, `"transport"`} {
-		if strings.Contains(out, forbidden) {
-			t.Fatalf("adb-slot schema lease unexpectedly advertised %s:\n%s", forbidden, out)
-		}
 	}
 }
 
@@ -634,7 +583,7 @@ test "$SIMULATOR_DEVICE_SET" = %q
 
 slot_env="$("%s" lease --platform android --owner switcher --ttl 5m --export-env)" && eval "$slot_env"
 test "$ANDROID_SERIAL" = "PIXEL"
-test -z "${DEVICE_SLOT_LEASE:-}"
+test -n "${DEVICE_SLOT_LEASE:-}"
 test -z "${SIMULATOR_UDID:-}"
 test -z "${SIMULATOR_DEVICE_SET:-}"
 "%s" renew PIXEL --owner switcher --ttl 15m >/dev/null
@@ -655,7 +604,7 @@ printf 'switch-ok\n'
 		sb.deviceSlot, physWithUDID, physWithUDID, sb.deviceSlot, physWithUDID,
 		sb.deviceSlot, physNoUDID, physNoUDID, sb.deviceSlot, physNoUDID)
 	shCmd := exec.Command("/bin/sh", "-c", switchScript)
-	shCmd.Env = sb.envList(fakeADB, nil, true)
+	shCmd.Env = sb.envList(fakeADB, nil)
 	shOut, err := shCmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(shOut)) != "switch-ok" {
 		t.Fatalf("cross-platform --export-env switch failed: err=%v out=%q", err, string(shOut))
@@ -669,16 +618,6 @@ printf 'switch-ok\n'
 	androidItems := asSlice(t, asMap(t, parseJSONStrict(t, out, errOut)["data"])["items"])
 	if len(androidItems) != 1 || asMap(t, androidItems[0])["state"] != "free" {
 		t.Fatalf("PIXEL should be free after switch release, got %+v", androidItems)
-	}
-
-	// Legacy adb-slot `--export-env` still prints strictly 2 lines (no unset line).
-	code, out, errOut = sb.runAdbSlot([]string{"lease", "--owner", "legacy-exp", "--export-env"}, fakeADB, nil)
-	if code != 0 || errOut != "" {
-		t.Fatalf("adb-slot --export-env failed: code=%d out=%q err=%q", code, out, errOut)
-	}
-	legacyLines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(legacyLines) != 2 || !strings.HasPrefix(legacyLines[0], "export ANDROID_SERIAL=") || !strings.HasPrefix(legacyLines[1], "export ADB_SLOT_LEASE=") {
-		t.Fatalf("legacy adb-slot --export-env ABI drifted: %q", out)
 	}
 }
 

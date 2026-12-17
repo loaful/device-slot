@@ -418,7 +418,7 @@ func upstreamDialerFor(env *registry.Env, rt slot.RuntimeEnv) (adbbridge.Upstrea
 	if svc := servicesOf(env); svc.upstreamDialer != nil {
 		return svc.upstreamDialer, nil
 	}
-	adbPort, err := adb.Port(rt.Legacy, rt.Getenv)
+	adbPort, err := adb.Port(rt.Getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +453,7 @@ func resolveScreenSocket(env *registry.Env, in registry.Input, verbPath []string
 		}
 	}
 
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return "", err
 	}
@@ -471,14 +471,12 @@ func resolveScreenSocket(env *registry.Env, in registry.Input, verbPath []string
 	}
 
 	if leaseID == "" {
-		for _, k := range []string{"DEVICE_SLOT_LEASE", "ADB_SLOT_LEASE"} {
-			if v := strings.TrimSpace(env.Getenv(k)); v != "" {
-				if why := sanitize.Check(sanitize.ID, v); why != "" {
-					return "", envelope.New(envelope.CodeInvalidInput, "%s %s", k, why)
-				}
-				leaseID = v
-				break
+		const k = "DEVICE_SLOT_LEASE"
+		if v := strings.TrimSpace(env.Getenv(k)); v != "" {
+			if why := sanitize.Check(sanitize.ID, v); why != "" {
+				return "", envelope.New(envelope.CodeInvalidInput, "%s %s", k, why)
 			}
+			leaseID = v
 		}
 	}
 

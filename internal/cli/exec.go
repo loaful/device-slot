@@ -23,7 +23,6 @@ import (
 
 var allLeaseEnvKeys = []string{
 	"ANDROID_SERIAL",
-	"ADB_SLOT_LEASE",
 	"ADB_SERVER_SOCKET",
 	"DEVICE_SLOT_LEASE",
 	"DEVICE_SLOT_SCREEN_SOCKET",
@@ -56,7 +55,7 @@ func execVerb(program string) *registry.Verb {
 	}
 	guardrails := []string{
 		"always acquires its own exclusive lease; never attaches to an existing lease (spec §8.2)",
-		"injects platform-appropriate identifiers into the child environment only (ANDROID_SERIAL/ADB_SLOT_LEASE, plus ADB_SERVER_SOCKET when --scoped, or SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE) and strips cross-platform lease env",
+		"injects platform-appropriate identifiers into the child environment only (ANDROID_SERIAL/DEVICE_SLOT_LEASE, plus ADB_SERVER_SOCKET when --scoped, or SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE) and strips cross-platform lease env",
 		"with --scoped, binds a 0600 AF_UNIX smart socket inside a 0500 per-lease directory before starting the child, leaks no listener/upstream FDs, and revokes all device I/O at the lease deadline",
 		"returns the child's exact exit status; pre-launch lease/usage failures exit per schema errors",
 		"orderly exit closes accepted streams, removes the 0500 socket directory, and releases only its own generation while keeping the persisted per-slot fence",
@@ -68,32 +67,6 @@ func execVerb(program string) *registry.Verb {
 		program + " exec --simulator -- sh -c 'xcrun simctl --set \"$SIMULATOR_DEVICE_SET\" getenv \"$SIMULATOR_UDID\" HOME'",
 		program + " exec --platform ios --physical -- sh -c 'xcrun devicectl device info details --device \"$IOS_DEVICE_ID\"'",
 		program + " exec --dry-run -- true",
-	}
-	if program == registry.LegacyProgram {
-		flags = []registry.Flag{
-			{Name: "phone", Kind: registry.FlagBool, Help: "select a phone role slot"},
-			{Name: "fold", Kind: registry.FlagBool, Help: "select a foldable/resizable role slot"},
-			{Name: "emulator", Kind: registry.FlagBool, Help: "select an emulator slot"},
-			{Name: "physical", Kind: registry.FlagBool, Help: "select a physical USB device slot"},
-			{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial"},
-			{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
-			{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5"},
-			{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner/principal identifier"},
-			{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "lease deadline time-to-live (1s..4h)"},
-			{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "bounded wait for a free slot (0s..10m)"},
-			{Name: "dry-run", Kind: registry.FlagBool, Help: "resolve command and preview slot selection without acquiring a lease or running the command"},
-		}
-		guardrails = []string{
-			"always acquires its own exclusive lease; never attaches to an existing lease (spec §8.2)",
-			"injects ANDROID_SERIAL and ADB_SLOT_LEASE into the child environment only (no ADB_SERVER_SOCKET for local leases)",
-			"returns the child's exact exit status; pre-launch lease/usage failures exit per schema errors",
-			"orderly exit removes any owned socket directory and releases only its own generation while keeping the persisted per-slot fence",
-		}
-		examples = []string{
-			program + " exec -- adb shell getprop ro.build.version.release",
-			program + " exec --slot emulator-5554 --ttl 10m -- ./gradlew :app:installDebug",
-			program + " exec --dry-run -- true",
-		}
 	}
 	return &registry.Verb{
 		Path:            []string{"exec"},
@@ -130,13 +103,9 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 
-	scoped := !env.Legacy && in.Bool("scoped")
-	enrolledRaw := ""
-	chromeDevTools := false
-	if !env.Legacy {
-		enrolledRaw = in.Str("enrolled-pkg")
-		chromeDevTools = in.Bool("chrome-devtools")
-	}
+	scoped := in.Bool("scoped")
+	enrolledRaw := in.Str("enrolled-pkg")
+	chromeDevTools := in.Bool("chrome-devtools")
 	if !scoped && (enrolledRaw != "" || chromeDevTools) {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"exec"}, "--enrolled-pkg and --chrome-devtools require --scoped")
 	}
@@ -167,7 +136,7 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	var adbPort string
 	if scoped {
-		adbPort, err = adb.Port(rt.Legacy, rt.Getenv)
+		adbPort, err = adb.Port(rt.Getenv)
 		if err != nil {
 			return registry.Result{}, err
 		}

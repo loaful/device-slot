@@ -298,7 +298,7 @@ func isIDRune(r rune) bool {
 	return false
 }
 
-// ParseDuration parses a bounded duration in either adb-slot syntax
+// ParseDuration parses a bounded duration in either simple syntax
 // (<int>[s|m|h], bare integer = seconds, case-insensitive) or Go syntax
 // (e.g. 500ms, 1m30s). maxDur == 0 means no upper bound.
 func ParseDuration(raw string, minDur, maxDur time.Duration) (time.Duration, error) {

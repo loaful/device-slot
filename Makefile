@@ -29,8 +29,8 @@ gate: build
 	@test -n "$(BASH)" || { echo "gate requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
 	$(BASH) $(HOME)/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot
 
-# dist builds cross-compiled tarballs (device-slot + adb-slot symlink
-# + README + SKILL docs) and verifies SHA256SUMS from a clean git tree.
+# dist builds cross-compiled tarballs (device-slot + README + SKILL docs)
+# and verifies SHA256SUMS from a clean git tree.
 dist:
 	@test -n "$(BASH)" || { echo "dist requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
 	VERSION="$(VERSION)" DIST_TARGETS="$(DIST_TARGETS)" $(BASH) scripts/dist.sh

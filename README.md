@@ -1,6 +1,6 @@
 # device-slot
 
-Standalone Go dual-audience CLI for exclusive Android and local iOS device, emulator, and simulator slot leasing with persisted per-slot fences, generation-named takeover, one-shot `exec`, click-to-lend remote Android phone sharing (`borrow` / `lend`), and full `adb-slot` CLI parity.
+Standalone Go dual-audience CLI for exclusive Android and local iOS device, emulator, and simulator slot leasing with persisted per-slot fences, generation-named takeover, one-shot `exec`, and click-to-lend remote device sharing (`borrow` / `lend`).
 
 ## Click-to-lend (lending a phone to a remote agent)
 
@@ -55,7 +55,7 @@ Run `device-slot` with no command for root help (text at a terminal, the full `s
 - `device-slot schema [target|errors]` — machine-readable CLI and error-code schema (zero I/O: needs no state dir, config, `HOME`, `PATH`, or network).
 - `device-slot skill [show [topic]|install]` — print or atomically install the embedded `SKILL.md` and `references/*.md` progressive-disclosure guides.
 - `device-slot version [--check]` — print build version and capability flags with zero network or config I/O; `--check` also looks up the latest `loaful/device-slot` GitHub Release and reports whether this install is Homebrew-managed (`loaful/tap/device-slot`) or a standalone binary.
-- `device-slot upgrade [--check] [--dry-run]` — move to the latest `loaful/device-slot` release. A Homebrew-managed binary (resolved path inside a Homebrew `Cellar/device-slot` keg) is upgraded only by running `brew upgrade loaful/tap/device-slot`; without `brew` it fails with that command as `next_action`. A standalone binary is replaced by an atomic rename only after the release tarball matches `SHA256SUMS`, the archive holds no entry outside its package directory, and the new binary reports the release version; a failed or interrupted (SIGINT/SIGTERM) post-swap check restores the previous binary, and one upgrade at a time holds the install directory (`resource_locked` otherwise). After `brew upgrade`, the installed version is read through `<prefix>/opt/device-slot` or `<prefix>/bin/device-slot` (never the old keg); a standalone upgrade refuses to act if the binary changed while it was planning. `--check` and `--dry-run` print the plan and change nothing. Not available as `adb-slot`.
+- `device-slot upgrade [--check] [--dry-run]` — move to the latest `loaful/device-slot` release. A Homebrew-managed binary (resolved path inside a Homebrew `Cellar/device-slot` keg) is upgraded only by running `brew upgrade loaful/tap/device-slot`; without `brew` it fails with that command as `next_action`. A standalone binary is replaced by an atomic rename only after the release tarball matches `SHA256SUMS`, the archive holds no entry outside its package directory, and the new binary reports the release version; a failed or interrupted (SIGINT/SIGTERM) post-swap check restores the previous binary, and one upgrade at a time holds the install directory (`resource_locked` otherwise). After `brew upgrade`, the installed version is read through `<prefix>/opt/device-slot` or `<prefix>/bin/device-slot` (never the old keg); a standalone upgrade refuses to act if the binary changed while it was planning. `--check` and `--dry-run` print the plan and change nothing.
 
 ## Local iOS slots, selectors, and exports
 
@@ -84,7 +84,7 @@ Exported environment variables (`lease --export-env`, JSON `data.exports`, and `
     && eval "$slot_env" \
     && xcrun devicectl device info details --device "$IOS_DEVICE_ID"
   ```
-- **Android**: `ANDROID_SERIAL`, `ADB_SLOT_LEASE`
+- **Android**: `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE`
 
 Remote iOS capabilities are not supported: click-to-lend lists only physical Android phones, and any configured `"transport": "remote"` iOS slot fails closed with `capability_unsupported` (exit 5).
 
@@ -115,12 +115,11 @@ Exit classes (`device-slot schema errors`):
 - `6` guard refusal (`guard_refused`, `service_not_allowed`, ...)
 - `130` / `143` interrupted / terminated after cleanup
 
-## `adb-slot` compatibility
+## Migrating from pre-v1.0.0 `adb-slot`
 
-When invoked with `argv[0] == "adb-slot"`, the binary enables legacy Android-only compatibility mode:
-- Reads `ADB_SLOT_*` environment variables (`ADB_SLOT_STATE_DIR`, `ADB_SLOT_CONFIG`, `ADB_SLOT_ADB_PORT`, `ADB_SLOT_OWNER`, `ADB_SLOT_LEASE`, `ADB_SLOT_TRACE_ID`) with `${XDG_CONFIG_HOME:-~/.config}/adb-slot/config.json` and `~/.adb-slot` defaults.
-- Preserves the legacy `{0,1,2,4,5,6}` `schema errors` shape, `status` alias, `--export-env` two-line shell output, `--force --confirm <serial>` / unattended guard (`ME_UNATTENDED`, `AGY_UNATTENDED`, `OWL_DISPATCH_RUN`, `OWL_DISPATCH_RUN_ID`), and legacy `skill` output; never queries `xcrun` or exposes iOS slots.
-- See [docs/cutover/adb-slot.md](docs/cutover/adb-slot.md) for the quiesced drain check, one-step switch, rollback procedure, and caller repository patches.
+`device-slot` v1.0.0 retires `adb-slot` compatibility mode and automatic lookup of `ADB_SLOT_*` environment variables, `~/.adb-slot`, and `${XDG_CONFIG_HOME:-~/.config}/adb-slot`. Local Android leases export `DEVICE_SLOT_LEASE` instead of `ADB_SLOT_LEASE`.
+
+The CLI uses `DEVICE_SLOT_STATE_DIR` when set, or `~/.device-slot` by default, and never looks up `~/.adb-slot` automatically. Before removing any obsolete alias, stop older `adb-slot` writers and wait for active leases to drain, then check whether `~/.device-slot` (or `DEVICE_SLOT_STATE_DIR`) symlinks to `~/.adb-slot`: preserve the canonical state directory and its persisted `fences/` intact—either keep pointing `DEVICE_SLOT_STATE_DIR` at it, or remove the symlink and move the canonical directory to `~/.device-slot`—before deleting any leftover `adb-slot` binary symlink or unused `~/.adb-slot` / `~/.config/adb-slot` path.
 
 ## Development and verification
 

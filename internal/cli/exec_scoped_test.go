@@ -242,9 +242,7 @@ func scopedEnv(stateDir, homeDir, realADB, fakePort string) []string {
 		"HOME=" + homeDir,
 		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, "xdg"),
 		"DEVICE_SLOT_STATE_DIR=" + stateDir,
-		"ADB_SLOT_STATE_DIR=" + stateDir,
 		"DEVICE_SLOT_ADB_PORT=" + fakePort,
-		"ADB_SLOT_ADB_PORT=" + fakePort,
 		"ADB_PATH=" + realADB,
 		"PATH=" + filepath.Dir(realADB) + ":/usr/bin:/bin",
 		"ME_UNATTENDED=0",
@@ -305,7 +303,7 @@ func TestHelperScopedExecChild(t *testing.T) {
 		return
 	}
 	sockEnv := os.Getenv("ADB_SERVER_SOCKET")
-	leaseID := os.Getenv("ADB_SLOT_LEASE")
+	leaseID := os.Getenv("DEVICE_SLOT_LEASE")
 	serial := os.Getenv("ANDROID_SERIAL")
 	upstreamPort, _ := strconv.Atoi(os.Getenv("HELPER_UPSTREAM_PORT"))
 	reportPath := os.Getenv("HELPER_REPORT_FILE")
@@ -386,7 +384,7 @@ func TestHelperScopedExecChild(t *testing.T) {
 
 func TestExecSocketLifetime(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 
 	t.Run("listener_bound_before_child_starts_and_no_listener_or_tunnel_fd_inherited", func(t *testing.T) {
 		fake := startScopedFakeADBServer(t)
@@ -426,7 +424,7 @@ func TestExecSocketLifetime(t *testing.T) {
 		exitGate := filepath.Join(workDir, "go-exit")
 
 		script := fmt.Sprintf(
-			`printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done; exit 0`,
+			`printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done; exit 0`,
 			readyFile, exitGate,
 		)
 		cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--owner", "s3-ord", "--", "/bin/sh", "-c", script)
@@ -501,7 +499,7 @@ func TestExecSocketLifetime(t *testing.T) {
 
 		cmd := exec.Command(
 			deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--owner", "s3-kill9", "--",
-			"/bin/sh", "-c", fmt.Sprintf(`printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; exec /bin/sleep 30`, readyFile),
+			"/bin/sh", "-c", fmt.Sprintf(`printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; exec /bin/sleep 30`, readyFile),
 		)
 		cmd.Env = scopedEnv(stateDir, homeDir, adbBin, fake.port)
 		if err := cmd.Start(); err != nil {
@@ -579,7 +577,7 @@ func TestExecSocketLifetime(t *testing.T) {
   rc=$?
   printf '%%d|%%s\n' "$rc" "$out" > %q
 ) </dev/null >/dev/null 2>&1 &
-printf '%%d|%%s|%%s\n' "$$" "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q
+printf '%%d|%%s|%%s\n' "$$" "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q
 while [ ! -f %q ]; do sleep 0.02; done
 out="$(%q shell echo child-after 2>&1)"
 rc=$?
@@ -703,7 +701,7 @@ exit 0
 
 func TestExecScopedH5AndCleanupPending(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s3h5-*")
 	homeDir := t.TempDir()
@@ -757,19 +755,12 @@ exit 0
 
 func TestDevToolsVerb(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, adbSlotBin := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := filepath.Join(shortCLIStateDir(t, "ds-s3dt-*"), "st")
 	homeDir := t.TempDir()
 
-	// 1. Legacy adb-slot does NOT expose devtools.
-	legCmd := exec.Command(adbSlotBin, "devtools", "--dry-run")
-	legCmd.Env = scopedEnv(stateDir, homeDir, adbBin, fake.port)
-	if legOut, legErr := legCmd.CombinedOutput(); legErr == nil {
-		t.Fatalf("legacy adb-slot unexpectedly accepted devtools: %s", string(legOut))
-	}
-
-	// 2. Dry-run preview creates no state and returns clean JSON envelope.
+	// Dry-run preview creates no state and returns clean JSON envelope.
 	dryCmd := exec.Command(deviceSlotBin, "devtools", "--slot", "LEASED01", "--app", "com.example.app", "--dry-run", "--owner", "dt-dry")
 	dryCmd.Env = scopedEnv(stateDir, homeDir, adbBin, fake.port)
 	dryOut, err := dryCmd.CombinedOutput()
@@ -924,7 +915,7 @@ func assertStreamFenced(t *testing.T, c net.Conn, payload string) {
 
 func TestTakeoverFencesAlreadyAcceptedScopedStream(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s1tk-*")
 	homeDir := t.TempDir()
@@ -933,7 +924,7 @@ func TestTakeoverFencesAlreadyAcceptedScopedStream(t *testing.T) {
 	exitGate := filepath.Join(workDir, "exit")
 
 	script := fmt.Sprintf(
-		`%q reverse tcp:18096 tcp:3000 || exit 41; printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
+		`%q reverse tcp:18096 tcp:3000 || exit 41; printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
 		adbBin, readyFile, exitGate,
 	)
 	cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--ttl", "30s", "--owner", "s1-owner", "--", "/bin/sh", "-c", script)
@@ -998,7 +989,7 @@ func TestTakeoverFencesAlreadyAcceptedScopedStream(t *testing.T) {
 
 func TestPersistedDeadlineFencesAcceptedScopedStream(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s2dl-*")
 	homeDir := t.TempDir()
@@ -1007,7 +998,7 @@ func TestPersistedDeadlineFencesAcceptedScopedStream(t *testing.T) {
 	exitGate := filepath.Join(workDir, "exit")
 
 	script := fmt.Sprintf(
-		`printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
+		`printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
 		readyFile, exitGate,
 	)
 	cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--ttl", "1900ms", "--owner", "s2-owner", "--", "/bin/sh", "-c", script)
@@ -1060,14 +1051,14 @@ func TestPersistedDeadlineFencesAcceptedScopedStream(t *testing.T) {
 
 func TestHardKillDoesNotForgetDeviceReverseRule(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s3rk-*")
 	homeDir := t.TempDir()
 	readyFile := filepath.Join(t.TempDir(), "ready")
 
 	script := fmt.Sprintf(
-		`%q reverse tcp:18097 tcp:3000 || exit 41; printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; exec /bin/sleep 30`,
+		`%q reverse tcp:18097 tcp:3000 || exit 41; printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; exec /bin/sleep 30`,
 		adbBin, readyFile,
 	)
 	cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--owner", "s3-revkill", "--", "/bin/sh", "-c", script)
@@ -1113,7 +1104,7 @@ func TestHardKillDoesNotForgetDeviceReverseRule(t *testing.T) {
 
 func TestCleanupPendingWriteFailureKeepsSlotUnavailable(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s4wf-*")
 	homeDir := t.TempDir()
@@ -1161,7 +1152,7 @@ func TestCleanupPendingWriteFailureKeepsSlotUnavailable(t *testing.T) {
 
 func TestReattachRechecksParkedSlotAfterConfirmedCleanDevice(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	dirtyFake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s5rc-*")
 	homeDir := t.TempDir()
@@ -1216,7 +1207,7 @@ func TestReattachRechecksParkedSlotAfterConfirmedCleanDevice(t *testing.T) {
 
 func TestParkedLiveLeaseCannotBeReenteredOrRenewedAndLsShowsParked(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s6pl-*")
 	homeDir := t.TempDir()
@@ -1225,7 +1216,7 @@ func TestParkedLiveLeaseCannotBeReenteredOrRenewedAndLsShowsParked(t *testing.T)
 	exitGate := filepath.Join(workDir, "exit")
 
 	script := fmt.Sprintf(
-		`%q reverse tcp:18099 tcp:3000 || exit 41; printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
+		`%q reverse tcp:18099 tcp:3000 || exit 41; printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
 		adbBin, readyFile, exitGate,
 	)
 	cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--ttl", "30s", "--owner", "s6-owner", "--", "/bin/sh", "-c", script)
@@ -1305,7 +1296,7 @@ func TestParkedLiveLeaseCannotBeReenteredOrRenewedAndLsShowsParked(t *testing.T)
 
 func TestScopedLeaseCannotRebindBridgePIDViaLeaseReentry(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s1rb-*")
 	homeDir := t.TempDir()
@@ -1314,7 +1305,7 @@ func TestScopedLeaseCannotRebindBridgePIDViaLeaseReentry(t *testing.T) {
 	exitGate := filepath.Join(workDir, "exit")
 
 	script := fmt.Sprintf(
-		`printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
+		`printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
 		readyFile, exitGate,
 	)
 	cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--ttl", "30s", "--owner", "s1-reentry", "--", "/bin/sh", "-c", script)
@@ -1376,7 +1367,7 @@ func TestScopedLeaseCannotRebindBridgePIDViaLeaseReentry(t *testing.T) {
 
 func TestScopedRenewRefusedAndNeverDivergesBridgeDeadline(t *testing.T) {
 	adbBin := requireRealADBBinary(t)
-	deviceSlotBin, _ := testBinaries(t)
+	deviceSlotBin := testBinaries(t)
 	fake := startScopedFakeADBServer(t)
 	stateDir := shortCLIStateDir(t, "ds-s2rn-*")
 	homeDir := t.TempDir()
@@ -1385,7 +1376,7 @@ func TestScopedRenewRefusedAndNeverDivergesBridgeDeadline(t *testing.T) {
 	exitGate := filepath.Join(workDir, "exit")
 
 	script := fmt.Sprintf(
-		`printf '%%s|%%s\n' "$ADB_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
+		`printf '%%s|%%s\n' "$DEVICE_SLOT_LEASE" "$ADB_SERVER_SOCKET" > %q; while [ ! -f %q ]; do sleep 0.02; done`,
 		readyFile, exitGate,
 	)
 	cmd := exec.Command(deviceSlotBin, "exec", "--scoped", "--slot", "LEASED01", "--ttl", "30s", "--owner", "s2-renew", "--", "/bin/sh", "-c", script)

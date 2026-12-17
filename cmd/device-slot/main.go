@@ -1,6 +1,5 @@
 // Command device-slot leases local and remote mobile devices (Android and iOS)
-// with per-slot fencing and adb-slot compatibility. Everything lives under
-// internal/; see internal/cli.
+// with per-slot fencing. Everything lives under internal/; see internal/cli.
 package main
 
 import (

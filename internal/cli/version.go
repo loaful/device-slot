@@ -12,25 +12,20 @@ import (
 )
 
 func versionVerb(program string) *registry.Verb {
-	v := &registry.Verb{
-		Path:     []string{"version"},
-		Summary:  "print the build version",
-		Examples: []string{program + " version", program + " version --json"},
+	return &registry.Verb{
+		Path:    []string{"version"},
+		Summary: "print the build version; --check also looks up the latest release",
+		Flags: []registry.Flag{
+			{Name: "check", Kind: registry.FlagBool, Help: "also look up the latest published release and how this install upgrades (network)"},
+		},
+		Guardrails: []string{
+			"without --check: no network, state directory, config, HOME, or PATH",
+			"--check makes one HTTPS request, to " + upgrade.DefaultBase + "/" + upgrade.Repo + "/releases/latest (not the rate-limited REST API), and changes nothing",
+		},
+		Examples: []string{program + " version", program + " version --json", program + " version --check"},
 		Run:      runVersion,
 		Text:     textVersion,
 	}
-	if program != registry.LegacyProgram {
-		v.Summary = "print the build version; --check also looks up the latest release"
-		v.Flags = []registry.Flag{
-			{Name: "check", Kind: registry.FlagBool, Help: "also look up the latest published release and how this install upgrades (network)"},
-		}
-		v.Guardrails = []string{
-			"without --check: no network, state directory, config, HOME, or PATH",
-			"--check makes one HTTPS request, to " + upgrade.DefaultBase + "/" + upgrade.Repo + "/releases/latest (not the rate-limited REST API), and changes nothing",
-		}
-		v.Examples = append(v.Examples, program+" version --check")
-	}
-	return v
 }
 
 // VersionInfo is `device-slot version`'s data.
@@ -56,22 +51,15 @@ type UpdateCheck struct {
 	NextAction string           `json:"next_action,omitempty"`
 }
 
-var (
-	nativeCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "local_ios_leasing", "persisted_fence", "generation_takeover", "one_shot_exec", "scoped_adb_adapter", "devtools_proxy", "relay_tunnel", "routing_broker"}
-	legacyCapabilities = []string{"cli_core", "schema_zero_io", "adb_slot_compat", "local_android_leasing", "persisted_fence", "generation_takeover", "one_shot_exec"}
-)
+var nativeCapabilities = []string{"cli_core", "schema_zero_io", "local_android_leasing", "local_ios_leasing", "persisted_fence", "generation_takeover", "one_shot_exec", "scoped_adb_adapter", "devtools_proxy", "relay_tunnel", "routing_broker"}
 
 func runVersion(env *registry.Env, in registry.Input) (registry.Result, error) {
-	caps := nativeCapabilities
-	if env.Legacy {
-		caps = legacyCapabilities
-	}
 	info := VersionInfo{
 		Name:            env.Program,
 		Version:         version,
 		Go:              runtime.Version(),
 		EnvelopeVersion: envelope.Version,
-		Capabilities:    append([]string(nil), caps...),
+		Capabilities:    append([]string(nil), nativeCapabilities...),
 	}
 	if bi, found := debug.ReadBuildInfo(); found {
 		for _, s := range bi.Settings {
@@ -123,9 +111,6 @@ func installOf(svc cliServices) (upgrade.Install, error) {
 
 func textVersion(d any) string {
 	v := d.(VersionInfo)
-	if v.Name == registry.LegacyProgram {
-		return v.Version
-	}
 	s := fmt.Sprintf("%s %s (%s", v.Name, v.Version, v.Go)
 	if v.Commit != "" {
 		s += ", " + v.Commit

@@ -28,7 +28,7 @@ func TestExecTakesOwnLeaseInjectsChildOnlyEnvPropagatesExitAndCleansUpKeepingFen
 	// fence stays at 1.
 	stateMarker := filepath.Join(sb.tmp, "child-observed.txt")
 	childScript := fmt.Sprintf(
-		`printf '%%s|%%s|%%s\n' "$ANDROID_SERIAL" "$ADB_SLOT_LEASE" "${ADB_SERVER_SOCKET:-unset}" > %q; `+
+		`printf '%%s|%%s|%%s\n' "$ANDROID_SERIAL" "$DEVICE_SLOT_LEASE" "${ADB_SERVER_SOCKET:-unset}" > %q; `+
 			`test -f "%s/leases/${ANDROID_SERIAL}.json" || exit 91; `+
 			`printf 'child-stdout-ok\n'; printf 'child-stderr-ok\n' >&2; exit 7`,
 		stateMarker, sb.stateDir,
@@ -58,7 +58,7 @@ func TestExecTakesOwnLeaseInjectsChildOnlyEnvPropagatesExitAndCleansUpKeepingFen
 	leaseID := parts[1]
 
 	// Parent process environment was never mutated.
-	if os.Getenv("ADB_SLOT_LEASE") == leaseID {
+	if os.Getenv("DEVICE_SLOT_LEASE") == leaseID {
 		t.Fatalf("parent process environment was unexpectedly mutated with child lease %q", leaseID)
 	}
 
@@ -77,7 +77,7 @@ func TestExecTakesOwnLeaseInjectsChildOnlyEnvPropagatesExitAndCleansUpKeepingFen
 	// A second exec gets fence == 2 (never decreases) and cleans up a 0500 owned
 	// socket directory if one was created for its lease during execution.
 	secondScript := fmt.Sprintf(
-		`dir="%s/leases/${ADB_SLOT_LEASE}"; mkdir -p "$dir" && printf '%%s\n' "$ADB_SLOT_LEASE" > "$dir/.device-slot-socket" && touch "$dir/adb.sock" && chmod 0500 "$dir"; printf '%%s' "$ADB_SLOT_LEASE"`,
+		`dir="%s/leases/${DEVICE_SLOT_LEASE}"; mkdir -p "$dir" && printf '%%s\n' "$DEVICE_SLOT_LEASE" > "$dir/.device-slot-socket" && touch "$dir/adb.sock" && chmod 0500 "$dir"; printf '%%s' "$DEVICE_SLOT_LEASE"`,
 		sb.stateDir,
 	)
 	code, out, errOut = sb.runDeviceSlot(
@@ -204,7 +204,7 @@ func TestExecSIGTERMReleasesLeaseAndKeepsFence(t *testing.T) {
 	})
 	readyFile := filepath.Join(sb.tmp, "ready")
 	cmd := exec.Command(sb.deviceSlot, "exec", "--", "/bin/sh", "-c", fmt.Sprintf("touch %q; exec /bin/sleep 30", readyFile))
-	cmd.Env = sb.envList(fakeADB, nil, true)
+	cmd.Env = sb.envList(fakeADB, nil)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -284,7 +284,7 @@ func TestExecSIGTERMKillsTermIgnoringChildBeforeReleasingLease(t *testing.T) {
 	// and reap it before releasing the lease so no second caller overlaps with it.
 	cmd := exec.Command(sb.deviceSlot, "exec", "--", "/bin/sh", "-c",
 		fmt.Sprintf(`trap '' TERM; printf '%%d' "$$" > %q; while true; do sleep 1; done`, pidFile))
-	cmd.Env = sb.envList(fakeADB, nil, true)
+	cmd.Env = sb.envList(fakeADB, nil)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -354,7 +354,7 @@ func TestExecRelativePATHAndPassthroughSchema(t *testing.T) {
 	runInWorkDir := func(args ...string) (int, string, string) {
 		cmd := exec.Command(sb.deviceSlot, args...)
 		cmd.Dir = workDir
-		cmd.Env = sb.envList(fakeADB, map[string]string{"PATH": ".:" + sb.xcrunDir + ":/usr/bin:/bin"}, true)
+		cmd.Env = sb.envList(fakeADB, map[string]string{"PATH": ".:" + sb.xcrunDir + ":/usr/bin:/bin"})
 		var o, e bytes.Buffer
 		cmd.Stdout = &o
 		cmd.Stderr = &e
@@ -407,7 +407,7 @@ exit 0
 	// Start `exec`: child signals readiness, waits for adbEntered, prints child-ok, exits 0.
 	childCmd := fmt.Sprintf(`touch %q; while [ ! -f %q ]; do sleep 0.05; done; printf 'child-ok\n'; exit 0`, childReady, adbEntered)
 	execCmd := exec.Command(sb.deviceSlot, "exec", "--owner", "alice", "--", "/bin/sh", "-c", childCmd)
-	execCmd.Env = sb.envList(slowADB, nil, true)
+	execCmd.Env = sb.envList(slowADB, nil)
 	var execOut, execErr bytes.Buffer
 	execCmd.Stdout = &execOut
 	execCmd.Stderr = &execErr

@@ -16,7 +16,7 @@ func TestLendAcceptRealPTYHidesEchoAndRestoresTermios(t *testing.T) {
 	if err != nil {
 		t.Skipf("python3 unavailable for real PTY test: %v", err)
 	}
-	bin, _ := testBinaries(t)
+	bin := testBinaries(t)
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	canary := "PTYSECRETSEEDCANARY4291"

@@ -17,9 +17,6 @@ import (
 // DefaultProgram is the canonical binary name in help, schema, and next_action.
 const DefaultProgram = "device-slot"
 
-// LegacyProgram selects adb-slot compatibility mode when argv[0] resolves to it.
-const LegacyProgram = "adb-slot"
-
 // FlagKind is the value type of a flag.
 type FlagKind string
 
@@ -111,16 +108,12 @@ type Verb struct {
 	Output          Output
 	// ForceText opts both success and failure into text mode off a TTY unless
 	// --json is passed (used for eval-oriented output like `lease --export-env`).
-	ForceText func(rawArgs []string, program string) bool
-	// ForceTextSuccess opts only successful output into text mode off a TTY
-	// unless --json is passed (used for legacy `adb-slot skill` while keeping
-	// parse/usage errors as JSON envelopes).
-	ForceTextSuccess func(in Input, program string) bool
-	GroupDefault     bool
-	Guardrails       []string
-	Examples         []string
-	Run              func(env *Env, in Input) (Result, error)
-	Text             envelope.Renderer
+	ForceText    func(rawArgs []string, program string) bool
+	GroupDefault bool
+	Guardrails   []string
+	Examples     []string
+	Run          func(env *Env, in Input) (Result, error)
+	Text         envelope.Renderer
 }
 
 // ID is the dotted command id ("skill.install").
@@ -188,7 +181,6 @@ type Result struct {
 // zero-I/O verbs (schema, version, skill show) need no state, config, or PATH.
 type Env struct {
 	Program  string
-	Legacy   bool
 	Getenv   func(string) string
 	Environ  func() []string
 	Home     string
@@ -807,15 +799,14 @@ func (in Input) set(program string, v *Verb, f *Flag, val string) error {
 	return nil
 }
 
-// Gate enforces declared confirmation gates before Run. In native mode
-// --dry-run skips confirmation for previews (R5/R6); legacy adb-slot mode
-// preserves preflight confirmation on --force --dry-run (tools/adb-slot:1256).
+// Gate enforces declared confirmation gates before Run. --dry-run skips
+// confirmation for read-only previews (R5/R6).
 func (v *Verb) Gate(program string, in Input) error {
 	c := v.Confirm
 	if c == nil || (c.When != "" && !in.Bool(c.When)) {
 		return nil
 	}
-	if in.Bool("dry-run") && program != LegacyProgram {
+	if in.Bool("dry-run") {
 		return nil
 	}
 	target := ""

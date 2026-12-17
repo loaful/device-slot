@@ -436,32 +436,6 @@ func TestIOSRemoteRefusedWithCapabilityUnsupported(t *testing.T) {
 	}
 }
 
-func TestLegacyModeNeverQueriesIOS(t *testing.T) {
-	fADB := &fakeADB{
-		devices: map[string]adb.DeviceInfo{
-			"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"model": "Pixel"}},
-		},
-	}
-	fIOS := &fakeIOS{
-		phys: map[string]ios.PhysicalDeviceInfo{
-			"IOS-1": {Identifier: "IOS-1", Platform: "iOS", PairingState: "paired", TunnelState: "connected"},
-		},
-	}
-	mgr := &Manager{ADB: fADB, IOS: fIOS, Proc: &fakeProc{}}
-	env := RuntimeEnv{Program: "adb-slot", Legacy: true, StateDir: t.TempDir(), Home: t.TempDir()}
-
-	res, err := mgr.List(context.Background(), env, ListOptions{})
-	if err != nil {
-		t.Fatalf("legacy ls: %v", err)
-	}
-	if res.Total != 1 || res.RawItems[0].Serial != "emulator-5554" {
-		t.Fatalf("legacy ls items = %+v", res.RawItems)
-	}
-	if fIOS.findCalls != 0 || len(fIOS.simCalls) != 0 || fIOS.physCalls != 0 {
-		t.Fatalf("legacy mode must never invoke xcrun: find=%d sim=%d phys=%d", fIOS.findCalls, len(fIOS.simCalls), fIOS.physCalls)
-	}
-}
-
 func TestConfiguredSimulatorSetScopingDoctorAndRemoteExclusion(t *testing.T) {
 	tmp := t.TempDir()
 	goodSet := filepath.Join(tmp, "good-set")
@@ -586,75 +560,5 @@ func TestConfiguredSimulatorSetScopingDoctorAndRemoteExclusion(t *testing.T) {
 	}
 	if noXcrunIOS.findCalls != 0 {
 		t.Fatalf("xcrun should not be queried for remote-only iOS config entry; findCalls=%d", noXcrunIOS.findCalls)
-	}
-}
-
-func TestLegacyDoctorFiltersIOSLeasesAndConfigOnSharedStateRoot(t *testing.T) {
-	tmp := t.TempDir()
-	stateDir := filepath.Join(tmp, "shared-state")
-	home := filepath.Join(tmp, "home")
-	simSet := filepath.Join(tmp, "sim-set")
-	simID := "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-
-	sharedCfg := filepath.Join(tmp, "shared-config.json")
-	cfgBody := `{"slots":[{"serial":"PIXEL"},{"serial":"` + simID + `","platform":"ios","kind":"simulator","device_set":"` + simSet + `"}]}`
-	if err := os.WriteFile(sharedCfg, []byte(cfgBody), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	fADB := &fakeADB{
-		devices: map[string]adb.DeviceInfo{
-			"PIXEL": {Serial: "PIXEL", State: "device"},
-		},
-	}
-	fIOS := &fakeIOS{
-		simsBySet: map[string]map[string]ios.SimulatorInfo{
-			simSet: {
-				simID: {UDID: simID, Name: "iPhone", State: "Booted", Available: true, DeviceSet: simSet},
-			},
-		},
-	}
-	mgr := &Manager{ADB: fADB, IOS: fIOS, Proc: &fakeProc{}, Now: func() time.Time { return now }}
-	cfgEnv := func(k string) string {
-		if k == "DEVICE_SLOT_CONFIG" || k == "ADB_SLOT_CONFIG" {
-			return sharedCfg
-		}
-		return ""
-	}
-
-	// Lease the iOS simulator via native device-slot and create an owned socket dir for its lease.
-	iosLease, err := mgr.Acquire(context.Background(), RuntimeEnv{
-		Program: "device-slot", StateDir: stateDir, Home: home, Getenv: cfgEnv,
-	}, AcquireOptions{Serial: simID, Owner: "ios-owner", TTL: 10 * time.Minute})
-	if err != nil {
-		t.Fatalf("native iOS acquire: %v", err)
-	}
-	if _, err := store.CreateLeaseSocketDir(stateDir, iosLease.LeaseID); err != nil {
-		t.Fatalf("create lease socket dir: %v", err)
-	}
-
-	// S4 regression: legacy adb-slot doctor on the same shared state root must
-	// count only Android slots/leases while NOT flagging the live iOS lease's
-	// socket directory as stale.
-	doc, err := mgr.Doctor(context.Background(), RuntimeEnv{
-		Program: "adb-slot", Legacy: true, StateDir: stateDir, Home: home, Getenv: cfgEnv,
-	})
-	if err != nil || !doc.Healthy {
-		t.Fatalf("legacy doctor = (%+v, %v)", doc, err)
-	}
-	if doc.ActiveLeases != 0 {
-		t.Fatalf("legacy doctor active_leases = %d, want 0 (iOS lease must not be counted)", doc.ActiveLeases)
-	}
-	if len(doc.StaleSocketDirs) != 0 {
-		t.Fatalf("legacy doctor misreported live iOS socket dir as stale: %v", doc.StaleSocketDirs)
-	}
-	for _, c := range doc.Checks {
-		if c.Name == "config" && !strings.Contains(c.Detail, "(1 slots)") {
-			t.Fatalf("legacy doctor config check = %q, want '(1 slots)'", c.Detail)
-		}
-		if c.Name == "leases" && !strings.Contains(c.Detail, "0 active lease(s)") {
-			t.Fatalf("legacy doctor leases check = %q, want '0 active lease(s)'", c.Detail)
-		}
 	}
 }

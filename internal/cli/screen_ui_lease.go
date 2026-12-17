@@ -40,7 +40,7 @@ type screenUILease struct {
 }
 
 // screenUILeaseCandidate returns the lease id the user pointed at: --lease,
-// the live lease of --serial/--slot, or DEVICE_SLOT_LEASE / ADB_SLOT_LEASE.
+// the live lease of --serial/--slot, or DEVICE_SLOT_LEASE.
 // explicit is true whenever any of those selectors was provided (even if
 // malformed or unresolved), so bindScreenUILease never falls back to socket
 // path inference when an explicit selector fails to resolve.
@@ -166,7 +166,7 @@ func leaseIDFromBorrowSocketPath(sockPath string) string {
 }
 
 func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *screenUILease {
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return nil
 	}
@@ -262,7 +262,7 @@ func localScreenUILease(env *registry.Env, in registry.Input, stateDir string, r
 		lease.Note = "release unavailable: " + envelope.As(err).Message
 		return lease
 	}
-	owner, _, err := slot.ResolveOwnerAndPID(rt.Legacy, in.Str("owner"), nil, rt.Getenv, mgr.Proc)
+	owner, _, err := slot.ResolveOwnerAndPID(in.Str("owner"), nil, rt.Getenv, mgr.Proc)
 	if err != nil {
 		lease.Note = "release unavailable: " + envelope.As(err).Message
 		return lease
@@ -298,7 +298,7 @@ func resolveScreenUISocket(env *registry.Env, in registry.Input, verbPath []stri
 	if err != nil || in.Str("socket") != "" {
 		return sockPath, err
 	}
-	stateDir, serr := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, serr := StateDir(env.Getenv, env.Home)
 	if serr != nil {
 		return sockPath, nil
 	}

@@ -353,14 +353,8 @@ func (f *cliFakeScreenUpstream) handleSync(conn net.Conn) {
 	}
 }
 
-func TestScreenCLIVerbsEndToEndAndAdbSlotExclusion(t *testing.T) {
-	// 1. Verify adb-slot exposes ZERO screen verbs while device-slot exposes all 8.
-	adbReg := BuildFor(registry.LegacyProgram)
-	for _, v := range adbReg.Verbs {
-		if strings.HasPrefix(v.ID(), "screen") {
-			t.Fatalf("legacy adb-slot exposed screen verb %q", v.ID())
-		}
-	}
+func TestScreenCLIVerbsEndToEnd(t *testing.T) {
+	// 1. Verify device-slot exposes all 8 screen verbs.
 	dsReg := BuildFor(registry.DefaultProgram)
 	wantVerbs := map[string]bool{
 		"screen.tap": true, "screen.swipe": true, "screen.key": true,

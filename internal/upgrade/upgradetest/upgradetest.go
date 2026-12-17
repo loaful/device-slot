@@ -121,7 +121,6 @@ func DistEntries(tag, goos, goarch, binary string) []Entry {
 	return []Entry{
 		{Name: pkg + "/"},
 		{Name: pkg + "/device-slot", Body: binary},
-		{Name: pkg + "/adb-slot", Link: "device-slot"},
 		{Name: pkg + "/README.md", Body: "# device-slot\n", Mode: 0o644},
 	}
 }

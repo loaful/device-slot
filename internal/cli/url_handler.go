@@ -170,7 +170,7 @@ func installOrRepairURLHandler(ctx context.Context, env *registry.Env, mac MacTo
 	h := urlHandler{env: env, mac: mac, appDir: filepath.Join(env.Home, "Applications"), scheme: approverURLScheme}
 	h.bundle = filepath.Join(h.appDir, approverAppName)
 	rep := URLHandlerReport{Action: "install", Bundle: h.bundle, Drift: []string{}, DryRun: dryRun}
-	stateDir, err := StateDir(env.Legacy, env.Getenv, env.Home)
+	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return rep, err
 	}

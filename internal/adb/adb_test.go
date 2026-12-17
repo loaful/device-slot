@@ -167,31 +167,25 @@ func TestParseAndDiscoverSlotsOrdering(t *testing.T) {
 }
 
 func TestPortValidation(t *testing.T) {
-	got, err := Port(false, func(k string) string {
+	got, err := Port(func(k string) string {
 		if k == "DEVICE_SLOT_ADB_PORT" {
 			return "5040"
-		}
-		if k == "ADB_SLOT_ADB_PORT" {
-			return "5039"
 		}
 		return ""
 	})
 	if err != nil || got != "5040" {
-		t.Fatalf("native port = (%q, %v), want 5040", got, err)
+		t.Fatalf("port = (%q, %v), want 5040", got, err)
 	}
-	got, err = Port(true, func(k string) string {
-		if k == "DEVICE_SLOT_ADB_PORT" {
-			return "5040"
-		}
+	got, err = Port(func(k string) string {
 		if k == "ADB_SLOT_ADB_PORT" {
 			return "5039"
 		}
 		return ""
 	})
-	if err != nil || got != "5039" {
-		t.Fatalf("legacy port = (%q, %v), want 5039", got, err)
+	if err != nil || got != DefaultPort {
+		t.Fatalf("ADB_SLOT_ADB_PORT must be ignored; got (%q, %v), want %s", got, err, DefaultPort)
 	}
-	if _, err := Port(false, func(k string) string {
+	if _, err := Port(func(k string) string {
 		if k == "DEVICE_SLOT_ADB_PORT" {
 			return "99999"
 		}

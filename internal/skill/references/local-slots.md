@@ -36,7 +36,7 @@ When several commands must share one local lease across separate invocations:
 ```sh
 eval "$(device-slot lease --phone --ttl 30m --export-env)"
 adb -s "$ANDROID_SERIAL" shell getprop ro.product.model
-device-slot release "$ANDROID_SERIAL" --lease "$ADB_SLOT_LEASE"
+device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 ```
 
 - **Generation-named takeover (`--takeover`)**: replaces an incumbent lease owned by the **same principal** only when `--replace-lease <id>` and `--replace-fence <n>` match the active generation (`held_by_other` if another principal holds it; `superseded` if generation moved).
@@ -55,5 +55,5 @@ device-slot release "$ANDROID_SERIAL" --lease "$ADB_SLOT_LEASE"
 - **Exports** (`lease --export-env`, JSON `data.exports`, and `exec` child env):
   - **iOS simulator**: `SIMULATOR_UDID`, `SIMULATOR_DEVICE_SET`, `DEVICE_SLOT_LEASE` -> run `xcrun simctl --set "$SIMULATOR_DEVICE_SET" <verb> "$SIMULATOR_UDID" ...`
   - **Physical iOS device**: `IOS_DEVICE_ID` (for `xcrun devicectl ... --device "$IOS_DEVICE_ID"`), `IOS_DEVICE_UDID` (when reported), `DEVICE_SLOT_LEASE`
-  - **Android**: `ANDROID_SERIAL`, `ADB_SLOT_LEASE` (plus `ADB_SERVER_SOCKET` under `exec --scoped`)
+  - **Android**: `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE` (plus `ADB_SERVER_SOCKET` under `exec --scoped`)
 - **Remote iOS refusal**: remote iOS is unsupported and fails closed with `capability_unsupported` (exit 5); click-to-lend lists physical Android phones only.
