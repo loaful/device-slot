@@ -600,6 +600,43 @@ func TestAdbSlotRetirementA6(t *testing.T) {
 		t.Fatalf("expected default port 5037 when only ADB_SLOT_ADB_PORT is set, got %q", string(loggedArgs))
 	}
 
+	// 2b. Directly exercise owner and lease env fallbacks with poisoned ADB_SLOT_OWNER
+	//     and ADB_SLOT_LEASE (without --owner / --lease / --fence or native overrides).
+	//     Both commands would exit 2 (invalid_input) if those legacy vars were still read.
+	implicitOwnerCmd := exec.Command(adbSlotLink, "lease", "--dry-run")
+	implicitOwnerCmd.Env = []string{
+		"HOME=" + tmpHome,
+		"XDG_CONFIG_HOME=" + tmpXDG,
+		"PATH=" + sb.xcrunDir + ":/usr/bin:/bin",
+		"ADB_PATH=" + adbWithLog,
+		"ADB_SLOT_OWNER=bad\nowner",
+	}
+	stdout.Reset()
+	stderr.Reset()
+	implicitOwnerCmd.Stdout = &stdout
+	implicitOwnerCmd.Stderr = &stderr
+	if err := implicitOwnerCmd.Run(); err != nil {
+		t.Fatalf("implicit-owner lease --dry-run must ignore poisoned ADB_SLOT_OWNER: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	_ = parseJSONStrict(t, stdout.String(), stderr.String())
+
+	implicitLeaseCmd := exec.Command(adbSlotLink, "release", "--dry-run", "--owner", "native-user")
+	implicitLeaseCmd.Env = []string{
+		"HOME=" + tmpHome,
+		"XDG_CONFIG_HOME=" + tmpXDG,
+		"PATH=" + sb.xcrunDir + ":/usr/bin:/bin",
+		"ADB_PATH=" + adbWithLog,
+		"ADB_SLOT_LEASE=bad\nlease",
+	}
+	stdout.Reset()
+	stderr.Reset()
+	implicitLeaseCmd.Stdout = &stdout
+	implicitLeaseCmd.Stderr = &stderr
+	if err := implicitLeaseCmd.Run(); err != nil {
+		t.Fatalf("release --dry-run without --lease/--fence must ignore poisoned ADB_SLOT_LEASE: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	_ = parseJSONStrict(t, stdout.String(), stderr.String())
+
 	// 3. Android local lease exports ANDROID_SERIAL and DEVICE_SLOT_LEASE (never ADB_SLOT_LEASE),
 	//    and writes state under ~/.device-slot (leaving ~/.adb-slot untouched).
 	leaseCmd := exec.Command(adbSlotLink, "lease", "--owner", "native-user", "--export-env")

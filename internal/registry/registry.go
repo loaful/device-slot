@@ -108,15 +108,12 @@ type Verb struct {
 	Output          Output
 	// ForceText opts both success and failure into text mode off a TTY unless
 	// --json is passed (used for eval-oriented output like `lease --export-env`).
-	ForceText func(rawArgs []string, program string) bool
-	// ForceTextSuccess opts only successful output into text mode off a TTY
-	// unless --json is passed (keeping parse/usage errors as JSON envelopes).
-	ForceTextSuccess func(in Input, program string) bool
-	GroupDefault     bool
-	Guardrails       []string
-	Examples         []string
-	Run              func(env *Env, in Input) (Result, error)
-	Text             envelope.Renderer
+	ForceText    func(rawArgs []string, program string) bool
+	GroupDefault bool
+	Guardrails   []string
+	Examples     []string
+	Run          func(env *Env, in Input) (Result, error)
+	Text         envelope.Renderer
 }
 
 // ID is the dotted command id ("skill.install").

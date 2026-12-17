@@ -89,8 +89,8 @@ for target in $DIST_TARGETS; do
     echo "unexpected AppleDouble entry in ${tar_name}" >&2
     exit 1
   fi
-  if printf '%s\n' "$listing" | grep -q 'adb-slot'; then
-    echo "unexpected adb-slot entry in ${tar_name}" >&2
+  if printf '%s\n' "$listing" | grep -qiE 'adb[-_]slot'; then
+    echo "unexpected adb-slot/ADB_SLOT entry in ${tar_name}" >&2
     exit 1
   fi
   for want in device-slot README.md SKILL.md; do

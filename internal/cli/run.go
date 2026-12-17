@@ -278,9 +278,6 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	if res.RawExit != nil && err == nil {
 		return *res.RawExit
 	}
-	if err == nil && !g.JSON && verb.ForceTextSuccess != nil && verb.ForceTextSuccess(inv.Input, program) {
-		format = envelope.FormatText
-	}
 	meta.Complete = !res.Incomplete
 	meta.Transport = res.Transport
 	r := envelope.Response{Data: res.Data, Warnings: res.Warnings}
