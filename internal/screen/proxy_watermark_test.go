@@ -124,6 +124,38 @@ func TestProxyOverflowWatermarkCoversOnlyDiscardedVideo(t *testing.T) {
 	}
 }
 
+// A watermark-reporting local silent for proxyLocalStallEvict counts
+// everything offered as consumed, frames on its socket included, so a
+// stalled tab never freezes the WAN credit until the Host's 4 s busy rule
+// drops the carrier (B2r1/B2r4: a 6 s reader stall).
+func TestProxyStalledLocalReleasesTheCreditWindow(t *testing.T) {
+	now := time.Now()
+	l := newProxyLocal(nil)
+	l.watermarks = true
+	p := &RemoteProxy{streamSubs: map[*proxyLocal]struct{}{l: {}}, nowFn: func() time.Time { return now }}
+	fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, 1, true)
+	for seq := uint64(2); seq <= 4; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	for len(l.out) > 0 {
+		<-l.out // handed to the socket, never consumed: the reader stalled
+	}
+	l.written.Store(4)
+	p.muxMu.Lock()
+	l.noteWatermarkLocked(1, now)
+	p.muxMu.Unlock()
+	for seq := uint64(5); seq <= 13; seq++ {
+		fanoutProxyStreamRecord(p, RawRecord{Type: RecordVideo}, seq, false)
+	}
+	p.muxMu.Lock()
+	evicted := evictStalledLocalsLocked(p, now.Add(proxyLocalStallEvict))
+	w, offered := proxyWatermarkLocked(p), l.offered
+	p.muxMu.Unlock()
+	if !evicted || w != offered {
+		t.Fatalf("after a %v stall: evicted %t, watermark %d; want the eviction and %d (everything offered)", proxyLocalStallEvict, evicted, w, offered)
+	}
+}
+
 // Spec §12: a local connection that reports its consumed watermark only on
 // its inputs (the browser piggybacks while the user drags, and then sends
 // no standalone RecordAck) still advances the one WAN credit issuer

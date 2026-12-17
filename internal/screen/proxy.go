@@ -356,7 +356,12 @@ func evictStalledLocalsLocked(p *RemoteProxy, now time.Time) bool {
 	for l := range p.streamSubs {
 		if l.watermarks && l.offered > l.consumed && now.Sub(l.progressAt) >= proxyLocalStallEvict {
 			evictQueuedVideo(l.out)
-			l.dropForLocked(0)
+			// Unlike an overflow discard, a stall counts everything
+			// offered as consumed, including what sits on the socket:
+			// a reader silent for a second never holds the credit window.
+			l.consumed = l.offered
+			l.discardFrom, l.discardTo = 0, 0
+			l.awaitKey = true
 			l.progressAt = now
 			l.markStalledLocked()
 			evicted = true
