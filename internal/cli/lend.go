@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/loaful/device-slot/internal/androidhost"
 	"io"
 	"os"
 	"os/signal"
@@ -19,8 +18,11 @@ import (
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/adbadapter"
 	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/androidhost"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
+	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/ioshost"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/registry"
@@ -684,8 +686,55 @@ func discoverLendAndroidDevices(ctx context.Context, env *registry.Env, cfg lend
 	return out, nil
 }
 
+func lendIOSClientFor(env *registry.Env) ios.Client {
+	svc := servicesOf(env)
+	if svc.ios != nil {
+		return svc.ios
+	}
+	return ios.Runner{Environ: env.Environ()}
+}
+
+func lendIOSOpsFor(env *registry.Env) ios.Ops {
+	svc := servicesOf(env)
+	if ops, ok := svc.ios.(ios.Ops); ok && ops != nil {
+		return ops
+	}
+	return ios.Runner{Environ: env.Environ()}
+}
+
+func discoverLendIOSDevices(ctx context.Context, env *registry.Env) ([]lend.DeviceOption, error) {
+	devSet, err := ios.ResolveDeviceSet("", env.Getenv, env.Home, env.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := (ioshost.Discoverer{
+		Client:    lendIOSClientFor(env),
+		DeviceSet: devSet,
+		Getenv:    env.Getenv,
+	}).Discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lend.DeviceOption, 0, len(raw))
+	for _, d := range raw {
+		out = append(out, lend.DeviceOptionFromDiscovered(d))
+	}
+	return out, nil
+}
+
 func discoverLendDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
-	return discoverLendAndroidDevices(ctx, env, cfg, adbPort)
+	androidDevs, adbErr := discoverLendAndroidDevices(ctx, env, cfg, adbPort)
+	iosDevs, iosErr := discoverLendIOSDevices(ctx, env)
+	if adbErr != nil && iosErr != nil {
+		return nil, adbErr
+	}
+	combined := make([]lend.DeviceOption, 0, len(androidDevs)+len(iosDevs))
+	combined = append(combined, androidDevs...)
+	combined = append(combined, iosDevs...)
+	if len(combined) == 0 && adbErr != nil {
+		return nil, adbErr
+	}
+	return combined, nil
 }
 
 func inspectLendADBHealth(ctx context.Context, env *registry.Env, stateDir string, cfg lend.Config, autoRecordedPath string) lendADBHealth {
@@ -1057,6 +1106,10 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
 		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
 			tunnel.PlatformAndroid: androidhost.Driver{},
+			tunnel.PlatformIOS: ioshost.Driver{
+				Ops:    lendIOSOpsFor(env),
+				Getenv: env.Getenv,
+			},
 		}},
 		StateDir:          stateDir,
 		ConfiguredBrokers: cfg.Brokers,

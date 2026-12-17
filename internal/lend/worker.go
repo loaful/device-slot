@@ -1011,6 +1011,7 @@ func serveGrantedHostSession(
 		DeviceSet:                   granted.deviceSet,
 		CoreDeviceID:                granted.coreDeviceID,
 		RequiresBoot:                granted.requiresBoot,
+		Gate:                        lgate.Gate,
 		StateDir:                    cfg.StateDir,
 		RevSocketRoot:               store.RevSocketDir(cfg.StateDir),
 		Now:                         cfg.now,

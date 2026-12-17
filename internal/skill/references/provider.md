@@ -1,6 +1,6 @@
 # Provider Guide (`lend` & `share`)
 
-Use this reference when running on the **Provider** machine — the Mac (or opt-in Linux/macOS host) that owns physical Android phones or emulators and lends them to a Remote Caller.
+Use this reference when running on the **Provider** machine — the Mac (or opt-in Linux/macOS host) that owns Android physical phones/emulators or iOS simulators/physical devices and lends them to a Remote Caller.
 
 > **Consent rule:** Only the human device owner clicks **Grant**, approves, denies, or confirms on the Provider host. An agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 

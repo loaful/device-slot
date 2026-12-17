@@ -168,6 +168,54 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--slot`: alias for --serial
   - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
   - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios info [--socket <path>] [--dry-run]` — read zero-secret device info and WDA readiness over ios.sock (read-only, --dry-run)
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios apps [--socket <path>] [--dry-run]` — list installed applications on the borrowed iOS target over ios.sock (read-only, --dry-run)
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios install <path> [--socket <path>] [--dry-run]` — stream a .app directory, .tar/.tar.gz, or .ipa archive to install on the borrowed iOS target (mutating, --dry-run)
+  - `<path>` (path): local path to a .app directory, .tar/.tar.gz, or .ipa archive
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios uninstall <bundle-id> [--socket <path>] [--dry-run]` — uninstall an application bundle on the borrowed iOS target (mutating, --dry-run)
+  - `<bundle-id>` (id): reverse-DNS bundle identifier (com.apple.* and WDA bundles denied)
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios launch <bundle-id> [--terminate-existing] [--console] [--env <single_line>] [--socket <path>] [--dry-run] -- <cmd...>` — launch an installed iOS application with optional args, env, and --console streaming (mutating, --dry-run)
+  - `<bundle-id>` (id): reverse-DNS bundle identifier (com.apple.* and WDA bundles denied)
+  - `--terminate-existing`: terminate any existing running copy before launching
+  - `--console`: stream launched app stdout/stderr until exit or interrupt
+  - `--env`: comma-separated KEY=VALUE child env pairs (DYLD_* denied)
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios terminate <bundle-id> [--socket <path>] [--dry-run]` — terminate a running iOS application on the borrowed target (mutating, --dry-run)
+  - `<bundle-id>` (id): reverse-DNS bundle identifier (com.apple.* and WDA bundles denied)
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios logs <bundle-id> [--duration <duration>] [--max-bytes <n>] [--out <path>] [--socket <path>] [--dry-run]` — stream bounded NDJSON logs for a simulator application over ios.sock (read-only, --dry-run)
+  - `<bundle-id>` (id): reverse-DNS bundle identifier to filter simulator logs
+  - `--duration`: max log stream duration (1s..60s)
+  - `--max-bytes`: max bytes to stream
+  - `-o`, `--out`: write NDJSON log stream to file instead of stdout
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios screenshot [--out <path>] [--socket <path>] [--dry-run]` — capture a PNG screenshot from the borrowed iOS target over ios.sock (read-only, --dry-run)
+  - `-o`, `--out`: output PNG file path (omit to return base64 PNG in JSON)
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios pull <bundle-id> <remote-path> <local-path> [--socket <path>] [--dry-run]` — download a file from an iOS app's data container over ios.sock (read-only, --dry-run)
+  - `<bundle-id>` (id): reverse-DNS bundle identifier
+  - `<remote-path>` (path): clean relative path inside the app's data container
+  - `<local-path>` (path): local destination file path
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
+- `device-slot ios push <bundle-id> <local-path> <remote-path> [--socket <path>] [--dry-run]` — upload a local file into an iOS app's data container over ios.sock (mutating, --dry-run)
+  - `<bundle-id>` (id): reverse-DNS bundle identifier
+  - `<local-path>` (path): local source file path
+  - `<remote-path>` (path): clean relative path inside the app's data container
+  - `--socket`: explicit ios.sock path (or DEVICE_SLOT_IOS_SOCKET)
+  - `--dry-run`: validate arguments and target socket without I/O
 - `device-slot broker serve [--listen <addr>] [--path-prefix <path>] [--broker-id <id>] [--dry-run]` — run the routing-only WebSocket relay broker on a single HTTP path prefix (zero lease authority) (read-only, --dry-run)
   - `--listen`: TCP listen address (e.g. 127.0.0.1:8080)
   - `--path-prefix`: URL path prefix served behind a reverse proxy (e.g. /slot)

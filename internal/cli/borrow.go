@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/loaful/device-slot/internal/adbcap"
 	"net"
 	"os"
 	"os/signal"
@@ -21,9 +20,11 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/loaful/device-slot/internal/adbadapter"
+	"github.com/loaful/device-slot/internal/adbcap"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/execrun"
+	"github.com/loaful/device-slot/internal/ioscap"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/registry"
@@ -484,8 +485,11 @@ type borrowHoldInfo struct {
 	ExpiresAt              string      `json:"expires_at"`
 	TTLSec                 int         `json:"ttl_sec"`
 	ADBServerSocket        string      `json:"adb_server_socket,omitempty"`
+	DeviceSlotIOSSocket    string      `json:"device_slot_ios_socket,omitempty"`
 	DeviceSlotScreenSocket string      `json:"device_slot_screen_socket,omitempty"`
-	AndroidSerial          string      `json:"android_serial"`
+	DeviceSlotPlatform     string      `json:"device_slot_platform,omitempty"`
+	DeviceSlotDeviceKind   string      `json:"device_slot_device_kind,omitempty"`
+	AndroidSerial          string      `json:"android_serial,omitempty"`
 	DeviceSlotLease        string      `json:"device_slot_lease"`
 	ControlSocket          string      `json:"control_socket"`
 	ScreenUIOrigin         string      `json:"screen_ui_origin,omitempty"`
@@ -496,6 +500,20 @@ type borrowHoldInfo struct {
 func textBorrowHold(d any) string {
 	info := d.(borrowHoldInfo)
 	var lines []string
+	if info.Platform == tunnel.PlatformIOS {
+		lines = append(lines,
+			"DEVICE_SLOT_PLATFORM="+info.Platform,
+			"DEVICE_SLOT_DEVICE_KIND="+info.DeviceKind,
+		)
+		if info.DeviceSlotIOSSocket != "" {
+			lines = append(lines, "DEVICE_SLOT_IOS_SOCKET="+info.DeviceSlotIOSSocket)
+		}
+		if info.DeviceSlotScreenSocket != "" {
+			lines = append(lines, "DEVICE_SLOT_SCREEN_SOCKET="+info.DeviceSlotScreenSocket)
+		}
+		lines = append(lines, "DEVICE_SLOT_LEASE="+info.DeviceSlotLease)
+		return strings.Join(lines, "\n")
+	}
 	if info.ADBServerSocket != "" {
 		lines = append(lines, "ADB_SERVER_SOCKET="+info.ADBServerSocket)
 	}
@@ -507,6 +525,16 @@ func textBorrowHold(d any) string {
 		"DEVICE_SLOT_LEASE="+info.DeviceSlotLease,
 	)
 	return strings.Join(lines, "\n")
+}
+
+type borrowRemoteSession interface {
+	Done() <-chan struct{}
+	TerminalNotice() (tunnel.TerminalNotice, bool)
+	Path() tunnel.PathKind
+	RecordCause(tunnel.CloseCause, tunnel.ClosePhase)
+	CloseReport() tunnel.CloseReport
+	NotifyCallerReleased(context.Context, string) error
+	Close() error
 }
 
 type borrowEndedEvent struct {
@@ -1073,15 +1101,18 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		neg:     negParams,
 	})
 
+	// Never expose raw iOS UDIDs to the Caller in events, exports, or UI (spec §4.1).
+	displaySerial := lend.RedactedDeviceID(tk.Platform, tk.Serial)
+
 	// Emit borrow_connected on stderr strictly AFTER CommitAck (spec §4 rule 8;
-	// zero raw candidates, IPs, STUN URLs, or peer error text).
+	// zero raw candidates, IPs, STUN URLs, raw iOS UDIDs, or peer error text).
 	connRep := callerTr.CloseReport()
 	writeStderrJSONLine(env.Streams.Err, borrowConnectedEvent{
 		Event:          "borrow_connected",
 		LeaseID:        tk.LeaseID,
 		Platform:       tk.Platform,
 		DeviceKind:     tk.DeviceKind,
-		Serial:         tk.Serial,
+		Serial:         displaySerial,
 		Fence:          tk.Fence,
 		Rights:         lend.Rights(tk.Rights),
 		Path:           string(callerTr.Path()),
@@ -1092,6 +1123,12 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	})
 
 	ownerRevokedCh := make(chan tunnel.TerminalNotice, 1)
+	onOwnerRevoked := func(n tunnel.TerminalNotice) {
+		select {
+		case ownerRevokedCh <- n:
+		default:
+		}
+	}
 	callerAuth := &tunnel.CallerAuth{
 		ExpectedHostPub:    grant.HostPubKey,
 		DisklessX25519Priv: sec.CallerDataPriv,
@@ -1102,16 +1139,24 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if tk.Executor == "share" {
 		callerAuth.Ed25519Priv = sec.CallerPriv
 	}
-	remoteSess := adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
-		RelayScreen: tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
-		Now:         env.Now,
-		OnOwnerRevoked: func(n tunnel.TerminalNotice) {
-			select {
-			case ownerRevokedCh <- n:
-			default:
-			}
-		},
-	})
+	var (
+		remoteSess    borrowRemoteSession
+		adbRemoteSess *adbcap.RemoteSession
+		iosRemoteSess *ioscap.RemoteSession
+	)
+	if tk.Platform == tunnel.PlatformIOS {
+		iosRemoteSess = ioscap.NewRemoteSessionWithOptions(tk, callerTr, ioscap.RemoteSessionOptions{
+			OnOwnerRevoked: onOwnerRevoked,
+		})
+		remoteSess = iosRemoteSess
+	} else {
+		adbRemoteSess = adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
+			RelayScreen:    tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
+			Now:            env.Now,
+			OnOwnerRevoked: onOwnerRevoked,
+		})
+		remoteSess = adbRemoteSess
+	}
 
 	// Ephemeral short root in /tmp ensures the 0500 per-lease adapter directory
 	// always satisfies macOS's 103-byte AF_UNIX path limit and keeps adapter
@@ -1132,15 +1177,22 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	grantedRights := lend.Rights(tk.Rights)
 	var (
 		adapterSrv  *adbadapter.Server
+		iosSockSrv  *ioscap.LocalServer
 		screenProxy *screen.RemoteProxy
 	)
-	if grantedRights.AllowsADB() {
+	if tk.Platform == tunnel.PlatformIOS {
+		iosSockSrv, err = ioscap.StartLocalServer(ioscap.LocalServerConfig{
+			Session:  iosRemoteSess,
+			StateDir: sockRoot,
+			LeaseID:  tk.LeaseID,
+		})
+	} else if grantedRights.AllowsADB() {
 		var beforeLock func(string) error
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
 				var serr error
 				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
-					Session:            remoteSess,
+					Session:            adbRemoteSess,
 					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
 					Now:                env.Now,
 				})
@@ -1148,21 +1200,21 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			}
 		}
 		adapterSrv, err = adbadapter.Start(adbadapter.Config{
-			Session:       remoteSess,
+			Session:       adbRemoteSess,
 			Policy:        adbcap.PolicyFor(tk.Capabilities),
 			StateDir:      sockRoot,
 			BeforeLockDir: beforeLock,
 		})
 	} else if tk.Capabilities.AllowScreen {
 		screenProxy, err = screen.StartRemoteProxy(screen.RemoteProxyConfig{
-			Session:  remoteSess,
+			Session:  adbRemoteSess,
 			StateDir: sockRoot,
 			LeaseID:  tk.LeaseID,
 			Now:      env.Now,
 		})
 	}
 	if err != nil {
-		closeBorrowEndpoints(adapterSrv, screenProxy)
+		closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 		_ = os.RemoveAll(sockRoot)
 		_ = remoteSess.Close()
 		_ = callerTr.Close()
@@ -1213,7 +1265,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			//  4. Remove ephemeral 0500 socket root cleanly.
 			// The governor stops first: no path decision after this point.
 			stopGovernor()
-			closeBorrowEndpoints(adapterSrv, screenProxy)
+			closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 			if cause.Valid() {
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
 			}
@@ -1244,7 +1296,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			for {
 				if leaseDL.IsExpired() {
 					remoteSess.RecordCause(tunnel.CauseExpired, tunnel.PhaseActive)
-					closeBorrowEndpoints(adapterSrv, screenProxy)
+					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 					_ = remoteSess.Close()
 					_ = callerTr.Close()
 					return
@@ -1253,25 +1305,42 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				case <-watchStop:
 					return
 				case <-ownerRevokedCh:
-					closeBorrowEndpoints(adapterSrv, screenProxy)
+					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 					return
 				case <-remoteSess.Done():
-					closeBorrowEndpoints(adapterSrv, screenProxy)
+					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 					return
 				case <-ticker.C:
 				}
 			}
 		}()
 
-		inject := map[string]string{
-			"ANDROID_SERIAL":    tk.Serial,
-			"DEVICE_SLOT_LEASE": tk.LeaseID,
-		}
-		if adapterSrv != nil {
-			inject["ADB_SERVER_SOCKET"] = adapterSrv.ADBServerSocketEnv()
-		}
-		if screenProxy != nil {
-			inject["DEVICE_SLOT_SCREEN_SOCKET"] = screenProxy.SocketPath()
+		var inject map[string]string
+		if tk.Platform == tunnel.PlatformIOS {
+			// Spec §4.1: export platform/kind/ios.sock/lease (and screen.sock
+			// when cap/screen granted), never raw UDID or ANDROID_SERIAL.
+			inject = map[string]string{
+				"DEVICE_SLOT_LEASE":       tk.LeaseID,
+				"DEVICE_SLOT_PLATFORM":    tk.Platform,
+				"DEVICE_SLOT_DEVICE_KIND": tk.DeviceKind,
+			}
+			if iosSockSrv != nil {
+				inject["DEVICE_SLOT_IOS_SOCKET"] = iosSockSrv.SocketPath()
+			}
+			if screenProxy != nil {
+				inject["DEVICE_SLOT_SCREEN_SOCKET"] = screenProxy.SocketPath()
+			}
+		} else {
+			inject = map[string]string{
+				"ANDROID_SERIAL":    tk.Serial,
+				"DEVICE_SLOT_LEASE": tk.LeaseID,
+			}
+			if adapterSrv != nil {
+				inject["ADB_SERVER_SOCKET"] = adapterSrv.ADBServerSocketEnv()
+			}
+			if screenProxy != nil {
+				inject["DEVICE_SLOT_SCREEN_SOCKET"] = screenProxy.SocketPath()
+			}
 		}
 		strip := make([]string, 0, len(allLeaseEnvKeys))
 		for _, k := range allLeaseEnvKeys {
@@ -1295,7 +1364,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				ev := borrowEndedEvent{
 					Event:       "borrow_ended",
 					LeaseID:     tk.LeaseID,
-					Serial:      tk.Serial,
+					Serial:      displaySerial,
 					Fence:       tk.Fence,
 					Path:        string(rep.Path),
 					Cause:       string(rep.Cause),
@@ -1366,7 +1435,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
 	linkNow := func() lend.LinkStatus { return lend.LinkStatusOf(callerTr.Telemetry()) }
-	bctlStatus := borrowControlStatus{Serial: tk.Serial, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
+	bctlStatus := borrowControlStatus{Serial: displaySerial, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}
@@ -1387,18 +1456,26 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		LeaseID:         tk.LeaseID,
 		Platform:        tk.Platform,
 		DeviceKind:      tk.DeviceKind,
-		Serial:          tk.Serial,
+		Serial:          displaySerial,
 		Fence:           tk.Fence,
 		Rights:          lend.Rights(tk.Rights),
 		Path:            string(remoteSess.Path()),
 		ExpiresAt:       expiresWall.Format(time.RFC3339),
 		TTLSec:          int(grantedDur / time.Second),
-		AndroidSerial:   tk.Serial,
 		DeviceSlotLease: tk.LeaseID,
 		ControlSocket:   bctlSrv.SocketPath(),
 	}
-	if adapterSrv != nil {
-		holdInfo.ADBServerSocket = adapterSrv.ADBServerSocketEnv()
+	if tk.Platform == tunnel.PlatformIOS {
+		holdInfo.DeviceSlotPlatform = tk.Platform
+		holdInfo.DeviceSlotDeviceKind = tk.DeviceKind
+		if iosSockSrv != nil {
+			holdInfo.DeviceSlotIOSSocket = iosSockSrv.SocketPath()
+		}
+	} else {
+		holdInfo.AndroidSerial = tk.Serial
+		if adapterSrv != nil {
+			holdInfo.ADBServerSocket = adapterSrv.ADBServerSocketEnv()
+		}
 	}
 	if screenProxy != nil {
 		holdInfo.DeviceSlotScreenSocket = screenProxy.SocketPath()
@@ -1410,7 +1487,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 		uiBridge.activate(
 			sockForUI,
-			screenui.Lease{LeaseID: tk.LeaseID, Serial: tk.Serial, ExpiresAt: expiresWall},
+			screenui.Lease{LeaseID: tk.LeaseID, Serial: displaySerial, ExpiresAt: expiresWall},
 			linkNow,
 			func(rctx context.Context) error {
 				select {
@@ -1488,7 +1565,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	ev := borrowEndedEvent{
 		Event:       "borrow_ended",
 		LeaseID:     tk.LeaseID,
-		Serial:      tk.Serial,
+		Serial:      displaySerial,
 		Fence:       tk.Fence,
 		Path:        string(rep.Path),
 		Cause:       string(rep.Cause),
@@ -1569,9 +1646,12 @@ type borrowReleaseOutput struct {
 	ControlSocket string `json:"control_socket"`
 }
 
-func closeBorrowEndpoints(adapterSrv *adbadapter.Server, screenProxy *screen.RemoteProxy) {
+func closeBorrowEndpoints(adapterSrv *adbadapter.Server, iosSockSrv *ioscap.LocalServer, screenProxy *screen.RemoteProxy) {
 	if screenProxy != nil {
 		_ = screenProxy.Close()
+	}
+	if iosSockSrv != nil {
+		_ = iosSockSrv.Close()
 	}
 	if adapterSrv != nil {
 		_ = adapterSrv.Close()

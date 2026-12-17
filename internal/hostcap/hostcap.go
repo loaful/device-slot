@@ -90,6 +90,12 @@ type DeviceSpec struct {
 	// OnBootPhase optionally observes simulator boot progress phases.
 	OnBootPhase func(phase string)
 
+	// Gate, when non-nil, is the lease's Layer 2 delivery gate so drivers that
+	// spawn host child processes during OpenDevice (such as iOS simulator boot)
+	// can register their process-group sinks and take writer permits under the
+	// same access barrier before Serve begins.
+	Gate *session.Gate
+
 	StateDir      string
 	RevSocketRoot string
 	Now           func() time.Time
