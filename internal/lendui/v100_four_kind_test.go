@@ -407,3 +407,108 @@ func TestLendUIEmptyPickerDenyEmitsNoMatchingDevice(t *testing.T) {
 		t.Fatalf("empty picker deny selection = %+v, want (deny, not_found, no_matching_device)", dec.Selection)
 	}
 }
+
+// TestLendUIRefreshFailureFailsClosedAndBlocksGrant verifies S2-2: when
+// /api/refresh fails (e.g. pool.lock contention or discovery error), stale
+// ready rows are cleared and /api/grant is rejected with 409 Conflict until a
+// subsequent /api/refresh succeeds.
+func TestLendUIRefreshFailureFailsClosedAndBlocksGrant(t *testing.T) {
+	now := time.Now().UTC()
+	emu := lend.DeviceOption{
+		Platform:    tunnel.PlatformAndroid,
+		DeviceKind:  tunnel.DeviceKindEmulator,
+		Serial:      "emulator-5554",
+		State:       "device",
+		Model:       "sdk_gphone64_arm64",
+		TransportID: 4,
+	}
+	prompt := lend.ConsentPrompt{
+		RID:               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Broker:            "https://relay.example.com/slot",
+		CallerFingerprint: "0123456789abcdef",
+		CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+		RequestedRights:   lend.RightsDebug,
+		PlatformFilter:    lend.PlatformFilterAll,
+		KindFilter:        lend.KindFilterAny,
+		RequestedTTL:      10 * time.Minute,
+		MaxGrantTTL:       30 * time.Minute,
+		OfferExpiresAt:    now.Add(5 * time.Minute),
+		Devices:           []lend.DeviceOption{emu},
+	}
+
+	failRefresh := true
+	srv, err := lendui.Start(lendui.Config{
+		Prompt: prompt,
+		RefreshDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			if failRefresh {
+				return nil, envelope.New(envelope.CodeResourceLocked, "pool.lock held")
+			}
+			return []lend.DeviceOption{emu}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	u, _ := srv.MintLaunchURL()
+	tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+
+	// Read initial ready token.
+	req, _ := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+	req.Header.Set(lendui.HeaderSessionToken, tok)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initSnap lendui.StateSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&initSnap); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(initSnap.Devices) != 1 || !initSnap.Devices[0].Ready {
+		t.Fatalf("initial snapshot = %+v, want 1 ready device", initSnap.Devices)
+	}
+	staleToken := initSnap.Devices[0].SelectionToken
+
+	// Failed refresh MUST clear stale rows and report discovery_error.
+	r, raw := doAuthedPOST(t, client, srv, tok, "/api/refresh", `{}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("/api/refresh = %d: %s", r.StatusCode, raw)
+	}
+	var errSnap lendui.StateSnapshot
+	if err := json.Unmarshal([]byte(raw), &errSnap); err != nil {
+		t.Fatal(err)
+	}
+	if errSnap.DiscoveryError == "" {
+		t.Fatalf("expected discovery_error after failed refresh, got %+v", errSnap)
+	}
+	if len(errSnap.Devices) != 0 {
+		t.Fatalf("failed refresh retained stale devices: %+v", errSnap.Devices)
+	}
+
+	// /api/grant with the previously valid token MUST fail closed with 409.
+	r, raw = doAuthedPOST(t, client, srv, tok, "/api/grant", `{"serial":"emulator-5554","selection_token":"`+staleToken+`","rights":"debug","ttl_sec":120,"keep_awake":false}`)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("/api/grant during discovery_error = %d (%s), want 409", r.StatusCode, raw)
+	}
+
+	// Successful refresh restores ready device and allows grant.
+	failRefresh = false
+	r, raw = doAuthedPOST(t, client, srv, tok, "/api/refresh", `{}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("recovery /api/refresh = %d: %s", r.StatusCode, raw)
+	}
+	var okSnap lendui.StateSnapshot
+	if err := json.Unmarshal([]byte(raw), &okSnap); err != nil {
+		t.Fatal(err)
+	}
+	if okSnap.DiscoveryError != "" || len(okSnap.Devices) != 1 || !okSnap.Devices[0].Ready {
+		t.Fatalf("recovery snapshot = %+v", okSnap)
+	}
+	r, raw = doAuthedPOST(t, client, srv, tok, "/api/grant", `{"serial":"emulator-5554","selection_token":"`+okSnap.Devices[0].SelectionToken+`","rights":"debug","ttl_sec":120,"keep_awake":false}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("grant after recovery refresh = %d (%s), want 200", r.StatusCode, raw)
+	}
+}

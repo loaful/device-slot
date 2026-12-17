@@ -175,12 +175,3 @@ func IsNoMatchingDeviceError(err error) bool {
 	r, _ := m["reason"].(string)
 	return r == DenyReasonNoMatchingDevice
 }
-
-// TransportIncompatibleError returns the canonical capability_unsupported error
-// with closed detail reason transport_incompatible.
-func TransportIncompatibleError() error {
-	return envelope.New(
-		envelope.CodeCapabilityUnsupported,
-		"requested transport mode is incompatible with host transport policy",
-	).WithDetails(map[string]any{"reason": DenyReasonTransportIncompatible})
-}

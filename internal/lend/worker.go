@@ -707,9 +707,8 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 		// reserving a slot: direct vs relay fails closed with capability_unsupported (spec §3).
 		if _, ierr := IntersectTransport(req.Transport, cfg.effectiveTransport()); ierr != nil {
 			return ProviderDecision{
-				Deny:       true,
-				DenyCode:   envelope.CodeCapabilityUnsupported,
-				DenyReason: DenyReasonTransportIncompatible,
+				Deny:     true,
+				DenyCode: envelope.CodeCapabilityUnsupported,
 			}, nil
 		}
 		devices, discErr := cfg.DiscoverDevices(pctx)
@@ -766,7 +765,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				switch sel.Reason {
 				case DenyReasonVirtualDeviceExclusive:
 					denyCode = envelope.CodeResourceLocked
-				case DenyReasonWDAUnavailable, DenyReasonTransportIncompatible:
+				case DenyReasonWDAUnavailable:
 					denyCode = envelope.CodeCapabilityUnsupported
 				case DenyReasonNoMatchingDevice:
 					denyCode = envelope.CodeNotFound

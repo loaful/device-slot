@@ -33,7 +33,6 @@ const (
 	DenyReasonNoMatchingDevice       = "no_matching_device"
 	DenyReasonVirtualDeviceExclusive = "virtual_device_exclusive"
 	DenyReasonWDAUnavailable         = "wda_unavailable"
-	DenyReasonTransportIncompatible  = "transport_incompatible"
 
 	// MinLeaseTTL and MaxLeaseTTL bound requested and granted lend durations (spec §6).
 	MinLeaseTTL     = 10 * time.Second
@@ -237,11 +236,11 @@ func (f KindFilter) Matches(deviceKind string) bool {
 	}
 }
 
-// IsClosedDenyReason reports whether reason is one of the structured closed
-// Deny reason enum values carried on lend/7 wire Deny frames.
+// IsClosedDenyReason reports whether reason is one of the three spec §2.3
+// structured Deny reason enum values.
 func IsClosedDenyReason(reason string) bool {
 	switch reason {
-	case DenyReasonNoMatchingDevice, DenyReasonVirtualDeviceExclusive, DenyReasonWDAUnavailable, DenyReasonTransportIncompatible:
+	case DenyReasonNoMatchingDevice, DenyReasonVirtualDeviceExclusive, DenyReasonWDAUnavailable:
 		return true
 	default:
 		return false
@@ -266,10 +265,10 @@ func validateWireDeny(code envelope.Code, reason string) (wireCode envelope.Code
 		return envelope.CodeResourceLocked, DenyReasonVirtualDeviceExclusive, VirtualMutexError(), true
 	case envelope.CodeCapabilityUnsupported:
 		switch reason {
+		case "":
+			return envelope.CodeCapabilityUnsupported, "", envelope.New(envelope.CodeCapabilityUnsupported, "requested transport or capability is unsupported by host policy"), true
 		case DenyReasonWDAUnavailable:
 			return envelope.CodeCapabilityUnsupported, DenyReasonWDAUnavailable, WDAUnavailableError(), true
-		case DenyReasonTransportIncompatible:
-			return envelope.CodeCapabilityUnsupported, DenyReasonTransportIncompatible, TransportIncompatibleError(), true
 		default:
 			return "", "", nil, false
 		}

@@ -621,13 +621,22 @@ func RunProviderBootstrapWithSignaling(
 	if decision.Deny {
 		denyCode := decision.DenyCode
 		denyReason := strings.TrimSpace(decision.DenyReason)
-		if denyCode == "" || denyCode == envelope.CodeLeaseNotApproved {
+		switch denyCode {
+		case "", envelope.CodeLeaseNotApproved:
 			if denyReason != "" && IsClosedDenyReason(denyReason) {
 				return nil, envelope.New(envelope.CodeInternal, "invalid structured lend deny decision")
 			}
 			// Never transmit arbitrary free text on lend/7 Deny frames.
 			denyCode = envelope.CodeLeaseNotApproved
 			denyReason = ""
+		case envelope.CodeCapabilityUnsupported:
+			if denyReason != DenyReasonWDAUnavailable {
+				if denyReason != "" && IsClosedDenyReason(denyReason) {
+					return nil, envelope.New(envelope.CodeInternal, "invalid structured lend deny decision")
+				}
+				// Strip free-text reasons to code-only capability_unsupported Deny.
+				denyReason = ""
+			}
 		}
 		wireCode, wireReason, localErr, ok := validateWireDeny(denyCode, denyReason)
 		if !ok {

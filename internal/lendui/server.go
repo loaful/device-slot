@@ -1118,6 +1118,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if s.phase == PhasePending && refreshFn != nil {
 		if derr != nil {
 			s.discoveryErr = derr.Error()
+			// Fail closed: clear previously cached ready rows so stale selection
+			// tokens cannot grant while discovery or pool state is unavailable.
+			s.devices = nil
 		} else {
 			s.discoveryErr = ""
 			s.devices = append([]lend.DeviceOption(nil), devs...)
@@ -1149,6 +1152,15 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 	if s.phase != PhasePending {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict, "request is no longer pending")
+		return
+	}
+	if s.discoveryErr != "" {
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "device discovery or pool state failed; click Check Again before granting",
+			"state": snap,
+		})
 		return
 	}
 	if req.Serial == "" || sanitize.Check(sanitize.ID, req.Serial) != "" {

@@ -1329,6 +1329,13 @@ func TestS2ReviewFixesRegressions(t *testing.T) {
 				wantConsumed: false,
 			},
 			{
+				name:         "free_text_reason_on_capability_unsupported_rejected",
+				code:         envelope.CodeCapabilityUnsupported,
+				reason:       sentinel,
+				wantErrCode:  envelope.CodeApprovalBindingFailed,
+				wantConsumed: false,
+			},
+			{
 				name:         "valid_no_matching_device_accepted",
 				code:         envelope.CodeNotFound,
 				reason:       lend.DenyReasonNoMatchingDevice,
@@ -1337,12 +1344,11 @@ func TestS2ReviewFixesRegressions(t *testing.T) {
 				wantDetail:   lend.DenyReasonNoMatchingDevice,
 			},
 			{
-				name:         "valid_transport_incompatible_accepted",
+				name:         "valid_code_only_capability_unsupported_accepted",
 				code:         envelope.CodeCapabilityUnsupported,
-				reason:       lend.DenyReasonTransportIncompatible,
+				reason:       "",
 				wantErrCode:  envelope.CodeCapabilityUnsupported,
 				wantConsumed: true,
-				wantDetail:   lend.DenyReasonTransportIncompatible,
 			},
 		}
 
