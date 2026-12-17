@@ -853,9 +853,9 @@ call_env["QUIC_GO_LOG_LEVEL"] = "bogus"
 p = run_json("provider_lend_setup", prov_env, ["--json", "lend", "setup", "--broker", broker_url, "--adb-path", fake_adb, "--max-ttl", "30m", "--transport", "relay", "--no-stun"])
 assert p.returncode == 0 and p.stderr == "", p.stdout + p.stderr
 
-# 2. Caller starts borrow --hold (task mode) and emits lend_link on stderr.
+# 2. Caller starts borrow --hold --kind physical (task mode) and emits lend_link on stderr.
 borrow_proc = subprocess.Popen(
-    [bin_path, "--json", "borrow", "--broker", broker_url, "--transport", "relay", "--no-stun", "--ttl", "5m", "--hold"],
+    [bin_path, "--json", "borrow", "--broker", broker_url, "--kind", "physical", "--transport", "relay", "--no-stun", "--ttl", "5m", "--hold"],
     env=call_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
 )
 link_line = borrow_proc.stderr.readline().strip()

@@ -423,9 +423,9 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	if err == nil || envelope.As(err).Code != envelope.CodeLeaseNotApproved {
 		t.Fatalf("cancel worker = %v, want lease_not_approved", err)
 	}
-	// Emulator must be filtered out of picker devices!
-	if len(seenDevices) != 1 || seenDevices[0].Serial != "USB-PHYS-1" {
-		t.Fatalf("picker saw unexpected devices (emulator should be excluded): %+v", seenDevices)
+	// Both emulator-* and physical devices are now listed under default all/any filters (v1.0.0 spec §1.5).
+	if len(seenDevices) != 2 || seenDevices[0].Serial != "emulator-5554" || seenDevices[0].DeviceKind != "emulator" || seenDevices[1].Serial != "USB-PHYS-1" || seenDevices[1].DeviceKind != "physical" {
+		t.Fatalf("picker saw unexpected devices: %+v", seenDevices)
 	}
 	if offer.IsConsumed() {
 		t.Fatalf("Cancel consumed rid")

@@ -115,6 +115,9 @@ type FenceRecord struct {
 // unavailable for leasing until cleanup is confirmed and the marker is cleared.
 type CleanupPendingRecord struct {
 	Slot      string `json:"slot"`
+	Platform  string `json:"platform,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Remote    bool   `json:"remote,omitempty"`
 	Detail    string `json:"detail"`
 	UpdatedAt string `json:"updated_at"`
 }
@@ -825,30 +828,60 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 			continue
 		}
 		if rec.CleanupPending {
-			if _, exists := out[serial]; !exists {
+			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+			if cur, exists := out[serial]; !exists {
 				detail := rec.CleanupDetail
 				if detail == "" {
 					detail = fmt.Sprintf("unconfirmed reverse cleanup from lease %s", rec.LeaseID)
 				}
 				out[serial] = CleanupPendingRecord{
 					Slot:      serial,
+					Platform:  rec.Platform,
+					Kind:      rec.Kind,
+					Remote:    isRemote,
 					Detail:    detail,
 					UpdatedAt: rec.CreatedAt,
 				}
+			} else {
+				if cur.Platform == "" {
+					cur.Platform = rec.Platform
+				}
+				if cur.Kind == "" {
+					cur.Kind = rec.Kind
+				}
+				if isRemote {
+					cur.Remote = true
+				}
+				out[serial] = cur
 			}
 			continue
 		}
 		if !IsLeaseAlive(rec, now, pidAlive) && len(rec.ReverseTargets) > 0 {
-			if _, exists := out[serial]; !exists {
+			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+			if cur, exists := out[serial]; !exists {
 				ports := make([]string, 0, len(rec.ReverseTargets))
 				for _, t := range rec.ReverseTargets {
 					ports = append(ports, fmt.Sprintf("tcp:%d", t.Port))
 				}
 				out[serial] = CleanupPendingRecord{
 					Slot:      serial,
+					Platform:  rec.Platform,
+					Kind:      rec.Kind,
+					Remote:    isRemote,
 					Detail:    fmt.Sprintf("unreconciled reverse mapping(s) %s from terminated lease %s", strings.Join(ports, ","), rec.LeaseID),
 					UpdatedAt: rec.CreatedAt,
 				}
+			} else {
+				if cur.Platform == "" {
+					cur.Platform = rec.Platform
+				}
+				if cur.Kind == "" {
+					cur.Kind = rec.Kind
+				}
+				if isRemote {
+					cur.Remote = true
+				}
+				out[serial] = cur
 			}
 		}
 	}
@@ -1126,11 +1159,29 @@ func reapOrphanRevSocketDirs(stateDir string, liveIDs map[string]bool) {
 
 // WriteCleanupPending atomically parks serial as cleanup_pending on disk (0600).
 func WriteCleanupPending(stateDir, serial, detail string, now time.Time) error {
+	kind := ""
+	if strings.HasPrefix(serial, "emulator-") {
+		kind = "emulator"
+	}
+	return WriteCleanupPendingWithMeta(stateDir, serial, "", kind, false, detail, now)
+}
+
+// WriteCleanupPendingWithMeta atomically parks serial as cleanup_pending on
+// disk (0600) while preserving its platform, device kind, and remote origin
+// so the host-wide virtual-device mutex (v1.0.0 spec §3) remains accurate even
+// after the lease file is removed.
+func WriteCleanupPendingWithMeta(stateDir, serial, platform, kind string, remote bool, detail string, now time.Time) error {
 	if why := sanitize.Check(sanitize.ID, serial); why != "" {
 		return envelope.New(envelope.CodeInvalidInput, "cleanup_pending serial %q %s", serial, why)
 	}
+	if kind == "" && strings.HasPrefix(serial, "emulator-") {
+		kind = "emulator"
+	}
 	rec := CleanupPendingRecord{
 		Slot:      serial,
+		Platform:  platform,
+		Kind:      kind,
+		Remote:    remote,
 		Detail:    strings.TrimSpace(sanitize.Strip(detail)),
 		UpdatedAt: now.UTC().Format(time.RFC3339),
 	}

@@ -148,7 +148,7 @@ func TestLendSetupCLIIdempotentIsolatedAndTruthfulADBHealth(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lend setup exit %d: %s", code, out)
 	}
-	if !strings.Contains(out, `"changed":true`) || strings.Contains(out, "emulator-5554") || !strings.Contains(out, `"state":"unauthorized"`) {
+	if !strings.Contains(out, `"changed":true`) || !strings.Contains(out, "emulator-5554") || !strings.Contains(out, `"state":"unauthorized"`) {
 		t.Fatalf("unexpected lend setup output: %s", out)
 	}
 	if _, err := os.Stat(filepath.Join(state, "provider", "config.json")); !os.IsNotExist(err) {
@@ -273,7 +273,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 	// and consent prompt renders exact spec §6 disclosure + unauthorized hint.
 	t.Run("non_consent_inputs_cancel_silently_and_render_spec_text", func(t *testing.T) {
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell getprop", lend.CallerOfferOptions{Transport: lend.TransportRelay})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell getprop", lend.CallerOfferOptions{Transport: lend.TransportRelay, Kind: lend.KindFilterPhysical})
 		link, err := sec.DirectURL()
 		if err != nil {
 			t.Fatal(err)
@@ -348,7 +348,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 	// matching lend stop revokes cleanly -> history populated -> zero sockets!
 	t.Run("tty_grant_status_stale_stop_and_real_stop", func(t *testing.T) {
 		sec, _ := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now())
-		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{Transport: lend.TransportRelay})
+		offer, _ := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "adb shell echo ok", lend.CallerOfferOptions{Transport: lend.TransportRelay, Kind: lend.KindFilterPhysical})
 		link, err := sec.DirectURL()
 		if err != nil {
 			t.Fatal(err)

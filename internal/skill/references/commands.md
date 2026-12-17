@@ -201,9 +201,11 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--lease`: require exact matching lease id
   - `--fence`: require exact matching generation fence
   - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
-- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--grant-stdin] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session (mutating, --dry-run)
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--grant-stdin] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
   - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
+  - `--platform`: filter remote devices by platform: all (default), android, or ios
+  - `--kind`: filter remote devices by kind class: any (default), physical, or simulator (matches Android emulators and iOS simulators)
   - `--rights`: explicit lend rights to request: info, view, interact, or debug (default)
   - `--ttl`: requested lend duration (10s..2h, default 15m; never renewed)
   - `--offer-ttl`: how long the invitation waits for owner consent (10s..10m, default 10m)

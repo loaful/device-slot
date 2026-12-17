@@ -142,11 +142,17 @@ type Decision struct {
 	KeepAwake bool
 }
 
-// DeviceView is one physical Android phone entry rendered by the picker.
+// DeviceView is one host device entry rendered by the picker across all four
+// device kinds (v1.0.0 spec §9.3).
 type DeviceView struct {
+	Platform       string `json:"platform,omitempty"`
+	Kind           string `json:"kind,omitempty"`
 	Serial         string `json:"serial"`
 	State          string `json:"state"`
 	Model          string `json:"model,omitempty"`
+	OSVersion      string `json:"os_version,omitempty"`
+	WDAEligibility string `json:"wda_eligibility,omitempty"`
+	RequiresBoot   bool   `json:"requires_boot,omitempty"`
 	DisplayName    string `json:"display_name"`
 	TransportID    uint64 `json:"transport_id,omitempty"`
 	SelectionToken string `json:"selection_token"`
@@ -157,10 +163,20 @@ type DeviceView struct {
 
 func deviceSelectionToken(d lend.DeviceOption) string {
 	h := sha256.New()
-	_, _ = io.WriteString(h, "device-slot-lendui-select-v1\x00")
+	_, _ = io.WriteString(h, "device-slot-lendui-select-v2\x00")
 	_, _ = io.WriteString(h, d.Serial)
 	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, strconv.FormatUint(d.EffectiveTransportID(), 10))
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, d.EffectivePlatform())
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, d.EffectiveDeviceKind())
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, string(d.WDAEligibility))
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, d.DeviceSet)
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, d.CoreDeviceID)
 	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, d.DisplayName())
 	_, _ = io.WriteString(h, "\x00")
@@ -172,6 +188,8 @@ func deviceSelectionToken(d lend.DeviceOption) string {
 // ActiveView describes the currently active lend shown after Grant.
 type ActiveView struct {
 	LeaseID          string                `json:"lease_id"`
+	Platform         string                `json:"platform,omitempty"`
+	DeviceKind       string                `json:"device_kind,omitempty"`
 	Serial           string                `json:"serial"`
 	Model            string                `json:"model,omitempty"`
 	Fence            uint64                `json:"fence"`
@@ -197,6 +215,9 @@ type StateSnapshot struct {
 	CallerFingerprint string                `json:"caller_fingerprint"`
 	Broker            string                `json:"broker"`
 	RequestedRights   lend.Rights           `json:"requested_rights"`
+	PlatformFilter    lend.PlatformFilter   `json:"platform_filter,omitempty"`
+	KindFilter        lend.KindFilter       `json:"kind_filter,omitempty"`
+	RequireScreen     bool                  `json:"require_screen,omitempty"`
 	RequestedTTLSec   int                   `json:"requested_ttl_sec"`
 	MaxGrantTTLSec    int                   `json:"max_grant_ttl_sec"`
 	EffectiveTTLSec   int                   `json:"effective_ttl_sec"`
@@ -471,6 +492,8 @@ func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
 		s.keepAwakeStatus = keepAwakeStatus
 		s.active = &ActiveView{
 			LeaseID:          info.LeaseID,
+			Platform:         info.Platform,
+			DeviceKind:       info.DeviceKind,
 			Serial:           info.Serial,
 			Model:            info.Model,
 			Fence:            info.Fence,
@@ -753,9 +776,14 @@ func (s *Server) snapshotLocked() StateSnapshot {
 	devs := make([]DeviceView, 0, len(s.devices))
 	for _, d := range s.devices {
 		devs = append(devs, DeviceView{
+			Platform:       d.EffectivePlatform(),
+			Kind:           d.EffectiveDeviceKind(),
 			Serial:         d.Serial,
 			State:          d.State,
 			Model:          d.Model,
+			OSVersion:      d.OSVersion,
+			WDAEligibility: string(d.WDAEligibility),
+			RequiresBoot:   d.RequiresBoot,
 			DisplayName:    d.DisplayName(),
 			TransportID:    d.EffectiveTransportID(),
 			SelectionToken: deviceSelectionToken(d),
@@ -806,6 +834,9 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		CallerFingerprint: s.prompt.CallerFingerprint,
 		Broker:            s.prompt.Broker,
 		RequestedRights:   s.prompt.RequestedRights,
+		PlatformFilter:    s.prompt.PlatformFilter,
+		KindFilter:        s.prompt.KindFilter,
+		RequireScreen:     s.prompt.RequireScreen,
 		RequestedTTLSec:   int(s.prompt.RequestedTTL / time.Second),
 		MaxGrantTTLSec:    int(s.prompt.MaxGrantTTL / time.Second),
 		EffectiveTTLSec:   int(s.effectiveTTLLocked() / time.Second),
@@ -1087,6 +1118,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if s.phase == PhasePending && refreshFn != nil {
 		if derr != nil {
 			s.discoveryErr = derr.Error()
+			// Fail closed: clear previously cached ready rows so stale selection
+			// tokens cannot grant while discovery or pool state is unavailable.
+			s.devices = nil
 		} else {
 			s.discoveryErr = ""
 			s.devices = append([]lend.DeviceOption(nil), devs...)
@@ -1120,9 +1154,18 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "request is no longer pending")
 		return
 	}
-	if req.Serial == "" || sanitize.Check(sanitize.ID, req.Serial) != "" || strings.HasPrefix(req.Serial, "emulator-") {
+	if s.discoveryErr != "" {
+		snap := s.snapshotLocked()
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, "invalid physical Android serial")
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "device discovery or pool state failed; click Check Again before granting",
+			"state": snap,
+		})
+		return
+	}
+	if req.Serial == "" || sanitize.Check(sanitize.ID, req.Serial) != "" {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "invalid device serial")
 		return
 	}
 	if req.SelectionToken == "" {
@@ -1157,7 +1200,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 	var (
 		readyMatch     bool
 		identityChange bool
-		transportID    uint64
+		matched        lend.DeviceOption
 	)
 	for _, d := range s.devices {
 		if d.Serial != req.Serial {
@@ -1172,21 +1215,21 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		readyMatch = true
-		transportID = d.EffectiveTransportID()
+		matched = d
 		break
 	}
 	if identityChange {
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "selected phone changed since it was displayed; review the updated phone and confirm again",
+			"error": "selected device changed since it was displayed; review the updated device and confirm again",
 			"state": snap,
 		})
 		return
 	}
 	if !readyMatch {
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "selected phone is not ready; click Check Again")
+		writeJSONError(w, http.StatusConflict, "selected device is not ready; click Check Again")
 		return
 	}
 
@@ -1198,11 +1241,16 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 
 	dec := Decision{
 		Selection: lend.ConsentSelection{
-			Action:      lend.ActionGrant,
-			Serial:      req.Serial,
-			TransportID: transportID,
-			Rights:      req.Rights,
-			TTL:         ttl,
+			Action:         lend.ActionGrant,
+			Serial:         req.Serial,
+			Platform:       matched.EffectivePlatform(),
+			DeviceKind:     matched.EffectiveDeviceKind(),
+			TransportID:    matched.EffectiveTransportID(),
+			DeviceSet:      matched.DeviceSet,
+			CoreDeviceID:   matched.CoreDeviceID,
+			WDAEligibility: matched.WDAEligibility,
+			Rights:         req.Rights,
+			TTL:            ttl,
 		},
 		KeepAwake: req.KeepAwake,
 	}
@@ -1228,6 +1276,7 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "request is no longer pending")
 		return
 	}
+	noMatch := len(s.devices) == 0 && s.discoveryErr == ""
 	s.phase = PhaseEnded
 	s.stopIdleTimerLocked()
 	s.terminalCause = "denied"
@@ -1237,8 +1286,13 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 
+	sel := lend.ConsentSelection{Action: lend.ActionDeny}
+	if noMatch {
+		sel.DenyCode = envelope.CodeNotFound
+		sel.Reason = lend.DenyReasonNoMatchingDevice
+	}
 	select {
-	case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionDeny, Reason: "denied by device owner"}}:
+	case s.decisionCh <- Decision{Selection: sel}:
 	default:
 	}
 	writeJSON(w, http.StatusOK, snap)

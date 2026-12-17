@@ -51,7 +51,7 @@ const (
 func borrowGroup() registry.Group {
 	return registry.Group{
 		Name:    "borrow",
-		Summary: "borrow a remote physical Android phone via a click-to-lend invitation",
+		Summary: "borrow a remote Android or iOS device via a click-to-lend invitation",
 	}
 }
 
@@ -60,13 +60,15 @@ func borrowVerbs(program string) []*registry.Verb {
 		{
 			Path:            []string{"borrow", "run"},
 			GroupDefault:    true,
-			Summary:         "emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped ADB session",
+			Summary:         "emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session",
 			Mutating:        true,
 			PassThroughArgs: true,
 			Output:          registry.OutputPassthrough,
 			Flags: []registry.Flag{
 				{Name: "broker", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)"},
 				{Name: "open-origin", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)"},
+				{Name: "platform", Kind: registry.FlagString, Input: sanitize.Name, Default: "all", Help: "filter remote devices by platform: all (default), android, or ios"},
+				{Name: "kind", Kind: registry.FlagString, Input: sanitize.Name, Default: "any", Help: "filter remote devices by kind class: any (default), physical, or simulator (matches Android emulators and iOS simulators)"},
 				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: "debug", Help: "explicit lend rights to request: info, view, interact, or debug (default)"},
 				{Name: "ttl", Kind: registry.FlagDuration, Default: "15m", MinDur: lend.MinLeaseTTL, MaxDur: lend.MaxLeaseTTL, Help: "requested lend duration (10s..2h, default 15m; never renewed)"},
 				{Name: "offer-ttl", Kind: registry.FlagDuration, Default: "10m", MinDur: 10 * time.Second, MaxDur: lend.MaxOfferTTL, Help: "how long the invitation waits for owner consent (10s..10m, default 10m)"},
@@ -439,23 +441,28 @@ func textBorrowPreview(d any) string {
 }
 
 type lendLinkEvent struct {
-	Event             string      `json:"event"`
-	WebURL            string      `json:"web_url"`
-	DirectURL         string      `json:"direct_url"`
-	CallerFingerprint string      `json:"caller_fingerprint"`
-	RID               string      `json:"rid"`
-	Broker            string      `json:"broker"`
-	Rights            lend.Rights `json:"rights"`
-	TTLSec            int         `json:"ttl_sec"`
-	OfferExpiresAt    string      `json:"offer_expires_at"`
-	ScreenUIOrigin    string      `json:"screen_ui_origin,omitempty"`
-	ScreenUIURL       string      `json:"screen_ui_url,omitempty"`
-	ScreenUIOpened    *bool       `json:"screen_ui_opened,omitempty"`
+	Event             string              `json:"event"`
+	WebURL            string              `json:"web_url"`
+	DirectURL         string              `json:"direct_url"`
+	CallerFingerprint string              `json:"caller_fingerprint"`
+	RID               string              `json:"rid"`
+	Broker            string              `json:"broker"`
+	Rights            lend.Rights         `json:"rights"`
+	Platform          lend.PlatformFilter `json:"platform,omitempty"`
+	Kind              lend.KindFilter     `json:"kind,omitempty"`
+	RequireScreen     bool                `json:"require_screen,omitempty"`
+	TTLSec            int                 `json:"ttl_sec"`
+	OfferExpiresAt    string              `json:"offer_expires_at"`
+	ScreenUIOrigin    string              `json:"screen_ui_origin,omitempty"`
+	ScreenUIURL       string              `json:"screen_ui_url,omitempty"`
+	ScreenUIOpened    *bool               `json:"screen_ui_opened,omitempty"`
 }
 
 type borrowConnectedEvent struct {
 	Event          string                  `json:"event"`
 	LeaseID        string                  `json:"lease_id"`
+	Platform       string                  `json:"platform,omitempty"`
+	DeviceKind     string                  `json:"device_kind,omitempty"`
 	Serial         string                  `json:"serial"`
 	Fence          uint64                  `json:"fence"`
 	Rights         lend.Rights             `json:"rights"`
@@ -468,6 +475,8 @@ type borrowConnectedEvent struct {
 
 type borrowHoldInfo struct {
 	LeaseID                string      `json:"lease_id"`
+	Platform               string      `json:"platform,omitempty"`
+	DeviceKind             string      `json:"device_kind,omitempty"`
 	Serial                 string      `json:"serial"`
 	Fence                  uint64      `json:"fence"`
 	Rights                 lend.Rights `json:"rights"`
@@ -709,7 +718,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "provide --ui, --hold, or -- <cmd> [args...]")
 	}
 	if grantStdin {
-		for _, bad := range []string{"open-origin", "rights", "ttl", "offer-ttl"} {
+		for _, bad := range []string{"open-origin", "platform", "kind", "rights", "ttl", "offer-ttl"} {
 			if in.Given(bad) {
 				return registry.Result{}, registry.UsageFor(env.Program, path, "--grant-stdin cannot be combined with --%s", bad)
 			}
@@ -743,6 +752,14 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		}
 	}
 
+	platformFilter, err := lend.ParsePlatformFilter(in.Str("platform"))
+	if err != nil {
+		return registry.Result{}, err
+	}
+	kindFilter, err := lend.ParseKindFilter(in.Str("kind"))
+	if err != nil {
+		return registry.Result{}, err
+	}
 	rights := lend.Rights(in.Str("rights"))
 	if !grantStdin && !rights.Valid() {
 		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "unsupported --rights %q (must be info, view, interact, or debug)", rights)
@@ -750,6 +767,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if ui && !grantStdin && rights == lend.RightsInfo {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--ui requires screen-capable --rights (view, interact, or debug); --rights info has no screen stream")
 	}
+	requireScreen := ui || rights == lend.RightsView || rights == lend.RightsInteract
 	ttl := in.Duration("ttl")
 	offerTTL := in.Duration("offer-ttl")
 
@@ -812,14 +830,20 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				return registry.Result{}, werr
 			}
 			if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-				Now:          env.Now,
-				NowMono:      svc.nowMono,
-				Transport:    transportMode,
-				STUNDisabled: noSTUN,
+				Now:           env.Now,
+				NowMono:       svc.nowMono,
+				Transport:     transportMode,
+				STUNDisabled:  noSTUN,
+				Platform:      platformFilter,
+				Kind:          kindFilter,
+				RequireScreen: requireScreen,
 			}); oerr != nil {
 				return registry.Result{}, oerr
 			}
 			m["open_origin"] = effectiveOpenOrigin
+			m["platform"] = platformFilter
+			m["kind"] = kindFilter
+			m["require_screen"] = requireScreen
 			m["rights"] = rights
 			m["ttl_sec"] = int(ttl / time.Second)
 			m["offer_ttl_sec"] = int(offerTTL / time.Second)
@@ -945,10 +969,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt)
 		}
 		offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-			Now:          env.Now,
-			NowMono:      svc.nowMono,
-			Transport:    transportMode,
-			STUNDisabled: noSTUN,
+			Now:           env.Now,
+			NowMono:       svc.nowMono,
+			Transport:     transportMode,
+			STUNDisabled:  noSTUN,
+			Platform:      platformFilter,
+			Kind:          kindFilter,
+			RequireScreen: requireScreen,
 			OnWaiting: func() {
 				// Emit the single JSON lend_link event strictly AFTER /v1/lend wait
 				// is open (and at most once across any Cancel re-entry). With --ui,
@@ -962,6 +989,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 						RID:               sec.RID,
 						Broker:            canonBroker,
 						Rights:            rights,
+						Platform:          platformFilter,
+						Kind:              kindFilter,
+						RequireScreen:     requireScreen,
 						TTLSec:            int(ttl / time.Second),
 						OfferExpiresAt:    sec.ExpiresAt.UTC().Format(time.RFC3339),
 					}
@@ -982,7 +1012,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 		bootRes, err = offer.WaitForGrantWithSignaling(ctx, nil)
 		if err != nil {
-			if ctx.Err() != nil && envelope.As(err).Code != envelope.CodeLeaseNotApproved && envelope.As(err).Code != envelope.CodeDeviceCodeExpired && envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			code := envelope.As(err).Code
+			if ctx.Err() != nil && code != envelope.CodeLeaseNotApproved && code != envelope.CodeDeviceCodeExpired && code != envelope.CodeCapabilityUnsupported && code != envelope.CodeResourceLocked && code != envelope.CodeNotFound {
 				return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for owner consent")
 			}
 			return registry.Result{}, err
@@ -1048,6 +1079,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	writeStderrJSONLine(env.Streams.Err, borrowConnectedEvent{
 		Event:          "borrow_connected",
 		LeaseID:        tk.LeaseID,
+		Platform:       tk.Platform,
+		DeviceKind:     tk.DeviceKind,
 		Serial:         tk.Serial,
 		Fence:          tk.Fence,
 		Rights:         lend.Rights(tk.Rights),
@@ -1352,6 +1385,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	holdInfo := borrowHoldInfo{
 		LeaseID:         tk.LeaseID,
+		Platform:        tk.Platform,
+		DeviceKind:      tk.DeviceKind,
 		Serial:          tk.Serial,
 		Fence:           tk.Fence,
 		Rights:          lend.Rights(tk.Rights),

@@ -35,7 +35,7 @@ Use this reference when running on the **Provider** machine — the Mac (or opt-
 
 3. **Accept a Caller's 1:1 link and Grant**:
    - Click the `web_url` from your 1:1 chat (or run `device-slot lend accept` in an interactive TTY and paste the link on stdin). Dismiss any link you did not expect.
-   - Compare `caller_fingerprint` on the local `127.0.0.1` page against 1:1 chat, pick the USB Android phone (`emulator-*` and iOS are excluded from remote lending), verify rights + deadline, and click **Grant**.
+   - Compare `caller_fingerprint` on the local `127.0.0.1` page against 1:1 chat, pick a matching device (physical phone or virtual device under the host-wide virtual-device mutex), verify rights + deadline, and click **Grant**.
    - Closing or reloading the pending tab never approves, denies, or revokes; Cancel leaves the Caller's link waiting until `offer_expires_at`.
 
 4. **Monitor, reopen, or revoke an active lend**:

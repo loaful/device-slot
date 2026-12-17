@@ -16,16 +16,23 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
-	// ProtocolVersion is the v6 click-to-lend bootstrap + post-Accept signaling
-	// wire protocol version (v0.9.0, ALPN device-slot-lend/6).
-	ProtocolVersion = 6
+	// ProtocolVersion is the v7 click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (v1.0.0, ALPN device-slot-lend/7).
+	ProtocolVersion = 7
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
+
+	// Closed Deny reason enum values carried in Deny.Reason and error details
+	// (v1.0.0 spec §2.3, §3).
+	DenyReasonNoMatchingDevice       = "no_matching_device"
+	DenyReasonVirtualDeviceExclusive = "virtual_device_exclusive"
+	DenyReasonWDAUnavailable         = "wda_unavailable"
 
 	// MinLeaseTTL and MaxLeaseTTL bound requested and granted lend durations (spec §6).
 	MinLeaseTTL     = 10 * time.Second
@@ -127,77 +134,261 @@ func (r Rights) IsSubsetOf(requested Rights) bool {
 	}
 }
 
-// Capabilities returns the host-enforced tunnel.Capabilities for r under the
-// shared_uid ceiling (no forward, no reverse, DevTools denied, non-renewable).
-func (r Rights) Capabilities() (tunnel.Capabilities, error) {
+// PlatformFilter is the Caller's closed platform filter in Request (v1.0.0
+// spec §1.4).
+type PlatformFilter string
+
+const (
+	PlatformFilterAll     PlatformFilter = "all"
+	PlatformFilterAndroid PlatformFilter = "android"
+	PlatformFilterIOS     PlatformFilter = "ios"
+)
+
+// Valid reports whether f is in the closed platform filter set.
+func (f PlatformFilter) Valid() bool {
+	switch f {
+	case PlatformFilterAll, PlatformFilterAndroid, PlatformFilterIOS:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParsePlatformFilter parses a CLI --platform filter value. Empty defaults to all.
+func ParsePlatformFilter(raw string) (PlatformFilter, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return PlatformFilterAll, nil
+	}
+	f := PlatformFilter(s)
+	if !f.Valid() {
+		return "", envelope.New(envelope.CodeInvalidInput, "unsupported --platform %q (must be all, android, or ios)", raw)
+	}
+	return f, nil
+}
+
+// Matches reports whether platform (android|ios) satisfies filter f.
+func (f PlatformFilter) Matches(platform string) bool {
+	if !tunnel.ValidPlatform(platform) {
+		return false
+	}
+	switch f {
+	case PlatformFilterAll:
+		return true
+	case PlatformFilterAndroid:
+		return platform == tunnel.PlatformAndroid
+	case PlatformFilterIOS:
+		return platform == tunnel.PlatformIOS
+	default:
+		return false
+	}
+}
+
+// KindFilter is the Caller's closed device-kind class filter in Request
+// (v1.0.0 spec §1.2, §1.4). simulator matches both Android emulators and iOS
+// simulators.
+type KindFilter string
+
+const (
+	KindFilterAny       KindFilter = "any"
+	KindFilterPhysical  KindFilter = "physical"
+	KindFilterSimulator KindFilter = "simulator"
+)
+
+// Valid reports whether f is in the closed kind filter set.
+func (f KindFilter) Valid() bool {
+	switch f {
+	case KindFilterAny, KindFilterPhysical, KindFilterSimulator:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseKindFilter parses a CLI --kind filter value. Empty defaults to any.
+func ParseKindFilter(raw string) (KindFilter, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return KindFilterAny, nil
+	}
+	f := KindFilter(s)
+	if !f.Valid() {
+		return "", envelope.New(envelope.CodeInvalidInput, "unsupported --kind %q (must be any, physical, or simulator)", raw)
+	}
+	return f, nil
+}
+
+// Matches reports whether wire deviceKind (physical|emulator|simulator)
+// satisfies class filter f.
+func (f KindFilter) Matches(deviceKind string) bool {
+	if !tunnel.ValidDeviceKind(deviceKind) {
+		return false
+	}
+	switch f {
+	case KindFilterAny:
+		return true
+	case KindFilterPhysical:
+		return deviceKind == tunnel.DeviceKindPhysical
+	case KindFilterSimulator:
+		return deviceKind == tunnel.DeviceKindEmulator || deviceKind == tunnel.DeviceKindSimulator
+	default:
+		return false
+	}
+}
+
+// IsClosedDenyReason reports whether reason is one of the three spec §2.3
+// structured Deny reason enum values.
+func IsClosedDenyReason(reason string) bool {
+	switch reason {
+	case DenyReasonNoMatchingDevice, DenyReasonVirtualDeviceExclusive, DenyReasonWDAUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateWireDeny strictly validates a (Code, Reason) pair on a lend/7 wire
+// Deny frame and returns its normalized wire fields plus a locally authored
+// envelope error (never echoing peer-supplied text). Any unrecognized code,
+// free-text reason, or mismatched (Code, Reason) pair fails closed.
+func validateWireDeny(code envelope.Code, reason string) (wireCode envelope.Code, wireReason string, localErr error, ok bool) {
+	switch code {
+	case "", envelope.CodeLeaseNotApproved:
+		if reason != "" {
+			return "", "", nil, false
+		}
+		return envelope.CodeLeaseNotApproved, "", envelope.New(envelope.CodeLeaseNotApproved, "device owner denied the lend request"), true
+	case envelope.CodeResourceLocked:
+		if reason != DenyReasonVirtualDeviceExclusive {
+			return "", "", nil, false
+		}
+		return envelope.CodeResourceLocked, DenyReasonVirtualDeviceExclusive, VirtualMutexError(), true
+	case envelope.CodeCapabilityUnsupported:
+		switch reason {
+		case "":
+			return envelope.CodeCapabilityUnsupported, "", envelope.New(envelope.CodeCapabilityUnsupported, "requested transport or capability is unsupported by host policy"), true
+		case DenyReasonWDAUnavailable:
+			return envelope.CodeCapabilityUnsupported, DenyReasonWDAUnavailable, WDAUnavailableError(), true
+		default:
+			return "", "", nil, false
+		}
+	case envelope.CodeNotFound:
+		if reason != DenyReasonNoMatchingDevice {
+			return "", "", nil, false
+		}
+		return envelope.CodeNotFound, DenyReasonNoMatchingDevice, NoMatchingDeviceError(), true
+	default:
+		return "", "", nil, false
+	}
+}
+
+// RedactedDeviceID returns the non-secret device identifier persisted to
+// history.jsonl and audit.jsonl (v1.0.0 spec §2.4): Android keeps its serial
+// unchanged; iOS hashes its raw UDID into a stable 16-hex fingerprint so raw
+// UDIDs never land in logs or history.
+func RedactedDeviceID(platform, serial string) string {
+	if platform == tunnel.PlatformIOS && serial != "" {
+		return "ios-" + tunnel.KeyFingerprint([]byte("ios-udid\x00"+serial))
+	}
+	return serial
+}
+
+// AllowsIOS reports whether r grants an iOS CLI/info socket (info or debug).
+func (r Rights) AllowsIOS() bool {
+	return r == RightsInfo || r == RightsDebug
+}
+
+// AllowsDeviceProps reports whether r may expose fixed read-only device
+// properties in the ticket (info or debug, never view or interact).
+func (r Rights) AllowsDeviceProps() bool {
+	return r == RightsInfo || r == RightsDebug
+}
+
+// CapabilitiesFor returns the host-enforced tunnel.Capabilities for r on
+// platform under the shared_uid ceiling and the v1.0.0 spec §2.3 validity
+// table. For iOS devices without WDA eligibility, view/interact or any request
+// with requireScreen=true fails with WDAUnavailableError(); debug with
+// requireScreen=false degrades to CLI-only (full profile, no screen).
+func (r Rights) CapabilitiesFor(platform string, wdaEligible bool, requireScreen bool) (tunnel.Capabilities, error) {
+	if !tunnel.ValidPlatform(platform) {
+		return tunnel.Capabilities{}, envelope.New(envelope.CodeInvalidInput, "unsupported platform")
+	}
+	base := tunnel.Capabilities{
+		AllowForward:        false,
+		AllowReverse:        false,
+		AllowChromeDevTools: false,
+		DenyDevTools:        true,
+		NonRenewable:        true,
+	}
 	switch r {
-	case RightsDebug:
-		return tunnel.Capabilities{
-			Profile:             tunnel.ProfileFull,
-			AllowForward:        false,
-			AllowReverse:        false,
-			AllowChromeDevTools: false,
-			DenyDevTools:        true,
-			NonRenewable:        true,
-			AllowScreen:         true,
-			AllowScreenInput:    true,
-		}, nil
-	case RightsInteract:
-		return tunnel.Capabilities{
-			Profile:             tunnel.ProfileScreen,
-			AllowForward:        false,
-			AllowReverse:        false,
-			AllowChromeDevTools: false,
-			DenyDevTools:        true,
-			NonRenewable:        true,
-			AllowScreen:         true,
-			AllowScreenInput:    true,
-		}, nil
-	case RightsView:
-		return tunnel.Capabilities{
-			Profile:             tunnel.ProfileScreen,
-			AllowForward:        false,
-			AllowReverse:        false,
-			AllowChromeDevTools: false,
-			DenyDevTools:        true,
-			NonRenewable:        true,
-			AllowScreen:         true,
-			AllowScreenInput:    false,
-		}, nil
 	case RightsInfo:
-		return tunnel.Capabilities{
-			Profile:             tunnel.ProfileInfo,
-			AllowForward:        false,
-			AllowReverse:        false,
-			AllowChromeDevTools: false,
-			DenyDevTools:        true,
-			NonRenewable:        true,
-			AllowScreen:         false,
-			AllowScreenInput:    false,
-		}, nil
+		if requireScreen {
+			return tunnel.Capabilities{}, envelope.New(envelope.CodeInvalidInput, "info rights cannot satisfy require_screen")
+		}
+		base.Profile = tunnel.ProfileInfo
+		return base, nil
+	case RightsView:
+		if platform == tunnel.PlatformIOS && !wdaEligible {
+			return tunnel.Capabilities{}, WDAUnavailableError()
+		}
+		base.Profile = tunnel.ProfileScreen
+		base.AllowScreen = true
+		base.AllowScreenInput = false
+		return base, nil
+	case RightsInteract:
+		if platform == tunnel.PlatformIOS && !wdaEligible {
+			return tunnel.Capabilities{}, WDAUnavailableError()
+		}
+		base.Profile = tunnel.ProfileScreen
+		base.AllowScreen = true
+		base.AllowScreenInput = true
+		return base, nil
+	case RightsDebug:
+		base.Profile = tunnel.ProfileFull
+		if platform == tunnel.PlatformIOS && !wdaEligible {
+			if requireScreen {
+				return tunnel.Capabilities{}, WDAUnavailableError()
+			}
+			// CLI-only iOS debug (cap/info + cap/ios, no cap/screen).
+			base.AllowScreen = false
+			base.AllowScreenInput = false
+			return base, nil
+		}
+		base.AllowScreen = true
+		base.AllowScreenInput = true
+		return base, nil
 	default:
 		return tunnel.Capabilities{}, envelope.New(envelope.CodeInvalidInput, "unknown lend rights %q", r)
 	}
+}
+
+// Capabilities returns the Android host-enforced tunnel.Capabilities for r
+// under the shared_uid ceiling.
+func (r Rights) Capabilities() (tunnel.Capabilities, error) {
+	return r.CapabilitiesFor(tunnel.PlatformAndroid, true, false)
 }
 
 // Request is the Caller's first authenticated application message inside the
 // mutually pinned TLS 1.3 bootstrap (spec §3). The Provider opens its picker
 // only after reading and verifying every binding of Request.
 type Request struct {
-	Type               string        `json:"type"`
-	Version            int           `json:"v"`
-	RID                string        `json:"rid"`
-	BrokerID           string        `json:"broker_id"`
-	CallerPub          []byte        `json:"caller_pub"`
-	RecipientPub       []byte        `json:"recipient_pub"`
-	CallerDataPub      []byte        `json:"caller_data_pub"`
-	RightsVersion      uint32        `json:"rights_v"`
-	Rights             Rights        `json:"rights"`
-	TTLSec             int           `json:"ttl_sec"`
-	Transport          TransportMode `json:"transport"`
-	STUN               bool          `json:"stun"`
-	AdvisoryCommand    string        `json:"advisory_command,omitempty"`
-	OfferExpiresAtUnix int64         `json:"offer_expires_at"`
+	Type               string         `json:"type"`
+	Version            int            `json:"v"`
+	RID                string         `json:"rid"`
+	BrokerID           string         `json:"broker_id"`
+	CallerPub          []byte         `json:"caller_pub"`
+	RecipientPub       []byte         `json:"recipient_pub"`
+	CallerDataPub      []byte         `json:"caller_data_pub"`
+	RightsVersion      uint32         `json:"rights_v"`
+	Rights             Rights         `json:"rights"`
+	Platform           PlatformFilter `json:"platform"`
+	Kind               KindFilter     `json:"kind"`
+	RequireScreen      bool           `json:"require_screen"`
+	TTLSec             int            `json:"ttl_sec"`
+	Transport          TransportMode  `json:"transport"`
+	STUN               bool           `json:"stun"`
+	AdvisoryCommand    string         `json:"advisory_command,omitempty"`
+	OfferExpiresAtUnix int64          `json:"offer_expires_at"`
 }
 
 // Validate checks every structural invariant of Request.
@@ -229,6 +420,18 @@ func (r Request) Validate() error {
 	}
 	if !r.Rights.Valid() {
 		return envelope.New(envelope.CodeInvalidInput, "unknown lend rights")
+	}
+	if !r.Platform.Valid() {
+		return envelope.New(envelope.CodeInvalidInput, "lend request invalid platform")
+	}
+	if !r.Kind.Valid() {
+		return envelope.New(envelope.CodeInvalidInput, "lend request invalid kind")
+	}
+	if (r.Rights == RightsView || r.Rights == RightsInteract) && !r.RequireScreen {
+		return envelope.New(envelope.CodeInvalidInput, "lend request view/interact requires require_screen")
+	}
+	if r.Rights == RightsInfo && r.RequireScreen {
+		return envelope.New(envelope.CodeInvalidInput, "lend request info forbids require_screen")
 	}
 	if r.TTLSec < int(MinLeaseTTL/time.Second) || r.TTLSec > int(MaxLeaseTTL/time.Second) {
 		return envelope.New(envelope.CodeInvalidInput, "lend request ttl_sec %d outside [%d, %d]", r.TTLSec, int(MinLeaseTTL/time.Second), int(MaxLeaseTTL/time.Second))
@@ -282,7 +485,7 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 		return nil, err
 	}
 	var b []byte
-	b = append(b, "device-slot-lend-request-v5\x00"...)
+	b = append(b, "device-slot-lend-request-v7\x00"...)
 	b = appendU32(b, uint32(req.Version))
 	b = appendLenStr(b, req.RID)
 	b = appendLenStr(b, req.BrokerID)
@@ -291,6 +494,9 @@ func CanonicalRequestHash(req Request) ([]byte, error) {
 	b = appendLenBytes(b, req.CallerDataPub)
 	b = appendU32(b, req.RightsVersion)
 	b = appendLenStr(b, string(req.Rights))
+	b = appendLenStr(b, string(req.Platform))
+	b = appendLenStr(b, string(req.Kind))
+	b = appendBool(b, req.RequireScreen)
 	b = appendU64(b, uint64(req.TTLSec))
 	b = appendLenStr(b, string(req.Transport))
 	b = appendBool(b, req.STUN)
@@ -311,10 +517,14 @@ type GrantDigestParams struct {
 	CallerDataPub      []byte // Xc.pub
 	HostDataPub        []byte // Xh.pub
 	HostPubKey         []byte // H
+	Platform           string // android | ios
+	DeviceKind         string // physical | emulator | simulator
 	Serial             string
 	TransportID        uint64
 	RightsVersion      uint32
 	Rights             Rights
+	AllowScreen        bool
+	AllowScreenInput   bool
 	LeaseID            string
 	Fence              uint64
 	IssuedAtUnix       int64
@@ -343,6 +553,9 @@ func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
 	}
 	if sanitize.Check(sanitize.ID, p.Serial) != "" || sanitize.Check(sanitize.ID, p.LeaseID) != "" {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid serial and lease_id")
+	}
+	if !tunnel.ValidPlatformDeviceKind(p.Platform, p.DeviceKind) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid platform and device_kind")
 	}
 	if p.RightsVersion != RightsVersion || (!share && !p.Rights.Valid()) || (share && !p.Rights.ValidForShare()) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid versioned rights")
@@ -376,9 +589,9 @@ func computeGrantDigest(p GrantDigestParams, share bool) ([]byte, error) {
 
 	var b []byte
 	if share {
-		b = append(b, "device-slot-share-grant-v1\x00"...)
+		b = append(b, "device-slot-share-grant-v2\x00"...)
 	} else {
-		b = append(b, "device-slot-lend-grant-v5\x00"...)
+		b = append(b, "device-slot-lend-grant-v7\x00"...)
 		b = appendLenBytes(b, p.RequestHash)
 	}
 	b = appendLenStr(b, p.RID)
@@ -390,12 +603,16 @@ func computeGrantDigest(p GrantDigestParams, share bool) ([]byte, error) {
 	b = appendLenBytes(b, p.CallerDataPub)
 	b = appendLenBytes(b, p.HostDataPub)
 	b = appendLenBytes(b, p.HostPubKey)
+	b = appendLenStr(b, p.Platform)
+	b = appendLenStr(b, p.DeviceKind)
 	b = appendLenStr(b, p.Serial)
 	if share {
 		b = appendU64(b, p.TransportID)
 	}
 	b = appendU32(b, p.RightsVersion)
 	b = appendLenStr(b, string(p.Rights))
+	b = appendBool(b, p.AllowScreen)
+	b = appendBool(b, p.AllowScreenInput)
 	b = appendLenStr(b, p.LeaseID)
 	b = appendU64(b, p.Fence)
 	if share {
@@ -445,6 +662,9 @@ type Accept struct {
 // GrantSpec specifies host-chosen lease parameters when building a signed Grant.
 type GrantSpec struct {
 	HostID         string
+	Platform       string                 // android (default when empty) | ios
+	DeviceKind     string                 // physical | emulator | simulator
+	WDAEligibility hostcap.WDAEligibility // iOS pre-Grant eligibility enum; empty for Android
 	Slot           string
 	Serial         string
 	Executor       string
@@ -457,6 +677,26 @@ type GrantSpec struct {
 	OwnerTransport TransportMode // optional; defaults to TransportAuto
 	OwnerSTUN      *bool         // optional; defaults to true
 	DeviceProps    map[string]string
+}
+
+func resolveGrantPlatformKind(platform, kind, serial string) (string, string, error) {
+	if platform == "" {
+		platform = tunnel.PlatformAndroid
+	}
+	if !tunnel.ValidPlatform(platform) {
+		return "", "", envelope.New(envelope.CodeInvalidInput, "unsupported grant platform")
+	}
+	if kind == "" && platform == tunnel.PlatformAndroid {
+		if strings.HasPrefix(serial, "emulator-") {
+			kind = tunnel.DeviceKindEmulator
+		} else {
+			kind = tunnel.DeviceKindPhysical
+		}
+	}
+	if !tunnel.ValidPlatformDeviceKind(platform, kind) {
+		return "", "", envelope.New(envelope.CodeInvalidInput, "invalid grant platform/device_kind pair")
+	}
+	return platform, kind, nil
 }
 
 // BuildSignedGrant mints fresh per-lend host signing key H and tunnel key Xh,
@@ -473,6 +713,20 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 	if spec.TTL < MinLeaseTTL || spec.TTL > MaxLeaseTTL || spec.TTL > time.Duration(req.TTLSec)*time.Second {
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "granted ttl %s exceeds requested ttl %ds", spec.TTL, req.TTLSec)
 	}
+	platform, deviceKind, err := resolveGrantPlatformKind(spec.Platform, spec.DeviceKind, spec.Serial)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !req.Platform.Matches(platform) {
+		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "granted platform does not match requested platform filter")
+	}
+	if !req.Kind.Matches(deviceKind) {
+		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "granted device_kind does not match requested kind filter")
+	}
+	if platform == tunnel.PlatformIOS && spec.WDAEligibility != "" && !hostcap.ValidWDAEligibility(spec.WDAEligibility) {
+		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "invalid iOS WDA eligibility value")
+	}
+	wdaEligible := platform == tunnel.PlatformAndroid || spec.WDAEligibility == hostcap.WDAEligible
 	effTransport, err := IntersectTransport(req.Transport, spec.OwnerTransport)
 	if err != nil {
 		return nil, nil, nil, err
@@ -482,7 +736,7 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		ownerSTUN = *spec.OwnerSTUN
 	}
 	effSTUN := IntersectSTUN(req.STUN, ownerSTUN)
-	caps, err := spec.Rights.Capabilities()
+	caps, err := spec.Rights.CapabilitiesFor(platform, wdaEligible, req.RequireScreen)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -524,9 +778,13 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		CallerDataPub:      req.CallerDataPub,
 		HostDataPub:        hostEphPriv.PublicKey().Bytes(),
 		HostPubKey:         hostPub,
+		Platform:           platform,
+		DeviceKind:         deviceKind,
 		Serial:             spec.Serial,
 		RightsVersion:      RightsVersion,
 		Rights:             spec.Rights,
+		AllowScreen:        caps.AllowScreen,
+		AllowScreenInput:   caps.AllowScreenInput,
 		LeaseID:            spec.LeaseID,
 		Fence:              spec.Fence,
 		ExpiresAtUnix:      expiresUnix,
@@ -538,20 +796,20 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 		return nil, nil, nil, err
 	}
 
-	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPub, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
+	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, platform, deviceKind, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPub, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
 }
 
 //go:noinline
 func signTicketGrant(
-	msgType, rid, brokerID, hostID, slot, serial, executor, leaseID string,
+	msgType, rid, brokerID, hostID, platform, deviceKind, slot, serial, executor, leaseID string,
 	fence uint64, rights Rights, caps tunnel.Capabilities,
 	hostPub ed25519.PublicKey, hostPriv ed25519.PrivateKey, hostEphPriv *ecdh.PrivateKey,
 	callerIDPub, callerDataPub, digest []byte, issuedUnix, expiresUnix int64, transportID uint64,
 	dataRouteID string, effTransport TransportMode, effSTUN bool, deviceProps map[string]string,
 ) (*Grant, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	tk := &tunnel.Ticket{
-		Platform:      tunnel.PlatformAndroid,
-		DeviceKind:    tunnel.DeviceKindPhysical,
+		Platform:      platform,
+		DeviceKind:    deviceKind,
 		LeaseID:       leaseID,
 		HostID:        hostID,
 		Slot:          slot,
@@ -674,6 +932,15 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 	if !grantedRights.IsSubsetOf(req.Rights) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket rights %q are not a subset of requested %q", grantedRights, req.Rights)
 	}
+	if !req.Platform.Matches(tk.Platform) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant platform does not match requested platform filter")
+	}
+	if !req.Kind.Matches(tk.DeviceKind) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant device_kind does not match requested kind filter")
+	}
+	if req.RequireScreen && (!tk.Capabilities.AllowScreen || !tk.Grants(tunnel.CapScreen)) {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant omits screen capability despite require_screen")
+	}
 	if tk.ExpiresAtUnix-tk.IssuedAtUnix > int64(req.TTLSec) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket TTL exceeds requested TTL")
 	}
@@ -697,9 +964,13 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 		CallerDataPub:      req.CallerDataPub,
 		HostDataPub:        tk.HostEphPubKey,
 		HostPubKey:         grant.HostPubKey,
+		Platform:           tk.Platform,
+		DeviceKind:         tk.DeviceKind,
 		Serial:             tk.Serial,
 		RightsVersion:      tk.RightsVersion,
 		Rights:             grantedRights,
+		AllowScreen:        tk.Capabilities.AllowScreen,
+		AllowScreenInput:   tk.Capabilities.AllowScreenInput,
 		LeaseID:            tk.LeaseID,
 		Fence:              tk.Fence,
 		ExpiresAtUnix:      tk.ExpiresAtUnix,

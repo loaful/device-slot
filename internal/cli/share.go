@@ -166,7 +166,7 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 	discover := func(dctx context.Context) ([]lend.DeviceOption, error) {
-		return discoverAndroidDeviceOptions(dctx, env, cfg, adbPort, true)
+		return discoverLendAndroidDevices(dctx, env, cfg, adbPort)
 	}
 	if in.Bool("dry-run") {
 		if len(cfg.ShareBrokers) > 0 {
@@ -202,19 +202,38 @@ func runShare(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if tid := found.EffectiveTransportID(); tid != req.TransportID {
 			return registry.Result{}, envelope.New(envelope.CodeSlotOffline, "Android device %s adb transport_id mismatch (want %d, got %d)", req.Serial, req.TransportID, tid)
 		}
-		if h, lerr := lock.AcquireIfExists(context.Background(), stateDir, lock.DefaultTimeout); lerr == nil {
-			defer h.Release()
+		h, lerr := lock.AcquireIfExists(context.Background(), stateDir, lock.DefaultTimeout)
+		if lerr != nil {
+			return registry.Result{}, lerr
 		}
+		defer h.Release()
+
 		now := env.Now().UTC()
-		if effCleanup, _ := store.ReadEffectiveCleanupPending(stateDir, now, mgr.Proc.Alive); effCleanup != nil {
-			if cp, parked := effCleanup[req.Serial]; parked {
-				return registry.Result{}, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", req.Serial, cp.Detail)
+		effCleanup, err := store.ReadEffectiveCleanupPending(stateDir, now, mgr.Proc.Alive)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		if cp, parked := effCleanup[req.Serial]; parked {
+			return registry.Result{}, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending (%s)", req.Serial, cp.Detail)
+		}
+		expScoped, err := store.ReadExpiredLiveScopedLeases(stateDir, now, mgr.Proc.Alive)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		for _, rec := range expScoped {
+			if rec.Serial == req.Serial {
+				return registry.Result{}, envelope.New(envelope.CodeResourceLocked, "slot %s expired scoped lease %s (fence %d) has not completed revocation barrier", req.Serial, rec.LeaseID, rec.Fence)
 			}
 		}
-		if live, _ := store.ReadAndReapLeases(stateDir, now, mgr.Proc.Alive, false); live != nil {
-			if cur, busy := live[req.Serial]; busy {
-				return registry.Result{}, envelope.New(envelope.CodeHeldByOther, "slot %s is currently leased by %s (lease %s, fence %d)", req.Serial, cur.Owner, cur.LeaseID, cur.Fence)
-			}
+		live, err := store.ReadAndReapLeases(stateDir, now, mgr.Proc.Alive, false)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		if cur, busy := live[req.Serial]; busy {
+			return registry.Result{}, envelope.New(envelope.CodeHeldByOther, "slot %s is currently leased by %s (lease %s, fence %d)", req.Serial, cur.Owner, cur.LeaseID, cur.Fence)
+		}
+		if blocked, _ := lend.CheckVirtualDeviceMutex(req.Serial, found.EffectiveDeviceKind(), live, effCleanup, expScoped); blocked {
+			return registry.Result{}, lend.VirtualMutexError()
 		}
 		return ok(map[string]any{
 			"serial":              req.Serial,

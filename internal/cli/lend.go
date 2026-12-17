@@ -20,17 +20,19 @@ import (
 	"github.com/loaful/device-slot/internal/adbadapter"
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 func lendGroup() registry.Group {
 	return registry.Group{
 		Name:    "lend",
-		Summary: "lend a local physical Android phone via click-to-lend invitations",
+		Summary: "lend a local Android or iOS device via click-to-lend invitations",
 	}
 }
 
@@ -85,7 +87,7 @@ func lendVerbs(program string) []*registry.Verb {
 				"reads the invitation link on stdin only (never in argv) and never logs or echoes the raw link or seed I",
 				"refuses any broker not explicitly configured via `lend setup --broker <url>` with zero DNS, dial, or redirects",
 				"requires interactive terminal consent (or --gui on macOS opening the ephemeral 127.0.0.1 lend page after TLS + Request verification); no flag, env var, or config key bypasses consent",
-				"lists only physical Android phones (no emulator-*, no iOS), shares pool.lock and monotonic fences with local leases, and exits cleanly with zero workers/listeners/sockets left",
+				"lists devices matching the caller's platform/kind filter (physical phones and virtual devices under the host-wide virtual-device mutex), shares pool.lock and monotonic fences with local leases, and exits cleanly with zero workers/listeners/sockets left",
 			},
 			Examples: []string{
 				program + " lend accept",
@@ -661,47 +663,29 @@ func resolveLendADBPath(env *registry.Env, client adb.Client, cfg lend.Config) (
 	return bin, "auto", nil
 }
 
-func discoverLendPhysicalAndroidDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
-	return discoverAndroidDeviceOptions(ctx, env, cfg, adbPort, false)
-}
-
-func discoverAndroidDeviceOptions(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string, includeEmulators bool) ([]lend.DeviceOption, error) {
+func discoverLendAndroidDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
 	client := lendADBClientFor(env)
-	adbPath, _, err := resolveLendADBPath(env, client, cfg)
+	disc := androidhost.Discoverer{
+		Client: client,
+		ResolveADBPath: func() (string, error) {
+			p, _, err := resolveLendADBPath(env, client, cfg)
+			return p, err
+		},
+		ADBPort: adbPort,
+	}
+	found, err := disc.Discover(ctx)
 	if err != nil {
 		return nil, err
 	}
-	devs, err := client.Devices(ctx, adbPath, adbPort)
-	if err != nil {
-		return nil, err
-	}
-	serials := make([]string, 0, len(devs))
-	for s := range devs {
-		if s == "" || (!includeEmulators && strings.HasPrefix(s, "emulator-")) {
-			continue
-		}
-		serials = append(serials, s)
-	}
-	sort.Strings(serials)
-	out := make([]lend.DeviceOption, 0, len(serials))
-	for _, s := range serials {
-		d := devs[s]
-		props := make(map[string]string, len(d.Props))
-		for k, v := range d.Props {
-			props[k] = v
-		}
-		devOpt := lend.DeviceOption{
-			Serial:  s,
-			State:   d.State,
-			Model:   props["model"],
-			Product: props["product"],
-			Device:  props["device"],
-			Props:   props,
-		}
-		devOpt.TransportID = devOpt.EffectiveTransportID()
-		out = append(out, devOpt)
+	out := make([]lend.DeviceOption, 0, len(found))
+	for _, d := range found {
+		out = append(out, lend.DeviceOptionFromDiscovered(d))
 	}
 	return out, nil
+}
+
+func discoverLendDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
+	return discoverLendAndroidDevices(ctx, env, cfg, adbPort)
 }
 
 func inspectLendADBHealth(ctx context.Context, env *registry.Env, stateDir string, cfg lend.Config, autoRecordedPath string) lendADBHealth {
@@ -718,7 +702,7 @@ func inspectLendADBHealth(ctx context.Context, env *registry.Env, stateDir strin
 		adbPort, perr := adb.Port(env.Getenv)
 		if perr != nil {
 			health.Error = perr.Error()
-		} else if devs, derr := discoverLendPhysicalAndroidDevices(ctx, env, cfg, adbPort); derr != nil {
+		} else if devs, derr := discoverLendAndroidDevices(ctx, env, cfg, adbPort); derr != nil {
 			health.Error = derr.Error()
 		} else {
 			health.Available = true
@@ -806,7 +790,7 @@ func textLendSetup(d any) string {
 		}
 	}
 	if o.ADB.Available {
-		fmt.Fprintf(&b, "  adb: ok (%s, %d physical Android phone(s))\n", o.ADB.ResolvedPath, len(o.ADB.Devices))
+		fmt.Fprintf(&b, "  adb: ok (%s, %d Android device(s))\n", o.ADB.ResolvedPath, len(o.ADB.Devices))
 		for _, dev := range o.ADB.Devices {
 			state := dev.State
 			if state == "unauthorized" {
@@ -1039,6 +1023,12 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 					"expires_at":     info.ExpiresAt.UTC().Format(time.RFC3339),
 					"control_socket": info.ControlSocket,
 				}
+				if info.Platform != "" {
+					ev["platform"] = info.Platform
+				}
+				if info.DeviceKind != "" {
+					ev["device_kind"] = info.DeviceKind
+				}
 				if info.Model != "" {
 					ev["model"] = info.Model
 				}
@@ -1065,7 +1055,9 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	ownerSTUN := cfg.EffectiveSTUN()
 	turnURI, turnCred := ownerTURNProviderFor(cfg)
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
-		HostDriver:        androidhost.Driver{},
+		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
+			tunnel.PlatformAndroid: androidhost.Driver{},
+		}},
 		StateDir:          stateDir,
 		ConfiguredBrokers: cfg.Brokers,
 		MaxTTL:            cfg.EffectiveMaxTTL(),
@@ -1076,7 +1068,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		TURNCredential:    turnCred,
 		Direct:            directProviderFor(env),
 		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
-			return discoverLendPhysicalAndroidDevices(dctx, env, cfg, adbPort)
+			return discoverLendDevices(dctx, env, cfg, adbPort)
 		},
 		DialUpstream:     lendUpstreamDialer(svc.upstreamDialer, adbPort),
 		StartControl:     startControl,
@@ -1180,6 +1172,8 @@ func textLendAccept(d any) string {
 
 type activeLendStatus struct {
 	LeaseID       string `json:"lease_id"`
+	Platform      string `json:"platform,omitempty"`
+	DeviceKind    string `json:"device_kind,omitempty"`
 	Serial        string `json:"serial"`
 	Model         string `json:"model,omitempty"`
 	Fence         uint64 `json:"fence"`
@@ -1255,6 +1249,8 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 		ctlSock, _ := store.ResolveLeaseControlSocket(stateDir, rec.LeaseID)
 		item := activeLendStatus{
 			LeaseID:       rec.LeaseID,
+			Platform:      rec.Platform,
+			DeviceKind:    rec.Kind,
 			Serial:        rec.Serial,
 			Fence:         rec.Fence,
 			StartedAt:     rec.CreatedAt,

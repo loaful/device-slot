@@ -200,13 +200,25 @@ func TestRunShareTransportIDMismatchAndWrongCallerKeyRejected(t *testing.T) {
 		t.Fatalf("fence file should not exist after rejected transport_id, err=%v", err)
 	}
 
-	// 2. Human lend picker MUST still exclude emulator-*.
-	filtered := lend.FilterAndAnnotateDevices(context.Background(), stateDir, []lend.DeviceOption{
+	// 2. Human lend picker admits both emulator-* and physical devices under
+	// default filters, and excludes emulator-* only when KindFilterPhysical is
+	// requested (v1.0.0 spec §1.5, §2.2).
+	all := lend.FilterAndAnnotateDevices(context.Background(), stateDir, []lend.DeviceOption{
 		{Serial: "emulator-5554", State: "device", TransportID: 9},
 		{Serial: "USB-PHYS-1", State: "device", TransportID: 10},
 	}, time.Now(), nil)
-	if len(filtered) != 1 || filtered[0].Serial != "USB-PHYS-1" {
-		t.Fatalf("human lend picker must exclude emulator-*, got %+v", filtered)
+	if len(all) != 2 || all[0].DeviceKind != "emulator" || all[1].DeviceKind != "physical" {
+		t.Fatalf("default lend picker should include both emulator and physical, got %+v", all)
+	}
+	physOnly, ferr := lend.FilterAndAnnotateDevicesForFilter(context.Background(), stateDir, []lend.DeviceOption{
+		{Serial: "emulator-5554", State: "device", TransportID: 9},
+		{Serial: "USB-PHYS-1", State: "device", TransportID: 10},
+	}, lend.PlatformFilterAll, lend.KindFilterPhysical, time.Now(), nil)
+	if ferr != nil {
+		t.Fatalf("FilterAndAnnotateDevicesForFilter: %v", ferr)
+	}
+	if len(physOnly) != 1 || physOnly[0].Serial != "USB-PHYS-1" {
+		t.Fatalf("physical-filtered lend picker must exclude emulator-*, got %+v", physOnly)
 	}
 
 	// 3. Matching transport_id succeeds, emits signed Ticket, and rejects an

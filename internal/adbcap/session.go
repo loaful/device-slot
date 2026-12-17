@@ -324,7 +324,7 @@ func ServeHostSessionWithOptions(bridge *adbbridge.HostBridge, transport tunnel.
 	if granted == nil {
 		// No ticket predicate (direct ServeHostSession use): grant what
 		// a ticket for this bridge's policy would (tunnel.GrantedCaps).
-		caps := tunnel.GrantedCaps(tunnel.Capabilities{Profile: tunnel.Profile(bridge.LeaseInfo().Profile), AllowScreen: opts.AllowScreen})
+		caps := tunnel.GrantedCaps(tunnel.PlatformAndroid, tunnel.Capabilities{Profile: tunnel.Profile(bridge.LeaseInfo().Profile), AllowScreen: opts.AllowScreen})
 		granted = func(c tunnel.CapID) bool {
 			for _, g := range caps {
 				if g == c {

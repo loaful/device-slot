@@ -24,6 +24,10 @@ type AuditEntry struct {
 	TrustMode               string   `json:"trust_mode,omitempty"`
 	Audience                string   `json:"audience,omitempty"`
 	Slot                    string   `json:"slot,omitempty"`
+	Platform                string   `json:"platform,omitempty"`
+	DeviceKind              string   `json:"device_kind,omitempty"`
+	Codec                   string   `json:"codec,omitempty"`
+	WDA                     string   `json:"wda,omitempty"`
 	LeaseID                 string   `json:"lease_id,omitempty"`
 	Fence                   uint64   `json:"fence,omitempty"`
 	Profile                 string   `json:"profile,omitempty"`

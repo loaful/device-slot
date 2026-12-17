@@ -59,6 +59,8 @@
       consentInfo: function (hhmm) {
         return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前读取这部手机的设备状态与固定型号、SDK 属性（只读，不能查看屏幕或运行 ADB shell）。";
       },
+      virtualDebugNoticeEmulator: "注意：Virtual device can reach this Mac's loopback services under Debug rights。",
+      virtualDebugNoticeSimulator: "注意：Debug rights let the borrower run programs on this Mac as you。",
       btnRefresh: "重新检查",
       btnRefreshing: "正在检查…",
       btnCancel: "取消",
@@ -117,6 +119,7 @@
         return "占用中：" + (reason || "当前已借出");
       },
       deviceReady: "就绪",
+      deviceReadyBoot: "就绪（授权后自动启动）",
       deviceUnauthorized: "未授权：请在手机上确认 USB 调试授权弹窗，再点击“重新检查”",
       deviceOffline: "离线：请检查 USB 连接线或重新插拔手机",
       deviceUnavailable: "不可用",
@@ -341,6 +344,8 @@
       consentInfo: function (hhmm) {
         return "Anyone using the caller's computer account can read device state and fixed model/SDK properties on this phone until " + hhmm + " (read-only; no screen or ADB shell).";
       },
+      virtualDebugNoticeEmulator: "Virtual device can reach this Mac's loopback services under Debug rights.",
+      virtualDebugNoticeSimulator: "Debug rights let the borrower run programs on this Mac as you.",
       btnRefresh: "Check Again",
       btnRefreshing: "Checking…",
       btnCancel: "Cancel",
@@ -399,6 +404,7 @@
         return "busy: " + (reason || "currently leased");
       },
       deviceReady: "ready",
+      deviceReadyBoot: "ready (boots on grant)",
       deviceUnauthorized: "unauthorized: accept the USB debugging prompt on the phone, then click Check Again",
       deviceOffline: "offline: check USB cable or reconnect the phone",
       deviceUnavailable: "unavailable",
@@ -1341,6 +1347,24 @@
     return c.consentInfo(hhmm);
   }
 
+  function selectedDeviceOf(st) {
+    var devices = (st && st.devices) || [];
+    for (var i = 0; i < devices.length; i++) {
+      var d = devices[i];
+      if (d.ready && d.serial === selectedSerial && d.selection_token === selectedToken) {
+        return d;
+      }
+    }
+    return null;
+  }
+
+  function formatVirtualDebugNotice(c, dev, rights) {
+    if (!dev || rights !== "debug") return "";
+    if (dev.kind === "simulator") return c.virtualDebugNoticeSimulator;
+    if (dev.kind === "emulator") return c.virtualDebugNoticeEmulator;
+    return "";
+  }
+
   function updateConsentAndGrantButton(st) {
     var c = copy();
     var deadlineUnix = (st.now_unix || Math.floor(Date.now() / 1000)) + (st.effective_ttl_sec || 0);
@@ -1348,7 +1372,9 @@
 
     var consentText = byId("consent-text");
     if (consentText) {
-      consentText.textContent = formatConsent(c, st.requested_rights, hhmm);
+      var msg = formatConsent(c, st.requested_rights, hhmm);
+      var vnotice = formatVirtualDebugNotice(c, selectedDeviceOf(st), st.requested_rights);
+      consentText.textContent = vnotice ? (msg + " " + vnotice) : msg;
     }
     var kaDesc = byId("keep-awake-desc");
     if (kaDesc) {
@@ -1458,9 +1484,12 @@
       detail.className = "device-detail";
       if (d.busy) {
         detail.textContent = c.deviceBusy(d.busy_reason);
-      } else if (d.state === "device") {
+      } else if (d.state === "device" || d.state === "booted") {
         detail.className += " device-ready";
         detail.textContent = c.deviceReady;
+      } else if (d.state === "shutdown" && d.requires_boot) {
+        detail.className += " device-ready";
+        detail.textContent = c.deviceReadyBoot;
       } else if (d.state === "unauthorized") {
         detail.className += " device-warn";
         detail.textContent = c.deviceUnauthorized;

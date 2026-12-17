@@ -44,6 +44,8 @@ type guiLendSession struct {
 
 	mu              sync.Mutex
 	uiSrv           *lendui.Server
+	platformFilter  lend.PlatformFilter
+	kindFilter      lend.KindFilter
 	openErr         error
 	stopHook        func(context.Context) error
 	keepAwakeChosen bool
@@ -80,11 +82,14 @@ func newGUILendSession(
 }
 
 func (g *guiLendSession) refreshDevices(rctx context.Context) ([]lend.DeviceOption, error) {
-	devs, derr := discoverLendPhysicalAndroidDevices(rctx, g.env, g.cfg, g.adbPort)
+	devs, derr := discoverLendDevices(rctx, g.env, g.cfg, g.adbPort)
 	if derr != nil {
 		return nil, derr
 	}
-	return lend.FilterAndAnnotateDevices(rctx, g.stateDir, devs, g.env.Now(), g.pidAlive), nil
+	g.mu.Lock()
+	pf, kf := g.platformFilter, g.kindFilter
+	g.mu.Unlock()
+	return lend.FilterAndAnnotateDevicesForFilter(rctx, g.stateDir, devs, pf, kf, g.env.Now(), g.pidAlive)
 }
 
 func (g *guiLendSession) handleCancelConnecting() {
@@ -184,6 +189,8 @@ func (g *guiLendSession) onRIDLocked(ctx context.Context, rid string) (func(), e
 // nothing.
 func (g *guiLendSession) Present(ctx context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
 	g.mu.Lock()
+	g.platformFilter = prompt.PlatformFilter
+	g.kindFilter = prompt.KindFilter
 	srv := g.uiSrv
 	g.mu.Unlock()
 

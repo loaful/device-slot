@@ -52,24 +52,54 @@ const (
 // v0.9.0 spec §4).
 const TicketVersion = 2
 
-// Platform and DeviceKind bind the device class a ticket authorizes. v0.9.0
-// ships Android physical devices only; every other value fails closed.
+// Platform and DeviceKind bind the device class a ticket authorizes (v1.0.0
+// spec §1.2, §2.3). Closed vocabularies: any value outside these sets or any
+// cross-platform pairing fails closed.
 const (
-	PlatformAndroid    = "android"
-	DeviceKindPhysical = "physical"
+	PlatformAndroid = "android"
+	PlatformIOS     = "ios"
+
+	DeviceKindPhysical  = "physical"
+	DeviceKindEmulator  = "emulator"
+	DeviceKindSimulator = "simulator"
 )
+
+// ValidPlatform reports whether p is in the closed platform vocabulary.
+func ValidPlatform(p string) bool {
+	return p == PlatformAndroid || p == PlatformIOS
+}
+
+// ValidDeviceKind reports whether k is in the closed wire device_kind vocabulary.
+func ValidDeviceKind(k string) bool {
+	return k == DeviceKindPhysical || k == DeviceKindEmulator || k == DeviceKindSimulator
+}
+
+// ValidPlatformDeviceKind reports whether (platform, kind) is an allowed pair:
+// android/{physical,emulator} or ios/{physical,simulator}.
+func ValidPlatformDeviceKind(platform, kind string) bool {
+	switch platform {
+	case PlatformAndroid:
+		return kind == DeviceKindPhysical || kind == DeviceKindEmulator
+	case PlatformIOS:
+		return kind == DeviceKindPhysical || kind == DeviceKindSimulator
+	default:
+		return false
+	}
+}
 
 // CapID names one Layer 3 capability a ticket can grant. The set is closed:
 // a ticket naming any other id fails verification, and a stream naming a
 // capability its ticket does not grant is refused before any driver sees it
-// (default-deny, v0.9.0 spec §4).
+// (default-deny, v0.9.0 spec §4, v1.0.0 spec §1.2).
 type CapID string
 
 const (
 	// CapInfo serves read-only device state (features, fixed properties).
 	CapInfo CapID = "cap/info"
-	// CapADB serves ADB device services under the ticket's profile policy.
+	// CapADB serves ADB device services under the ticket's profile policy (Android).
 	CapADB CapID = "cap/adb"
+	// CapIOS serves iOS device operations under the ticket's profile policy (iOS).
+	CapIOS CapID = "cap/ios"
 	// CapScreen serves screen video and, when granted, screen input.
 	CapScreen CapID = "cap/screen"
 )
@@ -77,20 +107,27 @@ const (
 // ValidCapID reports whether c is in the closed capability set.
 func ValidCapID(c CapID) bool {
 	switch c {
-	case CapInfo, CapADB, CapScreen:
+	case CapInfo, CapADB, CapIOS, CapScreen:
 		return true
 	}
 	return false
 }
 
-// GrantedCaps derives the capability set a ticket grants from its effective
-// Capabilities: cap/info always, cap/adb for the full and h5 profiles (info
-// rights reach fixed properties through cap/info), and cap/screen when screen
-// video is allowed. The result is sorted.
-func GrantedCaps(c Capabilities) []CapID {
+// GrantedCaps derives the capability set a ticket grants from its platform and
+// effective Capabilities (v1.0.0 spec §2.3): cap/info always; cap/adb on
+// Android for full/h5 profiles; cap/ios on iOS for full profile; and cap/screen
+// when screen video is allowed. The result is sorted.
+func GrantedCaps(platform string, c Capabilities) []CapID {
 	out := []CapID{CapInfo}
-	if c.Profile == ProfileFull || c.Profile == ProfileH5 {
-		out = append(out, CapADB)
+	switch platform {
+	case PlatformAndroid:
+		if c.Profile == ProfileFull || c.Profile == ProfileH5 {
+			out = append(out, CapADB)
+		}
+	case PlatformIOS:
+		if c.Profile == ProfileFull {
+			out = append(out, CapIOS)
+		}
 	}
 	if c.AllowScreen {
 		out = append(out, CapScreen)
@@ -203,7 +240,7 @@ func SignTicket(t *Ticket, hostPriv ed25519.PrivateKey) error {
 	}
 	t.Version = TicketVersion
 	t.HostPubKey = append([]byte(nil), hostPriv.Public().(ed25519.PublicKey)...)
-	t.Caps = GrantedCaps(t.Capabilities)
+	t.Caps = GrantedCaps(t.Platform, t.Capabilities)
 	if err := validateTicketFields(t); err != nil {
 		return err
 	}
@@ -256,13 +293,16 @@ func VerifyTicketSelfSigned(t *Ticket, now time.Time) error {
 }
 
 func validateTicketFields(t *Ticket) error {
-	if t.Platform != PlatformAndroid {
+	if !ValidPlatform(t.Platform) {
 		return envelope.New(envelope.CodeTicketInvalid, "unsupported ticket platform")
 	}
-	if t.DeviceKind != DeviceKindPhysical {
+	if !ValidDeviceKind(t.DeviceKind) {
 		return envelope.New(envelope.CodeTicketInvalid, "unsupported ticket device kind")
 	}
-	want := GrantedCaps(t.Capabilities)
+	if !ValidPlatformDeviceKind(t.Platform, t.DeviceKind) {
+		return envelope.New(envelope.CodeTicketInvalid, "incompatible ticket platform and device kind")
+	}
+	want := GrantedCaps(t.Platform, t.Capabilities)
 	if len(t.Caps) != len(want) {
 		return envelope.New(envelope.CodeTicketInvalid, "ticket caps do not match its capabilities")
 	}
@@ -330,8 +370,21 @@ func validateTicketFields(t *Ticket) error {
 		}
 		switch t.Rights {
 		case LendRightsDebug:
-			if t.Capabilities.Profile != ProfileFull || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
-				return envelope.New(envelope.CodeTicketInvalid, "debug lend ticket requires full profile with screen video and input")
+			if t.Capabilities.Profile != ProfileFull {
+				return envelope.New(envelope.CodeTicketInvalid, "debug lend ticket requires full profile")
+			}
+			switch t.Platform {
+			case PlatformAndroid:
+				if !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
+					return envelope.New(envelope.CodeTicketInvalid, "android debug lend ticket requires screen video and input")
+				}
+			case PlatformIOS:
+				// v1.0.0 spec §2.3: iOS debug allows either screen+input (WDA
+				// eligible) or CLI-only without screen (WDA not eligible);
+				// screen without input is invalid.
+				if t.Capabilities.AllowScreen != t.Capabilities.AllowScreenInput {
+					return envelope.New(envelope.CodeTicketInvalid, "ios debug lend ticket requires both screen video and input or neither")
+				}
 			}
 		case LendRightsInteract:
 			if t.Capabilities.Profile != ProfileScreen || !t.Capabilities.AllowScreen || !t.Capabilities.AllowScreenInput {
@@ -367,8 +420,14 @@ func validateTicketFields(t *Ticket) error {
 	if t.TrustMode == "" {
 		return envelope.New(envelope.CodeTicketInvalid, "empty trust_mode in ticket")
 	}
-	if !isLendTicket && t.Capabilities.Profile != ProfileFull && t.Capabilities.Profile != ProfileH5 {
-		return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile in ticket")
+	if !isLendTicket {
+		if t.Platform == PlatformIOS {
+			if t.Capabilities.Profile != ProfileFull {
+				return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile in ios ticket")
+			}
+		} else if t.Capabilities.Profile != ProfileFull && t.Capabilities.Profile != ProfileH5 {
+			return envelope.New(envelope.CodeTicketInvalid, "invalid capability profile in ticket")
+		}
 	}
 	if len(t.HostPubKey) != ed25519.PublicKeySize {
 		return envelope.New(envelope.CodeTicketInvalid, "invalid host_pub length %d", len(t.HostPubKey))
