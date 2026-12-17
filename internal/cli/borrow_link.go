@@ -225,6 +225,11 @@ func (t *governorTally) summary() *borrowGovernorSummary {
 	return &borrowGovernorSummary{Switched: maps.Clone(t.switched), Refused: maps.Clone(t.refused), Deferred: t.deferred}
 }
 
+// governorStopBound bounds how long a lease's end waits for the governor to
+// return: a Switch in flight runs under its 5 s commit bound, which the
+// cancel ends at once.
+const governorStopBound = 6 * time.Second
+
 // startCallerGovernor runs the Caller's governor over l for the lease.
 func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.TransportMode, haveDirect bool, in callerGovernorInputs) <-chan session.GovernorReport {
 	out := make(chan session.GovernorReport, 1)
