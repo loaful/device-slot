@@ -14,6 +14,7 @@
 //   TAPS      number of taps (default 30)
 //   TAP_MS    milliseconds between taps (default 1000)
 //   TIMEOUT_MS  per-tap marker timeout; a timeout is a miss (default 5000)
+//   HEADLESS  1 runs Chromium headless (the smoke check; a field run watches)
 import { chromium } from "playwright";
 
 const env = process.env;
@@ -27,7 +28,7 @@ const taps = Number(env.TAPS ?? 30);
 const tapMs = Number(env.TAP_MS ?? 1000);
 const timeoutMs = Number(env.TIMEOUT_MS ?? 5000);
 
-const browser = await chromium.launch({ headless: false });
+const browser = await chromium.launch({ headless: env.HEADLESS === "1" });
 const page = await browser.newPage();
 await page.addInitScript(() => {
   window.__dsScreenProbes = true;
