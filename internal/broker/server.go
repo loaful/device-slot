@@ -54,6 +54,34 @@ type Observer interface {
 	OnDataFrame(leaseID, channel, direction string, raw []byte) (out []byte, drop bool)
 }
 
+// ChannelEvent is one /v1/data channel lifecycle step a ChannelObserver sees.
+type ChannelEvent string
+
+const (
+	ChannelPending      ChannelEvent = "pending"       // a first peer reserved the channel
+	ChannelPendingGone  ChannelEvent = "pending_gone"  // a reserved first peer stopped waiting (paired or not)
+	ChannelPaired       ChannelEvent = "paired"        // the second peer completed the splice
+	ChannelClosed       ChannelEvent = "closed"        // a paired splice ended
+	ChannelRejected429  ChannelEvent = "rejected_429"  // refused before the upgrade (active channel limit)
+	ChannelRejected1013 ChannelEvent = "rejected_1013" // closed 1013 (pending or active channel limit)
+	ChannelRejected1008 ChannelEvent = "rejected_1008" // closed 1008 (duplicate role or third socket)
+)
+
+// ChannelObserver is optionally implemented by an Observer to see the
+// /v1/data channel lifecycle (spec §14 meter: pending and paired peaks,
+// including stale sockets, and 429/1013/1008 counts). Production servers
+// leave Observer nil.
+type ChannelObserver interface {
+	OnDataChannel(leaseID, channel string, ev ChannelEvent)
+}
+
+// noteChannel reports ev to the Observer when it is a ChannelObserver.
+func (s *Server) noteChannel(leaseID, channel string, ev ChannelEvent) {
+	if o, ok := s.cfg.Observer.(ChannelObserver); ok {
+		o.OnDataChannel(leaseID, channel, ev)
+	}
+}
+
 // Config configures a routing-only broker Server.
 type Config struct {
 	BrokerID          string
@@ -413,6 +441,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if int(s.activeSplic.Load()) >= s.cfg.MaxActiveChannels {
+		s.noteChannel(leaseID, channel, ChannelRejected429)
 		writeJSONResp(w, http.StatusTooManyRequests, map[string]any{"ok": false, "code": string(envelope.CodeResourceLocked), "error": "broker active data channel limit reached"})
 		return
 	}
@@ -443,6 +472,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 	if !exists {
 		if len(s.pendingData) >= s.cfg.MaxPendingRend {
 			s.mu.Unlock()
+			s.noteChannel(leaseID, channel, ChannelRejected1013)
 			_ = ws.Close(websocket.StatusTryAgainLater, "broker pending rendezvous limit reached")
 			return
 		}
@@ -457,13 +487,16 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		}
 		s.pendingData[key] = pc
 		s.mu.Unlock()
+		s.noteChannel(leaseID, channel, ChannelPending)
 
 		// First peer waits for its partner to arrive, bounded by RendezvousTimeout.
 		timer := time.NewTimer(s.cfg.RendezvousTimeout)
 		select {
 		case <-pc.ready:
 			timer.Stop()
+			s.noteChannel(leaseID, channel, ChannelPendingGone)
 		case <-timer.C:
+			s.noteChannel(leaseID, channel, ChannelPendingGone)
 			s.mu.Lock()
 			if s.pendingData[key] == pc {
 				delete(s.pendingData, key)
@@ -473,6 +506,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.closeCh:
 			timer.Stop()
+			s.noteChannel(leaseID, channel, ChannelPendingGone)
 			s.mu.Lock()
 			if s.pendingData[key] == pc {
 				delete(s.pendingData, key)
@@ -481,6 +515,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ctx.Done():
 			timer.Stop()
+			s.noteChannel(leaseID, channel, ChannelPendingGone)
 			s.mu.Lock()
 			if s.pendingData[key] == pc {
 				delete(s.pendingData, key)
@@ -504,6 +539,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 	if role == relayproto.RoleHost {
 		if pc.hostWS != nil || pc.callerWS == nil {
 			s.mu.Unlock()
+			s.noteChannel(leaseID, channel, ChannelRejected1008)
 			_ = ws.Close(websocket.StatusPolicyViolation, "data channel already has this peer")
 			return
 		}
@@ -512,6 +548,7 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if pc.callerWS != nil || pc.hostWS == nil {
 			s.mu.Unlock()
+			s.noteChannel(leaseID, channel, ChannelRejected1008)
 			_ = ws.Close(websocket.StatusPolicyViolation, "data channel already has this peer")
 			return
 		}
@@ -524,11 +561,14 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		close(pc.done)
 		close(pc.ready)
 		s.mu.Unlock()
+		s.noteChannel(leaseID, channel, ChannelRejected1013)
 		_ = ws.Close(websocket.StatusTryAgainLater, "broker active data channel limit reached")
 		return
 	}
 	close(pc.ready)
 	s.mu.Unlock()
+	s.noteChannel(leaseID, channel, ChannelPaired)
+	defer s.noteChannel(leaseID, channel, ChannelClosed)
 
 	defer s.activeSplic.Add(-1)
 	defer close(pc.done)

@@ -103,13 +103,6 @@ func hxWireDirs(r hxResult, cl string) string {
 func hxWireLine(r hxResult) string {
 	msgs, bytes := hxWireRates(r)
 	g := hxGrant.Seconds()
-	c, v, d := msgs["c"], msgs["v"], msgs["d"]
-	// ScreenBudget charges video records, screen credits and input/acks:
-	// v plus c without the liveness frames and the screen_tx notes (an
-	// estimate; c's classes are end-to-end encrypted, so they are not told
-	// apart on the wire, and screen_tx runs at its 4 Hz cap while video
-	// flows at 20 fps).
-	sb := v + max(c-hxLivenessFPS-hxScreenTxFPS, 0)
 	other := []string{}
 	for cl, m := range msgs {
 		if cl != "c" && cl != "v" && cl != "d" && m > 0 {
@@ -117,51 +110,126 @@ func hxWireLine(r hxResult) string {
 		}
 	}
 	sort.Strings(other)
-	return fmt.Sprintf("| %s | %s | %.1f | %d | %.2f (%s) | %.2f | %.2f | %s | %.0f (%.0f%%) | %.0f (%.0f%%) | %.1f | %.0f (%.0f%%) | %s | %s |",
-		r.Scenario, orDash(r.Path), r.WireWindowDur.Seconds(), r.Moves,
-		c, hxWireDirs(r, "c"), v, d, orDash(strings.Join(other, ", ")),
-		c*g, 100*c*g/hxChannelCap, v*g, 100*v*g/hxChannelCap,
-		bytes["v"]*g/(1<<20), sb*g, 100*sb*g/float64(tunnel.DefaultRelayScreenMaxFrames),
-		hxWireCapMinutes(c), hxWireLasts(sb, float64(tunnel.DefaultRelayScreenMaxFrames)))
-}
-
-// hxWireCapMinutes is how long a channel at msgs/s lasts before the
-// 200,000-frame channel cap ("2 h" when it outlasts the grant).
-func hxWireCapMinutes(perSec float64) string { return hxWireLasts(perSec, hxChannelCap) }
-
-// hxWireLasts is how long a budget of capFrames lasts at perSec ("2 h
-// (grant)" when it outlasts the grant).
-func hxWireLasts(perSec, capFrames float64) string {
-	if perSec <= 0 || perSec*hxGrant.Seconds() <= capFrames {
-		return "2 h (grant)"
+	proj := func(cl string) string {
+		return fmt.Sprintf("%.0f (%.0f%%) / %.0f MiB (%.0f%%)", msgs[cl]*g, 100*msgs[cl]*g/hxChannelCap,
+			bytes[cl]*g/(1<<20), 100*bytes[cl]*g/hxChannelByteCap)
 	}
-	return fmt.Sprintf("%.0f min", capFrames/perSec/60)
+	var sbF, sbB float64
+	if d := r.OwnerScreen.Dur.Seconds(); d > 0 {
+		sbF, sbB = float64(r.OwnerScreen.Frames)/d, float64(r.OwnerScreen.Bytes)/d
+	}
+	maxF, maxB := float64(tunnel.DefaultRelayScreenMaxFrames), float64(tunnel.DefaultRelayScreenMaxBytes)
+	return fmt.Sprintf("| %s | %s | %.1f | %d / %d | %.2f (%s) | %.2f | %.2f | %s | %s | %s | %s | %.1f / %.1f KiB | %.0f (%.0f%%) / %.0f MiB (%.0f%%) | %s | %s |",
+		r.Scenario, orDash(r.Path), r.WireWindowDur.Seconds(), r.TapsSent, r.Moves,
+		msgs["c"], hxWireDirs(r, "c"), msgs["v"], msgs["d"], orDash(strings.Join(other, ", ")),
+		proj("c"), proj("v"),
+		hxWireLasts(msgs["c"], hxChannelCap, bytes["c"], hxChannelByteCap)+" / "+hxWireLasts(msgs["v"], hxChannelCap, bytes["v"], hxChannelByteCap),
+		sbF, sbB/1024, sbF*g, 100*sbF*g/maxF, sbB*g/(1<<20), 100*sbB*g/maxB,
+		hxWireLasts(sbF, maxF, sbB, maxB), r.Channels)
 }
 
-// hxWireProblems gates a wire meter row against spec §14's structure:
-// steady relay uses only the c, d and v channels; video runs at the frame
-// rate; and c carries at most liveness, the credit cadence, screen_tx and
-// the row's input with its acks (a tap is DOWN+UP and an ack each; a drag
-// is <= 20 Hz MOVEs plus <= one cumulative ack per credit tick), within 10%.
-func hxWireProblems(row string, r hxResult) []string {
+// hxChannelProblems gates a run's broker channel lifecycle on spec §14:
+// at most maxPaired paired splices per lease (3 steady relay, 6 during a
+// make-before-break overlap), at most maxPending reserved-but-unpaired
+// sockets (3 in a recovery, 6 nested), none pending past the 20 s
+// rendezvous bound, and no 429/1013 refusals (the harness broker's limits
+// are far above one lease, so a refusal is a leak). A 1008 is the ladder
+// telling a refusal from a closed pairing and is reported, not gated.
+func hxChannelProblems(row string, l hxChannelLife, maxPending, maxPaired int) []string {
 	var out []string
-	msgs, _ := hxWireRates(r)
-	for cl, m := range msgs {
-		if cl != "c" && cl != "d" && cl != "v" && m > 0 {
-			out = append(out, fmt.Sprintf("%s: channel class %s carried %.2f msgs/s on a steady relay lease (want only c, d, v)", row, cl, m))
-		}
+	if l.PairedPeak > maxPaired {
+		out = append(out, fmt.Sprintf("%s: %d paired broker channels at once, want <= %d", row, l.PairedPeak, maxPaired))
 	}
-	if v := msgs["v"]; v > 20*1.05 {
-		out = append(out, fmt.Sprintf("%s: v %.2f msgs/s over 20 fps", row, v))
+	if l.PendingPeak > maxPending {
+		out = append(out, fmt.Sprintf("%s: %d pending broker channels at once, want <= %d", row, l.PendingPeak, maxPending))
 	}
-	input := map[string]float64{"W1view": 0, "W1tap": 4, "W1drag": 20 + hxCreditFPS}[row]
-	if want := (hxLivenessFPS + hxCreditFPS + hxScreenTxFPS + input) * 1.1; msgs["c"] > want {
-		out = append(out, fmt.Sprintf("%s: c %.2f msgs/s over the spec §14 structure (%.2f)", row, msgs["c"], want))
+	if l.PendingMax > 20*time.Second+time.Second {
+		out = append(out, fmt.Sprintf("%s: a broker channel pending %s, want <= 20 s", row, hxMS(l.PendingMax)))
+	}
+	if l.R429+l.R1013 > 0 {
+		out = append(out, fmt.Sprintf("%s: broker refused %d (429) / %d (1013) channels", row, l.R429, l.R1013))
 	}
 	return out
 }
 
-const hxWireHeader = "| row | path | window_s | moves | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h (% cap) | v per 2 h (% cap) | v MiB per 2 h | ScreenBudget per 2 h (% of 200k) | c lasts | ScreenBudget lasts |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+// hxWireLasts is how long a budget of capFrames and capBytes lasts at
+// perSec frames and bytesPerSec, whichever runs out first ("2 h (grant)"
+// when both outlast the grant).
+func hxWireLasts(perSec, capFrames, bytesPerSec, capBytes float64) string {
+	g := hxGrant.Seconds()
+	until := g
+	if perSec > 0 {
+		until = min(until, capFrames/perSec)
+	}
+	if bytesPerSec > 0 {
+		until = min(until, capBytes/bytesPerSec)
+	}
+	if until >= g {
+		return "2 h (grant)"
+	}
+	return fmt.Sprintf("%.0f min", until/60)
+}
+
+// hxWireChannels counts the distinct relay channel IDs of class cl that
+// carried messages in the window.
+func hxWireChannels(r hxResult, cl string) int {
+	ids := map[string]bool{}
+	for k, v := range r.WireWindow {
+		ch, _, _ := strings.Cut(k, "|")
+		if hxWireClass(ch) == cl && v.Msgs > 0 {
+			ids[ch] = true
+		}
+	}
+	return len(ids)
+}
+
+// hxWireProblems gates a wire meter row against spec §14's structure:
+// the full window was observed under the row's offered load (taps every
+// second, a 30 Hz drag) with video at the frame rate; a steady relay lease
+// uses one c, at most one d and one v channel and nothing else; and c
+// carries at most liveness, the credit cadence, screen_tx and the row's
+// input with its acks (a tap is DOWN+UP and an ack each; a drag is <= 20 Hz
+// MOVEs plus <= one cumulative ack per credit tick), within 10%.
+func hxWireProblems(row string, r hxResult, window time.Duration) []string {
+	var out []string
+	errf := func(f string, a ...any) { out = append(out, fmt.Sprintf(row+": "+f, a...)) }
+	if r.WireWindowDur < window*9/10 {
+		errf("wire window %s of %s observed", hxMS(r.WireWindowDur), hxMS(window))
+		return out
+	}
+	msgs, _ := hxWireRates(r)
+	if v := msgs["v"]; v < 20*0.95 || v > 20*1.05 {
+		errf("v %.2f msgs/s, want the 20 fps stream", v)
+	}
+	sec := r.WireWindowDur.Seconds()
+	switch row {
+	case "W1tap":
+		if float64(r.TapsSent) < 0.9*sec {
+			errf("%d taps sent in %.0f s, want one per second", r.TapsSent, sec)
+		}
+	case "W1drag":
+		if float64(r.Moves) < 0.8*30*sec {
+			errf("%d moves sent in %.0f s, want a 30 Hz drag", r.Moves, sec)
+		}
+	}
+	for cl, m := range msgs {
+		if cl != "c" && cl != "d" && cl != "v" && m > 0 {
+			errf("channel class %s carried %.2f msgs/s on a steady relay lease (want only c, d, v)", cl, m)
+		}
+	}
+	for cl, want := range map[string][2]int{"c": {1, 1}, "d": {0, 1}, "v": {1, 1}} {
+		if n := hxWireChannels(r, cl); n < want[0] || n > want[1] {
+			errf("%d distinct %s channels in the window, want %d..%d", n, cl, want[0], want[1])
+		}
+	}
+	input := map[string]float64{"W1view": 0, "W1tap": 4, "W1drag": 20 + hxCreditFPS}[row]
+	if want := (hxLivenessFPS + hxCreditFPS + hxScreenTxFPS + input) * 1.1; msgs["c"] > want {
+		errf("c %.2f msgs/s over the spec §14 structure (%.2f)", msgs["c"], want)
+	}
+	return out
+}
+
+const hxWireHeader = "| row | path | window_s | taps / moves sent | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | v per 2 h: frames / MiB | c / v channel lasts | ScreenBudget charged (Host, whole lease): frames/s / KiB/s | ScreenBudget per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | ScreenBudget lasts | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 
 // TestHarnessWireMeterRows measures the relay wire per channel (spec §14).
 func TestHarnessWireMeterRows(t *testing.T) {
@@ -174,7 +242,7 @@ func TestHarnessWireMeterRows(t *testing.T) {
 				if !r.Committed || r.Path != string(tunnel.PathRelay) {
 					t.Errorf("%s: committed %t on %q, want relay", row, r.Committed, r.Path)
 				}
-				for _, p := range hxWireProblems(row, r) {
+				for _, p := range append(hxWireProblems(row, r, hxWireScenario(row, 0).Window), hxChannelProblems(row, r.Channels, 3, 3)...) {
 					t.Error(p)
 				}
 			}
@@ -182,26 +250,62 @@ func TestHarnessWireMeterRows(t *testing.T) {
 	}
 }
 
-// The wire gate fails a drag that is not paced and acked cumulatively
-// (30 Hz MOVEs with one ack each) and a steady lease that opens a fourth
-// channel class.
-func TestHarnessWireGateFailsAnUnpacedDragAndAStrayChannel(t *testing.T) {
-	win := func(c, extra int64) hxResult {
-		r := hxResult{WireWindowDur: 10 * time.Second, WireWindow: map[string]hxWireCount{
+// The wire gate fails an unmeasured or short window, a lease whose screen
+// never streamed, an absent offered load, a drag that is not paced and
+// acked cumulatively (30 Hz MOVEs with one ack each), a fourth channel
+// class, and a second channel of one class (two v1-<gen> lanes at 10 fps
+// each add up to 20 fps).
+func TestHarnessWireGateFailsWhatTheSpecStructureForbids(t *testing.T) {
+	const win = 10 * time.Second
+	mk := func(c int64, mut func(*hxResult)) hxResult {
+		r := hxResult{WireWindowDur: win, TapsSent: 10, Moves: 300, WireWindow: map[string]hxWireCount{
 			"c1|c2h": {Msgs: c / 2}, "c1|h2c": {Msgs: c / 2}, "v1-1|h2c": {Msgs: 200},
 		}}
-		if extra > 0 {
-			r.WireWindow["gv-1-1-1|c2h"] = hxWireCount{Msgs: extra}
+		if mut != nil {
+			mut(&r)
 		}
 		return r
 	}
-	if p := hxWireProblems("W1drag", win(370, 0)); len(p) != 0 {
+	if p := hxWireProblems("W1drag", mk(370, nil), win); len(p) != 0 {
 		t.Fatalf("a paced drag (37 msgs/s on c) fails: %v", p)
 	}
-	if p := hxWireProblems("W1drag", win(720, 0)); len(p) == 0 {
-		t.Fatal("an unpaced drag (72 msgs/s on c) passes")
+	if p := hxWireProblems("W1tap", mk(160, nil), win); len(p) != 0 {
+		t.Fatalf("a tap row (16 msgs/s on c) fails: %v", p)
 	}
-	if p := hxWireProblems("W1view", win(120, 5)); len(p) == 0 {
-		t.Fatal("a fourth channel class on a steady relay lease passes")
+	for name, tc := range map[string]struct {
+		row string
+		r   hxResult
+	}{
+		"empty window": {"W1drag", hxResult{}},
+		"short window": {"W1view", mk(120, func(r *hxResult) { r.WireWindowDur = win / 2 })},
+		"no video":     {"W1view", mk(120, func(r *hxResult) { delete(r.WireWindow, "v1-1|h2c") })},
+		"no drag":      {"W1drag", mk(120, func(r *hxResult) { r.Moves = 0 })},
+		"no taps":      {"W1tap", mk(120, func(r *hxResult) { r.TapsSent = 0 })},
+		"unpaced drag": {"W1drag", mk(720, nil)},
+		"fourth class": {"W1view", mk(120, func(r *hxResult) { r.WireWindow["gv-1-1-1|c2h"] = hxWireCount{Msgs: 5} })},
+		"second v channel": {"W1view", mk(120, func(r *hxResult) {
+			r.WireWindow["v1-1|h2c"] = hxWireCount{Msgs: 100}
+			r.WireWindow["v1-2|h2c"] = hxWireCount{Msgs: 100}
+		})},
+		"second c channel": {"W1view", mk(120, func(r *hxResult) { r.WireWindow["c2|h2c"] = hxWireCount{Msgs: 1} })},
+	} {
+		if p := hxWireProblems(tc.row, tc.r, win); len(p) == 0 {
+			t.Errorf("%s passes the wire gate", name)
+		}
+	}
+}
+
+// The lifetime column is whichever cap runs out first: 20 video
+// records/s at 1 MiB/s stays under 200,000 frames for the grant but
+// spends the 1 GiB byte cap in about 17 min.
+func TestHarnessWireLastsTakesTheEarlierCap(t *testing.T) {
+	if got := hxWireLasts(20, 200_000, 1<<20, 1<<30); got != "17 min" {
+		t.Fatalf("20 msgs/s at 1 MiB/s lasts %q, want 17 min (the byte cap)", got)
+	}
+	if got := hxWireLasts(37.6, 200_000, 1024, 1<<30); got != "89 min" {
+		t.Fatalf("37.6 msgs/s lasts %q, want 89 min (the frame cap)", got)
+	}
+	if got := hxWireLasts(10, 200_000, 1024, 1<<30); got != "2 h (grant)" {
+		t.Fatalf("10 msgs/s lasts %q, want the grant", got)
 	}
 }

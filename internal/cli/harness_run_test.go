@@ -194,11 +194,20 @@ type hxResult struct {
 	WireWindowDur time.Duration
 	// Moves counts the drag MOVEs written to screen.sock.
 	Moves int
+	// Channels is the broker's /v1/data channel lifecycle over the run.
+	Channels hxChannelLife
 
 	Committed      bool
 	Path           string
 	FallbackReason string
 	OwnerCause     string
+	// OwnerScreen is the Owner's close_report screen counters (the Host
+	// ScreenLane's authenticated frames and payload bytes, both directions,
+	// across the whole lease) and the lease's duration.
+	OwnerScreen struct {
+		Frames, Bytes uint64
+		Dur           time.Duration
+	}
 	OwnerAttr      map[string]any
 	CallerExitCode int
 	OwnerExitCode  int
@@ -1574,6 +1583,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	callerMu.Unlock()
 	res.DataUpgrade = hb.dataUpgrades.Load()
+	res.Channels = hb.wire.lifecycle()
 	ownerOut := ""
 	if ownerJoined {
 		ownerOut = provOut.String() // the Owner's Execute returned: no writer left
@@ -1594,6 +1604,12 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}
 			if v, ok := h["cause"].(string); ok {
 				res.OwnerCause = v
+			}
+			if cr, ok := h["close_report"].(map[string]any); ok {
+				num := func(k string) uint64 { f, _ := cr[k].(float64); return uint64(f) }
+				res.OwnerScreen.Frames = num("screen_tx_frames") + num("screen_rx_frames")
+				res.OwnerScreen.Bytes = num("screen_tx_bytes") + num("screen_rx_bytes")
+				res.OwnerScreen.Dur = time.Duration(num("duration_ms")) * time.Millisecond
 			}
 			if a, ok := h["owner_attribution"].(map[string]any); ok {
 				res.OwnerAttr = a

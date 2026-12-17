@@ -10,6 +10,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand"
 	"net"
 	"net/http"
@@ -46,6 +47,61 @@ type hxWireCount struct{ Msgs, Bytes int64 }
 type hxWireMeter struct {
 	mu     sync.Mutex
 	counts map[string]hxWireCount // channel + "|" + direction
+	life   hxChannelLife
+	since  map[string]time.Time // lease/channel -> when its first peer reserved it
+}
+
+// hxChannelLife is the broker's /v1/data channel lifecycle over a run (spec
+// §14 meter): the peaks of reserved-but-unpaired channels (stale sockets
+// included) and of paired splices, the longest a channel stayed pending,
+// and the refusals by code.
+type hxChannelLife struct {
+	Pending, Paired         int
+	PendingPeak, PairedPeak int
+	PendingMax              time.Duration
+	R429, R1013, R1008      int
+}
+
+func (l hxChannelLife) String() string {
+	return fmt.Sprintf("pending %d (max %s) / paired %d; 429/1013/1008 %d/%d/%d",
+		l.PendingPeak, hxMS(l.PendingMax), l.PairedPeak, l.R429, l.R1013, l.R1008)
+}
+
+func (m *hxWireMeter) OnDataChannel(lease, channel string, ev broker.ChannelEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := &m.life
+	k := lease + "/" + channel
+	switch ev {
+	case broker.ChannelPending:
+		l.Pending++
+		l.PendingPeak = max(l.PendingPeak, l.Pending)
+		m.since[k] = time.Now()
+	case broker.ChannelPendingGone:
+		l.Pending--
+		if at, ok := m.since[k]; ok {
+			l.PendingMax = max(l.PendingMax, time.Since(at))
+			delete(m.since, k)
+		}
+	case broker.ChannelPaired:
+		l.Paired++
+		l.PairedPeak = max(l.PairedPeak, l.Paired)
+	case broker.ChannelClosed:
+		l.Paired--
+	case broker.ChannelRejected429:
+		l.R429++
+	case broker.ChannelRejected1013:
+		l.R1013++
+	case broker.ChannelRejected1008:
+		l.R1008++
+	}
+}
+
+// lifecycle copies the channel lifecycle so far.
+func (m *hxWireMeter) lifecycle() hxChannelLife {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.life
 }
 
 func (m *hxWireMeter) OnDataFrame(lease, channel, direction string, raw []byte) ([]byte, bool) {
@@ -99,7 +155,7 @@ func hxWireClass(channel string) string {
 // profile's rate, so end to end it matches the profile.
 func startHXBroker(t *testing.T, prof hxPathProfile, seed int64) *hxBroker {
 	t.Helper()
-	wire := &hxWireMeter{counts: map[string]hxWireCount{}}
+	wire := &hxWireMeter{counts: map[string]hxWireCount{}, since: map[string]time.Time{}}
 	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot", Observer: wire})
 	if err != nil {
 		t.Fatal(err)

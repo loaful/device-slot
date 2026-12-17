@@ -209,7 +209,7 @@ func TestHarnessFailoverRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("harness rows need full lend flows")
 	}
-	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | recovered path | detect caller | detect host | MTTR (frame/input) | crossings | gens | in-flight stream | shells after | caller exit | owner cause |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
+	hxReport(t, "\n### Failover rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | outage | recovered path | detect caller | detect host | MTTR (frame/input) | crossings | gens | in-flight stream | shells after | caller exit | owner cause | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 	for _, row := range []string{"F1relay0.5", "F1relay2", "F1relay5", "F1relay15", "F1auto5", "F1direct5", "F3screen", "F3ctl", "F3data", "F3oneway"} {
 		t.Run(row, func(t *testing.T) {
 			// Serial: the Link event observer is process-wide.
@@ -221,9 +221,12 @@ func TestHarnessFailoverRows(t *testing.T) {
 				if r.InflightEnded {
 					inflight = "EOF +" + hxMS(r.InflightEndAfterCut)
 				}
-				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %d | %d | %s | %d/%d | %d | %s |", row, hxMS(sc.Cut.For), r.RecoveredPath,
+				hxReport(t, fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %d | %d | %s | %d/%d | %d | %s | %s |", row, hxMS(sc.Cut.For), r.RecoveredPath,
 					hxMS(r.CutDetectCaller), hxMS(r.CutDetectHost), hxMS(r.CutMTTR)+" ("+hxMS(r.CutFrameMTTR)+"/"+hxMS(r.CutInputMTTR)+")", r.Crossings, r.HelloGens,
-					inflight, r.PostShellOK, r.PostShellTried, r.CallerExitCode, r.OwnerCause))
+					inflight, r.PostShellOK, r.PostShellTried, r.CallerExitCode, r.OwnerCause, r.Channels))
+				for _, p := range hxChannelProblems(row, r.Channels, 6, 6) {
+					t.Error(p)
+				}
 				// Live within 3 s on a direct/TURN replacement, 4 s on relay.
 				mttrMax := hxRelayMTTRMax
 				if r.RecoveredPath != "" && r.RecoveredPath != "relay" {
