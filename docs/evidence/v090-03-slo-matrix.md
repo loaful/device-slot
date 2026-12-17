@@ -86,17 +86,15 @@ Accepting any of these as a known exception is est9's call.
    3 seeded 600 s runs per profile; the pipeline rows ran 30 s windows,
    and the B1 10 min window and the P1 soak were not rerun. est9 waived the
    reruns (hub:140).
-2. **Recovery holds more broker channels than §14's figures.** During a
-   blackhole recovery the broker held up to 8 pending and 10 paired
-   channels at once, against spec §14 "recovery: ≤3 pending sockets
-   normally, ≤6 in the nested worst case". The paired count includes the
-   dead carrier's stale `c1`/`d1`/`v1` splices, which no close reaches
-   during a blackhole. §14 does not say whether the ladder's ctl, data and
-   signaling lanes count separately; the per-class mix at the peak is in
-   "Broker channels" below. At the tip the 15 s peak is 7 pending, all
-   recovery-ladder ctl lanes (`rv`), so it exceeds the nested worst case
-   even counted per lane. The failover rows report these peaks and do not
-   gate them (`0532a96`).
+2. **Recovery holds more paired channels than make-before-break allows.**
+   During a 15 s blackhole recovery the broker held up to 7 paired
+   splices at once (6-7 over 3 runs), against the 6 that spec §14 allows a
+   make-before-break overlap. The count includes the dead carrier's stale
+   `c1`/`d1`/`v1` splices, which no close reaches during a blackhole.
+   Pending sockets peak at 3, within "≤3 normally". The failover rows
+   report these peaks and do not gate them (`0532a96`). Figures from
+   before `e42b4ce` (8 pending / 10 paired) overcounted pending
+   ("Broker channels").
 3. **D1loss25open never cuts at 25% loss.** With the gate forced open
    (not the shipped default), the governor now defers all 20 degrades as
    `glitch_budget`. Before `554c5b5` it crossed 6/20, and `make gate` once
@@ -126,49 +124,65 @@ Accepting any of these as a known exception is est9's call.
    "deferred, never cut" assertion failed. It did not reproduce in 20 debug
    runs.
 8. **The c channel under a continuous drag lasts 88 min of a 2 h grant;
-   ScreenBudget lasts 68 min.** Spec §14 predicted ≈99 min for the channel.
+   ScreenBudget lasts at most 68 min.** Spec §14 predicted ≈99 min for the channel.
    The difference is the Host's 4 Hz `screen_tx` notes (Goal 02 media-stall
    confirmation), which §14's arithmetic omits. §14 already names
    ScreenBudget as the binding limit under heavy input.
 
 ## Wire meters per relay grant (spec §14)
 
-At the tip (`b24adae`, which contains `0532a96`), 30 s windows at 20 fps relay,
-projected onto a 2 h grant. Each channel's frame cap is 200,000 and its
-byte cap 1 GiB, both peers summed (cf-broker `DATA_MAX_FRAMES`). The
-ScreenBudget columns read the Owner's `close_report` screen counters over
-the whole lease: the Host's charged frames, and payload bytes, which are a
-lower bound on the wire bytes the budget charges. "Lasts" is whichever cap
-runs out first. The gate (`hxWireProblems`, `hxChannelProblems`) requires
-the full window observed, the 20 fps stream, the row's offered load, one
-`c`, at most one `d` and one `v` channel and nothing else, and `c` within
-spec §14's structure (liveness 4 + credits 4 + `screen_tx` 4 + the row's
-input and acks, +10%).
+At the tip (`0ed33ba`), 30 s windows at 20 fps relay, projected onto a 2 h
+grant. Each channel's frame cap is 200,000 and its byte cap 1 GiB, both
+peers summed (cf-broker `DATA_MAX_FRAMES`). "Lasts" is whichever cap runs
+out first.
 
-#### Wire meter rows, relay 20 fps (2026-12-17T11:24:13Z)
+The ScreenBudget column is a bound. It reads the Owner's `close_report`
+screen counters over the whole lease, which count the Host screen lane's
+frames and payload bytes. The budget also charges the relay handshake, the
+record framing and AEAD overhead, and frames admitted before a failed
+write, and it keeps a 2-frame / 4 KiB reserve. The projection adds the
+fixed charges (5 frames, 5 KiB) and prints `>=` for use and `<=` for the
+lifetime. A row without the Owner's counters fails the gate.
 
-| row | path | window_s | taps / moves sent | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | v per 2 h: frames / MiB | c / v channel lasts | ScreenBudget charged (Host, whole lease): frames/s / KiB/s | ScreenBudget per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | ScreenBudget lasts | broker channels: peak pending (longest) / paired; 429/1013/1008 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| W1view | relay | 30.0 | 0 / 0 | 11.97 (c2h 5.93, h2c 6.03) | 20.00 | 0.00 | - | 86160 (43%) / 11 MiB (1%) | 144000 (72%) / 181 MiB (18%) | 2 h (grant) / 2 h (grant) | 23.6 / 24.5 KiB | 170084 (85%) / 172 MiB (17%) | 2 h (grant) | pending 2 (max 80.8) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
-| W1tap | relay | 30.0 | 29 / 0 | 15.83 (c2h 7.87, h2c 7.97) | 20.00 | 0.00 | - | 113999 (57%) / 16 MiB (2%) | 143999 (72%) / 181 MiB (18%) | 2 h (grant) / 2 h (grant) | 27.5 / 24.9 KiB | 198357 (99%) / 175 MiB (17%) | 2 h (grant) | pending 2 (max 57.4) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
-| W1drag | relay | 30.0 | 0 / 809 | 37.73 (c2h 26.73, h2c 11.00) | 20.00 | 0.00 | - | 271674 (136%) / 56 MiB (5%) | 143997 (72%) / 181 MiB (18%) | 88 min / 2 h (grant) | 48.9 / 27.6 KiB | 352198 (176%) / 194 MiB (19%) | 68 min | pending 2 (max 62.3) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
+The gate (`hxWireProblems`, `hxChannelProblems`) also requires the full
+window observed, the 20 fps stream, the row's offered load, one `c`, at
+most one `d` and one `v` channel and nothing else, and `c` within spec
+§14's structure (liveness 4 + credits 4 + `screen_tx` 4 + the row's input
+and acks, +10%).
+
+#### Wire meter rows, relay 20 fps (2026-12-17T11:42:17Z)
+
+| row | path | window_s | taps / moves sent | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h: frames (% of 200k) / MiB (% of 1 GiB) | d per 2 h | v per 2 h | c / v channel lasts | ScreenBudget per 2 h (lower bound: Host screen lane counters + handshake + reserve) | broker channels: peak pending (longest) / paired; 429/1013/1008 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| W1view | relay | 30.0 | 0 / 0 | 11.93 (c2h 5.90, h2c 6.03) | 20.00 | 0.00 | - | 85919 (43%) / 11 MiB (1%) | 0 (0%) / 0 MiB (0%) | 143998 (72%) / 181 MiB (18%) | 2 h (grant) / 2 h (grant) | >= 170623 (85%) / >= 173 MiB (17%); lasts <= 2 h (grant) | pending 2 (max 57.6) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
+| W1tap | relay | 30.0 | 30 / 0 | 15.83 (c2h 7.87, h2c 7.97) | 20.00 | 0.00 | - | 113996 (57%) / 16 MiB (2%) | 0 (0%) / 0 MiB (0%) | 143995 (72%) / 181 MiB (18%) | 2 h (grant) / 2 h (grant) | >= 198172 (99%) / >= 175 MiB (17%); lasts <= 2 h (grant) | pending 2 (max 60.7) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
+| W1drag | relay | 30.0 | 0 / 810 | 37.73 (c2h 26.80, h2c 10.93) | 20.00 | 0.00 | - | 271679 (136%) / 56 MiB (6%) | 0 (0%) / 0 MiB (0%) | 144000 (72%) / 181 MiB (18%) | 88 min / 2 h (grant) | >= 352718 (176%) / >= 194 MiB (19%); lasts <= 68 min | pending 2 (max 56.5) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
 
 
-- Watching only (W1view): `c` 11.97 msgs/s, 43% of its cap per 2 h;
-  ScreenBudget 85% per 2 h.
-- A tap every second (W1tap): ScreenBudget 99% per 2 h, so it just
-  outlasts the grant.
+- Watching only (W1view): `c` uses 43% of its cap per 2 h; ScreenBudget at
+  least 85%.
+- A tap every second (W1tap): ScreenBudget at least 99% per 2 h. The bound
+  does not show that W1tap outlasts the grant: the uncounted framing and
+  AEAD overhead is on bytes, and frames are within 1% of the cap.
 - A continuous 30 Hz drag (W1drag): MOVEs paced to 20 Hz with cumulative
-  acks give `c` 37.7 msgs/s. The `c` channel lasts 88 min and ScreenBudget
-  68 min (Misses 8).
+  acks give `c` 37.8 msgs/s. The `c` channel lasts 88 min and ScreenBudget
+  at most 68 min (Misses 8).
 - The 600 s variant (`DEVICE_SLOT_HARNESS_WINDOW=600s`) was not run (Misses 1).
   long-A's 30 s rows at `bf31cc3` read the same `c`/`v` rates (per-run tables below).
 
 ## Broker channels (spec §14 meter)
 
 The broker's `ChannelObserver` (test-only, nil in production) reports each
-`/v1/data` channel reserved, paired, closed, and refused. The harness keeps
-these per run:
+`/v1/data` channel reserved, paired, closed, and refused. Since `e42b4ce`
+it reports reservations, departures and pairings under the broker's
+rendezvous lock at the mutation they describe, so the observed occupancy is
+the broker's own (`TestChannelObserverPendingPeakIsTheBrokers`). Before,
+a departure arrived after the next reservation and read as one extra
+pending channel. The `make gate` run at `3adc7cf` once read 8 pending and
+10 paired, and `b24adae` read 7 pending (all `rv`). Those figures came from
+the old ordering and are superseded by the runs below.
+
+The harness keeps these per run:
 - the peaks of pending sockets (stale ones included) and of paired splices;
 - the longest pending time;
 - the 429/1013/1008 counts;
@@ -177,33 +191,43 @@ these per run:
 Steady relay (the wire rows above): 2 pending at setup (`c`, `d`),
 3 paired, 0 refusals.
 
-Recovery at the tip (`b24adae`), 3 runs each:
+Recovery at the tip (`0ed33ba`), 3 runs each:
 
-#### Failover rows (2026-12-17T11:25:49Z)
+#### Failover rows (2026-12-17T11:43:52Z)
 
 | row | outage | recovered path | detect caller | detect host | MTTR (frame/input) | crossings | gens | in-flight stream | shells after | caller exit | owner cause | broker channels: peak pending (longest) / paired; 429/1013/1008 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| F1relay5 | 5000.0 | relay | 3794.9 | 3818.9 | 446.4 (374.9/446.4) | 1 | 2 | EOF +3795.2 | 10/10 | 0 | caller_released | pending 2 (max 26.4) / paired 3; 429/1013/1008 0/0/1 (pending at peak: c:1 d:1) (1008 by class: rv:1) |
-| F1relay5 | 5000.0 | relay | 3836.8 | 3810.1 | 437.0 (368.7/437.0) | 1 | 2 | EOF +3836.7 | 10/10 | 0 | caller_released | pending 2 (max 28.1) / paired 4; 429/1013/1008 0/0/1 (pending at peak: c:1 d:1) (1008 by class: rv:1) |
-| F1relay5 | 5000.0 | relay | 3850.0 | 3823.2 | 446.5 (368.6/446.5) | 1 | 2 | EOF +3849.7 | 10/10 | 0 | caller_released | pending 2 (max 27.1) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:1 d:1) |
-| F1relay15 | 15000.0 | relay | 3853.0 | 3823.7 | 436.5 (367.7/436.5) | 1 | 2 | EOF +3852.7 | 10/10 | 0 | caller_released | pending 7 (max 23.7) / paired 8; 429/1013/1008 0/0/6 (pending at peak: c:0 d:0 rv:7 v:0) (1008 by class: rv:6) |
-| F1relay15 | 15000.0 | relay | 3798.9 | 3871.2 | 933.3 (868.1/933.3) | 1 | 2 | EOF +3798.4 | 10/10 | 0 | caller_released | pending 7 (max 497.3) / paired 7; 429/1013/1008 0/0/16 (pending at peak: c:0 d:0 rv:7 v:0) (1008 by class: rv:16) |
-| F1relay15 | 15000.0 | relay | 3847.9 | 3871.2 | 1228.1 (1151.2/1228.1) | 1 | 2 | EOF +3847.7 | 10/10 | 0 | caller_released | pending 7 (max 548.8) / paired 7; 429/1013/1008 0/0/17 (pending at peak: c:0 d:0 rv:7 v:0) (1008 by class: rv:17) |
+| F1relay5 | 5000.0 | relay | 3807.3 | 3879.2 | 444.0 (360.8/444.0) | 1 | 2 | EOF +3807.2 | 10/10 | 0 | caller_released | pending 3 (max 72.1) / paired 3; 429/1013/1008 0/0/1 (pending at peak: c:0 d:0 rd-0-1:1 rv:2 v:0) (1008 by class: rv:1) |
+| F1relay5 | 5000.0 | relay | 3860.3 | 3880.9 | 445.4 (359.7/445.4) | 1 | 2 | EOF +3860.2 | 10/10 | 0 | caller_released | pending 3 (max 22.5) / paired 3; 429/1013/1008 0/0/0 (pending at peak: c:0 d:0 rd-0-0:1 rd-0-1:0 rv:1 v:1) |
+| F1relay5 | 5000.0 | relay | 3858.3 | 3879.0 | 440.1 (367.5/440.1) | 1 | 2 | EOF +3858.3 | 10/10 | 0 | caller_released | pending 2 (max 22.7) / paired 3; 429/1013/1008 0/0/1 (pending at peak: c:1 d:1) (1008 by class: rv:1) |
+| F1relay15 | 15000.0 | relay | 3848.5 | 3869.8 | 931.4 (885.1/931.4) | 1 | 2 | EOF +3848.3 | 10/10 | 0 | caller_released | pending 3 (max 557.3) / paired 6; 429/1013/1008 0/0/17 (pending at peak: c:0 d:0 rv:3 v:0) (1008 by class: rv:17) |
+| F1relay15 | 15000.0 | relay | 3842.3 | 3863.3 | 698.2 (639.4/698.2) | 1 | 2 | EOF +3842.2 | 10/10 | 0 | caller_released | pending 3 (max 30.0) / paired 6; 429/1013/1008 0/0/11 (pending at peak: c:0 d:0 rv:3 v:0) (1008 by class: rv:11) |
+| F1relay15 | 15000.0 | relay | 3851.6 | 3823.9 | 642.3 (558.0/642.3) | 1 | 2 | EOF +3851.4 | 10/10 | 0 | caller_released | pending 3 (max 28.8) / paired 7; 429/1013/1008 0/0/11 (pending at peak: c:0 d:0 rv:3 v:0) (1008 by class: rv:11) |
 
-- A 5 s blackhole: 2 pending, 3-4 paired, at most one 1008 on `rv`.
-- A 15 s blackhole: 7 pending at the peak, all of them `rv` recovery-ladder
-  ctl lanes, and 7-8 paired. The `make gate` run at `3adc7cf` once saw 8
-  pending and 10 paired. Spec §14 says "≤3 pending sockets normally, ≤6 in the nested
-  worst case" (Misses 2). The ladder keeps {base, base+1, base+2} for the
-  current and the previous rendezvous generation (6) and advances past a
-  refused slot, which makes the 7th.
-- The paired peak includes the dead carrier's `c1`/`d1`/`v1` splices,
-  which the broker holds until a close reaches it.
-- Make-before-break (governor rows, gated at ≤6 pending and ≤6 paired):
-  the `make gate` runs passed. U1b2open showed 2 pending and 4 paired, with
-  82-84 1008s, all on the `gs-` signaling ladder: the ghost-retry rule
-  (`internal/tunnel/rendezvous.go`, Rendezvous.tla) redials a slot this
-  side may still hold until the 20 s pending TTL.
+
+- A 5 s blackhole: 2-3 pending, 3 paired, at most one 1008.
+- A 15 s blackhole: 3 pending at the peak (the `rv` recovery ladder's
+  {base, base+1, base+2}), within spec §14's "≤3 pending sockets
+  normally". The paired peak is 6-7 (Misses 2). It includes the dead
+  carrier's `c1`/`d1`/`v1` splices, which the broker holds until a close
+  reaches it.
+
+Make-before-break at the tip (`0ed33ba`), U1b2open, 3 runs. The governor
+rows gate ≤6 pending and ≤6 paired:
+
+#### Governor rows (2026-12-17T11:45:57Z)
+
+| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | predicted / measured cut gap | deferred | captures | owner cause | broker channels: peak pending (longest) / paired; 429/1013/1008 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| U1b2open | relay | -19049.0 | 4953.3 | deferred upgrade direct_lan (glitch_budget) | 0 | 0.0 | 0.0 / 0.0 | 1 | 1 | caller_released | pending 2 (max 20001.1) / paired 4; 429/1013/1008 0/0/82 (pending at peak: c:1 d:1) (1008 by class: g:82) |
+| U1b2open | relay | -19046.0 | 4955.6 | deferred upgrade direct_lan (glitch_budget) | 0 | 0.0 | 0.0 / 0.0 | 1 | 1 | caller_released | pending 2 (max 20002.0) / paired 4; 429/1013/1008 0/0/82 (pending at peak: c:1 d:1) (1008 by class: g:82) |
+| U1b2open | relay | -19055.3 | 4946.6 | deferred upgrade direct_lan (glitch_budget) | 0 | 0.0 | 0.0 / 0.0 | 1 | 1 | caller_released | pending 2 (max 20001.0) / paired 4; 429/1013/1008 0/0/82 (pending at peak: c:1 d:1) (1008 by class: g:82) |
+
+- U1b2open: 2 pending, 4 paired. Each run has 82 1008s, all on the `gs-`
+  signaling ladder: the ghost-retry rule (`internal/tunnel/rendezvous.go`,
+  Rendezvous.tla) redials a slot this side may still hold until the 20 s
+  pending TTL, which is also the longest pending time (20.0 s, under the
+  gate's 21 s).
 
 ## Post-fix rows at the tip
 
@@ -1701,6 +1725,10 @@ R1 summary 100% loss: runs=500 click->access p50=6.6 p95=19.8 max=57.8 ms
 R1 post-barrier events=0; boundary hits map[{active 0%}:100 {active 100%}:100 {commit 0%}:100 {commit 100%}:100 {handshake 0%}:100 {handshake 100%}:100 {relay-active 0%}:100 {relay-active 100%}:100 {screen_startup 0%}:100 {screen_startup 100%}:100] of runs map[{active 0%}:100 {active 100%}:100 {commit 0%}:100 {commit 100%}:100 {handshake 0%}:100 {handshake 100%}:100 {relay-active 0%}:100 {relay-active 100%}:100 {screen_startup 0%}:100 {screen_startup 100%}:100]
 
 #### Wire meter rows, relay 20 fps (2026-12-17T08:54:43Z)
+
+These long-A rows predate `3adc7cf`: their ScreenBudget columns estimate
+the budget from relay ciphertext and are superseded by the bound in "Wire
+meters per relay grant" above.
 
 | row | path | window_s | moves | c msgs/s (per direction) | v msgs/s | d msgs/s | other msgs/s | c per 2 h (% cap) | v per 2 h (% cap) | v MiB per 2 h | ScreenBudget per 2 h (% of 200k) | c lasts | ScreenBudget lasts |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
