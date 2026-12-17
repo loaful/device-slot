@@ -537,6 +537,12 @@ type borrowRemoteSession interface {
 	Close() error
 }
 
+type borrowBootPhaseEvent struct {
+	Event   string `json:"event"`
+	LeaseID string `json:"lease_id"`
+	Phase   string `json:"phase"`
+}
+
 type borrowEndedEvent struct {
 	Event            string              `json:"event"`
 	LeaseID          string              `json:"lease_id"`
@@ -1104,10 +1110,17 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	// Never expose raw iOS UDIDs to the Caller in events, exports, or UI (spec §4.1).
 	displaySerial := lend.RedactedDeviceID(tk.Platform, tk.Serial)
 
+	var stderrMu sync.Mutex
+	emitStderr := func(v any) {
+		stderrMu.Lock()
+		defer stderrMu.Unlock()
+		writeStderrJSONLine(env.Streams.Err, v)
+	}
+
 	// Emit borrow_connected on stderr strictly AFTER CommitAck (spec §4 rule 8;
 	// zero raw candidates, IPs, STUN URLs, raw iOS UDIDs, or peer error text).
 	connRep := callerTr.CloseReport()
-	writeStderrJSONLine(env.Streams.Err, borrowConnectedEvent{
+	emitStderr(borrowConnectedEvent{
 		Event:          "borrow_connected",
 		LeaseID:        tk.LeaseID,
 		Platform:       tk.Platform,
@@ -1120,6 +1133,40 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		Attribution:    callerTr.LocalAttribution(),
 		ExpiresAt:      expiresWall.Format(time.RFC3339),
 		TTLSec:         int(grantedDur / time.Second),
+	})
+
+	// Install the lease-level ctl note handler immediately after emitting
+	// borrow_connected so any buffered or live simulator boot_phase notes stream
+	// cleanly after borrow_connected, and screen_tx notes route once screenProxy
+	// is created.
+	var (
+		screenProxyPtr atomic.Pointer[screen.RemoteProxy]
+		bootPhaseMu    sync.Mutex
+		lastBootPhase  string
+	)
+	callerTr.SetNoteHandler(func(n tunnel.Note) {
+		switch n.Type {
+		case tunnel.CtlTypeScreenTx:
+			if proxy := screenProxyPtr.Load(); proxy != nil {
+				proxy.NoteHostSent(n.Gen, n.Sent)
+			}
+		case tunnel.CtlTypeBootPhase:
+			if !tunnel.ValidBootPhase(n.BootPhase) {
+				return
+			}
+			bootPhaseMu.Lock()
+			if n.BootPhase == lastBootPhase {
+				bootPhaseMu.Unlock()
+				return
+			}
+			lastBootPhase = n.BootPhase
+			bootPhaseMu.Unlock()
+			emitStderr(borrowBootPhaseEvent{
+				Event:   "borrow_boot_phase",
+				LeaseID: tk.LeaseID,
+				Phase:   n.BootPhase,
+			})
+		}
 	})
 
 	ownerRevokedCh := make(chan tunnel.TerminalNotice, 1)
@@ -1226,14 +1273,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	var shed func()
 	if screenProxy != nil {
 		proxy := screenProxy
+		screenProxyPtr.Store(proxy)
 		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
-		callerTr.SetNoteHandler(func(n tunnel.Note) {
-			if n.Type == tunnel.CtlTypeScreenTx {
-				proxy.NoteHostSent(n.Gen, n.Sent)
-			}
-		})
 	}
-	govIn.Tally = newGovernorTally(tk.LeaseID, func(v any) { writeStderrJSONLine(env.Streams.Err, v) }, shed)
+	govIn.Tally = newGovernorTally(tk.LeaseID, emitStderr, shed)
 	govCtx, govCancel := context.WithCancel(ctx)
 	defer govCancel()
 	govDone := startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, govIn)
@@ -1375,7 +1418,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 					f := false
 					ev.ReleaseConfirmed = &f
 				}
-				writeStderrJSONLine(env.Streams.Err, ev)
+				emitStderr(ev)
 			}
 			handleNotice := func() bool {
 				notice, revoked := remoteSess.TerminalNotice()
@@ -1575,7 +1618,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if sendRelease {
 		ev.ReleaseConfirmed = &confirmed
 	}
-	writeStderrJSONLine(env.Streams.Err, ev)
+	emitStderr(ev)
 
 	exitZero := 0
 	return registry.Result{RawExit: &exitZero}, nil

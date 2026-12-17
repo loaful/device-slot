@@ -227,7 +227,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 	case OpInfo:
 		info, err := h.backend.Info(ctx)
 		if err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true, Info: &info})
@@ -235,7 +235,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 	case OpApps:
 		apps, err := h.backend.Apps(ctx)
 		if err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true, Apps: apps})
@@ -245,16 +245,16 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 		staged, err := StageInstallArchive(h.backend.StagingDir(), req.ArchiveFormat, cr, MaxInstallArchiveBytes)
 		if err != nil {
 			drainChunkedReader(cr)
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeStagingError(err))
 			return
 		}
 		defer staged.Cleanup()
 		if err := h.gate.CheckActive(); err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		if err := h.backend.Install(ctx, staged.AppPath); err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true})
@@ -265,7 +265,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 			return
 		}
 		if err := h.backend.Uninstall(ctx, req.BundleID); err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true})
@@ -287,7 +287,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 			_, lerr := h.backend.Launch(ctx, req, cw)
 			_ = cw.WriteEOF()
 			if lerr != nil {
-				_ = writeJSONFrame(st, encodeErrorResponse(lerr))
+				_ = writeJSONFrame(st, encodeBackendError(req.Op, lerr))
 			} else {
 				_ = writeJSONFrame(st, Response{OK: true, Bytes: cw.written})
 			}
@@ -295,7 +295,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 		}
 		pid, err := h.backend.Launch(ctx, req, nil)
 		if err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true, PID: pid})
@@ -306,7 +306,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 			return
 		}
 		if err := h.backend.Terminate(ctx, req.BundleID); err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true})
@@ -323,7 +323,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 		lerr := h.backend.Logs(ctx, req, cw)
 		_ = cw.WriteEOF()
 		if lerr != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(lerr))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, lerr))
 		} else {
 			_ = writeJSONFrame(st, Response{OK: true, Bytes: cw.written})
 		}
@@ -331,7 +331,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 	case OpScreenshot:
 		pngBytes, err := h.backend.Screenshot(ctx)
 		if err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
 		if err := writeJSONFrame(st, Response{
@@ -346,7 +346,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 		_, werr := cw.Write(pngBytes)
 		_ = cw.WriteEOF()
 		if werr != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(werr))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, werr))
 		} else {
 			_ = writeJSONFrame(st, Response{OK: true, Bytes: int64(len(pngBytes)), MediaType: "image/png"})
 		}
@@ -368,7 +368,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 		n, perr := h.backend.Pull(ctx, req.BundleID, cleanRel, cw)
 		_ = cw.WriteEOF()
 		if perr != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(perr))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, perr))
 		} else {
 			_ = writeJSONFrame(st, Response{OK: true, Bytes: n})
 		}
@@ -389,7 +389,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 		n, perr := h.backend.Push(ctx, req.BundleID, cleanRel, cr, MaxPushFileBytes)
 		if perr != nil {
 			drainChunkedReader(cr)
-			_ = writeJSONFrame(st, encodeErrorResponse(perr))
+			_ = writeJSONFrame(st, encodeBackendError(req.Op, perr))
 			return
 		}
 		_ = writeJSONFrame(st, Response{OK: true, Bytes: n})
@@ -397,4 +397,47 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 	default:
 		_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeInvalidInput, "unknown cap/ios op %q", req.Op)))
 	}
+}
+
+// encodeBackendError maps every host-side backend error onto a closed,
+// locally authored message so raw iOS UDIDs, host filesystem paths, or raw
+// xcrun/OS diagnostics can never cross the remote RPC boundary to the Caller.
+func encodeBackendError(op string, err error) Response {
+	ae := envelope.As(err)
+	switch ae.Code {
+	case envelope.CodePreempted:
+		return Response{OK: false, Code: ae.Code, Message: "access revoked"}
+	case envelope.CodeLeaseExpired:
+		return Response{OK: false, Code: ae.Code, Message: "lease expired"}
+	case envelope.CodeFenceMismatch:
+		return Response{OK: false, Code: ae.Code, Message: "fence mismatch"}
+	case envelope.CodeSlotOffline:
+		return Response{OK: false, Code: ae.Code, Message: "iOS target unavailable"}
+	case envelope.CodeCapabilityUnsupported:
+		if op == OpLogs {
+			return Response{OK: false, Code: ae.Code, Message: "iOS OS syslog streaming is supported on simulators only"}
+		}
+		return Response{OK: false, Code: ae.Code, Message: "operation unsupported on this iOS target"}
+	case envelope.CodeGuardRefused:
+		return Response{OK: false, Code: ae.Code, Message: "operation refused by iOS host policy"}
+	case envelope.CodeNotFound:
+		return Response{OK: false, Code: ae.Code, Message: "requested iOS resource not found"}
+	case envelope.CodeInvalidInput:
+		return Response{OK: false, Code: ae.Code, Message: "invalid input for iOS host operation"}
+	default:
+		if ae.Retryable {
+			return Response{OK: false, Code: envelope.CodeInternal, Message: "iOS host operation timed out"}
+		}
+		return Response{OK: false, Code: envelope.CodeInternal, Message: "iOS host operation failed"}
+	}
+}
+
+// encodeStagingError scrubs internal OS/host-path errors from archive staging
+// while keeping caller-input validation messages intact.
+func encodeStagingError(err error) Response {
+	ae := envelope.As(err)
+	if ae.Code == envelope.CodeInvalidInput {
+		return Response{OK: false, Code: ae.Code, Message: ae.Message}
+	}
+	return Response{OK: false, Code: envelope.CodeInternal, Message: "iOS install staging failed"}
 }

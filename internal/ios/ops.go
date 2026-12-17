@@ -263,11 +263,8 @@ func (r Runner) BootSimulator(ctx context.Context, tracker *ProcessTracker, xcru
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
 			return envelope.New(envelope.CodeInternal, "simulator boot timed out after %s", defaultBootTimeout).WithRetryable(true)
 		}
-		msg := strings.TrimSpace(sanitize.Strip(stderrStr))
-		if msg == "" {
-			msg = err.Error()
-		}
-		return envelope.New(envelope.CodeInternal, "simctl bootstatus failed: %s", msg)
+		_ = stderrStr
+		return envelope.New(envelope.CodeInternal, "simctl bootstatus failed")
 	}
 	emitPhase("ready")
 	return nil
@@ -306,15 +303,11 @@ func (r Runner) ShutdownSimulator(ctx context.Context, xcrunPath, deviceSet, udi
 		"simctl", "--set", deviceSet, "shutdown", udid,
 	}, r.baseEnv(), nil, &stdout, &stderr)
 	if err != nil {
-		msg := strings.TrimSpace(sanitize.Strip(stderr.String()))
 		// Already shutdown is idempotent housekeeping success.
-		if strings.Contains(strings.ToLower(msg), "current state: shutdown") {
+		if strings.Contains(strings.ToLower(stderr.String()), "current state: shutdown") {
 			return nil
 		}
-		if msg == "" {
-			msg = err.Error()
-		}
-		return envelope.New(envelope.CodeInternal, "simctl shutdown failed: %s", msg)
+		return envelope.New(envelope.CodeInternal, "simctl shutdown failed")
 	}
 	return nil
 }
@@ -1059,7 +1052,7 @@ func (r Runner) PullFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 		}
 		root, err := os.OpenRoot(containerDir)
 		if err != nil {
-			return 0, envelope.New(envelope.CodeInternal, "open simulator app data container: %v", err)
+			return 0, envelope.New(envelope.CodeInternal, "open simulator app data container failed")
 		}
 		defer root.Close()
 		info, err := root.Stat(cleanRel)
@@ -1067,14 +1060,14 @@ func (r Runner) PullFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 			if errors.Is(err, os.ErrNotExist) {
 				return 0, envelope.New(envelope.CodeNotFound, "file %q not found in app data container", cleanRel)
 			}
-			return 0, envelope.New(envelope.CodeInvalidInput, "stat %q in app data container: %v", cleanRel, err)
+			return 0, envelope.New(envelope.CodeInvalidInput, "cannot access %q in app data container", cleanRel)
 		}
 		if !info.Mode().IsRegular() {
 			return 0, envelope.New(envelope.CodeInvalidInput, "container path %q is not a regular file", cleanRel)
 		}
 		f, err := root.Open(cleanRel)
 		if err != nil {
-			return 0, envelope.New(envelope.CodeInternal, "open %q in app data container: %v", cleanRel, err)
+			return 0, envelope.New(envelope.CodeInternal, "open %q in app data container failed", cleanRel)
 		}
 		defer f.Close()
 		return io.Copy(out, f)
@@ -1142,29 +1135,51 @@ func (r Runner) PushFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 		}
 		root, err := os.OpenRoot(containerDir)
 		if err != nil {
-			return 0, envelope.New(envelope.CodeInternal, "open simulator app data container: %v", err)
+			return 0, envelope.New(envelope.CodeInternal, "open simulator app data container failed")
 		}
 		defer root.Close()
-		if dir := path.Dir(cleanRel); dir != "." && dir != "" {
+		dir := path.Dir(cleanRel)
+		if dir != "." && dir != "" {
 			if err := root.MkdirAll(dir, 0o755); err != nil {
-				return 0, envelope.New(envelope.CodeInvalidInput, "create parent directory in app data container: %v", err)
+				return 0, envelope.New(envelope.CodeInvalidInput, "create parent directory in app data container failed")
 			}
 		}
-		f, err := root.OpenFile(cleanRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			return 0, envelope.New(envelope.CodeInvalidInput, "open %q in app data container for write: %v", cleanRel, err)
+		var rnd [12]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return 0, envelope.New(envelope.CodeInternal, "generate temporary push filename failed")
 		}
+		tmpRel := ".ds-push-" + hex.EncodeToString(rnd[:])
+		if dir != "." && dir != "" {
+			tmpRel = path.Join(dir, tmpRel)
+		}
+		f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return 0, envelope.New(envelope.CodeInvalidInput, "create temporary file in app data container failed")
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = root.Remove(tmpRel)
+			}
+		}()
 		n, cerr := io.Copy(f, io.LimitReader(src, maxBytes+1))
 		closeErr := f.Close()
 		if cerr != nil {
-			return n, envelope.New(envelope.CodeInternal, "write file into app data container: %v", cerr)
+			return n, envelope.New(envelope.CodeInternal, "write file into app data container failed")
 		}
 		if n > maxBytes {
 			return n, envelope.New(envelope.CodeInvalidInput, "pushed file exceeds %d byte cap", maxBytes)
 		}
 		if closeErr != nil {
-			return n, envelope.New(envelope.CodeInternal, "close pushed file: %v", closeErr)
+			return n, envelope.New(envelope.CodeInternal, "close pushed file failed")
 		}
+		if tracker != nil && tracker.Stopped() {
+			return n, envelope.New(envelope.CodePreempted, "access revoked")
+		}
+		if err := root.Rename(tmpRel, cleanRel); err != nil {
+			return n, envelope.New(envelope.CodeInvalidInput, "replace %q in app data container failed", cleanRel)
+		}
+		committed = true
 		return n, nil
 	}
 
@@ -1247,24 +1262,20 @@ func checkDevicectlOutcome(raw []byte, op string) error {
 		} `json:"info"`
 	}
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
-		return envelope.New(envelope.CodeInternal, "parse %s JSON: %v", op, err)
+		return envelope.New(envelope.CodeInternal, "parse %s JSON failed", op)
 	}
 	if doc.Info.Outcome != "" && !strings.EqualFold(doc.Info.Outcome, "success") {
-		return envelope.New(envelope.CodeInternal, "%s reported outcome %q", op, doc.Info.Outcome)
+		return envelope.New(envelope.CodeInternal, "%s did not succeed", op)
 	}
 	return nil
 }
 
-func wrapXcrunErr(op string, tracker *ProcessTracker, ctx context.Context, stderr string, err error) error {
+func wrapXcrunErr(op string, tracker *ProcessTracker, ctx context.Context, _ string, err error) error {
 	if tracker != nil && tracker.Stopped() {
 		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return envelope.New(envelope.CodeInternal, "%s timed out", op).WithRetryable(true)
 	}
-	msg := strings.TrimSpace(sanitize.Strip(stderr))
-	if msg == "" {
-		msg = err.Error()
-	}
-	return envelope.New(envelope.CodeInternal, "%s failed: %s", op, msg)
+	return envelope.New(envelope.CodeInternal, "%s failed", op)
 }

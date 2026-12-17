@@ -539,19 +539,29 @@ func runIOSLogs(env *registry.Env, in registry.Input) (registry.Result, error) {
 	defer cancel()
 
 	dst := env.Streams.Out
-	var outFile *os.File
+	var (
+		outPath string
+		tmpFile *os.File
+		tmpPath string
+	)
 	if outFlag != "" {
-		outPath, perr := resolveLocalCLIPath(env, outFlag)
+		var perr error
+		outPath, perr = resolveLocalCLIPath(env, outFlag)
 		if perr != nil {
 			return registry.Result{}, perr
 		}
-		f, ferr := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		f, ferr := os.CreateTemp(filepath.Dir(outPath), ".device-slot-logs-*")
 		if ferr != nil {
-			return registry.Result{}, envelope.New(envelope.CodeInternal, "open logs output %s: %v", outPath, ferr)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "create temporary logs output near %s: %v", outPath, ferr)
 		}
-		outFile = f
+		tmpPath = f.Name()
+		if cerr := f.Chmod(0o600); cerr != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod temporary logs output: %v", cerr)
+		}
+		tmpFile = f
 		dst = f
-		defer outFile.Close()
 	}
 
 	err = ioscap.NewLocalClient(sock).Logs(ctx, ioscap.Request{
@@ -560,11 +570,24 @@ func runIOSLogs(env *registry.Env, in registry.Input) (registry.Result, error) {
 		DurationMS: dur.Milliseconds(),
 		MaxBytes:   maxBytes,
 	}, dst)
+	if tmpFile != nil {
+		cerr := tmpFile.Close()
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return registry.Result{}, err
+		}
+		if cerr != nil {
+			_ = os.Remove(tmpPath)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "close temporary logs output: %v", cerr)
+		}
+		if rerr := os.Rename(tmpPath, outPath); rerr != nil {
+			_ = os.Remove(tmpPath)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "move logs output into %s: %v", outPath, rerr)
+		}
+		return ok(map[string]any{"op": ioscap.OpLogs, "bundle_id": bundleID, "out": outFlag})
+	}
 	if err != nil {
 		return registry.Result{}, err
-	}
-	if outFile != nil {
-		return ok(map[string]any{"op": ioscap.OpLogs, "bundle_id": bundleID, "out": outFlag})
 	}
 	zero := 0
 	return registry.Result{RawExit: &zero}, nil
@@ -646,20 +669,31 @@ func runIOSPull(env *registry.Env, in registry.Input) (registry.Result, error) {
 			"dry_run":     true,
 		})
 	}
-	f, err := os.OpenFile(localPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	tmpFile, err := os.CreateTemp(filepath.Dir(localPath), ".device-slot-pull-*")
 	if err != nil {
-		return registry.Result{}, envelope.New(envelope.CodeInternal, "open local destination %s: %v", localPath, err)
+		return registry.Result{}, envelope.New(envelope.CodeInternal, "create temporary pull destination near %s: %v", localPath, err)
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod temporary pull destination: %v", err)
 	}
 	ctx, cancel := iosOpContext()
 	defer cancel()
-	n, perr := ioscap.NewLocalClient(sock).Pull(ctx, bundleID, relPath, f)
-	cerr := f.Close()
+	n, perr := ioscap.NewLocalClient(sock).Pull(ctx, bundleID, relPath, tmpFile)
+	cerr := tmpFile.Close()
 	if perr != nil {
-		_ = os.Remove(localPath)
+		_ = os.Remove(tmpPath)
 		return registry.Result{}, perr
 	}
 	if cerr != nil {
-		return registry.Result{}, envelope.New(envelope.CodeInternal, "close local destination %s: %v", localPath, cerr)
+		_ = os.Remove(tmpPath)
+		return registry.Result{}, envelope.New(envelope.CodeInternal, "close temporary pull destination: %v", cerr)
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return registry.Result{}, envelope.New(envelope.CodeInternal, "move pulled file into %s: %v", localPath, err)
 	}
 	return ok(map[string]any{
 		"op":          ioscap.OpPull,

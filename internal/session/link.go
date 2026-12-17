@@ -126,7 +126,8 @@ type Link struct {
 	lost                 []*carrierWork           // lost carriers' work not yet joined
 	pubEpoch             uint64                   // epoch of the published carrier
 	candSeq              uint32                   // Caller: last candidate sequence
-	onNote               func(tunnel.Note)        // Caller: screen_tx receiver
+	onNote               func(tunnel.Note)        // Caller: screen_tx / boot_phase receiver
+	pendingBootNotes     []tunnel.Note            // Caller: early boot_phase notes buffered until SetNoteHandler
 	// candCancel ends the Host's candidate round.
 	candCancel context.CancelFunc
 	candRound  uint32             // the Host's candidate round (its Caller sequence)
@@ -263,10 +264,7 @@ func (l *Link) prepare(c Carrier) {
 		c.SetScreenStats(stats)
 	}
 	if l.cfg.Caller {
-		l.mu.Lock()
-		onNote := l.onNote
-		l.mu.Unlock()
-		c.SetNoteHandler(l.callerNote(onNote))
+		c.SetNoteHandler(l.callerNote())
 	}
 	if !l.cfg.Caller {
 		c.SetCommitGuard(l.guardCommit)

@@ -115,7 +115,7 @@ func TestDispatcherIsDefaultDeny(t *testing.T) {
 		}
 	})
 	t.Run("register_outside_closed_set", func(t *testing.T) {
-		if err := NewDispatcher(nil, nil, tunnel.DirCallerToHost).Handle("cap/ios", func(context.Context, tunnel.StreamHeader, tunnel.Stream) {}); err == nil {
+		if err := NewDispatcher(nil, nil, tunnel.DirCallerToHost).Handle("cap/unknown", func(context.Context, tunnel.StreamHeader, tunnel.Stream) {}); err == nil {
 			t.Fatal("registered a handler outside the closed capability set")
 		}
 	})

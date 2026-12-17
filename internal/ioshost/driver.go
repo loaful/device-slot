@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -42,8 +43,13 @@ type device struct {
 	revoked        bool
 	revokeReason   envelope.Code
 	done           chan struct{}
-	closeOnce      sync.Once
 	registeredGate map[*session.Gate]bool
+
+	cleanupOnce    sync.Once
+	cleanupDone    chan struct{}
+	cleanupPending atomic.Bool
+	cleanupErrMu   sync.Mutex
+	cleanupErr     error
 
 	bootedByLease bool
 	bootDone      chan struct{}
@@ -114,6 +120,7 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		ctx:            ctx,
 		cancel:         cancel,
 		done:           make(chan struct{}),
+		cleanupDone:    make(chan struct{}),
 		registeredGate: map[*session.Gate]bool{},
 		bootPhase:      "ready",
 	}
@@ -155,12 +162,16 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 			berr := dev.ops.BootSimulator(dev.ctx, dev.tracker, dev.xcrunPath, target.DeviceSet, target.UDID, onPhase)
 			dev.bootMu.Lock()
 			dev.bootErr = berr
-			if berr == nil {
-				dev.bootPhase = "ready"
-			} else {
-				dev.bootPhase = "failed"
+			finalPhase := "ready"
+			if berr != nil {
+				finalPhase = "failed"
 			}
+			needEmit := dev.bootPhase != finalPhase
+			dev.bootPhase = finalPhase
 			dev.bootMu.Unlock()
+			if needEmit && spec.OnBootPhase != nil {
+				spec.OnBootPhase(finalPhase)
+			}
 		}()
 	}
 
@@ -232,7 +243,10 @@ func (d *device) CheckActive() error {
 
 // Revoke seals access, cancels active contexts, SIGKILLs every tracked child
 // process group (-pgid), and joins cmd.Wait() for every started child BEFORE
-// returning (v1.0.0 spec §4.2, Owner Stop <= 500 ms).
+// returning (v1.0.0 spec §4.2, Owner Stop <= 500 ms). Post-barrier inert
+// housekeeping (staging dir removal and simulator shutdown if booted by this
+// lease) is launched asynchronously outside the access barrier and joined by
+// WaitCleanup before the pool lease is released.
 func (d *device) Revoke(reason envelope.Code) error {
 	d.mu.Lock()
 	first := !d.revoked
@@ -247,39 +261,59 @@ func (d *device) Revoke(reason envelope.Code) error {
 	if first {
 		close(d.done)
 	}
+	d.startCleanup()
 	return err
 }
 
 // Done is closed when Revoke completes.
 func (d *device) Done() <-chan struct{} { return d.done }
 
-// WaitCleanup is a no-op because Close performs post-barrier housekeeping
-// synchronously after the barrier completes.
-func (d *device) WaitCleanup() {}
-
-// CleanupPending reports false for iOS Goal 01 (zero host reverse mappings).
-func (d *device) CleanupPending() bool { return false }
-
-// Close runs post-barrier inert housekeeping: ensures Revoke has completed,
-// joins any boot goroutine, deletes the 0700 staging directory, and shuts down
-// the simulator ONLY if this lease booted it (v1.0.0 spec §§2.2, 4.2).
-func (d *device) Close() error {
-	var closeErr error
-	d.closeOnce.Do(func() {
-		_ = d.Revoke(envelope.CodeLeaseExpired)
-		if d.bootDone != nil {
-			<-d.bootDone
-		}
-		if d.stagingDir != "" {
-			_ = os.RemoveAll(d.stagingDir)
-		}
-		if d.bootedByLease && d.target.IsSimulator {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			closeErr = d.ops.ShutdownSimulator(shutCtx, d.xcrunPath, d.target.DeviceSet, d.target.UDID)
-			cancel()
-		}
+func (d *device) startCleanup() {
+	d.cleanupOnce.Do(func() {
+		go func() {
+			defer close(d.cleanupDone)
+			if d.bootDone != nil {
+				<-d.bootDone
+			}
+			if d.stagingDir != "" {
+				_ = os.RemoveAll(d.stagingDir)
+			}
+			if d.bootedByLease && d.target.IsSimulator {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				err := d.ops.ShutdownSimulator(shutCtx, d.xcrunPath, d.target.DeviceSet, d.target.UDID)
+				cancel()
+				if err != nil {
+					d.cleanupPending.Store(true)
+					d.cleanupErrMu.Lock()
+					d.cleanupErr = err
+					d.cleanupErrMu.Unlock()
+				}
+			}
+		}()
 	})
-	return closeErr
+}
+
+// WaitCleanup joins the post-barrier housekeeping goroutine (boot goroutine
+// drain, staging dir removal, and simulator shutdown when booted by this lease)
+// BEFORE the host worker releases or reuses the pool slot.
+func (d *device) WaitCleanup() {
+	d.startCleanup()
+	<-d.cleanupDone
+}
+
+// CleanupPending reports whether post-barrier device cleanup (such as shutting
+// down a lease-booted simulator) failed confirmation and requires the slot to
+// be parked as cleanup_pending.
+func (d *device) CleanupPending() bool { return d.cleanupPending.Load() }
+
+// Close ensures Revoke and post-barrier housekeeping have completed and returns
+// any unconfirmed cleanup error (v1.0.0 spec §§2.2, 4.2).
+func (d *device) Close() error {
+	_ = d.Revoke(envelope.CodeLeaseExpired)
+	d.WaitCleanup()
+	d.cleanupErrMu.Lock()
+	defer d.cleanupErrMu.Unlock()
+	return d.cleanupErr
 }
 
 // --- ioscap.Backend implementation ---

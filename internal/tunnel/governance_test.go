@@ -36,9 +36,11 @@ func TestGovernanceEchoAndNotesBeforeCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	host.SendScreenTx(2, 41)
+	host.SendBootPhase(BootPhaseMigration)
 	// The wrong direction is ignored.
 	_ = host.SendPrepare(PathRelay, 9)
 	caller.SendScreenTx(2, 99)
+	caller.SendBootPhase(BootPhaseReady)
 	select {
 	case n := <-hostNotes:
 		if n.Type != CtlTypePrepare || n.Path != PathRelay || n.Seq != 3 {
@@ -47,13 +49,28 @@ func TestGovernanceEchoAndNotesBeforeCommit(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("prepare never reached the Host")
 	}
-	select {
-	case n := <-callerNotes:
-		if n.Type != CtlTypeScreenTx || n.Gen != 2 || n.Sent != 41 {
-			t.Fatalf("caller note %+v", n)
+	seenScreenTx := false
+	seenBootPhase := false
+	for !seenScreenTx || !seenBootPhase {
+		select {
+		case n := <-callerNotes:
+			switch n.Type {
+			case CtlTypeScreenTx:
+				if n.Gen != 2 || n.Sent != 41 {
+					t.Fatalf("caller screen_tx note %+v", n)
+				}
+				seenScreenTx = true
+			case CtlTypeBootPhase:
+				if n.BootPhase != BootPhaseMigration {
+					t.Fatalf("caller boot_phase note %+v", n)
+				}
+				seenBootPhase = true
+			default:
+				t.Fatalf("unexpected caller note %+v", n)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("missing caller notes: screen_tx=%v boot_phase=%v", seenScreenTx, seenBootPhase)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("screen_tx never reached the Caller")
 	}
 	if _, err := caller.Echo(ctx); err != nil {
 		t.Fatal(err)
@@ -76,6 +93,10 @@ func TestGovernanceCtlMessagesValidate(t *testing.T) {
 		{Type: CtlTypeScreenTx, Gen: 1},
 		{Type: CtlTypeScreenTx, Gen: 1, Bytes: 4, Path: PathRelay},
 		{Type: CtlTypeProgress, Gen: 3},
+		{Type: CtlTypeBootPhase},
+		{Type: CtlTypeBootPhase, BootPhase: "bogus"},
+		{Type: CtlTypeBootPhase, BootPhase: BootPhaseReady, Path: PathRelay},
+		{Type: CtlTypeEcho, Nonce: "a", BootPhase: BootPhaseReady},
 	}
 	for _, m := range bad {
 		if validateCtlMessage(m) == nil {
@@ -87,6 +108,11 @@ func TestGovernanceCtlMessagesValidate(t *testing.T) {
 		{Type: CtlTypeEchoAck, Nonce: "a"},
 		{Type: CtlTypePrepare, Path: PathDirectLAN, Attempt: 1},
 		{Type: CtlTypeScreenTx, Gen: 1, Bytes: 4},
+		{Type: CtlTypeBootPhase, BootPhase: BootPhaseStarting},
+		{Type: CtlTypeBootPhase, BootPhase: BootPhaseBooting},
+		{Type: CtlTypeBootPhase, BootPhase: BootPhaseMigration},
+		{Type: CtlTypeBootPhase, BootPhase: BootPhaseReady},
+		{Type: CtlTypeBootPhase, BootPhase: BootPhaseFailed},
 	}
 	for _, m := range good {
 		if err := validateCtlMessage(m); err != nil {

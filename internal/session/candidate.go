@@ -119,21 +119,42 @@ func (l *Link) SendScreenTx(gen uint32, seq uint64) {
 	}
 }
 
-// SetNoteHandler installs the lease-level receiver of the Host's
-// screen_tx notes on every carrier (Caller).
+// SendBootPhase forwards a Host simulator boot-phase transition on the serving
+// carrier.
+func (l *Link) SendBootPhase(phase string) {
+	if l == nil || l.cfg.Caller || !tunnel.ValidBootPhase(phase) {
+		return
+	}
+	if c := l.Current(); c != nil {
+		c.SendBootPhase(phase)
+	}
+}
+
+// SetNoteHandler installs the lease-level receiver of the Host's notes
+// (screen_tx, boot_phase) on every carrier (Caller), flushing any buffered
+// early boot_phase notes in arrival order.
 func (l *Link) SetNoteHandler(fn func(tunnel.Note)) {
 	l.mu.Lock()
 	l.onNote = fn
 	cur := l.cur
+	var pending []tunnel.Note
+	if fn != nil && len(l.pendingBootNotes) > 0 {
+		pending = l.pendingBootNotes
+		l.pendingBootNotes = nil
+	}
 	l.mu.Unlock()
 	if cur != nil && l.cfg.Caller {
-		cur.SetNoteHandler(l.callerNote(fn))
+		cur.SetNoteHandler(l.callerNote())
+	}
+	for _, n := range pending {
+		fn(n)
 	}
 }
 
 // callerNote routes the Host's notes on the Caller: a prepare stop ends
-// the candidate dial it names; every other note goes to fn.
-func (l *Link) callerNote(fn func(tunnel.Note)) func(tunnel.Note) {
+// the candidate dial it names; every other note goes to the installed handler
+// (buffering early boot_phase notes until a handler is installed).
+func (l *Link) callerNote() func(tunnel.Note) {
 	return func(n tunnel.Note) {
 		if n.Type == tunnel.CtlTypePrepare {
 			if n.Stop {
@@ -141,6 +162,12 @@ func (l *Link) callerNote(fn func(tunnel.Note)) func(tunnel.Note) {
 			}
 			return
 		}
+		l.mu.Lock()
+		fn := l.onNote
+		if fn == nil && n.Type == tunnel.CtlTypeBootPhase && len(l.pendingBootNotes) < 8 {
+			l.pendingBootNotes = append(l.pendingBootNotes, n)
+		}
+		l.mu.Unlock()
 		if fn != nil {
 			fn(n)
 		}

@@ -3,7 +3,9 @@ package ios_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -593,4 +595,83 @@ func TestParseSimctlListAppsOpenStepMultiline(t *testing.T) {
 	if apps[1].BundleID != "com.loaful.deviceslot.i1probe" || apps[1].Name != "I1 Probe" || apps[1].Version != "1" || apps[1].AppType != "User" {
 		t.Fatalf("apps[1] = %+v", apps[1])
 	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent && len(f.prefix) > 0 {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+// TestS33SimulatorPushFileAtomicOnMidStreamError verifies S3-3: a simulator
+// PushFile writes to a sibling temporary file inside os.Root and renames it
+// only after full copy + cap check + close + active check succeed, leaving any
+// pre-existing destination intact and cleaning up temp files on error.
+func TestS33SimulatorPushFileAtomicOnMidStreamError(t *testing.T) {
+	tmp := t.TempDir()
+	containerDir := filepath.Join(tmp, "container")
+	docsDir := filepath.Join(containerDir, "Documents")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(docsDir, "existing.txt")
+	if err := os.WriteFile(targetFile, []byte("original-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeXcrun := filepath.Join(tmp, "xcrun")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' %q
+`, containerDir)
+	if err := os.WriteFile(fakeXcrun, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := ios.Runner{Environ: []string{"PATH=/usr/bin:/bin"}}
+	tracker := ios.NewProcessTracker()
+	simTarget := ios.Target{
+		IsSimulator: true,
+		UDID:        "11111111-2222-3333-4444-555555555555",
+		DeviceSet:   "/tmp/ds-s33-set",
+	}
+
+	// Case 1: Mid-stream read error must preserve original file and clean temp.
+	_, err := runner.PushFile(context.Background(), tracker, fakeXcrun, simTarget, "com.example.demo", "Documents/existing.txt", tmp, &failingReader{
+		prefix: []byte("partial"),
+		err:    errors.New("broken stream"),
+	}, 1024)
+	if err == nil {
+		t.Fatal("expected error from mid-stream read failure")
+	}
+	got, rerr := os.ReadFile(targetFile)
+	if rerr != nil || string(got) != "original-content" {
+		t.Fatalf("existing file clobbered after read error: (%q, %v)", got, rerr)
+	}
+	if ents, _ := os.ReadDir(docsDir); len(ents) != 1 || ents[0].Name() != "existing.txt" {
+		t.Fatalf("leftover temp files in Documents: %v", ents)
+	}
+
+	// Case 2: Size-cap overflow must preserve original file and clean temp.
+	_, err = runner.PushFile(context.Background(), tracker, fakeXcrun, simTarget, "com.example.demo", "Documents/existing.txt", tmp, strings.NewReader("0123456789"), 4)
+	if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+		t.Fatalf("expected invalid_input on size cap overflow, got %v", err)
+	}
+	got, rerr = os.ReadFile(targetFile)
+	if rerr != nil || string(got) != "original-content" {
+		t.Fatalf("existing file clobbered after size cap error: (%q, %v)", got, rerr)
+	}
+	if ents, _ := os.ReadDir(docsDir); len(ents) != 1 || ents[0].Name() != "existing.txt" {
+		t.Fatalf("leftover temp files after size cap error: %v", ents)
+	}
+	_ = io.EOF
 }

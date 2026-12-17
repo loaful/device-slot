@@ -580,6 +580,7 @@ type Session struct {
 	commitGuard         func(path PathKind, base, epoch uint64) error
 	onProgress          func(phase ClosePhase, bytes uint64)
 	onNote              func(Note)
+	pendingBootNotes    []Note
 	pathStats           func() PathStats
 	echoes              echoWaiters
 	peerSent, peerLost  atomic.Uint64
@@ -1801,6 +1802,11 @@ func (s *Session) ctlReadLoop() {
 		case CtlTypeScreenTx:
 			if s.isClient {
 				s.deliverNote(Note{Type: CtlTypeScreenTx, Gen: msg.Gen, Sent: msg.Bytes})
+			}
+
+		case CtlTypeBootPhase:
+			if s.isClient {
+				s.deliverNote(Note{Type: CtlTypeBootPhase, BootPhase: msg.BootPhase})
 			}
 
 		case CtlTypeScreen:

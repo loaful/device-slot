@@ -906,3 +906,312 @@ int main(void) {
 	t.Logf("I1 confirmed pre-booted simulator stayed Booted after Close")
 	_ = io.Discard
 }
+
+// TestS31ShutdownBarrierBeforePoolReleaseAndCleanupPending verifies S3-1:
+//   - Owner Stop returns <= 500 ms while ShutdownSimulator is latched, and the
+//     pool lease (leases/<udid>.json) stays held until WaitCleanup joins
+//     ShutdownSimulator;
+//   - When ShutdownSimulator fails, WaitCleanup marks CleanupPending=true so
+//     lend.RunWorker parks the simulator as cleanup_pending (keeping M1 active)
+//     and surfaces a non-nil cleanup error (without leaking raw stderr).
+func TestS31ShutdownBarrierBeforePoolReleaseAndCleanupPending(t *testing.T) {
+	const (
+		simUDID = "CCCCCCCC-1111-2222-3333-444455556666"
+		simSet  = "/tmp/ds-s31-simset"
+	)
+
+	startWorkerSession := func(t *testing.T, stateDir, fakeXcrun string) (
+		brokerURL string,
+		leaseID string,
+		fence uint64,
+		ctlSock string,
+		remoteSess *ioscap.RemoteSession,
+		workerResCh chan struct {
+			res lend.WorkerResult
+			err error
+		},
+		cancel context.CancelFunc,
+	) {
+		t.Helper()
+		brokerURL = startIOSTestBroker(t)
+		ctx, cancelFn := context.WithTimeout(context.Background(), 20*time.Second)
+		now := time.Now().UTC()
+		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting := make(chan struct{}, 2)
+		offer, err := lend.NewCallerOffer(sec, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{
+			Platform:  lend.PlatformFilterIOS,
+			Kind:      lend.KindFilterSimulator,
+			Transport: lend.TransportRelay,
+			OnWaiting: func() {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		type bootPair struct {
+			res *lend.BootstrapResult
+			err error
+		}
+		bootCh := make(chan bootPair, 1)
+		go func() {
+			r, berr := offer.WaitForGrantWithSignaling(ctx, nil)
+			bootCh <- bootPair{res: r, err: berr}
+		}()
+		<-waiting
+
+		activated := make(chan lend.ActiveLendInfo, 1)
+		wCh := make(chan struct {
+			res lend.WorkerResult
+			err error
+		}, 1)
+		go func() {
+			wres, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				HostDriver: ioshost.Driver{
+					Ops:       ios.Runner{Environ: []string{"PATH=/usr/bin:/bin"}},
+					XcrunPath: fakeXcrun,
+				},
+				Transport:         lend.TransportRelay,
+				StateDir:          stateDir,
+				ConfiguredBrokers: []string{brokerURL},
+				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+					return []lend.DeviceOption{{
+						Platform:       tunnel.PlatformIOS,
+						DeviceKind:     tunnel.DeviceKindSimulator,
+						Serial:         simUDID,
+						State:          "shutdown",
+						Model:          "iPhone 17 Pro",
+						OSVersion:      "iOS 27.0",
+						DeviceSet:      simSet,
+						RequiresBoot:   true,
+						WDAEligibility: hostcap.WDANotBuilt,
+					}}, nil
+				},
+				StartControl: startIOSTestControl,
+				Presenter: lend.PresenterFunc(func(_ context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
+					d := prompt.Devices[0]
+					return lend.ConsentSelection{
+						Action:         lend.ActionGrant,
+						Serial:         d.Serial,
+						Platform:       d.Platform,
+						DeviceKind:     d.DeviceKind,
+						DeviceSet:      d.DeviceSet,
+						WDAEligibility: d.WDAEligibility,
+						Rights:         lend.RightsDebug,
+						TTL:            time.Minute,
+					}, nil
+				}),
+				OnGrantActivated: func(info lend.ActiveLendInfo) {
+					activated <- info
+				},
+			})
+			wCh <- struct {
+				res lend.WorkerResult
+				err error
+			}{res: wres, err: werr}
+		}()
+
+		bp := <-bootCh
+		if bp.err != nil {
+			t.Fatalf("WaitForGrantWithSignaling: %v", bp.err)
+		}
+		t.Cleanup(func() { _ = bp.res.Signaling.Close() })
+		tk := bp.res.Grant.Ticket
+		dataDialer, err := lend.NewLendDataDialer(brokerURL, bp.res.Grant.DataRouteID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaseDL := tunnel.NewDualDeadline(tk.LeaseID, time.Unix(tk.ExpiresAtUnix, 0).UTC(), time.Minute, nil, nil)
+		carrier, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:             bp.res,
+			Secret:           sec,
+			DataDialer:       dataDialer,
+			RelayDialTimeout: 5 * time.Second,
+			LeaseDL:          leaseDL,
+			CtlDL:            leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		})
+		if err != nil {
+			t.Fatalf("NegotiateCallerSession: %v", err)
+		}
+		link := session.NewLink(carrier, session.LinkConfig{Caller: true})
+		rs := ioscap.NewRemoteSessionWithOptions(tk, link, ioscap.RemoteSessionOptions{})
+		t.Cleanup(func() {
+			_ = rs.Close()
+			_ = link.Close()
+		})
+		act := <-activated
+		return brokerURL, tk.LeaseID, tk.Fence, act.ControlSocket, rs, wCh, cancelFn
+	}
+
+	t.Run("pool_lease_retained_until_shutdown_completes_and_stop_under_500ms", func(t *testing.T) {
+		tmp := shortTempDir(t, "ds-s31a-")
+		stateDir := filepath.Join(tmp, "state")
+		shutEntered := filepath.Join(tmp, "shut.entered")
+		shutRelease := filepath.Join(tmp, "shut.release")
+		fakeXcrun := filepath.Join(tmp, "xcrun")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+tool="$1"; shift
+if [ "$tool" = "simctl" ]; then
+  shift; shift
+  sub="$1"; shift
+  case "$sub" in
+    bootstatus)
+      echo "Finished"
+      exit 0
+      ;;
+    shutdown)
+      touch %q
+      while [ ! -f %q ]; do
+        sleep 0.02
+      done
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+`, shutEntered, shutRelease)
+		if err := os.WriteFile(fakeXcrun, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, leaseID, fence, _, _, wCh, cancel := startWorkerSession(t, stateDir, fakeXcrun)
+		defer cancel()
+
+		// Trigger Owner Stop via RequestControlRevokeAccess:
+		//   1. onAccess MUST fire <= 500 ms even while ShutdownSimulator is latched;
+		//   2. RequestControlRevokeAccess and pool lease release MUST wait until
+		//      WaitCleanup joins ShutdownSimulator.
+		stopStart := time.Now()
+		accessCh := make(chan time.Duration, 1)
+		revokeDone := make(chan error, 1)
+		go func() {
+			rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer rcancel()
+			revokeDone <- adbadapter.RequestControlRevokeAccess(rctx, stateDir, leaseID, fence, envelope.CodePreempted, func() {
+				accessCh <- time.Since(stopStart)
+			})
+		}()
+
+		select {
+		case elapsed := <-accessCh:
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("Owner Stop access barrier took %s while shutdown latched, want <= 500ms", elapsed)
+			}
+		case err := <-revokeDone:
+			t.Fatalf("RequestControlRevokeAccess returned before onAccess: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Owner Stop access barrier")
+		}
+
+		// Wait until ShutdownSimulator has actually started.
+		waitDeadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(shutEntered); err == nil {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatal("ShutdownSimulator never started")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// While ShutdownSimulator is blocked, leases/<udid>.json MUST still exist,
+		// RequestControlRevokeAccess MUST still wait on reuse settlement, and
+		// RunWorker MUST still be waiting in WaitCleanup().
+		time.Sleep(100 * time.Millisecond)
+		leasePath := store.LeaseFile(stateDir, simUDID)
+		if _, err := os.Stat(leasePath); err != nil {
+			t.Fatalf("lease file removed BEFORE ShutdownSimulator finished: %v", err)
+		}
+		select {
+		case err := <-revokeDone:
+			t.Fatalf("RequestControlRevokeAccess settled reuse BEFORE ShutdownSimulator finished: %v", err)
+		default:
+		}
+		select {
+		case out := <-wCh:
+			t.Fatalf("RunWorker returned BEFORE ShutdownSimulator finished: %+v", out)
+		default:
+		}
+
+		// Release ShutdownSimulator latch -> reuse settles, RunWorker completes, lease deleted.
+		if err := os.WriteFile(shutRelease, []byte("go"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-revokeDone; err != nil {
+			t.Fatalf("RequestControlRevokeAccess after clean shutdown: %v", err)
+		}
+		out := <-wCh
+		if out.err != nil {
+			t.Fatalf("RunWorker returned error after clean shutdown: %v", out.err)
+		}
+		if _, err := os.Stat(leasePath); !os.IsNotExist(err) {
+			t.Fatalf("lease file still exists after clean shutdown: %v", err)
+		}
+	})
+
+	t.Run("shutdown_failure_parks_cleanup_pending_and_returns_error", func(t *testing.T) {
+		tmp := shortTempDir(t, "ds-s31b-")
+		stateDir := filepath.Join(tmp, "state")
+		fakeXcrun := filepath.Join(tmp, "xcrun")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+tool="$1"; shift
+if [ "$tool" = "simctl" ]; then
+  shift; shift
+  sub="$1"; shift
+  case "$sub" in
+    bootstatus)
+      echo "Finished"
+      exit 0
+      ;;
+    shutdown)
+      echo "SHUTDOWN-SECRET-STDERR %s" >&2
+      exit 1
+      ;;
+  esac
+fi
+exit 0
+`, simUDID)
+		if err := os.WriteFile(fakeXcrun, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, _, _, rs, wCh, cancel := startWorkerSession(t, stateDir, fakeXcrun)
+		defer cancel()
+
+		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = rs.NotifyCallerReleased(rctx, "done")
+		rcancel()
+
+		out := <-wCh
+		if out.err == nil || out.res.CleanupError == "" {
+			t.Fatalf("expected non-nil cleanup error when shutdown fails, got res=%+v err=%v", out.res, out.err)
+		}
+		if strings.Contains(out.err.Error(), "SHUTDOWN-SECRET-STDERR") {
+			t.Fatalf("shutdown error leaked raw stderr: %v", out.err)
+		}
+		cps, err := store.ReadCleanupPending(stateDir)
+		if err != nil {
+			t.Fatalf("ReadCleanupPending: %v", err)
+		}
+		cp, ok := cps[simUDID]
+		if !ok {
+			t.Fatalf("expected cleanup_pending record for failed shutdown, got %+v", cps)
+		}
+		if cp.Platform != tunnel.PlatformIOS || cp.Kind != tunnel.DeviceKindSimulator || !cp.Remote {
+			t.Fatalf("cleanup_pending metadata = %+v, want ios/simulator remote=true", cp)
+		}
+		// Lease must remain parked (not deleted) so M1 keeps blocking reuse.
+		if _, err := os.Stat(store.LeaseFile(stateDir, simUDID)); err != nil {
+			t.Fatalf("lease file unexpectedly removed on failed shutdown: %v", err)
+		}
+	})
+}
