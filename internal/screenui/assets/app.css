@@ -1,5 +1,6 @@
 /* screenui styles: calibrated darkroom hardware monitor consuming /tokens.css
- * via <html data-theme="dark">. Zero duplicated palette overrides here. */
+ * via <html data-theme="dark">. Fixed zero-CLS status tracks, in-stage overlays,
+ * platform-adaptive hardware deck. Zero duplicated palette overrides here. */
 
 * {
   box-sizing: border-box;
@@ -44,12 +45,13 @@ body {
   overflow: hidden;
 }
 
-/* Fixed 48px translucent darkroom header */
+/* Fixed 48px zero-CLS status bar: deterministic CSS Grid tracks prevent horizontal jitter
+ * across connecting -> waiting -> booting -> live -> switching -> reconnecting -> ended. */
 #status-bar {
   grid-area: status;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, min(11.25rem, 16%)) minmax(0, 1fr) minmax(0, min(5.5rem, 9%)) minmax(0, min(6.75rem, 11%)) minmax(0, min(18.5rem, 26%)) minmax(0, min(8.75rem, 14%));
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-2);
   height: 48px;
   min-height: 48px;
@@ -61,25 +63,8 @@ body {
   overflow: hidden;
 }
 
-.status-group {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.status-left {
-  flex: 1 1 0;
-  overflow: hidden;
-}
-
-.status-right {
-  flex: 0 0 auto;
-  justify-content: flex-end;
-}
-
 .device-meta {
-  flex: 0 1 auto;
+  display: block;
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--text-primary);
@@ -104,18 +89,21 @@ body {
   font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+  min-width: 0;
 }
 
 .pill:empty {
   visibility: hidden;
-  padding-inline: 0;
   border-color: transparent;
   background: transparent;
 }
 
 .pill-conn {
-  min-width: 4.5rem;
+  justify-content: flex-start;
+  padding-inline: var(--space-3);
 }
 
 .pill-conn::before {
@@ -131,13 +119,26 @@ body {
   display: block;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  max-width: clamp(10rem, 24vw, 24rem);
   overflow: hidden;
   text-overflow: ellipsis;
   text-align: center;
 }
 
-/* Refined translucent darkroom status states (quiet dot, never loud neon bricks) */
+/* Keep reserved layout slots for #link-state and #release-btn even when [hidden]
+ * so Playwright isVisible() === false while toggling them causes 0 layout shift. */
+#status-bar #link-state[hidden] {
+  display: block !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+#status-bar #release-btn[hidden] {
+  display: inline-flex !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Refined translucent darkroom status states */
 #screen-app[data-phase="live"] #conn-state {
   background: var(--status-ok-surface);
   border-color: var(--status-ok-border);
@@ -190,27 +191,32 @@ body {
 .release-slot {
   display: inline-flex;
   align-items: center;
-  flex-shrink: 0;
+  justify-content: flex-end;
+  width: 100%;
+  min-width: 0;
 }
 
-/* Calibrated darkroom stage */
+/* Calibrated darkroom stage — fixed bounds, zero reflow across state/rotation */
 #stage {
   grid-area: stage;
   position: relative;
   min-width: 0;
   min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   overflow: hidden;
   background: var(--stage-bg);
   padding: var(--space-3);
 }
 
+/* #screen-mount is pinned to #stage interior so mounting/rotating #screen-display
+ * never shifts #stage or triggers layout shifts. */
 #screen-mount {
+  position: absolute;
+  inset: var(--space-3);
   line-height: 0;
   outline: none;
   border-radius: 8px;
+  opacity: 1;
+  transition: opacity var(--dur-toast) var(--ease-out);
 }
 
 #screen-mount:focus-visible {
@@ -218,11 +224,121 @@ body {
   outline-offset: var(--focus-offset);
 }
 
+/* Spec §9.3: reconnecting keeps last decoded frame visible on screen dimmed to 0.78 */
+#screen-app[data-phase="reconnecting"] #screen-mount {
+  opacity: 0.78;
+}
+
+#screen-app[data-phase="ended"] #screen-mount {
+  opacity: 0.45;
+}
+
 #screen-display {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
   display: block;
   background: #000000;
   border-radius: 8px;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 16px 48px rgba(0, 0, 0, 0.6);
+}
+
+/* In-stage state overlays (waiting, booting, switching, reconnecting, ended):
+ * strictly position:absolute inside #stage, opacity-only visibility, zero stage box change. */
+.stage-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity var(--dur-toast) var(--ease-out);
+}
+
+.stage-overlay[data-overlay="none"] {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.overlay-card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: min(22rem, calc(100% - 24px));
+  min-height: 4.5rem;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-inner);
+  background: var(--stage-chrome-translucent);
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.stage-overlay[data-overlay="ended"] .overlay-card {
+  border-color: var(--status-danger-border);
+}
+
+.overlay-spinner {
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-pill);
+  border: 2px solid var(--border-hairline);
+  border-top-color: var(--accent);
+  flex-shrink: 0;
+  animation: spin 0.72s linear infinite;
+}
+
+.stage-overlay[data-overlay="reconnecting"] .overlay-spinner,
+.stage-overlay[data-overlay="booting"] .overlay-spinner,
+.stage-overlay[data-overlay="switching"] .overlay-spinner {
+  border-top-color: var(--status-warn);
+}
+
+.stage-overlay[data-overlay="ended"] .overlay-spinner {
+  animation: none;
+  border-color: var(--status-danger);
+  background: var(--status-danger-surface);
+}
+
+.stage-overlay[data-overlay="none"] .overlay-spinner {
+  animation: none;
+  visibility: hidden;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.overlay-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.overlay-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.stage-overlay[data-overlay="ended"] .overlay-title {
+  color: var(--status-danger-text);
+}
+
+.overlay-detail {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.4;
+  min-height: 1.15rem;
+  overflow-wrap: anywhere;
 }
 
 /* In-stage floating HUD pill (never reflows #stage) */
@@ -250,7 +366,7 @@ body {
 
 .stage-hud:empty {
   opacity: 0;
-  padding: 0;
+  visibility: hidden;
   border-color: transparent;
   background: transparent;
 }
@@ -292,11 +408,39 @@ body {
   padding-inline: 2px;
 }
 
-/* 3-keycap Android navigation bar */
+/* Navigation cluster adapts column count cleanly between Android (3) and iOS (1 Home) */
 .nav-cluster {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-1);
+}
+
+#screen-app[data-platform="ios"] .nav-cluster {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#screen-app[data-platform="ios"] .keycap {
+  flex-direction: row;
+  min-height: var(--target-min);
+  padding: var(--space-1) var(--space-3);
+}
+
+#screen-app[data-platform="ios"] .key-label {
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+}
+
+/* Power vs Lock SVG icon swap driven by platform */
+.icon-lock {
+  display: none;
+}
+
+#screen-app[data-platform="ios"] .icon-power {
+  display: none;
+}
+
+#screen-app[data-platform="ios"] .icon-lock {
+  display: inline-block;
 }
 
 .keycap {
@@ -317,7 +461,7 @@ body {
   color: var(--text-secondary);
 }
 
-/* Side hardware keys: 2-col volume rocker + wide power key */
+/* Side hardware keys: 2-col volume rocker + wide power/lock key */
 .hw-cluster {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -337,6 +481,16 @@ body {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+}
+
+/* iOS text drawer toggle: on iOS, #text-form collapses cleanly until toggled */
+.drawer-toggle {
+  width: 100%;
+  font-size: var(--text-xs);
+}
+
+#screen-app[data-platform="ios"] #text-group[data-drawer-open="false"] #text-form {
+  display: none;
 }
 
 /* View-only panel inside the same 200px rail (zero stage shift) */
@@ -435,6 +589,8 @@ summary:focus-visible {
 }
 
 #release-btn {
+  width: 100%;
+  max-width: 100%;
   background: var(--status-danger-surface);
   border-color: var(--status-danger-border);
   color: var(--status-danger-text);
@@ -442,7 +598,14 @@ summary:focus-visible {
   font-weight: 600;
   min-width: var(--target-min);
   min-height: var(--target-min);
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  overflow: hidden;
+}
+
+#release-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #text-send {
@@ -452,7 +615,7 @@ summary:focus-visible {
   font-weight: 600;
 }
 
-/* Diagnostics disclosure with crisp rotating SVG chevron */
+/* Diagnostics disclosure with rotating SVG chevron */
 #diagnostics {
   margin-block-start: auto;
   border-top: 1px solid var(--border-hairline);
@@ -507,7 +670,6 @@ summary:focus-visible {
   min-height: 1.25rem;
 }
 
-/* Reserve #diag-link-row height when hidden so link poll arrival never shifts #stage (S1-4) */
 #diag-link-row[hidden] {
   display: flex !important;
   visibility: hidden !important;
@@ -519,6 +681,8 @@ summary:focus-visible {
 }
 
 .diag-val {
+  flex: 1 1 auto;
+  min-width: 0;
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -558,17 +722,19 @@ summary:focus-visible {
   }
 }
 
-/* Compact status bar on medium widths (768px - 960px, e.g. 844x390 landscape phone) */
-@media (max-width: 960px) and (min-width: 768px) {
-  #link-state {
-    max-width: 12.5rem;
+/* Medium widths (768px - 1099px, e.g. 768x1024, 844x390, 1024x768) */
+@media (max-width: 1099px) and (min-width: 768px) {
+  #status-bar {
+    grid-template-columns: minmax(0, min(8.75rem, 16%)) minmax(0, 1fr) minmax(0, min(5rem, 10%)) minmax(0, min(6.25rem, 12%)) minmax(0, min(11.5rem, 22%)) minmax(0, min(8.25rem, 16%));
   }
 }
 
-/* Narrow viewports (< 768px): compact bottom dock */
+/* Narrow viewports (< 768px): compact zero-CLS 4-column status bar + fixed bottom dock.
+ * Using a fixed dock track (never auto) guarantees 0px #stage delta across live/view-only,
+ * iOS text drawer toggles, and open Diagnostics with changing link telemetry. */
 @media (max-width: 767px) {
   #screen-app {
-    grid-template-rows: 48px minmax(200px, 1fr) auto;
+    grid-template-rows: 48px minmax(200px, 1fr) min(220px, 39dvh);
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "status"
@@ -577,24 +743,27 @@ summary:focus-visible {
   }
 
   #status-bar {
+    grid-template-columns: minmax(0, min(5.5rem, 24%)) minmax(0, 1fr) minmax(0, min(5.75rem, 26%)) minmax(0, min(7.5rem, 34%));
     padding-inline: var(--space-2);
     gap: var(--space-1);
   }
 
-  .status-group {
-    gap: var(--space-1);
-  }
-
   .pill-conn {
-    min-width: 3.5rem;
+    padding-inline: var(--space-2);
   }
 
-  #link-state {
-    display: none;
+  #status-bar #link-state,
+  #status-bar #link-state[hidden],
+  #status-bar #rights-badge {
+    display: none !important;
   }
 
-  #rights-badge:not(.view) {
-    display: none;
+  #stage {
+    padding: var(--space-2);
+  }
+
+  #screen-mount {
+    inset: var(--space-2);
   }
 
   #rail {
@@ -602,11 +771,17 @@ summary:focus-visible {
     border-top: 1px solid var(--border-hairline);
     padding: var(--space-2);
     gap: var(--space-2);
-    max-height: 36dvh;
+    height: 100%;
+    overflow-y: auto;
   }
 
   #controls {
     gap: var(--space-2);
+    min-height: 8.75rem;
+  }
+
+  #view-only-panel {
+    min-height: 8.75rem;
   }
 
   .deck-label {
@@ -641,8 +816,28 @@ summary:focus-visible {
   }
 
   #diagnostics {
-    margin-block-start: 0;
+    margin-block-start: auto;
     padding-block-start: var(--space-1);
+  }
+}
+
+/* Short narrow viewports (e.g. 640x480): keep >= 240px display height inside #stage */
+@media (max-width: 767px) and (max-height: 500px) {
+  #screen-app {
+    grid-template-rows: 48px minmax(200px, 1fr) min(164px, 34dvh);
+  }
+}
+
+/* Extra-narrow viewports (320px at 200% zoom or 320x568): keep every control unclipped inside 320px */
+@media (max-width: 360px) {
+  #status-bar {
+    grid-template-columns: minmax(0, min(4.75rem, 24%)) minmax(0, 1fr) minmax(0, min(5.25rem, 26%)) minmax(0, min(6.5rem, 34%));
+  }
+  #release-btn {
+    padding-inline: var(--space-1);
+  }
+  #release-btn .key-icon {
+    display: none;
   }
 }
 
@@ -654,6 +849,11 @@ summary:focus-visible {
   }
   #controls {
     gap: var(--space-2);
+    min-height: 8.75rem;
+  }
+
+  #view-only-panel {
+    min-height: 8.75rem;
   }
   .deck-label {
     display: none;
@@ -675,7 +875,8 @@ summary:focus-visible {
 
 @media (prefers-reduced-transparency: reduce) {
   #status-bar,
-  .stage-hud {
+  .stage-hud,
+  .overlay-card {
     background: var(--stage-chrome);
     backdrop-filter: none;
   }
@@ -685,8 +886,15 @@ summary:focus-visible {
   button,
   input,
   .stage-hud,
+  .stage-overlay,
+  #screen-mount,
   .diag-chevron {
     transition: opacity 0ms linear;
+  }
+  .overlay-spinner {
+    animation: none;
+    border-color: var(--accent);
+    opacity: 0.85;
   }
   button:active:not(:disabled) {
     transform: none;

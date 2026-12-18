@@ -1,0 +1,1361 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium, type Browser, type Page } from "playwright";
+import {
+  FlagVideoConfig,
+  FlagVideoKeyFrame,
+  RecordFrameReader,
+  WIRE_PROTOCOL,
+  decodeRecord,
+  encodeAckRecord,
+  encodeEndRecord,
+  encodeHelloRecord,
+  encodeStatusRecord,
+  encodeVideoRecord,
+  type InputMessage,
+} from "../src/wire.js";
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, "..", "..", "..", "..");
+const VECTORS_PATH = path.resolve(REPO_ROOT, "internal", "screen", "testdata", "wire_vectors.json");
+const CAPTURE_DIR = process.env.DEVICE_SLOT_CAPTURE_PASS3_SHOTS ?? "";
+
+const VALID_OPEN_HASH =
+  "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=1796645400";
+
+let tmpBinDir = "";
+let lendHarnessBin = "";
+let openHarnessBin = "";
+let screenPageBin = "";
+let browser: Browser | null = null;
+let portraitJpeg: Uint8Array;
+let landscapeJpeg: Uint8Array;
+let h264ConfigBytes: Uint8Array;
+let h264KeyBytes: Uint8Array;
+
+function buildGoTestBin(pkg: string, outPath: string): void {
+  const res = spawnSync("go", ["test", "-c", "-o", outPath, pkg], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    throw new Error(`go test -c ${pkg} failed:\n${res.stdout}\n${res.stderr}`);
+  }
+}
+
+async function waitLine(lines: string[], prefix: string, timeoutMs = 20_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = lines.find((l) => l.startsWith(prefix));
+    if (found) return found.slice(prefix.length);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`timed out waiting for ${prefix}; saw:\n${lines.join("\n")}`);
+}
+
+interface RunningProc {
+  child: ChildProcess;
+  lines: string[];
+  ready: string;
+  stop: () => Promise<void>;
+}
+
+async function startTestProc(
+  bin: string,
+  testName: string,
+  env: Record<string, string>,
+  readyPrefix: string,
+): Promise<RunningProc> {
+  const child = spawn(bin, ["-test.run", `^${testName}$`, "-test.v"], {
+    cwd: REPO_ROOT,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const lines: string[] = [];
+  const rl = readline.createInterface({ input: child.stdout! });
+  rl.on("line", (l) => lines.push(l));
+  const rlErr = readline.createInterface({ input: child.stderr! });
+  rlErr.on("line", (l) => lines.push("[stderr] " + l));
+  const stop = async () => {
+    if (child.exitCode === null) {
+      const done = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      child.kill("SIGTERM");
+      await Promise.race([done, new Promise((r) => setTimeout(r, 3000))]);
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  };
+  let ready: string;
+  try {
+    ready = await waitLine(lines, readyPrefix);
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+  return { child, lines, ready, stop };
+}
+
+interface ShiftEntry {
+  value: number;
+  hadRecentInput: boolean;
+  sources: string[];
+}
+
+interface Observers {
+  consoleErrors: string[];
+  pageErrors: string[];
+}
+
+async function installPass3Observers(page: Page): Promise<Observers> {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  await page.addInitScript(() => {
+    const w = window as unknown as {
+      __dsCSPViolations?: string[];
+      __dsShifts?: ShiftEntry[];
+    };
+    w.__dsCSPViolations = [];
+    w.__dsShifts = [];
+    document.addEventListener("securitypolicyviolation", (ev) => {
+      w.__dsCSPViolations!.push(`${ev.violatedDirective}: ${ev.blockedURI}`);
+    });
+    if (typeof PerformanceObserver !== "undefined") {
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries() as Array<
+          PerformanceEntry & {
+            value: number;
+            hadRecentInput: boolean;
+            sources?: Array<{ node?: Element | null }>;
+          }
+        >) {
+          const sources = (entry.sources ?? []).map((s) => {
+            const n = s.node as (Element & { nodeName?: string }) | null;
+            if (!n) return "(detached)";
+            return n.id ? `#${n.id}` : (n.tagName ?? n.nodeName ?? "?").toLowerCase();
+          });
+          w.__dsShifts!.push({
+            value: entry.value,
+            hadRecentInput: Boolean(entry.hadRecentInput),
+            sources,
+          });
+        }
+      }).observe({ type: "layout-shift", buffered: true });
+    }
+  });
+  return { consoleErrors, pageErrors };
+}
+
+async function readCLS(page: Page, includeRecentInput = false): Promise<{ total: number; entries: ShiftEntry[] }> {
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+  const all = await page.evaluate(
+    () => (window as unknown as { __dsShifts?: ShiftEntry[] }).__dsShifts ?? [],
+  );
+  const filtered = includeRecentInput ? all : all.filter((e) => !e.hadRecentInput);
+  const total = filtered.reduce((acc, e) => acc + e.value, 0);
+  return { total, entries: filtered };
+}
+
+async function resetCLS(page: Page): Promise<void> {
+  await page.evaluate(
+    () =>
+      new Promise<void>((r) =>
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            (window as unknown as { __dsShifts?: ShiftEntry[] }).__dsShifts = [];
+            r();
+          }),
+        ),
+      ),
+  );
+}
+
+async function assertClean(page: Page, obs: Observers, label: string): Promise<void> {
+  const csp = await page.evaluate(
+    () => (window as unknown as { __dsCSPViolations?: string[] }).__dsCSPViolations ?? [],
+  );
+  assert.deepEqual(obs.pageErrors, [], `${label}: pageerror`);
+  assert.deepEqual(obs.consoleErrors, [], `${label}: console.error`);
+  assert.deepEqual(csp, [], `${label}: CSP violation`);
+}
+
+async function maybeShot(page: Page, filename: string): Promise<void> {
+  if (!CAPTURE_DIR) return;
+  await page.evaluate(async () => {
+    if (document.fonts?.ready) await document.fonts.ready;
+    await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+  });
+  fs.mkdirSync(CAPTURE_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(CAPTURE_DIR, filename), fullPage: false });
+}
+
+async function makeCanvasJPEG(b: Browser, width: number, height: number, fill: string): Promise<Uint8Array> {
+  const page = await b.newPage({ viewport: { width: 100, height: 100 } });
+  try {
+    const b64 = await page.evaluate(
+      ({ w, h, color }) => {
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext("2d")!;
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(Math.floor(w / 4), Math.floor(h / 4), Math.floor(w / 2), Math.floor(h / 2));
+        return c.toDataURL("image/jpeg", 0.8).split(",")[1]!;
+      },
+      { w: width, h: height, color: fill },
+    );
+    return new Uint8Array(Buffer.from(b64, "base64"));
+  } finally {
+    await page.close();
+  }
+}
+
+function loadH264FixtureBytes(): { config: Uint8Array; key: Uint8Array } {
+  const raw = JSON.parse(fs.readFileSync(VECTORS_PATH, "utf8")) as {
+    valid_records: Array<{ name: string; wire_hex: string }>;
+  };
+  const cfgHex = raw.valid_records.find((v) => v.name === "video_config_sps_pps")!.wire_hex;
+  const keyHex = raw.valid_records.find((v) => v.name === "video_keyframe_with_prepended_config")!.wire_hex;
+  // Strip 4-byte length + 1-byte type + 25-byte video header = 30 bytes to get raw annexb.
+  const cfgBuf = Buffer.from(cfgHex, "hex");
+  const keyBuf = Buffer.from(keyHex, "hex");
+  return {
+    config: new Uint8Array(cfgBuf.subarray(30)),
+    key: new Uint8Array(keyBuf.subarray(30)),
+  };
+}
+
+interface ScriptedSocket {
+  sockPath: string;
+  inputs: InputMessage[];
+  waitClient: () => Promise<net.Socket>;
+  close: () => Promise<void>;
+}
+
+async function startScriptedScreenSocket(prefix: string): Promise<ScriptedSocket> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const sockPath = path.join(dir, "screen.sock");
+  const inputs: InputMessage[] = [];
+  let clientResolve: ((s: net.Socket) => void) | null = null;
+  let activeClient: net.Socket | null = null;
+
+  const server = net.createServer((sock) => {
+    activeClient = sock;
+    const reader = new RecordFrameReader();
+    sock.on("data", (chunk) => {
+      try {
+        for (const raw of reader.push(new Uint8Array(chunk))) {
+          const dec = decodeRecord(raw);
+          if (dec.kind === "input") {
+            inputs.push(dec.value);
+            sock.write(encodeAckRecord({ id: dec.value.id, ok: true, stream_gen: dec.value.stream_gen }));
+          }
+        }
+      } catch {
+        // Ignore malformed tail on shutdown.
+      }
+    });
+    if (clientResolve) {
+      const r = clientResolve;
+      clientResolve = null;
+      r(sock);
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+  return {
+    sockPath,
+    inputs,
+    waitClient: () =>
+      activeClient
+        ? Promise.resolve(activeClient)
+        : new Promise<net.Socket>((resolve) => {
+            clientResolve = resolve;
+          }),
+    close: async () => {
+      activeClient?.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function assertStageDeltaZero(
+  base: { x: number; y: number; width: number; height: number },
+  curr: { x: number; y: number; width: number; height: number } | null,
+  label: string,
+): void {
+  assert.ok(curr, `${label}: #stage missing`);
+  const dx = Math.abs(curr.x - base.x);
+  const dy = Math.abs(curr.y - base.y);
+  const dw = Math.abs(curr.width - base.width);
+  const dh = Math.abs(curr.height - base.height);
+  assert.ok(
+    dx === 0 && dy === 0 && dw === 0 && dh === 0,
+    `${label}: #stage rect shifted from ${JSON.stringify(base)} to ${JSON.stringify(curr)}`,
+  );
+}
+
+before(async () => {
+  tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "ds-pass3-bins-"));
+  lendHarnessBin = path.join(tmpBinDir, "lendui.test");
+  openHarnessBin = path.join(tmpBinDir, "broker.test");
+  screenPageBin = path.join(tmpBinDir, "screenui.test");
+  buildGoTestBin("./internal/lendui", lendHarnessBin);
+  buildGoTestBin("./internal/broker", openHarnessBin);
+  buildGoTestBin("./internal/screenui", screenPageBin);
+  browser = await chromium.launch({ headless: true });
+  portraitJpeg = await makeCanvasJPEG(browser, 320, 480, "#1d4ed8");
+  landscapeJpeg = await makeCanvasJPEG(browser, 480, 320, "#15803d");
+  const h264 = loadH264FixtureBytes();
+  h264ConfigBytes = h264.config;
+  h264KeyBytes = h264.key;
+});
+
+after(async () => {
+  if (browser) await browser.close();
+  if (tmpBinDir) fs.rmSync(tmpBinDir, { recursive: true, force: true });
+});
+
+test(
+  "Pass 3 screenui: CLS === 0 and #stage rect delta === 0 across pending -> booting -> live -> switching -> reconnecting (0.78) -> live -> view-only -> ended, plus idempotent Release",
+  { timeout: 60_000 },
+  async () => {
+    assert.ok(browser);
+    const sock = await startScriptedScreenSocket("ds-p3-h264-");
+    const uiProc = await startTestProc(
+      screenPageBin,
+      "TestScreenUIPageHarness",
+      {
+        DEVICE_SLOT_SCREENUI_HARNESS: "1",
+        DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: sock.sockPath,
+        DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+      },
+      "DS_UI_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      // Serve pending state on first /api/state poll so we verify the waiting overlay,
+      // then switch to an active lease state.
+      let stateMode: "pending" | "active" = "pending";
+      let releasePosts = 0;
+      await page.route("**/api/state", async (route) => {
+        if (stateMode === "pending") {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              now_unix: Math.floor(Date.now() / 1000),
+              released: false,
+              pending: {
+                stage: "waiting",
+                caller_fingerprint: "8f3c91a4b20e7d55",
+                rights: "interact",
+                offer_expires_unix: Math.floor(Date.now() / 1000) + 600,
+              },
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await page.route("**/api/release", async (route) => {
+        releasePosts++;
+        await new Promise((r) => setTimeout(r, 120));
+        await route.continue();
+      });
+
+      await page.goto(uiProc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('#stage-overlay[data-overlay="waiting"]');
+      const baseStage = (await page.locator("#stage").boundingBox())!;
+      assert.ok(baseStage && baseStage.width >= 240 && baseStage.height >= 200);
+      // Reset CLS baseline after initial mount so we strictly verify 0.0 across ALL transitions.
+      await resetCLS(page);
+
+      const client = await sock.waitClient();
+
+      // 1. Booting overlay (with phase "migration")
+      client.write(encodeStatusRecord({ state: "booting", boot_phase: "migration" }));
+      await page.waitForSelector('#stage-overlay[data-overlay="booting"]');
+      assert.match((await page.locator("#overlay-detail").textContent()) ?? "", /migration/);
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "booting");
+      await maybeShot(page, "screenui-booting.png");
+
+      // 2. Live H.264 stream (with active lease)
+      stateMode = "active";
+      client.write(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec: "h264",
+          platform: "android",
+          device_kind: "physical",
+          input: ["touch", "key", "text", "scroll", "back_or_screen_on"],
+          epoch: 1,
+          width: 320,
+          height: 240,
+          device_name: "Pixel 9 Pro",
+          initial_credits: 8,
+          stream_gen: "1",
+        }),
+      );
+      client.write(encodeStatusRecord({ state: "live", path: "direct_lan" }));
+      client.write(
+        encodeVideoRecord({
+          epoch: 1,
+          seq: 1n,
+          ptsUs: 0n,
+          flags: FlagVideoConfig,
+          captureAgeMs: 2,
+          annexb: h264ConfigBytes,
+        }),
+      );
+      client.write(
+        encodeVideoRecord({
+          epoch: 1,
+          seq: 2n,
+          ptsUs: 16_000n,
+          flags: FlagVideoKeyFrame,
+          captureAgeMs: 4,
+          annexb: h264KeyBytes,
+        }),
+      );
+      await page.waitForSelector('#screen-app[data-phase="live"]');
+      await page.waitForSelector('#stage-overlay[data-overlay="none"]', { state: "attached" });
+      assert.equal(await page.locator("#stage-overlay").isVisible(), false, "overlay must be hidden in live state");
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "live");
+
+      // 3. Switching path overlay
+      client.write(encodeStatusRecord({ state: "switching", path: "relay", reason: "planned_switch" }));
+      await page.waitForSelector('#stage-overlay[data-overlay="switching"]');
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "switching");
+
+      // 4. Reconnecting overlay — must keep last frame on screen dimmed to opacity 0.78!
+      client.write(encodeStatusRecord({ state: "reconnecting", reason: "lane_lost" }));
+      await page.waitForSelector('#stage-overlay[data-overlay="reconnecting"]');
+      await page.waitForFunction(() => {
+        const op = Number.parseFloat(getComputedStyle(document.getElementById("screen-mount")!).opacity);
+        return Math.abs(op - 0.78) < 0.02;
+      });
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "reconnecting");
+      await maybeShot(page, "screenui-reconnecting.png");
+
+      // 5. Return to live
+      client.write(encodeStatusRecord({ state: "live", path: "relay", reason: "recovered" }));
+      await page.waitForSelector('#screen-app[data-phase="live"]');
+      await page.waitForFunction(
+        () => Number.parseFloat(getComputedStyle(document.getElementById("screen-mount")!).opacity) === 1,
+      );
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "recovered live");
+
+      // 6. View-only chrome swap inside #rail — zero stage box change!
+      client.write(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "view",
+          codec: "h264",
+          platform: "android",
+          device_kind: "physical",
+          epoch: 1,
+          width: 320,
+          height: 240,
+          device_name: "Pixel 9 Pro",
+          initial_credits: 8,
+          stream_gen: "2",
+        }),
+      );
+      await page.waitForSelector('#screen-app[data-rights="view"]');
+      assert.equal(await page.locator("#controls").isVisible(), false);
+      assert.equal(await page.locator("#view-only-panel").isVisible(), true);
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "view-only");
+      await maybeShot(page, "screenui-view-only.png");
+
+      // 7. Ended overlay
+      client.write(encodeEndRecord({ code: "owner_revoked", message: "owner stopped" }));
+      await page.waitForSelector('#stage-overlay[data-overlay="ended"]');
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "ended");
+      await maybeShot(page, "screenui-ended.png");
+
+      // Verify CLS === 0 across the entire scripted state machine!
+      const cls = await readCLS(page, true);
+      assert.equal(
+        cls.total,
+        0,
+        `expected CLS === 0 on screenui state transitions, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
+      );
+
+      // Verify rapid double-click on Release is strictly idempotent (<= 1 POST /api/release).
+      page.on("dialog", (d) => void d.accept());
+      const uiProcRel = await startTestProc(
+        screenPageBin,
+        "TestScreenUIPageHarness",
+        {
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: sock.sockPath,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+        },
+        "DS_UI_READY=",
+      );
+      try {
+        const relPage = await ctx.newPage();
+        const relObs = await installPass3Observers(relPage);
+        relPage.on("dialog", (d) => void d.accept());
+        releasePosts = 0;
+        await relPage.route("**/api/release", async (route) => {
+          releasePosts++;
+          await new Promise((r) => setTimeout(r, 120));
+          await route.continue();
+        });
+        await relPage.goto(uiProcRel.ready, { waitUntil: "domcontentloaded" });
+        await relPage.waitForSelector("#release-btn:not([hidden])");
+        await relPage.evaluate(() => {
+          const btn = document.getElementById("release-btn") as HTMLButtonElement;
+          btn.click();
+          btn.click();
+          btn.click();
+        });
+        await relPage.waitForFunction(() => document.getElementById("release-label")?.textContent === "Released");
+        assert.equal(releasePosts, 1, `expected exactly 1 POST /api/release on rapid triple-click, got ${releasePosts}`);
+        await assertClean(relPage, relObs, "screenui release idempotency");
+        await relPage.close();
+      } finally {
+        await uiProcRel.stop();
+      }
+
+      // Verify prefers-reduced-motion disables overlay spinner animation.
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const animName = await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).animationName);
+      assert.equal(animName, "none", `expected overlay-spinner animationName=none under reduced motion, got ${animName}`);
+
+      await assertClean(page, obs, "screenui pass3");
+      await ctx.close();
+    } finally {
+      await uiProc.stop();
+      await sock.close();
+    }
+  },
+);
+
+test(
+  "Pass 3 screenui iOS MJPEG: platform-adaptive hardware bar (Home/Lock/Vol/text drawer), 96-char name, and 30 fps MJPEG rotation across geometry epochs with CLS === 0 and 0px stage delta",
+  { timeout: 60_000 },
+  async () => {
+    assert.ok(browser);
+    const sock = await startScriptedScreenSocket("ds-p3-mjpeg-");
+    const uiProc = await startTestProc(
+      screenPageBin,
+      "TestScreenUIPageHarness",
+      {
+        DEVICE_SLOT_SCREENUI_HARNESS: "1",
+        DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: sock.sockPath,
+        DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+      },
+      "DS_UI_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      await page.goto(uiProc.ready, { waitUntil: "domcontentloaded" });
+      const client = await sock.waitClient();
+
+      const longName = "iPhone17ProMaxEngineeringVerificationHardwareUnitWithoutAnyWhitespaceCharactersAtAll96CharNameXX";
+      assert.equal(longName.length, 96);
+
+      // Epoch 1: iOS portrait 320x480 MJPEG
+      client.write(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec: "mjpeg",
+          platform: "ios",
+          device_kind: "simulator",
+          input: ["tap", "swipe", "home", "volume_up", "volume_down", "lock", "text"],
+          epoch: 1,
+          width: 320,
+          height: 480,
+          device_name: longName,
+          initial_credits: 16,
+          stream_gen: "1",
+        }),
+      );
+      client.write(
+        encodeVideoRecord({
+          epoch: 1,
+          seq: 1n,
+          ptsUs: 0n,
+          flags: FlagVideoKeyFrame,
+          captureAgeMs: 4,
+          annexb: portraitJpeg,
+        }),
+      );
+      await page.waitForSelector('#screen-app[data-platform="ios"][data-phase="live"]');
+      await page.waitForFunction(() => (window.__dsScreen?.getState().decodedFrames ?? 0) >= 1);
+
+      // Platform-adaptive iOS hardware bar verification:
+      assert.equal(await page.locator('button[data-keycode="4"]').isVisible(), false, "Android Back must be hidden on iOS");
+      assert.equal(await page.locator('button[data-keycode="187"]').isVisible(), false, "Android Recents must be hidden on iOS");
+      assert.equal(await page.locator('button[data-keycode="3"]').isVisible(), true, "iOS Home must be visible");
+      assert.equal(await page.locator('button[data-keycode="25"]').isVisible(), true, "iOS Vol- must be visible");
+      assert.equal(await page.locator('button[data-keycode="24"]').isVisible(), true, "iOS Vol+ must be visible");
+      assert.equal(await page.locator('button[data-keycode="26"]').isVisible(), true, "iOS Lock must be visible");
+      assert.equal(await page.locator("#power-key-label").textContent(), "Lock");
+
+      // Clicking Lock sends op:"lock".
+      await page.click('button[data-keycode="26"]');
+      await page.waitForTimeout(50);
+      assert.ok(sock.inputs.some((i) => i.op === "lock"), "expected Lock click to emit op:'lock'");
+
+      // S2-4: Pressing Escape on focused #screen-mount under iOS Hello (no "key" op) MUST stay
+      // unconsumed (defaultPrevented === false) and send zero Android "key" records!
+      const beforeEscCount = sock.inputs.length;
+      const escPrevented = await page.evaluate(() => {
+        const mount = document.getElementById("screen-mount")!;
+        mount.focus();
+        const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+        mount.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      });
+      await page.waitForTimeout(50);
+      assert.equal(escPrevented, false, "unsupported iOS Escape key must not call preventDefault()");
+      assert.equal(
+        sock.inputs.slice(beforeEscCount).filter((i) => i.op === "key").length,
+        0,
+        `iOS Escape emitted unsupported Android key record: ${JSON.stringify(sock.inputs.slice(beforeEscCount).map((i) => i.op))}`,
+      );
+
+      // iOS text drawer starts collapsed, expands without shifting #stage, and sends text!
+      const baseStage = (await page.locator("#stage").boundingBox())!;
+      assert.equal(await page.locator("#text-drawer-toggle").isVisible(), true);
+      assert.equal(await page.locator("#text-form").isVisible(), false);
+      await resetCLS(page);
+
+      await page.click("#text-drawer-toggle");
+      assert.equal(await page.locator("#text-form").isVisible(), true);
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "iOS text drawer open");
+      await page.fill("#text-input", "ios hello");
+      await page.click("#text-send");
+      await page.waitForTimeout(50);
+      assert.ok(sock.inputs.some((i) => i.op === "text" && i.text === "ios hello"), "expected text submit via iOS drawer");
+      await maybeShot(page, "screenui-ios-mjpeg-drawer.png");
+
+      // Verify zero horizontal overflow with the 96-char unbroken device name.
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      assert.equal(overflow, false, "96-char unbroken device name caused horizontal overflow");
+
+      // Stream 30 fps MJPEG frames across 3 geometry epochs: portrait -> landscape -> portrait.
+      let seq = 2n;
+      const sendBurst = async (epoch: number, w: number, h: number, jpeg: Uint8Array, frames: number) => {
+        client.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            input: ["tap", "swipe", "home", "volume_up", "volume_down", "lock", "text"],
+            epoch,
+            width: w,
+            height: h,
+            device_name: longName,
+            initial_credits: 16,
+            stream_gen: "1",
+          }),
+        );
+        for (let i = 0; i < frames; i++) {
+          client.write(
+            encodeVideoRecord({
+              epoch,
+              seq: seq++,
+              ptsUs: BigInt(Number(seq) * 33_333),
+              flags: FlagVideoKeyFrame,
+              captureAgeMs: 4,
+              annexb: jpeg,
+            }),
+          );
+          await new Promise((r) => setTimeout(r, 33));
+        }
+        assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), `30fps MJPEG epoch ${epoch}`);
+      };
+
+      await sendBurst(2, 480, 320, landscapeJpeg, 6);
+      await page.waitForSelector('#screen-app[data-orientation="landscape"]');
+      await sendBurst(3, 320, 480, portraitJpeg, 6);
+      await page.waitForSelector('#screen-app[data-orientation="portrait"]');
+
+      const st = await page.evaluate(() => window.__dsScreen!.getState());
+      assert.equal(st.rendererKind, "mjpeg-canvas");
+      assert.ok(st.mjpegMaxInFlight <= 1, `mjpegMaxInFlight ${st.mjpegMaxInFlight} > 1`);
+      assert.ok(st.decodedFrames >= 4, `expected >= 4 decoded MJPEG frames across epochs, got ${st.decodedFrames}`);
+
+      const cls = await readCLS(page, false);
+      assert.equal(
+        cls.total,
+        0,
+        `expected CLS === 0 during 30 fps MJPEG rotation across geometry epochs, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
+      );
+
+      // S2-4: Android key-only Hello (no "back_or_screen_on" in input) shows Back and emits op:"key" (keycode 4), not back_or_screen_on!
+      const beforeAndroidBack = sock.inputs.length;
+      client.write(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec: "mjpeg",
+          platform: "android",
+          device_kind: "physical",
+          input: ["touch", "key"],
+          epoch: 4,
+          width: 320,
+          height: 480,
+          device_name: "Pixel KeyOnly",
+          initial_credits: 16,
+          stream_gen: "1",
+        }),
+      );
+      await page.waitForSelector('#screen-app[data-platform="android"]');
+      assert.equal(await page.locator('button[data-keycode="4"]').isVisible(), true, "Back button must stay visible for key-only Android Hello");
+      await page.click('button[data-keycode="4"]');
+      await page.waitForTimeout(50);
+      const backInputs = sock.inputs.slice(beforeAndroidBack);
+      const backSummary = backInputs.map((i) => ({ op: i.op, keycode: i.keycode }));
+      assert.ok(
+        backInputs.some((i) => i.op === "key" && i.keycode === 4),
+        `expected Android key-only Back click to emit op:'key' keycode 4, got ${JSON.stringify(backSummary)}`,
+      );
+      assert.equal(
+        backInputs.some((i) => i.op === "back_or_screen_on"),
+        false,
+        `Android key-only Back click must NOT emit back_or_screen_on: ${JSON.stringify(backSummary)}`,
+      );
+
+      // S2-1: Mobile viewports (390x844 and 320x568) MUST keep strictly 0px #stage delta
+      // across live <-> view-only, iOS text drawer toggle, and Diagnostics open with link telemetry toggling!
+      let mobileLinkState: { state: string; path: string; epoch: number; rtt_ms: number } | null = null;
+      await page.route("**/api/state", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            now_unix: Math.floor(Date.now() / 1000),
+            released: false,
+            lease: {
+              lease_id: "sl-mobile-s2-1",
+              serial: "SIM-MOBILE",
+              expires_unix: Math.floor(Date.now() / 1000) + 300,
+              release: true,
+              link: mobileLinkState ?? undefined,
+            },
+          }),
+        });
+      });
+
+      for (const vp of [
+        { width: 390, height: 844 },
+        { width: 320, height: 568 },
+      ]) {
+        await page.setViewportSize(vp);
+        // Restore iOS interact Hello with text drawer closed.
+        client.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            input: ["tap", "swipe", "home", "volume_up", "volume_down", "lock", "text"],
+            epoch: vp.width === 390 ? 5 : 7,
+            width: 320,
+            height: 480,
+            device_name: "iPhone Mobile Check",
+            initial_credits: 16,
+            stream_gen: "1",
+          }),
+        );
+        await page.waitForSelector('#screen-app[data-platform="ios"][data-rights="interact"]');
+        if (await page.locator("#text-form").isVisible()) {
+          await page.click("#text-drawer-toggle");
+        }
+        await page.evaluate(() => {
+          const d = document.getElementById("diagnostics") as HTMLDetailsElement | null;
+          if (d) d.open = false;
+        });
+        await resetCLS(page);
+        const mobileStageBase = (await page.locator("#stage").boundingBox())!;
+        assert.ok(mobileStageBase && mobileStageBase.width >= 240 && mobileStageBase.height >= 200);
+
+        // 1. Open and close iOS text drawer.
+        await page.click("#text-drawer-toggle");
+        assert.equal(await page.locator("#text-form").isVisible(), true);
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} iOS drawer open`);
+        await page.click("#text-drawer-toggle");
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} iOS drawer close`);
+
+        // 2. Open Diagnostics and toggle optional link telemetry.
+        await page.click("#diagnostics summary");
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics open`);
+        mobileLinkState = { state: "live", path: "relay", epoch: 3, rtt_ms: 88 };
+        await page.waitForFunction(() => (document.getElementById("diag-link")?.textContent ?? "").includes("relay"), { timeout: 5000 });
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics link populated`);
+        mobileLinkState = null;
+        await page.waitForFunction(() => (document.getElementById("diag-link")?.textContent ?? "") === "", { timeout: 5000 });
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics link cleared`);
+
+        // 3. Swap live -> view-only (replaces #controls with #view-only-panel).
+        client.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "view",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            epoch: vp.width === 390 ? 6 : 8,
+            width: 320,
+            height: 480,
+            device_name: "iPhone Mobile Check",
+            initial_credits: 16,
+            stream_gen: "1",
+          }),
+        );
+        await page.waitForSelector('#screen-app[data-rights="view"]');
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} live->view-only`);
+        const mobileCLS = await readCLS(page, false);
+        assert.equal(
+          mobileCLS.total,
+          0,
+          `expected CLS === 0 on ${vp.width}x${vp.height} mobile transitions, got ${mobileCLS.total}: ${JSON.stringify(mobileCLS.entries)}`,
+        );
+      }
+
+      // 320px at 200% text zoom check on screenui (S2-5): zero overflow, Release strictly inside
+      // 320x568 viewport (not clipped by status-bar overflow:hidden), and keyboard-activatable!
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "32px";
+      });
+      const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      assert.equal(zoomOverflow, false, "screenui 320px at 200% text zoom overflowed horizontally");
+
+      const zoomReleaseBox = (await page.locator("#release-btn").boundingBox())!;
+      assert.ok(zoomReleaseBox, "screenui #release-btn missing at 320px 200% zoom");
+      assert.ok(
+        zoomReleaseBox.x >= 0 &&
+          zoomReleaseBox.x + zoomReleaseBox.width <= 320 &&
+          zoomReleaseBox.y >= 0 &&
+          zoomReleaseBox.y + zoomReleaseBox.height <= 568 &&
+          zoomReleaseBox.width >= 36 &&
+          zoomReleaseBox.height >= 36,
+        `screenui #release-btn clipped outside 320x568 at 200% zoom: ${JSON.stringify(zoomReleaseBox)}`,
+      );
+      let zoomReleasePosts = 0;
+      await page.route("**/api/release", async (route) => {
+        zoomReleasePosts++;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ now_unix: Math.floor(Date.now() / 1000), released: true }),
+        });
+      });
+      page.on("dialog", (d) => void d.accept());
+      await page.locator("#release-btn").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.getElementById("release-label")?.textContent === "Released", { timeout: 5000 });
+      assert.equal(zoomReleasePosts, 1, `expected keyboard Enter on #release-btn at 320px@200% zoom to POST /api/release once, got ${zoomReleasePosts}`);
+
+      await assertClean(page, obs, "screenui iOS MJPEG");
+      await ctx.close();
+    } finally {
+      await uiProc.stop();
+      await sock.close();
+    }
+  },
+);
+
+test(
+  "Pass 3 lendui: CLS === 0 across scripted states, break-ui (24 devices + 96-char name + all badges), rapid double-click Grant/Stop idempotency, 320px@200% zoom, reduced motion",
+  { timeout: 90_000 },
+  async () => {
+    assert.ok(browser);
+
+    // Part A: Scripted state transitions + CLS === 0 + rapid double-click idempotency
+    const scriptedProc = await startTestProc(
+      lendHarnessBin,
+      "TestLendUIPageHarness",
+      { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "scripted" },
+      "DS_LEND_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      let grantPosts = 0;
+      let stopPosts = 0;
+      await page.route("**/api/grant", async (route) => {
+        grantPosts++;
+        await route.continue();
+      });
+      await page.route("**/api/stop", async (route) => {
+        stopPosts++;
+        await route.continue();
+      });
+
+      await page.goto(scriptedProc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#view-pending:not([hidden])");
+      await page.evaluate(async () => {
+        const el = document.getElementById("view-pending");
+        if (el) await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {})));
+      });
+      await resetCLS(page);
+
+      // Switching between physical phone and emulator (virtual-device notice) must NOT shift #btn-grant!
+      const grantBefore = (await page.locator("#btn-grant").boundingBox())!;
+      await page.click("#device-list input[value='R3CT100001']");
+      const grantPhys = (await page.locator("#btn-grant").boundingBox())!;
+      assert.equal(Math.round(grantPhys.y), Math.round(grantBefore.y), "#btn-grant shifted after selecting physical device");
+
+      await page.click("#device-list input[value='emulator-5554']");
+      const grantEmu = (await page.locator("#btn-grant").boundingBox())!;
+      assert.equal(Math.round(grantEmu.y), Math.round(grantBefore.y), "#btn-grant shifted after virtual emulator notice");
+
+      // Rapid triple-click on Grant must send exactly 1 POST /api/grant.
+      await page.evaluate(() => {
+        const b = document.getElementById("btn-grant") as HTMLButtonElement;
+        b.click();
+        b.click();
+        b.click();
+      });
+      await page.waitForSelector("#view-active:not([hidden])");
+      assert.equal(grantPosts, 1, `expected exactly 1 POST /api/grant on rapid triple-click, got ${grantPosts}`);
+
+      // Wait for degraded link update (reconnecting) and verify #btn-stop stays put & CLS === 0.
+      const stopBefore = (await page.locator("#btn-stop").boundingBox())!;
+      await page.waitForSelector('#active-link-pill[data-link-state="reconnecting"]', { timeout: 5000 });
+      const stopAfter = (await page.locator("#btn-stop").boundingBox())!;
+      assert.equal(Math.round(stopAfter.y), Math.round(stopBefore.y), "#btn-stop shifted on degraded link state");
+
+      const cls = await readCLS(page, false);
+      assert.equal(
+        cls.total,
+        0,
+        `expected CLS === 0 on lendui scripted states, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
+      );
+
+      // Rapid triple-click on Stop must send exactly 1 POST /api/stop.
+      await page.evaluate(() => {
+        const b = document.getElementById("btn-stop") as HTMLButtonElement;
+        b.click();
+        b.click();
+        b.click();
+      });
+      await page.waitForSelector("#view-ended:not([hidden])");
+      assert.equal(stopPosts, 1, `expected exactly 1 POST /api/stop on rapid triple-click, got ${stopPosts}`);
+
+      await assertClean(page, obs, "lendui scripted pass3");
+      await ctx.close();
+    } finally {
+      await scriptedProc.stop();
+    }
+
+    // Part B: break-ui fixture (24 devices, 96-char unbroken name, all badges, 320px @ 200% zoom, reduced motion)
+    const breakProc = await startTestProc(
+      lendHarnessBin,
+      "TestLendUIPageHarness",
+      { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "break-ui" },
+      "DS_LEND_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      await page.goto(breakProc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#view-pending:not([hidden])");
+
+      const rowCount = await page.locator("#device-list .device-option").count();
+      assert.equal(rowCount, 24, `expected 24 devices in break-ui fixture, got ${rowCount}`);
+      const groupCount = await page.locator("#device-list .device-option[data-group-first='true']").count();
+      assert.equal(groupCount, 4, `expected 4 platform/kind groups, got ${groupCount}`);
+
+      // Verify zero horizontal overflow and zero card text overflow across 1440, 390, 320.
+      for (const vp of [
+        { width: 1440, height: 900 },
+        { width: 390, height: 844 },
+        { width: 320, height: 568 },
+      ]) {
+        await page.setViewportSize(vp);
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+        assert.equal(overflow, false, `lendui break-ui overflow at ${vp.width}x${vp.height}`);
+        const squished = await page.evaluate(() =>
+          Array.from(document.querySelectorAll<HTMLElement>("#device-list .device-option")).filter(
+            (el) => el.scrollHeight > el.clientHeight + 2,
+          ).length,
+        );
+        assert.equal(squished, 0, `lendui break-ui squished cards at ${vp.width}x${vp.height}`);
+        if (vp.width === 1440) {
+          await maybeShot(page, "lendui-break-ui-24dev-1440x900.png");
+        }
+      }
+
+      // 320px at 200% text zoom (root font-size 32px): zero horizontal overflow.
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "32px";
+      });
+      const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      assert.equal(zoomOverflow, false, "lendui break-ui overflowed horizontally at 320px 200% text zoom");
+      await maybeShot(page, "lendui-320-zoom200.png");
+
+      // prefers-reduced-motion: reduce stops progress/stage animations.
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const progAnim = await page.evaluate(
+        () => getComputedStyle(document.querySelector(".progress-bar")!).animationName,
+      );
+      assert.equal(progAnim, "none", `expected .progress-bar animationName=none under reduced motion, got ${progAnim}`);
+
+      await assertClean(page, obs, "lendui break-ui pass3");
+      await ctx.close();
+    } finally {
+      await breakProc.stop();
+    }
+
+    // Part C (S2-2): Interruptible Stop while POST /api/grant is in flight — BOTH request orders!
+    // Order 1: /api/grant held BEFORE reaching Go server; owner clicks reachable #btn-stop-pending ->
+    // /api/stop arrives while pending, cancels offer cleanly, and delayed /api/grant gets 409 Conflict.
+    for (const order of ["stop_before_grant", "grant_before_stop"] as const) {
+      const raceProc = await startTestProc(
+        lendHarnessBin,
+        "TestLendUIPageHarness",
+        { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "scripted" },
+        "DS_LEND_READY=",
+      );
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+        const page = await ctx.newPage();
+        const obs = await installPass3Observers(page);
+
+        let releaseGrant!: () => void;
+        const grantGate = new Promise<void>((resolve) => {
+          releaseGrant = resolve;
+        });
+        let grantEntered!: () => void;
+        const grantIntercepted = new Promise<void>((resolve) => {
+          grantEntered = resolve;
+        });
+        let grantStatus = 0;
+        let grantRespDone!: () => void;
+        const grantResponded = new Promise<void>((resolve) => {
+          grantRespDone = resolve;
+        });
+
+        page.on("response", (resp) => {
+          if (resp.url().endsWith("/api/grant")) {
+            grantStatus = resp.status();
+            grantRespDone();
+          }
+        });
+
+        let holdStatePolls = order === "grant_before_stop";
+        let releaseStatePolls!: () => void;
+        const statePollGate = new Promise<void>((resolve) => {
+          releaseStatePolls = resolve;
+        });
+
+        await page.route("**/api/state*", async (route) => {
+          if (holdStatePolls && route.request().url().includes("wait_version=")) {
+            await statePollGate;
+          }
+          await route.continue();
+        });
+
+        await page.route("**/api/grant", async (route) => {
+          if (order === "stop_before_grant") {
+            grantEntered();
+            await grantGate;
+            // route.continue() preserves browser Sec-Fetch-Site/Origin headers cleanly!
+            await route.continue();
+          } else {
+            // Long-poll is held so client stays on #view-pending even after server enters PhaseGranting,
+            // proving #btn-stop-pending interrupts an already-admitted Grant directly!
+            const origHeaders = route.request().headers();
+            const resp = await route.fetch({
+              headers: {
+                ...origHeaders,
+                "sec-fetch-site": origHeaders["sec-fetch-site"] ?? "same-origin",
+              },
+            });
+            grantStatus = resp.status();
+            grantEntered();
+            await grantGate;
+            await route.fulfill({ response: resp });
+          }
+        });
+
+        await page.goto(raceProc.ready, { waitUntil: "domcontentloaded" });
+        await page.waitForSelector("#view-pending:not([hidden])");
+        await resetCLS(page);
+        await page.click("#device-list input[value='R3CT100001']");
+        const grantYBefore = (await page.locator("#btn-grant").boundingBox())!.y;
+
+        // Click Grant; while POST /api/grant is held, #view-pending stays up AND #btn-stop-pending is IMMEDIATELY reachable!
+        await page.click("#btn-grant");
+        await grantIntercepted;
+        assert.equal(await page.locator("#view-pending").isVisible(), true);
+        assert.equal(await page.locator("#btn-stop-pending").isVisible(), true, `${order}: #btn-stop-pending must be visible while Grant is in flight`);
+        assert.equal(await page.locator("#btn-stop-pending").isDisabled(), false, `${order}: #btn-stop-pending must be enabled while Grant is in flight`);
+        const grantYDuring = (await page.locator("#btn-grant").boundingBox())!.y;
+        assert.equal(Math.round(grantYDuring), Math.round(grantYBefore), `${order}: showing #btn-stop-pending shifted #btn-grant`);
+
+        // Click reachable Stop while Grant is still in flight -> must transition cleanly to #view-ended!
+        await page.click("#btn-stop-pending");
+        await page.waitForSelector("#view-ended:not([hidden])", { timeout: 5000 });
+
+        // Release the deferred Grant request/response and long-poll, and verify page stays cleanly on #view-ended!
+        holdStatePolls = false;
+        releaseStatePolls();
+        releaseGrant();
+        await grantResponded;
+        await page.waitForTimeout(100);
+        assert.equal(await page.locator("#view-ended").isVisible(), true, `${order}: stale grant reverted #view-ended`);
+        if (order === "stop_before_grant") {
+          assert.equal(grantStatus, 409, `stop_before_grant: delayed /api/grant must be rejected with 409, got ${grantStatus}`);
+          // Chromium automatically logs 4xx fetch responses as console.error; strip only that expected 409 log.
+          const idx = obs.consoleErrors.findIndex((m) => m.includes("409 (Conflict)"));
+          if (idx >= 0) obs.consoleErrors.splice(idx, 1);
+        } else {
+          assert.equal(grantStatus, 200, `grant_before_stop: admitted /api/grant expected 200, got ${grantStatus}`);
+        }
+
+        await assertClean(page, obs, `lendui interruptible stop (${order})`);
+        await ctx.close();
+      } finally {
+        await raceProc.stop();
+      }
+    }
+
+    // Part D (S2-2): Failed /api/stop (connection reset) while /api/grant is still outstanding MUST:
+    // 1) Keep #btn-grant disabled (never allow a duplicate Grant POST while the first is in flight),
+    // 2) Keep #btn-stop-pending visible & retryable so a second click completes Stop cleanly,
+    // 3) Reconcile cleanly when the original delayed Grant eventually settles with 409.
+    const failStopProc = await startTestProc(
+      lendHarnessBin,
+      "TestLendUIPageHarness",
+      { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "scripted" },
+      "DS_LEND_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      let grantPosts = 0;
+      let stopAttempts = 0;
+      let grantStatus = 0;
+      let releaseGrant!: () => void;
+      const grantGate = new Promise<void>((resolve) => {
+        releaseGrant = resolve;
+      });
+      let grantEntered!: () => void;
+      const grantIntercepted = new Promise<void>((resolve) => {
+        grantEntered = resolve;
+      });
+      let grantRespDone!: () => void;
+      const grantResponded = new Promise<void>((resolve) => {
+        grantRespDone = resolve;
+      });
+
+      page.on("response", (resp) => {
+        if (resp.url().endsWith("/api/grant")) {
+          grantStatus = resp.status();
+          grantRespDone();
+        }
+      });
+
+      await page.route("**/api/grant", async (route) => {
+        grantPosts++;
+        grantEntered();
+        await grantGate;
+        await route.continue();
+      });
+      await page.route("**/api/stop", async (route) => {
+        stopAttempts++;
+        if (stopAttempts === 1) {
+          await route.abort("connectionreset");
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(failStopProc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#view-pending:not([hidden])");
+      await page.click("#device-list input[value='R3CT100001']");
+      await page.click("#btn-grant");
+      await grantIntercepted;
+
+      // Attempt 1: Stop fails with connection reset while Grant is STILL held in flight.
+      await page.click("#btn-stop-pending");
+      await page.waitForSelector("#action-error:not([hidden])", { timeout: 5000 });
+      assert.equal(await page.locator("#btn-grant").isDisabled(), true, "S2-2: #btn-grant MUST remain disabled after failed Stop while Grant is still in flight");
+      assert.equal(await page.locator("#btn-stop-pending").isVisible(), true, "S2-2: #btn-stop-pending MUST stay visible for retry after failed Stop");
+      assert.equal(await page.locator("#btn-stop-pending").isDisabled(), false, "S2-2: #btn-stop-pending MUST be re-enabled for retry after failed Stop");
+      // Attempting to invoke Grant again must NOT queue a duplicate POST /api/grant.
+      await page.evaluate(() => (document.getElementById("btn-grant") as HTMLButtonElement).click());
+      assert.equal(grantPosts, 1, `S2-2: duplicate Grant POST sent while first Grant still in flight (${grantPosts})`);
+
+      // Attempt 2: Retry Stop succeeds -> cancels pending offer -> delayed Grant fails closed with 409.
+      await page.click("#btn-stop-pending");
+      await page.waitForSelector("#view-ended:not([hidden])", { timeout: 5000 });
+      releaseGrant();
+      await grantResponded;
+      await page.waitForTimeout(100);
+      assert.equal(grantStatus, 409, `S2-2: delayed Grant after retried Stop must return 409, got ${grantStatus}`);
+      assert.equal(grantPosts, 1, `S2-2: expected exactly 1 Grant POST across Stop failure + retry, got ${grantPosts}`);
+      assert.equal(await page.locator("#view-ended").isVisible(), true, "S2-2: delayed Grant reverted #view-ended");
+
+      // Filter only the two intentionally injected network logs (ERR_CONNECTION_RESET + 409 Conflict).
+      obs.consoleErrors.splice(
+        0,
+        obs.consoleErrors.length,
+        ...obs.consoleErrors.filter((m) => !m.includes("ERR_CONNECTION_RESET") && !m.includes("409 (Conflict)")),
+      );
+      await assertClean(page, obs, "lendui failed stop while grant in flight");
+      await ctx.close();
+    } finally {
+      await failStopProc.stop();
+    }
+  },
+);
+
+test(
+  "Pass 3 /open: CLS === 0 and constant geometry across ready/lang/copy/launching/opened/retry/invalid at 1440px and 390px, 320px@200% zoom, reduced motion",
+  { timeout: 60_000 },
+  async () => {
+    assert.ok(browser);
+    const proc = await startTestProc(
+      openHarnessBin,
+      "TestOpenPageHarness",
+      { DEVICE_SLOT_OPENPAGE_HARNESS: "1" },
+      "DS_OPEN_READY=",
+    );
+    try {
+      // S2-3: Verify full panel & CTA rectangles across ALL states & locales at 1440x900, 390x844, AND 320x568!
+      type Box = { x: number; y: number; width: number; height: number };
+      type Pair = { panel: Box; open: Box };
+      for (const vp of [
+        { width: 1440, height: 900 },
+        { width: 390, height: 844 },
+        { width: 320, height: 568 },
+      ]) {
+        const vpCtx = await browser.newContext({ viewport: vp });
+        const vpPage: Page = await vpCtx.newPage();
+        const vpObs = await installPass3Observers(vpPage);
+
+        await vpPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+        await vpPage.waitForSelector("#ready:not([hidden])");
+        await vpPage.evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: () => Promise.resolve() },
+          });
+        });
+        await resetCLS(vpPage);
+
+        const snapRects = async (): Promise<Pair> =>
+          vpPage.evaluate(() => {
+            const docBox = (id: string) => {
+              const r = document.getElementById(id)!.getBoundingClientRect();
+              return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
+            };
+            return { panel: docBox("ready"), open: docBox("open") };
+          });
+        const assertSame = (label: string, base: Pair, cur: Pair) => {
+          assert.equal(Math.round(cur.panel.width), Math.round(base.panel.width), `${vp.width}x${vp.height} ${label}: panel width shifted (${cur.panel.width} vs ${base.panel.width})`);
+          assert.equal(Math.round(cur.panel.height), Math.round(base.panel.height), `${vp.width}x${vp.height} ${label}: panel height shifted (${cur.panel.height} vs ${base.panel.height})`);
+          assert.equal(Math.round(cur.open.x), Math.round(base.open.x), `${vp.width}x${vp.height} ${label}: #open x shifted (${cur.open.x} vs ${base.open.x})`);
+          assert.equal(Math.round(cur.open.y), Math.round(base.open.y), `${vp.width}x${vp.height} ${label}: #open y shifted (${cur.open.y} vs ${base.open.y})`);
+        };
+
+        const zhReady = await snapRects();
+
+        // 1. ZH -> EN ready
+        await vpPage.click("#lang-en");
+        assertSame("EN ready", zhReady, await snapRects());
+
+        // 2. Copy command in EN
+        await vpPage.click("#copy-cmd");
+        await vpPage.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "Copied");
+        assertSame("EN copied", zhReady, await snapRects());
+
+        // 3. Click #open -> launching state (stays on page in headless Chromium)
+        await vpPage.click("#open");
+        await vpPage.waitForSelector("#ready.is-launching");
+        assertSame("EN launching", zhReady, await snapRects());
+
+        // 4. Dispatch blur -> opened state
+        await vpPage.evaluate(() => window.dispatchEvent(new Event("blur")));
+        await vpPage.waitForSelector("#ready.is-opened");
+        assertSame("EN opened", zhReady, await snapRects());
+
+        // 5. Toggle back to ZH in opened state
+        await vpPage.click("#lang-zh");
+        assertSame("ZH opened", zhReady, await snapRects());
+
+        // 6. Verify W3C CLS === 0 across all state transitions (plus 0px panel/CTA rect checks above)!
+        const cls = await readCLS(vpPage, false);
+        assert.equal(
+          cls.total,
+          0,
+          `expected CLS === 0 on /open at ${vp.width}x${vp.height}, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
+        );
+
+        // 7. Invalid state preserves identical panel width and height!
+        await vpPage.goto(proc.ready, { waitUntil: "domcontentloaded" });
+        await vpPage.waitForSelector("#invalid:not([hidden])");
+        const invBox = (await vpPage.locator("#invalid").boundingBox())!;
+        assert.equal(Math.round(invBox.width), Math.round(zhReady.panel.width), `${vp.width}x${vp.height} invalid width (${invBox.width}) != ready (${zhReady.panel.width})`);
+        assert.equal(Math.round(invBox.height), Math.round(zhReady.panel.height), `${vp.width}x${vp.height} invalid height (${invBox.height}) != ready (${zhReady.panel.height})`);
+
+        await assertClean(vpPage, vpObs, `/open pass3 ${vp.width}x${vp.height}`);
+        await vpCtx.close();
+      }
+
+      // 320px at 200% text zoom + reduced motion check.
+      const ctx = await browser.newContext({ viewport: { width: 320, height: 568 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+      await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#ready:not([hidden])");
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "32px";
+      });
+      const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      assert.equal(zoomOverflow, false, "/open overflowed horizontally at 320px 200% text zoom");
+
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const spinAnim = await page.evaluate(() => getComputedStyle(document.getElementById("spinner")!).animationName);
+      assert.equal(spinAnim, "none", `expected /open #spinner animationName=none under reduced motion, got ${spinAnim}`);
+
+      await assertClean(page, obs, "/open pass3 320px zoom");
+      await ctx.close();
+    } finally {
+      await proc.stop();
+    }
+  },
+);

@@ -2671,3 +2671,144 @@ setTimeout(() => {
 		t.Fatalf("node DOM attribution test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestHandleStopPreAdmissionOrdering(t *testing.T) {
+	getSelectionToken := func(t *testing.T, client *http.Client, srv *lendui.Server, tok, serial string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.Origin()+"/api/state", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(lendui.HeaderSessionToken, tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/state = %d: %s", resp.StatusCode, raw)
+		}
+		var snap lendui.StateSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatalf("decode state: %v", err)
+		}
+		for _, d := range snap.Devices {
+			if d.Serial == serial && d.SelectionToken != "" {
+				return d.SelectionToken
+			}
+		}
+		t.Fatalf("serial %q selection token missing in %+v", serial, snap.Devices)
+		return ""
+	}
+
+	t.Run("stop_before_grant_cancels_offer_and_rejects_late_grant", func(t *testing.T) {
+		var onStopCalls atomic.Int32
+		srv, err := lendui.Start(lendui.Config{
+			Prompt: samplePrompt(),
+			OnStop: func(context.Context) error {
+				onStopCalls.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		u, err := srv.MintLaunchURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Timeout: 5 * time.Second}
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+		selTok := getSelectionToken(t, client, srv, tok, "USB-OK")
+
+		// Stop arrives BEFORE Grant is admitted -> cancels the pending offer cleanly.
+		stopResp, stopRaw := doAuthedPOST(t, client, srv, tok, "/api/stop", `{}`)
+		if stopResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/stop during pending = %d: %s", stopResp.StatusCode, stopRaw)
+		}
+		var stopSnap lendui.StateSnapshot
+		if err := json.Unmarshal(stopRaw, &stopSnap); err != nil {
+			t.Fatalf("decode stop snap: %v", err)
+		}
+		if stopSnap.Phase != lendui.PhaseEnded || stopSnap.TerminalCause != "cancelled" {
+			t.Fatalf("stop snapshot = %+v, want ended/cancelled", stopSnap)
+		}
+		if onStopCalls.Load() != 0 {
+			t.Fatalf("OnStop called %d times on pre-admission Stop, want 0", onStopCalls.Load())
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		dec, err := srv.WaitDecision(ctx)
+		if err != nil {
+			t.Fatalf("WaitDecision: %v", err)
+		}
+		if dec.Selection.Action != lend.ActionCancel {
+			t.Fatalf("decision = %+v, want ActionCancel", dec.Selection)
+		}
+
+		// Late Grant arriving after Stop must fail closed with 409 Conflict.
+		grantBody := fmt.Sprintf(`{"serial":"USB-OK","selection_token":%q,"rights":"debug","ttl_sec":900}`, selTok)
+		grantResp, grantRaw := doAuthedPOST(t, client, srv, tok, "/api/grant", grantBody)
+		if grantResp.StatusCode != http.StatusConflict {
+			t.Fatalf("late POST /api/grant = %d (%s), want 409", grantResp.StatusCode, grantRaw)
+		}
+	})
+
+	t.Run("grant_before_stop_invokes_revocation_barrier", func(t *testing.T) {
+		var onStopCalls atomic.Int32
+		srv, err := lendui.Start(lendui.Config{
+			Prompt: samplePrompt(),
+			OnStop: func(context.Context) error {
+				onStopCalls.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		u, err := srv.MintLaunchURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Timeout: 5 * time.Second}
+		tok := exchangeBoot(t, client, srv, extractBootFromURL(t, u, srv.Host()))
+		selTok := getSelectionToken(t, client, srv, tok, "USB-OK")
+
+		grantBody := fmt.Sprintf(`{"serial":"USB-OK","selection_token":%q,"rights":"debug","ttl_sec":900}`, selTok)
+		grantResp, grantRaw := doAuthedPOST(t, client, srv, tok, "/api/grant", grantBody)
+		if grantResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/grant = %d: %s", grantResp.StatusCode, grantRaw)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		dec, err := srv.WaitDecision(ctx)
+		if err != nil {
+			t.Fatalf("WaitDecision: %v", err)
+		}
+		if dec.Selection.Action != lend.ActionGrant {
+			t.Fatalf("decision = %+v, want ActionGrant", dec.Selection)
+		}
+
+		stopResp, stopRaw := doAuthedPOST(t, client, srv, tok, "/api/stop", `{}`)
+		if stopResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/stop during granting = %d: %s", stopResp.StatusCode, stopRaw)
+		}
+		var stopSnap lendui.StateSnapshot
+		if err := json.Unmarshal(stopRaw, &stopSnap); err != nil {
+			t.Fatalf("decode stop snap: %v", err)
+		}
+		if stopSnap.Phase != lendui.PhaseEnded || stopSnap.TerminalCause != lend.CauseOwnerRevoked {
+			t.Fatalf("stop snapshot = %+v, want ended/owner_revoked", stopSnap)
+		}
+		if onStopCalls.Load() != 1 {
+			t.Fatalf("OnStop called %d times, want 1", onStopCalls.Load())
+		}
+	})
+}

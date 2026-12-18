@@ -73,6 +73,7 @@ let sawPending = false;
 let sawGranting = false;
 let sawActive = false;
 let busyAction: BusyAction = "";
+let grantInFlight = false;
 let selectedSerial = "";
 let selectedToken = "";
 let everSawReady = false;
@@ -428,7 +429,7 @@ function renderPendingErrors(): void {
 
 function syncInteractionLocks(): void {
   const c = copy();
-  const isBusy = busyAction !== "" || isTransitionalView();
+  const isBusy = busyAction !== "" || grantInFlight || isTransitionalView();
 
   const progressTrack = byId("progress-track");
   if (progressTrack) progressTrack.hidden = !isBusy;
@@ -441,7 +442,7 @@ function syncInteractionLocks(): void {
 
   const viewPending = byId("view-pending");
   if (viewPending) {
-    setAttr(viewPending, "aria-busy", currentViewId === "view-pending" && busyAction !== "" ? "true" : "false");
+    setAttr(viewPending, "aria-busy", currentViewId === "view-pending" && (busyAction !== "" || grantInFlight) ? "true" : "false");
   }
 
   const viewGranting = byId("view-granting");
@@ -465,7 +466,7 @@ function syncInteractionLocks(): void {
     );
   }
 
-  const pendingLocked = busyAction !== "" || !currentState || currentState.phase !== "pending";
+  const pendingLocked = busyAction !== "" || grantInFlight || !currentState || currentState.phase !== "pending";
   const btnRefresh = byId<HTMLButtonElement>("btn-refresh");
   if (btnRefresh) {
     const refreshing = busyAction === "refresh";
@@ -520,7 +521,7 @@ function syncInteractionLocks(): void {
 
   const btnGrant = byId<HTMLButtonElement>("btn-grant");
   if (btnGrant) {
-    const granting = busyAction === "grant";
+    const granting = busyAction === "grant" || grantInFlight;
     const devSel = currentState ? selectedDevice(currentState) : null;
     const model = devSel ? devSel.display_name : "";
     let grantText: string;
@@ -546,6 +547,22 @@ function syncInteractionLocks(): void {
   }
 
   const stopping = busyAction === "stop";
+  const btnStopPending = byId<HTMLButtonElement>("btn-stop-pending");
+  if (btnStopPending) {
+    const showPendingStop =
+      currentState !== null &&
+      currentState.phase === "pending" &&
+      (grantInFlight || busyAction === "stop");
+    btnStopPending.hidden = !showPendingStop;
+    btnStopPending.disabled = !showPendingStop || stopping;
+    setButtonVisual(
+      "btn-stop-pending",
+      "label-stop-pending",
+      "spin-stop-pending",
+      stopping ? c.btnStopping : c.btnStopGranting,
+      stopping,
+    );
+  }
   const btnStopGranting = byId<HTMLButtonElement>("btn-stop-granting");
   if (btnStopGranting) {
     btnStopGranting.disabled = stopping;
@@ -1007,6 +1024,7 @@ function enterAuthError(): void {
   sessionToken = "";
   clearStoredSession();
   busyAction = "";
+  grantInFlight = false;
   stopTimers();
   abortPoll();
   const callerBanner = byId("caller-banner");
@@ -1625,9 +1643,10 @@ function wireActions(): void {
   const btnGrant = byId("btn-grant");
   if (btnGrant) {
     btnGrant.addEventListener("click", () => {
-      if (authLost || busyAction !== "" || !currentState || currentState.phase !== "pending") return;
+      if (authLost || busyAction !== "" || grantInFlight || !currentState || currentState.phase !== "pending") return;
       const dev = selectedDevice(currentState);
       if (!dev) return;
+      grantInFlight = true;
       busyAction = "grant";
       actionErrorMsg = "";
       renderPendingErrors();
@@ -1641,10 +1660,14 @@ function wireActions(): void {
         keep_awake: Boolean(kaInput && kaInput.checked),
       })
         .then((st) => {
+          grantInFlight = false;
+          if (busyAction === "stop" || (currentState && currentState.phase === "ended")) return;
           if (busyAction === "grant") busyAction = "";
           renderState(st, true);
         })
         .catch((err: ApiError) => {
+          grantInFlight = false;
+          if (busyAction === "stop" || (currentState && currentState.phase === "ended")) return;
           if (err && err.state && err.state.phase === "ended") {
             if (busyAction === "grant") busyAction = "";
             renderState(err.state, true);
@@ -1664,7 +1687,7 @@ function wireActions(): void {
             syncInteractionLocks();
             apiGetState(0)
               .then((st) => {
-                if (!authLost && busyAction === "") renderState(st);
+                if (!authLost && busyAction === "" && !grantInFlight) renderState(st);
               })
               .catch(() => {});
           }
@@ -1675,9 +1698,9 @@ function wireActions(): void {
   function doStop(): void {
     if (
       authLost ||
-      busyAction !== "" ||
+      busyAction === "stop" ||
       !currentState ||
-      (currentState.phase !== "active" && currentState.phase !== "granting")
+      (currentState.phase !== "active" && currentState.phase !== "granting" && !grantInFlight)
     ) {
       return;
     }
@@ -1701,17 +1724,39 @@ function wireActions(): void {
           enterAuthError();
           return;
         }
-        if (busyAction === "stop") busyAction = "";
+        // If the original Grant request is still outstanding, restore busyAction="grant"
+        // so Grant stays locked and #btn-stop-pending stays visible & retryable until
+        // Grant settles or the server reports a terminal phase.
+        if (busyAction === "stop") {
+          busyAction = grantInFlight ? "grant" : "";
+        }
         if (err && err.state) {
           if (err.state.phase !== "ended") {
-            activeErrorState = { kind: "raw", msg: err.message };
-            renderActiveErrors();
+            if (err.state.phase === "pending") {
+              actionErrorMsg = err.message;
+              renderPendingErrors();
+            } else {
+              activeErrorState = { kind: "raw", msg: err.message };
+              renderActiveErrors();
+            }
           }
           renderState(err.state, true);
         } else {
-          activeErrorState = { kind: "raw", msg: err.message };
-          renderActiveErrors();
+          if (currentState && currentState.phase === "pending") {
+            actionErrorMsg = err.message;
+            renderPendingErrors();
+          } else {
+            activeErrorState = { kind: "raw", msg: err.message };
+            renderActiveErrors();
+          }
           syncInteractionLocks();
+          if (!grantInFlight) {
+            apiGetState(0)
+              .then((st) => {
+                if (!authLost && busyAction === "" && !grantInFlight) renderState(st);
+              })
+              .catch(() => {});
+          }
         }
       });
   }
@@ -1720,6 +1765,8 @@ function wireActions(): void {
   if (btnStop) btnStop.addEventListener("click", doStop);
   const btnStopGranting = byId("btn-stop-granting");
   if (btnStopGranting) btnStopGranting.addEventListener("click", doStop);
+  const btnStopPending = byId("btn-stop-pending");
+  if (btnStopPending) btnStopPending.addEventListener("click", doStop);
 }
 
 function boot(): void {
