@@ -238,7 +238,7 @@
           </div>
         </div>
 
-        <div class="countdown-deck" role="status" aria-live="polite">
+        <div class="countdown-deck" aria-live="off">
           <div class="countdown-row">
             <div class="countdown-main">
               <span id="countdown-label" class="countdown-label">剩余时间</span>
@@ -256,6 +256,7 @@
           <span id="active-ka-pill" class="telemetry-pill" data-ka-state="off"></span>
           <span id="active-wda-pill" class="telemetry-pill" data-wda-state="none" hidden></span>
         </div>
+        <span id="active-status-announce" class="sr-only" role="status" aria-live="polite"></span>
 
         <div id="active-error" class="alert-inline" role="alert" hidden></div>
 

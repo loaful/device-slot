@@ -42,6 +42,15 @@ else
   exit 2
 fi
 
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD 2>/dev/null || echo 0)"
+  else
+    SOURCE_DATE_EPOCH="0"
+  fi
+fi
+export SOURCE_DATE_EPOCH
+
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/device-slot-dist.XXXXXX")"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 
@@ -50,6 +59,57 @@ mkdir -p "$STAGE_OUT"
 
 LDFLAGS="-s -w -X github.com/loaful/device-slot/internal/cli.version=${VERSION}"
 TARBALLS=()
+
+pack_reproducible_tgz() {
+  local stage_root="$1"
+  local pkg_name="$2"
+  local out_path="$3"
+  python3 - "$stage_root" "$pkg_name" "$out_path" "$SOURCE_DATE_EPOCH" <<'PY'
+import gzip
+import os
+import sys
+import tarfile
+
+stage_root, pkg_name, out_path, epoch_s = sys.argv[1:5]
+mtime = int(epoch_s)
+pkg_root = os.path.join(stage_root, pkg_name)
+
+entries = []
+for dirpath, dirnames, filenames in os.walk(pkg_root):
+    dirnames.sort()
+    filenames.sort()
+    rel_dir = os.path.relpath(dirpath, stage_root).replace(os.sep, "/")
+    entries.append((rel_dir, dirpath, True))
+    for fn in filenames:
+        full = os.path.join(dirpath, fn)
+        rel = os.path.relpath(full, stage_root).replace(os.sep, "/")
+        entries.append((rel, full, False))
+
+entries.sort(key=lambda item: item[0])
+
+with open(out_path, "wb") as raw:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for arcname, full, is_dir in entries:
+                ti = tarfile.TarInfo(name=arcname)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                ti.mtime = mtime
+                if is_dir:
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    ti.size = 0
+                    tf.addfile(ti)
+                else:
+                    ti.type = tarfile.REGTYPE
+                    ti.mode = 0o755 if os.access(full, os.X_OK) else 0o644
+                    ti.size = os.path.getsize(full)
+                    with open(full, "rb") as fh:
+                        tf.addfile(ti, fh)
+PY
+}
 
 has_tar_entry() {
   local listing="$1"
@@ -82,7 +142,7 @@ for target in $DIST_TARGETS; do
   fi
 
   tar_name="${pkg_name}.tar.gz"
-  COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -czf "${STAGE_OUT}/${tar_name}" "$pkg_name"
+  pack_reproducible_tgz "$STAGE_ROOT" "$pkg_name" "${STAGE_OUT}/${tar_name}"
 
   listing="$(tar -tzf "${STAGE_OUT}/${tar_name}")"
   if [[ "$listing" == *"/._"* ]]; then
