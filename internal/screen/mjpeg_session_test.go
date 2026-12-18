@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -1360,6 +1361,171 @@ func TestRegressionS2_6MidstreamHelloAndStaleVideoFailClosed(t *testing.T) {
 		defer cl.Close()
 		if _, err := cl.Shot(ctx, false); err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
 			t.Fatalf("expected Shot to fail closed on midstream codec switch, got %v", err)
+		}
+	})
+}
+
+// TestRegressionS2_6WatchHandlesMidstreamHelloDuringBootstrapEcho verifies
+// that Client.Watch runs its bootstrap Echo BEFORE snapshotting/writing the
+// initial Hello, so:
+//   - a valid midstream Hello (epoch 1 -> 2) arriving during bootstrap Echo
+//     advances curHello and exports epoch-2 Hello + epoch-2 video cleanly;
+//   - an invalid/retrograde Hello arriving during bootstrap Echo (or during
+//     SendInput) fails closed with capability_unsupported and exports nothing.
+func TestRegressionS2_6WatchHandlesMidstreamHelloDuringBootstrapEcho(t *testing.T) {
+	t.Parallel()
+
+	startFakeSock := func(t *testing.T, handler func(net.Conn)) string {
+		t.Helper()
+		dir, err := os.MkdirTemp("/tmp", "ds-s26r2-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		sock := filepath.Join(dir, "screen.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					handler(conn)
+				}(c)
+			}
+		}()
+		return sock
+	}
+
+	makeHello := func(epoch, w, h uint32) screen.HelloMessage {
+		return screen.HelloMessage{
+			Protocol:   screen.WireProtocol,
+			Rights:     screen.RightsInteract,
+			Codec:      screen.CodecMJPEG,
+			Platform:   screen.PlatformIOS,
+			DeviceKind: screen.DeviceKindSimulator,
+			Input:      screen.IOSInputOps(),
+			Epoch:      epoch,
+			Width:      w,
+			Height:     h,
+			StreamGen:  "1",
+		}
+	}
+
+	t.Run("valid_epoch2_during_bootstrap_echo", func(t *testing.T) {
+		jpegBytes := makeTestJPEG(t, 400, 300, 11)
+		sock := startFakeSock(t, func(c net.Conn) {
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, makeHello(1, 300, 400))
+			for {
+				rec, err := screen.ReadRawRecord(c)
+				if err != nil {
+					return
+				}
+				if rec.Type == screen.RecordControl {
+					var ctrl screen.ControlMessage
+					_ = screen.DecodeJSONRecord(rec.Body, &ctrl)
+					switch ctrl.Op {
+					case "echo":
+						// Midstream rotation Hello(epoch=2) arrives BEFORE the echo Ack!
+						_ = screen.WriteJSONRecord(c, screen.RecordHello, makeHello(2, 400, 300))
+						_ = screen.WriteJSONRecord(c, screen.RecordAck, screen.AckMessage{OK: true, EchoNonce: ctrl.Nonce})
+					case "stream":
+						_ = screen.WriteVideoRecord(c, screen.VideoFrame{
+							Epoch: 2, Seq: 1, Flags: screen.FlagVideoKeyFrame, AnnexB: jpegBytes,
+						})
+						_ = screen.WriteJSONRecord(c, screen.RecordEnd, screen.EndMessage{Code: "ok", Message: "done"})
+						return
+					}
+				}
+			}
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cl, err := screen.Dial(ctx, sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		var out bytes.Buffer
+		stats, err := cl.Watch(ctx, &out, false, 0)
+		if err != nil {
+			t.Fatalf("Watch failed after valid midstream Hello during bootstrap Echo: %v", err)
+		}
+		if stats.Frames != 1 || stats.Epoch != 2 || stats.Width != 400 || stats.Height != 300 {
+			t.Fatalf("unexpected Watch stats: %+v", stats)
+		}
+		// Exported framed stream must begin with epoch-2 Hello followed by epoch-2 video.
+		r := bytes.NewReader(out.Bytes())
+		first, rerr := screen.ReadRawRecord(r)
+		if rerr != nil || first.Type != screen.RecordHello {
+			t.Fatalf("expected exported RecordHello first, got type=%v err=%v", first.Type, rerr)
+		}
+		eh, herr := screen.DecodeHelloRecord(first.Body)
+		if herr != nil || eh.Epoch != 2 || eh.Width != 400 || eh.Height != 300 {
+			t.Fatalf("expected exported Hello epoch=2 400x300, got %+v err=%v", eh, herr)
+		}
+		second, rerr := screen.ReadRawRecord(r)
+		if rerr != nil || second.Type != screen.RecordVideo {
+			t.Fatalf("expected exported RecordVideo second, got type=%v err=%v", second.Type, rerr)
+		}
+		vf, verr := screen.DecodeVideoRecord(second.Body)
+		if verr != nil || vf.Epoch != 2 {
+			t.Fatalf("expected exported video epoch=2, got %+v err=%v", vf, verr)
+		}
+	})
+
+	t.Run("retrograde_hello_during_bootstrap_echo_fails_closed", func(t *testing.T) {
+		sock := startFakeSock(t, func(c net.Conn) {
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, makeHello(2, 300, 400))
+			rec, err := screen.ReadRawRecord(c)
+			if err != nil {
+				return
+			}
+			var ctrl screen.ControlMessage
+			_ = screen.DecodeJSONRecord(rec.Body, &ctrl)
+			// Retrograde epoch 2 -> 1 during bootstrap Echo MUST fail closed!
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, makeHello(1, 300, 400))
+			_ = screen.WriteJSONRecord(c, screen.RecordAck, screen.AckMessage{OK: true, EchoNonce: ctrl.Nonce})
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cl, err := screen.Dial(ctx, sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		var out bytes.Buffer
+		_, err = cl.Watch(ctx, &out, false, 0)
+		if err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("expected Watch to fail closed with capability_unsupported on retrograde Hello during Echo, got %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected zero exported bytes when bootstrap Echo rejects retrograde Hello, got %d", out.Len())
+		}
+	})
+
+	t.Run("send_input_rejects_retrograde_hello", func(t *testing.T) {
+		sock := startFakeSock(t, func(c net.Conn) {
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, makeHello(2, 300, 400))
+			_, _ = screen.ReadRawRecord(c) // input
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, makeHello(1, 300, 400))
+			_ = screen.WriteJSONRecord(c, screen.RecordAck, screen.AckMessage{ID: 1, OK: true})
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cl, err := screen.Dial(ctx, sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		if _, err := cl.SendInput(ctx, screen.InputMessage{ID: 1, Op: "tap", X: 10, Y: 20}); err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("expected SendInput to fail closed with capability_unsupported on retrograde Hello, got %v", err)
 		}
 	})
 }

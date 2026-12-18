@@ -183,10 +183,11 @@ func resolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
 // borrow --hold control socket: the hold deadline and the screen.sock this
 // hold serves ("" without screen rights).
 type borrowControlStatus struct {
-	LeaseID      string `json:"lease_id"`
-	Serial       string `json:"serial"`
-	ExpiresUnix  int64  `json:"expires_unix"`
-	ScreenSocket string `json:"screen_socket,omitempty"`
+	LeaseID      string      `json:"lease_id"`
+	Serial       string      `json:"serial"`
+	Rights       lend.Rights `json:"rights,omitempty"`
+	ExpiresUnix  int64       `json:"expires_unix"`
+	ScreenSocket string      `json:"screen_socket,omitempty"`
 	// Link is the lease's live zero-secret link telemetry (v0.9.0 spec
 	// §11), read at each status call.
 	Link *lend.LinkStatus `json:"link,omitempty"`
@@ -1504,7 +1505,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
 	linkNow := func() lend.LinkStatus { return lend.LinkStatusOf(callerTr.Telemetry()) }
-	bctlStatus := borrowControlStatus{Serial: displaySerial, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
+	bctlStatus := borrowControlStatus{Serial: displaySerial, Rights: grantedRights, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}

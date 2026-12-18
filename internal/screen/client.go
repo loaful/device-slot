@@ -23,6 +23,71 @@ type Client struct {
 	closed  bool
 }
 
+// ProbeResult describes the initial state advertised by an active screen.sock
+// without blocking through a cold simulator boot.
+type ProbeResult struct {
+	HasHello  bool
+	Hello     HelloMessage
+	Booting   bool
+	BootPhase string
+}
+
+// Probe connects to sockPath and reads the initial protocol state so callers
+// such as `screen ui` can fail fast when no session serves the socket while
+// opening immediately on a pre-Hello booting status (spec §6, S2-7).
+func Probe(ctx context.Context, sockPath string) (ProbeResult, error) {
+	if sockPath == "" {
+		return ProbeResult{}, envelope.New(envelope.CodeInvalidInput, "screen socket path is empty")
+	}
+	var d net.Dialer
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		d.Timeout = 5 * time.Second
+	}
+	conn, err := d.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return ProbeResult{}, envelope.New(envelope.CodeNotFound, "connect screen socket %s: %v", sockPath, err).
+			WithHint("start a local screen session with `device-slot screen serve --serial <serial>` or pass --socket <path>")
+	}
+	defer func() { _ = conn.Close() }()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetReadDeadline(dl)
+	} else {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	}
+	for {
+		rec, err := ReadRawRecord(conn)
+		if err != nil {
+			return ProbeResult{}, envelope.New(envelope.CodeInternal, "read screen hello from %s: %v", sockPath, err)
+		}
+		switch rec.Type {
+		case RecordStatus:
+			var st StatusMessage
+			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {
+				return ProbeResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen status before hello")
+			}
+			if st.State == StatusBooting {
+				return ProbeResult{Booting: true, BootPhase: st.BootPhase}, nil
+			}
+		case RecordEnd:
+			var end EndMessage
+			_ = DecodeJSONRecord(rec.Body, &end)
+			code := end.Code
+			if code == "" {
+				code = envelope.CodePreempted
+			}
+			return ProbeResult{}, envelope.New(code, "%s", end.Message)
+		case RecordHello:
+			dh, derr := DecodeHelloRecord(rec.Body)
+			if derr != nil {
+				return ProbeResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid or unsupported screen hello: %v", derr)
+			}
+			return ProbeResult{HasHello: true, Hello: dh}, nil
+		default:
+			return ProbeResult{}, envelope.New(envelope.CodeInternal, "expected screen hello record, got type 0x%02x", rec.Type)
+		}
+	}
+}
+
 // Dial connects to an active `screen.sock` AF_UNIX socket and reads the initial
 // RecordHello handshake.
 func Dial(ctx context.Context, sockPath string) (*Client, error) {
@@ -108,6 +173,22 @@ func (c *Client) noteHello(h HelloMessage) {
 	}
 }
 
+// applyMidstreamHello validates and records a midstream RecordHello received
+// after initial Dial (spec §6, S2-6). Any malformed payload or invalid
+// transition fails closed with capability_unsupported.
+func (c *Client) applyMidstreamHello(body []byte) (HelloMessage, error) {
+	h, derr := DecodeHelloRecord(body)
+	if derr != nil {
+		return HelloMessage{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid midstream screen hello: %v", derr)
+	}
+	cur := c.Hello()
+	if verr := ValidateMidstreamHello(cur, h, true); verr != nil {
+		return HelloMessage{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen hello transition: %v", verr)
+	}
+	c.noteHello(h)
+	return h, nil
+}
+
 // streamGen is the generation every lane-scoped record echoes: the latest
 // Hello's (docs/screen-wire.md §4.4).
 func (c *Client) streamGen() string {
@@ -161,8 +242,13 @@ func (c *Client) SendInput(ctx context.Context, msg InputMessage) (AckMessage, e
 		}
 		switch rec.Type {
 		case RecordHello:
-			if h, herr := DecodeHelloRecord(rec.Body); herr == nil {
-				c.noteHello(h)
+			if _, herr := c.applyMidstreamHello(rec.Body); herr != nil {
+				return AckMessage{}, herr
+			}
+		case RecordStatus:
+			var st StatusMessage
+			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {
+				return AckMessage{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen status record")
 			}
 		case RecordAck:
 			var ack AckMessage
@@ -211,8 +297,13 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 			return 0, envelope.New(envelope.CodeInternal, "read screen echo ack: %v", rerr)
 		}
 		if rec.Type == RecordHello {
-			if h, herr := DecodeHelloRecord(rec.Body); herr == nil {
-				c.noteHello(h)
+			if _, herr := c.applyMidstreamHello(rec.Body); herr != nil {
+				return 0, herr
+			}
+		} else if rec.Type == RecordStatus {
+			var st StatusMessage
+			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {
+				return 0, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen status record")
 			}
 		} else if rec.Type == RecordAck {
 			var ack AckMessage
@@ -280,19 +371,20 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 		}
 		switch rec.Type {
 		case RecordHello:
-			h, derr := DecodeHelloRecord(rec.Body)
-			if derr != nil {
-				return ShotResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid midstream screen hello during shot: %v", derr)
-			}
-			if verr := ValidateMidstreamHello(curHello, h, true); verr != nil {
-				return ShotResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen hello transition during shot: %v", verr)
+			h, herr := c.applyMidstreamHello(rec.Body)
+			if herr != nil {
+				return ShotResult{}, herr
 			}
 			curHello = h
-			c.noteHello(h)
 			res.Codec = h.Codec
 			res.Epoch = h.Epoch
 			res.Width = h.Width
 			res.Height = h.Height
+		case RecordStatus:
+			var st StatusMessage
+			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {
+				return ShotResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen status record during shot")
+			}
 		case RecordVideo:
 			vf, derr := DecodeVideoRecord(rec.Body)
 			if derr != nil {
@@ -348,20 +440,10 @@ type WatchStats struct {
 // its consumed watermark every 2 frames or within 40 ms. Stops after maxFrames (>0),
 // ctx cancellation, or server RecordEnd.
 func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFrames int) (WatchStats, error) {
-	h0 := c.Hello()
-	stats := WatchStats{
-		Epoch:  h0.Epoch,
-		Width:  h0.Width,
-		Height: h0.Height,
-	}
-	if !rawH264 {
-		if err := WriteJSONRecord(out, RecordHello, h0); err != nil {
-			return stats, envelope.New(envelope.CodeInternal, "write watch hello: %v", err)
-		}
-	}
-
-	// Measure initial authenticated echo RTT so the host sizes the wire credit
-	// window from observed RTT (v0.5.0 spec §3.2 step 7).
+	// Measure initial authenticated echo RTT BEFORE snapshotting/writing the
+	// initial Hello so any valid midstream Hello received during the bootstrap
+	// echo advances curHello and any invalid/retrograde Hello fails closed
+	// before exporting anything (spec §6, S2-6).
 	var rttMs uint32
 	if rtt, eerr := c.Echo(ctx, 1); eerr == nil {
 		ms := rtt.Milliseconds()
@@ -369,6 +451,20 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			ms = 1
 		}
 		rttMs = uint32(ms)
+	} else if envelope.As(eerr).Code == envelope.CodeCapabilityUnsupported {
+		return WatchStats{}, eerr
+	}
+
+	curHello := c.Hello()
+	stats := WatchStats{
+		Epoch:  curHello.Epoch,
+		Width:  curHello.Width,
+		Height: curHello.Height,
+	}
+	if !rawH264 {
+		if err := WriteJSONRecord(out, RecordHello, curHello); err != nil {
+			return stats, envelope.New(envelope.CodeInternal, "write watch hello: %v", err)
+		}
 	}
 
 	c.writeMu.Lock()
@@ -413,7 +509,6 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 	}()
 	defer close(paceDone)
 
-	curHello := h0
 	for {
 		rec, rerr := ReadRawRecord(c.conn)
 		if rerr != nil {
@@ -424,18 +519,15 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 		}
 		switch rec.Type {
 		case RecordHello:
-			h, herr := DecodeHelloRecord(rec.Body)
+			prevGen := curHello.StreamGen
+			h, herr := c.applyMidstreamHello(rec.Body)
 			if herr != nil {
-				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "invalid midstream screen hello: %v", herr)
+				return stats, herr
 			}
-			if verr := ValidateMidstreamHello(curHello, h, true); verr != nil {
-				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen hello transition: %v", verr)
-			}
-			if h.StreamGen != curHello.StreamGen {
+			if h.StreamGen != prevGen {
 				water.Reset() // a new generation counts its seqs afresh
 			}
 			curHello = h
-			c.noteHello(h)
 			stats.Epoch = h.Epoch
 			stats.Width = h.Width
 			stats.Height = h.Height

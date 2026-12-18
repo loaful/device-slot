@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +21,8 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/screenui"
 	"github.com/loaful/device-slot/internal/tunnel"
@@ -436,5 +439,266 @@ func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T)
 	var end screen.EndMessage
 	if err := screen.DecodeJSONRecord(body4, &end); err != nil || end.Code != envelope.CodeCapabilityUnsupported {
 		t.Fatalf("expected capability_unsupported RecordEnd, got %+v err=%v", end, err)
+	}
+}
+
+// TestRegressionS2_7StandaloneScreenUILaunchesWhileBooting proves standalone
+// `device-slot screen ui --socket <sock> --no-open` opens immediately when a
+// cold-booting iOS simulator socket emits RecordStatus(booting) before Hello,
+// relays the booting status over /ws, refuses input until Hello arrives, and
+// transitions cleanly to streaming once Hello is emitted (S2-7).
+func TestRegressionS2_7StandaloneScreenUILaunchesWhileBooting(t *testing.T) {
+	t.Parallel()
+
+	tmpDir, err := os.MkdirTemp("/tmp", "ds-s27r2-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	sockPath := filepath.Join(tmpDir, "screen.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	releaseHello := make(chan struct{})
+	jpegBytes := makeCLITestJPEG(t, 160, 120)
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = screen.WriteJSONRecord(conn, screen.RecordStatus, screen.StatusMessage{
+					State:     screen.StatusBooting,
+					BootPhase: screen.BootPhaseMigration,
+				})
+				select {
+				case <-releaseHello:
+				case <-time.After(15 * time.Second):
+					return
+				}
+				_ = screen.WriteJSONRecord(conn, screen.RecordHello, screen.HelloMessage{
+					Protocol:   screen.WireProtocol,
+					Rights:     screen.RightsInteract,
+					Codec:      screen.CodecMJPEG,
+					Platform:   screen.PlatformIOS,
+					DeviceKind: screen.DeviceKindSimulator,
+					Input:      screen.IOSInputOps(),
+					Epoch:      1,
+					Width:      160,
+					Height:     120,
+					StreamGen:  "1",
+				})
+				_ = screen.WriteVideoRecord(conn, screen.VideoFrame{
+					Epoch:  1,
+					Seq:    1,
+					Flags:  screen.FlagVideoKeyFrame,
+					AnnexB: jpegBytes,
+				})
+				// Keep connection open until peer closes.
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	// Launch standalone `device-slot screen ui` while releaseHello is STILL CLOSED-NOT-YET!
+	pr, pw := io.Pipe()
+	exitCh := make(chan int, 1)
+	var errBuf bytes.Buffer
+	go func() {
+		code := Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    []string{"screen", "ui", "--socket", sockPath, "--no-open", "--json"},
+			Streams: envelope.Streams{In: strings.NewReader(""), Out: pw, Err: &errBuf},
+			Getenv:  func(string) string { return "" },
+			Home:    tmpDir,
+			Cwd:     tmpDir,
+			Now:     time.Now,
+		})
+		_ = pw.Close()
+		exitCh <- code
+	}()
+
+	type uiResp struct {
+		OK   bool         `json:"ok"`
+		Data screenUIInfo `json:"data"`
+	}
+	respCh := make(chan uiResp, 1)
+	decErrCh := make(chan error, 1)
+	go func() {
+		var doc uiResp
+		if derr := json.NewDecoder(pr).Decode(&doc); derr != nil {
+			decErrCh <- derr
+			return
+		}
+		respCh <- doc
+	}()
+
+	var doc uiResp
+	select {
+	case doc = <-respCh:
+	case derr := <-decErrCh:
+		t.Fatalf("decode screen ui output: %v stderr=%s", derr, errBuf.String())
+	case code := <-exitCh:
+		t.Fatalf("screen ui exited early (%d) while simulator was booting: stderr=%s", code, errBuf.String())
+	case <-time.After(3 * time.Second):
+		t.Fatalf("standalone `screen ui` blocked during cold simulator boot (S2-7)")
+	}
+	if !doc.OK || doc.Data.URL == "" || doc.Data.BootPhase != screen.BootPhaseMigration {
+		t.Fatalf("expected immediate booting launch URL with boot_phase=migration, got %+v", doc)
+	}
+
+	// Exchange #boot= -> session token and open /ws while STILL booting.
+	parts := strings.SplitN(doc.Data.URL, "#boot=", 2)
+	if len(parts) != 2 {
+		t.Fatalf("unexpected launch url %q", doc.Data.URL)
+	}
+	origin := strings.TrimSuffix(parts[0], "/")
+	req, _ := http.NewRequest(http.MethodPost, origin+"/api/session", strings.NewReader(`{"boot":"`+parts[1]+`"}`))
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/session: %v", err)
+	}
+	var sessResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sessResp)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || sessResp.Token == "" {
+		t.Fatalf("session exchange failed: status=%d", resp.StatusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(origin, "http")+"/ws", &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Origin": []string{origin}},
+		Subprotocols: []string{screenui.WSSubprotocol, "auth." + sessResp.Token},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.CloseNow()
+
+	readRec := func() (screen.RecordType, []byte) {
+		t.Helper()
+		_, msg, rerr := ws.Read(ctx)
+		if rerr != nil {
+			t.Fatalf("ws read: %v", rerr)
+		}
+		if len(msg) < 5 {
+			t.Fatalf("short ws frame %d", len(msg))
+		}
+		return screen.RecordType(msg[4]), msg[5:]
+	}
+
+	// 1. Browser immediately receives RecordStatus(booting, migration).
+	typ1, body1 := readRec()
+	if typ1 != screen.RecordStatus {
+		t.Fatalf("expected RecordStatus before Hello, got 0x%02x", typ1)
+	}
+	var st screen.StatusMessage
+	if err := screen.DecodeJSONRecord(body1, &st); err != nil || st.State != screen.StatusBooting || st.BootPhase != screen.BootPhaseMigration {
+		t.Fatalf("unexpected pre-Hello status: %+v err=%v", st, err)
+	}
+
+	// 2. Any browser input before Hello arrives MUST be refused (allowInput=false).
+	inBody, _ := json.Marshal(screen.InputMessage{ID: 7, Op: "tap", X: 10, Y: 20})
+	inMsg := make([]byte, 5+len(inBody))
+	binary.BigEndian.PutUint32(inMsg[:4], uint32(1+len(inBody)))
+	inMsg[4] = byte(screen.RecordInput)
+	copy(inMsg[5:], inBody)
+	if err := ws.Write(ctx, websocket.MessageBinary, inMsg); err != nil {
+		t.Fatalf("ws write pre-Hello input: %v", err)
+	}
+	typ2, body2 := readRec()
+	if typ2 != screen.RecordAck {
+		t.Fatalf("expected RecordAck refusing pre-Hello input, got 0x%02x", typ2)
+	}
+	var ack screen.AckMessage
+	if err := screen.DecodeJSONRecord(body2, &ack); err != nil || ack.OK || ack.Code != envelope.CodeServiceNotAllowed {
+		t.Fatalf("expected service_not_allowed for pre-Hello input, got %+v err=%v", ack, err)
+	}
+
+	// 3. Release Hello: browser transitions cleanly to RecordHello + RecordVideo!
+	close(releaseHello)
+	typ3, body3 := readRec()
+	if typ3 != screen.RecordHello {
+		t.Fatalf("expected RecordHello after boot completes, got 0x%02x", typ3)
+	}
+	h, err := screen.DecodeHelloRecord(body3)
+	if err != nil || h.Codec != screen.CodecMJPEG || h.Epoch != 1 {
+		t.Fatalf("unexpected Hello: %+v err=%v", h, err)
+	}
+	typ4, _ := readRec()
+	if typ4 != screen.RecordVideo {
+		t.Fatalf("expected RecordVideo after Hello, got 0x%02x", typ4)
+	}
+
+	// 4. Remove screen.sock so standalone `screen ui` shuts down cleanly (exit 0).
+	_ = ws.CloseNow()
+	_ = ln.Close()
+	_ = os.Remove(sockPath)
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Fatalf("expected screen ui exit 0 after socket removal, got %d stderr=%s", code, errBuf.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("screen ui did not exit after screen.sock was removed")
+	}
+
+	// 5. Verify booting pre-Hello release gate respects bctl rights and fails closed for view.
+	stateDir := t.TempDir()
+	bctlDir, err := os.MkdirTemp("/tmp", "ds-brw-s27-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(bctlDir) })
+	fakeLeaseSock := filepath.Join(bctlDir, "leases", "sl-bootview", "screen.sock")
+	bctlView, err := startBorrowControlServer(stateDir, "sl-bootview", borrowControlStatus{
+		Serial:       "ios-sim-1",
+		Rights:       lend.RightsView,
+		ExpiresUnix:  time.Now().Add(time.Minute).Unix(),
+		ScreenSocket: fakeLeaseSock,
+	}, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bctlView.Close() })
+
+	fakeLeaseSockInt := filepath.Join(bctlDir, "leases", "sl-bootint", "screen.sock")
+	bctlInt, err := startBorrowControlServer(stateDir, "sl-bootint", borrowControlStatus{
+		Serial:       "ios-sim-1",
+		Rights:       lend.RightsInteract,
+		ExpiresUnix:  time.Now().Add(time.Minute).Unix(),
+		ScreenSocket: fakeLeaseSockInt,
+	}, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bctlInt.Close() })
+
+	env := &registry.Env{
+		Getenv: func(k string) string {
+			if k == "DEVICE_SLOT_STATE_DIR" {
+				return stateDir
+			}
+			return ""
+		},
+		Home: stateDir,
+		Now:  time.Now,
+	}
+	if l := resolveScreenUILease(env, registry.Input{}, fakeLeaseSock, ""); l == nil || l.release != nil {
+		t.Fatalf("expected view-rights booting borrow lease to disable browser release, got %+v", l)
+	}
+	if l := resolveScreenUILease(env, registry.Input{}, fakeLeaseSockInt, ""); l == nil || l.release == nil {
+		t.Fatalf("expected interact-rights booting borrow lease to preserve browser release, got %+v", l)
 	}
 }
