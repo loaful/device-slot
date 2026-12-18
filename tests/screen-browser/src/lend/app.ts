@@ -749,6 +749,26 @@ function makeSilhouette(kind: string | undefined): HTMLElement | null {
   return wrap;
 }
 
+function formatDeviceIdentity(model?: string, serial?: string): string {
+  const m = (model || "").trim();
+  const s = (serial || "").trim();
+  if (m && s && m !== s) return m + " (" + s + ")";
+  return m || s;
+}
+
+function formatLinkPill(c: LendCopy, link: ActiveView["link"], fallbackPath: string): string {
+  if (!link || !link.state) return fallbackPath;
+  const parts: string[] = [];
+  if (link.state === "reconnecting") {
+    parts.push(c.linkReconnecting);
+  } else if (link.state === "ended") {
+    parts.push(c.linkEnded);
+  }
+  if (link.path) parts.push(link.path);
+  if (typeof link.rtt_ms === "number" && link.rtt_ms > 0) parts.push(link.rtt_ms + " ms");
+  return parts.length > 0 ? parts.join(" · ") : fallbackPath;
+}
+
 function renderDevices(st: StateSnapshot): boolean {
   const c = copy();
   const rawDevices = st.devices || [];
@@ -759,6 +779,24 @@ function renderDevices(st: StateSnapshot): boolean {
   if (filterChip) {
     filterChip.textContent = formatFilterChip(c, st);
     setAttr(filterChip, "data-filtered", hasRestrictiveFilter(st) ? "true" : "false");
+  }
+
+  const countEl = byId("picker-count");
+  if (countEl) {
+    const readyCount = devices.filter((d) => d.ready).length;
+    if (devices.length === 0) {
+      countEl.textContent = "";
+    } else if (currentLang === "en") {
+      countEl.textContent =
+        readyCount === devices.length
+          ? `${devices.length} ready`
+          : `${readyCount} of ${devices.length} ready`;
+    } else {
+      countEl.textContent =
+        readyCount === devices.length
+          ? `${devices.length} 台就绪`
+          : `${readyCount}/${devices.length} 台就绪`;
+    }
   }
 
   const discErrEl = byId("discovery-error");
@@ -1192,7 +1230,7 @@ function renderState(
 
     if (!focusedInitial) {
       focusedInitial = true;
-      focusNoScroll(byId("btn-cancel"));
+      focusNoScroll(byId("view-pending"));
     }
     if (pendingRefreshTimer === null) {
       pendingRefreshTimer = setInterval(() => {
@@ -1209,9 +1247,9 @@ function renderState(
     const gDev = selectedDevice(st);
     let gDevText = "";
     if (st.active && st.active.serial) {
-      gDevText = st.active.model ? st.active.model + " (" + st.active.serial + ")" : st.active.serial;
+      gDevText = formatDeviceIdentity(st.active.model, st.active.serial);
     } else if (gDev) {
-      gDevText = gDev.display_name + " (" + gDev.serial + ")";
+      gDevText = formatDeviceIdentity(gDev.display_name, gDev.serial);
     }
     const gRights = formatRightsShort(c, st.requested_rights, st, gDev);
     if (gMeta) {
@@ -1235,7 +1273,7 @@ function renderState(
     }
     showOnly("view-active");
     const act: ActiveView = st.active || {};
-    setText("active-device", (act.model ? act.model + " (" + act.serial + ")" : act.serial) || "");
+    setText("active-device", formatDeviceIdentity(act.model, act.serial));
     setText("active-fp", st.caller_fingerprint || "");
     const effRights = act.rights || st.requested_rights || "";
     setText("active-rights", formatRightsShort(c, effRights, st, act));
@@ -1250,7 +1288,7 @@ function renderState(
     setMetaRow("dt-active-link", "active-link-wrap", "active-link", linkSummary);
     const linkPill = byId("active-link-pill");
     if (linkPill) {
-      linkPill.textContent = linkSummary || activePathText;
+      linkPill.textContent = formatLinkPill(c, act.link, activePathText);
       setAttr(linkPill, "data-link-state", act.link?.state || "live");
     }
 

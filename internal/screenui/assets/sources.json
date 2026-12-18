@@ -9,15 +9,15 @@
     "tests/screen-browser/src/mjpeg_decoder.ts": "d580f66742160320d515ea00f131dedf310ae8def3c028c2a398aeb07cde3509",
     "tests/screen-browser/src/shell.ts": "5aa83d97a65a9c886ec117618385596b740cc9281440da673e23e72bb107a431",
     "tests/screen-browser/src/types.ts": "b9b103fa5a58d504d955e9611bcdeece895742945f2d5caf51d9fef4f2032995",
-    "tests/screen-browser/src/ui/app.css": "de6030aad51cef516fed7df20a04585f66bd20cb3d06977358f12c1b85414e71",
-    "tests/screen-browser/src/ui/index.html": "e2078fec362ab1c30bf6e438dfbc0c83ed543d749be5e781e8008ff00d33e3d0",
-    "tests/screen-browser/src/ui/tokens.css": "5719abfdb434e71067f6aa8923373d42c64e9f9661fb39082eae3048d2f65cba",
+    "tests/screen-browser/src/ui/app.css": "7d480c4f74b97673dfcc697ca1cac97379e9a0237114ccc6fa8ebf6c9e4dfe24",
+    "tests/screen-browser/src/ui/index.html": "6dfdb01743cb5b29b34bf38b98aee745ed569cf3b76773ff823055c1c5b010ef",
+    "tests/screen-browser/src/ui/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c",
     "tests/screen-browser/src/wire.ts": "16127022e830f47796dbdf9b679100e10353657d4f8af5056d746a1f9575a5d1"
   },
   "outputs": {
-    "internal/screenui/assets/app.css": "de6030aad51cef516fed7df20a04585f66bd20cb3d06977358f12c1b85414e71",
+    "internal/screenui/assets/app.css": "7d480c4f74b97673dfcc697ca1cac97379e9a0237114ccc6fa8ebf6c9e4dfe24",
     "internal/screenui/assets/app.js": "53705674b483a783c3463393a93f47c5b236b53977811bd6ccad8bf8b9829f9d",
-    "internal/screenui/assets/index.html": "e2078fec362ab1c30bf6e438dfbc0c83ed543d749be5e781e8008ff00d33e3d0",
-    "internal/screenui/assets/tokens.css": "5719abfdb434e71067f6aa8923373d42c64e9f9661fb39082eae3048d2f65cba"
+    "internal/screenui/assets/index.html": "6dfdb01743cb5b29b34bf38b98aee745ed569cf3b76773ff823055c1c5b010ef",
+    "internal/screenui/assets/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c"
   }
 }

@@ -195,6 +195,19 @@ test("screenui consumes shared dark tokens with zero palette shadowing and all s
     "screenui app.css must not redeclare shared palette tokens from tokens.css",
   );
 
+  // Anti-slop guard: never use inset left-border vertical accent stripes on rounded cards.
+  for (const [label, css] of [
+    ["screenui/app.css", screenCSS],
+    ["lendui/app.css", lendCSS],
+    ["broker/openpage.html", openHTML],
+  ] as const) {
+    assert.doesNotMatch(
+      css,
+      /inset\s+[1-9]\d*px\s+0\s+0/i,
+      `${label}: must not use left-border vertical accent stripes`,
+    );
+  }
+
   // S1-9: every CSS transition across all three surfaces may animate only transform or opacity.
   for (const [label, css] of [
     ["screenui/app.css", screenCSS],

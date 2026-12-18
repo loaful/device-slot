@@ -1,4 +1,4 @@
-/* screenui styles: always-dark darkroom stage consuming shared tokens from /tokens.css
+/* screenui styles: calibrated darkroom hardware monitor consuming /tokens.css
  * via <html data-theme="dark">. Zero duplicated palette overrides here. */
 
 * {
@@ -26,7 +26,7 @@ body {
   display: none !important;
 }
 
-/* Main application grid: 48px status bar + stage + 200px right rail (>=768px) */
+/* Main application grid: 48px status bar + darkroom stage + 200px right hardware deck (>=768px) */
 #screen-app {
   display: grid;
   height: 100dvh;
@@ -44,7 +44,7 @@ body {
   overflow: hidden;
 }
 
-/* Fixed 48px darkroom status bar with translucent material */
+/* Fixed 48px translucent darkroom header */
 #status-bar {
   grid-area: status;
   display: flex;
@@ -56,7 +56,7 @@ body {
   max-height: 48px;
   padding-inline: var(--space-3);
   background: var(--stage-chrome-translucent);
-  backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
   border-bottom: 1px solid var(--border-hairline);
   overflow: hidden;
 }
@@ -94,7 +94,8 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 2px var(--space-2);
+  gap: 6px;
+  padding: 3px var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--surface-inset);
   border: 1px solid var(--border-hairline);
@@ -114,7 +115,16 @@ body {
 }
 
 .pill-conn {
-  min-width: 4.75rem;
+  min-width: 4.5rem;
+}
+
+.pill-conn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .pill-mono {
@@ -127,36 +137,53 @@ body {
   text-align: center;
 }
 
+/* Refined translucent darkroom status states (quiet dot, never loud neon bricks) */
 #screen-app[data-phase="live"] #conn-state {
-  background: var(--status-ok);
-  border-color: transparent;
-  color: var(--status-ok-ink);
+  background: var(--status-ok-surface);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok-text);
   font-weight: 600;
+}
+
+#screen-app[data-phase="live"] #conn-state::before {
+  background: var(--status-ok);
 }
 
 #screen-app[data-phase="booting"] #conn-state,
 #screen-app[data-phase="reconnecting"] #conn-state,
 #screen-app[data-phase="switching"] #conn-state {
   background: var(--status-warn-surface);
+  border-color: var(--status-warn-border);
   color: var(--status-warn-text);
 }
 
+#screen-app[data-phase="booting"] #conn-state::before,
+#screen-app[data-phase="reconnecting"] #conn-state::before,
+#screen-app[data-phase="switching"] #conn-state::before {
+  background: var(--status-warn);
+}
+
 #screen-app[data-phase="ended"] #conn-state {
-  background: var(--status-danger-fill);
-  border-color: transparent;
-  color: var(--status-danger-ink);
+  background: var(--status-danger-surface);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger-text);
   font-weight: 600;
 }
 
+#screen-app[data-phase="ended"] #conn-state::before {
+  background: var(--status-danger);
+}
+
 #countdown.low {
-  background: var(--status-warn);
-  border-color: transparent;
-  color: var(--status-warn-ink);
+  background: var(--status-warn-surface);
+  border-color: var(--status-warn-border);
+  color: var(--status-warn-text);
   font-weight: 600;
 }
 
 #rights-badge.view {
   background: var(--status-warn-surface);
+  border-color: var(--status-warn-border);
   color: var(--status-warn-text);
 }
 
@@ -166,7 +193,7 @@ body {
   flex-shrink: 0;
 }
 
-/* Darkroom stage */
+/* Calibrated darkroom stage */
 #stage {
   grid-area: stage;
   position: relative;
@@ -177,13 +204,13 @@ body {
   justify-content: center;
   overflow: hidden;
   background: var(--stage-bg);
-  padding: var(--space-2);
+  padding: var(--space-3);
 }
 
 #screen-mount {
   line-height: 0;
   outline: none;
-  border-radius: var(--radius-control);
+  border-radius: 8px;
 }
 
 #screen-mount:focus-visible {
@@ -194,11 +221,11 @@ body {
 #screen-display {
   display: block;
   background: #000000;
-  box-shadow: 0 0 0 1px var(--border-hairline);
-  border-radius: 4px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 16px 48px rgba(0, 0, 0, 0.6);
 }
 
-/* In-stage floating HUD notice (never reflows #stage) */
+/* In-stage floating HUD pill (never reflows #stage) */
 .stage-hud {
   position: absolute;
   bottom: var(--space-3);
@@ -208,8 +235,8 @@ body {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-pill);
   background: var(--stage-chrome-translucent);
-  backdrop-filter: blur(18px) saturate(160%);
-  border: 1px solid var(--border-hairline);
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid var(--status-warn-border);
   color: var(--status-warn-text);
   font-size: var(--text-xs);
   line-height: 1.4;
@@ -228,7 +255,7 @@ body {
   background: transparent;
 }
 
-/* Right hardware rail (200px at >=768px, bottom dock below 768px) */
+/* Right hardware control deck (200px >=768px, bottom dock <768px) */
 #rail {
   grid-area: rail;
   min-width: 0;
@@ -236,23 +263,74 @@ body {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-4);
   padding: var(--space-3);
   background: var(--stage-chrome);
   border-inline-start: 1px solid var(--border-hairline);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 #controls {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-5);
 }
 
-.nav-keys {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+.deck-group {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-2);
+}
+
+.deck-label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding-inline: 2px;
+}
+
+/* 3-keycap Android navigation bar */
+.nav-cluster {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.keycap {
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--space-2) var(--space-1);
+  min-height: max(3rem, var(--target-min));
+}
+
+.key-icon {
+  flex-shrink: 0;
+}
+
+.key-label {
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.1;
+  color: var(--text-secondary);
+}
+
+/* Side hardware keys: 2-col volume rocker + wide power key */
+.hw-cluster {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.keycap-inline {
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.keycap-wide {
+  grid-column: 1 / -1;
 }
 
 .ctl-form {
@@ -261,7 +339,7 @@ body {
   gap: var(--space-2);
 }
 
-/* View-only panel replaces #controls inside the same 200px rail (zero stage shift) */
+/* View-only panel inside the same 200px rail (zero stage shift) */
 .view-only-panel {
   display: none;
   flex-direction: column;
@@ -303,7 +381,7 @@ body {
   cursor: default;
 }
 
-/* Controls & inputs */
+/* Tactile controls & inputs */
 button,
 input {
   font-family: var(--font-sans);
@@ -322,14 +400,14 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-1);
+  gap: 6px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
 }
 
 button:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 input {
@@ -345,7 +423,7 @@ input::placeholder {
 
 button:disabled,
 input:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
@@ -357,9 +435,9 @@ summary:focus-visible {
 }
 
 #release-btn {
-  background: var(--status-danger-fill);
-  border-color: transparent;
-  color: var(--status-danger-ink);
+  background: var(--status-danger-surface);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger-text);
   font-size: var(--text-xs);
   font-weight: 600;
   min-width: var(--target-min);
@@ -374,7 +452,7 @@ summary:focus-visible {
   font-weight: 600;
 }
 
-/* Diagnostics disclosure inside rail */
+/* Diagnostics disclosure with crisp rotating SVG chevron */
 #diagnostics {
   margin-block-start: auto;
   border-top: 1px solid var(--border-hairline);
@@ -382,14 +460,31 @@ summary:focus-visible {
 }
 
 #diagnostics summary {
+  list-style: none;
   display: flex;
   align-items: center;
+  gap: 6px;
   min-height: var(--target-min);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
   font-size: var(--text-xs);
   font-weight: 500;
   padding-block: var(--space-1);
+}
+
+#diagnostics summary::-webkit-details-marker {
+  display: none;
+}
+
+.diag-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transform: rotate(0deg);
+  transition: transform var(--dur-press) var(--ease-out);
+}
+
+#diagnostics[open] .diag-chevron {
+  transform: rotate(90deg);
 }
 
 .diag-meta {
@@ -409,6 +504,13 @@ summary:focus-visible {
   justify-content: space-between;
   gap: var(--space-2);
   font-size: var(--text-xs);
+  min-height: 1.25rem;
+}
+
+/* Reserve #diag-link-row height when hidden so link poll arrival never shifts #stage (S1-4) */
+#diag-link-row[hidden] {
+  display: flex !important;
+  visibility: hidden !important;
 }
 
 .diag-key {
@@ -435,8 +537,9 @@ summary:focus-visible {
   line-height: 1.4;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 8rem;
+  max-height: 7.5rem;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -445,8 +548,9 @@ summary:focus-visible {
     border-color: var(--border-strong);
   }
   #release-btn:hover:not(:disabled) {
-    background: var(--status-danger-hover);
+    background: var(--status-danger-fill);
     border-color: transparent;
+    color: var(--status-danger-ink);
   }
   #text-send:hover:not(:disabled) {
     background: var(--accent-hover);
@@ -461,7 +565,7 @@ summary:focus-visible {
   }
 }
 
-/* Narrow viewports (< 768px): auto-height bottom dock */
+/* Narrow viewports (< 768px): compact bottom dock */
 @media (max-width: 767px) {
   #screen-app {
     grid-template-rows: 48px minmax(200px, 1fr) auto;
@@ -505,16 +609,31 @@ summary:focus-visible {
     gap: var(--space-2);
   }
 
-  .nav-keys {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: var(--space-1);
+  .deck-label {
+    display: none;
   }
 
-  .nav-keys .ctl {
+  .nav-cluster {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .keycap {
+    flex-direction: row;
+    min-height: var(--target-min);
     padding: var(--space-1) var(--space-2);
+  }
+
+  .key-label {
     font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .hw-cluster {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .keycap-wide {
+    grid-column: auto;
   }
 
   .ctl-form {
@@ -527,19 +646,24 @@ summary:focus-visible {
   }
 }
 
-/* Landscape short phones (e.g. 844x390): keep right rail compact so stage stays >= 240x200 */
+/* Landscape short phones (844x390): keep 200px right deck compact */
 @media (max-height: 480px) and (min-width: 768px) {
   #rail {
     padding: var(--space-2);
     gap: var(--space-2);
   }
-  .nav-keys {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-1);
+  #controls {
+    gap: var(--space-2);
   }
-  .nav-keys .ctl {
-    font-size: var(--text-xs);
+  .deck-label {
+    display: none;
+  }
+  .keycap {
+    min-height: var(--target-min);
     padding: var(--space-1);
+  }
+  .key-label {
+    display: none;
   }
 }
 
@@ -560,7 +684,8 @@ summary:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   button,
   input,
-  .stage-hud {
+  .stage-hud,
+  .diag-chevron {
     transition: opacity 0ms linear;
   }
   button:active:not(:disabled) {

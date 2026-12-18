@@ -40,7 +40,12 @@ func openPageTokensDriftError(page string, tokens []byte) string {
 	if !ok2 {
 		return "openpage.html is missing " + sharedTokensEndMark + " marker"
 	}
-	want := strings.TrimSuffix(strings.TrimSuffix(string(tokens), "\n"), "\r")
+	want := string(tokens)
+	if strings.HasSuffix(want, "\r\n") {
+		want = strings.TrimSuffix(want, "\r\n")
+	} else {
+		want = strings.TrimSuffix(want, "\n")
+	}
 	if inlined != want {
 		return "inlined shared tokens block in openpage.html drifted from tests/screen-browser/src/ui/tokens.css; run `npm --prefix tests/screen-browser run build:embed`"
 	}
@@ -327,6 +332,10 @@ func TestOpenPageTokensDriftCheckCatchesPlantedViolation(t *testing.T) {
 	drifted := append(append([]byte(nil), tokens...), []byte("\n/* drifted */\n")...)
 	if msg := openPageTokensDriftError(openPageHTML, drifted); msg == "" {
 		t.Fatal("planted tokens.css drift was not caught")
+	}
+	bareCR := append(bytes.TrimSuffix(tokens, []byte("\n")), '\r')
+	if msg := openPageTokensDriftError(openPageHTML, bareCR); msg == "" {
+		t.Fatal("planted bare trailing CR in tokens.css was not caught")
 	}
 }
 

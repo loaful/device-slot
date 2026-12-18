@@ -17,12 +17,34 @@
     </div>
     <div class="topbar-inner">
       <div class="brand">
-        <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="14" height="14" rx="3" stroke="currentColor" stroke-width="1.5"/>
-          <path d="M6.5 6.5H11.5M6.5 9.5H11.5M9 9.5V12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+        <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="15" height="15" rx="4" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M6.5 7H13.5M6.5 10.25H13.5M10 10.25V13.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
         </svg>
         <h1>device-slot</h1>
       </div>
+
+      <nav class="phase-rail" id="stepper-nav" aria-label="借出流程进度">
+        <ol id="stepper" class="stepper">
+          <li id="step-connect" class="step is-current is-busy" aria-current="step">
+            <span class="step-dot" id="step-connect-dot" aria-hidden="true"></span>
+            <span class="step-label" id="step-connect-label">连接中</span>
+          </li>
+          <li id="step-review" class="step is-upcoming">
+            <span class="step-dot" id="step-review-dot" aria-hidden="true"></span>
+            <span class="step-label" id="step-review-label">核对并选设备</span>
+          </li>
+          <li id="step-active" class="step is-upcoming">
+            <span class="step-dot" id="step-active-dot" aria-hidden="true"></span>
+            <span class="step-label" id="step-active-label">借出中</span>
+          </li>
+          <li id="step-ended" class="step is-upcoming">
+            <span class="step-dot" id="step-ended-dot" aria-hidden="true"></span>
+            <span class="step-label" id="step-ended-label">已结束</span>
+          </li>
+        </ol>
+      </nav>
+
       <div class="lang-switch" id="lang-switch" role="group" aria-label="语言">
         <span class="lang-thumb" aria-hidden="true"></span>
         <button type="button" id="btn-lang-zh" class="lang-btn is-active" aria-pressed="true" tabindex="0">中文</button>
@@ -33,7 +55,7 @@
 
   <noscript>
     <div class="stage">
-      <section class="narrow-panel panel-error" role="alert">
+      <section class="centered-sheet panel-error" role="alert">
         <h2>需要启用 JavaScript</h2>
         <p>本地借出页面需要启用 JavaScript 才能与本地工作进程认证并展示设备状态。This local lend page requires JavaScript to authenticate with the local worker and display live device status.</p>
       </section>
@@ -41,36 +63,8 @@
   </noscript>
 
   <div class="bench" id="workspace">
-    <div class="rail-band" id="stepper-nav" role="navigation" aria-label="借出流程进度">
-      <div class="rail-inner">
-        <ol id="stepper" class="stepper">
-          <li id="step-connect" class="step is-current is-busy" aria-current="step">
-            <span class="step-dot" id="step-connect-dot" aria-hidden="true">1</span>
-            <span class="step-label" id="step-connect-label">连接中</span>
-          </li>
-          <li id="step-review" class="step is-upcoming">
-            <span class="step-dot" id="step-review-dot" aria-hidden="true">2</span>
-            <span class="step-label" id="step-review-label">核对并选设备</span>
-          </li>
-          <li id="step-active" class="step is-upcoming">
-            <span class="step-dot" id="step-active-dot" aria-hidden="true">3</span>
-            <span class="step-label" id="step-active-label">借出中</span>
-          </li>
-          <li id="step-ended" class="step is-upcoming">
-            <span class="step-dot" id="step-ended-dot" aria-hidden="true">4</span>
-            <span class="step-label" id="step-ended-label">已结束</span>
-          </li>
-        </ol>
-      </div>
-    </div>
-
     <main class="stage">
-      <div id="caller-banner" class="caller-tag" role="status" hidden>
-        <span class="caller-dot" aria-hidden="true"></span>
-        <span id="caller-badge" class="caller-badge">[未验证的远程请求方]</span>
-      </div>
-
-      <section id="view-loading" class="narrow-panel surface-sheet stage-enter" aria-live="polite" aria-busy="true">
+      <section id="view-loading" class="centered-sheet stage-enter" aria-live="polite" aria-busy="true">
         <div class="heading-row">
           <span class="spinner" aria-hidden="true"></span>
           <h2 id="loading-heading">正在连接本地借出服务…</h2>
@@ -78,7 +72,7 @@
         <p id="loading-desc" class="lead-copy">正在完成本地会话认证并读取当前状态。</p>
       </section>
 
-      <section id="view-connecting" class="narrow-panel surface-sheet stage-enter" hidden aria-labelledby="connecting-heading" aria-live="polite" aria-busy="true">
+      <section id="view-connecting" class="centered-sheet stage-enter" hidden aria-labelledby="connecting-heading" aria-live="polite" aria-busy="true">
         <div class="heading-row">
           <span class="spinner" aria-hidden="true"></span>
           <h2 id="connecting-heading">正在连接远程请求方…</h2>
@@ -86,14 +80,14 @@
         <p id="connecting-desc" class="lead-copy">正在通过中继建立加密连接并校验指纹；此时尚未共享或读取任何设备。</p>
         <div id="connecting-error" class="alert-inline" role="alert" hidden></div>
         <div class="actions">
-          <button type="button" id="btn-cancel-connecting" class="btn btn-default">
+          <button type="button" id="btn-cancel-connecting" class="btn btn-quiet">
             <span class="btn-spinner" id="spin-cancel-connecting" aria-hidden="true" hidden></span>
             <span id="label-cancel-connecting">取消</span>
           </button>
         </div>
       </section>
 
-      <section id="view-auth-error" class="narrow-panel surface-sheet panel-error stage-enter" role="alert" hidden aria-labelledby="auth-error-heading">
+      <section id="view-auth-error" class="centered-sheet panel-error stage-enter" role="alert" hidden aria-labelledby="auth-error-heading">
         <h2 id="auth-error-heading">会话链接不可用</h2>
         <p id="auth-error-msg" class="lead-copy">此标签页未持有有效的会话令牌。关闭或刷新标签页不会批准、拒绝或撤销借出。</p>
         <p class="muted small-note">
@@ -101,9 +95,14 @@
         </p>
       </section>
 
-      <section id="view-pending" class="pending-grid surface-sheet stage-enter" hidden aria-labelledby="pending-heading" aria-busy="false">
-        <div class="dossier-col">
-          <div class="col-head">
+      <section id="view-pending" class="workbench stage-enter" tabindex="-1" hidden aria-labelledby="pending-heading" aria-busy="false">
+        <aside class="dossier-pane">
+          <div id="caller-banner" class="trust-inline" role="status" hidden>
+            <span class="trust-dot" aria-hidden="true"></span>
+            <span id="caller-badge" class="trust-label">[未验证的远程请求方]</span>
+          </div>
+
+          <div class="pane-head">
             <h2 id="pending-heading">核对远程借出请求</h2>
             <p id="pending-lead" class="lead-copy">授权前请与聊天中的请求方指纹逐字比对。</p>
           </div>
@@ -128,28 +127,34 @@
             <p id="advisory-label" class="advisory-label">参考命令（未验证，请求方可执行授权范围内任意操作）</p>
             <pre><code id="meta-advisory"></code></pre>
           </div>
-        </div>
+        </aside>
 
-        <div class="decision-col">
-          <div class="section-row">
+        <div class="decision-pane">
+          <div class="picker-bar">
             <div class="picker-title-group">
               <h2 id="picker-heading">可用设备</h2>
+              <span id="picker-count" class="count-meta tabular"></span>
               <span id="picker-filter-chip" class="filter-chip" data-filtered="false">全部设备</span>
             </div>
-            <button type="button" id="btn-refresh" class="btn btn-tonal btn-compact">
+            <button type="button" id="btn-refresh" class="btn btn-ghost btn-compact">
+              <svg class="btn-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
               <span class="btn-spinner" id="spin-refresh" aria-hidden="true" hidden></span>
               <span id="label-refresh">重新检查</span>
             </button>
           </div>
+
           <div id="discovery-error" class="alert-inline" role="alert" hidden></div>
           <div id="picker-status" class="sr-live" role="status" aria-live="polite"></div>
+
           <fieldset class="device-fieldset" aria-labelledby="picker-heading">
             <legend id="picker-legend" class="sr-only">选择要借出的设备</legend>
             <div id="device-list" class="device-list"></div>
           </fieldset>
           <p id="device-empty" class="empty-note" hidden>未检测到可用设备。请通过 USB 连接手机或启动模拟器后点击“重新检查”。</p>
 
-          <div class="decision-footer">
+          <div class="decision-dock">
             <div class="checkbox-row">
               <input type="checkbox" id="keep-awake">
               <label for="keep-awake">
@@ -164,26 +169,28 @@
 
             <div id="action-error" class="alert-inline" role="alert" hidden></div>
 
-            <div class="actions actions-pending">
-              <button type="button" id="btn-cancel" class="btn btn-default">
-                <span class="btn-spinner" id="spin-cancel" aria-hidden="true" hidden></span>
-                <span id="label-cancel">取消</span>
-              </button>
-              <button type="button" id="btn-deny" class="btn btn-danger-outline">
-                <span class="btn-spinner" id="spin-deny" aria-hidden="true" hidden></span>
-                <span id="label-deny">拒绝</span>
-              </button>
+            <div class="actions-pending">
               <button type="button" id="btn-grant" class="btn btn-primary" disabled>
                 <span class="btn-spinner" id="spin-grant" aria-hidden="true" hidden></span>
                 <span id="label-grant">授权完整 ADB 调试</span>
               </button>
+              <div class="actions-secondary">
+                <button type="button" id="btn-cancel" class="btn btn-quiet">
+                  <span class="btn-spinner" id="spin-cancel" aria-hidden="true" hidden></span>
+                  <span id="label-cancel">取消</span>
+                </button>
+                <button type="button" id="btn-deny" class="btn btn-danger-subtle">
+                  <span class="btn-spinner" id="spin-deny" aria-hidden="true" hidden></span>
+                  <span id="label-deny">拒绝</span>
+                </button>
+              </div>
             </div>
             <p id="pending-footnote" class="muted small-note">“取消”仅关闭本页（链接过期前可重开）；“拒绝”会拒绝请求并通知对方。关闭标签页不会授权或撤销。</p>
           </div>
         </div>
       </section>
 
-      <section id="view-granting" class="narrow-panel surface-sheet stage-enter" hidden aria-labelledby="granting-heading" aria-live="polite" aria-busy="true">
+      <section id="view-granting" class="centered-sheet stage-enter" hidden aria-labelledby="granting-heading" aria-live="polite" aria-busy="true">
         <div class="heading-row">
           <span class="spinner" aria-hidden="true"></span>
           <h2 id="granting-heading">正在激活借出…</h2>
@@ -206,24 +213,28 @@
         </div>
       </section>
 
-      <section id="view-active" class="active-panel surface-sheet stage-enter" hidden aria-labelledby="active-heading" aria-busy="false">
-        <div class="active-topbar">
+      <section id="view-active" class="active-sheet stage-enter" hidden aria-labelledby="active-heading" aria-busy="false">
+        <div class="active-hero">
           <div class="active-header">
             <div class="live-kicker">
               <span class="live-dot" aria-hidden="true"></span>
               <h2 id="active-heading">正在借出</h2>
             </div>
             <p id="active-device" class="active-device"></p>
+            <div id="active-caps" class="cap-strip" aria-label="Granted capabilities"></div>
           </div>
           <div class="active-stop-slot">
-            <button type="button" id="btn-stop" class="btn btn-danger">
+            <button type="button" id="btn-stop" class="btn btn-danger btn-stop-hero">
+              <svg class="btn-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/>
+              </svg>
               <span class="btn-spinner" id="spin-stop" aria-hidden="true" hidden></span>
               <span id="label-stop">立即停止借出</span>
             </button>
           </div>
         </div>
 
-        <div class="countdown-box" role="status" aria-live="polite">
+        <div class="countdown-deck" role="status" aria-live="polite">
           <div class="countdown-row">
             <div class="countdown-main">
               <span id="countdown-label" class="countdown-label">剩余时间</span>
@@ -242,11 +253,9 @@
           <span id="active-wda-pill" class="telemetry-pill" data-wda-state="none" hidden></span>
         </div>
 
-        <div id="active-caps" class="cap-strip" aria-label="Granted capabilities"></div>
-
         <div id="active-error" class="alert-inline" role="alert" hidden></div>
 
-        <dl class="meta-grid">
+        <dl class="meta-grid active-meta">
           <dt id="dt-active-fp">请求方密钥指纹 (C)</dt>
           <dd><code id="active-fp" class="fp-inline"></code></dd>
           <dt id="dt-active-rights">已授权限</dt>
@@ -268,7 +277,7 @@
         </p>
       </section>
 
-      <section id="view-ended" class="narrow-panel surface-sheet stage-enter" hidden aria-labelledby="ended-heading" role="status" aria-live="polite" aria-busy="false">
+      <section id="view-ended" class="centered-sheet stage-enter" hidden aria-labelledby="ended-heading" role="status" aria-live="polite" aria-busy="false">
         <h2 id="ended-heading">借出已结束</h2>
         <p id="ended-summary" class="ended-summary"></p>
         <p id="ended-detail" class="ended-detail" hidden></p>

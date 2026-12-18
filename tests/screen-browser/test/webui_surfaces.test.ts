@@ -360,10 +360,10 @@ test(
       assert.ok(consent?.includes("loopback services"), `expected virtual emulator notice in consent: ${consent}`);
 
       // Verify focus-visible outline >= 2px on primary Grant button via keyboard Tab navigation.
-      await page.locator("#btn-deny").focus();
+      await page.locator("#keep-awake").focus();
       await page.keyboard.press("Tab");
       const grantFocused = await page.evaluate(() => document.activeElement?.id === "btn-grant");
-      assert.equal(grantFocused, true, "expected Tab from #btn-deny to land on #btn-grant");
+      assert.equal(grantFocused, true, "expected Tab from #keep-awake to land on #btn-grant");
       const grantOutline = await page.evaluate(() =>
         Number.parseFloat(getComputedStyle(document.getElementById("btn-grant")!).outlineWidth),
       );
@@ -464,7 +464,21 @@ test(
       assert.equal(await page.locator("#role-owner-title").textContent(), "Device owner");
       await page.click("#lang-zh");
 
+      // Sweep viewports & capture pristine screenshots BEFORE mutating copy button state.
+      for (const scheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: scheme });
+        for (const vp of VIEWPORTS) {
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+          await assertNoHorizontalOverflow(page, `/open ready ${scheme} ${vp.name}`);
+          if (vp.name === "1440x900" || vp.name === "390x844") {
+            await maybeShot(page, `open-ready-${scheme}-${vp.name}.png`);
+          }
+        }
+      }
+
       // S1-2: Copy button rejects gracefully without pageerror or false "已复制", and succeeds on resolve.
+      await page.emulateMedia({ colorScheme: "light" });
+      await page.setViewportSize({ width: 1440, height: 900 });
       await page.evaluate(() => {
         Object.defineProperty(navigator, "clipboard", {
           configurable: true,
@@ -495,20 +509,6 @@ test(
       await page.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "已复制");
       const copied = await page.evaluate(() => (window as unknown as { __dsCopied?: string[] }).__dsCopied ?? []);
       assert.deepEqual(copied, ["device-slot lend accept"]);
-      // Reset back to default label before screenshots.
-      await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#ready:not([hidden])");
-
-      for (const scheme of ["light", "dark"] as const) {
-        await page.emulateMedia({ colorScheme: scheme });
-        for (const vp of VIEWPORTS) {
-          await page.setViewportSize({ width: vp.width, height: vp.height });
-          await assertNoHorizontalOverflow(page, `/open ready ${scheme} ${vp.name}`);
-          if (vp.name === "1440x900" || vp.name === "390x844") {
-            await maybeShot(page, `open-ready-${scheme}-${vp.name}.png`);
-          }
-        }
-      }
 
       // Check invalid state across viewports too.
       await page.goto(proc.ready, { waitUntil: "domcontentloaded" });
@@ -602,7 +602,8 @@ test(
           assert.ok(inputFontSize >= 16, `screenui ${vp.name}: #text-input fontSize=${inputFontSize}px < 16px`);
         }
         if (vp.name === "320x568" || vp.name === "390x844") {
-          // S1-4: narrow viewports expose rights and link telemetry inside #diagnostics without shifting #stage.
+          // S1-4: narrow viewports expose rights and link telemetry inside #diagnostics,
+          // and toggling link row hidden/visible while Diagnostics is open preserves #stage geometry (0px delta).
           await page.locator("#diagnostics summary").click();
           const diagRights = await page.locator("#diag-rights").textContent();
           const diagLink = await page.locator("#diag-link").textContent();
@@ -611,6 +612,20 @@ test(
             diagLink?.includes("relay") && diagLink.includes("epoch 2"),
             `screenui ${vp.name}: expected #diag-link telemetry, got ${diagLink}`,
           );
+          const beforeStage = await page.locator("#stage").boundingBox();
+          await page.evaluate(() => {
+            const row = document.getElementById("diag-link-row");
+            if (row) row.hidden = true;
+          });
+          const hiddenStage = await page.locator("#stage").boundingBox();
+          await page.evaluate(() => {
+            const row = document.getElementById("diag-link-row");
+            if (row) row.hidden = false;
+          });
+          const restoredStage = await page.locator("#stage").boundingBox();
+          assert.ok(beforeStage && hiddenStage && restoredStage);
+          assert.equal(Math.round(hiddenStage.height), Math.round(beforeStage.height), `screenui ${vp.name}: #diag-link-row toggle changed #stage height`);
+          assert.equal(Math.round(restoredStage.height), Math.round(beforeStage.height), `screenui ${vp.name}: #diag-link-row restore changed #stage height`);
           await page.locator("#diagnostics summary").click();
         }
         if (vp.name === "1440x900" || vp.name === "390x844" || vp.name === "844x390") {
