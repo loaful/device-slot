@@ -223,7 +223,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--dry-run`: preview listen address and path prefix without binding a socket
 - `device-slot broker status [--broker <url>]` — inspect active data and lend channels on a broker (read-only)
   - `--broker`: broker base URL (or set DEVICE_SLOT_BROKER)
-- `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--turn-uri <single_line>] [--turn-secret-stdin] [--clear-turn] [--keep-awake <name>] [--uninstall] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
+- `device-slot lend setup [--broker <single_line>] [--remove-broker <single_line>] [--adb-path <path>] [--clear-adb-path] [--max-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--turn-uri <single_line>] [--turn-secret-stdin] [--clear-turn] [--keep-awake <name>] [--ios] [--apple-team-id <id>] [--wda-bundle-id <single_line>] [--wda-project <path>] [--sim-wda-port <n>] [--sim-mjpeg-port <n>] [--uninstall] [--dry-run]` — configure trusted click-to-lend brokers, adb path, keep-awake default, and macOS URL-handler applet (mutating, --dry-run)
   - `--broker`: add and trust an exact broker URL (https/wss; loopback http/ws for tests)
   - `--remove-broker`: remove a previously configured broker URL
   - `--adb-path`: record an explicit absolute path to the adb binary for lend discovery
@@ -236,8 +236,14 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--turn-secret-stdin`: read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation
   - `--clear-turn`: clear configured TURN URI and shared secret from lend/config.json
   - `--keep-awake`: default keep-awake checkbox state on the macOS lend page: on (default) or off
+  - `--ios`: macOS: prepare iOS WebDriverAgent (fetch pinned archive or use --wda-project, build simulator runner, and build signed physical runner when --apple-team-id is set)
+  - `--apple-team-id`: 10-character [A-Z0-9] Apple Team ID for automatic signing of the physical iPhone WDA runner (requires --ios)
+  - `--wda-bundle-id`: reverse-DNS bundle identifier for WDA (default: com.loaful.device-slot.wda.<lower-team>; requires --ios)
+  - `--wda-project`: local WebDriverAgent directory or .tar.gz archive override (zero network fetch; requires --ios)
+  - `--sim-wda-port`: fixed per-host loopback port for simulator WDA HTTP (default 8100; requires --ios)
+  - `--sim-mjpeg-port`: fixed per-host loopback port for simulator WDA MJPEG (default 9100; requires --ios)
   - `--uninstall`: macOS: unregister and remove ~/Applications/device-slot Approver.app without modifying lend/config.json
-  - `--dry-run`: validate and preview config, applet install/uninstall, and adb health without writing
+  - `--dry-run`: validate and preview config, applet install/uninstall, iOS WDA plan, and adb health without writing, fetching, or building
 - `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
   - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
 - `device-slot lend status [--open] [--gui]` — list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS (read-only)
