@@ -124,14 +124,21 @@ func (d Discoverer) Discover(ctx context.Context) ([]hostcap.DiscoveredDevice, e
 				Serial:       serial,
 				State:        state,
 				Model:        model,
+				OSVersion:    p.OSVersion,
 				CoreDeviceID: p.Identifier,
 				Props: map[string]string{
 					"model": model,
 				},
 			}
-			if state == "unauthorized" {
+			if p.OSVersion != "" {
+				dev.Props["os_version"] = p.OSVersion
+			}
+			switch {
+			case state == "unauthorized" || strings.EqualFold(strings.TrimSpace(p.DeveloperMode), "disabled"):
 				dev.WDAEligibility = hostcap.WDADeveloperModeOff
-			} else {
+			case ios.IsPhysicalDeviceLocked(p):
+				dev.WDAEligibility = hostcap.WDADeviceLocked
+			default:
 				dev.WDAEligibility = d.eligibilityFor(dev)
 			}
 			physList = append(physList, dev)
@@ -163,8 +170,32 @@ func (d Discoverer) eligibilityFor(dev hostcap.DiscoveredDevice) hostcap.WDAElig
 			return e
 		}
 	}
-	// Goal 01 ships cap/info + cap/ios without WDA (Goal 02); default to
-	// not_built so debug (require_screen=false) and info work cleanly while
-	// view/interact/require_screen=true fail closed with wda_unavailable.
 	return hostcap.WDANotBuilt
+}
+
+// LiveWDAEligibility returns a pre-Grant eligibility evaluator that inspects
+// only the configured Apple Team ID and locally built WDA artifacts under
+// <stateDir>/ios/wda/<version>/ without ever contacting WDA or persisting any
+// readiness boolean (v1.0.0 spec §7).
+func LiveWDAEligibility(stateDir, wdaVersion string, hasAppleTeamID bool) func(hostcap.DiscoveredDevice) hostcap.WDAEligibility {
+	return func(dev hostcap.DiscoveredDevice) hostcap.WDAEligibility {
+		arts := ios.FindWDABuildArtifacts(stateDir, wdaVersion)
+		switch dev.DeviceKind {
+		case tunnel.DeviceKindSimulator:
+			if arts.SimBuilt {
+				return hostcap.WDAEligible
+			}
+			return hostcap.WDANotBuilt
+		case tunnel.DeviceKindPhysical:
+			if !hasAppleTeamID {
+				return hostcap.WDAUnsigned
+			}
+			if !arts.PhysicalBuilt {
+				return hostcap.WDANotBuilt
+			}
+			return hostcap.WDAEligible
+		default:
+			return hostcap.WDANotBuilt
+		}
+	}
 }
