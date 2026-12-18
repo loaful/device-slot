@@ -2,36 +2,102 @@ package ioshost
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/ioscap"
+	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
+	"github.com/loaful/device-slot/internal/usbmux"
+	"github.com/loaful/device-slot/internal/wda"
 )
 
-// Driver is the iOS (simulator and physical) hostcap.Driver (v1.0.0 spec §2.1, §4).
+// WDAConfig supplies host-side WebDriverAgent preparation identifiers from
+// <stateDir>/lend/config.json to ioshost.Driver (v1.0.0 spec §§2.4, 5, 7).
+type WDAConfig struct {
+	StateDir       string
+	Version        string // default "v16.15.3"
+	BundleID       string // configured PRODUCT_BUNDLE_IDENTIFIER for physical devices
+	SimWDAPort     int    // default 8100
+	SimMJPEGPort   int    // default 9100
+	StartupTimeout time.Duration
+}
+
+// WDAStartRequest is passed to Driver.StartWDA in hermetic tests to override
+// real WDA runner startup while exercising the exact post-Commit verification
+// and session.Gate lifecycle.
+type WDAStartRequest struct {
+	Target     ios.Target
+	Ticket     *tunnel.Ticket
+	StateDir   string
+	StagingDir string
+	Gate       *session.Gate
+	Config     WDAConfig
+}
+
+// WDAHandle is the verified post-Commit WDA runner/client bundle returned by
+// Driver.StartWDA (or the default production startDefaultWDA).
+type WDAHandle struct {
+	// Source serves MJPEG frames and typed input commands (typically *wda.Client).
+	Source screen.MJPEGSource
+	// SessionID is the host-created WDA session ID.
+	SessionID string
+	// Window is the cached WDA window size in iOS points.
+	Window wda.WindowSize
+	// DeleteSession runs DELETE /session/{sid} ONLY on a normal release before
+	// the Owner Stop barrier begins (never called under Owner Stop or after the barrier).
+	DeleteSession func(ctx context.Context) error
+	// PublishReady guards publishing "screen ready" strictly under a Gate permit.
+	// When nil, publication runs directly under Gate.Acquire().
+	PublishReady func(onReady func()) error
+	// Abort seals and terminates the WDA runner/client immediately inside the barrier.
+	Abort func(reason envelope.Code) error
+	// WaitCleanup runs post-barrier inert housekeeping (in-device runner app
+	// termination and journal removal) strictly after the barrier.
+	WaitCleanup func()
+}
+
+// Driver is the iOS (simulator and physical) hostcap.Driver (v1.0.0 spec §2.1, §4, §5, §7).
 type Driver struct {
-	Ops       ios.Ops
-	Getenv    func(string) string
-	XcrunPath string // optional explicit xcrun path override for tests
+	Ops            ios.Ops
+	Getenv         func(string) string
+	XcrunPath      string // optional explicit xcrun path override for tests
+	XcodebuildPath string // optional explicit xcodebuild path override for tests
+	LsofPath       string // optional explicit lsof path override for tests
+	UsbmuxSockPath string // optional explicit usbmuxd path override for tests
+	PIDAlive       func(int) bool
+	WDA            WDAConfig
+	// StartWDA optionally overrides WDA runner launch + verification in Go tests.
+	StartWDA func(ctx context.Context, req WDAStartRequest) (WDAHandle, error)
 }
 
 var _ hostcap.Driver = Driver{}
 
 type device struct {
-	ops       ios.Ops
-	xcrunPath string
-	ticket    *tunnel.Ticket
-	target    ios.Target
-	wdaElig   hostcap.WDAEligibility
-	checkDL   func() error
+	ops            ios.Ops
+	xcrunPath      string
+	xcodebuildPath string
+	lsofPath       string
+	usbmuxSock     string
+	wdaCfg         WDAConfig
+	startWDA       func(ctx context.Context, req WDAStartRequest) (WDAHandle, error)
+	ticket         *tunnel.Ticket
+	target         ios.Target
+	wdaElig        hostcap.WDAEligibility
+	stateDir       string
+	deviceModel    string
+	checkDL        func() error
 
 	stagingDir string
 	tracker    *ios.ProcessTracker
@@ -46,6 +112,17 @@ type device struct {
 	gate           *session.Gate
 	registeredGate map[*session.Gate]bool
 	screenBudget   *tunnel.ScreenBudget
+
+	// Post-Commit WDA screen state (strictly nil before Commit).
+	wdaStartOnce sync.Once
+	wdaReadyCh   chan struct{}
+	wdaInitDone  chan struct{}
+	wdaMu        sync.Mutex
+	wdaHandle    *WDAHandle
+	wdaMJPEG     *screen.MJPEGSession
+	wdaErr       *ios.WDAFailureError
+	wdaStatus    string
+	wdaDeleteRun atomic.Bool
 
 	cleanupOnce    sync.Once
 	cleanupPending atomic.Bool
@@ -68,7 +145,7 @@ var (
 // OpenDevice opens revocable access to one leased iOS simulator or physical
 // device, registers its process-group tracker sink on spec.Gate when provided,
 // and boots a shutdown simulator on Grant with streamed phase updates
-// (v1.0.0 spec §§2.2, 4.2).
+// (v1.0.0 spec §§2.2, 4.2). Zero WDA runner or network contact occurs here.
 func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 	if spec.Ticket == nil {
 		return nil, envelope.New(envelope.CodeInternal, "ios host driver requires a ticket")
@@ -100,6 +177,24 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		return nil, err
 	}
 
+	stateDir := spec.StateDir
+	if stateDir == "" {
+		stateDir = d.WDA.StateDir
+	}
+	// Crash-restart orphan reap: clean up any dead Provider's WDA runner before
+	// opening a new lease (row W4), skipping live providers.
+	if stateDir != "" {
+		if _, serr := os.Stat(filepath.Join(stateDir, "ios", "wda-runners")); serr == nil {
+			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			pidAlive := d.PIDAlive
+			if pidAlive == nil {
+				pidAlive = defaultPIDAlive
+			}
+			_, _ = (ios.Runner{}).ReapOrphanWDARunners(rctx, stateDir, xcrunPath, pidAlive)
+			rcancel()
+		}
+	}
+
 	stagingDir, err := os.MkdirTemp("", "ds-ios-stage-*")
 	if err != nil {
 		return nil, envelope.New(envelope.CodeInternal, "create iOS per-lease staging dir: %v", err)
@@ -127,13 +222,29 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		initPhase = "starting"
 	}
 
+	elig := spec.WDAEligibility
+	if elig == "" {
+		elig = hostcap.WDANotBuilt
+	}
+	model := ""
+	if spec.DeviceProps != nil {
+		model = spec.DeviceProps["model"]
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	dev := &device{
 		ops:            ops,
 		xcrunPath:      xcrunPath,
+		xcodebuildPath: d.XcodebuildPath,
+		lsofPath:       d.LsofPath,
+		usbmuxSock:     d.UsbmuxSockPath,
+		wdaCfg:         d.WDA,
+		startWDA:       d.StartWDA,
 		ticket:         tk,
 		target:         target,
-		wdaElig:        hostcap.WDANotBuilt,
+		wdaElig:        elig,
+		stateDir:       stateDir,
+		deviceModel:    model,
 		checkDL:        spec.CheckDeadline,
 		stagingDir:     stagingDir,
 		tracker:        ios.NewProcessTracker(),
@@ -201,6 +312,14 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 	return dev, nil
 }
 
+func defaultPIDAlive(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 func (d *device) registerGateSink(gate *session.Gate) error {
 	if gate == nil {
 		return nil
@@ -220,11 +339,17 @@ func (d *device) registerGateSink(gate *session.Gate) error {
 	}
 	d.mu.Lock()
 	d.registeredGate[gate] = true
+	if d.gate == nil {
+		d.gate = gate
+	}
 	d.mu.Unlock()
 	return nil
 }
 
-// Serve starts the cap/info + cap/ios + cap/screen HostSession on the committed transport.
+// Serve starts the cap/info + cap/ios + cap/screen HostSession on the committed
+// transport. When AllowScreen is granted (and no custom ScreenHandler test hook
+// is provided), post-Commit WDA runner startup and verification begin here
+// (never before Commit, spec §§5, 7).
 func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap.ServeSpec) (hostcap.Session, error) {
 	d, ok := dev.(*device)
 	if !ok {
@@ -243,22 +368,383 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 		d.screenBudget = ioscap.NewLeaseScreenBudget(spec.RelayScreenMaxFrames, spec.RelayScreenMaxBytes)
 	}
 	budget := d.screenBudget
+	if d.stateDir == "" && spec.StateDir != "" {
+		d.stateDir = spec.StateDir
+	}
 	d.mu.Unlock()
+
 	tk := spec.Ticket
+	screenHandler := spec.ScreenHandler
+	if tk.Capabilities.AllowScreen && screenHandler == nil {
+		d.startPostCommitWDA(spec)
+		screenHandler = d.handleScreenLane
+	}
+
+	onCallerReleased := spec.OnCallerReleased
+	if tk.Capabilities.AllowScreen && spec.ScreenHandler == nil {
+		orig := onCallerReleased
+		onCallerReleased = func(notice tunnel.TerminalNotice) {
+			// Spec §5: DELETE /session/{sid} runs ONLY on a normal caller release
+			// BEFORE the barrier begins, guarded by a Gate writer permit so Owner
+			// Stop never sends any WDA request.
+			d.deleteWDASessionBeforeBarrier()
+			if orig != nil {
+				orig(notice)
+			}
+		}
+	}
+
 	return ioscap.ServeHostSession(d, transport, ioscap.HostSessionOptions{
 		Gate:                 spec.Gate,
 		Granted:              tk.Grants,
 		RequireCommit:        spec.RequireCommit,
-		OnCallerReleased:     spec.OnCallerReleased,
+		OnCallerReleased:     onCallerReleased,
 		AllowScreen:          tk.Capabilities.AllowScreen,
 		ScreenRights:         tk.Rights,
 		RelayScreen:          spec.RelayScreen,
 		RelayScreenMaxFrames: spec.RelayScreenMaxFrames,
 		RelayScreenMaxBytes:  spec.RelayScreenMaxBytes,
 		ScreenBudget:         budget,
-		ScreenHandler:        spec.ScreenHandler,
+		ScreenHandler:        screenHandler,
 		Now:                  spec.Now,
 	}), nil
+}
+
+// startPostCommitWDA starts the lease-scoped WDA runner launch, loopback/identity
+// verification, and MJPEGSession startup strictly after Commit (spec §§5, 7).
+func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
+	d.wdaStartOnce.Do(func() {
+		readyCh := make(chan struct{})
+		initDone := make(chan struct{})
+		d.wdaMu.Lock()
+		d.wdaReadyCh = readyCh
+		d.wdaInitDone = initDone
+		d.wdaMu.Unlock()
+
+		go func() {
+			defer close(initDone)
+			defer close(readyCh)
+
+			fail := func(err error) {
+				if d.ctx.Err() != nil || (spec.Gate != nil && spec.Gate.Stopped()) {
+					return
+				}
+				fe := classifyWDAFailure(err)
+				d.wdaMu.Lock()
+				d.wdaErr = fe
+				d.wdaStatus = string(fe.Reason)
+				d.wdaMu.Unlock()
+				if spec.OnWDAStatus != nil {
+					spec.OnWDAStatus(string(fe.Reason))
+				}
+			}
+
+			// 1. Wait for shutdown simulator boot-on-grant to complete first.
+			if err := d.waitBootReady(d.ctx); err != nil {
+				fail(&ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "simulator boot did not complete"})
+				return
+			}
+			if err := d.CheckActive(); err != nil || (spec.Gate != nil && spec.Gate.Stopped()) {
+				return
+			}
+
+			// 2. Launch and verify the WDA runner (with Gate sinks registered
+			//    BEFORE any subprocess or network I/O).
+			startFn := d.startWDA
+			if startFn == nil {
+				startFn = d.startDefaultWDA
+			}
+			handle, err := startFn(d.ctx, WDAStartRequest{
+				Target:     d.target,
+				Ticket:     d.ticket,
+				StateDir:   d.stateDir,
+				StagingDir: d.stagingDir,
+				Gate:       spec.Gate,
+				Config:     d.wdaCfg,
+			})
+			if err != nil {
+				fail(err)
+				return
+			}
+			// Retain handle immediately so WaitCleanup always runs post-barrier cleanup.
+			d.wdaMu.Lock()
+			d.wdaHandle = &handle
+			d.wdaMu.Unlock()
+
+			if err := d.CheckActive(); err != nil || (spec.Gate != nil && spec.Gate.Stopped()) {
+				if handle.Abort != nil {
+					_ = handle.Abort(envelope.CodePreempted)
+				}
+				return
+			}
+
+			// 3. Start the decoupled MJPEG capture + WDA input queue session.
+			mjpegSess, err := screen.StartMJPEGSession(d.ctx, screen.MJPEGSessionConfig{
+				Source:      handle.Source,
+				SessionID:   handle.SessionID,
+				Rights:      screen.Rights(d.ticket.Rights),
+				DeviceKind:  d.ticket.DeviceKind,
+				DeviceName:  d.deviceModel,
+				Window:      handle.Window,
+				CheckActive: d.CheckActive,
+				Now:         spec.Now,
+			})
+			if err != nil {
+				if handle.Abort != nil {
+					_ = handle.Abort(envelope.CodeCapabilityUnsupported)
+				}
+				fail(&ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "start MJPEG session"})
+				return
+			}
+			if spec.Gate != nil {
+				if rerr := spec.Gate.RegisterSink(session.Sink{
+					Name: "ios-mjpeg-session",
+					Abort: func(reason envelope.Code) error {
+						return mjpegSess.CloseWithReason(reason, "access revoked")
+					},
+				}); rerr != nil {
+					_ = mjpegSess.CloseWithReason(envelope.As(rerr).Code, "access revoked")
+					if handle.Abort != nil {
+						_ = handle.Abort(envelope.As(rerr).Code)
+					}
+					return
+				}
+			}
+
+			// 4. Publish "screen ready" strictly under a Gate writer permit so
+			//    Stop can never race and observe a late "ready" status (spec §§4.2, 7).
+			publish := func() {
+				d.wdaMu.Lock()
+				d.wdaMJPEG = mjpegSess
+				d.wdaStatus = hostcap.WDAStatusReady
+				d.wdaMu.Unlock()
+				if spec.OnWDAStatus != nil {
+					spec.OnWDAStatus(hostcap.WDAStatusReady)
+				}
+			}
+			var pubErr error
+			if handle.PublishReady != nil {
+				pubErr = handle.PublishReady(publish)
+			} else if spec.Gate != nil {
+				p, perr := spec.Gate.Acquire()
+				if perr != nil {
+					pubErr = perr
+				} else {
+					publish()
+					p.Release()
+				}
+			} else {
+				publish()
+			}
+			if pubErr != nil {
+				_ = mjpegSess.CloseWithReason(envelope.CodePreempted, "access revoked")
+				if handle.Abort != nil {
+					_ = handle.Abort(envelope.CodePreempted)
+				}
+			}
+		}()
+	})
+}
+
+func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAHandle, error) {
+	version := strings.TrimSpace(req.Config.Version)
+	if version == "" {
+		version = "v16.15.3"
+	}
+	arts := ios.FindWDABuildArtifacts(req.StateDir, version)
+	if req.Target.IsSimulator {
+		if !arts.SimBuilt {
+			return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "simulator WDA runner not built"}
+		}
+	} else {
+		if !arts.PhysicalBuilt {
+			return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "physical WDA xctestrun not built"}
+		}
+	}
+
+	wdaPort := req.Config.SimWDAPort
+	mjpegPort := req.Config.SimMJPEGPort
+	if !req.Target.IsSimulator {
+		wdaPort = wda.PhysicalDeviceWDAPort
+		mjpegPort = wda.PhysicalDeviceMJPEGPort
+	}
+	if wdaPort == 0 {
+		wdaPort = wda.DefaultSimWDAPort
+	}
+	if mjpegPort == 0 {
+		mjpegPort = wda.DefaultSimMJPEGPort
+	}
+
+	ep := wda.Endpoint{
+		IsSimulator:  req.Target.IsSimulator,
+		LoopbackHost: "127.0.0.1",
+		UDID:         req.Target.UDID,
+		WDAPort:      wdaPort,
+		MJPEGPort:    mjpegPort,
+		Gate:         req.Gate,
+	}
+	if !req.Target.IsSimulator {
+		ep.USBMux = &usbmux.Client{SocketPath: d.usbmuxSock}
+	}
+	client, err := wda.NewClient(ep)
+	if err != nil {
+		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "create WDA client"}
+	}
+
+	statusProbe := func(pctx context.Context, leaseToken string) (bool, error) {
+		st, serr := client.Status(pctx)
+		if serr != nil {
+			return false, serr
+		}
+		if !st.Ready {
+			return false, nil
+		}
+		if st.UpgradedAt != leaseToken {
+			if st.UpgradedAt != "" {
+				return false, &ios.WDAFailureError{
+					Reason: ios.WDAFailureUDIDMismatch,
+					Detail: "WDA /status identity token does not match this lease",
+				}
+			}
+			return false, &ios.WDAFailureError{
+				Reason: ios.WDAFailurePortInUse,
+				Detail: "fixed WDA port occupied by an unverified server",
+			}
+		}
+		return true, nil
+	}
+
+	bundleID := ios.RunnerBundleID(req.Config.BundleID, req.Target.IsSimulator)
+	runner, err := (ios.Runner{}).StartWDARunner(ctx, ios.WDARunnerConfig{
+		Target:         req.Target,
+		StateDir:       req.StateDir,
+		StagingDir:     req.StagingDir,
+		LeaseID:        req.Ticket.LeaseID,
+		Fence:          req.Ticket.Fence,
+		RunnerAppPath:  arts.SimRunnerApp,
+		XCTestRunPath:  arts.PhysicalXCTestRun,
+		ProductsDir:    arts.SimProductsDir,
+		BundleID:       bundleID,
+		WDAPort:        wdaPort,
+		MJPEGPort:      mjpegPort,
+		XcrunPath:      d.xcrunPath,
+		XcodebuildPath: d.xcodebuildPath,
+		LsofPath:       d.lsofPath,
+		StartupTimeout: req.Config.StartupTimeout,
+		Gate:           req.Gate,
+	}, statusProbe)
+	if err != nil {
+		_ = client.Abort(envelope.CodeCapabilityUnsupported)
+		return WDAHandle{}, err
+	}
+
+	sid, err := client.CreateSession(ctx)
+	if err != nil {
+		_ = client.Abort(envelope.CodeCapabilityUnsupported)
+		_ = runner.Abort(envelope.CodeCapabilityUnsupported)
+		runner.WaitCleanup()
+		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "create WDA session"}
+	}
+	win, err := client.WindowSize(ctx, sid)
+	if err != nil {
+		_ = client.Abort(envelope.CodeCapabilityUnsupported)
+		_ = runner.Abort(envelope.CodeCapabilityUnsupported)
+		runner.WaitCleanup()
+		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
+	}
+
+	return WDAHandle{
+		Source:    client,
+		SessionID: sid,
+		Window:    win,
+		DeleteSession: func(dctx context.Context) error {
+			return client.DeleteSession(dctx, sid)
+		},
+		PublishReady: runner.PublishScreenReady,
+		Abort: func(reason envelope.Code) error {
+			err1 := client.Abort(reason)
+			err2 := runner.Abort(reason)
+			return errors.Join(err1, err2)
+		},
+		WaitCleanup: runner.WaitCleanup,
+	}, nil
+}
+
+func classifyWDAFailure(err error) *ios.WDAFailureError {
+	var fe *ios.WDAFailureError
+	if errors.As(err, &fe) && fe != nil {
+		switch fe.Reason {
+		case ios.WDAFailureRunnerFailed, ios.WDAFailureNotLoopback, ios.WDAFailureUDIDMismatch, ios.WDAFailurePortInUse:
+			return fe
+		}
+	}
+	return &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "WDA runner verification failed"}
+}
+
+// deleteWDASessionBeforeBarrier sends DELETE /session/{sid} strictly on a
+// normal caller release BEFORE the access barrier begins (spec §5). Admission
+// has already been sealed for caller_released, so we check gate.Stopped()
+// (never running on or after Owner Stop); any concurrent Stop aborts and joins
+// the in-flight socket via wda.Client's registered Gate sink before the barrier
+// completes.
+func (d *device) deleteWDASessionBeforeBarrier() {
+	if !d.wdaDeleteRun.CompareAndSwap(false, true) {
+		return
+	}
+	d.mu.Lock()
+	gate := d.gate
+	d.mu.Unlock()
+	if gate != nil && gate.Stopped() {
+		return
+	}
+	if d.CheckActive() != nil {
+		return
+	}
+	d.wdaMu.Lock()
+	h := d.wdaHandle
+	d.wdaMu.Unlock()
+	if h == nil || h.DeleteSession == nil {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = h.DeleteSession(dctx)
+}
+
+func (d *device) handleScreenLane(laneCtx context.Context, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget) error {
+	d.wdaMu.Lock()
+	readyCh := d.wdaReadyCh
+	d.wdaMu.Unlock()
+	if readyCh != nil {
+		select {
+		case <-readyCh:
+		case <-laneCtx.Done():
+			return laneCtx.Err()
+		case <-d.done:
+			return d.CheckActive()
+		}
+	}
+	if err := d.CheckActive(); err != nil {
+		return err
+	}
+	d.wdaMu.Lock()
+	mjpegSess := d.wdaMJPEG
+	wdaErr := d.wdaErr
+	d.wdaMu.Unlock()
+
+	if wdaErr != nil || mjpegSess == nil {
+		reason := ios.WDAFailureRunnerFailed
+		if wdaErr != nil {
+			reason = wdaErr.Reason
+		}
+		_ = screen.WriteJSONRecord(lane.Video, screen.RecordEnd, screen.EndMessage{
+			Code:    envelope.CodeCapabilityUnsupported,
+			Message: "wda_unavailable(" + string(reason) + ")",
+		})
+		return nil
+	}
+	screen.ServeMJPEGOverLane(laneCtx, mjpegSess, lane, budget)
+	return nil
 }
 
 // CheckActive fails once the device is revoked or its lease deadline passed.
@@ -282,10 +768,10 @@ func (d *device) CheckActive() error {
 // Revoke seals access, cancels active contexts, SIGKILLs every tracked child
 // process group (-pgid), and joins cmd.Wait() for every started child BEFORE
 // returning (v1.0.0 spec §4.2, Owner Stop <= 500 ms). Post-barrier inert
-// housekeeping (staging dir removal and simulator shutdown if booted by this
-// lease) is NEVER started inside Revoke so no housekeeping runs while Gate
-// writer permits are still draining; WaitCleanup owns running and joining it
-// strictly after the complete access barrier and before pool lease release.
+// housekeeping (in-device WDA runner app termination, staging dir removal, and
+// simulator shutdown if booted by this lease) is NEVER started inside Revoke;
+// WaitCleanup owns running and joining it strictly after the complete access
+// barrier and before pool lease release.
 func (d *device) Revoke(reason envelope.Code) error {
 	d.mu.Lock()
 	first := !d.revoked
@@ -296,7 +782,20 @@ func (d *device) Revoke(reason envelope.Code) error {
 	d.mu.Unlock()
 
 	d.cancel()
-	err := d.tracker.Abort(reason)
+
+	d.wdaMu.Lock()
+	mjpegSess := d.wdaMJPEG
+	h := d.wdaHandle
+	d.wdaMu.Unlock()
+
+	var err error
+	if mjpegSess != nil {
+		err = errors.Join(err, mjpegSess.CloseWithReason(reason, "access revoked"))
+	}
+	if h != nil && h.Abort != nil {
+		err = errors.Join(err, h.Abort(reason))
+	}
+	err = errors.Join(err, d.tracker.Abort(reason))
 	if first {
 		close(d.done)
 	}
@@ -307,9 +806,11 @@ func (d *device) Revoke(reason envelope.Code) error {
 func (d *device) Done() <-chan struct{} { return d.done }
 
 // WaitCleanup runs and joins post-barrier housekeeping (waiting for the full
-// Gate barrier if stopped, draining the boot goroutine, removing the staging
-// directory, and shutting down the simulator when this lease attempted boot)
-// BEFORE the host worker releases or reuses the pool slot.
+// Gate barrier if stopped, draining boot and WDA init goroutines, terminating
+// the in-device WDA runner app via simctl/devicectl with zero WDA HTTP
+// requests, removing the staging directory, and shutting down the simulator
+// when this lease attempted boot) BEFORE the host worker releases or reuses
+// the pool slot.
 func (d *device) WaitCleanup() {
 	d.cleanupOnce.Do(func() {
 		if d.gate != nil && d.gate.Stopped() {
@@ -317,6 +818,27 @@ func (d *device) WaitCleanup() {
 		}
 		if d.bootDone != nil {
 			<-d.bootDone
+		}
+		d.wdaMu.Lock()
+		initDone := d.wdaInitDone
+		d.wdaMu.Unlock()
+		if initDone != nil {
+			<-initDone
+		}
+		d.wdaMu.Lock()
+		h := d.wdaHandle
+		mjpegSess := d.wdaMJPEG
+		d.wdaMu.Unlock()
+		if mjpegSess != nil {
+			_ = mjpegSess.CloseWithReason(envelope.CodeLeaseExpired, "lease ended")
+		}
+		if h != nil {
+			if h.Abort != nil {
+				_ = h.Abort(envelope.CodeLeaseExpired)
+			}
+			if h.WaitCleanup != nil {
+				h.WaitCleanup()
+			}
 		}
 		if d.stagingDir != "" {
 			_ = os.RemoveAll(d.stagingDir)
@@ -384,10 +906,16 @@ func (d *device) Info(ctx context.Context) (ioscap.DeviceInfo, error) {
 		return ioscap.DeviceInfo{}, err
 	}
 	phase := d.currentBootPhase()
+	wdaVal := string(d.wdaElig)
+	d.wdaMu.Lock()
+	if d.wdaStatus != "" {
+		wdaVal = d.wdaStatus
+	}
+	d.wdaMu.Unlock()
 	info := ioscap.DeviceInfo{
 		Platform:       d.ticket.Platform,
 		DeviceKind:     d.ticket.DeviceKind,
-		WDAEligibility: string(d.wdaElig),
+		WDAEligibility: wdaVal,
 		BootPhase:      phase,
 	}
 	if d.bootDone != nil {

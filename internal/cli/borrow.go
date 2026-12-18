@@ -1228,6 +1228,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	grantedRights := lend.Rights(tk.Rights)
+	wdaFatalCh := make(chan screen.EndMessage, 1)
 	var (
 		adapterSrv  *adbadapter.Server
 		iosSockSrv  *ioscap.LocalServer
@@ -1237,13 +1238,29 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		var beforeLock func(string) error
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
-				var serr error
-				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
+				pcfg := screen.RemoteProxyConfig{
 					Session:            iosRemoteSess,
 					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
 					Now:                env.Now,
 					LinkPath:           func() string { return string(callerTr.Path()) },
-				})
+				}
+				if requireScreen {
+					// Spec §7: post-Commit WDA verification failure ends the screen
+					// with capability_unsupported (wda_unavailable); under
+					// require_screen=true the Caller treats that End as terminal,
+					// releases the lease, and exits capability_unsupported (exit 5).
+					// Screen budget exhaustion stays screen-only (row M3).
+					pcfg.OnTerminalEnd = func(end screen.EndMessage) {
+						if end.Code == envelope.CodeCapabilityUnsupported {
+							select {
+							case wdaFatalCh <- end:
+							default:
+							}
+						}
+					}
+				}
+				var serr error
+				screenProxy, serr = screen.StartRemoteProxy(pcfg)
 				return serr
 			}
 		}
@@ -1290,6 +1307,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	// Health governance (v0.9.0 spec §9): the governor ends with the Link.
 	govIn := callerGovernorInputs{Interfaces: interfaceDigest(negParams.Direct, lend.CallerRecoveryParams(negParams).Token)}
+	ensureCtx, cancelEnsure := context.WithCancel(ctx)
+	defer cancelEnsure()
 	var shed func()
 	if screenProxy != nil {
 		proxy := screenProxy
@@ -1300,6 +1319,12 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		bootPhaseMu.Unlock()
 		if phase != "" && phase != screen.BootPhaseReady {
 			proxy.SendBootPhase(phase)
+		}
+		if tk.Platform == tunnel.PlatformIOS && requireScreen {
+			// Proactively open the remote screen lane so post-Commit WDA
+			// verification failures reach OnTerminalEnd even when no local
+			// viewer has dialed screen.sock yet (spec §7).
+			go func() { _ = proxy.EnsureReady(ensureCtx) }()
 		}
 		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
 	}
@@ -1335,6 +1360,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			//  4. Remove ephemeral 0500 socket root cleanly.
 			// The governor stops first: no path decision after this point.
 			stopGovernor()
+			cancelEnsure()
 			closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 			if cause.Valid() {
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
@@ -1357,6 +1383,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	// on child exit, and propagate exact child exit code.
 	if !hold {
 		stopSig()
+		var wdaFatalCmd atomic.Pointer[screen.EndMessage]
 		watchDone := make(chan struct{})
 		watchStop := make(chan struct{})
 		go func() {
@@ -1373,6 +1400,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				}
 				select {
 				case <-watchStop:
+					return
+				case wdaEnd := <-wdaFatalCh:
+					cp := wdaEnd
+					wdaFatalCmd.Store(&cp)
+					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 					return
 				case <-ownerRevokedCh:
 					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
@@ -1495,6 +1527,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			teardown(true, tunnel.CauseCallerReleased, "exec_failed")
 			return registry.Result{}, runErr
 		}
+		if wdaEnd := wdaFatalCmd.Load(); wdaEnd != nil {
+			msg := strings.TrimSpace(wdaEnd.Message)
+			if msg == "" {
+				msg = "wda_unavailable"
+			}
+			return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "%s", msg)
+		}
 		return registry.Result{RawExit: &childExit}, nil
 	}
 
@@ -1587,6 +1626,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	var (
 		endCause    tunnel.CloseCause
 		sendRelease bool
+		wdaFatalEnd *screen.EndMessage
 	)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	for endCause == "" {
@@ -1596,6 +1636,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			break
 		}
 		select {
+		case wdaEnd := <-wdaFatalCh:
+			cp := wdaEnd
+			wdaFatalEnd = &cp
+			endCause = tunnel.CauseCallerReleased
+			sendRelease = true
 		case <-holdStopCh:
 			endCause = tunnel.CauseCallerReleased
 			sendRelease = true
@@ -1627,7 +1672,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 	ticker.Stop()
 
-	confirmed, rep := teardown(sendRelease, endCause, string(endCause))
+	releaseDetail := string(endCause)
+	if wdaFatalEnd != nil {
+		releaseDetail = "wda_unavailable"
+	}
+	confirmed, rep := teardown(sendRelease, endCause, releaseDetail)
 	// Unblock any waiting `borrow release` handler BEFORE joining bctlSrv.Close().
 	close(teardownDone)
 	_ = bctlSrv.Close()
@@ -1646,6 +1695,14 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		ev.ReleaseConfirmed = &confirmed
 	}
 	emitStderr(ev)
+
+	if wdaFatalEnd != nil {
+		msg := strings.TrimSpace(wdaFatalEnd.Message)
+		if msg == "" {
+			msg = "wda_unavailable"
+		}
+		return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "%s", msg)
+	}
 
 	exitZero := 0
 	return registry.Result{RawExit: &exitZero}, nil

@@ -51,6 +51,13 @@ type RemoteProxyConfig struct {
 	// LinkPath, when non-nil, reports the carrier path for status records
 	// (no addresses, zero secrets).
 	LinkPath func() string
+	// InitialHelloTimeout bounds waiting for the first RecordHello/RecordEnd
+	// after OpenScreen succeeds (defaults to DefaultRelayDialTimeout, widened
+	// to 90s while a cold-booting simulator is in progress).
+	InitialHelloTimeout time.Duration
+	// OnTerminalEnd, when non-nil, is invoked once when the remote screen lane
+	// receives a terminal RecordEnd (e.g. wda_unavailable or budget exhaustion).
+	OnTerminalEnd func(end EndMessage)
 }
 
 // proxyBackoff is the reconnect schedule of a suspended proxy (capped at its
@@ -73,6 +80,7 @@ type RemoteProxy struct {
 	hello        HelloMessage
 	hasHello     bool
 	bootPhase    string // retained closed-enum simulator boot phase before initial Hello (spec §6, S2-7)
+	termEndOnce  sync.Once
 	streamGen    uint64
 	remoteStream bool
 	// pacer is the single path-paced WAN credit issuer (spec §12): it
@@ -564,6 +572,39 @@ func terminalScreenCode(c envelope.Code) bool {
 	return false
 }
 
+// EnsureReady eagerly opens the remote screen lane (if not already open) so a
+// caller with require_screen=true observes post-Commit WDA verification failure
+// even before a local viewer connects to screen.sock (v1.0.0 spec §7).
+func (p *RemoteProxy) EnsureReady(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	_, _, err := ensureProxyRemoteLane(p, ctx)
+	return err
+}
+
+func (p *RemoteProxy) notifyTerminalEnd(end EndMessage) {
+	if p == nil || p.cfg.OnTerminalEnd == nil || !terminalScreenCode(end.Code) {
+		return
+	}
+	p.termEndOnce.Do(func() {
+		p.cfg.OnTerminalEnd(end)
+	})
+}
+
+func (p *RemoteProxy) initialHelloTimeout() time.Duration {
+	if p.cfg.InitialHelloTimeout > 0 {
+		return p.cfg.InitialHelloTimeout
+	}
+	p.laneMu.Lock()
+	booting := !p.hasHello && p.bootPhase != "" && p.bootPhase != BootPhaseReady
+	p.laneMu.Unlock()
+	if booting {
+		return 90 * time.Second
+	}
+	return tunnel.DefaultRelayDialTimeout
+}
+
 // openProxyRemoteLane opens a new lane, reads its Hello, and installs it.
 // The caller holds openMu.
 func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLane, HelloMessage, error) {
@@ -571,21 +612,22 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		return nil, HelloMessage{}, err
 	}
 	openCtx, cancel := context.WithTimeout(ctx, tunnel.DefaultRelayDialTimeout)
-	defer cancel()
-
 	lane, err := p.cfg.Session.OpenScreen(openCtx, p.cfg.OpenRequest)
+	cancel()
 	if err != nil {
 		var ae *envelope.Error
 		terminal := errors.As(err, &ae) && terminalScreenCode(ae.Code)
 		return nil, HelloMessage{}, &proxyOpenError{err: err, terminal: terminal}
 	}
-	stopRead := context.AfterFunc(openCtx, func() { _ = lane.Close() })
+	helloCtx, helloCancel := context.WithTimeout(ctx, p.initialHelloTimeout())
+	stopRead := context.AfterFunc(helloCtx, func() { _ = lane.Close() })
 	rec, err := ReadRawRecord(lane.Video)
 	stopRead()
+	helloCancel()
 	if err != nil {
 		_ = lane.Close()
-		if openCtx.Err() != nil {
-			return nil, HelloMessage{}, &proxyOpenError{err: openCtx.Err()}
+		if helloCtx.Err() != nil {
+			return nil, HelloMessage{}, &proxyOpenError{err: helloCtx.Err()}
 		}
 		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(envelope.CodeSlotOffline, "read remote screen hello: %v", err)}
 	}
@@ -600,6 +642,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		if end.Code == envelope.CodeScreenBudgetExhausted {
 			p.cfg.Session.MarkScreenBudgetHit()
 		}
+		p.notifyTerminalEnd(end)
 		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(end.Code, "%s", end.Message), terminal: terminalScreenCode(end.Code)}
 	}
 	gen, genOK := uint64(0), false
@@ -965,6 +1008,9 @@ func closeProxyLaneIf(p *RemoteProxy, only *tunnel.ScreenLane, end *EndMessage) 
 		l.enqueueLocked(endRec)
 	}
 	p.muxMu.Unlock()
+	if end != nil {
+		p.notifyTerminalEnd(*end)
+	}
 }
 
 // suspendProxyRemoteLane handles a lane lost with the lease alive (a carrier

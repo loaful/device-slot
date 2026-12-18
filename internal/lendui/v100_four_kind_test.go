@@ -709,7 +709,7 @@ setTimeout(() => {
   assert.ok(!enGrant.includes("ADB"), "en grant label mentions ADB: " + enGrant);
   assert.ok(!enConsent.includes("screen view/input"), "en consent promises screen: " + enConsent);
   assert.ok(enConsent.includes("CLI-only"), "en consent missing CLI-only: " + enConsent);
-  assert.ok(enGrant.includes("Grant iOS CLI debugging on"), "en grant missing iOS CLI label: " + enGrant);
+  assert.ok(enGrant.includes("Grant CLI-only access on"), "en grant missing CLI-only CTA label: " + enGrant);
   if (wantNotice) {
     assert.ok(enConsent.includes("run programs on this Mac as you"), "en missing sim notice: " + enConsent);
   } else {
@@ -725,5 +725,235 @@ setTimeout(() => {
 				t.Fatalf("node DOM iOS debug consent test failed: %v\n%s", err, string(out))
 			}
 		})
+	}
+}
+
+// TestLendUIWDAEligibilityPickerAndLiveStatus verifies spec §7 in lendui:
+//   - ineligible iOS rows are disabled (Ready=false) and refused by /api/grant
+//     when RequireScreen=true (or view/interact rights);
+//   - ineligible physical iPhones display "CLI only" + one-line remediation
+//     `device-slot lend setup --ios --apple-team-id <TEAM>` in DOM;
+//   - ActiveView.WDAStatus starts empty (never "ready" before verification) and
+//     updates only through the closed post-Commit enum.
+func TestLendUIWDAEligibilityPickerAndLiveStatus(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	// 1. RequireScreen=true disables ineligible iOS device and refuses /api/grant.
+	ineligPhone := lend.DeviceOption{
+		Platform:       tunnel.PlatformIOS,
+		DeviceKind:     tunnel.DeviceKindPhysical,
+		Serial:         "00008140-001122334455",
+		State:          "device",
+		Model:          "Lab iPhone",
+		CoreDeviceID:   "CORE-1",
+		WDAEligibility: hostcap.WDAUnsigned,
+	}
+	srvReq, err := lendui.Start(lendui.Config{
+		Prompt: lend.ConsentPrompt{
+			RID:               "cccccccccccccccccccccccccccccccc",
+			Broker:            "https://relay.example.com/slot",
+			CallerFingerprint: "0123456789abcdef",
+			CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+			RequestedRights:   lend.RightsView,
+			PlatformFilter:    lend.PlatformFilterIOS,
+			KindFilter:        lend.KindFilterAny,
+			RequireScreen:     true,
+			RequestedTTL:      10 * time.Minute,
+			MaxGrantTTL:       30 * time.Minute,
+			OfferExpiresAt:    now.Add(5 * time.Minute),
+			Devices:           []lend.DeviceOption{ineligPhone},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvReq.Close()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	u, _ := srvReq.MintLaunchURL()
+	tok := exchangeBoot(t, client, srvReq, extractBootFromURL(t, u, srvReq.Host()))
+	req, _ := http.NewRequest(http.MethodGet, srvReq.Origin()+"/api/state", nil)
+	req.Header.Set(lendui.HeaderSessionToken, tok)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap lendui.StateSnapshot
+	_ = json.NewDecoder(resp.Body).Decode(&snap)
+	resp.Body.Close()
+	if len(snap.Devices) != 1 || snap.Devices[0].Ready {
+		t.Fatalf("ineligible iPhone under require_screen must be disabled (Ready=false), got %+v", snap.Devices)
+	}
+	r, raw := doAuthedPOST(t, client, srvReq, tok, "/api/grant", `{"serial":"`+ineligPhone.Serial+`","selection_token":"`+snap.Devices[0].SelectionToken+`","rights":"view","ttl_sec":120,"keep_awake":false}`)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("/api/grant on ineligible require_screen iPhone = %d (%s), want 409", r.StatusCode, raw)
+	}
+
+	// 2. Live ActiveView.WDAStatus: empty before verification, never "ready" early,
+	//    then accepts closed enum values and rejects bogus strings.
+	srvLive, err := lendui.Start(lendui.Config{
+		Prompt: lend.ConsentPrompt{
+			RID:               "dddddddddddddddddddddddddddddddd",
+			Broker:            "https://relay.example.com/slot",
+			CallerFingerprint: "0123456789abcdef",
+			CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
+			RequestedRights:   lend.RightsDebug,
+			PlatformFilter:    lend.PlatformFilterIOS,
+			KindFilter:        lend.KindFilterAny,
+			RequestedTTL:      10 * time.Minute,
+			MaxGrantTTL:       30 * time.Minute,
+			OfferExpiresAt:    now.Add(5 * time.Minute),
+			Devices:           []lend.DeviceOption{ineligPhone},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvLive.Close()
+	u2, _ := srvLive.MintLaunchURL()
+	tok2 := exchangeBoot(t, client, srvLive, extractBootFromURL(t, u2, srvLive.Host()))
+
+	readLive := func() lendui.StateSnapshot {
+		req, _ := http.NewRequest(http.MethodGet, srvLive.Origin()+"/api/state", nil)
+		req.Header.Set(lendui.HeaderSessionToken, tok2)
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var s lendui.StateSnapshot
+		if err := json.NewDecoder(res.Body).Decode(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	srvLive.SetActive(lend.ActiveLendInfo{
+		LeaseID:    "sl-wda-live",
+		Platform:   tunnel.PlatformIOS,
+		DeviceKind: tunnel.DeviceKindPhysical,
+		Serial:     ineligPhone.Serial,
+		Fence:      1,
+		Rights:     lend.RightsDebug,
+		StartedAt:  now,
+		ExpiresAt:  now.Add(5 * time.Minute),
+	}, lendui.KeepAwakeOff)
+	if s := readLive(); s.Active == nil || s.Active.WDAStatus != "" {
+		t.Fatalf("ActiveView.WDAStatus must start empty before post-Commit verification, got %+v", s.Active)
+	}
+	srvLive.SetWDAStatus("bogus_unlisted_status")
+	if s := readLive(); s.Active.WDAStatus != "" {
+		t.Fatalf("bogus WDAStatus must be ignored, got %q", s.Active.WDAStatus)
+	}
+	srvLive.SetWDAStatus(hostcap.WDAStatusReady)
+	if s := readLive(); s.Active.WDAStatus != hostcap.WDAStatusReady {
+		t.Fatalf("expected WDAStatus=ready after verification, got %q", s.Active.WDAStatus)
+	}
+	srvLive.SetWDAStatus(hostcap.WDAStatusNotLoopback)
+	if s := readLive(); s.Active.WDAStatus != hostcap.WDAStatusNotLoopback {
+		t.Fatalf("expected WDAStatus=not_loopback, got %q", s.Active.WDAStatus)
+	}
+
+	// 3. Verify picker renders "CLI only" + remediation command for ineligible physical iPhone.
+	if nodePath, err := exec.LookPath("node"); err == nil {
+		jsResp, err := client.Get(srvReq.Origin() + "/app.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		appJS, _ := io.ReadAll(jsResp.Body)
+		jsResp.Body.Close()
+		snapJSON, _ := json.Marshal(snap)
+		script := fmt.Sprintf(`
+const vm = require("vm");
+const assert = require("assert");
+function makeEl(id) {
+  return {
+    id, hidden: false, disabled: false, checked: false, textContent: "", className: "",
+    style: {}, children: [], listeners: {},
+    get firstChild() { return this.children[0] || null; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    appendChild(c) { this.children.push(c); },
+    focus() {}
+  };
+}
+const ids = [
+  "app","workspace","lang-switch","btn-lang-zh","btn-lang-en","progress-track",
+  "stepper-nav","stepper","step-connect","step-connect-dot","step-connect-label",
+  "step-review","step-review-dot","step-review-label","step-active","step-active-dot",
+  "step-active-label","step-ended","step-ended-dot","step-ended-label",
+  "caller-banner","caller-badge","view-loading","loading-heading","loading-desc",
+  "view-connecting","connecting-heading","connecting-desc","connecting-error",
+  "btn-cancel-connecting","spin-cancel-connecting","label-cancel-connecting",
+  "view-auth-error","auth-error-heading","auth-error-msg","auth-hint-p1","auth-hint-p2","auth-hint-p3",
+  "view-pending","pending-heading","pending-lead","dt-caller","meta-caller",
+  "dt-fp","meta-fp","dt-broker","meta-broker","dt-rights","meta-rights",
+  "dt-deadline","meta-deadline","advisory-block","advisory-label","meta-advisory",
+  "picker-heading","picker-legend","discovery-error","device-list","device-empty",
+  "picker-status","btn-refresh","spin-refresh","label-refresh",
+  "keep-awake","keep-awake-title","keep-awake-desc","consent-text","action-error",
+  "btn-cancel","spin-cancel","label-cancel","btn-deny","spin-deny","label-deny",
+  "btn-grant","spin-grant","label-grant","pending-footnote",
+  "view-granting","granting-heading","granting-desc","granting-error",
+  "btn-stop-granting","spin-stop-granting","label-stop-granting",
+  "view-active","active-heading","countdown-label","active-countdown","active-until",
+  "active-device","dt-active-fp","active-fp","dt-active-rights","active-rights",
+  "dt-active-lease","active-lease","dt-active-path","active-path","dt-active-link","active-link-wrap","active-link","dt-active-wda","active-wda-wrap","active-wda","dt-active-ka","active-keep-awake","active-error",
+  "btn-stop","spin-stop","label-stop","active-foot-p1","active-foot-p2",
+  "view-ended","ended-heading","ended-summary","ended-detail","ended-meta",
+  "dt-ended-device","ended-device","dt-ended-cause","ended-cause",
+  "dt-ended-path","ended-path-wrap","ended-path",
+  "dt-ended-timing","ended-timing-wrap","ended-timing",
+  "dt-ended-owner-attr","ended-owner-attr-wrap","ended-owner-attr",
+  "dt-ended-caller-attr","ended-caller-attr-wrap","ended-caller-attr",
+  "dt-ended-at","ended-at","ended-footnote"
+];
+const elements = {};
+for (const id of ids) elements[id] = makeEl(id);
+elements["keep-awake"].parentNode = makeEl("keep-awake-row");
+const snap = %s;
+let polled = 0;
+const sandbox = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  document: {
+    readyState: "complete",
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    getElementById: (id) => elements[id] || null,
+    createElement: (tag) => makeEl(tag),
+    addEventListener: () => {}
+  },
+  window: {
+    location: { hash: "#boot=" + "b".repeat(48), pathname: "/" },
+    history: { replaceState: () => {} }
+  },
+  fetch: async (url) => {
+    if (url === "/api/session") return { ok: true, status: 200, json: async () => ({ token: "tok" }) };
+    if (polled++ === 0) return { ok: true, status: 200, json: async () => snap };
+    return new Promise(() => {});
+  }
+};
+vm.runInNewContext(%q, sandbox);
+setTimeout(() => {
+  for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
+  const row = elements["device-list"].children[0];
+  assert.ok(row, "expected 1 rendered device row");
+  const radio = row.children[0];
+  assert.strictEqual(radio.disabled, true, "ineligible iPhone row must be disabled under require_screen");
+  const detail = row.children[1].children[1].textContent;
+  assert.ok(detail.includes("CLI only"), "missing CLI only badge: " + detail);
+  assert.ok(detail.includes("device-slot lend setup --ios --apple-team-id <TEAM>"), "missing remediation cmd: " + detail);
+  assert.strictEqual(elements["btn-grant"].disabled, true, "grant CTA must be disabled");
+  process.exit(0);
+}, 250);
+`, string(snapJSON), string(appJS))
+		nodeCtx, cancelNode := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelNode()
+		if out, err := exec.CommandContext(nodeCtx, nodePath, "-e", script).CombinedOutput(); err != nil {
+			t.Fatalf("node DOM WDA eligibility picker test failed: %v\n%s", err, string(out))
+		}
 	}
 }

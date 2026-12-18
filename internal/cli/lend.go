@@ -1339,6 +1339,16 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	ownerName := resolveApprover(env, "")
 	selfPID := mgr.Proc.SelfPID()
 
+	// Crash-restart reap: clean up any orphaned WDA runner left behind by a
+	// dead Provider process before serving new requests (row W4).
+	if _, serr := os.Stat(filepath.Join(stateDir, "ios", "wda-runners")); serr == nil {
+		iosOps := lendIOSOpsFor(env)
+		xcrunPath, _ := iosOps.FindXcrun(env.Getenv)
+		rctx, rcancel := context.WithTimeout(workerCtx, 5*time.Second)
+		_, _ = (ios.Runner{Environ: env.Environ()}).ReapOrphanWDARunners(rctx, stateDir, xcrunPath, mgr.Proc.Alive)
+		rcancel()
+	}
+
 	var (
 		guiSess     *guiLendSession
 		onRIDLocked func(context.Context, string) (func(), error)
@@ -1408,12 +1418,25 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 
 	ownerSTUN := cfg.EffectiveSTUN()
 	turnURI, turnCred := ownerTURNProviderFor(cfg)
+	var onWDAStatus func(string)
+	if guiSess != nil {
+		onWDAStatus = guiSess.onWDAStatus
+	}
+	iosWDACfg := ioshost.WDAConfig{
+		StateDir:     stateDir,
+		Version:      cfg.IOSWDA.EffectiveWDAVersion(),
+		BundleID:     cfg.IOSWDA.EffectiveWDABundleID(),
+		SimWDAPort:   cfg.IOSWDA.EffectiveSimWDAPort(),
+		SimMJPEGPort: cfg.IOSWDA.EffectiveSimMJPEGPort(),
+	}
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
 		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
 			tunnel.PlatformAndroid: androidhost.Driver{},
 			tunnel.PlatformIOS: ioshost.Driver{
-				Ops:    lendIOSOpsFor(env),
-				Getenv: env.Getenv,
+				Ops:      lendIOSOpsFor(env),
+				Getenv:   env.Getenv,
+				PIDAlive: mgr.Proc.Alive,
+				WDA:      iosWDACfg,
 			},
 		}},
 		StateDir:          stateDir,
@@ -1438,6 +1461,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		PIDAlive:         mgr.Proc.Alive,
 		OnRIDLocked:      onRIDLocked,
 		OnGrantActivated: onActivated,
+		OnWDAStatus:      onWDAStatus,
 	})
 	if guiSess != nil {
 		if openErr := guiSess.browserOpenErr(); openErr != nil && envelope.As(err).Code != envelope.CodeDeviceCodeExpired {

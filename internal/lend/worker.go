@@ -143,6 +143,26 @@ func (d DeviceOption) ScreenEligible() bool {
 	return true
 }
 
+// ReadyForRequest reports whether d can be selected for a request with the
+// given rights and requireScreen requirement (spec §7: ineligible iOS devices
+// are disabled whenever a live screen is required).
+func (d DeviceOption) ReadyForRequest(rights Rights, requireScreen bool) bool {
+	if !d.Ready() {
+		return false
+	}
+	needsScreen := requireScreen || rights == RightsView || rights == RightsInteract
+	if needsScreen && !d.ScreenEligible() {
+		return false
+	}
+	return true
+}
+
+// ValidWDAStatus reports whether s is in the closed post-Commit WDA
+// verification status enum (v1.0.0 spec §7).
+func ValidWDAStatus(s string) bool {
+	return hostcap.ValidWDAStatus(s)
+}
+
 // EffectiveTransportID returns d.TransportID if set, else parses
 // d.Props["transport_id"] if present.
 func (d DeviceOption) EffectiveTransportID() uint64 {
@@ -285,6 +305,9 @@ type ActiveLendInfo struct {
 	// Link reads the lease's live zero-secret link telemetry (nil when
 	// unknown); never serialized.
 	Link func() LinkStatus `json:"-"`
+	// WDAStatus reads the live post-Commit WDA verification status
+	// ("" before verification, then closed §7 enum); never serialized.
+	WDAStatus func() string `json:"-"`
 }
 
 // WorkerResult summarizes the completed lifecycle of one ephemeral lend worker.
@@ -359,6 +382,9 @@ type WorkerConfig struct {
 	// OnBootPhase observes closed-enum simulator boot-on-grant transitions on
 	// the Host (in addition to streaming them to the Caller over ctl).
 	OnBootPhase func(phase string)
+	// OnWDAStatus observes closed-enum post-Commit WDA verification results
+	// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use").
+	OnWDAStatus func(status string)
 	// Share-only callbacks (nil for interactive lend).
 	OnGrantIssued func(grant *Grant, info ActiveLendInfo) error
 	CancelCh      <-chan struct{}
@@ -1052,6 +1078,7 @@ func serveGrantedHostSession(
 		DeviceSet:                   granted.deviceSet,
 		CoreDeviceID:                granted.coreDeviceID,
 		RequiresBoot:                granted.requiresBoot,
+		WDAEligibility:              granted.wdaEligibility,
 		OnBootPhase:                 onBootPhase,
 		Gate:                        lgate.Gate,
 		StateDir:                    cfg.StateDir,
@@ -1117,6 +1144,25 @@ func serveGrantedHostSession(
 	var hs hostcap.Session
 	var host *session.Host
 	var hostLink *session.Link // the lease's link, for its telemetry
+	var wdaStatusMu sync.Mutex
+	var wdaStatus string
+	setWDAStatus := func(st string) {
+		if !hostcap.ValidWDAStatus(st) {
+			return
+		}
+		wdaStatusMu.Lock()
+		changed := wdaStatus != st
+		wdaStatus = st
+		wdaStatusMu.Unlock()
+		if changed && cfg.OnWDAStatus != nil {
+			cfg.OnWDAStatus(st)
+		}
+	}
+	getWDAStatus := func() string {
+		wdaStatusMu.Lock()
+		defer wdaStatusMu.Unlock()
+		return wdaStatus
+	}
 	var chosen termSignal
 	var hasChosen bool
 	if stoppedBeforeServe {
@@ -1388,6 +1434,7 @@ func serveGrantedHostSession(
 					StateDir:             cfg.StateDir,
 					Now:                  cfg.now,
 					ScreenHandler:        cfg.ScreenHandler,
+					OnWDAStatus:          setWDAStatus,
 					OnCallerReleased: func(tunnel.TerminalNotice) {
 						// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 						signalTerm(termSignal{
@@ -1448,6 +1495,7 @@ func serveGrantedHostSession(
 					ExpiresAt:        granted.expiresWall,
 					ControlSocket:    resolveControlSocketPath(ctlSrv, cfg.StateDir, tk.LeaseID),
 					Link:             func() LinkStatus { return LinkStatusOf(hostTr.Telemetry()) },
+					WDAStatus:        getWDAStatus,
 				})
 			}
 
@@ -1602,13 +1650,17 @@ func serveGrantedHostSession(
 	}
 	redactedID := RedactedDeviceID(tk.Platform, tk.Serial)
 	codec := leaseCodecFor(tk.Platform, tk.Capabilities)
+	finalWDA := string(granted.wdaEligibility)
+	if ws := getWDAStatus(); ws != "" {
+		finalWDA = ws
+	}
 	recordCleanupErr(AppendHistory(cfg.StateDir, HistoryEntry{
 		Timestamp:         endedAt.Format(time.RFC3339),
 		LeaseID:           tk.LeaseID,
 		Platform:          tk.Platform,
 		DeviceKind:        tk.DeviceKind,
 		Codec:             codec,
-		WDA:               string(granted.wdaEligibility),
+		WDA:               finalWDA,
 		Serial:            redactedID,
 		Model:             granted.model,
 		Fence:             tk.Fence,
@@ -1629,7 +1681,7 @@ func serveGrantedHostSession(
 	if auditHostID == "" {
 		auditHostID = tk.HostID
 	}
-	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, redactedID, tk.Platform, tk.DeviceKind, codec, string(granted.wdaEligibility), tk.LeaseID, tk.Fence, string(tk.Capabilities.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
+	recordCleanupErr(appendSessionAudit(cfg, auditEndedEvent, auditHostID, auditApprover, auditExecutor, callerFP, redactedID, tk.Platform, tk.DeviceKind, codec, finalWDA, tk.LeaseID, tk.Fence, string(tk.Capabilities.Profile), []string{string(granted.rights)}, "", string(closeReport.Cause)))
 
 	// Always close sockets and bridge even when pool/history/audit cleanup fails.
 	_ = ctlSrv.Close()

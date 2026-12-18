@@ -81,7 +81,7 @@
         return model ? ("授权 " + model + " 完整 ADB 调试") : "授权完整 ADB 调试（请先选择就绪手机）";
       },
       btnGrantDebugIOS: function (model) {
-        return model ? ("授权 " + model + " 远程 iOS CLI 调试") : "授权远程 iOS CLI 调试（请先选择就绪 iOS 设备）";
+        return model ? ("仅 CLI 授权 " + model + "（远程 iOS CLI 调试）") : "仅 CLI 授权（请先选择就绪 iOS 设备）";
       },
       btnGrantDebugIOSScreen: function (model) {
         return model ? ("授权 " + model + " 远程 iOS 调试") : "授权远程 iOS 调试（请先选择就绪 iOS 设备）";
@@ -113,6 +113,16 @@
       dtActiveLease: "租约与代际",
       dtActivePath: "初始路径",
       dtActiveLink: "链路状态",
+      dtActiveWDA: "iOS 屏幕 (WDA)",
+      wdaStatusReady: "已就绪 (ready)",
+      wdaStatusFailed: function (r) { return "已降级为仅 CLI (wda_unavailable: " + r + ")"; },
+      deviceCLIOnly: function (elig, kind, needsScreen) {
+        var cmd = (kind === "physical")
+          ? "device-slot lend setup --ios --apple-team-id <TEAM>"
+          : "device-slot lend setup --ios";
+        var prefix = needsScreen ? "不可用于屏幕请求 · CLI only" : "仅 CLI (CLI only)";
+        return prefix + " (" + elig + "): " + cmd;
+      },
       linkLive: "在线",
       linkReconnecting: "重连中",
       linkEnded: "已结束",
@@ -382,7 +392,7 @@
         return model ? ("Grant full ADB debugging on " + model) : "Grant full ADB debugging (select a ready phone)";
       },
       btnGrantDebugIOS: function (model) {
-        return model ? ("Grant iOS CLI debugging on " + model) : "Grant iOS CLI debugging (select a ready iOS device)";
+        return model ? ("Grant CLI-only access on " + model) : "Grant CLI-only access (select a ready iOS device)";
       },
       btnGrantDebugIOSScreen: function (model) {
         return model ? ("Grant iOS debugging on " + model) : "Grant iOS debugging (select a ready iOS device)";
@@ -414,6 +424,16 @@
       dtActiveLease: "Lease / Fence",
       dtActivePath: "Initial path",
       dtActiveLink: "Link",
+      dtActiveWDA: "iOS Screen (WDA)",
+      wdaStatusReady: "ready",
+      wdaStatusFailed: function (r) { return "CLI only: wda_unavailable(" + r + ")"; },
+      deviceCLIOnly: function (elig, kind, needsScreen) {
+        var cmd = (kind === "physical")
+          ? "device-slot lend setup --ios --apple-team-id <TEAM>"
+          : "device-slot lend setup --ios";
+        var prefix = needsScreen ? "Screen unavailable · CLI only" : "CLI only";
+        return prefix + " (" + elig + "): " + cmd;
+      },
       linkLive: "live",
       linkReconnecting: "reconnecting",
       linkEnded: "ended",
@@ -1340,6 +1360,7 @@
     setText("dt-active-lease", c.dtActiveLease);
     setText("dt-active-path", c.dtActivePath);
     setText("dt-active-link", c.dtActiveLink);
+    setText("dt-active-wda", c.dtActiveWDA);
     setText("dt-active-ka", c.dtActiveKA);
     setText("active-foot-p1", c.activeFoot1);
     setText("active-foot-p2", c.activeFoot2);
@@ -1540,8 +1561,13 @@
 
       var detail = document.createElement("span");
       detail.className = "device-detail";
+      var needsScreen = Boolean(st.require_screen || st.requested_rights === "view" || st.requested_rights === "interact");
+      var isIneligibleIOS = d.platform === "ios" && d.wda_eligibility && d.wda_eligibility !== "eligible";
       if (d.busy) {
         detail.textContent = c.deviceBusy(d.busy_reason);
+      } else if (isIneligibleIOS && (d.state === "device" || d.state === "booted" || (d.state === "shutdown" && d.requires_boot))) {
+        detail.className += needsScreen ? " device-warn" : " device-ready";
+        detail.textContent = c.deviceCLIOnly(d.wda_eligibility, d.kind, needsScreen);
       } else if (d.state === "device" || d.state === "booted") {
         detail.className += " device-ready";
         detail.textContent = c.deviceReady;
@@ -1550,7 +1576,7 @@
         detail.textContent = c.deviceReadyBoot;
       } else if (d.state === "unauthorized") {
         detail.className += " device-warn";
-        detail.textContent = c.deviceUnauthorized;
+        detail.textContent = isIneligibleIOS ? c.deviceCLIOnly(d.wda_eligibility, d.kind, needsScreen) : c.deviceUnauthorized;
       } else if (d.state === "offline") {
         detail.className += " device-warn";
         detail.textContent = c.deviceOffline;
@@ -1864,6 +1890,13 @@
       var activePathText = formatPathSummary(act.path || "relay", act.fallback_reason, act.owner_attribution) || (act.path || "relay");
       setText("active-path", activePathText);
       setMetaRow("dt-active-link", "active-link-wrap", "active-link", formatLinkSummary(c, act.link));
+      var wdaText = "";
+      if (act.wda_status === "ready") {
+        wdaText = c.wdaStatusReady;
+      } else if (act.wda_status) {
+        wdaText = c.wdaStatusFailed(act.wda_status);
+      }
+      setMetaRow("dt-active-wda", "active-wda-wrap", "active-wda", wdaText);
 
       var kaText = c.kaOff;
       if (st.keep_awake_active) {

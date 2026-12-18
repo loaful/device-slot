@@ -366,7 +366,12 @@ func (c *Client) doTemplate(ctx context.Context, kind TemplateKind, sid string, 
 		return nil, 0, envelope.New(envelope.CodePreempted, "WDA access revoked")
 	}
 	var permit session.Permit
-	if c.gate != nil {
+	if c.gate != nil && kind != tmplDeleteSession {
+		// Regular WDA calls require an active admission permit (blocked by both
+		// SealAdmission and Stop). Host-only DELETE /session runs strictly on
+		// normal caller release after SealAdmission and before the barrier,
+		// guarded by c.gate.Stopped() and joined inside the barrier via
+		// c.reg.enterIO()/Abort.
 		p, err := c.gate.Acquire()
 		if err != nil {
 			return nil, 0, err
