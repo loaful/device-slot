@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -23,8 +24,171 @@ const (
 	// this host (spec §6). Hard cap is MaxLeaseTTL (2h).
 	DefaultOwnerMaxTTL = 30 * time.Minute
 
+	// DefaultSimWDAPort and DefaultSimMJPEGPort are the fixed per-host loopback
+	// ports used by simulator WebDriverAgent runners (v1.0.0 spec §§2.4, 5).
+	DefaultSimWDAPort   = 8100
+	DefaultSimMJPEGPort = 9100
+
+	// DefaultWDAVersion is the pinned upstream appium/WebDriverAgent release tag.
+	DefaultWDAVersion = "v16.15.3"
+
+	// DefaultWDABundlePrefix is the default reverse-DNS prefix for Provider WDA
+	// runner bundle IDs (`com.loaful.device-slot.wda.<lower-team>`).
+	DefaultWDABundlePrefix = "com.loaful.device-slot.wda"
+
 	maxConfigBytes = 64 * 1024
 )
+
+var (
+	appleTeamIDRe = regexp.MustCompile(`^[A-Z0-9]{10}$`)
+	wdaBundleIDRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,62}(\.[A-Za-z0-9][A-Za-z0-9-]{0,62})+$`)
+	wdaVersionRe  = regexp.MustCompile(`^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,31})?$`)
+)
+
+// IOSWDAConfig holds non-secret iOS WebDriverAgent preparation identifiers in
+// <stateDir>/lend/config.json under version 1 (v1.0.0 spec §2.4). No
+// certificate, private key, thumbprint, or readiness boolean is ever persisted.
+type IOSWDAConfig struct {
+	AppleTeamID  string `json:"apple_team_id,omitempty"`
+	WDABundleID  string `json:"wda_bundle_id,omitempty"`
+	WDAVersion   string `json:"wda_version,omitempty"`
+	SimWDAPort   int    `json:"sim_wda_port,omitempty"`
+	SimMJPEGPort int    `json:"sim_mjpeg_port,omitempty"`
+}
+
+// ValidateAppleTeamID checks that raw is a 10-character [A-Z0-9] Apple Team ID.
+func ValidateAppleTeamID(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if !appleTeamIDRe.MatchString(s) {
+		return "", envelope.New(envelope.CodeInvalidInput, "apple_team_id must be exactly 10 uppercase alphanumeric characters ([A-Z0-9])")
+	}
+	return s, nil
+}
+
+// ValidateWDABundleID checks that raw is a safe reverse-DNS bundle identifier
+// (excluding com.apple.*) suitable for PRODUCT_BUNDLE_IDENTIFIER.
+func ValidateWDABundleID(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > 128 || !wdaBundleIDRe.MatchString(s) {
+		return "", envelope.New(envelope.CodeInvalidInput, "wda_bundle_id %q must be a valid reverse-DNS bundle identifier", sanitize.Strip(raw))
+	}
+	if strings.HasPrefix(strings.ToLower(s), "com.apple.") {
+		return "", envelope.New(envelope.CodeInvalidInput, "wda_bundle_id cannot use the reserved com.apple.* namespace")
+	}
+	return s, nil
+}
+
+// DefaultWDABundleIDForTeam returns `com.loaful.device-slot.wda.<lower-team>`
+// when teamID is non-empty, or `com.loaful.device-slot.wda.sim` otherwise.
+func DefaultWDABundleIDForTeam(teamID string) string {
+	t := strings.ToLower(strings.TrimSpace(teamID))
+	if t == "" {
+		return DefaultWDABundlePrefix + ".sim"
+	}
+	return DefaultWDABundlePrefix + "." + t
+}
+
+// ValidateWDAVersion checks that raw is a pinned tag such as "v16.15.3".
+func ValidateWDAVersion(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if !wdaVersionRe.MatchString(s) {
+		return "", envelope.New(envelope.CodeInvalidInput, "wda_version %q must match vX.Y.Z", sanitize.Strip(raw))
+	}
+	return s, nil
+}
+
+// ValidateSimWDAPorts validates fixed per-host simulator WDA and MJPEG ports,
+// applying defaults (8100 / 9100) when zero and refusing equal or out-of-range
+// ports.
+func ValidateSimWDAPorts(wdaPort, mjpegPort int) (int, int, error) {
+	if wdaPort == 0 {
+		wdaPort = DefaultSimWDAPort
+	}
+	if mjpegPort == 0 {
+		mjpegPort = DefaultSimMJPEGPort
+	}
+	if wdaPort < 1 || wdaPort > 65535 {
+		return 0, 0, envelope.New(envelope.CodeInvalidInput, "sim_wda_port %d outside [1, 65535]", wdaPort)
+	}
+	if mjpegPort < 1 || mjpegPort > 65535 {
+		return 0, 0, envelope.New(envelope.CodeInvalidInput, "sim_mjpeg_port %d outside [1, 65535]", mjpegPort)
+	}
+	if wdaPort == mjpegPort {
+		return 0, 0, envelope.New(envelope.CodeInvalidInput, "sim_wda_port and sim_mjpeg_port (%d) must be distinct", wdaPort)
+	}
+	return wdaPort, mjpegPort, nil
+}
+
+// Normalize validates and canonicalizes an IOSWDAConfig.
+func (c IOSWDAConfig) Normalize() (IOSWDAConfig, error) {
+	var out IOSWDAConfig
+	if strings.TrimSpace(c.AppleTeamID) != "" {
+		team, err := ValidateAppleTeamID(c.AppleTeamID)
+		if err != nil {
+			return IOSWDAConfig{}, err
+		}
+		out.AppleTeamID = team
+	}
+	if strings.TrimSpace(c.WDABundleID) != "" {
+		bid, err := ValidateWDABundleID(c.WDABundleID)
+		if err != nil {
+			return IOSWDAConfig{}, err
+		}
+		out.WDABundleID = bid
+	}
+	if strings.TrimSpace(c.WDAVersion) != "" {
+		ver, err := ValidateWDAVersion(c.WDAVersion)
+		if err != nil {
+			return IOSWDAConfig{}, err
+		}
+		out.WDAVersion = ver
+	}
+	if c.SimWDAPort != 0 || c.SimMJPEGPort != 0 {
+		wp, mp, err := ValidateSimWDAPorts(c.SimWDAPort, c.SimMJPEGPort)
+		if err != nil {
+			return IOSWDAConfig{}, err
+		}
+		out.SimWDAPort = wp
+		out.SimMJPEGPort = mp
+	}
+	return out, nil
+}
+
+// EffectiveSimWDAPort returns the configured simulator WDA HTTP port or 8100.
+func (c *IOSWDAConfig) EffectiveSimWDAPort() int {
+	if c == nil || c.SimWDAPort == 0 {
+		return DefaultSimWDAPort
+	}
+	return c.SimWDAPort
+}
+
+// EffectiveSimMJPEGPort returns the configured simulator MJPEG port or 9100.
+func (c *IOSWDAConfig) EffectiveSimMJPEGPort() int {
+	if c == nil || c.SimMJPEGPort == 0 {
+		return DefaultSimMJPEGPort
+	}
+	return c.SimMJPEGPort
+}
+
+// EffectiveWDAVersion returns the configured pinned WDA tag or DefaultWDAVersion.
+func (c *IOSWDAConfig) EffectiveWDAVersion() string {
+	if c == nil || c.WDAVersion == "" {
+		return DefaultWDAVersion
+	}
+	return c.WDAVersion
+}
+
+// EffectiveWDABundleID returns the configured WDA bundle ID or the default for
+// the configured team ID.
+func (c *IOSWDAConfig) EffectiveWDABundleID() string {
+	if c != nil && c.WDABundleID != "" {
+		return c.WDABundleID
+	}
+	if c != nil && c.AppleTeamID != "" {
+		return DefaultWDABundleIDForTeam(c.AppleTeamID)
+	}
+	return DefaultWDABundleIDForTeam("")
+}
 
 // LendDir returns <stateDir>/lend.
 //
@@ -65,6 +229,7 @@ type Config struct {
 	TURNSecret   string        `json:"turn_secret,omitempty"`
 	ShareEnabled bool          `json:"share_enabled,omitempty"`
 	ShareBrokers []string      `json:"share_brokers,omitempty"`
+	IOSWDA       *IOSWDAConfig `json:"ios_wda,omitempty"`
 }
 
 // HasTURN reports whether an owner-side TURN/UDP server URI and shared secret
@@ -90,6 +255,10 @@ func (c Config) Redacted() Config {
 		v := *c.STUN
 		out.STUN = &v
 	}
+	if c.IOSWDA != nil {
+		cp := *c.IOSWDA
+		out.IOSWDA = &cp
+	}
 	out.TURNURI = ""
 	out.TURNSecret = ""
 	return out
@@ -107,7 +276,8 @@ func (c Config) HasLendSetupConfig() bool {
 		c.STUN != nil ||
 		c.STUNURI != "" ||
 		c.TURNURI != "" ||
-		c.TURNSecret != ""
+		c.TURNSecret != "" ||
+		c.IOSWDA != nil
 }
 
 // EffectiveTransport returns the configured owner transport policy (default auto).
@@ -243,6 +413,13 @@ func (c Config) Normalize() (Config, error) {
 	} else {
 		c.TURNURI = ""
 		c.TURNSecret = ""
+	}
+	if c.IOSWDA != nil {
+		normWDA, err := c.IOSWDA.Normalize()
+		if err != nil {
+			return Config{}, err
+		}
+		c.IOSWDA = &normWDA
 	}
 	return c, nil
 }

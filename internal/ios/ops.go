@@ -165,7 +165,8 @@ func ValidateBundleID(bundleID string) error {
 func IsWDABundleID(id string) bool {
 	low := strings.ToLower(strings.TrimSpace(id))
 	return strings.Contains(low, "webdriveragentrunner") ||
-		strings.HasPrefix(low, "com.loaful.device-slot.wda.")
+		strings.HasPrefix(low, "com.loaful.device-slot.wda.") ||
+		strings.HasSuffix(low, ".xctrunner")
 }
 
 // ValidateChildEnv validates Caller-supplied child environment variables per

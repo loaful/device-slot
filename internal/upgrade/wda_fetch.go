@@ -1,0 +1,455 @@
+package upgrade
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/loaful/device-slot/internal/envelope"
+)
+
+const (
+	// PinnedWDAVersion is the pinned appium/WebDriverAgent release tag verified
+	// against Xcode 27.0 / iOS 27.0 simulator in v1.0.0 Goal 02 Slice 1.
+	PinnedWDAVersion = "v16.15.3"
+	// PinnedWDAURL is the third-party GitHub source archive for PinnedWDAVersion.
+	// This download is opt-in under `lend setup --ios` (never the device-slot
+	// Releases feed and never routed through Process.Releases; spec §5).
+	PinnedWDAURL = "https://github.com/appium/WebDriverAgent/archive/refs/tags/v16.15.3.tar.gz"
+	// PinnedWDASHA256 is the compiled-in SHA-256 hex digest of PinnedWDAURL.
+	PinnedWDASHA256 = "a232b9faaa47e33d5348dea362910a772ebf6f3b405d2a680ba9d488e30266e5"
+
+	maxWDAArchiveBytes   = 128 << 20 // 128 MiB compressed archive cap
+	maxWDAExtractedBytes = 512 << 20 // 512 MiB extracted tree cap
+	maxWDAArchiveEntries = 20000
+	wdaDownloadTimeout   = 5 * time.Minute
+)
+
+// WDAFetchConfig controls opt-in download and SHA-256 verification of the
+// pinned WebDriverAgent source archive (v1.0.0 spec §5).
+type WDAFetchConfig struct {
+	URL            string       // defaults to PinnedWDAURL
+	ExpectedSHA256 string       // defaults to PinnedWDASHA256
+	DestDir        string       // target directory for extracted WDA source tree
+	Client         *http.Client // optional HTTP client (tests inject TLS/loopback client)
+	UserAgent      string
+	// AllowLoopbackHTTP permits plain http:// ONLY for literal loopback hosts
+	// (127.0.0.1 / ::1) in unit tests; production always requires https://.
+	AllowLoopbackHTTP bool
+}
+
+// FetchAndExtractWDAArchive downloads a third-party WebDriverAgent .tar.gz
+// archive over https (with https-only redirects), verifies its SHA-256 against
+// the compiled-in digest, and extracts it root-confined via os.OpenRoot into
+// cfg.DestDir. Returns the path to the directory containing
+// WebDriverAgent.xcodeproj.
+func FetchAndExtractWDAArchive(ctx context.Context, cfg WDAFetchConfig) (string, error) {
+	if strings.TrimSpace(cfg.DestDir) == "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "WDA destination directory is required")
+	}
+	rawURL := strings.TrimSpace(cfg.URL)
+	if rawURL == "" {
+		rawURL = PinnedWDAURL
+	}
+	wantDigest := strings.ToLower(strings.TrimSpace(cfg.ExpectedSHA256))
+	if wantDigest == "" {
+		wantDigest = PinnedWDASHA256
+	}
+	if b, err := hex.DecodeString(wantDigest); err != nil || len(b) != sha256.Size {
+		return "", verification("compiled WDA SHA-256 digest is malformed")
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return "", envelope.New(envelope.CodeInvalidInput, "invalid WDA archive URL")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !cfg.AllowLoopbackHTTP || !isLoopbackHost(u.Hostname()) {
+			return "", verification("refusing non-https WDA archive URL scheme %q", u.Scheme)
+		}
+	default:
+		return "", verification("refusing unsupported WDA archive URL scheme %q", u.Scheme)
+	}
+
+	parentDir := filepath.Dir(filepath.Clean(cfg.DestDir))
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "create WDA parent dir: %v", err)
+	}
+
+	workDir, err := os.MkdirTemp(parentDir, ".wda-fetch-*")
+	if err != nil {
+		return "", envelope.New(envelope.CodeInternal, "create WDA fetch scratch dir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+	if err := os.Chmod(workDir, 0o700); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "chmod WDA fetch scratch dir: %v", err)
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, wdaDownloadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", unreachable("build WDA archive request: %v", err)
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	if cfg.UserAgent != "" {
+		req.Header.Set("User-Agent", cfg.UserAgent)
+	}
+	client := http.Client{CheckRedirect: sameSchemeRedirects}
+	if cfg.Client != nil {
+		client.Transport = cfg.Client.Transport
+		client.Timeout = cfg.Client.Timeout
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", envelope.New(envelope.CodeReleaseUnreachable, "download WDA archive: %v", err).
+			WithHint("pass --wda-project <local-dir-or-tar.gz> for zero-network WDA preparation")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", envelope.New(envelope.CodeReleaseUnreachable, "download WDA archive: HTTP %d", resp.StatusCode).
+			WithHint("pass --wda-project <local-dir-or-tar.gz> for zero-network WDA preparation")
+	}
+
+	tarballPath := filepath.Join(workDir, "wda.tar.gz")
+	tf, err := os.OpenFile(tarballPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", envelope.New(envelope.CodeInternal, "create WDA archive temp file: %v", err)
+	}
+	hasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tf, hasher), io.LimitReader(resp.Body, maxWDAArchiveBytes+1))
+	closeErr := tf.Close()
+	if copyErr != nil {
+		return "", envelope.New(envelope.CodeReleaseUnreachable, "read WDA archive: %v", copyErr)
+	}
+	if closeErr != nil {
+		return "", envelope.New(envelope.CodeInternal, "close WDA archive temp file: %v", closeErr)
+	}
+	if n > maxWDAArchiveBytes {
+		return "", verification("WDA archive exceeds %d-byte size limit", maxWDAArchiveBytes)
+	}
+	gotDigest := hex.EncodeToString(hasher.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(gotDigest), []byte(wantDigest)) != 1 {
+		return "", envelope.New(
+			envelope.CodeReleaseVerificationFailed,
+			"WDA archive SHA-256 %s does not match pinned digest %s", gotDigest, wantDigest,
+		).WithHint("nothing was extracted; pass --wda-project <path> or update the pinned WDA version")
+	}
+
+	return ExtractWDATarGzToDir(tarballPath, cfg.DestDir)
+}
+
+// ExtractWDATarGzToDir extracts a local or verified .tar.gz archive root-confined
+// via os.OpenRoot into a fresh staging directory, locates the WebDriverAgent
+// project root (unwrapping a single top-level directory if present), and swaps
+// it atomically into destDir.
+func ExtractWDATarGzToDir(tarballPath, destDir string) (string, error) {
+	destDir = filepath.Clean(destDir)
+	parentDir := filepath.Dir(destDir)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "create WDA parent dir: %v", err)
+	}
+	stageDir, err := os.MkdirTemp(parentDir, ".wda-extract-*")
+	if err != nil {
+		return "", envelope.New(envelope.CodeInternal, "create WDA extract staging dir: %v", err)
+	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return "", envelope.New(envelope.CodeInternal, "chmod WDA extract staging dir: %v", err)
+	}
+
+	if err := ExtractTarGzRootConfined(tarballPath, stageDir); err != nil {
+		return "", err
+	}
+
+	// Unwrap single top-level directory (e.g. WebDriverAgent-16.15.3/) when it
+	// contains WebDriverAgent.xcodeproj.
+	srcRoot := stageDir
+	if _, serr := os.Stat(filepath.Join(stageDir, "WebDriverAgent.xcodeproj")); serr != nil {
+		entries, rerr := os.ReadDir(stageDir)
+		if rerr != nil {
+			return "", envelope.New(envelope.CodeInternal, "inspect extracted WDA archive: %v", rerr)
+		}
+		var dirs []string
+		for _, e := range entries {
+			if e.IsDir() {
+				dirs = append(dirs, e.Name())
+			}
+		}
+		if len(dirs) == 1 {
+			cand := filepath.Join(stageDir, dirs[0])
+			if _, serr := os.Stat(filepath.Join(cand, "WebDriverAgent.xcodeproj")); serr == nil {
+				srcRoot = cand
+			}
+		}
+	}
+	if _, serr := os.Stat(filepath.Join(srcRoot, "WebDriverAgent.xcodeproj")); serr != nil {
+		return "", envelope.New(envelope.CodeReleaseVerificationFailed, "extracted WDA archive does not contain WebDriverAgent.xcodeproj")
+	}
+
+	// Atomically move srcRoot into destDir (backup old destDir if present so
+	// failure restores cleanly).
+	var backupDir string
+	if _, err := os.Lstat(destDir); err == nil {
+		backupDir = filepath.Join(parentDir, fmt.Sprintf(".wda-prev-%d", time.Now().UnixNano()))
+		if err := os.Rename(destDir, backupDir); err != nil {
+			return "", envelope.New(envelope.CodeInternal, "rotate previous WDA source dir: %v", err)
+		}
+	}
+	if err := os.Rename(srcRoot, destDir); err != nil {
+		if backupDir != "" {
+			_ = os.Rename(backupDir, destDir)
+		}
+		return "", envelope.New(envelope.CodeInternal, "install extracted WDA source dir: %v", err)
+	}
+	if srcRoot == stageDir {
+		cleanupStage = false
+	}
+	if backupDir != "" {
+		_ = os.RemoveAll(backupDir)
+	}
+	return destDir, nil
+}
+
+// ExtractTarGzRootConfined extracts a .tar.gz strictly inside destDir using
+// os.OpenRoot, validating EVERY entry BEFORE writing:
+//   - regular files, directories, and relative symlinks resolving inside root only;
+//   - device nodes, FIFOs, sockets, hard links, absolute paths, and `..` escapes
+//     are rejected before any write occurs.
+func ExtractTarGzRootConfined(tarballPath, destDir string) error {
+	// Pass 1: validate EVERY archive entry before touching destDir.
+	if err := validateWDATarGz(tarballPath); err != nil {
+		return err
+	}
+
+	f, err := os.Open(tarballPath)
+	if err != nil {
+		return envelope.New(envelope.CodeInvalidInput, "open WDA archive %s: %v", filepath.Base(tarballPath), err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return verification("WDA archive is not valid gzip: %v", err)
+	}
+	defer gz.Close()
+
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "open root %s: %v", destDir, err)
+	}
+	defer root.Close()
+
+	tr := tar.NewReader(gz)
+	var totalBytes int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return verification("read WDA tar archive: %v", err)
+		}
+		rel, err := cleanConfinedTarPath(hdr.Name)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			continue
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := mkdirAllRoot(root, rel); err != nil {
+				return envelope.New(envelope.CodeInternal, "create extracted dir %s: %v", rel, err)
+			}
+		case tar.TypeReg:
+			if dir := path.Dir(rel); dir != "." {
+				if err := mkdirAllRoot(root, dir); err != nil {
+					return envelope.New(envelope.CodeInternal, "create parent dir for %s: %v", rel, err)
+				}
+			}
+			perm := os.FileMode(hdr.Mode) & 0o777
+			if perm == 0 {
+				perm = 0o644
+			}
+			// Never preserve setuid/setgid/sticky bits.
+			perm &^= 0o7000
+			// Ensure owner read/write so later cleanup & xcodebuild work.
+			perm |= 0o600
+			out, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+			if err != nil {
+				return envelope.New(envelope.CodeInternal, "create extracted file %s: %v", rel, err)
+			}
+			n, copyErr := io.Copy(out, io.LimitReader(tr, hdr.Size+1))
+			closeErr := out.Close()
+			if copyErr != nil || closeErr != nil {
+				return verification("extract file %s: %v", rel, errors.Join(copyErr, closeErr))
+			}
+			if n != hdr.Size {
+				return verification("extract file %s: truncated or oversized entry", rel)
+			}
+			totalBytes += n
+			if totalBytes > maxWDAExtractedBytes {
+				return verification("WDA archive exceeds extracted size limit (%d bytes)", maxWDAExtractedBytes)
+			}
+		case tar.TypeSymlink:
+			if dir := path.Dir(rel); dir != "." {
+				if err := mkdirAllRoot(root, dir); err != nil {
+					return envelope.New(envelope.CodeInternal, "create symlink parent %s: %v", rel, err)
+				}
+			}
+			if err := root.Symlink(hdr.Linkname, rel); err != nil {
+				return envelope.New(envelope.CodeInternal, "create symlink %s: %v", rel, err)
+			}
+		case tar.TypeXHeader, tar.TypeXGlobalHeader:
+			continue
+		default:
+			return verification("unsupported tar entry type %q for %s", hdr.Typeflag, rel)
+		}
+	}
+	return nil
+}
+
+func validateWDATarGz(tarballPath string) error {
+	f, err := os.Open(tarballPath)
+	if err != nil {
+		return envelope.New(envelope.CodeInvalidInput, "open WDA archive %s: %v", filepath.Base(tarballPath), err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return verification("WDA archive is not valid gzip: %v", err)
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	var (
+		entries    int
+		totalBytes int64
+	)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return verification("read WDA tar archive: %v", err)
+		}
+		entries++
+		if entries > maxWDAArchiveEntries {
+			return verification("WDA archive exceeds %d entries", maxWDAArchiveEntries)
+		}
+		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+		rel, err := cleanConfinedTarPath(hdr.Name)
+		if err != nil {
+			return err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+		case tar.TypeReg:
+			if hdr.Size < 0 || hdr.Size > maxWDAExtractedBytes {
+				return verification("invalid file size %d for %s", hdr.Size, rel)
+			}
+			totalBytes += hdr.Size
+			if totalBytes > maxWDAExtractedBytes {
+				return verification("WDA archive exceeds extracted size limit (%d bytes)", maxWDAExtractedBytes)
+			}
+		case tar.TypeSymlink:
+			if err := validateConfinedSymlink(rel, hdr.Linkname); err != nil {
+				return err
+			}
+		case tar.TypeLink:
+			return verification("WDA archive contains disallowed hard link %q", rel)
+		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+			return verification("WDA archive contains disallowed special entry %q (type %q)", rel, hdr.Typeflag)
+		default:
+			return verification("WDA archive contains unsupported entry type %q for %q", hdr.Typeflag, rel)
+		}
+	}
+	return nil
+}
+
+func cleanConfinedTarPath(name string) (string, error) {
+	if name == "" || strings.ContainsRune(name, 0) || strings.Contains(name, `\`) {
+		return "", verification("unsafe WDA archive path %q", name)
+	}
+	if strings.HasPrefix(name, "/") || path.IsAbs(name) {
+		return "", verification("absolute WDA archive path %q not allowed", name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == ".." {
+			return "", verification("parent traversal in WDA archive path %q not allowed", name)
+		}
+	}
+	clean := path.Clean(name)
+	if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", verification("unsafe WDA archive path %q", name)
+	}
+	return clean, nil
+}
+
+func validateConfinedSymlink(relPath, target string) error {
+	if target == "" || strings.ContainsRune(target, 0) || strings.Contains(target, `\`) {
+		return verification("unsafe symlink target %q for %s", target, relPath)
+	}
+	if strings.HasPrefix(target, "/") || path.IsAbs(target) {
+		return verification("absolute symlink target %q for %s not allowed", target, relPath)
+	}
+	resolved := path.Clean(path.Join(path.Dir(relPath), target))
+	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
+		return verification("escaping symlink %s -> %s not allowed", relPath, target)
+	}
+	return nil
+}
+
+func mkdirAllRoot(root *os.Root, rel string) error {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		if err := root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			if fi, serr := root.Stat(cur); serr == nil && fi.IsDir() {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

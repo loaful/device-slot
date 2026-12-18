@@ -50,7 +50,9 @@ func ValidateBundleID(bundleID string) error {
 	if strings.HasPrefix(low, "com.apple.") {
 		return envelope.New(envelope.CodeGuardRefused, "system bundle %q is denied", bundleID)
 	}
-	if strings.Contains(low, "webdriveragentrunner") || strings.HasPrefix(low, "com.loaful.device-slot.wda.") {
+	if strings.Contains(low, "webdriveragentrunner") ||
+		strings.HasPrefix(low, "com.loaful.device-slot.wda.") ||
+		strings.HasSuffix(low, ".xctrunner") {
 		return envelope.New(envelope.CodeGuardRefused, "WDA runner bundle %q is denied", bundleID)
 	}
 	return nil
