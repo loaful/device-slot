@@ -199,11 +199,15 @@ type ActiveView struct {
 	OwnerAttribution *lend.PathAttribution `json:"owner_attribution,omitempty"`
 	// Link is the live zero-secret link telemetry (path, epoch, RTT,
 	// reconnects), refreshed by RefreshLink.
-	Link        *lend.LinkStatus `json:"link,omitempty"`
-	StartedAt   string           `json:"started_at"`
-	ExpiresAt   string           `json:"expires_at"`
-	ExpiresUnix int64            `json:"expires_unix"`
-	TTLSec      int              `json:"ttl_sec"`
+	Link *lend.LinkStatus `json:"link,omitempty"`
+	// WDAStatus is the closed post-Commit WDA verification status
+	// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use").
+	// Empty before post-Commit verification settles; never "ready" before verification.
+	WDAStatus   string `json:"wda_status,omitempty"`
+	StartedAt   string `json:"started_at"`
+	ExpiresAt   string `json:"expires_at"`
+	ExpiresUnix int64  `json:"expires_unix"`
+	TTLSec      int    `json:"ttl_sec"`
 }
 
 // StateSnapshot is the JSON payload returned by GET /api/state and POST mutations.
@@ -506,6 +510,11 @@ func (s *Server) SetActive(info lend.ActiveLendInfo, keepAwakeStatus string) {
 			ExpiresUnix:      info.ExpiresAt.UTC().Unix(),
 			TTLSec:           ttlSec,
 		}
+		if info.WDAStatus != nil {
+			if ws := info.WDAStatus(); lend.ValidWDAStatus(ws) {
+				s.active.WDAStatus = ws
+			}
+		}
 		s.linkFn = info.Link
 		if info.Link != nil {
 			ls := info.Link().Sanitized()
@@ -538,6 +547,23 @@ func (s *Server) RefreshLink() bool {
 		s.broadcastLocked()
 	}
 	return true
+}
+
+// SetWDAStatus publishes a closed-enum post-Commit WDA verification status
+// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use")
+// onto the live lend view (v1.0.0 spec §7). Invalid values are ignored.
+func (s *Server) SetWDAStatus(status string) {
+	if !lend.ValidWDAStatus(status) {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed && s.phase == PhaseActive && s.active != nil {
+		if s.active.WDAStatus != status {
+			s.active.WDAStatus = status
+			s.broadcastLocked()
+		}
+	}
+	s.mu.Unlock()
 }
 
 // SetKeepAwakeState updates the truthful runtime state of the worker's
@@ -760,6 +786,13 @@ func (s *Server) effectiveTTLLocked() time.Duration {
 	return eff
 }
 
+// deviceSelectableLocked reports whether d can be granted for the current
+// prompt: ineligible iOS devices are disabled whenever the request requires a
+// live screen (require_screen=true or view/interact rights; v1.0.0 spec §7).
+func (s *Server) deviceSelectableLocked(d lend.DeviceOption) bool {
+	return d.ReadyForRequest(s.prompt.RequestedRights, s.prompt.RequireScreen)
+}
+
 func (s *Server) snapshotLocked() StateSnapshot {
 	now := s.nowFn().UTC()
 	if s.phase == PhaseConnecting {
@@ -789,7 +822,7 @@ func (s *Server) snapshotLocked() StateSnapshot {
 			SelectionToken: deviceSelectionToken(d),
 			Busy:           d.Busy,
 			BusyReason:     sanitize.Strip(d.BusyReason),
-			Ready:          d.Ready(),
+			Ready:          s.deviceSelectableLocked(d),
 		})
 	}
 	var actCopy *ActiveView
@@ -1206,7 +1239,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		if d.Serial != req.Serial {
 			continue
 		}
-		if !d.Ready() {
+		if !s.deviceSelectableLocked(d) {
 			break
 		}
 		curTok := deviceSelectionToken(d)

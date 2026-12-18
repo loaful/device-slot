@@ -59,10 +59,22 @@ type PhysicalDeviceInfo struct {
 	DeviceType    string
 	ProductType   string
 	Platform      string
+	OSVersion     string
 	PairingState  string
 	TunnelState   string
 	TransportType string
 	DeveloperMode string
+	LockState     string
+	BootState     string
+}
+
+// IsPhysicalDeviceLocked reports whether devicectl metadata indicates the
+// physical iOS device is currently locked (v1.0.0 spec §7 pre-Grant live
+// eligibility without contacting WDA).
+func IsPhysicalDeviceLocked(info PhysicalDeviceInfo) bool {
+	return strings.EqualFold(strings.TrimSpace(info.LockState), "locked") ||
+		strings.EqualFold(strings.TrimSpace(info.BootState), "locked") ||
+		strings.EqualFold(strings.TrimSpace(info.TunnelState), "locked")
 }
 
 // Client queries local Apple simulators and physical iOS devices via xcrun.
@@ -312,6 +324,9 @@ type devicectlListDoc struct {
 			DeviceProperties struct {
 				Name                string `json:"name"`
 				DeveloperModeStatus string `json:"developerModeStatus"`
+				OSVersionNumber     string `json:"osVersionNumber"`
+				LockState           string `json:"lockState"`
+				BootState           string `json:"bootState"`
 			} `json:"deviceProperties"`
 			HardwareProperties struct {
 				DeviceType    string `json:"deviceType"`
@@ -371,10 +386,13 @@ func ParseDevicectlDevices(raw []byte) (map[string]PhysicalDeviceInfo, error) {
 			DeviceType:    strings.TrimSpace(d.HardwareProperties.DeviceType),
 			ProductType:   strings.TrimSpace(d.HardwareProperties.ProductType),
 			Platform:      strings.TrimSpace(d.HardwareProperties.Platform),
+			OSVersion:     strings.TrimSpace(d.DeviceProperties.OSVersionNumber),
 			PairingState:  strings.TrimSpace(d.ConnectionProperties.PairingState),
 			TunnelState:   strings.TrimSpace(d.ConnectionProperties.TunnelState),
 			TransportType: strings.TrimSpace(d.ConnectionProperties.TransportType),
 			DeveloperMode: strings.TrimSpace(d.DeviceProperties.DeveloperModeStatus),
+			LockState:     strings.TrimSpace(d.DeviceProperties.LockState),
+			BootState:     strings.TrimSpace(d.DeviceProperties.BootState),
 		}
 		out[id] = info
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
+	"github.com/loaful/device-slot/internal/upgrade"
 )
 
 func lendGroup() registry.Group {
@@ -58,11 +59,20 @@ func lendVerbs(program string) []*registry.Verb {
 				{Name: "turn-secret-stdin", Kind: registry.FlagBool, Help: "read owner-scoped TURN REST shared secret on stdin (never argv) for local short-lived HMAC-SHA1 credential derivation"},
 				{Name: "clear-turn", Kind: registry.FlagBool, Help: "clear configured TURN URI and shared secret from lend/config.json"},
 				{Name: "keep-awake", Kind: registry.FlagString, Input: sanitize.Name, Help: "default keep-awake checkbox state on the macOS lend page: on (default) or off"},
+				{Name: "ios", Kind: registry.FlagBool, Help: "macOS: prepare iOS WebDriverAgent (fetch pinned archive or use --wda-project, build simulator runner, and build signed physical runner when --apple-team-id is set)"},
+				{Name: "apple-team-id", Kind: registry.FlagString, Input: sanitize.ID, Help: "10-character [A-Z0-9] Apple Team ID for automatic signing of the physical iPhone WDA runner (requires --ios)"},
+				{Name: "wda-bundle-id", Kind: registry.FlagString, Input: sanitize.SingleLine, Help: "reverse-DNS bundle identifier for WDA (default: com.loaful.device-slot.wda.<lower-team>; requires --ios)"},
+				{Name: "wda-project", Kind: registry.FlagString, Input: sanitize.Path, Help: "local WebDriverAgent directory or .tar.gz archive override (zero network fetch; requires --ios)"},
+				{Name: "sim-wda-port", Kind: registry.FlagInt, Min: 1, Max: 65535, Help: "fixed per-host loopback port for simulator WDA HTTP (default 8100; requires --ios)"},
+				{Name: "sim-mjpeg-port", Kind: registry.FlagInt, Min: 1, Max: 65535, Help: "fixed per-host loopback port for simulator WDA MJPEG (default 9100; requires --ios)"},
 				{Name: "uninstall", Kind: registry.FlagBool, Help: "macOS: unregister and remove ~/Applications/device-slot Approver.app without modifying lend/config.json"},
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install/uninstall, and adb health without writing"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate and preview config, applet install/uninstall, iOS WDA plan, and adb health without writing, fetching, or building"},
 			},
 			Guardrails: []string{
-				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned) and, on macOS, ~/Applications/device-slot Approver.app",
+				"writes only <stateDir>/lend/config.json (0600, atomic, strict, versioned), ~/Applications/device-slot Approver.app on macOS, and <stateDir>/ios/wda/<version>/ when --ios is passed",
+				"without --ios, lend setup performs zero WebDriverAgent download or build; --ios --dry-run previews without fetching or building",
+				"opt-in --ios fetch verifies the compiled-in SHA-256 of pinned appium/WebDriverAgent over https and extracts root-confined; pass --wda-project for zero-network builds",
+				"persists only non-secret ios_wda identifiers (team id, bundle id, version, ports) in lend/config.json v1; never stores certificates, keys, thumbprints, or readiness booleans",
 				"validates broker URLs strictly (https/wss, no userinfo/query/fragment; loopback http/ws for tests)",
 				"on macOS checks adb as a GUI-launched process sees it and records a working non-standard adb_path automatically; --dry-run reports adb health and never fails only because adb is missing",
 				"off macOS, the applet section reports capability_unsupported with next_action while cross-platform config and adb health still succeed",
@@ -71,6 +81,8 @@ func lendVerbs(program string) []*registry.Verb {
 			},
 			Examples: []string{
 				program + " lend setup --broker https://relay.example.com/slot",
+				program + " lend setup --ios --dry-run",
+				program + " lend setup --ios --apple-team-id ABCDE12345",
 				program + " lend setup --broker https://relay.example.com/slot --keep-awake off --dry-run",
 				program + " lend setup --uninstall",
 			},
@@ -167,15 +179,32 @@ type lendSetupApplet struct {
 	Report     *URLHandlerReport `json:"report,omitempty"`
 }
 
+type lendSetupIOSWDA struct {
+	Enabled            bool   `json:"enabled"`
+	DryRun             bool   `json:"dry_run,omitempty"`
+	Version            string `json:"version"`
+	SourceMode         string `json:"source_mode,omitempty"`
+	SourceDir          string `json:"source_dir,omitempty"`
+	SimBuildDir        string `json:"sim_build_dir,omitempty"`
+	PhysicalBuildDir   string `json:"physical_build_dir,omitempty"`
+	Fetched            bool   `json:"fetched,omitempty"`
+	WouldFetch         bool   `json:"would_fetch,omitempty"`
+	SimBuilt           bool   `json:"sim_built"`
+	PhysicalBuilt      bool   `json:"physical_built"`
+	WouldBuildSim      bool   `json:"would_build_sim,omitempty"`
+	WouldBuildPhysical bool   `json:"would_build_physical,omitempty"`
+}
+
 type lendSetupOutput struct {
-	ConfigPath     string          `json:"config_path"`
-	Config         lend.Config     `json:"config"`
-	KeepAwake      bool            `json:"keep_awake"`
-	TURNConfigured bool            `json:"turn_configured"`
-	Changed        bool            `json:"changed"`
-	DryRun         bool            `json:"dry_run"`
-	ADB            lendADBHealth   `json:"adb"`
-	Applet         lendSetupApplet `json:"applet"`
+	ConfigPath     string           `json:"config_path"`
+	Config         lend.Config      `json:"config"`
+	KeepAwake      bool             `json:"keep_awake"`
+	TURNConfigured bool             `json:"turn_configured"`
+	Changed        bool             `json:"changed"`
+	DryRun         bool             `json:"dry_run"`
+	ADB            lendADBHealth    `json:"adb"`
+	Applet         lendSetupApplet  `json:"applet"`
+	IOSWDA         *lendSetupIOSWDA `json:"ios_wda,omitempty"`
 }
 
 func guiEnvLookup(stateDir, home string) func(string) string {
@@ -251,7 +280,7 @@ func probeNonStandardLendADB(ctx context.Context, env *registry.Env, stateDir st
 func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"lend", "setup"}
 	if in.Bool("uninstall") {
-		for _, conflict := range []string{"broker", "remove-broker", "adb-path", "clear-adb-path", "max-ttl", "transport", "stun", "no-stun", "turn-uri", "turn-secret-stdin", "clear-turn", "keep-awake"} {
+		for _, conflict := range []string{"broker", "remove-broker", "adb-path", "clear-adb-path", "max-ttl", "transport", "stun", "no-stun", "turn-uri", "turn-secret-stdin", "clear-turn", "keep-awake", "ios", "apple-team-id", "wda-bundle-id", "wda-project", "sim-wda-port", "sim-mjpeg-port"} {
 			if in.Given(conflict) {
 				return registry.Result{}, registry.UsageFor(env.Program, path, "--uninstall cannot be combined with --%s", conflict)
 			}
@@ -307,6 +336,14 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 	if in.Bool("clear-turn") && (in.Given("turn-uri") || in.Bool("turn-secret-stdin")) {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--clear-turn cannot be combined with --turn-uri or --turn-secret-stdin")
+	}
+	wantIOSWDA := in.Bool("ios")
+	if !wantIOSWDA {
+		for _, iosFlag := range []string{"apple-team-id", "wda-bundle-id", "wda-project", "sim-wda-port", "sim-mjpeg-port"} {
+			if in.Given(iosFlag) {
+				return registry.Result{}, registry.UsageFor(env.Program, path, "--%s requires --ios", iosFlag)
+			}
+		}
 	}
 
 	// Validate all independent flags BEFORE any adb probe, lock, or disk I/O (S3).
@@ -405,6 +442,69 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		maxTTLSec = int(dur / time.Second)
 	}
 
+	var (
+		wdaTeamIDVal   string
+		wdaBundleIDVal string
+		wdaProjectPath string
+		wdaProjectMode string
+		simWDAPortVal  int
+		simMJPEGVal    int
+	)
+	if wantIOSWDA {
+		if in.Given("apple-team-id") {
+			team, terr := lend.ValidateAppleTeamID(in.Str("apple-team-id"))
+			if terr != nil {
+				return registry.Result{}, terr
+			}
+			wdaTeamIDVal = team
+		}
+		if in.Given("wda-bundle-id") {
+			bid, berr := lend.ValidateWDABundleID(in.Str("wda-bundle-id"))
+			if berr != nil {
+				return registry.Result{}, berr
+			}
+			wdaBundleIDVal = bid
+		}
+		if in.Given("sim-wda-port") {
+			simWDAPortVal = in.Int("sim-wda-port")
+		}
+		if in.Given("sim-mjpeg-port") {
+			simMJPEGVal = in.Int("sim-mjpeg-port")
+		}
+		if in.Given("wda-project") {
+			rawProj := strings.TrimSpace(in.Str("wda-project"))
+			if rawProj == "" {
+				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--wda-project cannot be empty")
+			}
+			if !filepath.IsAbs(rawProj) {
+				if env.Cwd == "" {
+					return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "relative --wda-project %q cannot be resolved without cwd", rawProj)
+				}
+				rawProj = filepath.Join(env.Cwd, rawProj)
+			}
+			rawProj = filepath.Clean(rawProj)
+			fi, serr := os.Stat(rawProj)
+			if serr != nil {
+				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--wda-project %s not accessible: %v", rawProj, serr)
+			}
+			if fi.IsDir() {
+				if xfi, xerr := os.Stat(filepath.Join(rawProj, "WebDriverAgent.xcodeproj")); xerr != nil || !xfi.IsDir() {
+					return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--wda-project directory %s does not contain WebDriverAgent.xcodeproj", rawProj)
+				}
+				wdaProjectMode = "local_dir"
+			} else if fi.Mode().IsRegular() {
+				low := strings.ToLower(rawProj)
+				if !strings.HasSuffix(low, ".tar.gz") && !strings.HasSuffix(low, ".tgz") {
+					return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--wda-project file %s must be a .tar.gz archive or directory", rawProj)
+				}
+				wdaProjectMode = "local_tarball"
+			} else {
+				return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--wda-project %s must be a directory or .tar.gz archive", rawProj)
+			}
+			wdaProjectPath = rawProj
+		}
+	}
+
 	stateDir, err := StateDir(env.Getenv, env.Home)
 	if err != nil {
 		return registry.Result{}, err
@@ -417,6 +517,269 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	svc := servicesOf(env)
 	dry := in.Bool("dry-run")
 
+	// Resolve and validate candidate ios_wda config BEFORE any fetch, build, or lock.
+	computeCandidateIOSWDA := func(base *lend.IOSWDAConfig) (lend.IOSWDAConfig, error) {
+		cand := lend.IOSWDAConfig{
+			WDAVersion:   upgrade.PinnedWDAVersion,
+			SimWDAPort:   lend.DefaultSimWDAPort,
+			SimMJPEGPort: lend.DefaultSimMJPEGPort,
+		}
+		if base != nil {
+			cand = *base
+			if cand.WDAVersion == "" {
+				cand.WDAVersion = upgrade.PinnedWDAVersion
+			}
+			if cand.SimWDAPort == 0 {
+				cand.SimWDAPort = lend.DefaultSimWDAPort
+			}
+			if cand.SimMJPEGPort == 0 {
+				cand.SimMJPEGPort = lend.DefaultSimMJPEGPort
+			}
+		}
+		if wdaTeamIDVal != "" {
+			prevTeam := cand.AppleTeamID
+			cand.AppleTeamID = wdaTeamIDVal
+			if wdaBundleIDVal == "" && (cand.WDABundleID == "" || cand.WDABundleID == lend.DefaultWDABundleIDForTeam(prevTeam)) {
+				cand.WDABundleID = lend.DefaultWDABundleIDForTeam(wdaTeamIDVal)
+			}
+		}
+		if wdaBundleIDVal != "" {
+			cand.WDABundleID = wdaBundleIDVal
+		}
+		if cand.WDABundleID == "" {
+			cand.WDABundleID = lend.DefaultWDABundleIDForTeam(cand.AppleTeamID)
+		}
+		if simWDAPortVal > 0 {
+			cand.SimWDAPort = simWDAPortVal
+		}
+		if simMJPEGVal > 0 {
+			cand.SimMJPEGPort = simMJPEGVal
+		}
+		return cand.Normalize()
+	}
+
+	var (
+		targetIOSWDA     *lend.IOSWDAConfig
+		iosWDAReport     *lendSetupIOSWDA
+		iosWDAChange     bool
+		stagedGenID      string
+		stagedGenDir     string
+		cleanupStagedGen bool
+	)
+	defer func() {
+		if cleanupStagedGen && stagedGenDir != "" {
+			_ = os.RemoveAll(stagedGenDir)
+		}
+	}()
+	if wantIOSWDA {
+		normWDA, werr := computeCandidateIOSWDA(preCfg.IOSWDA)
+		if werr != nil {
+			return registry.Result{}, werr
+		}
+		targetIOSWDA = &normWDA
+
+		srcDir := ios.WDASourceDir(stateDir, normWDA.WDAVersion)
+		preGen := ""
+		if preCfg.IOSWDA != nil && preCfg.IOSWDA.EffectiveWDAVersion() == normWDA.WDAVersion {
+			preGen = preCfg.IOSWDA.EffectiveGeneration()
+		}
+		artsBefore := ios.FindWDABuildArtifactsForConfig(stateDir, normWDA.WDAVersion, ios.WDALookupConfig{
+			AppleTeamID: normWDA.AppleTeamID,
+			WDABundleID: normWDA.WDABundleID,
+			Generation:  preGen,
+			Now:         env.Now(),
+		})
+		srcMode := wdaProjectMode
+		if srcMode == "" {
+			srcMode = "pinned_fetch"
+		}
+		effectiveSrcDir := srcDir
+		if srcMode == "local_dir" || srcMode == "local_tarball" {
+			effectiveSrcDir = wdaProjectPath
+		}
+		expectedFetchURL := upgrade.PinnedWDAURL
+		expectedFetchSHA := upgrade.PinnedWDASHA256
+		if svc.wdaFetch != nil {
+			if strings.TrimSpace(svc.wdaFetch.URL) != "" {
+				expectedFetchURL = svc.wdaFetch.URL
+			}
+			if strings.TrimSpace(svc.wdaFetch.ExpectedSHA256) != "" {
+				expectedFetchSHA = svc.wdaFetch.ExpectedSHA256
+			}
+		}
+		needFetch := false
+		if srcMode == "pinned_fetch" {
+			needFetch = !upgrade.IsVerifiedWDASource(srcDir, expectedFetchURL, expectedFetchSHA)
+		}
+
+		if dry {
+			simDir := artsBefore.SimBuildDir
+			if simDir == "" {
+				simDir = ios.WDASimBuildDir(stateDir, normWDA.WDAVersion)
+			}
+			physDir := artsBefore.PhysicalBuildDir
+			if physDir == "" {
+				physDir = ios.WDAPhysicalBuildDir(stateDir, normWDA.WDAVersion)
+			}
+			iosWDAReport = &lendSetupIOSWDA{
+				Enabled:            true,
+				DryRun:             true,
+				Version:            normWDA.WDAVersion,
+				SourceMode:         srcMode,
+				SourceDir:          effectiveSrcDir,
+				SimBuildDir:        simDir,
+				PhysicalBuildDir:   physDir,
+				WouldFetch:         needFetch,
+				SimBuilt:           artsBefore.SimBuilt,
+				PhysicalBuilt:      artsBefore.PhysicalBuilt,
+				WouldBuildSim:      true,
+				WouldBuildPhysical: normWDA.AppleTeamID != "",
+			}
+			iosWDAChange = true
+		} else {
+			if svc.mac == nil && svc.ios == nil && svc.wdaFetch == nil {
+				return registry.Result{}, envelope.New(
+					envelope.CodeCapabilityUnsupported,
+					"iOS WebDriverAgent preparation requires macOS and Xcode",
+				).WithNextAction(env.Program + " lend setup --help")
+			}
+			// Prepare WDA source & build into an isolated staged generation
+			// outside config.lock so failed fetches/rebuilds or concurrent
+			// setups never corrupt active build trees or persist invalid config (S3-2, S3-4).
+			var fetched bool
+			projectDir := srcDir
+			switch srcMode {
+			case "local_dir":
+				projectDir = wdaProjectPath
+			case "local_tarball":
+				baseDir := ios.WDABaseDir(stateDir, normWDA.WDAVersion)
+				if err := os.MkdirAll(baseDir, 0o700); err != nil {
+					return registry.Result{}, envelope.New(envelope.CodeInternal, "create WDA base dir: %v", err)
+				}
+				localStage, lerr := os.MkdirTemp(baseDir, ".local-tarball-*")
+				if lerr != nil {
+					return registry.Result{}, envelope.New(envelope.CodeInternal, "create local WDA extract dir: %v", lerr)
+				}
+				defer func() { _ = os.RemoveAll(localStage) }()
+				if err := os.Chmod(localStage, 0o700); err != nil {
+					return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod local WDA extract dir: %v", err)
+				}
+				var eerr error
+				projectDir, eerr = upgrade.ExtractWDATarGzToDir(wdaProjectPath, filepath.Join(localStage, "src"))
+				if eerr != nil {
+					return registry.Result{}, eerr
+				}
+			default:
+				if needFetch {
+					fetchCfg := upgrade.WDAFetchConfig{
+						URL:            upgrade.PinnedWDAURL,
+						ExpectedSHA256: upgrade.PinnedWDASHA256,
+						DestDir:        srcDir,
+						UserAgent:      env.Program + "/" + version,
+					}
+					if svc.wdaFetch != nil {
+						fetchCfg = *svc.wdaFetch
+						if fetchCfg.DestDir == "" {
+							fetchCfg.DestDir = srcDir
+						}
+					}
+					var ferr error
+					projectDir, ferr = upgrade.FetchAndExtractWDAArchive(context.Background(), fetchCfg)
+					if ferr != nil {
+						return registry.Result{}, ferr
+					}
+					fetched = true
+				}
+			}
+
+			stagedGenID = ios.NewWDAGenerationID()
+			stagedGenDir = ios.WDAGenerationDir(stateDir, normWDA.WDAVersion, stagedGenID)
+			cleanupStagedGen = true
+			simBuildDir := filepath.Join(stagedGenDir, "build-sim")
+			physBuildDir := filepath.Join(stagedGenDir, "build-ios")
+			if err := os.MkdirAll(stagedGenDir, 0o700); err != nil {
+				return registry.Result{}, envelope.New(envelope.CodeInternal, "create staged WDA generation dir: %v", err)
+			}
+
+			wdaRunner := ios.Runner{Environ: env.Environ()}
+			if err := wdaRunner.BuildWDASimulator(context.Background(), env.Getenv, ios.WDABuildOptions{
+				ProjectDir:     projectDir,
+				DerivedDataDir: simBuildDir,
+			}); err != nil {
+				return registry.Result{}, err
+			}
+			if normWDA.AppleTeamID != "" {
+				now := time.Now()
+				_ = os.Chtimes(stagedGenDir, now, now)
+				if err := wdaRunner.BuildWDAPhysical(context.Background(), env.Getenv, ios.WDABuildOptions{
+					ProjectDir:     projectDir,
+					DerivedDataDir: physBuildDir,
+					AppleTeamID:    normWDA.AppleTeamID,
+					WDABundleID:    normWDA.WDABundleID,
+				}); err != nil {
+					return registry.Result{}, err
+				}
+			}
+			// Verify staged build products BEFORE acquiring config.lock, but do
+			// NOT write manifest.json until holding config.lock right before
+			// SaveConfig: a manifest-less staging dir is protected from
+			// concurrent PruneOldWDAGenerations while waiting on config.lock (S3-4).
+			artsAfter := ios.InspectStagedWDABuildDir(stagedGenDir, stagedGenID, ios.WDALookupConfig{
+				AppleTeamID: normWDA.AppleTeamID,
+				WDABundleID: normWDA.WDABundleID,
+				Now:         env.Now(),
+			})
+			if !artsAfter.SimBuilt {
+				return registry.Result{}, envelope.New(envelope.CodeInternal, "simulator WDA build completed without producing complete WebDriverAgentRunner-Runner.app under %s", simBuildDir)
+			}
+			if normWDA.AppleTeamID != "" && !artsAfter.PhysicalBuilt {
+				return registry.Result{}, envelope.New(envelope.CodeInternal, "physical WDA build completed without producing verified signed .xctestrun and Runner.app under %s", physBuildDir)
+			}
+			nowTouch := time.Now()
+			_ = os.Chtimes(stagedGenDir, nowTouch, nowTouch)
+			reportSrcDir := projectDir
+			if srcMode == "local_tarball" {
+				reportSrcDir = wdaProjectPath
+			}
+			iosWDAReport = &lendSetupIOSWDA{
+				Enabled:          true,
+				Version:          normWDA.WDAVersion,
+				SourceMode:       srcMode,
+				SourceDir:        reportSrcDir,
+				SimBuildDir:      simBuildDir,
+				PhysicalBuildDir: physBuildDir,
+				Fetched:          fetched,
+				SimBuilt:         artsAfter.SimBuilt,
+				PhysicalBuilt:    artsAfter.PhysicalBuilt,
+			}
+			iosWDAChange = true
+		}
+	} else if preCfg.IOSWDA != nil {
+		ver := preCfg.IOSWDA.EffectiveWDAVersion()
+		arts := ios.FindWDABuildArtifactsForConfig(stateDir, ver, ios.WDALookupConfig{
+			AppleTeamID: preCfg.IOSWDA.AppleTeamID,
+			WDABundleID: preCfg.IOSWDA.EffectiveWDABundleID(),
+			Generation:  preCfg.IOSWDA.EffectiveGeneration(),
+			Now:         env.Now(),
+		})
+		simDir := arts.SimBuildDir
+		if simDir == "" {
+			simDir = ios.WDASimBuildDir(stateDir, ver)
+		}
+		physDir := arts.PhysicalBuildDir
+		if physDir == "" {
+			physDir = ios.WDAPhysicalBuildDir(stateDir, ver)
+		}
+		iosWDAReport = &lendSetupIOSWDA{
+			Enabled:          false,
+			Version:          ver,
+			SimBuildDir:      simDir,
+			PhysicalBuildDir: physDir,
+			SimBuilt:         arts.SimBuilt,
+			PhysicalBuilt:    arts.PhysicalBuilt,
+		}
+	}
+
 	// Read-only pre-check outside config.lock to decide if we should probe for
 	// a non-standard adb_path on macOS (never hold config.lock across adb, and
 	// only after all CLI inputs and existing config passed validation).
@@ -425,7 +788,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		autoADBPath = probeNonStandardLendADB(context.Background(), env, stateDir)
 	}
 
-	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || transportVal != "" || stunURIVal != "" || stunEnabledVal != nil || turnURIVal != "" || turnSecretVal != "" || in.Bool("clear-turn") || keepAwakeVal != nil || autoADBPath != ""
+	hasMutation := addBroker != "" || removeBroker != "" || explicitADBPath != "" || in.Bool("clear-adb-path") || maxTTLSec > 0 || transportVal != "" || stunURIVal != "" || stunEnabledVal != nil || turnURIVal != "" || turnSecretVal != "" || in.Bool("clear-turn") || keepAwakeVal != nil || autoADBPath != "" || targetIOSWDA != nil
 
 	// Serialize mutating load/merge/save under an inode-stable lock so
 	// concurrent `lend setup` calls cannot clobber each other's broker list;
@@ -433,7 +796,11 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	// BEFORE running applet install or ADB health discovery (S2-7).
 	var cfgLock *lock.Handle
 	if hasMutation && !dry {
-		cfgLock, err = lock.AcquireNamed(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
+		acquireFn := lock.AcquireNamed
+		if svc.acquireConfigLock != nil {
+			acquireFn = svc.acquireConfigLock
+		}
+		cfgLock, err = acquireFn(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
 		if err != nil {
 			return registry.Result{}, err
 		}
@@ -460,6 +827,10 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	if cfg.STUN != nil {
 		v := *cfg.STUN
 		next.STUN = &v
+	}
+	if cfg.IOSWDA != nil {
+		cp := *cfg.IOSWDA
+		next.IOSWDA = &cp
 	}
 
 	if addBroker != "" {
@@ -520,6 +891,46 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		next.KeepAwake = &v
 		mutated = true
 	}
+	prevCommittedGen := ""
+	if targetIOSWDA != nil {
+		if dry {
+			cp := *targetIOSWDA
+			next.IOSWDA = &cp
+			mutated = true
+		} else {
+			// Recompute final ios_wda under config.lock against freshly-loaded
+			// cfg so concurrent `lend setup --ios` invocations can never publish
+			// a config that disagrees with the staged generation's signing (S3-4).
+			lockedWDA, werr := computeCandidateIOSWDA(cfg.IOSWDA)
+			if werr != nil {
+				return registry.Result{}, werr
+			}
+			if lockedWDA.WDAVersion != targetIOSWDA.WDAVersion ||
+				lockedWDA.AppleTeamID != targetIOSWDA.AppleTeamID ||
+				lockedWDA.WDABundleID != targetIOSWDA.WDABundleID {
+				return registry.Result{}, envelope.New(
+					envelope.CodeResourceLocked,
+					"concurrent lend setup --ios changed iOS WDA signing settings during build; retry",
+				)
+			}
+			// Capture the currently committed generation before SaveConfig so
+			// PruneOldWDAGenerations pins exact committed generations (S3-10).
+			if cfg.IOSWDA != nil && cfg.IOSWDA.EffectiveWDAVersion() == lockedWDA.WDAVersion {
+				prevCommittedGen = cfg.IOSWDA.EffectiveGeneration()
+				if prevCommittedGen == "" {
+					prevCommittedGen = ios.FindWDABuildArtifactsForConfig(stateDir, lockedWDA.WDAVersion, ios.WDALookupConfig{
+						AppleTeamID: cfg.IOSWDA.AppleTeamID,
+						WDABundleID: cfg.IOSWDA.EffectiveWDABundleID(),
+						Now:         env.Now(),
+					}).Generation
+				}
+			}
+			cp := lockedWDA
+			cp.Generation = stagedGenID
+			next.IOSWDA = &cp
+			mutated = true
+		}
+	}
 
 	norm, err := next.Normalize()
 	if err != nil {
@@ -540,9 +951,59 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 
 	if mutated && !dry {
+		// Single atomic commit point under config.lock: write manifest.json
+		// ONLY while holding config.lock right before SaveConfig, with a
+		// strictly monotonic timestamp, so concurrent writers waiting for
+		// config.lock remain protected as in-progress staging dirs and can
+		// never be pruned before publishing. A crash before SaveConfig leaves
+		// the previous committed config and generation completely intact, and
+		// SaveConfig failure removes stagedGenDir before releasing the lock (S3-4).
+		if stagedGenID != "" && norm.IOSWDA != nil {
+			artsLocked := ios.InspectStagedWDABuildDir(stagedGenDir, stagedGenID, ios.WDALookupConfig{
+				AppleTeamID: norm.IOSWDA.AppleTeamID,
+				WDABundleID: norm.IOSWDA.WDABundleID,
+				Now:         env.Now(),
+			})
+			if !artsLocked.SimBuilt || (norm.IOSWDA.AppleTeamID != "" && !artsLocked.PhysicalBuilt) {
+				return registry.Result{}, envelope.New(
+					envelope.CodeResourceLocked,
+					"staged WDA build directory %s is no longer intact before publish; retry",
+					stagedGenID,
+				)
+			}
+			ts, terr := ios.NextWDAGenerationTimestamp(stateDir, norm.IOSWDA.WDAVersion, env.Now())
+			if terr != nil {
+				return registry.Result{}, terr
+			}
+			manifest := ios.WDAGenerationManifest{
+				Generation:        stagedGenID,
+				WDAVersion:        norm.IOSWDA.WDAVersion,
+				SimBuilt:          true,
+				PhysicalBuilt:     norm.IOSWDA.AppleTeamID != "",
+				AppleTeamID:       norm.IOSWDA.AppleTeamID,
+				WDABundleID:       norm.IOSWDA.WDABundleID,
+				RunnerBundleID:    ios.RunnerBundleID(norm.IOSWDA.WDABundleID, false),
+				CompletedUnixNano: ts,
+				RequireConfigPin:  true,
+			}
+			if norm.IOSWDA.AppleTeamID == "" {
+				manifest.RunnerBundleID = ""
+			}
+			if err := ios.WriteWDAGenerationManifest(stagedGenDir, manifest); err != nil {
+				return registry.Result{}, err
+			}
+		}
 		configChanged, err = lend.SaveConfig(stateDir, norm)
 		if err != nil {
+			if cleanupStagedGen && stagedGenDir != "" {
+				_ = os.RemoveAll(stagedGenDir)
+				cleanupStagedGen = false
+			}
 			return registry.Result{}, err
+		}
+		if stagedGenID != "" && norm.IOSWDA != nil {
+			cleanupStagedGen = false
+			ios.PruneOldWDAGenerations(stateDir, norm.IOSWDA.WDAVersion, []string{stagedGenID, prevCommittedGen}, 2)
 		}
 	}
 	if cfgLock != nil {
@@ -573,9 +1034,10 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 					Config:         norm.Redacted(),
 					KeepAwake:      norm.EffectiveKeepAwake(),
 					TURNConfigured: norm.HasTURN(),
-					Changed:        configChanged,
+					Changed:        configChanged || iosWDAChange,
 					DryRun:         dry,
 					ADB:            adbHealth,
+					IOSWDA:         iosWDAReport,
 					Applet: lendSetupApplet{
 						Supported:  true,
 						ErrorCode:  envelope.As(aerr).Code,
@@ -584,7 +1046,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 						Report:     &rep,
 					},
 				},
-				Incomplete: configChanged,
+				Incomplete: configChanged || iosWDAChange,
 			}, aerr
 		}
 		appletChanged = rep.Changed
@@ -597,7 +1059,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 
 	adbHealth := inspectLendADBHealth(context.Background(), env, stateDir, norm, autoRecorded)
 	var warnings []string
-	if dry && (configChanged || appletChanged) {
+	if dry && (configChanged || appletChanged || iosWDAChange) {
 		warnings = append(warnings, "dry run: nothing written")
 	}
 	if adbHealth.Error != "" {
@@ -616,10 +1078,11 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			Config:         norm.Redacted(),
 			KeepAwake:      norm.EffectiveKeepAwake(),
 			TURNConfigured: norm.HasTURN(),
-			Changed:        configChanged || appletChanged,
+			Changed:        configChanged || appletChanged || iosWDAChange,
 			DryRun:         dry,
 			ADB:            adbHealth,
 			Applet:         appletOut,
+			IOSWDA:         iosWDAReport,
 		},
 		Warnings: warnings,
 	}
@@ -702,15 +1165,33 @@ func lendIOSOpsFor(env *registry.Env) ios.Ops {
 	return ios.Runner{Environ: env.Environ()}
 }
 
-func discoverLendIOSDevices(ctx context.Context, env *registry.Env) ([]lend.DeviceOption, error) {
+func iosWDAConfigFromLend(stateDir string, cfg lend.Config) ioshost.WDAConfig {
+	appleTeamID := ""
+	if cfg.IOSWDA != nil {
+		appleTeamID = cfg.IOSWDA.AppleTeamID
+	}
+	return ioshost.WDAConfig{
+		StateDir:     stateDir,
+		Version:      cfg.IOSWDA.EffectiveWDAVersion(),
+		Generation:   cfg.IOSWDA.EffectiveGeneration(),
+		AppleTeamID:  appleTeamID,
+		BundleID:     cfg.IOSWDA.EffectiveWDABundleID(),
+		SimWDAPort:   cfg.IOSWDA.EffectiveSimWDAPort(),
+		SimMJPEGPort: cfg.IOSWDA.EffectiveSimMJPEGPort(),
+	}
+}
+
+func discoverLendIOSDevices(ctx context.Context, env *registry.Env, cfg lend.Config) ([]lend.DeviceOption, error) {
 	devSet, err := ios.ResolveDeviceSet("", env.Getenv, env.Home, env.Cwd)
 	if err != nil {
 		return nil, err
 	}
+	stateDir, _ := StateDir(env.Getenv, env.Home)
 	raw, err := (ioshost.Discoverer{
-		Client:    lendIOSClientFor(env),
-		DeviceSet: devSet,
-		Getenv:    env.Getenv,
+		Client:         lendIOSClientFor(env),
+		DeviceSet:      devSet,
+		Getenv:         env.Getenv,
+		WDAEligibility: ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, cfg)),
 	}).Discover(ctx)
 	if err != nil {
 		return nil, err
@@ -724,7 +1205,7 @@ func discoverLendIOSDevices(ctx context.Context, env *registry.Env) ([]lend.Devi
 
 func discoverLendDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
 	androidDevs, adbErr := discoverLendAndroidDevices(ctx, env, cfg, adbPort)
-	iosDevs, iosErr := discoverLendIOSDevices(ctx, env)
+	iosDevs, iosErr := discoverLendIOSDevices(ctx, env, cfg)
 	if adbErr != nil && iosErr != nil {
 		return nil, adbErr
 	}
@@ -876,6 +1357,20 @@ func textLendSetup(d any) string {
 		}
 	} else if !o.Applet.Supported {
 		fmt.Fprintf(&b, "  applet: unsupported (%s; next: %s)\n", o.Applet.ErrorCode, o.Applet.NextAction)
+	}
+	if o.IOSWDA != nil {
+		w := o.IOSWDA
+		switch {
+		case w.DryRun:
+			fmt.Fprintf(&b, "  ios_wda: dry-run (version=%s, source=%s, would_fetch=%v, would_build_sim=%v, would_build_physical=%v)\n",
+				w.Version, w.SourceMode, w.WouldFetch, w.WouldBuildSim, w.WouldBuildPhysical)
+		case w.Enabled:
+			fmt.Fprintf(&b, "  ios_wda: prepared (version=%s, source=%s, sim_built=%v, physical_built=%v)\n",
+				w.Version, w.SourceMode, w.SimBuilt, w.PhysicalBuilt)
+		default:
+			fmt.Fprintf(&b, "  ios_wda: configured (version=%s, sim_built=%v, physical_built=%v)\n",
+				w.Version, w.SimBuilt, w.PhysicalBuilt)
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -1034,6 +1529,21 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	ownerName := resolveApprover(env, "")
 	selfPID := mgr.Proc.SelfPID()
 
+	// Crash-restart reap: clean up any orphaned WDA runner left behind by a
+	// dead Provider process before serving new requests (row W4). Failed reaps
+	// park the affected slot as WDA cleanup_pending, while confirmed reaps
+	// retire matching WDA cleanup_pending markers under pool.lock (S3-6).
+	if _, serr := os.Stat(ios.WDARunnerJournalDir(stateDir)); serr == nil {
+		rctx, rcancel := context.WithTimeout(workerCtx, 5*time.Second)
+		reapRes := (ioshost.Driver{
+			Ops:      lendIOSOpsFor(env),
+			Getenv:   env.Getenv,
+			PIDAlive: mgr.Proc.Alive,
+		}).ReapOrphans(rctx, stateDir)
+		rcancel()
+		lend.ApplyOrphanReapResult(stateDir, reapRes, env.Now(), mgr.Proc.Alive, lock.DefaultTimeout)
+	}
+
 	var (
 		guiSess     *guiLendSession
 		onRIDLocked func(context.Context, string) (func(), error)
@@ -1103,12 +1613,19 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 
 	ownerSTUN := cfg.EffectiveSTUN()
 	turnURI, turnCred := ownerTURNProviderFor(cfg)
+	var onWDAStatus func(string)
+	if guiSess != nil {
+		onWDAStatus = guiSess.onWDAStatus
+	}
+	iosWDACfg := iosWDAConfigFromLend(stateDir, cfg)
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
 		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
 			tunnel.PlatformAndroid: androidhost.Driver{},
 			tunnel.PlatformIOS: ioshost.Driver{
-				Ops:    lendIOSOpsFor(env),
-				Getenv: env.Getenv,
+				Ops:      lendIOSOpsFor(env),
+				Getenv:   env.Getenv,
+				PIDAlive: mgr.Proc.Alive,
+				WDA:      iosWDACfg,
 			},
 		}},
 		StateDir:          stateDir,
@@ -1133,6 +1650,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		PIDAlive:         mgr.Proc.Alive,
 		OnRIDLocked:      onRIDLocked,
 		OnGrantActivated: onActivated,
+		OnWDAStatus:      onWDAStatus,
 	})
 	if guiSess != nil {
 		if openErr := guiSess.browserOpenErr(); openErr != nil && envelope.As(err).Code != envelope.CodeDeviceCodeExpired {

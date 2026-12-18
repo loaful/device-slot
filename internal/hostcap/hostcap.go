@@ -44,6 +44,27 @@ func ValidWDAEligibility(s WDAEligibility) bool {
 	}
 }
 
+// Closed post-Commit WDA live verification status enum (v1.0.0 spec §7).
+// WDAStatusReady is never emitted before post-Commit runner verification succeeds.
+const (
+	WDAStatusReady        = "ready"
+	WDAStatusRunnerFailed = "runner_failed"
+	WDAStatusNotLoopback  = "not_loopback"
+	WDAStatusUDIDMismatch = "udid_mismatch"
+	WDAStatusPortInUse    = "port_in_use"
+)
+
+// ValidWDAStatus reports whether s is in the closed post-Commit verification
+// status enum (v1.0.0 spec §7).
+func ValidWDAStatus(s string) bool {
+	switch s {
+	case WDAStatusReady, WDAStatusRunnerFailed, WDAStatusNotLoopback, WDAStatusUDIDMismatch, WDAStatusPortInUse:
+		return true
+	default:
+		return false
+	}
+}
+
 // DiscoveredDevice is one platform-neutral host device reported by a
 // Discoverer for the lend picker and pool.lock identity verification.
 type DiscoveredDevice struct {
@@ -84,9 +105,10 @@ type DeviceSpec struct {
 	ExpectedUpstreamTransportID uint64
 
 	// iOS device identity bindings re-verified inside pool.lock (spec §2.2).
-	DeviceSet    string // iOS simulator CoreSimulator --set path
-	CoreDeviceID string // iOS physical CoreDevice identifier
-	RequiresBoot bool   // true when a shutdown simulator must boot on Grant
+	DeviceSet      string         // iOS simulator CoreSimulator --set path
+	CoreDeviceID   string         // iOS physical CoreDevice identifier
+	RequiresBoot   bool           // true when a shutdown simulator must boot on Grant
+	WDAEligibility WDAEligibility // pre-Grant live WDA eligibility observed under pool.lock
 	// OnBootPhase optionally observes simulator boot progress phases.
 	OnBootPhase func(phase string)
 
@@ -143,6 +165,10 @@ type ServeSpec struct {
 	ScreenHandler tunnel.ScreenHostHandler
 	// OnCallerReleased runs when the authenticated Caller releases the lease.
 	OnCallerReleased func(tunnel.TerminalNotice)
+	// OnWDAStatus observes closed-enum post-Commit WDA verification status
+	// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use").
+	// Never called with "ready" before post-Commit verification succeeds.
+	OnWDAStatus func(status string)
 }
 
 // Session is the capability service running on one committed Session. Its
@@ -150,6 +176,31 @@ type ServeSpec struct {
 // left after the barrier and waits for every driver goroutine.
 type Session interface {
 	Close() error
+}
+
+// OrphanReapEntry describes one device's orphan-cleanup result (e.g. crashed
+// WDA runner journal) reported before slot reservation (S3-6).
+type OrphanReapEntry struct {
+	Serial     string
+	Platform   string
+	DeviceKind string
+	LeaseID    string
+	Fence      uint64
+	Detail     string
+}
+
+// OrphanReapResult summarizes confirmed reaps and unconfirmed failures from an
+// OrphanReaper pass.
+type OrphanReapResult struct {
+	Reaped []OrphanReapEntry
+	Failed []OrphanReapEntry
+}
+
+// OrphanReaper is optionally implemented by a Driver (and delegated by Router)
+// to reap crashed per-device host helpers before pool slot reservation so
+// confirmed cleanup can retire matching WDA cleanup_pending markers (S3-6).
+type OrphanReaper interface {
+	ReapOrphans(ctx context.Context, stateDir string) OrphanReapResult
 }
 
 // Driver opens device access and serves the granted capabilities.
@@ -195,4 +246,18 @@ func (r Router) Serve(dev Device, transport tunnel.LeaseLink, spec ServeSpec) (S
 		return nil, err
 	}
 	return drv.Serve(dev, transport, spec)
+}
+
+// ReapOrphans aggregates orphan-cleanup passes across every registered Driver
+// implementing OrphanReaper.
+func (r Router) ReapOrphans(ctx context.Context, stateDir string) OrphanReapResult {
+	var out OrphanReapResult
+	for _, drv := range r.Drivers {
+		if reaper, ok := drv.(OrphanReaper); ok && reaper != nil {
+			res := reaper.ReapOrphans(ctx, stateDir)
+			out.Reaped = append(out.Reaped, res.Reaped...)
+			out.Failed = append(out.Failed, res.Failed...)
+		}
+	}
+	return out
 }

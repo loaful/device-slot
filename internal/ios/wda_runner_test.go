@@ -1525,3 +1525,56 @@ exit 0
 		})
 	}
 }
+
+func TestTerminateWDARunnerAppSimulatorESRCHAndErrors(t *testing.T) {
+	t.Parallel()
+	target := Target{IsSimulator: true, UDID: "589C0CBE-9DBE-4537-8961-C899FAAAF66C", DeviceSet: t.TempDir()}
+
+	cases := []struct {
+		name     string
+		exitCode int
+		stderr   string
+		wantErr  bool
+	}{
+		{
+			name:     "already_stopped_esrch",
+			exitCode: 3,
+			stderr:   "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):\nThe operation couldn't be completed. No such process",
+			wantErr:  false,
+		},
+		{
+			name:     "simulator_already_shutdown",
+			exitCode: 149,
+			stderr:   "Unable to terminate app in current state: Shutdown",
+			wantErr:  false,
+		},
+		{
+			name:     "exit_3_without_esrch_still_fails",
+			exitCode: 3,
+			stderr:   "unexpected simctl transport error",
+			wantErr:  true,
+		},
+		{
+			name:     "exit_1_generic_failure",
+			exitCode: 1,
+			stderr:   "invalid device",
+			wantErr:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			xcrun := filepath.Join(t.TempDir(), "xcrun")
+			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %q >&2\nexit %d\n", tc.stderr, tc.exitCode)
+			if err := os.WriteFile(xcrun, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			err := (Runner{}).TerminateWDARunnerApp(context.Background(), xcrun, target, DefaultWDARunnerBundleID)
+			if tc.wantErr && err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("%s: expected nil, got %v", tc.name, err)
+			}
+		})
+	}
+}

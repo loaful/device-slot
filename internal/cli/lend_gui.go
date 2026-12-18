@@ -318,6 +318,15 @@ func (g *guiLendSession) onGrantActivated(info lend.ActiveLendInfo) {
 	}
 }
 
+func (g *guiLendSession) onWDAStatus(status string) {
+	g.mu.Lock()
+	srv := g.uiSrv
+	g.mu.Unlock()
+	if srv != nil {
+		srv.SetWDAStatus(status)
+	}
+}
+
 // lendLinkRefresh is how often the lend page's link telemetry is re-read.
 const lendLinkRefresh = time.Second
 

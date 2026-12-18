@@ -28,7 +28,10 @@ const (
 	// DefaultWDARunnerBundleID is upstream WebDriverAgent's default simulator runner bundle ID.
 	DefaultWDARunnerBundleID = "com.facebook.WebDriverAgentRunner.xctrunner"
 
-	defaultWDAStartupTimeout = 35 * time.Second
+	// DefaultWDAStartupTimeout bounds simulator/physical WDA launch, loopback
+	// verification, and /status identity binding when StartupTimeout is unset.
+	DefaultWDAStartupTimeout = 60 * time.Second
+	defaultWDAStartupTimeout = DefaultWDAStartupTimeout
 	wdaPollInterval          = 150 * time.Millisecond
 	pidKillWaitBudget        = 300 * time.Millisecond
 )
@@ -59,7 +62,56 @@ func (e *WDAFailureError) Error() string {
 	return "wda_unavailable(" + string(e.Reason) + "): " + e.Detail
 }
 
-// WDARunnerConfig configures one lease-owned WebDriverAgent runner process.
+// WDACleanupPendingError wraps a WDA startup/verification error when
+// terminating the launched runner or confirming in-device cleanup also failed,
+// signalling the host driver to park the slot as cleanup_pending (S3-6).
+type WDACleanupPendingError struct {
+	Cause      error
+	CleanupErr error
+}
+
+func (e *WDACleanupPendingError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Cause != nil && e.CleanupErr != nil {
+		return fmt.Sprintf("%v (cleanup unconfirmed: %v)", e.Cause, e.CleanupErr)
+	}
+	if e.CleanupErr != nil {
+		return fmt.Sprintf("WDA cleanup unconfirmed: %v", e.CleanupErr)
+	}
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return "WDA cleanup unconfirmed"
+}
+
+func (e *WDACleanupPendingError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return []error{e.Cause, e.CleanupErr}
+}
+
+// WDAReapRecord identifies one orphan WDA runner journal whose cleanup was
+// confirmed and removed by ReapOrphanWDARunnersDetailed (S3-6).
+type WDAReapRecord struct {
+	UDID        string
+	IsSimulator bool
+	LeaseID     string
+	Fence       uint64
+}
+
+// WDAReapFailure describes one orphan WDA runner journal whose cleanup could
+// not be confirmed during crash-restart reap (matrix row W4, S3-6).
+type WDAReapFailure struct {
+	UDID        string
+	IsSimulator bool
+	LeaseID     string
+	Fence       uint64
+	JournalPath string
+	Err         error
+}
 type WDARunnerConfig struct {
 	Target Target
 	// StateDir stores the non-secret crash-recovery runner journal under
@@ -154,6 +206,7 @@ type WDARunner struct {
 	abortOnce        sync.Once
 	abortErr         error
 	cleanupOnce      sync.Once
+	cleanupErr       error
 	physicalBgDone   chan struct{}
 	physicalBgErr    error
 }
@@ -221,8 +274,11 @@ func (r Runner) StartWDARunner(ctx context.Context, cfg WDARunnerConfig, probe W
 	}
 
 	failAndClean := func(err error) (*WDARunner, error) {
-		_ = h.Abort(envelope.CodeCapabilityUnsupported)
-		h.WaitCleanup()
+		abortErr := h.Abort(envelope.CodeCapabilityUnsupported)
+		cleanErr := h.WaitCleanup()
+		if unconfirmed := errors.Join(abortErr, cleanErr); unconfirmed != nil {
+			return nil, &WDACleanupPendingError{Cause: err, CleanupErr: unconfirmed}
+		}
 		return nil, err
 	}
 
@@ -394,10 +450,12 @@ func (h *WDARunner) Abort(reason envelope.Code) error {
 // WaitCleanup performs strictly post-barrier inert housekeeping (spec §§4.2, 5):
 // waits for the Gate barrier if stopped, terminates the in-device WDA runner
 // app via simctl/devicectl (zero WDA HTTP requests), removes per-lease config
-// files, and removes the crash-recovery journal entry.
-func (h *WDARunner) WaitCleanup() {
+// files, and removes the crash-recovery journal entry. Returns a non-nil error
+// (and retains the journal for retry) whenever cleanup cannot be confirmed so
+// the host driver can park the slot as cleanup_pending (S3-6).
+func (h *WDARunner) WaitCleanup() error {
 	if h == nil {
-		return
+		return nil
 	}
 	h.cleanupOnce.Do(func() {
 		if h.cfg.Gate != nil && h.cfg.Gate.Stopped() {
@@ -407,14 +465,20 @@ func (h *WDARunner) WaitCleanup() {
 		xcfg := h.xctestCfgPath
 		xrun := h.xctestRunCopy
 		jpath := h.journalPath
+		started := h.simLaunchStarted || h.runnerPID > 0 || jpath != ""
+		abortErr := h.abortErr
 		h.mu.Unlock()
 
 		// Belt-and-suspenders post-barrier in-device app termination (no WDA HTTP).
 		var termErr error
-		if h.cfg.XcrunPath != "" {
-			tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			termErr = h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
-			cancel()
+		if started {
+			if h.cfg.XcrunPath != "" {
+				tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				termErr = h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
+				cancel()
+			} else if !h.cfg.Target.IsSimulator {
+				termErr = envelope.New(envelope.CodeCleanupPending, "cannot confirm physical WDA runner termination without xcrun")
+			}
 		}
 		if xcfg != "" {
 			_ = os.Remove(xcfg)
@@ -422,12 +486,27 @@ func (h *WDARunner) WaitCleanup() {
 		if xrun != "" {
 			_ = os.Remove(xrun)
 		}
-		// Only remove the crash-recovery journal once in-device termination succeeded;
-		// if termination failed, retain it so ReapOrphanWDARunners can retry.
-		if jpath != "" && termErr == nil {
-			_ = os.Remove(jpath)
+		var rmErr error
+		// Only remove the crash-recovery journal once in-device termination and
+		// host-process abort succeeded; otherwise retain it (marking HostPID=0
+		// because this lease has ended) so ReapOrphanWDARunners can retry even
+		// from a long-lived process and the slot stays parked as cleanup_pending.
+		if jpath != "" {
+			if termErr == nil && abortErr == nil {
+				if err := os.Remove(jpath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rmErr = err
+				}
+			} else if raw, rerr := os.ReadFile(jpath); rerr == nil {
+				var rec WDARunnerJournal
+				if json.Unmarshal(raw, &rec) == nil {
+					rec.HostPID = 0
+					_ = h.writeJournal(rec)
+				}
+			}
 		}
+		h.cleanupErr = errors.Join(abortErr, termErr, rmErr)
 	})
+	return h.cleanupErr
 }
 
 // TerminateWDARunnerApp is the host-only post-barrier housekeeping helper that
@@ -442,9 +521,19 @@ func (r Runner) TerminateWDARunnerApp(ctx context.Context, xcrunPath string, tar
 	}
 	if target.IsSimulator {
 		var stderr bytes.Buffer
-		return runTracked(ctx, nil, xcrunPath, []string{
+		err := runTracked(ctx, nil, xcrunPath, []string{
 			"simctl", "--set", target.DeviceSet, "terminate", target.UDID, bundleID,
 		}, r.baseEnv(), nil, nil, &stderr)
+		if err != nil {
+			if simctlTerminateAlreadyStopped(err, stderr.String()) {
+				return nil
+			}
+			if detail := strings.TrimSpace(sanitize.Strip(stderr.String())); detail != "" {
+				return fmt.Errorf("simctl terminate: %w: %s", err, detail)
+			}
+			return err
+		}
+		return nil
 	}
 	// Physical device: resolve running WDA process PID via devicectl and
 	// strictly require explicit success outcome + explicit runningProcesses
@@ -1122,6 +1211,29 @@ func sanitizeJournalToken(s string) string {
 	return s
 }
 
+func simctlTerminateAlreadyStopped(err error, stderr string) bool {
+	if err == nil {
+		return true
+	}
+	low := strings.ToLower(stderr)
+	// A shutdown simulator cannot host a running WDA app process.
+	if strings.Contains(low, "current state: shutdown") {
+		return true
+	}
+	// CoreSimulator `simctl terminate` exits with status 3 (ESRCH) and
+	// "NSPOSIXErrorDomain, code=3" / "No such process" / "found nothing to terminate"
+	// when the runner process was already SIGKILLed inside the Owner Stop barrier.
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+		if strings.Contains(low, "no such process") ||
+			strings.Contains(low, "found nothing to terminate") ||
+			strings.Contains(low, "nsposixerrordomain, code=3") {
+			return true
+		}
+	}
+	return false
+}
+
 // ReapOrphanWDARunners scans <stateDir>/ios/wda-runners/*.json for runners
 // left behind by a crashed Provider process (dead host_pid), verifies runner
 // command identity before signalling (never killing an unrelated recycled PID),
@@ -1129,8 +1241,17 @@ func sanitizeJournalToken(s string) string {
 // checked in-device bundle termination for both simulator and physical targets
 // (S1-3), and deletes/counts the journal ONLY after cleanup is confirmed.
 func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath string, hostAlive func(pid int) bool) (reaped int, err error) {
+	recs, _, err := r.ReapOrphanWDARunnersDetailed(ctx, stateDir, xcrunPath, hostAlive)
+	return len(recs), err
+}
+
+// ReapOrphanWDARunnersDetailed performs orphan WDA runner reaping and returns
+// both confirmed reaped records (so matching WDA cleanup_pending markers can be
+// retired under pool.lock) and per-journal failure records (so affected slots
+// are parked as cleanup_pending) (S3-6).
+func (r Runner) ReapOrphanWDARunnersDetailed(ctx context.Context, stateDir, xcrunPath string, hostAlive func(pid int) bool) (reaped []WDAReapRecord, failures []WDAReapFailure, err error) {
 	if stateDir == "" {
-		return 0, nil
+		return nil, nil, nil
 	}
 	if hostAlive == nil {
 		hostAlive = pidAlive
@@ -1138,12 +1259,23 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 	dir := WDARunnerJournalDir(stateDir)
 	entries, rerr := os.ReadDir(dir)
 	if errors.Is(rerr, os.ErrNotExist) {
-		return 0, nil
+		return nil, nil, nil
 	}
 	if rerr != nil {
-		return 0, rerr
+		return nil, nil, rerr
 	}
 	var errs []error
+	recordFail := func(rec WDARunnerJournal, jpath string, ferr error) {
+		errs = append(errs, ferr)
+		failures = append(failures, WDAReapFailure{
+			UDID:        rec.UDID,
+			IsSimulator: rec.IsSimulator,
+			LeaseID:     rec.LeaseID,
+			Fence:       rec.Fence,
+			JournalPath: jpath,
+			Err:         ferr,
+		})
+	}
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 			continue
@@ -1176,18 +1308,18 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 				killProcessGroup(rec.RunnerPID)
 				waitPIDGone(rec.RunnerPID, pidKillWaitBudget)
 				if pidAlive(rec.RunnerPID) && !pidIsZombie(ctx, rec.RunnerPID) {
-					errs = append(errs, fmt.Errorf("orphan WDA runner pid %d survived SIGKILL", rec.RunnerPID))
+					recordFail(rec, p, fmt.Errorf("orphan WDA runner pid %d survived SIGKILL", rec.RunnerPID))
 					continue
 				}
 			}
 		} else if rec.Pending || rec.RunnerPID <= 1 {
 			if !rec.IsSimulator && rec.LeaseToken == "" {
-				errs = append(errs, fmt.Errorf("pending physical WDA journal %s missing lease_token to confirm host process cleanup", ent.Name()))
+				recordFail(rec, p, fmt.Errorf("pending physical WDA journal %s missing lease_token to confirm host process cleanup", ent.Name()))
 				continue
 			}
 			if rec.LeaseToken != "" {
 				if kerr := killHostPIDsByToken(ctx, rec.LeaseToken); kerr != nil {
-					errs = append(errs, fmt.Errorf("reap pending host WDA process %s: %w", ent.Name(), kerr))
+					recordFail(rec, p, fmt.Errorf("reap pending host WDA process %s: %w", ent.Name(), kerr))
 					continue
 				}
 			}
@@ -1196,7 +1328,7 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 		// 2. Confirm in-device WDA app termination before removing the journal (S1-3).
 		if rec.IsSimulator {
 			if rec.Pending && xcrunPath == "" {
-				errs = append(errs, fmt.Errorf("pending simulator WDA journal %s requires xcrun for cleanup", ent.Name()))
+				recordFail(rec, p, fmt.Errorf("pending simulator WDA journal %s requires xcrun for cleanup", ent.Name()))
 				continue
 			}
 			if xcrunPath != "" && rec.DeviceSet != "" && rec.UDID != "" && IsWDABundleID(rec.BundleID) {
@@ -1208,13 +1340,13 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 				}, rec.BundleID)
 				cancel()
 				if terr != nil {
-					errs = append(errs, fmt.Errorf("terminate orphan simulator WDA %s: %w", ent.Name(), terr))
+					recordFail(rec, p, fmt.Errorf("terminate orphan simulator WDA %s: %w", ent.Name(), terr))
 					continue
 				}
 			}
 		} else {
 			if xcrunPath == "" || rec.CoreDeviceID == "" || !IsWDABundleID(rec.BundleID) {
-				errs = append(errs, fmt.Errorf("physical WDA journal %s cannot confirm in-device cleanup without xcrun/CoreDeviceID", ent.Name()))
+				recordFail(rec, p, fmt.Errorf("physical WDA journal %s cannot confirm in-device cleanup without xcrun/CoreDeviceID", ent.Name()))
 				continue
 			}
 			tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1225,18 +1357,23 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 			}, rec.BundleID)
 			cancel()
 			if terr != nil {
-				errs = append(errs, fmt.Errorf("terminate orphan physical WDA %s: %w", ent.Name(), terr))
+				recordFail(rec, p, fmt.Errorf("terminate orphan physical WDA %s: %w", ent.Name(), terr))
 				continue
 			}
 		}
 
 		if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			errs = append(errs, rmErr)
+			recordFail(rec, p, rmErr)
 			continue
 		}
-		reaped++
+		reaped = append(reaped, WDAReapRecord{
+			UDID:        rec.UDID,
+			IsSimulator: rec.IsSimulator,
+			LeaseID:     rec.LeaseID,
+			Fence:       rec.Fence,
+		})
 	}
-	return reaped, errors.Join(errs...)
+	return reaped, failures, errors.Join(errs...)
 }
 
 type procMatch struct {
