@@ -13,6 +13,14 @@
     "rootDir": ".",
     "sourceMap": true
   },
-  "include": ["src/wire.ts", "src/types.ts", "src/shell.ts", "test/**/*.ts"],
-  "exclude": ["node_modules", "dist", "src/consumer.ts"]
+  "include": [
+    "src/wire.ts",
+    "src/types.ts",
+    "src/shell.ts",
+    "src/lend/types.ts",
+    "src/lend/copy.ts",
+    "src/lend/format.ts",
+    "test/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "src/consumer.ts", "src/lend/app.ts"]
 }

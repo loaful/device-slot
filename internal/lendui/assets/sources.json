@@ -1,0 +1,21 @@
+{
+  "generator": "tests/screen-browser/scripts/build-embed.mjs",
+  "inputs": {
+    "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
+    "tests/screen-browser/package.json": "17d568aa462846b8b2344df4990e4099d8fe670a0a251736dcf1b69820acde5c",
+    "tests/screen-browser/scripts/build-embed.mjs": "8abef85ead70b68ba916cb36bce66c7dc2add84b319c5957f3df83427329a73c",
+    "tests/screen-browser/src/lend/app.css": "416ca9c10a3d5f0de9550f02b309d6b98c88a9ddc0b6a93e61f28bdc68741692",
+    "tests/screen-browser/src/lend/app.ts": "dd68e8878dc92d605790e0510a314cde1c34328ea0bae7f06fcfc3fb1af5d9ca",
+    "tests/screen-browser/src/lend/copy.ts": "8e05c65a6526d5cb586ed2c3f1613a754e9f5182997f90cda0d6442a67da6cc1",
+    "tests/screen-browser/src/lend/format.ts": "62e096d92742eaa2beb9d5a70459040ddf2a8d5069c6daab785f5ebad16dab90",
+    "tests/screen-browser/src/lend/index.html": "1a00a654338699bdfef269f40fcd3423f3a1cee9ebd7a83a6ba5b0f8ba53e032",
+    "tests/screen-browser/src/lend/types.ts": "112957d5deb9a3e59bfe1f6f47c93b7c8b2e95d358e6ac0c4b01c3255ff54c6c",
+    "tests/screen-browser/src/ui/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c"
+  },
+  "outputs": {
+    "internal/lendui/assets/app.css": "416ca9c10a3d5f0de9550f02b309d6b98c88a9ddc0b6a93e61f28bdc68741692",
+    "internal/lendui/assets/app.js": "2358b9c69729e56899b65e6b171ac0ad9ec9dd703c466807e324e8a88f6c930c",
+    "internal/lendui/assets/index.html": "1a00a654338699bdfef269f40fcd3423f3a1cee9ebd7a83a6ba5b0f8ba53e032",
+    "internal/lendui/assets/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c"
+  }
+}

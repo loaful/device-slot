@@ -48,6 +48,9 @@ var embeddedAppJS []byte
 //go:embed assets/app.css
 var embeddedAppCSS []byte
 
+//go:embed assets/tokens.css
+var embeddedTokensCSS []byte
+
 const (
 	// WSSubprotocol is the only WebSocket subprotocol the bridge negotiates.
 	WSSubprotocol = "device-slot-screen.v2"
@@ -361,6 +364,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		serveStatic(w, r, "application/javascript; charset=utf-8", embeddedAppJS)
 	case "/app.css":
 		serveStatic(w, r, "text/css; charset=utf-8", embeddedAppCSS)
+	case "/tokens.css":
+		serveStatic(w, r, "text/css; charset=utf-8", embeddedTokensCSS)
 	case "/api/session":
 		s.handleSession(w, r)
 	case "/api/state":

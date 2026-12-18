@@ -178,6 +178,7 @@ func TestLendUISecurityBoundaryFakeBrowser(t *testing.T) {
 		{"/", "text/html"},
 		{"/app.js", "application/javascript"},
 		{"/app.css", "text/css"},
+		{"/tokens.css", "text/css"},
 	} {
 		resp, err := client.Get(srv.Origin() + tc.path)
 		if err != nil {
@@ -211,17 +212,25 @@ func TestLendUISecurityBoundaryFakeBrowser(t *testing.T) {
 			}
 		}
 		if tc.path == "/app.css" {
-			if !strings.Contains(text, "color-scheme: light") {
-				t.Fatalf("app.css missing explicit light-only color-scheme")
-			}
-			if strings.Contains(text, "prefers-color-scheme: dark") || strings.Contains(text, "prefers-color-scheme:dark") {
-				t.Fatalf("app.css must remain light-only without dark media query")
+			if !strings.Contains(text, "color-scheme: light dark") {
+				t.Fatalf("app.css missing color-scheme: light dark")
 			}
 			if strings.Contains(text, "transition: all") {
 				t.Fatalf("app.css must not use transition: all")
 			}
 			if !strings.Contains(text, "prefers-reduced-motion: reduce") {
 				t.Fatalf("app.css must honor prefers-reduced-motion: reduce")
+			}
+		}
+		if tc.path == "/tokens.css" {
+			if !strings.Contains(text, "color-scheme: light dark") {
+				t.Fatalf("tokens.css missing color-scheme: light dark")
+			}
+			if !strings.Contains(text, "prefers-color-scheme: light") || !strings.Contains(text, `data-theme="dark"`) {
+				t.Fatalf("tokens.css missing light/darkroom theme selectors")
+			}
+			if strings.Contains(text, "—") {
+				t.Fatalf("tokens.css contains em-dash")
 			}
 		}
 	}
@@ -2402,57 +2411,6 @@ func TestLendUIAllFourRightsCopyAndSubsetEnforcement(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestEmbeddedAssetsMatchSources(t *testing.T) {
-	srv, err := lendui.Start(lendui.Config{
-		Prompt: lend.ConsentPrompt{
-			RID:               "0123456789abcdef0123456789abcdef",
-			Broker:            "https://broker.example/slot",
-			CallerFingerprint: "0123456789abcdef",
-			CallerLabel:       "[UNVERIFIED REMOTE CALLER]",
-			RequestedRights:   lend.RightsView,
-			RequestedTTL:      5 * time.Minute,
-			MaxGrantTTL:       5 * time.Minute,
-			OfferExpiresAt:    time.Date(2026, 12, 8, 12, 5, 0, 0, time.UTC),
-		},
-		Now: func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-
-	client := &http.Client{Timeout: 3 * time.Second}
-	cases := []struct {
-		urlPath  string
-		filePath string
-	}{
-		{"/", "assets/index.html"},
-		{"/app.js", "assets/app.js"},
-		{"/app.css", "assets/app.css"},
-	}
-	for _, tc := range cases {
-		want, err := os.ReadFile(tc.filePath)
-		if err != nil {
-			t.Fatalf("read %s: %v", tc.filePath, err)
-		}
-		resp, err := client.Get(srv.Origin() + tc.urlPath)
-		if err != nil {
-			t.Fatalf("GET %s: %v", tc.urlPath, err)
-		}
-		got, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			t.Fatalf("read body %s: %v", tc.urlPath, err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s status=%d", tc.urlPath, resp.StatusCode)
-		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("embedded assets/bundle.gz drifted from %s (got %d bytes, want %d bytes)", tc.filePath, len(got), len(want))
-		}
 	}
 }
 

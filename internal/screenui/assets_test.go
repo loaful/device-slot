@@ -29,6 +29,7 @@ var requiredManifestInputs = []string{
 	"tests/screen-browser/src/wire.ts",
 	"tests/screen-browser/src/ui/index.html",
 	"tests/screen-browser/src/ui/app.css",
+	"tests/screen-browser/src/ui/tokens.css",
 	"tests/screen-browser/package.json",
 	"tests/screen-browser/package-lock.json",
 	"tests/screen-browser/scripts/build-embed.mjs",
@@ -38,6 +39,7 @@ var embeddedByOutput = map[string][]byte{
 	"internal/screenui/assets/app.js":     embeddedAppJS,
 	"internal/screenui/assets/index.html": embeddedIndexHTML,
 	"internal/screenui/assets/app.css":    embeddedAppCSS,
+	"internal/screenui/assets/tokens.css": embeddedTokensCSS,
 }
 
 func sha256Hex(b []byte) string {
