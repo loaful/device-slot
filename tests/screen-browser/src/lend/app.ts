@@ -1641,10 +1641,12 @@ function wireActions(): void {
         keep_awake: Boolean(kaInput && kaInput.checked),
       })
         .then((st) => {
+          if (busyAction === "stop") return;
           if (busyAction === "grant") busyAction = "";
           renderState(st, true);
         })
         .catch((err: ApiError) => {
+          if (busyAction === "stop") return;
           if (err && err.state && err.state.phase === "ended") {
             if (busyAction === "grant") busyAction = "";
             renderState(err.state, true);
@@ -1675,9 +1677,9 @@ function wireActions(): void {
   function doStop(): void {
     if (
       authLost ||
-      busyAction !== "" ||
+      busyAction === "stop" ||
       !currentState ||
-      (currentState.phase !== "active" && currentState.phase !== "granting")
+      (currentState.phase !== "active" && currentState.phase !== "granting" && busyAction !== "grant")
     ) {
       return;
     }

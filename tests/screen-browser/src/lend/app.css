@@ -311,11 +311,9 @@ body {
 @keyframes stage-in {
   from {
     opacity: 0;
-    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
@@ -522,6 +520,10 @@ code {
   border-bottom: 0;
 }
 
+#meta-rights {
+  min-height: 3.25rem;
+}
+
 .active-meta {
   grid-template-columns: minmax(8rem, 10rem) minmax(0, 1fr);
 }
@@ -619,7 +621,11 @@ code {
 .sr-live {
   font-size: var(--text-xs);
   color: var(--text-muted);
-  min-height: 1.35em;
+  min-height: 1.5rem;
+  line-height: 1.5rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin-block-end: var(--space-2);
 }
 
@@ -673,6 +679,9 @@ code {
   position: absolute;
   top: -1.35rem;
   inset-inline-start: var(--space-1);
+  max-width: calc(100% - var(--space-2));
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 0.7rem;
   font-weight: 600;
   text-transform: uppercase;
@@ -815,7 +824,7 @@ code {
 
 /* Bottom Decision Dock */
 .decision-dock {
-  margin-block-start: auto;
+  margin-block-start: var(--space-4);
   padding-block-start: var(--space-4);
   border-top: 1px solid var(--border-hairline);
 }
@@ -863,7 +872,8 @@ code {
   line-height: 1.45;
 }
 
-/* Reserved consent container: quiet neutral by default, soft amber tint on virtual-device warning */
+/* Reserved consent container: quiet neutral by default, soft amber tint on virtual-device warning.
+ * Reserved min-height absorbs the virtual-device loopback notice so switching devices causes 0 CLS. */
 .consent-box {
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-inner);
@@ -873,7 +883,7 @@ code {
   font-size: var(--text-xs);
   line-height: 1.55;
   margin-block-end: var(--space-3);
-  min-height: 5rem;
+  min-height: 6.75rem;
 }
 
 .consent-box[data-virtual-warn="true"] {
@@ -955,6 +965,7 @@ code {
 }
 
 .btn-compact {
+  min-width: min(6.5rem, 100%);
   min-height: var(--target-min);
   padding: var(--space-1) var(--space-3);
   font-size: var(--text-xs);
@@ -1012,6 +1023,7 @@ code {
 }
 
 .btn-stop-hero {
+  min-width: min(10.5rem, 100%);
   min-height: max(2.75rem, var(--target-min));
   padding-inline: var(--space-5);
   font-size: var(--text-body);
@@ -1125,6 +1137,7 @@ code {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+  min-height: 2rem;
   margin-block-end: var(--space-4);
 }
 
@@ -1261,16 +1274,35 @@ summary:focus-visible {
 
 @media (max-width: 600px) {
   .topbar-inner {
-    padding: var(--space-2) var(--space-4);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--space-2) var(--space-3);
+    gap: var(--space-2);
+  }
+  .phase-rail {
+    flex: 1 0 100%;
+    max-width: 100%;
   }
   .stage {
-    padding: var(--space-4);
+    padding: var(--space-3);
   }
   .dossier-pane,
   .decision-pane,
   .centered-sheet,
   .active-sheet {
-    padding: var(--space-4);
+    padding: var(--space-3);
+  }
+  .actions-secondary {
+    grid-template-columns: repeat(auto-fit, minmax(min(7rem, 100%), 1fr));
+  }
+  .lang-switch {
+    max-width: 100%;
+  }
+  .filter-chip {
+    white-space: normal;
+    max-width: 100%;
   }
   .stepper {
     display: grid;

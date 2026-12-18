@@ -2423,9 +2423,11 @@
           ttl_sec: currentState.effective_ttl_sec,
           keep_awake: Boolean(kaInput && kaInput.checked)
         }).then((st) => {
+          if (busyAction === "stop") return;
           if (busyAction === "grant") busyAction = "";
           renderState(st, true);
         }).catch((err) => {
+          if (busyAction === "stop") return;
           if (err && err.state && err.state.phase === "ended") {
             if (busyAction === "grant") busyAction = "";
             renderState(err.state, true);
@@ -2452,7 +2454,7 @@
       });
     }
     function doStop() {
-      if (authLost || busyAction !== "" || !currentState || currentState.phase !== "active" && currentState.phase !== "granting") {
+      if (authLost || busyAction === "stop" || !currentState || currentState.phase !== "active" && currentState.phase !== "granting" && busyAction !== "grant") {
         return;
       }
       busyAction = "stop";

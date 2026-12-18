@@ -252,11 +252,17 @@ func TestLendUIPageHarness(t *testing.T) {
 		}
 		printEv("DS_LEND_EVENT=" + string(dec.Selection.Action))
 		if dec.Selection.Action == lend.ActionGrant {
+			if mode == "scripted" {
+				// Let Playwright observe the granting phase briefly before active.
+				time.Sleep(150 * time.Millisecond)
+			}
 			nowGrant := time.Now().UTC()
 			ka := lendui.KeepAwakeOff
 			if dec.KeepAwake {
 				ka = lendui.KeepAwakeActive
 			}
+			linkMu := &sync.Mutex{}
+			curLink := lend.LinkStatus{State: "live", Path: string(tunnel.PathDirectLAN), Epoch: 1, RTTMs: 5}
 			srv.SetActive(lend.ActiveLendInfo{
 				LeaseID:    "sl-harness-1",
 				Platform:   dec.Selection.Platform,
@@ -269,11 +275,24 @@ func TestLendUIPageHarness(t *testing.T) {
 				StartedAt:  nowGrant,
 				ExpiresAt:  nowGrant.Add(15 * time.Minute),
 				Link: func() lend.LinkStatus {
-					return lend.LinkStatus{State: "live", Path: string(tunnel.PathDirectLAN), Epoch: 1, RTTMs: 5}
+					linkMu.Lock()
+					defer linkMu.Unlock()
+					return curLink
 				},
 			}, ka)
 			if dec.Selection.Platform == tunnel.PlatformIOS {
 				srv.SetWDAStatus(hostcap.WDAStatusReady)
+			}
+			if mode == "scripted" {
+				// Exercise degraded state update (reconnecting link) without shifting primary controls.
+				go func() {
+					time.Sleep(250 * time.Millisecond)
+					linkMu.Lock()
+					curLink = lend.LinkStatus{State: "reconnecting", Path: string(tunnel.PathRelay), Epoch: 2, RTTMs: 92, Reconnects: 1, Switches: 1}
+					linkMu.Unlock()
+					srv.RefreshLink()
+					srv.SetWDAStatus(hostcap.WDAStatusRunnerFailed)
+				}()
 			}
 		}
 	}()

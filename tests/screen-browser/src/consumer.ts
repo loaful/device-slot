@@ -1419,9 +1419,20 @@ class ScreenShell {
   #diagLinkRow: HTMLElement | null;
   #lastCarrier: string | undefined;
   #release: HTMLButtonElement;
+  #releaseLabel: HTMLElement | null;
+  #stageOverlay: HTMLElement | null;
+  #overlayTitle: HTMLElement | null;
+  #overlayDetail: HTMLElement | null;
+  #navGroup: HTMLElement | null;
+  #hwGroup: HTMLElement | null;
+  #textGroup: HTMLElement | null;
+  #textDrawerToggle: HTMLButtonElement | null;
+  #powerKeyLabel: HTMLElement | null;
   #textInput: HTMLInputElement;
   #notice: HTMLElement;
   #controls: Array<HTMLButtonElement | HTMLInputElement>;
+  #keyButtons: HTMLButtonElement[];
+  #iosDrawerOpen = false;
   #lease: LeaseStateView | null = null;
   #pending: PendingStateView | null = null;
   #pollIntervalMs = STATE_POLL_MS;
@@ -1462,11 +1473,31 @@ class ScreenShell {
     this.#diagLink = document.getElementById("diag-link");
     this.#diagLinkRow = document.getElementById("diag-link-row");
     this.#release = byId<HTMLButtonElement>("release-btn");
+    this.#releaseLabel = document.getElementById("release-label");
+    this.#stageOverlay = document.getElementById("stage-overlay");
+    this.#overlayTitle = document.getElementById("overlay-title");
+    this.#overlayDetail = document.getElementById("overlay-detail");
+    this.#navGroup = document.getElementById("nav-group");
+    this.#hwGroup = document.getElementById("hw-group");
+    this.#textGroup = document.getElementById("text-group");
+    this.#textDrawerToggle = document.getElementById("text-drawer-toggle") as HTMLButtonElement | null;
+    this.#powerKeyLabel = document.getElementById("power-key-label");
     this.#textInput = byId<HTMLInputElement>("text-input");
     this.#notice = byId("notice");
     this.#controls = Array.from(document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(".ctl"));
+    this.#keyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"));
 
-    for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"))) {
+    if (this.#textDrawerToggle) {
+      this.#textDrawerToggle.addEventListener("click", () => {
+        this.#iosDrawerOpen = !this.#iosDrawerOpen;
+        this.render();
+        if (this.#iosDrawerOpen && !this.#textInput.disabled) {
+          this.#textInput.focus({ preventScroll: true });
+        }
+      });
+    }
+
+    for (const btn of this.#keyButtons) {
       const keycode = Number(btn.dataset.keycode);
       btn.addEventListener("click", () => {
         if (consumer.hello()?.platform === "ios") {
@@ -1612,14 +1643,18 @@ class ScreenShell {
   #fit(): void {
     const hello = this.#consumer.hello();
     if (!hello) return;
-    const key = `${hello.epoch}:${hello.width}x${hello.height}`;
+    const cs = getComputedStyle(this.#stage);
+    const padX = (Number.parseFloat(cs.paddingLeft) || 0) + (Number.parseFloat(cs.paddingRight) || 0);
+    const padY = (Number.parseFloat(cs.paddingTop) || 0) + (Number.parseFloat(cs.paddingBottom) || 0);
+    const availW = Math.max(1, this.#stage.clientWidth - padX);
+    const availH = Math.max(1, this.#stage.clientHeight - padY);
+    const key = `${hello.epoch}:${hello.width}x${hello.height}:${Math.round(availW)}x${Math.round(availH)}`;
     if (key === this.#fitKey) return;
     const orientation = hello.width > hello.height ? "landscape" : "portrait";
     if (this.#app.dataset.orientation !== orientation) {
-      // The grid changes shape with orientation; lay it out before measuring.
       this.#app.dataset.orientation = orientation;
     }
-    const fit = fitScreen(hello.width, hello.height, this.#stage.clientWidth, this.#stage.clientHeight);
+    const fit = fitScreen(hello.width, hello.height, availW, availH);
     this.#consumer.setDisplaySize(fit.width, fit.height);
     this.#fitKey = key;
   }
@@ -1679,6 +1714,7 @@ class ScreenShell {
             : "connecting";
     this.#app.dataset.rights = rights;
     this.#app.dataset.phase = phase;
+    this.#app.dataset.platform = hello?.platform ?? "";
     this.#conn.textContent =
       phase === "live"
         ? "Live"
@@ -1704,16 +1740,105 @@ class ScreenShell {
         : "";
     this.#rights.textContent = rights === "view" ? "View only" : rights;
     this.#rights.classList.toggle("view", rights === "view");
-    const isIOS = hello?.platform === "ios";
-    for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"))) {
-      const kc = Number(btn.dataset.keycode);
-      btn.hidden = isIOS && (kc === AndroidKey.BACK || kc === AndroidKey.APP_SWITCH);
+
+    // In-stage overlays (spec §9.3): zero stage box change across all states.
+    if (this.#stageOverlay && this.#overlayTitle && this.#overlayDetail) {
+      let overlayKind: "none" | "waiting" | "connecting" | "booting" | "switching" | "reconnecting" | "ended" = "none";
+      let title = "";
+      let detail = "";
+      if (phase === "ended") {
+        overlayKind = "ended";
+        title = this.#released ? "Lease released" : "Session ended";
+        detail = this.#released
+          ? "You can close this tab."
+          : st.end
+            ? `${st.end.code}${st.end.message ? ` · ${st.end.message}` : ""}`
+            : "Stream disconnected.";
+      } else if (phase === "booting") {
+        overlayKind = "booting";
+        title = "Booting device…";
+        detail = st.carrierStatus?.boot_phase
+          ? `Phase: ${st.carrierStatus.boot_phase}`
+          : "Preparing live stream";
+      } else if (phase === "switching") {
+        overlayKind = "switching";
+        title = "Switching path…";
+        detail = st.carrierStatus?.path ? `Target: ${st.carrierStatus.path}` : "";
+      } else if (phase === "reconnecting") {
+        overlayKind = "reconnecting";
+        title = "Reconnecting…";
+        detail = st.carrierStatus?.reason ? `Holding last frame (${st.carrierStatus.reason})` : "Holding last frame";
+      } else if (waitingGrant) {
+        overlayKind = "waiting";
+        title = "Waiting for device owner";
+        detail = this.#pending?.caller_fingerprint
+          ? `Fingerprint ${this.#pending.caller_fingerprint}`
+          : "Live preview starts automatically when they click Grant.";
+      } else if (phase === "connecting") {
+        overlayKind = "connecting";
+        title = "Connecting…";
+        detail = "";
+      }
+      this.#stageOverlay.dataset.overlay = overlayKind;
+      if (this.#overlayTitle.textContent !== title) this.#overlayTitle.textContent = title;
+      if (this.#overlayDetail.textContent !== detail) this.#overlayDetail.textContent = detail;
     }
+
+    // Platform-adaptive hardware bar driven by Hello.platform and Hello.input list.
+    const isIOS = hello?.platform === "ios";
+    const allowedOps = Array.isArray(hello?.input) && hello.input.length > 0 ? new Set(hello.input) : null;
+    for (const btn of this.#keyButtons) {
+      const kc = Number(btn.dataset.keycode);
+      if (isIOS) {
+        const iosOp = btn.dataset.iosOp ?? "";
+        const supported = iosOp !== "" && (!allowedOps || allowedOps.has(iosOp));
+        btn.hidden = !supported;
+        if (kc === AndroidKey.POWER) btn.title = "Lock";
+      } else {
+        const andOp = btn.dataset.androidOp ?? "key";
+        const supported =
+          !allowedOps ||
+          allowedOps.has(andOp) ||
+          (andOp === "back_or_screen_on" && allowedOps.has("key"));
+        btn.hidden = !supported;
+        if (kc === AndroidKey.POWER) btn.title = "Power";
+      }
+    }
+    if (this.#powerKeyLabel) {
+      this.#powerKeyLabel.textContent = isIOS ? "Lock" : "Power";
+    }
+    if (this.#navGroup) {
+      const anyNav = this.#keyButtons.some(
+        (b) => !b.hidden && this.#navGroup!.contains(b),
+      );
+      this.#navGroup.hidden = !anyNav;
+    }
+    if (this.#hwGroup) {
+      const anyHw = this.#keyButtons.some(
+        (b) => !b.hidden && this.#hwGroup!.contains(b),
+      );
+      this.#hwGroup.hidden = !anyHw;
+    }
+    const textAllowed = !allowedOps || allowedOps.has("text");
+    if (this.#textGroup) {
+      this.#textGroup.hidden = !textAllowed;
+      this.#textGroup.dataset.drawerOpen = this.#iosDrawerOpen ? "true" : "false";
+    }
+    if (this.#textDrawerToggle) {
+      this.#textDrawerToggle.hidden = !isIOS || !textAllowed;
+      this.#textDrawerToggle.setAttribute("aria-expanded", this.#iosDrawerOpen ? "true" : "false");
+    }
+
     const canInput = phase === "live" && this.#consumer.canInput();
     for (const el of this.#controls) el.disabled = !canInput;
     this.#release.hidden = !this.#lease?.release && !this.#released;
     this.#release.disabled = this.#released || this.#releasing || !this.#lease?.release;
-    this.#release.textContent = this.#released ? "Released" : this.#releasing ? "Releasing…" : "Release lease";
+    const releaseText = this.#released ? "Released" : this.#releasing ? "Releasing…" : "Release lease";
+    if (this.#releaseLabel) {
+      if (this.#releaseLabel.textContent !== releaseText) this.#releaseLabel.textContent = releaseText;
+    } else if (this.#release.textContent !== releaseText) {
+      this.#release.textContent = releaseText;
+    }
     this.#renderCountdown();
     const linkText = this.#released ? "" : formatLinkState(this.#lease?.link);
     if (this.#linkState.textContent !== linkText) this.#linkState.textContent = linkText;
@@ -1731,10 +1856,14 @@ class ScreenShell {
     this.#fit();
     const ack = st.lastInputAck;
     const ackNote = ack && !ack.ok ? `Last input refused: ${ack.code ?? "error"} ${ack.message ?? ""}`.trim() : "";
-    const endNote = st.end && !this.#released ? `Screen session ended (${st.end.code})${st.end.message ? `: ${st.end.message}` : ""}` : "";
-    const waitingNote = waitingGrant
-      ? "Share the lend link with the phone owner. Live preview starts automatically when they click Grant."
-      : "";
+    const endNote =
+      !this.#stageOverlay && st.end && !this.#released
+        ? `Screen session ended (${st.end.code})${st.end.message ? `: ${st.end.message}` : ""}`
+        : "";
+    const waitingNote =
+      waitingGrant && phase !== "booting"
+        ? "Share the lend link with the device owner. Live preview starts automatically when they click Grant."
+        : "";
     const leaseNote = this.#released ? "" : (this.#lease?.note ?? "");
     const text = [this.#message, endNote, ackNote, waitingNote, leaseNote].filter((s) => s !== "").join("\n");
     if (this.#notice.textContent !== text) this.#notice.textContent = text;
