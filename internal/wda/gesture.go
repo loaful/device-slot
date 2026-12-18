@@ -254,6 +254,7 @@ type InputQueue struct {
 }
 
 type queuedWork struct {
+	ctx  context.Context
 	fn   func(context.Context) error
 	resp chan error
 }
@@ -309,7 +310,24 @@ func (q *InputQueue) run(ctx context.Context) {
 		}
 		q.mu.Unlock()
 
-		err := item.fn(ctx)
+		if item.ctx != nil && item.ctx.Err() != nil {
+			item.resp <- envelope.New(envelope.CodeSuperseded, "input attachment retired")
+			continue
+		}
+		execCtx := ctx
+		var cancel context.CancelFunc
+		var stopQ func() bool
+		if item.ctx != nil {
+			execCtx, cancel = context.WithCancel(item.ctx)
+			stopQ = context.AfterFunc(ctx, cancel)
+		}
+		err := item.fn(execCtx)
+		if stopQ != nil {
+			stopQ()
+		}
+		if cancel != nil {
+			cancel()
+		}
 		item.resp <- err
 	}
 }
@@ -317,7 +335,18 @@ func (q *InputQueue) run(ctx context.Context) {
 // SubmitGesture enqueues a pointer gesture into the latest-gesture slot.
 // Any earlier queued-but-unsent pointer gesture is superseded immediately.
 func (q *InputQueue) SubmitGesture(fn func(context.Context) error) <-chan error {
+	return q.SubmitGestureCtx(nil, fn)
+}
+
+// SubmitGestureCtx enqueues a pointer gesture bound to workCtx. If workCtx is
+// already canceled before execution starts, fn is never called; if canceled
+// while fn is running, the context passed to fn is canceled immediately.
+func (q *InputQueue) SubmitGestureCtx(workCtx context.Context, fn func(context.Context) error) <-chan error {
 	ch := make(chan error, 1)
+	if workCtx != nil && workCtx.Err() != nil {
+		ch <- envelope.New(envelope.CodeSuperseded, "input attachment retired")
+		return ch
+	}
 	q.mu.Lock()
 	if q.closed {
 		err := q.closeErr
@@ -332,7 +361,7 @@ func (q *InputQueue) SubmitGesture(fn func(context.Context) error) <-chan error 
 	if q.pending != nil {
 		superseded = q.pending
 	}
-	q.pending = &queuedWork{fn: fn, resp: ch}
+	q.pending = &queuedWork{ctx: workCtx, fn: fn, resp: ch}
 	q.cond.Signal()
 	q.mu.Unlock()
 
@@ -345,7 +374,16 @@ func (q *InputQueue) SubmitGesture(fn func(context.Context) error) <-chan error 
 // SubmitDiscrete enqueues a discrete non-pointer input (pressButton, lock,
 // unlock, keys) in FIFO order.
 func (q *InputQueue) SubmitDiscrete(fn func(context.Context) error) <-chan error {
+	return q.SubmitDiscreteCtx(nil, fn)
+}
+
+// SubmitDiscreteCtx enqueues a discrete non-pointer input bound to workCtx.
+func (q *InputQueue) SubmitDiscreteCtx(workCtx context.Context, fn func(context.Context) error) <-chan error {
 	ch := make(chan error, 1)
+	if workCtx != nil && workCtx.Err() != nil {
+		ch <- envelope.New(envelope.CodeSuperseded, "input attachment retired")
+		return ch
+	}
 	q.mu.Lock()
 	if q.closed {
 		err := q.closeErr
@@ -361,10 +399,43 @@ func (q *InputQueue) SubmitDiscrete(fn func(context.Context) error) <-chan error
 		ch <- envelope.New(envelope.CodeResourceLocked, "WDA input queue full")
 		return ch
 	}
-	q.discrete = append(q.discrete, &queuedWork{fn: fn, resp: ch})
+	q.discrete = append(q.discrete, &queuedWork{ctx: workCtx, fn: fn, resp: ch})
 	q.cond.Signal()
 	q.mu.Unlock()
 	return ch
+}
+
+// DrainCancelled removes any queued-but-not-yet-started items whose workCtx has
+// been canceled and resolves their response channels with CodeSuperseded so
+// retired carrier attachments drop pending work immediately.
+func (q *InputQueue) DrainCancelled() {
+	if q == nil {
+		return
+	}
+	var dropped []*queuedWork
+	q.mu.Lock()
+	if q.pending != nil && q.pending.ctx != nil && q.pending.ctx.Err() != nil {
+		dropped = append(dropped, q.pending)
+		q.pending = nil
+	}
+	if len(q.discrete) > 0 {
+		kept := q.discrete[:0]
+		for _, item := range q.discrete {
+			if item.ctx != nil && item.ctx.Err() != nil {
+				dropped = append(dropped, item)
+			} else {
+				kept = append(kept, item)
+			}
+		}
+		for i := len(kept); i < len(q.discrete); i++ {
+			q.discrete[i] = nil
+		}
+		q.discrete = kept
+	}
+	q.mu.Unlock()
+	for _, item := range dropped {
+		item.resp <- envelope.New(envelope.CodeSuperseded, "input attachment retired")
+	}
 }
 
 // Close seals the queue, fails any queued items, and joins the worker goroutine.

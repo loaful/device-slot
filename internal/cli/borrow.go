@@ -183,10 +183,11 @@ func resolveBorrowControlSocket(stateDir, leaseID string) (string, error) {
 // borrow --hold control socket: the hold deadline and the screen.sock this
 // hold serves ("" without screen rights).
 type borrowControlStatus struct {
-	LeaseID      string `json:"lease_id"`
-	Serial       string `json:"serial"`
-	ExpiresUnix  int64  `json:"expires_unix"`
-	ScreenSocket string `json:"screen_socket,omitempty"`
+	LeaseID      string      `json:"lease_id"`
+	Serial       string      `json:"serial"`
+	Rights       lend.Rights `json:"rights,omitempty"`
+	ExpiresUnix  int64       `json:"expires_unix"`
+	ScreenSocket string      `json:"screen_socket,omitempty"`
 	// Link is the lease's live zero-secret link telemetry (v0.9.0 spec
 	// §11), read at each status call.
 	Link *lend.LinkStatus `json:"link,omitempty"`
@@ -1166,6 +1167,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				LeaseID: tk.LeaseID,
 				Phase:   n.BootPhase,
 			})
+			if proxy := screenProxyPtr.Load(); proxy != nil {
+				proxy.SendBootPhase(n.BootPhase)
+			}
 		}
 	})
 
@@ -1193,6 +1197,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	)
 	if tk.Platform == tunnel.PlatformIOS {
 		iosRemoteSess = ioscap.NewRemoteSessionWithOptions(tk, callerTr, ioscap.RemoteSessionOptions{
+			RelayScreen:    tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
+			Now:            env.Now,
 			OnOwnerRevoked: onOwnerRevoked,
 		})
 		remoteSess = iosRemoteSess
@@ -1228,10 +1234,24 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		screenProxy *screen.RemoteProxy
 	)
 	if tk.Platform == tunnel.PlatformIOS {
+		var beforeLock func(string) error
+		if tk.Capabilities.AllowScreen {
+			beforeLock = func(leaseDir string) error {
+				var serr error
+				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
+					Session:            iosRemoteSess,
+					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
+					Now:                env.Now,
+					LinkPath:           func() string { return string(callerTr.Path()) },
+				})
+				return serr
+			}
+		}
 		iosSockSrv, err = ioscap.StartLocalServer(ioscap.LocalServerConfig{
-			Session:  iosRemoteSess,
-			StateDir: sockRoot,
-			LeaseID:  tk.LeaseID,
+			Session:       iosRemoteSess,
+			StateDir:      sockRoot,
+			LeaseID:       tk.LeaseID,
+			BeforeLockDir: beforeLock,
 		})
 	} else if grantedRights.AllowsADB() {
 		var beforeLock func(string) error
@@ -1274,6 +1294,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if screenProxy != nil {
 		proxy := screenProxy
 		screenProxyPtr.Store(proxy)
+		// Replay any cold-boot phase received on ctl before screenProxy existed (S2-7).
+		bootPhaseMu.Lock()
+		phase := lastBootPhase
+		bootPhaseMu.Unlock()
+		if phase != "" && phase != screen.BootPhaseReady {
+			proxy.SendBootPhase(phase)
+		}
 		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
 	}
 	govIn.Tally = newGovernorTally(tk.LeaseID, emitStderr, shed)
@@ -1478,7 +1505,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
 	linkNow := func() lend.LinkStatus { return lend.LinkStatusOf(callerTr.Telemetry()) }
-	bctlStatus := borrowControlStatus{Serial: displaySerial, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
+	bctlStatus := borrowControlStatus{Serial: displaySerial, Rights: grantedRights, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}

@@ -12,10 +12,10 @@ import (
 )
 
 // WireProtocol is the versioned device-slot screen wire protocol spoken over
-// screen.sock and the screen tunnel lane (v0.5.0 spec §3.5).
-const WireProtocol = "device-slot-screen/1"
+// screen.sock and the screen tunnel lane (v1.0.0 spec §6).
+const WireProtocol = "device-slot-screen/2"
 
-// RecordType identifies one framed device-slot-screen/1 record:
+// RecordType identifies one framed device-slot-screen/2 record:
 //
 //	[length: uint32 big-endian][type: uint8][body: length-1 bytes]
 type RecordType uint8
@@ -47,17 +47,70 @@ const (
 	maxControlRecordBody = 64 * 1024
 )
 
+// Closed device-slot-screen/2 codec, platform, device_kind, and input op
+// vocabularies (v1.0.0 spec §6).
+const (
+	CodecH264  = "h264"
+	CodecMJPEG = "mjpeg"
+
+	PlatformAndroid = "android"
+	PlatformIOS     = "ios"
+
+	DeviceKindPhysical  = "physical"
+	DeviceKindEmulator  = "emulator"
+	DeviceKindSimulator = "simulator"
+)
+
+// ValidCodec reports whether c is a closed device-slot-screen/2 codec.
+func ValidCodec(c string) bool {
+	return c == CodecH264 || c == CodecMJPEG
+}
+
+// ValidPlatform reports whether p is a closed device-slot-screen/2 platform.
+func ValidPlatform(p string) bool {
+	return p == PlatformAndroid || p == PlatformIOS
+}
+
+// ValidDeviceKind reports whether k is a closed device-slot-screen/2 device kind.
+func ValidDeviceKind(k string) bool {
+	return k == DeviceKindPhysical || k == DeviceKindEmulator || k == DeviceKindSimulator
+}
+
+// AndroidInputOps returns the closed scrcpy input op list advertised in Android Hellos.
+func AndroidInputOps() []string {
+	return []string{"touch", "key", "text", "scroll", "back_or_screen_on"}
+}
+
+// IOSInputOps returns the closed WDA input op list advertised in iOS Hellos (spec §6).
+func IOSInputOps() []string {
+	return []string{"tap", "swipe", "long_press", "text", "home", "volume_up", "volume_down", "lock"}
+}
+
+// ValidInputOp reports whether op belongs to the closed Android or iOS input op set.
+func ValidInputOp(op string) bool {
+	switch op {
+	case "touch", "key", "text", "scroll", "back_or_screen_on",
+		"tap", "swipe", "long_press", "home", "volume_up", "volume_down", "lock":
+		return true
+	default:
+		return false
+	}
+}
+
 // HelloMessage is the JSON body of RecordHello (h2c). Sent immediately on
 // connect and again whenever the geometry epoch changes.
 type HelloMessage struct {
-	Protocol       string `json:"protocol"`
-	Rights         Rights `json:"rights"`
-	Codec          string `json:"codec"`
-	Epoch          uint32 `json:"epoch"`
-	Width          uint32 `json:"width"`
-	Height         uint32 `json:"height"`
-	DeviceName     string `json:"device_name,omitempty"`
-	InitialCredits uint32 `json:"initial_credits,omitempty"`
+	Protocol       string   `json:"protocol"`
+	Rights         Rights   `json:"rights"`
+	Codec          string   `json:"codec"`
+	Platform       string   `json:"platform"`
+	DeviceKind     string   `json:"device_kind"`
+	Input          []string `json:"input,omitempty"`
+	Epoch          uint32   `json:"epoch"`
+	Width          uint32   `json:"width"`
+	Height         uint32   `json:"height"`
+	DeviceName     string   `json:"device_name,omitempty"`
+	InitialCredits uint32   `json:"initial_credits,omitempty"`
 	// StreamGen identifies the capture attachment this Hello belongs to: a
 	// decimal uint64 (JSON string for JS uint64 fidelity), >= 1, that
 	// strictly increases every time a lease-scoped capture is attached to a
@@ -65,6 +118,90 @@ type HelloMessage struct {
 	// every input, control, and credit record so a stale record queued
 	// before a switch can never act on the new attachment.
 	StreamGen string `json:"stream_gen,omitempty"`
+}
+
+// ValidateHello enforces device-slot-screen/2's closed Hello contract:
+// protocol must equal device-slot-screen/2 (screen/1 rejected), codec in
+// {h264, mjpeg}, platform in {android, ios}, device_kind in
+// {physical, emulator, simulator}, epoch >= 1, valid rights, closed input ops,
+// and canonical stream_gen when present.
+func ValidateHello(h HelloMessage) error {
+	if h.Protocol != WireProtocol {
+		return fmt.Errorf("unsupported screen protocol %q (want %q)", h.Protocol, WireProtocol)
+	}
+	if !ValidRights(h.Rights) {
+		return fmt.Errorf("invalid screen rights %q", h.Rights)
+	}
+	if !ValidCodec(h.Codec) {
+		return fmt.Errorf("unsupported screen codec %q", h.Codec)
+	}
+	if !ValidPlatform(h.Platform) {
+		return fmt.Errorf("unsupported screen platform %q", h.Platform)
+	}
+	if !ValidDeviceKind(h.DeviceKind) {
+		return fmt.Errorf("unsupported screen device_kind %q", h.DeviceKind)
+	}
+	if h.Epoch == 0 {
+		return fmt.Errorf("screen hello epoch must be >= 1")
+	}
+	if len(h.Input) > 16 {
+		return fmt.Errorf("screen hello input list exceeds cap (%d)", len(h.Input))
+	}
+	seen := make(map[string]struct{}, len(h.Input))
+	for _, op := range h.Input {
+		if !ValidInputOp(op) {
+			return fmt.Errorf("unsupported screen input op %q", op)
+		}
+		if _, dup := seen[op]; dup {
+			return fmt.Errorf("duplicate screen input op %q", op)
+		}
+		seen[op] = struct{}{}
+	}
+	if h.StreamGen != "" {
+		if _, ok := ParseStreamGen(h.StreamGen); !ok {
+			return fmt.Errorf("hello stream_gen %q is not a canonical generation", h.StreamGen)
+		}
+	}
+	return nil
+}
+
+// ValidateMidstreamHello validates a mid-stream or reattach Hello transition
+// from prev to next (spec §6, S2-6):
+//   - next must pass ValidateHello
+//   - codec, platform, and device_kind cannot change mid-session
+//   - when allowGenAdvance is false (same lane), stream_gen must match prev
+//     and epoch must not go backward (next.Epoch >= prev.Epoch)
+//   - when allowGenAdvance is true (proxy/client across reattach), a changed
+//     stream_gen must strictly increase; on the same stream_gen, epoch must
+//     not go backward.
+func ValidateMidstreamHello(prev, next HelloMessage, allowGenAdvance bool) error {
+	if err := ValidateHello(next); err != nil {
+		return err
+	}
+	if prev.Codec != "" && next.Codec != prev.Codec {
+		return fmt.Errorf("midstream codec change %q -> %q refused", prev.Codec, next.Codec)
+	}
+	if prev.Platform != "" && next.Platform != prev.Platform {
+		return fmt.Errorf("midstream platform change %q -> %q refused", prev.Platform, next.Platform)
+	}
+	if prev.DeviceKind != "" && next.DeviceKind != prev.DeviceKind {
+		return fmt.Errorf("midstream device_kind change %q -> %q refused", prev.DeviceKind, next.DeviceKind)
+	}
+	if prev.StreamGen != "" && next.StreamGen != prev.StreamGen {
+		if !allowGenAdvance {
+			return fmt.Errorf("midstream stream_gen change %q -> %q refused on same lane", prev.StreamGen, next.StreamGen)
+		}
+		prevGen, okPrev := ParseStreamGen(prev.StreamGen)
+		nextGen, okNext := ParseStreamGen(next.StreamGen)
+		if !okPrev || !okNext || nextGen <= prevGen {
+			return fmt.Errorf("retrograde or invalid stream_gen transition %q -> %q", prev.StreamGen, next.StreamGen)
+		}
+		return nil
+	}
+	if prev.Epoch > 0 && next.Epoch < prev.Epoch {
+		return fmt.Errorf("retrograde geometry epoch %d -> %d refused", prev.Epoch, next.Epoch)
+	}
+	return nil
 }
 
 // VideoFrame is the decoded payload of RecordVideo (h2c).
@@ -133,11 +270,18 @@ type ControlMessage struct {
 	StreamGen string `json:"stream_gen,omitempty"`
 }
 
-// Link states and reasons a RecordStatus may carry (closed sets).
+// Link states, boot phases, and reasons a RecordStatus may carry (closed sets).
 const (
+	StatusBooting      = "booting"
 	StatusSwitching    = "switching"
 	StatusReconnecting = "reconnecting"
 	StatusLive         = "live"
+
+	BootPhaseStarting  = "starting"
+	BootPhaseBooting   = "booting"
+	BootPhaseMigration = "migration"
+	BootPhaseReady     = "ready"
+	BootPhaseFailed    = "failed"
 
 	StatusReasonCarrierLost = "carrier_lost"
 	StatusReasonLaneLost    = "lane_lost"
@@ -147,21 +291,37 @@ const (
 	StatusReasonRecovered   = "recovered"
 )
 
+// ValidBootPhase reports whether p is a closed simulator boot phase enum value.
+func ValidBootPhase(p string) bool {
+	switch p {
+	case BootPhaseStarting, BootPhaseBooting, BootPhaseMigration, BootPhaseReady, BootPhaseFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // StatusMessage is the JSON body of RecordStatus (h2c). It carries no peer
 // text, addresses, URLs, candidates, keys, or identifiers.
 type StatusMessage struct {
-	State  string `json:"state"`            // switching | reconnecting | live
-	Path   string `json:"path,omitempty"`   // direct_lan | direct_p2p | turn_udp | relay
-	RTTMs  uint32 `json:"rtt_ms,omitempty"` // smoothed carrier RTT when known
-	Reason string `json:"reason,omitempty"` // closed reason enum
+	State     string `json:"state"`                // booting | switching | reconnecting | live
+	BootPhase string `json:"boot_phase,omitempty"` // closed boot phase enum (only when state == booting)
+	Path      string `json:"path,omitempty"`       // direct_lan | direct_p2p | turn_udp | relay
+	RTTMs     uint32 `json:"rtt_ms,omitempty"`     // smoothed carrier RTT when known
+	Reason    string `json:"reason,omitempty"`     // closed reason enum
 }
 
 // Valid reports whether m uses only the closed vocabularies.
 func (m StatusMessage) Valid() bool {
 	switch m.State {
-	case StatusSwitching, StatusReconnecting, StatusLive:
+	case StatusBooting, StatusSwitching, StatusReconnecting, StatusLive:
 	default:
 		return false
+	}
+	if m.BootPhase != "" {
+		if m.State != StatusBooting || !ValidBootPhase(m.BootPhase) {
+			return false
+		}
 	}
 	switch m.Path {
 	case "", "direct_lan", "direct_p2p", "turn_udp", "relay":
@@ -177,29 +337,28 @@ func (m StatusMessage) Valid() bool {
 }
 
 // DecodeStatusRecord strictly decodes a RecordStatus body: unknown fields and
-// values outside the closed state/path/reason enums are refused.
+// values outside the closed state/boot_phase/path/reason enums are refused.
 func DecodeStatusRecord(body []byte) (StatusMessage, error) {
 	var st StatusMessage
 	if err := DecodeJSONRecord(body, &st); err != nil {
 		return StatusMessage{}, err
 	}
 	if !st.Valid() {
-		return StatusMessage{}, fmt.Errorf("status record outside the closed state/path/reason enums")
+		return StatusMessage{}, fmt.Errorf("status record outside the closed state/boot_phase/path/reason enums")
 	}
 	return st, nil
 }
 
-// DecodeHelloRecord strictly decodes a RecordHello body; a stream_gen, when
-// present, must be canonical.
+// DecodeHelloRecord strictly decodes and validates a device-slot-screen/2
+// RecordHello body. Unknown fields, screen/1, unknown codec/platform/kind,
+// epoch 0, unknown input ops, and non-canonical stream_gen fail closed.
 func DecodeHelloRecord(body []byte) (HelloMessage, error) {
 	var h HelloMessage
 	if err := DecodeJSONRecord(body, &h); err != nil {
 		return HelloMessage{}, err
 	}
-	if h.StreamGen != "" {
-		if _, ok := ParseStreamGen(h.StreamGen); !ok {
-			return HelloMessage{}, fmt.Errorf("hello stream_gen %q is not a canonical generation", h.StreamGen)
-		}
+	if err := ValidateHello(h); err != nil {
+		return HelloMessage{}, err
 	}
 	return h, nil
 }
@@ -237,7 +396,7 @@ type EndMessage struct {
 	Message string        `json:"message,omitempty"`
 }
 
-// RawRecord is one framed device-slot-screen/1 record on the wire.
+// RawRecord is one framed device-slot-screen/2 record on the wire.
 type RawRecord struct {
 	Type RecordType
 	Body []byte
@@ -342,8 +501,12 @@ func DecodeVideoRecord(body []byte) (VideoFrame, error) {
 	if len(body) < videoHeaderSize {
 		return VideoFrame{}, fmt.Errorf("short video record body (%d bytes)", len(body))
 	}
+	epoch := binary.BigEndian.Uint32(body[0:4])
+	if epoch == 0 {
+		return VideoFrame{}, fmt.Errorf("video record epoch must be >= 1")
+	}
 	return VideoFrame{
-		Epoch:        binary.BigEndian.Uint32(body[0:4]),
+		Epoch:        epoch,
 		Seq:          binary.BigEndian.Uint64(body[4:12]),
 		PTS:          binary.BigEndian.Uint64(body[12:20]),
 		Flags:        body[20],

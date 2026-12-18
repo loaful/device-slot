@@ -72,6 +72,7 @@ type RemoteProxy struct {
 	laneWriteMu  sync.Mutex
 	hello        HelloMessage
 	hasHello     bool
+	bootPhase    string // retained closed-enum simulator boot phase before initial Hello (spec §6, S2-7)
 	streamGen    uint64
 	remoteStream bool
 	// pacer is the single path-paced WAN credit issuer (spec §12): it
@@ -143,7 +144,7 @@ func discreteInput(in *InputMessage) bool {
 	switch in.Op {
 	case "touch":
 		return in.Action != "move"
-	case "key", "text":
+	case "key", "text", "tap", "long_press", "home", "volume_up", "volume_down", "lock":
 		return true
 	}
 	return false
@@ -429,8 +430,7 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 					signalProxyQueue(p.creditKick)
 				}
 			case RecordHello:
-				var h HelloMessage
-				if DecodeJSONRecord(r.Body, &h) == nil {
+				if h, derr := DecodeHelloRecord(r.Body); derr == nil {
 					g, _ := ParseStreamGen(h.StreamGen)
 					l.mu.Lock()
 					l.epoch, l.gen = h.Epoch, g
@@ -603,8 +603,11 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(end.Code, "%s", end.Message), terminal: terminalScreenCode(end.Code)}
 	}
 	gen, genOK := uint64(0), false
-	if rec.Type == RecordHello && DecodeJSONRecord(rec.Body, &hello) == nil && hello.Protocol == WireProtocol {
-		gen, genOK = ParseStreamGen(hello.StreamGen)
+	if rec.Type == RecordHello {
+		if dh, derr := DecodeHelloRecord(rec.Body); derr == nil {
+			hello = dh
+			gen, genOK = ParseStreamGen(hello.StreamGen)
+		}
 	}
 	if !genOK {
 		_ = lane.Close()
@@ -617,9 +620,19 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		_ = lane.Close()
 		return nil, HelloMessage{}, p.ctx.Err()
 	}
+	if p.hasHello {
+		if verr := ValidateMidstreamHello(p.hello, hello, true); verr != nil {
+			_ = lane.Close()
+			return nil, HelloMessage{}, &proxyOpenError{
+				err:      envelope.New(envelope.CodeCapabilityUnsupported, "invalid remote screen hello transition: %v", verr),
+				terminal: true,
+			}
+		}
+	}
 	lctx, lcancel := context.WithCancel(p.ctx)
 	p.lane, p.laneCancel = lane, lcancel
 	p.hello, p.hasHello, p.remoteStream = hello, true, false
+	p.bootPhase = ""
 	p.streamGen = gen
 	p.pacer = NewCreditPacer(p.nowFn)
 	if !lane.IsRelay() {
@@ -993,6 +1006,23 @@ func (p *RemoteProxy) linkPath() string {
 	return p.cfg.LinkPath()
 }
 
+// SendBootPhase retains and broadcasts a closed-enum simulator boot phase as a
+// transient RecordStatus (`state: "booting"`, `boot_phase`) to connected and
+// subsequently connecting pre-Hello viewers (spec §6, S2-7).
+func (p *RemoteProxy) SendBootPhase(phase string) {
+	if p == nil || !ValidBootPhase(phase) {
+		return
+	}
+	p.laneMu.Lock()
+	if phase == BootPhaseReady {
+		p.bootPhase = ""
+	} else if !p.hasHello {
+		p.bootPhase = phase
+	}
+	p.laneMu.Unlock()
+	broadcastProxyStatus(p, StatusMessage{State: StatusBooting, BootPhase: phase})
+}
+
 func broadcastProxyStatus(p *RemoteProxy, st StatusMessage) {
 	if !st.Valid() {
 		st.Path = ""
@@ -1259,14 +1289,26 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 		}
 		switch rec.Type {
 		case RecordHello:
-			var h HelloMessage
+			h, herr := DecodeHelloRecord(rec.Body)
+			if herr != nil {
+				closeProxyLaneIf(p, lane, &EndMessage{Code: envelope.CodeCapabilityUnsupported, Message: "invalid midstream remote screen hello"})
+				return
+			}
 			p.laneMu.Lock()
 			current := p.lane == lane
-			if current && DecodeJSONRecord(rec.Body, &h) == nil {
-				p.hello = h
+			var verr error
+			if current {
+				verr = ValidateMidstreamHello(p.hello, h, false)
+				if verr == nil {
+					p.hello = h
+				}
 			}
 			p.laneMu.Unlock()
 			if !current {
+				return
+			}
+			if verr != nil {
+				closeProxyLaneIf(p, lane, &EndMessage{Code: envelope.CodeCapabilityUnsupported, Message: "invalid midstream remote screen hello transition"})
 				return
 			}
 			if videoStream {
@@ -1279,6 +1321,22 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 			}
 			vf, derr := DecodeVideoRecord(rec.Body)
 			if derr != nil {
+				closeProxyLaneIf(p, lane, &EndMessage{Code: envelope.CodeCapabilityUnsupported, Message: "malformed remote screen video record"})
+				return
+			}
+			p.laneMu.Lock()
+			current := p.lane == lane
+			curEpoch := p.hello.Epoch
+			p.laneMu.Unlock()
+			if !current {
+				return
+			}
+			if vf.Epoch > curEpoch {
+				closeProxyLaneIf(p, lane, &EndMessage{Code: envelope.CodeCapabilityUnsupported, Message: "remote screen video epoch exceeds accepted hello epoch"})
+				return
+			}
+			if vf.Epoch < curEpoch {
+				// Drop stale-epoch video without updating rxSeq or forwarding (spec §6, S2-6).
 				continue
 			}
 			if (vf.Flags & FlagVideoSnapshot) != 0 {
@@ -1293,9 +1351,6 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 					}
 				}
 				continue
-			}
-			if !p.isCurrentLane(lane) {
-				return
 			}
 			p.laneMu.Lock()
 			if p.lane == lane {
@@ -1882,7 +1937,41 @@ func (p *RemoteProxy) currentGen() uint64 {
 const errNoStreamGen = "stream_gen is required on this screen.sock"
 
 func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
-	_, hello, err := ensureProxyRemoteLane(p, p.ctx)
+	// Register the local connection and start its writer BEFORE waiting on the
+	// first remote Hello so pre-Hello cold-boot status records (`state: "booting"`,
+	// `boot_phase`) reach connected screenui viewers immediately (spec §6, S2-7).
+	l := newProxyLocal(conn)
+	connCtx, connCancel := context.WithCancel(p.ctx)
+	defer connCancel()
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		runProxyLocalWriter(p, l, connCtx, connCancel)
+	}()
+	p.laneMu.Lock()
+	preBootPhase := ""
+	if !p.hasHello && p.bootPhase != "" {
+		preBootPhase = p.bootPhase
+	}
+	p.laneMu.Unlock()
+	p.muxMu.Lock()
+	p.locals[l] = struct{}{}
+	if preBootPhase != "" {
+		if raw, merr := json.Marshal(StatusMessage{State: StatusBooting, BootPhase: preBootPhase}); merr == nil {
+			l.enqueueLocked(RawRecord{Type: RecordStatus, Body: raw})
+		}
+	}
+	p.muxMu.Unlock()
+	defer func() {
+		p.muxMu.Lock()
+		delete(p.locals, l)
+		delete(p.streamSubs, l)
+		p.muxMu.Unlock()
+		connCancel()
+		<-writerDone
+	}()
+
+	_, hello, err := ensureProxyRemoteLane(p, connCtx)
 	suspended := errors.Is(err, errProxySuspended)
 	if suspended {
 		p.laneMu.Lock()
@@ -1896,37 +1985,27 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 	}
 	if err != nil {
 		ae := envelope.As(err)
+		p.muxMu.Lock()
+		delete(p.locals, l)
+		p.muxMu.Unlock()
+		connCancel()
+		<-writerDone
 		_ = WriteJSONRecord(conn, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
 		return
 	}
 	gen, _ := ParseStreamGen(hello.StreamGen)
-	l := newProxyLocal(conn)
+	l.mu.Lock()
 	l.epoch, l.gen = hello.Epoch, gen
+	l.mu.Unlock()
 	helloRaw, _ := json.Marshal(hello)
-	l.out <- RawRecord{Type: RecordHello, Body: helloRaw}
+	p.muxMu.Lock()
+	l.enqueueLocked(RawRecord{Type: RecordHello, Body: helloRaw})
 	if suspended {
-		if raw, err := json.Marshal(StatusMessage{State: StatusReconnecting, Path: p.linkPath(), Reason: StatusReasonLaneLost}); err == nil {
-			l.out <- RawRecord{Type: RecordStatus, Body: raw}
+		if raw, merr := json.Marshal(StatusMessage{State: StatusReconnecting, Path: p.linkPath(), Reason: StatusReasonLaneLost}); merr == nil {
+			l.enqueueLocked(RawRecord{Type: RecordStatus, Body: raw})
 		}
 	}
-	connCtx, connCancel := context.WithCancel(p.ctx)
-	defer connCancel()
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		runProxyLocalWriter(p, l, connCtx, connCancel)
-	}()
-	p.muxMu.Lock()
-	p.locals[l] = struct{}{}
 	p.muxMu.Unlock()
-	defer func() {
-		p.muxMu.Lock()
-		delete(p.locals, l)
-		delete(p.streamSubs, l)
-		p.muxMu.Unlock()
-		connCancel()
-		<-writerDone
-	}()
 	stopCtx := context.AfterFunc(connCtx, func() { _ = conn.SetReadDeadline(time.Unix(1, 0)) })
 	defer stopCtx()
 
@@ -2110,7 +2189,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					writeConnEndErr(&l.writeMu, conn, envelope.CodeSuperseded, "screen lane reconnecting; retry after the next hello")
 					return
 				}
-				if err := handleProxyRemoteShot(p, connCtx, gen, ctrl.Fresh, &l.writeMu, conn); err != nil {
+				if err := handleProxyRemoteShot(p, connCtx, gen, ctrl.Fresh, l); err != nil {
 					ae := envelope.As(err)
 					writeConnEndErr(&l.writeMu, conn, ae.Code, ae.Message)
 					return
@@ -2192,7 +2271,8 @@ var errShotSuperseded = envelope.New(envelope.CodeSuperseded, "screen lane recon
 // lane lost before the request is written (waiting for shotQueueMu or
 // laneWriteMu included) or while writing it ends the shot superseded, like a
 // lane lost while it runs (failProxyWaits).
-func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fresh bool, writeMu *sync.Mutex, conn net.Conn) error {
+func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fresh bool, l *proxyLocal) error {
+	writeMu, conn := &l.writeMu, l.conn
 	p.shotQueueMu.Lock()
 	defer p.shotQueueMu.Unlock()
 	if fn := p.beforeShotWrite.Load(); fn != nil {
@@ -2220,6 +2300,7 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 	for {
 		select {
 		case rec := <-frames:
+			syncProxyHello(p, l)
 			if err := writeConnRaw(writeMu, conn, rec); err != nil {
 				return err
 			}
@@ -2227,6 +2308,7 @@ func handleProxyRemoteShot(p *RemoteProxy, ctx context.Context, gen uint64, fres
 			for {
 				select {
 				case rec := <-frames:
+					syncProxyHello(p, l)
 					if err := writeConnRaw(writeMu, conn, rec); err != nil {
 						return err
 					}

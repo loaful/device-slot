@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
@@ -35,8 +36,9 @@ type screenUILease struct {
 	// Note says why release is not offered, when it is not.
 	Note string `json:"note,omitempty"`
 
-	read    func() (screenui.Lease, bool)
-	release func(ctx context.Context) error
+	borrowRights lend.Rights
+	read         func() (screenui.Lease, bool)
+	release      func(ctx context.Context) error
 }
 
 // screenUILeaseCandidate returns the lease id the user pointed at: --lease,
@@ -93,10 +95,23 @@ func findLocalLease(stateDir, leaseID string) (store.LeaseRecord, bool) {
 // unbound (nil).
 func resolveScreenUILease(env *registry.Env, in registry.Input, sockPath string, rights screen.Rights) *screenUILease {
 	lease := bindScreenUILease(env, in, sockPath)
-	if lease != nil && lease.release != nil && rights == screen.RightsView {
-		// view-rights sessions stay read-only in the page, release included.
-		lease.release = nil
-		lease.Note = "view-only session: release this lease from the CLI (release or borrow release)"
+	if lease != nil && lease.release != nil {
+		switch {
+		case rights == screen.RightsView:
+			// view-rights sessions stay read-only in the page, release included.
+			lease.release = nil
+			lease.Note = "view-only session: release this lease from the CLI (release or borrow release)"
+		case rights == "":
+			// Booting before initial RecordHello: only keep browser release
+			// when owner-private bctl proved non-view rights; otherwise fail closed.
+			if lease.Kind == screenUILeaseBorrow && lease.borrowRights == lend.RightsView {
+				lease.release = nil
+				lease.Note = "view-only session: release this lease from the CLI (release or borrow release)"
+			} else if lease.Kind != screenUILeaseBorrow || (lease.borrowRights != lend.RightsInteract && lease.borrowRights != lend.RightsDebug) {
+				lease.release = nil
+				lease.Note = "rights pending while screen is booting; release this lease from the CLI (release or borrow release)"
+			}
+		}
 	}
 	return lease
 }
@@ -199,7 +214,7 @@ func bindScreenUILease(env *registry.Env, in registry.Input, sockPath string) *s
 		return nil
 	}
 	expires := time.Unix(st.ExpiresUnix, 0)
-	lease := &screenUILease{Kind: screenUILeaseBorrow, LeaseID: leaseID, Serial: st.Serial}
+	lease := &screenUILease{Kind: screenUILeaseBorrow, LeaseID: leaseID, Serial: st.Serial, borrowRights: st.Rights}
 	// The link telemetry is live: re-read through the borrow --hold
 	// control socket at most once per borrowLinkPoll, keeping the last
 	// answer when a read fails.

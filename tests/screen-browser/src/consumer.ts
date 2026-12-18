@@ -3,10 +3,16 @@ import {
   InsertableStreamVideoFrameRenderer,
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 import { ScreenDecoder, type FrameSink } from "./decoder.js";
+import {
+  MJPEGDecoder,
+  createMJPEGCanvasSink,
+  type MJPEGCanvasSink,
+} from "./mjpeg_decoder.js";
 import type {
   ConsumerState,
   MarkerObservation,
   PixelFilter,
+  RendererKind,
   SerializedAckMessage,
   VectorDecodeResult,
 } from "./types.js";
@@ -194,12 +200,18 @@ export class InterruptedError extends Error {
 
 class ReferenceScreenConsumer {
   #ws: WebSocket;
-  #decoder: ScreenDecoder;
+  #mountEl: HTMLElement;
+  #h264Decoder: ScreenDecoder | null = null;
+  #mjpegDecoder: MJPEGDecoder | null = null;
+  #mjpegSink: MJPEGCanvasSink | null = null;
+  #mountedCodec: "h264" | "mjpeg" | null = null;
   #videoEl: HTMLVideoElement | null = null;
-  #displayEl: HTMLElement;
-  #rendererKind: "insertable-stream-video" | "bitmap-canvas";
-  #probeCanvas: HTMLCanvasElement;
-  #probeCtx: CanvasRenderingContext2D;
+  #displayEl: HTMLElement | null = null;
+  #rendererKind: RendererKind = "pending";
+  #probeCanvas: HTMLCanvasElement | null = null;
+  #probeCtx: CanvasRenderingContext2D | null = null;
+  #frameObserverStarted = false;
+  #pendingDisplaySize: { width: number; height: number } | null = null;
 
   #water = new ConsumedWatermark(() => performance.now());
   #creditTimer: number;
@@ -227,15 +239,15 @@ class ReferenceScreenConsumer {
   #lastFramePresentedAt: number | null = null;
   #lastInputAck: SerializedAckMessage | null = null;
   #end: EndMessage | null = null;
-  /** Transient carrier status (record 0x07); null until the first one. */
+  /** Transient carrier/boot status (record 0x07); null until the first one. */
   #carrierStatus: StatusMessage | null = null;
-  /** Input is held from a reconnect until the new generation renders an IDR. */
+  /** Input is held from a reconnect until the new generation renders a frame. */
   #inputHeld = false;
   /**
    * Whether the current stream generation has a frame on screen. Each
    * generation decodes on its own decoder, so a draw by the current decoder
-   * is by construction a frame of the current generation, starting from its
-   * IDR (never a frame still queued from the previous one).
+   * is by construction a frame of the current generation (never a frame still
+   * queued from the previous one).
    */
   #genRendered = true;
   /**
@@ -247,9 +259,12 @@ class ReferenceScreenConsumer {
   #genPresented = true;
   #genDrawStart = 0;
   #decoderGen = 0;
-  /** Frames rendered by the decoders of earlier generations. */
+  /** Cumulative stats from retired generation decoders. */
   #framesBase = 0;
-  #renderer!: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer;
+  #mjpegMaxInFlight = 0;
+  #mjpegBitmapsClosedBase = 0;
+  #mjpegStaleDroppedBase = 0;
+  #renderer: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer | null = null;
   #streamGenChanges = 0;
   #interruptedAcks = 0;
   #errors: string[] = [];
@@ -270,55 +285,10 @@ class ReferenceScreenConsumer {
     mountEl: HTMLElement,
     statusEl: HTMLElement | null,
   ) {
+    // Lazy renderer mount (v1.0.0 spec §6): neither WebCodecs VideoDecoder nor
+    // Canvas2D is constructed until the host's RecordHello names `codec`.
+    this.#mountEl = mountEl;
     this.#statusEl = statusEl;
-    if (typeof VideoDecoder === "undefined") {
-      throw new Error("WebCodecs VideoDecoder is not supported in this browser");
-    }
-
-    this.#probeCanvas = document.createElement("canvas");
-    this.#probeCanvas.width = 1;
-    this.#probeCanvas.height = 1;
-    const probeCtx = this.#probeCanvas.getContext("2d", { willReadFrequently: true });
-    if (!probeCtx) {
-      throw new Error("failed to create 2D probe canvas context");
-    }
-    probeCtx.globalCompositeOperation = "copy";
-    this.#probeCtx = probeCtx;
-
-    let renderer: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer;
-    if (InsertableStreamVideoFrameRenderer.isSupported) {
-      const video = document.createElement("video");
-      video.id = "screen-display";
-      video.muted = true;
-      video.autoplay = true;
-      video.playsInline = true;
-      video.style.display = "block";
-      video.style.cursor = "crosshair";
-      video.style.touchAction = "none";
-      video.style.userSelect = "none";
-      mountEl.appendChild(video);
-      this.#videoEl = video;
-      this.#displayEl = video;
-      this.#rendererKind = "insertable-stream-video";
-      renderer = new InsertableStreamVideoFrameRenderer(video);
-    } else {
-      const canvas = document.createElement("canvas");
-      canvas.id = "screen-display";
-      canvas.style.display = "block";
-      canvas.style.cursor = "crosshair";
-      canvas.style.touchAction = "none";
-      canvas.style.userSelect = "none";
-      mountEl.appendChild(canvas);
-      this.#displayEl = canvas;
-      this.#rendererKind = "bitmap-canvas";
-      renderer = new BitmapVideoFrameRenderer(canvas);
-    }
-
-    this.#renderer = renderer;
-    this.#decoder = this.#newDecoder();
-
-    this.#bindPointerInput(this.#displayEl);
-    this.#startFrameObserver();
 
     this.#ws = new WebSocket(wsUrl, wsProtocols);
     this.#ws.binaryType = "arraybuffer";
@@ -355,6 +325,72 @@ class ReferenceScreenConsumer {
     });
   }
 
+  #currentFramesDrawn(): number {
+    return this.#framesBase + (this.#h264Decoder?.framesDrawn ?? this.#mjpegDecoder?.framesDrawn ?? 0);
+  }
+
+  #mountRenderer(hello: HelloMessage): void {
+    if (this.#mountedCodec !== null) return;
+    if (hello.codec === "h264") {
+      if (typeof VideoDecoder === "undefined") {
+        throw new Error("WebCodecs VideoDecoder is not supported in this browser");
+      }
+      let renderer: InsertableStreamVideoFrameRenderer | BitmapVideoFrameRenderer;
+      if (InsertableStreamVideoFrameRenderer.isSupported) {
+        const video = document.createElement("video");
+        video.id = "screen-display";
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.style.display = "block";
+        video.style.cursor = "crosshair";
+        video.style.touchAction = "none";
+        video.style.userSelect = "none";
+        this.#mountEl.appendChild(video);
+        this.#videoEl = video;
+        this.#displayEl = video;
+        this.#rendererKind = "insertable-stream-video";
+        renderer = new InsertableStreamVideoFrameRenderer(video);
+      } else {
+        const canvas = document.createElement("canvas");
+        canvas.id = "screen-display";
+        canvas.style.display = "block";
+        canvas.style.cursor = "crosshair";
+        canvas.style.touchAction = "none";
+        canvas.style.userSelect = "none";
+        this.#mountEl.appendChild(canvas);
+        this.#displayEl = canvas;
+        this.#rendererKind = "bitmap-canvas";
+        renderer = new BitmapVideoFrameRenderer(canvas);
+      }
+      this.#renderer = renderer;
+      this.#mountedCodec = "h264";
+      this.#h264Decoder = this.#newH264Decoder();
+    } else if (hello.codec === "mjpeg") {
+      const canvas = document.createElement("canvas");
+      canvas.id = "screen-display";
+      canvas.style.display = "block";
+      canvas.style.cursor = "crosshair";
+      canvas.style.touchAction = "none";
+      canvas.style.userSelect = "none";
+      this.#mjpegSink = createMJPEGCanvasSink(canvas);
+      this.#mountEl.appendChild(canvas);
+      this.#displayEl = canvas;
+      this.#rendererKind = "mjpeg-canvas";
+      this.#mountedCodec = "mjpeg";
+      this.#mjpegDecoder = this.#newMJPEGDecoder(hello.epoch);
+    } else {
+      throw new Error(`unsupported screen codec ${hello.codec}`);
+    }
+
+    if (this.#pendingDisplaySize && this.#displayEl) {
+      this.#displayEl.style.width = `${this.#pendingDisplaySize.width}px`;
+      this.#displayEl.style.height = `${this.#pendingDisplaySize.height}px`;
+    }
+    this.#bindPointerInput(this.#displayEl!);
+    this.#startFrameObserver();
+  }
+
   getState(resolvePixel = true): ConsumerState {
     if (
       resolvePixel &&
@@ -363,12 +399,14 @@ class ReferenceScreenConsumer {
     ) {
       this.#refreshCenterPixel();
     }
+    const activeH264 = this.#h264Decoder;
+    const activeMJPEG = this.#mjpegDecoder;
     return {
       connected: this.#connected,
       rendererKind: this.#rendererKind,
       hello: this.#hello,
       videoPackets: this.#videoPackets,
-      decodedFrames: this.#framesBase + this.#decoder.framesDrawn,
+      decodedFrames: this.#currentFramesDrawn(),
       videoFrameCallbacks: this.#videoFrameCallbacks,
       rafCallbacks: this.#rafCallbacks,
       echoRttMs: this.#echoRttMs,
@@ -384,11 +422,14 @@ class ReferenceScreenConsumer {
       inputHeld: this.#inputHeld,
       interruptedAcks: this.#interruptedAcks,
       consumedSeq: this.#water.consumed.toString(10),
-      decoderMaxQueue: this.#decoder.maxQueue,
-      decoderMaxPending: this.#decoder.maxPending,
-      decoderMaxIngress: this.#decoder.maxIngress,
-      framesDropped: this.#decoder.framesDropped,
+      decoderMaxQueue: activeH264?.maxQueue ?? activeMJPEG?.maxQueue ?? 0,
+      decoderMaxPending: activeH264?.maxPending ?? activeMJPEG?.maxPending ?? 0,
+      decoderMaxIngress: activeH264?.maxIngress ?? activeMJPEG?.maxIngress ?? 0,
+      framesDropped: activeH264?.framesDropped ?? activeMJPEG?.framesDropped ?? 0,
       keyframeRequests: this.#keyframeRequests,
+      mjpegMaxInFlight: Math.max(this.#mjpegMaxInFlight, activeMJPEG?.maxInFlight ?? 0),
+      mjpegBitmapsClosed: this.#mjpegBitmapsClosedBase + (activeMJPEG?.bitmapsClosed ?? 0),
+      mjpegStaleDropped: this.#mjpegStaleDroppedBase + (activeMJPEG?.staleDropped ?? 0),
       pixelProbes: this.#probes,
     };
   }
@@ -416,8 +457,15 @@ class ReferenceScreenConsumer {
   /** Sizes the display element in CSS pixels (the video keeps its aspect). */
   setDisplaySize(width: number, height: number): void {
     if (width <= 0 || height <= 0) return;
+    this.#pendingDisplaySize = { width, height };
+    if (!this.#displayEl) return;
     this.#displayEl.style.width = `${width}px`;
     this.#displayEl.style.height = `${height}px`;
+  }
+
+  /** Sends one discrete iOS hardware button op (home | volume_up | volume_down | lock). */
+  sendIOSButton(op: "home" | "volume_up" | "volume_down" | "lock"): boolean {
+    return this.#sendInput({ op });
   }
 
   /** Presses and releases one Android keycode. */
@@ -481,10 +529,14 @@ class ReferenceScreenConsumer {
       return null;
     }
 
-    if (this.#probeCanvas.width !== 1 || this.#probeCanvas.height !== 1) {
+    if (!this.#probeCanvas || !this.#probeCtx) {
+      this.#probeCanvas = document.createElement("canvas");
       this.#probeCanvas.width = 1;
       this.#probeCanvas.height = 1;
-      this.#probeCtx.globalCompositeOperation = "copy";
+      const ctx = this.#probeCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.globalCompositeOperation = "copy";
+      this.#probeCtx = ctx;
     }
     const px = Math.min(srcW - 1, Math.max(0, Math.floor(nx * srcW)));
     const py = Math.min(srcH - 1, Math.max(0, Math.floor(ny * srcH)));
@@ -570,7 +622,12 @@ class ReferenceScreenConsumer {
       // ignore
     }
     try {
-      this.#decoder.dispose();
+      this.#h264Decoder?.dispose();
+    } catch {
+      // ignore
+    }
+    try {
+      this.#mjpegDecoder?.dispose();
     } catch {
       // ignore
     }
@@ -614,6 +671,8 @@ class ReferenceScreenConsumer {
   }
 
   #startFrameObserver(): void {
+    if (this.#frameObserverStarted) return;
+    this.#frameObserverStarted = true;
     const video = this.#videoEl;
     if (video && typeof video.requestVideoFrameCallback === "function") {
       const onFrame: VideoFrameRequestCallback = (now, metadata) => {
@@ -636,7 +695,7 @@ class ReferenceScreenConsumer {
 
     const onRaf = (now: number) => {
       if (this.#closed) return;
-      if (this.#framesBase + this.#decoder.framesDrawn > 0) {
+      if (this.#currentFramesDrawn() > 0) {
         this.#rafCallbacks++;
         this.#onPresentedFrame(now, null, false);
       }
@@ -738,18 +797,56 @@ class ReferenceScreenConsumer {
       this.close();
       return;
     }
+    if (hello.codec !== "h264" && hello.codec !== "mjpeg") {
+      this.#recordError(`unsupported codec ${hello.codec}`);
+      this.close();
+      return;
+    }
+    if (this.#mountedCodec === null) {
+      try {
+        this.#mountRenderer(hello);
+      } catch (err) {
+        this.#recordError(err instanceof Error ? err.message : String(err));
+        this.close();
+        return;
+      }
+    } else if (this.#mountedCodec !== hello.codec) {
+      this.#recordError(`unexpected codec change from ${this.#mountedCodec} to ${hello.codec}`);
+      this.close();
+      return;
+    }
     const epochChanged = this.#hello !== null && this.#hello.epoch !== hello.epoch;
     const genChanged = this.#hello !== null && this.#hello.stream_gen !== hello.stream_gen;
+    if (this.#hello !== null) {
+      if (genChanged) {
+        const prevGen = this.#hello.stream_gen ? BigInt(this.#hello.stream_gen) : 0n;
+        const nextGen = hello.stream_gen ? BigInt(hello.stream_gen) : 0n;
+        if (prevGen > 0n && nextGen <= prevGen) {
+          this.#recordError(`retrograde stream_gen ${this.#hello.stream_gen} -> ${hello.stream_gen ?? ""}`);
+          this.close();
+          return;
+        }
+      } else if (hello.epoch < this.#hello.epoch) {
+        this.#recordError(`retrograde geometry epoch ${this.#hello.epoch} -> ${hello.epoch}`);
+        this.close();
+        return;
+      }
+    }
     this.#hello = hello;
     if (genChanged) {
       // A new stream generation is a new attachment of the capture (v0.9.0
-      // §11): restart the decoder from the fresh config + IDR, forget the old
-      // generation's credits, and drop every gesture the host already
-      // released. Input stays held until that IDR is rendered.
+      // §11, v1.0.0 §6): restart H.264 decoder or reset the single MJPEG
+      // decode scheduler in place (preserving global <= 1 createImageBitmap
+      // concurrency across generations, S2-3), forget old credits, and drop
+      // gestures the host already released.
       this.#streamGenChanges++;
-      this.#framesBase += this.#decoder.framesDrawn;
-      this.#decoder.dispose();
-      this.#decoder = this.#newDecoder();
+      if (this.#h264Decoder) {
+        this.#framesBase += this.#h264Decoder.framesDrawn;
+        this.#h264Decoder.dispose();
+        this.#h264Decoder = this.#newH264Decoder();
+      } else if (this.#mjpegDecoder) {
+        this.#mjpegDecoder.resetGeneration(hello.epoch);
+      }
       this.#genRendered = false;
       this.#genDrawStart = 0;
       // The canvas shows a frame once it is drawn; the video element only
@@ -758,8 +855,9 @@ class ReferenceScreenConsumer {
       this.#water = new ConsumedWatermark(() => performance.now());
       this.#resetInputState?.();
       this.#inputHeld = true;
+    } else if (epochChanged && this.#mjpegDecoder) {
+      this.#mjpegDecoder.setEpoch(hello.epoch);
     }
-    void epochChanged; // a new epoch arrives as config + IDR; the decoder reconfigures on it
     if (!this.#subscribed) {
       this.#subscribed = true;
       void this.#bootstrapStream();
@@ -794,13 +892,17 @@ class ReferenceScreenConsumer {
 
   #onVideo(frame: VideoFrame): void {
     this.#videoPackets++;
-    this.#decoder.feed(frame);
+    if (this.#h264Decoder) {
+      this.#h264Decoder.feed(frame);
+    } else if (this.#mjpegDecoder) {
+      this.#mjpegDecoder.feed(frame);
+    }
   }
 
-  /** A decoder bound to the next generation, drawing through the shared renderer. */
-  #newDecoder(): ScreenDecoder {
+  /** An H.264 decoder bound to the next generation, drawing through the shared renderer. */
+  #newH264Decoder(): ScreenDecoder {
     const gen = ++this.#decoderGen;
-    const inner = this.#renderer;
+    const inner = this.#renderer!;
     const sink: FrameSink = {
       setSize: (width: number, height: number) => {
         if (gen === this.#decoderGen) inner.setSize(width, height);
@@ -828,6 +930,33 @@ class ReferenceScreenConsumer {
     });
   }
 
+  /** An MJPEG decoder bound to the next generation, drawing through the Canvas2D sink. */
+  #newMJPEGDecoder(initialEpoch: number): MJPEGDecoder {
+    const gen = ++this.#decoderGen;
+    const inner = this.#mjpegSink!;
+    const sink: MJPEGCanvasSink = {
+      setSize: (width: number, height: number) => {
+        if (gen === this.#decoderGen) inner.setSize(width, height);
+      },
+      drawBitmap: (bitmap: ImageBitmap) => {
+        if (gen !== this.#decoderGen) return;
+        if (this.#genDrawStart === 0) this.#genDrawStart = performance.now();
+        inner.drawBitmap(bitmap);
+      },
+    };
+    return new MJPEGDecoder(sink, initialEpoch, {
+      onConsumed: (seq) => {
+        if (gen !== this.#decoderGen) return;
+        const report = this.#water.consume(seq);
+        if (report !== null) this.#sendCredit(report);
+      },
+      onDrawn: () => this.#onDrawn(gen),
+      onError: (msg) => {
+        if (gen === this.#decoderGen) this.#recordError(msg);
+      },
+    });
+  }
+
   /**
    * Asks for a fresh keyframe (a `stream` re-request with `fresh`), at most
    * once per KEYFRAME_REQUEST_INTERVAL_MS; a visibility resume always asks.
@@ -850,6 +979,9 @@ class ReferenceScreenConsumer {
     if (gen !== this.#decoderGen) return;
     this.#genRendered = true;
     this.#maybeReleaseInput();
+    if (this.#mountedCodec === "mjpeg") {
+      this.#onPresentedFrame(performance.now(), null, false);
+    }
   }
 
   #maybeReleaseInput(): void {
@@ -1045,7 +1177,7 @@ class ReferenceScreenConsumer {
       "wheel",
       (ev) => {
         ev.preventDefault();
-        if (!inputAllowed()) return;
+        if (!inputAllowed() || this.#hello?.platform === "ios") return;
         const pt = devicePoint(ev);
         if (!pt) return;
         const unit =
@@ -1331,8 +1463,15 @@ class ScreenShell {
     for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"))) {
       const keycode = Number(btn.dataset.keycode);
       btn.addEventListener("click", () => {
-        if (keycode === AndroidKey.BACK) consumer.sendBackOrScreenOn();
-        else consumer.sendKey(keycode, 0);
+        if (consumer.hello()?.platform === "ios") {
+          if (keycode === AndroidKey.HOME) consumer.sendIOSButton("home");
+          else if (keycode === AndroidKey.VOLUME_UP) consumer.sendIOSButton("volume_up");
+          else if (keycode === AndroidKey.VOLUME_DOWN) consumer.sendIOSButton("volume_down");
+          else if (keycode === AndroidKey.POWER) consumer.sendIOSButton("lock");
+        } else {
+          if (keycode === AndroidKey.BACK) consumer.sendBackOrScreenOn();
+          else consumer.sendKey(keycode, 0);
+        }
         this.#mount.focus({ preventScroll: true });
       });
     }
@@ -1525,29 +1664,33 @@ class ScreenShell {
     }
     const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
       ? "ended"
-      : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
-        ? carrier
-        : st.connected && hello
-          ? "live"
-          : "connecting";
+      : carrier === "booting"
+        ? "booting"
+        : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
+          ? carrier
+          : st.connected && hello
+            ? "live"
+            : "connecting";
     this.#app.dataset.rights = rights;
     this.#app.dataset.phase = phase;
     this.#conn.textContent =
       phase === "live"
         ? "Live"
-        : phase === "reconnecting"
-          ? "Reconnecting…"
-          : phase === "switching"
-            ? "Switching path…"
-            : waitingGrant
-          ? "Waiting for provider…"
-          : phase === "connecting"
-            ? "Connecting…"
-            : this.#released
-              ? "Released"
-              : st.end
-                ? `Ended: ${st.end.code}`
-                : "Disconnected";
+        : phase === "booting"
+          ? `Booting${st.carrierStatus?.boot_phase ? ` (${st.carrierStatus.boot_phase})` : ""}…`
+          : phase === "reconnecting"
+            ? "Reconnecting…"
+            : phase === "switching"
+              ? "Switching path…"
+              : waitingGrant
+                ? "Waiting for provider…"
+                : phase === "connecting"
+                  ? "Connecting…"
+                  : this.#released
+                    ? "Released"
+                    : st.end
+                      ? `Ended: ${st.end.code}`
+                      : "Disconnected";
     this.#device.textContent = hello
       ? `${hello.device_name || this.#lease?.serial || "device"} · ${hello.width}×${hello.height}`
       : waitingGrant && this.#pending?.caller_fingerprint
@@ -1555,6 +1698,11 @@ class ScreenShell {
         : "";
     this.#rights.textContent = rights === "view" ? "View only" : rights;
     this.#rights.classList.toggle("view", rights === "view");
+    const isIOS = hello?.platform === "ios";
+    for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"))) {
+      const kc = Number(btn.dataset.keycode);
+      btn.hidden = isIOS && (kc === AndroidKey.BACK || kc === AndroidKey.APP_SWITCH);
+    }
     const canInput = phase === "live" && this.#consumer.canInput();
     for (const el of this.#controls) el.disabled = !canInput;
     this.#release.hidden = !this.#lease?.release && !this.#released;
@@ -1578,7 +1726,7 @@ class ScreenShell {
 }
 
 /** WebSocket subprotocol negotiated with the Go loopback bridge (internal/screenui). */
-const WS_SUBPROTOCOL = "device-slot-screen.v1";
+const WS_SUBPROTOCOL = "device-slot-screen.v2";
 
 /** Tab- and origin-scoped key keeping the exchanged session token across same-tab reloads. */
 const SESSION_STORAGE_KEY = "device-slot-screen-session";

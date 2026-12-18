@@ -23,9 +23,15 @@ export interface MarkerObservation {
   mediaTime: number | null;
 }
 
+export type RendererKind =
+  | "pending"
+  | "insertable-stream-video"
+  | "bitmap-canvas"
+  | "mjpeg-canvas";
+
 export interface ConsumerState {
   connected: boolean;
-  rendererKind: "insertable-stream-video" | "bitmap-canvas";
+  rendererKind: RendererKind;
   hello: HelloMessage | null;
   videoPackets: number;
   decodedFrames: number;
@@ -53,10 +59,16 @@ export interface ConsumerState {
   decoderMaxPending: number;
   /** The longest the page's ingress queue in front of the decoder got (≤120). */
   decoderMaxIngress: number;
-  /** Deltas the page dropped (decoder full, or no keyframe yet). */
+  /** Deltas or replaced frames dropped by the decoder. */
   framesDropped: number;
   /** Fresh keyframes the page asked for after an overflow or a resume. */
   keyframeRequests: number;
+  /** MJPEG: max concurrent createImageBitmap calls observed (spec §6: <= 1). */
+  mjpegMaxInFlight: number;
+  /** MJPEG: total ImageBitmaps explicitly closed via bitmap.close(). */
+  mjpegBitmapsClosed: number;
+  /** MJPEG: frames discarded due to stale epoch/generation or invalid flags. */
+  mjpegStaleDropped: number;
   /** Whether test-only pixel probes are enabled (never in production). */
   pixelProbes: boolean;
 }

@@ -14,6 +14,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { ConsumerState, MarkerObservation, VectorDecodeResult } from "../src/types.js";
 import {
   FlagVideoKeyFrame,
+  RecordFrameReader,
   WIRE_PROTOCOL,
   decodeRawRecord,
   decodeRecord,
@@ -31,7 +32,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // dist/test/chromium_e2e.test.js -> repo root
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..", "..");
-const WS_SUBPROTOCOL = "device-slot-screen.v1";
+const WS_SUBPROTOCOL = "device-slot-screen.v2";
 const VECTORS_PATH = path.resolve(
   REPO_ROOT,
   "internal",
@@ -1207,7 +1208,7 @@ test(
       conns.push(c);
       c.on("error", () => {});
       c.write(
-        encodeHelloRecord({ protocol: WIRE_PROTOCOL, rights: "interact", codec: "h264", epoch: 1, width: 320, height: 640, stream_gen: "1" }),
+        encodeHelloRecord({ protocol: WIRE_PROTOCOL, rights: "interact", codec: "h264", platform: "android", device_kind: "physical", epoch: 1, width: 320, height: 640, stream_gen: "1" }),
       );
     });
     await new Promise<void>((r) => server.listen(sock, r));
@@ -1282,7 +1283,7 @@ test(
       conns.push(c);
       c.on("error", () => {});
       c.write(
-        encodeHelloRecord({ protocol: WIRE_PROTOCOL, rights: "interact", codec: "h264", epoch: 1, width: 320, height: 640, stream_gen: "1" }),
+        encodeHelloRecord({ protocol: WIRE_PROTOCOL, rights: "interact", codec: "h264", platform: "android", device_kind: "physical", epoch: 1, width: 320, height: 640, stream_gen: "1" }),
       );
     });
     await new Promise<void>((r) => server.listen(sock, r));
@@ -1739,6 +1740,8 @@ test(
             protocol: WIRE_PROTOCOL,
             rights: "interact",
             codec: "h264",
+            platform: "android",
+            device_kind: "physical",
             epoch: 1,
             width: 320,
             height: 240,
@@ -2305,6 +2308,7 @@ test(
   },
 );
 
+
 test(
   "a stalled tab applies backpressure (the host never streams the stall into the page) and resumes to live input-to-glass",
   { timeout: 60_000 },
@@ -2378,6 +2382,427 @@ test(
         ui ? ui.stop() : Promise.resolve(null),
       ]);
       if (harness) assert.equal(await harness.stop(), 0, "Go screen harness did not exit cleanly");
+    }
+  },
+);
+
+// Real valid 160x120 red and 120x160 green baseline JPEGs for matrix row M4.
+const M4_RED_JPEG_HEX =
+  "ffd8ffdb0084000a07070807060a0808080b0a0a0b0e18100e0d0d0e1d15161118231f2524221f2221262b372f26293429212230413134393b3e3e3e252e4449433c48373d3e3b010a0b0b0e0d0e1c10101c3b2822283b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3bffc0001108007800a003012200021101031101ffc401a20000010501010101010100000000000000000102030405060708090a0b100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa0100030101010101010101010000000000000102030405060708090a0b1100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00e768a28af0cfd4828a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a0028a28a00fffd9";
+const M4_GREEN_JPEG_HEX =
+  "ffd8ffdb0084000a07070807060a0808080b0a0a0b0e18100e0d0d0e1d15161118231f2524221f2221262b372f26293429212230413134393b3e3e3e252e4449433c48373d3e3b010a0b0b0e0d0e1c10101c3b2822283b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3bffc000110800a0007803012200021101031101ffc401a20000010501010101010100000000000000000102030405060708090a0b100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa0100030101010101010101010000000000000102030405060708090a0b1100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00bd451457c49f9d051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451400514514005145140051451401fffd9";
+
+test(
+  "matrix row M4: screen/2 MJPEG lazy Canvas2D renderer (<=1 createImageBitmap in flight, bitmap.close(), zero readback, zero CSP violations)",
+  { timeout: 45_000 },
+  async () => {
+    const dir = fs.mkdtempSync(path.join("/tmp", "ds-m4-mjpeg-"));
+    const sock = path.join(dir, "screen.sock");
+    const redJPEG = Uint8Array.from(Buffer.from(M4_RED_JPEG_HEX, "hex"));
+    const greenJPEG = Uint8Array.from(Buffer.from(M4_GREEN_JPEG_HEX, "hex"));
+    const receivedInputs: Array<Record<string, unknown>> = [];
+    const conns: net.Socket[] = [];
+    let sendHelloFn: (() => void) | null = null;
+    let sendRotateFn: (() => void) | null = null;
+    let sendGenCutFn: (() => void) | null = null;
+
+    let connIdx = 0;
+    const mjpegHello1 = encodeHelloRecord({
+      protocol: WIRE_PROTOCOL,
+      rights: "interact",
+      codec: "mjpeg",
+      platform: "ios",
+      device_kind: "simulator",
+      input: ["tap", "swipe", "long_press", "text", "home", "volume_up", "volume_down", "lock"],
+      epoch: 1,
+      width: 160,
+      height: 120,
+      device_name: "iPhone 17 Pro",
+      initial_credits: 8,
+      stream_gen: "1",
+    });
+
+    const server = net.createServer((c) => {
+      connIdx++;
+      conns.push(c);
+      c.on("error", () => {});
+      // Connection #1 is `device-slot screen ui`'s startup probe (reads Hello and closes).
+      if (connIdx === 1) {
+        c.write(mjpegHello1);
+        return;
+      }
+      const reader = new RecordFrameReader();
+      let seq = 0n;
+      let epoch = 1;
+
+      // Send booting status BEFORE initial Hello on the browser's /ws connection
+      // so the test witnesses lazy unmounted renderer + booting status display!
+      c.write(encodeStatusRecord({ state: "booting", boot_phase: "migration" }));
+
+      sendHelloFn = () => {
+        c.write(mjpegHello1);
+        c.write(encodeStatusRecord({ state: "live", path: "direct_lan" }));
+      };
+
+      sendRotateFn = () => {
+        epoch = 2;
+        c.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            input: ["tap", "swipe", "long_press", "text", "home", "volume_up", "volume_down", "lock"],
+            epoch: 2,
+            width: 120,
+            height: 160,
+            device_name: "iPhone 17 Pro",
+            initial_credits: 8,
+            stream_gen: "1",
+          }),
+        );
+        // Send a stale epoch-1 frame followed by valid epoch-2 green frames.
+        c.write(
+          encodeVideoRecord({
+            epoch: 1,
+            seq: ++seq,
+            ptsUs: seq * 33_000n,
+            flags: FlagVideoKeyFrame,
+            captureAgeMs: 5,
+            annexb: redJPEG,
+          }),
+        );
+        for (let i = 0; i < 3; i++) {
+          c.write(
+            encodeVideoRecord({
+              epoch: 2,
+              seq: ++seq,
+              ptsUs: seq * 33_000n,
+              flags: FlagVideoKeyFrame,
+              captureAgeMs: 4,
+              annexb: greenJPEG,
+            }),
+          );
+        }
+      };
+
+      // S2-3: emit a gen-1 frame (which the page's spy holds in flight), then
+      // immediately emit a stream_gen="2" Hello + gen-2 frame before gen-1 settles!
+      sendGenCutFn = () => {
+        c.write(
+          encodeVideoRecord({
+            epoch: 2,
+            seq: ++seq,
+            ptsUs: seq * 33_000n,
+            flags: FlagVideoKeyFrame,
+            captureAgeMs: 2,
+            annexb: redJPEG,
+          }),
+        );
+        c.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            input: ["tap", "swipe", "long_press", "text", "home", "volume_up", "volume_down", "lock"],
+            epoch: 1,
+            width: 160,
+            height: 120,
+            device_name: "iPhone 17 Pro",
+            initial_credits: 8,
+            stream_gen: "2",
+          }),
+        );
+        c.write(
+          encodeVideoRecord({
+            epoch: 1,
+            seq: 1n,
+            ptsUs: 33_000n,
+            flags: FlagVideoKeyFrame,
+            captureAgeMs: 2,
+            annexb: greenJPEG,
+          }),
+        );
+      };
+
+      c.on("data", (chunk) => {
+        for (const rec of reader.push(new Uint8Array(chunk))) {
+          const decoded = decodeRecord(rec);
+          if (decoded.kind === "control") {
+            if (decoded.value.op === "echo") {
+              c.write(encodeAckRecord({ ok: true, echo_nonce: decoded.value.nonce }));
+            } else if (decoded.value.op === "stream") {
+              // Burst 6 frames immediately to exercise <=1 createImageBitmap in-flight & latest-pending slot.
+              for (let i = 0; i < 6; i++) {
+                c.write(
+                  encodeVideoRecord({
+                    epoch,
+                    seq: ++seq,
+                    ptsUs: seq * 33_000n,
+                    flags: FlagVideoKeyFrame,
+                    captureAgeMs: 3,
+                    annexb: redJPEG,
+                  }),
+                );
+              }
+            }
+          } else if (decoded.kind === "input") {
+            receivedInputs.push({ op: decoded.value.op, action: decoded.value.action, x: decoded.value.x, y: decoded.value.y });
+            c.write(encodeAckRecord({ id: decoded.value.id, ok: true }));
+          }
+        }
+      });
+    });
+    await new Promise<void>((r) => server.listen(sock, r));
+
+    let ui: RunningScreenUI | null = null;
+    let browser: Browser | null = null;
+    try {
+      ui = await startScreenUI(sock);
+      browser = await chromium.launch({ headless: true });
+      // Production page (NO __dsScreenProbes) so readback MUST be strictly zero!
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.addInitScript(() => {
+        const w = window as unknown as {
+          __dsCspViolations: string[];
+          __dsVideoDecoderConstructed: number;
+          __dsCanvas2dOpts: unknown[];
+          __dsBitmapCalls: number;
+          __dsBitmapInFlight: number;
+          __dsBitmapMaxInFlight: number;
+          __dsBitmapCloses: number;
+          __dsReadbacks: Record<string, number>;
+        };
+        w.__dsCspViolations = [];
+        w.__dsVideoDecoderConstructed = 0;
+        w.__dsCanvas2dOpts = [];
+        w.__dsBitmapCalls = 0;
+        w.__dsBitmapInFlight = 0;
+        w.__dsBitmapMaxInFlight = 0;
+        w.__dsBitmapCloses = 0;
+        w.__dsReadbacks = {};
+
+        document.addEventListener("securitypolicyviolation", (ev) => {
+          w.__dsCspViolations.push(`${ev.violatedDirective}:${ev.blockedURI}`);
+        });
+
+        // Spy on VideoDecoder construction: MJPEG must NEVER instantiate WebCodecs!
+        if (typeof globalThis.VideoDecoder === "function") {
+          const OrigVD = globalThis.VideoDecoder;
+          globalThis.VideoDecoder = new Proxy(OrigVD, {
+            construct(target, args, newTarget) {
+              w.__dsVideoDecoderConstructed++;
+              return Reflect.construct(target, args, newTarget);
+            },
+          });
+        }
+
+        // Spy on Canvas getContext("2d", opts) to verify { alpha: false, desynchronized: true }.
+        const origGetCtx = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, opts?: unknown) {
+          if (type === "2d") {
+            w.__dsCanvas2dOpts.push(opts ?? null);
+          }
+          return origGetCtx.apply(this, [type, opts] as Parameters<typeof origGetCtx>);
+        } as typeof HTMLCanvasElement.prototype.getContext;
+
+        // Spy on createImageBitmap concurrency (including an optional hold gate for S2-3)
+        // and ImageBitmap.prototype.close().
+        const origClose = ImageBitmap.prototype.close;
+        ImageBitmap.prototype.close = function (this: ImageBitmap) {
+          w.__dsBitmapCloses++;
+          return origClose.call(this);
+        };
+        const gateHost = window as unknown as {
+          __dsHoldNextDecode?: boolean;
+          __dsHeldDecodeRelease?: (() => void) | null;
+          __dsHeldDecodeArrived?: boolean;
+        };
+        gateHost.__dsHoldNextDecode = false;
+        gateHost.__dsHeldDecodeRelease = null;
+        gateHost.__dsHeldDecodeArrived = false;
+        const origCreate = globalThis.createImageBitmap;
+        globalThis.createImageBitmap = (async (...args: Parameters<typeof createImageBitmap>) => {
+          w.__dsBitmapCalls++;
+          w.__dsBitmapInFlight++;
+          if (w.__dsBitmapInFlight > w.__dsBitmapMaxInFlight) {
+            w.__dsBitmapMaxInFlight = w.__dsBitmapInFlight;
+          }
+          try {
+            const bm = await origCreate(...args);
+            if (gateHost.__dsHoldNextDecode) {
+              gateHost.__dsHoldNextDecode = false;
+              gateHost.__dsHeldDecodeArrived = true;
+              await new Promise<void>((resolve) => {
+                gateHost.__dsHeldDecodeRelease = resolve;
+              });
+              gateHost.__dsHeldDecodeRelease = null;
+            }
+            return bm;
+          } finally {
+            w.__dsBitmapInFlight--;
+          }
+        }) as typeof createImageBitmap;
+
+        // Spy on every pixel-readback API (excluding createImageBitmap which is the MJPEG decode primitive).
+        const wrapReadback = (proto: object | undefined, name: string, label: string) => {
+          if (!proto) return;
+          const orig = (proto as Record<string, unknown>)[name];
+          if (typeof orig !== "function") return;
+          (proto as Record<string, unknown>)[name] = function (this: unknown, ...args: unknown[]) {
+            w.__dsReadbacks[label] = (w.__dsReadbacks[label] ?? 0) + 1;
+            return (orig as (...a: unknown[]) => unknown).apply(this, args);
+          };
+        };
+        wrapReadback(globalThis.CanvasRenderingContext2D?.prototype, "getImageData", "2d.getImageData");
+        wrapReadback(globalThis.OffscreenCanvasRenderingContext2D?.prototype, "getImageData", "offscreen.getImageData");
+        wrapReadback(globalThis.WebGLRenderingContext?.prototype, "readPixels", "webgl.readPixels");
+        wrapReadback(globalThis.WebGL2RenderingContext?.prototype, "readPixels", "webgl2.readPixels");
+        wrapReadback(globalThis.VideoFrame?.prototype, "copyTo", "VideoFrame.copyTo");
+        wrapReadback(globalThis.HTMLCanvasElement?.prototype, "toDataURL", "canvas.toDataURL");
+        wrapReadback(globalThis.HTMLCanvasElement?.prototype, "toBlob", "canvas.toBlob");
+      });
+
+      const pageErrors: string[] = [];
+      const consoleErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+
+      await page.goto(ui.info.url, { waitUntil: "domcontentloaded" });
+      await waitUntil("MJPEG test server accepted connection", () => sendHelloFn !== null, 10_000);
+
+      // 1. Before Hello arrives: renderer is LAZILY unmounted ("pending") and booting status renders.
+      await page.waitForFunction(
+        () => (document.getElementById("conn-state")?.textContent ?? "").includes("Booting (migration)"),
+        { timeout: 10_000 },
+      );
+      const preHello = await page.evaluate(() => ({
+        state: window.__dsScreen?.getState(),
+        hasDisplayEl: document.getElementById("screen-display") !== null,
+      }));
+      assert.equal(preHello.state?.rendererKind, "pending", "renderer must mount lazily on Hello.codec");
+      assert.equal(preHello.hasDisplayEl, false, "no display element before Hello");
+
+      // 2. Deliver MJPEG Hello and initial burst -> Canvas2D mounts lazily and draws frames.
+      sendHelloFn!();
+      await waitForFirstFrame(page);
+
+      // 3. Deliver geometry epoch 2 + stale epoch-1 frame + epoch-2 green frames.
+      sendRotateFn!();
+      await page.waitForFunction(
+        () => {
+          const st = window.__dsScreen?.getState();
+          return st && st.hello?.epoch === 2 && st.mjpegStaleDropped >= 1 && st.decodedFrames >= 2;
+        },
+        { timeout: 10_000 },
+      );
+
+      // 3b. S2-3 regression witness: hold the next createImageBitmap Promise while
+      // a stream_gen="2" Hello + gen-2 frame arrive; global max concurrency MUST remain 1!
+      await page.evaluate(() => {
+        const g = window as unknown as { __dsHoldNextDecode: boolean; __dsHeldDecodeArrived: boolean };
+        g.__dsHeldDecodeArrived = false;
+        g.__dsHoldNextDecode = true;
+      });
+      sendGenCutFn!();
+      await page.waitForFunction(
+        () => {
+          const g = window as unknown as { __dsHeldDecodeArrived: boolean };
+          const st = window.__dsScreen?.getState();
+          return g.__dsHeldDecodeArrived && st?.hello?.stream_gen === "2";
+        },
+        { timeout: 10_000 },
+      );
+      // Give the consumer event loop a chance to (incorrectly) issue a 2nd decode if broken.
+      await page.waitForTimeout(50);
+      const midCut = await page.evaluate(() => {
+        const w = window as unknown as { __dsBitmapInFlight: number; __dsBitmapMaxInFlight: number; __dsHeldDecodeRelease?: (() => void) | null };
+        const res = { inFlight: w.__dsBitmapInFlight, maxInFlight: w.__dsBitmapMaxInFlight };
+        w.__dsHeldDecodeRelease?.();
+        return res;
+      });
+      assert.equal(midCut.inFlight, 1, `expected exactly 1 in-flight decode across gen cut, got ${midCut.inFlight}`);
+      assert.equal(midCut.maxInFlight, 1, `global createImageBitmap concurrency exceeded 1 across gen cut: ${midCut.maxInFlight}`);
+      await page.waitForFunction(
+        () => {
+          const w = window as unknown as { __dsBitmapInFlight: number };
+          const st = window.__dsScreen?.getState();
+          return w.__dsBitmapInFlight === 0 && st?.hello?.stream_gen === "2" && st?.streamGenChanges >= 1;
+        },
+        { timeout: 10_000 },
+      );
+
+      // 4. Verify iOS hardware bar (Back/Recents hidden) and interactive tap + Home button.
+      const backHidden = await page.locator('button[data-keycode="4"]').evaluate((el) => (el as HTMLElement).hidden);
+      const recentsHidden = await page.locator('button[data-keycode="187"]').evaluate((el) => (el as HTMLElement).hidden);
+      assert.equal(backHidden, true, "Android Back button should be hidden for iOS");
+      assert.equal(recentsHidden, true, "Android Recents button should be hidden for iOS");
+
+      await page.locator('button[data-keycode="3"]').click();
+      const box = await page.locator("#screen-display").boundingBox();
+      assert.ok(box && box.width > 0 && box.height > 0);
+      await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+      await waitUntil(
+        "received home + touch inputs",
+        () => receivedInputs.some((i) => i.op === "home") && receivedInputs.some((i) => i.op === "touch" && i.action === "up"),
+        5_000,
+      );
+
+      // 5. Collect telemetry and verify EVERY Row M4 assertion.
+      const report = await page.evaluate(() => {
+        const w = window as unknown as {
+          __dsCspViolations: string[];
+          __dsVideoDecoderConstructed: number;
+          __dsCanvas2dOpts: unknown[];
+          __dsBitmapCalls: number;
+          __dsBitmapMaxInFlight: number;
+          __dsBitmapCloses: number;
+          __dsReadbacks: Record<string, number>;
+        };
+        return {
+          state: window.__dsScreen!.getState(),
+          cspViolations: w.__dsCspViolations,
+          videoDecoderConstructed: w.__dsVideoDecoderConstructed,
+          canvas2dOpts: w.__dsCanvas2dOpts,
+          bitmapCalls: w.__dsBitmapCalls,
+          bitmapMaxInFlight: w.__dsBitmapMaxInFlight,
+          bitmapCloses: w.__dsBitmapCloses,
+          readbacks: w.__dsReadbacks,
+        };
+      });
+
+      assert.equal(report.state.rendererKind, "mjpeg-canvas");
+      assert.equal(report.videoDecoderConstructed, 0, "WebCodecs VideoDecoder must never be instantiated for MJPEG");
+      assert.ok(
+        report.canvas2dOpts.some(
+          (o) => typeof o === "object" && o !== null && (o as Record<string, unknown>).alpha === false && (o as Record<string, unknown>).desynchronized === true,
+        ),
+        `expected getContext("2d", {alpha:false, desynchronized:true}), got ${JSON.stringify(report.canvas2dOpts)}`,
+      );
+      assert.ok(report.bitmapCalls >= 2, `expected >=2 createImageBitmap calls, got ${report.bitmapCalls}`);
+      assert.ok(report.bitmapMaxInFlight <= 1, `createImageBitmap max in-flight ${report.bitmapMaxInFlight} > 1`);
+      assert.ok(report.state.mjpegMaxInFlight <= 1, `state.mjpegMaxInFlight ${report.state.mjpegMaxInFlight} > 1`);
+      assert.equal(report.bitmapCloses, report.bitmapCalls, "every ImageBitmap must be closed via bitmap.close()");
+      assert.ok(report.state.mjpegBitmapsClosed >= report.state.decodedFrames);
+      assert.ok(report.state.mjpegStaleDropped >= 1, "stale epoch-1 frame must be discarded");
+      assert.deepEqual(report.readbacks, {}, `unexpected production readback: ${JSON.stringify(report.readbacks)}`);
+      assert.deepEqual(report.cspViolations, [], `unexpected CSP violations: ${JSON.stringify(report.cspViolations)}`);
+      assert.deepEqual(consoleErrors, [], `unexpected console errors: ${JSON.stringify(consoleErrors)}`);
+      assert.deepEqual(pageErrors, [], `unexpected page errors: ${JSON.stringify(pageErrors)}`);
+      assert.deepEqual(report.state.errors, [], `unexpected consumer errors: ${JSON.stringify(report.state.errors)}`);
+    } finally {
+      await Promise.allSettled([
+        browser ? browser.close() : Promise.resolve(),
+        ui ? ui.stop() : Promise.resolve(null),
+      ]);
+      for (const c of conns) c.destroy();
+      await new Promise((r) => server.close(() => r(undefined)));
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   },
 );

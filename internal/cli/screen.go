@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"math"
 	"os"
 	"os/signal"
@@ -29,7 +32,7 @@ import (
 func screenGroup() registry.Group {
 	return registry.Group{
 		Name:    "screen",
-		Summary: "stream Android screen video and inject typed input over a leased screen session",
+		Summary: "stream Android (H.264) or iOS (MJPEG) screen video and inject typed input over a leased screen session",
 	}
 }
 
@@ -141,22 +144,22 @@ func screenVerbs(program string) []*registry.Verb {
 		},
 		{
 			Path:       []string{"screen", "shot"},
-			Summary:    "capture the cached current-epoch GOP (or --fresh epoch) as PNG or raw H.264",
+			Summary:    "capture the current screen frame as PNG (pure-Go for MJPEG, ffmpeg for H.264), raw JPEG, or raw H.264",
 			Mutating:   true,
 			Idempotent: true,
 			Flags: screenClientFlags(
 				registry.Flag{Name: "out", Short: "o", Kind: registry.FlagString, Input: sanitize.Path, Help: "output file path (required)"},
-				registry.Flag{Name: "format", Kind: registry.FlagString, Input: sanitize.Name, Default: "png", Help: "output format: png (via ffmpeg) or h264"},
-				registry.Flag{Name: "fresh", Kind: registry.FlagBool, Help: "force a fresh encoder epoch via RESET_VIDEO first"},
+				registry.Flag{Name: "format", Kind: registry.FlagString, Input: sanitize.Name, Default: "png", Help: "output format: png (pure-Go for MJPEG, ffmpeg for H.264), jpeg (MJPEG), or h264 (H.264)"},
+				registry.Flag{Name: "fresh", Kind: registry.FlagBool, Help: "force a fresh encoder epoch or next MJPEG frame first"},
 			),
-			Guardrails: []string{"decodes via PATH-resolved ffmpeg (dependency_missing with --format h264 hint when absent)"},
+			Guardrails: []string{"MJPEG decodes JPEG->PNG in pure Go (zero ffmpeg); H.264 uses PATH-resolved ffmpeg (dependency_missing with --format h264 hint when absent)"},
 			Examples:   []string{program + " screen shot -o screen.png"},
 			Run:        runScreenShot,
 			Text:       textScreenShot,
 		},
 		{
 			Path:       []string{"screen", "watch"},
-			Summary:    "stream device-slot-screen/1 framed records (or raw H.264) to stdout or a file",
+			Summary:    "stream device-slot-screen/2 framed records (or raw H.264) to stdout or a file",
 			Idempotent: true,
 			Output:     registry.OutputPassthrough,
 			Flags: screenClientFlags(
@@ -746,8 +749,8 @@ func runScreenShot(env *registry.Env, in registry.Input) (registry.Result, error
 	if format == "" {
 		format = "png"
 	}
-	if format != "png" && format != "h264" {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"screen", "shot"}, "--format must be png or h264, got %q", format)
+	if format != "png" && format != "jpeg" && format != "h264" {
+		return registry.Result{}, registry.UsageFor(env.Program, []string{"screen", "shot"}, "--format must be png, jpeg, or h264, got %q", format)
 	}
 	fresh := in.Bool("fresh")
 	sockPath, err := resolveScreenSocket(env, in, []string{"screen", "shot"})
@@ -771,12 +774,33 @@ func runScreenShot(env *registry.Env, in registry.Input) (registry.Result, error
 			return registry.Result{}, err
 		}
 		var payload []byte
-		if format == "h264" {
-			payload = shot.AnnexB
-		} else {
-			payload, err = execrun.DecodeH264ToPNG(ctx, env.Getenv("PATH"), env.Cwd, shot.AnnexB)
-			if err != nil {
-				return registry.Result{}, err
+		switch shot.Codec {
+		case screen.CodecMJPEG:
+			switch format {
+			case "png":
+				payload, err = decodeJPEGToPNG(shot.AnnexB)
+				if err != nil {
+					return registry.Result{}, err
+				}
+			case "jpeg":
+				if len(shot.AnnexB) < 4 || shot.AnnexB[0] != 0xFF || shot.AnnexB[1] != 0xD8 {
+					return registry.Result{}, envelope.New(envelope.CodeInternal, "MJPEG snapshot frame is not a valid JPEG")
+				}
+				payload = shot.AnnexB
+			default:
+				return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "cannot export --format %s from an MJPEG screen session; use --format png or --format jpeg", format)
+			}
+		default: // h264
+			switch format {
+			case "h264":
+				payload = shot.AnnexB
+			case "png":
+				payload, err = execrun.DecodeH264ToPNG(ctx, env.Getenv("PATH"), env.Cwd, shot.AnnexB)
+				if err != nil {
+					return registry.Result{}, err
+				}
+			default:
+				return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "cannot export --format %s from an H.264 screen session; use --format png or --format h264", format)
 			}
 		}
 		if err := writeFileAtomic(outPath, payload, 0o644); err != nil {
@@ -880,6 +904,9 @@ func runScreenWatch(env *registry.Env, in registry.Input) (registry.Result, erro
 	defer cl.Close()
 
 	rawH264 := format == "h264"
+	if rawH264 && cl.Hello().Codec == screen.CodecMJPEG {
+		return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "cannot stream --format h264 from an MJPEG screen session; use --format wire")
+	}
 	if outPath == "" {
 		// Stream directly to stdout without envelope wrapper; if a mid-stream
 		// failure occurs after binary bytes were written to stdout, report the
@@ -927,6 +954,20 @@ func runScreenWatch(env *registry.Env, in registry.Input) (registry.Result, erro
 		LastSeq: stats.LastSeq,
 		Socket:  sockPath,
 	})
+}
+
+// decodeJPEGToPNG decodes a single JPEG frame into PNG bytes in pure Go
+// (zero ffmpeg, zero CGO; v1.0.0 spec §6).
+func decodeJPEGToPNG(jpegBytes []byte) ([]byte, error) {
+	img, err := jpeg.Decode(bytes.NewReader(jpegBytes))
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "decode MJPEG frame: %v", err)
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, img); err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "encode PNG snapshot: %v", err)
+	}
+	return out.Bytes(), nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

@@ -51,6 +51,7 @@ type screenUIInfo struct {
 	URL        string         `json:"url,omitempty"`
 	Opened     bool           `json:"opened"`
 	Rights     screen.Rights  `json:"rights,omitempty"`
+	BootPhase  string         `json:"boot_phase,omitempty"`
 	Width      uint32         `json:"width,omitempty"`
 	Height     uint32         `json:"height,omitempty"`
 	DeviceName string         `json:"device_name,omitempty"`
@@ -62,6 +63,12 @@ func textScreenUI(d any) string {
 	info := d.(screenUIInfo)
 	if info.DryRun {
 		return fmt.Sprintf("dry-run screen ui socket=%s open=%v", info.Socket, info.Opened)
+	}
+	if info.BootPhase != "" && info.Width == 0 {
+		if info.URL != "" {
+			return fmt.Sprintf("screen ui ready (booting: %s): open %s", info.BootPhase, info.URL)
+		}
+		return fmt.Sprintf("screen ui opened in the default browser (booting: %s) at %s; press Ctrl-C to stop", info.BootPhase, info.Origin)
 	}
 	if info.URL != "" {
 		return fmt.Sprintf("screen ui ready (%s, %dx%d): open %s", info.Rights, info.Width, info.Height, info.URL)
@@ -81,17 +88,21 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	}
 
 	// Fail fast, before binding any listener, when no screen session serves
-	// the socket; the hello also tells the user which rights they hold.
+	// the socket. Probe returns immediately on either RecordHello or a
+	// pre-Hello RecordStatus(booting) so standalone `screen ui` opens during
+	// cold simulator boot instead of timing out before Hello arrives (S2-7).
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	probe, err := screen.Dial(probeCtx, sockPath)
+	probeRes, err := screen.Probe(probeCtx, sockPath)
 	probeCancel()
 	if err != nil {
 		return registry.Result{}, err
 	}
-	hello := probe.Hello()
-	_ = probe.Close()
+	var probedRights screen.Rights
+	if probeRes.HasHello {
+		probedRights = probeRes.Hello.Rights
+	}
 
-	lease := resolveScreenUILease(env, in, sockPath, hello.Rights)
+	lease := resolveScreenUILease(env, in, sockPath, probedRights)
 	cfg := screenui.Config{SocketPath: sockPath, Now: env.Now}
 	if lease != nil {
 		cfg.Lease = lease.read
@@ -108,13 +119,17 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 		return registry.Result{}, err
 	}
 	info := screenUIInfo{
-		Socket:     sockPath,
-		Origin:     srv.Origin(),
-		Rights:     hello.Rights,
-		Width:      hello.Width,
-		Height:     hello.Height,
-		DeviceName: hello.DeviceName,
-		Lease:      lease,
+		Socket: sockPath,
+		Origin: srv.Origin(),
+		Lease:  lease,
+	}
+	if probeRes.HasHello {
+		info.Rights = probeRes.Hello.Rights
+		info.Width = probeRes.Hello.Width
+		info.Height = probeRes.Hello.Height
+		info.DeviceName = probeRes.Hello.DeviceName
+	} else if probeRes.Booting {
+		info.BootPhase = probeRes.BootPhase
 	}
 	var warnings []string
 	if noOpen {

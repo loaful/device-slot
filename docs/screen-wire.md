@@ -1,15 +1,16 @@
-# `device-slot-screen/1` Wire Protocol Contract
+# `device-slot-screen/2` Wire Protocol Contract
 
-`device-slot-screen/1` is the versioned framing, media, input, and flow-control wire protocol spoken by `device-slot` over per-lease `screen.sock` AF_UNIX sockets (and over remote screen tunnel lanes). It shields consumers from `scrcpy-server`'s internal wire format and provides decoder-ready H.264 Annex-B video packets alongside strictly validated, allowlisted input events.
+`device-slot-screen/2` is the versioned dual-codec framing, media, input, and flow-control wire protocol spoken by `device-slot` over per-lease `screen.sock` AF_UNIX sockets, remote screen tunnel lanes, and `screenui` WebSockets (`device-slot-screen.v2`). It carries both Android H.264 Annex-B video (`scrcpy-server`) and iOS MJPEG video (`WebDriverAgent`) behind strictly validated, allowlisted input events with zero new record type numbers beyond `0x01`..`0x07`. `device-slot-screen/1` is removed with no compatibility path.
 
 ## 1. Transport Binding
 
 - **Local socket path:** `<stateDir>/leases/<leaseID>/screen.sock`, permissions `0600`, inside the tool-owned `0500` per-lease directory (exported via `DEVICE_SLOT_SCREEN_SOCKET`).
+- **WebUI WebSocket binding:** `ws://127.0.0.1:<port>/ws` with required WebSocket subprotocol `device-slot-screen.v2` plus `auth.<session-token>`.
 - **Direction labels:**
   - `h2c`: Host (server) to Caller (client).
   - `c2h`: Caller (client) to Host (server).
-- **Initial handshake:** Immediately after accepting a connection, the host sends one `RecordHello` (`0x01`) advertising `protocol: "device-slot-screen/1"`, granted `rights`, `codec: "h264"`, active geometry `epoch`, display `width`/`height`, optional `device_name`, and `initial_credits`. A client MUST reject any `hello` whose `protocol` is not `"device-slot-screen/1"`.
-- **Stream vs. input-only connections:** A client may send `RecordInput` and `RecordControl` (`echo`, `shot`, `stream`, `credit`) immediately after reading `RecordHello`. Video frames are streamed only after the client sends `RecordControl{op: "stream"}` (live stream) or `RecordControl{op: "shot"}` (single-GOP snapshot).
+- **Initial handshake:** Immediately after accepting a connection (or following transient `RecordStatus{state: "booting", boot_phase}` updates while a shutdown iOS simulator boots), the host sends one `RecordHello` (`0x01`) advertising `protocol: "device-slot-screen/2"`, granted `rights`, `codec` (`"h264"` or `"mjpeg"`), `platform` (`"android"` or `"ios"`), `device_kind` (`"physical"`, `"emulator"`, or `"simulator"`), supported `input` ops, active geometry `epoch` (`>= 1`), display `width`/`height`, optional `device_name`, `stream_gen`, and `initial_credits`. Clients MUST fail closed on any `hello` whose `protocol` is not `"device-slot-screen/2"`, whose `codec`/`platform`/`device_kind`/`input` is outside the closed sets, whose `epoch == 0`, or on any mid-stream codec change or retrograde `epoch`/`stream_gen`.
+- **Stream vs. input-only connections:** A client may send `RecordInput` and `RecordControl` (`echo`, `shot`, `stream`, `credit`) immediately after reading `RecordHello`. Video frames are streamed only after the client sends `RecordControl{op: "stream"}` (live stream) or `RecordControl{op: "shot"}` (single-GOP H.264 or single-frame MJPEG snapshot).
 
 ## 2. Record Framing & Size Caps
 
@@ -35,13 +36,13 @@ Every record on the wire uses the following big-endian framing:
 
 | Type | Name | Direction | Body Encoding | Summary |
 |---|---|---|---|---|
-| `0x01` | `RecordHello` | `h2c` | JSON | Session metadata, rights, codec, active geometry epoch, dimensions, initial credits |
-| `0x02` | `RecordVideo` | `h2c` | Binary header (25 B) + Annex-B bytes | H.264 Annex-B configuration, keyframe, delta, or snapshot frame |
+| `0x01` | `RecordHello` | `h2c` | JSON | Session metadata, rights, codec (`h264`/`mjpeg`), platform, device kind, input ops, active geometry epoch, dimensions, initial credits |
+| `0x02` | `RecordVideo` | `h2c` | Binary header (25 B) + payload | H.264 Annex-B configuration/keyframe/delta packet, or one complete MJPEG JPEG frame (SOI..EOI, `<= 2 MiB`) |
 | `0x03` | `RecordInput` | `c2h` | JSON | Typed allowlisted input event with monotonic `id`, `epoch`, and optional piggybacked `credit_seq` |
 | `0x04` | `RecordAck` | `h2c` / `c2h` | JSON | `h2c`: input control-socket write ack or echo reply; `c2h`: standalone cumulative video credit |
-| `0x05` | `RecordControl` | `c2h` | JSON | Subscription & session control: `stream`, `shot`, `credit`, `echo` |
+| `0x05` | `RecordControl` | `c2h` | JSON | Subscription & session control: `stream`, `stop_stream`, `shot`, `credit`, `echo`, `release_inputs` |
 | `0x06` | `RecordEnd` | `h2c` | JSON | Terminal stream/shot completion (`code: "ok"`) or session error/revocation |
-| `0x07` | `RecordStatus` | `h2c` | JSON | Transient carrier status (`switching`, `reconnecting`, `live`); never terminal, never an error |
+| `0x07` | `RecordStatus` | `h2c` | JSON | Transient lifecycle/carrier status (`booting`, `switching`, `reconnecting`, `live`); never terminal, never an error |
 
 Unknown record types MUST be rejected by consumers; on `c2h`, the host responds with `RecordAck{ok: false, code: "service_not_allowed"}`.
 
@@ -53,9 +54,12 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 
 ```json
 {
-  "protocol": "device-slot-screen/1",
+  "protocol": "device-slot-screen/2",
   "rights": "interact",
   "codec": "h264",
+  "platform": "android",
+  "device_kind": "physical",
+  "input": ["touch", "scroll", "key", "text", "back_or_screen_on"],
   "epoch": 1,
   "width": 1080,
   "height": 2400,
@@ -67,41 +71,44 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 
 | Field | JSON Type | Required | Description |
 |---|---|---|---|
-| `protocol` | string | yes | Must equal `"device-slot-screen/1"` |
+| `protocol` | string | yes | Must equal `"device-slot-screen/2"` (`"device-slot-screen/1"` is rejected) |
 | `rights` | string | yes | Granted screen rights tier: `"view"`, `"interact"`, or `"debug"` |
-| `codec` | string | yes | Always `"h264"` in v1 |
-| `epoch` | uint32 | yes | Active geometry/config epoch (`>= 1`); strictly increases on resize, encoder restart, or mid-stream SPS/PPS change |
+| `codec` | string | yes | Closed enum: `"h264"` (Android) or `"mjpeg"` (iOS) |
+| `platform` | string | yes | Closed enum: `"android"` or `"ios"` |
+| `device_kind` | string | yes | Closed enum: `"physical"`, `"emulator"`, or `"simulator"` |
+| `input` | string[] | no | Closed list of input ops supported on this device (omitted on `"view"` rights): Android `["touch","scroll","key","text","back_or_screen_on"]`; iOS `["tap","swipe","long_press","text","home","volume_up","volume_down","lock"]` |
+| `epoch` | uint32 | yes | Active geometry/config epoch (`>= 1`); strictly increases on resize, encoder restart, mid-stream SPS/PPS change, or MJPEG SOF0/SOF2 dimension change |
 | `width` | uint32 | yes | Active display width in pixels |
 | `height` | uint32 | yes | Active display height in pixels |
 | `device_name` | string | no | Sanitized device label (omitted when empty) |
-| `stream_gen` | string | no | Stream generation: canonical decimal uint64 `>= 1`, no leading zeros. A new value means a new attachment of the same lease-scoped capture (see §4.8); the client restarts its decoder from the next config + IDR. Every host sends it, and a client echoes it on every lane-scoped record (§4.5) |
+| `stream_gen` | string | no | Stream generation: canonical decimal uint64 `>= 1`, no leading zeros. A new value means a new attachment of the same lease-scoped capture (see §4.8). Every remote host sends it, and a client echoes it on every lane-scoped record (§4.5) |
 | `initial_credits` | uint32 | no | Baseline initial credit window advertised in the connect `hello` (`16` by default; omitted or `0` on mid-stream epoch updates). Note: upon `op: "stream"`, the subscriber's actual wire credit window is sized from the RTT, the credit cadence and `targetFPS` (§6) and resized when `rtt_ms` is reported. |
 
 ### 4.2 `RecordVideo` (`0x02`, `h2c`, Binary)
 
-Binary header of exactly **25 bytes** (all multi-byte integers are unsigned big-endian) followed immediately by raw H.264 Annex-B NAL unit bytes:
+Binary header of exactly **25 bytes** (all multi-byte integers are unsigned big-endian) followed immediately by the codec-specific payload (raw H.264 Annex-B NAL unit bytes when `codec == "h264"`, or one complete JPEG frame SOI..EOI `<= 2 MiB` when `codec == "mjpeg"`):
 
 ```text
 Offset  Size  Field           Type        Description
 ------  ----  --------------  ----------  ----------------------------------------------------
-0       4     epoch           uint32 BE   Geometry/config epoch for this packet
+0       4     epoch           uint32 BE   Geometry/config epoch for this packet (must be >= 1)
 4       8     seq             uint64 BE   Strictly increasing session video sequence number
 12      8     pts_us          uint64 BE   Presentation timestamp in microseconds (0 for config)
 20      1     flags           uint8       Bitmask of video packet flags (see table below)
 21      4     capture_age_ms  uint32 BE   Host capture age in ms (0 live; >= 0 cached/snapshot)
-25      var   annexb          []byte      Raw H.264 Annex-B NAL unit bytes (00 00 00 01 / 00 00 01)
+25      var   payload         []byte      H.264 Annex-B bytes (h264) or complete JPEG (mjpeg)
 ```
 
-Bodies shorter than 25 bytes MUST be rejected.
+Bodies shorter than 25 bytes or with `epoch == 0` MUST be rejected. Video frames whose `epoch` exceeds the latest accepted `Hello.epoch` MUST fail closed; frames whose `epoch` is behind the latest accepted `Hello.epoch` are stale and MUST be discarded without forwarding or rendering.
 
 #### Video Flag Bits (`flags`)
 
 | Bit | Value | Constant | Meaning |
 |---|---|---|---|
-| `0` | `0x01` | `FlagVideoConfig` | Packet carries standalone H.264 SPS/PPS Annex-B parameter sets (`pts_us == 0`) |
-| `1` | `0x02` | `FlagVideoKeyFrame` | Packet is an IDR keyframe; host guarantees current-epoch SPS/PPS are prepended in `annexb` |
+| `0` | `0x01` | `FlagVideoConfig` | H.264 only: packet carries standalone SPS/PPS Annex-B parameter sets (`pts_us == 0`). MUST NEVER be set on `mjpeg` frames |
+| `1` | `0x02` | `FlagVideoKeyFrame` | Keyframe: for `h264`, IDR with current-epoch SPS/PPS prepended; for `mjpeg`, ALWAYS set on every complete JPEG frame |
 | `2` | `0x04` | `FlagVideoSnapshot` | Packet was served as part of a `shot` response |
-| `3..7` | `0xf8` | reserved | Must be `0` when emitted by v1 hosts |
+| `3..7` | `0xf8` | reserved | Must be `0` when emitted by v2 hosts |
 
 ### 4.3 `RecordInput` (`0x03`, `c2h`, JSON)
 
@@ -203,7 +210,8 @@ On live streams, any `RecordEnd` indicates the stream has terminated and the ser
 
 | Field | JSON Type | Required | Description |
 |---|---|---|---|
-| `state` | string | yes | `"switching"` (make-before-break path change in progress), `"reconnecting"` (the screen lane was lost with the lease alive), or `"live"` (the new attachment delivered its first keyframe) |
+| `state` | string | yes | `"booting"` (iOS simulator booting on Grant before initial `RecordHello`), `"switching"` (make-before-break path change in progress), `"reconnecting"` (the screen lane was lost with the lease alive), or `"live"` (the new attachment delivered its first keyframe) |
+| `boot_phase` | string | no | Closed simulator boot phase enum (`"starting"`, `"booting"`, `"migration"`, `"ready"`, `"failed"`), permitted ONLY when `state == "booting"` |
 | `path` | string | no | Committed carrier class: `"direct_lan"`, `"direct_p2p"`, `"turn_udp"`, or `"relay"` |
 | `rtt_ms` | uint32 | no | Smoothed carrier RTT when known |
 | `reason` | string | no | `"carrier_lost"`, `"lane_lost"`, `"planned_switch"`, `"degraded"`, `"upgrade"`, or `"recovered"` |
@@ -233,7 +241,7 @@ A screen lane can be lost while its lease stays alive (a relay screen WebSocket 
 
 Platform WebUI consumers SHOULD decode `RecordVideo` with `@yume-chan/scrcpy-decoder-webcodecs` (version-independent WebCodecs H.264 decoder; do **not** use `@yume-chan/scrcpy`'s protocol client, whose protocol stops at scrcpy 3.3.3).
 
-`@yume-chan/scrcpy-decoder-webcodecs`'s `H264Decoder` expects a `{ type: "configuration", data: Uint8Array }` packet containing Annex-B SPS/PPS before any `{ type: "data", keyframe: boolean, data: Uint8Array }` packet, and automatically prepends `configuration.data` onto the first keyframe passed to `VideoDecoder`. Because `device-slot-screen/1` late joiners receive a cached `FlagVideoKeyFrame` (with prepended SPS/PPS) without a preceding standalone `FlagVideoConfig` packet, browser consumers MUST:
+`@yume-chan/scrcpy-decoder-webcodecs`'s `H264Decoder` expects a `{ type: "configuration", data: Uint8Array }` packet containing Annex-B SPS/PPS before any `{ type: "data", keyframe: boolean, data: Uint8Array }` packet, and automatically prepends `configuration.data` onto the first keyframe passed to `VideoDecoder`. Because `device-slot-screen/2` H.264 late joiners receive a cached `FlagVideoKeyFrame` (with prepended SPS/PPS) without a preceding standalone `FlagVideoConfig` packet, browser consumers MUST:
 
 1. On `FlagVideoConfig` (`flags & 0x01`): if the decoder is already configured with identical parameter-set bytes for the current `epoch` and is not awaiting a keyframe, skip re-feeding the redundant config (because `@yume-chan/scrcpy-decoder-webcodecs`'s `H26xDecoder` resets `#configured = false` on every `configuration` packet and would reject a subsequent delta frame). Otherwise, feed `{ type: "configuration", data: frame.annexb }`, remember the configured SPS/PPS bytes and `epoch`, and set `awaitingKeyframe = true` until the next IDR arrives.
 2. On `FlagVideoKeyFrame` (`flags & 0x02`): split leading Annex-B parameter-set NAL units (`nal_unit_type` `7` = SPS, `8` = PPS) from the remaining slice NAL units (`IDR`, etc.):
@@ -255,7 +263,8 @@ The v0.9.0 input-to-glass pipeline (spec §12) keeps the picture live: a backlog
 - **One WAN credit issuer per path:** On a remote lease the caller-side proxy is the only credit issuer toward the Host. It credits the minimum consumed watermark over the local connections that stream (a local connection that reports no watermark counts what its socket writer accepted), at a path-paced cadence: `80 ms` on QUIC, `250 ms` on relay (at most 4 standalone credits per second, so relay sessions stay well under the bidirectional 200,000-frame channel cap). Each local connection holds at most `8` queued records; on overflow the proxy evicts that connection's video to the next keyframe and counts the evicted frames as consumed, and a connection that reports watermarks but makes no progress for `1 s` is evicted the same way. A connection that stopped reading asks the Host for no fresh keyframe until it reads again.
 - **Clamping:** Credits above the host's `lastSentSeq` are clamped to `lastSentSeq`; a client cannot pre-credit unsent frames.
 - **Generations:** Credits are counted per stream generation. A credit echoing another `stream_gen` is dropped, and a client resets its credit pacer and watermark when `Hello.stream_gen` changes.
-- **Browser decoder:** The page's decoder holds at most `2` frames in the WebCodecs decode queue and at most `4` submitted and not yet output; up to `120` received frames wait in front of it (one bootstrap replay). On overflow it drops to the next config or keyframe, a keyframe behind waiting frames jumps them, outputs are tagged by generation, and a visibility resume asks for a fresh keyframe. Production code does no synchronous pixel readback.
+- **MJPEG host sender & browser renderer (`codec: "mjpeg"`):** Each MJPEG subscriber has a strict depth-1 latest-frame mailbox popped directly by the video writer at the network write seam (newer frames overwrite unsent frames and increment the drop counter; byte-identical consecutive frames are skipped with a 1 Hz keepalive). On every carrier Commit the host applies the path preset via WDA `/appium/settings` (`direct_lan`: 30 fps / q60 / scale 50; `direct_p2p`: 20 fps / q45 / scale 50; `turn_udp` & `relay`: 8 fps / q30 / scale 33), failing closed on screen-only `RecordEnd` if the preset cannot be applied; on a carrier-epoch cut the mailbox is cleared and the next complete JPEG is sent immediately with zero IDR wait. The browser mounts its renderer lazily on `Hello.codec`: for `mjpeg`, `VideoDecoder` is never instantiated, a single `MJPEGDecoder` draws onto Canvas2D (`getContext("2d", {alpha: false, desynchronized: true})`) with at most 1 `createImageBitmap` in flight globally across generations plus 1 latest-pending slot, closes every `ImageBitmap` in `finally`, discards stale epoch/generation frames, and performs zero pixel readback.
+- **Browser decoder (H.264):** The page's H.264 decoder holds at most `2` frames in the WebCodecs decode queue and at most `4` submitted and not yet output; up to `120` received frames wait in front of it (one bootstrap replay). On overflow it drops to the next config or keyframe, a keyframe behind waiting frames jumps them, outputs are tagged by generation, and a visibility resume asks for a fresh keyframe. Production code does no synchronous pixel readback.
 
 ## 7. Error Codes & Transport Failure Semantics
 

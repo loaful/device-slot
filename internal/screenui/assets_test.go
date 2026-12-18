@@ -24,6 +24,8 @@ type assetManifest struct {
 // must be built from (no parallel implementation).
 var requiredManifestInputs = []string{
 	"tests/screen-browser/src/consumer.ts",
+	"tests/screen-browser/src/decoder.ts",
+	"tests/screen-browser/src/mjpeg_decoder.ts",
 	"tests/screen-browser/src/wire.ts",
 	"tests/screen-browser/src/ui/index.html",
 	"tests/screen-browser/src/ui/app.css",
