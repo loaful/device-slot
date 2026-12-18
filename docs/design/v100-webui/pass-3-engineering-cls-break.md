@@ -2,9 +2,9 @@
 
 ## Skills Applied
 
-- **`emil-design-eng`** (`~/.agents/skills/vendor/emilkowalski-agent-skills/skills/emil-design-eng/SKILL.md`): interruptible animations and actions, pure opacity entrance transitions (no moving buttons on frame 1), `transform`/`opacity`-only transitions, `prefers-reduced-motion: reduce`, idempotent action guards.
-- **`fix-layout-shift`** (`~/.agents/skills/vendor/jakubkrehel-make-interfaces-feel-better/skills/fix-layout-shift/SKILL.md`): fixed CSS Grid tracks on status chrome, reserved geometry across every phase and language toggle, absolute-positioned media mount and in-stage overlays, zero CLS measured via Chromium's `PerformanceObserver({ type: "layout-shift" })`.
-- **`break-ui`** (`~/.agents/skills/vendor/jakubkrehel-make-interfaces-feel-better/skills/break-ui/SKILL.md`): hostile-input stress testing — 24 devices across 4 platform/kind groups, 96-character unbroken device names, every status/eligibility/mutex badge simultaneously, rapid triple-click race conditions, 30 fps MJPEG rotation across geometry epochs, and `320px` viewports at 200% text zoom (`html { font-size: 32px }`).
+- **`emil-design-eng`** (`~/.agents/resources/skills/vendor/shared/emilkowalski/skills/skills/emil-design-eng/SKILL.md`): interruptible animations and actions, pure opacity entrance transitions (no moving buttons on frame 1), `transform`/`opacity`-only transitions, `prefers-reduced-motion: reduce`, idempotent action guards.
+- **`fix-layout-shift`** (`~/.agents/resources/skills/vendor/shared/emilkowalski/skills/skills/fix-layout-shift/SKILL.md`): fixed CSS Grid tracks on status chrome, reserved geometry across every phase and language toggle, absolute-positioned media mount and in-stage overlays, zero CLS measured via Chromium's `PerformanceObserver({ type: "layout-shift" })`.
+- **`break-ui`** (`~/.agents/resources/skills/vendor/shared/emilkowalski/skills/skills/break-ui/SKILL.md`): hostile-input stress testing — 24 devices across 4 platform/kind groups, 96-character unbroken device names, every status/eligibility/mutex badge simultaneously, rapid triple-click race conditions, 30 fps MJPEG rotation across geometry epochs, and `320px` viewports at 200% text zoom (`html { font-size: 32px }`).
 
 ## Engineering Changes
 
