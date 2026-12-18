@@ -182,5 +182,32 @@ test("MJPEGDecoder caps in-flight decodes at 1, keeps 1 latest-pending slot, clo
   assert.equal(dec.bitmapsClosed, 3);
   assert.equal(consumed.at(-1), 7n);
   assert.deepEqual(errors, []);
+
+  // S2-3: carrier generation cut while a decode is in flight MUST wait for the
+  // old decode to settle and close its bitmap before starting the new generation's
+  // decode (global concurrency <= 1 across generations).
+  dec.feed(jpegFrame(2, 8));
+  assert.equal(dec.inFlight, 1);
+  assert.equal(pendingResolves.length, 1);
+  dec.resetGeneration(1); // carrier cut -> fresh epoch 1
+  dec.feed(jpegFrame(1, 1)); // new generation's frame #1 enters latest-pending, does NOT start yet
+  assert.equal(dec.inFlight, 1, "must not start gen-2 decode while gen-1 decode is still in flight");
+  assert.equal(pendingResolves.length, 1, "global createImageBitmap concurrency must stay <= 1 across generation cut");
+  const drawnBeforeCut = drawnCount;
+  const staleBeforeCut = dec.staleDropped;
+  // Resolve the old gen-1 decode: must NOT paint, MUST close bitmap, then kick off gen-2 frame #1.
+  pendingResolves.shift()!(fakeBitmap(402, 874));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(drawnCount, drawnBeforeCut, "old-generation decode must not paint after generation cut");
+  assert.ok(dec.staleDropped > staleBeforeCut, "old-generation decode must count as staleDropped");
+  assert.equal(dec.bitmapsClosed, 4);
+  assert.equal(pendingResolves.length, 1, "gen-2 pending frame should now start decoding");
+  // Resolve gen-2 frame #1: paints cleanly!
+  pendingResolves.shift()!(fakeBitmap(402, 874));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(drawnCount, drawnBeforeCut + 1, "gen-2 frame should draw after gen-1 settles");
+  assert.equal(dec.maxInFlight, 1, "maxInFlight must stay 1 across generation cut");
+  assert.equal(dec.bitmapsClosed, 5);
+  assert.deepEqual(errors, []);
   dec.dispose();
 });

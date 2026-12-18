@@ -1,28 +1,27 @@
 # `tests/screen-browser` — Screen WebUI Frontend Source, Conformance & Chromium E2E Gate
 
-The single TypeScript source of the `device-slot screen ui` browser frontend: the [`device-slot-screen/1`](../../docs/screen-wire.md) wire codec, the WebCodecs consumer built on `@yume-chan/scrcpy-decoder-webcodecs`, and its HTML/CSS shell. `npm run build` bundles it with `esbuild` into `internal/screenui/assets/`, which `go:embed` compiles into `bin/device-slot`. The same sources also drive the shared Go/TypeScript wire conformance tests and a headless Playwright Chromium end-to-end gate against the real binary.
+The single TypeScript source of the `device-slot screen ui` browser frontend: the [`device-slot-screen/2`](../../docs/screen-wire.md) dual-codec wire codec, the lazy-mounted WebCodecs H.264 consumer (`@yume-chan/scrcpy-decoder-webcodecs`) and Canvas2D MJPEG consumer (`src/mjpeg_decoder.ts`), and its HTML/CSS shell. `npm run build` bundles it with `esbuild` into `internal/screenui/assets/`, which `go:embed` compiles into `bin/device-slot`. The same sources also drive the shared Go/TypeScript wire conformance tests and a headless Playwright Chromium end-to-end gate against the real binary.
 
 ## Architecture
 
 ```text
-Chromium (<video> + requestVideoFrameCallback + pixel marker probe)
-  │  internal/screenui/assets/app.js  <- esbuild(src/consumer.ts + src/wire.ts)
-  │  @yume-chan/scrcpy-decoder-webcodecs (WebCodecsVideoDecoder + InsertableStreamVideoFrameRenderer)
-  │  device-slot-screen/1 binary records over ws://127.0.0.1:<port>/ws
+Chromium (lazy mount: WebCodecs <video> for h264 | Canvas2D createImageBitmap for mjpeg)
+  │  internal/screenui/assets/app.js  <- esbuild(src/consumer.ts + src/mjpeg_decoder.ts + src/wire.ts)
+  │  device-slot-screen/2 binary records over ws://127.0.0.1:<port>/ws (subprotocol device-slot-screen.v2)
   ▼
 device-slot screen ui  (internal/screenui: Go loopback HTTP + WebSocket bridge, tcp4 127.0.0.1:0 only)
-  │  device-slot-screen/1 framed stream over AF_UNIX screen.sock (0600)
+  │  device-slot-screen/2 framed stream over AF_UNIX screen.sock (0600)
   ▼
 device-slot screen.sock
-  ├── Hermetic E2E: Go test harness (internal/screen/browser_harness_test.go)
-  │     real internal/screen.Session + SocketServer -> fake upstream ADB + fake scrcpy-server v5.0.1
-  └── Real device: `device-slot screen serve --serial <serial>` or `borrow --hold`
+  ├── Hermetic E2E: Go test harness (internal/screen/browser_harness_test.go) & fake MJPEG fixture
+  └── Real device: `device-slot screen serve --serial <serial>` or `borrow --hold` / `borrow --ui`
 ```
 
 ### Files
 
-- `src/wire.ts`: Pure TypeScript `device-slot-screen/1` codec (all 6 record types, big-endian framing, size caps, strict unknown-field JSON rejection, lossless `BigInt` 64-bit integers for `seq`/`pts_us`/`id`/`credit_seq`/`nonce`/`echo_nonce`/`pointer_id`, Annex-B SPS/PPS splitter, `<= 4/s` `CreditPacer`, and the `ConsumedWatermark` credit cadence). Zero Node built-ins; runs identically in browsers and Node.
-- `src/consumer.ts`: The browser consumer embedded as `app.js`. Exchanges the single-use `#boot=` fragment for an in-memory session token (`POST /api/session`), opens the WebSocket with subprotocols `device-slot-screen.v1` + `auth.<token>`, decodes H.264 Annex-B video through its own WebCodecs `VideoDecoder` loop (`src/decoder.ts`: decode queue <= 2, <= 4 outstanding, a bounded ingress in front, keyframe jump on overflow, generation-tagged outputs), splits prepended SPS/PPS from keyframes, ignores redundant same-epoch repeat SPS/PPS mid-GOP, renders to `<video>` via `InsertableStreamVideoFrameRenderer` (with `BitmapVideoFrameRenderer` fallback), observes frames via `requestVideoFrameCallback`, credits consumed frames every 2 frames or 40 ms, asks for a fresh keyframe on a visibility resume, maps pointer and wheel events to active-epoch `touch`/`scroll` input records, and exposes `window.__dsScreen` for automated latency measurement. Its `ScreenShell` is the human control surface: status bar (connection, device, rights, lease countdown from `GET /api/state`, release button via `POST /api/release` after a confirm dialog), navigation buttons (Back via `back_or_screen_on`, Home, Recents, volume, power), a text box, keyboard routing while the screen has focus, and orientation-aware layout that refits on every hello (rotation bumps the epoch). A `view` session gets no controls and sends no input.
+- `src/wire.ts`: Pure TypeScript `device-slot-screen/2` codec (record types `0x01`..`0x07`, big-endian framing, size caps, strict unknown-field JSON rejection, closed `codec`/`platform`/`device_kind`/`input`/`boot_phase` validation, lossless `BigInt` 64-bit integers, Annex-B SPS/PPS splitter, `<= 4/s` `CreditPacer`, and `ConsumedWatermark`). Zero Node built-ins; runs identically in browsers and Node.
+- `src/mjpeg_decoder.ts`: Persistent single-scheduler Canvas2D MJPEG renderer (`getContext("2d", {alpha: false, desynchronized: true})`, <= 1 `createImageBitmap` in flight globally across carrier generations + 1 latest-pending slot, `bitmap.close()` in `finally`, stale epoch/generation discard, zero pixel readback).
+- `src/consumer.ts`: The browser consumer embedded as `app.js`. Exchanges the single-use `#boot=` fragment for a tab-scoped session token (`POST /api/session`), opens the WebSocket with subprotocols `device-slot-screen.v2` + `auth.<token>`, mounts the H.264 or MJPEG renderer lazily from `Hello.codec` (never instantiating `VideoDecoder` for MJPEG), renders transient `booting`/`switching`/`reconnecting` status overlays, maps pointer/wheel/keyboard events to platform-appropriate allowlisted inputs (Android vs iOS hardware buttons), and exposes `window.__dsScreen` for automated latency measurement.
 - `src/shell.ts`: DOM-free helpers shared by the shell and Node tests: screen fitting and orientation, browser key to Android keycode/meta mapping, wheel pixels to clamped scroll axes, UTF-8 splitting at the 300-byte `text` limit, and the countdown format.
 - `src/ui/index.html`, `src/ui/app.css`: The page shell, served as `/` and `/app.css` under a strict CSP (`script-src 'self'`, `style-src 'self'`, `connect-src 'self' ws://127.0.0.1:<port>`, `frame-ancestors 'none'`).
 - `scripts/build-embed.mjs`: Deterministic `esbuild` bundle (minified, no sourcemap) into `internal/screenui/assets/{app.js,index.html,app.css}` plus `sources.json`, the SHA-256 manifest of every repository-owned input and output.

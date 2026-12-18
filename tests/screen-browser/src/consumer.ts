@@ -817,24 +817,35 @@ class ReferenceScreenConsumer {
     }
     const epochChanged = this.#hello !== null && this.#hello.epoch !== hello.epoch;
     const genChanged = this.#hello !== null && this.#hello.stream_gen !== hello.stream_gen;
+    if (this.#hello !== null) {
+      if (genChanged) {
+        const prevGen = this.#hello.stream_gen ? BigInt(this.#hello.stream_gen) : 0n;
+        const nextGen = hello.stream_gen ? BigInt(hello.stream_gen) : 0n;
+        if (prevGen > 0n && nextGen <= prevGen) {
+          this.#recordError(`retrograde stream_gen ${this.#hello.stream_gen} -> ${hello.stream_gen ?? ""}`);
+          this.close();
+          return;
+        }
+      } else if (hello.epoch < this.#hello.epoch) {
+        this.#recordError(`retrograde geometry epoch ${this.#hello.epoch} -> ${hello.epoch}`);
+        this.close();
+        return;
+      }
+    }
     this.#hello = hello;
     if (genChanged) {
       // A new stream generation is a new attachment of the capture (v0.9.0
-      // §11, v1.0.0 §6): restart the decoder for this codec, forget the old
-      // generation's credits, and drop every gesture the host already
-      // released. Input stays held until a frame of the new generation renders.
+      // §11, v1.0.0 §6): restart H.264 decoder or reset the single MJPEG
+      // decode scheduler in place (preserving global <= 1 createImageBitmap
+      // concurrency across generations, S2-3), forget old credits, and drop
+      // gestures the host already released.
       this.#streamGenChanges++;
       if (this.#h264Decoder) {
         this.#framesBase += this.#h264Decoder.framesDrawn;
         this.#h264Decoder.dispose();
         this.#h264Decoder = this.#newH264Decoder();
       } else if (this.#mjpegDecoder) {
-        this.#framesBase += this.#mjpegDecoder.framesDrawn;
-        this.#mjpegMaxInFlight = Math.max(this.#mjpegMaxInFlight, this.#mjpegDecoder.maxInFlight);
-        this.#mjpegBitmapsClosedBase += this.#mjpegDecoder.bitmapsClosed;
-        this.#mjpegStaleDroppedBase += this.#mjpegDecoder.staleDropped;
-        this.#mjpegDecoder.dispose();
-        this.#mjpegDecoder = this.#newMJPEGDecoder(hello.epoch);
+        this.#mjpegDecoder.resetGeneration(hello.epoch);
       }
       this.#genRendered = false;
       this.#genDrawStart = 0;

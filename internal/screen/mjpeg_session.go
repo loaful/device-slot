@@ -89,6 +89,67 @@ type MJPEGSubscriber struct {
 	skipped      uint64
 	keepalives   uint64
 	notify       chan struct{}
+	onSignal     func()
+}
+
+// TryPopEvent pops one immediately ready event from this subscriber without
+// blocking. Used by ServeMJPEGOverLane's single video writer right at the
+// network write seam so unsent frames overwrite in place (true depth-1
+// mailbox even behind a blocked network write; S2-2).
+func (sub *MJPEGSubscriber) TryPopEvent() (MJPEGEvent, bool) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.popLocked()
+}
+
+func (sub *MJPEGSubscriber) popLocked() (MJPEGEvent, bool) {
+	if sub.pendingHello != nil {
+		h := sub.pendingHello
+		sub.pendingHello = nil
+		return MJPEGEvent{Hello: h}, true
+	}
+	if sub.pendingFrame != nil {
+		if !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
+			return MJPEGEvent{}, false
+		}
+		f := sub.pendingFrame
+		sub.pendingFrame = nil
+		now := sub.nowFn()
+		sub.lastDigest = f.digest
+		sub.hasSent = true
+		sub.lastSentAt = now
+		seq := sub.session.nextSeq.Add(1)
+		flags := FlagVideoKeyFrame // MJPEG NEVER sets FlagVideoConfig (spec §6)
+		if sub.shotOnly {
+			flags |= FlagVideoSnapshot
+		}
+		ageMs := uint32(0)
+		if !f.capturedAt.IsZero() && now.After(f.capturedAt) {
+			ageMs = uint32(now.Sub(f.capturedAt).Milliseconds())
+		}
+		vf := VideoFrame{
+			Epoch:        f.epoch,
+			Seq:          seq,
+			PTS:          uint64(now.UnixMicro()),
+			Flags:        flags,
+			CaptureAgeMs: ageMs,
+			AnnexB:       f.data,
+		}
+		if !sub.shotOnly {
+			sub.credits.OnSendKey(seq)
+		} else {
+			// Shot completes right after its single JPEG frame.
+			sub.pendingEnd = &EndMessage{Code: "ok"}
+		}
+		return MJPEGEvent{Video: &vf}, true
+	}
+	if sub.pendingEnd != nil {
+		e := sub.pendingEnd
+		sub.pendingEnd = nil
+		sub.closed = true
+		return MJPEGEvent{End: e}, true
+	}
+	return MJPEGEvent{}, false
 }
 
 // NextEvent pops the next event for this subscriber, respecting credit pacing
@@ -96,60 +157,9 @@ type MJPEGSubscriber struct {
 func (sub *MJPEGSubscriber) NextEvent(ctx context.Context) (MJPEGEvent, bool) {
 	for {
 		sub.mu.Lock()
-		if sub.pendingHello != nil {
-			h := sub.pendingHello
-			sub.pendingHello = nil
+		if ev, ok := sub.popLocked(); ok {
 			sub.mu.Unlock()
-			return MJPEGEvent{Hello: h}, true
-		}
-		if sub.pendingFrame != nil {
-			if !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
-				sub.mu.Unlock()
-				select {
-				case <-sub.notify:
-				case <-ctx.Done():
-					return MJPEGEvent{}, false
-				}
-				continue
-			}
-			f := sub.pendingFrame
-			sub.pendingFrame = nil
-			now := sub.nowFn()
-			sub.lastDigest = f.digest
-			sub.hasSent = true
-			sub.lastSentAt = now
-			seq := sub.session.nextSeq.Add(1)
-			flags := FlagVideoKeyFrame // MJPEG NEVER sets FlagVideoConfig (spec §6)
-			if sub.shotOnly {
-				flags |= FlagVideoSnapshot
-			}
-			ageMs := uint32(0)
-			if !f.capturedAt.IsZero() && now.After(f.capturedAt) {
-				ageMs = uint32(now.Sub(f.capturedAt).Milliseconds())
-			}
-			vf := VideoFrame{
-				Epoch:        f.epoch,
-				Seq:          seq,
-				PTS:          uint64(now.UnixMicro()),
-				Flags:        flags,
-				CaptureAgeMs: ageMs,
-				AnnexB:       f.data,
-			}
-			if !sub.shotOnly {
-				sub.credits.OnSendKey(seq)
-			} else {
-				// Shot completes right after its single JPEG frame.
-				sub.pendingEnd = &EndMessage{Code: "ok"}
-			}
-			sub.mu.Unlock()
-			return MJPEGEvent{Video: &vf}, true
-		}
-		if sub.pendingEnd != nil {
-			e := sub.pendingEnd
-			sub.pendingEnd = nil
-			sub.closed = true
-			sub.mu.Unlock()
-			return MJPEGEvent{End: e}, true
+			return ev, true
 		}
 		if sub.closed {
 			sub.mu.Unlock()
@@ -192,10 +202,22 @@ func (sub *MJPEGSubscriber) ClearMailbox() {
 	sub.mu.Unlock()
 }
 
+func (sub *MJPEGSubscriber) setOnSignal(fn func()) {
+	sub.mu.Lock()
+	sub.onSignal = fn
+	sub.mu.Unlock()
+}
+
 func (sub *MJPEGSubscriber) signal() {
 	select {
 	case sub.notify <- struct{}{}:
 	default:
+	}
+	sub.mu.Lock()
+	fn := sub.onSignal
+	sub.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -713,10 +735,25 @@ func (s *MJPEGSession) CheckKeepalive() {
 // onto WDA through the decoupled single-flight wda.InputQueue (never waiting
 // behind MJPEG video).
 func (s *MJPEGSession) SubmitInput(clientID uint64, lastID uint64, msg InputMessage) (<-chan AckMessage, uint64) {
+	return s.SubmitInputCtx(nil, clientID, lastID, msg, nil)
+}
+
+// SubmitInputCtx validates and dispatches one RecordInput bound to attachCtx
+// (an attachment / carrier generation lifetime separate from capture lifetime).
+// When attachCtx is canceled, queued work is dropped without calling WDA and
+// in-flight WDA calls observe attachCtx cancellation immediately; onDone (when
+// non-nil) runs strictly after the submitted WDA call returns or is dropped.
+func (s *MJPEGSession) SubmitInputCtx(attachCtx context.Context, clientID uint64, lastID uint64, msg InputMessage, onDone func()) (<-chan AckMessage, uint64) {
 	ch := make(chan AckMessage, 1)
 	reply := func(ack AckMessage) (<-chan AckMessage, uint64) {
+		if onDone != nil {
+			onDone()
+		}
 		ch <- ack
 		return ch, lastID
+	}
+	if attachCtx != nil && attachCtx.Err() != nil {
+		return reply(AckMessage{ID: msg.ID, OK: false, Interrupted: true})
 	}
 	if !s.cfg.Rights.AllowsInput() {
 		return reply(AckMessage{ID: msg.ID, OK: false, Code: envelope.CodeServiceNotAllowed, Message: "screen rights do not allow input injection"})
@@ -767,6 +804,17 @@ func (s *MJPEGSession) SubmitInput(clientID uint64, lastID uint64, msg InputMess
 		imgH = uint32(win.Height)
 	}
 
+	dispatchGesture := func(fn func(context.Context) error) (<-chan AckMessage, uint64) {
+		resCh := s.inputQueue.SubmitGestureCtx(attachCtx, fn)
+		go forwardWDAInputAck(msg.ID, resCh, ch, onDone)
+		return ch, lastID
+	}
+	dispatchDiscrete := func(fn func(context.Context) error) (<-chan AckMessage, uint64) {
+		resCh := s.inputQueue.SubmitDiscreteCtx(attachCtx, fn)
+		go forwardWDAInputAck(msg.ID, resCh, ch, onDone)
+		return ch, lastID
+	}
+
 	switch msg.Op {
 	case "touch":
 		now := s.nowFn()
@@ -798,11 +846,9 @@ func (s *MJPEGSession) SubmitInput(clientID uint64, lastID uint64, msg InputMess
 					return reply(AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message})
 				}
 			}
-			resCh := s.inputQueue.SubmitGesture(func(ctx context.Context) error {
+			return dispatchGesture(func(ctx context.Context) error {
 				return s.cfg.Source.PerformActions(ctx, s.cfg.SessionID, cg.Steps, win)
 			})
-			go forwardWDAInputAck(msg.ID, resCh, ch)
-			return ch, lastID
 		default:
 			return reply(AckMessage{ID: msg.ID, OK: false, Code: envelope.CodeInvalidInput, Message: "unknown touch action"})
 		}
@@ -817,11 +863,9 @@ func (s *MJPEGSession) SubmitInput(clientID uint64, lastID uint64, msg InputMess
 			ae := envelope.As(err)
 			return reply(AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message})
 		}
-		resCh := s.inputQueue.SubmitGesture(func(ctx context.Context) error {
+		return dispatchGesture(func(ctx context.Context) error {
 			return s.cfg.Source.PerformActions(ctx, s.cfg.SessionID, cg.Steps, win)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "long_press":
 		now := s.nowFn()
@@ -833,47 +877,35 @@ func (s *MJPEGSession) SubmitInput(clientID uint64, lastID uint64, msg InputMess
 			ae := envelope.As(err)
 			return reply(AckMessage{ID: msg.ID, OK: false, Code: ae.Code, Message: ae.Message})
 		}
-		resCh := s.inputQueue.SubmitGesture(func(ctx context.Context) error {
+		return dispatchGesture(func(ctx context.Context) error {
 			return s.cfg.Source.PerformActions(ctx, s.cfg.SessionID, cg.Steps, win)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "text":
 		text := msg.Text
-		resCh := s.inputQueue.SubmitDiscrete(func(ctx context.Context) error {
+		return dispatchDiscrete(func(ctx context.Context) error {
 			return s.cfg.Source.Keys(ctx, s.cfg.SessionID, text)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "home":
-		resCh := s.inputQueue.SubmitDiscrete(func(ctx context.Context) error {
+		return dispatchDiscrete(func(ctx context.Context) error {
 			return s.cfg.Source.PressButton(ctx, s.cfg.SessionID, wda.ButtonHome)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "volume_up":
-		resCh := s.inputQueue.SubmitDiscrete(func(ctx context.Context) error {
+		return dispatchDiscrete(func(ctx context.Context) error {
 			return s.cfg.Source.PressButton(ctx, s.cfg.SessionID, wda.ButtonVolumeUp)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "volume_down":
-		resCh := s.inputQueue.SubmitDiscrete(func(ctx context.Context) error {
+		return dispatchDiscrete(func(ctx context.Context) error {
 			return s.cfg.Source.PressButton(ctx, s.cfg.SessionID, wda.ButtonVolumeDown)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "lock":
-		resCh := s.inputQueue.SubmitDiscrete(func(ctx context.Context) error {
+		return dispatchDiscrete(func(ctx context.Context) error {
 			return s.cfg.Source.Lock(ctx, s.cfg.SessionID)
 		})
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
 
 	case "key":
 		// Support `device-slot screen key HOME|VOLUME_UP|VOLUME_DOWN|POWER|SLEEP|WAKEUP`
@@ -901,17 +933,18 @@ func (s *MJPEGSession) SubmitInput(clientID uint64, lastID uint64, msg InputMess
 		default:
 			return reply(AckMessage{ID: msg.ID, OK: false, Code: envelope.CodeCapabilityUnsupported, Message: "keycode unsupported on iOS WDA screen"})
 		}
-		resCh := s.inputQueue.SubmitDiscrete(fn)
-		go forwardWDAInputAck(msg.ID, resCh, ch)
-		return ch, lastID
+		return dispatchDiscrete(fn)
 
 	default:
 		return reply(AckMessage{ID: msg.ID, OK: false, Code: envelope.CodeCapabilityUnsupported, Message: "input op unsupported on iOS WDA screen"})
 	}
 }
 
-func forwardWDAInputAck(id uint64, resCh <-chan error, ackCh chan<- AckMessage) {
+func forwardWDAInputAck(id uint64, resCh <-chan error, ackCh chan<- AckMessage, onDone func()) {
 	err := <-resCh
+	if onDone != nil {
+		onDone()
+	}
 	if err != nil {
 		ae := envelope.As(err)
 		ackCh <- AckMessage{ID: id, OK: false, Code: ae.Code, Message: ae.Message}
@@ -920,12 +953,36 @@ func forwardWDAInputAck(id uint64, resCh <-chan error, ackCh chan<- AckMessage) 
 	ackCh <- AckMessage{ID: id, OK: true}
 }
 
+func applyPathPresetWithRetry(ctx context.Context, sess *MJPEGSession, presetPath tunnel.PathKind) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err = sess.ApplyPathPreset(ctx, presetPath)
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 {
+			t := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			}
+		}
+	}
+	return err
+}
+
 // --- Tunnel lane bridge for MJPEGSession (spec §6, rows M2 & M3) ---
 
 // ServeMJPEGOverLane serves sess over a dedicated direct (2 QUIC streams) or
-// relay (video WS + ctl screen class) ScreenLane under credit pacing, depth-1
-// mailbox, path-preset application on Commit, decoupled input, and per-lease
-// relay ScreenBudget enforcement.
+// relay (video WS + ctl screen class) ScreenLane under credit pacing, true
+// depth-1 latest-frame mailbox at the write seam, mandatory path-preset
+// application on Commit, attachment-scoped decoupled input, and bidirectional
+// per-lease relay ScreenBudget enforcement.
 //
 // On budget exhaustion, ONLY the screen lane ends with
 // `RecordEnd{code: "screen_budget_exhausted"}`; the lease and cap/info +
@@ -934,10 +991,16 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	if sess == nil || lane == nil || lane.Video == nil || lane.Input == nil {
 		return envelope.CodeInternal, false
 	}
-	// Apply the committed path preset via /appium/settings (spec §6).
+	isRelay := lane.IsRelay()
+	shared := lane.Video == lane.Input
+
+	// Apply the committed path preset via /appium/settings BEFORE sending Hello
+	// or any video (spec §6, S2-5). If WDA refuses the preset after retry, end
+	// ONLY the screen with a typed RecordEnd so a direct->relay cut can never
+	// stream at the wrong tier and burn the relay budget.
 	presetPath := lane.Path
 	if presetPath == "" {
-		if lane.IsRelay() {
+		if isRelay {
 			presetPath = tunnel.PathRelay
 		} else if lane.UsesRelayEncoderCap() {
 			presetPath = tunnel.PathTurnUDP
@@ -945,16 +1008,26 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 			presetPath = tunnel.PathDirectLAN
 		}
 	}
-	if err := sess.ApplyPathPreset(ctx, presetPath); err != nil {
-		// Log-free fail-open if preset fails on a transient check only if session
-		// is still active; if session/context ended, abort cleanly.
+	if err := applyPathPresetWithRetry(ctx, sess, presetPath); err != nil {
+		code := envelope.CodeCapabilityUnsupported
 		if ctx.Err() != nil {
-			return envelope.CodePreempted, false
+			code = envelope.CodePreempted
+		} else if ae := envelope.As(err); ae.Code != "" && ae.Code != envelope.CodeInternal {
+			code = ae.Code
 		}
+		if endRaw, merr := encodeJSONRecordBytes(RecordEnd, EndMessage{
+			Code:    code,
+			Message: "wda_unavailable(preset_failed)",
+		}); merr == nil {
+			f, wb := lane.Video.WireCostForPayload(len(endRaw))
+			if !isRelay || budget == nil || tunnel.TryChargeFinalScreenFrame(budget, f, wb, false) {
+				_, _ = lane.Video.Write(endRaw)
+			}
+		}
+		_ = lane.Close()
+		return code, false
 	}
 
-	isRelay := lane.IsRelay()
-	shared := lane.Video == lane.Input
 	reattach := sess.hasAttached.Swap(true)
 	laneCtx, laneCancel := context.WithCancel(ctx)
 	defer laneCancel()
@@ -964,21 +1037,33 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	initHello := sess.Info()
 	initHello.StreamGen = genStr
 
+	// hiCh carries ordered non-live-video records on lane.Video (initial Hello,
+	// shot video + shot completion Ack, End, and shared-lane Acks). Live MJPEG
+	// frames are NEVER queued onto a channel: the single video writer pulls
+	// directly from activeSub's depth-1 mailbox right at the write seam (S2-2).
 	hiCh := make(chan []byte, 128)
-	vidCh := make(chan []byte, 2)
 	inputAckCh := make(chan []byte, 128)
+	videoWake := make(chan struct{}, 1)
+	wakeVideo := func() {
+		select {
+		case videoWake <- struct{}{}:
+		default:
+		}
+	}
 
 	var (
-		budgetHit atomic.Bool
-		endMu     sync.Mutex
-		retCode   = envelope.CodeLeaseExpired
-		subMu     sync.Mutex
-		activeSub *MJPEGSubscriber
-		subDone   chan struct{}
-		clientID  uint64
-		shotMu    sync.Mutex
-		shotWG    sync.WaitGroup
-		lastID    uint64
+		budgetHit      atomic.Bool
+		budgetEndOnce  sync.Once
+		videoWriteMu   sync.Mutex
+		endMu          sync.Mutex
+		retCode        = envelope.CodeLeaseExpired
+		subMu          sync.Mutex
+		activeSub      *MJPEGSubscriber
+		clientID       uint64
+		shotMu         sync.Mutex
+		shotWG         sync.WaitGroup
+		inflightInputs sync.WaitGroup
+		lastID         uint64
 	)
 
 	sendJSON := func(ch chan []byte, typ RecordType, v any) bool {
@@ -995,21 +1080,25 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	}
 
 	triggerBudgetExhausted := func() {
-		budgetHit.Store(true)
-		endMu.Lock()
-		retCode = envelope.CodeScreenBudgetExhausted
-		endMu.Unlock()
-		if endRaw, err := encodeJSONRecordBytes(RecordEnd, EndMessage{
-			Code:    envelope.CodeScreenBudgetExhausted,
-			Message: "screen channel budget exhausted",
-		}); err == nil {
-			f, wb := lane.Video.WireCostForPayload(len(endRaw))
-			if tunnel.TryChargeFinalScreenFrame(budget, f, wb, true) {
-				_, _ = lane.Video.Write(endRaw)
+		budgetEndOnce.Do(func() {
+			budgetHit.Store(true)
+			endMu.Lock()
+			retCode = envelope.CodeScreenBudgetExhausted
+			endMu.Unlock()
+			if endRaw, err := encodeJSONRecordBytes(RecordEnd, EndMessage{
+				Code:    envelope.CodeScreenBudgetExhausted,
+				Message: "screen channel budget exhausted",
+			}); err == nil {
+				f, wb := lane.Video.WireCostForPayload(len(endRaw))
+				if tunnel.TryChargeFinalScreenFrame(budget, f, wb, true) {
+					videoWriteMu.Lock()
+					_, _ = lane.Video.Write(endRaw)
+					videoWriteMu.Unlock()
+				}
 			}
-		}
-		_ = lane.Close()
-		laneCancel()
+			_ = lane.Close()
+			laneCancel()
+		})
 	}
 
 	writeChecked := func(ec tunnel.ScreenConn, raw []byte) bool {
@@ -1025,7 +1114,15 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 				return false
 			}
 		}
-		if _, err := ec.Write(raw); err != nil {
+		var err error
+		if ec == lane.Video {
+			videoWriteMu.Lock()
+			_, err = ec.Write(raw)
+			videoWriteMu.Unlock()
+		} else {
+			_, err = ec.Write(raw)
+		}
+		if err != nil {
 			laneCancel()
 			return false
 		}
@@ -1033,34 +1130,109 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	}
 
 	var writerWG sync.WaitGroup
-	// Video + high-priority writer (lane.Video).
+	// Single video + high-priority writer (lane.Video). Pops live MJPEG frames
+	// directly from activeSub's depth-1 mailbox only when ready to write so a
+	// blocked network write overwrites stale frames in place (S2-2).
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
-		for {
-			var raw []byte
-			select {
-			case raw = <-hiCh:
-			default:
+		sentEpoch := initHello.Epoch
+		ensureEpochHello := func(frameEpoch uint32) bool {
+			if frameEpoch <= sentEpoch {
+				return true
+			}
+			nh := sess.Info()
+			if nh.Epoch < frameEpoch {
+				nh.Epoch = frameEpoch
+			}
+			nh.StreamGen = genStr
+			if raw, err := encodeJSONRecordBytes(RecordHello, nh); err == nil {
+				if !writeChecked(lane.Video, raw) {
+					return false
+				}
+				sentEpoch = nh.Epoch
+			}
+			return true
+		}
+		drainHi := func() bool {
+			for {
 				select {
-				case raw = <-hiCh:
-				case raw = <-vidCh:
-					for {
-						select {
-						case hi := <-hiCh:
-							if !writeChecked(lane.Video, hi) {
-								return
-							}
-						default:
-							goto writeOne
+				case raw := <-hiCh:
+					if len(raw) >= 5 && RecordType(raw[4]) == RecordHello {
+						if dh, derr := DecodeHelloRecord(raw[5:]); derr == nil && dh.Epoch > sentEpoch {
+							sentEpoch = dh.Epoch
 						}
 					}
-				case <-laneCtx.Done():
-					return
+					if !writeChecked(lane.Video, raw) {
+						return false
+					}
+				default:
+					return true
 				}
 			}
-		writeOne:
-			if !writeChecked(lane.Video, raw) {
+		}
+		for {
+			if !drainHi() {
+				return
+			}
+			subMu.Lock()
+			sub := activeSub
+			subMu.Unlock()
+			if sub != nil {
+				if ev, ok := sub.TryPopEvent(); ok {
+					switch {
+					case ev.Hello != nil:
+						nh := *ev.Hello
+						nh.StreamGen = genStr
+						if nh.Epoch > sentEpoch {
+							if raw, err := encodeJSONRecordBytes(RecordHello, nh); err == nil {
+								if !writeChecked(lane.Video, raw) {
+									return
+								}
+								sentEpoch = nh.Epoch
+							}
+						}
+					case ev.Video != nil:
+						if !ensureEpochHello(ev.Video.Epoch) {
+							return
+						}
+						if raw, err := encodeVideoRecordBytes(*ev.Video); err == nil {
+							if !writeChecked(lane.Video, raw) {
+								return
+							}
+							if lane.OnSent != nil {
+								lane.OnSent(ev.Video.Seq)
+							}
+						}
+					case ev.End != nil:
+						subMu.Lock()
+						if activeSub == sub {
+							activeSub = nil
+						}
+						subMu.Unlock()
+						if !budgetHit.Load() {
+							if raw, err := encodeJSONRecordBytes(RecordEnd, *ev.End); err == nil {
+								if !writeChecked(lane.Video, raw) {
+									return
+								}
+							}
+						}
+					}
+					continue
+				}
+			}
+			select {
+			case raw := <-hiCh:
+				if len(raw) >= 5 && RecordType(raw[4]) == RecordHello {
+					if dh, derr := DecodeHelloRecord(raw[5:]); derr == nil && dh.Epoch > sentEpoch {
+						sentEpoch = dh.Epoch
+					}
+				}
+				if !writeChecked(lane.Video, raw) {
+					return
+				}
+			case <-videoWake:
+			case <-laneCtx.Done():
 				return
 			}
 		}
@@ -1075,8 +1247,9 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 			for {
 				select {
 				case raw := <-inputAckCh:
-					if _, err := lane.Input.Write(raw); err != nil {
-						laneCancel()
+					// Route split control-screen TX writes through writeChecked
+					// so relay ack/echo traffic is charged to ScreenBudget (S2-4).
+					if !writeChecked(lane.Input, raw) {
 						return
 					}
 				case <-laneCtx.Done():
@@ -1091,18 +1264,16 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 
 	stopSub := func() {
 		subMu.Lock()
-		sub, done := activeSub, subDone
-		activeSub, subDone = nil, nil
+		sub := activeSub
+		activeSub = nil
 		subMu.Unlock()
 		if sub != nil {
+			sub.setOnSignal(nil)
 			sess.retireSubscriber(sub)
-			if done != nil {
-				<-done
-			}
 		}
 	}
 
-	pumpSub := func(sub *MJPEGSubscriber, shot bool, nonce uint64) {
+	pumpShotSub := func(sub *MJPEGSubscriber, nonce uint64) {
 		var lastSeq uint64
 		for {
 			ev, ok := sub.NextEvent(laneCtx)
@@ -1117,27 +1288,31 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 					return
 				}
 			case ev.Video != nil:
+				// Ensure shot frames always follow a RecordHello for their epoch.
+				nh := sess.Info()
+				if nh.Epoch >= ev.Video.Epoch {
+					nh.StreamGen = genStr
+					if !sendJSON(hiCh, RecordHello, nh) {
+						return
+					}
+				}
 				lastSeq = ev.Video.Seq
 				if raw, err := encodeVideoRecordBytes(*ev.Video); err == nil {
 					select {
-					case vidCh <- raw:
+					case hiCh <- raw:
 					case <-laneCtx.Done():
 						return
 					}
 				}
 			case ev.End != nil:
-				if shot {
-					sendJSON(vidCh, RecordAck, AckMessage{
-						OK:        ev.End.Code == "" || ev.End.Code == "ok",
-						Code:      ev.End.Code,
-						Message:   ev.End.Message,
-						Seq:       lastSeq,
-						EchoNonce: nonce,
-						StreamGen: genStr,
-					})
-				} else if !budgetHit.Load() {
-					sendJSON(hiCh, RecordEnd, *ev.End)
-				}
+				sendJSON(hiCh, RecordAck, AckMessage{
+					OK:        ev.End.Code == "" || ev.End.Code == "ok",
+					Code:      ev.End.Code,
+					Message:   ev.End.Message,
+					Seq:       lastSeq,
+					EchoNonce: nonce,
+					StreamGen: genStr,
+				})
 				return
 			}
 		}
@@ -1165,26 +1340,22 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 		if clearOnAttach {
 			sub.ClearMailbox()
 		}
-		done := make(chan struct{})
+		sub.setOnSignal(wakeVideo)
 		subMu.Lock()
-		activeSub, subDone = sub, done
+		activeSub = sub
 		if clientID == 0 {
 			clientID = sub.id
 		}
 		subMu.Unlock()
-		go func() {
-			defer close(done)
-			pumpSub(sub, false, 0)
-		}()
+		wakeVideo()
 	}
 
-	if lane.OnStalled != nil || lane.OnSent != nil {
+	if lane.OnStalled != nil {
 		writerWG.Add(1)
 		go func() {
 			defer writerWG.Done()
 			tick := time.NewTicker(250 * time.Millisecond)
 			defer tick.Stop()
-			var reported uint64
 			for {
 				select {
 				case <-laneCtx.Done():
@@ -1193,13 +1364,7 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 					subMu.Lock()
 					sub := activeSub
 					subMu.Unlock()
-					if sub != nil && lane.OnSent != nil {
-						if seq := sub.credits.LastSent(); seq > reported {
-							reported = seq
-							lane.OnSent(seq)
-						}
-					}
-					if sub != nil && lane.OnStalled != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
+					if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
 						lane.OnStalled()
 						laneCancel()
 						return
@@ -1339,7 +1504,7 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 							return
 						}
 						defer sess.retireSubscriber(sub)
-						pumpSub(sub, true, nonce)
+						pumpShotSub(sub, nonce)
 					}(ctrl.Fresh, ctrl.Nonce)
 				case "credit":
 					subMu.Lock()
@@ -1407,7 +1572,8 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 				if in.CreditSeq > 0 && sub != nil {
 					sub.OnCredit(in.CreditSeq)
 				}
-				ackCh, nextID := sess.SubmitInput(cid, lastID, in)
+				inflightInputs.Add(1)
+				ackCh, nextID := sess.SubmitInputCtx(laneCtx, cid, lastID, in, inflightInputs.Done)
 				lastID = nextID
 				select {
 				case ackPipe <- ackCh:
@@ -1422,6 +1588,10 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 
 	<-laneCtx.Done()
 
+	// Cancel attachment context, drop any queued old-carrier inputs, and join
+	// every in-flight WDA call BEFORE releasing HoldStreamWork (S2-1).
+	laneCancel()
+	sess.inputQueue.DrainCancelled()
 	_ = lane.Close()
 	stopSub()
 	subMu.Lock()
@@ -1432,6 +1602,8 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	}
 	shotWG.Wait()
 	readerWG.Wait()
+	sess.inputQueue.DrainCancelled()
+	inflightInputs.Wait()
 	close(ackPipe)
 	<-ackDone
 	<-watchDone
@@ -1508,6 +1680,8 @@ func handleMJPEGSocketConn(s *MJPEGSocketServer, conn net.Conn) {
 	if err := writeJSON(RecordHello, hello); err != nil {
 		return
 	}
+	var sentEpoch atomic.Uint32
+	sentEpoch.Store(hello.Epoch)
 
 	connCtx, connCancel := context.WithCancel(s.ctx)
 	defer connCancel()
@@ -1559,11 +1733,25 @@ func handleMJPEGSocketConn(s *MJPEGSocketServer, conn net.Conn) {
 				}
 				switch {
 				case ev.Hello != nil:
-					if err := writeJSON(RecordHello, *ev.Hello); err != nil {
-						connCancel()
-						return
+					if ev.Hello.Epoch > sentEpoch.Load() {
+						if err := writeJSON(RecordHello, *ev.Hello); err != nil {
+							connCancel()
+							return
+						}
+						sentEpoch.Store(ev.Hello.Epoch)
 					}
 				case ev.Video != nil:
+					if ev.Video.Epoch > sentEpoch.Load() {
+						nh := s.session.Info()
+						if nh.Epoch < ev.Video.Epoch {
+							nh.Epoch = ev.Video.Epoch
+						}
+						if err := writeJSON(RecordHello, nh); err != nil {
+							connCancel()
+							return
+						}
+						sentEpoch.Store(nh.Epoch)
+					}
 					if err := writeVideo(*ev.Video); err != nil {
 						connCancel()
 						return
@@ -1648,9 +1836,9 @@ func handleMJPEGSocketConn(s *MJPEGSocketServer, conn net.Conn) {
 				clientID = cid
 			}
 			subMu.Unlock()
-			ackCh, nextID := s.session.SubmitInput(cid, lastID, in)
-			lastID = nextID
 			inputWG.Add(1)
+			ackCh, nextID := s.session.SubmitInputCtx(connCtx, cid, lastID, in, nil)
+			lastID = nextID
 			go func(ch <-chan AckMessage) {
 				defer inputWG.Done()
 				ack := <-ch

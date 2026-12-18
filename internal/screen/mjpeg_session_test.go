@@ -49,15 +49,17 @@ func makeTestJPEG(t *testing.T, width, height int, seed byte) []byte {
 }
 
 type fakeMJPEGSource struct {
-	mu       sync.Mutex
-	win      wda.WindowSize
-	settings []wda.MJPEGSettings
-	actions  [][]wda.PointerStep
-	buttons  []wda.Button
-	locks    int
-	unlocks  int
-	keys     []string
-	streamCh chan wda.JPEGFrame
+	mu          sync.Mutex
+	win         wda.WindowSize
+	settings    []wda.MJPEGSettings
+	settingsErr error
+	actions     [][]wda.PointerStep
+	buttons     []wda.Button
+	locks       int
+	unlocks     int
+	keys        []string
+	onKeys      func(ctx context.Context, text string) error
+	streamCh    chan wda.JPEGFrame
 }
 
 func newFakeMJPEGSource(w, h int) *fakeMJPEGSource {
@@ -86,8 +88,9 @@ func (f *fakeMJPEGSource) StreamMJPEG(ctx context.Context, onFrame func(wda.JPEG
 func (f *fakeMJPEGSource) ApplyMJPEGSettings(_ context.Context, _ string, settings wda.MJPEGSettings) error {
 	f.mu.Lock()
 	f.settings = append(f.settings, settings)
+	err := f.settingsErr
 	f.mu.Unlock()
-	return nil
+	return err
 }
 
 func (f *fakeMJPEGSource) WindowSize(_ context.Context, _ string) (wda.WindowSize, error) {
@@ -125,10 +128,14 @@ func (f *fakeMJPEGSource) Unlock(_ context.Context, _ string) error {
 	return nil
 }
 
-func (f *fakeMJPEGSource) Keys(_ context.Context, _ string, text string) error {
+func (f *fakeMJPEGSource) Keys(ctx context.Context, _ string, text string) error {
 	f.mu.Lock()
 	f.keys = append(f.keys, text)
+	hook := f.onKeys
 	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, text)
+	}
 	return nil
 }
 
@@ -152,14 +159,25 @@ func (c *fakeClock) Advance(d time.Duration) {
 // pipeScreenConn adapts a net.Conn to tunnel.ScreenConn for deterministic lane tests.
 type pipeScreenConn struct {
 	net.Conn
+	rxFrames atomic.Uint64
+	rxBytes  atomic.Uint64
+}
+
+func (p *pipeScreenConn) Read(b []byte) (int, error) {
+	n, err := p.Conn.Read(b)
+	if n > 0 {
+		p.rxFrames.Add(1)
+		p.rxBytes.Add(uint64(n))
+	}
+	return n, err
 }
 
 func (p *pipeScreenConn) WireCostForPayload(n int) (uint64, uint64) { return 1, uint64(n) }
 func (p *pipeScreenConn) TxBytes() uint64                           { return 0 }
-func (p *pipeScreenConn) RxBytes() uint64                           { return 0 }
+func (p *pipeScreenConn) RxBytes() uint64                           { return p.rxBytes.Load() }
 func (p *pipeScreenConn) TxFrames() uint64                          { return 0 }
-func (p *pipeScreenConn) RxFrames() uint64                          { return 0 }
-func (p *pipeScreenConn) RxWireBytes() uint64                       { return 0 }
+func (p *pipeScreenConn) RxFrames() uint64                          { return p.rxFrames.Load() }
+func (p *pipeScreenConn) RxWireBytes() uint64                       { return p.rxBytes.Load() }
 
 func newPipeScreenLane(path tunnel.PathKind, gen uint32) (hostLane *tunnel.ScreenLane, callerVideo, callerInput net.Conn) {
 	hv, cv := net.Pipe()
@@ -829,4 +847,519 @@ func TestMatrixM3RelayBudgetMathAndExhaustionEndsOnlyScreen(t *testing.T) {
 	if len(apps) != 1 || apps[0].BundleID != "com.example.demo" {
 		t.Fatalf("unexpected Apps after budget exhaustion: %+v", apps)
 	}
+}
+
+// TestRegressionS2_1OldCarrierInputCancelledAndDroppedBeforeNextGen proves S2-1:
+// accepted WDA commands queued on a retired carrier generation are dropped
+// without executing on WDA, and in-flight WDA work is canceled and joined
+// before ServeMJPEGOverLane returns (and before the next generation serves).
+func TestRegressionS2_1OldCarrierInputCancelledAndDroppedBeforeNextGen(t *testing.T) {
+	firstStarted := make(chan struct{})
+	firstCtxCanceled := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	src := newFakeMJPEGSource(390, 844)
+	src.onKeys = func(ctx context.Context, text string) error {
+		if text == "gen2-first" {
+			close(firstStarted)
+			select {
+			case <-ctx.Done():
+				close(firstCtxCanceled)
+				return ctx.Err()
+			case <-releaseFirst:
+				return nil
+			}
+		}
+		return nil
+	}
+
+	sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
+		Source:        src,
+		SessionID:     "ABCDEF01-2345-6789-ABCD-EF0123456789",
+		Rights:        screen.RightsInteract,
+		DeviceKind:    screen.DeviceKindSimulator,
+		DeviceName:    "iPhone 16 Pro",
+		Window:        wda.WindowSize{Width: 390, Height: 844},
+		InitialWidth:  120,
+		InitialHeight: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// Lane 1 (gen 2).
+	lane1Ctx, lane1Cancel := context.WithCancel(context.Background())
+	lane1, cv1, ci1 := newPipeScreenLane(tunnel.PathDirectLAN, 1)
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		screen.ServeMJPEGOverLane(lane1Ctx, sess, lane1, nil)
+	}()
+
+	rec1, err := screen.ReadRawRecord(cv1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := screen.DecodeHelloRecord(rec1.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Send first text (blocks in WDA), then second text (queued behind first),
+	// then echo barrier confirming second text was admitted onto the queue.
+	if err := screen.WriteJSONRecord(ci1, screen.RecordInput, screen.InputMessage{
+		ID: 1, Epoch: h1.Epoch, Op: "text", Text: "gen2-first", StreamGen: h1.StreamGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for gen2-first to enter fake WDA")
+	}
+	if err := screen.WriteJSONRecord(ci1, screen.RecordInput, screen.InputMessage{
+		ID: 2, Epoch: h1.Epoch, Op: "text", Text: "gen2-second-must-not-run", StreamGen: h1.StreamGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := screen.WriteJSONRecord(ci1, screen.RecordControl, screen.ControlMessage{
+		Op: "echo", Nonce: 99, StreamGen: h1.StreamGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = ci1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if arec, err := screen.ReadRawRecord(ci1); err != nil || arec.Type != screen.RecordAck {
+		t.Fatalf("expected echo barrier ack, got type=%v err=%v", arec.Type, err)
+	}
+
+	// Retire lane 1: must cancel gen2-first, drop gen2-second, and join before returning.
+	_ = cv1.Close()
+	_ = ci1.Close()
+	lane1Cancel()
+
+	select {
+	case <-firstCtxCanceled:
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("in-flight WDA command was not canceled when old carrier retired")
+	}
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeMJPEGOverLane did not return after retiring lane 1")
+	}
+
+	// Start lane 2 (gen 3) and send a fresh command.
+	lane2Ctx, lane2Cancel := context.WithCancel(context.Background())
+	defer lane2Cancel()
+	lane2, cv2, ci2 := newPipeScreenLane(tunnel.PathDirectLAN, 2)
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		screen.ServeMJPEGOverLane(lane2Ctx, sess, lane2, nil)
+	}()
+	rec2, err := screen.ReadRawRecord(cv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := screen.DecodeHelloRecord(rec2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := screen.WriteJSONRecord(ci2, screen.RecordInput, screen.InputMessage{
+		ID: 1, Epoch: h2.Epoch, Op: "text", Text: "gen3-live", StreamGen: h2.StreamGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = ci2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := screen.ReadRawRecord(ci2); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = cv2.Close()
+	_ = ci2.Close()
+	lane2Cancel()
+	<-done2
+
+	src.mu.Lock()
+	gotKeys := append([]string(nil), src.keys...)
+	src.mu.Unlock()
+	for _, k := range gotKeys {
+		if k == "gen2-second-must-not-run" {
+			t.Fatalf("old-carrier queued command executed after carrier retirement: keys=%v", gotKeys)
+		}
+	}
+	if len(gotKeys) != 2 || gotKeys[0] != "gen2-first" || gotKeys[1] != "gen3-live" {
+		t.Fatalf("unexpected WDA Keys sequence: got %v, want [gen2-first gen3-live]", gotKeys)
+	}
+}
+
+// TestRegressionS2_2BlockedVideoWriteDeliversLatestNotOldest proves S2-2:
+// when the network video write is blocked (with ample credit window), newer
+// JPEGs overwrite the depth-1 mailbox in place right up to the write seam so
+// the next write delivers the LATEST frame instead of queued older frames.
+func TestRegressionS2_2BlockedVideoWriteDeliversLatestNotOldest(t *testing.T) {
+	src := newFakeMJPEGSource(390, 844)
+	sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
+		Source:              src,
+		SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
+		Rights:              screen.RightsInteract,
+		DeviceKind:          screen.DeviceKindSimulator,
+		DeviceName:          "iPhone 16 Pro",
+		Window:              wda.WindowSize{Width: 390, Height: 844},
+		InitialWidth:        120,
+		InitialHeight:       200,
+		InitialCreditWindow: 8, // credits are NOT the bottleneck
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	laneCtx, laneCancel := context.WithCancel(context.Background())
+	defer laneCancel()
+	lane, cv, ci := newPipeScreenLane(tunnel.PathDirectLAN, 1)
+	var sentSeqs []uint64
+	var sentMu sync.Mutex
+	lane.OnSent = func(seq uint64) {
+		sentMu.Lock()
+		sentSeqs = append(sentSeqs, seq)
+		sentMu.Unlock()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		screen.ServeMJPEGOverLane(laneCtx, sess, lane, nil)
+	}()
+
+	// Read initial Hello so lane.Video is clear before subscribing.
+	recH, err := screen.ReadRawRecord(cv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := screen.DecodeHelloRecord(recH.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := screen.WriteJSONRecord(ci, screen.RecordControl, screen.ControlMessage{
+		Op: "stream", StreamGen: h.StreamGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Ingest f1: writer pops f1 and BLOCKS inside net.Pipe Write (since we do not read cv yet!).
+	f1 := makeTestJPEG(t, 120, 200, 1)
+	f2 := makeTestJPEG(t, 120, 200, 2)
+	f3 := makeTestJPEG(t, 120, 200, 3)
+	f4 := makeTestJPEG(t, 120, 200, 4)
+
+	sess.IngestFrame(wda.JPEGFrame{Data: f1})
+	time.Sleep(25 * time.Millisecond) // allow writer to enter blocked Write(f1)
+
+	// While Write(f1) is blocked, ingest f2, f3, f4: f4 MUST overwrite f2 & f3 in place!
+	sess.IngestFrame(wda.JPEGFrame{Data: f2})
+	sess.IngestFrame(wda.JPEGFrame{Data: f3})
+	sess.IngestFrame(wda.JPEGFrame{Data: f4})
+	time.Sleep(25 * time.Millisecond)
+
+	// Verify OnSent has NOT fired for f1 while Write(f1) is still blocked!
+	sentMu.Lock()
+	beforeUnblock := len(sentSeqs)
+	sentMu.Unlock()
+	if beforeUnblock != 0 {
+		t.Fatalf("OnSent fired %d times while network write was still blocked", beforeUnblock)
+	}
+
+	// Unblock Write(f1) by reading f1, then read the very next frame off the wire.
+	_ = cv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	r1, err := screen.ReadRawRecord(cv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vf1, err := screen.DecodeVideoRecord(r1.Body)
+	if err != nil || !bytes.Equal(vf1.AnnexB, f1) {
+		t.Fatalf("first wire frame mismatch (err=%v)", err)
+	}
+	r2, err := screen.ReadRawRecord(cv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vf2, err := screen.DecodeVideoRecord(r2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(vf2.AnnexB, f4) {
+		t.Fatalf("frame after blocked write was NOT latest f4 (stale buffered frame leaked onto wire)")
+	}
+	if got := sess.Stats().MailboxOverwrites; got < 2 {
+		t.Fatalf("expected >=2 depth-1 mailbox overwrites while write was blocked, got %d", got)
+	}
+
+	_ = cv.Close()
+	_ = ci.Close()
+	laneCancel()
+	<-done
+}
+
+// TestRegressionS2_4RelaySplitInputAckChargesScreenBudget proves S2-4:
+// relay host-to-caller writes on split lane.Input (echo/input acks) MUST be
+// charged against the per-lease ScreenBudget.
+func TestRegressionS2_4RelaySplitInputAckChargesScreenBudget(t *testing.T) {
+	src := newFakeMJPEGSource(390, 844)
+	sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
+		Source:        src,
+		SessionID:     "ABCDEF01-2345-6789-ABCD-EF0123456789",
+		Rights:        screen.RightsInteract,
+		DeviceKind:    screen.DeviceKindSimulator,
+		DeviceName:    "iPhone 16 Pro",
+		Window:        wda.WindowSize{Width: 390, Height: 844},
+		InitialWidth:  120,
+		InitialHeight: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	laneCtx, laneCancel := context.WithCancel(context.Background())
+	defer laneCancel()
+	lane, cv, ci := newPipeScreenLane(tunnel.PathRelay, 1)
+	budget := tunnel.NewScreenBudget(100, 1<<20)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		screen.ServeMJPEGOverLane(laneCtx, sess, lane, budget)
+	}()
+
+	// 1. Hello TX on lane.Video -> 1 frame charged.
+	recH, err := screen.ReadRawRecord(cv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := screen.DecodeHelloRecord(recH.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. Echo RX on lane.Input + 3. Echo-ACK TX on split lane.Input -> >=3 total frames charged.
+	if err := screen.WriteJSONRecord(ci, screen.RecordControl, screen.ControlMessage{
+		Op: "echo", Nonce: 7, StreamGen: h.StreamGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = ci.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if arec, err := screen.ReadRawRecord(ci); err != nil || arec.Type != screen.RecordAck {
+		t.Fatalf("expected echo ack, got type=%v err=%v", arec.Type, err)
+	}
+
+	usedF, usedB, _ := budget.Used()
+	if usedF < 3 || usedB == 0 {
+		t.Fatalf("expected split relay echo TX+RX + Hello TX to charge >=3 frames, got frames=%d bytes=%d", usedF, usedB)
+	}
+
+	_ = cv.Close()
+	_ = ci.Close()
+	laneCancel()
+	<-done
+}
+
+// TestRegressionS2_5FailedPathPresetEndsScreenWithoutVideo proves S2-5:
+// if WDA rejects /appium/settings on lane attach, ServeMJPEGOverLane emits a
+// screen-only typed RecordEnd and sends ZERO RecordHello and ZERO RecordVideo.
+func TestRegressionS2_5FailedPathPresetEndsScreenWithoutVideo(t *testing.T) {
+	src := newFakeMJPEGSource(390, 844)
+	src.settingsErr = envelope.New(envelope.CodeSlotOffline, "simulated WDA settings rejection")
+	sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
+		Source:        src,
+		SessionID:     "ABCDEF01-2345-6789-ABCD-EF0123456789",
+		Rights:        screen.RightsInteract,
+		DeviceKind:    screen.DeviceKindSimulator,
+		DeviceName:    "iPhone 16 Pro",
+		Window:        wda.WindowSize{Width: 390, Height: 844},
+		InitialWidth:  120,
+		InitialHeight: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 1)})
+
+	lane, cv, ci := newPipeScreenLane(tunnel.PathRelay, 1)
+	done := make(chan envelope.Code, 1)
+	go func() {
+		code, _ := screen.ServeMJPEGOverLane(context.Background(), sess, lane, tunnel.NewScreenBudget(100, 1<<20))
+		done <- code
+	}()
+
+	_ = cv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rec, err := screen.ReadRawRecord(cv)
+	if err != nil {
+		t.Fatalf("expected terminal RecordEnd on failed preset, got read err=%v", err)
+	}
+	if rec.Type != screen.RecordEnd {
+		t.Fatalf("expected RecordEnd (zero Hello/Video) on failed preset, got record type 0x%02x", rec.Type)
+	}
+	var end screen.EndMessage
+	if err := screen.DecodeJSONRecord(rec.Body, &end); err != nil {
+		t.Fatal(err)
+	}
+	if end.Code == "" || end.Code == "ok" {
+		t.Fatalf("expected non-ok error code on failed preset RecordEnd, got %+v", end)
+	}
+	_ = cv.Close()
+	_ = ci.Close()
+	if code := <-done; code == "" || code == "ok" {
+		t.Fatalf("expected non-ok ServeMJPEGOverLane return code, got %q", code)
+	}
+}
+
+// TestRegressionS2_6MidstreamHelloAndStaleVideoFailClosed proves S2-6:
+//   - Client.Watch fails closed on invalid/retrograde midstream Hello without writing it
+//   - Client.Watch drops stale-epoch video and fails closed on future-epoch video
+//   - Client.Shot fails closed on invalid midstream Hello / future-epoch video
+//   - RemoteProxy fails closed on retrograde/invalid midstream Hello and drops stale video.
+func TestRegressionS2_6MidstreamHelloAndStaleVideoFailClosed(t *testing.T) {
+	validHello := func(epoch uint32, codec string) screen.HelloMessage {
+		return screen.HelloMessage{
+			Protocol:   screen.WireProtocol,
+			Rights:     screen.RightsView,
+			Codec:      codec,
+			Platform:   screen.PlatformIOS,
+			DeviceKind: screen.DeviceKindSimulator,
+			Epoch:      epoch,
+			Width:      120,
+			Height:     200,
+			StreamGen:  "1",
+		}
+	}
+	startFakeSock := func(t *testing.T, serve func(net.Conn)) string {
+		t.Helper()
+		dir := screen.ShortTmpDirForTest(t)
+		p := filepath.Join(dir, "s.sock")
+		ln, err := net.Listen("unix", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(nc net.Conn) {
+					defer nc.Close()
+					serve(nc)
+				}(c)
+			}
+		}()
+		return p
+	}
+
+	// 1. Watch rejects retrograde midstream Hello WITHOUT writing it to out.
+	t.Run("watch_rejects_retrograde_hello", func(t *testing.T) {
+		sock := startFakeSock(t, func(c net.Conn) {
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, validHello(2, screen.CodecMJPEG))
+			for {
+				rec, err := screen.ReadRawRecord(c)
+				if err != nil {
+					return
+				}
+				if rec.Type == screen.RecordControl {
+					var ctrl screen.ControlMessage
+					_ = screen.DecodeJSONRecord(rec.Body, &ctrl)
+					if ctrl.Op == "echo" {
+						_ = screen.WriteJSONRecord(c, screen.RecordAck, screen.AckMessage{OK: true, EchoNonce: ctrl.Nonce})
+					} else if ctrl.Op == "stream" {
+						// Retrograde epoch 2 -> 1 MUST fail closed and NOT be exported!
+						_ = screen.WriteJSONRecord(c, screen.RecordHello, validHello(1, screen.CodecMJPEG))
+						return
+					}
+				}
+			}
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cl, err := screen.Dial(ctx, sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		var out bytes.Buffer
+		_, err = cl.Watch(ctx, &out, false, 0)
+		if err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("expected Watch to fail closed with capability_unsupported on retrograde Hello, got %v", err)
+		}
+		// out MUST contain ONLY the initial Hello(epoch=2), never the retrograde Hello(epoch=1).
+		r := bytes.NewReader(out.Bytes())
+		first, rerr := screen.ReadRawRecord(r)
+		if rerr != nil || first.Type != screen.RecordHello {
+			t.Fatalf("expected initial hello in watch output, got %v", rerr)
+		}
+		if _, rerr = screen.ReadRawRecord(r); rerr == nil {
+			t.Fatalf("retrograde midstream Hello leaked into watch output!")
+		}
+	})
+
+	// 2. Watch drops stale-epoch video and fails closed on future-epoch video.
+	t.Run("watch_drops_stale_and_rejects_future_video", func(t *testing.T) {
+		jpegBytes := makeTestJPEG(t, 120, 200, 5)
+		sock := startFakeSock(t, func(c net.Conn) {
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, validHello(2, screen.CodecMJPEG))
+			for {
+				rec, err := screen.ReadRawRecord(c)
+				if err != nil {
+					return
+				}
+				if rec.Type == screen.RecordControl {
+					var ctrl screen.ControlMessage
+					_ = screen.DecodeJSONRecord(rec.Body, &ctrl)
+					if ctrl.Op == "echo" {
+						_ = screen.WriteJSONRecord(c, screen.RecordAck, screen.AckMessage{OK: true, EchoNonce: ctrl.Nonce})
+					} else if ctrl.Op == "stream" {
+						// Stale epoch 1 frame MUST be dropped; epoch 3 unannounced MUST fail closed.
+						_ = screen.WriteVideoRecord(c, screen.VideoFrame{Epoch: 1, Seq: 1, Flags: screen.FlagVideoKeyFrame, AnnexB: jpegBytes})
+						_ = screen.WriteVideoRecord(c, screen.VideoFrame{Epoch: 3, Seq: 2, Flags: screen.FlagVideoKeyFrame, AnnexB: jpegBytes})
+						return
+					}
+				}
+			}
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cl, err := screen.Dial(ctx, sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		var out bytes.Buffer
+		stats, err := cl.Watch(ctx, &out, false, 0)
+		if err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("expected Watch to fail closed on future-epoch video, got %v", err)
+		}
+		if stats.Frames != 0 {
+			t.Fatalf("expected 0 exported frames (stale dropped, future rejected), got %d", stats.Frames)
+		}
+	})
+
+	// 3. Shot rejects invalid midstream codec switch.
+	t.Run("shot_rejects_codec_switch_hello", func(t *testing.T) {
+		sock := startFakeSock(t, func(c net.Conn) {
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, validHello(1, screen.CodecMJPEG))
+			_, _ = screen.ReadRawRecord(c) // shot
+			_ = screen.WriteJSONRecord(c, screen.RecordHello, validHello(2, screen.CodecH264))
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cl, err := screen.Dial(ctx, sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		if _, err := cl.Shot(ctx, false); err == nil || envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("expected Shot to fail closed on midstream codec switch, got %v", err)
+		}
+	})
 }

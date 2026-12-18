@@ -30,15 +30,17 @@ export interface MJPEGDecoderHooks {
 const MAX_MJPEG_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB (spec §6)
 
 /**
- * One generation's MJPEG decoder: <= 1 createImageBitmap in flight + 1
- * latest-pending slot, strict epoch/generation filtering, guaranteed
- * `bitmap.close()` in `finally`, and zero pixel readback.
+ * Persistent single-scheduler MJPEG decoder: <= 1 createImageBitmap in flight
+ * globally (including across carrier stream-generation cuts) + 1 latest-pending
+ * slot, strict epoch/generation filtering, guaranteed `bitmap.close()` in
+ * `finally`, and zero pixel readback.
  */
 export class MJPEGDecoder {
   #sink: MJPEGCanvasSink;
   #hooks: MJPEGDecoderHooks;
   #decodeBitmap: DecodeBitmapFn;
   #epoch: number;
+  #gen = 0;
   #disposed = false;
 
   #inFlight = 0;
@@ -96,6 +98,27 @@ export class MJPEGDecoder {
     }
   }
 
+  /**
+   * Transitions the single decode scheduler to a new carrier stream generation
+   * (S2-3). Any queued frame from the old generation is discarded and any
+   * currently in-flight decode is invalidated so its bitmap will be closed
+   * without painting; the in-flight slot stays occupied until that decode
+   * settles so global createImageBitmap concurrency never exceeds 1.
+   */
+  resetGeneration(epoch: number): void {
+    if (this.#disposed) return;
+    this.#gen++;
+    this.#epoch = epoch;
+    if (this.#pending !== null) {
+      this.#pending = null;
+      this.staleDropped++;
+      this.framesDropped++;
+    }
+    this.#tracked.clear();
+    this.#maxDone = 0n;
+    this.#reported = 0n;
+  }
+
   feed(frame: WireVideoFrame): void {
     if (this.#disposed) return;
     this.#tracked.add(frame.seq);
@@ -141,20 +164,21 @@ export class MJPEGDecoder {
     const jpegBytes = new Uint8Array(frame.annexb.byteLength);
     jpegBytes.set(frame.annexb);
     const blob = new Blob([jpegBytes], { type: "image/jpeg" });
+    const decodeGen = this.#gen;
 
     this.#inFlight++;
     this.maxInFlight = Math.max(this.maxInFlight, this.#inFlight);
     this.maxQueue = Math.max(this.maxQueue, this.#inFlight);
     this.maxPending = Math.max(this.maxPending, this.#inFlight);
 
-    void this.#decodeOne(frame, blob);
+    void this.#decodeOne(frame, blob, decodeGen);
   }
 
-  async #decodeOne(frame: WireVideoFrame, blob: Blob): Promise<void> {
+  async #decodeOne(frame: WireVideoFrame, blob: Blob, decodeGen: number): Promise<void> {
     let bitmap: ImageBitmap | null = null;
     try {
       bitmap = await this.#decodeBitmap(blob);
-      if (this.#disposed || frame.epoch !== this.#epoch) {
+      if (this.#disposed || decodeGen !== this.#gen || frame.epoch !== this.#epoch) {
         this.staleDropped++;
         return;
       }
@@ -169,7 +193,7 @@ export class MJPEGDecoder {
       this.framesDrawn++;
       this.#hooks.onDrawn();
     } catch (err) {
-      if (!this.#disposed) {
+      if (!this.#disposed && decodeGen === this.#gen) {
         this.#hooks.onError(`mjpeg decode: ${err instanceof Error ? err.message : String(err)}`);
       }
     } finally {
@@ -178,7 +202,9 @@ export class MJPEGDecoder {
         this.bitmapsClosed++;
       }
       this.#inFlight--;
-      this.#finish(frame.seq);
+      if (decodeGen === this.#gen) {
+        this.#finish(frame.seq);
+      }
       if (!this.#disposed && this.#pending !== null && this.#inFlight === 0) {
         const next = this.#pending;
         this.#pending = null;

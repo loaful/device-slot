@@ -43,31 +43,46 @@ func Dial(ctx context.Context, sockPath string) (*Client, error) {
 	} else {
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	}
-	rec, err := ReadRawRecord(conn)
-	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		_ = conn.Close()
-		return nil, envelope.New(envelope.CodeInternal, "read screen hello from %s: %v", sockPath, err)
-	}
-	if rec.Type == RecordEnd {
-		var end EndMessage
-		_ = DecodeJSONRecord(rec.Body, &end)
-		_ = conn.Close()
-		code := end.Code
-		if code == "" {
-			code = envelope.CodePreempted
+	var hello HelloMessage
+	for {
+		rec, err := ReadRawRecord(conn)
+		if err != nil {
+			_ = conn.Close()
+			return nil, envelope.New(envelope.CodeInternal, "read screen hello from %s: %v", sockPath, err)
 		}
-		return nil, envelope.New(code, "%s", end.Message)
+		switch rec.Type {
+		case RecordStatus:
+			// Transient status (e.g. simulator cold boot `state: "booting"`)
+			// may arrive before the first RecordHello (spec §6, S2-7).
+			var st StatusMessage
+			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {
+				_ = conn.Close()
+				return nil, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen status before hello")
+			}
+			continue
+		case RecordEnd:
+			var end EndMessage
+			_ = DecodeJSONRecord(rec.Body, &end)
+			_ = conn.Close()
+			code := end.Code
+			if code == "" {
+				code = envelope.CodePreempted
+			}
+			return nil, envelope.New(code, "%s", end.Message)
+		case RecordHello:
+			dh, derr := DecodeHelloRecord(rec.Body)
+			if derr != nil {
+				_ = conn.Close()
+				return nil, envelope.New(envelope.CodeCapabilityUnsupported, "invalid or unsupported screen hello: %v", derr)
+			}
+			hello = dh
+		default:
+			_ = conn.Close()
+			return nil, envelope.New(envelope.CodeInternal, "expected screen hello record, got type 0x%02x", rec.Type)
+		}
+		break
 	}
-	if rec.Type != RecordHello {
-		_ = conn.Close()
-		return nil, envelope.New(envelope.CodeInternal, "expected screen hello record, got type 0x%02x", rec.Type)
-	}
-	hello, derr := DecodeHelloRecord(rec.Body)
-	if derr != nil {
-		_ = conn.Close()
-		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "invalid or unsupported screen hello: %v", derr)
-	}
+	_ = conn.SetReadDeadline(time.Time{})
 	return &Client{
 		conn:  conn,
 		hello: hello,
@@ -248,14 +263,14 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 		return ShotResult{}, envelope.New(envelope.CodeInternal, "send shot request: %v", err)
 	}
 
-	h0 := c.Hello()
+	curHello := c.Hello()
 	var (
 		buf bytes.Buffer
 		res = ShotResult{
-			Codec:  h0.Codec,
-			Epoch:  h0.Epoch,
-			Width:  h0.Width,
-			Height: h0.Height,
+			Codec:  curHello.Codec,
+			Epoch:  curHello.Epoch,
+			Width:  curHello.Width,
+			Height: curHello.Height,
 		}
 	)
 	for {
@@ -265,16 +280,30 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 		}
 		switch rec.Type {
 		case RecordHello:
-			if h, derr := DecodeHelloRecord(rec.Body); derr == nil {
-				res.Codec = h.Codec
-				res.Epoch = h.Epoch
-				res.Width = h.Width
-				res.Height = h.Height
+			h, derr := DecodeHelloRecord(rec.Body)
+			if derr != nil {
+				return ShotResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid midstream screen hello during shot: %v", derr)
 			}
+			if verr := ValidateMidstreamHello(curHello, h, true); verr != nil {
+				return ShotResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen hello transition during shot: %v", verr)
+			}
+			curHello = h
+			c.noteHello(h)
+			res.Codec = h.Codec
+			res.Epoch = h.Epoch
+			res.Width = h.Width
+			res.Height = h.Height
 		case RecordVideo:
 			vf, derr := DecodeVideoRecord(rec.Body)
 			if derr != nil {
 				return ShotResult{}, envelope.New(envelope.CodeInternal, "decode shot video frame: %v", derr)
+			}
+			if vf.Epoch > curHello.Epoch {
+				return ShotResult{}, envelope.New(envelope.CodeCapabilityUnsupported, "shot video epoch %d exceeds accepted hello epoch %d", vf.Epoch, curHello.Epoch)
+			}
+			if vf.Epoch < curHello.Epoch {
+				// Drop stale-epoch frame (spec §6, S2-6).
+				continue
 			}
 			buf.Write(vf.AnnexB)
 			res.Epoch = vf.Epoch
@@ -384,6 +413,7 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 	}()
 	defer close(paceDone)
 
+	curHello := h0
 	for {
 		rec, rerr := ReadRawRecord(c.conn)
 		if rerr != nil {
@@ -394,14 +424,31 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 		}
 		switch rec.Type {
 		case RecordHello:
-			if h, herr := DecodeHelloRecord(rec.Body); herr == nil {
-				if h.StreamGen != c.streamGen() {
-					water.Reset() // a new generation counts its seqs afresh
+			h, herr := DecodeHelloRecord(rec.Body)
+			if herr != nil {
+				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "invalid midstream screen hello: %v", herr)
+			}
+			if verr := ValidateMidstreamHello(curHello, h, true); verr != nil {
+				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen hello transition: %v", verr)
+			}
+			if h.StreamGen != curHello.StreamGen {
+				water.Reset() // a new generation counts its seqs afresh
+			}
+			curHello = h
+			c.noteHello(h)
+			stats.Epoch = h.Epoch
+			stats.Width = h.Width
+			stats.Height = h.Height
+			if !rawH264 {
+				if err := WriteRawRecord(out, rec.Type, rec.Body); err != nil {
+					return stats, err
 				}
-				c.noteHello(h)
-				stats.Epoch = h.Epoch
-				stats.Width = h.Width
-				stats.Height = h.Height
+				stats.Bytes += int64(5 + len(rec.Body))
+			}
+		case RecordStatus:
+			var st StatusMessage
+			if derr := DecodeJSONRecord(rec.Body, &st); derr != nil || !st.Valid() {
+				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "invalid screen status record")
 			}
 			if !rawH264 {
 				if err := WriteRawRecord(out, rec.Type, rec.Body); err != nil {
@@ -413,6 +460,13 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 			vf, derr := DecodeVideoRecord(rec.Body)
 			if derr != nil {
 				return stats, envelope.New(envelope.CodeInternal, "decode watch video: %v", derr)
+			}
+			if vf.Epoch > curHello.Epoch {
+				return stats, envelope.New(envelope.CodeCapabilityUnsupported, "watch video epoch %d exceeds accepted hello epoch %d", vf.Epoch, curHello.Epoch)
+			}
+			if vf.Epoch < curHello.Epoch {
+				// Drop stale-epoch video so it is never exported or counted (spec §6, S2-6).
+				continue
 			}
 			stats.Epoch = vf.Epoch
 			stats.LastSeq = vf.Seq

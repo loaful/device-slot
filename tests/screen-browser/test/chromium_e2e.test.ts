@@ -2404,6 +2404,7 @@ test(
     const conns: net.Socket[] = [];
     let sendHelloFn: (() => void) | null = null;
     let sendRotateFn: (() => void) | null = null;
+    let sendGenCutFn: (() => void) | null = null;
 
     let connIdx = 0;
     const mjpegHello1 = encodeHelloRecord({
@@ -2484,6 +2485,47 @@ test(
             }),
           );
         }
+      };
+
+      // S2-3: emit a gen-1 frame (which the page's spy holds in flight), then
+      // immediately emit a stream_gen="2" Hello + gen-2 frame before gen-1 settles!
+      sendGenCutFn = () => {
+        c.write(
+          encodeVideoRecord({
+            epoch: 2,
+            seq: ++seq,
+            ptsUs: seq * 33_000n,
+            flags: FlagVideoKeyFrame,
+            captureAgeMs: 2,
+            annexb: redJPEG,
+          }),
+        );
+        c.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            input: ["tap", "swipe", "long_press", "text", "home", "volume_up", "volume_down", "lock"],
+            epoch: 1,
+            width: 160,
+            height: 120,
+            device_name: "iPhone 17 Pro",
+            initial_credits: 8,
+            stream_gen: "2",
+          }),
+        );
+        c.write(
+          encodeVideoRecord({
+            epoch: 1,
+            seq: 1n,
+            ptsUs: 33_000n,
+            flags: FlagVideoKeyFrame,
+            captureAgeMs: 2,
+            annexb: greenJPEG,
+          }),
+        );
       };
 
       c.on("data", (chunk) => {
@@ -2567,12 +2609,21 @@ test(
           return origGetCtx.apply(this, [type, opts] as Parameters<typeof origGetCtx>);
         } as typeof HTMLCanvasElement.prototype.getContext;
 
-        // Spy on createImageBitmap concurrency and ImageBitmap.prototype.close().
+        // Spy on createImageBitmap concurrency (including an optional hold gate for S2-3)
+        // and ImageBitmap.prototype.close().
         const origClose = ImageBitmap.prototype.close;
         ImageBitmap.prototype.close = function (this: ImageBitmap) {
           w.__dsBitmapCloses++;
           return origClose.call(this);
         };
+        const gateHost = window as unknown as {
+          __dsHoldNextDecode?: boolean;
+          __dsHeldDecodeRelease?: (() => void) | null;
+          __dsHeldDecodeArrived?: boolean;
+        };
+        gateHost.__dsHoldNextDecode = false;
+        gateHost.__dsHeldDecodeRelease = null;
+        gateHost.__dsHeldDecodeArrived = false;
         const origCreate = globalThis.createImageBitmap;
         globalThis.createImageBitmap = (async (...args: Parameters<typeof createImageBitmap>) => {
           w.__dsBitmapCalls++;
@@ -2581,7 +2632,16 @@ test(
             w.__dsBitmapMaxInFlight = w.__dsBitmapInFlight;
           }
           try {
-            return await origCreate(...args);
+            const bm = await origCreate(...args);
+            if (gateHost.__dsHoldNextDecode) {
+              gateHost.__dsHoldNextDecode = false;
+              gateHost.__dsHeldDecodeArrived = true;
+              await new Promise<void>((resolve) => {
+                gateHost.__dsHeldDecodeRelease = resolve;
+              });
+              gateHost.__dsHeldDecodeRelease = null;
+            }
+            return bm;
           } finally {
             w.__dsBitmapInFlight--;
           }
@@ -2638,6 +2698,41 @@ test(
         () => {
           const st = window.__dsScreen?.getState();
           return st && st.hello?.epoch === 2 && st.mjpegStaleDropped >= 1 && st.decodedFrames >= 2;
+        },
+        { timeout: 10_000 },
+      );
+
+      // 3b. S2-3 regression witness: hold the next createImageBitmap Promise while
+      // a stream_gen="2" Hello + gen-2 frame arrive; global max concurrency MUST remain 1!
+      await page.evaluate(() => {
+        const g = window as unknown as { __dsHoldNextDecode: boolean; __dsHeldDecodeArrived: boolean };
+        g.__dsHeldDecodeArrived = false;
+        g.__dsHoldNextDecode = true;
+      });
+      sendGenCutFn!();
+      await page.waitForFunction(
+        () => {
+          const g = window as unknown as { __dsHeldDecodeArrived: boolean };
+          const st = window.__dsScreen?.getState();
+          return g.__dsHeldDecodeArrived && st?.hello?.stream_gen === "2";
+        },
+        { timeout: 10_000 },
+      );
+      // Give the consumer event loop a chance to (incorrectly) issue a 2nd decode if broken.
+      await page.waitForTimeout(50);
+      const midCut = await page.evaluate(() => {
+        const w = window as unknown as { __dsBitmapInFlight: number; __dsBitmapMaxInFlight: number; __dsHeldDecodeRelease?: (() => void) | null };
+        const res = { inFlight: w.__dsBitmapInFlight, maxInFlight: w.__dsBitmapMaxInFlight };
+        w.__dsHeldDecodeRelease?.();
+        return res;
+      });
+      assert.equal(midCut.inFlight, 1, `expected exactly 1 in-flight decode across gen cut, got ${midCut.inFlight}`);
+      assert.equal(midCut.maxInFlight, 1, `global createImageBitmap concurrency exceeded 1 across gen cut: ${midCut.maxInFlight}`);
+      await page.waitForFunction(
+        () => {
+          const w = window as unknown as { __dsBitmapInFlight: number };
+          const st = window.__dsScreen?.getState();
+          return w.__dsBitmapInFlight === 0 && st?.hello?.stream_gen === "2" && st?.streamGenChanges >= 1;
         },
         { timeout: 10_000 },
       );

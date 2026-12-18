@@ -165,6 +165,45 @@ func ValidateHello(h HelloMessage) error {
 	return nil
 }
 
+// ValidateMidstreamHello validates a mid-stream or reattach Hello transition
+// from prev to next (spec §6, S2-6):
+//   - next must pass ValidateHello
+//   - codec, platform, and device_kind cannot change mid-session
+//   - when allowGenAdvance is false (same lane), stream_gen must match prev
+//     and epoch must not go backward (next.Epoch >= prev.Epoch)
+//   - when allowGenAdvance is true (proxy/client across reattach), a changed
+//     stream_gen must strictly increase; on the same stream_gen, epoch must
+//     not go backward.
+func ValidateMidstreamHello(prev, next HelloMessage, allowGenAdvance bool) error {
+	if err := ValidateHello(next); err != nil {
+		return err
+	}
+	if prev.Codec != "" && next.Codec != prev.Codec {
+		return fmt.Errorf("midstream codec change %q -> %q refused", prev.Codec, next.Codec)
+	}
+	if prev.Platform != "" && next.Platform != prev.Platform {
+		return fmt.Errorf("midstream platform change %q -> %q refused", prev.Platform, next.Platform)
+	}
+	if prev.DeviceKind != "" && next.DeviceKind != prev.DeviceKind {
+		return fmt.Errorf("midstream device_kind change %q -> %q refused", prev.DeviceKind, next.DeviceKind)
+	}
+	if prev.StreamGen != "" && next.StreamGen != prev.StreamGen {
+		if !allowGenAdvance {
+			return fmt.Errorf("midstream stream_gen change %q -> %q refused on same lane", prev.StreamGen, next.StreamGen)
+		}
+		prevGen, okPrev := ParseStreamGen(prev.StreamGen)
+		nextGen, okNext := ParseStreamGen(next.StreamGen)
+		if !okPrev || !okNext || nextGen <= prevGen {
+			return fmt.Errorf("retrograde or invalid stream_gen transition %q -> %q", prev.StreamGen, next.StreamGen)
+		}
+		return nil
+	}
+	if prev.Epoch > 0 && next.Epoch < prev.Epoch {
+		return fmt.Errorf("retrograde geometry epoch %d -> %d refused", prev.Epoch, next.Epoch)
+	}
+	return nil
+}
+
 // VideoFrame is the decoded payload of RecordVideo (h2c).
 type VideoFrame struct {
 	Epoch        uint32

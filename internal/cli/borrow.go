@@ -1293,6 +1293,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if screenProxy != nil {
 		proxy := screenProxy
 		screenProxyPtr.Store(proxy)
+		// Replay any cold-boot phase received on ctl before screenProxy existed (S2-7).
+		bootPhaseMu.Lock()
+		phase := lastBootPhase
+		bootPhaseMu.Unlock()
+		if phase != "" && phase != screen.BootPhaseReady {
+			proxy.SendBootPhase(phase)
+		}
 		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
 	}
 	govIn.Tally = newGovernorTally(tk.LeaseID, emitStderr, shed)

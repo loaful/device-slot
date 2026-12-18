@@ -3,18 +3,26 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/screen"
+	"github.com/loaful/device-slot/internal/screenui"
+	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/wda"
 )
 
@@ -197,5 +205,236 @@ func TestScreenShotMJPEGPureGoAndCodecMismatch(t *testing.T) {
 	code, out, _ = runNoPath("--json", "screen", "shot", "--socket", h264Sock, "--format", "jpeg", "-o", badJPGPath)
 	if code != wantUnsupportedExit {
 		t.Fatalf("expected exit %d for --format jpeg on H.264, got %d (out=%s)", wantUnsupportedExit, code, string(out))
+	}
+}
+
+type cliPipeScreenConn struct {
+	net.Conn
+}
+
+func (c *cliPipeScreenConn) WireCostForPayload(n int) (uint64, uint64) { return 1, uint64(n) }
+func (c *cliPipeScreenConn) TxBytes() uint64                           { return 0 }
+func (c *cliPipeScreenConn) RxBytes() uint64                           { return 0 }
+func (c *cliPipeScreenConn) TxFrames() uint64                          { return 0 }
+func (c *cliPipeScreenConn) RxFrames() uint64                          { return 0 }
+func (c *cliPipeScreenConn) RxWireBytes() uint64                       { return 0 }
+
+type gatedRemoteScreenSession struct {
+	done    chan struct{}
+	openCh  chan struct{}
+	hostVid net.Conn
+	hostIn  net.Conn
+	lane    *tunnel.ScreenLane
+}
+
+func (g *gatedRemoteScreenSession) Done() <-chan struct{} { return g.done }
+func (g *gatedRemoteScreenSession) MarkScreenBudgetHit()  {}
+func (g *gatedRemoteScreenSession) OpenScreen(ctx context.Context, _ tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
+	select {
+	case <-g.openCh:
+		return g.lane, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI proves S2-7:
+// cold-boot status retained on RemoteProxy before any viewer connects AND before
+// the first remote Hello arrives is delivered live through real screenui /ws,
+// followed seamlessly by RecordHello once simulator boot finishes (and screen.Dial
+// skips pre-Hello RecordStatus cleanly). Also verifies S2-6 proxy fail-closed on
+// a retrograde midstream Hello.
+func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T) {
+	hv, cv := net.Pipe()
+	hi, ci := net.Pipe()
+	t.Cleanup(func() {
+		_ = hv.Close()
+		_ = cv.Close()
+		_ = hi.Close()
+		_ = ci.Close()
+	})
+	sess := &gatedRemoteScreenSession{
+		done:    make(chan struct{}),
+		openCh:  make(chan struct{}),
+		hostVid: hv,
+		hostIn:  hi,
+		lane: &tunnel.ScreenLane{
+			Video:  &cliPipeScreenConn{Conn: cv},
+			Input:  &cliPipeScreenConn{Conn: ci},
+			Mode:   tunnel.ScreenModeDirect,
+			Path:   tunnel.PathDirectLAN,
+			Gen:    1,
+			Rights: string(screen.RightsInteract),
+		},
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "ds-s27-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "screen.sock")
+
+	proxy, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{
+		Session:            sess,
+		ExplicitSocketPath: sockPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	// 1. Replay initial boot phase BEFORE any browser or local client connects!
+	proxy.SendBootPhase(screen.BootPhaseStarting)
+
+	// 2. Start real screenui.Server backed by proxy's screen.sock.
+	uiSrv, err := screenui.Start(screenui.Config{SocketPath: sockPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = uiSrv.Close() })
+
+	launchURL, err := uiSrv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootTok := strings.TrimPrefix(launchURL, uiSrv.Origin()+"/#boot=")
+	req, _ := http.NewRequest(http.MethodPost, uiSrv.Origin()+"/api/session", strings.NewReader(`{"boot":"`+bootTok+`"}`))
+	req.Header.Set("Origin", uiSrv.Origin())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exch struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&exch)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || exch.Token == "" {
+		t.Fatalf("session exchange failed: status=%d", resp.StatusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(uiSrv.Origin(), "http")+"/ws", &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Origin": []string{uiSrv.Origin()}},
+		Subprotocols: []string{screenui.WSSubprotocol, "auth." + exch.Token},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.CloseNow()
+
+	readRec := func() (screen.RecordType, []byte) {
+		t.Helper()
+		_, msg, rerr := ws.Read(ctx)
+		if rerr != nil {
+			t.Fatalf("ws.Read: %v", rerr)
+		}
+		if len(msg) < 5 || int(binary.BigEndian.Uint32(msg[:4])) != len(msg)-4 {
+			t.Fatalf("malformed framed ws record (%d bytes)", len(msg))
+		}
+		return screen.RecordType(msg[4]), msg[5:]
+	}
+
+	// 3. While OpenScreen is STILL blocked (simulator booting), browser MUST receive
+	// the retained pre-connect `starting` status immediately!
+	typ1, body1 := readRec()
+	if typ1 != screen.RecordStatus {
+		t.Fatalf("expected retained RecordStatus(booting) before Hello, got type 0x%02x", typ1)
+	}
+	var st1 screen.StatusMessage
+	if err := screen.DecodeJSONRecord(body1, &st1); err != nil || st1.State != screen.StatusBooting || st1.BootPhase != screen.BootPhaseStarting {
+		t.Fatalf("unexpected first boot status: %+v err=%v", st1, err)
+	}
+
+	// 4. Subsequent boot phase update arrives live BEFORE Hello!
+	proxy.SendBootPhase(screen.BootPhaseMigration)
+	typ2, body2 := readRec()
+	if typ2 != screen.RecordStatus {
+		t.Fatalf("expected live RecordStatus(migration) before Hello, got type 0x%02x", typ2)
+	}
+	var st2 screen.StatusMessage
+	if err := screen.DecodeJSONRecord(body2, &st2); err != nil || st2.State != screen.StatusBooting || st2.BootPhase != screen.BootPhaseMigration {
+		t.Fatalf("unexpected second boot status: %+v err=%v", st2, err)
+	}
+
+	// 5. Also verify screen.Dial skips pre-Hello RecordStatus(booting) cleanly.
+	dialDone := make(chan error, 1)
+	go func() {
+		cl, derr := screen.Dial(ctx, sockPath)
+		if derr == nil {
+			_ = cl.Close()
+		}
+		dialDone <- derr
+	}()
+
+	// 6. Unblock OpenScreen and emit initial remote RecordHello (epoch=2, stream_gen="1").
+	close(sess.openCh)
+	go func() {
+		_ = screen.WriteJSONRecord(hv, screen.RecordHello, screen.HelloMessage{
+			Protocol:   screen.WireProtocol,
+			Rights:     screen.RightsInteract,
+			Codec:      screen.CodecMJPEG,
+			Platform:   screen.PlatformIOS,
+			DeviceKind: screen.DeviceKindSimulator,
+			Input:      screen.IOSInputOps(),
+			Epoch:      2,
+			Width:      160,
+			Height:     120,
+			StreamGen:  "1",
+		})
+	}()
+
+	typ3, body3 := readRec()
+	if typ3 != screen.RecordHello {
+		t.Fatalf("expected RecordHello after boot completes, got type 0x%02x", typ3)
+	}
+	h, err := screen.DecodeHelloRecord(body3)
+	if err != nil || h.Codec != screen.CodecMJPEG || h.Epoch != 2 {
+		t.Fatalf("unexpected post-boot Hello: %+v err=%v", h, err)
+	}
+	if err := <-dialDone; err != nil {
+		t.Fatalf("screen.Dial failed over pre-Hello RecordStatus(booting): %v", err)
+	}
+
+	// 7. S2-6 proxy witness: subscribe to stream (like the real browser), then
+	// emit a retrograde midstream Hello (epoch 2 -> 1); proxy MUST fail closed
+	// with RecordEnd{code: capability_unsupported}!
+	go func() {
+		_, _ = screen.ReadRawRecord(hi) // accept forwarded stream control on host input pipe
+	}()
+	streamBody, _ := json.Marshal(screen.ControlMessage{Op: "stream", StreamGen: h.StreamGen})
+	streamMsg := make([]byte, 5+len(streamBody))
+	binary.BigEndian.PutUint32(streamMsg[:4], uint32(1+len(streamBody)))
+	streamMsg[4] = byte(screen.RecordControl)
+	copy(streamMsg[5:], streamBody)
+	if err := ws.Write(ctx, websocket.MessageBinary, streamMsg); err != nil {
+		t.Fatalf("ws write stream ctrl: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	go func() {
+		_ = screen.WriteJSONRecord(hv, screen.RecordHello, screen.HelloMessage{
+			Protocol:   screen.WireProtocol,
+			Rights:     screen.RightsInteract,
+			Codec:      screen.CodecMJPEG,
+			Platform:   screen.PlatformIOS,
+			DeviceKind: screen.DeviceKindSimulator,
+			Input:      screen.IOSInputOps(),
+			Epoch:      1,
+			Width:      160,
+			Height:     120,
+			StreamGen:  "1",
+		})
+	}()
+	typ4, body4 := readRec()
+	if typ4 != screen.RecordEnd {
+		t.Fatalf("expected proxy to fail closed with RecordEnd on retrograde Hello, got type 0x%02x", typ4)
+	}
+	var end screen.EndMessage
+	if err := screen.DecodeJSONRecord(body4, &end); err != nil || end.Code != envelope.CodeCapabilityUnsupported {
+		t.Fatalf("expected capability_unsupported RecordEnd, got %+v err=%v", end, err)
 	}
 }
