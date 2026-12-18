@@ -5,7 +5,7 @@
     "tests/screen-browser/package.json": "bb7b168567fcec7621bab7668354afe1830245c1828333040bf0befc09caff46",
     "tests/screen-browser/scripts/build-embed.mjs": "8abef85ead70b68ba916cb36bce66c7dc2add84b319c5957f3df83427329a73c",
     "tests/screen-browser/src/lend/app.css": "7de0ddfb695333a00e800d4c8814e28ba1cfa438600afa12404b4b30e4002ffb",
-    "tests/screen-browser/src/lend/app.ts": "691bde6dff5615842d35c4fe3511b4fc1a4ce11ac8b9d130e61e1ccee119ab3b",
+    "tests/screen-browser/src/lend/app.ts": "45d848d63c8e194ee31a202f6a487649711adf5fc15cd5ec67010f047902aa43",
     "tests/screen-browser/src/lend/copy.ts": "8e05c65a6526d5cb586ed2c3f1613a754e9f5182997f90cda0d6442a67da6cc1",
     "tests/screen-browser/src/lend/format.ts": "62e096d92742eaa2beb9d5a70459040ddf2a8d5069c6daab785f5ebad16dab90",
     "tests/screen-browser/src/lend/index.html": "eee77c5a21edc357249a668b8b673e363c4538f4d646268c7c4e16aa1fe4f5f7",
@@ -14,7 +14,7 @@
   },
   "outputs": {
     "internal/lendui/assets/app.css": "7de0ddfb695333a00e800d4c8814e28ba1cfa438600afa12404b4b30e4002ffb",
-    "internal/lendui/assets/app.js": "0132c25a5996946df486207bc29f56973393357e25809474460aff5fcba88c95",
+    "internal/lendui/assets/app.js": "74f9cc7538b3b8b2aba2b49f479dbf58ccc70ec15a5ed4dfe49a0d97093d7b2a",
     "internal/lendui/assets/index.html": "eee77c5a21edc357249a668b8b673e363c4538f4d646268c7c4e16aa1fe4f5f7",
     "internal/lendui/assets/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c"
   }

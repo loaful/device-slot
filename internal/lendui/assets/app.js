@@ -1050,6 +1050,7 @@
   var sawGranting = false;
   var sawActive = false;
   var busyAction = "";
+  var grantInFlight = false;
   var selectedSerial = "";
   var selectedToken = "";
   var everSawReady = false;
@@ -1352,7 +1353,7 @@
   }
   function syncInteractionLocks() {
     const c = copy();
-    const isBusy = busyAction !== "" || isTransitionalView();
+    const isBusy = busyAction !== "" || grantInFlight || isTransitionalView();
     const progressTrack = byId("progress-track");
     if (progressTrack) progressTrack.hidden = !isBusy;
     const viewLoading = byId("view-loading");
@@ -1361,7 +1362,7 @@
     if (viewConnecting) setAttr(viewConnecting, "aria-busy", currentViewId === "view-connecting" ? "true" : "false");
     const viewPending = byId("view-pending");
     if (viewPending) {
-      setAttr(viewPending, "aria-busy", currentViewId === "view-pending" && busyAction !== "" ? "true" : "false");
+      setAttr(viewPending, "aria-busy", currentViewId === "view-pending" && (busyAction !== "" || grantInFlight) ? "true" : "false");
     }
     const viewGranting = byId("view-granting");
     if (viewGranting) setAttr(viewGranting, "aria-busy", currentViewId === "view-granting" ? "true" : "false");
@@ -1381,7 +1382,7 @@
         cancellingConn
       );
     }
-    const pendingLocked = busyAction !== "" || !currentState || currentState.phase !== "pending";
+    const pendingLocked = busyAction !== "" || grantInFlight || !currentState || currentState.phase !== "pending";
     const btnRefresh = byId("btn-refresh");
     if (btnRefresh) {
       const refreshing = busyAction === "refresh";
@@ -1432,7 +1433,7 @@
     }
     const btnGrant = byId("btn-grant");
     if (btnGrant) {
-      const granting = busyAction === "grant";
+      const granting = busyAction === "grant" || grantInFlight;
       const devSel = currentState ? selectedDevice(currentState) : null;
       const model = devSel ? devSel.display_name : "";
       let grantText;
@@ -1456,7 +1457,7 @@
     const stopping = busyAction === "stop";
     const btnStopPending = byId("btn-stop-pending");
     if (btnStopPending) {
-      const showPendingStop = currentState !== null && currentState.phase === "pending" && (busyAction === "grant" || busyAction === "stop");
+      const showPendingStop = currentState !== null && currentState.phase === "pending" && (grantInFlight || busyAction === "stop");
       btnStopPending.hidden = !showPendingStop;
       btnStopPending.disabled = !showPendingStop || stopping;
       setButtonVisual(
@@ -1876,6 +1877,7 @@
     sessionToken = "";
     clearStoredSession();
     busyAction = "";
+    grantInFlight = false;
     stopTimers();
     abortPoll();
     const callerBanner = byId("caller-banner");
@@ -2421,9 +2423,10 @@
     const btnGrant = byId("btn-grant");
     if (btnGrant) {
       btnGrant.addEventListener("click", () => {
-        if (authLost || busyAction !== "" || !currentState || currentState.phase !== "pending") return;
+        if (authLost || busyAction !== "" || grantInFlight || !currentState || currentState.phase !== "pending") return;
         const dev = selectedDevice(currentState);
         if (!dev) return;
+        grantInFlight = true;
         busyAction = "grant";
         actionErrorMsg = "";
         renderPendingErrors();
@@ -2436,10 +2439,12 @@
           ttl_sec: currentState.effective_ttl_sec,
           keep_awake: Boolean(kaInput && kaInput.checked)
         }).then((st) => {
+          grantInFlight = false;
           if (busyAction === "stop" || currentState && currentState.phase === "ended") return;
           if (busyAction === "grant") busyAction = "";
           renderState(st, true);
         }).catch((err) => {
+          grantInFlight = false;
           if (busyAction === "stop" || currentState && currentState.phase === "ended") return;
           if (err && err.state && err.state.phase === "ended") {
             if (busyAction === "grant") busyAction = "";
@@ -2459,7 +2464,7 @@
           } else {
             syncInteractionLocks();
             apiGetState(0).then((st) => {
-              if (!authLost && busyAction === "") renderState(st);
+              if (!authLost && busyAction === "" && !grantInFlight) renderState(st);
             }).catch(() => {
             });
           }
@@ -2467,7 +2472,7 @@
       });
     }
     function doStop() {
-      if (authLost || busyAction === "stop" || !currentState || currentState.phase !== "active" && currentState.phase !== "granting" && busyAction !== "grant") {
+      if (authLost || busyAction === "stop" || !currentState || currentState.phase !== "active" && currentState.phase !== "granting" && !grantInFlight) {
         return;
       }
       busyAction = "stop";
@@ -2488,7 +2493,9 @@
           enterAuthError();
           return;
         }
-        if (busyAction === "stop") busyAction = "";
+        if (busyAction === "stop") {
+          busyAction = grantInFlight ? "grant" : "";
+        }
         if (err && err.state) {
           if (err.state.phase !== "ended") {
             if (err.state.phase === "pending") {
@@ -2509,6 +2516,12 @@
             renderActiveErrors();
           }
           syncInteractionLocks();
+          if (!grantInFlight) {
+            apiGetState(0).then((st) => {
+              if (!authLost && busyAction === "" && !grantInFlight) renderState(st);
+            }).catch(() => {
+            });
+          }
         }
       });
     }

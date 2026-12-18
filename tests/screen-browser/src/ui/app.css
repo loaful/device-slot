@@ -50,7 +50,7 @@ body {
 #status-bar {
   grid-area: status;
   display: grid;
-  grid-template-columns: 11.25rem minmax(0, 1fr) 5.5rem 6.75rem 18.5rem 8.75rem;
+  grid-template-columns: minmax(0, min(11.25rem, 16%)) minmax(0, 1fr) minmax(0, min(5.5rem, 9%)) minmax(0, min(6.75rem, 11%)) minmax(0, min(18.5rem, 26%)) minmax(0, min(8.75rem, 14%));
   align-items: center;
   gap: var(--space-2);
   height: 48px;
@@ -590,6 +590,7 @@ summary:focus-visible {
 
 #release-btn {
   width: 100%;
+  max-width: 100%;
   background: var(--status-danger-surface);
   border-color: var(--status-danger-border);
   color: var(--status-danger-text);
@@ -598,6 +599,13 @@ summary:focus-visible {
   min-width: var(--target-min);
   min-height: var(--target-min);
   padding: var(--space-1) var(--space-2);
+  overflow: hidden;
+}
+
+#release-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #text-send {
@@ -717,7 +725,7 @@ summary:focus-visible {
 /* Medium widths (768px - 1099px, e.g. 768x1024, 844x390, 1024x768) */
 @media (max-width: 1099px) and (min-width: 768px) {
   #status-bar {
-    grid-template-columns: 8.75rem minmax(0, 1fr) 5rem 6.25rem 11.5rem 8.25rem;
+    grid-template-columns: minmax(0, min(8.75rem, 16%)) minmax(0, 1fr) minmax(0, min(5rem, 10%)) minmax(0, min(6.25rem, 12%)) minmax(0, min(11.5rem, 22%)) minmax(0, min(8.25rem, 16%));
   }
 }
 
@@ -735,7 +743,7 @@ summary:focus-visible {
   }
 
   #status-bar {
-    grid-template-columns: 5.5rem minmax(0, 1fr) 5.75rem 7.5rem;
+    grid-template-columns: minmax(0, min(5.5rem, 24%)) minmax(0, 1fr) minmax(0, min(5.75rem, 26%)) minmax(0, min(7.5rem, 34%));
     padding-inline: var(--space-2);
     gap: var(--space-1);
   }
@@ -820,10 +828,10 @@ summary:focus-visible {
   }
 }
 
-/* Extra-narrow viewports (320px at 200% zoom or 320x568): keep every control unclipped */
+/* Extra-narrow viewports (320px at 200% zoom or 320x568): keep every control unclipped inside 320px */
 @media (max-width: 360px) {
   #status-bar {
-    grid-template-columns: 4.75rem minmax(0, 1fr) 5.25rem 6.5rem;
+    grid-template-columns: minmax(0, min(4.75rem, 24%)) minmax(0, 1fr) minmax(0, min(5.25rem, 26%)) minmax(0, min(6.5rem, 34%));
   }
   #release-btn {
     padding-inline: var(--space-1);

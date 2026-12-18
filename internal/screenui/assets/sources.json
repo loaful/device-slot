@@ -9,13 +9,13 @@
     "tests/screen-browser/src/mjpeg_decoder.ts": "d580f66742160320d515ea00f131dedf310ae8def3c028c2a398aeb07cde3509",
     "tests/screen-browser/src/shell.ts": "5aa83d97a65a9c886ec117618385596b740cc9281440da673e23e72bb107a431",
     "tests/screen-browser/src/types.ts": "b9b103fa5a58d504d955e9611bcdeece895742945f2d5caf51d9fef4f2032995",
-    "tests/screen-browser/src/ui/app.css": "fb2d607a1f6b161fdb6a9506ebed19ca341f2eb16640ce13200a66614d43dd3b",
+    "tests/screen-browser/src/ui/app.css": "c6745fc5e8bc1f5e93535405def8c7125e8a8194dbf3c77d7eea1857b5805f3a",
     "tests/screen-browser/src/ui/index.html": "b04eee15d5fd15e928051362297f1c573ce9650826ba1c6767f6214b09e6a4ca",
     "tests/screen-browser/src/ui/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c",
     "tests/screen-browser/src/wire.ts": "16127022e830f47796dbdf9b679100e10353657d4f8af5056d746a1f9575a5d1"
   },
   "outputs": {
-    "internal/screenui/assets/app.css": "fb2d607a1f6b161fdb6a9506ebed19ca341f2eb16640ce13200a66614d43dd3b",
+    "internal/screenui/assets/app.css": "c6745fc5e8bc1f5e93535405def8c7125e8a8194dbf3c77d7eea1857b5805f3a",
     "internal/screenui/assets/app.js": "290c7d6475a0d6e2d4b67e706b1ad8b593ab51cb167ec330e4a5ba2dc2369179",
     "internal/screenui/assets/index.html": "b04eee15d5fd15e928051362297f1c573ce9650826ba1c6767f6214b09e6a4ca",
     "internal/screenui/assets/tokens.css": "ca87401a4a41ea1eb12be6d2f1d43bddcfdb803989014bb9cf07a28caf55986c"

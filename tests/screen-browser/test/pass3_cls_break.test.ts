@@ -844,13 +844,40 @@ test(
         );
       }
 
-      // 320px at 200% text zoom check on screenui.
+      // 320px at 200% text zoom check on screenui (S2-5): zero overflow, Release strictly inside
+      // 320x568 viewport (not clipped by status-bar overflow:hidden), and keyboard-activatable!
       await page.setViewportSize({ width: 320, height: 568 });
       await page.evaluate(() => {
         document.documentElement.style.fontSize = "32px";
       });
       const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       assert.equal(zoomOverflow, false, "screenui 320px at 200% text zoom overflowed horizontally");
+
+      const zoomReleaseBox = (await page.locator("#release-btn").boundingBox())!;
+      assert.ok(zoomReleaseBox, "screenui #release-btn missing at 320px 200% zoom");
+      assert.ok(
+        zoomReleaseBox.x >= 0 &&
+          zoomReleaseBox.x + zoomReleaseBox.width <= 320 &&
+          zoomReleaseBox.y >= 0 &&
+          zoomReleaseBox.y + zoomReleaseBox.height <= 568 &&
+          zoomReleaseBox.width >= 36 &&
+          zoomReleaseBox.height >= 36,
+        `screenui #release-btn clipped outside 320x568 at 200% zoom: ${JSON.stringify(zoomReleaseBox)}`,
+      );
+      let zoomReleasePosts = 0;
+      await page.route("**/api/release", async (route) => {
+        zoomReleasePosts++;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ now_unix: Math.floor(Date.now() / 1000), released: true }),
+        });
+      });
+      page.on("dialog", (d) => void d.accept());
+      await page.locator("#release-btn").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.getElementById("release-label")?.textContent === "Released", { timeout: 5000 });
+      assert.equal(zoomReleasePosts, 1, `expected keyboard Enter on #release-btn at 320px@200% zoom to POST /api/release once, got ${zoomReleasePosts}`);
 
       await assertClean(page, obs, "screenui iOS MJPEG");
       await ctx.close();
@@ -1122,6 +1149,97 @@ test(
         await raceProc.stop();
       }
     }
+
+    // Part D (S2-2): Failed /api/stop (connection reset) while /api/grant is still outstanding MUST:
+    // 1) Keep #btn-grant disabled (never allow a duplicate Grant POST while the first is in flight),
+    // 2) Keep #btn-stop-pending visible & retryable so a second click completes Stop cleanly,
+    // 3) Reconcile cleanly when the original delayed Grant eventually settles with 409.
+    const failStopProc = await startTestProc(
+      lendHarnessBin,
+      "TestLendUIPageHarness",
+      { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "scripted" },
+      "DS_LEND_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      let grantPosts = 0;
+      let stopAttempts = 0;
+      let grantStatus = 0;
+      let releaseGrant!: () => void;
+      const grantGate = new Promise<void>((resolve) => {
+        releaseGrant = resolve;
+      });
+      let grantEntered!: () => void;
+      const grantIntercepted = new Promise<void>((resolve) => {
+        grantEntered = resolve;
+      });
+      let grantRespDone!: () => void;
+      const grantResponded = new Promise<void>((resolve) => {
+        grantRespDone = resolve;
+      });
+
+      page.on("response", (resp) => {
+        if (resp.url().endsWith("/api/grant")) {
+          grantStatus = resp.status();
+          grantRespDone();
+        }
+      });
+
+      await page.route("**/api/grant", async (route) => {
+        grantPosts++;
+        grantEntered();
+        await grantGate;
+        await route.continue();
+      });
+      await page.route("**/api/stop", async (route) => {
+        stopAttempts++;
+        if (stopAttempts === 1) {
+          await route.abort("connectionreset");
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(failStopProc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#view-pending:not([hidden])");
+      await page.click("#device-list input[value='R3CT100001']");
+      await page.click("#btn-grant");
+      await grantIntercepted;
+
+      // Attempt 1: Stop fails with connection reset while Grant is STILL held in flight.
+      await page.click("#btn-stop-pending");
+      await page.waitForSelector("#action-error:not([hidden])", { timeout: 5000 });
+      assert.equal(await page.locator("#btn-grant").isDisabled(), true, "S2-2: #btn-grant MUST remain disabled after failed Stop while Grant is still in flight");
+      assert.equal(await page.locator("#btn-stop-pending").isVisible(), true, "S2-2: #btn-stop-pending MUST stay visible for retry after failed Stop");
+      assert.equal(await page.locator("#btn-stop-pending").isDisabled(), false, "S2-2: #btn-stop-pending MUST be re-enabled for retry after failed Stop");
+      // Attempting to invoke Grant again must NOT queue a duplicate POST /api/grant.
+      await page.evaluate(() => (document.getElementById("btn-grant") as HTMLButtonElement).click());
+      assert.equal(grantPosts, 1, `S2-2: duplicate Grant POST sent while first Grant still in flight (${grantPosts})`);
+
+      // Attempt 2: Retry Stop succeeds -> cancels pending offer -> delayed Grant fails closed with 409.
+      await page.click("#btn-stop-pending");
+      await page.waitForSelector("#view-ended:not([hidden])", { timeout: 5000 });
+      releaseGrant();
+      await grantResponded;
+      await page.waitForTimeout(100);
+      assert.equal(grantStatus, 409, `S2-2: delayed Grant after retried Stop must return 409, got ${grantStatus}`);
+      assert.equal(grantPosts, 1, `S2-2: expected exactly 1 Grant POST across Stop failure + retry, got ${grantPosts}`);
+      assert.equal(await page.locator("#view-ended").isVisible(), true, "S2-2: delayed Grant reverted #view-ended");
+
+      // Filter only the two intentionally injected network logs (ERR_CONNECTION_RESET + 409 Conflict).
+      obs.consoleErrors.splice(
+        0,
+        obs.consoleErrors.length,
+        ...obs.consoleErrors.filter((m) => !m.includes("ERR_CONNECTION_RESET") && !m.includes("409 (Conflict)")),
+      );
+      await assertClean(page, obs, "lendui failed stop while grant in flight");
+      await ctx.close();
+    } finally {
+      await failStopProc.stop();
+    }
   },
 );
 
@@ -1137,12 +1255,13 @@ test(
       "DS_OPEN_READY=",
     );
     try {
-      // S2-3: Verify full panel & CTA rectangles across ALL states & locales at BOTH 1440x900 and 390x844!
+      // S2-3: Verify full panel & CTA rectangles across ALL states & locales at 1440x900, 390x844, AND 320x568!
       type Box = { x: number; y: number; width: number; height: number };
       type Pair = { panel: Box; open: Box };
       for (const vp of [
         { width: 1440, height: 900 },
         { width: 390, height: 844 },
+        { width: 320, height: 568 },
       ]) {
         const vpCtx = await browser.newContext({ viewport: vp });
         const vpPage: Page = await vpCtx.newPage();
