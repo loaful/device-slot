@@ -397,3 +397,91 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 		}
 	})
 }
+
+// TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp deterministically
+// proves that PruneOldWDAGenerations always reserves a slot for keepGen (even
+// when keepGen sorts after >= maxRetain newer completed generations), protects
+// fresh incomplete staging directories from concurrent writers, and prunes
+// stale incomplete directories.
+func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	ver := "v16.15.3"
+	writeCompleted := func(id string, ts int64) string {
+		dir := WDAGenerationDir(stateDir, ver, id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteWDAGenerationManifest(dir, WDAGenerationManifest{
+			Generation:        id,
+			WDAVersion:        ver,
+			SimBuilt:          true,
+			CompletedUnixNano: ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// KeepGen has an older timestamp than two other completed generations (index >= maxRetain).
+	keepDir := writeCompleted("gen-keep", 1000)
+	midDir := writeCompleted("gen-mid", 2000)
+	newestDir := writeCompleted("gen-newest", 3000)
+
+	// Fresh incomplete staging dir (no manifest.json) represents a concurrent
+	// writer waiting for config.lock and MUST NOT be pruned.
+	inProgressDir := WDAGenerationDir(stateDir, ver, "gen-inprogress")
+	if err := os.MkdirAll(inProgressDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale incomplete staging dir (> 30m old, no manifest.json) MUST be pruned.
+	staleDir := WDAGenerationDir(stateDir, ver, "gen-stale")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-45 * time.Minute)
+	if err := os.Chtimes(staleDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	PruneOldWDAGenerations(stateDir, ver, "gen-keep", 2)
+
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatalf("keepGen was unexpectedly removed: %v", err)
+	}
+	if _, err := os.Stat(newestDir); err != nil {
+		t.Fatalf("newest other generation was unexpectedly removed: %v", err)
+	}
+	if _, err := os.Stat(midDir); !os.IsNotExist(err) {
+		t.Fatalf("expected gen-mid to be pruned so total completed == maxRetain (2), stat err=%v", err)
+	}
+	if _, err := os.Stat(inProgressDir); err != nil {
+		t.Fatalf("in-progress staging dir without manifest.json was unexpectedly pruned: %v", err)
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale incomplete staging dir to be pruned, stat err=%v", err)
+	}
+
+	// NextWDAGenerationTimestamp MUST stay strictly greater than every existing
+	// completed manifest even when the caller clock lags behind (e.g. NTP step
+	// or a synthetic future timestamp).
+	past := time.Unix(0, 500).UTC()
+	if got := NextWDAGenerationTimestamp(stateDir, ver, past); got != 3001 {
+		t.Fatalf("NextWDAGenerationTimestamp(past) = %d, want 3001", got)
+	}
+
+	// WriteWDAGenerationManifest MUST NOT recreate a missing/pruned genDir.
+	missingDir := WDAGenerationDir(stateDir, ver, "gen-missing")
+	if err := WriteWDAGenerationManifest(missingDir, WDAGenerationManifest{
+		Generation: "gen-missing",
+		WDAVersion: ver,
+		SimBuilt:   true,
+	}); err == nil {
+		t.Fatalf("expected WriteWDAGenerationManifest on missing genDir to fail")
+	}
+	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+		t.Fatalf("WriteWDAGenerationManifest recreated missing genDir: stat err=%v", err)
+	}
+}

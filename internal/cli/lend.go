@@ -704,6 +704,8 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				return registry.Result{}, err
 			}
 			if normWDA.AppleTeamID != "" {
+				now := time.Now()
+				_ = os.Chtimes(stagedGenDir, now, now)
 				if err := wdaRunner.BuildWDAPhysical(context.Background(), env.Getenv, ios.WDABuildOptions{
 					ProjectDir:     projectDir,
 					DerivedDataDir: physBuildDir,
@@ -713,23 +715,11 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 					return registry.Result{}, err
 				}
 			}
-			manifest := ios.WDAGenerationManifest{
-				Generation:        stagedGenID,
-				WDAVersion:        normWDA.WDAVersion,
-				SimBuilt:          true,
-				PhysicalBuilt:     normWDA.AppleTeamID != "",
-				AppleTeamID:       normWDA.AppleTeamID,
-				WDABundleID:       normWDA.WDABundleID,
-				RunnerBundleID:    ios.RunnerBundleID(normWDA.WDABundleID, false),
-				CompletedUnixNano: env.Now().UTC().UnixNano(),
-			}
-			if normWDA.AppleTeamID == "" {
-				manifest.RunnerBundleID = ""
-			}
-			if err := ios.WriteWDAGenerationManifest(stagedGenDir, manifest); err != nil {
-				return registry.Result{}, err
-			}
-			artsAfter := ios.InspectWDAGenerationDir(stagedGenDir, stagedGenID, normWDA.WDAVersion, ios.WDALookupConfig{
+			// Verify staged build products BEFORE acquiring config.lock, but do
+			// NOT write manifest.json until holding config.lock right before
+			// SaveConfig: a manifest-less staging dir is protected from
+			// concurrent PruneOldWDAGenerations while waiting on config.lock (S3-4).
+			artsAfter := ios.InspectStagedWDABuildDir(stagedGenDir, stagedGenID, ios.WDALookupConfig{
 				AppleTeamID: normWDA.AppleTeamID,
 				WDABundleID: normWDA.WDABundleID,
 				Now:         env.Now(),
@@ -740,6 +730,8 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			if normWDA.AppleTeamID != "" && !artsAfter.PhysicalBuilt {
 				return registry.Result{}, envelope.New(envelope.CodeInternal, "physical WDA build completed without producing verified signed .xctestrun and Runner.app under %s", physBuildDir)
 			}
+			nowTouch := time.Now()
+			_ = os.Chtimes(stagedGenDir, nowTouch, nowTouch)
 			reportSrcDir := projectDir
 			if srcMode == "local_tarball" {
 				reportSrcDir = wdaProjectPath
@@ -935,14 +927,49 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 
 	if mutated && !dry {
-		// Single atomic commit point: lend/config.json is the sole active
-		// selector for (version, apple_team_id, wda_bundle_id). Staged
-		// generations already carry their immutable manifest.json on disk, so a
-		// crash before SaveConfig leaves the previous committed config and
-		// generation completely intact, and a crash after SaveConfig resolves
-		// directly to stagedGenID (S3-4).
+		// Single atomic commit point under config.lock: write manifest.json
+		// ONLY while holding config.lock right before SaveConfig, with a
+		// strictly monotonic timestamp, so concurrent writers waiting for
+		// config.lock remain protected as in-progress staging dirs and can
+		// never be pruned before publishing. A crash before SaveConfig leaves
+		// the previous committed config and generation completely intact, and
+		// SaveConfig failure removes stagedGenDir before releasing the lock (S3-4).
+		if stagedGenID != "" && norm.IOSWDA != nil {
+			artsLocked := ios.InspectStagedWDABuildDir(stagedGenDir, stagedGenID, ios.WDALookupConfig{
+				AppleTeamID: norm.IOSWDA.AppleTeamID,
+				WDABundleID: norm.IOSWDA.WDABundleID,
+				Now:         env.Now(),
+			})
+			if !artsLocked.SimBuilt || (norm.IOSWDA.AppleTeamID != "" && !artsLocked.PhysicalBuilt) {
+				return registry.Result{}, envelope.New(
+					envelope.CodeResourceLocked,
+					"staged WDA build directory %s is no longer intact before publish; retry",
+					stagedGenID,
+				)
+			}
+			manifest := ios.WDAGenerationManifest{
+				Generation:        stagedGenID,
+				WDAVersion:        norm.IOSWDA.WDAVersion,
+				SimBuilt:          true,
+				PhysicalBuilt:     norm.IOSWDA.AppleTeamID != "",
+				AppleTeamID:       norm.IOSWDA.AppleTeamID,
+				WDABundleID:       norm.IOSWDA.WDABundleID,
+				RunnerBundleID:    ios.RunnerBundleID(norm.IOSWDA.WDABundleID, false),
+				CompletedUnixNano: ios.NextWDAGenerationTimestamp(stateDir, norm.IOSWDA.WDAVersion, env.Now()),
+			}
+			if norm.IOSWDA.AppleTeamID == "" {
+				manifest.RunnerBundleID = ""
+			}
+			if err := ios.WriteWDAGenerationManifest(stagedGenDir, manifest); err != nil {
+				return registry.Result{}, err
+			}
+		}
 		configChanged, err = lend.SaveConfig(stateDir, norm)
 		if err != nil {
+			if cleanupStagedGen && stagedGenDir != "" {
+				_ = os.RemoveAll(stagedGenDir)
+				cleanupStagedGen = false
+			}
 			return registry.Result{}, err
 		}
 		if stagedGenID != "" && norm.IOSWDA != nil {

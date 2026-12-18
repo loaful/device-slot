@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,10 @@ import (
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
-const wdaBuildTimeout = 10 * time.Minute
+const (
+	wdaBuildTimeout          = 10 * time.Minute
+	staleIncompleteWDAGenAge = 30 * time.Minute
+)
 
 // WDABaseDir returns <stateDir>/ios/wda/<version>.
 func WDABaseDir(stateDir, version string) string {
@@ -78,8 +82,15 @@ type WDAGenerationManifest struct {
 	CompletedUnixNano int64  `json:"completed_unix_nano"`
 }
 
-// WriteWDAGenerationManifest atomically writes manifest.json (0600) inside genDir.
+// WriteWDAGenerationManifest atomically writes manifest.json (0600) inside an
+// existing staged genDir. Callers must hold config.lock so concurrent writers
+// waiting for config.lock remain manifest-less in-progress staging dirs
+// protected from PruneOldWDAGenerations (S3-4).
 func WriteWDAGenerationManifest(genDir string, m WDAGenerationManifest) error {
+	fi, err := os.Lstat(genDir)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return envelope.New(envelope.CodeInternal, "staged WDA generation dir %s is missing before manifest write", genDir)
+	}
 	if m.CompletedUnixNano == 0 {
 		m.CompletedUnixNano = time.Now().UTC().UnixNano()
 	}
@@ -90,11 +101,47 @@ func WriteWDAGenerationManifest(genDir string, m WDAGenerationManifest) error {
 	return writeFileAtomic0600(filepath.Join(genDir, "manifest.json"), raw)
 }
 
+// NextWDAGenerationTimestamp returns a strictly monotonic CompletedUnixNano
+// timestamp greater than every completed generation manifest currently under
+// <stateDir>/ios/wda/<version>/gens/. Callers must hold config.lock so each
+// newly published generation sorts strictly newest even across clock steps or
+// synthetic future timestamps (S3-4).
+func NextWDAGenerationTimestamp(stateDir, version string, now time.Time) int64 {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	ts := now.UTC().UnixNano()
+	if ts < 1 {
+		ts = 1
+	}
+	gensDir := WDAGenerationsDir(stateDir, version)
+	entries, err := os.ReadDir(gensDir)
+	if err != nil {
+		return ts
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !validGenerationID(e.Name()) {
+			continue
+		}
+		dir := filepath.Join(gensDir, e.Name())
+		if m, ok := readWDAGenerationManifest(dir, e.Name(), version); ok && m.CompletedUnixNano >= ts {
+			if m.CompletedUnixNano < math.MaxInt64 {
+				ts = m.CompletedUnixNano + 1
+			} else {
+				ts = math.MaxInt64
+			}
+		}
+	}
+	return ts
+}
+
 // PruneOldWDAGenerations keeps keepGen plus the newest (maxRetain-1) other
 // completed generations so in-flight readers on a recently superseded
 // generation finish undisturbed while bounding disk usage. Incomplete
-// in-progress generations (without manifest.json) younger than 15 minutes are
-// never removed so concurrent writers are never disturbed (S3-4).
+// in-progress generations (without manifest.json) younger than
+// staleIncompleteWDAGenAge (30 minutes, strictly > 2*wdaBuildTimeout) are
+// never removed so concurrent writers waiting for config.lock are never
+// disturbed (S3-4).
 func PruneOldWDAGenerations(stateDir, version, keepGen string, maxRetain int) {
 	if maxRetain < 2 {
 		maxRetain = 2
@@ -118,10 +165,12 @@ func PruneOldWDAGenerations(stateDir, version, keepGen string, maxRetain int) {
 		dir := filepath.Join(gensDir, e.Name())
 		m, ok := readWDAGenerationManifest(dir, e.Name(), version)
 		if !ok {
-			// Incomplete staging dir: prune only if stale (> 15m old) so a
-			// concurrent setup build is never disrupted.
-			if fi, serr := e.Info(); serr == nil && now.Sub(fi.ModTime()) > 15*time.Minute {
-				_ = os.RemoveAll(dir)
+			// Incomplete staging dir: prune only if stale (> 30m old) and not
+			// keepGen so a concurrent setup build is never disrupted.
+			if e.Name() != keepGen {
+				if fi, serr := e.Info(); serr == nil && now.Sub(fi.ModTime()) > staleIncompleteWDAGenAge {
+					_ = os.RemoveAll(dir)
+				}
 			}
 			continue
 		}
@@ -133,14 +182,26 @@ func PruneOldWDAGenerations(stateDir, version, keepGen string, maxRetain int) {
 		}
 		return completed[i].id > completed[j].id
 	})
-	kept := 0
+	hasKeep := false
+	if keepGen != "" {
+		for _, g := range completed {
+			if g.id == keepGen {
+				hasKeep = true
+				break
+			}
+		}
+	}
+	otherQuota := maxRetain
+	if hasKeep {
+		otherQuota = maxRetain - 1
+	}
+	keptOthers := 0
 	for _, g := range completed {
 		if g.id == keepGen {
-			kept++
 			continue
 		}
-		if kept < maxRetain {
-			kept++
+		if keptOthers < otherQuota {
+			keptOthers++
 			continue
 		}
 		_ = os.RemoveAll(g.dir)
@@ -346,14 +407,11 @@ func FindWDABuildArtifactsForConfig(stateDir, version string, cfg WDALookupConfi
 	return inspectWDABuildDirs("", simDir, physDir, lookupCfg, nil)
 }
 
-// InspectWDAGenerationDir validates a staged generation directory
-// (`<genDir>/{build-sim,build-ios,manifest.json}`).
-func InspectWDAGenerationDir(genDir, genID, version string, cfg WDALookupConfig) WDABuildArtifacts {
-	m, ok := readWDAGenerationManifest(genDir, genID, version)
-	if !ok {
-		return WDABuildArtifacts{}
-	}
-	return inspectWDABuildDirs(genID, filepath.Join(genDir, "build-sim"), filepath.Join(genDir, "build-ios"), cfg, &m)
+// InspectStagedWDABuildDir validates a staged generation directory's build
+// products (`<genDir>/{build-sim,build-ios}`) before manifest.json is written
+// under config.lock (S3-4).
+func InspectStagedWDABuildDir(genDir, genID string, cfg WDALookupConfig) WDABuildArtifacts {
+	return inspectWDABuildDirs(genID, filepath.Join(genDir, "build-sim"), filepath.Join(genDir, "build-ios"), cfg, nil)
 }
 
 func inspectWDABuildDirs(genID, simBuildDir, physBuildDir string, cfg WDALookupConfig, manifest *WDAGenerationManifest) WDABuildArtifacts {

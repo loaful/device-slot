@@ -24,6 +24,7 @@ import (
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/ioshost"
 	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/upgrade"
 )
@@ -71,9 +72,10 @@ func makeFakeWDATarGz(t *testing.T, marker string) ([]byte, string) {
 }
 
 type fakeXcodeOpts struct {
-	failPhysical bool
-	sleepSec     string
-	omitSign     bool
+	failPhysical     bool
+	sleepSec         string
+	omitSign         bool
+	afterCodesignLog string
 }
 
 func writeFakeXcodebuild(t *testing.T, binDir, logPath string) {
@@ -170,7 +172,12 @@ ident=$(sed -n 's/.*<key>CFBundleIdentifier<\/key><string>\([^<]*\)<\/string>.*/
 team=$(sed -n 's/.*<key>TeamIdentifier<\/key><array><string>\([^<]*\)<\/string>.*/\1/p' "$app/embedded.mobileprovision" | head -n 1)
 echo "Identifier=$ident" >&2
 echo "TeamIdentifier=$team" >&2
-exit 0
+` + func() string {
+		if opts.afterCodesignLog == "" {
+			return ""
+		}
+		return `echo "done" >> "` + opts.afterCodesignLog + `"` + "\n"
+	}() + `exit 0
 `
 	if err := os.WriteFile(filepath.Join(binDir, "codesign"), []byte(csScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -611,6 +618,155 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		gens, _ := os.ReadDir(ios.WDAGenerationsDir(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion()))
 		if len(gens) > 2 {
 			t.Fatalf("expected old generations pruned, found %d entries", len(gens))
+		}
+	})
+
+	// S3-4 deterministic concurrency race: while Writer D holds config.lock and
+	// runs PruneOldWDAGenerations, a concurrent Writer C that finished building
+	// and is waiting on config.lock MUST NOT have written manifest.json yet and
+	// MUST NOT be pruned before it acquires config.lock and calls SaveConfig.
+	t.Run("regression_S3_4_manifest_not_written_before_config_lock_survives_concurrent_prune", func(t *testing.T) {
+		stateDir := t.TempDir()
+		binOK := t.TempDir()
+		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-ok.log"))
+		fetchCfg := &upgrade.WDAFetchConfig{
+			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
+		}
+
+		// Seed initial generation A and a synthetic future-timestamped uncommitted generation.
+		code, doc := runCLI(t, stateDir, binOK, fetchCfg, "--ios", "--apple-team-id", "TEAMAAAAAA")
+		if code != 0 || !doc.OK {
+			t.Fatalf("seed TEAMAAAAAA failed: code=%d doc=%+v", code, doc)
+		}
+		futureGen := ios.NewWDAGenerationID()
+		futureDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, futureGen)
+		if err := os.MkdirAll(futureDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ios.WriteWDAGenerationManifest(futureDir, ios.WDAGenerationManifest{
+			Generation:        futureGen,
+			WDAVersion:        upgrade.PinnedWDAVersion,
+			SimBuilt:          true,
+			CompletedUnixNano: time.Now().UTC().Add(5 * time.Second).UnixNano(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Record existing gen dir names before launching Writer C.
+		beforeEntries, err := os.ReadDir(ios.WDAGenerationsDir(stateDir, upgrade.PinnedWDAVersion))
+		if err != nil {
+			t.Fatal(err)
+		}
+		known := make(map[string]bool, len(beforeEntries))
+		for _, e := range beforeEntries {
+			known[e.Name()] = true
+		}
+
+		// Acquire config.lock (simulating concurrent Writer D inside the publish critical section).
+		cfgLock, err := lock.AcquireNamed(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
+		if err != nil {
+			t.Fatalf("acquire config.lock: %v", err)
+		}
+		locked := true
+		defer func() {
+			if locked {
+				_ = cfgLock.Release()
+			}
+		}()
+
+		afterCS := filepath.Join(t.TempDir(), "after-codesign.log")
+		binC := t.TempDir()
+		writeFakeXcodebuildWithOpts(t, binC, filepath.Join(t.TempDir(), "xb-c.log"), fakeXcodeOpts{afterCodesignLog: afterCS})
+
+		doneC := make(chan int, 1)
+		go func() {
+			c, _ := runCLI(t, stateDir, binC, fetchCfg, "--ios", "--apple-team-id", "TEAMCCCCCC", "--wda-bundle-id", "com.example.wda.c")
+			doneC <- c
+		}()
+
+		// Wait until Writer C has completed xcodebuild + codesign and reached config.lock.
+		deadline := time.Now().Add(10 * time.Second)
+		csDone := false
+		for time.Now().Before(deadline) {
+			if raw, rerr := os.ReadFile(afterCS); rerr == nil && strings.Contains(string(raw), "done") {
+				csDone = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !csDone {
+			t.Fatalf("timed out waiting for Writer C fake codesign to complete")
+		}
+		// Give Writer C time to run post-build validation and block on config.lock.
+		time.Sleep(100 * time.Millisecond)
+
+		// Find Writer C's staged directory and assert it has NO manifest.json while waiting on config.lock.
+		entries, err := os.ReadDir(ios.WDAGenerationsDir(stateDir, upgrade.PinnedWDAVersion))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var genC string
+		for _, e := range entries {
+			if e.IsDir() && !known[e.Name()] {
+				genC = e.Name()
+				break
+			}
+		}
+		if genC == "" {
+			t.Fatalf("Writer C did not create a staged generation dir")
+		}
+		genCDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, genC)
+		if _, merr := os.Stat(filepath.Join(genCDir, "manifest.json")); !os.IsNotExist(merr) {
+			t.Fatalf("Writer C wrote manifest.json BEFORE acquiring config.lock (err=%v)", merr)
+		}
+
+		// Simulate Writer D completing its own generation and pruning while holding config.lock.
+		genD := ios.NewWDAGenerationID()
+		genDDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, genD)
+		if err := os.MkdirAll(genDDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ios.WriteWDAGenerationManifest(genDDir, ios.WDAGenerationManifest{
+			Generation:        genD,
+			WDAVersion:        upgrade.PinnedWDAVersion,
+			SimBuilt:          true,
+			CompletedUnixNano: time.Now().UTC().UnixNano(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ios.PruneOldWDAGenerations(stateDir, upgrade.PinnedWDAVersion, genD, 2)
+
+		if _, serr := os.Stat(genCDir); serr != nil {
+			t.Fatalf("concurrent PruneOldWDAGenerations deleted Writer C's staged dir before C acquired config.lock: %v", serr)
+		}
+
+		// Release config.lock and verify Writer C publishes TEAMCCCCCC cleanly with eligible artifacts.
+		if err := cfgLock.Release(); err != nil {
+			t.Fatalf("release config.lock: %v", err)
+		}
+		locked = false
+
+		select {
+		case codeC := <-doneC:
+			if codeC != 0 {
+				t.Fatalf("Writer C failed after config.lock release: code=%d", codeC)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Writer C timed out after config.lock release")
+		}
+
+		finalCfg, ok, err := lend.LoadConfig(stateDir)
+		if err != nil || !ok || finalCfg.IOSWDA == nil || finalCfg.IOSWDA.AppleTeamID != "TEAMCCCCCC" {
+			t.Fatalf("unexpected final config after Writer C publish: ok=%v cfg=%+v err=%v", ok, finalCfg, err)
+		}
+		physDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "physical", Serial: "PHYS-LOCK"}
+		evalC := ioshost.LiveWDAEligibility(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion(), "TEAMCCCCCC", "com.example.wda.c")
+		if got := evalC(physDev); got != hostcap.WDAEligible {
+			t.Fatalf("Writer C published config whose generation is not eligible: got=%q want=eligible", got)
+		}
+		gens, _ := os.ReadDir(ios.WDAGenerationsDir(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion()))
+		if len(gens) > 2 {
+			t.Fatalf("expected <= 2 retained generations after Writer C prune, got %d", len(gens))
 		}
 	})
 
