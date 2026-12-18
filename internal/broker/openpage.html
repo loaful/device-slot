@@ -170,6 +170,35 @@
     --target-min: 44px;
   }
 }
+
+@media (prefers-contrast: more) {
+  :root {
+    --border-hairline: rgba(255, 255, 255, 0.28);
+    --border-strong: rgba(255, 255, 255, 0.48);
+  }
+}
+
+@media (prefers-color-scheme: light) and (prefers-contrast: more) {
+  :root:not([data-theme="dark"]) {
+    --border-hairline: rgba(17, 19, 24, 0.28);
+    --border-strong: rgba(17, 19, 24, 0.48);
+  }
+}
+
+/* Browser surfaces themed from palette (impeccable craft floor) */
+:root {
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+::selection {
+  background: var(--accent-surface);
+  color: var(--text-primary);
+}
+
+input,
+textarea {
+  caret-color: var(--accent);
+}
 /* END SHARED TOKENS */
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:var(--surface-bg);color:var(--text-primary);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
