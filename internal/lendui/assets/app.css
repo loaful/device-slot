@@ -1355,6 +1355,22 @@ summary:focus-visible {
   .countdown-value {
     font-size: 1.875rem;
   }
+  /* Reserve full stacked metadata and virtual-device consent warning geometry at <=600px (S3-2). */
+  #meta-rights {
+    min-height: 4.75rem;
+  }
+  .consent-box {
+    min-height: 10.5rem;
+  }
+}
+
+@media (max-width: 360px) {
+  #meta-rights {
+    min-height: 5.5rem;
+  }
+  .consent-box {
+    min-height: 13rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -79,6 +79,7 @@ let selectedToken = "";
 let everSawReady = false;
 let keepAwakeTouched = false;
 let lastDevicesKey = "";
+let lastActiveSemanticKey = "";
 let pendingRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let countdownTimer: ReturnType<typeof setInterval> | null = null;
 let pollAbort: AbortController | null = null;
@@ -1305,9 +1306,11 @@ function renderState(
     const linkSummary = formatLinkSummary(c, act.link);
     setMetaRow("dt-active-link", "active-link-wrap", "active-link", linkSummary);
     const linkPill = byId("active-link-pill");
+    const nextLinkPillText = formatLinkPill(c, act.link, activePathText);
+    const linkState = act.link?.state || "live";
     if (linkPill) {
-      linkPill.textContent = formatLinkPill(c, act.link, activePathText);
-      setAttr(linkPill, "data-link-state", act.link?.state || "live");
+      if (linkPill.textContent !== nextLinkPillText) linkPill.textContent = nextLinkPillText;
+      setAttr(linkPill, "data-link-state", linkState);
     }
 
     let wdaText = "";
@@ -1318,10 +1321,11 @@ function renderState(
     }
     setMetaRow("dt-active-wda", "active-wda-wrap", "active-wda", wdaText);
     const wdaPill = byId("active-wda-pill");
+    const wdaState = act.wda_status === "ready" ? "ready" : act.wda_status ? "degraded" : "none";
     if (wdaPill) {
-      wdaPill.textContent = wdaText;
+      if (wdaPill.textContent !== wdaText) wdaPill.textContent = wdaText;
       wdaPill.hidden = !wdaText;
-      setAttr(wdaPill, "data-wda-state", act.wda_status === "ready" ? "ready" : act.wda_status ? "degraded" : "none");
+      setAttr(wdaPill, "data-wda-state", wdaState);
     }
 
     let kaText = c.kaOff;
@@ -1347,8 +1351,29 @@ function renderState(
     setText("active-keep-awake", kaText);
     const kaPill = byId("active-ka-pill");
     if (kaPill) {
-      kaPill.textContent = kaPillText;
+      if (kaPill.textContent !== kaPillText) kaPill.textContent = kaPillText;
       setAttr(kaPill, "data-ka-state", kaState);
+    }
+
+    // S3-4: Dedicated polite live region updated ONLY on semantic link/WDA/keep-awake state
+    // transitions — never on 1-Hz RTT or epoch telemetry ticks.
+    const linkPath = act.link?.path || act.path || "";
+    const semanticKey = currentLang + "|" + linkState + "|" + linkPath + "|" + (act.wda_status || "") + "|" + kaState;
+    if (semanticKey !== lastActiveSemanticKey) {
+      lastActiveSemanticKey = semanticKey;
+      const announce = byId("active-status-announce");
+      if (announce) {
+        const linkSemantic =
+          linkState === "reconnecting"
+            ? c.linkReconnecting
+            : linkState === "ended"
+              ? c.linkEnded
+              : linkPath || activePathText;
+        const parts = [linkSemantic, kaPillText];
+        if (wdaText) parts.push(wdaText);
+        const msg = parts.filter(Boolean).join(" · ");
+        if (announce.textContent !== msg) announce.textContent = msg;
+      }
     }
 
     renderActiveCaps(c, effRights, act, st);

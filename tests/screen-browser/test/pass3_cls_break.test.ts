@@ -925,15 +925,36 @@ test(
       });
       await resetCLS(page);
 
-      // Switching between physical phone and emulator (virtual-device notice) must NOT shift #btn-grant!
-      const grantBefore = (await page.locator("#btn-grant").boundingBox())!;
-      await page.click("#device-list input[value='R3CT100001']");
-      const grantPhys = (await page.locator("#btn-grant").boundingBox())!;
-      assert.equal(Math.round(grantPhys.y), Math.round(grantBefore.y), "#btn-grant shifted after selecting physical device");
-
-      await page.click("#device-list input[value='emulator-5554']");
-      const grantEmu = (await page.locator("#btn-grant").boundingBox())!;
-      assert.equal(Math.round(grantEmu.y), Math.round(grantBefore.y), "#btn-grant shifted after virtual emulator notice");
+      // S3-2: Switching between physical phone and emulator (virtual-device notice) must NOT shift
+      // #btn-grant at desktop 1440x900 OR mobile 390x844 and 320x568!
+      const docGrantY = () =>
+        page.evaluate(() => {
+          const r = document.getElementById("btn-grant")!.getBoundingClientRect();
+          return r.y + window.scrollY;
+        });
+      for (const vp of [
+        { width: 390, height: 844 },
+        { width: 320, height: 568 },
+        { width: 1440, height: 900 },
+      ]) {
+        await page.setViewportSize(vp);
+        await resetCLS(page);
+        await page.click("#device-list input[value='R3CT100001']");
+        const grantPhysY = await docGrantY();
+        await page.click("#device-list input[value='emulator-5554']");
+        const grantEmuY = await docGrantY();
+        assert.equal(
+          Math.round(grantEmuY),
+          Math.round(grantPhysY),
+          `S3-2: #btn-grant shifted on virtual emulator notice at ${vp.width}x${vp.height} (${grantEmuY} vs ${grantPhysY})`,
+        );
+        const vpCLS = await readCLS(page, false);
+        assert.equal(
+          vpCLS.total,
+          0,
+          `S3-2: expected CLS === 0 on device switch at ${vp.width}x${vp.height}, got ${vpCLS.total}: ${JSON.stringify(vpCLS.entries)}`,
+        );
+      }
 
       // Rapid triple-click on Grant must send exactly 1 POST /api/grant.
       await page.evaluate(() => {
@@ -1240,6 +1261,120 @@ test(
     } finally {
       await failStopProc.stop();
     }
+
+    // S3-4: Live-region RTT noise guard — verify polling link.rtt_ms 19 -> 20 -> 21 causes ZERO
+    // mutations in #active-status-announce (polite live region), while a semantic state transition
+    // (live -> reconnecting) updates it once!
+    const liveRegProc = await startTestProc(
+      lendHarnessBin,
+      "TestLendUIPageHarness",
+      { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "active" },
+      "DS_LEND_READY=",
+    );
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const obs = await installPass3Observers(page);
+
+      let pollVer = 10;
+      const rttSeq = [19, 20, 21];
+      let rttIdx = 0;
+      let emitSemanticChange = false;
+      let baseSnap: Record<string, unknown> | null = null;
+      let triggerSemantic!: () => void;
+      const semanticReady = new Promise<void>((resolve) => {
+        triggerSemantic = resolve;
+      });
+      let closing = false;
+      let releaseFinalPoll!: () => void;
+      const finalPollGate = new Promise<void>((resolve) => {
+        releaseFinalPoll = resolve;
+      });
+
+      await page.route("**/api/state*", async (route) => {
+        const url = route.request().url();
+        if (!url.includes("wait_version=")) {
+          const resp = await route.fetch();
+          baseSnap = (await resp.json()) as Record<string, unknown>;
+          await route.fulfill({ response: resp });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 35));
+        if (!baseSnap || closing) {
+          await route.abort().catch(() => {});
+          return;
+        }
+        const active = { ...(baseSnap.active as Record<string, unknown>) };
+        const link = { ...(active.link as Record<string, unknown>) };
+        if (rttIdx < rttSeq.length) {
+          link.rtt_ms = rttSeq[rttIdx++]!;
+        } else if (!emitSemanticChange) {
+          await semanticReady;
+          if (closing) {
+            await route.abort().catch(() => {});
+            return;
+          }
+          emitSemanticChange = false;
+          link.state = "reconnecting";
+          link.path = "relay";
+          link.rtt_ms = 88;
+        } else {
+          await finalPollGate;
+          await route.abort().catch(() => {});
+          return;
+        }
+        active.link = link;
+        if (link.state === "reconnecting") {
+          emitSemanticChange = true;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ...baseSnap, version: ++pollVer, active }),
+        });
+      });
+
+      await page.goto(liveRegProc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#view-active:not([hidden])");
+
+      const stripLive = await page.locator(".telemetry-strip").getAttribute("aria-live");
+      assert.equal(stripLive, null, "S3-4: .telemetry-strip must not carry aria-live");
+
+      await page.evaluate(() => {
+        const w = window as unknown as { __dsAnnounceMutations?: string[] };
+        w.__dsAnnounceMutations = [];
+        const el = document.getElementById("active-status-announce")!;
+        new MutationObserver(() => {
+          w.__dsAnnounceMutations!.push(el.textContent ?? "");
+        }).observe(el, { childList: true, characterData: true, subtree: true });
+      });
+
+      // Wait until all 3 RTT-only ticks (19 -> 20 -> 21 ms) have rendered into #active-link-pill!
+      await page.waitForFunction(() => (document.getElementById("active-link-pill")?.textContent ?? "").includes("21 ms"), { timeout: 5000 });
+      const rttMutations = await page.evaluate(
+        () => (window as unknown as { __dsAnnounceMutations?: string[] }).__dsAnnounceMutations ?? [],
+      );
+      assert.deepEqual(rttMutations, [], `S3-4: RTT polling must not mutate polite live region: ${JSON.stringify(rttMutations)}`);
+
+      // Now deliver a genuine semantic transition (live -> reconnecting) and confirm 1 announcement!
+      triggerSemantic();
+      await page.waitForSelector('#active-link-pill[data-link-state="reconnecting"]', { timeout: 5000 });
+      const semanticMutations = await page.evaluate(
+        () => (window as unknown as { __dsAnnounceMutations?: string[] }).__dsAnnounceMutations ?? [],
+      );
+      assert.equal(
+        semanticMutations.length,
+        1,
+        `S3-4: semantic link transition should announce exactly once, got ${JSON.stringify(semanticMutations)}`,
+      );
+
+      closing = true;
+      releaseFinalPoll();
+      await assertClean(page, obs, "lendui semantic live region (S3-4)");
+      await ctx.close();
+    } finally {
+      await liveRegProc.stop();
+    }
   },
 );
 
@@ -1336,7 +1471,8 @@ test(
         await vpCtx.close();
       }
 
-      // 320px at 200% text zoom + reduced motion check.
+      // S3-3: 320x568 at 200% text zoom (root font-size 32px): zero horizontal overflow,
+      // reduced motion, AND constant panel / #open CTA geometry across ZH/EN/copy/launching/opened/invalid!
       const ctx = await browser.newContext({ viewport: { width: 320, height: 568 } });
       const page = await ctx.newPage();
       const obs = await installPass3Observers(page);
@@ -1344,13 +1480,61 @@ test(
       await page.waitForSelector("#ready:not([hidden])");
       await page.evaluate(() => {
         document.documentElement.style.fontSize = "32px";
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { writeText: () => Promise.resolve() },
+        });
       });
+      await resetCLS(page);
+
       const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       assert.equal(zoomOverflow, false, "/open overflowed horizontally at 320px 200% text zoom");
+
+      const snapZoom = async (): Promise<Pair> =>
+        page.evaluate(() => {
+          const docBox = (id: string) => {
+            const r = document.getElementById(id)!.getBoundingClientRect();
+            return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
+          };
+          return { panel: docBox("ready"), open: docBox("open") };
+        });
+      const assertZoomSame = (label: string, base: Pair, cur: Pair) => {
+        assert.equal(Math.round(cur.panel.width), Math.round(base.panel.width), `320x568@200% ${label}: panel width shifted (${cur.panel.width} vs ${base.panel.width})`);
+        assert.equal(Math.round(cur.panel.height), Math.round(base.panel.height), `320x568@200% ${label}: panel height shifted (${cur.panel.height} vs ${base.panel.height})`);
+        assert.equal(Math.round(cur.open.x), Math.round(base.open.x), `320x568@200% ${label}: #open x shifted (${cur.open.x} vs ${base.open.x})`);
+        assert.equal(Math.round(cur.open.y), Math.round(base.open.y), `320x568@200% ${label}: #open y shifted (${cur.open.y} vs ${base.open.y})`);
+      };
+
+      const zoomBase = await snapZoom();
+      await page.click("#lang-en");
+      assertZoomSame("EN ready", zoomBase, await snapZoom());
+      await page.click("#copy-cmd");
+      await page.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "Copied");
+      assertZoomSame("EN copied", zoomBase, await snapZoom());
+      await page.click("#open");
+      await page.waitForSelector("#ready.is-launching");
+      assertZoomSame("EN launching", zoomBase, await snapZoom());
+      await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+      await page.waitForSelector("#ready.is-opened");
+      assertZoomSame("EN opened", zoomBase, await snapZoom());
+      await page.click("#lang-zh");
+      assertZoomSame("ZH opened", zoomBase, await snapZoom());
+
+      const zoomCLS = await readCLS(page, false);
+      assert.equal(zoomCLS.total, 0, `expected CLS === 0 on /open at 320px@200% zoom, got ${zoomCLS.total}`);
 
       await page.emulateMedia({ reducedMotion: "reduce" });
       const spinAnim = await page.evaluate(() => getComputedStyle(document.getElementById("spinner")!).animationName);
       assert.equal(spinAnim, "none", `expected /open #spinner animationName=none under reduced motion, got ${spinAnim}`);
+
+      await page.goto(proc.ready, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#invalid:not([hidden])");
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "32px";
+      });
+      const invZoomBox = (await page.locator("#invalid").boundingBox())!;
+      assert.equal(Math.round(invZoomBox.width), Math.round(zoomBase.panel.width), `320x568@200% invalid width (${invZoomBox.width}) != ready (${zoomBase.panel.width})`);
+      assert.equal(Math.round(invZoomBox.height), Math.round(zoomBase.panel.height), `320x568@200% invalid height (${invZoomBox.height}) != ready (${zoomBase.panel.height})`);
 
       await assertClean(page, obs, "/open pass3 320px zoom");
       await ctx.close();
