@@ -1,131 +1,569 @@
+/* screenui styles: always-dark darkroom stage using shared tokens from /tokens.css. */
+
 :root {
   color-scheme: dark;
-  --bg: #111;
-  --panel: #1c1c1e;
-  --line: #2c2c2e;
-  --fg: #eee;
-  --muted: #9a9a9f;
+
+  /* Force darkroom palette regardless of host OS appearance */
+  --surface-bg: #0b0c0e;
+  --surface-card: #15171c;
+  --surface-inset: #1d2027;
+  --surface-hover: #252932;
+  --surface-disabled: #181b21;
+  --text-primary: #f3f4f6;
+  --text-secondary: #a2a8b4;
+  --text-muted: #858c99;
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.22);
   --accent: #0a84ff;
-  --warn: #ff9f0a;
-  --bad: #ff453a;
-  --ok: #30d158;
+  --accent-fill: #0066cc;
+  --accent-hover: #0071e3;
+  --accent-text: #58a6ff;
+  --accent-ink: #ffffff;
+  --accent-surface: #10233a;
+  --status-ok: #30d158;
+  --status-ok-text: #30d158;
+  --status-ok-ink: #0b0c0e;
+  --status-ok-surface: #11261a;
+  --status-warn: #ffd60a;
+  --status-warn-text: #ffd60a;
+  --status-warn-ink: #0b0c0e;
+  --status-warn-surface: #29220a;
+  --status-danger: #ff453a;
+  --status-danger-fill: #cf222e;
+  --status-danger-hover: #b31b26;
+  --status-danger-text: #ff6961;
+  --status-danger-ink: #ffffff;
+  --status-danger-surface: #2c1416;
 }
 
-html, body {
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--bg);
-  color: var(--fg);
-  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--stage-bg);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
+body {
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Main application grid: 48px status bar + stage + 200px right rail (>=768px) */
 #screen-app {
   display: grid;
-  height: 100vh;
-  grid-template-rows: auto 1fr auto auto;
-  grid-template-columns: 1fr;
-  grid-template-areas: "status" "stage" "controls" "detail";
+  height: 100dvh;
+  width: 100%;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  grid-template-rows: 48px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 200px;
+  grid-template-areas:
+    "status status"
+    "stage rail";
+  background: var(--stage-bg);
+  overflow: hidden;
 }
 
-/* A portrait device leaves width to spare: put the controls beside it. */
-#screen-app[data-orientation="portrait"] {
-  grid-template-rows: auto 1fr auto;
-  grid-template-columns: 1fr auto;
-  grid-template-areas: "status status" "stage controls" "detail detail";
-}
-
+/* Fixed 48px darkroom status bar with translucent material */
 #status-bar {
   grid-area: status;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: 48px;
+  min-height: 48px;
+  max-height: 48px;
+  padding-inline: var(--space-3);
+  background: var(--stage-chrome-translucent);
+  backdrop-filter: blur(18px) saturate(160%);
+  border-bottom: 1px solid var(--border-hairline);
+  overflow: hidden;
 }
 
-.spacer { flex: 1; }
+.status-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.status-left {
+  flex: 1 1 0;
+  overflow: hidden;
+}
+
+.status-right {
+  flex: 0 0 auto;
+  justify-content: flex-end;
+}
+
+.device-meta {
+  flex: 0 1 auto;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
 
 .pill {
-  padding: 1px 8px;
-  border-radius: 10px;
-  background: var(--line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.3;
   white-space: nowrap;
+  flex-shrink: 0;
 }
-.pill:empty { display: none; }
 
-#screen-app[data-phase="live"] #conn-state { background: var(--ok); color: #000; }
-#screen-app[data-phase="ended"] #conn-state { background: var(--bad); }
-#countdown.low { background: var(--warn); color: #000; }
-#rights-badge.view { background: var(--warn); color: #000; }
+.pill:empty {
+  visibility: hidden;
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+}
 
+.pill-conn {
+  min-width: 4.75rem;
+}
+
+.pill-mono {
+  display: block;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  max-width: clamp(10rem, 24vw, 24rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+
+#screen-app[data-phase="live"] #conn-state {
+  background: var(--status-ok);
+  border-color: transparent;
+  color: var(--status-ok-ink);
+  font-weight: 600;
+}
+
+#screen-app[data-phase="booting"] #conn-state,
+#screen-app[data-phase="reconnecting"] #conn-state,
+#screen-app[data-phase="switching"] #conn-state {
+  background: var(--status-warn-surface);
+  color: var(--status-warn-text);
+}
+
+#screen-app[data-phase="ended"] #conn-state {
+  background: var(--status-danger-fill);
+  border-color: transparent;
+  color: var(--status-danger-ink);
+  font-weight: 600;
+}
+
+#countdown.low {
+  background: var(--status-warn);
+  border-color: transparent;
+  color: var(--status-warn-ink);
+  font-weight: 600;
+}
+
+#rights-badge.view {
+  background: var(--status-warn-surface);
+  color: var(--status-warn-text);
+}
+
+.release-slot {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* Darkroom stage */
 #stage {
   grid-area: stage;
+  position: relative;
   min-width: 0;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  background: var(--stage-bg);
+  padding: var(--space-2);
 }
 
 #screen-mount {
   line-height: 0;
   outline: none;
+  border-radius: var(--radius-control);
 }
-#screen-mount:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
-#screen-display { display: block; background: #000; }
+
+#screen-mount:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+#screen-display {
+  display: block;
+  background: #000000;
+  box-shadow: 0 0 0 1px var(--border-hairline);
+  border-radius: 4px;
+}
+
+/* In-stage floating HUD notice (never reflows #stage) */
+.stage-hud {
+  position: absolute;
+  bottom: var(--space-3);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(36rem, calc(100% - 24px));
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--stage-chrome-translucent);
+  backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid var(--border-hairline);
+  color: var(--status-warn-text);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  text-align: center;
+  pointer-events: none;
+  z-index: 4;
+  opacity: 1;
+  transition: opacity var(--dur-toast) var(--ease-out);
+}
+
+.stage-hud:empty {
+  opacity: 0;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+}
+
+/* Right hardware rail (200px at >=768px, bottom dock below 768px) */
+#rail {
+  grid-area: rail;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background: var(--stage-chrome);
+  border-inline-start: 1px solid var(--border-hairline);
+  overflow-y: auto;
+}
 
 #controls {
-  grid-area: controls;
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.nav-keys {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.ctl-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* View-only panel replaces #controls inside the same 200px rail (zero stage shift) */
+.view-only-panel {
+  display: none;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-inner);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-hairline);
+}
+
+.view-only-badge {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--status-warn-surface);
+  color: var(--status-warn-text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.view-only-copy {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+#screen-app[data-rights="view"] #controls {
+  display: none;
+}
+
+#screen-app[data-rights="view"] #view-only-panel {
+  display: flex;
+}
+
+#screen-app[data-rights="view"] #screen-display {
+  cursor: default;
+}
+
+/* Controls & inputs */
+button,
+input {
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.25;
+  color: var(--text-primary);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-control);
+  min-height: var(--target-min);
+  padding: var(--space-1) var(--space-3);
+  transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-press) var(--ease-out);
+}
+
+button {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 8px 10px;
-  background: var(--panel);
-  border-top: 1px solid var(--line);
+  gap: var(--space-1);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
-#screen-app[data-orientation="portrait"] #controls {
-  flex-direction: column;
-  flex-wrap: nowrap;
-  justify-content: flex-start;
-  border-top: none;
-  border-left: 1px solid var(--line);
-  width: 180px;
+button:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
-.nav-keys { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
-#screen-app[data-orientation="portrait"] .nav-keys { flex-direction: column; align-items: stretch; width: 100%; }
-.ctl-form { display: flex; gap: 6px; }
-#screen-app[data-orientation="portrait"] .ctl-form { flex-direction: column; width: 100%; }
-
-button, input {
-  font: inherit;
-  color: var(--fg);
-  background: #2c2c2e;
-  border: 1px solid #3a3a3c;
-  border-radius: 6px;
-  padding: 5px 10px;
+input {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface-bg);
 }
-button:hover:not(:disabled) { background: #3a3a3c; }
-button:disabled, input:disabled { opacity: 0.4; }
-#release-btn { background: #3a1d1b; border-color: var(--bad); }
 
-/* View-only sessions: no control surface at all. */
-#screen-app[data-rights="view"] #controls { display: none; }
-#screen-app[data-rights="view"] #screen-display { cursor: default; }
+button:disabled,
+input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
-#detail { grid-area: detail; }
-#notice { padding: 4px 10px; color: var(--warn); white-space: pre-wrap; }
-#notice:empty { display: none; }
-#diagnostics summary { padding: 2px 10px; color: var(--muted); cursor: pointer; font-size: 11px; }
+button:focus-visible,
+input:focus-visible,
+summary:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+#release-btn {
+  background: var(--status-danger-fill);
+  border-color: transparent;
+  color: var(--status-danger-ink);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  min-height: 32px;
+  padding: var(--space-1) var(--space-3);
+}
+
+#text-send {
+  background: var(--accent-fill);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+/* Diagnostics disclosure inside rail */
+#diagnostics {
+  margin-block-start: auto;
+  border-top: 1px solid var(--border-hairline);
+  padding-block-start: var(--space-2);
+}
+
+#diagnostics summary {
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  padding-block: var(--space-1);
+}
+
 #screen-status {
-  padding: 4px 10px;
-  color: var(--muted);
-  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  margin-block-start: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--surface-bg);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  line-height: 1.4;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 8rem;
+  overflow-y: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  #release-btn:hover:not(:disabled) {
+    background: var(--status-danger-hover);
+    border-color: transparent;
+  }
+  #text-send:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: transparent;
+  }
+}
+
+/* Compact status bar on medium widths (768px - 960px, e.g. 844x390 landscape phone) */
+@media (max-width: 960px) and (min-width: 768px) {
+  #link-state {
+    max-width: 12.5rem;
+  }
+}
+
+/* Narrow viewports (< 768px): auto-height bottom dock */
+@media (max-width: 767px) {
+  #screen-app {
+    grid-template-rows: 48px minmax(200px, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "status"
+      "stage"
+      "rail";
+  }
+
+  #status-bar {
+    padding-inline: var(--space-2);
+    gap: var(--space-1);
+  }
+
+  .status-group {
+    gap: var(--space-1);
+  }
+
+  .pill-conn {
+    min-width: 3.5rem;
+  }
+
+  #link-state {
+    display: none;
+  }
+
+  #rights-badge:not(.view) {
+    display: none;
+  }
+
+  #rail {
+    border-inline-start: 0;
+    border-top: 1px solid var(--border-hairline);
+    padding: var(--space-2);
+    gap: var(--space-2);
+    max-height: 36dvh;
+  }
+
+  #controls {
+    gap: var(--space-2);
+  }
+
+  .nav-keys {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--space-1);
+  }
+
+  .nav-keys .ctl {
+    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-xs);
+  }
+
+  .ctl-form {
+    flex-direction: row;
+  }
+
+  #diagnostics {
+    margin-block-start: 0;
+    padding-block-start: var(--space-1);
+  }
+}
+
+/* Landscape short phones (e.g. 844x390): keep right rail compact so stage stays >= 240x200 */
+@media (max-height: 480px) and (min-width: 768px) {
+  #rail {
+    padding: var(--space-2);
+    gap: var(--space-2);
+  }
+  .nav-keys {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-1);
+  }
+  .nav-keys .ctl {
+    font-size: var(--text-xs);
+    padding: var(--space-1);
+  }
+}
+
+@media (max-width: 768px) {
+  input {
+    font-size: 1rem;
+  }
+}
+
+@media (pointer: coarse) {
+  #release-btn {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  #status-bar,
+  .stage-hud {
+    background: var(--stage-chrome);
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  input,
+  .stage-hud {
+    transition: opacity 0ms linear;
+  }
+  button:active:not(:disabled) {
+    transform: none;
+  }
 }

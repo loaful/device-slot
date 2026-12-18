@@ -2,9 +2,10 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>device-slot</title>
+<link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
@@ -24,8 +25,8 @@
       </div>
       <div class="lang-switch" id="lang-switch" role="group" aria-label="语言">
         <span class="lang-thumb" aria-hidden="true"></span>
-        <button type="button" id="btn-lang-zh" class="lang-btn is-active" aria-pressed="true">中文</button>
-        <button type="button" id="btn-lang-en" class="lang-btn" aria-pressed="false">EN</button>
+        <button type="button" id="btn-lang-zh" class="lang-btn is-active" aria-pressed="true" tabindex="0">中文</button>
+        <button type="button" id="btn-lang-en" class="lang-btn" aria-pressed="false" tabindex="-1">EN</button>
       </div>
     </div>
   </header>
@@ -68,7 +69,8 @@
         <span class="caller-dot" aria-hidden="true"></span>
         <span id="caller-badge" class="caller-badge">[未验证的远程请求方]</span>
       </div>
-      <section id="view-loading" class="narrow-panel stage-enter" aria-live="polite" aria-busy="true">
+
+      <section id="view-loading" class="narrow-panel surface-sheet stage-enter" aria-live="polite" aria-busy="true">
         <div class="heading-row">
           <span class="spinner" aria-hidden="true"></span>
           <h2 id="loading-heading">正在连接本地借出服务…</h2>
@@ -76,12 +78,12 @@
         <p id="loading-desc" class="lead-copy">正在完成本地会话认证并读取当前状态。</p>
       </section>
 
-      <section id="view-connecting" class="narrow-panel stage-enter" hidden aria-labelledby="connecting-heading" aria-live="polite" aria-busy="true">
+      <section id="view-connecting" class="narrow-panel surface-sheet stage-enter" hidden aria-labelledby="connecting-heading" aria-live="polite" aria-busy="true">
         <div class="heading-row">
           <span class="spinner" aria-hidden="true"></span>
           <h2 id="connecting-heading">正在连接远程请求方…</h2>
         </div>
-        <p id="connecting-desc" class="lead-copy">正在通过中继建立加密连接并校验指纹；此时尚未共享或读取任何手机。</p>
+        <p id="connecting-desc" class="lead-copy">正在通过中继建立加密连接并校验指纹；此时尚未共享或读取任何设备。</p>
         <div id="connecting-error" class="alert-inline" role="alert" hidden></div>
         <div class="actions">
           <button type="button" id="btn-cancel-connecting" class="btn btn-default">
@@ -91,15 +93,15 @@
         </div>
       </section>
 
-      <section id="view-auth-error" class="narrow-panel panel-error stage-enter" role="alert" hidden aria-labelledby="auth-error-heading">
+      <section id="view-auth-error" class="narrow-panel surface-sheet panel-error stage-enter" role="alert" hidden aria-labelledby="auth-error-heading">
         <h2 id="auth-error-heading">会话链接不可用</h2>
         <p id="auth-error-msg" class="lead-copy">此标签页未持有有效的会话令牌。关闭或刷新标签页不会批准、拒绝或撤销借出。</p>
         <p class="muted small-note">
-          <span id="auth-hint-p1">如果当前正在借出手机，可从访达打开 </span><strong class="inline-em">device-slot Approver</strong><span id="auth-hint-p2">（或运行 </span><code>device-slot lend status --open</code><span id="auth-hint-p3">）重新打开实时页面；如果尚未授权，请重新点击原链接。</span>
+          <span id="auth-hint-p1">如果当前正在借出设备，可从访达打开 </span><strong class="inline-em">device-slot Approver</strong><span id="auth-hint-p2">（或运行 </span><code>device-slot lend status --open</code><span id="auth-hint-p3">）重新打开实时页面；如果尚未授权，请重新点击原链接。</span>
         </p>
       </section>
 
-      <section id="view-pending" class="pending-grid stage-enter" hidden aria-labelledby="pending-heading" aria-busy="false">
+      <section id="view-pending" class="pending-grid surface-sheet stage-enter" hidden aria-labelledby="pending-heading" aria-busy="false">
         <div class="dossier-col">
           <div class="col-head">
             <h2 id="pending-heading">核对远程借出请求</h2>
@@ -119,7 +121,7 @@
             <dt id="dt-rights">申请权限</dt>
             <dd id="meta-rights"></dd>
             <dt id="dt-deadline">借出时长与截止时间</dt>
-            <dd id="meta-deadline"></dd>
+            <dd id="meta-deadline" class="tabular"></dd>
           </dl>
 
           <div id="advisory-block" class="advisory" hidden>
@@ -130,7 +132,10 @@
 
         <div class="decision-col">
           <div class="section-row">
-            <h2 id="picker-heading">已连接的 Android 真机</h2>
+            <div class="picker-title-group">
+              <h2 id="picker-heading">可用设备</h2>
+              <span id="picker-filter-chip" class="filter-chip" data-filtered="false">全部设备</span>
+            </div>
             <button type="button" id="btn-refresh" class="btn btn-tonal btn-compact">
               <span class="btn-spinner" id="spin-refresh" aria-hidden="true" hidden></span>
               <span id="label-refresh">重新检查</span>
@@ -139,10 +144,10 @@
           <div id="discovery-error" class="alert-inline" role="alert" hidden></div>
           <div id="picker-status" class="sr-live" role="status" aria-live="polite"></div>
           <fieldset class="device-fieldset" aria-labelledby="picker-heading">
-            <legend id="picker-legend" class="sr-only">选择要借出的 Android 真机</legend>
+            <legend id="picker-legend" class="sr-only">选择要借出的设备</legend>
             <div id="device-list" class="device-list"></div>
           </fieldset>
-          <p id="device-empty" class="empty-note" hidden>未检测到 Android 真机。请通过 USB 连接手机后点击“重新检查”。</p>
+          <p id="device-empty" class="empty-note" hidden>未检测到可用设备。请通过 USB 连接手机或启动模拟器后点击“重新检查”。</p>
 
           <div class="decision-footer">
             <div class="checkbox-row">
@@ -153,7 +158,7 @@
               </label>
             </div>
 
-            <div id="consent-box" class="consent-box">
+            <div id="consent-box" class="consent-box" data-virtual-warn="false">
               <p id="consent-text"></p>
             </div>
 
@@ -178,7 +183,7 @@
         </div>
       </section>
 
-      <section id="view-granting" class="narrow-panel stage-enter" hidden aria-labelledby="granting-heading" aria-live="polite" aria-busy="true">
+      <section id="view-granting" class="narrow-panel surface-sheet stage-enter" hidden aria-labelledby="granting-heading" aria-live="polite" aria-busy="true">
         <div class="heading-row">
           <span class="spinner" aria-hidden="true"></span>
           <h2 id="granting-heading">正在激活借出…</h2>
@@ -201,14 +206,23 @@
         </div>
       </section>
 
-      <section id="view-active" class="active-panel stage-enter" hidden aria-labelledby="active-heading" aria-busy="false">
-        <div class="active-header">
-          <div class="live-kicker">
-            <span class="live-dot" aria-hidden="true"></span>
-            <h2 id="active-heading">正在借出</h2>
+      <section id="view-active" class="active-panel surface-sheet stage-enter" hidden aria-labelledby="active-heading" aria-busy="false">
+        <div class="active-topbar">
+          <div class="active-header">
+            <div class="live-kicker">
+              <span class="live-dot" aria-hidden="true"></span>
+              <h2 id="active-heading">正在借出</h2>
+            </div>
+            <p id="active-device" class="active-device"></p>
           </div>
-          <p id="active-device" class="active-device"></p>
+          <div class="active-stop-slot">
+            <button type="button" id="btn-stop" class="btn btn-danger">
+              <span class="btn-spinner" id="spin-stop" aria-hidden="true" hidden></span>
+              <span id="label-stop">立即停止借出</span>
+            </button>
+          </div>
         </div>
+
         <div class="countdown-box" role="status" aria-live="polite">
           <div class="countdown-row">
             <div class="countdown-main">
@@ -221,6 +235,17 @@
             <div id="countdown-fill" class="countdown-fill"></div>
           </div>
         </div>
+
+        <div class="telemetry-strip">
+          <span id="active-link-pill" class="telemetry-pill" data-link-state="live"></span>
+          <span id="active-ka-pill" class="telemetry-pill" data-ka-state="off"></span>
+          <span id="active-wda-pill" class="telemetry-pill" data-wda-state="none" hidden></span>
+        </div>
+
+        <div id="active-caps" class="cap-strip" aria-label="Granted capabilities"></div>
+
+        <div id="active-error" class="alert-inline" role="alert" hidden></div>
+
         <dl class="meta-grid">
           <dt id="dt-active-fp">请求方密钥指纹 (C)</dt>
           <dd><code id="active-fp" class="fp-inline"></code></dd>
@@ -237,19 +262,13 @@
           <dt id="dt-active-ka">防休眠状态</dt>
           <dd id="active-keep-awake"></dd>
         </dl>
-        <div id="active-error" class="alert-inline" role="alert" hidden></div>
-        <div class="actions">
-          <button type="button" id="btn-stop" class="btn btn-danger">
-            <span class="btn-spinner" id="spin-stop" aria-hidden="true" hidden></span>
-            <span id="label-stop">立即停止借出</span>
-          </button>
-        </div>
-        <p class="muted small-note">
+
+        <p class="muted small-note active-footnote">
           <span id="active-foot-p1">关闭此标签页不会中断借出，直到到期或对方释放。随时可从访达打开 </span><strong class="inline-em">device-slot Approver</strong><span id="active-foot-p2"> 重新查看本页。</span>
         </p>
       </section>
 
-      <section id="view-ended" class="narrow-panel stage-enter" hidden aria-labelledby="ended-heading" role="status" aria-live="polite" aria-busy="false">
+      <section id="view-ended" class="narrow-panel surface-sheet stage-enter" hidden aria-labelledby="ended-heading" role="status" aria-live="polite" aria-busy="false">
         <h2 id="ended-heading">借出已结束</h2>
         <p id="ended-summary" class="ended-summary"></p>
         <p id="ended-detail" class="ended-detail" hidden></p>
@@ -267,7 +286,7 @@
           <dt id="dt-ended-caller-attr" hidden>请求方归因</dt>
           <dd id="ended-caller-attr-wrap" hidden><code id="ended-caller-attr" class="mono-val"></code></dd>
           <dt id="dt-ended-at">结束时间</dt>
-          <dd id="ended-at"></dd>
+          <dd id="ended-at" class="tabular"></dd>
         </dl>
         <p id="ended-footnote" class="muted small-note">现在可以安全关闭此标签页，本地工作进程与监听端口均已停止。</p>
       </section>

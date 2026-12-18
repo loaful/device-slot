@@ -91,6 +91,7 @@ function load(hash: string, search: string, opts?: LoadOptions) {
     "role-caller-title": makeEl(),
     "role-caller-desc": makeEl(),
     open: makeEl({ hidden: false }),
+    "copy-cmd": makeEl(),
     "hint-p1": makeEl(),
     "hint-p2-pre": makeEl(),
     "hint-p2-post": makeEl(),
@@ -129,9 +130,16 @@ function load(hash: string, search: string, opts?: LoadOptions) {
         throw new Error(`${name}.${String(prop)} must not be touched`);
       },
     });
+  const copiedTexts: string[] = [];
   const navigator = {
     language: opts?.language ?? "en-US",
     languages: opts?.languages ?? (opts?.language ? [opts.language] : ["en-US"]),
+    clipboard: {
+      writeText(text: string) {
+        copiedTexts.push(text);
+        return Promise.resolve();
+      },
+    },
     sendBeacon() {
       throw new Error("navigator.sendBeacon must not be called");
     },
@@ -197,6 +205,7 @@ function load(hash: string, search: string, opts?: LoadOptions) {
     location,
     replaced,
     navigations,
+    copiedTexts,
     document,
     timers,
     flushTimers() {
@@ -226,7 +235,7 @@ function load(hash: string, search: string, opts?: LoadOptions) {
 }
 
 describe("/open page script", () => {
-  it("uses no unsafe DOM sinks, no network/storage APIs, enforces light-only theme, omits em-dashes, and matches HTML IDs", () => {
+  it("uses no unsafe DOM sinks, no network/storage APIs, supports light/dark shared tokens, omits em-dashes, and matches HTML IDs", () => {
     for (const sink of [
       "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
       "fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
@@ -234,10 +243,12 @@ describe("/open page script", () => {
     ]) {
       expect(SCRIPT).not.toContain(sink);
     }
-    expect(OPEN_PAGE_HTML).toContain("color-scheme:light");
-    expect(OPEN_PAGE_HTML).not.toContain("prefers-color-scheme:dark");
-    expect(OPEN_PAGE_HTML).not.toContain("prefers-color-scheme: dark");
+    expect(OPEN_PAGE_HTML).toContain("color-scheme: light dark;");
+    expect(OPEN_PAGE_HTML).toContain("prefers-color-scheme: dark");
+    expect(OPEN_PAGE_HTML).not.toContain("transition: all");
     expect(OPEN_PAGE_HTML).not.toContain("—");
+    expect(OPEN_PAGE_HTML).not.toContain("Android 手机");
+    expect(OPEN_PAGE_HTML).not.toContain("Android phone");
     expect(OPEN_PAGE_HTML).not.toContain("provider url-handler");
     expect(OPEN_PAGE_HTML).not.toContain("device-slot://approve");
     expect(OPEN_PAGE_HTML.toLowerCase()).not.toContain("http-equiv=\"refresh\"");
@@ -377,6 +388,14 @@ describe("/open page script", () => {
     expect(page.elements["progress-track"]!.hidden).toBe(true);
     expect(page.elements.open!.disabled).toBe(false);
     expect(page.elements["status-text"]!.textContent).toBe("device-slot 手机借用邀请");
+
+    // Clicking copy-cmd copies ONLY the non-secret CLI fallback command and never the invitation link.
+    page.elements["copy-cmd"]!.click();
+    expect(page.copiedTexts).toEqual(["device-slot lend accept"]);
+    expect(page.elements["copy-cmd"]!.textContent).toBe("已复制");
+    expect(page.navigations).toEqual([]);
+    page.flushTimers();
+    expect(page.elements["copy-cmd"]!.textContent).toBe("复制命令");
 
     // Clicking the explicit owner button triggers EXACTLY ONE device-slot:// navigation.
     const clickRes = page.elements.open!.click();

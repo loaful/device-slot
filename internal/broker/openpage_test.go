@@ -6,21 +6,46 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 var update = flag.Bool("update", false, "rewrite deploy/cf-broker/src/openpage.ts from internal/broker/openpage.html")
 
-const workerOpenPagePath = "../../deploy/cf-broker/src/openpage.ts"
+const (
+	workerOpenPagePath    = "../../deploy/cf-broker/src/openpage.ts"
+	sharedTokensCSSPath   = "../../tests/screen-browser/src/ui/tokens.css"
+	sharedTokensBeginMark = "/* BEGIN SHARED TOKENS */"
+	sharedTokensEndMark   = "/* END SHARED TOKENS */"
+)
+
+func openPageTokensDriftError(page string, tokens []byte) string {
+	_, rest, ok := strings.Cut(page, sharedTokensBeginMark+"\n")
+	if !ok {
+		return "openpage.html is missing " + sharedTokensBeginMark + " marker"
+	}
+	inlined, _, ok2 := strings.Cut(rest, "\n"+sharedTokensEndMark)
+	if !ok2 {
+		return "openpage.html is missing " + sharedTokensEndMark + " marker"
+	}
+	want := strings.TrimRight(string(tokens), "\n")
+	if inlined != want {
+		return "inlined shared tokens block in openpage.html drifted from tests/screen-browser/src/ui/tokens.css; run `npm --prefix tests/screen-browser run build:embed`"
+	}
+	return ""
+}
 
 func openPageServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -263,9 +288,18 @@ func workerOpenPageSource() string {
 	return b.String()
 }
 
-// TestWorkerOpenPageDoesNotDrift keeps the Cloudflare Worker serving the
-// same page, headers, and refusal text as the Go broker.
+// TestWorkerOpenPageDoesNotDrift keeps the inlined tokens block in
+// openpage.html matching tests/screen-browser/src/ui/tokens.css and keeps the
+// Cloudflare Worker serving the same page, headers, and refusal text as the Go broker.
 func TestWorkerOpenPageDoesNotDrift(t *testing.T) {
+	tokens, err := os.ReadFile(filepath.FromSlash(sharedTokensCSSPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", sharedTokensCSSPath, err)
+	}
+	if msg := openPageTokensDriftError(openPageHTML, tokens); msg != "" {
+		t.Fatal(msg)
+	}
+
 	want := workerOpenPageSource()
 	path := filepath.FromSlash(workerOpenPagePath)
 	if *update {
@@ -279,5 +313,36 @@ func TestWorkerOpenPageDoesNotDrift(t *testing.T) {
 	}
 	if string(got) != want {
 		t.Fatalf("%s drifted from internal/broker/openpage.html; run: go test ./internal/broker -run TestWorkerOpenPageDoesNotDrift -update", workerOpenPagePath)
+	}
+}
+
+func TestOpenPageTokensDriftCheckCatchesPlantedViolation(t *testing.T) {
+	tokens, err := os.ReadFile(filepath.FromSlash(sharedTokensCSSPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", sharedTokensCSSPath, err)
+	}
+	if msg := openPageTokensDriftError(openPageHTML, tokens); msg != "" {
+		t.Fatalf("pristine openpage flagged: %s", msg)
+	}
+	drifted := append(append([]byte(nil), tokens...), []byte("\n/* drifted */\n")...)
+	if msg := openPageTokensDriftError(openPageHTML, drifted); msg == "" {
+		t.Fatal("planted tokens.css drift was not caught")
+	}
+}
+
+// TestOpenPageHarness serves the real broker /slot/open handler for Playwright
+// viewport/CSP/CLS/a11y checks when DEVICE_SLOT_OPENPAGE_HARNESS=1 is set.
+func TestOpenPageHarness(t *testing.T) {
+	if os.Getenv("DEVICE_SLOT_OPENPAGE_HARNESS") != "1" {
+		t.Skip("set DEVICE_SLOT_OPENPAGE_HARNESS=1 to run the /open Playwright harness")
+	}
+	ts := openPageServer(t)
+	fmt.Printf("DS_OPEN_READY=%s/slot/open\n", ts.URL)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	select {
+	case <-sigCh:
+	case <-time.After(60 * time.Second):
 	}
 }

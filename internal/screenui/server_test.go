@@ -203,7 +203,7 @@ func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
 	if !strings.HasPrefix(srv.Host(), "127.0.0.1:") || srv.Origin() != "http://"+srv.Host() {
 		t.Fatalf("unexpected host/origin %q %q", srv.Host(), srv.Origin())
 	}
-	for path, want := range map[string][]byte{"/": embeddedIndexHTML, "/app.js": embeddedAppJS, "/app.css": embeddedAppCSS} {
+	for path, want := range map[string][]byte{"/": embeddedIndexHTML, "/app.js": embeddedAppJS, "/app.css": embeddedAppCSS, "/tokens.css": embeddedTokensCSS} {
 		resp, b := do(t, srv, http.MethodGet, path, "")
 		if resp.StatusCode != http.StatusOK || !bytes.Equal(b, want) {
 			t.Fatalf("GET %s status=%d len=%d want len=%d", path, resp.StatusCode, len(b), len(want))

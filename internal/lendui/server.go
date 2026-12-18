@@ -11,7 +11,6 @@ package lendui
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -36,29 +35,17 @@ import (
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
-//go:embed assets/bundle.gz
-var embeddedAssetsBundleGZ string
+//go:embed assets/index.html
+var embeddedIndexHTML []byte
 
-func loadEmbeddedAssets() (indexHTML, appJS, appCSS []byte, err error) {
-	r, err := gzip.NewReader(strings.NewReader(embeddedAssetsBundleGZ))
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer r.Close()
-	const maxBundleBytes = 1 << 20
-	all, err := io.ReadAll(io.LimitReader(r, maxBundleBytes+1))
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if len(all) > maxBundleBytes {
-		return nil, nil, nil, fmt.Errorf("lendui asset bundle exceeds %d byte limit", maxBundleBytes)
-	}
-	parts := bytes.Split(all, []byte{0})
-	if len(parts) != 3 {
-		return nil, nil, nil, fmt.Errorf("corrupt lendui asset bundle (%d parts)", len(parts))
-	}
-	return parts[0], parts[1], parts[2], nil
-}
+//go:embed assets/app.js
+var embeddedAppJS []byte
+
+//go:embed assets/app.css
+var embeddedAppCSS []byte
+
+//go:embed assets/tokens.css
+var embeddedTokensCSS []byte
 
 const (
 	PhaseConnecting = "connecting"
@@ -265,6 +252,7 @@ type Server struct {
 	indexHTML []byte
 	appJS     []byte
 	appCSS    []byte
+	tokensCSS []byte
 
 	mu               sync.Mutex
 	closed           bool
@@ -312,11 +300,6 @@ func Start(cfg Config) (*Server, error) {
 		return nil, envelope.New(envelope.CodeInvalidInput, "invalid lendui initial phase %q", initPhase)
 	}
 
-	indexHTML, appJS, appCSS, err := loadEmbeddedAssets()
-	if err != nil {
-		return nil, envelope.New(envelope.CodeInternal, "load lendui assets: %v", err)
-	}
-
 	// Literal tcp4 127.0.0.1:0 only (enforced by internal/archtest).
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -359,9 +342,10 @@ func Start(cfg Config) (*Server, error) {
 		nowFn:            nowFn,
 		refresh:          cfg.RefreshDevices,
 		longPollWait:     pollWait,
-		indexHTML:        indexHTML,
-		appJS:            appJS,
-		appCSS:           appCSS,
+		indexHTML:        embeddedIndexHTML,
+		appJS:            embeddedAppJS,
+		appCSS:           embeddedAppCSS,
+		tokensCSS:        embeddedTokensCSS,
 		closedCh:         make(chan struct{}),
 		notifyCh:         make(chan struct{}),
 		version:          1,
@@ -912,6 +896,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveStatic(w, r, "application/javascript; charset=utf-8", s.appJS)
 	case "/app.css":
 		s.serveStatic(w, r, "text/css; charset=utf-8", s.appCSS)
+	case "/tokens.css":
+		s.serveStatic(w, r, "text/css; charset=utf-8", s.tokensCSS)
 	case "/api/session":
 		s.handleSession(w, r)
 	case "/api/state":
