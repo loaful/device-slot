@@ -308,6 +308,20 @@ func runTrackedLines(
 	env []string,
 	onLine func(line string),
 ) (stderrText string, err error) {
+	return runTrackedLinesWithExtraEnv(ctx, t, name, args, env, nil, onLine)
+}
+
+// runTrackedLinesWithExtraEnv is like runTrackedLines and appends validated
+// extraEnv entries after scrubbing ambient SIMCTL_CHILD_* from baseEnv.
+func runTrackedLinesWithExtraEnv(
+	ctx context.Context,
+	t *ProcessTracker,
+	name string,
+	args []string,
+	baseEnv []string,
+	extraEnv []string,
+	onLine func(line string),
+) (stderrText string, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -324,7 +338,7 @@ func runTrackedLines(
 
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	mergeChildEnv(cmd, env, nil)
+	mergeChildEnv(cmd, baseEnv, extraEnv)
 	cmd.Stdout = outW
 	cmd.Stderr = errW
 
