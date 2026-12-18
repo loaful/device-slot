@@ -51,8 +51,8 @@ func (r Runner) CheckLoopbackListeners(
 	if pid <= 1 {
 		return LoopbackGateResult{}, envelope.New(envelope.CodeInvalidInput, "lsof loopback gate requires valid runner pid")
 	}
-	if wdaPort < 1 || wdaPort > 65535 || mjpegPort < 1 || mjpegPort > 65535 {
-		return LoopbackGateResult{}, envelope.New(envelope.CodeInvalidInput, "lsof loopback gate requires valid ports")
+	if wdaPort < 1 || wdaPort > 65535 || mjpegPort < 1 || mjpegPort > 65535 || wdaPort == mjpegPort {
+		return LoopbackGateResult{}, envelope.New(envelope.CodeInvalidInput, "lsof loopback gate requires two distinct valid ports")
 	}
 	if lsofPath == "" {
 		lsofPath = DefaultLsofPath
@@ -67,9 +67,8 @@ func (r Runner) CheckLoopbackListeners(
 	if tracker != nil && tracker.Stopped() {
 		return LoopbackGateResult{}, err
 	}
-	// Note: lsof exits 1 when a process has 0 matching sockets; still parse
-	// stdout so an empty result fails closed cleanly rather than masking a
-	// non-loopback bind or missing port.
+	// Always parse stdout first so any non-loopback bind is immediately
+	// classified and rejected even if lsof also exited non-zero.
 	listeners, perr := ParseLsofTCPListeners(pid, stdout.Bytes())
 	if perr != nil {
 		return LoopbackGateResult{}, perr
@@ -78,8 +77,9 @@ func (r Runner) CheckLoopbackListeners(
 	if len(res.NonLoopback) > 0 {
 		return res, envelope.New(envelope.CodeGuardRefused, "WDA runner bound non-loopback TCP listener")
 	}
-	if err != nil && len(res.Listeners) == 0 {
-		return res, envelope.New(envelope.CodeCapabilityUnsupported, "lsof observed no loopback TCP listeners for WDA runner")
+	// Fail closed on any incomplete/non-zero lsof scan: never trust partial output (S1-4).
+	if err != nil {
+		return res, envelope.New(envelope.CodeCapabilityUnsupported, "lsof loopback scan did not complete cleanly")
 	}
 	if !res.HasWDAPort || !res.HasMJPEG {
 		return res, envelope.New(envelope.CodeCapabilityUnsupported, "lsof did not positively observe loopback listeners on both WDA ports")

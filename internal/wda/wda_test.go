@@ -15,11 +15,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/session"
@@ -383,6 +385,48 @@ func TestMatrixW2WDAAllowlistTemplatesAndCaps(t *testing.T) {
 		t.Fatal("expected non-touch W3C action kind to fail")
 	}
 
+	// Guard-invalid inputs through live Client MUST fail locally with zero HTTP
+	// requests reaching fake WDA (S1-7).
+	clGuard, err := NewClient(Endpoint{
+		IsSimulator: true,
+		WDAPort:     fake.httpPort,
+		MJPEGPort:   fake.mjpegPort,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(guard): %v", err)
+	}
+	defer clGuard.Close(false, "")
+	fake.mu.Lock()
+	beforeGuardReqs := len(fake.reqs)
+	fake.mu.Unlock()
+	guardCalls := []error{
+		clGuard.PressButton(ctx, sidOK, Button("siri")),
+		clGuard.PressButton(ctx, "../../source", ButtonHome),
+		clGuard.Keys(ctx, sidOK, ""),
+		clGuard.Keys(ctx, sidOK, strings.Repeat("a", MaxTextBytes+1)),
+		clGuard.Keys(ctx, sidOK, "bad\x00nul"),
+		clGuard.Keys(ctx, sidOK, string([]byte{0xff, 0xfe})),
+		clGuard.Keys(ctx, "bad/sid", "hi"),
+		clGuard.PerformActions(ctx, sidOK, nil, win),
+		clGuard.PerformActions(ctx, sidOK, []PointerStep{{Kind: "keyDown"}}, win),
+		clGuard.PerformActions(ctx, sidOK, make([]PointerStep, maxW3CActionSteps+1), win),
+		clGuard.Lock(ctx, "short"),
+		clGuard.Unlock(ctx, "12345678?extra=1"),
+		clGuard.DeleteSession(ctx, "12345678/source"),
+		clGuard.ApplyMJPEGSettings(ctx, "bad_under_score", PresetForPath(tunnel.PathRelay)),
+	}
+	for i, gerr := range guardCalls {
+		if gerr == nil {
+			t.Fatalf("guardCall[%d] unexpectedly succeeded", i)
+		}
+	}
+	fake.mu.Lock()
+	afterGuardReqs := len(fake.reqs)
+	fake.mu.Unlock()
+	if afterGuardReqs != beforeGuardReqs {
+		t.Fatalf("guard-invalid Client calls sent %d HTTP requests to fake WDA (want 0)", afterGuardReqs-beforeGuardReqs)
+	}
+
 	// Path presets (spec §6).
 	if p := PresetForPath(tunnel.PathDirectLAN); p != (MJPEGSettings{Framerate: 30, Quality: 60, ScalingFactor: 50}) {
 		t.Fatalf("direct_lan preset = %+v", p)
@@ -397,6 +441,101 @@ func TestMatrixW2WDAAllowlistTemplatesAndCaps(t *testing.T) {
 	}
 }
 
+var independentSessionPathRe = regexp.MustCompile(`^/session/[A-Za-z0-9-]{8,64}/(wda/pressButton|wda/keys|actions)$`)
+
+func assertIndependentWDARequestPolicy(t *testing.T, req *http.Request, wantSuffix string, body []byte, win WindowSize) {
+	t.Helper()
+	if req.Method != http.MethodPost {
+		t.Fatalf("method = %q, want POST", req.Method)
+	}
+	if req.URL.Scheme != "http" || req.URL.Host != "127.0.0.1:8100" {
+		t.Fatalf("unexpected scheme/host %s://%s", req.URL.Scheme, req.URL.Host)
+	}
+	if req.URL.RawQuery != "" || req.URL.Fragment != "" || req.URL.Opaque != "" {
+		t.Fatalf("unexpected query/fragment/opaque in %q", req.URL.String())
+	}
+	if strings.Contains(req.URL.Path, "..") || strings.Contains(req.URL.RawPath, "%") {
+		t.Fatalf("suspicious path encoding: path=%q raw=%q", req.URL.Path, req.URL.RawPath)
+	}
+	if !independentSessionPathRe.MatchString(req.URL.Path) || !strings.HasSuffix(req.URL.Path, "/"+wantSuffix) {
+		t.Fatalf("path %q escaped literal policy for %s", req.URL.Path, wantSuffix)
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatalf("body not valid JSON: %v", err)
+	}
+	switch wantSuffix {
+	case "wda/pressButton":
+		if len(obj) != 1 {
+			t.Fatalf("pressButton unexpected keys: %v", obj)
+		}
+		var name string
+		if err := json.Unmarshal(obj["name"], &name); err != nil {
+			t.Fatalf("pressButton name: %v", err)
+		}
+		if name != "home" && name != "volumeUp" && name != "volumeDown" {
+			t.Fatalf("pressButton disallowed name %q", name)
+		}
+	case "wda/keys":
+		if len(obj) != 1 {
+			t.Fatalf("keys unexpected keys: %v", obj)
+		}
+		var vals []string
+		if err := json.Unmarshal(obj["value"], &vals); err != nil {
+			t.Fatalf("keys value: %v", err)
+		}
+		joined := strings.Join(vals, "")
+		if len(vals) == 0 || len(joined) == 0 || len(joined) > MaxTextBytes || strings.IndexByte(joined, 0) >= 0 || !utf8.ValidString(joined) {
+			t.Fatalf("keys violated payload cap: len=%d bytes=%d", len(vals), len(joined))
+		}
+	case "actions":
+		if len(obj) != 1 {
+			t.Fatalf("actions unexpected keys: %v", obj)
+		}
+		var chains []struct {
+			Type       string `json:"type"`
+			Parameters struct {
+				PointerType string `json:"pointerType"`
+			} `json:"parameters"`
+			Actions []struct {
+				Type     string `json:"type"`
+				Duration int    `json:"duration"`
+				X        int    `json:"x"`
+				Y        int    `json:"y"`
+				Button   int    `json:"button"`
+			} `json:"actions"`
+		}
+		if err := json.Unmarshal(obj["actions"], &chains); err != nil {
+			t.Fatalf("actions decode: %v", err)
+		}
+		if len(chains) != 1 || chains[0].Type != "pointer" || chains[0].Parameters.PointerType != "touch" {
+			t.Fatalf("actions escaped single touch pointer chain: %+v", chains)
+		}
+		if len(chains[0].Actions) == 0 || len(chains[0].Actions) > maxW3CActionSteps {
+			t.Fatalf("actions step count %d out of [1,%d]", len(chains[0].Actions), maxW3CActionSteps)
+		}
+		for _, a := range chains[0].Actions {
+			switch a.Type {
+			case "pointerMove":
+				if a.X < 0 || a.X > win.Width || a.Y < 0 || a.Y > win.Height || a.Duration < 0 || a.Duration > MaxPauseMS {
+					t.Fatalf("pointerMove out of bounds: %+v", a)
+				}
+			case "pause":
+				if a.Duration < 0 || a.Duration > MaxPauseMS {
+					t.Fatalf("pause out of bounds: %+v", a)
+				}
+			case "pointerDown", "pointerUp":
+				if a.Button != 0 {
+					t.Fatalf("unexpected pointer button %d", a.Button)
+				}
+			default:
+				t.Fatalf("disallowed action type %q", a.Type)
+			}
+		}
+	}
+}
+
 func FuzzWDAAllowlistNeverEscapesTemplates(f *testing.F) {
 	f.Add("7138B34B-8831-4DF3-A797-18E33797973D", "home", "hello", int32(100), int32(200), 50)
 	f.Add("../../source", "siri", strings.Repeat("x", 400), int32(-999), int32(99999), 99999)
@@ -405,16 +544,12 @@ func FuzzWDAAllowlistNeverEscapesTemplates(f *testing.F) {
 		win := WindowSize{Width: 390, Height: 844}
 		if body, err := encodePressButton(Button(btn)); err == nil {
 			if req, rerr := buildTemplateRequest(context.Background(), "http://127.0.0.1:8100", tmplPressButton, sid, body); rerr == nil {
-				if err := ValidateOutboundRequest(req); err != nil {
-					t.Fatalf("pressButton built invalid request: %v", err)
-				}
+				assertIndependentWDARequestPolicy(t, req, "wda/pressButton", body, win)
 			}
 		}
 		if body, err := encodeKeys(text); err == nil {
 			if req, rerr := buildTemplateRequest(context.Background(), "http://127.0.0.1:8100", tmplKeys, sid, body); rerr == nil {
-				if err := ValidateOutboundRequest(req); err != nil {
-					t.Fatalf("keys built invalid request: %v", err)
-				}
+				assertIndependentWDARequestPolicy(t, req, "wda/keys", body, win)
 			}
 		}
 		now := time.Unix(1700000000, 0)
@@ -422,9 +557,7 @@ func FuzzWDAAllowlistNeverEscapesTemplates(f *testing.F) {
 		if cg, err := CompilePointerGesture(pts, 1170, 2532, win); err == nil {
 			if body, berr := encodeTouchActions(cg.Steps, win); berr == nil {
 				if req, rerr := buildTemplateRequest(context.Background(), "http://127.0.0.1:8100", tmplActions, sid, body); rerr == nil {
-					if err := ValidateOutboundRequest(req); err != nil {
-						t.Fatalf("actions built invalid request: %v", err)
-					}
+					assertIndependentWDARequestPolicy(t, req, "actions", body, win)
 				}
 			}
 		}

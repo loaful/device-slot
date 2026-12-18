@@ -116,6 +116,7 @@ type WDAStatusProbe func(ctx context.Context, leaseToken string) (ready bool, er
 type WDARunnerJournal struct {
 	LeaseID      string `json:"lease_id"`
 	Fence        uint64 `json:"fence"`
+	Pending      bool   `json:"pending,omitempty"`
 	IsSimulator  bool   `json:"is_simulator"`
 	UDID         string `json:"udid"`
 	DeviceSet    string `json:"device_set,omitempty"`
@@ -138,25 +139,30 @@ type WDARunner struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu             sync.Mutex
-	stopped        bool
-	revokeReason   envelope.Code
-	runnerPID      int    // simulator WebDriverAgentRunner-Runner PID (or xcodebuild PID on physical)
-	runnerPGID     int    // process group killed inside barrier
-	xctestCfgPath  string // per-lease .xctestconfiguration inside simulator container
-	xctestRunCopy  string // per-lease .xctestrun inside stagingDir
-	journalPath    string
-	screenReady    bool
-	cleanupOnce    sync.Once
-	physicalBgDone chan struct{}
-	physicalBgErr  error
+	mu               sync.Mutex
+	stopped          bool
+	revokeReason     envelope.Code
+	simLaunchStarted bool
+	runnerPID        int    // simulator WebDriverAgentRunner-Runner PID (or xcodebuild PID on physical)
+	runnerPGID       int    // process group killed inside barrier
+	xctestCfgPath    string // per-lease .xctestconfiguration inside simulator container
+	xctestRunCopy    string // per-lease .xctestrun inside stagingDir
+	journalPath      string
+	verified         bool
+	screenReady      bool
+	abortOnce        sync.Once
+	abortErr         error
+	cleanupOnce      sync.Once
+	physicalBgDone   chan struct{}
+	physicalBgErr    error
 }
 
 // StartWDARunner registers ONE session.Gate sink for the runner BEFORE spawning
-// any subprocess, starts the WDA runner (simulator via simctl + XCTestConfiguration;
-// physical via xcodebuild test-without-building in its own process group), runs
-// the hard lsof loopback-only gate (simulator), verifies GET /status identity
-// binding via probe, and returns the live WDARunner handle.
+// any subprocess, persists a write-ahead crash-recovery journal before launch,
+// starts the WDA runner (simulator via simctl + XCTestConfiguration; physical
+// via xcodebuild test-without-building in its own process group), runs the hard
+// lsof loopback-only gate (simulator), verifies GET /status identity binding
+// via mandatory probe, and returns the verified WDARunner handle.
 //
 // On any failure or concurrent Stop, StartWDARunner kills and joins the runner
 // before returning so no runner or listener survives.
@@ -164,14 +170,20 @@ func (r Runner) StartWDARunner(ctx context.Context, cfg WDARunnerConfig, probe W
 	if err := ValidateTarget(cfg.Target); err != nil {
 		return nil, err
 	}
+	if probe == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "WDA runner requires a non-nil /status identity probe")
+	}
+	if strings.TrimSpace(cfg.StateDir) == "" {
+		return nil, envelope.New(envelope.CodeInvalidInput, "WDA runner requires StateDir for crash-recovery journal")
+	}
 	if cfg.WDAPort == 0 {
 		cfg.WDAPort = 8100
 	}
 	if cfg.MJPEGPort == 0 {
 		cfg.MJPEGPort = 9100
 	}
-	if cfg.WDAPort < 1 || cfg.WDAPort > 65535 || cfg.MJPEGPort < 1 || cfg.MJPEGPort > 65535 {
-		return nil, envelope.New(envelope.CodeInvalidInput, "invalid WDA runner ports")
+	if cfg.WDAPort < 1 || cfg.WDAPort > 65535 || cfg.MJPEGPort < 1 || cfg.MJPEGPort > 65535 || cfg.WDAPort == cfg.MJPEGPort {
+		return nil, envelope.New(envelope.CodeInvalidInput, "WDA runner requires two distinct valid ports")
 	}
 	if cfg.BundleID == "" {
 		cfg.BundleID = DefaultWDARunnerBundleID
@@ -233,6 +245,14 @@ func (r Runner) StartWDARunner(ctx context.Context, cfg WDARunnerConfig, probe W
 			return failAndClean(err)
 		}
 	}
+
+	h.mu.Lock()
+	if h.stopped || (h.cfg.Gate != nil && h.cfg.Gate.Stopped()) {
+		h.mu.Unlock()
+		return failAndClean(envelope.New(envelope.CodePreempted, "WDA runner stopped during verification"))
+	}
+	h.verified = true
+	h.mu.Unlock()
 	return h, nil
 }
 
@@ -274,9 +294,9 @@ func (h *WDARunner) PublishScreenReady(onReady func()) error {
 		defer p.Release()
 	}
 	h.mu.Lock()
-	if h.stopped || (h.cfg.Gate != nil && h.cfg.Gate.Stopped()) {
+	if !h.verified || h.stopped || (h.cfg.Gate != nil && h.cfg.Gate.Stopped()) {
 		h.mu.Unlock()
-		return envelope.New(envelope.CodePreempted, "WDA runner stopped before screen-ready publication")
+		return envelope.New(envelope.CodePreempted, "WDA runner not verified or stopped before screen-ready publication")
 	}
 	h.screenReady = true
 	h.mu.Unlock()
@@ -304,41 +324,54 @@ func (h *WDARunner) Abort(reason envelope.Code) error {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	if !h.stopped {
-		h.stopped = true
-		h.revokeReason = reason
-	}
-	rpid := h.runnerPID
-	rpgid := h.runnerPGID
-	bgDone := h.physicalBgDone
-	h.mu.Unlock()
+	h.abortOnce.Do(func() {
+		h.mu.Lock()
+		if !h.stopped {
+			h.stopped = true
+			h.revokeReason = reason
+		}
+		rpid := h.runnerPID
+		rpgid := h.runnerPGID
+		bgDone := h.physicalBgDone
+		h.mu.Unlock()
 
-	h.cancel()
-	// Kill any spawned simulator runner PID immediately alongside host child groups.
-	if rpgid > 1 {
-		killProcessGroup(rpgid)
-	}
-	if rpid > 1 {
-		killProcessGroup(rpid)
-	}
-	err := h.tracker.Abort(reason)
-	if bgDone != nil {
-		<-bgDone
-	}
-	// Re-read runnerPID in case startSimulatorRunner parsed it right as Abort fired.
-	h.mu.Lock()
-	finalPID := h.runnerPID
-	finalPGID := h.runnerPGID
-	h.mu.Unlock()
-	if finalPGID > 1 {
-		killProcessGroup(finalPGID)
-	}
-	if finalPID > 1 {
-		killProcessGroup(finalPID)
-		waitPIDGone(finalPID, pidKillWaitBudget)
-	}
-	return err
+		h.cancel()
+		// Kill any spawned simulator runner PID immediately alongside host child groups.
+		if rpgid > 1 {
+			killProcessGroup(rpgid)
+		}
+		if rpid > 1 {
+			killProcessGroup(rpid)
+		}
+		err := h.tracker.Abort(reason)
+		if bgDone != nil {
+			<-bgDone
+		}
+		// Re-read runnerPID in case startSimulatorRunner parsed it right as Abort fired.
+		h.mu.Lock()
+		finalPID := h.runnerPID
+		finalPGID := h.runnerPGID
+		simLaunchStarted := h.simLaunchStarted
+		h.mu.Unlock()
+		if finalPGID > 1 {
+			killProcessGroup(finalPGID)
+		}
+		if finalPID > 1 {
+			killProcessGroup(finalPID)
+			waitPIDGone(finalPID, pidKillWaitBudget)
+		} else if simLaunchStarted && h.cfg.Target.IsSimulator && h.cfg.XcrunPath != "" {
+			// Launch-handoff race (S1-1): Abort interrupted `simctl launch` after
+			// CoreSimulator may have already spawned the independent simulator app
+			// process but before `simctl` printed its PID. Run a tightly bounded
+			// `simctl terminate` inside the barrier so no independent runner
+			// process can survive Gate.Revoke() return.
+			tctx, tcancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			_ = h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
+			tcancel()
+		}
+		h.abortErr = err
+	})
+	return h.abortErr
 }
 
 // WaitCleanup performs strictly post-barrier inert housekeeping (spec §§4.2, 5):
@@ -360,9 +393,10 @@ func (h *WDARunner) WaitCleanup() {
 		h.mu.Unlock()
 
 		// Belt-and-suspenders post-barrier in-device app termination (no WDA HTTP).
+		var termErr error
 		if h.cfg.XcrunPath != "" {
 			tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
+			termErr = h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
 			cancel()
 		}
 		if xcfg != "" {
@@ -371,7 +405,9 @@ func (h *WDARunner) WaitCleanup() {
 		if xrun != "" {
 			_ = os.Remove(xrun)
 		}
-		if jpath != "" {
+		// Only remove the crash-recovery journal once in-device termination succeeded;
+		// if termination failed, retain it so ReapOrphanWDARunners can retry.
+		if jpath != "" && termErr == nil {
 			_ = os.Remove(jpath)
 		}
 	})
@@ -402,18 +438,26 @@ func (r Runner) TerminateWDARunnerApp(ctx context.Context, xcrunPath string, tar
 	}, r.baseEnv(), nil, &procOut, &procErr); err != nil {
 		return err
 	}
+	if err := checkDevicectlOutcome(procOut.Bytes(), "devicectl device info processes"); err != nil {
+		return err
+	}
 	pids := findWDARunnerPIDs(procOut.Bytes(), bundleID)
 	for _, pid := range pids {
 		if pid <= 1 {
 			continue
 		}
-		var tErr bytes.Buffer
-		_ = runTracked(ctx, nil, xcrunPath, []string{
+		var tOut, tErr bytes.Buffer
+		if err := runTracked(ctx, nil, xcrunPath, []string{
 			"devicectl", "device", "process", "terminate",
 			"--device", target.CoreDeviceID,
 			"--pid", strconv.Itoa(pid),
 			"--json-output", "-",
-		}, r.baseEnv(), nil, nil, &tErr)
+		}, r.baseEnv(), nil, &tOut, &tErr); err != nil {
+			return err
+		}
+		if err := checkDevicectlOutcome(tOut.Bytes(), "devicectl device process terminate"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -497,7 +541,25 @@ func (h *WDARunner) startSimulatorRunner(ctx context.Context) error {
 	h.xctestCfgPath = cfgAbsPath
 	h.mu.Unlock()
 
-	// 4. Launch WebDriverAgentRunner-Runner with USE_IP=127.0.0.1, fixed ports,
+	// 4. Persist write-ahead pending crash-recovery journal BEFORE launching
+	//    the simulator runner (S1-2). Fail closed if persistence fails.
+	journalRec := WDARunnerJournal{
+		LeaseID:     h.cfg.LeaseID,
+		Fence:       h.cfg.Fence,
+		Pending:     true,
+		IsSimulator: true,
+		UDID:        h.cfg.Target.UDID,
+		DeviceSet:   h.cfg.Target.DeviceSet,
+		BundleID:    h.cfg.BundleID,
+		HostPID:     os.Getpid(),
+		ExpectedCmd: "WebDriverAgentRunner",
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := h.writeJournal(journalRec); err != nil {
+		return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "persist WDA runner journal"}
+	}
+
+	// 5. Launch WebDriverAgentRunner-Runner with USE_IP=127.0.0.1, fixed ports,
 	//    and per-lease UPGRADE_TIMESTAMP identity token.
 	productsDir := h.cfg.ProductsDir
 	if productsDir == "" {
@@ -524,43 +586,58 @@ func (h *WDARunner) startSimulatorRunner(ctx context.Context) error {
 		"SIMCTL_CHILD_WDA_PRODUCT_BUNDLE_IDENTIFIER=" + h.cfg.BundleID,
 	}
 
-	var stdout bytes.Buffer
-	stderr.Reset()
-	if err := runTracked(ctx, h.tracker, h.cfg.XcrunPath, []string{
+	h.mu.Lock()
+	if h.stopped || (h.cfg.Gate != nil && h.cfg.Gate.Stopped()) {
+		h.mu.Unlock()
+		return envelope.New(envelope.CodePreempted, "WDA runner stopped before launch")
+	}
+	h.simLaunchStarted = true
+	h.mu.Unlock()
+
+	var parsedPID int
+	onLine := func(line string) {
+		if p := parseSimctlLaunchPID(line); p > 1 {
+			h.mu.Lock()
+			parsedPID = p
+			h.runnerPID = p
+			h.runnerPGID = p
+			stopped := h.stopped
+			h.mu.Unlock()
+			if stopped {
+				killProcessGroup(p)
+			}
+		}
+	}
+	if _, err := runTrackedLinesWithExtraEnv(ctx, h.tracker, h.cfg.XcrunPath, []string{
 		"simctl", "--set", h.cfg.Target.DeviceSet, "launch",
 		"--terminate-running-process", h.cfg.Target.UDID, h.cfg.BundleID,
-	}, h.runner.baseEnv(), extraEnv, &stdout, &stderr); err != nil {
+	}, h.runner.baseEnv(), extraEnv, onLine); err != nil {
 		return h.classifyStartErr(err, "simctl launch WDA failed")
 	}
-	pid := parseSimctlLaunchPID(stdout.String())
+	h.mu.Lock()
+	pid := parsedPID
+	if pid <= 1 {
+		pid = h.runnerPID
+	}
+	stopped := h.stopped
+	h.mu.Unlock()
 	if pid <= 1 {
 		return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "simctl launch did not return runner PID"}
 	}
-
-	h.mu.Lock()
-	if h.stopped {
-		h.mu.Unlock()
+	if stopped {
 		killProcessGroup(pid)
 		waitPIDGone(pid, pidKillWaitBudget)
 		return envelope.New(envelope.CodePreempted, "WDA runner stopped during launch")
 	}
-	h.runnerPID = pid
-	h.runnerPGID = pid
-	h.mu.Unlock()
 
-	h.writeJournal(WDARunnerJournal{
-		LeaseID:     h.cfg.LeaseID,
-		Fence:       h.cfg.Fence,
-		IsSimulator: true,
-		UDID:        h.cfg.Target.UDID,
-		DeviceSet:   h.cfg.Target.DeviceSet,
-		BundleID:    h.cfg.BundleID,
-		HostPID:     os.Getpid(),
-		RunnerPID:   pid,
-		RunnerPGID:  pid,
-		ExpectedCmd: "WebDriverAgentRunner",
-		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
-	})
+	journalRec.Pending = false
+	journalRec.RunnerPID = pid
+	journalRec.RunnerPGID = pid
+	if err := h.writeJournal(journalRec); err != nil {
+		killProcessGroup(pid)
+		waitPIDGone(pid, pidKillWaitBudget)
+		return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "update WDA runner journal"}
+	}
 	return nil
 }
 
@@ -635,10 +712,7 @@ func (h *WDARunner) verifySimulatorRunner(ctx context.Context, probe WDAStatusPr
 		}
 		if lerr == nil && res.HasWDAPort && res.HasMJPEG {
 			// Both configured ports are positively verified as loopback-only on our exact PID!
-			// 3. Now verify GET /status readiness and per-lease identity token.
-			if probe == nil {
-				return nil
-			}
+			// 3. Verify GET /status readiness and per-lease identity token (mandatory, S1-5).
 			ready, perr := probe(ctx, h.cfg.LeaseToken)
 			if perr != nil {
 				var fe *WDAFailureError
@@ -679,7 +753,10 @@ func (h *WDARunner) startPhysicalRunner(ctx context.Context) error {
 		return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "staging directory required for physical WDA xctestrun"}
 	}
 	perLeaseRun := filepath.Join(stageDir, "ds-wda-"+h.cfg.LeaseToken+".xctestrun")
+	// Inject USE_IP=127.0.0.1 for physical runners too (S1-6) so on-device WDA
+	// HTTP and MJPEG bind strictly to loopback, reachable only via usbmux.
 	if err := WritePerLeaseXCTestRun(h.cfg.XCTestRunPath, perLeaseRun, map[string]string{
+		"USE_IP":                        "127.0.0.1",
 		"USE_PORT":                      strconv.Itoa(h.cfg.WDAPort),
 		"MJPEG_SERVER_PORT":             strconv.Itoa(h.cfg.MJPEGPort),
 		"UPGRADE_TIMESTAMP":             h.cfg.LeaseToken,
@@ -689,9 +766,24 @@ func (h *WDARunner) startPhysicalRunner(ctx context.Context) error {
 	}
 	h.mu.Lock()
 	h.xctestRunCopy = perLeaseRun
-	bgDone := make(chan struct{})
-	h.physicalBgDone = bgDone
 	h.mu.Unlock()
+
+	// Write-ahead pending crash-recovery journal BEFORE spawning xcodebuild (S1-2).
+	journalRec := WDARunnerJournal{
+		LeaseID:      h.cfg.LeaseID,
+		Fence:        h.cfg.Fence,
+		Pending:      true,
+		IsSimulator:  false,
+		UDID:         h.cfg.Target.UDID,
+		CoreDeviceID: h.cfg.Target.CoreDeviceID,
+		BundleID:     h.cfg.BundleID,
+		HostPID:      os.Getpid(),
+		ExpectedCmd:  "xcodebuild",
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := h.writeJournal(journalRec); err != nil {
+		return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "persist WDA runner journal"}
+	}
 
 	args := []string{
 		"test-without-building",
@@ -702,6 +794,15 @@ func (h *WDARunner) startPhysicalRunner(ctx context.Context) error {
 	if filepath.Base(bin) == "xcrun" {
 		args = append([]string{"xcodebuild"}, args...)
 	}
+
+	bgDone := make(chan struct{})
+	h.mu.Lock()
+	if h.stopped || (h.cfg.Gate != nil && h.cfg.Gate.Stopped()) {
+		h.mu.Unlock()
+		return envelope.New(envelope.CodePreempted, "WDA runner stopped before physical launch")
+	}
+	h.physicalBgDone = bgDone
+	h.mu.Unlock()
 
 	startedPID := make(chan int, 1)
 	go func() {
@@ -721,19 +822,12 @@ func (h *WDARunner) startPhysicalRunner(ctx context.Context) error {
 		h.runnerPID = pid
 		h.runnerPGID = pid
 		h.mu.Unlock()
-		h.writeJournal(WDARunnerJournal{
-			LeaseID:      h.cfg.LeaseID,
-			Fence:        h.cfg.Fence,
-			IsSimulator:  false,
-			UDID:         h.cfg.Target.UDID,
-			CoreDeviceID: h.cfg.Target.CoreDeviceID,
-			BundleID:     h.cfg.BundleID,
-			HostPID:      os.Getpid(),
-			RunnerPID:    pid,
-			RunnerPGID:   pid,
-			ExpectedCmd:  "xcodebuild",
-			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
-		})
+		journalRec.Pending = false
+		journalRec.RunnerPID = pid
+		journalRec.RunnerPGID = pid
+		if err := h.writeJournal(journalRec); err != nil {
+			return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "update WDA runner journal"}
+		}
 		return nil
 	case <-ctx.Done():
 		return &WDAFailureError{Reason: WDAFailureRunnerFailed, Detail: "cancelled starting physical WDA runner"}
@@ -788,9 +882,6 @@ func (h *WDARunner) runTrackedWithPIDNotify(ctx context.Context, name string, ar
 }
 
 func (h *WDARunner) verifyPhysicalRunner(ctx context.Context, probe WDAStatusProbe) error {
-	if probe == nil {
-		return nil
-	}
 	ticker := time.NewTicker(wdaPollInterval)
 	defer ticker.Stop()
 	for {
@@ -902,39 +993,60 @@ func WDARunnerJournalDir(stateDir string) string {
 	return filepath.Join(stateDir, "ios", "wda-runners")
 }
 
-func (h *WDARunner) writeJournal(rec WDARunnerJournal) {
-	if h.cfg.StateDir == "" {
-		return
+func (h *WDARunner) writeJournal(rec WDARunnerJournal) error {
+	if strings.TrimSpace(h.cfg.StateDir) == "" {
+		return envelope.New(envelope.CodeInvalidInput, "WDA runner journal requires StateDir")
 	}
 	dir := WDARunnerJournalDir(h.cfg.StateDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
 	}
 	name := fmt.Sprintf("wda-%s-%d.json", sanitizeJournalToken(rec.LeaseID), rec.Fence)
 	dst := filepath.Join(dir, name)
 	raw, err := json.Marshal(rec)
 	if err != nil {
-		return
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".wda-*.tmp")
 	if err != nil {
-		return
+		return err
 	}
 	tmpPath := tmp.Name()
-	_ = tmp.Chmod(0o600)
-	_, werr := tmp.Write(raw)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil {
+	cleanupTmp := func() {
+		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	if err := os.Rename(tmpPath, dst); err != nil {
 		_ = os.Remove(tmpPath)
-		return
+		return err
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
 	}
 	h.mu.Lock()
 	h.journalPath = dst
 	h.mu.Unlock()
+	return nil
 }
 
 func sanitizeJournalToken(s string) string {
@@ -948,7 +1060,8 @@ func sanitizeJournalToken(s string) string {
 // left behind by a crashed Provider process (dead host_pid), verifies runner
 // command identity before signalling (never killing an unrelated recycled PID),
 // SIGKILLs the orphaned runner process group and waits for it to exit, runs
-// best-effort in-device bundle termination, and deletes the reaped journal.
+// checked in-device bundle termination for both simulator and physical targets
+// (S1-3), and deletes/counts the journal ONLY after cleanup is confirmed.
 func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath string, hostAlive func(pid int) bool) (reaped int, err error) {
 	if stateDir == "" {
 		return 0, nil
@@ -964,6 +1077,7 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 	if rerr != nil {
 		return 0, rerr
 	}
+	var errs []error
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 			continue
@@ -985,7 +1099,7 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 		if rec.HostPID > 1 && hostAlive(rec.HostPID) {
 			continue
 		}
-		// Host died without cleanup: verify runner PID identity before killing.
+		// 1. Kill surviving host/simulator runner process if it matches expected command.
 		if rec.RunnerPID > 1 && pidAlive(rec.RunnerPID) {
 			if pidMatchesExpectedCmd(ctx, rec.RunnerPID, rec.ExpectedCmd) {
 				if rec.RunnerPGID > 1 {
@@ -993,21 +1107,71 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 				}
 				killProcessGroup(rec.RunnerPID)
 				waitPIDGone(rec.RunnerPID, pidKillWaitBudget)
+				if pidAlive(rec.RunnerPID) && !pidIsZombie(ctx, rec.RunnerPID) {
+					errs = append(errs, fmt.Errorf("orphan WDA runner pid %d survived SIGKILL", rec.RunnerPID))
+					continue
+				}
 			}
 		}
-		if xcrunPath != "" && rec.IsSimulator && rec.DeviceSet != "" && rec.UDID != "" && IsWDABundleID(rec.BundleID) {
+
+		// 2. Confirm in-device WDA app termination before removing the journal (S1-3).
+		if rec.IsSimulator {
+			if rec.Pending && xcrunPath == "" {
+				errs = append(errs, fmt.Errorf("pending simulator WDA journal %s requires xcrun for cleanup", ent.Name()))
+				continue
+			}
+			if xcrunPath != "" && rec.DeviceSet != "" && rec.UDID != "" && IsWDABundleID(rec.BundleID) {
+				tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				terr := r.TerminateWDARunnerApp(tctx, xcrunPath, Target{
+					IsSimulator: true,
+					UDID:        rec.UDID,
+					DeviceSet:   rec.DeviceSet,
+				}, rec.BundleID)
+				cancel()
+				if terr != nil {
+					errs = append(errs, fmt.Errorf("terminate orphan simulator WDA %s: %w", ent.Name(), terr))
+					continue
+				}
+			}
+		} else {
+			if xcrunPath == "" || rec.CoreDeviceID == "" || !IsWDABundleID(rec.BundleID) {
+				errs = append(errs, fmt.Errorf("physical WDA journal %s cannot confirm in-device cleanup without xcrun/CoreDeviceID", ent.Name()))
+				continue
+			}
 			tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = r.TerminateWDARunnerApp(tctx, xcrunPath, Target{
-				IsSimulator: true,
-				UDID:        rec.UDID,
-				DeviceSet:   rec.DeviceSet,
+			terr := r.TerminateWDARunnerApp(tctx, xcrunPath, Target{
+				IsSimulator:  false,
+				UDID:         rec.UDID,
+				CoreDeviceID: rec.CoreDeviceID,
 			}, rec.BundleID)
 			cancel()
+			if terr != nil {
+				errs = append(errs, fmt.Errorf("terminate orphan physical WDA %s: %w", ent.Name(), terr))
+				continue
+			}
 		}
-		_ = os.Remove(p)
+
+		if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, rmErr)
+			continue
+		}
 		reaped++
 	}
-	return reaped, nil
+	return reaped, errors.Join(errs...)
+}
+
+func pidIsZombie(ctx context.Context, pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	psCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(psCtx, "/bin/ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	st := strings.TrimSpace(string(out))
+	return strings.HasPrefix(st, "Z")
 }
 
 func pidMatchesExpectedCmd(ctx context.Context, pid int, expectedSubstr string) bool {
