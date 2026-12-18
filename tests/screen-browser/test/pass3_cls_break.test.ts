@@ -623,6 +623,24 @@ test(
       await page.waitForTimeout(50);
       assert.ok(sock.inputs.some((i) => i.op === "lock"), "expected Lock click to emit op:'lock'");
 
+      // S2-4: Pressing Escape on focused #screen-mount under iOS Hello (no "key" op) MUST stay
+      // unconsumed (defaultPrevented === false) and send zero Android "key" records!
+      const beforeEscCount = sock.inputs.length;
+      const escPrevented = await page.evaluate(() => {
+        const mount = document.getElementById("screen-mount")!;
+        mount.focus();
+        const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+        mount.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      });
+      await page.waitForTimeout(50);
+      assert.equal(escPrevented, false, "unsupported iOS Escape key must not call preventDefault()");
+      assert.equal(
+        sock.inputs.slice(beforeEscCount).filter((i) => i.op === "key").length,
+        0,
+        `iOS Escape emitted unsupported Android key record: ${JSON.stringify(sock.inputs.slice(beforeEscCount).map((i) => i.op))}`,
+      );
+
       // iOS text drawer starts collapsed, expands without shifting #stage, and sends text!
       const baseStage = (await page.locator("#stage").boundingBox())!;
       assert.equal(await page.locator("#text-drawer-toggle").isVisible(), true);
@@ -693,6 +711,138 @@ test(
         0,
         `expected CLS === 0 during 30 fps MJPEG rotation across geometry epochs, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
       );
+
+      // S2-4: Android key-only Hello (no "back_or_screen_on" in input) shows Back and emits op:"key" (keycode 4), not back_or_screen_on!
+      const beforeAndroidBack = sock.inputs.length;
+      client.write(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec: "mjpeg",
+          platform: "android",
+          device_kind: "physical",
+          input: ["touch", "key"],
+          epoch: 4,
+          width: 320,
+          height: 480,
+          device_name: "Pixel KeyOnly",
+          initial_credits: 16,
+          stream_gen: "1",
+        }),
+      );
+      await page.waitForSelector('#screen-app[data-platform="android"]');
+      assert.equal(await page.locator('button[data-keycode="4"]').isVisible(), true, "Back button must stay visible for key-only Android Hello");
+      await page.click('button[data-keycode="4"]');
+      await page.waitForTimeout(50);
+      const backInputs = sock.inputs.slice(beforeAndroidBack);
+      const backSummary = backInputs.map((i) => ({ op: i.op, keycode: i.keycode }));
+      assert.ok(
+        backInputs.some((i) => i.op === "key" && i.keycode === 4),
+        `expected Android key-only Back click to emit op:'key' keycode 4, got ${JSON.stringify(backSummary)}`,
+      );
+      assert.equal(
+        backInputs.some((i) => i.op === "back_or_screen_on"),
+        false,
+        `Android key-only Back click must NOT emit back_or_screen_on: ${JSON.stringify(backSummary)}`,
+      );
+
+      // S2-1: Mobile viewports (390x844 and 320x568) MUST keep strictly 0px #stage delta
+      // across live <-> view-only, iOS text drawer toggle, and Diagnostics open with link telemetry toggling!
+      let mobileLinkState: { state: string; path: string; epoch: number; rtt_ms: number } | null = null;
+      await page.route("**/api/state", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            now_unix: Math.floor(Date.now() / 1000),
+            released: false,
+            lease: {
+              lease_id: "sl-mobile-s2-1",
+              serial: "SIM-MOBILE",
+              expires_unix: Math.floor(Date.now() / 1000) + 300,
+              release: true,
+              link: mobileLinkState ?? undefined,
+            },
+          }),
+        });
+      });
+
+      for (const vp of [
+        { width: 390, height: 844 },
+        { width: 320, height: 568 },
+      ]) {
+        await page.setViewportSize(vp);
+        // Restore iOS interact Hello with text drawer closed.
+        client.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "interact",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            input: ["tap", "swipe", "home", "volume_up", "volume_down", "lock", "text"],
+            epoch: vp.width === 390 ? 5 : 7,
+            width: 320,
+            height: 480,
+            device_name: "iPhone Mobile Check",
+            initial_credits: 16,
+            stream_gen: "1",
+          }),
+        );
+        await page.waitForSelector('#screen-app[data-platform="ios"][data-rights="interact"]');
+        if (await page.locator("#text-form").isVisible()) {
+          await page.click("#text-drawer-toggle");
+        }
+        await page.evaluate(() => {
+          const d = document.getElementById("diagnostics") as HTMLDetailsElement | null;
+          if (d) d.open = false;
+        });
+        await resetCLS(page);
+        const mobileStageBase = (await page.locator("#stage").boundingBox())!;
+        assert.ok(mobileStageBase && mobileStageBase.width >= 240 && mobileStageBase.height >= 200);
+
+        // 1. Open and close iOS text drawer.
+        await page.click("#text-drawer-toggle");
+        assert.equal(await page.locator("#text-form").isVisible(), true);
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} iOS drawer open`);
+        await page.click("#text-drawer-toggle");
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} iOS drawer close`);
+
+        // 2. Open Diagnostics and toggle optional link telemetry.
+        await page.click("#diagnostics summary");
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics open`);
+        mobileLinkState = { state: "live", path: "relay", epoch: 3, rtt_ms: 88 };
+        await page.waitForFunction(() => (document.getElementById("diag-link")?.textContent ?? "").includes("relay"), { timeout: 5000 });
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics link populated`);
+        mobileLinkState = null;
+        await page.waitForFunction(() => (document.getElementById("diag-link")?.textContent ?? "") === "", { timeout: 5000 });
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics link cleared`);
+
+        // 3. Swap live -> view-only (replaces #controls with #view-only-panel).
+        client.write(
+          encodeHelloRecord({
+            protocol: WIRE_PROTOCOL,
+            rights: "view",
+            codec: "mjpeg",
+            platform: "ios",
+            device_kind: "simulator",
+            epoch: vp.width === 390 ? 6 : 8,
+            width: 320,
+            height: 480,
+            device_name: "iPhone Mobile Check",
+            initial_credits: 16,
+            stream_gen: "1",
+          }),
+        );
+        await page.waitForSelector('#screen-app[data-rights="view"]');
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} live->view-only`);
+        const mobileCLS = await readCLS(page, false);
+        assert.equal(
+          mobileCLS.total,
+          0,
+          `expected CLS === 0 on ${vp.width}x${vp.height} mobile transitions, got ${mobileCLS.total}: ${JSON.stringify(mobileCLS.entries)}`,
+        );
+      }
 
       // 320px at 200% text zoom check on screenui.
       await page.setViewportSize({ width: 320, height: 568 });
@@ -858,11 +1008,125 @@ test(
     } finally {
       await breakProc.stop();
     }
+
+    // Part C (S2-2): Interruptible Stop while POST /api/grant is in flight — BOTH request orders!
+    // Order 1: /api/grant held BEFORE reaching Go server; owner clicks reachable #btn-stop-pending ->
+    // /api/stop arrives while pending, cancels offer cleanly, and delayed /api/grant gets 409 Conflict.
+    for (const order of ["stop_before_grant", "grant_before_stop"] as const) {
+      const raceProc = await startTestProc(
+        lendHarnessBin,
+        "TestLendUIPageHarness",
+        { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "scripted" },
+        "DS_LEND_READY=",
+      );
+      try {
+        const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+        const page = await ctx.newPage();
+        const obs = await installPass3Observers(page);
+
+        let releaseGrant!: () => void;
+        const grantGate = new Promise<void>((resolve) => {
+          releaseGrant = resolve;
+        });
+        let grantEntered!: () => void;
+        const grantIntercepted = new Promise<void>((resolve) => {
+          grantEntered = resolve;
+        });
+        let grantStatus = 0;
+        let grantRespDone!: () => void;
+        const grantResponded = new Promise<void>((resolve) => {
+          grantRespDone = resolve;
+        });
+
+        page.on("response", (resp) => {
+          if (resp.url().endsWith("/api/grant")) {
+            grantStatus = resp.status();
+            grantRespDone();
+          }
+        });
+
+        let holdStatePolls = order === "grant_before_stop";
+        let releaseStatePolls!: () => void;
+        const statePollGate = new Promise<void>((resolve) => {
+          releaseStatePolls = resolve;
+        });
+
+        await page.route("**/api/state*", async (route) => {
+          if (holdStatePolls && route.request().url().includes("wait_version=")) {
+            await statePollGate;
+          }
+          await route.continue();
+        });
+
+        await page.route("**/api/grant", async (route) => {
+          if (order === "stop_before_grant") {
+            grantEntered();
+            await grantGate;
+            // route.continue() preserves browser Sec-Fetch-Site/Origin headers cleanly!
+            await route.continue();
+          } else {
+            // Long-poll is held so client stays on #view-pending even after server enters PhaseGranting,
+            // proving #btn-stop-pending interrupts an already-admitted Grant directly!
+            const origHeaders = route.request().headers();
+            const resp = await route.fetch({
+              headers: {
+                ...origHeaders,
+                "sec-fetch-site": origHeaders["sec-fetch-site"] ?? "same-origin",
+              },
+            });
+            grantStatus = resp.status();
+            grantEntered();
+            await grantGate;
+            await route.fulfill({ response: resp });
+          }
+        });
+
+        await page.goto(raceProc.ready, { waitUntil: "domcontentloaded" });
+        await page.waitForSelector("#view-pending:not([hidden])");
+        await resetCLS(page);
+        await page.click("#device-list input[value='R3CT100001']");
+        const grantYBefore = (await page.locator("#btn-grant").boundingBox())!.y;
+
+        // Click Grant; while POST /api/grant is held, #view-pending stays up AND #btn-stop-pending is IMMEDIATELY reachable!
+        await page.click("#btn-grant");
+        await grantIntercepted;
+        assert.equal(await page.locator("#view-pending").isVisible(), true);
+        assert.equal(await page.locator("#btn-stop-pending").isVisible(), true, `${order}: #btn-stop-pending must be visible while Grant is in flight`);
+        assert.equal(await page.locator("#btn-stop-pending").isDisabled(), false, `${order}: #btn-stop-pending must be enabled while Grant is in flight`);
+        const grantYDuring = (await page.locator("#btn-grant").boundingBox())!.y;
+        assert.equal(Math.round(grantYDuring), Math.round(grantYBefore), `${order}: showing #btn-stop-pending shifted #btn-grant`);
+
+        // Click reachable Stop while Grant is still in flight -> must transition cleanly to #view-ended!
+        await page.click("#btn-stop-pending");
+        await page.waitForSelector("#view-ended:not([hidden])", { timeout: 5000 });
+
+        // Release the deferred Grant request/response and long-poll, and verify page stays cleanly on #view-ended!
+        holdStatePolls = false;
+        releaseStatePolls();
+        releaseGrant();
+        await grantResponded;
+        await page.waitForTimeout(100);
+        assert.equal(await page.locator("#view-ended").isVisible(), true, `${order}: stale grant reverted #view-ended`);
+        if (order === "stop_before_grant") {
+          assert.equal(grantStatus, 409, `stop_before_grant: delayed /api/grant must be rejected with 409, got ${grantStatus}`);
+          // Chromium automatically logs 4xx fetch responses as console.error; strip only that expected 409 log.
+          const idx = obs.consoleErrors.findIndex((m) => m.includes("409 (Conflict)"));
+          if (idx >= 0) obs.consoleErrors.splice(idx, 1);
+        } else {
+          assert.equal(grantStatus, 200, `grant_before_stop: admitted /api/grant expected 200, got ${grantStatus}`);
+        }
+
+        await assertClean(page, obs, `lendui interruptible stop (${order})`);
+        await ctx.close();
+      } finally {
+        await raceProc.stop();
+      }
+    }
   },
 );
 
 test(
-  "Pass 3 /open: CLS === 0 across ready/lang/copy/launching/opened/retry, identical panel geometry with invalid, 320px@200% zoom, reduced motion",
+  "Pass 3 /open: CLS === 0 and constant geometry across ready/lang/copy/launching/opened/retry/invalid at 1440px and 390px, 320px@200% zoom, reduced motion",
   { timeout: 60_000 },
   async () => {
     assert.ok(browser);
@@ -873,63 +1137,103 @@ test(
       "DS_OPEN_READY=",
     );
     try {
-      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      // S2-3: Verify full panel & CTA rectangles across ALL states & locales at BOTH 1440x900 and 390x844!
+      type Box = { x: number; y: number; width: number; height: number };
+      type Pair = { panel: Box; open: Box };
+      for (const vp of [
+        { width: 1440, height: 900 },
+        { width: 390, height: 844 },
+      ]) {
+        const vpCtx = await browser.newContext({ viewport: vp });
+        const vpPage: Page = await vpCtx.newPage();
+        const vpObs = await installPass3Observers(vpPage);
+
+        await vpPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+        await vpPage.waitForSelector("#ready:not([hidden])");
+        await vpPage.evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: () => Promise.resolve() },
+          });
+        });
+        await resetCLS(vpPage);
+
+        const snapRects = async (): Promise<Pair> =>
+          vpPage.evaluate(() => {
+            const docBox = (id: string) => {
+              const r = document.getElementById(id)!.getBoundingClientRect();
+              return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
+            };
+            return { panel: docBox("ready"), open: docBox("open") };
+          });
+        const assertSame = (label: string, base: Pair, cur: Pair) => {
+          assert.equal(Math.round(cur.panel.width), Math.round(base.panel.width), `${vp.width}x${vp.height} ${label}: panel width shifted (${cur.panel.width} vs ${base.panel.width})`);
+          assert.equal(Math.round(cur.panel.height), Math.round(base.panel.height), `${vp.width}x${vp.height} ${label}: panel height shifted (${cur.panel.height} vs ${base.panel.height})`);
+          assert.equal(Math.round(cur.open.x), Math.round(base.open.x), `${vp.width}x${vp.height} ${label}: #open x shifted (${cur.open.x} vs ${base.open.x})`);
+          assert.equal(Math.round(cur.open.y), Math.round(base.open.y), `${vp.width}x${vp.height} ${label}: #open y shifted (${cur.open.y} vs ${base.open.y})`);
+        };
+
+        const zhReady = await snapRects();
+
+        // 1. ZH -> EN ready
+        await vpPage.click("#lang-en");
+        assertSame("EN ready", zhReady, await snapRects());
+
+        // 2. Copy command in EN
+        await vpPage.click("#copy-cmd");
+        await vpPage.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "Copied");
+        assertSame("EN copied", zhReady, await snapRects());
+
+        // 3. Click #open -> launching state (stays on page in headless Chromium)
+        await vpPage.click("#open");
+        await vpPage.waitForSelector("#ready.is-launching");
+        assertSame("EN launching", zhReady, await snapRects());
+
+        // 4. Dispatch blur -> opened state
+        await vpPage.evaluate(() => window.dispatchEvent(new Event("blur")));
+        await vpPage.waitForSelector("#ready.is-opened");
+        assertSame("EN opened", zhReady, await snapRects());
+
+        // 5. Toggle back to ZH in opened state
+        await vpPage.click("#lang-zh");
+        assertSame("ZH opened", zhReady, await snapRects());
+
+        // 6. Verify W3C CLS === 0 across all state transitions (plus 0px panel/CTA rect checks above)!
+        const cls = await readCLS(vpPage, false);
+        assert.equal(
+          cls.total,
+          0,
+          `expected CLS === 0 on /open at ${vp.width}x${vp.height}, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
+        );
+
+        // 7. Invalid state preserves identical panel width and height!
+        await vpPage.goto(proc.ready, { waitUntil: "domcontentloaded" });
+        await vpPage.waitForSelector("#invalid:not([hidden])");
+        const invBox = (await vpPage.locator("#invalid").boundingBox())!;
+        assert.equal(Math.round(invBox.width), Math.round(zhReady.panel.width), `${vp.width}x${vp.height} invalid width (${invBox.width}) != ready (${zhReady.panel.width})`);
+        assert.equal(Math.round(invBox.height), Math.round(zhReady.panel.height), `${vp.width}x${vp.height} invalid height (${invBox.height}) != ready (${zhReady.panel.height})`);
+
+        await assertClean(vpPage, vpObs, `/open pass3 ${vp.width}x${vp.height}`);
+        await vpCtx.close();
+      }
+
+      // 320px at 200% text zoom + reduced motion check.
+      const ctx = await browser.newContext({ viewport: { width: 320, height: 568 } });
       const page = await ctx.newPage();
       const obs = await installPass3Observers(page);
-
       await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
       await page.waitForSelector("#ready:not([hidden])");
-      await page.evaluate(async () => {
-        const el = document.getElementById("ready");
-        if (el) await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {})));
-      });
-      await resetCLS(page);
-
-      const readyBox = (await page.locator("#ready").boundingBox())!;
-      const openBtnBefore = (await page.locator("#open").boundingBox())!;
-
-      // Toggle EN <-> ZH and click copy-cmd (mock resolved) -> zero CLS, #open Y invariant.
-      await page.evaluate(() => {
-        Object.defineProperty(navigator, "clipboard", {
-          configurable: true,
-          value: { writeText: () => Promise.resolve() },
-        });
-      });
-      await page.click("#lang-en");
-      await page.click("#copy-cmd");
-      await page.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "Copied");
-      await page.click("#lang-zh");
-      const openBtnAfter = (await page.locator("#open").boundingBox())!;
-      assert.equal(Math.round(openBtnAfter.y), Math.round(openBtnBefore.y), "/open #open CTA shifted during lang/copy");
-
-      // Check CLS === 0 across ready state interactions.
-      const cls = await readCLS(page, false);
-      assert.equal(cls.total, 0, `expected CLS === 0 on /open, got ${cls.total}: ${JSON.stringify(cls.entries)}`);
-
-      // Invalid state preserves identical card width and minimum height geometry.
-      await page.goto(proc.ready, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#invalid:not([hidden])");
-      const invBox = (await page.locator("#invalid").boundingBox())!;
-      assert.equal(Math.round(invBox.width), Math.round(readyBox.width), "/open invalid panel width differs from ready");
-      assert.ok(invBox.height >= 430, `/open invalid panel height ${invBox.height}px < reserved 27rem`);
-
-      // 320px at 200% text zoom: zero horizontal overflow.
-      await page.goto("about:blank");
-      await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#ready:not([hidden])");
-      await page.setViewportSize({ width: 320, height: 568 });
       await page.evaluate(() => {
         document.documentElement.style.fontSize = "32px";
       });
       const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       assert.equal(zoomOverflow, false, "/open overflowed horizontally at 320px 200% text zoom");
 
-      // prefers-reduced-motion disables spinner animation.
       await page.emulateMedia({ reducedMotion: "reduce" });
       const spinAnim = await page.evaluate(() => getComputedStyle(document.getElementById("spinner")!).animationName);
       assert.equal(spinAnim, "none", `expected /open #spinner animationName=none under reduced motion, got ${spinAnim}`);
 
-      await assertClean(page, obs, "/open pass3");
+      await assertClean(page, obs, "/open pass3 320px zoom");
       await ctx.close();
     } finally {
       await proc.stop();

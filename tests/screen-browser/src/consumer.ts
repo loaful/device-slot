@@ -1498,22 +1498,22 @@ class ScreenShell {
     }
 
     for (const btn of this.#keyButtons) {
-      const keycode = Number(btn.dataset.keycode);
       btn.addEventListener("click", () => {
-        if (consumer.hello()?.platform === "ios") {
-          if (keycode === AndroidKey.HOME) consumer.sendIOSButton("home");
-          else if (keycode === AndroidKey.VOLUME_UP) consumer.sendIOSButton("volume_up");
-          else if (keycode === AndroidKey.VOLUME_DOWN) consumer.sendIOSButton("volume_down");
-          else if (keycode === AndroidKey.POWER) consumer.sendIOSButton("lock");
+        const action = this.#resolveButtonAction(btn, consumer.hello());
+        if (!action) return;
+        if (action.kind === "ios_button") {
+          consumer.sendIOSButton(action.op);
+        } else if (action.kind === "back_or_screen_on") {
+          consumer.sendBackOrScreenOn();
         } else {
-          if (keycode === AndroidKey.BACK) consumer.sendBackOrScreenOn();
-          else consumer.sendKey(keycode, 0);
+          consumer.sendKey(action.keycode, 0);
         }
         this.#mount.focus({ preventScroll: true });
       });
     }
     byId<HTMLFormElement>("text-form").addEventListener("submit", (ev) => {
       ev.preventDefault();
+      if (!this.#supportsOp(consumer.hello(), "text")) return;
       const text = this.#textInput.value;
       if (text === "") return;
       if (consumer.sendText(text)) this.#textInput.value = "";
@@ -1536,13 +1536,64 @@ class ScreenShell {
     this.render();
   }
 
+  #supportsOp(hello: HelloMessage | null, op: string): boolean {
+    if (!hello || hello.rights === "view") return false;
+    if (Array.isArray(hello.input) && hello.input.length > 0) {
+      return hello.input.includes(op);
+    }
+    // Legacy/unspecified input list falls back to Android defaults only; iOS must advertise ops.
+    return hello.platform !== "ios";
+  }
+
+  #resolveButtonAction(
+    btn: HTMLButtonElement,
+    hello: HelloMessage | null,
+  ):
+    | { kind: "ios_button"; op: "home" | "lock" | "volume_up" | "volume_down" }
+    | { kind: "back_or_screen_on" }
+    | { kind: "key"; keycode: number }
+    | null {
+    const keycode = Number(btn.dataset.keycode);
+    if (hello?.platform === "ios") {
+      const iosOp = btn.dataset.iosOp ?? "";
+      if (
+        (iosOp === "home" || iosOp === "lock" || iosOp === "volume_up" || iosOp === "volume_down") &&
+        this.#supportsOp(hello, iosOp)
+      ) {
+        return { kind: "ios_button", op: iosOp };
+      }
+      return null;
+    }
+    const andOp = btn.dataset.androidOp ?? "key";
+    if (andOp === "back_or_screen_on") {
+      if (this.#supportsOp(hello, "back_or_screen_on")) {
+        return { kind: "back_or_screen_on" };
+      }
+      if (this.#supportsOp(hello, "key")) {
+        return { kind: "key", keycode };
+      }
+      return null;
+    }
+    if (this.#supportsOp(hello, andOp)) {
+      return { kind: "key", keycode };
+    }
+    return null;
+  }
+
   #onKey(ev: KeyboardEvent): void {
     if (ev.isComposing || !this.#consumer.canInput()) return;
+    const hello = this.#consumer.hello();
     const mapped = mapKeyboardEvent(ev);
     if (mapped.kind === "ignore") return;
+    if (mapped.kind === "key") {
+      if (!this.#supportsOp(hello, "key")) return;
+      ev.preventDefault();
+      this.#consumer.sendKey(mapped.keycode, mapped.metaState);
+      return;
+    }
+    if (!this.#supportsOp(hello, "text")) return;
     ev.preventDefault();
-    if (mapped.kind === "key") this.#consumer.sendKey(mapped.keycode, mapped.metaState);
-    else this.#consumer.sendText(mapped.text);
+    this.#consumer.sendText(mapped.text);
   }
 
   /** The API is gone for good: stop polling and drop the cached lease. */
@@ -1784,25 +1835,15 @@ class ScreenShell {
       if (this.#overlayDetail.textContent !== detail) this.#overlayDetail.textContent = detail;
     }
 
-    // Platform-adaptive hardware bar driven by Hello.platform and Hello.input list.
+    // Platform-adaptive hardware bar driven by the same advertised-op resolver as click/keyboard dispatch.
     const isIOS = hello?.platform === "ios";
-    const allowedOps = Array.isArray(hello?.input) && hello.input.length > 0 ? new Set(hello.input) : null;
     for (const btn of this.#keyButtons) {
       const kc = Number(btn.dataset.keycode);
-      if (isIOS) {
-        const iosOp = btn.dataset.iosOp ?? "";
-        const supported = iosOp !== "" && (!allowedOps || allowedOps.has(iosOp));
-        btn.hidden = !supported;
-        if (kc === AndroidKey.POWER) btn.title = "Lock";
-      } else {
-        const andOp = btn.dataset.androidOp ?? "key";
-        const supported =
-          !allowedOps ||
-          allowedOps.has(andOp) ||
-          (andOp === "back_or_screen_on" && allowedOps.has("key"));
-        btn.hidden = !supported;
-        if (kc === AndroidKey.POWER) btn.title = "Power";
-      }
+      // Before Hello arrives (waiting/connecting/booting), keep default Android buttons visible
+      // (disabled via #controls) so the rail has stable chrome without jumping on Hello.
+      const supported = hello === null ? true : this.#resolveButtonAction(btn, hello) !== null;
+      btn.hidden = !supported;
+      if (kc === AndroidKey.POWER) btn.title = isIOS ? "Lock" : "Power";
     }
     if (this.#powerKeyLabel) {
       this.#powerKeyLabel.textContent = isIOS ? "Lock" : "Power";
@@ -1819,7 +1860,7 @@ class ScreenShell {
       );
       this.#hwGroup.hidden = !anyHw;
     }
-    const textAllowed = !allowedOps || allowedOps.has("text");
+    const textAllowed = hello === null ? true : this.#supportsOp(hello, "text");
     if (this.#textGroup) {
       this.#textGroup.hidden = !textAllowed;
       this.#textGroup.dataset.drawerOpen = this.#iosDrawerOpen ? "true" : "false";

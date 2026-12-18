@@ -1373,6 +1373,28 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 		s.markEndedObserved()
 		return
 	}
+	if s.phase == PhasePending {
+		// Pre-admission Stop (e.g., owner clicked Stop while a Grant request
+		// was still in flight): serialize under the same phase lock as Grant
+		// so at most one terminal action is ever delivered per offer and any
+		// late Grant arriving afterwards is rejected with 409 Conflict.
+		s.phase = PhaseEnded
+		s.stopIdleTimerLocked()
+		s.terminalCause = "cancelled"
+		s.terminalDetail = "stopped before grant admission"
+		s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
+		s.broadcastLocked()
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+
+		select {
+		case s.decisionCh <- Decision{Selection: lend.ConsentSelection{Action: lend.ActionCancel}}:
+		default:
+		}
+		writeJSON(w, http.StatusOK, snap)
+		s.markEndedObserved()
+		return
+	}
 	if s.phase != PhaseActive && s.phase != PhaseGranting {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict, "no active lend to stop")

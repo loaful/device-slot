@@ -1454,6 +1454,19 @@
       setButtonVisual("btn-grant", "label-grant", "spin-grant", grantText, granting);
     }
     const stopping = busyAction === "stop";
+    const btnStopPending = byId("btn-stop-pending");
+    if (btnStopPending) {
+      const showPendingStop = currentState !== null && currentState.phase === "pending" && (busyAction === "grant" || busyAction === "stop");
+      btnStopPending.hidden = !showPendingStop;
+      btnStopPending.disabled = !showPendingStop || stopping;
+      setButtonVisual(
+        "btn-stop-pending",
+        "label-stop-pending",
+        "spin-stop-pending",
+        stopping ? c.btnStopping : c.btnStopGranting,
+        stopping
+      );
+    }
     const btnStopGranting = byId("btn-stop-granting");
     if (btnStopGranting) {
       btnStopGranting.disabled = stopping;
@@ -2423,11 +2436,11 @@
           ttl_sec: currentState.effective_ttl_sec,
           keep_awake: Boolean(kaInput && kaInput.checked)
         }).then((st) => {
-          if (busyAction === "stop") return;
+          if (busyAction === "stop" || currentState && currentState.phase === "ended") return;
           if (busyAction === "grant") busyAction = "";
           renderState(st, true);
         }).catch((err) => {
-          if (busyAction === "stop") return;
+          if (busyAction === "stop" || currentState && currentState.phase === "ended") return;
           if (err && err.state && err.state.phase === "ended") {
             if (busyAction === "grant") busyAction = "";
             renderState(err.state, true);
@@ -2478,13 +2491,23 @@
         if (busyAction === "stop") busyAction = "";
         if (err && err.state) {
           if (err.state.phase !== "ended") {
-            activeErrorState = { kind: "raw", msg: err.message };
-            renderActiveErrors();
+            if (err.state.phase === "pending") {
+              actionErrorMsg = err.message;
+              renderPendingErrors();
+            } else {
+              activeErrorState = { kind: "raw", msg: err.message };
+              renderActiveErrors();
+            }
           }
           renderState(err.state, true);
         } else {
-          activeErrorState = { kind: "raw", msg: err.message };
-          renderActiveErrors();
+          if (currentState && currentState.phase === "pending") {
+            actionErrorMsg = err.message;
+            renderPendingErrors();
+          } else {
+            activeErrorState = { kind: "raw", msg: err.message };
+            renderActiveErrors();
+          }
           syncInteractionLocks();
         }
       });
@@ -2493,6 +2516,8 @@
     if (btnStop) btnStop.addEventListener("click", doStop);
     const btnStopGranting = byId("btn-stop-granting");
     if (btnStopGranting) btnStopGranting.addEventListener("click", doStop);
+    const btnStopPending = byId("btn-stop-pending");
+    if (btnStopPending) btnStopPending.addEventListener("click", doStop);
   }
   function boot() {
     applyStaticTranslations();
