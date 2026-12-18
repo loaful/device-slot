@@ -11,7 +11,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
-// Client speaks `device-slot-screen/1` over a local per-lease `screen.sock`.
+// Client speaks `device-slot-screen/2` over a local per-lease `screen.sock`.
 type Client struct {
 	conn    net.Conn
 	genMu   sync.Mutex
@@ -63,14 +63,10 @@ func Dial(ctx context.Context, sockPath string) (*Client, error) {
 		_ = conn.Close()
 		return nil, envelope.New(envelope.CodeInternal, "expected screen hello record, got type 0x%02x", rec.Type)
 	}
-	var hello HelloMessage
-	if err := DecodeJSONRecord(rec.Body, &hello); err != nil {
+	hello, derr := DecodeHelloRecord(rec.Body)
+	if derr != nil {
 		_ = conn.Close()
-		return nil, envelope.New(envelope.CodeInternal, "decode screen hello: %v", err)
-	}
-	if hello.Protocol != WireProtocol {
-		_ = conn.Close()
-		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "unsupported screen protocol %q (want %q)", hello.Protocol, WireProtocol)
+		return nil, envelope.New(envelope.CodeCapabilityUnsupported, "invalid or unsupported screen hello: %v", derr)
 	}
 	return &Client{
 		conn:  conn,
@@ -150,8 +146,7 @@ func (c *Client) SendInput(ctx context.Context, msg InputMessage) (AckMessage, e
 		}
 		switch rec.Type {
 		case RecordHello:
-			var h HelloMessage
-			if DecodeJSONRecord(rec.Body, &h) == nil {
+			if h, herr := DecodeHelloRecord(rec.Body); herr == nil {
 				c.noteHello(h)
 			}
 		case RecordAck:
@@ -201,8 +196,7 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 			return 0, envelope.New(envelope.CodeInternal, "read screen echo ack: %v", rerr)
 		}
 		if rec.Type == RecordHello {
-			var h HelloMessage
-			if DecodeJSONRecord(rec.Body, &h) == nil {
+			if h, herr := DecodeHelloRecord(rec.Body); herr == nil {
 				c.noteHello(h)
 			}
 		} else if rec.Type == RecordAck {
@@ -225,8 +219,11 @@ func (c *Client) Echo(ctx context.Context, nonce uint64) (time.Duration, error) 
 	}
 }
 
-// ShotResult holds the raw Annex-B current-epoch GOP returned by Client.Shot.
+// ShotResult holds the captured current-epoch video bytes returned by
+// Client.Shot: Annex-B H.264 GOP when Codec == "h264", or a single complete
+// JPEG frame when Codec == "mjpeg".
 type ShotResult struct {
+	Codec        string
 	Epoch        uint32
 	Seq          uint64
 	Width        uint32
@@ -236,9 +233,9 @@ type ShotResult struct {
 	AnnexB       []byte
 }
 
-// Shot requests the current-epoch cached config+GOP (or forces a fresh epoch
-// when fresh is true) and returns the contiguous Annex-B bitstream along with
-// the last observed frame's seq and capture age.
+// Shot requests the current-epoch cached config+GOP (for h264) or latest JPEG
+// frame (for mjpeg), forcing a fresh epoch when fresh is true, and returns the
+// payload along with the last observed frame's seq and capture age.
 func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 	c.writeMu.Lock()
 	if dl, ok := ctx.Deadline(); ok {
@@ -255,6 +252,7 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 	var (
 		buf bytes.Buffer
 		res = ShotResult{
+			Codec:  h0.Codec,
 			Epoch:  h0.Epoch,
 			Width:  h0.Width,
 			Height: h0.Height,
@@ -267,8 +265,8 @@ func (c *Client) Shot(ctx context.Context, fresh bool) (ShotResult, error) {
 		}
 		switch rec.Type {
 		case RecordHello:
-			var h HelloMessage
-			if derr := DecodeJSONRecord(rec.Body, &h); derr == nil {
+			if h, derr := DecodeHelloRecord(rec.Body); derr == nil {
+				res.Codec = h.Codec
 				res.Epoch = h.Epoch
 				res.Width = h.Width
 				res.Height = h.Height
@@ -316,8 +314,8 @@ type WatchStats struct {
 	LastSeq uint64 `json:"last_seq"`
 }
 
-// Watch streams the screen session to out in either framed `device-slot-screen/1`
-// wire format (rawH264=false) or raw Annex-B H.264 (rawH264=true), returning
+// Watch streams the screen session to out in either framed `device-slot-screen/2`
+// wire format (rawH264=false) or raw video payload (rawH264=true), returning
 // its consumed watermark every 2 frames or within 40 ms. Stops after maxFrames (>0),
 // ctx cancellation, or server RecordEnd.
 func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFrames int) (WatchStats, error) {
@@ -396,8 +394,7 @@ func (c *Client) Watch(ctx context.Context, out io.Writer, rawH264 bool, maxFram
 		}
 		switch rec.Type {
 		case RecordHello:
-			var h HelloMessage
-			if DecodeJSONRecord(rec.Body, &h) == nil {
+			if h, herr := DecodeHelloRecord(rec.Body); herr == nil {
 				if h.StreamGen != c.streamGen() {
 					water.Reset() // a new generation counts its seqs afresh
 				}

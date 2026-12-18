@@ -24,7 +24,7 @@ import (
 )
 
 // fakeScreenSock is a hermetic AF_UNIX screen.sock speaking just enough
-// device-slot-screen/1: a hello with the configured rights, echo acks for
+// device-slot-screen/2: a hello with the configured rights, echo acks for
 // control records, and ok acks for input records (which it records).
 type fakeScreenSock struct {
 	path   string
@@ -84,7 +84,9 @@ func writeRecord(w io.Writer, typ byte, v any) error {
 func (f *fakeScreenSock) serve(c net.Conn) {
 	defer c.Close()
 	if err := writeRecord(c, recordHello, map[string]any{
-		"protocol": "device-slot-screen/1", "rights": f.rights, "codec": "h264",
+		"protocol": "device-slot-screen/2", "rights": f.rights, "codec": "h264",
+		"platform": "android", "device_kind": "physical",
+		"input": []string{"touch", "key", "text", "scroll", "back_or_screen_on"},
 		"epoch": 1, "width": 320, "height": 240,
 	}); err != nil {
 		return

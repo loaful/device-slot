@@ -4,16 +4,17 @@
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
     "tests/screen-browser/package.json": "0e4446df8044e77e82937edadb8000f274a2354d51c5a21b42c9262ed7f82400",
     "tests/screen-browser/scripts/build-embed.mjs": "86beb092edd83f8a550adebc32db44c0763c891fe97905a35c51048c31f56c3c",
-    "tests/screen-browser/src/consumer.ts": "0f5308998903fc7db8458a6d614e7ae6611e1bd19203affaee3fe8cd71b0e65a",
+    "tests/screen-browser/src/consumer.ts": "3cf4b230e6e257a75778f4b90eab32f234a9ed4f8a0b2bc648e721eab9f2f7d3",
     "tests/screen-browser/src/decoder.ts": "2bd92fd915209f43ca849e0f47182864bc23c4671f8c195d9034a4dfd1a7aae1",
+    "tests/screen-browser/src/mjpeg_decoder.ts": "87a31687137e22c6ae13d6323ec4b92f449e8740cc4ad49a3104f2839f56bb82",
     "tests/screen-browser/src/shell.ts": "5aa83d97a65a9c886ec117618385596b740cc9281440da673e23e72bb107a431",
     "tests/screen-browser/src/ui/app.css": "0e6057743fcdc6eacb0c2490668dffc5534904e35ddbb0e56758c9cb6931487c",
     "tests/screen-browser/src/ui/index.html": "aa20d3b49ec248b5eba926fc29b7f99bdcfeaa36500920c30577372d26225b88",
-    "tests/screen-browser/src/wire.ts": "5f649634796cabb61de287a7afb28dcba3f5f013081bbfacf360bffa87821fc7"
+    "tests/screen-browser/src/wire.ts": "16127022e830f47796dbdf9b679100e10353657d4f8af5056d746a1f9575a5d1"
   },
   "outputs": {
     "internal/screenui/assets/app.css": "0e6057743fcdc6eacb0c2490668dffc5534904e35ddbb0e56758c9cb6931487c",
-    "internal/screenui/assets/app.js": "fc2d229623e038fe2699518211347a3cc8b91b6806130e16785f4233ea60a31b",
+    "internal/screenui/assets/app.js": "89e0d592ede82bc4485940e8f29e5d75652fd869985370bf4e66382274a78b6c",
     "internal/screenui/assets/index.html": "aa20d3b49ec248b5eba926fc29b7f99bdcfeaa36500920c30577372d26225b88"
   }
 }

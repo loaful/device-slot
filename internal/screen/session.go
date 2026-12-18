@@ -706,10 +706,17 @@ func randomSCID() (uint32, error) {
 }
 
 func (s *Session) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
+	kind := DeviceKindPhysical
+	if s.bridge != nil && strings.HasPrefix(s.bridge.LeaseInfo().Serial, "emulator-") {
+		kind = DeviceKindEmulator
+	}
 	return HelloMessage{
 		Protocol:       WireProtocol,
 		Rights:         s.rights,
-		Codec:          "h264",
+		Codec:          CodecH264,
+		Platform:       PlatformAndroid,
+		DeviceKind:     kind,
+		Input:          AndroidInputOps(),
 		Epoch:          epoch,
 		Width:          w,
 		Height:         h,

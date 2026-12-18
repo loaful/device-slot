@@ -130,13 +130,15 @@ func TestWireConformanceValidVectors(t *testing.T) {
 				var want HelloMessage
 				got, err := DecodeHelloRecord(raw.Body)
 				if err != nil {
-					t.Fatalf("DecodeJSONRecord(hello): %v", err)
+					t.Fatalf("DecodeHelloRecord: %v", err)
 				}
 				if err := DecodeJSONRecord(tc.Payload, &want); err != nil {
 					t.Fatalf("decode vector payload: %v", err)
 				}
-				if got != want {
-					t.Fatalf("hello mismatch:\n got: %+v\nwant: %+v", got, want)
+				gotJSON, _ := json.Marshal(got)
+				wantJSON, _ := json.Marshal(want)
+				if !bytes.Equal(gotJSON, wantJSON) {
+					t.Fatalf("hello mismatch:\n got: %s\nwant: %s", gotJSON, wantJSON)
 				}
 				if err := WriteJSONRecord(&reencoded, RecordHello, got); err != nil {
 					t.Fatalf("WriteJSONRecord(hello): %v", err)

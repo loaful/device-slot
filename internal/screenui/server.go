@@ -4,7 +4,7 @@
 //
 // It is imported exclusively by internal/cli (enforced by internal/archtest),
 // binds only literal tcp4 127.0.0.1:0, never imports ADB, tunnel, or screen
-// session packages (it speaks only the device-slot-screen/1 record framing),
+// session packages (it speaks only the device-slot-screen/2 record framing),
 // never sets cookies or CORS headers, enforces exact Host on every request,
 // exchanges a single-use 256-bit #boot= fragment for a session token kept in
 // tab-scoped sessionStorage for same-tab reload recovery (POST-only JSON with
@@ -50,7 +50,7 @@ var embeddedAppCSS []byte
 
 const (
 	// WSSubprotocol is the only WebSocket subprotocol the bridge negotiates.
-	WSSubprotocol = "device-slot-screen.v1"
+	WSSubprotocol = "device-slot-screen.v2"
 	// wsAuthPrefix prefixes the session token offered as a second subprotocol,
 	// since browsers cannot set headers on a WebSocket upgrade.
 	wsAuthPrefix = "auth."
@@ -61,7 +61,7 @@ const (
 	maxActiveStreams  = 4
 	tokenRandomBytes  = 32 // 256-bit random tokens
 
-	// device-slot-screen/1 framing (docs/screen-wire.md §2).
+	// device-slot-screen/2 framing (v1.0.0 spec §6).
 	recordHello   byte = 0x01
 	recordInput   byte = 0x03
 	recordAck     byte = 0x04
@@ -798,10 +798,11 @@ func (st *bridgeStream) hostToBrowser(ctx context.Context) {
 		}
 		if msg[4] == recordHello {
 			var hello struct {
-				Rights string `json:"rights"`
+				Protocol string `json:"protocol"`
+				Rights   string `json:"rights"`
 			}
 			allow := false
-			if json.Unmarshal(msg[5:], &hello) == nil {
+			if json.Unmarshal(msg[5:], &hello) == nil && hello.Protocol == "device-slot-screen/2" {
 				allow = hello.Rights == "interact" || hello.Rights == "debug"
 			}
 			st.allowInput.Store(allow)

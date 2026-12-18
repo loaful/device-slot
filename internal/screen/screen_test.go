@@ -1624,7 +1624,8 @@ func TestWatchEndFlushAndUnexpectedEOF(t *testing.T) {
 	defer c1.Close()
 	go func() {
 		_ = WriteJSONRecord(c2, RecordHello, HelloMessage{
-			Protocol: WireProtocol, Codec: "h264", Epoch: 1, Width: 1080, Height: 2400, Rights: RightsView,
+			Protocol: WireProtocol, Codec: CodecH264, Platform: PlatformAndroid, DeviceKind: DeviceKindPhysical,
+			Input: AndroidInputOps(), Epoch: 1, Width: 1080, Height: 2400, Rights: RightsView,
 		})
 		// Reply to echo RTT probe, then consume stream subscribe + credit and close abruptly.
 		for range 3 {
@@ -1643,7 +1644,7 @@ func TestWatchEndFlushAndUnexpectedEOF(t *testing.T) {
 	if err != nil || rec.Type != RecordHello {
 		t.Fatalf("read hello: %v", err)
 	}
-	rawCl := &Client{conn: c1, hello: HelloMessage{Protocol: WireProtocol, Codec: "h264", Epoch: 1, Width: 1080, Height: 2400}, pacer: NewCreditPacer(time.Now)}
+	rawCl := &Client{conn: c1, hello: HelloMessage{Protocol: WireProtocol, Codec: CodecH264, Platform: PlatformAndroid, DeviceKind: DeviceKindPhysical, Epoch: 1, Width: 1080, Height: 2400}, pacer: NewCreditPacer(time.Now)}
 	var out bytes.Buffer
 	if _, err := rawCl.Watch(context.Background(), &out, true, 0); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
 		t.Fatalf("expected CodeSlotOffline on unexpected EOF, got %v", err)

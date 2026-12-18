@@ -1,13 +1,13 @@
 /**
- * Pure TypeScript codec for the `device-slot-screen/1` wire protocol.
+ * Pure TypeScript codec for the `device-slot-screen/2` wire protocol.
  *
  * Works identically in Node.js and browsers (no Node built-ins).
- * Mirrors `internal/screen/wire.go` and `docs/screen-wire.md`.
+ * Mirrors `internal/screen/wire.go` and v1.0.0 spec §6.
  * Preserves full 64-bit integer precision (`bigint`) for all uint64/int64 wire
  * fields (`seq`, `ptsUs`, `id`, `credit_seq`, `nonce`, `echo_nonce`, `pointer_id`).
  */
 
-export const WIRE_PROTOCOL = "device-slot-screen/1" as const;
+export const WIRE_PROTOCOL = "device-slot-screen/2" as const;
 
 export const RecordType = {
   Hello: 0x01,
@@ -33,6 +33,28 @@ export const MAX_STANDALONE_CREDITS_PER_SECOND = 4;
 export const STANDALONE_CREDIT_INTERVAL_MS = 1000 / MAX_STANDALONE_CREDITS_PER_SECOND; // 250 ms
 
 export type ScreenRights = "view" | "interact" | "debug";
+export type ScreenCodec = "h264" | "mjpeg";
+export type ScreenPlatform = "android" | "ios";
+export type ScreenDeviceKind = "physical" | "emulator" | "simulator";
+
+export const SCREEN_RIGHTS = new Set<string>(["view", "interact", "debug"]);
+export const SCREEN_CODECS = new Set<string>(["h264", "mjpeg"]);
+export const SCREEN_PLATFORMS = new Set<string>(["android", "ios"]);
+export const SCREEN_DEVICE_KINDS = new Set<string>(["physical", "emulator", "simulator"]);
+export const SCREEN_INPUT_OPS = new Set<string>([
+  "touch",
+  "key",
+  "text",
+  "scroll",
+  "back_or_screen_on",
+  "tap",
+  "swipe",
+  "long_press",
+  "home",
+  "volume_up",
+  "volume_down",
+  "lock",
+]);
 
 export type Uint64Input = bigint | number;
 export type Int64Input = bigint | number;
@@ -52,7 +74,10 @@ const SIGNED_INT_RE = /^-?(?:0|[1-9][0-9]*)$/;
 export interface HelloMessage {
   protocol: string;
   rights: ScreenRights | string;
-  codec: string;
+  codec: ScreenCodec | string;
+  platform: ScreenPlatform | string;
+  device_kind: ScreenDeviceKind | string;
+  input?: string[];
   epoch: number;
   width: number;
   height: number;
@@ -163,12 +188,14 @@ export interface ControlMessageInput {
 }
 
 export const StatusState = {
+  Booting: "booting",
   Switching: "switching",
   Reconnecting: "reconnecting",
   Live: "live",
 } as const;
 
-export const STATUS_STATES = new Set<string>(["switching", "reconnecting", "live"]);
+export const STATUS_STATES = new Set<string>(["booting", "switching", "reconnecting", "live"]);
+export const BOOT_PHASES = new Set<string>(["starting", "booting", "migration", "ready", "failed"]);
 export const STATUS_PATHS = new Set<string>(["", "direct_lan", "direct_p2p", "turn_udp", "relay"]);
 export const STATUS_REASONS = new Set<string>([
   "",
@@ -180,9 +207,10 @@ export const STATUS_REASONS = new Set<string>([
   "recovered",
 ]);
 
-/** Transient carrier status (record 0x07): never an error, never an End. */
+/** Transient carrier/boot status (record 0x07): never an error, never an End. */
 export interface StatusMessage {
-  state: "switching" | "reconnecting" | "live" | string;
+  state: "booting" | "switching" | "reconnecting" | "live" | string;
+  boot_phase?: string;
   path?: string;
   rtt_ms?: number;
   reason?: string;
@@ -369,6 +397,9 @@ const HELLO_FIELDS = new Set([
   "protocol",
   "rights",
   "codec",
+  "platform",
+  "device_kind",
+  "input",
   "epoch",
   "width",
   "height",
@@ -415,7 +446,7 @@ const ACK_FIELDS = new Set([
 
 const CONTROL_FIELDS = new Set(["op", "fresh", "seq", "nonce", "rtt_ms", "stream_gen"]);
 
-const STATUS_FIELDS = new Set(["state", "path", "rtt_ms", "reason"]);
+const STATUS_FIELDS = new Set(["state", "boot_phase", "path", "rtt_ms", "reason"]);
 
 const STREAM_GEN_RE = /^[1-9][0-9]{0,19}$/;
 const MAX_STREAM_GEN = 0xffffffffffffffffn;
@@ -568,7 +599,9 @@ function parseStrictJSONObject(
  * Serializes a flat wire record object to UTF-8 JSON bytes, writing `bigint`
  * values as lossless unquoted JSON integers while preserving exact key order.
  */
-function encodeFlatJSONObject(entries: Array<[string, string | number | boolean | bigint]>): Uint8Array {
+function encodeFlatJSONObject(
+  entries: Array<[string, string | number | boolean | bigint | string[]]>,
+): Uint8Array {
   const parts: string[] = [];
   for (const [key, val] of entries) {
     const encodedVal = typeof val === "bigint" ? val.toString(10) : JSON.stringify(val);
@@ -698,16 +731,69 @@ function asBoolean(v: unknown, field: string, optional = false): boolean | undef
   return v;
 }
 
+function asInputOps(v: unknown): string[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) {
+    throw new WireError(`field "input" must be an array of strings`);
+  }
+  if (v.length > 16) {
+    throw new WireError(`field "input" exceeds cap (${v.length})`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string" || !SCREEN_INPUT_OPS.has(item)) {
+      throw new WireError(`unsupported screen input op "${String(item)}"`);
+    }
+    if (seen.has(item)) {
+      throw new WireError(`duplicate screen input op "${item}"`);
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateHelloFields(msg: HelloMessage): void {
+  if (msg.protocol !== WIRE_PROTOCOL) {
+    throw new WireError(`unsupported screen protocol "${msg.protocol}" (want "${WIRE_PROTOCOL}")`);
+  }
+  if (!SCREEN_RIGHTS.has(msg.rights)) {
+    throw new WireError(`invalid screen rights "${msg.rights}"`);
+  }
+  if (!SCREEN_CODECS.has(msg.codec)) {
+    throw new WireError(`unsupported screen codec "${msg.codec}"`);
+  }
+  if (!SCREEN_PLATFORMS.has(msg.platform)) {
+    throw new WireError(`unsupported screen platform "${msg.platform}"`);
+  }
+  if (!SCREEN_DEVICE_KINDS.has(msg.device_kind)) {
+    throw new WireError(`unsupported screen device_kind "${msg.device_kind}"`);
+  }
+  if (!Number.isInteger(msg.epoch) || msg.epoch < 1 || msg.epoch > MAX_UINT32) {
+    throw new WireError(`screen hello epoch must be >= 1 (got ${String(msg.epoch)})`);
+  }
+  if (msg.input !== undefined) {
+    asInputOps(msg.input);
+  }
+}
+
 export function decodeHelloBody(body: Uint8Array): HelloMessage {
   const obj = parseStrictJSONObject(body, HELLO_FIELDS, "hello");
   const out: HelloMessage = {
     protocol: asString(obj.protocol, "protocol")!,
     rights: asString(obj.rights, "rights")!,
     codec: asString(obj.codec, "codec")!,
+    platform: asString(obj.platform, "platform")!,
+    device_kind: asString(obj.device_kind, "device_kind")!,
     epoch: asUint(obj.epoch, MAX_UINT32, "epoch")!,
     width: asUint(obj.width, MAX_UINT32, "width")!,
     height: asUint(obj.height, MAX_UINT32, "height")!,
   };
+  const input = asInputOps(obj.input);
+  if (input !== undefined) {
+    out.input = input;
+  }
   const devName = asString(obj.device_name, "device_name", true);
   if (devName !== undefined && devName !== "") {
     out.device_name = devName;
@@ -718,18 +804,27 @@ export function decodeHelloBody(body: Uint8Array): HelloMessage {
   }
   const gen = asStreamGen(obj.stream_gen);
   if (gen !== undefined) out.stream_gen = gen;
+  validateHelloFields(out);
   return out;
 }
 
 export function encodeHelloRecord(msg: HelloMessage): Uint8Array {
-  const entries: Array<[string, string | number | boolean | bigint]> = [
+  validateHelloFields(msg);
+  const entries: Array<[string, string | number | boolean | bigint | string[]]> = [
     ["protocol", msg.protocol],
     ["rights", msg.rights],
     ["codec", msg.codec],
+    ["platform", msg.platform],
+    ["device_kind", msg.device_kind],
+  ];
+  if (msg.input && msg.input.length > 0) {
+    entries.push(["input", msg.input]);
+  }
+  entries.push(
     ["epoch", checkUint(msg.epoch, MAX_UINT32, "epoch")],
     ["width", checkUint(msg.width, MAX_UINT32, "width")],
     ["height", checkUint(msg.height, MAX_UINT32, "height")],
-  ];
+  );
   if (msg.device_name) {
     entries.push(["device_name", msg.device_name]);
   }
@@ -745,8 +840,12 @@ export function decodeVideoBody(body: Uint8Array): VideoFrame {
     throw new WireError(`short video record body (${body.byteLength} bytes)`);
   }
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const epoch = dv.getUint32(0, false);
+  if (epoch < 1) {
+    throw new WireError(`video record epoch must be >= 1`);
+  }
   return {
-    epoch: dv.getUint32(0, false),
+    epoch,
     seq: dv.getBigUint64(4, false),
     ptsUs: dv.getBigUint64(12, false),
     flags: dv.getUint8(20),
@@ -756,6 +855,9 @@ export function decodeVideoBody(body: Uint8Array): VideoFrame {
 }
 
 export function encodeVideoRecord(frame: VideoFrame): Uint8Array {
+  if (!Number.isInteger(frame.epoch) || frame.epoch < 1 || frame.epoch > MAX_UINT32) {
+    throw new WireError(`video record epoch must be >= 1 (got ${String(frame.epoch)})`);
+  }
   const body = new Uint8Array(VIDEO_HEADER_BYTES + frame.annexb.byteLength);
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
   dv.setUint32(0, checkUint(frame.epoch, MAX_UINT32, "epoch"), false);
@@ -952,6 +1054,13 @@ export function decodeStatusBody(body: Uint8Array): StatusMessage {
     throw new WireError(`unknown status state "${state}"`);
   }
   const out: StatusMessage = { state };
+  const bootPhase = asString(obj.boot_phase, "boot_phase", true);
+  if (bootPhase !== undefined && bootPhase !== "") {
+    if (state !== StatusState.Booting || !BOOT_PHASES.has(bootPhase)) {
+      throw new WireError(`invalid status boot_phase "${bootPhase}" for state "${state}"`);
+    }
+    out.boot_phase = bootPhase;
+  }
   const path = asString(obj.path, "path", true);
   if (path !== undefined && !STATUS_PATHS.has(path)) {
     throw new WireError(`unknown status path "${path}"`);
@@ -970,6 +1079,12 @@ export function decodeStatusBody(body: Uint8Array): StatusMessage {
 export function encodeStatusRecord(msg: StatusMessage): Uint8Array {
   if (!STATUS_STATES.has(msg.state)) throw new WireError(`unknown status state "${msg.state}"`);
   const entries: Array<[string, string | number | boolean | bigint]> = [["state", msg.state]];
+  if (msg.boot_phase) {
+    if (msg.state !== StatusState.Booting || !BOOT_PHASES.has(msg.boot_phase)) {
+      throw new WireError(`invalid status boot_phase "${msg.boot_phase}" for state "${msg.state}"`);
+    }
+    entries.push(["boot_phase", msg.boot_phase]);
+  }
   if (msg.path) {
     if (!STATUS_PATHS.has(msg.path)) throw new WireError(`unknown status path "${msg.path}"`);
     entries.push(["path", msg.path]);

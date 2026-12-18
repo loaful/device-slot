@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MAX_DECODE_PENDING, ScreenDecoder } from "../src/decoder.js";
+import { MJPEGDecoder } from "../src/mjpeg_decoder.js";
 import { FlagVideoConfig, FlagVideoKeyFrame, type VideoFrame as WireVideoFrame } from "../src/wire.js";
 
 // A VideoDecoder test double that accepts chunks and withholds every output
@@ -89,4 +90,97 @@ test("a stuck decoder holds <= 2 chunks, a recovery IDR resets it, and the water
     g.VideoDecoder = saved.VideoDecoder;
     g.EncodedVideoChunk = saved.EncodedVideoChunk;
   }
+});
+
+test("MJPEGDecoder caps in-flight decodes at 1, keeps 1 latest-pending slot, closes every bitmap in finally, and drops stale epochs", async () => {
+  const pendingResolves: Array<(bm: ImageBitmap) => void> = [];
+  let closedCount = 0;
+  let drawnCount = 0;
+  const consumed: bigint[] = [];
+  const errors: string[] = [];
+
+  const fakeBitmap = (w: number, h: number): ImageBitmap =>
+    ({
+      width: w,
+      height: h,
+      close() {
+        closedCount++;
+      },
+    }) as unknown as ImageBitmap;
+
+  const dec = new MJPEGDecoder(
+    {
+      setSize() {},
+      drawBitmap() {
+        drawnCount++;
+      },
+    },
+    1,
+    {
+      onConsumed: (s) => consumed.push(s),
+      onDrawn() {},
+      onError: (m) => errors.push(m),
+    },
+    () =>
+      new Promise<ImageBitmap>((resolve) => {
+        pendingResolves.push(resolve);
+      }),
+  );
+
+  const jpegFrame = (epoch: number, seq: number, flags = FlagVideoKeyFrame): WireVideoFrame => ({
+    epoch,
+    seq: BigInt(seq),
+    ptsUs: BigInt(seq) * 33_000n,
+    flags,
+    captureAgeMs: 5,
+    annexb: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]),
+  });
+
+  // Feed 4 frames back-to-back while decode #1 is in flight:
+  // #1 starts decoding, #2 enters pending, #3 replaces #2, #4 replaces #3!
+  dec.feed(jpegFrame(1, 1));
+  dec.feed(jpegFrame(1, 2));
+  dec.feed(jpegFrame(1, 3));
+  dec.feed(jpegFrame(1, 4));
+
+  assert.equal(dec.inFlight, 1);
+  assert.equal(dec.maxInFlight, 1);
+  assert.equal(pendingResolves.length, 1, "at most 1 createImageBitmap may be in flight");
+  assert.equal(dec.framesDropped, 2, "frames 2 and 3 should have been overwritten by latest-pending");
+
+  // Resolve decode #1 -> draws #1, closes bitmap, immediately kicks off decode #4.
+  pendingResolves.shift()!(fakeBitmap(402, 874));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(drawnCount, 1);
+  assert.equal(closedCount, 1);
+  assert.equal(dec.bitmapsClosed, 1);
+  assert.equal(pendingResolves.length, 1);
+  assert.equal(dec.maxInFlight, 1);
+
+  // Advance geometry epoch to 2 while decode #4 (epoch 1) is still in flight:
+  // its bitmap MUST still be closed in finally and NOT drawn!
+  dec.setEpoch(2);
+  pendingResolves.shift()!(fakeBitmap(402, 874));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(drawnCount, 1, "stale-epoch bitmap must not be drawn");
+  assert.equal(closedCount, 2, "stale-epoch bitmap must still be closed in finally");
+  assert.equal(dec.bitmapsClosed, 2);
+  assert.ok(dec.staleDropped >= 1);
+
+  // Config-flagged MJPEG record and stale epoch 1 frame are both rejected.
+  dec.feed(jpegFrame(2, 5, FlagVideoConfig));
+  dec.feed(jpegFrame(1, 6));
+  assert.equal(pendingResolves.length, 0);
+
+  // Valid epoch 2 frame decodes and draws cleanly.
+  dec.feed(jpegFrame(2, 7));
+  assert.equal(pendingResolves.length, 1);
+  pendingResolves.shift()!(fakeBitmap(874, 402));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(drawnCount, 2);
+  assert.equal(closedCount, 3);
+  assert.equal(dec.bitmapsClosed, 3);
+  assert.equal(consumed.at(-1), 7n);
+  assert.deepEqual(errors, []);
+  dec.dispose();
 });

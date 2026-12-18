@@ -429,8 +429,7 @@ func runProxyLocalWriter(p *RemoteProxy, l *proxyLocal, ctx context.Context, can
 					signalProxyQueue(p.creditKick)
 				}
 			case RecordHello:
-				var h HelloMessage
-				if DecodeJSONRecord(r.Body, &h) == nil {
+				if h, derr := DecodeHelloRecord(r.Body); derr == nil {
 					g, _ := ParseStreamGen(h.StreamGen)
 					l.mu.Lock()
 					l.epoch, l.gen = h.Epoch, g
@@ -603,8 +602,11 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(end.Code, "%s", end.Message), terminal: terminalScreenCode(end.Code)}
 	}
 	gen, genOK := uint64(0), false
-	if rec.Type == RecordHello && DecodeJSONRecord(rec.Body, &hello) == nil && hello.Protocol == WireProtocol {
-		gen, genOK = ParseStreamGen(hello.StreamGen)
+	if rec.Type == RecordHello {
+		if dh, derr := DecodeHelloRecord(rec.Body); derr == nil {
+			hello = dh
+			gen, genOK = ParseStreamGen(hello.StreamGen)
+		}
 	}
 	if !genOK {
 		_ = lane.Close()
@@ -1259,10 +1261,13 @@ func readProxyRemoteLoop(p *RemoteProxy, lane *tunnel.ScreenLane, ec tunnel.Scre
 		}
 		switch rec.Type {
 		case RecordHello:
-			var h HelloMessage
+			h, herr := DecodeHelloRecord(rec.Body)
+			if herr != nil {
+				continue
+			}
 			p.laneMu.Lock()
 			current := p.lane == lane
-			if current && DecodeJSONRecord(rec.Body, &h) == nil {
+			if current {
 				p.hello = h
 			}
 			p.laneMu.Unlock()
