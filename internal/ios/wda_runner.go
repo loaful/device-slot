@@ -117,6 +117,7 @@ type WDARunnerJournal struct {
 	LeaseID      string `json:"lease_id"`
 	Fence        uint64 `json:"fence"`
 	Pending      bool   `json:"pending,omitempty"`
+	LeaseToken   string `json:"lease_token,omitempty"`
 	IsSimulator  bool   `json:"is_simulator"`
 	UDID         string `json:"udid"`
 	DeviceSet    string `json:"device_set,omitempty"`
@@ -359,15 +360,31 @@ func (h *WDARunner) Abort(reason envelope.Code) error {
 		if finalPID > 1 {
 			killProcessGroup(finalPID)
 			waitPIDGone(finalPID, pidKillWaitBudget)
-		} else if simLaunchStarted && h.cfg.Target.IsSimulator && h.cfg.XcrunPath != "" {
+			if pidAlive(finalPID) && !pidIsZombie(context.Background(), finalPID) {
+				err = errors.Join(err, fmt.Errorf("WDA runner pid %d survived Owner Stop barrier", finalPID))
+			}
+		} else if simLaunchStarted && h.cfg.Target.IsSimulator {
 			// Launch-handoff race (S1-1): Abort interrupted `simctl launch` after
 			// CoreSimulator may have already spawned the independent simulator app
 			// process but before `simctl` printed its PID. Run a tightly bounded
-			// `simctl terminate` inside the barrier so no independent runner
-			// process can survive Gate.Revoke() return.
-			tctx, tcancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			_ = h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
-			tcancel()
+			// `simctl terminate` inside the barrier and fail the barrier if
+			// termination cannot be confirmed.
+			if h.cfg.XcrunPath == "" {
+				err = errors.Join(err, envelope.New(envelope.CodeInternal, "cannot confirm simulator WDA termination during launch handoff without xcrun"))
+			} else {
+				tctx, tcancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				termErr := h.runner.TerminateWDARunnerApp(tctx, h.cfg.XcrunPath, h.cfg.Target, h.cfg.BundleID)
+				tcancel()
+				if termErr != nil {
+					err = errors.Join(err, fmt.Errorf("confirm simulator WDA termination during launch handoff: %w", termErr))
+				}
+			}
+			// Belt-and-suspenders: also kill any host process carrying our unique LeaseToken.
+			if h.cfg.LeaseToken != "" {
+				if kerr := killHostPIDsByToken(context.Background(), h.cfg.LeaseToken); kerr != nil {
+					err = errors.Join(err, kerr)
+				}
+			}
 		}
 		h.abortErr = err
 	})
@@ -429,7 +446,9 @@ func (r Runner) TerminateWDARunnerApp(ctx context.Context, xcrunPath string, tar
 			"simctl", "--set", target.DeviceSet, "terminate", target.UDID, bundleID,
 		}, r.baseEnv(), nil, nil, &stderr)
 	}
-	// Physical device: resolve running WDA process PID via devicectl and terminate it.
+	// Physical device: resolve running WDA process PID via devicectl and
+	// strictly require explicit success outcome + explicit runningProcesses
+	// array (S1-3) before confirming cleanup.
 	var procOut, procErr bytes.Buffer
 	if err := runTracked(ctx, nil, xcrunPath, []string{
 		"devicectl", "device", "info", "processes",
@@ -438,10 +457,10 @@ func (r Runner) TerminateWDARunnerApp(ctx context.Context, xcrunPath string, tar
 	}, r.baseEnv(), nil, &procOut, &procErr); err != nil {
 		return err
 	}
-	if err := checkDevicectlOutcome(procOut.Bytes(), "devicectl device info processes"); err != nil {
+	pids, err := parseStrictDevicectlWDAPIDs(procOut.Bytes(), bundleID)
+	if err != nil {
 		return err
 	}
-	pids := findWDARunnerPIDs(procOut.Bytes(), bundleID)
 	for _, pid := range pids {
 		if pid <= 1 {
 			continue
@@ -455,16 +474,50 @@ func (r Runner) TerminateWDARunnerApp(ctx context.Context, xcrunPath string, tar
 		}, r.baseEnv(), nil, &tOut, &tErr); err != nil {
 			return err
 		}
-		if err := checkDevicectlOutcome(tOut.Bytes(), "devicectl device process terminate"); err != nil {
+		if err := checkStrictDevicectlSuccess(tOut.Bytes(), "devicectl device process terminate"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func findWDARunnerPIDs(raw []byte, bundleID string) []int {
+// checkStrictDevicectlSuccess requires a valid JSON object with an explicit
+// info.outcome == "success" (never accepting empty output or missing outcome).
+func checkStrictDevicectlSuccess(raw []byte, op string) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return envelope.New(envelope.CodeInternal, "%s returned empty output", op)
+	}
 	var doc struct {
-		Result struct {
+		Info *struct {
+			Outcome string `json:"outcome"`
+			Error   *struct {
+				LocalizedDescription string `json:"localizedDescription"`
+			} `json:"error"`
+		} `json:"info"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return envelope.New(envelope.CodeInternal, "%s returned invalid JSON: %v", op, err)
+	}
+	if doc.Info == nil || strings.ToLower(strings.TrimSpace(doc.Info.Outcome)) != "success" {
+		if doc.Info != nil && doc.Info.Error != nil && doc.Info.Error.LocalizedDescription != "" {
+			return envelope.New(envelope.CodeInternal, "%s failed: %s", op, doc.Info.Error.LocalizedDescription)
+		}
+		return envelope.New(envelope.CodeInternal, "%s did not confirm success outcome", op)
+	}
+	return nil
+}
+
+// parseStrictDevicectlWDAPIDs strictly parses `devicectl device info processes`
+// output, requiring both info.outcome == "success" and an explicitly present
+// result.runningProcesses array (empty [] confirms zero running processes;
+// missing result or missing runningProcesses fails closed, S1-3).
+func parseStrictDevicectlWDAPIDs(raw []byte, bundleID string) ([]int, error) {
+	if err := checkStrictDevicectlSuccess(raw, "devicectl device info processes"); err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Result *struct {
 			RunningProcesses []struct {
 				ProcessIdentifier int    `json:"processIdentifier"`
 				Executable        string `json:"executable"`
@@ -473,7 +526,10 @@ func findWDARunnerPIDs(raw []byte, bundleID string) []int {
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &doc); err != nil {
-		return nil
+		return nil, envelope.New(envelope.CodeInternal, "parse devicectl processes: %v", err)
+	}
+	if doc.Result == nil || doc.Result.RunningProcesses == nil {
+		return nil, envelope.New(envelope.CodeInternal, "devicectl device info processes missing runningProcesses array")
 	}
 	var pids []int
 	for _, p := range doc.Result.RunningProcesses {
@@ -485,7 +541,7 @@ func findWDARunnerPIDs(raw []byte, bundleID string) []int {
 			pids = append(pids, p.ProcessIdentifier)
 		}
 	}
-	return pids
+	return pids, nil
 }
 
 func (h *WDARunner) startSimulatorRunner(ctx context.Context) error {
@@ -547,6 +603,7 @@ func (h *WDARunner) startSimulatorRunner(ctx context.Context) error {
 		LeaseID:     h.cfg.LeaseID,
 		Fence:       h.cfg.Fence,
 		Pending:     true,
+		LeaseToken:  h.cfg.LeaseToken,
 		IsSimulator: true,
 		UDID:        h.cfg.Target.UDID,
 		DeviceSet:   h.cfg.Target.DeviceSet,
@@ -773,6 +830,7 @@ func (h *WDARunner) startPhysicalRunner(ctx context.Context) error {
 		LeaseID:      h.cfg.LeaseID,
 		Fence:        h.cfg.Fence,
 		Pending:      true,
+		LeaseToken:   h.cfg.LeaseToken,
 		IsSimulator:  false,
 		UDID:         h.cfg.Target.UDID,
 		CoreDeviceID: h.cfg.Target.CoreDeviceID,
@@ -1039,9 +1097,17 @@ func (h *WDARunner) writeJournal(rec WDARunnerJournal) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	df, derr := os.Open(dir)
+	if derr != nil {
+		return derr
+	}
+	serr := df.Sync()
+	cerr := df.Close()
+	if serr != nil {
+		return serr
+	}
+	if cerr != nil {
+		return cerr
 	}
 	h.mu.Lock()
 	h.journalPath = dst
@@ -1099,7 +1165,9 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 		if rec.HostPID > 1 && hostAlive(rec.HostPID) {
 			continue
 		}
-		// 1. Kill surviving host/simulator runner process if it matches expected command.
+		// 1. Kill surviving host/simulator runner process if it matches expected command,
+		//    or—for pending journals captured before RunnerPID was persisted—recover
+		//    and kill any live host process carrying this lease's unique LeaseToken (S1-2).
 		if rec.RunnerPID > 1 && pidAlive(rec.RunnerPID) {
 			if pidMatchesExpectedCmd(ctx, rec.RunnerPID, rec.ExpectedCmd) {
 				if rec.RunnerPGID > 1 {
@@ -1109,6 +1177,17 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 				waitPIDGone(rec.RunnerPID, pidKillWaitBudget)
 				if pidAlive(rec.RunnerPID) && !pidIsZombie(ctx, rec.RunnerPID) {
 					errs = append(errs, fmt.Errorf("orphan WDA runner pid %d survived SIGKILL", rec.RunnerPID))
+					continue
+				}
+			}
+		} else if rec.Pending || rec.RunnerPID <= 1 {
+			if !rec.IsSimulator && rec.LeaseToken == "" {
+				errs = append(errs, fmt.Errorf("pending physical WDA journal %s missing lease_token to confirm host process cleanup", ent.Name()))
+				continue
+			}
+			if rec.LeaseToken != "" {
+				if kerr := killHostPIDsByToken(ctx, rec.LeaseToken); kerr != nil {
+					errs = append(errs, fmt.Errorf("reap pending host WDA process %s: %w", ent.Name(), kerr))
 					continue
 				}
 			}
@@ -1158,6 +1237,69 @@ func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath st
 		reaped++
 	}
 	return reaped, errors.Join(errs...)
+}
+
+type procMatch struct {
+	pid  int
+	pgid int
+}
+
+// killHostPIDsByToken scans the host process table for any live process whose
+// command line carries the lease-unique WDA LeaseToken (e.g. physical
+// xcodebuild `-xctestrun .../ds-wda-<token>.xctestrun`), SIGKILLs each process
+// group, and verifies every matched PID has exited before returning nil (S1-2).
+func killHostPIDsByToken(ctx context.Context, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return envelope.New(envelope.CodeInvalidInput, "empty WDA lease token")
+	}
+	psCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(psCtx, "/bin/ps", "-axww", "-o", "pid=,pgid=,command=").Output()
+	if err != nil {
+		return fmt.Errorf("scan host processes for WDA token: %w", err)
+	}
+	selfPID := os.Getpid()
+	var matches []procMatch
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || !strings.Contains(trimmed, token) {
+			continue
+		}
+		f1End := strings.IndexAny(trimmed, " \t")
+		if f1End <= 0 {
+			continue
+		}
+		pid, perr := strconv.Atoi(trimmed[:f1End])
+		if perr != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[f1End:])
+		f2End := strings.IndexAny(rest, " \t")
+		if f2End <= 0 {
+			continue
+		}
+		pgid, gerr := strconv.Atoi(rest[:f2End])
+		if gerr != nil || pgid <= 1 {
+			pgid = pid
+		}
+		cmdline := strings.TrimSpace(rest[f2End:])
+		if !strings.Contains(cmdline, token) {
+			continue
+		}
+		matches = append(matches, procMatch{pid: pid, pgid: pgid})
+	}
+	var errs []error
+	for _, m := range matches {
+		killProcessGroup(m.pgid)
+		killProcessGroup(m.pid)
+	}
+	for _, m := range matches {
+		waitPIDGone(m.pid, pidKillWaitBudget)
+		if pidAlive(m.pid) && !pidIsZombie(ctx, m.pid) {
+			errs = append(errs, fmt.Errorf("orphan WDA host pid %d survived SIGKILL", m.pid))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func pidIsZombie(ctx context.Context, pid int) bool {

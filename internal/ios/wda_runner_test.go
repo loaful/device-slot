@@ -324,7 +324,7 @@ func TestMatrixW5LoopbackGateKillsWildcardAndEmptyRunner(t *testing.T) {
 				MJPEGPort:      19100,
 				XcrunPath:      xcrunPath,
 				LsofPath:       lsofPath,
-				StartupTimeout: 600 * time.Millisecond,
+				StartupTimeout: 2500 * time.Millisecond,
 				Gate:           gate,
 			}, func(context.Context, string) (bool, error) {
 				t.Error("status probe must NOT run when loopback gate fails")
@@ -1145,7 +1145,24 @@ exit 2
 		t.Fatalf("duplicate ports err = %v, want invalid_input", err)
 	}
 
-	// End-to-end StartWDARunner check: incomplete lsof must never invoke /status probe.
+	// End-to-end StartWDARunner check: incomplete lsof must actually run and
+	// never invoke /status probe.
+	lsofRanMarker := filepath.Join(dir, "lsof.ran")
+	if err := os.WriteFile(lsofPath, []byte(fmt.Sprintf(`#!/bin/sh
+touch %q
+pid=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ]; then pid="$2"; shift 2; continue; fi
+  shift
+done
+echo "COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME"
+echo "WebDriver $pid user    3u  IPv4 0x1111      0t0  TCP 127.0.0.1:18104 (LISTEN)"
+echo "WebDriver $pid user    4u  IPv4 0x2222      0t0  TCP 127.0.0.1:19104 (LISTEN)"
+echo "lsof: WARNING: incomplete scan" >&2
+exit 2
+`, lsofRanMarker)), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	xcrunPath, _, runnerApp, _, pidFile, _ := writeFakeSimWDAEnv(t, "loopback", 18104, 19104)
 	gate := session.NewGate(nil)
 	_, err := (Runner{}).StartWDARunner(context.Background(), WDARunnerConfig{
@@ -1158,7 +1175,7 @@ exit 2
 		MJPEGPort:      19104,
 		XcrunPath:      xcrunPath,
 		LsofPath:       lsofPath,
-		StartupTimeout: 400 * time.Millisecond,
+		StartupTimeout: 2500 * time.Millisecond,
 		Gate:           gate,
 	}, func(context.Context, string) (bool, error) {
 		t.Error("status probe must NOT run on incomplete lsof scan")
@@ -1166,6 +1183,9 @@ exit 2
 	})
 	if err == nil {
 		t.Fatal("expected StartWDARunner to fail on incomplete lsof scan")
+	}
+	if _, serr := os.Stat(lsofRanMarker); serr != nil {
+		t.Fatalf("fake lsof was never invoked before startup timeout: %v", serr)
 	}
 	rpid := readPIDFile(t, pidFile)
 	if pidAlive(rpid) {
@@ -1200,5 +1220,308 @@ func TestRegressionS1_5MandatoryStatusProbeAndVerifiedPublish(t *testing.T) {
 	called := false
 	if err := unverified.PublishScreenReady(func() { called = true }); err == nil || called || unverified.ScreenReady() {
 		t.Fatalf("unverified handle allowed PublishScreenReady: err=%v called=%v ready=%v", err, called, unverified.ScreenReady())
+	}
+}
+
+// TestRegressionS1_1FailingTerminateReturnsBarrierError proves that when Stop
+// interrupts a held `simctl launch` before the PID is printed and `simctl
+// terminate` fails to confirm termination, Gate.Revoke returns a non-nil
+// barrier error rather than falsely acknowledging Stop.
+func TestRegressionS1_1FailingTerminateReturnsBarrierError(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	runnerApp := filepath.Join(dir, "WebDriverAgentRunner-Runner.app")
+	if err := os.MkdirAll(filepath.Join(runnerApp, "PlugIns", "WebDriverAgentRunner.xctest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(filepath.Join(dataDir, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(dir, "held_runner.pid")
+	spawnedMarker := filepath.Join(dir, "spawned.ready")
+	termCalled := filepath.Join(dir, "terminate.called")
+	fakeRunner := filepath.Join(dir, "WebDriverAgentRunner-HeldFail")
+	if err := os.WriteFile(fakeRunner, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 required: %v", err)
+	}
+	xcrunPath := filepath.Join(dir, "xcrun")
+	if err := os.WriteFile(xcrunPath, []byte(fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--sdk" ]; then echo "%s"; exit 0; fi
+sub="$4"
+case "$sub" in
+  install) exit 0 ;;
+  get_app_container)
+    if [ "$7" = "app" ]; then echo "%s"; else echo "%s"; fi
+    exit 0 ;;
+  launch)
+    rpid=$("%s" -c 'import subprocess,sys; p=subprocess.Popen([sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)' "%s")
+    echo "$rpid" > "%s"
+    touch "%s"
+    sleep 60
+    exit 0 ;;
+  terminate)
+    touch "%s"
+    exit 1 ;;
+esac
+exit 0
+`, dir, runnerApp, dataDir, pyBin, fakeRunner, pidFile, spawnedMarker, termCalled)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lsofPath := filepath.Join(dir, "lsof")
+	if err := os.WriteFile(lsofPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := session.NewGate(nil)
+	startDone := make(chan error, 1)
+	go func() {
+		_, serr := (Runner{}).StartWDARunner(context.Background(), WDARunnerConfig{
+			Target:         Target{IsSimulator: true, UDID: "SIM-HELD-FAIL-0001", DeviceSet: t.TempDir()},
+			StateDir:       stateDir,
+			LeaseID:        "sl-held-fail",
+			Fence:          12,
+			RunnerAppPath:  runnerApp,
+			WDAPort:        18113,
+			MJPEGPort:      19113,
+			XcrunPath:      xcrunPath,
+			LsofPath:       lsofPath,
+			StartupTimeout: 5 * time.Second,
+			Gate:           gate,
+		}, func(context.Context, string) (bool, error) { return true, nil })
+		startDone <- serr
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(spawnedMarker); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(spawnedMarker); err != nil {
+		t.Fatal("fake simctl did not reach held launch point in time")
+	}
+	rpid := readPIDFile(t, pidFile)
+	t.Cleanup(func() {
+		if rpid > 1 {
+			_ = syscall.Kill(-rpid, syscall.SIGKILL)
+			_ = syscall.Kill(rpid, syscall.SIGKILL)
+		}
+	})
+
+	revErr := gate.Revoke(envelope.CodePreempted)
+	if revErr == nil {
+		t.Fatal("expected Gate.Revoke to return barrier failure when simctl terminate fails during launch handoff")
+	}
+	if _, err := os.Stat(termCalled); err != nil {
+		t.Fatalf("expected simctl terminate fallback to be attempted: %v", err)
+	}
+	<-startDone
+}
+
+// TestRegressionS1_2PendingPhysicalJournalKillsLiveXcodebuildGroup proves that
+// a pending physical journal written before cmd.Start records the lease-unique
+// LeaseToken, enabling crash-restart reap to locate and SIGKILL the entire live
+// xcodebuild process group (including grandchildren) even when RunnerPID was
+// never persisted.
+func TestRegressionS1_2PendingPhysicalJournalKillsLiveXcodebuildGroup(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	token := "ds-wda-pendingphys123456"
+	gcPIDFile := filepath.Join(dir, "gc.pid")
+
+	fakeXB := filepath.Join(dir, "xcodebuild")
+	if err := os.WriteFile(fakeXB, []byte(fmt.Sprintf(`#!/bin/sh
+sleep 60 &
+echo $! > %q
+wait
+`, gcPIDFile)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 required: %v", err)
+	}
+	// Spawn fake xcodebuild detached in its own session (reparented to init/launchd
+	// so SIGKILL reaps cleanly, modeling a crashed Provider).
+	out, err := exec.Command(pyBin, "-c",
+		`import subprocess,sys; p=subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)`,
+		fakeXB, "test-without-building", "-xctestrun", filepath.Join(dir, token+".xctestrun"), "-destination", "id=00008130-001A2B3C4D5E6F7A",
+	).Output()
+	if err != nil {
+		t.Fatalf("spawn detached fake xcodebuild: %v", err)
+	}
+	var xbPID int
+	_, _ = fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &xbPID)
+	if xbPID <= 1 {
+		t.Fatalf("bad xbPID from output %q", string(out))
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-xbPID, syscall.SIGKILL)
+		_ = syscall.Kill(xbPID, syscall.SIGKILL)
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(gcPIDFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	gcPID := readPIDFile(t, gcPIDFile)
+	t.Cleanup(func() {
+		if gcPID > 1 {
+			_ = syscall.Kill(gcPID, syscall.SIGKILL)
+		}
+	})
+	if !pidAlive(xbPID) || !pidAlive(gcPID) {
+		t.Fatalf("expected detached xcodebuild(%d) and grandchild(%d) alive", xbPID, gcPID)
+	}
+
+	jdir := WDARunnerJournalDir(stateDir)
+	if err := os.MkdirAll(jdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jPath := filepath.Join(jdir, "wda-sl-pending-phys-5.json")
+	raw, _ := json.Marshal(WDARunnerJournal{
+		LeaseID:      "sl-pending-phys",
+		Fence:        5,
+		Pending:      true,
+		LeaseToken:   token,
+		IsSimulator:  false,
+		UDID:         "00008130-001A2B3C4D5E6F7A",
+		CoreDeviceID: "CD-PENDING-0001",
+		BundleID:     "com.loaful.device-slot.wda.team123456.xctrunner",
+		HostPID:      999999,
+		RunnerPID:    0,
+		ExpectedCmd:  "xcodebuild",
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+	})
+	if err := os.WriteFile(jPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xcrunPath := filepath.Join(dir, "xcrun")
+	if err := os.WriteFile(xcrunPath, []byte(`#!/bin/sh
+echo '{"info":{"outcome":"success"},"result":{"runningProcesses":[]}}'
+exit 0
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reaped, err := (Runner{}).ReapOrphanWDARunners(context.Background(), stateDir, xcrunPath, func(int) bool { return false })
+	if err != nil {
+		t.Fatalf("ReapOrphanWDARunners: %v", err)
+	}
+	if reaped != 1 {
+		t.Fatalf("reaped = %d, want 1", reaped)
+	}
+	if pidAlive(xbPID) || pidAlive(gcPID) {
+		t.Fatalf("pending physical reap left host process group alive: xb=%v gc=%v", pidAlive(xbPID), pidAlive(gcPID))
+	}
+	if _, serr := os.Stat(jPath); !os.IsNotExist(serr) {
+		t.Fatal("expected reaped pending physical journal to be deleted")
+	}
+
+	// Missing lease_token on a pending physical journal MUST fail closed and retain the journal.
+	jNoTok := filepath.Join(jdir, "wda-sl-pending-notok-6.json")
+	rawNoTok, _ := json.Marshal(WDARunnerJournal{
+		LeaseID:      "sl-pending-notok",
+		Fence:        6,
+		Pending:      true,
+		IsSimulator:  false,
+		UDID:         "00008130-001A2B3C4D5E6F7A",
+		CoreDeviceID: "CD-PENDING-0001",
+		BundleID:     "com.loaful.device-slot.wda.team123456.xctrunner",
+		HostPID:      999999,
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+	})
+	if err := os.WriteFile(jNoTok, rawNoTok, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reaped2, err2 := (Runner{}).ReapOrphanWDARunners(context.Background(), stateDir, xcrunPath, func(int) bool { return false })
+	if err2 == nil || reaped2 != 0 {
+		t.Fatalf("missing lease_token pending physical reap = (%d, %v), want (0, err)", reaped2, err2)
+	}
+	if _, serr := os.Stat(jNoTok); serr != nil {
+		t.Fatalf("journal without lease_token must be retained: %v", serr)
+	}
+}
+
+// TestRegressionS1_3StrictDevicectlRequiresOutcomeAndRunningProcesses proves
+// that incomplete devicectl JSON outputs (empty, {}, missing runningProcesses,
+// or missing terminate outcome) fail closed and retain the physical journal.
+func TestRegressionS1_3StrictDevicectlRequiresOutcomeAndRunningProcesses(t *testing.T) {
+	cases := []struct {
+		name    string
+		infoOut string
+		termOut string
+	}{
+		{name: "empty_info_output", infoOut: ""},
+		{name: "empty_object_info", infoOut: "{}"},
+		{name: "success_without_result", infoOut: `{"info":{"outcome":"success"}}`},
+		{name: "success_without_runningProcesses", infoOut: `{"info":{"outcome":"success"},"result":{}}`},
+		{
+			name:    "terminate_missing_outcome",
+			infoOut: `{"info":{"outcome":"success"},"result":{"runningProcesses":[{"processIdentifier":4242,"bundleIdentifier":"com.loaful.device-slot.wda.team123456.xctrunner","executable":"file:///var/containers/Bundle/Application/X/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner"}]}}`,
+			termOut: `{}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			jdir := WDARunnerJournalDir(stateDir)
+			if err := os.MkdirAll(jdir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			jPath := filepath.Join(jdir, "wda-sl-s13-9.json")
+			raw, _ := json.Marshal(WDARunnerJournal{
+				LeaseID:      "sl-s13",
+				Fence:        9,
+				IsSimulator:  false,
+				UDID:         "00008130-001A2B3C4D5E6F7A",
+				CoreDeviceID: "CD-S13-0001",
+				BundleID:     "com.loaful.device-slot.wda.team123456.xctrunner",
+				HostPID:      999999,
+				RunnerPID:    999998,
+				LeaseToken:   "ds-wda-s13token",
+				ExpectedCmd:  "xcodebuild",
+				CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+			})
+			if err := os.WriteFile(jPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			dir := t.TempDir()
+			xcrunPath := filepath.Join(dir, "xcrun")
+			script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "devicectl" ] && [ "$3" = "info" ]; then
+  printf '%%s' %q
+  exit 0
+fi
+if [ "$1" = "devicectl" ] && [ "$3" = "process" ]; then
+  printf '%%s' %q
+  exit 0
+fi
+exit 0
+`, tc.infoOut, tc.termOut)
+			if err := os.WriteFile(xcrunPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			reaped, err := (Runner{}).ReapOrphanWDARunners(context.Background(), stateDir, xcrunPath, func(int) bool { return false })
+			if err == nil || reaped != 0 {
+				t.Fatalf("%s: ReapOrphanWDARunners = (%d, %v), want (0, error)", tc.name, reaped, err)
+			}
+			if _, serr := os.Stat(jPath); serr != nil {
+				t.Fatalf("%s: journal must be retained on unconfirmed devicectl evidence: %v", tc.name, serr)
+			}
+		})
 	}
 }
