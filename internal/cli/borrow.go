@@ -1166,6 +1166,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				LeaseID: tk.LeaseID,
 				Phase:   n.BootPhase,
 			})
+			if proxy := screenProxyPtr.Load(); proxy != nil {
+				proxy.SendBootPhase(n.BootPhase)
+			}
 		}
 	})
 
@@ -1193,6 +1196,8 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	)
 	if tk.Platform == tunnel.PlatformIOS {
 		iosRemoteSess = ioscap.NewRemoteSessionWithOptions(tk, callerTr, ioscap.RemoteSessionOptions{
+			RelayScreen:    tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
+			Now:            env.Now,
 			OnOwnerRevoked: onOwnerRevoked,
 		})
 		remoteSess = iosRemoteSess
@@ -1228,10 +1233,24 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		screenProxy *screen.RemoteProxy
 	)
 	if tk.Platform == tunnel.PlatformIOS {
+		var beforeLock func(string) error
+		if tk.Capabilities.AllowScreen {
+			beforeLock = func(leaseDir string) error {
+				var serr error
+				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
+					Session:            iosRemoteSess,
+					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
+					Now:                env.Now,
+					LinkPath:           func() string { return string(callerTr.Path()) },
+				})
+				return serr
+			}
+		}
 		iosSockSrv, err = ioscap.StartLocalServer(ioscap.LocalServerConfig{
-			Session:  iosRemoteSess,
-			StateDir: sockRoot,
-			LeaseID:  tk.LeaseID,
+			Session:       iosRemoteSess,
+			StateDir:      sockRoot,
+			LeaseID:       tk.LeaseID,
+			BeforeLockDir: beforeLock,
 		})
 	} else if grantedRights.AllowsADB() {
 		var beforeLock func(string) error

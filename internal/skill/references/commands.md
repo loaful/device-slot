@@ -141,16 +141,16 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--slot`: alias for --serial
   - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
   - `--dry-run`: validate arguments and target socket without I/O
-- `device-slot screen shot [--out <path>] [--format <name>] [--fresh] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — capture the cached current-epoch GOP (or --fresh epoch) as PNG or raw H.264 (mutating, --dry-run)
+- `device-slot screen shot [--out <path>] [--format <name>] [--fresh] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — capture the current screen frame as PNG (pure-Go for MJPEG, ffmpeg for H.264), raw JPEG, or raw H.264 (mutating, --dry-run)
   - `-o`, `--out`: output file path (required)
-  - `--format`: output format: png (via ffmpeg) or h264
-  - `--fresh`: force a fresh encoder epoch via RESET_VIDEO first
+  - `--format`: output format: png (pure-Go for MJPEG, ffmpeg for H.264), jpeg (MJPEG), or h264 (H.264)
+  - `--fresh`: force a fresh encoder epoch or next MJPEG frame first
   - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
   - `--serial`: resolve screen.sock from the active lease for this serial
   - `--slot`: alias for --serial
   - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
   - `--dry-run`: validate arguments and target socket without I/O
-- `device-slot screen watch [--out <path>] [--format <name>] [--frames <n>] [--duration <duration>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — stream device-slot-screen/1 framed records (or raw H.264) to stdout or a file (read-only, --dry-run)
+- `device-slot screen watch [--out <path>] [--format <name>] [--frames <n>] [--duration <duration>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — stream device-slot-screen/2 framed records (or raw H.264) to stdout or a file (read-only, --dry-run)
   - `-o`, `--out`: output file path (omit for stdout)
   - `--format`: stream format: wire or h264
   - `--frames`: stop after N video frames (0 = unbounded)

@@ -143,7 +143,7 @@ func discreteInput(in *InputMessage) bool {
 	switch in.Op {
 	case "touch":
 		return in.Action != "move"
-	case "key", "text":
+	case "key", "text", "tap", "long_press", "home", "volume_up", "volume_down", "lock":
 		return true
 	}
 	return false
@@ -993,6 +993,15 @@ func (p *RemoteProxy) linkPath() string {
 		return ""
 	}
 	return p.cfg.LinkPath()
+}
+
+// SendBootPhase broadcasts a closed-enum simulator boot phase as a transient
+// RecordStatus (`state: "booting"`, `boot_phase`) to connected viewers (spec §6).
+func (p *RemoteProxy) SendBootPhase(phase string) {
+	if p == nil || !ValidBootPhase(phase) {
+		return
+	}
+	broadcastProxyStatus(p, StatusMessage{State: StatusBooting, BootPhase: phase})
 }
 
 func broadcastProxyStatus(p *RemoteProxy, st StatusMessage) {

@@ -45,6 +45,7 @@ type device struct {
 	done           chan struct{}
 	gate           *session.Gate
 	registeredGate map[*session.Gate]bool
+	screenBudget   *tunnel.ScreenBudget
 
 	cleanupOnce    sync.Once
 	cleanupPending atomic.Bool
@@ -223,7 +224,7 @@ func (d *device) registerGateSink(gate *session.Gate) error {
 	return nil
 }
 
-// Serve starts the cap/info + cap/ios HostSession on the committed transport.
+// Serve starts the cap/info + cap/ios + cap/screen HostSession on the committed transport.
 func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap.ServeSpec) (hostcap.Session, error) {
 	d, ok := dev.(*device)
 	if !ok {
@@ -237,11 +238,26 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 			return nil, err
 		}
 	}
+	d.mu.Lock()
+	if d.screenBudget == nil {
+		d.screenBudget = ioscap.NewLeaseScreenBudget(spec.RelayScreenMaxFrames, spec.RelayScreenMaxBytes)
+	}
+	budget := d.screenBudget
+	d.mu.Unlock()
+	tk := spec.Ticket
 	return ioscap.ServeHostSession(d, transport, ioscap.HostSessionOptions{
-		Gate:             spec.Gate,
-		Granted:          spec.Ticket.Grants,
-		RequireCommit:    spec.RequireCommit,
-		OnCallerReleased: spec.OnCallerReleased,
+		Gate:                 spec.Gate,
+		Granted:              tk.Grants,
+		RequireCommit:        spec.RequireCommit,
+		OnCallerReleased:     spec.OnCallerReleased,
+		AllowScreen:          tk.Capabilities.AllowScreen,
+		ScreenRights:         tk.Rights,
+		RelayScreen:          spec.RelayScreen,
+		RelayScreenMaxFrames: spec.RelayScreenMaxFrames,
+		RelayScreenMaxBytes:  spec.RelayScreenMaxBytes,
+		ScreenBudget:         budget,
+		ScreenHandler:        spec.ScreenHandler,
+		Now:                  spec.Now,
 	}), nil
 }
 

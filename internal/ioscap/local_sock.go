@@ -21,6 +21,9 @@ type LocalServerConfig struct {
 	StateDir           string
 	LeaseID            string
 	ExplicitSocketPath string // optional explicit path inside an already-owned lease dir
+	// BeforeLockDir optionally creates sibling sockets (e.g. screen.sock) inside
+	// the per-lease directory right before locking its permissions to 0500.
+	BeforeLockDir func(leaseDir string) error
 }
 
 // LocalServer exposes a borrowed iOS lease's cap/info and cap/ios operations
@@ -80,6 +83,16 @@ func StartLocalServer(cfg LocalServerConfig) (*LocalServer, error) {
 			_ = store.RemoveLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
 		}
 		return nil, envelope.New(envelope.CodeInternal, "chmod ios.sock: %v", err)
+	}
+	if cfg.BeforeLockDir != nil {
+		if err := cfg.BeforeLockDir(leaseDir); err != nil {
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+			if ownsDir {
+				_ = store.RemoveLeaseSocketDir(cfg.StateDir, cfg.LeaseID)
+			}
+			return nil, err
+		}
 	}
 	if ownsDir {
 		if err := os.Chmod(leaseDir, 0o500); err != nil {

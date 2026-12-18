@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -14,19 +15,28 @@ import (
 
 // RemoteSessionOptions configures NewRemoteSessionWithOptions.
 type RemoteSessionOptions struct {
+	RelayScreen    *tunnel.CallerRelayScreenAttacher
+	Now            func() time.Time
 	OnOwnerRevoked func(tunnel.TerminalNotice)
 }
 
-// RemoteSession is the Caller-side cap/ios + cap/info client over a Layer 2
-// tunnel.LeaseLink.
+// RemoteSession is the Caller-side cap/ios + cap/info + cap/screen client over
+// a Layer 2 tunnel.LeaseLink.
 type RemoteSession struct {
-	ticket  *tunnel.Ticket
-	session tunnel.LeaseLink
+	ticket      *tunnel.Ticket
+	session     tunnel.LeaseLink
+	relayScreen *tunnel.CallerRelayScreenAttacher
+	nowFn       func() time.Time
 
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	done      chan struct{}
+
+	screenMu        sync.Mutex
+	activeScreen    *tunnel.ScreenLane
+	screenSessions  uint64
+	screenBudgetHit atomic.Bool
 
 	noticeMu sync.Mutex
 	notice   tunnel.TerminalNotice
@@ -34,17 +44,29 @@ type RemoteSession struct {
 }
 
 // NewRemoteSessionWithOptions attaches Caller-side terminal handlers on link
-// and returns a RemoteSession ready to serve cap/info and cap/ios RPCs.
+// and returns a RemoteSession ready to serve cap/info, cap/ios, and cap/screen RPCs.
 func NewRemoteSessionWithOptions(tk *tunnel.Ticket, link tunnel.LeaseLink, opts RemoteSessionOptions) *RemoteSession {
 	ctx, cancel := context.WithCancel(context.Background())
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	rs := &RemoteSession{
-		ticket:  tk,
-		session: link,
-		ctx:     ctx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
+		ticket:      tk,
+		session:     link,
+		relayScreen: opts.RelayScreen,
+		nowFn:       nowFn,
+		ctx:         ctx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
 	}
 	if link != nil {
+		link.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
+			rs.screenMu.Lock()
+			sessions := rs.screenSessions
+			rs.screenMu.Unlock()
+			return sessions, 0, 0, 0, 0, rs.screenBudgetHit.Load()
+		})
 		link.SetHandlers(
 			func(notice tunnel.TerminalNotice) {
 				if notice.Op != tunnel.CtlTypeOwnerRevoked {
@@ -138,6 +160,13 @@ func (r *RemoteSession) Close() error {
 	}
 	r.closeOnce.Do(func() {
 		r.cancel()
+		r.screenMu.Lock()
+		lane := r.activeScreen
+		r.activeScreen = nil
+		r.screenMu.Unlock()
+		if lane != nil {
+			_ = lane.Close()
+		}
 		if r.session != nil {
 			_ = r.session.Close()
 		}
@@ -146,11 +175,130 @@ func (r *RemoteSession) Close() error {
 	return nil
 }
 
+// MarkScreenBudgetHit records a screen budget exhaustion.
+func (r *RemoteSession) MarkScreenBudgetHit() {
+	if r != nil {
+		r.screenBudgetHit.Store(true)
+	}
+}
+
+// ScreenBudgetHit reports whether the screen channel budget was exhausted.
+func (r *RemoteSession) ScreenBudgetHit() bool {
+	return r != nil && r.screenBudgetHit.Load()
+}
+
+// CarrierChanged notifies screen.RemoteProxy when the underlying session moves
+// to a new carrier epoch (v0.9.0 spec §11).
+func (r *RemoteSession) CarrierChanged() <-chan struct{} {
+	if r == nil || r.session == nil {
+		return nil
+	}
+	if cn, ok := r.session.(interface{ CarrierChanged() <-chan struct{} }); ok {
+		return cn.CarrierChanged()
+	}
+	return nil
+}
+
+// OpenScreen executes the `open_screen` RPC on cap/screen and dials the
+// dedicated direct QUIC or relay video + ctl input ScreenLane (spec §6).
+func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
+	if r == nil || r.session == nil {
+		return nil, envelope.New(envelope.CodeInternal, "ios remote session is not connected")
+	}
+	var onStalled func()
+	if l, ok := r.session.(interface {
+		Epoch() uint64
+		DeclareCarrierLostAt(uint64)
+	}); ok {
+		epoch := l.Epoch()
+		onStalled = func() { l.DeclareCarrierLostAt(epoch) }
+	}
+
+	resp, err := r.RoundTrip(ctx, Request{
+		Op:           OpOpenScreen,
+		MaxSize:      req.MaxSize,
+		MaxFPS:       req.MaxFPS,
+		VideoBitRate: req.VideoBitRate,
+	}, nil, 0, nil)
+	if err != nil {
+		if envelope.As(err).Code == envelope.CodeScreenBudgetExhausted {
+			r.screenBudgetHit.Store(true)
+		}
+		return nil, err
+	}
+
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+	if r.ctx != nil {
+		stopOnSession := context.AfterFunc(r.ctx, cancelDial)
+		defer stopOnSession()
+	}
+
+	var (
+		videoEnc tunnel.ScreenConn
+		inputEnc tunnel.ScreenConn
+	)
+	switch resp.ScreenMode {
+	case tunnel.ScreenModeDirect:
+		sm := r.session.ScreenMux()
+		if sm == nil {
+			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "session does not support direct QUIC screen streams")
+		}
+		videoEnc, inputEnc, err = sm.OpenScreenStreams(dialCtx, resp.ScreenGen)
+		if err != nil {
+			return nil, err
+		}
+	case tunnel.ScreenModeRelay:
+		if r.relayScreen == nil {
+			return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured on caller session")
+		}
+		ctlIn, cerr := r.session.OpenCtlScreenConn(resp.ScreenGen)
+		if cerr != nil {
+			return nil, cerr
+		}
+		enc, derr := r.relayScreen.DialVideo(dialCtx, resp.ScreenChannel, resp.ScreenGen, r.nowFn())
+		if derr != nil {
+			_ = ctlIn.Close()
+			return nil, derr
+		}
+		videoEnc = enc
+		inputEnc = ctlIn
+	default:
+		return nil, envelope.New(envelope.CodeInternal, "host returned unknown screen mode %q", resp.ScreenMode)
+	}
+
+	lane := &tunnel.ScreenLane{
+		Video:        videoEnc,
+		Input:        inputEnc,
+		Mode:         resp.ScreenMode,
+		Path:         r.Path(),
+		Channel:      resp.ScreenChannel,
+		Gen:          resp.ScreenGen,
+		Rights:       resp.ScreenRights,
+		MaxSize:      req.MaxSize,
+		MaxFPS:       req.MaxFPS,
+		VideoBitRate: req.VideoBitRate,
+		OnStalled:    onStalled,
+	}
+	r.screenMu.Lock()
+	prev := r.activeScreen
+	r.activeScreen = lane
+	r.screenSessions++
+	r.screenMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return lane, nil
+}
+
 func (r *RemoteSession) capForOp(op string) tunnel.CapID {
-	if op == OpInfo {
+	switch op {
+	case OpInfo:
 		if r.ticket != nil && r.ticket.Grants(tunnel.CapInfo) {
 			return tunnel.CapInfo
 		}
+	case OpOpenScreen:
+		return tunnel.CapScreen
 	}
 	return tunnel.CapIOS
 }
