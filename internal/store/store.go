@@ -113,11 +113,22 @@ type FenceRecord struct {
 // CleanupPendingRecord marks a slot whose device-side reverse cleanup could not
 // be confirmed via `reverse:list-forward` (spec §5.3). Parked slots stay
 // unavailable for leasing until cleanup is confirmed and the marker is cleared.
+const (
+	// CleanupReasonWDA identifies a cleanup_pending marker created solely due
+	// to unconfirmed WebDriverAgent runner termination/reap so confirmed later
+	// WDA orphan cleanup can retire ONLY matching WDA markers (S3-6).
+	CleanupReasonWDA       = "wda_cleanup"
+	WDACleanupDetailPrefix = "wda_cleanup_unconfirmed: "
+)
+
 type CleanupPendingRecord struct {
 	Slot      string `json:"slot"`
 	Platform  string `json:"platform,omitempty"`
 	Kind      string `json:"kind,omitempty"`
 	Remote    bool   `json:"remote,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	LeaseID   string `json:"lease_id,omitempty"`
+	Fence     uint64 `json:"fence,omitempty"`
 	Detail    string `json:"detail"`
 	UpdatedAt string `json:"updated_at"`
 }
@@ -1166,32 +1177,101 @@ func WriteCleanupPending(stateDir, serial, detail string, now time.Time) error {
 	return WriteCleanupPendingWithMeta(stateDir, serial, "", kind, false, detail, now)
 }
 
+// WriteCleanupPendingRecord atomically persists a structured CleanupPendingRecord
+// on disk (0600).
+func WriteCleanupPendingRecord(stateDir string, rec CleanupPendingRecord) error {
+	if why := sanitize.Check(sanitize.ID, rec.Slot); why != "" {
+		return envelope.New(envelope.CodeInvalidInput, "cleanup_pending serial %q %s", rec.Slot, why)
+	}
+	if rec.Kind == "" && strings.HasPrefix(rec.Slot, "emulator-") {
+		rec.Kind = "emulator"
+	}
+	rec.Detail = strings.TrimSpace(sanitize.Strip(rec.Detail))
+	if rec.Detail == "" {
+		rec.Detail = "reverse cleanup unconfirmed"
+	}
+	if rec.UpdatedAt == "" {
+		rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if err := writeJSONAtomic(CleanupPendingDir(stateDir), rec.Slot+".json", rec); err != nil {
+		return envelope.New(envelope.CodeInternal, "persist cleanup_pending for %s: %v", rec.Slot, err)
+	}
+	return nil
+}
+
 // WriteCleanupPendingWithMeta atomically parks serial as cleanup_pending on
 // disk (0600) while preserving its platform, device kind, and remote origin
 // so the host-wide virtual-device mutex (v1.0.0 spec §3) remains accurate even
 // after the lease file is removed.
 func WriteCleanupPendingWithMeta(stateDir, serial, platform, kind string, remote bool, detail string, now time.Time) error {
-	if why := sanitize.Check(sanitize.ID, serial); why != "" {
-		return envelope.New(envelope.CodeInvalidInput, "cleanup_pending serial %q %s", serial, why)
-	}
-	if kind == "" && strings.HasPrefix(serial, "emulator-") {
-		kind = "emulator"
-	}
-	rec := CleanupPendingRecord{
+	return WriteCleanupPendingRecord(stateDir, CleanupPendingRecord{
 		Slot:      serial,
 		Platform:  platform,
 		Kind:      kind,
 		Remote:    remote,
-		Detail:    strings.TrimSpace(sanitize.Strip(detail)),
+		Detail:    detail,
 		UpdatedAt: now.UTC().Format(time.RFC3339),
+	})
+}
+
+// ClearMatchingWDACleanupPending retires a WDA-only cleanup_pending marker (and
+// any matching stale WDA-parked lease record) after confirmed WDA orphan reap.
+// Callers MUST hold pool.lock. It refuses to clear any unrelated cleanup reason
+// (such as simulator shutdown or Android reverse cleanup), any newer fence
+// (rec.Fence > confirmedFence), or any live active lease (S3-6).
+func ClearMatchingWDACleanupPending(stateDir, serial string, confirmedFence uint64, now time.Time, pidAlive func(int) bool) (bool, error) {
+	if why := sanitize.Check(sanitize.ID, serial); why != "" {
+		return false, envelope.New(envelope.CodeInvalidInput, "cleanup_pending serial %q %s", serial, why)
 	}
-	if rec.Detail == "" {
-		rec.Detail = "reverse cleanup unconfirmed"
+	if pidAlive == nil {
+		pidAlive = func(int) bool { return false }
 	}
-	if err := writeJSONAtomic(CleanupPendingDir(stateDir), serial+".json", rec); err != nil {
-		return envelope.New(envelope.CodeInternal, "persist cleanup_pending for %s: %v", serial, err)
+	cps, err := ReadCleanupPending(stateDir)
+	if err != nil {
+		return false, err
 	}
-	return nil
+	cp, hasCP := cps[serial]
+	leaseRec, hasLease, lerr := ReadLeaseRaw(stateDir, serial)
+	if lerr != nil {
+		return false, lerr
+	}
+	if !hasCP && (!hasLease || !leaseRec.CleanupPending) {
+		return false, nil
+	}
+	if hasCP {
+		if cp.Reason != CleanupReasonWDA {
+			return false, nil
+		}
+		if confirmedFence > 0 && cp.Fence > confirmedFence {
+			return false, nil
+		}
+	}
+	clearLease := false
+	if hasLease {
+		if leaseRec.CleanupPending {
+			if len(leaseRec.ReverseTargets) > 0 || !strings.HasPrefix(leaseRec.CleanupDetail, WDACleanupDetailPrefix) {
+				return false, nil
+			}
+			if confirmedFence > 0 && leaseRec.Fence > confirmedFence {
+				return false, nil
+			}
+			clearLease = true
+		} else if IsLeaseAlive(leaseRec, now, pidAlive) {
+			// Active unrelated live lease: never mutate it.
+			return false, nil
+		}
+	}
+	if clearLease {
+		if err := DeleteLease(stateDir, serial); err != nil {
+			return false, err
+		}
+	}
+	if hasCP {
+		if err := DeleteCleanupPending(stateDir, serial); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // ReadCleanupPending loads parked cleanup_pending slot markers without mutating

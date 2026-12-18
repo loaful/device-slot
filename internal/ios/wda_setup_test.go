@@ -53,7 +53,7 @@ EOF
   printf '<plist version="1.0"><dict/></plist>\n' > "$app/PlugIns/WebDriverAgentRunner.xctest/Info.plist"
   cat > "$derived/Build/Products/WebDriverAgentRunner_iphonesimulator27.0-arm64.xctestrun" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string><key>EnvironmentVariables</key><dict></dict></dict></dict></plist>
 EOF
   exit 0
 fi
@@ -85,7 +85,7 @@ EOF
 fi
 cat > "$derived/Build/Products/WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string><key>EnvironmentVariables</key><dict></dict></dict></dict></plist>
 EOF
 exit 0
 `
@@ -182,6 +182,21 @@ func TestWDABuildAndFindArtifacts(t *testing.T) {
 	if !strings.HasSuffix(arts.PhysicalXCTestRun, "iphoneos27.0-arm64.xctestrun") {
 		t.Fatalf("unexpected PhysicalXCTestRun: %q", arts.PhysicalXCTestRun)
 	}
+	// S3-5: Positive physical artifact MUST be directly consumable by WritePerLeaseXCTestRun.
+	patchedXCTestRun := filepath.Join(t.TempDir(), "per-lease.xctestrun")
+	if err := WritePerLeaseXCTestRun(arts.PhysicalXCTestRun, patchedXCTestRun, map[string]string{
+		"USE_IP":                        "127.0.0.1",
+		"USE_PORT":                      "8100",
+		"MJPEG_SERVER_PORT":             "9100",
+		"UPGRADE_TIMESTAMP":             "ds-wda-probe-token",
+		"WDA_PRODUCT_BUNDLE_IDENTIFIER": "com.loaful.device-slot.wda.abcde12345.xctrunner",
+	}); err != nil {
+		t.Fatalf("WritePerLeaseXCTestRun failed on PhysicalBuilt artifact: %v", err)
+	}
+	patchedRaw, err := os.ReadFile(patchedXCTestRun)
+	if err != nil || !strings.Contains(string(patchedRaw), "ds-wda-probe-token") || !strings.Contains(string(patchedRaw), "127.0.0.1") {
+		t.Fatalf("patched xctestrun missing injected env vars: err=%v raw=%s", err, string(patchedRaw))
+	}
 
 	rawArgs, err := os.ReadFile(argvLog)
 	if err != nil {
@@ -264,7 +279,7 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 				`</dict></plist>END`,
 		), 0o600)
 		_ = os.WriteFile(filepath.Join(prod, "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun"), []byte(
-			`<?xml version="1.0"?><plist version="1.0"><dict><key>T</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>`,
+			`<?xml version="1.0"?><plist version="1.0"><dict><key>T</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string><key>EnvironmentVariables</key><dict></dict></dict></dict></plist>`,
 		), 0o600)
 		return app
 	}
@@ -277,6 +292,41 @@ func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleE
 		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
 		if !arts.PhysicalBuilt {
 			t.Fatalf("expected valid signed bplist00 bundle with wildcard profile to report PhysicalBuilt=true")
+		}
+		if err := WritePerLeaseXCTestRun(arts.PhysicalXCTestRun, filepath.Join(t.TempDir(), "out.xctestrun"), map[string]string{"USE_IP": "127.0.0.1"}); err != nil {
+			t.Fatalf("WritePerLeaseXCTestRun failed on eligible artifact: %v", err)
+		}
+	})
+
+	t.Run("xctestrun_missing_environment_variables_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
+		xr := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products", "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun")
+		_ = os.WriteFile(xr, []byte(
+			`<?xml version="1.0"?><plist version="1.0"><dict><key>T</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>`,
+		), 0o600)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if arts.PhysicalBuilt {
+			t.Fatalf("xctestrun without EnvironmentVariables cannot launch and must not report PhysicalBuilt=true")
+		}
+	})
+
+	t.Run("binary_bplist00_xctestrun_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
+		xr := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products", "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun")
+		w := &bplistWriter{}
+		raw, err := w.encode(bpDict{
+			{"TestHostPath", "WebDriverAgentRunner-Runner.app"},
+			{"TestBundlePath", "WebDriverAgentRunner.xctest"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(xr, raw, 0o600)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if arts.PhysicalBuilt {
+			t.Fatalf("binary bplist00 xctestrun cannot be patched by WritePerLeaseXCTestRun and must not report PhysicalBuilt=true")
 		}
 	})
 

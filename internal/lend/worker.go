@@ -865,6 +865,18 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				}
 			}
 
+			// Reap any orphaned per-device host helpers (such as dead-host WDA
+			// runner journals) BEFORE checking cleanup_pending inside pool.lock:
+			// failed reaps park the affected slot as WDA cleanup_pending, while
+			// confirmed reaps retire matching WDA cleanup_pending markers so a
+			// reconnected device becomes reusable immediately (S3-6).
+			if reaper, ok := cfg.HostDriver.(hostcap.OrphanReaper); ok && reaper != nil && cfg.StateDir != "" {
+				rctx, rcancel := context.WithTimeout(pctx, 5*time.Second)
+				reapRes := reaper.ReapOrphans(rctx, cfg.StateDir)
+				rcancel()
+				ApplyOrphanReapResult(cfg.StateDir, reapRes, cfg.now(), cfg.pidAlive, cfg.poolLockTimeout())
+			}
+
 			// Verify selected device identity + symmetric virtual-device mutex
 			// INSIDE pool.lock (bounded), bump fence, bind 0600 control socket,
 			// write pool lease, and anchor the single issuance DualDeadline
@@ -1089,7 +1101,7 @@ func serveGrantedHostSession(
 	})
 	if err != nil {
 		if envelope.As(err).Code == envelope.CodeCleanupPending {
-			parkErr := markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, envelope.As(err).Message, cfg.now(), cfg.poolLockTimeout())
+			parkErr := markLendWDACleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, envelope.As(err).Message, cfg.now(), cfg.poolLockTimeout())
 			_ = ctlSrv.Close()
 			if parkErr != nil {
 				return WorkerResult{}, envelope.New(envelope.CodeCleanupPending, "%s (mark cleanup_pending failed: %v)", envelope.As(err).Message, parkErr)
@@ -1633,7 +1645,12 @@ func serveGrantedHostSession(
 	bridge.WaitCleanup()
 	if bridge.CleanupPending() {
 		lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
-		recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+		type wdaOnlyCleanup interface{ WDACleanupPendingOnly() bool }
+		if wc, ok := bridge.(wdaOnlyCleanup); ok && wc.WDACleanupPendingOnly() {
+			recordCleanupErr(markLendWDACleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "WDA runner cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+		} else {
+			recordCleanupErr(markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout()))
+		}
 	} else {
 		lgate.settleReuse(nil)
 		recordCleanupErr(releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout()))
@@ -2368,9 +2385,84 @@ func releaseLendSlotInPool(stateDir, serial, leaseID string, fence uint64, lockT
 
 // MarkCleanupPending parks a slot in <stateDir>/cleanup_pending/<serial>.json
 // under pool.lock so neither local leases nor remote lend workers reuse the
-// device until unconfirmed cleanup (such as an orphaned WDA runner) is cleared.
+// device until unconfirmed cleanup is cleared.
 func MarkCleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {
 	return markLendCleanupPending(stateDir, serial, platform, kind, leaseID, fence, detail, now, lockTimeout)
+}
+
+// MarkWDACleanupPending parks a slot specifically for unconfirmed WDA runner
+// cleanup (tagged CleanupReasonWDA + lease_id + fence) so confirmed later WDA
+// orphan cleanup can retire ONLY matching WDA markers without affecting
+// unrelated cleanup reasons or newer generations (S3-6).
+func MarkWDACleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {
+	return markLendWDACleanupPending(stateDir, serial, platform, kind, leaseID, fence, detail, now, lockTimeout)
+}
+
+// ClearWDACleanupPending retires a matching WDA-only cleanup_pending marker
+// under pool.lock after confirmed orphan cleanup (S3-6).
+func ClearWDACleanupPending(stateDir, serial string, confirmedFence uint64, now time.Time, pidAlive func(int) bool, lockTimeout time.Duration) (bool, error) {
+	h, err := lock.Acquire(context.Background(), stateDir, lockTimeout)
+	if err != nil {
+		return false, err
+	}
+	defer h.Release()
+	return store.ClearMatchingWDACleanupPending(stateDir, serial, confirmedFence, now, pidAlive)
+}
+
+// ApplyOrphanReapResult parks every device with an unconfirmed orphan-cleanup
+// failure as WDA cleanup_pending and retires matching WDA cleanup_pending
+// markers for devices whose orphan cleanup succeeded with zero remaining
+// failures (S3-6).
+func ApplyOrphanReapResult(stateDir string, res hostcap.OrphanReapResult, now time.Time, pidAlive func(int) bool, lockTimeout time.Duration) {
+	if stateDir == "" || (len(res.Failed) == 0 && len(res.Reaped) == 0) {
+		return
+	}
+	failedSerials := make(map[string]bool, len(res.Failed))
+	for _, f := range res.Failed {
+		if f.Serial == "" {
+			continue
+		}
+		failedSerials[f.Serial] = true
+		_ = markLendWDACleanupPending(stateDir, f.Serial, f.Platform, f.DeviceKind, f.LeaseID, f.Fence, f.Detail, now, lockTimeout)
+	}
+	maxReapedFence := make(map[string]uint64, len(res.Reaped))
+	seenReaped := make(map[string]bool, len(res.Reaped))
+	for _, r := range res.Reaped {
+		if r.Serial == "" || failedSerials[r.Serial] {
+			continue
+		}
+		seenReaped[r.Serial] = true
+		if r.Fence > maxReapedFence[r.Serial] {
+			maxReapedFence[r.Serial] = r.Fence
+		}
+	}
+	for serial := range seenReaped {
+		_, _ = ClearWDACleanupPending(stateDir, serial, maxReapedFence[serial], now, pidAlive, lockTimeout)
+	}
+}
+
+func markLendWDACleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {
+	tagged := detail
+	if !strings.HasPrefix(tagged, store.WDACleanupDetailPrefix) {
+		tagged = store.WDACleanupDetailPrefix + strings.TrimSpace(detail)
+	}
+	h, err := lock.Acquire(context.Background(), stateDir, lockTimeout)
+	if err != nil {
+		return err
+	}
+	defer h.Release()
+	_ = store.MarkLeaseCleanupPending(stateDir, serial, leaseID, fence, tagged)
+	return store.WriteCleanupPendingRecord(stateDir, store.CleanupPendingRecord{
+		Slot:      serial,
+		Platform:  platform,
+		Kind:      kind,
+		Remote:    true,
+		Reason:    store.CleanupReasonWDA,
+		LeaseID:   leaseID,
+		Fence:     fence,
+		Detail:    tagged,
+		UpdatedAt: now.UTC().Format(time.RFC3339),
+	})
 }
 
 func markLendCleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {

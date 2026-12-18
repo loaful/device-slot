@@ -749,4 +749,270 @@ exit 0
 			t.Fatalf("worker err: %v", werr)
 		}
 	})
+
+	// S3-1: Delayed successful cold start that exceeds per-attempt
+	// InitialHelloTimeout (50 ms) but completes within RequiredScreenReadyTimeout
+	// (aligned with serial Provider boot + WDA + session budget) MUST succeed!
+	t.Run("S3_1_hold_delayed_successful_cold_start_past_initial_hello_timeout", func(t *testing.T) {
+		var jpegBuf bytes.Buffer
+		img := image.NewRGBA(image.Rect(0, 0, 64, 96))
+		img.SetRGBA(10, 10, color.RGBA{R: 40, G: 180, B: 90, A: 255})
+		if err := jpeg.Encode(&jpegBuf, img, &jpeg.Options{Quality: 70}); err != nil {
+			t.Fatal(err)
+		}
+		jpegBytes := jpegBuf.Bytes()
+		wdaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/session":
+				_, _ = w.Write([]byte(`{"value":{"sessionId":"COLDSTRT-5678"}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/session/COLDSTRT-5678/window/size":
+				_, _ = w.Write([]byte(`{"value":{"width":390,"height":844}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/session/COLDSTRT-5678/appium/settings":
+				_, _ = w.Write([]byte(`{"value":{}}`))
+			case r.Method == http.MethodDelete && r.URL.Path == "/session/COLDSTRT-5678":
+				_, _ = w.Write([]byte(`{"value":null}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer wdaSrv.Close()
+		mjpegSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=--BoundaryString")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			ticker := time.NewTicker(40 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if _, err := w.Write([]byte("--BoundaryString\r\nContent-Type: image/jpeg\r\nContent-Length: " + strconv.Itoa(len(jpegBytes)) + "\r\n\r\n")); err != nil {
+					return
+				}
+				if _, err := w.Write(jpegBytes); err != nil {
+					return
+				}
+				if _, err := w.Write([]byte("\r\n")); err != nil {
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}))
+		defer mjpegSrv.Close()
+		wu, _ := url.Parse(wdaSrv.URL)
+		mu, _ := url.Parse(mjpegSrv.URL)
+		wp, _ := strconv.Atoi(wu.Port())
+		mp, _ := strconv.Atoi(mu.Port())
+
+		b, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(b.Handler())
+		defer srv.Close()
+		brokerURL := srv.URL + "/slot"
+
+		hostState := t.TempDir()
+		callerState := t.TempDir()
+		xcrunPath := makeXcrun(t, hostState)
+		devSet := filepath.Join(hostState, "simset")
+		_ = os.MkdirAll(devSet, 0o700)
+
+		pr, pw := io.Pipe()
+		var errBuf syncBuf
+		borrowDone := make(chan int, 1)
+		go func() {
+			code := Execute(BuildFor(registry.DefaultProgram), Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "borrow", "--broker", brokerURL, "--platform", "ios", "--kind", "simulator", "--rights", "view", "--transport", "relay", "--hold"},
+				Streams: envelope.Streams{In: strings.NewReader(""), Out: pw, Err: &errBuf},
+				Getenv: func(k string) string {
+					if k == "DEVICE_SLOT_STATE_DIR" {
+						return callerState
+					}
+					return ""
+				},
+				Environ:                    func() []string { return []string{"DEVICE_SLOT_STATE_DIR=" + callerState} },
+				Home:                       callerState,
+				Cwd:                        callerState,
+				Now:                        time.Now,
+				ScreenInitialHelloTimeout:  50 * time.Millisecond,
+				RequiredScreenReadyTimeout: 5 * time.Second,
+			})
+			_ = pw.Close()
+			borrowDone <- code
+		}()
+
+		var link string
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, line := range strings.Split(errBuf.String(), "\n") {
+				var ev struct {
+					Event     string `json:"event"`
+					DirectURL string `json:"direct_url"`
+					WebURL    string `json:"web_url"`
+				}
+				if json.Unmarshal([]byte(line), &ev) == nil && ev.Event == "lend_link" {
+					if ev.DirectURL != "" {
+						link = ev.DirectURL
+						break
+					}
+					if ev.WebURL != "" {
+						link = ev.WebURL
+						break
+					}
+				}
+			}
+			if link != "" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if link == "" {
+			t.Fatalf("did not receive lend_link; stderr=%s", errBuf.String())
+		}
+		inv, err := lend.ParseInvitationURL(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		workerDone := make(chan error, 1)
+		go func() {
+			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				HostDriver: ioshost.Driver{
+					Ops:       ios.Runner{},
+					XcrunPath: xcrunPath,
+					StartWDA: func(sctx context.Context, req ioshost.WDAStartRequest) (ioshost.WDAHandle, error) {
+						// Delay 350ms (> 50ms InitialHelloTimeout) before WDA succeeds.
+						select {
+						case <-time.After(350 * time.Millisecond):
+						case <-sctx.Done():
+							return ioshost.WDAHandle{}, sctx.Err()
+						}
+						cl, cerr := wda.NewClient(wda.Endpoint{
+							IsSimulator:  true,
+							LoopbackHost: "127.0.0.1",
+							WDAPort:      wp,
+							MJPEGPort:    mp,
+							Gate:         req.Gate,
+						})
+						if cerr != nil {
+							return ioshost.WDAHandle{}, cerr
+						}
+						sid, cerr := cl.CreateSession(sctx)
+						if cerr != nil {
+							return ioshost.WDAHandle{}, cerr
+						}
+						win, cerr := cl.WindowSize(sctx, sid)
+						if cerr != nil {
+							return ioshost.WDAHandle{}, cerr
+						}
+						return ioshost.WDAHandle{
+							Source:    cl,
+							SessionID: sid,
+							Window:    win,
+							DeleteSession: func(dctx context.Context) error {
+								return cl.DeleteSession(dctx, sid)
+							},
+							Abort: cl.Abort,
+						}, nil
+					},
+				},
+				StateDir:          hostState,
+				ConfiguredBrokers: []string{brokerURL},
+				Transport:         lend.TransportRelay,
+				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+					return []lend.DeviceOption{{
+						Platform:       tunnel.PlatformIOS,
+						DeviceKind:     tunnel.DeviceKindSimulator,
+						Serial:         simUDID,
+						State:          "booted",
+						Model:          "iPhone 17 Pro",
+						DeviceSet:      devSet,
+						WDAEligibility: hostcap.WDAEligible,
+					}}, nil
+				},
+				StartControl: startControlAdapter,
+				Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
+					return lend.ConsentSelection{
+						Action:         lend.ActionGrant,
+						Serial:         simUDID,
+						Platform:       tunnel.PlatformIOS,
+						DeviceKind:     tunnel.DeviceKindSimulator,
+						DeviceSet:      devSet,
+						WDAEligibility: hostcap.WDAEligible,
+						Rights:         lend.RightsView,
+						TTL:            2 * time.Minute,
+					}, nil
+				}),
+			})
+			workerDone <- werr
+		}()
+
+		dec := json.NewDecoder(pr)
+		var holdDoc struct {
+			OK   bool           `json:"ok"`
+			Data borrowHoldInfo `json:"data"`
+		}
+		if err := dec.Decode(&holdDoc); err != nil {
+			t.Fatalf("decode hold output: %v", err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, pr) }()
+
+		// Wait until delayed cold start succeeds and screen shot works on screen.sock!
+		var shotOK bool
+		shotDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(shotDeadline) {
+			var shotOut, shotErr bytes.Buffer
+			sc := Execute(BuildFor(registry.DefaultProgram), Process{
+				Argv0:   "device-slot",
+				Args:    []string{"--json", "screen", "shot", "--socket", holdDoc.Data.DeviceSlotScreenSocket, "--out", filepath.Join(callerState, "cold.png")},
+				Streams: envelope.Streams{In: strings.NewReader(""), Out: &shotOut, Err: &shotErr},
+				Getenv:  func(string) string { return "" },
+				Home:    callerState,
+				Cwd:     callerState,
+				Now:     time.Now,
+			})
+			if sc == 0 {
+				shotOK = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !shotOK {
+			t.Fatalf("delayed cold-start required-screen hold never produced a screen shot")
+		}
+
+		var relOut, relErr bytes.Buffer
+		relCode := Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    []string{"--json", "borrow", "release", "--lease", holdDoc.Data.LeaseID},
+			Streams: envelope.Streams{In: strings.NewReader(""), Out: &relOut, Err: &relErr},
+			Getenv: func(k string) string {
+				if k == "DEVICE_SLOT_STATE_DIR" {
+					return callerState
+				}
+				return ""
+			},
+			Home: callerState,
+			Cwd:  callerState,
+			Now:  time.Now,
+		})
+		if relCode != 0 {
+			t.Fatalf("borrow release failed (%d): %s %s", relCode, relOut.String(), relErr.String())
+		}
+		if code := <-borrowDone; code != 0 {
+			t.Fatalf("delayed cold-start borrow exit = %d, want 0; err=%s", code, errBuf.String())
+		}
+		if werr := <-workerDone; werr != nil {
+			t.Fatalf("worker err: %v", werr)
+		}
+	})
 }

@@ -714,13 +714,14 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				}
 			}
 			manifest := ios.WDAGenerationManifest{
-				Generation:     stagedGenID,
-				WDAVersion:     normWDA.WDAVersion,
-				SimBuilt:       true,
-				PhysicalBuilt:  normWDA.AppleTeamID != "",
-				AppleTeamID:    normWDA.AppleTeamID,
-				WDABundleID:    normWDA.WDABundleID,
-				RunnerBundleID: ios.RunnerBundleID(normWDA.WDABundleID, false),
+				Generation:        stagedGenID,
+				WDAVersion:        normWDA.WDAVersion,
+				SimBuilt:          true,
+				PhysicalBuilt:     normWDA.AppleTeamID != "",
+				AppleTeamID:       normWDA.AppleTeamID,
+				WDABundleID:       normWDA.WDABundleID,
+				RunnerBundleID:    ios.RunnerBundleID(normWDA.WDABundleID, false),
+				CompletedUnixNano: env.Now().UTC().UnixNano(),
 			}
 			if normWDA.AppleTeamID == "" {
 				manifest.RunnerBundleID = ""
@@ -728,7 +729,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 			if err := ios.WriteWDAGenerationManifest(stagedGenDir, manifest); err != nil {
 				return registry.Result{}, err
 			}
-			artsAfter := ios.InspectWDAGenerationDir(stagedGenDir, stagedGenID, normWDA.WDAVersion, ios.WDAActiveGeneration{}, ios.WDALookupConfig{
+			artsAfter := ios.InspectWDAGenerationDir(stagedGenDir, stagedGenID, normWDA.WDAVersion, ios.WDALookupConfig{
 				AppleTeamID: normWDA.AppleTeamID,
 				WDABundleID: normWDA.WDABundleID,
 				Now:         env.Now(),
@@ -934,34 +935,19 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	}
 
 	if mutated && !dry {
-		var (
-			publishedActive bool
-			prevActiveRaw   []byte
-			hadPrevActive   bool
-			prevActiveGen   string
-		)
-		if stagedGenID != "" && norm.IOSWDA != nil {
-			prevActiveRaw, hadPrevActive, prevActiveGen, err = ios.PublishWDAActiveGeneration(stateDir, norm.IOSWDA.WDAVersion, ios.WDAActiveGeneration{
-				Generation:  stagedGenID,
-				WDAVersion:  norm.IOSWDA.WDAVersion,
-				AppleTeamID: norm.IOSWDA.AppleTeamID,
-				WDABundleID: norm.IOSWDA.WDABundleID,
-			})
-			if err != nil {
-				return registry.Result{}, err
-			}
-			publishedActive = true
-		}
+		// Single atomic commit point: lend/config.json is the sole active
+		// selector for (version, apple_team_id, wda_bundle_id). Staged
+		// generations already carry their immutable manifest.json on disk, so a
+		// crash before SaveConfig leaves the previous committed config and
+		// generation completely intact, and a crash after SaveConfig resolves
+		// directly to stagedGenID (S3-4).
 		configChanged, err = lend.SaveConfig(stateDir, norm)
 		if err != nil {
-			if publishedActive && norm.IOSWDA != nil {
-				_ = ios.RestoreWDAActiveGeneration(stateDir, norm.IOSWDA.WDAVersion, prevActiveRaw, hadPrevActive)
-			}
 			return registry.Result{}, err
 		}
-		if publishedActive && norm.IOSWDA != nil {
+		if stagedGenID != "" && norm.IOSWDA != nil {
 			cleanupStagedGen = false
-			ios.PruneSupersededWDAGeneration(stateDir, norm.IOSWDA.WDAVersion, prevActiveGen, stagedGenID)
+			ios.PruneOldWDAGenerations(stateDir, norm.IOSWDA.WDAVersion, stagedGenID, 2)
 		}
 	}
 	if cfgLock != nil {
@@ -1476,25 +1462,18 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	selfPID := mgr.Proc.SelfPID()
 
 	// Crash-restart reap: clean up any orphaned WDA runner left behind by a
-	// dead Provider process before serving new requests (row W4). If reaping
-	// fails to confirm cleanup for any device, park that slot as cleanup_pending
-	// under pool.lock so it cannot be reused until cleanup is confirmed (S3-6).
-	if _, serr := os.Stat(filepath.Join(stateDir, "ios", "wda-runners")); serr == nil {
-		iosOps := lendIOSOpsFor(env)
-		xcrunPath, _ := iosOps.FindXcrun(env.Getenv)
+	// dead Provider process before serving new requests (row W4). Failed reaps
+	// park the affected slot as WDA cleanup_pending, while confirmed reaps
+	// retire matching WDA cleanup_pending markers under pool.lock (S3-6).
+	if _, serr := os.Stat(ios.WDARunnerJournalDir(stateDir)); serr == nil {
 		rctx, rcancel := context.WithTimeout(workerCtx, 5*time.Second)
-		_, reapFailures, _ := (ios.Runner{Environ: env.Environ()}).ReapOrphanWDARunnersDetailed(rctx, stateDir, xcrunPath, mgr.Proc.Alive)
+		reapRes := (ioshost.Driver{
+			Ops:      lendIOSOpsFor(env),
+			Getenv:   env.Getenv,
+			PIDAlive: mgr.Proc.Alive,
+		}).ReapOrphans(rctx, stateDir)
 		rcancel()
-		for _, f := range reapFailures {
-			if f.UDID == "" {
-				continue
-			}
-			kind := tunnel.DeviceKindPhysical
-			if f.IsSimulator {
-				kind = tunnel.DeviceKindSimulator
-			}
-			_ = lend.MarkCleanupPending(stateDir, f.UDID, tunnel.PlatformIOS, kind, f.LeaseID, f.Fence, "orphan WDA runner cleanup unconfirmed: "+f.Err.Error(), env.Now(), lock.DefaultTimeout)
-		}
+		lend.ApplyOrphanReapResult(stateDir, reapRes, env.Now(), mgr.Proc.Alive, lock.DefaultTimeout)
 	}
 
 	var (

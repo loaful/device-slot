@@ -458,7 +458,97 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 		t.Fatalf("M5 latency observer did not receive an initial baseline RecordVideo frame on screen.sock")
 	}
 
+	nearestRank := func(sorted []time.Duration, pct float64) time.Duration {
+		idx := int(math.Ceil(pct*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sorted) {
+			idx = len(sorted) - 1
+		}
+		return sorted[idx]
+	}
+
+	// 9a. Measure tap-to-visible latency on a controlled visual transition:
+	// launch Apple Settings (com.apple.Preferences) to its root list before
+	// each tap so every tap hits an interactive Settings row and triggers a
+	// push navigation transition observed at screen.sock RecordVideo (S3-7).
 	const totalSamples = 8
+	var (
+		tapLatencies []time.Duration
+		tapMisses    int
+	)
+	for i := range totalSamples {
+		_ = exec.Command(xcrunPath, "simctl", "--set", simSet, "terminate", udid, "com.apple.Preferences").Run()
+		if out, lerr := exec.Command(xcrunPath, "simctl", "--set", simSet, "launch", udid, "com.apple.Preferences").CombinedOutput(); lerr != nil {
+			t.Fatalf("tap sample %d launch Settings failed: %v (%s)", i, lerr, string(out))
+		}
+		time.Sleep(900 * time.Millisecond)
+
+		cur := cl.Hello()
+		tx := int32(cur.Width / 2)
+		ty := int32(float64(cur.Height) * 0.44)
+		changeCh := make(chan time.Time, 1)
+		tSend := time.Now()
+		obsMu.Lock()
+		armed = true
+		armedAt = tSend
+		armedBase = currentDigest
+		firstChangeCh = changeCh
+		obsMu.Unlock()
+
+		tapErrCh := make(chan error, 1)
+		go func() {
+			ack, serr := cl.SendInput(ctx, screen.InputMessage{
+				Epoch: cur.Epoch, Op: "tap", X: tx, Y: ty,
+			})
+			if serr != nil {
+				tapErrCh <- serr
+				return
+			}
+			if !ack.OK {
+				tapErrCh <- fmt.Errorf("tap ack not OK: %+v", ack)
+				return
+			}
+			tapErrCh <- nil
+		}()
+
+		var visibleAt time.Time
+		select {
+		case ts := <-changeCh:
+			visibleAt = ts
+		case <-time.After(6 * time.Second):
+		}
+		obsMu.Lock()
+		armed = false
+		obsMu.Unlock()
+
+		if terr := <-tapErrCh; terr != nil {
+			t.Fatalf("tap-to-visible sample %d failed: %v", i, terr)
+		}
+		if visibleAt.IsZero() {
+			tapMisses++
+		} else {
+			tapLatencies = append(tapLatencies, visibleAt.Sub(tSend))
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if len(tapLatencies) == 0 {
+		t.Fatalf("M5 tap-to-visible observed 0 visual changes out of %d sent (misses=%d)", totalSamples, tapMisses)
+	}
+	sort.Slice(tapLatencies, func(i, j int) bool { return tapLatencies[i] < tapLatencies[j] })
+	tapP50 := nearestRank(tapLatencies, 0.50)
+	tapP95 := nearestRank(tapLatencies, 0.95)
+	tapMax := tapLatencies[len(tapLatencies)-1]
+	t.Logf("M5 tap-to-visible at screen.sock (sent=%d observed=%d missed=%d, direct_lan 30/60/50, Settings row tap, nearest-rank ceil(p*n), reported not gated): p50=%dms p95=%dms max=%dms samples=%v",
+		totalSamples, len(tapLatencies), tapMisses, tapP50.Milliseconds(), tapP95.Milliseconds(), tapMax.Milliseconds(), tapLatencies)
+
+	// Return to Home screen before labeled swipe-to-visible probe.
+	_ = exec.Command(xcrunPath, "simctl", "--set", simSet, "terminate", udid, "com.apple.Preferences").Run()
+	_, _ = cl.SendInput(ctx, screen.InputMessage{Epoch: cl.Hello().Epoch, Op: "home"})
+	time.Sleep(700 * time.Millisecond)
+
+	// 9b. Measure labeled swipe-to-visible latency on Home screen.
 	var (
 		latencies []time.Duration
 		misses    int
@@ -513,18 +603,8 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 		t.Fatalf("M5 swipe-to-visible observed 0 visual changes out of %d sent (misses=%d)", totalSamples, misses)
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	nearestRank := func(pct float64) time.Duration {
-		idx := int(math.Ceil(pct*float64(len(latencies)))) - 1
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= len(latencies) {
-			idx = len(latencies) - 1
-		}
-		return latencies[idx]
-	}
-	p50 := nearestRank(0.50)
-	p95 := nearestRank(0.95)
+	p50 := nearestRank(latencies, 0.50)
+	p95 := nearestRank(latencies, 0.95)
 	maxLat := latencies[len(latencies)-1]
 	t.Logf("M5 swipe-to-visible at screen.sock (sent=%d observed=%d missed=%d, direct_lan 30/60/50, nearest-rank ceil(p*n), reported not gated): p50=%dms p95=%dms max=%dms samples=%v",
 		totalSamples, len(latencies), misses, p50.Milliseconds(), p95.Milliseconds(), maxLat.Milliseconds(), latencies)

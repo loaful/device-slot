@@ -178,6 +178,31 @@ type Session interface {
 	Close() error
 }
 
+// OrphanReapEntry describes one device's orphan-cleanup result (e.g. crashed
+// WDA runner journal) reported before slot reservation (S3-6).
+type OrphanReapEntry struct {
+	Serial     string
+	Platform   string
+	DeviceKind string
+	LeaseID    string
+	Fence      uint64
+	Detail     string
+}
+
+// OrphanReapResult summarizes confirmed reaps and unconfirmed failures from an
+// OrphanReaper pass.
+type OrphanReapResult struct {
+	Reaped []OrphanReapEntry
+	Failed []OrphanReapEntry
+}
+
+// OrphanReaper is optionally implemented by a Driver (and delegated by Router)
+// to reap crashed per-device host helpers before pool slot reservation so
+// confirmed cleanup can retire matching WDA cleanup_pending markers (S3-6).
+type OrphanReaper interface {
+	ReapOrphans(ctx context.Context, stateDir string) OrphanReapResult
+}
+
 // Driver opens device access and serves the granted capabilities.
 type Driver interface {
 	OpenDevice(spec DeviceSpec) (Device, error)
@@ -221,4 +246,18 @@ func (r Router) Serve(dev Device, transport tunnel.LeaseLink, spec ServeSpec) (S
 		return nil, err
 	}
 	return drv.Serve(dev, transport, spec)
+}
+
+// ReapOrphans aggregates orphan-cleanup passes across every registered Driver
+// implementing OrphanReaper.
+func (r Router) ReapOrphans(ctx context.Context, stateDir string) OrphanReapResult {
+	var out OrphanReapResult
+	for _, drv := range r.Drivers {
+		if reaper, ok := drv.(OrphanReaper); ok && reaper != nil {
+			res := reaper.ReapOrphans(ctx, stateDir)
+			out.Reaped = append(out.Reaped, res.Reaped...)
+			out.Failed = append(out.Failed, res.Failed...)
+		}
+	}
+	return out
 }

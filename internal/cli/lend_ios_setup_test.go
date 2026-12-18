@@ -121,7 +121,7 @@ EOF
   printf '<plist version="1.0"><dict/></plist>\n' > "$app/PlugIns/WebDriverAgentRunner.xctest/Info.plist"
   cat > "$derived/Build/Products/WebDriverAgentRunner_iphonesimulator27.0-arm64.xctestrun" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string><key>EnvironmentVariables</key><dict></dict></dict></dict></plist>
 EOF
   exit 0
 fi
@@ -153,7 +153,7 @@ EOF
 fi
 cat > "$derived/Build/Products/WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string><key>EnvironmentVariables</key><dict></dict></dict></dict></plist>
 EOF
 exit 0
 `
@@ -523,6 +523,52 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		evalAfterFail := ioshost.LiveWDAEligibility(stateDir, cfgAfterFail.IOSWDA.EffectiveWDAVersion(), cfgAfterFail.IOSWDA.AppleTeamID, cfgAfterFail.IOSWDA.EffectiveWDABundleID())
 		if got := evalAfterFail(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("failed rebuild corrupted active TEAMAAAAAA artifacts: eligibility=%q, want eligible", got)
+		}
+
+		// 2b. Interrupted publication before SaveConfig (S3-4): even if a
+		// complete newer generation for TEAMBBBBBB (including its manifest.json)
+		// is staged on disk and the process crashes BEFORE lend.SaveConfig,
+		// lookup for the on-disk TEAMAAAAAA config MUST still resolve TEAMAAAAAA
+		// as eligible (single commit point = lend/config.json)!
+		uncommittedGen := ios.NewWDAGenerationID()
+		uncommittedDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, uncommittedGen)
+		wdaSrcDir := ios.WDASourceDir(stateDir, upgrade.PinnedWDAVersion)
+		envOK := func(k string) string {
+			if k == "PATH" {
+				return binOK + ":/usr/bin:/bin"
+			}
+			return ""
+		}
+		if err := (ios.Runner{}).BuildWDASimulator(context.Background(), envOK, ios.WDABuildOptions{
+			ProjectDir:     wdaSrcDir,
+			DerivedDataDir: filepath.Join(uncommittedDir, "build-sim"),
+		}); err != nil {
+			t.Fatalf("stage uncommitted sim: %v", err)
+		}
+		if err := (ios.Runner{}).BuildWDAPhysical(context.Background(), envOK, ios.WDABuildOptions{
+			ProjectDir:     wdaSrcDir,
+			DerivedDataDir: filepath.Join(uncommittedDir, "build-ios"),
+			AppleTeamID:    "TEAMBBBBBB",
+			WDABundleID:    "com.loaful.device-slot.wda.teambbbbbb",
+		}); err != nil {
+			t.Fatalf("stage uncommitted phys: %v", err)
+		}
+		if err := ios.WriteWDAGenerationManifest(uncommittedDir, ios.WDAGenerationManifest{
+			Generation:        uncommittedGen,
+			WDAVersion:        upgrade.PinnedWDAVersion,
+			SimBuilt:          true,
+			PhysicalBuilt:     true,
+			AppleTeamID:       "TEAMBBBBBB",
+			WDABundleID:       "com.loaful.device-slot.wda.teambbbbbb",
+			RunnerBundleID:    ios.RunnerBundleID("com.loaful.device-slot.wda.teambbbbbb", false),
+			CompletedUnixNano: time.Now().UTC().Add(time.Second).UnixNano(),
+		}); err != nil {
+			t.Fatalf("write uncommitted manifest: %v", err)
+		}
+		// Simulate crash before SaveConfig: on-disk lend/config.json is still TEAMAAAAAA.
+		evalCrash := ioshost.LiveWDAEligibility(stateDir, cfgAfterFail.IOSWDA.EffectiveWDAVersion(), cfgAfterFail.IOSWDA.AppleTeamID, cfgAfterFail.IOSWDA.EffectiveWDABundleID())
+		if got := evalCrash(physDev); got != hostcap.WDAEligible {
+			t.Fatalf("interrupted publication before SaveConfig broke on-disk TEAMAAAAAA lookup: eligibility=%q, want eligible", got)
 		}
 
 		// 3. Concurrent setup for TEAMCCCCCC/com.c.wda vs TEAMDDDDDD/com.d.wda

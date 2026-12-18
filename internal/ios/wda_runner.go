@@ -93,6 +93,15 @@ func (e *WDACleanupPendingError) Unwrap() []error {
 	return []error{e.Cause, e.CleanupErr}
 }
 
+// WDAReapRecord identifies one orphan WDA runner journal whose cleanup was
+// confirmed and removed by ReapOrphanWDARunnersDetailed (S3-6).
+type WDAReapRecord struct {
+	UDID        string
+	IsSimulator bool
+	LeaseID     string
+	Fence       uint64
+}
+
 // WDAReapFailure describes one orphan WDA runner journal whose cleanup could
 // not be confirmed during crash-restart reap (matrix row W4, S3-6).
 type WDAReapFailure struct {
@@ -479,11 +488,20 @@ func (h *WDARunner) WaitCleanup() error {
 		}
 		var rmErr error
 		// Only remove the crash-recovery journal once in-device termination and
-		// host-process abort succeeded; otherwise retain it so ReapOrphanWDARunners
-		// can retry and the slot stays parked as cleanup_pending.
-		if jpath != "" && termErr == nil && abortErr == nil {
-			if err := os.Remove(jpath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				rmErr = err
+		// host-process abort succeeded; otherwise retain it (marking HostPID=0
+		// because this lease has ended) so ReapOrphanWDARunners can retry even
+		// from a long-lived process and the slot stays parked as cleanup_pending.
+		if jpath != "" {
+			if termErr == nil && abortErr == nil {
+				if err := os.Remove(jpath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rmErr = err
+				}
+			} else if raw, rerr := os.ReadFile(jpath); rerr == nil {
+				var rec WDARunnerJournal
+				if json.Unmarshal(raw, &rec) == nil {
+					rec.HostPID = 0
+					_ = h.writeJournal(rec)
+				}
 			}
 		}
 		h.cleanupErr = errors.Join(abortErr, termErr, rmErr)
@@ -1223,16 +1241,17 @@ func simctlTerminateAlreadyStopped(err error, stderr string) bool {
 // checked in-device bundle termination for both simulator and physical targets
 // (S1-3), and deletes/counts the journal ONLY after cleanup is confirmed.
 func (r Runner) ReapOrphanWDARunners(ctx context.Context, stateDir, xcrunPath string, hostAlive func(pid int) bool) (reaped int, err error) {
-	reaped, _, err = r.ReapOrphanWDARunnersDetailed(ctx, stateDir, xcrunPath, hostAlive)
-	return reaped, err
+	recs, _, err := r.ReapOrphanWDARunnersDetailed(ctx, stateDir, xcrunPath, hostAlive)
+	return len(recs), err
 }
 
 // ReapOrphanWDARunnersDetailed performs orphan WDA runner reaping and returns
-// per-journal failure records so callers can park affected slots as
-// cleanup_pending and block reuse until cleanup is confirmed (S3-6).
-func (r Runner) ReapOrphanWDARunnersDetailed(ctx context.Context, stateDir, xcrunPath string, hostAlive func(pid int) bool) (reaped int, failures []WDAReapFailure, err error) {
+// both confirmed reaped records (so matching WDA cleanup_pending markers can be
+// retired under pool.lock) and per-journal failure records (so affected slots
+// are parked as cleanup_pending) (S3-6).
+func (r Runner) ReapOrphanWDARunnersDetailed(ctx context.Context, stateDir, xcrunPath string, hostAlive func(pid int) bool) (reaped []WDAReapRecord, failures []WDAReapFailure, err error) {
 	if stateDir == "" {
-		return 0, nil, nil
+		return nil, nil, nil
 	}
 	if hostAlive == nil {
 		hostAlive = pidAlive
@@ -1240,10 +1259,10 @@ func (r Runner) ReapOrphanWDARunnersDetailed(ctx context.Context, stateDir, xcru
 	dir := WDARunnerJournalDir(stateDir)
 	entries, rerr := os.ReadDir(dir)
 	if errors.Is(rerr, os.ErrNotExist) {
-		return 0, nil, nil
+		return nil, nil, nil
 	}
 	if rerr != nil {
-		return 0, nil, rerr
+		return nil, nil, rerr
 	}
 	var errs []error
 	recordFail := func(rec WDARunnerJournal, jpath string, ferr error) {
@@ -1347,7 +1366,12 @@ func (r Runner) ReapOrphanWDARunnersDetailed(ctx context.Context, stateDir, xcru
 			recordFail(rec, p, rmErr)
 			continue
 		}
-		reaped++
+		reaped = append(reaped, WDAReapRecord{
+			UDID:        rec.UDID,
+			IsSimulator: rec.IsSimulator,
+			LeaseID:     rec.LeaseID,
+			Fence:       rec.Fence,
+		})
 	}
 	return reaped, failures, errors.Join(errs...)
 }

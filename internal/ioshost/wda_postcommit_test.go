@@ -835,7 +835,235 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 		cpMap, err := store.ReadCleanupPending(stateDir)
 		cp, hasCP := cpMap[physUDID]
 		if err != nil || !hasCP {
-			t.Fatalf("expected RunWorker to park %s as cleanup_pending after OpenDevice cleanup_pending, got hasCP=%v cp=%+v err=%v", physUDID, hasCP, cp, err)
+			t.Fatalf("expected RunWorker to park %s as cleanup_pending after failed orphan reap, got hasCP=%v cp=%+v err=%v", physUDID, hasCP, cp, err)
+		}
+		if cp.Reason != store.CleanupReasonWDA {
+			t.Fatalf("expected WDA cleanup_pending reason %q, got %q", store.CleanupReasonWDA, cp.Reason)
+		}
+
+		// 2. While device is STILL failing devicectl, a second lend attempt MUST stay blocked.
+		sec2, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting2 := make(chan struct{}, 1)
+		offer2, err := lend.NewCallerOffer(sec2, lend.RightsDebug, 2*time.Minute, "", lend.CallerOfferOptions{
+			Platform:  lend.PlatformFilterIOS,
+			Kind:      lend.KindFilterPhysical,
+			Transport: lend.TransportRelay,
+			OnWaiting: func() {
+				select {
+				case waiting2 <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, _ = offer2.WaitForGrantWithSignaling(ctx, nil) }()
+		<-waiting2
+		_, werr2 := lend.RunWorker(ctx, sec2.Invitation(), lend.WorkerConfig{
+			HostDriver: ioshost.Driver{
+				Ops:       ios.Runner{},
+				XcrunPath: failXcrun,
+				PIDAlive:  func(int) bool { return false },
+			},
+			StateDir:          stateDir,
+			ConfiguredBrokers: []string{brokerURL},
+			Transport:         lend.TransportRelay,
+			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				return []lend.DeviceOption{{
+					Platform:       tunnel.PlatformIOS,
+					DeviceKind:     tunnel.DeviceKindPhysical,
+					Serial:         physUDID,
+					CoreDeviceID:   coreID,
+					State:          "device",
+					Model:          "Lab iPhone",
+					WDAEligibility: hostcap.WDAEligible,
+				}}, nil
+			},
+			StartControl: startIOSTestControl,
+			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
+				return lend.ConsentSelection{
+					Action:         lend.ActionGrant,
+					Serial:         physUDID,
+					Platform:       tunnel.PlatformIOS,
+					DeviceKind:     tunnel.DeviceKindPhysical,
+					CoreDeviceID:   coreID,
+					WDAEligibility: hostcap.WDAEligible,
+					Rights:         lend.RightsDebug,
+					TTL:            2 * time.Minute,
+				}, nil
+			}),
+		})
+		if werr2 == nil || envelope.As(werr2).Code != envelope.CodeCleanupPending {
+			t.Fatalf("expected still-broken orphan slot to remain blocked with cleanup_pending, got %v", werr2)
+		}
+
+		// 3. Reconnect! devicectl now confirms runningProcesses: [] -> RunWorker
+		// reaps the journal, retires the matching WDA cleanup_pending marker under
+		// pool.lock, and immediately reuses the slot cleanly (S3-6)!
+		okXcrun := filepath.Join(stateDir, "xcrun-ok")
+		okScript := `#!/bin/sh
+if [ "$1" = "devicectl" ] && [ "$3" = "info" ] && [ "$4" = "processes" ]; then
+  echo '{"info":{"outcome":"success"},"result":{"runningProcesses":[]}}'
+  exit 0
+fi
+echo '{"info":{"outcome":"success"},"result":{}}'
+exit 0
+`
+		if err := os.WriteFile(okXcrun, []byte(okScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sec3, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting3 := make(chan struct{}, 1)
+		offer3, err := lend.NewCallerOffer(sec3, lend.RightsInfo, 2*time.Minute, "", lend.CallerOfferOptions{
+			Platform:  lend.PlatformFilterIOS,
+			Kind:      lend.KindFilterPhysical,
+			Transport: lend.TransportRelay,
+			OnWaiting: func() {
+				select {
+				case waiting3 <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		type bootOut struct {
+			res *lend.BootstrapResult
+			err error
+		}
+		boot3Ch := make(chan bootOut, 1)
+		go func() {
+			r, berr := offer3.WaitForGrantWithSignaling(ctx, nil)
+			boot3Ch <- bootOut{r, berr}
+		}()
+		<-waiting3
+
+		worker3Done := make(chan error, 1)
+		go func() {
+			_, werr3 := lend.RunWorker(ctx, sec3.Invitation(), lend.WorkerConfig{
+				HostDriver: ioshost.Driver{
+					Ops:       ios.Runner{},
+					XcrunPath: okXcrun,
+					PIDAlive:  func(int) bool { return false },
+				},
+				StateDir:          stateDir,
+				ConfiguredBrokers: []string{brokerURL},
+				Transport:         lend.TransportRelay,
+				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+					return []lend.DeviceOption{{
+						Platform:       tunnel.PlatformIOS,
+						DeviceKind:     tunnel.DeviceKindPhysical,
+						Serial:         physUDID,
+						CoreDeviceID:   coreID,
+						State:          "device",
+						Model:          "Lab iPhone",
+						WDAEligibility: hostcap.WDAEligible,
+					}}, nil
+				},
+				StartControl: startIOSTestControl,
+				Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
+					return lend.ConsentSelection{
+						Action:         lend.ActionGrant,
+						Serial:         physUDID,
+						Platform:       tunnel.PlatformIOS,
+						DeviceKind:     tunnel.DeviceKindPhysical,
+						CoreDeviceID:   coreID,
+						WDAEligibility: hostcap.WDAEligible,
+						Rights:         lend.RightsInfo,
+						TTL:            2 * time.Minute,
+					}, nil
+				}),
+			})
+			worker3Done <- werr3
+		}()
+
+		cb3 := <-boot3Ch
+		if cb3.err != nil {
+			t.Fatalf("reconnected WaitForGrantWithSignaling failed: %v", cb3.err)
+		}
+		defer cb3.res.Signaling.Close()
+		tk3 := cb3.res.Grant.Ticket
+		dl3 := tunnel.NewDualDeadline(tk3.LeaseID, time.Unix(tk3.ExpiresAtUnix, 0).UTC(), 2*time.Minute, nil, nil)
+		dataDialer3, err := lend.NewLendDataDialer(brokerURL, cb3.res.Grant.DataRouteID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		callerSess3, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+			Boot:       cb3.res,
+			Secret:     sec3,
+			DataDialer: dataDialer3,
+			LeaseDL:    dl3,
+			CtlDL:      dl3.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		})
+		if err != nil {
+			t.Fatalf("NegotiateCallerSession after reconnect: %v", err)
+		}
+		defer callerSess3.Close()
+		iosRemote3 := ioscap.NewRemoteSessionWithOptions(tk3, callerSess3, ioscap.RemoteSessionOptions{})
+		defer iosRemote3.Close()
+		if err := iosRemote3.NotifyCallerReleased(ctx, "reuse_verified"); err != nil {
+			t.Fatalf("NotifyCallerReleased after reuse: %v", err)
+		}
+		if werr3 := <-worker3Done; werr3 != nil {
+			t.Fatalf("reconnected worker failed: %v", werr3)
+		}
+		effAfter, err := store.ReadEffectiveCleanupPending(stateDir, time.Now().UTC(), func(int) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, stillParked := effAfter[physUDID]; stillParked {
+			t.Fatalf("expected slot %s cleared from cleanup_pending after confirmed reap & reuse, still found %+v", physUDID, effAfter[physUDID])
+		}
+	})
+
+	// S3-6 negative guard: confirmed WDA reap MUST NOT clear an unrelated
+	// cleanup_pending reason (e.g. simulator shutdown) OR a newer fence marker.
+	t.Run("wda_reap_preserves_unrelated_cleanup_reason_and_newer_fence", func(t *testing.T) {
+		stateDir := shortTempDir(t, "ds-s36-neg-")
+		now := time.Now().UTC()
+
+		// Case A: unrelated non-WDA cleanup_pending marker.
+		unrelUDID := "11111111-2222-3333-4444-555555555555"
+		if err := store.WriteCleanupPendingWithMeta(stateDir, unrelUDID, tunnel.PlatformIOS, tunnel.DeviceKindSimulator, true, "simulator shutdown unconfirmed", now); err != nil {
+			t.Fatal(err)
+		}
+		lend.ApplyOrphanReapResult(stateDir, hostcap.OrphanReapResult{
+			Reaped: []hostcap.OrphanReapEntry{{
+				Serial: unrelUDID, Platform: tunnel.PlatformIOS, DeviceKind: tunnel.DeviceKindSimulator, LeaseID: "l1", Fence: 50,
+			}},
+		}, now, func(int) bool { return false }, time.Second)
+		eff, err := store.ReadEffectiveCleanupPending(stateDir, now, func(int) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := eff[unrelUDID]; !ok {
+			t.Fatalf("WDA reap cleared unrelated simulator-shutdown cleanup_pending marker!")
+		}
+
+		// Case B: newer fence WDA cleanup_pending marker (fence 99 > reaped fence 42).
+		newerUDID := "00008140-999988887777"
+		if err := lend.MarkWDACleanupPending(stateDir, newerUDID, tunnel.PlatformIOS, tunnel.DeviceKindPhysical, "l-new", 99, "newer unconfirmed cleanup", now, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		lend.ApplyOrphanReapResult(stateDir, hostcap.OrphanReapResult{
+			Reaped: []hostcap.OrphanReapEntry{{
+				Serial: newerUDID, Platform: tunnel.PlatformIOS, DeviceKind: tunnel.DeviceKindPhysical, LeaseID: "l-old", Fence: 42,
+			}},
+		}, now, func(int) bool { return false }, time.Second)
+		eff2, err := store.ReadEffectiveCleanupPending(stateDir, now, func(int) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := eff2[newerUDID]; !ok {
+			t.Fatalf("older WDA reap (fence 42) cleared newer WDA cleanup_pending marker (fence 99)!")
 		}
 	})
 }

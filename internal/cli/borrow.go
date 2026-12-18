@@ -44,11 +44,14 @@ func directProviderFor(env *registry.Env) lend.DirectProvider {
 }
 
 const (
-	defaultBorrowDialTimeout          = tunnel.DefaultRelayDialTimeout
-	defaultBorrowReleaseBudget        = 1 * time.Second
-	borrowControlDialTimeout          = 5 * time.Second
-	defaultIOSScreenInitialHello      = 90 * time.Second
-	defaultRequiredScreenReadyTimeout = 150 * time.Second
+	defaultBorrowDialTimeout     = tunnel.DefaultRelayDialTimeout
+	defaultBorrowReleaseBudget   = 1 * time.Second
+	borrowControlDialTimeout     = 5 * time.Second
+	defaultIOSScreenInitialHello = 90 * time.Second
+	// Aligned above the serial Provider cold-start ceiling:
+	// 120s simulator boot + 60s WDA startup/verify + 20s CreateSession/WindowSize + 10s margin.
+	// The lease DualDeadline stays authoritative if the granted TTL is shorter (S3-1).
+	defaultRequiredScreenReadyTimeout = 210 * time.Second
 )
 
 func requiredScreenFailureMessage(err error) string {

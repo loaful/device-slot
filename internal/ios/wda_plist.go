@@ -152,9 +152,11 @@ func ParseMobileProvision(path string) (MobileProvisionInfo, error) {
 	return out, nil
 }
 
-// ValidateXCTestRun verifies that path is a non-empty valid XML or binary
-// .xctestrun plist referencing WebDriverAgentRunner-Runner.app and
-// WebDriverAgentRunner.xctest.
+// ValidateXCTestRun verifies that path is a non-empty XML .xctestrun plist
+// compatible with WritePerLeaseXCTestRun (the exact launch patcher): valid XML
+// plist root dict, references WebDriverAgentRunner-Runner.app and
+// WebDriverAgentRunner.xctest, and supports patching the production WDA
+// EnvironmentVariables overrides cleanly (S3-5).
 func ValidateXCTestRun(path string) error {
 	raw, err := readBoundedRegularFile(path, maxXCTestRunReadBytes)
 	if err != nil {
@@ -164,10 +166,7 @@ func ValidateXCTestRun(path string) error {
 		return errors.New("empty .xctestrun")
 	}
 	if bytes.HasPrefix(raw, []byte("bplist00")) {
-		if !bytes.Contains(raw, []byte("WebDriverAgentRunner-Runner.app")) || !bytes.Contains(raw, []byte("WebDriverAgentRunner.xctest")) {
-			return errors.New("binary .xctestrun missing WebDriverAgentRunner references")
-		}
-		return nil
+		return errors.New("binary .xctestrun is unsupported by per-lease EnvironmentVariables patching")
 	}
 	root, err := parseXMLPlist(raw)
 	if err != nil {
@@ -178,6 +177,19 @@ func ValidateXCTestRun(path string) error {
 	}
 	if !bytes.Contains(raw, []byte("WebDriverAgentRunner-Runner.app")) || !bytes.Contains(raw, []byte("WebDriverAgentRunner.xctest")) {
 		return errors.New(".xctestrun missing WebDriverAgentRunner-Runner.app or WebDriverAgentRunner.xctest reference")
+	}
+	patched, err := patchXCTestRunEnv(string(raw), map[string]string{
+		"USE_IP":                        "127.0.0.1",
+		"USE_PORT":                      "8100",
+		"MJPEG_SERVER_PORT":             "9100",
+		"UPGRADE_TIMESTAMP":             "ds-wda-validate",
+		"WDA_PRODUCT_BUNDLE_IDENTIFIER": DefaultWDARunnerBundleID,
+	})
+	if err != nil {
+		return fmt.Errorf(".xctestrun incompatible with launch env patching: %w", err)
+	}
+	if _, err := parseXMLPlist([]byte(patched)); err != nil {
+		return fmt.Errorf(".xctestrun invalid XML after env patch: %w", err)
 	}
 	return nil
 }

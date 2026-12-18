@@ -84,7 +84,72 @@ type Driver struct {
 	StartWDA func(ctx context.Context, req WDAStartRequest) (WDAHandle, error)
 }
 
-var _ hostcap.Driver = Driver{}
+var (
+	_ hostcap.Driver       = Driver{}
+	_ hostcap.OrphanReaper = Driver{}
+)
+
+// ReapOrphans scans <stateDir>/ios/wda-runners for dead-host WDA runner
+// journals, terminates any surviving host process or in-device WDA app, and
+// returns confirmed reaps and unconfirmed failures so the worker can park or
+// retire matching WDA cleanup_pending markers under pool.lock (S3-6).
+func (d Driver) ReapOrphans(ctx context.Context, stateDir string) hostcap.OrphanReapResult {
+	var out hostcap.OrphanReapResult
+	if stateDir == "" {
+		stateDir = d.WDA.StateDir
+	}
+	if stateDir == "" {
+		return out
+	}
+	if _, err := os.Stat(ios.WDARunnerJournalDir(stateDir)); err != nil {
+		return out
+	}
+	ops := d.Ops
+	if ops == nil {
+		ops = ios.Runner{}
+	}
+	xcrunPath := d.XcrunPath
+	if xcrunPath == "" {
+		xcrunPath, _ = ops.FindXcrun(d.Getenv)
+	}
+	pidAlive := d.PIDAlive
+	if pidAlive == nil {
+		pidAlive = defaultPIDAlive
+	}
+	reaped, failures, _ := (ios.Runner{}).ReapOrphanWDARunnersDetailed(ctx, stateDir, xcrunPath, pidAlive)
+	for _, r := range reaped {
+		kind := tunnel.DeviceKindPhysical
+		if r.IsSimulator {
+			kind = tunnel.DeviceKindSimulator
+		}
+		out.Reaped = append(out.Reaped, hostcap.OrphanReapEntry{
+			Serial:     r.UDID,
+			Platform:   tunnel.PlatformIOS,
+			DeviceKind: kind,
+			LeaseID:    r.LeaseID,
+			Fence:      r.Fence,
+		})
+	}
+	for _, f := range failures {
+		kind := tunnel.DeviceKindPhysical
+		if f.IsSimulator {
+			kind = tunnel.DeviceKindSimulator
+		}
+		detail := "orphan WDA runner cleanup unconfirmed"
+		if f.Err != nil {
+			detail += ": " + f.Err.Error()
+		}
+		out.Failed = append(out.Failed, hostcap.OrphanReapEntry{
+			Serial:     f.UDID,
+			Platform:   tunnel.PlatformIOS,
+			DeviceKind: kind,
+			LeaseID:    f.LeaseID,
+			Fence:      f.Fence,
+			Detail:     detail,
+		})
+	}
+	return out
+}
 
 type device struct {
 	ops            ios.Ops
@@ -126,10 +191,12 @@ type device struct {
 	wdaStatus    string
 	wdaDeleteRun atomic.Bool
 
-	cleanupOnce    sync.Once
-	cleanupPending atomic.Bool
-	cleanupErrMu   sync.Mutex
-	cleanupErr     error
+	cleanupOnce        sync.Once
+	cleanupPending     atomic.Bool
+	wdaCleanupPending  atomic.Bool
+	simShutdownPending atomic.Bool
+	cleanupErrMu       sync.Mutex
+	cleanupErr         error
 
 	bootedByLease bool
 	bootAttempted atomic.Bool
@@ -478,7 +545,7 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 			if err != nil {
 				var cperr *ios.WDACleanupPendingError
 				if errors.As(err, &cperr) && cperr != nil {
-					d.recordCleanupPending(cperr.CleanupErr)
+					d.recordWDACleanupPending(cperr.CleanupErr)
 				}
 				fail(err)
 				return
@@ -664,7 +731,7 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
 		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil {
-			d.recordCleanupPending(unconfirmed)
+			d.recordWDACleanupPending(unconfirmed)
 		}
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "create WDA session"}
 	}
@@ -674,7 +741,7 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
 		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil {
-			d.recordCleanupPending(unconfirmed)
+			d.recordWDACleanupPending(unconfirmed)
 		}
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
@@ -867,7 +934,7 @@ func (d *device) WaitCleanup() {
 				wdaCleanErr = errors.Join(wdaCleanErr, h.WaitCleanup())
 			}
 			if wdaCleanErr != nil {
-				d.recordCleanupPending(wdaCleanErr)
+				d.recordWDACleanupPending(wdaCleanErr)
 			}
 		}
 		if d.stagingDir != "" {
@@ -878,10 +945,19 @@ func (d *device) WaitCleanup() {
 			err := d.ops.ShutdownSimulator(shutCtx, d.xcrunPath, d.target.DeviceSet, d.target.UDID)
 			cancel()
 			if err != nil {
+				d.simShutdownPending.Store(true)
 				d.recordCleanupPending(err)
 			}
 		}
 	})
+}
+
+func (d *device) recordWDACleanupPending(err error) {
+	if err == nil {
+		return
+	}
+	d.wdaCleanupPending.Store(true)
+	d.recordCleanupPending(err)
 }
 
 func (d *device) recordCleanupPending(err error) {
@@ -894,10 +970,18 @@ func (d *device) recordCleanupPending(err error) {
 	d.cleanupErrMu.Unlock()
 }
 
-// CleanupPending reports whether post-barrier device cleanup (such as shutting
-// down a lease-booted simulator) failed confirmation and requires the slot to
-// be parked as cleanup_pending.
+// CleanupPending reports whether post-barrier device cleanup (such as WDA
+// termination or shutting down a lease-booted simulator) failed confirmation
+// and requires the slot to be parked as cleanup_pending.
 func (d *device) CleanupPending() bool { return d.cleanupPending.Load() }
+
+// WDACleanupPendingOnly reports true when CleanupPending was triggered solely
+// by unconfirmed WDA runner termination (and NOT by an unrelated failure such
+// as simulator shutdown), allowing confirmed later WDA orphan reap to retire
+// only the WDA parking state (S3-6).
+func (d *device) WDACleanupPendingOnly() bool {
+	return d.wdaCleanupPending.Load() && !d.simShutdownPending.Load()
+}
 
 // Close ensures Revoke and post-barrier housekeeping have completed and returns
 // any unconfirmed cleanup error (v1.0.0 spec §§2.2, 4.2).
