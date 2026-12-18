@@ -174,16 +174,24 @@ func (d Discoverer) eligibilityFor(dev hostcap.DiscoveredDevice) hostcap.WDAElig
 }
 
 // LiveWDAEligibility returns a pre-Grant eligibility evaluator that inspects
-// only the configured Apple Team ID / bundle ID and locally verified WDA
-// artifacts under <stateDir>/ios/wda/<version>/ without ever contacting WDA or
-// persisting any readiness boolean (v1.0.0 spec §7, S3-4, S3-5).
-func LiveWDAEligibility(stateDir, wdaVersion, appleTeamID, wdaBundleID string) func(hostcap.DiscoveredDevice) hostcap.WDAEligibility {
-	team := strings.TrimSpace(appleTeamID)
-	bundle := strings.TrimSpace(wdaBundleID)
+// only the configured Apple Team ID, bundle ID, and committed generation ID
+// against locally verified WDA artifacts under <stateDir>/ios/wda/<version>/
+// without ever contacting WDA or persisting any readiness boolean
+// (v1.0.0 spec §7, S3-4, S3-5, S3-9).
+func LiveWDAEligibility(cfg WDAConfig) func(hostcap.DiscoveredDevice) hostcap.WDAEligibility {
+	stateDir := cfg.StateDir
+	version := strings.TrimSpace(cfg.Version)
+	if version == "" {
+		version = "v16.15.3"
+	}
+	team := strings.TrimSpace(cfg.AppleTeamID)
+	bundle := strings.TrimSpace(cfg.BundleID)
+	gen := strings.TrimSpace(cfg.Generation)
 	return func(dev hostcap.DiscoveredDevice) hostcap.WDAEligibility {
-		arts := ios.FindWDABuildArtifactsForConfig(stateDir, wdaVersion, ios.WDALookupConfig{
+		arts := ios.FindWDABuildArtifactsForConfig(stateDir, version, ios.WDALookupConfig{
 			AppleTeamID: team,
 			WDABundleID: bundle,
+			Generation:  gen,
 		})
 		switch dev.DeviceKind {
 		case tunnel.DeviceKindSimulator:

@@ -46,7 +46,7 @@ device-slot lend setup --ios --apple-team-id <TEAMID> --wda-project /path/to/Web
 ```
 
 What is persisted:
-- `<stateDir>/lend/config.json` (`version: 1`, mode `0600`) stores only non-secret identifiers under `ios_wda` (`apple_team_id`, `wda_bundle_id`, `wda_version`, `sim_wda_port`, `sim_mjpeg_port`).
+- `<stateDir>/lend/config.json` (`version: 1`, mode `0600`) stores only non-secret identifiers under `ios_wda` (`apple_team_id`, `wda_bundle_id`, `wda_version`, `generation`, `sim_wda_port`, `sim_mjpeg_port`).
 - No certificate, private key, thumbprint, or `*_ready` boolean is persisted. Eligibility is computed live at picker and reservation time without contacting WDA.
 - Built artifacts live under `<stateDir>/ios/wda/v16.15.3/build-sim` (unsigned simulator runner) and `<stateDir>/ios/wda/v16.15.3/build-ios` (signed physical runner `.xctestrun` + `WebDriverAgentRunner-Runner.app`).
 

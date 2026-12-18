@@ -3,6 +3,7 @@ package ios
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -446,7 +447,7 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 		t.Fatal(err)
 	}
 
-	PruneOldWDAGenerations(stateDir, ver, "gen-keep", 2)
+	PruneOldWDAGenerations(stateDir, ver, []string{"gen-keep"}, 2)
 
 	if _, err := os.Stat(keepDir); err != nil {
 		t.Fatalf("keepGen was unexpectedly removed: %v", err)
@@ -464,12 +465,38 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 		t.Fatalf("expected stale incomplete staging dir to be pruned, stat err=%v", err)
 	}
 
+	// S3-10: Pinning two exact committed IDs (new + prev) MUST prune an
+	// uncommitted future-timestamped generation so it cannot displace prev.
+	committedNewDir := writeCompleted("gen-committed-new", 4000)
+	uncommittedFutureDir := writeCompleted("gen-interrupted-future", 9000)
+	PruneOldWDAGenerations(stateDir, ver, []string{"gen-committed-new", "gen-keep"}, 2)
+	if _, err := os.Stat(committedNewDir); err != nil {
+		t.Fatalf("committed new generation removed: %v", err)
+	}
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatalf("pinned predecessor gen-keep removed by uncommitted future manifest: %v", err)
+	}
+	if _, err := os.Stat(uncommittedFutureDir); !os.IsNotExist(err) {
+		t.Fatalf("expected interrupted future generation to be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(newestDir); !os.IsNotExist(err) {
+		t.Fatalf("expected older unpinned gen-newest to be pruned, stat err=%v", err)
+	}
+
 	// NextWDAGenerationTimestamp MUST stay strictly greater than every existing
 	// completed manifest even when the caller clock lags behind (e.g. NTP step
 	// or a synthetic future timestamp).
 	past := time.Unix(0, 500).UTC()
-	if got := NextWDAGenerationTimestamp(stateDir, ver, past); got != 3001 {
-		t.Fatalf("NextWDAGenerationTimestamp(past) = %d, want 3001", got)
+	gotTS, err := NextWDAGenerationTimestamp(stateDir, ver, past)
+	if err != nil || gotTS != 4001 {
+		t.Fatalf("NextWDAGenerationTimestamp(past) = (%d, %v), want (4001, nil)", gotTS, err)
+	}
+
+	// S3-12: Exhausted MaxInt64 timestamp MUST fail closed rather than saturate
+	// to a tie.
+	writeCompleted("gen-max-ts", math.MaxInt64)
+	if ts, err := NextWDAGenerationTimestamp(stateDir, ver, time.Now()); err == nil {
+		t.Fatalf("expected NextWDAGenerationTimestamp to fail closed on MaxInt64, got ts=%d", ts)
 	}
 
 	// WriteWDAGenerationManifest MUST NOT recreate a missing/pruned genDir.
@@ -483,5 +510,43 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 	}
 	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
 		t.Fatalf("WriteWDAGenerationManifest recreated missing genDir: stat err=%v", err)
+	}
+
+	// S3-9: Exact committed generation lookup resolves strictly that generation
+	// and never falls back to a newer uncommitted sibling manifest.
+	stPin := t.TempDir()
+	makeSimGen := func(id string, ts int64) {
+		dir := WDAGenerationDir(stPin, ver, id)
+		app := filepath.Join(dir, "build-sim", "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
+		if err := os.MkdirAll(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(app, "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
+		_ = os.WriteFile(filepath.Join(app, "WebDriverAgentRunner-Runner"), []byte("#!/bin/sh\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest", "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
+		if err := WriteWDAGenerationManifest(dir, WDAGenerationManifest{
+			Generation:        id,
+			WDAVersion:        ver,
+			SimBuilt:          true,
+			CompletedUnixNano: ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeSimGen("gen-committed", 1000)
+	makeSimGen("gen-uncommitted-newer", 5000)
+
+	artsPinned := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-committed"})
+	if !artsPinned.SimBuilt || artsPinned.Generation != "gen-committed" {
+		t.Fatalf("pinned lookup resolved %+v, want SimBuilt=true Generation=gen-committed", artsPinned)
+	}
+	artsMissingPin := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-deleted"})
+	if artsMissingPin.SimBuilt {
+		t.Fatalf("missing pinned generation must fail closed (never fall back to newer sibling), got %+v", artsMissingPin)
+	}
+	// Legacy config without generation ID explicitly falls back to newest manifest.
+	artsLegacy := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{})
+	if !artsLegacy.SimBuilt || artsLegacy.Generation != "gen-uncommitted-newer" {
+		t.Fatalf("legacy fallback lookup = %+v, want gen-uncommitted-newer", artsLegacy)
 	}
 }

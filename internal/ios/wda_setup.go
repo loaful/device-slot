@@ -103,10 +103,9 @@ func WriteWDAGenerationManifest(genDir string, m WDAGenerationManifest) error {
 
 // NextWDAGenerationTimestamp returns a strictly monotonic CompletedUnixNano
 // timestamp greater than every completed generation manifest currently under
-// <stateDir>/ios/wda/<version>/gens/. Callers must hold config.lock so each
-// newly published generation sorts strictly newest even across clock steps or
-// synthetic future timestamps (S3-4).
-func NextWDAGenerationTimestamp(stateDir, version string, now time.Time) int64 {
+// <stateDir>/ios/wda/<version>/gens/. Callers must hold config.lock. Fails
+// closed if an existing manifest already saturated math.MaxInt64 (S3-4, S3-12).
+func NextWDAGenerationTimestamp(stateDir, version string, now time.Time) (int64, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -117,7 +116,7 @@ func NextWDAGenerationTimestamp(stateDir, version string, now time.Time) int64 {
 	gensDir := WDAGenerationsDir(stateDir, version)
 	entries, err := os.ReadDir(gensDir)
 	if err != nil {
-		return ts
+		return ts, nil
 	}
 	for _, e := range entries {
 		if !e.IsDir() || !validGenerationID(e.Name()) {
@@ -125,26 +124,34 @@ func NextWDAGenerationTimestamp(stateDir, version string, now time.Time) int64 {
 		}
 		dir := filepath.Join(gensDir, e.Name())
 		if m, ok := readWDAGenerationManifest(dir, e.Name(), version); ok && m.CompletedUnixNano >= ts {
-			if m.CompletedUnixNano < math.MaxInt64 {
-				ts = m.CompletedUnixNano + 1
-			} else {
-				ts = math.MaxInt64
+			if m.CompletedUnixNano == math.MaxInt64 {
+				return 0, envelope.New(envelope.CodeInternal, "WDA generation timestamp exhausted under %s", gensDir)
 			}
+			ts = m.CompletedUnixNano + 1
 		}
 	}
-	return ts
+	return ts, nil
 }
 
-// PruneOldWDAGenerations keeps keepGen plus the newest (maxRetain-1) other
-// completed generations so in-flight readers on a recently superseded
-// generation finish undisturbed while bounding disk usage. Incomplete
-// in-progress generations (without manifest.json) younger than
-// staleIncompleteWDAGenAge (30 minutes, strictly > 2*wdaBuildTimeout) are
-// never removed so concurrent writers waiting for config.lock are never
-// disturbed (S3-4).
-func PruneOldWDAGenerations(stateDir, version, keepGen string, maxRetain int) {
+// PruneOldWDAGenerations keeps every pinned generation in keepGens (typically
+// the newly committed generation plus the immediately preceding committed
+// generation) plus up to max(0, maxRetain-len(presentPinned)) newest other
+// completed generations so in-flight readers on the previous committed
+// generation finish undisturbed and uncommitted interrupted manifests cannot
+// displace it (S3-4, S3-10). Incomplete in-progress generations (without
+// manifest.json) younger than staleIncompleteWDAGenAge (30 minutes, strictly
+// > 2*wdaBuildTimeout) are never removed so concurrent writers waiting for
+// config.lock are never disturbed.
+func PruneOldWDAGenerations(stateDir, version string, keepGens []string, maxRetain int) {
 	if maxRetain < 2 {
 		maxRetain = 2
+	}
+	keepSet := make(map[string]struct{}, len(keepGens))
+	for _, id := range keepGens {
+		id = strings.TrimSpace(id)
+		if id != "" && validGenerationID(id) {
+			keepSet[id] = struct{}{}
+		}
 	}
 	gensDir := WDAGenerationsDir(stateDir, version)
 	entries, err := os.ReadDir(gensDir)
@@ -166,8 +173,8 @@ func PruneOldWDAGenerations(stateDir, version, keepGen string, maxRetain int) {
 		m, ok := readWDAGenerationManifest(dir, e.Name(), version)
 		if !ok {
 			// Incomplete staging dir: prune only if stale (> 30m old) and not
-			// keepGen so a concurrent setup build is never disrupted.
-			if e.Name() != keepGen {
+			// pinned in keepSet so a concurrent setup build is never disrupted.
+			if _, pinned := keepSet[e.Name()]; !pinned {
 				if fi, serr := e.Info(); serr == nil && now.Sub(fi.ModTime()) > staleIncompleteWDAGenAge {
 					_ = os.RemoveAll(dir)
 				}
@@ -182,22 +189,19 @@ func PruneOldWDAGenerations(stateDir, version, keepGen string, maxRetain int) {
 		}
 		return completed[i].id > completed[j].id
 	})
-	hasKeep := false
-	if keepGen != "" {
-		for _, g := range completed {
-			if g.id == keepGen {
-				hasKeep = true
-				break
-			}
+	pinnedPresent := 0
+	for _, g := range completed {
+		if _, pinned := keepSet[g.id]; pinned {
+			pinnedPresent++
 		}
 	}
-	otherQuota := maxRetain
-	if hasKeep {
-		otherQuota = maxRetain - 1
+	otherQuota := maxRetain - pinnedPresent
+	if otherQuota < 0 {
+		otherQuota = 0
 	}
 	keptOthers := 0
 	for _, g := range completed {
-		if g.id == keepGen {
+		if _, pinned := keepSet[g.id]; pinned {
 			continue
 		}
 		if keptOthers < otherQuota {
@@ -291,11 +295,17 @@ func RunnerBundleID(wdaBundleID string, isSimulator bool) string {
 	return b + ".xctrunner"
 }
 
-// WDALookupConfig supplies the configured signing identifiers against which
-// physical WDA build products must verify (S3-4, S3-5).
+// WDALookupConfig supplies the configured signing and committed generation
+// identifiers against which WDA build products must verify (S3-4, S3-5, S3-9).
+// When Generation is non-empty, lookup resolves strictly that committed
+// generation directory (never selecting an uncommitted newer manifest); when
+// Generation is empty (configs predating ios_wda.generation or direct layout
+// tests), lookup falls back to the newest matching completed generation and
+// then the legacy direct build-sim / build-ios directories.
 type WDALookupConfig struct {
 	AppleTeamID string
 	WDABundleID string
+	Generation  string
 	Now         time.Time
 }
 
@@ -339,10 +349,27 @@ func FindWDABuildArtifactsForConfig(stateDir, version string, cfg WDALookupConfi
 	lookupCfg := WDALookupConfig{
 		AppleTeamID: strings.TrimSpace(cfg.AppleTeamID),
 		WDABundleID: strings.TrimSpace(cfg.WDABundleID),
+		Generation:  strings.TrimSpace(cfg.Generation),
 		Now:         now,
 	}
 
-	// 1. Scan completed staged generations sorted newest-first.
+	// 0. Exact committed generation from lend/config.json (S3-9): never fall
+	// back to an uncommitted sibling manifest or legacy directory when a
+	// committed generation ID is explicitly pinned.
+	if lookupCfg.Generation != "" {
+		if !validGenerationID(lookupCfg.Generation) {
+			return WDABuildArtifacts{}
+		}
+		dir := WDAGenerationDir(stateDir, version, lookupCfg.Generation)
+		m, ok := readWDAGenerationManifest(dir, lookupCfg.Generation, version)
+		if !ok {
+			return WDABuildArtifacts{}
+		}
+		return inspectWDABuildDirs(lookupCfg.Generation, filepath.Join(dir, "build-sim"), filepath.Join(dir, "build-ios"), lookupCfg, &m)
+	}
+
+	// 1. Explicit fallback for configs predating ios_wda.generation: scan
+	// completed staged generations sorted newest-first.
 	gensDir := WDAGenerationsDir(stateDir, version)
 	if entries, err := os.ReadDir(gensDir); err == nil {
 		type candidate struct {

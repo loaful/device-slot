@@ -28,6 +28,7 @@ import (
 type WDAConfig struct {
 	StateDir       string
 	Version        string // default "v16.15.3"
+	Generation     string // committed build generation ID from lend/config.json (optional fallback if empty)
 	AppleTeamID    string // configured Apple Team ID for physical devices
 	BundleID       string // configured PRODUCT_BUNDLE_IDENTIFIER for physical devices
 	SimWDAPort     int    // default 8100
@@ -638,6 +639,7 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 	arts := ios.FindWDABuildArtifactsForConfig(req.StateDir, version, ios.WDALookupConfig{
 		AppleTeamID: req.Config.AppleTeamID,
 		WDABundleID: req.Config.BundleID,
+		Generation:  req.Config.Generation,
 	})
 	if req.Target.IsSimulator {
 		if !arts.SimBuilt {

@@ -56,6 +56,7 @@ func TestMatrixC1LendConfigIOSWDA(t *testing.T) {
 				AppleTeamID:  "ABCDE12345",
 				WDABundleID:  DefaultWDABundleIDForTeam("ABCDE12345"),
 				WDAVersion:   DefaultWDAVersion,
+				Generation:   "gen-1700000000-abcdef01",
 				SimWDAPort:   8100,
 				SimMJPEGPort: 9100,
 			},
@@ -74,6 +75,7 @@ func TestMatrixC1LendConfigIOSWDA(t *testing.T) {
 		if loaded.IOSWDA.AppleTeamID != "ABCDE12345" ||
 			loaded.IOSWDA.WDABundleID != "com.loaful.device-slot.wda.abcde12345" ||
 			loaded.IOSWDA.WDAVersion != "v16.15.3" ||
+			loaded.IOSWDA.Generation != "gen-1700000000-abcdef01" ||
 			loaded.IOSWDA.SimWDAPort != 8100 ||
 			loaded.IOSWDA.SimMJPEGPort != 9100 {
 			t.Fatalf("unexpected ios_wda roundtrip: %+v", loaded.IOSWDA)
@@ -147,6 +149,18 @@ func TestMatrixC1LendConfigIOSWDA(t *testing.T) {
 			{
 				name: "invalid_wda_version",
 				body: `{"version":1,"ios_wda":{"wda_version":"../evil"}}`,
+			},
+			{
+				name: "invalid_generation_traversal",
+				body: `{"version":1,"ios_wda":{"wda_version":"v16.15.3","generation":"../escape"}}`,
+			},
+			{
+				name: "invalid_generation_slash",
+				body: `{"version":1,"ios_wda":{"wda_version":"v16.15.3","generation":"gen/bad"}}`,
+			},
+			{
+				name: "invalid_generation_dot",
+				body: `{"version":1,"ios_wda":{"wda_version":"v16.15.3","generation":".hidden"}}`,
 			},
 		}
 		for _, tc := range cases {

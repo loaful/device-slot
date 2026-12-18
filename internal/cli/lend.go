@@ -579,9 +579,14 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		targetIOSWDA = &normWDA
 
 		srcDir := ios.WDASourceDir(stateDir, normWDA.WDAVersion)
+		preGen := ""
+		if preCfg.IOSWDA != nil && preCfg.IOSWDA.EffectiveWDAVersion() == normWDA.WDAVersion {
+			preGen = preCfg.IOSWDA.EffectiveGeneration()
+		}
 		artsBefore := ios.FindWDABuildArtifactsForConfig(stateDir, normWDA.WDAVersion, ios.WDALookupConfig{
 			AppleTeamID: normWDA.AppleTeamID,
 			WDABundleID: normWDA.WDABundleID,
+			Generation:  preGen,
 			Now:         env.Now(),
 		})
 		srcMode := wdaProjectMode
@@ -754,6 +759,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		arts := ios.FindWDABuildArtifactsForConfig(stateDir, ver, ios.WDALookupConfig{
 			AppleTeamID: preCfg.IOSWDA.AppleTeamID,
 			WDABundleID: preCfg.IOSWDA.EffectiveWDABundleID(),
+			Generation:  preCfg.IOSWDA.EffectiveGeneration(),
 			Now:         env.Now(),
 		})
 		simDir := arts.SimBuildDir
@@ -881,6 +887,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		next.KeepAwake = &v
 		mutated = true
 	}
+	prevCommittedGen := ""
 	if targetIOSWDA != nil {
 		if dry {
 			cp := *targetIOSWDA
@@ -902,7 +909,20 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 					"concurrent lend setup --ios changed iOS WDA signing settings during build; retry",
 				)
 			}
+			// Capture the currently committed generation before SaveConfig so
+			// PruneOldWDAGenerations pins exact committed generations (S3-10).
+			if cfg.IOSWDA != nil && cfg.IOSWDA.EffectiveWDAVersion() == lockedWDA.WDAVersion {
+				prevCommittedGen = cfg.IOSWDA.EffectiveGeneration()
+				if prevCommittedGen == "" {
+					prevCommittedGen = ios.FindWDABuildArtifactsForConfig(stateDir, lockedWDA.WDAVersion, ios.WDALookupConfig{
+						AppleTeamID: cfg.IOSWDA.AppleTeamID,
+						WDABundleID: cfg.IOSWDA.EffectiveWDABundleID(),
+						Now:         env.Now(),
+					}).Generation
+				}
+			}
 			cp := lockedWDA
+			cp.Generation = stagedGenID
 			next.IOSWDA = &cp
 			mutated = true
 		}
@@ -947,6 +967,10 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 					stagedGenID,
 				)
 			}
+			ts, terr := ios.NextWDAGenerationTimestamp(stateDir, norm.IOSWDA.WDAVersion, env.Now())
+			if terr != nil {
+				return registry.Result{}, terr
+			}
 			manifest := ios.WDAGenerationManifest{
 				Generation:        stagedGenID,
 				WDAVersion:        norm.IOSWDA.WDAVersion,
@@ -955,7 +979,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				AppleTeamID:       norm.IOSWDA.AppleTeamID,
 				WDABundleID:       norm.IOSWDA.WDABundleID,
 				RunnerBundleID:    ios.RunnerBundleID(norm.IOSWDA.WDABundleID, false),
-				CompletedUnixNano: ios.NextWDAGenerationTimestamp(stateDir, norm.IOSWDA.WDAVersion, env.Now()),
+				CompletedUnixNano: ts,
 			}
 			if norm.IOSWDA.AppleTeamID == "" {
 				manifest.RunnerBundleID = ""
@@ -974,7 +998,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 		}
 		if stagedGenID != "" && norm.IOSWDA != nil {
 			cleanupStagedGen = false
-			ios.PruneOldWDAGenerations(stateDir, norm.IOSWDA.WDAVersion, stagedGenID, 2)
+			ios.PruneOldWDAGenerations(stateDir, norm.IOSWDA.WDAVersion, []string{stagedGenID, prevCommittedGen}, 2)
 		}
 	}
 	if cfgLock != nil {
@@ -1136,21 +1160,33 @@ func lendIOSOpsFor(env *registry.Env) ios.Ops {
 	return ios.Runner{Environ: env.Environ()}
 }
 
+func iosWDAConfigFromLend(stateDir string, cfg lend.Config) ioshost.WDAConfig {
+	appleTeamID := ""
+	if cfg.IOSWDA != nil {
+		appleTeamID = cfg.IOSWDA.AppleTeamID
+	}
+	return ioshost.WDAConfig{
+		StateDir:     stateDir,
+		Version:      cfg.IOSWDA.EffectiveWDAVersion(),
+		Generation:   cfg.IOSWDA.EffectiveGeneration(),
+		AppleTeamID:  appleTeamID,
+		BundleID:     cfg.IOSWDA.EffectiveWDABundleID(),
+		SimWDAPort:   cfg.IOSWDA.EffectiveSimWDAPort(),
+		SimMJPEGPort: cfg.IOSWDA.EffectiveSimMJPEGPort(),
+	}
+}
+
 func discoverLendIOSDevices(ctx context.Context, env *registry.Env, cfg lend.Config) ([]lend.DeviceOption, error) {
 	devSet, err := ios.ResolveDeviceSet("", env.Getenv, env.Home, env.Cwd)
 	if err != nil {
 		return nil, err
 	}
 	stateDir, _ := StateDir(env.Getenv, env.Home)
-	appleTeamID := ""
-	if cfg.IOSWDA != nil {
-		appleTeamID = cfg.IOSWDA.AppleTeamID
-	}
 	raw, err := (ioshost.Discoverer{
 		Client:         lendIOSClientFor(env),
 		DeviceSet:      devSet,
 		Getenv:         env.Getenv,
-		WDAEligibility: ioshost.LiveWDAEligibility(stateDir, cfg.IOSWDA.EffectiveWDAVersion(), appleTeamID, cfg.IOSWDA.EffectiveWDABundleID()),
+		WDAEligibility: ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, cfg)),
 	}).Discover(ctx)
 	if err != nil {
 		return nil, err
@@ -1576,18 +1612,7 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	if guiSess != nil {
 		onWDAStatus = guiSess.onWDAStatus
 	}
-	appleTeamID := ""
-	if cfg.IOSWDA != nil {
-		appleTeamID = cfg.IOSWDA.AppleTeamID
-	}
-	iosWDACfg := ioshost.WDAConfig{
-		StateDir:     stateDir,
-		Version:      cfg.IOSWDA.EffectiveWDAVersion(),
-		AppleTeamID:  appleTeamID,
-		BundleID:     cfg.IOSWDA.EffectiveWDABundleID(),
-		SimWDAPort:   cfg.IOSWDA.EffectiveSimWDAPort(),
-		SimMJPEGPort: cfg.IOSWDA.EffectiveSimMJPEGPort(),
-	}
+	iosWDACfg := iosWDAConfigFromLend(stateDir, cfg)
 	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
 		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
 			tunnel.PlatformAndroid: androidhost.Driver{},

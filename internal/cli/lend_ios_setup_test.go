@@ -207,12 +207,15 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 	}))
 	defer tlsSrv.Close()
 
-	runCLI := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.WDAFetchConfig, args ...string) (int, struct {
+	runCLIWithNow := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.WDAFetchConfig, nowFn func() time.Time, args ...string) (int, struct {
 		OK    bool            `json:"ok"`
 		Data  lendSetupOutput `json:"data"`
 		Error *envelope.Error `json:"error"`
 	}) {
 		t.Helper()
+		if nowFn == nil {
+			nowFn = time.Now
+		}
 		var outBuf, errBuf bytes.Buffer
 		envMap := map[string]string{
 			"DEVICE_SLOT_STATE_DIR": stateDir,
@@ -229,7 +232,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			},
 			Home:     stateDir,
 			Cwd:      stateDir,
-			Now:      time.Now,
+			Now:      nowFn,
 			WDAFetch: fetchCfg,
 		})
 		var doc struct {
@@ -241,6 +244,14 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatalf("parse lend setup JSON: %v stdout=%q stderr=%q", err, outBuf.String(), errBuf.String())
 		}
 		return code, doc
+	}
+	runCLI := func(t *testing.T, stateDir, binDir string, fetchCfg *upgrade.WDAFetchConfig, args ...string) (int, struct {
+		OK    bool            `json:"ok"`
+		Data  lendSetupOutput `json:"data"`
+		Error *envelope.Error `json:"error"`
+	}) {
+		t.Helper()
+		return runCLIWithNow(t, stateDir, binDir, fetchCfg, nil, args...)
 	}
 
 	t.Run("subflags_require_ios_and_no_ios_does_zero_wda_work", func(t *testing.T) {
@@ -353,7 +364,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 
 		// Before any setup: sim -> not_built, physical -> unsigned.
 		emptyState := t.TempDir()
-		evalEmpty := ioshost.LiveWDAEligibility(emptyState, upgrade.PinnedWDAVersion, "", "")
+		evalEmpty := ioshost.LiveWDAEligibility(ioshost.WDAConfig{StateDir: emptyState, Version: upgrade.PinnedWDAVersion})
 		if got := evalEmpty(simDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("empty sim eligibility = %q, want not_built", got)
 		}
@@ -362,7 +373,11 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 
 		// After sim-only setup (stateDir1): sim -> eligible, physical -> unsigned.
-		evalSimOnly := ioshost.LiveWDAEligibility(stateDir1, upgrade.PinnedWDAVersion, "", "")
+		cfg1, ok1, err1 := lend.LoadConfig(stateDir1)
+		if err1 != nil || !ok1 || cfg1.IOSWDA == nil || cfg1.IOSWDA.Generation == "" {
+			t.Fatalf("expected committed generation in stateDir1 config: ok=%v cfg=%+v err=%v", ok1, cfg1, err1)
+		}
+		evalSimOnly := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir1, cfg1))
 		if got := evalSimOnly(simDev); got != hostcap.WDAEligible {
 			t.Fatalf("sim-only sim eligibility = %q, want eligible", got)
 		}
@@ -371,21 +386,30 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 
 		// Team configured but physical not built yet -> not_built.
-		evalNotBuiltPhys := ioshost.LiveWDAEligibility(stateDir1, upgrade.PinnedWDAVersion, "TEAM123456", "com.loaful.device-slot.wda.team123456")
+		evalNotBuiltPhys := ioshost.LiveWDAEligibility(ioshost.WDAConfig{
+			StateDir: stateDir1, Version: upgrade.PinnedWDAVersion, Generation: cfg1.IOSWDA.Generation,
+			AppleTeamID: "TEAM123456", BundleID: "com.loaful.device-slot.wda.team123456",
+		})
 		if got := evalNotBuiltPhys(physDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("unbuilt physical with team eligibility = %q, want not_built", got)
 		}
 
 		// After full setup (stateDir2): both sim and physical -> eligible for matching team+bundle,
 		// and a different team/bundle stays not_built (S3-5).
-		evalFull := ioshost.LiveWDAEligibility(stateDir2, upgrade.PinnedWDAVersion, "TEAM123456", "com.loaful.device-slot.wda.team123456")
+		if loaded.IOSWDA.Generation == "" {
+			t.Fatalf("expected committed generation in stateDir2 config: %+v", loaded.IOSWDA)
+		}
+		evalFull := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir2, loaded))
 		if got := evalFull(simDev); got != hostcap.WDAEligible {
 			t.Fatalf("full sim eligibility = %q, want eligible", got)
 		}
 		if got := evalFull(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("full physical eligibility = %q, want eligible", got)
 		}
-		evalWrongTeam := ioshost.LiveWDAEligibility(stateDir2, upgrade.PinnedWDAVersion, "OTHERTEAM9", "com.loaful.device-slot.wda.otherteam9")
+		evalWrongTeam := ioshost.LiveWDAEligibility(ioshost.WDAConfig{
+			StateDir: stateDir2, Version: upgrade.PinnedWDAVersion, Generation: loaded.IOSWDA.Generation,
+			AppleTeamID: "OTHERTEAM9", BundleID: "com.loaful.device-slot.wda.otherteam9",
+		})
 		if got := evalWrongTeam(physDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("wrong-team physical eligibility = %q, want not_built", got)
 		}
@@ -527,7 +551,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		if err != nil || !ok || cfgAfterFail.IOSWDA == nil || cfgAfterFail.IOSWDA.AppleTeamID != "TEAMAAAAAA" {
 			t.Fatalf("failed rebuild corrupted lend/config.json: ok=%v cfg=%+v err=%v", ok, cfgAfterFail, err)
 		}
-		evalAfterFail := ioshost.LiveWDAEligibility(stateDir, cfgAfterFail.IOSWDA.EffectiveWDAVersion(), cfgAfterFail.IOSWDA.AppleTeamID, cfgAfterFail.IOSWDA.EffectiveWDABundleID())
+		evalAfterFail := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, cfgAfterFail))
 		if got := evalAfterFail(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("failed rebuild corrupted active TEAMAAAAAA artifacts: eligibility=%q, want eligible", got)
 		}
@@ -573,9 +597,24 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatalf("write uncommitted manifest: %v", err)
 		}
 		// Simulate crash before SaveConfig: on-disk lend/config.json is still TEAMAAAAAA.
-		evalCrash := ioshost.LiveWDAEligibility(stateDir, cfgAfterFail.IOSWDA.EffectiveWDAVersion(), cfgAfterFail.IOSWDA.AppleTeamID, cfgAfterFail.IOSWDA.EffectiveWDABundleID())
+		evalCrash := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, cfgAfterFail))
 		if got := evalCrash(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("interrupted publication before SaveConfig broke on-disk TEAMAAAAAA lookup: eligibility=%q, want eligible", got)
+		}
+
+		// S3-10: After one real successful publish (TEAMCCCCCC), the interrupted
+		// TEAMBBBBBB manifest MUST be pruned while the previous committed
+		// TEAMAAAAAA generation stays intact for an in-flight `lend accept`
+		// reader holding cfgAfterFail.
+		codeSingle, docSingle := runCLI(t, stateDir, binOK, fetchCfg, "--ios", "--apple-team-id", "TEAMCCCCCC", "--wda-bundle-id", "com.example.wda.c")
+		if codeSingle != 0 || !docSingle.OK {
+			t.Fatalf("single publish after interrupted manifest failed: code=%d doc=%+v", codeSingle, docSingle)
+		}
+		if got := evalCrash(physDev); got != hostcap.WDAEligible {
+			t.Fatalf("S3-10: reader of previous committed TEAMAAAAAA config after one publish: got=%q want=eligible", got)
+		}
+		if _, err := os.Stat(uncommittedDir); !os.IsNotExist(err) {
+			t.Fatalf("S3-10: expected interrupted uncommitted generation to be pruned, stat err=%v", err)
 		}
 
 		// 3. Concurrent setup for TEAMCCCCCC/com.c.wda vs TEAMDDDDDD/com.d.wda
@@ -610,7 +649,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		if (winTeam == "TEAMCCCCCC" && winBundle != "com.example.wda.c") || (winTeam == "TEAMDDDDDD" && winBundle != "com.example.wda.d") {
 			t.Fatalf("config team/bundle skewed: team=%q bundle=%q", winTeam, winBundle)
 		}
-		evalWin := ioshost.LiveWDAEligibility(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion(), winTeam, winBundle)
+		evalWin := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, finalCfg))
 		if got := evalWin(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("active generation skewed from published lend/config.json (%s/%s): eligibility=%q", winTeam, winBundle, got)
 		}
@@ -621,10 +660,85 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 	})
 
-	// S3-4 deterministic concurrency race: while Writer D holds config.lock and
-	// runs PruneOldWDAGenerations, a concurrent Writer C that finished building
-	// and is waiting on config.lock MUST NOT have written manifest.json yet and
-	// MUST NOT be pruned before it acquires config.lock and calls SaveConfig.
+	// S3-9: Simulator-only rebuild interrupted after manifest write under
+	// config.lock and before SaveConfig MUST NOT become visible to lock-free
+	// discovery or launch readers still reading the committed config.json.
+	t.Run("regression_S3_9_sim_rebuild_not_visible_before_config_commit", func(t *testing.T) {
+		stateDir := t.TempDir()
+		binOK := t.TempDir()
+		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-s39.log"))
+		fetchCfg := &upgrade.WDAFetchConfig{
+			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
+		}
+		code, doc := runCLI(t, stateDir, binOK, fetchCfg, "--ios")
+		if code != 0 || !doc.OK {
+			t.Fatalf("initial sim-only setup failed: code=%d doc=%+v", code, doc)
+		}
+		committedCfg, ok, err := lend.LoadConfig(stateDir)
+		if err != nil || !ok || committedCfg.IOSWDA == nil || committedCfg.IOSWDA.Generation == "" {
+			t.Fatalf("expected committed generation in sim-only config: ok=%v cfg=%+v err=%v", ok, committedCfg, err)
+		}
+		committedGen := committedCfg.IOSWDA.Generation
+
+		// Build a second simulator generation and write its manifest under
+		// config.lock using NextWDAGenerationTimestamp, then release the lock
+		// WITHOUT SaveConfig (modeling a crash right before config commit).
+		interruptedGen := ios.NewWDAGenerationID()
+		interruptedDir := ios.WDAGenerationDir(stateDir, upgrade.PinnedWDAVersion, interruptedGen)
+		envOK := func(k string) string {
+			if k == "PATH" {
+				return binOK + ":/usr/bin:/bin"
+			}
+			return ""
+		}
+		if err := (ios.Runner{}).BuildWDASimulator(context.Background(), envOK, ios.WDABuildOptions{
+			ProjectDir:     ios.WDASourceDir(stateDir, upgrade.PinnedWDAVersion),
+			DerivedDataDir: filepath.Join(interruptedDir, "build-sim"),
+		}); err != nil {
+			t.Fatalf("build interrupted sim gen: %v", err)
+		}
+		cfgLock, err := lock.AcquireNamed(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
+		if err != nil {
+			t.Fatalf("acquire config.lock: %v", err)
+		}
+		ts, err := ios.NextWDAGenerationTimestamp(stateDir, upgrade.PinnedWDAVersion, time.Now())
+		if err != nil {
+			_ = cfgLock.Release()
+			t.Fatalf("NextWDAGenerationTimestamp: %v", err)
+		}
+		if err := ios.WriteWDAGenerationManifest(interruptedDir, ios.WDAGenerationManifest{
+			Generation:        interruptedGen,
+			WDAVersion:        upgrade.PinnedWDAVersion,
+			SimBuilt:          true,
+			CompletedUnixNano: ts,
+		}); err != nil {
+			_ = cfgLock.Release()
+			t.Fatalf("write interrupted manifest: %v", err)
+		}
+		_ = cfgLock.Release()
+
+		// Lock-free reader loads lend/config.json and resolves artifacts as both
+		// LiveWDAEligibility and startDefaultWDA do.
+		cfgNow, ok, err := lend.LoadConfig(stateDir)
+		if err != nil || !ok || cfgNow.IOSWDA == nil {
+			t.Fatalf("LoadConfig: ok=%v err=%v", ok, err)
+		}
+		wdaCfg := iosWDAConfigFromLend(stateDir, cfgNow)
+		arts := ios.FindWDABuildArtifactsForConfig(wdaCfg.StateDir, wdaCfg.Version, ios.WDALookupConfig{
+			AppleTeamID: wdaCfg.AppleTeamID,
+			WDABundleID: wdaCfg.BundleID,
+			Generation:  wdaCfg.Generation,
+		})
+		if !arts.SimBuilt || arts.Generation != committedGen {
+			t.Fatalf("lookup before SaveConfig selected %q (SimBuilt=%v) instead of committed %q", arts.Generation, arts.SimBuilt, committedGen)
+		}
+	})
+
+	// S3-4 + S3-11 deterministic concurrency race: while Writer D holds
+	// config.lock and runs PruneOldWDAGenerations, a concurrent Writer C that
+	// finished building and is waiting on config.lock MUST NOT have written
+	// manifest.json yet and MUST NOT be pruned before it acquires config.lock
+	// and calls SaveConfig. Joins Writer C on every exit path.
 	t.Run("regression_S3_4_manifest_not_written_before_config_lock_survives_concurrent_prune", func(t *testing.T) {
 		stateDir := t.TempDir()
 		binOK := t.TempDir()
@@ -668,9 +782,19 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatalf("acquire config.lock: %v", err)
 		}
 		locked := true
+		doneC := make(chan int, 1)
+		writerStarted := false
+		writerJoined := false
 		defer func() {
 			if locked {
 				_ = cfgLock.Release()
+				locked = false
+			}
+			if writerStarted && !writerJoined {
+				select {
+				case <-doneC:
+				case <-time.After(10 * time.Second):
+				}
 			}
 		}()
 
@@ -678,27 +802,34 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		binC := t.TempDir()
 		writeFakeXcodebuildWithOpts(t, binC, filepath.Join(t.TempDir(), "xb-c.log"), fakeXcodeOpts{afterCodesignLog: afterCS})
 
-		doneC := make(chan int, 1)
+		// Signal deterministically when Writer C reaches its post-build
+		// InspectStagedWDABuildDir env.Now() call right before config.lock.
+		reachedPostBuild := make(chan struct{}, 1)
+		var signalledPostBuild atomic.Bool
+		nowC := func() time.Time {
+			if !signalledPostBuild.Load() {
+				if raw, rerr := os.ReadFile(afterCS); rerr == nil && strings.Contains(string(raw), "done") {
+					if signalledPostBuild.CompareAndSwap(false, true) {
+						reachedPostBuild <- struct{}{}
+					}
+				}
+			}
+			return time.Now()
+		}
+
+		writerStarted = true
 		go func() {
-			c, _ := runCLI(t, stateDir, binC, fetchCfg, "--ios", "--apple-team-id", "TEAMCCCCCC", "--wda-bundle-id", "com.example.wda.c")
+			c, _ := runCLIWithNow(t, stateDir, binC, fetchCfg, nowC, "--ios", "--apple-team-id", "TEAMCCCCCC", "--wda-bundle-id", "com.example.wda.c")
 			doneC <- c
 		}()
 
-		// Wait until Writer C has completed xcodebuild + codesign and reached config.lock.
-		deadline := time.Now().Add(10 * time.Second)
-		csDone := false
-		for time.Now().Before(deadline) {
-			if raw, rerr := os.ReadFile(afterCS); rerr == nil && strings.Contains(string(raw), "done") {
-				csDone = true
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-reachedPostBuild:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for Writer C post-build validation before config.lock")
 		}
-		if !csDone {
-			t.Fatalf("timed out waiting for Writer C fake codesign to complete")
-		}
-		// Give Writer C time to run post-build validation and block on config.lock.
-		time.Sleep(100 * time.Millisecond)
+		// Let Writer C finish the microsecond InspectStagedWDABuildDir and block on config.lock.
+		time.Sleep(50 * time.Millisecond)
 
 		// Find Writer C's staged directory and assert it has NO manifest.json while waiting on config.lock.
 		entries, err := os.ReadDir(ios.WDAGenerationsDir(stateDir, upgrade.PinnedWDAVersion))
@@ -734,7 +865,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		ios.PruneOldWDAGenerations(stateDir, upgrade.PinnedWDAVersion, genD, 2)
+		ios.PruneOldWDAGenerations(stateDir, upgrade.PinnedWDAVersion, []string{genD}, 2)
 
 		if _, serr := os.Stat(genCDir); serr != nil {
 			t.Fatalf("concurrent PruneOldWDAGenerations deleted Writer C's staged dir before C acquired config.lock: %v", serr)
@@ -748,6 +879,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 
 		select {
 		case codeC := <-doneC:
+			writerJoined = true
 			if codeC != 0 {
 				t.Fatalf("Writer C failed after config.lock release: code=%d", codeC)
 			}
@@ -756,11 +888,11 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 
 		finalCfg, ok, err := lend.LoadConfig(stateDir)
-		if err != nil || !ok || finalCfg.IOSWDA == nil || finalCfg.IOSWDA.AppleTeamID != "TEAMCCCCCC" {
-			t.Fatalf("unexpected final config after Writer C publish: ok=%v cfg=%+v err=%v", ok, finalCfg, err)
+		if err != nil || !ok || finalCfg.IOSWDA == nil || finalCfg.IOSWDA.AppleTeamID != "TEAMCCCCCC" || finalCfg.IOSWDA.Generation != genC {
+			t.Fatalf("unexpected final config after Writer C publish: ok=%v cfg=%+v wantGen=%q err=%v", ok, finalCfg, genC, err)
 		}
 		physDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "physical", Serial: "PHYS-LOCK"}
-		evalC := ioshost.LiveWDAEligibility(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion(), "TEAMCCCCCC", "com.example.wda.c")
+		evalC := ioshost.LiveWDAEligibility(iosWDAConfigFromLend(stateDir, finalCfg))
 		if got := evalC(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("Writer C published config whose generation is not eligible: got=%q want=eligible", got)
 		}
@@ -785,7 +917,10 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		if _, err := os.Stat(lend.ConfigPath(stateDir)); !os.IsNotExist(err) {
 			t.Fatalf("failed unsigned setup must not persist lend/config.json")
 		}
-		eval := ioshost.LiveWDAEligibility(stateDir, upgrade.PinnedWDAVersion, "TEAM999999", "com.loaful.device-slot.wda.team999999")
+		eval := ioshost.LiveWDAEligibility(ioshost.WDAConfig{
+			StateDir: stateDir, Version: upgrade.PinnedWDAVersion,
+			AppleTeamID: "TEAM999999", BundleID: "com.loaful.device-slot.wda.team999999",
+		})
 		physDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "physical", Serial: "PHYS-UNSIGNED"}
 		if got := eval(physDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("unsigned physical artifacts must stay not_built, got %q", got)

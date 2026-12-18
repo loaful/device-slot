@@ -40,9 +40,10 @@ const (
 )
 
 var (
-	appleTeamIDRe = regexp.MustCompile(`^[A-Z0-9]{10}$`)
-	wdaBundleIDRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,62}(\.[A-Za-z0-9][A-Za-z0-9-]{0,62})+$`)
-	wdaVersionRe  = regexp.MustCompile(`^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,31})?$`)
+	appleTeamIDRe     = regexp.MustCompile(`^[A-Z0-9]{10}$`)
+	wdaBundleIDRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,62}(\.[A-Za-z0-9][A-Za-z0-9-]{0,62})+$`)
+	wdaVersionRe      = regexp.MustCompile(`^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,31})?$`)
+	wdaGenerationIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$`)
 )
 
 // IOSWDAConfig holds non-secret iOS WebDriverAgent preparation identifiers in
@@ -52,6 +53,7 @@ type IOSWDAConfig struct {
 	AppleTeamID  string `json:"apple_team_id,omitempty"`
 	WDABundleID  string `json:"wda_bundle_id,omitempty"`
 	WDAVersion   string `json:"wda_version,omitempty"`
+	Generation   string `json:"generation,omitempty"`
 	SimWDAPort   int    `json:"sim_wda_port,omitempty"`
 	SimMJPEGPort int    `json:"sim_mjpeg_port,omitempty"`
 }
@@ -93,6 +95,16 @@ func ValidateWDAVersion(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if !wdaVersionRe.MatchString(s) {
 		return "", envelope.New(envelope.CodeInvalidInput, "wda_version %q must match vX.Y.Z", sanitize.Strip(raw))
+	}
+	return s, nil
+}
+
+// ValidateWDAGeneration checks that raw is a safe opaque build generation
+// directory identifier (no path separators or dots; S3-9).
+func ValidateWDAGeneration(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if !wdaGenerationIDRe.MatchString(s) {
+		return "", envelope.New(envelope.CodeInvalidInput, "ios_wda.generation %q must be a safe alphanumeric generation identifier", sanitize.Strip(raw))
 	}
 	return s, nil
 }
@@ -143,6 +155,13 @@ func (c IOSWDAConfig) Normalize() (IOSWDAConfig, error) {
 		}
 		out.WDAVersion = ver
 	}
+	if strings.TrimSpace(c.Generation) != "" {
+		gen, err := ValidateWDAGeneration(c.Generation)
+		if err != nil {
+			return IOSWDAConfig{}, err
+		}
+		out.Generation = gen
+	}
 	if c.SimWDAPort != 0 || c.SimMJPEGPort != 0 {
 		wp, mp, err := ValidateSimWDAPorts(c.SimWDAPort, c.SimMJPEGPort)
 		if err != nil {
@@ -176,6 +195,15 @@ func (c *IOSWDAConfig) EffectiveWDAVersion() string {
 		return DefaultWDAVersion
 	}
 	return c.WDAVersion
+}
+
+// EffectiveGeneration returns the committed build generation ID, or "" for
+// configs predating the generation field.
+func (c *IOSWDAConfig) EffectiveGeneration() string {
+	if c == nil {
+		return ""
+	}
+	return c.Generation
 }
 
 // EffectiveWDABundleID returns the configured WDA bundle ID or the default for
