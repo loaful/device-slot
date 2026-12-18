@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -52,7 +52,11 @@
       </div>
 
       <details id="diagnostics">
-        <summary>Diagnostics</summary>
+        <summary id="diagnostics-summary">Diagnostics</summary>
+        <div id="diag-meta" class="diag-meta">
+          <div class="diag-row"><span class="diag-key">Rights</span><span id="diag-rights" class="diag-val"></span></div>
+          <div id="diag-link-row" class="diag-row" hidden><span class="diag-key">Link</span><span id="diag-link" class="diag-val"></span></div>
+        </div>
         <div id="screen-status">Connecting…</div>
       </details>
     </aside>

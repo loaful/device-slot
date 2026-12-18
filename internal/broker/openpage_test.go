@@ -40,7 +40,7 @@ func openPageTokensDriftError(page string, tokens []byte) string {
 	if !ok2 {
 		return "openpage.html is missing " + sharedTokensEndMark + " marker"
 	}
-	want := strings.TrimRight(string(tokens), "\n")
+	want := strings.TrimSuffix(strings.TrimSuffix(string(tokens), "\n"), "\r")
 	if inlined != want {
 		return "inlined shared tokens block in openpage.html drifted from tests/screen-browser/src/ui/tokens.css; run `npm --prefix tests/screen-browser run build:embed`"
 	}
@@ -121,9 +121,9 @@ func TestOpenPageIsPassiveAndExplainsRoles(t *testing.T) {
 	// Both roles, explicit owner button CTA, and direct_url / TTY fallback copy are present.
 	for _, required := range []string{
 		`<button type="button" id="open" class="btn">`,
-		"手机持有人", "发起借用的一方", "Phone owner", "Caller",
-		"我是手机持有人，打开 device-slot 授权",
-		"I am the phone owner, open device-slot to approve",
+		"设备持有人", "发起借用的一方", "Device owner", "Caller",
+		"我是设备持有人，打开 device-slot 授权",
+		"I am the device owner, open device-slot to approve",
 		"device-slot lend setup",
 		"device-slot lend accept",
 		"direct_url",

@@ -1,40 +1,5 @@
-/* screenui styles: always-dark darkroom stage using shared tokens from /tokens.css. */
-
-:root {
-  color-scheme: dark;
-
-  /* Force darkroom palette regardless of host OS appearance */
-  --surface-bg: #0b0c0e;
-  --surface-card: #15171c;
-  --surface-inset: #1d2027;
-  --surface-hover: #252932;
-  --surface-disabled: #181b21;
-  --text-primary: #f3f4f6;
-  --text-secondary: #a2a8b4;
-  --text-muted: #858c99;
-  --border-hairline: rgba(255, 255, 255, 0.11);
-  --border-strong: rgba(255, 255, 255, 0.22);
-  --accent: #0a84ff;
-  --accent-fill: #0066cc;
-  --accent-hover: #0071e3;
-  --accent-text: #58a6ff;
-  --accent-ink: #ffffff;
-  --accent-surface: #10233a;
-  --status-ok: #30d158;
-  --status-ok-text: #30d158;
-  --status-ok-ink: #0b0c0e;
-  --status-ok-surface: #11261a;
-  --status-warn: #ffd60a;
-  --status-warn-text: #ffd60a;
-  --status-warn-ink: #0b0c0e;
-  --status-warn-surface: #29220a;
-  --status-danger: #ff453a;
-  --status-danger-fill: #cf222e;
-  --status-danger-hover: #b31b26;
-  --status-danger-text: #ff6961;
-  --status-danger-ink: #ffffff;
-  --status-danger-surface: #2c1416;
-}
+/* screenui styles: always-dark darkroom stage consuming shared tokens from /tokens.css
+ * via <html data-theme="dark">. Zero duplicated palette overrides here. */
 
 * {
   box-sizing: border-box;
@@ -373,6 +338,11 @@ input {
   background: var(--surface-bg);
 }
 
+input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
 button:disabled,
 input:disabled {
   opacity: 0.45;
@@ -392,7 +362,8 @@ summary:focus-visible {
   color: var(--status-danger-ink);
   font-size: var(--text-xs);
   font-weight: 600;
-  min-height: 32px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
   padding: var(--space-1) var(--space-3);
 }
 
@@ -411,11 +382,46 @@ summary:focus-visible {
 }
 
 #diagnostics summary {
+  display: flex;
+  align-items: center;
+  min-height: var(--target-min);
   color: var(--text-muted);
   cursor: pointer;
   font-size: var(--text-xs);
   font-weight: 500;
   padding-block: var(--space-1);
+}
+
+.diag-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-block-start: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--surface-bg);
+  border: 1px solid var(--border-hairline);
+}
+
+.diag-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.diag-key {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.diag-val {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 
 #screen-status {
@@ -540,12 +546,6 @@ summary:focus-visible {
 @media (max-width: 768px) {
   input {
     font-size: 1rem;
-  }
-}
-
-@media (pointer: coarse) {
-  #release-btn {
-    min-height: 44px;
   }
 }
 

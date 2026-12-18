@@ -98,7 +98,7 @@ function syncOpenPageTokens() {
   if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
     throw new Error(`internal/broker/openpage.html is missing ${beginMarker} .. ${endMarker} markers`);
   }
-  const tokensText = tokensBytes.toString("utf8").trimEnd();
+  const tokensText = tokensBytes.toString("utf8").replace(/\r?\n$/, "");
   const updated =
     html.slice(0, startIdx + beginMarker.length) +
     "\n" +

@@ -1011,14 +1011,20 @@
   }
   function activeCapabilityChips(c, rights, act, st) {
     const isIOS = isIOSContext(st, act);
-    const wdaDegraded = Boolean(act.wda_status && act.wda_status !== "ready");
-    if (rights === "debug") {
-      if (isIOS) {
-        if (wdaDegraded) return [c.capIOSCLI];
-        return act.wda_status === "ready" ? [c.capIOSCLI, c.capLiveScreen, c.capTouch] : [c.capIOSCLI];
+    if (isIOS) {
+      const wdaReady = act.wda_status === "ready";
+      if (rights === "debug") {
+        return wdaReady ? [c.capIOSCLI, c.capLiveScreen, c.capTouch] : [c.capIOSCLI];
       }
-      return [c.capADB, c.capLiveScreen, c.capTouch];
+      if (rights === "interact") {
+        return wdaReady ? [c.capLiveScreen, c.capTouch] : [];
+      }
+      if (rights === "view") {
+        return wdaReady ? [c.capLiveScreen, c.capViewOnly] : [];
+      }
+      return [c.capInfoOnly];
     }
+    if (rights === "debug") return [c.capADB, c.capLiveScreen, c.capTouch];
     if (rights === "interact") return [c.capLiveScreen, c.capTouch];
     if (rights === "view") return [c.capLiveScreen, c.capViewOnly];
     return [c.capInfoOnly];
@@ -1795,6 +1801,7 @@
       container.removeChild(container.firstChild);
     }
     const chips = activeCapabilityChips(c, effRights, act, st);
+    container.hidden = chips.length === 0;
     for (const label of chips) {
       const chip = document.createElement("span");
       chip.className = "cap-chip";

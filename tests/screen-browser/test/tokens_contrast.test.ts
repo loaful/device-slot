@@ -45,13 +45,15 @@ function extractVars(cssBlock: string): Map<string, string> {
 }
 
 function parseTokenThemes(css: string): { light: Map<string, string>; dark: Map<string, string> } {
-  const darkMatch = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?)\n\}/.exec(css);
-  assert.ok(darkMatch, "tokens.css must declare @media (prefers-color-scheme: dark)");
-  const withoutMedia = css.replace(/@media[\s\S]*?\n\}/g, "");
-  const light = extractVars(withoutMedia);
-  const dark = new Map(light);
-  for (const [k, v] of extractVars(darkMatch[1]!)) {
-    dark.set(k, v);
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const lightMatch = /@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)\s*\{([\s\S]*?)\n\}/.exec(clean);
+  assert.ok(lightMatch, "tokens.css must declare @media (prefers-color-scheme: light)");
+  assert.ok(clean.includes(':root[data-theme="dark"]'), 'tokens.css must declare :root[data-theme="dark"] for forced darkroom');
+  const withoutMedia = clean.replace(/@media[\s\S]*?\n\}/g, "");
+  const dark = extractVars(withoutMedia);
+  const light = new Map(dark);
+  for (const [k, v] of extractVars(lightMatch[1]!)) {
+    light.set(k, v);
   }
   return { light, dark };
 }
@@ -177,6 +179,37 @@ test("every text/surface pair in tokens.css meets WCAG AA (4.5:1 body, 3:1 UI)",
         ratio >= 4.5,
         `darkroom contrast FAIL: ${fg}(${dark.get(fg)}) on ${bg}(${dark.get(bg)}) = ${ratio.toFixed(2)}:1 (need >= 4.5:1)`,
       );
+    }
+  }
+});
+
+test("screenui consumes shared dark tokens with zero palette shadowing and all surfaces animate only transform/opacity", () => {
+  const screenCSS = fs.readFileSync(path.join(PKG_DIR, "src", "ui", "app.css"), "utf8");
+  const lendCSS = fs.readFileSync(path.join(PKG_DIR, "src", "lend", "app.css"), "utf8");
+  const openHTML = fs.readFileSync(path.join(PKG_DIR, "..", "..", "internal", "broker", "openpage.html"), "utf8");
+
+  // S1-1: screenui app.css must never shadow palette custom properties from tokens.css.
+  assert.doesNotMatch(
+    screenCSS,
+    /--(?:surface|text|border|accent|status)-[a-z-]+\s*:/i,
+    "screenui app.css must not redeclare shared palette tokens from tokens.css",
+  );
+
+  // S1-9: every CSS transition across all three surfaces may animate only transform or opacity.
+  for (const [label, css] of [
+    ["screenui/app.css", screenCSS],
+    ["lendui/app.css", lendCSS],
+    ["broker/openpage.html", openHTML],
+  ] as const) {
+    for (const m of css.matchAll(/transition\s*:\s*([^;{}]+)/gi)) {
+      const raw = m[1]!.trim();
+      for (const part of raw.split(",")) {
+        const prop = part.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+        assert.ok(
+          prop === "transform" || prop === "opacity" || prop === "none",
+          `${label}: transition property "${prop}" violates §9.2 transform/opacity-only rule (${raw})`,
+        );
+      }
     }
   }
 });

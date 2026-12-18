@@ -1414,6 +1414,9 @@ class ScreenShell {
   #rights: HTMLElement;
   #countdown: HTMLElement;
   #linkState: HTMLElement;
+  #diagRights: HTMLElement | null;
+  #diagLink: HTMLElement | null;
+  #diagLinkRow: HTMLElement | null;
   #lastCarrier: string | undefined;
   #release: HTMLButtonElement;
   #textInput: HTMLInputElement;
@@ -1455,6 +1458,9 @@ class ScreenShell {
     this.#rights = byId("rights-badge");
     this.#countdown = byId("countdown");
     this.#linkState = byId("link-state");
+    this.#diagRights = document.getElementById("diag-rights");
+    this.#diagLink = document.getElementById("diag-link");
+    this.#diagLinkRow = document.getElementById("diag-link-row");
     this.#release = byId<HTMLButtonElement>("release-btn");
     this.#textInput = byId<HTMLInputElement>("text-input");
     this.#notice = byId("notice");
@@ -1712,6 +1718,16 @@ class ScreenShell {
     const linkText = this.#released ? "" : formatLinkState(this.#lease?.link);
     if (this.#linkState.textContent !== linkText) this.#linkState.textContent = linkText;
     this.#linkState.hidden = linkText === "";
+    if (this.#diagRights) {
+      const diagRightsText = rights === "view" ? "View only" : rights || "pending";
+      if (this.#diagRights.textContent !== diagRightsText) this.#diagRights.textContent = diagRightsText;
+    }
+    if (this.#diagLink) {
+      if (this.#diagLink.textContent !== linkText) this.#diagLink.textContent = linkText;
+    }
+    if (this.#diagLinkRow) {
+      this.#diagLinkRow.hidden = linkText === "";
+    }
     this.#fit();
     const ack = st.lastInputAck;
     const ackNote = ack && !ack.ok ? `Last input refused: ${ack.code ?? "error"} ${ack.message ?? ""}`.trim() : "";

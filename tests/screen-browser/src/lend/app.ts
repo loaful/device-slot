@@ -933,6 +933,7 @@ function renderActiveCaps(c: LendCopy, effRights: string, act: ActiveView, st: S
     container.removeChild(container.firstChild);
   }
   const chips = activeCapabilityChips(c, effRights, act, st);
+  container.hidden = chips.length === 0;
   for (const label of chips) {
     const chip = document.createElement("span");
     chip.className = "cap-chip";

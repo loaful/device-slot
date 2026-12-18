@@ -145,6 +145,60 @@ async function assertNoHorizontalOverflow(page: Page, label: string): Promise<vo
   );
 }
 
+async function assertCoarseTargets(page: Page, label: string): Promise<void> {
+  const failures = await page.evaluate(() => {
+    const out: string[] = [];
+    const controls = Array.from(
+      document.querySelectorAll<HTMLElement>("button:not([hidden]), summary:not([hidden]), input[type='text']:not([hidden])"),
+    );
+    for (const el of controls) {
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden") continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 && r.height <= 0) continue;
+      const tag = el.id ? `#${el.id}` : el.tagName.toLowerCase();
+      if (r.width < 43.5 || r.height < 43.5) {
+        out.push(`${tag} is ${r.width.toFixed(1)}x${r.height.toFixed(1)} (< 44x44)`);
+      }
+    }
+    return out;
+  });
+  assert.deepEqual(failures, [], `${label}: coarse-pointer tap target floor failed`);
+}
+
+async function assertPlaceholderContrast(page: Page, selector: string, label: string): Promise<void> {
+  const res = await page.evaluate((sel) => {
+    const el = document.querySelector<HTMLElement>(sel);
+    if (!el) return null;
+    const parseRGB = (css: string): [number, number, number] | null => {
+      const m = /rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)/.exec(css);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3])];
+    };
+    const lum = ([r, g, b]: [number, number, number]): number => {
+      const ch = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+    };
+    const fgRaw = getComputedStyle(el, "::placeholder").color;
+    const bgRaw = getComputedStyle(el).backgroundColor;
+    const fg = parseRGB(fgRaw);
+    const bg = parseRGB(bgRaw);
+    if (!fg || !bg) return { fgRaw, bgRaw, ratio: 0 };
+    const l1 = lum(fg);
+    const l2 = lum(bg);
+    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    return { fgRaw, bgRaw, ratio };
+  }, selector);
+  assert.ok(res, `${label}: missing ${selector}`);
+  assert.ok(
+    res.ratio >= 4.5,
+    `${label}: placeholder contrast ${res.fgRaw} on ${res.bgRaw} = ${res.ratio.toFixed(2)}:1 < 4.5:1`,
+  );
+}
+
 async function waitSettledPaint(page: Page): Promise<void> {
   await page.evaluate(async () => {
     if (document.fonts && document.fonts.ready) {
@@ -192,7 +246,7 @@ async function assertStatusBarNoOverlap(page: Page, label: string): Promise<void
     const bar = document.getElementById("status-bar");
     if (!bar) return ["missing #status-bar"];
     const barRect = bar.getBoundingClientRect();
-    const ids = ["conn-state", "device-meta", "rights-badge", "countdown", "link-state", "release-btn"];
+    const ids = ["conn-state", "device-label", "rights-badge", "countdown", "link-state", "release-btn"];
     const visible: Array<{ id: string; rect: DOMRect }> = [];
     for (const id of ids) {
       const el = document.getElementById(id);
@@ -305,8 +359,15 @@ test(
       const consent = await page.locator("#consent-text").textContent();
       assert.ok(consent?.includes("loopback services"), `expected virtual emulator notice in consent: ${consent}`);
 
-      // Verify focus-visible outline >= 2px on primary Grant button.
-      await page.locator("#btn-grant").focus();
+      // Verify focus-visible outline >= 2px on primary Grant button via keyboard Tab navigation.
+      await page.locator("#btn-deny").focus();
+      await page.keyboard.press("Tab");
+      const grantFocused = await page.evaluate(() => document.activeElement?.id === "btn-grant");
+      assert.equal(grantFocused, true, "expected Tab from #btn-deny to land on #btn-grant");
+      const grantOutline = await page.evaluate(() =>
+        Number.parseFloat(getComputedStyle(document.getElementById("btn-grant")!).outlineWidth),
+      );
+      assert.ok(grantOutline >= 2, `expected :focus-visible outline >= 2px on #btn-grant, got ${grantOutline}px`);
       await page.keyboard.press("Enter");
       await page.waitForSelector("#view-active:not([hidden])");
 
@@ -346,6 +407,30 @@ test(
       await assertNoHorizontalOverflow(page, "lendui ended 1440x900");
       await assertCleanPage(page, col, "lendui");
       await ctx.close();
+
+      // S1-5: coarse-pointer tap target floor (>= 44x44) on lendui including language switch.
+      const touchProc = await startTestProc(
+        lendHarnessBin,
+        "TestLendUIPageHarness",
+        { DEVICE_SLOT_LENDUI_HARNESS: "1", DEVICE_SLOT_LENDUI_HARNESS_MODE: "normal" },
+        "DS_LEND_READY=",
+      );
+      const touchCtx = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      try {
+        const touchPage = await touchCtx.newPage();
+        const touchCol = await attachCollectors(touchPage);
+        await touchPage.goto(touchProc.ready, { waitUntil: "domcontentloaded" });
+        await touchPage.waitForSelector("#view-pending:not([hidden])");
+        await assertCoarseTargets(touchPage, "lendui coarse 390x844");
+        await assertCleanPage(touchPage, touchCol, "lendui coarse");
+      } finally {
+        await touchCtx.close();
+        await touchProc.stop();
+      }
     } finally {
       await proc.stop();
     }
@@ -372,10 +457,47 @@ test(
 
       const ownerDescZh = await page.locator("#role-owner-desc").textContent();
       assert.ok(ownerDescZh?.includes("Android 或 iOS"), `expected cross-platform ZH copy, got ${ownerDescZh}`);
+      assert.equal(await page.locator("#role-owner-title").textContent(), "设备持有人");
       await page.click("#lang-en");
       const ownerDescEn = await page.locator("#role-owner-desc").textContent();
       assert.ok(ownerDescEn?.includes("Android or iOS"), `expected cross-platform EN copy, got ${ownerDescEn}`);
+      assert.equal(await page.locator("#role-owner-title").textContent(), "Device owner");
       await page.click("#lang-zh");
+
+      // S1-2: Copy button rejects gracefully without pageerror or false "已复制", and succeeds on resolve.
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: () => Promise.reject(new DOMException("denied", "NotAllowedError")),
+          },
+        });
+      });
+      await page.click("#copy-cmd");
+      await page.waitForTimeout(50);
+      assert.equal(await page.locator("#copy-cmd").textContent(), "复制命令");
+      await assertCleanPage(page, col, "/open rejected clipboard");
+
+      await page.evaluate(() => {
+        const w = window as unknown as { __dsCopied?: string[] };
+        w.__dsCopied = [];
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: (t: string) => {
+              w.__dsCopied!.push(t);
+              return Promise.resolve();
+            },
+          },
+        });
+      });
+      await page.click("#copy-cmd");
+      await page.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "已复制");
+      const copied = await page.evaluate(() => (window as unknown as { __dsCopied?: string[] }).__dsCopied ?? []);
+      assert.deepEqual(copied, ["device-slot lend accept"]);
+      // Reset back to default label before screenshots.
+      await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#ready:not([hidden])");
 
       for (const scheme of ["light", "dark"] as const) {
         await page.emulateMedia({ colorScheme: scheme });
@@ -397,6 +519,23 @@ test(
       }
       await assertCleanPage(page, col, "/open");
       await ctx.close();
+
+      // S1-5: coarse-pointer tap targets >= 44x44 on /open (including language toggle and copy button).
+      const touchCtx = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      try {
+        const touchPage = await touchCtx.newPage();
+        const touchCol = await attachCollectors(touchPage);
+        await touchPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+        await touchPage.waitForSelector("#ready:not([hidden])");
+        await assertCoarseTargets(touchPage, "/open coarse 390x844");
+        await assertCleanPage(touchPage, touchCol, "/open coarse");
+      } finally {
+        await touchCtx.close();
+      }
     } finally {
       await proc.stop();
     }
@@ -437,9 +576,14 @@ test(
         timeout: 15_000,
       });
 
-      // Even under OS light mode, screenui stays darkroom (#0b0c0e = rgb(11, 12, 14)).
+      // S1-1: screenui consumes shared tokens.css directly (no palette shadowing) under BOTH OS themes.
       const stageBg = await page.evaluate(() => getComputedStyle(document.getElementById("stage")!).backgroundColor);
       assert.equal(stageBg, "rgb(11, 12, 14)", `expected darkroom stage bg rgb(11, 12, 14), got ${stageBg}`);
+      // S1-5: fine-pointer #release-btn meets the 36px --target-min floor.
+      const releaseBox = await page.locator("#release-btn").boundingBox();
+      assert.ok(releaseBox && releaseBox.height >= 36, `expected fine-pointer #release-btn height >= 36px, got ${releaseBox?.height}`);
+      // S1-6: rendered #text-input placeholder meets WCAG AA 4.5:1 against input background.
+      await assertPlaceholderContrast(page, "#text-input", "screenui live 1440x900");
 
       for (const vp of VIEWPORTS) {
         await page.setViewportSize({ width: vp.width, height: vp.height });
@@ -457,14 +601,60 @@ test(
           );
           assert.ok(inputFontSize >= 16, `screenui ${vp.name}: #text-input fontSize=${inputFontSize}px < 16px`);
         }
+        if (vp.name === "320x568" || vp.name === "390x844") {
+          // S1-4: narrow viewports expose rights and link telemetry inside #diagnostics without shifting #stage.
+          await page.locator("#diagnostics summary").click();
+          const diagRights = await page.locator("#diag-rights").textContent();
+          const diagLink = await page.locator("#diag-link").textContent();
+          assert.equal(diagRights, "interact", `screenui ${vp.name}: expected #diag-rights=interact`);
+          assert.ok(
+            diagLink?.includes("relay") && diagLink.includes("epoch 2"),
+            `screenui ${vp.name}: expected #diag-link telemetry, got ${diagLink}`,
+          );
+          await page.locator("#diagnostics summary").click();
+        }
         if (vp.name === "1440x900" || vp.name === "390x844" || vp.name === "844x390") {
           await maybeShot(page, `screenui-live-${vp.name}.png`);
         }
       }
 
       await assertCleanPage(page, col, "screenui");
-      // Coarse pointer targets >= 44px.
       await ctx.close();
+
+      // S1-1 live token propagation proof: mutating dark --accent in /tokens.css takes effect
+      // on screenui under BOTH OS light and OS dark themes (proving zero palette shadowing).
+      const uiProcTok = await startTestProc(
+        screenPageBin,
+        "TestScreenUIPageHarness",
+        {
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: readyJSON.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+        },
+        "DS_UI_READY=",
+      );
+      const tokCtx = await browser.newContext({ viewport: { width: 1024, height: 768 }, colorScheme: "light" });
+      try {
+        const tokPage = await tokCtx.newPage();
+        await tokPage.route("**/tokens.css", async (route) => {
+          const resp = await route.fetch();
+          const body = (await resp.text()).replace("--accent: #0a84ff;", "--accent: #77ccff;");
+          await route.fulfill({ response: resp, body });
+        });
+        await tokPage.goto(uiProcTok.ready, { waitUntil: "domcontentloaded" });
+        for (const scheme of ["light", "dark"] as const) {
+          await tokPage.emulateMedia({ colorScheme: scheme });
+          const effAccent = await tokPage.evaluate(() =>
+            getComputedStyle(document.documentElement).getPropertyValue("--accent").trim().toLowerCase(),
+          );
+          assert.equal(effAccent, "#77ccff", `screenui under OS ${scheme} did not reflect /tokens.css --accent`);
+        }
+      } finally {
+        await uiProcTok.stop();
+        await tokCtx.close();
+      }
+
+      // S1-5: coarse pointer targets >= 44x44 across buttons, input, release, and diagnostics summary.
       const touchCtx = await browser.newContext({
         viewport: { width: 390, height: 844 },
         hasTouch: true,
@@ -472,7 +662,6 @@ test(
       });
       const touchPage = await touchCtx.newPage();
       const touchCol = await attachCollectors(touchPage);
-      // Reuse a second screenui instance since boot tokens are single-use.
       const uiProc2 = await startTestProc(
         screenPageBin,
         "TestScreenUIPageHarness",
@@ -488,16 +677,9 @@ test(
         await touchPage.waitForFunction(() => document.getElementById("conn-state")?.textContent === "Live", null, {
           timeout: 15_000,
         });
-        const minTarget = await touchPage.evaluate(() => {
-          const btns = Array.from(document.querySelectorAll<HTMLElement>("button:not([hidden])"));
-          let minH = Infinity;
-          for (const b of btns) {
-            const r = b.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) minH = Math.min(minH, r.height);
-          }
-          return minH;
-        });
-        assert.ok(minTarget >= 44, `coarse pointer button min height=${minTarget}px < 44px`);
+        await assertCoarseTargets(touchPage, "screenui coarse 390x844");
+        await touchPage.setViewportSize({ width: 320, height: 568 });
+        await assertCoarseTargets(touchPage, "screenui coarse 320x568");
         await assertCleanPage(touchPage, touchCol, "screenui touch");
       } finally {
         await uiProc2.stop();

@@ -226,8 +226,8 @@ func TestLendUISecurityBoundaryFakeBrowser(t *testing.T) {
 			if !strings.Contains(text, "color-scheme: light dark") {
 				t.Fatalf("tokens.css missing color-scheme: light dark")
 			}
-			if !strings.Contains(text, "prefers-color-scheme: dark") {
-				t.Fatalf("tokens.css missing dark theme overrides")
+			if !strings.Contains(text, "prefers-color-scheme: light") || !strings.Contains(text, `data-theme="dark"`) {
+				t.Fatalf("tokens.css missing light/darkroom theme selectors")
 			}
 			if strings.Contains(text, "—") {
 				t.Fatalf("tokens.css contains em-dash")

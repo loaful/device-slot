@@ -2,58 +2,62 @@
  * Single source of truth: tests/screen-browser/src/ui/tokens.css
  * Synced into internal/screenui/assets/tokens.css, internal/lendui/assets/tokens.css,
  * and inlined into internal/broker/openpage.html by scripts/build-embed.mjs.
+ *
+ * Dark palette is declared once on :root (used by OS dark mode and surfaces that
+ * opt into forced darkroom mode via <html data-theme="dark">). Light palette is
+ * declared once under @media (prefers-color-scheme: light) for non-darkroom roots.
  */
 :root {
   color-scheme: light dark;
 
-  /* Surfaces (neutral aluminum scale) */
-  --surface-bg: #f5f6f8;
-  --surface-card: #ffffff;
-  --surface-inset: #eef0f4;
-  --surface-hover: #e6e9ef;
-  --surface-disabled: #f0f2f5;
+  /* Surfaces (darkroom & dark neutral aluminum scale) */
+  --surface-bg: #0b0c0e;
+  --surface-card: #15171c;
+  --surface-inset: #1d2027;
+  --surface-hover: #252932;
+  --surface-disabled: #181b21;
 
-  /* Text hierarchy (WCAG AA >= 4.5:1 across bg, card, and inset) */
-  --text-primary: #111318;
-  --text-secondary: #4a505c;
-  --text-muted: #626a78;
+  /* Text hierarchy (WCAG AA >= 4.5:1 across bg, card, inset, and darkroom stage) */
+  --text-primary: #f3f4f6;
+  --text-secondary: #a2a8b4;
+  --text-muted: #858c99;
 
   /* Borders (hairline seams) */
-  --border-hairline: rgba(17, 19, 24, 0.10);
-  --border-strong: rgba(17, 19, 24, 0.22);
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.22);
 
   /* Single accent */
-  --accent: #0071e3;
-  --accent-fill: #0071e3;
-  --accent-hover: #005ec4;
-  --accent-text: #0066cc;
+  --accent: #0a84ff;
+  --accent-fill: #0066cc;
+  --accent-hover: #0071e3;
+  --accent-text: #58a6ff;
   --accent-ink: #ffffff;
-  --accent-surface: #eaf3ff;
+  --accent-surface: #10233a;
 
   /* Status colors (reserved for state only) */
-  --status-ok: #1a7f37;
-  --status-ok-text: #146c2e;
-  --status-ok-ink: #ffffff;
-  --status-ok-surface: #eaf6ee;
-  --status-warn: #9a6700;
-  --status-warn-text: #855800;
-  --status-warn-ink: #ffffff;
-  --status-warn-surface: #fdf6e7;
-  --status-danger: #cf222e;
+  --status-ok: #30d158;
+  --status-ok-text: #30d158;
+  --status-ok-ink: #0b0c0e;
+  --status-ok-surface: #11261a;
+  --status-warn: #ffd60a;
+  --status-warn-text: #ffd60a;
+  --status-warn-ink: #0b0c0e;
+  --status-warn-surface: #29220a;
+  --status-danger: #ff453a;
   --status-danger-fill: #cf222e;
   --status-danger-hover: #b31b26;
-  --status-danger-text: #b91c1c;
+  --status-danger-text: #ff6961;
   --status-danger-ink: #ffffff;
-  --status-danger-surface: #fef2f2;
+  --status-danger-surface: #2c1416;
 
   /* Darkroom stage constants (always dark for screenui) */
   --stage-bg: #0b0c0e;
   --stage-chrome: #16171b;
   --stage-chrome-translucent: rgba(22, 23, 27, 0.84);
 
-  /* Elevation (light: subtle hairline + soft lift) */
-  --shadow-card: 0 0 0 1px var(--border-hairline), 0 1px 2px rgba(17, 19, 24, 0.04);
-  --shadow-thumb: 0 1px 2px rgba(17, 19, 24, 0.10);
+  /* Elevation */
+  --shadow-card: 0 0 0 1px var(--border-hairline);
+  --shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.35);
 
   /* Typography */
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
@@ -97,45 +101,49 @@
   --dur-toast: 200ms;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --surface-bg: #0b0c0e;
-    --surface-card: #15171c;
-    --surface-inset: #1d2027;
-    --surface-hover: #252932;
-    --surface-disabled: #181b21;
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
 
-    --text-primary: #f3f4f6;
-    --text-secondary: #a2a8b4;
-    --text-muted: #858c99;
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --surface-bg: #f5f6f8;
+    --surface-card: #ffffff;
+    --surface-inset: #eef0f4;
+    --surface-hover: #e6e9ef;
+    --surface-disabled: #f0f2f5;
 
-    --border-hairline: rgba(255, 255, 255, 0.11);
-    --border-strong: rgba(255, 255, 255, 0.22);
+    --text-primary: #111318;
+    --text-secondary: #4a505c;
+    --text-muted: #626a78;
 
-    --accent: #0a84ff;
-    --accent-fill: #0066cc;
-    --accent-hover: #0071e3;
-    --accent-text: #58a6ff;
+    --border-hairline: rgba(17, 19, 24, 0.10);
+    --border-strong: rgba(17, 19, 24, 0.22);
+
+    --accent: #0071e3;
+    --accent-fill: #0071e3;
+    --accent-hover: #005ec4;
+    --accent-text: #0066cc;
     --accent-ink: #ffffff;
-    --accent-surface: #10233a;
+    --accent-surface: #eaf3ff;
 
-    --status-ok: #30d158;
-    --status-ok-text: #30d158;
-    --status-ok-ink: #0b0c0e;
-    --status-ok-surface: #11261a;
-    --status-warn: #ffd60a;
-    --status-warn-text: #ffd60a;
-    --status-warn-ink: #0b0c0e;
-    --status-warn-surface: #29220a;
-    --status-danger: #ff453a;
+    --status-ok: #1a7f37;
+    --status-ok-text: #146c2e;
+    --status-ok-ink: #ffffff;
+    --status-ok-surface: #eaf6ee;
+    --status-warn: #9a6700;
+    --status-warn-text: #855800;
+    --status-warn-ink: #ffffff;
+    --status-warn-surface: #fdf6e7;
+    --status-danger: #cf222e;
     --status-danger-fill: #cf222e;
     --status-danger-hover: #b31b26;
-    --status-danger-text: #ff6961;
+    --status-danger-text: #b91c1c;
     --status-danger-ink: #ffffff;
-    --status-danger-surface: #2c1416;
+    --status-danger-surface: #fef2f2;
 
-    --shadow-card: 0 0 0 1px var(--border-hairline);
-    --shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-card: 0 0 0 1px var(--border-hairline), 0 1px 2px rgba(17, 19, 24, 0.04);
+    --shadow-thumb: 0 1px 2px rgba(17, 19, 24, 0.10);
   }
 }
 

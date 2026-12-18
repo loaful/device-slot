@@ -2,22 +2,22 @@
   "generator": "tests/screen-browser/scripts/build-embed.mjs",
   "inputs": {
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
-    "tests/screen-browser/package.json": "15f939f6c755be923b1fd6c99d17f16321cbaa9182c9a14fbeaea0ecb0b537d4",
-    "tests/screen-browser/scripts/build-embed.mjs": "0b390e1b5e70a33e57af1e39a328d298dd1f984a001d00d83287bd7701252911",
-    "tests/screen-browser/src/consumer.ts": "5b0a38829310838d18a2c32d1d32d3e68e113c9f57fef468e29286895f61a2a9",
+    "tests/screen-browser/package.json": "17d568aa462846b8b2344df4990e4099d8fe670a0a251736dcf1b69820acde5c",
+    "tests/screen-browser/scripts/build-embed.mjs": "8abef85ead70b68ba916cb36bce66c7dc2add84b319c5957f3df83427329a73c",
+    "tests/screen-browser/src/consumer.ts": "6c9a26c5c22803ed6f6c54d069c76d26f567133afd1043ba3e6b7f567399596d",
     "tests/screen-browser/src/decoder.ts": "2bd92fd915209f43ca849e0f47182864bc23c4671f8c195d9034a4dfd1a7aae1",
     "tests/screen-browser/src/mjpeg_decoder.ts": "d580f66742160320d515ea00f131dedf310ae8def3c028c2a398aeb07cde3509",
     "tests/screen-browser/src/shell.ts": "5aa83d97a65a9c886ec117618385596b740cc9281440da673e23e72bb107a431",
     "tests/screen-browser/src/types.ts": "b9b103fa5a58d504d955e9611bcdeece895742945f2d5caf51d9fef4f2032995",
-    "tests/screen-browser/src/ui/app.css": "121c3e449d8f6ea3772d47ab574377f421384ee8080ab60844350f83d05a1918",
-    "tests/screen-browser/src/ui/index.html": "d034ebb48f0508f43cb0e1f0f84447bf9624f708438354f8a39ec4e30d9a2260",
-    "tests/screen-browser/src/ui/tokens.css": "d5bbe39d51cee882202de9ac869ddb89e6d7484056bb47b6f68a90cf1349d571",
+    "tests/screen-browser/src/ui/app.css": "de6030aad51cef516fed7df20a04585f66bd20cb3d06977358f12c1b85414e71",
+    "tests/screen-browser/src/ui/index.html": "e2078fec362ab1c30bf6e438dfbc0c83ed543d749be5e781e8008ff00d33e3d0",
+    "tests/screen-browser/src/ui/tokens.css": "5719abfdb434e71067f6aa8923373d42c64e9f9661fb39082eae3048d2f65cba",
     "tests/screen-browser/src/wire.ts": "16127022e830f47796dbdf9b679100e10353657d4f8af5056d746a1f9575a5d1"
   },
   "outputs": {
-    "internal/screenui/assets/app.css": "121c3e449d8f6ea3772d47ab574377f421384ee8080ab60844350f83d05a1918",
-    "internal/screenui/assets/app.js": "e843c0c412cadd4c9c8067bfadb192ea2b3986b65fbb772fdf85908ccd5fe0ce",
-    "internal/screenui/assets/index.html": "d034ebb48f0508f43cb0e1f0f84447bf9624f708438354f8a39ec4e30d9a2260",
-    "internal/screenui/assets/tokens.css": "d5bbe39d51cee882202de9ac869ddb89e6d7484056bb47b6f68a90cf1349d571"
+    "internal/screenui/assets/app.css": "de6030aad51cef516fed7df20a04585f66bd20cb3d06977358f12c1b85414e71",
+    "internal/screenui/assets/app.js": "53705674b483a783c3463393a93f47c5b236b53977811bd6ccad8bf8b9829f9d",
+    "internal/screenui/assets/index.html": "e2078fec362ab1c30bf6e438dfbc0c83ed543d749be5e781e8008ff00d33e3d0",
+    "internal/screenui/assets/tokens.css": "5719abfdb434e71067f6aa8923373d42c64e9f9661fb39082eae3048d2f65cba"
   }
 }
