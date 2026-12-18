@@ -80,6 +80,12 @@ type WDAGenerationManifest struct {
 	WDABundleID       string `json:"wda_bundle_id,omitempty"`
 	RunnerBundleID    string `json:"runner_bundle_id,omitempty"`
 	CompletedUnixNano int64  `json:"completed_unix_nano"`
+	// RequireConfigPin marks manifests produced by generation-pinned
+	// `lend setup --ios` builds. Unpinned lookups (no config yet or legacy
+	// configs predating ios_wda.generation) ignore RequireConfigPin manifests
+	// so a manifest written before SaveConfig is never visible to lock-free
+	// readers or chosen as a legacy predecessor (S3-9, S3-10).
+	RequireConfigPin bool `json:"require_config_pin,omitempty"`
 }
 
 // WriteWDAGenerationManifest atomically writes manifest.json (0600) inside an
@@ -383,7 +389,7 @@ func FindWDABuildArtifactsForConfig(stateDir, version string, cfg WDALookupConfi
 				continue
 			}
 			dir := filepath.Join(gensDir, e.Name())
-			if m, ok := readWDAGenerationManifest(dir, e.Name(), version); ok {
+			if m, ok := readWDAGenerationManifest(dir, e.Name(), version); ok && !m.RequireConfigPin {
 				list = append(list, candidate{id: e.Name(), dir: dir, m: m})
 			}
 		}

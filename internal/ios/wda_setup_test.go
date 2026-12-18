@@ -513,9 +513,10 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 	}
 
 	// S3-9: Exact committed generation lookup resolves strictly that generation
-	// and never falls back to a newer uncommitted sibling manifest.
+	// and never falls back to a newer uncommitted sibling manifest; unpinned
+	// lookup ignores RequireConfigPin manifests while preserving historical ones.
 	stPin := t.TempDir()
-	makeSimGen := func(id string, ts int64) {
+	makeSimGen := func(id string, ts int64, requirePin bool) {
 		dir := WDAGenerationDir(stPin, ver, id)
 		app := filepath.Join(dir, "build-sim", "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
 		if err := os.MkdirAll(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700); err != nil {
@@ -529,24 +530,53 @@ func TestRegressionS3_4PruneOldWDAGenerationsAndMonotonicTimestamp(t *testing.T)
 			WDAVersion:        ver,
 			SimBuilt:          true,
 			CompletedUnixNano: ts,
+			RequireConfigPin:  requirePin,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	makeSimGen("gen-committed", 1000)
-	makeSimGen("gen-uncommitted-newer", 5000)
+	makeSimGen("gen-historical", 1000, false)
+	makeSimGen("gen-pinned-pending", 5000, true)
 
-	artsPinned := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-committed"})
-	if !artsPinned.SimBuilt || artsPinned.Generation != "gen-committed" {
-		t.Fatalf("pinned lookup resolved %+v, want SimBuilt=true Generation=gen-committed", artsPinned)
+	artsPinned := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-pinned-pending"})
+	if !artsPinned.SimBuilt || artsPinned.Generation != "gen-pinned-pending" {
+		t.Fatalf("pinned lookup resolved %+v, want SimBuilt=true Generation=gen-pinned-pending", artsPinned)
+	}
+	artsPinnedHist := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-historical"})
+	if !artsPinnedHist.SimBuilt || artsPinnedHist.Generation != "gen-historical" {
+		t.Fatalf("pinned historical lookup resolved %+v, want SimBuilt=true Generation=gen-historical", artsPinnedHist)
 	}
 	artsMissingPin := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{Generation: "gen-deleted"})
 	if artsMissingPin.SimBuilt {
 		t.Fatalf("missing pinned generation must fail closed (never fall back to newer sibling), got %+v", artsMissingPin)
 	}
-	// Legacy config without generation ID explicitly falls back to newest manifest.
+	// Legacy/unpinned lookup MUST ignore RequireConfigPin manifests and select
+	// only historical manifests (S3-9, S3-10).
 	artsLegacy := FindWDABuildArtifactsForConfig(stPin, ver, WDALookupConfig{})
-	if !artsLegacy.SimBuilt || artsLegacy.Generation != "gen-uncommitted-newer" {
-		t.Fatalf("legacy fallback lookup = %+v, want gen-uncommitted-newer", artsLegacy)
+	if !artsLegacy.SimBuilt || artsLegacy.Generation != "gen-historical" {
+		t.Fatalf("unpinned lookup = %+v, want historical gen-historical (ignoring RequireConfigPin pending gen)", artsLegacy)
+	}
+	// With ONLY a RequireConfigPin manifest and no committed config pin,
+	// unpinned lookup MUST return SimBuilt=false.
+	stOnlyPinned := t.TempDir()
+	onlyDir := WDAGenerationDir(stOnlyPinned, ver, "gen-first-uncommitted")
+	onlyApp := filepath.Join(onlyDir, "build-sim", "Build", "Products", "Debug-iphonesimulator", "WebDriverAgentRunner-Runner.app")
+	if err := os.MkdirAll(filepath.Join(onlyApp, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(onlyApp, "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
+	_ = os.WriteFile(filepath.Join(onlyApp, "WebDriverAgentRunner-Runner"), []byte("#!/bin/sh\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(onlyApp, "PlugIns", "WebDriverAgentRunner.xctest", "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
+	if err := WriteWDAGenerationManifest(onlyDir, WDAGenerationManifest{
+		Generation:        "gen-first-uncommitted",
+		WDAVersion:        ver,
+		SimBuilt:          true,
+		CompletedUnixNano: 5000,
+		RequireConfigPin:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if artsNone := FindWDABuildArtifactsForConfig(stOnlyPinned, ver, WDALookupConfig{}); artsNone.SimBuilt {
+		t.Fatalf("unpinned lookup selected uncommitted RequireConfigPin generation: %+v", artsNone)
 	}
 }

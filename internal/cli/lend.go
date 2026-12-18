@@ -796,7 +796,11 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	// BEFORE running applet install or ADB health discovery (S2-7).
 	var cfgLock *lock.Handle
 	if hasMutation && !dry {
-		cfgLock, err = lock.AcquireNamed(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
+		acquireFn := lock.AcquireNamed
+		if svc.acquireConfigLock != nil {
+			acquireFn = svc.acquireConfigLock
+		}
+		cfgLock, err = acquireFn(context.Background(), lend.LendDir(stateDir), lend.ConfigLockFilename, lock.DefaultTimeout)
 		if err != nil {
 			return registry.Result{}, err
 		}
@@ -980,6 +984,7 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 				WDABundleID:       norm.IOSWDA.WDABundleID,
 				RunnerBundleID:    ios.RunnerBundleID(norm.IOSWDA.WDABundleID, false),
 				CompletedUnixNano: ts,
+				RequireConfigPin:  true,
 			}
 			if norm.IOSWDA.AppleTeamID == "" {
 				manifest.RunnerBundleID = ""

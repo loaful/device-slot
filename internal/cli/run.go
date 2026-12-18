@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lendui"
+	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/upgrade"
@@ -76,6 +78,10 @@ type Process struct {
 	// override remote screen readiness budgets in Go tests. Main never sets them.
 	ScreenInitialHelloTimeout  time.Duration
 	RequiredScreenReadyTimeout time.Duration
+
+	// acquireConfigLock is a package-private test seam wrapping
+	// lock.AcquireNamed for deterministic lock-contention tests (S3-11).
+	acquireConfigLock func(context.Context, string, string, time.Duration) (*lock.Handle, error)
 }
 
 type cliServices struct {
@@ -95,6 +101,7 @@ type cliServices struct {
 	wdaFetch                   *upgrade.WDAFetchConfig
 	screenInitialHelloTimeout  time.Duration
 	requiredScreenReadyTimeout time.Duration
+	acquireConfigLock          func(context.Context, string, string, time.Duration) (*lock.Handle, error)
 }
 
 //go:noinline
@@ -282,7 +289,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {
