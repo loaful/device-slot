@@ -28,6 +28,7 @@ import (
 type WDAConfig struct {
 	StateDir       string
 	Version        string // default "v16.15.3"
+	AppleTeamID    string // configured Apple Team ID for physical devices
 	BundleID       string // configured PRODUCT_BUNDLE_IDENTIFIER for physical devices
 	SimWDAPort     int    // default 8100
 	SimMJPEGPort   int    // default 9100
@@ -64,8 +65,9 @@ type WDAHandle struct {
 	// Abort seals and terminates the WDA runner/client immediately inside the barrier.
 	Abort func(reason envelope.Code) error
 	// WaitCleanup runs post-barrier inert housekeeping (in-device runner app
-	// termination and journal removal) strictly after the barrier.
-	WaitCleanup func()
+	// termination and journal removal) strictly after the barrier and returns
+	// any unconfirmed cleanup error so the driver parks the slot (S3-6).
+	WaitCleanup func() error
 }
 
 // Driver is the iOS (simulator and physical) hostcap.Driver (v1.0.0 spec §2.1, §4, §5, §7).
@@ -182,7 +184,9 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 		stateDir = d.WDA.StateDir
 	}
 	// Crash-restart orphan reap: clean up any dead Provider's WDA runner before
-	// opening a new lease (row W4), skipping live providers.
+	// opening a new lease (row W4), skipping live providers. If reaping fails
+	// to confirm cleanup for this target device, fail closed with
+	// cleanup_pending so the worker parks and blocks slot reuse (S3-6).
 	if stateDir != "" {
 		if _, serr := os.Stat(filepath.Join(stateDir, "ios", "wda-runners")); serr == nil {
 			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -190,8 +194,17 @@ func (d Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 			if pidAlive == nil {
 				pidAlive = defaultPIDAlive
 			}
-			_, _ = (ios.Runner{}).ReapOrphanWDARunners(rctx, stateDir, xcrunPath, pidAlive)
+			_, failures, _ := (ios.Runner{}).ReapOrphanWDARunnersDetailed(rctx, stateDir, xcrunPath, pidAlive)
 			rcancel()
+			for _, f := range failures {
+				if f.UDID == target.UDID {
+					return nil, envelope.New(
+						envelope.CodeCleanupPending,
+						"slot %s has unconfirmed orphan WDA runner cleanup from lease %s: %v",
+						target.UDID, f.LeaseID, f.Err,
+					)
+				}
+			}
 		}
 	}
 
@@ -463,6 +476,10 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 				Config:     d.wdaCfg,
 			})
 			if err != nil {
+				var cperr *ios.WDACleanupPendingError
+				if errors.As(err, &cperr) && cperr != nil {
+					d.recordCleanupPending(cperr.CleanupErr)
+				}
 				fail(err)
 				return
 			}
@@ -551,14 +568,17 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 	if version == "" {
 		version = "v16.15.3"
 	}
-	arts := ios.FindWDABuildArtifacts(req.StateDir, version)
+	arts := ios.FindWDABuildArtifactsForConfig(req.StateDir, version, ios.WDALookupConfig{
+		AppleTeamID: req.Config.AppleTeamID,
+		WDABundleID: req.Config.BundleID,
+	})
 	if req.Target.IsSimulator {
 		if !arts.SimBuilt {
 			return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "simulator WDA runner not built"}
 		}
 	} else {
 		if !arts.PhysicalBuilt {
-			return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "physical WDA xctestrun not built"}
+			return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "physical WDA runner not built or signing mismatch"}
 		}
 	}
 
@@ -641,15 +661,21 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 	sid, err := client.CreateSession(ctx)
 	if err != nil {
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
-		_ = runner.Abort(envelope.CodeCapabilityUnsupported)
-		runner.WaitCleanup()
+		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
+		cerr := runner.WaitCleanup()
+		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil {
+			d.recordCleanupPending(unconfirmed)
+		}
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "create WDA session"}
 	}
 	win, err := client.WindowSize(ctx, sid)
 	if err != nil {
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
-		_ = runner.Abort(envelope.CodeCapabilityUnsupported)
-		runner.WaitCleanup()
+		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
+		cerr := runner.WaitCleanup()
+		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil {
+			d.recordCleanupPending(unconfirmed)
+		}
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
 
@@ -833,11 +859,15 @@ func (d *device) WaitCleanup() {
 			_ = mjpegSess.CloseWithReason(envelope.CodeLeaseExpired, "lease ended")
 		}
 		if h != nil {
+			var wdaCleanErr error
 			if h.Abort != nil {
-				_ = h.Abort(envelope.CodeLeaseExpired)
+				wdaCleanErr = errors.Join(wdaCleanErr, h.Abort(envelope.CodeLeaseExpired))
 			}
 			if h.WaitCleanup != nil {
-				h.WaitCleanup()
+				wdaCleanErr = errors.Join(wdaCleanErr, h.WaitCleanup())
+			}
+			if wdaCleanErr != nil {
+				d.recordCleanupPending(wdaCleanErr)
 			}
 		}
 		if d.stagingDir != "" {
@@ -848,13 +878,20 @@ func (d *device) WaitCleanup() {
 			err := d.ops.ShutdownSimulator(shutCtx, d.xcrunPath, d.target.DeviceSet, d.target.UDID)
 			cancel()
 			if err != nil {
-				d.cleanupPending.Store(true)
-				d.cleanupErrMu.Lock()
-				d.cleanupErr = err
-				d.cleanupErrMu.Unlock()
+				d.recordCleanupPending(err)
 			}
 		}
 	})
+}
+
+func (d *device) recordCleanupPending(err error) {
+	if err == nil {
+		return
+	}
+	d.cleanupPending.Store(true)
+	d.cleanupErrMu.Lock()
+	d.cleanupErr = errors.Join(d.cleanupErr, err)
+	d.cleanupErrMu.Unlock()
 }
 
 // CleanupPending reports whether post-barrier device cleanup (such as shutting

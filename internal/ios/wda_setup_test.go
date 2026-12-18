@@ -2,11 +2,121 @@ package ios
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func writeFakeWDABuildTools(t *testing.T, binDir, argvLog string, opts struct {
+	failPhysical bool
+	codesignExit int
+	codesignTeam string
+	omitSign     bool
+}) (fakeXB string) {
+	t.Helper()
+	fakeXB = filepath.Join(binDir, "xcodebuild")
+	failPhys := "0"
+	if opts.failPhysical {
+		failPhys = "1"
+	}
+	omitSign := "0"
+	if opts.omitSign {
+		omitSign = "1"
+	}
+	xbScript := `#!/bin/sh
+echo "$@" >> "` + argvLog + `"
+derived=""
+dest=""
+team=""
+bundle=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -derivedDataPath) derived="$2"; shift 2 ;;
+    -destination) dest="$2"; shift 2 ;;
+    DEVELOPMENT_TEAM=*) team="${1#DEVELOPMENT_TEAM=}"; shift ;;
+    PRODUCT_BUNDLE_IDENTIFIER=*) bundle="${1#PRODUCT_BUNDLE_IDENTIFIER=}"; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$dest" = "generic/platform=iOS Simulator" ]; then
+  app="$derived/Build/Products/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app"
+  mkdir -p "$app/PlugIns/WebDriverAgentRunner.xctest"
+  cat > "$app/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.facebook.WebDriverAgentRunner.xctrunner</string></dict></plist>
+EOF
+  printf '#!/bin/sh\n' > "$app/WebDriverAgentRunner-Runner"
+  chmod 0755 "$app/WebDriverAgentRunner-Runner"
+  printf '<plist version="1.0"><dict/></plist>\n' > "$app/PlugIns/WebDriverAgentRunner.xctest/Info.plist"
+  cat > "$derived/Build/Products/WebDriverAgentRunner_iphonesimulator27.0-arm64.xctestrun" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+EOF
+  exit 0
+fi
+if [ "` + failPhys + `" = "1" ]; then
+  echo "simulated iphoneos signing failure" >&2
+  exit 65
+fi
+runner_bundle="${bundle}.xctrunner"
+app="$derived/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
+mkdir -p "$app/PlugIns/WebDriverAgentRunner.xctest"
+cat > "$app/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${runner_bundle}</string></dict></plist>
+EOF
+printf '#!/bin/sh\n' > "$app/WebDriverAgentRunner-Runner"
+chmod 0755 "$app/WebDriverAgentRunner-Runner"
+printf '<plist version="1.0"><dict/></plist>\n' > "$app/PlugIns/WebDriverAgentRunner.xctest/Info.plist"
+if [ "` + omitSign + `" != "1" ]; then
+  mkdir -p "$app/_CodeSignature"
+  printf '<plist version="1.0"><dict/></plist>\n' > "$app/_CodeSignature/CodeResources"
+  cat > "$app/embedded.mobileprovision" <<EOF
+CMS-PREFIX<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>TeamIdentifier</key><array><string>${team}</string></array>
+<key>ExpirationDate</key><date>2099-01-01T00:00:00Z</date>
+<key>Entitlements</key><dict><key>application-identifier</key><string>${team}.${runner_bundle}</string></dict>
+</dict></plist>CMS-SUFFIX
+EOF
+fi
+cat > "$derived/Build/Products/WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+EOF
+exit 0
+`
+	if err := os.WriteFile(fakeXB, []byte(xbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	csScript := fmt.Sprintf(`#!/bin/sh
+if [ "%d" != "0" ]; then
+  echo "code object is not signed at all" >&2
+  exit %d
+fi
+if [ "$1" = "--verify" ]; then
+  exit 0
+fi
+app=""
+for arg in "$@"; do app="$arg"; done
+ident=$(sed -n 's/.*<key>CFBundleIdentifier<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$app/Info.plist" | head -n 1)
+team="%s"
+if [ -z "$team" ]; then
+  team=$(sed -n 's/.*<key>TeamIdentifier<\/key><array><string>\([^<]*\)<\/string>.*/\1/p' "$app/embedded.mobileprovision" | head -n 1)
+fi
+echo "Identifier=$ident" >&2
+echo "TeamIdentifier=$team" >&2
+exit 0
+`, opts.codesignExit, opts.codesignExit, opts.codesignTeam)
+	if err := os.WriteFile(filepath.Join(binDir, "codesign"), []byte(csScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return fakeXB
+}
 
 func TestWDABuildAndFindArtifacts(t *testing.T) {
 	t.Parallel()
@@ -16,32 +126,22 @@ func TestWDABuildAndFindArtifacts(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(projDir, "WebDriverAgent.xcodeproj"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	argvLog := filepath.Join(dir, "xcodebuild.args")
-	fakeXB := filepath.Join(dir, "xcodebuild")
-	script := `#!/bin/sh
-echo "$@" >> "` + argvLog + `"
-derived=""
-dest=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -derivedDataPath) derived="$2"; shift 2 ;;
-    -destination) dest="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$dest" = "generic/platform=iOS Simulator" ]; then
-  mkdir -p "$derived/Build/Products/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app"
-  touch "$derived/Build/Products/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app/Info.plist"
-  touch "$derived/Build/Products/WebDriverAgentRunner_iphonesimulator27.0-arm64.xctestrun"
-else
-  mkdir -p "$derived/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
-  touch "$derived/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app/Info.plist"
-  touch "$derived/Build/Products/WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun"
-fi
-exit 0
-`
-	if err := os.WriteFile(fakeXB, []byte(script), 0o755); err != nil {
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	argvLog := filepath.Join(dir, "xcodebuild.args")
+	fakeXB := writeFakeWDABuildTools(t, binDir, argvLog, struct {
+		failPhysical bool
+		codesignExit int
+		codesignTeam string
+		omitSign     bool
+	}{})
+	getenv := func(k string) string {
+		if k == "PATH" {
+			return binDir + ":/usr/bin:/bin"
+		}
+		return ""
 	}
 
 	stateDir := filepath.Join(dir, "state")
@@ -52,14 +152,14 @@ exit 0
 
 	r := Runner{}
 	ctx := context.Background()
-	if err := r.BuildWDASimulator(ctx, nil, WDABuildOptions{
+	if err := r.BuildWDASimulator(ctx, getenv, WDABuildOptions{
 		ProjectDir:     projDir,
 		DerivedDataDir: WDASimBuildDir(stateDir, ver),
 		XcodebuildPath: fakeXB,
 	}); err != nil {
 		t.Fatalf("BuildWDASimulator: %v", err)
 	}
-	if err := r.BuildWDAPhysical(ctx, nil, WDABuildOptions{
+	if err := r.BuildWDAPhysical(ctx, getenv, WDABuildOptions{
 		ProjectDir:     projDir,
 		DerivedDataDir: WDAPhysicalBuildDir(stateDir, ver),
 		XcodebuildPath: fakeXB,
@@ -69,7 +169,10 @@ exit 0
 		t.Fatalf("BuildWDAPhysical: %v", err)
 	}
 
-	arts := FindWDABuildArtifacts(stateDir, ver)
+	arts := FindWDABuildArtifactsForConfig(stateDir, ver, WDALookupConfig{
+		AppleTeamID: "ABCDE12345",
+		WDABundleID: "com.loaful.device-slot.wda.abcde12345",
+	})
 	if !arts.SimBuilt || !arts.PhysicalBuilt {
 		t.Fatalf("expected both sim and physical artifacts built, got %+v", arts)
 	}
@@ -103,4 +206,144 @@ exit 0
 	if got := RunnerBundleID("com.loaful.device-slot.wda.abcde12345", false); got != "com.loaful.device-slot.wda.abcde12345.xctrunner" {
 		t.Fatalf("physical RunnerBundleID = %q", got)
 	}
+}
+
+// TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleExpired
+// verifies S3-5: empty stub files, unsigned bundles, wrong-team or wrong-bundle
+// products, expired provisioning profiles, and codesign failures NEVER qualify
+// as PhysicalBuilt / eligible, while binary Info.plist (bplist00) parses cleanly.
+func TestRegressionS3_5PhysicalArtifactsRejectEmptyUnsignedWrongTeamWrongBundleExpired(t *testing.T) {
+	t.Parallel()
+
+	ver := "v16.15.3"
+	team := "TEAM123456"
+	bundle := "com.loaful.device-slot.wda.team123456"
+	runnerBundle := RunnerBundleID(bundle, false)
+
+	// 1. Empty 0-byte stub files (the old permissive fixture) MUST NOT qualify.
+	t.Run("empty_stub_files_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		prod := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products")
+		app := filepath.Join(prod, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
+		_ = os.MkdirAll(app, 0o700)
+		_ = os.WriteFile(filepath.Join(app, "Info.plist"), nil, 0o600)
+		_ = os.WriteFile(filepath.Join(prod, "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun"), nil, 0o600)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle})
+		if arts.PhysicalBuilt {
+			t.Fatalf("0-byte stub files must not report PhysicalBuilt=true")
+		}
+	})
+
+	// Helper to create a valid complete signed physical artifact tree.
+	makeCompleteSigned := func(t *testing.T, st, provTeam, provAppID, infoBundle, expDate string, binaryInfo bool) string {
+		t.Helper()
+		prod := filepath.Join(WDAPhysicalBuildDir(st, ver), "Build", "Products")
+		app := filepath.Join(prod, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
+		_ = os.MkdirAll(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest"), 0o700)
+		_ = os.MkdirAll(filepath.Join(app, "_CodeSignature"), 0o700)
+		if binaryInfo {
+			w := &bplistWriter{}
+			raw, err := w.encode(bpDict{{"CFBundleIdentifier", infoBundle}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(filepath.Join(app, "Info.plist"), raw, 0o600)
+		} else {
+			_ = os.WriteFile(filepath.Join(app, "Info.plist"), []byte(
+				`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>`+infoBundle+`</string></dict></plist>`,
+			), 0o600)
+		}
+		_ = os.WriteFile(filepath.Join(app, "WebDriverAgentRunner-Runner"), []byte("macho-stub"), 0o755)
+		_ = os.WriteFile(filepath.Join(app, "PlugIns", "WebDriverAgentRunner.xctest", "Info.plist"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
+		_ = os.WriteFile(filepath.Join(app, "_CodeSignature", "CodeResources"), []byte(`<plist version="1.0"><dict/></plist>`), 0o600)
+		_ = os.WriteFile(filepath.Join(app, "embedded.mobileprovision"), []byte(
+			`CMS<?xml version="1.0"?><plist version="1.0"><dict>`+
+				`<key>TeamIdentifier</key><array><string>`+provTeam+`</string></array>`+
+				`<key>ExpirationDate</key><date>`+expDate+`</date>`+
+				`<key>Entitlements</key><dict><key>application-identifier</key><string>`+provAppID+`</string></dict>`+
+				`</dict></plist>END`,
+		), 0o600)
+		_ = os.WriteFile(filepath.Join(prod, "WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun"), []byte(
+			`<?xml version="1.0"?><plist version="1.0"><dict><key>T</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>`,
+		), 0o600)
+		return app
+	}
+
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+
+	t.Run("binary_bplist00_info_plist_and_wildcard_profile_eligible", func(t *testing.T) {
+		st := t.TempDir()
+		makeCompleteSigned(t, st, team, team+".*", runnerBundle, "2099-01-01T00:00:00Z", true)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if !arts.PhysicalBuilt {
+			t.Fatalf("expected valid signed bplist00 bundle with wildcard profile to report PhysicalBuilt=true")
+		}
+	})
+
+	t.Run("unsigned_missing_code_signature_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		app := makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
+		_ = os.RemoveAll(filepath.Join(app, "_CodeSignature"))
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if arts.PhysicalBuilt {
+			t.Fatalf("unsigned bundle without _CodeSignature must not report PhysicalBuilt=true")
+		}
+	})
+
+	t.Run("wrong_team_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		makeCompleteSigned(t, st, "OTHERTEAM9", "OTHERTEAM9."+runnerBundle, runnerBundle, "2099-01-01T00:00:00Z", false)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if arts.PhysicalBuilt {
+			t.Fatalf("wrong-team bundle must not report PhysicalBuilt=true")
+		}
+	})
+
+	t.Run("wrong_bundle_id_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		makeCompleteSigned(t, st, team, team+".com.other.wda.xctrunner", "com.other.wda.xctrunner", "2099-01-01T00:00:00Z", false)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if arts.PhysicalBuilt {
+			t.Fatalf("wrong-bundle product must not report PhysicalBuilt=true")
+		}
+	})
+
+	t.Run("expired_mobileprovision_ineligible", func(t *testing.T) {
+		st := t.TempDir()
+		makeCompleteSigned(t, st, team, team+"."+runnerBundle, runnerBundle, "2020-01-01T00:00:00Z", false)
+		arts := FindWDABuildArtifactsForConfig(st, ver, WDALookupConfig{AppleTeamID: team, WDABundleID: bundle, Now: now})
+		if arts.PhysicalBuilt {
+			t.Fatalf("expired provisioning profile must not report PhysicalBuilt=true")
+		}
+	})
+
+	t.Run("codesign_failure_rejects_BuildWDAPhysical", func(t *testing.T) {
+		dir := t.TempDir()
+		projDir := filepath.Join(dir, "src")
+		_ = os.MkdirAll(filepath.Join(projDir, "WebDriverAgent.xcodeproj"), 0o700)
+		binDir := filepath.Join(dir, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		fakeXB := writeFakeWDABuildTools(t, binDir, filepath.Join(dir, "xb.log"), struct {
+			failPhysical bool
+			codesignExit int
+			codesignTeam string
+			omitSign     bool
+		}{codesignTeam: "WRONGTEAM1"})
+		getenv := func(k string) string {
+			if k == "PATH" {
+				return binDir + ":/usr/bin:/bin"
+			}
+			return ""
+		}
+		err := (Runner{}).BuildWDAPhysical(context.Background(), getenv, WDABuildOptions{
+			ProjectDir:     projDir,
+			DerivedDataDir: filepath.Join(dir, "build-ios"),
+			XcodebuildPath: fakeXB,
+			AppleTeamID:    team,
+			WDABundleID:    bundle,
+		})
+		if err == nil || !strings.Contains(err.Error(), "TeamIdentifier") {
+			t.Fatalf("expected codesign TeamIdentifier mismatch error, got %v", err)
+		}
+	})
 }

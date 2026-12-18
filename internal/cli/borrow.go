@@ -44,10 +44,24 @@ func directProviderFor(env *registry.Env) lend.DirectProvider {
 }
 
 const (
-	defaultBorrowDialTimeout   = tunnel.DefaultRelayDialTimeout
-	defaultBorrowReleaseBudget = 1 * time.Second
-	borrowControlDialTimeout   = 5 * time.Second
+	defaultBorrowDialTimeout          = tunnel.DefaultRelayDialTimeout
+	defaultBorrowReleaseBudget        = 1 * time.Second
+	borrowControlDialTimeout          = 5 * time.Second
+	defaultIOSScreenInitialHello      = 90 * time.Second
+	defaultRequiredScreenReadyTimeout = 150 * time.Second
 )
+
+func requiredScreenFailureMessage(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "wda_unavailable(startup_timeout)"
+	}
+	if ae := envelope.As(err); ae != nil {
+		if msg := strings.TrimSpace(ae.Message); msg != "" {
+			return msg
+		}
+	}
+	return "wda_unavailable(runner_failed)"
+}
 
 func borrowGroup() registry.Group {
 	return registry.Group{
@@ -1234,15 +1248,26 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		iosSockSrv  *ioscap.LocalServer
 		screenProxy *screen.RemoteProxy
 	)
+	borrowSvc := servicesOf(env)
+	iosHelloTimeout := defaultIOSScreenInitialHello
+	if borrowSvc.screenInitialHelloTimeout > 0 {
+		iosHelloTimeout = borrowSvc.screenInitialHelloTimeout
+	}
+	requiredReadyTimeout := defaultRequiredScreenReadyTimeout
+	if borrowSvc.requiredScreenReadyTimeout > 0 {
+		requiredReadyTimeout = borrowSvc.requiredScreenReadyTimeout
+	}
+
 	if tk.Platform == tunnel.PlatformIOS {
 		var beforeLock func(string) error
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
 				pcfg := screen.RemoteProxyConfig{
-					Session:            iosRemoteSess,
-					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
-					Now:                env.Now,
-					LinkPath:           func() string { return string(callerTr.Path()) },
+					Session:             iosRemoteSess,
+					ExplicitSocketPath:  filepath.Join(leaseDir, "screen.sock"),
+					Now:                 env.Now,
+					LinkPath:            func() string { return string(callerTr.Path()) },
+					InitialHelloTimeout: iosHelloTimeout,
 				}
 				if requireScreen {
 					// Spec §7: post-Commit WDA verification failure ends the screen
@@ -1320,11 +1345,40 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if phase != "" && phase != screen.BootPhaseReady {
 			proxy.SendBootPhase(phase)
 		}
-		if tk.Platform == tunnel.PlatformIOS && requireScreen {
-			// Proactively open the remote screen lane so post-Commit WDA
-			// verification failures reach OnTerminalEnd even when no local
-			// viewer has dialed screen.sock yet (spec §7).
-			go func() { _ = proxy.EnsureReady(ensureCtx) }()
+		if tk.Platform == tunnel.PlatformIOS && requireScreen && hold {
+			// Proactively observe required-screen readiness across startup and
+			// transient open failures under a bounded deadline aligned with the
+			// Provider so post-Commit WDA failures or startup exhaustion release
+			// the lease and exit capability_unsupported (exit 5) even when no
+			// local viewer has dialed screen.sock yet (spec §7, S3-1).
+			go func() {
+				rctx, rcancel := context.WithTimeout(ensureCtx, requiredReadyTimeout)
+				rerr := proxy.EnsureReady(rctx)
+				rcancel()
+				if rerr == nil || ensureCtx.Err() != nil {
+					return
+				}
+				select {
+				case <-remoteSess.Done():
+					return
+				default:
+				}
+				if leaseDL.IsExpired() {
+					return
+				}
+				if ae := envelope.As(rerr); ae != nil {
+					if ae.Code == envelope.CodeScreenBudgetExhausted || ae.Code == envelope.CodePreempted || ae.Code == envelope.CodeLeaseExpired {
+						return
+					}
+				}
+				select {
+				case wdaFatalCh <- screen.EndMessage{
+					Code:    envelope.CodeCapabilityUnsupported,
+					Message: requiredScreenFailureMessage(rerr),
+				}:
+				default:
+				}
+			}()
 		}
 		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
 	}
@@ -1382,7 +1436,114 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	// Command mode (`borrow -- <cmd>`): run child with scoped lease env, release
 	// on child exit, and propagate exact child exit code.
 	if !hold {
+		emitCmdEnded := func(rep tunnel.CloseReport, unconfirmed bool) {
+			ev := borrowEndedEvent{
+				Event:       "borrow_ended",
+				LeaseID:     tk.LeaseID,
+				Serial:      displaySerial,
+				Fence:       tk.Fence,
+				Path:        string(rep.Path),
+				Cause:       string(rep.Cause),
+				CloseReport: &rep,
+				Governor:    govIn.Tally.summary(),
+			}
+			if unconfirmed {
+				f := false
+				ev.ReleaseConfirmed = &f
+			}
+			emitStderr(ev)
+		}
+		if tk.Platform == tunnel.PlatformIOS && requireScreen && screenProxy != nil {
+			// S3-3: Resolve required-screen startup before launching the child
+			// command so a post-Commit WDA failure never leaves a long-running
+			// child holding the Provider reserved.
+			readyResCh := make(chan error, 1)
+			go func() {
+				rctx, rcancel := context.WithTimeout(ensureCtx, requiredReadyTimeout)
+				rerr := screenProxy.EnsureReady(rctx)
+				rcancel()
+				readyResCh <- rerr
+			}()
+			readyTicker := time.NewTicker(100 * time.Millisecond)
+			readyOK := false
+			for !readyOK {
+				if leaseDL.IsExpired() {
+					readyTicker.Stop()
+					_, rep := teardown(false, tunnel.CauseExpired, lend.CauseExpired)
+					emitCmdEnded(rep, false)
+					return registry.Result{}, envelope.New(envelope.CodeLeaseExpired, "remote lease expired while waiting for iOS screen readiness")
+				}
+				select {
+				case rerr := <-readyResCh:
+					readyTicker.Stop()
+					if rerr == nil {
+						readyOK = true
+						break
+					}
+					if notice, revoked := remoteSess.TerminalNotice(); revoked {
+						cause := tunnel.CloseCause(notice.Cause)
+						if !cause.Valid() {
+							cause = tunnel.CauseOwnerRevoked
+						}
+						_, rep := teardown(false, cause, string(cause))
+						emitCmdEnded(rep, false)
+						return registry.Result{}, envelope.New(envelope.CodePreempted, "remote lease revoked while waiting for iOS screen readiness")
+					}
+					if ctx.Err() != nil {
+						confirmed, rep := teardown(true, tunnel.CauseInterrupted, string(tunnel.CauseInterrupted))
+						if !confirmed {
+							emitCmdEnded(rep, true)
+						}
+						exitCode := 130
+						return registry.Result{RawExit: &exitCode}, nil
+					}
+					confirmed, rep := teardown(true, tunnel.CauseCallerReleased, "wda_unavailable")
+					if !confirmed {
+						emitCmdEnded(rep, true)
+					}
+					return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "%s", requiredScreenFailureMessage(rerr))
+				case wdaEnd := <-wdaFatalCh:
+					readyTicker.Stop()
+					confirmed, rep := teardown(true, tunnel.CauseCallerReleased, "wda_unavailable")
+					if !confirmed {
+						emitCmdEnded(rep, true)
+					}
+					msg := strings.TrimSpace(wdaEnd.Message)
+					if msg == "" {
+						msg = "wda_unavailable"
+					}
+					return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "%s", msg)
+				case notice := <-ownerRevokedCh:
+					readyTicker.Stop()
+					cause := tunnel.CloseCause(notice.Cause)
+					if !cause.Valid() {
+						cause = tunnel.CauseOwnerRevoked
+					}
+					_, rep := teardown(false, cause, string(cause))
+					emitCmdEnded(rep, false)
+					return registry.Result{}, envelope.New(envelope.CodePreempted, "remote lease revoked while waiting for iOS screen readiness")
+				case <-remoteSess.Done():
+					readyTicker.Stop()
+					_, rep := teardown(false, "", "")
+					emitCmdEnded(rep, true)
+					return registry.Result{}, envelope.New(envelope.CodeSlotOffline, "remote session closed while waiting for iOS screen readiness")
+				case <-ctx.Done():
+					readyTicker.Stop()
+					confirmed, rep := teardown(true, tunnel.CauseInterrupted, string(tunnel.CauseInterrupted))
+					if !confirmed {
+						emitCmdEnded(rep, true)
+					}
+					exitCode := 130
+					return registry.Result{RawExit: &exitCode}, nil
+				case <-readyTicker.C:
+				}
+			}
+		}
+
 		stopSig()
+		cmdSigCh := make(chan os.Signal, 2)
+		signal.Notify(cmdSigCh, unix.SIGINT, unix.SIGTERM)
+		defer signal.Stop(cmdSigCh)
 		var wdaFatalCmd atomic.Pointer[screen.EndMessage]
 		watchDone := make(chan struct{})
 		watchStop := make(chan struct{})
@@ -1405,6 +1566,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 					cp := wdaEnd
 					wdaFatalCmd.Store(&cp)
 					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
+					// S3-3: Signal the running child so a late terminal WDA failure
+					// tears down within execrun.SignalGrace instead of holding the
+					// Provider reserved until child exit or expiry.
+					select {
+					case cmdSigCh <- unix.SIGTERM:
+					default:
+					}
 					return
 				case <-ownerRevokedCh:
 					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
@@ -1459,26 +1627,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			InjectEnv: inject,
 			StripEnv:  strip,
 			Streams:   env.Streams,
+			Signals:   cmdSigCh,
 		}, func() error {
 			close(watchStop)
 			<-watchDone
-			emitEnded := func(rep tunnel.CloseReport, unconfirmed bool) {
-				ev := borrowEndedEvent{
-					Event:       "borrow_ended",
-					LeaseID:     tk.LeaseID,
-					Serial:      displaySerial,
-					Fence:       tk.Fence,
-					Path:        string(rep.Path),
-					Cause:       string(rep.Cause),
-					CloseReport: &rep,
-					Governor:    govIn.Tally.summary(),
-				}
-				if unconfirmed {
-					f := false
-					ev.ReleaseConfirmed = &f
-				}
-				emitStderr(ev)
-			}
+			emitEnded := emitCmdEnded
 			handleNotice := func() bool {
 				notice, revoked := remoteSess.TerminalNotice()
 				if !revoked {
@@ -1510,7 +1663,11 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 					return nil
 				default:
 				}
-				confirmed, rep := teardown(true, tunnel.CauseCallerReleased, "command_complete")
+				relReason := "command_complete"
+				if wdaFatalCmd.Load() != nil {
+					relReason = "wda_unavailable"
+				}
+				confirmed, rep := teardown(true, tunnel.CauseCallerReleased, relReason)
 				if !confirmed {
 					emitEnded(rep, true)
 				}

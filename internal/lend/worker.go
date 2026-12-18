@@ -1088,6 +1088,14 @@ func serveGrantedHostSession(
 		CheckDeadline:               leaseDL.Check,
 	})
 	if err != nil {
+		if envelope.As(err).Code == envelope.CodeCleanupPending {
+			parkErr := markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, envelope.As(err).Message, cfg.now(), cfg.poolLockTimeout())
+			_ = ctlSrv.Close()
+			if parkErr != nil {
+				return WorkerResult{}, envelope.New(envelope.CodeCleanupPending, "%s (mark cleanup_pending failed: %v)", envelope.As(err).Message, parkErr)
+			}
+			return WorkerResult{}, err
+		}
 		relErr := releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
 		_ = ctlSrv.Close()
 		if relErr != nil {
@@ -2356,6 +2364,13 @@ func releaseLendSlotInPool(stateDir, serial, leaseID string, fence uint64, lockT
 		return envelope.New(envelope.CodeCleanupPending, "slot %s lease %s (fence %d) still has unretired reverse targets", serial, leaseID, fence)
 	}
 	return store.DeleteLease(stateDir, serial)
+}
+
+// MarkCleanupPending parks a slot in <stateDir>/cleanup_pending/<serial>.json
+// under pool.lock so neither local leases nor remote lend workers reuse the
+// device until unconfirmed cleanup (such as an orphaned WDA runner) is cleared.
+func MarkCleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {
+	return markLendCleanupPending(stateDir, serial, platform, kind, leaseID, fence, detail, now, lockTimeout)
 }
 
 func markLendCleanupPending(stateDir, serial, platform, kind, leaseID string, fence uint64, detail string, now time.Time, lockTimeout time.Duration) error {

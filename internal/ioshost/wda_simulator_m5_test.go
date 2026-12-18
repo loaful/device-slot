@@ -5,8 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/jpeg"
+	"io"
+	"math"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -15,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
@@ -360,12 +366,14 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 			frames, elapsed.Seconds(), fps, avgBytes, avgBytes/1024.0, lastW, lastH)
 	}
 
-	// 9. Measure tap/input-to-visible latency (p50, p95, max — recorded, NOT gated!).
+	// 9. Measure swipe-to-visible latency directly at the `screen.sock`
+	// device-slot-screen/2 RecordVideo seam (p50, p95 nearest-rank, max —
+	// recorded, NOT gated! S3-7).
 	if err := wdaClient.ApplyMJPEGSettings(ctx, sid, wda.MJPEGSettings{Framerate: 30, Quality: 60, ScalingFactor: 50}); err != nil {
 		t.Fatalf("restore direct_lan preset for latency probe: %v", err)
 	}
 	time.Sleep(600 * time.Millisecond) // allow geometry epoch to settle back to 414x896
-	// Re-dial cl so it picks up the settled post-preset geometry epoch & dimensions!
+	// Re-dial input cl so it picks up the settled post-preset geometry epoch & dimensions!
 	_ = cl.Close()
 	cl, err = screen.Dial(ctx, sockSrv.SocketPath())
 	if err != nil {
@@ -374,89 +382,155 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	defer cl.Close()
 	t.Logf("M5 post-preset Hello settled: epoch=%d dims=%dx%d", cl.Hello().Epoch, cl.Hello().Width, cl.Hello().Height)
 
-	// Stream frames in background to observe exact frame arrival timestamps on visual change.
-	type frameObs struct {
-		digest [32]byte
-		at     time.Time
+	// Dedicated screen.sock watcher observing RecordVideo frames concurrently so
+	// the FIRST qualifying changed frame after each swipe start is captured
+	// immediately and never overwritten by later frames (S3-7).
+	watchCl, err := screen.Dial(ctx, sockSrv.SocketPath())
+	if err != nil {
+		t.Fatalf("dial screen.sock watcher for latency probe: %v", err)
 	}
-	var (
-		obsMu      sync.Mutex
-		latestObs  frameObs
-		obsCond    = sync.NewCond(&obsMu)
-		obsStopped bool
-	)
-	obsCtx, obsCancel := context.WithCancel(ctx)
-	obsDone := make(chan struct{})
-	go func() {
-		defer close(obsDone)
-		_ = wdaClient.StreamMJPEG(obsCtx, func(f wda.JPEGFrame) bool {
-			d := sha256.Sum256(f.Data)
-			obsMu.Lock()
-			latestObs = frameObs{digest: d, at: time.Now()}
-			obsCond.Broadcast()
-			obsMu.Unlock()
-			return true
-		})
-		obsMu.Lock()
-		obsStopped = true
-		obsCond.Broadcast()
-		obsMu.Unlock()
-	}()
-	// Wait for at least one baseline frame.
-	time.Sleep(300 * time.Millisecond)
+	defer watchCl.Close()
 
-	var latencies []time.Duration
-	for i := range 8 {
+	pr, pw := io.Pipe()
+	obsCtx, obsCancel := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		defer pw.Close()
+		_, _ = watchCl.Watch(obsCtx, pw, false, 0)
+	}()
+
+	var (
+		obsMu         sync.Mutex
+		hasBaseline   bool
+		currentDigest [32]byte
+		baselineCh    = make(chan struct{}, 1)
+		armed         bool
+		armedAt       time.Time
+		armedBase     [32]byte
+		firstChangeCh chan time.Time
+	)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			rec, rerr := screen.ReadRawRecord(pr)
+			if rerr != nil {
+				return
+			}
+			if rec.Type != screen.RecordVideo {
+				continue
+			}
+			vf, derr := screen.DecodeVideoRecord(rec.Body)
+			if derr != nil || len(vf.AnnexB) == 0 {
+				continue
+			}
+			d := sha256.Sum256(vf.AnnexB)
+			now := time.Now()
+			obsMu.Lock()
+			currentDigest = d
+			if !hasBaseline {
+				hasBaseline = true
+				select {
+				case baselineCh <- struct{}{}:
+				default:
+				}
+			}
+			if armed && !now.Before(armedAt) && d != armedBase {
+				ch := firstChangeCh
+				armed = false
+				obsMu.Unlock()
+				select {
+				case ch <- now:
+				default:
+				}
+				continue
+			}
+			obsMu.Unlock()
+		}
+	}()
+
+	select {
+	case <-baselineCh:
+	case <-time.After(10 * time.Second):
+		obsCancel()
+		_ = pr.Close()
+		t.Fatalf("M5 latency observer did not receive an initial baseline RecordVideo frame on screen.sock")
+	}
+
+	const totalSamples = 8
+	var (
+		latencies []time.Duration
+		misses    int
+	)
+	for i := range totalSamples {
 		// Alternate swipe-left / swipe-right on Home screen to guarantee visible pixel change.
 		x1f, x2f := 0.80, 0.20
 		if i%2 == 1 {
 			x1f, x2f = x2f, x1f
 		}
+		changeCh := make(chan time.Time, 1)
+		tSend := time.Now()
 		obsMu.Lock()
-		baseDigest := latestObs.digest
+		armed = true
+		armedAt = tSend
+		armedBase = currentDigest
+		firstChangeCh = changeCh
 		obsMu.Unlock()
 
-		tSend := time.Now()
-		if err := sendSwipe(ctx, x1f, 0.5, x2f, 0.5); err != nil {
-			t.Fatalf("latency sample %d input failed: %v", i, err)
-		}
-		// Wait up to 2s for a frame whose digest differs from baseDigest and arrived after tSend.
-		deadline := time.Now().Add(2 * time.Second)
+		swipeErrCh := make(chan error, 1)
+		go func() {
+			swipeErrCh <- sendSwipe(ctx, x1f, 0.5, x2f, 0.5)
+		}()
+
 		var visibleAt time.Time
-		for time.Now().Before(deadline) {
-			obsMu.Lock()
-			if latestObs.at.After(tSend) && latestObs.digest != baseDigest {
-				visibleAt = latestObs.at
-				obsMu.Unlock()
-				break
-			}
-			if obsStopped {
-				obsMu.Unlock()
-				break
-			}
-			obsMu.Unlock()
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case ts := <-changeCh:
+			visibleAt = ts
+		case <-time.After(6 * time.Second):
 		}
-		if !visibleAt.IsZero() {
+		obsMu.Lock()
+		armed = false
+		obsMu.Unlock()
+
+		if serr := <-swipeErrCh; serr != nil {
+			t.Fatalf("latency sample %d swipe failed: %v", i, serr)
+		}
+		if visibleAt.IsZero() {
+			misses++
+		} else {
 			latencies = append(latencies, visibleAt.Sub(tSend))
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 	obsCancel()
-	<-obsDone
+	_ = watchCl.Close()
+	_ = pr.Close()
+	<-watchDone
+	<-readDone
 
 	if len(latencies) == 0 {
-		t.Fatalf("M5 tap/input-to-visible observed 0 visual changes")
+		t.Fatalf("M5 swipe-to-visible observed 0 visual changes out of %d sent (misses=%d)", totalSamples, misses)
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	p50 := latencies[len(latencies)/2]
-	p95Idx := int(float64(len(latencies)-1) * 0.95)
-	p95 := latencies[p95Idx]
+	nearestRank := func(pct float64) time.Duration {
+		idx := int(math.Ceil(pct*float64(len(latencies)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(latencies) {
+			idx = len(latencies) - 1
+		}
+		return latencies[idx]
+	}
+	p50 := nearestRank(0.50)
+	p95 := nearestRank(0.95)
 	maxLat := latencies[len(latencies)-1]
-	t.Logf("M5 input-to-visible (n=%d, direct_lan 30/60/50, reported not gated): p50=%dms p95=%dms max=%dms samples=%v",
-		len(latencies), p50.Milliseconds(), p95.Milliseconds(), maxLat.Milliseconds(), latencies)
+	t.Logf("M5 swipe-to-visible at screen.sock (sent=%d observed=%d missed=%d, direct_lan 30/60/50, nearest-rank ceil(p*n), reported not gated): p50=%dms p95=%dms max=%dms samples=%v",
+		totalSamples, len(latencies), misses, p50.Milliseconds(), p95.Milliseconds(), maxLat.Milliseconds(), latencies)
 
-	// 10. Measure Owner Stop barrier latency (<= 500 ms) and confirm zero surviving runner/listeners!
+	// 10. Measure Owner Stop barrier latency (<= 500 ms) and confirm runner PID exit
+	// plus independent closure of BOTH fixed simulator ports (S3-7).
 	runnerPID := wdaRunner.RunnerPID()
 	stopStart := time.Now()
 	if err := gate.Revoke(envelope.CodePreempted); err != nil {
@@ -467,12 +541,28 @@ func TestV100MatrixM5RealSimulatorWDA(t *testing.T) {
 	if stopDur > 500*time.Millisecond {
 		t.Fatalf("Owner Stop exceeded 500 ms: %s", stopDur)
 	}
-	wdaRunner.WaitCleanup()
+	if err := wdaRunner.WaitCleanup(); err != nil {
+		t.Fatalf("M5 post-barrier WaitCleanup returned error: %v", err)
+	}
 
-	// Confirm zero listeners remain on the runner PID or ports.
+	// Confirm the runner PID has actually exited (ESRCH).
+	if runnerPID > 1 {
+		if kerr := unix.Kill(runnerPID, 0); !errors.Is(kerr, unix.ESRCH) {
+			t.Fatalf("runner PID %d still alive after Stop/WaitCleanup (kill -0 err=%v)", runnerPID, kerr)
+		}
+	}
+	// Confirm lsof sees zero listeners on runnerPID.
 	postLsof, _ := runner.CheckLoopbackListeners(context.Background(), nil, ios.DefaultLsofPath, runnerPID, wda.DefaultSimWDAPort, wda.DefaultSimMJPEGPort)
 	if len(postLsof.Listeners) != 0 {
 		t.Fatalf("runner PID %d still has listeners after Stop: %+v", runnerPID, postLsof)
+	}
+	// Independently verify BOTH fixed ports (8100 and 9100) refuse connections.
+	for _, port := range []int{wda.DefaultSimWDAPort, wda.DefaultSimMJPEGPort} {
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		if conn, derr := net.DialTimeout("tcp", addr, 250*time.Millisecond); derr == nil {
+			_ = conn.Close()
+			t.Fatalf("fixed WDA port %s still accepting TCP connections after Owner Stop", addr)
+		}
 	}
 }
 

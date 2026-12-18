@@ -8,11 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,8 +28,11 @@ import (
 	"github.com/loaful/device-slot/internal/upgrade"
 )
 
-func makeFakeWDATarGz(t *testing.T) ([]byte, string) {
+func makeFakeWDATarGz(t *testing.T, marker string) ([]byte, string) {
 	t.Helper()
+	if marker == "" {
+		marker = "// fake wda"
+	}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -38,7 +43,7 @@ func makeFakeWDATarGz(t *testing.T) ([]byte, string) {
 	}{
 		{"WebDriverAgent-16.15.3/", tar.TypeDir, nil},
 		{"WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/", tar.TypeDir, nil},
-		{"WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", tar.TypeReg, []byte("// fake wda")},
+		{"WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", tar.TypeReg, []byte(marker)},
 	}
 	for _, e := range entries {
 		mode := int64(0o644)
@@ -65,31 +70,109 @@ func makeFakeWDATarGz(t *testing.T) ([]byte, string) {
 	return raw, hex.EncodeToString(sum[:])
 }
 
+type fakeXcodeOpts struct {
+	failPhysical bool
+	sleepSec     string
+	omitSign     bool
+}
+
 func writeFakeXcodebuild(t *testing.T, binDir, logPath string) {
+	writeFakeXcodebuildWithOpts(t, binDir, logPath, fakeXcodeOpts{})
+}
+
+func writeFakeXcodebuildWithOpts(t *testing.T, binDir, logPath string, opts fakeXcodeOpts) {
 	t.Helper()
+	failPhys := "0"
+	if opts.failPhysical {
+		failPhys = "1"
+	}
+	omitSign := "0"
+	if opts.omitSign {
+		omitSign = "1"
+	}
+	sleepLine := ""
+	if opts.sleepSec != "" {
+		sleepLine = "sleep " + opts.sleepSec + "\n"
+	}
 	script := `#!/bin/sh
 echo "$@" >> "` + logPath + `"
-derived=""
+` + sleepLine + `derived=""
 dest=""
+team=""
+bundle=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -derivedDataPath) derived="$2"; shift 2 ;;
     -destination) dest="$2"; shift 2 ;;
+    DEVELOPMENT_TEAM=*) team="${1#DEVELOPMENT_TEAM=}"; shift ;;
+    PRODUCT_BUNDLE_IDENTIFIER=*) bundle="${1#PRODUCT_BUNDLE_IDENTIFIER=}"; shift ;;
     *) shift ;;
   esac
 done
 if [ "$dest" = "generic/platform=iOS Simulator" ]; then
-  mkdir -p "$derived/Build/Products/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app"
-  touch "$derived/Build/Products/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app/Info.plist"
-  touch "$derived/Build/Products/WebDriverAgentRunner_iphonesimulator27.0-arm64.xctestrun"
-else
-  mkdir -p "$derived/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
-  touch "$derived/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app/Info.plist"
-  touch "$derived/Build/Products/WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun"
+  app="$derived/Build/Products/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app"
+  mkdir -p "$app/PlugIns/WebDriverAgentRunner.xctest"
+  cat > "$app/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.facebook.WebDriverAgentRunner.xctrunner</string></dict></plist>
+EOF
+  printf '#!/bin/sh\n' > "$app/WebDriverAgentRunner-Runner"
+  chmod 0755 "$app/WebDriverAgentRunner-Runner"
+  printf '<plist version="1.0"><dict/></plist>\n' > "$app/PlugIns/WebDriverAgentRunner.xctest/Info.plist"
+  cat > "$derived/Build/Products/WebDriverAgentRunner_iphonesimulator27.0-arm64.xctestrun" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphonesimulator/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+EOF
+  exit 0
 fi
+if [ "` + failPhys + `" = "1" ]; then
+  echo "simulated iphoneos signing failure" >&2
+  exit 65
+fi
+runner_bundle="${bundle}.xctrunner"
+app="$derived/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
+mkdir -p "$app/PlugIns/WebDriverAgentRunner.xctest"
+cat > "$app/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${runner_bundle}</string></dict></plist>
+EOF
+printf '#!/bin/sh\n' > "$app/WebDriverAgentRunner-Runner"
+chmod 0755 "$app/WebDriverAgentRunner-Runner"
+printf '<plist version="1.0"><dict/></plist>\n' > "$app/PlugIns/WebDriverAgentRunner.xctest/Info.plist"
+if [ "` + omitSign + `" != "1" ]; then
+  mkdir -p "$app/_CodeSignature"
+  printf '<plist version="1.0"><dict/></plist>\n' > "$app/_CodeSignature/CodeResources"
+  cat > "$app/embedded.mobileprovision" <<EOF
+CMS-PREFIX<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>TeamIdentifier</key><array><string>${team}</string></array>
+<key>ExpirationDate</key><date>2099-01-01T00:00:00Z</date>
+<key>Entitlements</key><dict><key>application-identifier</key><string>${team}.${runner_bundle}</string></dict>
+</dict></plist>CMS-SUFFIX
+EOF
+fi
+cat > "$derived/Build/Products/WebDriverAgentRunner_iphoneos27.0-arm64.xctestrun" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>WebDriverAgentRunner</key><dict><key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/WebDriverAgentRunner-Runner.app</string><key>TestBundlePath</key><string>__TESTHOST__/PlugIns/WebDriverAgentRunner.xctest</string></dict></dict></plist>
+EOF
 exit 0
 `
 	if err := os.WriteFile(filepath.Join(binDir, "xcodebuild"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csScript := `#!/bin/sh
+if [ "$1" = "--verify" ]; then
+  exit 0
+fi
+app=""
+for arg in "$@"; do app="$arg"; done
+ident=$(sed -n 's/.*<key>CFBundleIdentifier<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$app/Info.plist" | head -n 1)
+team=$(sed -n 's/.*<key>TeamIdentifier<\/key><array><string>\([^<]*\)<\/string>.*/\1/p' "$app/embedded.mobileprovision" | head -n 1)
+echo "Identifier=$ident" >&2
+echo "TeamIdentifier=$team" >&2
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(binDir, "codesign"), []byte(csScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -103,12 +186,12 @@ exit 0
 //     Process.Releases), builds simulator + signed physical runner, persists v1
 //     ios_wda identifiers in 0600 lend/config.json;
 //   - live pre-Grant WDA eligibility computes eligible|not_built|unsigned|device_locked|
-//     developer_mode_off strictly from devicectl + config + build artifacts without
-//     contacting WDA.
+//     developer_mode_off strictly from devicectl + config + verified build artifacts
+//     without contacting WDA.
 func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 	t.Parallel()
 
-	archiveBytes, archiveSHA := makeFakeWDATarGz(t)
+	archiveBytes, archiveSHA := makeFakeWDATarGz(t, "// pinned v16.15.3")
 	var fetchHits atomic.Int32
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fetchHits.Add(1)
@@ -263,7 +346,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 
 		// Before any setup: sim -> not_built, physical -> unsigned.
 		emptyState := t.TempDir()
-		evalEmpty := ioshost.LiveWDAEligibility(emptyState, upgrade.PinnedWDAVersion, false)
+		evalEmpty := ioshost.LiveWDAEligibility(emptyState, upgrade.PinnedWDAVersion, "", "")
 		if got := evalEmpty(simDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("empty sim eligibility = %q, want not_built", got)
 		}
@@ -272,7 +355,7 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 
 		// After sim-only setup (stateDir1): sim -> eligible, physical -> unsigned.
-		evalSimOnly := ioshost.LiveWDAEligibility(stateDir1, upgrade.PinnedWDAVersion, false)
+		evalSimOnly := ioshost.LiveWDAEligibility(stateDir1, upgrade.PinnedWDAVersion, "", "")
 		if got := evalSimOnly(simDev); got != hostcap.WDAEligible {
 			t.Fatalf("sim-only sim eligibility = %q, want eligible", got)
 		}
@@ -281,18 +364,23 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 		}
 
 		// Team configured but physical not built yet -> not_built.
-		evalNotBuiltPhys := ioshost.LiveWDAEligibility(stateDir1, upgrade.PinnedWDAVersion, true)
+		evalNotBuiltPhys := ioshost.LiveWDAEligibility(stateDir1, upgrade.PinnedWDAVersion, "TEAM123456", "com.loaful.device-slot.wda.team123456")
 		if got := evalNotBuiltPhys(physDev); got != hostcap.WDANotBuilt {
 			t.Fatalf("unbuilt physical with team eligibility = %q, want not_built", got)
 		}
 
-		// After full setup (stateDir2): both sim and physical -> eligible.
-		evalFull := ioshost.LiveWDAEligibility(stateDir2, upgrade.PinnedWDAVersion, true)
+		// After full setup (stateDir2): both sim and physical -> eligible for matching team+bundle,
+		// and a different team/bundle stays not_built (S3-5).
+		evalFull := ioshost.LiveWDAEligibility(stateDir2, upgrade.PinnedWDAVersion, "TEAM123456", "com.loaful.device-slot.wda.team123456")
 		if got := evalFull(simDev); got != hostcap.WDAEligible {
 			t.Fatalf("full sim eligibility = %q, want eligible", got)
 		}
 		if got := evalFull(physDev); got != hostcap.WDAEligible {
 			t.Fatalf("full physical eligibility = %q, want eligible", got)
+		}
+		evalWrongTeam := ioshost.LiveWDAEligibility(stateDir2, upgrade.PinnedWDAVersion, "OTHERTEAM9", "com.loaful.device-slot.wda.otherteam9")
+		if got := evalWrongTeam(physDev); got != hostcap.WDANotBuilt {
+			t.Fatalf("wrong-team physical eligibility = %q, want not_built", got)
 		}
 
 		// Discoverer surfaces developer_mode_off and device_locked from devicectl metadata directly.
@@ -336,7 +424,174 @@ func TestMatrixC1LendSetupIOSDryRunFetchBuildAndEligibility(t *testing.T) {
 			t.Fatalf("ready device = %+v, want eligible + OSVersion 27.0", bySerial["UDID-OK"])
 		}
 	})
+
+	// S3-2: Local tarball setup MUST NOT populate or poison the verified pinned
+	// source cache for a subsequent `lend setup --ios` in the SAME state dir.
+	t.Run("regression_S3_2_local_tarball_isolated_from_pinned_fetch_cache", func(t *testing.T) {
+		stateDir := t.TempDir()
+		binDir := t.TempDir()
+		xbLog := filepath.Join(t.TempDir(), "xb-s32.log")
+		writeFakeXcodebuild(t, binDir, xbLog)
+
+		localBytes, _ := makeFakeWDATarGz(t, "// UNTRUSTED LOCAL TARBALL")
+		localPath := filepath.Join(t.TempDir(), "local-custom.tar.gz")
+		if err := os.WriteFile(localPath, localBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		fetchCfg := &upgrade.WDAFetchConfig{
+			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
+		}
+		hits0 := fetchHits.Load()
+
+		// 1. Run local-tarball setup first.
+		code, doc := runCLI(t, stateDir, binDir, fetchCfg, "--ios", "--wda-project", localPath)
+		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || doc.Data.IOSWDA.SourceMode != "local_tarball" || doc.Data.IOSWDA.Fetched {
+			t.Fatalf("local_tarball setup failed: code=%d doc=%+v", code, doc)
+		}
+		if fetchHits.Load() != hits0 {
+			t.Fatalf("local_tarball unexpectedly hit pinned server")
+		}
+		if _, err := os.Stat(ios.WDASourceDir(stateDir, upgrade.PinnedWDAVersion)); !os.IsNotExist(err) {
+			t.Fatalf("local_tarball wrote into verified pinned source cache %s", ios.WDASourceDir(stateDir, upgrade.PinnedWDAVersion))
+		}
+
+		// 2. Now run plain `lend setup --ios` in the SAME stateDir: MUST fetch pinned archive!
+		code, doc = runCLI(t, stateDir, binDir, fetchCfg, "--ios")
+		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil {
+			t.Fatalf("pinned setup after local_tarball failed: code=%d doc=%+v", code, doc)
+		}
+		if doc.Data.IOSWDA.SourceMode != "pinned_fetch" || !doc.Data.IOSWDA.Fetched {
+			t.Fatalf("expected pinned_fetch with Fetched=true after local_tarball, got %+v", doc.Data.IOSWDA)
+		}
+		if fetchHits.Load() != hits0+1 {
+			t.Fatalf("expected 1 pinned download after local_tarball, got %d", fetchHits.Load()-hits0)
+		}
+
+		// 3. A third pinned setup hits the verified cache cleanly (Fetched=false).
+		code, doc = runCLI(t, stateDir, binDir, fetchCfg, "--ios")
+		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || doc.Data.IOSWDA.Fetched {
+			t.Fatalf("expected verified cache hit on repeat pinned_fetch, got code=%d doc=%+v", code, doc)
+		}
+		if fetchHits.Load() != hits0+1 {
+			t.Fatalf("repeat pinned_fetch unexpectedly re-downloaded")
+		}
+
+		// 4. Tampering with a file inside the verified pinned cache invalidates provenance and forces re-fetch!
+		pbx := filepath.Join(ios.WDASourceDir(stateDir, upgrade.PinnedWDAVersion), "WebDriverAgent.xcodeproj", "project.pbxproj")
+		if err := os.WriteFile(pbx, []byte("// TAMPERED"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, doc = runCLI(t, stateDir, binDir, fetchCfg, "--ios")
+		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || !doc.Data.IOSWDA.Fetched {
+			t.Fatalf("expected tampered pinned cache to force re-fetch, got code=%d doc=%+v", code, doc)
+		}
+		if fetchHits.Load() != hits0+2 {
+			t.Fatalf("expected re-download after cache tamper, got %d", fetchHits.Load()-hits0)
+		}
+	})
+
+	// S3-4: Failed rebuild preserves previous active generation & config, and
+	// concurrent `lend setup --ios` invocations never leave config & active
+	// build artifacts describing different teams/bundles.
+	t.Run("regression_S3_4_staged_generation_preserves_active_on_fail_and_concurrent_setup", func(t *testing.T) {
+		stateDir := t.TempDir()
+		binOK := t.TempDir()
+		writeFakeXcodebuild(t, binOK, filepath.Join(t.TempDir(), "xb-ok.log"))
+		fetchCfg := &upgrade.WDAFetchConfig{
+			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
+		}
+
+		// 1. Establish initial valid generation for TEAMAAAAAA.
+		code, doc := runCLI(t, stateDir, binOK, fetchCfg, "--ios", "--apple-team-id", "TEAMAAAAAA")
+		if code != 0 || !doc.OK || doc.Data.IOSWDA == nil || !doc.Data.IOSWDA.PhysicalBuilt {
+			t.Fatalf("initial TEAMAAAAAA setup failed: code=%d doc=%+v", code, doc)
+		}
+		physDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "physical", Serial: "PHYS-S34"}
+
+		// 2. Failed rebuild for TEAMBBBBBB MUST NOT corrupt active TEAMAAAAAA generation or config.
+		binFail := t.TempDir()
+		writeFakeXcodebuildWithOpts(t, binFail, filepath.Join(t.TempDir(), "xb-fail.log"), fakeXcodeOpts{failPhysical: true})
+		codeFail, _ := runCLI(t, stateDir, binFail, fetchCfg, "--ios", "--apple-team-id", "TEAMBBBBBB")
+		if codeFail == 0 {
+			t.Fatalf("expected failing physical rebuild to return non-zero")
+		}
+		cfgAfterFail, ok, err := lend.LoadConfig(stateDir)
+		if err != nil || !ok || cfgAfterFail.IOSWDA == nil || cfgAfterFail.IOSWDA.AppleTeamID != "TEAMAAAAAA" {
+			t.Fatalf("failed rebuild corrupted lend/config.json: ok=%v cfg=%+v err=%v", ok, cfgAfterFail, err)
+		}
+		evalAfterFail := ioshost.LiveWDAEligibility(stateDir, cfgAfterFail.IOSWDA.EffectiveWDAVersion(), cfgAfterFail.IOSWDA.AppleTeamID, cfgAfterFail.IOSWDA.EffectiveWDABundleID())
+		if got := evalAfterFail(physDev); got != hostcap.WDAEligible {
+			t.Fatalf("failed rebuild corrupted active TEAMAAAAAA artifacts: eligibility=%q, want eligible", got)
+		}
+
+		// 3. Concurrent setup for TEAMCCCCCC/com.c.wda vs TEAMDDDDDD/com.d.wda
+		// MUST always leave lend/config.json and active.json/artifacts agreeing!
+		binSlow := t.TempDir()
+		writeFakeXcodebuildWithOpts(t, binSlow, filepath.Join(t.TempDir(), "xb-slow.log"), fakeXcodeOpts{sleepSec: "0.15"})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var codeC, codeD int
+		go func() {
+			defer wg.Done()
+			codeC, _ = runCLI(t, stateDir, binSlow, fetchCfg, "--ios", "--apple-team-id", "TEAMCCCCCC", "--wda-bundle-id", "com.example.wda.c")
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(40 * time.Millisecond)
+			codeD, _ = runCLI(t, stateDir, binSlow, fetchCfg, "--ios", "--apple-team-id", "TEAMDDDDDD", "--wda-bundle-id", "com.example.wda.d")
+		}()
+		wg.Wait()
+		if codeC != 0 || codeD != 0 {
+			t.Fatalf("concurrent explicit setups should both complete cleanly, got codeC=%d codeD=%d", codeC, codeD)
+		}
+		finalCfg, ok, err := lend.LoadConfig(stateDir)
+		if err != nil || !ok || finalCfg.IOSWDA == nil {
+			t.Fatalf("LoadConfig after concurrent setup: ok=%v err=%v", ok, err)
+		}
+		winTeam := finalCfg.IOSWDA.AppleTeamID
+		winBundle := finalCfg.IOSWDA.EffectiveWDABundleID()
+		if winTeam != "TEAMCCCCCC" && winTeam != "TEAMDDDDDD" {
+			t.Fatalf("unexpected winning team %q", winTeam)
+		}
+		if (winTeam == "TEAMCCCCCC" && winBundle != "com.example.wda.c") || (winTeam == "TEAMDDDDDD" && winBundle != "com.example.wda.d") {
+			t.Fatalf("config team/bundle skewed: team=%q bundle=%q", winTeam, winBundle)
+		}
+		evalWin := ioshost.LiveWDAEligibility(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion(), winTeam, winBundle)
+		if got := evalWin(physDev); got != hostcap.WDAEligible {
+			t.Fatalf("active generation skewed from published lend/config.json (%s/%s): eligibility=%q", winTeam, winBundle, got)
+		}
+		// Ensure unused failed/superseded generation directories are not accumulating.
+		gens, _ := os.ReadDir(ios.WDAGenerationsDir(stateDir, finalCfg.IOSWDA.EffectiveWDAVersion()))
+		if len(gens) > 2 {
+			t.Fatalf("expected old generations pruned, found %d entries", len(gens))
+		}
+	})
+
+	// S3-5: Unsigned build output is rejected during setup and never published.
+	t.Run("regression_S3_5_unsigned_physical_output_rejected_before_publish", func(t *testing.T) {
+		stateDir := t.TempDir()
+		binUnsigned := t.TempDir()
+		writeFakeXcodebuildWithOpts(t, binUnsigned, filepath.Join(t.TempDir(), "xb-unsigned.log"), fakeXcodeOpts{omitSign: true})
+		fetchCfg := &upgrade.WDAFetchConfig{
+			URL: tlsSrv.URL + "/wda.tar.gz", ExpectedSHA256: archiveSHA, Client: tlsSrv.Client(),
+		}
+		code, doc := runCLI(t, stateDir, binUnsigned, fetchCfg, "--ios", "--apple-team-id", "TEAM999999")
+		if code == 0 || doc.OK {
+			t.Fatalf("expected unsigned physical WDA build to fail verification, got code=%d doc=%+v", code, doc)
+		}
+		if _, err := os.Stat(lend.ConfigPath(stateDir)); !os.IsNotExist(err) {
+			t.Fatalf("failed unsigned setup must not persist lend/config.json")
+		}
+		eval := ioshost.LiveWDAEligibility(stateDir, upgrade.PinnedWDAVersion, "TEAM999999", "com.loaful.device-slot.wda.team999999")
+		physDev := hostcap.DiscoveredDevice{Platform: "ios", DeviceKind: "physical", Serial: "PHYS-UNSIGNED"}
+		if got := eval(physDev); got != hostcap.WDANotBuilt {
+			t.Fatalf("unsigned physical artifacts must stay not_built, got %q", got)
+		}
+	})
 }
+
+var _ = fmt.Sprintf
 
 type fakeDiscoverIOSClient struct {
 	sims map[string]ios.SimulatorInfo

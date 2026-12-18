@@ -72,23 +72,29 @@ type Process struct {
 	// WDAFetch optionally overrides the third-party pinned WDA archive source
 	// (URL/SHA-256/HTTP client) in Go tests. Completely separate from Releases.
 	WDAFetch *upgrade.WDAFetchConfig
+	// ScreenInitialHelloTimeout and RequiredScreenReadyTimeout optionally
+	// override remote screen readiness budgets in Go tests. Main never sets them.
+	ScreenInitialHelloTimeout  time.Duration
+	RequiredScreenReadyTimeout time.Duration
 }
 
 type cliServices struct {
-	adb                    adb.Client
-	ios                    ios.Client
-	proc                   proc.Inspector
-	executable             func() (string, error)
-	releases               *upgrade.Source
-	mac                    MacTools
-	lendPresenter          lend.Presenter
-	allowSyntheticTTY      bool
-	nowMono                func() time.Duration
-	directProvider         lend.DirectProvider
-	upstreamDialer         adbbridge.UpstreamDialer
-	lendUIUnattendedPicker *lendui.UnattendedPickerPolicy
-	lendUILongPollMaxWait  time.Duration
-	wdaFetch               *upgrade.WDAFetchConfig
+	adb                        adb.Client
+	ios                        ios.Client
+	proc                       proc.Inspector
+	executable                 func() (string, error)
+	releases                   *upgrade.Source
+	mac                        MacTools
+	lendPresenter              lend.Presenter
+	allowSyntheticTTY          bool
+	nowMono                    func() time.Duration
+	directProvider             lend.DirectProvider
+	upstreamDialer             adbbridge.UpstreamDialer
+	lendUIUnattendedPicker     *lendui.UnattendedPickerPolicy
+	lendUILongPollMaxWait      time.Duration
+	wdaFetch                   *upgrade.WDAFetchConfig
+	screenInitialHelloTimeout  time.Duration
+	requiredScreenReadyTimeout time.Duration
 }
 
 //go:noinline
@@ -276,7 +282,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if res.RawExit != nil && err == nil {

@@ -7,15 +7,18 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,11 +36,22 @@ const (
 	// PinnedWDASHA256 is the compiled-in SHA-256 hex digest of PinnedWDAURL.
 	PinnedWDASHA256 = "a232b9faaa47e33d5348dea362910a772ebf6f3b405d2a680ba9d488e30266e5"
 
+	// WDAProvenanceFilename records verified pinned-archive provenance inside
+	// the extracted pinned WDA source cache so unverified local trees can never
+	// masquerade as a verified pinned cache hit (S3-2).
+	WDAProvenanceFilename = ".device-slot-wda-provenance.json"
+
 	maxWDAArchiveBytes   = 128 << 20 // 128 MiB compressed archive cap
 	maxWDAExtractedBytes = 512 << 20 // 512 MiB extracted tree cap
 	maxWDAArchiveEntries = 20000
 	wdaDownloadTimeout   = 5 * time.Minute
 )
+
+type wdaSourceProvenance struct {
+	URL        string `json:"url"`
+	ArchiveSHA string `json:"archive_sha256"`
+	TreeSHA256 string `json:"tree_sha256"`
+}
 
 // WDAFetchConfig controls opt-in download and SHA-256 verification of the
 // pinned WebDriverAgent source archive (v1.0.0 spec §5).
@@ -152,14 +166,67 @@ func FetchAndExtractWDAArchive(ctx context.Context, cfg WDAFetchConfig) (string,
 		).WithHint("nothing was extracted; pass --wda-project <path> or update the pinned WDA version")
 	}
 
-	return ExtractWDATarGzToDir(tarballPath, cfg.DestDir)
+	return extractWDATarGzToDir(tarballPath, cfg.DestDir, &wdaSourceProvenance{
+		URL:        u.String(),
+		ArchiveSHA: wantDigest,
+	})
 }
 
-// ExtractWDATarGzToDir extracts a local or verified .tar.gz archive root-confined
-// via os.OpenRoot into a fresh staging directory, locates the WebDriverAgent
+// IsVerifiedWDASource reports whether dir holds an intact WebDriverAgent source
+// tree previously extracted and SHA-256 verified by FetchAndExtractWDAArchive
+// for the exact expectedURL and expectedSHA256 (S3-2).
+func IsVerifiedWDASource(dir, expectedURL, expectedSHA256 string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	if strings.TrimSpace(expectedURL) == "" {
+		expectedURL = PinnedWDAURL
+	}
+	wantDigest := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if wantDigest == "" {
+		wantDigest = PinnedWDASHA256
+	}
+	if xfi, err := os.Stat(filepath.Join(dir, "WebDriverAgent.xcodeproj")); err != nil || !xfi.IsDir() {
+		return false
+	}
+	provPath := filepath.Join(dir, WDAProvenanceFilename)
+	fi, err := os.Lstat(provPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > 8192 {
+		return false
+	}
+	raw, err := os.ReadFile(provPath)
+	if err != nil {
+		return false
+	}
+	var prov wdaSourceProvenance
+	if err := json.Unmarshal(raw, &prov); err != nil {
+		return false
+	}
+	if prov.URL != expectedURL {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(prov.ArchiveSHA)), []byte(wantDigest)) != 1 {
+		return false
+	}
+	if len(prov.TreeSHA256) != sha256.Size*2 {
+		return false
+	}
+	liveTreeSHA, err := computeWDATreeSHA256(dir)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(liveTreeSHA), []byte(strings.ToLower(prov.TreeSHA256))) == 1
+}
+
+// ExtractWDATarGzToDir extracts a local .tar.gz archive root-confined via
+// os.OpenRoot into a fresh staging directory, locates the WebDriverAgent
 // project root (unwrapping a single top-level directory if present), and swaps
-// it atomically into destDir.
+// it atomically into destDir without writing pinned-fetch provenance.
 func ExtractWDATarGzToDir(tarballPath, destDir string) (string, error) {
+	return extractWDATarGzToDir(tarballPath, destDir, nil)
+}
+
+func extractWDATarGzToDir(tarballPath, destDir string, prov *wdaSourceProvenance) (string, error) {
 	destDir = filepath.Clean(destDir)
 	parentDir := filepath.Dir(destDir)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
@@ -208,6 +275,26 @@ func ExtractWDATarGzToDir(tarballPath, destDir string) (string, error) {
 		return "", envelope.New(envelope.CodeReleaseVerificationFailed, "extracted WDA archive does not contain WebDriverAgent.xcodeproj")
 	}
 
+	// Remove any archive-supplied provenance file so an untrusted archive can
+	// never forge pinned provenance, then stamp verified provenance only when
+	// called from FetchAndExtractWDAArchive.
+	_ = os.Remove(filepath.Join(srcRoot, WDAProvenanceFilename))
+	if prov != nil {
+		treeSHA, terr := computeWDATreeSHA256(srcRoot)
+		if terr != nil {
+			return "", envelope.New(envelope.CodeInternal, "hash extracted WDA tree: %v", terr)
+		}
+		rec := *prov
+		rec.TreeSHA256 = treeSHA
+		raw, merr := json.Marshal(rec)
+		if merr != nil {
+			return "", envelope.New(envelope.CodeInternal, "marshal WDA provenance: %v", merr)
+		}
+		if werr := os.WriteFile(filepath.Join(srcRoot, WDAProvenanceFilename), raw, 0o600); werr != nil {
+			return "", envelope.New(envelope.CodeInternal, "write WDA provenance: %v", werr)
+		}
+	}
+
 	// Atomically move srcRoot into destDir (backup old destDir if present so
 	// failure restores cleanly).
 	var backupDir string
@@ -230,6 +317,66 @@ func ExtractWDATarGzToDir(tarballPath, destDir string) (string, error) {
 		_ = os.RemoveAll(backupDir)
 	}
 	return destDir, nil
+}
+
+func computeWDATreeSHA256(rootDir string) (string, error) {
+	type entry struct {
+		rel  string
+		mode fs.FileMode
+	}
+	var list []entry
+	err := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, err := filepath.Rel(rootDir, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." || rel == WDAProvenanceFilename {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		list = append(list, entry{rel: rel, mode: info.Mode()})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].rel < list[j].rel })
+	h := sha256.New()
+	for _, e := range list {
+		full := filepath.Join(rootDir, filepath.FromSlash(e.rel))
+		switch {
+		case e.mode.IsDir():
+			fmt.Fprintf(h, "D %s\n", e.rel)
+		case e.mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(full)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(h, "L %s -> %s\n", e.rel, target)
+		case e.mode.IsRegular():
+			f, err := os.Open(full)
+			if err != nil {
+				return "", err
+			}
+			fh := sha256.New()
+			_, cerr := io.Copy(fh, f)
+			_ = f.Close()
+			if cerr != nil {
+				return "", cerr
+			}
+			fmt.Fprintf(h, "F %s %x\n", e.rel, fh.Sum(nil))
+		default:
+			return "", fmt.Errorf("unexpected file type %v in WDA source tree", e.mode)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ExtractTarGzRootConfined extracts a .tar.gz strictly inside destDir using

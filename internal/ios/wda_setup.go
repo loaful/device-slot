@@ -3,6 +3,11 @@ package ios
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,21 +26,174 @@ func WDABaseDir(stateDir, version string) string {
 	return filepath.Join(stateDir, "ios", "wda", version)
 }
 
-// WDASourceDir returns <stateDir>/ios/wda/<version>/src.
+// WDASourceDir returns <stateDir>/ios/wda/<version>/src (the verified pinned
+// source cache; local --wda-project tarballs never write here).
 func WDASourceDir(stateDir, version string) string {
 	return filepath.Join(WDABaseDir(stateDir, version), "src")
 }
 
-// WDASimBuildDir returns the Xcode derivedDataPath for simulator WDA builds:
+// WDASimBuildDir returns the direct/legacy simulator Xcode derivedDataPath:
 // <stateDir>/ios/wda/<version>/build-sim.
 func WDASimBuildDir(stateDir, version string) string {
 	return filepath.Join(WDABaseDir(stateDir, version), "build-sim")
 }
 
-// WDAPhysicalBuildDir returns the Xcode derivedDataPath for signed physical
-// device WDA builds: <stateDir>/ios/wda/<version>/build-ios.
+// WDAPhysicalBuildDir returns the direct/legacy signed physical Xcode
+// derivedDataPath: <stateDir>/ios/wda/<version>/build-ios.
 func WDAPhysicalBuildDir(stateDir, version string) string {
 	return filepath.Join(WDABaseDir(stateDir, version), "build-ios")
+}
+
+// WDAGenerationsDir returns <stateDir>/ios/wda/<version>/gens.
+func WDAGenerationsDir(stateDir, version string) string {
+	return filepath.Join(WDABaseDir(stateDir, version), "gens")
+}
+
+// WDAGenerationDir returns <stateDir>/ios/wda/<version>/gens/<genID>.
+func WDAGenerationDir(stateDir, version, genID string) string {
+	return filepath.Join(WDAGenerationsDir(stateDir, version), genID)
+}
+
+// WDAActivePath returns <stateDir>/ios/wda/<version>/active.json.
+func WDAActivePath(stateDir, version string) string {
+	return filepath.Join(WDABaseDir(stateDir, version), "active.json")
+}
+
+// NewWDAGenerationID returns a unique safe filename token for a staged WDA
+// build generation (S3-4).
+func NewWDAGenerationID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("gen-%d-%s", time.Now().UTC().UnixNano(), hex.EncodeToString(b[:]))
+}
+
+// WDAGenerationManifest records the non-secret build inputs verified inside a
+// completed staged generation directory (<base>/gens/<gen>/manifest.json).
+type WDAGenerationManifest struct {
+	Generation     string `json:"generation"`
+	WDAVersion     string `json:"wda_version"`
+	SimBuilt       bool   `json:"sim_built"`
+	PhysicalBuilt  bool   `json:"physical_built"`
+	AppleTeamID    string `json:"apple_team_id,omitempty"`
+	WDABundleID    string `json:"wda_bundle_id,omitempty"`
+	RunnerBundleID string `json:"runner_bundle_id,omitempty"`
+}
+
+// WDAActiveGeneration points atomically to the published completed WDA build
+// generation (<base>/active.json), written under config.lock alongside
+// lend/config.json so config and live build products never skew (S3-4).
+type WDAActiveGeneration struct {
+	Generation  string `json:"generation"`
+	WDAVersion  string `json:"wda_version"`
+	AppleTeamID string `json:"apple_team_id,omitempty"`
+	WDABundleID string `json:"wda_bundle_id,omitempty"`
+}
+
+// WriteWDAGenerationManifest atomically writes manifest.json (0600) inside genDir.
+func WriteWDAGenerationManifest(genDir string, m WDAGenerationManifest) error {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "marshal WDA generation manifest: %v", err)
+	}
+	return writeFileAtomic0600(filepath.Join(genDir, "manifest.json"), raw)
+}
+
+// PublishWDAActiveGeneration atomically writes <stateDir>/ios/wda/<version>/active.json
+// (0600) and returns the previous raw file contents (and superseded generation
+// ID, if any) so the caller can roll back if lend/config.json fails to save or
+// prune only the superseded generation after commit.
+func PublishWDAActiveGeneration(stateDir, version string, active WDAActiveGeneration) (prevRaw []byte, hadPrev bool, prevGen string, err error) {
+	if !validGenerationID(active.Generation) {
+		return nil, false, "", envelope.New(envelope.CodeInvalidInput, "invalid WDA generation ID %q", active.Generation)
+	}
+	activePath := WDAActivePath(stateDir, version)
+	if old, rerr := os.ReadFile(activePath); rerr == nil {
+		prevRaw = old
+		hadPrev = true
+		var prev WDAActiveGeneration
+		if json.Unmarshal(old, &prev) == nil && validGenerationID(prev.Generation) {
+			prevGen = prev.Generation
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return nil, false, "", envelope.New(envelope.CodeInternal, "read previous WDA active pointer: %v", rerr)
+	}
+	raw, err := json.Marshal(active)
+	if err != nil {
+		return nil, false, "", envelope.New(envelope.CodeInternal, "marshal WDA active pointer: %v", err)
+	}
+	if err := writeFileAtomic0600(activePath, raw); err != nil {
+		return nil, false, "", err
+	}
+	return prevRaw, hadPrev, prevGen, nil
+}
+
+// RestoreWDAActiveGeneration rolls back active.json to its pre-publish state.
+func RestoreWDAActiveGeneration(stateDir, version string, prevRaw []byte, hadPrev bool) error {
+	activePath := WDAActivePath(stateDir, version)
+	if !hadPrev {
+		if err := os.Remove(activePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return writeFileAtomic0600(activePath, prevRaw)
+}
+
+// PruneSupersededWDAGeneration removes only a specific previously-active
+// generation directory (never touching any other concurrent in-progress build).
+func PruneSupersededWDAGeneration(stateDir, version, oldGen, activeGen string) {
+	if oldGen == "" || oldGen == activeGen || !validGenerationID(oldGen) {
+		return
+	}
+	_ = os.RemoveAll(WDAGenerationDir(stateDir, version, oldGen))
+}
+
+func validGenerationID(id string) bool {
+	if id == "" || len(id) > 80 || strings.ContainsAny(id, `/\..`) {
+		return false
+	}
+	return sanitize.Check(sanitize.ID, id) == ""
+}
+
+func writeFileAtomic0600(dst string, data []byte) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return envelope.New(envelope.CodeInternal, "create dir %s: %v", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".wda-meta-*.tmp")
+	if err != nil {
+		return envelope.New(envelope.CodeInternal, "create temp file: %v", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return envelope.New(envelope.CodeInternal, "chmod temp file: %v", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return envelope.New(envelope.CodeInternal, "write temp file: %v", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return envelope.New(envelope.CodeInternal, "sync temp file: %v", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return envelope.New(envelope.CodeInternal, "close temp file: %v", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return envelope.New(envelope.CodeInternal, "rename temp file: %v", err)
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return nil
 }
 
 // RunnerBundleID returns the installed XCTest runner bundle identifier for WDA.
@@ -56,9 +214,20 @@ func RunnerBundleID(wdaBundleID string, isSimulator bool) string {
 	return b + ".xctrunner"
 }
 
+// WDALookupConfig supplies the configured signing identifiers against which
+// physical WDA build products must verify (S3-4, S3-5).
+type WDALookupConfig struct {
+	AppleTeamID string
+	WDABundleID string
+	Now         time.Time
+}
+
 // WDABuildArtifacts describes the locally built WebDriverAgent artifacts
 // discovered live on disk without contacting WDA or persisting readiness flags.
 type WDABuildArtifacts struct {
+	Generation        string
+	SimBuildDir       string
+	PhysicalBuildDir  string
 	SimBuilt          bool
 	SimRunnerApp      string
 	SimProductsDir    string
@@ -68,50 +237,131 @@ type WDABuildArtifacts struct {
 	PhysicalXCTestRun string
 }
 
-// FindWDABuildArtifacts inspects <stateDir>/ios/wda/<version>/build-{sim,ios}
-// live on disk. Missing or incomplete directories simply report SimBuilt=false
-// or PhysicalBuilt=false without creating anything or contacting WDA.
+// FindWDABuildArtifacts inspects locally built WDA artifacts for simulator use
+// (physical eligibility requires signing identifiers via
+// FindWDABuildArtifactsForConfig).
 func FindWDABuildArtifacts(stateDir, version string) WDABuildArtifacts {
+	return FindWDABuildArtifactsForConfig(stateDir, version, WDALookupConfig{})
+}
+
+// FindWDABuildArtifactsForConfig inspects the published active WDA build
+// generation under <stateDir>/ios/wda/<version>/active.json (falling back to
+// direct build-sim / build-ios directories only when no active.json exists).
+//
+// PhysicalBuilt is true ONLY when:
+//   - cfg.AppleTeamID and cfg.WDABundleID are non-empty,
+//   - when active.json is present, both active.json and gens/<gen>/manifest.json
+//     match version, cfg.AppleTeamID, and cfg.WDABundleID,
+//   - .xctestrun is a valid non-empty plist referencing Runner.app & .xctest, and
+//   - Debug-iphoneos/WebDriverAgentRunner-Runner.app passes complete structural,
+//     CFBundleIdentifier, _CodeSignature/CodeResources, and non-expired
+//     embedded.mobileprovision team/bundle verification (S3-4, S3-5).
+func FindWDABuildArtifactsForConfig(stateDir, version string, cfg WDALookupConfig) WDABuildArtifacts {
 	if strings.TrimSpace(stateDir) == "" || strings.TrimSpace(version) == "" {
 		return WDABuildArtifacts{}
 	}
-	var out WDABuildArtifacts
+	now := cfg.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	activePath := WDAActivePath(stateDir, version)
+	if fi, err := os.Lstat(activePath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > 16*1024 {
+			return WDABuildArtifacts{}
+		}
+		raw, rerr := os.ReadFile(activePath)
+		if rerr != nil {
+			return WDABuildArtifacts{}
+		}
+		var active WDAActiveGeneration
+		if json.Unmarshal(raw, &active) != nil || !validGenerationID(active.Generation) || active.WDAVersion != version {
+			return WDABuildArtifacts{}
+		}
+		genDir := WDAGenerationDir(stateDir, version, active.Generation)
+		return InspectWDAGenerationDir(genDir, active.Generation, version, active, WDALookupConfig{
+			AppleTeamID: cfg.AppleTeamID,
+			WDABundleID: cfg.WDABundleID,
+			Now:         now,
+		})
+	}
 
-	simProd := filepath.Join(WDASimBuildDir(stateDir, version), "Build", "Products")
+	// Legacy/direct layout (e.g. direct BuildWDASimulator in hermetic/M5 tests).
+	simDir := WDASimBuildDir(stateDir, version)
+	physDir := WDAPhysicalBuildDir(stateDir, version)
+	return inspectWDABuildDirs("", simDir, physDir, WDALookupConfig{
+		AppleTeamID: cfg.AppleTeamID,
+		WDABundleID: cfg.WDABundleID,
+		Now:         now,
+	}, nil)
+}
+
+// InspectWDAGenerationDir validates a staged or published generation directory
+// (`<genDir>/{build-sim,build-ios,manifest.json}`).
+func InspectWDAGenerationDir(genDir, genID, version string, active WDAActiveGeneration, cfg WDALookupConfig) WDABuildArtifacts {
+	mPath := filepath.Join(genDir, "manifest.json")
+	fi, err := os.Lstat(mPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > 16*1024 {
+		return WDABuildArtifacts{}
+	}
+	raw, err := os.ReadFile(mPath)
+	if err != nil {
+		return WDABuildArtifacts{}
+	}
+	var m WDAGenerationManifest
+	if json.Unmarshal(raw, &m) != nil || m.Generation != genID || m.WDAVersion != version {
+		return WDABuildArtifacts{}
+	}
+	if active.Generation != "" && (active.Generation != m.Generation || active.AppleTeamID != m.AppleTeamID || active.WDABundleID != m.WDABundleID) {
+		return WDABuildArtifacts{}
+	}
+	return inspectWDABuildDirs(genID, filepath.Join(genDir, "build-sim"), filepath.Join(genDir, "build-ios"), cfg, &m)
+}
+
+func inspectWDABuildDirs(genID, simBuildDir, physBuildDir string, cfg WDALookupConfig, manifest *WDAGenerationManifest) WDABuildArtifacts {
+	now := cfg.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	out := WDABuildArtifacts{
+		Generation:       genID,
+		SimBuildDir:      simBuildDir,
+		PhysicalBuildDir: physBuildDir,
+	}
+
+	simProd := filepath.Join(simBuildDir, "Build", "Products")
 	simDebug := filepath.Join(simProd, "Debug-iphonesimulator")
 	simApp := filepath.Join(simDebug, "WebDriverAgentRunner-Runner.app")
-	if isBuiltRunnerApp(simApp) {
+	if (manifest == nil || manifest.SimBuilt) && validateRunnerAppStructure(simApp) == nil {
 		out.SimBuilt = true
 		out.SimRunnerApp = simApp
 		out.SimProductsDir = simDebug
 		out.SimXCTestRun = findXCTestRun(simProd, "iphonesimulator", "")
 	}
 
-	physProd := filepath.Join(WDAPhysicalBuildDir(stateDir, version), "Build", "Products")
-	physApp := filepath.Join(physProd, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
-	physXCTestRun := findXCTestRun(physProd, "iphoneos", "iphonesimulator")
-	if physXCTestRun != "" && isBuiltRunnerApp(physApp) {
-		out.PhysicalBuilt = true
-		out.PhysicalRunnerApp = physApp
-		out.PhysicalXCTestRun = physXCTestRun
+	team := strings.TrimSpace(cfg.AppleTeamID)
+	bundle := strings.TrimSpace(cfg.WDABundleID)
+	if team != "" && bundle != "" {
+		manifestOK := true
+		if manifest != nil {
+			manifestOK = manifest.PhysicalBuilt &&
+				manifest.AppleTeamID == team &&
+				manifest.WDABundleID == bundle &&
+				manifest.RunnerBundleID == RunnerBundleID(bundle, false)
+		}
+		if manifestOK {
+			physProd := filepath.Join(physBuildDir, "Build", "Products")
+			physApp := filepath.Join(physProd, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
+			physXCTestRun := findXCTestRun(physProd, "iphoneos", "iphonesimulator")
+			if physXCTestRun != "" &&
+				ValidateXCTestRun(physXCTestRun) == nil &&
+				ValidatePhysicalWDABundle(physApp, team, bundle, now) == nil {
+				out.PhysicalBuilt = true
+				out.PhysicalRunnerApp = physApp
+				out.PhysicalXCTestRun = physXCTestRun
+			}
+		}
 	}
 	return out
-}
-
-func isBuiltRunnerApp(appDir string) bool {
-	fi, err := os.Stat(appDir)
-	if err != nil || !fi.IsDir() {
-		return false
-	}
-	// Require Info.plist or the runner binary inside the .app bundle so an
-	// empty directory cannot falsely report built.
-	if _, err := os.Stat(filepath.Join(appDir, "Info.plist")); err == nil {
-		return true
-	}
-	if _, err := os.Stat(filepath.Join(appDir, "WebDriverAgentRunner-Runner")); err == nil {
-		return true
-	}
-	return false
 }
 
 func findXCTestRun(productsDir, preferSubstr, excludeSubstr string) string {
@@ -189,7 +439,8 @@ func (r Runner) BuildWDASimulator(ctx context.Context, getenv func(string) strin
 
 // BuildWDAPhysical runs `xcodebuild build-for-testing` for generic iOS with
 // DEVELOPMENT_TEAM, CODE_SIGN_STYLE=Automatic, and PRODUCT_BUNDLE_IDENTIFIER
-// into opts.DerivedDataDir.
+// into opts.DerivedDataDir, then verifies the signed bundle and .xctestrun
+// products against opts.AppleTeamID and opts.WDABundleID before returning nil.
 func (r Runner) BuildWDAPhysical(ctx context.Context, getenv func(string) string, opts WDABuildOptions) error {
 	if strings.TrimSpace(opts.AppleTeamID) == "" {
 		return envelope.New(envelope.CodeInvalidInput, "physical WDA build requires apple_team_id")
@@ -197,7 +448,19 @@ func (r Runner) BuildWDAPhysical(ctx context.Context, getenv func(string) string
 	if strings.TrimSpace(opts.WDABundleID) == "" {
 		return envelope.New(envelope.CodeInvalidInput, "physical WDA build requires wda_bundle_id")
 	}
-	return r.buildWDA(ctx, getenv, opts, false)
+	if err := r.buildWDA(ctx, getenv, opts, false); err != nil {
+		return err
+	}
+	physProd := filepath.Join(filepath.Clean(opts.DerivedDataDir), "Build", "Products")
+	physApp := filepath.Join(physProd, "Debug-iphoneos", "WebDriverAgentRunner-Runner.app")
+	physXCTestRun := findXCTestRun(physProd, "iphoneos", "iphonesimulator")
+	if physXCTestRun == "" {
+		return envelope.New(envelope.CodeInternal, "physical WDA build completed without producing an iphoneos .xctestrun")
+	}
+	if err := ValidateXCTestRun(physXCTestRun); err != nil {
+		return envelope.New(envelope.CodeInternal, "physical WDA .xctestrun invalid: %v", err)
+	}
+	return r.VerifyPhysicalWDASignature(ctx, getenv, physApp, opts.AppleTeamID, opts.WDABundleID, time.Now())
 }
 
 func (r Runner) buildWDA(ctx context.Context, getenv func(string) string, opts WDABuildOptions, simulator bool) error {

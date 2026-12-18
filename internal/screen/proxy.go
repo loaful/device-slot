@@ -572,15 +572,57 @@ func terminalScreenCode(c envelope.Code) bool {
 	return false
 }
 
-// EnsureReady eagerly opens the remote screen lane (if not already open) so a
-// caller with require_screen=true observes post-Commit WDA verification failure
-// even before a local viewer connects to screen.sock (v1.0.0 spec §7).
+// EnsureReady observes remote screen readiness across initial startup and
+// transient open/reattach failures until the lane completes Hello, receives a
+// terminal screen End/error, the session closes, or ctx expires (v1.0.0 spec §7).
 func (p *RemoteProxy) EnsureReady(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	_, _, err := ensureProxyRemoteLane(p, ctx)
-	return err
+	backoff := 50 * time.Millisecond
+	const maxBackoff = 500 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-p.cfg.Session.Done():
+			return envelope.New(envelope.CodePreempted, "remote session ended")
+		default:
+		}
+		_, _, err := ensureProxyRemoteLane(p, ctx)
+		if err == nil {
+			return nil
+		}
+		var pe *proxyOpenError
+		if errors.As(err, &pe) && pe.terminal {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if p.ctx.Err() != nil {
+			return p.ctx.Err()
+		}
+		select {
+		case <-p.cfg.Session.Done():
+			return envelope.New(envelope.CodePreempted, "remote session ended")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.ctx.Done():
+			return p.ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
 }
 
 func (p *RemoteProxy) notifyTerminalEnd(end EndMessage) {
@@ -623,11 +665,12 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 	stopRead := context.AfterFunc(helloCtx, func() { _ = lane.Close() })
 	rec, err := ReadRawRecord(lane.Video)
 	stopRead()
+	helloErr := helloCtx.Err()
 	helloCancel()
 	if err != nil {
 		_ = lane.Close()
-		if helloCtx.Err() != nil {
-			return nil, HelloMessage{}, &proxyOpenError{err: helloCtx.Err()}
+		if helloErr != nil {
+			return nil, HelloMessage{}, &proxyOpenError{err: helloErr}
 		}
 		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(envelope.CodeSlotOffline, "read remote screen hello: %v", err)}
 	}

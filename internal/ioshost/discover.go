@@ -174,12 +174,17 @@ func (d Discoverer) eligibilityFor(dev hostcap.DiscoveredDevice) hostcap.WDAElig
 }
 
 // LiveWDAEligibility returns a pre-Grant eligibility evaluator that inspects
-// only the configured Apple Team ID and locally built WDA artifacts under
-// <stateDir>/ios/wda/<version>/ without ever contacting WDA or persisting any
-// readiness boolean (v1.0.0 spec §7).
-func LiveWDAEligibility(stateDir, wdaVersion string, hasAppleTeamID bool) func(hostcap.DiscoveredDevice) hostcap.WDAEligibility {
+// only the configured Apple Team ID / bundle ID and locally verified WDA
+// artifacts under <stateDir>/ios/wda/<version>/ without ever contacting WDA or
+// persisting any readiness boolean (v1.0.0 spec §7, S3-4, S3-5).
+func LiveWDAEligibility(stateDir, wdaVersion, appleTeamID, wdaBundleID string) func(hostcap.DiscoveredDevice) hostcap.WDAEligibility {
+	team := strings.TrimSpace(appleTeamID)
+	bundle := strings.TrimSpace(wdaBundleID)
 	return func(dev hostcap.DiscoveredDevice) hostcap.WDAEligibility {
-		arts := ios.FindWDABuildArtifacts(stateDir, wdaVersion)
+		arts := ios.FindWDABuildArtifactsForConfig(stateDir, wdaVersion, ios.WDALookupConfig{
+			AppleTeamID: team,
+			WDABundleID: bundle,
+		})
 		switch dev.DeviceKind {
 		case tunnel.DeviceKindSimulator:
 			if arts.SimBuilt {
@@ -187,7 +192,7 @@ func LiveWDAEligibility(stateDir, wdaVersion string, hasAppleTeamID bool) func(h
 			}
 			return hostcap.WDANotBuilt
 		case tunnel.DeviceKindPhysical:
-			if !hasAppleTeamID {
+			if team == "" {
 				return hostcap.WDAUnsigned
 			}
 			if !arts.PhysicalBuilt {
