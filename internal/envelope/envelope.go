@@ -140,7 +140,7 @@ var codeTable = []CodeInfo{
 	{CodeScreenBudgetExhausted, 5, false, "the screen session reached its channel byte or message budget ceiling and ended; the lease remains active"},
 
 	// Exit 6: guard
-	{CodeGuardRefused, 6, false, "an unattended-run marker refused --force release"},
+	{CodeGuardRefused, 6, false, "the delegated lane (non-empty ME_LANE) refused --force release"},
 	{CodeServiceNotAllowed, 6, false, "the ADB service string is refused under the active lease profile"},
 	{CodeExecutorIsolationUnverified, 6, false, "executor tenant isolation is unverified and the profile is not enrolled"},
 	{CodeCapabilityNotTrusted, 6, false, "requested capability is disallowed under the executor's trust mode"},
@@ -162,7 +162,7 @@ var exitClasses = []ExitClass{
 	{3, "auth", "authentication or approval failure"},
 	{4, "not_found", "slot serial, lease, or target does not exist"},
 	{5, "conflict", "pool locked, no free slot, slot offline, already leased, held by other, or superseded"},
-	{6, "guard", "unattended guard or security policy refusal"},
+	{6, "guard", "delegated-lane guard or security policy refusal"},
 	{130, "interrupted", "interrupted by SIGINT after cleanup"},
 	{143, "terminated", "terminated by SIGTERM after cleanup"},
 }

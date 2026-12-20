@@ -79,7 +79,7 @@ func slotVerbs(program string) []*registry.Verb {
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory for verifying an unleased simulator serial"},
 		{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "scope release to this lease_id (stale generations are ignored)"},
 		{Name: "fence", Kind: registry.FlagUint64, Min: 1, Help: "scope release to this fence generation (stale generations are ignored)"},
-		{Name: "force", Kind: registry.FlagBool, Help: "release another owner's lease (requires --confirm <serial>; refused when unattended)"},
+		{Name: "force", Kind: registry.FlagBool, Help: "release another owner's lease (requires --confirm <serial>; refused in the delegated lane, non-empty ME_LANE)"},
 		{Name: "confirm", Kind: registry.FlagString, Input: sanitize.ID, Help: "must repeat <serial> to authorize --force (-y/--yes never counts)"},
 		{Name: "dry-run", Kind: registry.FlagBool, Help: "preview release without mutating state"},
 	}
@@ -151,7 +151,7 @@ func slotVerbs(program string) []*registry.Verb {
 			Confirm: &registry.Confirm{Flag: "confirm", Target: "serial", When: "force"},
 			Guardrails: []string{
 				"--force requires positional <serial> and --confirm <serial>; -y/--yes is ignored",
-				"unattended markers (ME_UNATTENDED, AGY_UNATTENDED, OWL_DISPATCH_RUN, OWL_DISPATCH_RUN_ID) refuse --force with exit 6",
+				"a non-empty ME_LANE (the delegated lane, emitted as ME_LANE=delegated) refuses --force with exit 6",
 				"a late release scoped with --lease/--fence from an older generation changes nothing",
 			},
 			Examples: []string{
