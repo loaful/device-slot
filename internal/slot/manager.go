@@ -19,12 +19,6 @@ import (
 )
 
 var (
-	unattendedEnvKeys = []string{
-		"ME_UNATTENDED",
-		"AGY_UNATTENDED",
-		"OWL_DISPATCH_RUN",
-		"OWL_DISPATCH_RUN_ID",
-	}
 	implicitOwnerEnvKeys = []string{
 		"AM_ME",
 		"ANTIGRAVITY_CONVERSATION_ID",
@@ -87,18 +81,19 @@ func (e RuntimeEnv) prog() string {
 	return "device-slot"
 }
 
-// UnattendedBy returns the first active unattended-run env marker, or "".
-func UnattendedBy(getenv func(string) string) string {
+// laneEnvKey is the sole delegated-lane marker. Any non-empty value, including
+// a misspelled one, puts the invocation in the delegated lane; the environment
+// can never declare the personal lane.
+const laneEnvKey = "ME_LANE"
+
+// delegatedLane returns the raw ME_LANE value and whether it marks the
+// delegated lane (non-empty).
+func delegatedLane(getenv func(string) string) (string, bool) {
 	if getenv == nil {
-		return ""
+		return "", false
 	}
-	for _, k := range unattendedEnvKeys {
-		v := strings.TrimSpace(getenv(k))
-		if v != "" && v != "0" && strings.ToLower(v) != "false" {
-			return k
-		}
-	}
-	return ""
+	v := getenv(laneEnvKey)
+	return v, v != ""
 }
 
 // ResolveOwnerAndPID resolves owner and bound PID from flags, DEVICE_SLOT_OWNER,
@@ -1580,18 +1575,19 @@ type ReleaseResult struct {
 // (`--lease` / `--fence`) from an older generation are ignored without mutating
 // the active lease (spec §4.1).
 func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptions) (ReleaseResult, error) {
-	// Validate unattended guard BEFORE touching config, adb/xcrun, or state dir.
-	// --dry-run stays a read-only preview (R5/R6).
+	// Validate the delegated-lane guard BEFORE touching config, adb/xcrun, or
+	// state dir. --dry-run stays a read-only preview (R5/R6).
 	if opts.Force && !opts.DryRun {
-		if guardKey := UnattendedBy(env.Getenv); guardKey != "" {
+		if lane, delegated := delegatedLane(env.Getenv); delegated {
 			return ReleaseResult{}, envelope.New(
 				envelope.CodeGuardRefused,
-				"--force release is refused in unattended run (%s is set)",
-				guardKey,
+				"--force release is refused in the delegated lane (%s=%q)",
+				laneEnvKey, lane,
 			).WithNextAction(env.prog() + " ls").
 				WithDetails(map[string]any{
-					"unattended_by": guardKey,
-					"serial":        opts.Serial,
+					"lane":    "delegated",
+					"me_lane": lane,
+					"serial":  opts.Serial,
 				})
 		}
 	}

@@ -245,10 +245,7 @@ func scopedEnv(stateDir, homeDir, realADB, fakePort string) []string {
 		"DEVICE_SLOT_ADB_PORT=" + fakePort,
 		"ADB_PATH=" + realADB,
 		"PATH=" + filepath.Dir(realADB) + ":/usr/bin:/bin",
-		"ME_UNATTENDED=0",
-		"AGY_UNATTENDED=0",
-		"OWL_DISPATCH_RUN=0",
-		"OWL_DISPATCH_RUN_ID=0",
+		"ME_LANE=",
 	}
 }
 

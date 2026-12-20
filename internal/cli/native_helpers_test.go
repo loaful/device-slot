@@ -426,7 +426,56 @@ func TestDeviceSlotTakeoverConcurrentProcessRace(t *testing.T) {
 	}
 }
 
-func TestDeviceSlotReviewRegressionsH5UnattendedDryRunAndUnownedDir(t *testing.T) {
+// TestDeviceSlotForceReleaseRefusedInDelegatedLane pins the delegated-lane
+// guard on `release --force`: any non-empty ME_LANE (including a misspelled
+// "0" or a lone space) refuses with exit 6 guard_refused and leaves the lease
+// held, while the retired AGY_UNATTENDED / OWL_DISPATCH_RUN* markers no longer
+// participate and an empty ME_LANE lets the confirmed force release proceed.
+func TestDeviceSlotForceReleaseRefusedInDelegatedLane(t *testing.T) {
+	sb := newSandbox(t)
+	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
+		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\n",
+	})
+	if c, o, e := sb.runDeviceSlot([]string{"lease", "--owner", "alice"}, fakeADB, nil); c != 0 {
+		t.Fatalf("lease failed: %d %s %s", c, o, e)
+	}
+	force := []string{"release", "emulator-5554", "--force", "--confirm", "emulator-5554"}
+	leaseFile := filepath.Join(sb.stateDir, "leases", "emulator-5554.json")
+
+	for _, lane := range []string{"delegated", "0", " "} {
+		code, out, errOut := sb.runDeviceSlot(force, fakeADB, map[string]string{"ME_LANE": lane})
+		doc := parseJSONStrict(t, out, errOut)
+		e := asMap(t, doc["error"])
+		if code != 6 || e["code"] != "guard_refused" {
+			t.Fatalf("ME_LANE=%q force release: code=%d out=%s", lane, code, out)
+		}
+		if d := asMap(t, e["details"]); d["lane"] != "delegated" || d["me_lane"] != lane {
+			t.Fatalf("ME_LANE=%q refusal details = %v", lane, d)
+		}
+		if msg, _ := e["message"].(string); !strings.Contains(msg, "delegated lane") || !strings.Contains(msg, fmt.Sprintf("ME_LANE=%q", lane)) {
+			t.Fatalf("ME_LANE=%q refusal message = %q", lane, msg)
+		}
+		if _, err := os.Stat(leaseFile); err != nil {
+			t.Fatalf("ME_LANE=%q refusal touched the lease: %v", lane, err)
+		}
+	}
+
+	retired := map[string]string{
+		"ME_LANE":             "",
+		"AGY_UNATTENDED":      "1",
+		"OWL_DISPATCH_RUN":    "1",
+		"OWL_DISPATCH_RUN_ID": "1",
+	}
+	code, out, errOut := sb.runDeviceSlot(force, fakeADB, retired)
+	if code != 0 {
+		t.Fatalf("force release with empty ME_LANE and retired markers: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if _, err := os.Stat(leaseFile); !os.IsNotExist(err) {
+		t.Fatalf("force release left the lease file: %v", err)
+	}
+}
+
+func TestDeviceSlotReviewRegressionsH5DelegatedLaneDryRunAndUnownedDir(t *testing.T) {
 	sb := newSandbox(t)
 	fakeADB := makeFakeADB(t, sb.binDir, fakeADBOpts{
 		devicesOutput: "List of devices attached\nemulator-5554 device model:Pixel\n",
@@ -463,7 +512,7 @@ func TestDeviceSlotReviewRegressionsH5UnattendedDryRunAndUnownedDir(t *testing.T
 	code, out, errOut = sb.runDeviceSlot(
 		[]string{"release", "emulator-5554", "--force", "--dry-run"},
 		fakeADB,
-		map[string]string{"ME_UNATTENDED": "1"},
+		map[string]string{"ME_LANE": "delegated"},
 	)
 	if code != 0 || asMap(t, parseJSONStrict(t, out, errOut)["data"])["dry_run"] != true {
 		t.Fatalf("native force dry-run preview: code=%d out=%s", code, out)
