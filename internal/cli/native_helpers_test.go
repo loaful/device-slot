@@ -452,7 +452,7 @@ func TestDeviceSlotForceReleaseRefusedInDelegatedLane(t *testing.T) {
 		if d := asMap(t, e["details"]); d["lane"] != "delegated" || d["me_lane"] != lane {
 			t.Fatalf("ME_LANE=%q refusal details = %v", lane, d)
 		}
-		if msg, _ := e["message"].(string); !strings.Contains(msg, "delegated lane") {
+		if msg, _ := e["message"].(string); !strings.Contains(msg, "delegated lane") || !strings.Contains(msg, fmt.Sprintf("ME_LANE=%q", lane)) {
 			t.Fatalf("ME_LANE=%q refusal message = %q", lane, msg)
 		}
 		if _, err := os.Stat(leaseFile); err != nil {
