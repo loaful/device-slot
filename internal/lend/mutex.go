@@ -14,10 +14,10 @@ func IsVirtualDevice(kind, serial string) bool {
 	return kind == tunnel.DeviceKindEmulator || kind == tunnel.DeviceKindSimulator || strings.HasPrefix(serial, "emulator-")
 }
 
-// IsRemoteLease reports whether rec is a remote lease (click-to-lend, share,
+// IsRemoteLease reports whether rec is a remote lease (click-to-lend,
 // or remote transport) rather than a local slot.Manager lease.
 func IsRemoteLease(rec store.LeaseRecord) bool {
-	return rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+	return rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "remote"
 }
 
 // CheckVirtualDeviceMutex enforces the symmetric host-wide virtual-device mutex

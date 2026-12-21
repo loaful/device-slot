@@ -856,7 +856,7 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 			continue
 		}
 		if rec.CleanupPending {
-			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "remote"
 			if cur, exists := out[serial]; !exists {
 				detail := rec.CleanupDetail
 				if detail == "" {
@@ -885,7 +885,7 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 			continue
 		}
 		if !IsLeaseAlive(rec, now, pidAlive) && len(rec.ReverseTargets) > 0 {
-			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "remote"
 			if cur, exists := out[serial]; !exists {
 				ports := make([]string, 0, len(rec.ReverseTargets))
 				for _, t := range rec.ReverseTargets {

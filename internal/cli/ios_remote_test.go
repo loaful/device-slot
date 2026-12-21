@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/loaful/device-slot/internal/adb"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,7 +162,7 @@ exit 99
 			Out: &lendOut,
 			Err: &lendErr,
 		})
-		p.ADB = fakeShareADBClient{}
+		p.ADB = fakeLendADBClient{}
 		p.AllowSyntheticTTY = true
 		p.LendPresenter = lend.PresenterFunc(func(_ context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
 			if len(prompt.Devices) != 1 || prompt.Devices[0].Serial != rawSimUDID {
@@ -375,7 +376,7 @@ exit 99
 				"DEVICE_SLOT_STATE_DIR":     hostStateDir,
 				"DEVICE_SLOT_SIMULATOR_SET": simSet,
 			}, envelope.Streams{In: strings.NewReader(ev2.DirectURL + "\n"), Out: &bytes.Buffer{}, Err: &cmdErr})
-			p.ADB = fakeShareADBClient{}
+			p.ADB = fakeLendADBClient{}
 			p.AllowSyntheticTTY = true
 			p.LendPresenter = lend.PresenterFunc(func(_ context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				d := prompt.Devices[0]
@@ -598,7 +599,7 @@ exit 99
 			Out: &lendOut,
 			Err: &lendErr,
 		})
-		p.ADB = fakeShareADBClient{}
+		p.ADB = fakeLendADBClient{}
 		p.AllowSyntheticTTY = true
 		p.LendPresenter = lend.PresenterFunc(func(_ context.Context, prompt lend.ConsentPrompt) (lend.ConsentSelection, error) {
 			d := prompt.Devices[0]
@@ -802,4 +803,25 @@ func TestS36TTYLendPresenterIOSDebugCopyHonest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fakeLendADBClient lists a fixed set of adb devices for lend discovery.
+type fakeLendADBClient struct {
+	devices map[string]adb.DeviceInfo
+}
+
+func (f fakeLendADBClient) FindBinary(func(string) string, string) (string, error) {
+	return "/usr/bin/fake-adb", nil
+}
+
+func (f fakeLendADBClient) Devices(context.Context, string, string) (map[string]adb.DeviceInfo, error) {
+	out := make(map[string]adb.DeviceInfo, len(f.devices))
+	for k, v := range f.devices {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (f fakeLendADBClient) QueryEmulatorAVD(context.Context, string, string, string) string {
+	return ""
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -246,19 +247,17 @@ func RIDLockFilename(rid string) string { return "rid-" + rid + ".lock" }
 // <stateDir>/lend/config.json (0600, atomic, strict, versioned). It never
 // shares storage with v1's strict provider/config.json (spec §3).
 type Config struct {
-	Version      int           `json:"version"`
-	Brokers      []string      `json:"brokers,omitempty"`
-	ADBPath      string        `json:"adb_path,omitempty"`
-	MaxTTLSec    int           `json:"max_ttl_sec,omitempty"`
-	KeepAwake    *bool         `json:"keep_awake,omitempty"`
-	Transport    TransportMode `json:"transport,omitempty"`
-	STUNURI      string        `json:"stun_uri,omitempty"`
-	STUN         *bool         `json:"stun,omitempty"`
-	TURNURI      string        `json:"turn_uri,omitempty"`
-	TURNSecret   string        `json:"turn_secret,omitempty"`
-	ShareEnabled bool          `json:"share_enabled,omitempty"`
-	ShareBrokers []string      `json:"share_brokers,omitempty"`
-	IOSWDA       *IOSWDAConfig `json:"ios_wda,omitempty"`
+	Version    int           `json:"version"`
+	Brokers    []string      `json:"brokers,omitempty"`
+	ADBPath    string        `json:"adb_path,omitempty"`
+	MaxTTLSec  int           `json:"max_ttl_sec,omitempty"`
+	KeepAwake  *bool         `json:"keep_awake,omitempty"`
+	Transport  TransportMode `json:"transport,omitempty"`
+	STUNURI    string        `json:"stun_uri,omitempty"`
+	STUN       *bool         `json:"stun,omitempty"`
+	TURNURI    string        `json:"turn_uri,omitempty"`
+	TURNSecret string        `json:"turn_secret,omitempty"`
+	IOSWDA     *IOSWDAConfig `json:"ios_wda,omitempty"`
 }
 
 // HasTURN reports whether an owner-side TURN/UDP server URI and shared secret
@@ -275,7 +274,6 @@ func (c Config) HasTURN() bool {
 func (c Config) Redacted() Config {
 	out := c
 	out.Brokers = append([]string(nil), c.Brokers...)
-	out.ShareBrokers = append([]string(nil), c.ShareBrokers...)
 	if c.KeepAwake != nil {
 		v := *c.KeepAwake
 		out.KeepAwake = &v
@@ -291,22 +289,6 @@ func (c Config) Redacted() Config {
 	out.TURNURI = ""
 	out.TURNSecret = ""
 	return out
-}
-
-// HasLendSetupConfig reports whether any interactive click-to-lend setup
-// setting is persisted (covering both new and pre-v0.5.0 lend configs without
-// requiring a separate schema field).
-func (c Config) HasLendSetupConfig() bool {
-	return len(c.Brokers) > 0 ||
-		c.KeepAwake != nil ||
-		c.MaxTTLSec != 0 ||
-		c.ADBPath != "" ||
-		c.Transport != "" ||
-		c.STUN != nil ||
-		c.STUNURI != "" ||
-		c.TURNURI != "" ||
-		c.TURNSecret != "" ||
-		c.IOSWDA != nil
 }
 
 // EffectiveTransport returns the configured owner transport policy (default auto).
@@ -375,9 +357,6 @@ func (c Config) Normalize() (Config, error) {
 	}
 	var err error
 	if c.Brokers, err = normalizeBrokerList(c.Brokers); err != nil {
-		return Config{}, err
-	}
-	if c.ShareBrokers, err = normalizeBrokerList(c.ShareBrokers); err != nil {
 		return Config{}, err
 	}
 
@@ -501,6 +480,9 @@ func LoadConfig(stateDir string) (Config, bool, error) {
 	if err := checkNoDuplicateJSONKeys(raw); err != nil {
 		return Config{}, true, envelope.New(envelope.CodeInvalidInput, "invalid lend config %s: %s", path, envelope.As(err).Message)
 	}
+	if err := checkRetiredConfigKeys(raw, path); err != nil {
+		return Config{}, true, err
+	}
 	var cfg Config
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -537,6 +519,24 @@ func MarshalConfig(cfg Config) ([]byte, error) {
 // (inside a 0700 directory) and fsyncs both the file and parent directory.
 // Returns changed=false without rewriting when the on-disk file already has
 // identical canonical bytes and 0600 permissions.
+// retiredConfigKeys were removed with `device-slot share`; a config still
+// carrying one fails loading with a hint naming the key (no migration).
+var retiredConfigKeys = []string{"share_enabled", "share_brokers"}
+
+func checkRetiredConfigKeys(raw []byte, path string) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil // the strict decode reports the syntax error
+	}
+	for _, k := range retiredConfigKeys {
+		if _, ok := top[k]; ok {
+			return envelope.New(envelope.CodeInvalidInput, "lend config %s carries retired key %q: device-slot share was removed", path, k).
+				WithHint(fmt.Sprintf("delete the %q key from %s; the rest of the config is unchanged", k, path))
+		}
+	}
+	return nil
+}
+
 func SaveConfig(stateDir string, cfg Config) (bool, error) {
 	if stateDir == "" {
 		return false, envelope.New(envelope.CodeInvalidInput, "lend config requires stateDir")

@@ -406,7 +406,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		}
 	}()
 	tk := granted.grant.Ticket
-	return serveGrantedHostSession(ctx, wc, broker, callerFP, tk.CallerIDPub, bootRes, nil, granted, termCh, signalTerm, lgate, "lend", "lend-local", owner, "lend_ended", nil)
+	return serveGrantedHostSession(ctx, wc, broker, callerFP, tk.CallerIDPub, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", owner, "lend_ended")
 }
 
 // offerOwner is the lease owner of an offered (unclaimed) reservation; the

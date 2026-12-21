@@ -97,7 +97,6 @@ func borrowVerbs(program string) []*registry.Verb {
 				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
 				{Name: "ui", Kind: registry.FlagBool, Help: "open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold"},
 				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser"},
-				{Name: "grant-stdin", Kind: registry.FlagBool, Help: "connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate flags, broker URL, open origin, and command without contacting the broker or creating files"},
 			},
 			Guardrails: []string{
@@ -759,7 +758,6 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--no-open requires --ui")
 	}
 	hold := in.Bool("hold") || ui
-	grantStdin := in.Bool("grant-stdin")
 	tail := in.Tail()
 	if ui && len(tail) > 0 {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--ui cannot be combined with -- <cmd>")
@@ -770,16 +768,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if !hold && len(tail) == 0 {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "provide --ui, --hold, or -- <cmd> [args...]")
 	}
-	if grantStdin {
-		for _, bad := range []string{"open-origin", "platform", "kind", "rights", "ttl", "offer-ttl"} {
-			if in.Given(bad) {
-				return registry.Result{}, registry.UsageFor(env.Program, path, "--grant-stdin cannot be combined with --%s", bad)
-			}
-		}
-	}
 
 	rawBroker := strings.TrimSpace(in.Str("broker"))
-	if rawBroker == "" && !grantStdin {
+	if rawBroker == "" {
 		rawBroker = strings.TrimSpace(env.Getenv("DEVICE_SLOT_BROKER"))
 	}
 	var canonBroker string
@@ -789,12 +780,12 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if err != nil {
 			return registry.Result{}, err
 		}
-	} else if !grantStdin {
+	} else {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--broker <url> (or DEVICE_SLOT_BROKER) is required")
 	}
 
 	rawOpenOrigin := strings.TrimSpace(in.Str("open-origin"))
-	if rawOpenOrigin == "" && !grantStdin {
+	if rawOpenOrigin == "" {
 		rawOpenOrigin = strings.TrimSpace(env.Getenv("DEVICE_SLOT_OPEN_ORIGIN"))
 	}
 	effectiveOpenOrigin := canonBroker
@@ -814,10 +805,10 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 	rights := lend.Rights(in.Str("rights"))
-	if !grantStdin && !rights.Valid() {
+	if !rights.Valid() {
 		return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "unsupported --rights %q (must be info, view, interact, or debug)", rights)
 	}
-	if ui && !grantStdin && rights == lend.RightsInfo {
+	if ui && rights == lend.RightsInfo {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--ui requires screen-capable --rights (view, interact, or debug); --rights info has no screen stream")
 	}
 	requireScreen := ui || rights == lend.RightsView || rights == lend.RightsInteract
@@ -872,44 +863,39 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if len(tail) > 0 {
 			m["command"] = tail
 		}
-		if !grantStdin {
-			// Validate invitation URL bounds AND full CallerOffer contract on dry-run
-			// so dry-run and live runs always agree (S3-2).
-			secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
-			if serr != nil {
-				return registry.Result{}, serr
-			}
-			if _, werr := secDry.WebURL(rawOpenOrigin); werr != nil {
-				return registry.Result{}, werr
-			}
-			if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-				Now:           env.Now,
-				NowMono:       svc.nowMono,
-				Transport:     transportMode,
-				STUNDisabled:  noSTUN,
-				Platform:      platformFilter,
-				Kind:          kindFilter,
-				RequireScreen: requireScreen,
-			}); oerr != nil {
-				return registry.Result{}, oerr
-			}
-			m["open_origin"] = effectiveOpenOrigin
-			m["platform"] = platformFilter
-			m["kind"] = kindFilter
-			m["require_screen"] = requireScreen
-			m["rights"] = rights
-			m["ttl_sec"] = int(ttl / time.Second)
-			m["offer_ttl_sec"] = int(offerTTL / time.Second)
+		// Validate invitation URL bounds AND full CallerOffer contract on dry-run
+		// so dry-run and live runs always agree (S3-2).
+		secDry, serr := lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
+		if serr != nil {
+			return registry.Result{}, serr
 		}
+		if _, werr := secDry.WebURL(rawOpenOrigin); werr != nil {
+			return registry.Result{}, werr
+		}
+		if _, oerr := lend.NewCallerOffer(secDry, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
+			Now:           env.Now,
+			NowMono:       svc.nowMono,
+			Transport:     transportMode,
+			STUNDisabled:  noSTUN,
+			Platform:      platformFilter,
+			Kind:          kindFilter,
+			RequireScreen: requireScreen,
+		}); oerr != nil {
+			return registry.Result{}, oerr
+		}
+		m["open_origin"] = effectiveOpenOrigin
+		m["platform"] = platformFilter
+		m["kind"] = kindFilter
+		m["require_screen"] = requireScreen
+		m["rights"] = rights
+		m["ttl_sec"] = int(ttl / time.Second)
+		m["offer_ttl_sec"] = int(offerTTL / time.Second)
 		return ok(m)
 	}
 
-	var stateDir string
-	if hold || !grantStdin {
-		stateDir, err = StateDir(env.Getenv, env.Home)
-		if err != nil {
-			return registry.Result{}, err
-		}
+	stateDir, err := StateDir(env.Getenv, env.Home)
+	if err != nil {
+		return registry.Result{}, err
 	}
 
 	ctx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
@@ -930,153 +916,88 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		grant      *lend.Grant
 		dataDialer tunnel.DataChannelDialer
 	)
-	if grantStdin {
-		cPub, cPriv, kerr := tunnel.GenerateEd25519Keypair()
-		if kerr != nil {
-			return registry.Result{}, kerr
-		}
-		xcPriv, xerr := tunnel.GenerateX25519Keypair()
-		if xerr != nil {
-			return registry.Result{}, xerr
-		}
-		xcPub := xcPriv.PublicKey().Bytes()
-		writeStderrJSONLine(env.Streams.Err, map[string]any{
-			"event":               "caller_ready",
-			"caller_pub_key":      cPub,
-			"caller_data_pub_key": xcPub,
-			"caller_fingerprint":  tunnel.KeyFingerprint(cPub),
-		})
-		var (
-			rawGrant []byte
-			readErr  error
-		)
-		readDone := make(chan struct{})
-		go func() {
-			var br *bufio.Reader
-			rawGrant, br, _, readErr = readBoundedJSONLine(env.Streams.In)
-			if readErr == nil && br != nil && br.Buffered() > 0 {
-				if peeked, _ := br.Peek(br.Buffered()); len(strings.TrimSpace(string(peeked))) > 0 {
-					readErr = envelope.New(envelope.CodeInvalidInput, "trailing data after share grant JSON on stdin")
+	// Keep CallerSecret (Csk, I, Xc) strictly in process memory.
+	sec, err = lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
+	if err != nil {
+		return registry.Result{}, err
+	}
+	webURL, err := sec.WebURL(rawOpenOrigin)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	directURL, err := sec.DirectURL()
+	if err != nil {
+		return registry.Result{}, err
+	}
+
+	// Hold an advisory outgoing-offer flock keyed by SHA-256(rid) in this
+	// state root BEFORE dialing/exposing the lend link so any `lend accept`
+	// in the same state root refuses locally with zero broker dial (D5.2).
+	releaseOutgoingLock, err := lend.AcquireOutgoingOfferLock(ctx, stateDir, sec.RID)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	defer releaseOutgoingLock()
+
+	var emitOnce sync.Once
+	if uiBridge != nil {
+		uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt, webURL)
+	}
+	offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
+		Now:           env.Now,
+		NowMono:       svc.nowMono,
+		Transport:     transportMode,
+		STUNDisabled:  noSTUN,
+		Platform:      platformFilter,
+		Kind:          kindFilter,
+		RequireScreen: requireScreen,
+		OnWaiting: func() {
+			// Emit the single JSON lend_link event strictly AFTER /v1/lend wait
+			// is open (and at most once across any Cancel re-entry). With --ui,
+			// open the local waiting preview page right before emitting lend_link.
+			emitOnce.Do(func() {
+				evt := lendLinkEvent{
+					Event:             "lend_link",
+					WebURL:            webURL,
+					DirectURL:         directURL,
+					CallerFingerprint: sec.CallerFingerprint(),
+					RID:               sec.RID,
+					Broker:            canonBroker,
+					Rights:            rights,
+					Platform:          platformFilter,
+					Kind:              kindFilter,
+					RequireScreen:     requireScreen,
+					TTLSec:            int(ttl / time.Second),
+					OfferExpiresAt:    sec.ExpiresAt.UTC().Format(time.RFC3339),
 				}
-			}
-			close(readDone)
-		}()
-		select {
-		case <-ctx.Done():
-			return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for share grant on stdin")
-		case <-readDone:
-			if readErr != nil {
-				return registry.Result{}, readErr
-			}
-		}
-		grant, err = lend.ParseShareGrantJSON(rawGrant)
-		if err != nil {
-			return registry.Result{}, err
-		}
-		if err := lend.VerifyShareGrant(grant, cPub, xcPub, canonBroker, transportMode, env.Now()); err != nil {
-			return registry.Result{}, err
-		}
-		canonBroker = grant.BrokerID
-		dataDialer, err = lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
-		if err != nil {
-			return registry.Result{}, err
-		}
-		bootRes, err = lend.DialShareSignalingCaller(ctx, dataDialer, grant, cPriv, env.Now())
-		if err != nil {
-			return registry.Result{}, err
-		}
-		defer bootRes.Signaling.Close()
-		sec = &lend.CallerSecret{
-			RID:            grant.RID,
-			BrokerURL:      canonBroker,
-			CallerPub:      cPub,
-			CallerPriv:     cPriv,
-			CallerDataPriv: xcPriv,
-		}
-	} else {
-		// Keep CallerSecret (Csk, I, Xc) strictly in process memory.
-		sec, err = lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
-		if err != nil {
-			return registry.Result{}, err
-		}
-		webURL, err := sec.WebURL(rawOpenOrigin)
-		if err != nil {
-			return registry.Result{}, err
-		}
-		directURL, err := sec.DirectURL()
-		if err != nil {
-			return registry.Result{}, err
-		}
-
-		// Hold an advisory outgoing-offer flock keyed by SHA-256(rid) in this
-		// state root BEFORE dialing/exposing the lend link so any `lend accept`
-		// in the same state root refuses locally with zero broker dial (D5.2).
-		releaseOutgoingLock, err := lend.AcquireOutgoingOfferLock(ctx, stateDir, sec.RID)
-		if err != nil {
-			return registry.Result{}, err
-		}
-		defer releaseOutgoingLock()
-
-		var emitOnce sync.Once
-		if uiBridge != nil {
-			uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt, webURL)
-		}
-		offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
-			Now:           env.Now,
-			NowMono:       svc.nowMono,
-			Transport:     transportMode,
-			STUNDisabled:  noSTUN,
-			Platform:      platformFilter,
-			Kind:          kindFilter,
-			RequireScreen: requireScreen,
-			OnWaiting: func() {
-				// Emit the single JSON lend_link event strictly AFTER /v1/lend wait
-				// is open (and at most once across any Cancel re-entry). With --ui,
-				// open the local waiting preview page right before emitting lend_link.
-				emitOnce.Do(func() {
-					evt := lendLinkEvent{
-						Event:             "lend_link",
-						WebURL:            webURL,
-						DirectURL:         directURL,
-						CallerFingerprint: sec.CallerFingerprint(),
-						RID:               sec.RID,
-						Broker:            canonBroker,
-						Rights:            rights,
-						Platform:          platformFilter,
-						Kind:              kindFilter,
-						RequireScreen:     requireScreen,
-						TTLSec:            int(ttl / time.Second),
-						OfferExpiresAt:    sec.ExpiresAt.UTC().Format(time.RFC3339),
+				if uiBridge != nil {
+					if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+						evt.ScreenUIOrigin = origin
+						evt.ScreenUIURL = pubURL
+						evt.ScreenUIOpened = &opened
 					}
-					if uiBridge != nil {
-						if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
-							evt.ScreenUIOrigin = origin
-							evt.ScreenUIURL = pubURL
-							evt.ScreenUIOpened = &opened
-						}
-					}
-					writeStderrJSONLine(env.Streams.Err, evt)
-				})
-			},
-		})
-		if err != nil {
-			return registry.Result{}, err
-		}
+				}
+				writeStderrJSONLine(env.Streams.Err, evt)
+			})
+		},
+	})
+	if err != nil {
+		return registry.Result{}, err
+	}
 
-		bootRes, err = offer.WaitForGrantWithSignaling(ctx, nil)
-		if err != nil {
-			code := envelope.As(err).Code
-			if ctx.Err() != nil && code != envelope.CodeLeaseNotApproved && code != envelope.CodeDeviceCodeExpired && code != envelope.CodeCapabilityUnsupported && code != envelope.CodeResourceLocked && code != envelope.CodeNotFound {
-				return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for owner consent")
-			}
-			return registry.Result{}, err
+	bootRes, err = offer.WaitForGrantWithSignaling(ctx, nil)
+	if err != nil {
+		code := envelope.As(err).Code
+		if ctx.Err() != nil && code != envelope.CodeLeaseNotApproved && code != envelope.CodeDeviceCodeExpired && code != envelope.CodeCapabilityUnsupported && code != envelope.CodeResourceLocked && code != envelope.CodeNotFound {
+			return registry.Result{}, envelope.New(envelope.CodeLeaseNotApproved, "borrow cancelled while waiting for owner consent")
 		}
-		defer bootRes.Signaling.Close()
-		grant = bootRes.Grant
-		dataDialer, err = lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
-		if err != nil {
-			return registry.Result{}, err
-		}
+		return registry.Result{}, err
+	}
+	defer bootRes.Signaling.Close()
+	grant = bootRes.Grant
+	dataDialer, err = lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
+	if err != nil {
+		return registry.Result{}, err
 	}
 
 	// Anchor caller wall+monotonic deadline right after Grant/Accept.
@@ -1788,12 +1709,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				}
 			},
 		)
-		if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+		if origin, _, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
 			holdInfo.ScreenUIOrigin = origin
 			holdInfo.ScreenUIOpened = &opened
-			if grantStdin && pubURL != "" {
-				holdInfo.ScreenUIURL = pubURL
-			}
 		}
 	}
 	meta := envelope.MetaFor("borrow.run", env.Now(), true)

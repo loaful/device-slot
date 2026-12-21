@@ -144,7 +144,7 @@ var codeTable = []CodeInfo{
 	{CodeServiceNotAllowed, 6, false, "the ADB service string is refused under the active lease profile"},
 	{CodeExecutorIsolationUnverified, 6, false, "executor tenant isolation is unverified and the profile is not enrolled"},
 	{CodeCapabilityNotTrusted, 6, false, "requested capability is disallowed under the executor's trust mode"},
-	{CodeShareDisabled, 6, false, "host config has not opted in to device-slot share"},
+	{CodeShareDisabled, 6, false, "retired: device-slot share was removed and no command emits this code"},
 	{CodeLendOwnInvitation, 6, false, "the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead"},
 }
 

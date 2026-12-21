@@ -278,7 +278,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--lease`: require exact matching lease id
   - `--fence`: require exact matching generation fence
   - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
-- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--grant-stdin] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
   - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
   - `--platform`: filter remote devices by platform: all (default), android, or ios
@@ -293,13 +293,10 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
   - `--ui`: open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold
   - `--no-open`: with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser
-  - `--grant-stdin`: connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt
   - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
 - `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
   - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)
   - `--dry-run`: check whether the named borrow --hold control socket exists without releasing
-- `device-slot share [--dry-run]` — issue one single-lease, outbound-only remote share grant from stdin JSON (opt-in) (mutating, --dry-run)
-  - `--dry-run`: validate host config, lend-setup guard, stdin grant JSON, and device attachment without leasing or dialing
 - `device-slot version [--check]` — print the build version; --check also looks up the latest release (read-only)
   - `--check`: also look up the latest published release and how this install upgrades (network)
 - `device-slot upgrade [--check] [--dry-run]` — upgrade to the latest release: via brew for a Homebrew install, else a checksum-verified atomic replace (mutating, --dry-run)
@@ -382,5 +379,5 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | `guard_refused` | 6 | false | the delegated lane (non-empty ME_LANE) refused --force release |
 | `lend_own_invitation` | 6 | false | the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead |
 | `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
-| `share_disabled` | 6 | false | host config has not opted in to device-slot share |
+| `share_disabled` | 6 | false | retired: device-slot share was removed and no command emits this code |
 <!-- END GENERATED: exit-codes -->

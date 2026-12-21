@@ -47,3 +47,15 @@ func TestRedactedDeviceIDIsUnchanged(t *testing.T) {
 		t.Fatalf("android id = %s", got)
 	}
 }
+
+// TestShareEraLeaseIsRemote: a leftover Transport "share" record carries Lend
+// metadata, so the virtual-device mutex still counts it as remote.
+func TestShareEraLeaseIsRemote(t *testing.T) {
+	rec := store.LeaseRecord{Transport: "share", Lend: &store.LendLeaseMeta{Rights: "interact"}}
+	if !lend.IsRemoteLease(rec) {
+		t.Fatal("a share-era record with Lend metadata is not remote")
+	}
+	if lend.IsRemoteLease(store.LeaseRecord{Transport: "share"}) {
+		t.Fatal(`bare Transport "share" is still special-cased`)
+	}
+}

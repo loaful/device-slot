@@ -385,9 +385,6 @@ type WorkerConfig struct {
 	// OnWDAStatus observes closed-enum post-Commit WDA verification results
 	// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use").
 	OnWDAStatus func(status string)
-	// Share-only callbacks (nil for interactive lend).
-	OnGrantIssued func(grant *Grant, info ActiveLendInfo) error
-	CancelCh      <-chan struct{}
 
 	// Optional screen-lane overrides for deterministic hermetic tests.
 	ScreenHandler        tunnel.ScreenHostHandler
@@ -1027,17 +1024,16 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 	// Step 5: Post-Accept live lend phase sharing the EXACT issuance-anchored
 	// DualDeadline (S2-1) and pre-bound ControlServer.
-	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, nil, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended", nil)
+	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended")
 }
 
 func serveGrantedHostSession(
 	ctx context.Context, cfg WorkerConfig,
 	brokerURL, callerFP string, expectedCallerPub ed25519.PublicKey,
-	bootResIn *BootstrapResult, dialBoot func(context.Context, tunnel.DataChannelDialer) (*BootstrapResult, error),
+	bootResIn *BootstrapResult,
 	granted *reservedGrant, termCh <-chan termSignal, signalTerm func(termSignal),
 	lgate *leaseGate,
 	auditExecutor, auditHostID, auditApprover, auditEndedEvent string,
-	onBeforeDial func() error,
 ) (WorkerResult, error) {
 	tk := granted.grant.Ticket
 	leaseDL := granted.leaseDL
@@ -1046,9 +1042,6 @@ func serveGrantedHostSession(
 	// carrier: on claim sessions (the authenticated bootstrap purpose) it is
 	// the ticket's CallerIDPub.
 	callerSigPub := HostCallerSigPub(bootResIn)
-	if callerSigPub == nil && tk.Executor == "share" {
-		callerSigPub = expectedCallerPub
-	}
 
 	var (
 		bootPhaseMu  sync.Mutex
@@ -1263,37 +1256,12 @@ func serveGrantedHostSession(
 			negParams HostNegotiateParams
 			dialErr   error
 		)
-		if onBeforeDial != nil {
-			if negCtx.Err() != nil {
-				dialErr = negCtx.Err()
-			} else {
-				emitErrCh := make(chan error, 1)
-				go func() { emitErrCh <- onBeforeDial() }()
-				select {
-				case dialErr = <-emitErrCh:
-				case <-negCtx.Done():
-					dialErr = negCtx.Err()
-				}
-			}
-			if dialErr != nil {
-				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
-			}
-		}
-
 		wdCfg := cfg.Watchdog
 		if wdCfg.NowMono == nil {
 			wdCfg.NowMono = cfg.NowMono
 		}
 
 		bootRes := bootResIn
-		if dialErr == nil && bootRes == nil && dialBoot != nil {
-			bootRes, dialErr = dialBoot(negCtx, dataDialer)
-			if dialErr != nil {
-				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CausePathNegotiationLost}
-			} else if bootRes != nil && bootRes.Signaling != nil {
-				defer bootRes.Signaling.Close()
-			}
-		}
 		if dialErr == nil {
 			negParams = HostNegotiateParams{
 				Boot:                   bootRes,

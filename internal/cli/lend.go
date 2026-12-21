@@ -821,7 +821,6 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	autoRecorded := ""
 	next := cfg
 	next.Brokers = append([]string(nil), cfg.Brokers...)
-	next.ShareBrokers = append([]string(nil), cfg.ShareBrokers...)
 	if cfg.KeepAwake != nil {
 		v := *cfg.KeepAwake
 		next.KeepAwake = &v
@@ -1649,6 +1648,11 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 	return ok(res)
 }
 
+// startControlAdapter binds a lend worker's per-lease 0600 control socket.
+func startControlAdapter(dir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
+	return adbadapter.StartControlServer(dir, leaseID, fence, onRevoke)
+}
+
 // hostLendWorkerConfig composes the Provider side shared by `lend accept` and
 // `lend offer`: the Android/iOS hostcap.Router, owner transport/STUN/TURN
 // policy and TTL cap, device discovery, the upstream dialer, and the default
@@ -2184,7 +2188,7 @@ func textLendStop(d any) string {
 }
 
 // lendUpstreamDialer returns the host upstream ADB dialer for a lend worker:
-// the Process.UpstreamDialer test override when set (as share uses), else
+// the Process.UpstreamDialer test override when set (as tests use), else
 // the real adb server on adbPort.
 func lendUpstreamDialer(override adbbridge.UpstreamDialer, adbPort string) adbbridge.UpstreamDialer {
 	if override != nil {

@@ -58,12 +58,12 @@ type redirectRefusedError struct {
 func (e redirectRefusedError) Error() string   { return e.env.Error() }
 func (e redirectRefusedError) Unwrap() []error { return []error{e.env, errRedirectsDisabled} }
 
-// NormalizeBrokerURL validates raw under CheckShareBrokerURL and returns the
+// NormalizeBrokerURL validates raw under CheckBrokerURL and returns the
 // exact canonical origin + prefix carried in the v2 invitation's `b` field.
 //
 //go:noinline
 func NormalizeBrokerURL(raw string) (string, error) {
-	return relayproto.NormalizeShareBrokerURL(raw)
+	return relayproto.NormalizeBrokerURL(raw)
 }
 
 // MatchConfiguredBroker accepts invBroker only when it is already in canonical

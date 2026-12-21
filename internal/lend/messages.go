@@ -528,14 +528,12 @@ type GrantDigestParams struct {
 	Platform           string // android | ios
 	DeviceKind         string // physical | emulator | simulator
 	Serial             string
-	TransportID        uint64
 	RightsVersion      uint32
 	Rights             Rights
 	AllowScreen        bool
 	AllowScreenInput   bool
 	LeaseID            string
 	Fence              uint64
-	IssuedAtUnix       int64
 	ExpiresAtUnix      int64
 	DataRouteID        string
 	EffectiveTransport TransportMode
@@ -543,14 +541,14 @@ type GrantDigestParams struct {
 }
 
 //go:noinline
-func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
+func validateGrantDigest(p GrantDigestParams) error {
 	if !v2RIDRe.MatchString(p.RID) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid rid")
 	}
 	if canon, err := NormalizeBrokerURL(p.BrokerID); err != nil || canon != p.BrokerID {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires canonical broker_id")
 	}
-	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize || (!share && len(p.RecipientPub) != ed25519.PublicKeySize) {
+	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize || len(p.RecipientPub) != ed25519.PublicKeySize {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte ed25519 keys")
 	}
 	if err := validateUsableX25519PubKey(p.CallerDataPub, "caller data"); err != nil {
@@ -565,10 +563,10 @@ func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
 	if !tunnel.ValidPlatformDeviceKind(p.Platform, p.DeviceKind) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid platform and device_kind")
 	}
-	if p.RightsVersion != RightsVersion || (!share && !p.Rights.Valid()) || (share && !p.Rights.ValidForShare()) {
+	if p.RightsVersion != RightsVersion || !p.Rights.Valid() {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid versioned rights")
 	}
-	if p.Fence == 0 || p.ExpiresAtUnix <= 0 || (share && (p.TransportID == 0 || p.IssuedAtUnix <= 0 || p.ExpiresAtUnix <= p.IssuedAtUnix)) {
+	if p.Fence == 0 || p.ExpiresAtUnix <= 0 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires positive fence and deadline")
 	}
 	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
@@ -583,49 +581,32 @@ func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
 // ComputeGrantDigest computes the deterministic SHA-256 commitment carried in
 // Grant.Ticket.GrantDigest and echoed in Caller's Accept(grant_digest).
 func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
-	return computeGrantDigest(p, false)
-}
-
-//go:noinline
-func computeGrantDigest(p GrantDigestParams, share bool) ([]byte, error) {
-	if !share && len(p.RequestHash) != sha256.Size {
+	if len(p.RequestHash) != sha256.Size {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte request hash")
 	}
-	if err := validateGrantDigestCommon(p, share); err != nil {
+	if err := validateGrantDigest(p); err != nil {
 		return nil, err
 	}
 
 	var b []byte
-	if share {
-		b = append(b, "device-slot-share-grant-v2\x00"...)
-	} else {
-		b = append(b, "device-slot-lend-grant-v7\x00"...)
-		b = appendLenBytes(b, p.RequestHash)
-	}
+	b = append(b, "device-slot-lend-grant-v7\x00"...)
+	b = appendLenBytes(b, p.RequestHash)
 	b = appendLenStr(b, p.RID)
 	b = appendLenStr(b, p.BrokerID)
 	b = appendLenBytes(b, p.CallerPub)
-	if !share {
-		b = appendLenBytes(b, p.RecipientPub)
-	}
+	b = appendLenBytes(b, p.RecipientPub)
 	b = appendLenBytes(b, p.CallerDataPub)
 	b = appendLenBytes(b, p.HostDataPub)
 	b = appendLenBytes(b, p.HostPubKey)
 	b = appendLenStr(b, p.Platform)
 	b = appendLenStr(b, p.DeviceKind)
 	b = appendLenStr(b, p.Serial)
-	if share {
-		b = appendU64(b, p.TransportID)
-	}
 	b = appendU32(b, p.RightsVersion)
 	b = appendLenStr(b, string(p.Rights))
 	b = appendBool(b, p.AllowScreen)
 	b = appendBool(b, p.AllowScreenInput)
 	b = appendLenStr(b, p.LeaseID)
 	b = appendU64(b, p.Fence)
-	if share {
-		b = appendU64(b, uint64(p.IssuedAtUnix))
-	}
 	b = appendU64(b, uint64(p.ExpiresAtUnix))
 	b = appendLenStr(b, p.DataRouteID)
 	b = appendLenStr(b, string(p.EffectiveTransport))

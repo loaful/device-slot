@@ -1,6 +1,6 @@
 ---
 name: device-slot
-description: Debug and control a remote physical Android phone in one command (`borrow --ui` opens the interactive screen preview and mints a single-use Provider lend link), configure a Provider host to lend phones (`lend setup` / `share`), or lease local Android and iOS device, emulator, and simulator slots (`lease` / `exec` / `devtools` / `screen`).
+description: Debug and control a remote physical Android phone in one command (`borrow --ui` opens the interactive screen preview and mints a single-use Provider lend link), configure a Provider host to lend phones (`lend setup` / `lend offer`), or lease local Android and iOS device, emulator, and simulator slots (`lease` / `exec` / `devtools` / `screen`).
 ---
 
 # device-slot
@@ -10,7 +10,7 @@ Coordinates exclusive local Android and iOS device slots via `flock` and monoton
 ## Which role are you?
 
 - **Remote Caller** (you need to view, click, or `adb`-debug a remote physical Android phone owned by a human Provider): follow the **Caller SOP** below (`borrow --ui` opens the preview page and mints the Provider link in **one command**). Never run `lease`, `lend setup` (including `--dry-run`), or `lend accept`, and never scan local host config files to guess a broker URL.
-- **Provider helper** (you run on the phone owner's Mac that lends USB Android phones, or an opt-in `share` host): read [`references/provider.md`](references/provider.md) (or `device-slot skill show provider`). Only the owner grants, approves, denies, or confirms on the device host; an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
+- **Provider helper** (you run on the phone owner's Mac that lends USB Android phones, or a headless executor that pre-authorizes with `lend offer`): read [`references/provider.md`](references/provider.md) (or `device-slot skill show provider`). Only the owner grants, approves, denies, or confirms on the device host; an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 - **Local agent** (the Android device/emulator or iOS simulator/device is attached to this machine): read [`references/local-slots.md`](references/local-slots.md) (or `device-slot skill show local-slots`) for `ls`, `lease`, `exec`, `devtools`, `screen`, `release`, and `unpark`.
 
 ### When to open the WebUI proactively
@@ -101,7 +101,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
 
 Load only the file matching your branch (installed alongside `SKILL.md` by `device-slot skill install`, or readable directly via `device-slot skill show <topic>`):
 
-- [`references/provider.md`](references/provider.md) (`device-slot skill show provider`) — **Provider setup & device lending**: one-time `lend setup --broker`, macOS `Approver.app`, P2P/TURN & Clash TUN `fake-ip-filter` / `DIRECT` tuning, `lend accept`, `lend status --open`, `lend stop`, and opt-in `device-slot share`.
+- [`references/provider.md`](references/provider.md) (`device-slot skill show provider`) — **Provider setup & device lending**: one-time `lend setup --broker`, macOS `Approver.app`, P2P/TURN & Clash TUN `fake-ip-filter` / `DIRECT` tuning, `lend accept`, `lend status --open`, `lend stop`, and headless `lend offer`.
 - [`references/local-slots.md`](references/local-slots.md) (`device-slot skill show local-slots`) — **Local Android & iOS slot leasing**: `ls`, `lease` / `renew` / `release` / `--takeover`, `exec --scoped`, `devtools` (`--profile h5`), local `screen serve/tap/swipe/key/text/shot/watch/ui`, iOS `SIMULATOR_UDID` / `IOS_DEVICE_ID` exports, `doctor`, and `unpark`.
 - [`references/troubleshooting.md`](references/troubleshooting.md) (`device-slot skill show troubleshooting`) — **Error recovery & upgrades**: post-error preflights, `INSTALL_FAILED_USER_RESTRICTED`, `borrow_ended` `close_report` causes, closed `error.code` actions, and `version --check` / `upgrade`.
 - [`references/commands.md`](references/commands.md) (`device-slot skill show commands`) — **Generated CLI contract**: full command & flag signatures, global flags, and exit/error code tables (`device-slot schema` offline equivalent).

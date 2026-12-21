@@ -175,7 +175,7 @@ type CallerNegotiateParams struct {
 	NowMono                func() time.Duration
 
 	// DisableSTUN forces local STUN gathering off even when Grant.EffectiveSTUN
-	// is true (used by `borrow --grant-stdin --no-stun`).
+	// is true (used by `borrow --no-stun`).
 	DisableSTUN bool
 
 	// Test hooks (nil in production).
@@ -847,11 +847,8 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			CtlCheckDeadline: ctlCheckDL,
 			Route:            grant.DataRouteID,
 		}
-		switch sig := HostCallerSigPub(p.Boot); {
-		case sig != nil:
+		if sig := HostCallerSigPub(p.Boot); sig != nil {
 			hostAuth.ExpectedCallerEd25519 = sig
-		case tk.Executor == "share":
-			hostAuth.ExpectedCallerEd25519 = p.ExpectedCallerPub
 		}
 		sess, err := tunnel.DialHostTransport(dialCtx, hostAuth, tunnel.MuxConfig{
 			DialData:         p.DataDialer,

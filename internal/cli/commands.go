@@ -33,7 +33,6 @@ func BuildFor(program string) *registry.Registry {
 	verbs = append(verbs, brokerVerbs(program)...)
 	verbs = append(verbs, lendVerbs(program)...)
 	verbs = append(verbs, borrowVerbs(program)...)
-	verbs = append(verbs, shareVerb(program))
 	groups := append([]registry.Group{screenGroup(), iosGroup()}, brokerGroups()...)
 	groups = append(groups, lendGroup(), borrowGroup())
 	groups = append(groups, registry.Group{Name: "skill", Summary: "the SKILL.md embedded in this binary: print or install it"})

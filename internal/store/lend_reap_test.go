@@ -100,3 +100,26 @@ func TestReaperLeavesNonLendLeasesUnrecorded(t *testing.T) {
 		t.Fatalf("non-lend reap wrote history: %v", err)
 	}
 }
+
+// TestShareEraLeaseIsClassifiedByItsLendMetadata: `device-slot share` wrote
+// Transport "share" records that always carried Lend metadata. With "share"
+// gone from the remote-transport sets, such a record is still remote through
+// that metadata, so its cleanup never reads as a local slot's.
+func TestShareEraLeaseIsClassifiedByItsLendMetadata(t *testing.T) {
+	stateDir := t.TempDir()
+	rec := deadLendRecord("USB-SHARE-1", "android", 4242)
+	rec.Transport = "share"
+	rec.Owner = "share-operator"
+	rec.CleanupPending = true
+	rec.CleanupDetail = "unconfirmed reverse cleanup"
+	if err := WriteLeaseAtomic(stateDir, "USB-SHARE-1", rec); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadEffectiveCleanupPending(stateDir, time.Now(), func(int) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp, ok := got["USB-SHARE-1"]; !ok || !cp.Remote {
+		t.Fatalf("share-era cleanup record = %+v (ok %v), want remote", cp, ok)
+	}
+}
