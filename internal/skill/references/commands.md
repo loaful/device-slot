@@ -256,6 +256,19 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--dry-run`: validate and preview config, applet install/uninstall, iOS WDA plan, and adb health without writing, fetching, or building
 - `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
   - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
+- `device-slot lend offer [--broker <single_line>] [--device <id>] [--platform <name>] [--kind <name>] [--rights <name>] [--no-screen] [--ttl <duration>] [--claim-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--dry-run]` — pre-authorize one device for one claimer: print a single-use claim_url and exit while a detached worker waits for the claim (mutating, --dry-run)
+  - `--broker`: relay broker URL (or DEVICE_SLOT_BROKER); must be one of `lend setup --broker` when any are configured, and defaults to the only one configured
+  - `--device`: exact device serial, or the redacted iOS id a --dry-run printed
+  - `--platform`: android or ios (default: any)
+  - `--kind`: any (default), physical, or simulator (Android emulators and iOS simulators)
+  - `--rights`: view, interact (default), debug, or info (info requires --no-screen)
+  - `--no-screen`: offer no screen; only with --rights info
+  - `--ttl`: lease duration once claimed (default 15m, at most the owner max-ttl, hard cap 2h)
+  - `--claim-ttl`: how long the link stays claimable (default 5m, 10s..10m)
+  - `--transport`: narrow the owner transport policy for this offer: auto, direct, or relay
+  - `--stun`: local STUN server URI (stun:host[:port]) for this offer's direct path
+  - `--no-stun`: disable STUN for this offer (cannot be combined with --stun)
+  - `--dry-run`: preview the device and terms without reserving, spawning, dialing, or minting a link
 - `device-slot lend status [--open] [--gui]` — list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS (read-only)
   - `--open`: macOS: ask each live lend over its LeaseControlSocket for a fresh lend page URL and open it
   - `--gui`: macOS (with --open): show a native dialog if nothing is currently lent (used by the Finder applet)

@@ -1,0 +1,471 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/store"
+)
+
+const (
+	offerSimUDID  = "5B2E7C1A-9D3F-4E6B-8A1C-0F2D4B6E8A10"
+	offerPhysID   = "F1C710A1-81F7-4BAA-8F11-102030405060"
+	offerPhysUDID = "00008140-0011223344556677"
+)
+
+type offerSandbox struct {
+	*cliSandbox
+	adb    string
+	broker string
+	simSet string
+}
+
+// newOfferSandbox: a fake adb listing one physical phone and one emulator, a
+// fake xcrun listing one booted simulator and one paired iPhone, a loopback
+// broker trusted in lend/config.json (relay only), and no real device.
+func newOfferSandbox(t *testing.T) *offerSandbox {
+	t.Helper()
+	sb := newSandbox(t)
+	sb.stateDir = shortCLIStateDir(t, "ds-off-")
+	adbPath := makeFakeADB(t, sb.binDir, fakeADBOpts{devicesOutput: "List of devices attached\n" +
+		"USB-OFFER-1            device product:panther model:Pixel_9 device:panther transport_id:17\n" +
+		"emulator-5554          device product:sdk model:Emu device:emu transport_id:3\n"})
+	makeFakeXcrun(t, sb.xcrunDir, fakeXcrunOpts{
+		simJSON:       fmt.Sprintf(`{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-0","platform":"iOS","name":"iOS 27.0"}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":%q,"name":"iPhone 17 Pro","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"}]}}`, offerSimUDID),
+		devicectlJSON: fmt.Sprintf(`{"info":{"outcome":"success","jsonVersion":4},"result":{"devices":[{"identifier":%q,"connectionProperties":{"pairingState":"paired","tunnelState":"connected","transportType":"wired"},"deviceProperties":{"name":"Lab iPhone","developerModeStatus":"enabled"},"hardwareProperties":{"deviceType":"iPhone","marketingName":"Example iPhone","platform":"iOS","reality":"physical","udid":%q}}]}}`, offerPhysID, offerPhysUDID),
+	})
+	simSet := filepath.Join(sb.tmp, "sims")
+	if err := os.MkdirAll(simSet, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, brokerURL := startBorrowE2EBroker(t)
+	if _, err := lend.SaveConfig(sb.stateDir, lend.Config{Version: 1, Brokers: []string{brokerURL}, Transport: lend.TransportRelay}); err != nil {
+		t.Fatal(err)
+	}
+	s := &offerSandbox{cliSandbox: sb, adb: adbPath, broker: brokerURL, simSet: simSet}
+	t.Cleanup(s.killWorkers)
+	return s
+}
+
+func (s *offerSandbox) env(extra map[string]string) []string {
+	m := map[string]string{"DEVICE_SLOT_SIMULATOR_SET": s.simSet, "DEVICE_SLOT_ADB_PORT": "1"}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return s.envList(s.adb, m)
+}
+
+// killWorkers stops every worker a test left behind.
+func (s *offerSandbox) killWorkers() {
+	entries, _ := os.ReadDir(store.LeasesDir(s.stateDir))
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		rec, ok, err := store.ReadLeaseRaw(s.stateDir, strings.TrimSuffix(e.Name(), ".json"))
+		if err == nil && ok && rec.PID != nil && *rec.PID > 1 && *rec.PID != os.Getpid() {
+			_ = syscall.Kill(*rec.PID, syscall.SIGKILL)
+		}
+	}
+}
+
+type offerCall struct {
+	code   int
+	stdout string
+	stderr string
+	took   time.Duration
+}
+
+// run executes the binary the way an agent tool does: stdout and stderr
+// captured to EOF (cmd.Run waits for both pipes to close).
+func (s *offerSandbox) run(t *testing.T, extra map[string]string, args ...string) offerCall {
+	t.Helper()
+	cmd := exec.Command(s.deviceSlot, args...)
+	cmd.Env = s.env(extra)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	start := time.Now()
+	err := cmd.Run()
+	c := offerCall{stdout: out.String(), stderr: errb.String(), took: time.Since(start)}
+	if ee, ok := err.(*exec.ExitError); ok {
+		c.code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("run %v: %v", args, err)
+	}
+	return c
+}
+
+func offerData(t *testing.T, c offerCall) map[string]any {
+	t.Helper()
+	if c.code != 0 {
+		t.Fatalf("exit %d: %s %s", c.code, c.stdout, c.stderr)
+	}
+	if n := strings.Count(strings.TrimSpace(c.stdout), "\n"); n != 0 {
+		t.Fatalf("stdout carries %d lines, want one envelope: %s", n+1, c.stdout)
+	}
+	env := parseJSONStrict(t, c.stdout, c.stderr)
+	return asMap(t, env["data"])
+}
+
+func (s *offerSandbox) lease(t *testing.T, serial string) (store.LeaseRecord, bool) {
+	t.Helper()
+	rec, ok, err := store.ReadLeaseRaw(s.stateDir, serial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec, ok
+}
+
+func pidAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+// TestLendOfferOneCommandEveryDeviceKind witnesses spec §9.1 and §9.13: one
+// command with no gate flag (and ME_LANE set) exits 0 within 2 s with one
+// envelope whose only URL is claim_url, leaves a live worker whose PID holds
+// the `offered` lease, and the printed stop_argv ends it keeping the fence.
+func TestLendOfferOneCommandEveryDeviceKind(t *testing.T) {
+	cases := []struct {
+		name, platform, kind, serial, deviceKind string
+		extra                                    []string
+		wantRights                               string
+	}{
+		{"android physical", "android", "physical", "USB-OFFER-1", "physical", nil, "interact"},
+		{"android emulator", "android", "simulator", "emulator-5554", "emulator", nil, "interact"},
+		{"ios simulator", "ios", "simulator", offerSimUDID, "simulator", []string{"--rights", "info", "--no-screen"}, "info"},
+		{"ios physical", "ios", "physical", offerPhysUDID, "physical", []string{"--rights", "info", "--no-screen"}, "info"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newOfferSandbox(t)
+			args := append([]string{"--json", "lend", "offer", "--platform", tc.platform, "--kind", tc.kind}, tc.extra...)
+			c := s.run(t, map[string]string{"ME_LANE": "delegated"}, args...)
+			d := offerData(t, c)
+			if c.took > 2*time.Second {
+				t.Fatalf("lend offer took %s", c.took)
+			}
+			claimURL, _ := d["claim_url"].(string)
+			if !strings.HasPrefix(claimURL, s.broker+"/open#v=1&") {
+				t.Fatalf("claim_url = %q", claimURL)
+			}
+			if strings.Count(c.stdout, "://") != 1 {
+				t.Fatalf("stdout carries a URL besides claim_url: %s", c.stdout)
+			}
+			for _, raw := range []string{offerSimUDID, offerPhysUDID, offerPhysID} {
+				if strings.Contains(c.stdout+c.stderr, raw) {
+					t.Fatalf("raw iOS id %s in output", raw)
+				}
+			}
+			if d["rights"] != tc.wantRights || d["device_kind"] != tc.deviceKind || d["platform"] != tc.platform {
+				t.Fatalf("terms = %v", d)
+			}
+			rec, ok := s.lease(t, tc.serial)
+			if !ok || rec.Lend == nil || rec.Lend.Phase != store.LendPhaseOffered || rec.PID == nil || !pidAlive(*rec.PID) ||
+				rec.LeaseID != d["lease_id"] || float64(rec.Fence) != d["fence"] {
+				t.Fatalf("lease = %+v ok=%v", rec, ok)
+			}
+			// lend status shows the phase and never reprints the link.
+			st := s.run(t, nil, "--json", "lend", "status")
+			if st.code != 0 || !strings.Contains(st.stdout, `"phase":"offered"`) || strings.Contains(st.stdout, "#v=1") {
+				t.Fatalf("lend status: %s", st.stdout)
+			}
+			for _, raw := range []string{offerSimUDID, offerPhysUDID} {
+				if strings.Contains(st.stdout, raw) {
+					t.Fatal("lend status prints a raw iOS UDID")
+				}
+			}
+			stop := asSlice(t, d["stop_argv"])
+			argv := make([]string, 0, len(stop))
+			for _, a := range stop[1:] {
+				argv = append(argv, a.(string))
+			}
+			sc := s.run(t, nil, append([]string{"--json"}, argv...)...)
+			if sc.code != 0 {
+				t.Fatalf("stop_argv: %s %s", sc.stdout, sc.stderr)
+			}
+			waitFor(t, 3*time.Second, func() bool { return !pidAlive(*rec.PID) })
+			if _, ok := s.lease(t, tc.serial); ok {
+				t.Fatal("stop left the lease")
+			}
+			if f, _ := store.ReadFence(s.stateDir, tc.serial); f != rec.Fence {
+				t.Fatalf("fence = %d, want %d", f, rec.Fence)
+			}
+		})
+	}
+}
+
+func waitFor(t *testing.T, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestLendOfferHoldsNoCallerDescriptor witnesses spec §9.2 and the C1 fd-3
+// test: with the launcher's stdout, stderr, and an unrelated fd 3 on pipes,
+// every pipe reaches EOF when the launcher exits while the worker lives, and
+// a shell `$(...)` capture returns at once.
+func TestLendOfferHoldsNoCallerDescriptor(t *testing.T) {
+	s := newOfferSandbox(t)
+	pipes := make([][2]*os.File, 3)
+	for i := range pipes {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipes[i] = [2]*os.File{r, w}
+	}
+	cmd := exec.Command(s.deviceSlot, "--json", "lend", "offer", "--platform", "android", "--kind", "physical")
+	cmd.Env = s.env(nil)
+	cmd.Stdout, cmd.Stderr = pipes[0][1], pipes[1][1]
+	cmd.ExtraFiles = []*os.File{pipes[2][1]} // fd 3 in the launcher
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pipes {
+		_ = p[1].Close()
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("launcher: %v", err)
+	}
+	rec, ok := s.lease(t, "USB-OFFER-1")
+	if !ok || rec.PID == nil || !pidAlive(*rec.PID) {
+		t.Fatal("no live worker")
+	}
+	for i, p := range pipes {
+		done := make(chan error, 1)
+		go func() { _, err := io.ReadAll(p[0]); done <- err }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("pipe %d (fd %d) still open in the worker", i, i+1)
+		}
+		_ = p[0].Close()
+	}
+	if !pidAlive(*rec.PID) {
+		t.Fatal("worker died with its launcher")
+	}
+
+	s2 := newOfferSandbox(t)
+	cmd = exec.Command("/bin/sh", "-c", `out=$("$DS" --json lend offer --platform android --kind physical) && printf '%s' "$out"`)
+	cmd.Env = append(s2.env(nil), "DS="+s2.deviceSlot)
+	start := time.Now()
+	out, err := cmd.Output()
+	if err != nil || time.Since(start) > 2*time.Second || !strings.Contains(string(out), `"claim_url"`) {
+		t.Fatalf("$(...) capture: %v after %s: %s", err, time.Since(start), out)
+	}
+}
+
+// TestLendOfferStopExpiryAndStaleFence witnesses spec §9.4 for the offered
+// phase: a stale --fence is fence_mismatch and touches nothing; an unclaimed
+// offer releases at claim expiry with `offer_expired`, keeping the fence.
+func TestLendOfferStopExpiryAndStaleFence(t *testing.T) {
+	s := newOfferSandbox(t)
+	d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--claim-ttl", "10s"))
+	lease := d["lease_id"].(string)
+	fence := uint64(d["fence"].(float64))
+	stale := s.run(t, nil, "--json", "lend", "stop", "--lease", lease, "--fence", strconv.FormatUint(fence+1, 10))
+	if stale.code == 0 || !strings.Contains(stale.stdout, `"fence_mismatch"`) {
+		t.Fatalf("stale fence: %d %s", stale.code, stale.stdout)
+	}
+	if _, ok := s.lease(t, "USB-OFFER-1"); !ok {
+		t.Fatal("a stale stop removed the lease")
+	}
+	waitFor(t, 15*time.Second, func() bool { _, ok := s.lease(t, "USB-OFFER-1"); return !ok })
+	hist, err := lend.ReadRecentHistory(s.stateDir, 5)
+	if err != nil || len(hist) == 0 || hist[0].Cause != lend.CauseOfferExpired || hist[0].LeaseID != lease {
+		t.Fatalf("history = %+v, %v", hist, err)
+	}
+	if f, _ := store.ReadFence(s.stateDir, "USB-OFFER-1"); f != fence {
+		t.Fatalf("fence = %d", f)
+	}
+	// The next offer takes a higher fence.
+	d2 := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+	if uint64(d2["fence"].(float64)) <= fence {
+		t.Fatalf("fence did not increase: %v", d2["fence"])
+	}
+}
+
+// TestLendOfferCrashLeavesARecoveryRecord witnesses spec §9.12: after SIGKILL
+// of an offered worker, the next mutating slot operation removes the record,
+// keeps the fence, and appends `lend_reaped` and a `worker_lost` history.
+func TestLendOfferCrashLeavesARecoveryRecord(t *testing.T) {
+	s := newOfferSandbox(t)
+	d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+	rec, _ := s.lease(t, "USB-OFFER-1")
+	_ = syscall.Kill(*rec.PID, syscall.SIGKILL)
+	waitFor(t, 3*time.Second, func() bool { return !pidAlive(*rec.PID) })
+	if c := s.run(t, nil, "--json", "release", "USB-OFFER-1", "--owner", "someone-else"); c.code != 0 {
+		t.Fatalf("release: %s %s", c.stdout, c.stderr)
+	}
+	if _, ok := s.lease(t, "USB-OFFER-1"); ok {
+		t.Fatal("the dead worker's lease survived a mutating slot operation")
+	}
+	if f, _ := store.ReadFence(s.stateDir, "USB-OFFER-1"); float64(f) != d["fence"] {
+		t.Fatalf("fence = %d", f)
+	}
+	audit, _ := os.ReadFile(store.AuditLogPath(s.stateDir))
+	if !strings.Contains(string(audit), `"event":"lend_reaped"`) {
+		t.Fatal("no lend_reaped audit")
+	}
+	hist, _ := lend.ReadRecentHistory(s.stateDir, 5)
+	if len(hist) == 0 || hist[0].Cause != lend.CauseWorkerLost || hist[0].LeaseID != d["lease_id"] {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+// TestLendOfferPolicyRulings witnesses the spec §9.13 flag rulings, all
+// refused before any device, broker, or worker.
+func TestLendOfferPolicyRulings(t *testing.T) {
+	s := newOfferSandbox(t)
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"--claim-ttl", "11m"}, 2},
+		{[]string{"--claim-ttl", "5s"}, 2},
+		{[]string{"--rights", "info"}, 2},
+		{[]string{"--no-screen"}, 2},
+		{[]string{"--rights", "interact", "--no-screen"}, 2},
+		{[]string{"--rights", "full"}, 2},
+		{[]string{"--ttl", "3h"}, 2},
+		{[]string{"--broker", "https://other.example.com/slot"}, 0},
+	} {
+		c := s.run(t, nil, append([]string{"--json", "lend", "offer", "--platform", "android", "--kind", "physical"}, tc.args...)...)
+		if tc.want == 0 {
+			if c.code == 0 {
+				t.Fatalf("%v: an untrusted broker was accepted", tc.args)
+			}
+			continue
+		}
+		if c.code != tc.want {
+			t.Fatalf("%v: exit %d (%s)", tc.args, c.code, c.stdout)
+		}
+	}
+	if _, err := os.Stat(store.LeasesDir(s.stateDir)); err == nil {
+		entries, _ := os.ReadDir(store.LeasesDir(s.stateDir))
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".json") {
+				t.Fatalf("a refused offer reserved %s", e.Name())
+			}
+		}
+	}
+	// --dry-run previews without reserving, spawning, or minting a link.
+	c := s.run(t, nil, "--json", "lend", "offer", "--platform", "ios", "--kind", "physical", "--rights", "info", "--no-screen", "--dry-run")
+	d := offerData(t, c)
+	if d["dry_run"] != true || d["claim_url"] != nil || strings.Contains(c.stdout, offerPhysUDID) || d["claim_ttl_sec"] != float64(300) {
+		t.Fatalf("dry run = %s", c.stdout)
+	}
+	if _, ok := s.lease(t, offerPhysUDID); ok {
+		t.Fatal("dry run reserved")
+	}
+	var raw map[string]any
+	_ = json.Unmarshal([]byte(c.stdout), &raw)
+}
+
+// claimOffer claims a printed claim_url the way `borrow claim` does on the
+// wire, retrying while a just-closed attempt still holds the route.
+func claimOffer(t *testing.T, ctx context.Context, claimURL, broker string) (*lend.BootstrapResult, error) {
+	t.Helper()
+	o, err := lend.ParseClaimURL(claimURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := lend.DialClaim(ctx, o, []string{broker}, time.Now(), nil)
+	if err != nil {
+		return nil, err
+	}
+	cr, _, err := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := lend.RunClaimBootstrap(ctx, lend.WSToNetConn(ctx, ws), o, cr, lend.ClaimBootstrapOptions{})
+	if err != nil {
+		_ = ws.CloseNow()
+		return nil, err
+	}
+	t.Cleanup(func() { _ = ws.CloseNow(); res.Signaling.Close() })
+	return res, nil
+}
+
+// TestLendOfferFaultsAcrossPhases witnesses spec §6.3's faults on the real
+// binary: a second claimant after the first sealed the offer is refused; a
+// SIGKILL of an `active` worker leaves a recovery record at the next
+// mutating operation; a SIGTERM of an `offered` worker ends it as an owner
+// stop with history; a stop naming the previous generation never touches the
+// next one.
+func TestLendOfferFaultsAcrossPhases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := newOfferSandbox(t)
+
+	d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+	claimURL := d["claim_url"].(string)
+	res, err := claimOffer(t, ctx, claimURL, s.broker)
+	if err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	if res.Grant.Ticket.LeaseID != d["lease_id"] {
+		t.Fatalf("ticket lease %s", res.Grant.Ticket.LeaseID)
+	}
+	if _, err := claimOffer(t, ctx, claimURL, s.broker); err == nil {
+		t.Fatal("a second claimant claimed a sealed offer")
+	}
+	rec, _ := s.lease(t, "USB-OFFER-1")
+	if rec.Lend == nil || rec.Lend.Phase != store.LendPhaseActive {
+		t.Fatalf("lease after claim = %+v", rec.Lend)
+	}
+	_ = syscall.Kill(*rec.PID, syscall.SIGKILL)
+	waitFor(t, 3*time.Second, func() bool { return !pidAlive(*rec.PID) })
+	if c := s.run(t, nil, "--json", "release", "USB-OFFER-1", "--owner", "someone-else"); c.code != 0 {
+		t.Fatalf("release: %s", c.stdout)
+	}
+	if _, ok := s.lease(t, "USB-OFFER-1"); ok {
+		t.Fatal("the dead active worker's lease survived")
+	}
+	hist, _ := lend.ReadRecentHistory(s.stateDir, 5)
+	if len(hist) == 0 || hist[0].Cause != lend.CauseWorkerLost || hist[0].LeaseID != rec.LeaseID || hist[0].CallerFP == "" {
+		t.Fatalf("history after active crash = %+v", hist)
+	}
+
+	// SIGTERM in `offered`.
+	d2 := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+	rec2, _ := s.lease(t, "USB-OFFER-1")
+	if rec2.Fence <= rec.Fence {
+		t.Fatalf("fence %d after %d", rec2.Fence, rec.Fence)
+	}
+	_ = syscall.Kill(*rec2.PID, syscall.SIGTERM)
+	waitFor(t, 5*time.Second, func() bool { return !pidAlive(*rec2.PID) })
+	if _, ok := s.lease(t, "USB-OFFER-1"); ok {
+		t.Fatal("SIGTERM left the offered lease")
+	}
+	hist, _ = lend.ReadRecentHistory(s.stateDir, 5)
+	if len(hist) == 0 || hist[0].LeaseID != d2["lease_id"] || hist[0].Cause != lend.CauseOwnerRevoked {
+		t.Fatalf("history after SIGTERM = %+v", hist)
+	}
+
+	// A stop for generation 2 never touches generation 3.
+	d3 := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+	c := s.run(t, nil, "--json", "lend", "stop", "--lease", d2["lease_id"].(string), "--fence", strconv.FormatUint(rec2.Fence, 10))
+	if c.code == 0 || !strings.Contains(c.stdout, `"fence_mismatch"`) {
+		t.Fatalf("stale stop: %d %s", c.code, c.stdout)
+	}
+	rec3, ok := s.lease(t, "USB-OFFER-1")
+	if !ok || rec3.LeaseID != d3["lease_id"] || !pidAlive(*rec3.PID) {
+		t.Fatal("a stale stop touched the next generation")
+	}
+}

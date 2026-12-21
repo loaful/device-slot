@@ -18,6 +18,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -287,10 +288,7 @@ func validateWireDeny(code envelope.Code, reason string) (wireCode envelope.Code
 // unchanged; iOS hashes its raw UDID into a stable 16-hex fingerprint so raw
 // UDIDs never land in logs or history.
 func RedactedDeviceID(platform, serial string) string {
-	if platform == tunnel.PlatformIOS && serial != "" {
-		return "ios-" + tunnel.KeyFingerprint([]byte("ios-udid\x00"+serial))
-	}
-	return serial
+	return store.RedactedDeviceID(platform, serial)
 }
 
 // AllowsIOS reports whether r grants an iOS CLI/info socket (info or debug).

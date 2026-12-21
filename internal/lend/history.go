@@ -9,6 +9,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -33,6 +34,9 @@ const (
 	CauseTransportError      = string(tunnel.CauseTransportError)
 	CauseBrokerClosed        = string(tunnel.CauseBrokerClosed)
 	CauseInterrupted         = string(tunnel.CauseInterrupted)
+	// CauseWorkerLost: the worker died without cleanup and the pid-alive
+	// reaper removed its lease (written by internal/store).
+	CauseWorkerLost = store.LendCauseWorkerLost
 )
 
 // HistoryEntry is one non-secret terminal record appended to
@@ -92,34 +96,11 @@ func AppendHistory(stateDir string, entry HistoryEntry) error {
 		cp := entry.CallerAttribution.Sanitized()
 		entry.CallerAttribution = &cp
 	}
-	dir := LendDir(stateDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return envelope.New(envelope.CodeInternal, "create lend history dir %s: %v", dir, err)
-	}
-	path := HistoryPath(stateDir)
-	if fi, serr := os.Lstat(path); serr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return envelope.New(envelope.CodeInternal, "lend history %s is not a regular file", path)
-		}
-	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return envelope.New(envelope.CodeInternal, "marshal lend history: %v", err)
 	}
-	raw = append(raw, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return envelope.New(envelope.CodeInternal, "open lend history %s: %v", path, err)
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		return envelope.New(envelope.CodeInternal, "write lend history %s: %v", path, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return envelope.New(envelope.CodeInternal, "sync lend history %s: %v", path, err)
-	}
-	return f.Close()
+	return store.AppendLendHistoryLine(stateDir, raw)
 }
 
 // ReadRecentHistory reads up to limit most recent terminal lend records from

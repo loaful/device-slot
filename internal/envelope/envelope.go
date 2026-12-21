@@ -446,7 +446,9 @@ func Write(s Streams, f Format, r Response, render Renderer) int {
 		}
 		return r.Err.ExitStatus()
 	}
-	fmt.Fprint(s.Out, ensureNL(safe(render, r.Data)))
+	if _, err := fmt.Fprint(s.Out, ensureNL(safe(render, r.Data))); err != nil {
+		return 1
+	}
 	for _, w := range warnings {
 		fmt.Fprintf(s.Err, "warning: %s\n", w)
 	}

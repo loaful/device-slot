@@ -14,6 +14,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/store"
 )
 
 const (
@@ -227,7 +228,7 @@ func LendDir(stateDir string) string { return filepath.Join(stateDir, "lend") }
 func ConfigPath(stateDir string) string { return filepath.Join(LendDir(stateDir), "config.json") }
 
 // HistoryPath returns <stateDir>/lend/history.jsonl (0600, append-only).
-func HistoryPath(stateDir string) string { return filepath.Join(LendDir(stateDir), "history.jsonl") }
+func HistoryPath(stateDir string) string { return store.LendHistoryPath(stateDir) }
 
 // DispatchLockFilename is the inode-stable flock file inside <stateDir>/lend
 // serializing creation and cleanup of per-rid deduplication lock files.

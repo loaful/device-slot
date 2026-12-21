@@ -1,0 +1,443 @@
+package lend_test
+
+import (
+	"context"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/loaful/device-slot/internal/adbcap"
+	"github.com/loaful/device-slot/internal/androidhost"
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+const offerSerial = "USB-OFFER-1"
+
+type offerHarness struct {
+	t         *testing.T
+	stateDir  string
+	brokerURL string
+	upstream  *fakeWorkerUpstream
+	clockOff  atomic.Int64 // nanoseconds added to the worker's wall clock
+	monoOff   atomic.Int64 // nanoseconds added to the worker's monotonic clock
+	monoBase  time.Time
+	revokeMu  sync.Mutex
+	revoke    func(envelope.Code) error
+	devices   func() []lend.DeviceOption
+}
+
+func newOfferHarness(t *testing.T) *offerHarness {
+	t.Helper()
+	_, brokerURL := startLoopbackBroker(t, nil, nil)
+	h := &offerHarness{t: t, stateDir: t.TempDir(), brokerURL: brokerURL, monoBase: time.Now()}
+	h.upstream = startFakeWorkerUpstream(t, offerSerial, map[string]string{"ro.product.model": "Pixel_9"})
+	h.devices = func() []lend.DeviceOption {
+		return []lend.DeviceOption{{Serial: offerSerial, State: "device", Model: "Pixel_9", TransportID: 7}}
+	}
+	return h
+}
+
+func (h *offerHarness) now() time.Time { return time.Now().Add(time.Duration(h.clockOff.Load())) }
+
+func (h *offerHarness) nowMono() time.Duration {
+	return time.Since(h.monoBase) + time.Duration(h.monoOff.Load())
+}
+
+func (h *offerHarness) config(terms lend.OfferTerms, window time.Duration) lend.OfferWorkerConfig {
+	kind := lend.KindFilterPhysical
+	if terms.DeviceKind != tunnel.DeviceKindPhysical {
+		kind = lend.KindFilterSimulator
+	}
+	return lend.OfferWorkerConfig{
+		WorkerConfig: lend.WorkerConfig{
+			HostDriver:        androidhost.Driver{},
+			StateDir:          h.stateDir,
+			ConfiguredBrokers: []string{h.brokerURL},
+			MaxTTL:            time.Hour,
+			Transport:         lend.TransportRelay,
+			SelfPID:           os.Getpid(),
+			Now:               h.now,
+			NowMono:           h.nowMono,
+			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				return h.devices(), nil
+			},
+			DialUpstream: h.upstream.dialer(),
+			StartControl: func(stateDir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
+				h.revokeMu.Lock()
+				h.revoke = onRevoke
+				h.revokeMu.Unlock()
+				return startTestControl(stateDir, leaseID, fence, onRevoke)
+			},
+			Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 500 * time.Millisecond, CtlAckTimeout: time.Second, DataAckTimeout: 2 * time.Second},
+		},
+		BrokerURL:     h.brokerURL,
+		ClaimWindow:   window,
+		Selector:      lend.OfferSelector{Platform: lend.PlatformFilter(terms.Platform), Kind: kind},
+		Rights:        terms.Rights,
+		RequireScreen: terms.RequireScreen,
+		TTL:           terms.TTL,
+	}
+}
+
+type offerRun struct {
+	ready chan lend.OfferReady
+	done  chan struct{}
+	res   lend.WorkerResult
+	err   error
+}
+
+// start runs the worker; publishOK decides whether the launcher confirms.
+func (h *offerHarness) start(ctx context.Context, cfg lend.OfferWorkerConfig, publishOK bool) *offerRun {
+	r := &offerRun{ready: make(chan lend.OfferReady, 1), done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		r.res, r.err = lend.RunOfferWorker(ctx, cfg, func(ready lend.OfferReady) error {
+			r.ready <- ready
+			if !publishOK {
+				return envelope.New(envelope.CodeInternal, "stdout write failed")
+			}
+			return nil
+		})
+	}()
+	return r
+}
+
+func (r *offerRun) waitReady(t *testing.T) lend.OfferReady {
+	t.Helper()
+	select {
+	case rd := <-r.ready:
+		return rd
+	case <-r.done:
+		t.Fatalf("worker ended before ready: %v", r.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no ready")
+	}
+	return lend.OfferReady{}
+}
+
+func (r *offerRun) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("worker did not end")
+	}
+}
+
+func (h *offerHarness) lease(t *testing.T) (store.LeaseRecord, bool) {
+	t.Helper()
+	rec, ok, err := store.ReadLeaseRaw(h.stateDir, offerSerial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec, ok
+}
+
+func (h *offerHarness) history(t *testing.T) []lend.HistoryEntry {
+	t.Helper()
+	hist, err := lend.ReadRecentHistory(h.stateDir, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hist
+}
+
+func auditText(t *testing.T, stateDir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(store.AuditLogPath(stateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+var androidDebugOffer = lend.OfferTerms{
+	Rights: lend.RightsDebug, Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical,
+	RequireScreen: false, TTL: 2 * time.Minute,
+}
+
+// TestOfferWorkerServesOneClaimEndToEnd: reserve (phase offered, worker PID,
+// bumped fence) before ready; a wrong-seed attempt does not consume; the
+// matching claim activates the same lease (phase active, claimer recorded),
+// serves a relay session, and the Caller's release ends it with history.
+func TestOfferWorkerServesOneClaimEndToEnd(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	ready := run.waitReady(t)
+
+	rec, ok := h.lease(t)
+	if !ok || rec.Transport != "lend" || rec.Lend == nil || rec.Lend.Phase != store.LendPhaseOffered ||
+		rec.PID == nil || *rec.PID != os.Getpid() || rec.LeaseID != ready.LeaseID || rec.Fence != ready.Fence || ready.Fence != 1 {
+		t.Fatalf("offered lease = %+v (ready %v)", rec, ready)
+	}
+	if !strings.Contains(auditText(t, h.stateDir), `"event":"lend_offered"`) {
+		t.Fatal("lend_offered not audited before ready")
+	}
+	for _, s := range []string{auditText(t, h.stateDir), mustRead(t, store.LeasesDir(h.stateDir)+"/"+offerSerial+".json")} {
+		if strings.Contains(s, ready.ClaimURL) || strings.Contains(s, "#v=1") {
+			t.Fatal("the claim link reached disk")
+		}
+	}
+
+	o, err := lend.ParseClaimURL(ready.ClaimURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A wrong-seed claimer pairs, fails the pins, and does not consume.
+	bogus := o
+	bogus.ClaimSeed = make([]byte, len(o.ClaimSeed))
+	bws, err := lend.DialClaim(ctx, bogus, []string{h.brokerURL}, time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bcr, _, _ := lend.NewClaimRequest(bogus, lend.TransportRelay, false, time.Now())
+	if _, err := lend.RunClaimBootstrap(ctx, lend.WSToNetConn(ctx, bws), bogus, bcr, lend.ClaimBootstrapOptions{}); err == nil {
+		t.Fatal("wrong seed claimed")
+	}
+	_ = bws.CloseNow()
+
+	var cws interface{ CloseNow() error }
+	var cres *lend.BootstrapResult
+	var csec *lend.CallerSecret
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ws, err := lend.DialClaim(ctx, o, []string{h.brokerURL}, time.Now(), nil)
+		if err != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("real claim never paired after the bogus one: %v", err)
+			}
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		cr, s, _ := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
+		cres, err = lend.RunClaimBootstrap(ctx, lend.WSToNetConn(ctx, ws), o, cr, lend.ClaimBootstrapOptions{})
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		cws, csec = ws, s
+		break
+	}
+	defer cws.CloseNow()
+	defer cres.Signaling.Close()
+
+	tk := cres.Grant.Ticket
+	if tk.LeaseID != ready.LeaseID || tk.Fence != ready.Fence || lend.Rights(tk.Rights) != lend.RightsDebug {
+		t.Fatalf("ticket = lease %s fence %d rights %s", tk.LeaseID, tk.Fence, tk.Rights)
+	}
+	rec, _ = h.lease(t)
+	fp := tunnel.KeyFingerprint(csec.CallerPub)
+	if rec.Lend.Phase != store.LendPhaseActive || rec.Lend.CallerFP != fp || rec.Owner != "lend:"+fp || rec.LeaseID != ready.LeaseID {
+		t.Fatalf("activated lease = %+v", rec)
+	}
+
+	expWall := time.Unix(tk.ExpiresAtUnix, 0).UTC()
+	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expWall, expWall.Sub(time.Unix(tk.IssuedAtUnix, 0).UTC()), time.Now, nil)
+	dialer, err := lend.NewLendDataDialer(h.brokerURL, cres.Grant.DataRouteID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
+		Boot: cres, Secret: csec, DataDialer: dialer, HappyEyeballsDelay: -1,
+		LeaseDL: leaseDL, CtlDL: leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 500 * time.Millisecond, CtlAckTimeout: time.Second, DataAckTimeout: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NegotiateCallerSession: %v", err)
+	}
+	rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{})
+	if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {
+		t.Fatalf("NotifyCallerReleased: %v", err)
+	}
+	_ = rs.Close()
+	_ = sess.Close()
+	run.wait(t)
+	if run.err != nil || !run.res.Granted {
+		t.Fatalf("worker = %+v, %v", run.res, run.err)
+	}
+	if _, ok := h.lease(t); ok {
+		t.Fatal("lease survived the Caller's release")
+	}
+	hist := h.history(t)
+	if len(hist) == 0 || hist[0].Cause != lend.CauseCallerReleased || hist[0].LeaseID != ready.LeaseID || hist[0].CallerFP != fp {
+		t.Fatalf("history = %+v", hist)
+	}
+	if f, _ := store.ReadFence(h.stateDir, offerSerial); f != ready.Fence {
+		t.Fatalf("fence = %d, want %d kept", f, ready.Fence)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// TestOfferWorkerExpiresUnclaimed: the claim window ends the offer, releases
+// the lease, keeps the fence, and records `offer_expired`.
+func TestOfferWorkerExpiresUnclaimed(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := h.start(ctx, h.config(androidDebugOffer, 10*time.Second), true)
+	ready := run.waitReady(t)
+	h.clockOff.Store(int64(11 * time.Second)) // the wall clock passes the window
+	run.wait(t)
+	if envelope.As(run.err).Code != envelope.CodeDeviceCodeExpired {
+		t.Fatalf("worker err = %v", run.err)
+	}
+	if _, ok := h.lease(t); ok {
+		t.Fatal("expired offer kept its lease")
+	}
+	if f, _ := store.ReadFence(h.stateDir, offerSerial); f != ready.Fence {
+		t.Fatalf("fence = %d", f)
+	}
+	hist := h.history(t)
+	if len(hist) != 1 || hist[0].Cause != lend.CauseOfferExpired || hist[0].LeaseID != ready.LeaseID {
+		t.Fatalf("history = %+v", hist)
+	}
+	if !strings.Contains(auditText(t, h.stateDir), `"event":"lend_offer_expired"`) {
+		t.Fatal("expiry not audited")
+	}
+	o, _ := lend.ParseClaimURL(ready.ClaimURL)
+	if _, err := lend.DialClaim(ctx, o, []string{h.brokerURL}, time.Now(), nil); err == nil {
+		t.Fatal("an expired offer still paired a claim")
+	}
+}
+
+// TestOfferWorkerClaimWindowSurvivesClockJumps: a wall clock set back never
+// extends the claim window (the monotonic clock still ends it), and a wall
+// clock set forward ends it on its own.
+func TestOfferWorkerClaimWindowSurvivesClockJumps(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := h.start(ctx, h.config(androidDebugOffer, 10*time.Second), true)
+	ready := run.waitReady(t)
+	h.clockOff.Store(int64(-time.Hour)) // wall set back an hour
+	h.monoOff.Store(int64(11 * time.Second))
+	run.wait(t)
+	if envelope.As(run.err).Code != envelope.CodeDeviceCodeExpired {
+		t.Fatalf("worker err = %v", run.err)
+	}
+	if hist := h.history(t); len(hist) != 1 || hist[0].Cause != lend.CauseOfferExpired || hist[0].LeaseID != ready.LeaseID {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+// TestOfferWorkerTerminatedBeforeClaim: cancelling the worker (SIGTERM in
+// the binary) ends an offer as an owner stop.
+func TestOfferWorkerTerminatedBeforeClaim(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	ready := run.waitReady(t)
+	cancel()
+	run.wait(t)
+	if run.err == nil {
+		t.Fatal("a terminated offer reported success")
+	}
+	if _, ok := h.lease(t); ok {
+		t.Fatal("a terminated offer kept its lease")
+	}
+	if hist := h.history(t); len(hist) != 1 || hist[0].Cause != lend.CauseOwnerRevoked || hist[0].LeaseID != ready.LeaseID {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+// TestOfferWorkerStopBeforeClaim: `lend stop` on an offered lease releases it.
+func TestOfferWorkerStopBeforeClaim(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	ready := run.waitReady(t)
+	h.revokeMu.Lock()
+	revoke := h.revoke
+	h.revokeMu.Unlock()
+	if err := revoke(envelope.CodePreempted); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	run.wait(t)
+	if run.err == nil {
+		t.Fatal("stopped offer reported success")
+	}
+	if _, ok := h.lease(t); ok {
+		t.Fatal("stopped offer kept its lease")
+	}
+	hist := h.history(t)
+	if len(hist) != 1 || hist[0].Cause != lend.CauseOwnerRevoked || hist[0].LeaseID != ready.LeaseID {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+// TestOfferWorkerRollsBackWithoutPublish: a launcher that could not print the
+// link gets no live offer: the reservation is released and nothing waits.
+func TestOfferWorkerRollsBackWithoutPublish(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), false)
+	ready := run.waitReady(t)
+	run.wait(t)
+	if run.err == nil {
+		t.Fatal("unpublished offer reported success")
+	}
+	if _, ok := h.lease(t); ok {
+		t.Fatal("unpublished offer kept its lease")
+	}
+	o, _ := lend.ParseClaimURL(ready.ClaimURL)
+	if _, err := lend.DialClaim(ctx, o, []string{h.brokerURL}, time.Now(), nil); err == nil {
+		t.Fatal("an unpublished offer still waits on the broker")
+	}
+}
+
+// TestOfferWorkerSelectsExactlyOneDevice covers the selector rules.
+func TestOfferWorkerSelectsExactlyOneDevice(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	h.devices = func() []lend.DeviceOption {
+		return []lend.DeviceOption{
+			{Serial: "USB-A", State: "device", TransportID: 1},
+			{Serial: "USB-B", State: "device", TransportID: 2},
+		}
+	}
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	run.wait(t)
+	if e := envelope.As(run.err); e.Code != envelope.CodeAmbiguousSlot {
+		t.Fatalf("two phones: %v", run.err)
+	}
+	cfg := h.config(androidDebugOffer, time.Minute)
+	cfg.Selector.Device = "USB-C"
+	run = h.start(ctx, cfg, true)
+	run.wait(t)
+	if envelope.As(run.err).Code != envelope.CodeNotFound {
+		t.Fatalf("absent device: %v", run.err)
+	}
+	emu := androidDebugOffer
+	emu.DeviceKind = tunnel.DeviceKindEmulator
+	run = h.start(ctx, h.config(emu, time.Minute), true)
+	run.wait(t)
+	if envelope.As(run.err).Code != envelope.CodeNotFound {
+		t.Fatalf("no emulator: %v", run.err)
+	}
+	if _, err := os.Stat(store.LeasesDir(h.stateDir)); err == nil {
+		entries, _ := os.ReadDir(store.LeasesDir(h.stateDir))
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".json") {
+				t.Fatalf("a refused selection reserved %s", e.Name())
+			}
+		}
+	}
+}

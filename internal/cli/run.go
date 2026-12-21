@@ -79,6 +79,10 @@ type Process struct {
 	ScreenInitialHelloTimeout  time.Duration
 	RequiredScreenReadyTimeout time.Duration
 
+	// detach, when set, marks this Execute as a detached worker's verb run
+	// (set only by runDetachedWorker; spec §4.7).
+	detach *detachHandoff
+
 	// acquireConfigLock is a package-private test seam wrapping
 	// lock.AcquireNamed for deterministic lock-contention tests (S3-11).
 	acquireConfigLock func(context.Context, string, string, time.Duration) (*lock.Handle, error)
@@ -102,6 +106,7 @@ type cliServices struct {
 	screenInitialHelloTimeout  time.Duration
 	requiredScreenReadyTimeout time.Duration
 	acquireConfigLock          func(context.Context, string, string, time.Duration) (*lock.Handle, error)
+	detach                     *detachHandoff
 }
 
 //go:noinline
@@ -189,6 +194,9 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	program := reg.Program
 	if program == "" {
 		program = registry.DefaultProgram
+	}
+	if p.detach == nil && len(p.Args) > 0 && p.Args[0] == detachWorkerArg {
+		return runDetachedWorker(reg, p, p.Args[1:])
 	}
 
 	format := envelope.FormatJSON
@@ -278,6 +286,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	}
 	env := &registry.Env{
 		Program:  program,
+		Args:     append([]string(nil), p.Args...),
 		Getenv:   p.Getenv,
 		Environ:  p.Environ,
 		Home:     p.Home,
@@ -289,9 +298,13 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock, detach: p.detach},
 	}
 	res, err := verb.Run(env, inv.Input)
+	if p.detach != nil && err != nil {
+		// A detached worker's failure before ready reaches its launcher.
+		p.detach.fail(ensureNextAction(envelope.As(err), verb, inv.Group))
+	}
 	if res.RawExit != nil && err == nil {
 		return *res.RawExit
 	}
@@ -301,7 +314,11 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 	if err != nil {
 		r.Err = ensureNextAction(envelope.As(err), verb, inv.Group)
 	}
-	return write(r, verb.Text)
+	code = write(r, verb.Text)
+	if res.Published != nil {
+		res.Published(err == nil && code == 0)
+	}
+	return code
 }
 
 // traceID reads DEVICE_SLOT_TRACE_ID, then AGENT_TRACE_ID.
