@@ -1314,4 +1314,105 @@ describe("paired socket/attachment cache, batched storage writes, and pipelined 
     pB.close();
     await eventually(async () => (await channelRows()).length === 0);
   });
+
+  it("preserves replacement generation's rendezvousTimer and early frames when a superseded socket's webSocketClose arrives late", async () => {
+    // 1) Late webSocketClose(ws1) after gen2 entered firstData and buffered early frames:
+    //    gen2's early frames and rendezvousTimer must survive intact and deliver on pairing.
+    const lease1 = "sl-late-close-early";
+    const stub1 = dataStub(lease1, "c0");
+    const caller1 = await Peer.open(dataPath(lease1, "c0", "caller"));
+    await eventually(async () => (await channelRows()).some((r) => r.key === `${lease1}/c0` && r.active === 0));
+
+    await runInDurableObject(stub1, (inst, state) => {
+      const ws1 = state.getWebSockets()[0]!;
+      const dc = inst as unknown as {
+        webSocketClose: (ws: WebSocket) => Promise<void>;
+        webSocketMessage: (ws: WebSocket, m: string | ArrayBuffer) => Promise<void>;
+        __ws1: WebSocket;
+        __deferredClose?: () => Promise<void>;
+      };
+      dc.__ws1 = ws1;
+      const origClose = dc.webSocketClose.bind(dc);
+      dc.webSocketClose = async (ws: WebSocket) => {
+        if (ws === ws1 && !dc.__deferredClose) {
+          dc.__deferredClose = () => origClose(ws1);
+          return;
+        }
+        return origClose(ws);
+      };
+    });
+
+    caller1.close();
+    await eventually(async () =>
+      runInDurableObject(stub1, (inst, state) => {
+        const dc = inst as unknown as { __deferredClose?: () => Promise<void> };
+        return Boolean(dc.__deferredClose) && state.getWebSockets().length === 0;
+      }),
+    );
+
+    // Replacement caller2 (gen2 > gen1) enters firstData and buffers early frames before ws1's close handler runs.
+    const caller2 = await Peer.open(dataPath(lease1, "c0", "caller"));
+    caller2.ws.send("gen2-hello");
+    caller2.ws.send(bin(42, 43));
+    await eventually(async () =>
+      runInDurableObject(stub1, (inst) => (inst as unknown as { early: unknown[] }).early.length === 2),
+    );
+
+    // Deliver a stale message and the deferred webSocketClose(ws1) for gen1.
+    const afterLateClose = await runInDurableObject(stub1, async (inst) => {
+      const dc = inst as unknown as {
+        __ws1: WebSocket;
+        __deferredClose?: () => Promise<void>;
+        webSocketMessage: (ws: WebSocket, m: string | ArrayBuffer) => Promise<void>;
+        rendezvousTimer?: ReturnType<typeof setTimeout>;
+        early: unknown[];
+      };
+      await dc.webSocketMessage(dc.__ws1, "stale-gen1-frame");
+      await dc.__deferredClose!();
+      return { hasTimer: dc.rendezvousTimer !== undefined, earlyLen: dc.early.length };
+    });
+    expect(afterLateClose).toEqual({ hasTimer: true, earlyLen: 2 });
+
+    // Partner arrives for gen2 and receives both buffered early frames in order.
+    const host2 = await Peer.open(dataPath(lease1, "c0", "host"));
+    expect(await host2.next()).toBe("gen2-hello");
+    expect(await host2.next()).toBe("*+");
+    caller2.close();
+    await host2.waitClosed();
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `${lease1}/c0`).length === 0);
+
+    // 2) Unpaired gen2 still times out via its preserved rendezvousTimer after late webSocketClose(ws1).
+    const lease2 = "sl-late-close-timer";
+    const stub2 = dataStub(lease2, "c0");
+    const oldLonely = await Peer.open(dataPath(lease2, "c0", "host"));
+    await runInDurableObject(stub2, (inst, state) => {
+      const ws1 = state.getWebSockets()[0]!;
+      const dc = inst as unknown as {
+        webSocketClose: (ws: WebSocket) => Promise<void>;
+        __deferredClose?: () => Promise<void>;
+      };
+      const origClose = dc.webSocketClose.bind(dc);
+      dc.webSocketClose = async (ws: WebSocket) => {
+        if (ws === ws1 && !dc.__deferredClose) {
+          dc.__deferredClose = () => origClose(ws1);
+          return;
+        }
+        return origClose(ws);
+      };
+    });
+    oldLonely.close();
+    await eventually(async () =>
+      runInDurableObject(stub2, (inst) => Boolean((inst as unknown as { __deferredClose?: () => Promise<void> }).__deferredClose)),
+    );
+
+    const newLonely = await Peer.open(dataPath(lease2, "c0", "host"));
+    await runInDurableObject(stub2, async (inst) => {
+      await (inst as unknown as { __deferredClose?: () => Promise<void> }).__deferredClose!();
+    });
+
+    // If gen1's close had cleared gen2's rendezvousTimer, newLonely would never time out in 2.5s!
+    await newLonely.waitClosed(2500);
+    expect([newLonely.closeCode, newLonely.closeReason]).toEqual([1000, "rendezvous timed out"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `${lease2}/c0`).length === 0);
+  });
 });

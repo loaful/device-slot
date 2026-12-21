@@ -188,6 +188,7 @@ const LAST_GEN = "last_gen";
 export class DataChannel extends DurableObject<Env> {
   private readonly limits: DataLimits;
   private rendezvousTimer: ReturnType<typeof setTimeout> | undefined;
+  private earlyGen = 0;
   private early: { from: WebSocket; m: string | ArrayBuffer }[] = [];
   private earlyBytes = 0;
   /** In-flight pending reservations by generation. */
@@ -206,7 +207,11 @@ export class DataChannel extends DurableObject<Env> {
       if (typeof saved === "number" && saved > this.lastGen) this.lastGen = saved;
       for (const ws of this.ctx.getWebSockets()) {
         const a = this.att(ws);
-        if (a && a.gen > this.lastGen) this.lastGen = a.gen;
+        if (!a) continue;
+        if (a.gen > this.lastGen) this.lastGen = a.gen;
+        if (a.mode === "data" && (a.phase === "waiting" || a.phase === "pairing") && a.gen > this.earlyGen) {
+          this.earlyGen = a.gen;
+        }
       }
     });
   }
@@ -451,6 +456,7 @@ export class DataChannel extends DurableObject<Env> {
     const gen = this.nextGen();
     this.paired = null;
     this.setAtt(server, { ...base, gen, generation: gen });
+    this.earlyGen = gen;
     this.early = [];
     this.earlyBytes = 0;
     if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
@@ -686,10 +692,14 @@ export class DataChannel extends DurableObject<Env> {
     for (const ws of this.live(gen)) {
       this.setAtt(ws, { ...this.att(ws)!, phase: "paired", deadline, reservedUntil, last: now });
     }
-    if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
-    this.rendezvousTimer = undefined;
-    const held = this.early.splice(0);
-    this.earlyBytes = 0;
+    let held: { from: WebSocket; m: string | ArrayBuffer }[] = [];
+    if (this.earlyGen === gen) {
+      if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
+      this.rendezvousTimer = undefined;
+      held = this.early.splice(0);
+      this.earlyBytes = 0;
+      this.earlyGen = 0;
+    }
     for (const { from, m } of held) {
       if (!this.relay(from, m, now)) return;
     }
@@ -704,7 +714,9 @@ export class DataChannel extends DurableObject<Env> {
   }
 
   private rendezvousExpired(gen: number): void {
+    if (this.earlyGen !== gen) return;
     this.rendezvousTimer = undefined;
+    this.earlyGen = 0;
     const socks = this.live(gen);
     if (socks.length > 0 && socks.every((ws) => this.att(ws)!.phase !== "paired")) {
       this.closeAttempt(gen, 1000, "rendezvous timed out");
@@ -814,6 +826,7 @@ export class DataChannel extends DurableObject<Env> {
         this.closeAttempt(a.gen, 1008, "no frames allowed before pairing");
         return;
       }
+      if (this.earlyGen !== a.gen) return;
       if (this.early.length >= MAX_EARLY_FRAMES || this.earlyBytes + n > MAX_EARLY_BYTES) {
         this.closeAttempt(a.gen, 1008, "too much data before the peer connected");
         return;
@@ -1016,10 +1029,13 @@ export class DataChannel extends DurableObject<Env> {
         // already closing
       }
     }
-    if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
-    this.rendezvousTimer = undefined;
-    this.early = [];
-    this.earlyBytes = 0;
+    if (this.earlyGen === gen) {
+      if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
+      this.rendezvousTimer = undefined;
+      this.early = [];
+      this.earlyBytes = 0;
+      this.earlyGen = 0;
+    }
     if (this.paired?.gen === gen) this.paired = null;
     if (this.accounting?.gen === gen) this.accounting = null;
     return key;
