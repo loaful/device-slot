@@ -14,7 +14,7 @@ Consult this reference **only after a command fails** or when checking/upgrading
 
 **Errors.** Pre-grant and CLI failures return a JSON error envelope; branch on `error.code`:
 - `lease_not_approved` (exit 3): the owner explicitly denied the request (or local caller interrupt cancelled `borrow` before Grant). Stop and ask.
-- `device_code_expired` (exit 3): the invitation expired before Grant (including after Cancel or tab close). Wait for the user to ask to reopen, then start one fresh `borrow` and say it replaces the old link.
+- `device_code_expired` (exit 3): the invitation expired before Grant (including after Cancel or tab close). Wait for the user to ask to reopen, then start one fresh `borrow` and say it replaces the old link. From `borrow claim`, the claim link expired: ask the Provider for a fresh `lend offer` link instead.
 - `approval_binding_failed` / `ticket_invalid` (exit 3): cryptographic verification failed; stop and verify the broker URL and fingerprint with the owner.
 - `lease_pending` (exit 5, retryable): a `borrow --detach` request is not live yet (the owner has not answered, or the path is connecting). Call `borrow wait --request <id>` again; it never cancels the request.
 - `capability_unsupported` (exit 5): no offered device matches the requested platform, kind, rights, or screen (an `info` offer has no screen for `--ui` or `--gui`).
