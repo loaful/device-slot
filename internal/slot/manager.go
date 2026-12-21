@@ -28,6 +28,19 @@ var (
 	}
 )
 
+// IOSCleanupCheck describes one parked iOS slot to verify before clearing
+// cleanup_pending in Manager.Unpark or reconcileBeforeAcquire.
+type IOSCleanupCheck struct {
+	StateDir  string
+	Serial    string
+	DeviceSet string
+	Marker    store.CleanupPendingRecord
+	HasMarker bool
+	RawLease  store.LeaseRecord
+	HasRaw    bool
+	DryRun    bool
+}
+
 // Manager executes local Android and iOS slot operations against injectable
 // ADB, iOS (xcrun), process, and clock dependencies so every test stays hermetic.
 type Manager struct {
@@ -40,6 +53,7 @@ type Manager struct {
 	RevokeScoped       func(ctx context.Context, stateDir string, rec store.LeaseRecord, reason envelope.Code) error
 	VerifyReverseClean func(ctx context.Context, serial string) error
 	VerifyScreenClean  func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error
+	VerifyIOSClean     func(ctx context.Context, check IOSCleanupCheck) error
 }
 
 func (m *Manager) now() time.Time {

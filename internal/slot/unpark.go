@@ -2,11 +2,15 @@ package slot
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
@@ -14,14 +18,16 @@ import (
 
 // UnparkOptions configures Manager.Unpark.
 type UnparkOptions struct {
-	Serial string
-	DryRun bool
+	Serial    string
+	DeviceSet string
+	DryRun    bool
 }
 
 // UnparkResult is returned by `device-slot unpark <slot>`.
 type UnparkResult struct {
 	Slot              string `json:"slot"`
 	Serial            string `json:"serial"`
+	Platform          string `json:"platform,omitempty"`
 	WasParked         bool   `json:"was_parked"`
 	VerifiedClean     bool   `json:"verified_clean"`
 	ClearedMarker     bool   `json:"cleared_marker,omitempty"`
@@ -37,6 +43,87 @@ type unparkSnapshot struct {
 	rawLease         store.LeaseRecord
 	hasScreenJournal bool
 	screenJournals   []store.ScreenJournalRecord
+	wdaJournals      []ios.WDARunnerJournal
+}
+
+func isIOSParked(snap unparkSnapshot, deviceSet string) bool {
+	if snap.hasMarker {
+		if snap.markerRec.Platform == string(PlatformIOS) ||
+			snap.markerRec.Kind == string(KindSimulator) ||
+			snap.markerRec.Reason == store.CleanupReasonWDA {
+			return true
+		}
+	}
+	if snap.hasRaw {
+		if snap.rawLease.Platform == string(PlatformIOS) ||
+			snap.rawLease.Kind == string(KindSimulator) {
+			return true
+		}
+	}
+	if len(snap.wdaJournals) > 0 {
+		return true
+	}
+	return deviceSet != ""
+}
+
+func readWDAJournalsForSerial(stateDir, serial string) ([]ios.WDARunnerJournal, error) {
+	if stateDir == "" {
+		return nil, nil
+	}
+	dir := ios.WDARunnerJournalDir(stateDir)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "read WDA runner journal dir %s: %v", dir, err)
+	}
+	var out []ios.WDARunnerJournal
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		p := filepath.Join(dir, ent.Name())
+		fi, serr := os.Lstat(p)
+		if serr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > 16*1024 {
+			continue
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			continue
+		}
+		var rec ios.WDARunnerJournal
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		if rec.UDID == serial {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
+// hasNewWDAJournal reports whether cur contains any WDA runner journal
+// generation (LeaseID, Fence) that was not present in prev. A journal removed
+// by confirmed orphan reaping during verification is expected and not flagged.
+func hasNewWDAJournal(cur, prev []ios.WDARunnerJournal) bool {
+	if len(cur) == 0 {
+		return false
+	}
+	type key struct {
+		leaseID string
+		fence   uint64
+	}
+	seen := make(map[key]bool, len(prev))
+	for _, r := range prev {
+		seen[key{leaseID: r.LeaseID, fence: r.Fence}] = true
+	}
+	for _, r := range cur {
+		if !seen[key{leaseID: r.LeaseID, fence: r.Fence}] {
+			return true
+		}
+	}
+	return false
 }
 
 func isSlotHeldByLiveLease(rec store.LeaseRecord, hasRaw bool, now time.Time, pidAlive func(int) bool) bool {
@@ -73,6 +160,10 @@ func (m *Manager) readUnparkSnapshot(stateDir, serial string) (unparkSnapshot, e
 	if sjErr != nil {
 		return unparkSnapshot{}, sjErr
 	}
+	wdaRecs, wdaErr := readWDAJournalsForSerial(stateDir, serial)
+	if wdaErr != nil {
+		return unparkSnapshot{}, wdaErr
+	}
 	return unparkSnapshot{
 		hasMarker:        hasMarker,
 		markerRec:        markerRec,
@@ -80,21 +171,90 @@ func (m *Manager) readUnparkSnapshot(stateDir, serial string) (unparkSnapshot, e
 		rawLease:         rawRec,
 		hasScreenJournal: len(sjRecs) > 0,
 		screenJournals:   sjRecs,
+		wdaJournals:      wdaRecs,
 	}, nil
 }
 
-// Unpark verifies via upstream `reverse:list-forward` that zero lingering
-// reverse mappings remain on serial, then clears both the explicit
-// cleanup_pending marker and any dead/parked reverse-bearing lease record
-// under pool.lock while preserving the persisted per-slot fence.
+func (m *Manager) configuredSlotMeta(env RuntimeEnv, serial string) (platform Platform, deviceSet string) {
+	cfgPath := store.ConfigPath(env.Getenv, env.Home)
+	cfgSlots, hasCfg, err := store.LoadConfigSlots(cfgPath)
+	if err != nil || !hasCfg {
+		return "", ""
+	}
+	for _, c := range cfgSlots {
+		if c.Serial != serial {
+			continue
+		}
+		ds := c.DeviceSet
+		if ds != "" {
+			if norm, nerr := ios.NormalizePath(ds, env.Home, env.Cwd, "config.device_set"); nerr == nil {
+				ds = norm
+			}
+		}
+		return Platform(c.Platform), ds
+	}
+	return "", ""
+}
+
+func (m *Manager) isAutodiscoveredIOSSlot(ctx context.Context, env RuntimeEnv, serial, deviceSet string) (bool, string) {
+	if m.IOS == nil {
+		return false, ""
+	}
+	xcrunPath, err := m.IOS.FindXcrun(env.Getenv)
+	if err != nil {
+		return false, ""
+	}
+	devSet := deviceSet
+	if devSet == "" {
+		devSet, _ = ios.ResolveDeviceSet("", env.Getenv, env.Home, env.Cwd)
+	}
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if sims, serr := m.IOS.ListSimulators(vctx, xcrunPath, devSet); serr == nil {
+		if sim, ok := sims[serial]; ok {
+			if sim.DeviceSet != "" {
+				return true, sim.DeviceSet
+			}
+			return true, devSet
+		}
+	}
+	if phys, perr := m.IOS.ListPhysicalDevices(vctx, xcrunPath); perr == nil {
+		if _, ok := phys[serial]; ok {
+			return true, ""
+		}
+		for _, p := range phys {
+			if p.UDID == serial {
+				return true, ""
+			}
+		}
+	}
+	return false, ""
+}
+
+// Unpark verifies device-side cleanup on a parked Android or iOS slot, then
+// clears both the explicit cleanup_pending marker and any dead/parked lease
+// record under pool.lock while preserving the persisted per-slot fence.
+//
+// For Android slots, it verifies via upstream `reverse:list-forward` and
+// scrcpy screen journal checks. For iOS slots, it routes to VerifyIOSClean
+// (WDA orphan journal verification/reap and simulator shutdown confirmation)
+// without ever contacting ADB.
 //
 // Like auto-reconciliation, Unpark refuses to clear a live lease (or any
 // marker while a live holder owns the slot) and re-verifies the pre-check
-// snapshot under pool.lock so a marker written after verifyReverseClean ran is
+// snapshot under pool.lock so a marker written while verification ran is
 // never cleared.
 func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions) (UnparkResult, error) {
 	if why := sanitize.Check(sanitize.ID, opts.Serial); why != "" {
 		return UnparkResult{}, envelope.New(envelope.CodeInvalidInput, "slot %q %s", opts.Serial, why)
+	}
+	deviceSet := ""
+	if opts.DeviceSet != "" {
+		var err error
+		deviceSet, err = ios.NormalizePath(opts.DeviceSet, env.Home, env.Cwd, "--device-set")
+		if err != nil {
+			return UnparkResult{}, err
+		}
 	}
 
 	// Step 1: capture pre-verify snapshot under LOCK_SH (read-only) and refuse
@@ -121,24 +281,75 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 				return UnparkResult{}, errSlotLiveDuringUnpark(opts.Serial, preSnap.rawLease)
 			}
 		}
+		for _, wj := range preSnap.wdaJournals {
+			if wj.LeaseID != preSnap.rawLease.LeaseID || wj.Fence != preSnap.rawLease.Fence {
+				return UnparkResult{}, errSlotLiveDuringUnpark(opts.Serial, preSnap.rawLease)
+			}
+		}
 		// Healthy unparked live lease: return an idempotent no-op BEFORE any
 		// device-side verification/cleanup so an active screen session is never disturbed.
 		return UnparkResult{
 			Slot:          opts.Serial,
 			Serial:        opts.Serial,
+			Platform:      preSnap.rawLease.Platform,
 			VerifiedClean: true,
 			DryRun:        opts.DryRun,
 		}, nil
 	}
 
-	// Step 2: run upstream reverse and screen cleanup verification outside
-	// pool.lock so ADB I/O never blocks other slots. In --dry-run mode, screen
-	// verification is strictly read-only (zero kill, zero rm on device).
-	if err := m.verifyReverseClean(ctx, opts.Serial); err != nil {
-		return UnparkResult{}, err
+	cfgPlat, cfgDeviceSet := m.configuredSlotMeta(env, opts.Serial)
+	if deviceSet == "" {
+		deviceSet = cfgDeviceSet
 	}
-	if err := m.verifyScreenClean(ctx, opts.Serial, preSnap.screenJournals, opts.DryRun); err != nil {
-		return UnparkResult{}, err
+	iosSlot := isIOSParked(preSnap, deviceSet) || cfgPlat == PlatformIOS
+
+	// Step 2: run platform-appropriate cleanup verification outside pool.lock
+	// so device I/O never blocks other slots. In --dry-run mode, verification
+	// is strictly read-only (zero kills, zero simulator shutdowns, zero rm).
+	if iosSlot {
+		check := IOSCleanupCheck{
+			StateDir:  env.StateDir,
+			Serial:    opts.Serial,
+			DeviceSet: deviceSet,
+			Marker:    preSnap.markerRec,
+			HasMarker: preSnap.hasMarker,
+			RawLease:  preSnap.rawLease,
+			HasRaw:    preSnap.hasRaw,
+			DryRun:    opts.DryRun,
+		}
+		if err := m.verifyIOSClean(ctx, check); err != nil {
+			return UnparkResult{}, err
+		}
+	} else {
+		revErr := m.verifyReverseClean(ctx, opts.Serial)
+		if revErr != nil {
+			// For an unparked autodiscovered iOS slot (e.g. idempotent repeat
+			// `unpark <udid>` after the marker was cleared), route to iOS
+			// verification when xcrun recognizes the serial.
+			if !preSnap.hasMarker && !preSnap.hasRaw && !preSnap.hasScreenJournal && m.VerifyIOSClean != nil {
+				if isIOS, foundSet := m.isAutodiscoveredIOSSlot(ctx, env, opts.Serial, deviceSet); isIOS {
+					iosSlot = true
+					check := IOSCleanupCheck{
+						StateDir:  env.StateDir,
+						Serial:    opts.Serial,
+						DeviceSet: foundSet,
+						DryRun:    opts.DryRun,
+					}
+					if err := m.verifyIOSClean(ctx, check); err != nil {
+						return UnparkResult{}, err
+					}
+					revErr = nil
+				}
+			}
+			if revErr != nil {
+				return UnparkResult{}, revErr
+			}
+		}
+		if !iosSlot {
+			if err := m.verifyScreenClean(ctx, opts.Serial, preSnap.screenJournals, opts.DryRun); err != nil {
+				return UnparkResult{}, err
+			}
+		}
 	}
 
 	res := UnparkResult{
@@ -147,9 +358,12 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 		VerifiedClean: true,
 		DryRun:        opts.DryRun,
 	}
+	if iosSlot {
+		res.Platform = string(PlatformIOS)
+	}
 
 	// Step 3: re-read under lock and verify neither a live holder nor a newer
-	// parking event appeared while verifyReverseClean ran.
+	// parking event appeared while verification ran.
 	var lh *lock.Handle
 	if opts.DryRun {
 		lh, err = lock.AcquireIfExists(ctx, env.StateDir, m.lockTimeout())
@@ -184,7 +398,8 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 		curSnap.rawLease.LeaseID != preSnap.rawLease.LeaseID ||
 		curSnap.rawLease.Fence != preSnap.rawLease.Fence)
 	sjChanged := !screenJournalsEqual(curSnap.screenJournals, preSnap.screenJournals)
-	if markerChanged || rawChanged || sjChanged {
+	wdaChanged := hasNewWDAJournal(curSnap.wdaJournals, preSnap.wdaJournals)
+	if markerChanged || rawChanged || sjChanged || wdaChanged {
 		return UnparkResult{}, envelope.New(
 			envelope.CodeCleanupPending,
 			"cleanup_pending state for slot %s changed while verification was running; retry unpark",
@@ -193,11 +408,12 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 	}
 
 	clearLease := curSnap.hasRaw && (curSnap.rawLease.CleanupPending || store.HasPendingReverseCleanup(curSnap.rawLease))
+	hadWDAJournal := len(preSnap.wdaJournals) > 0
 
 	if opts.DryRun {
 		res.ClearedMarker = curSnap.hasMarker
 		res.ClearedStaleLease = clearLease
-		res.WasParked = res.ClearedMarker || res.ClearedStaleLease || preSnap.hasScreenJournal
+		res.WasParked = res.ClearedMarker || res.ClearedStaleLease || preSnap.hasScreenJournal || hadWDAJournal
 		res.Changed = res.WasParked
 		return res, nil
 	}
@@ -226,7 +442,7 @@ func (m *Manager) Unpark(ctx context.Context, env RuntimeEnv, opts UnparkOptions
 		res.ClearedStaleLease = true
 	}
 
-	res.WasParked = res.ClearedMarker || res.ClearedStaleLease || preSnap.hasScreenJournal
+	res.WasParked = res.ClearedMarker || res.ClearedStaleLease || preSnap.hasScreenJournal || hadWDAJournal
 	res.Changed = res.WasParked
 	return res, nil
 }

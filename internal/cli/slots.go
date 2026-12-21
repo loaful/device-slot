@@ -10,6 +10,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/ioshost"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
@@ -176,23 +177,26 @@ func slotVerbs(program string) []*registry.Verb {
 		},
 		{
 			Path:       []string{"unpark"},
-			Summary:    "verify zero lingering adb reverse mappings on a parked Android slot and clear cleanup_pending",
+			Summary:    "verify cleanup on a parked Android or iOS slot and clear cleanup_pending",
 			Mutating:   true,
 			Idempotent: true,
 			Args: []registry.Arg{
-				{Name: "slot", Kind: sanitize.ID, Required: true, Help: "parked Android slot serial to verify and unpark"},
+				{Name: "slot", Kind: sanitize.ID, Required: true, Help: "parked Android serial or iOS UDID/identifier to verify and unpark"},
 			},
 			Flags: []registry.Flag{
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "verify reverse cleanup and preview unpark without mutating state"},
+				{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory for verifying a parked iOS simulator"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "verify cleanup and preview unpark without mutating state"},
 			},
 			Guardrails: []string{
-				"verifies zero remaining adb reverse mappings via upstream reverse:list-forward before clearing cleanup_pending",
-				"clears both the cleanup_pending marker and any dead reverse-bearing lease record under pool.lock while preserving the persisted per-slot fence",
-				"fails closed with cleanup_pending if reverse mappings remain or the device cannot be reached",
+				"Android: verifies zero remaining adb reverse mappings via upstream reverse:list-forward and reconciles scrcpy journals before clearing cleanup_pending",
+				"iOS: reaps orphaned WDA runner journals and confirms or completes simulator shutdown without touching ADB (--dry-run performs zero kills or shutdowns)",
+				"clears both the cleanup_pending marker and any dead parked lease record under pool.lock while preserving the persisted per-slot fence",
+				"fails closed with cleanup_pending if cleanup cannot be confirmed or the device cannot be reached",
 			},
 			Examples: []string{
 				program + " unpark USB0001",
 				program + " unpark USB0001 --dry-run",
+				program + " unpark 589C0CBE-9DBE-4537-8961-C899FAAAF66C --dry-run",
 			},
 			Run:  runUnpark,
 			Text: textUnpark,
@@ -327,6 +331,43 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 				dialer = adbbridge.DefaultUpstreamDialer(adbPort)
 			}
 			return screen.VerifyDeviceScreenEntries(ctx, dialer, serial, entries, dryRun)
+		},
+		VerifyIOSClean: func(ctx context.Context, check slot.IOSCleanupCheck) error {
+			kind := check.Marker.Kind
+			if kind == "" && check.HasRaw {
+				kind = check.RawLease.Kind
+			}
+			deviceSet := check.DeviceSet
+			if deviceSet == "" && check.HasRaw {
+				deviceSet = check.RawLease.DeviceSet
+			}
+			wdaOnly := false
+			if check.HasMarker {
+				wdaOnly = check.Marker.Reason == store.CleanupReasonWDA
+			} else if check.HasRaw && check.RawLease.CleanupPending {
+				wdaOnly = strings.HasPrefix(check.RawLease.CleanupDetail, store.WDACleanupDetailPrefix)
+			}
+			parked := check.HasMarker || (check.HasRaw && check.RawLease.CleanupPending)
+			needsSimShutdown := kind == string(slot.KindSimulator) && parked && !wdaOnly
+			var iosOps ios.Ops
+			if ops, ok := iosClient.(ios.Ops); ok {
+				iosOps = ops
+			}
+			return ioshost.VerifyCleanup(ctx, ioshost.CleanupVerifyRequest{
+				Client:                iosClient,
+				Ops:                   iosOps,
+				Getenv:                env.Getenv,
+				Environ:               env.Environ(),
+				Home:                  env.Home,
+				Cwd:                   env.Cwd,
+				PIDAlive:              procInspector.Alive,
+				StateDir:              check.StateDir,
+				Serial:                check.Serial,
+				Kind:                  kind,
+				DeviceSet:             deviceSet,
+				NeedsSimShutdownCheck: needsSimShutdown,
+				DryRun:                check.DryRun,
+			})
 		},
 	}
 	rt := slot.RuntimeEnv{
@@ -646,8 +687,9 @@ func runUnpark(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 	res, err := mgr.Unpark(context.Background(), rt, slot.UnparkOptions{
-		Serial: in.Arg("slot"),
-		DryRun: in.Bool("dry-run"),
+		Serial:    in.Arg("slot"),
+		DeviceSet: in.Str("device-set"),
+		DryRun:    in.Bool("dry-run"),
 	})
 	if err != nil {
 		return registry.Result{}, err
@@ -657,6 +699,18 @@ func runUnpark(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 func textUnpark(d any) string {
 	res := d.(slot.UnparkResult)
+	if res.Platform == string(slot.PlatformIOS) {
+		if res.DryRun {
+			if res.WasParked {
+				return fmt.Sprintf("dry-run unpark %s: iOS cleanup clean, would clear cleanup_pending", res.Serial)
+			}
+			return fmt.Sprintf("dry-run unpark %s: iOS cleanup clean, slot is not parked", res.Serial)
+		}
+		if res.Changed {
+			return fmt.Sprintf("unparked %s (iOS cleanup verified clean)", res.Serial)
+		}
+		return fmt.Sprintf("%s is not parked (iOS cleanup verified clean)", res.Serial)
+	}
 	if res.DryRun {
 		if res.WasParked {
 			return fmt.Sprintf("dry-run unpark %s: reverse clean, would clear cleanup_pending", res.Serial)

@@ -49,9 +49,10 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--dry-run`: preview release without mutating state
 - `device-slot doctor [--device-set <path>]` — inspect local adb and xcrun discovery, config validity, active leases, fences, and stale socket directories (read-only)
   - `--device-set`: CoreSimulator device set directory to inspect
-- `device-slot unpark <slot> [--dry-run]` — verify zero lingering adb reverse mappings on a parked Android slot and clear cleanup_pending (mutating, --dry-run)
-  - `<slot>` (id): parked Android slot serial to verify and unpark
-  - `--dry-run`: verify reverse cleanup and preview unpark without mutating state
+- `device-slot unpark <slot> [--device-set <path>] [--dry-run]` — verify cleanup on a parked Android or iOS slot and clear cleanup_pending (mutating, --dry-run)
+  - `<slot>` (id): parked Android serial or iOS UDID/identifier to verify and unpark
+  - `--device-set`: CoreSimulator device set directory for verifying a parked iOS simulator
+  - `--dry-run`: verify cleanup and preview unpark without mutating state
 - `device-slot exec [--platform <platform>] [--phone] [--fold] [--tablet] [--emulator] [--simulator] [--physical] [--serial <id>] [--slot <id>] [--device-set <path>] [--profile <profile>] [--scoped] [--enrolled-pkg <packages>] [--chrome-devtools] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--dry-run] -- <cmd...>` — acquire a dedicated one-shot lease, run a command with lease env injected into that child only, and release on exit (mutating, --dry-run)
   - `--platform`: select a slot platform: android or ios
   - `--phone`: select a phone role slot
