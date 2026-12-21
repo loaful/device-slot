@@ -313,30 +313,45 @@ func TestLendOfferStopExpiryAndStaleFence(t *testing.T) {
 }
 
 // TestLendOfferCrashLeavesARecoveryRecord witnesses spec §9.12: after SIGKILL
-// of an offered worker, the next mutating slot operation removes the record,
-// keeps the fence, and appends `lend_reaped` and a `worker_lost` history.
+// of an offered or an active worker, the next mutating slot operation removes
+// the record, keeps the fence, and appends `lend_reaped` and a `worker_lost`
+// history.
 func TestLendOfferCrashLeavesARecoveryRecord(t *testing.T) {
-	s := newOfferSandbox(t)
-	d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
-	rec, _ := s.lease(t, "USB-OFFER-1")
-	_ = syscall.Kill(*rec.PID, syscall.SIGKILL)
-	waitFor(t, 3*time.Second, func() bool { return !pidAlive(*rec.PID) })
-	if c := s.run(t, nil, "--json", "release", "USB-OFFER-1", "--owner", "someone-else"); c.code != 0 {
-		t.Fatalf("release: %s %s", c.stdout, c.stderr)
-	}
-	if _, ok := s.lease(t, "USB-OFFER-1"); ok {
-		t.Fatal("the dead worker's lease survived a mutating slot operation")
-	}
-	if f, _ := store.ReadFence(s.stateDir, "USB-OFFER-1"); float64(f) != d["fence"] {
-		t.Fatalf("fence = %d", f)
-	}
-	audit, _ := os.ReadFile(store.AuditLogPath(s.stateDir))
-	if !strings.Contains(string(audit), `"event":"lend_reaped"`) {
-		t.Fatal("no lend_reaped audit")
-	}
-	hist, _ := lend.ReadRecentHistory(s.stateDir, 5)
-	if len(hist) == 0 || hist[0].Cause != lend.CauseWorkerLost || hist[0].LeaseID != d["lease_id"] {
-		t.Fatalf("history = %+v", hist)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, phase := range []string{store.LendPhaseOffered, store.LendPhaseActive} {
+		t.Run(phase, func(t *testing.T) {
+			s := newOfferSandbox(t)
+			d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+			if phase == store.LendPhaseActive {
+				if _, err := claimOffer(t, ctx, d["claim_url"].(string), s.broker); err != nil {
+					t.Fatalf("claim: %v", err)
+				}
+			}
+			rec, _ := s.lease(t, "USB-OFFER-1")
+			if rec.Lend == nil || rec.Lend.Phase != phase || rec.PID == nil {
+				t.Fatalf("lease before the kill = %+v", rec)
+			}
+			_ = syscall.Kill(*rec.PID, syscall.SIGKILL)
+			waitFor(t, 3*time.Second, func() bool { return !pidAlive(*rec.PID) })
+			if c := s.run(t, nil, "--json", "release", "USB-OFFER-1", "--owner", "someone-else"); c.code != 0 {
+				t.Fatalf("release: %s %s", c.stdout, c.stderr)
+			}
+			if _, ok := s.lease(t, "USB-OFFER-1"); ok {
+				t.Fatal("the dead worker's lease survived a mutating slot operation")
+			}
+			if f, _ := store.ReadFence(s.stateDir, "USB-OFFER-1"); float64(f) != d["fence"] {
+				t.Fatalf("fence = %d", f)
+			}
+			audit, _ := os.ReadFile(store.AuditLogPath(s.stateDir))
+			if !strings.Contains(string(audit), `"event":"lend_reaped"`) {
+				t.Fatal("no lend_reaped audit")
+			}
+			hist, _ := lend.ReadRecentHistory(s.stateDir, 5)
+			if len(hist) == 0 || hist[0].Cause != lend.CauseWorkerLost || hist[0].LeaseID != d["lease_id"] {
+				t.Fatalf("history = %+v", hist)
+			}
+		})
 	}
 }
 

@@ -207,8 +207,8 @@ func TestBorrowClaimEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
+			stderr := &lockedBuffer{}
+			cmd.Stderr = stderr
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -390,4 +390,23 @@ func TestBorrowClaimDryRunText(t *testing.T) {
 	if code != 0 || !strings.Contains(out.String(), "dry-run borrow claim: android emulator rights=interact") || strings.Contains(out.String(), link) {
 		t.Fatalf("exit %d: %q", code, out.String())
 	}
+}
+
+// lockedBuffer is a bytes.Buffer a test can read while os/exec's copy
+// goroutine still writes a live child's output into it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
