@@ -294,6 +294,16 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ui`: open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold
   - `--no-open`: with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser
   - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
+- `device-slot borrow claim [--gui] [--ui] [--no-open] [--hold] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--dry-run] -- <cmd...>` — claim a device a Provider pre-authorized with `lend offer`: read its claim link on stdin and run one command or hold the session (mutating, --dry-run)
+  - `--gui`: applet path (the /open claim button): no terminal; open the screen WebUI and report a pre-network failure in a native dialog
+  - `--ui`: open the loopback screen WebUI (connecting, then live) and hold the session; implies --hold
+  - `--no-open`: with --ui: print the single-use screen_ui_url instead of opening the default browser
+  - `--hold`: task mode: print lease endpoints after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
+  - `--transport`: data-plane path mode: auto, direct, or relay (default: this Mac's lend setup transport, auto when unset)
+  - `--direct-timeout`: budget for direct ICE/QUIC setup before auto fallback or direct failure (1s..30s, default 5s)
+  - `--stun`: local STUN server URI (stun:host[:port]) for bounded srflx gathering; never sent to or accepted from peer
+  - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
+  - `--dry-run`: read and check the link (grammar, clock, trusted broker) and print its terms without contacting the broker
 - `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
   - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)
   - `--dry-run`: check whether the named borrow --hold control socket exists without releasing

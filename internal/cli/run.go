@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,6 +80,11 @@ type Process struct {
 	ScreenInitialHelloTimeout  time.Duration
 	RequiredScreenReadyTimeout time.Duration
 
+	// BrokerHTTPClient optionally overrides the HTTP client `borrow claim`
+	// dials the broker with, so Go tests can observe that a refused link
+	// makes zero DNS lookups or dials. Main never sets it.
+	BrokerHTTPClient *http.Client
+
 	// detach, when set, marks this Execute as a detached worker's verb run
 	// (set only by runDetachedWorker; spec §4.7).
 	detach *detachHandoff
@@ -100,6 +106,7 @@ type cliServices struct {
 	nowMono                    func() time.Duration
 	directProvider             lend.DirectProvider
 	upstreamDialer             adbbridge.UpstreamDialer
+	brokerHTTPClient           *http.Client
 	lendUIUnattendedPicker     *lendui.UnattendedPickerPolicy
 	lendUILongPollMaxWait      time.Duration
 	wdaFetch                   *upgrade.WDAFetchConfig
@@ -298,7 +305,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock, detach: p.detach},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock, detach: p.detach, brokerHTTPClient: p.BrokerHTTPClient},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if p.detach != nil && err != nil {

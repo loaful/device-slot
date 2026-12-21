@@ -37,6 +37,7 @@ const (
 // approverScript is the click-to-lend macOS applet source. LaunchServices hands
 // it a device-slot:// link:
 //   - v2 device-slot://lend?... pipes the URL on stdin to `<cli> lend accept --gui` (never argv)
+//   - device-slot://claim#... pipes the URL on stdin to `<cli> borrow claim --gui` (never argv)
 //   - opening the applet directly (`on run` from Finder) runs `<cli> lend status --open --gui`
 //
 // In every path the CLI path and state root are read from the bundle's own
@@ -76,7 +77,10 @@ end baseEnv
 
 on approveLink(theURL, bundlePath)
 	if theURL contains linefeed or theURL contains return then return "refused"
-	if not (theURL starts with "device-slot://lend?") then return "refused"
+	set verbArgs to missing value
+	if theURL starts with "device-slot://lend?" then set verbArgs to {"lend", "accept", "--gui"}
+	if theURL starts with "device-slot://claim#" then set verbArgs to {"borrow", "claim", "--gui"}
+	if verbArgs is missing value then return "refused"
 	set loaded to loadConfig(bundlePath)
 	if class of loaded is not list then return loaded
 	set cli to item 1 of loaded
@@ -87,7 +91,7 @@ on approveLink(theURL, bundlePath)
 	(task's setExecutableURL:(current application's NSURL's fileURLWithPath:cli))
 	(task's setEnvironment:env)
 	set inPipe to current application's NSPipe's pipe()
-	(task's setArguments:{"lend", "accept", "--gui"})
+	(task's setArguments:verbArgs)
 	(task's setStandardInput:inPipe)
 	set {started, launchErr} to (task's launchAndReturnError:(reference))
 	if not (started as boolean) then return "launch-failed"

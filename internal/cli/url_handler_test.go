@@ -270,11 +270,13 @@ func TestURLHandlerViaLendSetup(t *testing.T) {
 		t.Fatalf("binding file %s (%v)", raw, err)
 	}
 	script, _ := os.ReadFile(filepath.Join(bundle, "Contents/Resources/Scripts/main.scpt"))
-	if !bytes.Contains(script, []byte(`setArguments:{"lend", "accept", "--gui"}`)) ||
+	if !bytes.Contains(script, []byte(`starts with "device-slot://lend?" then set verbArgs to {"lend", "accept", "--gui"}`)) ||
+		!bytes.Contains(script, []byte(`starts with "device-slot://claim#" then set verbArgs to {"borrow", "claim", "--gui"}`)) ||
+		!bytes.Contains(script, []byte(`setArguments:verbArgs`)) ||
 		bytes.Contains(script, []byte(`device-slot://approve`)) ||
 		bytes.Contains(script, []byte(`"provider"`)) ||
 		bytes.Contains(script, []byte("do shell script")) {
-		t.Fatalf("applet source must route only v2 lend via stdin:\n%s", script)
+		t.Fatalf("applet source must route only v2 lend and claim links via stdin:\n%s", script)
 	}
 	if left := stagingLeft(t, appDir); len(left) != 0 {
 		t.Fatalf("staging left behind: %v", left)

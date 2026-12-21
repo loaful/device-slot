@@ -119,6 +119,7 @@ func borrowVerbs(program string) []*registry.Verb {
 			Run:  runBorrow,
 			Text: textBorrowPreview,
 		},
+		borrowClaimVerb(program),
 		{
 			Path:       []string{"borrow", "release"},
 			Summary:    "release an active `borrow --hold` task session by explicit lease id",
