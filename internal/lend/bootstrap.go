@@ -125,11 +125,11 @@ func verifyPinnedEd25519Cert(rawCerts [][]byte, expectedPub ed25519.PublicKey) e
 	return nil
 }
 
-func verifyPinnedConnectionState(cs tls.ConnectionState, expectedPub ed25519.PublicKey) error {
+func verifyPinnedConnectionState(cs tls.ConnectionState, alpn string, expectedPub ed25519.PublicKey) error {
 	if cs.Version != tls.VersionTLS13 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend bootstrap requires TLS 1.3")
 	}
-	if cs.NegotiatedProtocol != LendALPN {
+	if cs.NegotiatedProtocol != alpn {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend bootstrap ALPN mismatch %q", cs.NegotiatedProtocol)
 	}
 	if cs.DidResume {
@@ -149,18 +149,25 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
 // with exact ALPN device-slot-lend/7, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
-	if len(expectedRecipientPub) != ed25519.PublicKeySize {
-		return nil, envelope.New(envelope.CodeInvalidInput, "caller TLS server requires 32-byte recipient key pin P")
+	return pinnedServerTLSConfig(LendALPN, callerPriv, expectedRecipientPub, now)
+}
+
+// pinnedServerTLSConfig is the TLS 1.3 server side of a mutually pinned
+// bootstrap under exactly alpn: it presents a self-signed cert for priv and
+// requires the client's exact key expectedClientPub.
+func pinnedServerTLSConfig(alpn string, priv ed25519.PrivateKey, expectedClientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
+	if len(expectedClientPub) != ed25519.PublicKeySize {
+		return nil, envelope.New(envelope.CodeInvalidInput, "bootstrap TLS server requires a 32-byte client key pin")
 	}
-	pin := append(ed25519.PublicKey(nil), expectedRecipientPub...)
-	cert, err := selfSignedEd25519Cert(callerPriv, true, now)
+	pin := append(ed25519.PublicKey(nil), expectedClientPub...)
+	cert, err := selfSignedEd25519Cert(priv, true, now)
 	if err != nil {
 		return nil, err
 	}
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		NextProtos:             []string{LendALPN},
+		NextProtos:             []string{alpn},
 		SessionTicketsDisabled: true,
 		ClientAuth:             tls.RequireAnyClientCert,
 		Certificates:           []tls.Certificate{cert},
@@ -168,7 +175,7 @@ func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub e
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyPinnedConnectionState(cs, pin)
+			return verifyPinnedConnectionState(cs, alpn, pin)
 		},
 	}, nil
 }
@@ -178,18 +185,25 @@ func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub e
 // server key C, with exact ALPN device-slot-lend/7, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
-	if len(expectedCallerPub) != ed25519.PublicKeySize {
-		return nil, envelope.New(envelope.CodeInvalidInput, "provider TLS client requires 32-byte caller key pin C")
+	return pinnedClientTLSConfig(LendALPN, recipientPriv, expectedCallerPub, now)
+}
+
+// pinnedClientTLSConfig is the TLS 1.3 client side of a mutually pinned
+// bootstrap under exactly alpn: it presents a self-signed cert for priv and
+// pins the server's exact key expectedServerPub.
+func pinnedClientTLSConfig(alpn string, priv ed25519.PrivateKey, expectedServerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
+	if len(expectedServerPub) != ed25519.PublicKeySize {
+		return nil, envelope.New(envelope.CodeInvalidInput, "bootstrap TLS client requires a 32-byte server key pin")
 	}
-	pin := append(ed25519.PublicKey(nil), expectedCallerPub...)
-	cert, err := selfSignedEd25519Cert(recipientPriv, false, now)
+	pin := append(ed25519.PublicKey(nil), expectedServerPub...)
+	cert, err := selfSignedEd25519Cert(priv, false, now)
 	if err != nil {
 		return nil, err
 	}
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		MaxVersion:         tls.VersionTLS13,
-		NextProtos:         []string{LendALPN},
+		NextProtos:         []string{alpn},
 		ClientSessionCache: nil,
 		Certificates:       []tls.Certificate{cert},
 		// Go's crypto/tls requires InsecureSkipVerify=true solely to disable
@@ -201,7 +215,7 @@ func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyPinnedConnectionState(cs, pin)
+			return verifyPinnedConnectionState(cs, alpn, pin)
 		},
 	}, nil
 }
@@ -612,6 +626,38 @@ func RunProviderBootstrapWithSignaling(
 	if err != nil {
 		return nil, err
 	}
+	res, err := runProviderDecision(ctx, tlsConn, inv.RID, PurposeLend, opts, decision,
+		func() error { return ValidateProviderClock(inv.ExpiresAtUnix, opts.now()) },
+		func(g *Grant) error { return VerifyGrant(g, req, opts.now()) },
+		time.Unix(inv.ExpiresAtUnix, 0).UTC().Add(ProviderClockSkew),
+		stopCtxWatch,
+	)
+	if err != nil {
+		return nil, err
+	}
+	keepOpen = true
+	return res, nil
+}
+
+// runProviderDecision carries out the owner's decision on a verified request
+// over the open bootstrap tlsConn, for either bootstrap purpose: it writes a
+// closed-enum Deny, or sends the Grant (after checkOffer and verify) and waits
+// for a timely digest-matching Accept bounded by AcceptTimeout, acceptCap, the
+// signed lease deadline, and ctx, rolling back on every failure. On success
+// it stops the pre-Grant watcher via stopCtxWatch and returns the still-open
+// signaling connection; the caller then owns tlsConn through the result.
+func runProviderDecision(
+	ctx context.Context,
+	tlsConn *tls.Conn,
+	rid string,
+	purpose BootstrapPurpose,
+	opts ProviderBootstrapOptions,
+	decision ProviderDecision,
+	checkOffer func() error,
+	verify func(*Grant) error,
+	acceptCap time.Time,
+	stopCtxWatch func(),
+) (*BootstrapResult, error) {
 	rollback := func() { runRollbackFn(decision.OnRollback) }
 
 	if decision.Deny && decision.Grant != nil {
@@ -645,7 +691,7 @@ func RunProviderBootstrapWithSignaling(
 		deny := Deny{
 			Type:    msgTypeDeny,
 			Version: ProtocolVersion,
-			RID:     inv.RID,
+			RID:     rid,
 			Code:    wireCode,
 			Reason:  wireReason,
 		}
@@ -669,7 +715,7 @@ func RunProviderBootstrapWithSignaling(
 
 	// Re-check offer clock bounds, issuance-anchored lease deadline, and
 	// sanity-check our own Grant against Request before transmitting Grant.
-	if err := ValidateProviderClock(inv.ExpiresAtUnix, opts.now()); err != nil {
+	if err := checkOffer(); err != nil {
 		rollback()
 		return nil, err
 	}
@@ -679,7 +725,7 @@ func RunProviderBootstrapWithSignaling(
 			return nil, err
 		}
 	}
-	if err := VerifyGrant(decision.Grant, req, opts.now()); err != nil {
+	if err := verify(decision.Grant); err != nil {
 		rollback()
 		return nil, err
 	}
@@ -697,9 +743,8 @@ func RunProviderBootstrapWithSignaling(
 	// deadline, the signed lease deadline, and ctx (S3-2).
 	acceptStart := opts.now()
 	acceptWallDeadline := acceptStart.Add(opts.acceptTimeout())
-	offerSkewDeadline := time.Unix(inv.ExpiresAtUnix, 0).UTC().Add(ProviderClockSkew)
-	if offerSkewDeadline.Before(acceptWallDeadline) {
-		acceptWallDeadline = offerSkewDeadline
+	if acceptCap.Before(acceptWallDeadline) {
+		acceptWallDeadline = acceptCap
 	}
 	leaseDeadline := time.Unix(decision.Grant.Ticket.ExpiresAtUnix, 0).UTC()
 	boundedByLease := false
@@ -795,7 +840,7 @@ func RunProviderBootstrapWithSignaling(
 		rollback()
 		return nil, err
 	}
-	if acc.Type != msgTypeAccept || acc.Version != ProtocolVersion || acc.RID != inv.RID ||
+	if acc.Type != msgTypeAccept || acc.Version != ProtocolVersion || acc.RID != rid ||
 		subtle.ConstantTimeCompare(acc.GrantDigest, decision.Grant.Ticket.GrantDigest) != 1 {
 		rollback()
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller Accept digest or binding mismatch; lease rolled back")
@@ -804,11 +849,10 @@ func RunProviderBootstrapWithSignaling(
 	// handing the still-open TLS 1.3 connection to post-Accept signaling.
 	stopCtxWatch()
 	_ = tlsConn.SetDeadline(time.Time{})
-	keepOpen = true
 	return &BootstrapResult{
 		Grant:     decision.Grant,
-		Token:     newGrantedPath("host", decision.Grant),
-		Signaling: newSignalingConn(inv.RID, tlsConn, nil),
+		Token:     newGrantedPath("host", decision.Grant, purpose),
+		Signaling: newSignalingConn(rid, tlsConn, nil),
 	}, nil
 }
 
@@ -1318,7 +1362,7 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		keepOpen = true
 		return &BootstrapResult{
 			Grant:     &g,
-			Token:     newGrantedPath("caller", &g),
+			Token:     newGrantedPath("caller", &g, PurposeLend),
 			Signaling: newSignalingConn(o.Secret.RID, tlsConn, connCleanup),
 		}, true, nil
 

@@ -1042,6 +1042,13 @@ func serveGrantedHostSession(
 	tk := granted.grant.Ticket
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
+	// callerSigPub, when set, is required as CallerSig on every data-lane
+	// carrier: on claim sessions (the authenticated bootstrap purpose) it is
+	// the ticket's CallerIDPub.
+	callerSigPub := HostCallerSigPub(bootResIn)
+	if callerSigPub == nil && tk.Executor == "share" {
+		callerSigPub = expectedCallerPub
+	}
 
 	var (
 		bootPhaseMu  sync.Mutex
@@ -1336,8 +1343,8 @@ func serveGrantedHostSession(
 				CtlCheckDeadline: ctlDL.Check,
 				Route:            granted.grant.DataRouteID,
 			}
-			if tk.Executor == "share" {
-				recAuth.ExpectedCallerEd25519 = expectedCallerPub
+			if callerSigPub != nil {
+				recAuth.ExpectedCallerEd25519 = callerSigPub
 			}
 			ladder := func(guard func(tunnel.PathKind, uint64, uint64) error) tunnel.RelayRecovery {
 				a := recAuth
@@ -1437,8 +1444,8 @@ func serveGrantedHostSession(
 				CheckFence:    gateFenceCheck,
 				Route:         granted.grant.DataRouteID,
 			}
-			if tk.Executor == "share" {
-				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
+			if callerSigPub != nil {
+				hostAuth.ExpectedCallerEd25519 = callerSigPub
 			}
 			var serveErr error
 			host, serveErr = session.AttachHost(hostTr, gate)

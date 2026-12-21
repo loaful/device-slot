@@ -1205,9 +1205,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		CtlCheckDeadline:   ctlDL.Check,
 		Route:              grant.DataRouteID,
 	}
-	if tk.Executor == "share" {
-		callerAuth.Ed25519Priv = sec.CallerPriv
-	}
+	// Callers always sign CallerSig with C; a Direction 2 host ignores it,
+	// a claim host requires it.
+	callerAuth.Ed25519Priv = sec.CallerPriv
 	var (
 		remoteSess    borrowRemoteSession
 		adbRemoteSess *adbcap.RemoteSession

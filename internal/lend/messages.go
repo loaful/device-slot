@@ -393,7 +393,13 @@ type Request struct {
 
 // Validate checks every structural invariant of Request.
 func (r Request) Validate() error {
-	if r.Type != msgTypeRequest {
+	return r.validate(msgTypeRequest)
+}
+
+// validate checks every structural invariant of Request carried under
+// message type wantType (a lend request, or the Request inside a claim).
+func (r Request) validate(wantType string) error {
+	if r.Type != wantType {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "expected lend request message")
 	}
 	if r.Version != ProtocolVersion {
@@ -481,7 +487,11 @@ func (r Request) ValidateAgainstInvitation(inv Invitation, now time.Time) error 
 // CanonicalRequestHash returns the versioned deterministic SHA-256 commitment
 // over every field of Request.
 func CanonicalRequestHash(req Request) ([]byte, error) {
-	if err := req.Validate(); err != nil {
+	return canonicalRequestHash(req, msgTypeRequest)
+}
+
+func canonicalRequestHash(req Request, wantType string) ([]byte, error) {
+	if err := req.validate(wantType); err != nil {
 		return nil, err
 	}
 	var b []byte
@@ -707,6 +717,12 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return buildSignedGrant(req, reqHash, spec)
+}
+
+// buildSignedGrant signs a Grant for the already validated req whose
+// purpose-bound commitment is reqHash.
+func buildSignedGrant(req Request, reqHash []byte, spec GrantSpec) (*Grant, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	if !spec.Rights.IsSubsetOf(req.Rights) {
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "granted rights %q exceed requested rights %q", spec.Rights, req.Rights)
 	}
@@ -915,9 +931,22 @@ func verifyGrantTicketCommon(grant *Grant, wantType string, callerDataPub []byte
 // VerifyGrant validates every cryptographic and policy binding of Grant against
 // the Caller's original Request before sending Accept (Goal 01 BOUNDARIES, spec §3).
 func VerifyGrant(grant *Grant, req Request, now time.Time) error {
+	reqHash, err := CanonicalRequestHash(req)
+	if err != nil {
+		return err
+	}
+	return verifyGrant(grant, req, reqHash, now)
+}
+
+// verifyGrant checks grant against the validated req whose purpose-bound
+// commitment is reqHash.
+func verifyGrant(grant *Grant, req Request, reqHash []byte, now time.Time) error {
 	tk, err := verifyGrantTicketCommon(grant, msgTypeGrant, req.CallerDataPub, req.Transport, now)
 	if err != nil {
 		return err
+	}
+	if subtle.ConstantTimeCompare(tk.CallerIDPub, req.CallerPub) != 1 {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket caller identity C mismatch")
 	}
 	if grant.RID != req.RID || grant.BrokerID != req.BrokerID {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant rid or broker_id mismatch")
@@ -951,10 +980,6 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 		}
 	}
 
-	reqHash, err := CanonicalRequestHash(req)
-	if err != nil {
-		return err
-	}
 	wantDigest, err := ComputeGrantDigest(GrantDigestParams{
 		RequestHash:        reqHash,
 		RID:                req.RID,

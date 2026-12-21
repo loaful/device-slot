@@ -208,6 +208,7 @@ func ParseSTUNHostPort(uri string) (host string, port int, err error) {
 // GrantedPath whose EffectiveTransport != TransportRelay.
 type GrantedPath struct {
 	sealed             bool
+	purpose            BootstrapPurpose
 	role               string // "caller" or "host"
 	rid                string
 	leaseID            string
@@ -216,12 +217,13 @@ type GrantedPath struct {
 	effectiveSTUN      bool
 }
 
-func newGrantedPath(role string, g *Grant) GrantedPath {
+func newGrantedPath(role string, g *Grant, purpose BootstrapPurpose) GrantedPath {
 	if g == nil || g.Ticket == nil {
 		return GrantedPath{}
 	}
 	return GrantedPath{
 		sealed:             true,
+		purpose:            purpose,
 		role:               role,
 		rid:                g.RID,
 		leaseID:            g.Ticket.LeaseID,
@@ -239,6 +241,32 @@ func (t GrantedPath) Valid() bool {
 		t.leaseID != "" &&
 		t.fence > 0 &&
 		t.effectiveTransport.Valid()
+}
+
+// BootstrapPurpose names the authenticated bootstrap that minted a
+// GrantedPath: a Direction 2 lend (device-slot-lend/7) or a pre-authorized
+// claim (device-slot-claim/1).
+type BootstrapPurpose string
+
+const (
+	PurposeLend  BootstrapPurpose = "lend"
+	PurposeClaim BootstrapPurpose = "claim"
+)
+
+// RequiresCallerSig reports whether every data-lane carrier of this session
+// must carry the Caller's CallerSig by the ticket's CallerIDPub: true exactly
+// for sessions minted by the claim bootstrap. Direction 2 hosts keep
+// accepting shipped Callers that send no CallerSig.
+func (t GrantedPath) RequiresCallerSig() bool { return t.sealed && t.purpose == PurposeClaim }
+
+// HostCallerSigPub is the key a Host requires as CallerSig on every
+// data-lane carrier of the session boot minted: the ticket's CallerIDPub on
+// a claim session, nil (CallerSig not required) on a Direction 2 session.
+func HostCallerSigPub(boot *BootstrapResult) ed25519.PublicKey {
+	if boot == nil || boot.Grant == nil || boot.Grant.Ticket == nil || !boot.Token.RequiresCallerSig() {
+		return nil
+	}
+	return append(ed25519.PublicKey(nil), boot.Grant.Ticket.CallerIDPub...)
 }
 
 func (t GrantedPath) Role() string                      { return t.role }

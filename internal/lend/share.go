@@ -314,7 +314,7 @@ func dialShareSignaling(ctx context.Context, isHost bool, dataDialer tunnel.Data
 		role = relayproto.RoleHost
 	}
 	if grant.EffectiveTransport == TransportRelay {
-		return &BootstrapResult{Grant: grant, Token: newGrantedPath(role, grant)}, nil
+		return &BootstrapResult{Grant: grant, Token: newGrantedPath(role, grant, PurposeLend)}, nil
 	}
 	if timeout <= 0 {
 		timeout = tunnel.DefaultRelayDialTimeout
@@ -355,7 +355,7 @@ func dialShareSignaling(ctx context.Context, isHost bool, dataDialer tunnel.Data
 	}
 	return &BootstrapResult{
 		Grant:     grant,
-		Token:     newGrantedPath(role, grant),
+		Token:     newGrantedPath(role, grant, PurposeLend),
 		Signaling: newSignalingConn(grant.RID, tlsConn, closeWS),
 	}, nil
 }

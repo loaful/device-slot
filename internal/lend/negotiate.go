@@ -286,9 +286,9 @@ func NegotiateCallerSession(ctx context.Context, p CallerNegotiateParams) (*tunn
 			CtlCheckDeadline:   ctlCheckDL,
 			Route:              grant.DataRouteID,
 		}
-		if tk.Executor == "share" {
-			callerAuth.Ed25519Priv = p.Secret.CallerPriv
-		}
+		// Callers always sign CallerSig with C; a Direction 2 host ignores it,
+		// a claim host requires it.
+		callerAuth.Ed25519Priv = p.Secret.CallerPriv
 		sess, err := tunnel.DialCallerTransport(dialCtx, tk, callerAuth, tunnel.MuxConfig{
 			DialData:         p.DataDialer,
 			Now:              p.Now,
@@ -847,7 +847,10 @@ func NegotiateHostSession(ctx context.Context, p HostNegotiateParams) (HostNegot
 			CtlCheckDeadline: ctlCheckDL,
 			Route:            grant.DataRouteID,
 		}
-		if tk.Executor == "share" {
+		switch sig := HostCallerSigPub(p.Boot); {
+		case sig != nil:
+			hostAuth.ExpectedCallerEd25519 = sig
+		case tk.Executor == "share":
 			hostAuth.ExpectedCallerEd25519 = p.ExpectedCallerPub
 		}
 		sess, err := tunnel.DialHostTransport(dialCtx, hostAuth, tunnel.MuxConfig{

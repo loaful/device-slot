@@ -82,7 +82,7 @@ func TestAutoRecoveryHoldsOneWindowedLadderPerRGen(t *testing.T) {
 		ladder := tunnel.RelayRecovery{Ticket: tk, Host: &auth, Mux: tunnel.MuxConfig{DialData: dial}}
 		g := &Grant{RID: "rid-auto", Ticket: tk, EffectiveTransport: TransportAuto}
 		a := AutoRecovery{
-			Direct: DirectRecovery{Ladder: ladder, Provider: blockingProvider{}, Params: DirectAttemptParams{Token: newGrantedPath("host", g)}},
+			Direct: DirectRecovery{Ladder: ladder, Provider: blockingProvider{}, Params: DirectAttemptParams{Token: newGrantedPath("host", g, PurposeLend)}},
 			Relay:  ladder,
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
