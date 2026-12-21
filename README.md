@@ -1,128 +1,307 @@
 # device-slot
 
-Standalone Go dual-audience CLI for exclusive Android and local iOS device, emulator, and simulator slot leasing with persisted per-slot fences, generation-named takeover, one-shot `exec`, and click-to-lend remote device sharing (`borrow` / `lend`).
+`device-slot` is a standalone Go CLI that does two jobs:
 
-## Click-to-lend (lending a phone to a remote agent)
+1. **Click-to-lend remote device sharing (`borrow`, `lend`, `ios`, `screen`)** connects a remote developer or coding agent to an Android phone, Android emulator, iOS simulator, or physical iPhone attached to a Mac. It runs with no background daemon, requires per-session owner approval on a local loopback page, encrypts traffic end to end over direct QUIC, TURN/UDP, or a routing-only WebSocket relay, and includes a live browser screen preview.
+2. **Exclusive local device slot leasing (`ls`, `lease`, `exec`, `devtools`, `screen`)** coordinates local Android devices, Android emulators, iOS simulators, and physical iOS devices with `flock`, monotonic per-slot fences, generation-named takeover, scoped ADB sockets, loopback Chrome DevTools proxies, and local screen control.
 
-Lend a physical Android phone attached to your Mac to a remote cloud agent with zero host daemon, zero share card, and one setup line:
+At a terminal, `device-slot` prints readable text (or pass `--pretty`). Off a terminal (or with `--json`), every standard command prints one JSON envelope on stdout.
 
-1. **Owner setup (macOS, once)** — set `DEVICE_SLOT_BROKER` to your team's broker URL, then run:
-   ```sh
-   export DEVICE_SLOT_BROKER="https://relay.example.com/slot"
-   brew install loaful/tap/device-slot && device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
-   ```
-   `lend setup` saves the trusted broker URL in `<stateDir>/lend/config.json`, installs or repairs `~/Applications/device-slot Approver.app` bound to the stable CLI path and state root, checks `adb` as a GUI-launched process sees it (recording a non-standard `adb_path` when needed), configures default transport and STUN policy (`--transport auto|direct|relay`, `--stun <uri>`, `--no-stun`; default `auto` with `stun:stun.cloudflare.com:3478`), and sets the default keep-awake checkbox (`--keep-awake on` by default; pass `--keep-awake off` to opt out, or `--dry-run` to preview without writing). Off macOS, the cross-platform config step still works and the macOS applet step reports `capability_unsupported`.
-2. **Remote Caller:**
-   ```sh
-   # Default interactive flow (1 command: opens the local phone preview UI immediately
-   # in waiting state, prints lend_link on stderr, and goes Live automatically on Grant):
-   device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui
+## Install
 
-   # One-shot command (sends caller_released when the command exits):
-   device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m \
-     -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
+### Homebrew (macOS and Linux)
 
-   # Headless task mode without preview UI:
-   device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m --hold
+```sh
+brew install loaful/tap/device-slot
+```
 
-   # In a second caller shell (same state dir), pass those printed values:
-   ADB_SERVER_SOCKET="$ADB_SERVER_SOCKET" ANDROID_SERIAL="$ANDROID_SERIAL" \
-     adb shell getprop ro.product.model
-   device-slot borrow release --lease "$DEVICE_SLOT_LEASE"
-   ```
-   `borrow` prints one JSON `lend_link` event on stderr containing `web_url` (`https://<broker>/slot/open#v=2&...`, secrets strictly in `#`), `direct_url` (`device-slot://lend?v=2&...`), `caller_fingerprint`, and `offer_expires_at`. **Send the link 1:1** to the phone owner (never in a shared channel) together with `caller_fingerprint`, and always keep `adb logcat` bounded (`adb logcat -d -t 200` or `timeout 15s adb logcat ...`). Only after the owner clicks Grant and the Caller sends Accept does post-Grant negotiation run (`--transport auto|direct|relay`, default `auto`; `--direct-timeout`, default `5s`, 1s–30s; `--stun <uri>`, default `stun:stun.cloudflare.com:3478`; `--no-stun`). Once the Caller commits the chosen path (`direct_lan`, `direct_p2p`, or `relay`) and receives `CommitAck`, `borrow` emits a `borrow_connected` JSON line on stderr with the committed `path` (never raw candidates, IPs, or STUN URLs). Once active, `borrow --hold` reports `data.path` on stdout and always emits a `borrow_ended` JSON line on stderr with `path`, a typed `cause` (`caller_released`, `owner_revoked`, `expired`, `liveness_lost`, `broker_closed`, `transport_error`, `interrupted`), and a zero-secret `close_report` before exiting `0`; `borrow -- <cmd>` emits `borrow_ended` only on abnormal termination or an unconfirmed release (`release_confirmed: false`) and returns the child's exit status.
-3. **Owner click, verify, Grant, reopen, Stop:**
-   - Click the 1:1 link (or paste `direct_url` into a browser, or run `device-slot lend accept` on a terminal). Any broker not configured via `lend setup` is refused with zero DNS or network dial.
-   - The ephemeral loopback lend page (`internal/lendui`, `127.0.0.1:0`, single-use 256-bit `#boot=` fragment exchanged for an in-memory session token, no cookies, exact `Host`/`Origin`/`Sec-Fetch-Site`, strict CSP `frame-ancestors 'none'`) shows `[UNVERIFIED REMOTE CALLER]`, `caller_fingerprint` to compare with chat, explicit `info`/`view`/`interact`/`debug` rights, absolute local deadline, unverified advisory command, live hot-plug device picker across Android physical phones, Android emulators, iOS simulators (including shutdown simulators marked ready-on-boot), and paired physical iOS devices (with platform-specific virtual-device Debug notices and `Check Again`), and the keep-awake checkbox (`/usr/bin/caffeinate -i -t <sec> -w <pid>`, never re-armed). Cancel is default; closing or reloading the tab never approves, denies, or revokes.
-   - After Grant, the page shows the committed path (`direct_lan`, `direct_p2p`, or `relay`), live countdown, keep-awake state, "Caller released" when the Caller finishes, and a **Stop** button. If you close the tab mid-lend, double-click `device-slot Approver.app` in Finder (or run `device-slot lend status --open`) to open a fresh page URL over the live lend's `0600` control socket, or stop from a terminal with `device-slot lend stop`.
-   - All four device kinds (Android physical/emulator, iOS simulator/physical) are admitted under the symmetric host-wide virtual-device mutex (`resource_locked` / `virtual_device_exclusive` while any virtual lease occupies the host, or when granting a virtual device while another remote lease is active). Remote iOS grants expose `DEVICE_SLOT_IOS_SOCKET` (`0600` `ios.sock`, never raw UDID) for `device-slot ios info|apps|install|uninstall|launch|terminate|logs|screenshot|pull|push`. `adb forward`, `adb reverse`, DevTools, and lease renewal remain refused in click-to-lend mode (`debug` allows shell/install/logcat/screencap + screen view/input on Android or `cap/ios` operations on iOS; `info` is read-only device info).
+### Prebuilt binaries
+
+Download a release tarball for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, or `linux/arm64` from [GitHub Releases](https://github.com/loaful/device-slot/releases) and verify it against `SHA256SUMS`.
+
+### Build from source
+
+Requires Go 1.27 or later:
+
+```sh
+make install   # installs to ~/.local/bin/device-slot
+```
+
+### Agent skill and upgrades
+
+Install the embedded `SKILL.md` and reference guides for coding agents:
+
+```sh
+device-slot skill install
+```
+
+Check for or apply updates:
+
+```sh
+device-slot version --check
+device-slot upgrade
+```
+
+`device-slot upgrade` runs `brew upgrade loaful/tap/device-slot` for Homebrew installs. For standalone binaries, it downloads the release tarball, verifies `SHA256SUMS`, checks the new binary's reported version, swaps it atomically, and rolls back if the post-swap check fails or is interrupted.
+
+## Remote lending (click-to-lend)
+
+A remote lend has two sides: the **Owner** (the Mac that owns the attached devices) and the **Caller** (a remote developer or coding agent). Nothing runs in the background on the Owner's Mac while idle.
+
+### 1. Owner setup (macOS, once)
+
+Set `DEVICE_SLOT_BROKER` to your team's relay broker URL and run `lend setup`:
+
+```sh
+export DEVICE_SLOT_BROKER="https://relay.example.com/slot"
+device-slot lend setup --broker "$DEVICE_SLOT_BROKER"
+```
+
+`lend setup` does four things:
+
+- Saves the trusted broker URL in `<stateDir>/lend/config.json`. Links pointing at any unlisted broker fail closed with zero DNS or network calls.
+- Installs or repairs `~/Applications/device-slot Approver.app` bound to the CLI path and state root.
+- Checks `adb` under the stripped macOS GUI `PATH` and records a non-standard `adb_path` if needed.
+- Sets the default transport policy (`--transport auto|direct|relay`, default `auto`), local STUN URI (`--stun`, default `stun:stun.cloudflare.com:3478`, or `--no-stun`), and default keep-awake checkbox (`--keep-awake on` by default; pass `--keep-awake off` to opt out).
+
+Use `--dry-run` to preview changes without writing files. On non-macOS hosts, `lend setup` still writes `lend/config.json` and reports `capability_unsupported` for the macOS applet step.
+
+Optional setup flags:
+
+- **Owner TURN/UDP server** (helps cross symmetric NATs without falling back to WebSocket relay):
+  ```sh
+  printf '%s' "$TURN_SHARED_SECRET" | device-slot lend setup \
+    --turn-uri turn:turn.example.com:3478 --turn-secret-stdin
+  ```
+- **Remote iOS screen streaming (WebDriverAgent)** on macOS:
+  ```sh
+  # Build unsigned WebDriverAgent runner for iOS simulators only
+  device-slot lend setup --ios
+
+  # Build simulator runner plus signed runner for physical iPhones
+  device-slot lend setup --ios --apple-team-id <TEAMID>
+  ```
+  Pass `--wda-project <path>` to build from a local WebDriverAgent directory or `.tar.gz` archive with zero network fetch. See [docs/evidence/v100-ios-physical-runbook.md](docs/evidence/v100-ios-physical-runbook.md) for physical iPhone signing and trust steps.
+
+### 2. Caller borrows a device
+
+Start a borrow session in one command:
+
+```sh
+# Interactive preview UI + hold (opens the local browser preview immediately
+# in a waiting state, prints lend_link on stderr, and switches to Live on Grant)
+device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui
+
+# Headless task session (for SSH or cloud executors without a local browser)
+device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m --hold
+
+# One-shot command (releases automatically when the command exits)
+device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ttl 15m \
+  -- sh -c 'adb shell getprop ro.product.model && adb logcat -d -t 200'
+```
+
+Common borrow flags:
+
+- `--platform all|android|ios` (default `all`) and `--kind any|physical|simulator` (default `any`) filter which devices the Owner can pick.
+- `--rights info|view|interact|debug` (default `debug`) sets minimum privilege:
+  - `info`: read-only device metadata (no screen stream).
+  - `view`: watch-only screen preview.
+  - `interact`: screen preview plus touch, key, and text input.
+  - `debug`: `interact` plus scoped ADB on Android or `device-slot ios` commands on iOS.
+- `--ttl` sets the requested lend duration (`10s` to `2h`, default `15m`; remote lends are never renewed).
+- `--no-open` with `--ui` prints the loopback preview URL instead of opening a browser.
+
+`borrow` prints one JSON `lend_link` event on stderr with `web_url` (`https://<broker>/slot/open#v=2&...`, where invitation secrets stay in the URL fragment), `direct_url` (`device-slot://lend?v=2&...`), `caller_fingerprint`, and `offer_expires_at`. Send `web_url` and `caller_fingerprint` 1:1 to the device Owner, never in a shared channel.
+
+After the Owner clicks **Grant**:
+
+- **Android (`debug` or `info`).** Stdout prints `ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE`, and `DEVICE_SLOT_SCREEN_SOCKET` (for `debug`, `interact`, or `view`). Pass `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` to `adb` in the same state root, and keep `adb logcat` bounded (`adb logcat -d -t 200` or `timeout 15s adb logcat ...`). `adb forward`, `adb reverse`, and DevTools are refused in click-to-lend mode.
+- **iOS (`debug` or `info`).** Stdout prints `DEVICE_SLOT_IOS_SOCKET` (`0600` `ios.sock`, never a raw UDID), `DEVICE_SLOT_LEASE`, and `DEVICE_SLOT_SCREEN_SOCKET` when screen streaming is active. Run remote iOS operations with `device-slot ios`:
+  ```sh
+  device-slot ios info
+  device-slot ios apps
+  device-slot ios install ./MyApp.app
+  device-slot ios launch com.example.app --console
+  device-slot ios screenshot -o screen.png
+  ```
+- **Release.** Click **Release lease** in the preview UI, or run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`.
+
+### 3. Owner approves, monitors, and stops
+
+1. Click the 1:1 `web_url` (or run `device-slot lend accept` in a terminal and paste the link on stdin).
+2. On the local loopback approval page (`127.0.0.1`), compare `caller_fingerprint` against your 1:1 chat, pick a device from the live picker, check the requested rights and deadline, and click **Grant**.
+   - Cancel is the default. Closing or reloading the approval tab never approves, denies, or revokes.
+   - Shutdown iOS simulators can be selected directly; the host boots them on Grant and shuts them down after the lease ends.
+   - Virtual devices (Android emulators and iOS simulators) are guarded by a host-wide exclusive mutex. Only one virtual lease can run at a time, and a remote virtual lease does not run alongside another remote lease (`resource_locked`).
+   - When keep-awake is checked, the host runs `/usr/bin/caffeinate -i -t <sec> -w <pid>` for the lend duration only.
+3. During an active lend, the local page shows the committed path (`direct_lan`, `direct_p2p`, `turn_udp`, or `relay`), live countdown, keep-awake state, and a **Stop** button that revokes access within 500 ms.
+4. If you close the browser tab mid-lend, double-click `device-slot Approver.app` in Finder or run `device-slot lend status --open` to reopen it, or run `device-slot lend stop` from a terminal.
+
+### Transport negotiation and link recovery
+
+No ICE, STUN, TURN, or interface probing runs until after the Owner clicks Grant and the Caller sends Accept. In `--transport auto` mode (default), both sides attempt direct encrypted QUIC (`direct_lan` or `direct_p2p`) within `--direct-timeout` (default `5s`, range `1s` to `30s`) and fall back to owner-configured `turn_udp` or WebSocket `relay`.
+
+If the active transport degrades or drops while the lease is still alive:
+
+- The Caller and Host keep the lease, `screen.sock`, and the open browser preview alive, switching or reconnecting on a new link epoch and resuming video from a fresh keyframe.
+- In-flight ADB streams end with EOF across a path switch and do not replay; re-run the `adb` command against the same socket.
+- If either side runs Clash or Surge TUN with `198.18.0.0/15` Fake-IP, add `+.cloudflare.com` (for default STUN) and your broker or TURN domains to `fake-ip-filter` and `DIRECT` rules so STUN DNS is not rejected and relay traffic does not detour through a proxy node.
+
+### Opt-in headless sharing (`device-slot share`)
+
+On dedicated executor hosts without interactive `lend setup`, set `"share_enabled": true` in `<stateDir>/lend/config.json` to allow single-lease, outbound-only grants from stdin JSON paired with `device-slot borrow --grant-stdin`. When `lend setup` state exists on a host, `share` refuses physical phones and permits `emulator-*` serials only. Close `share` stdin or send SIGINT/SIGTERM to revoke.
+
+## Local device slots
+
+Use local slot commands when Android devices, Android emulators, iOS simulators, or physical iOS devices are attached directly to the machine you are working on.
+
+### Quick workflows
+
+```sh
+# List Android and local iOS slots, live states, active leases, and fences (read-only)
+device-slot ls
+
+# Run a one-shot Android command behind a per-lease scoped ADB socket
+device-slot exec --scoped --phone -- ./gradlew connectedDebugAndroidTest
+
+# Run a one-shot command against a booted local iOS simulator
+device-slot exec --platform ios --simulator -- \
+  sh -c 'xcrun simctl --set "$SIMULATOR_DEVICE_SET" get_app_container "$SIMULATOR_UDID" com.example.app'
+
+# Expose debuggable Android WebView or Chrome DevTools (CDP) on 127.0.0.1
+device-slot devtools --phone --profile h5 --enrolled-pkg com.example.app --app com.example.app
+```
+
+### Multi-step leases and takeover
+
+When multiple shell commands share one lease:
+
+```sh
+eval "$(device-slot lease --phone --ttl 30m --export-env)"
+adb -s "$ANDROID_SERIAL" shell getprop ro.product.model
+device-slot renew "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE" --ttl 30m
+device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
+```
+
+- Per-slot fences strictly increase across leases, releases, reaps, takeovers, and process restarts.
+- `--takeover --slot <id> --replace-lease <id> --replace-fence <n>` replaces an incumbent lease only when the same principal owns it (`held_by_other` otherwise) and the named generation still matches (`superseded` otherwise).
+- Releasing another owner's lease requires `--force --confirm <serial>` (`-y`/`--yes` never confirms), and is refused inside delegated lanes where `ME_LANE` is non-empty (`guard_refused`, exit `6`).
+
+### Scoped ADB adapter (`exec --scoped`, `devtools`)
+
+On Android, `exec --scoped` binds a per-lease `0600` AF_UNIX socket inside a `0500` directory (`ADB_SERVER_SOCKET=localfilesystem:<state>/leases/<lease>/adb.sock`) before the child starts:
+
+- Exposes only the leased serial and enforces the `full` or `h5` service allowlist in both the adapter and host bridge (`service_not_allowed` with the exact service string).
+- Serves `adb forward` strictly on caller loopback with zero host TCP listeners.
+- Rewrites `adb reverse` to host-chosen `0600` AF_UNIX sockets and confirms teardown via `reverse:list-forward`. If cleanup cannot be confirmed, the slot parks as `cleanup_pending` until `device-slot unpark <slot>` verifies zero lingering reverse mappings.
+- Synchronously closes all active streams and reverse relays at lease expiry or preemption, delivering zero bytes after revocation.
+- `device-slot devtools` exposes WebView (`--app <pkg>` or `--pid <n>`) or Chrome (`--chrome`) CDP on caller `127.0.0.1` without creating any host `adb forward`, and closes when the lease ends.
+
+### Local iOS discovery and environment exports
+
+Local iOS discovery runs only read-only commands (`xcrun simctl --set <dir> list -j` and `xcrun devicectl list devices --json-output - --timeout 5`). Local slot commands never boot, install, launch, or erase iOS devices and never use CoreSimulator's `booted` selector.
+
+Use `--platform ios` with `--simulator`, `--physical`, `--phone`, `--tablet`, `--slot <id>`, or `--device-set <dir>` (which pins discovery to simulators in `<dir>`; `DEVICE_SLOT_SIMULATOR_SET` sets the default simulator set without hiding Android or physical iOS slots).
+
+| Target | Exported environment variables (`lease --export-env`, `exec`) |
+| --- | --- |
+| Android | `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE` (plus `ADB_SERVER_SOCKET` with `exec --scoped`) |
+| iOS simulator | `SIMULATOR_UDID`, `SIMULATOR_DEVICE_SET`, `DEVICE_SLOT_LEASE` |
+| Physical iOS device | `IOS_DEVICE_ID`, `IOS_DEVICE_UDID` (when reported), `DEVICE_SLOT_LEASE` |
+
+Native `--export-env` unsets inactive managed lease variables before exporting so switching platforms never leaves stale identifiers in the shell. Configured local-pool `"transport": "remote"` iOS slots fail closed with `capability_unsupported` (exit `5`); use click-to-lend (`borrow --platform ios`) for remote iOS.
+
+## Screen streaming and input
+
+`device-slot screen` streams Android H.264 video (backed by an embedded, SHA-256-pinned `scrcpy-server` v5.0.1 binary) or remote iOS MJPEG video (backed by WebDriverAgent) and accepts typed touch, key, and text input over a per-lease `0600` AF_UNIX `screen.sock`.
+
+```sh
+# Terminal 1: start a local Android screen session
+device-slot --json screen serve --phone
+
+# Terminal 2: open the loopback browser preview, or drive the screen from the CLI
+device-slot screen ui --serial <serial>
+device-slot screen tap 540 1200 --serial <serial>
+device-slot screen swipe 540 1800 540 600 --ms 300 --serial <serial>
+device-slot screen key BACK --serial <serial>
+device-slot screen text "hello" --serial <serial>
+device-slot screen shot -o screen.png --serial <serial>
+device-slot screen watch --frames 60 -o capture.dsscreen --serial <serial>
+```
+
+The same `screen ui`, `tap`, `swipe`, `key`, `text`, `shot`, and `watch` subcommands also work against a remote `borrow --hold` session via `DEVICE_SLOT_SCREEN_SOCKET` (or `--socket`). `screen shot` decodes MJPEG to PNG in pure Go and uses `ffmpeg` on `PATH` for H.264-to-PNG conversion (`--format h264` or `--format jpeg` works without `ffmpeg`).
+
+Protocol details and Apache-2.0 notices for the embedded `scrcpy-server` binary live in [docs/screen.md](docs/screen.md) and [docs/screen-wire.md](docs/screen-wire.md).
+
+## Relay broker
+
+Click-to-lend uses an outbound-only, routing-only WebSocket relay broker. Both Owner and Caller dial out to the broker, which pairs `/v1/lend` rendezvous channels and `/v1/data` streams and forwards opaque ciphertext only. The broker holds no lease-minting keys and disables WebSocket compression.
+
+You can run the broker in two ways:
+
+- **Self-hosted Go binary.** Run behind a reverse proxy with response buffering off:
+  ```sh
+  device-slot broker serve --listen 127.0.0.1:8080 --path-prefix /slot
+  ```
+- **Cloudflare Workers and Durable Objects.** Deploy with Wrangler using [deploy/cf-broker/README.md](deploy/cf-broker/README.md).
+
+Inspect active rendezvous and data channels on a running broker:
+
+```sh
+device-slot broker status --broker https://relay.example.com/slot
+```
 
 ## Commands
 
-Run `device-slot` with no command for root help (text at a terminal, the full `schema` JSON off a terminal; exit 0).
+Run `device-slot` with no arguments for root help, `device-slot <command> --help` for flags, or `device-slot schema [target|errors]` for offline machine-readable specs.
 
-- `device-slot ls` (`status`) — list Android and local iOS slots, live states, active leases, and persisted fences (`--platform`, `--device-set`, `--fields`, `--limit`). Strictly read-only.
-- `device-slot lease` — acquire an idle matching Android or local iOS slot (`--platform`, `--phone`, `--fold`, `--tablet`, `--emulator`, `--simulator`, `--physical`, `--serial`, `--slot`, `--device-set`, `--profile`, `--owner`, `--bind-pid`, `--ttl`, `--wait`, `--export-env`, `--dry-run`) or explicitly replace an incumbent generation (`--takeover --slot <id> --replace-lease <id> --replace-fence <n>`).
-- `device-slot renew [<serial>]` — extend TTL on an active lease without changing its generation (`--owner`, `--lease`, `--fence`, `--ttl`, `--dry-run`).
-- `device-slot release [<serial>]` — release an active lease while keeping the persisted per-slot fence intact (`--owner`, `--device-set`, `--lease`, `--fence`, `--force --confirm <serial>`, `--dry-run`).
-- `device-slot unpark <slot>` — verify zero lingering `adb reverse` mappings on a parked local Android slot and clear `cleanup_pending` (`--dry-run`).
-- `device-slot exec [flags] -- <cmd...>` — acquire a dedicated one-shot lease, inject platform-specific identifiers into that child only (stripping cross-platform lease env), stream caller stdio, return the child exit status, and clean up its own lease generation and socket directory on orderly exit while keeping the persisted fence. Pass `--scoped` on Android to bind a per-lease `0600` AF_UNIX ADB smart socket inside a `0500` directory before the child starts (`ADB_SERVER_SOCKET`, `--profile full|h5`, `--enrolled-pkg`, `--chrome-devtools`, deadline revocation).
-- `device-slot devtools [flags]` — acquire a dedicated Android lease, resolve a debuggable WebView (`--app <pkg>` or `--pid <n>`) or Chrome (`--chrome`) DevTools abstract socket directly over the scoped bridge with zero host `adb forward`, expose CDP on caller loopback (`--listen-port`), print its endpoint, and tear down on signal or lease expiry.
-- `device-slot borrow [run|release]` — click-to-lend Caller verbs: emit a single-use 1:1 invitation link (`web_url`, `direct_url`, `caller_fingerprint`), filter by `--platform all|android|ios` and `--kind any|physical|simulator`, wait for owner consent across Android physical/emulator and iOS simulator/physical devices (subject to the host-wide virtual-device mutex), negotiate direct ICE/QUIC (`direct_lan`/`direct_p2p`) or relay (`--transport auto|direct|relay`, `--direct-timeout`, `--stun`, `--no-stun`), and run a one-shot command (`borrow -- <cmd>`) or hold a bounded non-renewable task session (`borrow --hold`, released via `borrow release --lease <id>`).
-- `device-slot ios [info|apps|install|uninstall|launch|terminate|logs|screenshot|pull|push]` — run remote iOS operations strictly over a borrowed lease's `0600` AF_UNIX `ios.sock` (`DEVICE_SLOT_IOS_SOCKET` or `--socket`), with zero local `xcrun` calls and zero raw UDID export.
-- `device-slot lend [setup|accept|status|stop]` — click-to-lend Host verbs: configure trusted brokers, default transport/STUN policy (`--transport`, `--stun`, `--no-stun`), GUI `adb_path`, `--keep-awake on|off`, and install/uninstall (`--uninstall`) the macOS URL-handler applet (`setup`), accept an invitation on stdin (`accept [--gui]`), inspect active/recent lends or reopen live lend pages (`status [--open] [--gui]`), and stop a live lend (`stop`).
-- `device-slot broker [serve|status]` — run the routing-only WebSocket relay broker on a shared reverse-proxy path prefix (e.g. `/slot`, serving `/v1/lend`, `/v1/data`, `/v1/status`, `/healthz`, and `/open`) or inspect active relay channels.
-- `device-slot doctor` — read-only diagnostics for `adb` and `xcrun` (`simctl`/`devicectl`) discovery, config validity, leases, persisted fences, and stale socket directories (`--device-set`).
-- `device-slot schema [target|errors]` — machine-readable CLI and error-code schema (zero I/O: needs no state dir, config, `HOME`, `PATH`, or network).
-- `device-slot skill [show [topic]|install]` — print or atomically install the embedded `SKILL.md` and `references/*.md` progressive-disclosure guides.
-- `device-slot version [--check]` — print build version and capability flags with zero network or config I/O; `--check` also looks up the latest `loaful/device-slot` GitHub Release and reports whether this install is Homebrew-managed (`loaful/tap/device-slot`) or a standalone binary.
-- `device-slot upgrade [--check] [--dry-run]` — move to the latest `loaful/device-slot` release. A Homebrew-managed binary (resolved path inside a Homebrew `Cellar/device-slot` keg) is upgraded only by running `brew upgrade loaful/tap/device-slot`; without `brew` it fails with that command as `next_action`. A standalone binary is replaced by an atomic rename only after the release tarball matches `SHA256SUMS`, the archive holds no entry outside its package directory, and the new binary reports the release version; a failed or interrupted (SIGINT/SIGTERM) post-swap check restores the previous binary, and one upgrade at a time holds the install directory (`resource_locked` otherwise). After `brew upgrade`, the installed version is read through `<prefix>/opt/device-slot` or `<prefix>/bin/device-slot` (never the old keg); a standalone upgrade refuses to act if the binary changed while it was planning. `--check` and `--dry-run` print the plan and change nothing.
-
-## Local iOS slots, selectors, and exports
-
-`device-slot` discovers local iOS slots strictly through read-only list commands on the host that owns the devices:
-- Simulators: `xcrun simctl --set <dir> list -j` (defaulting `<dir>` to `DEVICE_SLOT_SIMULATOR_SET` or `~/Library/Developer/CoreSimulator/Devices`, overridable with `--device-set <dir>` or per-slot `device_set` in `config.json`).
-- Physical devices: `xcrun devicectl list devices --json-output - --timeout 5`.
-
-`device-slot` only discovers and leases local iOS slots: it never boots, installs, launches, or erases on a caller's behalf, and never relies on CoreSimulator's nondeterministic `booted` selector.
-
-Selectors:
-- `--platform ios` (composes with `--simulator`, `--physical`, `--phone`, `--tablet`, or `--slot <id>`).
-- `--simulator` selects a booted iOS simulator (`role`: `phone` or `tablet`; shutdown/booting simulators appear as `state: "absent"` with `absent: "shutdown"`/`"booting"`).
-- `--platform ios --physical` selects a paired, reachable physical iOS device (`devicectl` `connected` or wired/localNetwork `available`; unpaired/disconnected/disabled-developer-mode devices appear as `absent`).
-- `--device-set <dir>` pins `ls`, `lease`, and `exec` strictly to iOS simulators in `<dir>` (whereas `DEVICE_SLOT_SIMULATOR_SET` sets the default simulator set without filtering out Android or physical iOS slots).
-
-Exported environment variables (`lease --export-env`, JSON `data.exports`, and `exec` child env; native `--export-env` unsets inactive managed lease variables before exporting so platform switches never leave stale identifiers behind):
-- **iOS simulator**: `SIMULATOR_UDID`, `SIMULATOR_DEVICE_SET`, `DEVICE_SLOT_LEASE`
-  ```sh
-  slot_env="$(device-slot lease --simulator --device-set ~/Library/Developer/CoreSimulator/Devices --export-env)" \
-    && eval "$slot_env" \
-    && xcrun simctl --set "$SIMULATOR_DEVICE_SET" get_app_container "$SIMULATOR_UDID" com.example.app
-  ```
-- **Physical iOS device**: `IOS_DEVICE_ID` (CoreDevice identifier), `IOS_DEVICE_UDID` (hardware UDID when reported), `DEVICE_SLOT_LEASE`
-  ```sh
-  slot_env="$(device-slot lease --platform ios --physical --export-env)" \
-    && eval "$slot_env" \
-    && xcrun devicectl device info details --device "$IOS_DEVICE_ID"
-  ```
-- **Android**: `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE`
-
-Configured local-pool `"transport": "remote"` iOS slots (`slot.Manager`) fail closed with `capability_unsupported` (exit 5); remote iOS lending runs exclusively through click-to-lend (`borrow --platform ios` / `lend accept`) exposing `DEVICE_SLOT_IOS_SOCKET` (`0600` `ios.sock`) to `device-slot ios` verbs.
-
-## Scoped ADB adapter and DevTools (`exec --scoped`, `devtools`)
-
-On Android slots, `device-slot exec --scoped` runs an in-process host bridge (`internal/adbbridge`) and caller-side scoped ADB smart-socket adapter (`internal/adbadapter`):
-- Exposes only the leased serial via a `0600` AF_UNIX socket inside a `0500` per-lease directory bound before the child starts (`ADB_SERVER_SOCKET=localfilesystem:<state>/leases/<lease>/adb.sock`). No listener or upstream socket FD is inherited by the child, and killing the wrapper leaves stock `adb` failing closed rather than autostarting an unscoped server.
-- Enforces the `full` and `h5` service allowlists independently in both adapter and host bridge (`service_not_allowed` in `< 1s` with exact service string); serves `adb forward` strictly on caller loopback (zero host TCP listeners); rewrites `adb reverse` to host-chosen `0600` AF_UNIX sockets (`reverse:forward:norebind:`) and parks any slot whose reverse cleanup cannot be confirmed via `reverse:list-forward` as `cleanup_pending`.
-- At lease expiry or preemption, the revocation barrier synchronously closes every active stream and reverse relay (delivering 0 bytes after acknowledgement), cutting off stopped children, surviving descendants, and already-accepted connections.
-- `device-slot devtools [--app <pkg> | --pid <n> | --chrome]` exposes CDP on caller loopback without creating any host `adb forward` and closes with the lease.
-
-## Outbound relay tunnel and routing-only broker
-
-- **Outbound-only relay**: both the ephemeral host lend worker (`lend accept`) and remote caller (`borrow`) dial out to a routing-only broker (`broker serve`, serving `wss://<domain>/slot/...` behind a shared-443 reverse proxy with response buffering off and WebSocket compression disabled). The broker pairs `/v1/lend` rendezvous channels and `/v1/data` streams and relays AEAD ciphertext only; it holds zero lease-minting authority and cannot substitute endpoint keys.
-- **Zero-trust host authority**: every lend grant is authorized interactively on the device host via the local lend page (`lend accept --gui`) or TTY (`lend accept`), pinned mutually over TLS 1.3 with the invitation seed and signed with an ephemeral host Ed25519 key kept strictly in process memory. Active lends share `<stateDir>/pool.lock`, monotonic per-slot fences, lease files, and `<stateDir>/audit.jsonl` with local slots (any pre-v0.4.0 entries under `<stateDir>/provider/audit.jsonl` are left untouched).
+| Command | Purpose |
+| --- | --- |
+| `ls` (`status`) | List local Android and iOS slots, live states, active leases, and fences (read-only). |
+| `lease` | Acquire an idle local slot, re-enter your lease, or `--takeover` a named generation. |
+| `renew` | Extend TTL on an active local lease without advancing its fence. |
+| `release` | Release an active local lease while keeping its persisted fence intact. |
+| `unpark` | Verify zero lingering `adb reverse` mappings on a parked Android slot and clear `cleanup_pending`. |
+| `exec` | Acquire a one-shot local lease, run a command with isolated lease env, and release on exit. |
+| `devtools` | Expose Android WebView or Chrome DevTools (CDP) on caller loopback under an exclusive lease. |
+| `screen` | `serve`, `ui`, `tap`, `swipe`, `key`, `text`, `shot`, and `watch` over `screen.sock`. |
+| `ios` | Remote iOS verbs (`info`, `apps`, `install`, `uninstall`, `launch`, `terminate`, `logs`, `screenshot`, `pull`, `push`) over `ios.sock`. |
+| `borrow` | Click-to-lend Caller verbs (`run`, `release`) for remote Android and iOS devices. |
+| `lend` | Click-to-lend Owner verbs (`setup`, `accept`, `status`, `stop`). |
+| `share` | Opt-in headless, outbound-only single-lease share grant from stdin JSON. |
+| `broker` | Run the routing-only WebSocket relay (`serve`) or inspect active channels (`status`). |
+| `doctor` | Read-only check of `adb`, `xcrun`, config, leases, fences, and stale socket directories. |
+| `schema` | Print offline JSON schema for commands, flags, input kinds, and exit/error codes. |
+| `skill` | Print (`show [topic]`) or atomically install (`install`) the embedded `SKILL.md` guides. |
+| `version` | Print build version (`--check` also queries the latest GitHub Release). |
+| `upgrade` | Upgrade via Homebrew or a `SHA256SUMS`-verified atomic binary replacement. |
 
 ## Output and exit codes
 
-Off a terminal (or with `--json`), standard commands write one JSON envelope `{ok, v: 1, data|error, meta, warnings}` to stdout and keep stderr empty. At a terminal (or with `--pretty` or `lease --export-env`), human or shell text goes to stdout and diagnostics go to stderr with stdout empty. `exec` declares `output: "passthrough"`: once the child starts, it streams the child's stdout/stderr verbatim and returns the child's exit status (even when `--json` is passed); `--dry-run` previews and pre-launch failures use the standard JSON envelope or text diagnostics.
+Off a terminal (or with `--json`), standard commands write one JSON envelope `{ok, v: 1, data|error, meta, warnings}` to stdout and keep stderr empty. At a terminal (or with `--pretty` or `lease --export-env`), human or shell text goes to stdout and diagnostics go to stderr.
 
-Exit classes (`device-slot schema errors`):
-- `0` ok (success, `--dry-run` preview, or idempotent no-op)
-- `1` runtime (`adb_unavailable`, `internal`, `broker_unreachable`)
-- `2` usage (`usage_error`, `invalid_input`, `confirmation_required`, ...)
-- `3` auth (`ticket_invalid`, `lease_not_approved`, ...)
-- `4` not found (`not_found`, `slot_not_enrolled`)
-- `5` conflict (`no_free_slot`, `slot_offline`, `already_leased`, `held_by_other`, `resource_locked`, `fence_mismatch`, `superseded`, `capability_unsupported`, ...)
-- `6` guard refusal (`guard_refused`, `service_not_allowed`, ...)
-- `130` / `143` interrupted / terminated after cleanup
+`exec` is a passthrough command. Once the child starts, it streams child stdout and stderr verbatim and returns the child exit status even when `--json` is set. `--dry-run` previews and pre-launch errors still use the standard envelope or text diagnostics.
+
+| Exit | Class | Meaning |
+| --- | --- | --- |
+| `0` | ok | Success, `--dry-run` preview, or idempotent no-op |
+| `1` | runtime | Runtime or upstream failure (`adb_unavailable`, `broker_unreachable`, `internal`) |
+| `2` | usage | Usage, config, or validation error, or missing `--confirm` |
+| `3` | auth | Approval, binding, or ticket verification failure |
+| `4` | not found | Slot, lease, target, or schema topic does not exist |
+| `5` | conflict | Busy, offline, held by another owner, `resource_locked`, `cleanup_pending`, `superseded`, or `capability_unsupported` |
+| `6` | guard | Delegated-lane guard (`ME_LANE`) or security policy refusal (`service_not_allowed`, `share_disabled`) |
+| `130` / `143` | signal | Interrupted by SIGINT or terminated by SIGTERM after cleanup |
+
+Run `device-slot schema errors` for the complete list of error codes and retryable flags.
 
 ## Migrating from pre-v1.0.0 `adb-slot`
 
-`device-slot` v1.0.0 retires `adb-slot` compatibility mode and automatic lookup of `ADB_SLOT_*` environment variables, `~/.adb-slot`, and `${XDG_CONFIG_HOME:-~/.config}/adb-slot`. Local Android leases export `DEVICE_SLOT_LEASE` instead of `ADB_SLOT_LEASE`.
+`device-slot` v1.0.0 drops `adb-slot` compatibility mode and no longer reads `ADB_SLOT_*` environment variables, `~/.adb-slot`, or `${XDG_CONFIG_HOME:-~/.config}/adb-slot`. Local Android leases export `DEVICE_SLOT_LEASE` instead of `ADB_SLOT_LEASE`, and state defaults to `~/.device-slot` (or `DEVICE_SLOT_STATE_DIR`).
 
-The CLI uses `DEVICE_SLOT_STATE_DIR` when set, or `~/.device-slot` by default, and never looks up `~/.adb-slot` automatically. Before removing any obsolete alias, stop older `adb-slot` writers and wait for active leases to drain, then check whether `~/.device-slot` (or `DEVICE_SLOT_STATE_DIR`) symlinks to `~/.adb-slot`: preserve the canonical state directory and its persisted `fences/` intact—either keep pointing `DEVICE_SLOT_STATE_DIR` at it, or remove the symlink and move the canonical directory to `~/.device-slot`—before deleting any leftover `adb-slot` binary symlink or unused `~/.adb-slot` / `~/.config/adb-slot` path.
+Before removing old `adb-slot` files or aliases, stop older writers, let active leases drain, and check whether `~/.device-slot` symlinks to `~/.adb-slot`. Keep your canonical state directory and its `fences/` directory intact (either by pointing `DEVICE_SLOT_STATE_DIR` at it, or by removing the symlink and moving the directory to `~/.device-slot`) before deleting obsolete `adb-slot` paths.
 
-## Development and verification
+## Development
 
 ```sh
 make build
@@ -131,7 +310,6 @@ make gate
 make dist
 ```
 
-`make gate` requires Go 1.27+, Bash 4.2+ (the Makefile auto-detects `/opt/homebrew/bin/bash` and `/usr/local/bin/bash` ahead of macOS `/bin/bash` 3.2, or pass `BASH=/path/to/bash` / place Bash 4.2+ first on `PATH`), `perl`, `python3`, and a real `adb` binary on `PATH` / standard SDK paths for the real-`adb` adapter suite. All tests are hermetic using a fake ADB server on an ephemeral loopback port, fake `adb`/`xcrun` scripts for CLI discovery tests, and temporary state/device-set directories; they never touch `~/.device-slot`, `~/.adb-slot`, TCP port 5037, the default CoreSimulator device set, or a paired iPhone.
+`make gate` runs `gofmt`, `go vet`, `go test -race -count=1 ./...`, and the black-box CLI contract gate. It requires Go 1.27+, Bash 4.2+ (the Makefile auto-detects Homebrew Bash ahead of macOS `/bin/bash` 3.2, or pass `BASH=/path/to/bash`), `perl`, `python3`, and a real `adb` binary on `PATH` or standard Android SDK paths.
 
-On macOS the suite also compiles the embedded AppleScripts, verifies applet v2 stdin dispatch and Finder reopen (`on run`) in a temporary directory under a test-only URL scheme, and exercises the `internal/lendui` loopback page with fake-browser security and lifecycle tests; it never runs `lsregister`, writes `~/Applications`, or shows a dialog. The real macOS GUI flow is accepted by the device-host owner on a logged-in Mac (Gatekeeper on):
-- Click-to-lend: run `scripts/macos-lend-acceptance.sh`, which records the results in `docs/evidence/macos-lend-acceptance.md`.
+Automated tests are hermetic. They use ephemeral loopback fake servers, fake `adb`/`xcrun` shims, and temporary state directories, and never touch `~/.device-slot`, TCP port 5037, the default CoreSimulator device set, or a paired iPhone. For manual macOS GUI acceptance on a logged-in Mac, run `scripts/macos-lend-acceptance.sh` (results go to `docs/evidence/macos-lend-acceptance.md`).
