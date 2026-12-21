@@ -38,6 +38,14 @@ Evidence kinds follow the resident rules: **executed** (a run that fails when th
 
 The first launch in each test pays cold-start costs (page cache, process startup). `lend offer` waits for the broker's ready ack before it reports `ready`, which is why it is the slowest.
 
+### Audit review fixes (agy-17)
+
+| Finding | Fix | Witness (fails without the fix) |
+|---|---|---|
+| [blocker] A claim with no transport intersection consumed the offer and recorded the rejected claimer's fingerprint (spec §4.3) | `085e5e4`: a picker Deny before the seal is Fresh, so the worker re-enters its wait; `callerFP` is set only after the seal | `TestOfferWorkerTransportDenyNeverConsumes`: a compatible retry on the same link is granted, and an expiry after the Deny records an empty `caller_fp`. `TestClaimBootstrapPickerDenyNeverSeals` replaces `TestClaimBootstrapMatchedRequestSealsEvenOnDeny`, which asserted the defect. |
+| [should] `borrow claim --gui` with a failed browser open used the link and held an invisible lease (spec §4.5); text-mode hold output dropped the fallback URL | `8895c6e`: fail before any broker dial, with a native dialog naming the Terminal fallback; `textBorrowHold` prints `# screen ui: open <url>` as an eval-safe comment | `TestBorrowClaimGUIBrowserFailureLeavesNoInvisibleLease` (zero dials, one dialog, no `#boot=` and no link anywhere, no lease file). `TestBorrowHoldTextShowsTheUIFallback` (the fallback line is there, and `eval` of the output still sets `DEVICE_SLOT_LEASE`). |
+| [should] `lend offer --dry-run` skipped the readiness and WDA capability checks | `192a221`: `PreviewOfferDevice` runs `verifyDeviceIdentity` and `Rights.CapabilitiesFor` the way the reservation does | `TestLendOfferDryRunAgreesWithLive`: dry run and live offer both refuse an iOS simulator with no WDA under `interact`, with `capability_unsupported` and `lend setup --ios`. |
+
 ## Cold-agent suite (§10)
 
 There were 12 cases. Two fresh same-family subagents (general-purpose, no repository context) got only the shipped skill text. That text was extracted from `bin/device-slot --json skill show` (SKILL.md plus `provider`, `local-slots`, `troubleshooting`, and `commands`) into a scratch dir. Each subagent answered six cases with the commands it would run, its message to the human, and what it would avoid. Every extracted command was then run against the branch binary in an empty hermetic state dir with `DEVICE_SLOT_BROKER` set. Every one parsed: none produced `usage_error`. Each ended either `ok` or with the expected `not_found`, `invalid_input` (a synthetic claim link), or `ambiguous_slot`, because no device exists there. The full flows those commands start are covered end to end by the §9 witnesses above.
