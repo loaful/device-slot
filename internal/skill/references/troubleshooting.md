@@ -16,7 +16,8 @@ Consult this reference **only after a command fails** or when checking/upgrading
 - `lease_not_approved` (exit 3): the owner explicitly denied the request (or local caller interrupt cancelled `borrow` before Grant). Stop and ask.
 - `device_code_expired` (exit 3): the invitation expired before Grant (including after Cancel or tab close). Wait for the user to ask to reopen, then start one fresh `borrow` and say it replaces the old link.
 - `approval_binding_failed` / `ticket_invalid` (exit 3): cryptographic verification failed; stop and verify the broker URL and fingerprint with the owner.
-- `capability_unsupported` (exit 5): remote emulators, remote iOS, or unsupported rights/platform modes fail closed; a physical Android phone is required.
+- `lease_pending` (exit 5, retryable): a `borrow --detach` request is not live yet (the owner has not answered, or the path is connecting). Call `borrow wait --request <id>` again; it never cancels the request.
+- `capability_unsupported` (exit 5): no offered device matches the requested platform, kind, rights, or screen (an `info` offer has no screen for `--ui` or `--gui`).
 - `service_not_allowed` (exit 6): forward, reverse, DevTools, or a disallowed ADB/screen input operation was attempted under the granted rights.
 - `broker_unreachable` (exit 1): relay could not be reached; verify the broker URL or retry after the holder exits.
 - `held_by_other` / `cleanup_pending` / `slot_offline` (exit 5): the slot is leased by another owner, parked pending `device-slot unpark <slot>`, or offline.

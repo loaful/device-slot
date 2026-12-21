@@ -1,25 +1,37 @@
 ---
 name: device-slot
-description: Debug and control a remote physical Android phone in one command (`borrow --ui` opens the interactive screen preview and mints a single-use Provider lend link), configure a Provider host to lend phones (`lend setup` / `lend offer`), or lease local Android and iOS device, emulator, and simulator slots (`lease` / `exec` / `devtools` / `screen`).
+description: Debug and control a remote Android or iOS phone, emulator, or simulator in one command (`borrow --ui` opens the screen preview and mints a single-use owner link; `borrow --detach` from a headless executor), claim a device a Provider pre-authorized (`lend offer` link into `borrow claim`), configure a Provider host to lend devices (`lend setup` / `lend offer`), or lease local Android and iOS slots and open a local screen WebUI in one command (`screen serve --ui --detach`, `lease` / `exec` / `devtools`).
 ---
 
 # device-slot
 
-Coordinates exclusive local Android and iOS device slots via `flock` and monotonic per-slot fences, and connects a **Remote Caller** (developer or coding agent) to a **Provider's** physical Android phone over end-to-end encrypted P2P QUIC or WebSocket relay (`borrow --ui` + `lend setup`, zero host daemon).
+Coordinates exclusive local Android and iOS device slots via `flock` and monotonic per-slot fences, and connects a **Remote Caller** (developer or coding agent) to a **Provider's** Android or iOS device over end-to-end encrypted P2P QUIC or WebSocket relay (`borrow --ui` + `lend setup`, zero host daemon).
 
 ## Which role are you?
 
+Route first on where the device is, who needs the screen, and whether the run is pure automated CLI:
+
+| Situation | Do this |
+|---|---|
+| Device on this remote executor, human on a Mac | `device-slot --json lend offer --platform <p> --kind <k>`, send `data.claim_url` 1:1, report `data.stop_argv`, end the turn ([`references/provider.md`](references/provider.md)). Never run `screen ui` here hoping the human can reach its `127.0.0.1`. |
+| Mac that received a claim link | Click it, or pipe it on stdin (never argv) to `device-slot --json borrow claim --ui`. |
+| Remote Caller on a browser-capable Mac | `borrow --ui`: the Caller SOP below. |
+| Headless Caller borrowing a Mac owner's phone | `borrow --detach`, send `data.web_url` 1:1, then `borrow wait --request <id>` in separate bounded calls: **Headless Caller** below. |
+| Local device on a GUI Mac | `device-slot --json screen serve --serial <serial> --ui --detach` (Android) and report `data.stop_argv`. If a `screen.sock` is already served, attach `screen ui` to it. Local iOS has no screen server: say so. |
+| Pure automated CLI | Scoped CLI (`exec --scoped`, `borrow --hold` or `-- <cmd>`), minimum `--rights`, no UI. |
+
 - **Remote Caller** (you need to view, click, or `adb`-debug a remote physical Android phone owned by a human Provider): follow the **Caller SOP** below (`borrow --ui` opens the preview page and mints the Provider link in **one command**). Never run `lease`, `lend setup` (including `--dry-run`), or `lend accept`, and never scan local host config files to guess a broker URL.
 - **Provider helper** (you run on the phone owner's Mac that lends USB Android phones, or a headless executor that pre-authorizes with `lend offer`): read [`references/provider.md`](references/provider.md) (or `device-slot skill show provider`). Only the owner grants, approves, denies, or confirms on the device host; an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
-- **Local agent** (the Android device/emulator or iOS simulator/device is attached to this machine): read [`references/local-slots.md`](references/local-slots.md) (or `device-slot skill show local-slots`) for `ls`, `lease`, `exec`, `devtools`, `screen`, `release`, and `unpark`.
+- **Local agent** (the Android device/emulator or iOS simulator/device is attached to this machine): read [`references/local-slots.md`](references/local-slots.md) (or `device-slot skill show local-slots`) for `ls`, `lease`, `exec`, `devtools`, `screen` (including `screen serve --ui --detach`), `release`, and `unpark`.
 
 ### When to open the WebUI proactively
 
-Open the live browser preview immediately — without waiting for the user to ask for a separate viewer command — whenever a human needs to **see the screen**, **tap / swipe / type** (account login, 2FA, CAPTCHA, system permission dialogs, visual QA, repro walkthroughs), or **monitor progress visually**:
+Default on: open the screen WebUI for the human, local or remote, whenever either holds. Stay headless only for pure automated CLI runs.
 
-- **Remote physical phone or iOS simulator/device (Caller on a local machine):** run `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui` immediately. It opens the local browser preview in waiting state (with a one-click **Copy lend link** button) and switches to Live automatically once the owner clicks **Grant** (use `--rights view --ui` for watch-only).
-- **Local attached Android phone or emulator:** run `device-slot screen ui --phone` (or `--serial <serial>` / `--emulator` / `--physical`) in **one command**. It leases the slot, starts pinned `scrcpy-server`, opens the browser UI, and releases the lease cleanly when the human clicks **Release lease** or presses Ctrl-C — never make the user open two terminals (`screen serve` + `screen ui`) just to view or control a local phone.
-- **Keep headless (`borrow --hold` / `exec`)** only for pure CLI/ADB/CI automation where no human needs to see or touch the screen, or on remote/SSH/cloud executors without a local browser.
+- You run on macOS in a GUI login (`launchctl managername` prints `Aqua`; under SSH it prints `Background`) and the device has a screen.
+- The task needs a human at any point (login, OTP/2FA, CAPTCHA, a permission prompt, a manual repro, a visual check), including mid-task: open it at that moment, without waiting to be asked.
+
+Use the one command for the case: a remote device `borrow --ui` (`--rights view --ui` to watch only), a claim link `borrow claim --ui`, a local Android device `device-slot --json screen serve --serial <serial> --ui --detach` (it exits 0 while a worker holds the lease; report `data.stop_argv`, and never make the user open two terminals). `--ui` opens the browser itself: never print, log, or send its `http://127.0.0.1:<port>/#boot=...` URL.
 
 ## Caller SOP: remote physical Android phone (1 command)
 
@@ -96,6 +108,16 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
 - **Path switches end ADB streams; retry them.** A held lease survives a path switch or reconnect, but every ADB stream in flight at the crossing ends with EOF (no replay): a running `adb install` fails and a streaming `adb logcat` stops. Re-run the command; while nothing is serving, a new `adb` open fails at once with a retryable error instead of waiting. The lease, `ADB_SERVER_SOCKET`, `DEVICE_SLOT_SCREEN_SOCKET`, and the preview tab stay valid.
 - **Scoped ADB socket.** Always pass `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` from the active holder. Never run `adb kill-server`, `adb connect`, `adb root`, or `adb -H`/`-P` (`adb forward`, `adb reverse`, and DevTools are refused on remote lends).
 - **Secrets and consent.** Keep links out of group channels, never write tickets or seeds to disk, never pass `--yes` as consent, and never approve on the owner's behalf.
+- **Bearer links stay out of files and shared channels.** `claim_url`, `web_url`, and any `#boot=` URL go 1:1 to their one recipient (or nowhere, for `#boot=`): never into a file, a log, `/tmp`, or a group chat. Never run `lend offer` on a human's Mac unless they asked.
+
+### Headless Caller (`borrow --detach`)
+
+On an executor where a held background process cannot be read across calls, borrow without blocking. Run each step as its own short call, with no `nohup`, no `&`, and no output redirected to a file:
+
+1. `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --detach` (add `--rights`, `--platform`, `--kind`, `--ui` as above). It exits 0 within seconds with `data.web_url`, `data.caller_fingerprint`, `data.offer_expires_at`, and `data.request_id` while a worker waits for consent.
+2. Send `web_url`, `caller_fingerprint`, and `offer_expires_at` 1:1 to the phone owner, as in step 3 above.
+3. Poll `device-slot --json borrow wait --request <request_id> --timeout 2m`, one call at a time. `lease_pending` (exit 5, retryable) means the owner has not answered yet or the path is connecting: call it again. Once live it prints the same endpoints envelope as `--hold` (`data.adb_server_socket`, `data.device_slot_screen_socket`, `data.device_slot_lease`, ...). `borrow status --request <request_id>` shows the phase without waiting.
+4. End with `device-slot --json borrow release --request <request_id>` in any phase. An ended request answers with its outcome: `lease_not_approved` (denied), `device_code_expired` (expired), `capability_unsupported`, or `lease_expired` (released, ended, or `worker_lost`).
 
 ## Disclosed references (`references/`)
 
