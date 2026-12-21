@@ -165,6 +165,14 @@ interface ChannelAccounting extends ChannelBudget {
   liveLast: number;
 }
 
+interface PairedSockets {
+  gen: number;
+  sockA: WebSocket;
+  attA: DataAttachment;
+  sockB: WebSocket;
+  attB: DataAttachment;
+}
+
 /**
  * An active `/v1/data` channel's reservation in ChannelLedger lasts this long
  * and the alarm renews it at least every half of it. `/v1/lend` active
@@ -187,6 +195,8 @@ export class DataChannel extends DurableObject<Env> {
   private lastGen = 0;
   /** In-memory paired reservation accounting for the active generation; lost on eviction. */
   private accounting: ChannelAccounting | null = null;
+  /** In-memory paired socket + attachment cache for the active generation; lost on eviction. */
+  private paired: PairedSockets | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -209,6 +219,30 @@ export class DataChannel extends DurableObject<Env> {
     return (ws.deserializeAttachment() as DataAttachment | null) ?? null;
   }
 
+  private cachedAtt(ws: WebSocket): DataAttachment | null {
+    const p = this.paired;
+    if (p) {
+      if (ws === p.sockA) return p.attA;
+      if (ws === p.sockB) return p.attB;
+    }
+    return this.att(ws);
+  }
+
+  private setAtt(ws: WebSocket, att: DataAttachment): void {
+    ws.serializeAttachment(att);
+    const p = this.paired;
+    if (!p) return;
+    if (ws === p.sockA) {
+      if (att.phase !== "paired" || att.gen !== p.gen) this.paired = null;
+      else p.attA = att;
+    } else if (ws === p.sockB) {
+      if (att.phase !== "paired" || att.gen !== p.gen) this.paired = null;
+      else p.attB = att;
+    } else if (att.phase === "paired") {
+      this.paired = null;
+    }
+  }
+
   /**
    * A generation above every earlier one of this channel: wall-clock
    * microseconds, bumped past the previous value persisted across eviction.
@@ -223,6 +257,12 @@ export class DataChannel extends DurableObject<Env> {
       const a = this.att(ws);
       return a !== null && a.phase !== "closed" && (gen === undefined || a.gen === gen);
     });
+  }
+
+  private reserve(key: string, gen: number, expiresMs: number): Promise<boolean> {
+    return this.ledger()
+      .reserveChannel(key, gen, expiresMs)
+      .catch(() => false);
   }
 
   private release(key: string, gen: number): Promise<void> {
@@ -266,8 +306,7 @@ export class DataChannel extends DurableObject<Env> {
     const cur = await this.ctx.storage.get<Current>(CURRENT);
     if (!cur || cur.gen !== gen) return;
     if (this.live().some((ws) => this.att(ws)!.gen !== gen)) return;
-    await this.ctx.storage.delete(CURRENT);
-    await this.ctx.storage.deleteAlarm();
+    await Promise.all([this.ctx.storage.delete(CURRENT), this.ctx.storage.deleteAlarm()]);
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -309,7 +348,7 @@ export class DataChannel extends DurableObject<Env> {
     // both believe they are first.
     const others = this.live().filter((ws) => ws !== server);
     if (others.length === 0) {
-      await this.firstData(server, base);
+      this.firstData(server, base);
       return upgraded;
     }
     const peer = others[0]!;
@@ -317,7 +356,7 @@ export class DataChannel extends DurableObject<Env> {
     if (others.length > 1 || pa.mode !== "data" || pa.role === role || pa.phase !== "waiting") {
       // Duplicate role or a third socket: refused like the Go broker's
       // second-peer checks (accept, then close).
-      server.serializeAttachment({ ...base, phase: "closed" } satisfies DataAttachment);
+      this.setAtt(server, { ...base, phase: "closed" });
       server.close(1008, "data channel already has this peer");
       return upgraded;
     }
@@ -396,35 +435,61 @@ export class DataChannel extends DurableObject<Env> {
       bytes: 0,
       frames: 0,
     };
-    server.serializeAttachment(att);
+    this.setAtt(server, att);
     await this.firstLend(server, att);
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** First `/v1/data` peer: reserve a pending rendezvous slot with the configured timer (default 20 s). */
-  private async firstData(server: WebSocket, base: DataAttachment): Promise<void> {
+  /**
+   * First `/v1/data` peer: synchronously assigns the generation, arms the
+   * rendezvous timer, and starts `reserveChannel` (recorded in `this.reserving`
+   * so a racing partner awaits it), then settles `1013` pending-cap refusal or
+   * `LAST_GEN` persistence in `ctx.waitUntil` so `101` returns without waiting
+   * on the cross-DO ledger RTT.
+   */
+  private firstData(server: WebSocket, base: DataAttachment): void {
     const gen = this.nextGen();
-    server.serializeAttachment({ ...base, gen, generation: gen } satisfies DataAttachment);
+    this.paired = null;
+    this.setAtt(server, { ...base, gen, generation: gen });
     this.early = [];
     this.earlyBytes = 0;
     if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
     this.rendezvousTimer = setTimeout(() => this.rendezvousExpired(gen), this.limits.rendezvousMs);
-    const reserved = this.ledger()
-      .reserveChannel(base.key, gen, base.last + this.limits.rendezvousMs + 5_000)
-      .catch(() => false);
+    const pendingUntil = base.last + this.limits.rendezvousMs + 5_000;
+    const reserved = this.reserve(base.key, gen, pendingUntil);
     this.reserving.set(gen, reserved);
+    this.ctx.waitUntil(this.settleFirstData(server, base.key, gen, pendingUntil, reserved));
+  }
+
+  private async settleFirstData(
+    server: WebSocket,
+    key: string,
+    gen: number,
+    pendingUntil: number,
+    reserved: Promise<boolean>,
+  ): Promise<void> {
     const ok = await reserved;
     this.reserving.delete(gen);
     if (!ok) {
       // Pending-rendezvous capacity reached (the Go broker accepts and drops
       // the socket), or a newer attempt already holds the key.
       this.closeAttempt(gen, 1013, "broker pending rendezvous limit reached");
-    } else if (this.live(gen).length === 0) {
+      return;
+    }
+    if (this.live(gen).length === 0) {
       // Closed while the reservation was in flight; its own release may
       // have reached ChannelLedger first.
-      void this.release(base.key, gen);
-    } else {
-      await this.ctx.storage.put<number>(LAST_GEN, gen);
+      await this.release(key, gen);
+      return;
+    }
+    const cur = this.att(server);
+    if (cur && cur.gen === gen && cur.phase === "waiting") {
+      this.setAtt(server, { ...cur, reservedUntil: pendingUntil });
+    }
+    try {
+      await this.ctx.storage.put<number>(LAST_GEN, Math.max(gen, this.lastGen));
+    } catch {
+      // Evicted after reservation; constructor recovers gen from live socket attachments.
     }
   }
 
@@ -435,9 +500,7 @@ export class DataChannel extends DurableObject<Env> {
    */
   private async firstLend(server: WebSocket, att: DataAttachment): Promise<void> {
     const { key, gen, deadline } = att;
-    const reserved = this.ledger()
-      .reserveChannel(key, gen, deadline + LEND_RESERVATION_GRACE_MS)
-      .catch(() => false);
+    const reserved = this.reserve(key, gen, deadline + LEND_RESERVATION_GRACE_MS);
     this.reserving.set(gen, reserved);
     const ok = await reserved;
     this.reserving.delete(gen);
@@ -449,15 +512,20 @@ export class DataChannel extends DurableObject<Env> {
       void this.release(key, gen);
       return;
     }
-    await this.ctx.storage.put<number>(LAST_GEN, gen);
     // If a host already started pairing while reserveChannel was in flight,
     // pairLendHost() owns CURRENT and the alarm; never overwrite it.
     const curAtt = this.att(server);
     if (!curAtt || curAtt.phase !== "waiting" || curAtt.gen !== gen) {
+      await this.ctx.storage.put<number>(LAST_GEN, Math.max(gen, this.lastGen));
       return;
     }
-    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline });
-    await this.ctx.storage.setAlarm(deadline);
+    await Promise.all([
+      this.ctx.storage.put<number | Current>({
+        [LAST_GEN]: Math.max(gen, this.lastGen),
+        [CURRENT]: { key, gen, mode: "lend", deadline },
+      }),
+      this.ctx.storage.setAlarm(deadline),
+    ]);
   }
 
   /**
@@ -474,10 +542,12 @@ export class DataChannel extends DurableObject<Env> {
   private async pairLendHost(peer: WebSocket, pa: DataAttachment, key: string, rid: string): Promise<Response> {
     const gen = pa.gen;
     const offerDeadline = pa.deadline;
-    peer.serializeAttachment({ ...pa, phase: "pairing" } satisfies DataAttachment);
+    this.setAtt(peer, { ...pa, phase: "pairing" });
     if (offerDeadline > 0) {
-      await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: offerDeadline });
-      await this.ctx.storage.setAlarm(offerDeadline);
+      await Promise.all([
+        this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: offerDeadline }),
+        this.ctx.storage.setAlarm(offerDeadline),
+      ]);
     }
 
     const reserved = await (this.reserving.get(gen) ?? Promise.resolve(true));
@@ -532,15 +602,15 @@ export class DataChannel extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server, ["host"]);
-    peer.serializeAttachment({
+    this.setAtt(peer, {
       ...curPeer,
       phase: "paired",
       offerDeadline: curOfferDeadline,
       deadline: finalPairedDeadline,
       reservedUntil,
       last: now,
-    } satisfies DataAttachment);
-    server.serializeAttachment({
+    });
+    this.setAtt(server, {
       mode: "lend",
       key,
       rid,
@@ -554,28 +624,49 @@ export class DataChannel extends DurableObject<Env> {
       last: now,
       bytes: 0,
       frames: 0,
-    } satisfies DataAttachment);
+    });
+    this.paired = null;
 
-    await this.ctx.storage.put<number>(LAST_GEN, gen);
-    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "lend", deadline: finalPairedDeadline });
-    await this.armAlarm(now, finalPairedDeadline, now);
+    await Promise.all([
+      this.ctx.storage.put<number | Current>({
+        [LAST_GEN]: Math.max(gen, this.lastGen),
+        [CURRENT]: { key, gen, mode: "lend", deadline: finalPairedDeadline },
+      }),
+      this.armAlarm(now, finalPairedDeadline, now),
+    ]);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   /** The partner arrived (`/v1/data`): take an active slot, then start forwarding. */
   private async second(server: WebSocket, peer: WebSocket, base: DataAttachment): Promise<void> {
     const { key, gen } = base;
-    server.serializeAttachment({ ...base, phase: "pairing" } satisfies DataAttachment);
-    peer.serializeAttachment({ ...this.att(peer)!, phase: "pairing" } satisfies DataAttachment);
+    const peerPrev = this.att(peer)!;
+    const unconfirmedAfterEvict = peerPrev.reservedUntil === 0 && !this.reserving.has(gen);
+    this.setAtt(server, { ...base, phase: "pairing" });
+    this.setAtt(peer, { ...peerPrev, phase: "pairing" });
 
     const reserved = await (this.reserving.get(gen) ?? Promise.resolve(true));
-    if (!reserved || this.live(gen).length < 2) {
+    if (!reserved) {
+      this.closeAttempt(gen, 1013, "broker pending rendezvous limit reached");
+      return;
+    }
+    if (this.live(gen).length < 2) {
       this.closeAttempt(gen, 1000, "peer closed");
       return;
     }
     const nowBeforeActivate = Date.now();
     const reservedUntil = this.reservationUntil("data", nowBeforeActivate, 0);
-    const granted = await this.activate(key, gen, reservedUntil);
+    let granted = await this.activate(key, gen, reservedUntil);
+    if (!granted && unconfirmedAfterEvict) {
+      // DO was evicted before settleFirstData confirmed reserveChannel: recover
+      // if pending capacity allows, or surface the pending-cap 1013 refusal.
+      const lateReserved = await this.reserve(key, gen, nowBeforeActivate + this.limits.rendezvousMs + 5_000);
+      if (!lateReserved) {
+        this.closeAttempt(gen, 1013, "broker pending rendezvous limit reached");
+        return;
+      }
+      granted = await this.activate(key, gen, reservedUntil);
+    }
     if (!granted) {
       this.closeAttempt(gen, 1013, "broker active data channel limit reached");
       return;
@@ -593,7 +684,7 @@ export class DataChannel extends DurableObject<Env> {
     const now = Date.now();
     const deadline = this.limits.maxLifetimeMs > 0 ? now + this.limits.maxLifetimeMs : 0;
     for (const ws of this.live(gen)) {
-      ws.serializeAttachment({ ...this.att(ws)!, phase: "paired", deadline, reservedUntil, last: now } satisfies DataAttachment);
+      this.setAtt(ws, { ...this.att(ws)!, phase: "paired", deadline, reservedUntil, last: now });
     }
     if (this.rendezvousTimer !== undefined) clearTimeout(this.rendezvousTimer);
     this.rendezvousTimer = undefined;
@@ -602,9 +693,14 @@ export class DataChannel extends DurableObject<Env> {
     for (const { from, m } of held) {
       if (!this.relay(from, m, now)) return;
     }
-    await this.ctx.storage.put<number>(LAST_GEN, gen);
-    await this.ctx.storage.put<Current>(CURRENT, { key, gen, mode: "data", deadline });
-    await this.armAlarm(now, deadline, now);
+    this.paired = null;
+    await Promise.all([
+      this.ctx.storage.put<number | Current>({
+        [LAST_GEN]: Math.max(gen, this.lastGen),
+        [CURRENT]: { key, gen, mode: "data", deadline },
+      }),
+      this.armAlarm(now, deadline, now),
+    ]);
   }
 
   private rendezvousExpired(gen: number): void {
@@ -623,6 +719,7 @@ export class DataChannel extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    this.paired = null;
     const allLive = this.live();
     const cur = await this.ctx.storage.get<Current>(CURRENT);
     if (cur && !allLive.some((ws) => this.att(ws)!.gen === cur.gen)) {
@@ -684,7 +781,7 @@ export class DataChannel extends DurableObject<Env> {
     if (renewed) {
       for (const ws of socks) {
         const cur = this.att(ws)!;
-        ws.serializeAttachment({ ...cur, reservedUntil, last: Math.max(cur.last, last) } satisfies DataAttachment);
+        this.setAtt(ws, { ...cur, reservedUntil, last: Math.max(cur.last, last) });
       }
       if (this.accounting && this.accounting.gen === a.gen) {
         this.accounting.persistedLast = Math.max(this.accounting.persistedLast, last);
@@ -694,7 +791,7 @@ export class DataChannel extends DurableObject<Env> {
       if (last > curAttLast) {
         const first = socks[0]!;
         const cur = this.att(first)!;
-        first.serializeAttachment({ ...cur, last } satisfies DataAttachment);
+        this.setAtt(first, { ...cur, last });
         if (this.accounting && this.accounting.gen === a.gen) {
           this.accounting.persistedLast = Math.max(this.accounting.persistedLast, last);
         }
@@ -704,7 +801,7 @@ export class DataChannel extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const a = this.att(ws);
+    const a = this.cachedAtt(ws);
     if (!a || a.phase === "closed") return;
     const n = frameBytes(message);
     if (n > MAX_DATA_MESSAGE_BYTES) {
@@ -725,7 +822,7 @@ export class DataChannel extends DurableObject<Env> {
       this.earlyBytes += n;
       return;
     }
-    this.relay(ws, message, Date.now());
+    this.relay(ws, message, Date.now(), n);
   }
 
   /** Quantization interval for persisted `last` activity timestamps (at most 1 s). */
@@ -777,22 +874,57 @@ export class DataChannel extends DurableObject<Env> {
   }
 
   /**
+   * Resolves and caches the active paired sockets and attachments on cold start,
+   * hibernation wake, or cache invalidation so steady-state frames avoid
+   * per-frame `getWebSockets()` and JSON `deserializeAttachment()` calls.
+   */
+  private hydratePaired(from: WebSocket): PairedSockets | null {
+    const a = this.att(from);
+    if (!a || a.phase !== "paired") return null;
+    let peer: WebSocket | undefined;
+    let pa: DataAttachment | null = null;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === from) continue;
+      const cand = this.att(ws);
+      if (cand !== null && cand.phase !== "closed" && cand.gen === a.gen) {
+        peer = ws;
+        pa = cand;
+        break;
+      }
+    }
+    if (!peer || !pa) {
+      this.closeAttempt(a.gen, 1000, "peer closed");
+      return null;
+    }
+    const entry: PairedSockets = { gen: a.gen, sockA: from, attA: a, sockB: peer, attB: pa };
+    if (pa.phase === "paired") {
+      this.paired = entry;
+    }
+    return entry;
+  }
+
+  /**
    * Forwards one frame from `from` to its partner after the lifetime,
    * reservation, idle, and paired bidirectional byte/frame cap checks.
    * Persists a bounded reservation chunk before forwarding whenever the
    * in-memory allowance is exhausted or `last` quantization expires.
    * Returns false once the channel is closed.
    */
-  private relay(from: WebSocket, message: string | ArrayBuffer, now: number): boolean {
-    const a = this.att(from);
-    if (!a || a.phase !== "paired") return false;
-    const label = a.mode === "lend" ? "lend channel" : "data channel";
-    const peer = this.live(a.gen).find((p) => p !== from);
-    if (!peer) {
-      this.closeAttempt(a.gen, 1000, "peer closed");
-      return false;
+  private relay(from: WebSocket, message: string | ArrayBuffer, now: number, precomputedBytes?: number): boolean {
+    let p = this.paired;
+    let isA = false;
+    if (p && from === p.sockA) {
+      isA = true;
+    } else if (!p || from !== p.sockB) {
+      p = this.hydratePaired(from);
+      if (!p) return false;
+      isA = from === p.sockA;
     }
-    const pa = this.att(peer)!;
+    const a = isA ? p.attA : p.attB;
+    const peer = isA ? p.sockB : p.sockA;
+    const pa = isA ? p.attB : p.attA;
+    if (a.phase !== "paired") return false;
+    const label = a.mode === "lend" ? "lend channel" : "data channel";
     if (a.deadline > 0 && now >= a.deadline) {
       this.closeAttempt(a.gen, 1008, `${label} lifetime reached`);
       return false;
@@ -813,7 +945,7 @@ export class DataChannel extends DurableObject<Env> {
       return false;
     }
 
-    const n = frameBytes(message);
+    const n = precomputedBytes ?? frameBytes(message);
     const maxBytes = a.mode === "lend" ? this.limits.lendMaxBytes : this.limits.maxBytes;
     const maxFrames = a.mode === "lend" ? this.limits.lendMaxFrames : this.limits.maxFrames;
     const plan = planForwardReservation(acc, n, maxBytes, maxFrames);
@@ -826,12 +958,12 @@ export class DataChannel extends DurableObject<Env> {
     const persistLast = now - acc.persistedLast >= this.lastActivityQuantumMs();
     if (plan.addBytes > 0 || plan.addFrames > 0 || persistLast) {
       const nextLast = Math.max(a.last, now);
-      from.serializeAttachment({
+      this.setAtt(from, {
         ...a,
         last: nextLast,
         bytes: a.bytes + plan.addBytes,
         frames: a.frames + plan.addFrames,
-      } satisfies DataAttachment);
+      });
       acc.reservedBytes += plan.addBytes;
       acc.reservedFrames += plan.addFrames;
       acc.persistedLast = Math.max(attLast, nextLast);
@@ -860,18 +992,24 @@ export class DataChannel extends DurableObject<Env> {
 
   /** Either side ending ends the splice for both, as in spliceDataPair. */
   private endFrom(ws: WebSocket): void {
-    const a = this.att(ws);
+    const a = this.cachedAtt(ws);
     if (!a || a.phase === "closed") return;
-    this.closeAttempt(a.gen, 1000, "peer closed");
+    this.setAtt(ws, { ...a, phase: "closed" });
+    try {
+      ws.close(1000, "peer closed");
+    } catch {
+      // already closing
+    }
+    this.closeAttempt(a.gen, 1000, "peer closed", a.key);
   }
 
   /** Synchronously marks and closes every live socket of attempt `gen`; returns its key or null. */
-  private closeAttemptSockets(gen: number, code: number, reason: string): string | null {
+  private closeAttemptSockets(gen: number, code: number, reason: string, fallbackKey?: string): string | null {
     const socks = this.live(gen);
-    if (socks.length === 0) return null;
-    const key = this.att(socks[0]!)!.key;
+    if (socks.length === 0 && fallbackKey === undefined) return null;
+    const key = socks.length > 0 ? this.att(socks[0]!)!.key : fallbackKey!;
     for (const ws of socks) {
-      ws.serializeAttachment({ ...this.att(ws)!, phase: "closed" } satisfies DataAttachment);
+      this.setAtt(ws, { ...this.att(ws)!, phase: "closed" });
       try {
         ws.close(code, reason);
       } catch {
@@ -882,6 +1020,7 @@ export class DataChannel extends DurableObject<Env> {
     this.rendezvousTimer = undefined;
     this.early = [];
     this.earlyBytes = 0;
+    if (this.paired?.gen === gen) this.paired = null;
     if (this.accounting?.gen === gen) this.accounting = null;
     return key;
   }
@@ -890,11 +1029,15 @@ export class DataChannel extends DurableObject<Env> {
    * Closes every live socket of attempt `gen`, clears local state only if it
    * still belongs to `gen`, and releases its reservation in ChannelLedger.
    */
-  private closeAttempt(gen: number, code: number, reason: string): void {
-    const key = this.closeAttemptSockets(gen, code, reason);
+  private closeAttempt(gen: number, code: number, reason: string, fallbackKey?: string): void {
+    const key = this.closeAttemptSockets(gen, code, reason, fallbackKey);
     if (key === null) return;
-    void this.clearLocalStateIfGen(gen).catch(() => {});
-    if (gen !== 0) void this.release(key, gen);
+    this.ctx.waitUntil(
+      (async () => {
+        await this.clearLocalStateIfGen(gen).catch(() => {});
+        if (gen !== 0) await this.release(key, gen);
+      })(),
+    );
   }
 
   /**
