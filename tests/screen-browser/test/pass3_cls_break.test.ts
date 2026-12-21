@@ -1022,148 +1022,162 @@ test(
           const grantingGate = new Promise<void>((resolve) => {
             releaseGrantingState = resolve;
           });
+          let holdInitialActiveState = true;
+          let releaseDelayedTelemetry!: () => void;
+          const delayedTelemetryGate = new Promise<void>((resolve) => {
+            releaseDelayedTelemetry = resolve;
+          });
           let closing = false;
-          // Match by URL pathname so versioned long-polls (/api/state?wait_version=...) are intercepted too.
-          await iosPage.route(
-            (url) => url.pathname === "/api/state",
-            async (route) => {
-              if (closing) {
-                await route.abort().catch(() => {});
-                return;
-              }
-              let resp;
-              try {
-                resp = await route.fetch();
-              } catch {
-                return;
-              }
-              const text = await resp.text();
-              if (closing) return;
-              let parsed: {
-                phase?: string;
-                active?: { wda_status?: string; link?: { state?: string } };
-              } | null = null;
-              try {
-                parsed = JSON.parse(text) as {
+          try {
+            // Match by URL pathname so versioned long-polls (/api/state?wait_version=...) are intercepted too.
+            await iosPage.route(
+              (url) => url.pathname === "/api/state",
+              async (route) => {
+                if (closing) {
+                  await route.abort().catch(() => {});
+                  return;
+                }
+                let resp;
+                try {
+                  resp = await route.fetch();
+                } catch {
+                  return;
+                }
+                const text = await resp.text();
+                if (closing) return;
+                let parsed: {
                   phase?: string;
                   active?: { wda_status?: string; link?: { state?: string } };
+                } | null = null;
+                try {
+                  parsed = JSON.parse(text) as {
+                    phase?: string;
+                    active?: { wda_status?: string; link?: { state?: string } };
+                  };
+                } catch {
+                  // pass through raw response
+                }
+                if (holdGrantingState && parsed?.phase === "active") {
+                  holdGrantingState = false;
+                  await grantingGate;
+                  if (closing) return;
+                }
+                let outBody = text;
+                if (
+                  scenario.omitInitialWDA &&
+                  holdInitialActiveState &&
+                  parsed?.phase === "active" &&
+                  parsed.active &&
+                  parsed.active.link?.state === "live"
+                ) {
+                  omittedInitialWDA = true;
+                  delete parsed.active.wda_status;
+                  outBody = JSON.stringify(parsed);
+                } else if (delayedReconnectingCount === 0 && parsed?.active?.link?.state === "reconnecting") {
+                  delayedReconnectingCount++;
+                  await delayedTelemetryGate;
+                  if (closing) return;
+                  await new Promise((r) => setTimeout(r, 600));
+                  if (closing) return;
+                }
+                await route.fulfill({ response: resp, body: outBody }).catch(() => {});
+              },
+            );
+
+            await iosPage.goto(iosProc.ready, { waitUntil: "domcontentloaded" });
+            await iosPage.waitForSelector("#view-pending:not([hidden])");
+            if (scenario.lang === "en") {
+              await iosPage.click("#btn-lang-en");
+            }
+            await iosPage.click("#device-list input[value='589C0CBE-9DBE-4537-8961-C899FAAAF66C']");
+            await iosPage.click("#btn-grant");
+
+            if (scenario.checkGrantingOverlap) {
+              await iosPage.waitForSelector("#view-granting:not([hidden])");
+              await iosPage.waitForSelector("#granting-meta:not([hidden])");
+              // Compare painted text Range rectangles (not grid-track element boxes) so overflow into dd is caught.
+              const overlap = await iosPage.evaluate(() => {
+                const textRect = (el: HTMLElement) => {
+                  const range = document.createRange();
+                  range.selectNodeContents(el);
+                  return range.getBoundingClientRect();
                 };
-              } catch {
-                // pass through raw response
-              }
-              if (holdGrantingState && parsed?.phase === "active") {
-                holdGrantingState = false;
-                await grantingGate;
-                if (closing) return;
-              }
-              let outBody = text;
-              if (
-                scenario.omitInitialWDA &&
-                !omittedInitialWDA &&
-                parsed?.phase === "active" &&
-                parsed.active &&
-                parsed.active.link?.state === "live"
-              ) {
-                omittedInitialWDA = true;
-                delete parsed.active.wda_status;
-                outBody = JSON.stringify(parsed);
-              } else if (delayedReconnectingCount === 0 && parsed?.active?.link?.state === "reconnecting") {
-                delayedReconnectingCount++;
-                await new Promise((r) => setTimeout(r, 1100));
-                if (closing) return;
-              }
-              await route.fulfill({ response: resp, body: outBody }).catch(() => {});
-            },
-          );
+                const r1 = textRect(document.getElementById("dt-granting-fp")!);
+                const r2 = textRect(document.getElementById("granting-fp")!);
+                const horizOverlap = Math.min(r1.right, r2.right) - Math.max(r1.left, r2.left);
+                const vertOverlap = Math.min(r1.bottom, r2.bottom) - Math.max(r1.top, r2.top);
+                return { dtRight: r1.right, ddLeft: r2.left, horizOverlap, vertOverlap };
+              });
+              assert.ok(
+                overlap.horizOverlap <= 0.5 || overlap.vertOverlap <= 0.5,
+                `S2-2: EN #dt-granting-fp text Range overlaps #granting-fp at 1440x900: ${JSON.stringify(overlap)}`,
+              );
+              releaseGrantingState();
+            }
 
-          await iosPage.goto(iosProc.ready, { waitUntil: "domcontentloaded" });
-          await iosPage.waitForSelector("#view-pending:not([hidden])");
-          if (scenario.lang === "en") {
-            await iosPage.click("#btn-lang-en");
-          }
-          await iosPage.click("#device-list input[value='589C0CBE-9DBE-4537-8961-C899FAAAF66C']");
-          await iosPage.click("#btn-grant");
-
-          if (scenario.checkGrantingOverlap) {
-            await iosPage.waitForSelector("#view-granting:not([hidden])");
-            await iosPage.waitForSelector("#granting-meta:not([hidden])");
-            // Compare painted text Range rectangles (not grid-track element boxes) so overflow into dd is caught.
-            const overlap = await iosPage.evaluate(() => {
-              const textRect = (el: HTMLElement) => {
-                const range = document.createRange();
-                range.selectNodeContents(el);
-                return range.getBoundingClientRect();
-              };
-              const r1 = textRect(document.getElementById("dt-granting-fp")!);
-              const r2 = textRect(document.getElementById("granting-fp")!);
-              const horizOverlap = Math.min(r1.right, r2.right) - Math.max(r1.left, r2.left);
-              const vertOverlap = Math.min(r1.bottom, r2.bottom) - Math.max(r1.top, r2.top);
-              return { dtRight: r1.right, ddLeft: r2.left, horizOverlap, vertOverlap };
+            await iosPage.waitForSelector("#view-active:not([hidden])");
+            await iosPage.waitForSelector('#active-link-pill[data-link-state="live"]');
+            if (scenario.omitInitialWDA) {
+              assert.equal(omittedInitialWDA, true, "expected initial active iOS snapshot to omit wda_status");
+              assert.equal(
+                await iosPage.locator("#active-wda-pill").isVisible(),
+                false,
+                "initial active iOS snapshot without wda_status should keep #active-wda-pill hidden",
+              );
+            }
+            await iosPage.evaluate(async () => {
+              const el = document.getElementById("view-active");
+              if (el) await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {})));
             });
+            await resetCLS(iosPage);
+            const stopBeforeY = await iosPage.evaluate(() => {
+              const r = document.getElementById("btn-stop")!.getBoundingClientRect();
+              return r.y + window.scrollY;
+            });
+            const stripBeforeH = await iosPage.evaluate(
+              () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
+            );
+            holdInitialActiveState = false;
+            releaseDelayedTelemetry();
+
+            await iosPage.waitForSelector('#active-link-pill[data-link-state="reconnecting"]', { timeout: 6000 });
+            await iosPage.waitForSelector('#active-wda-pill[data-wda-state="degraded"]', { timeout: 6000 });
             assert.ok(
-              overlap.horizOverlap <= 0.5 || overlap.vertOverlap <= 0.5,
-              `S2-2: EN #dt-granting-fp text Range overlaps #granting-fp at 1440x900: ${JSON.stringify(overlap)}`,
+              delayedReconnectingCount >= 1,
+              `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): expected delayed /api/state?wait_version= branch to run`,
             );
-            releaseGrantingState();
-          }
-
-          await iosPage.waitForSelector("#view-active:not([hidden])");
-          await iosPage.waitForSelector('#active-link-pill[data-link-state="live"]');
-          if (scenario.omitInitialWDA) {
-            assert.equal(omittedInitialWDA, true, "expected initial active iOS snapshot to omit wda_status");
+            const stopAfterY = await iosPage.evaluate(() => {
+              const r = document.getElementById("btn-stop")!.getBoundingClientRect();
+              return r.y + window.scrollY;
+            });
+            const stripAfterH = await iosPage.evaluate(
+              () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
+            );
             assert.equal(
-              await iosPage.locator("#active-wda-pill").isVisible(),
-              false,
-              "initial active iOS snapshot without wda_status should keep #active-wda-pill hidden",
+              Math.round(stopAfterY),
+              Math.round(stopBeforeY),
+              `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): #btn-stop shifted on delayed iOS telemetry`,
             );
+            assert.equal(
+              Math.round(stripAfterH),
+              Math.round(stripBeforeH),
+              `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): .telemetry-strip grew (${stripBeforeH} -> ${stripAfterH})`,
+            );
+            const iosCLS = await readCLS(iosPage, false);
+            assert.equal(
+              iosCLS.total,
+              0,
+              `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): expected CLS === 0 on delayed iOS telemetry update, got ${iosCLS.total}: ${JSON.stringify(iosCLS.entries)}`,
+            );
+
+            await assertClean(iosPage, iosObs, `lendui iOS delayed telemetry ${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}`);
+          } finally {
+            closing = true;
+            releaseGrantingState();
+            releaseDelayedTelemetry();
+            await iosPage.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+            await iosCtx.close().catch(() => {});
           }
-          await iosPage.evaluate(async () => {
-            const el = document.getElementById("view-active");
-            if (el) await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {})));
-          });
-          await resetCLS(iosPage);
-          const stopBeforeY = await iosPage.evaluate(() => {
-            const r = document.getElementById("btn-stop")!.getBoundingClientRect();
-            return r.y + window.scrollY;
-          });
-          const stripBeforeH = await iosPage.evaluate(
-            () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
-          );
-
-          await iosPage.waitForSelector('#active-link-pill[data-link-state="reconnecting"]', { timeout: 6000 });
-          await iosPage.waitForSelector('#active-wda-pill[data-wda-state="degraded"]', { timeout: 6000 });
-          assert.ok(
-            delayedReconnectingCount >= 1,
-            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): expected delayed /api/state?wait_version= branch to run`,
-          );
-          const stopAfterY = await iosPage.evaluate(() => {
-            const r = document.getElementById("btn-stop")!.getBoundingClientRect();
-            return r.y + window.scrollY;
-          });
-          const stripAfterH = await iosPage.evaluate(
-            () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
-          );
-          assert.equal(
-            Math.round(stopAfterY),
-            Math.round(stopBeforeY),
-            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): #btn-stop shifted on delayed iOS telemetry`,
-          );
-          assert.equal(
-            Math.round(stripAfterH),
-            Math.round(stripBeforeH),
-            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): .telemetry-strip grew (${stripBeforeH} -> ${stripAfterH})`,
-          );
-          const iosCLS = await readCLS(iosPage, false);
-          assert.equal(
-            iosCLS.total,
-            0,
-            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): expected CLS === 0 on delayed iOS telemetry update, got ${iosCLS.total}: ${JSON.stringify(iosCLS.entries)}`,
-          );
-
-          await assertClean(iosPage, iosObs, `lendui iOS delayed telemetry ${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}`);
-          closing = true;
-          await iosPage.unrouteAll({ behavior: "ignoreErrors" });
-          await iosCtx.close();
         } finally {
           await iosProc.stop();
         }
