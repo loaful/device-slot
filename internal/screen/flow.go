@@ -224,6 +224,29 @@ func (c *CreditWindow) OnSendKey(seq uint64) {
 	c.mu.Unlock()
 }
 
+// NoteWireSend refreshes the send timestamp of an in-flight frame when the
+// lane writer actually hands it to lane.Video.Write (clamping any frames still
+// queued behind it in vidCh to at least at), so time spent waiting behind an
+// earlier frame's serialization does not prematurely age subsequent frames'
+// 4 s busy-direction stall clock.
+func (c *CreditWindow) NoteWireSend(seq uint64, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, s := range c.inFlightSeqs {
+		if s < seq {
+			continue
+		}
+		if s == seq {
+			for j := i; j < len(c.inFlightAt); j++ {
+				if at.After(c.inFlightAt[j]) {
+					c.inFlightAt[j] = at
+				}
+			}
+		}
+		return
+	}
+}
+
 // maxSerializationFrames caps SerializationFrames (4 s at 60 fps).
 const maxSerializationFrames = 240
 

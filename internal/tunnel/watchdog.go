@@ -31,6 +31,11 @@ const (
 	DefaultDataRXReportInterval = 500 * time.Millisecond
 
 	dataTXBucketGranularity = 100 * time.Millisecond
+
+	// maxExpiredActiveChallenges bounds the ring of recently expired active
+	// challenges whose late authenticated replies (within BusyAckTimeout)
+	// still prove end-to-end liveness under TCP HoL / bufferbloat.
+	maxExpiredActiveChallenges = 4
 )
 
 // WatchdogConfig tunes the independent monotonic liveness watchdog (spec §5.4).
@@ -138,6 +143,7 @@ type livenessWatchdog struct {
 	wasActive   bool
 	nextSched   time.Duration
 	outstanding []activeChallenge
+	expired     []activeChallenge
 	misses      int
 	// rtt is the smoothed round trip of answered liveness challenges (an
 	// EWMA, 1/8 weight; zero until the first answer): the carrier RTT a
@@ -219,7 +225,7 @@ func (w *livenessWatchdog) OnCtlAuthRX() {
 }
 
 // OnCtlAck handles an inbound ctl ack message, clearing any matching in-flight
-// challenge and advancing peerDataRXSeq if piggybacked.
+// or recently expired challenge and advancing peerDataRXSeq if piggybacked.
 func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq uint64) {
 	if w == nil {
 		return
@@ -236,23 +242,47 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 		w.misses = 0
 		w.sampleRTTLocked(now - w.challengeRTTFrom)
 	}
+	matched := false
 	for i, c := range w.outstanding {
 		if c.nonce != nonce || c.attempt != attempt {
 			continue
 		}
-		w.sampleRTTLocked(now - c.sentAt)
+		matched = true
 		w.outstanding = append(w.outstanding[:i], w.outstanding[i+1:]...)
-		if now < c.sched+w.cfg.ActiveReplyDeadline {
+		if now-c.sched < max(w.cfg.ActiveReplyDeadline, w.cfg.BusyAckTimeout) {
+			w.sampleRTTLocked(now - c.sentAt)
 			w.misses = 0
 		} else {
 			w.misses++
 		}
 		break
 	}
+	if !matched {
+		for i, c := range w.expired {
+			if c.nonce != nonce || c.attempt != attempt {
+				continue
+			}
+			w.expired = append(w.expired[:i], w.expired[i+1:]...)
+			if now-c.sched < w.cfg.BusyAckTimeout {
+				w.sampleRTTLocked(now - c.sentAt)
+				w.misses = 0
+			}
+			break
+		}
+	}
 	if peerDataSeq > 0 {
 		w.advancePeerDataRXLocked(peerDataSeq)
 	}
 	w.mu.Unlock()
+}
+
+func (w *livenessWatchdog) pushExpiredLocked(c activeChallenge) {
+	if len(w.expired) >= maxExpiredActiveChallenges {
+		copy(w.expired, w.expired[1:])
+		w.expired[len(w.expired)-1] = c
+		return
+	}
+	w.expired = append(w.expired, c)
 }
 
 func (w *livenessWatchdog) sampleRTTLocked(d time.Duration) {
@@ -454,8 +484,13 @@ func (w *livenessWatchdog) step() bool {
 	// 1. Ctl challenges: scheduled every second while active, after the
 	// idle timeout otherwise.
 	if active {
+		for len(w.expired) > 0 && now-w.expired[0].sched >= w.cfg.BusyAckTimeout {
+			w.expired = w.expired[1:]
+		}
 		for len(w.outstanding) > 0 && now >= w.outstanding[0].sched+w.cfg.ActiveReplyDeadline {
+			c := w.outstanding[0]
 			w.outstanding = w.outstanding[1:]
+			w.pushExpiredLocked(c)
 			w.misses++
 		}
 		if w.misses >= w.cfg.ActiveMisses {

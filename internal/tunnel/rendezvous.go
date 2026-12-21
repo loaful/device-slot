@@ -29,8 +29,8 @@ import (
 //     is retried like a lost socket until that TTL has passed.
 //
 // The first pair to finish its mutually authenticated handshake is the
-// recovery ctl. Each connect is bounded to 1 s; the caller's ctx (Stop, the
-// grace window) cancels everything.
+// recovery ctl. Each connect is bounded to 4 s (overridable via ConnectBound);
+// the caller's ctx (Stop, the grace window) cancels everything.
 
 // LadderChannel names slot s of rendezvous generation rgen.
 func LadderChannel(rgen uint64, s int) string { return fmt.Sprintf("rv-%d-%d", rgen, s) }
@@ -103,6 +103,9 @@ type LadderConfig struct {
 	// the Caller's Commit (default 3 s; a governed candidate waits while
 	// the Caller measures it).
 	CommitWait time.Duration
+	// ConnectBound overrides the per-attempt broker WebSocket dial bound
+	// when used with RelayRecovery (default DefaultRecoveryConnectBound = 4 s).
+	ConnectBound time.Duration
 }
 
 // LadderResult is the pair DialLadder returned.

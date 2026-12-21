@@ -51,6 +51,10 @@ type RemoteProxyConfig struct {
 	// LinkPath, when non-nil, reports the carrier path for status records
 	// (no addresses, zero secrets).
 	LinkPath func() string
+	// CarrierRTT, when non-nil, reports the serving carrier's smoothed RTT so
+	// initial stream subscribe and stream_gen reattach immediately seed the
+	// Host Subscriber's CreditWindow instead of starving at 150 ms.
+	CarrierRTT func() time.Duration
 	// InitialHelloTimeout bounds waiting for the first RecordHello/RecordEnd
 	// after OpenScreen succeeds (defaults to DefaultRelayDialTimeout, widened
 	// to 90s while a cold-booting simulator is in progress).
@@ -1095,6 +1099,24 @@ func (p *RemoteProxy) linkPath() string {
 	return p.cfg.LinkPath()
 }
 
+func (p *RemoteProxy) carrierRTTMs() uint32 {
+	if p == nil || p.cfg.CarrierRTT == nil {
+		return 0
+	}
+	rtt := p.cfg.CarrierRTT()
+	if rtt <= 0 {
+		return 0
+	}
+	const maxCarrierRTTMs = 60_000
+	ms := (rtt + time.Millisecond/2) / time.Millisecond
+	if ms < 1 {
+		ms = 1
+	} else if ms > maxCarrierRTTMs {
+		ms = maxCarrierRTTMs
+	}
+	return uint32(ms)
+}
+
 // SendBootPhase retains and broadcasts a closed-enum simulator boot phase as a
 // transient RecordStatus (`state: "booting"`, `boot_phase`) to connected and
 // subsequently connecting pre-Hello viewers (spec §6, S2-7).
@@ -1259,6 +1281,7 @@ func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessa
 	gen, _ := ParseStreamGen(hello.StreamGen)
 	raw, _ := json.Marshal(hello)
 	rec := RawRecord{Type: RecordHello, Body: raw}
+	rttMs := p.carrierRTTMs()
 
 	// The current-lane check, the Hello to every local connection, and the
 	// end of the suspend are one transition (lock order laneWriteMu ->
@@ -1286,13 +1309,22 @@ func resumeProxyLocals(p *RemoteProxy, lane *tunnel.ScreenLane, hello HelloMessa
 	p.muxMu.Unlock()
 	ready := p.laneReady
 	p.suspended, p.laneReady = false, nil
+	var seedSeq uint64
 	if streaming {
 		p.remoteStream, p.awaitLive = true, true
+		if rttMs > 0 && p.pacer != nil {
+			seedSeq = p.pacer.TakePiggyback()
+		}
 	}
 	p.laneMu.Unlock()
 	if streaming {
 		if raw, err := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stream", Fresh: true, StreamGen: hello.StreamGen}); err == nil {
 			_, _ = lane.Input.Write(raw)
+		}
+		if rttMs > 0 {
+			if raw, err := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "credit", Seq: seedSeq, RTTMs: rttMs, StreamGen: hello.StreamGen}); err == nil {
+				_, _ = lane.Input.Write(raw)
+			}
 		}
 	}
 	p.laneWriteMu.Unlock()
@@ -1771,6 +1803,23 @@ func isProxyContinuous(it proxyItem) bool {
 	return it.kind == proxyItemInput && ContinuousInput(&it.in)
 }
 
+// isProxyUrgent reports a queued discrete input or echo (never a coalesced
+// move tombstone or continuous MOVE/scroll).
+func isProxyUrgent(it proxyItem) bool {
+	switch it.kind {
+	case proxyItemEcho:
+		return true
+	case proxyItemInput:
+		return !ContinuousInput(&it.in)
+	default:
+		return false
+	}
+}
+
+func hasProxyUrgentBehind(items []proxyItem) bool {
+	return slices.ContainsFunc(items, isProxyUrgent)
+}
+
 // proxyPacer is the relay lane's one continuous-input clock (spec §14):
 // every local connection's sender claims its MOVE/SCROLL slot from it, so
 // the carrier carries <= 20 Hz of continuous input in aggregate.
@@ -1781,28 +1830,49 @@ type proxyPacer struct {
 }
 
 // claim takes the next continuous slot at now (zero) or reports how long
-// until it is free. The 50 ms spacing is hard: a discrete event queued
-// behind a move waits for it (at most one move per pointer and one scroll,
-// see push), and is itself never paced.
-func (pc *proxyPacer) claim(now time.Time) time.Duration {
+// until it is free. When urgent is true (a discrete input or echo is queued
+// behind the held continuous item), early-release may borrow at most one
+// proxyRelayContinuousGap slot of burst debt (advancing pc.last by
+// proxyRelayContinuousGap only while pc.last.Sub(now) <= proxyRelayContinuousGap
+// after the advance), so human drag -> touch up flushes in 0 ms while tight
+// move/discrete loops still strictly obey the <= 20 Hz bound (docs/screen-wire.md
+// §4.4, spec §14).
+func (pc *proxyPacer) claim(now time.Time, urgent bool) time.Duration {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	if !pc.last.IsZero() {
-		if wait := pc.last.Add(proxyRelayContinuousGap).Sub(now); wait > 0 {
-			return wait
+	if pc.last.IsZero() {
+		pc.last = now
+		if pc.onClaim != nil {
+			pc.onClaim(now)
 		}
+		return 0
 	}
-	pc.last = now
-	if pc.onClaim != nil {
-		pc.onClaim(now)
+	next := pc.last.Add(proxyRelayContinuousGap)
+	if !now.Before(next) {
+		pc.last = now
+		if pc.onClaim != nil {
+			pc.onClaim(now)
+		}
+		return 0
 	}
-	return 0
+	if urgent {
+		if debt := next.Sub(now); debt <= proxyRelayContinuousGap {
+			pc.last = next
+			if pc.onClaim != nil {
+				pc.onClaim(now)
+			}
+			return 0
+		}
+		return pc.last.Sub(now)
+	}
+	return next.Sub(now)
 }
 
 // popPaced is pop, except that with a pacer (relay) a MOVE or scroll at the
-// head goes out only once it claims the pacer's slot; nothing queued behind
-// it releases it early. Eligibility is rechecked on every wake, including
-// an arrival at an empty queue.
+// head goes out once it claims the pacer's slot (releasing immediately by
+// borrowing at most one slot when a discrete input or echo stands behind it).
+// Eligibility is rechecked on every wake, including a discrete arrival behind
+// a waiting continuous item or an arrival at an empty queue.
 func (q *proxyInputQueue) popPaced(ctx context.Context, pacer *proxyPacer, now func() time.Time) (proxyItem, bool) {
 	for {
 		q.mu.Lock()
@@ -1820,7 +1890,8 @@ func (q *proxyInputQueue) popPaced(ctx context.Context, pacer *proxyPacer, now f
 			continue
 		}
 		if pacer != nil && isProxyContinuous(q.items[0]) {
-			if wait := pacer.claim(now()); wait > 0 {
+			urgent := hasProxyUrgentBehind(q.items[1:])
+			if wait := pacer.claim(now(), urgent); wait > 0 {
 				q.mu.Unlock()
 				t := time.NewTimer(wait)
 				select {
@@ -2214,6 +2285,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					writeConnAckErr(&l.writeMu, conn, envelope.CodeInvalidInput, errNoStreamGen)
 					continue
 				}
+				rttMs := p.carrierRTTMs()
 				// The generation check and the (re)subscription are one
 				// critical section (laneWriteMu -> laneMu -> muxMu): a stale
 				// stream request never touches the current attachment's
@@ -2240,8 +2312,12 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 				curLane := p.lane
 				alreadyStreaming := p.remoteStream
 				genStr := FormatStreamGen(p.streamGen)
+				var seedSeq uint64
 				if curLane != nil {
 					p.remoteStream = true
+					if rttMs > 0 && p.pacer != nil {
+						seedSeq = p.pacer.TakePiggyback()
+					}
 				}
 				p.laneMu.Unlock()
 				if curLane != nil {
@@ -2250,6 +2326,11 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 					// going away and its reader suspends the proxy.
 					if rawStream, merr := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "stream", Fresh: ctrl.Fresh || alreadyStreaming, StreamGen: genStr}); merr == nil {
 						_, _ = curLane.Input.Write(rawStream)
+					}
+					if rttMs > 0 {
+						if rawCredit, merr := encodeJSONRecordBytes(RecordControl, ControlMessage{Op: "credit", Seq: seedSeq, RTTMs: rttMs, StreamGen: genStr}); merr == nil {
+							_, _ = curLane.Input.Write(rawCredit)
+						}
 					}
 				}
 				p.laneWriteMu.Unlock()

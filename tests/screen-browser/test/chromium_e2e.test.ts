@@ -1670,6 +1670,8 @@ test(
     const receivedControls: Array<{ atMs: number; msg: ControlMessage }> = [];
     let helloSentAtMs = 0;
 
+    let interruptNextEcho = false;
+
     const server = http.createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/") {
@@ -2806,6 +2808,863 @@ test(
       for (const c of conns) c.destroy();
       await new Promise((r) => server.close(() => r(undefined)));
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "ScreenConsumer auto-reconnects /ws across transient drops (with equal or omitted stream_gen), re-bootstraps stream+echo, and stops immediately on 401/released/RecordEnd/retrograde stream_gen",
+  { timeout: 60_000 },
+  async () => {
+    const assetsDir = path.join(REPO_ROOT, "internal", "screenui", "assets");
+    const indexHtml = fs.readFileSync(path.join(assetsDir, "index.html"));
+    const appCss = fs.readFileSync(path.join(assetsDir, "app.css"));
+    const tokensCss = fs.readFileSync(path.join(assetsDir, "tokens.css"));
+    const appJs = fs.readFileSync(path.join(assetsDir, "app.js"));
+    const redJPEG = Uint8Array.from(Buffer.from(M4_RED_JPEG_HEX, "hex"));
+    const greenJPEG = Uint8Array.from(Buffer.from(M4_GREEN_JPEG_HEX, "hex"));
+
+    const expectedBoot = "r".repeat(43);
+    const expectedToken = "s".repeat(43);
+
+    let apiStatus = 200;
+    let apiReleased = false;
+    let nextHelloStreamGen: string | undefined = "2";
+    let rejectNextWsAttempt = false;
+
+    const wsConnections: Array<{
+      idx: number;
+      protocols: string[];
+      controls: ControlMessage[];
+      inputs: InputMessage[];
+      ws: WebSocket;
+    }> = [];
+
+    let interruptNextEcho = false;
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(indexHtml);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/app.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+        res.end(appCss);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/tokens.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+        res.end(tokensCss);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/app.js") {
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        res.end(appJs);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/session") {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as { boot?: string };
+          if (parsed.boot !== expectedBoot) {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "bad boot" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ token: expectedToken }));
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        if (apiStatus !== 200) {
+          res.writeHead(apiStatus, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            now_unix: Math.floor(Date.now() / 1000),
+            released: apiReleased,
+            lease: {
+              lease_id: "sl-ws-reconnect",
+              serial: "SIM-RECONNECT",
+              expires_unix: Math.floor(Date.now() / 1000) + 600,
+              release: !apiReleased,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const wss = new WebSocketServer({
+      server,
+      path: "/ws",
+      handleProtocols: (protocols) => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+    });
+
+    wss.on("connection", (ws, req) => {
+      const offered = (req.headers["sec-websocket-protocol"] ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const entry = {
+        idx: wsConnections.length + 1,
+        protocols: offered,
+        controls: [] as ControlMessage[],
+        inputs: [] as InputMessage[],
+        ws,
+      };
+      wsConnections.push(entry);
+
+      if (rejectNextWsAttempt) {
+        rejectNextWsAttempt = false;
+        ws.close(1011, "transient upstream glitch");
+        return;
+      }
+
+      const gen = nextHelloStreamGen;
+      ws.send(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec: "mjpeg",
+          platform: "ios",
+          device_kind: "simulator",
+          input: ["tap", "home"],
+          epoch: 1,
+          width: 160,
+          height: 120,
+          device_name: "Reconnect Sim",
+          initial_credits: 8,
+          ...(gen !== undefined ? { stream_gen: gen } : {}),
+        }),
+      );
+
+      let seq = 0n;
+      ws.on("message", (raw) => {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        const rec = decodeRecord(
+          decodeRawRecord(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), 0).record,
+        );
+        if (rec.kind === "control") {
+          entry.controls.push(rec.value);
+          if (rec.value.op === "stream" && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              encodeVideoRecord({
+                epoch: 1,
+                seq: ++seq,
+                ptsUs: seq * 33_000n,
+                flags: FlagVideoKeyFrame,
+                captureAgeMs: 2,
+                annexb: entry.idx % 2 === 1 ? redJPEG : greenJPEG,
+              }),
+            );
+          } else if (rec.value.op === "echo" && rec.value.nonce !== undefined) {
+            setTimeout(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(encodeAckRecord({ ok: true, echo_nonce: rec.value.nonce, stream_gen: rec.value.stream_gen }));
+              }
+            }, 15);
+          }
+        } else if (rec.kind === "input") {
+          entry.inputs.push(rec.value);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(encodeAckRecord({ id: rec.value.id, ok: true, stream_gen: rec.value.stream_gen }));
+          }
+        }
+      });
+    });
+
+    let browser: Browser | null = null;
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const baseOrigin = `http://127.0.0.1:${addr.port}`;
+
+      browser = await chromium.launch({ headless: true });
+      const page = await newProbePage(browser, { viewport: { width: 800, height: 600 } });
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      // Record every phase transition to prove transient /ws drop enters "reconnecting", never "ended"!
+      await page.goto(`${baseOrigin}/#boot=${expectedBoot}`, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page);
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live");
+
+      await page.evaluate(() => {
+        const phases: string[] = [];
+        (window as unknown as { __dsPhases: string[] }).__dsPhases = phases;
+        const app = document.getElementById("screen-app")!;
+        new MutationObserver(() => phases.push(app.dataset.phase ?? "")).observe(app, {
+          attributes: true,
+          attributeFilter: ["data-phase"],
+        });
+      });
+
+      assert.equal(wsConnections.length, 1);
+      assert.deepEqual(wsConnections[0]!.protocols, [WS_SUBPROTOCOL, `auth.${expectedToken}`]);
+
+      // 1. Drop /ws #1 abruptly without RecordEnd, and fail /ws #2 once so backoff exercises 100ms -> 250ms,
+      //    then succeed on /ws #3 with EQUAL stream_gen ("2" -> "2")!
+      rejectNextWsAttempt = true;
+      wsConnections[0]!.ws.terminate();
+
+      await waitUntil(
+        "reconnected on /ws #3 with stream + echo + credit(rtt_ms)",
+        () =>
+          wsConnections.length >= 3 &&
+          wsConnections[2]!.controls.some((c) => c.op === "stream" && c.stream_gen === "2") &&
+          wsConnections[2]!.controls.some((c) => c.op === "credit" && (c.rtt_ms ?? 0) >= 1 && c.stream_gen === "2"),
+        8_000,
+      );
+
+      // Subprotocols preserved on every reconnect attempt.
+      assert.deepEqual(wsConnections[1]!.protocols, [WS_SUBPROTOCOL, `auth.${expectedToken}`]);
+      assert.deepEqual(wsConnections[2]!.protocols, [WS_SUBPROTOCOL, `auth.${expectedToken}`]);
+
+      await page.waitForFunction(() => {
+        const st = window.__dsScreen?.getState();
+        return (
+          document.getElementById("screen-app")?.dataset.phase === "live" &&
+          st?.connected === true &&
+          st.reconnecting === false &&
+          st.inputHeld === false &&
+          st.decodedFrames >= 2
+        );
+      });
+
+      const phasesSeen = await page.evaluate(() => (window as unknown as { __dsPhases: string[] }).__dsPhases);
+      assert.ok(phasesSeen.includes("reconnecting"), `expected phase to visit reconnecting, got ${JSON.stringify(phasesSeen)}`);
+      assert.ok(!phasesSeen.includes("ended"), `transient /ws drop must NOT enter ended, got ${JSON.stringify(phasesSeen)}`);
+
+      const afterEqGen = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(afterEqGen.wsReconnects, 2);
+      assert.equal(afterEqGen.transportClosed, false);
+      assert.equal(afterEqGen.streamGen, "2");
+      assert.equal(afterEqGen.streamGenChanges, 0, "equal stream_gen across /ws reconnect must not increment streamGenChanges");
+      assert.deepEqual(afterEqGen.errors, [], `equal stream_gen across /ws reconnect must record zero errors: ${JSON.stringify(afterEqGen.errors)}`);
+
+      // Interactive input works cleanly on the reconnected socket.
+      await page.locator('button[data-keycode="3"]').click();
+      await waitUntil("home button input on /ws #3", () => wsConnections[2]!.inputs.some((i) => i.op === "home"), 5_000);
+
+      // 2. Terminal stop on /api/state 401 while /ws is reconnecting: must stop immediately (<< 15s)!
+      rejectNextWsAttempt = true;
+      apiStatus = 401;
+      const t401 = Date.now();
+      wsConnections[2]!.ws.close(1001, "going away");
+      await page.waitForFunction(
+        () =>
+          document.getElementById("screen-app")?.dataset.phase === "ended" &&
+          window.__dsScreen?.getState().transportClosed === true &&
+          window.__dsScreen?.getState().reconnecting === false,
+        null,
+        { timeout: 3_000 },
+      );
+      const elapsed401Ms = Date.now() - t401;
+      assert.ok(elapsed401Ms < 2_000, `401 must terminate reconnect promptly (<2s), took ${elapsed401Ms}ms`);
+      const countAfter401 = wsConnections.length;
+      await new Promise((r) => setTimeout(r, 450));
+      assert.equal(wsConnections.length, countAfter401, "no further /ws reconnects after /api/state 401");
+
+      // 3. Local-style session without stream_gen reconnects cleanly, and terminal RecordEnd does NOT reconnect!
+      apiStatus = 200;
+      apiReleased = false;
+      rejectNextWsAttempt = false;
+      nextHelloStreamGen = undefined;
+      const localBoot = "l".repeat(43);
+      // Mint local session by visiting fresh page on a local-style stream_gen-less server configuration.
+      const page2 = await newProbePage(browser, { viewport: { width: 800, height: 600 } });
+      await page2.route("**/api/session", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ token: expectedToken }),
+        });
+      });
+      const baseCount = wsConnections.length;
+      await page2.goto(`${baseOrigin}/#boot=${localBoot}`, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page2);
+      assert.equal(wsConnections.length, baseCount + 1);
+      const localWs1 = wsConnections[baseCount]!;
+      localWs1.ws.close(1000, "screen.sock closed");
+      await waitUntil(
+        "local stream_gen-less /ws reconnects and sends stream",
+        () =>
+          wsConnections.length >= baseCount + 2 &&
+          wsConnections[baseCount + 1]!.controls.some((c) => c.op === "stream" && c.stream_gen === undefined),
+        5_000,
+      );
+      await page2.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live");
+
+      // Sending RecordEnd followed by WS close must transition to ended immediately with ZERO reconnect attempts.
+      const localWs2 = wsConnections[baseCount + 1]!;
+      const reconnectsBeforeEnd = ((await page2.evaluate(() => window.__dsScreen!.getState())) as ConsumerState).wsReconnects;
+      localWs2.ws.send(encodeEndRecord({ code: "lease_expired", message: "TTL reached" }));
+      localWs2.ws.close(1000);
+      await page2.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "ended");
+      await new Promise((r) => setTimeout(r, 350));
+      const endState = (await page2.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.equal(endState.wsReconnects, reconnectsBeforeEnd, "RecordEnd must prevent any /ws auto-reconnect");
+      assert.equal(endState.transportClosed, true);
+      await page2.close();
+
+      // 4. Strictly smaller stream_gen on a reconnected /ws fails closed immediately.
+      nextHelloStreamGen = "5";
+      const page3 = await newProbePage(browser, { viewport: { width: 800, height: 600 } });
+      await page3.route("**/api/session", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ token: expectedToken }),
+        });
+      });
+      const retroBase = wsConnections.length;
+      await page3.goto(`${baseOrigin}/#boot=${"q".repeat(43)}`, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page3);
+      nextHelloStreamGen = "4"; // strictly smaller than "5"
+      wsConnections[retroBase]!.ws.terminate();
+      await page3.waitForFunction(
+        () =>
+          document.getElementById("screen-app")?.dataset.phase === "ended" &&
+          window.__dsScreen?.getState().transportClosed === true,
+        null,
+        { timeout: 5_000 },
+      );
+      const retroState = (await page3.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.ok(
+        retroState.errors.some((e) => e.includes("retrograde stream_gen 5 -> 4")),
+        `expected retrograde stream_gen error on smaller reconnect gen, got ${JSON.stringify(retroState.errors)}`,
+      );
+      await page3.close();
+
+      // 5. /api/state reporting released:true during reconnect terminates reconnect immediately.
+      nextHelloStreamGen = "1";
+      apiStatus = 200;
+      apiReleased = false;
+      const page4 = await newProbePage(browser, { viewport: { width: 800, height: 600 } });
+      await page4.route("**/api/session", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ token: expectedToken }),
+        });
+      });
+      const relBase = wsConnections.length;
+      await page4.goto(`${baseOrigin}/#boot=${"w".repeat(43)}`, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page4);
+      rejectNextWsAttempt = true;
+      apiReleased = true;
+      const tRel = Date.now();
+      wsConnections[relBase]!.ws.terminate();
+      await page4.waitForFunction(
+        () =>
+          document.getElementById("screen-app")?.dataset.phase === "ended" &&
+          document.getElementById("conn-state")?.textContent === "Released" &&
+          window.__dsScreen?.getState().transportClosed === true &&
+          window.__dsScreen?.getState().reconnecting === false,
+        null,
+        { timeout: 3_000 },
+      );
+      assert.ok(Date.now() - tRel < 2_000, `released:true must stop reconnect promptly (<2s)`);
+      await page4.close();
+
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
+
+test(
+  "ScreenShell retries transient /api/state network errors (150ms, 300ms) without wiping sessionStorage, resets counter on HTTP response, and ends after 3 consecutive network failures",
+  { timeout: 60_000 },
+  async () => {
+    let harness: RunningHarness | null = null;
+    let pageHarness: ChildProcess | null = null;
+    let browser: Browser | null = null;
+
+    try {
+      harness = await startScreenHarness("interact");
+      const ph = spawn(pageHarnessBin, ["-test.run", "^TestScreenUIPageHarness$", "-test.v"], {
+        cwd: REPO_ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: harness.ready.socket,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "600",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      pageHarness = ph;
+      const lines: string[] = [];
+      readline.createInterface({ input: ph.stdout! }).on("line", (l) => lines.push(l));
+      await waitUntil("page harness ready", () => lines.some((l) => l.startsWith("DS_UI_READY=")), 30_000);
+      const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
+
+      browser = await chromium.launch({ headless: true });
+      const context = await browser.newContext({ viewport: { width: 900, height: 600 } });
+      await context.addInitScript(enablePixelProbes);
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      let failRemaining = 0;
+      const attemptTimestamps: number[] = [];
+      await page.route("**/api/state", async (route) => {
+        attemptTimestamps.push(Date.now());
+        if (failRemaining > 0) {
+          failRemaining--;
+          await route.abort("failed");
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live");
+      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+
+      const initialToken = await page.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session"));
+      assert.ok(initialToken && initialToken.length >= 40, "expected stored session token");
+
+      // 1. Two consecutive transient network errors followed by HTTP 200 on the 2nd retry:
+      //    sessionStorage MUST stay intact, and lease actions stay live!
+      attemptTimestamps.length = 0;
+      failRemaining = 2;
+      // Trigger acarrier status flip to invoke an immediate /api/state poll via #refreshLink,
+      // or reload / force a poll via a momentary carrier status. Even simpler: reload uses verifyStoredSession,
+      // whereas waiting or triggering a carrier change exercises ScreenShell.#pollState directly!
+      // Shorten wait by triggering a page-harness poll via a fast status-triggered refresh:
+      // Actually we can intercept the 2s/10s poll or install a faster poll? No need: let's trigger #refreshLink
+      // by temporarily dropping and re-establishing or waiting? Even better: in addInitScript before goto,
+      // wait — page is already loaded; we can simply trigger a momentary /ws close or wait? No, /ws stays live!
+      // Let's check how long STATE_POLL_MS is: 10s, OR if we open a page where initial poll #1 itself fails twice!
+      // Testing right on ScreenShell's initial #pollState() runs at t=0ms with ZERO wait!
+      const page2 = await context.newPage();
+      const page2Attempts: number[] = [];
+      let page2Fails = 2;
+      let page2ReturnStatus: number | null = null;
+      await page2.route("**/api/state", async (route) => {
+        page2Attempts.push(Date.now());
+        if (page2Fails > 0) {
+          page2Fails--;
+          await route.abort("failed");
+          return;
+        }
+        if (page2ReturnStatus !== null) {
+          const code = page2ReturnStatus;
+          await route.fulfill({ status: code, contentType: "application/json", body: '{"error":"denied"}' });
+          return;
+        }
+        await route.continue();
+      });
+
+      // Seed page2's sessionStorage via same-origin navigation using initialToken!
+      await page2.addInitScript((tok) => {
+        if (!window.sessionStorage.getItem("device-slot-screen-session")) {
+          window.sessionStorage.setItem("device-slot-screen-session", tok);
+        }
+      }, initialToken);
+      // Allow verifyStoredSession's first fetch in boot() to pass, THEN arm 2 network failures for ScreenShell.#pollState()!
+      page2Fails = 0;
+      let bootVerified = false;
+      await page2.unroute("**/api/state");
+      await page2.route("**/api/state", async (route) => {
+        if (!bootVerified) {
+          bootVerified = true;
+          page2Fails = 2; // arm 2 consecutive failures for ScreenShell's very first #pollState()!
+          await route.continue();
+          return;
+        }
+        page2Attempts.push(Date.now());
+        if (page2Fails > 0) {
+          page2Fails--;
+          await route.abort("failed");
+          return;
+        }
+        if (page2ReturnStatus !== null) {
+          await route.fulfill({
+            status: page2ReturnStatus,
+            contentType: "application/json",
+            body: '{"error":"denied"}',
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      const originOnly = new URL(url).origin + "/";
+      await page2.goto(originOnly, { waitUntil: "domcontentloaded" });
+      await waitUntil("3 /api/state attempts (1 initial + 2 retries)", () => page2Attempts.length >= 3, 5_000);
+      await page2.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+
+      const gap1 = page2Attempts[1]! - page2Attempts[0]!;
+      const gap2 = page2Attempts[2]! - page2Attempts[1]!;
+      assert.ok(gap1 >= 100 && gap1 < 1000, `expected ~150ms first retry backoff, got ${gap1}ms`);
+      assert.ok(gap2 >= 220 && gap2 < 1200, `expected ~300ms second retry backoff, got ${gap2}ms`);
+      assert.equal(
+        await page2.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session")),
+        initialToken,
+        "sessionStorage token MUST survive 2 transient /api/state network errors",
+      );
+      assert.equal(await page2.locator("#screen-app").getAttribute("data-phase"), "live");
+      assert.equal(await page2.locator("#release-btn").isVisible(), true);
+
+      // 2. Prove failure counter reset on the HTTP 200 response AND survives F5 reload:
+      //    arm 2 MORE transient failures after reload, and verify it STILL recovers on the 3rd attempt!
+      bootVerified = false;
+      page2Attempts.length = 0;
+      await page2.reload({ waitUntil: "domcontentloaded" });
+      await waitUntil("3 /api/state attempts after reload", () => page2Attempts.length >= 3, 5_000);
+      await page2.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live");
+      assert.equal(
+        await page2.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session")),
+        initialToken,
+        "sessionStorage token MUST survive another 2 transient failures after counter reset",
+      );
+
+      // 3. Three consecutive network errors (initial + 2 retries exhausted ~450ms) MUST call #endApi(),
+      //    clear sessionStorage, and terminate the consumer!
+      const page3 = await context.newPage();
+      await page3.addInitScript((tok) => {
+        if (!window.sessionStorage.getItem("device-slot-screen-session")) {
+          window.sessionStorage.setItem("device-slot-screen-session", tok);
+        }
+      }, initialToken);
+      let p3BootDone = false;
+      const p3Attempts: number[] = [];
+      await page3.route("**/api/state", async (route) => {
+        if (!p3BootDone) {
+          p3BootDone = true;
+          await route.continue();
+          return;
+        }
+        p3Attempts.push(Date.now());
+        await route.abort("failed");
+      });
+      await page3.goto(originOnly, { waitUntil: "domcontentloaded" });
+      await page3.waitForFunction(
+        () =>
+          document.getElementById("screen-app")?.dataset.phase === "ended" &&
+          window.__dsScreen?.getState().transportClosed === true,
+        null,
+        { timeout: 5_000 },
+      );
+      assert.equal(p3Attempts.length, 3, `expected exactly 3 attempts (initial + 2 retries), got ${p3Attempts.length}`);
+      const totalRetrySpan = p3Attempts[2]! - p3Attempts[0]!;
+      assert.ok(totalRetrySpan >= 380 && totalRetrySpan < 2000, `expected ~450ms total retry span, got ${totalRetrySpan}ms`);
+      assert.equal(
+        await page3.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session")),
+        null,
+        "sessionStorage must be cleared once all /api/state retries fail",
+      );
+
+      // 4. HTTP 401 on /api/state ends immediately on the 1st attempt with ZERO retries!
+      const page4 = await context.newPage();
+      await page4.addInitScript((tok) => {
+        if (!window.sessionStorage.getItem("device-slot-screen-session")) {
+          window.sessionStorage.setItem("device-slot-screen-session", tok);
+        }
+      }, initialToken);
+      let p4BootDone = false;
+      let p4Polls = 0;
+      await page4.route("**/api/state", async (route) => {
+        if (!p4BootDone) {
+          p4BootDone = true;
+          await route.continue();
+          return;
+        }
+        p4Polls++;
+        await route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"unauthorized"}' });
+      });
+      await page4.goto(originOnly, { waitUntil: "domcontentloaded" });
+      await page4.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "ended", null, {
+        timeout: 3_000,
+      });
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(p4Polls, 1, `401 must end immediately without retries, got ${p4Polls} polls`);
+      assert.equal(await page4.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session")), null);
+
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      if (pageHarness && pageHarness.exitCode === null) {
+        const exited = new Promise((r) => pageHarness!.once("exit", r));
+        pageHarness.kill("SIGTERM");
+        await exited;
+      }
+      if (harness) await harness.stop();
+    }
+  },
+);
+
+test(
+  "ScreenConsumer re-measures echo RTT and sends credit rtt_ms on every stream_gen advance and periodic 15s tick (skipping in-flight echoes and ignoring InterruptedError)",
+  { timeout: 45_000 },
+  async () => {
+    const assetsDir = path.join(REPO_ROOT, "internal", "screenui", "assets");
+    const indexHtml = fs.readFileSync(path.join(assetsDir, "index.html"));
+    const appCss = fs.readFileSync(path.join(assetsDir, "app.css"));
+    const tokensCss = fs.readFileSync(path.join(assetsDir, "tokens.css"));
+    const appJs = fs.readFileSync(path.join(assetsDir, "app.js"));
+    const redJPEG = Uint8Array.from(Buffer.from(M4_RED_JPEG_HEX, "hex"));
+
+    const expectedBoot = "e".repeat(43);
+    const expectedToken = "k".repeat(43);
+
+    const controls: ControlMessage[] = [];
+    let echoDelayMs = 35;
+    let holdEchoReply = false;
+    const hook: { activeWs: WebSocket | null; heldEchoFlush: (() => void) | null } = {
+      activeWs: null,
+      heldEchoFlush: null,
+    };
+
+    let interruptNextEcho = false;
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(indexHtml);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/app.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+        res.end(appCss);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/tokens.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+        res.end(tokensCss);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/app.js") {
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        res.end(appJs);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/session") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ token: expectedToken }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ now_unix: Math.floor(Date.now() / 1000), released: false }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const wss = new WebSocketServer({
+      server,
+      path: "/ws",
+      handleProtocols: (protocols) => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+    });
+
+    const sendHello = (ws: WebSocket, streamGen: string, epoch: number, w = 160, h = 120) => {
+      ws.send(
+        encodeHelloRecord({
+          protocol: WIRE_PROTOCOL,
+          rights: "interact",
+          codec: "mjpeg",
+          platform: "ios",
+          device_kind: "simulator",
+          input: ["tap", "home"],
+          epoch,
+          width: w,
+          height: h,
+          device_name: "RTT Reprobe Sim",
+          initial_credits: 8,
+          stream_gen: streamGen,
+        }),
+      );
+    };
+
+    wss.on("connection", (ws) => {
+      hook.activeWs = ws;
+      sendHello(ws, "1", 1);
+      ws.on("message", (raw) => {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        const rec = decodeRecord(
+          decodeRawRecord(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), 0).record,
+        );
+        if (rec.kind !== "control") return;
+        controls.push(rec.value);
+        if (rec.value.op === "stream") {
+          ws.send(
+            encodeVideoRecord({
+              epoch: 1,
+              seq: 1n,
+              ptsUs: 33_000n,
+              flags: FlagVideoKeyFrame,
+              captureAgeMs: 2,
+              annexb: redJPEG,
+            }),
+          );
+        } else if (rec.value.op === "echo" && rec.value.nonce !== undefined) {
+          const nonce = rec.value.nonce;
+          const gen = rec.value.stream_gen;
+          if (interruptNextEcho) {
+            interruptNextEcho = false;
+            ws.send(encodeAckRecord({ ok: false, interrupted: true, echo_nonce: nonce, stream_gen: gen }));
+            return;
+          }
+          const reply = () => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(encodeAckRecord({ ok: true, echo_nonce: nonce, stream_gen: gen }));
+            }
+          };
+          if (holdEchoReply) {
+            hook.heldEchoFlush = reply;
+          } else {
+            setTimeout(reply, echoDelayMs);
+          }
+        }
+      });
+    });
+
+    let browser: Browser | null = null;
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const url = `http://127.0.0.1:${addr.port}/#boot=${expectedBoot}`;
+
+      browser = await chromium.launch({ headless: true });
+      const page = await newProbePage(browser, { viewport: { width: 800, height: 600 } });
+      // Capture the production 15_000ms periodic RTT probe interval callback without modifying production code.
+      await page.addInitScript(() => {
+        const w = window as unknown as { __dsRttIntervals: Array<() => void> };
+        w.__dsRttIntervals = [];
+        const origSetInterval = window.setInterval.bind(window);
+        window.setInterval = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+          if (timeout === 15_000 && typeof handler === "function") {
+            w.__dsRttIntervals.push(handler as () => void);
+          }
+          return origSetInterval(handler, timeout, ...args);
+        }) as typeof window.setInterval;
+      });
+
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await waitForFirstFrame(page);
+
+      // 1. Initial stream_gen="1" sends stream + echo + credit{rtt_ms, stream_gen:"1"}.
+      await waitUntil(
+        "initial credit rtt_ms for stream_gen=1",
+        () => controls.some((c) => c.op === "credit" && c.stream_gen === "1" && (c.rtt_ms ?? 0) >= 20),
+        5_000,
+      );
+      const has15sTimer = await page.evaluate(
+        () => (window as unknown as { __dsRttIntervals: Array<() => void> }).__dsRttIntervals.length === 1,
+      );
+      assert.equal(has15sTimer, true, "expected ReferenceScreenConsumer to register a 15_000ms RTT probe interval");
+
+      // 2. Geometry rotation on the SAME stream_gen ("1", epoch 2) must NOT trigger an extra RTT echo.
+      const echoesBeforeRotate = controls.filter((c) => c.op === "echo").length;
+      const wsConn = hook.activeWs;
+      assert.ok(wsConn);
+      sendHello(wsConn, "1", 2, 120, 160);
+      await page.waitForFunction(() => window.__dsScreen?.getState().hello?.epoch === 2);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(controls.filter((c) => c.op === "echo").length, echoesBeforeRotate);
+
+      // 3. stream_gen advance ("1" -> "2") with higher simulated RTT (~170ms) MUST re-measure echo
+      //    and report RecordControl{op: "credit", rtt_ms, stream_gen: "2"}!
+      echoDelayMs = 170;
+      sendHello(wsConn, "2", 1, 160, 120);
+      wsConn.send(
+        encodeVideoRecord({
+          epoch: 1,
+          seq: 1n,
+          ptsUs: 66_000n,
+          flags: FlagVideoKeyFrame,
+          captureAgeMs: 2,
+          annexb: redJPEG,
+        }),
+      );
+      await waitUntil(
+        "re-probed credit rtt_ms for stream_gen=2",
+        () => controls.some((c) => c.op === "credit" && c.stream_gen === "2" && (c.rtt_ms ?? 0) >= 140),
+        5_000,
+      );
+      const stGen2 = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.ok((stGen2.echoRttMs ?? 0) >= 140, `expected updated echoRttMs >= 140ms on gen 2, got ${stGen2.echoRttMs}`);
+
+      // 4. An interrupted echo on stream_gen="3" is silently ignored (zero errors!), and periodic 15s tick
+      //    subsequently probes & reports credit{rtt_ms, stream_gen:"3"} while skipping when an echo is in flight!
+      echoDelayMs = 55;
+      interruptNextEcho = true;
+      sendHello(wsConn, "3", 1, 160, 120);
+      wsConn.send(
+        encodeVideoRecord({
+          epoch: 1,
+          seq: 1n,
+          ptsUs: 99_000n,
+          flags: FlagVideoKeyFrame,
+          captureAgeMs: 2,
+          annexb: redJPEG,
+        }),
+      );
+      await page.waitForFunction(() => window.__dsScreen?.getState().interruptedAcks === 1);
+      const stAfterInterrupt = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.deepEqual(stAfterInterrupt.errors, [], "InterruptedError during RTT probe must be silently ignored");
+
+      // Fire the 15s periodic callback while holding its echo reply in flight, then fire the 15s callback a
+      // second time while that echo is STILL in flight: only 1 echo may be sent!
+      const echoesBeforePeriodic = controls.filter((c) => c.op === "echo").length;
+      holdEchoReply = true;
+      await page.evaluate(() => {
+        (window as unknown as { __dsRttIntervals: Array<() => void> }).__dsRttIntervals[0]!();
+      });
+      await waitUntil("periodic echo sent", () => controls.filter((c) => c.op === "echo").length === echoesBeforePeriodic + 1, 3_000);
+
+      // Trigger periodic callback again while the first echo is still pending: must NOT send a duplicate echo!
+      await page.evaluate(() => {
+        (window as unknown as { __dsRttIntervals: Array<() => void> }).__dsRttIntervals[0]!();
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(
+        controls.filter((c) => c.op === "echo").length,
+        echoesBeforePeriodic + 1,
+        "periodic RTT probe must skip when an echo is already in flight",
+      );
+
+      // Release the held echo reply -> credit{rtt_ms, stream_gen:"3"} is reported!
+      holdEchoReply = false;
+      hook.heldEchoFlush?.();
+      await waitUntil(
+        "periodic credit rtt_ms for stream_gen=3",
+        () => controls.some((c) => c.op === "credit" && c.stream_gen === "3" && (c.rtt_ms ?? 0) >= 1),
+        5_000,
+      );
+
+      const finalSt = (await page.evaluate(() => window.__dsScreen!.getState())) as ConsumerState;
+      assert.deepEqual(finalSt.errors, []);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      if (browser) await browser.close();
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   },
 );

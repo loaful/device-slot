@@ -4,11 +4,11 @@
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
     "tests/screen-browser/package.json": "bb7b168567fcec7621bab7668354afe1830245c1828333040bf0befc09caff46",
     "tests/screen-browser/scripts/build-embed.mjs": "8abef85ead70b68ba916cb36bce66c7dc2add84b319c5957f3df83427329a73c",
-    "tests/screen-browser/src/consumer.ts": "a310c9ccc716a58cf56c89d277ec27cbf182b744cba5431ffea52b60561f0133",
+    "tests/screen-browser/src/consumer.ts": "33e6ee93d50dfe5b77361c5db8a06c18a3d97903299b54c3a5a12dc1e8e4c5ff",
     "tests/screen-browser/src/decoder.ts": "2bd92fd915209f43ca849e0f47182864bc23c4671f8c195d9034a4dfd1a7aae1",
     "tests/screen-browser/src/mjpeg_decoder.ts": "d580f66742160320d515ea00f131dedf310ae8def3c028c2a398aeb07cde3509",
-    "tests/screen-browser/src/shell.ts": "5aa83d97a65a9c886ec117618385596b740cc9281440da673e23e72bb107a431",
-    "tests/screen-browser/src/types.ts": "937585b674eb37825244627d37827ab5b0583688ddbca5a25576a397854db6e8",
+    "tests/screen-browser/src/shell.ts": "1d66fe504dfef6406bea3bac61beb51bca2f50492713103c367552b48648ab0d",
+    "tests/screen-browser/src/types.ts": "1be3cb44049efb9948698e0e963a3922ab97e0a54ded05819a6c6d67e22d644b",
     "tests/screen-browser/src/ui/app.css": "4b0b61a6ff55844d191d58cc47816e91de4e7c5503ff00aa3e838459ca5d345b",
     "tests/screen-browser/src/ui/copy.ts": "be1839202d1bd8c220633e8409446ce5308e72a8b00be61ed1e13f2ddf2b86f7",
     "tests/screen-browser/src/ui/index.html": "3232e19dc84b2cf7778bd39fd53123542695446db31be0b10df64512004961b4",
@@ -17,7 +17,7 @@
   },
   "outputs": {
     "internal/screenui/assets/app.css": "4b0b61a6ff55844d191d58cc47816e91de4e7c5503ff00aa3e838459ca5d345b",
-    "internal/screenui/assets/app.js": "f246d9d0380c742fbc0e43a0700d47f068128dd7c080b71da6f8e742caf44a7c",
+    "internal/screenui/assets/app.js": "6d8e1650b87ccb3da83d24eb390fd520fa15194ac177d5aa3a0f28be5e387d4f",
     "internal/screenui/assets/index.html": "3232e19dc84b2cf7778bd39fd53123542695446db31be0b10df64512004961b4",
     "internal/screenui/assets/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
   }

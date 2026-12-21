@@ -84,3 +84,51 @@ func TestProxyInputStalledForOutstandingRequests(t *testing.T) {
 		t.Fatalf("ack at t0+3s: %v, want 2 s", d)
 	}
 }
+
+func TestCreditWindowNoteWireSendRefreshesQueuedFramesAndPreservesHeadStall(t *testing.T) {
+	c := NewCreditWindow(8, 20)
+	t0 := time.Now()
+	c.OnSendKey(1)
+	c.OnSend(2)
+	c.OnSend(3)
+
+	// Normalize initial pop timestamps so we can test deterministic offsets.
+	c.mu.Lock()
+	c.inFlightAt[0] = t0
+	c.inFlightAt[1] = t0.Add(50 * time.Millisecond)
+	c.inFlightAt[2] = t0.Add(100 * time.Millisecond)
+	c.mu.Unlock()
+
+	// Frame 1 hits lane.Video.Write at t0: if the video lane is blackholed
+	// (F3screen), frame 1 still stalls at t0 + 4 s.
+	c.NoteWireSend(1, t0)
+	if d := c.StalledFor(t0.Add(4100 * time.Millisecond)); d < 4*time.Second {
+		t.Fatalf("uncredited head frame stalled %v, want >= 4 s (F3screen)", d)
+	}
+
+	// Frame 1 took 1.8 s to serialize; frame 2 hits lane.Video.Write at t0 + 1.8 s
+	// (clamping frame 3 still waiting in vidCh to >= t0 + 1.8 s as well).
+	c.NoteWireSend(2, t0.Add(1800*time.Millisecond))
+	// Before frame 1 is credited, head stall age still reflects frame 1 (t0).
+	if d := c.StalledFor(t0.Add(4100 * time.Millisecond)); d < 4*time.Second {
+		t.Fatalf("head frame 1 still uncredited: stalled %v, want >= 4 s", d)
+	}
+
+	// Once frame 1 was credited earlier (e.g. lastCredit at t0 + 1.75 s) or we
+	// inspect inFlightAt[0] after dropping frame 1, frame 2's age starts at
+	// t0 + 1.8 s rather than t0 + 50 ms.
+	c.mu.Lock()
+	c.creditedSeq = 1
+	c.lastCredit = t0.Add(1750 * time.Millisecond)
+	c.inFlightSeqs = c.inFlightSeqs[1:]
+	c.inFlightAt = c.inFlightAt[1:]
+	at2, at3 := c.inFlightAt[0], c.inFlightAt[1]
+	c.mu.Unlock()
+
+	if !at2.Equal(t0.Add(1800*time.Millisecond)) || !at3.Equal(t0.Add(1800*time.Millisecond)) {
+		t.Fatalf("inFlightAt after NoteWireSend(2, +1.8s) = [%v, %v], want both %v", at2, at3, t0.Add(1800*time.Millisecond))
+	}
+	if d := c.StalledFor(t0.Add(4100 * time.Millisecond)); d != 2300*time.Millisecond {
+		t.Fatalf("frame 2 stalled %v at +4.1s, want 2.3s (no vidCh queueing false stall)", d)
+	}
+}

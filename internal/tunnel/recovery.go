@@ -2,7 +2,12 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/loaful/device-slot/internal/envelope"
 )
 
 // RelayRecovery builds replacement relay carriers for one side of a lease
@@ -19,6 +24,13 @@ type RelayRecovery struct {
 	// Guard is installed on every candidate carrier before it reads ctl
 	// (the Host floor check, §6.3).
 	Guard func(path PathKind, base, epoch uint64) error
+	// ConnectBound overrides the per-attempt broker WebSocket dial bound
+	// (default DefaultRecoveryConnectBound = 4 s; falls back to
+	// Ladder.ConnectBound when unset).
+	ConnectBound time.Duration
+	// DataRetryWindow overrides the bounded window for retrying the paired
+	// data lane rd-<rgen>-<s> while keeping ctl open (default 5 s).
+	DataRetryWindow time.Duration
 	// Ladder overrides ladder timings (tests) and carries CommitWait.
 	Ladder LadderConfig
 	// Names names the lanes (RecoveryNames when zero).
@@ -32,7 +44,38 @@ func (r RelayRecovery) names() LadderNames {
 	return r.Names
 }
 
-const recoveryConnectBound = time.Second
+// DefaultRecoveryConnectBound bounds one broker WebSocket dial (TCP SYN + TLS
+// + HTTP 101 upgrade) so a single lost packet across the OS 1.0 s initial TCP
+// SYN RTO still completes instead of leaving a 20 s ghost socket at the broker.
+const DefaultRecoveryConnectBound = 4 * time.Second
+
+// defaultRecoveryDataWindow bounds retrying rd-<rgen>-<s> while keeping an
+// already-paired rv-<rgen>-<s> ctl connection open.
+const defaultRecoveryDataWindow = 5 * time.Second
+
+var recoveryDataRetry = []time.Duration{
+	0,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+}
+
+func (r RelayRecovery) connectBound() time.Duration {
+	if r.ConnectBound > 0 {
+		return r.ConnectBound
+	}
+	if r.Ladder.ConnectBound > 0 {
+		return r.Ladder.ConnectBound
+	}
+	return DefaultRecoveryConnectBound
+}
+
+func (r RelayRecovery) dataRetryWindow() time.Duration {
+	if r.DataRetryWindow > 0 {
+		return r.DataRetryWindow
+	}
+	return defaultRecoveryDataWindow
+}
 
 // recoveryCommitBound is how long the Host waits on a paired carrier for
 // the Caller's Commit before it re-dials the slot.
@@ -45,7 +88,7 @@ const recoveryCommitBound = 3 * time.Second
 const recoveryHandshakeBound = 2500 * time.Millisecond
 
 func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) (*EncryptedConn, bool, error) {
-	cctx, cancel := context.WithTimeout(ctx, recoveryConnectBound)
+	cctx, cancel := context.WithTimeout(ctx, r.connectBound())
 	role := "host"
 	if r.Caller != nil {
 		role = "caller"
@@ -96,10 +139,81 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 	return enc, true, nil
 }
 
+func (r RelayRecovery) dialData(ctx context.Context, channel string) (*EncryptedConn, error) {
+	dctx, cancel := context.WithTimeout(ctx, r.dataRetryWindow())
+	defer cancel()
+
+	pendingTTL := r.Ladder.PendingTTL
+	if pendingTTL <= 0 {
+		pendingTTL = 20 * time.Second
+	}
+	nowFn := r.Ladder.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	var (
+		lastErr   error
+		ghostLost bool
+		ghostAt   time.Time
+	)
+	for n := 0; ; n++ {
+		delay := recoveryDataRetry[len(recoveryDataRetry)-1]
+		if n < len(recoveryDataRetry) {
+			delay = recoveryDataRetry[n]
+		}
+		if delay > 0 {
+			t := time.NewTimer(delay)
+			select {
+			case <-t.C:
+			case <-dctx.Done():
+				t.Stop()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, dctx.Err()
+			}
+		}
+		data, connected, err := r.handshake(dctx, channel, false)
+		if err == nil {
+			if ctx.Err() != nil {
+				_ = data.Close()
+				return nil, ctx.Err()
+			}
+			return data, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if dctx.Err() != nil {
+			return nil, lastErr
+		}
+		code := RelayCloseCode(err)
+		if code == int(websocket.StatusPolicyViolation) {
+			if ghostLost && nowFn().Sub(ghostAt) < pendingTTL {
+				continue
+			}
+			return nil, err
+		}
+		var envErr *envelope.Error
+		if errors.As(err, &envErr) && envErr.Code != envelope.CodeBrokerUnreachable {
+			return nil, err
+		}
+		if connected && code == -1 {
+			ghostLost = true
+			ghostAt = nowFn()
+		}
+	}
+}
+
 // carrier dials the data lane that goes with a paired ladder ctl and
 // starts the uncommitted carrier.
 func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error) {
-	data, _, err := r.handshake(ctx, r.names().Data(rgen, slot), false)
+	data, err := r.dialData(ctx, r.names().Data(rgen, slot))
 	if err != nil {
 		_ = ctl.Close()
 		return nil, err

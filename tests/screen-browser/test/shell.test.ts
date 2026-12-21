@@ -5,11 +5,19 @@ import {
   AndroidMeta,
   MAX_SCROLL,
   MAX_TEXT_BYTES,
+  RTT_PROBE_INTERVAL_MS,
+  STATE_FETCH_RETRY_DELAYS_MS,
+  WS_RECONNECT_BACKOFF_MS,
+  WS_RECONNECT_BUDGET_MS,
   fitScreen,
   formatLinkState,
   formatRemaining,
+  isRetryableWsCloseCode,
   mapKeyboardEvent,
+  nextStateFetchRetryDelayMs,
+  nextWsReconnectDelayMs,
   splitUTF8,
+  validateHelloTransition,
   wheelToScroll,
 } from "../src/shell.js";
 
@@ -107,4 +115,102 @@ test("formatLinkState shows path, epoch, round trip and reconnects, and only clo
   assert.equal(formatLinkState({ state: "live", path: "203.0.113.7:4433", epoch: 1, reconnects: 0, switches: 0 }), "epoch 1 · 0 reconnects");
   assert.equal(formatLinkState({ state: "<b>x</b>", path: "relay", reconnects: 0, switches: 0 }), "");
   assert.equal(formatLinkState(undefined), "");
+});
+
+test("nextWsReconnectDelayMs follows [100, 250, 500, 1000, 2000] backoff and stops at the 15s budget", () => {
+  assert.deepEqual(WS_RECONNECT_BACKOFF_MS, [100, 250, 500, 1000, 2000]);
+  assert.equal(WS_RECONNECT_BUDGET_MS, 15_000);
+  assert.equal(RTT_PROBE_INTERVAL_MS, 15_000);
+
+  assert.equal(nextWsReconnectDelayMs(0, 0), 100);
+  assert.equal(nextWsReconnectDelayMs(1, 100), 250);
+  assert.equal(nextWsReconnectDelayMs(2, 350), 500);
+  assert.equal(nextWsReconnectDelayMs(3, 850), 1000);
+  assert.equal(nextWsReconnectDelayMs(4, 1850), 2000);
+  assert.equal(nextWsReconnectDelayMs(8, 9850), 2000);
+  // Remaining budget clamps the final wait so the episode never overshoots 15s.
+  assert.equal(nextWsReconnectDelayMs(9, 14_350), 650);
+  assert.equal(nextWsReconnectDelayMs(10, 15_000), null);
+  assert.equal(nextWsReconnectDelayMs(0, 15_001), null);
+  assert.equal(nextWsReconnectDelayMs(0, Number.NaN), null);
+});
+
+test("isRetryableWsCloseCode rejects protocol and policy close codes and retries transport drops", () => {
+  for (const terminal of [1002, 1003, 1007, 1008]) {
+    assert.equal(isRetryableWsCloseCode(terminal), false, `code ${terminal} must not retry`);
+  }
+  for (const retryable of [1000, 1001, 1005, 1006, 1011, 1012, 1013]) {
+    assert.equal(isRetryableWsCloseCode(retryable), true, `code ${retryable} must retry`);
+  }
+});
+
+test("nextStateFetchRetryDelayMs retries twice at 150ms and 300ms (450ms total) before ending", () => {
+  assert.deepEqual(STATE_FETCH_RETRY_DELAYS_MS, [150, 300]);
+  assert.equal(nextStateFetchRetryDelayMs(0), 150);
+  assert.equal(nextStateFetchRetryDelayMs(1), 300);
+  assert.equal(nextStateFetchRetryDelayMs(2), null);
+  assert.equal(nextStateFetchRetryDelayMs(-1), null);
+});
+
+test("validateHelloTransition distinguishes same-socket Hellos from reconnected-socket first Hellos", () => {
+  // Initial Hello never resets an existing decoder.
+  assert.deepEqual(validateHelloTransition(null, { epoch: 1, stream_gen: "1" }, true), {
+    ok: true,
+    genChanged: false,
+    epochChanged: false,
+    resetStreamState: false,
+  });
+
+  // Same-socket geometry rotation keeps stream state and does not count as a generation change.
+  assert.deepEqual(validateHelloTransition({ epoch: 1, stream_gen: "1" }, { epoch: 2, stream_gen: "1" }, false), {
+    ok: true,
+    genChanged: false,
+    epochChanged: true,
+    resetStreamState: false,
+  });
+
+  // Same-socket stream_gen advance resets stream state even when the new generation starts at epoch 1.
+  assert.deepEqual(validateHelloTransition({ epoch: 3, stream_gen: "1" }, { epoch: 1, stream_gen: "2" }, false), {
+    ok: true,
+    genChanged: true,
+    epochChanged: true,
+    resetStreamState: true,
+  });
+
+  // Same-socket retrograde stream_gen or epoch fails closed.
+  assert.equal(validateHelloTransition({ epoch: 1, stream_gen: "2" }, { epoch: 1, stream_gen: "1" }, false).ok, false);
+  assert.equal(validateHelloTransition({ epoch: 1, stream_gen: "2" }, { epoch: 1 }, false).ok, false);
+  assert.equal(validateHelloTransition({ epoch: 2, stream_gen: "2" }, { epoch: 1, stream_gen: "2" }, false).ok, false);
+
+  // Reconnected `/ws` first Hello: local screen.sock without stream_gen is accepted and resets stream state.
+  assert.deepEqual(validateHelloTransition({ epoch: 2 }, { epoch: 2 }, true), {
+    ok: true,
+    genChanged: false,
+    epochChanged: false,
+    resetStreamState: true,
+  });
+
+  // Reconnected `/ws` first Hello: equal stream_gen across a local `/ws`-only drop is accepted and resets stream state.
+  assert.deepEqual(validateHelloTransition({ epoch: 2, stream_gen: "4" }, { epoch: 2, stream_gen: "4" }, true), {
+    ok: true,
+    genChanged: false,
+    epochChanged: false,
+    resetStreamState: true,
+  });
+
+  // Reconnected `/ws` first Hello: advancing stream_gen is accepted and marks genChanged.
+  assert.deepEqual(validateHelloTransition({ epoch: 2, stream_gen: "4" }, { epoch: 1, stream_gen: "5" }, true), {
+    ok: true,
+    genChanged: true,
+    epochChanged: true,
+    resetStreamState: true,
+  });
+
+  // Reconnected `/ws` first Hello: strictly smaller stream_gen or regressed same-gen epoch fails closed.
+  const retroReconnect = validateHelloTransition({ epoch: 1, stream_gen: "4" }, { epoch: 1, stream_gen: "3" }, true);
+  assert.equal(retroReconnect.ok, false);
+  const droppedGenReconnect = validateHelloTransition({ epoch: 1, stream_gen: "4" }, { epoch: 1 }, true);
+  assert.equal(droppedGenReconnect.ok, false);
+  const retroEpochReconnect = validateHelloTransition({ epoch: 3, stream_gen: "4" }, { epoch: 2, stream_gen: "4" }, true);
+  assert.equal(retroEpochReconnect.ok, false);
 });

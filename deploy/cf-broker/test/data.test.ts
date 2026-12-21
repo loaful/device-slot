@@ -918,3 +918,501 @@ describe("eviction-safe attachment persistence on DataChannel DO", () => {
     expect(afterClose.phases.every((p) => p === "closed")).toBe(true);
   });
 });
+
+describe("paired socket/attachment cache, batched storage writes, and pipelined firstData", () => {
+  it("avoids per-frame deserializeAttachment in steady state and rehydrates cleanly across hibernation/eviction", async () => {
+    // DATA_MAX_FRAMES=64 -> frameChunk=4.
+    const lease = "sl-cache-hib";
+    const { host, caller } = await pair(lease);
+    const stub = dataStub(lease, "c0");
+
+    // Frame 1 hydrates the paired cache and reserves the first 4-frame chunk.
+    const g1 = nextRaw(host);
+    caller.ws.send(bin(1));
+    expect(new Uint8Array((await g1) as ArrayBuffer)).toEqual(new Uint8Array([1]));
+
+    // Spy on DataChannel.att (deserializeAttachment) and DataChannel.setAtt (serializeAttachment).
+    await runInDurableObject(stub, (inst) => {
+      const dc = inst as unknown as {
+        att: (ws: WebSocket) => unknown;
+        setAtt: (ws: WebSocket, a: unknown) => void;
+        __attCalls: number;
+        __setAttCalls: number;
+      };
+      dc.__attCalls = 0;
+      dc.__setAttCalls = 0;
+      const origAtt = dc.att.bind(dc);
+      const origSetAtt = dc.setAtt.bind(dc);
+      dc.att = (ws: WebSocket) => {
+        dc.__attCalls++;
+        return origAtt(ws);
+      };
+      dc.setAtt = (ws: WebSocket, a: unknown) => {
+        dc.__setAttCalls++;
+        origSetAtt(ws, a);
+      };
+    });
+
+    // Frames 2, 3, 4 (bidirectional within the 4-frame chunk): zero deserializeAttachment and zero serializeAttachment.
+    const g2 = nextRaw(caller);
+    host.ws.send(bin(2));
+    expect(new Uint8Array((await g2) as ArrayBuffer)).toEqual(new Uint8Array([2]));
+
+    const g3 = nextRaw(host);
+    caller.ws.send(bin(3));
+    expect(new Uint8Array((await g3) as ArrayBuffer)).toEqual(new Uint8Array([3]));
+
+    const g4 = nextRaw(caller);
+    host.ws.send(bin(4));
+    expect(new Uint8Array((await g4) as ArrayBuffer)).toEqual(new Uint8Array([4]));
+
+    const midCounts = await runInDurableObject(stub, (inst) => {
+      const dc = inst as unknown as { __attCalls: number; __setAttCalls: number };
+      return { attCalls: dc.__attCalls, setAttCalls: dc.__setAttCalls };
+    });
+    expect(midCounts).toEqual({ attCalls: 0, setAttCalls: 0 });
+
+    // Frame 5 crosses the 4-frame boundary: still zero deserializeAttachment, exactly 1 chunk serializeAttachment.
+    const g5 = nextRaw(host);
+    caller.ws.send(bin(5));
+    expect(new Uint8Array((await g5) as ArrayBuffer)).toEqual(new Uint8Array([5]));
+
+    const chunkCounts = await runInDurableObject(stub, (inst) => {
+      const dc = inst as unknown as { __attCalls: number; __setAttCalls: number };
+      return { attCalls: dc.__attCalls, setAttCalls: dc.__setAttCalls };
+    });
+    expect(chunkCounts).toEqual({ attCalls: 0, setAttCalls: 1 });
+    expect((await persistedTotals(lease, "c0")).frames).toBe(8);
+
+    // Evict with hibernate after 5 delivered frames (3 unspent frames in the second chunk are treated as spent).
+    await evictDurableObject(stub, { webSockets: "hibernate" });
+
+    // First post-wake frame rehydrates on a fresh DataChannel instance and reserves frames 9..12 (persisted = 12).
+    const g6 = nextRaw(caller);
+    host.ws.send(bin(6));
+    expect(new Uint8Array((await g6) as ArrayBuffer)).toEqual(new Uint8Array([6]));
+    expect((await persistedTotals(lease, "c0")).frames).toBe(12);
+
+    // Attach spy on the reconstructed instance and verify steady-state cache hits again post-wake.
+    await runInDurableObject(stub, (inst) => {
+      const dc = inst as unknown as {
+        att: (ws: WebSocket) => unknown;
+        __postWakeAttCalls: number;
+      };
+      dc.__postWakeAttCalls = 0;
+      const origAtt = dc.att.bind(dc);
+      dc.att = (ws: WebSocket) => {
+        dc.__postWakeAttCalls++;
+        return origAtt(ws);
+      };
+    });
+    const g7 = nextRaw(host);
+    caller.ws.send(bin(7));
+    expect(new Uint8Array((await g7) as ArrayBuffer)).toEqual(new Uint8Array([7]));
+    const postWakeAttCalls = await runInDurableObject(
+      stub,
+      (inst) => (inst as unknown as { __postWakeAttCalls: number }).__postWakeAttCalls,
+    );
+    expect(postWakeAttCalls).toBe(0);
+
+    // Exhaust the remaining budget (8 consumed at eviction + 56 post-wake frames = 64 cap; 57th closes with 1008).
+    // Two post-wake frames (g6, g7) already flowed; 54 more reach exact persisted cap 64.
+    for (let i = 0; i < 54; i++) {
+      if (i % 2 === 0) {
+        const got = nextRaw(caller);
+        host.ws.send(bin(i & 0xff));
+        await got;
+      } else {
+        const got = nextRaw(host);
+        caller.ws.send(bin(i & 0xff));
+        await got;
+      }
+    }
+    expect((await persistedTotals(lease, "c0")).frames).toBe(64);
+    caller.ws.send(bin(255));
+    await host.waitClosed();
+    await caller.waitClosed();
+    expect(host.received + caller.received).toBe(61); // 5 pre-eviction + 56 post-eviction
+    expect([host.closeCode, host.closeReason]).toEqual([1008, "data channel frame cap reached"]);
+  });
+
+  it("invalidates paired cache across alarm renewal and across generation replacement on the same DO", async () => {
+    const lease = "sl-cache-gen";
+    const stub = dataStub(lease, "c0");
+    const first = await pair(lease);
+    await eventually(async () => (await channelRows()).some((r) => r.key === `${lease}/c0` && r.active === 1));
+    const gen1 = (await channelRows()).find((r) => r.key === `${lease}/c0`)!.gen;
+
+    // Hydrate paired cache on gen1.
+    const g1 = nextRaw(first.host);
+    first.caller.ws.send("gen1-msg1");
+    expect(await g1).toBe("gen1-msg1");
+
+    // Set socket attachments' reservedUntil into the past, then run alarm() to renew it in Ledger + attachments.
+    // If alarm() failed to invalidate/update the paired cache, the next frame would falsely close 1013!
+    await runInDurableObject(stub, (_inst, state) => {
+      for (const ws of state.getWebSockets()) {
+        const a = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment({ ...a, reservedUntil: Date.now() - 1 });
+      }
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    const g2 = nextRaw(first.caller);
+    first.host.ws.send("gen1-after-renew");
+    expect(await g2).toBe("gen1-after-renew");
+    expect(first.host.closed || first.caller.closed).toBe(false);
+
+    // Close gen1 and immediately open gen2 on the same warm DO (no eviction); paired cache must switch to gen2.
+    first.caller.close();
+    await first.host.waitClosed();
+    await eventually(async () => (await status()).active_channels === 0);
+
+    const secondPair = await pair(lease);
+    await eventually(async () => (await channelRows()).some((r) => r.key === `${lease}/c0` && r.active === 1));
+    const gen2 = (await channelRows()).find((r) => r.key === `${lease}/c0`)!.gen;
+    expect(gen2).toBeGreaterThan(gen1);
+
+    const g3 = nextRaw(secondPair.host);
+    secondPair.caller.ws.send("gen2-msg");
+    expect(await g3).toBe("gen2-msg");
+    const g4 = nextRaw(secondPair.caller);
+    secondPair.host.ws.send("gen2-reply");
+    expect(await g4).toBe("gen2-reply");
+
+    secondPair.host.close();
+    await secondPair.caller.waitClosed();
+  });
+
+  it("batches LAST_GEN and CURRENT into a single atomic storage.put alongside setAlarm on data and lend pairing", async () => {
+    // 1) /v1/data second() pairing: record storage.put calls when the second peer pairs.
+    const lease = "sl-batch-put";
+    const stub = dataStub(lease, "c0");
+    const host = await Peer.open(dataPath(lease, "c0", "host"));
+    await eventually(async () => (await channelRows()).some((r) => r.key === `${lease}/c0` && r.active === 0));
+
+    await runInDurableObject(stub, (inst, state) => {
+      const dc = inst as unknown as { __putArgs: unknown[][] };
+      dc.__putArgs = [];
+      const origPut = state.storage.put.bind(state.storage) as (...args: unknown[]) => Promise<void>;
+      (state.storage as unknown as { put: (...args: unknown[]) => Promise<void> }).put = (...args: unknown[]) => {
+        dc.__putArgs.push(args);
+        return origPut(...args);
+      };
+    });
+
+    const caller = await Peer.open(dataPath(lease, "c0", "caller"));
+    const recorded = await runInDurableObject(stub, async (inst, state) => {
+      const dc = inst as unknown as { __putArgs: unknown[][] };
+      return {
+        putArgs: dc.__putArgs,
+        lastGen: await state.storage.get<number>("last_gen"),
+        current: await state.storage.get<{ key: string; gen: number; mode: string; deadline: number }>("current"),
+        alarm: await state.storage.getAlarm(),
+      };
+    });
+
+    // Exactly one batched multi-key storage.put({ last_gen, current }) during second().
+    expect(recorded.putArgs).toHaveLength(1);
+    expect(recorded.putArgs[0]).toHaveLength(1);
+    expect(typeof recorded.putArgs[0]![0]).toBe("object");
+    expect(recorded.current).toBeDefined();
+    expect(recorded.lastGen).toBe(recorded.current!.gen);
+    expect(recorded.current!.key).toBe(`${lease}/c0`);
+    expect(recorded.current!.mode).toBe("data");
+    expect(recorded.alarm).not.toBeNull();
+    expect(recorded.alarm!).toBeGreaterThan(Date.now());
+
+    host.close();
+    await caller.waitClosed();
+
+    // 2) /v1/lend firstLend() and pairLendHost(): verify batched persistence of last_gen, current, and alarm.
+    const lendID = "a".repeat(32);
+    const lendDO = env.DATA.get(env.DATA.idFromName(`/lend/${lendID}`));
+    const exp = Math.floor(Date.now() / 1000) + 120;
+    await runInDurableObject(lendDO, (inst, state) => {
+      const dc = inst as unknown as { __lendPuts: unknown[][] };
+      dc.__lendPuts = [];
+      const origPut = state.storage.put.bind(state.storage) as (...args: unknown[]) => Promise<void>;
+      (state.storage as unknown as { put: (...args: unknown[]) => Promise<void> }).put = (...args: unknown[]) => {
+        dc.__lendPuts.push(args);
+        return origPut(...args);
+      };
+    });
+
+    const lendCaller = await Peer.open(`/v1/lend?id=${lendID}&role=caller&exp=${exp}`);
+    const afterFirstLend = await runInDurableObject(lendDO, async (inst, state) => ({
+      puts: (inst as unknown as { __lendPuts: unknown[][] }).__lendPuts.splice(0),
+      lastGen: await state.storage.get<number>("last_gen"),
+      current: await state.storage.get<{ key: string; gen: number; mode: string; deadline: number }>("current"),
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(afterFirstLend.puts).toHaveLength(1);
+    expect(afterFirstLend.puts[0]).toHaveLength(1);
+    expect(afterFirstLend.lastGen).toBe(afterFirstLend.current?.gen);
+    expect(afterFirstLend.current?.deadline).toBe(exp * 1000);
+    expect(afterFirstLend.alarm).toBe(exp * 1000);
+
+    const lendHost = await Peer.open(`/v1/lend?id=${lendID}&role=host`);
+    const afterPairLend = await runInDurableObject(lendDO, async (inst, state) => ({
+      puts: (inst as unknown as { __lendPuts: unknown[][] }).__lendPuts.splice(0),
+      lastGen: await state.storage.get<number>("last_gen"),
+      current: await state.storage.get<{ key: string; gen: number; mode: string; deadline: number }>("current"),
+      alarm: await state.storage.getAlarm(),
+    }));
+    // pairLendHost performs 1 pre-activate CURRENT put + 1 final batched { last_gen, current } put.
+    expect(afterPairLend.puts).toHaveLength(2);
+    expect(afterPairLend.puts[1]).toHaveLength(1);
+    expect(afterPairLend.lastGen).toBe(afterPairLend.current?.gen);
+    expect(afterPairLend.current?.deadline).toBe(exp * 1000 + 3_000);
+    expect(afterPairLend.alarm).toBe(exp * 1000 + 3_000);
+
+    lendCaller.close();
+    await lendHost.waitClosed();
+  });
+
+  it("pipelines firstData 101 upgrade and early frames ahead of slow reserveChannel", async () => {
+    const lease1 = "sl-pipe-ok";
+    const stub1 = dataStub(lease1, "c0");
+    await runInDurableObject(stub1, (inst) => {
+      const dc = inst as unknown as {
+        reserve: (k: string, g: number, e: number) => Promise<boolean>;
+        __reserveSettled: boolean;
+      };
+      dc.__reserveSettled = false;
+      const origReserve = dc.reserve.bind(dc);
+      dc.reserve = async (k: string, g: number, e: number) => {
+        await new Promise((r) => setTimeout(r, 120));
+        const res = await origReserve(k, g, e);
+        dc.__reserveSettled = true;
+        return res;
+      };
+    });
+
+    const caller1 = await openDirect(lease1, "c0", "caller");
+    const settledAtUpgrade = await runInDurableObject(
+      stub1,
+      (inst) => (inst as unknown as { __reserveSettled: boolean }).__reserveSettled,
+    );
+    expect(settledAtUpgrade).toBe(false);
+
+    // Pipeline early frames while reserveChannel is still in flight, and connect host concurrently.
+    caller1.ws.send("client-hello-1");
+    caller1.ws.send(bin(7, 8, 9));
+    const host1 = await openDirect(lease1, "c0", "host");
+    expect(await host1.next()).toBe("client-hello-1");
+    expect(await host1.next()).toBe("\x07\x08\x09");
+    caller1.close();
+    await host1.waitClosed();
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `${lease1}/c0`).length === 0);
+  });
+
+  it("releases late pending reservation when firstData peer disconnects while reserveChannel is in flight", async () => {
+    const lease2 = "sl-pipe-drop";
+    const stub2 = dataStub(lease2, "c0");
+    await runInDurableObject(stub2, (inst) => {
+      const dc = inst as unknown as { reserve: (k: string, g: number, e: number) => Promise<boolean> };
+      const origReserve = dc.reserve.bind(dc);
+      dc.reserve = async (k: string, g: number, e: number) => {
+        await new Promise((r) => setTimeout(r, 90));
+        return origReserve(k, g, e);
+      };
+    });
+    const lonely = await openDirect(lease2, "c0", "caller");
+    lonely.close();
+    await eventually(async () => (await persistedTotals(lease2, "c0")).phases.every((p) => p === "closed"));
+    await new Promise((r) => setTimeout(r, 130));
+    expect((await channelRows()).filter((r) => r.key === `${lease2}/c0`)).toEqual([]);
+  });
+
+  it("enforces 1013 pending cap with zero leaked early frames when partner races an in-flight rejected reserveChannel", async () => {
+    const pA = await Peer.open(dataPath("sl-pipe-cap-a", "c0", "host"));
+    const pB = await Peer.open(dataPath("sl-pipe-cap-b", "c0", "host"));
+    await eventually(async () => (await channelRows()).filter((r) => r.active === 0).length === 2);
+
+    const lease3 = "sl-pipe-cap-c";
+    const stub3 = dataStub(lease3, "c0");
+    await runInDurableObject(stub3, (inst) => {
+      const dc = inst as unknown as { reserve: (k: string, g: number, e: number) => Promise<boolean> };
+      const origReserve = dc.reserve.bind(dc);
+      dc.reserve = async (k: string, g: number, e: number) => {
+        await new Promise((r) => setTimeout(r, 80));
+        return origReserve(k, g, e);
+      };
+    });
+
+    const overCaller = await openDirect(lease3, "c0", "caller");
+    overCaller.ws.send("must-not-deliver");
+    const overHost = await openDirect(lease3, "c0", "host");
+    await overCaller.waitClosed();
+    await overHost.waitClosed();
+    expect(overHost.received).toBe(0);
+    expect([overCaller.closeCode, overCaller.closeReason]).toEqual([1013, "broker pending rendezvous limit reached"]);
+    expect([overHost.closeCode, overHost.closeReason]).toEqual([1013, "broker pending rendezvous limit reached"]);
+
+    pA.close();
+    pB.close();
+    await eventually(async () => (await channelRows()).length === 0);
+  });
+
+  it("recovers or enforces 1013 cleanly if DO evicts mid-flight before settleFirstData completes", async () => {
+    // Simulate a pre-confirmation eviction: firstData's reserve RPC never reached ChannelLedger
+    // and the hibernated waiting attachment still has reservedUntil === 0.
+    // 1) Capacity available: second() recovers the interrupted pending reservation after hibernate eviction.
+    const lease4 = "sl-pipe-evict-recover";
+    const stub4 = dataStub(lease4, "c0");
+    await runInDurableObject(stub4, (inst) => {
+      const dc = inst as unknown as { reserve: () => Promise<boolean> };
+      dc.reserve = async () => true;
+    });
+    const evCaller = await openDirect(lease4, "c0", "caller");
+    await runInDurableObject(stub4, (inst, state) => {
+      const dc = inst as unknown as { rendezvousTimer?: ReturnType<typeof setTimeout> };
+      if (dc.rendezvousTimer !== undefined) clearTimeout(dc.rendezvousTimer);
+      dc.rendezvousTimer = undefined;
+      for (const ws of state.getWebSockets()) {
+        const a = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment({ ...a, reservedUntil: 0 });
+      }
+    });
+    await evictDurableObject(stub4, { webSockets: "hibernate" });
+    const evHost = await openDirect(lease4, "c0", "host");
+    const gotRecovered = nextRaw(evHost);
+    evCaller.ws.send("recovered-after-evict");
+    expect(await gotRecovered).toBe("recovered-after-evict");
+    evCaller.close();
+    await evHost.waitClosed();
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `${lease4}/c0`).length === 0);
+
+    // 2) Pending cap full across mid-flight eviction: second() surfaces 1013 pending rendezvous limit reached.
+    const pA = await Peer.open(dataPath("sl-pipe-evcap-a", "c0", "host"));
+    const pB = await Peer.open(dataPath("sl-pipe-evcap-b", "c0", "host"));
+    await eventually(async () => (await channelRows()).filter((r) => r.active === 0).length === 2);
+
+    const lease5 = "sl-pipe-evcap-c";
+    const stub5 = dataStub(lease5, "c0");
+    await runInDurableObject(stub5, (inst) => {
+      const dc = inst as unknown as { reserve: () => Promise<boolean> };
+      dc.reserve = async () => true;
+    });
+    const capCaller = await openDirect(lease5, "c0", "caller");
+    await runInDurableObject(stub5, (inst, state) => {
+      const dc = inst as unknown as { rendezvousTimer?: ReturnType<typeof setTimeout> };
+      if (dc.rendezvousTimer !== undefined) clearTimeout(dc.rendezvousTimer);
+      dc.rendezvousTimer = undefined;
+      for (const ws of state.getWebSockets()) {
+        const a = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment({ ...a, reservedUntil: 0 });
+      }
+    });
+    await evictDurableObject(stub5, { webSockets: "hibernate" });
+    const capHost = await openDirect(lease5, "c0", "host");
+    await capCaller.waitClosed();
+    await capHost.waitClosed();
+    expect([capHost.closeCode, capHost.closeReason]).toEqual([1013, "broker pending rendezvous limit reached"]);
+    pA.close();
+    pB.close();
+    await eventually(async () => (await channelRows()).length === 0);
+  });
+
+  it("preserves replacement generation's rendezvousTimer and early frames when a superseded socket's webSocketClose arrives late", async () => {
+    // 1) Late webSocketClose(ws1) after gen2 entered firstData and buffered early frames:
+    //    gen2's early frames and rendezvousTimer must survive intact and deliver on pairing.
+    const lease1 = "sl-late-close-early";
+    const stub1 = dataStub(lease1, "c0");
+    const caller1 = await Peer.open(dataPath(lease1, "c0", "caller"));
+    await eventually(async () => (await channelRows()).some((r) => r.key === `${lease1}/c0` && r.active === 0));
+
+    await runInDurableObject(stub1, (inst, state) => {
+      const ws1 = state.getWebSockets()[0]!;
+      const dc = inst as unknown as {
+        webSocketClose: (ws: WebSocket) => Promise<void>;
+        webSocketMessage: (ws: WebSocket, m: string | ArrayBuffer) => Promise<void>;
+        __ws1: WebSocket;
+        __deferredClose?: () => Promise<void>;
+      };
+      dc.__ws1 = ws1;
+      const origClose = dc.webSocketClose.bind(dc);
+      dc.webSocketClose = async (ws: WebSocket) => {
+        if (ws === ws1 && !dc.__deferredClose) {
+          dc.__deferredClose = () => origClose(ws1);
+          return;
+        }
+        return origClose(ws);
+      };
+    });
+
+    caller1.close();
+    await eventually(async () =>
+      runInDurableObject(stub1, (inst, state) => {
+        const dc = inst as unknown as { __deferredClose?: () => Promise<void> };
+        return Boolean(dc.__deferredClose) && state.getWebSockets().length === 0;
+      }),
+    );
+
+    // Replacement caller2 (gen2 > gen1) enters firstData and buffers early frames before ws1's close handler runs.
+    const caller2 = await Peer.open(dataPath(lease1, "c0", "caller"));
+    caller2.ws.send("gen2-hello");
+    caller2.ws.send(bin(42, 43));
+    await eventually(async () =>
+      runInDurableObject(stub1, (inst) => (inst as unknown as { early: unknown[] }).early.length === 2),
+    );
+
+    // Deliver a stale message and the deferred webSocketClose(ws1) for gen1.
+    const afterLateClose = await runInDurableObject(stub1, async (inst) => {
+      const dc = inst as unknown as {
+        __ws1: WebSocket;
+        __deferredClose?: () => Promise<void>;
+        webSocketMessage: (ws: WebSocket, m: string | ArrayBuffer) => Promise<void>;
+        rendezvousTimer?: ReturnType<typeof setTimeout>;
+        early: unknown[];
+      };
+      await dc.webSocketMessage(dc.__ws1, "stale-gen1-frame");
+      await dc.__deferredClose!();
+      return { hasTimer: dc.rendezvousTimer !== undefined, earlyLen: dc.early.length };
+    });
+    expect(afterLateClose).toEqual({ hasTimer: true, earlyLen: 2 });
+
+    // Partner arrives for gen2 and receives both buffered early frames in order.
+    const host2 = await Peer.open(dataPath(lease1, "c0", "host"));
+    expect(await host2.next()).toBe("gen2-hello");
+    expect(await host2.next()).toBe("*+");
+    caller2.close();
+    await host2.waitClosed();
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `${lease1}/c0`).length === 0);
+
+    // 2) Unpaired gen2 still times out via its preserved rendezvousTimer after late webSocketClose(ws1).
+    const lease2 = "sl-late-close-timer";
+    const stub2 = dataStub(lease2, "c0");
+    const oldLonely = await Peer.open(dataPath(lease2, "c0", "host"));
+    await runInDurableObject(stub2, (inst, state) => {
+      const ws1 = state.getWebSockets()[0]!;
+      const dc = inst as unknown as {
+        webSocketClose: (ws: WebSocket) => Promise<void>;
+        __deferredClose?: () => Promise<void>;
+      };
+      const origClose = dc.webSocketClose.bind(dc);
+      dc.webSocketClose = async (ws: WebSocket) => {
+        if (ws === ws1 && !dc.__deferredClose) {
+          dc.__deferredClose = () => origClose(ws1);
+          return;
+        }
+        return origClose(ws);
+      };
+    });
+    oldLonely.close();
+    await eventually(async () =>
+      runInDurableObject(stub2, (inst) => Boolean((inst as unknown as { __deferredClose?: () => Promise<void> }).__deferredClose)),
+    );
+
+    const newLonely = await Peer.open(dataPath(lease2, "c0", "host"));
+    await runInDurableObject(stub2, async (inst) => {
+      await (inst as unknown as { __deferredClose?: () => Promise<void> }).__deferredClose!();
+    });
+
+    // If gen1's close had cleared gen2's rendezvousTimer, newLonely would never time out in 2.5s!
+    await newLonely.waitClosed(2500);
+    expect([newLonely.closeCode, newLonely.closeReason]).toEqual([1000, "rendezvous timed out"]);
+    await eventually(async () => (await channelRows()).filter((r) => r.key === `${lease2}/c0`).length === 0);
+  });
+});
