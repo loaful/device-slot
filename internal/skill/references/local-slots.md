@@ -16,14 +16,14 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET):
   device-slot exec --platform ios --simulator -- sh -c 'xcrun simctl --set "$SIMULATOR_DEVICE_SET" list devices "$SIMULATOR_UDID"'
   ```
-- **Interactive local Android screen WebUI (starts pinned `scrcpy-server` v5.0.1 + browser UI):**
+- **Interactive local Android screen WebUI (1 command: leases slot, runs pinned `scrcpy-server` v5.0.1, opens browser UI, and releases on Release/Ctrl-C):**
   ```sh
-  # Terminal 1: hold screen.sock on a leased local Android slot
-  device-slot --json screen serve --phone
-
-  # Terminal 2: open the loopback WebUI (or use screen tap / swipe / key / text / shot)
-  device-slot screen ui --serial <serial>
+  # One-command launch for a human to view or control a local Android phone/emulator:
+  device-slot screen ui --phone
+  # Or target a specific slot/rights (view, interact, debug):
+  device-slot screen ui --serial <serial> --rights interact
   ```
+  *(Headless/multi-client attach mode: if `device-slot --json screen serve --phone` is already running in another terminal for CLI `screen tap`/`swipe`/`key`/`text`/`shot`, running `device-slot screen ui --serial <serial>` attaches to that live `screen.sock` without starting a second session.)*
 - **Expose debuggable Android WebView / Chrome DevTools (CDP) on `127.0.0.1`:**
   ```sh
   device-slot devtools --phone --profile h5 --enrolled-pkg com.example.app --app com.example.app

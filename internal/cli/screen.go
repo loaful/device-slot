@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -196,16 +197,58 @@ type screenServeInfo struct {
 	Changed      bool          `json:"changed"`
 }
 
-func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, error) {
-	sel, err := parseSlotSelectors(env, []string{"screen", "serve"}, in)
+type localScreenSession struct {
+	mgr      *slot.Manager
+	rt       slot.RuntimeEnv
+	leaseRes slot.LeaseResult
+	owner    string
+	rights   screen.Rights
+	enc      screen.EncoderOptions
+	bridge   *adbbridge.HostBridge
+	sess     *screen.Session
+	sockSrv  *screen.SocketServer
+	ctlSrv   *adbadapter.ControlServer
+
+	closeOnce sync.Once
+}
+
+func (ls *localScreenSession) socketPath() string {
+	return ls.sockSrv.SocketPath()
+}
+
+func (ls *localScreenSession) close(reason envelope.Code) {
+	ls.closeOnce.Do(func() {
+		sessCloseErr := ls.sess.CloseWithReason(reason)
+		bridgeRevokeErr := ls.bridge.Revoke(reason)
+		ls.sockSrv.WaitDrain(250 * time.Millisecond)
+		_ = ls.sockSrv.Close()
+		_ = ls.ctlSrv.Close()
+
+		preserve := false
+		if (sessCloseErr != nil && envelope.As(sessCloseErr).Code == envelope.CodeCleanupPending) ||
+			(bridgeRevokeErr != nil && envelope.As(bridgeRevokeErr).Code == envelope.CodeCleanupPending) ||
+			ls.bridge.CleanupPending() {
+			preserve = true
+		}
+		if !preserve {
+			_ = ls.mgr.ReleaseGeneration(context.Background(), ls.rt.StateDir, ls.leaseRes.Serial, ls.leaseRes.LeaseID, ls.leaseRes.Fence)
+		}
+	})
+}
+
+func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []string) (*localScreenSession, screenServeInfo, error) {
+	sel, err := parseSlotSelectors(env, verbPath, in)
 	if err != nil {
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 	sel.platform = slot.PlatformAndroid
 
 	rights := screen.Rights(in.Str("rights"))
+	if rights == "" {
+		rights = screen.RightsInteract
+	}
 	if !screen.ValidRights(rights) {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"screen", "serve"}, "--rights must be view, interact, or debug; got %q", rights)
+		return nil, screenServeInfo{}, registry.UsageFor(env.Program, verbPath, "--rights must be view, interact, or debug; got %q", rights)
 	}
 	enc, err := screen.ResolveEncoderOptions(screen.PathDirect, screen.EncoderOptions{
 		MaxSize:      in.Int("max-size"),
@@ -213,12 +256,12 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		VideoBitRate: in.Int("bit-rate"),
 	})
 	if err != nil {
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	mgr, rt, err := managerFor(env)
 	if err != nil {
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	selfPID := mgr.Proc.SelfPID()
@@ -248,17 +291,17 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		Scoped:       true,
 	})
 	if err != nil {
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 	if leaseRes.Platform != "" && leaseRes.Platform != string(slot.PlatformAndroid) {
 		if !dryRun {
 			_ = mgr.ReleaseGeneration(context.Background(), rt.StateDir, leaseRes.Serial, leaseRes.LeaseID, leaseRes.Fence)
 		}
-		return registry.Result{}, envelope.New(envelope.CodeCapabilityUnsupported, "screen serve requires an Android slot, got %q", leaseRes.Platform)
+		return nil, screenServeInfo{}, envelope.New(envelope.CodeCapabilityUnsupported, "%s requires an Android slot, got %q", strings.Join(verbPath, " "), leaseRes.Platform)
 	}
 
 	if dryRun {
-		return ok(screenServeInfo{
+		return nil, screenServeInfo{
 			Serial:       leaseRes.Serial,
 			Slot:         leaseRes.Serial,
 			Rights:       rights,
@@ -268,7 +311,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 			VideoBitRate: enc.VideoBitRate,
 			DryRun:       true,
 			Changed:      false,
-		})
+		}, nil
 	}
 
 	releaseLease := func(preserve bool) {
@@ -280,7 +323,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 	dialer, err := upstreamDialerFor(env, rt)
 	if err != nil {
 		releaseLease(false)
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	expiresAt := time.Unix(leaseRes.ExpiresEpoch, 0).UTC()
@@ -303,7 +346,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 	})
 	if err != nil {
 		releaseLease(false)
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	sess, err := screen.StartSession(context.Background(), screen.SessionConfig{
@@ -318,7 +361,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := envelope.As(err).Code == envelope.CodeCleanupPending || bridge.CleanupPending()
 		releaseLease(preserve)
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	sockSrv, err := screen.StartSocketServer(screen.SocketServerConfig{
@@ -331,7 +374,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || bridge.CleanupPending()
 		releaseLease(preserve)
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	ctlSrv, err := adbadapter.StartControlServer(rt.StateDir, leaseRes.LeaseID, leaseRes.Fence, func(reason envelope.Code) error {
@@ -352,7 +395,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || bridge.CleanupPending()
 		releaseLease(preserve)
-		return registry.Result{}, err
+		return nil, screenServeInfo{}, err
 	}
 
 	hello := sess.Info()
@@ -373,6 +416,28 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		VideoBitRate: enc.VideoBitRate,
 		Changed:      true,
 	}
+	return &localScreenSession{
+		mgr:      mgr,
+		rt:       rt,
+		leaseRes: leaseRes,
+		owner:    owner,
+		rights:   rights,
+		enc:      enc,
+		bridge:   bridge,
+		sess:     sess,
+		sockSrv:  sockSrv,
+		ctlSrv:   ctlSrv,
+	}, info, nil
+}
+
+func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, error) {
+	ls, info, err := startLocalScreenSession(env, in, []string{"screen", "serve"})
+	if err != nil {
+		return registry.Result{}, err
+	}
+	if info.DryRun {
+		return ok(info)
+	}
 	meta := envelope.MetaFor("screen.serve", env.Now(), true)
 	meta.TraceID = env.TraceID
 	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta}, textScreenServe)
@@ -389,23 +454,11 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		} else {
 			exitCode = 143
 		}
-	case <-sess.Done():
-	case <-bridge.Done():
+	case <-ls.sess.Done():
+	case <-ls.bridge.Done():
 	}
 
-	sessCloseErr := sess.Close()
-	bridgeRevokeErr := bridge.Revoke(envelope.CodeLeaseExpired)
-	sockSrv.WaitDrain(250 * time.Millisecond)
-	_ = sockSrv.Close()
-	_ = ctlSrv.Close()
-
-	preserve := false
-	if (sessCloseErr != nil && envelope.As(sessCloseErr).Code == envelope.CodeCleanupPending) ||
-		(bridgeRevokeErr != nil && envelope.As(bridgeRevokeErr).Code == envelope.CodeCleanupPending) ||
-		bridge.CleanupPending() {
-		preserve = true
-	}
-	releaseLease(preserve)
+	ls.close(envelope.CodeLeaseExpired)
 	return registry.Result{RawExit: &exitCode}, nil
 }
 

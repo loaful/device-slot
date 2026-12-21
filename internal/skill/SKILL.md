@@ -13,6 +13,14 @@ Coordinates exclusive local Android and iOS device slots via `flock` and monoton
 - **Provider helper** (you run on the phone owner's Mac that lends USB Android phones, or an opt-in `share` host): read [`references/provider.md`](references/provider.md) (or `device-slot skill show provider`). Only the owner grants, approves, denies, or confirms on the device host; an agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 - **Local agent** (the Android device/emulator or iOS simulator/device is attached to this machine): read [`references/local-slots.md`](references/local-slots.md) (or `device-slot skill show local-slots`) for `ls`, `lease`, `exec`, `devtools`, `screen`, `release`, and `unpark`.
 
+### When to open the WebUI proactively
+
+Open the live browser preview immediately — without waiting for the user to ask for a separate viewer command — whenever a human needs to **see the screen**, **tap / swipe / type** (account login, 2FA, CAPTCHA, system permission dialogs, visual QA, repro walkthroughs), or **monitor progress visually**:
+
+- **Remote physical phone or iOS simulator/device (Caller on a local machine):** run `device-slot --json borrow --broker "$DEVICE_SLOT_BROKER" --ui` immediately. It opens the local browser preview in waiting state (with a one-click **Copy lend link** button) and switches to Live automatically once the owner clicks **Grant** (use `--rights view --ui` for watch-only).
+- **Local attached Android phone or emulator:** run `device-slot screen ui --phone` (or `--serial <serial>` / `--emulator` / `--physical`) in **one command**. It leases the slot, starts pinned `scrcpy-server`, opens the browser UI, and releases the lease cleanly when the human clicks **Release lease** or presses Ctrl-C — never make the user open two terminals (`screen serve` + `screen ui`) just to view or control a local phone.
+- **Keep headless (`borrow --hold` / `exec`)** only for pure CLI/ADB/CI automation where no human needs to see or touch the screen, or on remote/SSH/cloud executors without a local browser.
+
 ## Caller SOP: remote physical Android phone (1 command)
 
 The default Caller flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (`Waiting for provider…`), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Grant**, your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
