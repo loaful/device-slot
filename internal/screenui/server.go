@@ -144,6 +144,10 @@ type PendingView struct {
 	CallerFingerprint string `json:"caller_fingerprint,omitempty"`
 	Rights            string `json:"rights,omitempty"`
 	OfferExpiresUnix  int64  `json:"offer_expires_unix,omitempty"`
+	// LendWebURL is the single-use Provider handoff URL held strictly in memory
+	// while waiting so the Caller can copy it in one click from the waiting UI.
+	// Cleared as soon as the lease activates or ends.
+	LendWebURL string `json:"lend_web_url,omitempty"`
 }
 
 // Config configures one loopback screen UI server.

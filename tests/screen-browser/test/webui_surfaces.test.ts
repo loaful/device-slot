@@ -620,6 +620,18 @@ test(
       // S1-5: fine-pointer #release-btn meets the 36px --target-min floor.
       const releaseBox = await page.locator("#release-btn").boundingBox();
       assert.ok(releaseBox && releaseBox.height >= 36, `expected fine-pointer #release-btn height >= 36px, got ${releaseBox?.height}`);
+      // #conn-state hugs its "Live" text cleanly (no 180px stretched empty tail) and all labels stay >= 12px.
+      const connBox = await page.locator("#conn-state").boundingBox();
+      assert.ok(connBox && connBox.width <= 96, `expected #conn-state to hug "Live" text (<= 96px), got ${connBox?.width}`);
+      const sub12 = await page.evaluate(() => {
+        const bad: string[] = [];
+        for (const el of Array.from(document.querySelectorAll<HTMLElement>(".deck-label, .key-label, #screen-status"))) {
+          const px = Number.parseFloat(getComputedStyle(el).fontSize);
+          if (px < 11.9) bad.push(`${el.id || el.className}:${px}px`);
+        }
+        return bad;
+      });
+      assert.deepEqual(sub12, [], `screenui labels below 12px floor: ${JSON.stringify(sub12)}`);
       // S1-6: rendered #text-input placeholder meets WCAG AA 4.5:1 against input background.
       await assertPlaceholderContrast(page, "#text-input", "screenui live 1440x900");
 

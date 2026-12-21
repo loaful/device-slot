@@ -45,6 +45,12 @@ import {
   wheelToScroll,
   type LinkStateView,
 } from "./shell.js";
+import {
+  SCREEN_COPY,
+  resolveEndCopy,
+  type FatalKind,
+  type ScreenLang,
+} from "./ui/copy.js";
 
 /**
  * Test-only pixel probes (spec §12: zero production readback). Playwright
@@ -1358,6 +1364,8 @@ class ReferenceScreenConsumer {
       errors: this.#errors.length,
       streamGen: this.#hello?.stream_gen ?? null,
       carrier: this.#carrierStatus?.state ?? null,
+      endCode: this.#end?.code ?? null,
+      endMessage: this.#end?.message ?? null,
     });
   }
 }
@@ -1377,6 +1385,7 @@ interface PendingStateView {
   caller_fingerprint?: string;
   rights?: string;
   offer_expires_unix?: number;
+  lend_web_url?: string;
 }
 
 interface UIStateView {
@@ -1397,11 +1406,89 @@ const PENDING_POLL_MS = 2_000;
 const LINK_TRAILING_POLL_MS = 1_200;
 const COUNTDOWN_LOW_SECONDS = 120;
 
+let activeLang: ScreenLang = "en";
+let activeLangListener: (() => void) | null = null;
+let langSwitchBound = false;
+
+function setTextIfChanged(el: HTMLElement | null, text: string): void {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function applyStaticChromeCopy(lang: ScreenLang): void {
+  const c = SCREEN_COPY[lang];
+  document.documentElement.lang = c.langAttr;
+  document.title = c.title;
+  const sw = document.getElementById("lang-switch");
+  if (sw) {
+    sw.dataset.lang = lang;
+    sw.setAttribute("aria-label", c.langLabel);
+  }
+  const zhBtn = document.getElementById("lang-zh");
+  const enBtn = document.getElementById("lang-en");
+  if (zhBtn) {
+    zhBtn.classList.toggle("is-active", lang === "zh");
+    zhBtn.setAttribute("aria-pressed", lang === "zh" ? "true" : "false");
+  }
+  if (enBtn) {
+    enBtn.classList.toggle("is-active", lang === "en");
+    enBtn.setAttribute("aria-pressed", lang === "en" ? "true" : "false");
+  }
+  document.getElementById("screen-mount")?.setAttribute("aria-label", c.stageAria);
+  document.getElementById("rail")?.setAttribute("aria-label", c.railAria);
+  document.getElementById("controls")?.setAttribute("aria-label", c.controlsAria);
+  document.getElementById("countdown")?.setAttribute("title", c.countdownTitle);
+  document.getElementById("link-state")?.setAttribute("title", c.linkTitle);
+
+  setTextIfChanged(document.getElementById("label-nav"), c.deckNavigation);
+  setTextIfChanged(document.getElementById("label-hw"), c.deckHardware);
+  setTextIfChanged(document.getElementById("label-text"), c.deckText);
+  setTextIfChanged(document.getElementById("key-back-label"), c.keyBack);
+  setTextIfChanged(document.getElementById("key-home-label"), c.keyHome);
+  setTextIfChanged(document.getElementById("key-recents-label"), c.keyRecents);
+  setTextIfChanged(document.getElementById("key-voldown-label"), c.keyVolDown);
+  setTextIfChanged(document.getElementById("key-volup-label"), c.keyVolUp);
+  setTextIfChanged(document.getElementById("text-send-label"), c.textSend);
+  const input = document.getElementById("text-input") as HTMLInputElement | null;
+  if (input) {
+    input.placeholder = c.textPlaceholder;
+    input.setAttribute("aria-label", c.textAria);
+  }
+  setTextIfChanged(document.getElementById("view-only-badge"), c.viewOnlyBadge);
+  setTextIfChanged(document.getElementById("view-only-copy"), c.viewOnlyCopy);
+  setTextIfChanged(document.getElementById("inspector-heading"), c.inspectorHeading);
+  setTextIfChanged(document.getElementById("insp-key-device"), c.inspDevice);
+  setTextIfChanged(document.getElementById("insp-key-display"), c.inspDisplay);
+  setTextIfChanged(document.getElementById("insp-key-codec"), c.inspCodec);
+  setTextIfChanged(document.getElementById("insp-key-link"), c.inspLink);
+  setTextIfChanged(document.getElementById("insp-key-lease"), c.inspLease);
+  setTextIfChanged(document.getElementById("diag-summary-label"), c.diagSummary);
+  setTextIfChanged(document.getElementById("diag-key-rights"), c.diagRights);
+  setTextIfChanged(document.getElementById("diag-key-link"), c.diagLink);
+}
+
+function bindLangSwitch(onChange: () => void): void {
+  activeLangListener = onChange;
+  if (!langSwitchBound) {
+    langSwitchBound = true;
+    const sw = document.getElementById("lang-switch");
+    sw?.addEventListener("click", (ev) => {
+      const target = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-lang]");
+      if (!target) return;
+      const next = target.dataset.lang === "zh" ? "zh" : "en";
+      if (next === activeLang) return;
+      activeLang = next;
+      applyStaticChromeCopy(activeLang);
+      activeLangListener?.();
+    });
+  }
+  applyStaticChromeCopy(activeLang);
+}
+
 /**
  * Human-control shell around the consumer: status bar (connection, device,
  * rights, lease countdown, release), orientation-aware fitting, navigation
- * keys, text entry, and keyboard routing. A `view` session gets no control
- * surface and sends no input.
+ * keys, text entry, Live Monitor inspector, and keyboard routing. A `view`
+ * session gets no control surface and sends no input.
  */
 class ScreenShell {
   #consumer: ReferenceScreenConsumer;
@@ -1423,13 +1510,24 @@ class ScreenShell {
   #stageOverlay: HTMLElement | null;
   #overlayTitle: HTMLElement | null;
   #overlayDetail: HTMLElement | null;
+  #overlayActions: HTMLElement | null;
+  #copyLendBtn: HTMLButtonElement | null;
+  #copyLendLabel: HTMLElement | null;
+  #copyResetTimer = 0;
+  #lendLinkCopied = false;
   #navGroup: HTMLElement | null;
   #hwGroup: HTMLElement | null;
   #textGroup: HTMLElement | null;
   #textDrawerToggle: HTMLButtonElement | null;
+  #textDrawerLabel: HTMLElement | null;
   #powerKeyLabel: HTMLElement | null;
   #textInput: HTMLInputElement;
   #notice: HTMLElement;
+  #inspDevice: HTMLElement | null;
+  #inspResolution: HTMLElement | null;
+  #inspCodec: HTMLElement | null;
+  #inspLink: HTMLElement | null;
+  #inspLease: HTMLElement | null;
   #controls: Array<HTMLButtonElement | HTMLInputElement>;
   #keyButtons: HTMLButtonElement[];
   #iosDrawerOpen = false;
@@ -1477,15 +1575,28 @@ class ScreenShell {
     this.#stageOverlay = document.getElementById("stage-overlay");
     this.#overlayTitle = document.getElementById("overlay-title");
     this.#overlayDetail = document.getElementById("overlay-detail");
+    this.#overlayActions = document.getElementById("overlay-actions");
+    this.#copyLendBtn = document.getElementById("btn-copy-lend-link") as HTMLButtonElement | null;
+    this.#copyLendLabel = document.getElementById("copy-lend-label");
     this.#navGroup = document.getElementById("nav-group");
     this.#hwGroup = document.getElementById("hw-group");
     this.#textGroup = document.getElementById("text-group");
     this.#textDrawerToggle = document.getElementById("text-drawer-toggle") as HTMLButtonElement | null;
+    this.#textDrawerLabel = document.getElementById("text-drawer-label");
     this.#powerKeyLabel = document.getElementById("power-key-label");
     this.#textInput = byId<HTMLInputElement>("text-input");
     this.#notice = byId("notice");
+    this.#inspDevice = document.getElementById("insp-device");
+    this.#inspResolution = document.getElementById("insp-resolution");
+    this.#inspCodec = document.getElementById("insp-codec");
+    this.#inspLink = document.getElementById("insp-link");
+    this.#inspLease = document.getElementById("insp-lease");
     this.#controls = Array.from(document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(".ctl"));
     this.#keyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-keycode]"));
+
+    if (this.#copyLendBtn) {
+      this.#copyLendBtn.addEventListener("click", () => void this.#onCopyLendLink());
+    }
 
     if (this.#textDrawerToggle) {
       this.#textDrawerToggle.addEventListener("click", () => {
@@ -1529,10 +1640,31 @@ class ScreenShell {
       this.#fitKey = "";
       this.#fit();
     }).observe(this.#stage);
+    bindLangSwitch(() => this.render());
     consumer.onChange = () => this.render();
     window.setInterval(() => this.#renderCountdown(), 1000);
     this.#pollTimer = window.setInterval(() => void this.#pollState(), STATE_POLL_MS);
     void this.#pollState();
+    this.render();
+  }
+
+  async #onCopyLendLink(): Promise<void> {
+    const url = this.#pending?.lend_web_url;
+    if (!url) return;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(url);
+      this.#lendLinkCopied = true;
+      window.clearTimeout(this.#copyResetTimer);
+      this.#copyResetTimer = window.setTimeout(() => {
+        this.#lendLinkCopied = false;
+        this.render();
+      }, 2200);
+    } catch {
+      this.#message = SCREEN_COPY[activeLang].copyLendLinkFailed;
+    }
     this.render();
   }
 
@@ -1603,6 +1735,7 @@ class ScreenShell {
     clearStoredSession();
     window.clearInterval(this.#pollTimer);
     window.clearTimeout(this.#linkTimer);
+    window.clearTimeout(this.#copyResetTimer);
     this.#lease = null;
     this.#pending = null;
     this.render();
@@ -1665,7 +1798,8 @@ class ScreenShell {
 
   async #onRelease(): Promise<void> {
     if (!this.#lease?.release || this.#released || this.#releasing) return;
-    if (!window.confirm("Release this lease? The screen session ends and the device returns to the pool.")) return;
+    const c = SCREEN_COPY[activeLang];
+    if (!window.confirm(c.releaseConfirm)) return;
     this.#releasing = true;
     this.render();
     try {
@@ -1682,9 +1816,11 @@ class ScreenShell {
       }
       this.#released = true;
       clearStoredSession();
-      this.#message = "Lease released. You can close this tab.";
+      this.#message = SCREEN_COPY[activeLang].releaseSuccessNote;
     } catch (err) {
-      this.#message = `Release failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.#message = SCREEN_COPY[activeLang].releaseFailedNote(
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
       this.#releasing = false;
     }
@@ -1710,27 +1846,51 @@ class ScreenShell {
     this.#fitKey = key;
   }
 
+  #formatRem(seconds: number): string {
+    const raw = formatRemaining(seconds);
+    return raw === "expired" ? SCREEN_COPY[activeLang].countdownExpired : raw;
+  }
+
   #renderCountdown(): void {
+    const c = SCREEN_COPY[activeLang];
     const exp = this.#lease?.expires_unix;
     if (this.#released || exp === undefined) {
       const offerExp = !this.#released ? this.#pending?.offer_expires_unix : undefined;
       if (offerExp !== undefined) {
         const left = offerExp - (Date.now() / 1000 + this.#clockSkewSec);
-        this.#countdown.textContent = `Offer ${formatRemaining(left)}`;
+        const text = c.countdownOffer(this.#formatRem(left));
+        setTextIfChanged(this.#countdown, text);
         this.#countdown.classList.toggle("low", left < COUNTDOWN_LOW_SECONDS);
+        setTextIfChanged(this.#inspLease, text);
         return;
       }
-      this.#countdown.textContent =
-        this.#stateKnown && !this.#lease && !this.#pending && !this.#released && !this.#apiGone ? "No lease info" : "";
+      const text =
+        this.#stateKnown && !this.#lease && !this.#pending && !this.#released && !this.#apiGone
+          ? c.countdownNone
+          : "";
+      setTextIfChanged(this.#countdown, text);
       this.#countdown.classList.remove("low");
+      setTextIfChanged(this.#inspLease, this.#released ? c.phaseReleased : c.inspActive);
       return;
     }
     const left = exp - (Date.now() / 1000 + this.#clockSkewSec);
-    this.#countdown.textContent = `Lease ${formatRemaining(left)}`;
+    const rem = this.#formatRem(left);
+    const text = c.countdownLease(rem);
+    setTextIfChanged(this.#countdown, text);
     this.#countdown.classList.toggle("low", left < COUNTDOWN_LOW_SECONDS);
+    setTextIfChanged(this.#inspLease, rem);
+  }
+
+  #formatRights(rights: string): string {
+    const c = SCREEN_COPY[activeLang];
+    if (rights === "view") return c.rightsView;
+    if (rights === "interact") return c.rightsInteract;
+    if (rights === "debug") return c.rightsDebug;
+    return rights;
   }
 
   render(): void {
+    const c = SCREEN_COPY[activeLang];
     const st = this.#consumer.getState(false);
     if (st.connected) {
       this.#wasConnected = true;
@@ -1742,6 +1902,10 @@ class ScreenShell {
     }
     const hello = st.hello;
     const waitingGrant = !this.#released && st.end === null && hello === null && this.#pending !== null;
+    if (!waitingGrant && this.#pending !== null) {
+      // Clear any in-memory waiting link immediately once stream activates or ends.
+      this.#pending = null;
+    }
     const rights = hello?.rights ?? this.#pending?.rights ?? "";
     const carrier = st.carrierStatus?.state;
     if (carrier !== this.#lastCarrier) {
@@ -1754,42 +1918,51 @@ class ScreenShell {
         this.#carrierChangePending = true;
       }
     }
-    const phase = this.#released || st.end !== null || (!st.connected && hello !== null)
-      ? "ended"
-      : carrier === "booting"
-        ? "booting"
-        : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
-          ? carrier
-          : st.connected && hello
-            ? "live"
-            : "connecting";
+    const phase =
+      this.#released || st.end !== null || (!st.connected && hello !== null)
+        ? "ended"
+        : carrier === "booting"
+          ? "booting"
+          : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
+            ? carrier
+            : st.connected && hello
+              ? "live"
+              : "connecting";
     this.#app.dataset.rights = rights;
     this.#app.dataset.phase = phase;
     this.#app.dataset.platform = hello?.platform ?? "";
-    this.#conn.textContent =
+
+    // Plain-language phase header (never exposes raw wire enum codes).
+    const connText =
       phase === "live"
-        ? "Live"
+        ? c.phaseLive
         : phase === "booting"
-          ? `Booting${st.carrierStatus?.boot_phase ? ` (${st.carrierStatus.boot_phase})` : ""}…`
+          ? c.phaseBooting(st.carrierStatus?.boot_phase)
           : phase === "reconnecting"
-            ? "Reconnecting…"
+            ? c.phaseReconnecting
             : phase === "switching"
-              ? "Switching path…"
+              ? c.phaseSwitching
               : waitingGrant
-                ? "Waiting for provider…"
+                ? c.phaseWaiting
                 : phase === "connecting"
-                  ? "Connecting…"
+                  ? c.phaseConnecting
                   : this.#released
-                    ? "Released"
+                    ? c.phaseReleased
                     : st.end
-                      ? `Ended: ${st.end.code}`
-                      : "Disconnected";
-    this.#device.textContent = hello
-      ? `${hello.device_name || this.#lease?.serial || "device"} · ${hello.width}×${hello.height}`
+                      ? c.phaseEnded
+                      : c.phaseDisconnected;
+    setTextIfChanged(this.#conn, connText);
+
+    const deviceName = hello?.device_name || this.#lease?.serial || "device";
+    const deviceText = hello
+      ? `${deviceName} · ${hello.width}×${hello.height}`
       : waitingGrant && this.#pending?.caller_fingerprint
-        ? `Fingerprint ${this.#pending.caller_fingerprint}`
+        ? c.fingerprintLabel(this.#pending.caller_fingerprint)
         : "";
-    this.#rights.textContent = rights === "view" ? "View only" : rights;
+    setTextIfChanged(this.#device, deviceText);
+
+    const rightsLabel = this.#formatRights(rights);
+    setTextIfChanged(this.#rights, rightsLabel);
     this.#rights.classList.toggle("view", rights === "view");
 
     // In-stage overlays (spec §9.3): zero stage box change across all states.
@@ -1799,40 +1972,54 @@ class ScreenShell {
       let detail = "";
       if (phase === "ended") {
         overlayKind = "ended";
-        title = this.#released ? "Lease released" : "Session ended";
-        detail = this.#released
-          ? "You can close this tab."
-          : st.end
-            ? `${st.end.code}${st.end.message ? ` · ${st.end.message}` : ""}`
-            : "Stream disconnected.";
+        if (this.#released) {
+          title = c.overlayReleasedTitle;
+          detail = c.overlayReleasedDetail;
+        } else if (st.end) {
+          const entry = resolveEndCopy(activeLang, st.end.code);
+          title = entry.title;
+          detail = entry.detail;
+        } else {
+          title = c.overlayDisconnectedTitle;
+          detail = c.overlayDisconnectedDetail;
+        }
       } else if (phase === "booting") {
         overlayKind = "booting";
-        title = "Booting device…";
-        detail = st.carrierStatus?.boot_phase
-          ? `Phase: ${st.carrierStatus.boot_phase}`
-          : "Preparing live stream";
+        title = c.overlayBootingTitle;
+        detail = c.overlayBootingDetail(st.carrierStatus?.boot_phase);
       } else if (phase === "switching") {
         overlayKind = "switching";
-        title = "Switching path…";
-        detail = st.carrierStatus?.path ? `Target: ${st.carrierStatus.path}` : "";
+        title = c.overlaySwitchingTitle;
+        detail = c.overlaySwitchingDetail(st.carrierStatus?.path);
       } else if (phase === "reconnecting") {
         overlayKind = "reconnecting";
-        title = "Reconnecting…";
-        detail = st.carrierStatus?.reason ? `Holding last frame (${st.carrierStatus.reason})` : "Holding last frame";
+        title = c.overlayReconnectingTitle;
+        detail = c.overlayReconnectingDetail(st.carrierStatus?.reason);
       } else if (waitingGrant) {
         overlayKind = "waiting";
-        title = "Waiting for device owner";
-        detail = this.#pending?.caller_fingerprint
-          ? `Fingerprint ${this.#pending.caller_fingerprint}`
-          : "Live preview starts automatically when they click Grant.";
+        title = c.overlayWaitingTitle;
+        detail = c.overlayWaitingDetail(this.#pending?.caller_fingerprint);
       } else if (phase === "connecting") {
         overlayKind = "connecting";
-        title = "Connecting…";
-        detail = "";
+        title = c.overlayConnectingTitle;
+        detail = c.overlayConnectingDetail;
       }
       this.#stageOverlay.dataset.overlay = overlayKind;
-      if (this.#overlayTitle.textContent !== title) this.#overlayTitle.textContent = title;
-      if (this.#overlayDetail.textContent !== detail) this.#overlayDetail.textContent = detail;
+      setTextIfChanged(this.#overlayTitle, title);
+      setTextIfChanged(this.#overlayDetail, detail);
+
+      const showCopyAction = overlayKind === "waiting" && Boolean(this.#pending?.lend_web_url);
+      if (this.#overlayActions) {
+        this.#overlayActions.hidden = !showCopyAction;
+      }
+      if (this.#copyLendBtn) {
+        this.#copyLendBtn.dataset.copied = this.#lendLinkCopied ? "true" : "false";
+        this.#copyLendBtn.disabled = !showCopyAction;
+      }
+      setTextIfChanged(
+        this.#copyLendLabel,
+        this.#lendLinkCopied ? c.copyLendLinkCopied : c.copyLendLink,
+      );
     }
 
     // Platform-adaptive hardware bar driven by the same advertised-op resolver as click/keyboard dispatch.
@@ -1843,11 +2030,15 @@ class ScreenShell {
       // (disabled via #controls) so the rail has stable chrome without jumping on Hello.
       const supported = hello === null ? true : this.#resolveButtonAction(btn, hello) !== null;
       btn.hidden = !supported;
-      if (kc === AndroidKey.POWER) btn.title = isIOS ? "Lock" : "Power";
+      if (kc === AndroidKey.BACK) btn.title = c.keyBackTitle;
+      else if (kc === AndroidKey.HOME) btn.title = c.keyHomeTitle;
+      else if (kc === AndroidKey.APP_SWITCH) btn.title = c.keyRecentsTitle;
+      else if (kc === AndroidKey.VOLUME_DOWN) btn.title = c.keyVolDownTitle;
+      else if (kc === AndroidKey.VOLUME_UP) btn.title = c.keyVolUpTitle;
+      else if (kc === AndroidKey.POWER) btn.title = isIOS ? c.keyLock : c.keyPower;
     }
-    if (this.#powerKeyLabel) {
-      this.#powerKeyLabel.textContent = isIOS ? "Lock" : "Power";
-    }
+    setTextIfChanged(this.#powerKeyLabel, isIOS ? c.keyLock : c.keyPower);
+
     if (this.#navGroup) {
       const anyNav = this.#keyButtons.some(
         (b) => !b.hidden && this.#navGroup!.contains(b),
@@ -1869,45 +2060,62 @@ class ScreenShell {
       this.#textDrawerToggle.hidden = !isIOS || !textAllowed;
       this.#textDrawerToggle.setAttribute("aria-expanded", this.#iosDrawerOpen ? "true" : "false");
     }
+    setTextIfChanged(
+      this.#textDrawerLabel,
+      this.#iosDrawerOpen ? c.drawerHideKeyboard : c.drawerShowKeyboard,
+    );
 
     const canInput = phase === "live" && this.#consumer.canInput();
     for (const el of this.#controls) el.disabled = !canInput;
     this.#release.hidden = !this.#lease?.release && !this.#released;
     this.#release.disabled = this.#released || this.#releasing || !this.#lease?.release;
-    const releaseText = this.#released ? "Released" : this.#releasing ? "Releasing…" : "Release lease";
+    const releaseText = this.#released
+      ? c.releasedLabel
+      : this.#releasing
+        ? c.releasingLabel
+        : c.releaseLabel;
     if (this.#releaseLabel) {
-      if (this.#releaseLabel.textContent !== releaseText) this.#releaseLabel.textContent = releaseText;
-    } else if (this.#release.textContent !== releaseText) {
-      this.#release.textContent = releaseText;
+      setTextIfChanged(this.#releaseLabel, releaseText);
+    } else {
+      setTextIfChanged(this.#release, releaseText);
     }
     this.#renderCountdown();
+
     const linkText = this.#released ? "" : formatLinkState(this.#lease?.link);
-    if (this.#linkState.textContent !== linkText) this.#linkState.textContent = linkText;
+    setTextIfChanged(this.#linkState, linkText);
     this.#linkState.hidden = linkText === "";
+
+    // Populate View-Only Live Monitor Inspector readouts.
+    setTextIfChanged(this.#inspDevice, hello ? deviceName : c.inspPending);
+    if (hello) {
+      const orient = hello.width > hello.height ? c.inspLandscape : c.inspPortrait;
+      setTextIfChanged(this.#inspResolution, `${hello.width}×${hello.height} · ${orient}`);
+      const codecLabel = hello.codec === "h264" ? "H.264" : "MJPEG";
+      const platLabel = hello.platform === "ios" ? "iOS" : "Android";
+      setTextIfChanged(this.#inspCodec, `${codecLabel} · ${platLabel}`);
+    } else {
+      setTextIfChanged(this.#inspResolution, "—");
+      setTextIfChanged(this.#inspCodec, "—");
+    }
+    setTextIfChanged(this.#inspLink, linkText || c.inspLocalUSB);
+
     if (this.#diagRights) {
-      const diagRightsText = rights === "view" ? "View only" : rights || "pending";
-      if (this.#diagRights.textContent !== diagRightsText) this.#diagRights.textContent = diagRightsText;
+      const diagRightsText = rightsLabel || c.rightsPending;
+      setTextIfChanged(this.#diagRights, diagRightsText);
     }
     if (this.#diagLink) {
-      if (this.#diagLink.textContent !== linkText) this.#diagLink.textContent = linkText;
+      setTextIfChanged(this.#diagLink, linkText);
     }
     if (this.#diagLinkRow) {
       this.#diagLinkRow.hidden = linkText === "";
     }
     this.#fit();
     const ack = st.lastInputAck;
-    const ackNote = ack && !ack.ok ? `Last input refused: ${ack.code ?? "error"} ${ack.message ?? ""}`.trim() : "";
-    const endNote =
-      !this.#stageOverlay && st.end && !this.#released
-        ? `Screen session ended (${st.end.code})${st.end.message ? `: ${st.end.message}` : ""}`
-        : "";
-    const waitingNote =
-      waitingGrant && phase !== "booting"
-        ? "Share the lend link with the device owner. Live preview starts automatically when they click Grant."
-        : "";
+    const ackNote =
+      ack && !ack.ok ? c.inputRefused(ack.code ?? "error", ack.message ?? "") : "";
     const leaseNote = this.#released ? "" : (this.#lease?.note ?? "");
-    const text = [this.#message, endNote, ackNote, waitingNote, leaseNote].filter((s) => s !== "").join("\n");
-    if (this.#notice.textContent !== text) this.#notice.textContent = text;
+    const text = [this.#message, ackNote, leaseNote].filter((s) => s !== "").join("\n");
+    setTextIfChanged(this.#notice, text);
   }
 }
 
@@ -1995,8 +2203,36 @@ async function verifyStoredSession(session: string): Promise<"active" | "release
   }
 }
 
-function showFatal(statusEl: HTMLElement | null, msg: string): void {
-  if (statusEl) statusEl.textContent = msg;
+function renderFatalState(kind: FatalKind, diagMsg: string): void {
+  const c = SCREEN_COPY[activeLang];
+  const entry = c.fatal[kind];
+  const app = document.getElementById("screen-app");
+  if (app) app.dataset.phase = "ended";
+  setTextIfChanged(
+    document.getElementById("conn-state"),
+    kind === "released" ? c.phaseReleased : c.phaseUnavailable,
+  );
+  const overlay = document.getElementById("stage-overlay");
+  if (overlay) overlay.dataset.overlay = "ended";
+  setTextIfChanged(document.getElementById("overlay-title"), entry.title);
+  setTextIfChanged(document.getElementById("overlay-detail"), entry.detail);
+  const actions = document.getElementById("overlay-actions");
+  if (actions) actions.hidden = true;
+  const releaseBtn = document.getElementById("release-btn") as HTMLButtonElement | null;
+  if (releaseBtn) {
+    releaseBtn.hidden = true;
+    releaseBtn.disabled = true;
+  }
+  for (const el of Array.from(document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(".ctl"))) {
+    el.disabled = true;
+  }
+  const statusEl = document.getElementById("screen-status");
+  if (statusEl) statusEl.textContent = diagMsg;
+}
+
+function showFatal(kind: FatalKind, diagMsg: string): void {
+  bindLangSwitch(() => renderFatalState(kind, diagMsg));
+  renderFatalState(kind, diagMsg);
 }
 
 async function boot(): Promise<void> {
@@ -2012,29 +2248,41 @@ async function boot(): Promise<void> {
       session = await exchangeBootToken(bootToken);
       writeStoredSession(session);
     } catch (err) {
-      showFatal(status, `Could not start the screen session: ${err instanceof Error ? err.message : String(err)}`);
+      showFatal(
+        "exchange_failed",
+        `Could not start the screen session: ${err instanceof Error ? err.message : String(err)}`,
+      );
       return;
     }
   } else {
     const stored = readStoredSession();
     if (!stored) {
-      showFatal(status, "This page link was already used. Run `device-slot screen ui` again for a fresh link.");
+      showFatal(
+        "already_used",
+        "This page link was already used. Run `device-slot screen ui` again for a fresh link.",
+      );
       return;
     }
     const check = await verifyStoredSession(stored);
     if (check === "released") {
       clearStoredSession();
-      showFatal(status, "Lease released. You can close this tab.");
+      showFatal("released", "Lease released. You can close this tab.");
       return;
     }
     if (check === "unreachable") {
       clearStoredSession();
-      showFatal(status, "This screen session is no longer running. Run `device-slot screen ui` again for a fresh link.");
+      showFatal(
+        "unreachable",
+        "This screen session is no longer running. Run `device-slot screen ui` again for a fresh link.",
+      );
       return;
     }
     if (check !== "active") {
       clearStoredSession();
-      showFatal(status, "This page link was already used. Run `device-slot screen ui` again for a fresh link.");
+      showFatal(
+        "already_used",
+        "This page link was already used. Run `device-slot screen ui` again for a fresh link.",
+      );
       return;
     }
     session = stored;
@@ -2062,7 +2310,7 @@ async function boot(): Promise<void> {
 
 function startBoot(): void {
   void boot().catch((err: unknown) => {
-    showFatal(document.getElementById("screen-status"), err instanceof Error ? err.message : String(err));
+    showFatal("exchange_failed", err instanceof Error ? err.message : String(err));
   });
 }
 

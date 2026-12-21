@@ -368,6 +368,7 @@ test(
                 caller_fingerprint: "8f3c91a4b20e7d55",
                 rights: "interact",
                 offer_expires_unix: Math.floor(Date.now() / 1000) + 600,
+                lend_web_url: "https://relay.example.test/slot/open#v=2&r=testcopy123",
               },
             }),
           });
@@ -383,6 +384,39 @@ test(
 
       await page.goto(uiProc.ready, { waitUntil: "domcontentloaded" });
       await page.waitForSelector('#stage-overlay[data-overlay="waiting"]');
+      // Waiting state exposes one-click copy of lend link (strictly in memory; zero <a href> or storage leak).
+      assert.equal(await page.locator("#btn-copy-lend-link").isVisible(), true, "waiting overlay must show #btn-copy-lend-link");
+      assert.equal(
+        await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
+        "none",
+        "waiting overlay must hide spinner in favor of static icon",
+      );
+      await page.evaluate(() => {
+        const w = window as unknown as { __dsCopied?: string[] };
+        w.__dsCopied = [];
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: (t: string) => {
+              w.__dsCopied!.push(t);
+              return Promise.resolve();
+            },
+          },
+        });
+      });
+      await page.click("#btn-copy-lend-link");
+      await page.waitForFunction(() => document.getElementById("copy-lend-label")?.textContent === "Link copied");
+      const copiedLend = await page.evaluate(() => ({
+        copied: (window as unknown as { __dsCopied?: string[] }).__dsCopied ?? [],
+        anchors: Array.from(document.querySelectorAll("a[href]")).map((a) => a.getAttribute("href")),
+        localKeys: Object.keys(window.localStorage),
+        sessionVals: Object.values(window.sessionStorage),
+      }));
+      assert.deepEqual(copiedLend.copied, ["https://relay.example.test/slot/open#v=2&r=testcopy123"]);
+      assert.equal(copiedLend.anchors.some((h) => h?.includes("testcopy123")), false, "lend_web_url must never appear in <a href>");
+      assert.equal(copiedLend.sessionVals.some((v) => v.includes("testcopy123")), false, "lend_web_url must never be stored in sessionStorage");
+      assert.equal(copiedLend.localKeys.length, 0, "screenui must not write localStorage");
+
       const baseStage = (await page.locator("#stage").boundingBox())!;
       assert.ok(baseStage && baseStage.width >= 240 && baseStage.height >= 200);
       // Reset CLS baseline after initial mount so we strictly verify 0.0 across ALL transitions.
@@ -483,12 +517,27 @@ test(
       await page.waitForSelector('#screen-app[data-rights="view"]');
       assert.equal(await page.locator("#controls").isVisible(), false);
       assert.equal(await page.locator("#view-only-panel").isVisible(), true);
+      assert.equal(await page.locator("#insp-device").textContent(), "Pixel 9 Pro");
+      assert.match((await page.locator("#insp-resolution").textContent()) ?? "", /320×240/);
+      assert.match((await page.locator("#insp-codec").textContent()) ?? "", /H\.264/);
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "view-only");
       await maybeShot(page, "screenui-view-only.png");
 
-      // 7. Ended overlay
+      // 7. Ended overlay: plain-language header & title, static icon (no frozen spinner), raw code in Diagnostics, ZH/EN parity!
       client.write(encodeEndRecord({ code: "owner_revoked", message: "owner stopped" }));
       await page.waitForSelector('#stage-overlay[data-overlay="ended"]');
+      assert.equal(await page.locator("#conn-state").textContent(), "Ended");
+      assert.equal(await page.locator("#overlay-title").textContent(), "Stopped by device owner");
+      assert.equal(
+        await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
+        "none",
+        "ended overlay must hide spinner rather than showing a frozen ring",
+      );
+      assert.equal(await page.locator("#overlay-icon-ended").isVisible(), true, "ended overlay must show static error icon");
+      assert.ok(
+        ((await page.locator("#screen-status").textContent()) ?? "").includes('"endCode":"owner_revoked"'),
+        "raw endCode must stay available in Diagnostics #screen-status",
+      );
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "ended");
       await maybeShot(page, "screenui-ended.png");
 
@@ -499,6 +548,39 @@ test(
         0,
         `expected CLS === 0 on screenui state transitions, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
       );
+
+      // Verify bilingual ZH/EN switch on screenui live/ended states (and restore EN for subsequent checks).
+      await page.click("#lang-zh");
+      assert.equal(await page.locator("#conn-state").textContent(), "已结束");
+      assert.equal(await page.locator("#overlay-title").textContent(), "设备持有人已停止借出");
+      assert.equal(await page.locator("#view-only-badge").textContent(), "仅查看");
+      await page.click("#lang-en");
+      assert.equal(await page.locator("#conn-state").textContent(), "Ended");
+
+      // Verify showFatal on reused/missing boot link exits Connecting… into plain-language ended overlay (both EN & ZH).
+      const fatalCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      try {
+        const fatalPage = await fatalCtx.newPage();
+        const fatalObs = await installPass3Observers(fatalPage);
+        await fatalPage.goto(new URL(uiProc.ready).origin + "/", { waitUntil: "domcontentloaded" });
+        await fatalPage.waitForSelector('#screen-app[data-phase="ended"]');
+        assert.equal(await fatalPage.locator("#conn-state").textContent(), "Unavailable");
+        assert.equal(await fatalPage.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
+        assert.equal(await fatalPage.locator("#overlay-title").textContent(), "Link already used");
+        assert.equal(
+          await fatalPage.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
+          "none",
+          "fatal state must stop and hide Connecting spinner",
+        );
+        assert.equal(await fatalPage.locator("#overlay-icon-ended").isVisible(), true);
+        assert.ok(((await fatalPage.locator("#screen-status").textContent()) ?? "").includes("already used"));
+        await fatalPage.click("#lang-zh");
+        assert.equal(await fatalPage.locator("#conn-state").textContent(), "不可用");
+        assert.equal(await fatalPage.locator("#overlay-title").textContent(), "会话链接已失效");
+        await assertClean(fatalPage, fatalObs, "screenui showFatal state");
+      } finally {
+        await fatalCtx.close();
+      }
 
       // Verify rapid double-click on Release is strictly idempotent (<= 1 POST /api/release).
       page.on("dialog", (d) => void d.accept());
@@ -641,13 +723,15 @@ test(
         `iOS Escape emitted unsupported Android key record: ${JSON.stringify(sock.inputs.slice(beforeEscCount).map((i) => i.op))}`,
       );
 
-      // iOS text drawer starts collapsed, expands without shifting #stage, and sends text!
+      // iOS text drawer starts collapsed ("Keyboard", never duplicate "Send text"), expands without shifting #stage, and sends text!
       const baseStage = (await page.locator("#stage").boundingBox())!;
       assert.equal(await page.locator("#text-drawer-toggle").isVisible(), true);
+      assert.equal(await page.locator("#text-drawer-label").textContent(), "Keyboard");
       assert.equal(await page.locator("#text-form").isVisible(), false);
       await resetCLS(page);
 
       await page.click("#text-drawer-toggle");
+      assert.equal(await page.locator("#text-drawer-label").textContent(), "Hide keyboard");
       assert.equal(await page.locator("#text-form").isVisible(), true);
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "iOS text drawer open");
       await page.fill("#text-input", "ios hello");

@@ -956,3 +956,49 @@ func TestOverlappingReleaseRetryReplays(t *testing.T) {
 		t.Fatalf("Release called %d times, want 1", n)
 	}
 }
+
+func TestPendingLendWebURLRequiresAuthAndClearsAfterActivation(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	var active atomic.Bool
+	srv, err := Start(Config{
+		SocketPath: fake.path,
+		Pending: func() *PendingView {
+			if active.Load() {
+				return nil
+			}
+			return &PendingView{
+				Stage:             "waiting_for_provider",
+				CallerFingerprint: "8f3c91a4b20e7d55",
+				Rights:            "interact",
+				OfferExpiresUnix:  time.Now().Add(10 * time.Minute).Unix(),
+				LendWebURL:        "https://relay.example.test/slot/open#v=2&r=deadbeef",
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Unauthenticated /api/state must fail closed with 401 and never leak lend_web_url.
+	resp, b := do(t, srv, http.MethodGet, "/api/state", "", withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "same-origin"))
+	if resp.StatusCode != http.StatusUnauthorized || strings.Contains(string(b), "deadbeef") {
+		t.Fatalf("unauthenticated /api/state: %d %s", resp.StatusCode, b)
+	}
+
+	// Authenticated /api/state returns lend_web_url while pending.
+	tok := exchange(t, srv)
+	resp, b = do(t, srv, http.MethodGet, "/api/state", "", withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "same-origin"), withHeader(HeaderSessionToken, tok))
+	var st StateView
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &st) != nil || st.Pending == nil || st.Pending.LendWebURL != "https://relay.example.test/slot/open#v=2&r=deadbeef" {
+		t.Fatalf("pending /api/state: %d %s", resp.StatusCode, b)
+	}
+
+	// Once pending clears (after Grant activation), lend_web_url is omitted.
+	active.Store(true)
+	resp, b = do(t, srv, http.MethodGet, "/api/state", "", withHeader("Origin", srv.Origin()), withHeader("Sec-Fetch-Site", "same-origin"), withHeader(HeaderSessionToken, tok))
+	st = StateView{}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &st) != nil || st.Pending != nil || strings.Contains(string(b), "deadbeef") {
+		t.Fatalf("post-activation /api/state leaked pending: %d %s", resp.StatusCode, b)
+	}
+}
