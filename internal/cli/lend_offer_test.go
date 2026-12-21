@@ -196,6 +196,7 @@ func TestLendOfferOneCommandEveryDeviceKind(t *testing.T) {
 					t.Fatal("lend status prints a raw iOS UDID")
 				}
 			}
+			assertNoClaimSecret(t, s.stateDir, claimURL, *rec.PID, st.stdout+st.stderr)
 			stop := asSlice(t, d["stop_argv"])
 			argv := make([]string, 0, len(stop))
 			for _, a := range stop[1:] {
@@ -541,6 +542,8 @@ func TestLendOfferStopAndTerminateWhileActive(t *testing.T) {
 		if hist[0].CallerFP == "" {
 			t.Fatalf("%s: history = %+v", how, hist)
 		}
+		st := s.run(t, nil, "--json", "lend", "status")
+		assertNoClaimSecret(t, s.stateDir, d["claim_url"].(string), 0, st.stdout+st.stderr)
 	}
 }
 
@@ -636,4 +639,77 @@ func captureDetached(t *testing.T, shape string, env []string, argv ...string) s
 	}
 	t.Logf("capture %s %s: %s", shape, strings.Join(argv[1:], " "), took.Round(time.Millisecond))
 	return string(out)
+}
+
+// claimSecrets returns the bearer parts of a claim link: the link itself, its
+// fragment, and the fragment's r (route id) and i (seed) values. h is the
+// offer's public key and the other fields are the frozen terms.
+func claimSecrets(t *testing.T, claimURL string) []string {
+	t.Helper()
+	_, frag, ok := strings.Cut(claimURL, "#")
+	if !ok {
+		t.Fatalf("claim_url has no fragment: %q", claimURL)
+	}
+	out := []string{claimURL, frag}
+	for _, kv := range strings.Split(frag, "&") {
+		if k, v, _ := strings.Cut(kv, "="); (k == "r" || k == "i") && len(v) >= 16 {
+			out = append(out, v)
+		}
+	}
+	if len(out) != 4 {
+		t.Fatalf("claim_url lacks r or i: %q", claimURL)
+	}
+	return out
+}
+
+// claimSecretFindings lists every place a claim secret shows up: a regular
+// file under stateDir, the worker's argv (pid > 0), or the given output.
+func claimSecretFindings(t *testing.T, stateDir, claimURL string, pid int, output string) []string {
+	t.Helper()
+	secrets := claimSecrets(t, claimURL)
+	var found []string
+	hit := func(where string, b []byte) {
+		for _, sec := range secrets {
+			if bytes.Contains(b, []byte(sec)) {
+				found = append(found, where+"="+sec)
+				return
+			}
+		}
+	}
+	_ = filepath.WalkDir(stateDir, func(path string, de os.DirEntry, err error) error {
+		if err == nil && de.Type().IsRegular() {
+			if b, rerr := os.ReadFile(path); rerr == nil {
+				hit(path, b)
+			}
+		}
+		return nil
+	})
+	if pid > 0 {
+		argv, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+		if err != nil || len(bytes.TrimSpace(argv)) == 0 {
+			t.Fatalf("ps of worker %d: %v", pid, err)
+		}
+		hit("worker argv", argv)
+	}
+	hit("output", []byte(output))
+	return found
+}
+
+// assertNoClaimSecret is the spec §9.6 leak canary for the offer side: no
+// part of the claim link reaches the state dir (leases, fences, audit.jsonl,
+// history.jsonl, lend config), the worker's argv, or the status output. The
+// worker's env is the launcher's, copied before the link exists.
+func assertNoClaimSecret(t *testing.T, stateDir, claimURL string, pid int, output string) {
+	t.Helper()
+	// Positive control: the same scan finds a planted seed.
+	plant := t.TempDir()
+	if err := os.WriteFile(filepath.Join(plant, "x.json"), []byte(claimSecrets(t, claimURL)[3]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if len(claimSecretFindings(t, plant, claimURL, 0, "")) != 1 {
+		t.Fatal("the leak canary cannot see a planted claim secret")
+	}
+	if f := claimSecretFindings(t, stateDir, claimURL, pid, output); len(f) != 0 {
+		t.Fatalf("claim secret leaked into %v", f)
+	}
 }
