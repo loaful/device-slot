@@ -11,13 +11,13 @@
     "tests/screen-browser/src/types.ts": "b9b103fa5a58d504d955e9611bcdeece895742945f2d5caf51d9fef4f2032995",
     "tests/screen-browser/src/ui/app.css": "c6745fc5e8bc1f5e93535405def8c7125e8a8194dbf3c77d7eea1857b5805f3a",
     "tests/screen-browser/src/ui/index.html": "b04eee15d5fd15e928051362297f1c573ce9650826ba1c6767f6214b09e6a4ca",
-    "tests/screen-browser/src/ui/tokens.css": "0f7b9d67c9fe1062f3300e20794fc82885b51ccc7c9d9f3f82f96fc89380d106",
+    "tests/screen-browser/src/ui/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c",
     "tests/screen-browser/src/wire.ts": "16127022e830f47796dbdf9b679100e10353657d4f8af5056d746a1f9575a5d1"
   },
   "outputs": {
     "internal/screenui/assets/app.css": "c6745fc5e8bc1f5e93535405def8c7125e8a8194dbf3c77d7eea1857b5805f3a",
     "internal/screenui/assets/app.js": "290c7d6475a0d6e2d4b67e706b1ad8b593ab51cb167ec330e4a5ba2dc2369179",
     "internal/screenui/assets/index.html": "b04eee15d5fd15e928051362297f1c573ce9650826ba1c6767f6214b09e6a4ca",
-    "internal/screenui/assets/tokens.css": "0f7b9d67c9fe1062f3300e20794fc82885b51ccc7c9d9f3f82f96fc89380d106"
+    "internal/screenui/assets/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
   }
 }

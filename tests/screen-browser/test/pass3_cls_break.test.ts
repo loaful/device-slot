@@ -1489,6 +1489,14 @@ test(
 
       const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       assert.equal(zoomOverflow, false, "/open overflowed horizontally at 320px 200% text zoom");
+      const cmdOverflow = await page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>(".cmd-code");
+        return el ? { scrollWidth: el.scrollWidth, clientWidth: el.clientWidth } : null;
+      });
+      assert.ok(
+        cmdOverflow && cmdOverflow.scrollWidth <= cmdOverflow.clientWidth + 1,
+        `S1-2: /open .cmd-code clipped horizontally at 320px 200% zoom: ${JSON.stringify(cmdOverflow)}`,
+      );
 
       const snapZoom = async (): Promise<Pair> =>
         page.evaluate(() => {
@@ -1538,6 +1546,88 @@ test(
 
       await assertClean(page, obs, "/open pass3 320px zoom");
       await ctx.close();
+
+      // S1-1 regression: async post-click state transitions outside the 500ms hadRecentInput window
+      // must keep W3C CLS === 0 and CTA Y constant across 390x844 (natural 3s cooldown expiry),
+      // 361x844 (just above the 360px breakpoint, delayed 700ms blur), and 320x568@200% (delayed blur).
+      {
+        // 1) Natural 3s launch cooldown expiry at 390x844 touch context (EN)
+        const cdCtx = await browser.newContext({
+          viewport: { width: 390, height: 844 },
+          hasTouch: true,
+          isMobile: true,
+        });
+        const cdPage = await cdCtx.newPage();
+        const cdObs = await installPass3Observers(cdPage);
+        await cdPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+        await cdPage.waitForSelector("#ready:not([hidden])");
+        await cdPage.click("#lang-en");
+        await resetCLS(cdPage);
+        const ctaBefore = (await cdPage.locator("#open").boundingBox())!;
+        await cdPage.click("#open");
+        await cdPage.waitForSelector("#ready.is-launching");
+        // Wait for the natural 3000ms launch cooldown timer to expire back to ready (outside hadRecentInput).
+        await cdPage.waitForSelector("#ready:not(.is-launching)", { timeout: 6000 });
+        const ctaAfter = (await cdPage.locator("#open").boundingBox())!;
+        assert.equal(Math.round(ctaAfter.y), Math.round(ctaBefore.y), "S1-1 390x844 cooldown: #open y shifted");
+        const cdCLS = await readCLS(cdPage, false);
+        assert.equal(
+          cdCLS.total,
+          0,
+          `S1-1 390x844 natural cooldown expiry recorded CLS ${cdCLS.total}: ${JSON.stringify(cdCLS.entries)}`,
+        );
+        await assertClean(cdPage, cdObs, "/open S1-1 390x844 cooldown");
+        await cdCtx.close();
+      }
+
+      for (const cfg of [
+        { label: "361x844", width: 361, height: 844, rootFontPx: 16 },
+        { label: "320x568@200%", width: 320, height: 568, rootFontPx: 32 },
+      ]) {
+        const dbCtx = await browser.newContext({
+          viewport: { width: cfg.width, height: cfg.height },
+          hasTouch: true,
+          isMobile: true,
+        });
+        const dbPage = await dbCtx.newPage();
+        const dbObs = await installPass3Observers(dbPage);
+        await dbPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
+        await dbPage.waitForSelector("#ready:not([hidden])");
+        if (cfg.rootFontPx !== 16) {
+          await dbPage.evaluate((px) => {
+            document.documentElement.style.fontSize = `${px}px`;
+          }, cfg.rootFontPx);
+        }
+        await dbPage.click("#lang-en");
+        await resetCLS(dbPage);
+        const ctaBefore = await dbPage.evaluate(() => {
+          const r = document.getElementById("open")!.getBoundingClientRect();
+          return r.y + window.scrollY;
+        });
+        await dbPage.click("#open");
+        await dbPage.waitForSelector("#ready.is-launching");
+        // Wait 700ms (>500ms W3C hadRecentInput window) before dispatching blur -> opened state.
+        await dbPage.waitForTimeout(700);
+        await dbPage.evaluate(() => window.dispatchEvent(new Event("blur")));
+        await dbPage.waitForSelector("#ready.is-opened");
+        const ctaAfter = await dbPage.evaluate(() => {
+          const r = document.getElementById("open")!.getBoundingClientRect();
+          return r.y + window.scrollY;
+        });
+        assert.equal(
+          Math.round(ctaAfter),
+          Math.round(ctaBefore),
+          `S1-1 ${cfg.label} delayed blur: #open document Y shifted (${ctaAfter} vs ${ctaBefore})`,
+        );
+        const dbCLS = await readCLS(dbPage, false);
+        assert.equal(
+          dbCLS.total,
+          0,
+          `S1-1 ${cfg.label} delayed blur recorded CLS ${dbCLS.total}: ${JSON.stringify(dbCLS.entries)}`,
+        );
+        await assertClean(dbPage, dbObs, `/open S1-1 ${cfg.label} delayed blur`);
+        await dbCtx.close();
+      }
     } finally {
       await proc.stop();
     }
