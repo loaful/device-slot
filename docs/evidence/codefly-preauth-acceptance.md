@@ -86,6 +86,8 @@ Run on `cb2610b` (this doc's own commit changes only this section).
 | `make dist` from a clean tree | exit 0: four tarballs plus `SHA256SUMS` |
 | Schema and deletion probes (§9.9) and `skill show` greps (§10) | as listed in the table above |
 
+After the audit fixes (tip `f9c8fe9`): `make gate` failed once. Every package passed except `internal/lend`, where `TestRIDLifecycleReentryReplayAndDeny` got a 409 instead of a 404 on a re-dial right after a Deny. That test and its Direction 2 path are unchanged on the branch, and it did not reproduce in a base-vs-tip run (0/50 on each). On the same tip, a rerun of `go test -race -count=1 ./internal/lend` passed, the contract verifier passed (424 checks), gofmt is clean, `TestSkillDoesNotDrift` passed without `-update`, and `make dist` exited 0.
+
 Earlier `make gate` runs on this branch failed only in tests that did not reproduce in base-vs-tip comparison runs:
 - `TestHarnessPipelineRows` (`B1relay` p95 drift under load);
 - `TestScreenLaneRelayRevokeDataBarrier` (0/30 on the base and on every bisected commit);
