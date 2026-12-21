@@ -10,6 +10,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/ioshost"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
@@ -49,6 +50,7 @@ func slotVerbs(program string) []*registry.Verb {
 		{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial, simulator UDID, or devicectl identifier"},
 		{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
+		{Name: "boot", Kind: registry.FlagBool, Help: "opt-in: boot a shutdown iOS simulator on acquire and shut it down on release"},
 		{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5"},
 		{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner/principal identifier"},
 		{Name: "bind-pid", Kind: registry.FlagInt, Min: 1, Help: "bind lease liveness to an active local PID"},
@@ -62,6 +64,7 @@ func slotVerbs(program string) []*registry.Verb {
 	}
 	leaseGuardrails := []string{
 		"choose at most one target selector (--phone, --fold, --tablet, --emulator, --simulator, --physical, --serial, --slot); --platform and --device-set narrow compatible selectors",
+		"default lease without --boot is read-only on CoreSimulator; --boot opts into booting a shutdown iOS simulator after acquiring the lease and shutting it down on release (invalid with --platform android or --physical)",
 		"--export-env unsets inactive managed lease variables and prints explicit ANDROID_SERIAL/DEVICE_SLOT_LEASE, SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE (never 'booted'); cannot be combined with --dry-run",
 		"remote iOS config entries fail closed with capability_unsupported (exit 5)",
 		"--takeover requires --slot/--serial, --replace-lease, and --replace-fence; concurrent racers receive superseded and other principals receive held_by_other",
@@ -70,6 +73,7 @@ func slotVerbs(program string) []*registry.Verb {
 	leaseExamples := []string{
 		program + " lease --owner worker-1",
 		program + " lease --simulator --device-set ~/Library/Developer/CoreSimulator/Devices --export-env",
+		program + " lease --platform ios --simulator --boot --export-env",
 		program + " lease --platform ios --physical --export-env",
 		program + " lease --slot emulator-5554 --takeover --replace-lease sl-1234abcd --replace-fence 1 --owner worker-1",
 	}
@@ -176,23 +180,26 @@ func slotVerbs(program string) []*registry.Verb {
 		},
 		{
 			Path:       []string{"unpark"},
-			Summary:    "verify zero lingering adb reverse mappings on a parked Android slot and clear cleanup_pending",
+			Summary:    "verify cleanup on a parked Android or iOS slot and clear cleanup_pending",
 			Mutating:   true,
 			Idempotent: true,
 			Args: []registry.Arg{
-				{Name: "slot", Kind: sanitize.ID, Required: true, Help: "parked Android slot serial to verify and unpark"},
+				{Name: "slot", Kind: sanitize.ID, Required: true, Help: "parked Android serial or iOS UDID/identifier to verify and unpark"},
 			},
 			Flags: []registry.Flag{
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "verify reverse cleanup and preview unpark without mutating state"},
+				{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory for verifying a parked iOS simulator"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "verify cleanup and preview unpark without mutating state"},
 			},
 			Guardrails: []string{
-				"verifies zero remaining adb reverse mappings via upstream reverse:list-forward before clearing cleanup_pending",
-				"clears both the cleanup_pending marker and any dead reverse-bearing lease record under pool.lock while preserving the persisted per-slot fence",
-				"fails closed with cleanup_pending if reverse mappings remain or the device cannot be reached",
+				"Android: verifies zero remaining adb reverse mappings via upstream reverse:list-forward and reconciles scrcpy journals before clearing cleanup_pending",
+				"iOS: reaps orphaned WDA runner journals and confirms or completes simulator shutdown without touching ADB (--dry-run performs zero kills or shutdowns)",
+				"clears both the cleanup_pending marker and any dead parked lease record under pool.lock while preserving the persisted per-slot fence",
+				"fails closed with cleanup_pending if cleanup cannot be confirmed or the device cannot be reached",
 			},
 			Examples: []string{
 				program + " unpark USB0001",
 				program + " unpark USB0001 --dry-run",
+				program + " unpark 589C0CBE-9DBE-4537-8961-C899FAAAF66C --dry-run",
 			},
 			Run:  runUnpark,
 			Text: textUnpark,
@@ -328,6 +335,73 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 			}
 			return screen.VerifyDeviceScreenEntries(ctx, dialer, serial, entries, dryRun)
 		},
+		VerifyIOSClean: func(ctx context.Context, check slot.IOSCleanupCheck) error {
+			kind := check.Marker.Kind
+			if kind == "" && check.HasRaw {
+				kind = check.RawLease.Kind
+			}
+			deviceSet := check.DeviceSet
+			if deviceSet == "" {
+				deviceSet = check.Marker.DeviceSet
+			}
+			if deviceSet == "" && check.HasRaw {
+				deviceSet = check.RawLease.DeviceSet
+			}
+			wdaOnly := false
+			if check.HasMarker {
+				wdaOnly = check.Marker.Reason == store.CleanupReasonWDA
+			} else if check.HasRaw && check.RawLease.CleanupPending {
+				wdaOnly = strings.HasPrefix(check.RawLease.CleanupDetail, store.WDACleanupDetailPrefix)
+			}
+			parked := check.HasMarker || (check.HasRaw && check.RawLease.CleanupPending)
+			needsSimShutdown := kind == string(slot.KindSimulator) && parked && !wdaOnly
+			var iosOps ios.Ops
+			if ops, ok := iosClient.(ios.Ops); ok {
+				iosOps = ops
+			}
+			return ioshost.VerifyCleanup(ctx, ioshost.CleanupVerifyRequest{
+				Client:                iosClient,
+				Ops:                   iosOps,
+				Getenv:                env.Getenv,
+				Environ:               env.Environ(),
+				Home:                  env.Home,
+				Cwd:                   env.Cwd,
+				PIDAlive:              procInspector.Alive,
+				StateDir:              check.StateDir,
+				Serial:                check.Serial,
+				Kind:                  kind,
+				DeviceSet:             deviceSet,
+				NeedsSimShutdownCheck: needsSimShutdown,
+				DryRun:                check.DryRun,
+			})
+		},
+		BootSimulator: func(ctx context.Context, deviceSet, udid string) error {
+			ops, ok := iosClient.(ios.Ops)
+			if !ok {
+				ops = ios.Runner{Environ: env.Environ()}
+			}
+			xcrunPath, xerr := ops.FindXcrun(env.Getenv)
+			if xerr != nil {
+				return envelope.New(envelope.CodeCapabilityUnsupported, "xcrun is unavailable on this host: %v", xerr)
+			}
+			tracker := ios.NewProcessTracker()
+			stopWatch := context.AfterFunc(ctx, func() {
+				_ = tracker.Abort(envelope.CodePreempted)
+			})
+			defer stopWatch()
+			return ops.BootSimulator(ctx, tracker, xcrunPath, deviceSet, udid, nil)
+		},
+		ShutdownSimulator: func(ctx context.Context, deviceSet, udid string) error {
+			ops, ok := iosClient.(ios.Ops)
+			if !ok {
+				ops = ios.Runner{Environ: env.Environ()}
+			}
+			xcrunPath, xerr := ops.FindXcrun(env.Getenv)
+			if xerr != nil {
+				return envelope.New(envelope.CodeCapabilityUnsupported, "xcrun is unavailable on this host: %v", xerr)
+			}
+			return ops.ShutdownSimulator(ctx, xcrunPath, deviceSet, udid)
+		},
 	}
 	rt := slot.RuntimeEnv{
 		Program:  env.Program,
@@ -407,8 +481,15 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	dryRun := in.Bool("dry-run")
 	exportEnv := in.Bool("export-env")
+	boot := in.Bool("boot")
 	if dryRun && exportEnv {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--export-env cannot be combined with --dry-run; use --json or --pretty to preview")
+	}
+	if boot {
+		if sel.platform == slot.PlatformAndroid || sel.kind == string(slot.KindPhysical) || sel.kind == string(slot.KindEmulator) || sel.role == string(slot.RoleFold) {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--boot is only valid for iOS simulators").
+				WithDetails(map[string]any{"field": "--boot"})
+		}
 	}
 
 	takeover := in.Bool("takeover")
@@ -418,6 +499,10 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--replace-lease and --replace-fence require --takeover")
 	}
 	if takeover {
+		if boot {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--boot cannot be combined with --takeover").
+				WithDetails(map[string]any{"field": "--boot"})
+		}
 		if sel.role != "" || sel.kind != "" {
 			return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--takeover requires an explicit --slot or --serial, not a role/kind filter")
 		}
@@ -456,7 +541,13 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			DryRun:       dryRun,
 		})
 	} else {
-		res, err = mgr.Acquire(context.Background(), rt, slot.AcquireOptions{
+		acquireCtx := context.Background()
+		var cancel context.CancelFunc
+		if boot {
+			acquireCtx, cancel = iosOpContext()
+			defer cancel()
+		}
+		res, err = mgr.Acquire(acquireCtx, rt, slot.AcquireOptions{
 			Platform:        sel.platform,
 			Role:            sel.role,
 			Kind:            sel.kind,
@@ -470,6 +561,7 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			TTL:             in.Duration("ttl"),
 			Wait:            in.Duration("wait"),
 			DryRun:          dryRun,
+			Boot:            boot,
 		})
 	}
 	if err != nil {
@@ -646,8 +738,9 @@ func runUnpark(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 	res, err := mgr.Unpark(context.Background(), rt, slot.UnparkOptions{
-		Serial: in.Arg("slot"),
-		DryRun: in.Bool("dry-run"),
+		Serial:    in.Arg("slot"),
+		DeviceSet: in.Str("device-set"),
+		DryRun:    in.Bool("dry-run"),
 	})
 	if err != nil {
 		return registry.Result{}, err
@@ -657,6 +750,18 @@ func runUnpark(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 func textUnpark(d any) string {
 	res := d.(slot.UnparkResult)
+	if res.Platform == string(slot.PlatformIOS) {
+		if res.DryRun {
+			if res.WasParked {
+				return fmt.Sprintf("dry-run unpark %s: iOS cleanup clean, would clear cleanup_pending", res.Serial)
+			}
+			return fmt.Sprintf("dry-run unpark %s: iOS cleanup clean, slot is not parked", res.Serial)
+		}
+		if res.Changed {
+			return fmt.Sprintf("unparked %s (iOS cleanup verified clean)", res.Serial)
+		}
+		return fmt.Sprintf("%s is not parked (iOS cleanup verified clean)", res.Serial)
+	}
 	if res.DryRun {
 		if res.WasParked {
 			return fmt.Sprintf("dry-run unpark %s: reverse clean, would clear cleanup_pending", res.Serial)

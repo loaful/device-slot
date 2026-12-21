@@ -698,3 +698,149 @@ printf '%%s\n' %q
 	}
 	_ = io.EOF
 }
+
+func TestPullFileBoundsAndPhysicalDirectoryCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	simContainer := filepath.Join(tmp, "sim-container")
+	if err := os.MkdirAll(filepath.Join(simContainer, "Documents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(tmp, "host-secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("DO-NOT-LEAK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sparse file 1 byte past the 256 MiB pull cap (uses zero disk blocks).
+	hugeSimFile := filepath.Join(simContainer, "Documents", "huge.bin")
+	hf, err := os.Create(hugeSimFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hf.Truncate((256 << 20) + 1); err != nil {
+		_ = hf.Close()
+		t.Fatal(err)
+	}
+	if err := hf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeXcrun := filepath.Join(tmp, "xcrun")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+tool="$1"; shift
+if [ "$tool" = "simctl" ]; then
+  printf '%%s\n' %q
+  exit 0
+fi
+dest=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--destination" ]; then dest="$a"; fi
+  prev="$a"
+done
+case "${FAKE_PULL_MODE:-dir}" in
+  dir)
+    mkdir -p "$dest/nested"
+    printf 'leaked-dir-file' > "$dest/nested/item.txt"
+    ;;
+  symlink)
+    ln -s %q "$dest"
+    ;;
+  oversized)
+    dd if=/dev/zero bs=1 seek=268435456 count=1 of="$dest" 2>/dev/null
+    ;;
+esac
+echo '{"info":{"outcome":"success"},"result":{}}'
+`, simContainer, outsideFile)
+	if err := os.WriteFile(fakeXcrun, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseEnv := []string{"PATH=/usr/bin:/bin"}
+	tracker := ios.NewProcessTracker()
+	ctx := context.Background()
+	simTarget := ios.Target{
+		IsSimulator: true,
+		UDID:        "11111111-2222-3333-4444-555555555555",
+		DeviceSet:   "/tmp/ds-pull-bounds-set",
+	}
+	physTarget := ios.Target{
+		IsSimulator:  false,
+		CoreDeviceID: "CORE-DEV-PULL-1",
+	}
+
+	t.Run("physical_pull_directory_rejected_and_temp_dir_removed", func(t *testing.T) {
+		stagingDir := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runner := ios.Runner{Environ: append(append([]string(nil), baseEnv...), "FAKE_PULL_MODE=dir")}
+		var out bytes.Buffer
+		_, err := runner.PullFile(ctx, tracker, fakeXcrun, physTarget, "com.example.demo", "Documents", stagingDir, &out)
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("PullFile(dir) = %v, want invalid_input", err)
+		}
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("PullFile(dir) err = %q, want 'not a regular file'", err.Error())
+		}
+		if ents, _ := os.ReadDir(stagingDir); len(ents) != 0 {
+			t.Fatalf("PullFile(dir) leaked entries in stagingDir: %v", ents)
+		}
+	})
+
+	t.Run("physical_pull_symlink_rejected_and_cleaned", func(t *testing.T) {
+		stagingDir := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runner := ios.Runner{Environ: append(append([]string(nil), baseEnv...), "FAKE_PULL_MODE=symlink")}
+		var out bytes.Buffer
+		_, err := runner.PullFile(ctx, tracker, fakeXcrun, physTarget, "com.example.demo", "Documents/link", stagingDir, &out)
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("PullFile(symlink) = %v, want invalid_input", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("PullFile(symlink) wrote %d bytes to out", out.Len())
+		}
+		if ents, _ := os.ReadDir(stagingDir); len(ents) != 0 {
+			t.Fatalf("PullFile(symlink) leaked entries in stagingDir: %v", ents)
+		}
+	})
+
+	t.Run("simulator_pull_rejects_oversized_file", func(t *testing.T) {
+		runner := ios.Runner{Environ: baseEnv}
+		var out bytes.Buffer
+		_, err := runner.PullFile(ctx, tracker, fakeXcrun, simTarget, "com.example.demo", "Documents/huge.bin", tmp, &out)
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("sim PullFile(oversized) = %v, want invalid_input", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("sim PullFile(oversized) err = %q, want cap exceeded", err.Error())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("sim PullFile(oversized) wrote %d bytes to out", out.Len())
+		}
+	})
+
+	t.Run("physical_pull_rejects_oversized_file_and_cleans_up", func(t *testing.T) {
+		stagingDir := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runner := ios.Runner{Environ: append(append([]string(nil), baseEnv...), "FAKE_PULL_MODE=oversized")}
+		var out bytes.Buffer
+		_, err := runner.PullFile(ctx, tracker, fakeXcrun, physTarget, "com.example.demo", "Documents/huge.bin", stagingDir, &out)
+		if err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("phys PullFile(oversized) = %v, want invalid_input", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("phys PullFile(oversized) err = %q, want cap exceeded", err.Error())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("phys PullFile(oversized) wrote %d bytes to out", out.Len())
+		}
+		if ents, _ := os.ReadDir(stagingDir); len(ents) != 0 {
+			t.Fatalf("phys PullFile(oversized) leaked entries in stagingDir: %v", ents)
+		}
+	})
+}

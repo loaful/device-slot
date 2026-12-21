@@ -1529,3 +1529,270 @@ func TestRegressionS2_6WatchHandlesMidstreamHelloDuringBootstrapEcho(t *testing.
 		}
 	})
 }
+
+// TestMJPEGLaneReportsOnSentProgress verifies that ServeMJPEGOverLane reports
+// lane.OnSent(seq) strictly monotonically with the highest written frame
+// sequence, paced at <= 4 Hz (matching tunnel.ScreenLane.OnSent and H.264
+// tunnel_bridge parity), works with or without OnStalled, emits no duplicates
+// while idle, and never reports a frame whose Write is still blocked.
+func TestMJPEGLaneReportsOnSentProgress(t *testing.T) {
+	t.Run("paced_monotonic_progress_and_idle_silence", func(t *testing.T) {
+		for _, withStalled := range []bool{false, true} {
+			name := "without_on_stalled"
+			if withStalled {
+				name = "with_on_stalled"
+			}
+			t.Run(name, func(t *testing.T) {
+				src := newFakeMJPEGSource(390, 844)
+				sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
+					Source:              src,
+					SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
+					Rights:              screen.RightsInteract,
+					DeviceKind:          screen.DeviceKindSimulator,
+					Window:              wda.WindowSize{Width: 390, Height: 844},
+					InitialWidth:        120,
+					InitialHeight:       200,
+					InitialCreditWindow: 16,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sess.Close()
+
+				laneCtx, laneCancel := context.WithCancel(context.Background())
+				defer laneCancel()
+				lane, cv, ci := newPipeScreenLane(tunnel.PathDirectLAN, 1)
+				var (
+					mu       sync.Mutex
+					sentSeqs []uint64
+				)
+				sentNotify := make(chan uint64, 64)
+				lane.OnSent = func(seq uint64) {
+					mu.Lock()
+					sentSeqs = append(sentSeqs, seq)
+					mu.Unlock()
+					select {
+					case sentNotify <- seq:
+					default:
+					}
+				}
+				if withStalled {
+					lane.OnStalled = func() {}
+				}
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					screen.ServeMJPEGOverLane(laneCtx, sess, lane, nil)
+				}()
+
+				recH, err := screen.ReadRawRecord(cv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hello, err := screen.DecodeHelloRecord(recH.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := screen.WriteJSONRecord(ci, screen.RecordControl, screen.ControlMessage{
+					Op: "stream", StreamGen: hello.StreamGen,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(20 * time.Millisecond)
+
+				// Helper that ingests one distinct JPEG, reads it off callerVideo, and credits it.
+				seed := byte(1)
+				sendAndRead := func() uint64 {
+					t.Helper()
+					frame := makeTestJPEG(t, 120, 200, seed)
+					seed++
+					sess.IngestFrame(wda.JPEGFrame{Data: frame})
+					_ = cv.SetReadDeadline(time.Now().Add(2 * time.Second))
+					rec, rerr := screen.ReadRawRecord(cv)
+					if rerr != nil {
+						t.Fatalf("read video: %v", rerr)
+					}
+					vf, derr := screen.DecodeVideoRecord(rec.Body)
+					if derr != nil {
+						t.Fatalf("decode video: %v", derr)
+					}
+					if err := screen.WriteJSONRecord(ci, screen.RecordAck, screen.AckMessage{
+						OK: true, Seq: vf.Seq, StreamGen: hello.StreamGen,
+					}); err != nil {
+						t.Fatalf("write credit ack: %v", err)
+					}
+					return vf.Seq
+				}
+
+				waitOnSentAtLeast := func(target uint64) {
+					t.Helper()
+					deadline := time.After(2 * time.Second)
+					for {
+						mu.Lock()
+						var last uint64
+						if len(sentSeqs) > 0 {
+							last = sentSeqs[len(sentSeqs)-1]
+						}
+						mu.Unlock()
+						if last >= target {
+							return
+						}
+						select {
+						case <-sentNotify:
+						case <-deadline:
+							t.Fatalf("timed out waiting for lane.OnSent >= %d (got %v)", target, sentSeqs)
+						}
+					}
+				}
+
+				// Burst 6 frames rapidly: all 6 reach callerVideo, and OnSent must
+				// coalesce them (<= 4 Hz) rather than spamming one ctl note per frame.
+				var burstLast uint64
+				for i := 0; i < 6; i++ {
+					burstLast = sendAndRead()
+				}
+				waitOnSentAtLeast(burstLast)
+				mu.Lock()
+				afterBurst := append([]uint64(nil), sentSeqs...)
+				mu.Unlock()
+				if len(afterBurst) >= 6 {
+					t.Fatalf("lane.OnSent fired %d times for a 6-frame burst (%v); expected <= 4 Hz coalescing", len(afterBurst), afterBurst)
+				}
+
+				// Send two more frames spaced across ticker ticks and verify strictly
+				// increasing OnSent progress up to the final written sequence.
+				time.Sleep(280 * time.Millisecond)
+				seqMid := sendAndRead()
+				waitOnSentAtLeast(seqMid)
+
+				time.Sleep(280 * time.Millisecond)
+				seqFinal := sendAndRead()
+				waitOnSentAtLeast(seqFinal)
+
+				// Idle period with no new frames must not emit duplicate OnSent callbacks.
+				mu.Lock()
+				countAtFinal := len(sentSeqs)
+				mu.Unlock()
+				time.Sleep(320 * time.Millisecond)
+
+				mu.Lock()
+				got := append([]uint64(nil), sentSeqs...)
+				mu.Unlock()
+				if len(got) != countAtFinal {
+					t.Fatalf("lane.OnSent fired during idle period: before=%d after=%d (%v)", countAtFinal, len(got), got)
+				}
+				if len(got) < 3 {
+					t.Fatalf("expected >= 3 paced OnSent reports across waves, got %v", got)
+				}
+				for i := 1; i < len(got); i++ {
+					if got[i] <= got[i-1] {
+						t.Fatalf("lane.OnSent sequence not strictly increasing: %v", got)
+					}
+				}
+				if got[len(got)-1] != seqFinal {
+					t.Fatalf("final lane.OnSent = %d, want %d (all=%v)", got[len(got)-1], seqFinal, got)
+				}
+
+				_ = cv.Close()
+				_ = ci.Close()
+				laneCancel()
+				<-done
+			})
+		}
+	})
+
+	t.Run("blocked_write_never_fires_on_sent_across_tick", func(t *testing.T) {
+		src := newFakeMJPEGSource(390, 844)
+		sess, err := screen.StartMJPEGSession(context.Background(), screen.MJPEGSessionConfig{
+			Source:              src,
+			SessionID:           "ABCDEF01-2345-6789-ABCD-EF0123456789",
+			Rights:              screen.RightsInteract,
+			DeviceKind:          screen.DeviceKindSimulator,
+			Window:              wda.WindowSize{Width: 390, Height: 844},
+			InitialWidth:        120,
+			InitialHeight:       200,
+			InitialCreditWindow: 8,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		laneCtx, laneCancel := context.WithCancel(context.Background())
+		defer laneCancel()
+		lane, cv, ci := newPipeScreenLane(tunnel.PathDirectLAN, 1)
+		var (
+			mu       sync.Mutex
+			sentSeqs []uint64
+		)
+		sentNotify := make(chan uint64, 16)
+		lane.OnStalled = func() {}
+		lane.OnSent = func(seq uint64) {
+			mu.Lock()
+			sentSeqs = append(sentSeqs, seq)
+			mu.Unlock()
+			select {
+			case sentNotify <- seq:
+			default:
+			}
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			screen.ServeMJPEGOverLane(laneCtx, sess, lane, nil)
+		}()
+
+		recH, err := screen.ReadRawRecord(cv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hello, err := screen.DecodeHelloRecord(recH.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := screen.WriteJSONRecord(ci, screen.RecordControl, screen.ControlMessage{
+			Op: "stream", StreamGen: hello.StreamGen,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// Ingest f1 while NOT reading cv: Write(f1) blocks across >1 ticker period (320 ms).
+		sess.IngestFrame(wda.JPEGFrame{Data: makeTestJPEG(t, 120, 200, 1)})
+		time.Sleep(320 * time.Millisecond)
+
+		mu.Lock()
+		whileBlocked := len(sentSeqs)
+		mu.Unlock()
+		if whileBlocked != 0 {
+			t.Fatalf("lane.OnSent fired %d times while Write was blocked across tick", whileBlocked)
+		}
+
+		// Unblock Write(f1) and verify OnSent now reports vf1.Seq.
+		_ = cv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		r1, err := screen.ReadRawRecord(cv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vf1, err := screen.DecodeVideoRecord(r1.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case got := <-sentNotify:
+			if got != vf1.Seq {
+				t.Fatalf("lane.OnSent after unblock = %d, want %d", got, vf1.Seq)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for lane.OnSent(%d) after Write unblocked", vf1.Seq)
+		}
+
+		_ = cv.Close()
+		_ = ci.Close()
+		laneCancel()
+		<-done
+	})
+}

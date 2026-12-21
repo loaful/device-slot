@@ -4,14 +4,20 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/lock"
+	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
 )
 
-const reverseVerifyTimeout = 3 * time.Second
+const (
+	reverseVerifyTimeout = 3 * time.Second
+	iosVerifyTimeout     = 30 * time.Second
+)
 
 // computeLeaseExpiry computes one single authoritative integer-second expiry
 // instant shared by LeaseRecord.ExpiresEpoch, LeaseRecord.ExpiresAt,
@@ -77,6 +83,29 @@ func (m *Manager) verifyScreenClean(ctx context.Context, serial string, entries 
 	return m.VerifyScreenClean(vctx, serial, entries, dryRun)
 }
 
+func (m *Manager) verifyIOSClean(ctx context.Context, check IOSCleanupCheck) error {
+	if m.VerifyIOSClean == nil {
+		return envelope.New(
+			envelope.CodeCleanupPending,
+			"iOS cleanup verifier unavailable for slot %s",
+			check.Serial,
+		)
+	}
+	vctx, cancel := context.WithTimeout(ctx, iosVerifyTimeout)
+	defer cancel()
+	return m.VerifyIOSClean(vctx, check)
+}
+
+func isIOSWDACleanupOnly(marker store.CleanupPendingRecord, hasMarker bool, raw store.LeaseRecord, hasRaw bool) bool {
+	if hasMarker {
+		return marker.Reason == store.CleanupReasonWDA
+	}
+	if hasRaw && raw.CleanupPending {
+		return strings.HasPrefix(raw.CleanupDetail, store.WDACleanupDetailPrefix)
+	}
+	return false
+}
+
 func screenJournalsEqual(a, b []store.ScreenJournalRecord) bool {
 	if len(a) != len(b) {
 		return false
@@ -90,13 +119,14 @@ func screenJournalsEqual(a, b []store.ScreenJournalRecord) bool {
 }
 
 // reconcileBeforeAcquire performs two serialized pre-grant reconciliations
-// WITHOUT holding pool.lock across IPC or ADB network I/O (S2, S3, S5):
+// WITHOUT holding pool.lock across IPC, ADB, or xcrun I/O (S2, S3, S5):
 //  1. For any expired scoped candidate whose holder PID is still alive, invokes
 //     its live revocation barrier and clears its record only once the barrier
-//     and reverse cleanup succeed.
-//  2. For any online, unleased parked candidate, probes `reverse:list-forward`
-//     on that exact serial and clears its parked marker (and dead dirty lease)
-//     ONLY if the read-back confirms zero reverse mappings remain.
+//     and cleanup succeed.
+//  2. For any online, unleased parked candidate, verifies device-side cleanup
+//     (Android: `reverse:list-forward` + scrcpy journals; iOS: VerifyIOSClean)
+//     and clears its parked marker (and dead dirty lease) ONLY if verification
+//     confirms clean state and no newer parking event replaced the snapshot.
 func (m *Manager) reconcileBeforeAcquire(
 	ctx context.Context,
 	env RuntimeEnv,
@@ -139,8 +169,7 @@ func (m *Manager) reconcileBeforeAcquire(
 				_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
 				_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
 			} else if envelope.As(revErr).Code == envelope.CodeCleanupPending {
-				_ = store.WriteCleanupPending(env.StateDir, rec.Serial, revErr.Error(), m.now())
-				_ = store.MarkLeaseCleanupPending(env.StateDir, rec.Serial, rec.LeaseID, rec.Fence, revErr.Error())
+				_ = markCleanupPendingForLeaseLocked(env.StateDir, cur, revErr.Error(), m.now())
 			}
 		}
 		_ = eh.Release()
@@ -156,11 +185,15 @@ func (m *Manager) reconcileBeforeAcquire(
 	parked, parkErr := store.ReadEffectiveCleanupPending(env.StateDir, now, m.pidAlive)
 	type parkedSnapshot struct {
 		serial         string
+		isIOS          bool
+		kind           string
+		deviceSet      string
 		cpRec          store.CleanupPendingRecord
 		rawLease       store.LeaseRecord
 		hasRaw         bool
 		hasMarker      bool
 		screenJournals []store.ScreenJournalRecord
+		wdaJournals    []ios.WDARunnerJournal
 	}
 	var toVerify []parkedSnapshot
 	if liveErr == nil && parkErr == nil {
@@ -186,14 +219,39 @@ func (m *Manager) reconcileBeforeAcquire(
 			if sjErr != nil {
 				continue
 			}
+			wdaRecs, wdaErr := readWDAJournalsForSerial(env.StateDir, c.Serial)
+			if wdaErr != nil {
+				continue
+			}
 			_, hasMarker := markers[c.Serial]
+			devSet := c.DeviceSet
+			if devSet == "" {
+				devSet = st.DeviceSet
+			}
+			itemIsIOS := c.Platform == PlatformIOS ||
+				cp.Platform == string(PlatformIOS) ||
+				cp.Kind == string(KindSimulator) ||
+				cp.Reason == store.CleanupReasonWDA ||
+				(hasRaw && (rawRec.Platform == string(PlatformIOS) || rawRec.Kind == string(KindSimulator))) ||
+				len(wdaRecs) > 0
+			kind := cp.Kind
+			if kind == "" {
+				kind = c.Kind
+			}
+			if kind == "" && hasRaw {
+				kind = rawRec.Kind
+			}
 			toVerify = append(toVerify, parkedSnapshot{
 				serial:         c.Serial,
+				isIOS:          itemIsIOS,
+				kind:           kind,
+				deviceSet:      devSet,
 				cpRec:          cp,
 				rawLease:       rawRec,
 				hasRaw:         hasRaw,
 				hasMarker:      hasMarker,
 				screenJournals: sj,
+				wdaJournals:    wdaRecs,
 			})
 		}
 	}
@@ -206,18 +264,37 @@ func (m *Manager) reconcileBeforeAcquire(
 	}
 
 	for _, snapItem := range toVerify {
-		if err := m.verifyReverseClean(ctx, snapItem.serial); err != nil {
-			continue
-		}
-		if err := m.verifyScreenClean(ctx, snapItem.serial, snapItem.screenJournals, false); err != nil {
-			continue
+		shutDownSim := false
+		if snapItem.isIOS {
+			if err := m.verifyIOSClean(ctx, IOSCleanupCheck{
+				StateDir:  env.StateDir,
+				Serial:    snapItem.serial,
+				DeviceSet: snapItem.deviceSet,
+				Marker:    snapItem.cpRec,
+				HasMarker: snapItem.hasMarker,
+				RawLease:  snapItem.rawLease,
+				HasRaw:    snapItem.hasRaw,
+				DryRun:    false,
+			}); err != nil {
+				continue
+			}
+			if snapItem.kind == string(KindSimulator) && !isIOSWDACleanupOnly(snapItem.cpRec, snapItem.hasMarker, snapItem.rawLease, snapItem.hasRaw) {
+				shutDownSim = true
+			}
+		} else {
+			if err := m.verifyReverseClean(ctx, snapItem.serial); err != nil {
+				continue
+			}
+			if err := m.verifyScreenClean(ctx, snapItem.serial, snapItem.screenJournals, false); err != nil {
+				continue
+			}
 		}
 		eh, lerr := lock.Acquire(ctx, env.StateDir, m.lockTimeout())
 		if lerr != nil {
 			return lerr
 		}
 		// Re-verify under pool.lock that the slot is still unleased and no newer
-		// parking event or screen journal replaced the snapshot while verification ran.
+		// parking event or journal replaced the snapshot while verification ran.
 		curNow := m.now()
 		curLive, _ := store.ReadAndReapLeases(env.StateDir, curNow, m.pidAlive, false)
 		if _, isLive := curLive[snapItem.serial]; !isLive {
@@ -225,11 +302,13 @@ func (m *Manager) reconcileBeforeAcquire(
 			markerRec, stillMarked := curMarkers[snapItem.serial]
 			curRaw, stillRaw, _ := store.ReadLeaseRaw(env.StateDir, snapItem.serial)
 			curSJ, curSJErr := store.ReadScreenJournalsForSerial(env.StateDir, snapItem.serial)
+			curWDA, curWDAErr := readWDAJournalsForSerial(env.StateDir, snapItem.serial)
 
 			markerMatches := !stillMarked || (snapItem.hasMarker && markerRec.UpdatedAt == snapItem.cpRec.UpdatedAt && markerRec.Detail == snapItem.cpRec.Detail)
 			rawMatches := !stillRaw || (snapItem.hasRaw && curRaw.LeaseID == snapItem.rawLease.LeaseID && curRaw.Fence == snapItem.rawLease.Fence && !store.IsLeaseAlive(curRaw, curNow, m.pidAlive))
 			sjMatches := curSJErr == nil && screenJournalsEqual(curSJ, snapItem.screenJournals)
-			if markerMatches && rawMatches && sjMatches {
+			wdaMatches := curWDAErr == nil && !hasNewWDAJournal(curWDA, snapItem.wdaJournals)
+			if markerMatches && rawMatches && sjMatches && wdaMatches {
 				if stillMarked {
 					if delErr := store.DeleteCleanupPending(env.StateDir, snapItem.serial); delErr != nil {
 						_ = eh.Release()
@@ -250,6 +329,17 @@ func (m *Manager) reconcileBeforeAcquire(
 					_ = store.RemoveLeaseSocketDir(env.StateDir, curRaw.LeaseID)
 					_ = os.RemoveAll(filepath.Join(store.RevSocketDir(env.StateDir), curRaw.LeaseID))
 					_ = store.RemoveLeaseControlSocket(env.StateDir, curRaw.LeaseID)
+				}
+				if shutDownSim {
+					// VerifyIOSClean confirmed the simulator is now Shutdown;
+					// refresh the in-memory live view so tryAcquireOnce does not
+					// grant a local lease on a simulator we just shut down.
+					if st, ok := snap.Live[snapItem.serial]; ok {
+						st.Online = false
+						st.DeviceState = "shutdown"
+						st.Absent = AbsentShutdown
+						snap.Live[snapItem.serial] = st
+					}
 				}
 			}
 		}
@@ -282,6 +372,9 @@ func (m *Manager) RemoveReverseTarget(ctx context.Context, stateDir, serial, lea
 
 // MarkCleanupPendingForLease atomically persists cleanup_pending/<serial>.json
 // AND marks CleanupPending=true on the active lease record as a durable fallback.
+// Platform, Kind, Reason (for WDA markers), LeaseID, and Fence are preserved
+// from the active lease record so iOS markers remain recoverable via unpark
+// and visible to the M1 virtual-device mutex even after lease removal.
 // If writing cleanup_pending/<serial>.json fails, that persistence error is
 // returned explicitly so callers never lose it (S4).
 func (m *Manager) MarkCleanupPendingForLease(ctx context.Context, stateDir, serial, leaseID string, fence uint64, detail string) error {
@@ -290,8 +383,35 @@ func (m *Manager) MarkCleanupPendingForLease(ctx context.Context, stateDir, seri
 		return err
 	}
 	defer h.Release()
-	fileErr := store.WriteCleanupPending(stateDir, serial, detail, m.now())
-	leaseErr := store.MarkLeaseCleanupPending(stateDir, serial, leaseID, fence, detail)
+	rec, ok, _ := store.ReadLeaseRaw(stateDir, serial)
+	if !ok || rec.LeaseID != leaseID || rec.Fence != fence {
+		rec = store.LeaseRecord{
+			Serial:  serial,
+			LeaseID: leaseID,
+			Fence:   fence,
+		}
+	}
+	return markCleanupPendingForLeaseLocked(stateDir, rec, detail, m.now())
+}
+
+func markCleanupPendingForLeaseLocked(stateDir string, rec store.LeaseRecord, detail string, now time.Time) error {
+	reason := ""
+	cleanDetail := strings.TrimSpace(sanitize.Strip(detail))
+	if strings.HasPrefix(cleanDetail, store.WDACleanupDetailPrefix) {
+		reason = store.CleanupReasonWDA
+	}
+	fileErr := store.WriteCleanupPendingRecord(stateDir, store.CleanupPendingRecord{
+		Slot:      rec.Serial,
+		Platform:  rec.Platform,
+		Kind:      rec.Kind,
+		Remote:    rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "remote",
+		Reason:    reason,
+		LeaseID:   rec.LeaseID,
+		Fence:     rec.Fence,
+		Detail:    detail,
+		UpdatedAt: now.UTC().Format(time.RFC3339),
+	})
+	leaseErr := store.MarkLeaseCleanupPending(stateDir, rec.Serial, rec.LeaseID, rec.Fence, detail)
 	if fileErr != nil {
 		return fileErr
 	}

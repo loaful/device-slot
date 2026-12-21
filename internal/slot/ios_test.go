@@ -12,6 +12,7 @@ import (
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/store"
 )
 
@@ -560,5 +561,274 @@ func TestConfiguredSimulatorSetScopingDoctorAndRemoteExclusion(t *testing.T) {
 	}
 	if noXcrunIOS.findCalls != 0 {
 		t.Fatalf("xcrun should not be queried for remote-only iOS config entry; findCalls=%d", noXcrunIOS.findCalls)
+	}
+}
+
+func TestIOSOptInBootLifecycleLocksAndRollback(t *testing.T) {
+	stateDir := t.TempDir()
+	home := t.TempDir()
+	simSet := filepath.Join(t.TempDir(), "sim-set")
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+
+	simShutdown := "7535918F-455F-4792-B342-23A97286BC35"
+	simBooted := "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
+	physID := "F1C710A1-81F7-4BAA-8F11-102030405060"
+
+	fIOS := &fakeIOS{
+		simsBySet: map[string]map[string]ios.SimulatorInfo{
+			simSet: {
+				simShutdown: {
+					UDID:       simShutdown,
+					Name:       "iPad Pro 11-inch",
+					State:      "Shutdown",
+					Available:  true,
+					DeviceType: "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch",
+					DeviceSet:  simSet,
+				},
+			},
+		},
+		phys: map[string]ios.PhysicalDeviceInfo{
+			physID: {
+				Identifier:   physID,
+				Name:         "Lab iPhone",
+				Platform:     "iOS",
+				PairingState: "paired",
+				TunnelState:  "connected",
+			},
+		},
+	}
+
+	var bootCalls, shutdownCalls []string
+	var bootErr, shutdownErr error
+	var observedLeaseDuringBoot bool
+	var acquiredLockDuringBoot bool
+	var observedLeaseDuringShutdown bool
+	var acquiredLockDuringShutdown bool
+
+	mgr := &Manager{
+		ADB:  missingADB{},
+		IOS:  fIOS,
+		Proc: &fakeProc{alive: map[int]bool{}},
+		Now:  func() time.Time { return now },
+		BootSimulator: func(ctx context.Context, deviceSet, udid string) error {
+			bootCalls = append(bootCalls, deviceSet+"|"+udid)
+			// Verify lease was written with LeaseBooted=true BEFORE boot started.
+			if rec, ok, err := store.ReadLeaseRaw(stateDir, udid); err == nil && ok && rec.LeaseBooted && rec.Fence > 0 {
+				observedLeaseDuringBoot = true
+			}
+			// Verify pool.lock is NOT held during BootSimulator.
+			if h, err := lock.TryAcquireNamed(stateDir, "pool.lock", "pool lock unexpectedly held during boot"); err == nil {
+				acquiredLockDuringBoot = true
+				_ = h.Release()
+			}
+			return bootErr
+		},
+		ShutdownSimulator: func(ctx context.Context, deviceSet, udid string) error {
+			shutdownCalls = append(shutdownCalls, deviceSet+"|"+udid)
+			// Verify lease is STILL present during ShutdownSimulator so concurrent callers cannot race.
+			if rec, ok, err := store.ReadLeaseRaw(stateDir, udid); err == nil && ok && rec.LeaseBooted {
+				observedLeaseDuringShutdown = true
+			}
+			// Verify pool.lock is NOT held during ShutdownSimulator.
+			if h, err := lock.TryAcquireNamed(stateDir, "pool.lock", "pool lock unexpectedly held during shutdown"); err == nil {
+				acquiredLockDuringShutdown = true
+				_ = h.Release()
+			}
+			return shutdownErr
+		},
+	}
+
+	env := RuntimeEnv{
+		Program:  "device-slot",
+		StateDir: stateDir,
+		Home:     home,
+		Getenv: func(k string) string {
+			if k == "DEVICE_SLOT_SIMULATOR_SET" {
+				return simSet
+			}
+			return ""
+		},
+	}
+
+	// 1. Default Acquire (Boot: false) refuses Shutdown simulator and never calls BootSimulator.
+	if _, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform: PlatformIOS,
+		Kind:     string(KindSimulator),
+		Owner:    "default-caller",
+	}); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
+		t.Fatalf("default acquire without Boot = %v, want slot_offline", err)
+	}
+	if len(bootCalls) != 0 {
+		t.Fatalf("BootSimulator invoked without Boot:true: %v", bootCalls)
+	}
+
+	// 2. Invalid --boot combinations fail with CodeInvalidInput before any boot.
+	for _, bad := range []AcquireOptions{
+		{Platform: PlatformAndroid, Boot: true, Owner: "a"},
+		{Platform: PlatformIOS, Kind: string(KindPhysical), Boot: true, Owner: "a"},
+		{Kind: string(KindEmulator), Boot: true, Owner: "a"},
+		{Role: string(RoleFold), Boot: true, Owner: "a"},
+		{Serial: physID, Boot: true, Owner: "a"},
+	} {
+		if _, err := mgr.Acquire(context.Background(), env, bad); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("Acquire(%+v) = %v, want invalid_input", bad, err)
+		}
+	}
+
+	// 3. DryRun with Boot:true previews LeaseBooted:true without booting or creating files.
+	dryRes, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform: PlatformIOS,
+		Kind:     string(KindSimulator),
+		Boot:     true,
+		DryRun:   true,
+		Owner:    "dry-caller",
+	})
+	if err != nil || !dryRes.DryRun || !dryRes.LeaseBooted || dryRes.Serial != simShutdown {
+		t.Fatalf("dry-run Boot acquire = (%+v, %v)", dryRes, err)
+	}
+	if len(bootCalls) != 0 {
+		t.Fatalf("dry-run invoked BootSimulator: %v", bootCalls)
+	}
+
+	// 4. Failed BootSimulator rolls back the lease generation, keeps bumped fence 1, and does not call shutdown.
+	bootErr = envelope.New(envelope.CodeInternal, "simctl bootstatus boom")
+	if _, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform: PlatformIOS,
+		Kind:     string(KindSimulator),
+		Boot:     true,
+		Owner:    "fail-boot",
+	}); err == nil {
+		t.Fatalf("expected boot failure error")
+	}
+	if !observedLeaseDuringBoot || !acquiredLockDuringBoot {
+		t.Fatalf("boot invariants failed: leasePresent=%v lockReleased=%v", observedLeaseDuringBoot, acquiredLockDuringBoot)
+	}
+	if _, ok, _ := store.ReadLeaseRaw(stateDir, simShutdown); ok {
+		t.Fatalf("failed boot left lease record on disk")
+	}
+	if f, err := store.ReadFence(stateDir, simShutdown); err != nil || f != 1 {
+		t.Fatalf("fence after failed boot = (%d, %v), want 1", f, err)
+	}
+	if len(shutdownCalls) != 0 {
+		t.Fatalf("failed boot unexpectedly called ShutdownSimulator: %v", shutdownCalls)
+	}
+
+	// 5. Successful BootSimulator keeps lease (LeaseBooted:true, fence 2); Release shuts down outside pool.lock.
+	bootErr = nil
+	observedLeaseDuringBoot = false
+	acquiredLockDuringBoot = false
+	res, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform: PlatformIOS,
+		Kind:     string(KindSimulator),
+		Boot:     true,
+		Owner:    "ok-boot",
+	})
+	if err != nil || !res.LeaseBooted || res.Fence != 2 || res.Serial != simShutdown {
+		t.Fatalf("successful boot acquire = (%+v, %v)", res, err)
+	}
+	if !observedLeaseDuringBoot || !acquiredLockDuringBoot {
+		t.Fatalf("boot invariants failed: leasePresent=%v lockReleased=%v", observedLeaseDuringBoot, acquiredLockDuringBoot)
+	}
+	recOnDisk, ok, err := store.ReadLeaseRaw(stateDir, simShutdown)
+	if err != nil || !ok || !recOnDisk.LeaseBooted || recOnDisk.DeviceSet != simSet {
+		t.Fatalf("persisted lease record = (%+v, %v, %v)", recOnDisk, ok, err)
+	}
+
+	relRes, err := mgr.Release(context.Background(), env, ReleaseOptions{
+		Serial:  simShutdown,
+		Owner:   "ok-boot",
+		LeaseID: res.LeaseID,
+		Fence:   res.Fence,
+	})
+	if err != nil || !relRes.Released {
+		t.Fatalf("release booted simulator = (%+v, %v)", relRes, err)
+	}
+	if !observedLeaseDuringShutdown || !acquiredLockDuringShutdown || len(shutdownCalls) != 1 {
+		t.Fatalf("shutdown invariants failed: leasePresent=%v lockReleased=%v calls=%v", observedLeaseDuringShutdown, acquiredLockDuringShutdown, shutdownCalls)
+	}
+	if _, ok, _ := store.ReadLeaseRaw(stateDir, simShutdown); ok {
+		t.Fatalf("lease survived clean shutdown release")
+	}
+
+	// 6. Failed ShutdownSimulator on Release parks cleanup_pending (Platform:ios, Kind:simulator) and deletes lease.
+	res2, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform: PlatformIOS,
+		Kind:     string(KindSimulator),
+		Boot:     true,
+		Owner:    "park-boot",
+	})
+	if err != nil || !res2.LeaseBooted || res2.Fence != 3 {
+		t.Fatalf("second boot acquire = (%+v, %v)", res2, err)
+	}
+	shutdownErr = envelope.New(envelope.CodeInternal, "shutdown refused")
+	if _, err := mgr.Release(context.Background(), env, ReleaseOptions{
+		Serial:  simShutdown,
+		Owner:   "park-boot",
+		LeaseID: res2.LeaseID,
+	}); err == nil || envelope.As(err).Code != envelope.CodeCleanupPending {
+		t.Fatalf("release with failed shutdown = %v, want cleanup_pending", err)
+	}
+	cps, err := store.ReadCleanupPending(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, parked := cps[simShutdown]
+	if !parked || cp.Platform != string(PlatformIOS) || cp.Kind != string(KindSimulator) || cp.DeviceSet != simSet {
+		t.Fatalf("unexpected cleanup_pending record after failed shutdown: parked=%v rec=%+v", parked, cp)
+	}
+	if _, ok, _ := store.ReadLeaseRaw(stateDir, simShutdown); ok {
+		t.Fatalf("lease record should be removed after cleanup_pending marker persisted so unpark can run")
+	}
+	// Clear marker and verify ReleaseGenerationWithOptions (exec teardown) also shuts down and parks on failure.
+	if err := store.DeleteCleanupPending(stateDir, simShutdown); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform:     PlatformIOS,
+		Kind:         string(KindSimulator),
+		Boot:         true,
+		ExclusiveNew: true,
+		Owner:        "exec-boot",
+	})
+	if err != nil || !res3.LeaseBooted {
+		t.Fatalf("exec boot acquire = (%+v, %v)", res3, err)
+	}
+	if err := mgr.ReleaseGenerationWithOptions(context.Background(), stateDir, res3.Serial, res3.LeaseID, res3.Fence, false); err == nil || envelope.As(err).Code != envelope.CodeCleanupPending {
+		t.Fatalf("ReleaseGenerationWithOptions with failed shutdown = %v, want cleanup_pending", err)
+	}
+	cps, _ = store.ReadCleanupPending(stateDir)
+	if cp, ok := cps[simShutdown]; !ok || cp.Platform != string(PlatformIOS) || cp.Kind != string(KindSimulator) {
+		t.Fatalf("exec teardown failed to park iOS simulator cleanup_pending: %+v", cps)
+	}
+	_ = store.DeleteCleanupPending(stateDir, simShutdown)
+
+	// 7. When an already-booted simulator is free, Boot:true prefers it and sets LeaseBooted:false (no boot/shutdown).
+	shutdownErr = nil
+	bootBefore := len(bootCalls)
+	shutBefore := len(shutdownCalls)
+	fIOS.mu.Lock()
+	fIOS.simsBySet[simSet][simBooted] = ios.SimulatorInfo{
+		UDID:       simBooted,
+		Name:       "iPhone 17 Pro",
+		State:      "Booted",
+		Available:  true,
+		DeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+		DeviceSet:  simSet,
+	}
+	fIOS.mu.Unlock()
+	resBooted, err := mgr.Acquire(context.Background(), env, AcquireOptions{
+		Platform: PlatformIOS,
+		Kind:     string(KindSimulator),
+		Boot:     true,
+		Owner:    "prefer-booted",
+	})
+	if err != nil || resBooted.Serial != simBooted || resBooted.LeaseBooted {
+		t.Fatalf("Boot:true with free booted sim = (%+v, %v), want simBooted LeaseBooted=false", resBooted, err)
+	}
+	if _, err := mgr.Release(context.Background(), env, ReleaseOptions{Serial: simBooted, Owner: "prefer-booted"}); err != nil {
+		t.Fatalf("release already-booted sim: %v", err)
+	}
+	if len(bootCalls) != bootBefore || len(shutdownCalls) != shutBefore {
+		t.Fatalf("already-booted sim unexpectedly triggered boot/shutdown: boot=%d->%d shut=%d->%d", bootBefore, len(bootCalls), shutBefore, len(shutdownCalls))
 	}
 }

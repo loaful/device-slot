@@ -20,6 +20,8 @@ const (
 	MaxInstallArchiveBytes int64 = 2 << 30
 	// MaxPushFileBytes caps a single file upload via `ios push`.
 	MaxPushFileBytes int64 = 256 << 20
+	// MaxPullFileBytes caps a single file download via `ios pull`.
+	MaxPullFileBytes int64 = 256 << 20
 	// MaxScreenshotBytes caps a captured PNG screenshot payload.
 	MaxScreenshotBytes int64 = 32 << 20
 	// MaxLogsBytes caps bounded simulator log streams.
@@ -97,4 +99,20 @@ func ValidateRelPath(raw string) (string, error) {
 		return "", envelope.New(envelope.CodeInvalidInput, "invalid relative path")
 	}
 	return cleaned, nil
+}
+
+// downloadLimitForOp returns the hard response-stream byte ceiling for a
+// streaming cap/ios operation, or 0 for console launch streams bounded by
+// process lifetime / context cancellation.
+func downloadLimitForOp(op string) int64 {
+	switch op {
+	case OpScreenshot:
+		return MaxScreenshotBytes
+	case OpLogs:
+		return MaxLogsBytes
+	case OpPull:
+		return MaxPullFileBytes
+	default:
+		return 0
+	}
 }

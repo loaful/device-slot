@@ -2,12 +2,15 @@ package slot
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/store"
 )
 
@@ -249,4 +252,320 @@ func TestUnparkRefusesMarkerUpdatedDuringVerify(t *testing.T) {
 	if m, ok := markers["USB03"]; !ok || m.Detail != "new reverse issue" {
 		t.Fatalf("newer cleanup_pending marker was lost or altered: %+v", markers)
 	}
+}
+
+func writeTestWDAJournal(t *testing.T, stateDir string, rec ios.WDARunnerJournal) string {
+	t.Helper()
+	dir := ios.WDARunnerJournalDir(stateDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "wda-"+rec.LeaseID+"-1.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestManagerUnparkIOSRoutesWithoutADBAndPreservesFence(t *testing.T) {
+	stateDir := t.TempDir()
+	home := t.TempDir()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	simUDID := "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
+	simSet := filepath.Join(home, "Library", "Developer", "CoreSimulator", "Devices")
+
+	fenceBefore, err := store.BumpFence(stateDir, simUDID, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteCleanupPendingWithMeta(stateDir, simUDID, string(PlatformIOS), string(KindSimulator), true, "simctl shutdown failed", now); err != nil {
+		t.Fatal(err)
+	}
+	deadPID := 999999
+	if err := store.WriteLeaseAtomic(stateDir, simUDID, store.LeaseRecord{
+		LeaseID:        "sl-ios-dead",
+		Serial:         simUDID,
+		Platform:       string(PlatformIOS),
+		Kind:           string(KindSimulator),
+		DeviceSet:      simSet,
+		Owner:          "lend-worker",
+		PID:            &deadPID,
+		Fence:          fenceBefore,
+		CleanupPending: true,
+		CleanupDetail:  "simctl shutdown failed",
+		CreatedAt:      now.Add(-10 * time.Minute).Format(time.RFC3339),
+		TTLSec:         60,
+		ExpiresEpoch:   now.Add(-9 * time.Minute).Unix(),
+		ExpiresAt:      now.Add(-9 * time.Minute).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := RuntimeEnv{
+		Program:  "device-slot",
+		StateDir: stateDir,
+		Home:     home,
+		Getenv:   func(string) string { return "" },
+	}
+	forbidADB := func(context.Context, string) error {
+		t.Fatal("VerifyReverseClean must NEVER be called for an iOS slot")
+		return nil
+	}
+	forbidAndroidScreen := func(context.Context, string, []store.ScreenJournalRecord, bool) error {
+		t.Fatal("VerifyScreenClean must NEVER be called for an iOS slot")
+		return nil
+	}
+
+	// 1. Nil VerifyIOSClean fails closed without calling ADB or deleting marker.
+	nilMgr := &Manager{
+		Proc:               &fakeProc{self: 100, alive: map[int]bool{100: true}},
+		Now:                func() time.Time { return now },
+		VerifyReverseClean: forbidADB,
+		VerifyScreenClean:  forbidAndroidScreen,
+	}
+	if _, err := nilMgr.Unpark(context.Background(), rt, UnparkOptions{Serial: simUDID}); envelope.As(err).Code != envelope.CodeCleanupPending {
+		t.Fatalf("Unpark with nil VerifyIOSClean = %v, want cleanup_pending", err)
+	}
+	if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); err != nil {
+		t.Fatalf("marker removed despite nil VerifyIOSClean: %v", err)
+	}
+
+	// 2. Failing VerifyIOSClean leaves marker intact.
+	dirtyMgr := &Manager{
+		Proc:               &fakeProc{self: 100, alive: map[int]bool{100: true}},
+		Now:                func() time.Time { return now },
+		VerifyReverseClean: forbidADB,
+		VerifyScreenClean:  forbidAndroidScreen,
+		VerifyIOSClean: func(_ context.Context, check IOSCleanupCheck) error {
+			if check.Serial != simUDID || !check.HasMarker || !check.HasRaw || check.RawLease.DeviceSet != simSet {
+				t.Fatalf("unexpected IOSCleanupCheck: %+v", check)
+			}
+			return envelope.New(envelope.CodeCleanupPending, "simulator still booted")
+		},
+	}
+	if _, err := dirtyMgr.Unpark(context.Background(), rt, UnparkOptions{Serial: simUDID}); envelope.As(err).Code != envelope.CodeCleanupPending {
+		t.Fatalf("Unpark while iOS dirty = %v, want cleanup_pending", err)
+	}
+	if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); err != nil {
+		t.Fatalf("marker removed despite failed VerifyIOSClean: %v", err)
+	}
+
+	// 3. Dry-run passes DryRun=true and leaves marker and dead lease on disk.
+	var sawDry []bool
+	cleanMgr := &Manager{
+		IOS: &fakeIOS{simsBySet: map[string]map[string]ios.SimulatorInfo{
+			simSet: {simUDID: {UDID: simUDID, Name: "iPhone 17 Pro", State: "Booted", Available: true, DeviceSet: simSet}},
+		}},
+		Proc:               &fakeProc{self: 100, alive: map[int]bool{100: true}},
+		Now:                func() time.Time { return now },
+		VerifyReverseClean: forbidADB,
+		VerifyScreenClean:  forbidAndroidScreen,
+		VerifyIOSClean: func(_ context.Context, check IOSCleanupCheck) error {
+			sawDry = append(sawDry, check.DryRun)
+			return nil
+		},
+	}
+	dryRes, err := cleanMgr.Unpark(context.Background(), rt, UnparkOptions{Serial: simUDID, DryRun: true})
+	if err != nil {
+		t.Fatalf("Unpark dry-run: %v", err)
+	}
+	if !dryRes.WasParked || !dryRes.VerifiedClean || !dryRes.ClearedMarker || !dryRes.ClearedStaleLease || !dryRes.Changed || !dryRes.DryRun || dryRes.Platform != string(PlatformIOS) {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+	if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); err != nil {
+		t.Fatalf("dry-run removed cleanup_pending marker: %v", err)
+	}
+
+	// 4. Real unpark clears marker and dead lease while preserving fence.
+	res, err := cleanMgr.Unpark(context.Background(), rt, UnparkOptions{Serial: simUDID})
+	if err != nil {
+		t.Fatalf("Unpark: %v", err)
+	}
+	if !res.WasParked || !res.VerifiedClean || !res.ClearedMarker || !res.ClearedStaleLease || !res.Changed || res.DryRun || res.Platform != string(PlatformIOS) {
+		t.Fatalf("unexpected unpark result: %+v", res)
+	}
+	if len(sawDry) != 2 || !sawDry[0] || sawDry[1] {
+		t.Fatalf("VerifyIOSClean DryRun calls = %v, want [true false]", sawDry)
+	}
+	if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); !os.IsNotExist(err) {
+		t.Fatalf("cleanup_pending marker still exists after Unpark: %v", err)
+	}
+	if _, ok, err := store.ReadLeaseRaw(stateDir, simUDID); err != nil || ok {
+		t.Fatalf("dead parked iOS lease still exists after Unpark: ok=%v err=%v", ok, err)
+	}
+	fenceAfter, err := store.ReadFence(stateDir, simUDID)
+	if err != nil || fenceAfter != fenceBefore {
+		t.Fatalf("fence = (%d, %v), want preserved %d", fenceAfter, err, fenceBefore)
+	}
+
+	// 5. Healthy live iOS lease with active matching WDA journal returns
+	//    idempotent no-op without calling VerifyIOSClean or disturbing state.
+	leaseRes, err := cleanMgr.Acquire(context.Background(), rt, AcquireOptions{
+		Platform: PlatformIOS,
+		Serial:   simUDID,
+		Owner:    "ios-holder",
+	})
+	if err != nil {
+		t.Fatalf("Acquire iOS after unpark: %v", err)
+	}
+	jpath := writeTestWDAJournal(t, stateDir, ios.WDARunnerJournal{
+		LeaseID:     leaseRes.LeaseID,
+		Fence:       leaseRes.Fence,
+		IsSimulator: true,
+		UDID:        simUDID,
+		DeviceSet:   simSet,
+		BundleID:    ios.DefaultWDARunnerBundleID,
+		HostPID:     100,
+	})
+	cleanMgr.VerifyIOSClean = func(context.Context, IOSCleanupCheck) error {
+		t.Fatal("Unpark must NOT touch WDA runner of a healthy live iOS lease")
+		return nil
+	}
+	idempRes, err := cleanMgr.Unpark(context.Background(), rt, UnparkOptions{Serial: simUDID})
+	if err != nil {
+		t.Fatalf("idempotent Unpark on live iOS lease: %v", err)
+	}
+	if idempRes.WasParked || idempRes.Changed {
+		t.Fatalf("expected unchanged unpark on live healthy iOS slot, got %+v", idempRes)
+	}
+	if _, err := os.Stat(jpath); err != nil {
+		t.Fatalf("active WDA journal was disturbed: %v", err)
+	}
+}
+
+func TestReconcileBeforeAcquireIOSParkedSlot(t *testing.T) {
+	simUDID := "699D1DCF-8ECF-4648-9A72-D900FBBBF77D"
+	now := time.Date(2026, 12, 21, 12, 30, 0, 0, time.UTC)
+
+	t.Run("wda_only_reconciles_and_allows_acquire", func(t *testing.T) {
+		stateDir := t.TempDir()
+		home := t.TempDir()
+		simSet := filepath.Join(home, "Library", "Developer", "CoreSimulator", "Devices")
+		if err := store.WriteCleanupPendingRecord(stateDir, store.CleanupPendingRecord{
+			Slot:      simUDID,
+			Platform:  string(PlatformIOS),
+			Kind:      string(KindSimulator),
+			Reason:    store.CleanupReasonWDA,
+			LeaseID:   "sl-old",
+			Fence:     1,
+			Detail:    store.WDACleanupDetailPrefix + "runner reap failed",
+			UpdatedAt: now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var verified bool
+		mgr := &Manager{
+			IOS: &fakeIOS{simsBySet: map[string]map[string]ios.SimulatorInfo{
+				simSet: {simUDID: {UDID: simUDID, Name: "iPhone 17", State: "Booted", Available: true, DeviceSet: simSet}},
+			}},
+			Proc: &fakeProc{self: 100, alive: map[int]bool{100: true}},
+			Now:  func() time.Time { return now },
+			VerifyReverseClean: func(context.Context, string) error {
+				t.Fatal("ADB reverse verify must not run for iOS")
+				return nil
+			},
+			VerifyIOSClean: func(_ context.Context, check IOSCleanupCheck) error {
+				verified = true
+				if check.DryRun || check.Serial != simUDID || check.Marker.Reason != store.CleanupReasonWDA {
+					t.Fatalf("unexpected check: %+v", check)
+				}
+				return nil
+			},
+		}
+		rt := RuntimeEnv{Program: "device-slot", StateDir: stateDir, Home: home, Getenv: func(string) string { return "" }}
+		leaseRes, err := mgr.Acquire(context.Background(), rt, AcquireOptions{Platform: PlatformIOS, Serial: simUDID, Owner: "local-dev"})
+		if err != nil {
+			t.Fatalf("Acquire after WDA reconcile: %v", err)
+		}
+		if !verified || leaseRes.Serial != simUDID {
+			t.Fatalf("verified=%v lease=%+v", verified, leaseRes)
+		}
+		if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); !os.IsNotExist(err) {
+			t.Fatalf("WDA marker not cleared during reconcile: %v", err)
+		}
+	})
+
+	t.Run("shutdown_reconcile_clears_marker_without_leasing_shutdown_sim", func(t *testing.T) {
+		stateDir := t.TempDir()
+		home := t.TempDir()
+		simSet := filepath.Join(home, "Library", "Developer", "CoreSimulator", "Devices")
+		if err := store.WriteCleanupPendingWithMeta(stateDir, simUDID, string(PlatformIOS), string(KindSimulator), true, "simctl shutdown failed", now); err != nil {
+			t.Fatal(err)
+		}
+		mgr := &Manager{
+			IOS: &fakeIOS{simsBySet: map[string]map[string]ios.SimulatorInfo{
+				simSet: {simUDID: {UDID: simUDID, Name: "iPhone 17", State: "Booted", Available: true, DeviceSet: simSet}},
+			}},
+			Proc: &fakeProc{self: 100, alive: map[int]bool{100: true}},
+			Now:  func() time.Time { return now },
+			VerifyReverseClean: func(context.Context, string) error {
+				t.Fatal("ADB reverse verify must not run for iOS")
+				return nil
+			},
+			VerifyIOSClean: func(_ context.Context, check IOSCleanupCheck) error {
+				return nil
+			},
+		}
+		rt := RuntimeEnv{Program: "device-slot", StateDir: stateDir, Home: home, Getenv: func(string) string { return "" }}
+		if _, err := mgr.Acquire(context.Background(), rt, AcquireOptions{Platform: PlatformIOS, Serial: simUDID, Owner: "local-dev"}); envelope.As(err).Code != envelope.CodeSlotOffline {
+			t.Fatalf("Acquire after simulator shutdown reconcile = %v, want slot_offline", err)
+		}
+		if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); !os.IsNotExist(err) {
+			t.Fatalf("simulator shutdown marker was not cleared: %v", err)
+		}
+	})
+
+	t.Run("verify_failure_and_mid_verify_replacement_keep_marker", func(t *testing.T) {
+		stateDir := t.TempDir()
+		home := t.TempDir()
+		simSet := filepath.Join(home, "Library", "Developer", "CoreSimulator", "Devices")
+		if err := store.WriteCleanupPendingWithMeta(stateDir, simUDID, string(PlatformIOS), string(KindSimulator), true, "initial issue", now); err != nil {
+			t.Fatal(err)
+		}
+		rt := RuntimeEnv{Program: "device-slot", StateDir: stateDir, Home: home, Getenv: func(string) string { return "" }}
+
+		// Failure leaves parked.
+		failMgr := &Manager{
+			IOS: &fakeIOS{simsBySet: map[string]map[string]ios.SimulatorInfo{
+				simSet: {simUDID: {UDID: simUDID, Name: "iPhone 17", State: "Booted", Available: true, DeviceSet: simSet}},
+			}},
+			Proc: &fakeProc{self: 100, alive: map[int]bool{100: true}},
+			Now:  func() time.Time { return now },
+			VerifyIOSClean: func(context.Context, IOSCleanupCheck) error {
+				return envelope.New(envelope.CodeCleanupPending, "xcrun timed out")
+			},
+		}
+		if _, err := failMgr.Acquire(context.Background(), rt, AcquireOptions{Platform: PlatformIOS, Serial: simUDID, Owner: "local-dev"}); envelope.As(err).Code != envelope.CodeCleanupPending {
+			t.Fatalf("Acquire with failing VerifyIOSClean = %v, want cleanup_pending", err)
+		}
+		if _, err := os.Stat(store.CleanupPendingFile(stateDir, simUDID)); err != nil {
+			t.Fatalf("marker deleted on VerifyIOSClean failure: %v", err)
+		}
+
+		// Mid-verify marker replacement must NOT be cleared.
+		raceMgr := &Manager{
+			IOS: &fakeIOS{simsBySet: map[string]map[string]ios.SimulatorInfo{
+				simSet: {simUDID: {UDID: simUDID, Name: "iPhone 17", State: "Booted", Available: true, DeviceSet: simSet}},
+			}},
+			Proc: &fakeProc{self: 100, alive: map[int]bool{100: true}},
+			Now:  func() time.Time { return now },
+			VerifyIOSClean: func(context.Context, IOSCleanupCheck) error {
+				return store.WriteCleanupPendingWithMeta(stateDir, simUDID, string(PlatformIOS), string(KindSimulator), true, "newer issue", now.Add(5*time.Second))
+			},
+		}
+		if _, err := raceMgr.Acquire(context.Background(), rt, AcquireOptions{Platform: PlatformIOS, Serial: simUDID, Owner: "local-dev"}); envelope.As(err).Code != envelope.CodeCleanupPending {
+			t.Fatalf("Acquire after mid-verify marker replacement = %v, want cleanup_pending", err)
+		}
+		markers, err := store.ReadCleanupPending(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m, ok := markers[simUDID]; !ok || m.Detail != "newer issue" {
+			t.Fatalf("newer marker lost or altered: %+v", markers)
+		}
+	})
 }

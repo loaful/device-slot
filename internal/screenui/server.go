@@ -58,11 +58,12 @@ const (
 	// since browsers cannot set headers on a WebSocket upgrade.
 	wsAuthPrefix = "auth."
 
-	maxJSONBodyBytes  = 4096
-	maxPendingBoots   = 16
-	maxActiveSessions = 32
-	maxActiveStreams  = 4
-	tokenRandomBytes  = 32 // 256-bit random tokens
+	maxJSONBodyBytes       = 4096
+	maxPendingBoots        = 16
+	maxActiveSessions      = 32
+	maxActiveStreams       = 4
+	maxPendingClientFrames = 16
+	tokenRandomBytes       = 32 // 256-bit random tokens
 
 	// device-slot-screen/2 framing (v1.0.0 spec §6).
 	recordHello   byte = 0x01
@@ -706,40 +707,75 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	st.ws = ws
 	st.mu.Unlock()
 
-	wsCtx, wsCancel := context.WithCancel(r.Context())
-	stopClose := context.AfterFunc(wsCtx, func() {})
-	_ = stopClose
+	// resolveCtx bounds ResolveSocket and unix dial; it cancels on server close
+	// or client WebSocket disconnect (detected immediately by browserToHost).
+	resolveCtx, resolveCancel := context.WithCancel(r.Context())
+	defer resolveCancel()
 	go func() {
 		select {
 		case <-s.closeCh:
-			wsCancel()
-		case <-wsCtx.Done():
+			resolveCancel()
+		case <-resolveCtx.Done():
 		}
 	}()
-	defer wsCancel()
 
-	sockPath, err := s.resolveSocket(wsCtx)
+	// Single persistent WebSocket reader for the entire connection lifetime:
+	// coder/websocket permanently closes a connection if a Read context is
+	// cancelled, so readCtx is cancelled only on teardown. Starting Read
+	// immediately after Accept detects client disconnects while ResolveSocket
+	// blocks (e.g. tab reloads during borrow --ui pre-Grant wait).
+	readCtx, readCancel := context.WithCancel(context.Background())
+	defer readCancel()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		defer resolveCancel()
+		st.browserToHost(readCtx)
+	}()
+
+	sockPath, err := s.resolveSocket(resolveCtx)
 	if err != nil || !strings.HasPrefix(sockPath, "/") {
-		_ = ws.Close(websocket.StatusInternalError, "screen.sock unavailable")
+		st.finish(websocket.StatusInternalError, "screen.sock unavailable")
+		readCancel()
+		<-readDone
 		return
 	}
 	d := net.Dialer{Timeout: dialTimeout}
-	uc, err := d.DialContext(wsCtx, "unix", sockPath)
+	uc, err := d.DialContext(resolveCtx, "unix", sockPath)
+	resolveCancel()
 	if err != nil {
-		_ = ws.Close(websocket.StatusInternalError, "screen.sock unavailable")
+		st.finish(websocket.StatusInternalError, "screen.sock unavailable")
+		readCancel()
+		<-readDone
 		return
 	}
-	st.run(ws, uc)
+	if !st.attach(uc) {
+		_ = uc.Close()
+		readCancel()
+		<-readDone
+		return
+	}
+	hostDone := make(chan struct{})
+	go func() {
+		defer close(hostDone)
+		st.hostToBrowser(readCtx, uc)
+	}()
+	<-st.done
+	readCancel()
+	<-readDone
+	<-hostDone
 }
 
 // bridgeStream relays one browser WebSocket to one screen.sock connection.
 type bridgeStream struct {
-	ws       *websocket.Conn
-	uc       net.Conn
-	mu       sync.Mutex
-	aborted  bool
-	done     chan struct{}
-	finished atomic.Bool
+	ws          *websocket.Conn
+	uc          net.Conn
+	mu          sync.Mutex
+	aborted     bool
+	closed      bool
+	earlyFrames [][]byte
+	done        chan struct{}
+	finished    atomic.Bool
 	// allowInput is set only after a host hello advertises interact or debug
 	// rights; before any hello, and for view, every input record is refused.
 	allowInput atomic.Bool
@@ -764,33 +800,53 @@ func (st *bridgeStream) finish(code websocket.StatusCode, reason string) {
 	if !st.finished.CompareAndSwap(false, true) {
 		return
 	}
-	_ = st.uc.Close()
-	_ = st.ws.Close(code, reason)
+	st.mu.Lock()
+	st.closed = true
+	uc := st.uc
+	ws := st.ws
+	st.mu.Unlock()
+	if uc != nil {
+		_ = uc.Close()
+	}
+	if ws != nil {
+		_ = ws.Close(code, reason)
+	}
 	close(st.done)
 }
 
-func (st *bridgeStream) run(ws *websocket.Conn, uc net.Conn) {
-	st.mu.Lock()
-	st.ws, st.uc = ws, uc
-	aborted := st.aborted
-	st.mu.Unlock()
-	if aborted {
-		_ = ws.CloseNow()
-		_ = uc.Close()
-		return
+// attach flushes any validated early c2h frames buffered while ResolveSocket
+// was pending and publishes uc to browserToHost without reordering or
+// concurrent writes. Returns false if the stream already closed or failed.
+func (st *bridgeStream) attach(uc net.Conn) bool {
+	for {
+		st.mu.Lock()
+		if st.aborted || st.closed {
+			st.mu.Unlock()
+			return false
+		}
+		if len(st.earlyFrames) == 0 {
+			st.uc = uc
+			st.mu.Unlock()
+			return true
+		}
+		batch := st.earlyFrames
+		st.earlyFrames = nil
+		st.mu.Unlock()
+		for _, msg := range batch {
+			_ = uc.SetWriteDeadline(time.Now().Add(hostWriteTimeout))
+			if _, err := uc.Write(msg); err != nil {
+				st.finish(websocket.StatusGoingAway, "screen.sock write failed")
+				return false
+			}
+		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go st.hostToBrowser(ctx)
-	st.browserToHost(ctx)
-	<-st.done
 }
 
 // hostToBrowser forwards every framed h2c record as one binary WS message.
-func (st *bridgeStream) hostToBrowser(ctx context.Context) {
+func (st *bridgeStream) hostToBrowser(ctx context.Context, uc net.Conn) {
 	var hdr [4]byte
 	for {
-		if _, err := io.ReadFull(st.uc, hdr[:]); err != nil {
+		if _, err := io.ReadFull(uc, hdr[:]); err != nil {
 			st.finish(websocket.StatusNormalClosure, "screen.sock closed")
 			return
 		}
@@ -801,7 +857,7 @@ func (st *bridgeStream) hostToBrowser(ctx context.Context) {
 		}
 		msg := make([]byte, 4+int(n))
 		copy(msg, hdr[:])
-		if _, err := io.ReadFull(st.uc, msg[4:]); err != nil {
+		if _, err := io.ReadFull(uc, msg[4:]); err != nil {
 			st.finish(websocket.StatusNormalClosure, "screen.sock closed")
 			return
 		}
@@ -824,8 +880,12 @@ func (st *bridgeStream) hostToBrowser(ctx context.Context) {
 }
 
 // browserToHost validates that every WS message is exactly one c2h record and
-// forwards it, refusing input while the host advertised view-only rights.
+// forwards it, refusing input while the host advertised view-only rights or
+// before the initial host hello. Before screen.sock is dialed, valid control
+// and ack frames are buffered (bounded) so ws.Read stays live to detect
+// client disconnects immediately.
 func (st *bridgeStream) browserToHost(ctx context.Context) {
+	var cachedUC net.Conn
 	for {
 		typ, msg, err := st.ws.Read(ctx)
 		if err != nil {
@@ -854,8 +914,25 @@ func (st *bridgeStream) browserToHost(ctx context.Context) {
 			st.finish(websocket.StatusPolicyViolation, "record type not allowed from browser")
 			return
 		}
-		_ = st.uc.SetWriteDeadline(time.Now().Add(hostWriteTimeout))
-		if _, err := st.uc.Write(msg); err != nil {
+		uc := cachedUC
+		if uc == nil {
+			st.mu.Lock()
+			if st.uc == nil {
+				if len(st.earlyFrames) >= maxPendingClientFrames {
+					st.mu.Unlock()
+					st.finish(websocket.StatusPolicyViolation, "too many frames before stream ready")
+					return
+				}
+				st.earlyFrames = append(st.earlyFrames, msg)
+				st.mu.Unlock()
+				continue
+			}
+			uc = st.uc
+			st.mu.Unlock()
+			cachedUC = uc
+		}
+		_ = uc.SetWriteDeadline(time.Now().Add(hostWriteTimeout))
+		if _, err := uc.Write(msg); err != nil {
 			st.finish(websocket.StatusGoingAway, "screen.sock write failed")
 			return
 		}

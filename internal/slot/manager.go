@@ -28,6 +28,19 @@ var (
 	}
 )
 
+// IOSCleanupCheck describes one parked iOS slot to verify before clearing
+// cleanup_pending in Manager.Unpark or reconcileBeforeAcquire.
+type IOSCleanupCheck struct {
+	StateDir  string
+	Serial    string
+	DeviceSet string
+	Marker    store.CleanupPendingRecord
+	HasMarker bool
+	RawLease  store.LeaseRecord
+	HasRaw    bool
+	DryRun    bool
+}
+
 // Manager executes local Android and iOS slot operations against injectable
 // ADB, iOS (xcrun), process, and clock dependencies so every test stays hermetic.
 type Manager struct {
@@ -40,6 +53,9 @@ type Manager struct {
 	RevokeScoped       func(ctx context.Context, stateDir string, rec store.LeaseRecord, reason envelope.Code) error
 	VerifyReverseClean func(ctx context.Context, serial string) error
 	VerifyScreenClean  func(ctx context.Context, serial string, entries []store.ScreenJournalRecord, dryRun bool) error
+	VerifyIOSClean     func(ctx context.Context, check IOSCleanupCheck) error
+	BootSimulator      func(ctx context.Context, deviceSet, udid string) error
+	ShutdownSimulator  func(ctx context.Context, deviceSet, udid string) error
 }
 
 func (m *Manager) now() time.Time {
@@ -537,6 +553,10 @@ type AcquireOptions struct {
 	// HostBridge/adapter whose revocation barrier must complete before takeover,
 	// release, or post-expiry reuse (S1, S2).
 	Scoped bool
+	// Boot opts into booting an unleased, unparked Shutdown iOS simulator when
+	// no already-booted simulator is free (default false keeps CoreSimulator
+	// strictly read-only).
+	Boot bool
 }
 
 // LeaseResult is returned by `lease` (normal and `--takeover`).
@@ -558,6 +578,7 @@ type LeaseResult struct {
 	Fence           uint64            `json:"fence"`
 	Transport       string            `json:"transport"`
 	Profile         string            `json:"profile"`
+	LeaseBooted     bool              `json:"lease_booted,omitempty"`
 	TTLSec          int               `json:"ttl_sec"`
 	ExpiresEpoch    int64             `json:"expires_epoch,omitempty"`
 	ExpiresAt       string            `json:"expires_at"`
@@ -574,6 +595,12 @@ func (m *Manager) Acquire(ctx context.Context, env RuntimeEnv, opts AcquireOptio
 	if opts.Profile == "" {
 		opts.Profile = ProfileFull
 	}
+	if opts.Boot {
+		if opts.Platform == PlatformAndroid || opts.Kind == string(KindPhysical) || opts.Kind == string(KindEmulator) || opts.Role == string(RoleFold) {
+			return LeaseResult{}, envelope.New(envelope.CodeInvalidInput, "--boot is only valid for iOS simulators").
+				WithDetails(map[string]any{"field": "--boot"})
+		}
+	}
 	platFilter := opts.Platform
 	kindFilter := opts.Kind
 	explicitSet := ""
@@ -583,6 +610,14 @@ func (m *Manager) Acquire(ctx context.Context, env RuntimeEnv, opts AcquireOptio
 		if err != nil {
 			return LeaseResult{}, err
 		}
+		if platFilter == "" {
+			platFilter = PlatformIOS
+		}
+		if kindFilter == "" {
+			kindFilter = string(KindSimulator)
+		}
+	}
+	if opts.Boot && opts.Serial == "" {
 		if platFilter == "" {
 			platFilter = PlatformIOS
 		}
@@ -660,6 +695,15 @@ func (m *Manager) Acquire(ctx context.Context, env RuntimeEnv, opts AcquireOptio
 		candidates, err = filterLocalOrRefuseRemote(env.prog(), opts.Transport, platFilter, opts.Serial, candidates)
 		if err != nil {
 			return LeaseResult{}, err
+		}
+		if opts.Boot && opts.Serial != "" && len(candidates) > 0 {
+			if candidates[0].Platform != PlatformIOS || candidates[0].Kind != string(KindSimulator) {
+				return LeaseResult{}, envelope.New(
+					envelope.CodeInvalidInput,
+					"--boot is only valid for iOS simulators, not %s (%s/%s)",
+					candidates[0].Serial, candidates[0].Platform, candidates[0].Kind,
+				).WithDetails(map[string]any{"field": "--boot", "serial": candidates[0].Serial})
+			}
 		}
 
 		if !opts.DryRun {
@@ -889,12 +933,18 @@ func (m *Manager) tryAcquireOnce(
 	}
 
 	var onlineCandidates []SlotSpec
+	var shutdownSimCandidates []SlotSpec
 	for _, c := range candidates {
-		if st, ok := snap.Live[c.Serial]; ok && st.Online {
+		st, ok := snap.Live[c.Serial]
+		if ok && st.Online {
 			onlineCandidates = append(onlineCandidates, c)
+			continue
+		}
+		if opts.Boot && c.Platform == PlatformIOS && c.Kind == string(KindSimulator) && ok && st.Present && st.Absent == AbsentShutdown {
+			shutdownSimCandidates = append(shutdownSimCandidates, c)
 		}
 	}
-	if len(onlineCandidates) == 0 {
+	if len(onlineCandidates) == 0 && len(shutdownSimCandidates) == 0 {
 		serials := make([]string, len(candidates))
 		for i, c := range candidates {
 			serials[i] = c.Serial
@@ -908,6 +958,7 @@ func (m *Manager) tryAcquireOnce(
 	}
 
 	var chosen *SlotSpec
+	needBoot := false
 	var parkedMatches []store.CleanupPendingRecord
 	var blockedMatches []store.LeaseRecord
 	leasedMatches := 0
@@ -928,6 +979,26 @@ func (m *Manager) tryAcquireOnce(
 		chosen = &onlineCandidates[i]
 		break
 	}
+	if chosen == nil && opts.Boot {
+		for i := range shutdownSimCandidates {
+			serial := shutdownSimCandidates[i].Serial
+			if cp, parked := cleanupPending[serial]; parked {
+				parkedMatches = append(parkedMatches, cp)
+				continue
+			}
+			if rec, blocked := blockedScoped[serial]; blocked {
+				blockedMatches = append(blockedMatches, rec)
+				continue
+			}
+			if _, leased := live[serial]; leased {
+				leasedMatches++
+				continue
+			}
+			chosen = &shutdownSimCandidates[i]
+			needBoot = true
+			break
+		}
+	}
 	if chosen == nil {
 		if leasedMatches == 0 && len(blockedMatches) > 0 {
 			rec := blockedMatches[0]
@@ -945,9 +1016,17 @@ func (m *Manager) tryAcquireOnce(
 	if opts.Profile == ProfileH5 && chosen.Platform != PlatformAndroid {
 		return LeaseResult{}, false, checkLocalProfile(env.prog(), opts.Profile)
 	}
+	chosenSpec := *chosen
+	if needBoot && chosenSpec.DeviceSet == "" {
+		if st, ok := snap.Live[chosenSpec.Serial]; ok && st.DeviceSet != "" {
+			chosenSpec.DeviceSet = st.DeviceSet
+		} else if snap.DefaultSet != "" {
+			chosenSpec.DeviceSet = snap.DefaultSet
+		}
+	}
 
 	if opts.DryRun {
-		curFence, err := store.ReadFence(env.StateDir, chosen.Serial)
+		curFence, err := store.ReadFence(env.StateDir, chosenSpec.Serial)
 		if err != nil {
 			return LeaseResult{}, false, err
 		}
@@ -957,29 +1036,34 @@ func (m *Manager) tryAcquireOnce(
 		}
 		preview := store.LeaseRecord{
 			LeaseID:      "dry-run",
-			Serial:       chosen.Serial,
-			Slot:         chosen.Serial,
-			Platform:     string(chosen.Platform),
-			Role:         chosen.Role,
-			Kind:         chosen.Kind,
-			DeviceSet:    chosen.DeviceSet,
-			UDID:         chosen.UDID,
+			Serial:       chosenSpec.Serial,
+			Slot:         chosenSpec.Serial,
+			Platform:     string(chosenSpec.Platform),
+			Role:         chosenSpec.Role,
+			Kind:         chosenSpec.Kind,
+			DeviceSet:    chosenSpec.DeviceSet,
+			UDID:         chosenSpec.UDID,
 			Owner:        owner,
 			Principal:    owner,
 			PID:          boundPID,
 			Fence:        nextFence,
 			Transport:    string(TransportLocal),
 			Profile:      string(opts.Profile),
+			LeaseBooted:  needBoot,
 			CreatedAt:    now.UTC().Format(time.RFC3339),
 			TTLSec:       ttlSec,
 			ExpiresEpoch: newExp,
 			ExpiresAt:    newExpISO,
 		}
-		return leaseResultFrom(*chosen, preview, snap.Source, true, true, "", 0), true, nil
+		return leaseResultFrom(chosenSpec, preview, snap.Source, true, true, "", 0), true, nil
+	}
+
+	if needBoot && m.BootSimulator == nil {
+		return LeaseResult{}, false, envelope.New(envelope.CodeCapabilityUnsupported, "simulator boot hook is unavailable")
 	}
 
 	// Persist monotonic per-slot fence BEFORE writing the lease record (spec §4).
-	fence, err := store.BumpFence(env.StateDir, chosen.Serial, 0, now)
+	fence, err := store.BumpFence(env.StateDir, chosenSpec.Serial, 0, now)
 	if err != nil {
 		return LeaseResult{}, false, err
 	}
@@ -989,13 +1073,13 @@ func (m *Manager) tryAcquireOnce(
 	}
 	rec := store.LeaseRecord{
 		LeaseID:      leaseID,
-		Serial:       chosen.Serial,
-		Slot:         chosen.Serial,
-		Platform:     string(chosen.Platform),
-		Role:         chosen.Role,
-		Kind:         chosen.Kind,
-		DeviceSet:    chosen.DeviceSet,
-		UDID:         chosen.UDID,
+		Serial:       chosenSpec.Serial,
+		Slot:         chosenSpec.Serial,
+		Platform:     string(chosenSpec.Platform),
+		Role:         chosenSpec.Role,
+		Kind:         chosenSpec.Kind,
+		DeviceSet:    chosenSpec.DeviceSet,
+		UDID:         chosenSpec.UDID,
 		Owner:        owner,
 		Principal:    owner,
 		PID:          boundPID,
@@ -1003,15 +1087,38 @@ func (m *Manager) tryAcquireOnce(
 		Transport:    string(TransportLocal),
 		Profile:      string(opts.Profile),
 		Scoped:       opts.Scoped,
+		LeaseBooted:  needBoot,
 		CreatedAt:    now.UTC().Format(time.RFC3339),
 		TTLSec:       ttlSec,
 		ExpiresEpoch: newExp,
 		ExpiresAt:    newExpISO,
 	}
-	if err := store.WriteLeaseAtomic(env.StateDir, chosen.Serial, rec); err != nil {
+	if err := store.WriteLeaseAtomic(env.StateDir, chosenSpec.Serial, rec); err != nil {
 		return LeaseResult{}, false, err
 	}
-	return leaseResultFrom(*chosen, rec, snap.Source, true, false, "", 0), true, nil
+	if needBoot {
+		// Release pool.lock BEFORE booting the simulator outside the lock so
+		// other slots stay unblocked during CoreSimulator boot.
+		_ = h.Release()
+		if bootErr := m.BootSimulator(ctx, chosenSpec.DeviceSet, chosenSpec.Serial); bootErr != nil {
+			_ = m.deleteGenerationWithoutShutdown(context.Background(), env.StateDir, chosenSpec.Serial, leaseID, fence)
+			return LeaseResult{}, false, bootErr
+		}
+		// Verify our generation was not force-released or replaced while booting.
+		sh, serr := lock.AcquireIfExists(ctx, env.StateDir, m.lockTimeout())
+		if serr == nil {
+			curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, chosenSpec.Serial)
+			_ = sh.Release()
+			if rerr == nil && (!stillPresent || curRec.LeaseID != leaseID || curRec.Fence != fence) {
+				return LeaseResult{}, false, envelope.New(
+					envelope.CodePreempted,
+					"lease %s for simulator %s was released or replaced while booting",
+					leaseID, chosenSpec.Serial,
+				).WithNextAction(env.prog() + " ls --platform ios")
+			}
+		}
+	}
+	return leaseResultFrom(chosenSpec, rec, snap.Source, true, false, "", 0), true, nil
 }
 
 // TakeoverOptions configures spec §4.1 generation-named lease replacement.
@@ -1332,6 +1439,7 @@ func (m *Manager) Takeover(ctx context.Context, env RuntimeEnv, opts TakeoverOpt
 		ReplacedLeaseID: rec.LeaseID,
 		Transport:       string(TransportLocal),
 		Profile:         string(opts.Profile),
+		LeaseBooted:     rec.LeaseBooted,
 		CreatedAt:       now.UTC().Format(time.RFC3339),
 		TTLSec:          ttlSec,
 		ExpiresEpoch:    newExp,
@@ -1714,41 +1822,7 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 		}
 
 		if !opts.DryRun {
-			if rec.Scoped && store.IsLeasePIDAlive(rec, m.pidAlive) {
-				_ = h.Release()
-				if revErr := m.revokeScopedIncumbent(ctx, env.StateDir, rec, envelope.CodePreempted); revErr != nil {
-					if envelope.As(revErr).Code == envelope.CodeCleanupPending {
-						_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, serial, rec.LeaseID, rec.Fence, revErr.Error())
-					}
-					return ReleaseResult{}, revErr
-				}
-				h, err = lock.Acquire(ctx, env.StateDir, m.lockTimeout())
-				if err != nil {
-					return ReleaseResult{}, err
-				}
-				defer h.Release()
-				curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, serial)
-				if rerr != nil {
-					return ReleaseResult{}, rerr
-				}
-				if !stillPresent || curRec.LeaseID != rec.LeaseID || curRec.Fence != rec.Fence {
-					return ReleaseResult{
-						Serial:        &serial,
-						Platform:      rec.Platform,
-						LeaseID:       rec.LeaseID,
-						Fence:         rec.Fence,
-						PreviousOwner: rec.Owner,
-						Released:      true,
-						Changed:       true,
-						DryRun:        false,
-					}, nil
-				}
-			}
-			if err := store.DeleteLease(env.StateDir, serial); err != nil {
-				return ReleaseResult{}, err
-			}
-			_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
-			_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
+			return m.finalizeReleaseLocked(ctx, env, h, serial, rec, opts)
 		}
 		return ReleaseResult{
 			Serial:        &serial,
@@ -1790,42 +1864,7 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 				})
 		}
 		if !opts.DryRun {
-			if rec.Scoped && store.IsLeasePIDAlive(rec, m.pidAlive) {
-				_ = h.Release()
-				if revErr := m.revokeScopedIncumbent(ctx, env.StateDir, rec, envelope.CodePreempted); revErr != nil {
-					if envelope.As(revErr).Code == envelope.CodeCleanupPending {
-						_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, s, rec.LeaseID, rec.Fence, revErr.Error())
-					}
-					return ReleaseResult{}, revErr
-				}
-				h, err = lock.Acquire(ctx, env.StateDir, m.lockTimeout())
-				if err != nil {
-					return ReleaseResult{}, err
-				}
-				defer h.Release()
-				curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, s)
-				if rerr != nil {
-					return ReleaseResult{}, rerr
-				}
-				if !stillPresent || curRec.LeaseID != rec.LeaseID || curRec.Fence != rec.Fence {
-					serialCopy := s
-					return ReleaseResult{
-						Serial:        &serialCopy,
-						Platform:      rec.Platform,
-						LeaseID:       rec.LeaseID,
-						Fence:         rec.Fence,
-						PreviousOwner: owner,
-						Released:      true,
-						Changed:       true,
-						DryRun:        false,
-					}, nil
-				}
-			}
-			if err := store.DeleteLease(env.StateDir, s); err != nil {
-				return ReleaseResult{}, err
-			}
-			_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
-			_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
+			return m.finalizeReleaseLocked(ctx, env, h, s, rec, opts)
 		}
 		serialCopy := s
 		return ReleaseResult{
@@ -1845,6 +1884,191 @@ func (m *Manager) Release(ctx context.Context, env RuntimeEnv, opts ReleaseOptio
 		res.Reason = "stale_generation"
 	}
 	return res, nil
+}
+
+func (m *Manager) finalizeReleaseLocked(
+	ctx context.Context,
+	env RuntimeEnv,
+	h *lock.Handle,
+	serial string,
+	rec store.LeaseRecord,
+	opts ReleaseOptions,
+) (ReleaseResult, error) {
+	if rec.Scoped && store.IsLeasePIDAlive(rec, m.pidAlive) {
+		_ = h.Release()
+		if revErr := m.revokeScopedIncumbent(ctx, env.StateDir, rec, envelope.CodePreempted); revErr != nil {
+			if envelope.As(revErr).Code == envelope.CodeCleanupPending {
+				_ = m.MarkCleanupPendingForLease(ctx, env.StateDir, serial, rec.LeaseID, rec.Fence, revErr.Error())
+			}
+			return ReleaseResult{}, revErr
+		}
+		var err error
+		h, err = lock.Acquire(ctx, env.StateDir, m.lockTimeout())
+		if err != nil {
+			return ReleaseResult{}, err
+		}
+		defer h.Release()
+		curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, serial)
+		if rerr != nil {
+			return ReleaseResult{}, rerr
+		}
+		if !stillPresent || curRec.LeaseID != rec.LeaseID || curRec.Fence != rec.Fence {
+			serialCopy := serial
+			return ReleaseResult{
+				Serial:        &serialCopy,
+				Platform:      rec.Platform,
+				LeaseID:       rec.LeaseID,
+				Fence:         rec.Fence,
+				PreviousOwner: rec.Owner,
+				Released:      true,
+				Changed:       true,
+				DryRun:        false,
+			}, nil
+		}
+	}
+
+	if isLeaseBootedSimulator(rec) {
+		deviceSet, dsErr := resolveLeaseShutdownDeviceSet(rec, opts.DeviceSet, env)
+		// Run simulator shutdown strictly outside pool.lock while keeping the
+		// active lease record on disk so no concurrent caller grabs the
+		// simulator before shutdown completes.
+		_ = h.Release()
+		var shutErr error
+		if dsErr != nil {
+			shutErr = dsErr
+		} else {
+			shutErr = m.runShutdownSimulator(ctx, deviceSet, serial)
+		}
+		var err error
+		h, err = lock.Acquire(ctx, env.StateDir, m.lockTimeout())
+		if err != nil {
+			return ReleaseResult{}, err
+		}
+		defer h.Release()
+		curRec, stillPresent, rerr := store.ReadLeaseRaw(env.StateDir, serial)
+		if rerr != nil {
+			return ReleaseResult{}, rerr
+		}
+		if !stillPresent || curRec.LeaseID != rec.LeaseID || curRec.Fence != rec.Fence {
+			serialCopy := serial
+			return ReleaseResult{
+				Serial:        &serialCopy,
+				Platform:      rec.Platform,
+				LeaseID:       rec.LeaseID,
+				Fence:         rec.Fence,
+				PreviousOwner: rec.Owner,
+				Released:      true,
+				Changed:       true,
+				DryRun:        false,
+			}, nil
+		}
+		if shutErr != nil {
+			return ReleaseResult{}, m.parkFailedSimulatorShutdownLocked(env.prog(), env.StateDir, serial, deviceSet, rec, shutErr)
+		}
+	}
+
+	if err := store.DeleteLease(env.StateDir, serial); err != nil {
+		return ReleaseResult{}, err
+	}
+	_ = store.RemoveLeaseSocketDir(env.StateDir, rec.LeaseID)
+	_ = store.RemoveLeaseControlSocket(env.StateDir, rec.LeaseID)
+	serialCopy := serial
+	return ReleaseResult{
+		Serial:        &serialCopy,
+		Platform:      rec.Platform,
+		LeaseID:       rec.LeaseID,
+		Fence:         rec.Fence,
+		PreviousOwner: rec.Owner,
+		Released:      true,
+		Changed:       true,
+		DryRun:        false,
+	}, nil
+}
+
+func isLeaseBootedSimulator(rec store.LeaseRecord) bool {
+	return rec.LeaseBooted && rec.Platform == string(PlatformIOS) && rec.Kind == string(KindSimulator)
+}
+
+func resolveLeaseShutdownDeviceSet(rec store.LeaseRecord, explicit string, env RuntimeEnv) (string, error) {
+	if rec.DeviceSet != "" {
+		return rec.DeviceSet, nil
+	}
+	return ios.ResolveDeviceSet(explicit, env.Getenv, env.Home, env.Cwd)
+}
+
+func (m *Manager) runShutdownSimulator(ctx context.Context, deviceSet, udid string) error {
+	if m.ShutdownSimulator == nil {
+		return envelope.New(envelope.CodeInternal, "simulator shutdown hook is unavailable")
+	}
+	return m.ShutdownSimulator(ctx, deviceSet, udid)
+}
+
+func (m *Manager) parkFailedSimulatorShutdownLocked(program, stateDir, serial, deviceSet string, rec store.LeaseRecord, shutErr error) error {
+	detail := "simctl shutdown failed: " + shutErr.Error()
+	fileErr := store.WriteCleanupPendingRecord(stateDir, store.CleanupPendingRecord{
+		Slot:      serial,
+		Platform:  string(PlatformIOS),
+		Kind:      string(KindSimulator),
+		DeviceSet: deviceSet,
+		Remote:    false,
+		LeaseID:   rec.LeaseID,
+		Fence:     rec.Fence,
+		Detail:    detail,
+		UpdatedAt: m.now().UTC().Format(time.RFC3339),
+	})
+	if fileErr == nil {
+		_ = store.DeleteLease(stateDir, serial)
+		_ = store.RemoveLeaseSocketDir(stateDir, rec.LeaseID)
+		_ = store.RemoveLeaseControlSocket(stateDir, rec.LeaseID)
+	} else {
+		// Preserve lease record with durable cleanup_pending fallback so the
+		// parking obligation survives unwritable cleanup_pending/ (S4).
+		_ = store.MarkLeaseCleanupPending(stateDir, serial, rec.LeaseID, rec.Fence, detail)
+	}
+	if program == "" {
+		program = "device-slot"
+	}
+	return envelope.New(
+		envelope.CodeCleanupPending,
+		"simulator %s shutdown failed; slot parked as cleanup_pending: %v",
+		serial, shutErr,
+	).WithNextAction(fmt.Sprintf("%s unpark %s", program, serial)).
+		WithDetails(map[string]any{
+			"serial":   serial,
+			"platform": string(PlatformIOS),
+			"kind":     string(KindSimulator),
+		})
+}
+
+func (m *Manager) deleteGenerationWithoutShutdown(ctx context.Context, stateDir, serial, leaseID string, fence uint64) error {
+	h, locked, err := lock.AcquireExclusiveIfExists(ctx, stateDir, m.lockTimeout())
+	if err != nil {
+		return err
+	}
+	if !locked && dirExists(store.LeasesDir(stateDir)) {
+		h, err = lock.Acquire(ctx, stateDir, m.lockTimeout())
+		if err != nil {
+			return err
+		}
+		locked = true
+	}
+	defer h.Release()
+	if !locked {
+		return nil
+	}
+	sockErr := store.RemoveLeaseSocketDir(stateDir, leaseID)
+	_ = store.RemoveLeaseControlSocket(stateDir, leaseID)
+	rec, ok, err := store.ReadLeaseRaw(stateDir, serial)
+	if err != nil {
+		return err
+	}
+	if !ok || rec.LeaseID != leaseID || rec.Fence != fence {
+		return sockErr
+	}
+	if err := store.DeleteLease(stateDir, serial); err != nil {
+		return err
+	}
+	return sockErr
 }
 
 // ReleaseGeneration releases strictly the specified (serial, leaseID, fence)
@@ -1895,6 +2119,27 @@ func (m *Manager) ReleaseGenerationWithOptions(ctx context.Context, stateDir, se
 	}
 	if preserveRecordForCleanup {
 		return sockErr
+	}
+	if isLeaseBootedSimulator(rec) {
+		// Shut down the lease-booted simulator outside pool.lock while keeping
+		// the active lease on disk so no concurrent caller grabs it mid-shutdown.
+		_ = h.Release()
+		shutErr := m.runShutdownSimulator(ctx, rec.DeviceSet, serial)
+		h, err = lock.Acquire(ctx, stateDir, m.lockTimeout())
+		if err != nil {
+			return err
+		}
+		defer h.Release()
+		curRec, stillPresent, rerr := store.ReadLeaseRaw(stateDir, serial)
+		if rerr != nil {
+			return rerr
+		}
+		if !stillPresent || curRec.LeaseID != leaseID || curRec.Fence != fence {
+			return sockErr
+		}
+		if shutErr != nil {
+			return m.parkFailedSimulatorShutdownLocked("", stateDir, serial, rec.DeviceSet, rec, shutErr)
+		}
 	}
 	if err := store.DeleteLease(stateDir, serial); err != nil {
 		return err
@@ -2282,6 +2527,7 @@ func leaseResultFrom(spec SlotSpec, rec store.LeaseRecord, source string, change
 		Fence:           rec.Fence,
 		Transport:       rec.Transport,
 		Profile:         rec.Profile,
+		LeaseBooted:     rec.LeaseBooted,
 		TTLSec:          rec.TTLSec,
 		ExpiresEpoch:    rec.ExpiresEpoch,
 		ExpiresAt:       rec.ExpiresAt,

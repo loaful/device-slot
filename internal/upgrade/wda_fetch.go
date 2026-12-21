@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,6 +45,7 @@ const (
 	maxWDAArchiveBytes   = 128 << 20 // 128 MiB compressed archive cap
 	maxWDAExtractedBytes = 512 << 20 // 512 MiB extracted tree cap
 	maxWDAArchiveEntries = 20000
+	maxWDASymlinkHops    = 32
 	wdaDownloadTimeout   = 5 * time.Minute
 )
 
@@ -379,6 +381,32 @@ func computeWDATreeSHA256(rootDir string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func wdaTarStreamCap(maxExtracted int64, maxEntries int) int64 {
+	overhead := int64(maxEntries)*4096 + 64*1024
+	if maxExtracted >= math.MaxInt64-overhead-1 {
+		return math.MaxInt64 - 1
+	}
+	return maxExtracted + overhead
+}
+
+func openLimitedWDATar(tarballPath string, streamCap int64) (*tar.Reader, *io.LimitedReader, func(), error) {
+	f, err := os.Open(tarballPath)
+	if err != nil {
+		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "open WDA archive %s: %v", filepath.Base(tarballPath), err)
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, nil, verification("WDA archive is not valid gzip: %v", err)
+	}
+	lr := &io.LimitedReader{R: gz, N: streamCap + 1}
+	cleanup := func() {
+		_ = gz.Close()
+		_ = f.Close()
+	}
+	return tar.NewReader(lr), lr, cleanup, nil
+}
+
 // ExtractTarGzRootConfined extracts a .tar.gz strictly inside destDir using
 // os.OpenRoot, validating EVERY entry BEFORE writing:
 //   - regular files, directories, and relative symlinks resolving inside root only;
@@ -390,16 +418,12 @@ func ExtractTarGzRootConfined(tarballPath, destDir string) error {
 		return err
 	}
 
-	f, err := os.Open(tarballPath)
+	streamCap := wdaTarStreamCap(maxWDAExtractedBytes, maxWDAArchiveEntries)
+	tr, lr, cleanup, err := openLimitedWDATar(tarballPath, streamCap)
 	if err != nil {
-		return envelope.New(envelope.CodeInvalidInput, "open WDA archive %s: %v", filepath.Base(tarballPath), err)
+		return err
 	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return verification("WDA archive is not valid gzip: %v", err)
-	}
-	defer gz.Close()
+	defer cleanup()
 
 	root, err := os.OpenRoot(destDir)
 	if err != nil {
@@ -407,15 +431,23 @@ func ExtractTarGzRootConfined(tarballPath, destDir string) error {
 	}
 	defer root.Close()
 
-	tr := tar.NewReader(gz)
 	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if lr.N == 0 {
+				return verification("WDA archive uncompressed stream exceeds limit (%d bytes)", maxWDAExtractedBytes)
+			}
 			break
 		}
 		if err != nil {
+			if lr.N == 0 {
+				return verification("WDA archive uncompressed stream exceeds limit (%d bytes)", maxWDAExtractedBytes)
+			}
 			return verification("read WDA tar archive: %v", err)
+		}
+		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		rel, err := cleanConfinedTarPath(hdr.Name)
 		if err != nil {
@@ -430,6 +462,9 @@ func ExtractTarGzRootConfined(tarballPath, destDir string) error {
 				return envelope.New(envelope.CodeInternal, "create extracted dir %s: %v", rel, err)
 			}
 		case tar.TypeReg:
+			if hdr.Size < 0 || hdr.Size > maxWDAExtractedBytes || totalBytes > maxWDAExtractedBytes-hdr.Size {
+				return verification("WDA archive exceeds extracted size limit (%d bytes)", maxWDAExtractedBytes)
+			}
 			if dir := path.Dir(rel); dir != "." {
 				if err := mkdirAllRoot(root, dir); err != nil {
 					return envelope.New(envelope.CodeInternal, "create parent dir for %s: %v", rel, err)
@@ -449,8 +484,14 @@ func ExtractTarGzRootConfined(tarballPath, destDir string) error {
 			}
 			n, copyErr := io.Copy(out, io.LimitReader(tr, hdr.Size+1))
 			closeErr := out.Close()
-			if copyErr != nil || closeErr != nil {
+			if copyErr != nil {
+				if lr.N == 0 {
+					return verification("WDA archive uncompressed stream exceeds limit (%d bytes)", maxWDAExtractedBytes)
+				}
 				return verification("extract file %s: %v", rel, errors.Join(copyErr, closeErr))
+			}
+			if closeErr != nil {
+				return verification("extract file %s: %v", rel, closeErr)
 			}
 			if n != hdr.Size {
 				return verification("extract file %s: truncated or oversized entry", rel)
@@ -468,8 +509,6 @@ func ExtractTarGzRootConfined(tarballPath, destDir string) error {
 			if err := root.Symlink(hdr.Linkname, rel); err != nil {
 				return envelope.New(envelope.CodeInternal, "create symlink %s: %v", rel, err)
 			}
-		case tar.TypeXHeader, tar.TypeXGlobalHeader:
-			continue
 		default:
 			return verification("unsupported tar entry type %q for %s", hdr.Typeflag, rel)
 		}
@@ -478,18 +517,20 @@ func ExtractTarGzRootConfined(tarballPath, destDir string) error {
 }
 
 func validateWDATarGz(tarballPath string) error {
-	f, err := os.Open(tarballPath)
-	if err != nil {
-		return envelope.New(envelope.CodeInvalidInput, "open WDA archive %s: %v", filepath.Base(tarballPath), err)
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return verification("WDA archive is not valid gzip: %v", err)
-	}
-	defer gz.Close()
+	return validateWDATarGzWithLimits(tarballPath, maxWDAExtractedBytes, maxWDAArchiveEntries)
+}
 
-	tr := tar.NewReader(gz)
+func validateWDATarGzWithLimits(tarballPath string, maxExtracted int64, maxEntries int) error {
+	streamCap := wdaTarStreamCap(maxExtracted, maxEntries)
+	tr, lr, cleanup, err := openLimitedWDATar(tarballPath, streamCap)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	seenPaths := map[string]bool{}
+	var allPaths []string
+	symlinks := map[string]string{}
 	var (
 		entries    int
 		totalBytes int64
@@ -497,14 +538,20 @@ func validateWDATarGz(tarballPath string) error {
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if lr.N == 0 {
+				return verification("WDA archive uncompressed stream exceeds limit (%d bytes)", maxExtracted)
+			}
 			break
 		}
 		if err != nil {
+			if lr.N == 0 {
+				return verification("WDA archive uncompressed stream exceeds limit (%d bytes)", maxExtracted)
+			}
 			return verification("read WDA tar archive: %v", err)
 		}
 		entries++
-		if entries > maxWDAArchiveEntries {
-			return verification("WDA archive exceeds %d entries", maxWDAArchiveEntries)
+		if entries > maxEntries {
+			return verification("WDA archive exceeds %d entries", maxEntries)
 		}
 		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
 			continue
@@ -515,24 +562,142 @@ func validateWDATarGz(tarballPath string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			if rel != "." {
+				if seenPaths[rel] {
+					return verification("WDA archive contains duplicate entry %q", rel)
+				}
+				seenPaths[rel] = true
+				allPaths = append(allPaths, rel)
+			}
 		case tar.TypeReg:
-			if hdr.Size < 0 || hdr.Size > maxWDAExtractedBytes {
+			if rel == "." {
+				return verification("unsafe WDA archive path %q", hdr.Name)
+			}
+			if seenPaths[rel] {
+				return verification("WDA archive contains duplicate entry %q", rel)
+			}
+			seenPaths[rel] = true
+			allPaths = append(allPaths, rel)
+			if hdr.Size < 0 {
 				return verification("invalid file size %d for %s", hdr.Size, rel)
 			}
-			totalBytes += hdr.Size
-			if totalBytes > maxWDAExtractedBytes {
-				return verification("WDA archive exceeds extracted size limit (%d bytes)", maxWDAExtractedBytes)
+			if hdr.Size > maxExtracted || totalBytes > maxExtracted-hdr.Size {
+				return verification("WDA archive exceeds extracted size limit (%d bytes)", maxExtracted)
 			}
+			totalBytes += hdr.Size
 		case tar.TypeSymlink:
+			if rel == "." {
+				return verification("unsafe WDA archive symlink path %q", hdr.Name)
+			}
+			if seenPaths[rel] {
+				return verification("WDA archive contains duplicate entry %q", rel)
+			}
+			seenPaths[rel] = true
+			allPaths = append(allPaths, rel)
 			if err := validateConfinedSymlink(rel, hdr.Linkname); err != nil {
 				return err
 			}
+			symlinks[rel] = hdr.Linkname
 		case tar.TypeLink:
 			return verification("WDA archive contains disallowed hard link %q", rel)
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			return verification("WDA archive contains disallowed special entry %q (type %q)", rel, hdr.Typeflag)
 		default:
 			return verification("WDA archive contains unsupported entry type %q for %q", hdr.Typeflag, rel)
+		}
+	}
+	for _, p := range allPaths {
+		if err := checkNoWDASymlinkAncestor(p, symlinks); err != nil {
+			return err
+		}
+	}
+	if err := validateWDASymlinkChains(symlinks); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateWDASymlinkTarget(relPath, target string) error {
+	if target == "" || strings.ContainsRune(target, 0) || strings.Contains(target, `\`) {
+		return verification("unsafe symlink target %q for %s", target, relPath)
+	}
+	if strings.HasPrefix(target, "/") || path.IsAbs(target) {
+		return verification("absolute symlink target %q for %s not allowed", target, relPath)
+	}
+	return nil
+}
+
+func checkNoWDASymlinkAncestor(relPath string, symlinks map[string]string) error {
+	parts := strings.Split(relPath, "/")
+	for i := 1; i < len(parts); i++ {
+		prefix := strings.Join(parts[:i], "/")
+		if _, isLink := symlinks[prefix]; isLink {
+			return verification("WDA archive entry %q traverses symlink ancestor %q", relPath, prefix)
+		}
+	}
+	return nil
+}
+
+func resolveWDASymlink(start string, symlinks map[string]string) error {
+	target, ok := symlinks[start]
+	if !ok {
+		return nil
+	}
+	if err := validateWDASymlinkTarget(start, target); err != nil {
+		return err
+	}
+	var stack []string
+	if baseDir := path.Dir(start); baseDir != "." && baseDir != "" {
+		stack = strings.Split(baseDir, "/")
+	}
+	remaining := strings.Split(target, "/")
+	hops := 0
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return verification("WDA archive symlink chain at %q escapes root", start)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+		candidate := strings.Join(stack, "/")
+		if linkTarget, isLink := symlinks[candidate]; isLink {
+			hops++
+			if hops > maxWDASymlinkHops {
+				return verification("WDA archive symlink cycle or excessive indirection at %q", start)
+			}
+			if err := validateWDASymlinkTarget(candidate, linkTarget); err != nil {
+				return err
+			}
+			stack = stack[:len(stack)-1]
+			parts := strings.Split(linkTarget, "/")
+			next := make([]string, 0, len(parts)+len(remaining))
+			next = append(next, parts...)
+			next = append(next, remaining...)
+			remaining = next
+		}
+	}
+	return nil
+}
+
+func validateWDASymlinkChains(symlinks map[string]string) error {
+	if len(symlinks) == 0 {
+		return nil
+	}
+	starts := make([]string, 0, len(symlinks))
+	for start := range symlinks {
+		starts = append(starts, start)
+	}
+	sort.Strings(starts)
+	for _, start := range starts {
+		if err := resolveWDASymlink(start, symlinks); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -558,11 +723,8 @@ func cleanConfinedTarPath(name string) (string, error) {
 }
 
 func validateConfinedSymlink(relPath, target string) error {
-	if target == "" || strings.ContainsRune(target, 0) || strings.Contains(target, `\`) {
-		return verification("unsafe symlink target %q for %s", target, relPath)
-	}
-	if strings.HasPrefix(target, "/") || path.IsAbs(target) {
-		return verification("absolute symlink target %q for %s not allowed", target, relPath)
+	if err := validateWDASymlinkTarget(relPath, target); err != nil {
+		return err
 	}
 	resolved := path.Clean(path.Join(path.Dir(relPath), target))
 	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {

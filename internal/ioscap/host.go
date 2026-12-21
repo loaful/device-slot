@@ -459,6 +459,10 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 			_ = writeJSONFrame(st, encodeBackendError(req.Op, err))
 			return
 		}
+		if int64(len(pngBytes)) > MaxScreenshotBytes {
+			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeInvalidInput, "screenshot exceeds %d byte cap", MaxScreenshotBytes)))
+			return
+		}
 		if err := writeJSONFrame(st, Response{
 			OK:        true,
 			Bytes:     int64(len(pngBytes)),
@@ -490,7 +494,11 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 			return
 		}
 		cw := &chunkedWriter{w: st}
-		n, perr := h.backend.Pull(ctx, req.BundleID, cleanRel, cw)
+		lw := &limitedWriter{w: cw, maxBytes: MaxPullFileBytes}
+		n, perr := h.backend.Pull(ctx, req.BundleID, cleanRel, lw)
+		if perr == nil && lw.exceeded {
+			perr = envelope.New(envelope.CodeInvalidInput, "pulled file exceeds %d byte cap", MaxPullFileBytes)
+		}
 		_ = cw.WriteEOF()
 		if perr != nil {
 			_ = writeJSONFrame(st, encodeBackendError(req.Op, perr))

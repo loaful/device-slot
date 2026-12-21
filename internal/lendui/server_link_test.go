@@ -206,3 +206,193 @@ setTimeout(() => {
 		t.Fatalf("node DOM link test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestStopMarksLinkEndedAndAcceptsCloseReport(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	var stopCalls int
+	srv, err := lendui.Start(lendui.Config{
+		Prompt: samplePrompt(),
+		Now:    func() time.Time { return now },
+		OnStop: func(context.Context) error {
+			stopCalls++
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	launchURL, err := srv.MintLaunchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	tok := exchangeBoot(t, client, srv, extractBootFromURL(t, launchURL, srv.Host()))
+
+	getState := func(waitVersion uint64) lendui.StateSnapshot {
+		t.Helper()
+		u := srv.Origin() + "/api/state"
+		if waitVersion > 0 {
+			u += fmt.Sprintf("?wait_version=%d", waitVersion)
+		}
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", srv.Origin())
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set(lendui.HeaderSessionToken, tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", u, resp.StatusCode)
+		}
+		var snap lendui.StateSnapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+
+	liveLink := lend.LinkStatus{
+		State:      "live",
+		Path:       string(tunnel.PathRelay),
+		Epoch:      3,
+		RTTMs:      42,
+		Reconnects: 1,
+		Switches:   1,
+	}
+	srv.SetActive(lend.ActiveLendInfo{
+		LeaseID:   "sl-stop-link",
+		Serial:    "USB-STOP-1",
+		Fence:     7,
+		Rights:    lend.RightsDebug,
+		Path:      string(tunnel.PathRelay),
+		StartedAt: now,
+		ExpiresAt: now.Add(10 * time.Minute),
+		Link:      func() lend.LinkStatus { return liveLink },
+	}, lendui.KeepAwakeActive)
+
+	activeSnap := getState(0)
+	if activeSnap.Phase != lendui.PhaseActive || activeSnap.Active == nil || activeSnap.Active.Link == nil || activeSnap.Active.Link.State != "live" {
+		t.Fatalf("pre-stop snapshot = %+v, want active with live link", activeSnap)
+	}
+
+	// Start a long-poll subscriber waiting for the stop transition.
+	pollCh := make(chan lendui.StateSnapshot, 1)
+	go func() {
+		pollCh <- getState(activeSnap.Version)
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. POST /api/stop must finalize active.Link (state="ended", rtt_ms=0).
+	stopResp, stopRaw := doAuthedPOST(t, client, srv, tok, "/api/stop", `{}`)
+	if stopResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/stop status = %d: %s", stopResp.StatusCode, stopRaw)
+	}
+	var stopSnap lendui.StateSnapshot
+	if err := json.Unmarshal(stopRaw, &stopSnap); err != nil {
+		t.Fatalf("decode stop snapshot: %v", err)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("OnStop called %d times, want 1", stopCalls)
+	}
+	if stopSnap.Phase != lendui.PhaseEnded || stopSnap.TerminalCause != lend.CauseOwnerRevoked {
+		t.Fatalf("stop snapshot phase/cause = (%q, %q), want (ended, owner_revoked)", stopSnap.Phase, stopSnap.TerminalCause)
+	}
+	if stopSnap.Active == nil || stopSnap.Active.Link == nil {
+		t.Fatalf("stop snapshot missing active.link: %+v", stopSnap.Active)
+	}
+	wantEndedLink := lend.LinkStatus{
+		State:      "ended",
+		Path:       string(tunnel.PathRelay),
+		Epoch:      3,
+		RTTMs:      0,
+		Reconnects: 1,
+		Switches:   1,
+	}
+	if *stopSnap.Active.Link != wantEndedLink {
+		t.Fatalf("stop snapshot active.link = %+v, want %+v", *stopSnap.Active.Link, wantEndedLink)
+	}
+	if srv.RefreshLink() {
+		t.Fatal("RefreshLink kept running after Stop")
+	}
+
+	select {
+	case polled := <-pollCh:
+		if polled.Phase != lendui.PhaseEnded || polled.Active == nil || polled.Active.Link == nil || *polled.Active.Link != wantEndedLink {
+			t.Fatalf("long-poll after stop = %+v (link=%+v), want ended link %+v", polled, polled.Active, wantEndedLink)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("long-poll did not wake on Stop")
+	}
+
+	// 2. Late SetEndedWithReport from worker teardown must attach CloseReport
+	//    (and owner/caller attributions) without overwriting terminal_cause.
+	ownerAttr := tunnel.PathAttribution{
+		NegotiateMS:     360,
+		DirectAttemptMS: 290,
+		FallbackReason:  tunnel.FallbackQUICHandshakeTimeout,
+	}
+	callerAttr := tunnel.PathAttribution{
+		NegotiateMS:     395,
+		DirectAttemptMS: 310,
+		FallbackReason:  tunnel.FallbackQUICHandshakeTimeout,
+	}
+	firstReport := tunnel.CloseReport{
+		Cause:           tunnel.CauseOwnerRevoked,
+		Phase:           tunnel.PhaseActive,
+		Path:            tunnel.PathRelay,
+		FallbackReason:  tunnel.FallbackQUICHandshakeTimeout,
+		SetupMS:         45,
+		NegotiateMS:     360,
+		DirectAttemptMS: 290,
+		Attribution:     &ownerAttr,
+		PeerAttribution: &callerAttr,
+	}
+	srv.SetEndedWithReport(lend.CauseCallerReleased, "should not overwrite cause", now.Add(time.Minute), &firstReport)
+
+	afterReport := getState(0)
+	if afterReport.Version <= stopSnap.Version {
+		t.Fatalf("SetEndedWithReport did not bump state version: before=%d after=%d", stopSnap.Version, afterReport.Version)
+	}
+	if afterReport.TerminalCause != lend.CauseOwnerRevoked {
+		t.Fatalf("terminal_cause = %q, want %q preserved", afterReport.TerminalCause, lend.CauseOwnerRevoked)
+	}
+	if afterReport.Active == nil || afterReport.Active.Link == nil || *afterReport.Active.Link != wantEndedLink {
+		t.Fatalf("after report active.link = %+v, want %+v", afterReport.Active, wantEndedLink)
+	}
+	if afterReport.CloseReport == nil {
+		t.Fatal("after report close_report is nil; late CloseReport was dropped")
+	}
+	if afterReport.CloseReport.NegotiateMS != 360 || afterReport.CloseReport.Path != tunnel.PathRelay {
+		t.Fatalf("close_report = %+v, want negotiate_ms=360 path=relay", *afterReport.CloseReport)
+	}
+	if afterReport.OwnerAttribution == nil || afterReport.OwnerAttribution.NegotiateMS != 360 {
+		t.Fatalf("owner_attribution = %+v, want negotiate_ms=360", afterReport.OwnerAttribution)
+	}
+	if afterReport.CallerAttribution == nil || afterReport.CallerAttribution.NegotiateMS != 395 {
+		t.Fatalf("caller_attribution = %+v, want negotiate_ms=395", afterReport.CallerAttribution)
+	}
+
+	// 3. A second SetEndedWithReport must not overwrite the first recorded CloseReport.
+	secondReport := tunnel.CloseReport{
+		Cause:       tunnel.CauseTransportError,
+		Phase:       tunnel.PhaseActive,
+		Path:        tunnel.PathDirectLAN,
+		NegotiateMS: 999,
+	}
+	srv.SetEndedWithReport(lend.CauseTransportError, "duplicate", now.Add(2*time.Minute), &secondReport)
+
+	afterDup := getState(0)
+	if afterDup.Version != afterReport.Version {
+		t.Fatalf("duplicate SetEndedWithReport bumped version %d -> %d", afterReport.Version, afterDup.Version)
+	}
+	if afterDup.CloseReport == nil || afterDup.CloseReport.NegotiateMS != 360 || afterDup.CloseReport.Path != tunnel.PathRelay {
+		t.Fatalf("duplicate SetEndedWithReport overwrote close_report: %+v", afterDup.CloseReport)
+	}
+}

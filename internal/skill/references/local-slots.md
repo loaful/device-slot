@@ -13,15 +13,16 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   # Scoped Android lease (enforces allowlist + deadline via per-lease ADB_SERVER_SOCKET):
   device-slot exec --scoped --phone -- ./gradlew connectedDebugAndroidTest
 
-  # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET):
-  device-slot exec --platform ios --simulator -- sh -c 'xcrun simctl --set "$SIMULATOR_DEVICE_SET" list devices "$SIMULATOR_UDID"'
+  # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET; add --boot to boot a shutdown simulator and shut it down on exit):
+  device-slot exec --platform ios --simulator --boot -- device-slot ios info
   ```
-- **Interactive local Android screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1, serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
+- **Interactive local Android or iOS screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS, MJPEG, `/usr/sbin/lsof` loopback gate), serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
   ```sh
   device-slot --json screen serve --serial <serial> --ui --detach
+  device-slot --json screen serve --platform ios --simulator --ui --detach
   ```
   Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the UI's **Release lease** button and the lease TTL also end it. `--rights view|interact|debug` sets what the page allows (a `view` page has no Release button). `--no-open` puts a single-use `data.screen_ui_url` in the envelope for the local human only: never relay or log it. `--wait <d>` waits for a busy slot. Without `--ui`, `screen serve --detach` holds `screen.sock` for `screen tap`/`swipe`/`key`/`text`/`shot`/`watch` with no browser.
-  *(Foreground alternatives: `device-slot screen ui --phone` or `--serial <serial>` holds the terminal until Release or Ctrl-C. If a `screen serve` already serves the slot's `screen.sock`, `device-slot screen ui --serial <serial>` attaches to it without a second session.)* Local iOS has no screen server.
+  *(Foreground alternatives: `device-slot screen ui --phone`, `device-slot screen ui --platform ios --simulator`, or `--serial <serial>` holds the terminal until Release or Ctrl-C. If a `screen serve` already serves the slot's `screen.sock`, `device-slot screen ui --serial <serial>` attaches to it without a second session.)* Local iOS requires a verified WDA build (`device-slot lend setup --ios`) and targets already-booted simulators or online physical iOS devices.
 - **Expose debuggable Android WebView / Chrome DevTools (CDP) on `127.0.0.1`:**
   ```sh
   device-slot devtools --phone --profile h5 --enrolled-pkg com.example.app --app com.example.app
@@ -38,16 +39,22 @@ device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 ```
 
 - **Generation-named takeover (`--takeover`)**: replaces an incumbent lease owned by the **same principal** only when `--replace-lease <id>` and `--replace-fence <n>` match the active generation (`held_by_other` if another principal holds it; `superseded` if generation moved).
-- **Local `cleanup_pending` recovery**: if reverse-mapping or `scrcpy-server` teardown could not be confirmed on a local Android slot, the slot parks as `cleanup_pending` until verified clean via:
+- **Local `cleanup_pending` recovery**: if reverse-mapping / `scrcpy-server` teardown on Android or WDA / simulator-shutdown teardown on iOS could not be confirmed, the slot parks as `cleanup_pending` until verified clean via:
   ```sh
   device-slot unpark <serial>
   ```
 
 ## Local iOS selectors and environment exports
 
-`device-slot` discovers local iOS slots with strictly two read-only commands — `xcrun simctl --set <dir> list -j` and `xcrun devicectl list devices --json-output - --timeout 5` — and never boots, installs, launches, or erases devices on your behalf, nor uses the nondeterministic `booted` selector.
+`device-slot` discovers local iOS slots with strictly two read-only commands — `xcrun simctl --set <dir> list -j` and `xcrun devicectl list devices --json-output - --timeout 5` — and never boots or shuts down simulators unless you explicitly opt in with `--boot` on `lease` or `exec` (nor uses the nondeterministic `booted` selector).
 
-- **Selectors** (shared by `ls`, `lease`, and `exec`):
+- **Opt-in simulator boot (`--boot`)** on `lease` and `exec`:
+  - Default `ls`, `doctor`, `lease`, and `exec` without `--boot` stay strictly read-only on CoreSimulator and refuse shutdown simulators with `slot_offline`.
+  - Passing `--boot` (iOS simulators only; invalid with `--platform android` or `--physical`) prefers a free already-booted simulator; if none is free, acquires the lease first under `pool.lock` (`lease_booted: true`), boots the shutdown simulator outside `pool.lock`, and shuts it down on `release` or `exec` teardown (parking `cleanup_pending` recoverable via `device-slot unpark <udid>` if shutdown fails).
+- **Unified `device-slot ios` verbs on local leases**:
+  - `device-slot ios info|apps|install|uninstall|launch|terminate|logs|screenshot|pull|push` works identically against a remote borrowed `ios.sock` (`--socket` or `DEVICE_SLOT_IOS_SOCKET`, taking precedence when `--serial`/`--slot` is omitted) **and** against a locally leased iOS simulator or physical device (resolved via `--serial`/`--slot`, `SIMULATOR_UDID`/`IOS_DEVICE_ID`, and `--lease`/`DEVICE_SLOT_LEASE`, verified under `pool.lock` for active lease ownership and lease ID match).
+  - Enforces the same `com.apple.*` / WDA / `DYLD_*` / `..` / archive-staging safety rules locally and returns the exact same JSON fields as remote `ios *`.
+- **Selectors** (shared by `ls`, `lease`, `exec`, `screen serve`, and `screen ui`):
   - `--platform ios` (combine with `--simulator`, `--physical`, `--phone`, `--tablet`, or `--slot <id>`)
   - `--device-set <dir>` pins discovery strictly to simulators in `<dir>` (`DEVICE_SLOT_SIMULATOR_SET` overrides the default `~/Library/Developer/CoreSimulator/Devices` set)
 - **Exports** (`lease --export-env`, JSON `data.exports`, and `exec` child env):

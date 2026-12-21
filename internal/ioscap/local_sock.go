@@ -344,7 +344,7 @@ func (c *LocalClient) roundTrip(ctx context.Context, req Request, uploadSrc io.R
 		if dst == nil {
 			dst = io.Discard
 		}
-		cr := &chunkedReader{r: conn}
+		cr := &chunkedReader{r: conn, maxBytes: downloadLimitForOp(req.Op)}
 		if _, err := io.Copy(dst, cr); err != nil {
 			return Response{}, err
 		}
