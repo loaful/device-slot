@@ -268,7 +268,7 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
       },
       wda_unavailable: {
         title: "Screen stream unavailable",
-        detail: "WebDriverAgent is unavailable; CLI access remains active.",
+        detail: "WebDriverAgent is unavailable; CLI access may still be active.",
       },
       superseded: {
         title: "Session superseded",
@@ -440,7 +440,7 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
       },
       wda_unavailable: {
         title: "屏幕画面不可用",
-        detail: "WebDriverAgent 当前不可用，CLI 调试通道仍保持在线。",
+        detail: "WebDriverAgent 当前不可用，CLI 调试通道可能仍保持在线。",
       },
       superseded: {
         title: "画面通道已切换",

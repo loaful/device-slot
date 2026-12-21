@@ -233,6 +233,7 @@ class ReferenceScreenConsumer {
 
   #hello: HelloMessage | null = null;
   #connected = false;
+  #transportClosed = false;
   #subscribed = false;
   #videoPackets = 0;
   #videoFrameCallbacks = 0;
@@ -314,6 +315,7 @@ class ReferenceScreenConsumer {
     });
     this.#ws.addEventListener("close", () => {
       this.#connected = false;
+      this.#transportClosed = true;
       for (const [, p] of this.#pendingEchoes) {
         p.reject(new Error("WebSocket closed before echo reply"));
       }
@@ -409,6 +411,7 @@ class ReferenceScreenConsumer {
     const activeMJPEG = this.#mjpegDecoder;
     return {
       connected: this.#connected,
+      transportClosed: this.#transportClosed,
       rendererKind: this.#rendererKind,
       hello: this.#hello,
       videoPackets: this.#videoPackets,
@@ -1926,7 +1929,7 @@ class ScreenShell {
     }
     const preHelloEnded =
       this.#apiGone ||
-      (!st.connected && this.#everConnected && hello === null && this.#pending === null && this.#stateKnown);
+      (st.transportClosed && hello === null && this.#pending === null && this.#stateKnown);
     const phase =
       this.#released || st.end !== null || (!st.connected && hello !== null) || preHelloEnded
         ? "ended"
@@ -1957,7 +1960,7 @@ class ScreenShell {
                   ? c.phaseConnecting
                   : this.#released
                     ? c.phaseReleased
-                    : st.end || preHelloEnded
+                    : st.end || (preHelloEnded && (this.#apiGone || this.#wasWaiting))
                       ? c.phaseEnded
                       : c.phaseDisconnected;
     setTextIfChanged(this.#conn, connText);
