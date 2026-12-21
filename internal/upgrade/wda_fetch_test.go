@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -278,6 +280,115 @@ func TestWDAArchiveIntermediateSymlinkAndFullPassGuards(t *testing.T) {
 		rawLib, err := os.ReadFile(filepath.Join(gotDir, "Frameworks", "Foo.framework", "Foo"))
 		if err != nil || string(rawLib) != "lib" {
 			t.Fatalf("nested symlink read = (%q, %v)", rawLib, err)
+		}
+	})
+}
+
+func TestWDAArchiveSizeOverflowAndPass1StreamBound(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects_int64_size_sum_overflow_immediately", func(t *testing.T) {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		body := bytes.Repeat([]byte("A"), 100)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "WebDriverAgent-16.15.3/a.txt",
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "WebDriverAgent-16.15.3/huge.bin",
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     math.MaxInt64,
+			Format:   tar.FormatPAX,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Close gzip without writing MaxInt64 bytes.
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		tb := filepath.Join(t.TempDir(), "overflow.tar.gz")
+		if err := os.WriteFile(tb, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(t.TempDir(), "out")
+		_, err := ExtractWDATarGzToDir(tb, dest)
+		if err == nil || envelope.As(err).Code != envelope.CodeReleaseVerificationFailed {
+			t.Fatalf("expected release_verification_failed, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "size") {
+			t.Fatalf("expected size limit error, got %q", err.Error())
+		}
+		if _, serr := os.Lstat(dest); !os.IsNotExist(serr) {
+			t.Fatalf("dest must not be created")
+		}
+	})
+
+	t.Run("pass1_gzip_bomb_hits_stream_cap", func(t *testing.T) {
+		var buf bytes.Buffer
+		gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tw := tar.NewWriter(gz)
+		// 8 PAX global headers of 256 KiB each = 2 MiB uncompressed, ~2 KiB compressed,
+		// under maxEntries=16 and with 0 regular-file bytes. Only the Pass 1
+		// io.LimitedReader cap (64 KiB + 16*4096 + 64 KiB = 192 KiB) stops it.
+		bigComment := strings.Repeat("0", 256*1024)
+		for i := 0; i < 8; i++ {
+			if err := tw.WriteHeader(&tar.Header{
+				Typeflag:   tar.TypeXGlobalHeader,
+				Format:     tar.FormatPAX,
+				PAXRecords: map[string]string{"comment": bigComment},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		tb := filepath.Join(t.TempDir(), "bomb.tar.gz")
+		if err := os.WriteFile(tb, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err = validateWDATarGzWithLimits(tb, 64<<10, 16)
+		if err == nil || envelope.As(err).Code != envelope.CodeReleaseVerificationFailed {
+			t.Fatalf("expected release_verification_failed, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "uncompressed stream exceeds limit") {
+			t.Fatalf("err = %q, want Pass 1 uncompressed stream limit error", err.Error())
+		}
+	})
+
+	t.Run("rejects_cumulative_size_exceeding_cap_before_addition", func(t *testing.T) {
+		raw, _ := buildSyntheticTarGz(t, []syntheticTarEntry{
+			{Name: "WebDriverAgent-16.15.3/a.bin", Typeflag: tar.TypeReg, Body: bytes.Repeat([]byte("A"), 40<<10)},
+			{Name: "WebDriverAgent-16.15.3/b.bin", Typeflag: tar.TypeReg, Body: bytes.Repeat([]byte("B"), 40<<10)},
+		})
+		tb := filepath.Join(t.TempDir(), "cum.tar.gz")
+		if err := os.WriteFile(tb, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := validateWDATarGzWithLimits(tb, 64<<10, 16)
+		if err == nil || envelope.As(err).Code != envelope.CodeReleaseVerificationFailed {
+			t.Fatalf("expected release_verification_failed, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds extracted size limit") {
+			t.Fatalf("err = %q, want extracted size limit error", err.Error())
 		}
 	})
 }

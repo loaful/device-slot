@@ -5,7 +5,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -736,5 +738,201 @@ func TestStageInstallArchiveIntermediateSymlinkAndFullPassGuards(t *testing.T) {
 			t.Fatalf("IPA framework symlink read = (%q, %v)", got, err)
 		}
 		stagedIPA.Cleanup()
+	})
+}
+
+func TestStageInstallArchiveTarSizeOverflowAndGzipBombPass1(t *testing.T) {
+	t.Run("tar_rejects_int64_size_sum_overflow_immediately", func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "Sample.app/",
+			Typeflag: tar.TypeDir,
+			Mode:     0o755,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		body := bytes.Repeat([]byte("A"), 100)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "Sample.app/a.bin",
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		// Write a PAX header declaring Size = math.MaxInt64 so naive
+		// totalBytes += hdr.Size wraps negative and bypasses totalBytes > maxBytes.
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "Sample.app/overflow.bin",
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     math.MaxInt64,
+			Format:   tar.FormatPAX,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Intentionally do not call tw.Close() so we don't write MaxInt64 bytes.
+
+		parent := t.TempDir()
+		staged, err := ioscap.StageInstallArchive(parent, ioscap.ArchiveFormatTar, bytes.NewReader(buf.Bytes()), 1<<20)
+		if err == nil {
+			staged.Cleanup()
+			t.Fatal("StageInstallArchive unexpectedly accepted int64-overflowing tar header")
+		}
+		if envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("code = %s, want invalid_input (%v)", envelope.As(err).Code, err)
+		}
+		if !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), "cap") {
+			t.Fatalf("err = %q, want immediate size-cap rejection (not unexpected EOF)", err.Error())
+		}
+		if ents, _ := os.ReadDir(parent); len(ents) != 0 {
+			t.Fatalf("failed staging left entries: %v", ents)
+		}
+	})
+
+	t.Run("targz_single_oversized_zero_payload_rejected_before_decompressing", func(t *testing.T) {
+		var buf bytes.Buffer
+		gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tw := tar.NewWriter(gw)
+		payload := make([]byte, 2<<20) // 2 MiB of zeroes, compresses to ~2 KiB
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "Sample.app/",
+			Typeflag: tar.TypeDir,
+			Mode:     0o755,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "Sample.app/zeroes.bin",
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(payload)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		parent := t.TempDir()
+		staged, err := ioscap.StageInstallArchive(parent, ioscap.ArchiveFormatTarGz, bytes.NewReader(buf.Bytes()), 128<<10)
+		if err == nil {
+			staged.Cleanup()
+			t.Fatal("StageInstallArchive unexpectedly accepted 2 MiB gzipped payload under 128 KiB cap")
+		}
+		if envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("code = %s, want invalid_input (%v)", envelope.As(err).Code, err)
+		}
+		if !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("err = %q, want cap exceeded error", err.Error())
+		}
+		if ents, _ := os.ReadDir(parent); len(ents) != 0 {
+			t.Fatalf("failed staging left entries: %v", ents)
+		}
+	})
+
+	t.Run("targz_pax_gzip_bomb_hits_pass1_stream_cap", func(t *testing.T) {
+		// Emit ~220 MiB uncompressed of benign PAX global headers (zero file
+		// bytes, < 500 entries) compressed down to ~230 KiB. Only the Pass 1
+		// io.LimitedReader stream cap stops decompression before the end of
+		// the stream.
+		var buf bytes.Buffer
+		gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tw := tar.NewWriter(gw)
+		bigComment := strings.Repeat("0", 500*1024)
+		for i := 0; i < 450; i++ {
+			if err := tw.WriteHeader(&tar.Header{
+				Typeflag:   tar.TypeXGlobalHeader,
+				Format:     tar.FormatPAX,
+				PAXRecords: map[string]string{"comment": bigComment},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw := buf.Bytes()
+		const maxCap = 512 << 10
+		if int64(len(raw)) > maxCap {
+			t.Fatalf("compressed PAX bomb size %d exceeded spool cap %d", len(raw), maxCap)
+		}
+
+		parent := t.TempDir()
+		staged, err := ioscap.StageInstallArchive(parent, ioscap.ArchiveFormatTarGz, bytes.NewReader(raw), maxCap)
+		if err == nil {
+			staged.Cleanup()
+			t.Fatal("StageInstallArchive unexpectedly accepted PAX gzip bomb")
+		}
+		if envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("code = %s, want invalid_input (%v)", envelope.As(err).Code, err)
+		}
+		if !strings.Contains(err.Error(), "uncompressed stream exceeds") {
+			t.Fatalf("err = %q, want Pass 1 uncompressed stream cap error", err.Error())
+		}
+		if ents, _ := os.ReadDir(parent); len(ents) != 0 {
+			t.Fatalf("failed staging left entries: %v", ents)
+		}
+	})
+
+	t.Run("zip_rejects_uint64_size_overflow_before_addition", func(t *testing.T) {
+		// Build a minimal valid IPA zip, then patch the central directory
+		// uncompressed size of big.bin to a value exceeding maxCap without
+		// overflowing int64 via pre-addition checks.
+		raw := buildZipBytes(t, []struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: "Payload/", mode: fs.ModeDir | 0o755},
+			{name: "Payload/Sample.app/", mode: fs.ModeDir | 0o755},
+			{name: "Payload/Sample.app/a.bin", mode: 0o644, body: []byte("aaaa")},
+			{name: "Payload/Sample.app/b.bin", mode: 0o644, body: []byte("bbbb")},
+		})
+		// Patch b.bin's central directory uncompressed size to 0xFFFFFFFF - 1
+		// (wait: keep < 0xFFFFFFFF so zip reader does not look for Zip64 extra,
+		// and > 1 MiB cap) to exercise uint64 cap guard cleanly.
+		patched := append([]byte(nil), raw...)
+		idx := bytes.LastIndex(patched, []byte("Payload/Sample.app/b.bin"))
+		if idx < 46 {
+			t.Fatalf("could not locate central directory header for b.bin")
+		}
+		cdHeader := idx - 46
+		if string(patched[cdHeader:cdHeader+4]) != "PK\x01\x02" {
+			t.Fatalf("unexpected central directory signature %x", patched[cdHeader:cdHeader+4])
+		}
+		binary.LittleEndian.PutUint32(patched[cdHeader+24:cdHeader+28], 0xFFFFFFFE)
+
+		parent := t.TempDir()
+		staged, err := ioscap.StageInstallArchive(parent, ioscap.ArchiveFormatIPA, bytes.NewReader(patched), 1<<20)
+		if err == nil {
+			staged.Cleanup()
+			t.Fatal("StageInstallArchive unexpectedly accepted oversized zip entry")
+		}
+		if envelope.As(err).Code != envelope.CodeInvalidInput {
+			t.Fatalf("code = %s, want invalid_input (%v)", envelope.As(err).Code, err)
+		}
+		if ents, _ := os.ReadDir(parent); len(ents) != 0 {
+			t.Fatalf("failed IPA staging left entries: %v", ents)
+		}
 	})
 }
