@@ -33,6 +33,8 @@ const (
 	defaultPathPrefix        = "/slot"
 	defaultRendezvousTimeout = 20 * time.Second
 	maxDataMessageBytes      = 512 * 1024
+	maxEarlyDataFrames       = 256
+	maxEarlyDataBytes        = 4 * 1024 * 1024
 	defaultMaxPendingRend    = 1024
 	defaultMaxActiveChannels = 512
 	defaultLendMaxWait       = 10 * time.Minute
@@ -149,11 +151,28 @@ type Server struct {
 	wg        sync.WaitGroup
 }
 
+type dataFrame struct {
+	msgType websocket.MessageType
+	raw     []byte
+}
+
 type pendingChannel struct {
 	hostWS   *websocket.Conn
 	callerWS *websocket.Conn
 	ready    chan struct{}
 	done     chan struct{}
+
+	spliceCtx     context.Context
+	spliceCancel  context.CancelFunc
+	firstReadDone chan struct{}
+	firstDir      string
+
+	// earlyMu serializes pre-pair early-frame buffering with the one-time
+	// flush-and-publish handoff when the second peer arrives.
+	earlyMu     sync.Mutex
+	earlyFrames []dataFrame
+	earlyBytes  int
+	peerWS      *websocket.Conn
 }
 
 // NewServer constructs a routing-only broker ready to serve via Handler() or
@@ -475,6 +494,15 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	pc, exists := s.pendingData[key]
+	if exists && pc.spliceCtx.Err() != nil {
+		// The first peer already disconnected before its handler evicted the
+		// entry; clear it under s.mu and close pc.done (mutually exclusive with
+		// pairing) so the retiring handler never blocks waiting on pc.done.
+		delete(s.pendingData, key)
+		s.noteChannel(leaseID, channel, ChannelPendingGone)
+		close(pc.done)
+		exists = false
+	}
 	if !exists {
 		if len(s.pendingData) >= s.cfg.MaxPendingRend {
 			s.mu.Unlock()
@@ -482,9 +510,18 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 			_ = ws.Close(websocket.StatusTryAgainLater, "broker pending rendezvous limit reached")
 			return
 		}
+		spliceCtx, spliceCancel := context.WithCancel(ctx)
+		firstDir := "c2h"
+		if role == relayproto.RoleHost {
+			firstDir = "h2c"
+		}
 		pc = &pendingChannel{
-			ready: make(chan struct{}),
-			done:  make(chan struct{}),
+			ready:         make(chan struct{}),
+			done:          make(chan struct{}),
+			spliceCtx:     spliceCtx,
+			spliceCancel:  spliceCancel,
+			firstReadDone: make(chan struct{}),
+			firstDir:      firstDir,
 		}
 		if role == relayproto.RoleHost {
 			pc.hostWS = ws
@@ -495,44 +532,67 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 		s.noteChannel(leaseID, channel, ChannelPending)
 		s.mu.Unlock()
 
+		// Single persistent reader for the first peer: detects TCP/WS close
+		// immediately while waiting in pendingData, buffers bounded early
+		// frames (matching deploy/cf-broker/src/data.ts), and seamlessly pumps
+		// frames once paired without cancelling ws.Read on a live socket.
+		go s.runFirstDataPeerReader(leaseID, channel, pc, ws)
+
+		evictPending := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.pendingData[key] == pc {
+				delete(s.pendingData, key)
+				s.noteChannel(leaseID, channel, ChannelPendingGone)
+				return true
+			}
+			return false
+		}
+
 		// First peer waits for its partner to arrive, bounded by RendezvousTimeout.
 		timer := time.NewTimer(s.cfg.RendezvousTimeout)
 		select {
 		case <-pc.ready:
 			timer.Stop()
-		case <-timer.C:
-			s.mu.Lock()
-			if s.pendingData[key] == pc {
-				delete(s.pendingData, key)
-				s.noteChannel(leaseID, channel, ChannelPendingGone)
+		case <-pc.firstReadDone:
+			timer.Stop()
+			if evictPending() {
+				pc.spliceCancel()
+				return
 			}
-			s.mu.Unlock()
-			_ = ws.Close(websocket.StatusNormalClosure, "rendezvous timed out")
-			return
+		case <-timer.C:
+			if evictPending() {
+				_ = ws.Close(websocket.StatusNormalClosure, "rendezvous timed out")
+				pc.spliceCancel()
+				_ = ws.CloseNow()
+				<-pc.firstReadDone
+				return
+			}
 		case <-s.closeCh:
 			timer.Stop()
-			s.mu.Lock()
-			if s.pendingData[key] == pc {
-				delete(s.pendingData, key)
-				s.noteChannel(leaseID, channel, ChannelPendingGone)
+			if evictPending() {
+				pc.spliceCancel()
+				_ = ws.CloseNow()
+				<-pc.firstReadDone
+				return
 			}
-			s.mu.Unlock()
-			return
 		case <-ctx.Done():
 			timer.Stop()
-			s.mu.Lock()
-			if s.pendingData[key] == pc {
-				delete(s.pendingData, key)
-				s.noteChannel(leaseID, channel, ChannelPendingGone)
+			if evictPending() {
+				pc.spliceCancel()
+				_ = ws.CloseNow()
+				<-pc.firstReadDone
+				return
 			}
-			s.mu.Unlock()
-			return
 		}
 		select {
 		case <-pc.done:
 		case <-s.closeCh:
 		case <-ctx.Done():
 		}
+		pc.spliceCancel()
+		_ = ws.CloseNow()
+		<-pc.firstReadDone
 		return
 	}
 
@@ -579,60 +639,110 @@ func (s *Server) handleDataWS(w http.ResponseWriter, r *http.Request) {
 	defer s.activeSplic.Add(-1)
 	defer close(pc.done)
 
-	var hostWS, callerWS *websocket.Conn
-	if role == relayproto.RoleHost {
-		hostWS, callerWS = ws, peerWS
-	} else {
-		callerWS, hostWS = ws, peerWS
+	secondDir := "h2c"
+	if role == relayproto.RoleCaller {
+		secondDir = "c2h"
 	}
-	s.spliceDataPair(leaseID, channel, hostWS, callerWS)
+	s.spliceDataWithFirstReader(ctx, leaseID, channel, pc, peerWS, ws, secondDir)
 }
 
-func (s *Server) spliceDataPair(leaseID, channel string, hostWS, callerWS *websocket.Conn) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func (s *Server) forwardDataFrame(ctx context.Context, leaseID, channel, dir string, dst *websocket.Conn, msgType websocket.MessageType, raw []byte) bool {
+	if s.partitioned.Load() {
+		return true
+	}
+	payload := raw
+	if s.cfg.Observer != nil {
+		out, drop := s.cfg.Observer.OnDataFrame(leaseID, channel, dir, raw)
+		if drop {
+			return true
+		}
+		if out != nil {
+			payload = out
+		}
+	}
+	return dst.Write(ctx, msgType, payload) == nil
+}
+
+func (s *Server) runFirstDataPeerReader(leaseID, channel string, pc *pendingChannel, ws *websocket.Conn) {
+	defer close(pc.firstReadDone)
+	defer pc.spliceCancel()
+	var dst *websocket.Conn
+	for {
+		msgType, raw, err := ws.Read(pc.spliceCtx)
+		if err != nil {
+			return
+		}
+		if dst == nil {
+			pc.earlyMu.Lock()
+			if pc.peerWS == nil {
+				if len(pc.earlyFrames) >= maxEarlyDataFrames || pc.earlyBytes+len(raw) > maxEarlyDataBytes {
+					pc.earlyMu.Unlock()
+					_ = ws.Close(websocket.StatusPolicyViolation, "too much data before the peer connected")
+					return
+				}
+				pc.earlyFrames = append(pc.earlyFrames, dataFrame{msgType: msgType, raw: raw})
+				pc.earlyBytes += len(raw)
+				pc.earlyMu.Unlock()
+				continue
+			}
+			dst = pc.peerWS
+			pc.earlyMu.Unlock()
+		}
+		if !s.forwardDataFrame(pc.spliceCtx, leaseID, channel, pc.firstDir, dst, msgType, raw) {
+			return
+		}
+	}
+}
+
+func (s *Server) spliceDataWithFirstReader(secondCtx context.Context, leaseID, channel string, pc *pendingChannel, firstWS, secondWS *websocket.Conn, secondDir string) {
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-s.closeCh:
-			cancel()
-		case <-ctx.Done():
+			pc.spliceCancel()
+		case <-secondCtx.Done():
+			pc.spliceCancel()
+		case <-pc.spliceCtx.Done():
 		}
 	}()
 
-	var wg sync.WaitGroup
-	pump := func(dir string, dst, src *websocket.Conn) {
-		defer wg.Done()
-		defer cancel()
-		for {
-			msgType, raw, err := src.Read(ctx)
-			if err != nil {
-				return
-			}
-			if s.partitioned.Load() {
-				continue
-			}
-			payload := raw
-			if s.cfg.Observer != nil {
-				out, drop := s.cfg.Observer.OnDataFrame(leaseID, channel, dir, raw)
-				if drop {
-					continue
-				}
-				if out != nil {
-					payload = out
-				}
-			}
-			if err := dst.Write(ctx, msgType, payload); err != nil {
-				return
+	// Flush any early frames buffered before pairing, then publish secondWS so
+	// the first peer's persistent reader pumps directly to secondWS in order.
+	for pc.spliceCtx.Err() == nil {
+		pc.earlyMu.Lock()
+		if len(pc.earlyFrames) == 0 {
+			pc.peerWS = secondWS
+			pc.earlyMu.Unlock()
+			break
+		}
+		batch := pc.earlyFrames
+		pc.earlyFrames = nil
+		pc.earlyBytes = 0
+		pc.earlyMu.Unlock()
+		for _, ef := range batch {
+			if !s.forwardDataFrame(pc.spliceCtx, leaseID, channel, pc.firstDir, secondWS, ef.msgType, ef.raw) {
+				pc.spliceCancel()
+				break
 			}
 		}
 	}
 
-	wg.Add(2)
-	go pump("c2h", hostWS, callerWS)
-	go pump("h2c", callerWS, hostWS)
+	if pc.spliceCtx.Err() == nil {
+		for {
+			msgType, raw, err := secondWS.Read(pc.spliceCtx)
+			if err != nil {
+				break
+			}
+			if !s.forwardDataFrame(pc.spliceCtx, leaseID, channel, secondDir, firstWS, msgType, raw) {
+				break
+			}
+		}
+	}
 
-	<-ctx.Done()
-	_ = hostWS.CloseNow()
-	_ = callerWS.CloseNow()
-	wg.Wait()
+	pc.spliceCancel()
+	_ = firstWS.CloseNow()
+	_ = secondWS.CloseNow()
+	<-pc.firstReadDone
+	<-watchDone
 }
