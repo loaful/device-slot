@@ -144,6 +144,36 @@ func TestBorrowClaimRefusesBeforeAnyIO(t *testing.T) {
 	}
 }
 
+// TestBorrowClaimRecordingDialerSeesTheClaimDial is the positive control
+// for TestBorrowClaimRefusesBeforeAnyIO: a trusted, unexpired link does
+// reach the injected dialer, so "zero dials" there means no dial, not a
+// client that sits off the claim's dial path.
+func TestBorrowClaimRecordingDialerSeesTheClaimDial(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	trusted := "https://relay.example.com/slot"
+	link := mintClaimURL(t, trusted, lend.OfferTerms{Rights: lend.RightsInfo, Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindEmulator, TTL: 15 * time.Minute}, 5*time.Minute, now)
+	stateDir := t.TempDir()
+	if _, err := lend.SaveConfig(stateDir, lend.Config{Version: 1, Brokers: []string{trusted}}); err != nil {
+		t.Fatal(err)
+	}
+	dialer := &recordingDialer{}
+	var out bytes.Buffer
+	code := Execute(Build(), Process{
+		Argv0:            "device-slot",
+		Args:             []string{"--json", "borrow", "claim", "--hold"},
+		Getenv:           func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}[k] },
+		Home:             t.TempDir(),
+		Cwd:              t.TempDir(),
+		Now:              func() time.Time { return now },
+		Streams:          envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: io.Discard},
+		Mac:              &recordingMac{},
+		BrokerHTTPClient: dialer.client(),
+	})
+	if code == 0 || len(dialer.addrs) == 0 || dialer.addrs[0] != "relay.example.com:443" {
+		t.Fatalf("exit %d, dials %v: %s", code, dialer.addrs, out.String())
+	}
+}
+
 // TestBorrowClaimEndToEnd witnesses the Offer-to-Claim flow on the real
 // binary with a loopback broker and fakes: `lend offer` on the Provider,
 // `borrow claim --hold` on the Caller with the link piped on stdin, the

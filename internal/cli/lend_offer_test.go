@@ -571,9 +571,21 @@ func TestLendOfferFailedStdoutLeavesNothing(t *testing.T) {
 	if hist[0].Cause != lend.CauseOfferUnserved || hist[0].Detail != "not_published" {
 		t.Fatalf("history = %+v", hist)
 	}
-	if out, _ := exec.Command("pgrep", "-f", s.stateDir).Output(); len(bytes.TrimSpace(out)) > 0 {
-		t.Fatalf("a worker outlived the failed publish: %s", out)
+	waitFor(t, 5*time.Second, func() bool { return len(liveDetachedWorkers(t, s.deviceSlot)) == 0 })
+}
+
+// liveDetachedWorkers lists the PIDs of detached workers running this test
+// binary's device-slot build. The build dir is unique to this test process
+// and the package's tests run one at a time, so a test that already stopped
+// its own workers sees only what it leaked.
+func liveDetachedWorkers(t *testing.T, deviceSlot string) []string {
+	t.Helper()
+	exe, err := filepath.EvalSymlinks(deviceSlot)
+	if err != nil {
+		t.Fatal(err)
 	}
+	out, _ := exec.Command("pgrep", "-f", exe+" "+detachWorkerArg).Output()
+	return strings.Fields(string(out))
 }
 
 func historyOf(t *testing.T, s *offerSandbox) []lend.HistoryEntry {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,9 @@ func TestScreenServeDetachWithUI(t *testing.T) {
 		t.Fatalf("lease = %+v (ok %v)", rec, ok)
 	}
 	worker := *rec.PID
+	if got := liveDetachedWorkers(t, s.deviceSlot); len(got) != 1 || got[0] != strconv.Itoa(worker) {
+		t.Fatalf("liveDetachedWorkers = %v, want [%d]", got, worker)
+	}
 	if _, err := os.Stat(d["socket"].(string)); err != nil {
 		t.Fatalf("screen.sock: %v", err)
 	}
@@ -342,5 +346,77 @@ func TestScreenServeForegroundEnvelopeUnchanged(t *testing.T) {
 	_ = cmd.Wait()
 	if c := s.call(t, "--json", "screen", "serve", "--serial", "emulator-5554", "--no-open"); c.code != 2 {
 		t.Fatalf("--no-open without --ui = %d %s", c.code, c.stdout)
+	}
+}
+
+// TestScreenServeDetachUIReleaseAndUnpublished: the UI's Release button ends
+// a detached worker and its lease (keeping the fence), and a launcher whose
+// stdout is closed leaves no lease and no worker behind.
+func TestScreenServeDetachUIReleaseAndUnpublished(t *testing.T) {
+	s := newScreenDetachSandbox(t)
+	d := offerData(t, s.call(t, "--json", "screen", "serve", "--serial", "emulator-5554", "--ui", "--no-open", "--detach"))
+	rec, ok := s.lease(t, "emulator-5554")
+	if !ok || rec.PID == nil {
+		t.Fatalf("lease = %+v", rec)
+	}
+	worker := *rec.PID
+	fenceBefore, _ := store.ReadFence(s.stateDir, "emulator-5554")
+	launchURL := d["screen_ui_url"].(string)
+	idx := strings.Index(launchURL, "/#boot=")
+	origin := launchURL[:idx]
+	client := &http.Client{Timeout: 15 * time.Second}
+	sreq, _ := http.NewRequest(http.MethodPost, origin+"/api/session", strings.NewReader(`{"boot":"`+launchURL[idx+len("/#boot="):]+`"}`))
+	sreq.Header.Set("Origin", origin)
+	sreq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sreq.Header.Set("Content-Type", "application/json")
+	sresp, err := client.Do(sreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(sresp.Body).Decode(&sess)
+	sresp.Body.Close()
+	rreq, _ := http.NewRequest(http.MethodPost, origin+"/api/release", strings.NewReader(`{}`))
+	rreq.Header.Set("Origin", origin)
+	rreq.Header.Set("Sec-Fetch-Site", "same-origin")
+	rreq.Header.Set("Content-Type", "application/json")
+	rreq.Header.Set(screenui.HeaderSessionToken, sess.Token)
+	rresp, err := client.Do(rreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st screenui.StateView
+	_ = json.NewDecoder(rresp.Body).Decode(&st)
+	rresp.Body.Close()
+	if rresp.StatusCode != http.StatusOK || !st.Released {
+		t.Fatalf("POST /api/release = %d %+v", rresp.StatusCode, st)
+	}
+	waitFor(t, 5*time.Second, func() bool { return !pidAlive(worker) })
+	if _, ok := s.lease(t, "emulator-5554"); ok {
+		t.Fatal("lease survived the UI release")
+	}
+	if fenceAfter, _ := store.ReadFence(s.stateDir, "emulator-5554"); fenceAfter < fenceBefore {
+		t.Fatalf("fence went back: %d -> %d", fenceBefore, fenceAfter)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	cmd := exec.Command(s.deviceSlot, "--json", "screen", "serve", "--serial", "emulator-5554", "--detach")
+	cmd.Env = s.callEnv()
+	cmd.Stdout = w
+	runErr := cmd.Run()
+	_ = w.Close()
+	if runErr == nil {
+		t.Fatal("the launcher reported success with a closed stdout")
+	}
+	waitFor(t, 5*time.Second, func() bool { _, ok := s.lease(t, "emulator-5554"); return !ok })
+	waitFor(t, 5*time.Second, func() bool { return len(liveDetachedWorkers(t, s.deviceSlot)) == 0 })
+	if fenceAfter, _ := store.ReadFence(s.stateDir, "emulator-5554"); fenceAfter <= fenceBefore {
+		t.Fatalf("the unpublished serve never took a new fence: %d -> %d", fenceBefore, fenceAfter)
 	}
 }
