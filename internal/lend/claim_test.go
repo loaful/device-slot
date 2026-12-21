@@ -118,8 +118,8 @@ func TestClaimOfferRoundTripAndSecretHygiene(t *testing.T) {
 	}
 	seedB64 := base64.RawURLEncoding.EncodeToString(sec.Offer.ClaimSeed)
 	for _, s := range []string{fmt.Sprint(sec), fmt.Sprintf("%#v", sec), fmt.Sprintf("%v", *sec), fmt.Sprint(o), fmt.Sprintf("%#v", o)} {
-		if strings.Contains(s, seedB64) || strings.Contains(s, fmt.Sprint(sec.Offer.ClaimSeed)) {
-			t.Fatalf("formatted secret leaks the seed: %s", s)
+		if strings.Contains(s, seedB64) || strings.Contains(s, fmt.Sprint(sec.Offer.ClaimSeed)) || strings.Contains(s, sec.Offer.RID) {
+			t.Fatalf("formatted secret leaks the seed or the rid: %s", s)
 		}
 	}
 	if _, err := json.Marshal(sec); err == nil {

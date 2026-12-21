@@ -69,13 +69,13 @@ type ClaimOffer struct {
 	TTLSec        int
 }
 
-// String redacts ClaimSeed.
+// String redacts the bearer parts, RID and ClaimSeed.
 func (o ClaimOffer) String() string {
-	return fmt.Sprintf("ClaimOffer{rid=%s broker=%s offer=%s exp=%d rights=%s platform=%s kind=%s}",
-		o.RID, o.BrokerURL, tunnel.KeyFingerprint(o.OfferPub), o.ExpiresAtUnix, o.Rights, o.Platform, o.DeviceKind)
+	return fmt.Sprintf("ClaimOffer{broker=%s offer=%s exp=%d rights=%s platform=%s kind=%s}",
+		o.BrokerURL, tunnel.KeyFingerprint(o.OfferPub), o.ExpiresAtUnix, o.Rights, o.Platform, o.DeviceKind)
 }
 
-// GoString prevents %#v from leaking ClaimSeed.
+// GoString prevents %#v from leaking RID and ClaimSeed.
 func (o ClaimOffer) GoString() string { return o.String() }
 
 // MarshalJSON refuses serialization so ClaimSeed cannot reach disk or logs.
