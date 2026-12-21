@@ -1267,10 +1267,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
 				pcfg := screen.RemoteProxyConfig{
-					Session:             iosRemoteSess,
-					ExplicitSocketPath:  filepath.Join(leaseDir, "screen.sock"),
-					Now:                 env.Now,
-					LinkPath:            func() string { return string(callerTr.Path()) },
+					Session:            iosRemoteSess,
+					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
+					Now:                env.Now,
+					LinkPath:           func() string { return string(callerTr.Path()) },
+					CarrierRTT: func() time.Duration {
+						return time.Duration(lend.LinkStatusOf(callerTr.Telemetry()).RTTMs) * time.Millisecond
+					},
 					InitialHelloTimeout: iosHelloTimeout,
 				}
 				if requireScreen {
@@ -1308,6 +1311,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 					Session:            adbRemoteSess,
 					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
 					Now:                env.Now,
+					CarrierRTT: func() time.Duration {
+						return time.Duration(lend.LinkStatusOf(callerTr.Telemetry()).RTTMs) * time.Millisecond
+					},
 				})
 				return serr
 			}
@@ -1324,6 +1330,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 			StateDir: sockRoot,
 			LeaseID:  tk.LeaseID,
 			Now:      env.Now,
+			CarrierRTT: func() time.Duration {
+				return time.Duration(lend.LinkStatusOf(callerTr.Telemetry()).RTTMs) * time.Millisecond
+			},
 		})
 	}
 	if err != nil {
@@ -1348,6 +1357,13 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		bootPhaseMu.Unlock()
 		if phase != "" && phase != screen.BootPhaseReady {
 			proxy.SendBootPhase(phase)
+		}
+		if ui && tk.Platform != tunnel.PlatformIOS {
+			go func() {
+				rctx, rcancel := context.WithTimeout(ensureCtx, tunnel.DefaultRelayDialTimeout)
+				defer rcancel()
+				_ = proxy.EnsureReady(rctx)
+			}()
 		}
 		if tk.Platform == tunnel.PlatformIOS && requireScreen && hold {
 			// Proactively observe required-screen readiness across startup and

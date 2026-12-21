@@ -161,6 +161,12 @@ func NewHostScreenHandler(cfg HostScreenHandlerConfig) tunnel.ScreenHostHandler 
 	}
 }
 
+type pumpVidItem struct {
+	raw []byte
+	sub *Subscriber
+	seq uint64
+}
+
 type hostLanePump struct {
 	sess       *Session
 	lane       *tunnel.ScreenLane
@@ -172,7 +178,7 @@ type hostLanePump struct {
 	endCode    envelope.Code
 	budgetHit  atomic.Bool
 	hiCh       chan []byte
-	vidCh      chan []byte
+	vidCh      chan pumpVidItem
 	inputAckCh chan []byte
 	initEpoch  uint32
 	streamGen  uint64
@@ -246,13 +252,15 @@ func writePumpChecked(p *hostLanePump, ec tunnel.ScreenConn, raw []byte) bool {
 func runPumpVideoWriter(p *hostLanePump, wg *sync.WaitGroup) {
 	defer wg.Done()
 	for {
-		var raw []byte
+		var item pumpVidItem
 		select {
-		case raw = <-p.hiCh:
+		case raw := <-p.hiCh:
+			item = pumpVidItem{raw: raw}
 		default:
 			select {
-			case raw = <-p.hiCh:
-			case raw = <-p.vidCh:
+			case raw := <-p.hiCh:
+				item = pumpVidItem{raw: raw}
+			case item = <-p.vidCh:
 				// Drain every pending hiCh ack BEFORE writing raw from vidCh.
 				for {
 					select {
@@ -269,7 +277,10 @@ func runPumpVideoWriter(p *hostLanePump, wg *sync.WaitGroup) {
 			}
 		}
 	writeOne:
-		if !writePumpChecked(p, p.lane.Video, raw) {
+		if item.sub != nil && item.seq > 0 {
+			item.sub.credits.NoteWireSend(item.seq, time.Now())
+		}
+		if !writePumpChecked(p, p.lane.Video, item.raw) {
 			return
 		}
 	}
@@ -309,8 +320,13 @@ func pumpSubEvents(p *hostLanePump, sub *Subscriber, shot bool, nonce uint64) {
 		case ev.video != nil:
 			lastSeq = ev.video.Seq
 			if raw, err := encodeVideoRecordBytes(*ev.video); err == nil {
+				item := pumpVidItem{raw: raw}
+				if !shot {
+					item.sub = sub
+					item.seq = ev.video.Seq
+				}
 				select {
-				case p.vidCh <- raw:
+				case p.vidCh <- item:
 				case <-p.ctx.Done():
 					return
 				}
@@ -318,13 +334,18 @@ func pumpSubEvents(p *hostLanePump, sub *Subscriber, shot bool, nonce uint64) {
 		case ev.end != nil:
 			if shot {
 				// Queue onto vidCh so shot completion stays strictly AFTER shot video frames.
-				sendPumpJSON(p, p.vidCh, RecordAck, AckMessage{
+				if raw, err := encodeJSONRecordBytes(RecordAck, AckMessage{
 					OK:        ev.end.Code == "" || ev.end.Code == "ok",
 					Code:      ev.end.Code,
 					Message:   ev.end.Message,
 					Seq:       lastSeq,
 					EchoNonce: nonce,
-				})
+				}); err == nil {
+					select {
+					case p.vidCh <- pumpVidItem{raw: raw}:
+					case <-p.ctx.Done():
+					}
+				}
 			} else if !p.budgetHit.Load() {
 				sendPumpJSON(p, p.hiCh, RecordEnd, *ev.end)
 			}
@@ -446,7 +467,7 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		cancel:    laneCancel,
 		endCode:   envelope.CodeLeaseExpired,
 		hiCh:      make(chan []byte, 128),
-		vidCh:     make(chan []byte, 2),
+		vidCh:     make(chan pumpVidItem, 2),
 		initEpoch: initHello.Epoch,
 		streamGen: sess.StreamGen(),
 		reattach:  reattach,

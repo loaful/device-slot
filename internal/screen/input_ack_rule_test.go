@@ -151,9 +151,10 @@ func TestProxyInputQueueRelayPacesMovesAndKeepsOrder(t *testing.T) {
 		t.Fatalf("a move was released after %v, want >= %v (<= 20 Hz)", d, proxyRelayContinuousGap)
 	}
 
-	// A move held for pacing, then an UP behind it: the UP waits for the
-	// move's slot (the 20 Hz cap is hard, codex-02 S3) and is not paced
-	// itself.
+	// A move held for pacing, then an UP behind it: borrowing at most 1 slot of
+	// burst debt flushes both in 0 ms (docs/screen-wire.md §4.4), while an
+	// immediate second move+DOWN behind that borrowed debt still waits one
+	// 50 ms slot so continuous rate stays <= 20 Hz (spec §14).
 	_ = q.push(ctx, move(2, 20))
 	_ = q.push(ctx, proxyItem{kind: proxyItemInput, origID: 3, gen: 1, in: InputMessage{Op: "touch", Action: "up", PointerID: 1, Epoch: 1}})
 	start = time.Now()
@@ -162,8 +163,19 @@ func TestProxyInputQueueRelayPacesMovesAndKeepsOrder(t *testing.T) {
 	if a.origID != 2 || b.origID != 3 {
 		t.Fatalf("order = %d, %d; want 2, 3", a.origID, b.origID)
 	}
-	if d := time.Since(start); d < proxyRelayContinuousGap-5*time.Millisecond || d > proxyRelayContinuousGap+30*time.Millisecond {
-		t.Fatalf("move then UP took %v, want one %v slot", d, proxyRelayContinuousGap)
+	if d := time.Since(start); d > 20*time.Millisecond {
+		t.Fatalf("move then UP waited %v, want immediate 0 ms flush via 1 borrowed slot", d)
+	}
+	_ = q.push(ctx, move(20, 25))
+	_ = q.push(ctx, proxyItem{kind: proxyItemInput, origID: 21, gen: 1, in: InputMessage{Op: "touch", Action: "down", PointerID: 1, Epoch: 1}})
+	start = time.Now()
+	a2, _ := q.popPaced(ctx, pacer, time.Now)
+	b2, _ := q.popPaced(ctx, pacer, time.Now)
+	if a2.origID != 20 || b2.origID != 21 {
+		t.Fatalf("order = %d, %d; want 20, 21", a2.origID, b2.origID)
+	}
+	if d := time.Since(start); d < proxyRelayContinuousGap-5*time.Millisecond {
+		t.Fatalf("second consecutive move+discrete under active debt waited %v, want >= %v", d, proxyRelayContinuousGap)
 	}
 
 	// Moves pushed while one is held coalesce: only the newest is sent.
@@ -182,11 +194,11 @@ func TestProxyInputQueueRelayPacesMovesAndKeepsOrder(t *testing.T) {
 	}
 }
 
-// Spec §14, codex-02 S3 round 2: a discrete event or an echo queued behind
-// continuous input never releases it early. Moves of two pointers then an
-// echo go out 50 ms apart and the echo after them; a pointer's later move
-// supersedes its pending one across another pointer's move, so the work
-// ahead of a discrete event stays one move per pointer.
+// Spec §14, codex-02 S3 round 2 + §4.4 1-slot burst debt: early-release behind
+// a discrete event or echo may borrow at most 1 slot of burst debt. From idle,
+// pointer 2's move takes the unborrowed slot and pointer 1's move borrows the
+// single allowed debt slot so echo+UP flush without delay, while further moves
+// ahead of discrete/echo events wait >= 50 ms per slot.
 func TestProxyRelayPacingIsHardBehindDiscreteAndEcho(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -196,14 +208,24 @@ func TestProxyRelayPacingIsHardBehindDiscreteAndEcho(t *testing.T) {
 	q := newProxyInputQueue()
 	var claims []time.Time
 	pacer := &proxyPacer{onClaim: func(at time.Time) { claims = append(claims, at) }}
-	for _, it := range []proxyItem{move(1, 1), move(2, 2), move(3, 1), {kind: proxyItemEcho, origID: 4, gen: 1}, {kind: proxyItemInput, origID: 5, gen: 1, in: InputMessage{Op: "touch", Action: "up", PointerID: 1, Epoch: 1}}} {
+	for _, it := range []proxyItem{
+		move(1, 1),
+		move(2, 2),
+		move(3, 1),
+		{kind: proxyItemEcho, origID: 4, gen: 1},
+		{kind: proxyItemInput, origID: 5, gen: 1, in: InputMessage{Op: "touch", Action: "up", PointerID: 1, Epoch: 1}},
+		move(6, 2),
+		move(7, 3),
+		{kind: proxyItemEcho, origID: 8, gen: 1},
+	} {
 		if err := q.push(ctx, it); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var sent []uint64
-	var echoAt time.Time
-	for len(sent) < 4 {
+	var firstEchoAt, secondEchoAt time.Time
+	start := time.Now()
+	for len(sent) < 7 {
 		it, ok := q.popPaced(ctx, pacer, time.Now)
 		if !ok {
 			t.Fatal("queue ended")
@@ -215,22 +237,130 @@ func TestProxyRelayPacingIsHardBehindDiscreteAndEcho(t *testing.T) {
 			continue
 		}
 		if it.kind == proxyItemEcho {
-			echoAt = time.Now()
+			if it.origID == 4 {
+				firstEchoAt = time.Now()
+			} else {
+				secondEchoAt = time.Now()
+			}
 		}
 		sent = append(sent, it.origID)
 	}
-	if !slices.Equal(sent, []uint64{2, 3, 4, 5}) {
-		t.Fatalf("sent %v, want [2 3 4 5] (pointer 1's move 1 superseded by 3)", sent)
+	if !slices.Equal(sent, []uint64{2, 3, 4, 5, 6, 7, 8}) {
+		t.Fatalf("sent %v, want [2 3 4 5 6 7 8] (pointer 1's move 1 superseded by 3)", sent)
 	}
-	if len(claims) != 2 {
-		t.Fatalf("%d continuous slots, want 2", len(claims))
+	if len(claims) != 4 {
+		t.Fatalf("%d continuous slots, want 4", len(claims))
+	}
+	if d := firstEchoAt.Sub(start); d > 20*time.Millisecond {
+		t.Fatalf("first echo+UP waited %v, want immediate 0 ms flush via 1 borrowed slot", d)
+	}
+	if firstEchoAt.Before(claims[1]) {
+		t.Fatal("first echo went out before the move ahead of it")
 	}
 	const tol = 5 * time.Millisecond
-	if g := claims[1].Sub(claims[0]); g < proxyRelayContinuousGap-tol {
-		t.Fatalf("two moves ahead of an echo went out %v apart, want >= %v", g, proxyRelayContinuousGap)
+	if g := claims[2].Sub(claims[1]); g < proxyRelayContinuousGap-tol {
+		t.Fatalf("moves 3 and 6 ahead of echo went out %v apart after 1-slot debt exhausted, want >= %v", g, proxyRelayContinuousGap)
 	}
-	if echoAt.Before(claims[1]) {
-		t.Fatal("the echo went out before the move ahead of it")
+	if g := claims[3].Sub(claims[2]); g < proxyRelayContinuousGap-tol {
+		t.Fatalf("moves 6 and 7 ahead of echo went out %v apart under active debt, want >= %v", g, proxyRelayContinuousGap)
+	}
+	if secondEchoAt.Before(claims[3]) {
+		t.Fatal("second echo went out before the move ahead of it")
+	}
+}
+
+func TestProxyRelayZeroDelayDiscreteFlushAndBoundedBurstLoop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	move := func(id uint64, ptr int64, x int32) proxyItem {
+		return proxyItem{kind: proxyItemInput, origID: id, gen: 1, in: InputMessage{Op: "touch", Action: "move", PointerID: ptr, X: x, Epoch: 1}}
+	}
+	up := func(id uint64, ptr int64) proxyItem {
+		return proxyItem{kind: proxyItemInput, origID: id, gen: 1, in: InputMessage{Op: "touch", Action: "up", PointerID: ptr, Epoch: 1}}
+	}
+	down := func(id uint64, ptr int64) proxyItem {
+		return proxyItem{kind: proxyItemInput, origID: id, gen: 1, in: InputMessage{Op: "touch", Action: "down", PointerID: ptr, Epoch: 1}}
+	}
+
+	// 1. A move already blocked on popPaced's 50 ms timer wakes and flushes in
+	//    0 ms as soon as a discrete touch UP arrives behind it.
+	q := newProxyInputQueue()
+	pacer := &proxyPacer{last: time.Now()}
+	_ = q.push(ctx, move(1, 1, 10))
+	flushed := make(chan time.Duration, 1)
+	var upPushedAt time.Time
+	go func() {
+		a, okA := q.popPaced(ctx, pacer, time.Now)
+		b, okB := q.popPaced(ctx, pacer, time.Now)
+		if okA && okB && a.origID == 1 && b.origID == 2 {
+			flushed <- time.Since(upPushedAt)
+		}
+	}()
+	time.Sleep(10 * time.Millisecond) // move 1 is mid-wait (~40 ms left on timer)
+	upPushedAt = time.Now()
+	_ = q.push(ctx, up(2, 1))
+	select {
+	case d := <-flushed:
+		if d > 15*time.Millisecond {
+			t.Fatalf("discrete UP behind sleeping move waited %v, want ~0 ms wake+flush", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sleeping move + UP flush")
+	}
+
+	// 2. Coalesced move tombstones across two pointers are NOT urgent and must
+	//    not trigger early-release.
+	q2 := newProxyInputQueue()
+	pacer2 := &proxyPacer{last: time.Now()}
+	_ = q2.push(ctx, move(10, 2, 10))
+	_ = q2.push(ctx, move(11, 1, 20))
+	_ = q2.push(ctx, move(12, 1, 30)) // turns item 11 into proxyItemCoalesced behind item 10
+	tCoalesce := time.Now()
+	first, ok := q2.popPaced(ctx, pacer2, time.Now)
+	if !ok || first.origID != 10 {
+		t.Fatalf("popPaced = %+v %t, want move 10", first, ok)
+	}
+	if d := time.Since(tCoalesce); d < proxyRelayContinuousGap-5*time.Millisecond {
+		t.Fatalf("coalesced tombstone falsely released move early after %v, want >= %v", d, proxyRelayContinuousGap)
+	}
+
+	// 3. Pathological rapid move/up/down loop: 22 continuous moves interspersed
+	//    with discrete events still obey <= 20 Hz after the single borrowed slot.
+	qLoop := newProxyInputQueue()
+	var claims []time.Time
+	loopPacer := &proxyPacer{onClaim: func(at time.Time) { claims = append(claims, at) }}
+	const pairs = 22
+	var id uint64
+	for i := 0; i < pairs; i++ {
+		id++
+		_ = qLoop.push(ctx, down(id, 1))
+		id++
+		_ = qLoop.push(ctx, move(id, 1, int32(i)))
+		id++
+		_ = qLoop.push(ctx, up(id, 1))
+	}
+	qLoop.close()
+	loopStart := time.Now()
+	for {
+		if _, ok := qLoop.popPaced(ctx, loopPacer, time.Now); !ok {
+			break
+		}
+	}
+	elapsed := time.Since(loopStart)
+	if len(claims) != pairs {
+		t.Fatalf("claimed %d continuous slots, want %d", len(claims), pairs)
+	}
+	// Slot 0 is free from idle, slot 1 borrows 1 slot, slots 2..21 (20 intervals)
+	// must each wait 50 ms => >= 20 * 50ms = 1.0s.
+	const tol = 5 * time.Millisecond
+	wantMin := time.Duration(pairs-2)*proxyRelayContinuousGap - 2*tol
+	if elapsed < wantMin {
+		t.Fatalf("%d rapid move/up loops finished in %v (%.1f Hz), want >= %v (<= 20 Hz)", pairs, elapsed, float64(pairs)/elapsed.Seconds(), wantMin)
+	}
+	for i := 2; i < len(claims); i++ {
+		if g := claims[i].Sub(claims[i-1]); g < proxyRelayContinuousGap-tol {
+			t.Fatalf("burst loop claims[%d]-claims[%d] = %v, want >= %v", i, i-1, g, proxyRelayContinuousGap)
+		}
 	}
 }
 

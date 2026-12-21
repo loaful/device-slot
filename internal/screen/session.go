@@ -282,9 +282,15 @@ func (sub *Subscriber) evictBeforeLastKeyLocked() bool {
 	return true
 }
 
-// UpdateRTT updates this subscriber's RTT-sized credit window.
+// UpdateRTT updates this subscriber's RTT-sized credit window and wakes any
+// writer waiting for credit room.
 func (sub *Subscriber) UpdateRTT(rtt time.Duration) int {
-	return sub.credits.UpdateRTT(rtt)
+	win := sub.credits.UpdateRTT(rtt)
+	select {
+	case sub.notify <- struct{}{}:
+	default:
+	}
+	return win
 }
 
 // DroppedFrames returns the number of frames dropped due to credit/queue pressure.
@@ -526,7 +532,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 
 	// Step 4: launch host-built shell: wrapper holding stdin open.
-	wrapperCmd, err := BuildLaunchWrapperCommand(jarPath, scidHex, enc)
+	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jarPath, scidHex, enc)
 	if err != nil {
 		return abortCleanup(err)
 	}

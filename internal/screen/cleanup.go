@@ -75,13 +75,19 @@ func matchProcSnippet(procRoot, jarPath, scidHex string) string {
 // stdin EOF kills ONLY the exact app_process matching (scidHex, jarPath) and
 // unlinks ONLY the exact jarPath (v0.5.0 spec §3.2 step 4).
 func BuildLaunchWrapperCommand(jarPath, scidHex string, enc EncoderOptions) (string, error) {
+	return BuildLaunchWrapperCommandForPath(PathDirect, jarPath, scidHex, enc)
+}
+
+// BuildLaunchWrapperCommandForPath builds the host-owned POSIX shell wrapper
+// using path's periodic H.264 IDR interval.
+func BuildLaunchWrapperCommandForPath(path PathClass, jarPath, scidHex string, enc EncoderOptions) (string, error) {
 	if err := ValidateJarPath(jarPath); err != nil {
 		return "", err
 	}
 	if _, err := adbproto.ParseScrcpySCID(scidHex); err != nil {
 		return "", envelope.New(envelope.CodeInvalidInput, "%v", err)
 	}
-	args := FormatFixedServerArgs(scidHex, enc)
+	args := FormatFixedServerArgsForPath(path, scidHex, enc)
 	matchFn := matchProcSnippet("/proc", jarPath, scidHex)
 	cmd := fmt.Sprintf(
 		"%s"+

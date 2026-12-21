@@ -105,10 +105,38 @@ func ResolveEncoderOptions(path PathClass, req EncoderOptions) (EncoderOptions, 
 	return out, nil
 }
 
+const (
+	// DirectIFrameIntervalSec is the periodic H.264 IDR interval on direct paths.
+	DirectIFrameIntervalSec = 4
+	// RelayIFrameIntervalSec widens periodic H.264 IDRs on reliable relay and
+	// relay-capped TURN paths so 1 Mbps links avoid 4 s keyframe serialization
+	// stalls while RESET_VIDEO serves immediate on-demand IDRs on subscribe or
+	// queue overflow.
+	RelayIFrameIntervalSec = 60
+)
+
+// IFrameIntervalForPath returns the host-enforced H.264 periodic IDR interval
+// in seconds for path. Only explicit PathDirect uses the 4 s interval;
+// PathRelay, PathTurnUDP, and unknown paths fail safe to the 60 s relay
+// interval, matching DefaultsForPath.
+func IFrameIntervalForPath(path PathClass) int {
+	if path == PathDirect {
+		return DirectIFrameIntervalSec
+	}
+	return RelayIFrameIntervalSec
+}
+
 // FixedServerArgs returns the exact host-controlled scrcpy-server v5.0.1
-// argument list per spec §3.2 step 1. Caller input never chooses server flags;
-// only clamped max_size, max_fps, and video_bit_rate vary.
+// argument list per spec §3.2 step 1 (direct-path IDR cadence). Caller input
+// never chooses server flags; only clamped max_size, max_fps, and
+// video_bit_rate vary.
 func FixedServerArgs(scidHex string, enc EncoderOptions) []string {
+	return FixedServerArgsForPath(PathDirect, scidHex, enc)
+}
+
+// FixedServerArgsForPath returns the host-controlled scrcpy-server v5.0.1
+// argument list using path's periodic H.264 IDR interval.
+func FixedServerArgsForPath(path PathClass, scidHex string, enc EncoderOptions) []string {
 	return []string{
 		ScrcpyVersion,
 		"scid=" + scidHex,
@@ -127,7 +155,7 @@ func FixedServerArgs(scidHex string, enc EncoderOptions) []string {
 		"send_dummy_byte=true",
 		"send_stream_meta=true",
 		"video_codec=h264",
-		"video_codec_options=i-frame-interval:int=4",
+		fmt.Sprintf("video_codec_options=i-frame-interval:int=%d", IFrameIntervalForPath(path)),
 		fmt.Sprintf("max_size=%d", enc.MaxSize),
 		fmt.Sprintf("max_fps=%d", enc.MaxFPS),
 		fmt.Sprintf("video_bit_rate=%d", enc.VideoBitRate),
@@ -138,4 +166,10 @@ func FixedServerArgs(scidHex string, enc EncoderOptions) []string {
 // string; every token is strictly host-generated alphanumeric/punctuation.
 func FormatFixedServerArgs(scidHex string, enc EncoderOptions) string {
 	return strings.Join(FixedServerArgs(scidHex, enc), " ")
+}
+
+// FormatFixedServerArgsForPath joins FixedServerArgsForPath into a
+// space-delimited argument string.
+func FormatFixedServerArgsForPath(path PathClass, scidHex string, enc EncoderOptions) string {
+	return strings.Join(FixedServerArgsForPath(path, scidHex, enc), " ")
 }
