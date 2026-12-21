@@ -4,16 +4,16 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/signal"
+	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/screenui"
+	"github.com/loaful/device-slot/internal/slot"
+	"github.com/loaful/device-slot/internal/store"
 )
 
 // screenUISocketPoll is how often `screen ui` checks that its screen.sock
@@ -23,20 +23,31 @@ const screenUISocketPoll = 500 * time.Millisecond
 func screenUIVerb(program string) *registry.Verb {
 	return &registry.Verb{
 		Path:     []string{"screen", "ui"},
-		Summary:  "open an embedded loopback WebUI to watch and control a screen.sock in the browser",
+		Summary:  "open an embedded loopback WebUI to watch and control a local Android device in one command or attach to an existing screen.sock",
 		Mutating: true,
 		Flags: screenClientFlags(
 			registry.Flag{Name: "no-open", Kind: registry.FlagBool, Help: "print the single-use launch URL instead of opening the default browser"},
-			registry.Flag{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "lease owner identifier for the page's release button (default: the same owner resolution as release)"},
+			registry.Flag{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "lease owner identifier for one-command local launch or attach-mode release authorization"},
+			registry.Flag{Name: "phone", Kind: registry.FlagBool, Help: "one-command local launch: select Android phone role slot"},
+			registry.Flag{Name: "fold", Kind: registry.FlagBool, Help: "one-command local launch: select Android fold role slot"},
+			registry.Flag{Name: "emulator", Kind: registry.FlagBool, Help: "one-command local launch: select Android emulator slot"},
+			registry.Flag{Name: "physical", Kind: registry.FlagBool, Help: "one-command local launch: select physical Android slot"},
+			registry.Flag{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "one-command local launch: lease TTL (1s..4h)"},
+			registry.Flag{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "one-command local launch: bounded wait for a free slot"},
+			registry.Flag{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "one-command local launch: rights (view, interact, or debug)"},
+			registry.Flag{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "one-command local launch: max video dimension (<= 1920)"},
+			registry.Flag{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "one-command local launch: max video FPS (<= 60)"},
+			registry.Flag{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "one-command local launch: video bit rate bps (<= 8000000)"},
 		),
 		Guardrails: []string{
 			"binds only tcp4 127.0.0.1:0 for this process; a single-use #boot= fragment (never in argv) becomes an in-memory session token",
 			"exact Host/Origin on every request and WebSocket upgrade; no cookies or CORS; CSP frame-ancestors 'none'",
 			"view-rights sessions are read-only: the bridge refuses every input record and the page shows no controls",
-			"the page shows a lease countdown and a release button only for a lease proven to serve this socket (local lease of the same owner, or this caller's borrow --hold)",
-			"runs until Ctrl-C or the screen session ends (its screen.sock disappears)",
+			"one-command local mode (--phone/--fold/--emulator/--physical, or --serial/--slot without an existing screen.sock) leases the Android slot, runs pinned scrcpy-server, opens the WebUI, and releases cleanly on browser Release or Ctrl-C",
+			"attach mode (--socket/--lease, env DEVICE_SLOT_SCREEN_SOCKET/DEVICE_SLOT_LEASE, or --serial/--slot with an active screen.sock) keeps the page bound to the existing session until Ctrl-C or screen.sock ends",
 		},
 		Examples: []string{
+			program + " screen ui --phone",
 			program + " screen ui --serial emulator-5554",
 			program + " screen ui --socket \"$DEVICE_SLOT_SCREEN_SOCKET\" --no-open",
 		},
@@ -46,10 +57,15 @@ func screenUIVerb(program string) *registry.Verb {
 }
 
 type screenUIInfo struct {
-	Socket     string         `json:"socket"`
+	Socket     string         `json:"socket,omitempty"`
+	Serial     string         `json:"serial,omitempty"`
+	Slot       string         `json:"slot,omitempty"`
+	LeaseID    string         `json:"lease_id,omitempty"`
+	Fence      uint64         `json:"fence,omitempty"`
 	Origin     string         `json:"origin,omitempty"`
 	URL        string         `json:"url,omitempty"`
 	Opened     bool           `json:"opened"`
+	SelfHosted bool           `json:"self_hosted,omitempty"`
 	Rights     screen.Rights  `json:"rights,omitempty"`
 	BootPhase  string         `json:"boot_phase,omitempty"`
 	Width      uint32         `json:"width,omitempty"`
@@ -62,6 +78,9 @@ type screenUIInfo struct {
 func textScreenUI(d any) string {
 	info := d.(screenUIInfo)
 	if info.DryRun {
+		if info.SelfHosted {
+			return fmt.Sprintf("dry-run screen ui serial=%s rights=%s open=%v", info.Serial, info.Rights, info.Opened)
+		}
 		return fmt.Sprintf("dry-run screen ui socket=%s open=%v", info.Socket, info.Opened)
 	}
 	if info.BootPhase != "" && info.Width == 0 {
@@ -76,8 +95,216 @@ func textScreenUI(d any) string {
 	return fmt.Sprintf("screen ui opened in the default browser (%s, %dx%d) at %s; press Ctrl-C to stop", info.Rights, info.Width, info.Height, info.Origin)
 }
 
+func screenUIShouldSelfHost(env *registry.Env, in registry.Input, verbPath []string) (bool, error) {
+	hasServeSelectors := in.Bool("phone") || in.Bool("fold") || in.Bool("emulator") || in.Bool("physical")
+	hasServeOptions := in.Given("ttl") || in.Given("wait") || in.Given("rights") ||
+		in.Given("max-size") || in.Given("max-fps") || in.Given("bit-rate")
+	hasExplicitAttach := in.Str("socket") != "" || in.Str("lease") != ""
+
+	if hasExplicitAttach && (hasServeSelectors || hasServeOptions) {
+		return false, registry.UsageFor(
+			env.Program,
+			verbPath,
+			"cannot combine --socket or --lease with one-command local launch flags (--phone/--fold/--emulator/--physical/--ttl/--wait/--rights/--max-size/--max-fps/--bit-rate)",
+		)
+	}
+	if hasExplicitAttach {
+		return false, nil
+	}
+	if hasServeSelectors || hasServeOptions {
+		return true, nil
+	}
+
+	serial := in.Str("serial")
+	if s2 := in.Str("slot"); s2 != "" {
+		if serial != "" {
+			return false, registry.UsageFor(env.Program, verbPath, "choose at most one of --serial and --slot")
+		}
+		serial = s2
+	}
+	if serial != "" {
+		// Attach when this serial already has a live screen.sock; otherwise
+		// launch a self-hosted local session in one command.
+		if sockPath, err := resolveScreenUISocket(env, in, verbPath); err == nil {
+			if _, serr := os.Lstat(sockPath); serr == nil {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+
+	if strings.TrimSpace(env.Getenv("DEVICE_SLOT_SCREEN_SOCKET")) != "" ||
+		strings.TrimSpace(env.Getenv("DEVICE_SLOT_LEASE")) != "" {
+		return false, nil
+	}
+	return false, nil
+}
+
+func selfHostedScreenUILease(ls *localScreenSession) *screenUILease {
+	leaseID := ls.leaseRes.LeaseID
+	serial := ls.leaseRes.Serial
+	fence := ls.leaseRes.Fence
+	owner := ls.owner
+	stateDir := ls.rt.StateDir
+
+	lease := &screenUILease{
+		Kind:    screenUILeaseLocal,
+		LeaseID: leaseID,
+		Serial:  serial,
+	}
+	lease.read = func() (screenui.Lease, bool) {
+		cur, ok, err := store.ReadLeaseRaw(stateDir, serial)
+		if err != nil || !ok || cur.LeaseID != leaseID || cur.Fence != fence {
+			return screenui.Lease{}, false
+		}
+		out := screenui.Lease{LeaseID: leaseID, Serial: serial, Note: lease.Note}
+		if cur.ExpiresEpoch > 0 {
+			out.ExpiresAt = time.Unix(cur.ExpiresEpoch, 0)
+		}
+		return out, true
+	}
+	if ls.rights == screen.RightsView {
+		lease.Note = "view-only session: stop `screen ui` with Ctrl-C or release from the CLI"
+		return lease
+	}
+	lease.release = func(ctx context.Context) error {
+		res, err := ls.mgr.Release(ctx, ls.rt, slot.ReleaseOptions{
+			Serial:  serial,
+			Owner:   owner,
+			LeaseID: leaseID,
+			Fence:   fence,
+		})
+		if err != nil {
+			return err
+		}
+		if !res.Released {
+			return envelope.New(envelope.CodeFenceMismatch, "lease %s is no longer the current lease of %s", leaseID, serial)
+		}
+		return nil
+	}
+	return lease
+}
+
+func openScreenUIURL(ctx context.Context, env *registry.Env, noOpen bool, launchURL string) (urlOut string, opened bool, warnings []string) {
+	if noOpen {
+		return launchURL, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	svc := servicesOf(env)
+	openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
+	var oerr error
+	if svc.mac == nil {
+		oerr = envelope.New(envelope.CodeCapabilityUnsupported, "opening a browser is supported only on macOS")
+	} else {
+		oerr = openLendPageURL(openCtx, svc.mac, launchURL)
+	}
+	openCancel()
+	if oerr != nil {
+		// The URL is single-use and only reaches this process's own stdout,
+		// so hand it to the user rather than failing.
+		return launchURL, false, []string{
+			"could not open the default browser (" + envelope.As(oerr).Message + "); open the url yourself",
+		}
+	}
+	return "", true, nil
+}
+
+func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) (registry.Result, error) {
+	noOpen := in.Bool("no-open")
+	runCtx, sigExit, stopSig := signalContext()
+	defer stopSig()
+
+	ls, serveInfo, err := startLocalScreenSession(runCtx, env, in, path)
+	if err != nil {
+		if code, interrupted := sigExit(); interrupted {
+			return registry.Result{RawExit: &code}, nil
+		}
+		return registry.Result{}, err
+	}
+	if serveInfo.DryRun {
+		return ok(screenUIInfo{
+			Serial:     serveInfo.Serial,
+			Slot:       serveInfo.Slot,
+			Rights:     serveInfo.Rights,
+			Opened:     !noOpen,
+			SelfHosted: true,
+			DryRun:     true,
+		})
+	}
+	defer ls.close(envelope.CodeLeaseExpired)
+
+	lease := selfHostedScreenUILease(ls)
+	cfg := screenui.Config{
+		SocketPath: ls.socketPath(),
+		Now:        env.Now,
+		Lease:      lease.read,
+		Release:    lease.release,
+	}
+	srv, err := screenui.Start(cfg)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	defer srv.Close()
+
+	launchURL, err := srv.MintLaunchURL()
+	if err != nil {
+		return registry.Result{}, err
+	}
+	urlOut, opened, warnings := openScreenUIURL(runCtx, env, noOpen, launchURL)
+	if code, interrupted := sigExit(); interrupted {
+		_ = srv.Close()
+		ls.close(envelope.CodeLeaseExpired)
+		return registry.Result{RawExit: &code}, nil
+	}
+
+	info := screenUIInfo{
+		Socket:     serveInfo.Socket,
+		Serial:     serveInfo.Serial,
+		Slot:       serveInfo.Slot,
+		LeaseID:    serveInfo.LeaseID,
+		Fence:      serveInfo.Fence,
+		Origin:     srv.Origin(),
+		URL:        urlOut,
+		Opened:     opened,
+		SelfHosted: true,
+		Rights:     serveInfo.Rights,
+		Width:      serveInfo.Width,
+		Height:     serveInfo.Height,
+		DeviceName: serveInfo.DeviceName,
+		Lease:      lease,
+	}
+
+	meta := envelope.MetaFor("screen.ui", env.Now(), true)
+	meta.TraceID = env.TraceID
+	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: warnings}, textScreenUI)
+
+	exitCode := 0
+	select {
+	case <-runCtx.Done():
+		if code, ok := sigExit(); ok {
+			exitCode = code
+		}
+	case <-ls.sess.Done():
+	case <-ls.bridge.Done():
+	}
+
+	_ = srv.Close()
+	ls.close(envelope.CodeLeaseExpired)
+	return registry.Result{RawExit: &exitCode}, nil
+}
+
 func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"screen", "ui"}
+	selfHost, err := screenUIShouldSelfHost(env, in, path)
+	if err != nil {
+		return registry.Result{}, err
+	}
+	if selfHost {
+		return runScreenUISelfHosted(env, in, path)
+	}
+
 	sockPath, err := resolveScreenUISocket(env, in, path)
 	if err != nil {
 		return registry.Result{}, err
@@ -114,13 +341,23 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	}
 	defer srv.Close()
 
+	runCtx, sigExit, stopSig := signalContext()
+	defer stopSig()
+
 	launchURL, err := srv.MintLaunchURL()
 	if err != nil {
 		return registry.Result{}, err
 	}
+	urlOut, opened, warnings := openScreenUIURL(runCtx, env, noOpen, launchURL)
+	if code, interrupted := sigExit(); interrupted {
+		_ = srv.Close()
+		return registry.Result{RawExit: &code}, nil
+	}
 	info := screenUIInfo{
 		Socket: sockPath,
 		Origin: srv.Origin(),
+		URL:    urlOut,
+		Opened: opened,
 		Lease:  lease,
 	}
 	if probeRes.HasHello {
@@ -131,32 +368,6 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	} else if probeRes.Booting {
 		info.BootPhase = probeRes.BootPhase
 	}
-	var warnings []string
-	if noOpen {
-		info.URL = launchURL
-	} else {
-		svc := servicesOf(env)
-		openCtx, openCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		var oerr error
-		if svc.mac == nil {
-			oerr = envelope.New(envelope.CodeCapabilityUnsupported, "opening a browser is supported only on macOS")
-		} else {
-			oerr = openLendPageURL(openCtx, svc.mac, launchURL)
-		}
-		openCancel()
-		if oerr != nil {
-			// The URL is single-use and only reaches this process's own
-			// stdout, so hand it to the user rather than failing.
-			info.URL = launchURL
-			warnings = append(warnings, "could not open the default browser ("+envelope.As(oerr).Message+"); open the url yourself")
-		} else {
-			info.Opened = true
-		}
-	}
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, unix.SIGINT, unix.SIGTERM)
-	defer signal.Stop(sigCh)
 
 	meta := envelope.MetaFor("screen.ui", env.Now(), true)
 	meta.TraceID = env.TraceID
@@ -167,11 +378,9 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	exitCode := 0
 	for {
 		select {
-		case sig := <-sigCh:
-			if sig == unix.SIGINT {
-				exitCode = 130
-			} else {
-				exitCode = 143
+		case <-runCtx.Done():
+			if code, ok := sigExit(); ok {
+				exitCode = code
 			}
 		case <-ticker.C:
 			if _, serr := os.Stat(sockPath); serr == nil {

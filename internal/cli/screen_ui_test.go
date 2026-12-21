@@ -8,21 +8,26 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/screenui"
+	"github.com/loaful/device-slot/internal/store"
 )
 
 // cliScreenSock is a live hermetic screen session served on screen.sock.
@@ -316,5 +321,269 @@ func TestScreenUIAcceptsRelativeEnvSocket(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("screen ui did not exit")
+	}
+}
+
+func TestScreenUIOneCommandDryRunAndConflicts(t *testing.T) {
+	dir := t.TempDir()
+	reg := BuildFor(registry.DefaultProgram)
+	run := func(args ...string) (int, map[string]any) {
+		var out, errB bytes.Buffer
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": dir, "PATH": "/usr/bin:/bin"}
+		code := Execute(reg, Process{
+			Argv0:   "device-slot",
+			Args:    append([]string{"screen", "ui", "--json"}, args...),
+			Getenv:  func(k string) string { return envMap[k] },
+			Home:    dir,
+			Cwd:     dir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: &out, Err: &errB},
+			ADB: fakeADBClient{devices: map[string]adb.DeviceInfo{
+				"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"model": "Pixel_Phone"}},
+			}},
+			IOS:  fakeEmptyIOSClient{},
+			Proc: proc.OS{},
+		})
+		var doc map[string]any
+		_ = json.Unmarshal(out.Bytes(), &doc)
+		return code, doc
+	}
+
+	// One-command local dry-run resolves the slot without creating any lease.
+	code, doc := run("--phone", "--dry-run", "--no-open")
+	data, _ := doc["data"].(map[string]any)
+	if code != 0 || doc["ok"] != true || data["dry_run"] != true || data["self_hosted"] != true || data["serial"] != "emulator-5554" || data["rights"] != "interact" {
+		t.Fatalf("one-command dry-run code=%d doc=%v", code, doc)
+	}
+	if _, ok, err := store.ReadLeaseRaw(dir, "emulator-5554"); err != nil || ok {
+		t.Fatalf("dry-run should not write lease: ok=%v err=%v", ok, err)
+	}
+
+	// Combining explicit attach flags (--socket / --lease) with one-command launch flags fails closed with usage_error (exit 2).
+	for _, args := range [][]string{
+		{"--socket", filepath.Join(dir, "screen.sock"), "--phone"},
+		{"--lease", "sl-123", "--rights", "view"},
+		{"--socket", filepath.Join(dir, "screen.sock"), "--ttl", "10m"},
+	} {
+		code, doc := run(args...)
+		if code != 2 || doc["ok"] != false {
+			t.Fatalf("conflict %v: got code=%d doc=%v, want exit 2", args, code, doc)
+		}
+	}
+}
+
+func TestScreenUIOneCommandLocalStartsServesAndReleasesViaBrowser(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ds-ui1cmd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	fakeUp := startCLIFakeScreenUpstream(t, "emulator-5554")
+	pr, pw := io.Pipe()
+	errBuf := &bytes.Buffer{}
+	done := make(chan int, 1)
+	go func() {
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": dir, "PATH": "/usr/bin:/bin"}
+		done <- Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    []string{"screen", "ui", "--phone", "--no-open", "--json"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Home:    dir,
+			Cwd:     dir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: pw, Err: errBuf},
+			ADB: fakeADBClient{devices: map[string]adb.DeviceInfo{
+				"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"model": "Pixel_Phone"}},
+			}},
+			IOS:            fakeEmptyIOSClient{},
+			Proc:           proc.OS{},
+			UpstreamDialer: fakeUp.dialer(),
+		})
+		_ = pw.Close()
+	}()
+
+	var doc struct {
+		OK   bool         `json:"ok"`
+		Data screenUIInfo `json:"data"`
+	}
+	if err := json.NewDecoder(pr).Decode(&doc); err != nil {
+		t.Fatalf("decode one-command screen ui envelope: %v (stderr=%q)", err, errBuf.String())
+	}
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+
+	info := doc.Data
+	if !doc.OK || !info.SelfHosted || info.Serial != "emulator-5554" || info.LeaseID == "" || info.Rights != screen.RightsInteract || info.Width == 0 || !bootURLRe.MatchString(info.URL) {
+		t.Fatalf("unexpected one-command screen ui envelope: %+v", doc)
+	}
+
+	// Authenticate, confirm lease release is offered, and verify WebSocket Hello arrives.
+	client := newUIClient(t, info)
+	st := client.state()
+	if st.Lease == nil || st.Lease.LeaseID != info.LeaseID || !st.Lease.Release || st.Lease.ExpiresUnix <= 0 {
+		t.Fatalf("unexpected /api/state on one-command local screen ui: %+v", st)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(info.Origin, "http")+"/ws", &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Origin": []string{info.Origin}},
+		Subprotocols: []string{screenui.WSSubprotocol, "auth." + client.token},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	_, msg, err := ws.Read(ctx)
+	if err != nil || len(msg) < 5 || msg[4] != byte(screen.RecordHello) {
+		t.Fatalf("first ws record: %v (%d bytes)", err, len(msg))
+	}
+	_ = ws.CloseNow()
+
+	// Clicking Release lease in the browser releases the local lease and stops screen ui cleanly.
+	code, body := client.do(http.MethodPost, "/api/release", `{}`)
+	var relSt screenui.StateView
+	if code != http.StatusOK || json.Unmarshal(body, &relSt) != nil || !relSt.Released {
+		t.Fatalf("POST /api/release: %d %s", code, body)
+	}
+
+	select {
+	case exitCode := <-done:
+		if exitCode != 0 {
+			t.Fatalf("one-command screen ui exit=%d, want 0 (stderr=%q)", exitCode, errBuf.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("one-command screen ui did not exit after browser Release")
+	}
+
+	if _, ok, err := store.ReadLeaseRaw(dir, "emulator-5554"); err != nil || ok {
+		t.Fatalf("lease must be removed after browser Release: ok=%v err=%v", ok, err)
+	}
+	if _, err := (&http.Client{Timeout: time.Second}).Get(info.Origin + "/"); err == nil {
+		t.Fatal("one-command screen ui listener still serving after exit")
+	}
+}
+
+func TestScreenUIOneCommandSerialPrefersLiveAttach(t *testing.T) {
+	serve := startLiveScreenServe(t, "owner-attach")
+	ui := runScreenUIWithEnv(t, serve.dir, map[string]string{
+		"DEVICE_SLOT_STATE_DIR": serve.dir,
+	}, "--serial", "emulator-5554", "--owner", "owner-attach")
+	if !ui.doc.OK || ui.doc.Data.SelfHosted || ui.doc.Data.Socket != serve.socket {
+		t.Fatalf("expected attach mode when live screen.sock exists for --serial, got %+v", ui.doc)
+	}
+	// Browser Release tears down the attached serve session and exits both cleanly.
+	client := newUIClient(t, ui.doc.Data)
+	code, _ := client.do(http.MethodPost, "/api/release", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/release on attached screen ui: %d", code)
+	}
+	if exitCode := ui.wait(t); exitCode != 0 {
+		t.Fatalf("attached screen ui exit=%d, want 0", exitCode)
+	}
+}
+
+type blockingOpenMac struct {
+	enteredPath string
+}
+
+func (b *blockingOpenMac) Run(ctx context.Context, tool string, args ...string) (MacToolResult, error) {
+	return MacToolResult{Exit: 1, Stderr: "unexpected tool"}, nil
+}
+
+func (b *blockingOpenMac) RunWithInput(ctx context.Context, stdin io.Reader, tool string, args ...string) (MacToolResult, error) {
+	_, _ = io.ReadAll(stdin)
+	if b.enteredPath != "" {
+		_ = os.WriteFile(b.enteredPath, []byte("entered\n"), 0o600)
+	}
+	<-ctx.Done()
+	return MacToolResult{}, ctx.Err()
+}
+
+// TestScreenUIOneCommandCtrlCDuringBrowserOpenReleasesLease exercises real
+// SIGINT delivery in a subprocess while one-command `screen ui --phone` is
+// blocked inside browser opening (after acquiring the local lease): the child
+// must roll back its lease cleanly and exit 130 instead of dying with an
+// orphaned lease on disk (review S4-1).
+func TestScreenUIOneCommandCtrlCDuringBrowserOpenReleasesLease(t *testing.T) {
+	if stateDir := os.Getenv("DEVICE_SLOT_TEST_SCREENUI_SIGINT_STATE"); stateDir != "" {
+		enteredPath := os.Getenv("DEVICE_SLOT_TEST_SCREENUI_SIGINT_MARKER")
+		fakeUp := startCLIFakeScreenUpstream(t, "emulator-5554")
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir, "PATH": "/usr/bin:/bin"}
+		code := Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    []string{"screen", "ui", "--phone", "--json"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Home:    stateDir,
+			Cwd:     stateDir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: io.Discard, Err: io.Discard},
+			ADB: fakeADBClient{devices: map[string]adb.DeviceInfo{
+				"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"model": "Pixel_Phone"}},
+			}},
+			IOS:            fakeEmptyIOSClient{},
+			Proc:           proc.OS{},
+			Mac:            &blockingOpenMac{enteredPath: enteredPath},
+			UpstreamDialer: fakeUp.dialer(),
+		})
+		os.Exit(code)
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "ds-uisig-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	marker := filepath.Join(dir, "opener-entered")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestScreenUIOneCommandCtrlCDuringBrowserOpenReleasesLease$")
+	cmd.Env = append(
+		os.Environ(),
+		"DEVICE_SLOT_TEST_SCREENUI_SIGINT_STATE="+dir,
+		"DEVICE_SLOT_TEST_SCREENUI_SIGINT_MARKER="+marker,
+	)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("subprocess never reached browser opener (output=%q)", out.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Confirm the lease is live before interrupting.
+	if _, ok, err := store.ReadLeaseRaw(dir, "emulator-5554"); err != nil || !ok {
+		t.Fatalf("expected active lease before SIGINT: ok=%v err=%v", ok, err)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+	waitErr := cmd.Wait()
+	var exitErr *exec.ExitError
+	if waitErr == nil {
+		t.Fatalf("expected exit 130 on SIGINT, got exit 0 (output=%q)", out.String())
+	}
+	if !strings.Contains(waitErr.Error(), "exit status 130") {
+		if e, ok := waitErr.(*exec.ExitError); ok {
+			exitErr = e
+		}
+		t.Fatalf("expected clean exit 130 (not uncaught signal), got err=%v exitErr=%v (output=%q)", waitErr, exitErr, out.String())
+	}
+	if rec, ok, err := store.ReadLeaseRaw(dir, "emulator-5554"); err != nil || ok {
+		t.Fatalf("lease leaked after SIGINT during startup browser open: ok=%v rec=%+v err=%v", ok, rec, err)
 	}
 }

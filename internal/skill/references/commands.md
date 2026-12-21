@@ -160,9 +160,19 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--slot`: alias for --serial
   - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
   - `--dry-run`: validate arguments and target socket without I/O
-- `device-slot screen ui [--no-open] [--owner <id>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — open an embedded loopback WebUI to watch and control a screen.sock in the browser (mutating, --dry-run)
+- `device-slot screen ui [--no-open] [--owner <id>] [--phone] [--fold] [--emulator] [--physical] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — open an embedded loopback WebUI to watch and control a local Android device in one command or attach to an existing screen.sock (mutating, --dry-run)
   - `--no-open`: print the single-use launch URL instead of opening the default browser
-  - `--owner`: lease owner identifier for the page's release button (default: the same owner resolution as release)
+  - `--owner`: lease owner identifier for one-command local launch or attach-mode release authorization
+  - `--phone`: one-command local launch: select Android phone role slot
+  - `--fold`: one-command local launch: select Android fold role slot
+  - `--emulator`: one-command local launch: select Android emulator slot
+  - `--physical`: one-command local launch: select physical Android slot
+  - `--ttl`: one-command local launch: lease TTL (1s..4h)
+  - `--wait`: one-command local launch: bounded wait for a free slot
+  - `--rights`: one-command local launch: rights (view, interact, or debug)
+  - `--max-size`: one-command local launch: max video dimension (<= 1920)
+  - `--max-fps`: one-command local launch: max video FPS (<= 60)
+  - `--bit-rate`: one-command local launch: video bit rate bps (<= 8000000)
   - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
   - `--serial`: resolve screen.sock from the active lease for this serial
   - `--slot`: alias for --serial
