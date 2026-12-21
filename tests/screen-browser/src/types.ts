@@ -31,6 +31,9 @@ export type RendererKind =
 
 export interface ConsumerState {
   connected: boolean;
+  reconnecting: boolean;
+  wsReconnects: number;
+  wsDisconnects: number;
   transportClosed: boolean;
   rendererKind: RendererKind;
   hello: HelloMessage | null;

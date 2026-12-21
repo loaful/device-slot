@@ -197,3 +197,150 @@ export function formatLinkState(link: LinkStateView | undefined | null): string 
   if (link.state !== "live") parts.unshift(link.state);
   return parts.join(" · ");
 }
+
+/** Backoff schedule for transient `/ws` drops while the lease stays alive. */
+export const WS_RECONNECT_BACKOFF_MS = [100, 250, 500, 1000, 2000] as const;
+
+/** Total wall-clock budget for one `/ws` reconnect episode. */
+export const WS_RECONNECT_BUDGET_MS = 15_000;
+
+/** Periodic live RTT re-probe cadence while streaming without an in-flight echo. */
+export const RTT_PROBE_INTERVAL_MS = 15_000;
+
+/** Backoff delays for transient `/api/state` network errors before ending the API. */
+export const STATE_FETCH_RETRY_DELAYS_MS = [150, 300] as const;
+
+const NON_RETRYABLE_WS_CLOSE_CODES = new Set<number>([
+  1002, // Protocol error
+  1003, // Unsupported data
+  1007, // Invalid frame payload data
+  1008, // Policy violation
+]);
+
+/** Returns false for terminal WebSocket protocol/policy close codes. */
+export function isRetryableWsCloseCode(code: number): boolean {
+  return !NON_RETRYABLE_WS_CLOSE_CODES.has(code);
+}
+
+/**
+ * Computes the next `/ws` reconnect delay in ms within `budgetMs`, or `null`
+ * once the episode budget is exhausted.
+ */
+export function nextWsReconnectDelayMs(
+  attempt: number,
+  elapsedMs: number,
+  budgetMs = WS_RECONNECT_BUDGET_MS,
+): number | null {
+  if (!Number.isFinite(elapsedMs) || !Number.isFinite(budgetMs) || elapsedMs >= budgetMs) {
+    return null;
+  }
+  const idx = Math.min(Math.max(0, Math.floor(attempt)), WS_RECONNECT_BACKOFF_MS.length - 1);
+  const base = WS_RECONNECT_BACKOFF_MS[idx]!;
+  const remaining = Math.max(1, Math.floor(budgetMs - elapsedMs));
+  return Math.min(base, remaining);
+}
+
+/**
+ * Returns the backoff delay in ms for the given 0-based consecutive
+ * `/api/state` network failure count, or `null` once retries are exhausted.
+ */
+export function nextStateFetchRetryDelayMs(consecutiveFailures: number): number | null {
+  if (
+    !Number.isInteger(consecutiveFailures) ||
+    consecutiveFailures < 0 ||
+    consecutiveFailures >= STATE_FETCH_RETRY_DELAYS_MS.length
+  ) {
+    return null;
+  }
+  return STATE_FETCH_RETRY_DELAYS_MS[consecutiveFailures]!;
+}
+
+export interface HelloGenEpoch {
+  epoch: number;
+  stream_gen?: string;
+}
+
+export type HelloTransitionResult =
+  | {
+      ok: true;
+      genChanged: boolean;
+      epochChanged: boolean;
+      resetStreamState: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+/**
+ * Validates a newly received `RecordHello` against the previous accepted Hello.
+ *
+ * - On the same WebSocket (`isSocketFirstHello === false`), a changed
+ *   `stream_gen` must strictly increase (`nextGen > prevGen`), and an unchanged
+ *   `stream_gen` must not regress `epoch` (`next.epoch >= prev.epoch`).
+ * - On the first `RecordHello` of a reconnected WebSocket
+ *   (`isSocketFirstHello === true`), an unchanged `stream_gen` (either omitted
+ *   on a local `screen.sock` or equal on a `/ws`-only reconnect) is permitted
+ *   and still resets decoder/watermark/subscription state, while a strictly
+ *   smaller `nextGen < prevGen` (including dropping a previously advertised
+ *   `stream_gen`) or a regressed `epoch` on the same generation fails closed.
+ */
+export function validateHelloTransition(
+  prev: HelloGenEpoch | null,
+  next: HelloGenEpoch,
+  isSocketFirstHello: boolean,
+): HelloTransitionResult {
+  if (prev === null) {
+    return {
+      ok: true,
+      genChanged: false,
+      epochChanged: false,
+      resetStreamState: false,
+    };
+  }
+  const prevGen = prev.stream_gen ? BigInt(prev.stream_gen) : 0n;
+  const nextGen = next.stream_gen ? BigInt(next.stream_gen) : 0n;
+  const genChanged = prev.stream_gen !== next.stream_gen;
+  const epochChanged = prev.epoch !== next.epoch;
+
+  if (isSocketFirstHello) {
+    if (prevGen > 0n && nextGen < prevGen) {
+      return {
+        ok: false,
+        error: `retrograde stream_gen ${prev.stream_gen} -> ${next.stream_gen ?? ""}`,
+      };
+    }
+    if (!genChanged && next.epoch < prev.epoch) {
+      return {
+        ok: false,
+        error: `retrograde geometry epoch ${prev.epoch} -> ${next.epoch}`,
+      };
+    }
+    return {
+      ok: true,
+      genChanged,
+      epochChanged,
+      resetStreamState: true,
+    };
+  }
+
+  if (genChanged) {
+    if (prevGen > 0n && nextGen <= prevGen) {
+      return {
+        ok: false,
+        error: `retrograde stream_gen ${prev.stream_gen} -> ${next.stream_gen ?? ""}`,
+      };
+    }
+  } else if (next.epoch < prev.epoch) {
+    return {
+      ok: false,
+      error: `retrograde geometry epoch ${prev.epoch} -> ${next.epoch}`,
+    };
+  }
+  return {
+    ok: true,
+    genChanged,
+    epochChanged,
+    resetStreamState: genChanged,
+  };
+}

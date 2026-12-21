@@ -36,12 +36,17 @@ import {
   AndroidKey,
   MAX_SCROLL,
   MAX_TEXT_BYTES,
+  RTT_PROBE_INTERVAL_MS,
   WHEEL_PIXELS_PER_UNIT,
   fitScreen,
   formatLinkState,
   formatRemaining,
+  isRetryableWsCloseCode,
   mapKeyboardEvent,
+  nextStateFetchRetryDelayMs,
+  nextWsReconnectDelayMs,
   splitUTF8,
+  validateHelloTransition,
   wheelToScroll,
   type LinkStateView,
 } from "./shell.js";
@@ -205,7 +210,9 @@ export class InterruptedError extends Error {
 }
 
 class ReferenceScreenConsumer {
-  #ws: WebSocket;
+  #wsUrl: string;
+  #wsProtocols: string[];
+  #ws!: WebSocket;
   #mountEl: HTMLElement;
   #h264Decoder: ScreenDecoder | null = null;
   #mjpegDecoder: MJPEGDecoder | null = null;
@@ -221,6 +228,8 @@ class ReferenceScreenConsumer {
 
   #water = new ConsumedWatermark(() => performance.now());
   #creditTimer: number;
+  #rttTimer: number;
+  #onVisibilityChange: () => void;
   #probes = pixelProbesEnabled();
   #keyframeRequests = 0;
   #lastKeyframeRequestAt = -Infinity;
@@ -233,6 +242,15 @@ class ReferenceScreenConsumer {
 
   #hello: HelloMessage | null = null;
   #connected = false;
+  #everOpened = false;
+  #socketOpenedAt: number | null = null;
+  #socketHasHello = false;
+  #reconnecting = false;
+  #reconnectTimer: number | null = null;
+  #reconnectAttempt = 0;
+  #reconnectEpisodeStartMs: number | null = null;
+  #wsReconnects = 0;
+  #wsDisconnects = 0;
   #transportClosed = false;
   #subscribed = false;
   #videoPackets = 0;
@@ -294,42 +312,128 @@ class ReferenceScreenConsumer {
   ) {
     // Lazy renderer mount (v1.0.0 spec §6): neither WebCodecs VideoDecoder nor
     // Canvas2D is constructed until the host's RecordHello names `codec`.
+    this.#wsUrl = wsUrl;
+    this.#wsProtocols = [...wsProtocols];
     this.#mountEl = mountEl;
     this.#statusEl = statusEl;
 
-    this.#ws = new WebSocket(wsUrl, wsProtocols);
-    this.#ws.binaryType = "arraybuffer";
-    this.#ws.addEventListener("open", () => {
+    this.#connectWebSocket(false);
+
+    this.#creditTimer = window.setInterval(() => {
+      this.#flushStandaloneCredit();
+    }, CONSUMED_ACK_DELAY_MS / 4);
+
+    this.#rttTimer = window.setInterval(() => {
+      this.#maybePeriodicRttProbe();
+    }, RTT_PROBE_INTERVAL_MS);
+
+    // A visibility resume fast-forwards to live (spec §12).
+    this.#onVisibilityChange = () => {
+      if (document.visibilityState === "visible") this.#requestKeyframe(true);
+    };
+    document.addEventListener("visibilitychange", this.#onVisibilityChange);
+  }
+
+  #cancelReconnect(): void {
+    if (this.#reconnectTimer !== null) {
+      window.clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
+  }
+
+  #connectWebSocket(isReconnect: boolean): void {
+    if (this.#closed || this.#end !== null) return;
+    if (isReconnect) {
+      this.#wsReconnects++;
+    }
+    this.#socketOpenedAt = null;
+    this.#socketHasHello = false;
+    const ws = new WebSocket(this.#wsUrl, this.#wsProtocols);
+    ws.binaryType = "arraybuffer";
+    this.#ws = ws;
+
+    ws.addEventListener("open", () => {
+      if (ws !== this.#ws || this.#closed) return;
+      this.#everOpened = true;
+      this.#socketOpenedAt = performance.now();
       this.#connected = true;
+      if (this.#hello === null) {
+        this.#reconnecting = false;
+      }
       this.#scheduleStatusUpdate();
     });
-    this.#ws.addEventListener("message", (ev) => {
+
+    ws.addEventListener("message", (ev) => {
+      if (ws !== this.#ws || this.#closed) return;
       if (!(ev.data instanceof ArrayBuffer)) {
         this.#recordError("received non-binary WebSocket frame");
         return;
       }
       this.#onWireFrame(new Uint8Array(ev.data));
     });
-    this.#ws.addEventListener("error", () => {
-      this.#recordError("WebSocket transport error");
+
+    ws.addEventListener("error", () => {
+      // Transient drops fire "error" right before "close"; retry vs terminal
+      // state is handled in "close" without polluting consumer errors.
     });
-    this.#ws.addEventListener("close", () => {
+
+    ws.addEventListener("close", (ev) => {
+      if (ws !== this.#ws) return;
       this.#connected = false;
-      this.#transportClosed = true;
+      this.#subscribed = false;
+      const openedAt = this.#socketOpenedAt;
+      this.#socketOpenedAt = null;
+      this.#wsDisconnects++;
+
       for (const [, p] of this.#pendingEchoes) {
         p.reject(new Error("WebSocket closed before echo reply"));
       }
       this.#pendingEchoes.clear();
+
+      if (
+        this.#closed ||
+        this.#end !== null ||
+        !this.#everOpened ||
+        !isRetryableWsCloseCode(ev.code)
+      ) {
+        this.#cancelReconnect();
+        this.#reconnecting = false;
+        this.#transportClosed = true;
+        this.#flushStatusNow();
+        return;
+      }
+
+      const now = performance.now();
+      if (
+        this.#reconnectEpisodeStartMs === null ||
+        (openedAt !== null && now - openedAt >= 5_000)
+      ) {
+        this.#reconnectEpisodeStartMs = now;
+        this.#reconnectAttempt = 0;
+      }
+      const elapsedMs = now - this.#reconnectEpisodeStartMs;
+      const delayMs = nextWsReconnectDelayMs(this.#reconnectAttempt, elapsedMs);
+      if (delayMs === null) {
+        this.#cancelReconnect();
+        this.#reconnecting = false;
+        this.#transportClosed = true;
+        this.#flushStatusNow();
+        return;
+      }
+
+      this.#reconnectAttempt++;
+      this.#resetInputState?.();
+      if (this.#hello !== null) {
+        this.#inputHeld = true;
+      }
+      this.#reconnecting = true;
+      this.#transportClosed = false;
+      this.#cancelReconnect();
+      this.#reconnectTimer = window.setTimeout(() => {
+        this.#reconnectTimer = null;
+        this.#connectWebSocket(true);
+      }, delayMs);
       this.#flushStatusNow();
-    });
-
-    this.#creditTimer = window.setInterval(() => {
-      this.#flushStandaloneCredit();
-    }, CONSUMED_ACK_DELAY_MS / 4);
-
-    // A visibility resume fast-forwards to live (spec §12).
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") this.#requestKeyframe(true);
     });
   }
 
@@ -411,6 +515,9 @@ class ReferenceScreenConsumer {
     const activeMJPEG = this.#mjpegDecoder;
     return {
       connected: this.#connected,
+      reconnecting: this.#reconnecting,
+      wsReconnects: this.#wsReconnects,
+      wsDisconnects: this.#wsDisconnects,
       transportClosed: this.#transportClosed,
       rendererKind: this.#rendererKind,
       hello: this.#hello,
@@ -606,10 +713,22 @@ class ReferenceScreenConsumer {
     return this.#waitForMarker(filter, minPresentedAt, reqSeq, timeoutMs);
   }
 
+  /** Immediately stops any active or pending `/ws` connection and marks transport closed. */
+  terminate(): void {
+    this.close();
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#cancelReconnect();
+    this.#reconnecting = false;
+    this.#connected = false;
+    this.#subscribed = false;
+    this.#transportClosed = true;
     window.clearInterval(this.#creditTimer);
+    window.clearInterval(this.#rttTimer);
+    document.removeEventListener("visibilitychange", this.#onVisibilityChange);
     this.#resetInputState?.();
     if (this.#statusRafId !== null) {
       window.cancelAnimationFrame(this.#statusRafId);
@@ -640,6 +759,7 @@ class ReferenceScreenConsumer {
     } catch {
       // ignore
     }
+    this.#flushStatusNow();
   }
 
   #waitForMarker(
@@ -787,6 +907,8 @@ class ReferenceScreenConsumer {
           break;
         case "end":
           this.#end = decoded.value;
+          this.#cancelReconnect();
+          this.#reconnecting = false;
           this.#flushStatusNow();
           break;
         case "status":
@@ -824,31 +946,33 @@ class ReferenceScreenConsumer {
       this.close();
       return;
     }
-    const epochChanged = this.#hello !== null && this.#hello.epoch !== hello.epoch;
-    const genChanged = this.#hello !== null && this.#hello.stream_gen !== hello.stream_gen;
-    if (this.#hello !== null) {
-      if (genChanged) {
-        const prevGen = this.#hello.stream_gen ? BigInt(this.#hello.stream_gen) : 0n;
-        const nextGen = hello.stream_gen ? BigInt(hello.stream_gen) : 0n;
-        if (prevGen > 0n && nextGen <= prevGen) {
-          this.#recordError(`retrograde stream_gen ${this.#hello.stream_gen} -> ${hello.stream_gen ?? ""}`);
-          this.close();
-          return;
-        }
-      } else if (hello.epoch < this.#hello.epoch) {
-        this.#recordError(`retrograde geometry epoch ${this.#hello.epoch} -> ${hello.epoch}`);
-        this.close();
-        return;
-      }
+    const isSocketFirstHello = !this.#socketHasHello;
+    const transition = validateHelloTransition(this.#hello, hello, isSocketFirstHello);
+    if (!transition.ok) {
+      this.#recordError(transition.error);
+      this.close();
+      return;
     }
+    const wasReconnecting = this.#reconnecting;
+    this.#socketHasHello = true;
+    this.#reconnecting = false;
+    this.#reconnectAttempt = 0;
+    this.#reconnectEpisodeStartMs = null;
+
+    const { genChanged, epochChanged, resetStreamState } = transition;
     this.#hello = hello;
-    if (genChanged) {
-      // A new stream generation is a new attachment of the capture (v0.9.0
-      // §11, v1.0.0 §6): restart H.264 decoder or reset the single MJPEG
-      // decode scheduler in place (preserving global <= 1 createImageBitmap
-      // concurrency across generations, S2-3), forget old credits, and drop
-      // gestures the host already released.
-      this.#streamGenChanges++;
+    if (resetStreamState) {
+      // A new stream generation or a reconnected `/ws` is a new attachment of
+      // the capture (v0.9.0 §11, v1.0.0 §6): restart H.264 decoder or reset the
+      // single MJPEG decode scheduler in place (preserving global <= 1
+      // createImageBitmap concurrency across generations, S2-3), forget old
+      // credits, and drop gestures the host already released.
+      if (genChanged) {
+        this.#streamGenChanges++;
+      }
+      if (isSocketFirstHello) {
+        this.#carrierStatus = null;
+      }
       if (this.#h264Decoder) {
         this.#framesBase += this.#h264Decoder.framesDrawn;
         this.#h264Decoder.dispose();
@@ -870,33 +994,95 @@ class ReferenceScreenConsumer {
     if (!this.#subscribed) {
       this.#subscribed = true;
       void this.#bootstrapStream();
+    } else if (genChanged) {
+      void this.#probeAndReportRtt();
     }
-    this.#scheduleStatusUpdate();
+    if (wasReconnecting) {
+      this.#flushStatusNow();
+    } else {
+      this.#scheduleStatusUpdate();
+    }
   }
 
   async #bootstrapStream(): Promise<void> {
+    const ws = this.#ws;
+    const targetGen = this.#hello?.stream_gen;
     try {
-      if (this.#closed || this.#ws.readyState !== WebSocket.OPEN) return;
-      this.#ws.send(encodeControlRecord({ op: "stream", stream_gen: this.#hello?.stream_gen }));
+      if (this.#closed || ws !== this.#ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(encodeControlRecord({ op: "stream", stream_gen: targetGen }));
       if (this.#videoEl) {
         void this.#videoEl.play().catch(() => {
           // autoplay may already be playing
         });
       }
+      await this.#probeAndReportRtt(ws, targetGen);
+    } catch (err) {
+      if (
+        this.#closed ||
+        this.#end !== null ||
+        err instanceof InterruptedError ||
+        this.#ws !== ws ||
+        ws.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      this.#recordError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async #probeAndReportRtt(ws = this.#ws, targetGen = this.#hello?.stream_gen): Promise<void> {
+    try {
+      if (this.#closed || this.#end !== null || ws !== this.#ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
       const echo = await this.measureEcho();
       this.#echoRttMs = echo.rttMs;
-      if (this.#closed || this.#ws.readyState !== WebSocket.OPEN) return;
-      this.#ws.send(
+      if (
+        this.#closed ||
+        this.#end !== null ||
+        ws !== this.#ws ||
+        ws.readyState !== WebSocket.OPEN ||
+        this.#hello?.stream_gen !== targetGen
+      ) {
+        return;
+      }
+      ws.send(
         encodeControlRecord({
           op: "credit",
           rtt_ms: Math.max(1, Math.round(echo.rttMs)),
-          stream_gen: this.#hello?.stream_gen,
+          stream_gen: targetGen,
         }),
       );
     } catch (err) {
-      if (this.#closed || this.#end !== null || err instanceof InterruptedError) return;
+      if (
+        this.#closed ||
+        this.#end !== null ||
+        err instanceof InterruptedError ||
+        this.#ws !== ws ||
+        ws.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
       this.#recordError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  #maybePeriodicRttProbe(): void {
+    if (
+      this.#closed ||
+      this.#end !== null ||
+      !this.#subscribed ||
+      !this.#connected ||
+      this.#reconnecting ||
+      this.#hello === null ||
+      this.#ws.readyState !== WebSocket.OPEN ||
+      this.#pendingEchoes.size > 0
+    ) {
+      return;
+    }
+    const carrier = this.#carrierStatus?.state;
+    if (carrier !== undefined && carrier !== "live") return;
+    void this.#probeAndReportRtt();
   }
 
   #onVideo(frame: VideoFrame): void {
@@ -1003,6 +1189,8 @@ class ReferenceScreenConsumer {
 
   /** A carrier status is transient: it never ends the screen or counts as an error. */
   #onStatus(st: StatusMessage): void {
+    this.#reconnectAttempt = 0;
+    this.#reconnectEpisodeStartMs = null;
     this.#carrierStatus = st;
     if (st.state !== "live") {
       // Gestures in flight were released by the host; nothing new is sent
@@ -1542,12 +1730,15 @@ class ScreenShell {
   #apiGone = false;
   #pollTimer = 0;
   #linkTimer = 0;
+  #stateFetchFailures = 0;
+  #stateRetryTimer: number | null = null;
   /** A carrier change seen before the first /api/state answer applied. */
   #carrierChangePending = false;
   /** Polls started and the newest one applied: an older answer never replaces a newer one. */
   #pollSeq = 0;
   #pollApplied = 0;
   #wasConnected = false;
+  #lastSeenDisconnects = 0;
   #everConnected = false;
   #wasWaiting = false;
   #clockSkewSec = 0;
@@ -1733,16 +1924,25 @@ class ScreenShell {
     this.#consumer.sendText(mapped.text);
   }
 
+  #clearStateRetryTimer(): void {
+    if (this.#stateRetryTimer !== null) {
+      window.clearTimeout(this.#stateRetryTimer);
+      this.#stateRetryTimer = null;
+    }
+  }
+
   /** The API is gone for good: stop polling and drop the cached lease. */
   #endApi(): void {
     if (this.#apiGone) return;
     this.#apiGone = true;
     clearStoredSession();
+    this.#clearStateRetryTimer();
     window.clearInterval(this.#pollTimer);
     window.clearTimeout(this.#linkTimer);
     window.clearTimeout(this.#copyResetTimer);
     this.#lease = null;
     this.#pending = null;
+    this.#consumer.terminate();
     this.render();
   }
 
@@ -1753,52 +1953,81 @@ class ScreenShell {
     this.#linkTimer = window.setTimeout(() => void this.#pollState(), LINK_TRAILING_POLL_MS);
   }
 
-  async #pollState(): Promise<void> {
+  #onStateFetchNetworkError(): void {
     if (this.#released || this.#apiGone) return;
+    if (this.#stateRetryTimer !== null) return;
+    const delayMs = nextStateFetchRetryDelayMs(this.#stateFetchFailures);
+    if (delayMs === null) {
+      this.#endApi();
+      return;
+    }
+    this.#stateFetchFailures++;
+    this.#stateRetryTimer = window.setTimeout(() => {
+      this.#stateRetryTimer = null;
+      void this.#pollState(true);
+    }, delayMs);
+  }
+
+  async #pollState(fromRetry = false): Promise<void> {
+    if (this.#released || this.#apiGone) return;
+    if (!fromRetry && this.#stateRetryTimer !== null) return;
     const seq = ++this.#pollSeq;
+    let res: Response;
     try {
-      const res = await fetch("/api/state", {
+      res = await fetch("/api/state", {
         headers: { [SESSION_HEADER]: this.#session },
         credentials: "omit",
         cache: "no-store",
       });
-      if (res.status === 401 || res.status === 403) {
-        this.#endApi(); // the session this page holds is no longer valid
-        return;
-      }
-      if (!res.ok || this.#apiGone) return;
-      const st = (await res.json()) as UIStateView;
-      // The API may have gone (or the lease been released) while the body
-      // was in flight; a stale answer must not restore lease actions.
-      if (this.#apiGone || this.#released) return;
-      if (seq < this.#pollApplied) return; // a newer poll already answered
-      this.#pollApplied = seq;
-      this.#clockSkewSec = st.now_unix - Date.now() / 1000;
-      this.#lease = st.lease ?? null;
-      this.#pending = st.pending ?? null;
-      this.#stateKnown = true;
-      if (this.#carrierChangePending) {
-        // The carrier changed while this first answer was in flight: it
-        // may predate the change, so read again now and after the cache.
-        this.#carrierChangePending = false;
-        this.#refreshLink();
-      }
-      if (st.released) {
-        this.#released = true;
-        clearStoredSession();
-      }
-      const wantPollMs = this.#pending ? PENDING_POLL_MS : STATE_POLL_MS;
-      if (wantPollMs !== this.#pollIntervalMs && !this.#apiGone && !this.#released) {
-        this.#pollIntervalMs = wantPollMs;
-        window.clearInterval(this.#pollTimer);
-        this.#pollTimer = window.setInterval(() => void this.#pollState(), this.#pollIntervalMs);
-      }
-      this.render();
     } catch {
-      // Network failure: screen ui has exited (it exits when the screen
-      // session ends), so its API will not come back.
-      this.#endApi();
+      this.#onStateFetchNetworkError();
+      return;
     }
+    // Reset transient network-error counter on any HTTP response; 401/403 end immediately.
+    this.#stateFetchFailures = 0;
+    this.#clearStateRetryTimer();
+    if (res.status === 401 || res.status === 403) {
+      this.#endApi(); // the session this page holds is no longer valid
+      return;
+    }
+    if (!res.ok || this.#apiGone) return;
+    let st: UIStateView;
+    try {
+      st = (await res.json()) as UIStateView;
+    } catch {
+      this.#onStateFetchNetworkError();
+      return;
+    }
+    // The API may have gone (or the lease been released) while the body
+    // was in flight; a stale answer must not restore lease actions.
+    if (this.#apiGone || this.#released) return;
+    if (seq < this.#pollApplied) return; // a newer poll already answered
+    this.#pollApplied = seq;
+    this.#clockSkewSec = st.now_unix - Date.now() / 1000;
+    this.#lease = st.lease ?? null;
+    this.#pending = st.pending ?? null;
+    this.#stateKnown = true;
+    if (this.#carrierChangePending) {
+      // The carrier changed while this first answer was in flight: it
+      // may predate the change, so read again now and after the cache.
+      this.#carrierChangePending = false;
+      this.#refreshLink();
+    }
+    if (st.released) {
+      this.#released = true;
+      clearStoredSession();
+      this.#clearStateRetryTimer();
+      window.clearInterval(this.#pollTimer);
+      window.clearTimeout(this.#linkTimer);
+      this.#consumer.terminate();
+    }
+    const wantPollMs = this.#pending ? PENDING_POLL_MS : STATE_POLL_MS;
+    if (wantPollMs !== this.#pollIntervalMs && !this.#apiGone && !this.#released) {
+      this.#pollIntervalMs = wantPollMs;
+      window.clearInterval(this.#pollTimer);
+      this.#pollTimer = window.setInterval(() => void this.#pollState(), this.#pollIntervalMs);
+    }
+    this.render();
   }
 
   async #onRelease(): Promise<void> {
@@ -1821,7 +2050,11 @@ class ScreenShell {
       }
       this.#released = true;
       clearStoredSession();
+      this.#clearStateRetryTimer();
+      window.clearInterval(this.#pollTimer);
+      window.clearTimeout(this.#linkTimer);
       this.#message = SCREEN_COPY[activeLang].releaseSuccessNote;
+      this.#consumer.terminate();
     } catch (err) {
       this.#message = SCREEN_COPY[activeLang].releaseFailedNote(
         err instanceof Error ? err.message : String(err),
@@ -1900,12 +2133,15 @@ class ScreenShell {
     if (st.connected) {
       this.#wasConnected = true;
       this.#everConnected = true;
-    } else if (this.#wasConnected) {
-      // The stream dropped: ask the API now whether screen ui is still there
-      // (a WebSocket-only failure keeps the lease and release available).
+    } else if (this.#wasConnected || st.wsDisconnects > this.#lastSeenDisconnects) {
+      // The stream dropped (or a reconnect attempt closed): ask the API now
+      // whether screen ui is still there (a WebSocket-only failure keeps the
+      // lease and release available).
       this.#wasConnected = false;
+      this.#lastSeenDisconnects = st.wsDisconnects;
       void this.#pollState();
     }
+    this.#lastSeenDisconnects = st.wsDisconnects;
     const hello = st.hello;
     if (this.#pending !== null) {
       this.#wasWaiting = true;
@@ -1931,15 +2167,17 @@ class ScreenShell {
       this.#apiGone ||
       (st.transportClosed && hello === null && this.#pending === null && this.#stateKnown);
     const phase =
-      this.#released || st.end !== null || (!st.connected && hello !== null) || preHelloEnded
+      this.#released || st.end !== null || (st.transportClosed && hello !== null) || preHelloEnded
         ? "ended"
         : carrier === "booting"
           ? "booting"
-          : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
-            ? carrier
-            : st.connected && hello
-              ? "live"
-              : "connecting";
+          : hello !== null && (!st.connected || st.reconnecting)
+            ? "reconnecting"
+            : st.connected && hello && (carrier === "switching" || carrier === "reconnecting")
+              ? carrier
+              : st.connected && hello
+                ? "live"
+                : "connecting";
     this.#app.dataset.rights = rights;
     this.#app.dataset.phase = phase;
     this.#app.dataset.platform = hello?.platform ?? "";
