@@ -578,8 +578,19 @@ func (s *Server) SetEnded(cause, detail string, endedAt time.Time) {
 	s.SetEndedWithReport(cause, detail, endedAt, nil)
 }
 
+func (s *Server) finalizeActiveLinkLocked() {
+	if s.active != nil && s.active.Link != nil {
+		// The lend is over: the last telemetry is final, never live.
+		ended := s.active.Link.Ended()
+		s.active.Link = &ended
+	}
+}
+
 // SetEndedWithReport transitions the page to the final ended state and records
-// the zero-secret CloseReport (spec §5.6) when available.
+// the zero-secret CloseReport (spec §5.6) when available. If the page already
+// transitioned to PhaseEnded without a CloseReport (for example via POST /api/stop
+// before worker teardown completed), the first non-nil report is attached once
+// without overwriting the recorded terminal cause or detail.
 func (s *Server) SetEndedWithReport(cause, detail string, endedAt time.Time, report *lend.CloseReport) {
 	s.mu.Lock()
 	if !s.closed {
@@ -600,11 +611,12 @@ func (s *Server) SetEndedWithReport(cause, detail string, endedAt time.Time, rep
 			if s.keepAwakeStatus == KeepAwakeActive || s.keepAwakeStatus == KeepAwakeStarting {
 				s.keepAwakeStatus = KeepAwakeEnded
 			}
-			if s.active != nil && s.active.Link != nil {
-				// The lend is over: the last telemetry is final, never live.
-				ended := s.active.Link.Ended()
-				s.active.Link = &ended
-			}
+			s.finalizeActiveLinkLocked()
+			s.broadcastLocked()
+		} else if report != nil && s.closeReport == nil {
+			cp := report.Sanitized()
+			s.closeReport = &cp
+			s.finalizeActiveLinkLocked()
 			s.broadcastLocked()
 		}
 	}
@@ -815,6 +827,10 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		if c.OwnerAttribution != nil {
 			cp := c.OwnerAttribution.Sanitized()
 			c.OwnerAttribution = &cp
+		}
+		if c.Link != nil {
+			ls := c.Link.Sanitized()
+			c.Link = &ls
 		}
 		actCopy = &c
 	}
@@ -1413,6 +1429,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.phase != PhaseEnded {
 		s.phase = PhaseEnded
+		s.stopIdleTimerLocked()
 		s.terminalCause = lend.CauseOwnerRevoked
 		s.terminalDetail = "stopped from lend page"
 		s.endedAt = s.nowFn().UTC().Format(time.RFC3339)
@@ -1420,6 +1437,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 		if s.keepAwakeStatus == KeepAwakeActive || s.keepAwakeStatus == KeepAwakeStarting {
 			s.keepAwakeStatus = KeepAwakeEnded
 		}
+		s.finalizeActiveLinkLocked()
 		s.broadcastLocked()
 	}
 	snap := s.snapshotLocked()
