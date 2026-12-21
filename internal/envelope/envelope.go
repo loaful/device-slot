@@ -60,6 +60,7 @@ const (
 	CodeHeldByOther           Code = "held_by_other"
 	CodeResourceLocked        Code = "resource_locked"
 	CodeLendRouteOccupied     Code = "lend_route_occupied"
+	CodeLeasePending          Code = "lease_pending"
 	CodeLeaseExpired          Code = "lease_expired"
 	CodePreempted             Code = "preempted"
 	CodeFenceMismatch         Code = "fence_mismatch"
@@ -130,6 +131,7 @@ var codeTable = []CodeInfo{
 	{CodeHeldByOther, 5, false, "the slot is leased by another owner or principal; nothing was changed"},
 	{CodeResourceLocked, 5, true, "another device-slot process holds the pool lock; retry after details.retry_after_ms"},
 	{CodeLendRouteOccupied, 5, true, "another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired"},
+	{CodeLeasePending, 5, true, "the borrow request is not live yet (waiting for owner consent or connecting); call borrow wait --request again"},
 	{CodeLeaseExpired, 5, false, "the lease expired before the operation completed"},
 	{CodePreempted, 5, false, "the lease was preempted by the host owner"},
 	{CodeFenceMismatch, 5, false, "the presented lease id or fence does not match the active generation"},

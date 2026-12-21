@@ -97,6 +97,7 @@ func borrowVerbs(program string) []*registry.Verb {
 				{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
 				{Name: "ui", Kind: registry.FlagBool, Help: "open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold"},
 				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser"},
+				{Name: "detach", Kind: registry.FlagBool, Help: "print web_url and a request_id, then exit 0 while a detached worker waits for consent and holds the session (implies --hold; follow with borrow wait|status|release --request)"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "validate flags, broker URL, open origin, and command without contacting the broker or creating files"},
 			},
 			Guardrails: []string{
@@ -109,32 +110,39 @@ func borrowVerbs(program string) []*registry.Verb {
 				"task mode (`borrow --hold`) prints active socket endpoints, ANDROID_SERIAL, and DEVICE_SLOT_LEASE only after CommitAck; release with `borrow release --lease <id>` (never attaches to latest)",
 				"preview mode (`borrow --ui`, implies --hold) binds 127.0.0.1:0 screen WebUI immediately in waiting state before lend_link is emitted, then transitions the open tab to live device control upon CommitAck",
 				"a path switch or reconnect keeps the lease, sockets, and preview tab but ends every in-flight ADB stream with EOF and no replay (a running `adb install` fails, a streaming `adb logcat` stops): re-run it; a new open while nothing is serving fails at once as retryable instead of waiting",
+				"detached mode (`borrow --detach`) prints web_url (one bearer for the phone owner), offer_expires_at, caller_fingerprint, rights, and request_id once the worker's /v1/lend wait is open; never the rid; refuses -- <cmd>",
 			},
 			Examples: []string{
 				program + " borrow --broker https://relay.example.com/slot --ui",
 				program + " borrow --broker https://relay.example.com/slot -- adb devices",
 				program + " borrow --broker https://relay.example.com/slot --rights info -- adb get-state",
 				program + " borrow --broker https://relay.example.com/slot --hold",
+				program + " --json borrow --broker https://relay.example.com/slot --detach",
 			},
 			Run:  runBorrow,
 			Text: textBorrowPreview,
 		},
 		borrowClaimVerb(program),
+		borrowWaitVerb(program),
+		borrowStatusVerb(program),
 		{
 			Path:       []string{"borrow", "release"},
-			Summary:    "release an active `borrow --hold` task session by explicit lease id",
+			Summary:    "release an active `borrow --hold` task session by explicit lease id, or a `borrow --detach` request in any phase",
 			Mutating:   true,
 			Idempotent: false,
 			Flags: []registry.Flag{
 				{Name: "lease", Kind: registry.FlagString, Input: sanitize.ID, Help: "exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)"},
+				{Name: "request", Kind: registry.FlagString, Input: sanitize.ID, Help: "request id printed by borrow --detach: releases it while pending, connecting, or live"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "check whether the named borrow --hold control socket exists without releasing"},
 			},
 			Guardrails: []string{
 				"requires explicit --lease <id> or DEVICE_SLOT_LEASE; never attaches to a latest session",
 				"communicates only over the holder's owner-private 0600 AF_UNIX control socket; never kills a PID read from a file",
+				"--request replies only once the request has ended; a pending request is cancelled, a live one released as with --lease",
 			},
 			Examples: []string{
 				program + " borrow release --lease sl-1234567890ab",
+				program + " borrow release --request br-0123456789abcdef",
 			},
 			Run:  runBorrowRelease,
 			Text: textBorrowRelease,
@@ -212,25 +220,51 @@ type borrowControlStatus struct {
 	linkFn func() lend.LinkStatus
 }
 
+// borrowControlServer serves one-line `<op> <id> [args]` requests on an
+// owner-private 0600 AF_UNIX socket under a bctl/<id>.json pointer. A lease
+// server (`borrow --hold`) answers status and release; a request server
+// (`borrow --detach`) also answers wait.
 type borrowControlServer struct {
 	sockPath  string
 	tmpDir    string
 	dirPath   string
 	ptrPath   string
-	leaseID   string
-	status    borrowControlStatus
-	onRelease func() (confirmed bool)
+	id        string
+	idKind    string         // "lease" or "request", for error text
+	ops       map[string]int // op -> maximum extra arguments
+	handle    func(op string, args []string) string
 	ln        net.Listener
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
 
+// startBorrowControlServer binds the lease-keyed control socket of a live
+// borrow --hold session.
 func startBorrowControlServer(stateDir, leaseID string, status borrowControlStatus, onRelease func() bool) (*borrowControlServer, error) {
-	if stateDir == "" || leaseID == "" || onRelease == nil {
+	if onRelease == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "borrow control server requires stateDir, leaseID, and onRelease")
+	}
+	return bindBorrowControl(stateDir, leaseID, "lease", map[string]int{"status": 0, "release": 0}, func(op string, _ []string) string {
+		if op == "status" {
+			st := status
+			st.LeaseID = leaseID
+			if st.linkFn != nil {
+				ls := st.linkFn().Sanitized()
+				st.Link = &ls
+			}
+			raw, _ := json.Marshal(st)
+			return "OK " + string(raw)
+		}
+		return fmt.Sprintf("OK confirmed=%v", onRelease())
+	})
+}
+
+func bindBorrowControl(stateDir, leaseID, idKind string, ops map[string]int, handle func(op string, args []string) string) (*borrowControlServer, error) {
+	if stateDir == "" || leaseID == "" || handle == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "borrow control server requires stateDir, leaseID, and onRelease")
 	}
 	if sanitize.Check(sanitize.ID, leaseID) != "" {
-		return nil, envelope.New(envelope.CodeInvalidInput, "invalid borrow lease id %q", leaseID)
+		return nil, envelope.New(envelope.CodeInvalidInput, "invalid borrow %s id %q", idKind, leaseID)
 	}
 	dir := borrowControlDir(stateDir)
 	ptrPath := borrowControlPointerFile(stateDir, leaseID)
@@ -282,14 +316,15 @@ func startBorrowControlServer(stateDir, leaseID string, status borrowControlStat
 	}
 	store.SweepStaleControlPointers(dir, filepath.Base(ptrPath), "", store.BorrowControlTempPrefix, false, probeBorrowUnixSocketDead)
 	srv := &borrowControlServer{
-		sockPath:  sockPath,
-		tmpDir:    tmpDir,
-		dirPath:   dir,
-		ptrPath:   ptrPath,
-		leaseID:   leaseID,
-		status:    status,
-		onRelease: onRelease,
-		ln:        ln,
+		sockPath: sockPath,
+		tmpDir:   tmpDir,
+		dirPath:  dir,
+		ptrPath:  ptrPath,
+		id:       leaseID,
+		idKind:   idKind,
+		ops:      ops,
+		handle:   handle,
+		ln:       ln,
 	}
 	srv.wg.Add(1)
 	go srv.acceptLoop()
@@ -333,46 +368,40 @@ func (s *borrowControlServer) handleConn(conn net.Conn) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) != 2 || (fields[0] != "release" && fields[0] != "status") {
+	maxArgs, known := 0, false
+	if len(fields) >= 2 {
+		maxArgs, known = s.ops[fields[0]]
+	}
+	if !known || len(fields)-2 > maxArgs {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = fmt.Fprintf(conn, "ERR invalid_input malformed borrow control request\n")
 		return
 	}
-	if fields[1] != s.leaseID {
+	if fields[1] != s.id {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_, _ = fmt.Fprintf(conn, "ERR fence_mismatch expected lease %s got %s\n", s.leaseID, fields[1])
+		_, _ = fmt.Fprintf(conn, "ERR fence_mismatch expected %s %s got %s\n", s.idKind, s.id, fields[1])
 		return
 	}
-	if fields[0] == "status" {
-		st := s.status
-		st.LeaseID = s.leaseID
-		if st.linkFn != nil {
-			ls := st.linkFn().Sanitized()
-			st.Link = &ls
-		}
-		raw, _ := json.Marshal(st)
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_, _ = fmt.Fprintf(conn, "OK %s\n", raw)
-		return
-	}
-	confirmed := s.onRelease()
+	reply := s.handle(fields[0], fields[2:])
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if confirmed {
-		_, _ = fmt.Fprintf(conn, "OK confirmed=true\n")
-	} else {
-		_, _ = fmt.Fprintf(conn, "OK confirmed=false\n")
-	}
+	_, _ = fmt.Fprintf(conn, "%s\n", reply)
 }
 
 // borrowControlCall sends one `<op> <lease>` line to the borrow --hold
 // control socket and returns its trimmed reply line and resolved socket path.
 func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (string, string, error) {
+	return borrowControlCallWithin(ctx, stateDir, leaseID, borrowControlDialTimeout, op)
+}
+
+// borrowControlCallWithin is borrowControlCall with a caller-chosen bound
+// for the whole call; a `wait` long-poll needs more than the dial timeout.
+func borrowControlCallWithin(ctx context.Context, stateDir, leaseID string, within time.Duration, op string, args ...string) (string, string, error) {
 	sockPath, err := resolveBorrowControlSocket(stateDir, leaseID)
 	if err != nil {
 		return "", "", err
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, borrowControlDialTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 	var d net.Dialer
 	conn, err := d.DialContext(callCtx, "unix", sockPath)
@@ -389,7 +418,7 @@ func borrowControlCall(ctx context.Context, stateDir, leaseID, op string) (strin
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
-	if _, err := fmt.Fprintf(conn, "%s %s\n", op, leaseID); err != nil {
+	if _, err := fmt.Fprintf(conn, "%s\n", strings.Join(append([]string{op, leaseID}, args...), " ")); err != nil {
 		return "", sockPath, envelope.New(envelope.CodeInternal, "send borrow %s request: %v", op, err)
 	}
 	reply, err := bufio.NewReader(conn).ReadString('\n')
@@ -449,6 +478,9 @@ func requestBorrowControlReleaseWithSocket(ctx context.Context, stateDir, leaseI
 // --- borrow run ---
 
 func textBorrowPreview(d any) string {
+	if o, ok := d.(borrowDetachOutput); ok {
+		return textBorrowDetach(o)
+	}
 	p := d.(map[string]any)
 	if hold, _ := p["hold"].(bool); hold {
 		return fmt.Sprintf("dry-run borrow --hold via %v (open_origin=%v rights=%v ttl=%vs offer_ttl=%vs transport=%v direct_timeout=%vs stun=%v)",
@@ -751,15 +783,19 @@ func (b *borrowUIBridge) close() {
 	_ = b.srv.Close()
 }
 
-func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
+func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr error) {
 	path := []string{"borrow"}
 	ui := in.Bool("ui")
 	noOpen := in.Bool("no-open")
 	if noOpen && !ui {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--no-open requires --ui")
 	}
-	hold := in.Bool("hold") || ui
+	detach := in.Bool("detach")
 	tail := in.Tail()
+	if detach && len(tail) > 0 {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--detach cannot be combined with -- <cmd>")
+	}
+	hold := in.Bool("hold") || ui || detach
 	if ui && len(tail) > 0 {
 		return registry.Result{}, registry.UsageFor(env.Program, path, "--ui cannot be combined with -- <cmd>")
 	}
@@ -899,8 +935,36 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 
-	ctx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
+	if detach && svc.detach == nil {
+		// Launcher: the worker runs this same borrow, mints every secret,
+		// and reports ready once its /v1/lend wait is open.
+		raw, publish, err := spawnDetached(env, env.Args, detachStartupBound)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		var out borrowDetachOutput
+		if err := json.Unmarshal(raw, &out); err != nil || out.RequestID == "" || out.WebURL == "" {
+			publish(false)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "detached borrow returned malformed output")
+		}
+		return registry.Result{Data: out, Published: publish}, nil
+	}
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
 	defer stopSig()
+	ctx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
+
+	// Detached worker: the request (record + control socket) exists before
+	// anything is printed and reaches ended on every exit below.
+	var req *borrowRequest
+	if detach {
+		req, err = startBorrowRequest(stateDir, os.Getpid(), env.Now, cancelRun)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		defer func() { req.finish(runErr, sigCtx.Err() != nil) }()
+	}
 
 	var uiBridge *borrowUIBridge
 	if ui {
@@ -944,6 +1008,9 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 	if uiBridge != nil {
 		uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt, webURL)
 	}
+	if req != nil {
+		req.setOfferExpires(sec.ExpiresAt)
+	}
 	offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
 		Now:           env.Now,
 		NowMono:       svc.nowMono,
@@ -978,7 +1045,30 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 						evt.ScreenUIOpened = &opened
 					}
 				}
-				writeStderrJSONLine(env.Streams.Err, evt)
+				if req == nil {
+					writeStderrJSONLine(env.Streams.Err, evt)
+					return
+				}
+				waitArgv, releaseArgv := borrowRequestArgv(env.Program, req.id)
+				if svc.detach.ready(borrowDetachOutput{
+					RequestID:         req.id,
+					WebURL:            evt.WebURL,
+					OfferExpiresAt:    evt.OfferExpiresAt,
+					CallerFingerprint: evt.CallerFingerprint,
+					Rights:            evt.Rights,
+					Platform:          evt.Platform,
+					Kind:              evt.Kind,
+					RequireScreen:     evt.RequireScreen,
+					TTLSec:            evt.TTLSec,
+					ScreenUIOrigin:    evt.ScreenUIOrigin,
+					ScreenUIURL:       evt.ScreenUIURL,
+					ScreenUIOpened:    evt.ScreenUIOpened,
+					WaitArgv:          waitArgv,
+					ReleaseArgv:       releaseArgv,
+				}) != nil {
+					// Nobody saw the link: withdraw the offer.
+					req.markUnpublished()
+				}
 			})
 		},
 	})
@@ -1001,7 +1091,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 
-	return runCallerGranted(env, ctx, callerGrantedRun{
+	run := callerGrantedRun{
 		command:       "borrow.run",
 		boot:          bootRes,
 		secret:        sec,
@@ -1018,7 +1108,12 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		stateDir:      stateDir,
 		uiBridge:      uiBridge,
 		stopSignals:   stopSig,
-	})
+	}
+	if req != nil {
+		req.connecting()
+		run.onLive, run.onEnded = req.live, req.ended
+	}
+	return runCallerGranted(env, ctx, run)
 }
 
 // callerGrantedRun is everything the post-Grant Caller body needs, resolved
@@ -1044,6 +1139,11 @@ type callerGrantedRun struct {
 	// stopSignals ends ctx's signal capture before command mode forwards
 	// SIGINT/SIGTERM to its child.
 	stopSignals func()
+	// onLive, when set, receives the hold endpoints and the release a
+	// `borrow release` would run, instead of printing the hold envelope
+	// (a detached request). onEnded receives the cause the hold ended with.
+	onLive  func(info borrowHoldInfo, release func() bool)
+	onEnded func(cause tunnel.CloseCause)
 }
 
 // runCallerGranted runs a granted Caller session to its end: path
@@ -1703,14 +1803,15 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
 	}
-	bctlSrv, err := startBorrowControlServer(stateDir, tk.LeaseID, bctlStatus, func() bool {
+	releaseHold := func() bool {
 		select {
 		case holdStopCh <- struct{}{}:
 		default:
 		}
 		<-teardownDone
 		return releaseConfirmed.Load()
-	})
+	}
+	bctlSrv, err := startBorrowControlServer(stateDir, tk.LeaseID, bctlStatus, releaseHold)
 	if err != nil {
 		teardown(true, tunnel.CauseCallerReleased, "control_bind_failed")
 		return registry.Result{}, err
@@ -1774,9 +1875,13 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 			}
 		}
 	}
-	meta := envelope.MetaFor(r.command, env.Now(), true)
-	meta.TraceID = env.TraceID
-	envelope.Write(env.Streams, env.Format, envelope.Response{Data: holdInfo, Meta: meta}, textBorrowHold)
+	if r.onLive != nil {
+		r.onLive(holdInfo, releaseHold)
+	} else {
+		meta := envelope.MetaFor(r.command, env.Now(), true)
+		meta.TraceID = env.TraceID
+		envelope.Write(env.Streams, env.Format, envelope.Response{Data: holdInfo, Meta: meta}, textBorrowHold)
+	}
 
 	var (
 		endCause    tunnel.CloseCause
@@ -1848,6 +1953,9 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	}
 	if sendRelease {
 		ev.ReleaseConfirmed = &confirmed
+	}
+	if r.onEnded != nil {
+		r.onEnded(rep.Cause)
 	}
 	emitStderr(ev)
 
@@ -1926,6 +2034,9 @@ type borrowReleaseOutput struct {
 	DryRun        bool   `json:"dry_run"`
 	LeaseID       string `json:"lease_id"`
 	ControlSocket string `json:"control_socket"`
+	// Set only by `borrow release --request`.
+	RequestID string `json:"request_id,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
 }
 
 func closeBorrowEndpoints(adapterSrv *adbadapter.Server, iosSockSrv *ioscap.LocalServer, screenProxy *screen.RemoteProxy) {
@@ -1942,6 +2053,31 @@ func closeBorrowEndpoints(adapterSrv *adbadapter.Server, iosSockSrv *ioscap.Loca
 
 func runBorrowRelease(env *registry.Env, in registry.Input) (registry.Result, error) {
 	path := []string{"borrow", "release"}
+	if in.Given("request") {
+		if in.Given("lease") {
+			return registry.Result{}, registry.UsageFor(env.Program, path, "choose one of --lease and --request")
+		}
+		id, err := borrowRequestArg(env, in, path)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		stateDir, err := StateDir(env.Getenv, env.Home)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		if in.Bool("dry-run") {
+			st, err := queryBorrowRequest(context.Background(), stateDir, id, "status", 0)
+			if err != nil {
+				return registry.Result{}, err
+			}
+			return ok(borrowReleaseOutput{DryRun: true, RequestID: id, LeaseID: st.LeaseID, Outcome: st.Outcome})
+		}
+		out, err := releaseBorrowRequest(stateDir, id)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		return ok(out)
+	}
 	leaseID := strings.TrimSpace(in.Str("lease"))
 	if leaseID == "" {
 		leaseID = strings.TrimSpace(env.Getenv("DEVICE_SLOT_LEASE"))
@@ -1988,6 +2124,12 @@ func runBorrowRelease(env *registry.Env, in registry.Input) (registry.Result, er
 
 func textBorrowRelease(d any) string {
 	o := d.(borrowReleaseOutput)
+	if o.RequestID != "" {
+		if o.DryRun {
+			return fmt.Sprintf("dry-run: would release borrow request %s", o.RequestID)
+		}
+		return fmt.Sprintf("released borrow request %s (%s, confirmed=%v)", o.RequestID, o.Outcome, o.Confirmed)
+	}
 	if o.DryRun {
 		return fmt.Sprintf("dry-run: would release borrow --hold session %s (%s)", o.LeaseID, o.ControlSocket)
 	}

@@ -73,6 +73,7 @@ type detachHandoff struct {
 var detachedVerbs = map[string]bool{
 	"lend.offer":   true,
 	"screen.serve": true,
+	"borrow.run":   true,
 }
 
 // spawnDetached runs the launcher side for the current invocation: it spawns
