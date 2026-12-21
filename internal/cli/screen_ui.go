@@ -211,6 +211,38 @@ func openScreenUIURL(ctx context.Context, env *registry.Env, noOpen bool, launch
 	return "", true, nil
 }
 
+// localScreenUI is the loopback WebUI bound to a local session this process
+// serves: Release goes through the serve's own owner and generation.
+type localScreenUI struct {
+	srv      *screenui.Server
+	lease    *screenUILease
+	url      string // the single-use launch URL, set only when no browser opened it
+	opened   bool
+	warnings []string
+}
+
+// startLocalScreenUI starts the WebUI for ls and opens the default browser
+// through the stdin launch path unless noOpen.
+func startLocalScreenUI(ctx context.Context, env *registry.Env, ls *localScreenSession, noOpen bool) (*localScreenUI, error) {
+	lease := selfHostedScreenUILease(ls)
+	srv, err := screenui.Start(screenui.Config{
+		SocketPath: ls.socketPath(),
+		Now:        env.Now,
+		Lease:      lease.read,
+		Release:    lease.release,
+	})
+	if err != nil {
+		return nil, err
+	}
+	launchURL, err := srv.MintLaunchURL()
+	if err != nil {
+		_ = srv.Close()
+		return nil, err
+	}
+	urlOut, opened, warnings := openScreenUIURL(ctx, env, noOpen, launchURL)
+	return &localScreenUI{srv: srv, lease: lease, url: urlOut, opened: opened, warnings: warnings}, nil
+}
+
 func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) (registry.Result, error) {
 	noOpen := in.Bool("no-open")
 	runCtx, sigExit, stopSig := signalContext()
@@ -235,26 +267,13 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 	}
 	defer ls.close(envelope.CodeLeaseExpired)
 
-	lease := selfHostedScreenUILease(ls)
-	cfg := screenui.Config{
-		SocketPath: ls.socketPath(),
-		Now:        env.Now,
-		Lease:      lease.read,
-		Release:    lease.release,
-	}
-	srv, err := screenui.Start(cfg)
+	ui, err := startLocalScreenUI(runCtx, env, ls, noOpen)
 	if err != nil {
 		return registry.Result{}, err
 	}
-	defer srv.Close()
-
-	launchURL, err := srv.MintLaunchURL()
-	if err != nil {
-		return registry.Result{}, err
-	}
-	urlOut, opened, warnings := openScreenUIURL(runCtx, env, noOpen, launchURL)
+	defer ui.srv.Close()
 	if code, interrupted := sigExit(); interrupted {
-		_ = srv.Close()
+		_ = ui.srv.Close()
 		ls.close(envelope.CodeLeaseExpired)
 		return registry.Result{RawExit: &code}, nil
 	}
@@ -265,20 +284,20 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 		Slot:       serveInfo.Slot,
 		LeaseID:    serveInfo.LeaseID,
 		Fence:      serveInfo.Fence,
-		Origin:     srv.Origin(),
-		URL:        urlOut,
-		Opened:     opened,
+		Origin:     ui.srv.Origin(),
+		URL:        ui.url,
+		Opened:     ui.opened,
 		SelfHosted: true,
 		Rights:     serveInfo.Rights,
 		Width:      serveInfo.Width,
 		Height:     serveInfo.Height,
 		DeviceName: serveInfo.DeviceName,
-		Lease:      lease,
+		Lease:      ui.lease,
 	}
 
 	meta := envelope.MetaFor("screen.ui", env.Now(), true)
 	meta.TraceID = env.TraceID
-	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: warnings}, textScreenUI)
+	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: ui.warnings}, textScreenUI)
 
 	exitCode := 0
 	select {
@@ -290,7 +309,7 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 	case <-ls.bridge.Done():
 	}
 
-	_ = srv.Close()
+	_ = ui.srv.Close()
 	ls.close(envelope.CodeLeaseExpired)
 	return registry.Result{RawExit: &exitCode}, nil
 }

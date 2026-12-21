@@ -71,7 +71,8 @@ type detachHandoff struct {
 
 // detachedVerbs lists the verbs a detached worker may run.
 var detachedVerbs = map[string]bool{
-	"lend.offer": true,
+	"lend.offer":   true,
+	"screen.serve": true,
 }
 
 // spawnDetached runs the launcher side for the current invocation: it spawns

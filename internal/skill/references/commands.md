@@ -90,7 +90,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: lease deadline time-to-live (1s..4h)
   - `--wait`: bounded wait for a free slot (0s..10m)
   - `--dry-run`: preview slot and DevTools policy resolution without acquiring a lease or opening a socket
-- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
+- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--ui] [--no-open] [--detach] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
   - `--phone`: select Android phone role slot
   - `--fold`: select Android fold role slot
   - `--emulator`: select Android emulator slot
@@ -104,6 +104,9 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--max-size`: max video dimension (<= 1920)
   - `--max-fps`: max video FPS (<= 60)
   - `--bit-rate`: video bit rate bps (<= 8000000)
+  - `--ui`: also serve the loopback screen WebUI for this lease and open it in the default browser
+  - `--no-open`: with --ui: put the single-use screen_ui_url in the output instead of opening a browser
+  - `--detach`: exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)
   - `--dry-run`: preview slot and encoder bounds without mutating
 - `device-slot screen tap <x> <y> [--hold-ms <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch tap at (x, y) over screen.sock (mutating, --dry-run)
   - `<x>` (id): X pixel coordinate
