@@ -100,6 +100,8 @@ export interface LendCopy {
   dtActivePath: string;
   dtActiveLink: string;
   dtActiveWDA: string;
+  activeDetailsSummary: string;
+  deviceScrollCue: string;
   capADB: string;
   capIOSCLI: string;
   capLiveScreen: string;
@@ -181,7 +183,7 @@ export const COPY: Record<Lang, LendCopy> = {
     dtFp: "请求方密钥指纹 (C)",
     dtBroker: "中继服务",
     dtRights: "申请权限",
-    dtDeadline: "借出时长与截止时间",
+    dtDeadline: "时长与截止",
     advisoryLabel: "参考命令（未验证，请求方可执行授权范围内任意操作）",
     rightsDebug: "debug（完整 ADB shell、安装、logcat 及屏幕画面与操作；授予 shell 权限，对方可自行推送并运行程序；禁止 forward、reverse 与 DevTools）",
     rightsDebugIOS: "debug（远程 iOS CLI 调试：安装、启动、查看应用与日志、截图及应用数据读写；未启用 WDA 时无实时屏幕画面）",
@@ -235,8 +237,8 @@ export const COPY: Record<Lang, LendCopy> = {
     consentInfo: function (hhmm: string): string {
       return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前读取这部设备的设备状态与固定型号、SDK 属性（只读，不能查看屏幕或运行 ADB shell）。";
     },
-    virtualDebugNoticeEmulator: "注意：Virtual device can reach this Mac's loopback services under Debug rights。",
-    virtualDebugNoticeSimulator: "注意：Debug rights let the borrower run programs on this Mac as you。",
+    virtualDebugNoticeEmulator: "注意：调试权限下，虚拟设备可访问这台 Mac 的本机回环服务。",
+    virtualDebugNoticeSimulator: "注意：调试权限允许借用方以你的本机用户身份在这台 Mac 上运行程序。",
     btnRefresh: "重新检查",
     btnRefreshing: "正在检查…",
     btnCancel: "取消",
@@ -280,6 +282,8 @@ export const COPY: Record<Lang, LendCopy> = {
     dtActivePath: "初始路径",
     dtActiveLink: "链路状态",
     dtActiveWDA: "iOS 屏幕 (WDA)",
+    activeDetailsSummary: "连接与防休眠详情",
+    deviceScrollCue: "向下滚动查看更多设备",
     capADB: "ADB",
     capIOSCLI: "iOS CLI",
     capLiveScreen: "实时屏幕",
@@ -536,8 +540,8 @@ export const COPY: Record<Lang, LendCopy> = {
     dtCaller: "Caller",
     dtFp: "Caller key fingerprint (C)",
     dtBroker: "Broker",
-    dtRights: "Requested rights",
-    dtDeadline: "Duration & deadline",
+    dtRights: "Rights",
+    dtDeadline: "Duration",
     advisoryLabel: "Advisory command (unverified; caller may run anything allowed by granted rights):",
     rightsDebug: "debug (full ADB shell/install/logcat plus screen video and input; grants shell so caller can push/run binaries; no forward, reverse, or DevTools)",
     rightsDebugIOS: "debug (remote iOS CLI debugging: install, launch, inspect apps/logs, screenshot, and app data pull/push; CLI-only, no live screen stream)",
@@ -636,6 +640,8 @@ export const COPY: Record<Lang, LendCopy> = {
     dtActivePath: "Initial path",
     dtActiveLink: "Link",
     dtActiveWDA: "iOS Screen (WDA)",
+    activeDetailsSummary: "Connection & keep-awake details",
+    deviceScrollCue: "Scroll for more devices",
     capADB: "ADB",
     capIOSCLI: "iOS CLI",
     capLiveScreen: "Live screen",

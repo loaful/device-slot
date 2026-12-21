@@ -27,19 +27,19 @@
       <nav class="phase-rail" id="stepper-nav" aria-label="借出流程进度">
         <ol id="stepper" class="stepper">
           <li id="step-connect" class="step is-current is-busy" aria-current="step">
-            <span class="step-dot" id="step-connect-dot" aria-hidden="true"></span>
+            <span class="step-dot" id="step-connect-dot" aria-hidden="true">1</span>
             <span class="step-label" id="step-connect-label">连接中</span>
           </li>
           <li id="step-review" class="step is-upcoming">
-            <span class="step-dot" id="step-review-dot" aria-hidden="true"></span>
+            <span class="step-dot" id="step-review-dot" aria-hidden="true">2</span>
             <span class="step-label" id="step-review-label">核对并选设备</span>
           </li>
           <li id="step-active" class="step is-upcoming">
-            <span class="step-dot" id="step-active-dot" aria-hidden="true"></span>
+            <span class="step-dot" id="step-active-dot" aria-hidden="true">3</span>
             <span class="step-label" id="step-active-label">借出中</span>
           </li>
           <li id="step-ended" class="step is-upcoming">
-            <span class="step-dot" id="step-ended-dot" aria-hidden="true"></span>
+            <span class="step-dot" id="step-ended-dot" aria-hidden="true">4</span>
             <span class="step-label" id="step-ended-label">已结束</span>
           </li>
         </ol>
@@ -98,7 +98,10 @@
       <section id="view-pending" class="workbench stage-enter" tabindex="-1" hidden aria-labelledby="pending-heading" aria-busy="false">
         <aside class="dossier-pane">
           <div id="caller-banner" class="trust-inline" role="status" hidden>
-            <span class="trust-dot" aria-hidden="true"></span>
+            <svg class="trust-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.25 13.75 12.5a.75.75 0 0 1-.65 1.12H2.9a.75.75 0 0 1-.65-1.12L8 2.25Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M8 6.25v3M8 11.25h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
             <span id="caller-badge" class="trust-label">[未验证的远程请求方]</span>
           </div>
 
@@ -113,13 +116,13 @@
           </div>
 
           <dl class="meta-grid">
-            <dt id="dt-caller">请求方</dt>
-            <dd id="meta-caller"></dd>
+            <dt id="dt-caller" hidden>请求方</dt>
+            <dd id="meta-caller" hidden></dd>
             <dt id="dt-broker">中继服务</dt>
             <dd><code id="meta-broker" class="mono-val"></code></dd>
             <dt id="dt-rights">申请权限</dt>
             <dd id="meta-rights"></dd>
-            <dt id="dt-deadline">借出时长与截止时间</dt>
+            <dt id="dt-deadline">时长与截止</dt>
             <dd id="meta-deadline" class="tabular"></dd>
           </dl>
 
@@ -150,7 +153,12 @@
 
           <fieldset class="device-fieldset" aria-labelledby="picker-heading">
             <legend id="picker-legend" class="sr-only">选择要借出的设备</legend>
-            <div id="device-list" class="device-list"></div>
+            <div id="device-list-wrap" class="device-list-wrap" data-scroll-top="false" data-scroll-bottom="false">
+              <div id="device-list" class="device-list"></div>
+              <div id="device-scroll-cue" class="device-scroll-cue" aria-hidden="true">
+                <span id="device-scroll-cue-label" class="device-scroll-pill">向下滚动查看更多</span>
+              </div>
+            </div>
           </fieldset>
           <p id="device-empty" class="empty-note" hidden>未检测到可用设备。请通过 USB 连接手机或启动模拟器后点击“重新检查”。</p>
 
@@ -267,15 +275,26 @@
           <dd id="active-rights"></dd>
           <dt id="dt-active-lease">租约与代际</dt>
           <dd><code id="active-lease" class="mono-val"></code></dd>
-          <dt id="dt-active-path">初始路径</dt>
-          <dd><code id="active-path" class="mono-val"></code></dd>
-          <dt id="dt-active-link" hidden>链路状态</dt>
-          <dd id="active-link-wrap" hidden><code id="active-link" class="mono-val"></code></dd>
-          <dt id="dt-active-wda" hidden>iOS 屏幕 (WDA)</dt>
-          <dd id="active-wda-wrap" hidden><code id="active-wda" class="mono-val"></code></dd>
-          <dt id="dt-active-ka">防休眠状态</dt>
-          <dd id="active-keep-awake"></dd>
         </dl>
+
+        <details id="active-details" class="session-details">
+          <summary id="active-details-summary">
+            <svg class="details-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="active-details-label">连接与防休眠详情</span>
+          </summary>
+          <dl class="meta-grid active-meta active-details-meta">
+            <dt id="dt-active-path">初始路径</dt>
+            <dd><code id="active-path" class="mono-val"></code></dd>
+            <dt id="dt-active-link" hidden>链路状态</dt>
+            <dd id="active-link-wrap" hidden><code id="active-link" class="mono-val"></code></dd>
+            <dt id="dt-active-wda" hidden>iOS 屏幕 (WDA)</dt>
+            <dd id="active-wda-wrap" hidden><code id="active-wda" class="mono-val"></code></dd>
+            <dt id="dt-active-ka">防休眠状态</dt>
+            <dd id="active-keep-awake"></dd>
+          </dl>
+        </details>
 
         <p class="muted small-note active-footnote">
           <span id="active-foot-p1">关闭此标签页不会中断借出，直到到期或对方释放。随时可从访达打开 </span><strong class="inline-em">device-slot Approver</strong><span id="active-foot-p2"> 重新查看本页。</span>
