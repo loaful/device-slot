@@ -242,3 +242,49 @@ func TestWorkerSendsTheSameReadyFrame(t *testing.T) {
 		t.Fatalf("deploy/cf-broker/src/data.ts lacks %q", want)
 	}
 }
+
+// TestClaimOfferReWaitsAfterABogusClaim: the offer worker answers a joiner
+// that fails its TLS pins by closing that pairing and waiting again on the
+// same rid, so a wrong-seed attempt never consumes the offer (spec §9.3).
+func TestClaimOfferReWaitsAfterABogusClaim(t *testing.T) {
+	_, wsBase, _ := startLendBroker(t, Config{BrokerID: "brk-claim-rewait"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r0 := lendTestRID(0xc7)
+
+	offer := mustDialLend(t, ctx, wsBase, offerQuery(r0))
+	readReady(t, ctx, offer)
+	bogus := mustDialLend(t, ctx, wsBase, "id="+r0+"&role=claim")
+	_ = bogus.Write(ctx, websocket.MessageBinary, []byte{22, 3, 1})
+	if _, _, err := offer.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The worker refuses the pins and drops this pairing.
+	_ = offer.Close(websocket.StatusNormalClosure, "bad claim")
+	if _, _, err := bogus.Read(ctx); err == nil {
+		t.Fatal("bogus claimer stayed paired")
+	}
+
+	var again *websocket.Conn
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ws, resp, err := dialLend(ctx, wsBase, offerQuery(r0))
+		if err == nil {
+			again = ws
+			break
+		}
+		if resp == nil || resp.StatusCode != http.StatusConflict || time.Now().After(deadline) {
+			t.Fatalf("re-wait on the same rid: %v (resp %v)", err, resp)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer again.CloseNow()
+	readReady(t, ctx, again)
+	real := mustDialLend(t, ctx, wsBase, "id="+r0+"&role=claim")
+	if err := real.Write(ctx, websocket.MessageBinary, []byte{9}); err != nil {
+		t.Fatal(err)
+	}
+	if typ, raw, err := again.Read(ctx); err != nil || typ != websocket.MessageBinary || len(raw) != 1 || raw[0] != 9 {
+		t.Fatalf("re-waited offer got %v %v %v", typ, raw, err)
+	}
+}

@@ -35,7 +35,9 @@ async function openRaw(path: string): Promise<{ ws: WebSocket; msgs: (string | A
   ws.binaryType = "arraybuffer";
   const msgs: (string | ArrayBuffer)[] = [];
   let closed = false;
-  ws.addEventListener("message", (ev) => msgs.push(ev.data as string | ArrayBuffer));
+  ws.addEventListener("message", (ev) => {
+    msgs.push(ev.data as string | ArrayBuffer);
+  });
   ws.addEventListener("close", () => {
     closed = true;
   });
@@ -196,7 +198,9 @@ describe("/v1/lend role=offer|claim", () => {
       const ows = offerResp.webSocket!;
       ows.binaryType = "arraybuffer";
       const msgs: (string | ArrayBuffer)[] = [];
-      ows.addEventListener("message", (ev) => msgs.push(ev.data as string | ArrayBuffer));
+      ows.addEventListener("message", (ev) => {
+        msgs.push(ev.data as string | ArrayBuffer);
+      });
       ows.accept();
       expect([101, 404, 409]).toContain(claimResp.status);
       if (claimResp.status === 101) {
@@ -212,5 +216,36 @@ describe("/v1/lend role=offer|claim", () => {
       expect(msgs[0]).toBe(LEND_READY_FRAME);
       ows.close(1000, "bye");
     }
+  });
+  it("lets the offer wait again on the same rid after a bogus claim pairs and the offer drops it", async () => {
+    const r0 = rid(20);
+    const exp = futureExp();
+    const offer = await openRaw(lendPath(r0, "offer", exp));
+    await eventually(async () => offer.msgs.length === 1);
+    const bogus = await Peer.open(lendPath(r0, "claim"));
+    bogus.ws.send(bin(22, 3, 1));
+    await eventually(async () => offer.msgs.length === 2);
+    // The worker refuses the pins and drops this pairing.
+    offer.ws.close(1000, "bad claim");
+    await eventually(async () => bogus.closed);
+
+    // The route frees once the old pairing has torn down (a brief 409 before).
+    let again: Awaited<ReturnType<typeof openRaw>> | undefined;
+    await eventually(async () => {
+      try {
+        again = await openRaw(lendPath(r0, "offer", exp));
+        return true;
+      } catch (e) {
+        expect(String(e)).toContain("upgrade failed: 409");
+        return false;
+      }
+    });
+    await eventually(async () => again!.msgs.length === 1);
+    expect(again!.msgs[0]).toBe(LEND_READY_FRAME);
+    const real = await Peer.open(lendPath(r0, "claim"));
+    real.ws.send(bin(9));
+    await eventually(async () => again!.msgs.length === 2);
+    expect(new Uint8Array(again!.msgs[1] as ArrayBuffer)).toEqual(new Uint8Array([9]));
+    real.close();
   });
 });
