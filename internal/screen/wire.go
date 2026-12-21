@@ -1,8 +1,10 @@
 package screen
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -422,12 +424,22 @@ func encodeJSONRecordBytes(typ RecordType, v any) ([]byte, error) {
 	return encodeRawRecordBytes(typ, raw)
 }
 
-func encodeVideoRecordBytes(f VideoFrame) ([]byte, error) {
+// encodeVideoRecordBytesInto encodes f into dst when cap(dst) is sufficient,
+// otherwise allocating a new slice. Callers that reuse dst must write the
+// returned slice synchronously before the next call and never pass it across
+// goroutines.
+func encodeVideoRecordBytesInto(dst []byte, f VideoFrame) ([]byte, error) {
 	total := 1 + videoHeaderSize + len(f.AnnexB)
 	if total > maxWireRecordBytes {
 		return nil, fmt.Errorf("video wire record too large (%d bytes)", total)
 	}
-	buf := make([]byte, 4+total)
+	need := 4 + total
+	var buf []byte
+	if cap(dst) >= need {
+		buf = dst[:need]
+	} else {
+		buf = make([]byte, need)
+	}
 	binary.BigEndian.PutUint32(buf[0:4], uint32(total))
 	buf[4] = byte(RecordVideo)
 	binary.BigEndian.PutUint32(buf[5:9], f.Epoch)
@@ -437,6 +449,10 @@ func encodeVideoRecordBytes(f VideoFrame) ([]byte, error) {
 	binary.BigEndian.PutUint32(buf[26:30], f.CaptureAgeMs)
 	copy(buf[30:], f.AnnexB)
 	return buf, nil
+}
+
+func encodeVideoRecordBytes(f VideoFrame) ([]byte, error) {
+	return encodeVideoRecordBytesInto(nil, f)
 }
 
 // WriteRawRecord writes one length-prefixed record to w in a single Write call.
@@ -450,20 +466,23 @@ func WriteRawRecord(w io.Writer, typ RecordType, body []byte) error {
 }
 
 // ReadRawRecord reads one length-prefixed record from r.
+// Reads the 5-byte [len:4][type:1] header in a single ReadFull call, then the
+// body (when non-empty) in one more ReadFull call.
 func ReadRawRecord(r io.Reader) (RawRecord, error) {
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+	var hdr [5]byte
+	if n, err := io.ReadFull(r, hdr[:]); err != nil {
+		if n == 4 && errors.Is(err, io.ErrUnexpectedEOF) {
+			if total := binary.BigEndian.Uint32(hdr[:4]); total < 1 || total > maxWireRecordBytes {
+				return RawRecord{}, fmt.Errorf("invalid screen wire record length %d", total)
+			}
+		}
 		return RawRecord{}, err
 	}
-	total := binary.BigEndian.Uint32(lenBuf[:])
+	total := binary.BigEndian.Uint32(hdr[:4])
 	if total < 1 || total > maxWireRecordBytes {
 		return RawRecord{}, fmt.Errorf("invalid screen wire record length %d", total)
 	}
-	var tbuf [1]byte
-	if _, err := io.ReadFull(r, tbuf[:]); err != nil {
-		return RawRecord{}, err
-	}
-	typ := RecordType(tbuf[0])
+	typ := RecordType(hdr[4])
 	bodyLen := total - 1
 	if typ != RecordVideo && bodyLen > maxControlRecordBody {
 		return RawRecord{}, fmt.Errorf("control record type 0x%02x length %d exceeds limit %d", typ, bodyLen, maxControlRecordBody)
@@ -517,7 +536,7 @@ func DecodeVideoRecord(body []byte) (VideoFrame, error) {
 
 // DecodeJSONRecord decodes a JSON wire record body strictly.
 func DecodeJSONRecord(body []byte, dst any) error {
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	return dec.Decode(dst)
 }

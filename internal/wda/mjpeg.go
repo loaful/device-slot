@@ -2,7 +2,6 @@ package wda
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -20,6 +19,7 @@ import (
 const (
 	mjpegMaxHTTPHeaderBytes = 16 * 1024
 	mjpegMaxPartHeaderBytes = 4 * 1024
+	mjpegInitialBufCap      = 16 * 1024
 )
 
 // JPEGFrame is one validated complete JPEG frame read from WDA's MJPEG server.
@@ -35,7 +35,8 @@ type JPEGFrame struct {
 // for every complete JPEG frame (SOI..EOI, <= MaxJPEGBytes) until ctx is
 // cancelled, Abort fires, or the stream terminates. Holds a gate permit and an
 // active I/O slot for the entire stream so Owner Stop joins it before returning
-// and zero buffered frames can be delivered after the barrier.
+// and zero buffered frames can be delivered after the barrier. Each delivered
+// JPEGFrame.Data is a freshly allocated slice owned exclusively by onFrame.
 func (c *Client) StreamMJPEG(ctx context.Context, onFrame func(JPEGFrame) bool) error {
 	if onFrame == nil {
 		return envelope.New(envelope.CodeInvalidInput, "StreamMJPEG requires onFrame callback")
@@ -86,7 +87,9 @@ func (c *Client) StreamMJPEG(ctx context.Context, onFrame func(JPEGFrame) bool) 
 
 // ReadMJPEGStream parses a WDA multipart/x-mixed-replace MJPEG HTTP response
 // stream from r and invokes onFrame for each valid complete JPEG (SOI..EOI,
-// <= MaxJPEGBytes). Handles both standard MIME boundaries and WDA's quirk
+// <= MaxJPEGBytes). Each JPEGFrame.Data passed to onFrame is a freshly
+// allocated slice that ReadMJPEGStream never reuses or mutates after onFrame
+// returns. Handles both standard MIME boundaries and WDA's quirk
 // where the header advertises `boundary=--BoundaryString` while part lines
 // begin with `--BoundaryString` (verified against WDA v16.15.3 FBMjpegServer.m:151,211).
 func ReadMJPEGStream(ctx context.Context, r io.Reader, onFrame func(JPEGFrame) bool) error {
@@ -118,6 +121,7 @@ func ReadMJPEGStream(ctx context.Context, r io.Reader, onFrame func(JPEGFrame) b
 	markerA := "--" + strings.TrimPrefix(boundary, "--")
 	markerB := "--" + boundary
 
+	lastFrameLen := 0
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -148,7 +152,7 @@ func ReadMJPEGStream(ctx context.Context, r io.Reader, onFrame func(JPEGFrame) b
 			}
 		} else {
 			var rerr error
-			jpegBytes, rerr = readJPEGUntilEOI(br, MaxJPEGBytes)
+			jpegBytes, rerr = readJPEGUntilEOIHint(br, MaxJPEGBytes, lastFrameLen)
 			if rerr != nil {
 				return rerr
 			}
@@ -157,6 +161,7 @@ func ReadMJPEGStream(ctx context.Context, r io.Reader, onFrame func(JPEGFrame) b
 		if !IsValidJPEG(jpegBytes) {
 			continue
 		}
+		lastFrameLen = len(jpegBytes)
 		w, h, _ := ParseJPEGDimensions(jpegBytes)
 		if !onFrame(JPEGFrame{
 			Data:       jpegBytes,
@@ -204,6 +209,9 @@ func readLineBounded(br *bufio.Reader, limit int) (string, error) {
 		if len(buf)+len(frag) > limit {
 			return "", errors.New("mjpeg: header line exceeds limit")
 		}
+		if !isPrefix && len(buf) == 0 {
+			return string(frag), nil
+		}
 		buf = append(buf, frag...)
 		if !isPrefix {
 			return string(buf), nil
@@ -232,20 +240,49 @@ func advanceToBoundary(br *bufio.Reader, markerA, markerB string) error {
 }
 
 func readJPEGUntilEOI(br *bufio.Reader, maxBytes int) ([]byte, error) {
-	var out bytes.Buffer
-	var prev byte
-	hasPrev := false
-	for out.Len() < maxBytes {
-		b, err := br.ReadByte()
-		if err != nil {
-			return nil, err
+	return readJPEGUntilEOIHint(br, maxBytes, 0)
+}
+
+func readJPEGUntilEOIHint(br *bufio.Reader, maxBytes, hintBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("mjpeg: JPEG frame exceeded %d byte cap without EOI", maxBytes)
+	}
+	initCap := mjpegInitialBufCap
+	if hintBytes > 0 {
+		// Size slightly above the previous frame to avoid reallocation on
+		// steady-state streams whose consecutive JPEGs vary mildly in size.
+		initCap = hintBytes + hintBytes/8
+	}
+	initCap = min(maxBytes, max(initCap, 4))
+	out := make([]byte, 0, initCap)
+	for len(out) < maxBytes {
+		chunk, err := br.ReadSlice(0xD9)
+		need := len(out) + len(chunk)
+		if need > maxBytes {
+			return nil, fmt.Errorf("mjpeg: JPEG frame exceeded %d byte cap without EOI", maxBytes)
 		}
-		out.WriteByte(b)
-		if hasPrev && prev == 0xFF && b == 0xD9 && out.Len() >= 4 {
-			return out.Bytes(), nil
+		if need > cap(out) {
+			// Double explicitly (capped at maxBytes) instead of append's 1.25x
+			// curve above 64 KiB so large frames reallocate fewer times and bytes.
+			newCap := min(maxBytes, max(cap(out)*2, need))
+			grown := make([]byte, len(out), newCap)
+			copy(grown, out)
+			out = grown
 		}
-		prev = b
-		hasPrev = true
+		out = append(out, chunk...)
+		if err == nil {
+			if len(out) >= 4 && out[len(out)-2] == 0xFF && out[len(out)-1] == 0xD9 {
+				return out, nil
+			}
+			continue
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if len(out) >= maxBytes {
+			return nil, fmt.Errorf("mjpeg: JPEG frame exceeded %d byte cap without EOI", maxBytes)
+		}
+		return nil, err
 	}
 	return nil, fmt.Errorf("mjpeg: JPEG frame exceeded %d byte cap without EOI", maxBytes)
 }

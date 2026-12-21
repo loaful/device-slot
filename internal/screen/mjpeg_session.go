@@ -1,8 +1,8 @@
 package screen
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -16,6 +16,10 @@ import (
 // DefaultMJPEGKeepaliveInterval is the 1 Hz keepalive cadence when consecutive
 // MJPEG frames are byte-identical (v1.0.0 spec §6, matrix row M2).
 const DefaultMJPEGKeepaliveInterval = 1 * time.Second
+
+// maxReuseVideoBuf caps per-writer scratch buffer retention so an occasional
+// oversized JPEG frame does not pin a multi-megabyte buffer permanently.
+const maxReuseVideoBuf = 512 * 1024
 
 // MJPEGSource is the narrow host-side WebDriverAgent seam consumed by
 // MJPEGSession (implemented by *wda.Client).
@@ -51,7 +55,6 @@ type MJPEGSessionConfig struct {
 
 type mjpegCapturedFrame struct {
 	data       []byte
-	digest     [32]byte
 	width      uint32
 	height     uint32
 	epoch      uint32
@@ -82,7 +85,7 @@ type MJPEGSubscriber struct {
 	pendingHello *HelloMessage
 	pendingFrame *mjpegCapturedFrame // depth 1: newer frame overwrites unsent frame
 	pendingEnd   *EndMessage
-	lastDigest   [32]byte
+	lastSentData []byte
 	hasSent      bool
 	lastSentAt   time.Time
 	overwrites   uint64
@@ -115,7 +118,7 @@ func (sub *MJPEGSubscriber) popLocked() (MJPEGEvent, bool) {
 		f := sub.pendingFrame
 		sub.pendingFrame = nil
 		now := sub.nowFn()
-		sub.lastDigest = f.digest
+		sub.lastSentData = f.data
 		sub.hasSent = true
 		sub.lastSentAt = now
 		seq := sub.session.nextSeq.Add(1)
@@ -146,6 +149,7 @@ func (sub *MJPEGSubscriber) popLocked() (MJPEGEvent, bool) {
 	if sub.pendingEnd != nil {
 		e := sub.pendingEnd
 		sub.pendingEnd = nil
+		sub.lastSentData = nil
 		sub.closed = true
 		return MJPEGEvent{End: e}, true
 	}
@@ -199,6 +203,7 @@ func (sub *MJPEGSubscriber) ClearMailbox() {
 	sub.mu.Lock()
 	sub.pendingFrame = nil
 	sub.hasSent = false
+	sub.lastSentData = nil
 	sub.mu.Unlock()
 }
 
@@ -262,6 +267,7 @@ type MJPEGSession struct {
 
 	streamGen         atomic.Uint64
 	hasAttached       atomic.Bool
+	closedFlag        atomic.Bool
 	nextSeq           atomic.Uint64
 	mailboxOverwrites atomic.Uint64
 	identicalSkipped  atomic.Uint64
@@ -414,6 +420,7 @@ func (s *MJPEGSession) CloseWithReason(code envelope.Code, msg string) error {
 		}
 		s.mu.Lock()
 		s.closed = true
+		s.closedFlag.Store(true)
 		s.endCode = code
 		s.endMsg = msg
 		subs := make([]*MJPEGSubscriber, 0, len(s.subs))
@@ -492,6 +499,7 @@ func (s *MJPEGSession) retireSubscriber(sub *MJPEGSubscriber) {
 	s.mu.Unlock()
 	sub.mu.Lock()
 	sub.closed = true
+	sub.lastSentData = nil
 	sub.mu.Unlock()
 	sub.signal()
 }
@@ -532,8 +540,23 @@ func (s *MJPEGSession) Unsubscribe(sub *MJPEGSubscriber) {
 
 // IngestFrame validates one JPEG frame (SOI..EOI, <= 2 MiB, pure-Go SOF0/SOF2
 // dimension check) and fans it out to every subscriber's depth-1 mailbox.
+// It copies frame.Data so external callers may safely reuse their buffer.
 // Exported for deterministic hermetic tests alongside StreamMJPEG.
 func (s *MJPEGSession) IngestFrame(frame wda.JPEGFrame) {
+	s.ingestFrame(frame, true)
+}
+
+// ingestOwnedFrame ingests a frame whose Data slice is exclusively owned by
+// this session (never reused or mutated by the caller after return, e.g. frames
+// allocated per part by wda.ReadMJPEGStream).
+func (s *MJPEGSession) ingestOwnedFrame(frame wda.JPEGFrame) {
+	s.ingestFrame(frame, false)
+}
+
+func (s *MJPEGSession) ingestFrame(frame wda.JPEGFrame, copyData bool) {
+	if s.closedFlag.Load() {
+		return
+	}
 	if len(frame.Data) < 4 || len(frame.Data) > wda.MaxJPEGBytes {
 		return
 	}
@@ -547,9 +570,11 @@ func (s *MJPEGSession) IngestFrame(frame wda.JPEGFrame) {
 			w, h = pw, ph
 		}
 	}
-	dataCopy := make([]byte, len(frame.Data))
-	copy(dataCopy, frame.Data)
-	digest := sha256.Sum256(dataCopy)
+	data := frame.Data
+	if copyData {
+		data = make([]byte, len(frame.Data))
+		copy(data, frame.Data)
+	}
 	now := s.nowFn()
 	capAt := frame.CapturedAt
 	if capAt.IsZero() {
@@ -573,8 +598,7 @@ func (s *MJPEGSession) IngestFrame(frame wda.JPEGFrame) {
 	}
 	curEpoch, curW, curH := s.epoch, s.width, s.height
 	capFrame := &mjpegCapturedFrame{
-		data:       dataCopy,
-		digest:     digest,
+		data:       data,
 		width:      curW,
 		height:     curH,
 		epoch:      curEpoch,
@@ -586,7 +610,8 @@ func (s *MJPEGSession) IngestFrame(frame wda.JPEGFrame) {
 		nh := s.helloFor(curEpoch, curW, curH, uint32(ComputeCreditWindow(0, CreditCadenceDirect, 30)))
 		newHello = &nh
 	}
-	subs := make([]*MJPEGSubscriber, 0, len(s.subs))
+	var stackSubs [4]*MJPEGSubscriber
+	subs := stackSubs[:0]
 	for _, sub := range s.subs {
 		subs = append(subs, sub)
 	}
@@ -613,6 +638,7 @@ func (s *MJPEGSession) deliverToSubscriber(sub *MJPEGSubscriber, f *mjpegCapture
 		sub.pendingHello = &nh
 		// Orientation change forces immediate delivery of the rotated frame.
 		sub.hasSent = false
+		sub.lastSentData = nil
 	}
 	if sub.shotOnly {
 		if sub.pendingFrame == nil {
@@ -622,7 +648,7 @@ func (s *MJPEGSession) deliverToSubscriber(sub *MJPEGSubscriber, f *mjpegCapture
 		sub.signal()
 		return
 	}
-	if !isKeepaliveTick && newHello == nil && sub.hasSent && f.digest == sub.lastDigest && sub.pendingFrame == nil {
+	if !isKeepaliveTick && newHello == nil && sub.hasSent && sub.pendingFrame == nil && bytes.Equal(f.data, sub.lastSentData) {
 		if now.Sub(sub.lastSentAt) < sub.keepalive {
 			sub.skipped++
 			s.identicalSkipped.Add(1)
@@ -663,11 +689,19 @@ func (s *MJPEGSession) refreshWindowSize() {
 
 func (s *MJPEGSession) runMJPEGLoop() {
 	defer s.wg.Done()
+	// *wda.Client guarantees each JPEGFrame.Data is freshly allocated per part
+	// and never reused after onFrame returns; other MJPEGSource implementations
+	// take the defensive copy path to prevent buffer aliasing.
+	_, ownedFrames := s.cfg.Source.(*wda.Client)
 	err := s.cfg.Source.StreamMJPEG(s.ctx, func(f wda.JPEGFrame) bool {
 		if s.ctx.Err() != nil {
 			return false
 		}
-		s.IngestFrame(f)
+		if ownedFrames {
+			s.ingestOwnedFrame(f)
+		} else {
+			s.IngestFrame(f)
+		}
 		return true
 	})
 	if s.ctx.Err() != nil {
@@ -1138,6 +1172,7 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	go func() {
 		defer writerWG.Done()
 		sentEpoch := initHello.Epoch
+		var videoBuf []byte
 		ensureEpochHello := func(frameEpoch uint32) bool {
 			if frameEpoch <= sentEpoch {
 				return true
@@ -1197,7 +1232,10 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 						if !ensureEpochHello(ev.Video.Epoch) {
 							return
 						}
-						if raw, err := encodeVideoRecordBytes(*ev.Video); err == nil {
+						if raw, err := encodeVideoRecordBytesInto(videoBuf, *ev.Video); err == nil {
+							if cap(raw) <= maxReuseVideoBuf {
+								videoBuf = raw
+							}
 							if !writeChecked(lane.Video, raw) {
 								return
 							}
@@ -1678,10 +1716,18 @@ func handleMJPEGSocketConn(s *MJPEGSocketServer, conn net.Conn) {
 		defer writeMu.Unlock()
 		return WriteJSONRecord(conn, typ, v)
 	}
-	writeVideo := func(vf VideoFrame) error {
+	writeVideo := func(dst []byte, vf VideoFrame) ([]byte, error) {
+		raw, err := encodeVideoRecordBytesInto(dst, vf)
+		if err != nil {
+			return dst, err
+		}
+		if cap(raw) <= maxReuseVideoBuf {
+			dst = raw
+		}
 		writeMu.Lock()
-		defer writeMu.Unlock()
-		return WriteVideoRecord(conn, vf)
+		_, err = conn.Write(raw)
+		writeMu.Unlock()
+		return dst, err
 	}
 
 	hello := s.session.Info()
@@ -1734,6 +1780,7 @@ func handleMJPEGSocketConn(s *MJPEGSocketServer, conn net.Conn) {
 		subMu.Unlock()
 		go func() {
 			defer close(done)
+			var videoBuf []byte
 			for {
 				ev, ok := sub.NextEvent(connCtx)
 				if !ok {
@@ -1760,7 +1807,9 @@ func handleMJPEGSocketConn(s *MJPEGSocketServer, conn net.Conn) {
 						}
 						sentEpoch.Store(nh.Epoch)
 					}
-					if err := writeVideo(*ev.Video); err != nil {
+					var err error
+					videoBuf, err = writeVideo(videoBuf, *ev.Video)
+					if err != nil {
 						connCancel()
 						return
 					}
