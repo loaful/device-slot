@@ -200,6 +200,43 @@ func (c *chunkedWriter) WriteEOF() error {
 	return err
 }
 
+// limitedWriter bounds bytes written to w at maxBytes so a streaming backend
+// cannot exceed the operation's hard wire cap.
+type limitedWriter struct {
+	w        io.Writer
+	maxBytes int64
+	written  int64
+	exceeded bool
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.maxBytes <= 0 {
+		n, err := l.w.Write(p)
+		l.written += int64(n)
+		return n, err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	rem := l.maxBytes - l.written
+	if rem <= 0 {
+		l.exceeded = true
+		return 0, envelope.New(envelope.CodeInvalidInput, "stream payload exceeds %d byte cap", l.maxBytes)
+	}
+	if int64(len(p)) > rem {
+		n, err := l.w.Write(p[:rem])
+		l.written += int64(n)
+		l.exceeded = true
+		if err != nil {
+			return n, err
+		}
+		return n, envelope.New(envelope.CodeInvalidInput, "stream payload exceeds %d byte cap", l.maxBytes)
+	}
+	n, err := l.w.Write(p)
+	l.written += int64(n)
+	return n, err
+}
+
 // chunkedReader reads length-prefixed chunks until the 0-length EOF sentinel.
 type chunkedReader struct {
 	r         io.Reader
@@ -228,6 +265,9 @@ func (c *chunkedReader) Read(p []byte) (int, error) {
 		}
 		if n > 4*StreamChunkBytes {
 			return 0, envelope.New(envelope.CodeInvalidInput, "stream chunk size %d exceeds maximum", n)
+		}
+		if c.maxBytes > 0 && int64(n) > c.maxBytes-c.readBytes {
+			return 0, envelope.New(envelope.CodeInvalidInput, "stream payload exceeds %d byte cap", c.maxBytes)
 		}
 		c.remaining = n
 	}

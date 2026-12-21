@@ -349,7 +349,7 @@ func (r *RemoteSession) RoundTrip(ctx context.Context, req Request, uploadSrc io
 		if dst == nil {
 			dst = io.Discard
 		}
-		cr := &chunkedReader{r: st}
+		cr := &chunkedReader{r: st, maxBytes: downloadLimitForOp(req.Op)}
 		if _, err := io.Copy(dst, cr); err != nil {
 			return Response{}, err
 		}

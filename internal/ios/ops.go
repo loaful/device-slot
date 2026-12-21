@@ -27,8 +27,9 @@ const (
 	defaultShutdownTimeout   = 20 * time.Second
 	defaultOpTimeout         = 60 * time.Second
 	defaultInstallTimeout    = 5 * time.Minute
-	defaultScreenshotMaxSize = 32 << 20 // 32 MiB
-	defaultLogsMaxBytes      = 4 << 20  // 4 MiB
+	defaultScreenshotMaxSize = 32 << 20  // 32 MiB
+	defaultLogsMaxBytes      = 4 << 20   // 4 MiB
+	maxPullFileBytes         = 256 << 20 // 256 MiB
 	defaultLogsMaxDuration   = 60 * time.Second
 	maxBundleIDLen           = 255
 	maxChildEnvVars          = 64
@@ -1066,12 +1067,22 @@ func (r Runner) PullFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 		if !info.Mode().IsRegular() {
 			return 0, envelope.New(envelope.CodeInvalidInput, "container path %q is not a regular file", cleanRel)
 		}
+		if info.Size() > maxPullFileBytes {
+			return 0, envelope.New(envelope.CodeInvalidInput, "container file %q exceeds %d byte pull cap", cleanRel, maxPullFileBytes)
+		}
 		f, err := root.Open(cleanRel)
 		if err != nil {
 			return 0, envelope.New(envelope.CodeInternal, "open %q in app data container failed", cleanRel)
 		}
 		defer f.Close()
-		return io.Copy(out, f)
+		n, cerr := io.Copy(out, io.LimitReader(f, maxPullFileBytes+1))
+		if cerr != nil {
+			return n, cerr
+		}
+		if n > maxPullFileBytes {
+			return n, envelope.New(envelope.CodeInvalidInput, "container file %q exceeds %d byte pull cap", cleanRel, maxPullFileBytes)
+		}
+		return n, nil
 	}
 
 	if tmpDir == "" || !filepath.IsAbs(tmpDir) {
@@ -1081,7 +1092,7 @@ func (r Runner) PullFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = os.Remove(tmpPath) }()
+	defer func() { _ = os.RemoveAll(tmpPath) }()
 
 	cmdCtx, cancel := context.WithTimeout(ctx, defaultOpTimeout)
 	defer cancel()
@@ -1101,12 +1112,32 @@ func (r Runner) PullFile(ctx context.Context, tracker *ProcessTracker, xcrunPath
 	if err := checkDevicectlOutcome(stdout.Bytes(), "devicectl device copy from"); err != nil {
 		return 0, err
 	}
+	st, err := os.Lstat(tmpPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, envelope.New(envelope.CodeNotFound, "file %q not found in app data container", cleanRel)
+		}
+		return 0, envelope.New(envelope.CodeInternal, "stat pulled file: %v", err)
+	}
+	if !st.Mode().IsRegular() {
+		return 0, envelope.New(envelope.CodeInvalidInput, "container path %q is not a regular file", cleanRel)
+	}
+	if st.Size() > maxPullFileBytes {
+		return 0, envelope.New(envelope.CodeInvalidInput, "container file %q exceeds %d byte pull cap", cleanRel, maxPullFileBytes)
+	}
 	f, err := os.Open(tmpPath)
 	if err != nil {
 		return 0, envelope.New(envelope.CodeInternal, "read pulled file: %v", err)
 	}
 	defer f.Close()
-	return io.Copy(out, f)
+	n, cerr := io.Copy(out, io.LimitReader(f, maxPullFileBytes+1))
+	if cerr != nil {
+		return n, cerr
+	}
+	if n > maxPullFileBytes {
+		return n, envelope.New(envelope.CodeInvalidInput, "container file %q exceeds %d byte pull cap", cleanRel, maxPullFileBytes)
+	}
+	return n, nil
 }
 
 // PushFile writes a single regular file from src into an app's data container.
