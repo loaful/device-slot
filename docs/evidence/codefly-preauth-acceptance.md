@@ -68,4 +68,19 @@ Three gaps the cold agents named were closed in `67126ea`: `claim_expires_at` in
 
 ## Gates
 
-Filled from the final run on the branch tip; see the hand-back mail for the exact commit.
+Run on `cb2610b` (this doc's own commit changes only this section).
+
+| Gate | Result |
+|---|---|
+| `make gate` (build, gofmt, vet, `go test -race -count=1 -timeout 30m ./...`, contract verifier) | exit 0 in 22m36s; `internal/cli` 1342.7 s of the 1800 s timeout; `verify-cli-contract: PASS (424 checks)` |
+| `deploy/cf-broker`: `npm ci && npm test && npm run test:interop` | pass: 87 + 10 tests, interop 2 files / 4 tests |
+| `npm --prefix tests/screen-browser test` | pass |
+| `make dist` from a clean tree | exit 0: four tarballs plus `SHA256SUMS` |
+| Schema and deletion probes (§9.9) and `skill show` greps (§10) | as listed in the table above |
+
+Earlier `make gate` runs on this branch failed only in tests that did not reproduce in base-vs-tip comparison runs:
+- `TestHarnessPipelineRows` (`B1relay` p95 drift under load);
+- `TestScreenLaneRelayRevokeDataBarrier` (0/30 on the base and on every bisected commit);
+- `TestPhysicalXcodebuildRunnerStopKillsProcessGroupAndTerminatesPostBarrier` (0/30 on both).
+
+None of their packages changes on the branch. One earlier run also caught a real data race in `TestBorrowClaimEndToEnd`, a test this branch adds; `2485f37` fixed it.
