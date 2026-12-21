@@ -386,11 +386,15 @@ func TestOfferWorkerTerminatedBeforeClaim(t *testing.T) {
 
 // claimOnce runs one claim attempt against an offer's link.
 func claimOnce(ctx context.Context, h *offerHarness, o lend.ClaimOffer) (*lend.BootstrapResult, error) {
+	return claimOnceWith(ctx, h, o, lend.TransportRelay)
+}
+
+func claimOnceWith(ctx context.Context, h *offerHarness, o lend.ClaimOffer, transport lend.TransportMode) (*lend.BootstrapResult, error) {
 	ws, err := lend.DialClaim(ctx, o, []string{h.brokerURL}, time.Now(), nil)
 	if err != nil {
 		return nil, err
 	}
-	cr, _, err := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
+	cr, _, err := lend.NewClaimRequest(o, transport, false, time.Now())
 	if err != nil {
 		_ = ws.CloseNow()
 		return nil, err
@@ -591,5 +595,79 @@ func TestOfferWorkerSelectsExactlyOneDevice(t *testing.T) {
 				t.Fatalf("a refused selection reserved %s", e.Name())
 			}
 		}
+	}
+}
+
+// TestOfferWorkerTransportDenyNeverConsumes witnesses spec §4.3: a claim
+// whose --transport has no intersection with the owner's policy gets an
+// authenticated capability_unsupported Deny, leaves the offer claimable, and
+// records no claimer; a compatible retry on the same link is granted.
+func TestOfferWorkerTransportDenyNeverConsumes(t *testing.T) {
+	t.Run("retry is granted", func(t *testing.T) {
+		h := newOfferHarness(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+		ready := run.waitReady(t)
+		o, _ := lend.ParseClaimURL(ready.ClaimURL)
+
+		_, err := claimOnceWith(ctx, h, o, lend.TransportDirect)
+		if envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("direct claim against a relay-only owner = %v, want capability_unsupported", err)
+		}
+		if rec, ok := h.lease(t); !ok || rec.Lend == nil || rec.Lend.Phase != store.LendPhaseOffered {
+			t.Fatalf("lease after the transport Deny = %+v ok=%v", rec, ok)
+		}
+		select {
+		case <-run.done:
+			t.Fatalf("the transport Deny ended the worker: %v", run.err)
+		default:
+		}
+
+		var res *lend.BootstrapResult
+		waitForCond(t, 10*time.Second, func() bool {
+			res, err = claimOnce(ctx, h, o)
+			return err == nil
+		})
+		if res == nil || res.Grant == nil {
+			t.Fatalf("compatible retry = %v", err)
+		}
+		waitForCond(t, 5*time.Second, func() bool {
+			rec, ok := h.lease(t)
+			return ok && rec.Lend != nil && rec.Lend.Phase == store.LendPhaseActive
+		})
+		cancel()
+		run.wait(t)
+	})
+	t.Run("expiry records no claimer", func(t *testing.T) {
+		h := newOfferHarness(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		run := h.start(ctx, h.config(androidDebugOffer, 10*time.Second), true)
+		ready := run.waitReady(t)
+		o, _ := lend.ParseClaimURL(ready.ClaimURL)
+		if _, err := claimOnceWith(ctx, h, o, lend.TransportDirect); envelope.As(err).Code != envelope.CodeCapabilityUnsupported {
+			t.Fatalf("direct claim = %v", err)
+		}
+		h.clockOff.Store(int64(11 * time.Second))
+		run.wait(t)
+		if envelope.As(run.err).Code != envelope.CodeDeviceCodeExpired {
+			t.Fatalf("worker err = %v, want device_code_expired", run.err)
+		}
+		hist := h.history(t)
+		if len(hist) != 1 || hist[0].Cause != lend.CauseOfferExpired || hist[0].CallerFP != "" {
+			t.Fatalf("history = %+v, want offer_expired with no caller_fp", hist)
+		}
+	})
+}
+
+func waitForCond(t *testing.T, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

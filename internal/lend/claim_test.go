@@ -392,19 +392,29 @@ func TestClaimBootstrapMismatchedRequestIsDeniedWithoutConsuming(t *testing.T) {
 	}
 }
 
-// TestClaimBootstrapMatchedRequestSealsEvenOnDeny: the first matching
-// ClaimRequest seals the offer (spec §3), so a Deny after it is terminal.
-func TestClaimBootstrapMatchedRequestSealsEvenOnDeny(t *testing.T) {
+// TestClaimBootstrapPickerDenyNeverSeals: picker validates a matching
+// ClaimRequest before it seals the offer (spec §4.3), so its closed-enum Deny
+// (no transport intersection) is authenticated and leaves the offer
+// claimable, while a picker error after the seal is terminal.
+func TestClaimBootstrapPickerDenyNeverSeals(t *testing.T) {
 	sec := newTestOffer(t, "https://relay.example.com/slot", androidInteract)
 	cr, _, _ := lend.NewClaimRequest(sec.Offer, lend.TransportDirect, true, time.Now())
 	_, oerr, _, cerr := claimPair(t, sec, sec.Offer, cr, func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error) {
 		return lend.ProviderDecision{Deny: true, DenyCode: envelope.CodeCapabilityUnsupported}, nil
 	})
-	if oerr == nil || isFresh(oerr) {
-		t.Fatalf("offer err = %v, want sealed", oerr)
+	if !isFresh(oerr) || claimCode(oerr) != envelope.CodeCapabilityUnsupported {
+		t.Fatalf("offer err = %v, want a fresh capability_unsupported", oerr)
 	}
 	if claimCode(cerr) != envelope.CodeCapabilityUnsupported {
 		t.Fatalf("claim err = %v", cerr)
+	}
+
+	cr2, _, _ := lend.NewClaimRequest(sec.Offer, lend.TransportRelay, true, time.Now())
+	_, oerr, _, _ = claimPair(t, sec, sec.Offer, cr2, func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error) {
+		return lend.ProviderDecision{}, envelope.New(envelope.CodeDeviceCodeExpired, "lend offer ended before the claim")
+	})
+	if oerr == nil || isFresh(oerr) {
+		t.Fatalf("offer err = %v, want a terminal picker error", oerr)
 	}
 }
 

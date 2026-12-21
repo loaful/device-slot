@@ -718,7 +718,8 @@ func DialClaim(ctx context.Context, o ClaimOffer, configuredBrokers []string, no
 
 // ClaimBootstrapError carries whether an offer-side failure happened before
 // the offer was sealed: Fresh covers an unauthenticated attempt (wrong pin,
-// ALPN, or seed, a dropped peer) and a mismatched request; the worker then
+// ALPN, or seed, a dropped peer), a mismatched request, and a request picker
+// denies before the seal (no transport intersection); the worker then
 // re-enters its wait within the original window. The first authenticated
 // ClaimRequest matching the offer seals it (spec §3), whatever follows.
 type ClaimBootstrapError struct {
@@ -734,9 +735,12 @@ func (e *ClaimBootstrapError) Unwrap() error { return e.Err }
 //  1. the handshake pins P = pub(i) and ALPN; failure never consumes;
 //  2. the first ClaimRequest must verify and match the frozen offer; a
 //     mismatch gets an authenticated code-only Deny and never consumes;
-//  3. the matched request seals the offer; picker then grants or returns a
-//     closed-enum Deny (e.g. no transport intersection), which ends it;
-//  4. Grant, then a timely digest-matching Accept, as for Direction 2.
+//  3. picker validates the matched request (transport intersection): a
+//     closed-enum Deny there is authenticated and never consumes, so the
+//     human can retry with a compatible --transport (spec §4.3); otherwise
+//     picker seals the offer and grants;
+//  4. Grant, then a timely digest-matching Accept, as for Direction 2. Any
+//     failure after the seal consumes the offer.
 //
 // A *ClaimBootstrapError with Fresh=true reports an outcome that left the
 // offer claimable.
@@ -818,6 +822,8 @@ func RunOfferBootstrap(
 	if err != nil {
 		return nil, err
 	}
+	// A Deny from picker is a validation failure before the seal.
+	preSealDeny := decision.Deny && decision.Grant == nil
 	res, err := runProviderDecision(ctx, tlsConn, o.RID, PurposeClaim, opts, decision,
 		func() error { return ValidateProviderClock(o.ExpiresAtUnix, opts.now()) },
 		func(g *Grant) error { return VerifyClaimGrant(g, cr, opts.now()) },
@@ -825,6 +831,9 @@ func RunOfferBootstrap(
 		stopCtxWatch,
 	)
 	if err != nil {
+		if preSealDeny {
+			return nil, fresh(err)
+		}
 		return nil, err
 	}
 	keepOpen = true

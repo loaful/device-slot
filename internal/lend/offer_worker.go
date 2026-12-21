@@ -307,7 +307,8 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 
 	var granted *reservedGrant
 	picker := func(pctx context.Context, cr ClaimRequest) (ProviderDecision, error) {
-		callerFP = tunnel.KeyFingerprint(cr.CallerPub)
+		// Validation before the seal: a Deny here leaves the offer claimable
+		// and records no claimer.
 		if _, ierr := IntersectTransport(cr.Transport, wc.effectiveTransport()); ierr != nil {
 			return ProviderDecision{Deny: true, DenyCode: envelope.CodeCapabilityUnsupported}, nil
 		}
@@ -318,6 +319,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		}
 		offered = false
 		phaseMu.Unlock()
+		callerFP = tunnel.KeyFingerprint(cr.CallerPub)
 		if err := activateOffer(pctx, wc, serial, &res, callerFP, terms.TTL); err != nil {
 			return ProviderDecision{}, err
 		}
