@@ -360,6 +360,13 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	defer cancelDial()
+	// The first lane to fail cancels its sibling; that sibling then fails
+	// with a cancellation, so the first failure is the cause to report.
+	var cause laneCause
+	failLane := func(err error) {
+		cause.set(err)
+		cancelDial()
+	}
 
 	type laneRes struct {
 		enc *EncryptedConn
@@ -371,14 +378,14 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 	go func() {
 		ws, err := cfg.DialData(dialCtx, ticket.LeaseID, ChannelData, "caller")
 		if err != nil {
-			cancelDial()
+			failLane(err)
 			dataCh <- laneRes{err: err}
 			return
 		}
 		enc, err := HandshakeCaller(dialCtx, ws, ticket, dataAuth, ChannelData, 0, now)
 		if err != nil {
 			_ = ws.CloseNow()
-			cancelDial()
+			failLane(err)
 			dataCh <- laneRes{err: err}
 			return
 		}
@@ -388,14 +395,14 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 	go func() {
 		ws, err := cfg.DialData(dialCtx, ticket.LeaseID, ChannelCtl, "caller")
 		if err != nil {
-			cancelDial()
+			failLane(err)
 			ctlCh <- laneRes{err: err}
 			return
 		}
 		enc, err := HandshakeCaller(dialCtx, ws, ticket, ctlAuth, ChannelCtl, 1, now)
 		if err != nil {
 			_ = ws.CloseNow()
-			cancelDial()
+			failLane(err)
 			ctlCh <- laneRes{err: err}
 			return
 		}
@@ -411,10 +418,7 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 		if cRes.enc != nil {
 			_ = cRes.enc.Close()
 		}
-		if dRes.err != nil {
-			return nil, dRes.err
-		}
-		return nil, cRes.err
+		return nil, cause.get()
 	}
 
 	return &LanePair{
@@ -457,6 +461,13 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	defer cancelDial()
+	// The first lane to fail cancels its sibling; that sibling then fails
+	// with a cancellation, so the first failure is the cause to report.
+	var cause laneCause
+	failLane := func(err error) {
+		cause.set(err)
+		cancelDial()
+	}
 
 	type laneRes struct {
 		enc *EncryptedConn
@@ -468,14 +479,14 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 	go func() {
 		ws, err := cfg.DialData(dialCtx, auth.Ticket.LeaseID, ChannelData, "host")
 		if err != nil {
-			cancelDial()
+			failLane(err)
 			dataCh <- laneRes{err: err}
 			return
 		}
 		enc, err := HandshakeHost(dialCtx, ws, dataAuth, ChannelData, 0)
 		if err != nil {
 			_ = ws.CloseNow()
-			cancelDial()
+			failLane(err)
 			dataCh <- laneRes{err: err}
 			return
 		}
@@ -485,14 +496,14 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 	go func() {
 		ws, err := cfg.DialData(dialCtx, auth.Ticket.LeaseID, ChannelCtl, "host")
 		if err != nil {
-			cancelDial()
+			failLane(err)
 			ctlCh <- laneRes{err: err}
 			return
 		}
 		enc, err := HandshakeHost(dialCtx, ws, ctlAuth, ChannelCtl, 1)
 		if err != nil {
 			_ = ws.CloseNow()
-			cancelDial()
+			failLane(err)
 			ctlCh <- laneRes{err: err}
 			return
 		}
@@ -508,10 +519,7 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 		if cRes.enc != nil {
 			_ = cRes.enc.Close()
 		}
-		if dRes.err != nil {
-			return nil, dRes.err
-		}
-		return nil, cRes.err
+		return nil, cause.get()
 	}
 
 	return &LanePair{
@@ -537,6 +545,26 @@ func DialCallerTransport(ctx context.Context, ticket *Ticket, auth CallerAuth, c
 		Now:      cfg.Now,
 		NowMono:  cfg.NowMono,
 	})
+}
+
+// laneCause keeps the first error among concurrently dialed lanes.
+type laneCause struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (c *laneCause) set(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = err
+	}
+}
+
+func (c *laneCause) get() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
 }
 
 // DialHostTransport connects the host side of a lease's E2EE relay session
