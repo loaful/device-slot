@@ -192,3 +192,92 @@ func TestFetchAndExtractWDAArchiveVerifiedAndHardened(t *testing.T) {
 		}
 	})
 }
+
+func TestWDAArchiveIntermediateSymlinkAndFullPassGuards(t *testing.T) {
+	t.Parallel()
+
+	badCases := []struct {
+		name    string
+		entries []syntheticTarEntry
+	}{
+		{
+			name: "intermediate_symlink_escape",
+			entries: []syntheticTarEntry{
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/", Typeflag: tar.TypeDir},
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", Typeflag: tar.TypeReg, Body: []byte("// pbxproj")},
+				{Name: "WebDriverAgent-16.15.3/a/", Typeflag: tar.TypeDir},
+				{Name: "WebDriverAgent-16.15.3/a/b", Typeflag: tar.TypeSymlink, Linkname: "../.."},
+				{Name: "WebDriverAgent-16.15.3/a/c", Typeflag: tar.TypeSymlink, Linkname: "b/.."},
+			},
+		},
+		{
+			name: "symlink_cycle",
+			entries: []syntheticTarEntry{
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/", Typeflag: tar.TypeDir},
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", Typeflag: tar.TypeReg, Body: []byte("// pbxproj")},
+				{Name: "WebDriverAgent-16.15.3/a", Typeflag: tar.TypeSymlink, Linkname: "b"},
+				{Name: "WebDriverAgent-16.15.3/b", Typeflag: tar.TypeSymlink, Linkname: "a"},
+			},
+		},
+		{
+			name: "reverse_order_symlink_ancestor",
+			entries: []syntheticTarEntry{
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/", Typeflag: tar.TypeDir},
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", Typeflag: tar.TypeReg, Body: []byte("// pbxproj")},
+				{Name: "WebDriverAgent-16.15.3/dir/file.txt", Typeflag: tar.TypeReg, Body: []byte("ok")},
+				{Name: "WebDriverAgent-16.15.3/dir", Typeflag: tar.TypeSymlink, Linkname: "."},
+			},
+		},
+		{
+			name: "duplicate_entry_path",
+			entries: []syntheticTarEntry{
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/", Typeflag: tar.TypeDir},
+				{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", Typeflag: tar.TypeReg, Body: []byte("// pbxproj")},
+				{Name: "WebDriverAgent-16.15.3/dup", Typeflag: tar.TypeReg, Body: []byte("v1")},
+				{Name: "WebDriverAgent-16.15.3/dup", Typeflag: tar.TypeSymlink, Linkname: "WebDriverAgent.xcodeproj"},
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := buildSyntheticTarGz(t, tc.entries)
+			tb := filepath.Join(t.TempDir(), "bad.tar.gz")
+			if err := os.WriteFile(tb, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(t.TempDir(), "out")
+			if _, err := ExtractWDATarGzToDir(tb, dest); err == nil || envelope.As(err).Code != envelope.CodeReleaseVerificationFailed {
+				t.Fatalf("case %s: expected release_verification_failed, got %v", tc.name, err)
+			}
+			if _, serr := os.Lstat(dest); !os.IsNotExist(serr) {
+				t.Fatalf("case %s: dest dir must not exist", tc.name)
+			}
+		})
+	}
+
+	t.Run("valid_nested_relative_symlink_chain_succeeds", func(t *testing.T) {
+		entries := []syntheticTarEntry{
+			{Name: "WebDriverAgent-16.15.3/", Typeflag: tar.TypeDir},
+			{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/", Typeflag: tar.TypeDir},
+			{Name: "WebDriverAgent-16.15.3/WebDriverAgent.xcodeproj/project.pbxproj", Typeflag: tar.TypeReg, Body: []byte("// pbxproj")},
+			{Name: "WebDriverAgent-16.15.3/Frameworks/Foo.framework/Versions/A/Foo", Typeflag: tar.TypeReg, Body: []byte("lib")},
+			{Name: "WebDriverAgent-16.15.3/Frameworks/Foo.framework/Versions/Current", Typeflag: tar.TypeSymlink, Linkname: "A"},
+			{Name: "WebDriverAgent-16.15.3/Frameworks/Foo.framework/Foo", Typeflag: tar.TypeSymlink, Linkname: "Versions/Current/Foo"},
+		}
+		raw, _ := buildSyntheticTarGz(t, entries)
+		tb := filepath.Join(t.TempDir(), "good.tar.gz")
+		if err := os.WriteFile(tb, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(t.TempDir(), "out")
+		gotDir, err := ExtractWDATarGzToDir(tb, dest)
+		if err != nil {
+			t.Fatalf("ExtractWDATarGzToDir valid nested symlink chain failed: %v", err)
+		}
+		rawLib, err := os.ReadFile(filepath.Join(gotDir, "Frameworks", "Foo.framework", "Foo"))
+		if err != nil || string(rawLib) != "lib" {
+			t.Fatalf("nested symlink read = (%q, %v)", rawLib, err)
+		}
+	})
+}

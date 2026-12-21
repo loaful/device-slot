@@ -44,6 +44,7 @@ const (
 	maxWDAArchiveBytes   = 128 << 20 // 128 MiB compressed archive cap
 	maxWDAExtractedBytes = 512 << 20 // 512 MiB extracted tree cap
 	maxWDAArchiveEntries = 20000
+	maxWDASymlinkHops    = 32
 	wdaDownloadTimeout   = 5 * time.Minute
 )
 
@@ -490,6 +491,9 @@ func validateWDATarGz(tarballPath string) error {
 	defer gz.Close()
 
 	tr := tar.NewReader(gz)
+	seenPaths := map[string]bool{}
+	var allPaths []string
+	symlinks := map[string]string{}
 	var (
 		entries    int
 		totalBytes int64
@@ -515,7 +519,22 @@ func validateWDATarGz(tarballPath string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			if rel != "." {
+				if seenPaths[rel] {
+					return verification("WDA archive contains duplicate entry %q", rel)
+				}
+				seenPaths[rel] = true
+				allPaths = append(allPaths, rel)
+			}
 		case tar.TypeReg:
+			if rel == "." {
+				return verification("unsafe WDA archive path %q", hdr.Name)
+			}
+			if seenPaths[rel] {
+				return verification("WDA archive contains duplicate entry %q", rel)
+			}
+			seenPaths[rel] = true
+			allPaths = append(allPaths, rel)
 			if hdr.Size < 0 || hdr.Size > maxWDAExtractedBytes {
 				return verification("invalid file size %d for %s", hdr.Size, rel)
 			}
@@ -524,15 +543,118 @@ func validateWDATarGz(tarballPath string) error {
 				return verification("WDA archive exceeds extracted size limit (%d bytes)", maxWDAExtractedBytes)
 			}
 		case tar.TypeSymlink:
+			if rel == "." {
+				return verification("unsafe WDA archive symlink path %q", hdr.Name)
+			}
+			if seenPaths[rel] {
+				return verification("WDA archive contains duplicate entry %q", rel)
+			}
+			seenPaths[rel] = true
+			allPaths = append(allPaths, rel)
 			if err := validateConfinedSymlink(rel, hdr.Linkname); err != nil {
 				return err
 			}
+			symlinks[rel] = hdr.Linkname
 		case tar.TypeLink:
 			return verification("WDA archive contains disallowed hard link %q", rel)
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			return verification("WDA archive contains disallowed special entry %q (type %q)", rel, hdr.Typeflag)
 		default:
 			return verification("WDA archive contains unsupported entry type %q for %q", hdr.Typeflag, rel)
+		}
+	}
+	for _, p := range allPaths {
+		if err := checkNoWDASymlinkAncestor(p, symlinks); err != nil {
+			return err
+		}
+	}
+	if err := validateWDASymlinkChains(symlinks); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateWDASymlinkTarget(relPath, target string) error {
+	if target == "" || strings.ContainsRune(target, 0) || strings.Contains(target, `\`) {
+		return verification("unsafe symlink target %q for %s", target, relPath)
+	}
+	if strings.HasPrefix(target, "/") || path.IsAbs(target) {
+		return verification("absolute symlink target %q for %s not allowed", target, relPath)
+	}
+	return nil
+}
+
+func checkNoWDASymlinkAncestor(relPath string, symlinks map[string]string) error {
+	parts := strings.Split(relPath, "/")
+	for i := 1; i < len(parts); i++ {
+		prefix := strings.Join(parts[:i], "/")
+		if _, isLink := symlinks[prefix]; isLink {
+			return verification("WDA archive entry %q traverses symlink ancestor %q", relPath, prefix)
+		}
+	}
+	return nil
+}
+
+func resolveWDASymlink(start string, symlinks map[string]string) error {
+	target, ok := symlinks[start]
+	if !ok {
+		return nil
+	}
+	if err := validateWDASymlinkTarget(start, target); err != nil {
+		return err
+	}
+	var stack []string
+	if baseDir := path.Dir(start); baseDir != "." && baseDir != "" {
+		stack = strings.Split(baseDir, "/")
+	}
+	remaining := strings.Split(target, "/")
+	hops := 0
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return verification("WDA archive symlink chain at %q escapes root", start)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+		candidate := strings.Join(stack, "/")
+		if linkTarget, isLink := symlinks[candidate]; isLink {
+			hops++
+			if hops > maxWDASymlinkHops {
+				return verification("WDA archive symlink cycle or excessive indirection at %q", start)
+			}
+			if err := validateWDASymlinkTarget(candidate, linkTarget); err != nil {
+				return err
+			}
+			stack = stack[:len(stack)-1]
+			parts := strings.Split(linkTarget, "/")
+			next := make([]string, 0, len(parts)+len(remaining))
+			next = append(next, parts...)
+			next = append(next, remaining...)
+			remaining = next
+		}
+	}
+	return nil
+}
+
+func validateWDASymlinkChains(symlinks map[string]string) error {
+	if len(symlinks) == 0 {
+		return nil
+	}
+	starts := make([]string, 0, len(symlinks))
+	for start := range symlinks {
+		starts = append(starts, start)
+	}
+	sort.Strings(starts)
+	for _, start := range starts {
+		if err := resolveWDASymlink(start, symlinks); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -558,11 +680,8 @@ func cleanConfinedTarPath(name string) (string, error) {
 }
 
 func validateConfinedSymlink(relPath, target string) error {
-	if target == "" || strings.ContainsRune(target, 0) || strings.Contains(target, `\`) {
-		return verification("unsafe symlink target %q for %s", target, relPath)
-	}
-	if strings.HasPrefix(target, "/") || path.IsAbs(target) {
-		return verification("absolute symlink target %q for %s not allowed", target, relPath)
+	if err := validateWDASymlinkTarget(relPath, target); err != nil {
+		return err
 	}
 	resolved := path.Clean(path.Join(path.Dir(relPath), target))
 	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {

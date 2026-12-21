@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -391,4 +392,349 @@ func TestValidateGuardsBundleIDEnvAndRelPath(t *testing.T) {
 	if got, err := ioscap.ValidateRelPath("Documents/state.json"); err != nil || got != "Documents/state.json" {
 		t.Errorf("ValidateRelPath(valid) = (%q, %v)", got, err)
 	}
+}
+
+func TestStageInstallArchiveIntermediateSymlinkAndFullPassGuards(t *testing.T) {
+	t.Run("tar_and_targz_reject_intermediate_symlink_reverse_ancestor_duplicate_and_symlink_app", func(t *testing.T) {
+		badCases := []struct {
+			name        string
+			wantContain string
+			entries     []struct {
+				hdr  tar.Header
+				body []byte
+			}
+		}{
+			{
+				name:        "intermediate_symlink_escape",
+				wantContain: "escapes staging root",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Sample.app/a/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/a/b", Typeflag: tar.TypeSymlink, Linkname: "../.."}},
+					{hdr: tar.Header{Name: "Sample.app/a/c", Typeflag: tar.TypeSymlink, Linkname: "b/.."}},
+				},
+			},
+			{
+				name:        "intermediate_symlink_escape_plan_example",
+				wantContain: "escapes staging root",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "a/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "a/b", Typeflag: tar.TypeSymlink, Linkname: ".."}},
+					{hdr: tar.Header{Name: "a/c", Typeflag: tar.TypeSymlink, Linkname: "b/../.."}},
+				},
+			},
+			{
+				name:        "intermediate_symlink_cycle",
+				wantContain: "cycle",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Sample.app/x", Typeflag: tar.TypeSymlink, Linkname: "y"}},
+					{hdr: tar.Header{Name: "Sample.app/y", Typeflag: tar.TypeSymlink, Linkname: "x/sub"}},
+				},
+			},
+			{
+				name:        "reverse_order_symlink_ancestor",
+				wantContain: "symlink ancestor",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Sample.app/dir/file.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("ok")},
+					{hdr: tar.Header{Name: "Sample.app/dir", Typeflag: tar.TypeSymlink, Linkname: "."}},
+				},
+			},
+			{
+				name:        "duplicate_entry_file_and_symlink",
+				wantContain: "duplicate entry",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Sample.app/dup", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v1")},
+					{hdr: tar.Header{Name: "Sample.app/dup", Typeflag: tar.TypeSymlink, Linkname: "Info.plist"}},
+				},
+			},
+			{
+				name:        "duplicate_entry_symlink_then_file_overwrite",
+				wantContain: "duplicate entry",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Sample.app/dup", Typeflag: tar.TypeSymlink, Linkname: "Info.plist"}},
+					{hdr: tar.Header{Name: "Sample.app/dup", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("clobber")},
+				},
+			},
+			{
+				name:        "duplicate_regular_files",
+				wantContain: "duplicate entry",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Sample.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("a")},
+					{hdr: tar.Header{Name: "./Sample.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("b")},
+				},
+			},
+			{
+				name:        "symlinked_app_bundle",
+				wantContain: "symlink",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "RealDir/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "RealDir/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Sample.app", Typeflag: tar.TypeSymlink, Linkname: "RealDir"}},
+				},
+			},
+			{
+				name:        "symlinked_app_alongside_real_app",
+				wantContain: "symlink",
+				entries: []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: "Real.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+					{hdr: tar.Header{Name: "Real.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+					{hdr: tar.Header{Name: "Alias.app", Typeflag: tar.TypeSymlink, Linkname: "Real.app"}},
+				},
+			},
+		}
+
+		for _, tc := range badCases {
+			for _, fmtCase := range []struct {
+				format string
+				gz     bool
+			}{
+				{ioscap.ArchiveFormatTar, false},
+				{ioscap.ArchiveFormatTarGz, true},
+			} {
+				t.Run(tc.name+"_"+fmtCase.format, func(t *testing.T) {
+					parent := t.TempDir()
+					raw := buildTarBytes(t, fmtCase.gz, tc.entries)
+					staged, err := ioscap.StageInstallArchive(parent, fmtCase.format, bytes.NewReader(raw), 1<<20)
+					if err == nil {
+						staged.Cleanup()
+						t.Fatalf("StageInstallArchive(%s/%s) unexpectedly succeeded", tc.name, fmtCase.format)
+					}
+					if envelope.As(err).Code != envelope.CodeInvalidInput {
+						t.Fatalf("StageInstallArchive(%s/%s) code = %s, want invalid_input (%v)", tc.name, fmtCase.format, envelope.As(err).Code, err)
+					}
+					if tc.wantContain != "" && !strings.Contains(err.Error(), tc.wantContain) {
+						t.Fatalf("StageInstallArchive(%s/%s) err = %q, want substring %q", tc.name, fmtCase.format, err.Error(), tc.wantContain)
+					}
+					ents, _ := os.ReadDir(parent)
+					if len(ents) != 0 {
+						t.Fatalf("failed staging left entries in parent: %v", ents)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("zip_ipa_rejects_intermediate_symlink_reverse_ancestor_duplicate_and_symlink_payload", func(t *testing.T) {
+		badCases := []struct {
+			name        string
+			wantContain string
+			entries     []struct {
+				name string
+				mode fs.FileMode
+				body []byte
+			}
+		}{
+			{
+				name:        "intermediate_symlink_escape",
+				wantContain: "escapes staging root",
+				entries: []struct {
+					name string
+					mode fs.FileMode
+					body []byte
+				}{
+					{name: "Payload/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+					{name: "Payload/Sample.app/a/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/a/b", mode: fs.ModeSymlink | 0o777, body: []byte("../../..")},
+					{name: "Payload/Sample.app/a/c", mode: fs.ModeSymlink | 0o777, body: []byte("b/..")},
+				},
+			},
+			{
+				name:        "reverse_order_symlink_ancestor",
+				wantContain: "symlink ancestor",
+				entries: []struct {
+					name string
+					mode fs.FileMode
+					body []byte
+				}{
+					{name: "Payload/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+					{name: "Payload/Sample.app/dir/file.txt", mode: 0o644, body: []byte("ok")},
+					{name: "Payload/Sample.app/dir", mode: fs.ModeSymlink | 0o777, body: []byte(".")},
+				},
+			},
+			{
+				name:        "duplicate_entry_file_and_symlink",
+				wantContain: "duplicate entry",
+				entries: []struct {
+					name string
+					mode fs.FileMode
+					body []byte
+				}{
+					{name: "Payload/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+					{name: "Payload/Sample.app/dup", mode: 0o644, body: []byte("v1")},
+					{name: "Payload/Sample.app/dup", mode: fs.ModeSymlink | 0o777, body: []byte("Info.plist")},
+				},
+			},
+			{
+				name:        "duplicate_entry_symlink_then_file_overwrite",
+				wantContain: "duplicate entry",
+				entries: []struct {
+					name string
+					mode fs.FileMode
+					body []byte
+				}{
+					{name: "Payload/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/", mode: fs.ModeDir | 0o755},
+					{name: "Payload/Sample.app/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+					{name: "Payload/Sample.app/dup", mode: fs.ModeSymlink | 0o777, body: []byte("Info.plist")},
+					{name: "Payload/Sample.app/dup", mode: 0o644, body: []byte("clobber")},
+				},
+			},
+			{
+				name:        "symlinked_payload_directory",
+				wantContain: "Payload",
+				entries: []struct {
+					name string
+					mode fs.FileMode
+					body []byte
+				}{
+					{name: "RealPayload/", mode: fs.ModeDir | 0o755},
+					{name: "RealPayload/Sample.app/", mode: fs.ModeDir | 0o755},
+					{name: "RealPayload/Sample.app/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+					{name: "Payload", mode: fs.ModeSymlink | 0o777, body: []byte("RealPayload")},
+				},
+			},
+			{
+				name:        "symlinked_app_inside_payload",
+				wantContain: "symlink",
+				entries: []struct {
+					name string
+					mode fs.FileMode
+					body []byte
+				}{
+					{name: "Payload/", mode: fs.ModeDir | 0o755},
+					{name: "RealApp/", mode: fs.ModeDir | 0o755},
+					{name: "RealApp/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+					{name: "Payload/Sample.app", mode: fs.ModeSymlink | 0o777, body: []byte("../RealApp")},
+				},
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				parent := t.TempDir()
+				raw := buildZipBytes(t, tc.entries)
+				staged, err := ioscap.StageInstallArchive(parent, ioscap.ArchiveFormatIPA, bytes.NewReader(raw), 1<<20)
+				if err == nil {
+					staged.Cleanup()
+					t.Fatalf("StageInstallArchive(ipa/%s) unexpectedly succeeded", tc.name)
+				}
+				if envelope.As(err).Code != envelope.CodeInvalidInput {
+					t.Fatalf("StageInstallArchive(ipa/%s) code = %s, want invalid_input (%v)", tc.name, envelope.As(err).Code, err)
+				}
+				if tc.wantContain != "" && !strings.Contains(err.Error(), tc.wantContain) {
+					t.Fatalf("StageInstallArchive(ipa/%s) err = %q, want substring %q", tc.name, err.Error(), tc.wantContain)
+				}
+				ents, _ := os.ReadDir(parent)
+				if len(ents) != 0 {
+					t.Fatalf("failed IPA staging left entries: %v", ents)
+				}
+			})
+		}
+	})
+
+	t.Run("valid_nested_framework_multi_hop_symlinks_succeed", func(t *testing.T) {
+		tarEntries := []struct {
+			hdr  tar.Header
+			body []byte
+		}{
+			{hdr: tar.Header{Name: "MyApp.app/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: "MyApp.app/Info.plist", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("<plist/>")},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/Foo.framework/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/Foo.framework/Versions/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/Foo.framework/Versions/A/", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/Foo.framework/Versions/A/Foo", Typeflag: tar.TypeReg, Mode: 0o755}, body: []byte("macho")},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/Foo.framework/Versions/Current", Typeflag: tar.TypeSymlink, Linkname: "A"}},
+			{hdr: tar.Header{Name: "MyApp.app/Frameworks/Foo.framework/Foo", Typeflag: tar.TypeSymlink, Linkname: "Versions/Current/Foo"}},
+		}
+		for _, tc := range []struct {
+			format string
+			gz     bool
+		}{
+			{ioscap.ArchiveFormatTar, false},
+			{ioscap.ArchiveFormatTarGz, true},
+		} {
+			parent := t.TempDir()
+			raw := buildTarBytes(t, tc.gz, tarEntries)
+			staged, err := ioscap.StageInstallArchive(parent, tc.format, bytes.NewReader(raw), 1<<20)
+			if err != nil {
+				t.Fatalf("StageInstallArchive(%s) framework symlinks failed: %v", tc.format, err)
+			}
+			got, err := os.ReadFile(filepath.Join(staged.AppPath, "Frameworks", "Foo.framework", "Foo"))
+			if err != nil || string(got) != "macho" {
+				staged.Cleanup()
+				t.Fatalf("framework symlink read = (%q, %v)", got, err)
+			}
+			staged.Cleanup()
+		}
+
+		ipaRaw := buildZipBytes(t, []struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: "Payload/", mode: fs.ModeDir | 0o755},
+			{name: "Payload/MyApp.app/", mode: fs.ModeDir | 0o755},
+			{name: "Payload/MyApp.app/Info.plist", mode: 0o644, body: []byte("<plist/>")},
+			{name: "Payload/MyApp.app/Frameworks/Foo.framework/Versions/A/Foo", mode: 0o755, body: []byte("macho")},
+			{name: "Payload/MyApp.app/Frameworks/Foo.framework/Versions/Current", mode: fs.ModeSymlink | 0o777, body: []byte("A")},
+			{name: "Payload/MyApp.app/Frameworks/Foo.framework/Foo", mode: fs.ModeSymlink | 0o777, body: []byte("Versions/Current/Foo")},
+		})
+		parent := t.TempDir()
+		stagedIPA, err := ioscap.StageInstallArchive(parent, ioscap.ArchiveFormatIPA, bytes.NewReader(ipaRaw), 1<<20)
+		if err != nil {
+			t.Fatalf("StageInstallArchive(ipa) framework symlinks failed: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(stagedIPA.AppPath, "Frameworks", "Foo.framework", "Foo"))
+		if err != nil || string(got) != "macho" {
+			stagedIPA.Cleanup()
+			t.Fatalf("IPA framework symlink read = (%q, %v)", got, err)
+		}
+		stagedIPA.Cleanup()
+	})
 }

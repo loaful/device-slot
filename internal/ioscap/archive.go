@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -24,6 +25,7 @@ const (
 	ArchiveFormatIPA = "ipa"
 
 	maxArchiveEntries = 50000
+	maxSymlinkHops    = 32
 )
 
 // StagedApp holds the extracted, validated .app bundle path and its 0700
@@ -168,14 +170,21 @@ func validateArchiveEntryPath(raw string, isDir bool) (string, error) {
 	return cleaned, nil
 }
 
-// validateRelativeSymlink verifies that symlink linkName placed at entryPath
-// inside the archive root is strictly relative and resolves inside root.
-func validateRelativeSymlink(entryPath, linkName string) error {
+func validateSymlinkTarget(entryPath, linkName string) error {
 	if linkName == "" || strings.ContainsRune(linkName, 0) || strings.ContainsRune(linkName, '\\') {
 		return envelope.New(envelope.CodeInvalidInput, "archive symlink %q has invalid target", entryPath)
 	}
 	if strings.HasPrefix(linkName, "/") || filepath.IsAbs(linkName) {
 		return envelope.New(envelope.CodeInvalidInput, "archive symlink %q target must be relative", entryPath)
+	}
+	return nil
+}
+
+// validateRelativeSymlink verifies that symlink linkName placed at entryPath
+// inside the archive root is strictly relative and resolves inside root.
+func validateRelativeSymlink(entryPath, linkName string) error {
+	if err := validateSymlinkTarget(entryPath, linkName); err != nil {
+		return err
 	}
 	baseDir := path.Dir(entryPath)
 	if baseDir == "." {
@@ -188,31 +197,71 @@ func validateRelativeSymlink(entryPath, linkName string) error {
 	return nil
 }
 
-// validateSymlinkChains resolves all symlinks against the archive's symlink map
-// to reject chained symlinks that bounce out of root or form cycles.
-func validateSymlinkChains(symlinks map[string]string) error {
-	for start := range symlinks {
-		cur := start
-		for hops := 0; hops <= 32; hops++ {
-			target, ok := symlinks[cur]
-			if !ok {
-				break
-			}
-			if hops == 32 {
-				return envelope.New(envelope.CodeInvalidInput, "archive symlink cycle or excessive indirection at %q", start)
-			}
-			if err := validateRelativeSymlink(cur, target); err != nil {
-				return err
-			}
-			baseDir := path.Dir(cur)
-			if baseDir == "." {
-				baseDir = ""
-			}
-			next := path.Clean(path.Join(baseDir, target))
-			if next == ".." || strings.HasPrefix(next, "../") || strings.HasPrefix(next, "/") {
+// resolveArchivePath resolves symlink start component-by-component over the
+// complete archive symlink table so intermediate symlink directories cannot
+// bounce resolution outside the staging root or form cycles.
+func resolveArchivePath(start string, symlinks map[string]string) error {
+	target, ok := symlinks[start]
+	if !ok {
+		return nil
+	}
+	if err := validateSymlinkTarget(start, target); err != nil {
+		return err
+	}
+	var stack []string
+	if baseDir := path.Dir(start); baseDir != "." && baseDir != "" {
+		stack = strings.Split(baseDir, "/")
+	}
+	remaining := strings.Split(target, "/")
+	hops := 0
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
 				return envelope.New(envelope.CodeInvalidInput, "archive symlink chain at %q escapes staging root", start)
 			}
-			cur = next
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+		candidate := strings.Join(stack, "/")
+		if linkTarget, isLink := symlinks[candidate]; isLink {
+			hops++
+			if hops > maxSymlinkHops {
+				return envelope.New(envelope.CodeInvalidInput, "archive symlink cycle or excessive indirection at %q", start)
+			}
+			if err := validateSymlinkTarget(candidate, linkTarget); err != nil {
+				return err
+			}
+			stack = stack[:len(stack)-1]
+			parts := strings.Split(linkTarget, "/")
+			next := make([]string, 0, len(parts)+len(remaining))
+			next = append(next, parts...)
+			next = append(next, remaining...)
+			remaining = next
+		}
+	}
+	return nil
+}
+
+// validateSymlinkChains resolves all symlinks component-by-component against
+// the archive's complete symlink map to reject escapes or cycles.
+func validateSymlinkChains(symlinks map[string]string) error {
+	if len(symlinks) == 0 {
+		return nil
+	}
+	starts := make([]string, 0, len(symlinks))
+	for start := range symlinks {
+		starts = append(starts, start)
+	}
+	sort.Strings(starts)
+	for _, start := range starts {
+		if err := resolveArchivePath(start, symlinks); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -252,7 +301,20 @@ func validateAndExtractTar(f *os.File, gz bool, extractDir string, maxBytes int6
 	if err != nil {
 		return err
 	}
+	seenPaths := map[string]bool{}
+	var allPaths []string
 	symlinks := map[string]string{}
+	recordPath := func(cleanPath string) error {
+		if cleanPath == "." {
+			return nil
+		}
+		if seenPaths[cleanPath] {
+			return envelope.New(envelope.CodeInvalidInput, "archive contains duplicate entry %q", cleanPath)
+		}
+		seenPaths[cleanPath] = true
+		allPaths = append(allPaths, cleanPath)
+		return nil
+	}
 	var totalBytes int64
 	entries := 0
 	for {
@@ -281,6 +343,10 @@ func validateAndExtractTar(f *os.File, gz bool, extractDir string, maxBytes int6
 				closePass1()
 				return perr
 			}
+			if err := recordPath(cleanPath); err != nil {
+				closePass1()
+				return err
+			}
 			if hdr.Size < 0 {
 				closePass1()
 				return envelope.New(envelope.CodeInvalidInput, "archive entry %q has negative size", cleanPath)
@@ -290,21 +356,15 @@ func validateAndExtractTar(f *os.File, gz bool, extractDir string, maxBytes int6
 				closePass1()
 				return envelope.New(envelope.CodeInvalidInput, "archive uncompressed size exceeds %d byte cap", maxBytes)
 			}
-			if err := checkNoSymlinkAncestor(cleanPath, symlinks); err != nil {
-				closePass1()
-				return err
-			}
 		case tar.TypeDir:
 			cleanPath, perr := validateArchiveEntryPath(hdr.Name, true)
 			if perr != nil {
 				closePass1()
 				return perr
 			}
-			if cleanPath != "." {
-				if err := checkNoSymlinkAncestor(cleanPath, symlinks); err != nil {
-					closePass1()
-					return err
-				}
+			if err := recordPath(cleanPath); err != nil {
+				closePass1()
+				return err
 			}
 		case tar.TypeSymlink:
 			cleanPath, perr := validateArchiveEntryPath(hdr.Name, false)
@@ -312,11 +372,11 @@ func validateAndExtractTar(f *os.File, gz bool, extractDir string, maxBytes int6
 				closePass1()
 				return perr
 			}
-			if err := validateRelativeSymlink(cleanPath, hdr.Linkname); err != nil {
+			if err := recordPath(cleanPath); err != nil {
 				closePass1()
 				return err
 			}
-			if err := checkNoSymlinkAncestor(cleanPath, symlinks); err != nil {
+			if err := validateRelativeSymlink(cleanPath, hdr.Linkname); err != nil {
 				closePass1()
 				return err
 			}
@@ -338,6 +398,11 @@ func validateAndExtractTar(f *os.File, gz bool, extractDir string, maxBytes int6
 	closePass1()
 	if entries == 0 {
 		return envelope.New(envelope.CodeInvalidInput, "install archive is empty")
+	}
+	for _, p := range allPaths {
+		if err := checkNoSymlinkAncestor(p, symlinks); err != nil {
+			return err
+		}
 	}
 	if err := validateSymlinkChains(symlinks); err != nil {
 		return err
@@ -438,6 +503,8 @@ func validateAndExtractZip(f *os.File, size int64, extractDir string, maxBytes i
 	}
 
 	// Pass 1: STRICT pre-write entry-type and path validation BEFORE os.OpenRoot.
+	seenPaths := map[string]bool{}
+	var allPaths []string
 	symlinks := map[string]string{}
 	var totalBytes int64
 	for _, zf := range zr.File {
@@ -456,9 +523,11 @@ func validateAndExtractZip(f *os.File, size int64, extractDir string, maxBytes i
 			return perr
 		}
 		if cleanPath != "." {
-			if err := checkNoSymlinkAncestor(cleanPath, symlinks); err != nil {
-				return err
+			if seenPaths[cleanPath] {
+				return envelope.New(envelope.CodeInvalidInput, "archive contains duplicate entry %q", cleanPath)
 			}
+			seenPaths[cleanPath] = true
+			allPaths = append(allPaths, cleanPath)
 		}
 		if isSymlink {
 			rc, err := zf.Open()
@@ -485,6 +554,11 @@ func validateAndExtractZip(f *os.File, size int64, extractDir string, maxBytes i
 			if totalBytes > maxBytes {
 				return envelope.New(envelope.CodeInvalidInput, "ipa uncompressed size exceeds %d byte cap", maxBytes)
 			}
+		}
+	}
+	for _, p := range allPaths {
+		if err := checkNoSymlinkAncestor(p, symlinks); err != nil {
+			return err
 		}
 	}
 	if err := validateSymlinkChains(symlinks); err != nil {
@@ -556,13 +630,23 @@ func validateAndExtractZip(f *os.File, size int64, extractDir string, maxBytes i
 func locateStagedAppBundle(extractDir, format string) (string, error) {
 	if format == ArchiveFormatIPA {
 		payloadDir := filepath.Join(extractDir, "Payload")
+		fi, err := os.Lstat(payloadDir)
+		if err != nil || !fi.Mode().IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return "", envelope.New(envelope.CodeInvalidInput, "ipa archive missing Payload/*.app directory")
+		}
 		ents, err := os.ReadDir(payloadDir)
 		if err != nil {
 			return "", envelope.New(envelope.CodeInvalidInput, "ipa archive missing Payload/*.app directory")
 		}
 		var matches []string
 		for _, e := range ents {
-			if e.IsDir() && strings.HasSuffix(e.Name(), ".app") {
+			if !strings.HasSuffix(e.Name(), ".app") {
+				continue
+			}
+			if e.Type()&os.ModeSymlink != 0 {
+				return "", envelope.New(envelope.CodeInvalidInput, "ipa archive .app bundle %q must not be a symlink", e.Name())
+			}
+			if e.IsDir() {
 				matches = append(matches, path.Join("Payload", e.Name()))
 			}
 		}
@@ -577,7 +661,13 @@ func locateStagedAppBundle(extractDir, format string) (string, error) {
 	}
 	var matches []string
 	for _, e := range ents {
-		if e.IsDir() && strings.HasSuffix(e.Name(), ".app") {
+		if !strings.HasSuffix(e.Name(), ".app") {
+			continue
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			return "", envelope.New(envelope.CodeInvalidInput, "tar archive .app bundle %q must not be a symlink", e.Name())
+		}
+		if e.IsDir() {
 			matches = append(matches, e.Name())
 		}
 	}
