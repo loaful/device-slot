@@ -660,7 +660,7 @@ func startBorrowUIBridge(env *registry.Env, noOpen bool) (*borrowUIBridge, error
 	return b, nil
 }
 
-func (b *borrowUIBridge) setPending(fp string, rights lend.Rights, offerExpires time.Time) {
+func (b *borrowUIBridge) setPending(fp string, rights lend.Rights, offerExpires time.Time, webURL string) {
 	if b == nil {
 		return
 	}
@@ -670,6 +670,7 @@ func (b *borrowUIBridge) setPending(fp string, rights lend.Rights, offerExpires 
 		CallerFingerprint: fp,
 		Rights:            string(rights),
 		OfferExpiresUnix:  offerExpires.Unix(),
+		LendWebURL:        webURL,
 	}
 	b.mu.Unlock()
 }
@@ -1018,7 +1019,7 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 		var emitOnce sync.Once
 		if uiBridge != nil {
-			uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt)
+			uiBridge.setPending(sec.CallerFingerprint(), rights, sec.ExpiresAt, webURL)
 		}
 		offer, err := lend.NewCallerOffer(sec, rights, ttl, advisoryCmd, lend.CallerOfferOptions{
 			Now:           env.Now,

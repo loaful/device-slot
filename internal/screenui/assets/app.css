@@ -1,6 +1,7 @@
-/* screenui styles: calibrated darkroom hardware monitor consuming /tokens.css
- * via <html data-theme="dark">. Fixed zero-CLS status tracks, in-stage overlays,
- * platform-adaptive hardware deck. Zero duplicated palette overrides here. */
+/* screenui styles: Precision Hardware Bench calibrated darkroom monitor
+ * consuming /tokens.css via <html data-theme="dark">. Zero duplicated palette
+ * overrides; fixed zero-CLS status tracks with text-hugging readouts; machined
+ * keycaps; in-stage overlays with zero blur over live playback; >= 12px floor. */
 
 * {
   box-sizing: border-box;
@@ -27,8 +28,9 @@ body {
   display: none !important;
 }
 
-/* Main application grid: 48px status bar + darkroom stage + 200px right hardware deck (>=768px) */
+/* Main application grid: status bar + darkroom stage + 220px machined right hardware deck (>=768px) */
 #screen-app {
+  --bar-h: 48px;
   display: grid;
   height: 100dvh;
   width: 100%;
@@ -36,8 +38,8 @@ body {
   padding-right: env(safe-area-inset-right, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
-  grid-template-rows: 48px minmax(0, 1fr);
-  grid-template-columns: minmax(0, 1fr) 200px;
+  grid-template-rows: var(--bar-h) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 220px;
   grid-template-areas:
     "status status"
     "stage rail";
@@ -45,22 +47,51 @@ body {
   overflow: hidden;
 }
 
-/* Fixed 48px zero-CLS status bar: deterministic CSS Grid tracks prevent horizontal jitter
- * across connecting -> waiting -> booting -> live -> switching -> reconnecting -> ended. */
+@media (pointer: coarse) {
+  #screen-app {
+    --bar-h: 54px;
+  }
+}
+
+/* Fixed zero-CLS status bar: deterministic CSS Grid tracks anchor each column left-edge
+ * while individual pills hug their text cleanly (zero stretched empty pill tails).
+ * Right-hand .bar-actions cluster separates interactive controls from passive readouts. */
 #status-bar {
   grid-area: status;
   display: grid;
-  grid-template-columns: minmax(0, min(11.25rem, 16%)) minmax(0, 1fr) minmax(0, min(5.5rem, 9%)) minmax(0, min(6.75rem, 11%)) minmax(0, min(18.5rem, 26%)) minmax(0, min(8.75rem, 14%));
+  grid-template-columns:
+    24px
+    minmax(0, 8.5rem)
+    minmax(0, 1fr)
+    minmax(0, 5rem)
+    minmax(0, 6.5rem)
+    minmax(0, min(17.5rem, 22%))
+    minmax(0, 16.5rem);
   align-items: center;
   gap: var(--space-2);
-  height: 48px;
-  min-height: 48px;
-  max-height: 48px;
+  height: var(--bar-h);
+  min-height: var(--bar-h);
+  max-height: var(--bar-h);
   padding-inline: var(--space-3);
   background: var(--stage-chrome-translucent);
   backdrop-filter: blur(20px) saturate(160%);
   border-bottom: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--bevel-highlight);
   overflow: hidden;
+}
+
+.brand-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-nested);
+  background: var(--surface-keycap);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-keycap);
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .device-meta {
@@ -78,7 +109,8 @@ body {
 .pill {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  justify-self: start;
   gap: 6px;
   padding: 3px var(--space-2);
   border-radius: var(--radius-pill);
@@ -91,7 +123,8 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  width: 100%;
+  width: fit-content;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -102,8 +135,7 @@ body {
 }
 
 .pill-conn {
-  justify-content: flex-start;
-  padding-inline: var(--space-3);
+  padding-inline: 10px;
 }
 
 .pill-conn::before {
@@ -121,7 +153,6 @@ body {
   font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-align: center;
 }
 
 /* Keep reserved layout slots for #link-state and #release-btn even when [hidden]
@@ -138,7 +169,7 @@ body {
   pointer-events: none !important;
 }
 
-/* Refined translucent darkroom status states */
+/* Darkroom status states */
 #screen-app[data-phase="live"] #conn-state {
   background: var(--status-ok-surface);
   border-color: var(--status-ok-border);
@@ -188,11 +219,79 @@ body {
   color: var(--status-warn-text);
 }
 
+/* Hairline-separated interactive actions cluster (language toggle + release) */
+.bar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  min-width: 0;
+  width: 100%;
+  padding-inline-start: var(--space-2);
+  border-inline-start: 1px solid var(--border-hairline);
+}
+
+/* Shared Precision Hardware Bench segmented ZH/EN toggle */
+.lang-switch {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-control);
+  background: var(--surface-bg);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-recess);
+  flex-shrink: 0;
+}
+
+.lang-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: var(--radius-nested);
+  background: var(--surface-keycap);
+  box-shadow: var(--shadow-thumb);
+  transform: translateX(0);
+  transition: transform var(--dur-press) var(--ease-out);
+  pointer-events: none;
+}
+
+.lang-switch[data-lang="en"] .lang-thumb {
+  transform: translateX(100%);
+}
+
+.lang-btn {
+  position: relative;
+  z-index: 1;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-nested);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.lang-btn.is-active {
+  color: var(--text-primary);
+}
+
+.lang-btn:active:not(:disabled) {
+  transform: none;
+}
+
 .release-slot {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  width: 100%;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -241,20 +340,23 @@ body {
   display: block;
   background: #000000;
   border-radius: 8px;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 16px 48px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 20px 56px -12px rgba(0, 0, 0, 0.72);
 }
 
-/* In-stage state overlays (waiting, booting, switching, reconnecting, ended):
- * strictly position:absolute inside #stage, opacity-only visibility, zero stage box change. */
+/* In-stage state overlays: strictly position:absolute inside #stage, anchored to a stable top
+ * origin (never vertically recentered against variable text height -> CLS === 0 at 320px..1920px),
+ * scrollable at 200% text zoom, opacity-only visibility, and zero backdrop-filter during live playback. */
 .stage-overlay {
   position: absolute;
   inset: 0;
   z-index: 3;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: var(--space-4);
-  pointer-events: none;
+  padding: clamp(1.25rem, 16dvh, 7rem) var(--space-4) var(--space-4);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
   opacity: 1;
   transition: opacity var(--dur-toast) var(--ease-out);
 }
@@ -262,24 +364,64 @@ body {
 .stage-overlay[data-overlay="none"] {
   opacity: 0;
   visibility: hidden;
+  pointer-events: none;
+}
+
+.overlay-stack {
+  display: grid;
+  grid-template-rows: auto minmax(2.75rem, auto);
+  gap: var(--space-3);
+  width: min(24rem, calc(100% - 24px));
+  align-items: start;
 }
 
 .overlay-card {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--space-3);
-  width: min(22rem, calc(100% - 24px));
-  min-height: 4.5rem;
-  padding: var(--space-3) var(--space-4);
+  width: 100%;
+  min-height: 5.5rem;
+  padding: var(--space-4);
   border-radius: var(--radius-inner);
   background: var(--stage-chrome-translucent);
   backdrop-filter: blur(20px) saturate(160%);
   border: 1px solid var(--border-hairline);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-card);
+  pointer-events: auto;
+}
+
+.stage-overlay[data-overlay="none"] .overlay-card {
+  backdrop-filter: none;
+  pointer-events: none;
 }
 
 .stage-overlay[data-overlay="ended"] .overlay-card {
   border-color: var(--status-danger-border);
+}
+
+.overlay-media {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-nested);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.stage-overlay[data-overlay="waiting"] .overlay-media {
+  background: var(--accent-surface);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.stage-overlay[data-overlay="ended"] .overlay-media {
+  background: var(--status-danger-surface);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger-text);
 }
 
 .overlay-spinner {
@@ -298,10 +440,24 @@ body {
   border-top-color: var(--status-warn);
 }
 
+/* Ended and waiting display crisp static 1.5px SVG icons, never a frozen spinner. */
+.overlay-icon {
+  display: none;
+  flex-shrink: 0;
+}
+
+.stage-overlay[data-overlay="waiting"] .overlay-spinner,
 .stage-overlay[data-overlay="ended"] .overlay-spinner {
+  display: none;
   animation: none;
-  border-color: var(--status-danger);
-  background: var(--status-danger-surface);
+}
+
+.stage-overlay[data-overlay="waiting"] #overlay-icon-waiting {
+  display: block;
+}
+
+.stage-overlay[data-overlay="ended"] #overlay-icon-ended {
+  display: block;
 }
 
 .stage-overlay[data-overlay="none"] .overlay-spinner {
@@ -318,7 +474,7 @@ body {
 .overlay-copy {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -336,9 +492,56 @@ body {
 .overlay-detail {
   font-size: var(--text-xs);
   color: var(--text-secondary);
-  line-height: 1.4;
-  min-height: 1.15rem;
+  line-height: 1.45;
+  min-height: 2.175rem;
   overflow-wrap: anywhere;
+}
+
+/* Waiting one-click copy-lend-link dock: visibility:hidden when [hidden] keeps .overlay-card Y fixed (CLS === 0) */
+.overlay-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+#overlay-actions[hidden] {
+  display: flex !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.overlay-action-btn {
+  position: relative;
+  width: 100%;
+  background: var(--accent-fill);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  padding: var(--space-1) 2.25rem;
+  box-shadow: var(--shadow-keycap);
+}
+
+.overlay-action-btn .key-icon {
+  position: absolute;
+  left: var(--space-3);
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+#copy-lend-label {
+  display: block;
+  width: 100%;
+  text-align: center;
+}
+
+.overlay-action-btn[data-copied="true"] {
+  background: var(--status-ok-surface);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok-text);
 }
 
 /* In-stage floating HUD pill (never reflows #stage) */
@@ -369,9 +572,10 @@ body {
   visibility: hidden;
   border-color: transparent;
   background: transparent;
+  backdrop-filter: none;
 }
 
-/* Right hardware control deck (200px >=768px, bottom dock <768px) */
+/* Right hardware control deck (220px >=768px, fixed bottom dock <768px) */
 #rail {
   grid-area: rail;
   min-width: 0;
@@ -399,11 +603,12 @@ body {
   gap: var(--space-2);
 }
 
+/* Strictly >= 12px type floor across every label */
 .deck-label {
-  font-size: 0.6875rem;
+  font-size: var(--text-xs);
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--tracking-label);
   color: var(--text-muted);
   padding-inline: 2px;
 }
@@ -445,9 +650,9 @@ body {
 
 .keycap {
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   padding: var(--space-2) var(--space-1);
-  min-height: max(3rem, var(--target-min));
+  min-height: max(3.25rem, var(--target-min));
 }
 
 .key-icon {
@@ -455,9 +660,9 @@ body {
 }
 
 .key-label {
-  font-size: 0.6875rem;
+  font-size: var(--text-xs);
   font-weight: 500;
-  line-height: 1.1;
+  line-height: 1.15;
   color: var(--text-secondary);
 }
 
@@ -483,25 +688,44 @@ body {
   gap: var(--space-2);
 }
 
-/* iOS text drawer toggle: on iOS, #text-form collapses cleanly until toggled */
+/* iOS text drawer toggle: shows Keyboard / Hide keyboard + rotating chevron */
 .drawer-toggle {
   width: 100%;
+  justify-content: space-between;
   font-size: var(--text-xs);
+}
+
+.drawer-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transform: rotate(0deg);
+  transition: transform var(--dur-press) var(--ease-out);
+}
+
+#text-group[data-drawer-open="true"] .drawer-chevron {
+  transform: rotate(180deg);
 }
 
 #screen-app[data-platform="ios"] #text-group[data-drawer-open="false"] #text-form {
   display: none;
 }
 
-/* View-only panel inside the same 200px rail (zero stage shift) */
+/* View-only Live Monitor Inspector inside the same fixed rail (zero stage shift) */
 .view-only-panel {
   display: none;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.view-only-head {
+  display: flex;
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-3);
   border-radius: var(--radius-inner);
-  background: var(--surface-inset);
+  background: var(--surface-card);
   border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-keycap);
 }
 
 .view-only-badge {
@@ -510,6 +734,7 @@ body {
   padding: 2px var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--status-warn-surface);
+  border: 1px solid var(--status-warn-border);
   color: var(--status-warn-text);
   font-size: var(--text-xs);
   font-weight: 600;
@@ -521,6 +746,59 @@ body {
   color: var(--text-secondary);
   line-height: 1.45;
   text-wrap: pretty;
+}
+
+.inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.inspector-bay {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-inner);
+  background: var(--surface-bg);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-recess);
+  display: flex;
+  flex-direction: column;
+}
+
+.insp-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+}
+
+.insp-row:last-child {
+  border-bottom: 0;
+  padding-block-end: 2px;
+}
+
+.insp-row:first-child {
+  padding-block-start: 2px;
+}
+
+.insp-row dt {
+  color: var(--text-muted);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.insp-row dd {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 #screen-app[data-rights="view"] #controls {
@@ -535,16 +813,17 @@ body {
   cursor: default;
 }
 
-/* Tactile controls & inputs */
+/* Machined tactile keycaps & recessed inputs */
 button,
 input {
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: 1.25;
   color: var(--text-primary);
-  background: var(--surface-inset);
+  background: var(--surface-keycap);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-control);
+  box-shadow: var(--shadow-keycap);
   min-height: var(--target-min);
   padding: var(--space-1) var(--space-3);
   transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-press) var(--ease-out);
@@ -568,6 +847,7 @@ input {
   width: 100%;
   min-width: 0;
   background: var(--surface-bg);
+  box-shadow: var(--shadow-recess);
 }
 
 input::placeholder {
@@ -594,6 +874,7 @@ summary:focus-visible {
   background: var(--status-danger-surface);
   border-color: var(--status-danger-border);
   color: var(--status-danger-text);
+  box-shadow: none;
   font-size: var(--text-xs);
   font-weight: 600;
   min-width: var(--target-min);
@@ -659,6 +940,7 @@ summary:focus-visible {
   border-radius: var(--radius-control);
   background: var(--surface-bg);
   border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-recess);
 }
 
 .diag-row {
@@ -695,9 +977,11 @@ summary:focus-visible {
   padding: var(--space-2);
   border-radius: var(--radius-control);
   background: var(--surface-bg);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-recess);
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: var(--text-xs);
   line-height: 1.4;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -711,30 +995,73 @@ summary:focus-visible {
     background: var(--surface-hover);
     border-color: var(--border-strong);
   }
+  .lang-btn:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-primary);
+  }
   #release-btn:hover:not(:disabled) {
     background: var(--status-danger-fill);
     border-color: transparent;
     color: var(--status-danger-ink);
   }
-  #text-send:hover:not(:disabled) {
+  #text-send:hover:not(:disabled),
+  .overlay-action-btn:hover:not(:disabled):not([data-copied="true"]) {
     background: var(--accent-hover);
     border-color: transparent;
   }
 }
 
-/* Medium widths (768px - 1099px, e.g. 768x1024, 844x390, 1024x768) */
+/* Medium widths (768px - 1099px, e.g. 768x1024, 844x390, 1024x768):
+ * collapse language switcher into a single compact keycap to preserve device-label space. */
+@media (max-width: 1099px) {
+  .brand-mini {
+    display: none;
+  }
+
+  .lang-switch {
+    display: inline-flex;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .lang-thumb,
+  .lang-btn.is-active {
+    display: none;
+  }
+
+  .lang-btn {
+    min-width: var(--target-min);
+    min-height: var(--target-min);
+    padding: 0 var(--space-1);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-control);
+    background: var(--surface-keycap);
+    box-shadow: var(--shadow-keycap);
+    color: var(--text-secondary);
+  }
+}
+
 @media (max-width: 1099px) and (min-width: 768px) {
   #status-bar {
-    grid-template-columns: minmax(0, min(8.75rem, 16%)) minmax(0, 1fr) minmax(0, min(5rem, 10%)) minmax(0, min(6.25rem, 12%)) minmax(0, min(11.5rem, 22%)) minmax(0, min(8.25rem, 16%));
+    grid-template-columns:
+      minmax(0, min(7.75rem, 15%))
+      minmax(0, 1fr)
+      minmax(0, min(4.75rem, 10%))
+      minmax(0, min(5.75rem, 12%))
+      minmax(0, min(11.5rem, 20%))
+      minmax(0, min(11.5rem, 25%));
   }
 }
 
 /* Narrow viewports (< 768px): compact zero-CLS 4-column status bar + fixed bottom dock.
- * Using a fixed dock track (never auto) guarantees 0px #stage delta across live/view-only,
+ * Fixed dock track (never auto) guarantees 0px #stage delta across live/view-only,
  * iOS text drawer toggles, and open Diagnostics with changing link telemetry. */
 @media (max-width: 767px) {
   #screen-app {
-    grid-template-rows: 48px minmax(200px, 1fr) min(220px, 39dvh);
+    grid-template-rows: var(--bar-h) minmax(200px, 1fr) min(220px, 39dvh);
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "status"
@@ -743,9 +1070,22 @@ summary:focus-visible {
   }
 
   #status-bar {
-    grid-template-columns: minmax(0, min(5.5rem, 24%)) minmax(0, 1fr) minmax(0, min(5.75rem, 26%)) minmax(0, min(7.5rem, 34%));
+    grid-template-columns:
+      minmax(0, min(4.5rem, 19%))
+      minmax(0, 1fr)
+      minmax(0, min(5.75rem, 25%))
+      minmax(0, min(9.5rem, 42%));
     padding-inline: var(--space-2);
     gap: var(--space-1);
+  }
+
+  #release-btn .key-icon {
+    display: none;
+  }
+
+  .bar-actions {
+    gap: var(--space-1);
+    padding-inline-start: var(--space-1);
   }
 
   .pill-conn {
@@ -766,6 +1106,20 @@ summary:focus-visible {
     inset: var(--space-2);
   }
 
+  .stage-overlay {
+    padding: var(--space-2);
+  }
+
+  .overlay-stack {
+    width: 100%;
+    gap: var(--space-2);
+  }
+
+  .overlay-card {
+    padding: var(--space-3);
+    min-height: 4.5rem;
+  }
+
   #rail {
     border-inline-start: 0;
     border-top: 1px solid var(--border-hairline);
@@ -781,7 +1135,26 @@ summary:focus-visible {
   }
 
   #view-only-panel {
+    gap: var(--space-2);
     min-height: 8.75rem;
+  }
+
+  .view-only-head {
+    flex-direction: row;
+    align-items: center;
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .inspector-bay {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px var(--space-3);
+    padding: var(--space-2);
+  }
+
+  .insp-row {
+    border-bottom: 0;
+    padding-block: 2px;
   }
 
   .deck-label {
@@ -824,14 +1197,19 @@ summary:focus-visible {
 /* Short narrow viewports (e.g. 640x480): keep >= 240px display height inside #stage */
 @media (max-width: 767px) and (max-height: 500px) {
   #screen-app {
-    grid-template-rows: 48px minmax(200px, 1fr) min(164px, 34dvh);
+    grid-template-rows: var(--bar-h) minmax(200px, 1fr) min(164px, 34dvh);
   }
 }
 
 /* Extra-narrow viewports (320px at 200% zoom or 320x568): keep every control unclipped inside 320px */
 @media (max-width: 360px) {
   #status-bar {
-    grid-template-columns: minmax(0, min(4.75rem, 24%)) minmax(0, 1fr) minmax(0, min(5.25rem, 26%)) minmax(0, min(6.5rem, 34%));
+    grid-template-columns:
+      minmax(0, min(4.25rem, 19%))
+      minmax(0, 1fr)
+      minmax(0, min(4.75rem, 20%))
+      minmax(0, min(9.5rem, 46%));
+    padding-inline: 6px;
   }
   #release-btn {
     padding-inline: var(--space-1);
@@ -839,9 +1217,12 @@ summary:focus-visible {
   #release-btn .key-icon {
     display: none;
   }
+  .overlay-title {
+    min-height: 2.6em;
+  }
 }
 
-/* Landscape short phones (844x390): keep 200px right deck compact */
+/* Landscape short phones (844x390): keep right deck compact */
 @media (max-height: 480px) and (min-width: 768px) {
   #rail {
     padding: var(--space-2);
@@ -851,8 +1232,8 @@ summary:focus-visible {
     gap: var(--space-2);
     min-height: 8.75rem;
   }
-
   #view-only-panel {
+    gap: var(--space-2);
     min-height: 8.75rem;
   }
   .deck-label {
@@ -888,7 +1269,9 @@ summary:focus-visible {
   .stage-hud,
   .stage-overlay,
   #screen-mount,
-  .diag-chevron {
+  .diag-chevron,
+  .drawer-chevron,
+  .lang-thumb {
     transition: opacity 0ms linear;
   }
   .overlay-spinner {

@@ -31,6 +31,7 @@ export type RendererKind =
 
 export interface ConsumerState {
   connected: boolean;
+  transportClosed: boolean;
   rendererKind: RendererKind;
   hello: HelloMessage | null;
   videoPackets: number;
