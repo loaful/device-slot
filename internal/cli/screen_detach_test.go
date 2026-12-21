@@ -134,14 +134,16 @@ func TestScreenServeDetachWithUI(t *testing.T) {
 	// $(...) shape: a second slot is busy, so run it against a fresh
 	// sandbox to measure only the capture.
 	s2 := newScreenDetachSandbox(t)
-	cmd := exec.Command("/bin/sh", "-c", `out=$("$0" --json screen serve --serial emulator-5554 --detach); printf '%s' "$out"`, s2.deviceSlot)
-	cmd.Env = s2.callEnv()
-	start := time.Now()
-	out, err := cmd.Output()
-	if err != nil || time.Since(start) > 2*time.Second || !strings.Contains(string(out), `"stop_argv"`) {
-		t.Fatalf("$(...) = %v after %s: %s", err, time.Since(start), out)
+	for _, shape := range []string{"shell", "python"} {
+		out := captureDetached(t, shape, s2.callEnv(), s2.deviceSlot, "--json", "screen", "serve", "--serial", "emulator-5554", "--ui", "--no-open", "--detach")
+		if out == "" {
+			continue
+		}
+		if !strings.Contains(out, `"stop_argv"`) {
+			t.Fatalf("capture %s printed no stop_argv: %s", shape, out)
+		}
+		stopDetached(t, s2, parseJSONStrict(t, out, "")["data"].(map[string]any))
 	}
-	stopDetached(t, s2, parseJSONStrict(t, string(out), "")["data"].(map[string]any))
 
 	stop := d["stop_argv"].([]any)
 	argv := make([]string, len(stop))

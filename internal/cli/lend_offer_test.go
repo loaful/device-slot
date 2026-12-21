@@ -272,13 +272,12 @@ func TestLendOfferHoldsNoCallerDescriptor(t *testing.T) {
 		t.Fatal("worker died with its launcher")
 	}
 
-	s2 := newOfferSandbox(t)
-	cmd = exec.Command("/bin/sh", "-c", `out=$("$DS" --json lend offer --platform android --kind physical) && printf '%s' "$out"`)
-	cmd.Env = append(s2.env(nil), "DS="+s2.deviceSlot)
-	start := time.Now()
-	out, err := cmd.Output()
-	if err != nil || time.Since(start) > 2*time.Second || !strings.Contains(string(out), `"claim_url"`) {
-		t.Fatalf("$(...) capture: %v after %s: %s", err, time.Since(start), out)
+	for _, shape := range []string{"shell", "python"} {
+		s2 := newOfferSandbox(t)
+		out := captureDetached(t, shape, s2.env(nil), s2.deviceSlot, "--json", "lend", "offer", "--platform", "android", "--kind", "physical")
+		if out != "" && !strings.Contains(out, `"claim_url"`) {
+			t.Fatalf("capture %s printed no claim_url: %s", shape, out)
+		}
 	}
 }
 
@@ -595,4 +594,46 @@ func historyOf(t *testing.T, s *offerSandbox) []lend.HistoryEntry {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// detachCapturePy is subprocess.run(capture_output=True): it returns only
+// when both of the child's pipes reach EOF, so a detached worker that kept an
+// inherited stdout or stderr would hold it open.
+const detachCapturePy = `import subprocess, sys, time
+t = time.monotonic()
+r = subprocess.run(sys.argv[1:], capture_output=True, timeout=10)
+sys.stdout.buffer.write(r.stdout)
+sys.stderr.write("elapsed_ms=%d\n" % ((time.monotonic() - t) * 1000))
+sys.exit(r.returncode)
+`
+
+// captureDetached runs argv the way an agent captures a command, shape
+// "python" (subprocess.run(capture_output=True)) or "shell" ($(...)), and
+// fails unless it exits 0 within 2 s. It logs the time for the acceptance
+// evidence and returns stdout. A host without python3 skips that shape.
+func captureDetached(t *testing.T, shape string, env []string, argv ...string) string {
+	t.Helper()
+	var cmd *exec.Cmd
+	switch shape {
+	case "python":
+		py, err := exec.LookPath("python3")
+		if err != nil {
+			t.Logf("capture %s: python3 not on PATH, shape skipped", argv[1:])
+			return ""
+		}
+		cmd = exec.Command(py, append([]string{"-I", "-c", detachCapturePy}, argv...)...)
+	case "shell":
+		cmd = exec.Command("/bin/sh", append([]string{"-c", `out=$("$@") && printf '%s' "$out"`, "sh"}, argv...)...)
+	default:
+		t.Fatalf("unknown capture shape %q", shape)
+	}
+	cmd.Env = env
+	start := time.Now()
+	out, err := cmd.Output()
+	took := time.Since(start)
+	if err != nil || took > 2*time.Second {
+		t.Fatalf("capture %s %s = %v after %s: %s", shape, argv[1:], err, took, out)
+	}
+	t.Logf("capture %s %s: %s", shape, strings.Join(argv[1:], " "), took.Round(time.Millisecond))
+	return string(out)
 }

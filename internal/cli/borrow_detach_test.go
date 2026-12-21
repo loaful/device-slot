@@ -227,14 +227,16 @@ func TestBorrowDetachPendingOutcomes(t *testing.T) {
 	r := newBorrowDetachRig(t)
 
 	// Release while pending; $(...) shape for the timing.
-	cmd := exec.Command("/bin/sh", "-c", `out=$("$0" --json borrow --broker "$1" --detach --transport relay); printf '%s' "$out"`, r.deviceSlot, r.broker)
-	cmd.Env = []string{"HOME=" + r.callHome, "PATH=/usr/bin:/bin", "DEVICE_SLOT_STATE_DIR=" + r.callState}
-	start := time.Now()
-	out, err := cmd.Output()
-	if err != nil || time.Since(start) > 2*time.Second {
-		t.Fatalf("$(...) = %v after %s: %s", err, time.Since(start), out)
+	callEnv := []string{"HOME=" + r.callHome, "PATH=/usr/bin:/bin", "DEVICE_SLOT_STATE_DIR=" + r.callState}
+	detachArgv := []string{r.deviceSlot, "--json", "borrow", "--broker", r.broker, "--detach", "--transport", "relay"}
+	if out := captureDetached(t, "python", callEnv, detachArgv...); out != "" {
+		id := asMap(t, parseJSONStrict(t, out, "")["data"])["request_id"].(string)
+		if rel := offerData(t, r.caller("--json", "borrow", "release", "--request", id)); rel["outcome"] != "cancelled" {
+			t.Fatalf("release of the python-captured request = %v", rel)
+		}
 	}
-	pending := asMap(t, parseJSONStrict(t, string(out), "")["data"])
+	out := captureDetached(t, "shell", callEnv, detachArgv...)
+	pending := asMap(t, parseJSONStrict(t, out, "")["data"])
 	id := pending["request_id"].(string)
 	rel := offerData(t, r.caller("--json", "borrow", "release", "--request", id))
 	if rel["outcome"] != "cancelled" || rel["confirmed"] != false {
