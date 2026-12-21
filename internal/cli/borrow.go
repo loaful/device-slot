@@ -1000,6 +1000,62 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, err
 	}
 
+	return runCallerGranted(env, ctx, callerGrantedRun{
+		command:       "borrow.run",
+		boot:          bootRes,
+		secret:        sec,
+		dialer:        dataDialer,
+		forced:        transportMode,
+		stunURI:       stunURI,
+		noSTUN:        noSTUN,
+		directTimeout: directTimeout,
+		hold:          hold,
+		ui:            ui,
+		requireScreen: requireScreen,
+		tail:          tail,
+		resolvedPath:  resolvedPath,
+		stateDir:      stateDir,
+		uiBridge:      uiBridge,
+		stopSignals:   stopSig,
+	})
+}
+
+// callerGrantedRun is everything the post-Grant Caller body needs, resolved
+// before it runs: `borrow run` reaches it through owner consent and `borrow
+// claim` through a claimed offer.
+type callerGrantedRun struct {
+	command       string // envelope meta command of the hold envelope
+	boot          *lend.BootstrapResult
+	secret        *lend.CallerSecret
+	dialer        tunnel.DataChannelDialer
+	forced        lend.TransportMode
+	stunURI       string
+	noSTUN        bool
+	directTimeout time.Duration
+	hold          bool // --hold or --ui; otherwise command mode runs tail
+	ui            bool
+	requireScreen bool
+	tail          []string
+	resolvedPath  string
+	stateDir      string
+	uiBridge      *borrowUIBridge
+	exposeUIURL   bool // print the local screen UI URL in the hold envelope
+	// stopSignals ends ctx's signal capture before command mode forwards
+	// SIGINT/SIGTERM to its child.
+	stopSignals func()
+}
+
+// runCallerGranted runs a granted Caller session to its end: path
+// negotiation, the remote endpoints (scoped ADB, ios.sock, screen.sock),
+// bctl, the --ui bridge, and the command or hold lifecycle with release.
+func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun) (registry.Result, error) {
+	svc := servicesOf(env)
+	bootRes, sec, dataDialer, grant := r.boot, r.secret, r.dialer, r.boot.Grant
+	transportMode, stunURI, noSTUN, directTimeout := r.forced, r.stunURI, r.noSTUN, r.directTimeout
+	hold, ui, requireScreen := r.hold, r.ui, r.requireScreen
+	tail, resolvedPath, stateDir, uiBridge, stopSig := r.tail, r.resolvedPath, r.stateDir, r.uiBridge, r.stopSignals
+	var err error
+
 	// Anchor caller wall+monotonic deadline right after Grant/Accept.
 	tk := grant.Ticket
 	nowGrant := env.Now().UTC()
@@ -1709,12 +1765,15 @@ func runBorrow(env *registry.Env, in registry.Input) (registry.Result, error) {
 				}
 			},
 		)
-		if origin, _, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+		if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
 			holdInfo.ScreenUIOrigin = origin
 			holdInfo.ScreenUIOpened = &opened
+			if r.exposeUIURL && pubURL != "" {
+				holdInfo.ScreenUIURL = pubURL
+			}
 		}
 	}
-	meta := envelope.MetaFor("borrow.run", env.Now(), true)
+	meta := envelope.MetaFor(r.command, env.Now(), true)
 	meta.TraceID = env.TraceID
 	envelope.Write(env.Streams, env.Format, envelope.Response{Data: holdInfo, Meta: meta}, textBorrowHold)
 
