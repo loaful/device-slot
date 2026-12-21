@@ -223,8 +223,15 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 		defer uiBridge.close()
 		// The page shows connecting (and boot phases) until the session is
 		// live; it never reports success early.
-		if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+		origin, pubURL, opened, lerr := uiBridge.launchOnce(env)
+		if lerr == nil {
 			uiOrigin, uiURL, uiOpened = origin, pubURL, &opened
+		}
+		if gui && (lerr != nil || !opened) {
+			// The applet has no terminal, so a page nobody sees would hold
+			// an invisible lease: fail before the link is used.
+			showClaimBrowserFailureDialog(svc.mac, env.Program)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "could not open the screen WebUI in the default browser; the claim link was not used")
 		}
 	}
 
@@ -340,6 +347,18 @@ func readClaimLink(ctx context.Context, env *registry.Env, gui bool) (string, er
 		return "", envelope.New(envelope.CodeLeaseNotApproved, "borrow claim cancelled before the claim link")
 	}
 	return line, nil
+}
+
+// showClaimBrowserFailureDialog reports, on the applet path, a browser that
+// would not open before the claim link was used; it never shows a #boot= URL.
+func showClaimBrowserFailureDialog(mac MacTools, program string) {
+	if mac == nil {
+		return
+	}
+	body := fmt.Sprintf("The browser could not be opened, so the claim link was not used and nothing was reserved. Claim it in Terminal instead:\nprintf '%%s\\n' \"$CLAIM_URL\" | %s --json borrow claim --ui", program)
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = showInfoDialog(dctx, mac, "device-slot", body)
+	dcancel()
 }
 
 // showClaimPrecheckFailureDialog reports a claim refused before any network

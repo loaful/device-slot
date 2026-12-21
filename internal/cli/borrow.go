@@ -567,7 +567,7 @@ func textBorrowHold(d any) string {
 			lines = append(lines, "DEVICE_SLOT_SCREEN_SOCKET="+info.DeviceSlotScreenSocket)
 		}
 		lines = append(lines, "DEVICE_SLOT_LEASE="+info.DeviceSlotLease)
-		return strings.Join(lines, "\n")
+		return strings.Join(append(lines, screenUIFallbackLine(info)...), "\n")
 	}
 	if info.ADBServerSocket != "" {
 		lines = append(lines, "ADB_SERVER_SOCKET="+info.ADBServerSocket)
@@ -579,7 +579,17 @@ func textBorrowHold(d any) string {
 		"ANDROID_SERIAL="+info.AndroidSerial,
 		"DEVICE_SLOT_LEASE="+info.DeviceSlotLease,
 	)
-	return strings.Join(lines, "\n")
+	return strings.Join(append(lines, screenUIFallbackLine(info)...), "\n")
+}
+
+// screenUIFallbackLine prints the WebUI launch URL when no browser opened it
+// (--no-open, or a failed open), as a shell comment so the KEY=VALUE lines
+// above stay eval-safe.
+func screenUIFallbackLine(info borrowHoldInfo) []string {
+	if info.ScreenUIURL == "" {
+		return nil
+	}
+	return []string{"# screen ui: open " + info.ScreenUIURL}
 }
 
 type borrowRemoteSession interface {

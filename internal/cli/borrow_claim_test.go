@@ -25,9 +25,10 @@ import (
 
 // recordingMac records dialogs (Run) and browser opens (RunWithInput).
 type recordingMac struct {
-	mu      sync.Mutex
-	dialogs []string
-	opens   int
+	mu       sync.Mutex
+	dialogs  []string
+	opens    int
+	failOpen bool // every browser open fails
 }
 
 func (m *recordingMac) Run(_ context.Context, tool string, args ...string) (MacToolResult, error) {
@@ -41,6 +42,9 @@ func (m *recordingMac) RunWithInput(context.Context, io.Reader, string, ...strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.opens++
+	if m.failOpen {
+		return MacToolResult{Stdout: "no default browser"}, envelope.New(envelope.CodeInternal, "open failed")
+	}
 	return MacToolResult{Stdout: "opened"}, nil
 }
 
@@ -409,4 +413,73 @@ func (l *lockedBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
+}
+
+// TestBorrowClaimGUIBrowserFailureLeavesNoInvisibleLease witnesses spec §4.5:
+// on the applet path (no terminal), a browser that will not open ends the
+// claim before the link is used: zero broker dials, a native dialog naming
+// the Terminal fallback, and no #boot= URL anywhere the user cannot see.
+func TestBorrowClaimGUIBrowserFailureLeavesNoInvisibleLease(t *testing.T) {
+	now := time.Now()
+	trusted := "https://relay.example.com/slot"
+	terms := lend.OfferTerms{Rights: lend.RightsInteract, Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindEmulator, RequireScreen: true, TTL: 15 * time.Minute}
+	link := mintClaimURL(t, trusted, terms, 5*time.Minute, now)
+	stateDir := t.TempDir()
+	if _, err := lend.SaveConfig(stateDir, lend.Config{Version: 1, Brokers: []string{trusted}}); err != nil {
+		t.Fatal(err)
+	}
+	mac := &recordingMac{failOpen: true}
+	dialer := &recordingDialer{}
+	var out, errb bytes.Buffer
+	code := Execute(Build(), Process{
+		Argv0:            "device-slot",
+		Args:             []string{"--json", "borrow", "claim", "--gui"},
+		Getenv:           func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}[k] },
+		Home:             t.TempDir(),
+		Cwd:              t.TempDir(),
+		Now:              time.Now,
+		Streams:          envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: &errb},
+		Mac:              mac,
+		BrokerHTTPClient: dialer.client(),
+	})
+	if code == 0 {
+		t.Fatalf("a failed browser open exited 0: %s", out.String())
+	}
+	if len(dialer.addrs) != 0 {
+		t.Fatalf("the claim dialed the broker after the browser failed: %v", dialer.addrs)
+	}
+	if mac.opens != 1 || len(mac.dialogs) != 1 || !strings.Contains(mac.dialogs[0], "borrow claim --ui") {
+		t.Fatalf("opens %d, dialogs %v", mac.opens, mac.dialogs)
+	}
+	all := out.String() + errb.String() + strings.Join(mac.dialogs, "\n")
+	if strings.Contains(all, "#boot=") || strings.Contains(all, link) {
+		t.Fatalf("a bearer URL leaked: %s", all)
+	}
+	if entries, _ := os.ReadDir(store.LeasesDir(stateDir)); len(entries) != 0 {
+		t.Fatalf("a lease file was left: %v", entries)
+	}
+}
+
+// TestBorrowHoldTextShowsTheUIFallback: when no browser opened the WebUI,
+// text mode prints its launch URL as a shell comment, so the KEY=VALUE
+// lines stay eval-safe and the URL is not evaluated.
+func TestBorrowHoldTextShowsTheUIFallback(t *testing.T) {
+	const url = "http://127.0.0.1:49152/#boot=abc&x=1"
+	for _, info := range []borrowHoldInfo{
+		{AndroidSerial: "emulator-5554", DeviceSlotLease: "sl-1", DeviceSlotScreenSocket: "/tmp/s.sock", ScreenUIURL: url},
+		{Platform: tunnel.PlatformIOS, DeviceKind: "simulator", DeviceSlotLease: "sl-1", DeviceSlotScreenSocket: "/tmp/s.sock", ScreenUIURL: url},
+	} {
+		text := textBorrowHold(info)
+		if !strings.Contains(text, "# screen ui: open "+url) {
+			t.Fatalf("no fallback line:\n%s", text)
+		}
+		out, err := exec.Command("/bin/sh", "-c", `eval "$1" && printf '%s' "$DEVICE_SLOT_LEASE"`, "sh", text).CombinedOutput()
+		if err != nil || string(out) != "sl-1" {
+			t.Fatalf("eval of the text output = %q, %v", out, err)
+		}
+		info.ScreenUIURL = ""
+		if strings.Contains(textBorrowHold(info), "screen ui") {
+			t.Fatal("a fallback line with no URL")
+		}
+	}
 }
