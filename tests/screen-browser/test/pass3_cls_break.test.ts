@@ -991,6 +991,129 @@ test(
 
       await assertClean(page, obs, "lendui scripted pass3");
       await ctx.close();
+
+      // S2-1 & S2-2 regression: delayed (>1s, outside hadRecentInput window) active iOS link+WDA
+      // degradation at 320x568 (ZH & EN) and 390x844 (EN) MUST record CLS === 0 with #btn-stop fixed,
+      // AND EN granting-panel dt ("Caller key fingerprint (C)") MUST NOT overlap its dd value at 1440x900!
+      for (const scenario of [
+        { vp: { width: 320, height: 568 }, lang: "zh" as const, checkGrantingOverlap: false },
+        { vp: { width: 320, height: 568 }, lang: "en" as const, checkGrantingOverlap: false },
+        { vp: { width: 390, height: 844 }, lang: "en" as const, checkGrantingOverlap: false },
+        { vp: { width: 1440, height: 900 }, lang: "en" as const, checkGrantingOverlap: true },
+      ]) {
+        const iosProc = await startTestProc(
+          lendHarnessBin,
+          "TestLendUIPageHarness",
+          {
+            DEVICE_SLOT_LENDUI_HARNESS: "1",
+            DEVICE_SLOT_LENDUI_HARNESS_MODE: "scripted",
+          },
+          "DS_LEND_READY=",
+        );
+        try {
+          const iosCtx = await browser.newContext({ viewport: scenario.vp });
+          const iosPage = await iosCtx.newPage();
+          const iosObs = await installPass3Observers(iosPage);
+          let delayedReconnectingOnce = false;
+          let holdGrantingState = scenario.checkGrantingOverlap;
+          let releaseGrantingState!: () => void;
+          const grantingGate = new Promise<void>((resolve) => {
+            releaseGrantingState = resolve;
+          });
+          await iosPage.route("**/api/state", async (route) => {
+            const resp = await route.fetch();
+            const text = await resp.text();
+            let parsed: { phase?: string; active?: { link?: { state?: string } } } | null = null;
+            try {
+              parsed = JSON.parse(text) as { phase?: string; active?: { link?: { state?: string } } };
+            } catch {
+              // pass through raw response
+            }
+            if (holdGrantingState && parsed?.phase === "active") {
+              holdGrantingState = false;
+              await grantingGate;
+            }
+            if (!delayedReconnectingOnce && parsed?.active?.link?.state === "reconnecting") {
+              delayedReconnectingOnce = true;
+              await new Promise((r) => setTimeout(r, 1100));
+            }
+            await route.fulfill({ response: resp, body: text });
+          });
+
+          await iosPage.goto(iosProc.ready, { waitUntil: "domcontentloaded" });
+          await iosPage.waitForSelector("#view-pending:not([hidden])");
+          if (scenario.lang === "en") {
+            await iosPage.click("#btn-lang-en");
+          }
+          await iosPage.click("#device-list input[value='589C0CBE-9DBE-4537-8961-C899FAAAF66C']");
+          await iosPage.click("#btn-grant");
+
+          if (scenario.checkGrantingOverlap) {
+            await iosPage.waitForSelector("#view-granting:not([hidden])");
+            await iosPage.waitForSelector("#granting-meta:not([hidden])");
+            const overlap = await iosPage.evaluate(() => {
+              const dt = document.getElementById("dt-granting-fp")!;
+              const dd = document.getElementById("granting-fp")!;
+              const r1 = dt.getBoundingClientRect();
+              const r2 = dd.getBoundingClientRect();
+              const horizOverlap = Math.min(r1.right, r2.right) - Math.max(r1.left, r2.left);
+              const vertOverlap = Math.min(r1.bottom, r2.bottom) - Math.max(r1.top, r2.top);
+              return { dtRight: r1.right, ddLeft: r2.left, horizOverlap, vertOverlap };
+            });
+            assert.ok(
+              overlap.horizOverlap <= 0.5 || overlap.vertOverlap <= 0.5,
+              `S2-2: EN #dt-granting-fp overlaps #granting-fp at 1440x900: ${JSON.stringify(overlap)}`,
+            );
+            releaseGrantingState();
+          }
+
+          await iosPage.waitForSelector("#view-active:not([hidden])");
+          await iosPage.waitForSelector('#active-link-pill[data-link-state="live"]');
+          await iosPage.evaluate(async () => {
+            const el = document.getElementById("view-active");
+            if (el) await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {})));
+          });
+          await resetCLS(iosPage);
+          const stopBeforeY = await iosPage.evaluate(() => {
+            const r = document.getElementById("btn-stop")!.getBoundingClientRect();
+            return r.y + window.scrollY;
+          });
+          const stripBeforeH = await iosPage.evaluate(
+            () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
+          );
+
+          await iosPage.waitForSelector('#active-link-pill[data-link-state="reconnecting"]', { timeout: 6000 });
+          await iosPage.waitForSelector('#active-wda-pill[data-wda-state="degraded"]', { timeout: 6000 });
+          const stopAfterY = await iosPage.evaluate(() => {
+            const r = document.getElementById("btn-stop")!.getBoundingClientRect();
+            return r.y + window.scrollY;
+          });
+          const stripAfterH = await iosPage.evaluate(
+            () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
+          );
+          assert.equal(
+            Math.round(stopAfterY),
+            Math.round(stopBeforeY),
+            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): #btn-stop shifted on delayed iOS telemetry`,
+          );
+          assert.equal(
+            Math.round(stripAfterH),
+            Math.round(stripBeforeH),
+            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): .telemetry-strip grew (${stripBeforeH} -> ${stripAfterH})`,
+          );
+          const iosCLS = await readCLS(iosPage, false);
+          assert.equal(
+            iosCLS.total,
+            0,
+            `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): expected CLS === 0 on delayed iOS telemetry update, got ${iosCLS.total}: ${JSON.stringify(iosCLS.entries)}`,
+          );
+
+          await assertClean(iosPage, iosObs, `lendui iOS delayed telemetry ${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}`);
+          await iosCtx.close();
+        } finally {
+          await iosProc.stop();
+        }
+      }
     } finally {
       await scriptedProc.stop();
     }

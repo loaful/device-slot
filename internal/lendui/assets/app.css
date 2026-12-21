@@ -519,6 +519,9 @@ code {
   font-weight: 500;
   padding-inline-end: var(--space-3);
   align-self: baseline;
+}
+
+.dossier-pane .meta-grid dt {
   white-space: nowrap;
 }
 
@@ -538,8 +541,10 @@ code {
   min-height: 3.25rem;
 }
 
-.active-meta {
-  grid-template-columns: minmax(8.5rem, 10.5rem) minmax(0, 1fr);
+.active-meta,
+.granting-meta,
+#ended-meta {
+  grid-template-columns: minmax(8.5rem, 11rem) minmax(0, 1fr);
 }
 
 .active-meta dd {
@@ -1265,18 +1270,25 @@ code {
   transition: transform var(--dur-toast) var(--ease-out);
 }
 
+/* Deterministic zero-CLS telemetry grid: fixed tracks & single-line pills keep
+ * height and left coordinates invariant across live -> reconnecting & WDA degradation. */
 .telemetry-strip {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 12.5rem;
   gap: var(--space-2);
-  min-height: 2rem;
+  align-items: stretch;
   margin-block-end: var(--space-4);
 }
 
 .telemetry-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: var(--space-1) var(--space-3);
+  display: block;
+  justify-self: start;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 2rem;
+  line-height: calc(2rem - 2px);
+  padding: 0 var(--space-3);
   border-radius: var(--radius-pill);
   background: var(--surface-inset);
   border: 1px solid var(--border-hairline);
@@ -1284,8 +1296,13 @@ code {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
-  max-width: 100%;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#active-wda-pill {
+  grid-column: 1 / -1;
 }
 
 .telemetry-pill[data-link-state="reconnecting"],
@@ -1512,11 +1529,20 @@ summary:focus-visible {
     white-space: normal;
     text-wrap: balance;
   }
-  .meta-grid,
-  .active-meta {
+  .telemetry-strip {
     grid-template-columns: minmax(0, 1fr);
   }
-  .meta-grid dt {
+  #active-wda-pill {
+    grid-column: auto;
+  }
+  .meta-grid,
+  .active-meta,
+  .granting-meta,
+  #ended-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .meta-grid dt,
+  .dossier-pane .meta-grid dt {
     white-space: normal;
     border-bottom: 0;
     padding-block-end: 2px;

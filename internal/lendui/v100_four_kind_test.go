@@ -156,10 +156,10 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 		name          string
 		rights        lend.Rights
 		dev           lend.DeviceOption
-		wantZH        string
-		wantEN        string
-		forbidZH      string
-		forbidEN      string
+		wantZH   string
+		wantEN   string
+		forbidZH []string
+		forbidEN []string
 	}{
 		{
 			name:   "android_emulator_debug_shows_loopback_notice",
@@ -172,10 +172,14 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 				Model:       "sdk_gphone64_arm64",
 				TransportID: 4,
 			},
-			wantZH:   "虚拟设备可访问这台 Mac 的本机回环服务",
-			wantEN:   "Virtual device can reach this Mac's loopback services under Debug rights",
-			forbidZH: "loopback services",
-			forbidEN: "run programs on this Mac as you",
+			wantZH: "虚拟设备可访问这台 Mac 的本机回环服务",
+			wantEN: "Virtual device can reach this Mac's loopback services under Debug rights",
+			forbidZH: []string{
+				"以你的本机用户身份在这台 Mac 上运行程序",
+				"loopback services",
+				"run programs on this Mac",
+			},
+			forbidEN: []string{"run programs on this Mac as you"},
 		},
 		{
 			name:   "ios_simulator_debug_shows_host_exec_notice",
@@ -190,10 +194,14 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 				RequiresBoot:   true,
 				WDAEligibility: hostcap.WDANotBuilt,
 			},
-			wantZH:   "以你的本机用户身份在这台 Mac 上运行程序",
-			wantEN:   "Debug rights let the borrower run programs on this Mac as you",
-			forbidZH: "run programs on this Mac",
-			forbidEN: "loopback services",
+			wantZH: "以你的本机用户身份在这台 Mac 上运行程序",
+			wantEN: "Debug rights let the borrower run programs on this Mac as you",
+			forbidZH: []string{
+				"虚拟设备可访问这台 Mac 的本机回环服务",
+				"run programs on this Mac",
+				"loopback services",
+			},
+			forbidEN: []string{"loopback services"},
 		},
 		{
 			name:   "android_physical_debug_hides_virtual_notices",
@@ -206,8 +214,8 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 				Model:       "Pixel_9",
 				TransportID: 5,
 			},
-			forbidZH: "本机回环服务",
-			forbidEN: "loopback services",
+			forbidZH: []string{"本机回环服务", "运行程序", "loopback services", "run programs on this Mac"},
+			forbidEN: []string{"loopback services", "run programs on this Mac"},
 		},
 		{
 			name:   "android_emulator_view_hides_debug_notice",
@@ -220,8 +228,8 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 				Model:       "sdk_gphone64_arm64",
 				TransportID: 4,
 			},
-			forbidZH: "本机回环服务",
-			forbidEN: "loopback services",
+			forbidZH: []string{"本机回环服务", "运行程序", "loopback services", "run programs on this Mac"},
+			forbidEN: []string{"loopback services", "run programs on this Mac"},
 		},
 	}
 
@@ -274,6 +282,8 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			forbidZHJSON, _ := json.Marshal(tc.forbidZH)
+			forbidENJSON, _ := json.Marshal(tc.forbidEN)
 			script := fmt.Sprintf(`
 const vm = require("vm");
 const assert = require("assert");
@@ -351,26 +361,26 @@ vm.runInNewContext(%q, sandbox);
 setTimeout(() => {
   const wantZH = %q;
   const wantEN = %q;
-  const forbidZH = %q;
-  const forbidEN = %q;
+  const forbidZH = %s;
+  const forbidEN = %s;
   const zhText = elements["consent-text"].textContent;
   if (wantZH) {
     assert.ok(zhText.includes(wantZH), "zh: consent-text missing " + wantZH + "; got: " + zhText);
   }
-  if (forbidZH) {
-    assert.ok(!zhText.includes(forbidZH), "zh: consent-text unexpectedly contains " + forbidZH + "; got: " + zhText);
+  for (const bad of forbidZH) {
+    assert.ok(!zhText.includes(bad), "zh: consent-text unexpectedly contains " + bad + "; got: " + zhText);
   }
   for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
   const enText = elements["consent-text"].textContent;
   if (wantEN) {
     assert.ok(enText.includes(wantEN), "en: consent-text missing " + wantEN + "; got: " + enText);
   }
-  if (forbidEN) {
-    assert.ok(!enText.includes(forbidEN), "en: consent-text unexpectedly contains " + forbidEN + "; got: " + enText);
+  for (const bad of forbidEN) {
+    assert.ok(!enText.includes(bad), "en: consent-text unexpectedly contains " + bad + "; got: " + enText);
   }
   process.exit(0);
 }, 250);
-`, string(snapJSON), string(appJS), tc.wantZH, tc.wantEN, tc.forbidZH, tc.forbidEN)
+`, string(snapJSON), string(appJS), tc.wantZH, tc.wantEN, string(forbidZHJSON), string(forbidENJSON))
 
 			nodeCtx, cancelNode := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancelNode()

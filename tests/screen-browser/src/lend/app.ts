@@ -1348,6 +1348,7 @@ function renderState(
     const linkState = act.link?.state || "live";
     if (linkPill) {
       if (linkPill.textContent !== nextLinkPillText) linkPill.textContent = nextLinkPillText;
+      setAttr(linkPill, "title", nextLinkPillText);
       setAttr(linkPill, "data-link-state", linkState);
     }
 
@@ -1362,6 +1363,7 @@ function renderState(
     const wdaState = act.wda_status === "ready" ? "ready" : act.wda_status ? "degraded" : "none";
     if (wdaPill) {
       if (wdaPill.textContent !== wdaText) wdaPill.textContent = wdaText;
+      setAttr(wdaPill, "title", wdaText);
       wdaPill.hidden = !wdaText;
       setAttr(wdaPill, "data-wda-state", wdaState);
     }
@@ -1390,6 +1392,7 @@ function renderState(
     const kaPill = byId("active-ka-pill");
     if (kaPill) {
       if (kaPill.textContent !== kaPillText) kaPill.textContent = kaPillText;
+      setAttr(kaPill, "title", kaText);
       setAttr(kaPill, "data-ka-state", kaState);
     }
 
