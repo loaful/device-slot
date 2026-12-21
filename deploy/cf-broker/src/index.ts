@@ -14,6 +14,12 @@ const LEDGER_ROUTES = new Set(["/healthz", "/v1/status"]);
 const LEND_RID_RE = /^[0-9a-f]{32}$/;
 const LEND_EXP_RE = /^[1-9][0-9]{0,18}$/;
 
+type LendRole = "caller" | "host" | "offer" | "claim";
+
+function isLendRole(role: string): role is LendRole {
+  return role === "caller" || role === "host" || role === "offer" || role === "claim";
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -71,8 +77,9 @@ async function handleData(request: Request, env: Env, url: URL): Promise<Respons
 }
 
 /**
- * `/v1/lend`: caller-first hibernating rendezvous on the DataChannel class
- * under disjoint keys `/lend/<rid>`. Enforces strict query validation,
+ * `/v1/lend`: waiter-first hibernating rendezvous on the DataChannel class
+ * under disjoint keys `/lend/<rid>` (`role=caller|host`, Direction 2) and
+ * `/lend/claim/<rid>` (`role=offer|claim`, pre-authorized claim). Enforces strict query validation,
  * WebSocket upgrade, rate/active/pending caps, and an absolute wait deadline
  * capped at 10 minutes before dispatching to DataChannel.
  */
@@ -110,10 +117,14 @@ async function handleLend(request: Request, env: Env, url: URL): Promise<Respons
       return jsonResponse(400, { ok: false, code: Code.InvalidInput, error: "invalid lend id, role, or exp" });
     }
   }
-  if (!LEND_RID_RE.test(rid) || (role !== "caller" && role !== "host")) {
+  if (!LEND_RID_RE.test(rid) || !isLendRole(role)) {
     return jsonResponse(400, { ok: false, code: Code.InvalidInput, error: "invalid lend id, role, or exp" });
   }
-  if (seenExp && role !== "caller") {
+  // A waiter (`caller`, `offer`) may carry `exp`; a joiner (`host`, `claim`)
+  // never does. `offer` requires `exp`, while a first `caller` without `exp`
+  // keeps waiting up to LEND_MAX_WAIT for shipped clients.
+  const waiter = role === "caller" || role === "offer";
+  if ((seenExp && !waiter) || (role === "offer" && !seenExp)) {
     return jsonResponse(400, { ok: false, code: Code.InvalidInput, error: "invalid lend id, role, or exp" });
   }
   const now = Date.now();
@@ -134,13 +145,14 @@ async function handleLend(request: Request, env: Env, url: URL): Promise<Respons
   if (bad) return bad;
 
   const ledger = env.LEDGER.get(env.LEDGER.idFromName(LEDGER_OBJECT_NAME));
-  const admit = await ledger.admitLend(role);
+  const admit = await ledger.admitLend(waiter ? "caller" : "host");
   if (!admit.ok) {
     return jsonResponse(429, { ok: false, code: Code.ResourceLocked, error: admit.error });
   }
   // Leading slash guarantees zero collision with `/v1/data` keys `<lease>/<ch>`
-  // because isValidID forbids '/'.
-  const key = `/lend/${rid}`;
+  // because isValidID forbids '/'. The claim direction (`offer`/`claim`) owns
+  // its own key space, so a cross-direction join finds no waiter (404).
+  const key = role === "offer" || role === "claim" ? `/lend/claim/${rid}` : `/lend/${rid}`;
   const target = `https://data.internal/v1/lend?key=${encodeURIComponent(key)}&rid=${rid}&role=${role}&deadline=${deadline}`;
   return env.DATA.get(env.DATA.idFromName(key)).fetch(new Request(target, request));
 }

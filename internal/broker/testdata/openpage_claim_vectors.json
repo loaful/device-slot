@@ -1,0 +1,429 @@
+{
+  "comment": "v1 pre-authorized claim fragment vectors for <prefix>/open. link is the device-slot://claim link the page opens, or \"\" when refused; href is the page URL the fragment is served at (its part before '#' must equal b + \"/open\"). Go's lend.ParseClaimURL must agree on every vector (internal/lend), and openpage.html's claimOffer must return link exactly (deploy/cf-broker/test-page/openpage.test.ts). x is far in the future so no vector expires.",
+  "vectors": [
+    {
+      "name": "canonical android physical interact",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "physical",
+      "screen": true,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "keys in any order",
+      "hash": "#t=1800&s=1&k=physical&p=android&a=interact&x=4102444800&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&r=0123456789abcdef0123456789abcdef&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&v=1",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#t=1800&s=1&k=physical&p=android&a=interact&x=4102444800&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&r=0123456789abcdef0123456789abcdef&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&v=1",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "physical",
+      "screen": true,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "ios simulator view",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=view&p=ios&k=simulator&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=view&p=ios&k=simulator&s=1&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=view&p=ios&k=simulator&s=1&t=1800",
+      "rights": "view",
+      "platform": "ios",
+      "kind": "simulator",
+      "screen": true,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "ios physical debug no require_screen",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=debug&p=ios&k=physical&s=0&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=debug&p=ios&k=physical&s=0&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=debug&p=ios&k=physical&s=0&t=1800",
+      "rights": "debug",
+      "platform": "ios",
+      "kind": "physical",
+      "screen": false,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "android emulator",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=emulator&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=emulator&s=1&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=emulator&s=1&t=1800",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "emulator",
+      "screen": true,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "info no screen",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=info&p=android&k=physical&s=0&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=info&p=android&k=physical&s=0&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=info&p=android&k=physical&s=0&t=1800",
+      "rights": "info",
+      "platform": "android",
+      "kind": "physical",
+      "screen": false,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "ttl 1 second",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "physical",
+      "screen": true,
+      "ttl": 1,
+      "expiry": 4102444800
+    },
+    {
+      "name": "ttl hard cap 7200",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=7200",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=7200",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=7200",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "physical",
+      "screen": true,
+      "ttl": 7200,
+      "expiry": 4102444800
+    },
+    {
+      "name": "loopback http broker",
+      "hash": "#v=1&b=aHR0cDovLzEyNy4wLjAuMTo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "http://127.0.0.1:9000/slot/open#v=1&b=aHR0cDovLzEyNy4wLjAuMTo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cDovLzEyNy4wLjAuMTo5MDAwL3Nsb3Q&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "physical",
+      "screen": true,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "broker without prefix",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": "device-slot://claim#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "rights": "interact",
+      "platform": "android",
+      "kind": "physical",
+      "screen": true,
+      "ttl": 1800,
+      "expiry": 4102444800
+    },
+    {
+      "name": "query present",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "?x=1",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "page origin differs from b",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://other.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "page prefix differs from b",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "lend key c instead of h",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&c=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "unknown key",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800&z=1",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800&z=1",
+      "link": ""
+    },
+    {
+      "name": "duplicate key",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800&a=view",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800&a=view",
+      "link": ""
+    },
+    {
+      "name": "missing v",
+      "hash": "#b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing b",
+      "hash": "#v=1&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing r",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing h",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing i",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing x",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing a",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing p",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing k",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing s",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&t=1800",
+      "link": ""
+    },
+    {
+      "name": "missing t",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1",
+      "link": ""
+    },
+    {
+      "name": "wrong version v2",
+      "hash": "#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=2&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "uppercase rid",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789ABCDEF0123456789ABCDEF&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789ABCDEF0123456789ABCDEF&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "short rid",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcd&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcd&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "short h",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHw&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "short i",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCgw&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCgw&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "padded h",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "percent-encoded value",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=inter%61ct&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=inter%61ct&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "unknown rights full",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=full&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=full&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "unknown platform",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=windows&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=windows&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "android simulator kind",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=simulator&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=simulator&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "ios emulator kind",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=ios&k=emulator&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=ios&k=emulator&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "kind any is not a frozen kind",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=any&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=any&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "screen flag 2",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=2&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=2&t=1800",
+      "link": ""
+    },
+    {
+      "name": "info with screen",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=info&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=info&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "ttl zero",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=0",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=0",
+      "link": ""
+    },
+    {
+      "name": "ttl leading zero",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=0600",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=0600",
+      "link": ""
+    },
+    {
+      "name": "ttl over 7200",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=7201",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=7201",
+      "link": ""
+    },
+    {
+      "name": "x zero",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=0&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=0&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "x leading zero",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=04102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=04102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "x int64 overflow",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=9223372036854775808&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=9223372036854775808&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "trailing slash in b",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90Lw&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90Lw&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "query in b",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90P3E9MQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90P3E9MQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "non-loopback http broker in b",
+      "hash": "#v=1&b=aHR0cDovL3JlbGF5LmV4YW1wbGUuY29tL3Nsb3Q&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cDovL3JlbGF5LmV4YW1wbGUuY29tL3Nsb3Q&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    },
+    {
+      "name": "empty value",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/slot/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9zbG90&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=&t=1800",
+      "link": ""
+    },
+    {
+      "name": "over 512-byte link",
+      "hash": "#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "search": "",
+      "href": "https://relay.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/open#v=1&b=aHR0cHM6Ly9yZWxheS5leGFtcGxlLmNvbS9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ&r=0123456789abcdef0123456789abcdef&h=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&i=ZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q&x=4102444800&a=interact&p=android&k=physical&s=1&t=1800",
+      "link": ""
+    }
+  ]
+}
