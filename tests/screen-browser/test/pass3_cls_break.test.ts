@@ -524,14 +524,56 @@ test(
       await maybeShot(page, "screenui-view-only.png");
 
       // 7. Ended overlay: real production wire RecordEnd codes (preempted, lease_expired, slot_offline,
-      // screen_budget_exhausted, capability_unsupported/wda_unavailable) render plain-language EN & ZH titles,
-      // hide the spinner, show the static 1.5px icon, and preserve raw endCode in Diagnostics #screen-status!
-      const realEndCases: Array<{ code: string; message: string; titleEN: string; titleZH: string }> = [
-        { code: "preempted", message: "access revoked", titleEN: "Session stopped", titleZH: "会话已停止" },
-        { code: "lease_expired", message: "lease expired", titleEN: "Lease expired", titleZH: "租约已到期" },
-        { code: "slot_offline", message: "device disconnected", titleEN: "Device disconnected", titleZH: "设备已断开连接" },
-        { code: "screen_budget_exhausted", message: "budget reached", titleEN: "Stream limit reached", titleZH: "画面传输已达上限" },
-        { code: "capability_unsupported", message: "wda_unavailable(runner_failed)", titleEN: "Screen stream unavailable", titleZH: "屏幕画面不可用" },
+      // screen_budget_exhausted, capability_unsupported/wda_unavailable) render plain-language EN & ZH titles
+      // & details (with conditional WDA CLI wording), hide the spinner, show the static 1.5px icon, and preserve raw endCode!
+      const realEndCases: Array<{
+        code: string;
+        message: string;
+        titleEN: string;
+        detailMatchEN: RegExp;
+        titleZH: string;
+        detailMatchZH: RegExp;
+      }> = [
+        {
+          code: "preempted",
+          message: "access revoked",
+          titleEN: "Session stopped",
+          detailMatchEN: /revoked or replaced/,
+          titleZH: "会话已停止",
+          detailMatchZH: /撤销.*接管/,
+        },
+        {
+          code: "lease_expired",
+          message: "lease expired",
+          titleEN: "Lease expired",
+          detailMatchEN: /lease duration ended/i,
+          titleZH: "租约已到期",
+          detailMatchZH: /借用时长/,
+        },
+        {
+          code: "slot_offline",
+          message: "device disconnected",
+          titleEN: "Device disconnected",
+          detailMatchEN: /offline|stopped/i,
+          titleZH: "设备已断开连接",
+          detailMatchZH: /离线|中断/,
+        },
+        {
+          code: "screen_budget_exhausted",
+          message: "budget reached",
+          titleEN: "Stream limit reached",
+          detailMatchEN: /may stay active/i,
+          titleZH: "画面传输已达上限",
+          detailMatchZH: /可能仍保持在线/,
+        },
+        {
+          code: "capability_unsupported",
+          message: "wda_unavailable(runner_failed)",
+          titleEN: "Screen stream unavailable",
+          detailMatchEN: /may still be active/i,
+          titleZH: "屏幕画面不可用",
+          detailMatchZH: /可能仍保持在线/,
+        },
       ];
       for (const ec of realEndCases) {
         client.write(encodeEndRecord({ code: ec.code, message: ec.message }));
@@ -543,6 +585,7 @@ test(
         assert.equal(await page.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
         assert.equal(await page.locator("#conn-state").textContent(), "Ended");
         assert.equal(await page.locator("#overlay-title").textContent(), ec.titleEN, `EN title for ${ec.code}`);
+        assert.match((await page.locator("#overlay-detail").textContent()) ?? "", ec.detailMatchEN, `EN detail for ${ec.code}`);
         assert.equal(
           await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
           "none",
@@ -565,13 +608,18 @@ test(
       await page.click("#lang-zh");
       assert.equal(await page.locator("#conn-state").textContent(), "已结束");
       assert.equal(await page.locator("#overlay-title").textContent(), "屏幕画面不可用");
+      assert.match((await page.locator("#overlay-detail").textContent()) ?? "", /可能仍保持在线/);
       assert.equal(await page.locator("#view-only-badge").textContent(), "仅查看");
       await page.click("#lang-en");
       assert.equal(await page.locator("#conn-state").textContent(), "Ended");
 
-      // S3-1 & S3-4 regression: at 320x568 coarse pointer, delaying the initial pending /api/state by 700ms
-      // (Connecting -> Waiting) MUST record CLS === 0; and closing the screen transport + invalidating /api/state
-      // before Hello MUST transition to plain-language Ended (never back to an indefinite Connecting spinner)!
+      // S3-1 & S3-4 regression:
+      // (1) At 320x568 coarse pointer, delaying initial pending /api/state by 700ms AND letting Copy lend link's
+      //     natural 2.2s confirmation timer expire MUST record CLS === 0 (hadRecentInput=false).
+      // (2) At 320x568 with 200% text zoom (root fontSize=32px), delayed Connecting->Waiting MUST record CLS === 0
+      //     AND #btn-copy-lend-link MUST be reachable and clickable inside #stage without being clipped off.
+      // (3) Closing the screen transport + invalidating /api/state before Hello AND failing initial /ws handshake
+      //     (HTTP 429) while /api/state is healthy MUST exit Connecting into plain-language Ended!
       const waitSock = await startScriptedScreenSocket("ds-p3-s31-");
       const waitUI = await startTestProc(
         screenPageBin,
@@ -624,19 +672,34 @@ test(
           );
 
           await waitPage.goto(waitUI.ready, { waitUntil: "domcontentloaded" });
+          await waitPage.evaluate(() => {
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              value: { writeText: () => Promise.resolve() },
+            });
+          });
           await waitPage.waitForSelector('#stage-overlay[data-overlay="connecting"]');
           await resetCLS(waitPage);
           await waitPage.waitForSelector('#stage-overlay[data-overlay="waiting"]', { timeout: 5000 });
           assert.equal(delayedFirstPending, true, "S3-1: expected delayed pending /api/state branch to run");
+
+          // Click Copy lend link and wait past the natural 2.2s confirmation reset (outside 500ms hadRecentInput).
+          await waitPage.click("#btn-copy-lend-link");
+          await waitPage.waitForFunction(() => document.getElementById("copy-lend-label")?.textContent === "Link copied");
+          await waitPage.waitForFunction(
+            () => document.getElementById("copy-lend-label")?.textContent === "Copy lend link",
+            null,
+            { timeout: 5000 },
+          );
           const waitCLS = await readCLS(waitPage, false);
           assert.equal(
             waitCLS.total,
             0,
-            `S3-1: expected CLS === 0 on 320x568 delayed Connecting->Waiting, got ${waitCLS.total}: ${JSON.stringify(waitCLS.entries)}`,
+            `S3-1: expected CLS === 0 on 320x568 delayed Connecting->Waiting + 2.2s copy reset, got ${waitCLS.total}: ${JSON.stringify(waitCLS.entries)}`,
           );
-          await assertClean(waitPage, waitObs, "screenui S3-1 320x568 delayed Connecting->Waiting");
+          await assertClean(waitPage, waitObs, "screenui S3-1 320x568 delayed Connecting->Waiting + copy reset");
 
-          // S3-4: Close the open WS before Hello AND invalidate /api/state -> must exit cleanly to Ended overlay.
+          // S3-4a: Close the open WS before Hello AND invalidate /api/state -> must exit cleanly to Ended overlay.
           const waitClient = await waitSock.waitClient();
           failAPI = true;
           waitClient.destroy();
@@ -661,6 +724,132 @@ test(
       } finally {
         await waitUI.stop();
         await waitSock.close();
+      }
+
+      // S3-1 (320x568@200% zoom): delayed Connecting->Waiting must keep CLS === 0 and #btn-copy-lend-link clickable!
+      const zoomWaitSock = await startScriptedScreenSocket("ds-p3-s31z-");
+      const zoomWaitUI = await startTestProc(
+        screenPageBin,
+        "TestScreenUIPageHarness",
+        {
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: zoomWaitSock.sockPath,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+        },
+        "DS_UI_READY=",
+      );
+      try {
+        const zCtx = await browser.newContext({ viewport: { width: 320, height: 568 } });
+        try {
+          const zPage = await zCtx.newPage();
+          const zObs = await installPass3Observers(zPage);
+          let delayedZoomPending = false;
+          await zPage.route(
+            (url) => url.pathname === "/api/state",
+            async (route) => {
+              if (!delayedZoomPending) {
+                delayedZoomPending = true;
+                await new Promise((r) => setTimeout(r, 700));
+              }
+              await route.fulfill({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  now_unix: Math.floor(Date.now() / 1000),
+                  released: false,
+                  pending: {
+                    stage: "waiting",
+                    caller_fingerprint: "8f3c91a4b20e7d55",
+                    rights: "interact",
+                    offer_expires_unix: Math.floor(Date.now() / 1000) + 600,
+                    lend_web_url: "https://relay.example.test/slot/open#v=2&r=zoomcopy",
+                  },
+                }),
+              });
+            },
+          );
+          await zPage.goto(zoomWaitUI.ready, { waitUntil: "domcontentloaded" });
+          await zPage.evaluate(() => {
+            document.documentElement.style.fontSize = "32px";
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              value: { writeText: () => Promise.resolve() },
+            });
+          });
+          await zPage.waitForSelector('#stage-overlay[data-overlay="connecting"]');
+          await resetCLS(zPage);
+          await zPage.waitForSelector('#stage-overlay[data-overlay="waiting"]', { timeout: 5000 });
+          const zCLS = await readCLS(zPage, false);
+          assert.equal(
+            zCLS.total,
+            0,
+            `S3-1 (320x568@200%): expected CLS === 0 on delayed Connecting->Waiting, got ${zCLS.total}: ${JSON.stringify(zCLS.entries)}`,
+          );
+          // Clicking #btn-copy-lend-link must succeed (not clipped unreachable below #stage).
+          await zPage.locator("#btn-copy-lend-link").click({ timeout: 3000 });
+          await zPage.waitForFunction(() => document.getElementById("copy-lend-label")?.textContent === "Link copied");
+          await zPage.unrouteAll({ behavior: "ignoreErrors" });
+          await assertClean(zPage, zObs, "screenui S3-1 320x568@200% waiting zoom");
+        } finally {
+          await zCtx.close();
+        }
+      } finally {
+        await zoomWaitUI.stop();
+        await zoomWaitSock.close();
+      }
+
+      // S3-4b: Initial /ws upgrade failure (e.g., HTTP 429 maxActiveStreams) with healthy /api/state (no pending offer)
+      // must exit Connecting into plain-language Ended rather than spinning forever.
+      const failWSSock = await startScriptedScreenSocket("ds-p3-s34ws-");
+      const failWSUI = await startTestProc(
+        screenPageBin,
+        "TestScreenUIPageHarness",
+        {
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: failWSSock.sockPath,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+        },
+        "DS_UI_READY=",
+      );
+      try {
+        const wsCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+        try {
+          const wsPage = await wsCtx.newPage();
+          const wsObs = await installPass3Observers(wsPage);
+          await wsPage.route(
+            (url) => url.pathname === "/api/state",
+            async (route) => {
+              await route.fulfill({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  now_unix: Math.floor(Date.now() / 1000),
+                  released: false,
+                }),
+              });
+            },
+          );
+          // Reject the initial WebSocket handshake immediately (simulating HTTP 429 maxActiveStreams).
+          await wsPage.routeWebSocket(/\/ws$/, (ws) => {
+            ws.close({ code: 1008, reason: "too many streams" });
+          });
+          await wsPage.goto(failWSUI.ready, { waitUntil: "domcontentloaded" });
+          await wsPage.waitForSelector('#screen-app[data-phase="ended"]', { timeout: 5000 });
+          assert.equal(await wsPage.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
+          assert.equal(await wsPage.locator("#overlay-title").textContent(), "Stream disconnected");
+          assert.equal(
+            await wsPage.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
+            "none",
+            "S3-4b: initial WS handshake failure must hide spinner",
+          );
+          await wsPage.unrouteAll({ behavior: "ignoreErrors" });
+          assert.deepEqual(wsObs.pageErrors, [], "S3-4b: unexpected pageerror");
+        } finally {
+          await wsCtx.close();
+        }
+      } finally {
+        await failWSUI.stop();
+        await failWSSock.close();
       }
 
       // Verify showFatal on reused/missing boot link exits Connecting… into plain-language ended overlay (both EN & ZH).

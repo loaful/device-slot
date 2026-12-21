@@ -345,7 +345,7 @@ body {
 
 /* In-stage state overlays: strictly position:absolute inside #stage, anchored to a stable top
  * origin (never vertically recentered against variable text height -> CLS === 0 at 320px..1920px),
- * opacity-only visibility, and zero backdrop-filter when hidden during live video playback. */
+ * scrollable at 200% text zoom, opacity-only visibility, and zero backdrop-filter during live playback. */
 .stage-overlay {
   position: absolute;
   inset: 0;
@@ -354,7 +354,9 @@ body {
   align-items: flex-start;
   justify-content: center;
   padding: clamp(1.25rem, 16dvh, 7rem) var(--space-4) var(--space-4);
-  pointer-events: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
   opacity: 1;
   transition: opacity var(--dur-toast) var(--ease-out);
 }
@@ -362,6 +364,7 @@ body {
 .stage-overlay[data-overlay="none"] {
   opacity: 0;
   visibility: hidden;
+  pointer-events: none;
 }
 
 .overlay-stack {
@@ -509,6 +512,8 @@ body {
 }
 
 .overlay-action-btn {
+  position: relative;
+  width: 100%;
   background: var(--accent-fill);
   border-color: transparent;
   color: var(--accent-ink);
@@ -516,8 +521,21 @@ body {
   font-weight: 600;
   min-height: var(--target-min);
   min-width: var(--target-min);
-  padding: var(--space-1) var(--space-4);
+  padding: var(--space-1) 2.25rem;
   box-shadow: var(--shadow-keycap);
+}
+
+.overlay-action-btn .key-icon {
+  position: absolute;
+  left: var(--space-3);
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+#copy-lend-label {
+  display: block;
+  width: 100%;
+  text-align: center;
 }
 
 .overlay-action-btn[data-copied="true"] {
@@ -1088,6 +1106,20 @@ summary:focus-visible {
     inset: var(--space-2);
   }
 
+  .stage-overlay {
+    padding: var(--space-2);
+  }
+
+  .overlay-stack {
+    width: 100%;
+    gap: var(--space-2);
+  }
+
+  .overlay-card {
+    padding: var(--space-3);
+    min-height: 4.5rem;
+  }
+
   #rail {
     border-inline-start: 0;
     border-top: 1px solid var(--border-hairline);
@@ -1184,6 +1216,9 @@ summary:focus-visible {
   }
   #release-btn .key-icon {
     display: none;
+  }
+  .overlay-title {
+    min-height: 2.6em;
   }
 }
 
