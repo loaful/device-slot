@@ -91,24 +91,28 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: lease deadline time-to-live (1s..4h)
   - `--wait`: bounded wait for a free slot (0s..10m)
   - `--dry-run`: preview slot and DevTools policy resolution without acquiring a lease or opening a socket
-- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--ui] [--no-open] [--detach] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
-  - `--phone`: select Android phone role slot
-  - `--fold`: select Android fold role slot
-  - `--emulator`: select Android emulator slot
-  - `--physical`: select physical Android slot
-  - `--serial`: explicit Android slot serial
+- `device-slot screen serve [--platform <platform>] [--phone] [--fold] [--tablet] [--emulator] [--simulator] [--physical] [--serial <id>] [--slot <id>] [--device-set <path>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--ui] [--no-open] [--detach] [--dry-run]` — lease a local Android or iOS slot, run pinned scrcpy-server (Android) or verified WDA (iOS), and serve screen.sock (mutating, --dry-run)
+  - `--platform`: select a slot platform: android or ios
+  - `--phone`: select a phone role slot
+  - `--fold`: select an Android foldable/resizable role slot
+  - `--tablet`: select a tablet role slot (e.g. iPad simulator)
+  - `--emulator`: select an Android emulator slot
+  - `--simulator`: select an iOS simulator slot
+  - `--physical`: select a physical device slot (Android USB or iOS)
+  - `--serial`: explicit slot serial, simulator UDID, or devicectl identifier
   - `--slot`: alias for --serial
+  - `--device-set`: CoreSimulator device set directory passed to xcrun simctl --set <dir>
   - `--owner`: lease owner identifier
   - `--ttl`: lease TTL (1s..4h)
   - `--wait`: bounded wait for a free slot
   - `--rights`: rights: view, interact, or debug
-  - `--max-size`: max video dimension (<= 1920)
-  - `--max-fps`: max video FPS (<= 60)
-  - `--bit-rate`: video bit rate bps (<= 8000000)
+  - `--max-size`: Android H.264 max video dimension (<= 1920)
+  - `--max-fps`: Android H.264 max video FPS (<= 60)
+  - `--bit-rate`: Android H.264 video bit rate bps (<= 8000000)
   - `--ui`: also serve the loopback screen WebUI for this lease and open it in the default browser
   - `--no-open`: with --ui: put the single-use screen_ui_url in the output instead of opening a browser
   - `--detach`: exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)
-  - `--dry-run`: preview slot and encoder bounds without mutating
+  - `--dry-run`: preview slot, codec, and readiness without mutating
 - `device-slot screen tap <x> <y> [--hold-ms <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch tap at (x, y) over screen.sock (mutating, --dry-run)
   - `<x>` (id): X pixel coordinate
   - `<y>` (id): Y pixel coordinate
@@ -164,19 +168,23 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--slot`: alias for --serial
   - `--lease`: resolve screen.sock from lease id (or DEVICE_SLOT_LEASE)
   - `--dry-run`: validate arguments and target socket without I/O
-- `device-slot screen ui [--no-open] [--owner <id>] [--phone] [--fold] [--emulator] [--physical] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — open an embedded loopback WebUI to watch and control a local Android device in one command or attach to an existing screen.sock (mutating, --dry-run)
+- `device-slot screen ui [--no-open] [--owner <id>] [--platform <platform>] [--phone] [--fold] [--tablet] [--emulator] [--simulator] [--physical] [--device-set <path>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — open an embedded loopback WebUI to watch and control a local Android or iOS device in one command or attach to an existing screen.sock (mutating, --dry-run)
   - `--no-open`: print the single-use launch URL instead of opening the default browser
   - `--owner`: lease owner identifier for one-command local launch or attach-mode release authorization
-  - `--phone`: one-command local launch: select Android phone role slot
+  - `--platform`: one-command local launch: select slot platform (android or ios)
+  - `--phone`: one-command local launch: select phone role slot
   - `--fold`: one-command local launch: select Android fold role slot
+  - `--tablet`: one-command local launch: select tablet role slot (e.g. iPad simulator)
   - `--emulator`: one-command local launch: select Android emulator slot
-  - `--physical`: one-command local launch: select physical Android slot
+  - `--simulator`: one-command local launch: select iOS simulator slot
+  - `--physical`: one-command local launch: select physical device slot (Android USB or iOS)
+  - `--device-set`: one-command local launch: CoreSimulator device set directory passed to xcrun simctl --set <dir>
   - `--ttl`: one-command local launch: lease TTL (1s..4h)
   - `--wait`: one-command local launch: bounded wait for a free slot
   - `--rights`: one-command local launch: rights (view, interact, or debug)
-  - `--max-size`: one-command local launch: max video dimension (<= 1920)
-  - `--max-fps`: one-command local launch: max video FPS (<= 60)
-  - `--bit-rate`: one-command local launch: video bit rate bps (<= 8000000)
+  - `--max-size`: one-command local launch: Android H.264 max video dimension (<= 1920)
+  - `--max-fps`: one-command local launch: Android H.264 max video FPS (<= 60)
+  - `--bit-rate`: one-command local launch: Android H.264 video bit rate bps (<= 8000000)
   - `--socket`: explicit screen.sock path (or DEVICE_SLOT_SCREEN_SOCKET)
   - `--serial`: resolve screen.sock from the active lease for this serial
   - `--slot`: alias for --serial

@@ -631,17 +631,33 @@ func (d *device) startPostCommitWDA(spec hostcap.ServeSpec) {
 	})
 }
 
-func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAHandle, error) {
-	version := strings.TrimSpace(req.Config.Version)
+type wdaLaunchParams struct {
+	target           ios.Target
+	stateDir         string
+	stagingDir       string
+	leaseID          string
+	fence            uint64
+	gate             *session.Gate
+	cfg              WDAConfig
+	environ          []string
+	xcrunPath        string
+	xcodebuildPath   string
+	lsofPath         string
+	usbmuxSock       string
+	onCleanupPending func(err error)
+}
+
+func startVerifiedWDA(ctx context.Context, p wdaLaunchParams) (WDAHandle, error) {
+	version := strings.TrimSpace(p.cfg.Version)
 	if version == "" {
 		version = "v16.15.3"
 	}
-	arts := ios.FindWDABuildArtifactsForConfig(req.StateDir, version, ios.WDALookupConfig{
-		AppleTeamID: req.Config.AppleTeamID,
-		WDABundleID: req.Config.BundleID,
-		Generation:  req.Config.Generation,
+	arts := ios.FindWDABuildArtifactsForConfig(p.stateDir, version, ios.WDALookupConfig{
+		AppleTeamID: p.cfg.AppleTeamID,
+		WDABundleID: p.cfg.BundleID,
+		Generation:  p.cfg.Generation,
 	})
-	if req.Target.IsSimulator {
+	if p.target.IsSimulator {
 		if !arts.SimBuilt {
 			return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "simulator WDA runner not built"}
 		}
@@ -651,9 +667,9 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		}
 	}
 
-	wdaPort := req.Config.SimWDAPort
-	mjpegPort := req.Config.SimMJPEGPort
-	if !req.Target.IsSimulator {
+	wdaPort := p.cfg.SimWDAPort
+	mjpegPort := p.cfg.SimMJPEGPort
+	if !p.target.IsSimulator {
 		wdaPort = wda.PhysicalDeviceWDAPort
 		mjpegPort = wda.PhysicalDeviceMJPEGPort
 	}
@@ -665,15 +681,15 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 	}
 
 	ep := wda.Endpoint{
-		IsSimulator:  req.Target.IsSimulator,
+		IsSimulator:  p.target.IsSimulator,
 		LoopbackHost: "127.0.0.1",
-		UDID:         req.Target.UDID,
+		UDID:         p.target.UDID,
 		WDAPort:      wdaPort,
 		MJPEGPort:    mjpegPort,
-		Gate:         req.Gate,
+		Gate:         p.gate,
 	}
-	if !req.Target.IsSimulator {
-		ep.USBMux = &usbmux.Client{SocketPath: d.usbmuxSock}
+	if !p.target.IsSimulator {
+		ep.USBMux = &usbmux.Client{SocketPath: p.usbmuxSock}
 	}
 	client, err := wda.NewClient(ep)
 	if err != nil {
@@ -703,24 +719,24 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		return true, nil
 	}
 
-	bundleID := ios.RunnerBundleID(req.Config.BundleID, req.Target.IsSimulator)
-	runner, err := (ios.Runner{}).StartWDARunner(ctx, ios.WDARunnerConfig{
-		Target:         req.Target,
-		StateDir:       req.StateDir,
-		StagingDir:     req.StagingDir,
-		LeaseID:        req.Ticket.LeaseID,
-		Fence:          req.Ticket.Fence,
+	bundleID := ios.RunnerBundleID(p.cfg.BundleID, p.target.IsSimulator)
+	runner, err := (ios.Runner{Environ: p.environ}).StartWDARunner(ctx, ios.WDARunnerConfig{
+		Target:         p.target,
+		StateDir:       p.stateDir,
+		StagingDir:     p.stagingDir,
+		LeaseID:        p.leaseID,
+		Fence:          p.fence,
 		RunnerAppPath:  arts.SimRunnerApp,
 		XCTestRunPath:  arts.PhysicalXCTestRun,
 		ProductsDir:    arts.SimProductsDir,
 		BundleID:       bundleID,
 		WDAPort:        wdaPort,
 		MJPEGPort:      mjpegPort,
-		XcrunPath:      d.xcrunPath,
-		XcodebuildPath: d.xcodebuildPath,
-		LsofPath:       d.lsofPath,
-		StartupTimeout: req.Config.StartupTimeout,
-		Gate:           req.Gate,
+		XcrunPath:      p.xcrunPath,
+		XcodebuildPath: p.xcodebuildPath,
+		LsofPath:       p.lsofPath,
+		StartupTimeout: p.cfg.StartupTimeout,
+		Gate:           p.gate,
 	}, statusProbe)
 	if err != nil {
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
@@ -732,8 +748,8 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
-		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil {
-			d.recordWDACleanupPending(unconfirmed)
+		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil && p.onCleanupPending != nil {
+			p.onCleanupPending(unconfirmed)
 		}
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "create WDA session"}
 	}
@@ -742,8 +758,8 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		_ = client.Abort(envelope.CodeCapabilityUnsupported)
 		aerr := runner.Abort(envelope.CodeCapabilityUnsupported)
 		cerr := runner.WaitCleanup()
-		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil {
-			d.recordWDACleanupPending(unconfirmed)
+		if unconfirmed := errors.Join(aerr, cerr); unconfirmed != nil && p.onCleanupPending != nil {
+			p.onCleanupPending(unconfirmed)
 		}
 		return WDAHandle{}, &ios.WDAFailureError{Reason: ios.WDAFailureRunnerFailed, Detail: "query WDA window size"}
 	}
@@ -763,6 +779,23 @@ func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAH
 		},
 		WaitCleanup: runner.WaitCleanup,
 	}, nil
+}
+
+func (d *device) startDefaultWDA(ctx context.Context, req WDAStartRequest) (WDAHandle, error) {
+	return startVerifiedWDA(ctx, wdaLaunchParams{
+		target:           req.Target,
+		stateDir:         req.StateDir,
+		stagingDir:       req.StagingDir,
+		leaseID:          req.Ticket.LeaseID,
+		fence:            req.Ticket.Fence,
+		gate:             req.Gate,
+		cfg:              req.Config,
+		xcrunPath:        d.xcrunPath,
+		xcodebuildPath:   d.xcodebuildPath,
+		lsofPath:         d.lsofPath,
+		usbmuxSock:       d.usbmuxSock,
+		onCleanupPending: d.recordWDACleanupPending,
+	})
 }
 
 func classifyWDAFailure(err error) *ios.WDAFailureError {

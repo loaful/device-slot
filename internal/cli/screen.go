@@ -25,11 +25,16 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/execrun"
+	"github.com/loaful/device-slot/internal/hostcap"
+	"github.com/loaful/device-slot/internal/ios"
+	"github.com/loaful/device-slot/internal/ioshost"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/slot"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 func screenGroup() registry.Group {
@@ -56,30 +61,34 @@ func screenVerbs(program string) []*registry.Verb {
 	return []*registry.Verb{
 		{
 			Path:     []string{"screen", "serve"},
-			Summary:  "lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock",
+			Summary:  "lease a local Android or iOS slot, run pinned scrcpy-server (Android) or verified WDA (iOS), and serve screen.sock",
 			Mutating: true,
 			Flags: []registry.Flag{
-				{Name: "phone", Kind: registry.FlagBool, Help: "select Android phone role slot"},
-				{Name: "fold", Kind: registry.FlagBool, Help: "select Android fold role slot"},
-				{Name: "emulator", Kind: registry.FlagBool, Help: "select Android emulator slot"},
-				{Name: "physical", Kind: registry.FlagBool, Help: "select physical Android slot"},
-				{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit Android slot serial"},
+				{Name: "platform", Kind: registry.FlagString, Input: sanitize.Platform, Help: "select a slot platform: android or ios"},
+				{Name: "phone", Kind: registry.FlagBool, Help: "select a phone role slot"},
+				{Name: "fold", Kind: registry.FlagBool, Help: "select an Android foldable/resizable role slot"},
+				{Name: "tablet", Kind: registry.FlagBool, Help: "select a tablet role slot (e.g. iPad simulator)"},
+				{Name: "emulator", Kind: registry.FlagBool, Help: "select an Android emulator slot"},
+				{Name: "simulator", Kind: registry.FlagBool, Help: "select an iOS simulator slot"},
+				{Name: "physical", Kind: registry.FlagBool, Help: "select a physical device slot (Android USB or iOS)"},
+				{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit slot serial, simulator UDID, or devicectl identifier"},
 				{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "alias for --serial"},
+				{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
 				{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "lease owner identifier"},
 				{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "lease TTL (1s..4h)"},
 				{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "bounded wait for a free slot"},
 				{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "rights: view, interact, or debug"},
-				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "max video dimension (<= 1920)"},
-				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "max video FPS (<= 60)"},
-				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "video bit rate bps (<= 8000000)"},
+				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "Android H.264 max video dimension (<= 1920)"},
+				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "Android H.264 max video FPS (<= 60)"},
+				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "Android H.264 video bit rate bps (<= 8000000)"},
 				{Name: "ui", Kind: registry.FlagBool, Help: "also serve the loopback screen WebUI for this lease and open it in the default browser"},
 				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: put the single-use screen_ui_url in the output instead of opening a browser"},
 				{Name: "detach", Kind: registry.FlagBool, Help: "exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)"},
-				{Name: "dry-run", Kind: registry.FlagBool, Help: "preview slot and encoder bounds without mutating"},
+				{Name: "dry-run", Kind: registry.FlagBool, Help: "preview slot, codec, and readiness without mutating"},
 			},
 			Guardrails: []string{
-				"Android-only; write-ahead journal + SHA-256 read-back before launch; 0600 screen.sock in 0500 lease dir",
-				"refuses new sessions while cleanup_pending or unreconciled screen journals exist",
+				"Android: write-ahead journal + SHA-256 read-back before launch; iOS: verified WDA build (lend setup --ios) + /usr/sbin/lsof loopback-only gate; 0600 screen.sock in 0500 lease dir",
+				"refuses new sessions while cleanup_pending or unreconciled screen/WDA journals exist",
 				"--ui binds only tcp4 127.0.0.1:0; its Release button ends this lease under the serve's own owner, and view rights show no Release button",
 				"--no-open prints a single-use #boot= URL for the local human only; never relay it",
 				"--detach prints the envelope (owner, expires_at, stop_argv) only after the worker holds the lease, screen.sock, the control socket, and the UI; the parent waits up to --wait + 20s",
@@ -88,7 +97,7 @@ func screenVerbs(program string) []*registry.Verb {
 			Examples: []string{
 				program + " screen serve --serial emulator-5554",
 				program + " --json screen serve --serial emulator-5554 --ui --detach",
-				program + " --json screen serve --emulator --detach",
+				program + " --json screen serve --platform ios --simulator --ui --detach",
 			},
 			Run:  runScreenServe,
 			Text: textScreenServe,
@@ -192,22 +201,25 @@ func screenVerbs(program string) []*registry.Verb {
 }
 
 type screenServeInfo struct {
-	Serial       string        `json:"serial"`
-	Slot         string        `json:"slot"`
-	LeaseID      string        `json:"lease_id,omitempty"`
-	Fence        uint64        `json:"fence,omitempty"`
-	Socket       string        `json:"socket,omitempty"`
-	Rights       screen.Rights `json:"rights"`
-	Codec        string        `json:"codec"`
-	Epoch        uint32        `json:"epoch,omitempty"`
-	Width        uint32        `json:"width,omitempty"`
-	Height       uint32        `json:"height,omitempty"`
-	DeviceName   string        `json:"device_name,omitempty"`
-	MaxSize      int           `json:"max_size"`
-	MaxFPS       int           `json:"max_fps"`
-	VideoBitRate int           `json:"video_bit_rate"`
-	DryRun       bool          `json:"dry_run,omitempty"`
-	Changed      bool          `json:"changed"`
+	Serial         string        `json:"serial"`
+	Slot           string        `json:"slot"`
+	Platform       string        `json:"platform,omitempty"`
+	LeaseID        string        `json:"lease_id,omitempty"`
+	Fence          uint64        `json:"fence,omitempty"`
+	Socket         string        `json:"socket,omitempty"`
+	Rights         screen.Rights `json:"rights"`
+	Codec          string        `json:"codec"`
+	Epoch          uint32        `json:"epoch,omitempty"`
+	Width          uint32        `json:"width,omitempty"`
+	Height         uint32        `json:"height,omitempty"`
+	DeviceName     string        `json:"device_name,omitempty"`
+	MaxSize        int           `json:"max_size,omitempty"`
+	MaxFPS         int           `json:"max_fps,omitempty"`
+	VideoBitRate   int           `json:"video_bit_rate,omitempty"`
+	WDAEligibility string        `json:"wda_eligibility,omitempty"`
+	WDAReady       *bool         `json:"wda_ready,omitempty"`
+	DryRun         bool          `json:"dry_run,omitempty"`
+	Changed        bool          `json:"changed"`
 
 	// Set only under --ui or --detach; foreground `screen serve` without
 	// them prints exactly the fields above.
@@ -219,26 +231,72 @@ type screenServeInfo struct {
 }
 
 type localScreenSession struct {
-	mgr      *slot.Manager
-	rt       slot.RuntimeEnv
-	leaseRes slot.LeaseResult
-	owner    string
-	rights   screen.Rights
-	enc      screen.EncoderOptions
-	bridge   *adbbridge.HostBridge
-	sess     *screen.Session
-	sockSrv  *screen.SocketServer
-	ctlSrv   *adbadapter.ControlServer
+	mgr       *slot.Manager
+	rt        slot.RuntimeEnv
+	leaseRes  slot.LeaseResult
+	owner     string
+	rights    screen.Rights
+	enc       screen.EncoderOptions
+	bridge    *adbbridge.HostBridge
+	sess      *screen.Session
+	sockSrv   *screen.SocketServer
+	iosScreen *ioshost.LocalScreen
+	ctlSrv    *adbadapter.ControlServer
 
 	closeOnce sync.Once
 }
 
 func (ls *localScreenSession) socketPath() string {
+	if ls.iosScreen != nil {
+		return ls.iosScreen.SocketPath()
+	}
 	return ls.sockSrv.SocketPath()
+}
+
+func (ls *localScreenSession) sessDone() <-chan struct{} {
+	if ls.iosScreen != nil {
+		return ls.iosScreen.Done()
+	}
+	return ls.sess.Done()
+}
+
+func (ls *localScreenSession) bridgeDone() <-chan struct{} {
+	if ls.bridge != nil {
+		return ls.bridge.Done()
+	}
+	return nil
 }
 
 func (ls *localScreenSession) close(reason envelope.Code) {
 	ls.closeOnce.Do(func() {
+		if ls.iosScreen != nil {
+			iosCloseErr := ls.iosScreen.Close(reason)
+			_ = ls.ctlSrv.Close()
+
+			preserve := false
+			if (iosCloseErr != nil && envelope.As(iosCloseErr).Code == envelope.CodeCleanupPending) ||
+				ls.iosScreen.CleanupPending() {
+				detail := store.WDACleanupDetailPrefix + "WDA runner teardown unconfirmed"
+				if iosCloseErr != nil {
+					msg := envelope.As(iosCloseErr).Message
+					if strings.HasPrefix(msg, store.WDACleanupDetailPrefix) {
+						detail = msg
+					} else if msg != "" {
+						detail = store.WDACleanupDetailPrefix + msg
+					}
+				}
+				// Once cleanup_pending/<serial>.json is durably persisted, delete
+				// the finished lease record so `unpark` can recover immediately
+				// without racing process exit; retain the lease record only as an
+				// S4 fallback if persisting the marker file failed.
+				if markErr := ls.mgr.MarkCleanupPendingForLease(context.Background(), ls.rt.StateDir, ls.leaseRes.Serial, ls.leaseRes.LeaseID, ls.leaseRes.Fence, detail); markErr != nil {
+					preserve = true
+				}
+			}
+			_ = ls.mgr.ReleaseGenerationWithOptions(context.Background(), ls.rt.StateDir, ls.leaseRes.Serial, ls.leaseRes.LeaseID, ls.leaseRes.Fence, preserve)
+			return
+		}
+
 		sessCloseErr := ls.sess.CloseWithReason(reason)
 		bridgeRevokeErr := ls.bridge.Revoke(reason)
 		ls.sockSrv.WaitDrain(250 * time.Millisecond)
@@ -293,22 +351,21 @@ func signalContext() (ctx context.Context, exitCode func() (int, bool), stop fun
 	return ctx, exitCode, stop
 }
 
-func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry.Input, verbPath []string) (*localScreenSession, screenServeInfo, error) {
+func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry.Input, verbPath []string) (*localScreenSession, screenServeInfo, []string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	sel, err := parseSlotSelectors(env, verbPath, in)
 	if err != nil {
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
-	sel.platform = slot.PlatformAndroid
 
 	rights := screen.Rights(in.Str("rights"))
 	if rights == "" {
 		rights = screen.RightsInteract
 	}
 	if !screen.ValidRights(rights) {
-		return nil, screenServeInfo{}, registry.UsageFor(env.Program, verbPath, "--rights must be view, interact, or debug; got %q", rights)
+		return nil, screenServeInfo{}, nil, registry.UsageFor(env.Program, verbPath, "--rights must be view, interact, or debug; got %q", rights)
 	}
 	enc, err := screen.ResolveEncoderOptions(screen.PathDirect, screen.EncoderOptions{
 		MaxSize:      in.Int("max-size"),
@@ -316,12 +373,12 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		VideoBitRate: in.Int("bit-rate"),
 	})
 	if err != nil {
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	mgr, rt, err := managerFor(env)
 	if err != nil {
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	selfPID := mgr.Proc.SelfPID()
@@ -336,10 +393,11 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 	}
 
 	leaseRes, err := mgr.Acquire(ctx, rt, slot.AcquireOptions{
-		Platform:     slot.PlatformAndroid,
+		Platform:     sel.platform,
 		Role:         sel.role,
 		Kind:         sel.kind,
 		Serial:       sel.serial,
+		DeviceSet:    sel.deviceSet,
 		Transport:    string(slot.TransportLocal),
 		Profile:      slot.ProfileFull,
 		Owner:        owner,
@@ -351,19 +409,25 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		Scoped:       true,
 	})
 	if err != nil {
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
+	}
+
+	isIOS := leaseRes.Platform == string(slot.PlatformIOS)
+	if isIOS {
+		return startLocalIOSScreenSession(ctx, env, mgr, rt, leaseRes, owner, rights, dryRun)
 	}
 	if leaseRes.Platform != "" && leaseRes.Platform != string(slot.PlatformAndroid) {
 		if !dryRun {
 			_ = mgr.ReleaseGeneration(context.Background(), rt.StateDir, leaseRes.Serial, leaseRes.LeaseID, leaseRes.Fence)
 		}
-		return nil, screenServeInfo{}, envelope.New(envelope.CodeCapabilityUnsupported, "%s requires an Android slot, got %q", strings.Join(verbPath, " "), leaseRes.Platform)
+		return nil, screenServeInfo{}, nil, envelope.New(envelope.CodeCapabilityUnsupported, "%s requires an Android or iOS slot, got %q", strings.Join(verbPath, " "), leaseRes.Platform)
 	}
 
 	if dryRun {
 		return nil, screenServeInfo{
 			Serial:       leaseRes.Serial,
 			Slot:         leaseRes.Serial,
+			Platform:     string(slot.PlatformAndroid),
 			Rights:       rights,
 			Codec:        "h264",
 			MaxSize:      enc.MaxSize,
@@ -371,7 +435,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 			VideoBitRate: enc.VideoBitRate,
 			DryRun:       true,
 			Changed:      false,
-		}, nil
+		}, nil, nil
 	}
 
 	releaseLease := func(preserve bool) {
@@ -382,13 +446,13 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 
 	if err := ctx.Err(); err != nil {
 		releaseLease(false)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	dialer, err := upstreamDialerFor(env, rt)
 	if err != nil {
 		releaseLease(false)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	expiresAt := time.Unix(leaseRes.ExpiresEpoch, 0).UTC()
@@ -411,7 +475,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 	})
 	if err != nil {
 		releaseLease(false)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	sess, err := screen.StartSession(ctx, screen.SessionConfig{
@@ -426,7 +490,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := envelope.As(err).Code == envelope.CodeCleanupPending || bridge.CleanupPending()
 		releaseLease(preserve)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -434,7 +498,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || bridge.CleanupPending()
 		releaseLease(preserve)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	sockSrv, err := screen.StartSocketServer(screen.SocketServerConfig{
@@ -447,7 +511,7 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || bridge.CleanupPending()
 		releaseLease(preserve)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	ctlSrv, err := adbadapter.StartControlServer(rt.StateDir, leaseRes.LeaseID, leaseRes.Fence, func(reason envelope.Code) error {
@@ -468,13 +532,14 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || bridge.CleanupPending()
 		releaseLease(preserve)
-		return nil, screenServeInfo{}, err
+		return nil, screenServeInfo{}, nil, err
 	}
 
 	hello := sess.Info()
 	info := screenServeInfo{
 		Serial:       leaseRes.Serial,
 		Slot:         leaseRes.Serial,
+		Platform:     string(slot.PlatformAndroid),
 		LeaseID:      leaseRes.LeaseID,
 		Fence:        leaseRes.Fence,
 		Socket:       sockSrv.SocketPath(),
@@ -500,7 +565,182 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 		sess:     sess,
 		sockSrv:  sockSrv,
 		ctlSrv:   ctlSrv,
-	}, info, nil
+	}, info, nil, nil
+}
+
+func startLocalIOSScreenSession(
+	ctx context.Context,
+	env *registry.Env,
+	mgr *slot.Manager,
+	rt slot.RuntimeEnv,
+	leaseRes slot.LeaseResult,
+	owner string,
+	rights screen.Rights,
+	dryRun bool,
+) (*localScreenSession, screenServeInfo, []string, error) {
+	releaseLease := func(preserve bool) {
+		if !dryRun {
+			_ = mgr.ReleaseGenerationWithOptions(context.Background(), rt.StateDir, leaseRes.Serial, leaseRes.LeaseID, leaseRes.Fence, preserve)
+		}
+	}
+
+	lendCfg, _, err := lend.LoadConfig(rt.StateDir)
+	if err != nil {
+		releaseLease(false)
+		return nil, screenServeInfo{}, nil, err
+	}
+	wdaCfg := iosWDAConfigFromLend(rt.StateDir, lendCfg)
+
+	devKind := tunnel.DeviceKindPhysical
+	devName := "iOS Device"
+	if leaseRes.Kind == string(slot.KindSimulator) {
+		devKind = tunnel.DeviceKindSimulator
+		if leaseRes.Role == string(slot.RoleTablet) {
+			devName = "iPad Simulator"
+		} else {
+			devName = "iOS Simulator"
+		}
+	}
+
+	if dryRun {
+		elig := ioshost.LiveWDAEligibility(wdaCfg)(hostcap.DiscoveredDevice{
+			Platform:   tunnel.PlatformIOS,
+			DeviceKind: devKind,
+		})
+		ready := elig == hostcap.WDAEligible
+		var warnings []string
+		if !ready {
+			if leaseRes.Kind == string(slot.KindSimulator) {
+				warnings = append(warnings, "WebDriverAgent is not built ("+string(elig)+"); run `device-slot lend setup --ios` before serving")
+			} else {
+				warnings = append(warnings, "WebDriverAgent is not ready ("+string(elig)+"); run `device-slot lend setup --ios --apple-team-id <TEAM_ID>` before serving")
+			}
+		}
+		return nil, screenServeInfo{
+			Serial:         leaseRes.Serial,
+			Slot:           leaseRes.Serial,
+			Platform:       string(slot.PlatformIOS),
+			Rights:         rights,
+			Codec:          screen.CodecMJPEG,
+			DeviceName:     devName,
+			WDAEligibility: string(elig),
+			WDAReady:       &ready,
+			DryRun:         true,
+			Changed:        false,
+		}, warnings, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		releaseLease(false)
+		return nil, screenServeInfo{}, nil, err
+	}
+
+	target := ios.Target{
+		IsSimulator: leaseRes.Kind == string(slot.KindSimulator),
+		UDID:        leaseRes.Serial,
+		DeviceSet:   leaseRes.DeviceSet,
+	}
+	if !target.IsSimulator {
+		target.CoreDeviceID = leaseRes.Serial
+		if leaseRes.UDID != "" {
+			target.UDID = leaseRes.UDID
+		}
+	}
+	if target.IsSimulator && target.DeviceSet == "" {
+		devSet, derr := ios.ResolveDeviceSet("", env.Getenv, env.Home, env.Cwd)
+		if derr != nil {
+			releaseLease(false)
+			return nil, screenServeInfo{}, nil, derr
+		}
+		target.DeviceSet = devSet
+	}
+
+	var expiresAt time.Time
+	if leaseRes.ExpiresEpoch > 0 {
+		expiresAt = time.Unix(leaseRes.ExpiresEpoch, 0).UTC()
+	}
+
+	iosScreen, err := ioshost.StartLocalScreen(ctx, ioshost.LocalScreenConfig{
+		Target:     target,
+		StateDir:   rt.StateDir,
+		LeaseID:    leaseRes.LeaseID,
+		Fence:      leaseRes.Fence,
+		Rights:     rights,
+		DeviceName: devName,
+		ExpiresAt:  expiresAt,
+		WDA:        wdaCfg,
+		Getenv:     env.Getenv,
+		Environ:    env.Environ(),
+		PIDAlive:   mgr.Proc.Alive,
+		Now:        env.Now,
+	})
+	if err != nil {
+		preserve := false
+		if envelope.As(err).Code == envelope.CodeCleanupPending {
+			if markErr := mgr.MarkCleanupPendingForLease(context.Background(), rt.StateDir, leaseRes.Serial, leaseRes.LeaseID, leaseRes.Fence, envelope.As(err).Message); markErr != nil {
+				preserve = true
+			}
+		}
+		releaseLease(preserve)
+		return nil, screenServeInfo{}, nil, err
+	}
+
+	parkIfUnconfirmed := func(cleanErr error) bool {
+		if (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || iosScreen.CleanupPending() {
+			detail := store.WDACleanupDetailPrefix + "WDA runner teardown unconfirmed"
+			if cleanErr != nil {
+				msg := envelope.As(cleanErr).Message
+				if strings.HasPrefix(msg, store.WDACleanupDetailPrefix) {
+					detail = msg
+				} else if msg != "" {
+					detail = store.WDACleanupDetailPrefix + msg
+				}
+			}
+			return mgr.MarkCleanupPendingForLease(context.Background(), rt.StateDir, leaseRes.Serial, leaseRes.LeaseID, leaseRes.Fence, detail) != nil
+		}
+		return false
+	}
+
+	if err := ctx.Err(); err != nil {
+		cleanErr := iosScreen.Close(envelope.CodeLeaseExpired)
+		releaseLease(parkIfUnconfirmed(cleanErr))
+		return nil, screenServeInfo{}, nil, err
+	}
+
+	ctlSrv, err := adbadapter.StartControlServer(rt.StateDir, leaseRes.LeaseID, leaseRes.Fence, func(reason envelope.Code) error {
+		return iosScreen.Revoke(reason)
+	})
+	if err != nil {
+		cleanErr := iosScreen.Close(envelope.CodeLeaseExpired)
+		releaseLease(parkIfUnconfirmed(cleanErr))
+		return nil, screenServeInfo{}, nil, err
+	}
+
+	hello := iosScreen.Info()
+	info := screenServeInfo{
+		Serial:     leaseRes.Serial,
+		Slot:       leaseRes.Serial,
+		Platform:   string(slot.PlatformIOS),
+		LeaseID:    leaseRes.LeaseID,
+		Fence:      leaseRes.Fence,
+		Socket:     iosScreen.SocketPath(),
+		Rights:     rights,
+		Codec:      hello.Codec,
+		Epoch:      hello.Epoch,
+		Width:      hello.Width,
+		Height:     hello.Height,
+		DeviceName: hello.DeviceName,
+		Changed:    true,
+	}
+	return &localScreenSession{
+		mgr:       mgr,
+		rt:        rt,
+		leaseRes:  leaseRes,
+		owner:     owner,
+		rights:    rights,
+		iosScreen: iosScreen,
+		ctlSrv:    ctlSrv,
+	}, info, nil, nil
 }
 
 func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, error) {
@@ -529,7 +769,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 	runCtx, sigExit, stopSig := signalContext()
 	defer stopSig()
 
-	ls, info, err := startLocalScreenSession(runCtx, env, in, path)
+	ls, info, warnings, err := startLocalScreenSession(runCtx, env, in, path)
 	if err != nil {
 		if code, interrupted := sigExit(); interrupted {
 			return registry.Result{RawExit: &code}, nil
@@ -537,11 +777,10 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		return registry.Result{}, err
 	}
 	if info.DryRun {
-		return ok(info)
+		return registry.Result{Data: info, Warnings: warnings}, nil
 	}
 	defer ls.close(envelope.CodeLeaseExpired)
 
-	var warnings []string
 	if withUI {
 		ui, err := startLocalScreenUI(runCtx, env, ls, noOpen)
 		if err != nil {
@@ -550,7 +789,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		defer ui.srv.Close()
 		info.ScreenUIOpened = &ui.opened
 		info.ScreenUIURL = ui.url
-		warnings = ui.warnings
+		warnings = append(warnings, ui.warnings...)
 	}
 	if code, interrupted := sigExit(); interrupted {
 		return registry.Result{RawExit: &code}, nil
@@ -580,8 +819,8 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		if code, ok := sigExit(); ok {
 			exitCode = code
 		}
-	case <-ls.sess.Done():
-	case <-ls.bridge.Done():
+	case <-ls.sessDone():
+	case <-ls.bridgeDone():
 	}
 
 	ls.close(envelope.CodeLeaseExpired)
@@ -591,6 +830,9 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 func textScreenServe(d any) string {
 	info := d.(screenServeInfo)
 	if info.DryRun {
+		if info.Codec == screen.CodecMJPEG || info.Platform == string(slot.PlatformIOS) {
+			return fmt.Sprintf("dry-run screen serve serial=%s platform=ios codec=%s rights=%s wda=%s", info.Serial, info.Codec, info.Rights, info.WDAEligibility)
+		}
 		return fmt.Sprintf("dry-run screen serve serial=%s rights=%s max=%dx%dfps@%d", info.Serial, info.Rights, info.MaxSize, info.MaxFPS, info.VideoBitRate)
 	}
 	line := fmt.Sprintf("screen serving serial=%s lease=%s socket=%s rights=%s %dx%d", info.Serial, info.LeaseID, info.Socket, info.Rights, info.Width, info.Height)

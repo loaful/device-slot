@@ -23,31 +23,36 @@ const screenUISocketPoll = 500 * time.Millisecond
 func screenUIVerb(program string) *registry.Verb {
 	return &registry.Verb{
 		Path:     []string{"screen", "ui"},
-		Summary:  "open an embedded loopback WebUI to watch and control a local Android device in one command or attach to an existing screen.sock",
+		Summary:  "open an embedded loopback WebUI to watch and control a local Android or iOS device in one command or attach to an existing screen.sock",
 		Mutating: true,
 		Flags: screenClientFlags(
 			registry.Flag{Name: "no-open", Kind: registry.FlagBool, Help: "print the single-use launch URL instead of opening the default browser"},
 			registry.Flag{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "lease owner identifier for one-command local launch or attach-mode release authorization"},
-			registry.Flag{Name: "phone", Kind: registry.FlagBool, Help: "one-command local launch: select Android phone role slot"},
+			registry.Flag{Name: "platform", Kind: registry.FlagString, Input: sanitize.Platform, Help: "one-command local launch: select slot platform (android or ios)"},
+			registry.Flag{Name: "phone", Kind: registry.FlagBool, Help: "one-command local launch: select phone role slot"},
 			registry.Flag{Name: "fold", Kind: registry.FlagBool, Help: "one-command local launch: select Android fold role slot"},
+			registry.Flag{Name: "tablet", Kind: registry.FlagBool, Help: "one-command local launch: select tablet role slot (e.g. iPad simulator)"},
 			registry.Flag{Name: "emulator", Kind: registry.FlagBool, Help: "one-command local launch: select Android emulator slot"},
-			registry.Flag{Name: "physical", Kind: registry.FlagBool, Help: "one-command local launch: select physical Android slot"},
+			registry.Flag{Name: "simulator", Kind: registry.FlagBool, Help: "one-command local launch: select iOS simulator slot"},
+			registry.Flag{Name: "physical", Kind: registry.FlagBool, Help: "one-command local launch: select physical device slot (Android USB or iOS)"},
+			registry.Flag{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "one-command local launch: CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
 			registry.Flag{Name: "ttl", Kind: registry.FlagDuration, Default: "30m", MinDur: slot.MinTTL, MaxDur: slot.MaxTTL, Help: "one-command local launch: lease TTL (1s..4h)"},
 			registry.Flag{Name: "wait", Kind: registry.FlagDuration, Default: "0s", MinDur: 0, MaxDur: slot.MaxWait, Help: "one-command local launch: bounded wait for a free slot"},
 			registry.Flag{Name: "rights", Kind: registry.FlagString, Input: sanitize.Name, Default: string(screen.RightsInteract), Help: "one-command local launch: rights (view, interact, or debug)"},
-			registry.Flag{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "one-command local launch: max video dimension (<= 1920)"},
-			registry.Flag{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "one-command local launch: max video FPS (<= 60)"},
-			registry.Flag{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "one-command local launch: video bit rate bps (<= 8000000)"},
+			registry.Flag{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "one-command local launch: Android H.264 max video dimension (<= 1920)"},
+			registry.Flag{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "one-command local launch: Android H.264 max video FPS (<= 60)"},
+			registry.Flag{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "one-command local launch: Android H.264 video bit rate bps (<= 8000000)"},
 		),
 		Guardrails: []string{
 			"binds only tcp4 127.0.0.1:0 for this process; a single-use #boot= fragment (never in argv) becomes an in-memory session token",
 			"exact Host/Origin on every request and WebSocket upgrade; no cookies or CORS; CSP frame-ancestors 'none'",
 			"view-rights sessions are read-only: the bridge refuses every input record and the page shows no controls",
-			"one-command local mode (--phone/--fold/--emulator/--physical, or --serial/--slot without an existing screen.sock) leases the Android slot, runs pinned scrcpy-server, opens the WebUI, and releases cleanly on browser Release or Ctrl-C",
+			"one-command local mode (--platform/--phone/--fold/--tablet/--emulator/--simulator/--physical/--device-set, or --serial/--slot without an existing screen.sock) leases the slot, runs pinned scrcpy-server (Android) or verified WDA (iOS), opens the WebUI, and releases cleanly on browser Release or Ctrl-C",
 			"attach mode (--socket/--lease, env DEVICE_SLOT_SCREEN_SOCKET/DEVICE_SLOT_LEASE, or --serial/--slot with an active screen.sock) keeps the page bound to the existing session until Ctrl-C or screen.sock ends",
 		},
 		Examples: []string{
 			program + " screen ui --phone",
+			program + " screen ui --platform ios --simulator",
 			program + " screen ui --serial emulator-5554",
 			program + " screen ui --socket \"$DEVICE_SLOT_SCREEN_SOCKET\" --no-open",
 		},
@@ -57,22 +62,26 @@ func screenUIVerb(program string) *registry.Verb {
 }
 
 type screenUIInfo struct {
-	Socket     string         `json:"socket,omitempty"`
-	Serial     string         `json:"serial,omitempty"`
-	Slot       string         `json:"slot,omitempty"`
-	LeaseID    string         `json:"lease_id,omitempty"`
-	Fence      uint64         `json:"fence,omitempty"`
-	Origin     string         `json:"origin,omitempty"`
-	URL        string         `json:"url,omitempty"`
-	Opened     bool           `json:"opened"`
-	SelfHosted bool           `json:"self_hosted,omitempty"`
-	Rights     screen.Rights  `json:"rights,omitempty"`
-	BootPhase  string         `json:"boot_phase,omitempty"`
-	Width      uint32         `json:"width,omitempty"`
-	Height     uint32         `json:"height,omitempty"`
-	DeviceName string         `json:"device_name,omitempty"`
-	Lease      *screenUILease `json:"lease,omitempty"`
-	DryRun     bool           `json:"dry_run,omitempty"`
+	Socket         string         `json:"socket,omitempty"`
+	Serial         string         `json:"serial,omitempty"`
+	Slot           string         `json:"slot,omitempty"`
+	Platform       string         `json:"platform,omitempty"`
+	Codec          string         `json:"codec,omitempty"`
+	WDAEligibility string         `json:"wda_eligibility,omitempty"`
+	WDAReady       *bool          `json:"wda_ready,omitempty"`
+	LeaseID        string         `json:"lease_id,omitempty"`
+	Fence          uint64         `json:"fence,omitempty"`
+	Origin         string         `json:"origin,omitempty"`
+	URL            string         `json:"url,omitempty"`
+	Opened         bool           `json:"opened"`
+	SelfHosted     bool           `json:"self_hosted,omitempty"`
+	Rights         screen.Rights  `json:"rights,omitempty"`
+	BootPhase      string         `json:"boot_phase,omitempty"`
+	Width          uint32         `json:"width,omitempty"`
+	Height         uint32         `json:"height,omitempty"`
+	DeviceName     string         `json:"device_name,omitempty"`
+	Lease          *screenUILease `json:"lease,omitempty"`
+	DryRun         bool           `json:"dry_run,omitempty"`
 }
 
 func textScreenUI(d any) string {
@@ -96,7 +105,9 @@ func textScreenUI(d any) string {
 }
 
 func screenUIShouldSelfHost(env *registry.Env, in registry.Input, verbPath []string) (bool, error) {
-	hasServeSelectors := in.Bool("phone") || in.Bool("fold") || in.Bool("emulator") || in.Bool("physical")
+	hasServeSelectors := in.Bool("phone") || in.Bool("fold") || in.Bool("tablet") ||
+		in.Bool("emulator") || in.Bool("simulator") || in.Bool("physical") ||
+		in.Str("platform") != "" || in.Str("device-set") != ""
 	hasServeOptions := in.Given("ttl") || in.Given("wait") || in.Given("rights") ||
 		in.Given("max-size") || in.Given("max-fps") || in.Given("bit-rate")
 	hasExplicitAttach := in.Str("socket") != "" || in.Str("lease") != ""
@@ -105,7 +116,7 @@ func screenUIShouldSelfHost(env *registry.Env, in registry.Input, verbPath []str
 		return false, registry.UsageFor(
 			env.Program,
 			verbPath,
-			"cannot combine --socket or --lease with one-command local launch flags (--phone/--fold/--emulator/--physical/--ttl/--wait/--rights/--max-size/--max-fps/--bit-rate)",
+			"cannot combine --socket or --lease with one-command local launch flags (--platform/--phone/--fold/--tablet/--emulator/--simulator/--physical/--device-set/--ttl/--wait/--rights/--max-size/--max-fps/--bit-rate)",
 		)
 	}
 	if hasExplicitAttach {
@@ -248,7 +259,7 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 	runCtx, sigExit, stopSig := signalContext()
 	defer stopSig()
 
-	ls, serveInfo, err := startLocalScreenSession(runCtx, env, in, path)
+	ls, serveInfo, serveWarnings, err := startLocalScreenSession(runCtx, env, in, path)
 	if err != nil {
 		if code, interrupted := sigExit(); interrupted {
 			return registry.Result{RawExit: &code}, nil
@@ -256,14 +267,21 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 		return registry.Result{}, err
 	}
 	if serveInfo.DryRun {
-		return ok(screenUIInfo{
-			Serial:     serveInfo.Serial,
-			Slot:       serveInfo.Slot,
-			Rights:     serveInfo.Rights,
-			Opened:     !noOpen,
-			SelfHosted: true,
-			DryRun:     true,
-		})
+		return registry.Result{
+			Data: screenUIInfo{
+				Serial:         serveInfo.Serial,
+				Slot:           serveInfo.Slot,
+				Platform:       serveInfo.Platform,
+				Codec:          serveInfo.Codec,
+				WDAEligibility: serveInfo.WDAEligibility,
+				WDAReady:       serveInfo.WDAReady,
+				Rights:         serveInfo.Rights,
+				Opened:         !noOpen,
+				SelfHosted:     true,
+				DryRun:         true,
+			},
+			Warnings: serveWarnings,
+		}, nil
 	}
 	defer ls.close(envelope.CodeLeaseExpired)
 
@@ -282,6 +300,8 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 		Socket:     serveInfo.Socket,
 		Serial:     serveInfo.Serial,
 		Slot:       serveInfo.Slot,
+		Platform:   serveInfo.Platform,
+		Codec:      serveInfo.Codec,
 		LeaseID:    serveInfo.LeaseID,
 		Fence:      serveInfo.Fence,
 		Origin:     ui.srv.Origin(),
@@ -297,7 +317,7 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 
 	meta := envelope.MetaFor("screen.ui", env.Now(), true)
 	meta.TraceID = env.TraceID
-	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: ui.warnings}, textScreenUI)
+	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: append(serveWarnings, ui.warnings...)}, textScreenUI)
 
 	exitCode := 0
 	select {
@@ -305,8 +325,8 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 		if code, ok := sigExit(); ok {
 			exitCode = code
 		}
-	case <-ls.sess.Done():
-	case <-ls.bridge.Done():
+	case <-ls.sessDone():
+	case <-ls.bridgeDone():
 	}
 
 	_ = ui.srv.Close()
