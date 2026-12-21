@@ -13,8 +13,8 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   # Scoped Android lease (enforces allowlist + deadline via per-lease ADB_SERVER_SOCKET):
   device-slot exec --scoped --phone -- ./gradlew connectedDebugAndroidTest
 
-  # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET):
-  device-slot exec --platform ios --simulator -- sh -c 'xcrun simctl --set "$SIMULATOR_DEVICE_SET" list devices "$SIMULATOR_UDID"'
+  # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET; add --boot to boot a shutdown simulator and shut it down on exit):
+  device-slot exec --platform ios --simulator --boot -- device-slot ios info
   ```
 - **Interactive local Android or iOS screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1 (Android, H.264) or verified WebDriverAgent from `lend setup --ios` (iOS, MJPEG, `/usr/sbin/lsof` loopback gate), serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
   ```sh
@@ -46,8 +46,14 @@ device-slot release "$ANDROID_SERIAL" --lease "$DEVICE_SLOT_LEASE"
 
 ## Local iOS selectors and environment exports
 
-`device-slot` discovers local iOS slots with strictly two read-only commands — `xcrun simctl --set <dir> list -j` and `xcrun devicectl list devices --json-output - --timeout 5` — and never boots, installs, launches, or erases devices on your behalf, nor uses the nondeterministic `booted` selector.
+`device-slot` discovers local iOS slots with strictly two read-only commands — `xcrun simctl --set <dir> list -j` and `xcrun devicectl list devices --json-output - --timeout 5` — and never boots or shuts down simulators unless you explicitly opt in with `--boot` on `lease` or `exec` (nor uses the nondeterministic `booted` selector).
 
+- **Opt-in simulator boot (`--boot`)** on `lease` and `exec`:
+  - Default `ls`, `doctor`, `lease`, and `exec` without `--boot` stay strictly read-only on CoreSimulator and refuse shutdown simulators with `slot_offline`.
+  - Passing `--boot` (iOS simulators only; invalid with `--platform android` or `--physical`) prefers a free already-booted simulator; if none is free, acquires the lease first under `pool.lock` (`lease_booted: true`), boots the shutdown simulator outside `pool.lock`, and shuts it down on `release` or `exec` teardown (parking `cleanup_pending` recoverable via `device-slot unpark <udid>` if shutdown fails).
+- **Unified `device-slot ios` verbs on local leases**:
+  - `device-slot ios info|apps|install|uninstall|launch|terminate|logs|screenshot|pull|push` works identically against a remote borrowed `ios.sock` (`--socket` or `DEVICE_SLOT_IOS_SOCKET`, taking precedence when `--serial`/`--slot` is omitted) **and** against a locally leased iOS simulator or physical device (resolved via `--serial`/`--slot`, `SIMULATOR_UDID`/`IOS_DEVICE_ID`, and `--lease`/`DEVICE_SLOT_LEASE`, verified under `pool.lock` for active lease ownership and lease ID match).
+  - Enforces the same `com.apple.*` / WDA / `DYLD_*` / `..` / archive-staging safety rules locally and returns the exact same JSON fields as remote `ios *`.
 - **Selectors** (shared by `ls`, `lease`, `exec`, `screen serve`, and `screen ui`):
   - `--platform ios` (combine with `--simulator`, `--physical`, `--phone`, `--tablet`, or `--slot <id>`)
   - `--device-set <dir>` pins discovery strictly to simulators in `<dir>` (`DEVICE_SLOT_SIMULATOR_SET` overrides the default `~/Library/Developer/CoreSimulator/Devices` set)

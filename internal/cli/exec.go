@@ -47,6 +47,7 @@ func execVerb(program string) *registry.Verb {
 		{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial, simulator UDID, or devicectl identifier"},
 		{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
+		{Name: "boot", Kind: registry.FlagBool, Help: "opt-in: boot a shutdown iOS simulator on acquire and shut it down on exit"},
 		{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5 (h5 requires --scoped)"},
 		{Name: "scoped", Kind: registry.FlagBool, Help: "run Android child against a per-lease scoped ADB adapter socket (sets ADB_SERVER_SOCKET, enforces allowlist and lease deadline)"},
 		{Name: "enrolled-pkg", Kind: registry.FlagString, Input: sanitize.Packages, Help: "comma-separated Android package names authorized for --profile h5 WebView DevTools (requires --scoped)"},
@@ -58,6 +59,7 @@ func execVerb(program string) *registry.Verb {
 	}
 	guardrails := []string{
 		"always acquires its own exclusive lease; never attaches to an existing lease (spec §8.2)",
+		"default exec without --boot is read-only on CoreSimulator; --boot opts into booting a shutdown iOS simulator after acquiring the lease and shutting it down on exit (invalid with --platform android or --physical)",
 		"injects platform-appropriate identifiers into the child environment only (ANDROID_SERIAL/DEVICE_SLOT_LEASE, plus ADB_SERVER_SOCKET when --scoped, or SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE) and strips cross-platform lease env",
 		"with --scoped, binds a 0600 AF_UNIX smart socket inside a 0500 per-lease directory before starting the child, leaks no listener/upstream FDs, and revokes all device I/O at the lease deadline",
 		"returns the child's exact exit status; pre-launch lease/usage failures exit per schema errors",
@@ -68,6 +70,7 @@ func execVerb(program string) *registry.Verb {
 		program + " exec --scoped -- adb devices",
 		program + " exec --scoped --profile h5 --enrolled-pkg com.example.app -- adb reverse tcp:8080 tcp:3000",
 		program + " exec --simulator -- sh -c 'xcrun simctl --set \"$SIMULATOR_DEVICE_SET\" getenv \"$SIMULATOR_UDID\" HOME'",
+		program + " exec --platform ios --simulator --boot -- " + program + " ios info",
 		program + " exec --platform ios --physical -- sh -c 'xcrun devicectl device info details --device \"$IOS_DEVICE_ID\"'",
 		program + " exec --dry-run -- true",
 	}
@@ -107,10 +110,17 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	scoped := in.Bool("scoped")
+	boot := in.Bool("boot")
 	enrolledRaw := in.Str("enrolled-pkg")
 	chromeDevTools := in.Bool("chrome-devtools")
 	if !scoped && (enrolledRaw != "" || chromeDevTools) {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"exec"}, "--enrolled-pkg and --chrome-devtools require --scoped")
+	}
+	if boot {
+		if scoped || sel.platform == slot.PlatformAndroid || sel.kind == string(slot.KindPhysical) || sel.kind == string(slot.KindEmulator) || sel.role == string(slot.RoleFold) {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--boot is only valid for iOS simulators").
+				WithDetails(map[string]any{"field": "--boot"})
+		}
 	}
 	if scoped {
 		if sel.platform == slot.PlatformIOS || sel.kind == string(slot.KindSimulator) || sel.deviceSet != "" {
@@ -156,7 +166,12 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 		ttl = slot.DefaultTTL
 	}
 
-	leaseRes, err := mgr.Acquire(context.Background(), rt, slot.AcquireOptions{
+	acquireCtx := context.Background()
+	var cancelAcquire context.CancelFunc
+	if boot {
+		acquireCtx, cancelAcquire = iosOpContext()
+	}
+	leaseRes, err := mgr.Acquire(acquireCtx, rt, slot.AcquireOptions{
 		Platform:        sel.platform,
 		Role:            sel.role,
 		Kind:            sel.kind,
@@ -173,7 +188,11 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 		ExclusiveNew:    true,
 		AllowScopedH5:   scoped,
 		Scoped:          scoped,
+		Boot:            boot,
 	})
+	if cancelAcquire != nil {
+		cancelAcquire()
+	}
 	if err != nil {
 		return registry.Result{}, err
 	}
@@ -189,6 +208,11 @@ func runExec(env *registry.Env, in registry.Input) (registry.Result, error) {
 	}
 
 	inject := leaseExportsFor(leaseRes)
+	if leaseRes.Platform == string(slot.PlatformIOS) && leaseRes.Owner != "" {
+		// Propagate the ephemeral exec lease owner into the child so `device-slot ios`
+		// verbs invoked inside `exec` verify ownership against this exact lease.
+		inject["DEVICE_SLOT_OWNER"] = leaseRes.Owner
+	}
 
 	var (
 		bridge     *adbbridge.HostBridge

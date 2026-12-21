@@ -100,6 +100,7 @@ type LeaseRecord struct {
 	Transport       string                `json:"transport,omitempty"`
 	Profile         string                `json:"profile,omitempty"`
 	Scoped          bool                  `json:"scoped,omitempty"`
+	LeaseBooted     bool                  `json:"lease_booted,omitempty"`
 	Lend            *LendLeaseMeta        `json:"lend,omitempty"`
 	ReverseTargets  []ReverseTargetRecord `json:"reverse_targets,omitempty"`
 	CleanupPending  bool                  `json:"cleanup_pending,omitempty"`
@@ -134,6 +135,7 @@ type CleanupPendingRecord struct {
 	Slot      string `json:"slot"`
 	Platform  string `json:"platform,omitempty"`
 	Kind      string `json:"kind,omitempty"`
+	DeviceSet string `json:"device_set,omitempty"`
 	Remote    bool   `json:"remote,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	LeaseID   string `json:"lease_id,omitempty"`

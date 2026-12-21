@@ -50,6 +50,7 @@ func slotVerbs(program string) []*registry.Verb {
 		{Name: "serial", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot serial, simulator UDID, or devicectl identifier"},
 		{Name: "slot", Kind: registry.FlagString, Input: sanitize.ID, Help: "select an explicit slot id (alias for --serial)"},
 		{Name: "device-set", Kind: registry.FlagString, Input: sanitize.Path, Help: "CoreSimulator device set directory passed to xcrun simctl --set <dir>"},
+		{Name: "boot", Kind: registry.FlagBool, Help: "opt-in: boot a shutdown iOS simulator on acquire and shut it down on release"},
 		{Name: "profile", Kind: registry.FlagString, Input: sanitize.Profile, Default: string(slot.ProfileFull), Help: "lease capability profile: full or h5"},
 		{Name: "owner", Kind: registry.FlagString, Input: sanitize.ID, Help: "explicit lease owner/principal identifier"},
 		{Name: "bind-pid", Kind: registry.FlagInt, Min: 1, Help: "bind lease liveness to an active local PID"},
@@ -63,6 +64,7 @@ func slotVerbs(program string) []*registry.Verb {
 	}
 	leaseGuardrails := []string{
 		"choose at most one target selector (--phone, --fold, --tablet, --emulator, --simulator, --physical, --serial, --slot); --platform and --device-set narrow compatible selectors",
+		"default lease without --boot is read-only on CoreSimulator; --boot opts into booting a shutdown iOS simulator after acquiring the lease and shutting it down on release (invalid with --platform android or --physical)",
 		"--export-env unsets inactive managed lease variables and prints explicit ANDROID_SERIAL/DEVICE_SLOT_LEASE, SIMULATOR_UDID/SIMULATOR_DEVICE_SET/DEVICE_SLOT_LEASE, or IOS_DEVICE_ID/IOS_DEVICE_UDID/DEVICE_SLOT_LEASE (never 'booted'); cannot be combined with --dry-run",
 		"remote iOS config entries fail closed with capability_unsupported (exit 5)",
 		"--takeover requires --slot/--serial, --replace-lease, and --replace-fence; concurrent racers receive superseded and other principals receive held_by_other",
@@ -71,6 +73,7 @@ func slotVerbs(program string) []*registry.Verb {
 	leaseExamples := []string{
 		program + " lease --owner worker-1",
 		program + " lease --simulator --device-set ~/Library/Developer/CoreSimulator/Devices --export-env",
+		program + " lease --platform ios --simulator --boot --export-env",
 		program + " lease --platform ios --physical --export-env",
 		program + " lease --slot emulator-5554 --takeover --replace-lease sl-1234abcd --replace-fence 1 --owner worker-1",
 	}
@@ -338,6 +341,9 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 				kind = check.RawLease.Kind
 			}
 			deviceSet := check.DeviceSet
+			if deviceSet == "" {
+				deviceSet = check.Marker.DeviceSet
+			}
 			if deviceSet == "" && check.HasRaw {
 				deviceSet = check.RawLease.DeviceSet
 			}
@@ -368,6 +374,33 @@ func managerFor(env *registry.Env) (*slot.Manager, slot.RuntimeEnv, error) {
 				NeedsSimShutdownCheck: needsSimShutdown,
 				DryRun:                check.DryRun,
 			})
+		},
+		BootSimulator: func(ctx context.Context, deviceSet, udid string) error {
+			ops, ok := iosClient.(ios.Ops)
+			if !ok {
+				ops = ios.Runner{Environ: env.Environ()}
+			}
+			xcrunPath, xerr := ops.FindXcrun(env.Getenv)
+			if xerr != nil {
+				return envelope.New(envelope.CodeCapabilityUnsupported, "xcrun is unavailable on this host: %v", xerr)
+			}
+			tracker := ios.NewProcessTracker()
+			stopWatch := context.AfterFunc(ctx, func() {
+				_ = tracker.Abort(envelope.CodePreempted)
+			})
+			defer stopWatch()
+			return ops.BootSimulator(ctx, tracker, xcrunPath, deviceSet, udid, nil)
+		},
+		ShutdownSimulator: func(ctx context.Context, deviceSet, udid string) error {
+			ops, ok := iosClient.(ios.Ops)
+			if !ok {
+				ops = ios.Runner{Environ: env.Environ()}
+			}
+			xcrunPath, xerr := ops.FindXcrun(env.Getenv)
+			if xerr != nil {
+				return envelope.New(envelope.CodeCapabilityUnsupported, "xcrun is unavailable on this host: %v", xerr)
+			}
+			return ops.ShutdownSimulator(ctx, xcrunPath, deviceSet, udid)
 		},
 	}
 	rt := slot.RuntimeEnv{
@@ -448,8 +481,15 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 
 	dryRun := in.Bool("dry-run")
 	exportEnv := in.Bool("export-env")
+	boot := in.Bool("boot")
 	if dryRun && exportEnv {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--export-env cannot be combined with --dry-run; use --json or --pretty to preview")
+	}
+	if boot {
+		if sel.platform == slot.PlatformAndroid || sel.kind == string(slot.KindPhysical) || sel.kind == string(slot.KindEmulator) || sel.role == string(slot.RoleFold) {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--boot is only valid for iOS simulators").
+				WithDetails(map[string]any{"field": "--boot"})
+		}
 	}
 
 	takeover := in.Bool("takeover")
@@ -459,6 +499,10 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 		return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--replace-lease and --replace-fence require --takeover")
 	}
 	if takeover {
+		if boot {
+			return registry.Result{}, envelope.New(envelope.CodeInvalidInput, "--boot cannot be combined with --takeover").
+				WithDetails(map[string]any{"field": "--boot"})
+		}
 		if sel.role != "" || sel.kind != "" {
 			return registry.Result{}, registry.UsageFor(env.Program, []string{"lease"}, "--takeover requires an explicit --slot or --serial, not a role/kind filter")
 		}
@@ -497,7 +541,13 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			DryRun:       dryRun,
 		})
 	} else {
-		res, err = mgr.Acquire(context.Background(), rt, slot.AcquireOptions{
+		acquireCtx := context.Background()
+		var cancel context.CancelFunc
+		if boot {
+			acquireCtx, cancel = iosOpContext()
+			defer cancel()
+		}
+		res, err = mgr.Acquire(acquireCtx, rt, slot.AcquireOptions{
 			Platform:        sel.platform,
 			Role:            sel.role,
 			Kind:            sel.kind,
@@ -511,6 +561,7 @@ func runLease(env *registry.Env, in registry.Input) (registry.Result, error) {
 			TTL:             in.Duration("ttl"),
 			Wait:            in.Duration("wait"),
 			DryRun:          dryRun,
+			Boot:            boot,
 		})
 	}
 	if err != nil {
