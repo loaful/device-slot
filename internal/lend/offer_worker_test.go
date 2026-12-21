@@ -2,6 +2,8 @@ package lend_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/adbcap"
 	"github.com/loaful/device-slot/internal/androidhost"
+	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/store"
@@ -23,6 +26,7 @@ type offerHarness struct {
 	t         *testing.T
 	stateDir  string
 	brokerURL string
+	broker    atomic.Pointer[restartableBroker]
 	upstream  *fakeWorkerUpstream
 	clockOff  atomic.Int64 // nanoseconds added to the worker's wall clock
 	monoOff   atomic.Int64 // nanoseconds added to the worker's monotonic clock
@@ -34,13 +38,38 @@ type offerHarness struct {
 
 func newOfferHarness(t *testing.T) *offerHarness {
 	t.Helper()
-	_, brokerURL := startLoopbackBroker(t, nil, nil)
-	h := &offerHarness{t: t, stateDir: t.TempDir(), brokerURL: brokerURL, monoBase: time.Now()}
+	h := &offerHarness{t: t, stateDir: t.TempDir(), monoBase: time.Now()}
+	h.restartBroker()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.broker.Load().h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		_ = h.broker.Load().srv.Close(context.Background())
+		ts.Close()
+	})
+	h.brokerURL = ts.URL + "/slot"
 	h.upstream = startFakeWorkerUpstream(t, offerSerial, map[string]string{"ro.product.model": "Pixel_9"})
 	h.devices = func() []lend.DeviceOption {
 		return []lend.DeviceOption{{Serial: offerSerial, State: "device", Model: "Pixel_9", TransportID: 7}}
 	}
 	return h
+}
+
+type restartableBroker struct {
+	srv *broker.Server
+	h   http.Handler
+}
+
+// restartBroker replaces the broker behind the same URL with a fresh one
+// (no routes, no waiters) and closes the old one with its connections.
+func (h *offerHarness) restartBroker() {
+	srv, err := broker.NewServer(broker.Config{BrokerID: "test-lend-broker", PathPrefix: "/slot"})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if old := h.broker.Swap(&restartableBroker{srv: srv, h: srv.Handler()}); old != nil {
+		_ = old.srv.Close(context.Background())
+	}
 }
 
 func (h *offerHarness) now() time.Time { return time.Now().Add(time.Duration(h.clockOff.Load())) }
@@ -353,6 +382,129 @@ func TestOfferWorkerTerminatedBeforeClaim(t *testing.T) {
 	if hist := h.history(t); len(hist) != 1 || hist[0].Cause != lend.CauseOwnerRevoked || hist[0].LeaseID != ready.LeaseID {
 		t.Fatalf("history = %+v", hist)
 	}
+}
+
+// claimOnce runs one claim attempt against an offer's link.
+func claimOnce(ctx context.Context, h *offerHarness, o lend.ClaimOffer) (*lend.BootstrapResult, error) {
+	ws, err := lend.DialClaim(ctx, o, []string{h.brokerURL}, time.Now(), nil)
+	if err != nil {
+		return nil, err
+	}
+	cr, _, err := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
+	if err != nil {
+		_ = ws.CloseNow()
+		return nil, err
+	}
+	res, err := lend.RunClaimBootstrap(ctx, lend.WSToNetConn(ctx, ws), o, cr, lend.ClaimBootstrapOptions{})
+	if err != nil {
+		_ = ws.CloseNow()
+		return nil, err
+	}
+	return res, nil
+}
+
+// TestOfferWorkerConcurrentClaimantsGrantOnce: of two claimants racing on
+// one link, exactly one is granted.
+func TestOfferWorkerConcurrentClaimantsGrantOnce(t *testing.T) {
+	h := newOfferHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+	ready := run.waitReady(t)
+	o, err := lend.ParseClaimURL(ready.ClaimURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		res *lend.BootstrapResult
+		err error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			r, err := claimOnce(ctx, h, o)
+			results <- result{r, err}
+		}()
+	}
+	close(start)
+	granted := 0
+	for i := 0; i < 2; i++ {
+		r := <-results
+		if r.err == nil {
+			granted++
+			defer r.res.Signaling.Close()
+		}
+	}
+	// A loser that lost the broker race (409) may retry while the winner's
+	// session runs; the offer is sealed, so a late attempt is refused too.
+	if late, err := claimOnce(ctx, h, o); err == nil {
+		late.Signaling.Close()
+		granted++
+	}
+	if granted != 1 {
+		t.Fatalf("granted %d claimants", granted)
+	}
+	cancel()
+	run.wait(t)
+}
+
+// TestOfferWorkerBrokerRestart: a broker that drops every connection
+// neither re-grants a sealed offer to a replayed link nor leaves an unclaimed
+// offer's reservation without an end record.
+func TestOfferWorkerBrokerRestart(t *testing.T) {
+	t.Run("sealed offer is never replayed", func(t *testing.T) {
+		h := newOfferHarness(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+		ready := run.waitReady(t)
+		o, _ := lend.ParseClaimURL(ready.ClaimURL)
+		res, err := claimOnce(ctx, h, o)
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		res.Signaling.Close()
+		h.restartBroker()
+		if late, err := claimOnce(ctx, h, o); err == nil {
+			late.Signaling.Close()
+			t.Fatal("a replayed link was granted after a broker restart")
+		}
+		cancel()
+		run.wait(t)
+	})
+	t.Run("unclaimed offer stays claimable on the new broker", func(t *testing.T) {
+		h := newOfferHarness(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		run := h.start(ctx, h.config(androidDebugOffer, time.Minute), true)
+		ready := run.waitReady(t)
+		h.restartBroker()
+		o, _ := lend.ParseClaimURL(ready.ClaimURL)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			res, err := claimOnce(ctx, h, o)
+			if err == nil {
+				res.Signaling.Close()
+				break
+			}
+			select {
+			case <-run.done:
+				t.Fatalf("the worker ended on a broker restart: %v (claim: %v)", run.err, err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no claim after the restart: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if rec, ok := h.lease(t); !ok || rec.Lend.Phase != store.LendPhaseActive || rec.LeaseID != ready.LeaseID {
+			t.Fatalf("lease after the claim = %+v", rec)
+		}
+		cancel()
+		run.wait(t)
+	})
 }
 
 // TestOfferWorkerStopBeforeClaim: `lend stop` on an offered lease releases it.

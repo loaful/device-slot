@@ -166,9 +166,11 @@ func planLendOffer(env *registry.Env, in registry.Input) (lendOfferPlan, error) 
 			return pl, err
 		}
 		if len(cfg.Brokers) > 0 {
-			if canon, err = lend.MatchConfiguredBroker(canon, cfg.Brokers); err != nil {
-				return pl, envelope.As(err).WithNextAction(env.Program + " lend setup --broker " + canon)
+			matched, err := lend.MatchConfiguredBroker(canon, cfg.Brokers)
+			if err != nil {
+				return pl, err
 			}
+			canon = matched
 		}
 		pl.broker = canon
 	}

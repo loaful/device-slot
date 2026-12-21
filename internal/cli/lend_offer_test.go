@@ -67,16 +67,28 @@ func (s *offerSandbox) env(extra map[string]string) []string {
 	return s.envList(s.adb, m)
 }
 
-// killWorkers stops every worker a test left behind.
+// killWorkers stops every worker a test left behind: SIGTERM so it cleans
+// its control socket dir, SIGKILL if it is still alive after 2 s.
 func (s *offerSandbox) killWorkers() {
 	entries, _ := os.ReadDir(store.LeasesDir(s.stateDir))
+	var pids []int
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		rec, ok, err := store.ReadLeaseRaw(s.stateDir, strings.TrimSuffix(e.Name(), ".json"))
 		if err == nil && ok && rec.PID != nil && *rec.PID > 1 && *rec.PID != os.Getpid() {
-			_ = syscall.Kill(*rec.PID, syscall.SIGKILL)
+			pids = append(pids, *rec.PID)
+			_ = syscall.Kill(*rec.PID, syscall.SIGTERM)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for _, pid := range pids {
+		for pidAlive(pid) && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if pidAlive(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
 }
@@ -285,10 +297,10 @@ func TestLendOfferStopExpiryAndStaleFence(t *testing.T) {
 	if _, ok := s.lease(t, "USB-OFFER-1"); !ok {
 		t.Fatal("a stale stop removed the lease")
 	}
-	waitFor(t, 15*time.Second, func() bool { _, ok := s.lease(t, "USB-OFFER-1"); return !ok })
-	hist, err := lend.ReadRecentHistory(s.stateDir, 5)
-	if err != nil || len(hist) == 0 || hist[0].Cause != lend.CauseOfferExpired || hist[0].LeaseID != lease {
-		t.Fatalf("history = %+v, %v", hist, err)
+	// The worker releases the lease, then appends history.
+	waitFor(t, 15*time.Second, func() bool { _, ok := s.lease(t, "USB-OFFER-1"); return !ok && len(historyOf(t, s)) > 0 })
+	if hist := historyOf(t, s); hist[0].Cause != lend.CauseOfferExpired || hist[0].LeaseID != lease {
+		t.Fatalf("history = %+v", hist)
 	}
 	if f, _ := store.ReadFence(s.stateDir, "USB-OFFER-1"); f != fence {
 		t.Fatalf("fence = %d", f)
@@ -343,18 +355,18 @@ func TestLendOfferPolicyRulings(t *testing.T) {
 		{[]string{"--rights", "interact", "--no-screen"}, 2},
 		{[]string{"--rights", "full"}, 2},
 		{[]string{"--ttl", "3h"}, 2},
-		{[]string{"--broker", "https://other.example.com/slot"}, 0},
 	} {
 		c := s.run(t, nil, append([]string{"--json", "lend", "offer", "--platform", "android", "--kind", "physical"}, tc.args...)...)
-		if tc.want == 0 {
-			if c.code == 0 {
-				t.Fatalf("%v: an untrusted broker was accepted", tc.args)
-			}
-			continue
-		}
 		if c.code != tc.want {
 			t.Fatalf("%v: exit %d (%s)", tc.args, c.code, c.stdout)
 		}
+	}
+	// An untrusted broker is refused with the setup next action, naming no
+	// URL the caller passed.
+	c := s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--broker", "https://other.example.com/slot")
+	if c.code == 0 || !strings.Contains(c.stdout, `"code":"guard_refused"`) ||
+		!strings.Contains(c.stdout, `"next_action":"device-slot lend setup --broker <broker-url>"`) || strings.Contains(c.stdout, "other.example.com") {
+		t.Fatalf("untrusted broker: %d %s", c.code, c.stdout)
 	}
 	if _, err := os.Stat(store.LeasesDir(s.stateDir)); err == nil {
 		entries, _ := os.ReadDir(store.LeasesDir(s.stateDir))
@@ -364,14 +376,19 @@ func TestLendOfferPolicyRulings(t *testing.T) {
 			}
 		}
 	}
-	// --dry-run previews without reserving, spawning, or minting a link.
-	c := s.run(t, nil, "--json", "lend", "offer", "--platform", "ios", "--kind", "physical", "--rights", "info", "--no-screen", "--dry-run")
+	// --dry-run previews without reserving, spawning, or minting a link, and
+	// writes nothing under the state dir.
+	before := treeSnapshot(t, s.stateDir)
+	c = s.run(t, nil, "--json", "lend", "offer", "--platform", "ios", "--kind", "physical", "--rights", "info", "--no-screen", "--dry-run")
 	d := offerData(t, c)
 	if d["dry_run"] != true || d["claim_url"] != nil || strings.Contains(c.stdout, offerPhysUDID) || d["claim_ttl_sec"] != float64(300) {
 		t.Fatalf("dry run = %s", c.stdout)
 	}
 	if _, ok := s.lease(t, offerPhysUDID); ok {
 		t.Fatal("dry run reserved")
+	}
+	if after := treeSnapshot(t, s.stateDir); after != before {
+		t.Fatalf("dry run wrote under the state dir:\nbefore %s\nafter  %s", before, after)
 	}
 	var raw map[string]any
 	_ = json.Unmarshal([]byte(c.stdout), &raw)
@@ -453,8 +470,9 @@ func TestLendOfferFaultsAcrossPhases(t *testing.T) {
 	if _, ok := s.lease(t, "USB-OFFER-1"); ok {
 		t.Fatal("SIGTERM left the offered lease")
 	}
-	hist, _ = lend.ReadRecentHistory(s.stateDir, 5)
-	if len(hist) == 0 || hist[0].LeaseID != d2["lease_id"] || hist[0].Cause != lend.CauseOwnerRevoked {
+	waitFor(t, 3*time.Second, func() bool { h := historyOf(t, s); return len(h) > 0 && h[0].LeaseID == d2["lease_id"] })
+	hist = historyOf(t, s)
+	if hist[0].Cause != lend.CauseOwnerRevoked {
 		t.Fatalf("history after SIGTERM = %+v", hist)
 	}
 
@@ -468,4 +486,101 @@ func TestLendOfferFaultsAcrossPhases(t *testing.T) {
 	if !ok || rec3.LeaseID != d3["lease_id"] || !pidAlive(*rec3.PID) {
 		t.Fatal("a stale stop touched the next generation")
 	}
+}
+
+// treeSnapshot lists every path, mode, size, and mtime under dir.
+func treeSnapshot(t *testing.T, dir string) string {
+	t.Helper()
+	var b strings.Builder
+	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		fmt.Fprintf(&b, "%s %v %d %d;", strings.TrimPrefix(p, dir), info.Mode(), info.Size(), info.ModTime().UnixNano())
+		return nil
+	})
+	return b.String()
+}
+
+// TestLendOfferStopAndTerminateWhileActive witnesses spec §9.4 for the
+// active phase (stop right after the claim, before the Caller negotiated a
+// path, so also during Accept) and SIGTERM of an active worker: each ends
+// the lease, keeps the fence, and writes history.
+func TestLendOfferStopAndTerminateWhileActive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := newOfferSandbox(t)
+	for _, how := range []string{"stop_argv", "SIGTERM"} {
+		d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical"))
+		if _, err := claimOffer(t, ctx, d["claim_url"].(string), s.broker); err != nil {
+			t.Fatalf("%s: claim: %v", how, err)
+		}
+		rec, _ := s.lease(t, "USB-OFFER-1")
+		if rec.Lend == nil || rec.Lend.Phase != store.LendPhaseActive {
+			t.Fatalf("%s: lease = %+v", how, rec.Lend)
+		}
+		if how == "stop_argv" {
+			var argv []string
+			for _, a := range asSlice(t, d["stop_argv"])[1:] {
+				argv = append(argv, a.(string))
+			}
+			if c := s.run(t, nil, append([]string{"--json"}, argv...)...); c.code != 0 {
+				t.Fatalf("stop_argv while active: %s %s", c.stdout, c.stderr)
+			}
+		} else {
+			_ = syscall.Kill(*rec.PID, syscall.SIGTERM)
+		}
+		waitFor(t, 5*time.Second, func() bool { return !pidAlive(*rec.PID) })
+		if _, ok := s.lease(t, "USB-OFFER-1"); ok {
+			t.Fatalf("%s left the active lease", how)
+		}
+		if f, _ := store.ReadFence(s.stateDir, "USB-OFFER-1"); f != rec.Fence {
+			t.Fatalf("%s: fence = %d, want %d", how, f, rec.Fence)
+		}
+		waitFor(t, 3*time.Second, func() bool { h := historyOf(t, s); return len(h) > 0 && h[0].LeaseID == rec.LeaseID })
+		hist := historyOf(t, s)
+		if hist[0].CallerFP == "" {
+			t.Fatalf("%s: history = %+v", how, hist)
+		}
+	}
+}
+
+// TestLendOfferFailedStdoutLeavesNothing: when the launcher cannot write its
+// envelope (stdout closed), it exits non-zero and the worker rolls the
+// reservation back and exits, so a link nobody saw never stays claimable.
+func TestLendOfferFailedStdoutLeavesNothing(t *testing.T) {
+	s := newOfferSandbox(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close() // writes to w now fail with EPIPE
+	cmd := exec.Command(s.deviceSlot, "--json", "lend", "offer", "--platform", "android", "--kind", "physical")
+	cmd.Env = s.env(nil)
+	cmd.Stdout = w
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	runErr := cmd.Run()
+	_ = w.Close()
+	if runErr == nil {
+		t.Fatal("the launcher reported success with a closed stdout")
+	}
+	waitFor(t, 5*time.Second, func() bool { _, ok := s.lease(t, "USB-OFFER-1"); return !ok })
+	waitFor(t, 3*time.Second, func() bool { return len(historyOf(t, s)) > 0 })
+	hist := historyOf(t, s)
+	if hist[0].Cause != lend.CauseOfferUnserved || hist[0].Detail != "not_published" {
+		t.Fatalf("history = %+v", hist)
+	}
+	if out, _ := exec.Command("pgrep", "-f", s.stateDir).Output(); len(bytes.TrimSpace(out)) > 0 {
+		t.Fatalf("a worker outlived the failed publish: %s", out)
+	}
+}
+
+func historyOf(t *testing.T, s *offerSandbox) []lend.HistoryEntry {
+	t.Helper()
+	h, err := lend.ReadRecentHistory(s.stateDir, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
