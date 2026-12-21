@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -236,7 +237,46 @@ func (ls *localScreenSession) close(reason envelope.Code) {
 	})
 }
 
-func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []string) (*localScreenSession, screenServeInfo, error) {
+// signalContext catches SIGINT/SIGTERM before any lease acquisition so Ctrl-C
+// during startup or browser launch cleanly cancels in-flight work, runs
+// generation-specific rollback, and preserves the standard signal exit code.
+func signalContext() (ctx context.Context, exitCode func() (int, bool), stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, unix.SIGINT, unix.SIGTERM)
+	var code atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			if sig == unix.SIGINT {
+				code.Store(130)
+			} else {
+				code.Store(143)
+			}
+			cancel()
+		case <-done:
+		}
+	}()
+	stop = func() {
+		signal.Stop(sigCh)
+		close(done)
+		cancel()
+	}
+	exitCode = func() (int, bool) {
+		v := code.Load()
+		if v == 0 {
+			return 0, false
+		}
+		return int(v), true
+	}
+	return ctx, exitCode, stop
+}
+
+func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry.Input, verbPath []string) (*localScreenSession, screenServeInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sel, err := parseSlotSelectors(env, verbPath, in)
 	if err != nil {
 		return nil, screenServeInfo{}, err
@@ -275,7 +315,7 @@ func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []st
 		ttl = slot.DefaultTTL
 	}
 
-	leaseRes, err := mgr.Acquire(context.Background(), rt, slot.AcquireOptions{
+	leaseRes, err := mgr.Acquire(ctx, rt, slot.AcquireOptions{
 		Platform:     slot.PlatformAndroid,
 		Role:         sel.role,
 		Kind:         sel.kind,
@@ -320,6 +360,11 @@ func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []st
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		releaseLease(false)
+		return nil, screenServeInfo{}, err
+	}
+
 	dialer, err := upstreamDialerFor(env, rt)
 	if err != nil {
 		releaseLease(false)
@@ -349,7 +394,7 @@ func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []st
 		return nil, screenServeInfo{}, err
 	}
 
-	sess, err := screen.StartSession(context.Background(), screen.SessionConfig{
+	sess, err := screen.StartSession(ctx, screen.SessionConfig{
 		Bridge:   bridge,
 		StateDir: rt.StateDir,
 		Rights:   rights,
@@ -360,6 +405,14 @@ func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []st
 	if err != nil {
 		_ = bridge.Revoke(envelope.CodeLeaseExpired)
 		preserve := envelope.As(err).Code == envelope.CodeCleanupPending || bridge.CleanupPending()
+		releaseLease(preserve)
+		return nil, screenServeInfo{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		cleanErr := sess.Close()
+		_ = bridge.Revoke(envelope.CodeLeaseExpired)
+		preserve := (cleanErr != nil && envelope.As(cleanErr).Code == envelope.CodeCleanupPending) || bridge.CleanupPending()
 		releaseLease(preserve)
 		return nil, screenServeInfo{}, err
 	}
@@ -431,28 +484,30 @@ func startLocalScreenSession(env *registry.Env, in registry.Input, verbPath []st
 }
 
 func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, error) {
-	ls, info, err := startLocalScreenSession(env, in, []string{"screen", "serve"})
+	runCtx, sigExit, stopSig := signalContext()
+	defer stopSig()
+
+	ls, info, err := startLocalScreenSession(runCtx, env, in, []string{"screen", "serve"})
 	if err != nil {
+		if code, interrupted := sigExit(); interrupted {
+			return registry.Result{RawExit: &code}, nil
+		}
 		return registry.Result{}, err
 	}
 	if info.DryRun {
 		return ok(info)
 	}
+	defer ls.close(envelope.CodeLeaseExpired)
+
 	meta := envelope.MetaFor("screen.serve", env.Now(), true)
 	meta.TraceID = env.TraceID
 	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta}, textScreenServe)
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, unix.SIGINT, unix.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	exitCode := 0
 	select {
-	case sig := <-sigCh:
-		if sig == unix.SIGINT {
-			exitCode = 130
-		} else {
-			exitCode = 143
+	case <-runCtx.Done():
+		if code, ok := sigExit(); ok {
+			exitCode = code
 		}
 	case <-ls.sess.Done():
 	case <-ls.bridge.Done():

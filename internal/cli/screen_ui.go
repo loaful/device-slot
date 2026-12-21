@@ -4,11 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/registry"
@@ -188,12 +185,15 @@ func selfHostedScreenUILease(ls *localScreenSession) *screenUILease {
 	return lease
 }
 
-func openScreenUIURL(env *registry.Env, noOpen bool, launchURL string) (urlOut string, opened bool, warnings []string) {
+func openScreenUIURL(ctx context.Context, env *registry.Env, noOpen bool, launchURL string) (urlOut string, opened bool, warnings []string) {
 	if noOpen {
 		return launchURL, false, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	svc := servicesOf(env)
-	openCtx, openCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	openCtx, openCancel := context.WithTimeout(ctx, 15*time.Second)
 	var oerr error
 	if svc.mac == nil {
 		oerr = envelope.New(envelope.CodeCapabilityUnsupported, "opening a browser is supported only on macOS")
@@ -213,8 +213,14 @@ func openScreenUIURL(env *registry.Env, noOpen bool, launchURL string) (urlOut s
 
 func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) (registry.Result, error) {
 	noOpen := in.Bool("no-open")
-	ls, serveInfo, err := startLocalScreenSession(env, in, path)
+	runCtx, sigExit, stopSig := signalContext()
+	defer stopSig()
+
+	ls, serveInfo, err := startLocalScreenSession(runCtx, env, in, path)
 	if err != nil {
+		if code, interrupted := sigExit(); interrupted {
+			return registry.Result{RawExit: &code}, nil
+		}
 		return registry.Result{}, err
 	}
 	if serveInfo.DryRun {
@@ -246,7 +252,13 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 	if err != nil {
 		return registry.Result{}, err
 	}
-	urlOut, opened, warnings := openScreenUIURL(env, noOpen, launchURL)
+	urlOut, opened, warnings := openScreenUIURL(runCtx, env, noOpen, launchURL)
+	if code, interrupted := sigExit(); interrupted {
+		_ = srv.Close()
+		ls.close(envelope.CodeLeaseExpired)
+		return registry.Result{RawExit: &code}, nil
+	}
+
 	info := screenUIInfo{
 		Socket:     serveInfo.Socket,
 		Serial:     serveInfo.Serial,
@@ -264,21 +276,15 @@ func runScreenUISelfHosted(env *registry.Env, in registry.Input, path []string) 
 		Lease:      lease,
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, unix.SIGINT, unix.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	meta := envelope.MetaFor("screen.ui", env.Now(), true)
 	meta.TraceID = env.TraceID
 	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: warnings}, textScreenUI)
 
 	exitCode := 0
 	select {
-	case sig := <-sigCh:
-		if sig == unix.SIGINT {
-			exitCode = 130
-		} else {
-			exitCode = 143
+	case <-runCtx.Done():
+		if code, ok := sigExit(); ok {
+			exitCode = code
 		}
 	case <-ls.sess.Done():
 	case <-ls.bridge.Done():
@@ -335,11 +341,18 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	}
 	defer srv.Close()
 
+	runCtx, sigExit, stopSig := signalContext()
+	defer stopSig()
+
 	launchURL, err := srv.MintLaunchURL()
 	if err != nil {
 		return registry.Result{}, err
 	}
-	urlOut, opened, warnings := openScreenUIURL(env, noOpen, launchURL)
+	urlOut, opened, warnings := openScreenUIURL(runCtx, env, noOpen, launchURL)
+	if code, interrupted := sigExit(); interrupted {
+		_ = srv.Close()
+		return registry.Result{RawExit: &code}, nil
+	}
 	info := screenUIInfo{
 		Socket: sockPath,
 		Origin: srv.Origin(),
@@ -356,10 +369,6 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 		info.BootPhase = probeRes.BootPhase
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, unix.SIGINT, unix.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	meta := envelope.MetaFor("screen.ui", env.Now(), true)
 	meta.TraceID = env.TraceID
 	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: warnings}, textScreenUI)
@@ -369,11 +378,9 @@ func runScreenUI(env *registry.Env, in registry.Input) (registry.Result, error) 
 	exitCode := 0
 	for {
 		select {
-		case sig := <-sigCh:
-			if sig == unix.SIGINT {
-				exitCode = 130
-			} else {
-				exitCode = 143
+		case <-runCtx.Done():
+			if code, ok := sigExit(); ok {
+				exitCode = code
 			}
 		case <-ticker.C:
 			if _, serr := os.Stat(sockPath); serr == nil {

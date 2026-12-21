@@ -8,10 +8,12 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -475,5 +477,113 @@ func TestScreenUIOneCommandSerialPrefersLiveAttach(t *testing.T) {
 	}
 	if exitCode := ui.wait(t); exitCode != 0 {
 		t.Fatalf("attached screen ui exit=%d, want 0", exitCode)
+	}
+}
+
+type blockingOpenMac struct {
+	enteredPath string
+}
+
+func (b *blockingOpenMac) Run(ctx context.Context, tool string, args ...string) (MacToolResult, error) {
+	return MacToolResult{Exit: 1, Stderr: "unexpected tool"}, nil
+}
+
+func (b *blockingOpenMac) RunWithInput(ctx context.Context, stdin io.Reader, tool string, args ...string) (MacToolResult, error) {
+	_, _ = io.ReadAll(stdin)
+	if b.enteredPath != "" {
+		_ = os.WriteFile(b.enteredPath, []byte("entered\n"), 0o600)
+	}
+	<-ctx.Done()
+	return MacToolResult{}, ctx.Err()
+}
+
+// TestScreenUIOneCommandCtrlCDuringBrowserOpenReleasesLease exercises real
+// SIGINT delivery in a subprocess while one-command `screen ui --phone` is
+// blocked inside browser opening (after acquiring the local lease): the child
+// must roll back its lease cleanly and exit 130 instead of dying with an
+// orphaned lease on disk (review S4-1).
+func TestScreenUIOneCommandCtrlCDuringBrowserOpenReleasesLease(t *testing.T) {
+	if stateDir := os.Getenv("DEVICE_SLOT_TEST_SCREENUI_SIGINT_STATE"); stateDir != "" {
+		enteredPath := os.Getenv("DEVICE_SLOT_TEST_SCREENUI_SIGINT_MARKER")
+		fakeUp := startCLIFakeScreenUpstream(t, "emulator-5554")
+		envMap := map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir, "PATH": "/usr/bin:/bin"}
+		code := Execute(BuildFor(registry.DefaultProgram), Process{
+			Argv0:   "device-slot",
+			Args:    []string{"screen", "ui", "--phone", "--json"},
+			Getenv:  func(k string) string { return envMap[k] },
+			Home:    stateDir,
+			Cwd:     stateDir,
+			Streams: envelope.Streams{In: bytes.NewReader(nil), Out: io.Discard, Err: io.Discard},
+			ADB: fakeADBClient{devices: map[string]adb.DeviceInfo{
+				"emulator-5554": {Serial: "emulator-5554", State: "device", Props: map[string]string{"model": "Pixel_Phone"}},
+			}},
+			IOS:            fakeEmptyIOSClient{},
+			Proc:           proc.OS{},
+			Mac:            &blockingOpenMac{enteredPath: enteredPath},
+			UpstreamDialer: fakeUp.dialer(),
+		})
+		os.Exit(code)
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "ds-uisig-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	marker := filepath.Join(dir, "opener-entered")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestScreenUIOneCommandCtrlCDuringBrowserOpenReleasesLease$")
+	cmd.Env = append(
+		os.Environ(),
+		"DEVICE_SLOT_TEST_SCREENUI_SIGINT_STATE="+dir,
+		"DEVICE_SLOT_TEST_SCREENUI_SIGINT_MARKER="+marker,
+	)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("subprocess never reached browser opener (output=%q)", out.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Confirm the lease is live before interrupting.
+	if _, ok, err := store.ReadLeaseRaw(dir, "emulator-5554"); err != nil || !ok {
+		t.Fatalf("expected active lease before SIGINT: ok=%v err=%v", ok, err)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+	waitErr := cmd.Wait()
+	var exitErr *exec.ExitError
+	if waitErr == nil {
+		t.Fatalf("expected exit 130 on SIGINT, got exit 0 (output=%q)", out.String())
+	}
+	if !strings.Contains(waitErr.Error(), "exit status 130") {
+		if e, ok := waitErr.(*exec.ExitError); ok {
+			exitErr = e
+		}
+		t.Fatalf("expected clean exit 130 (not uncaught signal), got err=%v exitErr=%v (output=%q)", waitErr, exitErr, out.String())
+	}
+	if rec, ok, err := store.ReadLeaseRaw(dir, "emulator-5554"); err != nil || ok {
+		t.Fatalf("lease leaked after SIGINT during startup browser open: ok=%v rec=%+v err=%v", ok, rec, err)
 	}
 }

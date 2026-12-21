@@ -1079,10 +1079,82 @@ test(
       await sendBurst(3, 320, 480, portraitJpeg, 6);
       await page.waitForSelector('#screen-app[data-orientation="portrait"]');
 
+      // S4-3: Steady 30 fps MJPEG zero-frame-drop measurement over 60 consecutive realistic frames
+      // (2.0 s @ 33.3 ms cadence, alternating realistic bright-white & dark mobile frames, zero pixel readback).
+      const realisticJpegs = await page.evaluate(() => {
+        const make = (light: boolean) => {
+          const c = document.createElement("canvas");
+          c.width = 320;
+          c.height = 480;
+          const g = c.getContext("2d")!;
+          g.fillStyle = light ? "#f2f2f7" : "#0b0c10";
+          g.fillRect(0, 0, 320, 480);
+          g.fillStyle = light ? "#ffffff" : "#181a20";
+          g.fillRect(16, 64, 288, 120);
+          g.fillStyle = light ? "#111318" : "#f3f5f8";
+          g.font = "600 18px sans-serif";
+          g.fillText(light ? "Account & Security" : "Live Inspector", 28, 106);
+          g.fillStyle = "#0a84ff";
+          g.fillRect(28, 220, 264, 44);
+          return c.toDataURL("image/jpeg", 0.85).split(",")[1]!;
+        };
+        return [make(true), make(false)];
+      });
+      const steadyLightJpeg = new Uint8Array(Buffer.from(realisticJpegs[0]!, "base64"));
+      const steadyDarkJpeg = new Uint8Array(Buffer.from(realisticJpegs[1]!, "base64"));
+
+      // Let epoch 3's initial burst finish drawing before recording baseline counters.
+      await page.waitForTimeout(100);
+      const steadyBefore = await page.evaluate(() => window.__dsScreen!.getState());
+      const STEADY_FRAMES = 60;
+      const steadyStartMs = performance.now();
+      for (let i = 0; i < STEADY_FRAMES; i++) {
+        client.write(
+          encodeVideoRecord({
+            epoch: 3,
+            seq: seq++,
+            ptsUs: BigInt(Number(seq) * 33_333),
+            flags: FlagVideoKeyFrame,
+            captureAgeMs: 4,
+            annexb: i % 2 === 0 ? steadyLightJpeg : steadyDarkJpeg,
+          }),
+        );
+        const targetMs = steadyStartMs + (i + 1) * (1000 / 30);
+        const sleepMs = Math.max(0, targetMs - performance.now());
+        if (sleepMs > 0) await new Promise((r) => setTimeout(r, sleepMs));
+      }
+      await page.waitForFunction(
+        (wantDecoded) => (window.__dsScreen?.getState().decodedFrames ?? 0) >= wantDecoded,
+        steadyBefore.decodedFrames + STEADY_FRAMES,
+        { timeout: 5000 },
+      );
+      const steadyElapsedS = (performance.now() - steadyStartMs) / 1000;
       const st = await page.evaluate(() => window.__dsScreen!.getState());
+      const steadyDecoded = st.decodedFrames - steadyBefore.decodedFrames;
+      const steadyDropped = st.framesDropped - steadyBefore.framesDropped;
+      const steadyStale = st.mjpegStaleDropped - steadyBefore.mjpegStaleDropped;
+      const steadyClosed = st.mjpegBitmapsClosed - steadyBefore.mjpegBitmapsClosed;
+      console.log(
+        JSON.stringify({
+          e2e: "steady-30fps-mjpeg",
+          sent_frames: STEADY_FRAMES,
+          decoded_frames: steadyDecoded,
+          fps: Number((steadyDecoded / steadyElapsedS).toFixed(1)),
+          frames_dropped: steadyDropped,
+          stale_dropped: steadyStale,
+          bitmaps_closed: steadyClosed,
+          max_in_flight: st.mjpegMaxInFlight,
+          pixel_probes: st.pixelProbes,
+        }),
+      );
       assert.equal(st.rendererKind, "mjpeg-canvas");
+      assert.equal(st.pixelProbes, false, "30fps MJPEG playback must run with zero production pixel readback");
       assert.ok(st.mjpegMaxInFlight <= 1, `mjpegMaxInFlight ${st.mjpegMaxInFlight} > 1`);
-      assert.ok(st.decodedFrames >= 4, `expected >= 4 decoded MJPEG frames across epochs, got ${st.decodedFrames}`);
+      assert.equal(steadyDropped, 0, `expected 0 dropped MJPEG frames at steady 30fps, got ${steadyDropped}`);
+      assert.equal(steadyStale, 0, `expected 0 stale dropped MJPEG frames at steady 30fps, got ${steadyStale}`);
+      assert.equal(steadyDecoded, STEADY_FRAMES, `expected all ${STEADY_FRAMES} steady 30fps MJPEG frames decoded, got ${steadyDecoded}`);
+      assert.equal(steadyClosed, STEADY_FRAMES, `expected all ${STEADY_FRAMES} ImageBitmaps closed, got ${steadyClosed}`);
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "steady 30fps MJPEG");
 
       const cls = await readCLS(page, false);
       assert.equal(
