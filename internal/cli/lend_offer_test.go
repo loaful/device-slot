@@ -728,3 +728,35 @@ func assertNoClaimSecret(t *testing.T, stateDir, claimURL string, pid int, outpu
 		t.Fatalf("claim secret leaked into %v", f)
 	}
 }
+
+// TestLendOfferDryRunAgreesWithLive: --dry-run applies the same readiness
+// and capability checks as a live offer, so an iOS simulator with no
+// WebDriverAgent under the default interact rights is refused by both with
+// capability_unsupported and the `lend setup --ios` next action, and the
+// dry run reserves nothing.
+func TestLendOfferDryRunAgreesWithLive(t *testing.T) {
+	s := newOfferSandbox(t)
+	args := []string{"--json", "lend", "offer", "--platform", "ios", "--kind", "simulator"}
+	for _, dry := range []bool{true, false} {
+		a := args
+		if dry {
+			a = append(append([]string(nil), args...), "--dry-run")
+		}
+		c := s.run(t, nil, a...)
+		if c.code == 0 || !strings.Contains(c.stdout, `"code":"capability_unsupported"`) ||
+			!strings.Contains(c.stdout, `"next_action":"device-slot lend setup --ios"`) {
+			t.Fatalf("dry-run=%v: exit %d %s", dry, c.code, c.stdout)
+		}
+		if strings.Contains(c.stdout, offerSimUDID) {
+			t.Fatalf("dry-run=%v printed a raw UDID", dry)
+		}
+		if _, ok := s.lease(t, offerSimUDID); ok {
+			t.Fatalf("dry-run=%v left a lease", dry)
+		}
+	}
+	// The same device under info rights with no screen passes both checks.
+	d := offerData(t, s.run(t, nil, append(args, "--rights", "info", "--no-screen", "--dry-run")...))
+	if d["dry_run"] != true || d["platform"] != "ios" {
+		t.Fatalf("info dry run = %v", d)
+	}
+}

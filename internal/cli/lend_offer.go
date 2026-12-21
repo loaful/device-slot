@@ -233,7 +233,7 @@ func runLendOffer(env *registry.Env, in registry.Input) (registry.Result, error)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		d, err := lend.SelectOfferDevice(ctx, oc.WorkerConfig, pl.selector)
+		d, err := lend.PreviewOfferDevice(ctx, oc.WorkerConfig, pl.selector, pl.rights, pl.screen)
 		if err != nil {
 			return registry.Result{}, err
 		}

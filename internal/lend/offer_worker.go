@@ -462,6 +462,26 @@ func SelectOfferDevice(ctx context.Context, wc WorkerConfig, sel OfferSelector) 
 	return selectOfferDevice(devices, sel.Device)
 }
 
+// PreviewOfferDevice is `lend offer --dry-run`: the device SelectOfferDevice
+// picks, checked for readiness and for the rights' capabilities the way the
+// live reservation checks them, with nothing reserved, so a dry run and a
+// live offer refuse the same device with the same error.
+func PreviewOfferDevice(ctx context.Context, wc WorkerConfig, sel OfferSelector, rights Rights, requireScreen bool) (DeviceOption, error) {
+	d, err := SelectOfferDevice(ctx, wc, sel)
+	if err != nil {
+		return DeviceOption{}, err
+	}
+	plat := d.EffectivePlatform()
+	if _, err := verifyDeviceIdentity(&d, plat, d.EffectiveDeviceKind(), deviceIdentity{serial: d.Serial}); err != nil {
+		return DeviceOption{}, mapOfferReserveError(err)
+	}
+	wdaEligible := plat == tunnel.PlatformAndroid || d.WDAEligibility == hostcap.WDAEligible
+	if _, err := rights.CapabilitiesFor(plat, wdaEligible, requireScreen); err != nil {
+		return DeviceOption{}, mapOfferReserveError(err)
+	}
+	return d, nil
+}
+
 func selectOfferDevice(devices []DeviceOption, selector string) (DeviceOption, error) {
 	var matches []DeviceOption
 	for _, d := range devices {
