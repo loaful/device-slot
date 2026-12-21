@@ -80,8 +80,12 @@ test("tokens.css declares all spec §9.2 tokens with zero external URLs or em-da
     "--status-danger",
     "--font-sans",
     "--font-mono",
+    "--space-7",
     "--radius-outer",
     "--radius-inner",
+    "--radius-nested",
+    "--shadow-recess",
+    "--shadow-keycap",
     "--focus-ring",
     "--ease-out",
   ];

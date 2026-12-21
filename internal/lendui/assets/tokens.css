@@ -3,6 +3,7 @@
  * Synced into internal/screenui/assets/tokens.css, internal/lendui/assets/tokens.css,
  * and inlined into internal/broker/openpage.html by scripts/build-embed.mjs.
  *
+ * Visual system: Precision Hardware Bench (macOS Pro hardware monitor utility).
  * Dark palette is declared once on :root (used by OS dark mode and surfaces that
  * opt into forced darkroom mode via <html data-theme="dark">). Light palette is
  * declared once under @media (prefers-color-scheme: light) for non-darkroom roots.
@@ -10,60 +11,65 @@
 :root {
   color-scheme: light dark;
 
-  /* Surfaces (darkroom & dark neutral aluminum scale) */
+  /* Surfaces (calibrated darkroom & anodized space-black aluminum scale) */
   --surface-bg: #0b0c0e;
-  --surface-card: #15171c;
-  --surface-inset: #1d2027;
-  --surface-hover: #252932;
-  --surface-disabled: #181b21;
+  --surface-card: #14161b;
+  --surface-inset: #1b1e25;
+  --surface-keycap: #20242d;
+  --surface-hover: #282d38;
+  --surface-disabled: #16181e;
 
   /* Text hierarchy (WCAG AA >= 4.5:1 across bg, card, inset, and darkroom stage) */
-  --text-primary: #f3f4f6;
-  --text-secondary: #a2a8b4;
-  --text-muted: #858c99;
+  --text-primary: #f2f4f8;
+  --text-secondary: #a4acb9;
+  --text-muted: #8a93a3;
 
-  /* Borders (hairline seams) */
-  --border-hairline: rgba(255, 255, 255, 0.11);
+  /* Machined seams & bevel highlights */
+  --border-hairline: rgba(255, 255, 255, 0.10);
   --border-strong: rgba(255, 255, 255, 0.22);
+  --bevel-highlight: rgba(255, 255, 255, 0.07);
+  --bevel-recess: rgba(0, 0, 0, 0.42);
 
   /* Single accent */
   --accent: #0a84ff;
   --accent-fill: #0066cc;
   --accent-hover: #0071e3;
-  --accent-text: #58a6ff;
+  --accent-text: #5caeff;
   --accent-ink: #ffffff;
   --accent-surface: #10233a;
-  --accent-border: rgba(88, 166, 255, 0.34);
+  --accent-border: rgba(92, 174, 255, 0.34);
 
   /* Status colors (reserved for state only) */
   --status-ok: #30d158;
-  --status-ok-text: #30d158;
+  --status-ok-text: #34d860;
   --status-ok-ink: #0b0c0e;
-  --status-ok-surface: #11261a;
-  --status-ok-border: rgba(48, 209, 88, 0.30);
+  --status-ok-surface: #0f2418;
+  --status-ok-border: rgba(48, 209, 88, 0.32);
   --status-warn: #ffd60a;
   --status-warn-text: #ffd60a;
   --status-warn-ink: #0b0c0e;
-  --status-warn-surface: #29220a;
-  --status-warn-border: rgba(255, 214, 10, 0.30);
+  --status-warn-surface: #272009;
+  --status-warn-border: rgba(255, 214, 10, 0.32);
   --status-danger: #ff453a;
   --status-danger-fill: #cf222e;
   --status-danger-hover: #b31b26;
-  --status-danger-text: #ff6961;
+  --status-danger-text: #ff6b63;
   --status-danger-ink: #ffffff;
-  --status-danger-surface: #2c1416;
-  --status-danger-border: rgba(255, 105, 97, 0.32);
+  --status-danger-surface: #2b1315;
+  --status-danger-border: rgba(255, 107, 99, 0.34);
 
   /* Darkroom stage constants (always dark for screenui) */
   --stage-bg: #0b0c0e;
-  --stage-chrome: #16171b;
-  --stage-chrome-translucent: rgba(22, 23, 27, 0.84);
+  --stage-chrome: #13151a;
+  --stage-chrome-translucent: rgba(19, 21, 26, 0.86);
 
-  /* Elevation (subtle layered depth, no harsh outer borders) */
-  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 12px 32px -12px rgba(0, 0, 0, 0.55);
-  --shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.40);
+  /* Machined hardware elevation (specular rim + grounded depth, recessed bays, tactile keycaps) */
+  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 36px -14px rgba(0, 0, 0, 0.65);
+  --shadow-recess: inset 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-thumb: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.48);
 
-  /* Typography */
+  /* Typography (>= 12px floor across all three surfaces) */
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
   --text-xs: 0.75rem;
@@ -74,23 +80,25 @@
   --text-display: 2.25rem;
   --leading-tight: 1.2;
   --leading-heading: 1.28;
-  --leading-body: 1.55;
+  --leading-body: 1.5;
   --tracking-heading: -0.025em;
   --tracking-label: 0.04em;
 
-  /* 4 px spacing grid */
+  /* Complete 4 px spacing grid */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
+  --space-7: 28px;
   --space-8: 32px;
 
-  /* Concentric radii (outer 16 = inner 10 + 6 padding) */
+  /* Concentric radii (outer 16 = inner 10 + 6 pad; inner 10 = nested 6 + 4 pad) */
   --radius-outer: 16px;
   --radius-inner: 10px;
   --radius-control: 8px;
+  --radius-nested: 6px;
   --radius-pill: 999px;
 
   /* Focus ring */
@@ -112,47 +120,52 @@
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
-    --surface-bg: #f5f6f8;
-    --surface-card: #ffffff;
-    --surface-inset: #eef0f4;
-    --surface-hover: #e6e9ef;
-    --surface-disabled: #f0f2f5;
+    --surface-bg: #ebedf1;
+    --surface-card: #fcfcfd;
+    --surface-inset: #e4e7ee;
+    --surface-keycap: #f4f5f8;
+    --surface-hover: #dce0e9;
+    --surface-disabled: #e9ecf1;
 
-    --text-primary: #111318;
-    --text-secondary: #4a505c;
-    --text-muted: #626a78;
+    --text-primary: #101318;
+    --text-secondary: #434956;
+    --text-muted: #565e6d;
 
-    --border-hairline: rgba(17, 19, 24, 0.10);
-    --border-strong: rgba(17, 19, 24, 0.22);
+    --border-hairline: rgba(16, 19, 24, 0.10);
+    --border-strong: rgba(16, 19, 24, 0.22);
+    --bevel-highlight: rgba(255, 255, 255, 0.88);
+    --bevel-recess: rgba(16, 19, 24, 0.08);
 
     --accent: #0071e3;
-    --accent-fill: #0071e3;
-    --accent-hover: #005ec4;
-    --accent-text: #0066cc;
+    --accent-fill: #006ad4;
+    --accent-hover: #005bb8;
+    --accent-text: #005fc2;
     --accent-ink: #ffffff;
-    --accent-surface: #eaf3ff;
+    --accent-surface: #e6f0fc;
     --accent-border: rgba(0, 113, 227, 0.28);
 
     --status-ok: #1a7f37;
     --status-ok-text: #146c2e;
     --status-ok-ink: #ffffff;
-    --status-ok-surface: #eaf6ee;
-    --status-ok-border: rgba(26, 127, 55, 0.24);
+    --status-ok-surface: #e4f4e9;
+    --status-ok-border: rgba(26, 127, 55, 0.26);
     --status-warn: #9a6700;
-    --status-warn-text: #855800;
+    --status-warn-text: #7d5200;
     --status-warn-ink: #ffffff;
-    --status-warn-surface: #fdf6e7;
-    --status-warn-border: rgba(154, 103, 0, 0.26);
+    --status-warn-surface: #fcf2dc;
+    --status-warn-border: rgba(154, 103, 0, 0.28);
     --status-danger: #cf222e;
-    --status-danger-fill: #cf222e;
-    --status-danger-hover: #b31b26;
-    --status-danger-text: #b91c1c;
+    --status-danger-fill: #c81e2a;
+    --status-danger-hover: #a81722;
+    --status-danger-text: #b41925;
     --status-danger-ink: #ffffff;
-    --status-danger-surface: #fef2f2;
-    --status-danger-border: rgba(207, 34, 46, 0.24);
+    --status-danger-surface: #fdeced;
+    --status-danger-border: rgba(207, 34, 46, 0.26);
 
-    --shadow-card: 0 0 0 1px rgba(17, 19, 24, 0.06), 0 1px 2px rgba(17, 19, 24, 0.04), 0 12px 32px -12px rgba(17, 19, 24, 0.08);
-    --shadow-thumb: 0 1px 2px rgba(17, 19, 24, 0.10);
+    --shadow-card: 0 0 0 1px rgba(16, 19, 24, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(16, 19, 24, 0.06), 0 14px 32px -14px rgba(16, 19, 24, 0.14);
+    --shadow-recess: inset 0 1px 2px rgba(16, 19, 24, 0.09), inset 0 0 0 1px rgba(16, 19, 24, 0.06);
+    --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 1px 2px rgba(16, 19, 24, 0.08);
+    --shadow-thumb: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 3px rgba(16, 19, 24, 0.14);
   }
 }
 
@@ -171,8 +184,8 @@
 
 @media (prefers-color-scheme: light) and (prefers-contrast: more) {
   :root:not([data-theme="dark"]) {
-    --border-hairline: rgba(17, 19, 24, 0.28);
-    --border-strong: rgba(17, 19, 24, 0.48);
+    --border-hairline: rgba(16, 19, 24, 0.28);
+    --border-strong: rgba(16, 19, 24, 0.48);
   }
 }
 

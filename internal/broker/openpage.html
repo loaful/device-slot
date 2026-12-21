@@ -12,6 +12,7 @@
  * Synced into internal/screenui/assets/tokens.css, internal/lendui/assets/tokens.css,
  * and inlined into internal/broker/openpage.html by scripts/build-embed.mjs.
  *
+ * Visual system: Precision Hardware Bench (macOS Pro hardware monitor utility).
  * Dark palette is declared once on :root (used by OS dark mode and surfaces that
  * opt into forced darkroom mode via <html data-theme="dark">). Light palette is
  * declared once under @media (prefers-color-scheme: light) for non-darkroom roots.
@@ -19,60 +20,65 @@
 :root {
   color-scheme: light dark;
 
-  /* Surfaces (darkroom & dark neutral aluminum scale) */
+  /* Surfaces (calibrated darkroom & anodized space-black aluminum scale) */
   --surface-bg: #0b0c0e;
-  --surface-card: #15171c;
-  --surface-inset: #1d2027;
-  --surface-hover: #252932;
-  --surface-disabled: #181b21;
+  --surface-card: #14161b;
+  --surface-inset: #1b1e25;
+  --surface-keycap: #20242d;
+  --surface-hover: #282d38;
+  --surface-disabled: #16181e;
 
   /* Text hierarchy (WCAG AA >= 4.5:1 across bg, card, inset, and darkroom stage) */
-  --text-primary: #f3f4f6;
-  --text-secondary: #a2a8b4;
-  --text-muted: #858c99;
+  --text-primary: #f2f4f8;
+  --text-secondary: #a4acb9;
+  --text-muted: #8a93a3;
 
-  /* Borders (hairline seams) */
-  --border-hairline: rgba(255, 255, 255, 0.11);
+  /* Machined seams & bevel highlights */
+  --border-hairline: rgba(255, 255, 255, 0.10);
   --border-strong: rgba(255, 255, 255, 0.22);
+  --bevel-highlight: rgba(255, 255, 255, 0.07);
+  --bevel-recess: rgba(0, 0, 0, 0.42);
 
   /* Single accent */
   --accent: #0a84ff;
   --accent-fill: #0066cc;
   --accent-hover: #0071e3;
-  --accent-text: #58a6ff;
+  --accent-text: #5caeff;
   --accent-ink: #ffffff;
   --accent-surface: #10233a;
-  --accent-border: rgba(88, 166, 255, 0.34);
+  --accent-border: rgba(92, 174, 255, 0.34);
 
   /* Status colors (reserved for state only) */
   --status-ok: #30d158;
-  --status-ok-text: #30d158;
+  --status-ok-text: #34d860;
   --status-ok-ink: #0b0c0e;
-  --status-ok-surface: #11261a;
-  --status-ok-border: rgba(48, 209, 88, 0.30);
+  --status-ok-surface: #0f2418;
+  --status-ok-border: rgba(48, 209, 88, 0.32);
   --status-warn: #ffd60a;
   --status-warn-text: #ffd60a;
   --status-warn-ink: #0b0c0e;
-  --status-warn-surface: #29220a;
-  --status-warn-border: rgba(255, 214, 10, 0.30);
+  --status-warn-surface: #272009;
+  --status-warn-border: rgba(255, 214, 10, 0.32);
   --status-danger: #ff453a;
   --status-danger-fill: #cf222e;
   --status-danger-hover: #b31b26;
-  --status-danger-text: #ff6961;
+  --status-danger-text: #ff6b63;
   --status-danger-ink: #ffffff;
-  --status-danger-surface: #2c1416;
-  --status-danger-border: rgba(255, 105, 97, 0.32);
+  --status-danger-surface: #2b1315;
+  --status-danger-border: rgba(255, 107, 99, 0.34);
 
   /* Darkroom stage constants (always dark for screenui) */
   --stage-bg: #0b0c0e;
-  --stage-chrome: #16171b;
-  --stage-chrome-translucent: rgba(22, 23, 27, 0.84);
+  --stage-chrome: #13151a;
+  --stage-chrome-translucent: rgba(19, 21, 26, 0.86);
 
-  /* Elevation (subtle layered depth, no harsh outer borders) */
-  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 12px 32px -12px rgba(0, 0, 0, 0.55);
-  --shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.40);
+  /* Machined hardware elevation (specular rim + grounded depth, recessed bays, tactile keycaps) */
+  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 36px -14px rgba(0, 0, 0, 0.65);
+  --shadow-recess: inset 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-thumb: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.48);
 
-  /* Typography */
+  /* Typography (>= 12px floor across all three surfaces) */
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
   --text-xs: 0.75rem;
@@ -83,23 +89,25 @@
   --text-display: 2.25rem;
   --leading-tight: 1.2;
   --leading-heading: 1.28;
-  --leading-body: 1.55;
+  --leading-body: 1.5;
   --tracking-heading: -0.025em;
   --tracking-label: 0.04em;
 
-  /* 4 px spacing grid */
+  /* Complete 4 px spacing grid */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
+  --space-7: 28px;
   --space-8: 32px;
 
-  /* Concentric radii (outer 16 = inner 10 + 6 padding) */
+  /* Concentric radii (outer 16 = inner 10 + 6 pad; inner 10 = nested 6 + 4 pad) */
   --radius-outer: 16px;
   --radius-inner: 10px;
   --radius-control: 8px;
+  --radius-nested: 6px;
   --radius-pill: 999px;
 
   /* Focus ring */
@@ -121,47 +129,52 @@
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
-    --surface-bg: #f5f6f8;
-    --surface-card: #ffffff;
-    --surface-inset: #eef0f4;
-    --surface-hover: #e6e9ef;
-    --surface-disabled: #f0f2f5;
+    --surface-bg: #ebedf1;
+    --surface-card: #fcfcfd;
+    --surface-inset: #e4e7ee;
+    --surface-keycap: #f4f5f8;
+    --surface-hover: #dce0e9;
+    --surface-disabled: #e9ecf1;
 
-    --text-primary: #111318;
-    --text-secondary: #4a505c;
-    --text-muted: #626a78;
+    --text-primary: #101318;
+    --text-secondary: #434956;
+    --text-muted: #565e6d;
 
-    --border-hairline: rgba(17, 19, 24, 0.10);
-    --border-strong: rgba(17, 19, 24, 0.22);
+    --border-hairline: rgba(16, 19, 24, 0.10);
+    --border-strong: rgba(16, 19, 24, 0.22);
+    --bevel-highlight: rgba(255, 255, 255, 0.88);
+    --bevel-recess: rgba(16, 19, 24, 0.08);
 
     --accent: #0071e3;
-    --accent-fill: #0071e3;
-    --accent-hover: #005ec4;
-    --accent-text: #0066cc;
+    --accent-fill: #006ad4;
+    --accent-hover: #005bb8;
+    --accent-text: #005fc2;
     --accent-ink: #ffffff;
-    --accent-surface: #eaf3ff;
+    --accent-surface: #e6f0fc;
     --accent-border: rgba(0, 113, 227, 0.28);
 
     --status-ok: #1a7f37;
     --status-ok-text: #146c2e;
     --status-ok-ink: #ffffff;
-    --status-ok-surface: #eaf6ee;
-    --status-ok-border: rgba(26, 127, 55, 0.24);
+    --status-ok-surface: #e4f4e9;
+    --status-ok-border: rgba(26, 127, 55, 0.26);
     --status-warn: #9a6700;
-    --status-warn-text: #855800;
+    --status-warn-text: #7d5200;
     --status-warn-ink: #ffffff;
-    --status-warn-surface: #fdf6e7;
-    --status-warn-border: rgba(154, 103, 0, 0.26);
+    --status-warn-surface: #fcf2dc;
+    --status-warn-border: rgba(154, 103, 0, 0.28);
     --status-danger: #cf222e;
-    --status-danger-fill: #cf222e;
-    --status-danger-hover: #b31b26;
-    --status-danger-text: #b91c1c;
+    --status-danger-fill: #c81e2a;
+    --status-danger-hover: #a81722;
+    --status-danger-text: #b41925;
     --status-danger-ink: #ffffff;
-    --status-danger-surface: #fef2f2;
-    --status-danger-border: rgba(207, 34, 46, 0.24);
+    --status-danger-surface: #fdeced;
+    --status-danger-border: rgba(207, 34, 46, 0.26);
 
-    --shadow-card: 0 0 0 1px rgba(17, 19, 24, 0.06), 0 1px 2px rgba(17, 19, 24, 0.04), 0 12px 32px -12px rgba(17, 19, 24, 0.08);
-    --shadow-thumb: 0 1px 2px rgba(17, 19, 24, 0.10);
+    --shadow-card: 0 0 0 1px rgba(16, 19, 24, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(16, 19, 24, 0.06), 0 14px 32px -14px rgba(16, 19, 24, 0.14);
+    --shadow-recess: inset 0 1px 2px rgba(16, 19, 24, 0.09), inset 0 0 0 1px rgba(16, 19, 24, 0.06);
+    --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 1px 2px rgba(16, 19, 24, 0.08);
+    --shadow-thumb: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 3px rgba(16, 19, 24, 0.14);
   }
 }
 
@@ -180,8 +193,8 @@
 
 @media (prefers-color-scheme: light) and (prefers-contrast: more) {
   :root:not([data-theme="dark"]) {
-    --border-hairline: rgba(17, 19, 24, 0.28);
-    --border-strong: rgba(17, 19, 24, 0.48);
+    --border-hairline: rgba(16, 19, 24, 0.28);
+    --border-strong: rgba(16, 19, 24, 0.48);
   }
 }
 
@@ -203,12 +216,12 @@ textarea {
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:var(--surface-bg);color:var(--text-primary);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
 body{min-height:100dvh;display:flex;flex-direction:column;font-family:var(--font-sans);font-size:var(--text-body);line-height:var(--leading-body);text-rendering:optimizeLegibility;padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
-.topbar{position:relative;padding-top:env(safe-area-inset-top,0px)}
-.topbar-inner{max-width:38rem;margin-inline:auto;padding:var(--space-5) var(--space-6) var(--space-2);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-3)}
+.topbar{position:relative;background:var(--surface-card);border-bottom:1px solid var(--border-hairline);padding-top:env(safe-area-inset-top,0px)}
+.topbar-inner{max-width:40rem;margin-inline:auto;padding:var(--space-2) var(--space-6);min-height:52px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-3)}
 .brand{display:inline-flex;align-items:center;gap:var(--space-2);color:var(--text-primary);min-width:0}
 .brand-mark{flex-shrink:0;color:var(--text-primary)}
 h1{margin:0;font-size:0.9375rem;font-weight:600;letter-spacing:var(--tracking-heading);line-height:var(--leading-tight);color:var(--text-primary);text-wrap:balance}
-.lang-switch{position:relative;isolation:isolate;display:inline-grid;grid-template-columns:1fr 1fr;padding:3px;border-radius:var(--radius-inner);background:var(--surface-inset);border:1px solid var(--border-hairline);flex-shrink:0}
+.lang-switch{position:relative;isolation:isolate;display:inline-grid;grid-template-columns:1fr 1fr;padding:3px;border-radius:var(--radius-inner);background:var(--surface-inset);box-shadow:var(--shadow-recess);flex-shrink:0}
 .lang-thumb{position:absolute;z-index:0;top:3px;left:3px;width:calc(50% - 3px);height:calc(100% - 6px);border-radius:calc(var(--radius-inner) - 3px);background:var(--surface-card);box-shadow:var(--shadow-thumb);transform:translateX(0);transition:transform var(--dur-toast) var(--ease-out);pointer-events:none}
 .lang-switch.is-en .lang-thumb{transform:translateX(100%)}
 .lang-btn{position:relative;z-index:1;min-width:max(3rem,var(--target-min));min-height:var(--target-min);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;line-height:1.2;padding:var(--space-1) var(--space-3);border:0;border-radius:calc(var(--radius-inner) - 3px);background:transparent;color:var(--text-muted);cursor:pointer;transition:opacity var(--dur-press) var(--ease-out)}
@@ -217,48 +230,50 @@ h1{margin:0;font-size:0.9375rem;font-weight:600;letter-spacing:var(--tracking-he
 .progress-track{position:fixed;inset-inline:0;top:0;height:2px;background:transparent;overflow:hidden;z-index:10}
 .progress-bar{position:absolute;top:0;left:0;height:100%;width:32%;background:var(--accent);border-radius:var(--radius-pill);animation:sweep 1.3s var(--ease-out) infinite}
 @keyframes sweep{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
-.shell{max-width:38rem;width:100%;margin-inline:auto;padding:clamp(var(--space-4),5vh,var(--space-7)) var(--space-6) var(--space-8);flex:1;display:flex;flex-direction:column;justify-content:flex-start}
-.panel{background:var(--surface-card);border-radius:var(--radius-outer);box-shadow:var(--shadow-card);padding:var(--space-6);min-height:49rem;animation:enter var(--dur-toast) var(--ease-out) both}
+.shell{max-width:40rem;width:100%;margin-inline:auto;padding:clamp(var(--space-5),6vh,var(--space-7)) var(--space-6) var(--space-8);flex:1;display:flex;flex-direction:column;justify-content:flex-start}
+.panel{background:var(--surface-card);border-radius:var(--radius-outer);box-shadow:var(--shadow-card);padding:var(--space-6);min-height:30.75rem;display:flex;flex-direction:column;animation:enter var(--dur-toast) var(--ease-out) both}
 @keyframes enter{from{opacity:0}to{opacity:1}}
-.gate-emblem{width:40px;height:40px;border-radius:var(--radius-inner);background:var(--surface-inset);color:var(--text-primary);display:inline-flex;align-items:center;justify-content:center;margin-block-end:var(--space-4)}
-.panel-error .gate-emblem{background:var(--status-danger-surface);color:var(--status-danger-text)}
-.heading-row{position:relative;display:flex;align-items:flex-start;min-height:3.75rem;padding-inline-end:1.75rem;margin-block:0 var(--space-2)}
-h2{margin:0;font-size:1.375rem;font-weight:600;letter-spacing:var(--tracking-heading);line-height:var(--leading-heading);color:var(--text-primary);text-wrap:balance}
+.panel-head{display:flex;align-items:center;gap:var(--space-3);margin-block-end:var(--space-3)}
+.gate-emblem{width:38px;height:38px;flex-shrink:0;border-radius:var(--radius-inner);background:var(--surface-inset);box-shadow:var(--shadow-recess);color:var(--text-primary);display:inline-flex;align-items:center;justify-content:center}
+.panel-error .gate-emblem{background:var(--status-danger-surface);color:var(--status-danger-text);box-shadow:inset 0 0 0 1px var(--status-danger-border)}
+.heading-row{position:relative;flex:1 1 auto;min-width:0;display:flex;align-items:center;min-height:2.375rem;padding-inline-end:1.75rem}
+h2{margin:0;font-size:var(--text-heading);font-weight:600;letter-spacing:var(--tracking-heading);line-height:var(--leading-heading);color:var(--text-primary);text-wrap:balance}
 .panel.is-opened h2{color:var(--accent-text)}
 .panel-error h2{color:var(--status-danger-text)}
-.spinner{position:absolute;inset-inline-end:0;top:0.375rem;width:1rem;height:1rem;border-radius:var(--radius-pill);border:2px solid var(--border-hairline);border-top-color:var(--accent);animation:spin .72s linear infinite}
+.spinner{position:absolute;inset-inline-end:0;top:50%;margin-top:-0.5rem;width:1rem;height:1rem;border-radius:var(--radius-pill);border:2px solid var(--border-hairline);border-top-color:var(--accent);animation:spin .72s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-p{margin:0;max-width:60ch;text-wrap:pretty}
-.lead{color:var(--text-secondary);font-size:var(--text-sm);min-height:5.5rem;margin-block-end:var(--space-4)}
-.roles{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:14.25rem;border-radius:var(--radius-inner);border:1px solid var(--border-hairline);overflow:hidden;margin-block-end:var(--space-5)}
-.role-card{padding:var(--space-4);min-width:0;background:var(--surface-bg)}
+p{margin:0;max-width:62ch;text-wrap:pretty}
+.lead{color:var(--text-secondary);font-size:var(--text-sm);line-height:1.5;min-height:2.5rem;margin-block-end:var(--space-4)}
+.roles{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:7.5rem;border-radius:var(--radius-inner);box-shadow:var(--shadow-recess);background:var(--surface-inset);overflow:hidden;margin-block-end:var(--space-5)}
+.role-card{padding:var(--space-4);min-width:0;background:transparent;display:flex;flex-direction:column;gap:var(--space-2)}
 .role-card.role-owner{background:var(--accent-surface);border-inline-end:1px solid var(--border-hairline)}
-.role-head{display:flex;align-items:center;gap:var(--space-2);margin-block-end:var(--space-1)}
-.role-dot{width:7px;height:7px;border-radius:var(--radius-pill);flex-shrink:0;background:var(--text-muted)}
-.role-card.role-owner .role-dot{background:var(--accent)}
+.role-head{display:flex;align-items:center;gap:var(--space-2)}
+.role-icon{flex-shrink:0;color:var(--text-muted)}
+.role-card.role-owner .role-icon{color:var(--accent-text)}
 .role-title{margin:0;font-size:var(--text-sm);font-weight:600;line-height:1.35;color:var(--text-primary)}
 .role-desc{font-size:var(--text-xs);line-height:1.55;color:var(--text-secondary)}
-.cta-row{display:flex;align-items:stretch;min-height:3.5rem;margin-block-end:var(--space-5)}
-.btn{width:100%;display:inline-flex;align-items:center;justify-content:center;gap:var(--space-2);min-height:max(3rem,var(--target-min));padding:var(--space-2) var(--space-4);border-radius:var(--radius-inner);background:var(--accent-fill);color:var(--accent-ink);font-family:var(--font-sans);font-size:var(--text-body);font-weight:600;line-height:1.25;border:1px solid transparent;cursor:pointer;transition:transform var(--dur-press) var(--ease-out),opacity var(--dur-press) var(--ease-out)}
-.btn:active:not(:disabled){transform:scale(.98)}
-.btn.btn-secondary{background:var(--surface-inset);color:var(--text-primary);border-color:var(--border-strong)}
-.btn.is-disabled,.btn:disabled{background:var(--surface-disabled);color:var(--text-secondary);border-color:var(--border-hairline);cursor:not-allowed;pointer-events:none}
+.cta-row{display:flex;align-items:stretch;min-height:3rem;margin-block-end:var(--space-5)}
+.btn{width:100%;display:inline-flex;align-items:center;justify-content:center;gap:var(--space-2);min-height:max(2.875rem,var(--target-min));padding:var(--space-2) var(--space-4);border-radius:var(--radius-inner);background:var(--accent-fill);color:var(--accent-ink);box-shadow:inset 0 1px 0 rgba(255,255,255,0.18),0 1px 2px rgba(0,0,0,0.18);font-family:var(--font-sans);font-size:var(--text-body);font-weight:600;line-height:1.3;text-align:center;border:1px solid transparent;cursor:pointer;transition:transform var(--dur-press) var(--ease-out),opacity var(--dur-press) var(--ease-out)}
+.btn-icon{flex-shrink:0}
+.btn:active:not(:disabled){transform:scale(.985)}
+.btn.btn-secondary{background:var(--surface-keycap);color:var(--text-primary);border-color:var(--border-strong);box-shadow:var(--shadow-keycap)}
+.btn.is-disabled,.btn:disabled{background:var(--surface-disabled);color:var(--text-secondary);border-color:var(--border-hairline);box-shadow:none;cursor:not-allowed;pointer-events:none}
 .divider{height:1px;background:var(--border-hairline);margin-block:0 var(--space-4)}
-.hint{color:var(--text-muted);font-size:var(--text-xs);line-height:1.6;min-height:10rem;display:flex;flex-direction:column;gap:var(--space-3)}
-.cmd-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2);padding:var(--space-1) var(--space-1) var(--space-1) var(--space-3);border-radius:var(--radius-inner);background:var(--surface-inset);border:1px solid var(--border-hairline)}
+.hint{color:var(--text-muted);font-size:var(--text-xs);line-height:1.55;min-height:6.5rem;display:flex;flex-direction:column;gap:var(--space-3)}
+.cmd-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2);padding:var(--space-1) var(--space-1) var(--space-1) var(--space-3);border-radius:var(--radius-inner);background:var(--surface-inset);box-shadow:var(--shadow-recess)}
 .cmd-code{display:inline-flex;align-items:center;gap:var(--space-2);max-width:100%;min-width:0;overflow-x:auto;font-family:var(--font-mono);font-size:var(--text-xs);color:var(--text-primary);white-space:nowrap}
 .cmd-prompt{color:var(--text-muted);user-select:none}
-.btn-copy{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;min-width:min(6.25rem,100%);min-height:var(--target-min);padding:var(--space-1) var(--space-3);border-radius:var(--radius-control);background:var(--surface-card);color:var(--text-primary);border:1px solid var(--border-hairline);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;cursor:pointer;transition:transform var(--dur-press) var(--ease-out),opacity var(--dur-press) var(--ease-out)}
+.btn-copy{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:min(6.75rem,100%);min-height:var(--target-min);padding:var(--space-1) var(--space-3);border-radius:var(--radius-nested);background:var(--surface-card);color:var(--text-primary);border:1px solid var(--border-hairline);box-shadow:var(--shadow-keycap);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;cursor:pointer;transition:transform var(--dur-press) var(--ease-out),opacity var(--dur-press) var(--ease-out)}
 .btn-copy:active{transform:scale(.98)}
 .hint-notes{display:flex;flex-direction:column;gap:var(--space-1)}
-.hint-line{display:block;min-height:2.5rem}
-.inline-code{font-family:var(--font-mono);font-size:var(--text-xs);padding:1px 6px;margin-inline:4px;border-radius:6px;background:var(--surface-inset);color:var(--text-primary);max-width:100%;overflow-wrap:anywhere}
-.err-copy{color:var(--text-secondary);font-size:var(--text-sm);margin-block-start:var(--space-2)}
+.hint-line{display:block;min-height:1.4rem}
+.inline-code{font-family:var(--font-mono);font-size:var(--text-xs);padding:1px 6px;margin-inline:3px;border-radius:var(--radius-nested);background:var(--surface-inset);color:var(--text-primary);max-width:100%;overflow-wrap:anywhere}
+.err-copy{color:var(--text-secondary);font-size:var(--text-sm);line-height:1.55;margin-block-start:var(--space-2)}
 [hidden]{display:none!important}
 @media (hover:hover) and (pointer:fine){.lang-btn:hover{color:var(--text-primary)}.btn:hover:not(:disabled){background:var(--accent-hover)}.btn.btn-secondary:hover:not(:disabled){background:var(--surface-hover)}.btn-copy:hover{background:var(--surface-hover);border-color:var(--border-strong)}}
 @media (prefers-reduced-motion:reduce){.panel,.spinner,.progress-bar{animation:none}.spinner{border-color:var(--accent);opacity:.85}.progress-bar{width:100%;opacity:.55}.lang-thumb,.lang-btn,.btn,.btn-copy{transition:opacity 0ms linear}.btn:active,.btn-copy:active{transform:none}}
-@media (max-width:600px){.topbar-inner{padding:var(--space-4) var(--space-4) var(--space-2)}.shell{padding:var(--space-3) var(--space-4) var(--space-6);justify-content:flex-start}.panel{padding:var(--space-5);min-height:64.5rem}.heading-row{min-height:4rem}.lead{min-height:8.5rem}.roles{grid-template-columns:minmax(0,1fr);min-height:22rem}.role-card.role-owner{border-inline-end:0;border-bottom:1px solid var(--border-hairline)}.cta-row{min-height:4rem}.hint{min-height:14.5rem}.hint-line{min-height:4.5rem}}
-@media (max-width:360px){.panel{min-height:calc(77rem + 5.25 * max(0px, 20rem - 100vw))}.heading-row{min-height:calc(5.5rem + 0.55 * max(0px, 20rem - 100vw))}.lead{min-height:calc(11.25rem + 1.05 * max(0px, 20rem - 100vw))}.roles{min-height:calc(27.5rem + 2.1 * max(0px, 20rem - 100vw))}.cta-row{min-height:calc(4.5rem + 0.55 * max(0px, 20rem - 100vw))}.hint{min-height:calc(17rem + 1.35 * max(0px, 20rem - 100vw))}.hint-line{min-height:calc(5.75rem + 0.55 * max(0px, 20rem - 100vw))}}
+@media (max-width:600px){.topbar-inner{padding:var(--space-2) var(--space-4)}.shell{padding:var(--space-4) var(--space-4) var(--space-6);justify-content:flex-start}.panel{padding:var(--space-5);min-height:43rem}.heading-row{min-height:3.25rem}.lead{min-height:2.75rem}.roles{grid-template-columns:minmax(0,1fr);min-height:14.5rem}.role-card.role-owner{border-inline-end:0;border-bottom:1px solid var(--border-hairline)}.cta-row{min-height:3.75rem}.btn{font-size:0.875rem;padding:var(--space-2) var(--space-3)}.hint{min-height:10.5rem}.hint-line{min-height:2.5rem}}
+@media (max-width:360px){.panel{min-height:calc(50.5rem + 1.55 * max(0px, 20rem - 100vw))}.heading-row{min-height:calc(3.35rem + 0.5 * max(0px, 20rem - 100vw))}.lead{min-height:calc(3.85rem + 0.4 * max(0px, 20rem - 100vw))}.roles{min-height:calc(14.5rem + 0.48 * max(0px, 20rem - 100vw))}.cta-row{min-height:calc(4.75rem + 0.22 * max(0px, 20rem - 100vw))}.hint{min-height:calc(12.75rem + 0.35 * max(0px, 20rem - 100vw))}.hint-line{min-height:calc(3.65rem + 0.28 * max(0px, 20rem - 100vw))}}
 </style>
 </head>
 <body>
@@ -278,25 +293,27 @@ p{margin:0;max-width:60ch;text-wrap:pretty}
 </header>
 <main class="shell">
 <section id="ready" class="panel" hidden>
+<div class="panel-head">
 <div class="gate-emblem" aria-hidden="true">
-<svg width="20" height="20" viewBox="0 0 20 20" fill="none"><rect x="5.5" y="2.5" width="9" height="15" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M9 14.5h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+<svg width="20" height="20" viewBox="0 0 20 20" fill="none"><rect x="5.5" y="2.5" width="9" height="15" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M8.75 14.75h2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
 </div>
 <div id="status-row" class="heading-row" role="status" aria-live="polite" aria-busy="false">
 <h2 id="status-text">device-slot 设备借用邀请</h2>
 <span id="spinner" class="spinner" aria-hidden="true" hidden></span>
 </div>
-<p id="lead-text" class="lead">打开此页面不会自动拉起应用，也不会消耗邀请。请先确认你的角色，再决定是否点击下方按钮。</p>
+</div>
+<p id="lead-text" class="lead">此页面仅用于唤起本机应用，访问本身不会消耗邀请或授予权限。</p>
 <div class="roles" id="roles">
 <div class="role-card role-owner">
-<div class="role-head"><span class="role-dot" aria-hidden="true"></span><h3 id="role-owner-title" class="role-title">设备持有人</h3></div>
-<p id="role-owner-desc" class="role-desc">如果你的 Mac 连接着要借出的 Android 或 iOS 设备（含模拟器），且你预期收到此邀请，请点击下方按钮打开本机 device-slot；在本地确认前不会借出任何设备。</p>
+<div class="role-head"><svg class="role-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="4.5" y="1.75" width="7" height="12.5" rx="1.75" stroke="currentColor" stroke-width="1.5"/><path d="M7 11.75h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><h3 id="role-owner-title" class="role-title">设备持有人</h3></div>
+<p id="role-owner-desc" class="role-desc">本机连接着要借出的 Android 或 iOS 设备（含模拟器）？点击下方按钮打开本机授权页，确认后才会开始共享。</p>
 </div>
 <div class="role-card role-caller">
-<div class="role-head"><span class="role-dot" aria-hidden="true"></span><h3 id="role-caller-title" class="role-title">发起借用的一方</h3></div>
-<p id="role-caller-desc" class="role-desc">如果你是发起借用的一方（Caller），请不要点击下方按钮。仅访问本页不会占用邀请，关闭此标签页并将链接发给设备持有人即可。</p>
+<div class="role-head"><svg class="role-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h9.5M8.75 4.25 12.5 8l-3.75 3.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><h3 id="role-caller-title" class="role-title">发起借用的一方</h3></div>
+<p id="role-caller-desc" class="role-desc">如果你是发起借用的一方（Caller），无需点击下方按钮；关闭此标签页并将链接发给设备持有人即可。</p>
 </div>
 </div>
-<div class="cta-row"><button type="button" id="open" class="btn">我是设备持有人，打开 device-slot 授权</button></div>
+<div class="cta-row"><button type="button" id="open" class="btn"><svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 2.75h3.75V6.5M13 3l-5.25 5.25M7 3.75H4.25A1.5 1.5 0 0 0 2.75 5.25v6.5a1.5 1.5 0 0 0 1.5 1.5h6.5a1.5 1.5 0 0 0 1.5-1.5V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span id="open-label">我是设备持有人，打开 device-slot 授权</span></button></div>
 <div class="divider" aria-hidden="true"></div>
 <div class="hint">
 <div class="cmd-bar">
@@ -304,19 +321,21 @@ p{margin:0;max-width:60ch;text-wrap:pretty}
 <button type="button" id="copy-cmd" class="btn-copy">复制命令</button>
 </div>
 <div class="hint-notes">
-<div class="hint-line"><span id="hint-p2-pre">也可在终端运行上述命令，</span><span id="hint-p2-post">并粘贴原链接，或使用对方发送的 direct_url。</span></div>
-<div class="hint-line"><span id="hint-p1">点击按钮后若未打开，先在 Mac 运行一次</span><code class="inline-code">device-slot lend setup</code><span id="hint-p3">完成设置后点击上方按钮重试。</span></div>
+<div class="hint-line"><span id="hint-p2-pre">终端备选：运行上方命令</span><span id="hint-p2-post">并粘贴原链接，或使用对方发送的 direct_url。</span></div>
+<div class="hint-line"><span id="hint-p1">首次在这台 Mac 使用请先运行</span><code class="inline-code">device-slot lend setup</code><span id="hint-p3">，完成后点击上方按钮重试。</span></div>
 </div>
 </div>
 </section>
 <section id="invalid" class="panel panel-error" role="alert" hidden>
+<div class="panel-head">
 <div class="gate-emblem" aria-hidden="true">
 <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.5"/><path d="M10 6.5v4.2M10 13.5h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
 </div>
 <div class="heading-row"><h2 id="invalid-heading">链接无效</h2></div>
+</div>
 <p id="invalid-text" class="err-copy">此 device-slot 链接不完整或格式无效，请让发起借用的一方重新发送链接。</p>
 </section>
-<noscript><section class="panel panel-error"><div class="heading-row"><h2>需要启用 JavaScript</h2></div><p class="err-copy">此页面需要启用 JavaScript 才能读取链接。This page needs JavaScript to read the link.</p></section></noscript>
+<noscript><section class="panel panel-error"><div class="panel-head"><div class="heading-row"><h2>需要启用 JavaScript</h2></div></div><p class="err-copy">此页面需要启用 JavaScript 才能读取链接。This page needs JavaScript to read the link.</p></section></noscript>
 </main>
 <script>
 "use strict";
@@ -517,50 +536,50 @@ var OPEN_COPY = {
   zh: {
     langAttr: "zh-CN",
     langLabel: "语言",
-    statusLaunching: "正在请求本机打开 device-slot…",
-    statusOpened: "已请求本机打开 device-slot",
+    statusLaunching: "正在唤起本机 device-slot…",
+    statusOpened: "已请求打开本机 device-slot",
     statusReady: "device-slot 设备借用邀请",
-    leadDefault: "打开此页面不会自动拉起应用，也不会消耗邀请。请先确认你的角色，再决定是否点击下方按钮。",
-    leadLaunching: "正在向系统请求拉起本机 device-slot。此页面本身不会授予任何访问权限，授权仅在打开的本机 device-slot 页面中进行。",
-    leadOpened: "已向系统请求拉起本机 device-slot。此页面本身不会授予任何访问权限，授权仅在打开的本机 device-slot 页面中进行；如果未看到窗口，可点击下方按钮重试。",
+    leadDefault: "此页面仅用于唤起本机应用，访问本身不会消耗邀请或授予权限。",
+    leadLaunching: "正在向系统请求唤起本机 device-slot，请在弹出的本机页面核对指纹并确认。",
+    leadOpened: "已发送唤起请求。请在弹出的本机页面继续确认；若未弹出，可点击下方按钮重试。",
     roleOwnerTitle: "设备持有人",
-    roleOwnerDesc: "如果你的 Mac 连接着要借出的 Android 或 iOS 设备（含模拟器），且你预期收到此邀请，请点击下方按钮打开本机 device-slot；在本地确认前不会借出任何设备。",
+    roleOwnerDesc: "本机连接着要借出的 Android 或 iOS 设备（含模拟器）？点击下方按钮打开本机授权页，确认后才会开始共享。",
     roleCallerTitle: "发起借用的一方",
-    roleCallerDesc: "如果你是发起借用的一方（Caller），请不要点击下方按钮。仅访问本页不会占用邀请，关闭此标签页并将链接发给设备持有人即可。",
+    roleCallerDesc: "如果你是发起借用的一方（Caller），无需点击下方按钮；关闭此标签页并将链接发给设备持有人即可。",
     btnLaunching: "正在请求打开 device-slot…",
     btnOpen: "我是设备持有人，打开 device-slot 授权",
     btnRetry: "我是设备持有人，重新打开 device-slot",
     btnCopyCmd: "复制命令",
     btnCopied: "已复制",
-    hint1: "点击按钮后若未打开，先在 Mac 运行一次",
-    hint2Pre: "也可在终端运行上述命令，",
+    hint1: "首次在这台 Mac 使用请先运行",
+    hint2Pre: "终端备选：运行上方命令",
     hint2Post: "并粘贴原链接，或使用对方发送的 direct_url。",
-    hint3: "完成设置后点击上方按钮重试。",
+    hint3: "，完成后点击上方按钮重试。",
     invalidHeading: "链接无效",
     invalid: "此 device-slot 链接不完整或格式无效，请让发起借用的一方重新发送链接。"
   },
   en: {
     langAttr: "en",
     langLabel: "Language",
-    statusLaunching: "Requesting device-slot on your Mac…",
-    statusOpened: "Requested device-slot launch on your Mac",
+    statusLaunching: "Launching local device-slot…",
+    statusOpened: "Launch request sent to this Mac",
     statusReady: "device-slot device-lend invitation",
-    leadDefault: "Opening this page does not launch the app or consume the invitation. Confirm your role below before clicking.",
-    leadLaunching: "Asking your Mac to open device-slot. This page itself never grants access; approval happens only in the local device-slot page.",
-    leadOpened: "A launch request was sent to your Mac. This page itself never grants access; approval happens only in the local device-slot page. If nothing appeared, click below to try again.",
+    leadDefault: "This page only hands off to the local app; viewing it never consumes the link or grants access.",
+    leadLaunching: "Asking your Mac to open device-slot. Review the caller fingerprint and confirm in the local window.",
+    leadOpened: "Launch request sent. Continue in the local device-slot window, or click below to try again.",
     roleOwnerTitle: "Device owner",
-    roleOwnerDesc: "If the Android or iOS device (or simulator) to lend is on this Mac and you expect this invitation, click the button below to open device-slot locally. Nothing is lent until you confirm there.",
+    roleOwnerDesc: "Have the Android or iOS device (or simulator) on this Mac? Click below to review and confirm locally.",
     roleCallerTitle: "Caller",
-    roleCallerDesc: "If you created this link to borrow a device, do not click the button below. Visiting this page alone does not consume the invitation; close this tab and send the link to the device owner.",
+    roleCallerDesc: "If you created this link (Caller), do not click below. Close this tab and share the link with the device owner.",
     btnLaunching: "Requesting device-slot…",
     btnOpen: "I am the device owner, open device-slot to approve",
     btnRetry: "I am the device owner, open device-slot again",
     btnCopyCmd: "Copy command",
     btnCopied: "Copied",
-    hint1: "If nothing opens after clicking, set up this Mac once:",
-    hint2Pre: "Terminal fallback: run the command above",
-    hint2Post: "and paste the link on stdin, or use the direct_url sent by the caller.",
-    hint3: "After setup, click the button above to try again.",
+    hint1: "First time on this Mac? Run ",
+    hint2Pre: "Terminal fallback: run the command above ",
+    hint2Post: "and paste the link, or use direct_url.",
+    hint3: " once, then retry above.",
     invalidHeading: "Invalid link",
     invalid: "This device-slot link is incomplete or malformed. Ask the caller to send the link again."
   }
@@ -580,6 +599,16 @@ function main() {
   var copiedTimer = null;
   var cooldownTimer = null;
   var COOLDOWN_MS = 3000;
+
+  function setOpenLabel(txt) {
+    var lbl = byId("open-label");
+    if (lbl) {
+      lbl.textContent = txt;
+      return;
+    }
+    var openEl = byId("open");
+    if (openEl) openEl.textContent = txt;
+  }
 
   function render() {
     var c = OPEN_COPY[currentLang] || OPEN_COPY.zh;
@@ -654,8 +683,8 @@ function main() {
       if (statusRow) setAttr(statusRow, "aria-busy", "true");
       if (statusText) statusText.textContent = c.statusLaunching;
       if (leadText) leadText.textContent = c.leadLaunching;
+      setOpenLabel(c.btnLaunching);
       if (openEl) {
-        openEl.textContent = c.btnLaunching;
         openEl.className = "btn is-disabled";
         openEl.disabled = true;
         openEl.tabIndex = -1;
@@ -669,8 +698,8 @@ function main() {
       if (statusRow) setAttr(statusRow, "aria-busy", launchLocked ? "true" : "false");
       if (statusText) statusText.textContent = c.statusOpened;
       if (leadText) leadText.textContent = c.leadOpened;
+      setOpenLabel(c.btnRetry);
       if (openEl) {
-        openEl.textContent = c.btnRetry;
         openEl.className = launchLocked ? "btn btn-secondary is-disabled" : "btn btn-secondary";
         openEl.disabled = launchLocked;
         openEl.tabIndex = launchLocked ? -1 : 0;
@@ -684,8 +713,8 @@ function main() {
       if (statusRow) setAttr(statusRow, "aria-busy", "false");
       if (statusText) statusText.textContent = c.statusReady;
       if (leadText) leadText.textContent = c.leadDefault;
+      setOpenLabel(c.btnOpen);
       if (openEl) {
-        openEl.textContent = c.btnOpen;
         openEl.className = "btn";
         openEl.disabled = false;
         openEl.tabIndex = 0;

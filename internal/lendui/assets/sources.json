@@ -10,12 +10,12 @@
     "tests/screen-browser/src/lend/format.ts": "62e096d92742eaa2beb9d5a70459040ddf2a8d5069c6daab785f5ebad16dab90",
     "tests/screen-browser/src/lend/index.html": "b5c213bc7e3de596ecd80ff36c9ce0b72f829a0245074db3d907a263925abe72",
     "tests/screen-browser/src/lend/types.ts": "112957d5deb9a3e59bfe1f6f47c93b7c8b2e95d358e6ac0c4b01c3255ff54c6c",
-    "tests/screen-browser/src/ui/tokens.css": "0f7b9d67c9fe1062f3300e20794fc82885b51ccc7c9d9f3f82f96fc89380d106"
+    "tests/screen-browser/src/ui/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
   },
   "outputs": {
     "internal/lendui/assets/app.css": "68bfa93e58bbc2af6ff728d3b07cfa33b85616fd07decc3e6faf1e5ce8b959f6",
     "internal/lendui/assets/app.js": "14d68a4f11e9f9410df0b5a0928df76a1cca48a822893941acde69592487426c",
     "internal/lendui/assets/index.html": "b5c213bc7e3de596ecd80ff36c9ce0b72f829a0245074db3d907a263925abe72",
-    "internal/lendui/assets/tokens.css": "0f7b9d67c9fe1062f3300e20794fc82885b51ccc7c9d9f3f82f96fc89380d106"
+    "internal/lendui/assets/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
   }
 }
