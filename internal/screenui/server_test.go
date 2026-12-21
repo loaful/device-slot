@@ -1002,3 +1002,145 @@ func TestPendingLendWebURLRequiresAuthAndClearsAfterActivation(t *testing.T) {
 		t.Fatalf("post-activation /api/state leaked pending: %d %s", resp.StatusCode, b)
 	}
 }
+
+func TestWSDisconnectWhileResolvingFreesStreamSlot(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	readyCh := make(chan struct{})
+	var activeResolves atomic.Int32
+	resolveDoneCh := make(chan error, maxActiveStreams+4)
+
+	srv, err := Start(Config{
+		ResolveSocket: func(ctx context.Context) (string, error) {
+			activeResolves.Add(1)
+			defer activeResolves.Add(-1)
+			select {
+			case <-readyCh:
+				return fake.path, nil
+			case <-ctx.Done():
+				resolveDoneCh <- ctx.Err()
+				return "", ctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tok := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Simulate more than maxActiveStreams same-tab reloads while ResolveSocket is
+	// blocked waiting for Grant. Each closed WebSocket must cancel ResolveSocket
+	// promptly and free its stream slot so reload never hits HTTP 429.
+	for i := 0; i < maxActiveStreams+2; i++ {
+		c, resp, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+tok)
+		if err != nil {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("reload cycle %d dial failed (status=%d): %v", i+1, status, err)
+		}
+		if i%2 == 0 {
+			_ = c.Close(websocket.StatusNormalClosure, "tab reloaded")
+		} else {
+			_ = c.CloseNow()
+		}
+
+		select {
+		case rerr := <-resolveDoneCh:
+			if !errors.Is(rerr, context.Canceled) {
+				t.Fatalf("reload cycle %d ResolveSocket err = %v, want context.Canceled", i+1, rerr)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("reload cycle %d: ResolveSocket did not cancel within 1s after client WS disconnect (activeResolves=%d)", i+1, activeResolves.Load())
+		}
+
+		deadline := time.Now().Add(1 * time.Second)
+		for {
+			srv.mu.Lock()
+			n := len(srv.streams)
+			srv.mu.Unlock()
+			if n == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("reload cycle %d: %d stream(s) still held after client WS disconnect", i+1, n)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// Next connection upgrades cleanly while pending, then bridges hello and
+	// control records end-to-end once readyCh fires (never HTTP 429).
+	c, resp, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+tok)
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("final dial after %d reload cycles failed (status=%d): %v", maxActiveStreams+2, status, err)
+	}
+	defer c.CloseNow()
+
+	// Send an early control echo frame before readyCh fires to verify pre-ready
+	// frames are preserved and delivered once screen.sock connects.
+	sendRecord(ctx, t, c, recordControl, map[string]any{"op": "echo", "nonce": 42})
+
+	close(readyCh)
+
+	typ, hello := readRecord(ctx, t, c)
+	if typ != recordHello || hello["rights"] != "interact" {
+		t.Fatalf("first record %#x %v, want interact hello", typ, hello)
+	}
+	typ, ack := readRecord(ctx, t, c)
+	if typ != recordAck || ack["ok"] != true || fmt.Sprint(ack["echo_nonce"]) != "42" {
+		t.Fatalf("early echo ack %#x %v, want echo_nonce=42", typ, ack)
+	}
+}
+
+func TestWSEarlyInputRefusedWhileResolving(t *testing.T) {
+	fake := startFakeScreenSock(t, "interact")
+	readyCh := make(chan struct{})
+	srv, err := Start(Config{
+		ResolveSocket: func(ctx context.Context) (string, error) {
+			select {
+			case <-readyCh:
+				return fake.path, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tok := exchange(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, _, err := dialWS(ctx, srv, srv.Origin(), WSSubprotocol, wsAuthPrefix+tok)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.CloseNow()
+
+	// Before host hello arrives, input records must be refused with service_not_allowed.
+	sendRecord(ctx, t, c, recordInput, map[string]any{"id": 99, "epoch": 1, "op": "key", "action": "down", "keycode": 4})
+	typ, ack := readRecord(ctx, t, c)
+	if typ != recordAck || ack["ok"] != false || ack["code"] != "service_not_allowed" || ack["id"] != float64(99) {
+		t.Fatalf("pre-hello input ack = %#x %v, want service_not_allowed for id 99", typ, ack)
+	}
+
+	close(readyCh)
+	if typ, hello := readRecord(ctx, t, c); typ != recordHello || hello["rights"] != "interact" {
+		t.Fatalf("post-ready record = %#x %v, want interact hello", typ, hello)
+	}
+	if n := fake.inputCount(); n != 0 {
+		t.Fatalf("pre-hello input reached screen.sock (%d times)", n)
+	}
+}
