@@ -349,15 +349,51 @@ test(
         }
       }
 
+      // Verify duplicate [UNVERIFIED REMOTE CALLER] row is hidden when caller is default unverified.
+      assert.equal(await page.locator("#caller-banner").isVisible(), true);
+      assert.equal(await page.locator("#meta-caller").isVisible(), false, "default unverified caller must not duplicate in meta-grid");
+
+      // Verify scroll cue signals 5th+ devices below the scroll fold and clears when scrolled to bottom.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const overflowInfo = await page.evaluate(() => {
+        const list = document.getElementById("device-list")!;
+        const wrap = document.getElementById("device-list-wrap")!;
+        return {
+          overflows: list.scrollHeight > list.clientHeight + 4,
+          bottomCue: wrap.getAttribute("data-scroll-bottom"),
+        };
+      });
+      if (overflowInfo.overflows) {
+        assert.equal(overflowInfo.bottomCue, "true", "overflowing #device-list must show bottom scroll cue");
+        await page.evaluate(() => {
+          const list = document.getElementById("device-list")!;
+          list.scrollTop = list.scrollHeight;
+        });
+        await page.waitForFunction(
+          () => document.getElementById("device-list-wrap")?.getAttribute("data-scroll-bottom") === "false",
+          null,
+          { timeout: 3000 },
+        );
+        await page.evaluate(() => {
+          const list = document.getElementById("device-list")!;
+          list.scrollTop = 0;
+        });
+      }
+
       // Keyboard-only Grant flow + <=2 Tab stops to Stop in active view.
       await page.emulateMedia({ colorScheme: "light" });
       await page.setViewportSize({ width: 1440, height: 900 });
-      // Select ready Android emulator (shows virtual loopback debug notice) and grant via keyboard.
+      // Select ready Android emulator (shows localized ZH virtual loopback debug notice without English sentence).
       const emuRadio = page.locator("#device-list input[value='emulator-5554']");
       await emuRadio.focus();
       await page.keyboard.press("Space");
-      const consent = await page.locator("#consent-text").textContent();
-      assert.ok(consent?.includes("loopback services"), `expected virtual emulator notice in consent: ${consent}`);
+      const consentZh = await page.locator("#consent-text").textContent();
+      assert.ok(consentZh?.includes("本机回环服务"), `expected pure ZH virtual emulator notice in consent: ${consentZh}`);
+      assert.ok(!consentZh?.includes("loopback services"), `ZH consent must not embed English warning: ${consentZh}`);
+      await page.click("#btn-lang-en");
+      const consentEn = await page.locator("#consent-text").textContent();
+      assert.ok(consentEn?.includes("loopback services"), `expected EN virtual emulator notice in consent: ${consentEn}`);
+      await page.click("#btn-lang-zh");
 
       // Verify focus-visible outline >= 2px on primary Grant button via keyboard Tab navigation.
       await page.locator("#keep-awake").focus();
@@ -370,6 +406,8 @@ test(
       assert.ok(grantOutline >= 2, `expected :focus-visible outline >= 2px on #btn-grant, got ${grantOutline}px`);
       await page.keyboard.press("Enter");
       await page.waitForSelector("#view-active:not([hidden])");
+      // Active details disclosure starts collapsed (no duplicated telemetry rows visible by default).
+      assert.equal(await page.locator("#active-details").evaluate((el) => (el as HTMLDetailsElement).open), false);
 
       // Capture active view screenshots in light & dark.
       for (const scheme of ["light", "dark"] as const) {

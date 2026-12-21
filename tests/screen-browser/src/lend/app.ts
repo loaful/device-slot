@@ -653,6 +653,8 @@ function applyStaticTranslations(): void {
   setText("dt-active-link", c.dtActiveLink);
   setText("dt-active-wda", c.dtActiveWDA);
   setText("dt-active-ka", c.dtActiveKA);
+  setText("active-details-label", c.activeDetailsSummary);
+  setText("device-scroll-cue-label", c.deviceScrollCue);
   setText("active-foot-p1", c.activeFoot1);
   setText("active-foot-p2", c.activeFoot2);
 
@@ -706,7 +708,7 @@ function makeSilhouette(kind: string | undefined): HTMLElement | null {
   setAttr(svg, "fill", "none");
   const isVirtual = kind === "emulator" || kind === "simulator";
   if (isVirtual) {
-    // Desktop window bezel silhouette for virtual devices (emulator / simulator)
+    // Desktop window bezel silhouette for virtual devices (emulator / simulator), unified 1.5px stroke
     const frame = document.createElementNS(SVG_NS, "rect");
     setAttr(frame, "x", "2.25");
     setAttr(frame, "y", "3.25");
@@ -714,27 +716,27 @@ function makeSilhouette(kind: string | undefined): HTMLElement | null {
     setAttr(frame, "height", "13.5");
     setAttr(frame, "rx", "2.5");
     setAttr(frame, "stroke", "currentColor");
-    setAttr(frame, "stroke-width", "1.4");
+    setAttr(frame, "stroke-width", "1.5");
     const bar = document.createElementNS(SVG_NS, "line");
     setAttr(bar, "x1", "2.75");
     setAttr(bar, "y1", "6.75");
     setAttr(bar, "x2", "17.25");
     setAttr(bar, "y2", "6.75");
     setAttr(bar, "stroke", "currentColor");
-    setAttr(bar, "stroke-width", "1.2");
+    setAttr(bar, "stroke-width", "1.5");
     const inner = document.createElementNS(SVG_NS, "rect");
     setAttr(inner, "x", "8");
-    setAttr(inner, "y", "8.5");
+    setAttr(inner, "y", "8.75");
     setAttr(inner, "width", "4");
-    setAttr(inner, "height", "6.25");
+    setAttr(inner, "height", "6");
     setAttr(inner, "rx", "0.9");
     setAttr(inner, "stroke", "currentColor");
-    setAttr(inner, "stroke-width", "1.2");
+    setAttr(inner, "stroke-width", "1.5");
     svg.appendChild(frame);
     svg.appendChild(bar);
     svg.appendChild(inner);
   } else {
-    // USB physical phone silhouette
+    // USB physical phone silhouette, unified 1.5px stroke
     const body = document.createElementNS(SVG_NS, "rect");
     setAttr(body, "x", "5.25");
     setAttr(body, "y", "2.25");
@@ -742,22 +744,22 @@ function makeSilhouette(kind: string | undefined): HTMLElement | null {
     setAttr(body, "height", "15.5");
     setAttr(body, "rx", "2.25");
     setAttr(body, "stroke", "currentColor");
-    setAttr(body, "stroke-width", "1.4");
+    setAttr(body, "stroke-width", "1.5");
     const notch = document.createElementNS(SVG_NS, "line");
     setAttr(notch, "x1", "8.5");
-    setAttr(notch, "y1", "4.5");
+    setAttr(notch, "y1", "4.75");
     setAttr(notch, "x2", "11.5");
-    setAttr(notch, "y2", "4.5");
+    setAttr(notch, "y2", "4.75");
     setAttr(notch, "stroke", "currentColor");
-    setAttr(notch, "stroke-width", "1.3");
+    setAttr(notch, "stroke-width", "1.5");
     setAttr(notch, "stroke-linecap", "round");
     const home = document.createElementNS(SVG_NS, "line");
     setAttr(home, "x1", "8.25");
-    setAttr(home, "y1", "15.5");
+    setAttr(home, "y1", "15.25");
     setAttr(home, "x2", "11.75");
-    setAttr(home, "y2", "15.5");
+    setAttr(home, "y2", "15.25");
     setAttr(home, "stroke", "currentColor");
-    setAttr(home, "stroke-width", "1.3");
+    setAttr(home, "stroke-width", "1.5");
     setAttr(home, "stroke-linecap", "round");
     svg.appendChild(body);
     svg.appendChild(notch);
@@ -785,6 +787,18 @@ function formatLinkPill(c: LendCopy, link: ActiveView["link"], fallbackPath: str
   if (link.path) parts.push(link.path);
   if (typeof link.rtt_ms === "number" && link.rtt_ms > 0) parts.push(link.rtt_ms + " ms");
   return parts.length > 0 ? parts.join(" · ") : fallbackPath;
+}
+
+function updateDeviceScrollCue(): void {
+  const wrap = byId("device-list-wrap");
+  const list = byId("device-list");
+  if (!wrap || !list) return;
+  if (typeof list.scrollHeight !== "number" || typeof list.clientHeight !== "number") return;
+  const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+  const top = list.scrollTop > 4;
+  const bottom = maxScroll > 4 && list.scrollTop < maxScroll - 4;
+  setAttr(wrap, "data-scroll-top", top ? "true" : "false");
+  setAttr(wrap, "data-scroll-bottom", bottom ? "true" : "false");
 }
 
 function renderDevices(st: StateSnapshot): boolean {
@@ -934,8 +948,20 @@ function renderDevices(st: StateSnapshot): boolean {
     info.className = "device-info";
     const title = document.createElement("span");
     title.className = "device-name";
-    const osPart = d.os_version ? " · " + d.os_version : "";
-    title.textContent = d.display_name + osPart + " (" + d.serial + ")";
+    const modelEl = document.createElement("span");
+    modelEl.className = "device-model";
+    modelEl.textContent = d.display_name;
+    title.appendChild(modelEl);
+    if (d.os_version) {
+      const osEl = document.createElement("span");
+      osEl.className = "device-os";
+      osEl.textContent = d.os_version;
+      title.appendChild(osEl);
+    }
+    const serialEl = document.createElement("span");
+    serialEl.className = "device-serial";
+    serialEl.textContent = d.serial;
+    title.appendChild(serialEl);
 
     const detail = document.createElement("span");
     detail.className = "device-detail";
@@ -979,6 +1005,11 @@ function renderDevices(st: StateSnapshot): boolean {
   }
 
   updateConsentAndGrantButton(st);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => updateDeviceScrollCue());
+  } else {
+    updateDeviceScrollCue();
+  }
   return selectionCleared;
 }
 
@@ -1218,7 +1249,14 @@ function renderState(
 
   if (st.phase === "pending") {
     showOnly("view-pending");
-    setText("meta-caller", formatCallerLabel(st.caller_label));
+    const isDefaultCaller = !st.caller_label || st.caller_label === DEFAULT_CALLER_LABEL;
+    const dtCaller = byId("dt-caller");
+    const ddCaller = byId("meta-caller");
+    if (dtCaller) dtCaller.hidden = isDefaultCaller;
+    if (ddCaller) {
+      ddCaller.hidden = isDefaultCaller;
+      ddCaller.textContent = isDefaultCaller ? "" : formatCallerLabel(st.caller_label);
+    }
     setText("meta-fp", st.caller_fingerprint || "");
     setText("meta-broker", st.broker || "");
     setText("meta-rights", formatRightsFull(c, st.requested_rights, st, selectedDevice(st)));
@@ -1310,6 +1348,7 @@ function renderState(
     const linkState = act.link?.state || "live";
     if (linkPill) {
       if (linkPill.textContent !== nextLinkPillText) linkPill.textContent = nextLinkPillText;
+      setAttr(linkPill, "title", nextLinkPillText);
       setAttr(linkPill, "data-link-state", linkState);
     }
 
@@ -1322,9 +1361,12 @@ function renderState(
     setMetaRow("dt-active-wda", "active-wda-wrap", "active-wda", wdaText);
     const wdaPill = byId("active-wda-pill");
     const wdaState = act.wda_status === "ready" ? "ready" : act.wda_status ? "degraded" : "none";
+    const reserveWDA = act.platform === "ios" && (effRights === "debug" || effRights === "interact" || effRights === "view");
     if (wdaPill) {
       if (wdaPill.textContent !== wdaText) wdaPill.textContent = wdaText;
+      setAttr(wdaPill, "title", wdaText);
       wdaPill.hidden = !wdaText;
+      setAttr(wdaPill, "data-wda-reserved", reserveWDA ? "true" : "false");
       setAttr(wdaPill, "data-wda-state", wdaState);
     }
 
@@ -1352,6 +1394,7 @@ function renderState(
     const kaPill = byId("active-ka-pill");
     if (kaPill) {
       if (kaPill.textContent !== kaPillText) kaPill.textContent = kaPillText;
+      setAttr(kaPill, "title", kaText);
       setAttr(kaPill, "data-ka-state", kaState);
     }
 
@@ -1792,6 +1835,14 @@ function wireActions(): void {
   if (btnStopGranting) btnStopGranting.addEventListener("click", doStop);
   const btnStopPending = byId("btn-stop-pending");
   if (btnStopPending) btnStopPending.addEventListener("click", doStop);
+
+  const deviceList = byId("device-list");
+  if (deviceList && typeof deviceList.addEventListener === "function") {
+    deviceList.addEventListener("scroll", updateDeviceScrollCue, { passive: true });
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(updateDeviceScrollCue).observe(deviceList);
+    }
+  }
 }
 
 function boot(): void {

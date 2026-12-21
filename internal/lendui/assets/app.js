@@ -25,7 +25,7 @@
       dtFp: "请求方密钥指纹 (C)",
       dtBroker: "中继服务",
       dtRights: "申请权限",
-      dtDeadline: "借出时长与截止时间",
+      dtDeadline: "时长与截止",
       advisoryLabel: "参考命令（未验证，请求方可执行授权范围内任意操作）",
       rightsDebug: "debug（完整 ADB shell、安装、logcat 及屏幕画面与操作；授予 shell 权限，对方可自行推送并运行程序；禁止 forward、reverse 与 DevTools）",
       rightsDebugIOS: "debug（远程 iOS CLI 调试：安装、启动、查看应用与日志、截图及应用数据读写；未启用 WDA 时无实时屏幕画面）",
@@ -79,8 +79,8 @@
       consentInfo: function(hhmm) {
         return "使用请求方电脑账号的任何人都可以在 " + hhmm + " 前读取这部设备的设备状态与固定型号、SDK 属性（只读，不能查看屏幕或运行 ADB shell）。";
       },
-      virtualDebugNoticeEmulator: "注意：Virtual device can reach this Mac's loopback services under Debug rights。",
-      virtualDebugNoticeSimulator: "注意：Debug rights let the borrower run programs on this Mac as you。",
+      virtualDebugNoticeEmulator: "注意：调试权限下，虚拟设备可访问这台 Mac 的本机回环服务。",
+      virtualDebugNoticeSimulator: "注意：调试权限允许借用方以你的本机用户身份在这台 Mac 上运行程序。",
       btnRefresh: "重新检查",
       btnRefreshing: "正在检查…",
       btnCancel: "取消",
@@ -124,6 +124,8 @@
       dtActivePath: "初始路径",
       dtActiveLink: "链路状态",
       dtActiveWDA: "iOS 屏幕 (WDA)",
+      activeDetailsSummary: "连接与防休眠详情",
+      deviceScrollCue: "向下滚动查看更多设备",
       capADB: "ADB",
       capIOSCLI: "iOS CLI",
       capLiveScreen: "实时屏幕",
@@ -378,8 +380,8 @@
       dtCaller: "Caller",
       dtFp: "Caller key fingerprint (C)",
       dtBroker: "Broker",
-      dtRights: "Requested rights",
-      dtDeadline: "Duration & deadline",
+      dtRights: "Rights",
+      dtDeadline: "Duration",
       advisoryLabel: "Advisory command (unverified; caller may run anything allowed by granted rights):",
       rightsDebug: "debug (full ADB shell/install/logcat plus screen video and input; grants shell so caller can push/run binaries; no forward, reverse, or DevTools)",
       rightsDebugIOS: "debug (remote iOS CLI debugging: install, launch, inspect apps/logs, screenshot, and app data pull/push; CLI-only, no live screen stream)",
@@ -478,6 +480,8 @@
       dtActivePath: "Initial path",
       dtActiveLink: "Link",
       dtActiveWDA: "iOS Screen (WDA)",
+      activeDetailsSummary: "Connection & keep-awake details",
+      deviceScrollCue: "Scroll for more devices",
       capADB: "ADB",
       capIOSCLI: "iOS CLI",
       capLiveScreen: "Live screen",
@@ -1548,6 +1552,8 @@
     setText("dt-active-link", c.dtActiveLink);
     setText("dt-active-wda", c.dtActiveWDA);
     setText("dt-active-ka", c.dtActiveKA);
+    setText("active-details-label", c.activeDetailsSummary);
+    setText("device-scroll-cue-label", c.deviceScrollCue);
     setText("active-foot-p1", c.activeFoot1);
     setText("active-foot-p2", c.activeFoot2);
     setText("dt-ended-device", c.dtEndedDevice);
@@ -1603,22 +1609,22 @@
       setAttr(frame, "height", "13.5");
       setAttr(frame, "rx", "2.5");
       setAttr(frame, "stroke", "currentColor");
-      setAttr(frame, "stroke-width", "1.4");
+      setAttr(frame, "stroke-width", "1.5");
       const bar = document.createElementNS(SVG_NS, "line");
       setAttr(bar, "x1", "2.75");
       setAttr(bar, "y1", "6.75");
       setAttr(bar, "x2", "17.25");
       setAttr(bar, "y2", "6.75");
       setAttr(bar, "stroke", "currentColor");
-      setAttr(bar, "stroke-width", "1.2");
+      setAttr(bar, "stroke-width", "1.5");
       const inner = document.createElementNS(SVG_NS, "rect");
       setAttr(inner, "x", "8");
-      setAttr(inner, "y", "8.5");
+      setAttr(inner, "y", "8.75");
       setAttr(inner, "width", "4");
-      setAttr(inner, "height", "6.25");
+      setAttr(inner, "height", "6");
       setAttr(inner, "rx", "0.9");
       setAttr(inner, "stroke", "currentColor");
-      setAttr(inner, "stroke-width", "1.2");
+      setAttr(inner, "stroke-width", "1.5");
       svg.appendChild(frame);
       svg.appendChild(bar);
       svg.appendChild(inner);
@@ -1630,22 +1636,22 @@
       setAttr(body, "height", "15.5");
       setAttr(body, "rx", "2.25");
       setAttr(body, "stroke", "currentColor");
-      setAttr(body, "stroke-width", "1.4");
+      setAttr(body, "stroke-width", "1.5");
       const notch = document.createElementNS(SVG_NS, "line");
       setAttr(notch, "x1", "8.5");
-      setAttr(notch, "y1", "4.5");
+      setAttr(notch, "y1", "4.75");
       setAttr(notch, "x2", "11.5");
-      setAttr(notch, "y2", "4.5");
+      setAttr(notch, "y2", "4.75");
       setAttr(notch, "stroke", "currentColor");
-      setAttr(notch, "stroke-width", "1.3");
+      setAttr(notch, "stroke-width", "1.5");
       setAttr(notch, "stroke-linecap", "round");
       const home = document.createElementNS(SVG_NS, "line");
       setAttr(home, "x1", "8.25");
-      setAttr(home, "y1", "15.5");
+      setAttr(home, "y1", "15.25");
       setAttr(home, "x2", "11.75");
-      setAttr(home, "y2", "15.5");
+      setAttr(home, "y2", "15.25");
       setAttr(home, "stroke", "currentColor");
-      setAttr(home, "stroke-width", "1.3");
+      setAttr(home, "stroke-width", "1.5");
       setAttr(home, "stroke-linecap", "round");
       svg.appendChild(body);
       svg.appendChild(notch);
@@ -1671,6 +1677,17 @@
     if (link.path) parts.push(link.path);
     if (typeof link.rtt_ms === "number" && link.rtt_ms > 0) parts.push(link.rtt_ms + " ms");
     return parts.length > 0 ? parts.join(" · ") : fallbackPath;
+  }
+  function updateDeviceScrollCue() {
+    const wrap = byId("device-list-wrap");
+    const list = byId("device-list");
+    if (!wrap || !list) return;
+    if (typeof list.scrollHeight !== "number" || typeof list.clientHeight !== "number") return;
+    const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+    const top = list.scrollTop > 4;
+    const bottom = maxScroll > 4 && list.scrollTop < maxScroll - 4;
+    setAttr(wrap, "data-scroll-top", top ? "true" : "false");
+    setAttr(wrap, "data-scroll-bottom", bottom ? "true" : "false");
   }
   function renderDevices(st) {
     const c = copy();
@@ -1799,8 +1816,20 @@
       info.className = "device-info";
       const title = document.createElement("span");
       title.className = "device-name";
-      const osPart = d.os_version ? " · " + d.os_version : "";
-      title.textContent = d.display_name + osPart + " (" + d.serial + ")";
+      const modelEl = document.createElement("span");
+      modelEl.className = "device-model";
+      modelEl.textContent = d.display_name;
+      title.appendChild(modelEl);
+      if (d.os_version) {
+        const osEl = document.createElement("span");
+        osEl.className = "device-os";
+        osEl.textContent = d.os_version;
+        title.appendChild(osEl);
+      }
+      const serialEl = document.createElement("span");
+      serialEl.className = "device-serial";
+      serialEl.textContent = d.serial;
+      title.appendChild(serialEl);
       const detail = document.createElement("span");
       detail.className = "device-detail";
       const isIneligibleIOS = Boolean(
@@ -1836,6 +1865,11 @@
       list.appendChild(label);
     }
     updateConsentAndGrantButton(st);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => updateDeviceScrollCue());
+    } else {
+      updateDeviceScrollCue();
+    }
     return selectionCleared;
   }
   function renderActiveCaps(c, effRights, act, st) {
@@ -2042,7 +2076,14 @@
     }
     if (st.phase === "pending") {
       showOnly("view-pending");
-      setText("meta-caller", formatCallerLabel(st.caller_label));
+      const isDefaultCaller = !st.caller_label || st.caller_label === DEFAULT_CALLER_LABEL;
+      const dtCaller = byId("dt-caller");
+      const ddCaller = byId("meta-caller");
+      if (dtCaller) dtCaller.hidden = isDefaultCaller;
+      if (ddCaller) {
+        ddCaller.hidden = isDefaultCaller;
+        ddCaller.textContent = isDefaultCaller ? "" : formatCallerLabel(st.caller_label);
+      }
       setText("meta-fp", st.caller_fingerprint || "");
       setText("meta-broker", st.broker || "");
       setText("meta-rights", formatRightsFull(c, st.requested_rights, st, selectedDevice(st)));
@@ -2125,6 +2166,7 @@
       const linkState = act.link?.state || "live";
       if (linkPill) {
         if (linkPill.textContent !== nextLinkPillText) linkPill.textContent = nextLinkPillText;
+        setAttr(linkPill, "title", nextLinkPillText);
         setAttr(linkPill, "data-link-state", linkState);
       }
       let wdaText = "";
@@ -2136,9 +2178,12 @@
       setMetaRow("dt-active-wda", "active-wda-wrap", "active-wda", wdaText);
       const wdaPill = byId("active-wda-pill");
       const wdaState = act.wda_status === "ready" ? "ready" : act.wda_status ? "degraded" : "none";
+      const reserveWDA = act.platform === "ios" && (effRights === "debug" || effRights === "interact" || effRights === "view");
       if (wdaPill) {
         if (wdaPill.textContent !== wdaText) wdaPill.textContent = wdaText;
+        setAttr(wdaPill, "title", wdaText);
         wdaPill.hidden = !wdaText;
+        setAttr(wdaPill, "data-wda-reserved", reserveWDA ? "true" : "false");
         setAttr(wdaPill, "data-wda-state", wdaState);
       }
       let kaText = c.kaOff;
@@ -2165,6 +2210,7 @@
       const kaPill = byId("active-ka-pill");
       if (kaPill) {
         if (kaPill.textContent !== kaPillText) kaPill.textContent = kaPillText;
+        setAttr(kaPill, "title", kaText);
         setAttr(kaPill, "data-ka-state", kaState);
       }
       const linkPath = act.link?.path || act.path || "";
@@ -2548,6 +2594,13 @@
     if (btnStopGranting) btnStopGranting.addEventListener("click", doStop);
     const btnStopPending = byId("btn-stop-pending");
     if (btnStopPending) btnStopPending.addEventListener("click", doStop);
+    const deviceList = byId("device-list");
+    if (deviceList && typeof deviceList.addEventListener === "function") {
+      deviceList.addEventListener("scroll", updateDeviceScrollCue, { passive: true });
+      if (typeof ResizeObserver === "function") {
+        new ResizeObserver(updateDeviceScrollCue).observe(deviceList);
+      }
+    }
   }
   function boot() {
     applyStaticTranslations();
