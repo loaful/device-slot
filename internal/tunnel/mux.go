@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -85,15 +86,57 @@ type StreamTransport interface {
 // for (leaseID, channel, role). Compression is always disabled (spec §7, H12).
 type DataChannelDialer func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error)
 
+const brokerTLSSessionCacheCapacity = 64
+
+// sharedBrokerTransport caches outer broker TLS session tickets across relay
+// control, data, screen, and recovery WebSocket dials when callers omit a
+// custom transport.
+var sharedBrokerTransport = newSharedBrokerTransport()
+
+func newSharedBrokerTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
+	}
+	if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+	}
+	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(brokerTLSSessionCacheCapacity)
+	return tr
+}
+
+func brokerHTTPClient(base *http.Client) *http.Client {
+	var c http.Client
+	if base != nil {
+		c = *base
+	}
+	if c.Transport == nil {
+		c.Transport = sharedBrokerTransport
+	}
+	if c.CheckRedirect == nil {
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return envelope.New(envelope.CodeBrokerUnreachable, "broker HTTP/WebSocket redirects are disabled")
+		}
+	}
+	return &c
+}
+
 // NewBrokerDataDialer constructs an outbound-only WebSocket dialer targeting
 // `<brokerBaseURL>/v1/data?lease_id=...&channel=...&role=...`.
-// httpClient may be nil (uses a clean default http.Client with no compression).
+// httpClient may be nil (uses a shared TLS-ticket-caching transport with
+// redirects and compression disabled).
 func NewBrokerDataDialer(brokerBaseURL string, httpClient *http.Client) (DataChannelDialer, error) {
 	u, err := NormalizeWSBaseURL(brokerBaseURL)
 	if err != nil {
 		return nil, err
 	}
 	base := strings.TrimRight(u.String(), "/")
+	client := brokerHTTPClient(httpClient)
 	return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
 		q := url.Values{}
 		q.Set("lease_id", leaseID)
@@ -101,7 +144,7 @@ func NewBrokerDataDialer(brokerBaseURL string, httpClient *http.Client) (DataCha
 		q.Set("role", role)
 		endpoint := base + "/v1/data?" + q.Encode()
 		opts := &websocket.DialOptions{
-			HTTPClient:      httpClient,
+			HTTPClient:      client,
 			CompressionMode: websocket.CompressionDisabled,
 		}
 		ws, resp, err := websocket.Dial(ctx, endpoint, opts)

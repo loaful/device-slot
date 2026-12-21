@@ -347,7 +347,8 @@ func TestLadderConnectBoundGhostsKeepTheLaddersTogether(t *testing.T) {
 		return nil, dctx.Err()
 	}
 	host := tunnel.RelayRecovery{Ticket: f.tk, Mux: tunnel.MuxConfig{DialData: held},
-		Host: &tunnel.HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph, Route: f.route}}
+		ConnectBound: time.Second,
+		Host:         &tunnel.HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph, Route: f.route}}
 	caller := tunnel.RelayRecovery{Ticket: f.tk, Mux: tunnel.MuxConfig{DialData: f.dial},
 		Caller: &tunnel.CallerAuth{ExpectedHostPub: f.tk.HostPubKey, DisklessX25519Priv: f.callerEph, Route: f.route}}
 	start := time.Now()
