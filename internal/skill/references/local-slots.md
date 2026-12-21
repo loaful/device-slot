@@ -16,14 +16,12 @@ Use this reference when devices, Android emulators, or iOS simulators are attach
   # Local iOS simulator lease (injects explicit SIMULATOR_UDID + SIMULATOR_DEVICE_SET):
   device-slot exec --platform ios --simulator -- sh -c 'xcrun simctl --set "$SIMULATOR_DEVICE_SET" list devices "$SIMULATOR_UDID"'
   ```
-- **Interactive local Android screen WebUI (1 command: leases slot, runs pinned `scrcpy-server` v5.0.1, opens browser UI, and releases on Release/Ctrl-C):**
+- **Interactive local Android screen WebUI (1 command, returns at once):** leases the slot, runs pinned `scrcpy-server` v5.0.1, serves `screen.sock`, opens the browser UI, and exits 0 while a detached worker holds the lease:
   ```sh
-  # One-command launch for a human to view or control a local Android phone/emulator:
-  device-slot screen ui --phone
-  # Or target a specific slot/rights (view, interact, debug):
-  device-slot screen ui --serial <serial> --rights interact
+  device-slot --json screen serve --serial <serial> --ui --detach
   ```
-  *(Headless/multi-client attach mode: if `device-slot --json screen serve --phone` is already running in another terminal for CLI `screen tap`/`swipe`/`key`/`text`/`shot`, running `device-slot screen ui --serial <serial>` attaches to that live `screen.sock` without starting a second session.)*
+  Report `data.stop_argv` (`device-slot release <serial> --owner <owner> --lease <id> --fence <n>`); the UI's **Release lease** button and the lease TTL also end it. `--rights view|interact|debug` sets what the page allows (a `view` page has no Release button). `--no-open` puts a single-use `data.screen_ui_url` in the envelope for the local human only: never relay or log it. `--wait <d>` waits for a busy slot. Without `--ui`, `screen serve --detach` holds `screen.sock` for `screen tap`/`swipe`/`key`/`text`/`shot`/`watch` with no browser.
+  *(Foreground alternatives: `device-slot screen ui --phone` or `--serial <serial>` holds the terminal until Release or Ctrl-C. If a `screen serve` already serves the slot's `screen.sock`, `device-slot screen ui --serial <serial>` attaches to it without a second session.)* Local iOS has no screen server.
 - **Expose debuggable Android WebView / Chrome DevTools (CDP) on `127.0.0.1`:**
   ```sh
   device-slot devtools --phone --profile h5 --enrolled-pkg com.example.app --app com.example.app

@@ -37,7 +37,15 @@ import { DurableObject } from "cloudflare:workers";
 import { DataLimits, dataLimitsFrom, Env, LEDGER_OBJECT_NAME, MAX_DATA_MESSAGE_BYTES } from "./config";
 import { Code, frameBytes, jsonResponse, rejectNonWebSocket } from "./http";
 
-type Role = "host" | "caller";
+type Role = "host" | "caller" | "offer" | "claim";
+
+/**
+ * Broker ready acknowledgment sent once on a `role=offer` waiter, strictly
+ * after its pending reservation and registration and before any spliced
+ * frame. It is a text frame, so it can never be confused with the binary
+ * TLS records that follow; `role=caller` waiters never receive it.
+ */
+export const LEND_READY_FRAME = "device-slot-lend-ready/1";
 type ChannelMode = "data" | "lend";
 
 interface DataAttachment {
@@ -194,6 +202,8 @@ export class DataChannel extends DurableObject<Env> {
   /** In-flight pending reservations by generation. */
   private readonly reserving = new Map<number, Promise<boolean>>();
   private lastGen = 0;
+  /** True while a `/v1/lend` waiter reserves its pending slot before its 101. */
+  private lendWaiterReserving = false;
   /** In-memory paired reservation accounting for the active generation; lost on eviction. */
   private accounting: ChannelAccounting | null = null;
   /** In-memory paired socket + attachment cache for the active generation; lost on eviction. */
@@ -380,6 +390,8 @@ export class DataChannel extends DurableObject<Env> {
     const rid = url.searchParams.get("rid") ?? "";
     const role = url.searchParams.get("role") as Role;
     const now = Date.now();
+    const joiner = role === "host" || role === "claim";
+    const waiterRole: Role = role === "claim" || role === "offer" ? "offer" : "caller";
 
     // Evict any lend socket whose active phase deadline already passed before
     // deciding whether a host can pair or a caller can re-enter:
@@ -396,21 +408,27 @@ export class DataChannel extends DurableObject<Env> {
     }
 
     const others = this.live();
-    if (role === "host") {
+    if (joiner) {
       if (others.length === 0) {
+        if (this.lendWaiterReserving) {
+          // A waiter is still reserving its pending slot (before its 101), as
+          // the Go broker holds the route in activeLend during the upgrade.
+          return jsonResponse(409, { ok: false, code: Code.ResourceLocked, error: "lend route already occupied" });
+        }
         return jsonResponse(404, { ok: false, code: Code.NotFound, error: "no caller waiting for lend invitation" });
       }
       const peer = others[0]!;
       const pa = this.att(peer)!;
-      if (others.length > 1 || pa.mode !== "lend" || pa.role !== "caller" || pa.phase !== "waiting") {
+      if (others.length > 1 || pa.mode !== "lend" || pa.role !== waiterRole || pa.phase !== "waiting") {
         return jsonResponse(409, { ok: false, code: Code.ResourceLocked, error: "lend route already occupied" });
       }
-      return this.pairLendHost(peer, pa, key, rid);
+      return this.pairLendHost(peer, pa, key, rid, role);
     }
 
-    // role === "caller": require a valid future deadline computed by the Worker
-    // ingress (never turn an expired-in-transit deadline into a fresh 10-min wait).
-    if (others.length > 0) {
+    // role === "caller" | "offer": require a valid future deadline computed by
+    // the Worker ingress (never turn an expired-in-transit deadline into a
+    // fresh 10-min wait).
+    if (others.length > 0 || this.lendWaiterReserving) {
       return jsonResponse(409, { ok: false, code: Code.ResourceLocked, error: "lend route already occupied" });
     }
     const rawDlStr = url.searchParams.get("deadline") ?? "";
@@ -420,18 +438,37 @@ export class DataChannel extends DurableObject<Env> {
     }
     const deadline = Math.min(rawDl, now + this.limits.lendMaxWaitMs);
 
+    // Complete the pending reservation BEFORE the 101, so a pending-cap race
+    // is refused with 429 before upgrade (never 101 then 1013). While it is in
+    // flight, lendWaiterReserving refuses a duplicate waiter or an early
+    // joiner on this key with 409.
+    const gen = this.nextGen();
+    this.lendWaiterReserving = true;
+    let reserved: boolean;
+    try {
+      reserved = await this.reserve(key, gen, deadline + LEND_RESERVATION_GRACE_MS);
+    } finally {
+      this.lendWaiterReserving = false;
+    }
+    if (!reserved) {
+      return jsonResponse(429, { ok: false, code: Code.ResourceLocked, error: "broker pending lend rendezvous limit reached" });
+    }
+    if (this.live().length > 0) {
+      void this.release(key, gen);
+      return jsonResponse(409, { ok: false, code: Code.ResourceLocked, error: "lend route already occupied" });
+    }
+
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    this.ctx.acceptWebSocket(server, [role]);
-    const gen = this.nextGen();
+    this.ctx.acceptWebSocket(server, [waiterRole]);
     const att: DataAttachment = {
       mode: "lend",
       key,
       rid,
       gen,
       generation: gen,
-      role: "caller",
+      role: waiterRole,
       phase: "waiting",
       deadline,
       offerDeadline: deadline,
@@ -441,6 +478,11 @@ export class DataChannel extends DurableObject<Env> {
       frames: 0,
     };
     this.setAtt(server, att);
+    if (waiterRole === "offer") {
+      // Registered: acknowledge before any await, so a joiner that pairs at
+      // the next await point can only splice frames after this one.
+      server.send(LEND_READY_FRAME);
+    }
     await this.firstLend(server, att);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -500,20 +542,13 @@ export class DataChannel extends DurableObject<Env> {
   }
 
   /**
-   * First `/v1/lend` peer (always the Caller): reserves a pending slot, stores
-   * the attempt and monotonic generation, and arms a DO alarm at `deadline`
-   * with zero setTimeout timers so the object hibernates cleanly while waiting.
+   * First `/v1/lend` peer (the waiter: `caller` or `offer`), whose pending
+   * slot fetchLend already reserved before the 101: stores the attempt and
+   * monotonic generation, and arms a DO alarm at `deadline` with zero
+   * setTimeout timers so the object hibernates cleanly while waiting.
    */
   private async firstLend(server: WebSocket, att: DataAttachment): Promise<void> {
     const { key, gen, deadline } = att;
-    const reserved = this.reserve(key, gen, deadline + LEND_RESERVATION_GRACE_MS);
-    this.reserving.set(gen, reserved);
-    const ok = await reserved;
-    this.reserving.delete(gen);
-    if (!ok) {
-      this.closeAttempt(gen, 1013, "broker pending lend rendezvous limit reached");
-      return;
-    }
     if (this.live(gen).length === 0) {
       void this.release(key, gen);
       return;
@@ -545,7 +580,7 @@ export class DataChannel extends DurableObject<Env> {
    * both before and after activation; only once paired does the deadline extend
    * to `offerExpiry + lendPairedGraceMs` (spec §3).
    */
-  private async pairLendHost(peer: WebSocket, pa: DataAttachment, key: string, rid: string): Promise<Response> {
+  private async pairLendHost(peer: WebSocket, pa: DataAttachment, key: string, rid: string, joinRole: Role): Promise<Response> {
     const gen = pa.gen;
     const offerDeadline = pa.deadline;
     this.setAtt(peer, { ...pa, phase: "pairing" });
@@ -607,7 +642,7 @@ export class DataChannel extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    this.ctx.acceptWebSocket(server, ["host"]);
+    this.ctx.acceptWebSocket(server, [joinRole]);
     this.setAtt(peer, {
       ...curPeer,
       phase: "paired",
@@ -622,7 +657,7 @@ export class DataChannel extends DurableObject<Env> {
       rid,
       gen,
       generation: gen,
-      role: "host",
+      role: joinRole,
       phase: "paired",
       offerDeadline: curOfferDeadline,
       deadline: finalPairedDeadline,

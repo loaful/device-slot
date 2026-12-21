@@ -40,9 +40,8 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 		CtlCheckDeadline:   p.ctlDL.Check,
 		Route:              p.grant.DataRouteID,
 	}
-	if p.ticket.Executor == "share" {
-		auth.Ed25519Priv = p.secret.CallerPriv
-	}
+	// Callers always sign CallerSig with C (a claim host requires it).
+	auth.Ed25519Priv = p.secret.CallerPriv
 	cfg := session.LinkConfig{
 		Caller:        true,
 		LeaseDeadline: func() time.Time { return time.Now().Add(p.leaseDL.Remaining()) },

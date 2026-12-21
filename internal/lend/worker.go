@@ -385,9 +385,6 @@ type WorkerConfig struct {
 	// OnWDAStatus observes closed-enum post-Commit WDA verification results
 	// ("ready" | "runner_failed" | "not_loopback" | "udid_mismatch" | "port_in_use").
 	OnWDAStatus func(status string)
-	// Share-only callbacks (nil for interactive lend).
-	OnGrantIssued func(grant *Grant, info ActiveLendInfo) error
-	CancelCh      <-chan struct{}
 
 	// Optional screen-lane overrides for deterministic hermetic tests.
 	ScreenHandler        tunnel.ScreenHostHandler
@@ -1027,21 +1024,24 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 	// Step 5: Post-Accept live lend phase sharing the EXACT issuance-anchored
 	// DualDeadline (S2-1) and pre-bound ControlServer.
-	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, nil, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended", nil)
+	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended")
 }
 
 func serveGrantedHostSession(
 	ctx context.Context, cfg WorkerConfig,
 	brokerURL, callerFP string, expectedCallerPub ed25519.PublicKey,
-	bootResIn *BootstrapResult, dialBoot func(context.Context, tunnel.DataChannelDialer) (*BootstrapResult, error),
+	bootResIn *BootstrapResult,
 	granted *reservedGrant, termCh <-chan termSignal, signalTerm func(termSignal),
 	lgate *leaseGate,
 	auditExecutor, auditHostID, auditApprover, auditEndedEvent string,
-	onBeforeDial func() error,
 ) (WorkerResult, error) {
 	tk := granted.grant.Ticket
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
+	// callerSigPub, when set, is required as CallerSig on every data-lane
+	// carrier: on claim sessions (the authenticated bootstrap purpose) it is
+	// the ticket's CallerIDPub.
+	callerSigPub := HostCallerSigPub(bootResIn)
 
 	var (
 		bootPhaseMu  sync.Mutex
@@ -1256,37 +1256,12 @@ func serveGrantedHostSession(
 			negParams HostNegotiateParams
 			dialErr   error
 		)
-		if onBeforeDial != nil {
-			if negCtx.Err() != nil {
-				dialErr = negCtx.Err()
-			} else {
-				emitErrCh := make(chan error, 1)
-				go func() { emitErrCh <- onBeforeDial() }()
-				select {
-				case dialErr = <-emitErrCh:
-				case <-negCtx.Done():
-					dialErr = negCtx.Err()
-				}
-			}
-			if dialErr != nil {
-				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CauseOwnerRevoked}
-			}
-		}
-
 		wdCfg := cfg.Watchdog
 		if wdCfg.NowMono == nil {
 			wdCfg.NowMono = cfg.NowMono
 		}
 
 		bootRes := bootResIn
-		if dialErr == nil && bootRes == nil && dialBoot != nil {
-			bootRes, dialErr = dialBoot(negCtx, dataDialer)
-			if dialErr != nil {
-				negRes = HostNegotiateResult{Phase: tunnel.PhaseSignaling, Cause: tunnel.CausePathNegotiationLost}
-			} else if bootRes != nil && bootRes.Signaling != nil {
-				defer bootRes.Signaling.Close()
-			}
-		}
 		if dialErr == nil {
 			negParams = HostNegotiateParams{
 				Boot:                   bootRes,
@@ -1336,8 +1311,8 @@ func serveGrantedHostSession(
 				CtlCheckDeadline: ctlDL.Check,
 				Route:            granted.grant.DataRouteID,
 			}
-			if tk.Executor == "share" {
-				recAuth.ExpectedCallerEd25519 = expectedCallerPub
+			if callerSigPub != nil {
+				recAuth.ExpectedCallerEd25519 = callerSigPub
 			}
 			ladder := func(guard func(tunnel.PathKind, uint64, uint64) error) tunnel.RelayRecovery {
 				a := recAuth
@@ -1437,8 +1412,8 @@ func serveGrantedHostSession(
 				CheckFence:    gateFenceCheck,
 				Route:         granted.grant.DataRouteID,
 			}
-			if tk.Executor == "share" {
-				hostAuth.ExpectedCallerEd25519 = expectedCallerPub
+			if callerSigPub != nil {
+				hostAuth.ExpectedCallerEd25519 = callerSigPub
 			}
 			var serveErr error
 			host, serveErr = session.AttachHost(hostTr, gate)
@@ -2091,6 +2066,7 @@ type reserveRequest struct {
 	requireTransportID     bool
 	transport              string
 	ownerPrefix            string
+	phase                  string // LendLeaseMeta.Phase; empty for consent-granted lends
 }
 
 func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, error) {
@@ -2208,48 +2184,16 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 	}
 
 	// Platform-specific identity & readiness re-verification (v1.0.0 spec §2.2).
-	var observedTID uint64
-	switch plat {
-	case tunnel.PlatformAndroid:
-		if chosen.State != "device" {
-			return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s is %s (must be device)", r.serial, chosen.State)
-		}
-		observedTID = chosen.EffectiveTransportID()
-		if r.requireTransportID && (r.expectedTransportID == 0 || observedTID == 0 || observedTID != r.expectedTransportID) {
-			return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport_id mismatch (want %d, got %d)", r.serial, r.expectedTransportID, observedTID)
-		}
-		if r.expectedTransportID > 0 && observedTID != r.expectedTransportID {
-			return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport changed or disappeared (%d -> %d); retry approval", r.serial, r.expectedTransportID, observedTID)
-		}
-	case tunnel.PlatformIOS:
-		if kind == tunnel.DeviceKindSimulator {
-			if chosen.State != "booted" && chosen.State != "device" && !(chosen.State == "shutdown" && chosen.RequiresBoot) {
-				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator is %s", chosen.State)
-			}
-			if chosen.DeviceSet == "" {
-				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator is missing device_set binding")
-			}
-			if r.expectedDeviceSet != "" && chosen.DeviceSet != r.expectedDeviceSet {
-				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator device_set changed; retry approval")
-			}
-		} else {
-			if chosen.State != "device" {
-				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS device is %s (must be device)", chosen.State)
-			}
-			if chosen.CoreDeviceID == "" {
-				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS physical device is missing CoreDevice identifier")
-			}
-			if r.expectedCoreDeviceID != "" && chosen.CoreDeviceID != r.expectedCoreDeviceID {
-				return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS physical device CoreDevice identifier changed; retry approval")
-			}
-		}
-	}
-
-	if plat == tunnel.PlatformIOS && chosen.WDAEligibility != "" && !hostcap.ValidWDAEligibility(chosen.WDAEligibility) {
-		return reservedGrant{}, envelope.New(envelope.CodeInternal, "invalid iOS WDA eligibility from discovery")
-	}
-	if plat == tunnel.PlatformIOS && r.expectedWDAEligibility != "" && chosen.WDAEligibility != r.expectedWDAEligibility {
-		return reservedGrant{}, envelope.New(envelope.CodeSlotOffline, "selected iOS device WDA eligibility changed; retry approval")
+	observedTID, err := verifyDeviceIdentity(chosen, plat, kind, deviceIdentity{
+		serial:             r.serial,
+		transportID:        r.expectedTransportID,
+		requireTransportID: r.requireTransportID,
+		deviceSet:          r.expectedDeviceSet,
+		coreDeviceID:       r.expectedCoreDeviceID,
+		wdaEligibility:     r.expectedWDAEligibility,
+	})
+	if err != nil {
+		return reservedGrant{}, err
 	}
 	wdaEligible := plat == tunnel.PlatformAndroid || chosen.WDAEligibility == hostcap.WDAEligible
 	caps, cerr := r.rights.CapabilitiesFor(plat, wdaEligible, r.requireScreen)
@@ -2305,7 +2249,7 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 		Transport:    r.transport,
 		Profile:      string(caps.Profile),
 		Scoped:       true,
-		Lend:         &store.LendLeaseMeta{Rights: string(r.rights), CallerFP: r.callerFP, Broker: r.brokerURL, Model: model},
+		Lend:         &store.LendLeaseMeta{Rights: string(r.rights), CallerFP: r.callerFP, Broker: r.brokerURL, Model: model, Phase: r.phase},
 		CreatedAt:    grantNow.Format(time.RFC3339),
 		TTLSec:       ttlSec,
 		ExpiresEpoch: expiresWall.Unix(),
@@ -2343,6 +2287,67 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 		transportID:    observedTID,
 		deviceProps:    propsCopy,
 	}, nil
+}
+
+// deviceIdentity is what a reservation or an offer activation expects the
+// freshly discovered device to still be.
+type deviceIdentity struct {
+	serial             string
+	transportID        uint64
+	requireTransportID bool
+	deviceSet          string
+	coreDeviceID       string
+	wdaEligibility     hostcap.WDAEligibility
+}
+
+// verifyDeviceIdentity re-verifies chosen's platform-specific identity and
+// readiness against want (v1.0.0 spec §2.2) and returns the observed
+// Android adb transport id.
+func verifyDeviceIdentity(chosen *DeviceOption, plat, kind string, want deviceIdentity) (uint64, error) {
+	var observedTID uint64
+	switch plat {
+	case tunnel.PlatformAndroid:
+		if chosen.State != "device" {
+			return 0, envelope.New(envelope.CodeSlotOffline, "selected device %s is %s (must be device)", want.serial, chosen.State)
+		}
+		observedTID = chosen.EffectiveTransportID()
+		if want.requireTransportID && (want.transportID == 0 || observedTID == 0 || observedTID != want.transportID) {
+			return 0, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport_id mismatch (want %d, got %d)", want.serial, want.transportID, observedTID)
+		}
+		if want.transportID > 0 && observedTID != want.transportID {
+			return 0, envelope.New(envelope.CodeSlotOffline, "selected device %s adb transport changed or disappeared (%d -> %d); retry approval", want.serial, want.transportID, observedTID)
+		}
+	case tunnel.PlatformIOS:
+		if kind == tunnel.DeviceKindSimulator {
+			if chosen.State != "booted" && chosen.State != "device" && !(chosen.State == "shutdown" && chosen.RequiresBoot) {
+				return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator is %s", chosen.State)
+			}
+			if chosen.DeviceSet == "" {
+				return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator is missing device_set binding")
+			}
+			if want.deviceSet != "" && chosen.DeviceSet != want.deviceSet {
+				return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS simulator device_set changed; retry approval")
+			}
+		} else {
+			if chosen.State != "device" {
+				return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS device is %s (must be device)", chosen.State)
+			}
+			if chosen.CoreDeviceID == "" {
+				return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS physical device is missing CoreDevice identifier")
+			}
+			if want.coreDeviceID != "" && chosen.CoreDeviceID != want.coreDeviceID {
+				return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS physical device CoreDevice identifier changed; retry approval")
+			}
+		}
+	}
+
+	if plat == tunnel.PlatformIOS && chosen.WDAEligibility != "" && !hostcap.ValidWDAEligibility(chosen.WDAEligibility) {
+		return 0, envelope.New(envelope.CodeInternal, "invalid iOS WDA eligibility from discovery")
+	}
+	if plat == tunnel.PlatformIOS && want.wdaEligibility != "" && chosen.WDAEligibility != want.wdaEligibility {
+		return 0, envelope.New(envelope.CodeSlotOffline, "selected iOS device WDA eligibility changed; retry approval")
+	}
+	return observedTID, nil
 }
 
 func releaseLendSlotInPoolWithRetry(stateDir, serial, leaseID string, fence uint64, lockTimeout time.Duration) error {

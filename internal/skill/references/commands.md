@@ -90,7 +90,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--ttl`: lease deadline time-to-live (1s..4h)
   - `--wait`: bounded wait for a free slot (0s..10m)
   - `--dry-run`: preview slot and DevTools policy resolution without acquiring a lease or opening a socket
-- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
+- `device-slot screen serve [--phone] [--fold] [--emulator] [--physical] [--serial <id>] [--slot <id>] [--owner <id>] [--ttl <duration>] [--wait <duration>] [--rights <name>] [--max-size <n>] [--max-fps <n>] [--bit-rate <n>] [--ui] [--no-open] [--detach] [--dry-run]` — lease an Android slot, run pinned scrcpy-server v5.0.1, and serve screen.sock (mutating, --dry-run)
   - `--phone`: select Android phone role slot
   - `--fold`: select Android fold role slot
   - `--emulator`: select Android emulator slot
@@ -104,6 +104,9 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--max-size`: max video dimension (<= 1920)
   - `--max-fps`: max video FPS (<= 60)
   - `--bit-rate`: video bit rate bps (<= 8000000)
+  - `--ui`: also serve the loopback screen WebUI for this lease and open it in the default browser
+  - `--no-open`: with --ui: put the single-use screen_ui_url in the output instead of opening a browser
+  - `--detach`: exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)
   - `--dry-run`: preview slot and encoder bounds without mutating
 - `device-slot screen tap <x> <y> [--hold-ms <n>] [--socket <path>] [--serial <id>] [--slot <id>] [--lease <id>] [--dry-run]` — inject a touch tap at (x, y) over screen.sock (mutating, --dry-run)
   - `<x>` (id): X pixel coordinate
@@ -256,6 +259,19 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--dry-run`: validate and preview config, applet install/uninstall, iOS WDA plan, and adb health without writing, fetching, or building
 - `device-slot lend accept [--gui]` — accept a click-to-lend invitation link on stdin and serve one ephemeral phone lend (mutating)
   - `--gui`: macOS only: open the ephemeral loopback lend page in the default browser instead of prompting on a TTY (used by the URL-handler applet)
+- `device-slot lend offer [--broker <single_line>] [--device <id>] [--platform <name>] [--kind <name>] [--rights <name>] [--no-screen] [--ttl <duration>] [--claim-ttl <duration>] [--transport <name>] [--stun <single_line>] [--no-stun] [--dry-run]` — pre-authorize one device for one claimer: print a single-use claim_url and exit while a detached worker waits for the claim (mutating, --dry-run)
+  - `--broker`: relay broker URL (or DEVICE_SLOT_BROKER); must be one of `lend setup --broker` when any are configured, and defaults to the only one configured
+  - `--device`: exact device serial, or the redacted iOS id a --dry-run printed
+  - `--platform`: android or ios (default: any)
+  - `--kind`: any (default), physical, or simulator (Android emulators and iOS simulators)
+  - `--rights`: view, interact (default), debug, or info (info requires --no-screen)
+  - `--no-screen`: offer no screen; only with --rights info
+  - `--ttl`: lease duration once claimed (default 15m, at most the owner max-ttl, hard cap 2h)
+  - `--claim-ttl`: how long the link stays claimable (default 5m, 10s..10m)
+  - `--transport`: narrow the owner transport policy for this offer: auto, direct, or relay
+  - `--stun`: local STUN server URI (stun:host[:port]) for this offer's direct path
+  - `--no-stun`: disable STUN for this offer (cannot be combined with --stun)
+  - `--dry-run`: preview the device and terms without reserving, spawning, dialing, or minting a link
 - `device-slot lend status [--open] [--gui]` — list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS (read-only)
   - `--open`: macOS: ask each live lend over its LeaseControlSocket for a fresh lend page URL and open it
   - `--gui`: macOS (with --open): show a native dialog if nothing is currently lent (used by the Finder applet)
@@ -265,7 +281,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--lease`: require exact matching lease id
   - `--fence`: require exact matching generation fence
   - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
-- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--grant-stdin] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--detach] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
   - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; or DEVICE_SLOT_BROKER)
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
   - `--platform`: filter remote devices by platform: all (default), android, or ios
@@ -280,13 +296,28 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
   - `--ui`: open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold
   - `--no-open`: with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser
-  - `--grant-stdin`: connect to a `device-slot share` grant: emit caller public keys on stderr, read signed grant JSON on stdin, and run without owner prompt
+  - `--detach`: print web_url and a request_id, then exit 0 while a detached worker waits for consent and holds the session (implies --hold; follow with borrow wait|status|release --request)
   - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
-- `device-slot borrow release [--lease <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id (mutating, --dry-run)
+- `device-slot borrow claim [--gui] [--ui] [--no-open] [--hold] [--detach] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--dry-run] -- <cmd...>` — claim a device a Provider pre-authorized with `lend offer`: read its claim link on stdin and run one command or hold the session (mutating, --dry-run)
+  - `--gui`: applet path (the /open claim button): no terminal; open the screen WebUI and report a pre-network failure in a native dialog
+  - `--ui`: open the loopback screen WebUI (connecting, then live) and hold the session; implies --hold
+  - `--no-open`: with --ui: print the single-use screen_ui_url instead of opening the default browser
+  - `--hold`: task mode: print lease endpoints after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
+  - `--detach`: exit 0 with a request_id once a detached worker claimed the offer; follow with borrow wait|status|release --request (implies --hold)
+  - `--transport`: data-plane path mode: auto, direct, or relay (default: this Mac's lend setup transport, auto when unset)
+  - `--direct-timeout`: budget for direct ICE/QUIC setup before auto fallback or direct failure (1s..30s, default 5s)
+  - `--stun`: local STUN server URI (stun:host[:port]) for bounded srflx gathering; never sent to or accepted from peer
+  - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
+  - `--dry-run`: read and check the link (grammar, clock, trusted broker) and print its terms without contacting the broker
+- `device-slot borrow wait [--request <id>] [--timeout <duration>]` — wait for a `borrow --detach` request to go live and print its endpoints (read-only)
+  - `--request`: request id printed by borrow --detach (br-...)
+  - `--timeout`: how long to wait for live (0..10m, default 5m); never cancels the request
+- `device-slot borrow status [--request <id>]` — show the phase of a `borrow --detach` request: pending, connecting, live, or ended with its outcome (read-only)
+  - `--request`: request id printed by borrow --detach (br-...)
+- `device-slot borrow release [--lease <id>] [--request <id>] [--dry-run]` — release an active `borrow --hold` task session by explicit lease id, or a `borrow --detach` request in any phase (mutating, --dry-run)
   - `--lease`: exact lease id of the active borrow --hold session (or DEVICE_SLOT_LEASE; never attaches to latest)
+  - `--request`: request id printed by borrow --detach: releases it while pending, connecting, or live
   - `--dry-run`: check whether the named borrow --hold control socket exists without releasing
-- `device-slot share [--dry-run]` — issue one single-lease, outbound-only remote share grant from stdin JSON (opt-in) (mutating, --dry-run)
-  - `--dry-run`: validate host config, lend-setup guard, stdin grant JSON, and device attachment without leasing or dialing
 - `device-slot version [--check]` — print the build version; --check also looks up the latest release (read-only)
   - `--check`: also look up the latest published release and how this install upgrades (network)
 - `device-slot upgrade [--check] [--dry-run]` — upgrade to the latest release: via brew for a Homebrew install, else a checksum-verified atomic replace (mutating, --dry-run)
@@ -356,6 +387,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | `fence_mismatch` | 5 | false | the presented lease id or fence does not match the active generation |
 | `held_by_other` | 5 | false | the slot is leased by another owner or principal; nothing was changed |
 | `lease_expired` | 5 | false | the lease expired before the operation completed |
+| `lease_pending` | 5 | true | the borrow request is not live yet (waiting for owner consent or connecting); call borrow wait --request again |
 | `lend_route_occupied` | 5 | true | another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired |
 | `no_free_slot` | 5 | true | all online matching slots are currently leased; retry or pass --wait |
 | `preempted` | 5 | false | the lease was preempted by the host owner |
@@ -369,5 +401,5 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
 | `guard_refused` | 6 | false | the delegated lane (non-empty ME_LANE) refused --force release |
 | `lend_own_invitation` | 6 | false | the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead |
 | `service_not_allowed` | 6 | false | the ADB service string is refused under the active lease profile |
-| `share_disabled` | 6 | false | host config has not opted in to device-slot share |
+| `share_disabled` | 6 | false | retired: device-slot share was removed and no command emits this code |
 <!-- END GENERATED: exit-codes -->

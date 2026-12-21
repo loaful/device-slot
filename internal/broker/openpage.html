@@ -271,6 +271,10 @@ p{margin:0;max-width:62ch;text-wrap:pretty}
 .hint-line{display:block;min-height:1.4rem}
 .inline-code{font-family:var(--font-mono);font-size:var(--text-xs);padding:1px 6px;margin-inline:3px;border-radius:var(--radius-nested);background:var(--surface-inset);color:var(--text-primary);max-width:100%;overflow-wrap:anywhere}
 .err-copy{color:var(--text-secondary);font-size:var(--text-sm);line-height:1.55;margin-block-start:var(--space-2)}
+.facts{margin:0 0 var(--space-5);padding:var(--space-2) var(--space-4);border-radius:var(--radius-inner);background:var(--surface-inset);box-shadow:var(--shadow-recess);display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:var(--space-4);min-height:9.5rem;align-content:center}
+.facts dt,.facts dd{margin:0;padding-block:var(--space-1);font-size:var(--text-sm);line-height:1.5}
+.facts dt{color:var(--text-muted)}
+.facts dd{color:var(--text-primary);font-weight:500;min-width:0;overflow-wrap:anywhere}
 [hidden]{display:none!important}
 @media (hover:hover) and (pointer:fine){.lang-btn:hover{color:var(--text-primary)}.btn:hover:not(:disabled){background:var(--accent-hover)}.btn.btn-secondary:hover:not(:disabled){background:var(--surface-hover)}.btn-copy:hover{background:var(--surface-hover);border-color:var(--border-strong)}}
 @media (prefers-reduced-motion:reduce){.panel,.spinner,.progress-bar{animation:none}.spinner{border-color:var(--accent);opacity:.85}.progress-bar{width:100%;opacity:.55}.lang-thumb,.lang-btn,.btn,.btn-copy{transition:opacity 0ms linear}.btn:active,.btn-copy:active{transform:none}}
@@ -325,6 +329,36 @@ p{margin:0;max-width:62ch;text-wrap:pretty}
 <div class="hint-notes">
 <div class="hint-line"><span id="hint-p2-pre">终端备选：运行上方命令</span><span id="hint-p2-post">并粘贴原链接，或使用对方发送的 direct_url。</span></div>
 <div class="hint-line"><span id="hint-p1">首次在这台 Mac 使用请先运行</span><code class="inline-code">device-slot lend setup</code><span id="hint-p3">，完成后点击上方按钮重试。</span></div>
+</div>
+</div>
+</section>
+<section id="claim" class="panel" hidden>
+<div class="panel-head">
+<div class="gate-emblem" aria-hidden="true">
+<svg width="20" height="20" viewBox="0 0 20 20" fill="none"><rect x="5.5" y="2.5" width="9" height="15" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M8.75 14.75h2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+</div>
+<div id="claim-status-row" class="heading-row" role="status" aria-live="polite" aria-busy="false">
+<h2 id="claim-status-text">远程设备已为你准备好</h2>
+<span id="claim-spinner" class="spinner" aria-hidden="true" hidden></span>
+</div>
+</div>
+<p id="claim-lead" class="lead">点击下方按钮后，本机 device-slot 会连接这台远程设备并打开它的屏幕。本机不会借出任何设备，链接只能使用一次。</p>
+<dl class="facts" id="claim-facts">
+<dt id="claim-device-label">设备</dt><dd id="claim-device"></dd>
+<dt id="claim-rights-label">权限</dt><dd id="claim-rights"></dd>
+<dt id="claim-expiry-label">认领截止</dt><dd id="claim-expiry"></dd>
+<dt id="claim-ttl-label">租期上限</dt><dd id="claim-ttl"></dd>
+</dl>
+<div id="claim-cta" class="cta-row"><button type="button" id="claim-open" class="btn"><svg class="btn-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 2.75h3.75V6.5M13 3l-5.25 5.25M7 3.75H4.25A1.5 1.5 0 0 0 2.75 5.25v6.5a1.5 1.5 0 0 0 1.5 1.5h6.5a1.5 1.5 0 0 0 1.5-1.5V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span id="claim-open-label">打开远程设备屏幕</span></button></div>
+<div class="divider" aria-hidden="true"></div>
+<div class="hint">
+<div class="cmd-bar">
+<span class="cmd-code"><span class="cmd-prompt" aria-hidden="true">$</span><code>device-slot borrow claim</code></span>
+<button type="button" id="claim-copy-cmd" class="btn-copy">复制命令</button>
+</div>
+<div class="hint-notes">
+<div class="hint-line"><span id="claim-hint-cli">终端备选：运行上方命令并粘贴原链接。</span></div>
+<div class="hint-line"><span id="claim-hint-setup-pre">首次在这台 Mac 使用请先运行</span><code class="inline-code">device-slot lend setup --broker</code><span id="claim-hint-setup-post">登记团队 broker，完成后点击上方按钮重试。</span></div>
 </div>
 </div>
 </section>
@@ -534,6 +568,110 @@ function approvalLink(hash, search) {
   }
   return "";
 }
+var CLAIM_RIGHTS = { info: 1, view: 1, interact: 1, debug: 1 };
+var CLAIM_KINDS = { android: { physical: 1, emulator: 1 }, ios: { physical: 1, simulator: 1 } };
+// claimOffer turns this page's fragment into a v1 pre-authorized claim offer,
+// or returns null for anything it refuses. Like approvalLink it never
+// percent-decodes, and it accepts exactly what lend.ParseClaimURL accepts
+// (internal/broker/testdata/openpage_claim_vectors.json). The page must be
+// served at the link's own broker: its URL before '#' must equal b + "/open".
+function claimOffer(hash, search, href) {
+  if (search !== "" || hash.charAt(0) !== "#" || hash.length < 2 || hash.length > 512) return null;
+  if (typeof href !== "string" || href.length > 512) return null;
+  var seen = Object.create(null);
+  var count = 0;
+  var items = hash.slice(1).split("&");
+  var keys = ["v", "b", "r", "h", "i", "x", "a", "p", "k", "s", "t"];
+  for (var i = 0; i < items.length; i++) {
+    var eq = items[i].indexOf("=");
+    if (eq < 0) return null;
+    var key = items[i].slice(0, eq);
+    var val = items[i].slice(eq + 1);
+    if (keys.indexOf(key) < 0 || val === "" || !/^[A-Za-z0-9_-]+$/.test(val)) return null;
+    if (Object.prototype.hasOwnProperty.call(seen, key)) return null;
+    seen[key] = val;
+    count++;
+  }
+  if (count !== keys.length || seen.v !== "1") return null;
+  if (!/^[0-9a-f]{32}$/.test(seen.r)) return null;
+  var hBytes = decodeRawB64(seen.h);
+  var iBytes = decodeRawB64(seen.i);
+  if (!hBytes || hBytes.length !== 32 || !iBytes || iBytes.length !== 32) return null;
+  var bBytes = decodeRawB64(seen.b);
+  if (!isValidBrokerOrigin(bBytes)) return null;
+  var broker = String.fromCharCode.apply(null, bBytes);
+  var x = seen.x;
+  if (!/^[1-9][0-9]{0,18}$/.test(x) || (x.length === 19 && x > "9223372036854775807")) return null;
+  if (!Object.prototype.hasOwnProperty.call(CLAIM_RIGHTS, seen.a)) return null;
+  if (!Object.prototype.hasOwnProperty.call(CLAIM_KINDS, seen.p)) return null;
+  if (!Object.prototype.hasOwnProperty.call(CLAIM_KINDS[seen.p], seen.k)) return null;
+  if (seen.s !== "0" && seen.s !== "1") return null;
+  // info has no screen; view and interact always carry one (lend.Request.Validate).
+  if (seen.a === "info" && seen.s !== "0") return null;
+  if ((seen.a === "view" || seen.a === "interact") && seen.s !== "1") return null;
+  if (!/^[1-9][0-9]{1,3}$/.test(seen.t) || Number(seen.t) > 7200) return null;
+  var hashIdx = href.indexOf("#");
+  if (hashIdx < 0 || href.slice(0, hashIdx) !== broker + "/open") return null;
+  var frag = "v=1&b=" + seen.b + "&r=" + seen.r + "&h=" + seen.h + "&i=" + seen.i + "&x=" + x +
+    "&a=" + seen.a + "&p=" + seen.p + "&k=" + seen.k + "&s=" + seen.s + "&t=" + seen.t;
+  var link = "device-slot://claim#" + frag;
+  if (link.length > 512) return null;
+  return { link: link, rights: seen.a, platform: seen.p, kind: seen.k, screen: seen.s === "1", ttl: Number(seen.t), expiry: Number(x) };
+}
+var CLAIM_COPY = {
+  zh: {
+    statusReady: "远程设备已为你准备好",
+    statusLaunching: "正在唤起本机 device-slot…",
+    statusOpened: "已请求打开本机 device-slot",
+    leadDefault: "点击下方按钮后，本机 device-slot 会连接这台远程设备并打开它的屏幕。本机不会借出任何设备，链接只能使用一次。",
+    leadNoScreen: "这台远程设备只开放设备信息，没有可打开的屏幕。请在终端运行下方命令并粘贴原链接。本机不会借出任何设备，链接只能使用一次。",
+    leadLaunching: "正在向系统请求唤起本机 device-slot，连接后会打开远程设备屏幕。",
+    leadOpened: "已发送唤起请求，请在本机 device-slot 窗口继续；若未弹出，可点击下方按钮重试。",
+    deviceLabel: "设备",
+    rightsLabel: "权限",
+    expiryLabel: "认领截止",
+    ttlLabel: "租期上限",
+    platform: { android: "Android", ios: "iOS" },
+    kind: { physical: "真机", emulator: "模拟器（emulator）", simulator: "模拟器（simulator）" },
+    rights: { info: "仅设备信息（无屏幕）", view: "只看屏幕", interact: "查看并操作屏幕", debug: "调试（屏幕与设备命令）" },
+    expiryIn: function (m) { return m < 1 ? "不到 1 分钟后过期" : "约 " + m + " 分钟后过期"; },
+    ttl: function (m) { return m + " 分钟"; },
+    btnOpen: "打开远程设备屏幕",
+    btnLaunching: "正在请求打开 device-slot…",
+    btnRetry: "重新打开远程设备屏幕",
+    hintCli: "终端备选：运行上方命令并粘贴原链接。",
+    hintSetupPre: "首次在这台 Mac 使用请先运行",
+    hintSetupPost: "登记团队 broker，完成后点击上方按钮重试。",
+    expiredHeading: "链接已过期",
+    expired: "此远程设备认领链接已过期，请让设备提供方重新生成链接。"
+  },
+  en: {
+    statusReady: "A remote device is ready for you",
+    statusLaunching: "Launching local device-slot…",
+    statusOpened: "Launch request sent to this Mac",
+    leadDefault: "Clicking below has device-slot on this Mac connect to this remote device and open its screen. Nothing on this Mac is lent, and the link works once.",
+    leadNoScreen: "This remote device shares device info only, with no screen to open. Run the command below in a terminal and paste the link. Nothing on this Mac is lent, and the link works once.",
+    leadLaunching: "Asking your Mac to open device-slot. It opens the remote device screen once connected.",
+    leadOpened: "Launch request sent. Continue in the local device-slot window, or click below to try again.",
+    deviceLabel: "Device",
+    rightsLabel: "Access",
+    expiryLabel: "Claim by",
+    ttlLabel: "Lease up to",
+    platform: { android: "Android", ios: "iOS" },
+    kind: { physical: "physical device", emulator: "emulator", simulator: "simulator" },
+    rights: { info: "Device info only (no screen)", view: "View the screen", interact: "View and control the screen", debug: "Debug (screen and device commands)" },
+    expiryIn: function (m) { return m < 1 ? "expires in under 1 minute" : "expires in about " + m + " min"; },
+    ttl: function (m) { return m + " min"; },
+    btnOpen: "Open the remote device screen",
+    btnLaunching: "Requesting device-slot…",
+    btnRetry: "Open the remote device screen again",
+    hintCli: "Terminal fallback: run the command above and paste the link.",
+    hintSetupPre: "First time on this Mac? Run ",
+    hintSetupPost: " to trust your team broker, then retry above.",
+    expiredHeading: "Link expired",
+    expired: "This remote-device claim link has expired. Ask the device provider for a new one."
+  }
+};
 var OPEN_COPY = {
   zh: {
     langAttr: "zh-CN",
@@ -595,6 +733,9 @@ function setAttr(el, name, val) {
 function main() {
   var currentLang = "zh";
   var currentLink = "";
+  var pageKind = "lend";
+  var claim = null;
+  var invalidReason = "invalid";
   var viewMode = "invalid";
   var launchLocked = false;
   var copied = false;
@@ -630,10 +771,11 @@ function main() {
       btnEn.className = "lang-btn" + (currentLang === "en" ? " is-active" : "");
       setAttr(btnEn, "aria-pressed", currentLang === "en" ? "true" : "false");
     }
+    var cc = CLAIM_COPY[currentLang] || CLAIM_COPY.zh;
     var invHeading = byId("invalid-heading");
-    if (invHeading) invHeading.textContent = c.invalidHeading;
+    if (invHeading) invHeading.textContent = invalidReason === "expired" ? cc.expiredHeading : c.invalidHeading;
     var invText = byId("invalid-text");
-    if (invText) invText.textContent = c.invalid;
+    if (invText) invText.textContent = invalidReason === "expired" ? cc.expired : c.invalid;
     var roTitle = byId("role-owner-title");
     var roDesc = byId("role-owner-desc");
     var rcTitle = byId("role-caller-title");
@@ -652,6 +794,8 @@ function main() {
     if (h3) h3.textContent = c.hint3;
     var copyBtn = byId("copy-cmd");
     if (copyBtn) copyBtn.textContent = copied ? c.btnCopied : c.btnCopyCmd;
+    var claimCopyBtn = byId("claim-copy-cmd");
+    if (claimCopyBtn) claimCopyBtn.textContent = copied ? c.btnCopied : c.btnCopyCmd;
 
     var readyEl = byId("ready");
     var invalidEl = byId("invalid");
@@ -661,8 +805,10 @@ function main() {
     var spinner = byId("spinner");
     var statusText = byId("status-text");
     var leadText = byId("lead-text");
+    var claimEl = byId("claim");
     if (viewMode === "invalid") {
       if (readyEl) readyEl.hidden = true;
+      if (claimEl) claimEl.hidden = true;
       if (invalidEl) invalidEl.hidden = false;
       if (progressTrack) progressTrack.hidden = true;
       if (spinner) spinner.hidden = true;
@@ -675,8 +821,15 @@ function main() {
       return;
     }
 
-    if (readyEl) readyEl.hidden = false;
     if (invalidEl) invalidEl.hidden = true;
+    if (pageKind === "claim") {
+      if (readyEl) readyEl.hidden = true;
+      if (claimEl) claimEl.hidden = false;
+      renderClaim(cc, progressTrack);
+      return;
+    }
+    if (claimEl) claimEl.hidden = true;
+    if (readyEl) readyEl.hidden = false;
 
     if (viewMode === "launching") {
       if (readyEl) readyEl.className = "panel is-launching";
@@ -723,6 +876,59 @@ function main() {
         setAttr(openEl, "aria-disabled", "false");
         setAttr(openEl, "aria-busy", "false");
       }
+    }
+  }
+
+  function renderClaim(cc, progressTrack) {
+    var el = byId("claim");
+    var statusRow = byId("claim-status-row");
+    var spinner = byId("claim-spinner");
+    var statusText = byId("claim-status-text");
+    var leadText = byId("claim-lead");
+    var openEl = byId("claim-open");
+    var cta = byId("claim-cta");
+    var label = byId("claim-open-label");
+    var pairs = [
+      ["claim-device-label", cc.deviceLabel], ["claim-rights-label", cc.rightsLabel],
+      ["claim-expiry-label", cc.expiryLabel], ["claim-ttl-label", cc.ttlLabel],
+      ["claim-device", cc.platform[claim.platform] + " · " + cc.kind[claim.kind]],
+      ["claim-rights", cc.rights[claim.rights]],
+      ["claim-expiry", cc.expiryIn(Math.max(0, Math.floor((claim.expiry * 1000 - Date.now()) / 60000)))],
+      ["claim-ttl", cc.ttl(Math.ceil(claim.ttl / 60))],
+      ["claim-hint-cli", cc.hintCli], ["claim-hint-setup-pre", cc.hintSetupPre], ["claim-hint-setup-post", cc.hintSetupPost]
+    ];
+    for (var i = 0; i < pairs.length; i++) {
+      var node = byId(pairs[i][0]);
+      if (node) node.textContent = pairs[i][1];
+    }
+    var launching = viewMode === "launching";
+    var opened = viewMode === "opened";
+    if (el) el.className = launching ? "panel is-launching" : opened ? "panel is-opened" : "panel";
+    if (progressTrack) progressTrack.hidden = !launching;
+    if (spinner) spinner.hidden = !launching;
+    if (statusRow) setAttr(statusRow, "aria-busy", launching || (opened && launchLocked) ? "true" : "false");
+    if (statusText) statusText.textContent = launching ? cc.statusLaunching : opened ? cc.statusOpened : cc.statusReady;
+    if (!currentLink) {
+      // No-screen offer: no launch control, only the CLI command.
+      if (cta) cta.hidden = true;
+      if (leadText) leadText.textContent = cc.leadNoScreen;
+      if (openEl) {
+        openEl.disabled = true;
+        openEl.tabIndex = -1;
+        setAttr(openEl, "aria-disabled", "true");
+      }
+      return;
+    }
+    if (cta) cta.hidden = false;
+    if (leadText) leadText.textContent = launching ? cc.leadLaunching : opened ? cc.leadOpened : cc.leadDefault;
+    if (label) label.textContent = launching ? cc.btnLaunching : opened ? cc.btnRetry : cc.btnOpen;
+    if (openEl) {
+      var locked = launching || (opened && launchLocked);
+      openEl.className = launching ? "btn is-disabled" : opened ? (locked ? "btn btn-secondary is-disabled" : "btn btn-secondary") : "btn";
+      openEl.disabled = locked;
+      openEl.tabIndex = locked ? -1 : 0;
+      setAttr(openEl, "aria-disabled", locked ? "true" : "false");
+      setAttr(openEl, "aria-busy", locked ? "true" : "false");
     }
   }
 
@@ -775,17 +981,20 @@ function main() {
       render();
     });
   }
-  var openEl = byId("open");
-  if (openEl && typeof openEl.addEventListener === "function") {
-    openEl.addEventListener("click", function (ev) {
-      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
-      triggerLaunch();
-    });
+  // The only launch gesture: the lend card's button or the claim card's button.
+  function onOpenClick(ev) {
+    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+    triggerLaunch();
   }
-  var copyBtn = byId("copy-cmd");
-  if (copyBtn && typeof copyBtn.addEventListener === "function") {
-    copyBtn.addEventListener("click", function () {
-      var cmd = "device-slot lend accept";
+  var openButtons = [byId("open"), byId("claim-open")];
+  for (var ob = 0; ob < openButtons.length; ob++) {
+    if (openButtons[ob] && typeof openButtons[ob].addEventListener === "function") {
+      openButtons[ob].addEventListener("click", onOpenClick);
+    }
+  }
+  function bindCopy(btn, cmd) {
+    if (!btn || typeof btn.addEventListener !== "function") return;
+    btn.addEventListener("click", function () {
       var clip = navigator && navigator.clipboard;
       if (!clip || typeof clip.writeText !== "function") {
         copied = false;
@@ -825,6 +1034,8 @@ function main() {
       );
     });
   }
+  bindCopy(byId("copy-cmd"), "device-slot lend accept");
+  bindCopy(byId("claim-copy-cmd"), "device-slot borrow claim");
   if (typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", function () {
       if (document.hidden || document.visibilityState === "hidden") markOpened();
@@ -840,10 +1051,23 @@ function main() {
   if (link.indexOf("device-slot://lend?") === 0 && !validV2PageLocation(window.location.href)) {
     link = "";
   }
+  if (link === "") {
+    claim = claimOffer(window.location.hash, window.location.search, window.location.href);
+    if (claim !== null) {
+      if (claim.expiry * 1000 <= Date.now()) {
+        claim = null;
+        invalidReason = "expired";
+      } else {
+        pageKind = "claim";
+        // A no-screen (info) offer gets no launch link at all.
+        link = claim.rights === "info" ? "" : claim.link;
+      }
+    }
+  }
   try {
     window.history.replaceState(null, "", window.location.pathname);
   } catch (e) {}
-  if (link === "") {
+  if (link === "" && pageKind !== "claim") {
     viewMode = "invalid";
     render();
     return;

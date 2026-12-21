@@ -60,6 +60,7 @@ const (
 	CodeHeldByOther           Code = "held_by_other"
 	CodeResourceLocked        Code = "resource_locked"
 	CodeLendRouteOccupied     Code = "lend_route_occupied"
+	CodeLeasePending          Code = "lease_pending"
 	CodeLeaseExpired          Code = "lease_expired"
 	CodePreempted             Code = "preempted"
 	CodeFenceMismatch         Code = "fence_mismatch"
@@ -130,6 +131,7 @@ var codeTable = []CodeInfo{
 	{CodeHeldByOther, 5, false, "the slot is leased by another owner or principal; nothing was changed"},
 	{CodeResourceLocked, 5, true, "another device-slot process holds the pool lock; retry after details.retry_after_ms"},
 	{CodeLendRouteOccupied, 5, true, "another connection is already handling this lend invitation route; cancel the other approval window and retry while unexpired"},
+	{CodeLeasePending, 5, true, "the borrow request is not live yet (waiting for owner consent or connecting); call borrow wait --request again"},
 	{CodeLeaseExpired, 5, false, "the lease expired before the operation completed"},
 	{CodePreempted, 5, false, "the lease was preempted by the host owner"},
 	{CodeFenceMismatch, 5, false, "the presented lease id or fence does not match the active generation"},
@@ -144,7 +146,7 @@ var codeTable = []CodeInfo{
 	{CodeServiceNotAllowed, 6, false, "the ADB service string is refused under the active lease profile"},
 	{CodeExecutorIsolationUnverified, 6, false, "executor tenant isolation is unverified and the profile is not enrolled"},
 	{CodeCapabilityNotTrusted, 6, false, "requested capability is disallowed under the executor's trust mode"},
-	{CodeShareDisabled, 6, false, "host config has not opted in to device-slot share"},
+	{CodeShareDisabled, 6, false, "retired: device-slot share was removed and no command emits this code"},
 	{CodeLendOwnInvitation, 6, false, "the lend invitation belongs to a running borrow in this state root; send the link to the phone owner instead"},
 }
 
@@ -446,7 +448,9 @@ func Write(s Streams, f Format, r Response, render Renderer) int {
 		}
 		return r.Err.ExitStatus()
 	}
-	fmt.Fprint(s.Out, ensureNL(safe(render, r.Data)))
+	if _, err := fmt.Fprint(s.Out, ensureNL(safe(render, r.Data))); err != nil {
+		return 1
+	}
 	for _, w := range warnings {
 		fmt.Fprintf(s.Err, "warning: %s\n", w)
 	}

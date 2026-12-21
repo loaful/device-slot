@@ -1,5 +1,5 @@
 // Package hostcap is the Host-side capability driver seam (v0.9.0 spec §4,
-// v1.0.0 spec §1.1, §2.1): the lend worker and share coordinate consent,
+// v1.0.0 spec §1.1, §2.1): the lend and offer workers coordinate consent,
 // bootstrap, path negotiation, and teardown through these interfaces, and
 // platform drivers (internal/androidhost, internal/ioshost) supply device
 // discovery, revocable device access, and capability services on a committed

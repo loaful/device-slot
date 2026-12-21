@@ -208,7 +208,7 @@ type HostAuth struct {
 	Ticket                *Ticket
 	HostPriv              ed25519.PrivateKey
 	HostEphPriv           *ecdh.PrivateKey
-	ExpectedCallerEd25519 ed25519.PublicKey // optional: for share grants, proves Caller holds caller_pub_key even under forced relay
+	ExpectedCallerEd25519 ed25519.PublicKey // optional: for claim sessions, proves Caller holds the ticket CallerIDPub even under forced relay
 	CheckFence            FenceCheck
 	CheckDeadline         DeadlineCheck
 	CtlCheckFence         FenceCheck    // generation-only check for ctl lane (independent of bridge.CheckActive, spec §5.3)

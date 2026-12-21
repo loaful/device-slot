@@ -71,7 +71,16 @@ type LendLeaseMeta struct {
 	CallerFP string `json:"caller_fp"`
 	Broker   string `json:"broker"`
 	Model    string `json:"model,omitempty"`
+	// Phase is set on a `lend offer` lease: offered until a valid claim
+	// activates it, then active. Empty on a consent-granted lend.
+	Phase string `json:"phase,omitempty"`
 }
+
+// Lend offer lease phases (LendLeaseMeta.Phase).
+const (
+	LendPhaseOffered = "offered"
+	LendPhaseActive  = "active"
+)
 
 // LeaseRecord is the persisted JSON shape at <stateDir>/leases/<serial>.json.
 type LeaseRecord struct {
@@ -725,6 +734,14 @@ func ReadAndReapLeases(stateDir string, now time.Time, pidAlive func(int) bool, 
 				liveIDs[rec.LeaseID] = true
 			}
 		} else if mutate {
+			// A dead lend worker leaves its recovery record before its lease
+			// goes; if that record cannot be written, keep the file so the
+			// next mutating reap retries (spec §4.4).
+			if rec.Transport == LendTransport {
+				if err := recordReapedLend(stateDir, rec, now); err != nil {
+					continue
+				}
+			}
 			_ = os.Remove(fullPath)
 		}
 	}
@@ -839,7 +856,7 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 			continue
 		}
 		if rec.CleanupPending {
-			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "remote"
 			if cur, exists := out[serial]; !exists {
 				detail := rec.CleanupDetail
 				if detail == "" {
@@ -868,7 +885,7 @@ func ReadEffectiveCleanupPending(stateDir string, now time.Time, pidAlive func(i
 			continue
 		}
 		if !IsLeaseAlive(rec, now, pidAlive) && len(rec.ReverseTargets) > 0 {
-			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "share" || rec.Transport == "remote"
+			isRemote := rec.Lend != nil || rec.Transport == "lend" || rec.Transport == "remote"
 			if cur, exists := out[serial]; !exists {
 				ports := make([]string, 0, len(rec.ReverseTargets))
 				for _, t := range rec.ReverseTargets {

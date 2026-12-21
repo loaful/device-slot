@@ -19,12 +19,6 @@ var (
 	whatwgNumLblRe = regexp.MustCompile(`^(?:[0-9]+|0x[0-9a-f]*)$`)
 )
 
-// CheckShareBrokerURL refuses a broker URL that must not be shared or stored:
-// not http(s)/ws(s), plain http/ws to a non-loopback host, userinfo, a query,
-// or a fragment. It checks the raw string before any normalization (the relay
-// client keeps userinfo), and its errors never quote the URL, which may carry
-// a credential.
-//
 //go:noinline
 func badCheckBrokerURL(why string) error {
 	return envelope.New(envelope.CodeInvalidInput, "broker URL %s; it is never printed or stored that way", why)
@@ -35,7 +29,12 @@ func badNormBrokerURL(why string) (string, error) {
 	return "", envelope.New(envelope.CodeInvalidInput, "broker URL %s", why)
 }
 
-func CheckShareBrokerURL(raw string) error {
+// CheckBrokerURL refuses a broker URL that must not be printed or stored:
+// not http(s)/ws(s), plain http/ws to a non-loopback host, userinfo, a query,
+// or a fragment. It checks the raw string before any normalization (the relay
+// client keeps userinfo), and its errors never quote the URL, which may carry
+// a credential.
+func CheckBrokerURL(raw string) error {
 	bad := badCheckBrokerURL
 	if why := sanitize.Check(sanitize.URL, raw); why != "" {
 		if strings.Contains(why, "userinfo") {
@@ -79,13 +78,13 @@ func IsLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// NormalizeShareBrokerURL validates raw under CheckShareBrokerURL and returns
+// NormalizeBrokerURL validates raw under CheckBrokerURL and returns
 // its exact canonical origin + prefix (https for https/wss, http for loopback
 // http/ws, lowercased host, default port stripped, clean ASCII path without
 // percent-encoding or trailing slash). Errors never quote raw.
-func NormalizeShareBrokerURL(raw string) (string, error) {
+func NormalizeBrokerURL(raw string) (string, error) {
 	bad := badNormBrokerURL
-	if err := CheckShareBrokerURL(raw); err != nil {
+	if err := CheckBrokerURL(raw); err != nil {
 		return "", err
 	}
 	if strings.ContainsAny(raw, `%\<>"`) {

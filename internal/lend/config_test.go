@@ -205,50 +205,29 @@ func TestLendHistoryAppendReadBoundedAndNoSecrets(t *testing.T) {
 	}
 }
 
-func TestLendConfigShareOptInAndSetupDetection(t *testing.T) {
-	stateDir := t.TempDir()
-	cfg, existed, err := lend.LoadConfig(stateDir)
-	if err != nil || existed || cfg.ShareEnabled || cfg.HasLendSetupConfig() {
-		t.Fatalf("default config = (%+v, %v, %v), want share disabled and no lend setup", cfg, existed, err)
-	}
-
-	if _, err := lend.SaveConfig(stateDir, lend.Config{
-		Version:      lend.ConfigVersion,
-		ShareEnabled: true,
-		ShareBrokers: []string{"https://relay.example.com/slot/", "http://127.0.0.1:8080/slot"},
-	}); err != nil {
-		t.Fatalf("SaveConfig share: %v", err)
-	}
-	loaded, existed, err := lend.LoadConfig(stateDir)
-	if err != nil || !existed || !loaded.ShareEnabled || loaded.HasLendSetupConfig() {
-		t.Fatalf("loaded share config = (%+v, %v, %v), want share_enabled=true and HasLendSetupConfig=false", loaded, existed, err)
-	}
-	if len(loaded.ShareBrokers) != 2 || loaded.ShareBrokers[0] != "http://127.0.0.1:8080/slot" || loaded.ShareBrokers[1] != "https://relay.example.com/slot" {
-		t.Fatalf("loaded share_brokers = %v", loaded.ShareBrokers)
-	}
-
-	loaded.Brokers = []string{"https://relay.example.com/slot"}
-	if !loaded.HasLendSetupConfig() {
-		t.Fatal("expected HasLendSetupConfig=true when brokers configured")
-	}
-	ka := false
-	if !(lend.Config{Version: 1, ShareEnabled: true, KeepAwake: &ka}).HasLendSetupConfig() {
-		t.Fatal("expected HasLendSetupConfig=true when keep_awake configured")
-	}
-	if !(lend.Config{Version: 1, ShareEnabled: true, Transport: lend.TransportRelay}).HasLendSetupConfig() {
-		t.Fatal("expected HasLendSetupConfig=true when transport configured")
-	}
-	if !(lend.Config{Version: 1, ShareEnabled: true, MaxTTLSec: 600}).HasLendSetupConfig() {
-		t.Fatal("expected HasLendSetupConfig=true when max_ttl_sec configured")
-	}
-	if !(lend.Config{Version: 1, ShareEnabled: true, ADBPath: "/usr/local/bin/adb"}).HasLendSetupConfig() {
-		t.Fatal("expected HasLendSetupConfig=true when adb_path configured")
-	}
-	stunOff := false
-	if !(lend.Config{Version: 1, ShareEnabled: true, STUN: &stunOff}).HasLendSetupConfig() {
-		t.Fatal("expected HasLendSetupConfig=true when stun configured")
-	}
-	if _, err := (lend.Config{Version: 1, ShareEnabled: true, ShareBrokers: []string{"http://remote.example.com/slot"}}).Normalize(); err == nil || envelope.As(err).Code != envelope.CodeInvalidInput {
-		t.Fatalf("invalid share_brokers = %v, want invalid_input", err)
+// TestLendConfigRetiredShareKeysFailLoudly witnesses spec §9.13 (ruling P4):
+// a config still carrying a key retired with `device-slot share` fails
+// loading with a hint that names the key and says to delete it.
+func TestLendConfigRetiredShareKeysFailLoudly(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"share_enabled", "true"},
+		{"share_brokers", `["https://relay.example.com/slot"]`},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(lend.LendDir(dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw := `{"version":1,"brokers":["https://relay.example.com/slot"],"` + tc.key + `":` + tc.value + "}"
+			if err := os.WriteFile(lend.ConfigPath(dir), []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := lend.LoadConfig(dir)
+			ae := envelope.As(err)
+			if err == nil || ae.Code != envelope.CodeInvalidInput || !strings.Contains(ae.Message, tc.key) ||
+				!strings.Contains(ae.Hint, "delete") || !strings.Contains(ae.Hint, tc.key) {
+				t.Fatalf("LoadConfig = %v (hint %q)", err, ae.Hint)
+			}
+		})
 	}
 }

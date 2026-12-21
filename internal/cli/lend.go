@@ -27,6 +27,7 @@ import (
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/slot"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/upgrade"
@@ -110,6 +111,7 @@ func lendVerbs(program string) []*registry.Verb {
 			Run:  runLendAccept,
 			Text: textLendAccept,
 		},
+		lendOfferVerb(program),
 		{
 			Path:    []string{"lend", "status"},
 			Summary: "list active click-to-lend leases from pool lease files and recent ended lends, or reopen live lend pages on macOS",
@@ -819,7 +821,6 @@ func runLendSetup(env *registry.Env, in registry.Input) (registry.Result, error)
 	autoRecorded := ""
 	next := cfg
 	next.Brokers = append([]string(nil), cfg.Brokers...)
-	next.ShareBrokers = append([]string(nil), cfg.ShareBrokers...)
 	if cfg.KeepAwake != nil {
 		v := *cfg.KeepAwake
 		next.KeepAwake = &v
@@ -1611,47 +1612,18 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		}
 	}
 
-	ownerSTUN := cfg.EffectiveSTUN()
-	turnURI, turnCred := ownerTURNProviderFor(cfg)
 	var onWDAStatus func(string)
 	if guiSess != nil {
 		onWDAStatus = guiSess.onWDAStatus
 	}
-	iosWDACfg := iosWDAConfigFromLend(stateDir, cfg)
-	res, err := lend.RunWorker(workerCtx, inv, lend.WorkerConfig{
-		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
-			tunnel.PlatformAndroid: androidhost.Driver{},
-			tunnel.PlatformIOS: ioshost.Driver{
-				Ops:      lendIOSOpsFor(env),
-				Getenv:   env.Getenv,
-				PIDAlive: mgr.Proc.Alive,
-				WDA:      iosWDACfg,
-			},
-		}},
-		StateDir:          stateDir,
-		ConfiguredBrokers: cfg.Brokers,
-		MaxTTL:            cfg.EffectiveMaxTTL(),
-		Transport:         cfg.EffectiveTransport(),
-		STUN:              &ownerSTUN,
-		STUNURI:           cfg.EffectiveSTUNURI(),
-		TURNURI:           turnURI,
-		TURNCredential:    turnCred,
-		Direct:            directProviderFor(env),
-		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
-			return discoverLendDevices(dctx, env, cfg, adbPort)
-		},
-		DialUpstream:     lendUpstreamDialer(svc.upstreamDialer, adbPort),
-		StartControl:     startControl,
-		Presenter:        presenter,
-		OwnerName:        ownerName,
-		Now:              env.Now,
-		NowMono:          svc.nowMono,
-		SelfPID:          selfPID,
-		PIDAlive:         mgr.Proc.Alive,
-		OnRIDLocked:      onRIDLocked,
-		OnGrantActivated: onActivated,
-		OnWDAStatus:      onWDAStatus,
-	})
+	wc := hostLendWorkerConfig(env, stateDir, cfg, adbPort, mgr)
+	wc.StartControl = startControl
+	wc.Presenter = presenter
+	wc.OwnerName = ownerName
+	wc.OnRIDLocked = onRIDLocked
+	wc.OnGrantActivated = onActivated
+	wc.OnWDAStatus = onWDAStatus
+	res, err := lend.RunWorker(workerCtx, inv, wc)
 	if guiSess != nil {
 		if openErr := guiSess.browserOpenErr(); openErr != nil && envelope.As(err).Code != envelope.CodeDeviceCodeExpired {
 			err = openErr
@@ -1674,6 +1646,51 @@ func runLendAccept(env *registry.Env, in registry.Input) (registry.Result, error
 		return registry.Result{}, err
 	}
 	return ok(res)
+}
+
+// startControlAdapter binds a lend worker's per-lease 0600 control socket.
+func startControlAdapter(dir, leaseID string, fence uint64, onRevoke func(envelope.Code) error) (lend.ControlHandle, error) {
+	return adbadapter.StartControlServer(dir, leaseID, fence, onRevoke)
+}
+
+// hostLendWorkerConfig composes the Provider side shared by `lend accept` and
+// `lend offer`: the Android/iOS hostcap.Router, owner transport/STUN/TURN
+// policy and TTL cap, device discovery, the upstream dialer, and the default
+// control socket starter.
+func hostLendWorkerConfig(env *registry.Env, stateDir string, cfg lend.Config, adbPort string, mgr *slot.Manager) lend.WorkerConfig {
+	svc := servicesOf(env)
+	ownerSTUN := cfg.EffectiveSTUN()
+	turnURI, turnCred := ownerTURNProviderFor(cfg)
+	return lend.WorkerConfig{
+		HostDriver: hostcap.Router{Drivers: map[string]hostcap.Driver{
+			tunnel.PlatformAndroid: androidhost.Driver{},
+			tunnel.PlatformIOS: ioshost.Driver{
+				Ops:      lendIOSOpsFor(env),
+				Getenv:   env.Getenv,
+				PIDAlive: mgr.Proc.Alive,
+				WDA:      iosWDAConfigFromLend(stateDir, cfg),
+			},
+		}},
+		StateDir:          stateDir,
+		ConfiguredBrokers: cfg.Brokers,
+		MaxTTL:            cfg.EffectiveMaxTTL(),
+		Transport:         cfg.EffectiveTransport(),
+		STUN:              &ownerSTUN,
+		STUNURI:           cfg.EffectiveSTUNURI(),
+		TURNURI:           turnURI,
+		TURNCredential:    turnCred,
+		Direct:            directProviderFor(env),
+		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
+			return discoverLendDevices(dctx, env, cfg, adbPort)
+		},
+		DialUpstream: lendUpstreamDialer(svc.upstreamDialer, adbPort),
+		StartControl: startControlAdapter,
+		OwnerName:    resolveApprover(env, ""),
+		Now:          env.Now,
+		NowMono:      svc.nowMono,
+		SelfPID:      mgr.Proc.SelfPID(),
+		PIDAlive:     mgr.Proc.Alive,
+	}
 }
 
 func readTURNSecretFromStdin(r io.Reader, inTTY bool) (string, error) {
@@ -1756,6 +1773,8 @@ type activeLendStatus struct {
 	TTLSec        int    `json:"ttl_sec"`
 	RemainingSec  int64  `json:"remaining_sec"`
 	ControlSocket string `json:"control_socket"`
+	// Phase is offered or active for a `lend offer` lease; empty otherwise.
+	Phase string `json:"phase,omitempty"`
 }
 
 type lendStatusOutput struct {
@@ -1822,7 +1841,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			LeaseID:       rec.LeaseID,
 			Platform:      rec.Platform,
 			DeviceKind:    rec.Kind,
-			Serial:        rec.Serial,
+			Serial:        lendDeviceID(rec),
 			Fence:         rec.Fence,
 			StartedAt:     rec.CreatedAt,
 			ExpiresAt:     rec.ExpiresAt,
@@ -1835,6 +1854,7 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 			item.CallerFP = rec.Lend.CallerFP
 			item.Broker = rec.Lend.Broker
 			item.Model = rec.Lend.Model
+			item.Phase = rec.Lend.Phase
 		}
 		active = append(active, item)
 	}
@@ -1863,12 +1883,12 @@ func runLendStatus(env *registry.Env, in registry.Input) (registry.Result, error
 				} else {
 					failedReopens = append(failedReopens, rerr)
 				}
-				warnings = append(warnings, fmt.Sprintf("reopen %s (%s): %s", rec.Serial, rec.LeaseID, ae.Message))
+				warnings = append(warnings, fmt.Sprintf("reopen %s (%s): %s", lendDeviceID(rec), rec.LeaseID, ae.Message))
 				continue
 			}
 			if oerr := openLendPageURL(ctx, svc.mac, launchURL); oerr != nil {
 				failedReopens = append(failedReopens, oerr)
-				warnings = append(warnings, fmt.Sprintf("open browser for %s (%s): %s", rec.Serial, rec.LeaseID, envelope.As(oerr).Message))
+				warnings = append(warnings, fmt.Sprintf("open browser for %s (%s): %s", lendDeviceID(rec), rec.LeaseID, envelope.As(oerr).Message))
 				continue
 			}
 			opened = append(opened, rec.LeaseID)
@@ -1943,8 +1963,12 @@ func textLendStatus(d any) string {
 		if a.Model != "" {
 			name = a.Model + " (" + a.Serial + ")"
 		}
-		fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  caller_fp=%s  remaining=%ds\n",
-			name, a.LeaseID, a.Fence, a.Rights, a.CallerFP, a.RemainingSec)
+		phase := ""
+		if a.Phase != "" {
+			phase = "  phase=" + a.Phase
+		}
+		fmt.Fprintf(&b, "  %s  lease=%s  fence=%d  rights=%s  caller_fp=%s  remaining=%ds%s\n",
+			name, a.LeaseID, a.Fence, a.Rights, a.CallerFP, a.RemainingSec, phase)
 	}
 	if len(o.Recent) > 0 {
 		fmt.Fprintf(&b, "Recent lends: %d\n", len(o.Recent))
@@ -2034,7 +2058,7 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 			Stopped: false,
 			DryRun:  true,
 			LeaseID: target.LeaseID,
-			Serial:  target.Serial,
+			Serial:  lendDeviceID(target),
 			Fence:   target.Fence,
 			Rights:  rights,
 		})
@@ -2053,11 +2077,11 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 		return registry.Result{}, envelope.New(
 			ae.Code,
 			"revocation barrier completed for %s (lease %s fence %d), but pool lease cleanup failed: %s",
-			target.Serial, target.LeaseID, target.Fence, ae.Message,
+			lendDeviceID(target), target.LeaseID, target.Fence, ae.Message,
 		).WithDetails(map[string]any{
 			"barrier_completed": true,
 			"pool_released":     false,
-			"serial":            target.Serial,
+			"serial":            lendDeviceID(target),
 			"lease_id":          target.LeaseID,
 			"fence":             target.Fence,
 		})
@@ -2069,7 +2093,7 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 		PoolReleased:     true,
 		DryRun:           false,
 		LeaseID:          target.LeaseID,
-		Serial:           target.Serial,
+		Serial:           lendDeviceID(target),
 		Fence:            target.Fence,
 		Rights:           rights,
 	})
@@ -2078,21 +2102,21 @@ func runLendStop(env *registry.Env, in registry.Input) (registry.Result, error) 
 func selectLendToStop(program string, path []string, recs []store.LeaseRecord, serialFilter, leaseFilter string, hasFence bool, fenceFilter uint64) (store.LeaseRecord, error) {
 	if serialFilter != "" {
 		for _, rec := range recs {
-			if rec.Serial != serialFilter {
+			if rec.Serial != serialFilter && lendDeviceID(rec) != serialFilter {
 				continue
 			}
 			if leaseFilter != "" && rec.LeaseID != leaseFilter {
 				return store.LeaseRecord{}, envelope.New(
 					envelope.CodeFenceMismatch,
 					"slot %s is held by newer lend %s (fence %d), not %s",
-					rec.Serial, rec.LeaseID, rec.Fence, leaseFilter,
+					lendDeviceID(rec), rec.LeaseID, rec.Fence, leaseFilter,
 				)
 			}
 			if hasFence && rec.Fence != fenceFilter {
 				return store.LeaseRecord{}, envelope.New(
 					envelope.CodeFenceMismatch,
 					"slot %s active lend %s has fence %d, not %d",
-					rec.Serial, rec.LeaseID, rec.Fence, fenceFilter,
+					lendDeviceID(rec), rec.LeaseID, rec.Fence, fenceFilter,
 				)
 			}
 			return rec, nil
@@ -2109,7 +2133,7 @@ func selectLendToStop(program string, path []string, recs []store.LeaseRecord, s
 				return store.LeaseRecord{}, envelope.New(
 					envelope.CodeFenceMismatch,
 					"active lend %s on %s has fence %d, not %d",
-					rec.LeaseID, rec.Serial, rec.Fence, fenceFilter,
+					rec.LeaseID, lendDeviceID(rec), rec.Fence, fenceFilter,
 				)
 			}
 			return rec, nil
@@ -2130,7 +2154,7 @@ func selectLendToStop(program string, path []string, recs []store.LeaseRecord, s
 	if len(recs) > 1 {
 		serials := make([]string, 0, len(recs))
 		for _, rec := range recs {
-			serials = append(serials, rec.Serial)
+			serials = append(serials, lendDeviceID(rec))
 		}
 		return store.LeaseRecord{}, registry.UsageFor(
 			program, path,
@@ -2143,10 +2167,16 @@ func selectLendToStop(program string, path []string, recs []store.LeaseRecord, s
 		return store.LeaseRecord{}, envelope.New(
 			envelope.CodeFenceMismatch,
 			"active lend %s on %s has fence %d, not %d",
-			rec.LeaseID, rec.Serial, rec.Fence, fenceFilter,
+			rec.LeaseID, lendDeviceID(rec), rec.Fence, fenceFilter,
 		)
 	}
 	return rec, nil
+}
+
+// lendDeviceID is the device id lend status and stop print and accept: the
+// serial on Android, a stable fingerprint for an iOS UDID.
+func lendDeviceID(rec store.LeaseRecord) string {
+	return lend.RedactedDeviceID(rec.Platform, rec.Serial)
 }
 
 func textLendStop(d any) string {
@@ -2158,7 +2188,7 @@ func textLendStop(d any) string {
 }
 
 // lendUpstreamDialer returns the host upstream ADB dialer for a lend worker:
-// the Process.UpstreamDialer test override when set (as share uses), else
+// the Process.UpstreamDialer test override when set (as tests use), else
 // the real adb server on adbPort.
 func lendUpstreamDialer(override adbbridge.UpstreamDialer, adbPort string) adbbridge.UpstreamDialer {
 	if override != nil {

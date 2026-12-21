@@ -88,7 +88,8 @@ func TestApproverAppletRefusesV1ApproveLinks(t *testing.T) {
 // TestApproverAppletV2LendStdinAndFinderReopen compiles the real applet v2
 // source and proves:
 //  1. device-slot://lend?... is passed strictly on stdin to `lend accept --gui`
-//     (never in argv, hostile shell syntax never runs a shell, newlines refused);
+//     and device-slot://claim#... to `borrow claim --gui` (never in argv,
+//     hostile shell syntax never runs a shell, newlines refused);
 //  2. Finder `on run` (`reopenLends`) invokes `lend status --open --gui` with
 //     the bound state root and stripped PATH.
 func TestApproverAppletV2LendStdinAndFinderReopen(t *testing.T) {
@@ -170,6 +171,39 @@ func TestApproverAppletV2LendStdinAndFinderReopen(t *testing.T) {
 	}
 	if _, err := os.Stat(pwned); !os.IsNotExist(err) {
 		t.Fatal("hostile lend URL executed through a shell")
+	}
+
+	// 1b. A claim link goes strictly on stdin to `borrow claim --gui`.
+	resetFiles()
+	claimURL := "device-slot://claim#v=1&b=aHR0cHM6Ly9leGFtcGxlLnRlc3Q&r=0123456789abcdef0123456789abcdef&k=AAAA&i=" + secretCanary + "&x=9999999999"
+	out, err = exec.Command("/usr/bin/osascript",
+		"-e", "on run argv",
+		"-e", "set s to load script POSIX file (item 1 of argv)",
+		"-e", "return s's approveLink(item 2 of argv, item 3 of argv)",
+		"-e", "end run",
+		scpt, claimURL, bundle).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "started" {
+		t.Fatalf("approveLink(claim) = (%q, %v), want started", out, err)
+	}
+	gotArgv, gotStdin = waitDone()
+	wantArgv = "[borrow]\n[claim]\n[--gui]\nSTATE=/tmp/lend state\nHOME=" + boundHome + "\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
+	if gotArgv != wantArgv || strings.Contains(gotArgv, secretCanary) {
+		t.Fatalf("claim argv:\n%s\nwant:\n%s", gotArgv, wantArgv)
+	}
+	if strings.TrimSpace(gotStdin) != claimURL {
+		t.Fatalf("claim stdin = %q", gotStdin)
+	}
+	for _, refused := range []string{"device-slot://claim?v=1", "device-slot://claimx#v=1", "device-slot://claim#v=1\ninjected"} {
+		resetFiles()
+		out, err = exec.Command("/usr/bin/osascript",
+			"-e", "on run argv",
+			"-e", "set s to load script POSIX file (item 1 of argv)",
+			"-e", "return s's approveLink(item 2 of argv, item 3 of argv)",
+			"-e", "end run",
+			scpt, refused, bundle).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "refused" {
+			t.Fatalf("approveLink(%q) = (%q, %v), want refused", refused, out, err)
+		}
 	}
 
 	// 2. Link containing newline is refused and launches nothing.

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image/jpeg"
 	"image/png"
@@ -71,15 +72,26 @@ func screenVerbs(program string) []*registry.Verb {
 				{Name: "max-size", Kind: registry.FlagInt, Min: 1, Max: 1920, Help: "max video dimension (<= 1920)"},
 				{Name: "max-fps", Kind: registry.FlagInt, Min: 1, Max: 60, Help: "max video FPS (<= 60)"},
 				{Name: "bit-rate", Kind: registry.FlagInt, Min: 100000, Max: 8000000, Help: "video bit rate bps (<= 8000000)"},
+				{Name: "ui", Kind: registry.FlagBool, Help: "also serve the loopback screen WebUI for this lease and open it in the default browser"},
+				{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: put the single-use screen_ui_url in the output instead of opening a browser"},
+				{Name: "detach", Kind: registry.FlagBool, Help: "exit 0 once a detached worker holds the lease and serves screen.sock (and the WebUI with --ui)"},
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "preview slot and encoder bounds without mutating"},
 			},
 			Guardrails: []string{
 				"Android-only; write-ahead journal + SHA-256 read-back before launch; 0600 screen.sock in 0500 lease dir",
 				"refuses new sessions while cleanup_pending or unreconciled screen journals exist",
+				"--ui binds only tcp4 127.0.0.1:0; its Release button ends this lease under the serve's own owner, and view rights show no Release button",
+				"--no-open prints a single-use #boot= URL for the local human only; never relay it",
+				"--detach prints the envelope (owner, expires_at, stop_argv) only after the worker holds the lease, screen.sock, the control socket, and the UI; the parent waits up to --wait + 20s",
+				"stop a detached serve with its stop_argv, the UI Release button, or the lease TTL",
 			},
-			Examples: []string{program + " screen serve --serial emulator-5554"},
-			Run:      runScreenServe,
-			Text:     textScreenServe,
+			Examples: []string{
+				program + " screen serve --serial emulator-5554",
+				program + " --json screen serve --serial emulator-5554 --ui --detach",
+				program + " --json screen serve --emulator --detach",
+			},
+			Run:  runScreenServe,
+			Text: textScreenServe,
 		},
 		{
 			Path:     []string{"screen", "tap"},
@@ -196,6 +208,14 @@ type screenServeInfo struct {
 	VideoBitRate int           `json:"video_bit_rate"`
 	DryRun       bool          `json:"dry_run,omitempty"`
 	Changed      bool          `json:"changed"`
+
+	// Set only under --ui or --detach; foreground `screen serve` without
+	// them prints exactly the fields above.
+	Owner          string   `json:"owner,omitempty"`
+	ExpiresAt      string   `json:"expires_at,omitempty"`
+	ScreenUIOpened *bool    `json:"screen_ui_opened,omitempty"`
+	ScreenUIURL    string   `json:"screen_ui_url,omitempty"`
+	StopArgv       []string `json:"stop_argv,omitempty"`
 }
 
 type localScreenSession struct {
@@ -484,10 +504,32 @@ func startLocalScreenSession(ctx context.Context, env *registry.Env, in registry
 }
 
 func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, error) {
+	path := []string{"screen", "serve"}
+	withUI, noOpen, detach := in.Bool("ui"), in.Bool("no-open"), in.Bool("detach")
+	if noOpen && !withUI {
+		return registry.Result{}, registry.UsageFor(env.Program, path, "--no-open requires --ui")
+	}
+	svc := servicesOf(env)
+	if detach && svc.detach == nil && !in.Bool("dry-run") {
+		// Launcher: the worker is `screen serve` itself (BindPID = the
+		// worker). Readiness is local, so the bound is the slot wait plus
+		// the detach startup bound; --wait is never truncated.
+		raw, publish, err := spawnDetached(env, env.Args, nil, in.Duration("wait")+detachStartupBound)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		var info screenServeInfo
+		if err := json.Unmarshal(raw, &info); err != nil || info.LeaseID == "" || info.Socket == "" {
+			publish(false)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "detached screen serve returned malformed output")
+		}
+		return registry.Result{Data: info, Published: publish}, nil
+	}
+
 	runCtx, sigExit, stopSig := signalContext()
 	defer stopSig()
 
-	ls, info, err := startLocalScreenSession(runCtx, env, in, []string{"screen", "serve"})
+	ls, info, err := startLocalScreenSession(runCtx, env, in, path)
 	if err != nil {
 		if code, interrupted := sigExit(); interrupted {
 			return registry.Result{RawExit: &code}, nil
@@ -499,9 +541,38 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 	}
 	defer ls.close(envelope.CodeLeaseExpired)
 
-	meta := envelope.MetaFor("screen.serve", env.Now(), true)
-	meta.TraceID = env.TraceID
-	envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta}, textScreenServe)
+	var warnings []string
+	if withUI {
+		ui, err := startLocalScreenUI(runCtx, env, ls, noOpen)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		defer ui.srv.Close()
+		info.ScreenUIOpened = &ui.opened
+		info.ScreenUIURL = ui.url
+		warnings = ui.warnings
+	}
+	if code, interrupted := sigExit(); interrupted {
+		return registry.Result{RawExit: &code}, nil
+	}
+	if withUI || detach {
+		info.Owner = ls.owner
+		info.ExpiresAt = time.Unix(ls.leaseRes.ExpiresEpoch, 0).UTC().Format(time.RFC3339)
+	}
+	if detach {
+		info.StopArgv = []string{env.Program, "release", ls.leaseRes.Serial, "--owner", ls.owner,
+			"--lease", ls.leaseRes.LeaseID, "--fence", strconv.FormatUint(ls.leaseRes.Fence, 10)}
+		if err := svc.detach.ready(info); err != nil {
+			// The launcher never printed the envelope: roll back the lease
+			// (the deferred close keeps the fence).
+			exitCode := 1
+			return registry.Result{RawExit: &exitCode}, nil
+		}
+	} else {
+		meta := envelope.MetaFor("screen.serve", env.Now(), true)
+		meta.TraceID = env.TraceID
+		envelope.Write(env.Streams, env.Format, envelope.Response{Data: info, Meta: meta, Warnings: warnings}, textScreenServe)
+	}
 
 	exitCode := 0
 	select {
@@ -522,7 +593,16 @@ func textScreenServe(d any) string {
 	if info.DryRun {
 		return fmt.Sprintf("dry-run screen serve serial=%s rights=%s max=%dx%dfps@%d", info.Serial, info.Rights, info.MaxSize, info.MaxFPS, info.VideoBitRate)
 	}
-	return fmt.Sprintf("screen serving serial=%s lease=%s socket=%s rights=%s %dx%d", info.Serial, info.LeaseID, info.Socket, info.Rights, info.Width, info.Height)
+	line := fmt.Sprintf("screen serving serial=%s lease=%s socket=%s rights=%s %dx%d", info.Serial, info.LeaseID, info.Socket, info.Rights, info.Width, info.Height)
+	if info.ScreenUIURL != "" {
+		line += "\nscreen ui: open " + info.ScreenUIURL
+	} else if info.ScreenUIOpened != nil && *info.ScreenUIOpened {
+		line += "\nscreen ui opened in the default browser"
+	}
+	if len(info.StopArgv) > 0 {
+		line += "\nstop: " + strings.Join(info.StopArgv, " ")
+	}
+	return line
 }
 
 func upstreamDialerFor(env *registry.Env, rt slot.RuntimeEnv) (adbbridge.UpstreamDialer, error) {

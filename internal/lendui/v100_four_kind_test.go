@@ -153,9 +153,9 @@ func TestLendUIVirtualDebugNoticeDOM(t *testing.T) {
 
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
-		name          string
-		rights        lend.Rights
-		dev           lend.DeviceOption
+		name     string
+		rights   lend.Rights
+		dev      lend.DeviceOption
 		wantZH   string
 		wantEN   string
 		forbidZH []string

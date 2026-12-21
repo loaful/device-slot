@@ -15,10 +15,23 @@ import (
 )
 
 // Peer roles for `/v1/lend` and `/v1/data` rendezvous channels.
+//
+// On `/v1/lend`, `caller` (waiter) and `host` (joiner) pair a Direction 2
+// invitation; `offer` (waiter, `exp` required) and `claim` (joiner) pair a
+// pre-authorized claim in their own key space, so a cross-direction join
+// finds no waiter.
 const (
 	RoleHost   = "host"
 	RoleCaller = "caller"
+	RoleOffer  = "offer"
+	RoleClaim  = "claim"
 )
+
+// LendReadyFrame is the one text frame a broker sends on a `role=offer`
+// waiter once that waiter is registered and a `claim` can pair with it, and
+// before any spliced frame. `role=caller` waiters never receive it. The
+// Cloudflare Worker sends the same bytes (deploy/cf-broker/src/data.ts).
+const LendReadyFrame = "device-slot-lend-ready/1"
 
 // NormalizeWSURL validates brokerURL and converts http(s) to ws(s).
 func NormalizeWSURL(brokerURL string) (string, error) {

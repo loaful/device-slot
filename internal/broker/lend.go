@@ -28,9 +28,21 @@ const (
 	lendStateExpired
 )
 
+// lendReadyWriteTimeout bounds the ready frame write on a `role=offer` waiter.
+const lendReadyWriteTimeout = 5 * time.Second
+
 type pendingLendChannel struct {
-	rid            string
-	generation     uint64
+	rid        string
+	key        string // route key: rid (caller|host) or "claim/"+rid (offer|claim)
+	generation uint64
+	// Observer frame labels stay device-based: c2h is borrower -> device
+	// owner. The waiter is the borrower on caller|host and the device owner
+	// on offer|claim.
+	waiterDir string
+	joinerDir string
+	// acked is closed once the waiter may receive spliced frames: at once for
+	// `caller`, after the ready frame for `offer`.
+	acked          chan struct{}
 	deadline       time.Time
 	pairedDeadline time.Time
 
@@ -159,10 +171,12 @@ func parseLendQuery(rawQuery string, now time.Time, maxWait time.Duration) (rid,
 	if !seenID || !seenRole || !lendRIDRe.MatchString(rid) {
 		return "", "", time.Time{}, false
 	}
-	if role != relayproto.RoleCaller && role != relayproto.RoleHost {
+	if !isLendWaiterRole(role) && !isLendJoinerRole(role) {
 		return "", "", time.Time{}, false
 	}
-	if seenExp && role != relayproto.RoleCaller {
+	// A waiter (caller, offer) may carry exp; a joiner (host, claim) never
+	// does. An offer requires it.
+	if (seenExp && !isLendWaiterRole(role)) || (role == relayproto.RoleOffer && !seenExp) {
 		return "", "", time.Time{}, false
 	}
 	maxDeadline := now.Add(maxWait)
@@ -184,6 +198,23 @@ func parseLendQuery(rawQuery string, now time.Time, maxWait time.Duration) (rid,
 		}
 	}
 	return rid, role, deadline, true
+}
+
+func isLendWaiterRole(role string) bool {
+	return role == relayproto.RoleCaller || role == relayproto.RoleOffer
+}
+
+func isLendJoinerRole(role string) bool {
+	return role == relayproto.RoleHost || role == relayproto.RoleClaim
+}
+
+// lendRouteKey keys each rendezvous purpose in its own space: Direction 2
+// (caller|host) by rid, pre-authorized claim (offer|claim) by "claim/"+rid.
+func lendRouteKey(role, rid string) string {
+	if role == relayproto.RoleOffer || role == relayproto.RoleClaim {
+		return "claim/" + rid
+	}
+	return rid
 }
 
 func (s *Server) allowLendRateLocked(now time.Time) bool {
@@ -214,11 +245,11 @@ func (s *Server) pruneExpiredPendingLendLocked(now time.Time) {
 	}
 }
 
-func (s *Server) removePendingLend(rid string, pc *pendingLendChannel) bool {
+func (s *Server) removePendingLend(key string, pc *pendingLendChannel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pendingLend[rid] == pc {
-		delete(s.pendingLend, rid)
+	if s.pendingLend[key] == pc {
+		delete(s.pendingLend, key)
 		return true
 	}
 	return false
@@ -229,9 +260,10 @@ func (s *Server) ActiveLendChannels() int {
 	return int(s.activeLendSplic.Load())
 }
 
-// handleLendWS serves `<prefix>/v1/lend?id=<rid>&role=caller|host[&exp=<unix>]`
-// with the exact same caller-first, immediate-host-refusal, no-frame-before-pairing,
-// and independent Free-tier cap semantics as the Cloudflare Worker DataChannel twin.
+// handleLendWS serves `<prefix>/v1/lend?id=<rid>&role=caller|host|offer|claim[&exp=<unix>]`
+// with the exact same waiter-first, immediate-joiner-refusal, no-frame-before-pairing,
+// ready-frame (offer only), and independent Free-tier cap semantics as the
+// Cloudflare Worker DataChannel twin.
 func (s *Server) handleLendWS(w http.ResponseWriter, r *http.Request) {
 	if !s.admitHandler() {
 		writeJSONResp(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "code": string(envelope.CodeBrokerUnreachable), "error": "broker is closing"})
@@ -262,18 +294,21 @@ func (s *Server) handleLendWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if role == relayproto.RoleHost {
-		s.handleLendHost(w, r, rid)
+	key := lendRouteKey(role, rid)
+	if isLendJoinerRole(role) {
+		s.handleLendHost(w, r, key)
 		return
 	}
-	s.handleLendCaller(w, r, rid, deadline)
+	s.handleLendCaller(w, r, rid, key, role == relayproto.RoleOffer, deadline)
 }
 
-func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid string, deadline time.Time) {
+// handleLendCaller serves a waiter: a Direction 2 `caller`, or a claim
+// `offer` that is acknowledged with LendReadyFrame once registered.
+func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid, key string, offer bool, deadline time.Time) {
 	now := s.cfg.Now()
 	s.mu.Lock()
 	s.pruneExpiredPendingLendLocked(now)
-	if s.pendingLend[rid] != nil || s.activeLend[rid] != nil {
+	if s.pendingLend[key] != nil || s.activeLend[key] != nil {
 		s.mu.Unlock()
 		writeJSONResp(w, http.StatusConflict, map[string]any{"ok": false, "code": string(envelope.CodeResourceLocked), "error": "lend route already occupied"})
 		return
@@ -289,6 +324,10 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 	spliceCtx, spliceCancel := context.WithCancel(context.Background())
 	pc := &pendingLendChannel{
 		rid:            rid,
+		key:            key,
+		waiterDir:      "c2h",
+		joinerDir:      "h2c",
+		acked:          make(chan struct{}),
 		generation:     s.lendGen.Add(1),
 		deadline:       deadline,
 		pairedDeadline: deadline.Add(s.cfg.LendPairedGrace),
@@ -298,16 +337,21 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 		spliceCtx:      spliceCtx,
 		spliceCancel:   spliceCancel,
 	}
+	if offer {
+		pc.waiterDir, pc.joinerDir = "h2c", "c2h"
+	} else {
+		close(pc.acked)
+	}
 	s.pendingLendInFlight++
 	// Hold activeLend during WebSocket upgrade so a racing peer cannot collide.
-	s.activeLend[rid] = pc
+	s.activeLend[key] = pc
 	s.mu.Unlock()
 
 	releaseInFlight := func() {
 		s.mu.Lock()
 		s.pendingLendInFlight--
-		if s.activeLend[rid] == pc {
-			delete(s.activeLend, rid)
+		if s.activeLend[key] == pc {
+			delete(s.activeLend, key)
 		}
 		s.mu.Unlock()
 	}
@@ -335,7 +379,7 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 
 	s.mu.Lock()
 	s.pendingLendInFlight--
-	delete(s.activeLend, rid)
+	delete(s.activeLend, key)
 	if !s.cfg.Now().Before(pc.deadline) {
 		s.mu.Unlock()
 		spliceCancel()
@@ -343,8 +387,25 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 		return
 	}
 	pc.callerWS = ws
-	s.pendingLend[rid] = pc
+	s.pendingLend[key] = pc
 	s.mu.Unlock()
+
+	if offer {
+		// Registered: a claim can pair from here on. Acknowledge before any
+		// spliced frame; the joiner's forward loop waits on pc.acked.
+		if s.beforeLendReady != nil {
+			s.beforeLendReady()
+		}
+		wctx, wcancel := context.WithTimeout(pc.spliceCtx, lendReadyWriteTimeout)
+		werr := ws.Write(wctx, websocket.MessageText, []byte(relayproto.LendReadyFrame))
+		wcancel()
+		if werr != nil {
+			s.removePendingLend(key, pc)
+			pc.closeWith(websocket.StatusNormalClosure, "peer closed")
+			return
+		}
+		close(pc.acked)
+	}
 
 	// Single persistent reader for callerWS: enforces no-frame-before-pairing
 	// while waiting, then pumps c2h frames without cancelling ws.Read.
@@ -366,7 +427,7 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 				pc.closeWith(websocket.StatusPolicyViolation, "no frames allowed before pairing")
 				return
 			}
-			if !s.forwardLendFrame(pc, "c2h", hostWS, msgType, raw) {
+			if !s.forwardLendFrame(pc, pc.waiterDir, hostWS, msgType, raw) {
 				return
 			}
 		}
@@ -386,14 +447,14 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 		<-callerReadDone
 		return
 	case <-callerReadDone:
-		s.removePendingLend(rid, pc)
+		s.removePendingLend(key, pc)
 		pc.spliceCancel()
 		return
 	case <-timer.C:
 		// Atomically arbitrate offer expiry vs host pairing (G3-A11): only
 		// abort if this channel has not already transitioned to lendStatePaired.
 		if pc.state.CompareAndSwap(lendStatePending, lendStateExpired) {
-			s.removePendingLend(rid, pc)
+			s.removePendingLend(key, pc)
 			// Abort even if a host already claimed pc and is mid-upgrade (S2-7):
 			// the caller closes promptly at deadline and the late host cleans up
 			// without publishing an expired pair.
@@ -413,13 +474,13 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 			return
 		}
 	case <-s.closeCh:
-		s.removePendingLend(rid, pc)
+		s.removePendingLend(key, pc)
 		pc.spliceCancel()
 		_ = ws.CloseNow()
 		<-callerReadDone
 		return
 	case <-r.Context().Done():
-		s.removePendingLend(rid, pc)
+		s.removePendingLend(key, pc)
 		pc.spliceCancel()
 		_ = ws.CloseNow()
 		<-callerReadDone
@@ -447,13 +508,14 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid st
 	<-callerReadDone
 }
 
-func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid string) {
+// handleLendHost serves a joiner (`host` or `claim`) for the waiter at key.
+func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, key string) {
 	now := s.cfg.Now()
 	s.mu.Lock()
 	s.pruneExpiredPendingLendLocked(now)
-	pc := s.pendingLend[rid]
+	pc := s.pendingLend[key]
 	if pc == nil {
-		occupied := s.activeLend[rid] != nil
+		occupied := s.activeLend[key] != nil
 		s.mu.Unlock()
 		if occupied {
 			writeJSONResp(w, http.StatusConflict, map[string]any{"ok": false, "code": string(envelope.CodeResourceLocked), "error": "lend route already occupied"})
@@ -463,7 +525,7 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid stri
 		return
 	}
 	if pc.spliceCtx.Err() != nil {
-		delete(s.pendingLend, rid)
+		delete(s.pendingLend, key)
 		pc.signalExpired()
 		s.mu.Unlock()
 		writeJSONResp(w, http.StatusNotFound, map[string]any{"ok": false, "code": string(envelope.CodeNotFound), "error": "no caller waiting for lend invitation"})
@@ -478,14 +540,14 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid stri
 	if s.cfg.LendMaxActive == 0 {
 		s.activeLendSplic.Add(1)
 	}
-	delete(s.pendingLend, rid)
-	s.activeLend[rid] = pc
+	delete(s.pendingLend, key)
+	s.activeLend[key] = pc
 	s.mu.Unlock()
 
 	cleanupActive := func() {
 		s.mu.Lock()
-		if s.activeLend[rid] == pc {
-			delete(s.activeLend, rid)
+		if s.activeLend[key] == pc {
+			delete(s.activeLend, key)
 		}
 		s.mu.Unlock()
 		s.activeLendSplic.Add(-1)
@@ -529,13 +591,20 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, rid stri
 	pc.signalReady()
 	defer cleanupActive()
 
+	// An offer waiter receives its ready frame before any spliced frame.
+	select {
+	case <-pc.acked:
+	case <-pc.spliceCtx.Done():
+		pc.closeWith(websocket.StatusNormalClosure, "peer closed")
+		return
+	}
 	for {
 		msgType, raw, rerr := hostWS.Read(pc.spliceCtx)
 		if rerr != nil {
 			pc.closeWith(websocket.StatusNormalClosure, "peer closed")
 			return
 		}
-		if !s.forwardLendFrame(pc, "h2c", pc.callerWS, msgType, raw) {
+		if !s.forwardLendFrame(pc, pc.joinerDir, pc.callerWS, msgType, raw) {
 			return
 		}
 	}

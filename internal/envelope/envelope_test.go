@@ -151,3 +151,20 @@ func TestDevNullIsNotTerminal(t *testing.T) {
 		t.Fatalf("%s reported as terminal", os.DevNull)
 	}
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// TestWriteReportsAFailedStdoutInBothFormats: a success envelope that never
+// reached stdout exits non-zero in text mode as in JSON mode (spec §4.7: the
+// detach launcher publishes only an output it actually wrote).
+func TestWriteReportsAFailedStdoutInBothFormats(t *testing.T) {
+	for _, f := range []Format{FormatJSON, FormatText} {
+		var errBuf bytes.Buffer
+		code := Write(Streams{Out: failingWriter{}, Err: &errBuf}, f, Response{Data: map[string]string{"k": "v"}}, nil)
+		if code == 0 {
+			t.Errorf("format %v: a failed stdout write exited 0", f)
+		}
+	}
+}

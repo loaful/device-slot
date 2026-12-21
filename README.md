@@ -147,9 +147,9 @@ If the active transport degrades or drops while the lease is still alive:
 - In-flight ADB streams end with EOF across a path switch and do not replay; re-run the `adb` command against the same socket.
 - If either side runs Clash or Surge TUN with `198.18.0.0/15` Fake-IP, add `+.cloudflare.com` (for default STUN) and your broker or TURN domains to `fake-ip-filter` and `DIRECT` rules so STUN DNS is not rejected and relay traffic does not detour through a proxy node.
 
-### Opt-in headless sharing (`device-slot share`)
+### Headless pre-authorization (`lend offer`)
 
-On dedicated executor hosts without interactive `lend setup`, set `"share_enabled": true` in `<stateDir>/lend/config.json` to allow single-lease, outbound-only grants from stdin JSON paired with `device-slot borrow --grant-stdin`. When `lend setup` state exists on a host, `share` refuses physical phones and permits `emulator-*` serials only. Close `share` stdin or send SIGINT/SIGTERM to revoke.
+On an executor host with no owner at the keyboard, `device-slot --json lend offer --platform android --kind simulator` reserves exactly one device, prints a single-use `claim_url` plus `stop_argv`, and exits while a detached worker waits for the claim. The recipient clicks the link on their Mac (or pipes it to `device-slot borrow claim --ui` on stdin). `lend status` shows `phase: offered|active`; `lend stop --lease <id> --fence <n>` revokes in either phase.
 
 ## Local device slots
 
@@ -267,8 +267,7 @@ Run `device-slot` with no arguments for root help, `device-slot <command> --help
 | `screen` | `serve`, `ui`, `tap`, `swipe`, `key`, `text`, `shot`, and `watch` over `screen.sock`. |
 | `ios` | Remote iOS verbs (`info`, `apps`, `install`, `uninstall`, `launch`, `terminate`, `logs`, `screenshot`, `pull`, `push`) over `ios.sock`. |
 | `borrow` | Click-to-lend Caller verbs (`run`, `release`) for remote Android and iOS devices. |
-| `lend` | Click-to-lend Owner verbs (`setup`, `accept`, `status`, `stop`). |
-| `share` | Opt-in headless, outbound-only single-lease share grant from stdin JSON. |
+| `lend` | Click-to-lend Owner verbs (`setup`, `accept`, `offer`, `status`, `stop`). |
 | `broker` | Run the routing-only WebSocket relay (`serve`) or inspect active channels (`status`). |
 | `doctor` | Read-only check of `adb`, `xcrun`, config, leases, fences, and stale socket directories. |
 | `schema` | Print offline JSON schema for commands, flags, input kinds, and exit/error codes. |

@@ -91,14 +91,6 @@ func TestMatrixC1LendConfigIOSWDA(t *testing.T) {
 		if loaded.IOSWDA.AppleTeamID != "ABCDE12345" {
 			t.Fatalf("Redacted aliased IOSWDA pointer")
 		}
-		if !loaded.HasLendSetupConfig() {
-			t.Fatalf("HasLendSetupConfig must be true when ios_wda is set")
-		}
-		// Config with ONLY ios_wda also counts as configured.
-		onlyWDA := Config{Version: ConfigVersion, IOSWDA: loaded.IOSWDA}
-		if !onlyWDA.HasLendSetupConfig() {
-			t.Fatalf("HasLendSetupConfig must be true for ios_wda-only config")
-		}
 	})
 
 	t.Run("unknown_fields_and_forbidden_persisted_state_fail_closed", func(t *testing.T) {

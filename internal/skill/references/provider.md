@@ -1,6 +1,6 @@
-# Provider Guide (`lend` & `share`)
+# Provider Guide (`lend`)
 
-Use this reference when running on the **Provider** machine — the Mac (or opt-in Linux/macOS host) that owns Android physical phones/emulators or iOS simulators/physical devices and lends them to a Remote Caller.
+Use this reference when running on the **Provider** machine — the Mac (or a headless Linux/macOS executor) that owns Android physical phones/emulators or iOS simulators/physical devices and lends them to a Remote Caller.
 
 > **Consent rule:** Only the human device owner clicks **Grant**, approves, denies, or confirms on the Provider host. An agent never clicks Grant, approves, denies, or confirms on the owner's behalf.
 
@@ -49,10 +49,20 @@ Use this reference when running on the **Provider** machine — the Mac (or opt-
      device-slot lend stop
      ```
 
-## Opt-in headless share issuer (`device-slot share`)
+## Headless pre-authorization (`lend offer`)
 
-On dedicated executor hosts without interactive `lend setup`, set `"share_enabled": true` in `<stateDir>/lend/config.json` to enable single-lease, outbound-only `device-slot share` (otherwise it fails closed with `share_disabled`):
+On a host with no owner at the keyboard (a CI or remote executor that holds the device), the owner's instruction to run `lend offer` is the authorization. Never run it on a human's Mac unless they asked.
 
-1. Start `device-slot --json borrow --grant-stdin --ui --no-open` (or `--hold`) on the Caller side to emit `caller_ready` (`caller_pub_key`, `caller_data_pub_key`) on stderr.
-2. Pipe one strict JSON request (`serial`, `transport_id`, `rights` in `view`/`interact`/`debug`, `ttl_sec`, `caller_pub_key`, `caller_data_pub_key`, `broker`) to `device-slot --json share` on stdin, and feed its emitted signed grant JSON line into `borrow --grant-stdin`.
-3. Close `share` stdin (EOF) or send SIGINT/SIGTERM to revoke. When `lend setup` state exists on a host, `share` refuses physical phones and permits `emulator-*` serials only.
+1. Run one command; it exits within seconds while a detached worker holds the reservation and waits for the claim:
+   ```sh
+   device-slot --json lend offer --platform android --kind simulator
+   ```
+   It must match exactly one eligible device (`--device <id>`, `--platform android|ios`, `--kind any|physical|simulator`); several matches end `ambiguous_slot` with redacted candidates. `--rights` defaults to `interact` (`view`, `debug`, or `info --no-screen`), `--ttl` to 15m, and `--claim-ttl` to 5m (10s..10m).
+2. Send `data.claim_url` and `data.claim_expires_at` to the one person who should get the device, 1:1. It is single-use: the first matching claim seals it, and a wrong-key attempt never consumes it. Never post it to a shared channel or write it to a file.
+3. Report `data.stop_argv` (`device-slot lend stop --lease <id> --fence <n>`) and end the turn. A later `fence_mismatch` from that stop means the offer already ended or a newer lend holds the device: it touched nothing, so report that and read `lend status` rather than stopping the newer lend. `lend status` shows `phase: offered|active` and never reprints the link. An unclaimed offer releases at claim expiry; a crashed worker is recorded (`lend_reaped`, `worker_lost`) at the next mutating slot operation.
+
+On the Mac that receives `claim_url`, click it (the `/open` page launches `borrow claim --gui` through the Approver applet) or pipe it on stdin, never argv:
+
+```sh
+printf '%s\n' "$CLAIM_URL" | device-slot --json borrow claim --ui
+```

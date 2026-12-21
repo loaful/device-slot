@@ -18,6 +18,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
 	"github.com/loaful/device-slot/internal/sanitize"
+	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -287,10 +288,7 @@ func validateWireDeny(code envelope.Code, reason string) (wireCode envelope.Code
 // unchanged; iOS hashes its raw UDID into a stable 16-hex fingerprint so raw
 // UDIDs never land in logs or history.
 func RedactedDeviceID(platform, serial string) string {
-	if platform == tunnel.PlatformIOS && serial != "" {
-		return "ios-" + tunnel.KeyFingerprint([]byte("ios-udid\x00"+serial))
-	}
-	return serial
+	return store.RedactedDeviceID(platform, serial)
 }
 
 // AllowsIOS reports whether r grants an iOS CLI/info socket (info or debug).
@@ -393,7 +391,13 @@ type Request struct {
 
 // Validate checks every structural invariant of Request.
 func (r Request) Validate() error {
-	if r.Type != msgTypeRequest {
+	return r.validate(msgTypeRequest)
+}
+
+// validate checks every structural invariant of Request carried under
+// message type wantType (a lend request, or the Request inside a claim).
+func (r Request) validate(wantType string) error {
+	if r.Type != wantType {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "expected lend request message")
 	}
 	if r.Version != ProtocolVersion {
@@ -481,7 +485,11 @@ func (r Request) ValidateAgainstInvitation(inv Invitation, now time.Time) error 
 // CanonicalRequestHash returns the versioned deterministic SHA-256 commitment
 // over every field of Request.
 func CanonicalRequestHash(req Request) ([]byte, error) {
-	if err := req.Validate(); err != nil {
+	return canonicalRequestHash(req, msgTypeRequest)
+}
+
+func canonicalRequestHash(req Request, wantType string) ([]byte, error) {
+	if err := req.validate(wantType); err != nil {
 		return nil, err
 	}
 	var b []byte
@@ -520,14 +528,12 @@ type GrantDigestParams struct {
 	Platform           string // android | ios
 	DeviceKind         string // physical | emulator | simulator
 	Serial             string
-	TransportID        uint64
 	RightsVersion      uint32
 	Rights             Rights
 	AllowScreen        bool
 	AllowScreenInput   bool
 	LeaseID            string
 	Fence              uint64
-	IssuedAtUnix       int64
 	ExpiresAtUnix      int64
 	DataRouteID        string
 	EffectiveTransport TransportMode
@@ -535,14 +541,14 @@ type GrantDigestParams struct {
 }
 
 //go:noinline
-func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
+func validateGrantDigest(p GrantDigestParams) error {
 	if !v2RIDRe.MatchString(p.RID) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid rid")
 	}
 	if canon, err := NormalizeBrokerURL(p.BrokerID); err != nil || canon != p.BrokerID {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires canonical broker_id")
 	}
-	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize || (!share && len(p.RecipientPub) != ed25519.PublicKeySize) {
+	if len(p.CallerPub) != ed25519.PublicKeySize || len(p.HostPubKey) != ed25519.PublicKeySize || len(p.RecipientPub) != ed25519.PublicKeySize {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte ed25519 keys")
 	}
 	if err := validateUsableX25519PubKey(p.CallerDataPub, "caller data"); err != nil {
@@ -557,10 +563,10 @@ func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
 	if !tunnel.ValidPlatformDeviceKind(p.Platform, p.DeviceKind) {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid platform and device_kind")
 	}
-	if p.RightsVersion != RightsVersion || (!share && !p.Rights.Valid()) || (share && !p.Rights.ValidForShare()) {
+	if p.RightsVersion != RightsVersion || !p.Rights.Valid() {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid versioned rights")
 	}
-	if p.Fence == 0 || p.ExpiresAtUnix <= 0 || (share && (p.TransportID == 0 || p.IssuedAtUnix <= 0 || p.ExpiresAtUnix <= p.IssuedAtUnix)) {
+	if p.Fence == 0 || p.ExpiresAtUnix <= 0 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires positive fence and deadline")
 	}
 	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
@@ -575,49 +581,32 @@ func validateGrantDigestCommon(p GrantDigestParams, share bool) error {
 // ComputeGrantDigest computes the deterministic SHA-256 commitment carried in
 // Grant.Ticket.GrantDigest and echoed in Caller's Accept(grant_digest).
 func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
-	return computeGrantDigest(p, false)
-}
-
-//go:noinline
-func computeGrantDigest(p GrantDigestParams, share bool) ([]byte, error) {
-	if !share && len(p.RequestHash) != sha256.Size {
+	if len(p.RequestHash) != sha256.Size {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires 32-byte request hash")
 	}
-	if err := validateGrantDigestCommon(p, share); err != nil {
+	if err := validateGrantDigest(p); err != nil {
 		return nil, err
 	}
 
 	var b []byte
-	if share {
-		b = append(b, "device-slot-share-grant-v2\x00"...)
-	} else {
-		b = append(b, "device-slot-lend-grant-v7\x00"...)
-		b = appendLenBytes(b, p.RequestHash)
-	}
+	b = append(b, "device-slot-lend-grant-v7\x00"...)
+	b = appendLenBytes(b, p.RequestHash)
 	b = appendLenStr(b, p.RID)
 	b = appendLenStr(b, p.BrokerID)
 	b = appendLenBytes(b, p.CallerPub)
-	if !share {
-		b = appendLenBytes(b, p.RecipientPub)
-	}
+	b = appendLenBytes(b, p.RecipientPub)
 	b = appendLenBytes(b, p.CallerDataPub)
 	b = appendLenBytes(b, p.HostDataPub)
 	b = appendLenBytes(b, p.HostPubKey)
 	b = appendLenStr(b, p.Platform)
 	b = appendLenStr(b, p.DeviceKind)
 	b = appendLenStr(b, p.Serial)
-	if share {
-		b = appendU64(b, p.TransportID)
-	}
 	b = appendU32(b, p.RightsVersion)
 	b = appendLenStr(b, string(p.Rights))
 	b = appendBool(b, p.AllowScreen)
 	b = appendBool(b, p.AllowScreenInput)
 	b = appendLenStr(b, p.LeaseID)
 	b = appendU64(b, p.Fence)
-	if share {
-		b = appendU64(b, uint64(p.IssuedAtUnix))
-	}
 	b = appendU64(b, uint64(p.ExpiresAtUnix))
 	b = appendLenStr(b, p.DataRouteID)
 	b = appendLenStr(b, string(p.EffectiveTransport))
@@ -707,6 +696,12 @@ func BuildSignedGrant(req Request, spec GrantSpec) (*Grant, ed25519.PrivateKey, 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return buildSignedGrant(req, reqHash, spec)
+}
+
+// buildSignedGrant signs a Grant for the already validated req whose
+// purpose-bound commitment is reqHash.
+func buildSignedGrant(req Request, reqHash []byte, spec GrantSpec) (*Grant, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	if !spec.Rights.IsSubsetOf(req.Rights) {
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "granted rights %q exceed requested rights %q", spec.Rights, req.Rights)
 	}
@@ -915,9 +910,22 @@ func verifyGrantTicketCommon(grant *Grant, wantType string, callerDataPub []byte
 // VerifyGrant validates every cryptographic and policy binding of Grant against
 // the Caller's original Request before sending Accept (Goal 01 BOUNDARIES, spec §3).
 func VerifyGrant(grant *Grant, req Request, now time.Time) error {
+	reqHash, err := CanonicalRequestHash(req)
+	if err != nil {
+		return err
+	}
+	return verifyGrant(grant, req, reqHash, now)
+}
+
+// verifyGrant checks grant against the validated req whose purpose-bound
+// commitment is reqHash.
+func verifyGrant(grant *Grant, req Request, reqHash []byte, now time.Time) error {
 	tk, err := verifyGrantTicketCommon(grant, msgTypeGrant, req.CallerDataPub, req.Transport, now)
 	if err != nil {
 		return err
+	}
+	if subtle.ConstantTimeCompare(tk.CallerIDPub, req.CallerPub) != 1 {
+		return envelope.New(envelope.CodeApprovalBindingFailed, "lend ticket caller identity C mismatch")
 	}
 	if grant.RID != req.RID || grant.BrokerID != req.BrokerID {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "lend grant rid or broker_id mismatch")
@@ -951,10 +959,6 @@ func VerifyGrant(grant *Grant, req Request, now time.Time) error {
 		}
 	}
 
-	reqHash, err := CanonicalRequestHash(req)
-	if err != nil {
-		return err
-	}
 	wantDigest, err := ComputeGrantDigest(GrantDigestParams{
 		RequestHash:        reqHash,
 		RID:                req.RID,

@@ -129,8 +129,11 @@ type Server struct {
 	httpServer *http.Server
 	ln         net.Listener
 
-	mu                  sync.RWMutex
-	pendingData         map[string]*pendingChannel
+	mu          sync.RWMutex
+	pendingData map[string]*pendingChannel
+	// beforeLendReady, when set by in-package tests, runs between an offer
+	// waiter's registration and its ready frame write.
+	beforeLendReady     func()
 	pendingLend         map[string]*pendingLendChannel
 	pendingLendInFlight int
 	activeLend          map[string]*pendingLendChannel

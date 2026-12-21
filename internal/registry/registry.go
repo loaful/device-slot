@@ -175,12 +175,19 @@ type Result struct {
 	// (exec) and the dispatcher must exit with *RawExit without printing an
 	// envelope.
 	RawExit *int
+	// Published, when set, is called once after the envelope was written,
+	// with whether a success envelope reached stdout intact (the detach
+	// handshake's `published`, spec §4.7).
+	Published func(written bool)
 }
 
 // Env is what a verb may touch outside its input. Every resolution is lazy so
 // zero-I/O verbs (schema, version, skill show) need no state, config, or PATH.
 type Env struct {
-	Program  string
+	Program string
+	// Args is the invocation's argv after the program name, as parsed; a
+	// detachable verb's launcher hands it to its worker unchanged.
+	Args     []string
 	Getenv   func(string) string
 	Environ  func() []string
 	Home     string
