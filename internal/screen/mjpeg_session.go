@@ -1054,6 +1054,7 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 	var (
 		budgetHit      atomic.Bool
 		budgetEndOnce  sync.Once
+		lastWrittenSeq atomic.Uint64
 		videoWriteMu   sync.Mutex
 		endMu          sync.Mutex
 		retCode        = envelope.CodeLeaseExpired
@@ -1200,9 +1201,7 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 							if !writeChecked(lane.Video, raw) {
 								return
 							}
-							if lane.OnSent != nil {
-								lane.OnSent(ev.Video.Seq)
-							}
+							lastWrittenSeq.Store(ev.Video.Seq)
 						}
 					case ev.End != nil:
 						subMu.Lock()
@@ -1350,24 +1349,33 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 		wakeVideo()
 	}
 
-	if lane.OnStalled != nil {
+	if lane.OnStalled != nil || lane.OnSent != nil {
 		writerWG.Add(1)
 		go func() {
 			defer writerWG.Done()
-			tick := time.NewTicker(250 * time.Millisecond)
+			tick := time.NewTicker(screenBusyCheck)
 			defer tick.Stop()
+			var reported uint64
 			for {
 				select {
 				case <-laneCtx.Done():
 					return
 				case now := <-tick.C:
-					subMu.Lock()
-					sub := activeSub
-					subMu.Unlock()
-					if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
-						lane.OnStalled()
-						laneCancel()
-						return
+					if lane.OnSent != nil {
+						if seq := lastWrittenSeq.Load(); seq > reported {
+							reported = seq
+							lane.OnSent(seq)
+						}
+					}
+					if lane.OnStalled != nil {
+						subMu.Lock()
+						sub := activeSub
+						subMu.Unlock()
+						if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
+							lane.OnStalled()
+							laneCancel()
+							return
+						}
 					}
 				}
 			}
