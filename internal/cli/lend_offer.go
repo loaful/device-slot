@@ -248,7 +248,7 @@ func runLendOffer(env *registry.Env, in registry.Input) (registry.Result, error)
 	if svc.detach == nil {
 		// Launcher: everything that needs the device or the broker runs in
 		// the detached worker; print its output once it is ready.
-		raw, publish, err := spawnDetached(env, env.Args, detachStartupBound)
+		raw, publish, err := spawnDetached(env, env.Args, nil, detachStartupBound)
 		if err != nil {
 			return registry.Result{}, err
 		}

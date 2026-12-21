@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -291,5 +293,101 @@ func TestBorrowClaimEndToEnd(t *testing.T) {
 				t.Fatal("caller state root unused")
 			}
 		})
+	}
+}
+
+// TestBorrowClaimDetach: `borrow claim --detach` exits 0 once a worker
+// claimed the offer, never carries the link in the worker's argv, serves
+// wait and release by request id, and a refused link spawns nothing.
+func TestBorrowClaimDetach(t *testing.T) {
+	s := newOfferSandbox(t)
+	d := offerData(t, s.run(t, nil, "--json", "lend", "offer", "--platform", "android", "--kind", "physical", "--rights", "info", "--no-screen"))
+	claimURL := d["claim_url"].(string)
+	callerState := shortCLIStateDir(t, "ds-cld-")
+	if _, err := lend.SaveConfig(callerState, lend.Config{Version: 1, Brokers: []string{s.broker}, Transport: lend.TransportRelay}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, pid := range liveDetachedWorkers(t, s.deviceSlot) {
+			if n, err := strconv.Atoi(pid); err == nil {
+				_ = syscall.Kill(n, syscall.SIGKILL)
+			}
+		}
+	})
+	callerEnv := s.envList("", map[string]string{"DEVICE_SLOT_STATE_DIR": callerState})
+	run := func(stdin string, args ...string) offerCall {
+		cmd := exec.Command(s.deviceSlot, args...)
+		cmd.Env = callerEnv
+		cmd.Stdin = strings.NewReader(stdin)
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		start := time.Now()
+		err := cmd.Run()
+		c := offerCall{stdout: out.String(), stderr: errb.String(), took: time.Since(start)}
+		if ee, ok := err.(*exec.ExitError); ok {
+			c.code = ee.ExitCode()
+		}
+		return c
+	}
+
+	// A refused link (expired) fails in the launcher and spawns nothing.
+	expired := mintClaimURL(t, s.broker, lend.OfferTerms{Rights: lend.RightsInfo, Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindPhysical, TTL: 15 * time.Minute}, 10*time.Second, time.Now().Add(-time.Hour))
+	if c := run(expired+"\n", "--json", "borrow", "claim", "--detach"); c.code == 0 || !strings.Contains(c.stdout, `"device_code_expired"`) {
+		t.Fatalf("expired claim --detach = %d %s", c.code, c.stdout)
+	}
+	if w := liveDetachedWorkers(t, s.deviceSlot); len(w) != 1 { // the lend offer worker only
+		t.Fatalf("workers after a refused claim = %v", w)
+	}
+
+	c := run(claimURL+"\n", "--json", "borrow", "claim", "--detach")
+	out := offerData(t, c)
+	if c.took > 2*time.Second || strings.Contains(c.stdout+c.stderr, claimURL) {
+		t.Fatalf("claim --detach took %s or echoed the link", c.took)
+	}
+	id := out["request_id"].(string)
+	if !store.ValidBorrowRequestID(id) || out["rights"] != "info" || out["screen"] != false {
+		t.Fatalf("claim --detach output = %v", out)
+	}
+	for _, pid := range liveDetachedWorkers(t, s.deviceSlot) {
+		argv, _ := exec.Command("ps", "-ww", "-o", "command=", "-p", pid).Output()
+		if strings.Contains(string(argv), claimURL) || strings.Contains(string(argv), "claim#") {
+			t.Fatalf("worker %s argv carries the link: %s", pid, argv)
+		}
+	}
+	hold := offerData(t, run("", "--json", "borrow", "wait", "--request", id, "--timeout", "20s"))
+	if hold["lease_id"] != d["lease_id"] || hold["adb_server_socket"] == nil {
+		t.Fatalf("wait = %v", hold)
+	}
+	rel := offerData(t, run("", "--json", "borrow", "release", "--request", id))
+	if rel["outcome"] != "released" {
+		t.Fatalf("release = %v", rel)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		h := historyOf(t, s)
+		return len(h) > 0 && h[0].LeaseID == d["lease_id"] && h[0].Cause == lend.CauseCallerReleased
+	})
+	assertNoSecretsUnderDir(t, callerState, claimURL)
+}
+
+// TestBorrowClaimDryRunText: the text renderer handles the dry-run preview.
+func TestBorrowClaimDryRunText(t *testing.T) {
+	now := time.Now()
+	trusted := "https://relay.example.com/slot"
+	link := mintClaimURL(t, trusted, lend.OfferTerms{Rights: lend.RightsInteract, Platform: tunnel.PlatformAndroid, DeviceKind: tunnel.DeviceKindEmulator, RequireScreen: true, TTL: 15 * time.Minute}, 5*time.Minute, now)
+	stateDir := t.TempDir()
+	if _, err := lend.SaveConfig(stateDir, lend.Config{Version: 1, Brokers: []string{trusted}}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code := Execute(Build(), Process{
+		Argv0:   "device-slot",
+		Args:    []string{"--pretty", "borrow", "claim", "--hold", "--dry-run"},
+		Getenv:  func(k string) string { return map[string]string{"DEVICE_SLOT_STATE_DIR": stateDir}[k] },
+		Home:    t.TempDir(),
+		Cwd:     t.TempDir(),
+		Streams: envelope.Streams{In: strings.NewReader(link + "\n"), Out: &out, Err: io.Discard},
+	})
+	if code != 0 || !strings.Contains(out.String(), "dry-run borrow claim: android emulator rights=interact") || strings.Contains(out.String(), link) {
+		t.Fatalf("exit %d: %q", code, out.String())
 	}
 }

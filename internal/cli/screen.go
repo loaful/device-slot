@@ -514,7 +514,7 @@ func runScreenServe(env *registry.Env, in registry.Input) (registry.Result, erro
 		// Launcher: the worker is `screen serve` itself (BindPID = the
 		// worker). Readiness is local, so the bound is the slot wait plus
 		// the detach startup bound; --wait is never truncated.
-		raw, publish, err := spawnDetached(env, env.Args, in.Duration("wait")+detachStartupBound)
+		raw, publish, err := spawnDetached(env, env.Args, nil, in.Duration("wait")+detachStartupBound)
 		if err != nil {
 			return registry.Result{}, err
 		}

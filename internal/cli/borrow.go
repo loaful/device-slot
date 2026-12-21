@@ -478,8 +478,13 @@ func requestBorrowControlReleaseWithSocket(ctx context.Context, stateDir, leaseI
 // --- borrow run ---
 
 func textBorrowPreview(d any) string {
-	if o, ok := d.(borrowDetachOutput); ok {
+	switch o := d.(type) {
+	case borrowDetachOutput:
 		return textBorrowDetach(o)
+	case borrowClaimDetachOutput:
+		return textBorrowClaimDetach(o)
+	case claimPreview:
+		return fmt.Sprintf("dry-run borrow claim: %s %s rights=%s screen=%v ttl=%ds via %s (claim expires %s)", o.Platform, o.DeviceKind, o.Rights, o.Screen, o.TTLSec, o.Broker, o.ClaimExpiresAt)
 	}
 	p := d.(map[string]any)
 	if hold, _ := p["hold"].(bool); hold {
@@ -938,7 +943,7 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 	if detach && svc.detach == nil {
 		// Launcher: the worker runs this same borrow, mints every secret,
 		// and reports ready once its /v1/lend wait is open.
-		raw, publish, err := spawnDetached(env, env.Args, detachStartupBound)
+		raw, publish, err := spawnDetached(env, env.Args, nil, detachStartupBound)
 		if err != nil {
 			return registry.Result{}, err
 		}

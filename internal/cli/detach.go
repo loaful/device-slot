@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,6 +42,7 @@ const (
 	readySocketName = store.ControlSocketFilename
 
 	detachMaxRequest = 64 << 10
+	detachMaxStdin   = 16 << 10
 	detachMaxReady   = 256 << 10
 
 	// detachStartupBound bounds a launcher's wait for `ready`: discovery,
@@ -52,9 +54,12 @@ const (
 )
 
 type detachMsg struct {
-	V     int             `json:"v"`
-	Type  string          `json:"type"`
-	Args  []string        `json:"args,omitempty"`
+	V    int      `json:"v"`
+	Type string   `json:"type"`
+	Args []string `json:"args,omitempty"`
+	// Stdin is the worker's whole stdin (bounded by detachMaxStdin), for a
+	// verb whose input is a secret that must never reach argv or env.
+	Stdin string          `json:"stdin,omitempty"`
 	Data  json.RawMessage `json:"data,omitempty"`
 	Error *envelope.Error `json:"error,omitempty"`
 }
@@ -74,13 +79,17 @@ var detachedVerbs = map[string]bool{
 	"lend.offer":   true,
 	"screen.serve": true,
 	"borrow.run":   true,
+	"borrow.claim": true,
 }
 
 // spawnDetached runs the launcher side for the current invocation: it spawns
-// the worker with the same argv, waits for `ready` within startup, and
-// returns the ready data plus a publish func Execute calls after writing
-// stdout (true: written).
-func spawnDetached(env *registry.Env, args []string, startup time.Duration) (json.RawMessage, func(bool), error) {
+// the worker with the same argv (and stdin, when not nil), waits for `ready`
+// within startup, and returns the ready data plus a publish func Execute
+// calls after writing stdout (true: written).
+func spawnDetached(env *registry.Env, args []string, stdin []byte, startup time.Duration) (json.RawMessage, func(bool), error) {
+	if len(stdin) > detachMaxStdin {
+		return nil, nil, envelope.New(envelope.CodeInvalidInput, "detached worker input exceeds %d bytes", detachMaxStdin)
+	}
 	svc := servicesOf(env)
 	if svc.executable == nil {
 		return nil, nil, envelope.New(envelope.CodeCapabilityUnsupported, "detached workers require the device-slot executable")
@@ -142,7 +151,7 @@ func spawnDetached(env *registry.Env, args []string, startup time.Duration) (jso
 		return abandon(err)
 	}
 	_ = conn.SetDeadline(deadline)
-	if err := writeDetachMsg(conn, detachMsg{V: detachVersion, Type: "request", Args: args}); err != nil {
+	if err := writeDetachMsg(conn, detachMsg{V: detachVersion, Type: "request", Args: args, Stdin: string(stdin)}); err != nil {
 		_ = conn.Close()
 		return abandon(envelope.New(envelope.CodeInternal, "send detached request: %v", err))
 	}
@@ -266,7 +275,12 @@ func runDetachedWorker(reg *registry.Registry, p Process, args []string) int {
 		h.fail(err)
 		return 2
 	}
+	if len(req.Stdin) > detachMaxStdin {
+		h.fail(envelope.New(envelope.CodeInvalidInput, "detached worker input exceeds %d bytes", detachMaxStdin))
+		return 2
+	}
 	p.Args = req.Args
+	p.Streams.In = strings.NewReader(req.Stdin)
 	p.detach = h
 	code := Execute(reg, p)
 	if !h.sent {

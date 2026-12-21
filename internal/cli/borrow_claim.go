@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/signal"
 	"strings"
 	"time"
@@ -28,6 +30,7 @@ func borrowClaimVerb(program string) *registry.Verb {
 			{Name: "ui", Kind: registry.FlagBool, Help: "open the loopback screen WebUI (connecting, then live) and hold the session; implies --hold"},
 			{Name: "no-open", Kind: registry.FlagBool, Help: "with --ui: print the single-use screen_ui_url instead of opening the default browser"},
 			{Name: "hold", Kind: registry.FlagBool, Help: "task mode: print lease endpoints after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop"},
+			{Name: "detach", Kind: registry.FlagBool, Help: "exit 0 with a request_id once a detached worker claimed the offer; follow with borrow wait|status|release --request (implies --hold)"},
 			{Name: "transport", Kind: registry.FlagString, Input: sanitize.Name, Help: "data-plane path mode: auto, direct, or relay (default: this Mac's lend setup transport, auto when unset)"},
 			{Name: "direct-timeout", Kind: registry.FlagDuration, Default: "5s", MinDur: lend.MinDirectTimeout, MaxDur: lend.MaxDirectTimeout, Help: "budget for direct ICE/QUIC setup before auto fallback or direct failure (1s..30s, default 5s)"},
 			{Name: "stun", Kind: registry.FlagString, Input: sanitize.SingleLine, Default: lend.DefaultSTUNURI, Help: "local STUN server URI (stun:host[:port]) for bounded srflx gathering; never sent to or accepted from peer"},
@@ -40,11 +43,13 @@ func borrowClaimVerb(program string) *registry.Verb {
 			"has no rights, ttl, platform, or kind flags: the Provider froze them in the offer; one link claims once",
 			"after Grant it runs the same session as `borrow run`: --hold prints endpoints, --ui streams the screen, `-- <cmd>` runs one command with the lease env",
 			"never prints the screen WebUI #boot= URL unless --no-open or the browser could not be opened",
+			"--detach runs every check above in the launcher, hands the link to the worker over its private readiness socket, and prints the request handle only after the claim succeeded",
 		},
 		Examples: []string{
 			"printf '%s\\n' \"$CLAIM_URL\" | " + program + " --json borrow claim --ui",
 			"printf '%s\\n' \"$CLAIM_URL\" | " + program + " --json borrow claim --hold",
 			"printf '%s\\n' \"$CLAIM_URL\" | " + program + " borrow claim -- adb devices",
+			"printf '%s\\n' \"$CLAIM_URL\" | " + program + " --json borrow claim --detach",
 		},
 		Run:  runBorrowClaim,
 		Text: textBorrowPreview,
@@ -67,15 +72,20 @@ type claimPreview struct {
 	Command        []string    `json:"command,omitempty"`
 }
 
-func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, error) {
+func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, runErr error) {
 	path := []string{"borrow", "claim"}
 	usage := func(f string, a ...any) error { return registry.UsageFor(env.Program, path, f, a...) }
 	svc := servicesOf(env)
 	gui := in.Bool("gui")
 	ui := in.Bool("ui") || gui
 	noOpen := in.Bool("no-open")
+	detach := in.Bool("detach")
 	tail := in.Tail()
 	switch {
+	case detach && gui:
+		return registry.Result{}, usage("--gui cannot be combined with --detach")
+	case detach && len(tail) > 0:
+		return registry.Result{}, usage("--detach cannot be combined with -- <cmd>")
 	case noOpen && !ui:
 		return registry.Result{}, usage("--no-open requires --ui")
 	case gui && noOpen:
@@ -84,10 +94,10 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 		return registry.Result{}, usage("--ui cannot be combined with -- <cmd>")
 	case in.Bool("hold") && len(tail) > 0:
 		return registry.Result{}, usage("--hold cannot be combined with -- <cmd>")
-	case !ui && !in.Bool("hold") && len(tail) == 0:
-		return registry.Result{}, usage("provide --ui, --hold, or -- <cmd> [args...]")
+	case !ui && !in.Bool("hold") && !detach && len(tail) == 0:
+		return registry.Result{}, usage("provide --ui, --hold, --detach, or -- <cmd> [args...]")
 	}
-	hold := in.Bool("hold") || ui
+	hold := in.Bool("hold") || ui || detach
 	noSTUN := in.Bool("no-stun")
 	if noSTUN && in.Given("stun") {
 		return registry.Result{}, usage("--stun and --no-stun cannot be combined")
@@ -131,8 +141,10 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 		}
 	}
 
-	ctx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
 	defer stopSig()
+	ctx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
 
 	raw, err := readClaimLink(ctx, env, gui)
 	if err != nil {
@@ -169,6 +181,22 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 		})
 	}
 
+	if detach && svc.detach == nil {
+		// Launcher: every check above ran here, with no spawn on a refusal.
+		// The worker gets the link over its readiness socket, re-checks it,
+		// and reports ready once the claim succeeded.
+		rawOut, publish, err := spawnDetached(env, env.Args, []byte(raw+"\n"), detachStartupBound)
+		if err != nil {
+			return registry.Result{}, err
+		}
+		var out borrowClaimDetachOutput
+		if err := json.Unmarshal(rawOut, &out); err != nil || out.RequestID == "" {
+			publish(false)
+			return registry.Result{}, envelope.New(envelope.CodeInternal, "detached borrow claim returned malformed output")
+		}
+		return registry.Result{Data: out, Published: publish}, nil
+	}
+
 	// One claim per link in this state root: a second open of the same link
 	// reports already-open and never claims twice.
 	releaseClaimLock, err := lend.AcquireOutgoingOfferLock(ctx, stateDir, o.RID)
@@ -177,7 +205,17 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 	}
 	defer releaseClaimLock()
 
+	var req *borrowRequest
+	if detach {
+		if req, err = startBorrowRequest(stateDir, os.Getpid(), env.Now, cancelRun); err != nil {
+			return registry.Result{}, err
+		}
+		defer func() { req.finish(runErr, sigCtx.Err() != nil) }()
+	}
+
 	var uiBridge *borrowUIBridge
+	var uiOrigin, uiURL string
+	var uiOpened *bool
 	if ui {
 		if uiBridge, err = startBorrowUIBridge(env, noOpen); err != nil {
 			return registry.Result{}, err
@@ -185,7 +223,9 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 		defer uiBridge.close()
 		// The page shows connecting (and boot phases) until the session is
 		// live; it never reports success early.
-		_, _, _, _ = uiBridge.launchOnce(env)
+		if origin, pubURL, opened, lerr := uiBridge.launchOnce(env); lerr == nil {
+			uiOrigin, uiURL, uiOpened = origin, pubURL, &opened
+		}
 	}
 
 	cr, sec, err := lend.NewClaimRequest(o, transportMode, !noSTUN, env.Now())
@@ -210,7 +250,7 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 	if err != nil {
 		return registry.Result{}, err
 	}
-	return runCallerGranted(env, ctx, callerGrantedRun{
+	run := callerGrantedRun{
 		command:       "borrow.claim",
 		boot:          bootRes,
 		secret:        sec,
@@ -228,7 +268,47 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (registry.Result, erro
 		uiBridge:      uiBridge,
 		exposeUIURL:   true,
 		stopSignals:   stopSig,
-	})
+	}
+	if req != nil {
+		req.connecting()
+		waitArgv, releaseArgv := borrowRequestArgv(env.Program, req.id)
+		if err := svc.detach.ready(borrowClaimDetachOutput{
+			RequestID: req.id, Platform: o.Platform, DeviceKind: o.DeviceKind, Rights: o.Rights,
+			Screen: o.HasScreen(), TTLSec: o.TTLSec, ScreenUIOrigin: uiOrigin, ScreenUIURL: uiURL, ScreenUIOpened: uiOpened,
+			WaitArgv: waitArgv, ReleaseArgv: releaseArgv,
+		}); err != nil {
+			// Nobody saw the request: end the claimed session.
+			req.markUnpublished()
+			return registry.Result{}, err
+		}
+		run.onLive, run.onEnded = req.live, req.ended
+	}
+	return runCallerGranted(env, ctx, run)
+}
+
+// borrowClaimDetachOutput is what `borrow claim --detach` prints once the
+// claim succeeded: the frozen terms and the request handle, no secret.
+type borrowClaimDetachOutput struct {
+	RequestID      string      `json:"request_id"`
+	Platform       string      `json:"platform"`
+	DeviceKind     string      `json:"device_kind"`
+	Rights         lend.Rights `json:"rights"`
+	Screen         bool        `json:"screen"`
+	TTLSec         int         `json:"ttl_sec"`
+	ScreenUIOrigin string      `json:"screen_ui_origin,omitempty"`
+	ScreenUIURL    string      `json:"screen_ui_url,omitempty"`
+	ScreenUIOpened *bool       `json:"screen_ui_opened,omitempty"`
+	WaitArgv       []string    `json:"wait_argv"`
+	ReleaseArgv    []string    `json:"release_argv"`
+}
+
+func textBorrowClaimDetach(o borrowClaimDetachOutput) string {
+	lines := []string{fmt.Sprintf("claimed %s %s (rights=%s): request %s", o.Platform, o.DeviceKind, o.Rights, o.RequestID)}
+	if o.ScreenUIURL != "" {
+		lines = append(lines, "screen ui: open "+o.ScreenUIURL)
+	}
+	lines = append(lines, "wait: "+strings.Join(o.WaitArgv, " "), "release: "+strings.Join(o.ReleaseArgv, " "))
+	return strings.Join(lines, "\n")
 }
 
 // readClaimLink reads the claim link from stdin: one line from a pipe (the
