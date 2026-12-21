@@ -2178,10 +2178,12 @@
       setMetaRow("dt-active-wda", "active-wda-wrap", "active-wda", wdaText);
       const wdaPill = byId("active-wda-pill");
       const wdaState = act.wda_status === "ready" ? "ready" : act.wda_status ? "degraded" : "none";
+      const reserveWDA = act.platform === "ios" && (effRights === "debug" || effRights === "interact" || effRights === "view");
       if (wdaPill) {
         if (wdaPill.textContent !== wdaText) wdaPill.textContent = wdaText;
         setAttr(wdaPill, "title", wdaText);
         wdaPill.hidden = !wdaText;
+        setAttr(wdaPill, "data-wda-reserved", reserveWDA ? "true" : "false");
         setAttr(wdaPill, "data-wda-state", wdaState);
       }
       let kaText = c.kaOff;

@@ -1305,6 +1305,12 @@ code {
   grid-column: 1 / -1;
 }
 
+#active-wda-pill[data-wda-reserved="true"][hidden] {
+  display: block !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
 .telemetry-pill[data-link-state="reconnecting"],
 .telemetry-pill[data-wda-state="degraded"] {
   background: var(--status-warn-surface);
