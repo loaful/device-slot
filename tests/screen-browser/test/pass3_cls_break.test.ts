@@ -523,22 +523,34 @@ test(
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "view-only");
       await maybeShot(page, "screenui-view-only.png");
 
-      // 7. Ended overlay: plain-language header & title, static icon (no frozen spinner), raw code in Diagnostics, ZH/EN parity!
-      client.write(encodeEndRecord({ code: "owner_revoked", message: "owner stopped" }));
-      await page.waitForSelector('#stage-overlay[data-overlay="ended"]');
-      assert.equal(await page.locator("#conn-state").textContent(), "Ended");
-      assert.equal(await page.locator("#overlay-title").textContent(), "Stopped by device owner");
-      assert.equal(
-        await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
-        "none",
-        "ended overlay must hide spinner rather than showing a frozen ring",
-      );
-      assert.equal(await page.locator("#overlay-icon-ended").isVisible(), true, "ended overlay must show static error icon");
-      assert.ok(
-        ((await page.locator("#screen-status").textContent()) ?? "").includes('"endCode":"owner_revoked"'),
-        "raw endCode must stay available in Diagnostics #screen-status",
-      );
-      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "ended");
+      // 7. Ended overlay: real production wire RecordEnd codes (preempted, lease_expired, slot_offline,
+      // screen_budget_exhausted, capability_unsupported/wda_unavailable) render plain-language EN & ZH titles,
+      // hide the spinner, show the static 1.5px icon, and preserve raw endCode in Diagnostics #screen-status!
+      const realEndCases: Array<{ code: string; message: string; titleEN: string; titleZH: string }> = [
+        { code: "preempted", message: "access revoked", titleEN: "Session stopped", titleZH: "会话已停止" },
+        { code: "lease_expired", message: "lease expired", titleEN: "Lease expired", titleZH: "租约已到期" },
+        { code: "slot_offline", message: "device disconnected", titleEN: "Device disconnected", titleZH: "设备已断开连接" },
+        { code: "screen_budget_exhausted", message: "budget reached", titleEN: "Stream limit reached", titleZH: "画面传输已达上限" },
+        { code: "capability_unsupported", message: "wda_unavailable(runner_failed)", titleEN: "Screen stream unavailable", titleZH: "屏幕画面不可用" },
+      ];
+      for (const ec of realEndCases) {
+        client.write(encodeEndRecord({ code: ec.code, message: ec.message }));
+        await page.waitForFunction(
+          (wantCode) => (document.getElementById("screen-status")?.textContent ?? "").includes(`"endCode":"${wantCode}"`),
+          ec.code,
+          { timeout: 5000 },
+        );
+        assert.equal(await page.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
+        assert.equal(await page.locator("#conn-state").textContent(), "Ended");
+        assert.equal(await page.locator("#overlay-title").textContent(), ec.titleEN, `EN title for ${ec.code}`);
+        assert.equal(
+          await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
+          "none",
+          "ended overlay must hide spinner rather than showing a frozen ring",
+        );
+        assert.equal(await page.locator("#overlay-icon-ended").isVisible(), true, "ended overlay must show static error icon");
+        assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), `ended ${ec.code}`);
+      }
       await maybeShot(page, "screenui-ended.png");
 
       // Verify CLS === 0 across the entire scripted state machine!
@@ -549,13 +561,107 @@ test(
         `expected CLS === 0 on screenui state transitions, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
       );
 
-      // Verify bilingual ZH/EN switch on screenui live/ended states (and restore EN for subsequent checks).
+      // Verify bilingual ZH/EN switch on screenui ended & view-only states (and restore EN for subsequent checks).
       await page.click("#lang-zh");
       assert.equal(await page.locator("#conn-state").textContent(), "已结束");
-      assert.equal(await page.locator("#overlay-title").textContent(), "设备持有人已停止借出");
+      assert.equal(await page.locator("#overlay-title").textContent(), "屏幕画面不可用");
       assert.equal(await page.locator("#view-only-badge").textContent(), "仅查看");
       await page.click("#lang-en");
       assert.equal(await page.locator("#conn-state").textContent(), "Ended");
+
+      // S3-1 & S3-4 regression: at 320x568 coarse pointer, delaying the initial pending /api/state by 700ms
+      // (Connecting -> Waiting) MUST record CLS === 0; and closing the screen transport + invalidating /api/state
+      // before Hello MUST transition to plain-language Ended (never back to an indefinite Connecting spinner)!
+      const waitSock = await startScriptedScreenSocket("ds-p3-s31-");
+      const waitUI = await startTestProc(
+        screenPageBin,
+        "TestScreenUIPageHarness",
+        {
+          DEVICE_SLOT_SCREENUI_HARNESS: "1",
+          DEVICE_SLOT_SCREENUI_HARNESS_SOCKET: waitSock.sockPath,
+          DEVICE_SLOT_SCREENUI_HARNESS_TTL: "300",
+        },
+        "DS_UI_READY=",
+      );
+      try {
+        const waitCtx = await browser.newContext({
+          viewport: { width: 320, height: 568 },
+          hasTouch: true,
+          isMobile: true,
+        });
+        try {
+          const waitPage = await waitCtx.newPage();
+          const waitObs = await installPass3Observers(waitPage);
+          let failAPI = false;
+          let delayedFirstPending = false;
+          await waitPage.route(
+            (url) => url.pathname === "/api/state",
+            async (route) => {
+              if (failAPI) {
+                await route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"unauthorized"}' });
+                return;
+              }
+              if (!delayedFirstPending) {
+                delayedFirstPending = true;
+                await new Promise((r) => setTimeout(r, 700));
+              }
+              await route.fulfill({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  now_unix: Math.floor(Date.now() / 1000),
+                  released: false,
+                  pending: {
+                    stage: "waiting",
+                    caller_fingerprint: "8f3c91a4b20e7d55",
+                    rights: "interact",
+                    offer_expires_unix: Math.floor(Date.now() / 1000) + 600,
+                    lend_web_url: "https://relay.example.test/slot/open#v=2&r=s31check",
+                  },
+                }),
+              });
+            },
+          );
+
+          await waitPage.goto(waitUI.ready, { waitUntil: "domcontentloaded" });
+          await waitPage.waitForSelector('#stage-overlay[data-overlay="connecting"]');
+          await resetCLS(waitPage);
+          await waitPage.waitForSelector('#stage-overlay[data-overlay="waiting"]', { timeout: 5000 });
+          assert.equal(delayedFirstPending, true, "S3-1: expected delayed pending /api/state branch to run");
+          const waitCLS = await readCLS(waitPage, false);
+          assert.equal(
+            waitCLS.total,
+            0,
+            `S3-1: expected CLS === 0 on 320x568 delayed Connecting->Waiting, got ${waitCLS.total}: ${JSON.stringify(waitCLS.entries)}`,
+          );
+          await assertClean(waitPage, waitObs, "screenui S3-1 320x568 delayed Connecting->Waiting");
+
+          // S3-4: Close the open WS before Hello AND invalidate /api/state -> must exit cleanly to Ended overlay.
+          const waitClient = await waitSock.waitClient();
+          failAPI = true;
+          waitClient.destroy();
+          await waitPage.waitForSelector('#screen-app[data-phase="ended"]', { timeout: 5000 });
+          assert.equal(await waitPage.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
+          assert.equal(await waitPage.locator("#conn-state").textContent(), "Ended");
+          assert.equal(await waitPage.locator("#overlay-title").textContent(), "Session ended");
+          assert.equal(
+            await waitPage.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
+            "none",
+            "S3-4: waiting session termination before Hello must hide spinner",
+          );
+          await waitPage.unrouteAll({ behavior: "ignoreErrors" });
+          assert.deepEqual(waitObs.pageErrors, [], "S3-4: unexpected pageerror");
+          const waitCSP = await waitPage.evaluate(
+            () => (window as unknown as { __dsCSPViolations?: string[] }).__dsCSPViolations ?? [],
+          );
+          assert.deepEqual(waitCSP, [], "S3-4: unexpected CSP violation");
+        } finally {
+          await waitCtx.close();
+        }
+      } finally {
+        await waitUI.stop();
+        await waitSock.close();
+      }
 
       // Verify showFatal on reused/missing boot link exits Connecting… into plain-language ended overlay (both EN & ZH).
       const fatalCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });

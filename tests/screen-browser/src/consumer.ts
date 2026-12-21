@@ -1545,6 +1545,8 @@ class ScreenShell {
   #pollSeq = 0;
   #pollApplied = 0;
   #wasConnected = false;
+  #everConnected = false;
+  #wasWaiting = false;
   #clockSkewSec = 0;
   #released = false;
   #releasing = false;
@@ -1894,6 +1896,7 @@ class ScreenShell {
     const st = this.#consumer.getState(false);
     if (st.connected) {
       this.#wasConnected = true;
+      this.#everConnected = true;
     } else if (this.#wasConnected) {
       // The stream dropped: ask the API now whether screen ui is still there
       // (a WebSocket-only failure keeps the lease and release available).
@@ -1901,7 +1904,10 @@ class ScreenShell {
       void this.#pollState();
     }
     const hello = st.hello;
-    const waitingGrant = !this.#released && st.end === null && hello === null && this.#pending !== null;
+    if (this.#pending !== null) {
+      this.#wasWaiting = true;
+    }
+    const waitingGrant = !this.#released && !this.#apiGone && st.end === null && hello === null && this.#pending !== null;
     if (!waitingGrant && this.#pending !== null) {
       // Clear any in-memory waiting link immediately once stream activates or ends.
       this.#pending = null;
@@ -1918,8 +1924,11 @@ class ScreenShell {
         this.#carrierChangePending = true;
       }
     }
+    const preHelloEnded =
+      this.#apiGone ||
+      (!st.connected && this.#everConnected && hello === null && this.#pending === null && this.#stateKnown);
     const phase =
-      this.#released || st.end !== null || (!st.connected && hello !== null)
+      this.#released || st.end !== null || (!st.connected && hello !== null) || preHelloEnded
         ? "ended"
         : carrier === "booting"
           ? "booting"
@@ -1948,7 +1957,7 @@ class ScreenShell {
                   ? c.phaseConnecting
                   : this.#released
                     ? c.phaseReleased
-                    : st.end
+                    : st.end || preHelloEnded
                       ? c.phaseEnded
                       : c.phaseDisconnected;
     setTextIfChanged(this.#conn, connText);
@@ -1976,9 +1985,12 @@ class ScreenShell {
           title = c.overlayReleasedTitle;
           detail = c.overlayReleasedDetail;
         } else if (st.end) {
-          const entry = resolveEndCopy(activeLang, st.end.code);
+          const entry = resolveEndCopy(activeLang, st.end.code, st.end.message);
           title = entry.title;
           detail = entry.detail;
+        } else if (preHelloEnded && this.#wasWaiting) {
+          title = c.overlayWaitingEndedTitle;
+          detail = c.overlayWaitingEndedDetail;
         } else {
           title = c.overlayDisconnectedTitle;
           detail = c.overlayDisconnectedDetail;

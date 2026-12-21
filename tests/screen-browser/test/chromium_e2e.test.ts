@@ -1847,7 +1847,7 @@ test(
       await page.waitForFunction(
         () =>
           document.getElementById("conn-state")?.textContent === "Ended" &&
-          document.getElementById("overlay-title")?.textContent === "Session replaced" &&
+          document.getElementById("overlay-title")?.textContent === "Session stopped" &&
           (document.getElementById("screen-status")?.textContent ?? "").includes('"endCode":"preempted"'),
         null,
         { timeout: 5000 },

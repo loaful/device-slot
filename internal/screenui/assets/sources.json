@@ -4,20 +4,20 @@
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
     "tests/screen-browser/package.json": "bb7b168567fcec7621bab7668354afe1830245c1828333040bf0befc09caff46",
     "tests/screen-browser/scripts/build-embed.mjs": "8abef85ead70b68ba916cb36bce66c7dc2add84b319c5957f3df83427329a73c",
-    "tests/screen-browser/src/consumer.ts": "df762f9a32b9337cb558d5127cd70b3d5c31c2cab58faaa2b37f1a2e085c31f7",
+    "tests/screen-browser/src/consumer.ts": "c4a3b631a55cae08aa09a4e20af43b31ddf4eab3688aa6e23a3e7acbcc52dbce",
     "tests/screen-browser/src/decoder.ts": "2bd92fd915209f43ca849e0f47182864bc23c4671f8c195d9034a4dfd1a7aae1",
     "tests/screen-browser/src/mjpeg_decoder.ts": "d580f66742160320d515ea00f131dedf310ae8def3c028c2a398aeb07cde3509",
     "tests/screen-browser/src/shell.ts": "5aa83d97a65a9c886ec117618385596b740cc9281440da673e23e72bb107a431",
     "tests/screen-browser/src/types.ts": "b9b103fa5a58d504d955e9611bcdeece895742945f2d5caf51d9fef4f2032995",
-    "tests/screen-browser/src/ui/app.css": "67b4e893aca4744cf4a55580d571baeaa6ca367e454e8654cf5e2d24caa40370",
-    "tests/screen-browser/src/ui/copy.ts": "3e5a8131503ad602c9f8a4c2985026014dbfe61220ce700b530b30f61fd29e39",
+    "tests/screen-browser/src/ui/app.css": "36fb498946b6f85c2e17b973ffcb0bb55faf42fca9f2b1061e659ad0fe10e0c7",
+    "tests/screen-browser/src/ui/copy.ts": "6fbb652dd631a3b4cf8552456dafc1bd5728b7b99aae384342fa8aa3c20cd2b0",
     "tests/screen-browser/src/ui/index.html": "3232e19dc84b2cf7778bd39fd53123542695446db31be0b10df64512004961b4",
     "tests/screen-browser/src/ui/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c",
     "tests/screen-browser/src/wire.ts": "16127022e830f47796dbdf9b679100e10353657d4f8af5056d746a1f9575a5d1"
   },
   "outputs": {
-    "internal/screenui/assets/app.css": "67b4e893aca4744cf4a55580d571baeaa6ca367e454e8654cf5e2d24caa40370",
-    "internal/screenui/assets/app.js": "c1d8aaf64e137b4d6d114bc88d1fdf70cfe1109759dad1b0606cd56f37440d5e",
+    "internal/screenui/assets/app.css": "36fb498946b6f85c2e17b973ffcb0bb55faf42fca9f2b1061e659ad0fe10e0c7",
+    "internal/screenui/assets/app.js": "608491aa666ae7dcc04205963360787c3abee2ad81644fd92f09a386754252fe",
     "internal/screenui/assets/index.html": "3232e19dc84b2cf7778bd39fd53123542695446db31be0b10df64512004961b4",
     "internal/screenui/assets/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
   }

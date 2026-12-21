@@ -49,7 +49,7 @@ body {
 
 @media (pointer: coarse) {
   #screen-app {
-    --bar-h: 52px;
+    --bar-h: 54px;
   }
 }
 
@@ -65,8 +65,8 @@ body {
     minmax(0, 1fr)
     minmax(0, 5rem)
     minmax(0, 6.5rem)
-    minmax(0, min(19rem, 24%))
-    minmax(0, 14.5rem);
+    minmax(0, min(17.5rem, 22%))
+    minmax(0, 16.5rem);
   align-items: center;
   gap: var(--space-2);
   height: var(--bar-h);
@@ -266,9 +266,9 @@ body {
 .lang-btn {
   position: relative;
   z-index: 1;
-  min-height: calc(var(--target-min) - 4px);
-  min-width: 34px;
-  padding: 0 7px;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  padding: 0 8px;
   border: 0;
   border-radius: var(--radius-nested);
   background: transparent;
@@ -343,16 +343,17 @@ body {
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 20px 56px -12px rgba(0, 0, 0, 0.72);
 }
 
-/* In-stage state overlays: strictly position:absolute inside #stage, opacity-only visibility,
- * zero stage box change, and zero backdrop-filter when hidden during live video playback. */
+/* In-stage state overlays: strictly position:absolute inside #stage, anchored to a stable top
+ * origin (never vertically recentered against variable text height -> CLS === 0 at 320px..1920px),
+ * opacity-only visibility, and zero backdrop-filter when hidden during live video playback. */
 .stage-overlay {
   position: absolute;
   inset: 0;
   z-index: 3;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: var(--space-4);
+  padding: clamp(1.25rem, 16dvh, 7rem) var(--space-4) var(--space-4);
   pointer-events: none;
   opacity: 1;
   transition: opacity var(--dur-toast) var(--ease-out);

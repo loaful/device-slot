@@ -66,6 +66,8 @@ export interface ScreenCopy {
   overlayReconnectingDetail: (reason?: string) => string;
   overlayDisconnectedTitle: string;
   overlayDisconnectedDetail: string;
+  overlayWaitingEndedTitle: string;
+  overlayWaitingEndedDetail: string;
   overlayReleasedTitle: string;
   overlayReleasedDetail: string;
 
@@ -193,6 +195,8 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
     overlayReconnectingDetail: (r) => (r ? `Holding last frame (${r})` : "Holding last frame"),
     overlayDisconnectedTitle: "Stream disconnected",
     overlayDisconnectedDetail: "The connection to the screen stream closed.",
+    overlayWaitingEndedTitle: "Session ended",
+    overlayWaitingEndedDetail: "The session ended before live screen video started.",
     overlayReleasedTitle: "Lease released",
     overlayReleasedDetail: "You can close this tab.",
 
@@ -242,33 +246,49 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
     inputRefused: (code, msg) => `Last input refused: ${code} ${msg}`.trim(),
 
     ended: {
+      preempted: {
+        title: "Session stopped",
+        detail: "Device access was revoked or replaced by another session.",
+      },
+      lease_expired: {
+        title: "Lease expired",
+        detail: "The lease duration ended and the screen session closed.",
+      },
+      slot_offline: {
+        title: "Device disconnected",
+        detail: "The device went offline or its screen stream stopped.",
+      },
+      screen_budget_exhausted: {
+        title: "Stream limit reached",
+        detail: "This lease reached its screen transfer limit; CLI access may stay active.",
+      },
+      capability_unsupported: {
+        title: "Screen unsupported",
+        detail: "This session does not support live screen streaming.",
+      },
+      wda_unavailable: {
+        title: "Screen stream unavailable",
+        detail: "WebDriverAgent is unavailable; CLI access remains active.",
+      },
+      superseded: {
+        title: "Session superseded",
+        detail: "The active screen stream moved to a newer generation.",
+      },
+      internal: {
+        title: "Stream interrupted",
+        detail: "An unexpected host or transport error closed the screen stream.",
+      },
+      ok: {
+        title: "Session finished",
+        detail: "The screen session completed cleanly.",
+      },
       owner_revoked: {
         title: "Stopped by device owner",
         detail: "The device owner stopped lending this device.",
       },
-      preempted: {
-        title: "Session replaced",
-        detail: "Another session took over this device.",
-      },
       caller_released: {
         title: "Lease released",
         detail: "The session ended cleanly. You can close this tab.",
-      },
-      expired: {
-        title: "Lease expired",
-        detail: "The lease duration ended and the screen closed.",
-      },
-      budget_exhausted: {
-        title: "Stream limit reached",
-        detail: "This lease reached its screen transfer limit.",
-      },
-      device_lost: {
-        title: "Device disconnected",
-        detail: "The device went offline during the session.",
-      },
-      wda_unavailable: {
-        title: "Screen stream unavailable",
-        detail: "WebDriverAgent is unavailable; CLI access may still be active.",
       },
       fallback: {
         title: "Session ended",
@@ -347,6 +367,8 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
       r ? `保留上一帧画面（${RECONNECT_REASON_ZH[r] ?? r}）` : "保留上一帧画面",
     overlayDisconnectedTitle: "画面连接已断开",
     overlayDisconnectedDetail: "与本地屏幕通道的连接已关闭。",
+    overlayWaitingEndedTitle: "会话已结束",
+    overlayWaitingEndedDetail: "在实时画面接入前，本次借用或屏幕会话已结束。",
     overlayReleasedTitle: "租约已释放",
     overlayReleasedDetail: "现在可以安全关闭此标签页。",
 
@@ -396,33 +418,49 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
     inputRefused: (code, msg) => `输入被拒绝：${code} ${msg}`.trim(),
 
     ended: {
+      preempted: {
+        title: "会话已停止",
+        detail: "设备访问权限已被撤销，或已被其他会话接管。",
+      },
+      lease_expired: {
+        title: "租约已到期",
+        detail: "借用时长已结束，屏幕会话已自动关闭。",
+      },
+      slot_offline: {
+        title: "设备已断开连接",
+        detail: "设备离线或屏幕采集流已中断。",
+      },
+      screen_budget_exhausted: {
+        title: "画面传输已达上限",
+        detail: "本次租约已达到屏幕传输额度上限，CLI 通道可能仍保持在线。",
+      },
+      capability_unsupported: {
+        title: "不支持实时屏幕",
+        detail: "当前会话不支持实时屏幕画面。",
+      },
+      wda_unavailable: {
+        title: "屏幕画面不可用",
+        detail: "WebDriverAgent 当前不可用，CLI 调试通道仍保持在线。",
+      },
+      superseded: {
+        title: "画面通道已切换",
+        detail: "当前屏幕流已被新的通道代际替代。",
+      },
+      internal: {
+        title: "屏幕流异常中断",
+        detail: "主机或传输通道发生异常，屏幕会话已关闭。",
+      },
+      ok: {
+        title: "会话已完成",
+        detail: "本次屏幕会话已正常结束。",
+      },
       owner_revoked: {
         title: "设备持有人已停止借出",
         detail: "设备持有人已撤销本次借出授权。",
       },
-      preempted: {
-        title: "会话已被接管",
-        detail: "该设备已被新的会话接管。",
-      },
       caller_released: {
         title: "租约已释放",
         detail: "本次会话已正常结束，可以关闭此标签页。",
-      },
-      expired: {
-        title: "租约已到期",
-        detail: "借用时长已结束，屏幕会话已自动关闭。",
-      },
-      budget_exhausted: {
-        title: "画面传输已达上限",
-        detail: "本次租约已达到屏幕传输额度上限。",
-      },
-      device_lost: {
-        title: "设备已断开连接",
-        detail: "会话期间设备离线或已拔出。",
-      },
-      wda_unavailable: {
-        title: "屏幕画面不可用",
-        detail: "WebDriverAgent 不可用，CLI 调试通道可能仍保持在线。",
       },
       fallback: {
         title: "会话已结束",
@@ -451,8 +489,15 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
   },
 };
 
-export function resolveEndCopy(lang: ScreenLang, code: string | undefined): EndCopyEntry {
+export function resolveEndCopy(
+  lang: ScreenLang,
+  code: string | undefined,
+  message?: string,
+): EndCopyEntry {
   const table = SCREEN_COPY[lang].ended;
+  if (code === "capability_unsupported" && message && /wda_unavailable/i.test(message)) {
+    return table.wda_unavailable!;
+  }
   if (code && Object.prototype.hasOwnProperty.call(table, code)) {
     return table[code]!;
   }

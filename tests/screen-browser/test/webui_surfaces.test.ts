@@ -617,9 +617,24 @@ test(
       // S1-1: screenui consumes shared tokens.css directly (no palette shadowing) under BOTH OS themes.
       const stageBg = await page.evaluate(() => getComputedStyle(document.getElementById("stage")!).backgroundColor);
       assert.equal(stageBg, "rgb(11, 12, 14)", `expected darkroom stage bg rgb(11, 12, 14), got ${stageBg}`);
-      // S1-5: fine-pointer #release-btn meets the 36px --target-min floor.
-      const releaseBox = await page.locator("#release-btn").boundingBox();
-      assert.ok(releaseBox && releaseBox.height >= 36, `expected fine-pointer #release-btn height >= 36px, got ${releaseBox?.height}`);
+      // S1-5 & S3-2: fine-pointer desktop controls (including #lang-zh, #lang-en, #release-btn) meet the 36x36 floor.
+      const fineFailures = await page.evaluate(() => {
+        const out: string[] = [];
+        for (const el of Array.from(
+          document.querySelectorAll<HTMLElement>("button:not([hidden]), summary:not([hidden]), input[type='text']:not([hidden])"),
+        )) {
+          const st = getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden") continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 && r.height <= 0) continue;
+          const tag = el.id ? `#${el.id}` : el.tagName.toLowerCase();
+          if (r.width < 35.5 || r.height < 35.5) {
+            out.push(`${tag} is ${r.width.toFixed(1)}x${r.height.toFixed(1)} (< 36x36)`);
+          }
+        }
+        return out;
+      });
+      assert.deepEqual(fineFailures, [], "screenui fine-pointer desktop 1440x900 target floor failed");
       // #conn-state hugs its "Live" text cleanly (no 180px stretched empty tail) and all labels stay >= 12px.
       const connBox = await page.locator("#conn-state").boundingBox();
       assert.ok(connBox && connBox.width <= 96, `expected #conn-state to hug "Live" text (<= 96px), got ${connBox?.width}`);
@@ -745,6 +760,10 @@ test(
         await assertCoarseTargets(touchPage, "screenui coarse 390x844");
         await touchPage.setViewportSize({ width: 320, height: 568 });
         await assertCoarseTargets(touchPage, "screenui coarse 320x568");
+        // S3-2: desktop-width coarse pointer (1440x900) must also keep both #lang-zh and #lang-en >= 44x44.
+        await touchPage.setViewportSize({ width: 1440, height: 900 });
+        await assertCoarseTargets(touchPage, "screenui coarse 1440x900");
+        await assertStatusBarNoOverlap(touchPage, "screenui coarse 1440x900");
         await assertCleanPage(touchPage, touchCol, "screenui touch");
       } finally {
         await uiProc2.stop();
