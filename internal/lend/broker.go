@@ -13,7 +13,6 @@
 package lend
 
 import (
-	"crypto/tls"
 	"errors"
 	"net/http"
 
@@ -21,30 +20,10 @@ import (
 	"github.com/loaful/device-slot/internal/relayproto"
 )
 
-const brokerTLSSessionCacheCapacity = 64
-
-// sharedBrokerTransport caches outer broker TLS session tickets across
-// /v1/lend and /v1/data WebSocket dials when callers omit a custom transport.
-// Inner mutually pinned bootstrap TLS never uses this HTTP transport and
-// continues to forbid session resumption.
-var sharedBrokerTransport = newSharedBrokerTransport()
-
-func newSharedBrokerTransport() *http.Transport {
-	var tr *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		tr = dt.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	if tr.TLSClientConfig == nil {
-		tr.TLSClientConfig = &tls.Config{}
-	}
-	if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
-		tr.TLSClientConfig.MinVersion = tls.VersionTLS12
-	}
-	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(brokerTLSSessionCacheCapacity)
-	return tr
-}
+// sharedBrokerTransport serves /v1/lend and /v1/data WebSocket dials when
+// callers omit a custom transport. Inner mutually pinned bootstrap TLS never
+// uses this HTTP transport and continues to forbid session resumption.
+var sharedBrokerTransport = relayproto.NewBrokerTransport(nil)
 
 // errRedirectsDisabled marks the intentional no-redirect refusal so re-entry
 // logic recognizes it as permanent while callers still observe the public

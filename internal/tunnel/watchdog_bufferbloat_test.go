@@ -313,3 +313,156 @@ func TestWatchdogBufferbloatResilienceAndBlackholeSLO(t *testing.T) {
 		}
 	})
 }
+
+// A stall on a long path takes TCP several retransmission timeouts, each at
+// least one round trip and doubling. The loss bound follows the path's own
+// round trip; a short path keeps the 3 s bound.
+func TestWatchdogLossBoundFollowsThePathRTT(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rtt       time.Duration
+		survives  time.Duration // a stall this long is not a loss
+		lostAfter time.Duration // a blackhole is declared by then
+	}{
+		{"lan", 5 * time.Millisecond, 2900 * time.Millisecond, 4100 * time.Millisecond},
+		{"relay_250ms", 250 * time.Millisecond, 2900 * time.Millisecond, 4100 * time.Millisecond},
+		{"relay_430ms", 430 * time.Millisecond, 2900 * time.Millisecond, 4100 * time.Millisecond},
+		{"weak_900ms", 900 * time.Millisecond, 4900 * time.Millisecond, 6100 * time.Millisecond},
+		// Two challenges are already in flight here when the stall starts:
+		// they expire first, so 3+3 misses last 4 s of it.
+		{"worst_3s", 3 * time.Second, 3900 * time.Millisecond, 7100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var now atomic.Int64
+			clock := func() time.Duration { return time.Duration(now.Load()) }
+			type ack struct {
+				at time.Duration
+				c  sentChallenge
+			}
+			var inFlight []ack
+			hold := time.Duration(-1) // replies due from here on are held
+			w := newLivenessWatchdog(WatchdogConfig{Disabled: true, NowMono: clock},
+				func(n string, a uint32) {
+					inFlight = append(inFlight, ack{clock() + tc.rtt, sentChallenge{nonce: n, attempt: a}})
+				}, nil, func() {}, func() bool { return true })
+			run := func(from, to time.Duration) (lostAt time.Duration) {
+				for cur := from; cur < to; cur += 50 * time.Millisecond {
+					now.Store(int64(cur))
+					rest := inFlight[:0]
+					for _, a := range inFlight {
+						if cur >= a.at && (hold < 0 || a.at < hold) {
+							w.OnCtlAck(a.c.nonce, a.c.attempt, 0)
+						} else {
+							rest = append(rest, a)
+						}
+					}
+					inFlight = rest
+					if w.step() {
+						return cur
+					}
+				}
+				return 0
+			}
+			const warm = 20 * time.Second
+			if at := run(0, warm); at != 0 {
+				t.Fatalf("a healthy path was declared lost at %v", at)
+			}
+			hold = warm
+			if at := run(warm, warm+tc.survives); at != 0 {
+				t.Fatalf("a %v stall was declared a loss after %v", tc.survives, at-warm)
+			}
+			hold = -1 // the retransmission got through
+			resumed := warm + tc.survives
+			if at := run(resumed, resumed+10*time.Second); at != 0 {
+				t.Fatalf("declared lost %v after the stall ended", at-resumed)
+			}
+			hold = resumed + 10*time.Second
+			if at := run(hold, hold+30*time.Second); at == 0 || at-hold > tc.lostAfter {
+				t.Fatalf("blackhole declared after %v, want by %v", at-hold, tc.lostAfter)
+			}
+		})
+	}
+}
+
+// Each relay lane is its own TCP connection. While ctl answers, a silent data
+// lane is most likely repairing losses: three in a row take about ten round
+// trips. A data lane that died alone is still declared, within 12 s on the
+// longest path and in 4 s on a short one.
+func TestWatchdogDataStallWithHealthyCtlFollowsThePathRTT(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		rtt                 time.Duration
+		survives, lostAfter time.Duration
+	}{
+		{"harness_40ms", 40 * time.Millisecond, 3900 * time.Millisecond, 4100 * time.Millisecond},
+		{"relay_400ms", 400 * time.Millisecond, 6300 * time.Millisecond, 6600 * time.Millisecond},
+		{"weak_500ms", 500 * time.Millisecond, 7900 * time.Millisecond, 8100 * time.Millisecond},
+		{"worst_3s", 3 * time.Second, 11900 * time.Millisecond, 12100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var now atomic.Int64
+			clock := func() time.Duration { return time.Duration(now.Load()) }
+			type ack struct {
+				at time.Duration
+				c  sentChallenge
+			}
+			var inFlight []ack
+			w := newLivenessWatchdog(WatchdogConfig{Disabled: true, NowMono: clock},
+				func(n string, a uint32) {
+					inFlight = append(inFlight, ack{clock() + tc.rtt, sentChallenge{nonce: n, attempt: a}})
+				}, nil, func() {}, func() bool { return true })
+			const sent = 20 * time.Second
+			for cur := time.Duration(0); cur < sent+30*time.Second; cur += 50 * time.Millisecond {
+				now.Store(int64(cur))
+				rest := inFlight[:0]
+				for _, a := range inFlight {
+					if cur >= a.at {
+						w.OnCtlAck(a.c.nonce, a.c.attempt, 0)
+					} else {
+						rest = append(rest, a)
+					}
+				}
+				inFlight = rest
+				if cur == sent {
+					w.OnDataTX(1)
+				}
+				if w.step() {
+					if d := cur - sent; d < tc.survives || d > tc.lostAfter {
+						t.Fatalf("data lane declared lost after %v, want %v to %v", d, tc.survives, tc.lostAfter)
+					}
+					return
+				}
+			}
+			t.Fatal("a dead data lane was never declared")
+		})
+	}
+}
+
+// A receipt for new data-lane records is a round trip too: a ctl challenge
+// held up behind a retransmission is no loss while receipts arrive.
+func TestWatchdogFreshDataReceiptIsProofOfLife(t *testing.T) {
+	var now atomic.Int64
+	clock := func() time.Duration { return time.Duration(now.Load()) }
+	w := newLivenessWatchdog(WatchdogConfig{Disabled: true, NowMono: clock},
+		func(string, uint32) {}, nil, func() {}, func() bool { return true })
+	seq := uint64(0)
+	const receiptsEnd = 10 * time.Second
+	for cur := time.Duration(0); cur < 30*time.Second; cur += 50 * time.Millisecond {
+		now.Store(int64(cur))
+		if cur < receiptsEnd && cur%(500*time.Millisecond) == 0 {
+			seq++
+			w.OnDataTX(seq)
+			w.OnPeerDataRXAck(seq)
+		}
+		if cur >= receiptsEnd {
+			w.OnPeerDataRXAck(seq) // a repeated receipt proves nothing new
+		}
+		if w.step() {
+			if d := cur - receiptsEnd; d < 2*time.Second || d > 4*time.Second {
+				t.Fatalf("declared lost %v after the last receipt, want 2 s to 4 s", d)
+			}
+			return
+		}
+	}
+	t.Fatal("a dead path was never declared")
+}

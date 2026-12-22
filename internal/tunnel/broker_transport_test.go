@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/relayproto"
 )
 
 func TestBrokerHTTPClientSharedTransportAndRedirectRefusal(t *testing.T) {
@@ -109,11 +110,7 @@ func TestNewBrokerDataDialerTLSSessionTicketResumption(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 
-	testTr := sharedBrokerTransport.Clone()
-	testTr.TLSClientConfig.RootCAs = ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
-	if testTr.TLSClientConfig.ClientSessionCache != sharedBrokerTransport.TLSClientConfig.ClientSessionCache {
-		t.Fatal("cloned transport lost sharedBrokerTransport ClientSessionCache")
-	}
+	testTr := relayproto.NewBrokerTransport(&tls.Config{RootCAs: ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs})
 
 	dialer, err := NewBrokerDataDialer(ts.URL+"/slot", &http.Client{Transport: testTr})
 	if err != nil {
@@ -140,7 +137,8 @@ func TestNewBrokerDataDialerTLSSessionTicketResumption(t *testing.T) {
 	if readResumed(ChannelCtl) {
 		t.Fatal("cold TLS 1.3 dial unexpectedly resumed")
 	}
-	if !readResumed(ChannelData) {
+	// The spare for the next lane may have been dialed before the first ticket arrived.
+	if !readResumed(ChannelData) && !readResumed("v1-1") && !readResumed("v1-2") {
 		t.Fatal("second TLS 1.3 dial did not resume session ticket")
 	}
 }

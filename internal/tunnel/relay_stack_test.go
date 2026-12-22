@@ -481,6 +481,10 @@ func startRelayTestUpstream(t *testing.T, serial string) *relayTestUpstream {
 						}
 						_, _ = fmt.Fprintf(conn, "OKAY %s %d\n", hex.EncodeToString(h.Sum(nil)), n)
 						return
+					case req == "shell:mirror":
+						_ = adbproto.WriteOKAY(conn)
+						_, _ = io.Copy(conn, conn)
+						return
 					case req == "shell:paused_sink":
 						_ = adbproto.WriteOKAY(conn)
 						if u.pauseSignal != nil {

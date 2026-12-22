@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -35,8 +36,57 @@ const (
 	// maxExpiredActiveChallenges bounds the ring of recently expired active
 	// challenges whose late authenticated replies (within BusyAckTimeout)
 	// still prove end-to-end liveness under TCP HoL / bufferbloat.
-	maxExpiredActiveChallenges = 4
+	maxExpiredActiveChallenges = 10
 )
+
+// StallGrace is what a loss bound adds for a path of round trip rtt: 1 s per
+// 450 ms, at most 3 s. TCP repairs a lost segment after at least one round
+// trip and doubles the wait each time, so two losses in a row silence a
+// 900 ms path for about 4 s without the path being gone. A LAN or an
+// ordinary relay adds nothing and keeps the 3 s and 4 s bounds.
+func StallGrace(rtt time.Duration) time.Duration {
+	return min(max(rtt, 0)/(450*time.Millisecond), 3) * time.Second
+}
+
+// PathRTT is a path's round trip as the loss bounds see it: the least of the
+// latest three samples, so queueing delay that has drained stops counting at
+// once. The zero value has no sample.
+type PathRTT struct {
+	recent [3]time.Duration
+	n      int
+}
+
+// Add records one measured round trip.
+func (p *PathRTT) Add(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	p.recent[p.n%len(p.recent)] = d
+	p.n++
+}
+
+// RTT is the path round trip, zero before a sample.
+func (p *PathRTT) RTT() time.Duration {
+	if p.n == 0 {
+		return 0
+	}
+	return slices.Min(p.recent[:min(p.n, len(p.recent))])
+}
+
+// Grace is StallGrace of the path round trip.
+func (p *PathRTT) Grace() time.Duration { return StallGrace(p.RTT()) }
+
+// maxLaneStall caps LaneStall.
+const maxLaneStall = 12 * time.Second
+
+// LaneStall bounds one busy lane without a receipt while the ctl lane still
+// answers (its own misses declare a dead path in 3 s): base, or 16 round
+// trips when that is longer. Every relay lane is a TCP connection of its own,
+// and three losses in a row keep it silent for about ten round trips; a
+// replacement carrier costs as much and breaks the open streams.
+func (p *PathRTT) LaneStall(base time.Duration) time.Duration {
+	return max(base, min(16*p.RTT(), maxLaneStall))
+}
 
 // WatchdogConfig tunes the independent monotonic liveness watchdog (spec §5.4).
 // Zero durations default to the spec §5.4 values (10 s / 20 s / 30 s).
@@ -148,7 +198,8 @@ type livenessWatchdog struct {
 	// rtt is the smoothed round trip of answered liveness challenges (an
 	// EWMA, 1/8 weight; zero until the first answer): the carrier RTT a
 	// relay path reports in its zero-secret link telemetry.
-	rtt time.Duration
+	rtt  time.Duration
+	path PathRTT
 
 	// Data-lane TX tracking: only transmitted records awaiting peer auth RX.
 	peerDataRXSeq uint64
@@ -249,7 +300,7 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 		}
 		matched = true
 		w.outstanding = append(w.outstanding[:i], w.outstanding[i+1:]...)
-		if now-c.sched < max(w.cfg.ActiveReplyDeadline, w.cfg.BusyAckTimeout) {
+		if now-c.sched < max(w.cfg.ActiveReplyDeadline, w.busyLimitLocked()) {
 			w.sampleRTTLocked(now - c.sentAt)
 			w.misses = 0
 		} else {
@@ -263,7 +314,7 @@ func (w *livenessWatchdog) OnCtlAck(nonce string, attempt uint32, peerDataSeq ui
 				continue
 			}
 			w.expired = append(w.expired[:i], w.expired[i+1:]...)
-			if now-c.sched < w.cfg.BusyAckTimeout {
+			if now-c.sched < w.busyLimitLocked() {
 				w.sampleRTTLocked(now - c.sentAt)
 				w.misses = 0
 			}
@@ -289,11 +340,17 @@ func (w *livenessWatchdog) sampleRTTLocked(d time.Duration) {
 	if d <= 0 {
 		return
 	}
+	w.path.Add(d)
 	if w.rtt == 0 {
 		w.rtt = d
 		return
 	}
 	w.rtt += (d - w.rtt) / 8
+}
+
+// busyLimitLocked bounds how late a reply still proves the path alive.
+func (w *livenessWatchdog) busyLimitLocked() time.Duration {
+	return w.cfg.BusyAckTimeout + w.path.Grace()
 }
 
 // RTT is the smoothed liveness-challenge round trip (zero: none answered).
@@ -409,6 +466,9 @@ func (w *livenessWatchdog) advancePeerDataRXLocked(seq uint64) {
 	}
 	w.peerDataRXSeq = seq
 	w.lastReceipt = w.cfg.NowMono()
+	// New records arrived there and their receipt arrived here: a round
+	// trip as good as an answered challenge.
+	w.misses = 0
 	drop := 0
 	for drop < len(w.pendingDataTX) && w.pendingDataTX[drop].seq <= seq {
 		drop++
@@ -484,7 +544,7 @@ func (w *livenessWatchdog) step() bool {
 	// 1. Ctl challenges: scheduled every second while active, after the
 	// idle timeout otherwise.
 	if active {
-		for len(w.expired) > 0 && now-w.expired[0].sched >= w.cfg.BusyAckTimeout {
+		for len(w.expired) > 0 && now-w.expired[0].sched >= w.busyLimitLocked() {
 			w.expired = w.expired[1:]
 		}
 		for len(w.outstanding) > 0 && now >= w.outstanding[0].sched+w.cfg.ActiveReplyDeadline {
@@ -493,7 +553,7 @@ func (w *livenessWatchdog) step() bool {
 			w.pushExpiredLocked(c)
 			w.misses++
 		}
-		if w.misses >= w.cfg.ActiveMisses {
+		if w.misses >= w.cfg.ActiveMisses+int(w.path.Grace()/w.cfg.ActiveInterval) {
 			livenessLost = true
 		} else if now >= w.nextSched {
 			w.challengeAttempt++
@@ -525,10 +585,10 @@ func (w *livenessWatchdog) step() bool {
 	// a busy carrier, DataAckTimeout on an idle one.
 	if !livenessLost && len(w.pendingDataTX) > 0 {
 		if active {
-			// Busy direction: records outstanding for 4 s and no new
-			// authenticated peer receipt for 4 s. A deep but moving queue
+			// Busy direction: records outstanding and no new authenticated
+			// peer receipt for the lane bound (4 s on a short path). A deep but moving queue
 			// (smux windows on a slow relay) keeps receipts coming.
-			lim := w.cfg.BusyAckTimeout
+			lim := w.path.LaneStall(w.cfg.BusyAckTimeout)
 			if now-w.pendingDataTX[0].sentAt >= lim && now-max(w.lastReceipt, w.pendingDataTX[0].sentAt) >= lim {
 				livenessLost = true
 			}

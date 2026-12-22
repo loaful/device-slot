@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -87,8 +88,17 @@ const recoveryCommitBound = 3 * time.Second
 // slot for the whole grace window.
 const recoveryHandshakeBound = 2500 * time.Millisecond
 
-func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) (*EncryptedConn, bool, error) {
-	cctx, cancel := context.WithTimeout(ctx, r.connectBound())
+// recoveryBound is the bound of attempt try (0 first) on one lane: 1x, 1.5x,
+// then 2x base. A bound that cut off a slow but working network would cut
+// off every retry of the same length too.
+func recoveryBound(base time.Duration, try int) time.Duration {
+	return base + base*time.Duration(min(try, 2))/2
+}
+
+// handshake dials and authenticates one lane; try counts the attempts
+// already made on it.
+func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool, try int) (*EncryptedConn, bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, recoveryBound(r.connectBound(), try))
 	role := "host"
 	if r.Caller != nil {
 		role = "caller"
@@ -108,7 +118,7 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 	if ctl {
 		lane = 1
 	}
-	hctx, hcancel := context.WithTimeout(ctx, recoveryHandshakeBound)
+	hctx, hcancel := context.WithTimeout(ctx, recoveryBound(recoveryHandshakeBound, try))
 	defer hcancel()
 	ctx = hctx
 	var enc *EncryptedConn
@@ -139,10 +149,9 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool) 
 	return enc, true, nil
 }
 
-func (r RelayRecovery) dialData(ctx context.Context, channel string) (*EncryptedConn, error) {
-	dctx, cancel := context.WithTimeout(ctx, r.dataRetryWindow())
-	defer cancel()
-
+// dialData dials the data lane until dctx (its retry window, a child of ctx)
+// ends.
+func (r RelayRecovery) dialData(ctx, dctx context.Context, channel string) (*EncryptedConn, error) {
 	pendingTTL := r.Ladder.PendingTTL
 	if pendingTTL <= 0 {
 		pendingTTL = 20 * time.Second
@@ -177,7 +186,7 @@ func (r RelayRecovery) dialData(ctx context.Context, channel string) (*Encrypted
 				return nil, dctx.Err()
 			}
 		}
-		data, connected, err := r.handshake(dctx, channel, false)
+		data, connected, err := r.handshake(dctx, channel, false, n)
 		if err == nil {
 			if ctx.Err() != nil {
 				_ = data.Close()
@@ -213,11 +222,18 @@ func (r RelayRecovery) dialData(ctx context.Context, channel string) (*Encrypted
 // carrier dials the data lane that goes with a paired ladder ctl and
 // starts the uncommitted carrier.
 func (r RelayRecovery) carrier(ctx context.Context, ctl *EncryptedConn, rgen uint64, slot int) (*Session, error) {
-	data, err := r.dialData(ctx, r.names().Data(rgen, slot))
+	dctx, cancel := context.WithTimeout(ctx, r.dataRetryWindow())
+	defer cancel()
+	data, err := r.dialData(ctx, dctx, r.names().Data(rgen, slot))
 	if err != nil {
 		_ = ctl.Close()
 		return nil, err
 	}
+	return r.join(ctl, data, rgen)
+}
+
+// join starts the uncommitted carrier on its two authenticated lanes.
+func (r RelayRecovery) join(ctl, data *EncryptedConn, rgen uint64) (*Session, error) {
 	sess, err := NewSession(&LanePair{
 		Data:     data,
 		Ctl:      ctl,
@@ -249,8 +265,20 @@ func (r RelayRecovery) CtlLadder(rgens []uint64, channel func(rgen uint64, s int
 	cfg := r.Ladder
 	cfg.RGens = rgens
 	cfg.Channel = channel
+	var mu sync.Mutex
+	tries := map[string]int{}
 	cfg.Try = func(ctx context.Context, ch string) (*EncryptedConn, bool, error) {
-		return r.handshake(ctx, ch, true)
+		mu.Lock()
+		try := tries[ch]
+		tries[ch]++
+		mu.Unlock()
+		conn, connected, err := r.handshake(ctx, ch, true, try)
+		if err == nil {
+			mu.Lock()
+			tries[ch] = 0
+			mu.Unlock()
+		}
+		return conn, connected, err
 	}
 	return cfg
 }
@@ -273,21 +301,51 @@ func (r RelayRecovery) Dial(ctx context.Context, rgens []uint64) (*Session, erro
 // family: auto recovery pairs once on the windowed signaling ladder, and
 // the relay lanes go by name from that pair's rgen and slot, so a side
 // never holds two windowed ladders per rgen (spec §8 socket bound, codex
-// S2-13). The Host keeps one named waiting socket until the Caller starts
-// relay or ctx ends; the Caller dials once.
+// S2-13). Both names are known, so both lanes are dialed together; the data
+// lane's retry window starts once ctl paired. The Host keeps its named
+// sockets waiting until the Caller starts relay or ctx ends; the Caller
+// dials ctl once.
 func (r RelayRecovery) DialPaired(ctx context.Context, rgen uint64, slot int) (*Session, error) {
-	for {
-		ctl, _, err := r.handshake(ctx, r.names().Ctl(rgen, slot), true)
+	dctx, cancelData := context.WithCancel(ctx)
+	defer cancelData()
+	type lane struct {
+		conn *EncryptedConn
+		err  error
+	}
+	dataCh := make(chan lane, 1)
+	go func() {
+		conn, err := r.dialData(ctx, dctx, r.names().Data(rgen, slot))
+		dataCh <- lane{conn, err}
+	}()
+	dropData := func() {
+		cancelData()
+		go func() {
+			if d := <-dataCh; d.conn != nil {
+				_ = d.conn.Close()
+			}
+		}()
+	}
+	for try := 0; ; try++ {
+		ctl, _, err := r.handshake(ctx, r.names().Ctl(rgen, slot), true, try)
 		if err == nil {
-			return r.carrier(ctx, ctl, rgen, slot)
+			window := time.AfterFunc(r.dataRetryWindow(), cancelData)
+			defer window.Stop()
+			d := <-dataCh
+			if d.err != nil {
+				_ = ctl.Close()
+				return nil, d.err
+			}
+			return r.join(ctl, d.conn, rgen)
 		}
 		if r.Caller != nil || ctx.Err() != nil {
+			dropData()
 			return nil, err
 		}
 		t := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			t.Stop()
+			dropData()
 			return nil, ctx.Err()
 		case <-t.C:
 		}

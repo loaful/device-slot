@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"github.com/xtaci/smux"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/relayproto"
 )
 
 const (
@@ -26,7 +26,11 @@ const (
 	// stay well under 20 s grace and the 29.5 s DataAckTimeout at 270 KiB/s
 	// (8 * 256 KiB / 270 KiB/s = 7.59 s); Goal 03 direct passes 32 streams and
 	// 4 MiB stream buffer.
-	DefaultMaxFrameSize               = 65535
+	// A record is receipted only once it arrived whole, so one record must
+	// serialize well inside the watchdog's 4 s busy bound on a slow path:
+	// 16 KiB takes 1.6 s at 10 KB/s, where 64 KiB takes 6.5 s and a healthy
+	// upload was declared lost.
+	DefaultMaxFrameSize               = 16 * 1024
 	DefaultRelayStreamBuffer          = 256 * 1024      // 256 KiB per stream on relay
 	DefaultDirectStreamBuffer         = 4 * 1024 * 1024 // 4 MiB per stream on direct (Goal 03)
 	DefaultMaxConcurrentStreams       = 8
@@ -86,29 +90,9 @@ type StreamTransport interface {
 // for (leaseID, channel, role). Compression is always disabled (spec §7, H12).
 type DataChannelDialer func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error)
 
-const brokerTLSSessionCacheCapacity = 64
-
-// sharedBrokerTransport caches outer broker TLS session tickets across relay
-// control, data, screen, and recovery WebSocket dials when callers omit a
-// custom transport.
-var sharedBrokerTransport = newSharedBrokerTransport()
-
-func newSharedBrokerTransport() *http.Transport {
-	var tr *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		tr = dt.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	if tr.TLSClientConfig == nil {
-		tr.TLSClientConfig = &tls.Config{}
-	}
-	if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
-		tr.TLSClientConfig.MinVersion = tls.VersionTLS12
-	}
-	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(brokerTLSSessionCacheCapacity)
-	return tr
-}
+// sharedBrokerTransport serves relay control, data, screen, and recovery
+// WebSocket dials when callers omit a custom transport.
+var sharedBrokerTransport = relayproto.NewBrokerTransport(nil)
 
 func brokerHTTPClient(base *http.Client) *http.Client {
 	var c http.Client

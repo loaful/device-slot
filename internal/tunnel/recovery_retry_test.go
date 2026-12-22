@@ -411,3 +411,120 @@ func TestRelayRecoveryCarrierAbortsEarlyOnNonGhost1008AndHonorsGhostAndWindowBou
 		}
 	})
 }
+
+// Both lanes of a paired relay carrier are named by the pair, so they are
+// dialed together: on a slow broker the carrier costs one lane setup, not two.
+func TestDialPairedDialsBothLanesTogether(t *testing.T) {
+	f := newLadderFixture(t)
+	const setup = 600 * time.Millisecond
+	slow := func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+		select {
+		case <-time.After(setup):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return f.dial(ctx, leaseID, channel, role)
+	}
+	caller, host := f.recoveryPair(slow)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	type out struct {
+		s   *tunnel.Session
+		err error
+	}
+	hostCh := make(chan out, 1)
+	start := time.Now()
+	go func() {
+		s, err := host.DialPaired(ctx, 1, 0)
+		hostCh <- out{s, err}
+	}()
+	cs, err := caller.DialPaired(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("caller: %v", err)
+	}
+	defer cs.Close()
+	ho := <-hostCh
+	if ho.err != nil {
+		t.Fatalf("host: %v", ho.err)
+	}
+	defer ho.s.Close()
+	if took := time.Since(start); took >= 2*setup {
+		t.Fatalf("carrier took %v with %v per lane: the lanes were dialed one after the other", took, setup)
+	}
+	if err := cs.SendCommit(ctx, tunnel.PathRelay, 2); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+}
+
+// A Host that waits for a late Caller keeps its data lane coming too, and a
+// Caller whose ctl lane fails leaves no data lane behind.
+func TestDialPairedHostOutwaitsALateCaller(t *testing.T) {
+	f := newLadderFixture(t)
+	caller, host := f.recoveryPair(f.dial)
+	host.DataRetryWindow = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	hostCh := make(chan error, 1)
+	go func() {
+		s, err := host.DialPaired(ctx, 1, 0)
+		if s != nil {
+			defer s.Close()
+			_, _, err = s.WaitCommit(ctx)
+		}
+		hostCh <- err
+	}()
+	time.Sleep(time.Second) // longer than the Host's data window
+	cs, err := caller.DialPaired(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("caller: %v", err)
+	}
+	defer cs.Close()
+	if err := cs.SendCommit(ctx, tunnel.PathRelay, 2); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := <-hostCh; err != nil {
+		t.Fatalf("host: %v", err)
+	}
+}
+
+// On a network whose round trips outlast the first bound, the next attempts
+// wait longer instead of failing the same way until the lease is lost.
+func TestRelayRecoveryBoundsGrowWithEachAttempt(t *testing.T) {
+	f := newLadderFixture(t)
+	slow := func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+		select {
+		case <-time.After(350 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial timed out")
+		}
+		return f.dial(ctx, leaseID, channel, role)
+	}
+	caller, host := f.recoveryPair(slow)
+	caller.ConnectBound, host.ConnectBound = 200*time.Millisecond, 200*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go func() {
+		if s, err := host.Dial(ctx, []uint64{1}); err == nil {
+			defer s.Close()
+			<-ctx.Done()
+		}
+	}()
+	cs, err := caller.Dial(ctx, []uint64{1})
+	if err != nil {
+		t.Fatalf("a setup slower than the first bound never recovered: %v", err)
+	}
+	_ = cs.Close()
+}
+
+func (f *ladderFixture) recoveryPair(dial tunnel.DataChannelDialer) (caller, host tunnel.RelayRecovery) {
+	return tunnel.RelayRecovery{
+		Ticket: f.tk,
+		Caller: &tunnel.CallerAuth{ExpectedHostPub: f.tk.HostPubKey, DisklessX25519Priv: f.callerEph, Route: f.route},
+		Mux:    tunnel.MuxConfig{DialData: dial},
+	}, tunnel.RelayRecovery{
+		Ticket: f.tk,
+		Host:   &tunnel.HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph, Route: f.route},
+		Mux:    tunnel.MuxConfig{DialData: dial},
+		Guard:  func(tunnel.PathKind, uint64, uint64) error { return nil },
+	}
+}

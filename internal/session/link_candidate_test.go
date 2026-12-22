@@ -367,6 +367,21 @@ func TestLinkHostCandidateFailureEndsTheCallerDialAtOnce(t *testing.T) {
 func TestLinkSwitchNotifyRunsAtPublicationBeforeTheOldCarrierCloses(t *testing.T) {
 	f := newLinkFixture(t)
 	f.candidates = true
+	// The Host closes its side of the replaced carrier once it has acked,
+	// and that close may overtake the ack. Hold it at its post-ack admission
+	// until the Caller published, so only the Caller's own close can end the
+	// old carrier early. The admissions before the ack wait out the bound.
+	var switching atomic.Bool
+	published := make(chan struct{})
+	f.hostAdmit = func() error {
+		if switching.Load() {
+			select {
+			case <-published:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		return nil
+	}
 	caller, _ := f.pair(t, 30*time.Second, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -377,7 +392,9 @@ func TestLinkSwitchNotifyRunsAtPublicationBeforeTheOldCarrierCloses(t *testing.T
 	}
 	var calls int
 	var serving, oldOpen bool
+	switching.Store(true)
 	err = caller.SwitchNotify(ctx, from, cand, func() {
+		defer close(published)
 		calls++
 		serving = caller.Current() == cand
 		select {

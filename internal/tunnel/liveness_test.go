@@ -1,8 +1,12 @@
 package tunnel_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -175,8 +179,8 @@ func TestLivenessChallengesMeasureCtlRTT(t *testing.T) {
 // High-RTT bufferbloat (750 ms each way => ~1.5 s RTT, past the 1 s active
 // challenge deadline but under the 4 s BusyAckTimeout): an active carrier
 // delivering authenticated replies survives >6 s without false teardown,
-// reports the true ~1.5 s CtlRTT, and still detects a subsequent blackhole
-// within 3-4.3 s.
+// reports the true ~1.5 s CtlRTT, and still detects a subsequent blackhole:
+// the 3-4.3 s bound plus the 3 s StallGrace of a path this long.
 func TestLivenessActiveBufferbloat1500msSurvivesOverSixSecondsThenDetectsBlackhole(t *testing.T) {
 	relay := startEmulatedSlowRelay(t, 4<<20, 750*time.Millisecond)
 	up := startRelayTestUpstream(t, "USB-RELAY-1")
@@ -209,8 +213,8 @@ func TestLivenessActiveBufferbloat1500msSurvivesOverSixSecondsThenDetectsBlackho
 	for name, s := range map[string]*tunnel.Session{"caller": cSess, "host": hSess} {
 		select {
 		case <-s.Done():
-		case <-time.After(6 * time.Second):
-			t.Fatalf("%s did not detect blackhole after bufferbloat within 6 s", name)
+		case <-time.After(9 * time.Second):
+			t.Fatalf("%s did not detect blackhole after bufferbloat within 9 s", name)
 		}
 		d := time.Since(start)
 		if rep := s.CloseReport(); rep.Cause != tunnel.CauseLivenessLost {
@@ -218,9 +222,97 @@ func TestLivenessActiveBufferbloat1500msSurvivesOverSixSecondsThenDetectsBlackho
 		}
 		t.Logf("%s detected post-bufferbloat blackhole after %v", name, d.Round(time.Millisecond))
 		// Because a challenge sent up to 1.5s before SetBlackhole(true) is also
-		// dropped in flight, 3 consecutive missed 1s challenges fire in [1.4s, 4.4s].
-		if d < 1400*time.Millisecond || d > 4400*time.Millisecond {
-			t.Fatalf("%s detection = %v, want ~1.5-4.3 s", name, d)
+		// dropped in flight, 3+3 consecutive missed 1s challenges fire in [4.4s, 7.4s].
+		if d < 4400*time.Millisecond || d > 7400*time.Millisecond {
+			t.Fatalf("%s detection = %v, want ~4.5-7.3 s", name, d)
 		}
+	}
+}
+
+// A bulk upload over a relay path of 10 KB/s is slow, not lost: the peer's
+// receipts must keep coming while it runs, so no single record may take the
+// busy bound (4 s) to serialize.
+func TestLivenessSlowBulkUploadIsNotALoss(t *testing.T) {
+	relay := startEmulatedSlowRelay(t, 10_000, 20*time.Millisecond)
+	up := startRelayTestUpstream(t, "USB-RELAY-1")
+	_, hSess, cSess, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
+		tunnel.MuxConfig{}, tunnel.MuxConfig{},
+		adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{},
+	)
+	st, err := rs.OpenService(context.Background(), "shell:paused_sink")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	start := time.Now()
+	payload := make([]byte, 120_000)
+	if _, err := st.Write(payload); err != nil {
+		t.Fatalf("write after %v: %v", time.Since(start), err)
+	}
+	if err := st.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatalf("close write: %v", err)
+	}
+	reply := make(chan error, 1)
+	go func() {
+		out, rerr := io.ReadAll(st)
+		if rerr == nil && !strings.Contains(string(out), " 120000\n") {
+			rerr = fmt.Errorf("reply %q", out)
+		}
+		reply <- rerr
+	}()
+	select {
+	case err := <-reply:
+		if err != nil {
+			t.Fatalf("upload failed after %v: %v (caller %+v, host %+v)", time.Since(start).Round(time.Millisecond), err, cSess.CloseReport().Cause, hSess.CloseReport().Cause)
+		}
+	case <-time.After(25 * time.Second):
+		t.Fatal("upload did not finish within 25 s")
+	}
+	t.Logf("120 kB uploaded in %v", time.Since(start).Round(time.Millisecond))
+}
+
+// The record size is each sender's own choice: a peer that still sends
+// 64 KiB records and one that sends 16 KiB records carry bulk data both ways.
+func TestRelayBulkBetweenDifferentRecordSizes(t *testing.T) {
+	big := tunnel.MuxConfig{SMux: tunnel.SMuxConfig{MaxFrameSize: 65535}}
+	for _, tc := range []struct {
+		name         string
+		caller, host tunnel.MuxConfig
+	}{
+		{"old_caller", big, tunnel.MuxConfig{}},
+		{"old_host", tunnel.MuxConfig{}, big},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relay := startEmulatedSlowRelay(t, 16<<20, 5*time.Millisecond)
+			up := startRelayTestUpstream(t, "USB-RELAY-1")
+			_, _, cSess, _, rs, _ := dialRelayTestPair(t, relay.BrokerURL(), up.dialer(),
+				tc.host, tc.caller, adbcap.HostSessionOptions{}, adbcap.RemoteSessionOptions{})
+			// The host's upstream echoes the whole upload back, so both
+			// senders move bulk data across the other's receive window.
+			st, err := rs.OpenService(context.Background(), "shell:mirror")
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer st.Close()
+			payload := make([]byte, 4<<20)
+			_, _ = rand.Read(payload)
+			werr := make(chan error, 1)
+			go func() {
+				_, err := st.Write(payload)
+				if err == nil {
+					err = st.(interface{ CloseWrite() error }).CloseWrite()
+				}
+				werr <- err
+			}()
+			start := time.Now()
+			got, err := io.ReadAll(st)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("mirrored %d of %d bytes: %v (%s)", len(got), len(payload), err, cSess.CloseReport().Cause)
+			}
+			if err := <-werr; err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			t.Logf("4 MiB each way in %v", time.Since(start).Round(time.Millisecond))
+		})
 	}
 }
