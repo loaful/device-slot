@@ -165,7 +165,7 @@ If the active transport degrades or drops while the lease is still alive:
 
 ### Headless pre-authorization (`lend offer`)
 
-On an executor host with no owner at the keyboard, `device-slot --json lend offer --platform android --kind simulator` reserves exactly one device, prints a single-use `claim_url` plus `stop_argv`, and exits while a detached worker waits for the claim. The recipient clicks the link on their Mac (or pipes it to `device-slot borrow claim --ui` on stdin). `lend status` shows `phase: offered|active`; `lend stop --lease <id> --fence <n>` revokes in either phase.
+On an executor host with no owner at the keyboard, `device-slot --json lend offer --platform android --kind simulator` reserves exactly one device, prints a single-use `claim_url` plus `stop_argv`, and exits while a detached worker waits for the claim. The recipient clicks the link on their Mac (or pipes it to `device-slot borrow claim --ui` on stdin). `lend status` shows `phase: offered|active`; `lend stop --lease <id> --fence <n>` revokes in either phase. On macOS over SSH, keep the session that ran `lend offer` open: once it closes, macOS blocks the worker's local-network traffic and a same-LAN lend falls back to relay.
 
 ## Local device slots
 

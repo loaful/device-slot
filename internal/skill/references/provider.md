@@ -61,6 +61,8 @@ On a host with no owner at the keyboard (a CI or remote executor that holds the 
 2. Send `data.claim_url` and `data.claim_expires_at` to the one person who should get the device, 1:1. It is single-use: the first matching claim seals it, and a wrong-key attempt never consumes it. Never post it to a shared channel or write it to a file.
 3. Report `data.stop_argv` (`device-slot lend stop --lease <id> --fence <n>`) and end the turn. A later `fence_mismatch` from that stop means the offer already ended or a newer lend holds the device: it touched nothing, so report that and read `lend status` rather than stopping the newer lend. `lend status` shows `phase: offered|active` and never reprints the link. An unclaimed offer releases at claim expiry; a crashed worker is recorded (`lend_reaped`, `worker_lost`) at the next mutating slot operation.
 
+On macOS over SSH, keep the SSH session that ran `lend offer` open until the lend ends. macOS blocks local-network traffic of the detached worker once that session closes, so a same-LAN lend falls back to `relay` and `--transport direct` fails (`udp_blocked`).
+
 On the Mac that receives `claim_url`, click it (the `/open` page launches `borrow claim --gui` through the Approver applet) or pipe it on stdin, never argv:
 
 ```sh
