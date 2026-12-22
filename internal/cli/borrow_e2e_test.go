@@ -1286,6 +1286,14 @@ func TestBorrowHoldSplitWallMonotonicDeadlines(t *testing.T) {
 	}
 }
 
+// shortLinkGrace ends a lost lease after 30 s instead of the shipped 2 min.
+func shortLinkGrace(t *testing.T) {
+	t.Helper()
+	old := linkGrace
+	linkGrace = 30 * time.Second
+	t.Cleanup(func() { linkGrace = old })
+}
+
 // TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed places a controllable
 // TCP blackhole proxy in front of the loopback broker. After Grant succeeds and
 // a real stock `adb` command runs, the proxy stops forwarding frames to simulate
@@ -1293,6 +1301,7 @@ func TestBorrowHoldSplitWallMonotonicDeadlines(t *testing.T) {
 // within the release budget, return confirmed=false ("release unconfirmed"), and
 // leave zero sockets behind.
 func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
+	shortLinkGrace(t)
 	t.Run("before_the_loss_is_detected", func(t *testing.T) { runBorrowReleaseOverBlackhole(t, false) })
 	t.Run("while_reconnecting", func(t *testing.T) { runBorrowReleaseOverBlackhole(t, true) })
 }
@@ -1723,6 +1732,7 @@ func TestBorrowOfferWaitEnforcesSplitWallMonotonicDeadlines(t *testing.T) {
 // borrow_ended with cause=owner_revoked (distinct from disconnected, no
 // release_confirmed field) while still propagating child exit status.
 func TestBorrowCommandModeReportsDisconnectedAndOwnerRevokedDistinctly(t *testing.T) {
+	shortLinkGrace(t)
 	runCase := func(t *testing.T, triggerOwnerStop bool) (int, borrowEndedEvent) {
 		t.Helper()
 		brokerSrv, brokerURL := startBorrowE2EBroker(t)
