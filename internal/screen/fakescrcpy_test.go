@@ -60,6 +60,7 @@ type fakeScrcpyInstance struct {
 	acceptCount  int
 	videoConn    net.Conn
 	controlConn  net.Conn
+	wrapperConn  net.Conn
 	secondReady  chan struct{}
 	secondOnce   sync.Once
 	ctrlMsgs     [][]byte
@@ -506,6 +507,7 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		jarPath:     jarPath,
 		args:        args,
 		pid:         pid,
+		wrapperConn: conn,
 		width:       f.initWidth,
 		height:      f.initHeight,
 		deviceName:  f.deviceName,

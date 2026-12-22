@@ -195,3 +195,26 @@ func HoldControlWriteForTest(hp *HostParking, marker []byte, hold time.Duration)
 func (p *RemoteProxy) SetBeforeShotWriteForTest(fn func()) { p.beforeShotWrite.Store(&fn) }
 
 func (p *RemoteProxy) SetBeforeResumeForTest(fn func()) { p.beforeResume.Store(&fn) }
+
+// CrashScrcpyForTest ends the running scrcpy-server the way a device-side
+// encoder failure does: it logs line, its process dies, and both its sockets
+// close while the device stays online.
+func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T, line string) {
+	t.Helper()
+	f.inner.mu.Lock()
+	inst := f.inner.lastInst
+	if inst == nil {
+		f.inner.mu.Unlock()
+		t.Fatal("no scrcpy-server to crash")
+	}
+	if p := f.inner.procs[inst.pid]; p != nil {
+		p.alive = false
+	}
+	wc := inst.wrapperConn
+	f.inner.mu.Unlock()
+	if line != "" {
+		_, _ = io.WriteString(wc, line+"\n")
+		time.Sleep(50 * time.Millisecond) // the log line precedes the socket EOF
+	}
+	inst.stop()
+}

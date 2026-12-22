@@ -2,6 +2,7 @@ package screen
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,6 +12,14 @@ import (
 // DefaultParkTTL bounds how long a lease-scoped capture stays parked with no
 // screen lane attached: the 30 s carrier-recovery grace (v0.9.0 spec §8).
 const DefaultParkTTL = 30 * time.Second
+
+// A capture the device side ended (scrcpy-server died, its stream broke) is
+// restarted at most maxCaptureRestarts times per captureRestartWindow, so a
+// device that cannot hold a capture ends the screen instead of looping.
+const (
+	maxCaptureRestarts   = 3
+	captureRestartWindow = time.Minute
+)
 
 // parkTier is what a parked capture must match to be reattached: the same
 // rights and the same resolved encoder envelope (the direct tier versus the
@@ -45,6 +54,7 @@ type HostParking struct {
 	gen      uint64
 	starts   uint64
 	resumes  uint64
+	restarts []time.Time // admitted restarts within captureRestartWindow
 }
 
 // NewHostParking returns an empty parking for one lease; ttl <= 0 uses
@@ -108,6 +118,35 @@ type hostAttach struct {
 	hp       *HostParking
 	sess     *Session
 	reattach bool
+
+	restartOnce sync.Once
+	restart     bool
+}
+
+// restarts reports whether this attachment's capture was ended by the device
+// side while the lease can still start another one. The lane then closes with
+// no End, so the Caller reconnects as for any lost lane and its next open
+// starts the capture through acquire, after the old one's device cleanup is
+// verified. The answer is fixed once the capture is lost.
+func (a *hostAttach) restarts() bool {
+	if a == nil || !a.sess.lostCapture() {
+		return false
+	}
+	a.restartOnce.Do(func() {
+		a.restart = a.sess.bridge.CheckActive() == nil && a.hp.admitRestart(time.Now())
+	})
+	return a.restart
+}
+
+func (hp *HostParking) admitRestart(now time.Time) bool {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.restarts = slices.DeleteFunc(hp.restarts, func(t time.Time) bool { return now.Sub(t) >= captureRestartWindow })
+	if hp.closed || len(hp.restarts) >= maxCaptureRestarts {
+		return false
+	}
+	hp.restarts = append(hp.restarts, now)
+	return true
 }
 
 func sessionEnded(s *Session) bool {

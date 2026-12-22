@@ -16,6 +16,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
 )
 
@@ -365,6 +366,8 @@ type Session struct {
 	barrierClosed  bool
 	endCode        envelope.Code
 	endMsg         string
+	captureLost    bool     // the device side ended the capture, not a barrier
+	serverLog      []string // last scrcpy-server output lines (Host-local)
 
 	inputMu       sync.Mutex
 	inputDraining bool
@@ -511,13 +514,20 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 	s.streamGen.Store(1)
 
+	auditStartFailure := func(cause error) {
+		if s.bridge.CheckActive() == nil {
+			s.auditCaptureEnd("start capture: " + cause.Error())
+		}
+	}
 	abortCleanup := func(cause error) (*Session, error) {
 		if cfg.DeferDeviceCleanup {
 			s.closeDeviceStreams()
+			auditStartFailure(cause)
 			s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
 			return nil, cause
 		}
 		_ = s.cleanDevice()
+		auditStartFailure(cause)
 		return nil, cause
 	}
 
@@ -625,7 +635,9 @@ func (s *Session) watchWrapperOutput(r io.Reader, exited chan struct{}) {
 					_ = store.UpdateScreenJournalPID(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex, pid)
 				}
 			}
+			continue
 		}
+		s.noteServerLog(line)
 	}
 }
 
@@ -1125,18 +1137,17 @@ func (s *Session) requestResetVideo() {
 
 func (s *Session) pumpVideo() {
 	defer close(s.pumpDone)
-	defer func() {
-		s.mu.Lock()
-		closed := s.barrierClosed
-		s.mu.Unlock()
-		if !closed {
-			s.RevokeDataBarrier(envelope.CodeSlotOffline, "scrcpy video stream ended")
-		}
-	}()
-
 	for {
 		pkt, err := ReadScrcpyStreamPacket(s.videoStream)
 		if err != nil {
+			// A revoked lease closes this stream too; only an end under a
+			// live lease came from the device side.
+			lost := s.bridge.CheckActive() == nil
+			if !lost {
+				s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
+			} else if s.revokeDataBarrier(envelope.CodeSlotOffline, "scrcpy video stream ended", true) {
+				s.auditCaptureEnd("read video stream: " + err.Error())
+			}
 			return
 		}
 		now := s.nowFn()
@@ -1345,6 +1356,12 @@ func (s *Session) watchBridgeDone() {
 // barrier has completed. After RevokeDataBarrier returns, zero newly admitted
 // host writes or injections can occur.
 func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
+	s.revokeDataBarrier(code, msg, false)
+}
+
+// revokeDataBarrier runs the barrier and reports whether this call closed it.
+// captureLost marks an end that came from the device side.
+func (s *Session) revokeDataBarrier(code envelope.Code, msg string, captureLost bool) bool {
 	if code == "" {
 		code = envelope.CodePreempted
 	}
@@ -1352,9 +1369,10 @@ func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
 	if s.barrierClosed {
 		s.mu.Unlock()
 		<-s.barrierDone
-		return
+		return false
 	}
 	s.barrierClosed = true
+	s.captureLost = captureLost
 	s.endCode = code
 	s.endMsg = msg
 	rt := s.resetTimer
@@ -1392,6 +1410,58 @@ func (s *Session) RevokeDataBarrier(code envelope.Code, msg string) {
 	if s.closed.CompareAndSwap(false, true) {
 		close(s.done)
 	}
+	return true
+}
+
+func (s *Session) lostCapture() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.captureLost
+}
+
+const (
+	serverLogLines   = 8
+	serverLogLineMax = 240
+)
+
+func (s *Session) noteServerLog(line string) {
+	line = sanitize.Strip(line)
+	if line == "" {
+		return
+	}
+	if len(line) > serverLogLineMax {
+		line = strings.ToValidUTF8(line[:serverLogLineMax], "")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.serverLog) == serverLogLines {
+		s.serverLog = s.serverLog[1:]
+	}
+	s.serverLog = append(s.serverLog, line)
+}
+
+// auditCaptureEnd records why the device side ended the capture, with the
+// last scrcpy-server output, in the Host's audit log. The Caller only ever
+// gets the closed end code: this text comes from the device.
+func (s *Session) auditCaptureEnd(cause string) {
+	if s.cfg.StateDir == "" {
+		return
+	}
+	s.mu.Lock()
+	out := strings.Join(s.serverLog, " | ")
+	s.mu.Unlock()
+	detail := sanitize.Strip(cause)
+	if out != "" {
+		detail += "; scrcpy-server: " + out
+	}
+	_ = store.AppendAudit(s.cfg.StateDir, store.AuditEntry{
+		Event:   "screen_capture_ended",
+		HostID:  "local",
+		Slot:    s.meta.Serial,
+		LeaseID: s.meta.LeaseID,
+		Fence:   s.meta.Fence,
+		Detail:  detail,
+	}, s.nowFn)
 }
 
 // Close performs orderly teardown (v0.5.0 spec §3.2 step 9).

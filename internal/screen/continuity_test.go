@@ -1116,3 +1116,33 @@ func TestScreenContinuityStalledLocalViewerNeverDeclaresTheCarrierLost(t *testin
 		}
 	}
 }
+
+// A first open that the network drops is retried like any lost lane: the
+// lease is alive, so the viewer that is already connected gets the picture
+// when the lane comes up, never a RecordEnd.
+func TestScreenContinuityFirstOpenSurvivesTransportFailure(t *testing.T) {
+	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-FIRST")
+	up.SetContinuous(20*time.Millisecond, 512)
+	var dials atomic.Int32
+	flaky := func(base tunnel.DataChannelDialer) tunnel.DataChannelDialer {
+		return func(ctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
+			if strings.HasPrefix(channel, "v") && role == "caller" && dials.Add(1) <= 2 {
+				return nil, envelope.New(envelope.CodeBrokerUnreachable, "dial broker data channel %s: timed out", channel)
+			}
+			return base(ctx, leaseID, channel, role)
+		}
+	}
+	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, flaky, nil,
+		screenPairParking{parking: screen.NewHostParking(5 * time.Second)})
+
+	lc := dialLocalScreen(t, pair.proxy.SocketPath())
+	recs := lc.waitFor(15*time.Second, "hello or end", func(r []screen.RawRecord) bool {
+		return countType(r, screen.RecordHello) >= 1 || countType(r, screen.RecordEnd) >= 1
+	})
+	if countType(recs, screen.RecordEnd) != 0 {
+		t.Fatalf("a dropped first open ended the screen: %s", describeRecords(recs))
+	}
+	hellos := helloGens(recs)
+	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: hellos[len(hellos)-1]})
+	lc.waitFor(5*time.Second, "video", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= 3 })
+}

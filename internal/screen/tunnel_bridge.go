@@ -119,7 +119,7 @@ func NewHostScreenPreparedHandler() tunnel.ScreenPreparedHandler {
 			return prepErr
 		}
 		if a, ok := prepared.(*hostAttach); ok && a != nil {
-			endCode, lost := serveSessionOverLane(ctx, a.sess, lane, budget, a.reattach)
+			endCode, lost := serveSessionOverLane(ctx, a.sess, lane, budget, a)
 			a.release(lost, endCode)
 			return nil
 		}
@@ -182,6 +182,7 @@ type hostLanePump struct {
 	inputAckCh chan []byte
 	initEpoch  uint32
 	streamGen  uint64
+	attach     *hostAttach
 	reattach   bool // the first live subscribe skips the cached GOP
 	subFailed  atomic.Bool
 	subMu      sync.Mutex
@@ -332,6 +333,9 @@ func pumpSubEvents(p *hostLanePump, sub *Subscriber, shot bool, nonce uint64) {
 				}
 			}
 		case ev.end != nil:
+			if p.attach.restarts() {
+				return // the lane closes with no End and the Caller reopens it
+			}
 			if shot {
 				// Queue onto vidCh so shot completion stays strictly AFTER shot video frames.
 				if raw, err := encodeJSONRecordBytes(RecordAck, AckMessage{
@@ -383,6 +387,10 @@ func startPumpLiveSub(p *hostLanePump, fresh bool) {
 		sub, err = p.sess.Subscribe(false, fresh)
 	}
 	if err != nil {
+		if p.attach.restarts() {
+			p.cancel()
+			return
+		}
 		ae := envelope.As(err)
 		sendPumpJSON(p, p.hiCh, RecordEnd, EndMessage{Code: ae.Code, Message: ae.Message})
 		p.subFailed.Store(true)
@@ -429,15 +437,16 @@ func runPumpShot(p *hostLanePump, fresh bool, nonce uint64) {
 // ServeSessionOverLane pumps one active host screen.Session over a dedicated
 // direct (2 QUIC streams) or relay (1 WebSocket, priority writer) ScreenLane.
 func ServeSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget) envelope.Code {
-	code, _ := serveSessionOverLane(ctx, sess, lane, budget, false)
+	code, _ := serveSessionOverLane(ctx, sess, lane, budget, nil)
 	return code
 }
 
 // serveSessionOverLane serves sess over lane until the lane or the session
 // ends. lost reports a lane that ended while the capture is still healthy
 // (no End was owed: a carrier switch, a reconnect, or a lane drop), so a
-// lease-scoped capture may be parked instead of closed. reattach makes the
-// first live subscribe start from a fresh IDR instead of the cached GOP.
+// lease-scoped capture may be parked instead of closed. attach is the lease
+// attachment being served (nil: a capture per lane); a reattached one makes
+// the first live subscribe start from a fresh IDR instead of the cached GOP.
 // screenBusyTimeout is the spec §9 busy-direction bound for the video
 // direction; screenBusyCheck is how often the pump checks it.
 const (
@@ -445,7 +454,7 @@ const (
 	screenBusyCheck   = 250 * time.Millisecond
 )
 
-func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget, reattach bool) (endCode envelope.Code, lost bool) {
+func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget, attach *hostAttach) (endCode envelope.Code, lost bool) {
 	if sess == nil || lane == nil || lane.Video == nil || lane.Input == nil {
 		return envelope.CodeInternal, false
 	}
@@ -470,7 +479,8 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		vidCh:     make(chan pumpVidItem, 2),
 		initEpoch: initHello.Epoch,
 		streamGen: sess.StreamGen(),
-		reattach:  reattach,
+		attach:    attach,
+		reattach:  attach != nil && attach.reattach,
 	}
 	ackCh := p.hiCh
 	if !shared {
@@ -525,7 +535,7 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 							lane.OnSent(seq)
 						}
 					}
-					if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
+					if sub != nil && sub.credits.Stalled(now) {
 						lane.OnStalled()
 						laneCancel()
 						return
@@ -553,6 +563,11 @@ func serveSessionOverLane(ctx context.Context, sess *Session, lane *tunnel.Scree
 		defer close(watchDone)
 		select {
 		case <-sess.Done():
+			if p.attach.restarts() {
+				_ = lane.Close()
+				laneCancel()
+				return
+			}
 			sess.mu.Lock()
 			code, msg := sess.endCode, sess.endMsg
 			sess.mu.Unlock()
@@ -804,6 +819,9 @@ func runPumpAcks(p *hostLanePump, pipe <-chan pumpAck, out chan []byte, ctx cont
 			case ack = <-pa.ch:
 			case <-ctx.Done():
 				return
+			}
+			if !ack.OK && p.attach.restarts() {
+				continue // lost with the capture: the Caller answers it interrupted
 			}
 			if pa.continuous && ack.OK && !ack.Interrupted {
 				a := ack

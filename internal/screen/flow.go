@@ -4,6 +4,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
@@ -91,6 +93,7 @@ type CreditWindow struct {
 	// lastCredit is when the Caller last credited a frame (the
 	// busy-direction rule, spec §9).
 	lastCredit time.Time
+	path       tunnel.PathRTT
 }
 
 // NewCreditWindow initializes a CreditWindow with an explicit starting window
@@ -164,6 +167,7 @@ func (c *CreditWindow) Window() int {
 func (c *CreditWindow) UpdateRTT(rtt time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.path.Add(rtt)
 	c.window = ComputeCreditWindow(rtt, c.cadence, c.targetFPS)
 	return c.effectiveWindowLocked()
 }
@@ -206,12 +210,12 @@ func (c *CreditWindow) inherit(prev *CreditWindow) {
 	seqs := append([]uint64(nil), prev.inFlightSeqs...)
 	at := append([]time.Time(nil), prev.inFlightAt...)
 	replay := append([]uint64(nil), prev.replaySeqs...)
-	window, cadence := prev.window, prev.cadence
+	window, cadence, path := prev.window, prev.cadence, prev.path
 	sent, key, credited, last := prev.lastSentSeq, prev.lastKeySeq, prev.creditedSeq, prev.lastCredit
 	prev.mu.Unlock()
 	c.mu.Lock()
 	c.inFlightSeqs, c.inFlightAt, c.replaySeqs = seqs, at, replay
-	c.window, c.cadence = window, cadence
+	c.window, c.cadence, c.path = window, cadence, path
 	c.lastSentSeq, c.lastKeySeq, c.creditedSeq, c.lastCredit = sent, key, credited, last
 	c.mu.Unlock()
 }
@@ -291,6 +295,15 @@ func (c *CreditWindow) StalledFor(now time.Time) time.Duration {
 		since = c.lastCredit
 	}
 	return now.Sub(since)
+}
+
+// Stalled reports a video direction busy without a receipt for longer than
+// its path explains: the carrier is lost.
+func (c *CreditWindow) Stalled(now time.Time) bool {
+	c.mu.Lock()
+	limit := c.path.LaneStall(screenBusyTimeout)
+	c.mu.Unlock()
+	return c.StalledFor(now) >= limit
 }
 
 // OnCredit advances the cumulative credited sequence number (from either a

@@ -565,6 +565,43 @@ type proxyOpenError struct {
 func (e *proxyOpenError) Error() string { return e.err.Error() }
 func (e *proxyOpenError) Unwrap() error { return e.err }
 
+// transportOpenFailure reports an open that the network dropped before the
+// Host answered: the lease may still be healthy, so it is worth a retry. An
+// answer from the Host (a code it sent) is final for a first open.
+func transportOpenFailure(err error) bool {
+	var oe *proxyOpenError
+	if !errors.As(err, &oe) || oe.terminal {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	ae := envelope.As(err)
+	return ae.Code == envelope.CodeBrokerUnreachable || ae.Retryable
+}
+
+// awaitFirstLane returns the serving lane for a local connection, retrying a
+// first open the network dropped for the reconnect budget.
+func awaitFirstLane(p *RemoteProxy, ctx context.Context) (HelloMessage, error) {
+	deadline := p.nowFn().Add(p.cfg.ReconnectBudget)
+	for attempt := 1; ; attempt++ {
+		_, hello, err := ensureProxyRemoteLane(p, ctx)
+		if err == nil || !transportOpenFailure(err) || !p.nowFn().Before(deadline) {
+			return hello, err
+		}
+		t := time.NewTimer(proxyBackoff[min(attempt, len(proxyBackoff)-1)])
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return HelloMessage{}, err
+		case <-p.cfg.Session.Done():
+			t.Stop()
+			return HelloMessage{}, err
+		}
+	}
+}
+
 func terminalScreenCode(c envelope.Code) bool {
 	switch c {
 	case envelope.CodePreempted, envelope.CodeLeaseExpired, envelope.CodeScreenBudgetExhausted,
@@ -676,7 +713,7 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 		if helloErr != nil {
 			return nil, HelloMessage{}, &proxyOpenError{err: helloErr}
 		}
-		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(envelope.CodeSlotOffline, "read remote screen hello: %v", err)}
+		return nil, HelloMessage{}, &proxyOpenError{err: envelope.New(envelope.CodeSlotOffline, "read remote screen hello: %v", err).WithRetryable(true)}
 	}
 	var hello HelloMessage
 	if rec.Type == RecordEnd {
@@ -754,7 +791,9 @@ func openProxyRemoteLane(p *RemoteProxy, ctx context.Context) (*tunnel.ScreenLan
 
 // proxyInputStallTimeout is the spec §9 busy-direction bound for the input
 // direction: requests outstanding with no Host receipt (ack) for this long
-// declare the carrier lost.
+// declare the carrier lost, plus the tunnel.StallGrace of the carrier RTT. That
+// RTT is the smoothed one of the link telemetry: after a queue drains it falls
+// slower than the Host's and the watchdog's tunnel.PathRTT.
 const proxyInputStallTimeout = 4 * time.Second
 
 // inputStalledFor is how long the input direction of gen has been busy
@@ -790,7 +829,7 @@ func watchProxyInput(p *RemoteProxy, lane *tunnel.ScreenLane, gen uint64, lctx c
 		case <-lctx.Done():
 			return
 		case <-tick.C:
-			if p.inputStalledFor(p.nowFn(), gen) >= proxyInputStallTimeout {
+			if p.inputStalledFor(p.nowFn(), gen) >= proxyInputStallTimeout+tunnel.StallGrace(time.Duration(p.carrierRTTMs())*time.Millisecond) {
 				lane.OnStalled()
 				lcancel()
 				return
@@ -2131,7 +2170,7 @@ func handleProxyLocalConn(p *RemoteProxy, conn net.Conn) {
 		<-writerDone
 	}()
 
-	_, hello, err := ensureProxyRemoteLane(p, connCtx)
+	hello, err := awaitFirstLane(p, connCtx)
 	suspended := errors.Is(err, errProxySuspended)
 	if suspended {
 		p.laneMu.Lock()

@@ -132,3 +132,29 @@ func TestCreditWindowNoteWireSendRefreshesQueuedFramesAndPreservesHeadStall(t *t
 		t.Fatalf("frame 2 stalled %v at +4.1s, want 2.3s (no vidCh queueing false stall)", d)
 	}
 }
+
+func TestCreditWindowStallLimitFollowsThePathRTT(t *testing.T) {
+	c := NewCreditWindow(4, 20)
+	c.OnSend(1)
+	at := time.Now().Add(5 * time.Second)
+	if !c.Stalled(at) {
+		t.Fatal("5 s without a credit on an unmeasured path is a loss")
+	}
+	c.UpdateRTT(40 * time.Millisecond)
+	if !c.Stalled(at) {
+		t.Fatal("5 s without a credit on a 40 ms path is a loss")
+	}
+	for range 3 {
+		c.UpdateRTT(900 * time.Millisecond)
+	}
+	if c.Stalled(at) {
+		t.Fatal("5 s without a credit on a 900 ms path is a retransmission, not a loss")
+	}
+	if !c.Stalled(at.Add(8 * time.Second)) {
+		t.Fatal("13 s without a credit is a loss on any path")
+	}
+	c.UpdateRTT(40 * time.Millisecond)
+	if !c.Stalled(at) {
+		t.Fatal("a drained queue must restore the short bound at once")
+	}
+}

@@ -1409,7 +1409,7 @@ func ServeMJPEGOverLane(ctx context.Context, sess *MJPEGSession, lane *tunnel.Sc
 						subMu.Lock()
 						sub := activeSub
 						subMu.Unlock()
-						if sub != nil && sub.credits.StalledFor(now) >= screenBusyTimeout {
+						if sub != nil && sub.credits.Stalled(now) {
 							lane.OnStalled()
 							laneCancel()
 							return
