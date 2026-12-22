@@ -2476,6 +2476,15 @@ func markLendCleanupPending(stateDir, serial, platform, kind, leaseID string, fe
 		return err
 	}
 	defer h.Release()
+	// The layer that failed the cleanup already parked the slot with the
+	// reason; a leased slot has no older marker, so keep what it says.
+	if recs, rerr := store.ReadCleanupPending(stateDir); rerr == nil {
+		if cause := recs[serial].Detail; strings.Contains(cause, detail) {
+			detail = cause
+		} else if cause != "" {
+			detail += ": " + cause
+		}
+	}
 	_ = store.MarkLeaseCleanupPending(stateDir, serial, leaseID, fence, detail)
 	return store.WriteCleanupPendingWithMeta(stateDir, serial, platform, kind, true, detail, now)
 }

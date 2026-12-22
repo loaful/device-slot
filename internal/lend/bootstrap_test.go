@@ -1135,7 +1135,7 @@ func TestRIDLifecycleReentryReplayAndDeny(t *testing.T) {
 			t.Fatal(err)
 		}
 		badInv.InviteSeed = append([]byte(nil), wrongPPriv.Seed()...)
-		ws1, err := lend.DialLendHost(ctx, badInv, []string{brokerURL}, time.Now(), nil)
+		ws1, err := dialFreedRID(ctx, badInv, brokerURL)
 		if err != nil {
 			t.Fatalf("rogue DialLendHost: %v", err)
 		}
@@ -1153,7 +1153,7 @@ func TestRIDLifecycleReentryReplayAndDeny(t *testing.T) {
 
 		// Attempt 2: Legitimate owner opens picker and Cancels -> rid NOT consumed, Caller re-enters wait.
 		waitForAttempt()
-		ws2, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		ws2, err := dialFreedRID(ctx, inv, brokerURL)
 		if err != nil {
 			t.Fatalf("cancel DialLendHost: %v", err)
 		}
@@ -1172,7 +1172,7 @@ func TestRIDLifecycleReentryReplayAndDeny(t *testing.T) {
 
 		// Attempt 3: Legitimate owner clicks same link again and Grants -> succeeds & consumes rid!
 		waitForAttempt()
-		ws3, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		ws3, err := dialFreedRID(ctx, inv, brokerURL)
 		if err != nil {
 			t.Fatalf("grant DialLendHost: %v", err)
 		}
@@ -1214,9 +1214,9 @@ func TestRIDLifecycleReentryReplayAndDeny(t *testing.T) {
 			t.Fatalf("expected terminal CodeSuperseded on ServeBootstrapConn replay, got term=%v err=%v", term, rerr)
 		}
 
-		// Replay test 2: Late second Host dialing same rid gets immediate 404 (no caller waiting).
-		if _, herr := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil); envelope.As(herr).Code != envelope.CodeNotFound {
-			t.Fatalf("expected immediate CodeNotFound on replayed rid host dial, got %v", herr)
+		// Replay test 2: Late second Host dialing same rid gets 404 (no caller waiting).
+		if _, herr := dialFreedRID(ctx, inv, brokerURL); envelope.As(herr).Code != envelope.CodeNotFound {
+			t.Fatalf("expected CodeNotFound on replayed rid host dial, got %v", herr)
 		}
 	})
 
@@ -1245,7 +1245,7 @@ func TestRIDLifecycleReentryReplayAndDeny(t *testing.T) {
 		}
 
 		inv := secret.Invitation()
-		ws, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		ws, err := dialFreedRID(ctx, inv, brokerURL)
 		if err != nil {
 			t.Fatalf("DialLendHost: %v", err)
 		}
@@ -1273,7 +1273,7 @@ func TestRIDLifecycleReentryReplayAndDeny(t *testing.T) {
 		if _, rerr := offer.WaitForGrant(ctx, nil); envelope.As(rerr).Code != envelope.CodeSuperseded {
 			t.Fatalf("expected CodeSuperseded on WaitForGrant after Deny, got %v", rerr)
 		}
-		if _, herr := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil); envelope.As(herr).Code != envelope.CodeNotFound {
+		if _, herr := dialFreedRID(ctx, inv, brokerURL); envelope.As(herr).Code != envelope.CodeNotFound {
 			t.Fatalf("expected CodeNotFound on second host dial after Deny, got %v", herr)
 		}
 	})
@@ -4228,5 +4228,21 @@ func TestWaitForGrantZeroRetriesOnTerminalDialErrors(t *testing.T) {
 					tc.wantCode, gotDials, gotDials-1)
 			}
 		})
+	}
+}
+
+// dialFreedRID dials the host side of a rid whose waiter was just accepted or
+// whose last pairing just ended. The broker registers a waiter right after its
+// upgrade answer and frees a route once the pairing has torn down; it answers
+// 409 in between, so that answer is retried for a bounded time. Any other
+// answer is final.
+func dialFreedRID(ctx context.Context, inv lend.Invitation, brokerURL string) (*websocket.Conn, error) {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ws, err := lend.DialLendHost(ctx, inv, []string{brokerURL}, time.Now(), nil)
+		if err == nil || envelope.As(err).Code != envelope.CodeLendRouteOccupied || time.Now().After(deadline) {
+			return ws, err
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
