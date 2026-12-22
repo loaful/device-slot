@@ -44,8 +44,12 @@ func directProviderFor(env *registry.Env) lend.DirectProvider {
 }
 
 const (
-	defaultBorrowDialTimeout     = tunnel.DefaultRelayDialTimeout
-	defaultBorrowReleaseBudget   = 1 * time.Second
+	defaultBorrowDialTimeout   = tunnel.DefaultRelayDialTimeout
+	defaultBorrowReleaseBudget = 1 * time.Second
+	maxBorrowReleaseBudget     = 4 * time.Second
+	// borrowLeaseReleaseBound is how long `borrow release` waits for the
+	// holding process to finish the teardown it runs before it replies.
+	borrowLeaseReleaseBound      = borrowControlDialTimeout + governorStopBound + maxBorrowReleaseBudget
 	borrowControlDialTimeout     = 5 * time.Second
 	defaultIOSScreenInitialHello = 90 * time.Second
 	// Aligned above the serial Provider cold-start ceiling:
@@ -53,6 +57,19 @@ const (
 	// The lease DualDeadline stays authoritative if the granted TTL is shorter (S3-1).
 	defaultRequiredScreenReadyTimeout = 210 * time.Second
 )
+
+// borrowReleaseBudget bounds the wait for the Host's release ack on a path
+// of round trip rtt. One lost segment costs a retransmission of a few round
+// trips; a release that never arrives holds the device for the Host's whole
+// recovery grace. A link without a round trip (0) is reconnecting or not yet
+// measured and gets the whole bound. An acknowledged release returns at once
+// whatever the budget.
+func borrowReleaseBudget(rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return maxBorrowReleaseBudget
+	}
+	return min(defaultBorrowReleaseBudget+4*rtt, maxBorrowReleaseBudget)
+}
 
 func requiredScreenFailureMessage(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -462,7 +479,7 @@ func requestBorrowControlRelease(ctx context.Context, stateDir, leaseID string) 
 }
 
 func requestBorrowControlReleaseWithSocket(ctx context.Context, stateDir, leaseID string) (bool, string, error) {
-	reply, sockPath, err := borrowControlCall(ctx, stateDir, leaseID, "release")
+	reply, sockPath, err := borrowControlCallWithin(ctx, stateDir, leaseID, borrowLeaseReleaseBound, "release")
 	if err != nil {
 		return false, sockPath, err
 	}
@@ -962,7 +979,7 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 			publish(false)
 			return registry.Result{}, envelope.New(envelope.CodeInternal, "detached borrow returned malformed output")
 		}
-		return registry.Result{Data: out, Published: publish}, nil
+		return registry.Result{Data: out, Warnings: sshDetachWarnings(env, transportMode), Published: publish}, nil
 	}
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
@@ -1533,7 +1550,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
 			}
 			if sendRelease {
-				rctx, rcancel := context.WithTimeout(context.Background(), defaultBorrowReleaseBudget)
+				rctx, rcancel := context.WithTimeout(context.Background(), borrowReleaseBudget(callerTr.Telemetry().RTT))
 				if rerr := remoteSess.NotifyCallerReleased(rctx, reason); rerr == nil {
 					releaseConfirmed.Store(true)
 				}

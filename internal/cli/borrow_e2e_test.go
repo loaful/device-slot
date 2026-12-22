@@ -1293,6 +1293,12 @@ func TestBorrowHoldSplitWallMonotonicDeadlines(t *testing.T) {
 // within the release budget, return confirmed=false ("release unconfirmed"), and
 // leave zero sockets behind.
 func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
+	t.Run("before_the_loss_is_detected", func(t *testing.T) { runBorrowReleaseOverBlackhole(t, false) })
+	t.Run("while_reconnecting", func(t *testing.T) { runBorrowReleaseOverBlackhole(t, true) })
+}
+
+func runBorrowReleaseOverBlackhole(t *testing.T, reconnecting bool) {
+	t.Helper()
 	adbBin := requireRealADBBinary(t)
 	_, realBrokerURL := startBorrowE2EBroker(t)
 	realAddr := strings.TrimPrefix(strings.TrimSuffix(realBrokerURL, "/slot"), "http://")
@@ -1444,6 +1450,15 @@ func TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed(t *testing.T) {
 
 	// Blackhole all broker frames so caller_released is lost in flight!
 	blackhole.Store(true)
+	if reconnecting {
+		// An open command makes the carrier active: its loss is declared in
+		// 3-5 s and ends the command.
+		start := time.Now()
+		if rc, _, _ := runStockADBCmd(t, adbBin, holdEnv.Data.ADBServerSocket, holdEnv.Data.AndroidSerial, "shell", "echo", "during-loss"); rc == 0 {
+			t.Fatal("adb answered through a blackhole")
+		}
+		t.Logf("the loss ended the open command after %v", time.Since(start).Round(time.Millisecond))
+	}
 
 	var relOut, relErr bytes.Buffer
 	relCode := Execute(BuildFor("device-slot"), Process{
