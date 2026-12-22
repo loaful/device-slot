@@ -86,6 +86,20 @@ Invariants:
 | `GStopJoin`: Owner Stop joins every in-flight writer (the barrier) | `Gate.Revoke` (`internal/session/gate.go`) | `OwnerStop`: an in-flight writer on the served epoch outlives Stop |
 | `GWindow` (added, not shipped): the Host also requires `h` in `{e-2, e-1}` | removed from `guardCommit`; witness `TestGuardCommitFolded` (`internal/session/link_guard_test.go`) | `CallerBeginSwitch, Cut, CallerDetectLoss, CallerRecoverCommit, Cut, CallerDetectLoss, CallerRecoverCommit, HostDetectLoss`: after two lost Commits `h = 1`, and `Commit(4)` is refused forever |
 
+`GJoin` covers different work on the two crossings (v2.2.0). After a loss
+the Host joins every handler of the lost carrier, as modelled. On a governed
+switch the replaced carrier still works, and the Host joins only its exclusive
+work: the screen attachment and its device writer (`HoldStreamWork`,
+`carrierWork.drain`). The model's writer `hOld` stands for that work. The other
+streams are ADB streams of one lease and one fence: they run beside each other
+on a single carrier too, so their order against the next epoch's streams means
+nothing. They finish on the replaced carrier. `GStopJoin` still covers them:
+`Link.CloseDataLane` aborts every draining carrier with the serving one, and
+each stream holds a gate permit. Witnesses:
+`TestLinkGovernedSwitchIsMakeBeforeBreak`,
+`TestLinkStopEndsTheDrainingCarrierToo`, `TestHarnessOwnerStopWhileDraining`.
+Draining is not modelled in TLA+.
+
 The `GWindow` row is why the shipped guard has no window. An earlier draft of
 `guardCommit` rejected a Commit unless `h` was `base` or `base - 1`. TLC found
 that two Commits lost in a row leave `h` two or more behind `base`, so the

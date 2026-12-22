@@ -9,6 +9,16 @@ media before Commit. That needs two concurrent scrcpy encoders on one phone,
 which only real hardware can show. Until the spike below passes, the
 feasibility gate stays closed.
 
+## v2.2.0: the gate holds degrades only
+
+An upgrade no longer needs the sibling capture: it restarts the capture and
+pays one short gap for a path many times faster. The glitch budget (250 ms),
+the ledger, and the cooldown still apply, and the commands running on the
+replaced relay finish there. Over 12 harness runs (`TestHarnessGovernorRows`,
+rows U1 and U1busy, 2026-12-22) every upgrade committed 3.8 s after UDP
+opened, with a measured picture gap of 33 to 130 ms. What follows is the
+v0.9.0 record; its U1 and U1open rows are now one row, U1.
+
 ## State on this branch
 
 - The gate is `governorSiblingCapture` (`internal/cli/borrow_link.go`). It

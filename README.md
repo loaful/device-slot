@@ -160,7 +160,9 @@ No ICE, STUN, TURN, or interface probing runs until after the Owner clicks Grant
 If the active transport degrades or drops while the lease is still alive:
 
 - The Caller and Host keep the lease, `screen.sock`, and the open browser preview alive, switching or reconnecting on a new link epoch and resuming video from a fresh keyframe.
-- In-flight ADB streams end with EOF across a path switch and do not replay; re-run the `adb` command against the same socket.
+- A lost path is retried for 2 minutes, so a lease survives either machine moving to another Wi-Fi, a hotspot, or a VPN. The side that moved notices within about a second and tells the other through the broker.
+- A lease that runs on the relay moves to a direct path once one qualifies. ADB commands already running finish on the relay; new ones use the direct path.
+- When the path is lost, in-flight ADB streams end with EOF and do not replay; re-run the `adb` command against the same socket.
 - If either side runs Clash or Surge TUN with `198.18.0.0/15` Fake-IP, add `+.cloudflare.com` (for default STUN) and your broker or TURN domains to `fake-ip-filter` and `DIRECT` rules so STUN DNS is not rejected and relay traffic does not detour through a proxy node.
 
 ### Headless pre-authorization (`lend offer`)
