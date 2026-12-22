@@ -9,6 +9,22 @@ At a terminal, `device-slot` prints readable text (or pass `--pretty`). Off a te
 
 ## Install
 
+### One-line install (macOS, Linux, and Windows WSL2)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh
+```
+
+This downloads the latest release tarball, verifies `SHA256SUMS`, installs `device-slot` into `~/.local/bin`, adds `~/.local/bin` to your shell `PATH` if needed, and runs `device-slot skill install`.
+
+On **Windows**, `device-slot` currently runs inside **WSL2** (there is no native Windows binary yet). Run the command above in your WSL terminal, or run it directly from PowerShell:
+
+```powershell
+wsl -- sh -c "curl -fsSL https://raw.githubusercontent.com/loaful/device-slot/main/install.sh | sh"
+```
+
+Pass installer flags via `sh -s --` (for example `--version v2.0.0`, `--dir /usr/local/bin`, `--skill-dir <dir>`, `--no-skill`, or `--no-modify-path`).
+
 ### Homebrew (macOS and Linux)
 
 ```sh
