@@ -368,6 +368,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		}
 	}()
 	failResult := func(err error) (*lend.DirectResult, error) {
+		rec.attributeCanceled(err)
 		return &lend.DirectResult{Attribution: rec.pathAttribution()}, err
 	}
 	start := time.Now()
@@ -383,6 +384,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	if err != nil {
 		return nil, err
 	}
+	rec.lanDenied = fnet.LocalNetworkDenied
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
@@ -617,6 +619,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 		}
 	}()
 	failResult := func(err error) (*lend.DirectResult, error) {
+		rec.attributeCanceled(err)
 		return &lend.DirectResult{Attribution: rec.pathAttribution()}, err
 	}
 	start := time.Now()
@@ -625,6 +628,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	if err != nil {
 		return nil, err
 	}
+	rec.lanDenied = fnet.LocalNetworkDenied
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {

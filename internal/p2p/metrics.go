@@ -1,6 +1,8 @@
 package p2p
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"sync"
@@ -128,6 +130,9 @@ type attemptRecorder struct {
 	mu    sync.Mutex
 	start time.Time
 	m     DirectAttemptMetrics
+	// lanDenied, once the attempt has sockets, reports that the OS refuses
+	// its LAN sends (FilteredNet.LocalNetworkDenied).
+	lanDenied func() bool
 }
 
 func newAttemptRecorder() *attemptRecorder {
@@ -206,10 +211,31 @@ func (r *attemptRecorder) markLaneAuthDuration(d time.Duration) {
 	r.mu.Unlock()
 }
 
-func (r *attemptRecorder) setFailure(kind DirectFailureKind) {
+// setFailure records kind and returns what was recorded: a timeout or QUIC
+// failure caused by the OS refusing LAN sends is udp_blocked, not packet loss.
+func (r *attemptRecorder) setFailure(kind DirectFailureKind) DirectFailureKind {
+	switch kind {
+	case FailureICETimeout, FailureQUICHandshakeTimeout, FailureQUICFailed:
+		if r.lanDenied != nil && r.lanDenied() {
+			kind = FailureUDPBlocked
+		}
+	}
 	r.mu.Lock()
 	r.m.FailureKind = kind
 	r.mu.Unlock()
+	return kind
+}
+
+// attributeCanceled names the cause of an attempt the peer or the relay race
+// ended first (err is a context error), when the OS refusing LAN sends is
+// why it had not completed. Other failures keep their own classification.
+func (r *attemptRecorder) attributeCanceled(err error) {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	if r.snapshot().FailureKind == FailureNone && r.lanDenied != nil && r.lanDenied() {
+		r.setFailure(FailureUDPBlocked)
+	}
 }
 
 func (r *attemptRecorder) snapshot() DirectAttemptMetrics {
@@ -225,7 +251,7 @@ func (r *attemptRecorder) pathAttribution() *tunnel.PathAttribution {
 }
 
 func (r *attemptRecorder) fallbackError(kind DirectFailureKind, err error) *lend.DirectFallbackError {
-	r.setFailure(kind)
+	kind = r.setFailure(kind)
 	return &lend.DirectFallbackError{
 		Reason:      kind.fallbackReason(),
 		Err:         err,

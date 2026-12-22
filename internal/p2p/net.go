@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/pion/logging"
@@ -374,6 +376,9 @@ type FilteredNet struct {
 	turnConnsByAlloc  map[netip.AddrPort]*turnOuterPacketConn
 	signaledAllocs    map[netip.AddrPort]struct{}
 
+	egressMu   sync.Mutex
+	peerEgress map[egressFlow]bool // last send to a peer: true when the OS had no route
+
 	remoteMu           sync.Mutex
 	maxRemoteEndpoints int
 	reservedRemoteV4   int
@@ -461,6 +466,7 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		turnPort:           cfg.TURNPort,
 		allowedBind:        map[netip.Addr]bool{},
 		localPrefixes:      map[netip.Addr][]localPrefixEntry{},
+		peerEgress:         map[egressFlow]bool{},
 		connsByAddr:        map[netip.AddrPort]*pinnedUDPConn{},
 		turnConnsByAlloc:   map[netip.AddrPort]*turnOuterPacketConn{},
 		signaledAllocs:     map[netip.AddrPort]struct{}{},
@@ -646,6 +652,48 @@ func (n *FilteredNet) AbortTURNPeerOps() {
 			tc.peerOpsAborted.Store(true)
 		}
 	}
+}
+
+// egressFlow is one local socket's traffic to one peer endpoint.
+type egressFlow struct{ local, remote netip.AddrPort }
+
+func (n *FilteredNet) notePeerSend(c *pinnedUDPConn, addr net.Addr, err error) {
+	noRoute := errors.Is(err, syscall.EHOSTUNREACH)
+	if n == nil || (err != nil && !noRoute) {
+		return
+	}
+	remote, ok := parseUDPAddrPort(addr)
+	if !ok {
+		return
+	}
+	local, ok := parseUDPAddrPort(c.inner.LocalAddr())
+	if !ok {
+		return
+	}
+	n.egressMu.Lock()
+	n.peerEgress[egressFlow{local, remote}] = noRoute
+	n.egressMu.Unlock()
+}
+
+// LocalNetworkDenied reports that the OS refuses every on-link peer this
+// attempt last sent to with EHOSTUNREACH. macOS Local Network Privacy does
+// this to a worker whose SSH session closed: the first datagram to a peer
+// leaves, every later one is refused, and off-link traffic (STUN) still works.
+func (n *FilteredNet) LocalNetworkDenied() bool {
+	n.egressMu.Lock()
+	flows := maps.Clone(n.peerEgress)
+	n.egressMu.Unlock()
+	denied := false
+	for f, noRoute := range flows {
+		if !n.IsOnLink(f.local.Addr().String(), f.remote.Addr().String()) {
+			continue
+		}
+		if !noRoute {
+			return false
+		}
+		denied = true
+	}
+	return denied
 }
 
 // CloseAll closes every UDP socket opened through this FilteredNet and cancels
@@ -1947,21 +1995,27 @@ func (c *pinnedUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err := c.checkOutbound(addr, p); err != nil {
 		return 0, err
 	}
-	return c.inner.WriteTo(p, addr)
+	n, err := c.inner.WriteTo(p, addr)
+	c.owner.notePeerSend(c, addr, err)
+	return n, err
 }
 
 func (c *pinnedUDPConn) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
 	if err := c.checkOutbound(addr, b); err != nil {
 		return 0, err
 	}
-	return c.inner.WriteToUDP(b, addr)
+	n, err := c.inner.WriteToUDP(b, addr)
+	c.owner.notePeerSend(c, addr, err)
+	return n, err
 }
 
 func (c *pinnedUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
 	if err := c.checkOutbound(addr, b); err != nil {
 		return 0, 0, err
 	}
-	return c.inner.WriteMsgUDP(b, oob, addr)
+	n, oobn, err := c.inner.WriteMsgUDP(b, oob, addr)
+	c.owner.notePeerSend(c, addr, err)
+	return n, oobn, err
 }
 
 func (c *pinnedUDPConn) Close() error                       { return c.inner.Close() }

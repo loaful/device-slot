@@ -194,7 +194,7 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 			publish(false)
 			return registry.Result{}, envelope.New(envelope.CodeInternal, "detached borrow claim returned malformed output")
 		}
-		return registry.Result{Data: out, Published: publish}, nil
+		return registry.Result{Data: out, Warnings: sshDetachWarnings(env, transportMode), Published: publish}, nil
 	}
 
 	// One claim per link in this state root: a second open of the same link

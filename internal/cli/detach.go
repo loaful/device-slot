@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/execrun"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/store"
 )
@@ -180,6 +182,18 @@ func spawnDetached(env *registry.Env, args []string, stdin []byte, startup time.
 		}
 	}
 	return msg.Data, publish, nil
+}
+
+// sshDetachWarnings tells an owner or caller on macOS over SSH that the
+// detached worker they just started loses LAN access with this session.
+// macOS lets a process use the local network on behalf of the live SSH
+// session that started it; once that session closes, LAN sends fail with
+// EHOSTUNREACH and only relay (or a non-LAN direct path) is left.
+func sshDetachWarnings(env *registry.Env, transport lend.TransportMode) []string {
+	if runtime.GOOS != "darwin" || transport == lend.TransportRelay || env.Getenv("SSH_CONNECTION") == "" {
+		return nil
+	}
+	return []string{"keep this SSH session open until the lend ends: macOS blocks local-network traffic of a detached worker once the SSH session that started it closes, so a same-LAN peer falls back to relay (--transport direct fails)"}
 }
 
 func joinOrKill(child *execrun.Detached) {

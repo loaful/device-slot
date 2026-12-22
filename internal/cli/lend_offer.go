@@ -257,7 +257,7 @@ func runLendOffer(env *registry.Env, in registry.Input) (registry.Result, error)
 			publish(false)
 			return registry.Result{}, envelope.New(envelope.CodeInternal, "detached lend offer returned malformed output")
 		}
-		return registry.Result{Data: out, Published: publish}, nil
+		return registry.Result{Data: out, Warnings: sshDetachWarnings(env, pl.transport), Published: publish}, nil
 	}
 
 	// Detached worker.
