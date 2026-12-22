@@ -73,6 +73,10 @@ type fakeScrcpyInstance struct {
 	emitInterval time.Duration
 }
 
+// fakeKillLatency is how long the device takes from a kill command to the
+// server's death.
+const fakeKillLatency = 50 * time.Millisecond
+
 func (inst *fakeScrcpyInstance) stop() {
 	inst.stopOnce.Do(func() {
 		inst.mu.Lock()
@@ -85,7 +89,10 @@ func (inst *fakeScrcpyInstance) stop() {
 			_ = vc.Close()
 		}
 		if cc != nil {
-			_ = cc.Close()
+			// What already reached the device is handled before the server
+			// dies: a kill takes a shell start, the socket read does not.
+			_ = cc.SetReadDeadline(time.Now().Add(fakeKillLatency))
+			time.AfterFunc(2*fakeKillLatency, func() { _ = cc.Close() })
 		}
 	})
 }

@@ -921,6 +921,11 @@ func TestScreenLaneRelayRevokeDataBarrier(t *testing.T) {
 	if err := pair.hostSess.RevokeDataBarrier(envelope.CodePreempted); err != nil {
 		t.Fatalf("RevokeDataBarrier: %v", err)
 	}
+	// The barrier closed the control socket, so whatever the device reads
+	// from now on was written before it returned; give its reader the time.
+	for deadline := time.Now().Add(time.Second); (preBarrierKeyUp.Load() == 0 || preBarrierTouchUp.Load() == 0) && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	barrierDone.Store(true)
 
 	if preBarrierKeyUp.Load() == 0 || preBarrierTouchUp.Load() == 0 {

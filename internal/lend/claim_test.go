@@ -606,12 +606,14 @@ func relayNegotiate(t *testing.T, brokerURL string, hostBoot, callerBoot *lend.B
 		return d
 	}
 	hostCh := make(chan error, 1)
+	callerDone := make(chan struct{})
 	go func() {
 		res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
 			Boot: hostBoot, HostPriv: hostPriv, HostEphPriv: hostEph, ExpectedCallerPub: expectedCallerPub,
 			DataDialer: dialer(), PostAcceptCap: 4 * time.Second, LeaseDL: leaseDL, CtlDL: ctlDL,
 		})
 		if err == nil {
+			<-callerDone // the CommitAck is still on its way to the Caller
 			_ = res.Session.Close()
 		}
 		hostCh <- err
@@ -620,6 +622,7 @@ func relayNegotiate(t *testing.T, brokerURL string, hostBoot, callerBoot *lend.B
 		Boot: callerBoot, Secret: sec, DataDialer: dialer(), HappyEyeballsDelay: -1,
 		PostAcceptCap: 4 * time.Second, LeaseDL: leaseDL, CtlDL: ctlDL,
 	})
+	close(callerDone)
 	if cerr == nil {
 		defer sess.Close()
 	}
