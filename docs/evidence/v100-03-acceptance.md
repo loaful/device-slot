@@ -12,6 +12,8 @@ Records executed verification results for `03-v100-web-ui-craft-redesign-and-acc
 
 ## 4-Pass Web UI Craft Pipeline (`docs/design/v100-webui/README.md`)
 
+> The design documents and screenshots named here were removed after the 2.1.0 redesign; read them at tag `v2.0.1`.
+
 | Pass | Skills Loaded | Committed Artifact | Screenshot Set |
 | --- | --- | --- | --- |
 | Pass 1 | `interface-design`, `apple-design` | `docs/design/v100-webui/pass-1-direction.md` | `docs/design/v100-webui/screenshots/pass1-2/` (15 PNGs) |
