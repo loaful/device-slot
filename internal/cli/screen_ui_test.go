@@ -437,7 +437,7 @@ func TestScreenUIOneCommandLocalStartsServesAndReleasesViaBrowser(t *testing.T) 
 	}
 	_ = ws.CloseNow()
 
-	// Clicking Release lease in the browser releases the local lease and stops screen ui cleanly.
+	// Clicking Return in the browser releases the local lease and stops screen ui cleanly.
 	code, body := client.do(http.MethodPost, "/api/release", `{}`)
 	var relSt screenui.StateView
 	if code != http.StatusOK || json.Unmarshal(body, &relSt) != nil || !relSt.Released {

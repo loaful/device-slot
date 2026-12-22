@@ -36,6 +36,7 @@ const SCRIPT = (() => {
 
 interface FakeElement {
   hidden: boolean;
+  open: boolean;
   href: string;
   disabled: boolean;
   tabIndex: number;
@@ -52,6 +53,7 @@ interface FakeElement {
 function makeEl(initial?: Partial<Pick<FakeElement, "hidden" | "href">>): FakeElement {
   const el: FakeElement = {
     hidden: initial?.hidden ?? false,
+    open: false,
     href: initial?.href ?? "",
     disabled: false,
     tabIndex: 0,
@@ -237,8 +239,14 @@ function load(hash: string, search: string, opts?: LoadOptions) {
   };
 }
 
+type Page = ReturnType<typeof load>;
+const kind = (p: Page) => p.elements.card!.getAttribute("data-kind");
+const step = (p: Page) => p.elements.card!.getAttribute("data-step");
+const text = (p: Page, id: string) => p.elements[id]!.textContent;
+const ZH = { languages: ["zh-CN", "en"] };
+
 describe("/open page script", () => {
-  it("uses no unsafe DOM sinks, no network/storage APIs, supports light/dark shared tokens, omits em-dashes, and matches HTML IDs", () => {
+  it("uses no unsafe DOM sinks, no network/storage APIs, follows the OS into dark, omits em-dashes, and matches HTML IDs", () => {
     for (const sink of [
       "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
       "fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
@@ -247,8 +255,8 @@ describe("/open page script", () => {
       expect(SCRIPT).not.toContain(sink);
     }
     expect(OPEN_PAGE_HTML).toContain("color-scheme: light dark;");
-    expect(OPEN_PAGE_HTML).toContain("prefers-color-scheme: light");
-    expect(OPEN_PAGE_HTML).toContain('data-theme="dark"');
+    expect(OPEN_PAGE_HTML).toContain("prefers-color-scheme: dark");
+    expect(OPEN_PAGE_HTML).not.toMatch(/<html[^>]*data-theme/);
     expect(OPEN_PAGE_HTML).not.toContain("transition: all");
     expect(OPEN_PAGE_HTML).not.toMatch(/transition\s*:[^;{}]*\bcolor\b/);
     expect(OPEN_PAGE_HTML).not.toContain("—");
@@ -270,10 +278,9 @@ describe("/open page script", () => {
       expect(htmlIds.has(id), `HTML missing id="${id}"`).toBe(true);
     }
 
-    // Fallback copy preserves setup, TTY accept, and direct_url guidance.
+    // The terminal fallback stays on the page.
     expect(OPEN_PAGE_HTML).toContain("device-slot lend setup");
     expect(OPEN_PAGE_HTML).toContain("device-slot lend accept");
-    expect(OPEN_PAGE_HTML).toContain("direct_url");
   });
 
   it("refuses retired v1 approve fragments without opening anything", () => {
@@ -285,8 +292,7 @@ describe("/open page script", () => {
     expect(page.elements.open!.href).toBe("");
     expect(page.elements.open!.getAttribute("href")).toBeNull();
     expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.ready!.hidden).toBe(true);
-    expect(page.elements.invalid!.hidden).toBe(false);
+    expect(kind(page)).toBe("invalid");
     expect(page.replaced).toEqual(["/slot/open"]);
     // Clicking the hidden button in invalid state never navigates.
     page.elements.open!.click();
@@ -305,8 +311,7 @@ describe("/open page script", () => {
     expect(page.elements.open!.href).toBe("");
     expect(page.elements.open!.getAttribute("href")).toBeNull();
     expect(page.elements.open!.disabled).toBe(false);
-    expect(page.elements.ready!.hidden).toBe(false);
-    expect(page.elements.invalid!.hidden).toBe(true);
+    expect(kind(page)).toBe("lend");
     expect(page.replaced).toEqual(["/slot/open"]);
 
     for (const bad of V2_VECTORS.filter((x) => x.link === "")) {
@@ -315,8 +320,8 @@ describe("/open page script", () => {
       expect(bp.location.href, bad.name).toBe(`https://broker.test/slot/open${bad.search}${bad.hash}`);
       expect(bp.elements.open!.href, bad.name).toBe("");
       expect(bp.elements.open!.disabled, bad.name).toBe(true);
-      expect(bp.elements.ready!.hidden, bad.name).toBe(true);
-      expect(bp.elements.invalid!.hidden, bad.name).toBe(false);
+      expect(kind(bp), bad.name).toBe("invalid");
+      expect(bp.elements.launch!.hidden, bad.name).toBe(true);
       expect(bp.replaced, bad.name).toEqual(["/slot/open"]);
     }
 
@@ -326,14 +331,14 @@ describe("/open page script", () => {
     const indep = load(ok.hash, "", { pathname: "/open", href: `https://open.pages.example/open${ok.hash}` });
     expect(indep.navigations).toEqual([]);
     expect(indep.elements.open!.href).toBe("");
-    expect(indep.elements.ready!.hidden).toBe(false);
+    expect(kind(indep)).toBe("lend");
     indep.elements.open!.click();
     expect(indep.navigations).toEqual([ok.link]);
 
     const loopbackHTTP = load(ok.hash, "", { pathname: "/slot/open", href: `http://127.0.0.1:9000/slot/open${ok.hash}` });
     expect(loopbackHTTP.navigations).toEqual([]);
     expect(loopbackHTTP.elements.open!.href).toBe("");
-    expect(loopbackHTTP.elements.ready!.hidden).toBe(false);
+    expect(kind(loopbackHTTP)).toBe("lend");
     loopbackHTTP.elements.open!.click();
     expect(loopbackHTTP.navigations).toEqual([ok.link]);
 
@@ -350,251 +355,144 @@ describe("/open page script", () => {
       expect(p.location.href, tc.name).toBe(tc.href);
       expect(p.elements.open!.href, tc.name).toBe("");
       expect(p.elements.open!.disabled, tc.name).toBe(true);
-      expect(p.elements.ready!.hidden, tc.name).toBe(true);
-      expect(p.elements.invalid!.hidden, tc.name).toBe(false);
+      expect(kind(p), tc.name).toBe("invalid");
     }
   });
 
-  it("stays passive across load, blur, visibilitychange, and language switch until the explicit owner button is clicked", async () => {
+  it("stays passive across load, blur, visibilitychange, and language switch until the owner's button is clicked", async () => {
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
-    const page = load(ok.hash, "");
-
-    // Immediate fragment stripping with zero navigations and zero timers.
+    const page = load(ok.hash, "", ZH);
+    const passive = () => {
+      expect(page.navigations).toEqual([]);
+      expect(step(page)).toBe("ready");
+      expect(page.elements.open!.disabled).toBe(false);
+    };
     expect(page.replaced).toEqual(["/slot/open"]);
-    expect(page.navigations).toEqual([]);
     expect(page.timers.size).toBe(0);
-    expect(page.elements.ready!.hidden).toBe(false);
-    expect(page.elements.spinner!.hidden).toBe(true);
-    expect(page.elements["progress-track"]!.hidden).toBe(true);
-    expect(page.elements.open!.disabled).toBe(false);
+    passive();
+    expect(text(page, "lead")).toContain("现在还没有共享任何东西");
+    // Whoever made the link is told not to use the button.
+    expect(text(page, "note")).toContain("是你发起的借用？不用点按钮");
 
-    // Both roles are clearly explained above the fold and the CTA explicitly names the device owner.
-    expect(page.elements["role-owner-title"]!.textContent).toBe("设备持有人");
-    expect(page.elements["role-caller-title"]!.textContent).toBe("发起借用的一方");
-    expect(page.elements["role-caller-desc"]!.textContent).toContain("无需点击下方按钮");
-    expect(page.elements["open-label"]!.textContent).toContain("我是设备持有人");
-
-    // Firing load, blur, visibilitychange (hidden + visible), and language switches causes ZERO navigations.
     page.triggerLoad();
     page.triggerBlur();
     page.triggerVisibilityHidden();
     page.triggerVisibilityVisible();
     page.elements["lang-en"]!.click();
-    expect(page.elements["role-owner-title"]!.textContent).toBe("Device owner");
-    expect(page.elements["role-caller-title"]!.textContent).toBe("Caller");
-    expect(page.elements["role-caller-desc"]!.textContent).toContain("do not click below");
-    expect(page.elements["open-label"]!.textContent).toContain("I am the device owner");
+    expect(text(page, "note")).toContain("Leave the button");
     page.triggerBlur();
     page.triggerVisibilityHidden();
     page.elements["lang-zh"]!.click();
+    passive();
 
-    expect(page.navigations).toEqual([]);
-    expect(page.elements.spinner!.hidden).toBe(true);
-    expect(page.elements["progress-track"]!.hidden).toBe(true);
-    expect(page.elements.open!.disabled).toBe(false);
-    expect(page.elements["status-text"]!.textContent).toBe("device-slot 设备借用邀请");
-
-    // Clicking copy-cmd copies ONLY the non-secret CLI fallback command and updates only after resolve.
-    page.elements["copy-cmd"]!.click();
+    // Copying takes only the command shown beside it, never the link, and says so only once it worked.
+    page.elements["copy-cli"]!.click();
     expect(page.copiedTexts).toEqual(["device-slot lend accept"]);
     await Promise.resolve();
-    expect(page.elements["copy-cmd"]!.textContent).toBe("已复制");
-    expect(page.navigations).toEqual([]);
+    expect(text(page, "copy-cli")).toBe("已复制");
+    expect(text(page, "copy-setup")).toBe("复制");
+    page.elements["copy-setup"]!.click();
+    await Promise.resolve();
+    expect(page.copiedTexts).toEqual(["device-slot lend accept", "device-slot lend setup"]);
+    expect([text(page, "copy-cli"), text(page, "copy-setup")]).toEqual(["复制", "已复制"]);
     page.flushTimers();
-    expect(page.elements["copy-cmd"]!.textContent).toBe("复制命令");
+    expect(text(page, "copy-setup")).toBe("复制");
+    passive();
 
-    // Rejected or unavailable clipboard must NOT report Copied and must NOT leak an unhandled rejection.
-    const rejPage = load(ok.hash, "", { clipboardMode: "reject" });
-    rejPage.elements["copy-cmd"]!.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(rejPage.elements["copy-cmd"]!.textContent).toBe("复制命令");
+    // A rejected or missing clipboard must not report success nor leak a rejection.
+    for (const clipboardMode of ["reject", "unavailable"] as const) {
+      const p = load(ok.hash, "", { ...ZH, clipboardMode });
+      p.elements["copy-cli"]!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(text(p, "copy-cli"), clipboardMode).toBe("复制");
+    }
 
-    const noClipPage = load(ok.hash, "", { clipboardMode: "unavailable" });
-    noClipPage.elements["copy-cmd"]!.click();
-    expect(noClipPage.elements["copy-cmd"]!.textContent).toBe("复制命令");
-
-    // Clicking the explicit owner button triggers EXACTLY ONE device-slot:// navigation.
-    const clickRes = page.elements.open!.click();
-    expect(clickRes.prevented).toBe(true);
+    page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link]);
-    expect(page.navigations).toHaveLength(1);
-    expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.spinner!.hidden).toBe(false);
   });
 
-  it("defaults to Simplified Chinese and toggles live between zh and en in ready, launching, and invalid states", () => {
+  it("speaks the browser's language and switches live without launching or unlocking anything", () => {
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
+    for (const [languages, want] of [
+      [["en-US", "zh-CN"], "en"],
+      [["zh-TW"], "zh-CN"],
+      [["fr-FR", "zh-Hans"], "zh-CN"],
+      [["fr-FR"], "en"],
+      [[], "en"],
+    ] as Array<[string[], string]>) {
+      expect(load(ok.hash, "", { languages }).document.documentElement.lang, languages.join()).toBe(want);
+    }
 
-    // Defaults to zh-CN even when browser navigator reports en-US, starting passively in ready state.
-    const page = load(ok.hash, "", { languages: ["en-US"], language: "en-US" });
-    expect(page.navigations).toEqual([]);
-    expect(page.document.documentElement.lang).toBe("zh-CN");
+    const page = load(ok.hash, "", ZH);
+    expect(text(page, "heading")).toBe("有人想借用你的设备");
     expect(page.elements["lang-zh"]!.getAttribute("aria-pressed")).toBe("true");
-    expect(page.elements["lang-en"]!.getAttribute("aria-pressed")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toBe("device-slot 设备借用邀请");
-    expect(page.elements["open-label"]!.textContent).toBe("我是设备持有人，打开 device-slot 授权");
-    expect(page.elements["hint-p2-post"]!.textContent).toContain("direct_url");
-
-    // Live toggle to EN in ready state updates all copy with zero navigations.
     page.elements["lang-en"]!.click();
     expect(page.document.documentElement.lang).toBe("en");
     expect(page.elements["lang-en"]!.getAttribute("aria-pressed")).toBe("true");
     expect(page.elements["lang-zh"]!.getAttribute("aria-pressed")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toBe("device-slot device-lend invitation");
-    expect(page.elements["open-label"]!.textContent).toBe("I am the device owner, open device-slot to approve");
-    expect(page.elements["hint-p2-post"]!.textContent).toContain("direct_url");
-    expect(page.navigations).toEqual([]);
-
-    // Toggle back to zh cleanly, then click owner button to enter launching state.
-    page.elements["lang-zh"]!.click();
-    expect(page.document.documentElement.lang).toBe("zh-CN");
-    expect(page.navigations).toEqual([]);
+    expect(text(page, "heading")).toBe("Someone wants to borrow your device");
 
     page.elements.open!.click();
-    expect(page.navigations).toEqual([ok.link]);
-    expect(page.elements["status-text"]!.textContent).toBe("正在唤起本机 device-slot…");
-    expect(page.elements["open-label"]!.textContent).toContain("正在请求打开 device-slot");
-
-    // Live toggle to EN preserves launching lock, progress bar & spinner without extra navigation.
-    page.elements["lang-en"]!.click();
-    expect(page.document.documentElement.lang).toBe("en");
-    expect(page.elements["status-text"]!.textContent).toBe("Launching local device-slot…");
-    expect(page.elements.spinner!.hidden).toBe(false);
-    expect(page.elements["progress-track"]!.hidden).toBe(false);
-    expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
-    expect(page.navigations).toHaveLength(1);
-
-    // Live toggle back to ZH in launching state preserves zh launching copy, lock, and 1 navigation.
+    expect(text(page, "open")).toBe("Opening");
     page.elements["lang-zh"]!.click();
-    expect(page.document.documentElement.lang).toBe("zh-CN");
-    expect(page.elements["status-text"]!.textContent).toBe("正在唤起本机 device-slot…");
-    expect(page.elements["open-label"]!.textContent).toContain("正在请求打开 device-slot");
-    expect(page.elements.spinner!.hidden).toBe(false);
-    expect(page.elements["progress-track"]!.hidden).toBe(false);
+    expect(text(page, "open")).toBe("正在打开");
+    expect(text(page, "status")).toBe("正在请这台 Mac 打开 device-slot");
     expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
-    expect(page.navigations).toHaveLength(1);
+    expect(page.navigations).toEqual([ok.link]);
 
-    // Invalid link also defaults to Chinese and toggles to English with zero navigations.
-    const invPage = load("", "", { languages: ["en-US"], language: "en-US" });
-    expect(invPage.navigations).toEqual([]);
-    expect(invPage.document.documentElement.lang).toBe("zh-CN");
-    expect(invPage.elements["invalid-heading"]!.textContent).toBe("链接无效");
-    expect(invPage.elements["invalid-text"]!.textContent).toContain("链接不完整或格式无效");
-    invPage.elements["lang-en"]!.click();
-    expect(invPage.document.documentElement.lang).toBe("en");
-    expect(invPage.elements["invalid-heading"]!.textContent).toBe("Invalid link");
-    expect(invPage.elements["invalid-text"]!.textContent).toContain("incomplete or malformed");
+    const invalid = load("", "", ZH);
+    expect(text(invalid, "heading")).toBe("链接无效");
+    invalid.elements["lang-en"]!.click();
+    expect(text(invalid, "heading")).toBe("This link does not work");
+    expect(invalid.navigations).toEqual([]);
   });
 
-  it("locks the launch control across the full cooldown (including after handoff), ignores stale blur after timeout, and states launch was requested rather than granted", () => {
+  it("locks the button for the whole cooldown, ignores a late blur, and says a launch was requested, never granted", () => {
     const ok = V2_VECTORS.find((x) => x.name === "canonical https broker")!;
-    const page = load(ok.hash, "");
-
-    // Passive before explicit owner click.
-    expect(page.navigations).toEqual([]);
-    expect(page.elements["progress-track"]!.hidden).toBe(true);
-    expect(page.elements.spinner!.hidden).toBe(true);
-    expect(page.elements["status-row"]!.getAttribute("aria-busy")).toBe("false");
-    expect(page.elements.open!.disabled).toBe(false);
-
-    // Explicit click starts locked launching state with progress bar, spinner, and aria-busy.
+    const page = load(ok.hash, "", ZH);
+    page.elements.open!.click();
+    expect(step(page)).toBe("launching");
+    expect(page.elements.open!.disabled).toBe(true);
+    page.elements.open!.click();
     page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link]);
-    expect(page.elements["progress-track"]!.hidden).toBe(false);
-    expect(page.elements.spinner!.hidden).toBe(false);
-    expect(page.elements["status-row"]!.getAttribute("aria-busy")).toBe("true");
-    expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
 
-    // Rapid duplicate clicks during cooldown are blocked and trigger zero extra navigations.
-    const c1 = page.elements.open!.click();
-    const c2 = page.elements.open!.click();
-    expect(c1.prevented).toBe(true);
-    expect(c2.prevented).toBe(true);
-    expect(page.navigations).toEqual([ok.link]);
-
-    // After cooldown expires with no handoff, retry control unlocks to ready state.
+    // Nothing answered: the button returns and the steps to check open up.
+    expect(page.elements.help!.open).toBe(false);
     page.flushTimers();
-    expect(page.elements["progress-track"]!.hidden).toBe(true);
-    expect(page.elements.spinner!.hidden).toBe(true);
-    expect(page.elements["status-row"]!.getAttribute("aria-busy")).toBe("false");
+    expect(step(page)).toBe("unanswered");
+    expect(page.elements.help!.open).toBe(true);
     expect(page.elements.open!.disabled).toBe(false);
-    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toBe("device-slot 设备借用邀请");
+    expect(text(page, "status")).toContain("没看到 device-slot？");
 
-    // S2 regression: late blur or visibilitychange after a no-handoff timeout must NOT flip ready -> opened.
+    // S2 regression: leaving the page after the timeout is not a hand-off.
     page.triggerBlur();
     page.triggerVisibilityHidden();
-    expect(page.elements["status-text"]!.textContent).toBe("device-slot 设备借用邀请");
-    expect(page.elements["open-label"]!.textContent).toBe("我是设备持有人，打开 device-slot 授权");
-    expect(page.elements.open!.disabled).toBe(false);
-    expect(page.navigations).toEqual([ok.link]);
+    expect(step(page)).toBe("unanswered");
+    page.triggerVisibilityVisible();
 
-    // Manual retry triggers exactly one launch and re-locks during cooldown.
-    page.elements.open!.click();
-    page.elements.open!.click();
-    expect(page.navigations).toEqual([ok.link, ok.link]);
-    expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.spinner!.hidden).toBe(false);
-    expect(page.elements["progress-track"]!.hidden).toBe(false);
-
-    // S1 regression (visibilitychange path): handoff copy states only that launch was requested
-    // and that this page itself never grants access (never stale after local approval),
-    // while keeping cooldown lock active until timer expires.
-    page.triggerVisibilityHidden();
-    expect(page.timers.size).toBe(1);
-    expect(page.elements["progress-track"]!.hidden).toBe(true);
-    expect(page.elements.spinner!.hidden).toBe(true);
-    expect(page.elements["status-text"]!.textContent).toBe("已请求打开本机 device-slot");
-    expect(page.elements["lead-text"]!.textContent).toContain("已发送唤起请求");
-    expect(page.elements["lead-text"]!.textContent).not.toContain("已在本地页面打开");
-    expect(page.elements["lead-text"]!.textContent).not.toContain("授予");
-    expect(page.elements["open-label"]!.textContent).toBe("我是设备持有人，重新打开 device-slot");
-    expect(page.elements.open!.disabled).toBe(true);
-    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("true");
-
-    // Click BEFORE timer expiry is still blocked.
-    page.elements.open!.click();
-    expect(page.navigations).toEqual([ok.link, ok.link]);
-
-    // After timer expiry, retry button unlocks while launch-requested copy stays intact.
-    page.flushTimers();
-    expect(page.elements.open!.disabled).toBe(false);
-    expect(page.elements.open!.getAttribute("aria-disabled")).toBe("false");
-    expect(page.elements["status-text"]!.textContent).toBe("已请求打开本机 device-slot");
-
-    // Toggling to EN in handoff state updates truthful launch-requested copy cleanly.
+    // S1 regression: both ways of losing the page keep the lock until the timer, then allow one more launch.
+    let launches = 1;
+    for (const leave of [() => page.triggerVisibilityHidden(), () => page.triggerBlur()]) {
+      page.elements.open!.click();
+      expect(page.navigations).toHaveLength(++launches);
+      leave();
+      expect(step(page)).toBe("opened");
+      expect(text(page, "status")).toContain("已请求打开");
+      expect(text(page, "status")).not.toMatch(/已打开|已授权|授予/);
+      expect(page.elements.open!.disabled).toBe(true);
+      page.elements.open!.click();
+      expect(page.navigations).toHaveLength(launches);
+      page.flushTimers();
+      expect(step(page)).toBe("opened");
+      expect(page.elements.open!.disabled).toBe(false);
+      expect(text(page, "open")).toBe("再次打开");
+      page.triggerVisibilityVisible();
+    }
     page.elements["lang-en"]!.click();
-    expect(page.elements["status-text"]!.textContent).toBe("Launch request sent to this Mac");
-    expect(page.elements["lead-text"]!.textContent).toContain("Launch request sent");
-    expect(page.elements["lead-text"]!.textContent).not.toContain("granted");
-    expect(page.elements["open-label"]!.textContent).toBe("I am the device owner, open device-slot again");
-
-    // Click AFTER timer expiry triggers one fresh launch and re-locks.
-    page.elements.open!.click();
-    expect(page.navigations).toEqual([ok.link, ok.link, ok.link]);
-    expect(page.elements.open!.disabled).toBe(true);
-
-    // S1 regression (blur path): blur keeps retry disabled until cooldown expires, then allows retry.
-    const blurPage = load(ok.hash, "");
-    expect(blurPage.navigations).toEqual([]);
-    blurPage.elements.open!.click();
-    expect(blurPage.navigations).toEqual([ok.link]);
-    expect(blurPage.elements.spinner!.hidden).toBe(false);
-    blurPage.triggerBlur();
-    expect(blurPage.elements.spinner!.hidden).toBe(true);
-    expect(blurPage.elements["progress-track"]!.hidden).toBe(true);
-    expect(blurPage.elements["status-text"]!.textContent).toBe("已请求打开本机 device-slot");
-    expect(blurPage.elements.open!.disabled).toBe(true);
-    blurPage.elements.open!.click();
-    expect(blurPage.navigations).toEqual([ok.link]);
-    blurPage.flushTimers();
-    expect(blurPage.elements.open!.disabled).toBe(false);
-    blurPage.elements.open!.click();
-    expect(blurPage.navigations).toEqual([ok.link, ok.link]);
+    expect(text(page, "status")).toContain("Request sent");
+    expect(text(page, "status")).not.toMatch(/granted|approved/);
   });
 
   it("maps v1 claim fragments served at their own broker to device-slot://claim and refuses everything else (shared vectors)", () => {
@@ -618,72 +516,66 @@ describe("/open page script", () => {
     }
   });
 
-  it("renders the claim card passively with the frozen offer, scrubs the hash, and dispatches device-slot://claim only from the button", async () => {
+  it("shows the frozen claim offer, scrubs the hash, and opens device-slot://claim only from the button", async () => {
     const ok = CLAIM_VECTORS.find((x) => x.name === "canonical android physical interact")!;
-    const page = load(ok.hash, "", { pathname: "/slot/open", href: ok.href });
+    const page = load(ok.hash, "", { ...ZH, pathname: "/slot/open", href: ok.href });
     expect(page.replaced).toEqual(["/slot/open"]);
     expect(page.navigations).toEqual([]);
     expect(page.timers.size).toBe(0);
-    expect(page.elements.claim!.hidden).toBe(false);
-    expect(page.elements.ready!.hidden).toBe(true);
-    expect(page.elements.invalid!.hidden).toBe(true);
-    expect(page.elements["claim-status-text"]!.textContent).toBe("远程设备已为你准备好");
-    expect(page.elements["claim-lead"]!.textContent).toContain("本机不会借出任何设备");
-    expect(page.elements["claim-device"]!.textContent).toBe("Android · 真机");
-    expect(page.elements["claim-rights"]!.textContent).toBe("查看并操作屏幕");
-    expect(page.elements["claim-ttl"]!.textContent).toBe("30 分钟");
-    expect(page.elements["claim-expiry"]!.textContent).toMatch(/^约 \d+ 分钟后过期$/);
-    expect(page.elements["claim-cta"]!.hidden).toBe(false);
-    expect(page.elements["claim-open"]!.disabled).toBe(false);
+    expect(kind(page)).toBe("claim");
+    expect(page.elements.facts!.hidden).toBe(false);
+    expect(text(page, "heading")).toBe("有一台远程设备可以用");
+    expect(text(page, "lead")).toContain("你自己的设备不会被借出");
+    expect(text(page, "note")).toContain("只能用一次");
+    expect(text(page, "device")).toBe("Android，真机");
+    expect(text(page, "rights")).toBe("查看并操作屏幕");
+    expect(text(page, "ttl")).toBe("30 分钟");
+    expect(text(page, "expiry")).toMatch(/^还剩约 \d+ 分钟$/);
+    expect(page.elements.open!.disabled).toBe(false);
+
+    // The relay address must come from the team, so the page never offers one to copy.
+    expect(text(page, "setup-cmd")).toBe("device-slot lend setup --broker <team-broker-url>");
+    expect(page.elements["copy-setup"]!.hidden).toBe(true);
 
     page.triggerLoad();
     page.triggerBlur();
     page.triggerVisibilityHidden();
     page.triggerVisibilityVisible();
     page.elements["lang-en"]!.click();
-    expect(page.elements["claim-status-text"]!.textContent).toBe("A remote device is ready for you");
-    expect(page.elements["claim-lead"]!.textContent).toContain("Nothing on this Mac is lent");
-    expect(page.elements["claim-device"]!.textContent).toBe("Android · physical device");
-    expect(page.elements["claim-rights"]!.textContent).toBe("View and control the screen");
+    expect(text(page, "heading")).toBe("A remote device is ready for you");
+    expect(text(page, "lead")).toContain("None of your own devices are lent");
+    expect(text(page, "device")).toBe("Android, physical");
+    expect(text(page, "rights")).toBe("See and use the screen");
     expect(page.navigations).toEqual([]);
 
-    // The copy button copies only the CLI command, never the link.
-    page.elements["claim-copy-cmd"]!.click();
+    page.elements["copy-cli"]!.click();
     expect(page.copiedTexts).toEqual(["device-slot borrow claim"]);
     await Promise.resolve();
-    expect(page.elements["claim-copy-cmd"]!.textContent).toBe("Copied");
+    expect(text(page, "copy-cli")).toBe("Copied");
     page.flushTimers();
 
-    const res = page.elements["claim-open"]!.click();
-    expect(res.prevented).toBe(true);
+    page.elements.open!.click();
+    page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link]);
-    expect(page.elements["claim-open"]!.disabled).toBe(true);
-    expect(page.elements["claim-spinner"]!.hidden).toBe(false);
-    expect(page.elements["claim-status-text"]!.textContent).toBe("Launching local device-slot…");
-    page.elements["claim-open"]!.click();
-    expect(page.navigations).toHaveLength(1);
     page.triggerBlur();
-    expect(page.elements["claim-status-text"]!.textContent).toBe("Launch request sent to this Mac");
-    expect(page.elements["claim-open"]!.disabled).toBe(true);
     page.flushTimers();
-    expect(page.elements["claim-open"]!.disabled).toBe(false);
-    expect(page.elements["claim-open-label"]!.textContent).toBe("Open the remote device screen again");
-    page.elements["claim-open"]!.click();
+    page.elements.open!.click();
     expect(page.navigations).toEqual([ok.link, ok.link]);
   });
 
   it("shows only the CLI command for a no-screen (info) claim offer, with no launch control", () => {
     const info = CLAIM_VECTORS.find((x) => x.name === "info no screen")!;
-    const page = load(info.hash, "", { href: info.href });
-    expect(page.elements.claim!.hidden).toBe(false);
-    expect(page.elements["claim-cta"]!.hidden).toBe(true);
-    expect(page.elements["claim-open"]!.disabled).toBe(true);
-    expect(page.elements["claim-rights"]!.textContent).toBe("仅设备信息（无屏幕）");
-    expect(page.elements["claim-lead"]!.textContent).toContain("没有可打开的屏幕");
-    page.elements["claim-open"]!.click();
+    const page = load(info.hash, "", { ...ZH, href: info.href });
+    expect(kind(page)).toBe("claim");
+    expect(page.elements.launch!.hidden).toBe(true);
+    expect(page.elements.open!.disabled).toBe(true);
+    expect(page.elements.help!.open).toBe(true);
+    expect(text(page, "rights")).toBe("只能查看设备信息");
+    expect(text(page, "lead")).toContain("没有屏幕");
+    expect(text(page, "cli-text")).toContain("只能用一次");
     page.elements.open!.click();
     expect(page.navigations).toEqual([]);
-    page.elements["claim-copy-cmd"]!.click();
+    page.elements["copy-cli"]!.click();
     expect(page.copiedTexts).toEqual(["device-slot borrow claim"]);
   });
 
@@ -695,20 +587,19 @@ describe("/open page script", () => {
       `http://relay.example.com/slot/open${ok.hash}`,
     ]) {
       const p = load(ok.hash, "", { href });
-      expect(p.elements.claim!.hidden, href).toBe(true);
-      expect(p.elements.invalid!.hidden, href).toBe(false);
+      expect(kind(p), href).toBe("invalid");
       expect(p.replaced, href).toEqual(["/slot/open"]);
-      p.elements["claim-open"]!.click();
+      p.elements.open!.click();
       expect(p.navigations, href).toEqual([]);
     }
 
     const pastHash = ok.hash.replace("x=4102444800", "x=1000000000");
-    const expired = load(pastHash, "", { href: `https://relay.example.com/slot/open${pastHash}` });
-    expect(expired.elements.claim!.hidden).toBe(true);
-    expect(expired.elements.invalid!.hidden).toBe(false);
-    expect(expired.elements["invalid-heading"]!.textContent).toBe("链接已过期");
-    expect(expired.elements["invalid-text"]!.textContent).toContain("设备提供方");
-    expired.elements["claim-open"]!.click();
+    const expired = load(pastHash, "", { ...ZH, href: `https://relay.example.com/slot/open${pastHash}` });
+    expect(kind(expired)).toBe("expired");
+    expect(expired.elements.launch!.hidden).toBe(true);
+    expect(text(expired, "heading")).toBe("链接已过期");
+    expect(text(expired, "lead")).toContain("提供设备的人");
+    expired.elements.open!.click();
     expect(expired.navigations).toEqual([]);
     expect(expired.replaced).toEqual(["/slot/open"]);
   });

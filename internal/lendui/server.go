@@ -1193,7 +1193,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "device discovery or pool state failed; click Check Again before granting",
+			"error": "device discovery or pool state failed; nothing can be granted until it recovers",
 			"state": snap,
 		})
 		return
@@ -1264,7 +1264,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	if !readyMatch {
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "selected device is not ready; click Check Again")
+		writeJSONError(w, http.StatusConflict, "selected device is not ready")
 		return
 	}
 

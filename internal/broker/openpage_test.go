@@ -123,15 +123,14 @@ func TestOpenPageIsPassiveAndExplainsRoles(t *testing.T) {
 		}
 	}
 
-	// Both roles, explicit owner button CTA, and direct_url / TTY fallback copy are present.
+	// The owner's button, the word to whoever made the link not to use it, and
+	// the terminal fallback are present in both languages.
 	for _, required := range []string{
 		`<button type="button" id="open" class="btn">`,
-		"设备持有人", "发起借用的一方", "Device owner", "Caller",
-		"我是设备持有人，打开 device-slot 授权",
-		"I am the device owner, open device-slot to approve",
+		"现在还没有共享任何东西", "Nothing is shared yet",
+		"是你发起的借用？不用点按钮", "Did you ask for this? Leave the button",
 		"device-slot lend setup",
 		"device-slot lend accept",
-		"direct_url",
 		"window.history.replaceState",
 	} {
 		if !strings.Contains(openPageHTML, required) {

@@ -409,54 +409,13 @@ func TestLendUIFourDistinctErrorCopiesAndPollChaining(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	harness := `
+	harness := fakePageJS(t) + `
 const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
 const code = fs.readFileSync(process.argv[1], "utf8");
 
-function makeElement(id, doc) {
-  return {
-    id, textContent: "", hidden: false, disabled: false, checked: false,
-    className: "", attrs: {}, listeners: {}, children: [],
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return this.attrs[k]; },
-    appendChild(c) { this.children.push(c); return c; },
-    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
-    click() { for (const fn of (this.listeners.click || [])) fn(); },
-    dispatch(ev) { for (const fn of (this.listeners[ev] || [])) fn(); },
-    focus() {}
-  };
-}
-
-const IDS = [
-  "app", "workspace", "lang-switch", "btn-lang-zh", "btn-lang-en", "progress-track",
-  "stepper-nav", "stepper", "step-connect", "step-connect-dot", "step-connect-label",
-  "step-review", "step-review-dot", "step-review-label", "step-active", "step-active-dot",
-  "step-active-label", "step-ended", "step-ended-dot", "step-ended-label",
-  "caller-banner", "caller-badge", "view-loading", "loading-heading", "loading-desc",
-  "view-connecting", "connecting-heading", "connecting-desc", "connecting-error",
-  "btn-cancel-connecting", "spin-cancel-connecting", "label-cancel-connecting",
-  "view-auth-error", "auth-error-heading", "auth-error-msg", "auth-hint-p1", "auth-hint-p2", "auth-hint-p3",
-  "view-pending", "pending-heading", "pending-lead", "dt-caller", "meta-caller",
-  "dt-fp", "meta-fp", "dt-broker", "meta-broker", "dt-rights", "meta-rights",
-  "dt-deadline", "meta-deadline", "advisory-block", "advisory-label", "meta-advisory",
-  "picker-heading", "picker-legend", "discovery-error", "device-list", "device-empty",
-  "picker-status", "btn-refresh", "spin-refresh", "label-refresh",
-  "keep-awake", "keep-awake-title", "keep-awake-desc", "consent-text", "action-error",
-  "btn-cancel", "spin-cancel", "label-cancel", "btn-deny", "spin-deny", "label-deny",
-  "btn-grant", "spin-grant", "label-grant", "pending-footnote",
-  "view-granting", "granting-heading", "granting-desc", "granting-error",
-  "btn-stop-granting", "spin-stop-granting", "label-stop-granting",
-  "view-active", "active-heading", "countdown-label", "active-countdown", "active-until",
-  "active-device", "dt-active-fp", "active-fp", "dt-active-rights", "active-rights",
-  "dt-active-lease", "active-lease", "dt-active-ka", "active-keep-awake", "active-error",
-  "btn-stop", "spin-stop", "label-stop", "active-foot-p1", "active-foot-p2",
-  "view-ended", "ended-heading", "ended-summary", "ended-detail", "ended-meta",
-  "dt-ended-device", "ended-device", "dt-ended-cause", "ended-cause", "dt-ended-at", "ended-at",
-  "ended-footnote"
-];
 
 function jsonResp(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
@@ -479,12 +438,11 @@ function boot(fetchImpl) {
     addEventListener() {}
   };
   const elements = {};
-  for (const id of IDS) elements[id] = makeElement(id, doc);
-  elements["keep-awake"].parentNode = makeElement("ka-row", doc);
+  for (const id of PAGE_IDS) elements[id] = makeElement(id, doc);
   const timers = [];
   let nid = 1;
   const sandbox = {
-    console, Date, Math, JSON, Error, RegExp, String, Number, Boolean, encodeURIComponent,
+    console, navigator: ZH_NAVIGATOR, Date, Math, JSON, Error, RegExp, String, Number, Boolean, encodeURIComponent,
     AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
     setTimeout(fn, ms) { const id = nid++; timers.push({ id, fn, ms }); return id; },
     clearTimeout() {},
@@ -524,7 +482,7 @@ function boot(fetchImpl) {
     const zhS = h.elements["ended-summary"].textContent;
     zhHeadings.add(zhH);
     zhSummaries.add(zhS);
-    assert(h.elements["step-ended"].className.includes("is-error"), cause + " must mark step-ended as error");
+    assert.strictEqual(h.elements["ended-detail"].textContent, "detail for " + cause);
 
     h.elements["btn-lang-en"].click();
     const enH = h.elements["ended-heading"].textContent;
@@ -533,7 +491,7 @@ function boot(fetchImpl) {
     enSummaries.add(enS);
 
     if (cause === "lend_route_occupied") {
-      assert.strictEqual(zhS, "此邀请已有连接正在处理。若误开，请在误开的授权窗口取消，再用同一条未过期的邀请重试。");
+      assert.strictEqual(zhS, "如果是误开，关掉那边的页面，等一分多钟，再点开同一个链接。");
       for (const s of [zhH, zhS, enH, enS]) {
         assert(!s.includes("繁忙"), "409 copy must not contain 繁忙: " + s);
         assert(!s.toLowerCase().includes("busy"), "409 copy must not contain busy: " + s);

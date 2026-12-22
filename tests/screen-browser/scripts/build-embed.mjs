@@ -113,7 +113,7 @@ function syncOpenPageTokens() {
 
 await buildBundle({
   label: "screenui",
-  entryPoint: "src/consumer.ts",
+  entryPoint: "src/ui/main.ts",
   format: "esm",
   minify: true,
   outDir: path.join(repoRoot, "internal", "screenui", "assets"),

@@ -10,17 +10,19 @@ import {
   WS_RECONNECT_BACKOFF_MS,
   WS_RECONNECT_BUDGET_MS,
   fitScreen,
-  formatLinkState,
   formatRemaining,
   isRetryableWsCloseCode,
   mapKeyboardEvent,
   nextStateFetchRetryDelayMs,
   nextWsReconnectDelayMs,
+  readLink,
   splitUTF8,
   validateHelloTransition,
   wheelToScroll,
 } from "../src/shell.js";
-import { SCREEN_COPY, resolveEndCopy } from "../src/ui/copy.js";
+import { pickLang } from "../src/lang.js";
+import { SCREEN_COPY, endMessage } from "../src/ui/copy.js";
+import { derivePhase, type PhaseInputs } from "../src/ui/model.js";
 
 const key = (k: string, mods: Partial<{ shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }> = {}) => ({
   key: k,
@@ -96,26 +98,28 @@ test("splitUTF8 splits on code point boundaries within the text record limit", (
 });
 
 test("formatRemaining renders lease time left", () => {
-  assert.equal(formatRemaining(0), "expired");
-  assert.equal(formatRemaining(-5), "expired");
-  assert.equal(formatRemaining(Number.NaN), "expired");
+  assert.equal(formatRemaining(0), "0:00");
+  assert.equal(formatRemaining(-5), "0:00");
+  assert.equal(formatRemaining(Number.NaN), "0:00");
   assert.equal(formatRemaining(59.9), "0:59");
   assert.equal(formatRemaining(90), "1:30");
   assert.equal(formatRemaining(3600), "1:00:00");
   assert.equal(formatRemaining(7322), "2:02:02");
 });
 
-test("formatLinkState shows path, epoch, round trip and reconnects, and only closed enums", () => {
-  assert.equal(
-    formatLinkState({ state: "live", path: "relay", epoch: 3, rtt_ms: 112, reconnects: 1, switches: 2 }),
-    "relay · epoch 3 · 112 ms · 1 reconnect · 2 switches",
-  );
-  assert.equal(formatLinkState({ state: "live", path: "direct_lan", epoch: 1, reconnects: 0, switches: 0 }), "direct_lan · epoch 1 · 0 reconnects");
-  assert.equal(formatLinkState({ state: "reconnecting", path: "turn_udp", epoch: 2, reconnects: 0, switches: 0 }), "reconnecting · turn_udp · epoch 2 · 0 reconnects");
+test("readLink keeps only closed enums and positive counters", () => {
+  assert.deepEqual(readLink({ state: "live", path: "relay", epoch: 3, rtt_ms: 112, reconnects: 1, switches: 2 }), {
+    state: "live",
+    path: "relay",
+    rttMs: 112,
+    reconnects: 1,
+    switches: 2,
+  });
+  assert.equal(readLink({ state: "reconnecting", path: "turn_udp", reconnects: 0, switches: 0 })?.state, "reconnecting");
   // Anything outside the closed vocabularies never reaches the page.
-  assert.equal(formatLinkState({ state: "live", path: "203.0.113.7:4433", epoch: 1, reconnects: 0, switches: 0 }), "epoch 1 · 0 reconnects");
-  assert.equal(formatLinkState({ state: "<b>x</b>", path: "relay", reconnects: 0, switches: 0 }), "");
-  assert.equal(formatLinkState(undefined), "");
+  assert.equal(readLink({ state: "live", path: "203.0.113.7:4433", reconnects: 0, switches: 0 })?.path, null);
+  assert.equal(readLink({ state: "<b>x</b>", path: "relay", reconnects: 0, switches: 0 }), null);
+  assert.equal(readLink(undefined), null);
 });
 
 test("nextWsReconnectDelayMs follows [100, 250, 500, 1000, 2000] backoff and stops at the 15s budget", () => {
@@ -216,11 +220,72 @@ test("validateHelloTransition distinguishes same-socket Hellos from reconnected-
   assert.equal(retroEpochReconnect.ok, false);
 });
 
-test("resolveEndCopy maps cleanup_pending to dedicated localized copy instead of fallback", () => {
+test("endMessage maps cleanup_pending to dedicated localized copy instead of fallback", () => {
   for (const lang of ["en", "zh"] as const) {
-    const entry = resolveEndCopy(lang, "cleanup_pending", "slot 192.0.2.10:5555 is parked as cleanup_pending");
+    const entry = endMessage(lang, {
+      by: "host",
+      code: "cleanup_pending",
+      message: "slot 192.0.2.10:5555 is parked as cleanup_pending",
+    });
     assert.notDeepEqual(entry, SCREEN_COPY[lang].ended.fallback, `${lang} cleanup_pending fell back to generic copy`);
     assert.ok(entry.title.length > 0 && entry.detail.length > 0);
     assert.equal(entry.detail.includes("192.0.2.10"), false, `${lang} copy must not echo raw addresses`);
+  }
+});
+
+test("pickLang takes the first language the pages speak and otherwise English", () => {
+  assert.equal(pickLang(["zh-Hant-TW", "en-US"]), "zh");
+  assert.equal(pickLang(["en-GB", "zh-CN"]), "en");
+  assert.equal(pickLang(["fr-FR", "zh-CN"]), "zh");
+  assert.equal(pickLang(["fr-FR"]), "en");
+  assert.equal(pickLang([]), "en");
+  assert.equal(pickLang(undefined), "en");
+});
+
+test("derivePhase folds every flag into exactly one phase", () => {
+  const live: PhaseInputs = {
+    api: "open",
+    stateKnown: true,
+    offerOpen: false,
+    offerSeen: false,
+    connected: true,
+    reconnecting: false,
+    transportClosed: false,
+    hasHello: true,
+    end: null,
+    carrier: { state: "live" },
+  };
+  const noHello: PhaseInputs = { ...live, hasHello: false, carrier: null };
+  const end = { code: "preempted", message: "x" };
+  const cases: Array<[string, PhaseInputs, unknown]> = [
+    ["live", live, { kind: "live" }],
+    ["live before any carrier status", { ...live, carrier: null }, { kind: "live" }],
+    ["connecting", noHello, { kind: "connecting" }],
+    ["waiting", { ...noHello, offerOpen: true, offerSeen: true }, { kind: "waiting" }],
+    ["booting beats waiting", { ...noHello, offerOpen: true, carrier: { state: "booting" } }, { kind: "booting" }],
+    ["switching", { ...live, carrier: { state: "switching" } }, { kind: "switching" }],
+    ["reconnecting on the carrier", { ...live, carrier: { state: "reconnecting" } }, { kind: "reconnecting" }],
+    ["reconnecting on the socket", { ...live, connected: false, reconnecting: true }, { kind: "reconnecting" }],
+    ["a dropped socket beats a switch", { ...live, connected: false, carrier: { state: "switching" } }, { kind: "reconnecting" }],
+    ["returned beats everything", { ...live, api: "released", end, transportClosed: true }, { kind: "ended", reason: { by: "released" } }],
+    ["host end", { ...live, end, transportClosed: true }, { kind: "ended", reason: { by: "host", ...end } }],
+    ["host end beats a gone API", { ...live, end, api: "gone" }, { kind: "ended", reason: { by: "host", ...end } }],
+    ["API gone while live", { ...live, api: "gone" }, { kind: "ended", reason: { by: "disconnected" } }],
+    ["stream closed for good", { ...live, connected: false, transportClosed: true }, { kind: "ended", reason: { by: "disconnected" } }],
+    ["offer gone before a picture", { ...noHello, offerSeen: true, api: "gone" }, { kind: "ended", reason: { by: "waiting" } }],
+    ["stream refused before a picture", { ...noHello, connected: false, transportClosed: true }, { kind: "ended", reason: { by: "disconnected" } }],
+    // The first /api/state answer decides whether a refused stream is a wait or an end.
+    ["stream refused, state unknown", { ...noHello, stateKnown: false, transportClosed: true }, { kind: "connecting" }],
+    ["stream refused, offer still open", { ...noHello, offerOpen: true, transportClosed: true }, { kind: "waiting" }],
+  ];
+  for (const [name, input, want] of cases) assert.deepEqual(derivePhase(input), want, name);
+});
+
+test("a wda_unavailable end reads as a missing picture, not an unsupported device", () => {
+  for (const lang of ["en", "zh"] as const) {
+    const end = (message: string) => endMessage(lang, { by: "host", code: "capability_unsupported", message });
+    assert.deepEqual(end("wda_unavailable(runner_failed)"), SCREEN_COPY[lang].ended.wda_unavailable);
+    assert.deepEqual(end("no screen"), SCREEN_COPY[lang].ended.capability_unsupported);
+    assert.deepEqual(endMessage(lang, { by: "host", code: "toString" }), SCREEN_COPY[lang].ended.fallback);
   }
 });

@@ -3,19 +3,21 @@
   "inputs": {
     "tests/screen-browser/package-lock.json": "fc57bc7c667ef22d4f329a8c4f2001233fbbc7208adc45f9d5cfa0e8cfbf75d8",
     "tests/screen-browser/package.json": "bb7b168567fcec7621bab7668354afe1830245c1828333040bf0befc09caff46",
-    "tests/screen-browser/scripts/build-embed.mjs": "8abef85ead70b68ba916cb36bce66c7dc2add84b319c5957f3df83427329a73c",
-    "tests/screen-browser/src/lend/app.css": "0313520a348b722e3fae0914698bc3b47489719b227d509d9a4b06b42799acd8",
-    "tests/screen-browser/src/lend/app.ts": "65c786356298907e520f77f9a782b9cc6b6a211a3c23d4c0c28407e7719c5fe1",
-    "tests/screen-browser/src/lend/copy.ts": "b864b19141cf07f2b3c0d772b20f73fa8671c2385e5a0fc5156e15feb07650d1",
-    "tests/screen-browser/src/lend/format.ts": "62e096d92742eaa2beb9d5a70459040ddf2a8d5069c6daab785f5ebad16dab90",
-    "tests/screen-browser/src/lend/index.html": "8a14ece077279f61b81a33a9a364fd16b15c0a410a6ba6d2725da566a259527f",
-    "tests/screen-browser/src/lend/types.ts": "112957d5deb9a3e59bfe1f6f47c93b7c8b2e95d358e6ac0c4b01c3255ff54c6c",
-    "tests/screen-browser/src/ui/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
+    "tests/screen-browser/scripts/build-embed.mjs": "beafc0b6953105e0f39d338f17681fa3a426a3c2cbc4701385ac3e80545694f7",
+    "tests/screen-browser/src/lang.ts": "df47eecb4e70d05b66bf57c34c89d9eb4bde020ec802f27c5a4b3a7051e6e9aa",
+    "tests/screen-browser/src/lend/api.ts": "1336e528ad3f02e66c432237bbad36b4202c36e7c204a36f7b0ccdee50551c97",
+    "tests/screen-browser/src/lend/app.css": "a57e5acaa09eb65d7988086477e32336416f0545a7ac3a6217221a6a44441a23",
+    "tests/screen-browser/src/lend/app.ts": "3671b736edc7ae3f3734806fdf0e5e8f26ad510514e4dbf91d13e05066928d30",
+    "tests/screen-browser/src/lend/copy.ts": "ffc9a5971dbe0215002caf043a206b2b43696b7609c635657b1b9bd6dc722074",
+    "tests/screen-browser/src/lend/format.ts": "5f8f28ae4bac9f8ea11663a05c4d1559dd7721704f1e4c47dfd5582f6e7a5561",
+    "tests/screen-browser/src/lend/index.html": "e16c616a86554d3b92b6e382082d714eddc20b40fd34709f28536fdc636bca84",
+    "tests/screen-browser/src/lend/types.ts": "88b37e08b755bf7544356ce6e7cd6d17bf8b36adfcfe1e8bbe4e40267d36eda4",
+    "tests/screen-browser/src/ui/tokens.css": "596c5fcfa9c5fe0a19855bac4409b5094bb6232b46272d869bf01965a028a496"
   },
   "outputs": {
-    "internal/lendui/assets/app.css": "0313520a348b722e3fae0914698bc3b47489719b227d509d9a4b06b42799acd8",
-    "internal/lendui/assets/app.js": "c29479042c9fa403fe002f85e4ae06feb45a1bbe0de0d08514f7c03611823d8e",
-    "internal/lendui/assets/index.html": "8a14ece077279f61b81a33a9a364fd16b15c0a410a6ba6d2725da566a259527f",
-    "internal/lendui/assets/tokens.css": "88ba473b576890d3594a3448e3ffe81a3df03df80e4129f8ca4a1154179b7a7c"
+    "internal/lendui/assets/app.css": "a57e5acaa09eb65d7988086477e32336416f0545a7ac3a6217221a6a44441a23",
+    "internal/lendui/assets/app.js": "241cf3c544eb87522179eb25d6f5e24a4623cd14082425c07d50c62f0558192b",
+    "internal/lendui/assets/index.html": "e16c616a86554d3b92b6e382082d714eddc20b40fd34709f28536fdc636bca84",
+    "internal/lendui/assets/tokens.css": "596c5fcfa9c5fe0a19855bac4409b5094bb6232b46272d869bf01965a028a496"
   }
 }

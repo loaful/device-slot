@@ -942,7 +942,7 @@ test(
       assert.equal(after.streamGenChanges, 1);
       assert.equal(await page.evaluate(() => (window as unknown as { __noReload?: number }).__noReload), 42);
       const connSeen = (await page.evaluate(() => (window as unknown as { __connSeen: string[] }).__connSeen)) as string[];
-      assert.ok(connSeen.includes("Reconnecting…"), `status bar history ${JSON.stringify(connSeen)}`);
+      assert.ok(connSeen.includes("Reconnecting, picture paused"), `status bar history ${JSON.stringify(connSeen)}`);
       assert.equal(await page.locator("#conn-state").textContent(), "Live");
 
       // Input works on the new generation.
@@ -979,9 +979,10 @@ test(
 
       // Status bar: live, rights, device, and no lease bound to a bare socket.
       assert.equal(await page.locator("#conn-state").textContent(), "Live");
-      assert.equal(await page.locator("#rights-badge").textContent(), "interact");
-      assert.match((await page.locator("#device-label").textContent()) ?? "", /320×240/);
-      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "No lease info");
+      assert.equal(await page.locator("#rights-badge").isVisible(), false);
+      assert.equal(await page.locator("#fact-rights").textContent(), "View and control");
+      assert.match((await page.locator("#fact-picture").textContent()) ?? "", /320 × 240 · H\.264/);
+      assert.equal(await page.locator("#countdown-value").textContent(), "");
       assert.equal(await page.locator("#release-btn").isVisible(), false);
       assert.equal(await page.locator("#screen-app").getAttribute("data-orientation"), "landscape");
       assert.equal(await page.locator("#controls").isVisible(), true);
@@ -994,7 +995,7 @@ test(
       await waitUntil("HOME key down+up", () => eventsSince(mark, "key").length >= 2);
       assert.deepEqual(eventsSince(mark, "key").map((e) => [e.action, e.keycode]), [[0, 3], [1, 3]]);
       mark = h.events.length;
-      await page.getByRole("button", { name: /Recents/ }).click();
+      await page.getByRole("button", { name: "Recent apps" }).click();
       await waitUntil("APP_SWITCH key", () => eventsSince(mark, "key").length >= 2);
       assert.deepEqual(eventsSince(mark, "key").map((e) => e.keycode), [187, 187]);
       mark = h.events.length;
@@ -1010,6 +1011,8 @@ test(
 
       // Text box: one UTF-8 text injection.
       mark = h.events.length;
+      assert.equal(await page.locator("#text-form").isVisible(), false);
+      await page.click("#type-btn");
       await page.fill("#text-input", "héllo wörld 你好");
       await page.click("#text-send");
       await waitUntil("text injection", () => eventsSince(mark, "text").length >= 1);
@@ -1024,6 +1027,11 @@ test(
       const chunks = eventsSince(mark, "text").map((e) => e.text!);
       assert.ok(chunks.length >= 2, `expected >= 2 text records, got ${chunks.length}`);
       for (const c of chunks) assert.ok(Buffer.byteLength(c, "utf8") <= 300, `chunk of ${Buffer.byteLength(c, "utf8")} bytes`);
+
+      // Closing the composer hands the keyboard back to the device.
+      await page.press("#text-input", "Escape");
+      assert.equal(await page.locator("#text-form").isVisible(), false);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "screen-mount");
 
       // Clicking the screen focuses it; keys then go to the device.
       const box = (await page.locator("#screen-display").boundingBox())!;
@@ -1104,7 +1112,8 @@ test(
       browser = await chromium.launch({ headless: true });
       const { page, pageErrors } = await openShellPage(browser, ui.info.url);
       assert.equal(await page.locator("#screen-app").getAttribute("data-rights"), "view");
-      assert.equal(await page.locator("#rights-badge").textContent(), "View only");
+      assert.equal(await page.locator("#rights-badge").isVisible(), true);
+      assert.equal(await page.locator("#rights-text").textContent(), "View only");
       assert.equal(await page.locator("#controls").isVisible(), false);
 
       const box = (await page.locator("#screen-display").boundingBox())!;
@@ -1154,30 +1163,41 @@ test(
 
       browser = await chromium.launch({ headless: true });
       const { page, pageErrors } = await openShellPage(browser, url);
-      await page.waitForFunction(() => /^Lease 1:[0-3]\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      await page.waitForFunction(() => /^1:[0-3]\d$/.test(document.getElementById("countdown-value")?.textContent ?? ""));
       // Under two minutes left: the countdown is flagged.
       assert.equal(await page.locator("#countdown.low").count(), 1);
       // The lease's zero-secret link telemetry from /api/state.
-      assert.equal(await page.locator("#link-state").textContent(), "relay · epoch 2 · 112 ms · 1 reconnect");
+      assert.equal(await page.locator("#link-state").textContent(), "112 ms");
       assert.equal(await page.locator("#link-state").isVisible(), true);
+      assert.equal(await page.locator("#fact-path").textContent(), "Through the relay service");
+      assert.equal(await page.locator("#fact-history").textContent(), "reconnected 1×");
       const release = page.locator("#release-btn");
       assert.equal(await release.isVisible(), true);
       assert.equal(await release.isEnabled(), true);
 
-      // Dismissing the confirmation releases nothing.
-      page.once("dialog", (d) => void d.dismiss());
+      // Dismissing the confirmation releases nothing: the button first, then
+      // Escape. Focus opens on the harmless answer.
+      const popover = page.locator("#release-pop");
       await release.click();
+      assert.equal(await popover.isVisible(), true);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "release-cancel");
+      await page.click("#release-cancel");
+      assert.equal(await popover.isVisible(), false);
+      await release.click();
+      await page.keyboard.press("Escape");
+      assert.equal(await popover.isVisible(), false);
       await new Promise((r) => setTimeout(r, 300));
       assert.equal(lines.filter((l) => l === "DS_UI_EVENT=release").length, 0);
 
-      page.once("dialog", (d) => void d.accept());
       await release.click();
+      await page.click("#release-confirm");
       await waitUntil("release call", () => lines.includes("DS_UI_EVENT=release"));
-      await page.waitForFunction(() => document.getElementById("conn-state")?.textContent === "Released");
-      assert.equal(await release.isDisabled(), true);
-      assert.match((await page.locator("#notice").textContent()) ?? "", /Lease released/);
-      assert.equal(await page.locator("#countdown").textContent(), "");
-      assert.equal(await page.locator("#link-state").isVisible(), false);
+      await page.waitForFunction(() => document.getElementById("overlay-title")?.textContent === "Device returned");
+      assert.equal(await popover.isVisible(), false);
+      assert.equal(await release.isVisible(), false);
+      assert.equal(await page.locator("#countdown-value").textContent(), "");
+      assert.equal(await page.locator("#link-state").textContent(), "Details");
+      assert.equal(await page.locator("#controls").isVisible(), false);
       assert.equal(await page.locator("#controls .ctl").first().isDisabled(), true);
       assert.equal(lines.filter((l) => l === "DS_UI_EVENT=release").length, 1);
       assert.deepEqual(pageErrors, []);
@@ -1236,8 +1256,11 @@ test(
       const url = lines.find((l) => l.startsWith("DS_UI_READY="))!.slice("DS_UI_READY=".length);
       browser = await chromium.launch({ headless: true });
       const { page, pageErrors } = await openShellPage(browser, url);
-      const linkText = () => page.locator("#link-state").textContent();
-      await page.waitForFunction(() => (document.getElementById("link-state")?.textContent ?? "").startsWith("reconnecting · direct_lan"));
+      await page.waitForFunction(
+        () =>
+          document.getElementById("link-state")?.textContent === "Paused" &&
+          (document.getElementById("fact-path")?.textContent ?? "").startsWith("Direct, same network"),
+      );
       await new Promise((r) => setTimeout(r, 1_300)); // the initial read's cache expired
       await waitUntil("a local connection", () => conns.length > 0, 10_000);
       status("reconnecting"); // read now: caches the reconnecting link
@@ -1246,12 +1269,12 @@ test(
       status("live"); // read within the cached second: still the old link
       const t0 = Date.now();
       await page.waitForFunction(
-        () => (document.getElementById("link-state")?.textContent ?? "").startsWith("relay · epoch 2"),
+        () => (document.getElementById("fact-path")?.textContent ?? "").startsWith("Through the relay service"),
         undefined,
         { timeout: 4_000 },
       );
       assert.ok(Date.now() - t0 < 4_000, `link updated after ${Date.now() - t0} ms`);
-      assert.equal(await linkText(), "relay · epoch 2 · 112 ms · 1 reconnect");
+      assert.equal(await page.locator("#link-state").textContent(), "112 ms");
       assert.deepEqual(pageErrors, []);
     } finally {
       if (browser) await browser.close();
@@ -1330,7 +1353,7 @@ test(
       await new Promise((r) => setTimeout(r, 300)); // the shell observed the live status
       release();
       await page.waitForFunction(
-        () => (document.getElementById("link-state")?.textContent ?? "").startsWith("relay · epoch 2"),
+        () => (document.getElementById("fact-path")?.textContent ?? "").startsWith("Through the relay service"),
         undefined,
         { timeout: 4_000 },
       );
@@ -1416,7 +1439,7 @@ test(
 
       browser = await chromium.launch({ headless: true });
       const { page } = await openShellPage(browser, url);
-      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      await page.waitForFunction(() => /^\d+:\d\d$/.test(document.getElementById("countdown-value")?.textContent ?? ""));
       assert.equal(await page.locator("#release-btn").isVisible(), true);
 
       // screen ui exits: the stream drops, the page checks the API once,
@@ -1425,7 +1448,7 @@ test(
       ph.kill("SIGTERM");
       await exited;
       await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "ended");
-      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "");
+      await page.waitForFunction(() => document.getElementById("countdown-value")?.textContent === "");
       assert.equal(await page.locator("#release-btn").isVisible(), false);
       let statePolls = 0;
       page.on("request", (req) => {
@@ -1493,7 +1516,7 @@ test(
       });
       const page = await context.newPage();
       await page.goto(url, { waitUntil: "domcontentloaded" });
-      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""), null, {
+      await page.waitForFunction(() => /^\d+:\d\d$/.test(document.getElementById("countdown-value")?.textContent ?? ""), null, {
         timeout: 15_000,
       });
       await page.evaluate(() => {
@@ -1507,13 +1530,13 @@ test(
       const exited = new Promise((r) => ph.once("exit", r));
       ph.kill("SIGTERM");
       await exited;
-      await page.waitForFunction(() => document.getElementById("countdown")?.textContent === "");
+      await page.waitForFunction(() => document.getElementById("countdown-value")?.textContent === "");
       assert.equal(await page.locator("#release-btn").isVisible(), false);
 
       // The stale body now arrives: it must not bring the lease back.
       await page.evaluate(() => (window as unknown as { __releaseStateBody: () => void }).__releaseStateBody());
       await new Promise((r) => setTimeout(r, 500));
-      assert.equal(await page.locator("#countdown").textContent(), "");
+      assert.equal(await page.locator("#countdown-value").textContent(), "");
       assert.equal(await page.locator("#release-btn").isVisible(), false);
     } finally {
       if (browser) await browser.close();
@@ -1848,8 +1871,8 @@ test(
       );
       await page.waitForFunction(
         () =>
-          document.getElementById("conn-state")?.textContent === "Ended" &&
-          document.getElementById("overlay-title")?.textContent === "Session stopped" &&
+          document.getElementById("conn-state")?.textContent === "Device taken back" &&
+          document.getElementById("overlay-title")?.textContent === "Device taken back" &&
           (document.getElementById("screen-status")?.textContent ?? "").includes('"endCode":"preempted"'),
         null,
         { timeout: 5000 },
@@ -2683,7 +2706,7 @@ test(
 
       // 1. Before Hello arrives: renderer is LAZILY unmounted ("pending") and booting status renders.
       await page.waitForFunction(
-        () => (document.getElementById("conn-state")?.textContent ?? "").includes("Booting (migration)"),
+        () => document.getElementById("conn-state")?.textContent === "Starting the device",
         { timeout: 10_000 },
       );
       const preHello = await page.evaluate(() => ({
@@ -3169,7 +3192,7 @@ test(
       await page4.waitForFunction(
         () =>
           document.getElementById("screen-app")?.dataset.phase === "ended" &&
-          document.getElementById("conn-state")?.textContent === "Released" &&
+          document.getElementById("conn-state")?.textContent === "Device returned" &&
           window.__dsScreen?.getState().transportClosed === true &&
           window.__dsScreen?.getState().reconnecting === false,
         null,
@@ -3235,7 +3258,7 @@ test(
 
       await page.goto(url, { waitUntil: "domcontentloaded" });
       await page.waitForFunction(() => document.getElementById("screen-app")?.dataset.phase === "live");
-      await page.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      await page.waitForFunction(() => /^\d+:\d\d$/.test(document.getElementById("countdown-value")?.textContent ?? ""));
 
       const initialToken = await page.evaluate(() => window.sessionStorage.getItem("device-slot-screen-session"));
       assert.ok(initialToken && initialToken.length >= 40, "expected stored session token");
@@ -3309,7 +3332,7 @@ test(
       const originOnly = new URL(url).origin + "/";
       await page2.goto(originOnly, { waitUntil: "domcontentloaded" });
       await waitUntil("3 /api/state attempts (1 initial + 2 retries)", () => page2Attempts.length >= 3, 5_000);
-      await page2.waitForFunction(() => /^Lease \d+:\d\d$/.test(document.getElementById("countdown")?.textContent ?? ""));
+      await page2.waitForFunction(() => /^\d+:\d\d$/.test(document.getElementById("countdown-value")?.textContent ?? ""));
 
       const gap1 = page2Attempts[1]! - page2Attempts[0]!;
       const gap2 = page2Attempts[2]! - page2Attempts[1]!;

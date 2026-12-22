@@ -129,7 +129,7 @@ Common borrow flags:
 
 `borrow` prints one JSON `lend_link` event on stderr with `web_url` (`https://<broker>/slot/open#v=2&...`, where invitation secrets stay in the URL fragment), `direct_url` (`device-slot://lend?v=2&...`), `caller_fingerprint`, and `offer_expires_at`. Send `web_url` and `caller_fingerprint` 1:1 to the device Owner, never in a shared channel.
 
-After the Owner clicks **Grant**:
+After the Owner clicks **Lend** (Grant):
 
 - **Android (`debug` or `info`).** Stdout prints `ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `DEVICE_SLOT_LEASE`, and `DEVICE_SLOT_SCREEN_SOCKET` (for `debug`, `interact`, or `view`). Pass `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` to `adb` in the same state root, and keep `adb logcat` bounded (`adb logcat -d -t 200` or `timeout 15s adb logcat ...`). `adb forward`, `adb reverse`, and DevTools are refused in click-to-lend mode.
 - **iOS (`debug` or `info`).** Stdout prints `DEVICE_SLOT_IOS_SOCKET` (`0600` `ios.sock`, never a raw UDID), `DEVICE_SLOT_LEASE`, and `DEVICE_SLOT_SCREEN_SOCKET` when screen streaming is active. Run remote iOS operations with `device-slot ios`:
@@ -140,13 +140,13 @@ After the Owner clicks **Grant**:
   device-slot ios launch com.example.app --console
   device-slot ios screenshot -o screen.png
   ```
-- **Release.** Click **Release lease** in the preview UI, or run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`.
+- **Release.** Click **Return** in the preview UI, or run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`.
 
 ### 3. Owner approves, monitors, and stops
 
 1. Click the 1:1 `web_url` (or run `device-slot lend accept` in a terminal and paste the link on stdin).
-2. On the local loopback approval page (`127.0.0.1`), compare `caller_fingerprint` against your 1:1 chat, pick a device from the live picker, check the requested rights and deadline, and click **Grant**.
-   - Cancel is the default. Closing or reloading the approval tab never approves, denies, or revokes.
+2. On the local loopback approval page (`127.0.0.1`), compare `caller_fingerprint` against your 1:1 chat, pick a device from the live picker, check the requested rights and deadline, and click **Lend**.
+   - Nothing is lent until you click **Lend**. Closing or reloading the approval tab never approves, denies, or revokes.
    - Shutdown iOS simulators can be selected directly; the host boots them on Grant and shuts them down after the lease ends.
    - Virtual devices (Android emulators and iOS simulators) are guarded by a host-wide exclusive mutex. Only one virtual lease can run at a time, and a remote virtual lease does not run alongside another remote lease (`resource_locked`).
    - When keep-awake is checked, the host runs `/usr/bin/caffeinate -i -t <sec> -w <pid>` for the lend duration only.

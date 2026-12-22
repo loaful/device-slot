@@ -1,10 +1,8 @@
-import type { LendCopy } from "./copy.js";
+import type { Access } from "./copy.js";
 import type {
-  ActiveView,
   CandidateFamilyCounts,
   CloseReport,
   DeviceView,
-  LinkStatus,
   PathAttribution,
   Rights,
   StateSnapshot,
@@ -97,33 +95,17 @@ export function countFamilyTotal(fc?: CandidateFamilyCounts): number {
   return sum;
 }
 
-export function formatPathSummary(
-  pathVal?: string,
-  fallbackVal?: string,
+/** The path in plain words, with the closed-enum reason it fell back for. */
+export function formatPath(
+  names: Record<string, string>,
+  path?: string,
+  fallback?: string,
   attr?: PathAttribution | null,
 ): string {
-  const p = safeEnum(pathVal, VALID_PATHS);
-  let fb = safeEnum(fallbackVal, VALID_FALLBACK_REASONS);
-  if (!fb && attr && typeof attr === "object") {
-    fb = safeEnum(attr.fallback_reason, VALID_FALLBACK_REASONS);
-  }
-  let pairPart = "";
-  if (attr && attr.selected_pair && typeof attr.selected_pair === "object") {
-    const lt = safeEnum(attr.selected_pair.local_type, VALID_CAND_TYPES) || "unknown";
-    const rt = safeEnum(attr.selected_pair.remote_type, VALID_CAND_TYPES) || "unknown";
-    const fam = safeEnum(attr.selected_pair.family, VALID_FAMILIES) || "unknown";
-    if (lt !== "unknown" || rt !== "unknown" || fam !== "unknown") {
-      pairPart = lt + "/" + rt + " (" + fam + ")";
-    }
-  }
-  if (!p && !fb && !pairPart) return "";
-  let out = p || "unknown";
-  if (fb) {
-    out += " (" + fb + ")";
-  } else if (pairPart) {
-    out += " (" + pairPart + ")";
-  }
-  return out;
+  const p = safeEnum(path, VALID_PATHS);
+  const reason =
+    safeEnum(fallback, VALID_FALLBACK_REASONS) || safeEnum(attr?.fallback_reason, VALID_FALLBACK_REASONS);
+  return [p && names[p], reason && `(${reason})`].filter(Boolean).join(" ");
 }
 
 export function formatTimingSummary(
@@ -184,26 +166,6 @@ export function formatAttributionSummary(attr?: PathAttribution | null): string 
   return parts.join(" ");
 }
 
-export function formatLinkSummary(c: LendCopy, link?: LinkStatus | null): string {
-  if (!link || typeof link !== "object") return "";
-  const state = safeEnum(link.state, VALID_LINK_STATES);
-  if (!state) return "";
-  const parts: string[] = [
-    state === "live" ? c.linkLive : state === "reconnecting" ? c.linkReconnecting : c.linkEnded,
-  ];
-  const p = safeEnum(link.path, VALID_PATHS);
-  if (p) parts.push(p);
-  const epoch = safePosInt(link.epoch);
-  if (epoch) parts.push(c.linkEpoch(epoch));
-  const rtt = safePosInt(link.rtt_ms);
-  if (rtt) parts.push(rtt + " ms");
-  const rc = typeof link.reconnects === "number" && link.reconnects >= 0 ? Math.floor(link.reconnects) : 0;
-  const sw = typeof link.switches === "number" && link.switches >= 0 ? Math.floor(link.switches) : 0;
-  parts.push(c.linkReconnects(rc));
-  parts.push(c.linkSwitches(sw));
-  return parts.join(" · ");
-}
-
 export function formatLocalHHMM(unixSec: number): string {
   const d = new Date(unixSec * 1000);
   const hh = String(d.getHours()).padStart(2, "0");
@@ -211,15 +173,7 @@ export function formatLocalHHMM(unixSec: number): string {
   return hh + ":" + mm;
 }
 
-export function formatLocalHHMMSS(unixSec: number): string {
-  const d = new Date(unixSec * 1000);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  return hh + ":" + mm + ":" + ss;
-}
-
-export function formatLocalDateTime(isoStr: string, localSuffix: string): string {
+export function formatLocalDateTime(isoStr: string): string {
   if (!isoStr) return "";
   const ms = Date.parse(isoStr);
   if (Number.isNaN(ms)) return isoStr;
@@ -230,98 +184,68 @@ export function formatLocalDateTime(isoStr: string, localSuffix: string): string
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   const ss = String(d.getSeconds()).padStart(2, "0");
-  return yyyy + "-" + mo + "-" + dd + " " + hh + ":" + mm + ":" + ss + localSuffix;
+  return yyyy + "-" + mo + "-" + dd + " " + hh + ":" + mm + ":" + ss;
 }
 
-export function formatDuration(sec: number): string {
-  const clamped = sec < 0 ? 0 : sec;
-  const h = Math.floor(clamped / 3600);
-  const m = Math.floor((clamped % 3600) / 60);
-  const s = Math.floor(clamped % 60);
-  if (h > 0) {
-    return h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
+export function formatCountdown(sec: number): string {
+  const left = Math.max(0, Math.floor(sec));
+  const h = Math.floor(left / 3600);
+  const m = Math.floor((left % 3600) / 60);
+  const ss = String(left % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+/** adb reports models as `Pixel_9_Pro`. */
+export function deviceName(model?: string, serial?: string): string {
+  return (model || serial || "").replace(/_/g, " ").trim();
+}
+
+export function isVirtual(d: DeviceView): boolean {
+  return d.kind === "emulator" || d.kind === "simulator";
+}
+
+/** What `rights` open on a device of this platform, with or without its screen. */
+export function accessFor(rights: Rights | undefined, ios: boolean, hasScreen: boolean): Access {
+  switch (rights) {
+    case "debug":
+      return { screen: ios && !hasScreen ? "none" : "use", apps: ios ? "ios" : "android", shell: !ios };
+    case "interact":
+      return { screen: ios && !hasScreen ? "none" : "use", apps: "none", shell: false };
+    case "view":
+      return { screen: ios && !hasScreen ? "none" : "watch", apps: "none", shell: false };
+    default:
+      return { screen: "none", apps: "none", shell: false };
   }
-  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
 }
 
-export function isIOSContext(
-  st?: StateSnapshot | null,
-  dev?: DeviceView | ActiveView | null,
-): boolean {
-  if (dev && dev.platform) return dev.platform === "ios";
-  if (st && st.active && st.active.platform) return st.active.platform === "ios";
-  if (st && st.platform_filter === "ios") return true;
-  return false;
+export function needsScreen(st: StateSnapshot): boolean {
+  return Boolean(st.require_screen || st.requested_rights === "view" || st.requested_rights === "interact");
 }
 
-export function formatRightsFull(
-  c: LendCopy,
-  r: Rights | undefined,
-  st?: StateSnapshot | null,
-  dev?: DeviceView | null,
-): string {
-  if (r === "debug") {
-    if (isIOSContext(st, dev)) {
-      return dev && dev.wda_eligibility === "eligible" ? c.rightsDebugIOSScreen : c.rightsDebugIOS;
-    }
-    return c.rightsDebug;
-  }
-  if (r === "interact") return c.rightsInteract;
-  if (r === "view") return c.rightsView;
-  if (r === "info") return c.rightsInfo;
-  return r || "";
+/** What the picker says about a device beyond its system and kind. */
+export type DeviceStatus =
+  | "noScreen"
+  | "screenRequired"
+  | "boots"
+  | "virtualBusy"
+  | "busy"
+  | "unauthorized"
+  | "offline"
+  | "unavailable";
+
+export function deviceStatus(d: DeviceView, screenNeeded: boolean): DeviceStatus[] {
+  if (d.busy) return [d.busy_reason === "virtual_device_exclusive" ? "virtualBusy" : "busy"];
+  if (d.state === "offline") return ["offline"];
+  if (lacksScreen(d) && screenNeeded) return ["screenRequired"];
+  if (!d.ready) return [d.state === "unauthorized" ? "unauthorized" : "unavailable"];
+  const out: DeviceStatus[] = [];
+  if (lacksScreen(d)) out.push("noScreen");
+  if (d.state === "shutdown" && d.requires_boot) out.push("boots");
+  return out;
 }
 
-export function formatRightsShort(
-  c: LendCopy,
-  r: Rights | undefined,
-  st?: StateSnapshot | null,
-  dev?: DeviceView | ActiveView | null,
-): string {
-  if (r === "debug") {
-    if (isIOSContext(st, dev)) {
-      const hasScreen = dev && "wda_eligibility" in dev
-        ? dev.wda_eligibility === "eligible"
-        : Boolean(dev && "wda_status" in dev && dev.wda_status === "ready");
-      return hasScreen ? c.rightsDebugShortIOSScreen : c.rightsDebugShortIOS;
-    }
-    return c.rightsDebugShort;
-  }
-  if (r === "interact") return c.rightsInteractShort;
-  if (r === "view") return c.rightsViewShort;
-  if (r === "info") return c.rightsInfoShort;
-  return r || "";
-}
-
-export function formatConsent(
-  c: LendCopy,
-  r: Rights | undefined,
-  hhmm: string,
-  st?: StateSnapshot | null,
-  dev?: DeviceView | null,
-): string {
-  if (r === "debug") {
-    if (isIOSContext(st, dev)) {
-      return dev && dev.wda_eligibility === "eligible"
-        ? c.consentDebugIOSScreen(hhmm)
-        : c.consentDebugIOSCLI(hhmm);
-    }
-    return c.consentDebug(hhmm);
-  }
-  if (r === "interact") return c.consentInteract(hhmm);
-  if (r === "view") return c.consentView(hhmm);
-  return c.consentInfo(hhmm);
-}
-
-export function formatVirtualDebugNotice(
-  c: LendCopy,
-  dev: DeviceView | null,
-  rights?: Rights,
-): string {
-  if (!dev || rights !== "debug") return "";
-  if (dev.kind === "simulator") return c.virtualDebugNoticeSimulator;
-  if (dev.kind === "emulator") return c.virtualDebugNoticeEmulator;
-  return "";
+export function lacksScreen(d: DeviceView): boolean {
+  return Boolean(d.platform === "ios" && d.wda_eligibility && d.wda_eligibility !== "eligible");
 }
 
 export type DeviceGroupKey =
@@ -345,19 +269,6 @@ export function deviceGroupKey(d: DeviceView): DeviceGroupKey {
   return d.kind === "emulator" ? "android-emulator" : "android-physical";
 }
 
-export function deviceGroupLabel(c: LendCopy, key: DeviceGroupKey): string {
-  switch (key) {
-    case "android-physical":
-      return c.groupAndroidPhysical;
-    case "android-emulator":
-      return c.groupAndroidEmulator;
-    case "ios-physical":
-      return c.groupIOSPhysical;
-    case "ios-simulator":
-      return c.groupIOSSimulator;
-  }
-}
-
 /**
  * Stable-sorts devices into platform/kind groups (Android physical, Android
  * emulator, iOS physical, iOS simulator) while preserving discovery order
@@ -370,16 +281,6 @@ export function groupOrderDevices(devices: DeviceView[]): DeviceView[] {
     .map((x) => x.d);
 }
 
-export function formatFilterChip(c: LendCopy, st: StateSnapshot): string {
-  const parts: string[] = [];
-  if (st.platform_filter === "android") parts.push(c.filterAndroid);
-  else if (st.platform_filter === "ios") parts.push(c.filterIOS);
-  if (st.kind_filter === "physical") parts.push(c.filterPhysical);
-  else if (st.kind_filter === "simulator") parts.push(c.filterSimulator);
-  if (st.require_screen) parts.push(c.filterScreenRequired);
-  return parts.length > 0 ? parts.join(" · ") : c.filterAllDevices;
-}
-
 export function hasRestrictiveFilter(st: StateSnapshot): boolean {
   return Boolean(
     (st.platform_filter && st.platform_filter !== "all") ||
@@ -388,28 +289,3 @@ export function hasRestrictiveFilter(st: StateSnapshot): boolean {
   );
 }
 
-export function activeCapabilityChips(
-  c: LendCopy,
-  rights: Rights,
-  act: ActiveView,
-  st: StateSnapshot,
-): string[] {
-  const isIOS = isIOSContext(st, act);
-  if (isIOS) {
-    const wdaReady = act.wda_status === "ready";
-    if (rights === "debug") {
-      return wdaReady ? [c.capIOSCLI, c.capLiveScreen, c.capTouch] : [c.capIOSCLI];
-    }
-    if (rights === "interact") {
-      return wdaReady ? [c.capLiveScreen, c.capTouch] : [];
-    }
-    if (rights === "view") {
-      return wdaReady ? [c.capLiveScreen, c.capViewOnly] : [];
-    }
-    return [c.capInfoOnly];
-  }
-  if (rights === "debug") return [c.capADB, c.capLiveScreen, c.capTouch];
-  if (rights === "interact") return [c.capLiveScreen, c.capTouch];
-  if (rights === "view") return [c.capLiveScreen, c.capViewOnly];
-  return [c.capInfoOnly];
-}

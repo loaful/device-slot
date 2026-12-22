@@ -8,6 +8,7 @@ import readline from "node:readline";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright";
+import { SCREEN_COPY } from "../src/ui/copy.js";
 import {
   FlagVideoConfig,
   FlagVideoKeyFrame,
@@ -135,13 +136,15 @@ async function installPass3Observers(page: Page): Promise<Observers> {
           PerformanceEntry & {
             value: number;
             hadRecentInput: boolean;
-            sources?: Array<{ node?: Element | null }>;
+            sources?: Array<{ node?: Element | null; previousRect: DOMRectReadOnly; currentRect: DOMRectReadOnly }>;
           }
         >) {
           const sources = (entry.sources ?? []).map((s) => {
             const n = s.node as (Element & { nodeName?: string }) | null;
-            if (!n) return "(detached)";
-            return n.id ? `#${n.id}` : (n.tagName ?? n.nodeName ?? "?").toLowerCase();
+            const name = !n ? "(detached)" : n.id ? `#${n.id}` : (n.tagName ?? n.nodeName ?? "?").toLowerCase();
+            const box = (r: DOMRectReadOnly) => [r.x, r.y, r.width, r.height].map(Math.round).join(",");
+            const parent = n && !n.id && n.parentElement?.id ? ` in #${n.parentElement.id}` : "";
+            return `${name}${parent} ${box(s.previousRect)} -> ${box(s.currentRect)}`;
           });
           w.__dsShifts!.push({
             value: entry.value,
@@ -331,7 +334,7 @@ after(async () => {
 });
 
 test(
-  "Pass 3 screenui: CLS === 0 and #stage rect delta === 0 across pending -> booting -> live -> switching -> reconnecting (0.78) -> live -> view-only -> ended, plus idempotent Release",
+  "Pass 3 screenui: CLS === 0 and #stage rect delta === 0 across pending -> booting -> live -> switching -> reconnecting (held picture) -> live -> view-only -> ended, plus idempotent Release",
   { timeout: 60_000 },
   async () => {
     assert.ok(browser);
@@ -386,11 +389,8 @@ test(
       await page.waitForSelector('#stage-overlay[data-overlay="waiting"]');
       // Waiting state exposes one-click copy of lend link (strictly in memory; zero <a href> or storage leak).
       assert.equal(await page.locator("#btn-copy-lend-link").isVisible(), true, "waiting overlay must show #btn-copy-lend-link");
-      assert.equal(
-        await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
-        "none",
-        "waiting overlay must hide spinner in favor of static icon",
-      );
+      assert.equal(await page.locator("#overlay-spinner").count(), 0, "waiting on a person is not loading");
+      assert.equal(await page.locator("#fingerprint").getAttribute("aria-label"), "8f3c91a4b20e7d55");
       await page.evaluate(() => {
         const w = window as unknown as { __dsCopied?: string[] };
         w.__dsCopied = [];
@@ -405,7 +405,7 @@ test(
         });
       });
       await page.click("#btn-copy-lend-link");
-      await page.waitForFunction(() => document.getElementById("copy-lend-label")?.textContent === "Link copied");
+      await page.waitForFunction(() => document.getElementById("btn-copy-lend-link")?.textContent === "Copied");
       const copiedLend = await page.evaluate(() => ({
         copied: (window as unknown as { __dsCopied?: string[] }).__dsCopied ?? [],
         anchors: Array.from(document.querySelectorAll("a[href]")).map((a) => a.getAttribute("href")),
@@ -424,10 +424,10 @@ test(
 
       const client = await sock.waitClient();
 
-      // 1. Booting overlay (with phase "migration")
+      // 1. Booting overlay (the raw boot phase never reaches the page)
       client.write(encodeStatusRecord({ state: "booting", boot_phase: "migration" }));
       await page.waitForSelector('#stage-overlay[data-overlay="booting"]');
-      assert.match((await page.locator("#overlay-detail").textContent()) ?? "", /migration/);
+      assert.equal(await page.locator("#overlay-title").textContent(), "Starting the device");
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "booting");
       await maybeShot(page, "screenui-booting.png");
 
@@ -480,13 +480,14 @@ test(
       await page.waitForSelector('#stage-overlay[data-overlay="switching"]');
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "switching");
 
-      // 4. Reconnecting overlay — must keep last frame on screen dimmed to opacity 0.78!
+      // 4. Reconnecting: the last frame stays, and reads as held rather than live.
       client.write(encodeStatusRecord({ state: "reconnecting", reason: "lane_lost" }));
       await page.waitForSelector('#stage-overlay[data-overlay="reconnecting"]');
       await page.waitForFunction(() => {
-        const op = Number.parseFloat(getComputedStyle(document.getElementById("screen-mount")!).opacity);
-        return Math.abs(op - 0.78) < 0.02;
+        const st = getComputedStyle(document.getElementById("screen-mount")!);
+        return st.opacity === "0.45" && st.filter === "grayscale(1)";
       });
+      assert.equal(await page.locator("#screen-display").isVisible(), true);
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "reconnecting");
       await maybeShot(page, "screenui-reconnecting.png");
 
@@ -498,7 +499,7 @@ test(
       );
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "recovered live");
 
-      // 6. View-only chrome swap inside #rail — zero stage box change!
+      // 6. View-only: the keys leave, the badge says why, and the stage stays put.
       client.write(
         encodeHelloRecord({
           protocol: WIRE_PROTOCOL,
@@ -516,10 +517,9 @@ test(
       );
       await page.waitForSelector('#screen-app[data-rights="view"]');
       assert.equal(await page.locator("#controls").isVisible(), false);
-      assert.equal(await page.locator("#view-only-panel").isVisible(), true);
-      assert.equal(await page.locator("#insp-device").textContent(), "Pixel 9 Pro");
-      assert.match((await page.locator("#insp-resolution").textContent()) ?? "", /320×240/);
-      assert.match((await page.locator("#insp-codec").textContent()) ?? "", /H\.264/);
+      assert.equal(await page.locator("#rights-text").textContent(), "View only");
+      assert.equal(await page.locator("#device-label").textContent(), "Pixel 9 Pro");
+      assert.equal(await page.locator("#fact-picture").textContent(), "320 × 240 · H.264");
       assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "view-only");
       await maybeShot(page, "screenui-view-only.png");
 
@@ -533,46 +533,48 @@ test(
         detailMatchEN: RegExp;
         titleZH: string;
         detailMatchZH: RegExp;
+        wda?: boolean;
       }> = [
         {
           code: "preempted",
           message: "access revoked",
-          titleEN: "Session stopped",
-          detailMatchEN: /revoked or replaced/,
-          titleZH: "会话已停止",
-          detailMatchZH: /撤销.*接管/,
+          titleEN: "Device taken back",
+          detailMatchEN: /owner took it back/,
+          titleZH: "设备已被收回",
+          detailMatchZH: /主人收回.*接管/,
         },
         {
           code: "lease_expired",
           message: "lease expired",
-          titleEN: "Lease expired",
-          detailMatchEN: /lease duration ended/i,
-          titleZH: "租约已到期",
-          detailMatchZH: /借用时长/,
+          titleEN: "Time is up",
+          detailMatchEN: /borrow again/i,
+          titleZH: "借用时间到了",
+          detailMatchZH: /重新发起/,
         },
         {
           code: "slot_offline",
           message: "device disconnected",
           titleEN: "Device disconnected",
-          detailMatchEN: /offline|stopped/i,
-          titleZH: "设备已断开连接",
-          detailMatchZH: /离线|中断/,
+          detailMatchEN: /plugged in/i,
+          titleZH: "设备断开了连接",
+          detailMatchZH: /连着电脑/,
         },
         {
           code: "screen_budget_exhausted",
           message: "budget reached",
-          titleEN: "Stream limit reached",
-          detailMatchEN: /may stay active/i,
-          titleZH: "画面传输已达上限",
-          detailMatchZH: /可能仍保持在线/,
+          titleEN: "Picture data used up",
+          detailMatchEN: /may still work/i,
+          titleZH: "画面流量用完了",
+          detailMatchZH: /可能仍然可用/,
         },
         {
           code: "capability_unsupported",
           message: "wda_unavailable(runner_failed)",
-          titleEN: "Screen stream unavailable",
-          detailMatchEN: /may still be active/i,
-          titleZH: "屏幕画面不可用",
-          detailMatchZH: /可能仍保持在线/,
+          wda: true,
+          titleEN: "No picture right now",
+          detailMatchEN: /may still work/i,
+          titleZH: "暂时看不到画面",
+          detailMatchZH: /可能仍然可用/,
         },
       ];
       for (const ec of realEndCases) {
@@ -583,15 +585,13 @@ test(
           { timeout: 5000 },
         );
         assert.equal(await page.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
-        assert.equal(await page.locator("#conn-state").textContent(), "Ended");
+        assert.equal(await page.locator("#conn-state").textContent(), ec.titleEN);
         assert.equal(await page.locator("#overlay-title").textContent(), ec.titleEN, `EN title for ${ec.code}`);
         assert.match((await page.locator("#overlay-detail").textContent()) ?? "", ec.detailMatchEN, `EN detail for ${ec.code}`);
-        assert.equal(
-          await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
-          "none",
-          "ended overlay must hide spinner rather than showing a frozen ring",
-        );
-        assert.equal(await page.locator("#overlay-icon-ended").isVisible(), true, "ended overlay must show static error icon");
+        assert.equal(await page.locator("#overlay-spinner").count(), 0, "an ended session is not loading");
+        // Every end code reads in both languages, and the raw code stays in the details.
+        assert.equal(SCREEN_COPY.zh.ended[ec.wda ? "wda_unavailable" : ec.code]!.title, ec.titleZH);
+        assert.match(SCREEN_COPY.zh.ended[ec.wda ? "wda_unavailable" : ec.code]!.detail, ec.detailMatchZH);
         assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), `ended ${ec.code}`);
       }
       await maybeShot(page, "screenui-ended.png");
@@ -605,13 +605,16 @@ test(
       );
 
       // Verify bilingual ZH/EN switch on screenui ended & view-only states (and restore EN for subsequent checks).
+      await page.click("#details-btn");
       await page.click("#lang-zh");
-      assert.equal(await page.locator("#conn-state").textContent(), "已结束");
-      assert.equal(await page.locator("#overlay-title").textContent(), "屏幕画面不可用");
-      assert.match((await page.locator("#overlay-detail").textContent()) ?? "", /可能仍保持在线/);
-      assert.equal(await page.locator("#view-only-badge").textContent(), "仅查看");
+      assert.equal(await page.locator("#conn-state").textContent(), "暂时看不到画面");
+      assert.equal(await page.locator("#overlay-title").textContent(), "暂时看不到画面");
+      assert.match((await page.locator("#overlay-detail").textContent()) ?? "", /可能仍然可用/);
+      assert.equal(await page.locator("#rights-text").textContent(), "仅观看");
+      assert.equal(await page.evaluate(() => document.documentElement.lang), "zh-CN");
       await page.click("#lang-en");
-      assert.equal(await page.locator("#conn-state").textContent(), "Ended");
+      assert.equal(await page.locator("#conn-state").textContent(), "No picture right now");
+      await page.keyboard.press("Escape");
 
       // S3-1 & S3-4 regression:
       // (1) At 320x568 coarse pointer, delaying initial pending /api/state by 700ms AND letting Copy lend link's
@@ -685,9 +688,9 @@ test(
 
           // Click Copy lend link and wait past the natural 2.2s confirmation reset (outside 500ms hadRecentInput).
           await waitPage.click("#btn-copy-lend-link");
-          await waitPage.waitForFunction(() => document.getElementById("copy-lend-label")?.textContent === "Link copied");
+          await waitPage.waitForFunction(() => document.getElementById("btn-copy-lend-link")?.textContent === "Copied");
           await waitPage.waitForFunction(
-            () => document.getElementById("copy-lend-label")?.textContent === "Copy lend link",
+            () => document.getElementById("btn-copy-lend-link")?.textContent === "Copy link",
             null,
             { timeout: 5000 },
           );
@@ -705,13 +708,8 @@ test(
           waitClient.destroy();
           await waitPage.waitForSelector('#screen-app[data-phase="ended"]', { timeout: 5000 });
           assert.equal(await waitPage.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
-          assert.equal(await waitPage.locator("#conn-state").textContent(), "Ended");
-          assert.equal(await waitPage.locator("#overlay-title").textContent(), "Session ended");
-          assert.equal(
-            await waitPage.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
-            "none",
-            "S3-4: waiting session termination before Hello must hide spinner",
-          );
+          assert.equal(await waitPage.locator("#overlay-title").textContent(), "The loan never started");
+          assert.equal(await waitPage.locator("#overlay-spinner").count(), 0);
           await waitPage.unrouteAll({ behavior: "ignoreErrors" });
           assert.deepEqual(waitObs.pageErrors, [], "S3-4: unexpected pageerror");
           const waitCSP = await waitPage.evaluate(
@@ -787,7 +785,7 @@ test(
           );
           // Clicking #btn-copy-lend-link must succeed (not clipped unreachable below #stage).
           await zPage.locator("#btn-copy-lend-link").click({ timeout: 3000 });
-          await zPage.waitForFunction(() => document.getElementById("copy-lend-label")?.textContent === "Link copied");
+          await zPage.waitForFunction(() => document.getElementById("btn-copy-lend-link")?.textContent === "Copied");
           await zPage.unrouteAll({ behavior: "ignoreErrors" });
           await assertClean(zPage, zObs, "screenui S3-1 320x568@200% waiting zoom");
         } finally {
@@ -836,12 +834,8 @@ test(
           await wsPage.goto(failWSUI.ready, { waitUntil: "domcontentloaded" });
           await wsPage.waitForSelector('#screen-app[data-phase="ended"]', { timeout: 5000 });
           assert.equal(await wsPage.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
-          assert.equal(await wsPage.locator("#overlay-title").textContent(), "Stream disconnected");
-          assert.equal(
-            await wsPage.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
-            "none",
-            "S3-4b: initial WS handshake failure must hide spinner",
-          );
+          assert.equal(await wsPage.locator("#overlay-title").textContent(), "Picture disconnected");
+          assert.equal(await wsPage.locator("#overlay-spinner").count(), 0);
           await wsPage.unrouteAll({ behavior: "ignoreErrors" });
           assert.deepEqual(wsObs.pageErrors, [], "S3-4b: unexpected pageerror");
         } finally {
@@ -859,26 +853,21 @@ test(
         const fatalObs = await installPass3Observers(fatalPage);
         await fatalPage.goto(new URL(uiProc.ready).origin + "/", { waitUntil: "domcontentloaded" });
         await fatalPage.waitForSelector('#screen-app[data-phase="ended"]');
-        assert.equal(await fatalPage.locator("#conn-state").textContent(), "Unavailable");
         assert.equal(await fatalPage.locator("#stage-overlay").getAttribute("data-overlay"), "ended");
-        assert.equal(await fatalPage.locator("#overlay-title").textContent(), "Link already used");
-        assert.equal(
-          await fatalPage.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).display),
-          "none",
-          "fatal state must stop and hide Connecting spinner",
-        );
-        assert.equal(await fatalPage.locator("#overlay-icon-ended").isVisible(), true);
+        assert.equal(await fatalPage.locator("#overlay-title").textContent(), "This link was already used");
+        assert.equal(await fatalPage.locator("#overlay-spinner").count(), 0);
+        assert.equal(await fatalPage.locator("#release-btn").isVisible(), false);
+        assert.equal(await fatalPage.locator("#controls").isVisible(), false);
         assert.ok(((await fatalPage.locator("#screen-status").textContent()) ?? "").includes("already used"));
+        await fatalPage.click("#details-btn");
         await fatalPage.click("#lang-zh");
-        assert.equal(await fatalPage.locator("#conn-state").textContent(), "不可用");
-        assert.equal(await fatalPage.locator("#overlay-title").textContent(), "会话链接已失效");
+        assert.equal(await fatalPage.locator("#overlay-title").textContent(), "这个链接已经用过了");
         await assertClean(fatalPage, fatalObs, "screenui showFatal state");
       } finally {
         await fatalCtx.close();
       }
 
       // Verify rapid double-click on Release is strictly idempotent (<= 1 POST /api/release).
-      page.on("dialog", (d) => void d.accept());
       const uiProcRel = await startTestProc(
         screenPageBin,
         "TestScreenUIPageHarness",
@@ -892,7 +881,6 @@ test(
       try {
         const relPage = await ctx.newPage();
         const relObs = await installPass3Observers(relPage);
-        relPage.on("dialog", (d) => void d.accept());
         releasePosts = 0;
         await relPage.route("**/api/release", async (route) => {
           releasePosts++;
@@ -901,13 +889,14 @@ test(
         });
         await relPage.goto(uiProcRel.ready, { waitUntil: "domcontentloaded" });
         await relPage.waitForSelector("#release-btn:not([hidden])");
+        await relPage.click("#release-btn");
         await relPage.evaluate(() => {
-          const btn = document.getElementById("release-btn") as HTMLButtonElement;
+          const btn = document.getElementById("release-confirm") as HTMLButtonElement;
           btn.click();
           btn.click();
           btn.click();
         });
-        await relPage.waitForFunction(() => document.getElementById("release-label")?.textContent === "Released");
+        await relPage.waitForFunction(() => document.getElementById("overlay-title")?.textContent === "Device returned");
         assert.equal(releasePosts, 1, `expected exactly 1 POST /api/release on rapid triple-click, got ${releasePosts}`);
         await assertClean(relPage, relObs, "screenui release idempotency");
         await relPage.close();
@@ -917,7 +906,14 @@ test(
 
       // Verify prefers-reduced-motion disables overlay spinner animation.
       await page.emulateMedia({ reducedMotion: "reduce" });
-      const animName = await page.evaluate(() => getComputedStyle(document.getElementById("overlay-spinner")!).animationName);
+      const animName = await page.evaluate(() => {
+        const probe = document.createElement("span");
+        probe.id = "overlay-spinner";
+        document.body.append(probe);
+        const name = getComputedStyle(probe).animationName;
+        probe.remove();
+        return name;
+      });
       assert.equal(animName, "none", `expected overlay-spinner animationName=none under reduced motion, got ${animName}`);
 
       await assertClean(page, obs, "screenui pass3");
@@ -993,7 +989,7 @@ test(
       assert.equal(await page.locator('button[data-keycode="25"]').isVisible(), true, "iOS Vol- must be visible");
       assert.equal(await page.locator('button[data-keycode="24"]').isVisible(), true, "iOS Vol+ must be visible");
       assert.equal(await page.locator('button[data-keycode="26"]').isVisible(), true, "iOS Lock must be visible");
-      assert.equal(await page.locator("#power-key-label").textContent(), "Lock");
+      assert.equal(await page.locator('button[data-keycode="26"]').getAttribute("aria-label"), "Lock");
 
       // Clicking Lock sends op:"lock".
       await page.click('button[data-keycode="26"]');
@@ -1018,21 +1014,22 @@ test(
         `iOS Escape emitted unsupported Android key record: ${JSON.stringify(sock.inputs.slice(beforeEscCount).map((i) => i.op))}`,
       );
 
-      // iOS text drawer starts collapsed ("Keyboard", never duplicate "Send text"), expands without shifting #stage, and sends text!
+      // The composer starts closed, opens without shifting #stage, and sends text.
       const baseStage = (await page.locator("#stage").boundingBox())!;
-      assert.equal(await page.locator("#text-drawer-toggle").isVisible(), true);
-      assert.equal(await page.locator("#text-drawer-label").textContent(), "Keyboard");
+      assert.equal(await page.locator("#type-btn").getAttribute("aria-expanded"), "false");
       assert.equal(await page.locator("#text-form").isVisible(), false);
       await resetCLS(page);
 
-      await page.click("#text-drawer-toggle");
-      assert.equal(await page.locator("#text-drawer-label").textContent(), "Hide keyboard");
+      await page.click("#type-btn");
+      assert.equal(await page.locator("#type-btn").getAttribute("aria-expanded"), "true");
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "text-input");
       assert.equal(await page.locator("#text-form").isVisible(), true);
-      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "iOS text drawer open");
-      await page.fill("#text-input", "ios hello");
-      await page.click("#text-send");
+      assertStageDeltaZero(baseStage, await page.locator("#stage").boundingBox(), "composer open");
+      // A pasted line break becomes a space, and Enter sends.
+      await page.fill("#text-input", "ios\nhello");
+      await page.press("#text-input", "Enter");
       await page.waitForTimeout(50);
-      assert.ok(sock.inputs.some((i) => i.op === "text" && i.text === "ios hello"), "expected text submit via iOS drawer");
+      assert.ok(sock.inputs.some((i) => i.op === "text" && i.text === "ios hello"), "expected text submit via the composer");
       await maybeShot(page, "screenui-ios-mjpeg-drawer.png");
 
       // Verify zero horizontal overflow with the 96-char unbroken device name.
@@ -1241,35 +1238,31 @@ test(
           }),
         );
         await page.waitForSelector('#screen-app[data-platform="ios"][data-rights="interact"]');
-        if (await page.locator("#text-form").isVisible()) {
-          await page.click("#text-drawer-toggle");
-        }
-        await page.evaluate(() => {
-          const d = document.getElementById("diagnostics") as HTMLDetailsElement | null;
-          if (d) d.open = false;
-        });
+        if (await page.locator("#text-form").isVisible()) await page.click("#text-close");
         await resetCLS(page);
         const mobileStageBase = (await page.locator("#stage").boundingBox())!;
         assert.ok(mobileStageBase && mobileStageBase.width >= 240 && mobileStageBase.height >= 200);
 
-        // 1. Open and close iOS text drawer.
-        await page.click("#text-drawer-toggle");
+        // 1. Open and close the composer.
+        await page.click("#type-btn");
         assert.equal(await page.locator("#text-form").isVisible(), true);
-        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} iOS drawer open`);
-        await page.click("#text-drawer-toggle");
-        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} iOS drawer close`);
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} composer open`);
+        await page.click("#text-close");
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} composer close`);
 
-        // 2. Open Diagnostics and toggle optional link telemetry.
-        await page.click("#diagnostics summary");
-        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics open`);
+        // 2. Open the details and toggle optional link telemetry.
+        await page.click("#details-btn");
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} details open`);
         mobileLinkState = { state: "live", path: "relay", epoch: 3, rtt_ms: 88 };
-        await page.waitForFunction(() => (document.getElementById("diag-link")?.textContent ?? "").includes("relay"), { timeout: 5000 });
-        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics link populated`);
+        await page.waitForFunction(() => (document.getElementById("fact-path")?.textContent ?? "").includes("relay"), { timeout: 5000 });
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} link facts shown`);
         mobileLinkState = null;
-        await page.waitForFunction(() => (document.getElementById("diag-link")?.textContent ?? "") === "", { timeout: 5000 });
-        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} diagnostics link cleared`);
+        await page.waitForFunction(() => document.getElementById("fact-rtt")?.textContent === "None yet", { timeout: 5000 });
+        assertStageDeltaZero(mobileStageBase, await page.locator("#stage").boundingBox(), `${vp.width}x${vp.height} link facts cleared`);
 
-        // 3. Swap live -> view-only (replaces #controls with #view-only-panel).
+        await page.keyboard.press("Escape");
+
+        // 3. Swap live -> view-only: the keys leave.
         client.write(
           encodeHelloRecord({
             protocol: WIRE_PROTOCOL,
@@ -1324,10 +1317,15 @@ test(
           body: JSON.stringify({ now_unix: Math.floor(Date.now() / 1000), released: true }),
         });
       });
-      page.on("dialog", (d) => void d.accept());
+      // By keyboard: Enter opens the confirmation on "Keep using", Tab reaches "Return".
       await page.locator("#release-btn").focus();
       await page.keyboard.press("Enter");
-      await page.waitForFunction(() => document.getElementById("release-label")?.textContent === "Released", { timeout: 5000 });
+      await page.keyboard.press("Tab");
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "release-confirm");
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.getElementById("overlay-title")?.textContent === "Device returned", null, {
+        timeout: 5000,
+      });
       assert.equal(zoomReleasePosts, 1, `expected keyboard Enter on #release-btn at 320px@200% zoom to POST /api/release once, got ${zoomReleasePosts}`);
 
       await assertClean(page, obs, "screenui iOS MJPEG");
@@ -1340,7 +1338,7 @@ test(
 );
 
 test(
-  "Pass 3 lendui: CLS === 0 across scripted states, break-ui (24 devices + 96-char name + all badges), rapid double-click Grant/Stop idempotency, 320px@200% zoom, reduced motion",
+  "Pass 3 lendui: CLS === 0 across scripted states, break-ui (24 devices + 96-char name + every status), rapid double-click Grant/Stop idempotency, 320px@200% zoom, reduced motion",
   { timeout: 90_000 },
   async () => {
     assert.ok(browser);
@@ -1376,13 +1374,10 @@ test(
       });
       await resetCLS(page);
 
-      // S3-2: Switching between physical phone and emulator (virtual-device notice) must NOT shift
-      // #btn-grant at desktop 1440x900 OR mobile 390x844 and 320x568!
-      const docGrantY = () =>
-        page.evaluate(() => {
-          const r = document.getElementById("btn-grant")!.getBoundingClientRect();
-          return r.y + window.scrollY;
-        });
+      // S3-2: Switching between physical phone and emulator (virtual-device notice) must NOT move
+      // anything at desktop 1440x900 OR mobile 390x844 and 320x568!
+      // The dock may be pinned to the window, so the sheet's own height is what tells.
+      const sheetHeight = () => page.evaluate(() => document.getElementById("view-pending")!.offsetHeight);
       for (const vp of [
         { width: 390, height: 844 },
         { width: 320, height: 568 },
@@ -1391,13 +1386,13 @@ test(
         await page.setViewportSize(vp);
         await resetCLS(page);
         await page.click("#device-list input[value='R3CT100001']");
-        const grantPhysY = await docGrantY();
+        const physical = await sheetHeight();
         await page.click("#device-list input[value='emulator-5554']");
-        const grantEmuY = await docGrantY();
+        const virtual = await sheetHeight();
         assert.equal(
-          Math.round(grantEmuY),
-          Math.round(grantPhysY),
-          `S3-2: #btn-grant shifted on virtual emulator notice at ${vp.width}x${vp.height} (${grantEmuY} vs ${grantPhysY})`,
+          virtual,
+          physical,
+          `S3-2: the sheet changed height on the virtual device notice at ${vp.width}x${vp.height}`,
         );
         const vpCLS = await readCLS(page, false);
         assert.equal(
@@ -1446,12 +1441,12 @@ test(
       // S2-1 & S2-2 regression: delayed (>1s, outside hadRecentInput window) active iOS link+WDA
       // degradation at 320x568 (ZH & EN) and 390x844 (EN) — covering BOTH omitted-initial-WDA arrival
       // and already-visible ready->degraded — MUST record CLS === 0 with #btn-stop fixed, AND EN
-      // granting-panel painted text Range bounds ("Caller key fingerprint (C)") MUST NOT overlap its dd value!
+      // the granting sheet MUST name the device it is lending.
       for (const scenario of [
-        { vp: { width: 320, height: 568 }, lang: "zh" as const, omitInitialWDA: false, checkGrantingOverlap: false },
-        { vp: { width: 320, height: 568 }, lang: "en" as const, omitInitialWDA: false, checkGrantingOverlap: false },
-        { vp: { width: 390, height: 844 }, lang: "en" as const, omitInitialWDA: true, checkGrantingOverlap: false },
-        { vp: { width: 1440, height: 900 }, lang: "en" as const, omitInitialWDA: true, checkGrantingOverlap: true },
+        { vp: { width: 320, height: 568 }, lang: "zh" as const, omitInitialWDA: false, checkGranting: false },
+        { vp: { width: 320, height: 568 }, lang: "en" as const, omitInitialWDA: false, checkGranting: false },
+        { vp: { width: 390, height: 844 }, lang: "en" as const, omitInitialWDA: true, checkGranting: false },
+        { vp: { width: 1440, height: 900 }, lang: "en" as const, omitInitialWDA: true, checkGranting: true },
       ]) {
         const iosProc = await startTestProc(
           lendHarnessBin,
@@ -1463,12 +1458,12 @@ test(
           "DS_LEND_READY=",
         );
         try {
-          const iosCtx = await browser.newContext({ viewport: scenario.vp });
+          const iosCtx = await browser.newContext({ viewport: scenario.vp, locale: scenario.lang === "en" ? "en-US" : "zh-CN" });
           const iosPage = await iosCtx.newPage();
           const iosObs = await installPass3Observers(iosPage);
           let delayedReconnectingCount = 0;
           let omittedInitialWDA = false;
-          let holdGrantingState = scenario.checkGrantingOverlap;
+          let holdGrantingState = scenario.checkGranting;
           let releaseGrantingState!: () => void;
           const grantingGate = new Promise<void>((resolve) => {
             releaseGrantingState = resolve;
@@ -1537,32 +1532,14 @@ test(
 
             await iosPage.goto(iosProc.ready, { waitUntil: "domcontentloaded" });
             await iosPage.waitForSelector("#view-pending:not([hidden])");
-            if (scenario.lang === "en") {
-              await iosPage.click("#btn-lang-en");
-            }
+            assert.equal(await iosPage.evaluate(() => document.documentElement.lang), scenario.lang === "en" ? "en" : "zh-CN");
             await iosPage.click("#device-list input[value='589C0CBE-9DBE-4537-8961-C899FAAAF66C']");
             await iosPage.click("#btn-grant");
 
-            if (scenario.checkGrantingOverlap) {
+            if (scenario.checkGranting) {
               await iosPage.waitForSelector("#view-granting:not([hidden])");
-              await iosPage.waitForSelector("#granting-meta:not([hidden])");
-              // Compare painted text Range rectangles (not grid-track element boxes) so overflow into dd is caught.
-              const overlap = await iosPage.evaluate(() => {
-                const textRect = (el: HTMLElement) => {
-                  const range = document.createRange();
-                  range.selectNodeContents(el);
-                  return range.getBoundingClientRect();
-                };
-                const r1 = textRect(document.getElementById("dt-granting-fp")!);
-                const r2 = textRect(document.getElementById("granting-fp")!);
-                const horizOverlap = Math.min(r1.right, r2.right) - Math.max(r1.left, r2.left);
-                const vertOverlap = Math.min(r1.bottom, r2.bottom) - Math.max(r1.top, r2.top);
-                return { dtRight: r1.right, ddLeft: r2.left, horizOverlap, vertOverlap };
-              });
-              assert.ok(
-                overlap.horizOverlap <= 0.5 || overlap.vertOverlap <= 0.5,
-                `S2-2: EN #dt-granting-fp text Range overlaps #granting-fp at 1440x900: ${JSON.stringify(overlap)}`,
-              );
+              assert.equal(await iosPage.locator("#granting-heading").textContent(), "Lending iPhone 17 Pro Sim");
+              assert.equal(await iosPage.locator("#btn-stop-granting").isEnabled(), true);
               releaseGrantingState();
             }
 
@@ -1571,9 +1548,9 @@ test(
             if (scenario.omitInitialWDA) {
               assert.equal(omittedInitialWDA, true, "expected initial active iOS snapshot to omit wda_status");
               assert.equal(
-                await iosPage.locator("#active-wda-pill").isVisible(),
-                false,
-                "initial active iOS snapshot without wda_status should keep #active-wda-pill hidden",
+                await iosPage.locator("#active-access").textContent(),
+                "They can install apps, see logs; no screen right now",
+                "a screen that is not ready must not be promised",
               );
             }
             await iosPage.evaluate(async () => {
@@ -1586,13 +1563,13 @@ test(
               return r.y + window.scrollY;
             });
             const stripBeforeH = await iosPage.evaluate(
-              () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
+              () => document.querySelector("#active-details summary")!.getBoundingClientRect().height,
             );
             holdInitialActiveState = false;
             releaseDelayedTelemetry();
 
             await iosPage.waitForSelector('#active-link-pill[data-link-state="reconnecting"]', { timeout: 6000 });
-            await iosPage.waitForSelector('#active-wda-pill[data-wda-state="degraded"]', { timeout: 6000 });
+            await iosPage.waitForSelector('#active-screen[data-wda-state="degraded"]', { timeout: 6000, state: "attached" });
             assert.ok(
               delayedReconnectingCount >= 1,
               `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): expected delayed /api/state?wait_version= branch to run`,
@@ -1602,7 +1579,7 @@ test(
               return r.y + window.scrollY;
             });
             const stripAfterH = await iosPage.evaluate(
-              () => document.querySelector(".telemetry-strip")!.getBoundingClientRect().height,
+              () => document.querySelector("#active-details summary")!.getBoundingClientRect().height,
             );
             assert.equal(
               Math.round(stopAfterY),
@@ -1612,7 +1589,7 @@ test(
             assert.equal(
               Math.round(stripAfterH),
               Math.round(stripBeforeH),
-              `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): .telemetry-strip grew (${stripBeforeH} -> ${stripAfterH})`,
+              `S2-1 (${scenario.vp.width}x${scenario.vp.height} ${scenario.lang}): the link summary grew (${stripBeforeH} -> ${stripAfterH})`,
             );
             const iosCLS = await readCLS(iosPage, false);
             assert.equal(
@@ -1654,8 +1631,16 @@ test(
 
       const rowCount = await page.locator("#device-list .device-option").count();
       assert.equal(rowCount, 24, `expected 24 devices in break-ui fixture, got ${rowCount}`);
-      const groupCount = await page.locator("#device-list .device-option[data-group-first='true']").count();
-      assert.equal(groupCount, 4, `expected 4 platform/kind groups, got ${groupCount}`);
+      const kinds = await page.locator("#device-list .device-meta").allTextContents();
+      const seen = kinds.map((k) => `${k.startsWith("iOS") ? "iOS" : "Android"} ${k.includes("simulator") ? "simulator" : "physical"}`);
+      assert.deepEqual(
+        seen.filter((k, i) => k !== seen[i - 1]),
+        ["Android physical", "Android simulator", "iOS physical", "iOS simulator"],
+        "devices of one kind must stay together",
+      );
+      // However long the list, the decision stays on screen.
+      const dock = (await page.locator("#btn-grant").boundingBox())!;
+      assert.ok(dock.y + dock.height <= 900, `#btn-grant bottom=${dock.y + dock.height}`);
 
       // Verify zero horizontal overflow and zero card text overflow across 1440, 390, 320.
       for (const vp of [
@@ -1686,12 +1671,12 @@ test(
       assert.equal(zoomOverflow, false, "lendui break-ui overflowed horizontally at 320px 200% text zoom");
       await maybeShot(page, "lendui-320-zoom200.png");
 
-      // prefers-reduced-motion: reduce stops progress/stage animations.
+      // prefers-reduced-motion: reduce stops the spinner.
       await page.emulateMedia({ reducedMotion: "reduce" });
       const progAnim = await page.evaluate(
-        () => getComputedStyle(document.querySelector(".progress-bar")!).animationName,
+        () => getComputedStyle(document.querySelector(".spin")!).animationName,
       );
-      assert.equal(progAnim, "none", `expected .progress-bar animationName=none under reduced motion, got ${progAnim}`);
+      assert.equal(progAnim, "none", `expected .spin animationName=none under reduced motion, got ${progAnim}`);
 
       await assertClean(page, obs, "lendui break-ui pass3");
       await ctx.close();
@@ -1785,6 +1770,7 @@ test(
         assert.equal(await page.locator("#btn-stop-pending").isDisabled(), false, `${order}: #btn-stop-pending must be enabled while Grant is in flight`);
         const grantYDuring = (await page.locator("#btn-grant").boundingBox())!.y;
         assert.equal(Math.round(grantYDuring), Math.round(grantYBefore), `${order}: showing #btn-stop-pending shifted #btn-grant`);
+        assert.equal(await page.locator("#btn-deny").isVisible(), false, `${order}: Stop takes the place of Deny`);
 
         // Click reachable Stop while Grant is still in flight -> must transition cleanly to #view-ended!
         await page.click("#btn-stop-pending");
@@ -1979,8 +1965,7 @@ test(
       await page.goto(liveRegProc.ready, { waitUntil: "domcontentloaded" });
       await page.waitForSelector("#view-active:not([hidden])");
 
-      const stripLive = await page.locator(".telemetry-strip").getAttribute("aria-live");
-      assert.equal(stripLive, null, "S3-4: .telemetry-strip must not carry aria-live");
+      assert.equal(await page.locator("#active-link-pill").getAttribute("aria-live"), null, "S3-4: the link summary must not be a live region");
 
       await page.evaluate(() => {
         const w = window as unknown as { __dsAnnounceMutations?: string[] };
@@ -2021,7 +2006,7 @@ test(
 );
 
 test(
-  "Pass 3 /open: CLS === 0 and constant geometry across ready/lang/copy/launching/opened/retry/invalid at 1440px and 390px, 320px@200% zoom, reduced motion",
+  "Pass 3 /open: nothing moves from ready through launching, opened, unanswered and copied, at every width and at 200% zoom",
   { timeout: 60_000 },
   async () => {
     assert.ok(browser);
@@ -2031,245 +2016,64 @@ test(
       { DEVICE_SLOT_OPENPAGE_HARNESS: "1" },
       "DS_OPEN_READY=",
     );
-    try {
-      // S2-3: Verify full panel & CTA rectangles across ALL states & locales at 1440x900, 390x844, AND 320x568!
-      type Box = { x: number; y: number; width: number; height: number };
-      type Pair = { panel: Box; open: Box };
-      for (const vp of [
-        { width: 1440, height: 900 },
-        { width: 390, height: 844 },
-        { width: 320, height: 568 },
-      ]) {
-        const vpCtx = await browser.newContext({ viewport: vp });
-        const vpPage: Page = await vpCtx.newPage();
-        const vpObs = await installPass3Observers(vpPage);
-
-        await vpPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-        await vpPage.waitForSelector("#ready:not([hidden])");
-        await vpPage.evaluate(() => {
-          Object.defineProperty(navigator, "clipboard", {
-            configurable: true,
-            value: { writeText: () => Promise.resolve() },
-          });
-        });
-        await resetCLS(vpPage);
-
-        const snapRects = async (): Promise<Pair> =>
-          vpPage.evaluate(() => {
-            const docBox = (id: string) => {
-              const r = document.getElementById(id)!.getBoundingClientRect();
-              return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
-            };
-            return { panel: docBox("ready"), open: docBox("open") };
-          });
-        const assertSame = (label: string, base: Pair, cur: Pair) => {
-          assert.equal(Math.round(cur.panel.width), Math.round(base.panel.width), `${vp.width}x${vp.height} ${label}: panel width shifted (${cur.panel.width} vs ${base.panel.width})`);
-          assert.equal(Math.round(cur.panel.height), Math.round(base.panel.height), `${vp.width}x${vp.height} ${label}: panel height shifted (${cur.panel.height} vs ${base.panel.height})`);
-          assert.equal(Math.round(cur.open.x), Math.round(base.open.x), `${vp.width}x${vp.height} ${label}: #open x shifted (${cur.open.x} vs ${base.open.x})`);
-          assert.equal(Math.round(cur.open.y), Math.round(base.open.y), `${vp.width}x${vp.height} ${label}: #open y shifted (${cur.open.y} vs ${base.open.y})`);
-        };
-
-        const zhReady = await snapRects();
-
-        // 1. ZH -> EN ready
-        await vpPage.click("#lang-en");
-        assertSame("EN ready", zhReady, await snapRects());
-
-        // 2. Copy command in EN
-        await vpPage.click("#copy-cmd");
-        await vpPage.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "Copied");
-        assertSame("EN copied", zhReady, await snapRects());
-
-        // 3. Click #open -> launching state (stays on page in headless Chromium)
-        await vpPage.click("#open");
-        await vpPage.waitForSelector("#ready.is-launching");
-        assertSame("EN launching", zhReady, await snapRects());
-
-        // 4. Dispatch blur -> opened state
-        await vpPage.evaluate(() => window.dispatchEvent(new Event("blur")));
-        await vpPage.waitForSelector("#ready.is-opened");
-        assertSame("EN opened", zhReady, await snapRects());
-
-        // 5. Toggle back to ZH in opened state
-        await vpPage.click("#lang-zh");
-        assertSame("ZH opened", zhReady, await snapRects());
-
-        // 6. Verify W3C CLS === 0 across all state transitions (plus 0px panel/CTA rect checks above)!
-        const cls = await readCLS(vpPage, false);
-        assert.equal(
-          cls.total,
-          0,
-          `expected CLS === 0 on /open at ${vp.width}x${vp.height}, got ${cls.total}: ${JSON.stringify(cls.entries)}`,
-        );
-
-        // 7. Invalid state preserves identical panel width and height!
-        await vpPage.goto(proc.ready, { waitUntil: "domcontentloaded" });
-        await vpPage.waitForSelector("#invalid:not([hidden])");
-        const invBox = (await vpPage.locator("#invalid").boundingBox())!;
-        assert.equal(Math.round(invBox.width), Math.round(zhReady.panel.width), `${vp.width}x${vp.height} invalid width (${invBox.width}) != ready (${zhReady.panel.width})`);
-        assert.equal(Math.round(invBox.height), Math.round(zhReady.panel.height), `${vp.width}x${vp.height} invalid height (${invBox.height}) != ready (${zhReady.panel.height})`);
-
-        await assertClean(vpPage, vpObs, `/open pass3 ${vp.width}x${vp.height}`);
-        await vpCtx.close();
-      }
-
-      // S3-3: 320x568 at 200% text zoom (root font-size 32px): zero horizontal overflow,
-      // reduced motion, AND constant panel / #open CTA geometry across ZH/EN/copy/launching/opened/invalid!
-      const ctx = await browser.newContext({ viewport: { width: 320, height: 568 } });
-      const page = await ctx.newPage();
+    const run = async (cfg: { width: number; height: number; locale: string; zoom?: boolean; end: "opened" | "unanswered" }) => {
+      const label = `/open ${cfg.width}x${cfg.height}${cfg.zoom ? "@200%" : ""} ${cfg.locale} ${cfg.end}`;
+      const ctx = await browser!.newContext({ viewport: { width: cfg.width, height: cfg.height }, locale: cfg.locale });
+      const page: Page = await ctx.newPage();
       const obs = await installPass3Observers(page);
       await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#ready:not([hidden])");
-      await page.evaluate(() => {
-        document.documentElement.style.fontSize = "32px";
-        Object.defineProperty(navigator, "clipboard", {
-          configurable: true,
-          value: { writeText: () => Promise.resolve() },
-        });
-      });
-      await resetCLS(page);
-
-      const zoomOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
-      assert.equal(zoomOverflow, false, "/open overflowed horizontally at 320px 200% text zoom");
-      const cmdOverflow = await page.evaluate(() => {
-        const el = document.querySelector<HTMLElement>(".cmd-code");
-        return el ? { scrollWidth: el.scrollWidth, clientWidth: el.clientWidth } : null;
-      });
-      assert.ok(
-        cmdOverflow && cmdOverflow.scrollWidth <= cmdOverflow.clientWidth + 1,
-        `S1-2: /open .cmd-code clipped horizontally at 320px 200% zoom: ${JSON.stringify(cmdOverflow)}`,
-      );
-
-      const snapZoom = async (): Promise<Pair> =>
-        page.evaluate(() => {
-          const docBox = (id: string) => {
+      await page.waitForSelector('#card[data-kind="lend"]');
+      await page.evaluate((zoom) => {
+        if (zoom) document.documentElement.style.fontSize = "32px";
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: () => Promise.resolve() } });
+      }, cfg.zoom ?? false);
+      await page.click("#help summary");
+      const geometry = () =>
+        page.evaluate(() =>
+          ["card", "open", "help", "copy-setup", "copy-cli"].map((id) => {
             const r = document.getElementById(id)!.getBoundingClientRect();
-            return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
-          };
-          return { panel: docBox("ready"), open: docBox("open") };
-        });
-      const assertZoomSame = (label: string, base: Pair, cur: Pair) => {
-        assert.equal(Math.round(cur.panel.width), Math.round(base.panel.width), `320x568@200% ${label}: panel width shifted (${cur.panel.width} vs ${base.panel.width})`);
-        assert.equal(Math.round(cur.panel.height), Math.round(base.panel.height), `320x568@200% ${label}: panel height shifted (${cur.panel.height} vs ${base.panel.height})`);
-        assert.equal(Math.round(cur.open.x), Math.round(base.open.x), `320x568@200% ${label}: #open x shifted (${cur.open.x} vs ${base.open.x})`);
-        assert.equal(Math.round(cur.open.y), Math.round(base.open.y), `320x568@200% ${label}: #open y shifted (${cur.open.y} vs ${base.open.y})`);
-      };
+            return [id, r.x + scrollX, r.y + scrollY, r.width, r.height].join(" ");
+          }),
+        );
+      const same = async (what: string) => assert.deepEqual(await geometry(), base, `${label}: ${what} moved the page`);
+      const base = await geometry();
+      await resetCLS(page);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${label}: overflows sideways`);
 
-      const zoomBase = await snapZoom();
-      await page.click("#lang-en");
-      assertZoomSame("EN ready", zoomBase, await snapZoom());
-      await page.click("#copy-cmd");
-      await page.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "Copied");
-      assertZoomSame("EN copied", zoomBase, await snapZoom());
+      await page.click("#copy-cli");
+      await page.waitForFunction((want) => document.getElementById("copy-cli")!.textContent === want, cfg.locale === "zh-CN" ? "已复制" : "Copied");
+      await same("copied");
       await page.click("#open");
-      await page.waitForSelector("#ready.is-launching");
-      assertZoomSame("EN launching", zoomBase, await snapZoom());
-      await page.evaluate(() => window.dispatchEvent(new Event("blur")));
-      await page.waitForSelector("#ready.is-opened");
-      assertZoomSame("EN opened", zoomBase, await snapZoom());
-      await page.click("#lang-zh");
-      assertZoomSame("ZH opened", zoomBase, await snapZoom());
-
-      const zoomCLS = await readCLS(page, false);
-      assert.equal(zoomCLS.total, 0, `expected CLS === 0 on /open at 320px@200% zoom, got ${zoomCLS.total}`);
-
-      await page.emulateMedia({ reducedMotion: "reduce" });
-      const spinAnim = await page.evaluate(() => getComputedStyle(document.getElementById("spinner")!).animationName);
-      assert.equal(spinAnim, "none", `expected /open #spinner animationName=none under reduced motion, got ${spinAnim}`);
-
-      await page.goto(proc.ready, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#invalid:not([hidden])");
-      await page.evaluate(() => {
-        document.documentElement.style.fontSize = "32px";
-      });
-      const invZoomBox = (await page.locator("#invalid").boundingBox())!;
-      assert.equal(Math.round(invZoomBox.width), Math.round(zoomBase.panel.width), `320x568@200% invalid width (${invZoomBox.width}) != ready (${zoomBase.panel.width})`);
-      assert.equal(Math.round(invZoomBox.height), Math.round(zoomBase.panel.height), `320x568@200% invalid height (${invZoomBox.height}) != ready (${zoomBase.panel.height})`);
-
-      await assertClean(page, obs, "/open pass3 320px zoom");
+      await page.waitForSelector('#card[data-step="launching"]');
+      await same("launching");
+      if (cfg.end === "opened") {
+        // S1-1: past the 500 ms in which a layout shift counts as the user's own doing.
+        await page.waitForTimeout(700);
+        await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+      }
+      await page.waitForSelector(`#card[data-step="${cfg.end}"]`, { timeout: 6000 });
+      await same(cfg.end);
+      await page.waitForFunction(() => !(document.getElementById("open") as HTMLButtonElement).disabled, undefined, { timeout: 6000 });
+      await same("unlocked");
+      const cls = await readCLS(page, false);
+      assert.equal(cls.total, 0, `${label}: CLS ${cls.total}: ${JSON.stringify(cls.entries)}`);
+      await assertClean(page, obs, label);
       await ctx.close();
-
-      // S1-1 regression: async post-click state transitions outside the 500ms hadRecentInput window
-      // must keep W3C CLS === 0 and CTA Y constant across 390x844 (natural 3s cooldown expiry),
-      // 361x844 (just above the 360px breakpoint, delayed 700ms blur), and 320x568@200% (delayed blur).
-      {
-        // 1) Natural 3s launch cooldown expiry at 390x844 touch context (EN)
-        const cdCtx = await browser.newContext({
-          viewport: { width: 390, height: 844 },
-          hasTouch: true,
-          isMobile: true,
-        });
-        const cdPage = await cdCtx.newPage();
-        const cdObs = await installPass3Observers(cdPage);
-        await cdPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-        await cdPage.waitForSelector("#ready:not([hidden])");
-        await cdPage.click("#lang-en");
-        await resetCLS(cdPage);
-        const ctaBefore = (await cdPage.locator("#open").boundingBox())!;
-        await cdPage.click("#open");
-        await cdPage.waitForSelector("#ready.is-launching");
-        // Wait for the natural 3000ms launch cooldown timer to expire back to ready (outside hadRecentInput).
-        await cdPage.waitForSelector("#ready:not(.is-launching)", { timeout: 6000 });
-        const ctaAfter = (await cdPage.locator("#open").boundingBox())!;
-        assert.equal(Math.round(ctaAfter.y), Math.round(ctaBefore.y), "S1-1 390x844 cooldown: #open y shifted");
-        const cdCLS = await readCLS(cdPage, false);
-        assert.equal(
-          cdCLS.total,
-          0,
-          `S1-1 390x844 natural cooldown expiry recorded CLS ${cdCLS.total}: ${JSON.stringify(cdCLS.entries)}`,
-        );
-        await assertClean(cdPage, cdObs, "/open S1-1 390x844 cooldown");
-        await cdCtx.close();
-      }
-
-      for (const cfg of [
-        { label: "361x844", width: 361, height: 844, rootFontPx: 16 },
-        { label: "320x568@200%", width: 320, height: 568, rootFontPx: 32 },
-      ]) {
-        const dbCtx = await browser.newContext({
-          viewport: { width: cfg.width, height: cfg.height },
-          hasTouch: true,
-          isMobile: true,
-        });
-        const dbPage = await dbCtx.newPage();
-        const dbObs = await installPass3Observers(dbPage);
-        await dbPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-        await dbPage.waitForSelector("#ready:not([hidden])");
-        if (cfg.rootFontPx !== 16) {
-          await dbPage.evaluate((px) => {
-            document.documentElement.style.fontSize = `${px}px`;
-          }, cfg.rootFontPx);
-        }
-        await dbPage.click("#lang-en");
-        await resetCLS(dbPage);
-        const ctaBefore = await dbPage.evaluate(() => {
-          const r = document.getElementById("open")!.getBoundingClientRect();
-          return r.y + window.scrollY;
-        });
-        await dbPage.click("#open");
-        await dbPage.waitForSelector("#ready.is-launching");
-        // Wait 700ms (>500ms W3C hadRecentInput window) before dispatching blur -> opened state.
-        await dbPage.waitForTimeout(700);
-        await dbPage.evaluate(() => window.dispatchEvent(new Event("blur")));
-        await dbPage.waitForSelector("#ready.is-opened");
-        const ctaAfter = await dbPage.evaluate(() => {
-          const r = document.getElementById("open")!.getBoundingClientRect();
-          return r.y + window.scrollY;
-        });
-        assert.equal(
-          Math.round(ctaAfter),
-          Math.round(ctaBefore),
-          `S1-1 ${cfg.label} delayed blur: #open document Y shifted (${ctaAfter} vs ${ctaBefore})`,
-        );
-        const dbCLS = await readCLS(dbPage, false);
-        assert.equal(
-          dbCLS.total,
-          0,
-          `S1-1 ${cfg.label} delayed blur recorded CLS ${dbCLS.total}: ${JSON.stringify(dbCLS.entries)}`,
-        );
-        await assertClean(dbPage, dbObs, `/open S1-1 ${cfg.label} delayed blur`);
-        await dbCtx.close();
-      }
+    };
+    try {
+      const sizes = [
+        { width: 1440, height: 900 },
+        { width: 390, height: 844 },
+        { width: 361, height: 844 },
+        { width: 320, height: 568 },
+        { width: 320, height: 568, zoom: true },
+      ];
+      await Promise.all(
+        sizes.flatMap((size, i) => [
+          run({ ...size, locale: i % 2 ? "en-US" : "zh-CN", end: "opened" }),
+          run({ ...size, locale: i % 2 ? "zh-CN" : "en-US", end: "unanswered" }),
+        ]),
+      );
     } finally {
       await proc.stop();
     }

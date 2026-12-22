@@ -35,7 +35,7 @@ Use the one command for the case: a remote device `borrow --ui` (`--rights view 
 
 ## Caller SOP: remote physical Android phone (1 command)
 
-The default Caller flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (`Waiting for provider…`), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Grant**, your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
+The default Caller flow matches the 3-step human mental model in **one background command**: **(1)** open your local interactive phone preview UI (it waits for the owner), **(2)** send the single-use `web_url` link to the Provider, **(3)** once the Provider opens that link and clicks **Lend** (Grant), your preview UI goes **Live** automatically and stdout prints scoped `ADB_SERVER_SOCKET` + `ANDROID_SERIAL` + `DEVICE_SLOT_LEASE` with zero extra daemons.
 
 1. **Get the broker URL.** Prefer a broker URL given in the user's current turn, else `$DEVICE_SLOT_BROKER`. If neither is present, ask the user once immediately. Bind the chosen URL to `DEVICE_SLOT_BROKER` in the same shell invocation (or pass `--broker`).
 2. **Start one background session directly.** Skip `device-slot version`, `adb version`, and network checks on the happy path (run them only after an error). Put `--json` before `borrow` so the `lend_link` event stays one JSON line on stderr, and keep stdout/stderr unfiltered (piping stderr through `jq`/`grep` drops `borrow_connected`, `borrow_ended`, and error envelopes):
@@ -89,7 +89,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
    | `lend_link.direct_url` (`device-slot://lend?...`) | Phone owner (Provider) | Send only if the phone owner says the web page did not launch the native app. |
    | `screen ui` (`http://127.0.0.1:<port>/#boot=...`) | Caller ONLY, own browser on the same machine | Single-use loopback URL; never share or log it. On a remote executor, `127.0.0.1` is the executor host. |
 4. **Keep waiting on the same process in the same turn until connected or exited.** Immediately after sending the link, keep reading that same background process's stdout and stderr until stdout emits the readiness JSON envelope (and stderr emits `borrow_connected`) or the process exits with an error, then report the connected device (or continue the user's task). The owner does not need to reply after clicking Grant:
-   - With `--ui`, the open preview tab switches from `Waiting for provider…` to `Live` automatically.
+   - With `--ui`, the open preview tab switches from waiting to the live screen automatically.
    - Under `debug` or `info` on Android, stdout prints one JSON envelope with `data.adb_server_socket`, `data.android_serial`, `data.device_slot_lease`, and `data.expires_at` (`debug` also prints `data.device_slot_screen_socket`). Run `adb` commands directly with `ADB_SERVER_SOCKET` and `ANDROID_SERIAL` under the same `DEVICE_SLOT_STATE_DIR` and `HOME`.
    - Under `--platform ios` (`debug` or `info`), stdout prints `data.device_slot_platform`, `data.device_slot_device_kind`, `data.device_slot_ios_socket`, and `data.device_slot_lease` (never raw UDIDs); operate on the borrowed iOS simulator or device via `device-slot ios info|apps|install|uninstall|launch|terminate|logs|screenshot|pull|push` with `DEVICE_SLOT_IOS_SOCKET`.
    - Under `view` or `interact`, readiness uses `data.device_slot_screen_socket` (with `data.android_serial`, `data.device_slot_lease`, `data.expires_at`) and does NOT require `data.adb_server_socket`.
@@ -99,7 +99,7 @@ The default Caller flow matches the 3-step human mental model in **one backgroun
      ```sh
      device-slot --json screen ui --socket "$DEVICE_SLOT_SCREEN_SOCKET" --lease "$DEVICE_SLOT_LEASE" --no-open
      ```
-5. **Release cleanly (recover only after explicit exit).** Click **Release lease** in the preview UI, or bind `DEVICE_SLOT_LEASE` to `data.device_slot_lease` in the release shell and run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. Lends are never renewed (default 15m; owner max 30m, hard cap 2h). Never start a second `borrow` while the first is still running (Owner Cancel or closing the lend tab keeps the same link waiting); on `device_code_expired`, wait for the user to ask to reopen before starting one fresh `borrow`.
+5. **Release cleanly (recover only after explicit exit).** Click **Return** in the preview UI, or bind `DEVICE_SLOT_LEASE` to `data.device_slot_lease` in the release shell and run `device-slot borrow release --lease "$DEVICE_SLOT_LEASE"`. Lends are never renewed (default 15m; owner max 30m, hard cap 2h). Never start a second `borrow` while the first is still running (Owner Cancel or closing the lend tab keeps the same link waiting); on `device_code_expired`, wait for the user to ask to reopen before starting one fresh `borrow`.
 
 ### Guardrails
 

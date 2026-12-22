@@ -26,6 +26,8 @@ type assetManifest struct {
 }
 
 var requiredManifestInputs = []string{
+	"tests/screen-browser/src/lang.ts",
+	"tests/screen-browser/src/lend/api.ts",
 	"tests/screen-browser/src/lend/app.ts",
 	"tests/screen-browser/src/lend/copy.ts",
 	"tests/screen-browser/src/lend/format.ts",

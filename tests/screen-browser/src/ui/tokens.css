@@ -1,171 +1,139 @@
-/* Shared design tokens for device-slot Web UI (lendui, screenui, /open).
- * Single source of truth: tests/screen-browser/src/ui/tokens.css
- * Synced into internal/screenui/assets/tokens.css, internal/lendui/assets/tokens.css,
- * and inlined into internal/broker/openpage.html by scripts/build-embed.mjs.
+/* Shared design tokens for the device-slot web pages (lendui, screenui, /open).
+ * Single source: scripts/build-embed.mjs copies this file into both asset
+ * bundles and inlines it into internal/broker/openpage.html.
  *
- * Visual system: Precision Hardware Bench (macOS Pro hardware monitor utility).
- * Dark palette is declared once on :root (used by OS dark mode and surfaces that
- * opt into forced darkroom mode via <html data-theme="dark">). Light palette is
- * declared once under @media (prefers-color-scheme: light) for non-darkroom roots.
+ * Light is the base. A page follows the OS into dark unless its root carries
+ * data-theme="light": screenui does, because its stage surrounds someone else's
+ * UI and must stay light. Neutrals carry no hue, so the stage never tints how
+ * the device picture reads. Elevation is a shadow; borders are for structure.
  */
 :root {
   color-scheme: light dark;
 
-  /* Surfaces (calibrated darkroom & anodized space-black aluminum scale) */
-  --surface-bg: #0b0c0e;
-  --surface-card: #14161b;
-  --surface-inset: #1b1e25;
-  --surface-keycap: #20242d;
-  --surface-hover: #282d38;
-  --surface-disabled: #16181e;
+  /* Surfaces */
+  --surface-bg: #e8e8e8;
+  --surface-card: #ffffff;
+  --surface-inset: #f3f3f3;
+  --surface-hover: #e9e9e9;
+  --surface-disabled: #f3f3f3;
 
-  /* Text hierarchy (WCAG AA >= 4.5:1 across bg, card, inset, and darkroom stage) */
-  --text-primary: #f2f4f8;
-  --text-secondary: #a4acb9;
-  --text-muted: #8a93a3;
+  /* Text */
+  --text-primary: #1a1a1a;
+  --text-secondary: #545454;
+  --text-muted: #606060;
 
-  /* Machined seams & bevel highlights */
-  --border-hairline: rgba(255, 255, 255, 0.10);
-  --border-strong: rgba(255, 255, 255, 0.22);
-  --bevel-highlight: rgba(255, 255, 255, 0.07);
-  --bevel-recess: rgba(0, 0, 0, 0.42);
+  /* Lines */
+  --border-hairline: rgba(0, 0, 0, 0.10);
+  --border-strong: rgba(0, 0, 0, 0.28);
+  --border-control: #8a8a8a;
 
-  /* Single accent */
-  --accent: #0a84ff;
-  --accent-fill: #0066cc;
-  --accent-hover: #0071e3;
-  --accent-text: #5caeff;
+  /* One accent: the primary action and the current selection */
+  --accent: #0b5cd1;
+  --accent-fill: #0b5cd1;
+  --accent-hover: #094fb5;
+  --accent-text: #0a54bf;
   --accent-ink: #ffffff;
-  --accent-surface: #10233a;
-  --accent-border: rgba(92, 174, 255, 0.34);
+  --accent-surface: #eaf1fc;
 
-  /* Status colors (reserved for state only) */
-  --status-ok: #30d158;
-  --status-ok-text: #34d860;
-  --status-ok-ink: #0b0c0e;
-  --status-ok-surface: #0f2418;
-  --status-ok-border: rgba(48, 209, 88, 0.32);
-  --status-warn: #ffd60a;
-  --status-warn-text: #ffd60a;
-  --status-warn-ink: #0b0c0e;
-  --status-warn-surface: #272009;
-  --status-warn-border: rgba(255, 214, 10, 0.32);
-  --status-danger: #ff453a;
-  --status-danger-fill: #cf222e;
-  --status-danger-hover: #b31b26;
-  --status-danger-text: #ff6b63;
+  /* Status: state only, never decoration */
+  --status-ok: #1b7a3d;
+  --status-ok-text: #176b35;
+  --status-warn: #8a5300;
+  --status-warn-text: #7d4b00;
+  --status-warn-surface: #fdf3e1;
+  --status-danger: #c4232d;
+  --status-danger-fill: #c4232d;
+  --status-danger-hover: #a81b24;
+  --status-danger-text: #b01f28;
   --status-danger-ink: #ffffff;
-  --status-danger-surface: #2b1315;
-  --status-danger-border: rgba(255, 107, 99, 0.34);
+  --status-danger-surface: #fdeeee;
 
-  /* Darkroom stage constants (always dark for screenui) */
-  --stage-bg: #0b0c0e;
-  --stage-chrome: #13151a;
-  --stage-chrome-translucent: rgba(19, 21, 26, 0.86);
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 24px -8px rgba(0, 0, 0, 0.14);
+  --shadow-device: 0 2px 4px rgba(0, 0, 0, 0.06), 0 24px 48px -16px rgba(0, 0, 0, 0.24);
 
-  /* Machined hardware elevation (specular rim + grounded depth, recessed bays, tactile keycaps) */
-  --shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 36px -14px rgba(0, 0, 0, 0.65);
-  --shadow-recess: inset 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-thumb: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.48);
-
-  /* Typography (>= 12px floor across all three surfaces) */
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  /* Type (>= 12px everywhere) */
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
-  --text-xs: 0.75rem;
-  --text-sm: 0.8125rem;
+  --text-xs: 0.8125rem;
+  --text-sm: 0.875rem;
   --text-body: 0.9375rem;
-  --text-sub: 1.0625rem;
-  --text-heading: 1.25rem;
-  --text-display: 2.25rem;
+  --text-sub: 1.125rem;
+  --text-heading: 1.375rem;
+  --text-display: 2.5rem;
   --leading-tight: 1.2;
-  --leading-heading: 1.28;
+  --leading-heading: 1.3;
   --leading-body: 1.5;
-  --tracking-heading: -0.025em;
-  --tracking-label: 0.04em;
+  --tracking-heading: -0.01em;
 
-  /* Complete 4 px spacing grid */
+  /* 4 px spacing grid */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
-  --space-7: 28px;
   --space-8: 32px;
+  --space-12: 48px;
 
-  /* Concentric radii (outer 16 = inner 10 + 6 pad; inner 10 = nested 6 + 4 pad) */
+  /* Radii */
   --radius-outer: 16px;
-  --radius-inner: 10px;
+  --radius-inner: 12px;
   --radius-control: 8px;
-  --radius-nested: 6px;
   --radius-pill: 999px;
 
   /* Focus ring */
   --focus-ring: 2px solid var(--accent);
   --focus-offset: 2px;
 
-  /* Touch & pointer hit-target minimums */
+  /* Pointer target floor */
   --target-min: 36px;
 
   /* Motion (transform and opacity only) */
-  --ease-out: cubic-bezier(0.25, 1, 0.5, 1);
-  --dur-press: 160ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --dur-press: 120ms;
   --dur-toast: 200ms;
 }
 
-:root[data-theme="dark"] {
-  color-scheme: dark;
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    --surface-bg: #ebedf1;
-    --surface-card: #fcfcfd;
-    --surface-inset: #e4e7ee;
-    --surface-keycap: #f4f5f8;
-    --surface-hover: #dce0e9;
-    --surface-disabled: #e9ecf1;
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --surface-bg: #2a2a2a;
+    --surface-card: #383838;
+    --surface-inset: #444444;
+    --surface-hover: #505050;
+    --surface-disabled: #444444;
 
-    --text-primary: #101318;
-    --text-secondary: #434956;
-    --text-muted: #565e6d;
+    --text-primary: #f2f2f2;
+    --text-secondary: #cfcfcf;
+    --text-muted: #c4c4c4;
 
-    --border-hairline: rgba(16, 19, 24, 0.10);
-    --border-strong: rgba(16, 19, 24, 0.22);
-    --bevel-highlight: rgba(255, 255, 255, 0.88);
-    --bevel-recess: rgba(16, 19, 24, 0.08);
+    --border-hairline: rgba(255, 255, 255, 0.14);
+    --border-strong: rgba(255, 255, 255, 0.32);
+    --border-control: #a0a0a0;
 
-    --accent: #0071e3;
-    --accent-fill: #006ad4;
-    --accent-hover: #005bb8;
-    --accent-text: #005fc2;
-    --accent-ink: #ffffff;
-    --accent-surface: #e6f0fc;
-    --accent-border: rgba(0, 113, 227, 0.28);
+    --accent: #8ab6fa;
+    --accent-fill: #2867c7;
+    --accent-hover: #215ab1;
+    --accent-text: #a9c9fb;
+    --accent-surface: #34455f;
 
-    --status-ok: #1a7f37;
-    --status-ok-text: #146c2e;
-    --status-ok-ink: #ffffff;
-    --status-ok-surface: #e4f4e9;
-    --status-ok-border: rgba(26, 127, 55, 0.26);
-    --status-warn: #9a6700;
-    --status-warn-text: #7d5200;
-    --status-warn-ink: #ffffff;
-    --status-warn-surface: #fcf2dc;
-    --status-warn-border: rgba(154, 103, 0, 0.28);
-    --status-danger: #cf222e;
-    --status-danger-fill: #c81e2a;
-    --status-danger-hover: #a81722;
-    --status-danger-text: #b41925;
-    --status-danger-ink: #ffffff;
-    --status-danger-surface: #fdeced;
-    --status-danger-border: rgba(207, 34, 46, 0.26);
+    --status-ok: #6fce8d;
+    --status-ok-text: #86d9a0;
+    --status-warn: #f0b95a;
+    --status-warn-text: #f5c878;
+    --status-warn-surface: #4a3c22;
+    --status-danger: #ff8f94;
+    --status-danger-fill: #c9343d;
+    --status-danger-hover: #b12b33;
+    --status-danger-text: #ffb3b6;
+    --status-danger-surface: #50302f;
 
-    --shadow-card: 0 0 0 1px rgba(16, 19, 24, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(16, 19, 24, 0.06), 0 14px 32px -14px rgba(16, 19, 24, 0.14);
-    --shadow-recess: inset 0 1px 2px rgba(16, 19, 24, 0.09), inset 0 0 0 1px rgba(16, 19, 24, 0.06);
-    --shadow-keycap: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 1px 2px rgba(16, 19, 24, 0.08);
-    --shadow-thumb: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 3px rgba(16, 19, 24, 0.14);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.20), 0 8px 24px -8px rgba(0, 0, 0, 0.40);
+    --shadow-device: 0 2px 4px rgba(0, 0, 0, 0.20), 0 24px 48px -16px rgba(0, 0, 0, 0.50);
   }
 }
 
@@ -177,19 +145,18 @@
 
 @media (prefers-contrast: more) {
   :root {
-    --border-hairline: rgba(255, 255, 255, 0.28);
-    --border-strong: rgba(255, 255, 255, 0.48);
+    --border-hairline: rgba(0, 0, 0, 0.32);
+    --border-strong: rgba(0, 0, 0, 0.56);
   }
 }
 
-@media (prefers-color-scheme: light) and (prefers-contrast: more) {
-  :root:not([data-theme="dark"]) {
-    --border-hairline: rgba(16, 19, 24, 0.28);
-    --border-strong: rgba(16, 19, 24, 0.48);
+@media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+  :root:not([data-theme="light"]) {
+    --border-hairline: rgba(255, 255, 255, 0.36);
+    --border-strong: rgba(255, 255, 255, 0.60);
   }
 }
 
-/* Browser surfaces themed from palette (impeccable craft floor) */
 :root {
   scrollbar-color: var(--border-strong) transparent;
 }

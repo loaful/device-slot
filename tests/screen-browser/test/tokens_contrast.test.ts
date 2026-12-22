@@ -44,21 +44,23 @@ function extractVars(cssBlock: string): Map<string, string> {
   return out;
 }
 
+const DARK_ROOT = ':root:not([data-theme="light"])';
+
 function parseTokenThemes(css: string): { light: Map<string, string>; dark: Map<string, string> } {
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  const lightMatch = /@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)\s*\{([\s\S]*?)\n\}/.exec(clean);
-  assert.ok(lightMatch, "tokens.css must declare @media (prefers-color-scheme: light)");
-  assert.ok(clean.includes(':root[data-theme="dark"]'), 'tokens.css must declare :root[data-theme="dark"] for forced darkroom');
-  const withoutMedia = clean.replace(/@media[\s\S]*?\n\}/g, "");
-  const dark = extractVars(withoutMedia);
-  const light = new Map(dark);
-  for (const [k, v] of extractVars(lightMatch[1]!)) {
-    light.set(k, v);
+  const darkMatch = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?)\n\}/.exec(clean);
+  assert.ok(darkMatch, "tokens.css must declare @media (prefers-color-scheme: dark)");
+  assert.ok(darkMatch[1]!.trim().startsWith(DARK_ROOT), "dark values must not reach a page pinned to light");
+  const light = extractVars(clean.replace(/@media[\s\S]*?\n\}/g, ""));
+  const dark = new Map(light);
+  for (const [k, v] of extractVars(darkMatch[1]!)) {
+    assert.ok(light.has(k), `${k} exists only in dark`);
+    dark.set(k, v);
   }
   return { light, dark };
 }
 
-test("tokens.css declares all spec §9.2 tokens with zero external URLs or em-dashes", () => {
+test("tokens.css declares the shared tokens with zero external URLs or em-dashes", () => {
   const css = fs.readFileSync(TOKENS_PATH, "utf8");
   assert.ok(css.includes("color-scheme: light dark;"), "missing color-scheme: light dark");
   assert.ok(!css.includes("—"), "tokens.css must not contain em-dash");
@@ -80,12 +82,13 @@ test("tokens.css declares all spec §9.2 tokens with zero external URLs or em-da
     "--status-danger",
     "--font-sans",
     "--font-mono",
-    "--space-7",
+    "--space-8",
     "--radius-outer",
     "--radius-inner",
-    "--radius-nested",
-    "--shadow-recess",
-    "--shadow-keycap",
+    "--radius-control",
+    "--shadow-card",
+    "--shadow-device",
+    "--border-control",
     "--focus-ring",
     "--ease-out",
   ];
@@ -132,7 +135,6 @@ test("every text/surface pair in tokens.css meets WCAG AA (4.5:1 body, 3:1 UI)",
       ["--status-ok-text", "--surface-bg"],
       ["--status-ok-text", "--surface-card"],
       ["--status-ok-text", "--surface-inset"],
-      ["--status-ok-text", "--status-ok-surface"],
       ["--status-warn-text", "--surface-bg"],
       ["--status-warn-text", "--surface-card"],
       ["--status-warn-text", "--surface-inset"],
@@ -141,9 +143,8 @@ test("every text/surface pair in tokens.css meets WCAG AA (4.5:1 body, 3:1 UI)",
       ["--status-danger-text", "--surface-card"],
       ["--status-danger-text", "--surface-inset"],
       ["--status-danger-text", "--status-danger-surface"],
-      // Solid status badges
-      ["--status-ok-ink", "--status-ok"],
-      ["--status-warn-ink", "--status-warn"],
+      ["--text-primary", "--accent-surface"],
+      ["--text-secondary", "--accent-surface"],
     ];
 
     for (const [fg, bg] of bodyPairs) {
@@ -159,6 +160,8 @@ test("every text/surface pair in tokens.css meets WCAG AA (4.5:1 body, 3:1 UI)",
       ["--accent", "--surface-bg"],
       ["--accent", "--surface-card"],
       ["--accent", "--surface-inset"],
+      ["--border-control", "--surface-card"],
+      ["--status-ok", "--surface-bg"],
       ["--status-ok", "--surface-card"],
       ["--status-warn", "--surface-card"],
       ["--status-danger", "--surface-card"],
@@ -175,29 +178,30 @@ test("every text/surface pair in tokens.css meets WCAG AA (4.5:1 body, 3:1 UI)",
   checkTheme("light", light);
   checkTheme("dark", dark);
 
-  // Darkroom stage surfaces (screenui always dark)
-  for (const fg of ["--text-primary", "--text-secondary", "--text-muted", "--accent", "--status-ok", "--status-warn", "--status-danger"]) {
-    for (const bg of ["--stage-bg", "--stage-chrome"]) {
-      const ratio = contrastRatio(dark.get(fg)!, dark.get(bg)!);
-      assert.ok(
-        ratio >= 4.5,
-        `darkroom contrast FAIL: ${fg}(${dark.get(fg)}) on ${bg}(${dark.get(bg)}) = ${ratio.toFixed(2)}:1 (need >= 4.5:1)`,
-      );
-    }
-  }
 });
 
-test("screenui consumes shared dark tokens with zero palette shadowing and all surfaces animate only transform/opacity", () => {
+test("every page takes its palette from the shared tokens, uses only declared ones, and animates only transform/opacity", () => {
   const screenCSS = fs.readFileSync(path.join(PKG_DIR, "src", "ui", "app.css"), "utf8");
   const lendCSS = fs.readFileSync(path.join(PKG_DIR, "src", "lend", "app.css"), "utf8");
   const openHTML = fs.readFileSync(path.join(PKG_DIR, "..", "..", "internal", "broker", "openpage.html"), "utf8");
 
-  // S1-1: screenui app.css must never shadow palette custom properties from tokens.css.
-  assert.doesNotMatch(
-    screenCSS,
-    /--(?:surface|text|border|accent|status)-[a-z-]+\s*:/i,
-    "screenui app.css must not redeclare shared palette tokens from tokens.css",
-  );
+  // S1-1: a page's own CSS must never shadow a palette token, nor use one that does not exist.
+  const tokensCSS = fs.readFileSync(TOKENS_PATH, "utf8");
+  const pageHTML = fs.readFileSync(path.join(PKG_DIR, "src", "ui", "index.html"), "utf8");
+  assert.match(pageHTML, /<html[^>]*\sdata-theme="light"/, "the preview page must stay light in a dark OS");
+  const openOwn = openHTML.replace(tokensCSS, "");
+  assert.notEqual(openOwn, openHTML, "openpage.html must carry tokens.css verbatim");
+  for (const [label, css] of [
+    ["screenui/app.css", screenCSS],
+    ["lendui/app.css", lendCSS],
+    ["broker/openpage.html", openOwn],
+  ] as const) {
+    assert.doesNotMatch(css, /--(?:surface|text|border|accent|status)-[a-z-]+\s*:/i, `${label}: must not redeclare a palette token`);
+    const declared = new Set([...(tokensCSS + css).matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]!));
+    const runtime = new Set(["--frame-w", "--frame-h"]);
+    const missing = [...css.matchAll(/var\((--[a-z0-9-]+)/gi)].map((m) => m[1]!).filter((v) => !declared.has(v) && !runtime.has(v));
+    assert.deepEqual([...new Set(missing)], [], `${label}: uses tokens nobody declares`);
+  }
 
   // Anti-slop guard: never use inset left-border vertical accent stripes on rounded cards.
   for (const [label, css] of [

@@ -386,7 +386,7 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 		t.Fatalf("caffeinate started before Grant")
 	}
 
-	// Simulate authorizing the phone (transport_id changes 5 -> 1, matching fake upstream's transport_id 1) + Check Again.
+	// Simulate authorizing the phone (transport_id changes 5 -> 1, matching fake upstream's transport_id 1), then the page refreshes.
 	dynADB.setDevices(map[string]adb.DeviceInfo{
 		"USB-GUI-1": {Serial: "USB-GUI-1", State: "device", Props: map[string]string{"model": "Pixel_9_Pro", "transport_id": "1"}},
 	})

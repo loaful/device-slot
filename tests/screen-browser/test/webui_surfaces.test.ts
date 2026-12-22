@@ -149,7 +149,7 @@ async function assertCoarseTargets(page: Page, label: string): Promise<void> {
   const failures = await page.evaluate(() => {
     const out: string[] = [];
     const controls = Array.from(
-      document.querySelectorAll<HTMLElement>("button:not([hidden]), summary:not([hidden]), input[type='text']:not([hidden])"),
+      document.querySelectorAll<HTMLElement>("button:not([hidden]), summary:not([hidden]), input[type='text']:not([hidden]), textarea:not([hidden])"),
     );
     for (const el of controls) {
       const st = getComputedStyle(el);
@@ -227,7 +227,7 @@ async function assertDeviceListNoOverlap(page: Page, label: string): Promise<voi
       if (i > 0) {
         const prev = options[i - 1]!.getBoundingClientRect();
         const curr = el.getBoundingClientRect();
-        const minGap = el.getAttribute("data-group-first") === "true" ? 16 : 2;
+        const minGap = 2;
         if (curr.top < prev.bottom + minGap - 0.5) {
           out.push(
             `option[${i}] top=${curr.top.toFixed(1)} collides with option[${i - 1}] bottom=${prev.bottom.toFixed(1)} (minGap=${minGap})`,
@@ -246,7 +246,7 @@ async function assertStatusBarNoOverlap(page: Page, label: string): Promise<void
     const bar = document.getElementById("status-bar");
     if (!bar) return ["missing #status-bar"];
     const barRect = bar.getBoundingClientRect();
-    const ids = ["conn-state", "device-label", "rights-badge", "countdown", "link-state", "release-btn"];
+    const ids = ["device-label", "rights-badge", "countdown", "details-btn", "release-btn"];
     const visible: Array<{ id: string; rect: DOMRect }> = [];
     for (const id of ids) {
       const el = document.getElementById(id);
@@ -293,7 +293,7 @@ after(async () => {
 });
 
 test(
-  "lendui passes seven-viewport audit (light & dark), grouping/badges, <=2 Tab Stop, keyboard Grant+Stop, zero CSP/console errors",
+  "lendui passes seven-viewport audit (light & dark), device order and status, <=2 Tab Stop, keyboard Grant+Stop, zero CSP/console errors",
   { timeout: 90_000 },
   async () => {
     assert.ok(browser);
@@ -304,21 +304,25 @@ test(
       "DS_LEND_READY=",
     );
     try {
-      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light", locale: "zh-CN" });
       const page = await ctx.newPage();
       const col = await attachCollectors(page);
       await page.goto(proc.ready, { waitUntil: "domcontentloaded" });
       await page.waitForSelector("#view-pending:not([hidden])");
 
-      // Verify all 4 platform/kind groups, vector silhouettes, filter chip, and badges render.
-      const groups = await page.evaluate(() =>
-        Array.from(document.querySelectorAll<HTMLElement>("#device-list .device-option[data-group-first='true']")).map(
-          (el) => el.getAttribute("data-group-label"),
-        ),
+      // Physical before virtual, Android before iOS, each with its system, kind and what stands in the way.
+      const rows = await page.locator("#device-list .device-option").evaluateAll((els) =>
+        els.map((el) => Array.from(el.querySelectorAll("span")).map((s) => s.textContent)),
       );
-      assert.equal(groups.length, 4, `expected 4 platform/kind groups, got ${JSON.stringify(groups)}`);
-      const silhouettes = await page.locator("#device-list .device-silhouette svg").count();
-      assert.equal(silhouettes, 5, "expected one SVG silhouette per device row");
+      assert.deepEqual(rows, [
+        ["Pixel 9 Pro", "Android 16，真机"],
+        ["Pixel 9 API 36", "Android 16，模拟器"],
+        ["Tablet Emulator", "Android 16，模拟器，另一台模拟器正在借出"],
+        ["Lab iPhone 17 Pro", "iOS 27.0，真机，不含屏幕画面"],
+        ["iPhone 17 Pro Sim", "iOS 27.0，模拟器，借出时启动"],
+      ]);
+      assert.equal(await page.locator("#screen-setup").isVisible(), true);
+      assert.match((await page.locator("#screen-setup-steps").textContent()) ?? "", /device-slot lend setup --ios --apple-team-id <TEAM>/);
 
       // Sweep all 7 viewports in light and dark modes.
       for (const scheme of ["light", "dark"] as const) {
@@ -341,7 +345,7 @@ test(
               en: document.getElementById("btn-lang-en")?.textContent?.trim() ?? "",
             }));
             assert.equal(langLabels.zh, "中文");
-            assert.equal(langLabels.en, "EN");
+            assert.equal(langLabels.en, "English");
           }
           if (vp.name === "1440x900" || vp.name === "390x844") {
             await maybeShot(page, `lendui-pending-${scheme}-${vp.name}.png`);
@@ -349,36 +353,11 @@ test(
         }
       }
 
-      // Verify duplicate [UNVERIFIED REMOTE CALLER] row is hidden when caller is default unverified.
-      assert.equal(await page.locator("#caller-banner").isVisible(), true);
-      assert.equal(await page.locator("#meta-caller").isVisible(), false, "default unverified caller must not duplicate in meta-grid");
-
-      // Verify scroll cue signals 5th+ devices below the scroll fold and clears when scrolled to bottom.
-      await page.setViewportSize({ width: 1440, height: 900 });
-      const overflowInfo = await page.evaluate(() => {
-        const list = document.getElementById("device-list")!;
-        const wrap = document.getElementById("device-list-wrap")!;
-        return {
-          overflows: list.scrollHeight > list.clientHeight + 4,
-          bottomCue: wrap.getAttribute("data-scroll-bottom"),
-        };
-      });
-      if (overflowInfo.overflows) {
-        assert.equal(overflowInfo.bottomCue, "true", "overflowing #device-list must show bottom scroll cue");
-        await page.evaluate(() => {
-          const list = document.getElementById("device-list")!;
-          list.scrollTop = list.scrollHeight;
-        });
-        await page.waitForFunction(
-          () => document.getElementById("device-list-wrap")?.getAttribute("data-scroll-bottom") === "false",
-          null,
-          { timeout: 3000 },
-        );
-        await page.evaluate(() => {
-          const list = document.getElementById("device-list")!;
-          list.scrollTop = 0;
-        });
-      }
+      assert.equal(await page.locator("#pending-heading").textContent(), "有人想借用你的设备 15 分钟");
+      assert.equal(await page.locator("#meta-fp").getAttribute("aria-label"), "8f3c91a4b20e7d55");
+      const background = (scheme: "light" | "dark") =>
+        page.emulateMedia({ colorScheme: scheme }).then(() => page.evaluate(() => getComputedStyle(document.body).backgroundColor));
+      assert.notEqual(await background("dark"), await background("light"), "the lend page follows the OS");
 
       // Keyboard-only Grant flow + <=2 Tab stops to Stop in active view.
       await page.emulateMedia({ colorScheme: "light" });
@@ -387,11 +366,11 @@ test(
       const emuRadio = page.locator("#device-list input[value='emulator-5554']");
       await emuRadio.focus();
       await page.keyboard.press("Space");
-      const consentZh = await page.locator("#consent-text").textContent();
+      const consentZh = await page.locator("#virtual-notice").textContent();
       assert.ok(consentZh?.includes("本机回环服务"), `expected pure ZH virtual emulator notice in consent: ${consentZh}`);
       assert.ok(!consentZh?.includes("loopback services"), `ZH consent must not embed English warning: ${consentZh}`);
       await page.click("#btn-lang-en");
-      const consentEn = await page.locator("#consent-text").textContent();
+      const consentEn = await page.locator("#virtual-notice").textContent();
       assert.ok(consentEn?.includes("loopback services"), `expected EN virtual emulator notice in consent: ${consentEn}`);
       await page.click("#btn-lang-zh");
 
@@ -463,6 +442,8 @@ test(
         const touchCol = await attachCollectors(touchPage);
         await touchPage.goto(touchProc.ready, { waitUntil: "domcontentloaded" });
         await touchPage.waitForSelector("#view-pending:not([hidden])");
+        await touchPage.click("#screen-setup summary");
+        await touchPage.click("#request-details summary");
         await assertCoarseTargets(touchPage, "lendui coarse 390x844");
         await assertCleanPage(touchPage, touchCol, "lendui coarse");
       } finally {
@@ -487,20 +468,17 @@ test(
       "DS_OPEN_READY=",
     );
     try {
-      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light", locale: "zh-CN" });
       const page = await ctx.newPage();
       const col = await attachCollectors(page);
       await page.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#ready:not([hidden])");
+      await page.waitForSelector("#card[data-kind=\"lend\"]");
 
-      const ownerDescZh = await page.locator("#role-owner-desc").textContent();
-      assert.ok(ownerDescZh?.includes("Android 或 iOS"), `expected cross-platform ZH copy, got ${ownerDescZh}`);
-      assert.equal(await page.locator("#role-owner-title").textContent(), "设备持有人");
+      assert.match((await page.locator("#lead").textContent()) ?? "", /Android 或 iOS/);
       await page.click("#lang-en");
-      const ownerDescEn = await page.locator("#role-owner-desc").textContent();
-      assert.ok(ownerDescEn?.includes("Android or iOS"), `expected cross-platform EN copy, got ${ownerDescEn}`);
-      assert.equal(await page.locator("#role-owner-title").textContent(), "Device owner");
+      assert.match((await page.locator("#lead").textContent()) ?? "", /Android or iOS/);
       await page.click("#lang-zh");
+      await page.click("#help summary");
 
       // Sweep viewports & capture pristine screenshots BEFORE mutating copy button state.
       for (const scheme of ["light", "dark"] as const) {
@@ -525,9 +503,9 @@ test(
           },
         });
       });
-      await page.click("#copy-cmd");
+      await page.click("#copy-cli");
       await page.waitForTimeout(50);
-      assert.equal(await page.locator("#copy-cmd").textContent(), "复制命令");
+      assert.equal(await page.locator("#copy-cli").textContent(), "复制");
       await assertCleanPage(page, col, "/open rejected clipboard");
 
       await page.evaluate(() => {
@@ -543,14 +521,14 @@ test(
           },
         });
       });
-      await page.click("#copy-cmd");
-      await page.waitForFunction(() => document.getElementById("copy-cmd")?.textContent === "已复制");
+      await page.click("#copy-cli");
+      await page.waitForFunction(() => document.getElementById("copy-cli")?.textContent === "已复制");
       const copied = await page.evaluate(() => (window as unknown as { __dsCopied?: string[] }).__dsCopied ?? []);
       assert.deepEqual(copied, ["device-slot lend accept"]);
 
       // Check invalid state across viewports too.
       await page.goto(proc.ready, { waitUntil: "domcontentloaded" });
-      await page.waitForSelector("#invalid:not([hidden])");
+      await page.waitForSelector("#card[data-kind=\"invalid\"]");
       for (const vp of VIEWPORTS) {
         await page.setViewportSize({ width: vp.width, height: vp.height });
         await assertNoHorizontalOverflow(page, `/open invalid ${vp.name}`);
@@ -568,7 +546,8 @@ test(
         const touchPage = await touchCtx.newPage();
         const touchCol = await attachCollectors(touchPage);
         await touchPage.goto(proc.ready + VALID_OPEN_HASH, { waitUntil: "domcontentloaded" });
-        await touchPage.waitForSelector("#ready:not([hidden])");
+        await touchPage.waitForSelector("#card[data-kind=\"lend\"]");
+        await touchPage.click("#help summary");
         await assertCoarseTargets(touchPage, "/open coarse 390x844");
         await assertCleanPage(touchPage, touchCol, "/open coarse");
       } finally {
@@ -614,14 +593,28 @@ test(
         timeout: 15_000,
       });
 
-      // S1-1: screenui consumes shared tokens.css directly (no palette shadowing) under BOTH OS themes.
-      const stageBg = await page.evaluate(() => getComputedStyle(document.getElementById("stage")!).backgroundColor);
-      assert.equal(stageBg, "rgb(11, 12, 14)", `expected darkroom stage bg rgb(11, 12, 14), got ${stageBg}`);
-      // S1-5 & S3-2: fine-pointer desktop controls (including #lang-zh, #lang-en, #release-btn) meet the 36x36 floor.
+      // The preview page stays light whatever the OS appearance is.
+      for (const scheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: scheme });
+        const page_ = await page.evaluate(() => ({
+          bg: getComputedStyle(document.body).backgroundColor,
+          ink: getComputedStyle(document.body).color,
+          scheme: getComputedStyle(document.documentElement).colorScheme,
+        }));
+        assert.deepEqual(
+          page_,
+          { bg: "rgb(232, 232, 232)", ink: "rgb(26, 26, 26)", scheme: "light" },
+          `screenui under OS ${scheme}`,
+        );
+      }
+      await page.emulateMedia({ colorScheme: "light" });
+      await page.click("#type-btn");
+      await page.click("#details-btn");
+      // S1-5 & S3-2: fine-pointer desktop controls (including the composer, #lang-zh, #lang-en, #release-btn) meet the 36x36 floor.
       const fineFailures = await page.evaluate(() => {
         const out: string[] = [];
         for (const el of Array.from(
-          document.querySelectorAll<HTMLElement>("button:not([hidden]), summary:not([hidden]), input[type='text']:not([hidden])"),
+          document.querySelectorAll<HTMLElement>("button:not([hidden]), summary:not([hidden]), input[type='text']:not([hidden]), textarea:not([hidden])"),
         )) {
           const st = getComputedStyle(el);
           if (st.display === "none" || st.visibility === "hidden") continue;
@@ -635,12 +628,9 @@ test(
         return out;
       });
       assert.deepEqual(fineFailures, [], "screenui fine-pointer desktop 1440x900 target floor failed");
-      // #conn-state hugs its "Live" text cleanly (no 180px stretched empty tail) and all labels stay >= 12px.
-      const connBox = await page.locator("#conn-state").boundingBox();
-      assert.ok(connBox && connBox.width <= 96, `expected #conn-state to hug "Live" text (<= 96px), got ${connBox?.width}`);
       const sub12 = await page.evaluate(() => {
         const bad: string[] = [];
-        for (const el of Array.from(document.querySelectorAll<HTMLElement>(".deck-label, .key-label, #screen-status"))) {
+        for (const el of Array.from(document.querySelectorAll<HTMLElement>("#rights-badge, .facts, #lang-label, #screen-status"))) {
           const px = Number.parseFloat(getComputedStyle(el).fontSize);
           if (px < 11.9) bad.push(`${el.id || el.className}:${px}px`);
         }
@@ -649,6 +639,8 @@ test(
       assert.deepEqual(sub12, [], `screenui labels below 12px floor: ${JSON.stringify(sub12)}`);
       // S1-6: rendered #text-input placeholder meets WCAG AA 4.5:1 against input background.
       await assertPlaceholderContrast(page, "#text-input", "screenui live 1440x900");
+      await page.keyboard.press("Escape");
+      await page.click("#text-close");
 
       for (const vp of VIEWPORTS) {
         await page.setViewportSize({ width: vp.width, height: vp.height });
@@ -667,31 +659,15 @@ test(
           assert.ok(inputFontSize >= 16, `screenui ${vp.name}: #text-input fontSize=${inputFontSize}px < 16px`);
         }
         if (vp.name === "320x568" || vp.name === "390x844") {
-          // S1-4: narrow viewports expose rights and link telemetry inside #diagnostics,
-          // and toggling link row hidden/visible while Diagnostics is open preserves #stage geometry (0px delta).
-          await page.locator("#diagnostics summary").click();
-          const diagRights = await page.locator("#diag-rights").textContent();
-          const diagLink = await page.locator("#diag-link").textContent();
-          assert.equal(diagRights, "interact", `screenui ${vp.name}: expected #diag-rights=interact`);
-          assert.ok(
-            diagLink?.includes("relay") && diagLink.includes("epoch 2"),
-            `screenui ${vp.name}: expected #diag-link telemetry, got ${diagLink}`,
-          );
-          const beforeStage = await page.locator("#stage").boundingBox();
-          await page.evaluate(() => {
-            const row = document.getElementById("diag-link-row");
-            if (row) row.hidden = true;
-          });
-          const hiddenStage = await page.locator("#stage").boundingBox();
-          await page.evaluate(() => {
-            const row = document.getElementById("diag-link-row");
-            if (row) row.hidden = false;
-          });
-          const restoredStage = await page.locator("#stage").boundingBox();
-          assert.ok(beforeStage && hiddenStage && restoredStage);
-          assert.equal(Math.round(hiddenStage.height), Math.round(beforeStage.height), `screenui ${vp.name}: #diag-link-row toggle changed #stage height`);
-          assert.equal(Math.round(restoredStage.height), Math.round(beforeStage.height), `screenui ${vp.name}: #diag-link-row restore changed #stage height`);
-          await page.locator("#diagnostics summary").click();
+          // The details popover carries what a narrow bar has no room for,
+          // and opening it never resizes the stage.
+          await page.click("#details-btn");
+          assert.equal(await page.locator("#fact-rights").textContent(), "View and control");
+          assert.equal(await page.locator("#fact-rtt").textContent(), "112 ms");
+          assert.match((await page.locator("#fact-path").textContent()) ?? "", /relay/);
+          const openStage = await page.locator("#stage").boundingBox();
+          assert.deepEqual(openStage, rect, `screenui ${vp.name}: opening the details changed #stage`);
+          await page.keyboard.press("Escape");
         }
         if (vp.name === "1440x900" || vp.name === "390x844" || vp.name === "844x390") {
           await maybeShot(page, `screenui-live-${vp.name}.png`);
@@ -701,7 +677,7 @@ test(
       await assertCleanPage(page, col, "screenui");
       await ctx.close();
 
-      // S1-1 live token propagation proof: mutating dark --accent in /tokens.css takes effect
+      // S1-1 live token propagation proof: mutating --accent in /tokens.css takes effect
       // on screenui under BOTH OS light and OS dark themes (proving zero palette shadowing).
       const uiProcTok = await startTestProc(
         screenPageBin,
@@ -718,7 +694,7 @@ test(
         const tokPage = await tokCtx.newPage();
         await tokPage.route("**/tokens.css", async (route) => {
           const resp = await route.fetch();
-          const body = (await resp.text()).replace("--accent: #0a84ff;", "--accent: #77ccff;");
+          const body = (await resp.text()).replace("--accent: #0b5cd1;", "--accent: #77ccff;");
           await route.fulfill({ response: resp, body });
         });
         await tokPage.goto(uiProcTok.ready, { waitUntil: "domcontentloaded" });
@@ -757,6 +733,8 @@ test(
         await touchPage.waitForFunction(() => document.getElementById("conn-state")?.textContent === "Live", null, {
           timeout: 15_000,
         });
+        await touchPage.click("#type-btn");
+        await touchPage.click("#details-btn");
         await assertCoarseTargets(touchPage, "screenui coarse 390x844");
         await touchPage.setViewportSize({ width: 320, height: 568 });
         await assertCoarseTargets(touchPage, "screenui coarse 320x568");

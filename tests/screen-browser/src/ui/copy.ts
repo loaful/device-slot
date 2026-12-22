@@ -1,513 +1,320 @@
 /**
- * Bilingual EN/ZH copy table for screenui (default "en" to keep deterministic
- * test assertions and <html lang="en">, switchable live via #lang-switch).
+ * Every word on the preview page, in both languages. Wire codes never reach
+ * the page as text: they map to a sentence here, and the raw code stays in the
+ * technical details.
  */
+import type { Lang } from "../lang.js";
+import type { LinkFacts, LinkPath } from "../shell.js";
+import type { EndReason, FatalKind, ScreenPhase } from "./model.js";
 
-export type ScreenLang = "en" | "zh";
-
-export type FatalKind = "already_used" | "released" | "unreachable" | "exchange_failed";
-
-export interface EndCopyEntry {
+export interface Message {
   title: string;
   detail: string;
 }
 
 export interface ScreenCopy {
   langAttr: string;
-  langLabel: string;
   title: string;
-  stageAria: string;
-  railAria: string;
-  controlsAria: string;
+  screenAria: string;
+  keysAria: string;
 
-  // Status bar phase readouts (never raw wire enums)
-  phaseLive: string;
-  phaseBooting: (bootPhase?: string) => string;
-  phaseReconnecting: string;
-  phaseSwitching: string;
-  phaseWaiting: string;
-  phaseConnecting: string;
-  phaseReleased: string;
-  phaseEnded: string;
-  phaseDisconnected: string;
-  phaseUnavailable: string;
+  live: string;
+  viewOnly: string;
+  timeLeft: string;
+  fallbackDevice: string;
 
-  // Rights & countdown
-  rightsView: string;
-  rightsInteract: string;
-  rightsDebug: string;
-  rightsPending: string;
-  countdownTitle: string;
-  countdownLease: (rem: string) => string;
-  countdownOffer: (rem: string) => string;
-  countdownExpired: string;
-  countdownNone: string;
-  linkTitle: string;
-  fingerprintLabel: (fp: string) => string;
+  connecting: Message;
+  /** `status` is the header line; the message tells the borrower what to do. */
+  waiting: Message & { status: string };
+  waitingWithoutLink: Message;
+  booting: Message;
+  switching: string;
+  reconnecting: string;
+  released: Message;
+  endedWaiting: Message;
+  disconnected: Message;
+  ended: Record<string, Message> & { fallback: Message };
+  fatal: Record<FatalKind, Message>;
 
-  // Release button & confirmation
-  releaseLabel: string;
-  releasingLabel: string;
-  releasedLabel: string;
-  releaseConfirm: string;
-  releaseSuccessNote: string;
-  releaseFailedNote: (err: string) => string;
+  copyLink: string;
+  linkCopied: string;
+  copyFailed: string;
+  fingerprint: string;
 
-  // In-stage overlays
-  overlayWaitingTitle: string;
-  overlayWaitingDetail: (fp?: string) => string;
-  overlayConnectingTitle: string;
-  overlayConnectingDetail: string;
-  overlayBootingTitle: string;
-  overlayBootingDetail: (bootPhase?: string) => string;
-  overlaySwitchingTitle: string;
-  overlaySwitchingDetail: (targetPath?: string) => string;
-  overlayReconnectingTitle: string;
-  overlayReconnectingDetail: (reason?: string) => string;
-  overlayDisconnectedTitle: string;
-  overlayDisconnectedDetail: string;
-  overlayWaitingEndedTitle: string;
-  overlayWaitingEndedDetail: string;
-  overlayReleasedTitle: string;
-  overlayReleasedDetail: string;
+  returnDevice: string;
+  returning: string;
+  returnTitle: (device: string) => string;
+  returnDetail: (borrowed: boolean) => string;
+  returnCancel: string;
+  returnConfirm: string;
+  returnFailed: (err: string) => string;
 
-  // Waiting handoff copy-link action
-  copyLendLink: string;
-  copyLendLinkCopied: string;
-  copyLendLinkFailed: string;
+  keys: Record<"back" | "home" | "recents" | "volumeUp" | "volumeDown" | "power" | "lock" | "type", string>;
+  typeAria: string;
+  typePlaceholder: string;
+  typeClose: string;
+  typeSend: string;
+  inputRefused: (code: string) => string;
 
-  // Hardware deck & iOS text drawer
-  deckNavigation: string;
-  deckHardware: string;
-  deckText: string;
-  keyBack: string;
-  keyBackTitle: string;
-  keyHome: string;
-  keyHomeTitle: string;
-  keyRecents: string;
-  keyRecentsTitle: string;
-  keyVolDown: string;
-  keyVolDownTitle: string;
-  keyVolUp: string;
-  keyVolUpTitle: string;
-  keyPower: string;
-  keyLock: string;
-  drawerShowKeyboard: string;
-  drawerHideKeyboard: string;
-  textPlaceholder: string;
-  textAria: string;
-  textSend: string;
-
-  // View-only Live Monitor Inspector
-  viewOnlyBadge: string;
-  viewOnlyCopy: string;
-  inspectorHeading: string;
-  inspDevice: string;
-  inspDisplay: string;
-  inspCodec: string;
-  inspLink: string;
-  inspLease: string;
-  inspPortrait: string;
-  inspLandscape: string;
-  inspLocalUSB: string;
-  inspActive: string;
-  inspPending: string;
-
-  // Diagnostics
-  diagSummary: string;
-  diagRights: string;
-  diagLink: string;
-
-  // Input refusal notice
-  inputRefused: (code: string, message: string) => string;
-
-  // Plain-language end-code mapping (raw code stays in Diagnostics #screen-status)
-  ended: Record<string, EndCopyEntry> & { fallback: EndCopyEntry };
-
-  // Plain-language fatal boot/reload states
-  fatal: Record<FatalKind, EndCopyEntry>;
+  details: string;
+  detailsAria: (summary: string) => string;
+  linkPaused: string;
+  factPath: string;
+  factRtt: string;
+  factHistory: string;
+  none: string;
+  factPicture: string;
+  factRights: string;
+  factLease: string;
+  paths: Record<LinkPath, string>;
+  localPath: string;
+  linkHistory: (link: LinkFacts) => string;
+  rights: Record<string, string>;
+  language: string;
+  raw: string;
 }
 
-const BOOT_PHASE_ZH: Record<string, string> = {
-  booting: "启动中",
-  migration: "迁移中",
-  wda: "正在准备屏幕服务",
-};
-
-const RECONNECT_REASON_ZH: Record<string, string> = {
-  lane_lost: "通道中断",
-  carrier_lost: "链路中断",
-  planned_switch: "切换路径",
-  degraded: "网络波动",
-};
-
-export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
-  en: {
-    langAttr: "en",
-    langLabel: "Language",
-    title: "device-slot screen",
-    stageAria: "Device screen",
-    railAria: "Device hardware rail",
-    controlsAria: "Device controls",
-
-    phaseLive: "Live",
-    phaseBooting: (bp) => `Booting${bp ? ` (${bp})` : ""}…`,
-    phaseReconnecting: "Reconnecting…",
-    phaseSwitching: "Switching path…",
-    phaseWaiting: "Waiting…",
-    phaseConnecting: "Connecting…",
-    phaseReleased: "Released",
-    phaseEnded: "Ended",
-    phaseDisconnected: "Disconnected",
-    phaseUnavailable: "Unavailable",
-
-    rightsView: "View only",
-    rightsInteract: "interact",
-    rightsDebug: "debug",
-    rightsPending: "pending",
-    countdownTitle: "Lease time left",
-    countdownLease: (rem) => `Lease ${rem}`,
-    countdownOffer: (rem) => `Offer ${rem}`,
-    countdownExpired: "expired",
-    countdownNone: "No lease info",
-    linkTitle: "Link: path, epoch, round trip, reconnects",
-    fingerprintLabel: (fp) => `Fingerprint ${fp}`,
-
-    releaseLabel: "Release lease",
-    releasingLabel: "Releasing…",
-    releasedLabel: "Released",
-    releaseConfirm: "Release this lease? The screen session ends and the device returns to the pool.",
-    releaseSuccessNote: "Lease released. You can close this tab.",
-    releaseFailedNote: (err) => `Release failed: ${err}`,
-
-    overlayWaitingTitle: "Waiting for device owner",
-    overlayWaitingDetail: (fp) =>
-      fp
-        ? `Fingerprint ${fp} · Starts automatically when they click Grant.`
-        : "Share the lend link with the owner. Live preview starts on Grant.",
-    overlayConnectingTitle: "Connecting…",
-    overlayConnectingDetail: "Opening encrypted device screen channel.",
-    overlayBootingTitle: "Booting device…",
-    overlayBootingDetail: (bp) => (bp ? `Phase: ${bp}` : "Preparing live stream"),
-    overlaySwitchingTitle: "Switching path…",
-    overlaySwitchingDetail: (p) => (p ? `Target: ${p}` : "Optimizing transport path"),
-    overlayReconnectingTitle: "Reconnecting…",
-    overlayReconnectingDetail: (r) => (r ? `Holding last frame (${r})` : "Holding last frame"),
-    overlayDisconnectedTitle: "Stream disconnected",
-    overlayDisconnectedDetail: "The connection to the screen stream closed.",
-    overlayWaitingEndedTitle: "Session ended",
-    overlayWaitingEndedDetail: "The session ended before live screen video started.",
-    overlayReleasedTitle: "Lease released",
-    overlayReleasedDetail: "You can close this tab.",
-
-    copyLendLink: "Copy lend link",
-    copyLendLinkCopied: "Link copied",
-    copyLendLinkFailed: "Clipboard blocked. Copy the lend link from your terminal.",
-
-    deckNavigation: "Navigation",
-    deckHardware: "Hardware",
-    deckText: "Text Input",
-    keyBack: "Back",
-    keyBackTitle: "Back (Esc)",
-    keyHome: "Home",
-    keyHomeTitle: "Home",
-    keyRecents: "Recents",
-    keyRecentsTitle: "Recent apps",
-    keyVolDown: "Vol −",
-    keyVolDownTitle: "Volume down",
-    keyVolUp: "Vol +",
-    keyVolUpTitle: "Volume up",
-    keyPower: "Power",
-    keyLock: "Lock",
-    drawerShowKeyboard: "Keyboard",
-    drawerHideKeyboard: "Hide keyboard",
-    textPlaceholder: "Type text to send",
-    textAria: "Text to send to device",
-    textSend: "Send",
-
-    viewOnlyBadge: "View only",
-    viewOnlyCopy: "Input controls are disabled for this lease.",
-    inspectorHeading: "Live Monitor",
-    inspDevice: "Device",
-    inspDisplay: "Display",
-    inspCodec: "Stream",
-    inspLink: "Link",
-    inspLease: "Lease",
-    inspPortrait: "Portrait",
-    inspLandscape: "Landscape",
-    inspLocalUSB: "Local USB",
-    inspActive: "Active",
-    inspPending: "Waiting…",
-
-    diagSummary: "Diagnostics",
-    diagRights: "Rights",
-    diagLink: "Link",
-
-    inputRefused: (code, msg) => `Last input refused: ${code} ${msg}`.trim(),
-
-    ended: {
-      preempted: {
-        title: "Session stopped",
-        detail: "Device access was revoked or replaced by another session.",
-      },
-      lease_expired: {
-        title: "Lease expired",
-        detail: "The lease duration ended and the screen session closed.",
-      },
-      slot_offline: {
-        title: "Device disconnected",
-        detail: "The device went offline or its screen stream stopped.",
-      },
-      cleanup_pending: {
-        title: "Device pending cleanup",
-        detail: "Previous cleanup could not be confirmed; the device is safely parked until unparked on the host.",
-      },
-      screen_budget_exhausted: {
-        title: "Stream limit reached",
-        detail: "This lease reached its screen transfer limit; CLI access may stay active.",
-      },
-      capability_unsupported: {
-        title: "Screen unsupported",
-        detail: "This session does not support live screen streaming.",
-      },
-      wda_unavailable: {
-        title: "Screen stream unavailable",
-        detail: "WebDriverAgent is unavailable; CLI access may still be active.",
-      },
-      superseded: {
-        title: "Session superseded",
-        detail: "The active screen stream moved to a newer generation.",
-      },
-      internal: {
-        title: "Stream interrupted",
-        detail: "An unexpected host or transport error closed the screen stream.",
-      },
-      ok: {
-        title: "Session finished",
-        detail: "The screen session completed cleanly.",
-      },
-      owner_revoked: {
-        title: "Stopped by device owner",
-        detail: "The device owner stopped lending this device.",
-      },
-      caller_released: {
-        title: "Lease released",
-        detail: "The session ended cleanly. You can close this tab.",
-      },
-      fallback: {
-        title: "Session ended",
-        detail: "The screen session closed.",
-      },
-    },
-
-    fatal: {
-      already_used: {
-        title: "Link already used",
-        detail: "Run `device-slot screen ui` again to open a fresh session link.",
-      },
-      released: {
-        title: "Lease released",
-        detail: "You can close this tab.",
-      },
-      unreachable: {
-        title: "Session no longer running",
-        detail: "Run `device-slot screen ui` again to open a fresh session link.",
-      },
-      exchange_failed: {
-        title: "Could not start session",
-        detail: "The one-time link was rejected or expired. Request a new link.",
-      },
-    },
-  },
+export const SCREEN_COPY: Record<Lang, ScreenCopy> = {
   zh: {
     langAttr: "zh-CN",
-    langLabel: "语言",
-    title: "device-slot 实时屏幕",
-    stageAria: "设备实时画面",
-    railAria: "设备硬件控制栏",
-    controlsAria: "设备按键控制",
+    title: "设备屏幕",
+    screenAria: "设备屏幕，可用鼠标和键盘操作",
+    keysAria: "设备按键",
 
-    phaseLive: "实时画面",
-    phaseBooting: (bp) => `启动中${bp ? `（${BOOT_PHASE_ZH[bp] ?? bp}）` : ""}…`,
-    phaseReconnecting: "正在重连…",
-    phaseSwitching: "切换路径…",
-    phaseWaiting: "等待授权…",
-    phaseConnecting: "连接中…",
-    phaseReleased: "已释放",
-    phaseEnded: "已结束",
-    phaseDisconnected: "已断开",
-    phaseUnavailable: "不可用",
+    live: "画面已连接",
+    viewOnly: "仅观看",
+    timeLeft: "还剩",
+    fallbackDevice: "设备",
 
-    rightsView: "仅查看",
-    rightsInteract: "可操作",
-    rightsDebug: "调试权限",
-    rightsPending: "待确认",
-    countdownTitle: "租约剩余时间",
-    countdownLease: (rem) => `租约 ${rem}`,
-    countdownOffer: (rem) => `邀请 ${rem}`,
-    countdownExpired: "已到期",
-    countdownNone: "无租约信息",
-    linkTitle: "链路状态：路径、代际、延迟与重连次数",
-    fingerprintLabel: (fp) => `指纹 ${fp}`,
-
-    releaseLabel: "释放租约",
-    releasingLabel: "正在释放…",
-    releasedLabel: "已释放",
-    releaseConfirm: "确定释放此租约？屏幕会话将立即结束，设备会归还设备池。",
-    releaseSuccessNote: "租约已释放，现在可以关闭此标签页。",
-    releaseFailedNote: (err) => `释放失败：${err}`,
-
-    overlayWaitingTitle: "等待设备持有人授权",
-    overlayWaitingDetail: (fp) =>
-      fp ? `指纹 ${fp} · 对方点击“授权”后自动接入画面。` : "请将借出链接发给持有人，对方授权后自动开始投屏。",
-    overlayConnectingTitle: "正在连接…",
-    overlayConnectingDetail: "正在建立加密设备画面通道。",
-    overlayBootingTitle: "正在启动设备…",
-    overlayBootingDetail: (bp) => (bp ? `阶段：${BOOT_PHASE_ZH[bp] ?? bp}` : "正在准备实时画面"),
-    overlaySwitchingTitle: "正在切换传输路径…",
-    overlaySwitchingDetail: (p) => (p ? `目标路径：${p}` : "正在优化连接路径"),
-    overlayReconnectingTitle: "正在恢复连接…",
-    overlayReconnectingDetail: (r) =>
-      r ? `保留上一帧画面（${RECONNECT_REASON_ZH[r] ?? r}）` : "保留上一帧画面",
-    overlayDisconnectedTitle: "画面连接已断开",
-    overlayDisconnectedDetail: "与本地屏幕通道的连接已关闭。",
-    overlayWaitingEndedTitle: "会话已结束",
-    overlayWaitingEndedDetail: "在实时画面接入前，本次借用或屏幕会话已结束。",
-    overlayReleasedTitle: "租约已释放",
-    overlayReleasedDetail: "现在可以安全关闭此标签页。",
-
-    copyLendLink: "复制借出链接",
-    copyLendLinkCopied: "已复制链接",
-    copyLendLinkFailed: "浏览器拒绝写入剪贴板，请从终端复制借出链接。",
-
-    deckNavigation: "导航按键",
-    deckHardware: "硬件按键",
-    deckText: "文本输入",
-    keyBack: "返回",
-    keyBackTitle: "返回 (Esc)",
-    keyHome: "主屏",
-    keyHomeTitle: "主屏",
-    keyRecents: "多任务",
-    keyRecentsTitle: "最近任务",
-    keyVolDown: "音量 −",
-    keyVolDownTitle: "降低音量",
-    keyVolUp: "音量 +",
-    keyVolUpTitle: "提高音量",
-    keyPower: "电源",
-    keyLock: "锁屏",
-    drawerShowKeyboard: "文本键盘",
-    drawerHideKeyboard: "收起键盘",
-    textPlaceholder: "输入要发送的文字",
-    textAria: "发送到设备的文字",
-    textSend: "发送",
-
-    viewOnlyBadge: "仅查看",
-    viewOnlyCopy: "此租约仅开放画面监看，已禁用触控与按键输入。",
-    inspectorHeading: "实时监看参数",
-    inspDevice: "设备",
-    inspDisplay: "分辨率",
-    inspCodec: "画面流",
-    inspLink: "链路",
-    inspLease: "租约",
-    inspPortrait: "竖屏",
-    inspLandscape: "横屏",
-    inspLocalUSB: "本地直连",
-    inspActive: "使用中",
-    inspPending: "等待中…",
-
-    diagSummary: "诊断信息",
-    diagRights: "权限",
-    diagLink: "链路",
-
-    inputRefused: (code, msg) => `输入被拒绝：${code} ${msg}`.trim(),
-
+    connecting: { title: "正在连接", detail: "连上后，画面会出现在这里" },
+    waiting: { status: "等待设备主人同意", title: "把链接发给设备主人", detail: "对方同意后，画面会出现在这里" },
+    waitingWithoutLink: { title: "等待设备主人同意", detail: "对方同意后，画面会出现在这里" },
+    booting: { title: "正在启动设备", detail: "可能需要一两分钟" },
+    switching: "正在切换连接",
+    reconnecting: "正在重连，画面已暂停",
+    released: { title: "设备已归还", detail: "可以关闭这个标签页" },
+    endedWaiting: { title: "借用没有开始", detail: "邀请已结束。需要的话，重新发起一次借用" },
+    disconnected: { title: "画面已断开", detail: "本机的 device-slot 已停止提供画面" },
     ended: {
-      preempted: {
-        title: "会话已停止",
-        detail: "设备访问权限已被撤销，或已被其他会话接管。",
-      },
-      lease_expired: {
-        title: "租约已到期",
-        detail: "借用时长已结束，屏幕会话已自动关闭。",
-      },
-      slot_offline: {
-        title: "设备已断开连接",
-        detail: "设备离线或屏幕采集流已中断。",
-      },
-      cleanup_pending: {
-        title: "设备待清理隔离",
-        detail: "设备或屏幕清理未能确认，槽位已被安全隔离；需在设备端恢复后重新借用。",
-      },
-      screen_budget_exhausted: {
-        title: "画面传输已达上限",
-        detail: "本次租约已达到屏幕传输额度上限，CLI 通道可能仍保持在线。",
-      },
-      capability_unsupported: {
-        title: "不支持实时屏幕",
-        detail: "当前会话不支持实时屏幕画面。",
-      },
-      wda_unavailable: {
-        title: "屏幕画面不可用",
-        detail: "WebDriverAgent 当前不可用，CLI 调试通道可能仍保持在线。",
-      },
-      superseded: {
-        title: "画面通道已切换",
-        detail: "当前屏幕流已被新的通道代际替代。",
-      },
-      internal: {
-        title: "屏幕流异常中断",
-        detail: "主机或传输通道发生异常，屏幕会话已关闭。",
-      },
-      ok: {
-        title: "会话已完成",
-        detail: "本次屏幕会话已正常结束。",
-      },
-      owner_revoked: {
-        title: "设备持有人已停止借出",
-        detail: "设备持有人已撤销本次借出授权。",
-      },
-      caller_released: {
-        title: "租约已释放",
-        detail: "本次会话已正常结束，可以关闭此标签页。",
-      },
-      fallback: {
-        title: "会话已结束",
-        detail: "屏幕会话已关闭。",
-      },
+      preempted: { title: "设备已被收回", detail: "设备主人收回了设备，或另一个会话接管了它" },
+      owner_revoked: { title: "设备主人收回了设备", detail: "需要继续的话，重新发起一次借用" },
+      lease_expired: { title: "借用时间到了", detail: "需要继续的话，重新发起一次借用" },
+      slot_offline: { title: "设备断开了连接", detail: "检查设备是否还连着电脑、有没有关机" },
+      cleanup_pending: { title: "设备暂时不能借用", detail: "上次借用没有清理干净，需要在设备所在的电脑上恢复" },
+      screen_budget_exhausted: { title: "画面流量用完了", detail: "这次借用的画面流量有上限。命令行可能仍然可用" },
+      capability_unsupported: { title: "这台设备不能显示画面", detail: "命令行可能仍然可用" },
+      wda_unavailable: { title: "暂时看不到画面", detail: "iOS 的屏幕组件没有启动。命令行可能仍然可用" },
+      superseded: { title: "画面在别处打开了", detail: "关闭这个标签页，回到新打开的那个" },
+      internal: { title: "画面意外中断", detail: "重新运行 device-slot screen ui 再试一次" },
+      ok: { title: "借用已结束", detail: "可以关闭这个标签页" },
+      caller_released: { title: "设备已归还", detail: "可以关闭这个标签页" },
+      fallback: { title: "借用已结束", detail: "需要继续的话，重新发起一次借用" },
+    },
+    fatal: {
+      already_used: { title: "这个链接已经用过了", detail: "重新运行 device-slot screen ui，会得到新链接" },
+      released: { title: "设备已归还", detail: "可以关闭这个标签页" },
+      unreachable: { title: "屏幕服务已停止", detail: "重新运行 device-slot screen ui，会得到新链接" },
+      exchange_failed: { title: "打不开这个链接", detail: "它可能已过期。重新运行 device-slot screen ui，会得到新链接" },
     },
 
-    fatal: {
-      already_used: {
-        title: "会话链接已失效",
-        detail: "此一次性链接已被使用或已过期，请重新运行 device-slot screen ui 获取新链接。",
-      },
-      released: {
-        title: "租约已释放",
-        detail: "本次租约已结束，现在可以关闭此标签页。",
-      },
-      unreachable: {
-        title: "屏幕服务已停止",
-        detail: "本地屏幕服务已退出，请重新运行 device-slot screen ui 打开新会话。",
-      },
-      exchange_failed: {
-        title: "无法建立屏幕会话",
-        detail: "一次性会话链接无效或已过期，请重新打开最新链接。",
-      },
+    copyLink: "复制链接",
+    linkCopied: "已复制",
+    copyFailed: "浏览器不允许复制，请从终端复制链接",
+    fingerprint: "你的指纹，供对方核对",
+
+    returnDevice: "归还设备",
+    returning: "正在归还",
+    returnTitle: (d) => `归还 ${d}？`,
+    returnDetail: (borrowed) =>
+      borrowed ? "画面会立即断开。想再用，需要对方重新同意。" : "画面会立即断开，别人就可以使用这台设备了。",
+    returnCancel: "继续使用",
+    returnConfirm: "归还",
+    returnFailed: (err) => `没有归还成功，请再试一次（${err}）`,
+
+    keys: {
+      back: "返回 (Esc)",
+      home: "主屏幕",
+      recents: "最近任务",
+      volumeUp: "音量加",
+      volumeDown: "音量减",
+      power: "电源",
+      lock: "锁定",
+      type: "输入文字",
     },
+    typeAria: "要输入到设备的文字",
+    typePlaceholder: "先点一下设备上的输入框",
+    typeClose: "关闭",
+    typeSend: "输入到设备",
+    inputRefused: (code) => `设备没有接受刚才的操作（${code}）`,
+
+    details: "详情",
+    detailsAria: (s) => `连接详情，${s}`,
+    linkPaused: "重连中",
+    factPath: "连接",
+    factRtt: "往返延迟",
+    factHistory: "连接变化",
+    none: "暂无",
+    factPicture: "画面",
+    factRights: "权限",
+    factLease: "借用编号",
+    paths: { direct_lan: "局域网直连", direct_p2p: "点对点直连", turn_udp: "经对方的中转服务器", relay: "经中继服务" },
+    localPath: "本机",
+    linkHistory: (l) =>
+      [l.reconnects ? `重连 ${l.reconnects} 次` : "", l.switches ? `切换 ${l.switches} 次` : ""]
+        .filter(Boolean)
+        .join("，"),
+    rights: { view: "仅观看", interact: "查看与操作", debug: "查看、操作与调试" },
+    language: "语言",
+    raw: "技术信息",
+  },
+  en: {
+    langAttr: "en",
+    title: "Device screen",
+    screenAria: "Device screen, use the mouse and keyboard",
+    keysAria: "Device keys",
+
+    live: "Live",
+    viewOnly: "View only",
+    timeLeft: "Left",
+    fallbackDevice: "Device",
+
+    connecting: { title: "Connecting", detail: "The picture appears here once connected" },
+    waiting: {
+      status: "Waiting for the owner",
+      title: "Send the link to the owner",
+      detail: "The picture appears here once they agree",
+    },
+    waitingWithoutLink: { title: "Waiting for the owner", detail: "The picture appears here once they agree" },
+    booting: { title: "Starting the device", detail: "This can take a minute or two" },
+    switching: "Switching connection",
+    reconnecting: "Reconnecting, picture paused",
+    released: { title: "Device returned", detail: "You can close this tab" },
+    endedWaiting: { title: "The loan never started", detail: "The invitation ended. Ask to borrow again if you still need it" },
+    disconnected: { title: "Picture disconnected", detail: "device-slot stopped serving it on this computer" },
+    ended: {
+      preempted: { title: "Device taken back", detail: "The owner took it back, or another session took over" },
+      owner_revoked: { title: "The owner took the device back", detail: "Ask to borrow again if you still need it" },
+      lease_expired: { title: "Time is up", detail: "Ask to borrow again if you still need it" },
+      slot_offline: { title: "Device disconnected", detail: "Check that it is still plugged in and switched on" },
+      cleanup_pending: { title: "Device not available", detail: "The last loan was not cleaned up. Restore it on the computer it is attached to" },
+      screen_budget_exhausted: { title: "Picture data used up", detail: "Each loan has a picture limit. The command line may still work" },
+      capability_unsupported: { title: "No picture for this device", detail: "The command line may still work" },
+      wda_unavailable: { title: "No picture right now", detail: "The iOS screen component did not start. The command line may still work" },
+      superseded: { title: "Opened somewhere else", detail: "Close this tab and use the newer one" },
+      internal: { title: "Picture interrupted", detail: "Run device-slot screen ui to try again" },
+      ok: { title: "Loan finished", detail: "You can close this tab" },
+      caller_released: { title: "Device returned", detail: "You can close this tab" },
+      fallback: { title: "Loan finished", detail: "Ask to borrow again if you still need it" },
+    },
+    fatal: {
+      already_used: { title: "This link was already used", detail: "Run device-slot screen ui to get a new one" },
+      released: { title: "Device returned", detail: "You can close this tab" },
+      unreachable: { title: "Screen service stopped", detail: "Run device-slot screen ui to get a new link" },
+      exchange_failed: { title: "This link does not open", detail: "It may have expired. Run device-slot screen ui to get a new one" },
+    },
+
+    copyLink: "Copy link",
+    linkCopied: "Copied",
+    copyFailed: "The browser blocked copying. Copy the link from your terminal",
+    fingerprint: "Your fingerprint, for them to check",
+
+    returnDevice: "Return",
+    returning: "Returning",
+    returnTitle: (d) => `Return ${d}?`,
+    returnDetail: (borrowed) =>
+      borrowed
+        ? "The picture stops right away. To use it again, the owner has to agree again."
+        : "The picture stops right away and others can use the device.",
+    returnCancel: "Keep using",
+    returnConfirm: "Return",
+    returnFailed: (err) => `The device was not returned. Try again (${err})`,
+
+    keys: {
+      back: "Back (Esc)",
+      home: "Home",
+      recents: "Recent apps",
+      volumeUp: "Volume up",
+      volumeDown: "Volume down",
+      power: "Power",
+      lock: "Lock",
+      type: "Type text",
+    },
+    typeAria: "Text to type on the device",
+    typePlaceholder: "Tap a text field on the device first",
+    typeClose: "Close",
+    typeSend: "Type on device",
+    inputRefused: (code) => `The device did not accept that (${code})`,
+
+    details: "Details",
+    detailsAria: (s) => `Connection details, ${s}`,
+    linkPaused: "Paused",
+    factPath: "Connection",
+    factRtt: "Round trip",
+    factHistory: "Changes",
+    none: "None yet",
+    factPicture: "Picture",
+    factRights: "Access",
+    factLease: "Loan ID",
+    paths: { direct_lan: "Direct, same network", direct_p2p: "Direct, over the internet", turn_udp: "Through the owner's relay", relay: "Through the relay service" },
+    localPath: "This computer",
+    linkHistory: (l) =>
+      [
+        l.reconnects ? `reconnected ${l.reconnects}×` : "",
+        l.switches ? `switched ${l.switches}×` : "",
+      ]
+        .filter(Boolean)
+        .join(", "),
+    rights: { view: "View only", interact: "View and control", debug: "View, control and debug" },
+    language: "Language",
+    raw: "Technical details",
   },
 };
 
-export function resolveEndCopy(
-  lang: ScreenLang,
-  code: string | undefined,
-  message?: string,
-): EndCopyEntry {
-  const table = SCREEN_COPY[lang].ended;
-  if (code === "capability_unsupported" && message && /wda_unavailable/i.test(message)) {
-    return table.wda_unavailable!;
+export function endMessage(lang: Lang, reason: EndReason): Message {
+  const c = SCREEN_COPY[lang];
+  switch (reason.by) {
+    case "released":
+      return c.released;
+    case "waiting":
+      return c.endedWaiting;
+    case "disconnected":
+      return c.disconnected;
+    case "fatal":
+      return c.fatal[reason.fatal];
+    case "host": {
+      const code =
+        reason.code === "capability_unsupported" && /wda_unavailable/i.test(reason.message ?? "")
+          ? "wda_unavailable"
+          : reason.code;
+      return Object.hasOwn(c.ended, code) ? c.ended[code]! : c.ended.fallback;
+    }
   }
-  if (code && Object.prototype.hasOwnProperty.call(table, code)) {
-    return table[code]!;
+}
+
+export interface PhaseText {
+  /** The state in a few words: the header before a device is known, and what a screen reader hears. */
+  status: string;
+  /** What the glass says, or null when the picture speaks for itself. */
+  message: Message | null;
+}
+
+export function phaseText(lang: Lang, phase: ScreenPhase, hasLink: boolean): PhaseText {
+  const c = SCREEN_COPY[lang];
+  const say = (message: Message): PhaseText => ({ status: message.title, message });
+  switch (phase.kind) {
+    case "live":
+      return { status: c.live, message: null };
+    case "waiting":
+      return hasLink ? { status: c.waiting.status, message: c.waiting } : say(c.waitingWithoutLink);
+    case "connecting":
+      return say(c.connecting);
+    case "booting":
+      return say(c.booting);
+    case "switching":
+      return say({ title: c.switching, detail: "" });
+    case "reconnecting":
+      return say({ title: c.reconnecting, detail: "" });
+    case "ended":
+      return say(endMessage(lang, phase.reason));
   }
-  return table.fallback;
 }

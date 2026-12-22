@@ -3,8 +3,6 @@
  * Zero DOM dependencies; shared by the lendui browser bundle and unit tests.
  */
 
-export type Lang = "zh" | "en";
-
 export type LendPhase = "connecting" | "pending" | "granting" | "active" | "ended";
 
 export type Rights = "debug" | "interact" | "view" | "info" | string;
@@ -160,14 +158,7 @@ export interface StateSnapshot {
   ended_at?: string;
 }
 
-export type BusyAction =
-  | ""
-  | "cancel-connecting"
-  | "refresh"
-  | "grant"
-  | "deny"
-  | "cancel"
-  | "stop";
+export type BusyAction = "" | "cancel" | "grant" | "deny" | "stop";
 
 export interface ApiError extends Error {
   status?: number;

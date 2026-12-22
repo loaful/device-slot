@@ -226,8 +226,8 @@ func TestLendUISecurityBoundaryFakeBrowser(t *testing.T) {
 			if !strings.Contains(text, "color-scheme: light dark") {
 				t.Fatalf("tokens.css missing color-scheme: light dark")
 			}
-			if !strings.Contains(text, "prefers-color-scheme: light") || !strings.Contains(text, `data-theme="dark"`) {
-				t.Fatalf("tokens.css missing light/darkroom theme selectors")
+			if !strings.Contains(text, "prefers-color-scheme: dark") || !strings.Contains(text, `:not([data-theme="light"])`) {
+				t.Fatalf("tokens.css must follow the OS into dark except on a page pinned to light")
 			}
 			if strings.Contains(text, "—") {
 				t.Fatalf("tokens.css contains em-dash")
@@ -446,7 +446,7 @@ func TestLendUILifecycleRefreshGrantTabCloseReopenStopAndCallerReleased(t *testi
 			t.Fatalf("negative ttl = %d, want 400", resp.StatusCode)
 		}
 
-		// Owner authorizes phone (transport_id bumps 5 -> 9) and clicks Check Again.
+		// Owner authorizes phone (transport_id bumps 5 -> 9) and the page refreshes.
 		mu.Lock()
 		curDevs = []lend.DeviceOption{{Serial: "USB-UNAUTH", State: "device", Model: "Pixel_9", TransportID: 9}}
 		mu.Unlock()
@@ -1026,83 +1026,15 @@ func TestLendUIAppJSClientBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	harness := `
+	harness := fakePageJS(t) + `
 const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
 const code = fs.readFileSync(process.argv[1], "utf8");
 
-function makeElement(id) {
-  const el = {
-    id,
-    hidden: false,
-    disabled: false,
-    checked: false,
-    textContent: "",
-    className: "",
-    type: "",
-    name: "",
-    value: "",
-    parentNode: null,
-    attrs: {},
-    children: [],
-    listeners: {},
-    focused: false,
-    get firstChild() { return this.children[0] || null; },
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
-    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
-    removeChild(child) {
-      const idx = this.children.indexOf(child);
-      if (idx >= 0) this.children.splice(idx, 1);
-      child.parentNode = null;
-      return child;
-    },
-    addEventListener(ev, fn) {
-      (this.listeners[ev] = this.listeners[ev] || []).push(fn);
-    },
-    click() {
-      for (const fn of (this.listeners.click || [])) fn();
-    },
-    dispatch(ev) {
-      for (const fn of (this.listeners[ev] || [])) fn();
-    },
-    focus() { this.focused = true; }
-  };
-  return el;
-}
-
-const ids = [
-  "app", "workspace", "lang-switch", "btn-lang-zh", "btn-lang-en", "progress-track",
-  "stepper-nav", "stepper", "step-connect", "step-connect-dot", "step-connect-label",
-  "step-review", "step-review-dot", "step-review-label", "step-active", "step-active-dot",
-  "step-active-label", "step-ended", "step-ended-dot", "step-ended-label",
-  "caller-banner", "caller-badge", "view-loading", "loading-heading", "loading-desc",
-  "view-connecting", "connecting-heading", "connecting-desc", "connecting-error",
-  "btn-cancel-connecting", "spin-cancel-connecting", "label-cancel-connecting",
-  "view-auth-error", "auth-error-heading", "auth-error-msg", "auth-hint-p1", "auth-hint-p2", "auth-hint-p3",
-  "view-pending", "pending-heading", "pending-lead", "dt-caller", "meta-caller",
-  "dt-fp", "meta-fp", "dt-broker", "meta-broker", "dt-rights", "meta-rights",
-  "dt-deadline", "meta-deadline", "advisory-block", "advisory-label", "meta-advisory",
-  "picker-heading", "picker-legend", "discovery-error", "device-list", "device-empty",
-  "picker-status", "btn-refresh", "spin-refresh", "label-refresh",
-  "keep-awake", "keep-awake-title", "keep-awake-desc", "consent-text", "action-error",
-  "btn-cancel", "spin-cancel", "label-cancel", "btn-deny", "spin-deny", "label-deny",
-  "btn-grant", "spin-grant", "label-grant", "pending-footnote",
-  "view-granting", "granting-heading", "granting-desc", "granting-error",
-  "btn-stop-granting", "spin-stop-granting", "label-stop-granting",
-  "view-active", "active-heading", "countdown-label", "active-countdown", "active-until",
-  "active-device", "dt-active-fp", "active-fp", "dt-active-rights", "active-rights",
-  "dt-active-lease", "active-lease", "dt-active-ka", "active-keep-awake", "active-error",
-  "btn-stop", "spin-stop", "label-stop", "active-foot-p1", "active-foot-p2",
-  "view-ended", "ended-heading", "ended-summary", "ended-detail", "ended-meta",
-  "dt-ended-device", "ended-device", "dt-ended-cause", "ended-cause", "dt-ended-at", "ended-at",
-  "ended-footnote"
-];
 const elements = {};
-for (const id of ids) elements[id] = makeElement(id);
-elements["keep-awake"].parentNode = makeElement("keep-awake-row");
+for (const id of PAGE_IDS) elements[id] = makeElement(id);
 
 const basePending = {
   version: 1,
@@ -1214,6 +1146,7 @@ let sawUnavailKAText = false;
 
 const sandbox = {
   console,
+  navigator: ZH_NAVIGATOR,
   Date,
   Math,
   JSON,
@@ -1294,17 +1227,16 @@ async function runNextTimer() {
   await deliverNextPoll();
   assert.strictEqual(scheduled.length, 0, "successful long-poll must chain immediately without setTimeout");
 
-  // Default language is Simplified Chinese per operator directive; verify Chinese
-  // identity-swap warning first, then toggle to English to run all English assertions.
+  // The page speaks the browser's language: Chinese here, then English after the toggle.
   assert.strictEqual(bootSeq, 1, "expected 1 session boot");
-  assert.strictEqual(sandbox.document.documentElement.lang, "zh-CN", "expected zh-CN default");
+  assert.strictEqual(sandbox.document.documentElement.lang, "zh-CN", "expected the browser's zh-CN");
   assert.strictEqual(elements["view-pending"].hidden, false, "expected pending view");
   assert.strictEqual(elements["btn-grant"].disabled, true, "Grant must be disabled after identity swap");
-  assert(elements["picker-status"].textContent.includes("已选手机发生变化"), "expected zh change warning, got: " + elements["picker-status"].textContent);
+  assert(elements["picker-status"].textContent.includes("设备变了"), "expected zh change warning, got: " + elements["picker-status"].textContent);
 
   elements["btn-lang-en"].click();
   assert.strictEqual(sandbox.document.documentElement.lang, "en", "expected en after toggle");
-  assert(elements["picker-status"].textContent.includes("Selected phone changed"), "expected change warning, got: " + elements["picker-status"].textContent);
+  assert(elements["picker-status"].textContent.includes("Device changed"), "expected change warning, got: " + elements["picker-status"].textContent);
 
   // Poll v3 (empty) then v4 (single ready phone returns) -> MUST still NOT auto-select!
   await deliverNextPoll(); // v3
@@ -1331,7 +1263,8 @@ async function runNextTimer() {
 
   // Poll v6: active with keep_awake_status=ended
   await deliverNextPoll();
-  assert(elements["active-keep-awake"].textContent.includes("Ended"), "expected Ended keep-awake text, got: " + elements["active-keep-awake"].textContent);
+  assert(elements["active-keep-awake"].textContent.includes("No longer prevented"), "expected ended keep-awake text, got: " + elements["active-keep-awake"].textContent);
+  assert.strictEqual(elements["active-awake-warn"].hidden, false, "a Mac that may sleep must be said on the page");
   sawEndedKAText = true;
 
   // Poll next: transient network error -> MUST keep view-active visible, view-ended hidden, Stop enabled, inline warning shown, AND schedule setTimeout backoff!
@@ -1350,13 +1283,13 @@ async function runNextTimer() {
   await deliverNextPoll();
   assert.strictEqual(scheduled.length, 0, "recovered poll must chain immediately without setTimeout");
   assert.strictEqual(elements["active-error"].hidden, true, "active-error must clear after poll recovery");
-  assert(elements["active-keep-awake"].textContent.includes("Unavailable"), "expected Unavailable keep-awake text, got: " + elements["active-keep-awake"].textContent);
+  assert(elements["active-keep-awake"].textContent.includes("Could not prevent"), "expected unavailable keep-awake text, got: " + elements["active-keep-awake"].textContent);
   sawUnavailKAText = true;
 
   // Final poll: confirmed caller_released -> transitions cleanly to view-ended!
   await deliverNextPoll();
   assert.strictEqual(elements["view-ended"].hidden, false, "expected view-ended after confirmed caller_released");
-  assert.strictEqual(elements["ended-heading"].textContent, "Caller released");
+  assert.strictEqual(elements["ended-heading"].textContent, "Pixel 9 was returned");
   assert(sawEndedKAText && sawTransientErrorOnActive && sawUnavailKAText);
 })().catch((err) => {
   console.error(err);
@@ -1370,20 +1303,15 @@ async function runNextTimer() {
 	}
 }
 
-// TestLendUIAppJSI18nStepperAndStrictActionLocks exercises assets/app.js under
-// Node.js across the full connecting -> pending -> granting -> active -> ended
-// single-page flow to prove:
-//  1. Default Simplified Chinese + live zh/en switching preserving selected
-//     phone, keep-awake checkbox, and in-flight state while keeping protocol
-//     identifiers verbatim.
-//  2. Visible 4-step progress indicator & loading progress bar across every
-//     transitional phase and in-flight action (without fake checkmarks on
-//     skipped steps when connecting ends with an error).
-//  3. Strict disabling of ALL conflicting buttons, device radio inputs, and
-//     keep-awake checkbox + aria-busy="true" + at-most-1 POST on double-click
-//     for cancel-connecting, refresh, grant, deny, cancel, and stop, plus clean
-//     re-enable on error and immunity to concurrent long-poll ticks.
-func TestLendUIAppJSI18nStepperAndStrictActionLocks(t *testing.T) {
+// TestLendUIAppJSI18nAndStrictActionLocks exercises assets/app.js under Node.js
+// across connecting -> pending -> granting -> active -> ended to prove:
+//  1. The page speaks the browser's language, and a live zh/en switch keeps the
+//     picked device, the keep-awake choice and any request in flight.
+//  2. An action in flight locks every conflicting control and sends one POST on
+//     a double click, unlocks on error, and survives concurrent long-polls.
+//  3. The background device refresh locks nothing, never overlaps itself, and
+//     never puts an older device list back on screen.
+func TestLendUIAppJSI18nAndStrictActionLocks(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not on PATH; skipping app.js i18n/locking harness")
@@ -1392,94 +1320,13 @@ func TestLendUIAppJSI18nStepperAndStrictActionLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	harness := `
+	harness := fakePageJS(t) + `
 const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
 const code = fs.readFileSync(process.argv[1], "utf8");
 
-function makeElement(id, doc) {
-  let _disabled = false;
-  const el = {
-    id,
-    hidden: false,
-    get disabled() { return _disabled; },
-    set disabled(v) {
-      _disabled = Boolean(v);
-      if (_disabled && doc && doc.activeElement === el) {
-        doc.activeElement = doc.body;
-      }
-    },
-    checked: false,
-    textContent: "",
-    className: "",
-    type: "",
-    name: "",
-    value: "",
-    parentNode: null,
-    attrs: {},
-    children: [],
-    listeners: {},
-    focused: false,
-    get firstChild() { return this.children[0] || null; },
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
-    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
-    removeChild(child) {
-      const idx = this.children.indexOf(child);
-      if (idx >= 0) this.children.splice(idx, 1);
-      child.parentNode = null;
-      if (doc && doc.activeElement === child) {
-        doc.activeElement = doc.body;
-      }
-      return child;
-    },
-    addEventListener(ev, fn) {
-      (this.listeners[ev] = this.listeners[ev] || []).push(fn);
-    },
-    click() {
-      for (const fn of (this.listeners.click || [])) fn();
-    },
-    dispatch(ev) {
-      for (const fn of (this.listeners[ev] || [])) fn();
-    },
-    focus() {
-      if (this.disabled) return;
-      this.focused = true;
-      if (doc) doc.activeElement = el;
-    }
-  };
-  return el;
-}
-
-const ALL_IDS = [
-  "app", "workspace", "lang-switch", "btn-lang-zh", "btn-lang-en", "progress-track",
-  "stepper-nav", "stepper", "step-connect", "step-connect-dot", "step-connect-label",
-  "step-review", "step-review-dot", "step-review-label", "step-active", "step-active-dot",
-  "step-active-label", "step-ended", "step-ended-dot", "step-ended-label",
-  "caller-banner", "caller-badge", "view-loading", "loading-heading", "loading-desc",
-  "view-connecting", "connecting-heading", "connecting-desc", "connecting-error",
-  "btn-cancel-connecting", "spin-cancel-connecting", "label-cancel-connecting",
-  "view-auth-error", "auth-error-heading", "auth-error-msg", "auth-hint-p1", "auth-hint-p2", "auth-hint-p3",
-  "view-pending", "pending-heading", "pending-lead", "dt-caller", "meta-caller",
-  "dt-fp", "meta-fp", "dt-broker", "meta-broker", "dt-rights", "meta-rights",
-  "dt-deadline", "meta-deadline", "advisory-block", "advisory-label", "meta-advisory",
-  "picker-heading", "picker-legend", "discovery-error", "device-list", "device-empty",
-  "picker-status", "btn-refresh", "spin-refresh", "label-refresh",
-  "keep-awake", "keep-awake-title", "keep-awake-desc", "consent-text", "action-error",
-  "btn-cancel", "spin-cancel", "label-cancel", "btn-deny", "spin-deny", "label-deny",
-  "btn-grant", "spin-grant", "label-grant", "pending-footnote",
-  "view-granting", "granting-heading", "granting-desc", "granting-error",
-  "btn-stop-granting", "spin-stop-granting", "label-stop-granting",
-  "view-active", "active-heading", "countdown-label", "active-countdown", "active-until",
-  "active-device", "dt-active-fp", "active-fp", "dt-active-rights", "active-rights",
-  "dt-active-lease", "active-lease", "dt-active-ka", "active-keep-awake", "active-error",
-  "btn-stop", "spin-stop", "label-stop", "active-foot-p1", "active-foot-p2",
-  "view-ended", "ended-heading", "ended-summary", "ended-detail", "ended-meta",
-  "dt-ended-device", "ended-device", "dt-ended-cause", "ended-cause", "dt-ended-at", "ended-at",
-  "ended-footnote"
-];
 
 function jsonResp(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
@@ -1518,15 +1365,14 @@ function bootHarness(fetchImpl, opts) {
     addEventListener() {}
   };
   const elements = {};
-  for (const id of ALL_IDS) elements[id] = makeElement(id, document);
-  elements["keep-awake"].parentNode = makeElement("keep-awake-row", document);
+  for (const id of PAGE_IDS) elements[id] = makeElement(id, document);
   const scheduled = [];
   const intervals = new Map();
   let nextTimerId = 1;
   const sessionStorage = opts.sessionStorage || makeMemoryStorage();
   const sandbox = {
     console, Date, Math, JSON, Error, RegExp, String, Number, Boolean, encodeURIComponent,
-    navigator: { language: "en-US", languages: ["en-US"] },
+    navigator: opts.navigator || ZH_NAVIGATOR,
     AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
     setTimeout(fn) { const id = nextTimerId++; scheduled.push({ id, fn }); return id; },
     clearTimeout() {},
@@ -1628,8 +1474,7 @@ const ENDED_STOPPED = {
 
 function assertAllPendingControlsLocked(elements, contextMsg) {
   assert.strictEqual(elements["view-pending"].getAttribute("aria-busy"), "true", contextMsg + ": view-pending aria-busy");
-  assert.strictEqual(elements["progress-track"].hidden, false, contextMsg + ": progress-track visible");
-  for (const id of ["btn-refresh", "btn-cancel", "btn-deny", "btn-grant", "keep-awake"]) {
+  for (const id of ["btn-deny", "btn-grant", "keep-awake"]) {
     assert.strictEqual(elements[id].disabled, true, contextMsg + ": " + id + " must be disabled");
   }
   const rows = elements["device-list"].children;
@@ -1641,8 +1486,7 @@ function assertAllPendingControlsLocked(elements, contextMsg) {
 
 function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert.strictEqual(elements["view-pending"].getAttribute("aria-busy"), "false", contextMsg + ": view-pending aria-busy false");
-  assert.strictEqual(elements["progress-track"].hidden, true, contextMsg + ": progress-track hidden");
-  for (const id of ["btn-refresh", "btn-cancel", "btn-deny", "btn-grant", "keep-awake"]) {
+  for (const id of ["btn-deny", "btn-grant", "keep-awake"]) {
     assert.strictEqual(elements[id].disabled, false, contextMsg + ": " + id + " must be enabled");
   }
   const rows = elements["device-list"].children;
@@ -1652,7 +1496,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
 }
 
 (async () => {
-  // === Scenario A: Full single-page lifecycle + zh/en live switching + strict locks on refresh/deny/cancel/grant/stop ===
+  // === Scenario A: Full single-page lifecycle + zh/en live switching + strict locks on cancel/deny/grant/stop ===
   const postCounts = { "/api/refresh": 0, "/api/deny": 0, "/api/cancel": 0, "/api/grant": 0, "/api/stop": 0 };
   let inflight = {};
   let nextPollDeferred = null;
@@ -1676,25 +1520,21 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
 
   await flush();
 
-  // 1. Connecting view: defaults to zh-CN even with navigator en-US; stepper step 1 busy; caller banner hidden.
+  // 1. Connecting view: the browser's zh-CN.
   assert.strictEqual(h.document.documentElement.lang, "zh-CN");
   assert.strictEqual(h.elements["view-connecting"].hidden, false);
   assert.strictEqual(h.elements["view-connecting"].getAttribute("aria-busy"), "true");
-  assert.strictEqual(h.elements["progress-track"].hidden, false);
-  assert.strictEqual(h.elements["caller-banner"].hidden, true);
-  assert(h.elements["step-connect"].className.includes("is-current") && h.elements["step-connect"].className.includes("is-busy"));
-  assert.strictEqual(h.elements["connecting-heading"].textContent, "正在连接远程请求方…");
+  assert.strictEqual(h.elements["connecting-heading"].textContent, "正在连接对方");
 
   // Connecting Cancel: locks button, sends at most 1 POST on double-click, re-enables on error.
   h.elements["btn-cancel-connecting"].click();
   h.elements["btn-cancel-connecting"].click();
   assert.strictEqual(postCounts["/api/cancel"], 1, "double-click cancel-connecting must send 1 POST");
   assert.strictEqual(h.elements["btn-cancel-connecting"].disabled, true);
-  assert.strictEqual(h.elements["label-cancel-connecting"].textContent, "正在取消…");
-  assert.strictEqual(h.elements["spin-cancel-connecting"].hidden, false);
+  assert.strictEqual(h.elements["btn-cancel-connecting"].textContent, "正在取消");
   // Live language toggle while cancel-connecting is in flight updates label without unlocking!
   h.elements["btn-lang-en"].click();
-  assert.strictEqual(h.elements["label-cancel-connecting"].textContent, "Cancelling…");
+  assert.strictEqual(h.elements["btn-cancel-connecting"].textContent, "Cancelling");
   assert.strictEqual(h.elements["btn-cancel-connecting"].disabled, true);
   h.elements["btn-lang-zh"].click();
   // Fail cancel-connecting -> re-enables cleanly.
@@ -1708,11 +1548,6 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   await flush();
   assert.strictEqual(h.elements["view-pending"].hidden, false);
   assert.strictEqual(h.elements["view-connecting"].hidden, true);
-  assert.strictEqual(h.elements["caller-banner"].hidden, false);
-  assert.strictEqual(h.elements["caller-badge"].textContent, "[未验证的远程请求方]");
-  assert(h.elements["step-connect"].className.includes("is-done"));
-  assert(h.elements["step-review"].className.includes("is-current"));
-  assert.strictEqual(h.elements["progress-track"].hidden, true);
 
   // Select second ready phone (USB-2) and uncheck keep-awake.
   const radio1 = h.elements["device-list"].children[1].children[0];
@@ -1721,40 +1556,26 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   h.elements["keep-awake"].checked = false;
   h.elements["keep-awake"].dispatch("change");
   assertPendingControlsUnlockedWithSelection(h.elements, "after selecting USB-2");
-  assert.strictEqual(h.elements["label-grant"].textContent, "授权 Pixel_8 完整 ADB 调试");
+  assert.strictEqual(h.elements["btn-grant"].textContent, "借出 Pixel 8");
 
   // Live toggle zh -> en preserves selected phone (USB-2), unchecked keep-awake, and protocol identifiers verbatim!
   h.elements["btn-lang-en"].click();
   assert.strictEqual(h.document.documentElement.lang, "en");
-  assert.strictEqual(h.elements["caller-badge"].textContent, "[UNVERIFIED REMOTE CALLER]");
   assert.strictEqual(h.elements["meta-fp"].textContent, "abcd1234ef567890");
   assert.strictEqual(h.elements["meta-broker"].textContent, "https://broker.example.test/slot");
   assert.strictEqual(h.elements["meta-advisory"].textContent, "adb shell echo hi");
   assert.strictEqual(h.elements["keep-awake"].checked, false, "keep-awake choice preserved across toggle");
   assert.strictEqual(h.elements["device-list"].children[1].children[0].checked, true, "selected phone preserved across toggle");
-  assert.strictEqual(h.elements["label-grant"].textContent, "Grant full ADB debugging on Pixel_8");
-  assert.strictEqual(h.elements["step-review-label"].textContent, "Review & Pick");
+  assert.strictEqual(h.elements["btn-grant"].textContent, "Lend Pixel 8");
   h.elements["btn-lang-zh"].click();
   assert.strictEqual(h.elements["keep-awake"].checked, false);
   assert.strictEqual(h.elements["device-list"].children[1].children[0].checked, true);
 
-  // 3. Refresh in-flight: locks ALL controls, blocks conflicting clicks & double-clicks, updates live on language toggle, re-enables on error.
-  h.elements["btn-refresh"].click();
-  assertAllPendingControlsLocked(h.elements, "during refresh");
-  assert.strictEqual(h.elements["label-refresh"].textContent, "正在检查…");
-  assert.strictEqual(h.elements["spin-refresh"].hidden, false);
-  h.elements["btn-refresh"].click();
-  h.elements["btn-grant"].click();
-  h.elements["btn-deny"].click();
-  h.elements["btn-cancel"].click();
-  assert.strictEqual(postCounts["/api/refresh"], 1);
-  assert.strictEqual(postCounts["/api/grant"], 0);
-  assert.strictEqual(postCounts["/api/deny"], 0);
-  assert.strictEqual(postCounts["/api/cancel"], 1); // only from connecting step
-  h.elements["btn-lang-en"].click();
-  assert.strictEqual(h.elements["label-refresh"].textContent, "Checking…");
-  assertAllPendingControlsLocked(h.elements, "during refresh after lang toggle");
-  h.elements["btn-lang-zh"].click();
+  // 3. Background refresh in flight: nothing locks, it never overlaps itself, and an error leaves the page as it was.
+  await h.runInterval(2500);
+  await h.runInterval(2500);
+  assert.strictEqual(postCounts["/api/refresh"], 1, "a refresh in flight must not start another");
+  assertPendingControlsUnlockedWithSelection(h.elements, "during background refresh");
   inflight["/api/refresh"].resolve(jsonResp(500, { error: "adb busy" }));
   await flush();
   assertPendingControlsUnlockedWithSelection(h.elements, "after refresh error");
@@ -1762,9 +1583,11 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   // 4. Deny in-flight: locks ALL controls, sends 1 POST on double-click, re-enables cleanly on error.
   h.elements["btn-deny"].click();
   assertAllPendingControlsLocked(h.elements, "during deny");
-  assert.strictEqual(h.elements["label-deny"].textContent, "正在拒绝…");
+  assert.strictEqual(h.elements["btn-deny"].textContent, "正在拒绝");
   h.elements["btn-deny"].click();
   h.elements["btn-grant"].click();
+  await h.runInterval(2500);
+  assert.strictEqual(postCounts["/api/refresh"], 1, "no refresh may start while an action is in flight");
   assert.strictEqual(postCounts["/api/deny"], 1);
   assert.strictEqual(postCounts["/api/grant"], 0);
   inflight["/api/deny"].resolve(jsonResp(500, { error: "deny temp fail" }));
@@ -1772,27 +1595,12 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assertPendingControlsUnlockedWithSelection(h.elements, "after deny error");
   assert.strictEqual(h.elements["action-error"].hidden, false);
 
-  // 5. Cancel (in pending) in-flight: locks ALL controls, sends 1 POST on double-click, re-enables cleanly on error.
-  h.elements["btn-cancel"].click();
-  assertAllPendingControlsLocked(h.elements, "during pending cancel");
-  assert.strictEqual(h.elements["label-cancel"].textContent, "正在取消…");
-  h.elements["btn-cancel"].click();
-  h.elements["btn-grant"].click();
-  assert.strictEqual(postCounts["/api/cancel"], 2);
-  assert.strictEqual(postCounts["/api/grant"], 0);
-  inflight["/api/cancel"].resolve(jsonResp(500, { error: "cancel temp fail" }));
-  await flush();
-  assertPendingControlsUnlockedWithSelection(h.elements, "after pending cancel error");
-
-  // 6. Grant in-flight: locks ALL controls, immune to concurrent pending long-poll, double-click sends 1 POST, error re-enables, success transitions to granting.
+  // 5. Grant in-flight: locks ALL controls, immune to concurrent pending long-poll, double-click sends 1 POST, error re-enables, success transitions to granting.
   h.elements["btn-grant"].click();
   assertAllPendingControlsLocked(h.elements, "during grant");
-  assert.strictEqual(h.elements["label-grant"].textContent, "正在授权…");
-  assert.strictEqual(h.elements["spin-grant"].hidden, false);
+  assert.strictEqual(h.elements["btn-grant"].textContent, "正在借出");
   h.elements["btn-grant"].click();
-  h.elements["btn-cancel"].click();
   h.elements["btn-deny"].click();
-  h.elements["btn-refresh"].click();
   assert.strictEqual(postCounts["/api/grant"], 1);
   // Concurrent long-poll delivers another pending snapshot -> MUST stay locked while grant is in flight!
   assert.strictEqual(h.scheduled.length, 0, "successful long-poll must chain immediately without setTimeout");
@@ -1804,39 +1612,34 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   await flush();
   assert.strictEqual(h.elements["view-granting"].hidden, false);
   assert.strictEqual(h.elements["view-granting"].getAttribute("aria-busy"), "true");
-  assert.strictEqual(h.elements["progress-track"].hidden, false);
-  assert(h.elements["step-review"].className.includes("is-done"));
-  assert(h.elements["step-active"].className.includes("is-current") && h.elements["step-active"].className.includes("is-busy"));
 
   // Stop from view-granting fails -> shows error in #granting-error and re-enables button.
   h.elements["btn-stop-granting"].click();
   h.elements["btn-stop-granting"].click();
   assert.strictEqual(postCounts["/api/stop"], 1);
   assert.strictEqual(h.elements["btn-stop-granting"].disabled, true);
-  assert.strictEqual(h.elements["label-stop-granting"].textContent, "正在停止…");
+  assert.strictEqual(h.elements["btn-stop-granting"].textContent, "正在收回");
   inflight["/api/stop"].resolve(jsonResp(500, { error: "stop failed during granting" }));
   await flush();
   assert.strictEqual(h.elements["btn-stop-granting"].disabled, false);
   assert.strictEqual(h.elements["granting-error"].hidden, false);
-  assert.strictEqual(h.elements["granting-error"].textContent, "stop failed during granting");
+  assert(h.elements["granting-error"].textContent.includes("stop failed during granting"));
 
-  // 7. Long-poll transitions granting -> active; Stop in active locks & resists concurrent active long-poll.
+  // 6. Long-poll transitions granting -> active; Stop in active locks & resists concurrent active long-poll.
   assert.strictEqual(h.scheduled.length, 0, "granting long-poll must chain immediately without setTimeout");
   nextPollDeferred.resolve(jsonResp(200, ACTIVE_SNAP));
   await flush();
   assert.strictEqual(h.elements["view-active"].hidden, false);
   assert.strictEqual(h.elements["view-active"].getAttribute("aria-busy"), "false");
-  assert.strictEqual(h.elements["progress-track"].hidden, true);
   assert.strictEqual(h.elements["active-fp"].textContent, "abcd1234ef567890");
-  assert.strictEqual(h.elements["active-lease"].textContent, "sl-1 (fence 3)");
+  assert.strictEqual(h.elements["active-lease"].textContent, "sl-1，第 3 次");
 
   h.elements["btn-stop"].click();
   h.elements["btn-stop"].click();
   assert.strictEqual(postCounts["/api/stop"], 2);
   assert.strictEqual(h.elements["view-active"].getAttribute("aria-busy"), "true");
-  assert.strictEqual(h.elements["progress-track"].hidden, false);
   assert.strictEqual(h.elements["btn-stop"].disabled, true);
-  assert.strictEqual(h.elements["label-stop"].textContent, "正在停止…");
+  assert.strictEqual(h.elements["btn-stop"].textContent, "正在收回");
   // Concurrent active long-poll MUST NOT prematurely unlock Stop!
   assert.strictEqual(h.scheduled.length, 0, "active long-poll must chain immediately without setTimeout");
   nextPollDeferred.resolve(jsonResp(200, { ...ACTIVE_SNAP, version: 6 }));
@@ -1847,15 +1650,13 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   inflight["/api/stop"].resolve(jsonResp(200, ENDED_STOPPED));
   await flush();
   assert.strictEqual(h.elements["view-ended"].hidden, false);
-  assert.strictEqual(h.elements["progress-track"].hidden, true);
-  assert.strictEqual(h.elements["ended-heading"].textContent, "你已停止借出");
-  assert(h.elements["step-active"].className.includes("is-done"));
-  assert(h.elements["step-ended"].className.includes("is-current"));
+  assert.strictEqual(h.elements["ended-heading"].textContent, "已收回 Pixel 8");
+  assert(h.elements["ended-summary"].textContent.includes("借出了 1 分钟"), h.elements["ended-summary"].textContent);
   h.elements["btn-lang-en"].click();
-  assert.strictEqual(h.elements["ended-heading"].textContent, "Stopped by owner");
+  assert.strictEqual(h.elements["ended-heading"].textContent, "You took back Pixel 8");
   assert.strictEqual(h.elements["ended-cause"].textContent, "owner_revoked");
 
-  // === Scenario B: Direct connecting -> ended (broker_unreachable) shows error stepper without fake checkmarks ===
+  // === Scenario B: Direct connecting -> ended (broker_unreachable) says what failed in plain words ===
   const errH = bootHarness(async (url) => {
     if (url === "/api/session") return jsonResp(200, { token: "tok-err" });
     if (url.startsWith("/api/state")) {
@@ -1873,15 +1674,12 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   });
   await flush();
   assert.strictEqual(errH.elements["view-ended"].hidden, false);
-  assert.strictEqual(errH.elements["ended-heading"].textContent, "无法连接中继服务");
+  assert.strictEqual(errH.elements["ended-heading"].textContent, "连不上中继服务");
   assert.strictEqual(errH.elements["ended-detail"].hidden, false);
-  assert(errH.elements["step-ended"].className.includes("is-error"));
-  assert(errH.elements["step-review"].className.includes("is-upcoming"), "skipped Review step must not show is-done");
-  assert(errH.elements["step-active"].className.includes("is-upcoming"), "skipped Lending step must not show is-done");
   errH.elements["btn-lang-en"].click();
-  assert.strictEqual(errH.elements["ended-heading"].textContent, "Could not reach relay broker");
+  assert.strictEqual(errH.elements["ended-heading"].textContent, "Could not reach the relay service");
 
-  // === Scenario C: Connecting -> cancelled keeps step-connect non-done (no fake checkmark) ===
+  // === Scenario C: Connecting -> cancelled says nothing was lent ===
   const cancelConnH = bootHarness(async (url) => {
     if (url === "/api/session") return jsonResp(200, { token: "tok-c" });
     if (url === "/api/state") return jsonResp(200, { version: 1, phase: "connecting", now_unix: 1700000000, devices: [] });
@@ -1895,8 +1693,8 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   cancelConnH.elements["btn-cancel-connecting"].click();
   await flush();
   assert.strictEqual(cancelConnH.elements["view-ended"].hidden, false);
-  assert(cancelConnH.elements["step-connect"].className.includes("is-upcoming"), "cancelled-during-connecting must not mark Connect done");
-  assert(cancelConnH.elements["step-ended"].className.includes("is-current"));
+  assert.strictEqual(cancelConnH.elements["ended-heading"].textContent, "已取消");
+  assert(cancelConnH.elements["ended-summary"].textContent.startsWith("没有借出任何设备"));
 
   // === Scenario D: Stop 409 carrying ended state transitions immediately & stale lower version never regresses ===
   let stalePoll = null;
@@ -1922,16 +1720,14 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert.strictEqual(raceH.elements["view-ended"].hidden, false, "stale lower version must not regress ended view");
   assert.strictEqual(raceH.elements["view-active"].hidden, true);
 
-  // === Scenario E (S1): Real 2.5s auto-refresh coordinates through busyAction lock ===
-  let autoRefreshCount = 0;
-  let autoDenyCount = 0;
+  // === Scenario E (S1): the owner can decide while a slow device refresh is still running ===
   let autoRefreshDef = null;
+  let autoDenyCount = 0;
   const autoH = bootHarness(async (url) => {
     if (url === "/api/session") return jsonResp(200, { token: "tok-auto" });
     if (url === "/api/state") return jsonResp(200, { ...PENDING_SNAP, version: 2 });
     if (url.startsWith("/api/state?wait_version=")) return new Promise(() => {});
     if (url === "/api/refresh") {
-      autoRefreshCount++;
       autoRefreshDef = deferred();
       return autoRefreshDef.promise;
     }
@@ -1942,23 +1738,16 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
     throw new Error("unexpected " + url);
   });
   await flush();
-  // Select USB-2 before auto-refresh fires
-  autoH.elements["device-list"].children[1].children[0].checked = true;
-  autoH.elements["device-list"].children[1].children[0].dispatch("change");
-  assertPendingControlsUnlockedWithSelection(autoH.elements, "before auto-refresh");
   await autoH.runInterval(2500);
-  assert.strictEqual(autoRefreshCount, 1, "2.5s interval should start 1 refresh POST");
-  assertAllPendingControlsLocked(autoH.elements, "during 2.5s auto-refresh");
-  // Conflicting clicks during auto-refresh MUST be blocked!
-  autoH.elements["btn-refresh"].click();
   autoH.elements["btn-deny"].click();
-  assert.strictEqual(autoRefreshCount, 1, "manual Check Again must not double-POST during auto-refresh");
-  assert.strictEqual(autoDenyCount, 0, "Deny must not POST during auto-refresh");
-  autoRefreshDef.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3 }));
   await flush();
-  assertPendingControlsUnlockedWithSelection(autoH.elements, "after auto-refresh completes");
+  assert.strictEqual(autoDenyCount, 1, "Deny must go out while a refresh is running");
+  assert.strictEqual(autoH.elements["view-ended"].hidden, false);
+  autoRefreshDef.resolve(jsonResp(409, { error: "request is no longer pending", state: { ...PENDING_SNAP, version: 3 } }));
+  await flush();
+  assert.strictEqual(autoH.elements["view-ended"].hidden, false, "a late refresh must not bring the request back");
 
-  // === Scenario F (S2): Action finishing with stale older version still unlocks controls ===
+  // === Scenario F (S2): a refresh that answers with an older version never replaces a newer list ===
   let s2Poll = null;
   let s2Refresh = null;
   const staleActH = bootHarness(async (url) => {
@@ -1977,23 +1766,16 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   await flush();
   staleActH.elements["device-list"].children[1].children[0].checked = true;
   staleActH.elements["device-list"].children[1].children[0].dispatch("change");
-  staleActH.elements["btn-refresh"].click();
-  assertAllPendingControlsLocked(staleActH.elements, "S2 during refresh");
-  // Long-poll delivers newer version 4 with only 1 device while refresh POST is in flight
+  await staleActH.runInterval(2500);
   s2Poll.resolve(jsonResp(200, { ...PENDING_SNAP, version: 4 }));
   await flush();
-  assertAllPendingControlsLocked(staleActH.elements, "S2 still locked after v4 poll");
-  // Refresh POST finishes with stale older version 3 -> MUST unlock controls, NOT set status from discarded v3, AND clear stuck "checking" status (S8)!
   s2Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3, devices: [] }));
   await flush();
-  assertPendingControlsUnlockedWithSelection(staleActH.elements, "S2 unlocked after stale v3 response");
-  assert(!staleActH.elements["picker-status"].textContent.includes("0"), "must not derive status from discarded v3 snapshot");
-  assert(!staleActH.elements["picker-status"].textContent.includes("正在检查"), "S8: picker-status must not stay stuck on Checking after stale refresh settles, got: " + staleActH.elements["picker-status"].textContent);
-  assert(staleActH.elements["picker-status"].textContent.includes("3"), "S8: picker-status should reflect accepted v4 device count (3), got: " + staleActH.elements["picker-status"].textContent);
+  assert.strictEqual(staleActH.elements["device-list"].children.length, 3, "a stale empty list must be discarded");
+  assertPendingControlsUnlockedWithSelection(staleActH.elements, "S2 after stale v3 response");
 
-  // S8 sub-case: if newer v5 poll cleared selection with device-change notice, stale manual refresh v4 MUST preserve that change notice!
-  assert.strictEqual(staleActH.scheduled.length, 0, "v4 long-poll must chain immediately without setTimeout");
-  staleActH.elements["btn-refresh"].click();
+  // S8: the notice that the picked device changed outlives a stale refresh.
+  await staleActH.runInterval(2500);
   s2Poll.resolve(jsonResp(200, {
     ...PENDING_SNAP,
     version: 5,
@@ -2006,7 +1788,8 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   await flush();
   s2Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 4 }));
   await flush();
-  assert(staleActH.elements["picker-status"].textContent.includes("已选手机发生变化"), "S8: stale manual refresh must preserve device-change notice from newer poll");
+  assert(staleActH.elements["picker-status"].textContent.includes("设备变了"), "S8: stale refresh must keep the device-change notice");
+  assert.strictEqual(staleActH.elements["btn-grant"].disabled, true, "S8: a swapped device must be picked again");
 
   // === Scenario G (S3): Language toggle after 401 keeps auth-error; late 401 after Ended never replaces Ended ===
   let s3Poll = null;
@@ -2028,7 +1811,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   authLossH.elements["btn-lang-en"].click();
   assert.strictEqual(authLossH.elements["view-auth-error"].hidden, false, "lang toggle after 401 must keep auth-error visible");
   assert.strictEqual(authLossH.elements["view-pending"].hidden, true, "lang toggle after 401 must not restore stale picker");
-  assert.strictEqual(authLossH.elements["auth-error-heading"].textContent, "Session link unavailable");
+  assert.strictEqual(authLossH.elements["auth-error-heading"].textContent, "This page is no longer valid");
 
   let late401Poll = null;
   let late401Signal = null;
@@ -2056,7 +1839,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert.strictEqual(termPollH.elements["view-ended"].hidden, false, "late 401 poll must not replace confirmed Ended view");
   assert.strictEqual(termPollH.elements["view-auth-error"].hidden, true);
 
-  // === Scenario H (S4): Stopping during granting (never Active) does NOT mark Lending step done ===
+  // === Scenario H (S4): Stopping during granting (never Active) says nothing was lent ===
   const grantStopH = bootHarness(async (url) => {
     if (url === "/api/session") return jsonResp(200, { token: "tok-s4" });
     if (url === "/api/state") return jsonResp(200, { ...GRANTING_SNAP, version: 4 });
@@ -2077,10 +1860,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   grantStopH.elements["btn-stop-granting"].click();
   await flush();
   assert.strictEqual(grantStopH.elements["view-ended"].hidden, false);
-  assert(grantStopH.elements["step-connect"].className.includes("is-done"), "Connect completed before granting");
-  assert(grantStopH.elements["step-review"].className.includes("is-done"), "Review completed before granting");
-  assert(grantStopH.elements["step-active"].className.includes("is-upcoming"), "Lending must NOT show is-done when stopped during granting");
-  assert(grantStopH.elements["step-ended"].className.includes("is-current"));
+  assert.strictEqual(grantStopH.elements["ended-heading"].textContent, "已停止，没有借出设备");
 
   // === Scenario I (S5): Explicit failed cause uses localized heading/summary in zh and en + optional raw detail ===
   const failedH = bootHarness(async (url) => {
@@ -2101,12 +1881,13 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   await flush();
   assert.strictEqual(failedH.elements["view-ended"].hidden, false);
   assert.strictEqual(failedH.elements["ended-heading"].textContent, "借出失败");
-  assert(failedH.elements["ended-summary"].textContent.includes("无法完成"), "failed summary must be localized zh, got: " + failedH.elements["ended-summary"].textContent);
+  assert(failedH.elements["ended-summary"].textContent.includes("没有完成"), "failed summary must be localized zh, got: " + failedH.elements["ended-summary"].textContent);
+  assert.strictEqual(failedH.elements["ended-details"].open, true, "the only place that names the reason must be open");
   assert.strictEqual(failedH.elements["ended-detail"].hidden, false, "raw diagnostic must remain visible in ended-detail");
   assert.strictEqual(failedH.elements["ended-detail"].textContent, "unexpected transport EOF");
   assert.strictEqual(failedH.elements["ended-cause"].textContent, "failed");
   failedH.elements["btn-lang-en"].click();
-  assert.strictEqual(failedH.elements["ended-heading"].textContent, "Lend failed");
+  assert.strictEqual(failedH.elements["ended-heading"].textContent, "Lending failed");
   assert(failedH.elements["ended-summary"].textContent.includes("could not be completed"), "failed summary must be localized en");
   assert.strictEqual(failedH.elements["ended-detail"].textContent, "unexpected transport EOF");
   assert.strictEqual(failedH.elements["ended-cause"].textContent, "failed");
@@ -2140,9 +1921,9 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   assert.strictEqual(s6H.elements["view-auth-error"].hidden, true);
   s6H.elements["btn-lang-en"].click();
   assert.strictEqual(s6H.elements["view-ended"].hidden, false, "S6: lang toggle on recovered Ended view must keep Ended visible");
-  assert.strictEqual(s6H.elements["ended-heading"].textContent, "Stopped by owner");
+  assert.strictEqual(s6H.elements["ended-heading"].textContent, "You took back Pixel 8");
 
-  // === Scenario K (S7): 2.5s auto-refresh preserves & restores keyboard focus truthfully ===
+  // === Scenario K (S7): a background refresh keeps keyboard focus where it was ===
   let s7Refresh = null;
   const s7H = bootHarness(async (url) => {
     if (url === "/api/session") return jsonResp(200, { token: "tok-s7" });
@@ -2155,23 +1936,19 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
     throw new Error("unexpected " + url);
   });
   await flush();
-  // K1: Focused #keep-awake blurs to body while auto-refresh disables it, then focus returns to #keep-awake.
+  // K1: Focus on #keep-awake is never disturbed.
   s7H.elements["keep-awake"].focus();
-  assert.strictEqual(s7H.document.activeElement, s7H.elements["keep-awake"]);
   await s7H.runInterval(2500);
-  assert.strictEqual(s7H.elements["keep-awake"].disabled, true);
-  assert.strictEqual(s7H.document.activeElement, s7H.document.body, "disabling focused control moves focus to body");
+  assert.strictEqual(s7H.document.activeElement, s7H.elements["keep-awake"]);
   s7Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 3 }));
   await flush();
-  assert.strictEqual(s7H.elements["keep-awake"].disabled, false);
-  assert.strictEqual(s7H.document.activeElement, s7H.elements["keep-awake"], "S7: focus must return to #keep-awake after auto-refresh");
+  assert.strictEqual(s7H.document.activeElement, s7H.elements["keep-awake"], "S7: focus must stay on #keep-awake");
 
   // K2: Focused device radio (USB-2, tok-2) survives DOM rebuild with identical identity token.
   const radioUSB2 = s7H.elements["device-list"].children[1].children[0];
   radioUSB2.focus();
   assert.strictEqual(s7H.document.activeElement, radioUSB2);
   await s7H.runInterval(2500);
-  assert.strictEqual(s7H.document.activeElement, s7H.document.body);
   // Rebuild device DOM by changing unrelated USB-3 state while keeping USB-2 + tok-2 intact.
   s7Refresh.resolve(jsonResp(200, {
     ...PENDING_SNAP,
@@ -2185,7 +1962,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   await flush();
   const rebuiltUSB2 = s7H.elements["device-list"].children[1].children[0];
   assert.notStrictEqual(rebuiltUSB2, radioUSB2, "DOM should have rebuilt device list");
-  assert.strictEqual(s7H.document.activeElement, rebuiltUSB2, "S7: focus must restore to rebuilt radio matching same serial + selection_token");
+  assert.strictEqual(s7H.document.activeElement, rebuiltUSB2, "S7: focus must move to the rebuilt radio matching same serial + selection_token");
 
   // K3: Focused radio whose selection_token changed (swapped phone!) MUST NOT receive restored focus.
   await s7H.runInterval(2500);
@@ -2209,6 +1986,16 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
   s7Refresh.resolve(jsonResp(200, { ...PENDING_SNAP, version: 6 }));
   await flush();
   assert.strictEqual(s7H.document.activeElement, s7H.elements["btn-lang-en"], "S7: must not yank focus away if user moved focus during auto-refresh");
+
+  // === An English browser reads English without touching the switch ===
+  const enH = bootHarness(async (url) => {
+    if (url === "/api/session") return jsonResp(200, { token: "tok-en" });
+    if (url === "/api/state") return jsonResp(200, CONNECTING_SNAP);
+    return new Promise(() => {});
+  }, { navigator: { languages: ["en-US", "zh-CN"] } });
+  await flush();
+  assert.strictEqual(enH.document.documentElement.lang, "en");
+  assert.strictEqual(enH.elements["connecting-heading"].textContent, "Connecting to the borrower");
 
   // === Scenario L: Same-tab reload recovery via sessionStorage (pending + active + 401/ended cleanup + empty tab rejection) ===
   // L1: Initial boot stores session token in sessionStorage; reloading the same tab (empty hash, same storage)
@@ -2281,7 +2068,7 @@ function assertPendingControlsUnlockedWithSelection(elements, contextMsg) {
 	cmd := exec.Command(nodePath, "-e", harness, appJSPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("app.js i18n/stepper/locking harness failed: %v\n%s", err, out)
+		t.Fatalf("app.js i18n/locking harness failed: %v\n%s", err, out)
 	}
 }
 
@@ -2291,25 +2078,20 @@ func jsonNumber(v uint64) string {
 }
 
 func TestLendUIAllFourRightsCopyAndSubsetEnforcement(t *testing.T) {
-	// 1. Verify assets/app.js truthfully describes all four rights tiers in both
-	//    EN and ZH, explicitly stating that debug grants shell and view/interact
-	//    forbid ADB shell and clipboard.
+	// 1. The page names what every rights tier opens, and what it does not, in
+	//    both languages (which line shows for which tier: lend_format.test.ts).
 	rawJS, err := os.ReadFile(filepath.Join("assets", "app.js"))
 	if err != nil {
 		t.Fatalf("read assets/app.js: %v", err)
 	}
 	js := string(rawJS)
 	for _, want := range []string{
-		"rightsDebug:",
-		"rightsInteract:",
-		"rightsView:",
-		"rightsInfo:",
-		"grants shell so caller can push/run binaries",
-		"live screen video plus touch/key/text/scroll input; no clipboard, no ADB shell",
-		"live screen video only; no input injection, no ADB shell",
-		"授予 shell 权限",
-		"btnGrantView:",
-		"btnGrantInteract:",
+		"在设备上运行任意命令", "Run any command on the device",
+		"安装应用，读取应用数据", "Install apps and read app data",
+		"查看并操作屏幕", "See and use the screen",
+		"只能看屏幕，不能操作", "Watch the screen, not touch it",
+		"不能安装应用，不能运行命令", "No installing apps, no running commands",
+		"只能查看型号、系统版本等信息", "Only see the model, system version and similar details",
 	} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("assets/app.js missing truthful rights copy %q", want)
@@ -2571,65 +2353,23 @@ func TestAttributionSnapshotAndDOMRendering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	script := fmt.Sprintf(`
+	script := fakePageJS(t) + fmt.Sprintf(`
 const assert = require("assert");
 const vm = require("vm");
-function makeEl(id) {
-  return {
-    id, hidden: false, disabled: false, textContent: "", className: "",
-    style: {}, children: [], listeners: {},
-    setAttribute(k, v) { this[k] = v; },
-    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
-    appendChild(c) { this.children.push(c); },
-    focus() {}
-  };
-}
-const ids = [
-  "app","workspace","lang-switch","btn-lang-zh","btn-lang-en","progress-track",
-  "stepper-nav","stepper","step-connect","step-connect-dot","step-connect-label",
-  "step-review","step-review-dot","step-review-label","step-active","step-active-dot",
-  "step-active-label","step-ended","step-ended-dot","step-ended-label",
-  "caller-banner","caller-badge","view-loading","loading-heading","loading-desc",
-  "view-connecting","connecting-heading","connecting-desc","connecting-error",
-  "btn-cancel-connecting","spin-cancel-connecting","label-cancel-connecting",
-  "view-auth-error","auth-error-heading","auth-error-msg","auth-hint-p1","auth-hint-p2","auth-hint-p3",
-  "view-pending","pending-heading","pending-lead","dt-caller","meta-caller",
-  "dt-fp","meta-fp","dt-broker","meta-broker","dt-rights","meta-rights",
-  "dt-deadline","meta-deadline","advisory-block","advisory-label","meta-advisory",
-  "picker-heading","picker-legend","discovery-error","device-list","device-empty",
-  "picker-status","btn-refresh","spin-refresh","label-refresh",
-  "keep-awake","keep-awake-title","keep-awake-desc","consent-text","action-error",
-  "btn-cancel","spin-cancel","label-cancel","btn-deny","spin-deny","label-deny",
-  "btn-grant","spin-grant","label-grant","pending-footnote",
-  "view-granting","granting-heading","granting-desc","granting-error",
-  "btn-stop-granting","spin-stop-granting","label-stop-granting",
-  "view-active","active-heading","countdown-label","active-countdown","active-until",
-  "active-device","dt-active-fp","active-fp","dt-active-rights","active-rights",
-  "dt-active-lease","active-lease","dt-active-path","active-path","dt-active-ka","active-keep-awake","active-error",
-  "btn-stop","spin-stop","label-stop","active-foot-p1","active-foot-p2",
-  "view-ended","ended-heading","ended-summary","ended-detail","ended-meta",
-  "dt-ended-device","ended-device","dt-ended-cause","ended-cause",
-  "dt-ended-path","ended-path-wrap","ended-path",
-  "dt-ended-timing","ended-timing-wrap","ended-timing",
-  "dt-ended-owner-attr","ended-owner-attr-wrap","ended-owner-attr",
-  "dt-ended-caller-attr","ended-caller-attr-wrap","ended-caller-attr",
-  "dt-ended-at","ended-at","ended-footnote"
-];
 const elements = {};
-for (const id of ids) elements[id] = makeEl(id);
-elements["keep-awake"].parentNode = makeEl("keep-awake-row");
+for (const id of PAGE_IDS) elements[id] = makeElement(id);
 
 const actSnap = %s;
 const endSnap = %s;
 let pollCount = 0;
 const sandbox = {
-  console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, navigator: ZH_NAVIGATOR,
   document: {
     readyState: "complete",
-    documentElement: makeEl("html"),
-    body: makeEl("body"),
+    documentElement: makeElement("html"),
+    body: makeElement("body"),
     getElementById: (id) => elements[id] || null,
-    createElement: (tag) => makeEl(tag),
+    createElement: (tag) => makeElement(tag),
     addEventListener: () => {}
   },
   window: {
@@ -2647,8 +2387,8 @@ const sandbox = {
 };
 vm.runInNewContext(%q, sandbox);
 setTimeout(() => {
-  assert.strictEqual(elements["ended-path"].textContent, "relay (quic_handshake_timeout)");
-  assert.strictEqual(elements["ended-path-wrap"].hidden, false);
+  assert.strictEqual(elements["ended-path"].textContent, "经中继服务 (quic_handshake_timeout)");
+  assert.strictEqual(elements["ended-path"].hidden, false);
   assert.ok(elements["ended-timing"].textContent.includes("negotiate=360ms"));
   assert.ok(elements["ended-timing"].textContent.includes("direct=290ms"));
   assert.ok(elements["ended-timing"].textContent.includes("setup=45ms"));
@@ -2660,8 +2400,8 @@ setTimeout(() => {
   assert.ok(elements["ended-caller-attr"].textContent.includes("pair=srflx/host/ipv4"));
   // Switch to English and check labels update cleanly.
   for (const fn of elements["btn-lang-en"].listeners.click || []) fn();
-  assert.strictEqual(elements["dt-ended-owner-attr"].textContent, "Owner attribution");
-  assert.strictEqual(elements["dt-ended-caller-attr"].textContent, "Caller attribution");
+  assert.strictEqual(elements["dt-ended-owner-attr"].textContent, "This Mac’s record");
+  assert.strictEqual(elements["dt-ended-caller-attr"].textContent, "Their record");
   process.exit(0);
 }, 250);
 `, string(actJSON), string(endJSON), string(appJS))

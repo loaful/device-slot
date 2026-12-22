@@ -152,10 +152,9 @@ export function splitUTF8(text: string, maxBytes: number): string[] {
   return out;
 }
 
-/** Formats remaining lease time as H:MM:SS / M:SS, or "expired". */
+/** Formats remaining lease time as H:MM:SS / M:SS; an expired lease reads 0:00. */
 export function formatRemaining(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "expired";
-  const s = Math.floor(seconds);
+  const s = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = s % 60;
@@ -173,29 +172,35 @@ export interface LinkStateView {
   switches: number;
 }
 
-const LINK_STATES = new Set(["live", "reconnecting", "ended"]);
-const LINK_PATHS = new Set(["direct_lan", "direct_p2p", "turn_udp", "relay"]);
+const LINK_STATES = ["live", "reconnecting", "ended"] as const;
+const LINK_PATHS = ["direct_lan", "direct_p2p", "turn_udp", "relay"] as const;
+
+export type LinkPath = (typeof LINK_PATHS)[number];
+
+export interface LinkFacts {
+  state: (typeof LINK_STATES)[number];
+  path: LinkPath | null;
+  rttMs: number | null;
+  reconnects: number;
+  switches: number;
+}
 
 /**
- * formatLinkState renders a lease's link telemetry for the status bar:
- * path, epoch, round trip and reconnects. Anything outside the closed
- * vocabularies is dropped; an unknown state shows nothing.
+ * Reads a lease's link telemetry into closed values the page can show.
+ * Anything outside the closed vocabularies is dropped; an unknown state reads
+ * as no telemetry at all.
  */
-export function formatLinkState(link: LinkStateView | undefined | null): string {
-  if (!link || !LINK_STATES.has(link.state)) return "";
+export function readLink(link: LinkStateView | undefined | null): LinkFacts | null {
+  const state = LINK_STATES.find((s) => s === link?.state);
+  if (!link || !state) return null;
   const count = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
-  const parts: string[] = [];
-  if (typeof link.path === "string" && LINK_PATHS.has(link.path)) parts.push(link.path);
-  const epoch = count(link.epoch);
-  if (epoch) parts.push(`epoch ${epoch}`);
-  const rtt = count(link.rtt_ms);
-  if (rtt) parts.push(`${rtt} ms`);
-  const rc = count(link.reconnects);
-  parts.push(rc === 1 ? "1 reconnect" : `${rc} reconnects`);
-  const sw = count(link.switches);
-  if (sw) parts.push(sw === 1 ? "1 switch" : `${sw} switches`);
-  if (link.state !== "live") parts.unshift(link.state);
-  return parts.join(" · ");
+  return {
+    state,
+    path: LINK_PATHS.find((p) => p === link.path) ?? null,
+    rttMs: count(link.rtt_ms) || null,
+    reconnects: count(link.reconnects),
+    switches: count(link.switches),
+  };
 }
 
 /** Backoff schedule for transient `/ws` drops while the lease stays alive. */
