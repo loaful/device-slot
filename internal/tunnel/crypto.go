@@ -18,6 +18,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -990,6 +991,7 @@ type EncryptedConn struct {
 	channel       string
 	checkFence    FenceCheck
 	checkDeadline DeadlineCheck
+	localAddr     netip.Addr // the lane's own socket, zero when unknown
 
 	ctx    context.Context
 	cancel context.CancelFunc

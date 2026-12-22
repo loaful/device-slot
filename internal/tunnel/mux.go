@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -246,6 +247,9 @@ type LanePair struct {
 	// OnClose optionally tears down the underlying carrier (e.g. QUIC+ICE
 	// resources on the direct path) once data and ctl lanes are closed.
 	OnClose func() error
+	// LocalAddr is the local IP of a direct carrier's socket (relay lanes
+	// carry their own); zero when unknown.
+	LocalAddr netip.Addr
 }
 
 // SessionConfig configures a unified tunnel.Session on top of a LanePair.
@@ -360,7 +364,7 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 	ctlCh := make(chan laneRes, 1)
 
 	go func() {
-		ws, err := cfg.DialData(dialCtx, ticket.LeaseID, ChannelData, "caller")
+		ws, local, err := dialLane(dialCtx, cfg.DialData, ticket.LeaseID, ChannelData, "caller")
 		if err != nil {
 			failLane(err)
 			dataCh <- laneRes{err: err}
@@ -373,11 +377,12 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 			dataCh <- laneRes{err: err}
 			return
 		}
+		enc.localAddr = local
 		dataCh <- laneRes{enc: enc}
 	}()
 
 	go func() {
-		ws, err := cfg.DialData(dialCtx, ticket.LeaseID, ChannelCtl, "caller")
+		ws, local, err := dialLane(dialCtx, cfg.DialData, ticket.LeaseID, ChannelCtl, "caller")
 		if err != nil {
 			failLane(err)
 			ctlCh <- laneRes{err: err}
@@ -390,6 +395,7 @@ func DialCallerRelayLanes(ctx context.Context, ticket *Ticket, auth CallerAuth, 
 			ctlCh <- laneRes{err: err}
 			return
 		}
+		enc.localAddr = local
 		ctlCh <- laneRes{enc: enc}
 	}()
 
@@ -461,7 +467,7 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 	ctlCh := make(chan laneRes, 1)
 
 	go func() {
-		ws, err := cfg.DialData(dialCtx, auth.Ticket.LeaseID, ChannelData, "host")
+		ws, local, err := dialLane(dialCtx, cfg.DialData, auth.Ticket.LeaseID, ChannelData, "host")
 		if err != nil {
 			failLane(err)
 			dataCh <- laneRes{err: err}
@@ -474,11 +480,12 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 			dataCh <- laneRes{err: err}
 			return
 		}
+		enc.localAddr = local
 		dataCh <- laneRes{enc: enc}
 	}()
 
 	go func() {
-		ws, err := cfg.DialData(dialCtx, auth.Ticket.LeaseID, ChannelCtl, "host")
+		ws, local, err := dialLane(dialCtx, cfg.DialData, auth.Ticket.LeaseID, ChannelCtl, "host")
 		if err != nil {
 			failLane(err)
 			ctlCh <- laneRes{err: err}
@@ -491,6 +498,7 @@ func DialHostRelayLanes(ctx context.Context, auth HostAuth, cfg MuxConfig) (*Lan
 			ctlCh <- laneRes{err: err}
 			return
 		}
+		enc.localAddr = local
 		ctlCh <- laneRes{enc: enc}
 	}()
 
@@ -582,6 +590,7 @@ type ctlOutbound struct {
 // Session implements StreamTransport and is carrier-agnostic (works identically
 // on relay 2-WS lanes and Goal 03's direct 2-QUIC-stream lanes).
 type Session struct {
+	localAddrs     []netip.Addr
 	dataEnc        RecordLane
 	ctlEnc         RecordLane
 	dataMux        DataMux // non-nil for per-stream native QUIC (C1); nil => smuxSess
@@ -760,6 +769,7 @@ func NewSession(lanes *LanePair, cfg SessionConfig) (*Session, error) {
 		setupDuration:    lanes.SetupDuration,
 		maxConcurrent:    normSMux.MaxConcurrentStreams,
 		onCarrierClose:   lanes.OnClose,
+		localAddrs:       lanes.laneAddrs(),
 		nowMono:          nowMono,
 		startedAt:        nowMono(),
 		acceptCh:         make(chan Stream, normSMux.MaxConcurrentStreams),

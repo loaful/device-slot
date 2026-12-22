@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -19,11 +20,10 @@ const (
 	probeMax  = 3 * time.Second
 )
 
-// probeBound is how long the probe may stay unanswered. gone means that an
-// address went away, the carrier's own perhaps. When addresses were only
-// added, the carrier still has its own and silence is the only evidence: the
-// probe then waits as long as the loss bound of a busy carrier, so a short
-// stall is no loss.
+// probeBound is how long the probe may stay unanswered. gone means that the
+// carrier's own local address went away. Without that, silence is the only
+// evidence, and the probe waits as long as the loss bound of a busy carrier:
+// a short stall is no loss, whatever other address came or went meanwhile.
 func probeBound(rtt time.Duration, gone bool) time.Duration {
 	switch {
 	case !gone:
@@ -34,12 +34,23 @@ func probeBound(rtt time.Duration, gone bool) time.Duration {
 	return min(probeBase+4*rtt, probeMax)
 }
 
-// addressGone reports an address of the digest known that cur lacks.
-func addressGone(known, cur string) bool {
-	now := strings.Split(cur, ",")
-	return slices.ContainsFunc(strings.Split(known, ","), func(a string) bool {
-		return a != "" && !slices.Contains(now, a)
+// ownAddressGone reports that the digest known had a local address of c that
+// cur lacks. An address the digest never had (a local proxy, a relayed
+// allocation) proves nothing.
+func ownAddressGone(c Carrier, known, cur string) bool {
+	return slices.ContainsFunc(c.LocalAddrs(), func(a netip.Addr) bool {
+		return hasAddress(known, a) && !hasAddress(cur, a)
 	})
+}
+
+func hasAddress(digest string, a netip.Addr) bool {
+	want := tunnel.AddressToken(a)
+	for entry := range strings.SplitSeq(digest, ",") {
+		if token, _, _ := strings.Cut(entry, "."); token == want {
+			return true
+		}
+	}
+	return false
 }
 
 // watchNetwork reacts to a change of the local addresses. A change proves
@@ -63,10 +74,11 @@ func (l *Link) watchNetwork() {
 		if cur == "" || cur == known {
 			continue
 		}
-		gone := addressGone(known, cur)
+		before := known
 		known = cur
 		// A recovery already under way redials by itself.
 		if c, live, _ := l.current(); live {
+			gone := ownAddressGone(c, before, cur)
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()

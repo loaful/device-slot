@@ -162,22 +162,25 @@ func (pr *Provider) LocalInterfaces(token lend.GrantedPath) (string, error) {
 			continue
 		}
 		for _, a := range as {
-			addrs = append(addrs, ifc.Name+"/"+a.String())
+			if t := addrToken(ifc.Name, a.String()); t != "" {
+				addrs = append(addrs, t)
+			}
 		}
 	}
-	return digestAddrs(addrs), nil
+	slices.Sort(addrs)
+	return strings.Join(addrs, ","), nil
 }
 
-// digestAddrs joins one opaque token per address, so a reader can tell an
-// added address from one that went away.
-func digestAddrs(addrs []string) string {
-	tokens := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		sum := sha256.Sum256([]byte(a))
-		tokens = append(tokens, hex.EncodeToString(sum[:8]))
+// addrToken is the digest entry of one address: the tunnel.AddressToken of its
+// IP, so the lease link can tell whether a carrier's own address is still
+// there, then a token of the interface and prefix it is on.
+func addrToken(ifname, cidr string) string {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return ""
 	}
-	slices.Sort(tokens)
-	return strings.Join(tokens, ",")
+	sum := sha256.Sum256([]byte(ifname + "/" + cidr))
+	return tunnel.AddressToken(p.Addr()) + "." + hex.EncodeToString(sum[:8])
 }
 
 // newGrantedICEAgent is the SINGLE constructor in internal/p2p for ICE agents
@@ -591,6 +594,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		SetupDuration: time.Since(start),
 		IsClient:      true,
 		OnClose:       carrierClose,
+		LocalAddr:     tunnel.LocalIP(pktConn.LocalAddr()),
 	}, tunnel.SessionConfig{
 		SMux: tunnel.SMuxConfig{
 			MaxFrameSize:         tunnel.DefaultMaxFrameSize,
@@ -837,6 +841,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 		SetupDuration: time.Since(start),
 		IsClient:      false,
 		OnClose:       carrierClose,
+		LocalAddr:     tunnel.LocalIP(pktConn.LocalAddr()),
 	}, tunnel.SessionConfig{
 		SMux: tunnel.SMuxConfig{
 			MaxFrameSize:         tunnel.DefaultMaxFrameSize,

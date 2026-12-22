@@ -103,7 +103,7 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool, 
 	if r.Caller != nil {
 		role = "caller"
 	}
-	ws, err := r.Mux.DialData(cctx, r.Ticket.LeaseID, channel, role)
+	ws, local, err := dialLane(cctx, r.Mux.DialData, r.Ticket.LeaseID, channel, role)
 	bound := cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	cancel()
 	if err != nil {
@@ -146,6 +146,7 @@ func (r RelayRecovery) handshake(ctx context.Context, channel string, ctl bool, 
 		_ = ws.CloseNow()
 		return nil, true, err
 	}
+	enc.localAddr = local
 	return enc, true, nil
 }
 

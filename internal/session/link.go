@@ -86,7 +86,8 @@ type LinkConfig struct {
 	WakePeer, AwaitWake func(ctx context.Context, round Round) error
 	// Network is a digest of the local addresses, "" while there is none.
 	// Nil leaves local network changes to loss detection.
-	// The digest is one opaque token per address, joined by commas.
+	// It lists one entry per address, joined by commas: the
+	// tunnel.AddressToken, then optional detail after a dot.
 	Network func() string
 }
 
