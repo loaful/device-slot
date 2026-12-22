@@ -98,31 +98,34 @@ type fakeUpstreamADB struct {
 	ln     net.Listener
 	serial string
 
-	mu                 sync.Mutex
-	files              map[string][]byte
-	procs              map[int]*fakeProc
-	nextPID            int
-	instances          map[string]*fakeScrcpyInstance // scidHex -> instance
-	lastInst           *fakeScrcpyInstance
-	corruptReadBack    bool
-	offline            bool
-	failShellCleanup   bool
-	unlinkJarOnLaunch  bool
-	dummyByteOverride  *byte
-	codecIDOverride    *uint32
-	skipInitialSession bool
-	rejectSecondAccept bool
-	withholdSecondMeta bool
-	initWidth          uint32
-	initHeight         uint32
-	deviceName         string
-	autoEmitFrames     bool
-	emitDeltasPerGOP   int
-	continuousInterval time.Duration
-	framePayloadBytes  int
-	onControlWrite     func(opcode uint8, raw []byte)
-	killedPIDs         []int
-	wg                 sync.WaitGroup
+	mu                      sync.Mutex
+	files                   map[string][]byte
+	procs                   map[int]*fakeProc
+	nextPID                 int
+	instances               map[string]*fakeScrcpyInstance // scidHex -> instance
+	lastInst                *fakeScrcpyInstance
+	corruptReadBack         bool
+	offline                 bool
+	tportFailMsg            string
+	syncFailMsg             string
+	dropMidSyncAndGoOffline bool
+	failShellCleanup        bool
+	unlinkJarOnLaunch       bool
+	dummyByteOverride       *byte
+	codecIDOverride         *uint32
+	skipInitialSession      bool
+	rejectSecondAccept      bool
+	withholdSecondMeta      bool
+	initWidth               uint32
+	initHeight              uint32
+	deviceName              string
+	autoEmitFrames          bool
+	emitDeltasPerGOP        int
+	continuousInterval      time.Duration
+	framePayloadBytes       int
+	onControlWrite          func(opcode uint8, raw []byte)
+	killedPIDs              []int
+	wg                      sync.WaitGroup
 }
 
 func startFakeUpstreamADB(t *testing.T, serial string) *fakeUpstreamADB {
@@ -206,7 +209,12 @@ func (f *fakeUpstreamADB) handleConn(conn net.Conn) {
 			if req == "host:tport:serial:"+f.serial {
 				f.mu.Lock()
 				off := f.offline
+				failMsg := f.tportFailMsg
 				f.mu.Unlock()
+				if failMsg != "" {
+					_ = adbproto.WriteFAIL(conn, failMsg)
+					return
+				}
 				if off {
 					_ = adbproto.WriteFAIL(conn, "device offline")
 					return
@@ -240,6 +248,14 @@ func (f *fakeUpstreamADB) handleConn(conn net.Conn) {
 }
 
 func (f *fakeUpstreamADB) handleSync(conn net.Conn) {
+	f.mu.Lock()
+	syncFail := f.syncFailMsg
+	dropMid := f.dropMidSyncAndGoOffline
+	f.mu.Unlock()
+	if syncFail != "" {
+		_ = adbproto.WriteFAIL(conn, syncFail)
+		return
+	}
 	_ = adbproto.WriteOKAY(conn)
 	var hdr [8]byte
 	for {
@@ -271,6 +287,13 @@ func (f *fakeUpstreamADB) handleSync(conn net.Conn) {
 						return
 					}
 					buf.Write(chunk)
+					if dropMid {
+						f.mu.Lock()
+						f.files[path] = append([]byte(nil), buf.Bytes()...)
+						f.tportFailMsg = "device offline"
+						f.mu.Unlock()
+						return
+					}
 				} else if pcmd == "DONE" {
 					f.mu.Lock()
 					f.files[path] = append([]byte(nil), buf.Bytes()...)

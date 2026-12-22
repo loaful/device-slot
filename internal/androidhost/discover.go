@@ -23,8 +23,10 @@ type Discoverer struct {
 var _ hostcap.Discoverer = Discoverer{}
 
 // Discover lists all Android physical phones and emulators currently reported
-// by adb, sorted by serial. Platform filtering and busy/mutex annotation happen
-// in Layer 2 (internal/lend).
+// by adb, ordering physical devices before emulators, online ("device") before
+// non-online, and wired/USB physical transports before wireless TCP/mDNS ones,
+// with serial lexicographic tie-breaking. Platform filtering and busy/mutex
+// annotation happen in Layer 2 (internal/lend).
 func (d Discoverer) Discover(ctx context.Context) ([]hostcap.DiscoveredDevice, error) {
 	if d.Client == nil || d.ResolveADBPath == nil {
 		return nil, envelope.New(envelope.CodeInternal, "android host discoverer requires adb client and path resolver")
@@ -37,17 +39,11 @@ func (d Discoverer) Discover(ctx context.Context) ([]hostcap.DiscoveredDevice, e
 	if err != nil {
 		return nil, err
 	}
-	serials := make([]string, 0, len(devs))
-	for s := range devs {
+	out := make([]hostcap.DiscoveredDevice, 0, len(devs))
+	for s, info := range devs {
 		if s == "" {
 			continue
 		}
-		serials = append(serials, s)
-	}
-	sort.Strings(serials)
-	out := make([]hostcap.DiscoveredDevice, 0, len(serials))
-	for _, s := range serials {
-		info := devs[s]
 		props := make(map[string]string, len(info.Props))
 		for k, v := range info.Props {
 			props[k] = v
@@ -74,5 +70,35 @@ func (d Discoverer) Discover(ctx context.Context) ([]hostcap.DiscoveredDevice, e
 			Props:       props,
 		})
 	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := androidDiscoverRank(out[i]), androidDiscoverRank(out[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return out[i].Serial < out[j].Serial
+	})
 	return out, nil
+}
+
+func androidDiscoverRank(d hostcap.DiscoveredDevice) int {
+	kindRank := 0
+	if d.DeviceKind == tunnel.DeviceKindEmulator {
+		kindRank = 1
+	}
+	offlineRank := 0
+	if d.State != "device" {
+		offlineRank = 1
+	}
+	wirelessRank := 0
+	if d.DeviceKind == tunnel.DeviceKindPhysical && isWirelessAndroidDevice(d.Serial, d.Props) {
+		wirelessRank = 1
+	}
+	return kindRank*4 + offlineRank*2 + wirelessRank
+}
+
+func isWirelessAndroidDevice(serial string, props map[string]string) bool {
+	if strings.TrimSpace(props["usb"]) != "" {
+		return false
+	}
+	return strings.Contains(serial, ":") || strings.Contains(serial, "._adb-tls-")
 }

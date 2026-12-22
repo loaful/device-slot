@@ -258,6 +258,10 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
         title: "Device disconnected",
         detail: "The device went offline or its screen stream stopped.",
       },
+      cleanup_pending: {
+        title: "Device pending cleanup",
+        detail: "Previous cleanup could not be confirmed; the device is safely parked until unparked on the host.",
+      },
       screen_budget_exhausted: {
         title: "Stream limit reached",
         detail: "This lease reached its screen transfer limit; CLI access may stay active.",
@@ -429,6 +433,10 @@ export const SCREEN_COPY: Record<ScreenLang, ScreenCopy> = {
       slot_offline: {
         title: "设备已断开连接",
         detail: "设备离线或屏幕采集流已中断。",
+      },
+      cleanup_pending: {
+        title: "设备待清理隔离",
+        detail: "设备或屏幕清理未能确认，槽位已被安全隔离；需在设备端恢复后重新借用。",
       },
       screen_budget_exhausted: {
         title: "画面传输已达上限",

@@ -20,6 +20,7 @@ import {
   validateHelloTransition,
   wheelToScroll,
 } from "../src/shell.js";
+import { SCREEN_COPY, resolveEndCopy } from "../src/ui/copy.js";
 
 const key = (k: string, mods: Partial<{ shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }> = {}) => ({
   key: k,
@@ -213,4 +214,13 @@ test("validateHelloTransition distinguishes same-socket Hellos from reconnected-
   assert.equal(droppedGenReconnect.ok, false);
   const retroEpochReconnect = validateHelloTransition({ epoch: 3, stream_gen: "4" }, { epoch: 2, stream_gen: "4" }, true);
   assert.equal(retroEpochReconnect.ok, false);
+});
+
+test("resolveEndCopy maps cleanup_pending to dedicated localized copy instead of fallback", () => {
+  for (const lang of ["en", "zh"] as const) {
+    const entry = resolveEndCopy(lang, "cleanup_pending", "slot 192.0.2.10:5555 is parked as cleanup_pending");
+    assert.notDeepEqual(entry, SCREEN_COPY[lang].ended.fallback, `${lang} cleanup_pending fell back to generic copy`);
+    assert.ok(entry.title.length > 0 && entry.detail.length > 0);
+    assert.equal(entry.detail.includes("192.0.2.10"), false, `${lang} copy must not echo raw addresses`);
+  }
 });

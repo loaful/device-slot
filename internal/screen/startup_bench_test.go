@@ -192,8 +192,8 @@ func TestPushJarSyncFramingAndReadBack(t *testing.T) {
 	}
 	fake, probe, bridge := newProbeBridge(t, "emulator-5554", 0)
 	jarPath := JarPathFor(1, "0badc0de")
-	if err := pushAndVerifyJar(context.Background(), bridge, jarPath, jar); err != nil {
-		t.Fatalf("pushAndVerifyJar: %v", err)
+	if mutated, err := pushAndVerifyJar(context.Background(), bridge, jarPath, jar); err != nil || !mutated {
+		t.Fatalf("pushAndVerifyJar = (%v, %v), want (true, nil)", mutated, err)
 	}
 	fake.mu.Lock()
 	stored := fake.files[jarPath]
@@ -213,9 +213,9 @@ func TestPushJarSyncFramingAndReadBack(t *testing.T) {
 	fake.mu.Lock()
 	fake.corruptReadBack = true
 	fake.mu.Unlock()
-	err = pushAndVerifyJar(context.Background(), bridge, JarPathFor(1, "0badc0df"), jar)
-	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("read-back verification failed")) {
-		t.Fatalf("corrupted read-back must fail verification, got %v", err)
+	mutated, err := pushAndVerifyJar(context.Background(), bridge, JarPathFor(1, "0badc0df"), jar)
+	if !mutated || err == nil || !bytes.Contains([]byte(err.Error()), []byte("read-back verification failed")) {
+		t.Fatalf("corrupted read-back must report mutated=true and fail verification, got (%v, %v)", mutated, err)
 	}
 }
 
@@ -239,7 +239,7 @@ func TestStartupBenchAB(t *testing.T) {
 		var ms0, ms1 runtime.MemStats
 		runtime.ReadMemStats(&ms0)
 		start := time.Now()
-		if err := pushAndVerifyJar(context.Background(), bridge, JarPathFor(1, fmt.Sprintf("%08x", i+1)), jar); err != nil {
+		if _, err := pushAndVerifyJar(context.Background(), bridge, JarPathFor(1, fmt.Sprintf("%08x", i+1)), jar); err != nil {
 			t.Fatal(err)
 		}
 		pushD = append(pushD, time.Since(start))

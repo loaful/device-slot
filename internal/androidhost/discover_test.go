@@ -42,3 +42,73 @@ func TestAndroidHostDiscovererListsPhysicalAndEmulators(t *testing.T) {
 		t.Fatalf("unexpected emulator device: %+v", got[1])
 	}
 }
+
+func TestAndroidHostDiscovererSortsOnlineUSBBeforeWirelessAndOffline(t *testing.T) {
+	d := androidhost.Discoverer{
+		Client: fakeADB{devices: map[string]adb.DeviceInfo{
+			"192.0.2.10:5555": {
+				Serial: "192.0.2.10:5555",
+				State:  "device",
+				Props:  map[string]string{"model": "Pixel_9", "transport_id": "10"},
+			},
+			"198.51.100.20:5555": {
+				Serial: "198.51.100.20:5555",
+				State:  "offline",
+				Props:  map[string]string{"transport_id": "11"},
+			},
+			"adb-TESTDEV-abc._adb-tls-connect._tcp": {
+				Serial: "adb-TESTDEV-abc._adb-tls-connect._tcp",
+				State:  "device",
+				Props:  map[string]string{"model": "Pixel_9", "transport_id": "12"},
+			},
+			"USB-PHYS-9": {
+				Serial: "USB-PHYS-9",
+				State:  "device",
+				Props:  map[string]string{"usb": "0-1.2", "model": "Pixel_9", "transport_id": "13"},
+			},
+			"USB-OFFLINE-1": {
+				Serial: "USB-OFFLINE-1",
+				State:  "offline",
+				Props:  map[string]string{"usb": "0-1.3", "transport_id": "14"},
+			},
+			"emulator-5556": {
+				Serial: "emulator-5556",
+				State:  "offline",
+				Props:  map[string]string{"transport_id": "15"},
+			},
+			"emulator-5554": {
+				Serial: "emulator-5554",
+				State:  "device",
+				Props:  map[string]string{"model": "sdk_gphone64", "transport_id": "16"},
+			},
+		}},
+		ResolveADBPath: func() (string, error) { return "/fake/adb", nil },
+		ADBPort:        "5037",
+	}
+
+	got, err := d.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	want := []string{
+		"USB-PHYS-9",
+		"192.0.2.10:5555",
+		"adb-TESTDEV-abc._adb-tls-connect._tcp",
+		"USB-OFFLINE-1",
+		"198.51.100.20:5555",
+		"emulator-5554",
+		"emulator-5556",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d devices, want %d: %+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		if got[i].Serial != w {
+			serials := make([]string, len(got))
+			for j, g := range got {
+				serials[j] = g.Serial + "(" + g.State + ")"
+			}
+			t.Fatalf("order[%d] = %q, want %q; full order = %v", i, got[i].Serial, w, serials)
+		}
+	}
+}

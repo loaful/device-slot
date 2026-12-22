@@ -522,7 +522,16 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 
 	// Step 3: push verified jar via sync: and read back size + SHA-256.
-	if err := pushAndVerifyJar(ctx, cfg.Bridge, jarPath, jarBytes); err != nil {
+	mutated, err := pushAndVerifyJar(ctx, cfg.Bridge, jarPath, jarBytes)
+	if err != nil {
+		if !mutated {
+			// sync: never opened so zero bytes reached the device; retire the
+			// write-ahead journal cleanly without falsely parking cleanup_pending.
+			if jerr := s.retireJournalOrPark(); jerr != nil {
+				return nil, jerr
+			}
+			return nil, err
+		}
 		return abortCleanup(err)
 	}
 	if cfg.OnAfterPush != nil {
@@ -538,7 +547,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 	wrapperStream, err := cfg.Bridge.OpenHostShell(ctx, wrapperCmd)
 	if err != nil {
-		return abortCleanup(envelope.New(envelope.CodeInternal, "launch scrcpy-server wrapper: %v", err))
+		return abortCleanup(classifyScreenDeviceError("launch scrcpy-server wrapper", err))
 	}
 	s.wrapperStream = wrapperStream
 
@@ -1499,21 +1508,38 @@ func (s *Session) verifyDeviceClean() error {
 
 	err := VerifyAndCleanEntry(ctx, s.bridge.RunCleanupShell, s.journal, s.cfg.TeardownTimeout)
 	if err == nil {
-		if s.cfg.StateDir != "" {
-			if rerr := store.RemoveScreenJournalEntry(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex); rerr != nil {
-				_ = s.bridge.MarkCleanupPending("remove screen journal: " + rerr.Error())
-				return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", s.meta.Serial, rerr)
-			}
-		}
-		return nil
+		return s.retireJournalOrPark()
 	}
 
 	// Unconfirmed: keep write-ahead journal on disk and mark cleanup_pending.
-	if s.cfg.StateDir != "" {
-		_ = store.WriteCleanupPending(s.cfg.StateDir, s.meta.Serial, err.Error(), s.nowFn())
+	if perr := s.parkCleanupPending(err.Error()); perr != nil {
+		return envelope.New(envelope.CodeCleanupPending, "%s (persist cleanup_pending: %v)", err.Error(), perr)
 	}
-	_ = s.bridge.MarkCleanupPending(err.Error())
 	return err
+}
+
+func (s *Session) retireJournalOrPark() error {
+	if s.cfg.StateDir == "" {
+		return nil
+	}
+	rerr := store.RemoveScreenJournalEntry(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex)
+	if rerr == nil {
+		return nil
+	}
+	detail := "remove screen journal: " + rerr.Error()
+	if perr := s.parkCleanupPending(detail); perr != nil {
+		return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v (persist cleanup_pending: %v)", s.meta.Serial, rerr, perr)
+	}
+	return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", s.meta.Serial, rerr)
+}
+
+func (s *Session) parkCleanupPending(detail string) error {
+	var persistErr error
+	if s.cfg.StateDir != "" {
+		persistErr = store.WriteCleanupPending(s.cfg.StateDir, s.meta.Serial, detail, s.nowFn())
+	}
+	_ = s.bridge.MarkCleanupPending(detail)
+	return persistErr
 }
 
 // IsErrClosed reports whether err indicates a normal session/socket close.

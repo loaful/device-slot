@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/store"
@@ -1661,4 +1662,292 @@ func TestWatchEndFlushAndUnexpectedEOF(t *testing.T) {
 	if ack := <-ackCh; ack.OK || ack.Code != envelope.CodePreempted {
 		t.Fatalf("expected draining session to reject new input with CodePreempted, got %+v", ack)
 	}
+}
+
+func TestStartSessionPreMutationOfflineDoesNotParkCleanupPending(t *testing.T) {
+	t.Run("tport_device_offline", func(t *testing.T) {
+		fake := startFakeUpstreamADB(t, "192.0.2.10:5555")
+		fake.mu.Lock()
+		fake.tportFailMsg = "device offline"
+		fake.mu.Unlock()
+
+		stateDir := t.TempDir()
+		bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-preoff-tport", 1)
+		defer bridge.Close()
+
+		_, err := StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			TeardownTimeout:    250 * time.Millisecond,
+			DeferDeviceCleanup: true,
+		})
+		bridge.WaitCleanup()
+
+		if err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
+			t.Fatalf("StartSession with offline tport = %v, want CodeSlotOffline", err)
+		}
+		if bridge.CleanupPending() {
+			t.Fatalf("bridge falsely parked as cleanup_pending on pre-mutation device offline")
+		}
+		if _, statErr := os.Stat(store.CleanupPendingFile(stateDir, fake.serial)); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected cleanup_pending marker on disk: %v", statErr)
+		}
+		if recs, jerr := store.ReadScreenJournalsForSerial(stateDir, fake.serial); jerr != nil || len(recs) != 0 {
+			t.Fatalf("expected zero leftover screen journals after pre-mutation failure, got len=%d err=%v", len(recs), jerr)
+		}
+
+		// Recovery: once device comes back online, StartSession succeeds on the same bridge.
+		fake.mu.Lock()
+		fake.tportFailMsg = ""
+		fake.mu.Unlock()
+
+		sess, err := StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			DeferDeviceCleanup: true,
+		})
+		if err != nil {
+			t.Fatalf("StartSession after device came back online failed: %v", err)
+		}
+		if err := sess.Close(); err != nil {
+			t.Fatalf("sess.Close: %v", err)
+		}
+	})
+
+	t.Run("sync_service_device_offline", func(t *testing.T) {
+		fake := startFakeUpstreamADB(t, "192.0.2.11:5555")
+		fake.mu.Lock()
+		fake.syncFailMsg = "device offline"
+		fake.mu.Unlock()
+
+		stateDir := t.TempDir()
+		bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-preoff-sync", 1)
+		defer bridge.Close()
+
+		_, err := StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			TeardownTimeout:    250 * time.Millisecond,
+			DeferDeviceCleanup: true,
+		})
+		bridge.WaitCleanup()
+
+		if err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
+			t.Fatalf("StartSession with offline sync: = %v, want CodeSlotOffline", err)
+		}
+		if bridge.CleanupPending() {
+			t.Fatalf("bridge falsely parked as cleanup_pending when sync: failed before SEND")
+		}
+		if _, statErr := os.Stat(store.CleanupPendingFile(stateDir, fake.serial)); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected cleanup_pending marker on disk: %v", statErr)
+		}
+		if recs, jerr := store.ReadScreenJournalsForSerial(stateDir, fake.serial); jerr != nil || len(recs) != 0 {
+			t.Fatalf("expected zero leftover screen journals, got len=%d err=%v", len(recs), jerr)
+		}
+	})
+
+	t.Run("transport_id_mismatch_pre_mutation", func(t *testing.T) {
+		fake := startFakeUpstreamADB(t, "192.0.2.12:5555")
+		stateDir := t.TempDir()
+		bridge, err := adbbridge.New(adbbridge.Config{
+			Meta: adbbridge.LeaseMeta{
+				LeaseID:   "sl-preoff-tid",
+				Slot:      fake.serial,
+				Serial:    fake.serial,
+				Fence:     1,
+				Profile:   adbproto.ProfileFull,
+				ExpiresAt: time.Now().Add(time.Hour),
+			},
+			Policy:                      adbproto.FullPolicy(),
+			DialUpstream:                fake.dialer(),
+			ExpectedUpstreamTransportID: 99, // upstream reports 11
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bridge.Close()
+
+		_, err = StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			TeardownTimeout:    250 * time.Millisecond,
+			DeferDeviceCleanup: true,
+		})
+		bridge.WaitCleanup()
+
+		if err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
+			t.Fatalf("StartSession with transport_id mismatch = %v, want CodeSlotOffline", err)
+		}
+		if bridge.CleanupPending() {
+			t.Fatalf("bridge falsely parked as cleanup_pending on pre-mutation transport_id mismatch")
+		}
+		if _, statErr := os.Stat(store.CleanupPendingFile(stateDir, fake.serial)); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected cleanup_pending marker on disk: %v", statErr)
+		}
+		if recs, jerr := store.ReadScreenJournalsForSerial(stateDir, fake.serial); jerr != nil || len(recs) != 0 {
+			t.Fatalf("expected zero leftover screen journals, got len=%d err=%v", len(recs), jerr)
+		}
+	})
+
+	t.Run("post_mutation_sync_drop_still_parks_cleanup_pending", func(t *testing.T) {
+		fake := startFakeUpstreamADB(t, "192.0.2.13:5555")
+		fake.mu.Lock()
+		fake.dropMidSyncAndGoOffline = true
+		fake.mu.Unlock()
+
+		stateDir := t.TempDir()
+		bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-postmut-drop", 1)
+		defer bridge.Close()
+
+		_, err := StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			TeardownTimeout:    250 * time.Millisecond,
+			DeferDeviceCleanup: true,
+		})
+		bridge.WaitCleanup()
+
+		if err == nil {
+			t.Fatalf("expected StartSession to fail on mid-sync drop")
+		}
+		if !bridge.CleanupPending() {
+			t.Fatalf("expected bridge to park cleanup_pending when device dropped mid-upload")
+		}
+		if _, statErr := os.Stat(store.CleanupPendingFile(stateDir, fake.serial)); statErr != nil {
+			t.Fatalf("expected cleanup_pending marker on disk after mid-upload drop: %v", statErr)
+		}
+		if recs, jerr := store.ReadScreenJournalsForSerial(stateDir, fake.serial); jerr != nil || len(recs) != 1 {
+			t.Fatalf("expected 1 preserved screen journal after mid-upload drop, got len=%d err=%v", len(recs), jerr)
+		}
+	})
+
+	t.Run("pre_mutation_journal_remove_failure_durably_parks_cleanup_pending", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 does not restrict root")
+		}
+		fake := startFakeUpstreamADB(t, "192.0.2.14:5555")
+		fake.mu.Lock()
+		fake.tportFailMsg = "device offline"
+		fake.mu.Unlock()
+
+		stateDir := t.TempDir()
+		jDir := store.ScreenJournalsDir(stateDir)
+		t.Cleanup(func() { _ = os.Chmod(jDir, 0o700) })
+
+		bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-preoff-jrm", 1)
+		defer bridge.Close()
+
+		_, err := StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			DeferDeviceCleanup: true,
+			OnAfterJournal: func(rec store.ScreenJournalRecord) error {
+				// Make screen_journals/ read-only so RemoveScreenJournalEntry fails.
+				return os.Chmod(jDir, 0o500)
+			},
+		})
+		_ = os.Chmod(jDir, 0o700)
+
+		if err == nil || envelope.As(err).Code != envelope.CodeCleanupPending {
+			t.Fatalf("StartSession with failed journal removal = %v, want CodeCleanupPending", err)
+		}
+		if !bridge.CleanupPending() {
+			t.Fatalf("expected bridge.CleanupPending() == true when journal removal fails")
+		}
+		if _, statErr := os.Stat(store.CleanupPendingFile(stateDir, fake.serial)); statErr != nil {
+			t.Fatalf("expected durable cleanup_pending marker on disk when journal removal fails: %v", statErr)
+		}
+	})
+
+	t.Run("teardown_journal_remove_failure_durably_parks_cleanup_pending", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 does not restrict root")
+		}
+		fake := startFakeUpstreamADB(t, "192.0.2.15:5555")
+		stateDir := t.TempDir()
+		jDir := store.ScreenJournalsDir(stateDir)
+		t.Cleanup(func() { _ = os.Chmod(jDir, 0o700) })
+
+		bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-tear-jrm", 1)
+		defer bridge.Close()
+
+		sess, err := StartSession(context.Background(), SessionConfig{
+			Bridge:   bridge,
+			StateDir: stateDir,
+			Rights:   RightsView,
+		})
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		if err := os.Chmod(jDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		closeErr := sess.Close()
+		_ = os.Chmod(jDir, 0o700)
+
+		if closeErr == nil || envelope.As(closeErr).Code != envelope.CodeCleanupPending {
+			t.Fatalf("Close with failed journal removal = %v, want CodeCleanupPending", closeErr)
+		}
+		if !bridge.CleanupPending() {
+			t.Fatalf("expected bridge.CleanupPending() == true when teardown journal removal fails")
+		}
+		if _, statErr := os.Stat(store.CleanupPendingFile(stateDir, fake.serial)); statErr != nil {
+			t.Fatalf("expected durable cleanup_pending marker on disk when teardown journal removal fails: %v", statErr)
+		}
+	})
+
+	t.Run("journal_remove_and_cleanup_persist_failure_surfaces_both", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 does not restrict root")
+		}
+		fake := startFakeUpstreamADB(t, "192.0.2.16:5555")
+		fake.mu.Lock()
+		fake.tportFailMsg = "device offline"
+		fake.mu.Unlock()
+
+		stateDir := t.TempDir()
+		jDir := store.ScreenJournalsDir(stateDir)
+		cpDir := store.CleanupPendingDir(stateDir)
+		if err := os.MkdirAll(cpDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(jDir, 0o700)
+			_ = os.Chmod(cpDir, 0o700)
+		})
+
+		bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-preoff-jrm-persist", 1)
+		defer bridge.Close()
+
+		_, err := StartSession(context.Background(), SessionConfig{
+			Bridge:             bridge,
+			StateDir:           stateDir,
+			Rights:             RightsDebug,
+			DeferDeviceCleanup: true,
+			OnAfterJournal: func(rec store.ScreenJournalRecord) error {
+				if err := os.Chmod(jDir, 0o500); err != nil {
+					return err
+				}
+				return os.Chmod(cpDir, 0o500)
+			},
+		})
+		_ = os.Chmod(jDir, 0o700)
+		_ = os.Chmod(cpDir, 0o700)
+
+		if err == nil || envelope.As(err).Code != envelope.CodeCleanupPending {
+			t.Fatalf("StartSession = %v, want CodeCleanupPending", err)
+		}
+		if !strings.Contains(err.Error(), "persist cleanup_pending") {
+			t.Fatalf("expected persistence failure surfaced in error, got %v", err)
+		}
+		if !bridge.CleanupPending() {
+			t.Fatalf("expected bridge.CleanupPending() == true even when disk persistence fails")
+		}
+	})
 }

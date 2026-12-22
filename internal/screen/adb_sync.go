@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/loaful/device-slot/internal/adbbridge"
+	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
@@ -18,30 +21,74 @@ const (
 	syncHeaderSize = 8
 )
 
+// classifyScreenDeviceError preserves already-typed envelope codes (such as
+// slot_offline from transport_id pinning, preempted, or lease_expired) and
+// maps ADB smart-socket offline/not-found/unauthorized FAIL responses to
+// CodeSlotOffline instead of masking them as CodeInternal.
+func classifyScreenDeviceError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ae *envelope.Error
+	if errors.As(err, &ae) {
+		return envelope.New(ae.Code, "%s: %s", op, ae.Message)
+	}
+	if isADBOfflineError(err) {
+		return envelope.New(envelope.CodeSlotOffline, "%s: %v", op, err)
+	}
+	return envelope.New(envelope.CodeInternal, "%s: %v", op, err)
+}
+
+func isADBOfflineError(err error) bool {
+	var wf *adbproto.WireFailError
+	if !errors.As(err, &wf) {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(wf.Message))
+	switch {
+	case msg == "device offline",
+		strings.Contains(msg, "device offline"),
+		msg == "closed",
+		msg == "device not found",
+		msg == "no devices/emulators found",
+		strings.HasPrefix(msg, "device ") && strings.HasSuffix(msg, " not found"),
+		strings.HasPrefix(msg, "device unauthorized"):
+		return true
+	default:
+		return false
+	}
+}
+
 // pushAndVerifyJar uploads the verified embedded scrcpy-server v5.0.1 jar via
 // ADB `sync:` SEND, then reads it back via ADB `sync:` RECV and verifies its
 // exact byte size and SHA-256 against PinnedJarSize and PinnedJarSHA256 before
 // returning (v0.5.0 spec §3.2 step 3). Zero subprocesses are executed.
-func pushAndVerifyJar(ctx context.Context, bridge *adbbridge.HostBridge, jarPath string, jarBytes []byte) error {
+//
+// mutated reports whether a `sync:` SEND stream was opened on the device and
+// may have written bytes. When mutated is false, no device-side file was
+// created so callers can retire the write-ahead journal without probing an
+// unreachable device or falsely parking cleanup_pending.
+func pushAndVerifyJar(ctx context.Context, bridge *adbbridge.HostBridge, jarPath string, jarBytes []byte) (bool, error) {
 	if err := VerifyJarBytes(jarBytes); err != nil {
-		return err
+		return false, err
 	}
-	if err := syncSendFile(ctx, bridge, jarPath, 0o644, jarBytes); err != nil {
-		return envelope.New(envelope.CodeInternal, "push scrcpy-server jar to %s: %v", jarPath, err)
+	mutated, err := syncSendFile(ctx, bridge, jarPath, 0o644, jarBytes)
+	if err != nil {
+		return mutated, classifyScreenDeviceError("push scrcpy-server jar to "+jarPath, err)
 	}
 	digest := sha256.New()
 	n, err := syncRecvFile(ctx, bridge, jarPath, PinnedJarSize, digest)
 	if err != nil {
-		return envelope.New(envelope.CodeInternal, "read back scrcpy-server jar from %s: %v", jarPath, err)
+		return true, classifyScreenDeviceError("read back scrcpy-server jar from "+jarPath, err)
 	}
 	if err := verifyJarSizeAndDigest(n, digest.Sum(nil)); err != nil {
-		return envelope.New(
+		return true, envelope.New(
 			envelope.CodeInternal,
 			"device read-back verification failed for %s: %v",
 			jarPath, err,
 		)
 	}
-	return nil
+	return true, nil
 }
 
 // verifyJarSizeAndDigest applies VerifyJarBytes' exact size and SHA-256
@@ -70,10 +117,10 @@ func verifyJarSizeAndDigest(size int64, sum []byte) error {
 // the final DATA packet. Every Write on a HostBridge stream pays the fence
 // check plus one upstream syscall, so this halves both versus writing headers
 // and payloads separately.
-func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath string, mode uint32, data []byte) error {
+func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath string, mode uint32, data []byte) (bool, error) {
 	stream, err := bridge.OpenHostSync(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer stream.Close()
 
@@ -82,7 +129,7 @@ func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath 
 	sendPkt = appendSyncHeader(sendPkt, "SEND", uint32(len(spec)))
 	sendPkt = append(sendPkt, spec...)
 	if _, err := stream.Write(sendPkt); err != nil {
-		return err
+		return true, err
 	}
 
 	buf := make([]byte, 0, syncHeaderSize+syncChunkSize+syncHeaderSize)
@@ -95,31 +142,31 @@ func syncSendFile(ctx context.Context, bridge *adbbridge.HostBridge, remotePath 
 			pkt = appendSyncHeader(pkt, "DONE", uint32(time.Now().Unix()))
 		}
 		if _, err := stream.Write(pkt); err != nil {
-			return err
+			return true, err
 		}
 	}
 	if len(data) == 0 {
 		if _, err := stream.Write(appendSyncHeader(buf[:0], "DONE", uint32(time.Now().Unix()))); err != nil {
-			return err
+			return true, err
 		}
 	}
 
 	var resp [syncHeaderSize]byte
 	if _, err := io.ReadFull(stream, resp[:]); err != nil {
-		return fmt.Errorf("read sync SEND status: %w", err)
+		return true, fmt.Errorf("read sync SEND status: %w", err)
 	}
 	cmd := string(resp[:4])
 	arg := binary.LittleEndian.Uint32(resp[4:])
 	switch cmd {
 	case "OKAY":
 		_ = writeSyncHeader(stream, "QUIT", 0)
-		return nil
+		return true, nil
 	case "FAIL":
 		msg := make([]byte, minUint32(arg, 4096))
 		_, _ = io.ReadFull(stream, msg)
-		return fmt.Errorf("adb sync SEND failed: %s", string(msg))
+		return true, fmt.Errorf("adb sync SEND failed: %s", string(msg))
 	default:
-		return fmt.Errorf("unexpected adb sync SEND response %q", cmd)
+		return true, fmt.Errorf("unexpected adb sync SEND response %q", cmd)
 	}
 }
 
