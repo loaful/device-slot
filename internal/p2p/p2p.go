@@ -131,9 +131,10 @@ func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost 
 }
 
 // LocalInterfaces returns a digest of the eligible local addresses a
-// direct candidate would gather from (FilteredNet's selection), for the
-// governor's interface-change signal (v0.9.0 spec §9: a local interface
-// change resets the upgrade trial backoff). Post-Grant only and never
+// direct candidate would gather from (FilteredNet's selection), "" when
+// there is none. It is the local network-change signal of the lease link
+// and of the governor (v0.9.0 spec §9: a change resets the upgrade trial
+// backoff). Post-Grant only and never
 // under forced relay; it opens no socket, and only the digest leaves.
 func (pr *Provider) LocalInterfaces(token lend.GrantedPath) (string, error) {
 	if !token.Valid() {
@@ -163,6 +164,9 @@ func (pr *Provider) LocalInterfaces(token lend.GrantedPath) (string, error) {
 		for _, a := range as {
 			addrs = append(addrs, ifc.Name+"/"+a.String())
 		}
+	}
+	if len(addrs) == 0 {
+		return "", nil
 	}
 	slices.Sort(addrs)
 	sum := sha256.Sum256([]byte(strings.Join(addrs, "\n")))

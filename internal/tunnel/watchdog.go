@@ -191,6 +191,7 @@ type livenessWatchdog struct {
 	// Active mode: challenges scheduled every ActiveInterval, each expiring
 	// ActiveReplyDeadline after its scheduled send.
 	wasActive   bool
+	activeSince time.Duration
 	nextSched   time.Duration
 	outstanding []activeChallenge
 	expired     []activeChallenge
@@ -460,6 +461,31 @@ func (w *livenessWatchdog) LastAuthRXAge() time.Duration {
 	return age
 }
 
+// silenceBase is how long a carrier may be quiet before the peer is worth
+// listening for on the wake lane: past one 1 s challenge interval, well
+// before the 3 s loss bound.
+const silenceBase = 1500 * time.Millisecond
+
+// Silent reports a carrier too quiet to be sure of, long before the loss
+// bounds: nothing authenticated arrived for silenceBase plus two round trips
+// while busy, or the idle challenge is that old. It never proves a loss.
+func (w *livenessWatchdog) Silent() bool {
+	if w == nil {
+		return false
+	}
+	now := w.cfg.NowMono()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return false
+	}
+	bound := silenceBase + 2*w.path.RTT()
+	if w.wasActive {
+		return w.misses >= 2 || now-max(w.lastAnyAuthRX, w.activeSince) >= bound
+	}
+	return w.challengePending && now-w.challengeSentAt >= bound
+}
+
 func (w *livenessWatchdog) advancePeerDataRXLocked(seq uint64) {
 	if seq <= w.peerDataRXSeq {
 		return
@@ -524,6 +550,7 @@ func (w *livenessWatchdog) step() bool {
 		// the oldest of them. Misses are kept.
 		w.wasActive = active
 		if active {
+			w.activeSince = now
 			if w.challengePending {
 				w.outstanding = append(w.outstanding, activeChallenge{nonce: w.challengeNonce, attempt: w.challengeAttempt, sched: w.challengeSentAt, sentAt: w.challengeRTTFrom})
 				w.challengePending = false

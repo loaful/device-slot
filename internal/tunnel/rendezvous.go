@@ -43,6 +43,17 @@ func LadderDataChannel(rgen uint64, s int) string { return fmt.Sprintf("rd-%d-%d
 // lease data (spec §7, §8).
 func LadderSignalChannel(rgen uint64, s int) string { return fmt.Sprintf("rs-%d-%d", rgen, s) }
 
+// WakeChannel names the lane on which one side tells the other that it lost
+// the carrier of generation rgen. Each direction has its own lane, so two
+// sides that only listen never pair: a pair is the peer's statement that it
+// is already recovering.
+func WakeChannel(rgen uint64, fromCaller bool) string {
+	if fromCaller {
+		return fmt.Sprintf("rw-%d-c", rgen)
+	}
+	return fmt.Sprintf("rw-%d-h", rgen)
+}
+
 // LadderNames names the ctl, data and signaling lanes of one ladder.
 type LadderNames struct {
 	Ctl, Data, Signal func(rgen uint64, s int) string

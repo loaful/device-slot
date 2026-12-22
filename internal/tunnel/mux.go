@@ -2233,6 +2233,13 @@ func (s *Session) livenessActive() bool {
 	return n > 0
 }
 
+// Silent reports that nothing proved this carrier alive for longer than a
+// healthy path explains. It is a hint, not a loss.
+func (s *Session) Silent() bool { return s != nil && s.watchdog.Silent() }
+
+// LastAuthRXAge is the time since the last authenticated record from the peer.
+func (s *Session) LastAuthRXAge() time.Duration { return s.watchdog.LastAuthRXAge() }
+
 // DeclareLivenessLost ends this carrier as lost (spec §9): a busy
 // direction outside the data mux (the screen video) made no progress.
 func (s *Session) DeclareLivenessLost() {
