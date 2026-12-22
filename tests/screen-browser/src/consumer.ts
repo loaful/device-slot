@@ -73,6 +73,9 @@ interface DevicePoint {
   epoch: number;
 }
 
+/** The least time between two raw moves of one pointer (at most 125 Hz on the wire). */
+const RAW_MOVE_INTERVAL_MS = 8;
+
 interface PendingTouchMove extends DevicePoint {
   wirePointerId: bigint;
 }
@@ -1224,6 +1227,7 @@ export class ReferenceScreenConsumer {
   #bindPointerInput(el: HTMLElement): void {
     const lastSentCoords = new Map<number, { x: number; y: number; epoch: number }>();
     const pendingMoves = new Map<number, PendingTouchMove>();
+    const lastMoveSentAt = new Map<number, number>();
     let pendingWheelDeltaX = 0;
     let pendingWheelDeltaY = 0;
     let pendingWheelPoint: DevicePoint | null = null;
@@ -1245,6 +1249,7 @@ export class ReferenceScreenConsumer {
         }
       }
       lastSentCoords.clear();
+      lastMoveSentAt.clear();
       pendingMoves.clear();
       pendingWheelDeltaX = 0;
       pendingWheelDeltaY = 0;
@@ -1272,6 +1277,28 @@ export class ReferenceScreenConsumer {
       };
     };
 
+    const sendMove = (pointerId: number, mv: PendingTouchMove): void => {
+      const sent = lastSentCoords.get(pointerId);
+      if (!sent) return;
+      if (this.#hello?.epoch !== mv.epoch) return;
+      if (mv.x === sent.x && mv.y === sent.y && mv.epoch === sent.epoch) return;
+      if (
+        this.#sendInput({
+          op: "touch",
+          action: "move",
+          pointer_id: mv.wirePointerId,
+          x: mv.x,
+          y: mv.y,
+          width: mv.width,
+          height: mv.height,
+          pressure: 1,
+        })
+      ) {
+        lastSentCoords.set(pointerId, { x: mv.x, y: mv.y, epoch: mv.epoch });
+        lastMoveSentAt.set(pointerId, performance.now());
+      }
+    };
+
     const flushPendingMoves = (): void => {
       this.#pointerMoveRafId = null;
       if (this.#closed || pendingMoves.size === 0) {
@@ -1280,24 +1307,7 @@ export class ReferenceScreenConsumer {
       }
       for (const [pointerId, mv] of pendingMoves) {
         pendingMoves.delete(pointerId);
-        const sent = lastSentCoords.get(pointerId);
-        if (!sent) continue;
-        if (this.#hello?.epoch !== mv.epoch) continue;
-        if (mv.x === sent.x && mv.y === sent.y && mv.epoch === sent.epoch) continue;
-        if (
-          this.#sendInput({
-            op: "touch",
-            action: "move",
-            pointer_id: mv.wirePointerId,
-            x: mv.x,
-            y: mv.y,
-            width: mv.width,
-            height: mv.height,
-            pressure: 1,
-          })
-        ) {
-          lastSentCoords.set(pointerId, { x: mv.x, y: mv.y, epoch: mv.epoch });
-        }
+        sendMove(pointerId, mv);
       }
     };
 
@@ -1420,6 +1430,25 @@ export class ReferenceScreenConsumer {
       }
     });
 
+    // pointermove is aligned to the next animation frame. A raw update leaves
+    // at once, at most every RAW_MOVE_INTERVAL_MS per pointer; the points in
+    // between stay pending for that frame. Browsers without the event keep
+    // the per-frame path.
+    el.addEventListener("pointerrawupdate", (raw) => {
+      const ev = raw as PointerEvent;
+      if (!lastSentCoords.has(ev.pointerId)) return;
+      const pt = devicePoint(ev);
+      if (!pt) return;
+      const mv = { wirePointerId: BigInt(ev.pointerId || 1), ...pt };
+      if (performance.now() - (lastMoveSentAt.get(ev.pointerId) ?? -Infinity) < RAW_MOVE_INTERVAL_MS) {
+        pendingMoves.set(ev.pointerId, mv);
+        scheduleMoveFlush();
+        return;
+      }
+      pendingMoves.delete(ev.pointerId);
+      sendMove(ev.pointerId, mv);
+    });
+
     el.addEventListener("pointermove", (ev) => {
       const sent = lastSentCoords.get(ev.pointerId);
       if (!sent) return;
@@ -1452,6 +1481,7 @@ export class ReferenceScreenConsumer {
         ev.preventDefault();
       }
       lastSentCoords.delete(ev.pointerId);
+      lastMoveSentAt.delete(ev.pointerId);
       const pending = pendingMoves.get(ev.pointerId);
       pendingMoves.delete(ev.pointerId);
       if (pendingMoves.size === 0 && this.#pointerMoveRafId !== null) {

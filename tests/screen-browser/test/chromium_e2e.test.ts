@@ -2052,6 +2052,98 @@ test(
       );
       assert.equal(dragInputs.length, 8, `expected 8 total wire records (down + 6 moves + up), got ${dragInputs.length}`);
 
+      // 3b. A raw pointer update leaves at once, not at the next animation frame; a burst inside
+      //     one send interval coalesces, and the pointermove that repeats the sent point adds nothing.
+      mark = sentInputs.length;
+      const rawSentSync = await page.evaluate(async () => {
+        const el = document.getElementById("screen-display")!;
+        const r = el.getBoundingClientRect();
+        const fire = (type: string, x: number, y: number) =>
+          el.dispatchEvent(
+            new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 11, clientX: x, clientY: y, isPrimary: true }),
+          );
+        const proto = WebSocket.prototype as unknown as { send: (data: unknown) => void };
+        const send = proto.send;
+        let sends = 0;
+        proto.send = function (this: unknown, data: unknown) {
+          sends++;
+          send.call(this, data);
+        };
+        try {
+          const x = r.left + r.width * 0.3;
+          const y = r.top + r.height * 0.3;
+          fire("pointerdown", x, y);
+          await new Promise((res) => window.setTimeout(res, 30));
+          sends = 0;
+          fire("pointerrawupdate", x + 20, y + 10);
+          const first = sends;
+          for (let i = 1; i <= 5; i++) fire("pointerrawupdate", x + 20 + i * 4, y + 10);
+          const burst = sends - first;
+          fire("pointermove", x + 40, y + 10);
+          await new Promise((res) => window.requestAnimationFrame(() => window.requestAnimationFrame(res)));
+          fire("pointerup", x + 40, y + 10);
+          return { first, burst };
+        } finally {
+          proto.send = send;
+        }
+      });
+      assert.equal(rawSentSync.first, 1, "a raw pointer update must be sent synchronously");
+      assert.equal(rawSentSync.burst, 0, "updates inside one send interval must coalesce");
+      await page.waitForTimeout(50);
+      assert.deepEqual(
+        sentInputs.slice(mark).map((m) => m.action),
+        ["down", "move", "move", "up"],
+        "expected the immediate move plus one coalesced move",
+      );
+
+      // 3c. The same with the browser's own mouse input: Chromium fires pointerrawupdate on this page, a move
+      //     leaves before the frame-aligned pointermove of the same input, and no point is sent twice.
+      await page.evaluate(() => {
+        const el = document.getElementById("screen-display")!;
+        const w = window as unknown as { __moves: { raw: number[]; move: number[]; sent: number[] } };
+        w.__moves = { raw: [], move: [], sent: [] };
+        el.addEventListener("pointerrawupdate", () => w.__moves.raw.push(performance.now()), { capture: true });
+        el.addEventListener("pointermove", () => w.__moves.move.push(performance.now()), { capture: true });
+        const proto = WebSocket.prototype as unknown as { send: (data: unknown) => void };
+        const send = proto.send;
+        proto.send = function (this: unknown, data: unknown) {
+          const bytes = data instanceof Uint8Array ? data : null;
+          if (bytes && bytes[4] === 0x03) w.__moves.sent.push(performance.now());
+          send.call(this, data);
+        };
+      });
+      mark = sentInputs.length;
+      const box = (await page.locator("#screen-display").boundingBox())!;
+      const [mx, my] = [box.x + box.width * 0.3, box.y + box.height * 0.3];
+      await page.mouse.move(mx, my);
+      await page.mouse.down();
+      for (let i = 1; i <= 20; i++) {
+        await page.mouse.move(mx + i * 5, my + i * 3);
+        await page.waitForTimeout(23);
+      }
+      await page.mouse.up();
+      await page.waitForTimeout(100);
+      const real = await page.evaluate(
+        () => (window as unknown as { __moves: { raw: number[]; move: number[]; sent: number[] } }).__moves,
+      );
+      const realInputs = sentInputs.slice(mark);
+      const realMoves = realInputs.filter((m) => m.action === "move");
+      assert.ok(real.raw.length >= 20, `Chromium fired ${real.raw.length} pointerrawupdate events for 20 moves`);
+      assert.equal(realInputs[0]?.action, "down");
+      assert.equal(realInputs[realInputs.length - 1]?.action, "up");
+      const points = realMoves.map((m) => `${m.x},${m.y}`);
+      assert.equal(new Set(points).size, points.length, `a point was sent twice: ${points.join(" ")}`);
+      assert.equal(realMoves.length, 20, "every spaced move must reach the wire once");
+      // The k-th move record is the k-th input: its raw event sends it, its pointermove comes with the frame.
+      const lead = real.move
+        .slice(-20)
+        .map((at, i) => at - real.sent[i + 1]!)
+        .sort((x, y) => x - y);
+      console.log(
+        `raw move lead over the frame-aligned event: p50 ${lead[10]!.toFixed(1)} ms, p95 ${lead[18]!.toFixed(1)} ms`,
+      );
+      assert.ok(lead[0]! >= 0, `a move left after its frame-aligned event (${lead[0]} ms)`);
+
       // 4. Fast trackpad wheel burst: 10 wheel events x 240px = 2400px (-24 scroll units) in 1 frame
       //    coalesces into 2 wire scroll records [-16, -8] within [-16, 16] preserving exact -24 total delta!
       mark = sentInputs.length;
