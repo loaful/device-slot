@@ -812,6 +812,10 @@ func clampScreenEncoder(isRelay bool, reqMaxSize, reqMaxFPS, reqBitRate int) (ma
 	return maxSize, maxFPS, bitRate, nil
 }
 
+func errScreenCarrierGone() error {
+	return envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true)
+}
+
 func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 	if !h.allowScreen || (h.screenHandler == nil && h.screenPrepare == nil) {
 		replyRPCErr(st, &adbproto.ServiceNotAllowedError{
@@ -824,11 +828,42 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		replyRPCErr(st, err)
 		return
 	}
+	// The attachment holds its carrier's join until its pump and device
+	// writer quiesced (clearSlot): the Host never accepts the next epoch
+	// while this lane's input can still reach the device (EpochRegistry
+	// GJoin, codex S2-4). It is claimed before anything else is touched: an
+	// open that arrives late on a replaced carrier must not end the
+	// attachment of the carrier that serves now.
+	releaseWork, held := session.HoldStreamWork(st)
+	if !held {
+		replyRPCErr(st, errScreenCarrierGone())
+		return
+	}
+	handed := false // clearSlot releases it from then on
+	defer func() {
+		if !handed {
+			releaseWork()
+		}
+	}()
+	// Every wait below ends with the lease or with that carrier.
+	waitCtx, stopWait := context.WithCancel(h.dataCtx)
+	defer stopWait()
+	carrierCtx := session.StreamContext(st)
+	if carrierCtx != nil {
+		defer context.AfterFunc(carrierCtx, stopWait)()
+	}
+	replyWaitEnded := func() {
+		if h.dataCtx.Err() == nil {
+			replyRPCErr(st, errScreenCarrierGone())
+			return
+		}
+		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+	}
 	// A previous screen's device cleanup runs off the Stop barrier
 	// (HostBridge.GoCleanup); a reopen waits for it, bounded by the lease's
 	// data context so a Stop never waits on it.
-	if err := h.bridge.WaitCleanupContext(h.dataCtx); err != nil {
-		replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+	if err := h.bridge.WaitCleanupContext(waitCtx); err != nil {
+		replyWaitEnded()
 		return
 	}
 	if h.bridge.CleanupPending() {
@@ -857,7 +892,6 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		laneCancel  context.CancelFunc
 		laneDone    chan struct{}
 		releaseLane func()
-		releaseWork func()
 	)
 	for {
 		h.screen.mu.Lock()
@@ -872,8 +906,8 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			}
 			select {
 			case <-prevDone:
-				if err := h.bridge.WaitCleanupContext(h.dataCtx); err != nil {
-					replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+				if err := h.bridge.WaitCleanupContext(waitCtx); err != nil {
+					replyWaitEnded()
 					return
 				}
 				if h.bridge.CleanupPending() {
@@ -881,8 +915,8 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 					return
 				}
 				continue
-			case <-h.dataCtx.Done():
-				replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease closed during screen reopen"))
+			case <-waitCtx.Done():
+				replyWaitEnded()
 				return
 			}
 		}
@@ -914,30 +948,18 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 			replyRPCErr(st, envelope.New(envelope.CodePreempted, "lease data lane is closed"))
 			return
 		}
-		// The attachment holds its carrier's join until its pump and
-		// device writer quiesced (clearSlot): the Host never accepts the
-		// next epoch while this lane's input can still reach the device
-		// (EpochRegistry GJoin, codex S2-4). The lane ends with its
-		// carrier; the lease-scoped capture parks.
-		holdRelease, held := session.HoldStreamWork(st)
-		if !held {
-			h.screen.mu.Unlock()
-			lanePermit.Release()
-			replyRPCErr(st, envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true))
-			return
-		}
 		h.screenGen++
 		gen = h.screenGen
 		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
-		if cctx := session.StreamContext(st); cctx != nil {
-			stopCarrierWatch := context.AfterFunc(cctx, laneCancel)
-			release := holdRelease
-			holdRelease = func() {
+		if carrierCtx != nil { // the lane ends with its carrier; the lease-scoped capture parks
+			stopCarrierWatch := context.AfterFunc(carrierCtx, laneCancel)
+			release := releaseWork
+			releaseWork = func() {
 				stopCarrierWatch()
 				release()
 			}
 		}
-		releaseWork = holdRelease
+		handed = true
 		laneDone = make(chan struct{})
 		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
 		h.dataWG.Add(1)

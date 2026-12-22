@@ -532,6 +532,10 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 	}
 }
 
+func errScreenCarrierGone() error {
+	return envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true)
+}
+
 func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 	if !h.allowScreen || h.screenHandler == nil {
 		_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeServiceNotAllowed, "screen capability is not granted for this lease")))
@@ -540,6 +544,28 @@ func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 	if err := h.backend.CheckActive(); err != nil {
 		_ = writeJSONFrame(st, encodeErrorResponse(err))
 		return
+	}
+
+	// Claimed before the current attachment is touched: an open that arrives
+	// late on a replaced carrier must not end the attachment of the carrier
+	// that serves now.
+	releaseWork, held := session.HoldStreamWork(st)
+	if !held {
+		_ = writeJSONFrame(st, encodeErrorResponse(errScreenCarrierGone()))
+		return
+	}
+	handed := false // clearSlot releases it from then on
+	defer func() {
+		if !handed {
+			releaseWork()
+		}
+	}()
+	// The wait below ends with the lease or with that carrier.
+	waitCtx, stopWait := context.WithCancel(h.dataCtx)
+	defer stopWait()
+	carrierCtx := session.StreamContext(st)
+	if carrierCtx != nil {
+		defer context.AfterFunc(carrierCtx, stopWait)()
 	}
 
 	screenMux := h.session.ScreenMux()
@@ -555,7 +581,6 @@ func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 		laneCancel  context.CancelFunc
 		laneDone    chan struct{}
 		releaseLane func()
-		releaseWork func()
 	)
 	for {
 		h.screenMu.Lock()
@@ -571,7 +596,11 @@ func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 			select {
 			case <-prevDone:
 				continue
-			case <-h.dataCtx.Done():
+			case <-waitCtx.Done():
+				if h.dataCtx.Err() == nil {
+					_ = writeJSONFrame(st, encodeErrorResponse(errScreenCarrierGone()))
+					return
+				}
 				_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodePreempted, "lease closed during screen reopen")))
 				return
 			}
@@ -599,25 +628,18 @@ func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodePreempted, "lease data lane is closed")))
 			return
 		}
-		holdRelease, held := session.HoldStreamWork(st)
-		if !held {
-			h.screenMu.Unlock()
-			lanePermit.Release()
-			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true)))
-			return
-		}
 		h.screenGen++
 		gen = h.screenGen
 		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
-		if cctx := session.StreamContext(st); cctx != nil {
-			stopCarrierWatch := context.AfterFunc(cctx, laneCancel)
-			release := holdRelease
-			holdRelease = func() {
+		if carrierCtx != nil {
+			stopCarrierWatch := context.AfterFunc(carrierCtx, laneCancel)
+			release := releaseWork
+			releaseWork = func() {
 				stopCarrierWatch()
 				release()
 			}
 		}
-		releaseWork = holdRelease
+		handed = true
 		laneDone = make(chan struct{})
 		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
 		h.dataWG.Add(1)
