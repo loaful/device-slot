@@ -361,6 +361,16 @@ func TestGovernorU1UpgradeQualification(t *testing.T) {
 		t.Fatalf("trial backoff: %+v", st)
 	}
 
+	// A relay slow enough to count as bad has no lower path to prepare: it
+	// is the one that needs the upgrade most.
+	slow := upgradeSim(ms(400), ms(40), false)
+	slow.run(5)
+	slow.apply(slow.g.ICEReady(at(5)), 5)
+	slow.run(10)
+	if cm := slow.commits(); len(cm) != 1 || cm[0].Switch != SwitchUpgrade {
+		t.Fatalf("a 400 ms relay: commits = %+v, want the upgrade", cm)
+	}
+
 	// The capture gate holds degrades only.
 	closed := upgradeSim(ms(110), ms(40), false)
 	closed.apply(closed.g.ICEReady(at(0)), 0)

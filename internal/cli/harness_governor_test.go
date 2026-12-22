@@ -76,12 +76,18 @@ func hxGovernorScenario(row string, seed int64) (hxScenario, *atomic.Int64) {
 	case "U1b2":
 		// B2 at the governor (spec §12, §13 B2): U1 behind a shared
 		// 1 Mbps bottleneck with 200 KiB IDRs. The IDR alone serializes
-		// for ~1.6 s, so the qualified upgrade must be deferred and
-		// counted, never cut.
+		// for ~1.6 s, so the qualified upgrade is deferred and counted, and
+		// cuts once after the bounded wait.
 		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
 		sc.Broker = hxPathProfile{Name: "relay_1mbps", RTT: 110 * time.Millisecond, Jit: 8 * time.Millisecond, Mbps: 1}
 		sc.UDP = hxPathProfile{Name: "lan_1mbps", RTT: 8 * time.Millisecond, Jit: 1 * time.Millisecond, Mbps: 1}
 		sc.IDRBytes, sc.GOPFrames = 200<<10, 80
+	case "U1slow":
+		// A real phone behind a far relay: the relay's round trip counts
+		// as bad, and the capture sends one keyframe in all.
+		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
+		sc.Broker = hxPathProfile{Name: "relay_far", RTT: 400 * time.Millisecond, Jit: 10 * time.Millisecond}
+		sc.GOPFrames = 1 << 20
 	default:
 		panic("unknown row " + row)
 	}
@@ -142,7 +148,7 @@ func TestHarnessGovernorRows(t *testing.T) {
 		t.Skip("harness rows need full lend flows")
 	}
 	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | predicted / measured cut gap | deferred | captures | owner cause | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
-	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1busy", "U1b2"}
+	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1busy", "U1b2", "U1slow"}
 	for _, row := range rows {
 		t.Run(row, func(t *testing.T) {
 			n := hxRuns(1, 10)
@@ -328,10 +334,15 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if n := r.OpenStreamLines.Load(); n < 100 {
 			add("the open ADB stream delivered %d lines", n)
 		}
-	case "U1b2":
+	case "U1b2", "U1slow":
 		deferred := r.pathCount("deferred")
-		if commits != 0 || r.Crossings != 0 || deferred == 0 {
-			add("want the qualified upgrade deferred, never cut: %d deferred, %d switched, %d crossings", deferred, commits, r.Crossings)
+		if commits != 1 || r.Crossings != 1 || deferred != 1 {
+			add("want the qualified upgrade deferred once, then made: %d deferred, %d switched, %d crossings", deferred, commits, r.Crossings)
+		}
+		if at, ok := r.pathFirst("switched"); ok && r.freshAfter(at.AtNS) == 0 {
+			add("no fresh frame after the upgrade")
+		} else if d := hxSince(onset, at.AtNS); ok && d > 30*time.Second {
+			add("upgraded %v after UDP opened, want within two trials", d)
 		}
 		if g := r.EndedGovernor; g == nil || g.Deferred != deferred {
 			add("borrow_ended governor = %+v, want %d deferred", g, deferred)

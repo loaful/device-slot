@@ -16,8 +16,16 @@ pays one short gap for a path many times faster. The glitch budget (250 ms),
 the ledger, and the cooldown still apply, and the commands running on the
 replaced relay finish there. Over 12 harness runs (`TestHarnessGovernorRows`,
 rows U1 and U1busy, 2026-12-22) every upgrade committed 3.8 s after UDP
-opened, with a measured picture gap of 33 to 130 ms. What follows is the
-v0.9.0 record; its U1 and U1open rows are now one row, U1.
+opened, with a measured picture gap of 33 to 130 ms.
+
+The budget delays an upgrade by at most 3 s. On a Pixel 9 behind a 400 ms
+relay (2026-12-22) the v0.9.0 rule never upgraded: the relay counted as bad,
+which blocked every trial, and the phone sent one keyframe in the whole
+capture, so the predicted gap stayed unknown. Row U1slow repeats that case.
+Row U1b2 (a shared 1 Mbps bottleneck, 200 KiB keyframes) used to stay on the
+relay; it now upgrades once and pays a 1.8 s gap.
+
+What follows is the v0.9.0 record; its U1 and U1open rows are now one row, U1.
 
 ## State on this branch
 

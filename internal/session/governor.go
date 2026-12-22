@@ -30,6 +30,9 @@ const (
 	govStallWarn       = 1800 * time.Millisecond
 	govStallSevere     = 3800 * time.Millisecond
 	govTrialEvery      = 15 * time.Second
+	// govUpgradeWait is how long a qualified upgrade waits for a cut within
+	// the glitch budget. After it the upgrade is worth one longer gap.
+	govUpgradeWait     = 3 * time.Second
 	govTrialAfter2Fail = 30 * time.Second
 	govTrialAfter4Fail = 120 * time.Second
 	govQualifyBins     = 3
@@ -258,7 +261,7 @@ type Governor struct {
 	lastFrame  time.Time
 	keySerial  time.Duration
 	candRTT    time.Duration // the candidate's last resolved median RTT
-	deferCount bool          // this candidate's deferral was counted
+	deferredAt time.Time     // this candidate's first deferral, counted once
 
 	lastCommit    time.Time
 	upgradedOnce  bool
@@ -698,8 +701,11 @@ func (g *Governor) tickDegrade(t time.Time, stalled bool) {
 func (g *Governor) tickUpgrade(t time.Time) {
 	if g.cand == "" {
 		up := g.target(false)
-		if up == "" || !g.iceReady || g.badRun != 0 {
+		if up == "" || !g.iceReady {
 			return
+		}
+		if g.badRun != 0 && g.target(true) != "" {
+			return // a degrade is being prepared; the lowest path has none
 		}
 		if g.nextTrial.IsZero() {
 			g.nextTrial = t.Add(govTrialEvery) // the periodic schedule starts
@@ -719,6 +725,9 @@ func (g *Governor) tickUpgrade(t time.Time) {
 	if requal {
 		bound += govRequalifyClean
 	}
+	if !g.deferredAt.IsZero() {
+		bound += govUpgradeWait
+	}
 	clean := !requal || (!g.candClean.IsZero() && t.Sub(g.candClean) >= govRequalifyClean)
 	if g.candQual >= govQualifyBins && clean && !g.candUndecided {
 		g.commit(t, SwitchUpgrade)
@@ -731,7 +740,7 @@ func (g *Governor) tickUpgrade(t time.Time) {
 }
 
 func (g *Governor) startCandidate(t time.Time, p tunnel.PathKind, kind SwitchKind) {
-	g.candRTT, g.deferCount = 0, false
+	g.candRTT, g.deferredAt = 0, time.Time{}
 	g.cand, g.candKind, g.candReady, g.candSince, g.candUndecided = p, kind, false, t, false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
 	g.candUnhealthy = 0
@@ -747,7 +756,7 @@ func (g *Governor) stopCandidate(t time.Time) {
 }
 
 func (g *Governor) clearCandidate() {
-	g.candRTT, g.deferCount = 0, false
+	g.candRTT, g.deferredAt = 0, time.Time{}
 	g.cand, g.candKind, g.candReady, g.candUndecided = "", "", false, false
 	g.candHealthy, g.candQual, g.candClean, g.suppressed = 0, 0, time.Time{}, false
 	g.candUnhealthy = 0
@@ -811,11 +820,15 @@ func (g *Governor) commit(t time.Time, kind SwitchKind) {
 		// within the glitch budget; otherwise it is deferred and counted,
 		// with the candidate kept warm and re-evaluated every tick. Only
 		// a measured media stall (SwitchStall) or a dead carrier (Outage)
-		// is exempt.
+		// is exempt. An upgrade waits at most govUpgradeWait: a phone sends
+		// one keyframe per capture and no frame of a still picture, so the
+		// prediction can stay unknown or over the budget for the whole
+		// lease, and the better path outlasts one gap.
 		est, known := g.PredictGlitch(t)
-		if !known || est > GlitchBudget {
-			if !g.deferCount {
-				g.deferCount = true
+		waited := kind == SwitchUpgrade && !g.deferredAt.IsZero() && t.Sub(g.deferredAt) >= govUpgradeWait
+		if (!known || est > GlitchBudget) && !waited {
+			if g.deferredAt.IsZero() {
+				g.deferredAt = t
 				g.stats.Suppressed[SuppressGlitchBudget]++
 				g.out = append(g.out, Action{Kind: ActSuppressed, At: t, Path: target, Switch: kind, Reason: SuppressGlitchBudget, Glitch: est})
 			}

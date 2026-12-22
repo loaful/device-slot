@@ -11,6 +11,8 @@ import (
 // capture, so only the glitch budget can hold it (spec §12).
 var sameTier = []tunnel.PathKind{tunnel.PathTurnUDP, tunnel.PathRelay}
 
+var directTier = []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathRelay}
+
 // livePicture is a 60 fps picture whose last frame is age old at every
 // evaluation, and whose last keyframe serialized for keySerial.
 func livePicture(age, keySerial func(s int) time.Duration) func(s int) (time.Time, time.Duration) {
@@ -64,6 +66,40 @@ func TestGlitchBudgetPrediction(t *testing.T) {
 	}
 }
 
+// An upgrade waits only govUpgradeWait for a cut within the budget. A real
+// phone sends one keyframe per capture and no frame of a still picture, so
+// a term can stay unknown or over the budget for the whole lease.
+func TestGlitchBudgetHoldsAnUpgradeOnlyBriefly(t *testing.T) {
+	for name, picture := range map[string]func(int) (time.Time, time.Duration){
+		"no keyframe observed": livePicture(constDur(ms(10)), constDur(0)),
+		"still picture":        func(int) (time.Time, time.Duration) { return at(0), ms(60) },
+		"slow keyframe":        livePicture(constDur(ms(10)), constDur(ms(1600))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newGovSim(GovernorConfig{Active: tunnel.PathRelay, Paths: directTier}, map[tunnel.PathKind]pathProfile{
+				tunnel.PathRelay:     steady(ms(400), 0),
+				tunnel.PathDirectLAN: steady(ms(5), 0),
+			})
+			s.picture = picture
+			s.apply(s.g.ICEReady(at(0)), 0)
+			s.run(20)
+			cm := s.commits()
+			if len(cm) != 1 || cm[0].Switch != SwitchUpgrade {
+				t.Fatalf("commits = %+v, want one upgrade", cm)
+			}
+			var deferred time.Time
+			for _, a := range s.actions {
+				if a.Kind == ActSuppressed && a.Reason == SuppressGlitchBudget {
+					deferred = a.At
+				}
+			}
+			if d := cm[0].At.Sub(deferred); deferred.IsZero() || d < govUpgradeWait || d > govUpgradeWait+time.Second {
+				t.Fatalf("deferred at %v, committed at %v, want %v apart", deferred, cm[0].At, govUpgradeWait)
+			}
+		})
+	}
+}
+
 // A same-tier relay -> TURN upgrade whose IDR serializes for 1.6 s (B2: a
 // 200 KiB IDR at 1 Mbps) is deferred, counted once while the candidate
 // stays warm, and commits once the budget is met.
@@ -72,7 +108,7 @@ func TestGlitchBudgetDefersAnUpgradeUntilMet(t *testing.T) {
 		tunnel.PathRelay:   steady(ms(110), 0),
 		tunnel.PathTurnUDP: steady(ms(40), 0),
 	})
-	const fast = 8 // the bottleneck clears at second 8
+	const fast = 6 // the bottleneck clears at second 6, within the wait
 	s.picture = livePicture(constDur(ms(10)), func(sec int) time.Duration {
 		if sec < fast {
 			return ms(1600)
@@ -194,7 +230,7 @@ func TestGlitchBudgetIgnoresAScreenNobodyWatches(t *testing.T) {
 		}
 		s.feed = func(int) { feedPicture(s.g, cfg, time.Time{}) }
 		s.apply(s.g.ICEReady(at(0)), 0)
-		s.run(10)
+		s.run(5) // qualified at 4 s; a deferral lasts at least govUpgradeWait
 		n, deferred := len(s.commits()), s.g.Stats().Suppressed[SuppressGlitchBudget]
 		if !viewing && (n != 1 || deferred != 0) {
 			t.Fatalf("no viewer: %d commits, %d glitch deferrals; want the upgrade unbudgeted", n, deferred)
