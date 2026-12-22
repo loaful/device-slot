@@ -10,8 +10,13 @@ import (
 )
 
 // DefaultParkTTL bounds how long a lease-scoped capture stays parked with no
-// screen lane attached: the 30 s carrier-recovery grace (v0.9.0 spec §8).
+// screen lane attached. A later reopen starts a new capture, so a long
+// outage does not keep the phone encoding for nobody.
 const DefaultParkTTL = 30 * time.Second
+
+// DefaultReconnectBudget bounds how long the Caller retries a lost screen
+// lane: the lease's carrier-recovery grace (session.DefaultGrace).
+const DefaultReconnectBudget = 2 * time.Minute
 
 // A capture the device side ended (scrcpy-server died, its stream broke) is
 // restarted at most maxCaptureRestarts times per captureRestartWindow, so a

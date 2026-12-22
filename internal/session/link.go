@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"errors"
+	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,8 +14,9 @@ import (
 )
 
 // DefaultGrace bounds how long a lease waits for a replacement carrier after
-// the first loss declaration (v0.9.0 spec §8): never past the lease deadline.
-const DefaultGrace = 30 * time.Second
+// the first loss declaration: long enough to walk between networks, toggle a
+// VPN or join a hotspot. The Owner can stop the lease at any time meanwhile.
+const DefaultGrace = 2 * time.Minute
 
 // Carrier is one authenticated carrier: a tunnel.Session bound to one attempt
 // that commits exactly once.
@@ -77,6 +80,13 @@ type LinkConfig struct {
 	// path class) while the current carrier serves (v0.9.0 spec §9,
 	// make-before-break). Nil disables governed switches.
 	Candidate func(ctx context.Context, round Round, path tunnel.PathKind) (Carrier, error)
+	// WakePeer tells the peer that this side is recovering; AwaitWake
+	// returns nil once the peer said so. Nil leaves each side to its own
+	// loss detection.
+	WakePeer, AwaitWake func(ctx context.Context, round Round) error
+	// Network is a digest of the local addresses, "" while there is none.
+	// Nil leaves local network changes to loss detection.
+	Network func() string
 }
 
 // HostCandidateBound bounds a Host candidate round: the longest trial (a
@@ -101,7 +111,8 @@ var errReconnecting = envelope.New(envelope.CodeSlotOffline, "carrier reconnecti
 // §11). Its Done closes only when the logical session ends: Stop, a
 // terminal notice, Close, or a grace window that ran out. A lost carrier
 // resets the streams it carried; new opens fail retryable until a
-// replacement carrier committed the next epoch.
+// replacement carrier committed the next epoch. A governed switch resets
+// none: the replaced carrier drains.
 type Link struct {
 	cfg LinkConfig
 
@@ -123,6 +134,8 @@ type Link struct {
 	// governed crossings (link telemetry).
 	reconnects, switches int
 	work                 map[Carrier]*carrierWork // streams per carrier (GJoin)
+	draining             []Carrier                // replaced carriers whose streams still run, oldest first
+	accepted             chan tunnel.Stream       // inbound streams of every carrier that serves or drains
 	lost                 []*carrierWork           // lost carriers' work not yet joined
 	pubEpoch             uint64                   // epoch of the published carrier
 	candSeq              uint32                   // Caller: last candidate sequence
@@ -178,13 +191,21 @@ func NewLink(first Carrier, cfg LinkConfig) *Link {
 		pubEpoch: 1,
 		changed:  make(chan struct{}),
 		work:     map[Carrier]*carrierWork{},
+		accepted: make(chan tunnel.Stream),
 		ctx:      ctx,
 		cancel:   cancel,
 		done:     make(chan struct{}),
 	}
 	l.prepare(first)
-	l.wg.Add(1)
-	go l.watch(first)
+	l.serve(first)
+	if cfg.AwaitWake != nil {
+		l.wg.Add(1)
+		go l.listenForWake()
+	}
+	if cfg.Network != nil {
+		l.wg.Add(1)
+		go l.watchNetwork()
+	}
 	return l
 }
 
@@ -329,7 +350,7 @@ func (l *Link) watch(c Carrier) {
 	case <-l.ctx.Done():
 		return
 	}
-	// Crossings reset in-flight streams (spec §11).
+	// A lost carrier resets the streams it carried (spec §11).
 	l.retireWork(c)
 	l.mu.Lock()
 	if l.cur != c || l.phase == linkEnded {
@@ -416,6 +437,7 @@ func (l *Link) recover(lossAt time.Time) {
 	l.mu.Lock()
 	from := l.cur
 	l.mu.Unlock()
+	var woken atomic.Bool // the peer knows of the loss
 	for {
 		if l.tookOver(from) {
 			return // a governed candidate replaced the lost carrier
@@ -450,8 +472,19 @@ func (l *Link) recover(lossAt time.Time) {
 			round.Guard = l.guardCommit
 		}
 		l.mu.Unlock()
+		wctx, endWake := context.WithCancel(ctx)
+		if l.cfg.WakePeer != nil && !woken.Load() {
+			l.wg.Add(1)
+			go func() {
+				defer l.wg.Done()
+				if l.cfg.WakePeer(wctx, round) == nil {
+					woken.Store(true)
+				}
+			}()
+		}
 		started := l.cfg.Now()
 		c, err := l.cfg.Recover(ctx, round)
+		endWake() // the peer is reached, or the next round wakes it
 		if IsFatal(err) {
 			// A pin, binding, fence or policy failure: no path may cure it.
 			l.failFatal()
@@ -547,6 +580,17 @@ func (l *Link) installNotify(ctx context.Context, c Carrier, from Carrier, viaRe
 	l.pubEpoch = epoch
 	wasRecovering := l.phase == linkRecovering
 	l.phase = linkActive
+	// Registered with the publication, under one lock: a Stop that sealed
+	// the link first publishes nothing, and one that comes later finds it.
+	drains := !viaRecovery && !wasRecovering && old != nil && old != c
+	var evicted Carrier
+	if drains {
+		l.draining = append(l.draining, old)
+		if len(l.draining) > maxDraining {
+			evicted, l.draining = l.draining[0], slices.Clone(l.draining[1:])
+		}
+		l.wg.Add(1)
+	}
 	recoverCancel := l.recoverCancel
 	var candCancel context.CancelFunc
 	if viaRecovery {
@@ -629,11 +673,15 @@ func (l *Link) installNotify(ctx context.Context, c Carrier, from Carrier, viaRe
 		// the recovery round stops (it never ends the lease for this).
 		recoverCancel()
 	}
-	if old != nil && old != c {
+	if evicted != nil {
+		_ = evicted.Close()
+	}
+	if drains {
+		go l.drain(old, c)
+	} else if old != nil && old != c {
 		_ = old.Close()
 	}
-	l.wg.Add(1)
-	go l.watch(c)
+	l.serve(c)
 	l.observe("crossing", epoch, "", c.Path())
 	if l.cfg.OnCrossing != nil {
 		l.cfg.OnCrossing(epoch, c.Path())
@@ -647,6 +695,7 @@ func (l *Link) end() {
 		l.mu.Lock()
 		l.phase = linkEnded
 		cur := l.cur
+		draining := slices.Clone(l.draining)
 		cause := l.cause
 		if l.recoverCancel != nil {
 			l.recoverCancel()
@@ -656,6 +705,9 @@ func (l *Link) end() {
 		l.mu.Unlock()
 		l.cancel()
 		close(ch)
+		for _, c := range draining {
+			_ = c.Close()
+		}
 		if cur != nil {
 			_ = cur.Close()
 		}
@@ -695,20 +747,32 @@ func (l *Link) Recoveries() int {
 // OpenStream opens a data stream on the serving carrier; while none serves
 // it fails at once, retryable.
 func (l *Link) OpenStream(ctx context.Context) (tunnel.Stream, error) {
-	c, live, _ := l.current()
-	if !live {
-		select {
-		case <-l.done:
-			return nil, envelope.New(envelope.CodeLeaseExpired, "lease ended")
-		default:
+	var c Carrier
+	var w *carrierWork
+	for {
+		var live bool
+		c, live, _ = l.current()
+		if !live {
+			select {
+			case <-l.done:
+				return nil, envelope.New(envelope.CodeLeaseExpired, "lease ended")
+			default:
+			}
+			return nil, errReconnecting
 		}
-		return nil, errReconnecting
+		if w = l.workFor(c); w.enter() {
+			break
+		}
+		if l.Current() == c {
+			return nil, errReconnecting // lost, or its replacement is being published
+		}
 	}
+	defer w.leave()
 	st, err := c.OpenStream(ctx)
 	if err == nil {
 		// An opened stream is reset with its carrier; it runs no handler
 		// on this side, so the Host join does not wait for it.
-		return l.workFor(c).wrap(st, false), nil
+		return w.wrap(st, false), nil
 	}
 	if l.cfg.Recover != nil && ctx.Err() == nil {
 		// A transport failure (not a typed refusal such as the stream cap)
@@ -729,33 +793,44 @@ func (l *Link) OpenStream(ctx context.Context) (tunnel.Stream, error) {
 	return st, err
 }
 
-// AcceptStream accepts the next inbound data stream across carriers: a lost
-// carrier's error is absorbed until the lease ends.
-func (l *Link) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
+// serve starts the watch and the accept loop of a published carrier.
+func (l *Link) serve(c Carrier) {
+	l.wg.Add(2)
+	go l.watch(c)
+	go l.acceptFrom(c)
+}
+
+// acceptFrom hands c's inbound streams to AcceptStream until c ends: a
+// carrier that drains still delivers the opens its peer sent before the
+// switch.
+func (l *Link) acceptFrom(c Carrier) {
+	defer l.wg.Done()
+	w := l.workFor(c)
 	for {
-		c, _, changed := l.current()
-		st, err := c.AcceptStream(ctx)
-		if err == nil {
-			return l.workFor(c).wrap(st, true), nil
+		st, err := c.AcceptStream(l.ctx)
+		if err != nil {
+			return
 		}
-		if ctx.Err() != nil {
-			return nil, err
-		}
+		es := w.wrap(st, true)
 		select {
-		case <-l.done:
-			return nil, err
-		default:
+		case l.accepted <- es:
+		case <-w.ctx.Done(): // lost or ended before anyone took it
+			_ = es.Close()
+			return
 		}
-		if nc, _, _ := l.current(); nc != c {
-			continue
-		}
-		select {
-		case <-changed:
-		case <-l.done:
-			return nil, err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	}
+}
+
+// AcceptStream accepts the next inbound data stream of any carrier of the
+// lease; it fails only when the lease or ctx ends.
+func (l *Link) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
+	select {
+	case st := <-l.accepted:
+		return st, nil
+	case <-l.done:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -832,12 +907,25 @@ func (l *Link) OpenCtlScreenConn(gen uint32) (tunnel.ScreenConn, error) {
 	return c.OpenCtlScreenConn(gen)
 }
 
-// CloseDataLane aborts the serving carrier's data streams and seals the
-// link: it is the data-plane barrier (Owner Stop, revoke, teardown).
+// CloseDataLane aborts the data streams of every carrier, serving or
+// draining, and seals the link: it is the data-plane barrier (Owner Stop,
+// revoke, teardown).
 func (l *Link) CloseDataLane() error {
-	l.Seal()
-	c, _, _ := l.current()
-	return c.CloseDataLane()
+	l.Seal() // no carrier starts to serve or drain after this
+	l.mu.Lock()
+	cs := append(slices.Clone(l.draining), l.cur)
+	l.mu.Unlock()
+	errs := make([]error, len(cs))
+	var wg sync.WaitGroup
+	for i, c := range cs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = c.CloseDataLane()
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (l *Link) SetHandlers(onTerminal func(tunnel.TerminalNotice), onCommit func(tunnel.PathKind, uint64) error, onProgress func(tunnel.ClosePhase, uint64), onDataLaneClosed func()) {
@@ -986,7 +1074,8 @@ func (l *Link) Telemetry() LinkTelemetry {
 type LinkEvent struct {
 	Caller bool
 	// Kind is "loss" (a carrier loss entered recovery), "crossing" (a
-	// replacement carrier published Epoch), or "end".
+	// replacement carrier published Epoch), "drained" (the replaced carrier
+	// of Epoch has no stream left), or "end".
 	Kind  string
 	Epoch uint64
 	Cause tunnel.CloseCause

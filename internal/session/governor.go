@@ -208,10 +208,11 @@ type GovernorConfig struct {
 	// degrade takes the best-ranked one below the active path, an upgrade
 	// the best one above it.
 	Paths []tunnel.PathKind
-	// SiblingCapture reports that a sibling capture can carry a voluntary
-	// cross-tier cut. It stays false until the two-encoder real-hardware
-	// spike passed: voluntary cross-tier cuts are then refused, reported
-	// and counted, and only a stall or an outage crosses tiers (Goal 02).
+	// SiblingCapture reports that a sibling capture can carry a cross-tier
+	// degrade without a gap. While false such a degrade is refused,
+	// reported and counted, and only a stall or an outage leaves the
+	// better tier. An upgrade needs none: it restarts the capture once
+	// and pays that short gap back with a path many times faster.
 	SiblingCapture bool
 }
 
@@ -777,13 +778,8 @@ func (g *Governor) suppress(t time.Time, kind SwitchKind, r Suppression) {
 		g.suppressed = true
 		return
 	}
-	// A refused upgrade is not a failed trial. A cross-tier refusal waits
-	// the long backoff: the capture gate does not change within a lease.
-	if r == SuppressCrossTier {
-		g.nextTrial = t.Add(govTrialAfter4Fail)
-	} else {
-		g.nextTrial = t.Add(govTrialEvery)
-	}
+	// A refused upgrade is not a failed trial.
+	g.nextTrial = t.Add(govTrialEvery)
 	g.stopCandidate(t)
 }
 
@@ -794,7 +790,7 @@ func (g *Governor) suppress(t time.Time, kind SwitchKind, r Suppression) {
 // penalty, and the ledger holds actual crossing times.
 func (g *Governor) commit(t time.Time, kind SwitchKind) {
 	target := g.cand
-	if kind.Voluntary() && PathTier(target) != PathTier(g.active) && !g.cfg.SiblingCapture {
+	if kind.Voluntary() && kind != SwitchUpgrade && PathTier(target) != PathTier(g.active) && !g.cfg.SiblingCapture {
 		g.suppress(t, kind, SuppressCrossTier)
 		return
 	}

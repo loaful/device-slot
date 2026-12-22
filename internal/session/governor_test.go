@@ -361,12 +361,12 @@ func TestGovernorU1UpgradeQualification(t *testing.T) {
 		t.Fatalf("trial backoff: %+v", st)
 	}
 
+	// The capture gate holds degrades only.
 	closed := upgradeSim(ms(110), ms(40), false)
 	closed.apply(closed.g.ICEReady(at(0)), 0)
-	closed.run(300)
-	cs := closed.g.Stats()
-	if len(closed.commits()) != 0 || cs.Suppressed[SuppressCrossTier] != 3 {
-		t.Fatalf("gate closed: commits=%d suppressed=%v, want 0 and one refusal per 120 s", len(closed.commits()), cs.Suppressed)
+	closed.run(10)
+	if cm := closed.commits(); len(cm) != 1 || cm[0].Path != tunnel.PathDirectLAN {
+		t.Fatalf("gate closed: commits = %+v, want the upgrade", cm)
 	}
 }
 

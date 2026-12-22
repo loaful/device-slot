@@ -603,7 +603,7 @@ func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 		if !held {
 			h.screenMu.Unlock()
 			lanePermit.Release()
-			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodePreempted, "the carrier of this screen open was lost")))
+			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true)))
 			return
 		}
 		h.screenGen++

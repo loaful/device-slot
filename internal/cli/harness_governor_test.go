@@ -68,18 +68,17 @@ func hxGovernorScenario(row string, seed int64) (hxScenario, *atomic.Int64) {
 	case "D3": // spurious reordering on QUIC
 		sc.Impair = impair(20 * time.Second)
 		sc.Impair.Reorder = &hxReorder{P: 0.05, By: 30 * time.Millisecond}
-	case "U1": // relay first, UDP opens at 20 s, gate closed
+	case "U1": // relay first, UDP opens at 20 s: one upgrade
 		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
-	case "U1open": // relay first, UDP opens at 20 s, gate opened
+	case "U1busy": // the same with an ADB stream open throughout: it goes on
 		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
-		sc.SiblingCapture = true
-	case "U1b2open":
-		// B2 at the governor (spec §12, §13 B2): U1open behind a shared
+		sc.OpenStream = true
+	case "U1b2":
+		// B2 at the governor (spec §12, §13 B2): U1 behind a shared
 		// 1 Mbps bottleneck with 200 KiB IDRs. The IDR alone serializes
 		// for ~1.6 s, so the qualified upgrade must be deferred and
 		// counted, never cut.
 		sc.Drop = hxDropUDPUntilMark(20*time.Second, opened)
-		sc.SiblingCapture = true
 		sc.Broker = hxPathProfile{Name: "relay_1mbps", RTT: 110 * time.Millisecond, Jit: 8 * time.Millisecond, Mbps: 1}
 		sc.UDP = hxPathProfile{Name: "lan_1mbps", RTT: 8 * time.Millisecond, Jit: 1 * time.Millisecond, Mbps: 1}
 		sc.IDRBytes, sc.GOPFrames = 200<<10, 80
@@ -143,7 +142,7 @@ func TestHarnessGovernorRows(t *testing.T) {
 		t.Skip("harness rows need full lend flows")
 	}
 	hxReport(t, "\n### Governor rows ("+time.Now().UTC().Format(time.RFC3339)+")\n\n| row | path | candidate after onset | decision after onset | decision | crossings | fresh frame after onset | predicted / measured cut gap | deferred | captures | owner cause | broker channels: peak pending (longest) / paired; 429/1013/1008 |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
-	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1open", "U1b2open"}
+	rows := []string{"D1loss10", "D1loss15", "D1loss20", "D1loss25", "D1rtt250", "D1loss25open", "D1rtt250open", "D2", "D3", "U1", "U1busy", "U1b2"}
 	for _, row := range rows {
 		t.Run(row, func(t *testing.T) {
 			n := hxRuns(1, 10)
@@ -213,7 +212,7 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 	// (spec §11): screen.sock never ends before the release, and no ack
 	// carries an error code (interrupted acks are not errors).
 	if r.ScreenEndNS != 0 && (r.ReleaseNS == 0 || r.ScreenEndNS < r.ReleaseNS) {
-		add("screen.sock ended %s after onset, before the release", hxMS(hxSince(onset, r.ScreenEndNS)))
+		add("screen.sock ended %s after onset, before the release: %s", hxMS(hxSince(onset, r.ScreenEndNS)), r.ScreenEnd)
 	}
 	if r.ErrAcks != 0 {
 		add("%d screen acks carried an error code", r.ErrAcks)
@@ -318,14 +317,18 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		if r.Captures != 2 {
 			add("scrcpy captures = %d, want 2 (a restart under the relay cap)", r.Captures)
 		}
-	case "U1":
-		if r.Path != string(tunnel.PathRelay) || r.Crossings != 0 || commits != 0 {
-			add("want relay serving throughout: path %q, %d crossings, %d commits", r.Path, r.Crossings, commits)
+	case "U1busy":
+		at, ok := r.pathFirst("switched")
+		if !ok || commits != 1 || r.Crossings != 1 {
+			add("an open ADB stream held the lease on relay: %d crossings, %d commits", r.Crossings, commits)
 		}
-		if decision.Ev.Action != "refused" || decision.Ev.Switch != string(session.SwitchUpgrade) || decision.Ev.Reason != string(session.SuppressCrossTier) {
-			add("want a qualified upgrade refused at the cross-tier gate, got %+v", decision.Ev)
+		if end := r.OpenStreamEndNS.Load(); ok && end != 0 && end < at.AtNS+int64(15*time.Second) {
+			add("the open ADB stream ended %s after the crossing", hxMS(time.Duration(end-at.AtNS)))
 		}
-	case "U1b2open":
+		if n := r.OpenStreamLines.Load(); n < 100 {
+			add("the open ADB stream delivered %d lines", n)
+		}
+	case "U1b2":
 		deferred := r.pathCount("deferred")
 		if commits != 0 || r.Crossings != 0 || deferred == 0 {
 			add("want the qualified upgrade deferred, never cut: %d deferred, %d switched, %d crossings", deferred, commits, r.Crossings)
@@ -338,8 +341,11 @@ func hxGovernorProblems(row string, sc hxScenario, r hxResult, onset int64, star
 		} else if ok && r.framesAfter(first.AtNS) == 0 {
 			add("no frame after the deferral: the incumbent stopped serving")
 		}
-	case "U1open":
+	case "U1":
 		p = append(p, hxGlitchProblems(row, r)...)
+		if r.Drained != 1 {
+			add("%d replaced carriers drained, want the relay closed", r.Drained)
+		}
 		if commits != 1 || decision.Ev.Switch != string(session.SwitchUpgrade) || r.Crossings != 1 {
 			add("want one upgrade: %d switched (%q), %d crossings", commits, decision.Ev.Switch, r.Crossings)
 		}

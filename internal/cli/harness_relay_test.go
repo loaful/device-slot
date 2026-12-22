@@ -247,7 +247,8 @@ type hxTCPProxy struct {
 	blackhole atomic.Bool // hold every byte (TCP blackhole) while set
 	// hold, when set, holds the bytes of the relay channels it selects
 	// only (F3 partial blackholes).
-	hold atomic.Pointer[hxHold]
+	hold  atomic.Pointer[hxHold]
+	moved atomic.Pointer[hxMoved]
 	// toPeer counts bytes delivered toward each role's peer socket
 	// (broker -> client), F3oneway's witness of the open direction.
 	toCaller, toHost atomic.Int64
@@ -434,7 +435,18 @@ func (h *hxHold) holds(channel, role *string, fromClient bool) bool {
 	return false
 }
 
+// hxMoved: a side ("" = both) that changed address at ns.
+type hxMoved struct {
+	role string
+	ns   int64
+}
+
+func (m *hxMoved) kills(role *string, born int64) bool {
+	return m != nil && role != nil && *role != "" && born < m.ns && (m.role == "" || m.role == *role)
+}
+
 func (p *hxTCPProxy) serve(client net.Conn) {
+	born := hxNow()
 	up, err := net.Dial("tcp4", p.upstream)
 	if err != nil {
 		_ = client.Close()
@@ -452,8 +464,8 @@ func (p *hxTCPProxy) serve(client net.Conn) {
 	var wg sync.WaitGroup
 	var channel, role atomic.Pointer[string] // the relay channel and role this conn opened
 	wg.Add(2)
-	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true, &channel, &role) }()
-	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false, &channel, &role) }()
+	go func() { defer wg.Done(); p.pipe(up, client, p.seed.Add(1), true, &channel, &role, born) }()
+	go func() { defer wg.Done(); p.pipe(client, up, p.seed.Add(1), false, &channel, &role, born) }()
 	wg.Wait()
 	_ = client.Close()
 	_ = up.Close()
@@ -470,7 +482,7 @@ type hxChunk struct {
 // retransmission delay for each lost segment that also holds back every byte
 // behind it (head-of-line blocking). fromClient marks the client->broker
 // direction, where the Host egress meter applies.
-func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channel, role *atomic.Pointer[string]) {
+func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channel, role *atomic.Pointer[string], born int64) {
 	rng := rand.New(rand.NewSource(seed))
 	q := make(chan hxChunk, 4096)
 	go func() {
@@ -550,7 +562,7 @@ func (p *hxTCPProxy) pipe(dst, src net.Conn, seed int64, fromClient bool, channe
 		}
 	}
 	for ch := range q {
-		for p.blackhole.Load() || p.hold.Load().holds(channel.Load(), role.Load(), fromClient) {
+		for p.blackhole.Load() || p.hold.Load().holds(channel.Load(), role.Load(), fromClient) || p.moved.Load().kills(role.Load(), born) {
 			if !wait(2 * time.Millisecond) {
 				_ = dst.Close()
 				_ = src.Close()

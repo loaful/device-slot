@@ -46,6 +46,7 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 		Caller:        true,
 		LeaseDeadline: func() time.Time { return time.Now().Add(p.leaseDL.Remaining()) },
 		Admit:         p.leaseDL.Check,
+		Grace:         linkGrace,
 	}
 	ladder := func() tunnel.RelayRecovery {
 		a := auth
@@ -72,8 +73,15 @@ func newCallerLink(first *tunnel.Session, p callerLinkParams) *session.Link {
 			Delay:  session.DefaultRaceDelay,
 		}.Dial(ctx, r.RGens(), nil)
 	}
+	if p.direct != nil {
+		cfg.Network = lend.NetworkDigest(p.direct, lend.CallerRecoveryParams(p.neg).Token)
+	}
 	mode := effectiveTransport(p.forced, p.grant)
 	cfg.Recover = callerRecoverFor(mode, p.direct != nil, relay, direct, auto)
+	if cfg.Recover != nil {
+		cfg.WakePeer = func(ctx context.Context, r session.Round) error { return ladder().WakePeer(ctx, r.RGens()) }
+		cfg.AwaitWake = func(ctx context.Context, r session.Round) error { return ladder().AwaitWake(ctx, r.RGens()) }
+	}
 	if len(governedPaths(mode, p.direct != nil)) > 1 {
 		cfg.Candidate = func(ctx context.Context, r session.Round, path tunnel.PathKind) (session.Carrier, error) {
 			rr := ladder()
@@ -110,9 +118,12 @@ func governedPaths(mode lend.TransportMode, haveDirect bool) []tunnel.PathKind {
 	return []tunnel.PathKind{tunnel.PathDirectLAN, tunnel.PathDirectP2P, tunnel.PathTurnUDP, tunnel.PathRelay}
 }
 
-// governorSiblingCapture opens the cross-tier capture gate. It stays false
-// until the two-encoder real-hardware spike passed (Goal 02 BOUNDARIES):
-// voluntary cross-tier cuts are refused and counted. Tests set it.
+// linkGrace overrides session.DefaultGrace on both sides (tests).
+var linkGrace time.Duration
+
+// governorSiblingCapture opens the gate for cross-tier degrades. It stays
+// false until a sibling capture exists: such degrades are refused and
+// counted, while upgrades restart the capture. Tests set it.
 var governorSiblingCapture = false
 
 // callerGovernorInputs are the governor's lease-local signals: the screen
@@ -260,25 +271,6 @@ func startCallerGovernor(ctx context.Context, l *session.Link, mode lend.Transpo
 		})
 	}()
 	return out
-}
-
-// interfaceDigest is the governor's local interface-change signal through
-// the direct provider (post-Grant, never under forced relay); nil when the
-// provider has none.
-func interfaceDigest(direct lend.DirectProvider, token lend.GrantedPath) func() string {
-	w, ok := direct.(interface {
-		LocalInterfaces(lend.GrantedPath) (string, error)
-	})
-	if !ok || !token.Valid() || token.EffectiveTransport() == lend.TransportRelay {
-		return nil
-	}
-	return func() string {
-		d, err := w.LocalInterfaces(token)
-		if err != nil {
-			return ""
-		}
-		return d
-	}
 }
 
 // governorObserver and governorBinObserver observe governor actions and

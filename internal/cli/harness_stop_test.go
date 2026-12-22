@@ -71,3 +71,36 @@ func TestHarnessOwnerStopAttributedWhenCallerReleasesAtAccess(t *testing.T) {
 		})
 	}
 }
+
+// An Owner Stop while a replaced relay still carries the ADB streams opened
+// on it: the access barrier covers both carriers within its bound, and
+// nothing of either reaches a sink after it.
+func TestHarnessOwnerStopWhileDraining(t *testing.T) {
+	if testing.Short() {
+		t.Skip("harness rows need full lend flows")
+	}
+	for i, blackhole := range []bool{false, true} {
+		t.Run(map[bool]string{false: "clean", true: "blackhole"}[blackhole], func(t *testing.T) {
+			sc := hxRowScenario("X4b", hxSeed(i))
+			sc.Name = "stop-draining"
+			sc.Rights = lend.RightsDebug
+			sc.Workload = true
+			sc.OpenStream = true
+			sc.TapEvery = 20 * time.Millisecond
+			sc.Stop = &hxStopPlan{Entry: "active", AfterCrossing: true, Offset: 500 * time.Millisecond, Blackhole: blackhole, SlowCleanup: hxR1SlowCleanup}
+			r := runHX(t, sc)
+			if r.Crossings == 0 {
+				// Under machine load a trial may end unqualified (as in
+				// X4); one more run.
+				t.Logf("no upgrade in this run (governor %+v)", r.Gov)
+				r = runHX(t, sc)
+			}
+			t.Logf("stop while draining: click->access %s ms, %d crossings, before %s, after %s",
+				hxMS(r.StopClickToDone), r.Crossings, r.PreBarrier, r.PostBarrier)
+			if r.Crossings != 1 || r.DrainedBeforeStop {
+				t.Fatalf("%d crossings, drained before the Stop: %t; want the replaced relay still draining (governor %+v)", r.Crossings, r.DrainedBeforeStop, r.Gov)
+			}
+			hxCheckR1(t, i, "active", r)
+		})
+	}
+}

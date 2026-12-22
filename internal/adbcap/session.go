@@ -923,7 +923,7 @@ func handleHostOpenScreen(h *HostSession, st tunnel.Stream, req rpcRequest) {
 		if !held {
 			h.screen.mu.Unlock()
 			lanePermit.Release()
-			replyRPCErr(st, envelope.New(envelope.CodePreempted, "the carrier of this screen open was lost"))
+			replyRPCErr(st, envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true))
 			return
 		}
 		h.screenGen++

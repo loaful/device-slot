@@ -81,6 +81,7 @@ type hxPacket struct {
 
 type hxRouter struct {
 	callerPrefix netip.Prefix
+	callerNew    atomic.Pointer[netip.Addr] // the Caller's address after a move
 
 	mu       sync.Mutex
 	sockets  map[netip.AddrPort]*hxUDPConn
@@ -160,7 +161,7 @@ func hxIsSTUN(b []byte) bool {
 
 func (r *hxRouter) dirOf(from *net.UDPAddr) hxDir {
 	if from != nil {
-		if a, ok := netip.AddrFromSlice(from.IP); ok && r.callerPrefix.Contains(a.Unmap()) {
+		if a, ok := netip.AddrFromSlice(from.IP); ok && (r.callerPrefix.Contains(a.Unmap()) || r.callerNew.Load() != nil && *r.callerNew.Load() == a.Unmap()) {
 			return hxC2H
 		}
 	}
@@ -306,6 +307,29 @@ func (r *hxRouter) largeH2CBetween(lo, hi int64) (n int) {
 	return
 }
 
+// move gives one side a new address: every socket it has bound so far stays
+// dead for good, as after a Wi-Fi change; sockets bound later work.
+func (r *hxRouter) move(ep *hxEndpointNet, caller bool, cidr string) {
+	ip, _, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic(err)
+	}
+	oldIP := ep.addr
+	if caller {
+		a, _ := netip.AddrFromSlice(ip)
+		a = a.Unmap()
+		r.callerNew.Store(&a)
+	}
+	ep.set("en0", cidr)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for ap, c := range r.sockets {
+		if o, ok := netip.AddrFromSlice(oldIP); ok && ap.Addr() == o.Unmap() {
+			c.dead.Store(true)
+		}
+	}
+}
+
 type hxScheduled struct {
 	at  time.Time
 	dst *hxUDPConn
@@ -346,27 +370,47 @@ func (r *hxRouter) Close() {
 
 type hxEndpointNet struct {
 	router *hxRouter
+	mu     sync.Mutex
+	addr   net.IP // the current or, while down, the last address
 	ifaces []*transport.Interface
 }
 
 var _ transport.Net = (*hxEndpointNet)(nil)
 
 func newHXEndpointNet(r *hxRouter, name, cidr string) *hxEndpointNet {
+	s := &hxEndpointNet{router: r}
+	s.set(name, cidr)
+	return s
+}
+
+func (s *hxEndpointNet) set(name, cidr string) {
 	ifc := transport.NewInterface(net.Interface{Index: 1, MTU: 1500, Name: name, Flags: net.FlagUp | net.FlagBroadcast})
 	ip, ipNet, err := net.ParseCIDR(cidr)
 	if err != nil {
 		panic(err)
 	}
 	ifc.AddAddress(&net.IPNet{IP: ip, Mask: ipNet.Mask})
-	return &hxEndpointNet{router: r, ifaces: []*transport.Interface{ifc}}
+	s.mu.Lock()
+	s.addr, s.ifaces = ip, []*transport.Interface{ifc}
+	s.mu.Unlock()
+}
+
+// down takes the only address away, as a Wi-Fi change does at its start.
+func (s *hxEndpointNet) down() {
+	s.mu.Lock()
+	s.ifaces = nil
+	s.mu.Unlock()
 }
 
 func (s *hxEndpointNet) Interfaces() ([]*transport.Interface, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]*transport.Interface(nil), s.ifaces...), nil
 }
 
 func (s *hxEndpointNet) InterfaceByIndex(index int) (*transport.Interface, error) {
-	for _, i := range s.ifaces {
+	list, _ := s.Interfaces()
+	for _, i := range list {
 		if i.Index == index {
 			return i, nil
 		}
@@ -375,7 +419,8 @@ func (s *hxEndpointNet) InterfaceByIndex(index int) (*transport.Interface, error
 }
 
 func (s *hxEndpointNet) InterfaceByName(name string) (*transport.Interface, error) {
-	for _, i := range s.ifaces {
+	list, _ := s.Interfaces()
+	for _, i := range list {
 		if i.Name == name {
 			return i, nil
 		}
@@ -436,6 +481,7 @@ type hxUDPConn struct {
 	router   *hxRouter
 	local    *net.UDPAddr
 	ap       netip.AddrPort
+	dead     atomic.Bool
 	rxCh     chan hxPacket
 	closed   chan struct{}
 	closeO   sync.Once
@@ -449,6 +495,9 @@ var _ transport.UDPConn = (*hxUDPConn)(nil)
 // deliver hands p to the socket's receive buffer and reports whether it got
 // there (a closed socket or a full buffer drops it, like real UDP).
 func (c *hxUDPConn) deliver(p hxPacket) bool {
+	if c.dead.Load() {
+		return false
+	}
 	select {
 	case <-c.closed:
 		return false
@@ -525,6 +574,9 @@ func (c *hxUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	u, ok := addr.(*net.UDPAddr)
 	if !ok {
 		return 0, errors.New("hxUDPConn requires *net.UDPAddr")
+	}
+	if c.dead.Load() {
+		return len(p), nil // the old address is gone: silence
 	}
 	c.router.send(c.local, u, p)
 	return len(p), nil

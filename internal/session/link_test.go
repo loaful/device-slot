@@ -46,6 +46,10 @@ type linkFixture struct {
 	hostGrace time.Duration
 	// callerRecover, when set, wraps the Caller's recovery dial.
 	callerRecover func(next session.RecoverFunc) session.RecoverFunc
+	// wake enables the wake lanes on both sides; network, when set, is the
+	// Host's address digest.
+	wake    bool
+	network func() string
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -158,6 +162,19 @@ func (f *linkFixture) pair(t *testing.T, grace time.Duration, recover bool) (cal
 				}
 				return c, err
 			}
+		}
+		if f.wake {
+			rr := tunnel.RelayRecovery{Ticket: f.tk, Mux: f.mux}
+			if isCaller {
+				rr.Caller = &f.callerAuth
+			} else {
+				rr.Host = &f.hostAuth
+			}
+			cfg.WakePeer = func(ctx context.Context, r session.Round) error { return rr.WakePeer(ctx, r.RGens()) }
+			cfg.AwaitWake = func(ctx context.Context, r session.Round) error { return rr.AwaitWake(ctx, r.RGens()) }
+		}
+		if !isCaller {
+			cfg.Network = f.network
 		}
 		if f.candidates {
 			cfg.Candidate = func(ctx context.Context, r session.Round, _ tunnel.PathKind) (session.Carrier, error) {

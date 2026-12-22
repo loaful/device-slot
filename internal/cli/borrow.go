@@ -1454,7 +1454,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	}
 
 	// Health governance (v0.9.0 spec §9): the governor ends with the Link.
-	govIn := callerGovernorInputs{Interfaces: interfaceDigest(negParams.Direct, lend.CallerRecoveryParams(negParams).Token)}
+	govIn := callerGovernorInputs{Interfaces: lend.NetworkDigest(negParams.Direct, lend.CallerRecoveryParams(negParams).Token)}
 	ensureCtx, cancelEnsure := context.WithCancel(ctx)
 	defer cancelEnsure()
 	var shed func()

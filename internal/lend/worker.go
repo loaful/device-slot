@@ -346,6 +346,7 @@ type WorkerConfig struct {
 	TURNURI           string                 // owner-only TURN/UDP URI (auto mode only; never from peer)
 	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
+	LinkGrace         time.Duration // carrier-recovery window; 0 uses session.DefaultGrace
 	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
 	DialUpstream      func(ctx context.Context) (net.Conn, error)
 	// HostDriver opens device access and serves the granted capabilities
@@ -1375,7 +1376,20 @@ func serveGrantedHostSession(
 					}.Dial(rctx, r.RGens(), r.Guard)
 				}
 			}
+			var network func() string
+			if cfg.Direct != nil {
+				network = NetworkDigest(cfg.Direct, HostRecoveryParams(negParams).Token)
+			}
+			var wakePeer, awaitWake func(context.Context, session.Round) error
+			if recover != nil {
+				wakePeer = func(rctx context.Context, r session.Round) error { return ladder(nil).WakePeer(rctx, r.RGens()) }
+				awaitWake = func(rctx context.Context, r session.Round) error { return ladder(nil).AwaitWake(rctx, r.RGens()) }
+			}
 			hostTr = session.NewLink(negRes.Session, session.LinkConfig{
+				Network:       network,
+				WakePeer:      wakePeer,
+				AwaitWake:     awaitWake,
+				Grace:         cfg.LinkGrace,
 				Candidate:     candidate,
 				Recover:       recover,
 				LeaseDeadline: func() time.Time { return time.Now().Add(leaseDL.Remaining()) },

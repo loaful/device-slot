@@ -14,9 +14,10 @@ import (
 )
 
 // A governed switch is make-before-break: the candidate is paired and
-// measured while epoch 1 serves, the Commit makes it epoch 2 on both
-// sides, the replaced carrier's in-flight stream is reset and its Host
-// handler joined before the ack, and new streams ride the candidate.
+// measured while epoch 1 serves, and the Commit makes it epoch 2 on both
+// sides. The replaced carrier's exclusive work (a screen attachment) is reset
+// and joined before the ack; its other streams run on to their own end on the
+// replaced carrier, which then closes; new streams ride the candidate.
 func TestLinkGovernedSwitchIsMakeBeforeBreak(t *testing.T) {
 	f := newLinkFixture(t)
 	f.candidates = true
@@ -24,29 +25,29 @@ func TestLinkGovernedSwitchIsMakeBeforeBreak(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// An in-flight stream on epoch 1 whose Host handler blocks on it.
-	handlerDone := make(chan struct{})
-	var handlerReturnedAt atomic.Int64
+	// The exclusive stream: its handler and its held work unwind slowly.
+	var releasedAt atomic.Int64
+	screen, hostScreen := openPair(t, ctx, caller, host)
+	defer screen.Close()
+	release, ok := session.HoldStreamWork(hostScreen)
+	if !ok {
+		t.Fatal("hold refused on the serving carrier")
+	}
+	// The handler answers and returns; the work it started goes on.
+	workCtx := session.StreamContext(hostScreen)
+	_ = hostScreen.Close()
+	if workCtx.Err() != nil {
+		t.Fatal("held work ended with the stream that started it")
+	}
 	go func() {
-		st, err := host.AcceptStream(ctx)
-		if err != nil {
-			return
-		}
-		buf := make([]byte, 1)
-		_, _ = io.ReadFull(st, buf)
-		_, _ = st.Read(buf)                // blocks until the crossing resets it
-		time.Sleep(300 * time.Millisecond) // a handler that unwinds slowly
-		handlerReturnedAt.Store(time.Now().UnixNano())
-		_ = st.Close()
-		close(handlerDone)
+		<-workCtx.Done()
+		time.Sleep(300 * time.Millisecond)
+		releasedAt.Store(time.Now().UnixNano())
+		release()
 	}()
-	old, err := caller.OpenStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := old.Write([]byte("x")); err != nil {
-		t.Fatal(err)
-	}
+	// A command in flight.
+	old, hostOld := openPair(t, ctx, caller, host)
+
 	from := caller.Current()
 	cand, err := caller.PrepareCandidate(ctx, tunnel.PathRelay)
 	if err != nil {
@@ -70,29 +71,153 @@ func TestLinkGovernedSwitchIsMakeBeforeBreak(t *testing.T) {
 		t.Fatalf("caller epoch %d after switch", caller.Epoch())
 	}
 	waitEpoch(t, host, 2, 5*time.Second)
-	select {
-	case <-handlerDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the replaced carrier's handler never returned")
-	}
-	if r := handlerReturnedAt.Load(); r > ackedAt {
-		t.Fatalf("the Host acked the Commit %v before the replaced carrier's handler returned", time.Duration(r-ackedAt))
-	}
-	if _, err := old.Write([]byte("y")); err == nil {
-		if _, rerr := old.Read(make([]byte, 1)); rerr == nil {
-			t.Fatal("the replaced carrier's stream survived the crossing")
-		}
+	if r := releasedAt.Load(); r == 0 || r > ackedAt {
+		t.Fatalf("the Host acked the Commit before the exclusive work was released (released %d, acked %d)", r, ackedAt)
 	}
 	if caller.Current() != cand {
 		t.Fatal("the candidate does not serve after the switch")
 	}
-	roundTrip(t, caller, host, "epoch-2")
+	// New streams ride the candidate while the old one goes on.
+	for _, msg := range []string{"one", "two", "three"} {
+		roundTrip(t, caller, host, "epoch-2")
+		exchange(t, old, hostOld, msg)
+		exchange(t, hostOld, old, msg)
+	}
+	if _, ok := session.HoldStreamWork(hostOld); ok {
+		t.Fatal("the replaced carrier took exclusive work after the switch")
+	}
+	select {
+	case <-from.Done():
+		t.Fatal("the replaced carrier closed under an open stream")
+	default:
+	}
+	_ = screen.Close()
+	_ = old.Close()
+	_ = hostOld.Close()
+	select {
+	case <-from.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drained carrier never closed")
+	}
 	if caller.Recoveries() != 1 {
 		t.Fatalf("crossings = %d, want 1", caller.Recoveries())
 	}
 	if tm := caller.Telemetry(); tm.Switches != 1 || tm.Reconnects != 0 || tm.Epoch != 2 || tm.State != session.LinkStateLive {
 		t.Fatalf("telemetry after a governed switch = %+v, want 1 switch, 0 reconnects, epoch 2, live", tm)
 	}
+}
+
+// openPair opens one stream from caller and returns both ends, with one byte
+// already through it.
+func openPair(t *testing.T, ctx context.Context, caller, host *session.Link) (c, h tunnel.Stream) {
+	t.Helper()
+	got := make(chan tunnel.Stream, 1)
+	go func() {
+		if st, err := host.AcceptStream(ctx); err == nil {
+			got <- st
+		}
+	}()
+	c, err := caller.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case h = <-got:
+	case <-ctx.Done():
+		t.Fatal("the stream was never accepted")
+	}
+	if _, err := io.ReadFull(h, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	return c, h
+}
+
+func exchange(t *testing.T, from, to tunnel.Stream, msg string) {
+	t.Helper()
+	_ = to.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := from.Write([]byte(msg)); err != nil {
+		t.Fatalf("write on the draining carrier: %v", err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(to, buf); err != nil || string(buf) != msg {
+		t.Fatalf("read on the draining carrier: %q, %v", buf, err)
+	}
+}
+
+// The access barrier covers a draining carrier like the serving one: after
+// CloseDataLane returns, no stream of either still reaches the Host.
+func TestLinkStopEndsTheDrainingCarrierToo(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	caller, host := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	old, hostOld := openPair(t, ctx, caller, host)
+	defer old.Close()
+	cand, err := caller.PrepareCandidate(ctx, tunnel.PathRelay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := caller.Switch(ctx, caller.Current(), cand); err != nil {
+		t.Fatal(err)
+	}
+	waitEpoch(t, host, 2, 5*time.Second)
+	cur, hostCur := openPair(t, ctx, caller, host)
+	defer cur.Close()
+	exchange(t, old, hostOld, "draining")
+	start := time.Now()
+	_ = host.CloseDataLane()
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Errorf("the barrier took %v", d)
+	}
+	for name, st := range map[string]tunnel.Stream{"draining": hostOld, "serving": hostCur} {
+		_ = st.SetDeadline(time.Now().Add(time.Second))
+		if n, err := st.Read(make([]byte, 1)); err == nil || n != 0 {
+			t.Errorf("the %s stream still reads after the barrier: %d bytes, %v", name, n, err)
+		}
+		if _, err := st.Write([]byte("z")); err == nil {
+			t.Errorf("the %s stream still writes after the barrier", name)
+		}
+	}
+}
+
+// Only maxDraining replaced carriers stay for their streams; the oldest goes.
+func TestLinkKeepsFewDrainingCarriers(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	caller, host := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var carriers []session.Carrier
+	for i := range 3 {
+		st, _ := openPair(t, ctx, caller, host)
+		defer st.Close()
+		carriers = append(carriers, caller.Current())
+		cand, err := caller.PrepareCandidate(ctx, tunnel.PathRelay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := caller.Switch(ctx, caller.Current(), cand); err != nil {
+			t.Fatal(err)
+		}
+		waitEpoch(t, host, uint64(i+2), 5*time.Second)
+	}
+	select {
+	case <-carriers[0].Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the oldest replaced carrier was kept")
+	}
+	for _, c := range carriers[1:] {
+		select {
+		case <-c.Done():
+			t.Fatal("a newer draining carrier closed under its stream")
+		default:
+		}
+	}
+	roundTrip(t, caller, host, "epoch-4")
 }
 
 // A stale switch (the carrier it was prepared against no longer serves)
@@ -155,8 +280,8 @@ func TestLinkCandidateReplacesALostCarrier(t *testing.T) {
 	_ = session.DefaultGrace
 }
 
-// A switch whose join times out (a replaced-carrier handler that never
-// returns) is not acked, and the carrier whose work it reset is declared
+// A switch whose join times out (exclusive work on the replaced carrier that
+// never ends) is not acked, and the carrier whose work it reset is declared
 // lost: the lease recovers and the next stream works, instead of a carrier
 // that looks healthy but closes every new stream at once.
 func TestLinkFailedSwitchJoinLeavesAWorkingLease(t *testing.T) {
@@ -173,8 +298,10 @@ func TestLinkFailedSwitchJoinLeavesAWorkingLease(t *testing.T) {
 		if err != nil {
 			return
 		}
+		done, _ := session.HoldStreamWork(st)
 		close(accepted)
 		<-release // never returns within the join bound
+		done()
 		_ = st.Close()
 	}()
 	old, err := caller.OpenStream(ctx)

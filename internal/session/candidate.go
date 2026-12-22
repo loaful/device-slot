@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -13,7 +14,8 @@ import (
 // (prepare), both sides pair it on the candidate ladder (gv-/gd-/gs-), the
 // Caller measures it with paired echoes, and a Switch commits it as the
 // next epoch through the same Commit/Ack as a recovery. The Host resets
-// and joins the replaced carrier's handlers before it acks the Commit.
+// and joins the replaced carrier's exclusive work before it acks the Commit;
+// the streams still open on that carrier finish there (drain).
 
 const maxCandidateSeq = 127
 
@@ -251,21 +253,24 @@ func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
 }
 
 // guardCandidate is the Host's Commit guard on a candidate: the floor
-// check, then the replaced carrier's streams are reset and its accepted
-// handlers joined before the Commit is acked (EpochRegistry GJoin).
+// check, then the replaced carrier's exclusive work, and all work of lost
+// carriers, is reset and joined before the Commit is acked (EpochRegistry
+// GJoin). The replaced carrier's other streams drain.
 func (l *Link) guardCandidate(from Carrier) func(tunnel.PathKind, uint64, uint64) error {
 	return func(path tunnel.PathKind, base, epoch uint64) error {
 		if err := l.guardCommit(path, base, epoch); err != nil {
 			return err
 		}
-		l.retireWork(from)
 		jctx, cancel := context.WithTimeout(l.ctx, candidateJoinBound)
 		defer cancel()
-		if err := l.joinLost(jctx); err != nil {
-			// from's work was reset and can no longer serve: a carrier
-			// left serving with an ended tracker would close every new
-			// stream at once while its liveness looks healthy. It is lost,
-			// and the lease recovers.
+		err := l.workFor(from).drain(jctx)
+		if err == nil {
+			err = l.joinLost(jctx)
+		}
+		if err != nil {
+			// from's exclusive work was reset and it takes no more: it can
+			// no longer serve, though its liveness looks healthy. It is
+			// lost, and the lease recovers.
 			from.DeclareLivenessLost()
 			return err
 		}
@@ -273,7 +278,72 @@ func (l *Link) guardCandidate(from Carrier) func(tunnel.PathKind, uint64, uint64
 	}
 }
 
+// maxDraining bounds the replaced carriers one lease keeps for their open
+// streams; the oldest is closed for a newer one.
+const maxDraining = 2
+
+// drainIdleGrace is how long the Host keeps a drained carrier for an open
+// the Caller sent right before it switched. The Caller closes it at once.
+const drainIdleGrace = 10 * time.Second
+
+// drain keeps c, which a governed switch replaced by next, until its streams
+// ended, it is lost, or the lease ends. A Caller that never confirmed next
+// still serves on c: the Host closes it then, so both sides recover.
+func (l *Link) drain(c, next Carrier) {
+	defer l.wg.Done()
+	w := l.workFor(c)
+	confirmed := true
+	if l.cfg.Caller {
+		_ = w.drain(l.ctx)
+	} else {
+		confirmed = l.confirmed(next)
+	}
+	if confirmed && l.awaitDrained(c, w) {
+		l.observe("drained", w.epoch, "", c.Path())
+	}
+	_ = c.Close()
+	l.mu.Lock()
+	l.draining = slices.DeleteFunc(l.draining, func(d Carrier) bool { return d == c })
+	l.mu.Unlock()
+}
+
+// confirmed waits for the Caller's confirmation of c, up to CommitTimeout.
+func (l *Link) confirmed(c Carrier) bool {
+	t := time.NewTimer(l.cfg.CommitTimeout)
+	defer t.Stop()
+	select {
+	case <-c.CommitConfirmed():
+		return true
+	case <-t.C:
+	case <-c.Done():
+	case <-l.ctx.Done():
+	}
+	return false
+}
+
+// awaitDrained reports whether c ended with no stream left on it.
+func (l *Link) awaitDrained(c Carrier, w *carrierWork) bool {
+	select {
+	case <-w.idle:
+	case <-c.Done():
+		return false
+	case <-l.ctx.Done():
+		return false
+	}
+	if l.cfg.Caller {
+		return true
+	}
+	t := time.NewTimer(drainIdleGrace)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-c.Done():
+	case <-l.ctx.Done():
+	}
+	return true
+}
+
 // candidateJoinBound bounds the join of a replaced carrier's handlers: a
-// handler that does not return after its streams were reset fails the
+// handler that does not return after its stream was reset fails the
 // Commit, which the Caller then retries or recovers.
 const candidateJoinBound = 2 * time.Second

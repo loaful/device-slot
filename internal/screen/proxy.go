@@ -46,7 +46,7 @@ type RemoteProxyConfig struct {
 	OpenRequest        tunnel.ScreenOpenRequest
 	Now                func() time.Time
 	// ReconnectBudget bounds how long a lost screen lane is retried before
-	// the proxy gives up with slot_offline; 0 uses DefaultParkTTL.
+	// the proxy gives up with slot_offline; 0 uses DefaultReconnectBudget.
 	ReconnectBudget time.Duration
 	// LinkPath, when non-nil, reports the carrier path for status records
 	// (no addresses, zero secrets).
@@ -473,7 +473,7 @@ func StartRemoteProxy(cfg RemoteProxyConfig) (*RemoteProxy, error) {
 		nowFn = time.Now
 	}
 	if cfg.ReconnectBudget <= 0 {
-		cfg.ReconnectBudget = DefaultParkTTL
+		cfg.ReconnectBudget = DefaultReconnectBudget
 	}
 	p := &RemoteProxy{
 		unixConnServer: u,

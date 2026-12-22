@@ -179,8 +179,8 @@ func hxRowProblems(row string, r hxResult) []string {
 		if r.Path != "direct_p2p" && r.Path != "relay" {
 			errf("X4a: path=%q, want the first Host-confirmed of direct_p2p or relay", r.Path)
 		}
-		if r.Crossings != 0 {
-			errf("X4a: %d commits after epoch 1 without an outage, want 0", r.Crossings)
+		if r.Path != "relay" && r.Crossings != 0 {
+			errf("X4a: %d commits after a direct epoch 1 without an outage, want 0", r.Crossings)
 		}
 		if r.Path == "relay" && r.TTFF > hxRelayTTFFMax {
 			errf("X4a: relay epoch 1 TTFF %s > %s", hxMS(r.TTFF), hxMS(hxRelayTTFFMax))
@@ -191,9 +191,6 @@ func hxRowProblems(row string, r hxResult) []string {
 	case "X4b", "X4c":
 		if r.Path != "relay" || r.FallbackReason != "relay_dial" {
 			errf("%s: path=%q reason=%q, want relay committed first by the Happy Eyeballs relay_dial", row, r.Path, r.FallbackReason)
-		}
-		if r.Crossings != 0 {
-			errf("%s: %d commits after epoch 1 without an outage, want 0", row, r.Crossings)
 		}
 		if p := hxLateICEGovernorProblem(r); p != "" {
 			errf("%s: %s", row, p)
@@ -250,10 +247,9 @@ func hxRowProblems(row string, r hxResult) []string {
 // Eyeballs relay commits first), the lease commits once (the S3 upgrade
 // adds at most one more), and the relay epoch 1 stays inside 4.5 s.
 // hxLateICEGovernorProblem checks the governor on a relay epoch 1 with a
-// late direct path (codex S3-9): an upgrade trial runs, nothing crosses
-// (the cross-tier gate is closed), and a trial that qualified is refused
-// as cross_tier and reported. Whether a trial qualifies inside its 10 s
-// bound depends on the machine's load, so a trial that ends unqualified
+// late direct path (codex S3-9): an upgrade trial runs, and at most one
+// upgrade onto the direct path commits. Whether a trial qualifies inside its
+// 10 s bound depends on the machine's load, so a trial that ends unqualified
 // is a valid outcome (no flap), counted in the row.
 func hxLateICEGovernorProblem(r hxResult) string {
 	trial := false
@@ -265,12 +261,15 @@ func hxLateICEGovernorProblem(r hxResult) string {
 	if !trial {
 		return fmt.Sprintf("no upgrade trial toward the late direct path (governor %+v)", r.Gov)
 	}
-	if n := r.pathCount("switched"); n != 0 {
-		return fmt.Sprintf("%d governed crossings with the cross-tier gate closed", n)
+	if n := r.pathCount("switched"); n > 1 || r.Crossings != n {
+		return fmt.Sprintf("%d governed switches, %d crossings, want at most one upgrade and nothing else", n, r.Crossings)
 	}
 	for _, e := range r.PathEvents {
-		if e.Ev.Action == "refused" && (e.Ev.Switch != "upgrade" || e.Ev.Reason != "cross_tier") {
-			return fmt.Sprintf("refusal %+v, want a cross_tier upgrade refusal", e.Ev)
+		if e.Ev.Action == "switched" && (e.Ev.Switch != "upgrade" || !strings.HasPrefix(e.Ev.Path, "direct_")) {
+			return fmt.Sprintf("switch %+v, want an upgrade onto a direct path", e.Ev)
+		}
+		if e.Ev.Action == "refused" {
+			return fmt.Sprintf("refusal %+v, want none", e.Ev)
 		}
 	}
 	return ""
@@ -285,7 +284,7 @@ func TestHarnessLateICERows(t *testing.T) {
 		t.Run(row, func(t *testing.T) {
 			for i := 0; i < hxRuns(1, 10); i++ {
 				r := runHX(t, hxRowScenario(row, hxSeed(i)))
-				hxReport(t, hxRowLine(r)+fmt.Sprintf(" commits %d | upgrade refused %d |", 1+r.Crossings, r.pathCount("refused")))
+				hxReport(t, hxRowLine(r)+fmt.Sprintf(" commits %d | upgrades %d |", 1+r.Crossings, r.pathCount("switched")))
 				for _, p := range hxRowProblems(row, r) {
 					t.Error(p)
 				}

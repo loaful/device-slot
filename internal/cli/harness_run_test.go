@@ -90,6 +90,10 @@ type hxScenario struct {
 	// SiblingCapture opens the governor's cross-tier capture gate for the
 	// run (test injection; the shipped default is closed).
 	SiblingCapture bool
+	// Grace overrides the carrier-recovery window of both sides.
+	Grace time.Duration
+	// OpenStream keeps one ADB stream open for the whole window.
+	OpenStream bool
 
 	// Pipeline rows (spec §13 B1/B2): the fake device's IDR and delta
 	// payload sizes (0: hxPayloadPad), its natural keyframe interval in
@@ -146,6 +150,11 @@ type hxCutPlan struct {
 	// every path (spec §13 F3: screen only, ctl only, data only, one
 	// direction).
 	Hold *hxHold
+	// Move, when set, is a network change of one side ("caller", "host" or
+	// "both"): it loses every path at once and comes back after For under
+	// a new address, where Then is the UDP drop (nil: UDP works).
+	Move string
+	Then hxDropFunc
 }
 
 // hxStopPlan schedules an Owner Stop through the per-lease control socket,
@@ -165,6 +174,9 @@ type hxStopPlan struct {
 	// ViaCLI stops through the public `lend stop` command instead of the
 	// control-socket helper.
 	ViaCLI bool
+	// AfterCrossing holds an active Stop until a governed switch published
+	// its carrier (the Offset runs from there).
+	AfterCrossing bool
 	// ReleaseAtAccess makes the Caller release its hold the moment the
 	// Owner's access barrier is acknowledged, racing the Owner's teardown
 	// (review S2-6: the end must still be attributed to the Owner Stop).
@@ -199,8 +211,10 @@ type hxResult struct {
 
 	Committed      bool
 	Path           string
-	FallbackReason string
+	FallbackReason string // of epoch 1 (borrow_connected)
 	OwnerCause     string
+	// The scenario's OpenStream: its lines, and when it ended (0: never).
+	OpenStreamLines, OpenStreamEndNS *atomic.Int64
 	// OwnerScreen is the Owner's close_report screen counters (the Host
 	// ScreenLane's authenticated frames and payload bytes, both directions,
 	// across the whole lease) and the lease's duration.
@@ -249,6 +263,8 @@ type hxResult struct {
 	ChannelsAfterCut             []string
 	EndCauseCaller, EndCauseHost string
 	Crossings                    int // carriers published after the activation (Caller)
+	Drained                      int // replaced carriers that closed with no stream left (Caller)
+	DrainedBeforeStop            bool
 	// Governor rows: the impairment onset (hxNow), every governor action,
 	// and each received frame's arrival and device emit times.
 	ImpairNS    int64
@@ -267,6 +283,7 @@ type hxResult struct {
 	// carried an error code (what the browser consumer counts as errors;
 	// an interrupted ack is not one).
 	ScreenEndNS, ReleaseNS int64
+	ScreenEnd              string // that record
 	ErrAcks                int
 	HelloGens              int  // distinct screen stream generations seen
 	LeaseSurvived          bool // the Caller hold stayed active through the cut
@@ -408,6 +425,10 @@ func (d *hxDirect) EstablishHost(ctx context.Context, p lend.DirectAttemptParams
 	return d.inner.EstablishHost(ctx, p, remote)
 }
 
+func (d *hxDirect) LocalInterfaces(token lend.GrantedPath) (string, error) {
+	return d.inner.LocalInterfaces(token)
+}
+
 func hxProvider(n *hxEndpointNet) *p2p.Provider {
 	return &p2p.Provider{
 		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
@@ -436,7 +457,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	if sc.Transport == "" {
 		sc.Transport = lend.TransportAuto
 	}
-	res := hxResult{Scenario: sc.Name}
+	res := hxResult{Scenario: sc.Name, OpenStreamLines: new(atomic.Int64), OpenStreamEndNS: new(atomic.Int64)}
 	serial := "USB-HX-1"
 	dev := startHXDevice(t, serial, sc.FrameInterval)
 	dev.idrPad, dev.deltaPad = sc.IDRBytes, sc.DeltaBytes
@@ -484,6 +505,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		return time.Duration(ns - clickNS.Load())
 	}
 
+	var crossNS atomic.Int64 // the first replacement carrier
 	// Stop anchor: fire the Stop once, Offset after the plan's boundary.
 	var stopWG sync.WaitGroup
 	var stopOnce sync.Once
@@ -502,6 +524,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			stopWG.Add(1)
 			go func() {
 				defer stopWG.Done()
+				for t0 := time.Now(); sc.Stop.AfterCrossing && crossNS.Load() == 0 && time.Since(t0) < 35*time.Second; {
+					time.Sleep(5 * time.Millisecond)
+				}
 				if sc.Stop.Offset > 0 {
 					time.Sleep(sc.Stop.Offset)
 				}
@@ -516,7 +541,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			fire("screen_startup")
 		}
 	}
-	callerP2P := hxProvider(newHXEndpointNet(router, "en0", callerCIDR))
+	callerNet, hostNet := newHXEndpointNet(router, "en0", callerCIDR), newHXEndpointNet(router, "en0", hostCIDR)
+	callerP2P := hxProvider(callerNet)
 	callerP2P.OnQUICConnected = func(role string, _ *quic.Conn) {
 		if role == "caller" {
 			callerQUICNS.CompareAndSwap(0, hxNow())
@@ -528,7 +554,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	}
 	callerProv := &hxDirect{inner: callerP2P, onEstablished: func() { callerEstNS.CompareAndSwap(0, hxNow()) }}
 	hostProv := &hxDirect{
-		inner: hxProvider(newHXEndpointNet(router, "en0", hostCIDR)),
+		inner: hxProvider(hostNet),
 		onCommit: func() time.Duration {
 			commitEnterNS.CompareAndSwap(0, hxNow())
 			fire("commit")
@@ -580,9 +606,10 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	var lossLog hxStringLog
 	var cutGen atomic.Pointer[string] // the stream generation at the cut
 	var endCallerCause, endHostCause atomic.Value
-	var crossings atomic.Int32
+	var crossings, drained atomic.Int32
+	var drainedNS atomic.Int64
 	var recoveredPath atomic.Value // tunnel.PathKind of the Caller's last crossing
-	var impairNS, crossNS atomic.Int64
+	var impairNS atomic.Int64
 	var govMu sync.Mutex
 	var gov []hxGovAction
 	governorObserver = func(a session.Action) {
@@ -590,7 +617,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		gov = append(gov, hxGovAction{At: hxNow(), Kind: a.Kind, Path: a.Path, Switch: a.Switch, Reason: a.Reason, Glitch: a.Glitch})
 		govMu.Unlock()
 	}
-	governorSiblingCapture = sc.SiblingCapture
+	governorSiblingCapture, linkGrace = sc.SiblingCapture, sc.Grace
 	var bins []string
 	governorBinObserver = func(cand bool, path tunnel.PathKind, b session.Bin) {
 		govMu.Lock()
@@ -598,7 +625,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		govMu.Unlock()
 	}
 	defer func() {
-		governorObserver, governorBinObserver, governorSiblingCapture = nil, nil, false
+		governorObserver, governorBinObserver, governorSiblingCapture, linkGrace = nil, nil, false, 0
 		if os.Getenv("HX_DEBUG_GOV") != "" {
 			for _, l := range bins {
 				t.Log(l)
@@ -618,6 +645,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			crossings.Add(1)
 			crossNS.CompareAndSwap(0, now)
 			recoveredPath.Store(string(ev.Path))
+		case ev.Kind == "drained" && ev.Caller:
+			drained.Add(1)
+			drainedNS.CompareAndSwap(0, now)
 		case ev.Kind == "end" && ev.Caller:
 			if endCallerNS.CompareAndSwap(0, now) {
 				endCallerCause.Store(string(ev.Cause))
@@ -757,6 +787,9 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		pathMu     sync.Mutex
 		pathEvents []hxPathEvent
 		endedGov   *borrowGovernorSummary
+		// The reason epoch 1 is a relay: the Owner's history describes
+		// the carrier that served last.
+		epoch1Fallback string
 	)
 	stderrDone := make(chan struct{})
 	go func() {
@@ -765,7 +798,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			line, err := errScan.ReadString('\n')
 			if line != "" {
 				var ev struct {
-					Event string `json:"event"`
+					Event          string `json:"event"`
+					FallbackReason string `json:"fallback_reason"`
 					borrowPathEvent
 					Governor *borrowGovernorSummary `json:"governor"`
 				}
@@ -775,6 +809,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					case "borrow_path":
 						ev.borrowPathEvent.Event = ev.Event
 						pathEvents = append(pathEvents, hxPathEvent{AtNS: hxNow(), Ev: ev.borrowPathEvent})
+					case "borrow_connected":
+						epoch1Fallback = ev.FallbackReason
 					case "borrow_ended":
 						endedGov = ev.Governor
 					}
@@ -886,6 +922,18 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		go func() {
 			defer workWG.Done()
 			hxRunPingLoop(ctx, hold.Data.ADBServerSocket, serial, pressureDone)
+		}()
+	}
+
+	if res.Committed && sc.OpenStream {
+		c, err := hxDialService(hold.Data.ADBServerSocket, serial, hxStreamService)
+		if err != nil {
+			t.Fatalf("%s: open stream: %v", sc.Name, err)
+		}
+		defer c.Close()
+		go func() {
+			hxScanLines(c, func(int64) { res.OpenStreamLines.Add(1) })
+			res.OpenStreamEndNS.CompareAndSwap(0, hxNow())
 		}()
 	}
 
@@ -1081,7 +1129,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 						}
 					case screen.RecordEnd:
 						callerMu.Lock()
-						res.ScreenEndNS = now
+						res.ScreenEndNS, res.ScreenEnd = now, string(rr.Body)
 						callerMu.Unlock()
 						return
 					}
@@ -1197,7 +1245,21 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					}
 					cutNS.Store(hxNow())
 					c0, h0 := hb.proxy.toCaller.Load(), hb.proxy.toHost.Load()
-					if sc.Cut.Hold != nil {
+					if sc.Cut.Move != "" {
+						role := map[string]string{"both": ""}[sc.Cut.Move]
+						if sc.Cut.Move != "both" {
+							role = sc.Cut.Move
+						}
+						if sc.Cut.Move != "host" {
+							callerNet.down()
+						}
+						if sc.Cut.Move != "caller" {
+							hostNet.down()
+						}
+						router.setDrop(hxDropAllUDP)
+						hb.proxy.moved.Store(&hxMoved{role: role, ns: cutNS.Load()})
+						hb.proxy.hold.Store(&hxHold{Prefixes: []string{""}, Role: role})
+					} else if sc.Cut.Hold != nil {
 						hb.proxy.hold.Store(sc.Cut.Hold)
 					} else {
 						router.setDrop(hxDropAllUDP)
@@ -1211,7 +1273,17 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 					res.CutToCaller, res.CutToHost = hb.proxy.toCaller.Load()-c0, hb.proxy.toHost.Load()-h0
 					callerMu.Unlock()
 					time.Sleep(sc.Cut.For - early)
-					router.setDrop(sc.Drop)
+					if sc.Cut.Move == "caller" || sc.Cut.Move == "both" {
+						router.move(callerNet, true, "10.90.0.31/24")
+					}
+					if sc.Cut.Move == "host" || sc.Cut.Move == "both" {
+						router.move(hostNet, false, "10.90.0.32/24")
+					}
+					if sc.Cut.Move != "" {
+						router.setDrop(sc.Cut.Then)
+					} else {
+						router.setDrop(sc.Drop)
+					}
 					hb.proxy.blackhole.Store(false)
 					hb.proxy.hold.Store(nil)
 					restore := hxNow()
@@ -1451,7 +1523,7 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 	case <-time.After(5 * time.Second):
 	}
 	pathMu.Lock()
-	res.PathEvents, res.EndedGovernor = pathEvents, endedGov
+	res.PathEvents, res.EndedGovernor, res.FallbackReason = pathEvents, endedGov, epoch1Fallback
 	pathMu.Unlock()
 	var ownerJoined bool
 	res.OwnerExitCode, ownerJoined = join("Owner lend accept", ownerDone)
@@ -1509,7 +1581,8 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 		res.QUICAfterClick = since(f)
 	}
 	res.Frames = len(frameArrNS)
-	res.Crossings = int(crossings.Load())
+	res.Crossings, res.Drained = int(crossings.Load()), int(drained.Load())
+	res.DrainedBeforeStop = drainedNS.Load() != 0 && drainedNS.Load() < stopClickNS.Load()
 	res.ImpairNS = impairNS.Load()
 	res.CrossNS = crossNS.Load()
 	govMu.Lock()
@@ -1613,9 +1686,6 @@ func runHX(t *testing.T, sc hxScenario) hxResult {
 			}
 			if a, ok := h["owner_attribution"].(map[string]any); ok {
 				res.OwnerAttr = a
-				if v, ok := a["fallback_reason"].(string); ok {
-					res.FallbackReason = v
-				}
 			}
 		}
 	}

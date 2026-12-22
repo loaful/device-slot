@@ -64,11 +64,12 @@ func hxFailoverScenario(row string, seed int64) hxScenario {
 		sc.Transport = lend.TransportDirect
 		sc.UDP, sc.LAN = hxProfileLAN, true
 		sc.Cut = cut(5 * time.Second)
-	// Spec §13 F2: an outage inside the 30 s grace heals; one past it ends
-	// the lease liveness_lost at declaration + 30 s.
+	// Spec §13 F2: an outage inside the grace heals; one past it ends the
+	// lease liveness_lost at the declaration plus the grace.
 	case "F2relay31":
 		sc.Transport, sc.Cut = lend.TransportRelay, cut(31*time.Second)
-	case "F2relay36":
+	case "F2relay36": // the end of the window, with a 30 s one
+		sc.Grace = 30 * time.Second
 		sc.Transport, sc.Cut = lend.TransportRelay, cut(36*time.Second)
 	default:
 		panic("unknown row " + row)
@@ -247,13 +248,14 @@ func TestHarnessFailoverRows(t *testing.T) {
 				}
 				// Forced paths hold through recovery (GrantedPath, codex
 				// S2-8): forced relay never touches UDP, and forced direct
-				// opens only encrypted ICE signaling lanes on the broker.
+				// opens only encrypted ICE signaling lanes (rs-) and the wake
+				// lanes (rw-), which close right after their handshake.
 				if sc.Transport == lend.TransportRelay && r.UDPSent != 0 {
 					t.Errorf("%s: forced relay sent %d UDP datagrams", row, r.UDPSent)
 				}
 				if sc.Transport == lend.TransportDirect {
 					for _, ch := range r.ChannelsAfterCut {
-						if !strings.HasPrefix(ch, "rs-") {
+						if !strings.HasPrefix(ch, "rs-") && !strings.HasPrefix(ch, "rw-") {
 							t.Errorf("%s: forced direct opened relay channel %q after the cut", row, ch)
 						}
 					}
