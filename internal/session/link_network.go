@@ -2,7 +2,11 @@ package session
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
@@ -15,11 +19,27 @@ const (
 	probeMax  = 3 * time.Second
 )
 
-func probeBound(rtt time.Duration) time.Duration {
-	if rtt <= 0 {
+// probeBound is how long the probe may stay unanswered. gone means that an
+// address went away, the carrier's own perhaps. When addresses were only
+// added, the carrier still has its own and silence is the only evidence: the
+// probe then waits as long as the loss bound of a busy carrier, so a short
+// stall is no loss.
+func probeBound(rtt time.Duration, gone bool) time.Duration {
+	switch {
+	case !gone:
+		return probeMax + tunnel.StallGrace(rtt)
+	case rtt <= 0:
 		return 2 * probeBase
 	}
 	return min(probeBase+4*rtt, probeMax)
+}
+
+// addressGone reports an address of the digest known that cur lacks.
+func addressGone(known, cur string) bool {
+	now := strings.Split(cur, ",")
+	return slices.ContainsFunc(strings.Split(known, ","), func(a string) bool {
+		return a != "" && !slices.Contains(now, a)
+	})
 }
 
 // watchNetwork reacts to a change of the local addresses. A change proves
@@ -43,20 +63,21 @@ func (l *Link) watchNetwork() {
 		if cur == "" || cur == known {
 			continue
 		}
+		gone := addressGone(known, cur)
 		known = cur
 		// A recovery already under way redials by itself.
 		if c, live, _ := l.current(); live {
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
-				l.probe(c)
+				l.probe(c, gone)
 			}()
 		}
 	}
 }
 
-func (l *Link) probe(c Carrier) {
-	bound := probeBound(c.CtlRTT())
+func (l *Link) probe(c Carrier, gone bool) {
+	bound := probeBound(c.CtlRTT(), gone)
 	ctx, cancel := context.WithTimeout(l.ctx, bound)
 	defer cancel()
 	if _, err := c.Echo(ctx); err == nil || l.ctx.Err() != nil {

@@ -165,12 +165,19 @@ func (pr *Provider) LocalInterfaces(token lend.GrantedPath) (string, error) {
 			addrs = append(addrs, ifc.Name+"/"+a.String())
 		}
 	}
-	if len(addrs) == 0 {
-		return "", nil
+	return digestAddrs(addrs), nil
+}
+
+// digestAddrs joins one opaque token per address, so a reader can tell an
+// added address from one that went away.
+func digestAddrs(addrs []string) string {
+	tokens := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		sum := sha256.Sum256([]byte(a))
+		tokens = append(tokens, hex.EncodeToString(sum[:8]))
 	}
-	slices.Sort(addrs)
-	sum := sha256.Sum256([]byte(strings.Join(addrs, "\n")))
-	return hex.EncodeToString(sum[:8]), nil
+	slices.Sort(tokens)
+	return strings.Join(tokens, ",")
 }
 
 // newGrantedICEAgent is the SINGLE constructor in internal/p2p for ICE agents

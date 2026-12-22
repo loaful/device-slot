@@ -542,3 +542,48 @@ func TestLinkSwitchNotifyRunsAtPublicationBeforeTheOldCarrierCloses(t *testing.T
 		t.Fatal("the replaced carrier never closed")
 	}
 }
+
+// The Caller gives up a switch after the Host already ended the serving
+// carrier's exclusive work for it. That carrier can take no screen any more,
+// so the lease must move to a new one instead of serving on it for good.
+func TestLinkAbandonedCommitNeverLeavesAHalfRetiredCarrier(t *testing.T) {
+	f := newLinkFixture(t)
+	f.candidates = true
+	caller, host := f.pair(t, 30*time.Second, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, hostSt := openPair(t, ctx, caller, host)
+	defer st.Close()
+	release, ok := session.HoldStreamWork(hostSt)
+	if !ok {
+		t.Fatal("hold refused on the serving carrier")
+	}
+	work := session.StreamContext(hostSt)
+	go func() {
+		<-work.Done()
+		_ = hostSt.Close()
+		time.Sleep(700 * time.Millisecond) // within the join bound, after the Caller gave up
+		release()
+	}()
+	from := caller.Current()
+	cand, err := caller.PrepareCandidate(ctx, tunnel.PathRelay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx, giveUp := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer giveUp()
+	if err := caller.Switch(sctx, from, cand); err == nil {
+		t.Fatal("the switch was acked before the exclusive work ended")
+	}
+	caller.DropCandidate(cand)
+	_ = cand.Close()
+
+	waitEpoch(t, host, 2, 10*time.Second)
+	waitEpoch(t, caller, 2, 10*time.Second)
+	_, next := openPair(t, ctx, caller, host)
+	done, ok := session.HoldStreamWork(next)
+	if !ok {
+		t.Fatal("the lease refuses a new screen after an abandoned switch")
+	}
+	done()
+}

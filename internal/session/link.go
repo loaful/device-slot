@@ -86,6 +86,7 @@ type LinkConfig struct {
 	WakePeer, AwaitWake func(ctx context.Context, round Round) error
 	// Network is a digest of the local addresses, "" while there is none.
 	// Nil leaves local network changes to loss detection.
+	// The digest is one opaque token per address, joined by commas.
 	Network func() string
 }
 
@@ -238,6 +239,8 @@ func (l *Link) retireWork(c Carrier) {
 	} else {
 		l.lost = append(l.lost, w)
 	}
+	// Ended before anyone can see it: a join never misses a late handler.
+	w.end()
 	l.mu.Unlock()
 	w.reset()
 }
@@ -583,12 +586,9 @@ func (l *Link) installNotify(ctx context.Context, c Carrier, from Carrier, viaRe
 	// Registered with the publication, under one lock: a Stop that sealed
 	// the link first publishes nothing, and one that comes later finds it.
 	drains := !viaRecovery && !wasRecovering && old != nil && old != c
-	var evicted Carrier
+	var evicted []Carrier
 	if drains {
-		l.draining = append(l.draining, old)
-		if len(l.draining) > maxDraining {
-			evicted, l.draining = l.draining[0], slices.Clone(l.draining[1:])
-		}
+		evicted = l.addDrainingLocked(old)
 		l.wg.Add(1)
 	}
 	recoverCancel := l.recoverCancel
@@ -673,8 +673,8 @@ func (l *Link) installNotify(ctx context.Context, c Carrier, from Carrier, viaRe
 		// the recovery round stops (it never ends the lease for this).
 		recoverCancel()
 	}
-	if evicted != nil {
-		_ = evicted.Close()
+	for _, e := range evicted {
+		_ = e.Close()
 	}
 	if drains {
 		go l.drain(old, c)

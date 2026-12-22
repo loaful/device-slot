@@ -2,7 +2,9 @@ package session
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
@@ -229,8 +231,9 @@ func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
 		Unconfirmed: l.unconf,
 		Candidate:   n.Seq,
 		CommitWait:  HostCandidateBound,
-		Guard:       l.guardCandidate(from),
 	}
+	turn := &hostRound{l: l, from: from}
+	round.Guard = turn.guard
 	l.mu.Unlock()
 	l.wg.Add(1)
 	go func() {
@@ -243,6 +246,7 @@ func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
 		if c != nil {
 			_ = c.Close()
 		}
+		turn.abandon()
 		// The round ended without a Commit: tell the Caller, whose dial
 		// would otherwise wait out its own budget (a TURN candidate on an
 		// owner without TURN fails here at once).
@@ -252,29 +256,55 @@ func (l *Link) hostPrepare(from Carrier, n tunnel.Note) {
 	}()
 }
 
-// guardCandidate is the Host's Commit guard on a candidate: the floor
-// check, then the replaced carrier's exclusive work, and all work of lost
-// carriers, is reset and joined before the Commit is acked (EpochRegistry
-// GJoin). The replaced carrier's other streams drain.
-func (l *Link) guardCandidate(from Carrier) func(tunnel.PathKind, uint64, uint64) error {
-	return func(path tunnel.PathKind, base, epoch uint64) error {
-		if err := l.guardCommit(path, base, epoch); err != nil {
-			return err
-		}
-		jctx, cancel := context.WithTimeout(l.ctx, candidateJoinBound)
-		defer cancel()
-		err := l.workFor(from).drain(jctx)
-		if err == nil {
-			err = l.joinLost(jctx)
-		}
-		if err != nil {
-			// from's exclusive work was reset and it takes no more: it can
-			// no longer serve, though its liveness looks healthy. It is
-			// lost, and the lease recovers.
-			from.DeclareLivenessLost()
-			return err
-		}
-		return nil
+// hostRound is one Host candidate round against the carrier from. Its guard
+// ends from's exclusive work, which cannot be undone, before the candidate is
+// published. A round that then publishes nothing gives from up, so the lease
+// recovers: it never serves on a carrier that refuses screens.
+type hostRound struct {
+	l    *Link
+	from Carrier
+
+	mu            sync.Mutex
+	over, retired bool
+}
+
+// guard is the Host's Commit guard on a candidate: the floor check, then the
+// replaced carrier's exclusive work, and all work of lost carriers, is reset
+// and joined before the Commit is acked (EpochRegistry GJoin). The replaced
+// carrier's other streams drain.
+func (r *hostRound) guard(path tunnel.PathKind, base, epoch uint64) error {
+	l := r.l
+	if err := l.guardCommit(path, base, epoch); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if r.over {
+		r.mu.Unlock()
+		return errors.New("candidate round is over")
+	}
+	r.retired = true
+	r.mu.Unlock()
+	jctx, cancel := context.WithTimeout(l.ctx, candidateJoinBound)
+	defer cancel()
+	err := l.workFor(r.from).drain(jctx)
+	if err == nil {
+		err = l.joinLost(jctx)
+	}
+	if err != nil {
+		l.declareLost(r.from)
+	}
+	return err
+}
+
+// abandon ends a round that published nothing: a Commit that comes later is
+// refused, and one that already retired from's exclusive work makes from lost.
+func (r *hostRound) abandon() {
+	r.mu.Lock()
+	r.over = true
+	retired := r.retired
+	r.mu.Unlock()
+	if retired {
+		r.l.declareLost(r.from)
 	}
 }
 
@@ -282,8 +312,17 @@ func (l *Link) guardCandidate(from Carrier) func(tunnel.PathKind, uint64, uint64
 // streams; the oldest is closed for a newer one.
 const maxDraining = 2
 
-// drainIdleGrace is how long the Host keeps a drained carrier for an open
-// the Caller sent right before it switched. The Caller closes it at once.
+// addDrainingLocked registers c as draining and returns the oldest carriers
+// over the bound, for the caller to close. They stay registered until drain
+// closed them, so a Stop in between still finds them.
+func (l *Link) addDrainingLocked(c Carrier) (evicted []Carrier) {
+	l.draining = append(l.draining, c)
+	return slices.Clone(l.draining[:max(0, len(l.draining)-maxDraining)])
+}
+
+// drainIdleGrace is how long the Host keeps a drained carrier without a
+// stream, for opens the Caller sent right before it switched. The Caller
+// knows its own opens and closes at once.
 const drainIdleGrace = 10 * time.Second
 
 // drain keeps c, which a governed switch replaced by next, until its streams
@@ -323,24 +362,20 @@ func (l *Link) confirmed(c Carrier) bool {
 
 // awaitDrained reports whether c ended with no stream left on it.
 func (l *Link) awaitDrained(c Carrier, w *carrierWork) bool {
-	select {
-	case <-w.idle:
-	case <-c.Done():
-		return false
-	case <-l.ctx.Done():
-		return false
-	}
+	ctx, cancel := context.WithCancel(l.ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-c.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	quiet := drainIdleGrace
 	if l.cfg.Caller {
-		return true
+		quiet = 0
 	}
-	t := time.NewTimer(drainIdleGrace)
-	defer t.Stop()
-	select {
-	case <-t.C:
-	case <-c.Done():
-	case <-l.ctx.Done():
-	}
-	return true
+	return w.awaitIdle(ctx, quiet) == nil
 }
 
 // candidateJoinBound bounds the join of a replaced carrier's handlers: a

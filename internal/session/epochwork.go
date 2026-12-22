@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -28,17 +29,16 @@ type carrierWork struct {
 
 	mu       sync.Mutex
 	streams  map[*epochStream]struct{}
-	opening  int  // opens in flight on the carrier
-	draining bool // replaced while it worked: no new opens or exclusive work
-	ended    bool
-	wg       sync.WaitGroup // handlers and held work
-	held     sync.WaitGroup // the exclusive part of wg
-	idle     chan struct{}  // closed once draining with nothing left
-	idleOnce sync.Once
+	opening  int           // opens in flight on the carrier
+	work     int           // handlers and held work, for join
+	held     int           // the exclusive part of work, for drain
+	draining bool          // replaced while it worked: no new opens or exclusive work
+	ended    bool          // takes nothing any more: work only falls
+	changed  chan struct{} // closed at the next change; nil while nobody waits
 }
 
 func newCarrierWork(parent context.Context, epoch uint64) *carrierWork {
-	w := &carrierWork{epoch: epoch, streams: map[*epochStream]struct{}{}, idle: make(chan struct{})}
+	w := &carrierWork{epoch: epoch, streams: map[*epochStream]struct{}{}}
 	w.ctx, w.cancel = context.WithCancel(parent)
 	w.exclusiveCtx, w.endExclusive = context.WithCancel(w.ctx)
 	return w
@@ -59,13 +59,70 @@ func (w *carrierWork) enter() bool {
 func (w *carrierWork) leave() {
 	w.mu.Lock()
 	w.opening--
-	w.settleLocked()
+	w.changedLocked()
 	w.mu.Unlock()
 }
 
-func (w *carrierWork) settleLocked() {
-	if w.draining && w.opening == 0 && len(w.streams) == 0 {
-		w.idleOnce.Do(func() { close(w.idle) })
+func (w *carrierWork) changedLocked() {
+	if w.changed != nil {
+		close(w.changed)
+		w.changed = nil
+	}
+}
+
+// nextLocked returns a channel that closes at the next change.
+func (w *carrierWork) nextLocked() <-chan struct{} {
+	if w.changed == nil {
+		w.changed = make(chan struct{})
+	}
+	return w.changed
+}
+
+// awaitZero waits until *n (guarded by w.mu) is zero, or ctx ends.
+func (w *carrierWork) awaitZero(ctx context.Context, n *int) error {
+	for {
+		w.mu.Lock()
+		if *n == 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		next := w.nextLocked()
+		w.mu.Unlock()
+		select {
+		case <-next:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// awaitIdle waits until the carrier had no stream and no open in flight for
+// a whole interval of quiet, or ctx ends. A stream that arrives meanwhile
+// starts the interval over once it ended.
+func (w *carrierWork) awaitIdle(ctx context.Context, quiet time.Duration) error {
+	for {
+		w.mu.Lock()
+		idle := w.opening == 0 && len(w.streams) == 0
+		next := w.nextLocked()
+		w.mu.Unlock()
+		var over <-chan time.Time
+		if idle {
+			if quiet <= 0 {
+				return nil
+			}
+			over = time.After(quiet)
+		}
+		select {
+		case <-over:
+			select {
+			case <-next: // a stream arrived at the last moment
+			default:
+				return nil
+			}
+		case <-next:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -82,8 +139,9 @@ func (w *carrierWork) wrap(st tunnel.Stream, joined bool) tunnel.Stream {
 	}
 	w.streams[es] = struct{}{}
 	if joined {
-		w.wg.Add(1)
+		w.work++
 	}
+	w.changedLocked()
 	w.mu.Unlock()
 	return es
 }
@@ -99,19 +157,27 @@ func (w *carrierWork) drain(ctx context.Context) error {
 			held = append(held, es)
 		}
 	}
-	w.settleLocked()
 	w.mu.Unlock()
 	w.endExclusive()
 	for _, es := range held {
 		_ = es.Stream.Close()
 	}
-	return waitGroup(ctx, &w.held)
+	return w.awaitZero(ctx, &w.held)
 }
 
-// reset cancels the carrier's work and closes every stream it carried.
-func (w *carrierWork) reset() {
+// end stops the work from taking anything more: every later stream is closed
+// at once and every hold refused, so a join that starts now misses nothing.
+func (w *carrierWork) end() {
 	w.mu.Lock()
 	w.ended = true
+	w.mu.Unlock()
+}
+
+// reset ends the carrier's work, cancels it, and closes every stream it
+// carried.
+func (w *carrierWork) reset() {
+	w.end()
+	w.mu.Lock()
 	open := make([]*epochStream, 0, len(w.streams))
 	for es := range w.streams {
 		open = append(open, es)
@@ -125,21 +191,7 @@ func (w *carrierWork) reset() {
 
 // join waits until every stream the carrier carried was closed by its
 // handler, or ctx ends.
-func (w *carrierWork) join(ctx context.Context) error { return waitGroup(ctx, &w.wg) }
-
-func waitGroup(ctx context.Context, wg *sync.WaitGroup) error {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
+func (w *carrierWork) join(ctx context.Context) error { return w.awaitZero(ctx, &w.work) }
 
 // epochStream is a stream of one carrier: it reports the carrier's epoch
 // (stamped in the typed stream header) and a context that ends when the
@@ -157,45 +209,46 @@ func (s *epochStream) Close() error {
 	s.once.Do(func() {
 		w := s.w
 		w.mu.Lock()
-		_, tracked := w.streams[s]
+		defer w.mu.Unlock()
+		if _, tracked := w.streams[s]; !tracked {
+			return
+		}
 		delete(w.streams, s)
-		exclusive := s.exclusive
-		w.settleLocked()
-		w.mu.Unlock()
-		if tracked && s.joined {
-			w.wg.Done()
-			if exclusive {
-				w.held.Done()
+		if s.joined {
+			w.work--
+			if s.exclusive {
+				w.held--
 			}
 		}
+		w.changedLocked()
 	})
 	return err
 }
 
-// hold adds one unit of the carrier's join for work that outlives the
+// HoldWork adds one unit of the carrier's join for work that outlives the
 // stream's own handler (a screen attachment's pump and device writer) and
 // marks the stream exclusive. It fails once the carrier was replaced or lost.
-func (s *epochStream) hold() (func(), bool) {
+func (s *epochStream) HoldWork() (func(), bool) {
 	w := s.w
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if _, open := w.streams[s]; !open || w.ended || w.draining || !s.joined {
 		return nil, false
 	}
-	// The stream's own unit is still held (its handler is running), so wg
-	// is above zero: Add never races a Wait that saw zero. held is waited
-	// for only once draining is set, under the same lock.
 	if !s.exclusive {
 		s.exclusive = true
-		w.held.Add(1)
+		w.held++
 	}
-	w.wg.Add(1)
-	w.held.Add(1)
+	w.work++
+	w.held++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			w.held.Done()
-			w.wg.Done()
+			w.mu.Lock()
+			w.work--
+			w.held--
+			w.changedLocked()
+			w.mu.Unlock()
 		})
 	}, true
 }
@@ -208,8 +261,8 @@ func (s *epochStream) hold() (func(), bool) {
 // EpochRegistry GJoin). ok is false when the carrier was already lost; a
 // stream outside a Link holds nothing.
 func HoldStreamWork(st tunnel.Stream) (release func(), ok bool) {
-	if es, isEpoch := st.(*epochStream); isEpoch {
-		return es.hold()
+	if h, ok := st.(interface{ HoldWork() (func(), bool) }); ok {
+		return h.HoldWork()
 	}
 	return func() {}, true
 }

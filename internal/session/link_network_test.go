@@ -105,3 +105,25 @@ func TestWakeReachesThePeer(t *testing.T) {
 	run("host wakes caller", host, caller, 4, 4, true)
 	run("another generation", caller, host, 5, 6, false)
 }
+
+// A new interface says nothing about the serving carrier, which keeps its own
+// address: a short stall at that moment is not a loss.
+func TestAddedAddressDuringAShortStallKeepsTheCarrier(t *testing.T) {
+	f := newLinkFixture(t)
+	var digest atomic.Value
+	digest.Store("a")
+	f.network = func() string { return digest.Load().(string) }
+	caller, host := f.pair(t, 10*time.Second, true)
+	defer f.firstCaller.HoldLive()()
+	defer f.firstHost.HoldLive()()
+	time.Sleep(1200 * time.Millisecond) // one answered challenge
+	f.stall.Lock()                      // both ways, in order: nothing is dropped
+	digest.Store("a,b")
+	time.Sleep(1500 * time.Millisecond)
+	f.stall.Unlock()
+	time.Sleep(2500 * time.Millisecond)
+	if caller.Epoch() != 1 || host.Epoch() != 1 || !hostLive(host) {
+		t.Fatalf("epochs %d/%d after a 1.5 s stall with a new interface, want 1/1", caller.Epoch(), host.Epoch())
+	}
+	roundTrip(t, caller, host, "still here")
+}

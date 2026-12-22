@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +51,16 @@ type linkFixture struct {
 	// Host's address digest.
 	wake    bool
 	network func() string
+	// stall, while locked, holds every relayed frame back in order.
+	stall stallGate
+}
+
+type stallGate struct{ sync.RWMutex }
+
+func (g *stallGate) OnDataFrame(_, _, _ string, _ []byte) ([]byte, bool) {
+	g.RLock()
+	defer g.RUnlock()
+	return nil, false
 }
 
 func newLinkFixture(t *testing.T) *linkFixture {
@@ -79,7 +90,8 @@ func newLinkFixture(t *testing.T) *linkFixture {
 	if err := tunnel.SignTicket(tk, hostPriv); err != nil {
 		t.Fatal(err)
 	}
-	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot", RendezvousTimeout: 5 * time.Second})
+	f := &linkFixture{}
+	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot", RendezvousTimeout: 5 * time.Second, Observer: &f.stall})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,13 +104,11 @@ func newLinkFixture(t *testing.T) *linkFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &linkFixture{
-		bs:         bs,
-		tk:         tk,
-		callerAuth: tunnel.CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph, Route: tk.LeaseID},
-		hostAuth:   tunnel.HostAuth{Ticket: tk, HostPriv: ed25519.PrivateKey(hostPriv), HostEphPriv: hostEph, Route: tk.LeaseID},
-		mux:        tunnel.MuxConfig{DialData: dial},
-	}
+	f.bs, f.tk = bs, tk
+	f.callerAuth = tunnel.CallerAuth{ExpectedHostPub: hostPub, DisklessX25519Priv: callerEph, Route: tk.LeaseID}
+	f.hostAuth = tunnel.HostAuth{Ticket: tk, HostPriv: ed25519.PrivateKey(hostPriv), HostEphPriv: hostEph, Route: tk.LeaseID}
+	f.mux = tunnel.MuxConfig{DialData: dial}
+	return f
 }
 
 // pair dials the activation carriers (epoch 1) and wraps both in Links.
