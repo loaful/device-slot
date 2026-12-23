@@ -1,6 +1,12 @@
 {
  "recorded_at": "2026-12-23T14:24:19Z",
  "commit": "10f733f",
+ "changed_since": {
+  "commit": "df9f035",
+  "what": [
+   "internal/lend/negotiate.go: the end of /v1/lend ends a Host that has not answered the Caller yet; every run here had its answer"
+  ]
+ },
  "device": "Huawei P20 (EML-AL00)",
  "part_of_the_goal_check": false,
  "why": "the Pixel 9 was locked when the final code was ready; these runs show that code on a real phone and are not comparable with the Pixel 9's in milliseconds",
