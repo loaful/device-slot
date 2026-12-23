@@ -1,0 +1,93 @@
+Lets an application change the network path below a connection's PacketConn.
+
+Conn.PathChanged(window) declares what is in flight lost, forgets the old
+path's round trip and probe backoff, and restarts congestion control. With
+window > 0 the new path is a reliable, congestion-controlled byte stream, so a
+fixed window replaces congestion control until the next call.
+
+scripts/check-quic-patch.sh proves that third_party/quic-go is upstream
+v0.67.0 plus this patch and nothing else.
+
+--- a/connection.go
++++ b/connection.go
+@@ -181,6 +181,8 @@
+ 
+ 	cryptoStreamHandler cryptoStreamHandler
+ 
++	pathChanged          atomic.Bool
++	pathWindow           atomic.Int64
+ 	notifyReceivedPacket chan struct{}
+ 	sendingScheduled     chan struct{}
+ 	receivedPackets      receivedPacketQueue
+@@ -610,6 +612,14 @@
+ 		default:
+ 		}
+ 
++		if c.pathChanged.Swap(false) {
++			c.scheduleSending()
++			size := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
++			c.sentPacketHandler.(interface {
++				PathChanged(now monotime.Time, size, window protocol.ByteCount)
++			}).PathChanged(monotime.Now(), size, protocol.ByteCount(c.pathWindow.Load()))
++		}
++
+ 		// no need to set a timer if we can send packets immediately
+ 		if c.pacingDeadline != deadlineSendImmediately {
+ 			c.maybeResetTimer()
+@@ -3128,6 +3138,14 @@
+ 		c.rttStats,
+ 		c.logger,
+ 	)
++}
++
++// PathChanged tells the connection that the network path below its PacketConn changed.
++// With window > 0 that path is a reliable, congestion-controlled byte stream.
++func (c *Conn) PathChanged(window int64) {
++	c.pathWindow.Store(window)
++	c.pathChanged.Store(true)
++	c.scheduleSending()
+ }
+ 
+ // scheduleSending signals that we have data for sending
+--- a/internal/ackhandler/fix_window.go
++++ b/internal/ackhandler/fix_window.go
+@@ -0,0 +1,18 @@
++package ackhandler
++
++import (
++	"github.com/quic-go/quic-go/internal/congestion"
++	"github.com/quic-go/quic-go/internal/monotime"
++	"github.com/quic-go/quic-go/internal/protocol"
++)
++
++// PathChanged starts over on a new path below the connection. The probe backoff
++// belongs to the old path: kept, one lost round of ACKs costs seconds. With
++// window > 0 the path has congestion control of its own.
++func (h *sentPacketHandler) PathChanged(now monotime.Time, size, window protocol.ByteCount) {
++	h.ptoCount = 0
++	h.MigratedPath(now, size, false)
++	if window > 0 {
++		h.congestion = &congestion.FixedWindow{SendAlgorithm: h.congestion, W: window}
++	}
++}
+--- a/internal/congestion/fixed_window.go
++++ b/internal/congestion/fixed_window.go
+@@ -0,0 +1,18 @@
++package congestion
++
++import (
++	"github.com/quic-go/quic-go/internal/monotime"
++	"github.com/quic-go/quic-go/internal/protocol"
++)
++
++// FixedWindow is for a path that already is a reliable, congestion-controlled
++// byte stream: the wrapped algorithm keeps its books but no longer decides.
++type FixedWindow struct {
++	SendAlgorithm
++	W protocol.ByteCount
++}
++
++func (f *FixedWindow) TimeUntilSend() monotime.Time             { return 0 }
++func (f *FixedWindow) HasPacingBudget(monotime.Time) bool       { return true }
++func (f *FixedWindow) CanSend(inFlight protocol.ByteCount) bool { return inFlight < f.W }
++func (f *FixedWindow) GetCongestionWindow() protocol.ByteCount  { return f.W }

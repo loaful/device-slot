@@ -7,3 +7,6 @@
 /deploy/cf-broker/wrangler.local.toml
 /tests/screen-browser/node_modules/
 /tests/screen-browser/dist/
+# Upstream quic-go publishes test certificates; the copy must stay complete.
+!/third_party/quic-go/**/testdata/*.pem
+!/third_party/quic-go/**/testdata/*.key

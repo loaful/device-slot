@@ -9,7 +9,7 @@ require (
 	github.com/pion/stun/v4 v4.0.1
 	github.com/pion/transport/v5 v5.1.5
 	github.com/pion/turn/v5 v5.1.2
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	github.com/xtaci/smux v1.5.62
 	golang.org/x/sys v0.50.0
 )
@@ -21,7 +21,10 @@ require (
 	github.com/pion/randutil v0.1.0 // indirect
 	github.com/puzpuzpuz/xsync/v4 v4.5.0 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	golang.org/x/crypto v0.54.0 // indirect
-	golang.org/x/net v0.56.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+// Upstream plus third_party/quic-go.patch; scripts/check-quic-patch.sh proves it.
+replace github.com/quic-go/quic-go => ./third_party/quic-go
