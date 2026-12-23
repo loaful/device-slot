@@ -2,6 +2,7 @@ package leaseconn
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -57,4 +58,29 @@ func TestBulkKeepsAShortQueue(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Several bulk streams wait their turn beside a watched screen. When a writer
+// finds that nobody watches any more, none of them waits on.
+func TestNoWriterWaitsForAScreenNobodyWatches(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var p pace
+		start, ended := time.Now(), make(chan time.Duration)
+		const writers = 32
+		for range writers {
+			d := p.admit(time.Now(), bulkChunk, 200*time.Millisecond, 200*time.Millisecond)
+			go func() {
+				p.wait(d, nil)
+				ended <- time.Since(start)
+			}()
+		}
+		synctest.Wait()
+		p.forgive()
+		for range writers {
+			if d := <-ended; d > 0 {
+				t.Fatalf("a writer waited %v more", d)
+			}
+		}
+	})
 }

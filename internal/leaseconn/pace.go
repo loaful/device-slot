@@ -37,11 +37,12 @@ type pace struct {
 	last   atomic.Int64 // when the last one closed, in Unix nanoseconds
 
 	mu      sync.Mutex
-	window  float64   // bytes
-	settled bool      // window has met a queue: from here on it moves by halves
-	chosen  time.Time // when window was
-	since   int       // bytes admitted since then
-	free    time.Time // when the last of them is through at this pace
+	window  float64       // bytes
+	settled bool          // window has met a queue: from here on it moves by halves
+	chosen  time.Time     // when window was
+	since   int           // bytes admitted since then
+	free    time.Time     // when the last of them is through at this pace
+	freed   chan struct{} // closed when nobody waits for free any more
 }
 
 func (p *pace) shown(n int64) {
@@ -92,11 +93,35 @@ func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) time.Durat
 	return max(wait, 0)
 }
 
-// forgive drops what the writers owe: nobody watched, so none of them waited.
+// forgive drops what the writers owe, because nobody watches: those that come
+// do not wait, and those that wait go on.
 func (p *pace) forgive() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.free = time.Time{}
+	if p.freed != nil {
+		close(p.freed)
+		p.freed = nil
+	}
+}
+
+// wait sleeps for d, or until the writers are forgiven or done closes.
+func (p *pace) wait(d time.Duration, done <-chan struct{}) {
+	p.mu.Lock()
+	if p.free.IsZero() { // forgiven since it was admitted
+		p.mu.Unlock()
+		return
+	}
+	if p.freed == nil {
+		p.freed = make(chan struct{})
+	}
+	freed := p.freed
+	p.mu.Unlock()
+	select {
+	case <-time.After(d):
+	case <-freed:
+	case <-done:
+	}
 }
 
 // awaitBulk waits until n more bytes of bulk may be written, or the access to
@@ -118,9 +143,6 @@ func (c *Conn) awaitBulk(n int) {
 		return
 	}
 	if d > 0 {
-		select {
-		case <-time.After(d):
-		case <-c.access.Done():
-		}
+		c.pace.wait(d, c.access.Done())
 	}
 }
