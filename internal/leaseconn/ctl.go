@@ -1,0 +1,319 @@
+package leaseconn
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/route"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// The control stream is the first stream the Caller opens on the interactive
+// connection. Its first record in each direction commits the lease: Hello and
+// HelloAck carry a MAC under a key exported from that connection's TLS
+// session, over the ticket, the fence and an export of the two other
+// connections. So the three belong to one lease and one pair of processes,
+// and none can be spliced from another.
+const (
+	exporterLabel = "EXPORTER-device-slot-lease"
+	helloDomain   = "device-slot-lease-hello/1"
+	helloMax      = 256
+	ctlMax        = 16 << 10
+
+	msgAlive          = "alive"
+	msgOwnerRevoked   = tunnel.CtlTypeOwnerRevoked
+	msgCallerReleased = tunnel.CtlTypeCallerReleased
+	msgTerminalAck    = tunnel.CtlTypeTerminalAck
+	msgAttribution    = tunnel.CtlTypeAttribution
+	msgBootPhase      = tunnel.CtlTypeBootPhase
+)
+
+func bindingFailed(what string) error {
+	return envelope.New(envelope.CodeApprovalBindingFailed, "lease confirmation rejected: %s", what)
+}
+
+// helloMAC is the confirmation of role for path.
+func (c *Conn) helloMAC(role byte, path tunnel.PathKind) ([]byte, error) {
+	digest := tunnel.TicketDigest(c.cfg.Ticket)
+	var keys [route.Classes][]byte
+	for i := range c.lanes {
+		cs := c.lanes[i].conn.Load().ConnectionState().TLS
+		if cs.DidResume {
+			return nil, bindingFailed("resumed session")
+		}
+		k, err := cs.ExportKeyingMaterial(exporterLabel, digest[:], 32)
+		if err != nil {
+			return nil, bindingFailed("no exporter")
+		}
+		keys[i] = k
+	}
+	m := hmac.New(sha256.New, keys[route.Interactive])
+	m.Write([]byte(helloDomain))
+	m.Write(digest[:])
+	m.Write(binary.BigEndian.AppendUint64(nil, c.cfg.Ticket.Fence))
+	m.Write([]byte{role, byte(len(path))})
+	m.Write([]byte(path))
+	m.Write(keys[route.Picture])
+	m.Write(keys[route.Bulk])
+	return m.Sum(nil), nil
+}
+
+// hello is [role][path length][path][MAC].
+func (c *Conn) hello(role byte, path tunnel.PathKind) ([]byte, error) {
+	mac, err := c.helloMAC(role, path)
+	if err != nil {
+		return nil, err
+	}
+	b := append([]byte{role, byte(len(path))}, path...)
+	return append(b, mac...), nil
+}
+
+func (c *Conn) checkHello(raw []byte, role byte) (tunnel.PathKind, error) {
+	if len(raw) < 2 || raw[0] != role || len(raw) != 2+int(raw[1])+sha256.Size {
+		return "", bindingFailed("malformed")
+	}
+	path := tunnel.PathKind(raw[2 : 2+int(raw[1])])
+	if !path.Valid() || !c.allowed(path) {
+		return "", bindingFailed("path")
+	}
+	mac, err := c.helloMAC(role, path)
+	if err != nil {
+		return "", err
+	}
+	if !hmac.Equal(mac, raw[2+len(path):]) {
+		return "", bindingFailed("MAC")
+	}
+	return path, nil
+}
+
+// allowed reports whether the lease may be carried by path at all.
+func (c *Conn) allowed(path tunnel.PathKind) bool {
+	switch c.cfg.Mode {
+	case route.RelayOnly:
+		return path == tunnel.PathRelay
+	case route.DirectOnly:
+		return path == tunnel.PathDirectLAN || path == tunnel.PathDirectP2P
+	}
+	return true
+}
+
+// commit runs the exchange that makes the three connections one lease.
+func (c *Conn) commit(ctx context.Context) error {
+	q := c.lanes[route.Interactive].conn.Load()
+	var (
+		st  *quic.Stream
+		err error
+	)
+	if c.cfg.Caller {
+		st, err = q.OpenStreamSync(ctx)
+	} else {
+		st, err = q.AcceptStream(ctx)
+	}
+	if err != nil {
+		return publicError(err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = st.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	cfg := c.guardConfig()
+	cfg.HostPayload = false
+	cfg.CheckFence, cfg.CheckDeadline = c.cfg.CheckCtlFence, c.cfg.CheckCtlDeadline
+	c.ctl = tunnel.NewFramedLane(tunnel.NewFenceGuard(&stream{Stream: st, n: &c.bytes}, cfg))
+	own, peer := byte('h'), byte('c')
+	if c.cfg.Caller {
+		own, peer = peer, own
+	}
+	send := func(path tunnel.PathKind) error {
+		b, err := c.hello(own, path)
+		if err != nil {
+			return err
+		}
+		return c.ctl.WriteRecord(b)
+	}
+	receive := func() (tunnel.PathKind, error) {
+		b, err := c.ctl.ReadRecord(helloMax)
+		if err != nil {
+			return "", err
+		}
+		return c.checkHello(b, peer)
+	}
+	if c.cfg.Caller {
+		if err := send(c.servingPath()); err != nil {
+			return err
+		}
+		_, err := receive()
+		return err
+	}
+	path, err := receive()
+	if err != nil {
+		return err
+	}
+	if c.cfg.OnCommit != nil {
+		if err := c.cfg.OnCommit(path); err != nil {
+			return err
+		}
+	}
+	return send(path)
+}
+
+// message is one record of the control stream after the commit. The peer is
+// authenticated; the checks keep its mistakes out of events and history.
+type message struct {
+	Type        string                  `json:"type"`
+	LeaseID     string                  `json:"lease_id,omitempty"`
+	Fence       uint64                  `json:"fence,omitempty"`
+	Cause       tunnel.CloseCause       `json:"cause,omitempty"`
+	Attribution *tunnel.PathAttribution `json:"attribution,omitempty"`
+	BootPhase   string                  `json:"boot_phase,omitempty"`
+}
+
+func (c *Conn) sendCtl(m message) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return c.ctl.WriteRecord(b)
+}
+
+func decodeCtl(raw []byte) (m message, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil || dec.More() {
+		return m, envelope.New(envelope.CodeTicketInvalid, "malformed control message")
+	}
+	ok := true
+	switch m.Type {
+	case msgAlive:
+	case msgOwnerRevoked, msgCallerReleased, msgTerminalAck:
+		ok = m.LeaseID != "" && m.Fence != 0 && (m.Cause == "" || m.Cause.Valid())
+	case msgAttribution:
+		ok = m.Attribution != nil && m.Attribution.Validate() == nil
+	case msgBootPhase:
+		ok = tunnel.ValidBootPhase(m.BootPhase)
+	default:
+		ok = false
+	}
+	if !ok {
+		return m, envelope.New(envelope.CodeTicketInvalid, "malformed control message")
+	}
+	return m, nil
+}
+
+func (c *Conn) ctlLoop() {
+	for {
+		raw, err := c.ctl.ReadRecord(ctlMax)
+		if err != nil {
+			c.connEnded(err)
+			return
+		}
+		m, err := decodeCtl(raw)
+		if err != nil {
+			c.end(tunnel.CauseTransportError)
+			return
+		}
+		switch m.Type {
+		case msgOwnerRevoked, msgCallerReleased:
+			// Each side ends the lease only in its own way.
+			if (m.Type == msgOwnerRevoked) == c.cfg.Caller {
+				c.terminal(m)
+			}
+		case msgTerminalAck:
+			if c.names(m) {
+				select {
+				case c.termAck <- m.Cause:
+				default:
+				}
+			}
+		case msgAttribution:
+			a := m.Attribution.Sanitized()
+			c.reportMu.Lock()
+			c.peerAttribution = &a
+			fn := c.onPeerAttribution
+			c.reportMu.Unlock()
+			if fn != nil {
+				fn(a)
+			}
+		case msgBootPhase:
+			if c.cfg.OnBootPhase != nil {
+				c.cfg.OnBootPhase(m.BootPhase)
+			}
+		}
+	}
+}
+
+func (c *Conn) names(m message) bool {
+	return m.LeaseID == c.cfg.Ticket.LeaseID && m.Fence == c.cfg.Ticket.Fence
+}
+
+// terminal takes the peer's word that the lease is over, once.
+func (c *Conn) terminal(m message) {
+	if !c.names(m) {
+		return
+	}
+	cause := m.Cause
+	if cause == "" {
+		cause = tunnel.CloseCause(m.Type)
+	}
+	n := tunnel.TerminalNotice{Op: m.Type, LeaseID: m.LeaseID, Fence: m.Fence, Cause: string(cause)}
+	c.handlerMu.Lock()
+	first := c.notice == nil
+	if first {
+		c.notice = &n
+	}
+	hook, handler := c.terminalSync, c.onTerminal
+	c.handlerMu.Unlock()
+	c.RecordCause(cause, tunnel.PhaseActive)
+	// Admission closes before the peer learns that its word arrived.
+	if hook != nil {
+		hook(n)
+	}
+	_ = c.sendCtl(message{Type: msgTerminalAck, LeaseID: m.LeaseID, Fence: m.Fence, Cause: cause})
+	if first && handler != nil {
+		go handler(n)
+	}
+	if m.Type == msgOwnerRevoked {
+		_ = c.CloseDataLane()
+		c.finish()
+	}
+}
+
+// SendTerminal tells the peer that this side ends the lease, and waits for
+// its confirmation until ctx ends.
+func (c *Conn) SendTerminal(ctx context.Context, op string, cause tunnel.CloseCause) error {
+	if op != msgOwnerRevoked && op != msgCallerReleased {
+		return envelope.New(envelope.CodeInvalidInput, "invalid terminal op %q", op)
+	}
+	if !cause.Valid() {
+		cause = tunnel.CloseCause(op)
+	}
+	c.RecordCause(cause, tunnel.PhaseTeardown)
+	if err := c.say(ctx, message{Type: op, LeaseID: c.cfg.Ticket.LeaseID, Fence: c.cfg.Ticket.Fence, Cause: cause}); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	for {
+		select {
+		case ack := <-c.termAck:
+			if ack == "" || ack == cause {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			select {
+			case <-c.termAck:
+				return nil
+			default:
+				return io.EOF
+			}
+		}
+	}
+}

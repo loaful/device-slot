@@ -1,0 +1,145 @@
+// Package roomroute connects one side of a lease to its room at the broker:
+// three replaceable WebSockets, one per traffic class, opened only when the
+// route selector asks for them. It dials out and never listens.
+package roomroute
+
+import (
+	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/relayproto"
+	"github.com/loaful/device-slot/internal/route"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+const (
+	// dialBound ends a dial that neither opens nor fails.
+	dialBound = 20 * time.Second
+	// readLimit is above the largest message a peer composes.
+	readLimit = 64 << 10
+)
+
+// Room is one side's way into the room of its lease.
+type Room struct {
+	client   *http.Client
+	endpoint string // without the lane
+	header   http.Header
+}
+
+// New derives this side's role token and the room's name from the lease
+// secret. The broker learns that whoever joins knows the secret, not the
+// secret, and nothing is registered with it beforehand. transport makes the
+// connections; it must not prepare any that nobody asked for.
+func New(broker string, transport http.RoundTripper, secret []byte, caller bool) (*Room, error) {
+	base, err := tunnel.NormalizeWSBaseURL(broker)
+	if err != nil {
+		return nil, err
+	}
+	if len(secret) < 32 {
+		return nil, envelope.New(envelope.CodeInternal, "lease secret too short")
+	}
+	token := func(role string) (t [relayproto.RoomTokenBytes]byte) {
+		b, err := hkdf.Expand(sha256.New, secret, "device-slot room "+role, len(t))
+		if err != nil {
+			panic(err) // fixed, valid length
+		}
+		copy(t[:], b)
+		return t
+	}
+	callerToken, hostToken := token("caller"), token("host")
+	callerHash, hostHash := relayproto.RoomTokenHash(callerToken), relayproto.RoomTokenHash(hostToken)
+	role, own, peer := "host", hostToken, callerHash
+	if caller {
+		role, own, peer = "caller", callerToken, hostHash
+	}
+	q := url.Values{"name": {relayproto.RoomName(callerHash, hostHash)}, "role": {role}}
+	return &Room{
+		client:   &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		endpoint: strings.TrimRight(base.String(), "/") + "/v1/room?" + q.Encode(),
+		header: http.Header{
+			"Authorization":           {"Bearer " + hex.EncodeToString(own[:])},
+			relayproto.RoomPeerHeader: {hex.EncodeToString(peer[:])},
+		},
+	}, nil
+}
+
+var lanes = [route.Classes]string{
+	route.Interactive: relayproto.RoomLaneInteractive,
+	route.Picture:     relayproto.RoomLanePicture,
+	route.Bulk:        relayproto.RoomLaneBulk,
+}
+
+// Dial serves route.Config.Dial: it opens the socket of c as dial n of sel,
+// hands every packet that arrives on it to deliver, and returns the function
+// that abandons the dial.
+func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) (cancel func()) {
+	ctx, cancel := context.WithTimeout(context.Background(), dialBound)
+	go func() {
+		defer cancel()
+		ws, resp, err := websocket.Dial(ctx, r.endpoint+"&lane="+lanes[c], &websocket.DialOptions{
+			HTTPClient: r.client, HTTPHeader: r.header, CompressionMode: websocket.CompressionDisabled,
+		})
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			sel.RoomFailed(c, n)
+			return
+		}
+		ws.SetReadLimit(readLimit)
+		s := &socket{ws: ws}
+		s.ctx, s.end = context.WithCancel(context.Background())
+		if !sel.RoomOpened(c, n, s) {
+			_ = s.Close()
+			return
+		}
+		go sel.RunRoom(c, s)
+		s.read(sel, c, deliver)
+	}()
+	return cancel
+}
+
+// socket is one open room socket.
+type socket struct {
+	ws   *websocket.Conn
+	ctx  context.Context
+	end  context.CancelFunc
+	once sync.Once
+}
+
+func (s *socket) Send(frame []byte) error {
+	return s.ws.Write(s.ctx, websocket.MessageBinary, frame)
+}
+
+// Close returns at once; a blocked Send or read ends with the context.
+func (s *socket) Close() error {
+	s.once.Do(func() {
+		s.end()
+		go func() { _ = s.ws.CloseNow() }()
+	})
+	return nil
+}
+
+func (s *socket) read(sel *route.Selector, c route.Class, deliver func(route.Class, []byte)) {
+	for {
+		typ, msg, err := s.ws.Read(s.ctx)
+		if err != nil {
+			sel.RoomClosed(c, s)
+			_ = s.Close()
+			return
+		}
+		if typ == websocket.MessageBinary {
+			sel.ReceiveRoom(c, s, msg, deliver)
+		}
+	}
+}

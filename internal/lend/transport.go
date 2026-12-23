@@ -739,11 +739,11 @@ type DirectProvider interface {
 
 // --- Direct QUIC TLS 1.3 Pinning Helpers (reusing bootstrap.go helpers, spec §2) ---
 
-func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.PublicKey) error {
+func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.PublicKey, alpn string) error {
 	if cs.Version != tls.VersionTLS13 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC requires TLS 1.3")
 	}
-	if cs.NegotiatedProtocol != DirectALPN {
+	if cs.NegotiatedProtocol != alpn {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC ALPN mismatch %q", cs.NegotiatedProtocol)
 	}
 	if cs.DidResume {
@@ -766,6 +766,13 @@ func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 // presents self-signed Ed25519 cert for Hsk, pins Caller's Csk public key C,
 // enforces TLS 1.3, exact ALPN device-slot-data/7, no 0-RTT, no session tickets.
 func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
+	return PinnedServerTLS(hostPriv, expectedCallerPub, now, DirectALPN)
+}
+
+// PinnedServerTLS is the Host's TLS 1.3 config for one QUIC connection of a
+// lease, named by alpn: both ends pinned to the ticket's keys, no tickets, no
+// resumption, no early data.
+func PinnedServerTLS(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time, alpn string) (*tls.Config, error) {
 	if len(expectedCallerPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC server requires 32-byte caller key pin C")
 	}
@@ -777,7 +784,7 @@ func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed2551
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		NextProtos:             []string{DirectALPN},
+		NextProtos:             []string{alpn},
 		SessionTicketsDisabled: true,
 		ClientAuth:             tls.RequireAnyClientCert,
 		Certificates:           []tls.Certificate{cert},
@@ -785,7 +792,7 @@ func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed2551
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyDirectConnectionState(cs, pin)
+			return verifyDirectConnectionState(cs, pin, alpn)
 		},
 	}, nil
 }
@@ -794,6 +801,11 @@ func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed2551
 // presents self-signed Ed25519 cert for Csk, pins Host's Hsk public key H,
 // enforces TLS 1.3, exact ALPN device-slot-data/7, no 0-RTT, no session tickets.
 func DirectClientTLSConfig(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
+	return PinnedClientTLS(callerPriv, expectedHostPub, now, DirectALPN)
+}
+
+// PinnedClientTLS is the Caller's side of PinnedServerTLS.
+func PinnedClientTLS(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time, alpn string) (*tls.Config, error) {
 	if len(expectedHostPub) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "direct QUIC client requires 32-byte host key pin H")
 	}
@@ -805,7 +817,7 @@ func DirectClientTLSConfig(callerPriv ed25519.PrivateKey, expectedHostPub ed2551
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		NextProtos:             []string{DirectALPN},
+		NextProtos:             []string{alpn},
 		SessionTicketsDisabled: true,
 		ClientSessionCache:     nil,
 		Certificates:           []tls.Certificate{cert},
@@ -817,7 +829,7 @@ func DirectClientTLSConfig(callerPriv ed25519.PrivateKey, expectedHostPub ed2551
 			return verifyPinnedEd25519Cert(rawCerts, pin)
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyDirectConnectionState(cs, pin)
+			return verifyDirectConnectionState(cs, pin, alpn)
 		},
 	}, nil
 }

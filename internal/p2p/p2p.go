@@ -197,6 +197,7 @@ func (pr *Provider) newGrantedICEAgent(
 	ticketExpiresAtUnix int64,
 	nowFn func() time.Time,
 	class lend.PathClass,
+	forRoute bool,
 ) (*ice.Agent, *FilteredNet, bool, bool, error) {
 	if !token.Valid() {
 		return nil, nil, false, false, envelope.New(envelope.CodeApprovalBindingFailed, "direct ICE requires a valid post-Accept GrantedPath token")
@@ -301,6 +302,12 @@ func (pr *Provider) newGrantedICEAgent(
 		relayMinWait = pr.RelayAcceptanceMinWaitOverride
 	}
 
+	disconnected, failed := iceDisconnectedTimeout, iceFailedTimeout
+	if forRoute {
+		// The route selector judges a silent path and may want the same
+		// sockets again when it comes back; ICE never gives them up.
+		disconnected, failed = 0, 0
+	}
 	allowLB := pr.AllowLoopbackForTest
 	opts := []ice.AgentOption{
 		ice.WithMulticastDNSMode(ice.MulticastDNSModeDisabled),
@@ -311,8 +318,8 @@ func (pr *Provider) newGrantedICEAgent(
 		ice.WithMaxBindingRequests(maxBind),
 		ice.WithCheckInterval(checkInt),
 		ice.WithKeepaliveInterval(iceKeepaliveInterval),
-		ice.WithDisconnectedTimeout(iceDisconnectedTimeout),
-		ice.WithFailedTimeout(iceFailedTimeout),
+		ice.WithDisconnectedTimeout(disconnected),
+		ice.WithFailedTimeout(failed),
 		ice.WithSTUNGatherTimeout(stunGatherTimeout),
 		ice.WithRelayAcceptanceMinWait(relayMinWait),
 		// Non-nil InterfaceFilter + IPFilter guarantees pion/ice v4 takes the
@@ -394,7 +401,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 	iceCtx, cancelICE := context.WithTimeout(ctx, iceBudget)
 	defer cancelICE()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now, p.Class)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "caller", p.STUNURI, p.STUNGatherTimeout, "", nil, p.Ticket.ExpiresAtUnix, p.Now, p.Class, false)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +466,7 @@ func (pr *Provider) EstablishCaller(ctx context.Context, p lend.DirectAttemptPar
 		}
 	}()
 
-	iceRes, err := pr.runICENegotiation(iceCtx, signalingCtx, ctx, agent, fnet, stunEnabled, turnEnabled, true, p, remoteCandCh, sigErrCh, rec)
+	iceRes, err := pr.runICENegotiation(iceCtx, signalingCtx, ctx, agent, fnet, stunEnabled, turnEnabled, true, p, remoteCandCh, sigErrCh, rec, p.Signaling.SendCandidates)
 	if err != nil {
 		return failResult(err)
 	}
@@ -639,7 +646,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	}
 	start := time.Now()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now, p.Class)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, "host", p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.Ticket.ExpiresAtUnix, p.Now, p.Class, false)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +664,7 @@ func (pr *Provider) EstablishHost(ctx context.Context, p lend.DirectAttemptParam
 	if signalingCtx == nil {
 		signalingCtx = ctx
 	}
-	iceRes, err := pr.runICENegotiation(ctx, signalingCtx, ctx, agent, fnet, stunEnabled, turnEnabled, false, p, remoteCandCh, nil, rec)
+	iceRes, err := pr.runICENegotiation(ctx, signalingCtx, ctx, agent, fnet, stunEnabled, turnEnabled, false, p, remoteCandCh, nil, rec, p.Signaling.SendCandidates)
 	if err != nil {
 		return failResult(err)
 	}
@@ -877,6 +884,7 @@ func (pr *Provider) runICENegotiation(
 	remoteCandCh <-chan lend.PathCandidates,
 	sigErrCh <-chan error,
 	rec *attemptRecorder,
+	send func(context.Context, lend.PathCandidates) error,
 ) (*iceNegotiationResult, error) {
 	expectedIPv4Host, expectedIPv6Host, err := fnet.EligibleLocalIPCounts()
 	if err != nil {
@@ -1101,7 +1109,7 @@ func (pr *Provider) runICENegotiation(
 	sendCandidatesBounded := func(msg lend.PathCandidates) error {
 		wCtx, cancelW := context.WithTimeout(sigCtx, sendCandidatesWriteCap)
 		defer cancelW()
-		return p.Signaling.SendCandidates(wCtx, msg)
+		return send(wCtx, msg)
 	}
 
 	// Send Wave 1 immediately once host candidates settle, then Wave 2 (if STUN).

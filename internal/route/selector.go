@@ -65,13 +65,15 @@ type Status struct {
 	Reconnects, Switches int
 	// Reconnecting is set while the serving route is silent.
 	Reconnecting bool
+	// Met is set once the peer was heard on a route that carries packets.
+	Met bool
 }
 
 type lane struct {
 	queue   [][]byte
 	bytes   int
 	firstAt time.Duration // when the oldest queued packet came
-	signal  []byte
+	signals [][]byte
 
 	cancel  func() // of the dial under way
 	dial    uint64 // its number
@@ -114,11 +116,14 @@ type Selector struct {
 
 	reconnects, switches int
 	last                 Status
-	started              bool
+	started, met         bool
 	quietSince           time.Duration // start of the current silence
 }
 
 const viaNone = -1
+
+// maxSignals is how many signals may wait for the room socket.
+const maxSignals = 8
 
 // New returns a Selector without a route. Call Tick every 10 ms or so.
 func New(cfg Config) *Selector {
@@ -392,7 +397,7 @@ func (s *Selector) Close() {
 
 func (s *Selector) clearLane(c Class) {
 	ln := &s.lanes[c]
-	ln.queue, ln.bytes, ln.signal = nil, 0, nil
+	ln.queue, ln.bytes, ln.signals = nil, 0, nil
 	s.moved.Broadcast()
 }
 
@@ -842,7 +847,11 @@ func (s *Selector) SendSignal(msg []byte) bool {
 			continue
 		}
 		if p.slot.relay() {
-			s.lanes[Interactive].signal = append([]byte(nil), msg...)
+			ln := &s.lanes[Interactive]
+			if len(ln.signals) >= maxSignals {
+				continue
+			}
+			ln.signals = append(ln.signals, append([]byte(nil), msg...))
 			s.moved.Broadcast()
 		} else {
 			_ = p.link.Send(s.signalFrame(p, msg, now))
@@ -921,9 +930,9 @@ func (s *Selector) second(c Class, now time.Duration) int {
 // is nothing to say.
 func (s *Selector) message(c Class, now time.Duration) []byte {
 	p, ln := &s.probes[laneSlot(c)], &s.lanes[c]
-	if ln.signal != nil {
-		msg := ln.signal
-		ln.signal = nil
+	if len(ln.signals) > 0 {
+		msg := ln.signals[0]
+		ln.signals = ln.signals[1:]
 		return s.signalFrame(p, msg, now)
 	}
 	main := s.serving(p) && c == Interactive
@@ -1001,6 +1010,7 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 	// What still arrives on a replaced socket is delivered, but says nothing
 	// about the new one.
 	if p.link == l && p.take(h, now) {
+		s.met = s.met || !x.relay() || s.cfg.Mode != DirectOnly
 		switch h.typ {
 		case typePing:
 			if st, err := parsePing(body); err == nil {
@@ -1065,7 +1075,7 @@ func (s *Selector) hear(p *probe, st ping, now time.Duration) {
 }
 
 func (s *Selector) publish(now time.Duration) {
-	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches}
+	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches, Met: s.met && s.started}
 	switch {
 	case s.choice == Relay:
 		p := &s.probes[slotRelay]

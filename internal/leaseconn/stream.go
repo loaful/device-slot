@@ -1,0 +1,246 @@
+package leaseconn
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/route"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+const (
+	codeDone  quic.StreamErrorCode = 0
+	codeStale quic.StreamErrorCode = 1 // a picture group nobody needs any more
+	codeEnded quic.StreamErrorCode = 2 // the lease's access ended
+)
+
+// counters are the payload bytes of the lease, over all its streams.
+type counters struct{ tx, rx atomic.Uint64 }
+
+// stream is a native QUIC stream as a FenceGuard gates it.
+type stream struct {
+	*quic.Stream
+	n *counters
+}
+
+func (s *stream) Read(p []byte) (int, error) {
+	n, err := s.Stream.Read(p)
+	s.n.rx.Add(uint64(n))
+	return n, publicError(err)
+}
+
+func (s *stream) Write(p []byte) (int, error) {
+	n, err := s.Stream.Write(p)
+	s.n.tx.Add(uint64(n))
+	return n, publicError(err)
+}
+
+func (s *stream) CloseWrite() error { return s.Stream.Close() }
+
+// Close ends both directions; what was written still arrives. A Write blocked
+// on flow control is expired first: quic-go does not wake a writer when Close
+// queues the FIN.
+func (s *stream) Close() error {
+	_ = s.SetWriteDeadline(time.Unix(1, 0))
+	s.CancelRead(codeDone)
+	return s.Stream.Close()
+}
+
+// abort ends both directions and forgets what was written and not delivered.
+func (s *stream) abort() {
+	s.CancelRead(codeEnded)
+	s.CancelWrite(codeEnded)
+}
+
+// publicError strips the reason text a peer supplied from QUIC errors.
+func publicError(err error) error {
+	var app *quic.ApplicationError
+	if errors.As(err, &app) {
+		return &quic.ApplicationError{Remote: app.Remote, ErrorCode: app.ErrorCode}
+	}
+	var tr *quic.TransportError
+	if errors.As(err, &tr) && (tr.Remote || tr.ErrorMessage != "") {
+		return &quic.TransportError{Remote: tr.Remote, FrameType: tr.FrameType, ErrorCode: tr.ErrorCode}
+	}
+	return err
+}
+
+// guard gates raw and remembers it until it closes, so that CloseDataLane can
+// abort it.
+func (c *Conn) guard(raw abortable, opened bool) (*guarded, error) {
+	g := &guarded{FenceGuard: tunnel.NewFenceGuard(raw, c.guardConfig()), raw: raw, c: c, opened: opened}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dataClosed {
+		raw.abort()
+		return nil, io.EOF
+	}
+	c.streams[g] = struct{}{}
+	return g, nil
+}
+
+type abortable interface {
+	tunnel.GuardedRaw
+	abort()
+}
+
+type guarded struct {
+	*tunnel.FenceGuard
+	raw    abortable
+	c      *Conn
+	opened bool // by this side, and so counted
+	gone   atomic.Bool
+}
+
+func (g *guarded) Close() error {
+	if !g.gone.Swap(true) {
+		g.c.mu.Lock()
+		delete(g.c.streams, g)
+		g.c.mu.Unlock()
+		if g.opened {
+			g.c.open.Add(-1)
+		}
+	}
+	return g.FenceGuard.Close()
+}
+
+// OpenStream opens a bidirectional stream on the connection of class, waiting
+// up to openWait while the lease has no route. Nothing is sent before the
+// first Write, so an open travels with its first bytes.
+func (c *Conn) OpenStream(ctx context.Context, class route.Class) (tunnel.Stream, error) {
+	select {
+	case <-c.done:
+		return nil, io.EOF
+	default:
+	}
+	if c.open.Add(1) > maxStreams {
+		c.open.Add(-1)
+		return nil, envelope.New(envelope.CodeResourceLocked, "max concurrent streams (%d) reached on this lease", maxStreams)
+	}
+	ctx, cancel := context.WithTimeout(ctx, openWait)
+	defer cancel()
+	st, err := c.lanes[class].conn.Load().OpenStreamSync(ctx)
+	if err == nil {
+		var g *guarded
+		if g, err = c.guard(&stream{Stream: st, n: &c.bytes}, true); err == nil {
+			c.streamsOpened.Add(1)
+			return g, nil
+		}
+	}
+	c.open.Add(-1)
+	select {
+	case <-c.done:
+		return nil, io.EOF
+	default:
+	}
+	return nil, publicError(err)
+}
+
+// AcceptStream returns the next stream the peer opened, on any connection.
+func (c *Conn) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
+	select {
+	case st := <-c.accepted:
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.done:
+		return nil, io.EOF
+	}
+}
+
+func (c *Conn) acceptLoop(q *quic.Conn) {
+	for {
+		st, err := q.AcceptStream(context.Background())
+		if err != nil {
+			c.connEnded(err)
+			return
+		}
+		g, err := c.guard(&stream{Stream: st, n: &c.bytes}, false)
+		if err != nil {
+			continue
+		}
+		select {
+		case c.accepted <- g:
+		case <-c.done:
+			_ = g.Close()
+			return
+		}
+	}
+}
+
+// Group is one group of the picture: a keyframe and what follows it, on a
+// one-way stream of its own. Finish ends one that was written completely;
+// Close gives it up, on either side: what has not arrived is not sent again.
+type Group struct{ *guarded }
+
+// Finish ends a group whose every byte still matters.
+func (g *Group) Finish() error { return g.CloseWrite() }
+
+type groupRaw struct {
+	n *counters
+	w *quic.SendStream
+	r *quic.ReceiveStream
+}
+
+func (g *groupRaw) Write(p []byte) (int, error) {
+	n, err := g.w.Write(p)
+	g.n.tx.Add(uint64(n))
+	return n, publicError(err)
+}
+
+func (g *groupRaw) Read(p []byte) (int, error) {
+	n, err := g.r.Read(p)
+	g.n.rx.Add(uint64(n))
+	return n, publicError(err)
+}
+
+func (g *groupRaw) CloseWrite() error { return g.w.Close() }
+
+func (g *groupRaw) SetDeadline(t time.Time) error {
+	if g.w != nil {
+		return g.w.SetWriteDeadline(t)
+	}
+	return g.r.SetReadDeadline(t)
+}
+
+func (g *groupRaw) abort() {
+	if g.w != nil {
+		g.w.CancelWrite(codeStale) // nothing after Finish
+	} else {
+		g.r.CancelRead(codeStale)
+	}
+}
+
+func (g *groupRaw) Close() error { g.abort(); return nil }
+
+func (c *Conn) group(raw *groupRaw) (*Group, error) {
+	g, err := c.guard(raw, false)
+	if err != nil {
+		return nil, err
+	}
+	return &Group{g}, nil
+}
+
+// OpenGroup begins a group (Host).
+func (c *Conn) OpenGroup(ctx context.Context) (*Group, error) {
+	w, err := c.lanes[route.Picture].conn.Load().OpenUniStreamSync(ctx)
+	if err != nil {
+		return nil, publicError(err)
+	}
+	return c.group(&groupRaw{n: &c.bytes, w: w})
+}
+
+// AcceptGroup returns the next group that arrives (Caller).
+func (c *Conn) AcceptGroup(ctx context.Context) (*Group, error) {
+	r, err := c.lanes[route.Picture].conn.Load().AcceptUniStream(ctx)
+	if err != nil {
+		return nil, publicError(err)
+	}
+	return c.group(&groupRaw{n: &c.bytes, r: r})
+}
