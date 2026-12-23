@@ -16,12 +16,14 @@ import (
 //
 //	0      10ttccah  type, class, "I ask", "I have heard you ask"
 //	1..8   counter of the socket's frames in this direction
-//	9..24  HMAC-SHA256 over the slot, the header and, of a ping, the body
+//	9..24  HMAC-SHA256 over the slot, the header and the body
 //
 // The first byte stays in 0x80..0xbf, clear of STUN and TURN ChannelData
-// (RFC 7983). Nothing acts on an unauthenticated byte: a data frame's header
-// is authenticated here and its packets by QUIC; a signal is sealed with
-// AES-256-GCM. A room message holds several packets, each behind its length.
+// (RFC 7983). Nothing acts on an unauthenticated byte. That holds for the
+// packets of a data frame, too: QUIC cannot tell a forged one before its
+// handshake ends, and a route that spoils packets must not count as one that
+// works. A signal is sealed with AES-256-GCM besides. A room message holds
+// several packets, each behind its length.
 const (
 	frameBase byte = 0x80
 	frameMask byte = 0xc0
@@ -112,9 +114,9 @@ type header struct {
 	counter    uint64
 }
 
-// putHeader writes h for slot s into b[:headerBytes]; body is what the MAC
-// also covers.
-func (k *Keys) putHeader(b []byte, s slot, h header, body []byte) {
+// putHeader writes h for slot s into b[:headerBytes]. The rest of b is the
+// frame's body.
+func (k *Keys) putHeader(b []byte, s slot, h header) {
 	b[0] = frameBase | h.typ<<4 | byte(h.class)<<2
 	if h.ask {
 		b[0] |= flagAsk
@@ -124,7 +126,7 @@ func (k *Keys) putHeader(b []byte, s slot, h header, body []byte) {
 	}
 	binary.BigEndian.PutUint64(b[1:], h.counter)
 	var sum [sha256.Size]byte
-	k.sendMAC.sum(&sum, s, b[:counterEnd], body)
+	k.sendMAC.sum(&sum, s, b[:counterEnd], b[headerBytes:])
 	copy(b[counterEnd:headerBytes], sum[:])
 }
 
@@ -136,15 +138,11 @@ func (k *Keys) open(s slot, b []byte) (header, []byte, error) {
 	}
 	h := header{typ: b[0] >> 4 & 3, class: Class(b[0] >> 2 & 3), ask: b[0]&flagAsk != 0, heard: b[0]&flagHeard != 0, counter: binary.BigEndian.Uint64(b[1:])}
 	body := b[headerBytes:]
-	covered := body
-	if h.typ == typeData {
-		covered = nil
-	}
 	if h.class >= Classes || h.typ > typeSignal || s.relay() && laneSlot(h.class) != s {
 		return header{}, nil, errFrame
 	}
 	var sum [sha256.Size]byte
-	k.recvMAC.sum(&sum, s, b[:counterEnd], covered)
+	k.recvMAC.sum(&sum, s, b[:counterEnd], body)
 	if !hmac.Equal(sum[:headerBytes-counterEnd], b[counterEnd:headerBytes]) {
 		return header{}, nil, errFrame
 	}
