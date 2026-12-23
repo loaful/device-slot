@@ -90,9 +90,10 @@ type lane struct {
 type Selector struct {
 	cfg Config
 
-	mu     sync.Mutex
-	moved  *sync.Cond // a queue drained, a route changed, or the end
-	closed bool
+	mu       sync.Mutex
+	moved    *sync.Cond // a queue drained, a route changed, or the end
+	closed   bool
+	dataOver bool // EndData
 
 	probes [slots]probe
 	lanes  [Classes]lane
@@ -398,6 +399,17 @@ func (s *Selector) Close() {
 	s.mu.Unlock()
 	for _, l := range links {
 		_ = l.Close()
+	}
+}
+
+// EndData ends the traffic of the picture and the bulk connection for good.
+// What still waits for their sockets is dropped, not sent.
+func (s *Selector) EndData() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dataOver = true
+	for _, c := range []Class{Picture, Bulk} {
+		s.clearLane(c)
 	}
 }
 
@@ -904,6 +916,8 @@ func (s *Selector) SendSignal(msg []byte) bool {
 	return sent
 }
 
+func (s *Selector) over(c Class) bool { return s.dataOver && c != Interactive }
+
 // Send sends one QUIC packet of class c on the route that serves. In the room
 // it waits while the socket is behind. Without a route the packet is dropped:
 // QUIC sends it again.
@@ -913,7 +927,7 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 	}
 	s.mu.Lock()
 	v := s.via[c]
-	for v != viaNone && slot(v).relay() && s.lanes[c].bytes >= queueLimit && !s.closed {
+	for v != viaNone && slot(v).relay() && s.lanes[c].bytes >= queueLimit && !s.closed && !s.over(c) {
 		s.moved.Wait()
 		v = s.via[c]
 	}
@@ -921,7 +935,7 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 		s.mu.Unlock()
 		return ErrClosed
 	}
-	if v == viaNone {
+	if v == viaNone || s.over(c) {
 		s.mu.Unlock()
 		return nil
 	}

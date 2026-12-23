@@ -54,8 +54,9 @@ const (
 	pollEvery    = 100 * time.Millisecond
 	roundTimeout = 10 * time.Second
 	wantFor      = 15 * time.Second
-	roundAgain   = 15 * time.Second // after a round that found nothing,
-	roundSlowest = 60 * time.Second // twice as long each time, up to this
+	roundAgain   = 15 * time.Second       // after a round that found nothing,
+	roundSlowest = 60 * time.Second       // twice as long each time, up to this
+	roundApart   = 500 * time.Millisecond // between two the Host lets begin
 )
 
 var classes = [2]lend.PathClass{route.Direct: lend.ClassDirect, route.TURN: lend.ClassTURN}
@@ -70,15 +71,17 @@ type sideRound struct {
 	parts  [2][][]byte // of the peer's waves
 	given  int         // waves passed on, in order
 	over   bool
+	done   chan struct{}
 	acked  map[part]bool
 	ack    chan struct{} // closed at the next acknowledgement
 	waves  byte
 }
 
 type kindRounds struct {
-	last uint32 // highest round seen (Host) or begun (Caller)
-	cur  *sideRound
-	kick chan struct{} // Caller: begin a round now
+	last  uint32 // highest round seen (Host) or begun (Caller)
+	cur   *sideRound
+	begun time.Time
+	kick  chan struct{} // Caller: begin a round now
 }
 
 type rounds struct {
@@ -135,7 +138,7 @@ func (r *rounds) watch() {
 	defer t.Stop()
 	for {
 		select {
-		case <-r.c.ctx.Done():
+		case <-r.c.access.Done():
 			return
 		case <-t.C:
 		}
@@ -173,7 +176,7 @@ func (r *rounds) want(k route.Kind) {
 	r.mu.Lock()
 	before := r.kinds[k].last
 	r.mu.Unlock()
-	ctx, cancel := context.WithTimeout(r.c.ctx, wantFor)
+	ctx, cancel := context.WithTimeout(r.c.access, wantFor)
 	defer cancel()
 	for {
 		r.mu.Lock()
@@ -200,7 +203,7 @@ func (r *rounds) offerTURN() {
 	defer t.Stop()
 	for {
 		select {
-		case <-r.c.ctx.Done():
+		case <-r.c.access.Done():
 			return
 		case <-t.C:
 			if s := r.c.sel.Status().Serving; s == route.Relay || s == route.None {
@@ -220,7 +223,7 @@ func (r *rounds) drive(k route.Kind) {
 			timer = time.After(again)
 		}
 		select {
-		case <-r.c.ctx.Done():
+		case <-r.c.access.Done():
 			return
 		case <-r.kinds[k].kick:
 			again = roundAgain
@@ -258,20 +261,24 @@ func (r *rounds) stop(k route.Kind) {
 	}
 }
 
-// start runs round id of kind k in place of an older one.
-func (r *rounds) start(k route.Kind, id uint32) (done chan struct{}) {
-	ctx, cancel := context.WithTimeout(r.c.ctx, roundTimeout)
-	s := &sideRound{id: id, cancel: cancel, remote: make(chan lend.PathCandidates, 2), acked: map[part]bool{}, ack: make(chan struct{})}
+// start runs round id of kind k in place of an older one, once that has given
+// up its sockets.
+func (r *rounds) start(k route.Kind, id uint32) <-chan struct{} {
+	ctx, cancel := context.WithTimeout(r.c.access, roundTimeout)
+	s := &sideRound{id: id, cancel: cancel, remote: make(chan lend.PathCandidates, 2), acked: map[part]bool{}, ack: make(chan struct{}), done: make(chan struct{})}
 	r.mu.Lock()
-	if old := r.kinds[k].cur; old != nil {
+	old := r.kinds[k].cur
+	if old != nil {
 		old.cancel()
 	}
-	r.kinds[k].last, r.kinds[k].cur = id, s
+	r.kinds[k].last, r.kinds[k].cur, r.kinds[k].begun = id, s, time.Now()
 	r.mu.Unlock()
-	done = make(chan struct{})
 	r.wg.Go(func() {
-		defer close(done)
+		defer close(s.done)
 		defer cancel()
+		if old != nil {
+			<-old.done
+		}
 		u, _, err := r.c.cfg.Round(ctx, RoundRequest{
 			Class: classes[k], Remote: s.remote,
 			Send: func(sctx context.Context, w lend.PathCandidates) error { return r.send(ctx, k, s, w) },
@@ -283,7 +290,7 @@ func (r *rounds) start(k route.Kind, id uint32) (done chan struct{}) {
 		s.over = true
 		r.mu.Unlock()
 	})
-	return done
+	return s.done
 }
 
 // send repeats the parts of one wave until the peer has them all.
@@ -338,7 +345,7 @@ func signal(typ byte, k route.Kind, id uint32, p part, parts byte, body []byte) 
 func (r *rounds) read() {
 	for {
 		select {
-		case <-r.c.ctx.Done():
+		case <-r.c.access.Done():
 			return
 		case b := <-r.in:
 			r.handle(b)
@@ -370,6 +377,9 @@ func (r *rounds) handle(b []byte) {
 			break
 		}
 		if !r.c.cfg.Caller && id > kr.last {
+			if k == route.TURN && !r.c.cfg.TURN || time.Since(kr.begun) < roundApart {
+				break // no such server, or too soon: the Caller repeats it
+			}
 			r.mu.Unlock()
 			r.start(k, id)
 			r.mu.Lock()

@@ -96,6 +96,19 @@ func (c *Conn) checkHello(raw []byte, role byte) (tunnel.PathKind, error) {
 	return path, nil
 }
 
+// ownPath is this side's own name for the route the peer says serves. Without
+// such a route here, what arrived came through the room.
+func (c *Conn) ownPath(claimed tunnel.PathKind) tunnel.PathKind {
+	if claimed != tunnel.PathRelay {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if own := c.paths[udpKind(claimed)]; own != "" {
+			return own
+		}
+	}
+	return tunnel.PathRelay
+}
+
 // allowed reports whether the lease may be carried by path at all.
 func (c *Conn) allowed(path tunnel.PathKind) bool {
 	switch c.cfg.Mode {
@@ -147,18 +160,28 @@ func (c *Conn) commit(ctx context.Context) error {
 		return c.checkHello(b, peer)
 	}
 	if c.cfg.Caller {
-		if err := send(c.servingPath()); err != nil {
+		path := c.servingPath()
+		if err := send(path); err != nil {
 			return err
 		}
-		_, err := receive()
-		return err
+		confirmed, err := receive()
+		if err != nil {
+			return err
+		}
+		if confirmed != path {
+			return bindingFailed("path")
+		}
+		return c.permitted()
 	}
 	path, err := receive()
 	if err != nil {
 		return err
 	}
+	if err := c.permitted(); err != nil {
+		return err
+	}
 	if c.cfg.OnCommit != nil {
-		if err := c.cfg.OnCommit(path); err != nil {
+		if err := c.cfg.OnCommit(c.ownPath(path)); err != nil {
 			return err
 		}
 	}

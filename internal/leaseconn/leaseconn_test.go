@@ -629,7 +629,8 @@ func TestCommandWithoutARoute(t *testing.T) {
 	slow := make(chan error, 1)
 	go func() { slow <- say(open(), "slow") }()
 	<-received
-	time.Sleep(100 * time.Millisecond) // more than a round trip
+	unused := open()
+	time.Sleep(300 * time.Millisecond) // more than a round trip
 	running := open()
 	if err := say(running, "before"); err != nil {
 		t.Fatal(err)
@@ -639,12 +640,23 @@ func TestCommandWithoutARoute(t *testing.T) {
 	cut := time.Now()
 	early := make(chan error, 1)
 	go func() { early <- say(open(), "too early") }()
+	// Opened while the route worked, but the request itself came too late.
+	first := make(chan error, 1)
+	go func() { first <- say(unused, "too early") }()
 	time.Sleep(6 * time.Second)
 	waiting := make(chan error, 1)
 	go func() { waiting <- say(open(), "waits") }()
 	err := <-early
 	if d := time.Since(cut); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline || d < 14900*time.Millisecond || d > 16*time.Second {
 		t.Fatalf("the early command ended after %v with %v", d, err)
+	}
+	select {
+	case err := <-first:
+		if err == nil || envelope.As(err).Code != envelope.CodeSlotOffline {
+			t.Fatalf("the command on the unused stream: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the command on the unused stream still waits")
 	}
 	w.cut.Store(false)
 	if err := <-waiting; err != nil {

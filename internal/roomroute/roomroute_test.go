@@ -199,3 +199,19 @@ func TestAnotherSecretIsAnotherRoom(t *testing.T) {
 		}
 	}
 }
+
+// The role token must not travel in the clear, nor to a broker that a user
+// name or an odd host in the URL disguises.
+func TestRoomRefusesUnsafeBrokers(t *testing.T) {
+	for _, u := range []string{"http://broker.example/slot", "ws://192.0.2.1", "https://user:pass@broker.example", "ftp://broker.example", ""} {
+		if _, err := New(u, http.DefaultTransport, make([]byte, 32), true); err == nil {
+			t.Errorf("%q was taken", u)
+		}
+	}
+	for _, u := range []string{"https://broker.example/slot/", "wss://broker.example", "http://127.0.0.1:9/slot", "ws://localhost:9"} {
+		r, err := New(u, http.DefaultTransport, make([]byte, 32), true)
+		if err != nil || !strings.HasPrefix(r.endpoint, "ws") {
+			t.Errorf("%q: %v", u, err)
+		}
+	}
+}

@@ -116,16 +116,17 @@ type Conn struct {
 	lanes [route.Classes]*lane
 	ctl   *tunnel.FramedLane
 
-	ctx    context.Context // ends with the lease
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx       context.Context // ends with the lease
+	cancel    context.CancelFunc
+	access    context.Context // ends with the access to the device, before ctx
+	endAccess context.CancelFunc
+	wg        sync.WaitGroup
 
 	accepted      chan tunnel.Stream
 	open          atomic.Int64
 	streamsOpened atomic.Uint64
-	heard         atomic.Int64 // when a packet last arrived, in Unix nanoseconds
+	heard         [route.Classes]atomic.Int64 // when a packet last arrived, in Unix nanoseconds
 	bytes         counters
-	dataEnded     atomic.Bool
 
 	mu         sync.Mutex
 	dataClosed bool
@@ -178,6 +179,7 @@ func New(cfg Config) (*Conn, error) {
 		termAck:    make(chan tunnel.CloseCause, 1),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.access, c.endAccess = context.WithCancel(c.ctx)
 	c.rounds = newRounds(c)
 	c.status.Serving = route.None
 	rc := route.Config{
@@ -193,7 +195,7 @@ func New(cfg Config) (*Conn, error) {
 		Observe:     cfg.Observe,
 	}
 	for i := range c.lanes {
-		pc := newPacketConn(route.Class(i), c.sendPacket)
+		pc := newPacketConn(route.Class(i), func(k route.Class, b []byte) error { return c.sel.Send(k, b) })
 		c.lanes[i] = &lane{pc: pc, tr: &quic.Transport{Conn: pc}}
 	}
 	c.sel = route.New(rc)
@@ -201,16 +203,6 @@ func New(cfg Config) (*Conn, error) {
 	go c.clock()
 	go c.notify()
 	return c, nil
-}
-
-// sendPacket passes on a packet of connection k. Once the access has ended,
-// only the control stream still speaks: what the other two connections would
-// send again is a stream that must not arrive any more.
-func (c *Conn) sendPacket(k route.Class, b []byte) error {
-	if k != route.Interactive && c.dataEnded.Load() {
-		return nil
-	}
-	return c.sel.Send(k, b)
 }
 
 func wake(ch chan struct{}) {
@@ -224,7 +216,7 @@ func (c *Conn) deliverRoom(k route.Class, b []byte) { c.deliver(k, b, true) }
 func (c *Conn) deliverUDP(k route.Class, b []byte)  { c.deliver(k, b, false) }
 
 func (c *Conn) deliver(k route.Class, b []byte, room bool) {
-	c.heard.Store(time.Now().UnixNano())
+	c.heard[k].Store(time.Now().UnixNano())
 	c.lanes[k].pc.deliver(b, room)
 }
 
@@ -320,15 +312,16 @@ type UDP interface {
 
 // AddRoute installs a UDP route that both sides just found.
 func (c *Conn) AddRoute(r UDP) error {
+	if c.access.Err() != nil {
+		_ = r.Close()
+		return envelope.New(envelope.CodeSlotOffline, "the lease has ended")
+	}
 	path := r.Path()
 	if path == tunnel.PathRelay || !path.Valid() || !c.allowed(path) {
 		_ = r.Close()
 		return envelope.New(envelope.CodeGuardRefused, "route is not allowed on this lease")
 	}
-	kind := route.Direct
-	if path == tunnel.PathTurnUDP {
-		kind = route.TURN
-	}
+	kind := udpKind(path)
 	c.mu.Lock()
 	c.paths[kind] = path
 	c.mu.Unlock()
@@ -348,6 +341,13 @@ func (c *Conn) AddRoute(r UDP) error {
 		}
 	}()
 	return nil
+}
+
+func udpKind(path tunnel.PathKind) route.Kind {
+	if path == tunnel.PathTurnUDP {
+		return route.TURN
+	}
+	return route.Direct
 }
 
 func (c *Conn) quicConfig(k route.Class) *quic.Config {
@@ -372,7 +372,10 @@ func (c *Conn) Handshake(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(c.ctx, cancel)()
-	err := c.connect(ctx)
+	err := c.permitted()
+	if err == nil {
+		err = c.connect(ctx)
+	}
 	if err == nil {
 		err = c.commit(ctx)
 	}
@@ -381,12 +384,24 @@ func (c *Conn) Handshake(ctx context.Context) error {
 		return err
 	}
 	for i := range c.lanes {
-		q := c.lanes[i].conn.Load()
-		c.run(func() { c.acceptLoop(q) })
+		c.run(func() { c.acceptLoop(route.Class(i)) })
 	}
 	c.run(c.ctlLoop)
 	c.run(c.alive)
 	c.rounds.begin()
+	return nil
+}
+
+// permitted reports why this side may no longer make or confirm the lease.
+func (c *Conn) permitted() error {
+	if c.cfg.CheckFence != nil {
+		if err := c.cfg.CheckFence(c.cfg.Ticket.LeaseID, c.cfg.Ticket.Fence); err != nil {
+			return err
+		}
+	}
+	if c.cfg.CheckDeadline != nil {
+		return c.cfg.CheckDeadline()
+	}
 	return nil
 }
 
@@ -525,7 +540,11 @@ func (c *Conn) connEnded(err error) {
 // CloseDataLane aborts every stream but the control stream, and refuses new
 // ones. It never waits for the peer.
 func (c *Conn) CloseDataLane() error {
-	c.dataEnded.Store(true)
+	// Only the control stream still speaks: what the other two connections
+	// would send again is a stream that must not arrive any more. Nor does
+	// the lease look for new routes.
+	c.endAccess()
+	c.sel.EndData()
 	c.mu.Lock()
 	c.dataClosed = true
 	streams := make([]*guarded, 0, len(c.streams))

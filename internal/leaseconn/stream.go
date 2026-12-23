@@ -73,8 +73,8 @@ func publicError(err error) error {
 
 // guard gates raw and remembers it until it closes, so that CloseDataLane can
 // abort it.
-func (c *Conn) guard(raw abortable, opened bool) (*guarded, error) {
-	g := &guarded{FenceGuard: tunnel.NewFenceGuard(raw, c.guardConfig()), raw: raw, c: c, opened: opened, since: time.Now()}
+func (c *Conn) guard(raw abortable, class route.Class, opened bool) (*guarded, error) {
+	g := &guarded{FenceGuard: tunnel.NewFenceGuard(raw, c.guardConfig()), raw: raw, c: c, class: class, opened: opened}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.dataClosed {
@@ -94,10 +94,11 @@ type guarded struct {
 	*tunnel.FenceGuard
 	raw      abortable
 	c        *Conn
-	opened   bool // by this side, and so counted
-	since    time.Time
-	answered atomic.Bool // the peer sent something
-	unrouted atomic.Bool // given up by giveUpUnrouted
+	class    route.Class
+	opened   bool         // by this side, and so counted
+	asked    atomic.Int64 // when it first wrote, in Unix nanoseconds, or 0
+	answered atomic.Bool  // the peer sent something
+	unrouted atomic.Bool  // given up by giveUpUnrouted
 	gone     atomic.Bool
 }
 
@@ -110,6 +111,9 @@ func (g *guarded) Read(p []byte) (int, error) {
 }
 
 func (g *guarded) Write(p []byte) (int, error) {
+	if g.asked.Load() == 0 {
+		g.asked.CompareAndSwap(0, time.Now().UnixNano())
+	}
 	n, err := g.FenceGuard.Write(p)
 	return n, g.why(err)
 }
@@ -121,20 +125,21 @@ func (g *guarded) why(err error) error {
 	return err
 }
 
-// giveUpUnrouted ends what was opened while no route worked and got no answer
-// within openWait: a command waits that long and no longer. When packets still
-// arrived a round trip after an open, the peer may have the request and be
-// running it, so that one outlives the outage, like everything the peer has
-// answered.
+// giveUpUnrouted ends what was asked while no route worked and got no answer
+// within openWait: a command waits that long and no longer. When packets of
+// its connection still arrived a round trip after a stream first wrote, the
+// peer may have the request and be running it, so that one outlives the
+// outage, like everything the peer has answered.
 func (c *Conn) giveUpUnrouted() {
 	if c.sel.Unheard() < openWait {
 		return
 	}
-	known := time.Unix(0, c.heard.Load()).Add(-c.sel.RTT())
+	now, rtt := time.Now().UnixNano(), int64(c.sel.RTT())
 	c.mu.Lock()
 	var late []*guarded
 	for g := range c.streams {
-		if g.opened && !g.answered.Load() && time.Since(g.since) > openWait && g.since.After(known) {
+		asked := g.asked.Load()
+		if g.opened && !g.answered.Load() && asked != 0 && now-asked > int64(openWait) && asked > c.heard[g.class].Load()-rtt {
 			late = append(late, g)
 		}
 	}
@@ -177,7 +182,7 @@ func (c *Conn) OpenStream(ctx context.Context, class route.Class) (tunnel.Stream
 	st, err := c.lanes[class].conn.Load().OpenStreamSync(ctx)
 	if err == nil {
 		var g *guarded
-		if g, err = c.guard(&stream{Stream: st, n: &c.bytes}, true); err == nil {
+		if g, err = c.guard(&stream{Stream: st, n: &c.bytes}, class, true); err == nil {
 			c.streamsOpened.Add(1)
 			return g, nil
 		}
@@ -203,14 +208,15 @@ func (c *Conn) AcceptStream(ctx context.Context) (tunnel.Stream, error) {
 	}
 }
 
-func (c *Conn) acceptLoop(q *quic.Conn) {
+func (c *Conn) acceptLoop(class route.Class) {
+	q := c.lanes[class].conn.Load()
 	for {
 		st, err := q.AcceptStream(context.Background())
 		if err != nil {
 			c.connEnded(err)
 			return
 		}
-		g, err := c.guard(&stream{Stream: st, n: &c.bytes}, false)
+		g, err := c.guard(&stream{Stream: st, n: &c.bytes}, class, false)
 		if err != nil {
 			continue
 		}
@@ -289,7 +295,7 @@ func (g *groupRaw) Close() error {
 }
 
 func (c *Conn) group(raw *groupRaw) (*Group, error) {
-	g, err := c.guard(raw, false)
+	g, err := c.guard(raw, route.Picture, false)
 	if err != nil {
 		return nil, err
 	}

@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/route"
-	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
@@ -41,8 +39,11 @@ type Room struct {
 // secret, and nothing is registered with it beforehand. transport makes the
 // connections; it must not prepare any that nobody asked for.
 func New(broker string, transport http.RoundTripper, secret []byte, caller bool) (*Room, error) {
-	base, err := tunnel.NormalizeWSBaseURL(broker)
+	base, err := relayproto.NormalizeBrokerURL(broker)
 	if err != nil {
+		return nil, err
+	}
+	if base, err = relayproto.NormalizeWSURL(base); err != nil {
 		return nil, err
 	}
 	if len(secret) < 32 {
@@ -65,7 +66,7 @@ func New(broker string, transport http.RoundTripper, secret []byte, caller bool)
 	q := url.Values{"name": {relayproto.RoomName(callerHash, hostHash)}, "role": {role}}
 	return &Room{
 		client:   &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		endpoint: strings.TrimRight(base.String(), "/") + "/v1/room?" + q.Encode(),
+		endpoint: base + "/v1/room?" + q.Encode(),
 		header: http.Header{
 			"Authorization":           {"Bearer " + hex.EncodeToString(own[:])},
 			relayproto.RoomPeerHeader: {hex.EncodeToString(peer[:])},
