@@ -1,27 +1,27 @@
 {
-  "recorded_at": "2026-12-23T14:01:11Z",
-  "commit": "10f733f38dc9967ccbf1a0f4c7bdd9957a877532",
+  "recorded_at": "2026-12-23T16:26:18Z",
+  "commit": "fcfb5a899f281cce010b6ba9c83f07666c566092",
   "rows": [
     {
       "id": "1",
       "side": "caller",
       "case": "direct, new address",
       "runs": 5,
-      "picture_ms_max": 1135,
-      "input_ms_max": 1529,
+      "picture_ms_max": 1129,
+      "input_ms_max": 1523,
       "picture_ms": [
-        1119,
-        1085,
-        1117,
-        1134,
-        1135
+        1082,
+        1124,
+        1129,
+        1113,
+        1112
       ],
       "input_ms": [
-        1529,
-        1518,
-        1518,
-        1526,
-        1521
+        1515,
+        1503,
+        1128,
+        1523,
+        1496
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -35,21 +35,21 @@
       "side": "host",
       "case": "direct, new address",
       "runs": 5,
-      "picture_ms_max": 1280,
-      "input_ms_max": 1328,
+      "picture_ms_max": 1306,
+      "input_ms_max": 1330,
       "picture_ms": [
-        899,
-        900,
-        1125,
-        1280,
-        1124
+        1271,
+        901,
+        1306,
+        1276,
+        1277
       ],
       "input_ms": [
-        1310,
-        1328,
+        1312,
         1324,
-        1317,
-        1328
+        1330,
+        1307,
+        1326
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -63,21 +63,21 @@
       "side": "caller",
       "case": "direct, no address for 4 s",
       "runs": 5,
-      "picture_ms_max": 5144,
+      "picture_ms_max": 5161,
       "input_ms_max": 5098,
       "picture_ms": [
-        5131,
-        5142,
-        5144,
-        5136,
-        5127
+        5143,
+        5161,
+        5150,
+        5122,
+        5156
       ],
       "input_ms": [
-        5090,
-        5093,
+        5096,
         5098,
-        5083,
-        5083
+        5093,
+        5096,
+        5087
       ],
       "commands": 180,
       "broken_streams": 0,
@@ -91,21 +91,21 @@
       "side": "host",
       "case": "direct, no address for 4 s",
       "runs": 5,
-      "picture_ms_max": 4897,
-      "input_ms_max": 5297,
+      "picture_ms_max": 4892,
+      "input_ms_max": 5280,
       "picture_ms": [
-        4865,
-        4897,
-        4881,
-        4891,
-        4869
+        4842,
+        4841,
+        4892,
+        4862,
+        4856
       ],
       "input_ms": [
-        5276,
+        5265,
+        5263,
         5277,
-        5273,
-        5297,
-        5272
+        5280,
+        5270
       ],
       "commands": 180,
       "broken_streams": 0,
@@ -119,21 +119,21 @@
       "side": "caller",
       "case": "relay only, new address",
       "runs": 5,
-      "picture_ms_max": 1533,
+      "picture_ms_max": 1549,
       "input_ms_max": 1531,
       "picture_ms": [
-        1473,
-        1470,
-        1533,
-        1475,
-        1480
+        1502,
+        1515,
+        1549,
+        1478,
+        1522
       ],
       "input_ms": [
         1531,
-        1518,
-        1525,
-        1514,
-        1527
+        1526,
+        1530,
+        1531,
+        1484
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -147,21 +147,21 @@
       "side": "host",
       "case": "relay only, new address",
       "runs": 5,
-      "picture_ms_max": 1291,
-      "input_ms_max": 1332,
+      "picture_ms_max": 1346,
+      "input_ms_max": 1333,
       "picture_ms": [
-        1282,
-        1291,
-        1270,
-        1280,
-        1279
+        1286,
+        1339,
+        1276,
+        1287,
+        1346
       ],
       "input_ms": [
-        1318,
-        1330,
-        1311,
+        1333,
         1324,
-        1332
+        1330,
+        1331,
+        1316
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -175,21 +175,21 @@
       "side": "caller",
       "case": "auto on the relay, new address",
       "runs": 5,
-      "picture_ms_max": 1000,
-      "input_ms_max": 1082,
+      "picture_ms_max": 995,
+      "input_ms_max": 1075,
       "picture_ms": [
-        929,
-        929,
-        994,
-        1000,
+        995,
+        964,
+        992,
+        962,
         929
       ],
       "input_ms": [
-        1078,
-        1063,
-        1069,
-        1082,
-        1077
+        1053,
+        1062,
+        1061,
+        1055,
+        1075
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -203,20 +203,20 @@
       "side": "host",
       "case": "auto on the relay, new address",
       "runs": 5,
-      "picture_ms_max": 833,
-      "input_ms_max": 783,
+      "picture_ms_max": 845,
+      "input_ms_max": 787,
       "picture_ms": [
-        799,
-        814,
-        775,
-        833,
-        815
+        784,
+        795,
+        845,
+        829,
+        812
       ],
       "input_ms": [
-        775,
-        774,
-        766,
-        775,
+        778,
+        787,
+        745,
+        780,
         783
       ],
       "commands": 100,
@@ -231,21 +231,21 @@
       "side": "caller",
       "case": "direct, new address, UDP blocked",
       "runs": 5,
-      "picture_ms_max": 1113,
-      "input_ms_max": 1528,
+      "picture_ms_max": 1111,
+      "input_ms_max": 1520,
       "picture_ms": [
-        1092,
-        1078,
-        1098,
-        1113,
-        1094
+        1082,
+        1088,
+        1083,
+        1100,
+        1111
       ],
       "input_ms": [
-        1501,
-        1495,
         1502,
-        1511,
-        1528
+        1520,
+        1520,
+        1499,
+        1505
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -259,21 +259,21 @@
       "side": "host",
       "case": "direct, new address, UDP blocked",
       "runs": 5,
-      "picture_ms_max": 1127,
-      "input_ms_max": 1311,
+      "picture_ms_max": 1278,
+      "input_ms_max": 1326,
       "picture_ms": [
-        1054,
-        1092,
-        1090,
-        1127,
-        1091
+        1124,
+        1125,
+        1278,
+        899,
+        1277
       ],
       "input_ms": [
-        1292,
-        1287,
-        1311,
-        1306,
-        1308
+        1315,
+        1320,
+        1314,
+        1312,
+        1326
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -287,21 +287,21 @@
       "side": "caller",
       "case": "direct, UDP silently blocked",
       "runs": 5,
-      "picture_ms_max": 1147,
-      "input_ms_max": 1326,
+      "picture_ms_max": 1124,
+      "input_ms_max": 1323,
       "picture_ms": [
-        1118,
-        564,
-        1098,
-        562,
-        1147
+        1093,
+        1119,
+        931,
+        1124,
+        564
       ],
       "input_ms": [
-        1318,
-        1116,
-        1319,
-        1115,
-        1326
+        1323,
+        1316,
+        1112,
+        1317,
+        1119
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -315,21 +315,21 @@
       "side": "host",
       "case": "direct, UDP silently blocked",
       "runs": 5,
-      "picture_ms_max": 1170,
+      "picture_ms_max": 1143,
       "input_ms_max": 1323,
       "picture_ms": [
-        1086,
-        1111,
-        1170,
-        1125,
-        1115
+        1091,
+        1143,
+        1109,
+        1132,
+        1088
       ],
       "input_ms": [
-        1103,
         1323,
-        1104,
-        1321,
-        1296
+        1111,
+        1304,
+        1115,
+        1318
       ],
       "commands": 100,
       "broken_streams": 0,
@@ -343,21 +343,21 @@
       "side": "caller",
       "case": "relay cut for 5 s",
       "runs": 5,
-      "picture_ms_max": 6261,
-      "input_ms_max": 6172,
+      "picture_ms_max": 6248,
+      "input_ms_max": 6157,
       "picture_ms": [
-        6228,
-        6194,
-        6179,
-        6238,
-        6261
+        6248,
+        6235,
+        6247,
+        6199,
+        6246
       ],
       "input_ms": [
         6156,
-        6143,
-        6155,
-        6155,
-        6172
+        6145,
+        6157,
+        6148,
+        6153
       ],
       "commands": 180,
       "broken_streams": 0,
@@ -371,21 +371,21 @@
       "side": "host",
       "case": "relay cut for 5 s",
       "runs": 5,
-      "picture_ms_max": 5928,
-      "input_ms_max": 5856,
+      "picture_ms_max": 5918,
+      "input_ms_max": 5857,
       "picture_ms": [
-        5915,
-        5928,
+        5918,
+        5911,
         5904,
-        5878,
-        5923
+        5870,
+        5908
       ],
       "input_ms": [
-        5840,
+        5853,
         5851,
-        5856,
-        5834,
-        5840
+        5828,
+        5850,
+        5857
       ],
       "commands": 180,
       "broken_streams": 0,
@@ -399,21 +399,21 @@
       "side": "caller",
       "case": "relay cut for 60 s",
       "runs": 5,
-      "picture_ms_max": 61326,
-      "input_ms_max": 60785,
+      "picture_ms_max": 61315,
+      "input_ms_max": 60792,
       "picture_ms": [
-        61326,
+        61315,
+        61283,
+        61276,
         61294,
-        61256,
-        61203,
-        61270
+        61276
       ],
       "input_ms": [
-        60783,
-        60782,
-        60785,
-        60783,
-        60774
+        60787,
+        60792,
+        60775,
+        60791,
+        60777
       ],
       "commands": 160,
       "broken_streams": 0,
@@ -427,21 +427,21 @@
       "side": "host",
       "case": "relay cut for 60 s",
       "runs": 5,
-      "picture_ms_max": 61016,
-      "input_ms_max": 61161,
+      "picture_ms_max": 61013,
+      "input_ms_max": 61176,
       "picture_ms": [
-        60939,
-        60920,
-        60957,
-        60980,
-        61016
+        61013,
+        60903,
+        60904,
+        61008,
+        60935
       ],
       "input_ms": [
-        60842,
-        60848,
-        61161,
-        60852,
-        60836
+        61130,
+        61152,
+        61176,
+        61175,
+        60840
       ],
       "commands": 160,
       "broken_streams": 0,
@@ -455,21 +455,21 @@
       "side": "caller",
       "case": "upgrade from the relay to direct",
       "runs": 5,
-      "picture_ms_max": 46,
-      "input_ms_max": 73,
+      "picture_ms_max": 48,
+      "input_ms_max": 68,
       "picture_ms": [
         39,
-        46,
-        46,
-        43,
-        43
+        48,
+        48,
+        42,
+        42
       ],
       "input_ms": [
+        63,
         60,
+        68,
         59,
-        73,
-        60,
-        57
+        60
       ],
       "commands": 500,
       "broken_streams": 0,
@@ -484,20 +484,20 @@
       "case": "upgrade from the relay to direct",
       "runs": 5,
       "picture_ms_max": 49,
-      "input_ms_max": 82,
+      "input_ms_max": 62,
       "picture_ms": [
+        43,
         49,
         39,
-        44,
-        38,
-        49
+        49,
+        42
       ],
       "input_ms": [
-        82,
-        62,
-        62,
-        70,
-        63
+        58,
+        58,
+        60,
+        61,
+        62
       ],
       "commands": 500,
       "broken_streams": 0,
@@ -511,21 +511,21 @@
       "side": "caller",
       "case": "direct silent for 0.5 s",
       "runs": 5,
-      "picture_ms_max": 585,
-      "input_ms_max": 557,
+      "picture_ms_max": 535,
+      "input_ms_max": 559,
       "picture_ms": [
-        535,
+        527,
         427,
-        585,
-        367,
-        527
+        529,
+        426,
+        535
       ],
       "input_ms": [
+        559,
         556,
-        556,
-        551,
-        557,
-        556
+        552,
+        554,
+        557
       ],
       "commands": 60,
       "broken_streams": 0,
@@ -539,21 +539,21 @@
       "side": "host",
       "case": "direct silent for 0.5 s",
       "runs": 5,
-      "picture_ms_max": 587,
-      "input_ms_max": 559,
+      "picture_ms_max": 584,
+      "input_ms_max": 556,
       "picture_ms": [
-        587,
-        534,
-        526,
+        584,
+        531,
+        583,
         532,
-        531
+        530
       ],
       "input_ms": [
-        554,
-        553,
-        559,
         556,
-        556
+        553,
+        555,
+        542,
+        553
       ],
       "commands": 60,
       "broken_streams": 0,
@@ -567,21 +567,21 @@
       "side": "caller",
       "case": "direct silent for 1 s",
       "runs": 5,
-      "picture_ms_max": 1109,
-      "input_ms_max": 1055,
+      "picture_ms_max": 1130,
+      "input_ms_max": 1048,
       "picture_ms": [
-        1106,
+        1130,
         564,
-        1109,
+        1122,
         564,
-        1078
+        1093
       ],
       "input_ms": [
-        1055,
-        1042,
-        1055,
-        1042,
-        1054
+        1026,
+        1039,
+        1045,
+        1047,
+        1048
       ],
       "commands": 80,
       "broken_streams": 0,
@@ -595,20 +595,20 @@
       "side": "host",
       "case": "direct silent for 1 s",
       "runs": 5,
-      "picture_ms_max": 1123,
-      "input_ms_max": 1056,
+      "picture_ms_max": 1152,
+      "input_ms_max": 1049,
       "picture_ms": [
         1121,
-        1114,
-        1102,
-        1116,
-        1123
+        1145,
+        1136,
+        1121,
+        1152
       ],
       "input_ms": [
-        1054,
-        1051,
-        1056,
-        1052,
+        1049,
+        1049,
+        1046,
+        1029,
         1043
       ],
       "commands": 80,
@@ -623,21 +623,21 @@
       "side": "caller",
       "case": "direct silent for 2 s",
       "runs": 5,
-      "picture_ms_max": 1117,
-      "input_ms_max": 1319,
+      "picture_ms_max": 1150,
+      "input_ms_max": 1303,
       "picture_ms": [
-        1117,
+        1106,
         564,
-        1094,
-        932,
-        1096
+        1150,
+        564,
+        1100
       ],
       "input_ms": [
-        1317,
-        1119,
+        1303,
+        1097,
         1296,
-        1123,
-        1319
+        1117,
+        1294
       ],
       "commands": 120,
       "broken_streams": 0,
@@ -651,21 +651,21 @@
       "side": "host",
       "case": "direct silent for 2 s",
       "runs": 5,
-      "picture_ms_max": 1141,
-      "input_ms_max": 1323,
+      "picture_ms_max": 1142,
+      "input_ms_max": 1305,
       "picture_ms": [
-        1105,
-        1092,
-        1086,
-        1141,
-        1127
+        1097,
+        1131,
+        1142,
+        1117,
+        1130
       ],
       "input_ms": [
-        1318,
-        1303,
-        1323,
-        1124,
-        1097
+        1284,
+        1088,
+        1294,
+        1094,
+        1305
       ],
       "commands": 120,
       "broken_streams": 0,
@@ -679,21 +679,21 @@
       "side": "caller",
       "case": "direct loses 10%",
       "runs": 5,
-      "picture_ms_max": 139,
-      "input_ms_max": 126,
+      "picture_ms_max": 135,
+      "input_ms_max": 138,
       "picture_ms": [
-        128,
-        133,
-        139,
-        106,
-        115
+        131,
+        132,
+        109,
+        135,
+        109
       ],
       "input_ms": [
-        117,
-        125,
-        126,
+        111,
         108,
-        109
+        134,
+        127,
+        138
       ],
       "commands": 600,
       "broken_streams": 0,
@@ -707,49 +707,49 @@
       "side": "host",
       "case": "direct loses 10%",
       "runs": 5,
-      "picture_ms_max": 169,
-      "input_ms_max": 149,
+      "picture_ms_max": 156,
+      "input_ms_max": 133,
       "picture_ms": [
-        140,
-        107,
-        106,
-        169,
-        149
-      ],
-      "input_ms": [
-        149,
-        116,
-        107,
-        107,
-        108
-      ],
-      "commands": 600,
-      "broken_streams": 0,
-      "hash_errors": 0,
-      "late_command_failures": 0,
-      "repeated_input": 0,
-      "refused_input": 0
-    },
-    {
-      "id": "14b",
-      "side": "caller",
-      "case": "direct loses 20%",
-      "runs": 5,
-      "picture_ms_max": 193,
-      "input_ms_max": 187,
-      "picture_ms": [
-        193,
-        193,
-        137,
-        175,
-        184
-      ],
-      "input_ms": [
         156,
-        153,
-        157,
-        158,
-        187
+        110,
+        124,
+        134,
+        107
+      ],
+      "input_ms": [
+        108,
+        133,
+        116,
+        124,
+        130
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14b",
+      "side": "caller",
+      "case": "direct loses 20%",
+      "runs": 5,
+      "picture_ms_max": 199,
+      "input_ms_max": 164,
+      "picture_ms": [
+        143,
+        199,
+        192,
+        174,
+        167
+      ],
+      "input_ms": [
+        152,
+        140,
+        164,
+        150,
+        152
       ],
       "commands": 600,
       "broken_streams": 0,
@@ -763,21 +763,21 @@
       "side": "host",
       "case": "direct loses 20%",
       "runs": 5,
-      "picture_ms_max": 238,
-      "input_ms_max": 178,
+      "picture_ms_max": 200,
+      "input_ms_max": 243,
       "picture_ms": [
-        238,
-        177,
-        184,
-        158,
-        186
+        200,
+        181,
+        185,
+        185,
+        200
       ],
       "input_ms": [
         137,
-        160,
-        158,
-        143,
-        178
+        243,
+        181,
+        201,
+        125
       ],
       "commands": 600,
       "broken_streams": 0,
@@ -791,21 +791,21 @@
       "side": "caller",
       "case": "direct loses 30%",
       "runs": 5,
-      "picture_ms_max": 339,
-      "input_ms_max": 444,
+      "picture_ms_max": 315,
+      "input_ms_max": 442,
       "picture_ms": [
-        339,
-        259,
-        335,
-        234,
-        265
+        261,
+        315,
+        264,
+        222,
+        301
       ],
       "input_ms": [
-        444,
-        414,
-        433,
+        247,
         442,
-        442
+        242,
+        442,
+        247
       ],
       "commands": 600,
       "broken_streams": 0,
@@ -819,21 +819,21 @@
       "side": "host",
       "case": "direct loses 30%",
       "runs": 5,
-      "picture_ms_max": 321,
-      "input_ms_max": 451,
+      "picture_ms_max": 372,
+      "input_ms_max": 489,
       "picture_ms": [
-        245,
-        231,
-        321,
-        226,
-        284
+        306,
+        372,
+        210,
+        310,
+        244
       ],
       "input_ms": [
-        415,
-        445,
-        451,
-        432,
-        409
+        489,
+        250,
+        438,
+        449,
+        277
       ],
       "commands": 600,
       "broken_streams": 0,
@@ -849,20 +849,20 @@
       "high_motion": true,
       "runs": 5,
       "picture_ms_max": 1124,
-      "input_ms_max": 1562,
+      "input_ms_max": 1559,
       "picture_ms": [
-        1114,
         1124,
-        1091,
-        1118,
-        1093
+        1115,
+        1114,
+        1113,
+        1094
       ],
       "input_ms": [
-        1561,
-        1552,
-        1562,
-        1552,
-        1548
+        1555,
+        1555,
+        1557,
+        1559,
+        1553
       ],
       "commands": 120,
       "broken_streams": 0,
@@ -877,21 +877,21 @@
       "case": "row 5 with high motion",
       "high_motion": true,
       "runs": 5,
-      "picture_ms_max": 1007,
-      "input_ms_max": 1457,
+      "picture_ms_max": 1016,
+      "input_ms_max": 1453,
       "picture_ms": [
-        1004,
-        1001,
-        996,
+        975,
+        1016,
         1007,
-        990
+        996,
+        996
       ],
       "input_ms": [
-        1454,
         1451,
-        1457,
-        1457,
-        1451
+        1453,
+        1451,
+        1450,
+        1453
       ],
       "commands": 120,
       "broken_streams": 0,
@@ -906,21 +906,21 @@
       "case": "row 6 with high motion",
       "high_motion": true,
       "runs": 5,
-      "picture_ms_max": 1123,
-      "input_ms_max": 1551,
+      "picture_ms_max": 1110,
+      "input_ms_max": 1553,
       "picture_ms": [
-        1120,
-        761,
-        1122,
-        786,
-        1123
+        1110,
+        1101,
+        832,
+        764,
+        1103
       ],
       "input_ms": [
-        1551,
-        1115,
-        1551,
-        1111,
-        1548
+        1553,
+        1553,
+        1117,
+        1116,
+        1550
       ],
       "commands": 120,
       "broken_streams": 0,
@@ -935,21 +935,21 @@
       "case": "row 6 with high motion",
       "high_motion": true,
       "runs": 5,
-      "picture_ms_max": 1131,
-      "input_ms_max": 1549,
+      "picture_ms_max": 1125,
+      "input_ms_max": 1552,
       "picture_ms": [
-        1094,
-        1124,
-        1131,
-        1107,
-        1122
+        1085,
+        1125,
+        1079,
+        1123,
+        1103
       ],
       "input_ms": [
-        1106,
-        1546,
-        1095,
-        1549,
-        1546
+        1114,
+        1550,
+        1548,
+        1116,
+        1552
       ],
       "commands": 120,
       "broken_streams": 0,
@@ -964,18 +964,18 @@
       "case": "row 12b with high motion",
       "high_motion": true,
       "runs": 5,
-      "picture_ms_max": 1223,
-      "input_ms_max": 1101,
+      "picture_ms_max": 1120,
+      "input_ms_max": 1102,
       "picture_ms": [
-        792,
-        1223,
-        1126,
-        754,
-        1101
+        1104,
+        816,
+        1098,
+        789,
+        1120
       ],
       "input_ms": [
+        1102,
         1056,
-        1084,
         1101,
         1056,
         1101
@@ -985,7 +985,7 @@
       "hash_errors": 0,
       "late_command_failures": 0,
       "repeated_input": 0,
-      "refused_input": 180
+      "refused_input": 186
     },
     {
       "id": "12h",
@@ -993,52 +993,52 @@
       "case": "row 12b with high motion",
       "high_motion": true,
       "runs": 5,
-      "picture_ms_max": 1179,
-      "input_ms_max": 1101,
+      "picture_ms_max": 1134,
+      "input_ms_max": 1115,
       "picture_ms": [
-        1119,
-        1108,
-        1100,
-        1179,
-        1134
+        1129,
+        1093,
+        1093,
+        1134,
+        1089
       ],
       "input_ms": [
-        1101,
+        1115,
+        1054,
         1100,
-        1101,
-        1035,
-        1036
+        1057,
+        1101
       ],
       "commands": 120,
       "broken_streams": 0,
       "hash_errors": 0,
       "late_command_failures": 0,
       "repeated_input": 0,
-      "refused_input": 150
+      "refused_input": 152
     }
   ],
   "cold": {
-    "samples_while_direct": 3285,
+    "samples_while_direct": 3284,
     "relay_sockets_while_direct": 0,
     "relay_episodes_s": [
       8,
-      3,
-      14
+      14,
+      3
     ],
     "closed_after_direct_back_ms": [
-      1086,
+      1080,
       1075,
-      1088
+      1083
     ],
-    "closed_after_direct_back_ms_max": 1088,
+    "closed_after_direct_back_ms_max": 1084,
     "stalls_ms": [
       500,
       1000,
-      2000,
       500,
       1000,
       2000,
       500,
+      2000,
       1000,
       2000
     ],
@@ -1081,12 +1081,12 @@
     {
       "bytes_per_s": 400000,
       "stalls": false,
-      "goodput_share": 0.9338554317918163,
-      "wire_ratio": 1.0705779226202714,
-      "input_median_idle_ms": 404,
-      "input_median_busy_ms": 419,
-      "input_median_added_ms": 15,
-      "input_p95_added_ms": 16,
+      "goodput_share": 0.9338445490069026,
+      "wire_ratio": 1.0706485949064557,
+      "input_median_idle_ms": 401,
+      "input_median_busy_ms": 418,
+      "input_median_added_ms": 17,
+      "input_p95_added_ms": 11,
       "dials_started": 0,
       "dials_given_up": 0,
       "sockets_replaced": 0
@@ -1094,25 +1094,25 @@
     {
       "bytes_per_s": 400000,
       "stalls": true,
-      "goodput_share": 0.9338594978143461,
-      "wire_ratio": 1.0709091989617598,
-      "input_median_idle_ms": 404,
-      "input_median_busy_ms": 425,
-      "input_median_added_ms": 21,
-      "input_p95_added_ms": 601,
-      "dials_started": 2,
-      "dials_given_up": 1,
-      "sockets_replaced": 1
+      "goodput_share": 0.9338498775398343,
+      "wire_ratio": 1.0708602102179277,
+      "input_median_idle_ms": 402,
+      "input_median_busy_ms": 426,
+      "input_median_added_ms": 24,
+      "input_p95_added_ms": 595,
+      "dials_started": 4,
+      "dials_given_up": 2,
+      "sockets_replaced": 2
     },
     {
       "bytes_per_s": 1000000,
       "stalls": false,
-      "goodput_share": 0.9567964017790856,
-      "wire_ratio": 1.0450504250722388,
+      "goodput_share": 0.9567880819473367,
+      "wire_ratio": 1.0450900352164492,
       "input_median_idle_ms": 403,
       "input_median_busy_ms": 406,
       "input_median_added_ms": 3,
-      "input_p95_added_ms": 4,
+      "input_p95_added_ms": 5,
       "dials_started": 0,
       "dials_given_up": 0,
       "sockets_replaced": 0
@@ -1120,25 +1120,25 @@
     {
       "bytes_per_s": 1000000,
       "stalls": true,
-      "goodput_share": 0.9486440911654067,
-      "wire_ratio": 1.0443219415072738,
-      "input_median_idle_ms": 404,
-      "input_median_busy_ms": 421,
-      "input_median_added_ms": 17,
-      "input_p95_added_ms": 587,
-      "dials_started": 4,
+      "goodput_share": 0.9564519102215785,
+      "wire_ratio": 1.0455005070934558,
+      "input_median_idle_ms": 403,
+      "input_median_busy_ms": 413,
+      "input_median_added_ms": 10,
+      "input_p95_added_ms": 568,
+      "dials_started": 8,
       "dials_given_up": 3,
-      "sockets_replaced": 1
+      "sockets_replaced": 5
     },
     {
       "bytes_per_s": 2500000,
       "stalls": false,
-      "goodput_share": 0.9642517985942558,
-      "wire_ratio": 1.0348831652947974,
-      "input_median_idle_ms": 406,
-      "input_median_busy_ms": 408,
+      "goodput_share": 0.9659640762311902,
+      "wire_ratio": 1.0352446350346103,
+      "input_median_idle_ms": 402,
+      "input_median_busy_ms": 404,
       "input_median_added_ms": 2,
-      "input_p95_added_ms": -52,
+      "input_p95_added_ms": 2,
       "dials_started": 0,
       "dials_given_up": 0,
       "sockets_replaced": 0
@@ -1146,21 +1146,21 @@
     {
       "bytes_per_s": 2500000,
       "stalls": true,
-      "goodput_share": 0.9276248248326627,
-      "wire_ratio": 1.034975948039479,
-      "input_median_idle_ms": 403,
-      "input_median_busy_ms": 469,
-      "input_median_added_ms": 66,
-      "input_p95_added_ms": 610,
+      "goodput_share": 0.9659564696119183,
+      "wire_ratio": 1.0352096661136787,
+      "input_median_idle_ms": 402,
+      "input_median_busy_ms": 412,
+      "input_median_added_ms": 10,
+      "input_p95_added_ms": 569,
       "dials_started": 6,
-      "dials_given_up": 5,
-      "sockets_replaced": 1
+      "dials_given_up": 3,
+      "sockets_replaced": 3
     }
   ],
   "owner_stop": {
     "runs": 11,
     "max_ms": 19,
-    "relay_stall_ms_max": 0,
+    "relay_stall_ms_max": 1,
     "after_barrier": 0,
     "cases": [
       "after the change to the relay",
@@ -1183,16 +1183,17 @@
   },
   "schedules": {
     "runs": 1200,
-    "simulated_hours": 21.294216388888877,
-    "commands": 17678,
+    "simulated_hours": 21.34536493422222,
+    "commands": 17659,
     "cuts": 604,
     "false_suspicions": 0,
     "late_suspicions": 0,
     "forced_relay_runs": 400,
     "forced_relay_udp_calls": 0,
     "busy_relay_runs": 99,
+    "busy_socket_deaths": 21,
     "single_socket_deaths": 200,
     "single_socket_deaths_missed": 0,
-    "slowest_suspicion_ms": 4078
+    "slowest_suspicion_ms": 4098
   }
 }
