@@ -39,50 +39,8 @@ type gateMutant struct {
 
 type gateEdit struct{ File, Anchor, Repl string }
 
-// Each live EncryptedConn gate site guards two checks (deadline, fence).
-// encConnGates yields one mutant per check: the deadline mutant keeps the
-// fence check and is killed by the deadline-revocation subtest, and the
-// fence mutant keeps the deadline check and is killed by the fence subtest.
-func encConnGates(id, anchor, killer string) []gateMutant {
-	var out []gateMutant
-	for _, check := range []string{"deadline", "fence"} {
-		out = append(out, gateMutant{
-			ID:     id + "/" + check,
-			File:   "internal/tunnel/crypto.go",
-			Anchor: anchor,
-			Repl:   check,
-			Pkg:    "./internal/tunnel",
-			Run:    "^" + killer + "$/^" + check + "$",
-			Killer: killer + "/" + check,
-		})
-	}
-	return out
-}
-
 func gateMutants() []gateMutant {
 	var ms []gateMutant
-	for _, g := range []struct{ id, anchor, killer string }{
-		{"G1_send_pre_seal",
-			"\tif c.closed.Load() {\n\t\treturn errors.New(\"tunnel connection closed\")\n\t}\n\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleSendAfterRevokeDeliversNothing"},
-		{"G2_read_pre_open",
-			"\t// delivering a single byte (spec §4, X1, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleNoDecryptAfterRevokeAtArrival"},
-		{"G3_readrecord_top",
-			"\t\tif c.closed.Load() {\n\t\t\treturn nil, io.EOF\n\t\t}\n\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRecordRevokedFailsWithoutWireRead"},
-		{"G4_readrecord_post_decrypt",
-			"\t\t\t// Post-decrypt live check before returning plaintext to caller (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRecordRevokeDuringDecryptDeliversNothing"},
-		{"G5_read_top_rxbuf",
-			"\t\t// post-revocation plaintext (S1-09, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRevokedDrainsNothingAndNeverBlocks"},
-		{"G6_read_post_decrypt",
-			"\t\t\t// Post-decrypt delivery check before handing plaintext to its reader (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
-			"TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing"},
-	} {
-		ms = append(ms, encConnGates(g.id, g.anchor, g.killer)...)
-	}
 	// An Owner Stop of a whole lease that is busy (direct), and of one whose
 	// phone and Owner's terminal are slow.
 	r1 := func(id string, m gateMutant) gateMutant {
@@ -244,47 +202,33 @@ func gateMutants() []gateMutant {
 			"func (g *FenceGuard) Write(p []byte) (int, error) {\n",
 			"TestFenceGuardRevokedWriteSendsNothing"),
 	)
-	// Relay transcript binding (v0.9.0 spec §5, S1): the ticket digest and
-	// the broker route are bound in the signed client hello and transcript.
-	relayBind := func(id, anchor, repl, sub string) gateMutant {
-		return gateMutant{ID: id, File: "internal/tunnel/crypto.go", Anchor: anchor, Repl: repl, Pkg: "./internal/tunnel",
-			Run:    "^TestRelayHandshakeBindsTicketRouteLaneAndAttempt$/^" + sub + "$",
-			Killer: "TestRelayHandshakeBindsTicketRouteLaneAndAttempt/" + sub}
+	// The commit of a lease: neither side makes it without its right, and a
+	// confirmation holds for its own three connections only.
+	commit := func(id, anchor, repl, killer string) gateMutant {
+		run := "^" + strings.ReplaceAll(killer, "/", "$/^") + "$"
+		return gateMutant{ID: id, File: "internal/leaseconn/ctl.go", Anchor: anchor, Repl: repl,
+			Pkg: "./internal/leaseconn", Run: run, Killer: killer}
 	}
 	ms = append(ms,
-		relayBind("B1_relay_route_binding", "\tb = appendLenStr(b, route)\n", "\t_ = route\n", "other_route"),
-		relayBind("B2_relay_ticket_digest_binding", "\tb = appendLenBytes(b, digest[:])\n", "\t_ = digest\n", "tampered_ticket"),
+		commit("C1_host_confirms_without_its_right",
+			"\tif err := c.permitted(); err != nil {\n\t\treturn err\n\t}\n", "",
+			"TestALostRightMakesNoLease/host_fence,_at_the_end"),
+		commit("C2_caller_takes_a_lease_without_its_right",
+			"\t\treturn c.permitted()\n", "\t\treturn nil\n",
+			"TestALostRightMakesNoLease/caller_fence,_at_the_end"),
+		commit("C3_confirmation_of_other_connections",
+			"\t\treturn \"\", bindingFailed(\"MAC\")\n", "\t\treturn path, nil\n",
+			"TestAConfirmationHoldsForItsThreeConnections"),
 	)
 	return ms
 }
 
-// applyMutant applies one edit. For an EncryptedConn gate site (Repl is
-// "deadline" or "fence") it disables exactly that check: the deadline check
-// that ends the anchor, or the fence check that immediately follows it.
 func applyMutant(t *testing.T, src string, m gateMutant) string {
 	t.Helper()
 	if n := strings.Count(src, m.Anchor); n != 1 {
 		t.Fatalf("%s: anchor occurs %d times in %s (want exactly 1); the gate moved, update the mutant", m.ID, n, m.File)
 	}
-	if m.File != "internal/tunnel/crypto.go" || (m.Repl != "deadline" && m.Repl != "fence") {
-		return strings.Replace(src, m.Anchor, m.Repl, 1)
-	}
-	const dl = "if c.checkDeadline != nil {"
-	const fc = "if c.checkFence != nil {"
-	i := strings.Index(src, m.Anchor) + len(m.Anchor) - len(dl)
-	rest := src[i+len(dl):]
-	j := strings.Index(rest, fc)
-	if j < 0 || j > 200 {
-		t.Fatalf("%s: fence check does not follow the deadline check", m.ID)
-	}
-	switch m.Repl {
-	case "deadline":
-		return src[:i] + "if false {" + rest
-	case "fence":
-		return src[:i] + dl + rest[:j] + "if false {" + rest[j+len(fc):]
-	}
-	t.Fatalf("%s: unknown EncryptedConn check %q", m.ID, m.Repl)
-	return ""
+	return strings.Replace(src, m.Anchor, m.Repl, 1)
 }
 
 func TestGateMutationsAreKilled(t *testing.T) {

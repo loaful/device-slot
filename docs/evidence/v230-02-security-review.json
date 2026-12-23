@@ -1,0 +1,99 @@
+{
+ "subject": "the relay without AES-GCM records: QUIC over TLS 1.3, pinned to the ticket's keys, carries everything on every route",
+ "author": "claude-16 (Claude Code)",
+ "reviewer": "agy-27 (Antigravity CLI)",
+ "verdict": "the inner AES-256-GCM records may go",
+ "open_findings": 0,
+ "rounds": [
+  {
+   "round": 1,
+   "range": "3c9ed55..c405e77",
+   "reply": "2026-12-23T05-58-59.584Z_pid89640_eb56e0d8"
+  },
+  {
+   "round": 2,
+   "range": "c405e77..f5156cc",
+   "reply": "2026-12-23T12-57-44.544Z_pid48920_8f622818"
+  }
+ ],
+ "assumes": [
+  "Host, Caller and broker of one lease run the same version"
+ ],
+ "findings": [
+  {
+   "id": "SEC-1",
+   "severity": "blocker",
+   "what": "a data frame's body was outside its MAC, and a copy was delivered again",
+   "disposition": "fixed",
+   "commit": "0f0c608"
+  },
+  {
+   "id": "SEC-2",
+   "severity": "should",
+   "what": "a broker alone could keep a dead lease alive by reopening room sockets",
+   "disposition": "fixed",
+   "commit": "0f0c608"
+  },
+  {
+   "id": "SEC-3",
+   "severity": "should",
+   "what": "replayed frames hid loss from the loss meter",
+   "disposition": "fixed",
+   "commit": "0f0c608"
+  },
+  {
+   "id": "SEC-4",
+   "severity": "should",
+   "what": "a side could make or confirm a lease after its fence or deadline",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-5",
+   "severity": "should",
+   "what": "rounds, routes and queued data after Owner Stop",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-6",
+   "severity": "should",
+   "what": "a room whose peer never comes was held too long: now 60 s. The proposed broker-wide limit on creating rooms was rejected, because one client could use it to lock out all others; the reviewer accepts that",
+   "disposition": "fixed",
+   "commit": "baa9c00"
+  },
+  {
+   "id": "SEC-7",
+   "severity": "nit",
+   "what": "the room took a broker URL that the CLI would refuse",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-8",
+   "severity": "nit",
+   "what": "the Host ran rounds without a limit, and TURN rounds without a TURN server",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-9",
+   "severity": "nit",
+   "what": "the Host recorded the path the Caller claimed",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  }
+ ],
+ "notes_that_block_nothing": [
+  "a round that waits for an older one could still open and close a local socket after Owner Stop",
+  "under forced direct, authenticated data from the relay was still delivered",
+  "redaction of the lease secret's holders in logs would be a second line; no leak exists",
+  "an attacker on the path who drops data and passes pings keeps light traffic on direct: denial of service only"
+ ],
+ "not_examined": [
+  "the Worker's test suite was not run by the reviewer, its source was read",
+  "quic-go v0.67.0 outside the patch",
+  "the browser bundles",
+  "real devices and the deployed broker"
+ ]
+}
