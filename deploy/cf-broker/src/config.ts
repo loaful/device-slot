@@ -3,10 +3,12 @@
 
 import type { DataChannel } from "./data";
 import type { ChannelLedger } from "./ledger";
+import type { LeaseRoom } from "./room";
 
 export interface Env {
   LEDGER: DurableObjectNamespace<ChannelLedger>;
   DATA: DurableObjectNamespace<DataChannel>;
+  ROOM: DurableObjectNamespace<LeaseRoom>;
   /** HTTP path prefix the broker mounts under (Go default "/slot"). */
   PATH_PREFIX?: string;
   /** Fixed broker id; when unset a random id is minted once and kept in SQLite. */
@@ -25,6 +27,9 @@ export interface Env {
   LEND_MAX_BYTES?: string;
   LEND_MAX_FRAMES?: string;
   LEND_RATE_PER_MIN?: string;
+  ROOM_MAX_LIFETIME_SEC?: string;
+  ROOM_MAX_MESSAGES?: string;
+  ROOM_MAX_BYTES?: string;
 }
 
 export interface Limits {
@@ -46,6 +51,13 @@ export interface DataLimits {
   lendPairedGraceMs: number;
   lendMaxBytes: number;
   lendMaxFrames: number;
+}
+
+/** What one stay of a lease room may use, all lanes and both directions; always on. */
+export interface RoomLimits {
+  maxLifetimeMs: number;
+  maxMessages: number;
+  maxBytes: number;
 }
 
 /** The singleton ChannelLedger instance holding broker id and channel accounting. */
@@ -125,6 +137,18 @@ export function dataLimitsFrom(env: Env): DataLimits {
     lendPairedGraceMs: lendPairedGraceMsFrom(env),
     lendMaxBytes,
     lendMaxFrames,
+  };
+}
+
+/**
+ * Defaults mirror internal/broker/room.go. A two-hour relay lease with picture
+ * and input is about 504,000 messages (70 a second).
+ */
+export function roomLimitsFrom(env: Env): RoomLimits {
+  return {
+    maxLifetimeMs: positiveInt(env.ROOM_MAX_LIFETIME_SEC, 4 * 3600) * 1000,
+    maxMessages: positiveInt(env.ROOM_MAX_MESSAGES, 1_500_000),
+    maxBytes: positiveInt(env.ROOM_MAX_BYTES, 4 * 1024 * 1024 * 1024),
   };
 }
 

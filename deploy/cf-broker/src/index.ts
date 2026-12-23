@@ -1,14 +1,16 @@
 // Worker entry point: mounts the routing-only click-to-lend broker under
 // PATH_PREFIX (default /slot), serves the static `/open` bridge page itself,
-// and forwards `/healthz`, `/v1/status`, `/v1/lend`, and `/v1/data` to their
-// Durable Objects.
+// and forwards `/healthz`, `/v1/status`, `/v1/lend`, `/v1/data`, and `/v1/room`
+// to their Durable Objects.
 
 import { Env, LEDGER_OBJECT_NAME, lendMaxWaitMsFrom, normalizePrefix } from "./config";
 import { Code, isValidID, jsonResponse, rejectNonWebSocket, textError } from "./http";
+import { handleRoom } from "./room";
 import { OPEN_PAGE_HEADERS, OPEN_PAGE_HTML, OPEN_PAGE_QUERY_ERROR } from "./openpage";
 
 export { DataChannel } from "./data";
 export { ChannelLedger } from "./ledger";
+export { LeaseRoom } from "./room";
 
 const LEDGER_ROUTES = new Set(["/healthz", "/v1/status"]);
 const LEND_RID_RE = /^[0-9a-f]{32}$/;
@@ -32,6 +34,7 @@ export default {
       return stub.fetch(new Request(`https://ledger.internal${route}${url.search}`, request));
     }
     if (route === "/v1/data") return handleData(request, env, url);
+    if (route === "/v1/room") return handleRoom(request, env, url);
     if (route === "/v1/lend") return handleLend(request, env, url);
     return textError(404, "404 page not found");
   },

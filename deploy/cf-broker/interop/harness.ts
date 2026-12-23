@@ -2,7 +2,7 @@
 // interop tests.
 
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -58,11 +58,23 @@ export function bundleWorker(): string {
   return dir;
 }
 
+export interface ServeOptions {
+  /** `[vars]` beside PATH_PREFIX. */
+  vars?: Record<string, string>;
+  /** File that takes everything workerd prints; dropped when unset. */
+  log?: string;
+  /** Directory of the Durable Objects' SQLite files; a fresh one when unset. */
+  storage?: string;
+}
+
 /** Serves the bundled Worker on the bare workerd runtime with the given flags. */
-export async function serveWorker(dir: string, flags: string[]): Promise<number> {
+export async function serveWorker(dir: string, flags: string[], opts: ServeOptions = {}): Promise<number> {
   const port = await freePort();
   const name = `cfg-${port}`;
-  const storage = tempDir("cfb-do-");
+  const storage = opts.storage ?? tempDir("cfb-do-");
+  const vars = Object.entries({ PATH_PREFIX: "/slot", ...opts.vars })
+    .map(([k, v]) => `(name = ${JSON.stringify(k)}, text = ${JSON.stringify(v)})`)
+    .join(",\n    ");
   writeFileSync(
     join(dir, `${name}.capnp`),
     `using Workerd = import "/workerd/workerd.capnp";
@@ -77,17 +89,21 @@ const w :Workerd.Worker = (
   bindings = [
     (name = "LEDGER", durableObjectNamespace = "ChannelLedger"),
     (name = "DATA", durableObjectNamespace = "DataChannel"),
-    (name = "PATH_PREFIX", text = "/slot")
+    (name = "ROOM", durableObjectNamespace = "LeaseRoom"),
+    ${vars}
   ],
   durableObjectNamespaces = [
     (className = "ChannelLedger", uniqueKey = "cfb-ledger", enableSql = true),
-    (className = "DataChannel", uniqueKey = "cfb-data", enableSql = true)
+    (className = "DataChannel", uniqueKey = "cfb-data", enableSql = true),
+    (className = "LeaseRoom", uniqueKey = "cfb-room", enableSql = true)
   ],
   durableObjectStorage = (localDisk = "dodisk"),
 );
 `,
   );
-  const p = spawn(workerdBinary(), ["serve", join(dir, `${name}.capnp`), "--experimental"], { stdio: "ignore" });
+  const p = spawn(workerdBinary(), ["serve", join(dir, `${name}.capnp`), "--experimental", ...(opts.log ? ["--verbose"] : [])], {
+    stdio: opts.log ? ["ignore", openSync(opts.log, "a"), openSync(opts.log, "a")] : "ignore",
+  });
   workerProcs.push(p);
   const deadline = Date.now() + 15_000;
   for (;;) {

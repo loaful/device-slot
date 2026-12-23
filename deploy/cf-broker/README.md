@@ -18,6 +18,7 @@ device-slot borrow        --broker https://device-slot.example.com/slot -- adb s
 | `GET /healthz`, `GET /v1/status` | `ChannelLedger` Durable Object |
 | `GET /v1/lend?id=&role=[&exp=]` (WebSocket) | one `DataChannel` Durable Object per `/lend/<rid>` |
 | `GET /v1/data?lease_id=&channel=&role=` (WebSocket) | one `DataChannel` Durable Object per `<lease_id>/<channel>` |
+| `GET /v1/room?name=&role=&lane=` (WebSocket) | one `LeaseRoom` Durable Object per lease; a join that proves nothing is refused by the Worker itself |
 
 `/open` is the static bridge page a borrower's invitation URL points at
 (`https://<broker-host>/slot/open#v=2&b=...&r=...&c=...&i=...&x=...`). It is
@@ -56,6 +57,36 @@ rendezvous timeout (default 20 s) with bounded early-frame buffering. Once
 paired, frames are forwarded opaquely byte-for-byte with their text/binary type
 intact; when either side leaves, both are closed.
 
+## The lease room
+
+`/v1/room` carries the packets of one lease while no direct route does. No
+client uses it yet. Each role (`caller`, `host`) holds at most one socket per
+lane (`interactive`, `picture`, `bulk`), and a newer join replaces it (the older
+socket closes with `4001`). A binary message goes to the other role's socket on
+the same lane, in order and unread; with no such socket it is dropped.
+
+Nothing is registered beforehand. A join shows its role token in
+`Authorization: Bearer <64 hex>` and the SHA-256 of the other role's token in
+`Device-Slot-Peer`; the room name is the SHA-256 of both tokens' hashes, caller
+first, over raw bytes. The Worker recomputes the name before it addresses any
+Durable Object, and passes on neither header. `internal/relayproto/room.go`
+holds the wire.
+
+A stay begins with the first join, from either role, and ends when the last
+socket leaves or a limit is reached. The room then deletes its storage and its
+alarm, and the next join begins a new stay with fresh limits. An occupied room
+is one `active_channels`, whatever its lanes; `MAX_ACTIVE_CHANNELS` refuses new
+rooms (`429`) but never a join to an occupied one. `ChannelLedger` numbers the
+stays, so a late release of an ended stay cannot free the next one.
+
+| Var | Default | Cap on one stay, all lanes and both directions |
+| --- | --- | --- |
+| `ROOM_MAX_LIFETIME_SEC` | `14400` (4 h) | Wall-clock life. |
+| `ROOM_MAX_MESSAGES` | `1500000` | Messages, dropped ones included. A two-hour relay lease with picture and input is about 504,000. |
+| `ROOM_MAX_BYTES` | `4294967296` (4 GiB) | Bytes. |
+
+These caps cannot be disabled. `internal/broker` has the same defaults.
+
 ## Free plan guardrails
 
 A runaway stream (an unfiltered `adb logcat`, say) keeps its `DataChannel`
@@ -88,6 +119,8 @@ quantized to at most 1 s.
 
 - Routing-only: the broker forwards opaque TLS 1.3 (`/v1/lend`) and E2EE
   tunnel (`/v1/data`) frames and holds no lease-minting keys.
+- The room never replies to, stores, or logs a message, and never keeps or logs
+  a role token; a token in the URL is refused.
 - `permessage-deflate` is never negotiated: `wrangler.toml` sets the
   `no_web_socket_compression` compatibility flag.
 - `/v1/lend` and `/v1/data` keys and quotas are strictly isolated in
@@ -100,7 +133,7 @@ quantized to at most 1 s.
 | --- | --- | --- |
 | `PATH_PREFIX` | `/slot` | Mount point of every route. |
 | `BROKER_ID` | random, minted once | Fixed broker id; otherwise `brk-<hex>` is created on first use and kept in SQLite. |
-| `MAX_ACTIVE_CHANNELS` | `512` | Spliced `/v1/data` channels; more get `429 resource_locked` before upgrade. |
+| `MAX_ACTIVE_CHANNELS` | `512` | Spliced `/v1/data` channels and occupied rooms; more get `429 resource_locked` before upgrade. |
 | `MAX_PENDING_RENDEZVOUS` | `1024` | `/v1/data` sockets waiting for their partner; more are accepted and closed. |
 | `RENDEZVOUS_TIMEOUT_SEC` | `20` | How long a `/v1/data` socket waits for its partner. |
 | `LEND_MAX_PENDING` | `512` | Waiting `/v1/lend` callers; more get `429 resource_locked`. |
@@ -112,8 +145,13 @@ quantized to at most 1 s.
 ```sh
 npm ci
 npm test               # tsc, wrangler config validation (deploy --dry-run), Workers-runtime unit + DO + /open page tests
-npm run test:interop   # runs the bundled Worker on bare `workerd` to verify permessage-deflate is never negotiated
+npm run test:interop   # runs the bundled Worker on bare `workerd`: no permessage-deflate, Offer-to-Claim, and the room contract beside the Go broker
+npm run evidence:room  # the last of these alone; writes docs/evidence/v230-room-conformance.json
 ```
+
+`internal/broker/testdata/room_cases.json` is the one table of cases for the
+room on both brokers. After changing it, a room limit, or the room's behavior,
+run `npm run evidence:room` (needs Go).
 
 Local `wrangler dev` negotiates `permessage-deflate` when a client offers it,
 because Miniflare's own entry worker sits in front of this one with
@@ -133,6 +171,9 @@ you.
 > Drain active lends before deploying the v3 `deleted_classes=["ControlBroker"]`
 > migration: dropping `ControlBroker` resets any auto-generated `broker_id` and
 > in-flight rate-limit/reservation counters at cutover.
+
+> The v4 migration only adds the `LeaseRoom` class. A deploy disconnects every
+> open socket, so drain active leases first.
 
 1. `npx wrangler login`
 2. Keep account-specific settings out of the tracked `wrangler.toml`. Either

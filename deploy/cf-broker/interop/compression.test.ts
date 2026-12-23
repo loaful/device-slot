@@ -9,6 +9,7 @@
 import WebSocket from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bundleWorker, compatFlags, removeTempDirs, serveWorker, stopWorkers } from "./harness";
+import { joinHeaders, joinPath, newRoomKeys } from "../test/roomtable";
 
 let dir: string;
 
@@ -23,8 +24,8 @@ afterAll(() => {
 
 const serve = (flags: string[]): Promise<number> => serveWorker(dir, flags);
 
-async function probe(port: number, path: string): Promise<{ extensions: string | undefined }> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { perMessageDeflate: true });
+async function probe(port: number, path: string, headers: Record<string, string> = {}): Promise<{ extensions: string | undefined }> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { perMessageDeflate: true, headers });
   const upgrade = await new Promise<{ headers: Record<string, string> }>((res, rej) => {
     ws.once("upgrade", res);
     ws.once("error", rej);
@@ -45,6 +46,9 @@ describe("WebSocket compression on the production runtime", () => {
     expect(dataProbe.extensions).toBeUndefined();
     const lendProbe = await probe(port, "/slot/v1/lend?id=00000000000000000000000000000001&role=caller");
     expect(lendProbe.extensions).toBeUndefined();
+    const k = await newRoomKeys();
+    const roomProbe = await probe(port, `/slot${joinPath(k, "caller", "bulk")}`, joinHeaders(k, "caller"));
+    expect(roomProbe.extensions).toBeUndefined();
   });
 
   it("would negotiate it without the flag (the probe can see a negotiation)", async () => {

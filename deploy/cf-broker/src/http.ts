@@ -5,6 +5,8 @@ export const Code = {
   InvalidInput: "invalid_input",
   NotFound: "not_found",
   ResourceLocked: "resource_locked",
+  TicketInvalid: "ticket_invalid",
+  BrokerUnreachable: "broker_unreachable",
 } as const;
 
 const ID_RE = /^[A-Za-z0-9_:@+][A-Za-z0-9._:@+-]*$/;

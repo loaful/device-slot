@@ -1,6 +1,6 @@
 // Package broker implements the routing-only rendezvous and ciphertext relay
-// server for click-to-lend (`/v1/lend`, `/v1/data`, `/open`, `/v1/status`,
-// `/healthz`).
+// server for click-to-lend (`/v1/lend`, `/v1/data`, `/v1/room`, `/open`,
+// `/v1/status`, `/healthz`).
 //
 // Security invariants:
 //   - Routing-only: relays opaque WebSocket binary frames; can never mint,
@@ -101,6 +101,9 @@ type Config struct {
 	LendMaxBytes      int64         // default 256 KiB; <0 disables
 	LendMaxFrames     int64         // default 256; <0 disables
 	LendRatePerMin    int           // default 120; <0 disables
+	RoomMaxLifetime   time.Duration // per stay of a /v1/room; <=0 means DefaultRoomMaxLifetime
+	RoomMaxMessages   int64         // per stay, both directions; <=0 means DefaultRoomMaxMessages
+	RoomMaxBytes      int64         // per stay, both directions; <=0 means DefaultRoomMaxBytes
 	Now               func() time.Time
 	Observer          Observer
 }
@@ -139,11 +142,13 @@ type Server struct {
 	pendingLend         map[string]*pendingLendChannel
 	pendingLendInFlight int
 	activeLend          map[string]*pendingLendChannel
+	rooms               map[string]*room
+	roomWriteBound      time.Duration // shortened by in-package tests
 	activeLendSplic     atomic.Int64
 	lendRateWin         time.Time
 	lendRateCnt         int
 	lendGen             atomic.Uint64
-	activeSplic         atomic.Int64
+	activeSplic         atomic.Int64 // spliced /v1/data channels and occupied rooms
 	partitioned         atomic.Bool
 
 	closeCh   chan struct{}
@@ -236,6 +241,15 @@ func NewServer(cfg Config) (*Server, error) {
 	} else if cfg.LendRatePerMin < 0 {
 		cfg.LendRatePerMin = 0
 	}
+	if cfg.RoomMaxLifetime <= 0 {
+		cfg.RoomMaxLifetime = DefaultRoomMaxLifetime
+	}
+	if cfg.RoomMaxMessages <= 0 {
+		cfg.RoomMaxMessages = DefaultRoomMaxMessages
+	}
+	if cfg.RoomMaxBytes <= 0 {
+		cfg.RoomMaxBytes = DefaultRoomMaxBytes
+	}
 
 	s := &Server{
 		cfg:         cfg,
@@ -244,7 +258,11 @@ func NewServer(cfg Config) (*Server, error) {
 		pendingData: map[string]*pendingChannel{},
 		pendingLend: map[string]*pendingLendChannel{},
 		activeLend:  map[string]*pendingLendChannel{},
-		closeCh:     make(chan struct{}),
+		rooms:       map[string]*room{},
+
+		roomWriteBound: defaultRoomWriteBound,
+
+		closeCh: make(chan struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -253,6 +271,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc(prefix+"/v1/status", s.handleStatus)
 	mux.HandleFunc(prefix+"/v1/data", s.handleDataWS)
 	mux.HandleFunc(prefix+"/v1/lend", s.handleLendWS)
+	mux.HandleFunc(prefix+"/v1/room", s.handleRoomWS)
 	s.mux = mux
 	s.handler = openAliasGuard(prefix+"/open", mux)
 	return s, nil

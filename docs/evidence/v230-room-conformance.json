@@ -1,0 +1,193 @@
+{
+  "about": "Written by `npm run evidence:room` in deploy/cf-broker (interop/room.test.ts) from two real broker processes; a plain `npm run test:interop` compares with it.",
+  "cases": [
+    {
+      "id": "lane-interactive",
+      "want": "c=101; h=101; h<up; c<down",
+      "go": "c=101; h=101; h<up; c<down",
+      "worker": "c=101; h=101; h<up; c<down"
+    },
+    {
+      "id": "lane-picture",
+      "want": "c=101; h=101; h<up; c<down",
+      "go": "c=101; h=101; h<up; c<down",
+      "worker": "c=101; h=101; h<up; c<down"
+    },
+    {
+      "id": "lane-bulk",
+      "want": "c=101; h=101; h<up; c<down",
+      "go": "c=101; h=101; h<up; c<down",
+      "worker": "c=101; h=101; h<up; c<down"
+    },
+    {
+      "id": "host-first",
+      "want": "h=101; active=1; c=101; c<down; h<up",
+      "go": "h=101; active=1; c=101; c<down; h<up",
+      "worker": "h=101; active=1; c=101; c<down; h<up"
+    },
+    {
+      "id": "lanes-apart",
+      "want": "c-interactive=101; h-interactive=101; c-picture=101; h-picture=101; c-bulk=101; h-bulk=101; active=1; h-interactive<for interactive; h-picture<for picture; h-bulk<for bulk",
+      "go": "c-interactive=101; h-interactive=101; c-picture=101; h-picture=101; c-bulk=101; h-bulk=101; active=1; h-interactive<for interactive; h-picture<for picture; h-bulk<for bulk",
+      "worker": "c-interactive=101; h-interactive=101; c-picture=101; h-picture=101; c-bulk=101; h-bulk=101; active=1; h-interactive<for interactive; h-picture<for picture; h-bulk<for bulk"
+    },
+    {
+      "id": "order",
+      "want": "c=101; h=101; h<200 in order",
+      "go": "c=101; h=101; h<200 in order",
+      "worker": "c=101; h=101; h<200 in order"
+    },
+    {
+      "id": "large-message",
+      "want": "c=101; h=101; h<1 in order",
+      "go": "c=101; h=101; h<1 in order",
+      "worker": "c=101; h=101; h<1 in order"
+    },
+    {
+      "id": "empty-message",
+      "want": "c=101; h=101; h<",
+      "go": "c=101; h=101; h<",
+      "worker": "c=101; h=101; h<"
+    },
+    {
+      "id": "absent-peer",
+      "want": "keep=101; c1=101; h=101; c2=101; h<kept",
+      "go": "keep=101; c1=101; h=101; c2=101; h<kept",
+      "worker": "keep=101; c1=101; h=101; c2=101; h<kept"
+    },
+    {
+      "id": "peer-returns",
+      "want": "c=101; h1=101; active=1; h2=101; h2<again; c<yes",
+      "go": "c=101; h1=101; active=1; h2=101; h2<again; c<yes",
+      "worker": "c=101; h1=101; active=1; h2=101; h2<again; c<yes"
+    },
+    {
+      "id": "replace-caller",
+      "want": "c1=101; h=101; c2=101; c1!4001 replaced by a newer join; c2<down; h<up; active=1",
+      "go": "c1=101; h=101; c2=101; c1!4001 replaced by a newer join; c2<down; h<up; active=1",
+      "worker": "c1=101; h=101; c2=101; c1!4001 replaced by a newer join; c2<down; h<up; active=1"
+    },
+    {
+      "id": "replace-host",
+      "want": "c=101; h1=101; h2=101; h1!4001 replaced by a newer join; h2<up; c<down; active=1",
+      "go": "c=101; h1=101; h2=101; h1!4001 replaced by a newer join; h2<up; c<down; active=1",
+      "worker": "c=101; h1=101; h2=101; h1!4001 replaced by a newer join; h2<up; c<down; active=1"
+    },
+    {
+      "id": "replace-alone",
+      "want": "c1=101; c2=101; c1!4001 replaced by a newer join; active=1; h=101; h<up",
+      "go": "c1=101; c2=101; c1!4001 replaced by a newer join; active=1; h=101; h<up",
+      "worker": "c1=101; c2=101; c1!4001 replaced by a newer join; active=1; h=101; h<up"
+    },
+    {
+      "id": "replace-one-lane",
+      "want": "ci=101; cb=101; hb=101; ci2=101; ci!4001 replaced by a newer join; hb<up; cb<down",
+      "go": "ci=101; cb=101; hb=101; ci2=101; ci!4001 replaced by a newer join; hb<up; cb<down",
+      "worker": "ci=101; cb=101; hb=101; ci2=101; ci!4001 replaced by a newer join; hb<up; cb<down"
+    },
+    {
+      "id": "wrong-token",
+      "want": "c=403; active=0",
+      "go": "c=403; active=0",
+      "worker": "c=403; active=0"
+    },
+    {
+      "id": "wrong-peer-hash",
+      "want": "c=403; active=0",
+      "go": "c=403; active=0",
+      "worker": "c=403; active=0"
+    },
+    {
+      "id": "wrong-name",
+      "want": "h=403; active=0",
+      "go": "h=403; active=0",
+      "worker": "h=403; active=0"
+    },
+    {
+      "id": "swapped-role",
+      "want": "h=403; active=0",
+      "go": "h=403; active=0",
+      "worker": "h=403; active=0"
+    },
+    {
+      "id": "refused-join-harmless",
+      "want": "c=101; h=101; x=403; c<down; h<up",
+      "go": "c=101; h=101; x=403; c<down; h<up",
+      "worker": "c=101; h=101; x=403; c<down; h<up"
+    },
+    {
+      "id": "malformed",
+      "want": "x1=400; x2=400; x3=400; x4=400; x5=400; x6=400; x7=400; x8=400; x9=400; x10=400; active=0",
+      "go": "x1=400; x2=400; x3=400; x4=400; x5=400; x6=400; x7=400; x8=400; x9=400; x10=400; active=0",
+      "worker": "x1=400; x2=400; x3=400; x4=400; x5=400; x6=400; x7=400; x8=400; x9=400; x10=400; active=0"
+    },
+    {
+      "id": "no-upgrade",
+      "want": "c=426; active=0",
+      "go": "c=426; active=0",
+      "worker": "c=426; active=0"
+    },
+    {
+      "id": "room-refills",
+      "want": "c1=101; h1=101; h1<200 in order; active=0; h2=101; c2=101; h2<200 in order; active=1",
+      "go": "c1=101; h1=101; h1<200 in order; active=0; h2=101; c2=101; h2<200 in order; active=1",
+      "worker": "c1=101; h1=101; h1<200 in order; active=0; h2=101; c2=101; h2<200 in order; active=1"
+    },
+    {
+      "id": "message-cap",
+      "want": "c=101; hb=101; c!1008 room message cap reached; hb!1008 room message cap reached; active=0; c2=101; h2=101; h2<new stay",
+      "go": "c=101; hb=101; c!1008 room message cap reached; hb!1008 room message cap reached; active=0; c2=101; h2=101; h2<new stay",
+      "worker": "c=101; hb=101; c!1008 room message cap reached; hb!1008 room message cap reached; active=0; c2=101; h2=101; h2<new stay"
+    },
+    {
+      "id": "byte-cap",
+      "want": "c=101; h=101; h<2 in order; h!1008 room byte cap reached; c!1008 room byte cap reached; active=0",
+      "go": "c=101; h=101; h<2 in order; h!1008 room byte cap reached; c!1008 room byte cap reached; active=0",
+      "worker": "c=101; h=101; h<2 in order; h!1008 room byte cap reached; c!1008 room byte cap reached; active=0"
+    },
+    {
+      "id": "lifetime",
+      "want": "c=101; h=101; c!1008 room lifetime reached; h!1008 room lifetime reached; active=0; c2=101; active=1",
+      "go": "c=101; h=101; c!1008 room lifetime reached; h!1008 room lifetime reached; active=0; c2=101; active=1",
+      "worker": "c=101; h=101; c!1008 room lifetime reached; h!1008 room lifetime reached; active=0; c2=101; active=1"
+    },
+    {
+      "id": "text-message",
+      "want": "c=101; h=101; c!1003 room messages are binary; c2=101; h<up",
+      "go": "c=101; h=101; c!1003 room messages are binary; c2=101; h<up",
+      "worker": "c=101; h=101; c!1003 room messages are binary; c2=101; h<up"
+    },
+    {
+      "id": "too-big",
+      "want": "c=101; h=101; c!1009 message too big; c2=101; h<up",
+      "go": "c=101; h=101; c!1009 message too big; c2=101; h<up",
+      "worker": "c=101; h=101; c!1009 message too big; c2=101; h<up"
+    },
+    {
+      "id": "active-limit",
+      "want": "r1=101; r2=101; r3=101; r4=101; active=4; r5=429; h1=101; r1b=101; r1!4001 replaced by a newer join; active=3; r5b=101",
+      "go": "r1=101; r2=101; r3=101; r4=101; active=4; r5=429; h1=101; r1b=101; r1!4001 replaced by a newer join; active=3; r5b=101",
+      "worker": "r1=101; r2=101; r3=101; r4=101; active=4; r5=429; h1=101; r1b=101; r1!4001 replaced by a newer join; active=3; r5b=101"
+    }
+  ],
+  "secrets_found": 0,
+  "secrets_searched": "role tokens and payloads, as raw bytes, hex and base64, in everything either broker stored or printed, during a stay and after it",
+  "limits": {
+    "max_messages": 1500000,
+    "max_bytes": 4294967296,
+    "max_lifetime_sec": 14400
+  },
+  "two_hour_lease": {
+    "sent": 504000,
+    "go": {
+      "messages": 504000,
+      "bytes": 2446416000,
+      "closed": false
+    },
+    "worker": {
+      "messages": 504000,
+      "bytes": 2446416000,
+      "closed": false
+    }
+  }
+}
