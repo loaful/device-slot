@@ -1,0 +1,1198 @@
+{
+  "recorded_at": "2026-12-23T13:32:43Z",
+  "commit": "58c672e6c7f766d0f79bc4a935e13df91e43b83f",
+  "rows": [
+    {
+      "id": "1",
+      "side": "caller",
+      "case": "direct, new address",
+      "runs": 5,
+      "picture_ms_max": 1212,
+      "input_ms_max": 1533,
+      "picture_ms": [
+        1119,
+        1212,
+        1117,
+        1126,
+        1099
+      ],
+      "input_ms": [
+        1508,
+        1509,
+        1533,
+        1489,
+        1497
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "1",
+      "side": "host",
+      "case": "direct, new address",
+      "runs": 5,
+      "picture_ms_max": 1140,
+      "input_ms_max": 1336,
+      "picture_ms": [
+        1140,
+        910,
+        1064,
+        1074,
+        903
+      ],
+      "input_ms": [
+        1307,
+        1309,
+        1300,
+        1325,
+        1336
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "2",
+      "side": "caller",
+      "case": "direct, no address for 4 s",
+      "runs": 5,
+      "picture_ms_max": 5218,
+      "input_ms_max": 5141,
+      "picture_ms": [
+        5168,
+        5192,
+        5218,
+        5208,
+        5085
+      ],
+      "input_ms": [
+        5115,
+        5113,
+        5117,
+        5141,
+        5060
+      ],
+      "commands": 180,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "2",
+      "side": "host",
+      "case": "direct, no address for 4 s",
+      "runs": 5,
+      "picture_ms_max": 4936,
+      "input_ms_max": 5320,
+      "picture_ms": [
+        4909,
+        4854,
+        4872,
+        4882,
+        4936
+      ],
+      "input_ms": [
+        5320,
+        5247,
+        5240,
+        5215,
+        5286
+      ],
+      "commands": 180,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "3",
+      "side": "caller",
+      "case": "relay only, new address",
+      "runs": 5,
+      "picture_ms_max": 1550,
+      "input_ms_max": 1529,
+      "picture_ms": [
+        1506,
+        1550,
+        1526,
+        1549,
+        1500
+      ],
+      "input_ms": [
+        1529,
+        1528,
+        1520,
+        1514,
+        1504
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "3",
+      "side": "host",
+      "case": "relay only, new address",
+      "runs": 5,
+      "picture_ms_max": 1348,
+      "input_ms_max": 1319,
+      "picture_ms": [
+        1281,
+        1314,
+        1332,
+        1283,
+        1348
+      ],
+      "input_ms": [
+        1307,
+        1313,
+        1319,
+        1307,
+        1307
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "4",
+      "side": "caller",
+      "case": "auto on the relay, new address",
+      "runs": 5,
+      "picture_ms_max": 1001,
+      "input_ms_max": 1078,
+      "picture_ms": [
+        929,
+        995,
+        995,
+        1000,
+        1001
+      ],
+      "input_ms": [
+        1078,
+        1070,
+        1074,
+        1058,
+        1055
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "4",
+      "side": "host",
+      "case": "auto on the relay, new address",
+      "runs": 5,
+      "picture_ms_max": 828,
+      "input_ms_max": 829,
+      "picture_ms": [
+        828,
+        799,
+        753,
+        781,
+        803
+      ],
+      "input_ms": [
+        716,
+        730,
+        735,
+        779,
+        829
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "5",
+      "side": "caller",
+      "case": "direct, new address, UDP blocked",
+      "runs": 5,
+      "picture_ms_max": 1139,
+      "input_ms_max": 1524,
+      "picture_ms": [
+        1127,
+        1098,
+        1126,
+        1113,
+        1139
+      ],
+      "input_ms": [
+        1517,
+        1505,
+        1499,
+        1524,
+        1511
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "5",
+      "side": "host",
+      "case": "direct, new address, UDP blocked",
+      "runs": 5,
+      "picture_ms_max": 1286,
+      "input_ms_max": 1323,
+      "picture_ms": [
+        1286,
+        900,
+        907,
+        1099,
+        1132
+      ],
+      "input_ms": [
+        1317,
+        1292,
+        1308,
+        1323,
+        1323
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "6",
+      "side": "caller",
+      "case": "direct, UDP silently blocked",
+      "runs": 5,
+      "picture_ms_max": 1139,
+      "input_ms_max": 1301,
+      "picture_ms": [
+        1139,
+        1100,
+        565,
+        1090,
+        564
+      ],
+      "input_ms": [
+        1269,
+        1301,
+        1073,
+        1289,
+        1087
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "6",
+      "side": "host",
+      "case": "direct, UDP silently blocked",
+      "runs": 5,
+      "picture_ms_max": 1130,
+      "input_ms_max": 1299,
+      "picture_ms": [
+        1130,
+        1098,
+        1100,
+        1087,
+        1096
+      ],
+      "input_ms": [
+        1119,
+        1130,
+        1299,
+        1107,
+        1284
+      ],
+      "commands": 100,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "7",
+      "side": "caller",
+      "case": "relay cut for 5 s",
+      "runs": 5,
+      "picture_ms_max": 6259,
+      "input_ms_max": 6162,
+      "picture_ms": [
+        6255,
+        6259,
+        6201,
+        6174,
+        6217
+      ],
+      "input_ms": [
+        6162,
+        6145,
+        6127,
+        6120,
+        6135
+      ],
+      "commands": 180,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "7",
+      "side": "host",
+      "case": "relay cut for 5 s",
+      "runs": 5,
+      "picture_ms_max": 5912,
+      "input_ms_max": 5857,
+      "picture_ms": [
+        5888,
+        5912,
+        5897,
+        5903,
+        5849
+      ],
+      "input_ms": [
+        5839,
+        5857,
+        5849,
+        5811,
+        5838
+      ],
+      "commands": 180,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "8",
+      "side": "caller",
+      "case": "relay cut for 60 s",
+      "runs": 5,
+      "picture_ms_max": 61335,
+      "input_ms_max": 60793,
+      "picture_ms": [
+        61311,
+        61318,
+        61328,
+        61278,
+        61335
+      ],
+      "input_ms": [
+        60793,
+        60780,
+        60779,
+        60750,
+        60769
+      ],
+      "commands": 160,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "8",
+      "side": "host",
+      "case": "relay cut for 60 s",
+      "runs": 5,
+      "picture_ms_max": 61024,
+      "input_ms_max": 61121,
+      "picture_ms": [
+        60944,
+        60995,
+        61024,
+        61006,
+        60900
+      ],
+      "input_ms": [
+        61096,
+        61111,
+        61100,
+        60876,
+        61121
+      ],
+      "commands": 160,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "11",
+      "side": "caller",
+      "case": "upgrade from the relay to direct",
+      "runs": 5,
+      "picture_ms_max": 52,
+      "input_ms_max": 69,
+      "picture_ms": [
+        48,
+        46,
+        47,
+        52,
+        48
+      ],
+      "input_ms": [
+        65,
+        65,
+        69,
+        63,
+        66
+      ],
+      "commands": 500,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "11",
+      "side": "host",
+      "case": "upgrade from the relay to direct",
+      "runs": 5,
+      "picture_ms_max": 84,
+      "input_ms_max": 92,
+      "picture_ms": [
+        47,
+        65,
+        84,
+        72,
+        79
+      ],
+      "input_ms": [
+        66,
+        92,
+        87,
+        75,
+        77
+      ],
+      "commands": 500,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "12a",
+      "side": "caller",
+      "case": "direct silent for 0.5 s",
+      "runs": 5,
+      "picture_ms_max": 587,
+      "input_ms_max": 563,
+      "picture_ms": [
+        536,
+        364,
+        587,
+        364,
+        536
+      ],
+      "input_ms": [
+        553,
+        555,
+        563,
+        554,
+        559
+      ],
+      "commands": 60,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "12a",
+      "side": "host",
+      "case": "direct silent for 0.5 s",
+      "runs": 5,
+      "picture_ms_max": 587,
+      "input_ms_max": 559,
+      "picture_ms": [
+        587,
+        533,
+        532,
+        536,
+        530
+      ],
+      "input_ms": [
+        554,
+        553,
+        553,
+        558,
+        559
+      ],
+      "commands": 60,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "12b",
+      "side": "caller",
+      "case": "direct silent for 1 s",
+      "runs": 5,
+      "picture_ms_max": 1136,
+      "input_ms_max": 1078,
+      "picture_ms": [
+        997,
+        1124,
+        1136,
+        567,
+        1135
+      ],
+      "input_ms": [
+        1025,
+        1078,
+        1052,
+        1071,
+        1048
+      ],
+      "commands": 80,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "12b",
+      "side": "host",
+      "case": "direct silent for 1 s",
+      "runs": 5,
+      "picture_ms_max": 1165,
+      "input_ms_max": 1062,
+      "picture_ms": [
+        1138,
+        1123,
+        1122,
+        1165,
+        1149
+      ],
+      "input_ms": [
+        1054,
+        1051,
+        1062,
+        1015,
+        1045
+      ],
+      "commands": 80,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "12c",
+      "side": "caller",
+      "case": "direct silent for 2 s",
+      "runs": 5,
+      "picture_ms_max": 1168,
+      "input_ms_max": 1330,
+      "picture_ms": [
+        1168,
+        1008,
+        1147,
+        575,
+        1113
+      ],
+      "input_ms": [
+        1147,
+        1116,
+        1309,
+        1148,
+        1330
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "12c",
+      "side": "host",
+      "case": "direct silent for 2 s",
+      "runs": 5,
+      "picture_ms_max": 1166,
+      "input_ms_max": 1346,
+      "picture_ms": [
+        1091,
+        1096,
+        1166,
+        1094,
+        1107
+      ],
+      "input_ms": [
+        1302,
+        1285,
+        1128,
+        1346,
+        1112
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14a",
+      "side": "caller",
+      "case": "direct loses 10%",
+      "runs": 5,
+      "picture_ms_max": 156,
+      "input_ms_max": 164,
+      "picture_ms": [
+        125,
+        156,
+        141,
+        143,
+        150
+      ],
+      "input_ms": [
+        127,
+        140,
+        129,
+        164,
+        141
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14a",
+      "side": "host",
+      "case": "direct loses 10%",
+      "runs": 5,
+      "picture_ms_max": 186,
+      "input_ms_max": 165,
+      "picture_ms": [
+        174,
+        186,
+        133,
+        145,
+        138
+      ],
+      "input_ms": [
+        136,
+        129,
+        137,
+        125,
+        165
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14b",
+      "side": "caller",
+      "case": "direct loses 20%",
+      "runs": 5,
+      "picture_ms_max": 252,
+      "input_ms_max": 222,
+      "picture_ms": [
+        219,
+        171,
+        252,
+        243,
+        220
+      ],
+      "input_ms": [
+        196,
+        196,
+        178,
+        197,
+        222
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14b",
+      "side": "host",
+      "case": "direct loses 20%",
+      "runs": 5,
+      "picture_ms_max": 252,
+      "input_ms_max": 258,
+      "picture_ms": [
+        170,
+        252,
+        242,
+        207,
+        193
+      ],
+      "input_ms": [
+        150,
+        258,
+        195,
+        228,
+        184
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14c",
+      "side": "caller",
+      "case": "direct loses 30%",
+      "runs": 5,
+      "picture_ms_max": 377,
+      "input_ms_max": 476,
+      "picture_ms": [
+        234,
+        377,
+        292,
+        220,
+        321
+      ],
+      "input_ms": [
+        248,
+        476,
+        350,
+        473,
+        292
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "14c",
+      "side": "host",
+      "case": "direct loses 30%",
+      "runs": 5,
+      "picture_ms_max": 294,
+      "input_ms_max": 449,
+      "picture_ms": [
+        287,
+        238,
+        294,
+        234,
+        256
+      ],
+      "input_ms": [
+        449,
+        447,
+        281,
+        251,
+        431
+      ],
+      "commands": 600,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 0
+    },
+    {
+      "id": "5h",
+      "side": "caller",
+      "case": "row 5 with high motion",
+      "high_motion": true,
+      "runs": 5,
+      "picture_ms_max": 1134,
+      "input_ms_max": 1556,
+      "picture_ms": [
+        1134,
+        1130,
+        1125,
+        1094,
+        1133
+      ],
+      "input_ms": [
+        1556,
+        1114,
+        1528,
+        1519,
+        1533
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 212
+    },
+    {
+      "id": "5h",
+      "side": "host",
+      "case": "row 5 with high motion",
+      "high_motion": true,
+      "runs": 5,
+      "picture_ms_max": 1037,
+      "input_ms_max": 1479,
+      "picture_ms": [
+        1037,
+        1001,
+        997,
+        1012,
+        948
+      ],
+      "input_ms": [
+        1479,
+        1450,
+        1457,
+        1456,
+        1365
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 196
+    },
+    {
+      "id": "6h",
+      "side": "caller",
+      "case": "row 6 with high motion",
+      "high_motion": true,
+      "runs": 5,
+      "picture_ms_max": 1120,
+      "input_ms_max": 1550,
+      "picture_ms": [
+        1088,
+        827,
+        1115,
+        813,
+        1120
+      ],
+      "input_ms": [
+        1507,
+        1111,
+        1550,
+        1118,
+        1502
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 188
+    },
+    {
+      "id": "6h",
+      "side": "host",
+      "case": "row 6 with high motion",
+      "high_motion": true,
+      "runs": 5,
+      "picture_ms_max": 1151,
+      "input_ms_max": 1524,
+      "picture_ms": [
+        1117,
+        1087,
+        1120,
+        1151,
+        1080
+      ],
+      "input_ms": [
+        1511,
+        1091,
+        1500,
+        1100,
+        1524
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 156
+    },
+    {
+      "id": "12h",
+      "side": "caller",
+      "case": "row 12b with high motion",
+      "high_motion": true,
+      "runs": 5,
+      "picture_ms_max": 1135,
+      "input_ms_max": 1109,
+      "picture_ms": [
+        1112,
+        790,
+        1135,
+        744,
+        1094
+      ],
+      "input_ms": [
+        1109,
+        1031,
+        1054,
+        1036,
+        1057
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 180
+    },
+    {
+      "id": "12h",
+      "side": "host",
+      "case": "row 12b with high motion",
+      "high_motion": true,
+      "runs": 5,
+      "picture_ms_max": 1155,
+      "input_ms_max": 1095,
+      "picture_ms": [
+        1099,
+        1114,
+        1155,
+        1147,
+        1131
+      ],
+      "input_ms": [
+        1079,
+        1074,
+        1095,
+        1052,
+        1069
+      ],
+      "commands": 120,
+      "broken_streams": 0,
+      "hash_errors": 0,
+      "late_command_failures": 0,
+      "repeated_input": 0,
+      "refused_input": 150
+    }
+  ],
+  "cold": {
+    "samples_while_direct": 3148,
+    "relay_sockets_while_direct": 0,
+    "relay_episodes_s": [
+      8,
+      3,
+      14
+    ],
+    "closed_after_direct_back_ms": [
+      1079,
+      1078,
+      1083
+    ],
+    "closed_after_direct_back_ms_max": 1086,
+    "stalls_ms": [
+      500,
+      1000,
+      2000,
+      500,
+      1000,
+      2000,
+      500,
+      1000,
+      2000
+    ],
+    "stall_carriers_ended": 0
+  },
+  "idle": [
+    {
+      "rtt_ms": 2,
+      "leases": 8,
+      "commands": 208,
+      "command_failures": 0,
+      "relay_dials": 0,
+      "idle_ms_max": 4000
+    },
+    {
+      "rtt_ms": 100,
+      "leases": 8,
+      "commands": 208,
+      "command_failures": 0,
+      "relay_dials": 0,
+      "idle_ms_max": 4000
+    },
+    {
+      "rtt_ms": 400,
+      "leases": 8,
+      "commands": 208,
+      "command_failures": 0,
+      "relay_dials": 0,
+      "idle_ms_max": 4000
+    }
+  ],
+  "still": {
+    "minutes": 10,
+    "loss": 0.02,
+    "relay_dials": 0,
+    "dead_path_runs": 5,
+    "dead_path_picture_ms_max": 1076
+  },
+  "relay": [
+    {
+      "bytes_per_s": 400000,
+      "stalls": false,
+      "goodput_share": 0.933843228053735,
+      "wire_ratio": 1.0708523131253427,
+      "input_median_idle_ms": 403,
+      "input_median_busy_ms": 418,
+      "input_median_added_ms": 15,
+      "input_p95_added_ms": 15,
+      "dials_started": 0,
+      "dials_given_up": 0,
+      "sockets_replaced": 0
+    },
+    {
+      "bytes_per_s": 400000,
+      "stalls": true,
+      "goodput_share": 0.9338430218710808,
+      "wire_ratio": 1.0705500820226836,
+      "input_median_idle_ms": 403,
+      "input_median_busy_ms": 425,
+      "input_median_added_ms": 22,
+      "input_p95_added_ms": 592,
+      "dials_started": 4,
+      "dials_given_up": 2,
+      "sockets_replaced": 2
+    },
+    {
+      "bytes_per_s": 1000000,
+      "stalls": false,
+      "goodput_share": 0.9567754171293715,
+      "wire_ratio": 1.0452421005458048,
+      "input_median_idle_ms": 403,
+      "input_median_busy_ms": 406,
+      "input_median_added_ms": 3,
+      "input_p95_added_ms": 4,
+      "dials_started": 0,
+      "dials_given_up": 0,
+      "sockets_replaced": 0
+    },
+    {
+      "bytes_per_s": 1000000,
+      "stalls": true,
+      "goodput_share": 0.9566693579562953,
+      "wire_ratio": 1.0453608264661816,
+      "input_median_idle_ms": 403,
+      "input_median_busy_ms": 411,
+      "input_median_added_ms": 8,
+      "input_p95_added_ms": 580,
+      "dials_started": 4,
+      "dials_given_up": 3,
+      "sockets_replaced": 1
+    },
+    {
+      "bytes_per_s": 2500000,
+      "stalls": false,
+      "goodput_share": 0.9659704091832683,
+      "wire_ratio": 1.0352554217769463,
+      "input_median_idle_ms": 404,
+      "input_median_busy_ms": 404,
+      "input_median_added_ms": 0,
+      "input_p95_added_ms": 0,
+      "dials_started": 0,
+      "dials_given_up": 0,
+      "sockets_replaced": 0
+    },
+    {
+      "bytes_per_s": 2500000,
+      "stalls": true,
+      "goodput_share": 0.9659725945795711,
+      "wire_ratio": 1.0352533720888633,
+      "input_median_idle_ms": 403,
+      "input_median_busy_ms": 409,
+      "input_median_added_ms": 6,
+      "input_p95_added_ms": 586,
+      "dials_started": 4,
+      "dials_given_up": 0,
+      "sockets_replaced": 4
+    }
+  ],
+  "owner_stop": {
+    "runs": 11,
+    "max_ms": 19,
+    "relay_stall_ms_max": 1,
+    "after_barrier": 0,
+    "cases": [
+      "after the change to the relay",
+      "direct",
+      "direct silent",
+      "during an address change",
+      "during the change to direct",
+      "relay",
+      "relay stalled",
+      "relay stalled for a while",
+      "turn",
+      "while the relay is dialed",
+      "without any route"
+    ]
+  },
+  "forced_relay": {
+    "runs": 39,
+    "network_calls": 0,
+    "datagrams": 0
+  },
+  "schedules": {
+    "runs": 1200,
+    "simulated_hours": 21.289601166666653,
+    "commands": 17676,
+    "cuts": 604,
+    "false_suspicions": 0,
+    "late_suspicions": 0,
+    "forced_relay_runs": 400,
+    "forced_relay_udp_calls": 0,
+    "busy_relay_runs": 99,
+    "single_socket_deaths": 200,
+    "single_socket_deaths_missed": 0,
+    "slowest_suspicion_ms": 4078
+  }
+}
