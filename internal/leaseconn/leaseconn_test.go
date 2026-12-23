@@ -587,7 +587,22 @@ func TestCommandWithoutARoute(t *testing.T) {
 	w := newWire(tunnel.PathDirectLAN)
 	p.add(t, w)
 	p.connect(t)
-	go echo(p.host)
+	received, reply := make(chan struct{}), make(chan struct{})
+	go func() {
+		st, err := p.host.AcceptStream(t.Context())
+		if err != nil {
+			return
+		}
+		defer st.Close()
+		buf := make([]byte, len("slow"))
+		if _, err := io.ReadFull(st, buf); err != nil {
+			t.Error(err)
+		}
+		close(received)
+		go echo(p.host)
+		<-reply
+		_, _ = st.Write(buf)
+	}()
 	defer p.caller.Busy()()
 	say := func(st tunnel.Stream, word string) error {
 		if _, err := st.Write([]byte(word)); err != nil {
@@ -609,11 +624,18 @@ func TestCommandWithoutARoute(t *testing.T) {
 		}
 		return st
 	}
+	// The peer has this one and has not answered it when the route dies: it
+	// may be doing it, so the Caller must not call it undone.
+	slow := make(chan error, 1)
+	go func() { slow <- say(open(), "slow") }()
+	<-received
+	time.Sleep(100 * time.Millisecond) // more than a round trip
 	running := open()
 	if err := say(running, "before"); err != nil {
 		t.Fatal(err)
 	}
 	w.cut.Store(true)
+	time.Sleep(100 * time.Millisecond) // what was under way has arrived
 	cut := time.Now()
 	early := make(chan error, 1)
 	go func() { early <- say(open(), "too early") }()
@@ -621,7 +643,7 @@ func TestCommandWithoutARoute(t *testing.T) {
 	waiting := make(chan error, 1)
 	go func() { waiting <- say(open(), "waits") }()
 	err := <-early
-	if d := time.Since(cut); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline || d < 15*time.Second || d > 16*time.Second {
+	if d := time.Since(cut); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline || d < 14900*time.Millisecond || d > 16*time.Second {
 		t.Fatalf("the early command ended after %v with %v", d, err)
 	}
 	w.cut.Store(false)
@@ -630,6 +652,10 @@ func TestCommandWithoutARoute(t *testing.T) {
 	}
 	if err := say(running, "after"); err != nil {
 		t.Fatalf("the running stream: %v", err)
+	}
+	close(reply)
+	if err := <-slow; err != nil {
+		t.Fatalf("the command the peer had received: %v", err)
 	}
 }
 

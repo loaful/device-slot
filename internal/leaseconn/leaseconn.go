@@ -123,6 +123,7 @@ type Conn struct {
 	accepted      chan tunnel.Stream
 	open          atomic.Int64
 	streamsOpened atomic.Uint64
+	heard         atomic.Int64 // when a packet last arrived, in Unix nanoseconds
 	bytes         counters
 	dataEnded     atomic.Bool
 
@@ -219,8 +220,13 @@ func wake(ch chan struct{}) {
 	}
 }
 
-func (c *Conn) deliverRoom(k route.Class, b []byte) { c.lanes[k].pc.deliver(b, true) }
-func (c *Conn) deliverUDP(k route.Class, b []byte)  { c.lanes[k].pc.deliver(b, false) }
+func (c *Conn) deliverRoom(k route.Class, b []byte) { c.deliver(k, b, true) }
+func (c *Conn) deliverUDP(k route.Class, b []byte)  { c.deliver(k, b, false) }
+
+func (c *Conn) deliver(k route.Class, b []byte, room bool) {
+	c.heard.Store(time.Now().UnixNano())
+	c.lanes[k].pc.deliver(b, room)
+}
 
 // clock drives the selector and ends a lease that nothing reaches any more.
 func (c *Conn) clock() {

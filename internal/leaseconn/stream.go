@@ -116,22 +116,25 @@ func (g *guarded) Write(p []byte) (int, error) {
 
 func (g *guarded) why(err error) error {
 	if err != nil && g.unrouted.Load() {
-		return envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s", int(openWait/time.Second))
+		return envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s; a request that was just being sent may have arrived", int(openWait/time.Second))
 	}
 	return err
 }
 
 // giveUpUnrouted ends what was opened while no route worked and got no answer
-// within openWait: a command waits that long and no longer, while a stream
-// that the peer has answered outlives a much longer outage.
+// within openWait: a command waits that long and no longer. When packets still
+// arrived a round trip after an open, the peer may have the request and be
+// running it, so that one outlives the outage, like everything the peer has
+// answered.
 func (c *Conn) giveUpUnrouted() {
 	if c.sel.Unheard() < openWait {
 		return
 	}
+	known := time.Unix(0, c.heard.Load()).Add(-c.sel.RTT())
 	c.mu.Lock()
 	var late []*guarded
 	for g := range c.streams {
-		if g.opened && !g.answered.Load() && time.Since(g.since) > openWait {
+		if g.opened && !g.answered.Load() && time.Since(g.since) > openWait && g.since.After(known) {
 			late = append(late, g)
 		}
 	}
