@@ -75,7 +75,7 @@ type lane struct {
 	firstAt time.Duration // when the oldest queued packet came
 	signals [][]byte
 
-	asksAt time.Duration // first packet that is owed an acknowledgement since one was received, or the last nudge
+	asksAt time.Duration // first packet that is owed an acknowledgement since one was received, or since it last started over
 	nudged int           // nudges since the last packet received
 
 	cancel  func() // of the dial under way
@@ -690,6 +690,7 @@ func (s *Selector) assign(now time.Duration) {
 }
 
 func (s *Selector) pathChanged(c Class) {
+	s.lanes[c].asksAt = never // it starts over: what it sends from now on is owed an answer
 	v := s.via[c]
 	if v == viaNone || s.cfg.PathChanged == nil {
 		return
@@ -717,8 +718,12 @@ func (s *Selector) reset(x slot) {
 // Loss without congestion leaves QUIC a window of two packets, and each pair
 // that is lost costs a probe timeout, twice as long every time: a keyframe
 // then takes a second. The route's own pings, twenty a second, show that the
-// path works.
+// path works. A route suspected of silence is left alone: the end of that, one
+// way or the other, starts the connection over by itself.
 func (s *Selector) nudge(now time.Duration) {
+	if s.bad != never && s.badQuiet {
+		return
+	}
 	for c := Class(0); c < Classes; c++ {
 		ln, v := &s.lanes[c], s.via[c]
 		if v == viaNone || slot(v).relay() || ln.asksAt == never || ln.nudged >= nudges {
@@ -728,7 +733,6 @@ func (s *Selector) nudge(now time.Duration) {
 		if !p.asking || !p.answered || p.silent(now) || now-p.answer > answersNow || now-ln.asksAt < unansweredFor+p.rtt()*3/2 {
 			continue
 		}
-		ln.asksAt = now
 		ln.nudged++
 		s.pathChanged(c)
 	}

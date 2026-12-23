@@ -33,7 +33,6 @@ type wire struct {
 	cut   atomic.Bool
 	loss  atomic.Int64 // percent
 	ends  [2]*wireEnd
-	log   func(from int, b []byte, lost bool)
 }
 
 type wireEnd struct {
@@ -57,15 +56,7 @@ func newWire(path tunnel.PathKind) *wire {
 func (e *wireEnd) Path() tunnel.PathKind { return e.w.path }
 
 func (e *wireEnd) Send(b []byte) error {
-	lost := e.w.cut.Load() || e.cut.Load() || mathrand.Int64N(100) < e.w.loss.Load()
-	if e.w.log != nil {
-		from := 0
-		if e == e.w.ends[1] {
-			from = 1
-		}
-		e.w.log(from, b, lost)
-	}
-	if lost {
+	if e.w.cut.Load() || e.cut.Load() || mathrand.Int64N(100) < e.w.loss.Load() {
 		return nil
 	}
 	b = bytes.Clone(b)
