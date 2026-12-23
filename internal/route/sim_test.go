@@ -71,6 +71,30 @@ func (e events) Swap(i, j int) { e[i], e[j] = e[j], e[i] }
 func (e *events) Push(x any)   { *e = append(*e, x.(event)) }
 func (e *events) Pop() any     { x := (*e)[len(*e)-1]; *e = (*e)[:len(*e)-1]; return x }
 
+// A Host that cannot follow the Caller's choice yet follows it as soon as it
+// can: the choice is stated in every ping, not once.
+func TestSelectorFollowsAChoiceThatComesEarly(t *testing.T) {
+	s := newSim(t, 1, Auto, 2*ms, 400*ms)
+	s.direct(TURN)
+	s.run(2 * time.Second)
+	caller, host := s.side[0], s.side[1]
+	a, b := &simUDP{from: caller, kind: Direct}, &simUDP{from: host, kind: Direct}
+	a.peer, b.peer = b, a
+	_ = caller.sel.AddUDP(Direct, a)
+	caller.sel.mu.Lock()
+	caller.sel.move(caller.sel.cfg.Now(), Direct, false)
+	caller.sel.mu.Unlock()
+	s.run(200 * ms)
+	if got := host.sel.Status().Serving; got != TURN {
+		t.Fatalf("host serves %v without a direct route", got)
+	}
+	_ = host.sel.AddUDP(Direct, b)
+	s.run(3 * time.Second)
+	if c, h := caller.sel.Status().Serving, host.sel.Status().Serving; c != Direct || h != Direct {
+		t.Fatalf("caller serves %v, host %v\n%s", c, h, s.trace())
+	}
+}
+
 func (s *sim) at(d time.Duration, do func()) {
 	s.n++
 	heap.Push(&s.q, event{s.now + d, s.n, do})

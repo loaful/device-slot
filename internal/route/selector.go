@@ -1053,15 +1053,18 @@ func (s *Selector) hear(p *probe, st ping, now time.Duration) {
 	if s.cfg.Caller || int32(st.seq-s.seq) <= 0 {
 		return
 	}
-	// The Caller chose again: follow it if this side can.
-	s.seq = st.seq
-	if s.choice != None && s.choice != st.serving && s.usable(st.serving) &&
-		(st.serving == Relay || !s.probes[st.serving].silent(now)) {
+	// The Caller chose again: follow it if this side can. If it cannot yet, the
+	// choice stays unread, and the next ping brings it again.
+	if s.choice != st.serving {
+		if s.choice == None || !s.usable(st.serving) || st.serving != Relay && s.probes[st.serving].silent(now) {
+			return
+		}
 		if s.bad == never {
 			s.quietSince = now
 		}
 		s.move(now, st.serving, st.serving == Relay)
 	}
+	s.seq = st.seq
 }
 
 func (s *Selector) publish(now time.Duration) {
