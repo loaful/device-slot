@@ -2,7 +2,6 @@ package lend
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"fmt"
 	"net"
@@ -29,7 +28,7 @@ import (
 )
 
 const (
-	defaultWorkerDataDialTimeout = tunnel.DefaultRelayDialTimeout
+	defaultWorkerDataDialTimeout = DefaultRelayDialTimeout
 	// defaultTerminalNoticeTimeout bounds the post-barrier owner_revoked ack
 	// wait (v0.9.0 spec §10.3: <=250 ms, never before the access barrier).
 	defaultTerminalNoticeTimeout = 250 * time.Millisecond
@@ -346,7 +345,7 @@ type WorkerConfig struct {
 	TURNURI           string                 // owner-only TURN/UDP URI (auto mode only; never from peer)
 	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
-	LinkGrace         time.Duration // carrier-recovery window; 0 uses session.DefaultGrace
+	OpenLease         LeaseOpener // makes the lease's transport (internal/leaseconn). Required.
 	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
 	DialUpstream      func(ctx context.Context) (net.Conn, error)
 	// HostDriver opens device access and serves the granted capabilities
@@ -358,20 +357,18 @@ type WorkerConfig struct {
 	HTTPClient   *http.Client
 	OwnerName    string
 
-	Now                    func() time.Time
-	NowMono                func() time.Duration
-	SelfPID                int
-	PIDAlive               func(int) bool
-	Watchdog               tunnel.WatchdogConfig
-	DataDialTimeout        time.Duration
-	DirectWaitCap          time.Duration
-	DirectHandshakeTimeout time.Duration
-	STUNGatherTimeout      time.Duration
-	AcceptTimeout          time.Duration
-	HandshakeTimeout       time.Duration
-	TerminalNoticeTimeout  time.Duration
-	PoolLockTimeout        time.Duration
-	DispatchLockTimeout    time.Duration
+	Now                   func() time.Time
+	NowMono               func() time.Duration
+	SelfPID               int
+	PIDAlive              func(int) bool
+	DataDialTimeout       time.Duration
+	DirectWaitCap         time.Duration
+	STUNGatherTimeout     time.Duration
+	AcceptTimeout         time.Duration
+	HandshakeTimeout      time.Duration
+	TerminalNoticeTimeout time.Duration
+	PoolLockTimeout       time.Duration
+	DispatchLockTimeout   time.Duration
 	// Bounded 429 rate-limit backoff for host broker dials (spec D5.3).
 	// Zero uses defaults (2 retries, 250ms..1s); negative RateLimitMaxRetries disables retries.
 	RateLimitMaxRetries     int
@@ -388,9 +385,7 @@ type WorkerConfig struct {
 	OnWDAStatus func(status string)
 
 	// Optional screen-lane overrides for deterministic hermetic tests.
-	ScreenHandler        tunnel.ScreenHostHandler
-	RelayScreenMaxFrames uint64
-	RelayScreenMaxBytes  uint64
+	ScreenHandler tunnel.ScreenHostHandler
 }
 
 //go:noinline
@@ -529,7 +524,6 @@ type reservedGrant struct {
 	requiresBoot   bool
 	grant          *Grant
 	hostPriv       ed25519.PrivateKey
-	hostEphPriv    *ecdh.PrivateKey
 	leaseDL        *tunnel.DualDeadline
 	ctlSrv         ControlHandle
 	rights         Rights
@@ -561,8 +555,8 @@ type termSignal struct {
 //     DualDeadline once at issuance (enforced through Accept, bridge, tunnel,
 //     and supervisor), persists mandatory audit.jsonl, and requires a timely
 //     digest-matching Accept (rolling back on failure).
-//  5. Serves the live E2EE tunnel over /v1/data with WS + encrypted keepalive
-//     and dual wall/monotonic per-frame deadlines under a single-cause
+//  5. Serves the lease over the transport Negotiate gives it, with dual
+//     wall/monotonic deadlines on every read and write, under a single-cause
 //     supervisor. Ends with exactly ONE ordered cleanup and propagates any
 //     unrecovered cleanup error instead of silently reporting success.
 func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerResult, error) {
@@ -953,7 +947,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				// Spec §3.3: fixed props are exposed only for info and debug, never view or interact.
 				grantProps = resSlot.deviceProps
 			}
-			grant, hostPriv, hostEphPriv, gerr := BuildSignedGrant(req, GrantSpec{
+			grant, hostPriv, _, gerr := BuildSignedGrant(req, GrantSpec{
 				Platform:       resSlot.platform,
 				DeviceKind:     resSlot.deviceKind,
 				WDAEligibility: resSlot.wdaEligibility,
@@ -978,7 +972,6 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 			resSlot.grant = grant
 			resSlot.hostPriv = hostPriv
-			resSlot.hostEphPriv = hostEphPriv
 			resSlot.rights = sel.Rights
 			resSlot.ttl = sel.TTL
 			granted = &resSlot
@@ -1025,12 +1018,12 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 
 	// Step 5: Post-Accept live lend phase sharing the EXACT issuance-anchored
 	// DualDeadline (S2-1) and pre-bound ControlServer.
-	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, inv.CallerPub, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended")
+	return serveGrantedHostSession(ctx, cfg, inv.BrokerURL, callerFP, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", cfg.ownerName(), "lend_ended")
 }
 
 func serveGrantedHostSession(
 	ctx context.Context, cfg WorkerConfig,
-	brokerURL, callerFP string, expectedCallerPub ed25519.PublicKey,
+	brokerURL, callerFP string,
 	bootResIn *BootstrapResult,
 	granted *reservedGrant, termCh <-chan termSignal, signalTerm func(termSignal),
 	lgate *leaseGate,
@@ -1039,45 +1032,27 @@ func serveGrantedHostSession(
 	tk := granted.grant.Ticket
 	leaseDL := granted.leaseDL
 	ctlSrv := granted.ctlSrv
-	// callerSigPub, when set, is required as CallerSig on every data-lane
-	// carrier: on claim sessions (the authenticated bootstrap purpose) it is
-	// the ticket's CallerIDPub.
-	callerSigPub := HostCallerSigPub(bootResIn)
-
-	var (
-		bootPhaseMu  sync.Mutex
-		bootPhases   []string
-		bootTerminal bool
-		bootLink     *session.Link
-	)
+	// The phases of a cold boot reach the Caller in order, and those from
+	// before the lease had a transport as well.
+	bootPhases := make(chan string, 16)
+	var bootPhaseMu sync.Mutex
+	lastBootPhase := ""
 	onBootPhase := func(phase string) {
 		if !tunnel.ValidBootPhase(phase) {
 			return
 		}
 		bootPhaseMu.Lock()
-		if bootTerminal {
-			bootPhaseMu.Unlock()
-			return
-		}
-		if len(bootPhases) == 0 || bootPhases[len(bootPhases)-1] != phase {
-			if len(bootPhases) >= 8 {
-				copy(bootPhases[1:], bootPhases[2:])
-				bootPhases[len(bootPhases)-1] = phase
-			} else {
-				bootPhases = append(bootPhases, phase)
+		over := lastBootPhase == tunnel.BootPhaseReady || lastBootPhase == tunnel.BootPhaseFailed
+		news := !over && phase != lastBootPhase
+		if news {
+			lastBootPhase = phase
+			select {
+			case bootPhases <- phase:
+			default:
 			}
 		}
-		if phase == tunnel.BootPhaseReady || phase == tunnel.BootPhaseFailed {
-			bootTerminal = true
-		}
-		if bootLink != nil {
-			// Serialize live sends with replay under bootPhaseMu so a live
-			// phase can never overtake replayed history or leave a stale
-			// non-terminal phase after ready/failed (enqueueCtl is non-blocking).
-			bootLink.SendBootPhase(phase)
-		}
 		bootPhaseMu.Unlock()
-		if cfg.OnBootPhase != nil {
+		if !over && cfg.OnBootPhase != nil {
 			cfg.OnBootPhase(phase)
 		}
 	}
@@ -1142,29 +1117,9 @@ func serveGrantedHostSession(
 		return gate.CheckActive()
 	}
 
-	dataDialer, err := NewLendDataDialer(brokerURL, granted.grant.DataRouteID, cfg.HTTPClient)
-	if err != nil {
-		_ = gate.Revoke(envelope.CodeInternal)
-		bridge.WaitCleanup()
-		var relErr error
-		if bridge.CleanupPending() {
-			lgate.settleReuse(envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending: device cleanup could not be verified", RedactedDeviceID(tk.Platform, tk.Serial)))
-			relErr = markLendCleanupPending(cfg.StateDir, tk.Serial, tk.Platform, tk.DeviceKind, tk.LeaseID, tk.Fence, "device cleanup unconfirmed during "+auditExecutor+" teardown", cfg.now(), cfg.poolLockTimeout())
-		} else {
-			lgate.settleReuse(nil)
-			relErr = releaseLendSlotInPoolWithRetry(cfg.StateDir, tk.Serial, tk.LeaseID, tk.Fence, cfg.poolLockTimeout())
-		}
-		_ = ctlSrv.Close()
-		_ = bridge.Close()
-		if relErr != nil {
-			return WorkerResult{}, envelope.New(envelope.As(err).Code, "%s (pool release failed: %v)", envelope.As(err).Message, relErr)
-		}
-		return WorkerResult{}, err
-	}
-
 	var hs hostcap.Session
 	var host *session.Host
-	var hostLink *session.Link // the lease's link, for its telemetry
+	var lease Lease
 	var wdaStatusMu sync.Mutex
 	var wdaStatus string
 	setWDAStatus := func(st string) {
@@ -1252,164 +1207,40 @@ func serveGrantedHostSession(
 			}
 		}()
 
-		var (
-			negRes    HostNegotiateResult
-			negParams HostNegotiateParams
-			dialErr   error
-		)
-		wdCfg := cfg.Watchdog
-		if wdCfg.NowMono == nil {
-			wdCfg.NowMono = cfg.NowMono
-		}
-
-		bootRes := bootResIn
-		if dialErr == nil {
-			negParams = HostNegotiateParams{
-				Boot:                   bootRes,
-				HostPriv:               granted.hostPriv,
-				HostEphPriv:            granted.hostEphPriv,
-				ExpectedCallerPub:      expectedCallerPub,
-				DataDialer:             dataDialer,
-				Direct:                 cfg.Direct,
-				STUNURI:                cfg.effectiveSTUNURI(),
-				STUNGatherTimeout:      cfg.STUNGatherTimeout,
-				TURNURI:                cfg.TURNURI,
-				TURNCredential:         cfg.TURNCredential,
-				DirectWaitCap:          cfg.DirectWaitCap,
-				DirectHandshakeTimeout: cfg.DirectHandshakeTimeout,
-				RelayDialTimeout:       cfg.dataDialTimeout(),
-				LeaseDL:                leaseDL,
-				CtlDL:                  ctlDL,
-				CheckFence:             gateFenceCheck,
-				CtlCheckFence:          ctlGenCheck,
-				Watchdog:               wdCfg,
-				Now:                    cfg.now,
-				NowMono:                cfg.NowMono,
-			}
-			negRes, dialErr = NegotiateHostSession(negCtx, negParams)
-		}
+		neg, dialErr := Negotiate(negCtx, NegotiateParams{
+			Boot:              bootResIn,
+			Key:               granted.hostPriv,
+			Broker:            brokerURL,
+			HTTPClient:        cfg.HTTPClient,
+			Open:              cfg.OpenLease,
+			Direct:            cfg.Direct,
+			STUNURI:           cfg.effectiveSTUNURI(),
+			STUNGatherTimeout: cfg.STUNGatherTimeout,
+			TURNURI:           cfg.TURNURI,
+			TURNCredential:    cfg.TURNCredential,
+			RelayDialTimeout:  cfg.dataDialTimeout(),
+			Limit:             cfg.DirectWaitCap,
+			LeaseDL:           leaseDL,
+			CtlDL:             ctlDL,
+			CheckFence:        gateFenceCheck,
+			CheckCtlFence:     ctlGenCheck,
+			Now:               cfg.now,
+		})
 		close(negStop)
 		cancelNeg()
 		<-negWatchDone
 
-		dialPhase = negRes.Phase
-		dialFallback = negRes.FallbackReason
-		dialOwnerAttr = negRes.OwnerAttribution
-		dialSetupDur = negRes.SetupDuration
-		var hostTr *session.Link
-		if negRes.Session != nil {
-			// The lease-scoped session over successive carriers (v0.9.0
-			// spec §6, §8): a lost relay carrier is replaced through the
-			// rendezvous ladder within the grace window; Done closes only
-			// when the logical session ends.
-			recAuth := tunnel.HostAuth{
-				Ticket:           tk,
-				HostPriv:         granted.hostPriv,
-				HostEphPriv:      granted.hostEphPriv,
-				CheckFence:       gateFenceCheck,
-				CheckDeadline:    leaseDL.Check,
-				CtlCheckFence:    ctlGenCheck,
-				CtlCheckDeadline: ctlDL.Check,
-				Route:            granted.grant.DataRouteID,
-			}
-			if callerSigPub != nil {
-				recAuth.ExpectedCallerEd25519 = callerSigPub
-			}
-			ladder := func(guard func(tunnel.PathKind, uint64, uint64) error) tunnel.RelayRecovery {
-				a := recAuth
-				return tunnel.RelayRecovery{
-					Ticket: tk,
-					Host:   &a,
-					Mux:    tunnel.MuxConfig{DialData: dataDialer, Watchdog: wdCfg, Now: cfg.Now, NowMono: cfg.NowMono},
-					Guard:  guard,
-				}
-			}
-			relay := func(rctx context.Context, r session.Round) (session.Carrier, error) {
-				return ladder(r.Guard).Dial(rctx, r.RGens())
-			}
-			direct := func(rctx context.Context, r session.Round) (session.Carrier, error) {
-				return DirectRecovery{
-					Ladder:   ladder(r.Guard),
-					Provider: cfg.Direct,
-					Params:   HostRecoveryParams(negParams),
-				}.Dial(rctx, r.RGens(), r.Guard)
-			}
-			var recover session.RecoverFunc
-			switch mode := granted.grant.EffectiveTransport; {
-			case mode == TransportRelay || cfg.Direct == nil && mode != TransportDirect:
-				recover = relay
-			case mode == TransportDirect && cfg.Direct != nil:
-				recover = direct
-			case mode == TransportDirect:
-				// No direct provider: a forced-direct lease is not recovered.
-			default:
-				recover = func(rctx context.Context, r session.Round) (session.Carrier, error) {
-					return AutoRecovery{
-						Direct: DirectRecovery{Ladder: ladder(r.Guard), Provider: cfg.Direct, Params: HostRecoveryParams(negParams)},
-						Relay:  ladder(r.Guard),
-						Delay:  session.DefaultRaceDelay,
-					}.Dial(rctx, r.RGens(), r.Guard)
-				}
-			}
-			// Governed candidates (v0.9.0 spec §9): the Caller asks for one
-			// over ctl; it pairs on the candidate ladder and waits for the
-			// Caller's Commit while it is measured. Forced relay and a
-			// lease without a direct provider have nothing to govern.
-			var candidate func(context.Context, session.Round, tunnel.PathKind) (session.Carrier, error)
-			if mode := granted.grant.EffectiveTransport; mode != TransportRelay && cfg.Direct != nil {
-				candidate = func(rctx context.Context, r session.Round, path tunnel.PathKind) (session.Carrier, error) {
-					rr := ladder(r.Guard)
-					rr.Names = tunnel.CandidateNames(r.Candidate)
-					rr.Ladder.CommitWait = r.CommitWait
-					if path == tunnel.PathRelay {
-						if mode == TransportDirect {
-							return nil, envelope.New(envelope.CodeGuardRefused, "relay candidate under forced direct transport")
-						}
-						return rr.Dial(rctx, r.RGens())
-					}
-					params := HostRecoveryParams(negParams)
-					params.Class = CandidateClass(path)
-					return DirectRecovery{
-						Ladder:   rr,
-						Provider: cfg.Direct,
-						Params:   params,
-					}.Dial(rctx, r.RGens(), r.Guard)
-				}
-			}
-			var network func() string
-			if cfg.Direct != nil {
-				network = NetworkDigest(cfg.Direct, HostRecoveryParams(negParams).Token)
-			}
-			var wakePeer, awaitWake func(context.Context, session.Round) error
-			if recover != nil {
-				wakePeer = func(rctx context.Context, r session.Round) error { return ladder(nil).WakePeer(rctx, r.RGens()) }
-				awaitWake = func(rctx context.Context, r session.Round) error { return ladder(nil).AwaitWake(rctx, r.RGens()) }
-			}
-			hostTr = session.NewLink(negRes.Session, session.LinkConfig{
-				Network:       network,
-				WakePeer:      wakePeer,
-				AwaitWake:     awaitWake,
-				Grace:         cfg.LinkGrace,
-				Candidate:     candidate,
-				Recover:       recover,
-				LeaseDeadline: func() time.Time { return time.Now().Add(leaseDL.Remaining()) },
-				Admit: func() error {
-					if gate.Stopped() {
-						return envelope.New(envelope.CodePreempted, "owner stopped the lease")
-					}
-					return leaseDL.Check()
-				},
-			})
-			hostLink = hostTr
-		}
+		dialPhase, dialFallback, dialSetupDur = neg.Phase, neg.FallbackReason, neg.Setup
+		dialOwnerAttr = &neg.Attribution
+		lease = neg.Lease
 
-		if dialErr != nil || hostTr == nil {
+		if dialErr != nil {
 			if sig := earlySig.Load(); sig != nil {
 				chosen = *sig
 			} else if leaseDL.IsExpired() {
 				chosen = termSignal{cause: CauseExpired, detail: "lease expired before path commit", code: envelope.CodeLeaseExpired}
 			} else {
-				c := negRes.Cause
+				c := neg.Cause
 				if !c.Valid() {
 					c = tunnel.CauseTransportError
 				}
@@ -1418,32 +1249,17 @@ func serveGrantedHostSession(
 			hasChosen = true
 		} else {
 			dialPhase = tunnel.PhaseActive
-			hostAuth := &tunnel.HostAuth{
-				Ticket:        tk,
-				HostPriv:      granted.hostPriv,
-				HostEphPriv:   granted.hostEphPriv,
-				CheckDeadline: leaseDL.Check,
-				CheckFence:    gateFenceCheck,
-				Route:         granted.grant.DataRouteID,
-			}
-			if callerSigPub != nil {
-				hostAuth.ExpectedCallerEd25519 = callerSigPub
-			}
 			var serveErr error
-			host, serveErr = session.AttachHost(hostTr, gate)
+			host, serveErr = session.AttachHost(lease, gate)
 			if serveErr == nil {
 				lgate.attachHost(host)
-				hs, serveErr = cfg.HostDriver.Serve(bridge, hostTr, hostcap.ServeSpec{
-					Gate:                 gate,
-					RequireCommit:        true,
-					Ticket:               tk,
-					RelayScreen:          tunnel.NewRelayScreenAttacher(dataDialer, hostAuth),
-					RelayScreenMaxFrames: cfg.RelayScreenMaxFrames,
-					RelayScreenMaxBytes:  cfg.RelayScreenMaxBytes,
-					StateDir:             cfg.StateDir,
-					Now:                  cfg.now,
-					ScreenHandler:        cfg.ScreenHandler,
-					OnWDAStatus:          setWDAStatus,
+				hs, serveErr = cfg.HostDriver.Serve(bridge, lease, hostcap.ServeSpec{
+					Gate:          gate,
+					Ticket:        tk,
+					StateDir:      cfg.StateDir,
+					Now:           cfg.now,
+					ScreenHandler: cfg.ScreenHandler,
+					OnWDAStatus:   setWDAStatus,
 					OnCallerReleased: func(tunnel.TerminalNotice) {
 						// Host-owned constant detail: never persist caller-supplied free text (S2-3).
 						signalTerm(termSignal{
@@ -1454,9 +1270,9 @@ func serveGrantedHostSession(
 					},
 				})
 			} else {
-				// Stop passed the barrier snapshot while the carrier was
+				// Stop passed the barrier snapshot while the lease was
 				// committing: it never serves.
-				_ = hostTr.Close()
+				_ = lease.Close()
 				chosen = termSignal{cause: CauseOwnerRevoked, detail: "stopped before serving", code: envelope.CodePreempted}
 				if sig := earlySig.Load(); sig != nil {
 					chosen = *sig
@@ -1468,21 +1284,16 @@ func serveGrantedHostSession(
 				// Only a driver/device mismatch fails here: end the grant
 				// on the transport, with no capability ever served.
 				hs, host = nil, nil
-				_ = hostTr.Close()
+				_ = lease.Close()
 				chosen = termSignal{cause: string(tunnel.CauseTransportError), detail: closedDetailForCause(tunnel.CauseTransportError), code: envelope.As(serveErr).Code}
 				hasChosen = true
 			}
 			if serveErr == nil && !gate.Stopped() {
-				bootPhaseMu.Lock()
-				for _, p := range bootPhases {
-					hostTr.SendBootPhase(p)
-				}
-				bootLink = hostTr
-				bootPhaseMu.Unlock()
+				go sendBootPhases(lease, bootPhases)
 			}
 			if serveErr == nil && !gate.Stopped() && cfg.OnGrantActivated != nil {
 				var actOwnerAttr *PathAttribution
-				if a := hostTr.LocalAttribution(); a != nil {
+				if a := lease.LocalAttribution(); a != nil {
 					cp := a.Sanitized()
 					actOwnerAttr = &cp
 				}
@@ -1497,13 +1308,13 @@ func serveGrantedHostSession(
 					Rights:           granted.rights,
 					CallerFP:         callerFP,
 					Broker:           brokerURL,
-					Path:             string(hostTr.Path()),
+					Path:             string(lease.Path()),
 					FallbackReason:   dialFallback,
 					OwnerAttribution: actOwnerAttr,
 					StartedAt:        granted.startedAt,
 					ExpiresAt:        granted.expiresWall,
 					ControlSocket:    resolveControlSocketPath(ctlSrv, cfg.StateDir, tk.LeaseID),
-					Link:             func() LinkStatus { return LinkStatusOf(hostTr.Telemetry()) },
+					Link:             lease.LinkStatus,
 					WDAStatus:        getWDAStatus,
 				})
 			}
@@ -1530,7 +1341,7 @@ func serveGrantedHostSession(
 				case <-ctx.Done():
 					chosen = termSignal{cause: CauseInterrupted, detail: "interrupted", code: envelope.CodePreempted}
 					hasChosen = true
-				case <-hostTr.Done():
+				case <-lease.Done():
 					select {
 					case sig := <-termCh:
 						chosen = sig
@@ -1538,7 +1349,7 @@ func serveGrantedHostSession(
 						if leaseDL.IsExpired() {
 							chosen = termSignal{cause: CauseExpired, detail: "lease deadline reached", code: envelope.CodeLeaseExpired}
 						} else {
-							rep := hostTr.CloseReport()
+							rep := lease.CloseReport()
 							chosen = termSignal{cause: string(rep.Cause), detail: closedDetailForCause(rep.Cause), code: envelope.CodeLeaseExpired}
 						}
 					}
@@ -1657,9 +1468,8 @@ func serveGrantedHostSession(
 		histCallerAttr = &cp
 	}
 	var histLink *LinkStatus
-	if hostLink != nil {
-		ls := LinkStatusOf(hostLink.Telemetry())
-		ls = ls.Ended()
+	if lease != nil {
+		ls := lease.LinkStatus().Ended()
 		histLink = &ls
 	}
 	redactedID := RedactedDeviceID(tk.Platform, tk.Serial)
@@ -1738,6 +1548,23 @@ func serveGrantedHostSession(
 		return res, cleanupErr
 	}
 	return res, nil
+}
+
+// sendBootPhases passes the phases on until the last one, or the end of lease.
+func sendBootPhases(lease Lease, phases <-chan string) {
+	for {
+		select {
+		case <-lease.Done():
+			return
+		case p := <-phases:
+			ctx, cancel := context.WithTimeout(context.Background(), attributionTimeout)
+			err := lease.SendBootPhase(ctx, p)
+			cancel()
+			if err != nil || p == tunnel.BootPhaseReady || p == tunnel.BootPhaseFailed {
+				return
+			}
+		}
+	}
 }
 
 func leaseCodecFor(platform string, caps tunnel.Capabilities) string {

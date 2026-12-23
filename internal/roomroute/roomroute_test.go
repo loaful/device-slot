@@ -91,7 +91,7 @@ type side struct {
 
 func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.Mode) *side {
 	t.Helper()
-	room, err := New(url, relayproto.NewRoomTransport(nil), secret, caller)
+	room, err := New(url, relayproto.NewRoomTransport(nil, nil), secret, caller)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func startSide(t *testing.T, url string, secret []byte, caller bool, mode route.
 	deliver := func(c route.Class, b []byte) { s.in <- c.String() + " " + string(b) }
 	s.sel = route.New(route.Config{
 		Caller: caller, Mode: mode, Keys: keys, Now: func() time.Duration { return time.Since(start) },
-		Dial: func(c route.Class, n uint64) func() { return room.Dial(s.sel, c, n, deliver) },
+		Dial: func(c route.Class, n uint64) route.Dialing { return room.Dial(s.sel, c, n, deliver) },
 	})
 	stop := make(chan struct{})
 	go func() {
@@ -179,6 +179,29 @@ func TestAbandonedDialClosesItsConnection(t *testing.T) {
 	eventually(t, 5*time.Second, "three dials under way", func() bool { _, live := w.counts(); return live == 3 })
 	s.sel.Close()
 	eventually(t, 2*time.Second, "the abandoned connections closed", func() bool { _, live := w.counts(); return live == 0 })
+}
+
+func TestADialSaysWhenTheBrokerMayHaveTheRequest(t *testing.T) {
+	w, url := startBroker(t)
+	w.hold = make(chan struct{})
+	defer close(w.hold)
+	connect := make(chan struct{})
+	room, err := New(url, relayproto.NewRoomTransport(nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-connect
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}), bytes.Repeat([]byte{3}, 32), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := startSide(t, url, bytes.Repeat([]byte{3}, 32), true, route.RelayOnly)
+	d := room.Dial(s.sel, route.Bulk, 1000, nil)
+	defer d.Cancel()
+	time.Sleep(20 * time.Millisecond)
+	if d.Asked() {
+		t.Fatal("asked before it is connected")
+	}
+	close(connect)
+	eventually(t, 5*time.Second, "the request on its way", d.Asked)
 }
 
 func TestAnotherSecretIsAnotherRoom(t *testing.T) {

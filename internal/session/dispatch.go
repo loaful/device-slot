@@ -7,12 +7,9 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
-
-// Epoch is the only carrier epoch v0.9.0 Goal 01 runs: a lease commits
-// exactly one carrier (v0.9.0 spec §6, single epoch).
-const Epoch uint64 = 1
 
 // streamHeaderTimeout bounds how long an accepted stream may take to send
 // its header before it is dropped.
@@ -106,16 +103,8 @@ func (d *Dispatcher) Dispatch(ctx context.Context, st tunnel.Stream) {
 		}
 	}
 	switch {
-	case h.Kind != tunnel.StreamData:
-		// Screen video/input and ctl traffic never ride the dispatched
-		// mux: they have their own typed seams (spec §4).
-		refused(envelope.New(envelope.CodeGuardRefused, "stream kind %d is not served by the dispatcher", h.Kind))
-		return
 	case h.Dir != d.inbound:
 		refused(envelope.New(envelope.CodeGuardRefused, "stream direction %d is not accepted here", h.Dir))
-		return
-	case h.Epoch != streamEpoch(st):
-		refused(envelope.New(envelope.CodeFenceMismatch, "stream epoch %d is not the epoch of its carrier", h.Epoch))
 		return
 	case d.granted == nil || !d.granted(h.Cap):
 		refused(envelope.New(envelope.CodeGuardRefused, "capability %s is not granted", h.Cap))
@@ -135,14 +124,6 @@ func (d *Dispatcher) Dispatch(ctx context.Context, st tunnel.Stream) {
 	}
 	defer permit.Release()
 	d.served.Add(1)
-	if cctx := streamContext(st); cctx != nil {
-		// The handler's work ends with the carrier the stream rides.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		stop := context.AfterFunc(cctx, cancel)
-		defer stop()
-	}
 	handler(ctx, h, st)
 }
 
@@ -163,19 +144,15 @@ func (d *Dispatcher) Serve(ctx context.Context, tr tunnel.StreamTransport) {
 	}
 }
 
-var openIDs atomic.Uint64
-
-// OpenStream opens a stream on tr for capability c and writes its header.
-func OpenStream(ctx context.Context, tr tunnel.StreamTransport, dir tunnel.StreamDir, c tunnel.CapID, kind tunnel.StreamKind) (tunnel.Stream, error) {
-	st, err := tr.OpenStream(ctx)
+// OpenStream opens a stream of class on tr for capability c. Its header goes
+// out at once, so a refusal can come back before the opener writes more.
+func OpenStream(ctx context.Context, tr tunnel.StreamTransport, class route.Class, dir tunnel.StreamDir, c tunnel.CapID) (tunnel.Stream, error) {
+	hdr, err := tunnel.AppendStreamHeader(nil, tunnel.StreamHeader{Cap: c, Dir: dir})
 	if err != nil {
 		return nil, err
 	}
-	// The header names the epoch of the carrier the stream rides.
-	h := tunnel.StreamHeader{Epoch: streamEpoch(st), OpenID: openIDs.Add(1), Cap: c, Kind: kind, Dir: dir}
-	hdr, err := tunnel.AppendStreamHeader(nil, h)
+	st, err := tr.OpenStream(ctx, class)
 	if err != nil {
-		_ = st.Close()
 		return nil, err
 	}
 	if _, err := st.Write(hdr); err != nil {

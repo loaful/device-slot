@@ -66,7 +66,7 @@ func brokerVerbs(program string) []*registry.Verb {
 				{Name: "dry-run", Kind: registry.FlagBool, Help: "preview listen address and path prefix without binding a socket"},
 			},
 			Guardrails: []string{
-				"routing-only: relays opaque TLS/AEAD frames for /v1/lend and /v1/data and holds zero lease-minting authority",
+				"routing-only: relays opaque TLS/AEAD frames for /v1/lend and /v1/room and holds zero lease-minting authority",
 				"disables WebSocket permessage-deflate compression on all endpoints",
 				"runs until SIGINT or SIGTERM and drains live connections on exit",
 			},

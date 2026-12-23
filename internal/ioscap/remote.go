@@ -5,91 +5,48 @@ import (
 	"context"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// RemoteSessionOptions configures NewRemoteSessionWithOptions.
+// RemoteSessionOptions configures NewRemoteSession.
 type RemoteSessionOptions struct {
-	RelayScreen    *tunnel.CallerRelayScreenAttacher
-	Now            func() time.Time
 	OnOwnerRevoked func(tunnel.TerminalNotice)
 }
 
 // RemoteSession is the Caller-side cap/ios + cap/info + cap/screen client over
 // a Layer 2 tunnel.LeaseLink.
 type RemoteSession struct {
-	ticket      *tunnel.Ticket
-	session     tunnel.LeaseLink
-	relayScreen *tunnel.CallerRelayScreenAttacher
-	nowFn       func() time.Time
+	ticket  *tunnel.Ticket
+	session tunnel.LeaseLink
 
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	done      chan struct{}
-
-	screenMu        sync.Mutex
-	activeScreen    *tunnel.ScreenLane
-	screenSessions  uint64
-	screenBudgetHit atomic.Bool
-
-	noticeMu sync.Mutex
-	notice   tunnel.TerminalNotice
-	hasNote  bool
+	screen    tunnel.ScreenTracker
 }
 
-// NewRemoteSessionWithOptions attaches Caller-side terminal handlers on link
-// and returns a RemoteSession ready to serve cap/info, cap/ios, and cap/screen RPCs.
-func NewRemoteSessionWithOptions(tk *tunnel.Ticket, link tunnel.LeaseLink, opts RemoteSessionOptions) *RemoteSession {
+// NewRemoteSession attaches Caller-side terminal handlers on link and returns
+// a RemoteSession ready to serve cap/info, cap/ios, and cap/screen RPCs.
+func NewRemoteSession(tk *tunnel.Ticket, link tunnel.LeaseLink, opts RemoteSessionOptions) *RemoteSession {
 	ctx, cancel := context.WithCancel(context.Background())
-	nowFn := opts.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	rs := &RemoteSession{
-		ticket:      tk,
-		session:     link,
-		relayScreen: opts.RelayScreen,
-		nowFn:       nowFn,
-		ctx:         ctx,
-		cancel:      cancel,
-		done:        make(chan struct{}),
-	}
+	rs := &RemoteSession{ticket: tk, session: link, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	if link != nil {
-		link.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
-			rs.screenMu.Lock()
-			sessions := rs.screenSessions
-			rs.screenMu.Unlock()
-			return sessions, 0, 0, 0, 0, rs.screenBudgetHit.Load()
+		link.SetScreenStats(rs.screen.Stats)
+		link.OnTerminal(func(n tunnel.TerminalNotice) {
+			if !rs.revoked(n) {
+				return
+			}
+			if opts.OnOwnerRevoked != nil {
+				opts.OnOwnerRevoked(n)
+			}
+			_ = rs.Close()
 		})
-		link.SetHandlers(
-			func(notice tunnel.TerminalNotice) {
-				if notice.Op != tunnel.CtlTypeOwnerRevoked {
-					return
-				}
-				if tk != nil && (notice.LeaseID != tk.LeaseID || notice.Fence != tk.Fence) {
-					return
-				}
-				rs.noticeMu.Lock()
-				if !rs.hasNote {
-					rs.notice = notice
-					rs.hasNote = true
-				}
-				rs.noticeMu.Unlock()
-				if opts.OnOwnerRevoked != nil {
-					opts.OnOwnerRevoked(notice)
-				}
-				_ = rs.Close()
-			},
-			nil,
-			nil,
-			nil,
-		)
 		go func() {
 			select {
 			case <-link.Done():
@@ -99,6 +56,10 @@ func NewRemoteSessionWithOptions(tk *tunnel.Ticket, link tunnel.LeaseLink, opts 
 		}()
 	}
 	return rs
+}
+
+func (r *RemoteSession) revoked(n tunnel.TerminalNotice) bool {
+	return n.Op == tunnel.CtlTypeOwnerRevoked && (r.ticket == nil || n.LeaseID == r.ticket.LeaseID && n.Fence == r.ticket.Fence)
 }
 
 // Done is closed when the remote session ends.
@@ -113,12 +74,13 @@ func (r *RemoteSession) Done() <-chan struct{} {
 
 // TerminalNotice reports whether an authenticated owner_revoked notice arrived.
 func (r *RemoteSession) TerminalNotice() (tunnel.TerminalNotice, bool) {
-	if r == nil {
+	if r == nil || r.session == nil {
 		return tunnel.TerminalNotice{}, false
 	}
-	r.noticeMu.Lock()
-	defer r.noticeMu.Unlock()
-	return r.notice, r.hasNote
+	if n, ok := r.session.TerminalNotice(); ok && r.revoked(n) {
+		return n, true
+	}
+	return tunnel.TerminalNotice{}, false
 }
 
 // Path returns the currently committed data path kind.
@@ -160,13 +122,7 @@ func (r *RemoteSession) Close() error {
 	}
 	r.closeOnce.Do(func() {
 		r.cancel()
-		r.screenMu.Lock()
-		lane := r.activeScreen
-		r.activeScreen = nil
-		r.screenMu.Unlock()
-		if lane != nil {
-			_ = lane.Close()
-		}
+		r.screen.End(0)
 		if r.session != nil {
 			_ = r.session.Close()
 		}
@@ -175,120 +131,33 @@ func (r *RemoteSession) Close() error {
 	return nil
 }
 
-// MarkScreenBudgetHit records a screen budget exhaustion.
-func (r *RemoteSession) MarkScreenBudgetHit() {
-	if r != nil {
-		r.screenBudgetHit.Store(true)
-	}
-}
-
-// ScreenBudgetHit reports whether the screen channel budget was exhausted.
-func (r *RemoteSession) ScreenBudgetHit() bool {
-	return r != nil && r.screenBudgetHit.Load()
-}
-
-// CarrierChanged notifies screen.RemoteProxy when the underlying session moves
-// to a new carrier epoch (v0.9.0 spec §11).
-func (r *RemoteSession) CarrierChanged() <-chan struct{} {
-	if r == nil || r.session == nil {
-		return nil
-	}
-	if cn, ok := r.session.(interface{ CarrierChanged() <-chan struct{} }); ok {
-		return cn.CarrierChanged()
-	}
-	return nil
-}
-
-// OpenScreen executes the `open_screen` RPC on cap/screen and dials the
-// dedicated direct QUIC or relay video + ctl input ScreenLane (spec §6).
+// OpenScreen asks for the screen. The stream of the request becomes its lane.
 func (r *RemoteSession) OpenScreen(ctx context.Context, req tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
-	if r == nil || r.session == nil {
-		return nil, envelope.New(envelope.CodeInternal, "ios remote session is not connected")
-	}
-	var onStalled func()
-	if l, ok := r.session.(interface {
-		Epoch() uint64
-		DeclareCarrierLostAt(uint64)
-	}); ok {
-		epoch := l.Epoch()
-		onStalled = func() { l.DeclareCarrierLostAt(epoch) }
-	}
-
-	resp, err := r.RoundTrip(ctx, Request{
-		Op:           OpOpenScreen,
-		MaxSize:      req.MaxSize,
-		MaxFPS:       req.MaxFPS,
-		VideoBitRate: req.VideoBitRate,
-	}, nil, 0, nil)
+	st, resp, stop, err := r.request(ctx, Request{
+		Op: OpOpenScreen, MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate,
+	}, nil, 0)
 	if err != nil {
-		if envelope.As(err).Code == envelope.CodeScreenBudgetExhausted {
-			r.screenBudgetHit.Store(true)
-		}
 		return nil, err
 	}
-
-	dialCtx, cancelDial := context.WithCancel(ctx)
-	defer cancelDial()
-	if r.ctx != nil {
-		stopOnSession := context.AfterFunc(r.ctx, cancelDial)
-		defer stopOnSession()
-	}
-
-	var (
-		videoEnc tunnel.ScreenConn
-		inputEnc tunnel.ScreenConn
-	)
-	switch resp.ScreenMode {
-	case tunnel.ScreenModeDirect:
-		sm := r.session.ScreenMux()
-		if sm == nil {
-			return nil, envelope.New(envelope.CodeCapabilityUnsupported, "session does not support direct QUIC screen streams")
-		}
-		videoEnc, inputEnc, err = sm.OpenScreenStreams(dialCtx, resp.ScreenGen)
-		if err != nil {
+	if !stop() {
+		_ = st.Close()
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-	case tunnel.ScreenModeRelay:
-		if r.relayScreen == nil {
-			return nil, envelope.New(envelope.CodeInternal, "relay screen dialer not configured on caller session")
-		}
-		ctlIn, cerr := r.session.OpenCtlScreenConn(resp.ScreenGen)
-		if cerr != nil {
-			return nil, cerr
-		}
-		enc, derr := r.relayScreen.DialVideo(dialCtx, resp.ScreenChannel, resp.ScreenGen, r.nowFn())
-		if derr != nil {
-			_ = ctlIn.Close()
-			return nil, derr
-		}
-		videoEnc = enc
-		inputEnc = ctlIn
-	default:
-		return nil, envelope.New(envelope.CodeInternal, "host returned unknown screen mode %q", resp.ScreenMode)
+		return nil, envelope.New(envelope.CodeSlotOffline, "the lease has ended")
 	}
-
-	lane := &tunnel.ScreenLane{
-		Video:        videoEnc,
-		Input:        inputEnc,
-		Mode:         resp.ScreenMode,
-		Path:         r.Path(),
-		Channel:      resp.ScreenChannel,
-		Gen:          resp.ScreenGen,
-		Rights:       resp.ScreenRights,
-		MaxSize:      req.MaxSize,
-		MaxFPS:       req.MaxFPS,
-		VideoBitRate: req.VideoBitRate,
-		OnStalled:    onStalled,
-	}
-	r.screenMu.Lock()
-	prev := r.activeScreen
-	r.activeScreen = lane
-	r.screenSessions++
-	r.screenMu.Unlock()
-	if prev != nil {
-		_ = prev.Close()
-	}
+	lane := &tunnel.ScreenLane{Control: st, Link: r.session, Rights: resp.ScreenRights, Asked: req}
+	r.screen.Set(lane)
 	return lane, nil
+}
+
+// classForOp keeps transfers off the connection of short calls.
+func classForOp(op string) route.Class {
+	switch op {
+	case OpInstall, OpPush, OpPull:
+		return route.Bulk
+	}
+	return route.Interactive
 }
 
 func (r *RemoteSession) capForOp(op string) tunnel.CapID {
@@ -303,47 +172,56 @@ func (r *RemoteSession) capForOp(op string) tunnel.CapID {
 	return tunnel.CapIOS
 }
 
+// request opens a stream, sends req with what it uploads and reads the answer.
+// The stream is the caller's when that was a yes. It ends with ctx or the
+// session until stop is called, which reports whether neither had ended.
+func (r *RemoteSession) request(ctx context.Context, req Request, uploadSrc io.Reader, uploadMax int64) (st tunnel.Stream, resp Response, stop func() bool, err error) {
+	if r == nil || r.session == nil {
+		return nil, resp, nil, envelope.New(envelope.CodeInternal, "ios remote session is not connected")
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	stopWatch := context.AfterFunc(r.ctx, cancel)
+	st, err = session.OpenStream(callCtx, r.session, classForOp(req.Op), tunnel.DirCallerToHost, r.capForOp(req.Op))
+	if err != nil {
+		cancel()
+		return nil, resp, nil, err
+	}
+	stopStream := context.AfterFunc(callCtx, func() { _ = st.SetDeadline(time.Now()) })
+	stop = func() bool {
+		live := stopStream()
+		stopWatch()
+		cancel()
+		return live
+	}
+	err = writeJSONFrame(st, req)
+	if err == nil && uploadSrc != nil {
+		_, err = writeChunkedStream(st, uploadSrc, uploadMax)
+	}
+	if err == nil {
+		err = readJSONFrame(st, &resp)
+	}
+	if err == nil && !resp.OK {
+		err = decodeErrorResponse(resp)
+	}
+	if err != nil {
+		stop()
+		_ = st.Close()
+	}
+	return st, resp, stop, err
+}
+
 // RoundTrip executes one framed cap/info or cap/ios RPC over the tunnel. If
 // uploadSrc is non-nil (install/push), its bytes are streamed as chunks after
 // the request header. If the response sets Streaming=true (logs, launch
 // --console, screenshot, pull), response chunks are copied to downloadDst and
 // the trailing status Response is returned.
 func (r *RemoteSession) RoundTrip(ctx context.Context, req Request, uploadSrc io.Reader, uploadMax int64, downloadDst io.Writer) (Response, error) {
-	if r == nil || r.session == nil {
-		return Response{}, envelope.New(envelope.CodeInternal, "ios remote session is not connected")
-	}
-	callCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stopWatch := context.AfterFunc(r.ctx, cancel)
-	defer stopWatch()
-
-	st, err := session.OpenStream(callCtx, r.session, tunnel.DirCallerToHost, r.capForOp(req.Op), tunnel.StreamData)
+	st, resp, stop, err := r.request(ctx, req, uploadSrc, uploadMax)
 	if err != nil {
-		return Response{}, err
+		return resp, err
 	}
 	defer st.Close()
-
-	// Cancel blocked stream reads/writes immediately when callCtx ends.
-	stopStream := context.AfterFunc(callCtx, func() {
-		_ = st.SetDeadline(time.Now())
-	})
-	defer stopStream()
-
-	if err := writeJSONFrame(st, req); err != nil {
-		return Response{}, err
-	}
-	if uploadSrc != nil {
-		if _, err := writeChunkedStream(st, uploadSrc, uploadMax); err != nil {
-			return Response{}, err
-		}
-	}
-	var resp Response
-	if err := readJSONFrame(st, &resp); err != nil {
-		return Response{}, err
-	}
-	if !resp.OK {
-		return resp, decodeErrorResponse(resp)
-	}
+	defer stop()
 	if resp.Streaming {
 		dst := downloadDst
 		if dst == nil {

@@ -165,14 +165,18 @@ func (k *Keys) openSignal(s slot, counter uint64, body []byte) ([]byte, error) {
 	return k.recvSeal.Open(nil, nonce(s, counter), body, nil)
 }
 
+// ageSuspect is above every limit.
+const ageSuspect = 60000
+
 // ping is what a side says about itself, on whichever socket carries it.
 type ping struct {
 	n       uint32          // number of this statement, over all sockets
 	seq     uint32          // the Caller's choice counter, or the newest the Host took
 	serving Kind            // what the sender uses; from the Caller, its choice
 	loss    [udpKinds]uint8 // percent the sender misses, or lossUnknown
-	// ages is how long the sender has gone without an answer it asked for,
-	// and joins how often it came in anew, on every socket.
+	// ages is how long the sender has gone without an answer it asked for, or
+	// ageSuspect when that is too long for it, and joins how often it came in
+	// anew, on every socket.
 	ages  [slots]uint16 // milliseconds
 	joins [slots]uint8
 	// sent and echo measure the round trip of the socket that carries this

@@ -45,11 +45,13 @@ func (s *stream) CloseWrite() error { return s.Stream.Close() }
 
 // Close ends both directions; what was written still arrives. A Write blocked
 // on flow control is expired first: quic-go does not wake a writer when Close
-// queues the FIN.
+// queues the FIN. The peer may have closed before: quic-go then calls this
+// stream canceled, which is no failure of whoever closes it second.
 func (s *stream) Close() error {
 	_ = s.SetWriteDeadline(time.Unix(1, 0))
 	s.CancelRead(codeDone)
-	return s.Stream.Close()
+	_ = s.Stream.Close()
+	return nil
 }
 
 // abort ends both directions and forgets what was written and not delivered.
@@ -229,24 +231,24 @@ func (c *Conn) acceptLoop(class route.Class) {
 	}
 }
 
-// Group is one group of the picture: a keyframe and what follows it, on a
+// group is one group of the picture: a keyframe and what follows it, on a
 // one-way stream of its own. Finish ends one that was written completely, and
 // what it holds still arrives. Close gives an unfinished one up, on either
 // side: what has not arrived is not sent again. Cancel gives up a finished
 // one, too.
-type Group struct {
+type group struct {
 	*guarded
 	raw *groupRaw
 }
 
-func (g *Group) Finish() error {
+func (g *group) Finish() error {
 	err := g.CloseWrite()
 	g.raw.finished.Store(true)
 	_ = g.Close()
 	return err
 }
 
-func (g *Group) Cancel() {
+func (g *group) Cancel() {
 	g.raw.abort()
 	_ = g.Close()
 }
@@ -294,28 +296,28 @@ func (g *groupRaw) Close() error {
 	return nil
 }
 
-func (c *Conn) group(raw *groupRaw) (*Group, error) {
+func (c *Conn) newGroup(raw *groupRaw) (tunnel.Group, error) {
 	g, err := c.guard(raw, route.Picture, false)
 	if err != nil {
 		return nil, err
 	}
-	return &Group{guarded: g, raw: raw}, nil
+	return &group{guarded: g, raw: raw}, nil
 }
 
 // OpenGroup begins a group (Host).
-func (c *Conn) OpenGroup(ctx context.Context) (*Group, error) {
+func (c *Conn) OpenGroup(ctx context.Context) (tunnel.Group, error) {
 	w, err := c.lanes[route.Picture].conn.Load().OpenUniStreamSync(ctx)
 	if err != nil {
 		return nil, publicError(err)
 	}
-	return c.group(&groupRaw{n: &c.bytes, w: w})
+	return c.newGroup(&groupRaw{n: &c.bytes, w: w})
 }
 
 // AcceptGroup returns the next group that arrives (Caller).
-func (c *Conn) AcceptGroup(ctx context.Context) (*Group, error) {
+func (c *Conn) AcceptGroup(ctx context.Context) (tunnel.Group, error) {
 	r, err := c.lanes[route.Picture].conn.Load().AcceptUniStream(ctx)
 	if err != nil {
 		return nil, publicError(err)
 	}
-	return c.group(&groupRaw{n: &c.bytes, r: r})
+	return c.newGroup(&groupRaw{n: &c.bytes, r: r})
 }

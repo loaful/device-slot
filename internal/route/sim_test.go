@@ -46,7 +46,8 @@ type simSide struct {
 	cmds  map[uint32]*simCmd
 	fell  int
 	noise func(Class)
-	again func(Class) // what QUIC does when told PathChanged
+	again func(Class)   // what QUIC does when told PathChanged
+	awake time.Duration // it does not run before
 }
 
 type simCmd struct {
@@ -116,11 +117,15 @@ func (l *simUDP) Send(b []byte) error {
 		return nil
 	}
 	b = append([]byte(nil), b...)
-	s.at(s.udpRTT/2, func() {
-		if !l.peer.gone {
-			l.peer.from.sel.Receive(l.kind, l.peer, b, l.peer.from.deliver)
+	var arrive func()
+	arrive = func() {
+		if to := l.peer.from; s.now < to.awake {
+			s.at(to.awake-s.now+ms, arrive) // the socket keeps it; the clock wakes first
+		} else if !l.peer.gone {
+			to.sel.Receive(l.kind, l.peer, b, to.deliver)
 		}
-	})
+	}
+	s.at(s.udpRTT/2, arrive)
 	return nil
 }
 func (l *simUDP) Close() error { l.gone = true; return nil }
@@ -212,26 +217,41 @@ func newSim(t *testing.T, seed int64, mode Mode, udpRTT, roomRTT time.Duration) 
 	return s
 }
 
-func (e *simSide) dial(c Class, n uint64) func() {
+func (e *simSide) dial(c Class, n uint64) Dialing {
 	s := e.s
 	s.dials++
-	s.at(s.dialTime, func() {
+	cancelled, asked := false, false
+	hop := min(s.roomRTT/4, s.dialTime/2) // to the broker
+	s.at(s.dialTime-2*hop, func() { asked = !cancelled })
+	s.at(s.dialTime-hop, func() {
+		if !asked {
+			return
+		}
 		if s.roomCut[e.i] {
 			// The dialer hedges: its attempts go on until one gets through.
-			s.at(50*ms, func() { e.sel.RoomFailed(c, n) })
+			s.at(hop+50*ms, func() { e.sel.RoomFailed(c, n) })
 			return
 		}
-		l := &simSock{from: e, c: c}
-		old := s.seat[e.i][c]
-		if !e.sel.RoomOpened(c, n, l) {
-			return
-		}
+		// The broker seats the new socket and closes the old one.
+		l, old := &simSock{from: e, c: c}, s.seat[e.i][c]
 		s.seat[e.i][c] = l
-		if old != nil {
-			old.gone = true
+		opened := func() {
+			if !e.sel.RoomOpened(c, n, l) {
+				_ = l.Close()
+			}
 		}
+		closed := func() {
+			if old != nil {
+				e.sel.RoomClosed(c, old)
+			}
+		}
+		if s.rnd.Intn(2) == 0 {
+			opened, closed = closed, opened
+		}
+		s.at(hop, opened)
+		s.at(hop, closed)
 	})
-	return func() {} // the selector tells a stale outcome by its number
+	return Dialing{Cancel: func() { cancelled = true }, Asked: func() bool { return asked }}
 }
 
 func (s *sim) direct(k Kind) {
@@ -251,6 +271,11 @@ func (s *sim) run(d time.Duration) {
 		}
 		next := end
 		for _, e := range s.side {
+			if s.now < e.awake {
+				next = min(next, e.awake)
+				continue
+			}
+			e.tick = max(e.tick, e.awake)
 			e.commands()
 			if s.now >= e.tick {
 				e.tick += 10 * ms
@@ -424,8 +449,98 @@ func TestSelectorLeavesADeadDirectPathAndReturns(t *testing.T) {
 	}
 }
 
-// A connection that is owed an acknowledgement and hears nothing starts over
-// while its route answers, a few times and no more. A mere acknowledgement is
+// A path that dies again soon after it came back is left as fast as the first
+// time, and so is a room socket that was opened a moment ago.
+func TestSelectorDialsAgainSoonAfterADial(t *testing.T) {
+	for seed := range int64(20) {
+		s := newSim(t, seed, Auto, 2*ms, 400*ms)
+		s.direct(Direct)
+		s.command(200 * time.Second)
+		s.run(3 * time.Second)
+		dialed := func(what string, slot string, side int, from, within time.Duration) {
+			t.Helper()
+			for _, ev := range s.side[side].ev {
+				if ev.What == "dial" && ev.Slot == slot && ev.At >= from && ev.At-from <= within {
+					return
+				}
+			}
+			t.Fatalf("seed %d side %d: no dial within %v of %s at %v\n%s", seed, side, within, what, from, s.trace())
+		}
+		for range 2 {
+			cut := s.now
+			s.udpCut = [2]bool{true, true}
+			s.run(time.Second)
+			dialed("the cut", "relay/interactive", 0, cut, 350*ms)
+			dialed("the cut", "relay/interactive", 1, cut, 350*ms)
+			s.udpCut = [2]bool{}
+			s.run(2 * time.Second)
+		}
+		s.udpCut = [2]bool{true, true}
+		s.run(2 * time.Second) // on the room, and answered there
+		cut := s.now
+		s.seat[0][Interactive].dead[0], s.seat[0][Interactive].dead[1] = true, true
+		s.run(3 * time.Second)
+		dialed("the socket's death", "relay/interactive", 0, cut, 1300*ms)
+	}
+}
+
+// A side that did not run, on a busy machine or one that slept, was not
+// listening: it suspects a healthy route no more for that, and a dead one as
+// soon as it has listened long enough. Both sides lapse here, as in one
+// process; a side alone is rightly missed by the other.
+func TestSelectorDoesNotBlameTheRouteForItsOwnLapse(t *testing.T) {
+	for seed := range int64(40) {
+		s := newSim(t, seed, Auto, 8*ms, 400*ms)
+		s.direct(Direct)
+		s.command(time.Hour)
+		s.run(3 * time.Second)
+		lapse := func(d time.Duration) {
+			for _, e := range s.side {
+				e.awake = s.now + d
+			}
+		}
+		for range 5 {
+			lapse(time.Duration(150+s.rnd.Intn(2000)) * ms)
+			s.run(3 * time.Second)
+		}
+		if n := s.side[0].count("suspect") + s.side[1].count("suspect"); n+s.dials != 0 {
+			t.Fatalf("seed %d: %d suspicions of a healthy route, %d dials\n%s", seed, n, s.dials, s.trace())
+		}
+		s.udpCut = [2]bool{true, true}
+		lapse(500 * ms)
+		s.run(500*ms + silenceUDP + 50*ms)
+		if s.side[0].count("suspect") == 0 || s.side[1].count("suspect") == 0 {
+			t.Fatalf("seed %d: a dead route is not suspected\n%s", seed, s.trace())
+		}
+	}
+}
+
+// The broker closes the old socket of a lane when it seats the new one, so a
+// dial that got that far is not given up when the old one answers again: the
+// lane would have none.
+func TestSelectorKeepsADialTheBrokerMayHaveSeated(t *testing.T) {
+	for seed := range int64(5) {
+		for stall := 600 * ms; stall < 1600*ms; stall += 20 * ms {
+			s := newSim(t, seed, RelayOnly, 2*ms, 400*ms)
+			s.command(time.Minute)
+			s.run(3 * time.Second)
+			s.stalled = s.now + stall
+			s.run(4 * time.Second)
+			for i, e := range s.side {
+				dials := 0
+				for _, ev := range e.ev {
+					if ev.At > time.Second && ev.What == "dial" && ev.Slot == "relay/interactive" {
+						dials++
+					}
+				}
+				if dials > 1 {
+					t.Fatalf("seed %d stall %v side %d dialed %d times\n%s", seed, stall, i, dials, s.trace())
+				}
+			}
+		}
+	}
+}
+
 // A picture whose packets are owed acknowledgements across a stall starts over
 // once when the route is back: the restart for the route is the restart for the
 // connection too.
@@ -485,6 +600,8 @@ func TestSelectorStallUnderAPictureResetsItOnce(t *testing.T) {
 	}
 }
 
+// A connection that is owed an acknowledgement and hears nothing starts over
+// while its route answers, a few times and no more. A mere acknowledgement is
 // owed nothing, and on a route that is silent itself nothing helps.
 func TestSelectorNudgesAConnectionThatHearsNothing(t *testing.T) {
 	for _, tc := range []struct {

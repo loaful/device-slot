@@ -17,6 +17,17 @@ import (
 // which slows the room's TCP down.
 const inQueue = 2048
 
+const (
+	// quicQueue is how many packets QUIC may have been given and not looked at
+	// yet. It throws away what comes while 256 wait. After a stall a room hands
+	// over more than that at once, and of what TCP brought none may be lost.
+	quicQueue = 192
+	// quicStuck is how long QUIC may look at nothing before what it was given
+	// counts as looked at: it does not count a packet that it threw away.
+	quicStuck = 100 * time.Millisecond
+	quicTick  = 200 * time.Microsecond
+)
+
 // laneAddr is the address of both ends of a connection: the route below is
 // not the connection's business.
 type laneAddr struct{ class route.Class }
@@ -32,6 +43,12 @@ type packetConn struct {
 
 	done chan struct{}
 	once sync.Once
+
+	// taken is how many bytes QUIC has looked at, nil before the connection is
+	// established.
+	taken atomic.Pointer[func() uint64]
+	given uint64   // bytes handed to QUIC; the reader's alone, as is waits
+	waits []uint64 // given after each packet that QUIC has not looked at
 
 	mu       sync.Mutex
 	deadline *time.Timer
@@ -73,14 +90,57 @@ func (p *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		return 0, nil, os.ErrDeadlineExceeded
 	default:
 	}
+	if err := p.awaitQUIC(expired); err != nil {
+		return 0, nil, err
+	}
 	select {
 	case pkt := <-p.in:
-		return copy(b, pkt), laneAddr{p.class}, nil
+		n := copy(b, pkt)
+		p.given += uint64(n)
+		p.waits = append(p.waits, p.given)
+		return n, laneAddr{p.class}, nil
 	case <-p.done:
 		return 0, nil, net.ErrClosed
 	case <-expired:
 		return 0, nil, os.ErrDeadlineExceeded
 	}
+}
+
+// awaitQUIC returns when QUIC can take another packet without losing one.
+func (p *packetConn) awaitQUIC(expired <-chan struct{}) error {
+	taken := p.taken.Load()
+	if taken == nil {
+		p.waits = p.waits[:0] // of the handshake, a few packets
+		return nil
+	}
+	var seen uint64
+	var since time.Time
+	for len(p.waits) >= quicQueue {
+		at := (*taken)()
+		n := 0
+		for n < len(p.waits) && p.waits[n] <= at {
+			n++
+		}
+		if n > 0 {
+			p.waits = append(p.waits[:0], p.waits[n:]...)
+			continue
+		}
+		switch now := time.Now(); {
+		case since.IsZero() || at != seen:
+			seen, since = at, now
+		case now.Sub(since) >= quicStuck:
+			p.waits, p.given = p.waits[:0], at
+			return nil
+		}
+		select {
+		case <-p.done:
+			return net.ErrClosed
+		case <-expired:
+			return os.ErrDeadlineExceeded
+		case <-time.After(quicTick):
+		}
+	}
+	return nil
 }
 
 func (p *packetConn) WriteTo(b []byte, _ net.Addr) (int, error) {
@@ -151,6 +211,8 @@ func (l *lane) pathChanged(window int64) {
 // established installs the connection whose handshake began at change since.
 func (l *lane) established(q *quic.Conn, since uint64) {
 	l.conn.Store(q)
+	taken := func() uint64 { return q.ConnectionStats().BytesReceived }
+	l.pc.taken.Store(&taken)
 	if w := l.window.Load(); w > 0 || l.changes.Load() != since {
 		q.PathChanged(w)
 	}

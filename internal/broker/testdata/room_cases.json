@@ -6,7 +6,7 @@
     "send_many: count messages that start with their number, padded to size bytes. leave: close and wait for the handshake. active: wait until /v1/status shows count.",
     "Outcomes: x=<HTTP status>, x<<message>, x<<n> in order, x!<close code> <reason>, active=<n>. want lists them in step order."
   ],
-  "limits": {"max_active": 4, "max_messages": 300, "max_bytes": 1048576, "max_lifetime_sec": 5},
+  "limits": {"max_active": 4, "max_messages": 300, "max_bytes": 1048576, "max_lifetime_sec": 5, "max_unpaired_sec": 3},
   "cases": [
     {
       "id": "lane-interactive",
@@ -347,6 +347,31 @@
         {"do": "active", "count": 1}
       ],
       "want": ["c=101", "h=101", "c!1008 room lifetime reached", "h!1008 room lifetime reached", "active=0", "c2=101", "active=1"]
+    },
+    {
+      "id": "peer-never-joins",
+      "why": "a stay only one role ever joined ends early, and the room can be joined again",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "p", "role": "caller", "lane": "picture"},
+        {"do": "closed", "as": "c"},
+        {"do": "closed", "as": "p"},
+        {"do": "active", "count": 0},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "active", "count": 1}
+      ],
+      "want": ["c=101", "p=101", "c!1008 peer did not join in time", "p!1008 peer did not join in time", "active=0", "h=101", "active=1"]
+    },
+    {
+      "id": "peer-was-there",
+      "why": "a stay both roles have joined lasts its lifetime, also when one leaves",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "picture"},
+        {"do": "leave", "as": "h"},
+        {"do": "closed", "as": "c"}
+      ],
+      "want": ["c=101", "h=101", "c!1008 room lifetime reached"]
     },
     {
       "id": "text-message",

@@ -5,8 +5,7 @@ import (
 	"time"
 )
 
-// A release that never reaches the Host holds the device for the whole
-// recovery grace, so its budget leaves room for a retransmission on the path
+// A release that never reaches the Host holds the device for the whole grace, so its budget leaves room for a retransmission on the path
 // it is sent on, within what `borrow release` waits for.
 func TestBorrowReleaseBudgetFollowsThePathRTT(t *testing.T) {
 	for _, tc := range []struct{ rtt, min, max time.Duration }{
@@ -18,8 +17,8 @@ func TestBorrowReleaseBudgetFollowsThePathRTT(t *testing.T) {
 	} {
 		if got := borrowReleaseBudget(tc.rtt); got < tc.min || got > tc.max {
 			t.Errorf("budget for a %v path = %v, want %v to %v", tc.rtt, got, tc.min, tc.max)
-		} else if governorStopBound+got >= borrowLeaseReleaseBound {
-			t.Errorf("a %v teardown outlasts the %v `borrow release` waits", governorStopBound+got, borrowLeaseReleaseBound)
+		} else if got >= borrowLeaseReleaseBound {
+			t.Errorf("a %v teardown outlasts the %v `borrow release` waits", got, borrowLeaseReleaseBound)
 		}
 	}
 }

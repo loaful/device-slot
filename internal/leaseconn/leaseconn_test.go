@@ -179,7 +179,7 @@ type pair struct {
 
 // newPair prepares both sides of one lease. edit changes a side's config
 // before it starts.
-func newPair(t *testing.T, mode route.Mode, edit func(*Config)) pair {
+func newPair(t *testing.T, mode lend.TransportMode, edit func(*Config)) pair {
 	t.Helper()
 	url, path := startBroker(t)
 	hostPub, hostKey, err := tunnel.GenerateEd25519Keypair()
@@ -194,11 +194,11 @@ func newPair(t *testing.T, mode route.Mode, edit func(*Config)) pair {
 	_, _ = rand.Read(secret)
 	tk := &tunnel.Ticket{LeaseID: "lease-1", Fence: 7, HostPubKey: hostPub, CallerIDPub: callerPub}
 	side := func(caller bool, key ed25519.PrivateKey) *Conn {
-		cfg := Config{Caller: caller, Mode: mode, Ticket: tk, Key: key, Secret: secret}
+		cfg := Config{LeaseConfig: lend.LeaseConfig{Caller: caller, Transport: mode, Ticket: tk, Key: key, Secret: secret}}
 		if edit != nil {
 			edit(&cfg)
 		}
-		tr := relayproto.NewRoomTransport(nil)
+		tr := relayproto.NewRoomTransport(nil, nil)
 		t.Cleanup(tr.CloseIdleConnections)
 		if cfg.Room, err = roomroute.New(url, tr, cfg.Secret, caller); err != nil {
 			t.Fatal(err)
@@ -271,7 +271,7 @@ func echo(c *Conn) {
 // carries it, and a new direct route takes over.
 func TestStreamOutlivesEveryRoute(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.Auto, nil)
+	p := newPair(t, lend.TransportAuto, nil)
 	first := newWire(tunnel.PathDirectLAN)
 	p.add(t, first)
 	p.connect(t)
@@ -329,7 +329,7 @@ func TestStreamOutlivesEveryRoute(t *testing.T) {
 	}
 	grows("bytes on the first route")
 	first.cut.Store(true)
-	eventually(t, "the room serves", 5*time.Second, func() bool { return p.caller.Status().Serving == route.Relay })
+	eventually(t, "the room serves", 5*time.Second, func() bool { return p.caller.Path() == tunnel.PathRelay })
 	grows("bytes in the room")
 	second := newWire(tunnel.PathDirectP2P)
 	p.add(t, second)
@@ -349,7 +349,7 @@ func TestStreamOutlivesEveryRoute(t *testing.T) {
 	if !bytes.Equal(want.Sum(nil), got.Sum(nil)) {
 		t.Fatal("the bytes changed on the way")
 	}
-	if s := p.caller.Status(); s.Reconnects != 1 || s.Switches != 1 || s.Epoch != 3 {
+	if s := p.caller.LinkStatus(); s.Reconnects != 1 || s.Switches != 1 || s.Epoch != 3 {
 		t.Fatalf("status = %+v, want one outage, one switch, epoch 3", s)
 	}
 }
@@ -363,47 +363,42 @@ func TestWrongKeysNeverMakeALease(t *testing.T) {
 	for name, caller := range map[string]bool{"caller": true, "host": false} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			committed := false
-			p := newPair(t, route.Auto, func(c *Config) {
+			p := newPair(t, lend.TransportAuto, func(c *Config) {
 				if c.Caller == caller {
 					c.Key = other
 				}
-				c.OnCommit = func(tunnel.PathKind) error { committed = true; return nil }
 			})
 			p.add(t, newWire(tunnel.PathDirectLAN))
 			cerr, herr := p.handshake(t)
-			if cerr == nil || herr == nil || committed {
-				t.Fatalf("caller %v, host %v, committed %v", cerr, herr, committed)
+			if cerr == nil || herr == nil {
+				t.Fatalf("caller %v, host %v", cerr, herr)
 			}
+			// Not a route that does not work: nobody tries another.
+			wantBindingFailed(t, cerr)
 		})
 	}
 }
 
-func TestHostMayRefuseTheCommit(t *testing.T) {
+// A ticket of an earlier fence makes no lease with a Host that granted anew.
+func TestAStaleTicketMakesNoLease(t *testing.T) {
 	t.Parallel()
-	refusal := envelope.New(envelope.CodePreempted, "too late")
-	p := newPair(t, route.RelayOnly, func(c *Config) {
-		c.OnCommit = func(path tunnel.PathKind) error {
-			if path != tunnel.PathRelay {
-				t.Errorf("committed path %q", path)
-			}
-			return refusal
+	p := newPair(t, lend.TransportAuto, func(c *Config) {
+		if c.Caller {
+			return
 		}
+		tk := *c.Ticket
+		tk.Fence++
+		c.Ticket = &tk
 	})
-	cerr, herr := p.handshake(t)
-	if cerr == nil || !errors.Is(herr, refusal) {
+	p.add(t, newWire(tunnel.PathDirectLAN))
+	if cerr, herr := p.handshake(t); cerr == nil || herr == nil {
 		t.Fatalf("caller %v, host %v", cerr, herr)
-	}
-	select {
-	case <-p.caller.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("the caller did not learn that there is no lease")
 	}
 }
 
 func TestForcedModesRefuseOtherRoutes(t *testing.T) {
 	t.Parallel()
-	for mode, path := range map[route.Mode]tunnel.PathKind{route.RelayOnly: tunnel.PathDirectLAN, route.DirectOnly: tunnel.PathTurnUDP} {
+	for mode, path := range map[lend.TransportMode]tunnel.PathKind{lend.TransportRelay: tunnel.PathDirectLAN, lend.TransportDirect: tunnel.PathTurnUDP} {
 		p := newPair(t, mode, nil)
 		w := newWire(path)
 		if err := p.caller.AddRoute(w.ends[0]); err == nil {
@@ -420,7 +415,7 @@ func TestForcedModesRefuseOtherRoutes(t *testing.T) {
 // Owner Stop: access ends first and the Caller still hears why.
 func TestOwnerStopIsHeardAfterTheDataEnds(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.RelayOnly, nil)
+	p := newPair(t, lend.TransportRelay, nil)
 	p.connect(t)
 	go echo(p.host)
 	st, err := p.caller.OpenStream(t.Context(), route.Interactive)
@@ -463,7 +458,7 @@ func TestOwnerStopIsHeardAfterTheDataEnds(t *testing.T) {
 // A Caller that leaves right after it answered still counts as having heard.
 func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.RelayOnly, nil)
+	p := newPair(t, lend.TransportRelay, nil)
 	p.connect(t)
 	p.host.OnTerminal(func(tunnel.TerminalNotice) { _ = p.host.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -478,7 +473,7 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 
 func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.RelayOnly, nil)
+	p := newPair(t, lend.TransportRelay, nil)
 	p.connect(t)
 	go func() {
 		for {
@@ -530,7 +525,7 @@ func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 // and most of it was not on the way yet.
 func TestGroupsOfThePicture(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.Auto, nil)
+	p := newPair(t, lend.TransportAuto, nil)
 	w := newWire(tunnel.PathDirectLAN)
 	w.delay = 40 * time.Millisecond
 	p.add(t, w)
@@ -547,27 +542,30 @@ func TestGroupsOfThePicture(t *testing.T) {
 		defer g.Close()
 		return io.ReadAll(g)
 	}
-	send := func() *Group {
+	send := func(b []byte) tunnel.Group {
 		g, err := p.host.OpenGroup(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.Write(whole); err != nil {
+		if _, err := g.Write(b); err != nil {
 			t.Fatal(err)
 		}
 		return g
 	}
-	g := send()
+	g := send(whole)
 	_ = g.Finish()
 	_ = g.Close()
 	if b, err := next(); err != nil || !bytes.Equal(b, whole) {
 		t.Fatalf("a finished group arrived as %d bytes, %v", len(b), err)
 	}
-	for name, end := range map[string]func(*Group){
-		"closed":   func(g *Group) { _ = g.Close() },
-		"canceled": func(g *Group) { _ = g.Finish(); g.Cancel() },
+	for name, end := range map[string]func(tunnel.Group){
+		"closed":   func(g tunnel.Group) { _ = g.Close() },
+		"canceled": func(g tunnel.Group) { _ = g.Finish(); g.Cancel() },
 	} {
-		end(send())
+		// What it held is lost on the way, and nobody sends it again.
+		w.cut.Store(true)
+		end(send(whole[:20<<10]))
+		w.cut.Store(false)
 		if b, err := next(); err == nil {
 			t.Fatalf("a %s group arrived whole (%d bytes)", name, len(b))
 		}
@@ -583,7 +581,7 @@ func TestGroupsOfThePicture(t *testing.T) {
 // goes on when the route is back.
 func TestCommandWithoutARoute(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.DirectOnly, nil)
+	p := newPair(t, lend.TransportDirect, nil)
 	w := newWire(tunnel.PathDirectLAN)
 	p.add(t, w)
 	p.connect(t)
@@ -679,12 +677,12 @@ type fakeICE struct {
 	size  int
 }
 
-func (f *fakeICE) round(caller bool) RoundFunc {
+func (f *fakeICE) round(caller bool) lend.RoundFunc {
 	side := 1
 	if caller {
 		side = 0
 	}
-	return func(ctx context.Context, r RoundRequest) (UDP, *tunnel.PathAttribution, error) {
+	return func(ctx context.Context, r lend.RoundRequest) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 		f.mu.Lock()
 		f.runs[side]++
 		f.mu.Unlock()
@@ -735,7 +733,7 @@ func TestNewAddressMakesANewRoute(t *testing.T) {
 			ice := &fakeICE{size: 200}
 			var address atomic.Value
 			address.Store("a")
-			p := newPair(t, route.Auto, func(c *Config) {
+			p := newPair(t, lend.TransportAuto, func(c *Config) {
 				c.Round = ice.round(c.Caller)
 				c.Addresses = func() string { return "x" }
 				if c.Caller == caller {

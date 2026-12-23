@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,9 +17,8 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
-// TestR1AuditContracts verifies G2-A8a (handshake WS close reason stripping),
-// G2-A4 (receive-side 128 KiB plaintext frame ceiling), and G2-A5 (duplicate
-// JSON key rejection in decodeCtlMessage).
+// TestR1AuditContracts verifies G2-A8a (handshake WS close reason stripping)
+// and G2-A4 (receive-side 128 KiB plaintext frame ceiling).
 func TestR1AuditContracts(t *testing.T) {
 	t.Run("G2_A8a_handshake_ws_close_reason_never_leaks_text", func(t *testing.T) {
 		const secretReason = "secret-token-xyz 192.168.1.99 internal-broker-hostname"
@@ -91,7 +89,7 @@ func TestR1AuditContracts(t *testing.T) {
 		_, _ = rand.Read(eph)
 		_, _ = rand.Read(staticDH)
 		tr := sha256.Sum256([]byte("g2-a4"))
-		keys, err := deriveSessionKeys(eph, staticDH, tr[:], "sl-a4", 1, ChannelData, 0)
+		keys, err := deriveSessionKeys(eph, staticDH, tr[:], "sl-a4", 1, "d1", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,19 +120,7 @@ func TestR1AuditContracts(t *testing.T) {
 		}
 	})
 
-	t.Run("G2_A5_ctl_rejects_duplicate_json_keys", func(t *testing.T) {
-		dup := []byte(`{"type":"ack","type":"challenge","nonce":"abc","attempt":1}`)
-		if _, err := decodeCtlMessage(dup); err == nil || !strings.Contains(err.Error(), "duplicate key") {
-			t.Fatalf("decodeCtlMessage(dup) = %v, want duplicate key error", err)
-		}
-		valid := []byte(`{"type":"challenge","nonce":"abc","attempt":1}`)
-		msg, err := decodeCtlMessage(valid)
-		if err != nil || msg.Type != CtlTypeChallenge || msg.Nonce != "abc" || msg.Attempt != 1 {
-			t.Fatalf("decodeCtlMessage(valid) = (%+v, %v)", msg, err)
-		}
-	})
-
-	t.Run("peer_error_text_stripped_in_handshake_io_and_ctl_decode", func(t *testing.T) {
+	t.Run("peer_error_text_stripped", func(t *testing.T) {
 		const sentinel = "PEER-ERR-SENTINEL-TUNNEL-6c1b90"
 
 		wrapped := wrapHandshakeIOErr("write tunnel client hello", errors.New("Application error 0x42 (remote): "+sentinel))
@@ -145,57 +131,8 @@ func TestR1AuditContracts(t *testing.T) {
 			t.Fatalf("wrapHandshakeIOErr leaked peer sentinel: %q", wrapped.Error())
 		}
 
-		badCtlPayloads := [][]byte{
-			[]byte(`{"type":"challenge","nonce":"a","attempt":1,"` + sentinel + `":true}`),
-			[]byte(`{"` + sentinel + `":1,"` + sentinel + `":2}`),
-			[]byte(`{"type":"` + sentinel + `"}`),
-			[]byte(`{"type":"` + sentinel + `","attribution":{}}`),
-			[]byte(`{"type":"owner_revoked","lease_id":"sl-1","fence":1,"cause":"` + sentinel + `"}`),
-			[]byte(`{"type":"progress","phase":"` + sentinel + `"}`),
-		}
-		for i, raw := range badCtlPayloads {
-			_, err := decodeCtlMessage(raw)
-			if err == nil || envelope.As(err).Code != envelope.CodeTicketInvalid {
-				t.Fatalf("case %d: decodeCtlMessage = %v, want CodeTicketInvalid", i, err)
-			}
-			if strings.Contains(err.Error(), sentinel) {
-				t.Fatalf("case %d: decodeCtlMessage leaked peer sentinel: %q", i, err.Error())
-			}
-		}
-
-		// Broker data dialer must strip untrusted broker handshake header values.
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		defer ln.Close()
-		go func() {
-			conn, aerr := ln.Accept()
-			if aerr != nil {
-				return
-			}
-			defer conn.Close()
-			buf := make([]byte, 2048)
-			_, _ = conn.Read(buf)
-			_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + sentinel + "\r\n\r\n"))
-		}()
-		dialer, err := NewBrokerDataDialer("http://"+ln.Addr().String(), nil)
-		if err != nil {
-			t.Fatalf("NewBrokerDataDialer: %v", err)
-		}
 		dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer dcancel()
-		if _, derr := dialer(dctx, "sl-1", ChannelData, "caller"); derr == nil {
-			t.Fatal("expected broker data dial handshake error")
-		} else {
-			if envelope.As(derr).Code != envelope.CodeBrokerUnreachable {
-				t.Fatalf("dialer err code = %q, want %q", envelope.As(derr).Code, envelope.CodeBrokerUnreachable)
-			}
-			if strings.Contains(derr.Error(), sentinel) {
-				t.Fatalf("NewBrokerDataDialer leaked broker header sentinel: %q", derr.Error())
-			}
-		}
-
 		// Post-handshake wsFrameConn reads must strip peer close reason while
 		// preserving numeric close status.
 		closeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

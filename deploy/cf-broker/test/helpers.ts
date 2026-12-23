@@ -99,3 +99,48 @@ export async function eventually(check: () => Promise<boolean>, timeoutMs = 3000
     await new Promise((r) => setTimeout(r, 20));
   }
 }
+
+export const UPGRADE = { Upgrade: "websocket", Connection: "Upgrade" };
+
+export function rid(n: number): string {
+  return n.toString(16).padStart(32, "0");
+}
+
+export function lendPath(id: string, role: string, exp?: number): string {
+  let p = `/v1/lend?id=${id}&role=${role}`;
+  if (exp !== undefined) p += `&exp=${exp}`;
+  return p;
+}
+
+export function lendStub(id: string): DurableObjectStub {
+  return env.DATA.get(env.DATA.idFromName(`/lend/${id}`));
+}
+
+export type ChannelRow = {
+  key: string;
+  gen: number;
+  active: number;
+  expires_ms: number;
+};
+
+export async function channelRows(): Promise<ChannelRow[]> {
+  return runInDurableObject(ledgerStub(), (_i, state) => state.storage.sql.exec<ChannelRow>("SELECT * FROM channels").toArray());
+}
+
+export function bin(...bytes: number[]): ArrayBuffer {
+  return new Uint8Array(bytes).buffer;
+}
+
+export async function nextRaw(p: Peer): Promise<string | ArrayBuffer | null> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("timed out")), 3000);
+    p.ws.addEventListener(
+      "message",
+      (ev) => {
+        clearTimeout(t);
+        resolve(ev.data as string | ArrayBuffer);
+      },
+      { once: true },
+    );
+  });
+}

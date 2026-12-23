@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/ioscap"
 	"github.com/loaful/device-slot/internal/ioshost"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/store"
@@ -286,6 +288,7 @@ exit 99
 					XcrunPath: fakeXcrun,
 				},
 				Transport:         lend.TransportRelay,
+				OpenLease:         leasetest.Open,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
@@ -326,23 +329,15 @@ exit 99
 		defer cb.res.Signaling.Close()
 		tk := cb.res.Grant.Ticket
 		dl := tunnel.NewDualDeadline(tk.LeaseID, time.Unix(tk.ExpiresAtUnix, 0).UTC(), 2*time.Minute, nil, nil)
-		dataDialer, err := lend.NewLendDataDialer(brokerURL, cb.res.Grant.DataRouteID, nil)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:       cb.res,
-			Secret:     sec,
-			DataDialer: dataDialer,
-			LeaseDL:    dl,
-			CtlDL:      dl.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		neg, err := lend.Negotiate(ctx, lend.NegotiateParams{
+			Boot: cb.res, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open,
+			LeaseDL: dl, CtlDL: dl.WithGrace(tunnel.DefaultCtlTerminalGrace),
 		})
 		if err != nil {
 			cancel()
-			t.Fatalf("NegotiateCallerSession: %v", err)
+			t.Fatalf("Negotiate: %v", err)
 		}
-		rs := ioscap.NewRemoteSessionWithOptions(tk, callerSess, ioscap.RemoteSessionOptions{})
+		rs := ioscap.NewRemoteSession(tk, neg.Lease, ioscap.RemoteSessionOptions{})
 		sockRoot := shortTempDir(t, "ds-ios-sock-")
 		localSrv, err := ioscap.StartLocalServer(ioscap.LocalServerConfig{
 			Session:  rs,
@@ -642,7 +637,6 @@ int main(void) {
 		closeAll func(),
 	) {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		now := time.Now().UTC()
 		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
 		if err != nil {
@@ -658,7 +652,7 @@ int main(void) {
 			t.Fatal(err)
 		}
 		ownerSTUN := false
-		grant, hostPriv, hostEph, err := lend.BuildSignedGrant(offer.Request, lend.GrantSpec{
+		grant, hostPriv, _, err := lend.BuildSignedGrant(offer.Request, lend.GrantSpec{
 			Platform:       tunnel.PlatformIOS,
 			DeviceKind:     tunnel.DeviceKindSimulator,
 			WDAEligibility: hostcap.WDANotBuilt,
@@ -677,11 +671,6 @@ int main(void) {
 			t.Fatalf("BuildSignedGrant: %v", err)
 		}
 		tk := grant.Ticket
-		routeID := grant.DataRouteID
-		dialer, err := lend.NewLendDataDialer(brokerURL, routeID, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
 		gate := session.NewGate(nil)
 		var pMu sync.Mutex
 		var ph []string
@@ -702,55 +691,17 @@ int main(void) {
 			t.Fatalf("OpenDevice: %v", err)
 		}
 
-		dl := tunnel.NewDualDeadline(tk.LeaseID, now.Add(5*time.Minute), 5*time.Minute, nil, nil)
-		hCh := make(chan *tunnel.Session, 1)
-		hErrCh := make(chan error, 1)
-		go func() {
-			s, serr := tunnel.DialHostTransport(ctx, tunnel.HostAuth{
-				Ticket:        tk,
-				HostPriv:      hostPriv,
-				HostEphPriv:   hostEph,
-				CheckDeadline: dl.Check,
-				Route:         routeID,
-			}, tunnel.MuxConfig{DialData: dialer, Now: time.Now})
-			if serr != nil {
-				hErrCh <- serr
-				return
-			}
-			hCh <- s
-		}()
-		cSess, err := tunnel.DialCallerTransport(ctx, tk, tunnel.CallerAuth{
-			ExpectedHostPub:    grant.HostPubKey,
-			DisklessX25519Priv: sec.CallerDataPriv,
-			CheckDeadline:      dl.Check,
-			Route:              routeID,
-		}, tunnel.MuxConfig{DialData: dialer, Now: time.Now})
-		if err != nil {
-			_ = dev.Close()
-			cancel()
-			t.Fatalf("DialCallerTransport: %v", err)
-		}
-		var hSess *tunnel.Session
-		select {
-		case hSess = <-hCh:
-		case serr := <-hErrCh:
-			_ = cSess.Close()
-			_ = dev.Close()
-			cancel()
-			t.Fatalf("AcceptHostSession: %v", serr)
-		}
-		if err := cSess.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-			t.Fatalf("SendCommit: %v", err)
-		}
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret)
+		cSess, hSess := (&leasetest.Lease{Ticket: tk, HostKey: hostPriv, CallerKey: sec.CallerPriv, Secret: secret}).Connect(t, leasetest.Options{Broker: brokerURL})
 		hostSess, err := drv.Serve(dev, hSess, hostcap.ServeSpec{
-			Gate:          gate,
-			RequireCommit: false,
-			Ticket:        tk,
+			Gate:   gate,
+			Ticket: tk,
 		})
 		if err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
-		rs := ioscap.NewRemoteSessionWithOptions(tk, cSess, ioscap.RemoteSessionOptions{})
+		rs := ioscap.NewRemoteSession(tk, cSess, ioscap.RemoteSessionOptions{})
 		sockRoot := shortTempDir(t, "ds-i1-sock-")
 		localSrv, err := ioscap.StartLocalServer(ioscap.LocalServerConfig{
 			Session:  rs,
@@ -765,7 +716,6 @@ int main(void) {
 			_ = rs.Close()
 			_ = hostSess.Close()
 			_ = dev.Close()
-			cancel()
 		}
 	}
 
@@ -978,6 +928,7 @@ func TestS31ShutdownBarrierBeforePoolReleaseAndCleanupPending(t *testing.T) {
 					XcrunPath: fakeXcrun,
 				},
 				Transport:         lend.TransportRelay,
+				OpenLease:         leasetest.Open,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
 				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
@@ -1023,27 +974,17 @@ func TestS31ShutdownBarrierBeforePoolReleaseAndCleanupPending(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = bp.res.Signaling.Close() })
 		tk := bp.res.Grant.Ticket
-		dataDialer, err := lend.NewLendDataDialer(brokerURL, bp.res.Grant.DataRouteID, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
 		leaseDL := tunnel.NewDualDeadline(tk.LeaseID, time.Unix(tk.ExpiresAtUnix, 0).UTC(), time.Minute, nil, nil)
-		carrier, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:             bp.res,
-			Secret:           sec,
-			DataDialer:       dataDialer,
-			RelayDialTimeout: 5 * time.Second,
-			LeaseDL:          leaseDL,
-			CtlDL:            leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		carrier, err := lend.Negotiate(ctx, lend.NegotiateParams{
+			Boot: bp.res, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open,
+			LeaseDL: leaseDL, CtlDL: leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace),
 		})
 		if err != nil {
-			t.Fatalf("NegotiateCallerSession: %v", err)
+			t.Fatalf("Negotiate: %v", err)
 		}
-		link := session.NewLink(carrier, session.LinkConfig{Caller: true})
-		rs := ioscap.NewRemoteSessionWithOptions(tk, link, ioscap.RemoteSessionOptions{})
+		rs := ioscap.NewRemoteSession(tk, carrier.Lease, ioscap.RemoteSessionOptions{})
 		t.Cleanup(func() {
 			_ = rs.Close()
-			_ = link.Close()
 		})
 		act := <-activated
 		return brokerURL, tk.LeaseID, tk.Fence, act.ControlSocket, rs, wCh, cancelFn

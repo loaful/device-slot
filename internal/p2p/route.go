@@ -3,34 +3,11 @@ package p2p
 import (
 	"context"
 	"sync"
-	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
-
-// RoundParams is what one ICE round of a lease needs. Every address, socket
-// and TURN allocation stays behind the same post-Accept GrantedPath gate as
-// before, whichever round of the lease it is.
-type RoundParams struct {
-	Token               lend.GrantedPath
-	TicketExpiresAtUnix int64
-	STUNURI             string
-	STUNGatherTimeout   time.Duration
-	// Owner-only TURN/UDP, never populated on the Caller.
-	TURNURI        string
-	TURNCredential lend.TURNCredentialProvider
-	Class          lend.PathClass
-	Timeout        time.Duration // default lend.DefaultDirectTimeout
-	CheckDeadline  tunnel.DeadlineCheck
-	Now            func() time.Time
-
-	// Send carries this side's candidate waves to the peer, and Remote brings
-	// the peer's.
-	Send   func(context.Context, lend.PathCandidates) error
-	Remote <-chan lend.PathCandidates
-}
 
 // Route is one UDP route between the two sides: a selected ICE pair, pinned to
 // its sockets. It carries opaque frames.
@@ -68,7 +45,7 @@ func (r *Route) Close() error {
 
 // Round runs one ICE round, controlling on the Caller, and returns the route
 // it found. The attribution is never nil once sockets were involved.
-func (pr *Provider) Round(ctx context.Context, p RoundParams) (*Route, *tunnel.PathAttribution, error) {
+func (pr *Provider) Round(ctx context.Context, p lend.RoundParams) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 	if p.Send == nil || p.Remote == nil {
 		return nil, nil, envelope.New(envelope.CodeInvalidInput, "an ICE round requires a signal channel")
 	}
@@ -90,7 +67,7 @@ func (pr *Provider) Round(ctx context.Context, p RoundParams) (*Route, *tunnel.P
 	iceCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
 
-	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, role, p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.TicketExpiresAtUnix, p.Now, p.Class, true)
+	agent, fnet, stunEnabled, turnEnabled, err := pr.newGrantedICEAgent(ctx, p.Token, role, p.STUNURI, p.STUNGatherTimeout, p.TURNURI, p.TURNCredential, p.TicketExpiresAtUnix, p.Now, p.Class)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -100,25 +77,14 @@ func (pr *Provider) Round(ctx context.Context, p RoundParams) (*Route, *tunnel.P
 		_ = agent.Close()
 		fnet.CloseAll()
 	}
-	res, err := pr.runICENegotiation(iceCtx, ctx, ctx, agent, fnet, stunEnabled, turnEnabled, role == "caller", lend.DirectAttemptParams{
-		Token: p.Token, STUNGatherTimeout: p.STUNGatherTimeout, Class: p.Class, CheckDeadline: p.CheckDeadline,
-	}, p.Remote, nil, rec, p.Send)
+	res, err := pr.runICENegotiation(iceCtx, ctx, agent, fnet, stunEnabled, turnEnabled, role == "caller", p, rec)
 	if err != nil {
 		rec.attributeCanceled(err)
 		closeAll()
 		return nil, rec.pathAttribution(), err
 	}
 	res.stopWaves()
-	path := res.pathKind
-	if res.recheckPath != nil {
-		path = res.recheckPath()
-	}
-	if path == tunnel.PathTurnUDP && p.Token.EffectiveTransport() == lend.TransportDirect {
-		err = envelope.New(envelope.CodeGuardRefused, "TURN relay path disallowed under forced direct transport")
-	}
-	if err == nil {
-		err = ctx.Err()
-	}
+	err = ctx.Err()
 	if err == nil && res.pktConn.Aborted() {
 		err = rec.fallbackError(FailureICEPairAborted, errPairAborted)
 	}
@@ -127,7 +93,7 @@ func (pr *Provider) Round(ctx context.Context, p RoundParams) (*Route, *tunnel.P
 		closeAll()
 		return nil, rec.pathAttribution(), err
 	}
-	return &Route{conn: res.pktConn, path: path, close: func() {
+	return &Route{conn: res.pktConn, path: res.pathKind, close: func() {
 		_ = res.pktConn.Close()
 		closeAll()
 	}}, rec.pathAttribution(), nil

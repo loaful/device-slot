@@ -253,16 +253,12 @@ func runBorrowClaim(env *registry.Env, in registry.Input) (_ registry.Result, ru
 	}
 	defer bootRes.Signaling.Close()
 	defer ws.CloseNow()
-	dataDialer, err := lend.NewLendDataDialer(broker, bootRes.Grant.DataRouteID, svc.brokerHTTPClient)
-	if err != nil {
-		return registry.Result{}, err
-	}
 	run := callerGrantedRun{
 		command:       "borrow.claim",
 		boot:          bootRes,
 		secret:        sec,
-		dialer:        dataDialer,
-		forced:        transportMode,
+		broker:        broker,
+		httpClient:    svc.brokerHTTPClient,
 		stunURI:       stunURI,
 		noSTUN:        noSTUN,
 		directTimeout: directTimeout,

@@ -1,5 +1,7 @@
 # Transport Multiplexer Benchmark (Tier A — 150 MB @ 40 ms RTT)
 
+> Historical record. The multiplexers and the harness it measures were replaced in v2.3.0 by one QUIC session per lease (`internal/leaseconn`).
+
 ## Verdict
 
 **Adopt `yamux` with an `8 MiB` stream window (`DefaultMuxMode = "yamux"`, `DefaultYamuxWindow = 8 MiB`) as the default relay tunnel multiplexer**, retaining `conn-per-stream` as an explicit `--mux conn-per-stream` option.

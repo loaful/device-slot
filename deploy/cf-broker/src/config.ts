@@ -14,12 +14,6 @@ export interface Env {
   /** Fixed broker id; when unset a random id is minted once and kept in SQLite. */
   BROKER_ID?: string;
   MAX_ACTIVE_CHANNELS?: string;
-  MAX_PENDING_RENDEZVOUS?: string;
-  RENDEZVOUS_TIMEOUT_SEC?: string;
-  DATA_MAX_LIFETIME_SEC?: string;
-  DATA_IDLE_TIMEOUT_SEC?: string;
-  DATA_MAX_BYTES?: string;
-  DATA_MAX_FRAMES?: string;
   LEND_MAX_WAIT_SEC?: string;
   LEND_PAIRED_GRACE_SEC?: string;
   LEND_MAX_PENDING?: string;
@@ -28,34 +22,34 @@ export interface Env {
   LEND_MAX_FRAMES?: string;
   LEND_RATE_PER_MIN?: string;
   ROOM_MAX_LIFETIME_SEC?: string;
+  ROOM_MAX_UNPAIRED_SEC?: string;
   ROOM_MAX_MESSAGES?: string;
   ROOM_MAX_BYTES?: string;
 }
 
+/** Broker-wide caps the ledger enforces. */
 export interface Limits {
+  /** Occupied rooms. */
   maxActiveChannels: number;
-  maxPendingRendezvous: number;
   lendMaxPending: number;
   lendMaxActive: number;
   lendRatePerMin: number;
 }
 
-/** Per-channel data-plane guardrails; 0 disables one. */
-export interface DataLimits {
-  rendezvousMs: number;
-  maxLifetimeMs: number;
-  idleTimeoutMs: number;
+/** What one `/v1/lend` channel may use. */
+export interface LendLimits {
+  maxWaitMs: number;
+  pairedGraceMs: number;
+  /** Both directions together; 0 disables the cap. */
   maxBytes: number;
   maxFrames: number;
-  lendMaxWaitMs: number;
-  lendPairedGraceMs: number;
-  lendMaxBytes: number;
-  lendMaxFrames: number;
 }
 
 /** What one stay of a lease room may use, all lanes and both directions; always on. */
 export interface RoomLimits {
   maxLifetimeMs: number;
+  /** Of a stay that only one role ever joined. */
+  maxUnpairedMs: number;
   maxMessages: number;
   maxBytes: number;
 }
@@ -63,8 +57,7 @@ export interface RoomLimits {
 /** The singleton ChannelLedger instance holding broker id and channel accounting. */
 export const LEDGER_OBJECT_NAME = "ledger";
 
-export const MAX_DATA_MESSAGE_BYTES = 512 * 1024;
-export const DEFAULT_RENDEZVOUS_TIMEOUT_SEC = 20;
+export const MAX_MESSAGE_BYTES = 512 * 1024;
 export const MAX_LEND_WAIT_SEC = 600;
 export const DEFAULT_LEND_PAIRED_GRACE_SEC = 35;
 export const MAX_LEND_PAIRED_GRACE_SEC = 300;
@@ -89,7 +82,6 @@ function nonNegativeInt(raw: string | undefined, dflt: number): number {
 export function limitsFrom(env: Env): Limits {
   return {
     maxActiveChannels: positiveInt(env.MAX_ACTIVE_CHANNELS, 512),
-    maxPendingRendezvous: positiveInt(env.MAX_PENDING_RENDEZVOUS, 1024),
     lendMaxPending: positiveInt(env.LEND_MAX_PENDING, DEFAULT_LEND_MAX_PENDING),
     lendMaxActive: positiveInt(env.LEND_MAX_ACTIVE, DEFAULT_LEND_MAX_ACTIVE),
     lendRatePerMin: nonNegativeInt(env.LEND_RATE_PER_MIN, DEFAULT_LEND_RATE_PER_MIN),
@@ -113,30 +105,15 @@ export function lendPairedGraceMsFrom(env: Env): number {
 }
 
 /**
- * Defaults: a channel lives at most 4 h (the longest lease TTL), closes after
- * 1 h without a frame, and carries at most 1 GiB or 200,000 frames. A 150 MB
- * APK install is about 2,300 tunnel frames of 64 KiB; 200,000 incoming frames
- * bill as 10,000 Durable Object requests (the Free plan allows 100,000 a day).
- * Lend bootstrap channels are bounded more tightly (default 256 KiB / 256 frames,
- * <= 10 min unpaired wait, and 35 s post-expiry grace once paired).
+ * A bootstrap needs a few dozen frames, so the byte and frame caps are tight;
+ * the wait and the grace bound a channel's life to 15 minutes.
  */
-export function dataLimitsFrom(env: Env): DataLimits {
-  const maxBytes = nonNegativeInt(env.DATA_MAX_BYTES, 1024 * 1024 * 1024);
-  const maxFrames = nonNegativeInt(env.DATA_MAX_FRAMES, 200_000);
-  let lendMaxBytes = nonNegativeInt(env.LEND_MAX_BYTES, DEFAULT_LEND_MAX_BYTES);
-  if (maxBytes > 0 && (lendMaxBytes === 0 || lendMaxBytes > maxBytes)) lendMaxBytes = maxBytes;
-  let lendMaxFrames = nonNegativeInt(env.LEND_MAX_FRAMES, DEFAULT_LEND_MAX_FRAMES);
-  if (maxFrames > 0 && (lendMaxFrames === 0 || lendMaxFrames > maxFrames)) lendMaxFrames = maxFrames;
+export function lendLimitsFrom(env: Env): LendLimits {
   return {
-    rendezvousMs: positiveInt(env.RENDEZVOUS_TIMEOUT_SEC, DEFAULT_RENDEZVOUS_TIMEOUT_SEC) * 1000,
-    maxLifetimeMs: nonNegativeInt(env.DATA_MAX_LIFETIME_SEC, 4 * 3600) * 1000,
-    idleTimeoutMs: nonNegativeInt(env.DATA_IDLE_TIMEOUT_SEC, 3600) * 1000,
-    maxBytes,
-    maxFrames,
-    lendMaxWaitMs: lendMaxWaitMsFrom(env),
-    lendPairedGraceMs: lendPairedGraceMsFrom(env),
-    lendMaxBytes,
-    lendMaxFrames,
+    maxWaitMs: lendMaxWaitMsFrom(env),
+    pairedGraceMs: lendPairedGraceMsFrom(env),
+    maxBytes: positiveInt(env.LEND_MAX_BYTES, DEFAULT_LEND_MAX_BYTES),
+    maxFrames: positiveInt(env.LEND_MAX_FRAMES, DEFAULT_LEND_MAX_FRAMES),
   };
 }
 
@@ -147,6 +124,7 @@ export function dataLimitsFrom(env: Env): DataLimits {
 export function roomLimitsFrom(env: Env): RoomLimits {
   return {
     maxLifetimeMs: positiveInt(env.ROOM_MAX_LIFETIME_SEC, 4 * 3600) * 1000,
+    maxUnpairedMs: positiveInt(env.ROOM_MAX_UNPAIRED_SEC, 60) * 1000,
     maxMessages: positiveInt(env.ROOM_MAX_MESSAGES, 1_500_000),
     maxBytes: positiveInt(env.ROOM_MAX_BYTES, 4 * 1024 * 1024 * 1024),
   };

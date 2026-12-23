@@ -24,6 +24,7 @@ import (
 	"github.com/loaful/device-slot/internal/ios"
 	"github.com/loaful/device-slot/internal/ioscap"
 	"github.com/loaful/device-slot/internal/ioshost"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/store"
@@ -213,6 +214,7 @@ func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 		}, 1)
 		go func() {
 			res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				OpenLease: leasetest.Open,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: xcrunPath,
@@ -307,32 +309,17 @@ func TestIOSHostPostCommitWDALifecycleAndCLIDegradation(t *testing.T) {
 		defer cb.res.Signaling.Close()
 		tk := cb.res.Grant.Ticket
 		dl := tunnel.NewDualDeadline(tk.LeaseID, time.Unix(tk.ExpiresAtUnix, 0).UTC(), 2*time.Minute, nil, nil)
-		dataDialer, err := lend.NewLendDataDialer(brokerURL, cb.res.Grant.DataRouteID, nil)
-		if err != nil {
-			t.Fatalf("NewLendDataDialer: %v", err)
-		}
-		callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:       cb.res,
-			Secret:     sec,
-			DataDialer: dataDialer,
-			LeaseDL:    dl,
-			CtlDL:      dl.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		callerSessNeg, err := lend.Negotiate(ctx, lend.NegotiateParams{
+			Boot: cb.res, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open,
+			LeaseDL: dl, CtlDL: dl.WithGrace(tunnel.DefaultCtlTerminalGrace),
 		})
 		if err != nil {
-			t.Fatalf("NegotiateCallerSession: %v", err)
+			t.Fatalf("Negotiate: %v", err)
 		}
+		callerSess := callerSessNeg.Lease
 		defer callerSess.Close()
 
-		callerAuth := &tunnel.CallerAuth{
-			ExpectedHostPub:    cb.res.Grant.HostPubKey,
-			DisklessX25519Priv: sec.CallerDataPriv,
-			CheckDeadline:      dl.Check,
-			CtlCheckDeadline:   dl.WithGrace(tunnel.DefaultCtlTerminalGrace).Check,
-			Route:              cb.res.Grant.DataRouteID,
-		}
-		iosRemote := ioscap.NewRemoteSessionWithOptions(tk, callerSess, ioscap.RemoteSessionOptions{
-			RelayScreen: tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
-		})
+		iosRemote := ioscap.NewRemoteSession(tk, callerSess, ioscap.RemoteSessionOptions{})
 		defer iosRemote.Close()
 
 		proxy, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{
@@ -554,6 +541,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 		workerDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+				OpenLease: leasetest.Open,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: xcrunPath,
@@ -625,31 +613,16 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 		defer cb.res.Signaling.Close()
 		tk := cb.res.Grant.Ticket
 		dl := tunnel.NewDualDeadline(tk.LeaseID, time.Unix(tk.ExpiresAtUnix, 0).UTC(), 2*time.Minute, nil, nil)
-		dataDialer, err := lend.NewLendDataDialer(brokerURL, cb.res.Grant.DataRouteID, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		callerSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:       cb.res,
-			Secret:     sec,
-			DataDialer: dataDialer,
-			LeaseDL:    dl,
-			CtlDL:      dl.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		callerSessNeg, err := lend.Negotiate(ctx, lend.NegotiateParams{
+			Boot: cb.res, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open,
+			LeaseDL: dl, CtlDL: dl.WithGrace(tunnel.DefaultCtlTerminalGrace),
 		})
 		if err != nil {
-			t.Fatalf("NegotiateCallerSession: %v", err)
+			t.Fatalf("Negotiate: %v", err)
 		}
+		callerSess := callerSessNeg.Lease
 		defer callerSess.Close()
-		callerAuth := &tunnel.CallerAuth{
-			ExpectedHostPub:    cb.res.Grant.HostPubKey,
-			DisklessX25519Priv: sec.CallerDataPriv,
-			CheckDeadline:      dl.Check,
-			CtlCheckDeadline:   dl.WithGrace(tunnel.DefaultCtlTerminalGrace).Check,
-			Route:              cb.res.Grant.DataRouteID,
-		}
-		iosRemote := ioscap.NewRemoteSessionWithOptions(tk, callerSess, ioscap.RemoteSessionOptions{
-			RelayScreen: tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
-		})
+		iosRemote := ioscap.NewRemoteSession(tk, callerSess, ioscap.RemoteSessionOptions{})
 		defer iosRemote.Close()
 
 		proxy, err := screen.StartRemoteProxy(screen.RemoteProxyConfig{
@@ -704,6 +677,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 		<-waiting2
 
 		_, err2 := lend.RunWorker(ctx2, sec2.Invitation(), lend.WorkerConfig{
+			OpenLease:         leasetest.Open,
 			HostDriver:        ioshost.Driver{Ops: ios.Runner{}, XcrunPath: xcrunPath},
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -796,6 +770,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 		<-waiting
 
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
+			OpenLease: leasetest.Open,
 			HostDriver: ioshost.Driver{
 				Ops:       ios.Runner{},
 				XcrunPath: failXcrun,
@@ -864,6 +839,7 @@ func TestRegressionS3_6WorkerParksSlotOnUnconfirmedWDACleanupAndBlocksFailedOrph
 		go func() { _, _ = offer2.WaitForGrantWithSignaling(ctx, nil) }()
 		<-waiting2
 		_, werr2 := lend.RunWorker(ctx, sec2.Invitation(), lend.WorkerConfig{
+			OpenLease: leasetest.Open,
 			HostDriver: ioshost.Driver{
 				Ops:       ios.Runner{},
 				XcrunPath: failXcrun,
@@ -949,6 +925,7 @@ exit 0
 		worker3Done := make(chan error, 1)
 		go func() {
 			_, werr3 := lend.RunWorker(ctx, sec3.Invitation(), lend.WorkerConfig{
+				OpenLease: leasetest.Open,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: okXcrun,
@@ -992,22 +969,16 @@ exit 0
 		defer cb3.res.Signaling.Close()
 		tk3 := cb3.res.Grant.Ticket
 		dl3 := tunnel.NewDualDeadline(tk3.LeaseID, time.Unix(tk3.ExpiresAtUnix, 0).UTC(), 2*time.Minute, nil, nil)
-		dataDialer3, err := lend.NewLendDataDialer(brokerURL, cb3.res.Grant.DataRouteID, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		callerSess3, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-			Boot:       cb3.res,
-			Secret:     sec3,
-			DataDialer: dataDialer3,
-			LeaseDL:    dl3,
-			CtlDL:      dl3.WithGrace(tunnel.DefaultCtlTerminalGrace),
+		callerSess3Neg, err := lend.Negotiate(ctx, lend.NegotiateParams{
+			Boot: cb3.res, Key: sec3.CallerPriv, Broker: brokerURL, Open: leasetest.Open,
+			LeaseDL: dl3, CtlDL: dl3.WithGrace(tunnel.DefaultCtlTerminalGrace),
 		})
 		if err != nil {
-			t.Fatalf("NegotiateCallerSession after reconnect: %v", err)
+			t.Fatalf("Negotiate after reconnect: %v", err)
 		}
+		callerSess3 := callerSess3Neg.Lease
 		defer callerSess3.Close()
-		iosRemote3 := ioscap.NewRemoteSessionWithOptions(tk3, callerSess3, ioscap.RemoteSessionOptions{})
+		iosRemote3 := ioscap.NewRemoteSession(tk3, callerSess3, ioscap.RemoteSessionOptions{})
 		defer iosRemote3.Close()
 		if err := iosRemote3.NotifyCallerReleased(ctx, "reuse_verified"); err != nil {
 			t.Fatalf("NotifyCallerReleased after reuse: %v", err)

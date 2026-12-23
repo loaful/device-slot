@@ -92,7 +92,7 @@ func handshakeRelay(t *testing.T, f relayBindingFixture, caller, host relaySide)
 // attempt and generation; any mismatch fails closed on both ends.
 func TestRelayHandshakeBindsTicketRouteLaneAndAttempt(t *testing.T) {
 	f := newRelayBindingFixture(t)
-	base := relaySide{tk: f.tk, route: "route-a", channel: ChannelData}
+	base := relaySide{tk: f.tk, route: "route-a", channel: "d1"}
 	if cerr, herr := handshakeRelay(t, f, base, base); cerr != nil || herr != nil {
 		t.Fatalf("matching handshake: caller=%v host=%v", cerr, herr)
 	}
@@ -108,11 +108,11 @@ func TestRelayHandshakeBindsTicketRouteLaneAndAttempt(t *testing.T) {
 		name         string
 		caller, host relaySide
 	}{
-		{"other_route", relaySide{f.tk, "route-b", ChannelData}, base},
-		{"other_lane", relaySide{f.tk, "route-a", ChannelCtl}, base},
+		{"other_route", relaySide{f.tk, "route-b", "d1"}, base},
+		{"other_lane", relaySide{f.tk, "route-a", "c1"}, base},
 		{"other_attempt", relaySide{f.tk, "route-a", "d2"}, base},
-		{"other_screen_generation", relaySide{f.tk, "route-a", RelayScreenChannelName(2)}, relaySide{f.tk, "route-a", RelayScreenChannelName(1)}},
-		{"tampered_ticket", relaySide{&tampered, "route-a", ChannelData}, base},
+		{"other_screen_generation", relaySide{f.tk, "route-a", "v1-2"}, relaySide{f.tk, "route-a", "v1-1"}},
+		{"tampered_ticket", relaySide{&tampered, "route-a", "d1"}, base},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cerr, herr := handshakeRelay(t, f, tc.caller, tc.host)
@@ -168,13 +168,13 @@ func TestRelayHandshakeReplayFailsClosed(t *testing.T) {
 	}()
 	hostDone := make(chan error, 1)
 	go func() {
-		enc, err := HandshakeHostConn(ctx, h1, HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph}, ChannelData, 0)
+		enc, err := HandshakeHostConn(ctx, h1, HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph}, "d1", 0)
 		if enc != nil {
 			_ = enc.Close()
 		}
 		hostDone <- err
 	}()
-	enc, err := HandshakeCallerConn(ctx, c1, f.tk, CallerAuth{ExpectedHostPub: f.tk.HostPubKey, DisklessX25519Priv: f.callerEph}, ChannelData, 0, f.now)
+	enc, err := HandshakeCallerConn(ctx, c1, f.tk, CallerAuth{ExpectedHostPub: f.tk.HostPubKey, DisklessX25519Priv: f.callerEph}, "d1", 0, f.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestRelayHandshakeReplayFailsClosed(t *testing.T) {
 	defer h2.Close()
 	host2 := make(chan error, 1)
 	go func() {
-		enc, err := HandshakeHostConn(ctx, h2, HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph}, ChannelData, 0)
+		enc, err := HandshakeHostConn(ctx, h2, HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph}, "d1", 0)
 		if enc != nil {
 			_ = enc.Close()
 		}
@@ -224,12 +224,12 @@ func TestRelayHandshakeRefusesPreviousFrameVersion(t *testing.T) {
 	defer h.Close()
 	hostDone := make(chan error, 1)
 	go func() {
-		_, err := HandshakeHostConn(ctx, h, HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph}, ChannelData, 0)
+		_, err := HandshakeHostConn(ctx, h, HostAuth{Ticket: f.tk, HostPriv: f.hostPriv, HostEphPriv: f.hostEph}, "d1", 0)
 		hostDone <- err
 	}()
 	eph, _ := GenerateX25519Keypair()
 	hello, _ := json.Marshal(wsClientHello{
-		Version: FrameVersion - 1, LeaseID: f.tk.LeaseID, Fence: f.tk.Fence, Channel: ChannelData,
+		Version: frameVersion - 1, LeaseID: f.tk.LeaseID, Fence: f.tk.Fence, Channel: "d1",
 		CallerEphPub: eph.PublicKey().Bytes(), CallerNonce: make([]byte, 32), ClientProof: make([]byte, 32),
 	})
 	if err := newNetFrameConn(a).WriteMessage(ctx, hello); err != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/leaseconn"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
@@ -703,6 +704,7 @@ echo "INFO_OK:$MODEL"
 		}()
 
 		// First attempt: Cancel silently.
+		var cancelOut, cancelErr bytes.Buffer
 		cCancel := Execute(BuildFor("device-slot"), Process{
 			Argv0:   "device-slot",
 			Args:    []string{"--json", "lend", "accept"},
@@ -714,10 +716,10 @@ echo "INFO_OK:$MODEL"
 			LendPresenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				return lend.ConsentSelection{Action: lend.ActionCancel}, nil
 			}),
-			Streams: envelope.Streams{In: strings.NewReader(linkEv.DirectURL + "\n"), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			Streams: envelope.Streams{In: strings.NewReader(linkEv.DirectURL + "\n"), Out: &cancelOut, Err: &cancelErr},
 		})
 		if cCancel != 3 {
-			t.Fatalf("cancel lend accept exit %d, want 3", cCancel)
+			t.Fatalf("cancel lend accept exit %d, want 3: %s%s", cCancel, cancelOut.String(), cancelErr.String())
 		}
 
 		// Brief pause for Caller to re-enter /v1/lend wait, then second attempt grants!
@@ -1041,7 +1043,7 @@ func writeEvidenceArtifact(t *testing.T, path string, rawJSON []byte) {
 	b.WriteString("# Hermetic Two-State-Root Click-to-Lend E2E Run\n\n")
 	b.WriteString("- **Binary**: hardened `device-slot` (`internal/cli` `TestLendBorrowRealBinaryPTYEndToEnd`)\n")
 	b.WriteString("- **Consent method**: **pty-driven TTY session** (`python3 pty.openpty()` + `TIOCSCTTY` driving real `device-slot lend accept`, verifying hidden `ECHO` while pasting the invitation link, exact spec §6 consent text, explicit `grant`, and restored `termios.ECHO` on exit)\n")
-	b.WriteString("- **Topology**: two isolated state roots (`provState` and `callState`), loopback Go broker (`/slot/v1/lend` + `/slot/v1/data`), hermetic fake upstream ADB TCP server (`USB-PTY-E2E`, `Pixel_9_Pro`, `transport_id=17`), and real stock `adb` client\n")
+	b.WriteString("- **Topology**: two isolated state roots (`provState` and `callState`), loopback Go broker (`/slot/v1/lend` + `/slot/v1/room`), hermetic fake upstream ADB TCP server (`USB-PTY-E2E`, `Pixel_9_Pro`, `transport_id=17`), and real stock `adb` client\n")
 	b.WriteString("- **Post-run checks**: 0 active lends, 1 `caller_released` history record, both processes exited 0, 0 leftover provider `ctl` sockets/leases/per-`rid` lock files, 0 leftover caller `bctl` sockets or `/tmp/ds-brw-*` adapter socket roots, and zero direct URL or standalone `i=` seed echo on the PTY\n\n")
 
 	b.WriteString("## Recorded Commands and JSON Events\n\n")
@@ -1289,9 +1291,9 @@ func TestBorrowHoldSplitWallMonotonicDeadlines(t *testing.T) {
 // shortLinkGrace ends a lost lease after 30 s instead of the shipped 2 min.
 func shortLinkGrace(t *testing.T) {
 	t.Helper()
-	old := linkGrace
-	linkGrace = 30 * time.Second
-	t.Cleanup(func() { linkGrace = old })
+	lab := leaseHook
+	leaseHook = func(c *leaseconn.Config) { c.Grace = 30 * time.Second }
+	t.Cleanup(func() { leaseHook = lab })
 }
 
 // TestBorrowHoldLostTerminalFrameReportsReleaseUnconfirmed places a controllable

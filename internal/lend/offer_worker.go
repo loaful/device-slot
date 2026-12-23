@@ -332,7 +332,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		if terms.Rights.AllowsDeviceProps() {
 			props = res.deviceProps
 		}
-		grant, hostPriv, hostEph, gerr := BuildSignedClaimGrant(cr, GrantSpec{
+		grant, hostPriv, _, gerr := BuildSignedClaimGrant(cr, GrantSpec{
 			Platform: res.platform, DeviceKind: res.deviceKind, WDAEligibility: res.wdaEligibility,
 			Slot: serial, Serial: serial, Executor: "lend", LeaseID: res.leaseID, Fence: res.fence,
 			Rights: terms.Rights, TTL: terms.TTL, IssuedAt: res.startedAt,
@@ -341,7 +341,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 		if gerr != nil {
 			return ProviderDecision{}, gerr
 		}
-		res.grant, res.hostPriv, res.hostEphPriv = grant, hostPriv, hostEph
+		res.grant, res.hostPriv = grant, hostPriv
 		res.rights, res.ttl = terms.Rights, terms.TTL
 		granted = &res
 		return ProviderDecision{
@@ -407,8 +407,7 @@ func RunOfferWorker(ctx context.Context, cfg OfferWorkerConfig, publish func(Off
 			closeBoot()
 		}
 	}()
-	tk := granted.grant.Ticket
-	return serveGrantedHostSession(ctx, wc, broker, callerFP, tk.CallerIDPub, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", owner, "lend_ended")
+	return serveGrantedHostSession(ctx, wc, broker, callerFP, bootRes, granted, termCh, signalTerm, lgate, "lend", "lend-local", owner, "lend_ended")
 }
 
 // offerOwner is the lease owner of an offered (unclaimed) reservation; the

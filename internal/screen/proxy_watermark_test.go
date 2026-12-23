@@ -11,11 +11,18 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// captureScreenConn records what the proxy writes to a lane.
+// captureScreenConn records what the proxy writes to a lane's control stream.
 type captureScreenConn struct {
-	tunnel.ScreenConn
+	tunnel.Stream
 	mu  sync.Mutex
 	buf bytes.Buffer
+}
+
+func captureLane(path tunnel.PathKind) (*tunnel.ScreenLane, *captureScreenConn) {
+	lane, _, _ := NewPipeLaneForTest(path)
+	c := &captureScreenConn{Stream: lane.Control}
+	lane.Control = c
+	return lane, c
 }
 
 func (c *captureScreenConn) Write(b []byte) (int, error) {
@@ -27,8 +34,7 @@ func (c *captureScreenConn) Write(b []byte) (int, error) {
 // Spec §12: the WAN input carries only the issuer's own piggyback, never
 // the raw credit_seq a local connection put on its input (codex-02 S5).
 func TestProxyWANPiggybackComesOnlyFromTheIssuer(t *testing.T) {
-	in := &captureScreenConn{}
-	lane := &tunnel.ScreenLane{Input: in, Mode: "relay"}
+	lane, in := captureLane(tunnel.PathRelay)
 	p := &RemoteProxy{nowFn: time.Now, waits: map[uint64]proxyWait{}, streamSubs: map[*proxyLocal]struct{}{}}
 	p.lane, p.streamGen, p.pacer = lane, 1, NewCreditPacer(nil)
 	send := func() uint64 {
@@ -240,16 +246,8 @@ func TestProxyStalledLocalReleasesTheCreditWindow(t *testing.T) {
 func TestProxyLocalPiggybackFeedsTheIssuer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	wire := &captureScreenConn{}
-	lane := &tunnel.ScreenLane{Input: wire, Mode: "relay"}
-	p := &RemoteProxy{
-		unixConnServer: &unixConnServer{ctx: ctx, cancel: cancel},
-		nowFn:          time.Now,
-		waits:          map[uint64]proxyWait{},
-		streamSubs:     map[*proxyLocal]struct{}{},
-		locals:         map[*proxyLocal]struct{}{},
-		creditKick:     make(chan struct{}, 1),
-	}
+	lane, _ := captureLane(tunnel.PathRelay)
+	p := newBareProxy(ctx, cancel, RemoteProxyConfig{})
 	p.lane, p.hasHello, p.streamGen = lane, true, 1
 	p.hello = HelloMessage{Epoch: 1, StreamGen: FormatStreamGen(1)}
 	p.pacer = NewCreditPacer(nil)
@@ -284,30 +282,6 @@ func TestProxyLocalPiggybackFeedsTheIssuer(t *testing.T) {
 		defer p.muxMu.Unlock()
 		return proxyWatermarkLocked(p) == 3
 	})
-}
-
-// Spec §12's IDR term is the longest of the last keyframe observations: a
-// keyframe that landed in a burst microseconds after its predecessor never
-// makes the cut look cheaper than the recent ones (codex-02 S1/S7).
-func TestProxyKeySerialIsTheRecentMaximum(t *testing.T) {
-	p := &RemoteProxy{}
-	if p.KeySerial() != 0 {
-		t.Fatal("KeySerial without an observation is not zero (unknown)")
-	}
-	for _, d := range []time.Duration{40 * time.Millisecond, 13 * time.Microsecond} {
-		p.keySerials[p.keySerialN%proxyKeySerialSamples] = d
-		p.keySerialN++
-	}
-	if got := p.KeySerial(); got != 40*time.Millisecond {
-		t.Fatalf("KeySerial = %v after 40 ms and a 13 us burst sample, want 40 ms", got)
-	}
-	for range proxyKeySerialSamples {
-		p.keySerials[p.keySerialN%proxyKeySerialSamples] = 20 * time.Millisecond
-		p.keySerialN++
-	}
-	if got := p.KeySerial(); got != 20*time.Millisecond {
-		t.Fatalf("KeySerial = %v, want the 40 ms sample aged out (20 ms)", got)
-	}
 }
 
 // A reader that resumes after a stall eviction first drains what sat on
@@ -393,139 +367,5 @@ func TestProxySilentEvictedReaderNeverHoldsTheCredit(t *testing.T) {
 	p.muxMu.Unlock()
 	if silent {
 		t.Fatal("a reader reporting a watermark is still silent")
-	}
-}
-
-func TestProxyCarrierRTTSeedsCreditOnInitialStreamAndStreamGenReattach(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	wire1 := &captureScreenConn{}
-	lane1 := &tunnel.ScreenLane{Input: wire1, Mode: "relay"}
-	var rttNs int64 = int64(360 * time.Millisecond)
-
-	p := &RemoteProxy{
-		unixConnServer: &unixConnServer{ctx: ctx, cancel: cancel},
-		cfg: RemoteProxyConfig{
-			CarrierRTT: func() time.Duration { return time.Duration(rttNs) },
-		},
-		nowFn:      time.Now,
-		waits:      map[uint64]proxyWait{},
-		streamSubs: map[*proxyLocal]struct{}{},
-		locals:     map[*proxyLocal]struct{}{},
-		creditKick: make(chan struct{}, 1),
-	}
-	p.lane, p.hasHello, p.streamGen = lane1, true, 1
-	p.hello = HelloMessage{
-		Protocol:   WireProtocol,
-		Rights:     RightsInteract,
-		Codec:      CodecH264,
-		Platform:   PlatformAndroid,
-		DeviceKind: DeviceKindPhysical,
-		Epoch:      1,
-		Width:      1080,
-		Height:     2400,
-		StreamGen:  FormatStreamGen(1),
-	}
-	p.pacer = NewCreditPacer(nil)
-	p.pacer.NoteReceived(4) // verify piggybacked seq is carried too
-
-	local, remote := net.Pipe()
-	defer local.Close()
-	go handleProxyLocalConn(p, remote)
-	go func() {
-		for {
-			if _, err := ReadRawRecord(local); err != nil {
-				return
-			}
-		}
-	}()
-
-	if err := WriteJSONRecord(local, RecordControl, ControlMessage{Op: "stream", StreamGen: "1"}); err != nil {
-		t.Fatal(err)
-	}
-
-	readTwoControls := func(c *captureScreenConn) (ControlMessage, ControlMessage, bool) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		tmp := bytes.NewReader(c.buf.Bytes())
-		r1, err1 := ReadRawRecord(tmp)
-		r2, err2 := ReadRawRecord(tmp)
-		if err1 != nil || err2 != nil || r1.Type != RecordControl || r2.Type != RecordControl {
-			return ControlMessage{}, ControlMessage{}, false
-		}
-		var c1, c2 ControlMessage
-		if DecodeJSONRecord(r1.Body, &c1) != nil || DecodeJSONRecord(r2.Body, &c2) != nil {
-			return ControlMessage{}, ControlMessage{}, false
-		}
-		return c1, c2, true
-	}
-
-	var initStream, initCredit ControlMessage
-	waitUntil(t, 2*time.Second, func() bool {
-		var ok bool
-		initStream, initCredit, ok = readTwoControls(wire1)
-		return ok
-	})
-	if initStream.Op != "stream" || initStream.StreamGen != "1" {
-		t.Fatalf("initial control[0] = %+v, want stream gen 1", initStream)
-	}
-	if initCredit.Op != "credit" || initCredit.RTTMs != 360 || initCredit.Seq != 4 || initCredit.StreamGen != "1" {
-		t.Fatalf("initial control[1] = %+v, want credit{rtt_ms:360, seq:4, stream_gen:1}", initCredit)
-	}
-
-	// Simulate stream_gen reattach onto lane2 with updated CarrierRTT = 480 ms.
-	rttNs = int64(480 * time.Millisecond)
-	wire2 := &captureScreenConn{}
-	lane2 := &tunnel.ScreenLane{Input: wire2, Mode: "relay"}
-	hello2 := p.hello
-	hello2.StreamGen = "2"
-	p.laneMu.Lock()
-	p.suspended = true
-	p.lane = lane2
-	p.hello = hello2
-	p.streamGen = 2
-	p.remoteStream = false
-	p.pacer = NewCreditPacer(nil)
-	p.laneMu.Unlock()
-
-	if !resumeProxyLocals(p, lane2, hello2) {
-		t.Fatal("resumeProxyLocals returned false")
-	}
-	reStream, reCredit, ok := readTwoControls(wire2)
-	if !ok {
-		t.Fatal("expected stream + credit records written on stream_gen=2 reattach")
-	}
-	if reStream.Op != "stream" || !reStream.Fresh || reStream.StreamGen != "2" {
-		t.Fatalf("reattach control[0] = %+v, want fresh stream gen 2", reStream)
-	}
-	if reCredit.Op != "credit" || reCredit.RTTMs != 480 || reCredit.StreamGen != "2" {
-		t.Fatalf("reattach control[1] = %+v, want credit{rtt_ms:480, stream_gen:2}", reCredit)
-	}
-
-	// Zero / unknown CarrierRTT sends no extra credit record on reattach.
-	rttNs = 0
-	wire3 := &captureScreenConn{}
-	lane3 := &tunnel.ScreenLane{Input: wire3, Mode: "relay"}
-	hello3 := p.hello
-	hello3.StreamGen = "3"
-	p.laneMu.Lock()
-	p.suspended = true
-	p.lane = lane3
-	p.hello = hello3
-	p.streamGen = 3
-	p.remoteStream = false
-	p.pacer = NewCreditPacer(nil)
-	p.laneMu.Unlock()
-	if !resumeProxyLocals(p, lane3, hello3) {
-		t.Fatal("resumeProxyLocals gen 3 returned false")
-	}
-	wire3.mu.Lock()
-	rd3 := bytes.NewReader(wire3.buf.Bytes())
-	onlyRec, err := ReadRawRecord(rd3)
-	_, extraErr := ReadRawRecord(rd3)
-	wire3.mu.Unlock()
-	if err != nil || onlyRec.Type != RecordControl || extraErr == nil {
-		t.Fatalf("with CarrierRTT=0 expected exactly 1 stream control record, got err=%v extraErr=%v", err, extraErr)
 	}
 }

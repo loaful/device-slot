@@ -30,13 +30,17 @@ func TestALostRightMakesNoLease(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			var gone, committed atomic.Bool
+			var gone atomic.Bool
+			var asked atomic.Int32
 			gone.Store(!tc.late)
-			p := newPair(t, route.RelayOnly, func(c *Config) {
+			p := newPair(t, lend.TransportRelay, func(c *Config) {
 				if c.Caller == tc.caller {
 					check := func() error {
 						if gone.Load() {
 							return lost
+						}
+						if tc.late && !tc.caller {
+							gone.Store(true) // the Host began; the Caller's Hello is yet to come
 						}
 						return nil
 					}
@@ -46,23 +50,16 @@ func TestALostRightMakesNoLease(t *testing.T) {
 						c.CheckFence = func(string, uint64) error { return check() }
 					}
 				}
-				if !c.Caller {
-					c.OnCommit = func(tunnel.PathKind) error {
-						committed.Store(true)
-						gone.Store(true) // the Caller's right ends while the Host confirms
+				if !c.Caller && tc.caller && tc.late {
+					// The Caller's right ends while the Host confirms.
+					c.CheckFence = func(string, uint64) error {
+						if asked.Add(1) == 2 {
+							gone.Store(true)
+						}
 						return nil
 					}
 				}
 			})
-			if tc.late && !tc.caller {
-				go func() { // after the Host began, before the Caller's Hello
-					eventually(t, "the Host's connections", 5*time.Second, func() bool {
-						return p.host.lanes[route.Interactive].conn.Load() != nil
-					})
-					gone.Store(true)
-				}()
-				p.net.delay.Store(int64(50 * time.Millisecond))
-			}
 			cerr, herr := p.handshake(t)
 			err := herr
 			if tc.caller {
@@ -71,8 +68,8 @@ func TestALostRightMakesNoLease(t *testing.T) {
 			if !errors.Is(err, lost) {
 				t.Fatalf("caller %v, host %v", cerr, herr)
 			}
-			if !tc.caller && (committed.Load() || cerr == nil) {
-				t.Fatalf("committed %t, caller %v", committed.Load(), cerr)
+			if !tc.caller && cerr == nil {
+				t.Fatal("the Caller has a lease the Host refused")
 			}
 		})
 	}
@@ -81,17 +78,14 @@ func TestALostRightMakesNoLease(t *testing.T) {
 // What the Host records is the route it knows, not the one the Caller names.
 func TestTheHostNamesItsOwnPath(t *testing.T) {
 	t.Parallel()
-	got := make(chan tunnel.PathKind, 1)
-	p := newPair(t, route.Auto, func(c *Config) {
-		c.OnCommit = func(path tunnel.PathKind) error { got <- path; return nil }
-	})
+	p := newPair(t, lend.TransportAuto, nil)
 	w := newWire(tunnel.PathDirectLAN)
 	p.add(t, w)
 	p.caller.mu.Lock()
 	p.caller.paths[route.Direct] = tunnel.PathDirectP2P
 	p.caller.mu.Unlock()
 	p.connect(t)
-	if path := <-got; path != tunnel.PathDirectLAN {
+	if path := p.host.Path(); path != tunnel.PathDirectLAN {
 		t.Fatalf("the Host recorded %q", path)
 	}
 }
@@ -103,9 +97,9 @@ func TestNoRoundAfterTheAccessEnded(t *testing.T) {
 	var address atomic.Value
 	address.Store("a")
 	var ended atomic.Bool
-	p := newPair(t, route.Auto, func(c *Config) {
+	p := newPair(t, lend.TransportAuto, func(c *Config) {
 		inner := ice.round(c.Caller)
-		c.Round = func(ctx context.Context, r RoundRequest) (UDP, *tunnel.PathAttribution, error) {
+		c.Round = func(ctx context.Context, r lend.RoundRequest) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 			if !c.Caller && ended.Load() {
 				t.Error("the Host began a round after the stop")
 			}
@@ -136,11 +130,11 @@ func wave(k route.Kind, id uint32) []byte {
 func TestTheHostRunsOneRoundAtATime(t *testing.T) {
 	t.Parallel()
 	var running, most, runs, turn atomic.Int32
-	p := newPair(t, route.RelayOnly, func(c *Config) {
+	p := newPair(t, lend.TransportRelay, func(c *Config) {
 		if c.Caller {
 			return
 		}
-		c.Round = func(ctx context.Context, r RoundRequest) (UDP, *tunnel.PathAttribution, error) {
+		c.Round = func(ctx context.Context, r lend.RoundRequest) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 			if r.Class == lend.ClassTURN {
 				turn.Add(1)
 			}
@@ -153,12 +147,14 @@ func TestTheHostRunsOneRoundAtATime(t *testing.T) {
 		}
 	})
 	p.connect(t)
+	began := time.Now()
 	for id := uint32(1); id <= 200; id++ {
 		p.host.rounds.receive(wave(route.Direct, id))
 		p.host.rounds.receive(wave(route.TURN, id))
 		time.Sleep(10 * time.Millisecond)
 	}
-	if most.Load() != 1 || turn.Load() != 0 || runs.Load() < 2 || runs.Load() > 6 {
-		t.Fatalf("%d rounds in 2 s, %d at once, %d over TURN", runs.Load(), most.Load(), turn.Load())
+	took := time.Since(began)
+	if most.Load() != 1 || turn.Load() != 0 || runs.Load() < 2 || int(runs.Load()) > int(took/roundApart)+2 {
+		t.Fatalf("%d rounds in %v, %d at once, %d over TURN", runs.Load(), took, most.Load(), turn.Load())
 	}
 }

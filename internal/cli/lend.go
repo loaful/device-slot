@@ -1680,7 +1680,7 @@ func hostLendWorkerConfig(env *registry.Env, stateDir string, cfg lend.Config, a
 		TURNURI:           turnURI,
 		TURNCredential:    turnCred,
 		Direct:            directProviderFor(env),
-		LinkGrace:         linkGrace,
+		OpenLease:         openLease,
 		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
 			return discoverLendDevices(dctx, env, cfg, adbPort)
 		},

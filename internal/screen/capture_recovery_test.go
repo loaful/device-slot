@@ -8,47 +8,33 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
-	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/store"
-	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const crashLine = "[server] ERROR: Video encoding error: MediaCodec.CodecException 0x80001001"
 
-func startStreaming(t *testing.T, transport lend.TransportMode, up *screen.FakeUpstreamForTest, parking *screen.HostParking) (*testScreenPair, *localScreenConn) {
+func startStreaming(t *testing.T, routes pairRoutes, up *screen.FakeUpstreamForTest) (*testScreenPair, *localScreenConn) {
 	t.Helper()
-	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, transport, up, 0, 0, tunnel.ScreenOpenRequest{}, nil, nil,
-		screenPairParking{parking: parking})
-	lc := dialLocalScreen(t, pair.proxy.SocketPath())
-	lc.waitFor(5*time.Second, "first hello", func(r []screen.RawRecord) bool { return countType(r, screen.RecordHello) >= 1 })
-	lc.send(screen.RecordControl, screen.ControlMessage{Op: "stream", StreamGen: "1"})
-	lc.waitFor(5*time.Second, "video on gen 1", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= 3 })
+	pair := startScreenPair(t, pairOpts{routes: routes, up: up})
+	lc, _ := dialGen1(t, pair)
+	watchGen1(lc)
 	return pair, lc
-}
-
-func waitLiveOn(lc *localScreenConn, gen string) []screen.RawRecord {
-	lc.t.Helper()
-	return lc.waitFor(10*time.Second, "live video on gen "+gen, func(r []screen.RawRecord) bool {
-		hi := lastHelloIndex(r, gen)
-		st := statusStates(r)
-		return hi >= 0 && len(videoAfter(r, hi)) > 0 && len(st) > 0 && st[len(st)-1] == screen.StatusLive
-	})
 }
 
 // A scrcpy-server that dies while its device and lease are healthy is
 // restarted: the viewer sees reconnecting then live on the same connection,
 // never an End, and the Host keeps the real cause in its own audit log only.
 func TestCaptureDeathRestartsOnTheSameLocalConnection(t *testing.T) {
-	for _, transport := range []lend.TransportMode{lend.TransportRelay, lend.TransportDirect} {
-		t.Run(string(transport), func(t *testing.T) {
+	for name, routes := range map[string]pairRoutes{"relay": relayOnly, "direct": directOnly} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			up := screen.StartFakeUpstreamForTest(t, "USB-SCR-CRASH")
 			up.SetContinuous(20*time.Millisecond, 512)
-			pair, lc := startStreaming(t, transport, up, screen.NewHostParking(5*time.Second))
+			pair, lc := startStreaming(t, routes, up)
 
 			up.CrashScrcpyForTest(t, crashLine)
-			recs := waitLiveOn(lc, "2")
+			recs, _ := waitLiveOn(lc, "2")
 
 			if n := countType(recs, screen.RecordEnd); n != 0 {
 				t.Fatalf("a recoverable capture death sent %d End records: %s", n, describeRecords(recs))
@@ -102,7 +88,7 @@ func captureEndedAudit(t *testing.T, stateDir string) store.AuditEntry {
 func TestCaptureDeathRestartsAreBounded(t *testing.T) {
 	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-LOOP")
 	up.SetContinuous(20*time.Millisecond, 512)
-	pair, lc := startStreaming(t, lend.TransportDirect, up, screen.NewHostParking(5*time.Second))
+	_, lc := startStreaming(t, directOnly, up)
 	for _, gen := range []string{"2", "3", "4"} {
 		up.CrashScrcpyForTest(t, "")
 		waitLiveOn(lc, gen)
@@ -121,14 +107,13 @@ func TestCaptureDeathRestartsAreBounded(t *testing.T) {
 	if n := up.InstanceCountForTest(); n != 4 {
 		t.Fatalf("scrcpy-server launched %d times, want 4 (1 + 3 restarts)", n)
 	}
-	_ = pair
 }
 
 // Owner Stop right after a capture death wins: no scrcpy-server starts.
 func TestCaptureDeathNeverRestartsAfterStop(t *testing.T) {
 	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-CSTOP")
 	up.SetContinuous(20*time.Millisecond, 512)
-	pair, _ := startStreaming(t, lend.TransportDirect, up, screen.NewHostParking(5*time.Second))
+	pair, _ := startStreaming(t, directOnly, up)
 	if err := pair.bridge.Revoke(envelope.CodePreempted); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
@@ -145,7 +130,7 @@ func TestCaptureDeathNeverRestartsAfterStop(t *testing.T) {
 func TestLeaseEndIsNotRecordedAsCaptureDeath(t *testing.T) {
 	up := screen.StartFakeUpstreamForTest(t, "USB-SCR-CEND")
 	up.SetContinuous(2*time.Millisecond, 512)
-	pair, lc := startStreaming(t, lend.TransportDirect, up, screen.NewHostParking(5*time.Second))
+	pair, lc := startStreaming(t, directOnly, up)
 	for range 16 {
 		// Hooks run in no fixed order: hold the capture's back.
 		pair.bridge.RegisterBarrierHook(func() { time.Sleep(15 * time.Millisecond) })

@@ -16,7 +16,7 @@ import (
 
 // loopbackTestNet is a hermetic test transport.Net backed by real OS loopback
 // 127.0.0.1:0 UDP sockets (*net.UDPConn), proving real SetReadBuffer /
-// SetWriteBuffer forwarding with zero quic-go stderr warnings.
+// SetWriteBuffer forwarding.
 type loopbackTestNet struct {
 	socketsOpened atomic.Int64
 }
@@ -90,7 +90,7 @@ func (l *loopbackTestNet) ResolveTCPAddr(string, string) (*net.TCPAddr, error) {
 func (l *loopbackTestNet) CreateDialer(*net.Dialer) transport.Dialer                   { return nil }
 func (l *loopbackTestNet) CreateListenConfig(*net.ListenConfig) transport.ListenConfig { return nil }
 
-// --- In-memory virtual UDP router with deterministic RTT + loss + burst loss ---
+// --- In-memory virtual UDP router with a fixed delay ---
 
 type simPacket struct {
 	data []byte
@@ -104,22 +104,15 @@ type simQueuedPacket struct {
 }
 
 type simRouter struct {
-	dropAll         atomic.Bool
-	dropFromIP      atomic.Pointer[string] // optional: drop all packets sourced from this IPv4 string
-	oneWayDelay     time.Duration
-	singleLossEvery uint64 // drop every Nth packet (0 = disabled)
-	burstEvery      uint64 // start a burst drop every Mth packet (0 = disabled)
-	burstLen        uint64 // consecutive packets dropped per burst
-	minLossBytes    int    // only apply loss to packets >= minLossBytes (0 = all)
+	dropAll     atomic.Bool
+	dropFromIP  atomic.Pointer[string] // optional: drop all packets sourced from this IPv4 string
+	oneWayDelay time.Duration
 
 	mu          sync.Mutex
 	sockets     map[netip.AddrPort]*simUDPConn
 	nextPort    uint16
-	txSeq       uint64
-	burstRem    uint64
 	packetsTX   atomic.Int64
 	packetsV6TX atomic.Int64
-	packetsDrp  atomic.Int64
 
 	queueMu sync.Mutex
 	queue   []simQueuedPacket
@@ -251,29 +244,6 @@ func (r *simRouter) unbind(ap netip.AddrPort) {
 	r.mu.Unlock()
 }
 
-func (r *simRouter) shouldDropLocked(pktLen int) bool {
-	if r.dropAll.Load() {
-		return true
-	}
-	if r.minLossBytes > 0 && pktLen < r.minLossBytes {
-		return false
-	}
-	r.txSeq++
-	seq := r.txSeq
-	if r.burstRem > 0 {
-		r.burstRem--
-		return true
-	}
-	if r.burstEvery > 0 && r.burstLen > 0 && seq%r.burstEvery == 0 {
-		r.burstRem = r.burstLen - 1
-		return true
-	}
-	if r.singleLossEvery > 0 && seq%r.singleLossEvery == 0 {
-		return true
-	}
-	return false
-}
-
 func (r *simRouter) send(from *net.UDPAddr, to *net.UDPAddr, payload []byte) {
 	r.packetsTX.Add(1)
 	if to == nil || to.IP == nil || to.Port <= 0 || to.Port > 65535 {
@@ -300,7 +270,7 @@ func (r *simRouter) send(from *net.UDPAddr, to *net.UDPAddr, payload []byte) {
 	ap := netip.AddrPortFrom(addr, uint16(to.Port))
 
 	r.mu.Lock()
-	drop := r.shouldDropLocked(len(payload))
+	drop := r.dropAll.Load()
 	if !drop {
 		if src := r.dropFromIP.Load(); src != nil && from != nil && from.IP != nil && from.IP.String() == *src {
 			drop = true
@@ -309,11 +279,7 @@ func (r *simRouter) send(from *net.UDPAddr, to *net.UDPAddr, payload []byte) {
 	dst := r.sockets[ap]
 	r.mu.Unlock()
 
-	if drop {
-		r.packetsDrp.Add(1)
-		return
-	}
-	if dst == nil {
+	if drop || dst == nil {
 		return
 	}
 	cp := make([]byte, len(payload))

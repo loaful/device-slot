@@ -19,6 +19,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,7 +30,7 @@ import (
 )
 
 const (
-	frameVersion       = FrameVersion
+	frameVersion       = 2
 	frameTypeData      = 1
 	frameTypeEOF       = 2
 	frameTypeClose     = 3
@@ -894,7 +895,7 @@ func handshakeHostFrame(
 	}
 	ec.isClient = false
 	ec.channel = channel
-	ec.hostPayload = !IsRelayCtlChannel(channel)
+	ec.hostPayload = !strings.HasPrefix(channel, "c")
 	ec.hsWireFrames = 3
 	ec.hsWireBytes = uint64(len(rawHello) + len(rawSrv) + len(rawConfirm))
 	return ec, nil
@@ -1491,7 +1492,7 @@ func (c *EncryptedConn) Read(p []byte) (int, error) {
 			if len(plain) == 0 {
 				continue
 			}
-			// Post-decrypt delivery check before handing plaintext to bridge/smux (spec §5.1).
+			// Post-decrypt delivery check before handing plaintext to its reader (spec §5.1).
 			if c.checkDeadline != nil {
 				if err := c.checkDeadline(); err != nil {
 					_ = c.Close()

@@ -15,6 +15,7 @@ import (
 	"github.com/loaful/device-slot/internal/androidhost"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
@@ -86,6 +87,7 @@ func (h *offerHarness) config(terms lend.OfferTerms, window time.Duration) lend.
 	return lend.OfferWorkerConfig{
 		WorkerConfig: lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			StateDir:          h.stateDir,
 			ConfiguredBrokers: []string{h.brokerURL},
 			MaxTTL:            time.Hour,
@@ -103,7 +105,6 @@ func (h *offerHarness) config(terms lend.OfferTerms, window time.Duration) lend.
 				h.revokeMu.Unlock()
 				return startTestControl(stateDir, leaseID, fence, onRevoke)
 			},
-			Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 500 * time.Millisecond, CtlAckTimeout: time.Second, DataAckTimeout: 2 * time.Second},
 		},
 		BrokerURL:     h.brokerURL,
 		ClaimWindow:   window,
@@ -267,21 +268,7 @@ func TestOfferWorkerServesOneClaimEndToEnd(t *testing.T) {
 		t.Fatalf("activated lease = %+v", rec)
 	}
 
-	expWall := time.Unix(tk.ExpiresAtUnix, 0).UTC()
-	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expWall, expWall.Sub(time.Unix(tk.IssuedAtUnix, 0).UTC()), time.Now, nil)
-	dialer, err := lend.NewLendDataDialer(h.brokerURL, cres.Grant.DataRouteID, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot: cres, Secret: csec, DataDialer: dialer, HappyEyeballsDelay: -1,
-		LeaseDL: leaseDL, CtlDL: leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace),
-		Watchdog: tunnel.WatchdogConfig{CtlIdleTimeout: 500 * time.Millisecond, CtlAckTimeout: time.Second, DataAckTimeout: 2 * time.Second},
-	})
-	if err != nil {
-		t.Fatalf("NegotiateCallerSession: %v", err)
-	}
-	rs := adbcap.NewRemoteSessionWithOptions(tk, sess, adbcap.RemoteSessionOptions{})
+	rs, sess := connectCallerAfterGrant(t, ctx, h.brokerURL, csec, cres, nil, nil, adbcap.RemoteSessionOptions{})
 	if err := rs.NotifyCallerReleased(ctx, "done"); err != nil {
 		t.Fatalf("NotifyCallerReleased: %v", err)
 	}

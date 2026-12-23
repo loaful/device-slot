@@ -2,8 +2,8 @@ package lend_test
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -232,7 +232,7 @@ func TestClaimRequestMatchesOnlyItsFrozenOffer(t *testing.T) {
 	}
 }
 
-// claimPair runs both sides of device-slot-claim/1 over a loopback pair.
+// claimPair runs both sides of device-slot-claim/2 over a loopback pair.
 func claimPair(t *testing.T, sec *lend.OfferSecret, o lend.ClaimOffer, cr lend.ClaimRequest,
 	picker func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error),
 ) (*lend.BootstrapResult, error, *lend.BootstrapResult, error) {
@@ -280,7 +280,7 @@ func claimSpec(terms lend.OfferTerms) lend.GrantSpec {
 	}
 }
 
-func TestClaimBootstrapGrantsTheFrozenOfferAndRequiresCallerSig(t *testing.T) {
+func TestClaimBootstrapGrantsTheFrozenOffer(t *testing.T) {
 	sec := newTestOffer(t, "https://relay.example.com/slot", androidInteract)
 	o, err := lend.ParseClaimURL(mustClaimURL(t, sec))
 	if err != nil {
@@ -301,8 +301,8 @@ func TestClaimBootstrapGrantsTheFrozenOfferAndRequiresCallerSig(t *testing.T) {
 	if tk.Executor != "lend" || lend.Rights(tk.Rights) != lend.RightsInteract || tk.ExpiresAtUnix-tk.IssuedAtUnix != 1800 {
 		t.Fatalf("ticket terms = executor %q rights %q ttl %d", tk.Executor, tk.Rights, tk.ExpiresAtUnix-tk.IssuedAtUnix)
 	}
-	if !ores.Token.Valid() || !cres.Token.Valid() || !ores.Token.RequiresCallerSig() || !cres.Token.RequiresCallerSig() {
-		t.Fatal("claim tokens must be valid and require CallerSig")
+	if !ores.Token.Valid() || !cres.Token.Valid() || ores.Token.Role() != "host" || cres.Token.Role() != "caller" {
+		t.Fatal("claim tokens must be valid and name their sides")
 	}
 	if ores.Signaling == nil || cres.Signaling == nil {
 		t.Fatal("claim bootstrap must keep signaling open")
@@ -434,7 +434,7 @@ func TestClaimGrantRefusesTermsOtherThanTheOffer(t *testing.T) {
 			t.Errorf("%s: signed", name)
 		}
 	}
-	// A lend/7 grant for the same request fields never verifies as a claim grant.
+	// A lend grant for the same request fields never verifies as a claim grant.
 	g, _, _, err := lend.BuildSignedClaimGrant(cr, claimSpec(androidInteract))
 	if err != nil {
 		t.Fatal(err)
@@ -510,198 +510,10 @@ func TestDialClaimOfferFailsClosedAgainstAnOldBroker(t *testing.T) {
 	}
 }
 
-// TestClaimHostRequiresCallerSigOnTheDataLane: on a claim session the Host
-// requires CallerSig by the ticket's C, so a data-lane hello without it (or
-// signed by another key) is refused, and the C-signed hello is admitted.
-// A Direction 2 token requires nothing.
-func TestClaimHostRequiresCallerSigOnTheDataLane(t *testing.T) {
-	_, brokerURL := startLoopbackBroker(t, nil, nil)
-	sec := newTestOffer(t, brokerURL, androidInteract)
-	o := sec.Offer
-	cr, csec, _ := lend.NewClaimRequest(o, lend.TransportRelay, false, time.Now())
-	var hostPriv ed25519.PrivateKey
-	var hostEph *ecdh.PrivateKey
-	picker := func(_ context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
-		g, hp, he, err := lend.BuildSignedClaimGrant(cr, claimSpec(androidInteract))
-		hostPriv, hostEph = hp, he
-		return lend.ProviderDecision{Grant: g}, err
-	}
-	ores, oerr, cres, cerr := claimPair(t, sec, o, cr, picker)
-	if oerr != nil || cerr != nil {
-		t.Fatalf("bootstrap: %v / %v", oerr, cerr)
-	}
-	want := lend.HostCallerSigPub(ores)
-	if !want.Equal(csec.CallerPub) {
-		t.Fatal("HostCallerSigPub(claim) is not the ticket's C")
-	}
-	if lend.HostCallerSigPub(&lend.BootstrapResult{Grant: ores.Grant}) != nil {
-		t.Fatal("a non-claim token requires CallerSig")
-	}
-	g := cres.Grant
-	_, otherPriv, _ := ed25519.GenerateKey(nil)
-	for _, tc := range []struct {
-		name   string
-		signer ed25519.PrivateKey
-		ok     bool
-	}{
-		{"unsigned", nil, false},
-		{"signed by another key", otherPriv, false},
-		{"signed by C", csec.CallerPriv, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			route := g.DataRouteID + "-" + strings.ReplaceAll(tc.name, " ", "-")
-			dialer, err := lend.NewLendDataDialer(brokerURL, route, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mux := tunnel.MuxConfig{DialData: dialer}
-			hostCh := make(chan error, 1)
-			go func() {
-				tr, err := tunnel.DialHostTransport(ctx, tunnel.HostAuth{
-					Ticket: g.Ticket, Route: route, HostPriv: hostPriv, HostEphPriv: hostEph,
-					CheckFence:            func(string, uint64) error { return nil },
-					ExpectedCallerEd25519: want,
-				}, mux)
-				if tr != nil {
-					defer tr.Close()
-				}
-				hostCh <- err
-			}()
-			ctr, _ := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{
-				Route: route, DisklessX25519Priv: csec.CallerDataPriv, ExpectedHostPub: g.HostPubKey, Ed25519Priv: tc.signer,
-			}, mux)
-			if ctr != nil {
-				defer ctr.Close()
-			}
-			herr := <-hostCh
-			if tc.ok && herr != nil {
-				t.Fatalf("host refused the C-signed hello: %v", herr)
-			}
-			if !tc.ok && claimCode(herr) != envelope.CodeApprovalBindingFailed {
-				t.Fatalf("host admitted a %s hello: %v", tc.name, herr)
-			}
-		})
-	}
-}
-
-// relayNegotiate runs NegotiateHostSession and NegotiateCallerSession over
-// forced relay through the loopback broker (the production HostAuth wiring).
-func relayNegotiate(t *testing.T, brokerURL string, hostBoot, callerBoot *lend.BootstrapResult,
-	hostPriv ed25519.PrivateKey, hostEph *ecdh.PrivateKey, expectedCallerPub ed25519.PublicKey, sec *lend.CallerSecret,
-) (hostErr, callerErr error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	tk := hostBoot.Grant.Ticket
-	expWall := time.Unix(tk.ExpiresAtUnix, 0).UTC()
-	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expWall, expWall.Sub(time.Unix(tk.IssuedAtUnix, 0).UTC()), time.Now, nil)
-	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
-	dialer := func() tunnel.DataChannelDialer {
-		d, err := lend.NewLendDataDialer(brokerURL, hostBoot.Grant.DataRouteID, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
-	hostCh := make(chan error, 1)
-	callerDone := make(chan struct{})
-	go func() {
-		res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
-			Boot: hostBoot, HostPriv: hostPriv, HostEphPriv: hostEph, ExpectedCallerPub: expectedCallerPub,
-			DataDialer: dialer(), PostAcceptCap: 4 * time.Second, LeaseDL: leaseDL, CtlDL: ctlDL,
-		})
-		if err == nil {
-			<-callerDone // the CommitAck is still on its way to the Caller
-			_ = res.Session.Close()
-		}
-		hostCh <- err
-	}()
-	sess, cerr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		Boot: callerBoot, Secret: sec, DataDialer: dialer(), HappyEyeballsDelay: -1,
-		PostAcceptCap: 4 * time.Second, LeaseDL: leaseDL, CtlDL: ctlDL,
-	})
-	close(callerDone)
-	if cerr == nil {
-		defer sess.Close()
-	}
-	return <-hostCh, cerr
-}
-
-func withCallerPriv(sec *lend.CallerSecret, priv ed25519.PrivateKey) *lend.CallerSecret {
-	cp := *sec
-	cp.CallerPriv = priv
-	return &cp
-}
-
-// TestCallerSigRuleFollowsBootstrapPurpose witnesses spec §9.11 through the
-// production NegotiateHostSession wiring: a claim session refuses a relay
-// hello without a valid CallerSig by the ticket's C; a Direction 2 session
-// still admits a v1.0.0-shaped Caller that sends no CallerSig at all.
-func TestCallerSigRuleFollowsBootstrapPurpose(t *testing.T) {
-	_, brokerURL := startLoopbackBroker(t, nil, nil)
-	_, otherPriv, _ := ed25519.GenerateKey(nil)
-
-	t.Run("lend/7 unsigned caller is admitted", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportRelay, lend.TransportAuto)
-		herr, cerr := relayNegotiate(t, brokerURL, bp.hostBoot, bp.callerBoot, bp.hostPriv, bp.hostEph, bp.sec.CallerPub, withCallerPriv(bp.sec, nil))
-		if herr != nil || cerr != nil {
-			t.Fatalf("host %v, caller %v", herr, cerr)
-		}
-	})
-
-	for _, tc := range []struct {
-		name string
-		priv func(*lend.CallerSecret) ed25519.PrivateKey
-		ok   bool
-	}{
-		{"claim unsigned caller is refused", func(*lend.CallerSecret) ed25519.PrivateKey { return nil }, false},
-		{"claim caller signed by another key is refused", func(*lend.CallerSecret) ed25519.PrivateKey { return otherPriv }, false},
-		{"claim caller signed by C is admitted", func(s *lend.CallerSecret) ed25519.PrivateKey { return s.CallerPriv }, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sec := newTestOffer(t, brokerURL, androidInteract)
-			cr, csec, err := lend.NewClaimRequest(sec.Offer, lend.TransportRelay, false, time.Now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			var hostPriv ed25519.PrivateKey
-			var hostEph *ecdh.PrivateKey
-			ores, oerr, cres, cerr := claimPair(t, sec, sec.Offer, cr, func(_ context.Context, cr lend.ClaimRequest) (lend.ProviderDecision, error) {
-				g, hp, he, err := lend.BuildSignedClaimGrant(cr, claimSpec(androidInteract))
-				hostPriv, hostEph = hp, he
-				return lend.ProviderDecision{Grant: g}, err
-			})
-			if oerr != nil || cerr != nil {
-				t.Fatalf("bootstrap: %v / %v", oerr, cerr)
-			}
-			herr, nerr := relayNegotiate(t, brokerURL, ores, cres, hostPriv, hostEph, nil, withCallerPriv(csec, tc.priv(csec)))
-			if tc.ok {
-				if herr != nil || nerr != nil {
-					t.Fatalf("host %v, caller %v", herr, nerr)
-				}
-				return
-			}
-			if herr == nil {
-				t.Fatal("host admitted a claim Caller without a valid CallerSig")
-			}
-			// The refusing lane's approval_binding_failed races the sibling
-			// lane's teardown, so the surfaced code is not stable here; the
-			// exact code is pinned by TestClaimHostRequiresCallerSigOnTheDataLane.
-			if nerr == nil {
-				t.Fatal("caller reports a live session the host refused")
-			}
-		})
-	}
-}
-
-// TestClaimAndLendALPNsNeverCrossWire: a lend/7 peer and a claim/1 peer fail
+// TestClaimAndLendALPNsNeverCrossWire: a lend peer and a claim peer fail
 // at the TLS handshake in both directions, fast, and never consume the offer.
 func TestClaimAndLendALPNsNeverCrossWire(t *testing.T) {
-	t.Run("claim client against a lend/7 caller", func(t *testing.T) {
+	t.Run("claim client against a lend caller", func(t *testing.T) {
 		lsec, err := lend.NewCallerSecret("https://relay.example.com/slot", time.Minute, time.Now())
 		if err != nil {
 			t.Fatal(err)
@@ -727,13 +539,13 @@ func TestClaimAndLendALPNsNeverCrossWire(t *testing.T) {
 			t.Fatalf("claim client err %v after %s", cerr, time.Since(start))
 		}
 		if <-srv == nil {
-			t.Fatal("lend/7 caller accepted a claim client")
+			t.Fatal("lend caller accepted a claim client")
 		}
 		if offer.IsConsumed() {
-			t.Fatal("lend/7 offer consumed by a cross-wired claim client")
+			t.Fatal("lend offer consumed by a cross-wired claim client")
 		}
 	})
-	t.Run("lend/7 provider against a claim offer", func(t *testing.T) {
+	t.Run("lend provider against a claim offer", func(t *testing.T) {
 		osec := newTestOffer(t, "https://relay.example.com/slot", androidInteract)
 		lsec, err := lend.NewCallerSecret("https://relay.example.com/slot", time.Minute, time.Now())
 		if err != nil {
@@ -745,19 +557,19 @@ func TestClaimAndLendALPNsNeverCrossWire(t *testing.T) {
 		srv := make(chan error, 1)
 		go func() {
 			_, err := lend.RunOfferBootstrap(ctx, a, osec, lend.ProviderBootstrapOptions{HandshakeTimeout: 3 * time.Second}, func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error) {
-				t.Error("picker ran for a cross-wired lend/7 provider")
+				t.Error("picker ran for a cross-wired lend provider")
 				return lend.ProviderDecision{}, nil
 			})
 			srv <- err
 		}()
 		start := time.Now()
 		_, perr := lend.RunProviderBootstrapWithSignaling(ctx, b, lsec.Invitation(), lend.ProviderBootstrapOptions{HandshakeTimeout: 3 * time.Second}, func(context.Context, lend.Request) (lend.ProviderDecision, error) {
-			t.Error("lend/7 picker ran against a claim offer")
+			t.Error("lend picker ran against a claim offer")
 			return lend.ProviderDecision{}, nil
 		})
 		_ = b.Close()
 		if perr == nil || time.Since(start) > time.Second {
-			t.Fatalf("lend/7 provider err %v after %s", perr, time.Since(start))
+			t.Fatalf("lend provider err %v after %s", perr, time.Since(start))
 		}
 		if oerr := <-srv; !isFresh(oerr) {
 			t.Fatalf("offer err = %v, want fresh", oerr)
@@ -765,8 +577,44 @@ func TestClaimAndLendALPNsNeverCrossWire(t *testing.T) {
 	})
 }
 
+// A claimer of an older version, with the right keys, is refused at the TLS
+// handshake, and the offer stays claimable.
+func TestClaimOfferRefusesThePreviousALPN(t *testing.T) {
+	sec := newTestOffer(t, "https://relay.example.com/slot", androidInteract)
+	_, key, err := sec.Offer.RecipientKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		alpn string
+		ok   bool
+	}{{"device-slot-claim/1", false}, {lend.ClaimALPN, true}} {
+		cfg, err := lend.PinnedClientTLS(key, sec.Offer.OfferPub, time.Now(), tc.alpn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := bufferedConnPair(t)
+		srv := make(chan error, 1)
+		go func() {
+			_, err := lend.RunOfferBootstrap(context.Background(), a, sec, lend.ProviderBootstrapOptions{HandshakeTimeout: 2 * time.Second}, func(context.Context, lend.ClaimRequest) (lend.ProviderDecision, error) {
+				t.Error("picker ran without a claim request")
+				return lend.ProviderDecision{}, nil
+			})
+			srv <- err
+		}()
+		err = tls.Client(b, cfg).Handshake()
+		_ = b.Close()
+		if (err == nil) != tc.ok {
+			t.Fatalf("handshake with %s: %v", tc.alpn, err)
+		}
+		if oerr := <-srv; !isFresh(oerr) {
+			t.Fatalf("%s: offer err = %v, want fresh", tc.alpn, oerr)
+		}
+	}
+}
+
 // TestClaimAndLendGrantsNeverCrossVerify: the purpose-bound request digest
-// keeps a claim grant from verifying as a lend/7 grant for the same fields,
+// keeps a claim grant from verifying as a lend grant for the same fields,
 // and the reverse.
 func TestClaimAndLendGrantsNeverCrossVerify(t *testing.T) {
 	sec := newTestOffer(t, "https://relay.example.com/slot", androidInteract)
@@ -777,7 +625,7 @@ func TestClaimAndLendGrantsNeverCrossVerify(t *testing.T) {
 	asLend := cr.Request
 	asLend.Type = "request"
 	if _, err := lend.CanonicalRequestHash(asLend); err != nil {
-		t.Fatalf("the claim's request fields must form a valid lend/7 request: %v", err)
+		t.Fatalf("the claim's request fields must form a valid lend request: %v", err)
 	}
 	spec := claimSpec(androidInteract)
 	claimGrant, _, _, err := lend.BuildSignedClaimGrant(cr, spec)
@@ -785,16 +633,16 @@ func TestClaimAndLendGrantsNeverCrossVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := lend.VerifyGrant(claimGrant, asLend, time.Now()); err == nil {
-		t.Fatal("a claim grant verified as a lend/7 grant")
+		t.Fatal("a claim grant verified as a lend grant")
 	}
 	lendGrant, _, _, err := lend.BuildSignedGrant(asLend, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := lend.VerifyGrant(lendGrant, asLend, time.Now()); err != nil {
-		t.Fatalf("control: lend/7 grant refused: %v", err)
+		t.Fatalf("control: lend grant refused: %v", err)
 	}
 	if err := lend.VerifyClaimGrant(lendGrant, cr, time.Now()); err == nil {
-		t.Fatal("a lend/7 grant verified as a claim grant")
+		t.Fatal("a lend grant verified as a claim grant")
 	}
 }

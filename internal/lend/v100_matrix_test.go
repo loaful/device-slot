@@ -21,6 +21,7 @@ import (
 	"github.com/loaful/device-slot/internal/androidhost"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/store"
@@ -149,14 +150,14 @@ func TestV100MatrixA1RightsAndWDAEligibility(t *testing.T) {
 	}
 }
 
-// TestV100MatrixA2Lend7FiltersAndVerifyGrant verifies Matrix Row A2:
-//   - lend/7 ALPN rejects v6 peers cleanly at TLS handshake;
+// TestV100MatrixA2LendFiltersAndVerifyGrant verifies Matrix Row A2:
+//   - lend/8 ALPN rejects v7 peers cleanly at TLS handshake;
 //   - Provider picker filters strictly to devices matching (platform, kind);
 //   - Caller VerifyGrant rejects out-of-filter grants and screenless grants
 //     under require_screen=true before sending Accept;
 //   - iOS WDA-ineligible screen requests deny over the wire with
 //     capability_unsupported / wda_unavailable.
-func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
+func TestV100MatrixA2LendFiltersAndVerifyGrant(t *testing.T) {
 	now := time.Now().UTC()
 	_, brokerURL := startTestLendBroker(t)
 
@@ -216,6 +217,7 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 			var gotPrompt lend.ConsentPrompt
 			_, err = lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -261,7 +263,6 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 				t.Fatal(err)
 			}
 			exp := now.Add(2 * time.Minute).Unix()
-			routeID := "dr-forged-123456"
 			digest, err := lend.ComputeGrantDigest(lend.GrantDigestParams{
 				RequestHash:        reqHash,
 				RID:                req.RID,
@@ -281,7 +282,6 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 				LeaseID:            "sl-forged-1",
 				Fence:              1,
 				ExpiresAtUnix:      exp,
-				DataRouteID:        routeID,
 				EffectiveTransport: lend.TransportRelay,
 				EffectiveSTUN:      false,
 			})
@@ -322,7 +322,6 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 				BrokerID:           req.BrokerID,
 				HostPubKey:         hostPub,
 				Ticket:             tk,
-				DataRouteID:        routeID,
 				EffectiveTransport: lend.TransportRelay,
 				EffectiveSTUN:      false,
 			}
@@ -401,10 +400,10 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 		}
 	})
 
-	// 3. Protocol ALPN bump: a v6 peer is rejected at TLS 1.3 ALPN negotiation.
-	t.Run("alpn_v6_peer_rejected", func(t *testing.T) {
-		if lend.LendALPN != "device-slot-lend/7" || lend.ProtocolVersion != 7 {
-			t.Fatalf("LendALPN=%q ProtocolVersion=%d, want device-slot-lend/7 v7", lend.LendALPN, lend.ProtocolVersion)
+	// 3. Protocol ALPN bump: an older peer is rejected at TLS 1.3 ALPN negotiation.
+	t.Run("alpn_old_peer_rejected", func(t *testing.T) {
+		if lend.LendALPN != "device-slot-lend/8" || lend.ProtocolVersion != 8 || lend.ClaimALPN != "device-slot-claim/2" {
+			t.Fatalf("LendALPN=%q ProtocolVersion=%d ClaimALPN=%q, want device-slot-lend/8 v8 device-slot-claim/2", lend.LendALPN, lend.ProtocolVersion, lend.ClaimALPN)
 		}
 		sec, err := lend.NewCallerSecret(brokerURL, 5*time.Minute, now)
 		if err != nil {
@@ -423,7 +422,7 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cliCfg.NextProtos = []string{"device-slot-lend/6"}
+		cliCfg.NextProtos = []string{"device-slot-lend/7"}
 		c1, c2 := net.Pipe()
 		defer c1.Close()
 		defer c2.Close()
@@ -434,10 +433,10 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 		}()
 		c := tls.Client(c2, cliCfg)
 		if err := c.Handshake(); err == nil {
-			t.Fatalf("v6 ALPN client unexpectedly succeeded against v7 server")
+			t.Fatalf("v7 ALPN client unexpectedly succeeded against v8 server")
 		}
 		if err := <-srvErr; err == nil {
-			t.Fatalf("v7 server unexpectedly accepted v6 ALPN client")
+			t.Fatalf("v8 server unexpectedly accepted v7 ALPN client")
 		}
 	})
 
@@ -478,6 +477,7 @@ func TestV100MatrixA2Lend7FiltersAndVerifyGrant(t *testing.T) {
 		simUDID := "589C0CBE-9DBE-4537-8961-C899FAAAF66C"
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -706,6 +706,7 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 			stubDriver := &mutexStubDriver{}
 			_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:        stubDriver,
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -831,6 +832,7 @@ func TestV100MatrixA3VirtualDeviceMutexRaceTable(t *testing.T) {
 					defer wg.Done()
 					_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 						HostDriver:        raceDriver,
+						OpenLease:         leasetest.Open,
 						Transport:         lend.TransportRelay,
 						StateDir:          stateDir,
 						ConfiguredBrokers: []string{brokerURL},
@@ -990,12 +992,12 @@ func TestV100MatrixA4RemoteAndroidEmulatorEndToEnd(t *testing.T) {
 		}
 
 		type grantRes struct {
-			g   *lend.Grant
+			g   *lend.BootstrapResult
 			err error
 		}
 		callerCh := make(chan grantRes, 1)
 		go func() {
-			g, gerr := offer.WaitForGrant(ctx, nil)
+			g, gerr := offer.WaitForGrantWithSignaling(ctx, nil)
 			callerCh <- grantRes{g: g, err: gerr}
 		}()
 		<-waiting
@@ -1008,6 +1010,7 @@ func TestV100MatrixA4RemoteAndroidEmulatorEndToEnd(t *testing.T) {
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -1045,7 +1048,7 @@ func TestV100MatrixA4RemoteAndroidEmulatorEndToEnd(t *testing.T) {
 		if gr.err != nil {
 			t.Fatalf("WaitForGrant: %v", gr.err)
 		}
-		tk := gr.g.Ticket
+		tk := gr.g.Grant.Ticket
 		if tk.Platform != tunnel.PlatformAndroid || tk.DeviceKind != tunnel.DeviceKindEmulator {
 			t.Fatalf("ticket platform/kind = %s/%s, want android/emulator", tk.Platform, tk.DeviceKind)
 		}
@@ -1088,21 +1091,21 @@ func TestV100MatrixA4RemoteAndroidEmulatorEndToEnd(t *testing.T) {
 				t.Fatal("timed out waiting for emulator stream")
 			}
 
+			// Counted where the Host sends: what was on its way at the stop
+			// still reaches the Caller.
 			var postBarrier atomic.Bool
-			var postBytes atomic.Int64
+			var before, after atomic.Int64
+			defer tunnel.ObserveHostPayloadWrites(func(n int) {
+				if postBarrier.Load() {
+					after.Add(int64(n))
+				} else {
+					before.Add(int64(n))
+				}
+			})()
 			readDone := make(chan struct{})
 			go func() {
 				defer close(readDone)
-				buf := make([]byte, 256)
-				for {
-					n, rerr := flood.Read(buf)
-					if n > 0 && postBarrier.Load() {
-						postBytes.Add(int64(n))
-					}
-					if rerr != nil {
-						return
-					}
-				}
+				_, _ = io.Copy(io.Discard, flood)
 			}()
 			time.Sleep(30 * time.Millisecond)
 
@@ -1116,8 +1119,8 @@ func TestV100MatrixA4RemoteAndroidEmulatorEndToEnd(t *testing.T) {
 				t.Fatalf("Owner Stop latency %s exceeded 500 ms SLO", stopDur)
 			}
 			<-readDone
-			if n := postBytes.Load(); n != 0 {
-				t.Fatalf("observed %d bytes delivered after Owner Stop barrier", n)
+			if b, a := before.Load(), after.Load(); b == 0 || a != 0 {
+				t.Fatalf("the Host sent %d bytes before the Owner Stop barrier and %d after it", b, a)
 			}
 		} else {
 			relCtx, relCancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1462,6 +1465,7 @@ func TestS2ReviewFixesRegressions(t *testing.T) {
 
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        &mutexStubDriver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1524,6 +1528,7 @@ func TestS2ReviewFixesRegressions(t *testing.T) {
 
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        &mutexStubDriver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},

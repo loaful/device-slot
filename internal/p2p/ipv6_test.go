@@ -2,16 +2,10 @@ package p2p_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"github.com/loaful/device-slot/internal/adbcap"
-	"io"
 	"net"
 	"net/netip"
-	"regexp"
 	"sort"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,227 +14,29 @@ import (
 	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5"
 
-	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-func negotiateTestPair(
-	t *testing.T,
-	bp *bootstrapPair,
-	callerProv, hostProv *p2p.Provider,
-	stunURI string,
-	disableSTUN bool,
-) (callerSess, hostSess *tunnel.Session) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	type hOut struct {
-		res lend.HostNegotiateResult
-		err error
-	}
-	hCh := make(chan hOut, 1)
-	go func() {
-		r, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
-			Boot:              bp.hostBoot,
-			HostPriv:          bp.hostPriv,
-			HostEphPriv:       bp.hostEphPriv,
-			ExpectedCallerPub: bp.callerSecret.CallerPub,
-			DataDialer:        bp.dataDialer,
-			Direct:            hostProv,
-			DirectWaitCap:     8 * time.Second,
-			STUNURI:           stunURI,
-			STUNGatherTimeout: 500 * time.Millisecond,
-			LeaseDL:           bp.leaseDL,
-			CtlDL:             bp.ctlDL,
-		})
-		hCh <- hOut{res: r, err: err}
-	}()
-
-	cSess, err := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-		HappyEyeballsDelay: -1, // direct/TURN machinery under test; the race has its own rows
-		Boot:               bp.callerBoot,
-		Secret:             bp.callerSecret,
-		DataDialer:         bp.dataDialer,
-		Direct:             callerProv,
-		DirectTimeout:      5 * time.Second,
-		STUNURI:            stunURI,
-		STUNGatherTimeout:  500 * time.Millisecond,
-		DisableSTUN:        disableSTUN,
-		LeaseDL:            bp.leaseDL,
-		CtlDL:              bp.ctlDL,
-	})
-	if err != nil {
-		t.Fatalf("NegotiateCallerSession: %v", err)
-	}
-	ho := <-hCh
-	if ho.err != nil || ho.res.Session == nil {
-		_ = cSess.Close()
-		t.Fatalf("NegotiateHostSession: err=%v res=%+v", ho.err, ho.res)
-	}
-	return cSess, ho.res.Session
-}
-
-// TestIPv6OnlyDirectQUICCommitAndData proves Goal 03 DONE WHEN #1:
-// two peers holding ONLY ordinary global-unicast IPv6 (2000::/3, no IPv4, no
-// STUN) commit direct_p2p over an IPv6-capable injected network, transfer real
-// application bytes over QUIC, report ipv6 attribution without leaking any IPv6
-// literal, and never dial the relay.
-func TestIPv6OnlyDirectQUICCommitAndData(t *testing.T) {
-	const (
-		callerV6 = "2606:4700:1001::10"
-		hostV6   = "2606:4700:2002::20"
-	)
-
-	bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-	if cerr != nil || herr != nil {
-		t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-	}
-
+// TestIPv6OnlyRouteCarriesFrames: two peers with nothing but ordinary global
+// IPv6 find a direct route; what they report of it holds no address.
+func TestIPv6OnlyRouteCarriesFrames(t *testing.T) {
 	router := newSimRouter(10 * time.Millisecond)
 	defer router.Close()
-
-	callerBase := newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, callerV6+"/64"))
-	hostBase := newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, hostV6+"/64"))
-
-	var callerNet, hostNet atomic.Pointer[p2p.FilteredNet]
-	callerProv := &p2p.Provider{
-		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-			cfg.BaseNet = callerBase
-			fn := p2p.NewFilteredNet(cfg)
-			callerNet.Store(fn)
-			return fn
-		},
+	c, h := mustRound(t, granted(t, lend.TransportAuto, false), providerOn(router.host("2606:4700:1001::10/64")), providerOn(router.host("2606:4700:2002::20/64")), tunnel.PathDirectP2P, nil)
+	exchange(t, c.r, h.r)
+	if router.packetsV6TX.Load() == 0 || router.packetsV6TX.Load() != router.packetsTX.Load() {
+		t.Fatalf("%d of %d packets are IPv6", router.packetsV6TX.Load(), router.packetsTX.Load())
 	}
-	hostProv := &p2p.Provider{
-		NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-			cfg.BaseNet = hostBase
-			fn := p2p.NewFilteredNet(cfg)
-			hostNet.Store(fn)
-			return fn
-		},
-	}
-
-	callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-	defer func() {
-		_ = callerSess.Close()
-		_ = hostSess.Close()
-	}()
-
-	if callerSess.Path() != tunnel.PathDirectP2P || hostSess.Path() != tunnel.PathDirectP2P {
-		t.Fatalf("committed paths = (caller=%s, host=%s), want (direct_p2p, direct_p2p)", callerSess.Path(), hostSess.Path())
-	}
-	if bp.relayDials.Load() != 0 {
-		t.Fatalf("relay dialled %d times on IPv6 direct_p2p commit, want 0", bp.relayDials.Load())
-	}
-	if fn := callerNet.Load(); fn == nil || fn.UDP6SocketsOpened() < 1 {
-		t.Fatalf("expected caller to open >=1 udp6 socket, got fn=%v", fn)
-	}
-	if fn := hostNet.Load(); fn == nil || fn.UDP6SocketsOpened() < 1 {
-		t.Fatalf("expected host to open >=1 udp6 socket, got fn=%v", fn)
-	}
-	if router.packetsV6TX.Load() == 0 {
-		t.Fatal("expected IPv6 packets to traverse simRouter")
-	}
-
-	// Verify real bidirectional application bytes move over QUIC stream.
-	ioCtx, cancelIO := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancelIO()
-	payload := []byte("ipv6-direct-quic-payload-0123456789-abcdef")
-	echoErrCh := make(chan error, 1)
-	go func() {
-		st, aerr := hostSess.AcceptStream(ioCtx)
-		if aerr != nil {
-			echoErrCh <- aerr
-			return
+	for role, a := range map[string]*tunnel.PathAttribution{"caller": c.attr, "host": h.attr} {
+		if want := (tunnel.SelectedPairAttribution{LocalType: tunnel.CandidateTypeHost, RemoteType: tunnel.CandidateTypeHost, Family: tunnel.AddrFamilyIPv6}); a.SelectedPair != want {
+			t.Errorf("%s: pair %+v, want %+v", role, a.SelectedPair, want)
 		}
-		defer st.Close()
-		buf := make([]byte, len(payload))
-		if _, rerr := io.ReadFull(st, buf); rerr != nil {
-			echoErrCh <- rerr
-			return
+		want := tunnel.CandidateFamilyCounts{IPv6: tunnel.CandidateTypeCounts{Host: 1}}
+		if n := a.Candidates; n.Collected != want || n.Sent != want || n.Accepted != want {
+			t.Errorf("%s: candidates %+v, want one IPv6 host in each", role, n)
 		}
-		_, werr := st.Write(buf)
-		echoErrCh <- werr
-	}()
-	cSt, err := callerSess.OpenStream(ioCtx)
-	if err != nil {
-		t.Fatalf("caller OpenStream over IPv6 QUIC: %v", err)
-	}
-	if _, err := cSt.Write(payload); err != nil {
-		t.Fatalf("caller stream Write: %v", err)
-	}
-	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(cSt, got); err != nil {
-		t.Fatalf("caller stream ReadFull: %v", err)
-	}
-	_ = cSt.Close()
-	if err := <-echoErrCh; err != nil {
-		t.Fatalf("host stream echo: %v", err)
-	}
-	if string(got) != string(payload) {
-		t.Fatalf("echoed payload = %q, want %q", string(got), string(payload))
-	}
-
-	// Graceful close and inspect CloseReport + two-sided PathAttribution.
-	rs := adbcap.NewRemoteSessionWithOptions(bp.callerBoot.Grant.Ticket, callerSess, adbcap.RemoteSessionOptions{})
-	if err := rs.NotifyCallerReleased(ioCtx, "ipv6-test-done"); err != nil {
-		t.Fatalf("NotifyCallerReleased: %v", err)
-	}
-	_ = rs.Close()
-	_ = callerSess.Close()
-	_ = hostSess.Close()
-
-	callerRep := callerSess.CloseReport()
-	hostRep := hostSess.CloseReport()
-
-	for side, attr := range map[string]*tunnel.PathAttribution{
-		"caller": callerRep.Attribution,
-		"host":   hostRep.Attribution,
-	} {
-		if attr == nil {
-			t.Fatalf("%s attribution is nil", side)
-		}
-		if attr.SelectedPair.Family != tunnel.AddrFamilyIPv6 {
-			t.Errorf("%s SelectedPair.Family = %q, want ipv6", side, attr.SelectedPair.Family)
-		}
-		if attr.SelectedPair.LocalType != tunnel.CandidateTypeHost || attr.SelectedPair.RemoteType != tunnel.CandidateTypeHost {
-			t.Errorf("%s SelectedPair types = (%q,%q), want (host,host)", side, attr.SelectedPair.LocalType, attr.SelectedPair.RemoteType)
-		}
-		if attr.Candidates.Collected.IPv6.Host < 1 || attr.Candidates.Sent.IPv6.Host < 1 || attr.Candidates.Accepted.IPv6.Host < 1 {
-			t.Errorf("%s IPv6 host counts = collected:%d sent:%d accepted:%d, want all >=1",
-				side, attr.Candidates.Collected.IPv6.Host, attr.Candidates.Sent.IPv6.Host, attr.Candidates.Accepted.IPv6.Host)
-		}
-		if attr.Candidates.Collected.IPv6.Srflx != 0 || attr.Candidates.Sent.IPv6.Srflx != 0 || attr.Candidates.Accepted.IPv6.Srflx != 0 {
-			t.Errorf("%s IPv6 srflx counts must be 0, got %+v", side, attr.Candidates)
-		}
-		if attr.Candidates.Collected.IPv4.Total() != 0 || attr.Candidates.Sent.IPv4.Total() != 0 || attr.Candidates.Accepted.IPv4.Total() != 0 {
-			t.Errorf("%s IPv4 counts must be 0 on IPv6-only peers, got %+v", side, attr.Candidates)
-		}
-	}
-
-	// Assert ZERO IPv6 literal leak in serialized JSON of CloseReport + Attribution.
-	blob, err := json.Marshal(struct {
-		CallerReport tunnel.CloseReport `json:"caller_report"`
-		HostReport   tunnel.CloseReport `json:"host_report"`
-	}{
-		CallerReport: callerRep,
-		HostReport:   hostRep,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	jsonText := string(blob)
-	ipv6LeakRe := regexp.MustCompile(`(?i)[0-9a-f]{1,4}:[0-9a-f]{0,4}:[0-9a-f:]+`)
-	for _, needle := range []string{callerV6, hostV6, "2606:4700"} {
-		if strings.Contains(jsonText, needle) {
-			t.Fatalf("IPv6 literal %q leaked in serialized CloseReport/Attribution: %s", needle, jsonText)
-		}
-	}
-	if m := ipv6LeakRe.FindString(jsonText); m != "" {
-		t.Fatalf("IPv6 regex matched %q in serialized CloseReport/Attribution: %s", m, jsonText)
 	}
 }
 
@@ -275,342 +71,56 @@ func TestIPv6OnLinkAndP2PClassification(t *testing.T) {
 	}
 }
 
-// TestDualStackAndIPv4OnlyCommitAndSlotPreservation proves Goal 03 DONE WHEN #2:
-// IPv4-only and dual-stack paths commit the same paths as before Goal 03, and
+// TestDualStackAndIPv4OnlyCommitAndSlotPreservation: each side names the path of
+// the pair it uses, whatever family that has, and
 // IPv6 host slots (<=1/iface, <=2/side) NEVER displace IPv4 slots inside the
 // 8-candidate cap.
 func TestDualStackAndIPv4OnlyCommitAndSlotPreservation(t *testing.T) {
-	t.Run("ipv4_only_lan_and_p2p_unchanged", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			callerIP string
-			hostIP   string
-			wantPath tunnel.PathKind
-		}{
-			{"lan_same_subnet", "192.168.10.10/24", "192.168.10.20/24", tunnel.PathDirectLAN},
-			{"p2p_diff_subnet", "10.20.1.10/24", "10.20.2.20/24", tunnel.PathDirectP2P},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-				if cerr != nil || herr != nil {
-					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
+	const lan, p2pPath = tunnel.PathDirectLAN, tunnel.PathDirectP2P
+	const v4, v6 = tunnel.AddrFamilyIPv4, tunnel.AddrFamilyIPv6
+	for _, tc := range []struct {
+		name         string
+		caller, host []string
+		drop         string                                   // the address whose packets are lost
+		want         map[tunnel.AddressFamily]tunnel.PathKind // by the family of the pair
+	}{
+		{"ipv4_only_lan", []string{"192.168.10.10/24"}, []string{"192.168.10.20/24"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: lan}},
+		{"ipv4_only_p2p", []string{"10.20.1.10/24"}, []string{"10.20.2.20/24"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: p2pPath}},
+		{"dual_stack_lan", []string{"192.168.50.10/24", "2606:4700:5001::10/64"}, []string{"192.168.50.20/24", "2606:4700:5001::20/64"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: lan, v6: lan}},
+		{"dual_stack_p2p", []string{"10.50.1.10/24", "2606:4700:5001::10/64"}, []string{"10.50.2.20/24", "2606:4700:5002::20/64"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: p2pPath, v6: p2pPath}},
+		{"ipv4_lost", []string{"10.55.1.10/24", "2606:4700:5501::10/64"}, []string{"10.55.2.20/24", "2606:4700:5502::20/64"}, "10.55.1.10", map[tunnel.AddressFamily]tunnel.PathKind{v6: p2pPath}},
+		{"dual_stack_with_ipv4_only_lan", []string{"192.168.60.10/24", "2606:4700:6001::10/64"}, []string{"192.168.60.20/24"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: lan}},
+		{"dual_stack_with_ipv4_only_p2p", []string{"10.60.1.10/24", "2606:4700:6001::10/64"}, []string{"10.60.2.20/24"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: p2pPath}},
+		{"ipv6_lost_lan", []string{"192.168.61.10/24", "2606:4700:6101::10/64"}, []string{"192.168.61.20/24", "2606:4700:6102::20/64"}, "2606:4700:6101::10", map[tunnel.AddressFamily]tunnel.PathKind{v4: lan}},
+		{"ipv6_lost_p2p", []string{"10.61.1.10/24", "2606:4700:6101::10/64"}, []string{"10.61.2.20/24", "2606:4700:6101::20/64"}, "2606:4700:6101::10", map[tunnel.AddressFamily]tunnel.PathKind{v4: p2pPath}},
+		{"on_link_ipv4_off_link_ipv6", []string{"192.168.62.10/24", "2606:4700:6201::10/64"}, []string{"192.168.62.20/24", "2606:4700:6202::20/64"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: lan, v6: p2pPath}},
+		{"off_link_ipv4_on_link_ipv6", []string{"10.63.1.10/24", "2606:4700:6301::10/64"}, []string{"10.63.2.20/24", "2606:4700:6301::20/64"}, "", map[tunnel.AddressFamily]tunnel.PathKind{v4: p2pPath, v6: lan}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := newSimRouter(5 * time.Millisecond)
+			defer router.Close()
+			if tc.drop != "" {
+				router.dropFromIP.Store(&tc.drop)
+			}
+			c, h := mustRound(t, granted(t, lend.TransportAuto, false), providerOn(router.host(tc.caller...)), providerOn(router.host(tc.host...)), "", nil)
+			exchange(t, c.r, h.r)
+			for role, side := range map[string]struct {
+				roundOut
+				own []string
+			}{"caller": {c, tc.caller}, "host": {h, tc.host}} {
+				family := side.attr.SelectedPair.Family
+				if want, ok := tc.want[family]; !ok || side.r.Path() != want {
+					t.Errorf("%s: %s over %s, want one of %v", role, side.r.Path(), family, tc.want)
 				}
-				router := newSimRouter(5 * time.Millisecond)
-				defer router.Close()
-
-				var callerFN, hostFN atomic.Pointer[p2p.FilteredNet]
-				callerProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerIP))
-						fn := p2p.NewFilteredNet(cfg)
-						callerFN.Store(fn)
-						return fn
-					},
+				if sent := side.attr.Candidates.Sent; sent.IPv4.Host != 1 || int(sent.IPv6.Host) != len(side.own)-1 {
+					t.Errorf("%s sent %+v from %v", role, sent, side.own)
 				}
-				hostProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostIP))
-						fn := p2p.NewFilteredNet(cfg)
-						hostFN.Store(fn)
-						return fn
-					},
-				}
-
-				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-				defer callerSess.Close()
-				defer hostSess.Close()
-
-				if callerSess.Path() != tc.wantPath || hostSess.Path() != tc.wantPath {
-					t.Fatalf("paths = (%s,%s), want (%s,%s)", callerSess.Path(), hostSess.Path(), tc.wantPath, tc.wantPath)
-				}
-				attr := callerSess.CloseReport().Attribution
-				if attr == nil || attr.SelectedPair.Family != tunnel.AddrFamilyIPv4 {
-					t.Fatalf("SelectedPair.Family = %+v, want ipv4", attr)
-				}
-				if callerFN.Load().UDP6SocketsOpened() != 0 || hostFN.Load().UDP6SocketsOpened() != 0 {
-					t.Fatalf("IPv4-only peer opened udp6 sockets: caller=%d host=%d",
-						callerFN.Load().UDP6SocketsOpened(), hostFN.Load().UDP6SocketsOpened())
-				}
-			})
-		}
-	})
-
-	t.Run("dual_stack_commits_direct_lan_and_p2p", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			callerCIDRs []string
-			hostCIDRs   []string
-			wantPath    tunnel.PathKind
-		}{
-			{
-				name:        "dual_stack_lan",
-				callerCIDRs: []string{"192.168.50.10/24", "2606:4700:5001::10/64"},
-				hostCIDRs:   []string{"192.168.50.20/24", "2606:4700:5001::20/64"},
-				wantPath:    tunnel.PathDirectLAN,
-			},
-			{
-				name:        "dual_stack_routed_p2p",
-				callerCIDRs: []string{"10.50.1.10/24", "2606:4700:5001::10/64"},
-				hostCIDRs:   []string{"10.50.2.20/24", "2606:4700:5002::20/64"},
-				wantPath:    tunnel.PathDirectP2P,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-				if cerr != nil || herr != nil {
-					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-				}
-				router := newSimRouter(5 * time.Millisecond)
-				defer router.Close()
-
-				callerProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-				hostProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-
-				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-				defer callerSess.Close()
-				defer hostSess.Close()
-
-				if callerSess.Path() != tc.wantPath || hostSess.Path() != tc.wantPath {
-					t.Fatalf("paths = (%s,%s), want (%s,%s)", callerSess.Path(), hostSess.Path(), tc.wantPath, tc.wantPath)
-				}
-				attr := callerSess.CloseReport().Attribution
-				if attr == nil || attr.Candidates.Sent.IPv4.Host != 1 || attr.Candidates.Sent.IPv6.Host != 1 {
-					t.Fatalf("dual-stack caller sent counts = %+v, want v4=1 v6=1", attr)
-				}
-			})
-		}
-	})
-
-	t.Run("dual_stack_ipv4_blocked_commits_direct_p2p_over_ipv6", func(t *testing.T) {
-		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-		if cerr != nil || herr != nil {
-			t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-		}
-		router := newSimRouter(5 * time.Millisecond)
-		defer router.Close()
-		blockedV4 := "10.55.1.10"
-		router.dropFromIP.Store(&blockedV4)
-
-		callerProv := &p2p.Provider{
-			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-				cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast,
-					"10.55.1.10/24", "2606:4700:5501::10/64"))
-				return p2p.NewFilteredNet(cfg)
-			},
-		}
-		hostProv := &p2p.Provider{
-			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-				cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast,
-					"10.55.2.20/24", "2606:4700:5502::20/64"))
-				return p2p.NewFilteredNet(cfg)
-			},
-		}
-
-		callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-		defer callerSess.Close()
-		defer hostSess.Close()
-
-		if callerSess.Path() != tunnel.PathDirectP2P || hostSess.Path() != tunnel.PathDirectP2P {
-			t.Fatalf("paths = (%s,%s), want (direct_p2p, direct_p2p)", callerSess.Path(), hostSess.Path())
-		}
-		attr := callerSess.CloseReport().Attribution
-		if attr == nil || attr.SelectedPair.Family != tunnel.AddrFamilyIPv6 {
-			t.Fatalf("expected IPv6 fallback when IPv4 blocked, got %+v", attr)
-		}
-	})
-
-	t.Run("asymmetric_dual_stack_vs_ipv4_only_unchanged", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			callerCIDRs []string
-			hostCIDR    string
-			wantPath    tunnel.PathKind
-		}{
-			{
-				name:        "lan",
-				callerCIDRs: []string{"192.168.60.10/24", "2606:4700:6001::10/64"},
-				hostCIDR:    "192.168.60.20/24",
-				wantPath:    tunnel.PathDirectLAN,
-			},
-			{
-				name:        "p2p",
-				callerCIDRs: []string{"10.60.1.10/24", "2606:4700:6001::10/64"},
-				hostCIDR:    "10.60.2.20/24",
-				wantPath:    tunnel.PathDirectP2P,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-				if cerr != nil || herr != nil {
-					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-				}
-				router := newSimRouter(5 * time.Millisecond)
-				defer router.Close()
-
-				callerProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-				hostProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDR))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-
-				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-				defer callerSess.Close()
-				defer hostSess.Close()
-
-				if callerSess.Path() != tc.wantPath || hostSess.Path() != tc.wantPath {
-					t.Fatalf("paths = (%s,%s), want (%s,%s)", callerSess.Path(), hostSess.Path(), tc.wantPath, tc.wantPath)
-				}
-				attr := callerSess.CloseReport().Attribution
-				if attr == nil || attr.SelectedPair.Family != tunnel.AddrFamilyIPv4 {
-					t.Fatalf("expected ipv4 selected pair, got %+v", attr)
-				}
-			})
-		}
-	})
-
-	t.Run("dual_stack_ipv6_blocked_commits_ipv4", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			callerCIDRs []string
-			hostCIDRs   []string
-			wantPath    tunnel.PathKind
-		}{
-			{
-				name:        "lan_ipv4_survives_v6_drop",
-				callerCIDRs: []string{"192.168.61.10/24", "2606:4700:6101::10/64"},
-				hostCIDRs:   []string{"192.168.61.20/24", "2606:4700:6102::20/64"},
-				wantPath:    tunnel.PathDirectLAN,
-			},
-			{
-				name:        "p2p_ipv4_survives_v6_drop",
-				callerCIDRs: []string{"10.61.1.10/24", "2606:4700:6101::10/64"},
-				hostCIDRs:   []string{"10.61.2.20/24", "2606:4700:6101::20/64"},
-				wantPath:    tunnel.PathDirectP2P,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-				if cerr != nil || herr != nil {
-					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-				}
-				router := newSimRouter(5 * time.Millisecond)
-				defer router.Close()
-				blockedV6 := "2606:4700:6101::10"
-				router.dropFromIP.Store(&blockedV6)
-
-				callerProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-				hostProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-
-				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-				defer callerSess.Close()
-				defer hostSess.Close()
-
-				if callerSess.Path() != tc.wantPath || hostSess.Path() != tc.wantPath {
-					t.Fatalf("paths = (%s,%s), want (%s,%s)", callerSess.Path(), hostSess.Path(), tc.wantPath, tc.wantPath)
-				}
-				attr := callerSess.CloseReport().Attribution
-				if attr == nil || attr.SelectedPair.Family != tunnel.AddrFamilyIPv4 {
-					t.Fatalf("expected ipv4 fallback when IPv6 blocked, got %+v", attr)
-				}
-			})
-		}
-	})
-
-	t.Run("dual_stack_opposite_classification_truthful_path", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			callerCIDRs []string
-			hostCIDRs   []string
-			v4Path      tunnel.PathKind
-			v6Path      tunnel.PathKind
-		}{
-			{
-				name:        "on_link_v4_off_link_v6",
-				callerCIDRs: []string{"192.168.62.10/24", "2606:4700:6201::10/64"},
-				hostCIDRs:   []string{"192.168.62.20/24", "2606:4700:6202::20/64"},
-				v4Path:      tunnel.PathDirectLAN,
-				v6Path:      tunnel.PathDirectP2P,
-			},
-			{
-				name:        "off_link_v4_on_link_v6",
-				callerCIDRs: []string{"10.63.1.10/24", "2606:4700:6301::10/64"},
-				hostCIDRs:   []string{"10.63.2.20/24", "2606:4700:6301::20/64"},
-				v4Path:      tunnel.PathDirectP2P,
-				v6Path:      tunnel.PathDirectLAN,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-				if cerr != nil || herr != nil {
-					t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-				}
-				router := newSimRouter(5 * time.Millisecond)
-				defer router.Close()
-
-				callerProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.callerCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-				hostProv := &p2p.Provider{
-					NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-						cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, tc.hostCIDRs...))
-						return p2p.NewFilteredNet(cfg)
-					},
-				}
-
-				callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "", true)
-				defer callerSess.Close()
-				defer hostSess.Close()
-
-				attr := callerSess.CloseReport().Attribution
-				if attr == nil {
-					t.Fatal("nil caller attribution")
-				}
-				var wantPath tunnel.PathKind
-				switch attr.SelectedPair.Family {
-				case tunnel.AddrFamilyIPv4:
-					wantPath = tc.v4Path
-				case tunnel.AddrFamilyIPv6:
-					wantPath = tc.v6Path
-				default:
-					t.Fatalf("unexpected selected family %q", attr.SelectedPair.Family)
-				}
-				if callerSess.Path() != wantPath || hostSess.Path() != wantPath {
-					t.Fatalf("family=%s committed paths=(%s,%s), want (%s,%s)",
-						attr.SelectedPair.Family, callerSess.Path(), hostSess.Path(), wantPath, wantPath)
-				}
-			})
-		}
-	})
+			}
+			if len(tc.caller)+len(tc.host) == 2 && router.packetsV6TX.Load() != 0 {
+				t.Error("IPv6 packets between two IPv4 hosts")
+			}
+		})
+	}
 
 	t.Run("ipv6_slot_caps_and_never_displaces_ipv4", func(t *testing.T) {
 		router := newSimRouter(0)
@@ -1109,115 +619,30 @@ func TestZeroIPv6STUNAndForcedRelayZeroUDP(t *testing.T) {
 	})
 
 	t.Run("ipv6_only_with_stun_enabled_and_aaaa_zero_v6_stun", func(t *testing.T) {
-		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, true, true)
-		if cerr != nil || herr != nil {
-			t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-		}
-
 		router := newSimRouter(5 * time.Millisecond)
 		defer router.Close()
-
 		var dnsCalls atomic.Int64
-		aaaaOnlyLookup := func(_ context.Context, _ string, _ string) ([]net.IP, error) {
-			dnsCalls.Add(1)
-			return []net.IP{net.ParseIP("2606:4700:9999::55")}, nil
+		var nets [2]atomic.Pointer[p2p.FilteredNet]
+		side := func(i int, cidr string) *p2p.Provider {
+			pr := makeVNetProvider(router.host(cidr), func(context.Context, string, string) ([]net.IP, error) {
+				dnsCalls.Add(1)
+				return []net.IP{net.ParseIP("2606:4700:9999::55")}, nil
+			})
+			pr.OnFilteredNetCreated = func(_ string, fn *p2p.FilteredNet) { nets[i].Store(fn) }
+			return pr
 		}
-
-		var mu sync.Mutex
-		var fns []*p2p.FilteredNet
-		makeProv := func(cidr string) *p2p.Provider {
-			return &p2p.Provider{
-				NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-					cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, cidr))
-					cfg.LookupIP = aaaaOnlyLookup
-					fn := p2p.NewFilteredNet(cfg)
-					mu.Lock()
-					fns = append(fns, fn)
-					mu.Unlock()
-					return fn
-				},
+		c, h := mustRound(t, granted(t, lend.TransportAuto, true), side(0, "2606:4700:1001::10/64"), side(1, "2606:4700:2002::20/64"),
+			tunnel.PathDirectP2P, func(_ string, p *lend.RoundParams) { p.STUNURI = "stun:stun.example.test:3478" })
+		for i := range nets {
+			if fn := nets[i].Load(); fn.STUNRequestsSent() != 0 || fn.DNSLookups() != 0 {
+				t.Errorf("side %d: %d STUN requests, %d lookups, want none", i, fn.STUNRequestsSent(), fn.DNSLookups())
 			}
-		}
-
-		callerProv := makeProv("2606:4700:1001::10/64")
-		hostProv := makeProv("2606:4700:2002::20/64")
-
-		callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "stun:stun.example.test:3478", false)
-		defer callerSess.Close()
-		defer hostSess.Close()
-
-		if callerSess.Path() != tunnel.PathDirectP2P || hostSess.Path() != tunnel.PathDirectP2P {
-			t.Fatalf("paths = (%s,%s), want (direct_p2p, direct_p2p)", callerSess.Path(), hostSess.Path())
 		}
 		if dnsCalls.Load() != 0 {
-			t.Fatalf("expected 0 STUN DNS lookups on IPv6-only peers, got %d", dnsCalls.Load())
+			t.Errorf("%d lookups for STUN between IPv6-only peers", dnsCalls.Load())
 		}
-		mu.Lock()
-		for _, fn := range fns {
-			if fn.STUNRequestsSent() != 0 {
-				t.Fatalf("STUNRequestsSent = %d on IPv6-only peer, want 0", fn.STUNRequestsSent())
-			}
-			if fn.DNSLookups() != 0 {
-				t.Fatalf("DNSLookups = %d on IPv6-only peer, want 0", fn.DNSLookups())
-			}
-		}
-		mu.Unlock()
-		cAttr := callerSess.CloseReport().Attribution
-		hAttr := hostSess.CloseReport().Attribution
-		if cAttr == nil || hAttr == nil || cAttr.Candidates.Collected.IPv6.Srflx != 0 || hAttr.Candidates.Collected.IPv6.Srflx != 0 {
-			t.Fatalf("expected 0 IPv6 srflx collected, got caller=%+v host=%+v", cAttr, hAttr)
-		}
-	})
-
-	t.Run("forced_relay_opens_zero_udp_v4_or_v6_sockets", func(t *testing.T) {
-		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportRelay, lend.TransportAuto, true, true)
-		if cerr != nil || herr != nil {
-			t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-		}
-
-		router := newSimRouter(0)
-		defer router.Close()
-
-		var netsCreated atomic.Int64
-		makeProv := func(cidrs ...string) *p2p.Provider {
-			return &p2p.Provider{
-				NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-					netsCreated.Add(1)
-					cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast, cidrs...))
-					return p2p.NewFilteredNet(cfg)
-				},
-			}
-		}
-		callerProv := makeProv("10.95.1.10/24", "2606:4700:1001::10/64")
-		hostProv := makeProv("10.95.2.20/24", "2606:4700:2002::20/64")
-
-		callerSess, hostSess := negotiateTestPair(t, bp, callerProv, hostProv, "stun:stun.example.test:3478", false)
-		defer callerSess.Close()
-		defer hostSess.Close()
-
-		if callerSess.Path() != tunnel.PathRelay || hostSess.Path() != tunnel.PathRelay {
-			t.Fatalf("forced relay paths = (%s,%s), want (relay, relay)", callerSess.Path(), hostSess.Path())
-		}
-		if netsCreated.Load() != 0 {
-			t.Fatalf("FilteredNet created %d times under forced relay, want 0", netsCreated.Load())
-		}
-		if router.packetsTX.Load() != 0 || router.packetsV6TX.Load() != 0 {
-			t.Fatalf("UDP packets sent under forced relay: total=%d v6=%d, want (0,0)",
-				router.packetsTX.Load(), router.packetsV6TX.Load())
-		}
-
-		// Direct EstablishCaller with a forced-relay GrantedPath must fail closed with zero sockets.
-		_, derr := callerProv.EstablishCaller(context.Background(), lend.DirectAttemptParams{
-			Token:     bp.callerBoot.Token,
-			Signaling: bp.callerBoot.Signaling,
-			Ticket:    bp.callerBoot.Grant.Ticket,
-			STUNURI:   "stun:stun.example.test:3478",
-		})
-		if derr == nil || envelope.As(derr).Code != envelope.CodeGuardRefused {
-			t.Fatalf("EstablishCaller(forced relay token) = %v, want guard_refused", derr)
-		}
-		if netsCreated.Load() != 0 {
-			t.Fatalf("FilteredNet created %d times after direct forced-relay refusal, want 0", netsCreated.Load())
+		if c.attr.Candidates.Collected.IPv6.Srflx != 0 || h.attr.Candidates.Collected.IPv6.Srflx != 0 {
+			t.Errorf("an IPv6 srflx candidate: %+v, %+v", c.attr.Candidates, h.attr.Candidates)
 		}
 	})
 
@@ -1331,34 +756,12 @@ func TestZeroIPv6STUNAndForcedRelayZeroUDP(t *testing.T) {
 // dropped before reaching pion or consuming remote-endpoint budget.
 func TestRemoteIPv6CapAndWave2Preservation(t *testing.T) {
 	t.Run("incomplete_wave1_v6_does_not_displace_wave2_v4_srflx", func(t *testing.T) {
-		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
-		if cerr != nil || herr != nil {
-			t.Fatalf("bootstrap failed: caller=%v host=%v", cerr, herr)
-		}
 		router := newSimRouter(5 * time.Millisecond)
 		defer router.Close()
-
-		var hostMetrics atomic.Pointer[p2p.DirectAttemptMetrics]
-		hostProv := &p2p.Provider{
-			NetFactory: func(cfg p2p.FilteredNetConfig) *p2p.FilteredNet {
-				cfg.BaseNet = newSimEndpointNet(router, makeSimIface(1, "en0", net.FlagUp|net.FlagBroadcast,
-					"10.70.1.20/24", "2606:4700:7001::20/64"))
-				return p2p.NewFilteredNet(cfg)
-			},
-			OnAttemptMetrics: func(role string, m p2p.DirectAttemptMetrics) {
-				if role == "host" {
-					cp := m
-					hostMetrics.Store(&cp)
-				}
-			},
-		}
-
-		// Feed Host an incomplete Wave 1 with 2 IPv6 hosts listed BEFORE 6 IPv4
-		// hosts, followed by Wave 2 with 2 IPv4 srflx candidates. Host's attempt
-		// runs briefly then cancels after Wave 2 is ingested so we can inspect
-		// Accepted counts deterministically.
-		remoteCh := make(chan lend.PathCandidates, 2)
-		wave1Cands := []string{
+		// Two IPv6 hosts are named before six IPv4 hosts, the reflexive
+		// candidates only in the second wave.
+		remote := make(chan lend.PathCandidates, 2)
+		wave := lend.PathCandidates{Attempt: 1, Ufrag: "testufrag1234", Pwd: "testpassword1234567890abcd", Candidates: []string{
 			"f1 1 udp 2122260223 2606:4700:7002::1 45001 typ host",
 			"f2 1 udp 2122260222 2606:4700:7002::2 45002 typ host",
 			"f3 1 udp 2122194687 10.71.1.1 45003 typ host",
@@ -1367,48 +770,24 @@ func TestRemoteIPv6CapAndWave2Preservation(t *testing.T) {
 			"f6 1 udp 2122194684 10.71.1.4 45006 typ host",
 			"f7 1 udp 2122194683 10.71.1.5 45007 typ host",
 			"f8 1 udp 2122194682 10.71.1.6 45008 typ host",
-		}
-		wave2Cands := []string{
+		}}
+		remote <- wave
+		wave.Complete, wave.Candidates = true, []string{
 			"f9 1 udp 1694498815 203.0.113.11 55001 typ srflx raddr 0.0.0.0 rport 9",
 			"f10 1 udp 1694498814 203.0.113.12 55002 typ srflx raddr 0.0.0.0 rport 9",
 		}
-		remoteCh <- lend.PathCandidates{
-			Attempt: 1, Ufrag: "testufrag1234", Pwd: "testpassword1234567890abcd",
-			Candidates: wave1Cands, Complete: false,
+		remote <- wave
+		_, attr, err := providerOn(router.host("10.70.1.20/24", "2606:4700:7001::20/64")).Round(t.Context(), lend.RoundParams{
+			Token: granted(t, lend.TransportAuto, false).host.Token,
+			RoundRequest: lend.RoundRequest{Timeout: 300 * time.Millisecond, Remote: remote,
+				Send: func(context.Context, lend.PathCandidates) error { return nil }},
+		})
+		if err == nil || attr == nil {
+			t.Fatalf("a round with nobody: err %v, attribution %v", err, attr)
 		}
-		remoteCh <- lend.PathCandidates{
-			Attempt: 1, Ufrag: "testufrag1234", Pwd: "testpassword1234567890abcd",
-			Candidates: wave2Cands, Complete: true,
-		}
-		close(remoteCh)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
-		defer cancel()
-		_, _ = hostProv.EstablishHost(ctx, lend.DirectAttemptParams{
-			Token:             bp.hostBoot.Token,
-			Signaling:         bp.hostBoot.Signaling,
-			SignalingCtx:      context.Background(),
-			Ticket:            bp.hostBoot.Grant.Ticket,
-			HostPriv:          bp.hostPriv,
-			HostEphPriv:       bp.hostEphPriv,
-			ExpectedCallerPub: bp.callerSecret.CallerPub,
-			DirectTimeout:     300 * time.Millisecond,
-			CheckDeadline:     bp.leaseDL.Check,
-			CtlCheckDeadline:  bp.ctlDL.Check,
-		}, remoteCh)
-
-		m := hostMetrics.Load()
-		if m == nil {
-			t.Fatal("expected host DirectAttemptMetrics")
-		}
-		if m.Accepted.IPv4Host != 6 {
-			t.Fatalf("Accepted.IPv4Host = %d, want 6", m.Accepted.IPv4Host)
-		}
-		if m.Accepted.IPv4Srflx != 2 {
-			t.Fatalf("Accepted.IPv4Srflx = %d, want 2 (Wave 1 IPv6 must not displace Wave 2 IPv4 srflx)", m.Accepted.IPv4Srflx)
-		}
-		if m.Accepted.IPv6Host != 0 {
-			t.Fatalf("Accepted.IPv6Host = %d, want 0 when 6 IPv4 hosts + 2 reserved srflx fill 8-slot budget", m.Accepted.IPv6Host)
+		got := attr.Candidates.Accepted
+		if got.IPv4.Host != 6 || got.IPv4.Srflx != 2 || got.IPv6.Host != 0 {
+			t.Fatalf("accepted %+v, want 6 IPv4 hosts and both reflexive candidates", got)
 		}
 	})
 

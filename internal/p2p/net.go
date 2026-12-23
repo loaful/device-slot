@@ -1,4 +1,4 @@
-// Package p2p implements the post-Accept direct ICE/QUIC data plane carrier for
+// Package p2p implements the post-Accept ICE rounds that find the UDP routes for
 // device-slot v0.4.0 (spec §§1, 2, 3, 4, 7).
 //
 // Security boundaries (AST-enforced in internal/archtest):
@@ -752,7 +752,7 @@ func (n *FilteredNet) lookupPinnedConn(ap netip.AddrPort) *pinnedUDPConn {
 // selected pair so that WriteTo/WriteToUDP/WriteMsgUDP refuse any destination
 // other than remoteAddr and ReadFrom/ReadFromUDP/ReadMsgUDP ignore packets from
 // any other source (spec §2, D1.2). Simultaneously blocks all non-STUN datagrams
-// (such as QUIC packets) on every other opened UDP socket so zero QUIC traffic
+// (such as route frames) on every other opened UDP socket so no frame
 // can leak onto an unpinned socket even if pion switches selectedPair before the
 // asynchronous OnSelectedCandidatePairChange callback fires.
 //
@@ -800,7 +800,7 @@ func (n *FilteredNet) PinSelectedPair(localAddr, remoteAddr *net.UDPAddr) (trans
 // outer TURN UDP socket owning localAllocAP (without pinning the outer socket
 // away from the TURN server, so TURN Refresh / Data / Deallocate continue
 // uninterrupted), blocks relayed data on every other TURN socket, and blocks
-// all non-STUN datagrams on every direct UDP socket so zero QUIC packets can
+// all non-STUN datagrams on every direct UDP socket so no route frame can
 // leak onto direct or non-selected sockets (v0.7.0 spec §1 D4, G4S1-F5).
 // Returns that exact outer UDPConn for SetReadBuffer/SetWriteBuffer forwarding.
 func (n *FilteredNet) PinSelectedRelayPair(localAllocAP, remoteAP netip.AddrPort) (transport.UDPConn, bool) {
@@ -1789,7 +1789,7 @@ func formatHostPort(ip string, port int) string {
 // <=8 remote-endpoint budget with signaled candidates (spec D1.5). Once
 // PinSelectedPair sets pin on the selected local socket, that socket enforces
 // exact *pin peer matching synchronously and every other opened socket sets
-// blockNonSTUN so zero QUIC datagrams can traverse an unpinned socket (spec §2,
+// blockNonSTUN so no route frame can traverse an unpinned socket (spec §2,
 // D1.2).
 type pinnedUDPConn struct {
 	inner        transport.UDPConn

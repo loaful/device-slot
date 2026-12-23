@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lock"
 )
@@ -237,6 +238,7 @@ func TestRunWorkerRefusesOwnInvitationBeforeBrokerDial(t *testing.T) {
 	dummyCfg := func(dir string) lend.WorkerConfig {
 		return lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			StateDir:          dir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
@@ -341,6 +343,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		defer ownerLock.Release()
 		_, errDup := lend.RunWorker(context.Background(), sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return nil, nil },
@@ -400,6 +403,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		mkCfg := func() lend.WorkerConfig {
 			return lend.WorkerConfig{
 				HostDriver:              androidhost.Driver{},
+				OpenLease:               leasetest.Open,
 				StateDir:                t.TempDir(),
 				ConfiguredBrokers:       []string{brokerURL},
 				RateLimitMaxRetries:     2,
@@ -666,6 +670,7 @@ func TestLendDialErrorMapping409_429_404_LocalDuplicateAndRateLimitBackoff(t *te
 		go func() {
 			_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:              androidhost.Driver{},
+				OpenLease:               leasetest.Open,
 				StateDir:                t.TempDir(),
 				ConfiguredBrokers:       []string{brokerURL},
 				RateLimitMaxRetries:     2,

@@ -191,6 +191,13 @@ func (g *GestureTracker) Reset() {
 	g.mu.Unlock()
 }
 
+// Active reports a touch sequence that has begun and not ended.
+func (g *GestureTracker) Active() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active
+}
+
 // OnDown begins a new touch sequence (replacing any orphaned previous sequence).
 func (g *GestureTracker) OnDown(ptrID int64, x, y int32, screenW, screenH uint32, at time.Time) {
 	g.mu.Lock()

@@ -9,10 +9,6 @@ export default defineConfig({
       miniflare: {
         bindings: {
           MAX_ACTIVE_CHANNELS: "4",
-          MAX_PENDING_RENDEZVOUS: "2",
-          RENDEZVOUS_TIMEOUT_SEC: "1",
-          DATA_MAX_FRAMES: "64",
-          DATA_MAX_BYTES: "1048576",
           LEND_MAX_PENDING: "2",
           LEND_MAX_ACTIVE: "4",
           LEND_MAX_FRAMES: "16",
@@ -23,6 +19,7 @@ export default defineConfig({
           ROOM_MAX_MESSAGES: String(roomTable.limits.max_messages),
           ROOM_MAX_BYTES: String(roomTable.limits.max_bytes),
           ROOM_MAX_LIFETIME_SEC: String(roomTable.limits.max_lifetime_sec),
+          ROOM_MAX_UNPAIRED_SEC: String(roomTable.limits.max_unpaired_sec),
         },
       },
     })],

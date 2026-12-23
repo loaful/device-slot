@@ -179,7 +179,6 @@ type device struct {
 	done           chan struct{}
 	gate           *session.Gate
 	registeredGate map[*session.Gate]bool
-	screenBudget   *tunnel.ScreenBudget
 
 	// Post-Commit WDA screen state (strictly nil before Commit).
 	wdaStartOnce sync.Once
@@ -445,10 +444,6 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 		}
 	}
 	d.mu.Lock()
-	if d.screenBudget == nil {
-		d.screenBudget = ioscap.NewLeaseScreenBudget(spec.RelayScreenMaxFrames, spec.RelayScreenMaxBytes)
-	}
-	budget := d.screenBudget
 	if d.stateDir == "" && spec.StateDir != "" {
 		d.stateDir = spec.StateDir
 	}
@@ -476,18 +471,12 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 	}
 
 	return ioscap.ServeHostSession(d, transport, ioscap.HostSessionOptions{
-		Gate:                 spec.Gate,
-		Granted:              tk.Grants,
-		RequireCommit:        spec.RequireCommit,
-		OnCallerReleased:     onCallerReleased,
-		AllowScreen:          tk.Capabilities.AllowScreen,
-		ScreenRights:         tk.Rights,
-		RelayScreen:          spec.RelayScreen,
-		RelayScreenMaxFrames: spec.RelayScreenMaxFrames,
-		RelayScreenMaxBytes:  spec.RelayScreenMaxBytes,
-		ScreenBudget:         budget,
-		ScreenHandler:        screenHandler,
-		Now:                  spec.Now,
+		Gate:             spec.Gate,
+		Granted:          tk.Grants,
+		OnCallerReleased: onCallerReleased,
+		AllowScreen:      tk.Capabilities.AllowScreen,
+		ScreenRights:     tk.Rights,
+		ScreenHandler:    screenHandler,
 	}), nil
 }
 
@@ -839,7 +828,7 @@ func (d *device) deleteWDASessionBeforeBarrier() {
 	_ = h.DeleteSession(dctx)
 }
 
-func (d *device) handleScreenLane(laneCtx context.Context, lane *tunnel.ScreenLane, budget *tunnel.ScreenBudget) error {
+func (d *device) handleScreenLane(laneCtx context.Context, lane *tunnel.ScreenLane) error {
 	d.wdaMu.Lock()
 	readyCh := d.wdaReadyCh
 	d.wdaMu.Unlock()
@@ -865,14 +854,13 @@ func (d *device) handleScreenLane(laneCtx context.Context, lane *tunnel.ScreenLa
 		if wdaErr != nil {
 			reason = wdaErr.Reason
 		}
-		_ = screen.WriteJSONRecord(lane.Video, screen.RecordEnd, screen.EndMessage{
+		_ = screen.WriteJSONRecord(lane.Control, screen.RecordEnd, screen.EndMessage{
 			Code:    envelope.CodeCapabilityUnsupported,
 			Message: "wda_unavailable(" + string(reason) + ")",
 		})
 		return nil
 	}
-	screen.ServeMJPEGOverLane(laneCtx, mjpegSess, lane, budget)
-	return nil
+	return screen.NewMJPEGHostScreen(mjpegSess).Serve(laneCtx, lane)
 }
 
 // CheckActive fails once the device is revoked or its lease deadline passed.

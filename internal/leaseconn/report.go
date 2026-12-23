@@ -15,7 +15,7 @@ type report struct {
 	fallback    tunnel.FallbackReason
 	setup       time.Duration
 	attribution *tunnel.PathAttribution
-	screenStats func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)
+	screenStats func() tunnel.ScreenStats
 
 	final    bool
 	duration time.Duration
@@ -49,7 +49,7 @@ func (c *Conn) SetSetup(took time.Duration, why tunnel.FallbackReason) {
 }
 
 // SetScreenStats installs the source of the report's screen counters.
-func (c *Conn) SetScreenStats(fn func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool)) {
+func (c *Conn) SetScreenStats(fn func() tunnel.ScreenStats) {
 	c.reportMu.Lock()
 	defer c.reportMu.Unlock()
 	c.report.screenStats = fn
@@ -85,7 +85,10 @@ func (c *Conn) CloseReport() tunnel.CloseReport {
 		out.NegotiateMS, out.DirectAttemptMS = r.attribution.NegotiateMS, r.attribution.DirectAttemptMS
 	}
 	if r.screenStats != nil {
-		out.ScreenSessions, out.ScreenTxBytes, out.ScreenRxBytes, out.ScreenTxFrames, out.ScreenRxFrames, out.ScreenBudgetHit = r.screenStats()
+		n := r.screenStats()
+		out.ScreenSessions = n.Sessions
+		out.ScreenTxBytes, out.ScreenRxBytes = n.TxBytes, n.RxBytes
+		out.ScreenTxFrames, out.ScreenRxFrames = n.TxFrames, n.RxFrames
 	}
 	return out.Sanitized()
 }

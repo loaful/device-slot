@@ -247,13 +247,13 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 			}
 
 			type callerRes struct {
-				grant *lend.Grant
-				err   error
+				boot *lend.BootstrapResult
+				err  error
 			}
 			callerCh := make(chan callerRes, 1)
 			go func() {
-				g, gerr := offer.WaitForGrant(ctx, nil)
-				callerCh <- callerRes{grant: g, err: gerr}
+				br, gerr := offer.WaitForGrantWithSignaling(ctx, nil)
+				callerCh <- callerRes{boot: br, err: gerr}
 			}()
 
 			// Link is emitted only after `/v1/lend` wait is open (spec §3).
@@ -287,12 +287,10 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 				hostPriv    ed25519.PrivateKey
 				rolledBack  atomic.Bool
 				capturedReq lend.Request
-				hostGrant   *lend.Grant
-				hostAuth    tunnel.HostAuth
 			)
-			hostGrant, err = lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+			hostBoot, err := lend.RunProviderBootstrapWithSignaling(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
 				capturedReq = req
-				g, hPriv, hEph, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+				g, hPriv, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
 					Serial:  "PIXEL9PRO001",
 					LeaseID: "lease-lend-" + tc.name,
 					Fence:   11,
@@ -306,25 +304,12 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 					return lend.ProviderDecision{}, berr
 				}
 				hostPriv = hPriv
-				hostAuth = tunnel.HostAuth{
-					Ticket:      g.Ticket,
-					Route:       g.DataRouteID,
-					HostPriv:    hostPriv,
-					HostEphPriv: hEph,
-					CheckFence: func(leaseID string, fence uint64) error {
-						if leaseID != g.Ticket.LeaseID || fence != g.Ticket.Fence {
-							return envelope.New(envelope.CodeSuperseded, "fence mismatch")
-						}
-						return nil
-					},
-				}
 				return lend.ProviderDecision{
 					Grant:      g,
 					OnRollback: func() { rolledBack.Store(true) },
 				}, nil
 			})
-			_ = hostConn.Close()
-			_ = hostWS.CloseNow()
+			defer hostWS.CloseNow()
 			if err != nil {
 				t.Fatalf("RunProviderBootstrap: %v", err)
 			}
@@ -342,86 +327,23 @@ func TestBootstrapHappyPathAndBulkDataOverLoopbackBroker(t *testing.T) {
 			if capturedReq.RID != secret.RID || capturedReq.AdvisoryCommand != "adb shell getprop ro.product.model" {
 				t.Fatalf("provider captured unexpected request: %+v", capturedReq)
 			}
-			if cres.grant.DataRouteID == "" || cres.grant.DataRouteID == secret.RID {
-				t.Fatalf("expected fresh opaque data_route_id distinct from rid, got %q", cres.grant.DataRouteID)
+			if adbproto.Profile(cres.boot.Grant.Ticket.Capabilities.Profile) != tc.wantProfile {
+				t.Fatalf("expected profile %q, got %q", tc.wantProfile, cres.boot.Grant.Ticket.Capabilities.Profile)
 			}
-			if adbproto.Profile(cres.grant.Ticket.Capabilities.Profile) != tc.wantProfile {
-				t.Fatalf("expected profile %q, got %q", tc.wantProfile, cres.grant.Ticket.Capabilities.Profile)
-			}
-			if cres.grant.Ticket.CallerLabel != tunnel.UnverifiedRemoteCallerLabel || !cres.grant.Ticket.Diskless {
-				t.Fatalf("unexpected lend ticket identity: label=%q diskless=%v", cres.grant.Ticket.CallerLabel, cres.grant.Ticket.Diskless)
+			if cres.boot.Grant.Ticket.CallerLabel != tunnel.UnverifiedRemoteCallerLabel || !cres.boot.Grant.Ticket.Diskless {
+				t.Fatalf("unexpected lend ticket identity: label=%q diskless=%v", cres.boot.Grant.Ticket.CallerLabel, cres.boot.Grant.Ticket.Diskless)
 			}
 
-			// Now verify post-Accept bulk data flows on the fresh opaque `/v1/data` route
-			// via the existing tunnel package.
-			dialer, err := lend.NewLendDataDialer(brokerURL, cres.grant.DataRouteID, nil)
-			if err != nil {
-				t.Fatalf("NewLendDataDialer: %v", err)
+			// Both sides then give the lease a transport, here over its room,
+			// and bytes pass on a stream of it.
+			bp := &bootstrappedPair{sec: secret, callerBoot: cres.boot, hostBoot: hostBoot, hostPriv: hostPriv}
+			bp.leaseDL, bp.ctlDL = leaseDeadlines(cres.boot.Grant.Ticket, nil, nil)
+			c, h := negotiateBoth(t, ctx, bp, brokerURL, nil, nil)
+			mustBoth(t, c, h)
+			if c.Lease.Path() != tunnel.PathRelay || c.FallbackReason != tunnel.FallbackNoCandidates {
+				t.Fatalf("path %s (%s), want relay without a direct provider", c.Lease.Path(), c.FallbackReason)
 			}
-			muxCfg := tunnel.MuxConfig{DialData: dialer}
-
-			type hostTRes struct {
-				tr  tunnel.StreamTransport
-				err error
-			}
-			hostTCh := make(chan hostTRes, 1)
-			go func() {
-				tr, terr := tunnel.DialHostTransport(ctx, hostAuth, muxCfg)
-				hostTCh <- hostTRes{tr: tr, err: terr}
-			}()
-
-			callerTr, err := tunnel.DialCallerTransport(ctx, cres.grant.Ticket, tunnel.CallerAuth{Route: cres.grant.DataRouteID,
-				DisklessX25519Priv: secret.CallerDataPriv,
-				ExpectedHostPub:    cres.grant.HostPubKey,
-			}, muxCfg)
-			if err != nil {
-				t.Fatalf("DialCallerTransport: %v", err)
-			}
-			defer func() { _ = callerTr.Close() }()
-
-			htr := <-hostTCh
-			if htr.err != nil {
-				t.Fatalf("DialHostTransport: %v", htr.err)
-			}
-			defer func() { _ = htr.tr.Close() }()
-
-			// Round-trip bytes across an E2EE yamux stream over `/v1/data`.
-			wantMsg := []byte("hello-over-post-accept-lend-data-tunnel:" + hostGrant.Ticket.LeaseID)
-			echoErr := make(chan error, 1)
-			go func() {
-				st, aerr := htr.tr.AcceptStream(ctx)
-				if aerr != nil {
-					echoErr <- aerr
-					return
-				}
-				defer func() { _ = st.Close() }()
-				buf := make([]byte, len(wantMsg))
-				if _, rerr := io.ReadFull(st, buf); rerr != nil {
-					echoErr <- rerr
-					return
-				}
-				_, werr := st.Write(buf)
-				echoErr <- werr
-			}()
-
-			cStream, err := callerTr.OpenStream(ctx)
-			if err != nil {
-				t.Fatalf("OpenStream: %v", err)
-			}
-			defer func() { _ = cStream.Close() }()
-			if _, err := cStream.Write(wantMsg); err != nil {
-				t.Fatalf("Write stream: %v", err)
-			}
-			got := make([]byte, len(wantMsg))
-			if _, err := io.ReadFull(cStream, got); err != nil {
-				t.Fatalf("ReadFull stream: %v", err)
-			}
-			if !bytes.Equal(got, wantMsg) {
-				t.Fatalf("stream echo mismatch: got %q want %q", got, wantMsg)
-			}
-			if err := <-echoErr; err != nil {
-				t.Fatalf("host stream echo: %v", err)
-			}
+			echo(t, ctx, c.Lease, h.Lease, "hello-over-post-accept-lease:"+hostBoot.Grant.Ticket.LeaseID)
 		})
 	}
 }
@@ -1002,6 +924,57 @@ func TestGrantBindingSwappedRequestAndAlteredGrant(t *testing.T) {
 		}
 	})
 
+	// A lend/7 Grant named the broker route of the lease. The strict decoder
+	// refuses it, like any other field it does not know.
+	t.Run("grant_with_data_route_id_refused_and_no_accept_sent", func(t *testing.T) {
+		cPipe, sPipe := bufferedConnPair(t)
+		_, pPriv, err := secret.Invitation().RecipientKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliCfg, err := lend.ProviderClientTLSConfig(pPriv, secret.CallerPub, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(validGrant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := map[string]json.RawMessage{}
+		if err := json.Unmarshal(raw, &old); err != nil {
+			t.Fatal(err)
+		}
+		old["data_route_id"] = json.RawMessage(`"dr-0123456789abcdef"`)
+		peerCh := make(chan error, 1)
+		go func() {
+			cTLS := tls.Client(cPipe, cliCfg)
+			defer func() { _ = cTLS.Close() }()
+			if herr := cTLS.Handshake(); herr != nil {
+				peerCh <- herr
+				return
+			}
+			if _, rerr := readTestFrame(cTLS); rerr != nil {
+				peerCh <- rerr
+				return
+			}
+			if werr := writeTestFrame(cTLS, old); werr != nil {
+				peerCh <- werr
+				return
+			}
+			if raw, rerr := readTestFrame(cTLS); rerr == nil {
+				peerCh <- errors.New("unexpected Accept: " + string(raw))
+				return
+			}
+			peerCh <- nil
+		}()
+		if g, _, serr := offer.ServeBootstrapConn(context.Background(), sPipe); g != nil || serr == nil || offer.IsConsumed() {
+			t.Fatalf("a Grant with data_route_id: grant=%v err=%v consumed=%v", g, serr, offer.IsConsumed())
+		}
+		if perr := <-peerCh; perr != nil {
+			t.Fatal(perr)
+		}
+	})
+
 	// Mutate every committed field of Grant & Ticket (both unsigned and re-signed where relevant).
 	alterCases := []struct {
 		name   string
@@ -1009,8 +982,6 @@ func TestGrantBindingSwappedRequestAndAlteredGrant(t *testing.T) {
 	}{
 		{name: "rid", mutate: func(g *lend.Grant, _ ed25519.PrivateKey) { g.RID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }},
 		{name: "broker_id", mutate: func(g *lend.Grant, _ ed25519.PrivateKey) { g.BrokerID = "https://other.example.com/slot" }},
-		{name: "data_route_id_changed", mutate: func(g *lend.Grant, _ ed25519.PrivateKey) { g.DataRouteID = "dr-tampered-route" }},
-		{name: "data_route_id_equals_rid", mutate: func(g *lend.Grant, _ ed25519.PrivateKey) { g.DataRouteID = baseReq.RID }},
 		{name: "host_pub_swapped", mutate: func(g *lend.Grant, _ ed25519.PrivateKey) {
 			otherPub, otherPriv, _ := tunnel.GenerateEd25519Keypair()
 			g.HostPubKey = otherPub
@@ -1588,14 +1559,6 @@ func TestBrokerExactMatchZeroDialsAndRedirectRefusal(t *testing.T) {
 			_ = ws.CloseNow()
 			t.Fatalf("DialLendHost followed redirect")
 		}
-		dialer, err := lend.NewLendDataDialer(brokerURL, "dr-redirect-test", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ws, err := dialer(context.Background(), "ignored", "mux-0", "caller"); err == nil {
-			_ = ws.CloseNow()
-			t.Fatalf("NewLendDataDialer followed redirect")
-		}
 		if targetHits.Load() != 0 {
 			t.Fatalf("redirect target received %d requests; redirects must be disabled", targetHits.Load())
 		}
@@ -1605,16 +1568,16 @@ func TestBrokerExactMatchZeroDialsAndRedirectRefusal(t *testing.T) {
 type canaryObserver struct {
 	mu         sync.Mutex
 	lendFrames [][]byte
-	dataFrames [][]byte
+	roomFrames [][]byte
 }
 
-func (c *canaryObserver) OnDataFrame(leaseID, channel, direction string, raw []byte) ([]byte, bool) {
+func (c *canaryObserver) OnDataFrame(kind, channel, direction string, raw []byte) ([]byte, bool) {
 	cp := append([]byte(nil), raw...)
 	c.mu.Lock()
-	if leaseID == "lend" {
+	if kind == "lend" {
 		c.lendFrames = append(c.lendFrames, cp)
 	} else {
-		c.dataFrames = append(c.dataFrames, cp)
+		c.roomFrames = append(c.roomFrames, cp)
 	}
 	c.mu.Unlock()
 	return nil, false
@@ -1640,6 +1603,7 @@ func findSeedLeak(haystack []byte, seed []byte) (string, bool) {
 
 func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 	obs := &canaryObserver{}
+	const canaryText = "canary-check-of-the-lease-payload"
 
 	type httpRecord struct {
 		Method   string
@@ -1713,10 +1677,10 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	callerGrantCh := make(chan *lend.Grant, 1)
+	callerGrantCh := make(chan *lend.BootstrapResult, 1)
 	callerErrCh := make(chan error, 1)
 	go func() {
-		g, gerr := offer.WaitForGrant(ctx, nil)
+		g, gerr := offer.WaitForGrantWithSignaling(ctx, nil)
 		if gerr != nil {
 			callerErrCh <- gerr
 			return
@@ -1740,9 +1704,10 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 	}
 	hostConn := lend.WSToNetConn(ctx, hostWS)
 
-	var hostAuth tunnel.HostAuth
-	_, err = lend.RunProviderBootstrap(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
-		g, hPriv, hEph, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
+	defer hostWS.CloseNow()
+	bp := &bootstrappedPair{sec: secret}
+	bp.hostBoot, err = lend.RunProviderBootstrapWithSignaling(ctx, hostConn, inv, lend.ProviderBootstrapOptions{}, func(_ context.Context, req lend.Request) (lend.ProviderDecision, error) {
+		g, hPriv, _, berr := lend.BuildSignedGrant(req, lend.GrantSpec{
 			Serial:  "SER-CANARY",
 			LeaseID: "lease-canary-1",
 			Fence:   2,
@@ -1752,91 +1717,24 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 		if berr != nil {
 			return lend.ProviderDecision{}, berr
 		}
-		hostAuth = tunnel.HostAuth{
-			Ticket:      g.Ticket,
-			Route:       g.DataRouteID,
-			HostPriv:    hPriv,
-			HostEphPriv: hEph,
-			CheckFence:  func(string, uint64) error { return nil },
-		}
+		bp.hostPriv = hPriv
 		return lend.ProviderDecision{Grant: g}, nil
 	})
-	_ = hostConn.Close()
-	_ = hostWS.CloseNow()
 	if err != nil {
 		t.Fatalf("RunProviderBootstrap: %v", err)
 	}
 
-	var grant *lend.Grant
 	select {
 	case err := <-callerErrCh:
 		t.Fatalf("WaitForGrant: %v", err)
-	case grant = <-callerGrantCh:
+	case bp.callerBoot = <-callerGrantCh:
 	}
 
-	// Run post-Accept data tunnel so `/v1/data` traffic is also captured by the canary.
-	dialer, err := lend.NewLendDataDialer(brokerURL, grant.DataRouteID, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	muxCfg := tunnel.MuxConfig{DialData: dialer}
-	hostTrCh := make(chan tunnel.StreamTransport, 1)
-	hostErrCh := make(chan error, 1)
-	go func() {
-		tr, terr := tunnel.DialHostTransport(ctx, hostAuth, muxCfg)
-		if terr != nil {
-			hostErrCh <- terr
-			return
-		}
-		hostTrCh <- tr
-	}()
-	callerTr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
-		DisklessX25519Priv: secret.CallerDataPriv,
-		ExpectedHostPub:    grant.HostPubKey,
-	}, muxCfg)
-	if err != nil {
-		t.Fatalf("DialCallerTransport: %v", err)
-	}
-	defer func() { _ = callerTr.Close() }()
-	var hostTr tunnel.StreamTransport
-	select {
-	case err := <-hostErrCh:
-		t.Fatalf("DialHostTransport: %v", err)
-	case hostTr = <-hostTrCh:
-	}
-	defer func() { _ = hostTr.Close() }()
-
-	doneEcho := make(chan error, 1)
-	go func() {
-		st, aerr := hostTr.AcceptStream(ctx)
-		if aerr != nil {
-			doneEcho <- aerr
-			return
-		}
-		defer func() { _ = st.Close() }()
-		buf := make([]byte, 12)
-		if _, rerr := io.ReadFull(st, buf); rerr != nil {
-			doneEcho <- rerr
-			return
-		}
-		_, werr := st.Write(buf)
-		doneEcho <- werr
-	}()
-	st, err := callerTr.OpenStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.Write([]byte("canary-check")); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, 12)
-	if _, err := io.ReadFull(st, got); err != nil {
-		t.Fatal(err)
-	}
-	_ = st.Close()
-	if err := <-doneEcho; err != nil {
-		t.Fatal(err)
-	}
+	// The lease runs over its room, so that its traffic is captured as well.
+	bp.leaseDL, bp.ctlDL = leaseDeadlines(bp.hostBoot.Grant.Ticket, nil, nil)
+	c, h := negotiateBoth(t, ctx, bp, brokerURL, nil, nil)
+	mustBoth(t, c, h)
+	echo(t, ctx, c.Lease, h.Lease, canaryText)
 
 	// Inspect every HTTP request and every relayed WebSocket frame.
 	httpMu.Lock()
@@ -1844,19 +1742,29 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 	httpMu.Unlock()
 	obs.mu.Lock()
 	lendFrames := append([][]byte(nil), obs.lendFrames...)
-	dataFrames := append([][]byte(nil), obs.dataFrames...)
+	roomFrames := append([][]byte(nil), obs.roomFrames...)
 	obs.mu.Unlock()
 
-	if len(reqs) < 5 {
-		t.Fatalf("expected >=5 captured broker HTTP requests (/open, 2x /v1/lend, 2x /v1/data), got %d", len(reqs))
+	if len(reqs) < 9 {
+		t.Fatalf("expected >=9 captured broker HTTP requests (/open, 2x /v1/lend, 6x /v1/room), got %d", len(reqs))
 	}
 	if len(lendFrames) == 0 {
 		t.Fatalf("canary observer captured zero /v1/lend frames")
 	}
-	if len(dataFrames) == 0 {
-		t.Fatalf("canary observer captured zero /v1/data frames")
+	if len(roomFrames) == 0 {
+		t.Fatalf("canary observer captured zero /v1/room frames")
 	}
 
+	// Nor does the broker see the lease secret or what the lease carries.
+	leaked := func(where string, b []byte) {
+		t.Helper()
+		if enc, ok := findSeedLeak(b, bp.hostBoot.Secret); ok {
+			t.Fatalf("CRITICAL: the lease secret (%s) reached the broker in %s", enc, where)
+		}
+		if bytes.Contains(b, []byte(canaryText)) {
+			t.Fatalf("the lease's payload reached the broker in %s", where)
+		}
+	}
 	for _, r := range reqs {
 		var flat bytes.Buffer
 		flat.WriteString(r.Method + " " + r.RawURL + "\n")
@@ -1869,19 +1777,21 @@ func TestRelayCanaryInviteSeedNeverReachesBroker(t *testing.T) {
 		if enc, leaked := findSeedLeak(flat.Bytes(), secret.InviteSeed); leaked {
 			t.Fatalf("CRITICAL: invite seed I (%s) reached broker in HTTP request %s %s", enc, r.Method, r.RawURL)
 		}
-		if strings.Contains(r.RawURL, "/v1/data") && strings.Contains(r.RawURL, secret.RID) {
-			t.Fatalf("/v1/data URL must use opaque data_route_id, not rid: %s", r.RawURL)
+		if strings.Contains(r.RawURL, "/v1/room") && strings.Contains(r.RawURL, secret.RID) {
+			t.Fatalf("a /v1/room URL names the rid: %s", r.RawURL)
 		}
+		leaked(r.Method+" "+r.RawURL, flat.Bytes())
 	}
 	for i, f := range lendFrames {
 		if enc, leaked := findSeedLeak(f, secret.InviteSeed); leaked {
 			t.Fatalf("CRITICAL: invite seed I (%s) appeared in /v1/lend frame #%d", enc, i)
 		}
 	}
-	for i, f := range dataFrames {
+	for i, f := range roomFrames {
 		if enc, leaked := findSeedLeak(f, secret.InviteSeed); leaked {
-			t.Fatalf("CRITICAL: invite seed I (%s) appeared in /v1/data frame #%d", enc, i)
+			t.Fatalf("CRITICAL: invite seed I (%s) appeared in /v1/room frame #%d", enc, i)
 		}
+		leaked("a /v1/room frame", f)
 	}
 }
 
@@ -2074,7 +1984,7 @@ func TestS3_1_UnsentAcceptWriteFailurePreservesRIDAndSingleAccept(t *testing.T) 
 			t.Fatalf("expected partial TLS record write error, got grant=%v err=%v", g1, err1)
 		}
 		if term1 || offer.IsConsumed() {
-			t.Fatalf("incomplete TLS record (4 bytes, no AEAD tag) must NOT consume rid (term=%v consumed=%v)", term1, offer.IsConsumed())
+			t.Fatalf("incomplete TLS record (4 bytes, no AEAD tag) must NOT consume rid (term=%v consumed=%v): %v", term1, offer.IsConsumed(), err1)
 		}
 		if perr := <-provErr1; perr == nil || !rolledBack1.Load() {
 			t.Fatalf("provider must fail to authenticate truncated TLS Accept and roll back (err=%v rolledBack=%v)", perr, rolledBack1.Load())
@@ -2241,6 +2151,11 @@ func TestS3_1_UnsentAcceptWriteFailurePreservesRIDAndSingleAccept(t *testing.T) 
 			t.Fatalf("provider 1 must roll back on WS Accept drop (err=%v rolledBack=%v)", perr, rolledBack1.Load())
 		}
 
+		// The broker may see attempt 1 leave a moment after both sides did.
+		occupied := func(err error) bool {
+			return err != nil && envelope.As(err).Code == envelope.CodeLendRouteOccupied
+		}
+
 		// Attempt 2: re-enter via WaitForGrant over the same broker with same rid -> succeeds!
 		waitingCh := make(chan struct{}, 2)
 		offer.OnWaiting = func() {
@@ -2255,8 +2170,17 @@ func TestS3_1_UnsentAcceptWriteFailurePreservesRIDAndSingleAccept(t *testing.T) 
 		}
 		waitCh := make(chan waitRes, 1)
 		go func() {
-			g, werr := offer.WaitForGrant(ctx, nil)
-			waitCh <- waitRes{g: g, err: werr}
+			// This wait's first dial fails fast on a route the broker has not
+			// yet seen attempt 1 leave.
+			for {
+				g, werr := offer.WaitForGrant(ctx, nil)
+				if occupied(werr) && ctx.Err() == nil {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
+				waitCh <- waitRes{g: g, err: werr}
+				return
+			}
 		}()
 		select {
 		case <-waitingCh:
@@ -2264,6 +2188,10 @@ func TestS3_1_UnsentAcceptWriteFailurePreservesRIDAndSingleAccept(t *testing.T) 
 			t.Fatalf("timed out waiting for caller re-entry on /v1/lend")
 		}
 		hostWS2, err := lend.DialLendHost(ctx, inv, []string{lbBrokerURL}, time.Now(), nil)
+		for occupied(err) && ctx.Err() == nil {
+			time.Sleep(10 * time.Millisecond)
+			hostWS2, err = lend.DialLendHost(ctx, inv, []string{lbBrokerURL}, time.Now(), nil)
+		}
 		if err != nil {
 			t.Fatalf("DialLendHost 2: %v", err)
 		}
@@ -2722,7 +2650,6 @@ func TestS3_3_RejectLowOrderX25519KeysBeforePickerAndAccept(t *testing.T) {
 				LeaseID:          g.Ticket.LeaseID,
 				Fence:            g.Ticket.Fence,
 				ExpiresAtUnix:    g.Ticket.ExpiresAtUnix,
-				DataRouteID:      g.DataRouteID,
 			}); derr == nil {
 				g.Ticket.GrantDigest = digest
 			}

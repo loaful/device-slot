@@ -35,6 +35,11 @@ async function probe(port: number, path: string, headers: Record<string, string>
   return out;
 }
 
+async function probeRoom(port: number): ReturnType<typeof probe> {
+  const k = await newRoomKeys();
+  return probe(port, `/slot${joinPath(k, "caller", "bulk")}`, joinHeaders(k, "caller"));
+}
+
 describe("WebSocket compression on the production runtime", () => {
   it("declares no_web_socket_compression in wrangler.toml", () => {
     expect(compatFlags).toContain("no_web_socket_compression");
@@ -42,18 +47,13 @@ describe("WebSocket compression on the production runtime", () => {
 
   it("never negotiates permessage-deflate with the tracked flags, even when offered", async () => {
     const port = await serve(compatFlags);
-    const dataProbe = await probe(port, "/slot/v1/data?lease_id=sl-nocomp&channel=c0&role=caller");
-    expect(dataProbe.extensions).toBeUndefined();
     const lendProbe = await probe(port, "/slot/v1/lend?id=00000000000000000000000000000001&role=caller");
     expect(lendProbe.extensions).toBeUndefined();
-    const k = await newRoomKeys();
-    const roomProbe = await probe(port, `/slot${joinPath(k, "caller", "bulk")}`, joinHeaders(k, "caller"));
-    expect(roomProbe.extensions).toBeUndefined();
+    expect((await probeRoom(port)).extensions).toBeUndefined();
   });
 
   it("would negotiate it without the flag (the probe can see a negotiation)", async () => {
     const port = await serve(compatFlags.filter((f) => f !== "no_web_socket_compression"));
-    const dataProbe = await probe(port, "/slot/v1/data?lease_id=sl-comp&channel=c0&role=caller");
-    expect(dataProbe.extensions).toMatch(/^permessage-deflate/);
+    expect((await probeRoom(port)).extensions).toMatch(/^permessage-deflate/);
   });
 });

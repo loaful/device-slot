@@ -149,17 +149,11 @@ type ServeSpec struct {
 	// Gate is the lease's delivery gate: the driver registers its sinks on
 	// it and takes a writer permit for every device operation. The access
 	// barrier runs in internal/session, never in the driver.
-	Gate          *session.Gate
-	RequireCommit bool
+	Gate *session.Gate
 	// Ticket is the signed grant (no keys).
-	Ticket *tunnel.Ticket
-	// RelayScreen attaches relay screen video lanes without exposing the
-	// Host's keys or the broker dialer; nil on a lease with no relay.
-	RelayScreen          *tunnel.RelayScreenAttacher
-	RelayScreenMaxFrames uint64
-	RelayScreenMaxBytes  uint64
-	StateDir             string
-	Now                  func() time.Time
+	Ticket   *tunnel.Ticket
+	StateDir string
+	Now      func() time.Time
 	// ScreenHandler, when non-nil, replaces the driver's screen service
 	// (tests).
 	ScreenHandler tunnel.ScreenHostHandler

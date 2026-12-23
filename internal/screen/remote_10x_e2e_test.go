@@ -2,15 +2,12 @@ package screen_test
 
 import (
 	"context"
-	"net/http/httptest"
 	"os"
 	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/loaful/device-slot/internal/broker"
-	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -145,7 +142,7 @@ func TestRemoteSessionDeviceFeaturesCachedAndRevokeSafe(t *testing.T) {
 	}
 
 	// 3. View-rights sessions continue failing closed on every call (errors never cached).
-	viewPair := startScreenLendPair(t, lend.RightsView, lend.TransportRelay, nil, 0, 0, tunnel.ScreenOpenRequest{}, nil)
+	viewPair := startScreenPair(t, pairOpts{routes: relayOnly, rights: tunnel.LendRightsView})
 	for i := 0; i < 2; i++ {
 		if _, err := viewPair.remoteSess.DeviceFeatures(ctx); err == nil {
 			t.Fatalf("view rights call %d unexpectedly allowed DeviceFeatures", i)
@@ -154,7 +151,7 @@ func TestRemoteSessionDeviceFeaturesCachedAndRevokeSafe(t *testing.T) {
 
 	// 4. After host revocation / close, cached DeviceFeatures fails closed.
 	_ = pair.hostSess.Close()
-	_ = pair.hostTr.Close()
+	_ = pair.host.Close()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		_, err := pair.remoteSess.DeviceFeatures(ctx)
@@ -179,22 +176,7 @@ func TestCombined10xRemoteCallerUIBenchmark(t *testing.T) {
 		runs   = 5
 	)
 	up := screen.StartFakeUpstreamForTest(t, "USB-BENCH-500MS")
-	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(bs.Handler())
-	t.Cleanup(func() {
-		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = bs.Close(cctx)
-		cc()
-		ts.CloseClientConnections()
-		ts.Close()
-	})
-	relay := startCountingWSRelay(t, ts.URL+"/slot", oneWay, 0)
-	pair := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, func(_ tunnel.DataChannelDialer) tunnel.DataChannelDialer {
-		return relay.dialer("bench-500ms-route")
-	})
+	pair := startDelayedRelayPair(t, oneWay, up)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()

@@ -22,6 +22,12 @@ const (
 	retireAfter = time.Second
 )
 
+// blindLimit is how many bytes go into a room socket before anything was heard
+// on it: a window of the small classes, so that a first picture need not wait.
+// They are lost when the peer is not there; more would only fill the buffers
+// on the way, and the peer would wait for them when it comes.
+var blindLimit = [Classes]int{Interactive: 192 << 10, Picture: 192 << 10, Bulk: 64 << 10}
+
 // Config wires a Selector. The callbacks run under its lock: they return at
 // once and never call back into it.
 type Config struct {
@@ -31,9 +37,8 @@ type Config struct {
 	// Now is a monotonic clock.
 	Now func() time.Duration
 	// Dial starts dialing this side's room socket for c. The outcome comes
-	// back, with n, through RoomOpened or RoomFailed; cancel closes every
-	// attempt the dial started.
-	Dial func(c Class, n uint64) (cancel func())
+	// back, with n, through RoomOpened or RoomFailed.
+	Dial func(c Class, n uint64) Dialing
 	// PathChanged tells the QUIC connection of c that its path changed;
 	// window > 0 means the new one controls congestion itself.
 	PathChanged func(c Class, window int64)
@@ -46,6 +51,16 @@ type Config struct {
 	Changed func(Status)
 	// Observe receives internal events (tests and measurements).
 	Observe func(Event)
+}
+
+// Dialing is a dial under way.
+type Dialing struct {
+	// Cancel closes every attempt the dial started.
+	Cancel func()
+	// Asked says that the broker may have got the request by now: it gives the
+	// new socket the seat and closes the one that had it, whatever becomes of
+	// the dial. nil: never.
+	Asked func() bool
 }
 
 // Event is one internal decision.
@@ -74,12 +89,14 @@ type lane struct {
 	bytes   int
 	firstAt time.Duration // when the oldest queued packet came
 	signals [][]byte
+	writing int // messages a room socket is just taking
+	blind   int // bytes written to the socket before anything was heard on it
 
 	asksAt time.Duration // first packet that is owed an acknowledgement since one was received, or since it last started over
 	nudged int           // nudges since the last packet received
 
-	cancel  func() // of the dial under way
-	dial    uint64 // its number
+	dialing *Dialing // the dial under way
+	dial    uint64   // its number
 	retryAt time.Duration
 }
 
@@ -123,6 +140,7 @@ type Selector struct {
 	started, met         bool
 	startedAt            time.Duration
 	quietSince           time.Duration // start of the current silence
+	stepped              time.Duration // when the last step ran
 }
 
 const viaNone = -1
@@ -239,12 +257,12 @@ func (s *Selector) UseRoom() {
 func (s *Selector) RoomOpened(c Class, n uint64, l Link) bool {
 	s.mu.Lock()
 	ln := &s.lanes[c]
-	if s.closed || ln.cancel == nil || ln.dial != n {
+	if s.closed || ln.dialing == nil || ln.dial != n {
 		s.mu.Unlock()
 		return false
 	}
 	now := s.cfg.Now()
-	ln.cancel = nil
+	ln.dialing = nil
 	p := &s.probes[laneSlot(c)]
 	old := p.link
 	if old != nil {
@@ -257,7 +275,7 @@ func (s *Selector) RoomOpened(c Class, n uint64, l Link) bool {
 	if c == Interactive {
 		p.fresh = now
 	}
-	ln.retryAt = now + freshDial
+	ln.retryAt, ln.blind = never, 0
 	s.say = true
 	s.observe(now, "opened", p.slot, false)
 	s.reset(p.slot)
@@ -271,10 +289,10 @@ func (s *Selector) RoomFailed(c Class, n uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ln := &s.lanes[c]
-	if s.closed || ln.cancel == nil || ln.dial != n {
+	if s.closed || ln.dialing == nil || ln.dial != n {
 		return
 	}
-	ln.cancel = nil
+	ln.dialing = nil
 	ln.retryAt = s.cfg.Now() + redialAfter
 }
 
@@ -390,9 +408,9 @@ func (s *Selector) Close() {
 	}
 	for c := range s.lanes {
 		s.clearLane(Class(c))
-		if cancel := s.lanes[c].cancel; cancel != nil {
-			s.lanes[c].cancel = nil
-			cancel()
+		if d := s.lanes[c].dialing; d != nil {
+			s.lanes[c].dialing = nil
+			d.Cancel()
 		}
 	}
 	s.moved.Broadcast()
@@ -421,6 +439,12 @@ func (s *Selector) clearLane(c Class) {
 
 // step is the whole decision, run after every event and tick.
 func (s *Selector) step(now time.Duration) {
+	if gap := now - s.stepped; gap > lapse {
+		for i := range s.probes {
+			s.probes[i].lapsed(gap, now)
+		}
+	}
+	s.stepped = now
 	for l, until := range s.retired {
 		if now >= until {
 			delete(s.retired, l)
@@ -779,7 +803,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 			continue
 		}
 		silent := p.link != nil && p.silent(now)
-		if silent && !p.answered && now < ln.retryAt {
+		if silent && !p.answered && now-p.opened < freshDial {
 			silent = false // just opened; the peer may not be there yet
 		}
 		if wanted && silent && p.suspect == never {
@@ -789,16 +813,17 @@ func (s *Selector) dialRoom(now time.Duration) {
 		}
 		dead := p.link == nil || p.moved != never || p.suspect != never
 		switch {
-		case wanted && dead && ln.cancel == nil && now >= ln.retryAt:
+		case wanted && dead && ln.dialing == nil && now >= ln.retryAt:
 			s.observe(now, "dial", p.slot, false)
 			s.dials++
 			ln.dial = s.dials
-			ln.cancel = s.cfg.Dial(c, ln.dial)
-		case ln.cancel != nil && (!wanted || !dead):
+			d := s.cfg.Dial(c, ln.dial)
+			ln.dialing = &d
+		case ln.dialing != nil && (!wanted || !dead && (ln.dialing.Asked == nil || !ln.dialing.Asked())):
 			s.observe(now, "dial_given_up", p.slot, false)
-			cancel := ln.cancel
-			ln.cancel, ln.retryAt = nil, never
-			cancel()
+			d := ln.dialing
+			ln.dialing, ln.retryAt = nil, never
+			d.Cancel()
 		}
 		if !wanted && p.link != nil && peerLeft {
 			s.observe(now, "room_left", p.slot, false)
@@ -842,7 +867,10 @@ func (s *Selector) statement(p *probe, now time.Duration) ping {
 	}
 	for i := range s.probes {
 		q := &s.probes[i]
-		st.ages[i] = uint16(min(q.silence(now)/time.Millisecond, 60000))
+		st.ages[i] = uint16(min(q.silence(now)/time.Millisecond, ageSuspect))
+		if q.silence(now) > q.limit() {
+			st.ages[i] = ageSuspect // whatever the peer's own limit is
+		}
 		st.joins[i] = q.join
 		if i < udpKinds {
 			st.loss[i] = lossUnknown
@@ -1000,6 +1028,9 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 		p.kick = false
 		return s.pingFrame(p, now)
 	}
+	if p.heard < p.opened && ln.blind >= blindLimit[c] {
+		return nil // the peer may not be there
+	}
 	if len(ln.queue) == 0 || c == Bulk && ln.bytes < bulkBatch && now-ln.firstAt < bulkLinger {
 		return nil
 	}
@@ -1016,6 +1047,7 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 	}
 	ln.queue = ln.queue[n:]
 	ln.firstAt = now
+	ln.blind += len(b)
 	s.cfg.Keys.putHeader(b, p.slot, s.head(p, typeData, c, now))
 	p.wrote(now, false)
 	s.moved.Broadcast()
@@ -1029,6 +1061,7 @@ func (s *Selector) RunRoom(c Class, l Link) {
 		var b []byte
 		for !s.closed && s.probes[laneSlot(c)].link == l {
 			if b = s.message(c, s.cfg.Now()); b != nil {
+				s.lanes[c].writing++
 				break
 			}
 			s.moved.Wait()
@@ -1037,10 +1070,33 @@ func (s *Selector) RunRoom(c Class, l Link) {
 		if b == nil {
 			return
 		}
-		if err := l.Send(b); err != nil {
+		err := l.Send(b)
+		s.mu.Lock()
+		s.lanes[c].writing--
+		s.moved.Broadcast()
+		s.mu.Unlock()
+		if err != nil {
 			s.RoomClosed(c, l)
 			return
 		}
+	}
+}
+
+// Flush waits at most limit until the room socket of c has taken everything
+// that was sent on it.
+func (s *Selector) Flush(c Class, limit time.Duration) {
+	var over bool
+	defer time.AfterFunc(limit, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		over = true
+		s.moved.Broadcast()
+	}).Stop()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ln := &s.lanes[c]
+	for !over && !s.closed && s.probes[laneSlot(c)].link != nil && (len(ln.queue) > 0 || ln.writing > 0) {
+		s.moved.Wait()
 	}
 }
 

@@ -20,40 +20,7 @@ type GuardedRaw interface {
 	SetDeadline(time.Time) error
 }
 
-// ScreenConn is one screen lane direction as the screen bridge uses it: an
-// EncryptedConn on relay, a FenceGuard on direct QUIC.
-// InputActivityNoter is a screen input conn whose carrier paces bulk
-// traffic while screen input is active (direct QUIC, spec §12).
-type InputActivityNoter interface {
-	NoteInputActivity()
-}
-
-// NoteInputActivity tells c's carrier that a screen input record was just
-// sent or received on it (a no-op for carriers that do not pace bulk).
-// Credits, echoes and stream control never count as input.
-func NoteInputActivity(c ScreenConn) {
-	if n, ok := c.(InputActivityNoter); ok {
-		n.NoteInputActivity()
-	}
-}
-
-type ScreenConn interface {
-	io.ReadWriteCloser
-	TxBytes() uint64
-	RxBytes() uint64
-	TxFrames() uint64
-	RxFrames() uint64
-	RxWireBytes() uint64
-	// WireCostForPayload is the frame count and wire bytes Write(payload)
-	// emits, for relay budgets.
-	WireCostForPayload(payloadLen int) (frames, wireBytes uint64)
-}
-
-var (
-	_ ScreenConn = (*EncryptedConn)(nil)
-	_ ScreenConn = (*FenceGuard)(nil)
-	_ Stream     = (*FenceGuard)(nil)
-)
+var _ Stream = (*FenceGuard)(nil)
 
 // FenceGuard is the zero-crypto gate on every stream of the single-layer
 // QUIC carrier (v0.9.0 spec §5, §6.2). It checks the lease deadline and the
@@ -74,8 +41,7 @@ type FenceGuard struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	txBytes, rxBytes   atomic.Uint64
-	txFrames, rxFrames atomic.Uint64
+	txBytes, rxBytes atomic.Uint64
 }
 
 // FenceGuardConfig names the generation a FenceGuard enforces.
@@ -130,7 +96,6 @@ func (g *FenceGuard) Read(p []byte) (int, error) {
 	}
 	if n > 0 {
 		g.rxBytes.Add(uint64(n))
-		g.rxFrames.Add(1)
 	}
 	return n, err
 }
@@ -148,7 +113,6 @@ func (g *FenceGuard) Write(p []byte) (int, error) {
 	n, err := g.raw.Write(p)
 	if n > 0 {
 		g.txBytes.Add(uint64(n))
-		g.txFrames.Add(1)
 	}
 	return n, err
 }
@@ -173,50 +137,24 @@ func (g *FenceGuard) Close() error {
 	return g.closeErr
 }
 
-func (g *FenceGuard) TxBytes() uint64     { return g.txBytes.Load() }
-func (g *FenceGuard) RxBytes() uint64     { return g.rxBytes.Load() }
-func (g *FenceGuard) TxFrames() uint64    { return g.txFrames.Load() }
-func (g *FenceGuard) RxFrames() uint64    { return g.rxFrames.Load() }
-func (g *FenceGuard) RxWireBytes() uint64 { return g.rxBytes.Load() }
-
-// WireCostForPayload counts one write of payloadLen bytes.
-func (g *FenceGuard) WireCostForPayload(payloadLen int) (frames, wireBytes uint64) {
-	return 1, uint64(payloadLen)
-}
-
-// LeaseID and Fence name the generation the guard enforces.
-func (g *FenceGuard) LeaseID() string { return g.leaseID }
-func (g *FenceGuard) Fence() uint64   { return g.fence }
+// TxBytes and RxBytes count the payload the guard passed.
+func (g *FenceGuard) TxBytes() uint64 { return g.txBytes.Load() }
+func (g *FenceGuard) RxBytes() uint64 { return g.rxBytes.Load() }
 
 // frameLaneHeader is the length prefix of a FramedLane record.
 const frameLaneHeader = 4
 
-// FramedLane is a RecordLane over a FenceGuard: u32 big-endian length then
-// payload, ordered and authenticated by the carrier's TLS. Every byte of a
-// record passes the guard, so a record is delivered only when the checks
-// after its last read pass.
+// FramedLane carries records on a guarded stream: a big-endian length, then the
+// payload. Every byte passes the guard, so a record is delivered only when the
+// checks after its last read pass.
 type FramedLane struct {
-	g *FenceGuard
-
+	g    *FenceGuard
 	rxMu sync.Mutex
 	txMu sync.Mutex
-
-	hookMu   sync.RWMutex
-	onTX     func(counter uint64)
-	onAuthRX func(counter uint64, payloadLen int)
-
-	txCounter, rxCounter uint64
-	txFrames, rxFrames   atomic.Uint64
-	txBytes, rxBytes     atomic.Uint64
 }
-
-var _ RecordLane = (*FramedLane)(nil)
 
 // NewFramedLane frames records on g.
 func NewFramedLane(g *FenceGuard) *FramedLane { return &FramedLane{g: g} }
-
-// Guard returns the lane's FenceGuard.
-func (l *FramedLane) Guard() *FenceGuard { return l.g }
 
 // WriteRecord writes one record.
 func (l *FramedLane) WriteRecord(payload []byte) error {
@@ -228,20 +166,8 @@ func (l *FramedLane) WriteRecord(payload []byte) error {
 	buf := make([]byte, frameLaneHeader+len(payload))
 	binary.BigEndian.PutUint32(buf, uint32(len(payload)))
 	copy(buf[frameLaneHeader:], payload)
-	l.txCounter++
-	counter := l.txCounter
-	l.hookMu.RLock()
-	onTX := l.onTX
-	l.hookMu.RUnlock()
-	if onTX != nil {
-		onTX(counter)
-	}
-	if _, err := l.g.Write(buf); err != nil {
-		return err
-	}
-	l.txFrames.Add(1)
-	l.txBytes.Add(uint64(len(payload)))
-	return nil
+	_, err := l.g.Write(buf)
+	return err
 }
 
 // ReadRecord reads one record of at most maxBytes (<= 0: the frame cap).
@@ -273,30 +199,8 @@ func (l *FramedLane) ReadRecord(maxBytes int) ([]byte, error) {
 		}
 		return nil, err
 	}
-	l.rxCounter++
-	l.rxFrames.Add(1)
-	l.rxBytes.Add(uint64(n))
-	l.hookMu.RLock()
-	onAuthRX := l.onAuthRX
-	l.hookMu.RUnlock()
-	if onAuthRX != nil {
-		onAuthRX(l.rxCounter, n)
-	}
 	return out, nil
 }
 
 // Close closes the lane's stream.
 func (l *FramedLane) Close() error { return l.g.Close() }
-
-// SetHooks reports each sent and each received record.
-func (l *FramedLane) SetHooks(onTX func(counter uint64), onAuthRX func(counter uint64, payloadLen int)) {
-	l.hookMu.Lock()
-	l.onTX, l.onAuthRX = onTX, onAuthRX
-	l.hookMu.Unlock()
-}
-
-func (l *FramedLane) TxBytes() uint64  { return l.txBytes.Load() }
-func (l *FramedLane) RxBytes() uint64  { return l.rxBytes.Load() }
-func (l *FramedLane) TxFrames() uint64 { return l.txFrames.Load() }
-func (l *FramedLane) RxFrames() uint64 { return l.rxFrames.Load() }
-func (l *FramedLane) WSCloseCode() int { return 0 }

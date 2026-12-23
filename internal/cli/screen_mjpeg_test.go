@@ -211,27 +211,33 @@ func TestScreenShotMJPEGPureGoAndCodecMismatch(t *testing.T) {
 	}
 }
 
-type cliPipeScreenConn struct {
-	net.Conn
-}
+// pipeScreenStream is a lane's control stream in memory.
+type pipeScreenStream struct{ net.Conn }
 
-func (c *cliPipeScreenConn) WireCostForPayload(n int) (uint64, uint64) { return 1, uint64(n) }
-func (c *cliPipeScreenConn) TxBytes() uint64                           { return 0 }
-func (c *cliPipeScreenConn) RxBytes() uint64                           { return 0 }
-func (c *cliPipeScreenConn) TxFrames() uint64                          { return 0 }
-func (c *cliPipeScreenConn) RxFrames() uint64                          { return 0 }
-func (c *cliPipeScreenConn) RxWireBytes() uint64                       { return 0 }
+func (s pipeScreenStream) CloseWrite() error { return s.Close() }
+
+// idleScreenLink is the network of a lane without a picture.
+type idleScreenLink struct{}
+
+func (idleScreenLink) OpenGroup(ctx context.Context) (tunnel.Group, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (l idleScreenLink) AcceptGroup(ctx context.Context) (tunnel.Group, error) {
+	return l.OpenGroup(ctx)
+}
+func (idleScreenLink) Path() tunnel.PathKind { return tunnel.PathDirectLAN }
+func (idleScreenLink) RTT() time.Duration    { return 0 }
+func (idleScreenLink) HoldPicture(func())    {}
+func (idleScreenLink) Busy() func()          { return func() {} }
 
 type gatedRemoteScreenSession struct {
-	done    chan struct{}
-	openCh  chan struct{}
-	hostVid net.Conn
-	hostIn  net.Conn
-	lane    *tunnel.ScreenLane
+	done   chan struct{}
+	openCh chan struct{}
+	lane   *tunnel.ScreenLane
 }
 
 func (g *gatedRemoteScreenSession) Done() <-chan struct{} { return g.done }
-func (g *gatedRemoteScreenSession) MarkScreenBudgetHit()  {}
 func (g *gatedRemoteScreenSession) OpenScreen(ctx context.Context, _ tunnel.ScreenOpenRequest) (*tunnel.ScreenLane, error) {
 	select {
 	case <-g.openCh:
@@ -248,27 +254,15 @@ func (g *gatedRemoteScreenSession) OpenScreen(ctx context.Context, _ tunnel.Scre
 // skips pre-Hello RecordStatus cleanly). Also verifies S2-6 proxy fail-closed on
 // a retrograde midstream Hello.
 func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T) {
-	hv, cv := net.Pipe()
-	hi, ci := net.Pipe()
+	host, caller := net.Pipe()
 	t.Cleanup(func() {
-		_ = hv.Close()
-		_ = cv.Close()
-		_ = hi.Close()
-		_ = ci.Close()
+		_ = host.Close()
+		_ = caller.Close()
 	})
 	sess := &gatedRemoteScreenSession{
-		done:    make(chan struct{}),
-		openCh:  make(chan struct{}),
-		hostVid: hv,
-		hostIn:  hi,
-		lane: &tunnel.ScreenLane{
-			Video:  &cliPipeScreenConn{Conn: cv},
-			Input:  &cliPipeScreenConn{Conn: ci},
-			Mode:   tunnel.ScreenModeDirect,
-			Path:   tunnel.PathDirectLAN,
-			Gen:    1,
-			Rights: string(screen.RightsInteract),
-		},
+		done:   make(chan struct{}),
+		openCh: make(chan struct{}),
+		lane:   &tunnel.ScreenLane{Control: pipeScreenStream{caller}, Link: idleScreenLink{}, Rights: string(screen.RightsInteract)},
 	}
 
 	sockDir, err := os.MkdirTemp("/tmp", "ds-s27-")
@@ -377,7 +371,7 @@ func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T)
 	// 6. Unblock OpenScreen and emit initial remote RecordHello (epoch=2, stream_gen="1").
 	close(sess.openCh)
 	go func() {
-		_ = screen.WriteJSONRecord(hv, screen.RecordHello, screen.HelloMessage{
+		_ = screen.WriteJSONRecord(host, screen.RecordHello, screen.HelloMessage{
 			Protocol:   screen.WireProtocol,
 			Rights:     screen.RightsInteract,
 			Codec:      screen.CodecMJPEG,
@@ -406,9 +400,7 @@ func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T)
 	// 7. S2-6 proxy witness: subscribe to stream (like the real browser), then
 	// emit a retrograde midstream Hello (epoch 2 -> 1); proxy MUST fail closed
 	// with RecordEnd{code: capability_unsupported}!
-	go func() {
-		_, _ = screen.ReadRawRecord(hi) // accept forwarded stream control on host input pipe
-	}()
+	go func() { _, _ = io.Copy(io.Discard, host) }() // what the proxy sends on
 	streamBody, _ := json.Marshal(screen.ControlMessage{Op: "stream", StreamGen: h.StreamGen})
 	streamMsg := make([]byte, 5+len(streamBody))
 	binary.BigEndian.PutUint32(streamMsg[:4], uint32(1+len(streamBody)))
@@ -419,7 +411,7 @@ func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T)
 	}
 	time.Sleep(25 * time.Millisecond)
 	go func() {
-		_ = screen.WriteJSONRecord(hv, screen.RecordHello, screen.HelloMessage{
+		_ = screen.WriteJSONRecord(host, screen.RecordHello, screen.HelloMessage{
 			Protocol:   screen.WireProtocol,
 			Rights:     screen.RightsInteract,
 			Codec:      screen.CodecMJPEG,
@@ -433,6 +425,9 @@ func TestRegressionS2_7ColdBootStatusThroughRemoteProxyAndScreenUI(t *testing.T)
 		})
 	}()
 	typ4, body4 := readRec()
+	for typ4 == screen.RecordStatus {
+		typ4, body4 = readRec() // live, once the lane is up
+	}
 	if typ4 != screen.RecordEnd {
 		t.Fatalf("expected proxy to fail closed with RecordEnd on retrograde Hello, got type 0x%02x", typ4)
 	}

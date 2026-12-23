@@ -314,9 +314,9 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 		default:
 		}
 	}
-	callerGrantCh := make(chan *lend.Grant, 1)
+	callerGrantCh := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		g, werr := offer.WaitForGrant(ctx, nil)
+		g, werr := offer.WaitForGrantWithSignaling(ctx, nil)
 		if werr != nil {
 			t.Errorf("WaitForGrant: %v", werr)
 			return
@@ -405,27 +405,11 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 	}
 
 	g := <-callerGrantCh
-	dialer, err := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
-		ExpectedHostPub:    g.HostPubKey,
-		DisklessX25519Priv: sec.CallerDataPriv,
-	}, tunnel.MuxConfig{DialData: dialer})
-	if err != nil {
-		t.Fatalf("DialCallerTransport: %v", err)
-	}
-	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-		_ = tr.Close()
-		t.Fatalf("SendCommit: %v", err)
-	}
 	revCh := make(chan tunnel.TerminalNotice, 1)
-	rs := adbcap.NewRemoteSessionWithOptions(g.Ticket, tr, adbcap.RemoteSessionOptions{
+	rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{
 		OnOwnerRevoked: func(n tunnel.TerminalNotice) { revCh <- n },
 	})
 	defer rs.Close()
-	defer tr.Close()
 
 	stream, err := rs.OpenService(ctx, "shell:echo gui-lend-ok")
 	if err != nil {
@@ -497,7 +481,7 @@ func TestLendAcceptGUIFullFlowHotPlugReopenStopAndCaffeinate(t *testing.T) {
 	}
 	select {
 	case n := <-revCh:
-		if n.Cause != lend.CauseOwnerRevoked {
+		if n.Cause != tunnel.CauseOwnerRevoked {
 			t.Fatalf("caller revoke notice = %+v", n)
 		}
 	case <-time.After(5 * time.Second):
@@ -551,9 +535,9 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 			default:
 			}
 		}
-		grantCh := make(chan *lend.Grant, 1)
+		grantCh := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			g, werr := offer.WaitForGrant(ctx, nil)
+			g, werr := offer.WaitForGrantWithSignaling(ctx, nil)
 			if werr == nil {
 				grantCh <- g
 			}
@@ -591,20 +575,8 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 		}
 
 		g := <-grantCh
-		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
-			ExpectedHostPub:    g.HostPubKey,
-			DisklessX25519Priv: sec.CallerDataPriv,
-		}, tunnel.MuxConfig{DialData: dialer})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-			t.Fatal(err)
-		}
-		rs := adbcap.NewRemoteSession(g.Ticket, tr)
+		rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{})
 		defer rs.Close()
-		defer tr.Close()
 
 		// Wait until page transitions to active, then hold long-poll waiting for caller_released.
 		var actSnap lendui.StateSnapshot
@@ -696,9 +668,9 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 			default:
 			}
 		}
-		grantCh := make(chan *lend.Grant, 1)
+		grantCh := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			if g, err := offer.WaitForGrant(ctx, nil); err == nil {
+			if g, err := offer.WaitForGrantWithSignaling(ctx, nil); err == nil {
 				grantCh <- g
 			}
 		}()
@@ -730,17 +702,8 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 			t.Fatalf("grant status = %d", code)
 		}
 		g := <-grantCh
-		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID, ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-			t.Fatal(err)
-		}
-		rs := adbcap.NewRemoteSession(g.Ticket, tr)
+		rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{})
 		defer rs.Close()
-		defer tr.Close()
 
 		<-mac.caffeinateStopCh
 		// Truthful UI update: active page must report keep_awake_active=false, keep_awake_status="ended" (S5).
@@ -796,9 +759,9 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 			default:
 			}
 		}
-		grantCh := make(chan *lend.Grant, 1)
+		grantCh := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			if g, err := offer.WaitForGrant(ctx, nil); err == nil {
+			if g, err := offer.WaitForGrantWithSignaling(ctx, nil); err == nil {
 				grantCh <- g
 			}
 		}()
@@ -827,17 +790,8 @@ func TestLendAcceptGUICallerReleasedKeepAwakeOffAndNoRearm(t *testing.T) {
 			t.Fatalf("grant status = %d", code)
 		}
 		g := <-grantCh
-		dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID, ExpectedHostPub: g.HostPubKey, DisklessX25519Priv: sec.CallerDataPriv}, tunnel.MuxConfig{DialData: dialer})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-			t.Fatal(err)
-		}
-		rs := adbcap.NewRemoteSession(g.Ticket, tr)
+		rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{})
 		defer rs.Close()
-		defer tr.Close()
 
 		// Pause BEFORE caffeinate can start/fail and verify /api/state reports
 		// keep_awake_active=false, keep_awake_status="starting" (never flashing active, S5).
@@ -980,7 +934,7 @@ func TestLendAcceptGUITabCloseBeforeGrantAndPlatformGates(t *testing.T) {
 	}
 	octx, ocancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer ocancel()
-	go func() { _, _ = offerExp.WaitForGrant(octx, nil) }()
+	go func() { _, _ = offerExp.WaitForGrantWithSignaling(octx, nil) }()
 	<-waiting
 
 	macExp := newFakeGUIMacTools()
@@ -1193,7 +1147,7 @@ func TestLendAcceptGUIConnectingPrePickerErrorsAndCancel(t *testing.T) {
 		}
 		octx, ocancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer ocancel()
-		go func() { _, _ = rogueOffer.WaitForGrant(octx, nil) }()
+		go func() { _, _ = rogueOffer.WaitForGrantWithSignaling(octx, nil) }()
 		<-waiting
 
 		workerDone := make(chan int, 1)
@@ -1606,9 +1560,9 @@ func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T
 		default:
 		}
 	}
-	grantCh := make(chan *lend.Grant, 1)
+	grantCh := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		if g, werr := offer.WaitForGrant(ctx, nil); werr == nil {
+		if g, werr := offer.WaitForGrantWithSignaling(ctx, nil); werr == nil {
 			grantCh <- g
 		}
 	}()
@@ -1676,20 +1630,8 @@ func TestLendAcceptGUIDuplicateClickReopensExistingPageAcrossPhases(t *testing.T
 		t.Fatalf("grant status = %d", stCode)
 	}
 	g := <-grantCh
-	dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
-		ExpectedHostPub:    g.HostPubKey,
-		DisklessX25519Priv: sec.CallerDataPriv,
-	}, tunnel.MuxConfig{DialData: dialer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-		t.Fatal(err)
-	}
-	rs := adbcap.NewRemoteSession(g.Ticket, tr)
+	rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{})
 	defer rs.Close()
-	defer tr.Close()
 
 	var actSnap lendui.StateSnapshot
 	for i := 0; i < 40; i++ {
@@ -1803,9 +1745,9 @@ func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
 		default:
 		}
 	}
-	grantCh := make(chan *lend.Grant, 1)
+	grantCh := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		if g, werr := offer.WaitForGrant(ctx, nil); werr == nil {
+		if g, werr := offer.WaitForGrantWithSignaling(ctx, nil); werr == nil {
 			grantCh <- g
 		}
 	}()
@@ -1838,20 +1780,8 @@ func TestLendAcceptGUIExpiredOriginalLinkReopensStillActiveLend(t *testing.T) {
 		t.Fatalf("grant status = %d", stCode)
 	}
 	g := <-grantCh
-	dialer, _ := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-	tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
-		ExpectedHostPub:    g.HostPubKey,
-		DisklessX25519Priv: sec.CallerDataPriv,
-	}, tunnel.MuxConfig{DialData: dialer})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-		t.Fatal(err)
-	}
-	rs := adbcap.NewRemoteSession(g.Ticket, tr)
+	rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{})
 	defer rs.Close()
-	defer tr.Close()
 
 	var actSnap lendui.StateSnapshot
 	for i := 0; i < 40; i++ {

@@ -100,13 +100,12 @@ interface HarnessTouchEvent {
   v_scroll?: number;
 }
 
-/** Parking counters the lane harness reports after each lane cut. */
+/** What the lane harness reports once a capture runs at the other tier. */
 interface HarnessCut {
   cut: number;
-  starts: number;
-  resumes: number;
+  captures: number;
   instances: number;
-  lanes: number;
+  path: string;
 }
 
 interface RunningHarness {
@@ -797,7 +796,7 @@ async function openShellPage(browser: Browser, url: string, viewport = { width: 
 const INPUT_EVENTS = new Set(["touch", "key", "text", "scroll", "back_or_screen_on"]);
 
 test(
-  "a lost screen lane keeps the page: new stream generation, transient status, zero page errors, no reload",
+  "a lost direct route keeps the page: new stream generation, transient status, zero page errors, no reload",
   { timeout: 90_000 },
   async () => {
     const cutDir = fs.mkdtempSync(path.join(os.tmpdir(), "ds-sb-cut-"));
@@ -894,7 +893,7 @@ test(
 
       fs.writeFileSync(cutFile, "");
       await waitUntil("lane cut report", () => h.cuts.length >= 1, 15_000);
-      assert.deepEqual(h.cuts[0], { cut: 1, starts: 1, resumes: 1, instances: 1, lanes: 2 });
+      assert.deepEqual(h.cuts[0], { cut: 1, captures: 2, instances: 2, path: "relay" });
       await page.waitForFunction(
         () => {
           const st = window.__dsScreen!.getState();

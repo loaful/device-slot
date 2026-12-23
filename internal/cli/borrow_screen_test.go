@@ -155,6 +155,7 @@ func TestBorrowHoldInteractScreenSockEndToEnd(t *testing.T) {
 	workerDone := make(chan error, 1)
 	go func() {
 		_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+			OpenLease:         openLease,
 			HostDriver:        androidhost.Driver{},
 			StateDir:          hostStateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -337,6 +338,7 @@ func TestBorrowCommandModeViewAndDebugScreenEnv(t *testing.T) {
 			workerDone := make(chan error, 1)
 			go func() {
 				_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
+					OpenLease:         openLease,
 					HostDriver:        androidhost.Driver{},
 					StateDir:          filepath.Join(hostHome, "s-"+string(tc.rights)),
 					ConfiguredBrokers: []string{brokerURL},

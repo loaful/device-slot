@@ -12,20 +12,9 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// RoundRequest is one ICE round. Send carries this side's candidate waves to
-// the peer, Remote brings the peer's.
-type RoundRequest struct {
-	Class  lend.PathClass
-	Send   func(context.Context, lend.PathCandidates) error
-	Remote <-chan lend.PathCandidates
-}
-
-// RoundFunc runs one ICE round until ctx ends (internal/p2p.Provider.Round).
-type RoundFunc func(ctx context.Context, r RoundRequest) (UDP, *tunnel.PathAttribution, error)
-
 // FirstRound runs a round whose candidates travel on the caller's own channel,
 // before the lease has any, and installs the route it finds.
-func (c *Conn) FirstRound(ctx context.Context, r RoundRequest) (*tunnel.PathAttribution, error) {
+func (c *Conn) FirstRound(ctx context.Context, r lend.RoundRequest) (*tunnel.PathAttribution, error) {
 	u, a, err := c.cfg.Round(ctx, r)
 	if err != nil {
 		return a, err
@@ -279,8 +268,8 @@ func (r *rounds) start(k route.Kind, id uint32) <-chan struct{} {
 		if old != nil {
 			<-old.done
 		}
-		u, _, err := r.c.cfg.Round(ctx, RoundRequest{
-			Class: classes[k], Remote: s.remote,
+		u, _, err := r.c.cfg.Round(ctx, lend.RoundRequest{
+			Class: classes[k], Timeout: roundTimeout, Remote: s.remote,
 			Send: func(sctx context.Context, w lend.PathCandidates) error { return r.send(ctx, k, s, w) },
 		})
 		if err == nil {

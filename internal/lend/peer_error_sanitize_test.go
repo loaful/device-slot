@@ -111,28 +111,24 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 		}
 	})
 
-	t.Run("sanitizeCommitError_and_sanitizeSignalingError_strip_peer_text", func(t *testing.T) {
+	t.Run("negotiation_errors_strip_peer_text", func(t *testing.T) {
 		peerErr := errors.New("Application error 0x42 (remote): " + sentinel)
-
-		cErr := sanitizeCommitError("direct commit unacknowledged; grant aborted", peerErr)
-		if envelope.As(cErr).Code != envelope.CodeBrokerUnreachable {
-			t.Fatalf("sanitizeCommitError code = %q, want %q", envelope.As(cErr).Code, envelope.CodeBrokerUnreachable)
+		n := &negotiation{}
+		open := context.Background()
+		for name, err := range map[string]error{
+			"signalingLost": signalingLost(peerErr),
+			"why":           n.why(open, open, peerErr),
+		} {
+			if envelope.As(err).Code != envelope.CodeBrokerUnreachable {
+				t.Fatalf("%s code = %q, want %q", name, envelope.As(err).Code, envelope.CodeBrokerUnreachable)
+			}
+			if strings.Contains(err.Error(), sentinel) {
+				t.Fatalf("%s leaked peer sentinel: %q", name, err.Error())
+			}
 		}
-		if strings.Contains(cErr.Error(), sentinel) {
-			t.Fatalf("sanitizeCommitError leaked peer sentinel: %q", cErr.Error())
-		}
-
-		sErr := sanitizeSignalingError("/v1/lend signaling lost before commit", peerErr)
-		if envelope.As(sErr).Code != envelope.CodeBrokerUnreachable {
-			t.Fatalf("sanitizeSignalingError code = %q, want %q", envelope.As(sErr).Code, envelope.CodeBrokerUnreachable)
-		}
-		if strings.Contains(sErr.Error(), sentinel) {
-			t.Fatalf("sanitizeSignalingError leaked peer sentinel: %q", sErr.Error())
-		}
-
-		toErr := sanitizeCommitError("direct commit unacknowledged; grant aborted", context.DeadlineExceeded)
+		toErr := signalingLost(context.DeadlineExceeded)
 		if envelope.As(toErr).Code != envelope.CodeBrokerUnreachable || !strings.Contains(toErr.Error(), "timed out") {
-			t.Fatalf("sanitizeCommitError(DeadlineExceeded) = %v", toErr)
+			t.Fatalf("signalingLost(DeadlineExceeded) = %v", toErr)
 		}
 	})
 
@@ -252,7 +248,6 @@ func TestPeerErrorSanitizationAcrossBootstrapSignalingAndNegotiation(t *testing.
 			Version:            ProtocolVersion,
 			RID:                baseReq.RID,
 			HostPubKey:         pub1,
-			DataRouteID:        "dr-1234567890",
 			EffectiveTransport: TransportMode(sentinel),
 		}
 		_, err = verifyGrantTicketCommon(badGrant, msgTypeGrant, baseReq.CallerDataPub, TransportAuto, time.Now())

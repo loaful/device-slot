@@ -12,13 +12,6 @@ import (
 	"time"
 )
 
-type countingConn struct {
-	net.Conn
-	closed *atomic.Int32
-}
-
-func (c countingConn) Close() error { c.closed.Add(1); return c.Conn.Close() }
-
 func tlsServer(t *testing.T) (addr string, cfg *tls.Config) {
 	t.Helper()
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
@@ -36,14 +29,13 @@ func realDial(ctx context.Context, network, addr string) (net.Conn, error) {
 func TestBrokerDialHedgesASilentConnect(t *testing.T) {
 	addr, cfg := tlsServer(t)
 	var dials atomic.Int32
-	d := newBrokerDialer(cfg, func(ctx context.Context, network, a string) (net.Conn, error) {
+	d := &brokerDialer{cfg: cfg, hedgeDelay: 50 * time.Millisecond, dial: func(ctx context.Context, network, a string) (net.Conn, error) {
 		if dials.Add(1) == 1 {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		return realDial(ctx, network, a)
-	})
-	d.hedgeDelay = 50 * time.Millisecond
+	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -57,9 +49,52 @@ func TestBrokerDialHedgesASilentConnect(t *testing.T) {
 	}
 }
 
+// A path that was silent for longer than every retry of TCP is met by an
+// attempt that began after it came back, whenever that is; the first attempt
+// is never given up, for a path that is only slow.
+func TestBrokerDialMeetsAPathThatComesBackLate(t *testing.T) {
+	addr, cfg := tlsServer(t)
+	const delay = 20 * time.Millisecond
+	back := time.Now().Add(15 * delay)
+	var live, most atomic.Int32
+	var began atomic.Int64 // attempts
+	var firstGone atomic.Bool
+	d := &brokerDialer{cfg: cfg, hedgeDelay: delay, dial: func(ctx context.Context, network, a string) (net.Conn, error) {
+		first := began.Add(1) == 1
+		if n := live.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer live.Add(-1)
+		if time.Now().Before(back) {
+			<-ctx.Done()
+			if first && time.Now().Before(back) {
+				firstGone.Store(true)
+			}
+			return nil, ctx.Err()
+		}
+		return realDial(ctx, network, a)
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := d.dialTLS(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if late := time.Since(back); late > time.Second {
+		t.Fatalf("connected %v after the path came back", late)
+	}
+	if firstGone.Load() {
+		t.Fatal("the first attempt was given up")
+	}
+	if n := most.Load(); n > brokerHedgeMax+1 { // one may still be returning
+		t.Fatalf("%d attempts at a time", n)
+	}
+}
+
 func TestBrokerDialReportsARefusalAtOnce(t *testing.T) {
 	refused := errors.New("refused")
-	d := newBrokerDialer(&tls.Config{}, func(context.Context, string, string) (net.Conn, error) { return nil, refused })
+	d := &brokerDialer{cfg: &tls.Config{}, hedgeDelay: brokerHedgeDelay, dial: func(context.Context, string, string) (net.Conn, error) { return nil, refused }}
 	start := time.Now()
 	if _, err := d.dialTLS(context.Background(), "tcp", "127.0.0.1:1"); !errors.Is(err, refused) {
 		t.Fatalf("err = %v, want the refusal", err)
@@ -69,71 +104,31 @@ func TestBrokerDialReportsARefusalAtOnce(t *testing.T) {
 	}
 }
 
-func waitSpare(t *testing.T, d *brokerDialer, addr string, want bool) {
-	t.Helper()
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
-		d.mu.Lock()
-		have := d.spares[addr] != nil
-		d.mu.Unlock()
-		if have == want {
-			return
+// A connection nobody uses any more is closed, not kept: a lease on a direct
+// route has none to the broker.
+func TestBrokerTransportKeepsNoConnection(t *testing.T) {
+	var open atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	ts.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
 		}
 	}
-	t.Fatalf("spare present = %v never became %v", !want, want)
-}
-
-// The second lane of a sequence takes the spare: it waits for no connect.
-func TestBrokerDialUsesTheSpareForTheNextLane(t *testing.T) {
-	addr, cfg := tlsServer(t)
-	const rtt = 200 * time.Millisecond
-	d := newBrokerDialer(cfg, func(ctx context.Context, network, a string) (net.Conn, error) {
-		time.Sleep(rtt)
-		return realDial(ctx, network, a)
-	})
-	first, err := d.dialTLS(context.Background(), "tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Close()
-	waitSpare(t, d, addr, true)
-	start := time.Now()
-	second, err := d.dialTLS(context.Background(), "tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	if took := time.Since(start); took > rtt/2 {
-		t.Fatalf("the next lane took %v, want the spare at once", took)
-	}
-	if _, err := second.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := second.Read(make([]byte, 64)); n == 0 {
-		t.Fatalf("the spare is not usable: %v", err)
-	}
-}
-
-func TestBrokerDialClosesAnUnusedSpare(t *testing.T) {
-	addr, cfg := tlsServer(t)
-	var closed atomic.Int32
-	d := newBrokerDialer(cfg, func(ctx context.Context, network, a string) (net.Conn, error) {
-		c, err := realDial(ctx, network, a)
+	ts.StartTLS()
+	defer ts.Close()
+	cfg := &tls.Config{RootCAs: ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, ServerName: "example.com"}
+	for _, tr := range []*http.Transport{NewBrokerTransport(cfg), NewRoomTransport(cfg, nil)} {
+		resp, err := (&http.Client{Transport: tr}).Get(ts.URL)
 		if err != nil {
-			return nil, err
+			t.Fatal(err)
 		}
-		return countingConn{c, &closed}, nil
-	})
-	d.spareTTL = 100 * time.Millisecond
-	conn, err := d.dialTLS(context.Background(), "tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	waitSpare(t, d, addr, true)
-	waitSpare(t, d, addr, false)
-	for end := time.Now().Add(2 * time.Second); closed.Load() == 0; time.Sleep(2 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("the expired spare was never closed")
+		_ = resp.Body.Close()
+		time.Sleep(brokerHedgeDelay / 4)
+		if n := open.Load(); n != 0 {
+			t.Fatalf("%d connections stay open after the answer", n)
 		}
 	}
 }

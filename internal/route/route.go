@@ -108,6 +108,7 @@ const (
 
 	silenceUDP    = 300 * time.Millisecond
 	silenceRoom   = 600 * time.Millisecond  // at least; or one and a half round trips
+	lapse         = 100 * time.Millisecond  // a side that did not run for longer was not listening
 	idleSilence   = 1300 * time.Millisecond // unheard for this long, an idle side asks
 	guessRTT      = time.Second             // before a round trip was measured in the room
 	askNew        = 15 * time.Second        // how long a side asks on a route that is new or better

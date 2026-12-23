@@ -220,7 +220,7 @@ func TestTURNPinSelectedPairBlocksRelayedDataAndPinsExactAlloc(t *testing.T) {
 		if tc.allowInbound(turnAddr, dataBad) {
 			t.Fatal("unpinned peer DataIndication allowed, want dropped")
 		}
-		// Direct socket must block non-STUN (QUIC) datagrams after relay pin.
+		// Direct socket must block non-STUN datagrams after relay pin.
 		if _, err := directConn.WriteTo([]byte{0xc0, 0x00, 0x00, 0x01}, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 45001}); !errors.Is(err, errUnpinnedPeerWrite) {
 			t.Fatalf("direct socket non-STUN write after relay pin err = %v, want errUnpinnedPeerWrite", err)
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/loaful/device-slot/internal/androidhost"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/hostcap"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -59,9 +60,9 @@ func TestWorkerDriverServeFailureRevokesAndReleases(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wsCaller.CloseNow()
-	callerDone := make(chan *lend.Grant, 1)
+	callerDone := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		g, _, gerr := offer.ServeBootstrapConn(ctx, lend.WSToNetConn(ctx, wsCaller))
+		g, _, gerr := offer.ServeBootstrapConnWithSignaling(ctx, lend.WSToNetConn(ctx, wsCaller), nil)
 		if gerr != nil {
 			t.Errorf("ServeBootstrapConn: %v", gerr)
 			close(callerDone)
@@ -76,6 +77,7 @@ func TestWorkerDriverServeFailureRevokesAndReleases(t *testing.T) {
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        drv,
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -95,9 +97,15 @@ func TestWorkerDriverServeFailureRevokesAndReleases(t *testing.T) {
 	if !ok {
 		t.Fatal("caller bootstrap failed")
 	}
-	rs, tr := connectCallerAfterGrant(t, ctx, brokerURL, sec, g, nil, nil, adbcap.RemoteSessionOptions{})
-	defer rs.Close()
-	defer tr.Close()
+	// The Caller learns of the end while it connects, or just after.
+	leaseDL, ctlDL := leaseDeadlines(g.Grant.Ticket, nil, nil)
+	neg, nerr := lend.Negotiate(ctx, lend.NegotiateParams{
+		Boot: g, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open, LeaseDL: leaseDL, CtlDL: ctlDL,
+		Limit: 5 * time.Second,
+	})
+	if nerr != nil && envelope.As(nerr).Code != envelope.CodeBrokerUnreachable {
+		t.Fatalf("Negotiate: %v", nerr)
+	}
 
 	var res lend.WorkerResult
 	select {
@@ -121,8 +129,13 @@ func TestWorkerDriverServeFailureRevokesAndReleases(t *testing.T) {
 	if err := (*dev).CheckActive(); err == nil {
 		t.Fatal("device access still active after the failed serve")
 	}
-	if _, err := rs.OpenService(ctx, "shell:echo never"); err == nil {
-		t.Fatal("caller opened a device service on a grant no driver served")
+	if nerr == nil {
+		rs := adbcap.NewRemoteSession(g.Grant.Ticket, neg.Lease, adbcap.RemoteSessionOptions{})
+		defer neg.Lease.Close()
+		defer rs.Close()
+		if _, err := rs.OpenService(ctx, "shell:echo never"); err == nil {
+			t.Fatal("caller opened a device service on a grant no driver served")
+		}
 	}
 	assertZeroLeftoverLendSocketsAndLocks(t, stateDir)
 }
