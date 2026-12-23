@@ -46,23 +46,34 @@ results "$work/plain" >"$work/plain.txt"
 results "$work/patched" >"$work/patched.txt"
 
 # A few upstream tests fail now and then without the patch too: over 1200 runs
-# each, TestHTTPClientTrace failed once with it and once without. So a package
-# that failed in either copy runs twice more in both, and fails only if it
-# never passes. Every such failure is shown.
+# each, TestHTTPClientTrace failed once with it and once without. One failure
+# therefore proves nothing in either direction, and neither does one pass. A
+# test that failed in either copy runs REPEAT times in both: it must fail as
+# often without the patch as with it, give or take one. Every such test is
+# shown, and a package that failed without naming a test fails the check.
+REPEAT=100
 again=$(cat "$work/plain.txt" "$work/patched.txt" | awk '$2 == "FAIL" { print $1 }' | sort -u)
 for pkg in $again; do
+  tests=$(cat "$work/plain.log" "$work/patched.log" | awk -v pkg="$pkg" '
+    /^--- FAIL: / { failed[$3] = 1 }
+    ($1 == "FAIL" || $1 == "ok") && NF > 1 { if ($2 == pkg) for (t in failed) print t; delete failed }' | sort -u)
+  [ -n "$tests" ] || { cat "$work/plain.log" "$work/patched.log" >&2; die "$pkg failed outside its tests"; }
+  only="^($(echo "$tests" | paste -sd '|' -))\$"
   for copy in plain patched; do
-    fails=$(grep -cxF "$pkg FAIL" "$work/$copy.txt" || true)
-    for _ in 1 2; do
-      (cd "$work/$copy" && go test -count=1 "$pkg") >>"$work/$copy.log" 2>&1 || fails=$((fails + 1))
-    done
-    result=ok
-    [ "$fails" -lt 3 ] || result=FAIL
-    sed -i.bak "s|^$pkg [A-Za-z]*\$|$pkg $result|" "$work/$copy.txt"
-    echo "unsteady: $pkg failed $fails of 3 runs, $copy copy"
+    (cd "$work/$copy" && go test -count="$REPEAT" -run "$only" "$pkg") >"$work/$copy.again" 2>&1 || true
+    grep -q "^ok\|^FAIL	$pkg	" "$work/$copy.again" || { cat "$work/$copy.again" >&2; die "$pkg did not finish its repeats"; }
+    grep -c '^--- FAIL: ' "$work/$copy.again" >"$work/$copy.fails" || true
+    # The rest of the package must pass by itself.
+    (cd "$work/$copy" && go test -count=1 -skip "$only" "$pkg") >>"$work/$copy.log" 2>&1 ||
+      die "$pkg fails again in the $copy copy, beside $only"
   done
+  plain=$(cat "$work/plain.fails") patched=$(cat "$work/patched.fails")
+  echo "unsteady: $(echo $tests) in $pkg failed $plain of $REPEAT times without the patch, $patched with it"
+  result=ok
+  [ "$patched" -le $((plain + 1)) ] || result=FAIL
+  sed -i.bak "s|^$pkg [A-Za-z]*\$|$pkg ok|" "$work/plain.txt"
+  sed -i.bak "s|^$pkg [A-Za-z]*\$|$pkg $result|" "$work/patched.txt"
 done
-[ -z "$again" ] || grep -h -- '--- FAIL' "$work/plain.log" "$work/patched.log" | sort | uniq -c
 
 count=$(grep -c ' ok$' "$work/plain.txt" || true)
 [ "$count" -ge 25 ] || { cat "$work/plain.log" >&2; die "only $count upstream test packages passed without the patch"; }
