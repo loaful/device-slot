@@ -164,7 +164,7 @@ describe("hibernation and lost sockets", () => {
     const send = (n: number) => {
       for (let i = 0; i < n; i++) caller.ws.send(new Uint8Array([i]).buffer);
     };
-    send(256); // a multiple of the saving step
+    send(256); // four whole reservations, so the eviction spends nothing more
     await eventually(async () => host.received === 256);
     const gen = (await ledgerRows())[0]!.gen;
     await evictDurableObject(roomStub(k), { webSockets: "hibernate" });
@@ -177,21 +177,22 @@ describe("hibernation and lost sockets", () => {
     expect([host.received, host.closeCode, host.closeReason]).toEqual([cap, 1008, "room message cap reached"]);
   });
 
-  it("keeps the counters when the socket that earned them has left", async () => {
+  it("never passes the cap when the sender left before an eviction", async () => {
     const k = await newRoomKeys();
-    const host = await open(k, "host", "bulk");
+    const host = await open(k, "host");
     const c1 = await open(k, "caller");
     for (let i = 0; i < 200; i++) c1.ws.send(new Uint8Array([1]).buffer);
-    await eventually(async () => (await roomState(k)).attachments.includes('"messages":192'));
+    await eventually(async () => host.received === 200);
     c1.close();
     await c1.waitClosed();
     await evictDurableObject(roomStub(k), { webSockets: "hibernate" });
     const c2 = await open(k, "caller");
-    // 192 of the 200 were saved, so the cap is at most 108 messages away.
-    for (let i = 0; i < 109; i++) c2.ws.send(new Uint8Array([1]).buffer);
+    for (let i = 0; i < 101; i++) c2.ws.send(new Uint8Array([1]).buffer);
     await c2.waitClosed();
     await host.waitClosed();
     expect([c2.closeReason, host.closeReason]).toEqual(["room message cap reached", "room message cap reached"]);
+    // 256 were reserved for the 200; the eviction spent the other 56.
+    expect(host.received).toBe(table.limits.max_messages - 56);
   });
 
   it("cleans up from the alarm after sockets that vanished without an event", async () => {

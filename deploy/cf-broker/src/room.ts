@@ -86,6 +86,7 @@ interface Stay {
 /** What a seated socket carries across hibernation; null once it lost its seat. */
 interface Attachment extends Stay {
   seat: string;
+  /** Allowance of the stay reserved so far, the same on every seat. */
   messages: number;
   bytes: number;
 }
@@ -96,12 +97,12 @@ const LEDGER_GRACE_MS = 60_000;
 /** How often the alarm looks for a stay whose sockets vanished without an event. */
 const ORPHAN_CHECK_MS = 5 * 60_000;
 /**
- * The counters reach the attachments this often. An eviction forgets at most
- * this much, and only a room silent for about ten seconds is evicted, so a
- * runaway stream meets its caps.
+ * Allowance is written to the attachments in steps this large before it is
+ * used. What an eviction left unused counts as used, so a stay never passes
+ * its caps; only a room silent for about ten seconds is evicted at all.
  */
-const SAVE_MESSAGES = 64;
-const SAVE_BYTES = 1024 * 1024;
+const RESERVE_MESSAGES = 64;
+const RESERVE_BYTES = 256 * 1024;
 
 const seatOf = (role: string, lane: string): string => `${role}/${lane}`;
 
@@ -118,8 +119,8 @@ export class LeaseRoom extends DurableObject<Env> {
   private readonly seats = new Map<WebSocket, string>();
   private messages = 0;
   private bytes = 0;
-  private savedMessages = 0;
-  private savedBytes = 0;
+  private reservedMessages = 0;
+  private reservedBytes = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -130,8 +131,8 @@ export class LeaseRoom extends DurableObject<Env> {
       this.sockets.set(a.seat, ws);
       this.seats.set(ws, a.seat);
       this.stay = { key: a.key, gen: a.gen, deadline: a.deadline };
-      this.messages = this.savedMessages = Math.max(this.messages, a.messages);
-      this.bytes = this.savedBytes = Math.max(this.bytes, a.bytes);
+      this.messages = this.reservedMessages = Math.max(this.messages, a.messages);
+      this.bytes = this.reservedBytes = Math.max(this.bytes, a.bytes);
     }
   }
 
@@ -171,8 +172,8 @@ export class LeaseRoom extends DurableObject<Env> {
       const gen = await this.ledger().openRoom(key, deadline + LEDGER_GRACE_MS);
       if (gen === null) return "full";
       this.stay = { key, gen, deadline };
-      this.messages = this.savedMessages = 0;
-      this.bytes = this.savedBytes = 0;
+      this.messages = this.reservedMessages = 0;
+      this.bytes = this.reservedBytes = 0;
       void this.ctx.storage.put<Stay>(STAY, this.stay);
       this.armAlarm(deadline);
       return "open";
@@ -188,7 +189,7 @@ export class LeaseRoom extends DurableObject<Env> {
   }
 
   private save(ws: WebSocket, seat: string, stay: Stay): void {
-    const a: Attachment = { ...stay, seat, messages: this.messages, bytes: this.bytes };
+    const a: Attachment = { ...stay, seat, messages: this.reservedMessages, bytes: this.reservedBytes };
     ws.serializeAttachment(a);
   }
 
@@ -202,11 +203,11 @@ export class LeaseRoom extends DurableObject<Env> {
     if (this.bytes + n > this.limits.maxBytes) return this.endStay(this.stay, "room byte cap reached");
     this.messages++;
     this.bytes += n;
-    if (this.messages - this.savedMessages >= SAVE_MESSAGES || this.bytes - this.savedBytes >= SAVE_BYTES) {
-      // Every seat carries the counters, so whichever socket stays keeps them.
+    if (this.messages > this.reservedMessages || this.bytes > this.reservedBytes) {
+      this.reservedMessages = Math.min(this.limits.maxMessages, this.messages - 1 + RESERVE_MESSAGES);
+      this.reservedBytes = Math.min(this.limits.maxBytes, this.bytes + RESERVE_BYTES);
+      // Every seat carries the reservation, so whichever socket stays keeps it.
       for (const [w, s] of this.seats) this.save(w, s, this.stay);
-      this.savedMessages = this.messages;
-      this.savedBytes = this.bytes;
     }
     try {
       this.sockets.get(peerSeat(seat))?.send(message);
