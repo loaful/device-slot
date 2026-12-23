@@ -1,7 +1,7 @@
 // ChannelLedger: singleton SQLite-backed Durable Object that serves the
 // broker's status endpoints (/healthz, /v1/status) and enforces broker-wide
 // pending, active, and rate quotas across DataChannel objects for /v1/data
-// and /v1/lend.
+// and /v1/lend and LeaseRoom objects for /v1/room.
 
 import { DurableObject } from "cloudflare:workers";
 import { Env, Limits, limitsFrom, normalizePrefix } from "./config";
@@ -198,6 +198,32 @@ export class ChannelLedger extends DurableObject<Env> {
         Date.now(),
       ).rowsWritten > 0
     );
+  }
+
+  /**
+   * Counts an occupied lease room as one active `/v1/data` channel, and
+   * returns the generation of this stay, or null at MAX_ACTIVE_CHANNELS. The
+   * room deletes its own storage whenever it empties, so the ledger numbers
+   * the stays: a late release of an ended stay never names the next one.
+   */
+  openRoom(key: string, expiresMs: number): number | null {
+    this.sql.exec(`DELETE FROM channels WHERE expires_ms <= ?`, Date.now());
+    if (this.channelCount(1, "data", key) >= this.limits.maxActiveChannels) return null;
+    const { gen } = this.sql
+      .exec<{ gen: number }>(
+        `INSERT INTO meta (k, v) VALUES ('room_gen', '1')
+         ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)
+         RETURNING CAST(v AS INTEGER) AS gen`,
+      )
+      .one();
+    this.sql.exec(
+      `INSERT INTO channels (key, gen, active, expires_ms) VALUES (?, ?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET gen = excluded.gen, active = 1, expires_ms = excluded.expires_ms`,
+      key,
+      gen,
+      expiresMs,
+    );
+    return gen;
   }
 
   releaseChannel(key: string, gen: number): void {

@@ -18,8 +18,13 @@ DATA_MAX_LIFETIME_SEC = "14400"
 DATA_IDLE_TIMEOUT_SEC = "3600"
 DATA_MAX_BYTES = "1073741824"
 DATA_MAX_FRAMES = "200000"
+# What one stay of a lease room may use, all lanes and both directions. A
+# two-hour relay lease with picture and input is about 504,000 messages.
+ROOM_MAX_LIFETIME_SEC = "14400"
+ROOM_MAX_MESSAGES = "1500000"
+ROOM_MAX_BYTES = "4294967296"
 
-# Singleton broker status and quota ledger for /v1/lend and /v1/data.
+# Singleton broker status and quota ledger for /v1/lend, /v1/data, and /v1/room.
 [[durable_objects.bindings]]
 name = "LEDGER"
 class_name = "ChannelLedger"
@@ -28,6 +33,11 @@ class_name = "ChannelLedger"
 [[durable_objects.bindings]]
 name = "DATA"
 class_name = "DataChannel"
+
+# One object per lease room.
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "LeaseRoom"
 
 # SQLite-backed Durable Objects are the storage backend available on the
 # Workers Free plan.
@@ -43,3 +53,7 @@ new_sqlite_classes = ["DataChannel"]
 tag = "v3"
 new_sqlite_classes = ["ChannelLedger"]
 deleted_classes = ["ControlBroker"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["LeaseRoom"]

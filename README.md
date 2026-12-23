@@ -253,7 +253,7 @@ Protocol details and Apache-2.0 notices for the embedded `scrcpy-server` binary 
 
 ## Relay broker
 
-Click-to-lend uses an outbound-only, routing-only WebSocket relay broker. Both Owner and Caller dial out to the broker, which pairs `/v1/lend` rendezvous channels and `/v1/data` streams and forwards opaque ciphertext only. The broker holds no lease-minting keys and disables WebSocket compression.
+Click-to-lend uses an outbound-only, routing-only WebSocket relay broker. Both Owner and Caller dial out to the broker, which pairs `/v1/lend` rendezvous channels and `/v1/data` streams, serves `/v1/room` lease rooms (no client uses them yet), and forwards opaque ciphertext only. The broker holds no lease-minting keys and disables WebSocket compression.
 
 You can run the broker in two ways:
 

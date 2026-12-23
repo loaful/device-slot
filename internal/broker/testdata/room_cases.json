@@ -1,0 +1,399 @@
+{
+  "about": [
+    "One table of cases for the lease room of both brokers (wire: internal/relayproto/room.go).",
+    "Drivers: internal/broker/room_table_test.go (Go broker) and deploy/cf-broker/test/roomtable.ts (Worker, and the evidence run against both).",
+    "join: a role joins a lane; token, peer and name name what it shows instead of the right value; query is appended to the URL; room picks another token pair.",
+    "send_many: count messages that start with their number, padded to size bytes. leave: close and wait for the handshake. active: wait until /v1/status shows count.",
+    "Outcomes: x=<HTTP status>, x<<message>, x<<n> in order, x!<close code> <reason>, active=<n>. want lists them in step order."
+  ],
+  "limits": {"max_active": 4, "max_messages": 300, "max_bytes": 1048576, "max_lifetime_sec": 5},
+  "cases": [
+    {
+      "id": "lane-interactive",
+      "why": "both directions on the interactive lane",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "send", "as": "c", "data": "up"},
+        {"do": "recv", "as": "h"},
+        {"do": "send", "as": "h", "data": "down"},
+        {"do": "recv", "as": "c"}
+      ],
+      "want": ["c=101", "h=101", "h<up", "c<down"]
+    },
+    {
+      "id": "lane-picture",
+      "why": "both directions on the picture lane",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "picture"},
+        {"do": "join", "as": "h", "role": "host", "lane": "picture"},
+        {"do": "send", "as": "c", "data": "up"},
+        {"do": "recv", "as": "h"},
+        {"do": "send", "as": "h", "data": "down"},
+        {"do": "recv", "as": "c"}
+      ],
+      "want": ["c=101", "h=101", "h<up", "c<down"]
+    },
+    {
+      "id": "lane-bulk",
+      "why": "both directions on the bulk lane",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "h", "role": "host", "lane": "bulk"},
+        {"do": "send", "as": "c", "data": "up"},
+        {"do": "recv", "as": "h"},
+        {"do": "send", "as": "h", "data": "down"},
+        {"do": "recv", "as": "c"}
+      ],
+      "want": ["c=101", "h=101", "h<up", "c<down"]
+    },
+    {
+      "id": "host-first",
+      "why": "the host may be the first to join",
+      "steps": [
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "active", "count": 1},
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "send", "as": "h", "data": "down"},
+        {"do": "recv", "as": "c"},
+        {"do": "send", "as": "c", "data": "up"},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["h=101", "active=1", "c=101", "c<down", "h<up"]
+    },
+    {
+      "id": "lanes-apart",
+      "why": "three lanes at once stay apart and count as one channel",
+      "steps": [
+        {"do": "join", "as": "c-interactive", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h-interactive", "role": "host", "lane": "interactive"},
+        {"do": "join", "as": "c-picture", "role": "caller", "lane": "picture"},
+        {"do": "join", "as": "h-picture", "role": "host", "lane": "picture"},
+        {"do": "join", "as": "c-bulk", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "h-bulk", "role": "host", "lane": "bulk"},
+        {"do": "active", "count": 1},
+        {"do": "send", "as": "c-bulk", "data": "for bulk"},
+        {"do": "send", "as": "c-picture", "data": "for picture"},
+        {"do": "send", "as": "c-interactive", "data": "for interactive"},
+        {"do": "recv", "as": "h-interactive"},
+        {"do": "recv", "as": "h-picture"},
+        {"do": "recv", "as": "h-bulk"}
+      ],
+      "want": ["c-interactive=101", "h-interactive=101", "c-picture=101", "h-picture=101", "c-bulk=101", "h-bulk=101", "active=1", "h-interactive<for interactive", "h-picture<for picture", "h-bulk<for bulk"]
+    },
+    {
+      "id": "order",
+      "why": "200 messages arrive complete and in order",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "h", "role": "host", "lane": "bulk"},
+        {"do": "send_many", "as": "c", "count": 200},
+        {"do": "recv_many", "as": "h", "count": 200}
+      ],
+      "want": ["c=101", "h=101", "h<200 in order"]
+    },
+    {
+      "id": "large-message",
+      "why": "a message of the largest size passes unchanged",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "h", "role": "host", "lane": "bulk"},
+        {"do": "send_many", "as": "c", "count": 1, "size": 524288},
+        {"do": "recv_many", "as": "h", "count": 1}
+      ],
+      "want": ["c=101", "h=101", "h<1 in order"]
+    },
+    {
+      "id": "empty-message",
+      "why": "an empty message is a message",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "send", "as": "c", "data": ""},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["c=101", "h=101", "h<"]
+    },
+    {
+      "id": "absent-peer",
+      "why": "a message for an absent peer is dropped, not kept",
+      "steps": [
+        {"do": "join", "as": "keep", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "c1", "role": "caller", "lane": "interactive"},
+        {"do": "send", "as": "c1", "data": "lost"},
+        {"do": "leave", "as": "c1"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "send", "as": "c2", "data": "kept"},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["keep=101", "c1=101", "h=101", "c2=101", "h<kept"]
+    },
+    {
+      "id": "peer-returns",
+      "why": "one side leaves and returns while the other stays",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h1", "role": "host", "lane": "interactive"},
+        {"do": "leave", "as": "h1"},
+        {"do": "active", "count": 1},
+        {"do": "join", "as": "h2", "role": "host", "lane": "interactive"},
+        {"do": "send", "as": "c", "data": "again"},
+        {"do": "recv", "as": "h2"},
+        {"do": "send", "as": "h2", "data": "yes"},
+        {"do": "recv", "as": "c"}
+      ],
+      "want": ["c=101", "h1=101", "active=1", "h2=101", "h2<again", "c<yes"]
+    },
+    {
+      "id": "replace-caller",
+      "why": "a newer caller socket replaces the older one",
+      "steps": [
+        {"do": "join", "as": "c1", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "closed", "as": "c1"},
+        {"do": "send", "as": "h", "data": "down"},
+        {"do": "recv", "as": "c2"},
+        {"do": "send", "as": "c2", "data": "up"},
+        {"do": "recv", "as": "h"},
+        {"do": "active", "count": 1}
+      ],
+      "want": ["c1=101", "h=101", "c2=101", "c1!4001 replaced by a newer join", "c2<down", "h<up", "active=1"]
+    },
+    {
+      "id": "replace-host",
+      "why": "a newer host socket replaces the older one",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h1", "role": "host", "lane": "interactive"},
+        {"do": "join", "as": "h2", "role": "host", "lane": "interactive"},
+        {"do": "closed", "as": "h1"},
+        {"do": "send", "as": "c", "data": "up"},
+        {"do": "recv", "as": "h2"},
+        {"do": "send", "as": "h2", "data": "down"},
+        {"do": "recv", "as": "c"},
+        {"do": "active", "count": 1}
+      ],
+      "want": ["c=101", "h1=101", "h2=101", "h1!4001 replaced by a newer join", "h2<up", "c<down", "active=1"]
+    },
+    {
+      "id": "replace-alone",
+      "why": "replacing the only socket keeps the room",
+      "steps": [
+        {"do": "join", "as": "c1", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "closed", "as": "c1"},
+        {"do": "active", "count": 1},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "send", "as": "c2", "data": "up"},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["c1=101", "c2=101", "c1!4001 replaced by a newer join", "active=1", "h=101", "h<up"]
+    },
+    {
+      "id": "replace-one-lane",
+      "why": "a replacement leaves the role's other lanes alone",
+      "steps": [
+        {"do": "join", "as": "ci", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "cb", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "hb", "role": "host", "lane": "bulk"},
+        {"do": "join", "as": "ci2", "role": "caller", "lane": "interactive"},
+        {"do": "closed", "as": "ci"},
+        {"do": "send", "as": "cb", "data": "up"},
+        {"do": "recv", "as": "hb"},
+        {"do": "send", "as": "hb", "data": "down"},
+        {"do": "recv", "as": "cb"}
+      ],
+      "want": ["ci=101", "cb=101", "hb=101", "ci2=101", "ci!4001 replaced by a newer join", "hb<up", "cb<down"]
+    },
+    {
+      "id": "wrong-token",
+      "why": "a token that does not make the name is refused",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive", "token": "other"},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["c=403", "active=0"]
+    },
+    {
+      "id": "wrong-peer-hash",
+      "why": "a peer hash that does not make the name is refused",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive", "peer": "other"},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["c=403", "active=0"]
+    },
+    {
+      "id": "wrong-name",
+      "why": "a name the tokens do not make is refused",
+      "steps": [
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive", "name": "other"},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["h=403", "active=0"]
+    },
+    {
+      "id": "swapped-role",
+      "why": "a valid token does not open the other role",
+      "steps": [
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive", "token": "peer", "peer": "own"},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["h=403", "active=0"]
+    },
+    {
+      "id": "refused-join-harmless",
+      "why": "a refused join does not disturb the seat it asked for",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "join", "as": "x", "role": "caller", "lane": "interactive", "token": "other"},
+        {"do": "send", "as": "h", "data": "down"},
+        {"do": "recv", "as": "c"},
+        {"do": "send", "as": "c", "data": "up"},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["c=101", "h=101", "x=403", "c<down", "h<up"]
+    },
+    {
+      "id": "malformed",
+      "why": "no token, short token, no hash, short hash, short name, extra key, token in the URL, repeated key, unknown role, unknown lane",
+      "steps": [
+        {"do": "join", "as": "x1", "role": "caller", "lane": "interactive", "token": "none"},
+        {"do": "join", "as": "x2", "role": "caller", "lane": "interactive", "token": "short"},
+        {"do": "join", "as": "x3", "role": "caller", "lane": "interactive", "peer": "none"},
+        {"do": "join", "as": "x4", "role": "caller", "lane": "interactive", "peer": "short"},
+        {"do": "join", "as": "x5", "role": "caller", "lane": "interactive", "name": "short"},
+        {"do": "join", "as": "x6", "role": "caller", "lane": "interactive", "query": "&x=1"},
+        {"do": "join", "as": "x7", "role": "caller", "lane": "interactive", "query": "&token=1"},
+        {"do": "join", "as": "x8", "role": "caller", "lane": "interactive", "query": "&lane=bulk"},
+        {"do": "join", "as": "x9", "role": "offer", "lane": "interactive"},
+        {"do": "join", "as": "x10", "role": "caller", "lane": "video"},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["x1=400", "x2=400", "x3=400", "x4=400", "x5=400", "x6=400", "x7=400", "x8=400", "x9=400", "x10=400", "active=0"]
+    },
+    {
+      "id": "no-upgrade",
+      "why": "a proven join that asks for no WebSocket is refused",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive", "upgrade": false},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["c=426", "active=0"]
+    },
+    {
+      "id": "room-refills",
+      "why": "a room that emptied fills again, and its limits start again",
+      "steps": [
+        {"do": "join", "as": "c1", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h1", "role": "host", "lane": "interactive"},
+        {"do": "send_many", "as": "c1", "count": 200},
+        {"do": "recv_many", "as": "h1", "count": 200},
+        {"do": "leave", "as": "c1"},
+        {"do": "leave", "as": "h1"},
+        {"do": "active", "count": 0},
+        {"do": "join", "as": "h2", "role": "host", "lane": "interactive"},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "send_many", "as": "c2", "count": 200},
+        {"do": "recv_many", "as": "h2", "count": 200},
+        {"do": "active", "count": 1}
+      ],
+      "want": ["c1=101", "h1=101", "h1<200 in order", "active=0", "h2=101", "c2=101", "h2<200 in order", "active=1"]
+    },
+    {
+      "id": "message-cap",
+      "why": "the message after the cap ends the stay for everyone; dropped messages count",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "hb", "role": "host", "lane": "bulk"},
+        {"do": "send_many", "as": "c", "count": 301},
+        {"do": "closed", "as": "c"},
+        {"do": "closed", "as": "hb"},
+        {"do": "active", "count": 0},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h2", "role": "host", "lane": "interactive"},
+        {"do": "send", "as": "c2", "data": "new stay"},
+        {"do": "recv", "as": "h2"}
+      ],
+      "want": ["c=101", "hb=101", "c!1008 room message cap reached", "hb!1008 room message cap reached", "active=0", "c2=101", "h2=101", "h2<new stay"]
+    },
+    {
+      "id": "byte-cap",
+      "why": "the message that would pass the byte cap ends the stay",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "bulk"},
+        {"do": "join", "as": "h", "role": "host", "lane": "bulk"},
+        {"do": "send_many", "as": "c", "count": 3, "size": 400000},
+        {"do": "recv_many", "as": "h", "count": 2},
+        {"do": "closed", "as": "h"},
+        {"do": "closed", "as": "c"},
+        {"do": "active", "count": 0}
+      ],
+      "want": ["c=101", "h=101", "h<2 in order", "h!1008 room byte cap reached", "c!1008 room byte cap reached", "active=0"]
+    },
+    {
+      "id": "lifetime",
+      "why": "a stay ends at its lifetime, and the room can be joined again",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "bulk"},
+        {"do": "closed", "as": "c"},
+        {"do": "closed", "as": "h"},
+        {"do": "active", "count": 0},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "active", "count": 1}
+      ],
+      "want": ["c=101", "h=101", "c!1008 room lifetime reached", "h!1008 room lifetime reached", "active=0", "c2=101", "active=1"]
+    },
+    {
+      "id": "text-message",
+      "why": "a text message closes its own socket only",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "send_text", "as": "c", "data": "text"},
+        {"do": "closed", "as": "c"},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "send", "as": "c2", "data": "up"},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["c=101", "h=101", "c!1003 room messages are binary", "c2=101", "h<up"]
+    },
+    {
+      "id": "too-big",
+      "why": "a message over 512 KiB closes its own socket only",
+      "steps": [
+        {"do": "join", "as": "c", "role": "caller", "lane": "interactive"},
+        {"do": "join", "as": "h", "role": "host", "lane": "interactive"},
+        {"do": "send_many", "as": "c", "count": 1, "size": 524289},
+        {"do": "closed", "as": "c"},
+        {"do": "join", "as": "c2", "role": "caller", "lane": "interactive"},
+        {"do": "send", "as": "c2", "data": "up"},
+        {"do": "recv", "as": "h"}
+      ],
+      "want": ["c=101", "h=101", "c!1009 message too big", "c2=101", "h<up"]
+    },
+    {
+      "id": "active-limit",
+      "why": "a full broker refuses new rooms, never a join to an occupied one",
+      "steps": [
+        {"do": "join", "as": "r1", "role": "caller", "lane": "interactive", "room": "1"},
+        {"do": "join", "as": "r2", "role": "caller", "lane": "interactive", "room": "2"},
+        {"do": "join", "as": "r3", "role": "caller", "lane": "interactive", "room": "3"},
+        {"do": "join", "as": "r4", "role": "caller", "lane": "interactive", "room": "4"},
+        {"do": "active", "count": 4},
+        {"do": "join", "as": "r5", "role": "caller", "lane": "interactive", "room": "5"},
+        {"do": "join", "as": "h1", "role": "host", "lane": "interactive", "room": "1"},
+        {"do": "join", "as": "r1b", "role": "caller", "lane": "interactive", "room": "1"},
+        {"do": "closed", "as": "r1"},
+        {"do": "leave", "as": "r2"},
+        {"do": "active", "count": 3},
+        {"do": "join", "as": "r5b", "role": "caller", "lane": "interactive", "room": "5"}
+      ],
+      "want": ["r1=101", "r2=101", "r3=101", "r4=101", "active=4", "r5=429", "h1=101", "r1b=101", "r1!4001 replaced by a newer join", "active=3", "r5b=101"]
+    }
+  ]
+}

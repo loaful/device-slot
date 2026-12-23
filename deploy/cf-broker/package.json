@@ -11,6 +11,7 @@
     "test:page": "vitest run --config vitest.page.config.ts",
     "test": "npm run typecheck && npm run validate && npm run test:unit && npm run test:page",
     "test:interop": "vitest run --config vitest.interop.config.ts",
+    "evidence:room": "ROOM_EVIDENCE=write vitest run --config vitest.interop.config.ts interop/room.test.ts",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },
