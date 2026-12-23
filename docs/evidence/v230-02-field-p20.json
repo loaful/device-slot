@@ -1,0 +1,724 @@
+{
+ "recorded_at": "2026-12-23T14:24:19Z",
+ "commit": "10f733f",
+ "device": "Huawei P20 (EML-AL00)",
+ "part_of_the_goal_check": false,
+ "why": "the Pixel 9 was locked when the final code was ready; these runs show that code on a real phone and are not comparable with the Pixel 9's in milliseconds",
+ "host_network_changes": 0,
+ "runs_not_counted": [],
+ "setup": {
+  "lender": "the Host Mac, a Huawei P20 (Android 10) over Wi-Fi debugging, unmodified build of the commit",
+  "borrower": "this Mac, the same commit plus a test-only switch that drops the lease's UDP packets inside the process",
+  "relay": "broker of the commit on this Mac's loopback behind a proxy that adds 100 ms each way per side; the Host Mac reaches it over ssh",
+  "direct": "the office network, host candidates only",
+  "picture": "Settings scrolling on the phone; 924x1920 on direct, 492x1024 on the relay, so every change between direct and relay restarts the encoder until Goal 04",
+  "input": "an echo on the screen's control stream every 50 ms; it waits while the capture restarts",
+  "lender_session": "the SSH session that started each lend stayed open: macOS lets a detached worker use the local network only that long, and without it most leases began on the relay"
+ },
+ "gates": "spec section 9, row 6 for the direct rows and row 7 for the relay cut; a gap over its gate is listed under missed, for Goal 05 to judge",
+ "not_shown": [
+  "the Host changing its own address: the hermetic matrix covers it, both sides moving",
+  "the deployed broker",
+  "TURN"
+ ],
+ "rows": [
+  {
+   "id": "direct-dies",
+   "runs": 5,
+   "picture_ms_max": 3044,
+   "picture_ms_median": 2666,
+   "picture_gate_ms": 1400,
+   "input_ms_max": 3212,
+   "input_ms_median": 3086,
+   "input_gate_ms": 1600,
+   "missed_picture": 5,
+   "missed_input": 5,
+   "broken_streams": 0,
+   "hash_errors": 0,
+   "late_command_failures": 0,
+   "each": [
+    {
+     "cut": "both directions",
+     "path_at_start": "direct_lan",
+     "picture_ms": 3044,
+     "input_ms": 2549,
+     "long_command_ms": 950,
+     "capture_restarts_ms": [
+      2080
+     ],
+     "commands": 21,
+     "late_command_failures": 0,
+     "slowest_command_ms": 660,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2617,
+     "input_ms": 3087,
+     "long_command_ms": 953,
+     "capture_restarts_ms": [
+      1670
+     ],
+     "commands": 21,
+     "late_command_failures": 0,
+     "slowest_command_ms": 800,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2615,
+     "input_ms": 3086,
+     "long_command_ms": 933,
+     "capture_restarts_ms": [
+      1670
+     ],
+     "commands": 21,
+     "late_command_failures": 0,
+     "slowest_command_ms": 910,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2777,
+     "input_ms": 3212,
+     "long_command_ms": 951,
+     "capture_restarts_ms": [
+      1820
+     ],
+     "commands": 21,
+     "late_command_failures": 0,
+     "slowest_command_ms": 740,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2666,
+     "input_ms": 3085,
+     "long_command_ms": 933,
+     "capture_restarts_ms": [
+      1710
+     ],
+     "commands": 21,
+     "late_command_failures": 0,
+     "slowest_command_ms": 970,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "direct-dies-one-way",
+   "runs": 10,
+   "picture_ms_max": 2859,
+   "picture_ms_median": 2570,
+   "picture_gate_ms": 1400,
+   "input_ms_max": 2705,
+   "input_ms_median": 2559,
+   "input_gate_ms": 1600,
+   "missed_picture": 10,
+   "missed_input": 10,
+   "broken_streams": 0,
+   "hash_errors": 0,
+   "late_command_failures": 0,
+   "each": [
+    {
+     "cut": "to the borrower",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2431,
+     "input_ms": 1738,
+     "long_command_ms": 931,
+     "capture_restarts_ms": [
+      1460
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 770,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the lender",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2561,
+     "input_ms": 2614,
+     "long_command_ms": 126,
+     "capture_restarts_ms": [
+      1690
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 720,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the borrower",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2570,
+     "input_ms": 1870,
+     "long_command_ms": 984,
+     "capture_restarts_ms": [
+      1630
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 560,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the lender",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2484,
+     "input_ms": 2559,
+     "long_command_ms": 149,
+     "capture_restarts_ms": [
+      1640
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 770,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the borrower",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2620,
+     "input_ms": 1899,
+     "long_command_ms": 987,
+     "capture_restarts_ms": [
+      1670
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 710,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the lender",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2507,
+     "input_ms": 2631,
+     "long_command_ms": 125,
+     "capture_restarts_ms": [
+      1650
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 810,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the borrower",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2649,
+     "input_ms": 1933,
+     "long_command_ms": 937,
+     "capture_restarts_ms": [
+      1710
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 760,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the lender",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2643,
+     "input_ms": 2678,
+     "long_command_ms": 91,
+     "capture_restarts_ms": [
+      1750
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 570,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the borrower",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2859,
+     "input_ms": 2136,
+     "long_command_ms": 932,
+     "capture_restarts_ms": [
+      1900
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 600,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "to the lender",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2531,
+     "input_ms": 2705,
+     "long_command_ms": 95,
+     "capture_restarts_ms": [
+      1700
+     ],
+     "commands": 24,
+     "late_command_failures": 0,
+     "slowest_command_ms": 810,
+     "uploads": 4,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 2,
+      "reconnects": 1,
+      "switches": 0
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "direct-dies-and-returns",
+   "runs": 5,
+   "picture_ms_max": 2696,
+   "picture_ms_median": 2567,
+   "picture_gate_ms": 1400,
+   "input_ms_max": 3104,
+   "input_ms_median": 3013,
+   "input_gate_ms": 1600,
+   "missed_picture": 5,
+   "missed_input": 5,
+   "broken_streams": 0,
+   "hash_errors": 0,
+   "late_command_failures": 0,
+   "each": [
+    {
+     "cut": "both directions, 6 s",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2465,
+     "input_ms": 1955,
+     "long_command_ms": 961,
+     "capture_restarts_ms": [
+      1500,
+      1640
+     ],
+     "commands": 56,
+     "late_command_failures": 0,
+     "slowest_command_ms": 840,
+     "uploads": 10,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "direct_lan",
+      "epoch": 3,
+      "reconnects": 1,
+      "switches": 1
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions, 6 s",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2566,
+     "input_ms": 2080,
+     "long_command_ms": 960,
+     "capture_restarts_ms": [
+      1640,
+      1570
+     ],
+     "commands": 56,
+     "late_command_failures": 0,
+     "slowest_command_ms": 990,
+     "uploads": 10,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "direct_lan",
+      "epoch": 3,
+      "reconnects": 1,
+      "switches": 1
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions, 6 s",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2567,
+     "input_ms": 3013,
+     "long_command_ms": 946,
+     "capture_restarts_ms": [
+      1610,
+      1710
+     ],
+     "commands": 56,
+     "late_command_failures": 0,
+     "slowest_command_ms": 860,
+     "uploads": 10,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "direct_lan",
+      "epoch": 3,
+      "reconnects": 1,
+      "switches": 1
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions, 6 s",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2696,
+     "input_ms": 3104,
+     "long_command_ms": 950,
+     "capture_restarts_ms": [
+      1750,
+      1700
+     ],
+     "commands": 56,
+     "late_command_failures": 0,
+     "slowest_command_ms": 830,
+     "uploads": 10,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "direct_lan",
+      "epoch": 3,
+      "reconnects": 1,
+      "switches": 1
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    },
+    {
+     "cut": "both directions, 6 s",
+     "path_at_start": "direct_lan",
+     "picture_ms": 2599,
+     "input_ms": 3013,
+     "long_command_ms": 935,
+     "capture_restarts_ms": [
+      1630,
+      1680
+     ],
+     "commands": 56,
+     "late_command_failures": 0,
+     "slowest_command_ms": 890,
+     "uploads": 10,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "direct_lan",
+      "epoch": 3,
+      "reconnects": 1,
+      "switches": 1
+     },
+     "missed": [
+      "picture",
+      "input"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "relay-cut-5s",
+   "runs": 5,
+   "picture_ms_max": 5052,
+   "picture_ms_median": 5030,
+   "picture_gate_ms": 6500,
+   "input_ms_max": 5057,
+   "input_ms_median": 5028,
+   "input_gate_ms": 6500,
+   "missed_picture": 0,
+   "missed_input": 0,
+   "broken_streams": 0,
+   "hash_errors": 0,
+   "late_command_failures": 0,
+   "each": [
+    {
+     "cut": "the relay, 5 s",
+     "path_at_start": "relay",
+     "picture_ms": 5052,
+     "input_ms": 5057,
+     "long_command_ms": 5075,
+     "capture_restarts_ms": [],
+     "commands": 16,
+     "late_command_failures": 0,
+     "slowest_command_ms": 4980,
+     "uploads": 3,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 1,
+      "reconnects": 0,
+      "switches": 0
+     },
+     "missed": []
+    },
+    {
+     "cut": "the relay, 5 s",
+     "path_at_start": "relay",
+     "picture_ms": 5030,
+     "input_ms": 5046,
+     "long_command_ms": 5071,
+     "capture_restarts_ms": [],
+     "commands": 16,
+     "late_command_failures": 0,
+     "slowest_command_ms": 5170,
+     "uploads": 3,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 1,
+      "reconnects": 0,
+      "switches": 0
+     },
+     "missed": []
+    },
+    {
+     "cut": "the relay, 5 s",
+     "path_at_start": "relay",
+     "picture_ms": 5023,
+     "input_ms": 5028,
+     "long_command_ms": 5067,
+     "capture_restarts_ms": [],
+     "commands": 16,
+     "late_command_failures": 0,
+     "slowest_command_ms": 5160,
+     "uploads": 3,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 1,
+      "reconnects": 0,
+      "switches": 0
+     },
+     "missed": []
+    },
+    {
+     "cut": "the relay, 5 s",
+     "path_at_start": "relay",
+     "picture_ms": 5002,
+     "input_ms": 5025,
+     "long_command_ms": 5013,
+     "capture_restarts_ms": [],
+     "commands": 16,
+     "late_command_failures": 0,
+     "slowest_command_ms": 5020,
+     "uploads": 3,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 1,
+      "reconnects": 0,
+      "switches": 0
+     },
+     "missed": []
+    },
+    {
+     "cut": "the relay, 5 s",
+     "path_at_start": "relay",
+     "picture_ms": 5030,
+     "input_ms": 5012,
+     "long_command_ms": 5070,
+     "capture_restarts_ms": [],
+     "commands": 16,
+     "late_command_failures": 0,
+     "slowest_command_ms": 5150,
+     "uploads": 3,
+     "hash_errors": 0,
+     "broken": [],
+     "link": {
+      "path": "relay",
+      "epoch": 1,
+      "reconnects": 0,
+      "switches": 0
+     },
+     "missed": []
+    }
+   ]
+  }
+ ]
+}

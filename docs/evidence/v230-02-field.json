@@ -2,13 +2,14 @@
  "recorded_at": "2026-12-23T12:48:10Z",
  "commit": "baa9c00",
  "changed_since": {
-  "commit": "58c672e",
+  "commit": "10f733f",
   "what": [
    "internal/leaseconn/rounds.go: the 15 s before another ICE round now count from when direct stopped serving; before, a round could begin during any outage. No run here had direct away for 15 s and back",
    "internal/route/selector.go: a guard for --transport direct, which these runs did not use",
-   "internal/tunnel: the AES-GCM record code, which nothing called"
+   "internal/tunnel: the AES-GCM record code, which nothing called",
+   "internal/leaseconn/ctl.go and internal/lend/negotiate.go: a third message ends the exchange that makes a lease; it runs before any row's cut"
   ],
-  "why_not_recorded_again": "the phone was locked"
+  "why_not_recorded_again": "the phone was locked; v230-02-field-p20.json has the same scenarios on 10f733f with a Huawei P20"
  },
  "device": "Pixel 9",
  "host_network_changes": 0,
