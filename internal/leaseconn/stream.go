@@ -116,8 +116,19 @@ func (g *guarded) Write(p []byte) (int, error) {
 	if g.asked.Load() == 0 {
 		g.asked.CompareAndSwap(0, time.Now().UnixNano())
 	}
-	n, err := g.FenceGuard.Write(p)
-	return n, g.why(err)
+	if g.class != route.Bulk {
+		n, err := g.FenceGuard.Write(p)
+		return n, g.why(err)
+	}
+	// The guard checks the fence after each wait.
+	for n := 0; ; {
+		part := p[n:min(len(p), n+bulkChunk)]
+		g.c.awaitBulk(len(part))
+		m, err := g.FenceGuard.Write(part)
+		if n += m; err != nil || n == len(p) {
+			return n, g.why(err)
+		}
+	}
 }
 
 func (g *guarded) why(err error) error {
@@ -160,6 +171,9 @@ func (g *guarded) Close() error {
 		g.c.mu.Unlock()
 		if g.opened {
 			g.c.open.Add(-1)
+		}
+		if g.class == route.Picture {
+			g.c.pace.shown(-1)
 		}
 	}
 	return g.FenceGuard.Close()
@@ -301,6 +315,7 @@ func (c *Conn) newGroup(raw *groupRaw) (tunnel.Group, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.pace.shown(1)
 	return &group{guarded: g, raw: raw}, nil
 }
 

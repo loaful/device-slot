@@ -1,9 +1,15 @@
-Lets an application change the network path below a connection's PacketConn.
+Lets an application change the network path below a connection's PacketConn, and
+keeps a sender in slow start while it has nothing to send.
 
 Conn.PathChanged(window) declares what is in flight lost, forgets the old
 path's round trip and probe backoff, and restarts congestion control. With
 window > 0 the new path is a reliable, congestion-controlled byte stream, so a
 fixed window replaces congestion control until the next call.
+
+Slow start ends early when round trips grow. The sender now takes only the round
+trips of flights that filled its window: those of a mere receiver measure the
+queue of the data it receives, which left the first download after an upload in
+congestion avoidance at 32 packets.
 
 scripts/check-quic-patch.sh proves that third_party/quic-go is upstream
 v0.67.0 plus this patch and nothing else.
@@ -91,3 +97,35 @@ v0.67.0 plus this patch and nothing else.
 +func (f *FixedWindow) HasPacingBudget(monotime.Time) bool       { return true }
 +func (f *FixedWindow) CanSend(inFlight protocol.ByteCount) bool { return inFlight < f.W }
 +func (f *FixedWindow) GetCongestionWindow() protocol.ByteCount  { return f.W }
+--- a/internal/congestion/reno_sender.go
++++ b/internal/congestion/reno_sender.go
+@@ -72,6 +72,9 @@
+ 
+ 	maxDatagramSize protocol.ByteCount
+ 
++	// Whether the last ACK was for a flight that filled the window.
++	cwndLimited bool
++
+ 	// nil unless the sender responds to ECN like Prague
+ 	prague *prague
+ 
+@@ -176,7 +179,10 @@
+ }
+ 
+ func (c *renoSender) MaybeExitSlowStart() {
+-	if c.inSlowStart() &&
++	// The round trips of a sender that does not fill its window say nothing about
++	// that window: what delays them is somebody else's queue, such as the one the
++	// peer's own data builds in front of its ACKs.
++	if c.inSlowStart() && c.cwndLimited &&
+ 		c.hybridSlowStart.ShouldExitSlowStart(c.rttStats.LatestRTT(), c.rttStats.MinRTT(), c.congestionWindow/c.maxDatagramSize) {
+ 		// exit slow start
+ 		c.slowStartThreshold = c.congestionWindow
+@@ -189,6 +195,7 @@
+ 	if c.prague != nil {
+ 		ackedBytes = c.prague.OnPacketAcked(pn, ackedBytes, c.largestSent, eventTime)
+ 	}
++	c.cwndLimited = c.isCwndLimited(priorInFlight)
+ 	if c.inRecovery() {
+ 		return
+ 	}

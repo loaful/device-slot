@@ -1,0 +1,101 @@
+package leaseconn
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/loaful/device-slot/internal/route"
+)
+
+const (
+	// bulkQueue is what bulk may keep waiting at the narrowest link of a UDP
+	// route while somebody watches the screen. Inputs and the picture have
+	// connections of their own but share that link, and wait behind it.
+	bulkQueue = 128 << 10
+	bulkChunk = 32 << 10
+	// queueNoise is a queueing delay that is none. A queue of bulkQueue is not
+	// even that long on a fast link, which gets one of twice as much instead.
+	queueNoise = 4 * time.Millisecond
+	// bulkCredit is how far a writer may fall behind and catch up at once.
+	bulkCredit = 5 * time.Millisecond
+	// watchedFor is how long a screen counts as watched after its last picture
+	// group: MJPEG has none open between two frames.
+	watchedFor = 2 * time.Second
+)
+
+// pace holds bulk writes back so that they build no long queue: window bytes
+// are written per round trip, spread over it, and every round trip chooses the
+// window again. Of what was written in the last one, the share min/srtt is what
+// the way itself holds and the rest is queue. So that share plus bulkQueue
+// leaves bulkQueue waiting, whatever the link's rate is and however long the
+// way. Without a queue the window grows by half.
+type pace struct {
+	groups atomic.Int64 // picture groups open
+	last   atomic.Int64 // when the last one closed, in Unix nanoseconds
+
+	mu     sync.Mutex
+	window float64   // bytes
+	chosen time.Time // when window was
+	since  int       // bytes admitted since then
+	free   time.Time // when the last of them is through at this pace
+}
+
+func (p *pace) shown(n int64) {
+	if n < 0 {
+		p.last.Store(time.Now().UnixNano())
+	}
+	p.groups.Add(n)
+}
+
+func (p *pace) watched(now time.Time) bool {
+	return p.groups.Load() > 0 || now.UnixNano()-p.last.Load() < int64(watchedFor)
+}
+
+// admit takes n bytes in at now and returns how long they wait.
+func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	srtt = max(srtt, time.Millisecond)
+	if d := now.Sub(p.chosen); d >= srtt {
+		rate := float64(p.since) / d.Seconds()
+		window := max(bulkQueue, rate*(2*queueNoise).Seconds())
+		if srtt-least < queueNoise {
+			window += 1.5 * rate * srtt.Seconds()
+		} else {
+			window += rate * least.Seconds()
+		}
+		// The measured queue is a round trip old: go half the way.
+		p.window += (window - p.window) / 2
+		p.chosen, p.since = now, 0
+	}
+	if from := now.Add(-bulkCredit); p.free.Before(from) {
+		p.free = from
+	}
+	wait := p.free.Sub(now)
+	p.free = p.free.Add(time.Duration(float64(n) / p.window * float64(srtt)))
+	p.since += n
+	return max(wait, 0)
+}
+
+// awaitBulk waits until n more bytes of bulk may be written, or the access to
+// the device ends. The room has a window of its own (route.Config.PathChanged).
+func (c *Conn) awaitBulk(n int) {
+	now := time.Now()
+	if !c.pace.watched(now) {
+		return
+	}
+	c.mu.Lock()
+	serving := c.status.Serving
+	c.mu.Unlock()
+	if serving != route.Direct && serving != route.TURN {
+		return
+	}
+	st := c.lanes[route.Bulk].conn.Load().ConnectionStats()
+	if d := c.pace.admit(now, n, st.SmoothedRTT, st.MinRTT); d > 0 {
+		select {
+		case <-time.After(d):
+		case <-c.access.Done():
+		}
+	}
+}

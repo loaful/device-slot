@@ -72,6 +72,9 @@ type renoSender struct {
 
 	maxDatagramSize protocol.ByteCount
 
+	// Whether the last ACK was for a flight that filled the window.
+	cwndLimited bool
+
 	// nil unless the sender responds to ECN like Prague
 	prague *prague
 
@@ -176,7 +179,10 @@ func (c *renoSender) GetCongestionWindow() protocol.ByteCount {
 }
 
 func (c *renoSender) MaybeExitSlowStart() {
-	if c.inSlowStart() &&
+	// The round trips of a sender that does not fill its window say nothing about
+	// that window: what delays them is somebody else's queue, such as the one the
+	// peer's own data builds in front of its ACKs.
+	if c.inSlowStart() && c.cwndLimited &&
 		c.hybridSlowStart.ShouldExitSlowStart(c.rttStats.LatestRTT(), c.rttStats.MinRTT(), c.congestionWindow/c.maxDatagramSize) {
 		// exit slow start
 		c.slowStartThreshold = c.congestionWindow
@@ -189,6 +195,7 @@ func (c *renoSender) OnPacketAcked(pn protocol.PacketNumber, ackedBytes, priorIn
 	if c.prague != nil {
 		ackedBytes = c.prague.OnPacketAcked(pn, ackedBytes, c.largestSent, eventTime)
 	}
+	c.cwndLimited = c.isCwndLimited(priorInFlight)
 	if c.inRecovery() {
 		return
 	}

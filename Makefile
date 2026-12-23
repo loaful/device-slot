@@ -21,14 +21,14 @@ test:
 	go test -race ./...
 
 # gate is the full pre-merge check: format, vet, race test suite, the lease
-# matrix and the gaps at its transport again without the race detector, which
-# measures their times (about 15 minutes), and the unmodified black-box CLI
-# contract gate against a fresh build.
+# matrix, the gaps at its transport and bulk beside input again without the race
+# detector, which measures their times (about 15 minutes), and the unmodified
+# black-box CLI contract gate against a fresh build.
 gate: build
 	test -z "$$(gofmt -l .)"
 	go vet ./...
 	go test -race -count=1 -timeout 30m ./...
-	go test -count=1 -p 1 -timeout 30m -run '^(TestMatrix|TestGapsAtTheTransport)$$' ./internal/leaseconn ./internal/cli
+	go test -count=1 -p 1 -timeout 30m -run '^(TestMatrix|TestGapsAtTheTransport|TestInputBesideAnUploadOnDirect|TestDownloadAfterAnUpload)$$' ./internal/leaseconn ./internal/cli
 	@test -n "$(BASH)" || { echo "gate requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
 	$(BASH) $(HOME)/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot
 

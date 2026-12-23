@@ -105,6 +105,7 @@ type Conn struct {
 	heard         [route.Classes]atomic.Int64 // when a packet last arrived, in Unix nanoseconds
 	bytes         counters
 	pictureFell   atomic.Pointer[func()] // of a picture too big for the room
+	pace          pace
 
 	mu         sync.Mutex
 	dataClosed bool
