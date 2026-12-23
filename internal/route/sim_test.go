@@ -800,3 +800,53 @@ func TestDirectOnlySendsNoPacketThroughTheRoom(t *testing.T) {
 		t.Fatalf("signal %q, %d packets through the room", signal, got)
 	}
 }
+
+// Whoever holds the room can keep the peer's data and let it out one frame at
+// a time, also on the sockets that replace the dead one. Data that answers
+// nothing hides neither a dead direction for long nor the end of every route.
+func TestDataWithoutAnAnswerHidesNoDeadRoom(t *testing.T) {
+	for c := Class(0); c < Classes; c++ {
+		for _, reopens := range []bool{false, true} {
+			s := newSim(t, 1, RelayOnly, 2*ms, 40*ms)
+			s.run(2 * time.Second)
+			caller, host := s.side[0], s.side[1]
+			var kept [][]byte
+			host.sel.mu.Lock()
+			p := &host.sel.probes[laneSlot(c)]
+			for range 400 {
+				b := make([]byte, headerBytes+noAck)
+				p.tx++
+				host.sel.cfg.Keys.putHeader(b, p.slot, header{typ: typeData, class: c, counter: p.tx})
+				kept = append(kept, b)
+			}
+			host.sel.mu.Unlock()
+			s.roomCut = [2]bool{!reopens, true}
+			caller.sel.Open(+1)
+			caller.offer(c)
+			from := s.now
+			for _, b := range kept {
+				s.run(500 * ms)
+				if l := s.seat[0][c]; l != nil {
+					caller.sel.ReceiveRoom(c, l, b, func(Class, []byte) {})
+				}
+				if un, past := caller.sel.Unheard(), s.now-from; un < past-time.Second {
+					t.Fatalf("%v, reopens %v: unheard for %v, %v after the cut", c, reopens, un, past)
+				}
+			}
+			within := silenceRoom + 200*ms
+			if c != Interactive { // nor has it measured this socket's round trip
+				within = guessRTT + guessRTT*3/2 + flowGrace + 200*ms
+			}
+			found := false
+			for _, e := range caller.ev {
+				found = found || e.What == "suspect" && e.Slot == "relay/"+c.String() && e.At > from && e.At-from <= within
+			}
+			if !found {
+				t.Errorf("%v, reopens %v: not suspected within %v\n%s", c, reopens, within, s.trace())
+			}
+			if n := caller.count("opened"); reopens && n < Classes+1 {
+				t.Errorf("%v: only %d sockets opened", c, n)
+			}
+		}
+	}
+}

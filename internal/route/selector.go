@@ -360,7 +360,7 @@ func (s *Selector) Status() Status {
 
 // Unheard is how long nothing at all has proven a route to the peer: since its
 // last frame, or since its last answer when it was asked. That a socket opened
-// proves nothing, whoever opened it.
+// proves nothing, whoever opened it, and neither does data that answers nothing.
 func (s *Selector) Unheard() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -371,7 +371,7 @@ func (s *Selector) Unheard() time.Duration {
 	heard := s.startedAt
 	for i := range s.probes {
 		if p := &s.probes[i]; !p.slot.relay() || s.cfg.Mode != DirectOnly {
-			heard = max(heard, min(p.heard, now-p.silence(now)))
+			heard = max(heard, p.alive)
 		}
 	}
 	return now - heard
@@ -1140,7 +1140,7 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 		switch h.typ {
 		case typeData:
 			s.lanes[h.class].asksAt, s.lanes[h.class].nudged = never, 0
-			if x.relay() && len(body) >= noAck {
+			if x > slotRelay && len(body) >= noAck {
 				p.flow = now
 			}
 		case typePing:

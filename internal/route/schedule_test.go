@@ -21,6 +21,7 @@ type scheduleEvidence struct {
 	ForcedRelayRuns        int     `json:"forced_relay_runs"`
 	ForcedRelayUDPCalls    int     `json:"forced_relay_udp_calls"`
 	BusyRelayRuns          int     `json:"busy_relay_runs"`
+	BusySocketDeaths       int     `json:"busy_socket_deaths"`
 	SingleSocketDeaths     int     `json:"single_socket_deaths"`
 	SingleSocketDeathsMiss int     `json:"single_socket_deaths_missed"`
 	SlowestSuspicionMS     int     `json:"slowest_suspicion_ms"`
@@ -60,7 +61,7 @@ func TestRandomSchedules(t *testing.T) {
 	for kind, first := range ev.first {
 		t.Errorf("%s: %d; first: %s", kind, ev.failed[kind], first)
 	}
-	if ev.Runs < 1000 || ev.BusyRelayRuns < 10 || ev.ForcedRelayRuns == 0 || ev.Cuts == 0 || ev.SingleSocketDeaths == 0 {
+	if ev.Runs < 1000 || ev.BusyRelayRuns < 10 || ev.ForcedRelayRuns == 0 || ev.Cuts == 0 || ev.SingleSocketDeaths == 0 || ev.BusySocketDeaths == 0 {
 		t.Errorf("the schedules covered too little: %+v", ev.Runs)
 	}
 	b, err := json.MarshalIndent(ev, "", "  ")
@@ -119,7 +120,10 @@ func schedule(t *testing.T, ev *scheduleEvidence, i int) {
 			}
 			// QUIC stops at the class's queue limit; so does this.
 			for from.sel.lanes[Bulk].bytes < queueLimit && from.sel.via[Bulk] != viaNone {
-				_ = from.sel.Send(Bulk, make([]byte, 1200))
+				had := from.sel.lanes[Bulk].bytes
+				if _ = from.sel.Send(Bulk, make([]byte, 1200)); from.sel.lanes[Bulk].bytes == had {
+					break // it takes none now
+				}
 			}
 			s.at(ms, fill)
 		}
@@ -145,7 +149,8 @@ func schedule(t *testing.T, ev *scheduleEvidence, i int) {
 		}
 		s.run([]time.Duration{20 * ms, 300 * ms, 2 * time.Second, 6 * time.Second}[s.rnd.Intn(4)] * time.Duration(1+s.rnd.Intn(100)) / 50)
 	}
-	flood = false
+	// Half of the busy ones end during the upload.
+	flood = flood && s.rnd.Intn(2) == 0
 
 	ev.mu.Lock()
 	defer ev.mu.Unlock()
@@ -169,7 +174,7 @@ func schedule(t *testing.T, ev *scheduleEvidence, i int) {
 		ev.ForcedRelayUDPCalls += s.udpCalls
 	}
 	if kind == Relay && i/3%2 == 0 {
-		s.socketDeath(ev, where)
+		s.socketDeath(ev, where, flood)
 	} else if loss == 0 {
 		s.cut(ev, where, kind)
 	}
@@ -277,10 +282,17 @@ func (s *sim) cut(ev *scheduleEvidence, where string, kind Kind) {
 
 // socketDeath kills one room socket while the others carry traffic, and checks
 // that its lane carries packets both ways again.
-func (s *sim) socketDeath(ev *scheduleEvidence, where string) {
+func (s *sim) socketDeath(ev *scheduleEvidence, where string, flooded bool) {
 	s.run(3 * time.Second)
-	s.roomRate = 0
 	c, i := Class(s.rnd.Intn(Classes)), s.rnd.Intn(2)
+	wait := time.Duration(0)
+	if flooded {
+		// What the room holds ahead of the peer's word that it hears nothing.
+		wait = 2 * time.Duration(float64(Classes*s.roomBuffer)/float64(s.roomRate)*float64(time.Second))
+		ev.BusySocketDeaths++
+	} else {
+		s.roomRate = 0
+	}
 	for x := range Class(Classes) {
 		if x != c {
 			var again func()
@@ -304,19 +316,23 @@ func (s *sim) socketDeath(ev *scheduleEvidence, where string) {
 	if how == 1 {
 		sender = s.side[1-i]
 	}
-	_ = sender.sel.Send(c, packet(pktNoise, 0, 0))
-	s.run(max(silenceRoom, guessRTT*3/2) + guessRTT + s.roomRTT*2 + s.dialTime + 100*ms)
+	sender.offer(c)
+	s.run(max(silenceRoom, guessRTT*3/2) + guessRTT + s.roomRTT*2 + s.dialTime + 100*ms + wait)
 	ev.SingleSocketDeaths++
 	var got [2]bool
 	for side, e := range s.side {
+		before := e.noise
 		e.noise = func(x Class) {
 			if x == c {
 				got[side] = true
 			}
+			if before != nil {
+				before(x)
+			}
 		}
-		_ = e.sel.Send(c, packet(pktNoise, 0, 0))
+		e.offer(c)
 	}
-	s.run(s.roomRTT + 50*ms)
+	s.run(s.roomRTT + 50*ms + wait)
 	if !got[0] || !got[1] {
 		ev.SingleSocketDeathsMiss++
 		ev.fail("missed socket death", "%s: side %d's %v socket (kind %d) died at %v; heard since: %v\n%s", where, i, c, how, from, got, s.trace())
