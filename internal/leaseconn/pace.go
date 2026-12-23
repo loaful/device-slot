@@ -29,16 +29,19 @@ const (
 // window again. Of what was written in the last one, the share min/srtt is what
 // the way itself holds and the rest is queue. So that share plus bulkQueue
 // leaves bulkQueue waiting, whatever the link's rate is and however long the
-// way. Without a queue the window grows by half.
+// way. Without a queue the window grows by half. A round trip in which the
+// writer used less than half of it changes nothing: the next transfer starts
+// with what the last one found out.
 type pace struct {
 	groups atomic.Int64 // picture groups open
 	last   atomic.Int64 // when the last one closed, in Unix nanoseconds
 
-	mu     sync.Mutex
-	window float64   // bytes
-	chosen time.Time // when window was
-	since  int       // bytes admitted since then
-	free   time.Time // when the last of them is through at this pace
+	mu      sync.Mutex
+	window  float64   // bytes
+	settled bool      // window has met a queue: from here on it moves by halves
+	chosen  time.Time // when window was
+	since   int       // bytes admitted since then
+	free    time.Time // when the last of them is through at this pace
 }
 
 func (p *pace) shown(n int64) {
@@ -59,14 +62,25 @@ func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) time.Durat
 	srtt = max(srtt, time.Millisecond)
 	if d := now.Sub(p.chosen); d >= srtt {
 		rate := float64(p.since) / d.Seconds()
+		used := rate * srtt.Seconds()
 		window := max(bulkQueue, rate*(2*queueNoise).Seconds())
-		if srtt-least < queueNoise {
-			window += 1.5 * rate * srtt.Seconds()
-		} else {
+		queued := srtt-least >= queueNoise
+		if queued {
 			window += rate * least.Seconds()
+		} else {
+			window += 1.5 * used
 		}
-		// The measured queue is a round trip old: go half the way.
-		p.window += (window - p.window) / 2
+		switch {
+		case p.window == 0:
+			p.window = bulkQueue
+		case used < p.window/2: // the writer had less to write: this says nothing
+		case !p.settled && !queued:
+			p.window = window
+		default:
+			// The measured queue is a round trip old: go half the way.
+			p.window += (window - p.window) / 2
+			p.settled = true
+		}
 		p.chosen, p.since = now, 0
 	}
 	if from := now.Add(-bulkCredit); p.free.Before(from) {
@@ -78,13 +92,18 @@ func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) time.Durat
 	return max(wait, 0)
 }
 
+// forgive drops what the writers owe: nobody watched, so none of them waited.
+func (p *pace) forgive() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.free = time.Time{}
+}
+
 // awaitBulk waits until n more bytes of bulk may be written, or the access to
-// the device ends. The room has a window of its own (route.Config.PathChanged).
+// the device ends. While nobody watches the screen it only measures, so that a
+// screen opened beside a transfer finds the window that fits. The room has a
+// window of its own (route.Config.PathChanged).
 func (c *Conn) awaitBulk(n int) {
-	now := time.Now()
-	if !c.pace.watched(now) {
-		return
-	}
 	c.mu.Lock()
 	serving := c.status.Serving
 	c.mu.Unlock()
@@ -92,7 +111,13 @@ func (c *Conn) awaitBulk(n int) {
 		return
 	}
 	st := c.lanes[route.Bulk].conn.Load().ConnectionStats()
-	if d := c.pace.admit(now, n, st.SmoothedRTT, st.MinRTT); d > 0 {
+	now := time.Now()
+	d := c.pace.admit(now, n, st.SmoothedRTT, st.MinRTT)
+	if !c.pace.watched(now) {
+		c.pace.forgive()
+		return
+	}
+	if d > 0 {
 		select {
 		case <-time.After(d):
 		case <-c.access.Done():
