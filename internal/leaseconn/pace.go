@@ -42,7 +42,7 @@ type pace struct {
 	chosen  time.Time     // when window was
 	since   int           // bytes admitted since then
 	free    time.Time     // when the last of them is through at this pace
-	freed   chan struct{} // closed when nobody waits for free any more
+	freed   chan struct{} // closed when what was admitted until then need not wait
 }
 
 func (p *pace) shown(n int64) {
@@ -56,8 +56,9 @@ func (p *pace) watched(now time.Time) bool {
 	return p.groups.Load() > 0 || now.UnixNano()-p.last.Load() < int64(watchedFor)
 }
 
-// admit takes n bytes in at now and returns how long they wait.
-func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) time.Duration {
+// admit takes n bytes in at now and returns how long they wait, unless freed
+// closes before that.
+func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) (wait time.Duration, freed <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	srtt = max(srtt, time.Millisecond)
@@ -87,10 +88,13 @@ func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) time.Durat
 	if from := now.Add(-bulkCredit); p.free.Before(from) {
 		p.free = from
 	}
-	wait := p.free.Sub(now)
+	wait = max(p.free.Sub(now), 0)
 	p.free = p.free.Add(time.Duration(float64(n) / p.window * float64(srtt)))
 	p.since += n
-	return max(wait, 0)
+	if p.freed == nil {
+		p.freed = make(chan struct{})
+	}
+	return wait, p.freed
 }
 
 // forgive drops what the writers owe, because nobody watches: those that come
@@ -102,25 +106,6 @@ func (p *pace) forgive() {
 	if p.freed != nil {
 		close(p.freed)
 		p.freed = nil
-	}
-}
-
-// wait sleeps for d, or until the writers are forgiven or done closes.
-func (p *pace) wait(d time.Duration, done <-chan struct{}) {
-	p.mu.Lock()
-	if p.free.IsZero() { // forgiven since it was admitted
-		p.mu.Unlock()
-		return
-	}
-	if p.freed == nil {
-		p.freed = make(chan struct{})
-	}
-	freed := p.freed
-	p.mu.Unlock()
-	select {
-	case <-time.After(d):
-	case <-freed:
-	case <-done:
 	}
 }
 
@@ -137,12 +122,16 @@ func (c *Conn) awaitBulk(n int) {
 	}
 	st := c.lanes[route.Bulk].conn.Load().ConnectionStats()
 	now := time.Now()
-	d := c.pace.admit(now, n, st.SmoothedRTT, st.MinRTT)
+	d, freed := c.pace.admit(now, n, st.SmoothedRTT, st.MinRTT)
 	if !c.pace.watched(now) {
 		c.pace.forgive()
 		return
 	}
 	if d > 0 {
-		c.pace.wait(d, c.access.Done())
+		select {
+		case <-time.After(d):
+		case <-freed:
+		case <-c.access.Done():
+		}
 	}
 }

@@ -2,7 +2,6 @@ package leaseconn
 
 import (
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -37,7 +36,8 @@ func TestBulkKeepsAShortQueue(t *testing.T) {
 					now = acks[0].at
 					continue
 				}
-				now = now.Add(p.admit(now, bulkChunk, srtt, least))
+				wait, _ := p.admit(now, bulkChunk, srtt, least)
+				now = now.Add(wait)
 				if free.Before(now) {
 					free = now
 				}
@@ -61,26 +61,34 @@ func TestBulkKeepsAShortQueue(t *testing.T) {
 }
 
 // Several bulk streams wait their turn beside a watched screen. When a writer
-// finds that nobody watches any more, none of them waits on.
+// finds that nobody watches any more, none of them waits on, also when somebody
+// watches again at once; those that come then wait as before.
 func TestNoWriterWaitsForAScreenNobodyWatches(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		var p pace
-		start, ended := time.Now(), make(chan time.Duration)
-		const writers = 32
-		for range writers {
-			d := p.admit(time.Now(), bulkChunk, 200*time.Millisecond, 200*time.Millisecond)
-			go func() {
-				p.wait(d, nil)
-				ended <- time.Since(start)
-			}()
+	var p pace
+	now, far := time.Unix(1000, 0), 200*time.Millisecond
+	closed := func(c <-chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		default:
+			return false
 		}
-		synctest.Wait()
-		p.forgive()
-		for range writers {
-			if d := <-ended; d > 0 {
-				t.Fatalf("a writer waited %v more", d)
-			}
+	}
+	var before []<-chan struct{}
+	for range 32 {
+		_, freed := p.admit(now, bulkChunk, far, far)
+		before = append(before, freed)
+	}
+	p.forgive()
+	first, _ := p.admit(now, bulkChunk, far, far)
+	second, after := p.admit(now, bulkChunk, far, far)
+	for _, freed := range before {
+		if !closed(freed) {
+			t.Fatal("a writer admitted before still waits")
 		}
-	})
+	}
+	if first != 0 || second <= 0 || closed(after) {
+		t.Errorf("afterwards the first waits %v, the second %v, freed %v", first, second, closed(after))
+	}
 }
