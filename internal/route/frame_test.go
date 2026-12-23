@@ -125,6 +125,24 @@ func TestReplayedFramesProveNothing(t *testing.T) {
 	}
 }
 
+// Under forced direct the room carries signals, and no peer can make it carry
+// more.
+func TestDirectOnlyTakesNoPacketFromTheRoom(t *testing.T) {
+	caller, host := testKeys(t)
+	for mode, want := range map[Mode]int{DirectOnly: 0, RelayOnly: 1} {
+		s := New(Config{Mode: mode, Keys: host, Now: func() time.Duration { return time.Second }, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
+		l := newPipe()
+		s.probes[slotRelay].open(l, time.Second)
+		msg := append(make([]byte, headerBytes), 0, 3, 'p', 'k', 't')
+		caller.putHeader(msg, slotRelay, header{typ: typeData, class: Interactive, counter: 1})
+		got := 0
+		s.ReceiveRoom(Interactive, l, msg, func(Class, []byte) { got++ })
+		if got != want {
+			t.Errorf("mode %v: %d packets came in through the room, want %d", mode, got, want)
+		}
+	}
+}
+
 // TestCloseWaitsForNoPeer is the order of Owner Stop: a sender blocked behind
 // a stalled room socket returns, whatever the peer does.
 func TestCloseWaitsForNoPeer(t *testing.T) {

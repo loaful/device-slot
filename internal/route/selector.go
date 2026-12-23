@@ -1152,7 +1152,7 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 		}
 	}
 	s.mu.Unlock()
-	if h.typ == typeData {
+	if h.typ == typeData && !(x.relay() && s.cfg.Mode == DirectOnly) {
 		_ = packets(x, body, func(pkt []byte) { deliver(h.class, pkt) })
 	}
 }

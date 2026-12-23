@@ -120,6 +120,36 @@ func TestNoRoundAfterTheAccessEnded(t *testing.T) {
 	}
 }
 
+// A round waits for the sockets of the one before it. When the lease ends
+// meanwhile, it opens none.
+func TestAWaitingRoundEndsWithTheAccess(t *testing.T) {
+	t.Parallel()
+	var begun atomic.Int32
+	release := make(chan struct{})
+	p := newPair(t, lend.TransportAuto, func(c *Config) {
+		c.Round = func(context.Context, lend.RoundRequest) (lend.UDPRoute, *tunnel.PathAttribution, error) {
+			if !c.Caller {
+				begun.Add(1)
+				<-release // slow to give up its sockets
+			}
+			return nil, nil, errors.New("no route")
+		}
+	})
+	p.add(t, newWire(tunnel.PathDirectLAN))
+	p.connect(t)
+	p.host.rounds.start(route.Direct, 1)
+	for begun.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	second := p.host.rounds.start(route.Direct, 2)
+	_ = p.host.CloseDataLane()
+	close(release)
+	<-second
+	if n := begun.Load(); n != 1 {
+		t.Fatalf("%d rounds began, the second after the stop", n)
+	}
+}
+
 func wave(k route.Kind, id uint32) []byte {
 	body, _ := json.Marshal(lend.PathCandidates{Attempt: 1, Ufrag: "u", Pwd: "p"})
 	return signal(sigWave, k, id, part{}, 1, body)
