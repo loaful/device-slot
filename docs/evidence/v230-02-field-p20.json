@@ -2,10 +2,13 @@
  "recorded_at": "2026-12-23T14:24:19Z",
  "commit": "10f733f",
  "changed_since": {
-  "commit": "f5ca042",
+  "commit": "aaa49f6",
   "what": [
    "internal/lend/negotiate.go: the end of /v1/lend ends a Host that has not answered the Caller yet; every run here had its answer",
-   "internal/route: on a room socket the peer's data excuses a missing answer for 5 s at most and always asks for one, and the 120 s without a route count from the last frame that proved one. The runs here that used the relay ran under the rule before it; the hermetic matrix has the new one"
+   "internal/route: on a room socket the peer's data excuses a missing answer for 5 s at most and always asks for one, and the 120 s without a route count from the last frame that proved one. The runs here that used the relay ran under the rule before it; the hermetic matrix has the new one",
+   "internal/route and internal/leaseconn: each connection waits for its own room socket before its handshake, and the first frame on a room socket is answered; only the making of a lease on the relay differs",
+   "internal/leaseconn/pace.go and stream.go: bulk on a UDP route is paced by the queue it measures while the screen is watched; v230-02-compare-p20.json has uploads and direct dying with it",
+   "third_party/quic-go: slow start does not end by the round trips of a sender that does not fill its window"
   ]
  },
  "device": "Huawei P20 (EML-AL00)",

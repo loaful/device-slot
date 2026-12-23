@@ -1,0 +1,1440 @@
+{
+  "recorded_at": "2026-12-23T23:49:00Z",
+  "what": "v2.2.0 against 2.3.0 on a real phone, run in turn on the same phone, network and evening",
+  "device": "Huawei P20 (EML-AL00)",
+  "part_of_the_goal_check": false,
+  "host_network_changes": 0,
+  "runs_not_counted": [],
+  "setup": {
+    "lender": "the Host Mac, a Huawei P20 (Android 10) over Wi-Fi debugging, unmodified build of each version",
+    "borrower": "this Mac, each version plus a test-only switch that drops, delays or limits the lease's UDP packets inside the process",
+    "relay": "each version's own broker on this Mac's loopback behind a proxy that adds 100 ms each way per side; the Host Mac reaches it over ssh"
+  },
+  "rounds": [
+    {
+      "commit": "1ee8ce4",
+      "order": "old and new in turn, the first of a pair changes every round",
+      "rows": [
+        {
+          "scenario": "swipes, direct",
+          "v2.2.0": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.08,
+              "min": 2.01,
+              "max": 2.09
+            },
+            "fps": {
+              "median": 57.7,
+              "min": 55.8,
+              "max": 58.3
+            },
+            "picture_gap_p95_ms": {
+              "median": 29.5,
+              "min": 27.5,
+              "max": 32.4
+            },
+            "picture_gap_max_ms": {
+              "median": 40.6,
+              "min": 37.2,
+              "max": 57.8
+            },
+            "tap_ack_ms": {
+              "median": 6.3,
+              "min": 5.9,
+              "max": 6.7
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 5,
+            "setup_s": {
+              "median": 1.87,
+              "min": 1.85,
+              "max": 1.97
+            },
+            "fps": {
+              "median": 57.3,
+              "min": 56.3,
+              "max": 59.7
+            },
+            "picture_gap_p95_ms": {
+              "median": 29.0,
+              "min": 25.3,
+              "max": 32.8
+            },
+            "picture_gap_max_ms": {
+              "median": 41.7,
+              "min": 38.3,
+              "max": 75.5
+            },
+            "tap_ack_ms": {
+              "median": 6.1,
+              "min": 5.7,
+              "max": 7.3
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        },
+        {
+          "scenario": "swipes, relay",
+          "v2.2.0": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.67,
+              "min": 2.65,
+              "max": 2.78
+            },
+            "fps": {
+              "median": 12.1,
+              "min": 9.9,
+              "max": 12.4
+            },
+            "picture_gap_p95_ms": {
+              "median": 116.1,
+              "min": 105.8,
+              "max": 134.3
+            },
+            "picture_gap_max_ms": {
+              "median": 256.3,
+              "min": 121.5,
+              "max": 275.7
+            },
+            "tap_ack_ms": {
+              "median": 410.3,
+              "min": 408.7,
+              "max": 411.3
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 5,
+            "setup_s": {
+              "median": 3.14,
+              "min": 3.11,
+              "max": 3.24
+            },
+            "fps": {
+              "median": 12.4,
+              "min": 11.7,
+              "max": 13.4
+            },
+            "picture_gap_p95_ms": {
+              "median": 133.7,
+              "min": 120.7,
+              "max": 138.5
+            },
+            "picture_gap_max_ms": {
+              "median": 237.0,
+              "min": 140.9,
+              "max": 298.1
+            },
+            "tap_ack_ms": {
+              "median": 409.3,
+              "min": 408.2,
+              "max": 411.3
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        },
+        {
+          "scenario": "swipes beside an upload at full speed, direct",
+          "v2.2.0": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.1,
+              "min": 2.07,
+              "max": 2.14
+            },
+            "fps": {
+              "median": 47.2,
+              "min": 45.3,
+              "max": 50.8
+            },
+            "picture_gap_p95_ms": {
+              "median": 55.7,
+              "min": 52.4,
+              "max": 62.4
+            },
+            "picture_gap_max_ms": {
+              "median": 76.4,
+              "min": 68.3,
+              "max": 98.4
+            },
+            "tap_ack_ms": {
+              "median": 10.9,
+              "min": 9.3,
+              "max": 17.2
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 1.0,
+              "min": 0.9,
+              "max": 1.0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 5,
+            "setup_s": {
+              "median": 1.94,
+              "min": 1.88,
+              "max": 2.01
+            },
+            "fps": {
+              "median": 45.0,
+              "min": 41.4,
+              "max": 54.3
+            },
+            "picture_gap_p95_ms": {
+              "median": 69.1,
+              "min": 52.1,
+              "max": 80.1
+            },
+            "picture_gap_max_ms": {
+              "median": 113.1,
+              "min": 65.0,
+              "max": 122.3
+            },
+            "tap_ack_ms": {
+              "median": 12.7,
+              "min": 9.3,
+              "max": 16.9
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 1.0,
+              "min": 0.9,
+              "max": 1.1
+            }
+          }
+        },
+        {
+          "scenario": "swipes beside an upload, direct with 40 ms and 20 Mbps",
+          "v2.2.0": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.28,
+              "min": 2.26,
+              "max": 2.34
+            },
+            "fps": {
+              "median": 31.0,
+              "min": 24.8,
+              "max": 40.7
+            },
+            "picture_gap_p95_ms": {
+              "median": 80.1,
+              "min": 56.5,
+              "max": 104.8
+            },
+            "picture_gap_max_ms": {
+              "median": 133.7,
+              "min": 100.0,
+              "max": 317.2
+            },
+            "tap_ack_ms": {
+              "median": 195.0,
+              "min": 131.6,
+              "max": 208.4
+            },
+            "inputs_refused": {
+              "median": 63,
+              "min": 9,
+              "max": 96
+            },
+            "upload_12mb_s": {
+              "median": 5.4,
+              "min": 5.35,
+              "max": 5.45
+            }
+          },
+          "1ee8ce4": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.03,
+              "min": 2.02,
+              "max": 2.04
+            },
+            "fps": {
+              "median": 46.9,
+              "min": 43.5,
+              "max": 52.7
+            },
+            "picture_gap_p95_ms": {
+              "median": 41.6,
+              "min": 34.6,
+              "max": 56.9
+            },
+            "picture_gap_max_ms": {
+              "median": 86.9,
+              "min": 73.5,
+              "max": 210.3
+            },
+            "tap_ack_ms": {
+              "median": 99.7,
+              "min": 97.3,
+              "max": 103.0
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 20
+            },
+            "upload_12mb_s": {
+              "median": 5.5,
+              "min": 5.5,
+              "max": 5.5
+            }
+          }
+        },
+        {
+          "scenario": "swipes beside an upload, relay",
+          "v2.2.0": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.64,
+              "min": 2.63,
+              "max": 2.86
+            },
+            "fps": {
+              "median": 12.1,
+              "min": 10.4,
+              "max": 12.9
+            },
+            "picture_gap_p95_ms": {
+              "median": 124.3,
+              "min": 103.8,
+              "max": 141.4
+            },
+            "picture_gap_max_ms": {
+              "median": 155.9,
+              "min": 108.9,
+              "max": 280.1
+            },
+            "tap_ack_ms": {
+              "median": 410.2,
+              "min": 408.9,
+              "max": 412.6
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 23.4,
+              "min": 22.4,
+              "max": 24.2
+            }
+          },
+          "1ee8ce4": {
+            "runs": 5,
+            "setup_s": {
+              "median": 3.16,
+              "min": 3.12,
+              "max": 3.33
+            },
+            "fps": {
+              "median": 12.1,
+              "min": 10.9,
+              "max": 12.4
+            },
+            "picture_gap_p95_ms": {
+              "median": 112.8,
+              "min": 105.7,
+              "max": 128.8
+            },
+            "picture_gap_max_ms": {
+              "median": 133.2,
+              "min": 108.2,
+              "max": 229.7
+            },
+            "tap_ack_ms": {
+              "median": 410.4,
+              "min": 408.8,
+              "max": 414.0
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 3.8,
+              "min": 3.8,
+              "max": 3.8
+            }
+          }
+        },
+        {
+          "scenario": "moving picture, direct",
+          "v2.2.0": {
+            "runs": 5,
+            "setup_s": {
+              "median": 2.09,
+              "min": 2.07,
+              "max": 2.19
+            },
+            "fps": {
+              "median": 48,
+              "min": 48,
+              "max": 49
+            },
+            "picture_gap_p95_ms": {
+              "median": 29.3,
+              "min": 27.4,
+              "max": 31.4
+            },
+            "input_ms": {
+              "median": 5.6,
+              "min": 4.9,
+              "max": 5.9
+            }
+          },
+          "1ee8ce4": {
+            "runs": 5,
+            "setup_s": {
+              "median": 1.85,
+              "min": 1.84,
+              "max": 1.92
+            },
+            "fps": {
+              "median": 48,
+              "min": 44,
+              "max": 49
+            },
+            "picture_gap_p95_ms": {
+              "median": 28.9,
+              "min": 26.6,
+              "max": 30.4
+            },
+            "input_ms": {
+              "median": 4.9,
+              "min": 4.6,
+              "max": 5.0
+            }
+          }
+        },
+        {
+          "scenario": "moving picture, relay",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.65,
+              "min": 2.64,
+              "max": 2.67
+            },
+            "fps": {
+              "median": 16.0,
+              "min": 16,
+              "max": 16
+            },
+            "picture_gap_p95_ms": {
+              "median": 60.0,
+              "min": 58.8,
+              "max": 62.8
+            },
+            "input_ms": {
+              "median": 410.1,
+              "min": 408.9,
+              "max": 410.5
+            }
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 3.12,
+              "min": 3.1,
+              "max": 3.19
+            },
+            "fps": {
+              "median": 16.0,
+              "min": 16,
+              "max": 16
+            },
+            "picture_gap_p95_ms": {
+              "median": 61.85,
+              "min": 59.3,
+              "max": 64.5
+            },
+            "input_ms": {
+              "median": 409.85,
+              "min": 408.9,
+              "max": 410.3
+            }
+          }
+        },
+        {
+          "scenario": "direct dies",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.12,
+              "min": 2.11,
+              "max": 2.26
+            },
+            "commands_failed": {
+              "median": 6.0,
+              "min": 6,
+              "max": 6
+            },
+            "uploads_failed": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "long_command_died": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "picture_gap_ms": "not back within the 8 s after the cut",
+            "input_gap_ms": "not back within the 8 s after the cut"
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 1.91,
+              "min": 1.88,
+              "max": 1.97
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 2675.5,
+              "min": 2558,
+              "max": 2897
+            },
+            "input_gap_ms": {
+              "median": 2766.0,
+              "min": 2075,
+              "max": 3175
+            }
+          }
+        },
+        {
+          "scenario": "direct dies towards the borrower only",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.08,
+              "min": 2.07,
+              "max": 2.08
+            },
+            "commands_failed": {
+              "median": 6.0,
+              "min": 6,
+              "max": 6
+            },
+            "uploads_failed": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "long_command_died": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "picture_gap_ms": "not back within the 8 s after the cut",
+            "input_gap_ms": "not back within the 8 s after the cut"
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 1.88,
+              "min": 1.86,
+              "max": 1.9
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 2549.0,
+              "min": 2509,
+              "max": 2588
+            },
+            "input_gap_ms": {
+              "median": 1850.0,
+              "min": 1813,
+              "max": 1877
+            }
+          }
+        },
+        {
+          "scenario": "direct dies and returns after 6 s",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.08,
+              "min": 2.05,
+              "max": 2.17
+            },
+            "commands_failed": {
+              "median": 6.0,
+              "min": 6,
+              "max": 6
+            },
+            "uploads_failed": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "long_command_died": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "picture_gap_ms": {
+              "median": 8228.5,
+              "min": 8174,
+              "max": 8285
+            },
+            "input_gap_ms": {
+              "median": 8281.5,
+              "min": 8197,
+              "max": 8374
+            }
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 1.88,
+              "min": 1.82,
+              "max": 1.9
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 2512.0,
+              "min": 2450,
+              "max": 2586
+            },
+            "input_gap_ms": {
+              "median": 2058.5,
+              "min": 1922,
+              "max": 2896
+            }
+          }
+        },
+        {
+          "scenario": "relay cut for 5 s",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.67,
+              "min": 2.65,
+              "max": 2.7
+            },
+            "commands_failed": {
+              "median": 8.0,
+              "min": 8,
+              "max": 8
+            },
+            "uploads_failed": {
+              "median": 2.0,
+              "min": 2,
+              "max": 2
+            },
+            "long_command_died": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "picture_gap_ms": {
+              "median": 9429.0,
+              "min": 9317,
+              "max": 9523
+            },
+            "input_gap_ms": {
+              "median": 9151.0,
+              "min": 9109,
+              "max": 9195
+            }
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 3.11,
+              "min": 3.1,
+              "max": 3.17
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 5023.5,
+              "min": 5008,
+              "max": 5040
+            },
+            "input_gap_ms": {
+              "median": 5024.0,
+              "min": 5003,
+              "max": 5032
+            }
+          }
+        },
+        {
+          "scenario": "5% loss each way, direct",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.08,
+              "min": 2.06,
+              "max": 2.11
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 136.5,
+              "min": 123,
+              "max": 148
+            },
+            "input_gap_ms": {
+              "median": 158.0,
+              "min": 142,
+              "max": 183
+            }
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 1.88,
+              "min": 1.86,
+              "max": 1.96
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 181.5,
+              "min": 133,
+              "max": 279
+            },
+            "input_gap_ms": {
+              "median": 120.5,
+              "min": 109,
+              "max": 146
+            }
+          }
+        },
+        {
+          "scenario": "30 MB up and down, twice, direct",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.1,
+              "min": 2.07,
+              "max": 2.18
+            },
+            "up_mb_per_s": {
+              "median": 15.06,
+              "min": 9.4,
+              "max": 16.06
+            },
+            "down_1_mb_per_s": {
+              "median": 11.22,
+              "min": 8.5,
+              "max": 13.66
+            },
+            "down_2_mb_per_s": {
+              "median": 12.58,
+              "min": 11.26,
+              "max": 16.15
+            },
+            "transfers_wrong": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 1.88,
+              "min": 1.85,
+              "max": 1.9
+            },
+            "up_mb_per_s": {
+              "median": 16.12,
+              "min": 15.46,
+              "max": 16.63
+            },
+            "down_1_mb_per_s": {
+              "median": 14.41,
+              "min": 13.7,
+              "max": 14.62
+            },
+            "down_2_mb_per_s": {
+              "median": 13.82,
+              "min": 12.47,
+              "max": 15.41
+            },
+            "transfers_wrong": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        },
+        {
+          "scenario": "8 MB up and down, twice, direct with 200 ms and 50 Mbps",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 3.06,
+              "min": 2.99,
+              "max": 3.11
+            },
+            "up_mb_per_s": {
+              "median": 2.17,
+              "min": 1.98,
+              "max": 2.47
+            },
+            "down_1_mb_per_s": {
+              "median": 2.04,
+              "min": 0.57,
+              "max": 2.27
+            },
+            "down_2_mb_per_s": {
+              "median": 2.19,
+              "min": 0.8,
+              "max": 2.24
+            },
+            "transfers_wrong": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.67,
+              "min": 2.66,
+              "max": 2.69
+            },
+            "up_mb_per_s": {
+              "median": 2.38,
+              "min": 2.03,
+              "max": 2.54
+            },
+            "down_1_mb_per_s": {
+              "median": 2.0,
+              "min": 1.93,
+              "max": 2.03
+            },
+            "down_2_mb_per_s": {
+              "median": 1.77,
+              "min": 1.67,
+              "max": 1.79
+            },
+            "transfers_wrong": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        },
+        {
+          "scenario": "30 MB up and down, twice, direct with 40 ms and 50 Mbps",
+          "v2.2.0": {
+            "runs": 3,
+            "setup_s": {
+              "median": 2.28,
+              "min": 2.25,
+              "max": 2.29
+            },
+            "up_mb_per_s": {
+              "median": 5.71,
+              "min": 5.65,
+              "max": 5.75
+            },
+            "down_1_mb_per_s": {
+              "median": 2.56,
+              "min": 2.54,
+              "max": 2.61
+            },
+            "down_2_mb_per_s": {
+              "median": 3.92,
+              "min": 3.77,
+              "max": 4.01
+            },
+            "transfers_wrong": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 3,
+            "setup_s": {
+              "median": 2.06,
+              "min": 2.01,
+              "max": 2.07
+            },
+            "up_mb_per_s": {
+              "median": 5.58,
+              "min": 5.51,
+              "max": 5.65
+            },
+            "down_1_mb_per_s": {
+              "median": 3.79,
+              "min": 2.81,
+              "max": 5.18
+            },
+            "down_2_mb_per_s": {
+              "median": 4.34,
+              "min": 3.65,
+              "max": 5.26
+            },
+            "transfers_wrong": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        },
+        {
+          "scenario": "12 MB up and down, twice, relay",
+          "v2.2.0": {
+            "runs": 3,
+            "setup_s": {
+              "median": 2.66,
+              "min": 2.64,
+              "max": 2.73
+            },
+            "up_mb_per_s": {
+              "median": 0.46,
+              "min": 0.4,
+              "max": 0.52
+            },
+            "down_1_mb_per_s": {
+              "median": 0.56,
+              "min": 0.55,
+              "max": 0.57
+            },
+            "down_2_mb_per_s": {
+              "median": 0.56,
+              "min": 0.56,
+              "max": 0.56
+            },
+            "transfers_wrong": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "1ee8ce4": {
+            "runs": 3,
+            "setup_s": {
+              "median": 3.08,
+              "min": 3.08,
+              "max": 3.13
+            },
+            "up_mb_per_s": {
+              "median": 3.23,
+              "min": 2.94,
+              "max": 3.32
+            },
+            "down_1_mb_per_s": {
+              "median": 3.06,
+              "min": 3.01,
+              "max": 3.06
+            },
+            "down_2_mb_per_s": {
+              "median": 3.01,
+              "min": 2.6,
+              "max": 3.07
+            },
+            "transfers_wrong": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "commit": "aaa49f6",
+      "order": "as before, but the new version came first after the only pause, a transfer without touches: its swipes beside an upload are biased downwards here",
+      "rows": [
+        {
+          "scenario": "swipes beside an upload at full speed, direct",
+          "v2.2.0": {
+            "runs": 14,
+            "setup_s": {
+              "median": 2.05,
+              "min": 1.99,
+              "max": 2.16
+            },
+            "fps": {
+              "median": 50.25,
+              "min": 42.0,
+              "max": 52.1
+            },
+            "picture_gap_p95_ms": {
+              "median": 51.25,
+              "min": 48.4,
+              "max": 70.5
+            },
+            "picture_gap_max_ms": {
+              "median": 75.25,
+              "min": 67.6,
+              "max": 103.5
+            },
+            "tap_ack_ms": {
+              "median": 13.05,
+              "min": 7.7,
+              "max": 18.9
+            },
+            "inputs_refused": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 1.0,
+              "min": 0.9,
+              "max": 1.1
+            }
+          },
+          "aaa49f6": {
+            "runs": 14,
+            "setup_s": {
+              "median": 1.86,
+              "min": 1.79,
+              "max": 2.37
+            },
+            "fps": {
+              "median": 47.75,
+              "min": 43.6,
+              "max": 50.8
+            },
+            "picture_gap_p95_ms": {
+              "median": 55.9,
+              "min": 51.7,
+              "max": 70.3
+            },
+            "picture_gap_max_ms": {
+              "median": 85.8,
+              "min": 66.3,
+              "max": 114.3
+            },
+            "tap_ack_ms": {
+              "median": 10.9,
+              "min": 7.6,
+              "max": 13.5
+            },
+            "inputs_refused": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 1.0,
+              "min": 0.9,
+              "max": 1.1
+            }
+          }
+        },
+        {
+          "scenario": "8 MB up and down, twice, direct with 200 ms and 50 Mbps",
+          "v2.2.0": {
+            "runs": 7,
+            "setup_s": {
+              "median": 2.99,
+              "min": 2.95,
+              "max": 3.06
+            },
+            "up_mb_per_s": {
+              "median": 2.2,
+              "min": 1.96,
+              "max": 2.46
+            },
+            "down_1_mb_per_s": {
+              "median": 2.1,
+              "min": 1.89,
+              "max": 2.27
+            },
+            "down_2_mb_per_s": {
+              "median": 2.19,
+              "min": 2.11,
+              "max": 2.35
+            },
+            "transfers_wrong": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          },
+          "aaa49f6": {
+            "runs": 7,
+            "setup_s": {
+              "median": 2.68,
+              "min": 2.66,
+              "max": 2.75
+            },
+            "up_mb_per_s": {
+              "median": 2.92,
+              "min": 2.25,
+              "max": 3.54
+            },
+            "down_1_mb_per_s": {
+              "median": 2.1,
+              "min": 1.61,
+              "max": 2.26
+            },
+            "down_2_mb_per_s": {
+              "median": 2.86,
+              "min": 2.6,
+              "max": 3.09
+            },
+            "transfers_wrong": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            }
+          }
+        },
+        {
+          "scenario": "swipes beside an upload, direct with 40 ms and 20 Mbps",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.27,
+              "min": 2.24,
+              "max": 2.49
+            },
+            "fps": {
+              "median": 38.5,
+              "min": 27.3,
+              "max": 44.7
+            },
+            "picture_gap_p95_ms": {
+              "median": 61.0,
+              "min": 46.9,
+              "max": 97.2
+            },
+            "picture_gap_max_ms": {
+              "median": 122.35,
+              "min": 100.2,
+              "max": 221.2
+            },
+            "tap_ack_ms": {
+              "median": 150.85,
+              "min": 136.5,
+              "max": 209.3
+            },
+            "inputs_refused": {
+              "median": 37.0,
+              "min": 0,
+              "max": 88
+            },
+            "upload_12mb_s": {
+              "median": 5.4,
+              "min": 5.4,
+              "max": 5.45
+            }
+          },
+          "aaa49f6": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.03,
+              "min": 2.02,
+              "max": 2.06
+            },
+            "fps": {
+              "median": 46.05,
+              "min": 42.7,
+              "max": 50.7
+            },
+            "picture_gap_p95_ms": {
+              "median": 48.75,
+              "min": 42.0,
+              "max": 50.6
+            },
+            "picture_gap_max_ms": {
+              "median": 153.0,
+              "min": 89.6,
+              "max": 198.6
+            },
+            "tap_ack_ms": {
+              "median": 105.95,
+              "min": 102.4,
+              "max": 109.5
+            },
+            "inputs_refused": {
+              "median": 15.5,
+              "min": 0,
+              "max": 43
+            },
+            "upload_12mb_s": {
+              "median": 5.5,
+              "min": 5.5,
+              "max": 5.5
+            }
+          }
+        },
+        {
+          "scenario": "direct dies",
+          "v2.2.0": {
+            "runs": 4,
+            "setup_s": {
+              "median": 2.08,
+              "min": 2.06,
+              "max": 2.19
+            },
+            "commands_failed": {
+              "median": 6.0,
+              "min": 6,
+              "max": 6
+            },
+            "uploads_failed": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "long_command_died": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "picture_gap_ms": "not back within the 8 s after the cut",
+            "input_gap_ms": "not back within the 8 s after the cut"
+          },
+          "aaa49f6": {
+            "runs": 4,
+            "setup_s": {
+              "median": 1.87,
+              "min": 1.84,
+              "max": 1.91
+            },
+            "commands_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "uploads_failed": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "long_command_died": {
+              "median": 0.0,
+              "min": 0,
+              "max": 0
+            },
+            "picture_gap_ms": {
+              "median": 2558.0,
+              "min": 2284,
+              "max": 2697
+            },
+            "input_gap_ms": {
+              "median": 2486.5,
+              "min": 1820,
+              "max": 3183
+            }
+          }
+        }
+      ]
+    },
+    {
+      "commit": "aaa49f6",
+      "order": "one warm-up run, then old new new old: this is the fair comparison of swipes beside an upload",
+      "rows": [
+        {
+          "scenario": "swipes beside an upload at full speed, direct",
+          "v2.2.0": {
+            "runs": 17,
+            "setup_s": {
+              "median": 2.03,
+              "min": 1.98,
+              "max": 2.12
+            },
+            "fps": {
+              "median": 49.6,
+              "min": 46.9,
+              "max": 53.1
+            },
+            "picture_gap_p95_ms": {
+              "median": 52.2,
+              "min": 48.1,
+              "max": 56.4
+            },
+            "picture_gap_max_ms": {
+              "median": 72.9,
+              "min": 61.7,
+              "max": 114.3
+            },
+            "tap_ack_ms": {
+              "median": 11.6,
+              "min": 7.6,
+              "max": 19.5
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 0.95,
+              "min": 0.9,
+              "max": 1.0
+            }
+          },
+          "aaa49f6": {
+            "runs": 17,
+            "setup_s": {
+              "median": 1.85,
+              "min": 1.79,
+              "max": 1.94
+            },
+            "fps": {
+              "median": 48.1,
+              "min": 42.2,
+              "max": 51.8
+            },
+            "picture_gap_p95_ms": {
+              "median": 56.6,
+              "min": 46.6,
+              "max": 64.8
+            },
+            "picture_gap_max_ms": {
+              "median": 83.1,
+              "min": 68.0,
+              "max": 114.5
+            },
+            "tap_ack_ms": {
+              "median": 13.9,
+              "min": 7.9,
+              "max": 20.6
+            },
+            "inputs_refused": {
+              "median": 0,
+              "min": 0,
+              "max": 0
+            },
+            "upload_12mb_s": {
+              "median": 0.9,
+              "min": 0.9,
+              "max": 1.1
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "slower_than_v220": [
+    "swipes beside an upload at full speed on the office network: about 3% fewer pictures a second and 4 ms more at the 95th percentile; the upload itself is not slower",
+    "setting up a lease on the relay: about 0.4 s more at 400 ms round trip",
+    "one command during a relay cut of 5 s takes the 5 s; on v2.2.0 it fails"
+  ],
+  "found_here_and_fixed": "on 1ee8ce4 the second download at 200 ms was slower than on v2.2.0 (down_2 in the first set); aaa49f6 fixes it",
+  "not_shown": [
+    "the Host changing its own address",
+    "the deployed broker",
+    "TURN",
+    "a browser: the taps and pictures were measured at the screen socket the browser page uses"
+  ]
+}
