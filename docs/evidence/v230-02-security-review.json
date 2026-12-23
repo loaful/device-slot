@@ -24,6 +24,16 @@
    "round": 4,
    "range": "d3ab650..df9f035",
    "reply": "2026-12-23T14-54-58.469Z_pid87254_a5e1e898"
+  },
+  {
+   "round": 5,
+   "range": "579d8b6..7b7a51d",
+   "reply": "2026-12-23T15-47-25.656Z_pid87312_3178326f"
+  },
+  {
+   "round": 6,
+   "range": "7b7a51d..f5ca042",
+   "reply": "2026-12-23T16-14-09.303Z_pid39180_b66e70f3"
   }
  ],
  "assumes": [
@@ -92,6 +102,13 @@
    "what": "the Host recorded the path the Caller claimed",
    "disposition": "fixed",
    "commit": "2f27105"
+  },
+  {
+   "id": "SEC-10",
+   "severity": "should",
+   "what": "a room holder that kept the peer's data and let it out frame by frame could hide a dead socket and put off the 120 s without a route. 7b7a51d brought it in; that a replaced socket started the 120 s again was older",
+   "disposition": "fixed",
+   "commit": "f5ca042"
   }
  ],
  "notes_that_block_nothing": [
@@ -99,7 +116,8 @@
   "under forced direct, authenticated data from the relay was still delivered",
   "redaction of the lease secret's holders in logs would be a second line; no leak exists",
   "an attacker on the path who drops data and passes pings keeps light traffic on direct: denial of service only",
-  "round 3 read the three-message commit exchange, added after the code reviewer proved that a Host could commit a lease its Caller refused; the Host ignores the path of the third message, which gains an attacker nothing"
+  "round 3 read the three-message commit exchange, added after the code reviewer proved that a Host could commit a lease its Caller refused; the Host ignores the path of the third message, which gains an attacker nothing",
+  "frames kept with an answer in them, and frames kept for the interactive socket of an idle side, can still put off the 120 s: bounded by the number of kept frames and by the lease deadline, without effect on Owner Stop"
  ],
  "not_examined": [
   "the Worker's test suite was not run by the reviewer, its source was read",
