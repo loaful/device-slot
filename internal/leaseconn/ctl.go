@@ -108,7 +108,17 @@ func (c *Conn) allowed(path tunnel.PathKind) bool {
 	return true
 }
 
-// commit runs the exchange that makes the three connections one lease.
+// The roles of a confirmation.
+const (
+	helloCaller byte = 'c'
+	helloHost   byte = 'h'
+	helloDone   byte = 'd' // the Caller took the Host's
+)
+
+// commit runs the exchange that makes the three connections one lease: the
+// Caller's Hello, the Host's HelloAck, and the Caller's word that it took it.
+// The last is what the Host waits for, so it has no lease that the Caller
+// refused; the Caller waits for nothing more.
 func (c *Conn) commit(ctx context.Context) error {
 	q := c.lanes[route.Interactive].conn.Load()
 	var (
@@ -129,39 +139,38 @@ func (c *Conn) commit(ctx context.Context) error {
 	cfg.HostPayload = false
 	cfg.CheckFence, cfg.CheckDeadline = c.cfg.CheckCtlFence, c.cfg.CheckCtlDeadline
 	c.ctl = tunnel.NewFramedLane(tunnel.NewFenceGuard(&stream{Stream: st, n: &c.bytes}, cfg))
-	own, peer := byte('h'), byte('c')
-	if c.cfg.Caller {
-		own, peer = peer, own
-	}
-	send := func(path tunnel.PathKind) error {
-		b, err := c.hello(own, path)
+	send := func(role byte, path tunnel.PathKind) error {
+		b, err := c.hello(role, path)
 		if err != nil {
 			return err
 		}
 		return c.ctl.WriteRecord(b)
 	}
-	receive := func() (tunnel.PathKind, error) {
+	receive := func(role byte) (tunnel.PathKind, error) {
 		b, err := c.ctl.ReadRecord(helloMax)
 		if err != nil {
 			return "", err
 		}
-		return c.checkHello(b, peer)
+		return c.checkHello(b, role)
 	}
 	if c.cfg.Caller {
 		path := c.Path()
-		if err := send(path); err != nil {
+		if err := send(helloCaller, path); err != nil {
 			return err
 		}
-		confirmed, err := receive()
+		confirmed, err := receive(helloHost)
 		if err != nil {
 			return err
 		}
 		if confirmed != path {
 			return bindingFailed("path")
 		}
-		return c.permitted()
+		if err := c.permitted(); err != nil {
+			return err
+		}
+		return send(helloDone, path)
 	}
-	path, err := receive()
+	path, err := receive(helloCaller)
 	if err != nil {
 		return err
 	}
@@ -172,7 +181,13 @@ func (c *Conn) commit(ctx context.Context) error {
 	if err := c.reached(ctx); err != nil {
 		return err
 	}
-	return send(path)
+	if err := send(helloHost, path); err != nil {
+		return err
+	}
+	if _, err := receive(helloDone); err != nil {
+		return err
+	}
+	return c.permitted() // the wait may have been long
 }
 
 // message is one record of the control stream after the commit. The peer is

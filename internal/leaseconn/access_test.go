@@ -68,10 +68,38 @@ func TestALostRightMakesNoLease(t *testing.T) {
 			if !errors.Is(err, lost) {
 				t.Fatalf("caller %v, host %v", cerr, herr)
 			}
-			if !tc.caller && cerr == nil {
-				t.Fatal("the Caller has a lease the Host refused")
+			if cerr == nil || herr == nil {
+				t.Fatalf("one side has a lease that the other refused: caller %v, host %v", cerr, herr)
 			}
 		})
+	}
+}
+
+// The Host's right ends while it waits for the Caller's last word.
+func TestAHostThatLostItsRightWhileItWaitedHasNoLease(t *testing.T) {
+	t.Parallel()
+	lost := envelope.New(envelope.CodeLeaseExpired, "the lease is over")
+	var gone atomic.Bool
+	var asked atomic.Int32
+	p := newPair(t, lend.TransportRelay, func(c *Config) {
+		if !c.Caller {
+			c.CheckDeadline = func() error {
+				if gone.Load() {
+					return lost
+				}
+				return nil
+			}
+			return
+		}
+		c.CheckFence = func(string, uint64) error {
+			if asked.Add(1) == 2 { // the Host has answered, the last word is next
+				gone.Store(true)
+			}
+			return nil
+		}
+	})
+	if _, herr := p.handshake(t); !errors.Is(herr, lost) {
+		t.Fatalf("host %v, want its lost right", herr)
 	}
 }
 
