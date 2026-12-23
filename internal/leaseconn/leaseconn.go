@@ -37,7 +37,8 @@ const (
 	otherIdle = 3 * time.Hour
 	// handshakeLimit bounds one connection's handshake.
 	handshakeLimit = 20 * time.Second
-	// openWait bounds an open that waits for the peer's stream credit.
+	// openWait is how long an open waits for the peer's stream credit, and
+	// how long what was opened waits for an answer while no route works.
 	openWait = 15 * time.Second
 	// maxStreams is how many streams this side may have open at once.
 	maxStreams = 32
@@ -123,6 +124,7 @@ type Conn struct {
 	open          atomic.Int64
 	streamsOpened atomic.Uint64
 	bytes         counters
+	dataEnded     atomic.Bool
 
 	mu         sync.Mutex
 	dataClosed bool
@@ -190,7 +192,7 @@ func New(cfg Config) (*Conn, error) {
 		Observe:     cfg.Observe,
 	}
 	for i := range c.lanes {
-		pc := newPacketConn(route.Class(i), func(k route.Class, b []byte) error { return c.sel.Send(k, b) })
+		pc := newPacketConn(route.Class(i), c.sendPacket)
 		c.lanes[i] = &lane{pc: pc, tr: &quic.Transport{Conn: pc}}
 	}
 	c.sel = route.New(rc)
@@ -198,6 +200,16 @@ func New(cfg Config) (*Conn, error) {
 	go c.clock()
 	go c.notify()
 	return c, nil
+}
+
+// sendPacket passes on a packet of connection k. Once the access has ended,
+// only the control stream still speaks: what the other two connections would
+// send again is a stream that must not arrive any more.
+func (c *Conn) sendPacket(k route.Class, b []byte) error {
+	if k != route.Interactive && c.dataEnded.Load() {
+		return nil
+	}
+	return c.sel.Send(k, b)
 }
 
 func wake(ch chan struct{}) {
@@ -221,6 +233,7 @@ func (c *Conn) clock() {
 			return
 		case <-t.C:
 			c.sel.Tick()
+			c.giveUpUnrouted()
 			if c.sel.Unheard() > Grace {
 				c.end(tunnel.CauseLivenessLost)
 				return
@@ -506,6 +519,7 @@ func (c *Conn) connEnded(err error) {
 // CloseDataLane aborts every stream but the control stream, and refuses new
 // ones. It never waits for the peer.
 func (c *Conn) CloseDataLane() error {
+	c.dataEnded.Store(true)
 	c.mu.Lock()
 	c.dataClosed = true
 	streams := make([]*guarded, 0, len(c.streams))

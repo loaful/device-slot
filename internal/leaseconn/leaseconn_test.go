@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http/httptest"
 	"sync"
@@ -27,21 +28,25 @@ import (
 // wire is a UDP path between the two sides: a delay, and a switch that
 // silently loses everything.
 type wire struct {
-	path tunnel.PathKind
-	cut  atomic.Bool
-	ends [2]*wireEnd
+	path  tunnel.PathKind
+	delay time.Duration
+	cut   atomic.Bool
+	loss  atomic.Int64 // percent
+	ends  [2]*wireEnd
+	log   func(from int, b []byte, lost bool)
 }
 
 type wireEnd struct {
 	w    *wire
 	peer *wireEnd
+	cut  atomic.Bool // of what this end sends
 	in   chan []byte
 	done chan struct{}
 	once sync.Once
 }
 
 func newWire(path tunnel.PathKind) *wire {
-	w := &wire{path: path}
+	w := &wire{path: path, delay: time.Millisecond}
 	for i := range w.ends {
 		w.ends[i] = &wireEnd{w: w, in: make(chan []byte, 4096), done: make(chan struct{})}
 	}
@@ -52,11 +57,19 @@ func newWire(path tunnel.PathKind) *wire {
 func (e *wireEnd) Path() tunnel.PathKind { return e.w.path }
 
 func (e *wireEnd) Send(b []byte) error {
-	if e.w.cut.Load() {
+	lost := e.w.cut.Load() || e.cut.Load() || mathrand.Int64N(100) < e.w.loss.Load()
+	if e.w.log != nil {
+		from := 0
+		if e == e.w.ends[1] {
+			from = 1
+		}
+		e.w.log(from, b, lost)
+	}
+	if lost {
 		return nil
 	}
 	b = bytes.Clone(b)
-	time.AfterFunc(time.Millisecond, func() {
+	time.AfterFunc(e.w.delay, func() {
 		select {
 		case e.peer.in <- b:
 		default:
@@ -79,7 +92,7 @@ func (e *wireEnd) Close() error {
 	return nil
 }
 
-func startBroker(t *testing.T) string {
+func startBroker(t *testing.T) (string, *stallable) {
 	t.Helper()
 	srv, err := broker.NewServer(broker.Config{})
 	if err != nil {
@@ -92,16 +105,92 @@ func startBroker(t *testing.T) string {
 		_ = srv.Close(ctx)
 		ts.Close()
 	})
-	return ts.URL + "/slot"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := &stallable{Listener: ln, to: ts.Listener.Addr().String()}
+	t.Cleanup(func() { path.stall.Store(false); _ = ln.Close() })
+	go path.serve()
+	return "http://" + ln.Addr().String() + "/slot", path
 }
 
-type pair struct{ caller, host *Conn }
+// stallable is the TCP path to the broker. While stall is set nothing passes.
+// delay is one way of one side, connect what a new connection costs beside the
+// round trips on it. Bytes in flight are not limited: the delay is no window.
+type stallable struct {
+	net.Listener
+	to             string
+	stall          atomic.Bool
+	cut            atomic.Bool // connections end, new ones are refused
+	delay, connect atomic.Int64
+}
+
+func (s *stallable) serve() {
+	for {
+		in, err := s.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			time.Sleep(time.Duration(s.connect.Load()))
+			out, err := net.Dial("tcp", s.to)
+			if err != nil || s.cut.Load() {
+				_ = in.Close()
+				return
+			}
+			go s.pipe(out, in)
+			s.pipe(in, out)
+		}()
+	}
+}
+
+type late struct {
+	at time.Time
+	b  []byte
+}
+
+func (s *stallable) pipe(dst, src net.Conn) {
+	defer src.Close()
+	q := make(chan late, 64)
+	go func() {
+		defer dst.Close()
+		for l := range q {
+			time.Sleep(time.Until(l.at))
+			for s.stall.Load() {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if _, err := dst.Write(l.b); err != nil || s.cut.Load() {
+				_ = src.Close()
+				break
+			}
+		}
+		for range q { // the reader ends with its connection
+		}
+	}()
+	defer close(q)
+	for {
+		buf := make([]byte, 16<<10)
+		n, err := src.Read(buf)
+		if n > 0 {
+			q <- late{time.Now().Add(time.Duration(s.delay.Load())), buf[:n]}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+type pair struct {
+	caller, host *Conn
+	net          *stallable
+}
 
 // newPair prepares both sides of one lease. edit changes a side's config
 // before it starts.
 func newPair(t *testing.T, mode route.Mode, edit func(*Config)) pair {
 	t.Helper()
-	url := startBroker(t)
+	url, path := startBroker(t)
 	hostPub, hostKey, err := tunnel.GenerateEd25519Keypair()
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +219,7 @@ func newPair(t *testing.T, mode route.Mode, edit func(*Config)) pair {
 		t.Cleanup(func() { _ = c.Close() })
 		return c
 	}
-	return pair{caller: side(true, callerKey), host: side(false, hostKey)}
+	return pair{caller: side(true, callerKey), host: side(false, hostKey), net: path}
 }
 
 func (p pair) handshake(t *testing.T) (callerErr, hostErr error) {
@@ -400,20 +489,43 @@ func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 	t.Parallel()
 	p := newPair(t, route.RelayOnly, nil)
 	p.connect(t)
+	go func() {
+		for {
+			st, err := p.caller.AcceptStream(context.Background())
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, st) }()
+		}
+	}()
 	st, err := p.host.OpenStream(t.Context(), route.Bulk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Nobody reads: the stream fills every window on the way.
+	var written atomic.Int64
 	blocked := make(chan struct{})
 	go func() {
 		defer close(blocked)
-		_, _ = st.Write(make([]byte, 64<<20))
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := st.Write(buf)
+			written.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
 	}()
-	time.Sleep(300 * time.Millisecond)
+	eventually(t, "the transfer runs", 3*time.Second, func() bool { return written.Load() > 4<<20 })
+	p.net.stall.Store(true)
+	time.Sleep(400 * time.Millisecond) // every buffer on the way fills up
+	from := written.Load()
+	time.Sleep(100 * time.Millisecond)
+	if written.Load() > from+1<<20 {
+		t.Fatal("the route is not stalled")
+	}
 	begin := time.Now()
 	_ = p.host.Close()
-	if d := time.Since(begin); d > 300*time.Millisecond {
+	if d := time.Since(begin); d > 200*time.Millisecond {
 		t.Fatalf("close took %v", d)
 	}
 	select {
@@ -423,40 +535,110 @@ func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 	}
 }
 
+// What a finished group holds arrives, although its sender has let go of it
+// and most of it was not on the way yet.
 func TestGroupsOfThePicture(t *testing.T) {
 	t.Parallel()
-	p := newPair(t, route.RelayOnly, nil)
+	p := newPair(t, route.Auto, nil)
+	w := newWire(tunnel.PathDirectLAN)
+	w.delay = 40 * time.Millisecond
+	p.add(t, w)
 	p.connect(t)
-	send := func(b []byte, finish bool) {
+	whole := make([]byte, 600<<10)
+	_, _ = rand.Read(whole)
+	next := func() ([]byte, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		g, err := p.caller.AcceptGroup(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.Close()
+		return io.ReadAll(g)
+	}
+	send := func() *Group {
 		g, err := p.host.OpenGroup(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.Write(b); err != nil {
+		if _, err := g.Write(whole); err != nil {
 			t.Fatal(err)
 		}
-		if finish {
-			_ = g.Finish()
-		} else {
-			_ = g.Close()
+		return g
+	}
+	g := send()
+	_ = g.Finish()
+	_ = g.Close()
+	if b, err := next(); err != nil || !bytes.Equal(b, whole) {
+		t.Fatalf("a finished group arrived as %d bytes, %v", len(b), err)
+	}
+	for name, end := range map[string]func(*Group){
+		"closed":   func(g *Group) { _ = g.Close() },
+		"canceled": func(g *Group) { _ = g.Finish(); g.Cancel() },
+	} {
+		end(send())
+		if b, err := next(); err == nil {
+			t.Fatalf("a %s group arrived whole (%d bytes)", name, len(b))
 		}
 	}
-	send([]byte("whole"), true)
-	g, err := p.caller.AcceptGroup(t.Context())
-	if err != nil {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+	if n := len(p.host.streams); n != 0 {
+		t.Fatalf("%d groups are still tracked", n)
+	}
+}
+
+// Without a route a command waits, and fails after 15 s; what runs already
+// goes on when the route is back.
+func TestCommandWithoutARoute(t *testing.T) {
+	t.Parallel()
+	p := newPair(t, route.DirectOnly, nil)
+	w := newWire(tunnel.PathDirectLAN)
+	p.add(t, w)
+	p.connect(t)
+	go echo(p.host)
+	defer p.caller.Busy()()
+	say := func(st tunnel.Stream, word string) error {
+		if _, err := st.Write([]byte(word)); err != nil {
+			return err
+		}
+		buf := make([]byte, len(word))
+		if _, err := io.ReadFull(st, buf); err != nil {
+			return err
+		}
+		if string(buf) != word {
+			t.Errorf("echo = %q", buf)
+		}
+		return nil
+	}
+	open := func() tunnel.Stream {
+		st, err := p.caller.OpenStream(t.Context(), route.Interactive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	running := open()
+	if err := say(running, "before"); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := io.ReadAll(g); err != nil || string(b) != "whole" {
-		t.Fatalf("group = %q, %v", b, err)
+	w.cut.Store(true)
+	cut := time.Now()
+	early := make(chan error, 1)
+	go func() { early <- say(open(), "too early") }()
+	time.Sleep(6 * time.Second)
+	waiting := make(chan error, 1)
+	go func() { waiting <- say(open(), "waits") }()
+	err := <-early
+	if d := time.Since(cut); err == nil || envelope.As(err).Code != envelope.CodeSlotOffline || d < 15*time.Second || d > 16*time.Second {
+		t.Fatalf("the early command ended after %v with %v", d, err)
 	}
-	_ = g.Close()
-	send(make([]byte, 100<<10), false)
-	g, err = p.caller.AcceptGroup(t.Context())
-	if err != nil {
-		return // cancelled before anything of it was sent
+	w.cut.Store(false)
+	if err := <-waiting; err != nil {
+		t.Fatalf("the waiting command: %v", err)
 	}
-	if _, err := io.ReadAll(g); err == nil {
-		t.Fatal("a cancelled group read as complete")
+	if err := say(running, "after"); err != nil {
+		t.Fatalf("the running stream: %v", err)
 	}
 }
 

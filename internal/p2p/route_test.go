@@ -64,17 +64,9 @@ func TestRoundFindsAPinnedRoute(t *testing.T) {
 	if c.r.Path() != tunnel.PathDirectLAN || h.r.Path() != tunnel.PathDirectLAN {
 		t.Fatalf("paths = %q, %q", c.r.Path(), h.r.Path())
 	}
-	// Route frames begin with 0x80..0xbf, clear of STUN on the same socket.
-	frame := append([]byte{0x80}, bytes.Repeat([]byte{7}, 1400)...)
+	// The rounds' context ended with them, as it does on a lease.
+	exchange(t, c.r, h.r)
 	buf := make([]byte, 2048)
-	for _, dir := range [][2]*p2p.Route{{c.r, h.r}, {h.r, c.r}} {
-		if err := dir[0].Send(frame); err != nil {
-			t.Fatal(err)
-		}
-		if n, err := dir[1].Read(buf); err != nil || !bytes.Equal(buf[:n], frame) {
-			t.Fatalf("read %d bytes, %v", n, err)
-		}
-	}
 	ended := make(chan error, 1)
 	go func() { _, err := h.r.Read(buf); ended <- err }()
 	begin := time.Now()
@@ -89,6 +81,67 @@ func TestRoundFindsAPinnedRoute(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("close does not end a blocked read")
+	}
+}
+
+// exchange passes a frame each way over what a round found. Route frames
+// begin with 0x80..0xbf, clear of STUN and TURN on the same socket.
+func exchange(t *testing.T, a, b *p2p.Route) {
+	t.Helper()
+	frame := append([]byte{0x80}, bytes.Repeat([]byte{7}, 1300)...)
+	for _, dir := range [][2]*p2p.Route{{a, b}, {b, a}} {
+		got := make(chan []byte, 1)
+		go func() {
+			buf := make([]byte, 2048)
+			n, _ := dir[1].Read(buf)
+			got <- buf[:n]
+		}()
+		for i := 0; ; i++ {
+			if err := dir[0].Send(frame); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case b := <-got:
+				if !bytes.Equal(b, frame) {
+					t.Fatalf("a frame arrived as %d bytes", len(b))
+				}
+			case <-time.After(300 * time.Millisecond):
+				if i < 10 {
+					continue
+				}
+				t.Fatal("no frame arrives")
+			}
+			break
+		}
+	}
+}
+
+func TestRoundThroughTURNKeepsItsRelay(t *testing.T) {
+	const turnIP, turnPort, secret = "198.51.100.50", 3478, "a-shared-secret-of-the-owner"
+	caller, host := lanWithTURN(t, turnIP, turnPort, secret)
+	for range 5 {
+		bp, cerr, herr := runTestBootstrapBuffered(t, lend.TransportAuto, lend.TransportAuto, false, false)
+		if cerr != nil || herr != nil {
+			t.Fatal(cerr, herr)
+		}
+		c, h := runRound(t.Context(), bp, caller, host, func(p *p2p.RoundParams) {
+			p.Class = lend.ClassTURN
+			if p.Token.Role() == "host" {
+				p.TicketExpiresAtUnix = time.Now().Add(5 * time.Minute).Unix()
+				p.TURNURI = "turn:" + turnIP + ":3478?transport=udp"
+				p.TURNCredential = func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+					return lend.DeriveTURNRESTCredential(secret, now, ttl)
+				}
+			}
+		})
+		if c.err != nil || h.err != nil {
+			t.Fatalf("round: caller %v, host %v", c.err, h.err)
+		}
+		if c.r.Path() != tunnel.PathTurnUDP || h.r.Path() != tunnel.PathTurnUDP {
+			t.Fatalf("paths = %q, %q", c.r.Path(), h.r.Path())
+		}
+		exchange(t, c.r, h.r)
+		_, _ = c.r.Close(), h.r.Close()
 	}
 }
 

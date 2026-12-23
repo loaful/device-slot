@@ -298,6 +298,9 @@ func (pr *Provider) newGrantedICEAgent(
 		checkInt = pr.ICECheckIntervalOverride
 	}
 	relayMinWait := iceRelayAcceptanceMinWait
+	if class == lend.ClassTURN {
+		relayMinWait = 0 // every pair runs through the relay: nothing better to wait for
+	}
 	if pr.RelayAcceptanceMinWaitOverride > 0 {
 		relayMinWait = pr.RelayAcceptanceMinWaitOverride
 	}
@@ -1548,6 +1551,11 @@ func (pr *Provider) runICENegotiation(
 				cancelDial()
 			}
 		case <-iceCtx.Done():
+			select {
+			case <-dialDone: // the pair was found first; it keeps its relay
+				return
+			default:
+			}
 			fnet.AbortTURNPeerOps()
 			cancelDial()
 		}

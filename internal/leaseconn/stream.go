@@ -74,7 +74,7 @@ func publicError(err error) error {
 // guard gates raw and remembers it until it closes, so that CloseDataLane can
 // abort it.
 func (c *Conn) guard(raw abortable, opened bool) (*guarded, error) {
-	g := &guarded{FenceGuard: tunnel.NewFenceGuard(raw, c.guardConfig()), raw: raw, c: c, opened: opened}
+	g := &guarded{FenceGuard: tunnel.NewFenceGuard(raw, c.guardConfig()), raw: raw, c: c, opened: opened, since: time.Now()}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.dataClosed {
@@ -92,10 +92,55 @@ type abortable interface {
 
 type guarded struct {
 	*tunnel.FenceGuard
-	raw    abortable
-	c      *Conn
-	opened bool // by this side, and so counted
-	gone   atomic.Bool
+	raw      abortable
+	c        *Conn
+	opened   bool // by this side, and so counted
+	since    time.Time
+	answered atomic.Bool // the peer sent something
+	unrouted atomic.Bool // given up by giveUpUnrouted
+	gone     atomic.Bool
+}
+
+func (g *guarded) Read(p []byte) (int, error) {
+	n, err := g.FenceGuard.Read(p)
+	if n > 0 {
+		g.answered.Store(true)
+	}
+	return n, g.why(err)
+}
+
+func (g *guarded) Write(p []byte) (int, error) {
+	n, err := g.FenceGuard.Write(p)
+	return n, g.why(err)
+}
+
+func (g *guarded) why(err error) error {
+	if err != nil && g.unrouted.Load() {
+		return envelope.New(envelope.CodeSlotOffline, "no route to the lender for %d s", int(openWait/time.Second))
+	}
+	return err
+}
+
+// giveUpUnrouted ends what was opened while no route worked and got no answer
+// within openWait: a command waits that long and no longer, while a stream
+// that the peer has answered outlives a much longer outage.
+func (c *Conn) giveUpUnrouted() {
+	if c.sel.Unheard() < openWait {
+		return
+	}
+	c.mu.Lock()
+	var late []*guarded
+	for g := range c.streams {
+		if g.opened && !g.answered.Load() && time.Since(g.since) > openWait {
+			late = append(late, g)
+		}
+	}
+	c.mu.Unlock()
+	for _, g := range late {
+		g.unrouted.Store(true)
+		g.raw.abort()
+		_ = g.Close()
+	}
 }
 
 func (g *guarded) Close() error {
@@ -110,9 +155,10 @@ func (g *guarded) Close() error {
 	return g.FenceGuard.Close()
 }
 
-// OpenStream opens a bidirectional stream on the connection of class, waiting
-// up to openWait while the lease has no route. Nothing is sent before the
-// first Write, so an open travels with its first bytes.
+// OpenStream opens a bidirectional stream on the connection of class. Nothing
+// is sent before the first Write, so an open travels with its first bytes, and
+// it needs no route: what is written goes out when there is one. Without any
+// for openWait, a stream the peer has not answered fails.
 func (c *Conn) OpenStream(ctx context.Context, class route.Class) (tunnel.Stream, error) {
 	select {
 	case <-c.done:
@@ -175,17 +221,32 @@ func (c *Conn) acceptLoop(q *quic.Conn) {
 }
 
 // Group is one group of the picture: a keyframe and what follows it, on a
-// one-way stream of its own. Finish ends one that was written completely;
-// Close gives it up, on either side: what has not arrived is not sent again.
-type Group struct{ *guarded }
+// one-way stream of its own. Finish ends one that was written completely, and
+// what it holds still arrives. Close gives an unfinished one up, on either
+// side: what has not arrived is not sent again. Cancel gives up a finished
+// one, too.
+type Group struct {
+	*guarded
+	raw *groupRaw
+}
 
-// Finish ends a group whose every byte still matters.
-func (g *Group) Finish() error { return g.CloseWrite() }
+func (g *Group) Finish() error {
+	err := g.CloseWrite()
+	g.raw.finished.Store(true)
+	_ = g.Close()
+	return err
+}
+
+func (g *Group) Cancel() {
+	g.raw.abort()
+	_ = g.Close()
+}
 
 type groupRaw struct {
-	n *counters
-	w *quic.SendStream
-	r *quic.ReceiveStream
+	n        *counters
+	w        *quic.SendStream
+	r        *quic.ReceiveStream
+	finished atomic.Bool
 }
 
 func (g *groupRaw) Write(p []byte) (int, error) {
@@ -211,20 +272,25 @@ func (g *groupRaw) SetDeadline(t time.Time) error {
 
 func (g *groupRaw) abort() {
 	if g.w != nil {
-		g.w.CancelWrite(codeStale) // nothing after Finish
+		g.w.CancelWrite(codeStale)
 	} else {
 		g.r.CancelRead(codeStale)
 	}
 }
 
-func (g *groupRaw) Close() error { g.abort(); return nil }
+func (g *groupRaw) Close() error {
+	if !g.finished.Load() {
+		g.abort()
+	}
+	return nil
+}
 
 func (c *Conn) group(raw *groupRaw) (*Group, error) {
 	g, err := c.guard(raw, false)
 	if err != nil {
 		return nil, err
 	}
-	return &Group{g}, nil
+	return &Group{guarded: g, raw: raw}, nil
 }
 
 // OpenGroup begins a group (Host).

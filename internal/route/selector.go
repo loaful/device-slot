@@ -75,6 +75,9 @@ type lane struct {
 	firstAt time.Duration // when the oldest queued packet came
 	signals [][]byte
 
+	asksAt time.Duration // first packet that is owed an acknowledgement since one was received, or the last nudge
+	nudged int           // nudges since the last packet received
+
 	cancel  func() // of the dial under way
 	dial    uint64 // its number
 	retryAt time.Duration
@@ -134,7 +137,7 @@ func New(cfg Config) *Selector {
 	}
 	for i := range s.via {
 		s.via[i] = viaNone
-		s.lanes[i].retryAt = never
+		s.lanes[i].retryAt, s.lanes[i].asksAt = never, never
 	}
 	s.peer.serving = None
 	s.want = cfg.Mode == RelayOnly
@@ -412,6 +415,7 @@ func (s *Selector) step(now time.Duration) {
 	s.ask(now)
 	s.decide(now)
 	s.dialRoom(now)
+	s.nudge(now)
 	s.pings(now)
 	s.publish(now)
 }
@@ -488,6 +492,17 @@ func (s *Selector) judge(p *probe, now time.Duration) {
 		p.clean = never
 	case p.clean == never:
 		p.clean = now
+	}
+	switch v := s.via[Interactive]; {
+	case p.silent(now):
+		p.proven = false
+	case ok && !p.proven:
+		p.proven = true
+		if v != viaNone && slot(v).relay() && s.second(Interactive, now) == int(p.slot) {
+			// What comes now overtakes, on this route, what is still under way
+			// in the room, and would wait for it: that goes again here, too.
+			s.pathChanged(Interactive)
+		}
 	}
 }
 
@@ -698,6 +713,27 @@ func (s *Selector) reset(x slot) {
 	}
 }
 
+// nudge starts a connection over that hears nothing on a route which answers.
+// Loss without congestion leaves QUIC a window of two packets, and each pair
+// that is lost costs a probe timeout, twice as long every time: a keyframe
+// then takes a second. The route's own pings, twenty a second, show that the
+// path works.
+func (s *Selector) nudge(now time.Duration) {
+	for c := Class(0); c < Classes; c++ {
+		ln, v := &s.lanes[c], s.via[c]
+		if v == viaNone || slot(v).relay() || ln.asksAt == never || ln.nudged >= nudges {
+			continue
+		}
+		p := &s.probes[v]
+		if !p.asking || !p.answered || p.silent(now) || now-p.answer > answersNow || now-ln.asksAt < unansweredFor+p.rtt()*3/2 {
+			continue
+		}
+		ln.asksAt = now
+		ln.nudged++
+		s.pathChanged(c)
+	}
+}
+
 // roomWanted says whether this side holds room sockets.
 func (s *Selector) roomWanted() bool {
 	switch {
@@ -883,6 +919,9 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 		return nil
 	}
 	now := s.cfg.Now()
+	if len(pkt) >= noAck && s.lanes[c].asksAt == never {
+		s.lanes[c].asksAt = now
+	}
 	udp := viaNone
 	if slot(v).relay() {
 		ln := &s.lanes[c]
@@ -1012,6 +1051,8 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 	if p.link == l && p.take(h, now) {
 		s.met = s.met || !x.relay() || s.cfg.Mode != DirectOnly
 		switch h.typ {
+		case typeData:
+			s.lanes[h.class].asksAt, s.lanes[h.class].nudged = never, 0
 		case typePing:
 			if st, err := parsePing(body); err == nil {
 				s.hear(p, st, now)
@@ -1063,15 +1104,18 @@ func (s *Selector) hear(p *probe, st ping, now time.Duration) {
 	if s.cfg.Caller || int32(st.seq-s.seq) <= 0 {
 		return
 	}
-	// The Caller chose again: follow it if this side can.
-	s.seq = st.seq
-	if s.choice != None && s.choice != st.serving && s.usable(st.serving) &&
-		(st.serving == Relay || !s.probes[st.serving].silent(now)) {
+	// The Caller chose again: follow it if this side can. If it cannot yet, the
+	// choice stays unread, and the next ping brings it again.
+	if s.choice != st.serving {
+		if s.choice == None || !s.usable(st.serving) || st.serving != Relay && s.probes[st.serving].silent(now) {
+			return
+		}
 		if s.bad == never {
 			s.quietSince = now
 		}
 		s.move(now, st.serving, st.serving == Relay)
 	}
+	s.seq = st.seq
 }
 
 func (s *Selector) publish(now time.Duration) {

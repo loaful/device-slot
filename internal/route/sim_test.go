@@ -71,6 +71,30 @@ func (e events) Swap(i, j int) { e[i], e[j] = e[j], e[i] }
 func (e *events) Push(x any)   { *e = append(*e, x.(event)) }
 func (e *events) Pop() any     { x := (*e)[len(*e)-1]; *e = (*e)[:len(*e)-1]; return x }
 
+// A Host that cannot follow the Caller's choice yet follows it as soon as it
+// can: the choice is stated in every ping, not once.
+func TestSelectorFollowsAChoiceThatComesEarly(t *testing.T) {
+	s := newSim(t, 1, Auto, 2*ms, 400*ms)
+	s.direct(TURN)
+	s.run(2 * time.Second)
+	caller, host := s.side[0], s.side[1]
+	a, b := &simUDP{from: caller, kind: Direct}, &simUDP{from: host, kind: Direct}
+	a.peer, b.peer = b, a
+	_ = caller.sel.AddUDP(Direct, a)
+	caller.sel.mu.Lock()
+	caller.sel.move(caller.sel.cfg.Now(), Direct, false)
+	caller.sel.mu.Unlock()
+	s.run(200 * ms)
+	if got := host.sel.Status().Serving; got != TURN {
+		t.Fatalf("host serves %v without a direct route", got)
+	}
+	_ = host.sel.AddUDP(Direct, b)
+	s.run(3 * time.Second)
+	if c, h := caller.sel.Status().Serving, host.sel.Status().Serving; c != Direct || h != Direct {
+		t.Fatalf("caller serves %v, host %v\n%s", c, h, s.trace())
+	}
+}
+
 func (s *sim) at(d time.Duration, do func()) {
 	s.n++
 	heap.Push(&s.q, event{s.now + d, s.n, do})
@@ -391,6 +415,50 @@ func TestSelectorLeavesADeadDirectPathAndReturns(t *testing.T) {
 			}
 		}
 		_ = cmd
+	}
+}
+
+// A connection that is owed an acknowledgement and hears nothing starts over
+// while its route answers, a few times and no more. A mere acknowledgement is
+// owed nothing, and on a route that is silent itself nothing helps.
+func TestSelectorNudgesAConnectionThatHearsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bytes int
+		cut   bool
+		heard bool
+		want  int
+	}{
+		{"a long packet unanswered", 1200, false, false, nudges},
+		{"a long packet answered", 1200, false, true, 0},
+		{"a mere acknowledgement", 60, false, false, 0},
+		{"a silent route", 1200, true, false, 0},
+	} {
+		s := newSim(t, 1, Auto, 2*ms, 400*ms)
+		s.direct(Direct)
+		s.command(time.Minute)
+		s.run(2 * time.Second)
+		host := s.side[1]
+		before := host.reset[Picture]
+		if tc.cut {
+			s.udpCut = [2]bool{true, true}
+			s.run(100 * ms)
+		}
+		pkt := packet(pktNoise, 0, 0)
+		_ = host.sel.Send(Picture, append(pkt, make([]byte, tc.bytes-len(pkt[:60]))...)[:tc.bytes])
+		if tc.heard {
+			s.run(25 * ms)
+			_ = s.side[0].sel.Send(Picture, packet(pktNoise, 0, 0))
+		}
+		s.run(200 * ms)
+		if tc.cut {
+			s.udpCut = [2]bool{}
+		} else {
+			s.run(time.Second)
+		}
+		if got := host.reset[Picture] - before; got != tc.want {
+			t.Errorf("%s: %d resets, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 
