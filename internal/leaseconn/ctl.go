@@ -178,7 +178,7 @@ func (c *Conn) commit(ctx context.Context) error {
 		return err
 	}
 	// The Host has its own name for the route that serves: Path.
-	if err := c.reached(ctx); err != nil {
+	if err := c.reached(ctx, route.Interactive); err != nil {
 		return err
 	}
 	c.mu.Lock()

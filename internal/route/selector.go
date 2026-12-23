@@ -80,8 +80,10 @@ type Status struct {
 	Reconnects, Switches int
 	// Reconnecting is set while the serving route is silent.
 	Reconnecting bool
-	// Met is set once the peer was heard on a route that carries packets.
-	Met bool
+	// Met is set for a class once the peer was heard on a route that carries
+	// its packets. In the room every class has a socket of its own, and the
+	// broker drops what is sent before the peer's is there.
+	Met [Classes]bool
 }
 
 type lane struct {
@@ -137,7 +139,8 @@ type Selector struct {
 
 	reconnects, switches int
 	last                 Status
-	started, met         bool
+	started              bool
+	met                  [Classes]bool
 	startedAt            time.Duration
 	quietSince           time.Duration // start of the current silence
 	stepped              time.Duration // when the last step ran
@@ -1135,8 +1138,16 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 	}
 	// What still arrives on a replaced socket is delivered, but says nothing
 	// about the new one.
+	first := x.relay() && p.heard < p.opened
 	if p.link == l && p.take(h, now) {
-		s.met = s.met || !x.relay() || s.cfg.Mode != DirectOnly
+		if first {
+			// What this side said when it opened its socket was lost if the
+			// peer's was not there yet, and the peer waits to hear something.
+			p.kick = true
+		}
+		for c := range s.met {
+			s.met[c] = s.met[c] || !x.relay() || x == laneSlot(Class(c)) && s.cfg.Mode != DirectOnly
+		}
 		switch h.typ {
 		case typeData:
 			s.lanes[h.class].asksAt, s.lanes[h.class].nudged = never, 0
@@ -1209,7 +1220,10 @@ func (s *Selector) hear(p *probe, st ping, now time.Duration) {
 }
 
 func (s *Selector) publish(now time.Duration) {
-	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches, Met: s.met && s.started}
+	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches}
+	if s.started {
+		st.Met = s.met
+	}
 	switch {
 	case s.choice == Relay:
 		p := &s.probes[slotRelay]
