@@ -115,6 +115,7 @@ type Selector struct {
 	reconnects, switches int
 	last                 Status
 	started              bool
+	startedAt            time.Duration
 	quietSince           time.Duration // start of the current silence
 }
 
@@ -330,7 +331,9 @@ func (s *Selector) Status() Status {
 	return s.last
 }
 
-// Unheard is how long nothing at all has proven a route to the peer.
+// Unheard is how long nothing at all has proven a route to the peer: since its
+// last frame, or since its last answer when it was asked. That a socket opened
+// proves nothing, whoever opened it.
 func (s *Selector) Unheard() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -338,10 +341,10 @@ func (s *Selector) Unheard() time.Duration {
 	if !s.started {
 		return 0
 	}
-	heard := never
+	heard := s.startedAt
 	for i := range s.probes {
 		if p := &s.probes[i]; !p.slot.relay() || s.cfg.Mode != DirectOnly {
-			heard = max(heard, p.heard-p.silence(now))
+			heard = max(heard, min(p.heard, now-p.silence(now)))
 		}
 	}
 	return now - heard
@@ -429,7 +432,7 @@ func (s *Selector) ask(now time.Duration) {
 			continue
 		}
 		serving := s.serving(p)
-		if serving && p.quiet == never && now-p.heard > idleSilence && (!p.slot.relay() || p.slot == slotRelay) {
+		if serving && p.quiet == never && now-max(p.heard, p.opened) > idleSilence && (!p.slot.relay() || p.slot == slotRelay) {
 			p.quiet = now
 		}
 		ask := p.outstanding(now)
@@ -591,7 +594,7 @@ func (s *Selector) first(now time.Duration) {
 		pick = s.peer.serving
 	}
 	if pick != None {
-		s.started = true
+		s.started, s.startedAt = true, now
 		s.move(now, pick, false)
 		s.switches = 0
 	}
@@ -809,7 +812,7 @@ func (s *Selector) pingFrame(p *probe, now time.Duration) []byte {
 	if p.slot.relay() {
 		c = Class(p.slot - slotRelay)
 	}
-	s.cfg.Keys.putHeader(b, p.slot, s.head(p, typePing, c, now), b[headerBytes:])
+	s.cfg.Keys.putHeader(b, p.slot, s.head(p, typePing, c, now))
 	p.wrote(now, true)
 	return b
 }
@@ -818,7 +821,7 @@ func (s *Selector) signalFrame(p *probe, msg []byte, now time.Duration) []byte {
 	h := s.head(p, typeSignal, Interactive, now)
 	sealed := s.cfg.Keys.sealSignal(p.slot, h.counter, msg)
 	b := append(make([]byte, headerBytes, headerBytes+len(sealed)), sealed...)
-	s.cfg.Keys.putHeader(b, p.slot, h, b[headerBytes:])
+	s.cfg.Keys.putHeader(b, p.slot, h)
 	p.wrote(now, true)
 	return b
 }
@@ -897,7 +900,7 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 	s.mu.Unlock()
 	b := make([]byte, headerBytes+len(pkt))
 	copy(b[headerBytes:], pkt)
-	s.cfg.Keys.putHeader(b, p.slot, h, nil)
+	s.cfg.Keys.putHeader(b, p.slot, h)
 	_ = link.Send(b)
 	return nil
 }
@@ -947,7 +950,7 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 	}
 	ln.queue = ln.queue[n:]
 	ln.firstAt = now
-	s.cfg.Keys.putHeader(b, p.slot, s.head(p, typeData, c, now), nil)
+	s.cfg.Keys.putHeader(b, p.slot, s.head(p, typeData, c, now))
 	p.wrote(now, false)
 	s.moved.Broadcast()
 	return b
@@ -987,6 +990,9 @@ func (s *Selector) ReceiveRoom(c Class, l Link, msg []byte, deliver func(Class, 
 }
 
 func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []byte)) {
+	if len(frame) > maxMessage {
+		return
+	}
 	h, body, err := s.cfg.Keys.open(x, frame)
 	if err != nil {
 		return
@@ -998,6 +1004,10 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 	}
 	now := s.cfg.Now()
 	p := &s.probes[x]
+	if !p.seen.first(h.counter) {
+		s.mu.Unlock()
+		return
+	}
 	// What still arrives on a replaced socket is delivered, but says nothing
 	// about the new one.
 	if p.link == l && p.take(h, now) {

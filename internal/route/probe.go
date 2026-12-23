@@ -46,7 +46,8 @@ type probe struct {
 	peerSent     uint32 // what the peer's last ping here said, to echo
 	peerSentAt   time.Duration
 	tx, rx       uint64 // counters; they outlive the link
-	join         uint8  // how often this side came in anew
+	seen         window
+	join         uint8 // how often this side came in anew
 	peerJoin     uint8
 	peerAge      time.Duration // the peer's silence here, by its newest statement
 	peerLoss     int           // percent the peer misses here
@@ -76,7 +77,7 @@ func (p *probe) open(l Link, now time.Duration) {
 	p.asking, p.answered = false, false
 	p.answer, p.asked, p.clean = never, never, never
 	p.sent, p.pinged = never, never
-	p.opened, p.heard = now, now
+	p.opened = now
 	p.peerAge, p.peerLoss, p.peerLossSeen = 0, 0, false
 	p.loss = lossMeter{}
 	p.kick = true
@@ -131,8 +132,38 @@ func (p *probe) outstanding(now time.Duration) bool {
 	return p.traffic != never || p.quiet != never || p.moved != never || p.suspect != never || p.fresh != never && now-p.fresh < askNew
 }
 
-// take records an authenticated frame and reports whether it is newer than
-// everything before it. Only then does it count as evidence.
+// window knows which counters have come, as far as windowBits below the
+// highest. It is what keeps a copy of a frame from counting, or being
+// delivered, a second time.
+type window struct {
+	top  uint64
+	bits [windowBits / 64]uint64
+}
+
+const windowBits = 4096
+
+// first reports whether counter n came for the first time. It takes one too
+// old to tell for a copy.
+func (w *window) first(n uint64) bool {
+	if n > w.top {
+		for i := w.top/64 + 1; i <= n/64 && i <= w.top/64+uint64(len(w.bits)); i++ {
+			w.bits[i%uint64(len(w.bits))] = 0
+		}
+		w.top = n
+	} else if n/64+uint64(len(w.bits)) <= w.top/64 {
+		return false
+	}
+	word, bit := &w.bits[n/64%uint64(len(w.bits))], uint64(1)<<(n%64)
+	if *word&bit != 0 {
+		return false
+	}
+	*word |= bit
+	return true
+}
+
+// take records an authenticated frame that came for the first time and
+// reports whether it is newer than everything before it. Only then does it
+// count as evidence.
 func (p *probe) take(h header, now time.Duration) bool {
 	if !p.slot.relay() {
 		p.loss.got(h.counter, now)
