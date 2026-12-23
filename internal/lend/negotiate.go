@@ -277,10 +277,11 @@ func Negotiate(ctx context.Context, p NegotiateParams) (Negotiated, error) {
 
 		case <-signalingGone:
 			signalingGone = nil
-			if !n.lease.Timing().Met.IsZero() {
-				// The Caller closes /v1/lend once it has the lease, and its
-				// last word may still be on its way. The two sides have met:
-				// the lease finds another route by itself, or ends.
+			if n.lease.Timing().Answered {
+				// The Caller closes /v1/lend once it has the answer, and its
+				// last word may still be on its way: the lease finds another
+				// route by itself, or ends. Before the answer the Caller has
+				// no lease, so it is gone.
 				break
 			}
 			return n.failed(n.phase(), signalingLost(signalingErr))

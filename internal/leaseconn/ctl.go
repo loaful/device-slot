@@ -181,6 +181,9 @@ func (c *Conn) commit(ctx context.Context) error {
 	if err := c.reached(ctx); err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.timing.Answered = true // before the Caller can know
+	c.mu.Unlock()
 	if err := send(helloHost, path); err != nil {
 		return err
 	}
