@@ -27,6 +27,7 @@ type sim struct {
 	roomCut         [2]bool // by side: its network to the broker is gone
 	stalled         time.Duration
 	roomRate        int // bytes a second and direction, shared by its busy lanes; 0 is no limit
+	roomBuffer      int // bytes a room socket and its path hold before the sender blocks
 	dialTime        time.Duration
 	seat            [2][Classes]*simSock
 	dials, sends    int
@@ -143,10 +144,8 @@ type simSock struct {
 // full reports that the socket's buffers are full, so its writer blocks.
 func (l *simSock) full() bool {
 	s := l.from.s
-	return s.roomRate > 0 && l.busy-s.now > time.Duration(float64(sockBuffer)/float64(s.roomRate)*float64(time.Second))
+	return s.roomRate > 0 && l.busy-s.now > time.Duration(float64(s.roomBuffer)/float64(s.roomRate)*float64(time.Second))
 }
-
-const sockBuffer = 64 << 10
 
 func (l *simSock) Send([]byte) error { return nil }
 func (l *simSock) Close() error {

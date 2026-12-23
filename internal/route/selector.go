@@ -886,7 +886,10 @@ func micros(d time.Duration) uint32 { return uint32(d/time.Microsecond) | 1 }
 
 func (s *Selector) head(p *probe, typ byte, c Class, now time.Duration) header {
 	p.tx++
-	return header{typ: typ, class: c, ask: p.asking, heard: p.hears(now), counter: p.tx}
+	// Data in the room asks from its first frame on: an ask that came after it
+	// would wait behind all of it.
+	ask := p.asking || typ == typeData && p.slot.relay()
+	return header{typ: typ, class: c, ask: ask, heard: p.hears(now), counter: p.tx}
 }
 
 func (s *Selector) pingFrame(p *probe, now time.Duration) []byte {
@@ -1137,6 +1140,9 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 		switch h.typ {
 		case typeData:
 			s.lanes[h.class].asksAt, s.lanes[h.class].nudged = never, 0
+			if x.relay() && len(body) >= noAck {
+				p.flow = now
+			}
 		case typePing:
 			if st, err := parsePing(body); err == nil {
 				s.hear(p, st, now)

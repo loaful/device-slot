@@ -14,8 +14,9 @@ const never = time.Duration(-1 << 62)
 //     says whether its sender asks and whether it has heard this side ask.
 //   - An answer is a frame whose sender has heard this side ask. Hearing the
 //     peer alone never proves that this side's own direction works.
-//   - Silence is counted only while asking, from the last answer or from one
-//     round trip after the asking began, whichever is later.
+//   - Silence is counted only while asking, from the last answer, from one
+//     round trip after the asking began, or, in the room, from the peer's last
+//     data, whichever is latest.
 type probe struct {
 	slot slot
 	link Link
@@ -37,6 +38,7 @@ type probe struct {
 	answered bool          // since then
 	proven   bool          // answered since it opened or was last silent
 	heard    time.Duration
+	flow     time.Duration // the last data in the room that is owed an acknowledgement
 	answer   time.Duration
 	asked    time.Duration // when the peer was last heard asking
 	sent     time.Duration
@@ -61,7 +63,7 @@ type probe struct {
 }
 
 func newProbe(s slot) probe {
-	p := probe{slot: s, heard: never, answer: never, asked: never, sent: never, pinged: never, clean: never, left: never, nextTry: never}
+	p := probe{slot: s, heard: never, flow: never, answer: never, asked: never, sent: never, pinged: never, clean: never, left: never, nextTry: never}
 	p.settle()
 	return p
 }
@@ -76,7 +78,7 @@ func (p *probe) open(l Link, now time.Duration) {
 	p.link = l
 	p.settle()
 	p.asking, p.answered, p.proven = false, false, false
-	p.answer, p.asked, p.clean = never, never, never
+	p.answer, p.asked, p.clean, p.flow = never, never, never, never
 	p.sent, p.pinged = never, never
 	p.opened = now
 	p.peerAge, p.peerLoss, p.peerLossSeen = 0, 0, false
@@ -99,12 +101,15 @@ func (p *probe) limit() time.Duration {
 	return silenceUDP
 }
 
-// silence is how long this side has gone without an answer it asked for.
+// silence is how long this side has gone without an answer it asked for. While
+// the peer's data comes through a room socket, an answer is only queued behind
+// it: the socket keeps its order and loses nothing. Should this side's half be
+// dead, the peer, which is owed answers for that data, says so.
 func (p *probe) silence(now time.Duration) time.Duration {
 	if !p.asking || p.link == nil {
 		return 0
 	}
-	return max(0, now-max(p.answer, p.since+p.rtt()))
+	return max(0, now-max(p.answer, p.since+p.rtt(), p.flow))
 }
 
 // lapsed takes gap, in which this side did not run, off the silence: what

@@ -91,6 +91,8 @@ func schedule(t *testing.T, ev *scheduleEvidence, i int) {
 	s.loss = loss
 	if busy {
 		s.roomRate = []int{400_000, 1_000_000, 2_500_000}[s.rnd.Intn(3)]
+		// The socket's own buffer, or with what a path holds ahead of a link.
+		s.roomBuffer = []int{64 << 10, 320 << 10}[s.rnd.Intn(2)]
 	}
 	if kind != Relay {
 		s.direct(kind)
@@ -100,7 +102,16 @@ func schedule(t *testing.T, ev *scheduleEvidence, i int) {
 	flood := false
 	if busy {
 		flood = true
-		from := s.side[s.rnd.Intn(2)]
+		i := s.rnd.Intn(2)
+		from, to := s.side[i], s.side[1-i]
+		// What takes the upload acknowledges it, and is owed answers for that.
+		ackDue := false
+		to.noise = func(c Class) {
+			if c == Bulk && !ackDue {
+				ackDue = true
+				s.at(25*ms, func() { ackDue = false; _ = to.sel.Send(Bulk, make([]byte, 40)) })
+			}
+		}
 		var fill func()
 		fill = func() {
 			if !flood {
