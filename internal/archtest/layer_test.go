@@ -16,7 +16,7 @@ const modPath = "github.com/loaful/device-slot/"
 
 // layer2Pkgs are the packages whose transitive closure must stay
 // driver-free.
-var layer2Pkgs = []string{"internal/session", "internal/tunnel", "internal/p2p", "internal/lend", "internal/hostcap", "internal/relayproto"}
+var layer2Pkgs = []string{"internal/session", "internal/tunnel", "internal/p2p", "internal/lend", "internal/hostcap", "internal/relayproto", "internal/route"}
 
 // driverPkgs are the platform driver packages Layer 2 may never reach.
 var driverPkgs = []string{
@@ -109,6 +109,23 @@ func TestHostcapImportsOnlyTransportTypes(t *testing.T) {
 
 // TestAndroidHostImportedOnlyByCLI: the Android driver is wired only at the
 // composition root (tests may import it).
+// TestRouteHoldsNoSocketNoQUICNoSession keeps the route selector a state
+// machine over an injected clock: everything it may import is listed here.
+func TestRouteHoldsNoSocketNoQUICNoSession(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", `{{join .Imports "\n"}}`, "./internal/route")
+	cmd.Dir = moduleRoot(t)
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list ./internal/route: %v\n%s", err, b)
+	}
+	allowed := " crypto/aes crypto/cipher crypto/hkdf crypto/hmac crypto/sha256 encoding/binary errors hash slices sync time "
+	for _, imp := range strings.Fields(string(b)) {
+		if !strings.Contains(allowed, " "+imp+" ") {
+			t.Errorf("internal/route imports %s", imp)
+		}
+	}
+}
+
 func TestAndroidHostImportedOnlyByCLI(t *testing.T) {
 	root := moduleRoot(t)
 	cmd := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Imports " "}}`, "./...")

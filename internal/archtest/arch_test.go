@@ -43,6 +43,7 @@ var noExecRoots = []string{
 	"internal/adbbridge",
 	"internal/adbadapter",
 	"internal/relayproto",
+	"internal/route",
 	"internal/tunnel",
 	"internal/broker",
 	"internal/lend",
@@ -64,6 +65,7 @@ var noExecRoots = []string{
 var noTCPListenPkgs = []string{
 	"internal/adbbridge",
 	"internal/relayproto",
+	"internal/route",
 	"internal/tunnel",
 	"internal/lend",
 	"internal/screen",
