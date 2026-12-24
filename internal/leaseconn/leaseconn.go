@@ -1,0 +1,612 @@
+// Package leaseconn is the transport of one remote lease: three QUIC
+// connections (interactive, picture, bulk) between Caller and Host that live
+// as long as the lease does, over network routes that come and go below them.
+// A route change resets congestion control and sends again what was
+// outstanding; no stream ends for it.
+//
+// It is the only user of quic-go. It opens no socket: UDP routes come from
+// internal/p2p and room sockets from internal/roomroute, both wired by
+// internal/cli.
+package leaseconn
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/route"
+	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+const (
+	// Grace is how long a lease lives without any route.
+	Grace = 120 * time.Second
+	// aliveEvery keeps the interactive connection from idling out.
+	aliveEvery = 15 * time.Second
+	// interactiveIdle is above Grace: the routes decide when a lease is lost.
+	interactiveIdle = Grace + 30*time.Second
+	// otherIdle is above the longest lease: the picture and bulk connections
+	// may stay silent, and end with the interactive one.
+	otherIdle = 3 * time.Hour
+	// handshakeLimit bounds one connection's handshake.
+	handshakeLimit = 20 * time.Second
+	// openWait is how long an open waits for the peer's stream credit, and
+	// how long what was opened waits for an answer while no route works.
+	openWait = 15 * time.Second
+	// maxStreams is how many streams this side may have open at once.
+	maxStreams = 32
+	// maxGroups is how many picture groups may be on their way at once.
+	maxGroups = 32
+	// goodbye bounds the attempt to tell the peer before the routes stop.
+	goodbye = 50 * time.Millisecond
+	tick    = 10 * time.Millisecond
+)
+
+// alpns name the three connections, so that none can stand in for another.
+var alpns = [route.Classes]string{
+	route.Interactive: "device-slot-lease/1-interactive",
+	route.Picture:     "device-slot-lease/1-picture",
+	route.Bulk:        "device-slot-lease/1-bulk",
+}
+
+// Room opens room sockets (internal/roomroute).
+type Room interface {
+	Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) (cancel func())
+}
+
+// Config is one side of one lease.
+type Config struct {
+	Caller bool
+	Mode   route.Mode
+	Ticket *tunnel.Ticket
+	// Key is this side's own key: Csk on the Caller, Hsk on the Host. The
+	// ticket pins the peer's.
+	Key ed25519.PrivateKey
+	// Secret is the lease secret both sides hold from the Grant exchange.
+	Secret []byte
+	Room   Room
+
+	// Round runs one ICE round, and Addresses digests the local addresses it
+	// would use. Both are nil under forced relay.
+	Round     RoundFunc
+	Addresses func() string
+	// TURN says that this Host has a TURN server to offer.
+	TURN bool
+
+	// CheckFence and CheckDeadline gate every byte of payload. The control
+	// stream outlives the access to the device by a moment, to say why it
+	// ended, and has its own two.
+	CheckFence       tunnel.FenceCheck
+	CheckDeadline    tunnel.DeadlineCheck
+	CheckCtlFence    tunnel.FenceCheck
+	CheckCtlDeadline tunnel.DeadlineCheck
+	Now              func() time.Time
+
+	// OnCommit runs on the Host when the Caller has confirmed the lease, and
+	// before the Caller learns that the Host did. An error refuses it.
+	OnCommit func(tunnel.PathKind) error
+	// OnStatus receives every change of the routes, in order.
+	OnStatus    func(Status)
+	OnBootPhase func(string)
+	// OnPictureFell reports that a picture too big for the room lost its
+	// route and must start over at the room's tier.
+	OnPictureFell func()
+	// Observe receives the selector's events (tests and measurements).
+	Observe func(route.Event)
+}
+
+// Status is what a lease shows of its network.
+type Status struct {
+	Path tunnel.PathKind // the serving route, or the last one that served
+	route.Status
+}
+
+// Conn is the transport of one lease.
+type Conn struct {
+	cfg   Config
+	sel   *route.Selector
+	start time.Time
+	lanes [route.Classes]*lane
+	ctl   *tunnel.FramedLane
+
+	ctx       context.Context // ends with the lease
+	cancel    context.CancelFunc
+	access    context.Context // ends with the access to the device, before ctx
+	endAccess context.CancelFunc
+	wg        sync.WaitGroup
+
+	accepted      chan tunnel.Stream
+	open          atomic.Int64
+	streamsOpened atomic.Uint64
+	heard         [route.Classes]atomic.Int64 // when a packet last arrived, in Unix nanoseconds
+	bytes         counters
+
+	mu         sync.Mutex
+	dataClosed bool
+	streams    map[*guarded]struct{}
+	paths      [2]tunnel.PathKind // of the direct and the TURN route
+	status     Status
+	changed    chan struct{} // closed at the next change of status
+
+	statusWake chan struct{}
+	fellWake   chan struct{}
+	rounds     *rounds
+
+	done     chan struct{}
+	doneOnce sync.Once
+	downOnce sync.Once
+
+	handlerMu    sync.Mutex
+	notice       *tunnel.TerminalNotice
+	onTerminal   func(tunnel.TerminalNotice)
+	terminalSync func(tunnel.TerminalNotice)
+	termAck      chan tunnel.CloseCause
+
+	reportMu          sync.Mutex
+	report            report
+	peerAttribution   *tunnel.PathAttribution
+	onPeerAttribution func(tunnel.PathAttribution)
+}
+
+// New prepares the transport of a lease. It has no route yet: AddRoute and
+// UseRoom bring them, and Handshake makes the connections.
+func New(cfg Config) (*Conn, error) {
+	if cfg.Ticket == nil || len(cfg.Key) != ed25519.PrivateKeySize || cfg.Room == nil {
+		return nil, envelope.New(envelope.CodeInvalidInput, "lease transport requires a ticket, a key and a room")
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	keys, err := route.DeriveKeys(cfg.Secret, cfg.Caller)
+	if err != nil {
+		return nil, err
+	}
+	c := &Conn{
+		cfg: cfg, start: time.Now(),
+		accepted:   make(chan tunnel.Stream, maxStreams),
+		streams:    map[*guarded]struct{}{},
+		changed:    make(chan struct{}),
+		statusWake: make(chan struct{}, 1),
+		fellWake:   make(chan struct{}, 1),
+		done:       make(chan struct{}),
+		termAck:    make(chan tunnel.CloseCause, 1),
+	}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.access, c.endAccess = context.WithCancel(c.ctx)
+	c.rounds = newRounds(c)
+	c.status.Serving = route.None
+	rc := route.Config{
+		Caller: cfg.Caller, Mode: cfg.Mode, Keys: keys,
+		Now: func() time.Duration { return time.Since(c.start) },
+		Dial: func(k route.Class, n uint64) func() {
+			return cfg.Room.Dial(c.sel, k, n, c.deliverRoom)
+		},
+		PathChanged: func(k route.Class, window int64) { c.lanes[k].pathChanged(window) },
+		Signal:      c.rounds.receive,
+		PictureFell: func() { wake(c.fellWake) },
+		Changed:     func(route.Status) { wake(c.statusWake) },
+		Observe:     cfg.Observe,
+	}
+	for i := range c.lanes {
+		pc := newPacketConn(route.Class(i), func(k route.Class, b []byte) error { return c.sel.Send(k, b) })
+		c.lanes[i] = &lane{pc: pc, tr: &quic.Transport{Conn: pc}}
+	}
+	c.sel = route.New(rc)
+	c.wg.Add(2)
+	go c.clock()
+	go c.notify()
+	return c, nil
+}
+
+func wake(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Conn) deliverRoom(k route.Class, b []byte) { c.deliver(k, b, true) }
+func (c *Conn) deliverUDP(k route.Class, b []byte)  { c.deliver(k, b, false) }
+
+func (c *Conn) deliver(k route.Class, b []byte, room bool) {
+	c.heard[k].Store(time.Now().UnixNano())
+	c.lanes[k].pc.deliver(b, room)
+}
+
+// clock drives the selector and ends a lease that nothing reaches any more.
+func (c *Conn) clock() {
+	defer c.wg.Done()
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+			c.sel.Tick()
+			c.giveUpUnrouted()
+			if c.sel.Unheard() > Grace {
+				c.end(tunnel.CauseLivenessLost)
+				return
+			}
+		}
+	}
+}
+
+// notify passes the selector's news on, outside its lock.
+func (c *Conn) notify() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.fellWake:
+			if c.cfg.OnPictureFell != nil {
+				c.cfg.OnPictureFell()
+			}
+		case <-c.statusWake:
+			st := c.sel.Status()
+			c.mu.Lock()
+			next := Status{Path: c.status.Path, Status: st}
+			switch st.Serving {
+			case route.Direct, route.TURN:
+				next.Path = c.paths[st.Serving]
+			case route.Relay:
+				next.Path = tunnel.PathRelay
+			}
+			same := next == c.status
+			if !same {
+				c.status = next
+				close(c.changed)
+				c.changed = make(chan struct{})
+			}
+			c.mu.Unlock()
+			if !same && c.cfg.OnStatus != nil {
+				c.cfg.OnStatus(next)
+			}
+		}
+	}
+}
+
+// Status is the current state of the routes.
+func (c *Conn) Status() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.status
+}
+
+func (c *Conn) servingPath() tunnel.PathKind { return c.Status().Path }
+
+// Path is the kind of route that serves, or the last one that did.
+func (c *Conn) Path() tunnel.PathKind { return c.servingPath() }
+
+// RTT is the round trip of the serving route, 0 before one was measured.
+func (c *Conn) RTT() time.Duration { return c.sel.RTT() }
+
+// Busy says that a command, a transfer or a viewer is open on this side until
+// the returned function is called: the lease then watches its route closely.
+func (c *Conn) Busy() (release func()) {
+	c.sel.Open(1)
+	return sync.OnceFunc(func() { c.sel.Open(-1) })
+}
+
+// SetPictureHigh says whether the picture now sent is too big for the room.
+func (c *Conn) SetPictureHigh(high bool) { c.sel.SetPictureHigh(high) }
+
+// UseRoom lets the lease begin over the room.
+func (c *Conn) UseRoom() { c.sel.UseRoom() }
+
+// UDP is one UDP route (internal/p2p.Route).
+type UDP interface {
+	route.Link
+	Path() tunnel.PathKind
+	Read([]byte) (int, error)
+}
+
+// AddRoute installs a UDP route that both sides just found.
+func (c *Conn) AddRoute(r UDP) error {
+	if c.access.Err() != nil {
+		_ = r.Close()
+		return envelope.New(envelope.CodeSlotOffline, "the lease has ended")
+	}
+	path := r.Path()
+	if path == tunnel.PathRelay || !path.Valid() || !c.allowed(path) {
+		_ = r.Close()
+		return envelope.New(envelope.CodeGuardRefused, "route is not allowed on this lease")
+	}
+	kind := udpKind(path)
+	c.mu.Lock()
+	c.paths[kind] = path
+	c.mu.Unlock()
+	if err := c.sel.AddUDP(kind, r); err != nil {
+		return err
+	}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, err := r.Read(buf)
+			if err != nil {
+				c.sel.UDPClosed(kind, r)
+				_ = r.Close()
+				return
+			}
+			c.sel.Receive(kind, r, buf[:n], c.deliverUDP)
+		}
+	}()
+	return nil
+}
+
+func udpKind(path tunnel.PathKind) route.Kind {
+	if path == tunnel.PathTurnUDP {
+		return route.TURN
+	}
+	return route.Direct
+}
+
+func (c *Conn) quicConfig(k route.Class) *quic.Config {
+	idle := otherIdle
+	if k == route.Interactive {
+		idle = interactiveIdle
+	}
+	return &quic.Config{
+		HandshakeIdleTimeout: handshakeLimit, MaxIdleTimeout: idle,
+		InitialPacketSize: 1200, DisablePathMTUDiscovery: true,
+		InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 8 << 20,
+		InitialConnectionReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 16 << 20,
+		MaxIncomingStreams: 2 * maxStreams, MaxIncomingUniStreams: maxGroups,
+	}
+}
+
+// Handshake makes the three connections over whatever route appears, and
+// commits the lease. After an error the lease has ended.
+func (c *Conn) Handshake(ctx context.Context) error {
+	c.wg.Add(1)
+	defer c.wg.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
+	err := c.permitted()
+	if err == nil {
+		err = c.connect(ctx)
+	}
+	if err == nil {
+		err = c.commit(ctx)
+	}
+	if err != nil {
+		c.end(tunnel.CausePathNegotiationLost)
+		return err
+	}
+	for i := range c.lanes {
+		c.run(func() { c.acceptLoop(route.Class(i)) })
+	}
+	c.run(c.ctlLoop)
+	c.run(c.alive)
+	c.rounds.begin()
+	return nil
+}
+
+// permitted reports why this side may no longer make or confirm the lease.
+func (c *Conn) permitted() error {
+	if c.cfg.CheckFence != nil {
+		if err := c.cfg.CheckFence(c.cfg.Ticket.LeaseID, c.cfg.Ticket.Fence); err != nil {
+			return err
+		}
+	}
+	if c.cfg.CheckDeadline != nil {
+		return c.cfg.CheckDeadline()
+	}
+	return nil
+}
+
+func (c *Conn) run(f func()) {
+	c.wg.Add(1)
+	go func() { defer c.wg.Done(); f() }()
+}
+
+// connect makes the three connections, all at once.
+func (c *Conn) connect(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, route.Classes)
+	for i := range c.lanes {
+		go func() {
+			err := c.connectLane(ctx, route.Class(i))
+			if err != nil {
+				cancel()
+			}
+			errs <- err
+		}()
+	}
+	var first error
+	for range c.lanes {
+		if err := <-errs; err != nil && (first == nil || errors.Is(first, context.Canceled)) {
+			first = err
+		}
+	}
+	return first
+}
+
+func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
+	l, since := c.lanes[k], c.lanes[k].changes.Load()
+	var (
+		q   *quic.Conn
+		err error
+	)
+	if c.cfg.Caller {
+		tlsCfg, terr := lend.PinnedClientTLS(c.cfg.Key, c.cfg.Ticket.HostPubKey, c.cfg.Now(), alpns[k])
+		if terr != nil {
+			return terr
+		}
+		if err := c.reached(ctx); err != nil {
+			return err
+		}
+		since = l.changes.Load()
+		q, err = l.tr.Dial(ctx, laneAddr{k}, tlsCfg, c.quicConfig(k))
+	} else {
+		tlsCfg, terr := lend.PinnedServerTLS(c.cfg.Key, c.cfg.Ticket.CallerIDPub, c.cfg.Now(), alpns[k])
+		if terr != nil {
+			return terr
+		}
+		ln, lerr := l.tr.Listen(tlsCfg, c.quicConfig(k))
+		if lerr != nil {
+			return envelope.New(envelope.CodeInternal, "listen on lease transport: %v", lerr)
+		}
+		defer ln.Close()
+		q, err = ln.Accept(ctx)
+	}
+	if err != nil {
+		var te *quic.TransportError
+		if errors.As(err, &te) && te.ErrorCode.IsCryptoError() {
+			return bindingFailed("TLS")
+		}
+		return publicError(err)
+	}
+	l.established(q, since)
+	return nil
+}
+
+// reached waits until a route has answered.
+func (c *Conn) reached(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		met, changed := c.status.Met, c.changed
+		c.mu.Unlock()
+		if met {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// alive keeps the interactive connection from idling out.
+func (c *Conn) alive() {
+	t := time.NewTicker(aliveEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+			if c.sendCtl(message{Type: msgAlive}) != nil {
+				return
+			}
+		}
+	}
+}
+
+func (c *Conn) guardConfig() tunnel.FenceGuardConfig {
+	return tunnel.FenceGuardConfig{
+		LeaseID: c.cfg.Ticket.LeaseID, Fence: c.cfg.Ticket.Fence,
+		CheckFence: c.cfg.CheckFence, CheckDeadline: c.cfg.CheckDeadline, HostPayload: !c.cfg.Caller,
+	}
+}
+
+// Application codes a connection is closed with.
+const (
+	closeDone  quic.ApplicationErrorCode = 0
+	closeHeard quic.ApplicationErrorCode = 1 // after the peer's terminal message, which arrived
+)
+
+// connEnded ends the lease after a connection ended with err. The error comes
+// from a stream or an accept: quic-go ends those before the connection's
+// context, which therefore may not know the reason yet.
+func (c *Conn) connEnded(err error) {
+	cause := tunnel.CauseTransportError
+	var app *quic.ApplicationError
+	var idle *quic.IdleTimeoutError
+	switch {
+	case errors.As(err, &app) && app.Remote && app.ErrorCode == closeHeard:
+		select {
+		case c.termAck <- "":
+		default:
+		}
+	case errors.As(err, &idle):
+		cause = tunnel.CauseLivenessLost
+	}
+	c.end(cause)
+}
+
+// CloseDataLane aborts every stream but the control stream, and refuses new
+// ones. It never waits for the peer.
+func (c *Conn) CloseDataLane() error {
+	// Only the control stream still speaks: what the other two connections
+	// would send again is a stream that must not arrive any more. Nor does
+	// the lease look for new routes.
+	c.endAccess()
+	c.sel.EndData()
+	c.mu.Lock()
+	c.dataClosed = true
+	streams := make([]*guarded, 0, len(c.streams))
+	for g := range c.streams {
+		streams = append(streams, g)
+	}
+	c.mu.Unlock()
+	for _, g := range streams {
+		g.raw.abort()
+		_ = g.Close()
+	}
+	return nil
+}
+
+// Done is closed when the lease is over.
+func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// finish publishes the end. The control stream may still speak.
+func (c *Conn) finish() {
+	c.doneOnce.Do(func() {
+		c.finalizeReport()
+		close(c.done)
+	})
+}
+
+// end ends the lease: access first, then the routes, then QUIC. quic-go waits
+// for its packet writer when it closes, so with the routes still up a stalled
+// one would hold the end back.
+func (c *Conn) end(cause tunnel.CloseCause) {
+	c.downOnce.Do(func() {
+		c.RecordCause(cause, tunnel.PhaseTeardown)
+		_ = c.CloseDataLane()
+		c.finish()
+		c.cancel()
+		code := closeDone
+		if _, ok := c.TerminalNotice(); ok {
+			code = closeHeard
+		}
+		var said sync.WaitGroup
+		for _, l := range c.lanes {
+			if q := l.conn.Load(); q != nil {
+				said.Go(func() { _ = q.CloseWithError(code, "") })
+			}
+		}
+		told := make(chan struct{})
+		go func() { said.Wait(); close(told) }()
+		select {
+		case <-told:
+		case <-time.After(goodbye):
+		}
+		c.sel.Close()
+		for _, l := range c.lanes {
+			_ = l.pc.Close()
+			_ = l.tr.Close()
+		}
+	})
+}
+
+// Close ends the lease and joins what it started.
+func (c *Conn) Close() error {
+	c.end(tunnel.CauseTransportError)
+	c.wg.Wait()
+	c.rounds.wait()
+	return nil
+}

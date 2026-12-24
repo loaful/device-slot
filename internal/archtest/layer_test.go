@@ -16,7 +16,7 @@ const modPath = "github.com/loaful/device-slot/"
 
 // layer2Pkgs are the packages whose transitive closure must stay
 // driver-free.
-var layer2Pkgs = []string{"internal/session", "internal/tunnel", "internal/p2p", "internal/lend", "internal/hostcap", "internal/relayproto", "internal/route"}
+var layer2Pkgs = []string{"internal/session", "internal/tunnel", "internal/p2p", "internal/lend", "internal/hostcap", "internal/relayproto", "internal/route", "internal/roomroute", "internal/leaseconn"}
 
 // driverPkgs are the platform driver packages Layer 2 may never reach.
 var driverPkgs = []string{
@@ -107,8 +107,6 @@ func TestHostcapImportsOnlyTransportTypes(t *testing.T) {
 	}
 }
 
-// TestAndroidHostImportedOnlyByCLI: the Android driver is wired only at the
-// composition root (tests may import it).
 // TestRouteHoldsNoSocketNoQUICNoSession keeps the route selector a state
 // machine over an injected clock: everything it may import is listed here.
 func TestRouteHoldsNoSocketNoQUICNoSession(t *testing.T) {
@@ -126,6 +124,39 @@ func TestRouteHoldsNoSocketNoQUICNoSession(t *testing.T) {
 	}
 }
 
+// TestLeaseTransportWiring: the composition root alone joins the lease
+// transport to its routes, and only the transport itself speaks QUIC.
+func TestLeaseTransportWiring(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Imports " "}}`, "./...")
+	cmd.Dir = moduleRoot(t)
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list: %v\n%s", err, b)
+	}
+	only := map[string]string{
+		modPath + "internal/leaseconn": "internal/cli",
+		modPath + "internal/roomroute": "internal/cli",
+		"github.com/quic-go/quic-go":   "internal/leaseconn internal/p2p",
+	}
+	speaksQUIC := false
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		f := strings.Fields(line)
+		rel := strings.TrimPrefix(f[0], modPath)
+		for _, imp := range f[1:] {
+			users, ok := only[imp]
+			if ok && !strings.Contains(" "+users+" ", " "+rel+" ") {
+				t.Errorf("%s imports %s; only %s may", rel, imp, users)
+			}
+			speaksQUIC = speaksQUIC || rel == "internal/leaseconn" && imp == "github.com/quic-go/quic-go"
+		}
+	}
+	if !speaksQUIC {
+		t.Error("internal/leaseconn does not import quic-go: the check looks at the wrong names")
+	}
+}
+
+// TestAndroidHostImportedOnlyByCLI: the Android driver is wired only at the
+// composition root (tests may import it).
 func TestAndroidHostImportedOnlyByCLI(t *testing.T) {
 	root := moduleRoot(t)
 	cmd := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Imports " "}}`, "./...")

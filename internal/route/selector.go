@@ -65,13 +65,18 @@ type Status struct {
 	Reconnects, Switches int
 	// Reconnecting is set while the serving route is silent.
 	Reconnecting bool
+	// Met is set once the peer was heard on a route that carries packets.
+	Met bool
 }
 
 type lane struct {
 	queue   [][]byte
 	bytes   int
 	firstAt time.Duration // when the oldest queued packet came
-	signal  []byte
+	signals [][]byte
+
+	asksAt time.Duration // first packet that is owed an acknowledgement since one was received, or since it last started over
+	nudged int           // nudges since the last packet received
 
 	cancel  func() // of the dial under way
 	dial    uint64 // its number
@@ -85,9 +90,10 @@ type lane struct {
 type Selector struct {
 	cfg Config
 
-	mu     sync.Mutex
-	moved  *sync.Cond // a queue drained, a route changed, or the end
-	closed bool
+	mu       sync.Mutex
+	moved    *sync.Cond // a queue drained, a route changed, or the end
+	closed   bool
+	dataOver bool // EndData
 
 	probes [slots]probe
 	lanes  [Classes]lane
@@ -114,12 +120,15 @@ type Selector struct {
 
 	reconnects, switches int
 	last                 Status
-	started              bool
+	started, met         bool
 	startedAt            time.Duration
 	quietSince           time.Duration // start of the current silence
 }
 
 const viaNone = -1
+
+// maxSignals is how many signals may wait for the room socket.
+const maxSignals = 8
 
 // New returns a Selector without a route. Call Tick every 10 ms or so.
 func New(cfg Config) *Selector {
@@ -130,7 +139,7 @@ func New(cfg Config) *Selector {
 	}
 	for i := range s.via {
 		s.via[i] = viaNone
-		s.lanes[i].retryAt = never
+		s.lanes[i].retryAt, s.lanes[i].asksAt = never, never
 	}
 	s.peer.serving = None
 	s.want = cfg.Mode == RelayOnly
@@ -393,9 +402,20 @@ func (s *Selector) Close() {
 	}
 }
 
+// EndData ends the traffic of the picture and the bulk connection for good.
+// What still waits for their sockets is dropped, not sent.
+func (s *Selector) EndData() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dataOver = true
+	for _, c := range []Class{Picture, Bulk} {
+		s.clearLane(c)
+	}
+}
+
 func (s *Selector) clearLane(c Class) {
 	ln := &s.lanes[c]
-	ln.queue, ln.bytes, ln.signal = nil, 0, nil
+	ln.queue, ln.bytes, ln.signals = nil, 0, nil
 	s.moved.Broadcast()
 }
 
@@ -410,6 +430,7 @@ func (s *Selector) step(now time.Duration) {
 	s.ask(now)
 	s.decide(now)
 	s.dialRoom(now)
+	s.nudge(now)
 	s.pings(now)
 	s.publish(now)
 }
@@ -486,6 +507,17 @@ func (s *Selector) judge(p *probe, now time.Duration) {
 		p.clean = never
 	case p.clean == never:
 		p.clean = now
+	}
+	switch v := s.via[Interactive]; {
+	case p.silent(now):
+		p.proven = false
+	case ok && !p.proven:
+		p.proven = true
+		if v != viaNone && slot(v).relay() && s.second(Interactive, now) == int(p.slot) {
+			// What comes now overtakes, on this route, what is still under way
+			// in the room, and would wait for it: that goes again here, too.
+			s.pathChanged(Interactive)
+		}
 	}
 }
 
@@ -673,6 +705,7 @@ func (s *Selector) assign(now time.Duration) {
 }
 
 func (s *Selector) pathChanged(c Class) {
+	s.lanes[c].asksAt = never // it starts over: what it sends from now on is owed an answer
 	v := s.via[c]
 	if v == viaNone || s.cfg.PathChanged == nil {
 		return
@@ -693,6 +726,30 @@ func (s *Selector) reset(x slot) {
 			}
 			s.pathChanged(c)
 		}
+	}
+}
+
+// nudge starts a connection over that hears nothing on a route which answers.
+// Loss without congestion leaves QUIC a window of two packets, and each pair
+// that is lost costs a probe timeout, twice as long every time: a keyframe
+// then takes a second. The route's own pings, twenty a second, show that the
+// path works. A route suspected of silence is left alone: the end of that, one
+// way or the other, starts the connection over by itself.
+func (s *Selector) nudge(now time.Duration) {
+	if s.bad != never && s.badQuiet {
+		return
+	}
+	for c := Class(0); c < Classes; c++ {
+		ln, v := &s.lanes[c], s.via[c]
+		if v == viaNone || slot(v).relay() || ln.asksAt == never || ln.nudged >= nudges {
+			continue
+		}
+		p := &s.probes[v]
+		if !p.asking || !p.answered || p.silent(now) || now-p.answer > answersNow || now-ln.asksAt < unansweredFor+p.rtt()*3/2 {
+			continue
+		}
+		ln.nudged++
+		s.pathChanged(c)
 	}
 }
 
@@ -845,7 +902,11 @@ func (s *Selector) SendSignal(msg []byte) bool {
 			continue
 		}
 		if p.slot.relay() {
-			s.lanes[Interactive].signal = append([]byte(nil), msg...)
+			ln := &s.lanes[Interactive]
+			if len(ln.signals) >= maxSignals {
+				continue
+			}
+			ln.signals = append(ln.signals, append([]byte(nil), msg...))
 			s.moved.Broadcast()
 		} else {
 			_ = p.link.Send(s.signalFrame(p, msg, now))
@@ -854,6 +915,8 @@ func (s *Selector) SendSignal(msg []byte) bool {
 	}
 	return sent
 }
+
+func (s *Selector) over(c Class) bool { return s.dataOver && c != Interactive }
 
 // Send sends one QUIC packet of class c on the route that serves. In the room
 // it waits while the socket is behind. Without a route the packet is dropped:
@@ -864,7 +927,7 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 	}
 	s.mu.Lock()
 	v := s.via[c]
-	for v != viaNone && slot(v).relay() && s.lanes[c].bytes >= queueLimit && !s.closed {
+	for v != viaNone && slot(v).relay() && s.lanes[c].bytes >= queueLimit && !s.closed && !s.over(c) {
 		s.moved.Wait()
 		v = s.via[c]
 	}
@@ -872,11 +935,14 @@ func (s *Selector) Send(c Class, pkt []byte) error {
 		s.mu.Unlock()
 		return ErrClosed
 	}
-	if v == viaNone {
+	if v == viaNone || s.over(c) {
 		s.mu.Unlock()
 		return nil
 	}
 	now := s.cfg.Now()
+	if len(pkt) >= noAck && s.lanes[c].asksAt == never {
+		s.lanes[c].asksAt = now
+	}
 	udp := viaNone
 	if slot(v).relay() {
 		ln := &s.lanes[c]
@@ -924,9 +990,9 @@ func (s *Selector) second(c Class, now time.Duration) int {
 // is nothing to say.
 func (s *Selector) message(c Class, now time.Duration) []byte {
 	p, ln := &s.probes[laneSlot(c)], &s.lanes[c]
-	if ln.signal != nil {
-		msg := ln.signal
-		ln.signal = nil
+	if len(ln.signals) > 0 {
+		msg := ln.signals[0]
+		ln.signals = ln.signals[1:]
 		return s.signalFrame(p, msg, now)
 	}
 	main := s.serving(p) && c == Interactive
@@ -1011,7 +1077,10 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 	// What still arrives on a replaced socket is delivered, but says nothing
 	// about the new one.
 	if p.link == l && p.take(h, now) {
+		s.met = s.met || !x.relay() || s.cfg.Mode != DirectOnly
 		switch h.typ {
+		case typeData:
+			s.lanes[h.class].asksAt, s.lanes[h.class].nudged = never, 0
 		case typePing:
 			if st, err := parsePing(body); err == nil {
 				s.hear(p, st, now)
@@ -1078,7 +1147,7 @@ func (s *Selector) hear(p *probe, st ping, now time.Duration) {
 }
 
 func (s *Selector) publish(now time.Duration) {
-	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches}
+	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches, Met: s.met && s.started}
 	switch {
 	case s.choice == Relay:
 		p := &s.probes[slotRelay]

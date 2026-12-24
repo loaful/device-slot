@@ -35,6 +35,7 @@ type probe struct {
 
 	opened   time.Duration // when the link was opened
 	answered bool          // since then
+	proven   bool          // answered since it opened or was last silent
 	heard    time.Duration
 	answer   time.Duration
 	asked    time.Duration // when the peer was last heard asking
@@ -74,7 +75,7 @@ func (p *probe) settle() {
 func (p *probe) open(l Link, now time.Duration) {
 	p.link = l
 	p.settle()
-	p.asking, p.answered = false, false
+	p.asking, p.answered, p.proven = false, false, false
 	p.answer, p.asked, p.clean = never, never, never
 	p.sent, p.pinged = never, never
 	p.opened = now

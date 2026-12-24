@@ -37,6 +37,32 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 // carries no request: the broker sees nothing until a lane uses it.
 // tlsConfig may be nil.
 func NewBrokerTransport(tlsConfig *tls.Config) *http.Transport {
+	tr, _ := newBrokerTransport(tlsConfig, dialTCP)
+	return tr
+}
+
+// roomWriteBuffer bounds what one room socket holds in the kernel, so that
+// its sender learns soon that the path is slower than it.
+const roomWriteBuffer = 64 << 10
+
+// NewRoomTransport is the transport of a lease's room sockets: the same
+// hedged connects, and nothing the lease did not ask for. It prepares no
+// spare and keeps no connection a cancelled dial left behind, so while a
+// direct route serves there is no connection to the broker at all.
+func NewRoomTransport(tlsConfig *tls.Config) *http.Transport {
+	tr, d := newBrokerTransport(tlsConfig, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialTCP(ctx, network, addr)
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetWriteBuffer(roomWriteBuffer)
+		}
+		return conn, err
+	})
+	d.spareTTL = 0
+	tr.DisableKeepAlives = true
+	return tr
+}
+
+func newBrokerTransport(tlsConfig *tls.Config, dial dialFunc) (*http.Transport, *brokerDialer) {
 	tr := &http.Transport{}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
 		tr = dt.Clone()
@@ -52,12 +78,12 @@ func NewBrokerTransport(tlsConfig *tls.Config) *http.Transport {
 		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(brokerTLSSessionCacheCapacity)
 	}
 	tr.TLSClientConfig = cfg
-	d := newBrokerDialer(cfg, dialTCP)
+	d := newBrokerDialer(cfg, dial)
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return hedge(ctx, d.hedgeDelay, func(ctx context.Context) (net.Conn, error) { return d.dial(ctx, network, addr) })
 	}
 	tr.DialTLSContext = d.dialTLS
-	return tr
+	return tr, d
 }
 
 // dialTCP resolves with its own Resolver: the shared one merges concurrent
@@ -71,7 +97,7 @@ type brokerDialer struct {
 	cfg        *tls.Config
 	dial       dialFunc
 	hedgeDelay time.Duration
-	spareTTL   time.Duration
+	spareTTL   time.Duration // 0: no spares
 
 	mu      sync.Mutex
 	spares  map[string]*spareConn
@@ -143,7 +169,7 @@ func (d *brokerDialer) takeSpare(addr string) net.Conn {
 func (d *brokerDialer) fillSpare(network, addr string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.filling[addr] || d.spares[addr] != nil {
+	if d.spareTTL == 0 || d.filling[addr] || d.spares[addr] != nil {
 		return
 	}
 	d.filling[addr] = true

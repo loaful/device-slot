@@ -120,6 +120,10 @@ const (
 	pictureHold   = 700 * time.Millisecond  // how long a picture too big for the room waits
 	bothWaysFor   = 15 * time.Second        // how long interactive packets also go on the left route
 	outageCounted = 2 * time.Second         // a silence this long is an outage, not a stall
+	unansweredFor = 60 * time.Millisecond   // and 1.5 round trips: a connection heard nothing, acknowledgements wait 25 ms at most
+	answersNow    = 75 * time.Millisecond   // since its last answer: an asked route works at this moment
+	noAck         = 300                     // bytes: a longer packet is no mere acknowledgement, so one is owed for it
+	nudges        = 3                       // resets for that, until the connection hears something
 )
 
 // Windows of QUIC in the room, whose TCP already does congestion control.

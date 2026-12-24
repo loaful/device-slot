@@ -46,6 +46,7 @@ type simSide struct {
 	cmds  map[uint32]*simCmd
 	fell  int
 	noise func(Class)
+	again func(Class) // what QUIC does when told PathChanged
 }
 
 type simCmd struct {
@@ -192,8 +193,13 @@ func newSim(t *testing.T, seed int64, mode Mode, udpRTT, roomRTT time.Duration) 
 		}
 		e.sel = New(Config{
 			Caller: i == 0, Mode: mode, Keys: keys,
-			Now:         func() time.Duration { return s.now + e.off },
-			PathChanged: func(c Class, _ int64) { e.reset[c]++ },
+			Now: func() time.Duration { return s.now + e.off },
+			PathChanged: func(c Class, _ int64) {
+				e.reset[c]++
+				if e.again != nil {
+					s.at(0, func() { e.again(c) })
+				}
+			},
 			PictureFell: func() { e.fell++ },
 			Observe: func(ev Event) {
 				ev.At -= e.off
@@ -328,7 +334,7 @@ func (e *simSide) deliver(c Class, b []byte) {
 	s := e.s
 	id := binary.BigEndian.Uint32(b[1:])
 	switch b[0] {
-	case pktNoise:
+	case 0, pktNoise:
 		if e.noise != nil {
 			e.noise(c)
 		}
@@ -415,6 +421,114 @@ func TestSelectorLeavesADeadDirectPathAndReturns(t *testing.T) {
 			}
 		}
 		_ = cmd
+	}
+}
+
+// A connection that is owed an acknowledgement and hears nothing starts over
+// while its route answers, a few times and no more. A mere acknowledgement is
+// A picture whose packets are owed acknowledgements across a stall starts over
+// once when the route is back: the restart for the route is the restart for the
+// connection too.
+func TestSelectorStallUnderAPictureResetsItOnce(t *testing.T) {
+	for seed := int64(0); seed < 50; seed++ {
+		for _, rtt := range []time.Duration{2 * ms, 100 * ms} {
+			for _, stall := range []time.Duration{250 * ms, 500 * ms, 800 * ms} {
+				s := newSim(t, seed, Auto, rtt, 400*ms)
+				s.direct(Direct)
+				s.command(time.Minute)
+				s.run(2 * time.Second)
+				caller, host := s.side[0], s.side[1]
+				owed, ackDue := 0, false
+				send := func() { _ = host.sel.Send(Picture, make([]byte, 1200)) }
+				host.again = func(c Class) {
+					if c == Picture && owed > 0 {
+						send()
+					}
+				}
+				host.noise = func(c Class) {
+					if c == Picture {
+						owed = 0
+					}
+				}
+				caller.noise = func(c Class) {
+					if c == Picture && !ackDue {
+						ackDue = true
+						s.at(25*ms, func() { ackDue = false; _ = caller.sel.Send(Picture, packet(pktNoise, 0, 0)[:40]) })
+					}
+				}
+				var frame func()
+				frame = func() {
+					if owed < 8 {
+						owed++
+						send()
+					}
+					s.at(50*ms, frame)
+				}
+				frame()
+				s.run(time.Second)
+				before := host.reset[Picture]
+				s.udpCut = [2]bool{true, true}
+				s.run(stall)
+				s.udpCut = [2]bool{}
+				s.run(3 * time.Second)
+				// A room that opens before direct is back costs three: this side
+				// moves, the peer moves, and both return.
+				want := 1
+				if host.sel.Status().Epoch != 1 {
+					want = 3
+				}
+				if got := host.reset[Picture] - before; got > want || stall > 400*ms+rtt && got != want {
+					t.Errorf("seed %d, round trip %v, stall %v: %d resets, want %d", seed, rtt, stall, got, want)
+				}
+			}
+		}
+	}
+}
+
+// owed nothing, and on a route that is silent itself nothing helps.
+func TestSelectorNudgesAConnectionThatHearsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bytes int
+		cut   bool
+		heard bool
+		want  int
+	}{
+		{"a long packet unanswered", 1200, false, false, nudges},
+		{"a long packet answered", 1200, false, true, 0},
+		{"a mere acknowledgement", 60, false, false, 0},
+		{"a silent route", 1200, true, false, 0},
+	} {
+		s := newSim(t, 1, Auto, 2*ms, 400*ms)
+		s.direct(Direct)
+		s.command(time.Minute)
+		s.run(2 * time.Second)
+		host := s.side[1]
+		before := host.reset[Picture]
+		if tc.cut {
+			s.udpCut = [2]bool{true, true}
+			s.run(100 * ms)
+		}
+		send := func() { _ = host.sel.Send(Picture, make([]byte, tc.bytes)) }
+		host.again = func(c Class) {
+			if c == Picture {
+				send()
+			}
+		}
+		send()
+		if tc.heard {
+			s.run(25 * ms)
+			_ = s.side[0].sel.Send(Picture, packet(pktNoise, 0, 0))
+		}
+		s.run(200 * ms)
+		if tc.cut {
+			s.udpCut = [2]bool{}
+		} else {
+			s.run(time.Second)
+		}
+		if got := host.reset[Picture] - before; got != tc.want {
+			t.Errorf("%s: %d resets, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 
