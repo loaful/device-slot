@@ -306,21 +306,6 @@ func (h *HostScreen) RunningForTest() bool {
 	return len(h.running) > 0
 }
 
-// ServerLogForTest is what the running captures have read of their servers'
-// output.
-func (h *HostScreen) ServerLogForTest() (lines []string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, c := range h.running {
-		if a, ok := c.(androidCapture); ok {
-			a.mu.Lock()
-			lines = append(lines, a.serverLog...)
-			a.mu.Unlock()
-		}
-	}
-	return lines
-}
-
 // LogScrcpyForTest makes the running scrcpy-server log line.
 func (f *FakeUpstreamForTest) LogScrcpyForTest(t *testing.T, line string) {
 	t.Helper()

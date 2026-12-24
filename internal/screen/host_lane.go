@@ -609,7 +609,7 @@ type laneRun struct {
 	over     bool
 	live     hostSub
 	liveDone chan struct{}
-	onRelay  bool
+	onRelay  bool // the route that the credit window of live is made for
 	client   uint64
 	lastID   uint64
 }
@@ -727,8 +727,11 @@ func (r *laneRun) startLive(fresh bool) {
 	if err != nil {
 		return // the capture is over, which watch sees
 	}
-	on := r.l.lane.OnRelay()
+	r.mu.Lock()
+	on := r.onRelay // a window taken over is as it was, and pace changes it
+	r.mu.Unlock()
 	if prev == nil {
+		on = r.l.lane.OnRelay()
 		sub.SetCadence(cadence(on))
 		if rtt := r.l.lane.Link.RTT(); rtt > 0 {
 			sub.UpdateRTT(rtt)

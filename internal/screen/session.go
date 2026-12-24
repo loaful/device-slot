@@ -1241,7 +1241,12 @@ func (s *Session) pumpVideo() {
 			if !lost {
 				s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
 			} else if s.revokeDataBarrier(envelope.CodeSlotOffline, "scrcpy video stream ended", true) {
-				s.auditCaptureEnd("read video stream: " + err.Error())
+				// The server's last output comes over a connection of its own
+				// and says why. Nobody waits for it but the cleanup.
+				s.bridge.GoCleanup(func() {
+					s.awaitLastOutput()
+					s.auditCaptureEnd("read video stream: " + err.Error())
+				})
 			}
 			return
 		}
@@ -1512,6 +1517,14 @@ func (s *Session) revokeDataBarrier(code envelope.Code, msg string, captureLost 
 	return true
 }
 
+// awaitLastOutput waits a moment for the end of the server's output.
+func (s *Session) awaitLastOutput() {
+	select {
+	case <-s.wrapperDone:
+	case <-time.After(lastOutputWait):
+	}
+}
+
 func (s *Session) lostCapture() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1519,6 +1532,9 @@ func (s *Session) lostCapture() bool {
 }
 
 const (
+	// lastOutputWait is how long the server's output may come after the end of
+	// its video.
+	lastOutputWait   = 250 * time.Millisecond
 	serverLogLines   = 8
 	serverLogLineMax = 240
 )
@@ -1662,6 +1678,9 @@ func (s *Session) closeDeviceStreams() {
 		_ = s.controlStream.Close()
 	}
 	if s.wrapperStream != nil {
+		if s.lostCapture() {
+			s.awaitLastOutput() // it says why
+		}
 		if cw, ok := s.wrapperStream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
