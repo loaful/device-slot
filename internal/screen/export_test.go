@@ -31,7 +31,7 @@ func (f *FakeUpstreamForTest) SetContinuous(interval time.Duration, payloadBytes
 	f.inner.mu.Lock()
 	f.inner.continuousInterval = interval
 	f.inner.framePayloadBytes = payloadBytes
-	if inst := f.inner.lastInst; inst != nil {
+	for _, inst := range f.inner.instances {
 		select {
 		case inst.paceCh <- struct{}{}:
 		default:
@@ -74,6 +74,97 @@ func (f *FakeUpstreamForTest) HasFile(path string) bool {
 	return ok
 }
 
+// Jars tells how often a jar was pushed, how many are on the device, and
+// whether every server started from the pinned one.
+func (f *FakeUpstreamForTest) Jars() (pushes, left int, pinned bool) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	pinned = len(f.inner.launched) > 0
+	for _, jar := range f.inner.launched {
+		pinned = pinned && VerifyJarBytes(jar) == nil
+	}
+	return f.inner.pushes, len(f.inner.files), pinned
+}
+
+// ChangeJars replaces every jar on the device by what change makes of it, and
+// removes it when that is nil.
+func (f *FakeUpstreamForTest) ChangeJars(change func([]byte) []byte) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	for path, jar := range f.inner.files {
+		if jar = change(bytes.Clone(jar)); jar == nil {
+			delete(f.inner.files, path)
+		} else {
+			f.inner.files[path] = jar
+		}
+	}
+}
+
+// EncodersForTest is how many encoders run, and how many ran at once.
+func (f *FakeUpstreamForTest) EncodersForTest() (now, most int) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return f.inner.encoders, f.inner.encodersMax
+}
+
+// ServersForTest counts the servers ever launched.
+func (f *FakeUpstreamForTest) ServersForTest() int {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	return len(f.inner.launched)
+}
+
+// SetBindDelay makes the servers launched from now on listen only after d.
+func (f *FakeUpstreamForTest) SetBindDelay(d time.Duration) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.bindDelay = d
+}
+
+// SetOneEncoder makes a second encoder beside a running one fail.
+func (f *FakeUpstreamForTest) SetOneEncoder() {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.oneEncoder = true
+}
+
+// KillWaitingForTest kills every server that nobody is connected to.
+func (f *FakeUpstreamForTest) KillWaitingForTest() (n int) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	for scid, inst := range f.inner.instances {
+		p := f.inner.procs[inst.pid]
+		inst.mu.Lock()
+		waits := inst.acceptCount == 0 && p != nil && p.alive
+		inst.mu.Unlock()
+		if waits {
+			p.alive = false
+			delete(f.inner.instances, scid)
+			n++
+		}
+	}
+	return n
+}
+
+// SetOffline makes the device unreachable, or reachable again.
+func (f *FakeUpstreamForTest) SetOffline(on bool) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.offline = on
+}
+
+// AliveServersForTest counts the servers that run.
+func (f *FakeUpstreamForTest) AliveServersForTest() (n int) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	for _, p := range f.inner.procs {
+		if p.alive {
+			n++
+		}
+	}
+	return n
+}
+
 func ShortTmpDirForTest(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "ds-scr-t-*")
@@ -90,11 +181,12 @@ func (p *RemoteProxy) ActiveLaneForTest() *tunnel.ScreenLane {
 	return p.lane
 }
 
-// InstanceCountForTest counts the scrcpy-server instances ever launched.
+// InstanceCountForTest counts the captures the device ever ran: servers that
+// were connected to.
 func (f *FakeUpstreamForTest) InstanceCountForTest() int {
 	f.inner.mu.Lock()
 	defer f.inner.mu.Unlock()
-	return len(f.inner.instances)
+	return f.inner.captures
 }
 
 // TransportID is the transport id the fake upstream answers host:tport with.
@@ -170,11 +262,11 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 // that write started; queued reports how many writes wait behind it.
 func HoldControlWriteForTest(h *HostScreen, marker []byte, hold time.Duration) (held <-chan struct{}, queued func() int) {
 	h.mu.Lock()
-	c, ok := h.current.(androidCapture)
-	h.mu.Unlock()
-	if !ok {
+	if len(h.running) == 0 {
 		panic("HoldControlWriteForTest: no capture")
 	}
+	c := h.running[len(h.running)-1].(androidCapture)
+	h.mu.Unlock()
 	sess := c.Session
 	cw := sess.ctrlWriter
 	closed := make(chan struct{})
@@ -211,13 +303,42 @@ func (f *FakeUpstreamForTest) HoldLaunchForTest() (release func()) {
 func (h *HostScreen) RunningForTest() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.current != nil
+	return len(h.running) > 0
+}
+
+// ServerLogForTest is what the running captures have read of their servers'
+// output.
+func (h *HostScreen) ServerLogForTest() (lines []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.running {
+		if a, ok := c.(androidCapture); ok {
+			a.mu.Lock()
+			lines = append(lines, a.serverLog...)
+			a.mu.Unlock()
+		}
+	}
+	return lines
+}
+
+// LogScrcpyForTest makes the running scrcpy-server log line.
+func (f *FakeUpstreamForTest) LogScrcpyForTest(t *testing.T, line string) {
+	t.Helper()
+	f.inner.mu.Lock()
+	inst := f.inner.lastInst
+	f.inner.mu.Unlock()
+	if inst == nil {
+		t.Fatal("no scrcpy-server to log")
+	}
+	if _, err := io.WriteString(inst.wrapperConn, line+"\n"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // CrashScrcpyForTest ends the running scrcpy-server the way a device-side
-// encoder failure does: it logs line, its process dies, and both its sockets
-// close while the device stays online.
-func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T, line string) {
+// encoder failure does: its process dies, and both its sockets close while the
+// device stays online.
+func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T) {
 	t.Helper()
 	f.inner.mu.Lock()
 	inst := f.inner.lastInst
@@ -228,12 +349,7 @@ func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T, line string) {
 	if p := f.inner.procs[inst.pid]; p != nil {
 		p.alive = false
 	}
-	wc := inst.wrapperConn
 	f.inner.mu.Unlock()
-	if line != "" {
-		_, _ = io.WriteString(wc, line+"\n")
-		time.Sleep(50 * time.Millisecond) // the log line precedes the socket EOF
-	}
 	inst.stop()
 }
 

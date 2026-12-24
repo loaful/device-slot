@@ -2,8 +2,10 @@ package screen
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/adbbridge"
@@ -62,6 +64,20 @@ type hostSource interface {
 	// start runs a capture as stream generation gen, under the relay's
 	// ceilings when low.
 	start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
+	// pairs reports whether beside is worth a try.
+	pairs() bool
+	// beside is start next to a capture that runs or is just ending, and
+	// returns once the new one has its first keyframe. It fails on a device
+	// that does not run two, which pairs then knows; start works all the same
+	// once the other one is gone.
+	beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
+	// ready prepares the relay tier's capture of lane, so that it starts
+	// faster. unready gives that up at the end of the lane.
+	ready(ctx context.Context, lane *tunnel.ScreenLane)
+	unready()
+	// close ends the source for good, with the captures that still run. It
+	// does not wait: the lease owner's WaitCleanup does.
+	close(running []hostCapture, reason envelope.Code)
 }
 
 // HostScreen owns the one screen of a lease on the Host. It serves one lane at
@@ -74,7 +90,7 @@ type HostScreen struct {
 
 	mu       sync.Mutex
 	closed   bool
-	current  hostCapture
+	running  []hostCapture // two while one takes over from the other
 	gen      uint64
 	restarts []time.Time // admitted within captureRestartWindow
 }
@@ -107,7 +123,10 @@ func (h *HostScreen) admitRestart(now time.Time) bool {
 
 var errScreenClosed = envelope.New(envelope.CodePreempted, "screen capture is closed")
 
-func (h *HostScreen) start(ctx context.Context, lane *tunnel.ScreenLane, low bool) (hostCapture, uint64, error) {
+type startCapture func(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
+
+// start runs a capture that how starts, as the next stream generation.
+func (h *HostScreen) start(ctx context.Context, how startCapture, lane *tunnel.ScreenLane, low bool) (hostCapture, uint64, error) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -116,7 +135,7 @@ func (h *HostScreen) start(ctx context.Context, lane *tunnel.ScreenLane, low boo
 	h.gen++
 	gen := h.gen
 	h.mu.Unlock()
-	c, err := h.src.start(ctx, lane, gen, low)
+	c, err := how(ctx, lane, gen, low)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -126,16 +145,14 @@ func (h *HostScreen) start(ctx context.Context, lane *tunnel.ScreenLane, low boo
 		c.detach(0, envelope.CodePreempted)
 		return nil, 0, errScreenClosed
 	}
-	h.current = c
+	h.running = append(h.running, c)
 	h.mu.Unlock()
 	return c, gen, nil
 }
 
 func (h *HostScreen) detach(c hostCapture, client uint64, reason envelope.Code) {
 	h.mu.Lock()
-	if h.current == c {
-		h.current = nil
-	}
+	h.running = slices.DeleteFunc(h.running, func(r hostCapture) bool { return r == c })
 	h.mu.Unlock()
 	c.detach(client, reason)
 }
@@ -153,12 +170,10 @@ func (h *HostScreen) Close(reason envelope.Code) {
 		reason = envelope.CodePreempted
 	}
 	h.mu.Lock()
-	c := h.current
-	h.closed, h.current = true, nil
+	running := h.running
+	h.closed, h.running = true, nil
 	h.mu.Unlock()
-	if s, ok := c.(androidCapture); ok {
-		s.closeInCleanup(reason)
-	}
+	h.src.close(running, reason)
 }
 
 // --- Android ---
@@ -176,20 +191,41 @@ type HostScreenConfig struct {
 
 // NewHostScreen returns the screen of cfg.Bridge's device.
 func NewHostScreen(cfg HostScreenConfig) *HostScreen {
-	return &HostScreen{src: androidSource{cfg}}
+	id, _ := randomSCID() // crypto/rand.Read never fails
+	return &HostScreen{src: &androidSource{cfg: cfg, jar: newDeviceJar(cfg.Bridge, cfg.StateDir, fmt.Sprintf("%08x", id), cfg.Now, cfg.TeardownTimeout)}}
 }
 
-type androidSource struct{ cfg HostScreenConfig }
+// androidSource starts one scrcpy-server per capture. While a picture runs that
+// the relay cannot carry, a server of the relay tier waits on the device: it
+// has everything but an encoder, which it starts when it is connected to.
+type androidSource struct {
+	cfg HostScreenConfig
+	jar *deviceJar // of the lease
 
-func (a androidSource) tiers(asked tunnel.ScreenOpenRequest) bool {
+	single atomic.Bool // the device failed to run two encoders
+
+	mu      sync.Mutex
+	closed  bool
+	waiting *waitingServer
+}
+
+type waitingServer struct {
+	launched chan struct{}
+	s        *Session // nil when the launch failed
+}
+
+// encoderStart bounds the time from a server's answer to its first keyframe.
+const encoderStart = time.Second
+
+func (a *androidSource) tiers(asked tunnel.ScreenOpenRequest) bool {
 	high, err := ResolveEncoderOptions(PathDirect, EncoderOptions(asked))
 	low, lerr := ResolveEncoderOptions(PathRelay, EncoderOptions(asked))
 	return err == nil && lerr == nil && high != low
 }
 
-// start waits for the device cleanup of the capture before: the journal admits
-// one capture per device.
-func (a androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error) {
+// start waits for the device cleanup of the captures before: afterwards no
+// encoder of the lease runs.
+func (a *androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error) {
 	b := a.cfg.Bridge
 	if err := b.WaitCleanupContext(ctx); err != nil {
 		return nil, envelope.New(envelope.CodePreempted, "lease closed during screen start")
@@ -197,12 +233,78 @@ func (a androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen u
 	if b.CleanupPending() {
 		return nil, envelope.New(envelope.CodeCleanupPending, "slot %s is parked as cleanup_pending", b.LeaseInfo().Serial)
 	}
+	s, err := a.open(ctx, lane, low)
+	if err != nil {
+		return nil, err
+	}
+	s.setStreamGen(gen)
+	return androidCapture{s}, nil
+}
+
+func (a *androidSource) pairs() bool { return !a.single.Load() }
+
+var errOneEncoder = envelope.New(envelope.CodeCapabilityUnsupported, "the device runs one encoder at a time")
+
+func (a *androidSource) beside(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error) {
+	s, err := a.open(ctx, lane, low)
+	if err == nil {
+		t := time.NewTimer(encoderStart)
+		defer t.Stop()
+		select {
+		case <-s.firstKey:
+			s.setStreamGen(gen)
+			return androidCapture{s}, nil
+		case <-s.Done():
+		case <-t.C:
+		case <-ctx.Done():
+		}
+		s.CloseDeferringDeviceCleanup(envelope.CodeSlotOffline)
+		err = errOneEncoder
+	}
+	if ctx.Err() == nil && a.cfg.Bridge.CheckActive() == nil {
+		a.single.Store(true)
+	}
+	return nil, err
+}
+
+// open connects to the server that waits for this tier, or to a new one.
+func (a *androidSource) open(ctx context.Context, lane *tunnel.ScreenLane, low bool) (*Session, error) {
+	if low {
+		a.mu.Lock()
+		w := a.waiting
+		a.waiting = nil
+		a.mu.Unlock()
+		if w != nil {
+			<-w.launched // bounded like every launch, and by the lane
+			if w.s != nil {
+				err := w.s.connect(ctx)
+				if err == nil {
+					return w.s, nil
+				}
+				if !w.s.absent || ctx.Err() != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	s, err := launchSession(ctx, a.session(lane, low))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.connect(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (a *androidSource) session(lane *tunnel.ScreenLane, low bool) SessionConfig {
 	path := PathDirect
 	if low {
 		path = PathRelay
 	}
-	s, err := StartSession(ctx, SessionConfig{
-		Bridge:              b,
+	return SessionConfig{
+		Bridge:              a.cfg.Bridge,
+		jar:                 a.jar,
 		StateDir:            a.cfg.StateDir,
 		Rights:              Rights(lane.Rights),
 		Path:                path,
@@ -213,12 +315,48 @@ func (a androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen u
 		MaxGOPBytes:         a.cfg.MaxGOPBytes,
 		InitialCreditWindow: a.cfg.InitialCreditWindow,
 		DeferDeviceCleanup:  true,
-	})
-	if err != nil {
-		return nil, err
 	}
-	s.setStreamGen(gen)
-	return androidCapture{s}, nil
+}
+
+func (a *androidSource) ready(ctx context.Context, lane *tunnel.ScreenLane) {
+	w := &waitingServer{launched: make(chan struct{})}
+	a.mu.Lock()
+	if a.closed || a.waiting != nil {
+		a.mu.Unlock()
+		return
+	}
+	a.waiting = w
+	a.mu.Unlock()
+	w.s, _ = launchSession(ctx, a.session(lane, true)) // without it the fall starts a new one
+	close(w.launched)
+}
+
+func (a *androidSource) unready() {
+	a.mu.Lock()
+	w := a.waiting
+	a.waiting = nil
+	a.mu.Unlock()
+	if w == nil {
+		return
+	}
+	a.cfg.Bridge.GoCleanup(func() {
+		<-w.launched
+		if w.s != nil {
+			_ = w.s.cleanDevice()
+		}
+	})
+}
+
+func (a *androidSource) close(running []hostCapture, reason envelope.Code) {
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
+	a.unready()
+	for _, c := range running {
+		s := c.(androidCapture)
+		s.closeInCleanup(reason)
+	}
+	a.cfg.Bridge.GoCleanup(func() { _ = a.jar.remove() })
 }
 
 type androidCapture struct{ *Session }
@@ -319,6 +457,19 @@ func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uin
 	}
 	return &mjpegCapture{MJPEGSession: m.s, gen: FormatStreamGen(gen)}, nil
 }
+
+// pairs: there is one stream, and its tier is a setting of it.
+func (m mjpegSource) pairs() bool { return false }
+
+func (m mjpegSource) beside(context.Context, *tunnel.ScreenLane, uint64, bool) (hostCapture, error) {
+	return nil, errOneEncoder
+}
+
+func (m mjpegSource) ready(context.Context, *tunnel.ScreenLane) {}
+func (m mjpegSource) unready()                                  {}
+
+// close leaves the stream alone: the lease's driver ends it.
+func (m mjpegSource) close([]hostCapture, envelope.Code) {}
 
 type mjpegCapture struct {
 	*MJPEGSession

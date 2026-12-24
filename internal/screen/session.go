@@ -30,7 +30,11 @@ const (
 	// sit idle after the server binds; each failed attempt is one cheap
 	// loopback ADB round trip.
 	scrcpyDialBackoffMin = 5 * time.Millisecond
-	scrcpyDialBackoffMax = 50 * time.Millisecond
+	scrcpyDialBackoffMax = 20 * time.Millisecond
+
+	// scrcpyWaitingDial bounds the connection to a server that has been
+	// waiting: it answers at once or is gone.
+	scrcpyWaitingDial = time.Second
 )
 
 // SessionConfig configures one host-managed scrcpy-server v5.0.1 screen session.
@@ -40,6 +44,10 @@ type SessionConfig struct {
 	Rights   Rights
 	Path     PathClass
 	Encoder  EncoderOptions
+
+	// jar is the lease's jar, which outlives the session. A session without
+	// one brings its own and removes it.
+	jar *deviceJar
 
 	// Optional overrides for deterministic tests.
 	Now                 func() time.Time
@@ -386,12 +394,15 @@ type Session struct {
 	encoder EncoderOptions
 	scid    uint32
 	scidHex string
-	jarPath string
+	jar     *deviceJar
+	ownJar  bool // its journal entry is the session's too
 	journal store.ScreenJournalRecord
 	nowFn   func() time.Time
 
 	deviceName string
 
+	launchedAt    time.Time
+	absent        bool // nobody answered connect: the server died while it waited, or never listened
 	wrapperStream io.ReadWriteCloser
 	wrapperOutput chan struct{} // signalled (non-blocking) on every wrapper stdout line
 	videoStream   io.ReadWriteCloser
@@ -420,6 +431,7 @@ type Session struct {
 	done        chan struct{}
 	barrierDone chan struct{}
 	pumpDone    chan struct{}
+	firstKey    chan struct{} // closed with the first keyframe
 	wrapperDone chan struct{}
 	closeOnce   sync.Once
 	cleanOnce   sync.Once
@@ -445,6 +457,19 @@ func (s *Session) setStreamGen(g uint64) { s.streamGen.Store(g) }
 //  5. Exact connect order: #1 -> dummy byte (3s) -> #2 -> device meta + h264 + session meta on #1 (3s).
 //  6. Video pump + epoch/config/GOP cache + control single-writer.
 func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
+	s, err := launchSession(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.connect(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// launchSession runs steps 1-4: a server that listens, or is about to, and
+// has no encoder until connect. Until then it ends with abort.
+func launchSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cfg.Bridge == nil {
 		return nil, envelope.New(envelope.CodeInternal, "screen session requires a HostBridge")
 	}
@@ -473,11 +498,18 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(existingJournals) > 0 {
+		stale := 0
+		for _, rec := range existingJournals {
+			// The owner of a lease's jar knows what else of its lease runs.
+			if cfg.jar == nil || rec.LeaseID != meta.LeaseID || rec.Fence != meta.Fence {
+				stale++
+			}
+		}
+		if stale > 0 {
 			return nil, envelope.New(
 				envelope.CodeCleanupPending,
 				"slot %s has %d unreconciled screen journal(s); reconcile or unpark before starting a new screen session",
-				meta.Serial, len(existingJournals),
+				meta.Serial, stale,
 			)
 		}
 	}
@@ -491,24 +523,17 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 
-	jarBytes, err := VerifyEmbeddedJar()
-	if err != nil {
-		return nil, err
-	}
-
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	connectTimeout := cfg.ConnectTimeout
-	if connectTimeout <= 0 {
-		connectTimeout = DefaultConnectTimeout
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = DefaultConnectTimeout
 	}
 	teardownTimeout := cfg.TeardownTimeout
 	if teardownTimeout <= 0 {
 		teardownTimeout = DefaultTeardownTimeout
 	}
-	cfg.ConnectTimeout = connectTimeout
 	cfg.TeardownTimeout = teardownTimeout
 
 	scid, err := randomSCID()
@@ -516,18 +541,34 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	scidHex := fmt.Sprintf("%08x", scid)
-	jarPath := JarPathFor(meta.Fence, scidHex)
-
+	jar, ownJar := cfg.jar, cfg.jar == nil
+	if ownJar {
+		jar = newDeviceJar(cfg.Bridge, cfg.StateDir, scidHex, nowFn, teardownTimeout)
+	}
+	started := false // cleanDevice releases the jar
+	if !ownJar {
+		if err := jar.acquire(); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !started {
+				jar.release()
+			}
+		}()
+	}
 	journal := store.ScreenJournalRecord{
 		LeaseID:   meta.LeaseID,
 		Fence:     meta.Fence,
 		SCID:      scidHex,
-		JarPath:   jarPath,
+		JarPath:   jar.path(),
 		StartedAt: nowFn().UTC().Format(time.RFC3339),
 	}
 
 	// Step 2: write-ahead journal BEFORE any device side effect.
-	if cfg.StateDir != "" {
+	if err := jar.record(); err != nil {
+		return nil, err
+	}
+	if !ownJar && cfg.StateDir != "" {
 		if err := store.RecordScreenJournal(cfg.StateDir, meta.Serial, journal); err != nil {
 			return nil, err
 		}
@@ -546,47 +587,41 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		encoder:     enc,
 		scid:        scid,
 		scidHex:     scidHex,
-		jarPath:     jarPath,
+		jar:         jar,
+		ownJar:      ownJar,
 		journal:     journal,
 		nowFn:       nowFn,
 		subs:        map[uint64]*Subscriber{},
 		done:        make(chan struct{}),
 		barrierDone: make(chan struct{}),
 		pumpDone:    make(chan struct{}),
+		firstKey:    make(chan struct{}),
 
 		wrapperOutput: make(chan struct{}, 1),
 	}
 	s.streamGen.Store(1)
 
-	auditStartFailure := func(cause error) {
-		if s.bridge.CheckActive() == nil {
-			s.auditCaptureEnd("start capture: " + cause.Error())
-		}
-	}
 	abortCleanup := func(cause error) (*Session, error) {
-		if cfg.DeferDeviceCleanup {
-			s.closeDeviceStreams()
-			auditStartFailure(cause)
-			s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
-			return nil, cause
-		}
-		_ = s.cleanDevice()
-		auditStartFailure(cause)
+		started = true
+		s.abort(cause)
 		return nil, cause
 	}
 
-	// Step 3: push verified jar via sync: and read back size + SHA-256.
-	mutated, err := pushAndVerifyJar(ctx, cfg.Bridge, jarPath, jarBytes)
-	if err != nil {
-		if !mutated {
-			// sync: never opened so zero bytes reached the device; retire the
-			// write-ahead journal cleanly without falsely parking cleanup_pending.
-			if jerr := s.retireJournalOrPark(); jerr != nil {
-				return nil, jerr
-			}
-			return nil, err
+	// Step 3: the jar on the device is the pinned one, by size + SHA-256.
+	if err := jar.verified(ctx); err != nil {
+		if ownJar && jar.touched() {
+			return abortCleanup(err)
 		}
-		return abortCleanup(err)
+		// No server ran, and no byte of a jar of its own reached the device:
+		// retire the write-ahead journal cleanly without falsely parking
+		// cleanup_pending. A lease's jar is its owner's to remove.
+		if jar.touched() {
+			s.auditStartFailure(err)
+		}
+		if jerr := retireOrPark(s.bridge, cfg.StateDir, nowFn, journal); jerr != nil {
+			return nil, jerr
+		}
+		return nil, err
 	}
 	if cfg.OnAfterPush != nil {
 		if err := cfg.OnAfterPush(journal); err != nil {
@@ -595,7 +630,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 
 	// Step 4: launch host-built shell: wrapper holding stdin open.
-	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jarPath, scidHex, enc)
+	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jar.path(), scidHex, enc)
 	if err != nil {
 		return abortCleanup(err)
 	}
@@ -604,16 +639,29 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return abortCleanup(classifyScreenDeviceError("launch scrcpy-server wrapper", err))
 	}
 	s.wrapperStream = wrapperStream
+	s.launchedAt = time.Now()
+	s.wrapperDone = make(chan struct{})
+	go s.watchWrapperOutput(wrapperStream, s.wrapperDone)
+	started = true
+	return s, nil
+}
 
-	wrapperExited := make(chan struct{})
-	s.wrapperDone = wrapperExited
-	go s.watchWrapperOutput(wrapperStream, wrapperExited)
+// connect runs steps 5-6 on a launched server, whose encoder starts with it.
+// When it fails, the session is over and its cleanup has begun.
+func (s *Session) connect(ctx context.Context) error {
+	fail := func(err error, format string) error {
+		cause := envelope.New(envelope.CodeInternal, format, err)
+		s.abort(cause)
+		return cause
+	}
+	connectTimeout := s.cfg.ConnectTimeout
 
 	// Step 5: exact connect order (spec §3.2 step 5):
 	//  a) Connect #1 (video) to localabstract:scrcpy_<scid> with retry while server binds.
-	videoStream, err := s.dialScrcpyWithRetry(ctx, connectTimeout, wrapperExited)
+	videoStream, err := s.dialScrcpyWithRetry(ctx, connectTimeout)
 	if err != nil {
-		return abortCleanup(envelope.New(envelope.CodeInternal, "connect scrcpy video socket #1: %v", err))
+		s.absent = true
+		return fail(err, "connect scrcpy video socket #1: %v")
 	}
 	s.videoStream = videoStream
 
@@ -621,15 +669,16 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if err := runWithTimeout(ctx, connectTimeout, func() { _ = videoStream.Close() }, func() error {
 		return ReadScrcpyDummyByte(videoStream)
 	}); err != nil {
-		return abortCleanup(envelope.New(envelope.CodeInternal, "scrcpy video socket #1 dummy byte failed: %v", err))
+		s.absent = true
+		return fail(err, "scrcpy video socket #1 dummy byte failed: %v")
 	}
 
 	//  c) Connect #2 (control) immediately.
 	ctrlCtx, ctrlCancel := context.WithTimeout(ctx, connectTimeout)
-	controlStream, err := cfg.Bridge.OpenScrcpySocket(ctrlCtx, scid)
+	controlStream, err := s.bridge.OpenScrcpySocket(ctrlCtx, s.scid)
 	ctrlCancel()
 	if err != nil {
-		return abortCleanup(envelope.New(envelope.CodeInternal, "connect scrcpy control socket #2: %v", err))
+		return fail(err, "connect scrcpy control socket #2: %v")
 	}
 	s.controlStream = controlStream
 
@@ -643,25 +692,42 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		devName, initW, initH, serr = ReadScrcpyVideoStartup(videoStream)
 		return serr
 	}); err != nil {
-		return abortCleanup(envelope.New(envelope.CodeInternal, "scrcpy v5 video header validation failed: %v", err))
+		return fail(err, "scrcpy v5 video header validation failed: %v")
 	}
 
 	s.deviceName = devName
-	s.gop = NewGOPCache(initW, initH, cfg.MaxGOPBytes)
+	s.gop = NewGOPCache(initW, initH, s.cfg.MaxGOPBytes)
 	s.ctrlWriter = NewControlWriter(controlStream)
 
 	// Register synchronous Phase-1 revocation barrier hook on HostBridge so
 	// Revoke closes media/input lanes and guarantees zero newly admitted host
 	// writes after the barrier returns (v0.5.0 spec §3.2 step 9).
-	s.unregBarrier = cfg.Bridge.RegisterBarrierHook(func() {
+	s.unregBarrier = s.bridge.RegisterBarrierHook(func() {
 		s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
 	})
 
 	go drainDeviceMessages(controlStream)
 	go s.pumpVideo()
 	go s.watchBridgeDone()
+	return nil
+}
 
-	return s, nil
+// abort ends a session that never began to serve.
+func (s *Session) abort(cause error) {
+	if !s.cfg.DeferDeviceCleanup {
+		_ = s.cleanDevice()
+		s.auditStartFailure(cause)
+		return
+	}
+	s.closeDeviceStreams()
+	s.auditStartFailure(cause)
+	s.bridge.GoCleanup(func() { _ = s.cleanDevice() })
+}
+
+func (s *Session) auditStartFailure(cause error) {
+	if cause != nil && s.bridge.CheckActive() == nil {
+		s.auditCaptureEnd("start capture: " + cause.Error())
+	}
 }
 
 func (s *Session) watchWrapperOutput(r io.Reader, exited chan struct{}) {
@@ -690,22 +756,21 @@ func (s *Session) watchWrapperOutput(r io.Reader, exited chan struct{}) {
 // scrcpyDialBackoffMax. A wrapper stdout line (scrcpy-server logs during
 // startup, shortly before it binds) cuts the pending wait to
 // scrcpyDialBackoffMin and resets the backoff, so a chatty wrapper can never
-// push the retry rate above one attempt per scrcpyDialBackoffMin.
-func (s *Session) dialScrcpyWithRetry(ctx context.Context, timeout time.Duration, wrapperExited <-chan struct{}) (io.ReadWriteCloser, error) {
-	deadline := time.Now().Add(timeout)
+// push the retry rate above one attempt per scrcpyDialBackoffMin. The server has
+// timeout since its launch to listen: one that has waited for longer and
+// refuses is dead.
+func (s *Session) dialScrcpyWithRetry(ctx context.Context, timeout time.Duration) (io.ReadWriteCloser, error) {
+	deadline := s.launchedAt.Add(timeout)
 	var lastErr error
 	backoff := scrcpyDialBackoffMin
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
 		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			if lastErr == nil {
-				lastErr = context.DeadlineExceeded
-			}
+		if remaining <= 0 && lastErr != nil {
 			return nil, lastErr
 		}
-		dctx, cancel := context.WithTimeout(ctx, remaining)
+		dctx, cancel := context.WithTimeout(ctx, max(remaining, scrcpyWaitingDial))
 		conn, err := s.bridge.OpenScrcpySocket(dctx, s.scid)
 		cancel()
 		if err == nil {
@@ -724,7 +789,7 @@ func (s *Session) dialScrcpyWithRetry(ctx context.Context, timeout time.Duration
 	wait:
 		for {
 			select {
-			case <-wrapperExited:
+			case <-s.wrapperDone:
 				return nil, fmt.Errorf("scrcpy-server wrapper exited before listening (%w)", lastErr)
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -813,7 +878,7 @@ func (s *Session) Info() HelloMessage {
 func (s *Session) SCID() string { return s.scidHex }
 
 // JarPath returns the device jar path used by this session.
-func (s *Session) JarPath() string { return s.jarPath }
+func (s *Session) JarPath() string { return s.jar.path() }
 
 // Encoder returns the resolved clamped encoder options.
 func (s *Session) Encoder() EncoderOptions { return s.encoder }
@@ -1236,6 +1301,9 @@ func (s *Session) pumpVideo() {
 			s.requestResetVideo()
 			continue
 		}
+		if frame.KeyFrame && s.lastFrameAt.IsZero() {
+			close(s.firstKey)
+		}
 		s.lastFrameAt = now
 		_, w, h := s.gop.State()
 		needReset := false
@@ -1519,7 +1587,12 @@ func (s *Session) closeInCleanup(reason envelope.Code) {
 }
 
 func (s *Session) cleanDevice() error {
-	s.cleanOnce.Do(func() { s.cleanErr = s.abortAndCleanDevice() })
+	s.cleanOnce.Do(func() {
+		s.cleanErr = s.abortAndCleanDevice()
+		if !s.ownJar {
+			s.jar.release()
+		}
+	})
 	return s.cleanErr
 }
 
@@ -1582,48 +1655,19 @@ func (s *Session) closeDeviceStreams() {
 	}
 }
 
-// verifyDeviceClean verifies the server process and jar are gone and drops
-// the session's journal entry, or parks the slot as cleanup_pending.
+// verifyDeviceClean verifies that the server process is gone, with its jar when
+// that is the session's own, and drops the journal entry, or parks the slot as
+// cleanup_pending.
 func (s *Session) verifyDeviceClean() error {
-	// Verify exact absence of server process (by scid) and jar (by exact path)
-	// within TeardownTimeout (3 s).
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.TeardownTimeout)
-	defer cancel()
-
-	err := VerifyAndCleanEntry(ctx, s.bridge.RunCleanupShell, s.journal, s.cfg.TeardownTimeout)
-	if err == nil {
-		return s.retireJournalOrPark()
+	if s.ownJar {
+		return s.jar.remove()
 	}
-
-	// Unconfirmed: keep write-ahead journal on disk and mark cleanup_pending.
-	if perr := s.parkCleanupPending(err.Error()); perr != nil {
-		return envelope.New(envelope.CodeCleanupPending, "%s (persist cleanup_pending: %v)", err.Error(), perr)
+	if err := cleanOrPark(s.bridge, s.cfg.StateDir, s.nowFn, func(ctx context.Context) error {
+		return verifyScreenEntry(ctx, s.bridge.RunCleanupShell, s.journal, s.cfg.TeardownTimeout, BuildStopServerCommand)
+	}, s.cfg.TeardownTimeout); err != nil {
+		return err
 	}
-	return err
-}
-
-func (s *Session) retireJournalOrPark() error {
-	if s.cfg.StateDir == "" {
-		return nil
-	}
-	rerr := store.RemoveScreenJournalEntry(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex)
-	if rerr == nil {
-		return nil
-	}
-	detail := "remove screen journal: " + rerr.Error()
-	if perr := s.parkCleanupPending(detail); perr != nil {
-		return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v (persist cleanup_pending: %v)", s.meta.Serial, rerr, perr)
-	}
-	return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", s.meta.Serial, rerr)
-}
-
-func (s *Session) parkCleanupPending(detail string) error {
-	var persistErr error
-	if s.cfg.StateDir != "" {
-		persistErr = store.WriteCleanupPending(s.cfg.StateDir, s.meta.Serial, detail, s.nowFn())
-	}
-	_ = s.bridge.MarkCleanupPending(detail)
-	return persistErr
+	return retireOrPark(s.bridge, s.cfg.StateDir, s.nowFn, s.journal)
 }
 
 // IsErrClosed reports whether err indicates a normal session/socket close.
