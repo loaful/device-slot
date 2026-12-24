@@ -17,42 +17,42 @@ PAGE = 40.0               # the page's clock runs this far behind
 COLOUR = {"red": [208, 32, 32], "green": [32, 160, 32], "blue": [32, 64, 208], "yellow": [208, 192, 32]}
 
 
-def lease(stages, arm="base", presses=8, skip=()):
-    """A lease whose presses each take `stages` ms; the pictures of `skip` never come."""
+def lease(stages, arm="base", presses=8, skip=(), late_ms=0):
+    """A lease whose presses each take `stages` ms; the pictures of `skip` never
+    come, and every other one leaves the phone `late_ms` after its capture."""
     host_ns = lambda ms: int(ms * 1e6) + OFFSET
     b = {"down": [], "ws": [], "feed": [], "out": [], "colours": [], "shown": [], "clock": [PAGE, PAGE],
          "renderer": "r", "swipe_fps": 60.0}
     host = [{"k": "launch", "codec_options": "i-frame-interval:int=4"}, {"k": "size", "w": 854, "h": 1920}]
-    phone, ts, showing = [], 0, 0
-
-    def picture(at_host, n, key):
-        nonlocal ts
-        ts += 1
-        came = at_host + stages["network"]
-        out = came + stages["decode"]
-        pts = int(at_host * 1000)
-        host.append({"k": "frame", "t": host_ns(at_host), "pts": pts})
-        b["ws"].append({"t": came - PAGE, "pts": pts, "key": key, "n": n})
-        b["feed"].append({"t": came - PAGE, "ts": ts, "key": key, "n": n})
-        b["out"].append({"t": out - PAGE, "ts": ts})
-        b["colours"].append({"ts": ts, "rgb": COLOUR[run.ORDER[showing % 4]]})
-        return out + stages["draw"], pts
-
-    seen, _ = picture(T0 - 900, 4000, True)
-    b["shown"].append({"t": int(seen * 1e6), "rgb": COLOUR["red"]})
+    phone, pictures = [], [(T0 - 900, T0 - 900, 4000, True)]  # at the Host, captured, bytes, changed
     for k in range(presses):
         at = T0 + 1450 * k
         b["down"].append(at - PAGE)
         touch = at + stages["input"]
         host.append({"k": "touch", "t": host_ns(touch), "action": 0})
-        # A repeat of the old picture arrives before the changed one.
-        picture(touch + 1, 60, False)
-        if k in skip:
-            continue
-        showing += 1
-        seen, pts = picture(touch + stages["phone_encoder"], 600 + k, False)
-        b["shown"].append({"t": int(seen * 1e6), "rgb": COLOUR[run.ORDER[showing % 4]]})
-        phone += [f"press {k} event_us {pts - 30000} seen_us {pts - 29000}", f"draw {k} at_us {pts - 20000}"]
+        pictures.append((touch + 1, touch + 1, 60, False))  # the phone repeats the old picture
+        captured = touch + stages["phone_encoder"]
+        us = int(captured * 1000)
+        phone += [f"press {k} event_us {us - 30000} seen_us {us - 29000}", f"draw {k} at_us {us - 20000}"]
+        if k not in skip:
+            pictures.append((captured + late_ms, captured, 600 + k, True))
+    # The swipe at the end is one more touch, and one more press to the app.
+    end = T0 + 1450 * presses
+    host.append({"k": "touch", "t": host_ns(end), "action": 0})
+    phone += [f"press {presses} event_us {int(end * 1000)} seen_us {int(end * 1000)}"]
+    changes = -1
+    for ts, (at_host, captured, n, changed) in enumerate(sorted(pictures), 1):
+        changes += changed
+        colour, key, pts = COLOUR[run.ORDER[changes % 4]], ts == 1, int(captured * 1000)
+        came = at_host + stages["network"]
+        out = came + stages["decode"]
+        host.append({"k": "frame", "t": host_ns(at_host), "pts": pts})
+        b["ws"].append({"t": came - PAGE, "pts": pts, "key": key, "n": n})
+        b["feed"].append({"t": came - PAGE, "ts": ts, "key": key, "n": n})
+        b["out"].append({"t": out - PAGE, "ts": ts})
+        b["colours"].append({"ts": ts, "rgb": colour})
+        if changed:
+            b["shown"].append({"t": int((out + stages["draw"]) * 1e6), "rgb": colour})
     r = {"arm": arm, "browser": b, "host": host, "phone": phone, "path": "direct_lan", "idle_percent": [50.0, 60.0],
          "clock": [{"at": int((T0 - 2000) * 1e6), "offset_ns": OFFSET, "rtt_ns": 2_000_000},
                    {"at": int((T0 + 1450 * presses) * 1e6), "offset_ns": OFFSET, "rtt_ns": 3_000_000}]}
@@ -79,6 +79,17 @@ class Split(unittest.TestCase):
         self.assertEqual([m["n"] for m in r["missed"]], [3])
         self.assertEqual(len(r["presses"]), 7)
         self.assertLess(max(p["total"] for p in r["presses"]), 80)
+
+    def test_a_picture_later_than_the_next_press_is_not_that_presss(self):
+        r = lease(FAST, late_ms=1500)
+        self.assertEqual((r["presses"], len(r["missed"])), ([], 8))
+
+    def test_without_the_phones_log_a_press_after_a_missed_one_is_missed_too(self):
+        r = lease(FAST, skip=(3,))
+        r["phone"] = []
+        presses, missed = run.split(r)
+        self.assertEqual(sorted(m["n"] for m in missed), [3, 4])
+        self.assertEqual(len(presses), 6)
 
 
 class Report(unittest.TestCase):

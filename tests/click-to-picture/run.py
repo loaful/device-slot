@@ -15,7 +15,7 @@ object per lease goes to OUT, with every press split into its stages.
   C2P_MODEL    the phone, as `adb devices -l` names it; default Pixel_9, on USB
   C2P_LOCAL    a scratch folder here
   CDP_PORT, CHROME_PID, PROBE   for press.mjs
-  PRESSES, SWIPE_S              for press.mjs
+  PRESSES, SWIPE_S, PRESS_MS    for press.mjs; PRESS_MS is longer only for a slow emulator
 """
 import json
 import os
@@ -144,7 +144,7 @@ def split_page(b):
     rows, missed = [], []
     for n, d in enumerate(downs):
         at = page(d)
-        until = page(downs[n + 1]) if n + 1 < len(downs) else at + 1400
+        until = page(downs[n + 1]) if n + 1 < len(downs) else at + int(os.environ.get("PRESS_MS", 1400))
         before = [c for t, c in shown if t < at]
         want = ORDER[(ORDER.index(before[-1]) + 1) % 4] if before else None
         ts = next((t for t in sorted(outs) if at < outs[t] < until and colours.get(t) == want), None)
@@ -169,11 +169,21 @@ def split(r):
         w = line.split()
         if w and w[0] in ("press", "draw"):
             phone.setdefault(int(w[1]), {}).update({w[k]: int(w[k + 1]) for k in range(2, len(w) - 1, 2)})
-    marks = sorted(phone)
+    # Every touch of the lease is a press in the phone's log, a swipe's too, so
+    # the two go together in their order when the phone has them all.
+    logged = [phone[k] for k in sorted(phone)]
+    marks = dict(zip(touches, logged)) if len(logged) == len(touches) else {}
     seen, missed = split_page(r["browser"])
+    gone = {m["n"] for m in missed}
     rows = []
     for p in seen:
         touch = next((t for t in touches if p["at"] - 5 < t < p["until"]), None)
+        m = marks.get(touch, {})
+        # A picture can come after the next press, which then looks as if it
+        # were its own: it was captured before that press reached the phone.
+        if p["pts"] < m["event_us"] if m else p["n"] - 1 in gone:
+            missed.append({"n": p["n"], "pts": p["pts"], "maybe_of_an_earlier_press": True})
+            continue
         if touch is None or p["pts"] not in frames:
             missed.append({"n": p["n"], "touch": touch, "pts": p["pts"]})
             continue
@@ -182,8 +192,7 @@ def split(r):
                "decode": p["decode"], "draw": p["draw"], "total": p["total"], "bytes": p["bytes"]}
         # The phone's own clock times the phone's own parts: from the event to the
         # app's drawing, and from there to the capture that the encoder is given.
-        m = phone.get(marks[p["n"]]) if len(marks) == len(r["browser"]["down"]) else None
-        if m and "at_us" in m:
+        if "at_us" in m:
             row["app"], row["compose"] = (m["at_us"] - m["event_us"]) / 1000, (p["pts"] - m["at_us"]) / 1000
         rows.append({k: round(v, 3) for k, v in row.items()})
     return rows, missed

@@ -20,6 +20,7 @@ const swipeS = Number(env.SWIPE_S ?? 0);
 const hooks = fs.readFileSync(new URL("page_hooks.js", import.meta.url), "utf8");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const PRESS_MS = Number(env.PRESS_MS || 1400);
 const targets = await (await fetch(`http://127.0.0.1:${env.CDP_PORT}/json`)).json();
 const target = targets.find((t) => t.type === "page");
 if (!target) throw new Error("the browser has no window");
@@ -117,6 +118,8 @@ try {
   probe.stderr.on("data", (d) => (said += d));
   for (let i = 0; i < 400 && out.shown.length === 0; i++) await sleep(50);
   if (out.shown.length === 0) throw new Error(`the display probe sees nothing: ${said}`);
+  const rgb = out.shown[0].rgb;
+  if (Math.max(...rgb) - Math.min(...rgb) < 80) throw new Error(`the marker's block is not to be seen, but ${rgb}`);
 
   out.clock = [await pageClock()];
   const mouse = (type, x, y, buttons) =>
@@ -126,7 +129,7 @@ try {
     await mouse("mousePressed", x, y, 1);
     await sleep(60);
     await mouse("mouseReleased", x, y, 0);
-    await sleep(1400 + Math.random() * 100); // the phone repeats a still picture for 1 s; the rest avoids a beat
+    await sleep(PRESS_MS + Math.random() * 100); // the phone repeats a still picture for 1 s; the rest avoids a beat
   }
   out.clock.push(await pageClock());
   probe.kill();

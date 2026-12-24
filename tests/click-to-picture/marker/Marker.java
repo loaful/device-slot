@@ -9,13 +9,14 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.WindowInsets;
 import android.view.WindowManager;
 
 /**
  * A page of still rows under one block of colour. A press changes the block to
  * the next colour at once and changes nothing else; a drag scrolls the rows.
  * Nothing moves by itself, so every picture after a press comes from the press.
+ * The system bars stay: Android covers the page of an app that first hides them
+ * with a hint that waits for a tap.
  */
 public final class Marker extends Activity {
     static final String TAG = "C2P";
@@ -25,14 +26,6 @@ public final class Marker extends Activity {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(new Page(this));
-    }
-
-    @Override
-    public void onWindowFocusChanged(boolean focused) {
-        super.onWindowFocusChanged(focused);
-        if (focused && android.os.Build.VERSION.SDK_INT >= 30) {
-            getWindow().getInsetsController().hide(WindowInsets.Type.systemBars());
-        }
     }
 
     static final class Page extends View {
