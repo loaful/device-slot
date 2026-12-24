@@ -28,8 +28,8 @@ const (
 	// answerBound ends one whose connection is there while the broker does not
 	// answer the request on it: the selector dials again. A lease has 20 s to
 	// start and needs every socket of the room, so that one lost answer must not
-	// take them all. The next dial of the socket waits twice as long: an answer
-	// may also be slow.
+	// take them all. Only the first dial of a socket ends so soon: the answer may
+	// also be slow, and the next one waits for it.
 	answerBound = 5 * time.Second
 	// readLimit is above the largest message a peer composes.
 	readLimit = 64 << 10
@@ -40,7 +40,7 @@ type Room struct {
 	client   *http.Client
 	endpoint string // without the lane
 	header   http.Header
-	silent   [route.Classes]atomic.Int32 // dials in a row that got no answer
+	silent   [route.Classes]atomic.Bool // the last dial got no answer in time
 }
 
 // New derives this side's role token and the room's name from the lease
@@ -95,7 +95,11 @@ func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(r
 	ctx, cancel := context.WithTimeout(context.Background(), dialBound)
 	var asked atomic.Pointer[time.Timer] // ends the dial if no answer comes
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
-		asked.Store(time.AfterFunc(answerBound<<min(r.silent[c].Load(), 2), cancel))
+		bound := answerBound
+		if r.silent[c].Load() {
+			bound = dialBound
+		}
+		asked.Store(time.AfterFunc(bound, cancel))
 	}})
 	go func() {
 		defer cancel()
@@ -109,12 +113,12 @@ func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(r
 				_ = resp.Body.Close()
 			}
 			if unanswered {
-				r.silent[c].Add(1)
+				r.silent[c].Store(true)
 			}
 			sel.RoomFailed(c, n)
 			return
 		}
-		r.silent[c].Store(0)
+		r.silent[c].Store(false)
 		ws.SetReadLimit(readLimit)
 		s := &socket{ws: ws}
 		s.ctx, s.end = context.WithCancel(context.Background())

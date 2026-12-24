@@ -232,10 +232,10 @@ func TestARequestWithoutAnAnswerIsMadeAgain(t *testing.T) {
 func TestASlowAnswerStillOpensTheRoom(t *testing.T) {
 	t.Parallel()
 	w, url := startBroker(t)
-	w.slow = answerBound + time.Second
+	w.slow = 2*answerBound + time.Second
 	secret := bytes.Repeat([]byte{5}, 32)
 	a, b := startSide(t, url, secret, true, route.RelayOnly), startSide(t, url, secret, false, route.RelayOnly)
-	eventually(t, 3*dialBound/4, "every socket of both sides", metEverywhere(a, b))
+	eventually(t, dialBound-time.Second, "every socket of both sides", metEverywhere(a, b))
 }
 
 // A request that was given up may still reach the broker, after the one that
