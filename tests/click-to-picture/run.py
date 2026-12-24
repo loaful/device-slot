@@ -6,7 +6,8 @@
 An ARM is NAME=BINARY[,CODEC_OPTIONS]: the borrower's device-slot, and encoder
 options that adb_tap.py adds on the Host. Every round runs each arm once, on a
 lease of its own, and starts one arm later than the round before, until every
-arm has LEASES good ones (`fault` below) or three rounds more have passed. One
+arm has LEASES good ones (`fault` below) or three rounds more have passed. A run
+that stopped goes on where OUT ends. One
 JSON object per lease goes to OUT, with every press split into its stages.
 
   C2P_HOST     how ssh reaches the Host Mac; empty to lend a device of this Mac,
@@ -38,7 +39,9 @@ URL = f"http://127.0.0.1:{BROKER}/slot"
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 COLOURS = {"red": (208, 32, 32), "green": (32, 160, 32), "blue": (32, 64, 208), "yellow": (208, 192, 32)}
 ORDER = list(COLOURS)
-REMOTE = f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && S=$(adb devices -l | awk '/{"usb:" if HOST else "^emulator-5554 "}/ && /model:{MODEL} /{{print $1}}') && "
+REMOTE = (f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && "
+          # A phone can leave adb's list for a moment.
+          f"for i in $(seq 1 30); do S=$(adb devices -l | awk '/{"usb:" if HOST else "^emulator-5554 "}/ && /model:{MODEL} /{{print $1}}'); [ -n \"$S\" ] && break; sleep 1; done; ")
 
 
 def colour(rgb):
@@ -255,7 +258,11 @@ def main():
         name, rest = a.split("=", 1)
         binary, _, options = rest.partition(",")
         arms.append((name, binary, options))
-    good = dict.fromkeys((a[0] for a in arms), 0)
+    good, first = dict.fromkeys((a[0] for a in arms), 0), 0
+    if os.path.exists(path):  # a run that stopped goes on with the next round
+        for r in map(json.loads, open(path)):
+            good[r["arm"]] += r["fault"] is None
+            first = r["round"] + 1
     os.makedirs(f"{LOCAL}/state/lend", mode=0o700, exist_ok=True)
     with open(f"{LOCAL}/state/lend/config.json", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
         json.dump({"version": 1, "brokers": [URL]}, f)
@@ -264,7 +271,7 @@ def main():
     tunnel = HOST and subprocess.Popen(SSH[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{BROKER}:127.0.0.1:{BROKER}", HOST], stderr=log)
     time.sleep(3)
     try:
-        for k in range(wanted + 3):
+        for k in range(first, wanted + 3):
             for i in range(len(arms)):
                 name, binary, options = arms[(k + i) % len(arms)]
                 if good[name] == wanted:
@@ -283,8 +290,8 @@ def main():
                 print(k, name, r.get("path"), len(tot), "presses", len(r["missed"]), "missed", tot and tot[len(tot) // 2], mid,
                       r.get("browser", {}).get("swipe_fps"), r["fault"], flush=True)
                 # A device that was not left clean refuses every later lease.
-                if remote("ls state/cleanup_pending").strip() or not r["host"]:
-                    raise SystemExit(f"stopped after {name} of round {k}: the device was not left clean, or never lent")
+                if remote("ls state/cleanup_pending").strip():
+                    raise SystemExit(f"stopped after {name} of round {k}: the device was not left clean")
     finally:
         if tunnel:
             tunnel.terminate()
