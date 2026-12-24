@@ -115,8 +115,12 @@ type HostBridge struct {
 	revokeOnce sync.Once
 	revokeDone chan struct{}
 
-	// cleanupWG joins deferred device housekeeping (GoCleanup).
-	cleanupWG sync.WaitGroup
+	// cleanups counts the deferred device housekeeping that runs (GoCleanup),
+	// and noCleanup is closed when the last of it is done. Not a WaitGroup:
+	// a capture may end, and register its own, while the lease owner waits.
+	cleanupMu sync.Mutex
+	cleanups  int
+	noCleanup chan struct{}
 	revokeErr error
 	stopTimer func() bool
 	timerGen  uint64
@@ -379,23 +383,35 @@ func (b *HostBridge) IsRevoked() bool {
 // before it releases or reuses the slot, and CleanupPending is only read
 // after that join.
 func (b *HostBridge) GoCleanup(fn func()) {
-	b.cleanupWG.Add(1)
+	b.cleanupMu.Lock()
+	if b.cleanups == 0 {
+		b.noCleanup = make(chan struct{})
+	}
+	b.cleanups++
+	b.cleanupMu.Unlock()
 	go func() {
-		defer b.cleanupWG.Done()
+		defer func() {
+			b.cleanupMu.Lock()
+			defer b.cleanupMu.Unlock()
+			if b.cleanups--; b.cleanups == 0 {
+				close(b.noCleanup)
+			}
+		}()
 		fn()
 	}()
 }
 
 // WaitCleanup joins every GoCleanup started so far.
-func (b *HostBridge) WaitCleanup() { b.cleanupWG.Wait() }
+func (b *HostBridge) WaitCleanup() { _ = b.WaitCleanupContext(context.Background()) }
 
 // WaitCleanupContext is WaitCleanup bounded by ctx.
 func (b *HostBridge) WaitCleanupContext(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		b.cleanupWG.Wait()
-		close(done)
-	}()
+	b.cleanupMu.Lock()
+	done, running := b.noCleanup, b.cleanups > 0
+	b.cleanupMu.Unlock()
+	if !running {
+		return nil
+	}
 	select {
 	case <-done:
 		return nil
