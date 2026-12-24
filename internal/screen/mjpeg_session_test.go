@@ -40,6 +40,33 @@ func makeTestJPEG(t *testing.T, width, height int, seed byte) []byte {
 	return buf.Bytes()
 }
 
+// samePicture reports whether two JPEGs show the same: one may be the other,
+// encoded again.
+func samePicture(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	x, err := jpeg.Decode(bytes.NewReader(a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := jpeg.Decode(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := x.Bounds()
+	if r != y.Bounds() {
+		return false
+	}
+	var off, n int
+	for py := r.Min.Y; py < r.Max.Y; py += 3 {
+		for px := r.Min.X; px < r.Max.X; px += 3 {
+			g, h := color.GrayModel.Convert(x.At(px, py)).(color.Gray).Y, color.GrayModel.Convert(y.At(px, py)).(color.Gray).Y
+			off += int(max(g, h) - min(g, h))
+			n++
+		}
+	}
+	return off/n < 12
+}
+
 type fakeMJPEGSource struct {
 	mu          sync.Mutex
 	win         wda.WindowSize
@@ -389,10 +416,10 @@ func TestMJPEGLanePresetsAndInputBesideAStalledPicture(t *testing.T) {
 		path tunnel.PathKind
 		want wda.MJPEGSettings
 	}{
-		{tunnel.PathDirectLAN, wda.MJPEGSettings{Framerate: 30, Quality: 60, ScalingFactor: 50}},
-		{tunnel.PathDirectP2P, wda.MJPEGSettings{Framerate: 20, Quality: 45, ScalingFactor: 50}},
-		{tunnel.PathTurnUDP, wda.MJPEGSettings{Framerate: 8, Quality: 30, ScalingFactor: 33}},
-		{tunnel.PathRelay, wda.MJPEGSettings{Framerate: 8, Quality: 30, ScalingFactor: 33}},
+		{tunnel.PathDirectLAN, wda.MJPEGSettings{Framerate: 60, Quality: 60, ScalingFactor: 50}},
+		{tunnel.PathDirectP2P, wda.MJPEGSettings{Framerate: 60, Quality: 45, ScalingFactor: 50}},
+		{tunnel.PathTurnUDP, wda.MJPEGSettings{Framerate: 20, Quality: 30, ScalingFactor: 33}},
+		{tunnel.PathRelay, wda.MJPEGSettings{Framerate: 20, Quality: 30, ScalingFactor: 33}},
 	}
 	for i, spec := range specs {
 		lc := serveMJPEGLane(t, host, spec.path)
@@ -405,7 +432,7 @@ func TestMJPEGLanePresetsAndInputBesideAStalledPicture(t *testing.T) {
 		pic := makeTestJPEG(t, 120, 200, byte(30+i))
 		sess.IngestFrame(wda.JPEGFrame{Data: pic})
 		gh, f := lc.frame()
-		if gh.StreamGen != gen || !bytes.Equal(f.AnnexB, pic) {
+		if gh.StreamGen != gen || !samePicture(t, f.AnnexB, pic) {
 			t.Fatalf("lane %s: group of gen %s with %d bytes, want gen %s and the newest JPEG", spec.path, gh.StreamGen, len(f.AnnexB), gen)
 		}
 		if i == 0 {

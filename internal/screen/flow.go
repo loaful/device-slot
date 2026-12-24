@@ -227,6 +227,16 @@ func (c *CreditWindow) Abandon() {
 	c.creditedSeq = max(c.creditedSeq, c.lastSentSeq)
 }
 
+// Unsend takes back the newest frame: it was given up and will never be
+// credited, while those before it may still arrive.
+func (c *CreditWindow) Unsend() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := len(c.inFlightSeqs); n > 0 && c.inFlightSeqs[n-1] == c.lastSentSeq {
+		c.inFlightSeqs = c.inFlightSeqs[:n-1]
+	}
+}
+
 // maxKeySerialization is the longest keyframe the queue waits behind.
 const maxKeySerialization = 4 * time.Second
 

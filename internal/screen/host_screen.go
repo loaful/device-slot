@@ -11,6 +11,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/tunnel"
+	"github.com/loaful/device-slot/internal/wda"
 )
 
 // A capture that the device side ended (scrcpy-server died, its stream broke)
@@ -460,7 +461,7 @@ func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uin
 		m.s.lastFrame = nil
 		m.s.mu.Unlock()
 	}
-	return &mjpegCapture{MJPEGSession: m.s, gen: FormatStreamGen(gen)}, nil
+	return &mjpegCapture{MJPEGSession: m.s, link: lane.Link, gen: FormatStreamGen(gen)}, nil
 }
 
 // pairs: there is one stream, and its tier is a setting of it.
@@ -478,6 +479,7 @@ func (m mjpegSource) close([]hostCapture, envelope.Code) {}
 
 type mjpegCapture struct {
 	*MJPEGSession
+	link     tunnel.ScreenLink
 	gen      string
 	inflight sync.WaitGroup // inputs that WebDriverAgent may still run
 }
@@ -499,13 +501,17 @@ func (c *mjpegCapture) subscribe(shotOnly, fresh bool, prev hostSub) (hostSub, e
 	if err != nil {
 		return nil, err
 	}
+	if p, ok := prev.(mjpegSub); ok {
+		// A new request keeps what is still in flight charged.
+		sub.credits.inherit(p.credits)
+	}
 	hello := c.Info() // of the frame that may be queued already
 	sub.mu.Lock()
 	if sub.pendingHello == nil {
 		sub.pendingHello = &hello
 	}
 	sub.mu.Unlock()
-	return mjpegSub{sub, c.gen}, nil
+	return mjpegSub{sub, c.link, c.gen}, nil
 }
 
 func (c *mjpegCapture) unsubscribe(sub hostSub) { c.retireSubscriber(sub.(mjpegSub).MJPEGSubscriber) }
@@ -541,11 +547,18 @@ func (c *mjpegCapture) detach(client uint64, _ envelope.Code) {
 
 type mjpegSub struct {
 	*MJPEGSubscriber
-	gen string
+	link tunnel.ScreenLink
+	gen  string
 }
 
+// next encodes a moving picture again for the way that serves now: a direct
+// route goes from the local network to another way, and back, under a capture
+// that stays. The local network has room for the picture as it came.
 func (s mjpegSub) next(ctx context.Context) (subscriberEvent, bool) {
 	ev, ok := s.NextEvent(ctx)
+	if path := s.link.Path(); ev.Moving && path != tunnel.PathDirectLAN {
+		ev.Video.AnnexB = recompressJPEG(ev.Video.AnnexB, wda.PresetForPath(path).Quality)
+	}
 	if ev.Hello != nil {
 		ev.Hello.StreamGen = s.gen
 	}
@@ -553,7 +566,9 @@ func (s mjpegSub) next(ctx context.Context) (subscriberEvent, bool) {
 }
 
 func (s mjpegSub) keyWaits() bool { return false }
-func (s mjpegSub) lost()          {}
+
+// lost: each picture is a group of its own, so only that one is gone.
+func (s mjpegSub) lost() { s.credits.Unsend() }
 
 // overflows: every JPEG is complete, so a slow path only shows fewer of them.
 func (s mjpegSub) overflows() uint64 { return 0 }
