@@ -28,7 +28,7 @@ SUITES = {
     "gate": (".", ["make", "gate"], CLI, 2),
     "all-tests": (".", ["go", "test", "-count=1", "-timeout", "30m", "./..."], CLI, 1),
     "reentry-record": (".", ["scripts/record-reentry.sh"], r"^wrote docs/evidence/", 1),
-    "browser": ("tests/screen-browser", ["npm", "test"], r"^\W*pass [1-9]", 2),
+    "browser": ("tests/screen-browser", ["npm", "test"], r"^\S? ?pass [1-9]", 2),
     "worker": ("deploy/cf-broker", ["npm", "test"], r"^\s*Tests\s+[1-9]\d* passed", 2),
 }
 # What would change what a command does.

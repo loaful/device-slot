@@ -23,7 +23,10 @@ TESTS = {
         "TestScreenServeIOSUnconfirmedTeardownParksWDACleanupAndUnparkRecovers", "TestLabWrongCallerKey",
         "TestLendOfferHoldsNoCallerDescriptor", "TestScreenServeDetachWithUI", "TestScreenServeDetachHonorsWait",
     ],
-    "ios": ["TestRegressionS1_1HeldSimctlLaunchStopKillsIndependentRunnerBeforeRevokeReturns"],
+    "ios": [
+        "TestRegressionS1_1HeldSimctlLaunchStopKillsIndependentRunnerBeforeRevokeReturns",
+        "TestPhysicalXcodebuildRunnerStopKillsProcessGroupAndTerminatesPostBarrier",
+    ],
 }
 PARTS = {"TestReentry": 5}  # so many processes share its runs
 

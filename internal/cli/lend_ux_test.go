@@ -485,7 +485,13 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 			t.Fatalf("lend_link parse failed (%v): %q", err, linkLine)
 		}
 
-		// First lend accept --gui: browser receives launchURL and NEVER polls /api/state -> unattended 150ms policy silently cancels!
+		// The timeout runs from the opening of the page and whenever no poll does.
+		// It is far above what a busy machine needs until the host has joined the
+		// caller (one that cancels before that leaves the caller waiting where it
+		// is) and between two polls; internal/lendui tests many timeouts in a row.
+		const unattended = 3 * time.Second
+
+		// First lend accept --gui: browser receives launchURL and NEVER polls /api/state -> the unattended policy silently cancels!
 		hostADB := &dynamicFakeADB{devices: map[string]adb.DeviceInfo{
 			"USB-UNAT-1": {Serial: "USB-UNAT-1", State: "device", Props: map[string]string{"model": "Pixel_9", "transport_id": "1"}},
 		}}
@@ -503,7 +509,7 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 				Cwd:                    hostHome,
 				ADB:                    hostADB,
 				Mac:                    mac1,
-				LendUIUnattendedPicker: &lendui.UnattendedPickerPolicy{Enabled: true, Timeout: 150 * time.Millisecond},
+				LendUIUnattendedPicker: &lendui.UnattendedPickerPolicy{Enabled: true, Timeout: unattended},
 				Streams:                envelope.Streams{In: strings.NewReader(linkEvt.DirectURL + "\n"), Out: &out1, Err: &bytes.Buffer{}},
 			})
 		}()
@@ -542,9 +548,6 @@ func TestLendGUIUnattendedPickerEndToEnd(t *testing.T) {
 
 		// Second lend accept --gui on the SAME link: rid is STILL re-enterable!
 		// Polls that go on for longer than the timeout keep it open, then Grant succeeds.
-		// The timeout runs whenever no poll does, so it is far above what a busy
-		// machine needs between two; internal/lendui tests many timeouts in a row.
-		const unattended = 3 * time.Second
 		mac2 := newFakeGUIMacTools()
 		secondDone := make(chan int, 1)
 		go func() {
