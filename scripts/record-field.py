@@ -18,6 +18,9 @@ here starts an adb program for a lease: a client that finds its server gone
 starts one, which would take the phone from the server that is there. So the
 borrower speaks to the lease's adb socket itself.
 
+Each lease has the load of this Mac at its end. A row that a busy Mac spoiled may
+be made again, and what it showed before stays beside it.
+
 The result holds figures only: no serial, address, broker or lease. What a row
 has to reach is fixed in GATES. Why a row missed it (`cause`, `follow_up`) is
 written by hand by whoever reads the figures.
@@ -326,14 +329,17 @@ def borrow(job):
                 out["path_at_end"] = event.get("path")
 
 
-def phone_host():
-    """Host of the other phone script: a phone held through its Mac's pool."""
+def phone_script():
+    """The other phone script, for its Host: a phone held through its Mac's pool."""
     spec = importlib.util.spec_from_file_location("relay_picture_phone", HERE.with_name("record-relay-picture-phone.py"))
     module = importlib.util.module_from_spec(spec)
     sys.dont_write_bytecode = True
     spec.loader.exec_module(module)
     module.OWNER, module.LIMIT_MIN = "record-field", LIMIT_MIN
-    return module.Host
+    return module
+
+
+PHONE = phone_script()
 
 
 def shell_on(target, command):
@@ -391,9 +397,11 @@ def whole(runs):
 
 
 def summary(row, runs, before, failures):
+    load = [r["load"] for r in runs + before]
     out = {
         "id": row, "gate": GATES[row], "phone": runs[0]["model"] if runs else None, "runs": len(runs),
         "broken_streams": sum(len(r["broken"]) for r in runs), "hash_errors": sum(r["hash_errors"] for r in runs), "failed_starts": failures,
+        "load_max": max(load, default=None), "spoiled": max(load, default=0) > PHONE.BUSY,
     }
     for key in ("start_ms", "first_command_ms", "first_picture_ms", "fps", "round_trip_ms"):
         if (value := middle(runs, key)) is not None:
@@ -420,7 +428,8 @@ def summary(row, runs, before, failures):
 def record(rows, builds):
     evidence = json.loads(EVIDENCE.read_text()) if EVIDENCE.exists() else {}
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    done = {r["id"]: dict(r, recorded_at=at, **builds) for r in rows}
+    old = {r["id"]: r for r in evidence.get("field", [])}
+    done = {r["id"]: PHONE.again(old.get(r["id"]), dict(r, recorded_at=at, **builds)) for r in rows}
     evidence["field"] = [r for r in evidence.get("field", []) if r["id"] not in done] + list(done.values())
     EVIDENCE.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n")
 
@@ -456,7 +465,7 @@ def main():
     for s in (signal.SIGTERM, signal.SIGALRM):
         signal.signal(s, lambda s, _: sys.exit(128 + s))
     signal.alarm(LIMIT_MIN * 60)
-    host = phone_host()(target, serial)
+    host = PHONE.Host(target, serial)
     scratch = Path(tempfile.mkdtemp(prefix="ds-field.", dir="/tmp"))
     out, left = [], False
     try:
@@ -480,7 +489,7 @@ def main():
                             if "failed" in got:
                                 failures.append(("released build: " if released else "") + got["failed"])
                             else:
-                                (before if released else runs).append(dict(got, transport=turn[2]))
+                                (before if released else runs).append(dict(got, transport=turn[2], load=round(os.getloadavg()[0], 1)))
                         if "failed" not in got:
                             break
             finally:  # a row that was cut short is on the record too

@@ -7,7 +7,8 @@
 Nothing else should run meanwhile: the gate and the re-entry record judge times.
 The logs stay in $LOGS (default: a new folder in /tmp) and not in the record. A
 suite that fails is recorded as it is, and the others still run; one that says
-it passed without the line that shows its end counts as failed. An entry of
+it passed without the line that shows its end counts as failed. The load of the machine stands
+beside each, and a suite that is run again keeps what it gave before. An entry of
 another commit is dropped, so the record never mixes two.
 """
 import datetime
@@ -53,7 +54,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if k not in DRIVEN_BY and not k.startswith(("npm_config_", "DEVICE_SLOT_"))}
     for name in names:
         folder, command, line, times = SUITES[name]
-        began = time.monotonic()
+        began, load = time.monotonic(), round(os.getloadavg()[0], 1)
         with open(logs / f"{name}.log", "w") as log:
             code = subprocess.run(command, cwd=root / folder, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env).returncode
         text = re.sub(r"\x1b\[[\d;]*m", "", (logs / f"{name}.log").read_text(errors="replace"))
@@ -63,10 +64,13 @@ def main():
         if source() != commit:
             sys.exit(f"{name}: not written: the tree became another commit meanwhile")
         record = json.loads(out.read_text()) if out.exists() else {}
-        kept = [s for s in record.get("suites", []) if s["commit"] == commit and s["id"] != name]
+        same = [s for s in record.get("suites", []) if s["commit"] == commit]
+        kept = [s for s in same if s["id"] != name]
+        earlier = [t for s in same if s["id"] == name for t in s.pop("earlier", []) + [s]]
         record["suites"] = kept + [{
-            "id": name, "command": " ".join(command), "in": folder, "commit": commit, "exit": code, "seconds": round(time.monotonic() - began),
+            "id": name, "command": " ".join(command), "in": folder, "commit": commit, "exit": code, "load": [load, round(os.getloadavg()[0], 1)], "seconds": round(time.monotonic() - began),
             "recorded_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            **({"earlier": earlier} if earlier else {}),
         }]
         out.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
         print(f"{name}: exit {code}, {record['suites'][-1]['seconds']} s, {logs}/{name}.log", flush=True)

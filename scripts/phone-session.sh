@@ -9,6 +9,8 @@
 #   phone-session.sh all       check, relay and field: about 40 minutes
 #   phone-session.sh relay     scripts/record-relay-picture-phone.py
 #   phone-session.sh field     scripts/record-field.py
+#   phone-session.sh field:picture-relay,old-host     some rows again (relay: the same way), for
+#                              one that says it is spoiled by the load of this Mac, whatever it shows
 #
 # WORK        a scratch folder (default /tmp/agent-scratch/ds-phone-session)
 # PHONE_HOST  how ssh reaches the other Mac
@@ -79,17 +81,18 @@ P' || bad=1
 
 relay() {
   fits 22; serials # its own limit is 20 minutes, and 2 for giving the phone back
-  (cd "$root" && scripts/record-relay-picture-phone.py --before "$WORK/b/old" --after "$WORK/b/new" --record > "$WORK/relay.json" 2> "$WORK/relay.log")
+  (cd "$root" && scripts/record-relay-picture-phone.py --before "$WORK/b/old" --after "$WORK/b/new" ${rows:+--rows "$rows"} --record > "$WORK/relay.json" 2> "$WORK/relay.log")
 }
 
 field() {
   fits 37; serials # 35 and 2
-  (cd "$root" && scripts/record-field.py --old "$WORK/b/old" --new "$WORK/b/new" --out "$WORK/field.json" --record >/dev/null 2> "$WORK/field.log")
+  (cd "$root" && scripts/record-field.py --old "$WORK/b/old" --new "$WORK/b/new" ${rows:+--rows "$rows"} --out "$WORK/field.json" --record >/dev/null 2> "$WORK/field.log")
 }
 
-[ $# -gt 0 ] || { sed -n '2,20p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,22p' "$0"; exit 2; }
 [ "$1" = prepare ] || caffeinate -ims -w $$ &
 for part in "$@"; do
+  rows= && [[ $part == *:* ]] && rows=${part#*:} part=${part%%:*}
   case $part in
   prepare | check | relay | field) $part ;;
   all) check && relay && field ;;

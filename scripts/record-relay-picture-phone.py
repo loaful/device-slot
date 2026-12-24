@@ -23,6 +23,8 @@ PHONE_BROKER  the deployed broker, for the row `deployed` only
 
 The result goes to stdout. With --record it also goes into
 docs/evidence/relay-picture.json, as `today` (the row `before`) and `field`.
+Each run has the load of this machine at its end; a row that a busy machine
+spoiled may be made again, and what it showed before stays beside it.
 It holds figures only: no serial, address, broker or lease. Why a row missed 30
 (`missed_because`) and what holds the row `before` (`today.limited_by`) are
 findings: whoever reads the figures writes them down by hand. The two rows with
@@ -60,6 +62,7 @@ client=$(adb version | sed -n '1s/.*1\\.0\\.//p')
 [ "$1" != -P ] || shift 2
 exec adb -L tcp:127.0.0.1:5037 "$@"
 """
+BUSY = 10  # a row with a run that ended at a higher load of this machine is spoiled, whatever it shows
 DELAY = 0.1  # each way, for each side: 400 ms from the Caller to the Host and back
 WATCH = 16.0  # seconds of picture in a run
 DRAG, REST, MOVES_PER_S = 0.5, 1.0, 125
@@ -378,18 +381,27 @@ def summary(row, runs, failures):
         "broken_streams": sum(r["broken"] for r in runs),
         "encoder_restarts": max(r["encoder_restarts"] for r in runs),
         "failed_starts": failures,
+        "load": [r["load"] for r in runs],
+        "spoiled": any(r["load"] > BUSY for r in runs),
     }
 
 
-def record(rows, wanted):
+def again(old, new):
+    """new, with what the same row showed before it, when it is made again."""
+    if not old or old.get("commit") != new["commit"]:
+        return new
+    return dict(new, earlier=old.get("earlier", []) + [{k: v for k, v in old.items() if k != "earlier"}])
+
+
+def record(rows, wanted, commit):
     evidence = json.loads(EVIDENCE.read_text())
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for row in rows:
-        row = dict(row, recorded_at=at)
+        row = dict(row, recorded_at=at, commit=commit)
         if row["id"] == "before":
             evidence["today"] = dict(evidence.get("today", {}), **row)
         else:
-            evidence["field"] = [r for r in evidence.get("field", []) if r["id"] != row["id"]] + [row]
+            evidence["field"] = [r for r in evidence.get("field", []) if r["id"] != row["id"]] + [again(next((r for r in evidence.get("field", []) if r["id"] == row["id"]), None), row)]
     done = {r["id"] for r in evidence.get("field", []) if r["runs"] >= wanted}
     if evidence.get("today", {}).get("runs", 0) >= wanted:
         done.add("before")
@@ -454,7 +466,7 @@ def main():
                 got, why = lease(host, build, builds[build], deployed if row == "deployed" else near, scratch, ASKED.get(row, {}))
                 print(f"{row}: {got or why}", file=sys.stderr)
                 if got:
-                    runs.append(got)
+                    runs.append(dict(got, load=round(os.getloadavg()[0], 1)))
                 else:
                     failures.append(why)
                 if len(failures) > 2:
@@ -472,7 +484,7 @@ def main():
             if out:
                 print(json.dumps(out, indent=2))
     if args.record:
-        record(out, 5)
+        record(out, 5, json.loads(subprocess.run([args.after, "--json", "version"], capture_output=True, check=True).stdout)["data"]["commit"])
 
 
 if __name__ == "__main__":
