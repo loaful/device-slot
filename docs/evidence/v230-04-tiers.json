@@ -1,6 +1,6 @@
 {
-  "recorded_at": "2026-12-24T03:57:24Z",
-  "commit": "f2af0f4c433e8d187a78dbf02fc5e2c231cf9289",
+  "recorded_at": "2026-12-24T04:23:16Z",
+  "commit": "93f4e519ff0ef639c2b7d00365b9a58feb62ec65",
   "where": "TestPictureTiers of the commit on a second Mac that was about 75 percent idle; on the Mac the code was written on other work left the times without meaning",
   "hold_ms": 800,
   "hold_why": "It was 700 ms. The selector sees a stall of 650 ms as up to 790 ms of silence: up to one 50 ms ping interval before it, one after it, and a round trip of 40 ms. hold_sweep has what a shorter hold does. Now that the restart takes 0.25 s on a Pixel 9 and not 1.39 s, the hold is the largest part of the gap, so it is no longer than those stalls need",
@@ -32,31 +32,31 @@
   "up": {
     "runs": 6,
     "gap_ms": [
-      57,
-      65,
-      66,
-      68,
-      76,
-      76
+      55,
+      59,
+      63,
+      70,
+      70,
+      97
     ],
-    "gap_ms_max": 76,
+    "gap_ms_max": 97,
     "sharpen_still_runs": 6,
     "sharpen_still_gap_ms": [
-      45,
-      56,
+      40,
+      47,
+      55,
+      60,
       63,
-      63,
-      66,
-      82
+      70
     ],
-    "sharpen_still_gap_ms_max": 82,
+    "sharpen_still_gap_ms_max": 70,
     "one_encoder_gap_ms": [
-      966,
-      979,
-      979,
-      1000,
-      1008,
-      1010
+      976,
+      978,
+      988,
+      997,
+      1001,
+      1002
     ],
     "one_encoder_restart_ms": 900,
     "launch_ms": 600,
@@ -76,15 +76,15 @@
       "formula_ms": 1261,
       "runs": 6,
       "gap_ms": [
-        1075,
-        1190,
-        1201,
-        1161,
-        1172,
-        1172
+        1212,
+        1059,
+        1166,
+        1173,
+        1168,
+        1164
       ],
-      "gap_ms_max": 1201,
-      "input_ms_max": 1595
+      "gap_ms_max": 1212,
+      "input_ms_max": 1581
     },
     {
       "relay_bytes_per_s": 400000,
@@ -99,15 +99,15 @@
       "formula_ms": 1661,
       "runs": 6,
       "gap_ms": [
-        1590,
-        1581,
-        1567,
-        1586,
+        1584,
         1566,
-        1447
+        1575,
+        1501,
+        1565,
+        1601
       ],
-      "gap_ms_max": 1590,
-      "input_ms_max": 1976
+      "gap_ms_max": 1601,
+      "input_ms_max": 2001
     },
     {
       "relay_bytes_per_s": 2000000,
@@ -122,15 +122,15 @@
       "formula_ms": 1212,
       "runs": 6,
       "gap_ms": [
-        1118,
-        1116,
-        1148,
-        1150,
-        1122,
-        1024
+        1139,
+        1025,
+        1129,
+        1119,
+        1143,
+        1125
       ],
-      "gap_ms_max": 1150,
-      "input_ms_max": 1605
+      "gap_ms_max": 1143,
+      "input_ms_max": 1602
     },
     {
       "relay_bytes_per_s": 2000000,
@@ -145,15 +145,15 @@
       "formula_ms": 1612,
       "runs": 6,
       "gap_ms": [
-        1562,
+        1538,
+        1424,
+        1541,
         1526,
-        1535,
-        1527,
-        1518,
-        1437
+        1544,
+        1512
       ],
-      "gap_ms_max": 1562,
-      "input_ms_max": 2017
+      "gap_ms_max": 1544,
+      "input_ms_max": 2016
     }
   ],
   "down_waiting_server_killed": [
@@ -170,15 +170,15 @@
       "formula_ms": 1861,
       "runs": 6,
       "gap_ms": [
-        1834,
-        1825,
-        1817,
-        1818,
-        1816,
-        1731
+        1823,
+        1714,
+        1883,
+        1809,
+        1805,
+        1812
       ],
-      "gap_ms_max": 1834,
-      "input_ms_max": 2247
+      "gap_ms_max": 1883,
+      "input_ms_max": 2229
     },
     {
       "relay_bytes_per_s": 2000000,
@@ -193,15 +193,15 @@
       "formula_ms": 1812,
       "runs": 6,
       "gap_ms": [
-        1812,
-        1763,
-        1753,
-        1773,
-        1774,
-        1690
+        1661,
+        1769,
+        1765,
+        1781,
+        1822,
+        1781
       ],
-      "gap_ms_max": 1812,
-      "input_ms_max": 2239
+      "gap_ms_max": 1822,
+      "input_ms_max": 2265
     }
   ],
   "short_stalls": {
@@ -214,14 +214,14 @@
     ],
     "encoder_restarts": 0,
     "input_extra_ms": [
-      33,
-      39,
+      28,
+      34,
       40,
-      47,
-      49,
-      81
+      42,
+      66,
+      73
     ],
-    "input_extra_ms_max": 81
+    "input_extra_ms_max": 73
   },
   "leases": 60,
   "jar_pushes_per_lease": 1

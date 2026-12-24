@@ -16,7 +16,8 @@ export DEVICE_SLOT_EVIDENCE_DIR=$dir
 
 go test -count=1 -timeout 10m -parallel 4 -run '^TestPictureTiers$' ./internal/cli
 
-jq --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-	'{recorded_at: $at, commit: $commit} + .' "$dir/tiers.json" >"$dir/out.json"
+# What a person wrote about the hold stays.
+jq --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --slurpfile old "$out" \
+	'{recorded_at: $at, commit: $commit} + ($old[0] | {hold_ms, hold_why, hold_sweep}) + .' "$dir/tiers.json" >"$dir/out.json"
 mv "$dir/out.json" "$out"
 echo "wrote $out"

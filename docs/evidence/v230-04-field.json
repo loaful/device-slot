@@ -1,6 +1,15 @@
 {
  "recorded_at": "2026-12-24T04:04:49Z",
- "commit": "f2af0f4c433e8d187a78dbf02fc5e2c231cf9289",
+ "commit": "870b74f",
+ "changed_since": {
+  "commit": "93f4e51",
+  "what": [
+   "internal/adbbridge/bridge.go: how the lender joins the clean-up of ended captures. Only the first capture, one after a crash, and those of a phone with one encoder start behind that join; the changes measured here do not",
+   "internal/route/route.go: a comment",
+   "the released main (v2.3.0): how the commands look up a broker, the installer and the skill"
+  ],
+  "why_not_recorded_again": "the changes of the picture that these runs measure do not pass through it"
+ },
  "device": "Pixel 9",
  "host_network_changes": 0,
  "runs_not_counted": [],
