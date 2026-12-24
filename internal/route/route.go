@@ -159,6 +159,7 @@ const (
 	maxWays    = 8               // ways not settled that a side answers on
 	maxAnswers = 16              // and the answers it remembers for each
 	lostFor    = 2 * time.Second // without an answer, a route that does not serve is looked for anew
+	echoFor    = time.Minute     // after which a ping of the peer is echoed no more
 )
 
 // Windows of QUIC in the room, whose TCP already does congestion control.

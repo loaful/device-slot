@@ -948,6 +948,9 @@ func (s *Selector) pings(now time.Duration) {
 func (s *Selector) statement(p *probe, now time.Duration) ping {
 	s.pingNo++
 	st := ping{n: s.pingNo, seq: s.seq, serving: s.choice, sent: micros(now), echo: p.peerSent}
+	if now-p.peerSentAt > echoFor {
+		st.echo = 0
+	}
 	if p.peerSent != 0 {
 		st.hold = micros(now - p.peerSentAt)
 	}
@@ -968,7 +971,16 @@ func (s *Selector) statement(p *probe, now time.Duration) ping {
 	return st
 }
 
-func micros(d time.Duration) uint32 { return uint32(d/time.Microsecond) | 1 }
+func micros(d time.Duration) uint32 { return uint32(ticks(d)) }
+
+func ticks(d time.Duration) int64 { return int64(d/time.Microsecond) | 1 }
+
+// asked is when this side sent the ping that echo names, in ticks. The clock of
+// a ping starts over every 71 minutes, and no echo is as old (echoFor); a
+// question can be, so only the full clock tells which of the two came first.
+func asked(echo uint32, now time.Duration) int64 {
+	return ticks(now) - int64(micros(now)-echo)
+}
 
 func (s *Selector) head(p *probe, typ byte, c Class, now time.Duration) header {
 	p.tx++
@@ -1268,7 +1280,7 @@ func (s *Selector) way(p *probe, w Way, st ping, now time.Duration) {
 	case !p.seeking && w == nil:
 		p.peerJoin = st.joins[p.slot]
 	case !p.seeking && !anew:
-	case p.proves(w, st):
+	case p.proves(w, st, now):
 		followed := !p.seeking
 		l := p.link.(UDPLink)
 		l.Settle(w)
