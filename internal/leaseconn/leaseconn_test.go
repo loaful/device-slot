@@ -75,6 +75,7 @@ func (e *wireEnd) Answer(_ route.Way, b []byte) error { return e.Send(b) }
 func (e *wireEnd) Settle(route.Way)                   {}
 func (e *wireEnd) Seek()                              {}
 func (e *wireEnd) Rebind() bool                       { return false }
+func (e *wireEnd) Adopt(lend.UDPRoute) bool           { return false }
 
 func (e *wireEnd) Read(b []byte) (int, route.Way, error) {
 	select {

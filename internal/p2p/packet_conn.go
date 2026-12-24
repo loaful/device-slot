@@ -72,6 +72,14 @@ func newICEPacketConn(conn *ice.Conn, localAddr, remoteAddr *net.UDPAddr, bufTar
 	}, nil
 }
 
+// noICE stands below a route that no ICE pair was found for.
+func noICE() *icePacketConn {
+	c := &icePacketConn{over: make(chan struct{})}
+	c.detached.Store(true)
+	c.closeOnce.Do(func() {})
+	return c
+}
+
 // Aborted reports whether the adapter was aborted due to a real endpoint change.
 func (c *icePacketConn) Aborted() bool {
 	return c != nil && c.aborted.Load()

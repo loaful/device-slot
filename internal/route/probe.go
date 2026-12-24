@@ -55,7 +55,8 @@ type probe struct {
 	join       uint8 // how often this side came in anew: a new room socket, or new addresses
 	peerJoin   uint8 // the peer's count, as far as this side has followed it
 
-	seeking      bool          // no way of the UDP link is settled
+	hope         bool          // the UDP link never had a settled way
+	seeking      bool          // it has none now
 	sought       time.Duration // since when
 	tried        []tried       // ways not settled that this side answered on
 	peerAge      time.Duration // the peer's silence here, by its newest statement

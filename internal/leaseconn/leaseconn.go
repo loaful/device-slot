@@ -342,6 +342,36 @@ func (c *Conn) AddRoute(r lend.UDPRoute) error {
 	if err := c.sel.AddUDP(kind, r); err != nil {
 		return err
 	}
+	c.read(kind, r)
+	return nil
+}
+
+// addHope keeps what a round left that found no path yet: as a part of the
+// route there is, or as one that never worked.
+func (c *Conn) addHope(r lend.UDPRoute) {
+	if c.access.Err() != nil || !c.allowed(r.Path()) {
+		_ = r.Close()
+		return
+	}
+	kind := udpKind(r.Path())
+	c.mu.Lock()
+	at := c.routes[kind]
+	c.mu.Unlock()
+	if at != nil && at.Adopt(r) {
+		c.sel.Adopted(kind, at)
+		return
+	}
+	if !c.sel.AddHope(kind, r) {
+		return
+	}
+	c.mu.Lock()
+	c.routes[kind] = r
+	c.mu.Unlock()
+	c.read(kind, r)
+}
+
+// read takes the frames of r until it ends.
+func (c *Conn) read(kind route.Kind, r lend.UDPRoute) {
 	go func() {
 		buf := make([]byte, 2048)
 		for {
@@ -354,7 +384,6 @@ func (c *Conn) AddRoute(r lend.UDPRoute) error {
 			c.sel.Receive(kind, r, way, buf[:n], c.deliverUDP)
 		}
 	}()
-	return nil
 }
 
 func udpKind(path tunnel.PathKind) route.Kind {

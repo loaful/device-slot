@@ -111,6 +111,7 @@ func (r *memRoute) Answer(_ route.Way, b []byte) error { return r.Send(b) }
 func (r *memRoute) Settle(route.Way)                   {}
 func (r *memRoute) Seek()                              {}
 func (r *memRoute) Rebind() bool                       { return false }
+func (r *memRoute) Adopt(lend.UDPRoute) bool           { return false }
 
 func (r *memRoute) Read(b []byte) (int, route.Way, error) {
 	select {

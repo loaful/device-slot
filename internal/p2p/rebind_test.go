@@ -2,6 +2,7 @@ package p2p_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -202,5 +203,128 @@ func TestNoSocketAfterTheRight(t *testing.T) {
 				t.Fatal("the route opened a socket")
 			}
 		})
+	}
+}
+
+// UDP is blocked while the round lasts. The sides know each other's addresses
+// then, so what the round leaves works as soon as the path does.
+func TestARoundThatFoundNothingLeavesARoute(t *testing.T) {
+	router := newSimRouter(2 * time.Millisecond)
+	defer router.Close()
+	router.dropAll.Store(true)
+	c, h := runRound(t, t.Context(), granted(t, lend.TransportAuto, false), providerOn(router.host("10.55.1.1/24")), providerOn(router.host("10.55.1.2/24")),
+		func(_ string, p *lend.RoundParams) { p.Timeout = 400 * time.Millisecond })
+	for _, o := range []roundOut{c, h} {
+		if o.r == nil || o.fallback() != tunnel.FallbackICETimeout {
+			t.Fatalf("the round left %v and %v", o.r, o.err)
+		}
+	}
+	atCaller, atHost := arrivals(c.r), arrivals(h.r)
+	_ = c.r.Ask(routeFrame(1))
+	nothing(t, atHost, "blocked")
+	router.dropAll.Store(false)
+	_ = c.r.Send(routeFrame(2))
+	nothing(t, atHost, "sent without a settled way")
+	_ = c.r.Ask(routeFrame(3))
+	there := await(t, atHost, 3)
+	if there.way == nil || !there.way.Known() {
+		t.Fatalf("the peer's own address arrived as %v", there.way)
+	}
+	h.r.Settle(there.way)
+	_ = h.r.Send(routeFrame(4))
+	c.r.Settle(await(t, atCaller, 4).way)
+	_ = c.r.Send(routeFrame(5))
+	if a := await(t, atHost, 5); a.way != nil || c.r.Path() != tunnel.PathDirectLAN || h.r.Path() != tunnel.PathDirectLAN {
+		t.Fatalf("the route is %q and %q", c.r.Path(), h.r.Path())
+	}
+	_, _ = c.r.Close(), h.r.Close()
+	waitFor(t, "the sockets of the closed routes", func() bool { return router.open() == 0 })
+}
+
+// Both sides move while the way between them is blocked, so neither knows where
+// the other is. A round in that time tells them and finds nothing; the route
+// adopts what it left. A side whose own round left nothing is still found where
+// the route worked before.
+func TestARouteAdoptsWhatARoundLeft(t *testing.T) {
+	router := newSimRouter(2 * time.Millisecond)
+	defer router.Close()
+	g := granted(t, lend.TransportAuto, false)
+	round := func(caller, host string) (c, h roundOut) {
+		return runRound(t, t.Context(), g, providerOn(router.host(caller)), providerOn(router.host(host)),
+			func(_ string, p *lend.RoundParams) { p.Timeout = 400 * time.Millisecond })
+	}
+	router.dropAll.Store(true)
+	c, h := round("10.55.1.1/24", "10.55.1.2/24")
+	atCaller, atHost := arrivals(c.r), arrivals(h.r)
+	c2, h2 := round("10.55.1.3/24", "10.55.1.4/24")
+	if !c.r.Adopt(c2.r) {
+		t.Fatal("the route refused what the round left")
+	}
+	router.dropAll.Store(false)
+
+	// Only the Caller adopted: the first ends have their counterpart still.
+	_ = c.r.Ask(routeFrame(1))
+	first := await(t, atHost, 1).way
+	if first == nil || !first.Known() {
+		t.Fatalf("the first ends arrived as %v", first)
+	}
+	if !h.r.Adopt(h2.r) {
+		t.Fatal("the route refused what the round left")
+	}
+	_ = c.r.Ask(routeFrame(2))
+	there := await(t, atHost, 2)
+	if there.way == first {
+		there = await(t, atHost, 2)
+	}
+	if there.way == nil || there.way == first || !there.way.Known() {
+		t.Fatalf("the adopted ends arrived as %v", there.way)
+	}
+	h.r.Settle(there.way)
+	_ = h.r.Send(routeFrame(3))
+	c.r.Settle(await(t, atCaller, 3).way)
+	_ = c.r.Send(routeFrame(4))
+	if a := await(t, atHost, 4); a.way != nil {
+		t.Fatalf("a frame on the settled way arrived as %v", a.way)
+	}
+
+	// What works stays when the next is adopted; what never did, goes.
+	router.dropAll.Store(true)
+	c3, h3 := round("10.55.1.5/24", "10.55.1.6/24")
+	router.dropAll.Store(false)
+	if !c.r.Adopt(c3.r) || !h.r.Adopt(h3.r) {
+		t.Fatal("the route refused a second one")
+	}
+	_ = c.r.Send(routeFrame(5))
+	if a := await(t, atHost, 5); a.way != nil {
+		t.Fatalf("the settled way was lost: %v", a.way)
+	}
+	_, _ = c.r.Close(), h.r.Close()
+	waitFor(t, "every socket the route ever had", func() bool { return router.open() == 0 })
+	router.dropAll.Store(true)
+	late, _ := round("10.55.1.7/24", "10.55.1.8/24")
+	if c.r.Adopt(late.r) {
+		t.Fatal("a closed route took sockets")
+	}
+}
+
+// A round that is cut short leaves a route as well, once the peer has named
+// its addresses: a Host's first round ends with the Caller's.
+func TestARoundCutShortLeavesARoute(t *testing.T) {
+	router := newSimRouter(0)
+	defer router.Close()
+	router.dropAll.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(500*time.Millisecond, cancel)
+	c, h := runRound(t, ctx, granted(t, lend.TransportAuto, false), providerOn(router.host("10.55.1.1/24")), providerOn(router.host("10.55.1.2/24")), nil)
+	for _, o := range []roundOut{c, h} {
+		if !errors.Is(o.err, context.Canceled) || o.r == nil || o.took > 2*time.Second {
+			t.Fatalf("%v and %v after %v", o.r, o.err, o.took)
+		}
+	}
+	router.dropAll.Store(false)
+	atHost := arrivals(h.r)
+	_ = c.r.Ask(routeFrame(1))
+	if a := await(t, atHost, 1); a.way == nil || !a.way.Known() {
+		t.Fatalf("arrived as %v", a.way)
 	}
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -18,8 +19,23 @@ type reentry struct {
 	matrix `json:"-"`
 
 	Rows     []*matrixRow     `json:"rows"`
+	Upgrade  reentryUpgrade   `json:"upgrade"`
 	IdleMove reentryIdleMove  `json:"idle_move"`
 	Attacks  []*reentryAttack `json:"attacks"`
+}
+
+// reentryUpgrade is how long after a path opens, between addresses both sides
+// know, it serves both.
+type reentryUpgrade struct {
+	EarlyMax int64            `json:"early_ms_max"` // it opened in the first 15 s
+	LateMax  int64            `json:"late_ms_max"`
+	Runs     []reentryOpening `json:"runs"`
+}
+
+type reentryOpening struct {
+	Before string `json:"before"`
+	After  int64  `json:"opened_after_ms"`
+	Took   int64  `json:"took_ms"`
 }
 
 type reentryIdleMove struct {
@@ -85,6 +101,14 @@ func TestReentry(t *testing.T) {
 				run(fmt.Sprintf("idle/%s/%d", s, n), func(t *testing.T) { r.idleMove(t, s) })
 			}
 		}
+		for _, before := range reentryBefore {
+			for _, after := range []time.Duration{2 * time.Second, 6 * time.Second, 10 * time.Second, 14 * time.Second, 19 * time.Second, 27 * time.Second, 34 * time.Second, 41 * time.Second} {
+				if before == "both moved" {
+					after += 3 * time.Second // the round that tells them their addresses
+				}
+				run(fmt.Sprintf("upgrade/%s/%v", before, after), func(t *testing.T) { r.upgrade(t, before, after) })
+			}
+		}
 		for _, a := range r.Attacks {
 			for _, s := range labSides {
 				run(fmt.Sprintf("attack/%s/%s", a.Name, s), func(t *testing.T) { r.attack(t, a, s) })
@@ -92,6 +116,9 @@ func TestReentry(t *testing.T) {
 		}
 	})
 	r.Rows = r.matrix.Rows
+	slices.SortFunc(r.Upgrade.Runs, func(a, b reentryOpening) int {
+		return cmp.Or(slices.Index(reentryBefore, a.Before)-slices.Index(reentryBefore, b.Before), int(a.After-b.After))
+	})
 	b, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +128,52 @@ func TestReentry(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "reentry.json"), append(b, '\n'), 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// reentryBefore is what a lease had before the path opened: never a direct
+// route, one that was lost, or one between addresses that neither side has now.
+var reentryBefore = []string{"never direct", "lost", "both moved"}
+
+// upgrade: UDP is blocked for a while and passes then.
+func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
+	l := startLab(t, labConfig{NoUDP: before == "never direct"})
+	if before != "never direct" {
+		l.waitServing("direct", 5*time.Second)
+		l.router.blocked.Store(true)
+	}
+	if before == "both moved" {
+		l.newAddress(labCaller)
+		l.newAddress(labHost)
+	}
+	from := labNow()
+	l.waitServing("relay", 5*time.Second)
+	w := l.load(labLoadConfig{})
+	time.Sleep(after - (labNow() - from))
+	open := labNow()
+	l.router.blocked.Store(false)
+	for l.serving(labCaller) != "direct" || l.serving(labHost) != "direct" {
+		if labNow()-open > 20*time.Second {
+			t.Fatalf("no upgrade\n%s", l.trace(open))
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	took := labNow() - open
+	time.Sleep(500 * time.Millisecond)
+	if out := w.finish(); len(out.Broken) > 0 {
+		t.Errorf("%+v\n%s", out, l.trace(open))
+	}
+	early := after <= 14*time.Second || before == "both moved" && after <= 17*time.Second
+	if early && took > 1500*time.Millisecond || took > 17*time.Second {
+		timed(t, "direct served %v after it opened\n%s", took, l.trace(open))
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(after), millis(took)})
+	if early {
+		r.Upgrade.EarlyMax = max(r.Upgrade.EarlyMax, millis(took))
+	} else {
+		r.Upgrade.LateMax = max(r.Upgrade.LateMax, millis(took))
 	}
 }
 
