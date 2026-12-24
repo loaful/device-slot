@@ -84,10 +84,10 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 	}
 	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
 		if cfg.Caller {
-			cfg.Room = &lateRoom{nil, route.Picture, untilCaller, func([]byte) {}}
+			cfg.Room = &lateRoom{cfg.Room, route.Picture, untilCaller, func([]byte) {}}
 			return
 		}
-		cfg.Room = &lateRoom{nil, route.Picture, untilHost, func(b []byte) {
+		cfg.Room = &lateRoom{cfg.Room, route.Picture, untilHost, func(b []byte) {
 			mu.Lock()
 			defer mu.Unlock()
 			if first == nil {
