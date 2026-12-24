@@ -291,7 +291,7 @@ exit 99
 				OpenLease:         leasetest.Open,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,
@@ -931,7 +931,7 @@ func TestS31ShutdownBarrierBeforePoolReleaseAndCleanupPending(t *testing.T) {
 				OpenLease:         leasetest.Open,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,

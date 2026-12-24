@@ -84,6 +84,9 @@ type Status struct {
 	// its packets. In the room every class has a socket of its own, and the
 	// broker drops what is sent before the peer's is there.
 	Met [Classes]bool
+	// Blind is set for a class that may send in the room and has not met the
+	// peer: whether its socket is there, nobody can say.
+	Blind [Classes]bool
 }
 
 type lane struct {
@@ -141,6 +144,7 @@ type Selector struct {
 	last                 Status
 	started              bool
 	met                  [Classes]bool
+	begun                bool // Begun
 	startedAt            time.Duration
 	quietSince           time.Duration // start of the current silence
 	stepped              time.Duration // when the last step ran
@@ -311,7 +315,7 @@ func (s *Selector) Seeking(k Kind) bool {
 func (s *Selector) UseRoom() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.closed && s.cfg.Mode == Auto {
+	if !s.closed && s.cfg.Mode != DirectOnly {
 		s.want = true
 		s.step(s.cfg.Now())
 	}
@@ -485,6 +489,16 @@ func (s *Selector) Close() {
 	}
 }
 
+// Begun says that the lease is made. Until then every packet is one of a
+// handshake that somebody waits for: none waits for company, and none is
+// dropped when the path changes. And a better route serves as soon as it
+// answers, because nothing runs yet that a second move would disturb.
+func (s *Selector) Begun() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.begun = true
+}
+
 // EndData ends the traffic of the picture and the bulk connection for good.
 // What still waits for their sockets is dropped, not sent.
 func (s *Selector) EndData() {
@@ -612,10 +626,11 @@ func (s *Selector) judge(p *probe, now time.Duration) {
 	}
 }
 
-// cleanUDP is the best route before end that has been without fault for a second.
+// cleanUDP is the best route before end that has been without fault for a
+// second, or at all while the lease is being made.
 func (s *Selector) cleanUDP(now time.Duration, end Kind) (Kind, bool) {
 	for k := Direct; k < end && k < udpKinds; k++ {
-		if c := s.probes[k].clean; c != never && now-c >= cleanFor {
+		if c := s.probes[k].clean; c != never && (now-c >= cleanFor || !s.begun) {
 			return k, true
 		}
 	}
@@ -809,9 +824,18 @@ func (s *Selector) assign(now time.Duration) {
 			continue
 		}
 		s.via[c] = v
-		s.clearLane(c)
-		s.pathChanged(c)
+		s.startOver(c)
 	}
+}
+
+// startOver drops what waits for the room socket of c, and QUIC sends it
+// again. A connection that is still being made cannot be told to, so what it
+// has sent goes on.
+func (s *Selector) startOver(c Class) {
+	if s.begun {
+		s.clearLane(c)
+	}
+	s.pathChanged(c)
 }
 
 func (s *Selector) pathChanged(c Class) {
@@ -832,9 +856,10 @@ func (s *Selector) reset(x slot) {
 	for c := Class(0); c < Classes; c++ {
 		if s.via[c] == int(x) {
 			if x.relay() {
-				s.clearLane(c)
+				s.startOver(c)
+			} else {
+				s.pathChanged(c)
 			}
-			s.pathChanged(c)
 		}
 	}
 }
@@ -1132,7 +1157,7 @@ func (s *Selector) message(c Class, now time.Duration) []byte {
 	if p.heard < p.opened && ln.blind >= blindLimit[c] {
 		return nil // the peer may not be there
 	}
-	if len(ln.queue) == 0 || c == Bulk && ln.bytes < bulkBatch && now-ln.firstAt < bulkLinger {
+	if len(ln.queue) == 0 || c == Bulk && s.begun && ln.bytes < bulkBatch && now-ln.firstAt < bulkLinger {
 		return nil
 	}
 	b := make([]byte, headerBytes, headerBytes+min(ln.bytes+2*len(ln.queue), maxMessage))
@@ -1242,7 +1267,7 @@ func (s *Selector) receive(x slot, l Link, w Way, frame []byte, deliver func(Cla
 			p.kick = true
 		}
 		for c := range s.met {
-			s.met[c] = s.met[c] || !x.relay() || x == laneSlot(Class(c)) && s.cfg.Mode != DirectOnly
+			s.met[c] = s.met[c] || !x.relay() && !p.hope || x == laneSlot(Class(c)) && s.cfg.Mode != DirectOnly
 		}
 		switch h.typ {
 		case typeData:
@@ -1355,6 +1380,9 @@ func (s *Selector) publish(now time.Duration) {
 	st := Status{Serving: s.choice, Epoch: max(s.seq, 1), Reconnects: s.reconnects, Switches: s.switches}
 	if s.started {
 		st.Met = s.met
+		for c, v := range s.via {
+			st.Blind[c] = !s.met[c] && v != viaNone && slot(v).relay()
+		}
 	}
 	switch {
 	case s.choice == Relay:

@@ -83,7 +83,7 @@ func runLendRoundTrip(
 			Transport:         ownerTransport,
 			STUNURI:           stunURI,
 			Direct:            direct,
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{{Serial: "USB-ATTR-1", State: "device", Model: "Pixel_9", TransportID: 7}}, nil
 			},
 			DialUpstream: upstream.dialer(),
@@ -412,7 +412,7 @@ func TestNegotiateAbortFailuresNeverFallBack(t *testing.T) {
 					MaxTTL:            10 * time.Minute,
 					Transport:         lend.TransportAuto,
 					Direct:            direct,
-					DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+					DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 						return []lend.DeviceOption{{Serial: "USB-ABORT-1", State: "device", TransportID: 1}}, nil
 					},
 					DialUpstream: upstream.dialer(),

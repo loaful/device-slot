@@ -50,6 +50,8 @@ type packetConn struct {
 	given uint64   // bytes handed to QUIC; the reader's alone, as is waits
 	waits []uint64 // given after each packet that QUIC has not looked at
 
+	flight atomic.Pointer[flight] // records what is sent first, while set
+
 	mu       sync.Mutex
 	deadline *time.Timer
 	expired  chan struct{} // closed when the read deadline has passed
@@ -144,6 +146,9 @@ func (p *packetConn) awaitQUIC(expired <-chan struct{}) error {
 }
 
 func (p *packetConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	if f := p.flight.Load(); f != nil && !f.takes(b) {
+		return len(b), nil
+	}
 	if err := p.send(p.class, b); err != nil {
 		return 0, net.ErrClosed
 	}
