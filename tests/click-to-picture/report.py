@@ -8,8 +8,12 @@ CANDIDATES has the arms `base` and one per candidate; FINAL has `before` and
 `after`. NOTES.json is copied in front (device, commit, setup).
 
 The rules, fixed before the recording:
-- Every press of every lease counts. One whose picture did not come is in
-  `missed`; a lease that broke is in `leases_broken` with its reason.
+- A lease counts as a whole or not at all. `fault` in run.py says when not: it
+  goes by how the lease went (one capture of one size on the direct path, no
+  error in the page, clocks that agree within 3 ms), never by its times. Such a
+  lease is in `leases_left_out` with its reason, and another takes its place.
+- Every press of a lease that counts is counted. One whose picture did not come
+  before the next press is in `missed`.
 - A median is the mean of the two middle values; the 99th percentile is the
   value at rank ceil(0.99 n).
 - A candidate's gain is taken over the stages it can change: phone_encoder for
@@ -20,6 +24,8 @@ The rules, fixed before the recording:
 """
 import json
 import math
+import random
+import re
 import sys
 
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
@@ -48,8 +54,8 @@ def load(path):
     return arms
 
 
-def broken(leases):
-    return [r.get("error") or r["browser"]["error"] for r in leases if r.get("error") or r["browser"].get("error")]
+def left_out(leases):
+    return [r["fault"] for r in leases if r["fault"]]
 
 
 def presses(leases):
@@ -58,10 +64,10 @@ def presses(leases):
 
 def summary(leases):
     ps = presses(leases)
-    good = [r for r in leases if r["presses"]]
+    good = [r for r in leases if not r["fault"]]
     size = sorted({f"{h['w']}x{h['h']}" for r in good for h in r["host"] if h["k"] == "size"})
     out = {
-        "presses": len(ps), "missed": sum(len(r["missed"]) for r in leases), "leases": len(good), "leases_broken": broken(leases),
+        "presses": len(ps), "missed": sum(len(r["missed"]) for r in leases), "leases": len(good), "leases_left_out": left_out(leases),
         "total_ms_p50": r1(median([p["total"] for p in ps])), "total_ms_p99": r1(p99([p["total"] for p in ps])),
         "stages_ms_median": {s: r1(median([p[s] for p in ps])) for s in STAGES},
         "stages_ms_p99": {s: r1(p99([p[s] for p in ps])) for s in STAGES},
@@ -69,6 +75,7 @@ def summary(leases):
         "renderer": sorted({r["browser"]["renderer"] for r in good}), "paths": sorted({r["path"] for r in good}),
         "picture_bytes_median": round(median([p["bytes"] for p in ps])),
         "clock_error_ms_max": r1(max(c["rtt_ns"] for r in good for c in r["clock"]) / 2e6),
+        "leases_on_a_busy_mac": sum(not r["quiet"] for r in good),
         "idle_percent_here_and_there": [r1(median([r["idle_percent"][i] for r in good])) for i in (0, 1)],
     }
     parts = [p for p in ps if "app" in p]
@@ -90,8 +97,16 @@ def gains(base, arm, stages):
     return r1(median(a) - median(b)), r1(p99(a) - p99(b))
 
 
+def spread(base, arm, stages, of):
+    """Where the gain lies in 95 of 100 draws of as many presses from the same ones."""
+    took = lambda leases: [sum(p[s] for s in stages) for p in presses(leases)]
+    a, b, rnd = took(base), took(arm), random.Random(1)
+    v = sorted(of(rnd.choices(a, k=len(a))) - of(rnd.choices(b, k=len(b))) for _ in range(2000))
+    return [r1(v[50]), r1(v[1949])]
+
+
 def candidates(arms):
-    base, out = arms["base"], []
+    base, out = [r for r in arms["base"] if not r["fault"]], []
     for name, leases in arms.items():
         if name == "base":
             continue
@@ -99,6 +114,7 @@ def candidates(arms):
         t50, t99 = gains(base, leases, STAGES)
         s = summary(leases)
         out.append({"id": name, "presses": s["presses"], "kept": p50 >= 10 or p99_ >= 10, "gain_p50_ms": p50, "gain_p99_ms": p99_,
+                    "gain_p50_ms_95": spread(base, leases, CHANGES[name], median), "gain_p99_ms_95": spread(base, leases, CHANGES[name], p99),
                     "gain_over": list(CHANGES[name]), "whole_press_gain_p50_ms": t50, "whole_press_gain_p99_ms": t99, **s})
     # The same code against itself says how much of a gain is chance.
     halves = {s: gains(base[::2], base[1::2], CHANGES[s]) for s in arms if s != "base"}
@@ -116,8 +132,12 @@ def main():
     out = {**json.load(open(sys.argv[3])), "before": summary(final["before"]), "after": summary(final["after"]),
            "candidates": c["candidates"], "candidates_base": c["base"], "base_against_itself_ms": c["base_against_itself_ms"],
            "rules": [" ".join(x.split()) for x in __doc__.split("recording:\n- ")[1].split("\n- ")]}
-    json.dump(out, open(sys.argv[4], "w"), indent=1)
-    open(sys.argv[4], "a").write("\n")
+    text = json.dumps(out, indent=1) + "\n"
+    # No address, URL, path of a home, or serial number of a phone leaves with it.
+    found = re.search(r"\d+\.\d+\.\d+\.\d+|[a-z]+://|/Users/|/tmp/|\b(?=[0-9A-Z]*\d)(?=[0-9A-Z]*[A-Z])[0-9A-Z]{10,}\b|sl-[0-9a-f]{8}", text)
+    if found:
+        raise SystemExit(f"not written: it holds {found.group(0)!r}")
+    open(sys.argv[4], "w").write(text)
 
 
 if __name__ == "__main__":

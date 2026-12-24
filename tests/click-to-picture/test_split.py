@@ -57,6 +57,7 @@ def lease(stages, arm="base", presses=8, skip=(), late_ms=0):
          "clock": [{"at": int((T0 - 2000) * 1e6), "offset_ns": OFFSET, "rtt_ns": 2_000_000},
                    {"at": int((T0 + 1450 * presses) * 1e6), "offset_ns": OFFSET, "rtt_ns": 3_000_000}]}
     r["presses"], r["missed"] = run.split(r)
+    r["fault"], r["quiet"] = run.fault(r), True
     return r
 
 
@@ -107,13 +108,42 @@ class Report(unittest.TestCase):
         self.assertFalse(v["kept"])
         self.assertEqual((v["gain_p50_ms"], v["whole_press_gain_p50_ms"]), (0.0, 16.0))
 
+    def test_a_file_that_names_the_phone_is_not_written(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for name, arms in ("c", ("base", "base", "low-latency")), ("f", ("before", "after")):
+                with open(f"{d}/{name}", "w") as f:
+                    f.writelines(json.dumps(lease(FAST, a)) + "\n" for a in arms)
+            for note, written in ("Pixel 9, Android 17", True), ("49271ABCDE00061", False), ("at 10.1.2.3", False):
+                with open(f"{d}/n", "w") as f:
+                    json.dump({"device": note}, f)
+                sys.argv = ["report.py", f"{d}/c", f"{d}/f", f"{d}/n", f"{d}/out-{written}-{note[:2]}"]
+                if written:
+                    report.main()
+                else:
+                    self.assertRaises(SystemExit, report.main)
+                self.assertEqual(os.path.exists(sys.argv[4]), written)
+
     def test_percentiles(self):
         self.assertEqual(report.median([4, 1, 3, 2]), 2.5)
         self.assertEqual(report.p99(list(range(1, 101))), 99)
 
-    def test_missed_and_broken_are_told(self):
-        s = report.summary([lease(FAST, skip=(2,)), {"presses": [], "missed": [], "error": "no picture"}])
-        self.assertEqual((s["missed"], s["leases"], s["leases_broken"]), (1, 1, ["no picture"]))
+    def test_missed_presses_and_leases_left_out_are_told(self):
+        s = report.summary([lease(FAST, skip=(2,)), {"presses": [], "missed": [], "fault": "browser_failed", "quiet": True}])
+        self.assertEqual((s["missed"], s["leases"], s["leases_left_out"]), (1, 1, ["browser_failed"]))
+
+    def test_a_lease_is_judged_by_how_it_went(self):
+        self.assertIsNone(lease({**FAST, "phone_encoder": 900.0})["fault"])
+        for want, change in {
+            "not_lent": lambda r: (r.pop("browser"), r.update(error="refused by 10.0.0.1")),
+            "browser_failed": lambda r: r.update(browser={"error": "no window"}),
+            "page_error": lambda r: r["browser"].update(errors=["x"]),
+            "capture_changed": lambda r: r["host"].append({"k": "size", "w": 456, "h": 1024}),
+            "clock_moved": lambda r: r["clock"][1].update(offset_ns=OFFSET + 18_000_000),
+        }.items():
+            r = lease(FAST)
+            change(r)
+            self.assertEqual(run.fault(r), want)
 
 
 if __name__ == "__main__":

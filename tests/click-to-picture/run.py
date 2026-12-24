@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Measures presses on a phone that another Mac lends, one arm after the other.
 
-    run.py OUT.jsonl ROUNDS ARM [ARM...]
+    run.py OUT.jsonl LEASES ARM [ARM...]
 
 An ARM is NAME=BINARY[,CODEC_OPTIONS]: the borrower's device-slot, and encoder
 options that adb_tap.py adds on the Host. Every round runs each arm once, on a
-lease of its own, and starts one arm later than the round before. One JSON
-object per lease goes to OUT, with every press split into its stages.
+lease of its own, and starts one arm later than the round before, until every
+arm has LEASES good ones (`fault` below) or three rounds more have passed. One
+JSON object per lease goes to OUT, with every press split into its stages.
 
   C2P_HOST     how ssh reaches the Host Mac; empty to lend a device of this Mac,
                the emulator on port 5554, which shows that the tools work
@@ -214,14 +215,46 @@ def split(r):
     return rows, missed
 
 
+def fault(r):
+    """Why a lease does not count at all, as one fixed word, or None.
+
+    Decided by how the lease went and never by its times.
+    """
+    b, host = r.get("browser", {}), r.get("host", [])
+    clocks = [c["offset_ns"] for c in r["clock"]]
+    if r.get("error") and not b:
+        return "not_lent"
+    if "swipe_fps" not in b and "colours" not in b:
+        return "browser_failed"
+    if b.get("errors"):
+        return "page_error"
+    if sum(h["k"] == "launch" for h in host) != 1 or len({(h["w"], h["h"]) for h in host if h["k"] == "size"}) != 1:
+        return "capture_changed"
+    if len(clocks) != 2 or abs(clocks[1] - clocks[0]) > 3e6:
+        return "clock_moved"
+    if r.get("path") != "direct_lan" and HOST:
+        return "not_direct"
+    return None
+
+
+def quiet():
+    """Waits up to two minutes for a fifth of this Mac to be idle, before any arm alike."""
+    for _ in range(8):
+        if idle()[0] >= 20:
+            return True
+        time.sleep(10)
+    return False
+
+
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that the lease still ends below
-    path, rounds = sys.argv[1], int(sys.argv[2])
+    path, wanted = sys.argv[1], int(sys.argv[2])
     arms = []
     for a in sys.argv[3:]:
         name, rest = a.split("=", 1)
         binary, _, options = rest.partition(",")
         arms.append((name, binary, options))
+    good = dict.fromkeys((a[0] for a in arms), 0)
     os.makedirs(f"{LOCAL}/state/lend", mode=0o700, exist_ok=True)
     with open(f"{LOCAL}/state/lend/config.json", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
         json.dump({"version": 1, "brokers": [URL]}, f)
@@ -230,22 +263,24 @@ def main():
     tunnel = HOST and subprocess.Popen(SSH[:-1] + ["-N", "-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{BROKER}:127.0.0.1:{BROKER}", HOST], stderr=log)
     time.sleep(3)
     try:
-        for k in range(rounds):
+        for k in range(wanted + 3):
             for i in range(len(arms)):
                 name, binary, options = arms[(k + i) % len(arms)]
-                r = {"arm": name, "options": options, "round": k, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                if good[name] == wanted:
+                    continue
+                r = {"arm": name, "options": options, "round": k, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "quiet": quiet()}
                 r.update(lease(binary, options))
-                try:
+                r["presses"], r["missed"] = [], []
+                r["fault"] = fault(r)
+                if r["fault"] is None:
                     r["presses"], r["missed"] = split(r)
-                except (KeyError, IndexError) as e:
-                    r["presses"], r["missed"] = [], []
-                    r.setdefault("error", f"no split: {e!r}")
+                    good[name] += 1
                 with open(path, "a") as f:
                     f.write(json.dumps(r) + "\n")
                 tot = sorted(p["total"] for p in r["presses"])
                 mid = {s: round(sorted(p[s] for p in r["presses"])[len(tot) // 2], 1) for s in STAGES} if tot else None
                 print(k, name, r.get("path"), len(tot), "presses", len(r["missed"]), "missed", tot and tot[len(tot) // 2], mid,
-                      r.get("browser", {}).get("swipe_fps"), r.get("error") or r.get("browser", {}).get("error"), flush=True)
+                      r.get("browser", {}).get("swipe_fps"), r["fault"], flush=True)
                 # A device that was not left clean refuses every later lease.
                 if remote("ls state/cleanup_pending").strip() or not r["host"]:
                     raise SystemExit(f"stopped after {name} of round {k}: the device was not left clean, or never lent")
