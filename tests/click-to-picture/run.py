@@ -42,18 +42,17 @@ STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 COLOURS = {"red": (208, 32, 32), "green": (32, 160, 32), "blue": (32, 64, 208), "yellow": (208, 192, 32)}
 ORDER = list(COLOURS)
 PHONE = "/%s/ && /model:%s / {print $1}" % ("usb:" if HOST else "^emulator-5554 ", MODEL)
-GRACE_S = 10
+GRACE_S, STOPS = 10, 130  # with 5 s for each stop, longer than the lease's own 10 minutes
 
 
 def setting(directory, path="/opt/homebrew/bin", server=5037):
     """What every command for the phone starts with: the folder, a safe adb, and $S."""
     return f"""cd {directory} && export PATH={path}:$PATH || exit 1
 # An adb server that starts over ssh loses the local network with the session, and
-# every phone on Wi-Fi with it. So none is started here.
-adb() {{ nc -z 127.0.0.1 {server} 2>/dev/null || exit 3; command adb "$@"; }}
-(adb version) >/dev/null || exit 3
+# every phone on Wi-Fi with it. adb starts none for a server that it is given by address.
+adb() {{ command adb -L tcp:127.0.0.1:{server} "$@"; }}
 # A phone can leave adb's list for a moment.
-for i in $(seq 1 30); do S=$(adb devices -l | awk '{PHONE}'); [ -n "$S" ] && break; sleep 1; done
+for i in $(seq 1 30); do all=$(adb devices -l) || exit 3; S=$(echo "$all" | awk '{PHONE}'); [ -n "$S" ] && break; sleep 1; done
 """
 
 
@@ -129,9 +128,11 @@ rm -f tap.log
 python3 -I adb_tap.py {TAP} 5037 tap.log '{options}' >/dev/null 2>&1 & tap=$!
 gone() {{ for i in $(seq 1 $1); do ls state/leases/*.json >/dev/null 2>&1 || return 0; sleep 0.2; done; return 1; }}
 end() {{
-  trap - EXIT HUP INT TERM
-  # The Host cleans the phone through the tap, which so ends last.
-  gone {GRACE_S * 5} || {{ {state} ./device-slot --json lend stop >/dev/null 2>&1; gone 150; }}
+  # Nothing interrupts this: it goes on when the session is lost.
+  trap - EXIT; trap '' HUP INT TERM
+  gone {GRACE_S * 5} || for i in $(seq 1 {STOPS}); do {state} ./device-slot --json lend stop >/dev/null 2>&1; gone 25 && break; done
+  # The Host cleans the phone through the tap, which so stays as long as the lease.
+  gone 1 || exit 5
   kill $tap; wait $tap 2>/dev/null
   cat tap.log; rm -f tap.log
 }}
@@ -196,7 +197,10 @@ def lease(binary, options):
                 out["path"] = path and path.group(1)
         finally:
             offer.stdin.close()
-            out["host"] = [json.loads(l) for l in rest(offer, 60).splitlines()]
+            log = rest(offer, 60)
+            if offer.returncode:
+                raise SystemExit("the Host has not given the phone back, and may still be at it: see `lend status` there")
+            out["host"] = [json.loads(l) for l in log.splitlines()]
     out["browser_stays"] = browser_there()
     out["clock"].append(clock())
     out["transport"].append(transport())

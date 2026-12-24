@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -175,7 +176,8 @@ class Host(unittest.TestCase):
 echo "$*" >>calls
 case "$*" in
 *"lend offer"*) touch state/leases/x.json; echo '{"ok":true,"data":{"claim_url":"u"}}' ;;
-*"lend stop"*) nc -z 127.0.0.1 $PORT && echo "tap there" >>calls; rm state/leases/x.json ;;
+*"lend stop"*) [ -e stuck ] && { rm -f stuck/once; rmdir stuck 2>/dev/null; exit 1; }
+  nc -z 127.0.0.1 $PORT && echo "tap there" >>calls; rm state/leases/x.json ;;
 esac
 """)
         os.chmod(f"{d}/device-slot", 0o700)
@@ -188,10 +190,10 @@ while True: s.accept()[0].close()
 """)
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
-        self.was = {k: getattr(run, k) for k in ("GRACE_S", "TAP", "SSH", "REMOTE", "LOCAL", "browser", "browser_there", "idle", "clock", "transport", "remote")}
+        self.was = {k: getattr(run, k) for k in ("GRACE_S", "STOPS", "TAP", "SSH", "REMOTE", "LOCAL", "browser", "browser_there", "idle", "clock", "transport", "remote")}
         run.TAP = s.getsockname()[1]
         s.close()
-        run.GRACE_S = 1
+        run.GRACE_S, run.STOPS = 1, 3
         run.SSH, run.LOCAL, run.REMOTE = ["sh", "-c"], d, f"cd {d} && export PORT={run.TAP} S=phone && "
         run.browser = run.browser_there = lambda: True
         run.idle, run.clock, run.transport, run.remote = lambda: [50, 50], lambda: {"offset_ns": 0}, lambda: "transport_id:5", lambda c: ""
@@ -229,14 +231,48 @@ while True: s.accept()[0].close()
         p.stdout.close()
         self.left_clean()
 
+    def test_a_session_lost_while_the_host_cleans_changes_nothing(self):
+        p = subprocess.Popen(["sh", "-c", run.REMOTE + run.lend("")], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdout.readline()
+        p.stdin.close()
+        time.sleep(0.5)  # within the grace of 1 s
+        for s in signal.SIGHUP, signal.SIGTERM, signal.SIGINT:
+            p.send_signal(s)
+        p.stdout.read()
+        p.stdout.close()
+        self.assertEqual(p.wait(60), 0)
+        self.left_clean()
+
+    def test_a_stop_that_fails_is_tried_again(self):
+        os.mkdir(f"{self.d}/stuck")
+        run.lease(f"{self.d}/none", "")
+        self.left_clean()
+
+    def test_a_lease_that_stays_keeps_its_tap_and_ends_the_run(self):
+        os.mkdir(f"{self.d}/stuck")
+        with open(f"{self.d}/stuck/keep", "w"):
+            pass
+        run.STOPS = 1
+        self.assertRaises(SystemExit, run.lease, f"{self.d}/none", "")
+        self.assertEqual(os.listdir(f"{self.d}/state/leases"), ["x.json"])
+        with open(f"{self.d}/tap") as f:
+            os.kill(int(f.read()), signal.SIGTERM)  # it was still there
+        self.assertTrue(os.path.exists(f"{self.d}/tap.log"))
+
     def test_no_adb_server_is_started(self):
         with open(f"{self.d}/adb", "w") as f:
-            f.write("#!/bin/sh\ntouch started\n")
+            f.write("""#!/bin/sh
+echo "$*" >>asked
+[ -e gone ] && exit 1
+touch gone; echo "List of devices attached"
+""")
         os.chmod(f"{self.d}/adb", 0o700)
-        # The port of the tap, which does not run, stands for the server's.
-        run.REMOTE = run.setting(self.d, self.d, run.TAP)
-        self.assertRaises(SystemExit, self.was["remote"], "adb devices")
-        self.assertFalse(os.path.exists(f"{self.d}/started"))
+        run.REMOTE = run.setting(self.d, self.d)
+        # The server goes away between the first look and the next.
+        self.assertRaises(SystemExit, self.was["remote"], "touch went-on")
+        self.assertFalse(os.path.exists(f"{self.d}/went-on"))
+        with open(f"{self.d}/asked") as f:
+            self.assertEqual(set(f), {"-L tcp:127.0.0.1:5037 devices -l\n"})
 
 
 class Tap(unittest.TestCase):
