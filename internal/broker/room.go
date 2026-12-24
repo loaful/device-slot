@@ -27,7 +27,7 @@ const (
 	DefaultRoomMaxUnpaired = time.Minute
 	// DefaultRoomMaxMessages and DefaultRoomMaxBytes bound one stay in both
 	// directions and all lanes. A two-hour relay lease with picture and input
-	// is about 1,240,000 messages while something moves all the time (172 a
+	// is about 1,200,000 messages while something moves all the time (170 a
 	// second), and 58,000 while nothing does.
 	DefaultRoomMaxMessages = 1_500_000
 	DefaultRoomMaxBytes    = 4 << 30
