@@ -74,6 +74,44 @@ func (f *FakeUpstreamForTest) HasFile(path string) bool {
 	return ok
 }
 
+// Jars tells how often a jar was pushed, how many are on the device, and
+// whether every server started from the pinned one.
+func (f *FakeUpstreamForTest) Jars() (pushes, left int, pinned bool) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	pinned = len(f.inner.launched) > 0
+	for _, jar := range f.inner.launched {
+		pinned = pinned && VerifyJarBytes(jar) == nil
+	}
+	return f.inner.pushes, len(f.inner.files), pinned
+}
+
+// ChangeJars replaces every jar on the device by what change makes of it, and
+// removes it when that is nil.
+func (f *FakeUpstreamForTest) ChangeJars(change func([]byte) []byte) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	for path, jar := range f.inner.files {
+		if jar = change(bytes.Clone(jar)); jar == nil {
+			delete(f.inner.files, path)
+		} else {
+			f.inner.files[path] = jar
+		}
+	}
+}
+
+// AliveServersForTest counts the servers that run.
+func (f *FakeUpstreamForTest) AliveServersForTest() (n int) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	for _, p := range f.inner.procs {
+		if p.alive {
+			n++
+		}
+	}
+	return n
+}
+
 func ShortTmpDirForTest(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "ds-scr-t-*")

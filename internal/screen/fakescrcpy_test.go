@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,8 @@ type fakeUpstreamADB struct {
 
 	mu                      sync.Mutex
 	files                   map[string][]byte
+	pushes                  int      // files pushed
+	launched                [][]byte // the jar of every server, as it was at its start
 	procs                   map[int]*fakeProc
 	nextPID                 int
 	instances               map[string]*fakeScrcpyInstance // scidHex -> instance
@@ -306,6 +309,7 @@ func (f *fakeUpstreamADB) handleSync(conn net.Conn) {
 					}
 				} else if pcmd == "DONE" {
 					f.mu.Lock()
+					f.pushes++
 					f.files[path] = append([]byte(nil), buf.Bytes()...)
 					f.mu.Unlock()
 					var ok [8]byte
@@ -429,12 +433,11 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 		return "DS_SCREEN_DIRTY=bad_cmd\n"
 	}
 	jarPath := jm[1]
-	isMutating := strings.Contains(cmd, "kill -TERM") || strings.Contains(cmd, "rm -f")
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if isMutating {
+	if strings.Contains(cmd, "kill -TERM") {
 		// Kill ONLY processes whose cmdline contains BOTH com.genymobile.scrcpy.Server AND scid=<scidHex>.
 		// Never kill unrelated processes (even if PID was reused!).
 		for pid, p := range f.procs {
@@ -449,6 +452,8 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 				}
 			}
 		}
+	}
+	if strings.Contains(cmd, "rm -f") {
 		delete(f.files, jarPath)
 	}
 
@@ -461,7 +466,7 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 	}
 	sort.Strings(found)
 	jarExists := 0
-	if _, ok := f.files[jarPath]; ok {
+	if _, ok := f.files[jarPath]; ok && strings.Contains(cmd, "[ -e \"$JAR\" ]") {
 		jarExists = 1
 	}
 	if len(found) == 0 && jarExists == 0 {
@@ -505,8 +510,9 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		jarPath: jarPath,
 		alive:   true,
 	}
-	if f.unlinkJarOnLaunch {
-		// Simulate scrcpy CleanUp.unlinkSelf() removing the jar right after startup.
+	f.launched = append(f.launched, f.files[jarPath])
+	if f.unlinkJarOnLaunch || slices.Contains(args, "cleanup=true") {
+		// scrcpy CleanUp.unlinkSelf() removes the jar right after startup.
 		delete(f.files, jarPath)
 	}
 	dummy := byte(0)
@@ -551,7 +557,6 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		p.alive = false
 		f.killedPIDs = append(f.killedPIDs, pid)
 	}
-	delete(f.files, jarPath)
 	f.mu.Unlock()
 	inst.stop()
 }

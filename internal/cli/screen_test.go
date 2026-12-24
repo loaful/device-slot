@@ -153,10 +153,11 @@ func (f *cliFakeScreenUpstream) handle(conn net.Conn) {
 				jm := cliReJar.FindStringSubmatch(cmd)
 				scid, okS := cliExtractScid(cmd)
 				if len(jm) == 2 && okS {
-					mutating := strings.Contains(cmd, "kill -TERM") || strings.Contains(cmd, "rm -f")
 					f.mu.Lock()
-					if mutating {
+					if strings.Contains(cmd, "rm -f") {
 						delete(f.files, jm[1])
+					}
+					if strings.Contains(cmd, "kill -TERM") {
 						for pid, cl := range f.procs {
 							if strings.Contains(cl, "com.genymobile.scrcpy.Server") && strings.Contains(cl, "scid="+scid) {
 								delete(f.procs, pid)
@@ -194,7 +195,6 @@ func (f *cliFakeScreenUpstream) handle(conn net.Conn) {
 					_, _ = io.Copy(io.Discard, conn)
 					f.mu.Lock()
 					delete(f.procs, pid)
-					delete(f.files, jm[1])
 					f.mu.Unlock()
 				}
 				return

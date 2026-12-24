@@ -2,6 +2,7 @@ package screen
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -62,6 +63,9 @@ type hostSource interface {
 	// start runs a capture as stream generation gen, under the relay's
 	// ceilings when low.
 	start(ctx context.Context, lane *tunnel.ScreenLane, gen uint64, low bool) (hostCapture, error)
+	// close ends the source for good, with the capture that still runs, if
+	// any. It does not wait: the lease owner's WaitCleanup does.
+	close(running hostCapture, reason envelope.Code)
 }
 
 // HostScreen owns the one screen of a lease on the Host. It serves one lane at
@@ -156,9 +160,7 @@ func (h *HostScreen) Close(reason envelope.Code) {
 	c := h.current
 	h.closed, h.current = true, nil
 	h.mu.Unlock()
-	if s, ok := c.(androidCapture); ok {
-		s.closeInCleanup(reason)
-	}
+	h.src.close(c, reason)
 }
 
 // --- Android ---
@@ -176,10 +178,14 @@ type HostScreenConfig struct {
 
 // NewHostScreen returns the screen of cfg.Bridge's device.
 func NewHostScreen(cfg HostScreenConfig) *HostScreen {
-	return &HostScreen{src: androidSource{cfg}}
+	id, _ := randomSCID() // crypto/rand.Read never fails
+	return &HostScreen{src: androidSource{cfg, newDeviceJar(cfg.Bridge, cfg.StateDir, fmt.Sprintf("%08x", id), cfg.Now, cfg.TeardownTimeout)}}
 }
 
-type androidSource struct{ cfg HostScreenConfig }
+type androidSource struct {
+	cfg HostScreenConfig
+	jar *deviceJar // of the lease
+}
 
 func (a androidSource) tiers(asked tunnel.ScreenOpenRequest) bool {
 	high, err := ResolveEncoderOptions(PathDirect, EncoderOptions(asked))
@@ -203,6 +209,7 @@ func (a androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen u
 	}
 	s, err := StartSession(ctx, SessionConfig{
 		Bridge:              b,
+		jar:                 a.jar,
 		StateDir:            a.cfg.StateDir,
 		Rights:              Rights(lane.Rights),
 		Path:                path,
@@ -219,6 +226,13 @@ func (a androidSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen u
 	}
 	s.setStreamGen(gen)
 	return androidCapture{s}, nil
+}
+
+func (a androidSource) close(running hostCapture, reason envelope.Code) {
+	if s, ok := running.(androidCapture); ok {
+		s.closeInCleanup(reason)
+	}
+	a.cfg.Bridge.GoCleanup(func() { _ = a.jar.remove() })
 }
 
 type androidCapture struct{ *Session }
@@ -319,6 +333,9 @@ func (m mjpegSource) start(ctx context.Context, lane *tunnel.ScreenLane, gen uin
 	}
 	return &mjpegCapture{MJPEGSession: m.s, gen: FormatStreamGen(gen)}, nil
 }
+
+// close leaves the stream alone: the lease's driver ends it.
+func (m mjpegSource) close(hostCapture, envelope.Code) {}
 
 type mjpegCapture struct {
 	*MJPEGSession

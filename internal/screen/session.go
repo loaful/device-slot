@@ -41,6 +41,10 @@ type SessionConfig struct {
 	Path     PathClass
 	Encoder  EncoderOptions
 
+	// jar is the lease's jar, which outlives the session. A session without
+	// one brings its own and removes it.
+	jar *deviceJar
+
 	// Optional overrides for deterministic tests.
 	Now                 func() time.Time
 	ConnectTimeout      time.Duration
@@ -386,7 +390,8 @@ type Session struct {
 	encoder EncoderOptions
 	scid    uint32
 	scidHex string
-	jarPath string
+	jar     *deviceJar
+	ownJar  bool // its journal entry is the session's too
 	journal store.ScreenJournalRecord
 	nowFn   func() time.Time
 
@@ -473,11 +478,18 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(existingJournals) > 0 {
+		stale := 0
+		for _, rec := range existingJournals {
+			// The owner of a lease's jar knows what else of its lease runs.
+			if cfg.jar == nil || rec.LeaseID != meta.LeaseID || rec.Fence != meta.Fence {
+				stale++
+			}
+		}
+		if stale > 0 {
 			return nil, envelope.New(
 				envelope.CodeCleanupPending,
 				"slot %s has %d unreconciled screen journal(s); reconcile or unpark before starting a new screen session",
-				meta.Serial, len(existingJournals),
+				meta.Serial, stale,
 			)
 		}
 	}
@@ -487,11 +499,6 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		pathClass = PathDirect
 	}
 	enc, err := ResolveEncoderOptions(pathClass, cfg.Encoder)
-	if err != nil {
-		return nil, err
-	}
-
-	jarBytes, err := VerifyEmbeddedJar()
 	if err != nil {
 		return nil, err
 	}
@@ -516,18 +523,34 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	scidHex := fmt.Sprintf("%08x", scid)
-	jarPath := JarPathFor(meta.Fence, scidHex)
-
+	jar, ownJar := cfg.jar, cfg.jar == nil
+	if ownJar {
+		jar = newDeviceJar(cfg.Bridge, cfg.StateDir, scidHex, nowFn, teardownTimeout)
+	}
+	started := false // cleanDevice releases the jar
+	if !ownJar {
+		if err := jar.acquire(); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !started {
+				jar.release()
+			}
+		}()
+	}
 	journal := store.ScreenJournalRecord{
 		LeaseID:   meta.LeaseID,
 		Fence:     meta.Fence,
 		SCID:      scidHex,
-		JarPath:   jarPath,
+		JarPath:   jar.path(),
 		StartedAt: nowFn().UTC().Format(time.RFC3339),
 	}
 
 	// Step 2: write-ahead journal BEFORE any device side effect.
-	if cfg.StateDir != "" {
+	if err := jar.record(); err != nil {
+		return nil, err
+	}
+	if !ownJar && cfg.StateDir != "" {
 		if err := store.RecordScreenJournal(cfg.StateDir, meta.Serial, journal); err != nil {
 			return nil, err
 		}
@@ -546,7 +569,8 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		encoder:     enc,
 		scid:        scid,
 		scidHex:     scidHex,
-		jarPath:     jarPath,
+		jar:         jar,
+		ownJar:      ownJar,
 		journal:     journal,
 		nowFn:       nowFn,
 		subs:        map[uint64]*Subscriber{},
@@ -564,6 +588,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		}
 	}
 	abortCleanup := func(cause error) (*Session, error) {
+		started = true
 		if cfg.DeferDeviceCleanup {
 			s.closeDeviceStreams()
 			auditStartFailure(cause)
@@ -575,18 +600,21 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, cause
 	}
 
-	// Step 3: push verified jar via sync: and read back size + SHA-256.
-	mutated, err := pushAndVerifyJar(ctx, cfg.Bridge, jarPath, jarBytes)
-	if err != nil {
-		if !mutated {
-			// sync: never opened so zero bytes reached the device; retire the
-			// write-ahead journal cleanly without falsely parking cleanup_pending.
-			if jerr := s.retireJournalOrPark(); jerr != nil {
-				return nil, jerr
-			}
-			return nil, err
+	// Step 3: the jar on the device is the pinned one, by size + SHA-256.
+	if err := jar.verified(ctx); err != nil {
+		if ownJar && jar.touched() {
+			return abortCleanup(err)
 		}
-		return abortCleanup(err)
+		// No server ran, and no byte of a jar of its own reached the device:
+		// retire the write-ahead journal cleanly without falsely parking
+		// cleanup_pending. A lease's jar is its owner's to remove.
+		if jar.touched() {
+			auditStartFailure(err)
+		}
+		if jerr := retireOrPark(s.bridge, cfg.StateDir, nowFn, journal); jerr != nil {
+			return nil, jerr
+		}
+		return nil, err
 	}
 	if cfg.OnAfterPush != nil {
 		if err := cfg.OnAfterPush(journal); err != nil {
@@ -595,7 +623,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	}
 
 	// Step 4: launch host-built shell: wrapper holding stdin open.
-	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jarPath, scidHex, enc)
+	wrapperCmd, err := BuildLaunchWrapperCommandForPath(pathClass, jar.path(), scidHex, enc)
 	if err != nil {
 		return abortCleanup(err)
 	}
@@ -657,6 +685,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		s.RevokeDataBarrier(envelope.CodePreempted, "lease revoked")
 	})
 
+	started = true
 	go drainDeviceMessages(controlStream)
 	go s.pumpVideo()
 	go s.watchBridgeDone()
@@ -813,7 +842,7 @@ func (s *Session) Info() HelloMessage {
 func (s *Session) SCID() string { return s.scidHex }
 
 // JarPath returns the device jar path used by this session.
-func (s *Session) JarPath() string { return s.jarPath }
+func (s *Session) JarPath() string { return s.jar.path() }
 
 // Encoder returns the resolved clamped encoder options.
 func (s *Session) Encoder() EncoderOptions { return s.encoder }
@@ -1519,7 +1548,12 @@ func (s *Session) closeInCleanup(reason envelope.Code) {
 }
 
 func (s *Session) cleanDevice() error {
-	s.cleanOnce.Do(func() { s.cleanErr = s.abortAndCleanDevice() })
+	s.cleanOnce.Do(func() {
+		s.cleanErr = s.abortAndCleanDevice()
+		if !s.ownJar {
+			s.jar.release()
+		}
+	})
 	return s.cleanErr
 }
 
@@ -1582,48 +1616,19 @@ func (s *Session) closeDeviceStreams() {
 	}
 }
 
-// verifyDeviceClean verifies the server process and jar are gone and drops
-// the session's journal entry, or parks the slot as cleanup_pending.
+// verifyDeviceClean verifies that the server process is gone, with its jar when
+// that is the session's own, and drops the journal entry, or parks the slot as
+// cleanup_pending.
 func (s *Session) verifyDeviceClean() error {
-	// Verify exact absence of server process (by scid) and jar (by exact path)
-	// within TeardownTimeout (3 s).
-	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.TeardownTimeout)
-	defer cancel()
-
-	err := VerifyAndCleanEntry(ctx, s.bridge.RunCleanupShell, s.journal, s.cfg.TeardownTimeout)
-	if err == nil {
-		return s.retireJournalOrPark()
+	if s.ownJar {
+		return s.jar.remove()
 	}
-
-	// Unconfirmed: keep write-ahead journal on disk and mark cleanup_pending.
-	if perr := s.parkCleanupPending(err.Error()); perr != nil {
-		return envelope.New(envelope.CodeCleanupPending, "%s (persist cleanup_pending: %v)", err.Error(), perr)
+	if err := cleanOrPark(s.bridge, s.cfg.StateDir, s.nowFn, func(ctx context.Context) error {
+		return verifyScreenEntry(ctx, s.bridge.RunCleanupShell, s.journal, s.cfg.TeardownTimeout, BuildStopServerCommand)
+	}, s.cfg.TeardownTimeout); err != nil {
+		return err
 	}
-	return err
-}
-
-func (s *Session) retireJournalOrPark() error {
-	if s.cfg.StateDir == "" {
-		return nil
-	}
-	rerr := store.RemoveScreenJournalEntry(s.cfg.StateDir, s.meta.Serial, s.meta.LeaseID, s.meta.Fence, s.scidHex)
-	if rerr == nil {
-		return nil
-	}
-	detail := "remove screen journal: " + rerr.Error()
-	if perr := s.parkCleanupPending(detail); perr != nil {
-		return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v (persist cleanup_pending: %v)", s.meta.Serial, rerr, perr)
-	}
-	return envelope.New(envelope.CodeCleanupPending, "remove screen journal for %s: %v", s.meta.Serial, rerr)
-}
-
-func (s *Session) parkCleanupPending(detail string) error {
-	var persistErr error
-	if s.cfg.StateDir != "" {
-		persistErr = store.WriteCleanupPending(s.cfg.StateDir, s.meta.Serial, detail, s.nowFn())
-	}
-	_ = s.bridge.MarkCleanupPending(detail)
-	return persistErr
+	return retireOrPark(s.bridge, s.cfg.StateDir, s.nowFn, s.journal)
 }
 
 // IsErrClosed reports whether err indicates a normal session/socket close.
