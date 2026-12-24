@@ -92,9 +92,9 @@ func TestScreenBrowserLaneHarness(t *testing.T) {
 		}
 		_ = os.Remove(cutFile)
 		cuts++
-		before := dev.InstanceCount()
+		before := pair.screen.Captures()
 		pair.wire.Cut.Store(!pair.wire.Cut.Load())
-		for end := time.Now().Add(20 * time.Second); time.Now().Before(end) && dev.InstanceCount() == before; {
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end) && pair.screen.Captures() == before; {
 			time.Sleep(10 * time.Millisecond)
 		}
 		emitLine("DS_HARNESS_CUT=", map[string]any{
