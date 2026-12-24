@@ -60,7 +60,8 @@ def lease(stages, arm="base", presses=8, skip=(), late_ms=0):
         b["colours"].append({"ts": ts, "rgb": colour})
         if changed:
             b["shown"].append({"t": int((out + stages["draw"]) * 1e6), "rgb": colour})
-    r = {"arm": arm, "browser": b, "host": host, "phone": phone, "path": "direct_lan", "idle_percent": [50.0, 60.0],
+    r = {"arm": arm, "browser": b, "host": host, "phone": phone, "path": "direct_lan", "lent": True, "browser_stays": True,
+         "transport": ["transport_id:5"] * 2, "idle_percent": [50.0, 60.0],
          "clock": [{"at": int((T0 - 2000) * 1e6), "offset_ns": OFFSET, "rtt_ns": 2_000_000},
                    {"at": int((T0 + 1450 * presses) * 1e6), "offset_ns": OFFSET + 90_000, "rtt_ns": 3_000_000}]}
     r["presses"], r["missed"] = run.split(r)
@@ -128,6 +129,33 @@ class Split(unittest.TestCase):
         self.assertEqual([m["n"] for m in run.split(r)[1]], [8, 9])
 
 
+    def test_a_late_touch_is_not_the_next_presss(self):
+        r = lease(FAST)
+        b, touches = r["browser"], [h for h in r["host"] if h["k"] == "touch"]
+        # The first touch comes 2 ms before the second press, with its picture right after.
+        late = int((b["down"][1] - b["down"][0] - 2 - FAST["input"]) * 1e6)
+        touches[0]["t"] += late
+        rows, missed = run.split(r)
+        self.assertEqual(([m["n"] for m in missed], len(rows)), ([0, 1], 6))
+        # It is none the more the second press's when that one's touch is lost.
+        r["host"].remove(touches[1])
+        r["phone"] = [l for l in r["phone"] if l.split()[1] != "2"]
+        self.assertEqual(sorted(m["n"] for m in run.split(r)[1])[:2], [0, 1])
+
+
+class Private(unittest.TestCase):
+    def test_a_log_does_not_go_into_a_repository(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(f"{d}/repo")
+            subprocess.run(["git", "init", "-q", f"{d}/repo"], check=True)
+            os.symlink(f"{d}/repo/raw", f"{d}/link")
+            os.symlink(f"{d}/repo", f"{d}/dir")
+            for path in "repo/raw", "repo/new/raw", "link", "dir/raw":
+                self.assertRaises(SystemExit, run.private, f"{d}/{path}")
+            run.private(f"{d}/raw")
+
+
 class Tap(unittest.TestCase):
     def test_touches_are_read_however_they_arrive(self):
         down, up = (b"\x02" + bytes([a]) + bytes(30) for a in (0, 1))
@@ -176,10 +204,16 @@ class Report(unittest.TestCase):
         self.assertEqual((v["kept"], v["gain_p99_ms"]), (False, 0))
 
     def test_a_candidate_that_breaks_leases_is_not_decided_by_the_rest(self):
-        bad = lease(FAST, "low-latency")
-        bad["fault"] = "page_error"
-        arms = {"base": [lease(FAST)], "low-latency": [lease({**FAST, "phone_encoder": 20.0}, "low-latency"), bad]}
-        self.assertRaises(SystemExit, report.candidates, arms)
+        fast = lease({**FAST, "phone_encoder": 20.0}, "low-latency")
+        for change, stops in (dict(browser={"error": "no picture within 30 s"}), True), (dict(browser_stays=False), False):
+            bad = lease(FAST, "low-latency")
+            bad.update(change)
+            bad["fault"] = run.fault(bad)
+            arms = {"base": [lease(FAST)], "low-latency": [fast, bad]}
+            if stops:
+                self.assertRaises(SystemExit, report.candidates, arms)
+            else:
+                self.assertTrue(report.candidates(arms)["candidates"][0]["kept"])
 
     def test_just_under_ten_is_not_ten(self):
         self.assertFalse(self.verdict("low-latency", phone_encoder=35.02)["kept"])
@@ -224,6 +258,15 @@ class Report(unittest.TestCase):
         self.assertIsNone(self.write(presses=40))
         self.assertIsNone(self.write(change=lambda a: a["low-latency"][0]["host"][0].update(codec_options="i-frame-interval:int=4")))
         self.assertIsNone(self.write(change=lambda a: a["after"][1]["browser"].pop("swipe_fps")))
+        for arm, options in ("low-latency", "low-latency:int=0"), ("after", "operating-rate:int=120"):
+            self.assertIsNone(self.write(change=lambda a: [r["host"][0].update(codec_options="i-frame-interval:int=4," + options) for r in a[arm]]))
+
+    def test_no_verdict_on_a_few_presses(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(f"{d}/c", "w") as out:
+                out.writelines(json.dumps(lease(FAST, a)) + "\n" for a in ("base", *report.CHANGES))
+            sys.argv = ["report.py", f"{d}/c"]
+            self.assertRaises(SystemExit, report.main)
 
     def test_percentiles(self):
         self.assertEqual(report.median([4, 1, 3, 2]), 2.5)
@@ -236,7 +279,9 @@ class Report(unittest.TestCase):
     def test_a_lease_is_judged_by_how_it_went(self):
         self.assertIsNone(lease({**FAST, "phone_encoder": 900.0})["fault"])
         for want, change in {
-            "not_lent": lambda r: (r.pop("browser"), r.update(error="refused by 10.0.0.1")),
+            "phone_left": lambda r: r.update(transport=["transport_id:5", "transport_id:13"]),
+            "not_lent": lambda r: (r.pop("browser"), r.update(lent=False, error="refused by 10.0.0.1")),
+            "browser_lost": lambda r: r.update(browser={"error": "x"}, browser_stays=False),
             "browser_failed": lambda r: r["browser"].update(error="after the swipe"),
             "page_error": lambda r: r["browser"].update(errors=["x"]),
             "capture_changed": lambda r: r["host"].append({"k": "size", "w": 456, "h": 1024}),

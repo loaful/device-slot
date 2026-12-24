@@ -19,7 +19,7 @@ RULES = [
     "whole log, and clocks that agree within 3 ms. It is never left out for its times. leases_left_out has the others, and "
     "another lease takes the place of each.",
     "A candidate that is to stay, or the after, must not have lost more leases to an error in the page or a changed capture "
-    "than what it is compared with. Otherwise nothing is written.",
+    "than what it is compared with, nor to a browser that failed, unless its process was seen to end. Otherwise nothing is written.",
     "Every press that the driver made in a lease that counts is counted. One whose picture did not come before the next press, "
     "or cannot be told from another, is in missed. In total_ms_p50 and total_ms_p99 it takes as long as the time to the next press.",
     "A median is the mean of the two middle values, and the 99th percentile is the value at rank ceil(0.99 n).",
@@ -34,13 +34,14 @@ RULES = [
 ]
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 CHANGES = {"worker-canvas": ("decode", "draw"), "low-latency": ("phone_encoder",), "operating-rate": ("phone_encoder",)}
-BLAME = ("page_error", "capture_changed")  # what a candidate itself can cause
+BLAME = ("page_error", "capture_changed", "browser_failed")  # what a candidate itself can cause
+OPTIONS = {"low-latency": "low-latency:int=1", "operating-rate": "operating-rate:int=120"}
 LEAST = 100
 OPTION = r"[a-z-]+:int=\d{1,5}"
 # Every string that the file may hold. Anything else stops the writing.
 CLOSED = [re.compile(p) for p in (
     r"\d{3,4}x\d{3,4}", rf"{OPTION}(,{OPTION})*", "insertable-stream-video|bitmap-canvas|worker-canvas", "direct_lan",
-    "not_lent|browser_failed|page_error|capture_changed|log_incomplete|clock_moved|not_direct", "|".join(STAGES), "|".join(CHANGES),
+    "phone_left|not_lent|browser_lost|browser_failed|page_error|capture_changed|log_incomplete|clock_moved|not_direct", "|".join(STAGES), "|".join(CHANGES),
 )]
 NOTES = {
     "device": lambda v: v == "Pixel 9", "android": lambda v: v in range(10, 30), "browser": lambda v: re.fullmatch(r"Chrome \d{3}", v),
@@ -155,22 +156,14 @@ def candidates(arms):
     return {"base": summary(base), "candidates": out, "base_against_itself_ms": alone}
 
 
-def check(c, before, after):
-    """Stops when an arm is not what its name says, or has too little."""
-    by = {x["id"]: x for x in c["candidates"]}
-    if set(by) != set(CHANGES):
-        raise SystemExit(f"not written: the candidates are {sorted(by)}")
-    for name, s in {"base": c["base"], "before": before, "after": after, **by}.items():
-        if s["presses"] < LEAST or len(s["picture"]) != 1 or s["picture"] != c["base"]["picture"] or len(s["codec_options"]) != 1:
-            raise SystemExit(f"not written: {name} has {s['presses']} presses, {s['picture']}, {s['codec_options']}")
-        if name == "after":
-            continue  # whatever was kept
-        extra = [o.split(":")[0] for o in s["codec_options"][0].split(",")[1:]]
-        if extra != ([name] if CHANGES.get(name) == ("phone_encoder",) else []) or (s["renderer"] == ["worker-canvas"]) != (name == "worker-canvas"):
-            raise SystemExit(f"not written: {name} ran with {extra} and {s['renderer']}")
-    for name, s in ("before", before), ("after", after):
-        if s.get("swipes") != s["leases"]:
-            raise SystemExit(f"not written: {name} has {s.get('swipes')} swipes in {s['leases']} leases")
+def check(name, s, changes=()):
+    """Stops when an arm is not what its name says, or has too little. `changes`: the candidates in it."""
+    if s["presses"] < LEAST:
+        raise SystemExit(f"undecided: {name} has {s['presses']} presses")
+    options = ",".join(["i-frame-interval:int=4"] + [OPTIONS[c] for c in OPTIONS if c in changes])
+    renderer = "worker-canvas" if "worker-canvas" in changes else "insertable-stream-video"
+    if (s["codec_options"], s["renderer"], s["picture"], s["paths"]) != ([options], [renderer], ["854x1920"], ["direct_lan"]):
+        raise SystemExit(f"undecided: {name} ran as {s['codec_options']} {s['renderer']} {s['picture']} {s['paths']}")
 
 
 def closed(value, at="file"):
@@ -185,18 +178,27 @@ def closed(value, at="file"):
 
 
 def main():
-    c = candidates(load(sys.argv[1]))
+    arms = load(sys.argv[1])
+    if set(arms) != {"base", *CHANGES}:
+        raise SystemExit(f"undecided: the arms are {sorted(arms)}")
+    for name, leases in arms.items():
+        check(name, summary(leases), [name])
+    c = candidates(arms)
     if len(sys.argv) == 2:
         for x in c["candidates"]:
             print(x["id"], "kept" if x["kept"] else "not kept", x["gain_p50_ms"], x["gain_p50_ms_95"], x["gain_p99_ms"], x["gain_p99_ms_95"],
-                  x["presses"], "presses", x["missed"], "missed", x["leases_left_out"], x["picture"], x["codec_options"])
+                  x["presses"], "presses", x["missed"], "missed", x["leases_left_out"])
         print("base", c["base"]["presses"], "presses", c["base"]["missed"], "missed", c["base"]["leases_left_out"], "against itself", c["base_against_itself_ms"])
         return
     final = load(sys.argv[2])
     if blamed(final["after"]) > blamed(final["before"]):
         raise SystemExit("undecided: after lost more leases than before to what it may cause itself")
     before, after = summary(final["before"]), summary(final["after"])
-    check(c, before, after)
+    check("before", before)
+    check("after", after, [x["id"] for x in c["candidates"] if x["kept"]])
+    for name, s in ("before", before), ("after", after):
+        if s.get("swipes") != s["leases"]:
+            raise SystemExit(f"not written: {name} has {s.get('swipes')} swipes in {s['leases']} leases")
     out = {"before": before, "after": after, "candidates": c["candidates"], "candidates_base": c["base"],
            "base_against_itself_ms": c["base_against_itself_ms"]}
     closed(out)

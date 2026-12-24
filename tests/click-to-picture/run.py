@@ -69,15 +69,26 @@ def clock():
     return {"at": time.time_ns(), **r}
 
 
+def browser_there():
+    try:
+        socket.create_connection(("127.0.0.1", int(os.environ["CDP_PORT"])), 5).close()
+        return True
+    except OSError:
+        return False
+
+
+def transport():
+    """adb's number for this connection of the phone: another one after a lease means that it left."""
+    return remote("adb devices -l | grep \"^$S \" | grep -o 'transport_id:[0-9]*'").strip()
+
+
 def browser():
     """The browser is there before a lease begins, or is started again."""
-    try:
-        socket.create_connection(("127.0.0.1", int(os.environ["CDP_PORT"])), 2).close()
+    if browser_there():
         return False
-    except OSError:
-        new = json.loads(subprocess.run(os.environ["C2P_BROWSER"], shell=True, capture_output=True, text=True, timeout=60).stdout)
-        os.environ.update(CDP_PORT=str(new["cdp_port"]), CHROME_PID=str(new["chrome_pid"]))
-        return True
+    new = json.loads(subprocess.run(os.environ["C2P_BROWSER"], shell=True, capture_output=True, text=True, timeout=60).stdout)
+    os.environ.update(CDP_PORT=str(new["cdp_port"]), CHROME_PID=str(new["chrome_pid"]))
+    return True
 
 
 def idle():
@@ -88,7 +99,7 @@ def idle():
 
 def lease(binary, options):
     """One lease: the browser's log, the Host's log and the phone's."""
-    out = {"browser_started_again": browser(), "idle_percent": idle(), "clock": [clock()]}
+    out = {"browser_started_again": browser(), "idle_percent": idle(), "clock": [clock()], "transport": [transport()], "lent": False}
     remote(f"adb -s $S logcat -c; adb -s $S shell am start -W -n dev.deviceslot.marker/.Marker >/dev/null; rm -f tap.log")
     # macOS lets the detached worker use the local network only while this ssh session is open.
     offer = subprocess.Popen(
@@ -117,6 +128,7 @@ def lease(binary, options):
             said.append(line)
             found = re.search(r'"screen_ui_url":"([^"]+)"', line)
             page = found and found.group(1)
+        out["lent"] = True
         r = subprocess.run(["node", f"{HERE}/press.mjs"], env={**os.environ, "URL": page}, capture_output=True, text=True, timeout=600)
         out["browser"] = json.loads(r.stdout or json.dumps({"error": r.stderr[-400:]}))
     except Exception as e:  # a lease that failed is part of the record
@@ -129,7 +141,9 @@ def lease(binary, options):
             out["path"] = path and path.group(1)
         offer.stdin.close()
         offer.wait(45)
+    out["browser_stays"] = browser_there()
     out["clock"].append(clock())
+    out["transport"].append(transport())
     out["host"] = [json.loads(l) for l in remote("cat tap.log").splitlines()]
     out["phone"] = remote("adb -s $S logcat -d -v raw -s C2P:I").splitlines()
     return out
@@ -178,8 +192,8 @@ def split_page(b, wanted=None):
         until = page(downs[n + 1]) if n + 1 < len(downs) else at + b["press_ms"]
         before = [c for t, c in shown if t < at]
         want = wanted[n] if wanted else ORDER[(ORDER.index(before[-1]) + 1) % 4] if before else None
-        ts = next((t for t in sorted(outs) if at < outs[t] < until and colours.get(t) == want), None)
-        seen = next((t for t, c in shown if at < t < until and c == want), None)
+        ts = next((t for t in sorted(outs) if want and at < outs[t] < until and colours.get(t) == want), None)
+        seen = next((t for t, c in shown if want and at < t < until and c == want), None)
         if ts is None or seen is None or ts not in came:
             missed.append({"n": n, "colour": want, "decoded": ts, "shown": seen})
             continue
@@ -189,6 +203,21 @@ def split_page(b, wanted=None):
     # A press that the driver made and the page never saw is missed as well.
     missed += [{"n": n, "colour": None, "decoded": None, "shown": None} for n in range(len(downs), b["asked"])]
     return rows, missed
+
+
+def owners(downs, touches, last_ms):
+    """The one touch of each press, or None where it cannot be told.
+
+    The clocks agree within a few milliseconds, so a touch is of the last press
+    that began up to 5 ms after it. A press with two touches has one of the
+    press before, and so may a press after one without any.
+    """
+    its = [[] for _ in downs]
+    for t in touches:
+        k = sum(d - 5 < t for d in downs) - 1
+        if k >= 0 and (k + 1 < len(downs) or t < downs[k] + last_ms):
+            its[k].append(t)
+    return [i[0] if len(i) == 1 and (k == 0 or its[k - 1]) else None for k, i in enumerate(its)]
 
 
 def split(r):
@@ -208,24 +237,20 @@ def split(r):
     # changes its colour with every press, whether or not a picture shows it.
     logged = [phone[k] for k in sorted(phone)]
     b = r["browser"]
+    owner = owners([d + b["clock"][0] for d in b["down"]], touches, b["press_ms"])
     marks, wanted = {}, None
     if len(logged) == len(touches) and all("event_us" in m for m in logged):
         marks = dict(zip(touches, logged))
-        downs = [d + b["clock"][0] for d in b["down"]] + [float("inf")]
-        of = [next((marks[t] for t in touches if d - 5 < t < e), None) for d, e in zip(downs, downs[1:])]
-        wanted = [m and ORDER[m["press"] % 4] for m in of]
+        wanted = [ORDER[marks[t]["press"] % 4] if t else None for t in owner]
     seen, missed = split_page(b, wanted)
     gone = {m["n"] for m in missed}
     rows = []
     for p in seen:
-        touch = next((t for t in touches if p["at"] - 5 < t < p["until"]), None)
+        touch = owner[p["n"]]
         m = marks.get(touch, {})
         # A picture can come after the next press, which then looks as if it
         # were its own: it was captured before that press reached the phone.
-        if p["pts"] < m["event_us"] if m else p["n"] - 1 in gone:
-            missed.append({"n": p["n"], "pts": p["pts"], "maybe_of_an_earlier_press": True})
-            continue
-        if touch is None or p["pts"] not in frames:
+        if touch is None or p["pts"] not in frames or (p["pts"] < m["event_us"] if m else p["n"] - 1 in gone):
             missed.append({"n": p["n"], "touch": touch, "pts": p["pts"]})
             continue
         host = frames[p["pts"]]
@@ -246,8 +271,13 @@ def fault(r):
     """
     b, host = r.get("browser", {}), r.get("host", [])
     clocks = [c["offset_ns"] for c in r["clock"]]
-    if r.get("error") and not b:
+    # What was seen to go away by itself: the phone from adb, and the browser's process.
+    if len(set(r["transport"])) != 1 or not r["transport"][0]:
+        return "phone_left"
+    if not r["lent"]:
         return "not_lent"
+    if not r["browser_stays"]:
+        return "browser_lost"
     if b.get("error") or any(not b.get(k) for k in ("down", "ws", "feed", "out", "colours", "shown", "clock")):
         return "browser_failed"
     if b.get("errors"):
@@ -272,11 +302,22 @@ def quiet():
     return False
 
 
+def private(path):
+    """Stops when what is written at `path` would be in a repository, or go where a link points."""
+    if os.path.islink(path):
+        raise SystemExit(f"{path} is a link")
+    d = os.path.realpath(path)
+    while not os.path.isdir(d):
+        d = os.path.dirname(d)
+    if subprocess.run(["git", "-C", d, "rev-parse"], capture_output=True).returncode == 0:
+        raise SystemExit("this names the devices and their addresses: it does not go into a repository")
+
+
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that the lease still ends below
     path, wanted = sys.argv[1], int(sys.argv[2])
-    if subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(path)), "rev-parse"], capture_output=True).returncode == 0:
-        raise SystemExit("OUT names the devices and their addresses: it does not go into a repository")
+    private(path)
+    private(LOCAL)
     arms = []
     for a in sys.argv[3:]:
         name, rest = a.split("=", 1)
@@ -307,7 +348,7 @@ def main():
                 if r["fault"] is None:
                     r["presses"], r["missed"] = split(r)
                     good[name] += 1
-                with open(path, "a") as f:
+                with open(path, "a", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
                     f.write(json.dumps(r) + "\n")
                 tot = sorted(p["total"] for p in r["presses"])
                 mid = {s: round(sorted(p[s] for p in r["presses"])[len(tot) // 2], 1) for s in STAGES} if tot else None
