@@ -32,6 +32,8 @@ type icePacketConn struct {
 	bufTarget  udpBufferSetter
 
 	aborted   atomic.Bool
+	over      chan struct{} // closed with aborted
+	detached  atomic.Bool
 	closeOnce sync.Once
 }
 
@@ -66,7 +68,16 @@ func newICEPacketConn(conn *ice.Conn, localAddr, remoteAddr *net.UDPAddr, bufTar
 		remoteAddr: remoteAddr,
 		remoteKey:  netip.AddrPortFrom(remIP, uint16(remoteAddr.Port)),
 		bufTarget:  bufTarget,
+		over:       make(chan struct{}),
 	}, nil
+}
+
+// noICE stands below a route that no ICE pair was found for.
+func noICE() *icePacketConn {
+	c := &icePacketConn{over: make(chan struct{})}
+	c.detached.Store(true)
+	c.closeOnce.Do(func() {})
+	return c
 }
 
 // Aborted reports whether the adapter was aborted due to a real endpoint change.
@@ -77,10 +88,18 @@ func (c *icePacketConn) Aborted() bool {
 // Abort immediately invalidates the adapter and closes the underlying ICE conn
 // (invoked if pion/ice ever changes the real selected endpoint or local socket).
 func (c *icePacketConn) Abort() {
-	if c.aborted.Swap(true) {
+	if c.detached.Load() || c.aborted.Swap(true) {
 		return
 	}
+	close(c.over)
 	_ = c.conn.Close()
+}
+
+// Detach ends ICE below a route that goes on without it.
+func (c *icePacketConn) Detach() {
+	if !c.detached.Swap(true) {
+		go func() { _ = c.Close() }()
+	}
 }
 
 func (c *icePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {

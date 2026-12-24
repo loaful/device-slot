@@ -110,7 +110,7 @@ func TestTheHostNamesItsOwnPath(t *testing.T) {
 	w := newWire(tunnel.PathDirectLAN)
 	p.add(t, w)
 	p.caller.mu.Lock()
-	p.caller.paths[route.Direct] = tunnel.PathDirectP2P
+	p.caller.routes[route.Direct] = newWire(tunnel.PathDirectP2P).ends[0]
 	p.caller.mu.Unlock()
 	p.connect(t)
 	if path := p.host.Path(); path != tunnel.PathDirectLAN {

@@ -105,12 +105,20 @@ func (r *memRoute) Send(b []byte) error {
 	return nil
 }
 
-func (r *memRoute) Read(b []byte) (int, error) {
+// It has one way, which neither end can leave.
+func (r *memRoute) Ask(b []byte) error                 { return r.Send(b) }
+func (r *memRoute) Answer(_ route.Way, b []byte) error { return r.Send(b) }
+func (r *memRoute) Settle(route.Way) bool              { return true }
+func (r *memRoute) Seek()                              {}
+func (r *memRoute) Rebind() bool                       { return false }
+func (r *memRoute) Adopt(lend.UDPRoute) bool           { return false }
+
+func (r *memRoute) Read(b []byte) (int, route.Way, error) {
 	select {
 	case p := <-r.in:
-		return copy(b, p), nil
+		return copy(b, p), nil, nil
 	case <-r.done:
-		return 0, net.ErrClosed
+		return 0, nil, net.ErrClosed
 	}
 }
 
