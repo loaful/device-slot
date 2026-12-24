@@ -200,8 +200,14 @@ func newPair(t *testing.T, mode lend.TransportMode, edit func(*Config)) pair {
 		}
 		tr := relayproto.NewRoomTransport(nil, nil)
 		t.Cleanup(tr.CloseIdleConnections)
-		if cfg.Room, err = roomroute.New(url, tr, cfg.Secret, caller); err != nil {
+		room, err := roomroute.New(url, tr, cfg.Secret, caller)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if late, ok := cfg.Room.(*lateRoom); ok {
+			late.Room = room
+		} else {
+			cfg.Room = room
 		}
 		c, err := New(cfg)
 		if err != nil {
