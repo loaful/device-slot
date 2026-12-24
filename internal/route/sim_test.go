@@ -147,7 +147,7 @@ func (l *simUDP) Answer(w Way, b []byte) error { return l.sendTo(w.(simWay).peer
 
 func (l *simUDP) Seek() { l.seeking = true }
 
-func (l *simUDP) Settle(w Way) {
+func (l *simUDP) Settle(w Way) bool {
 	l.seeking = false
 	if w, ok := w.(simWay); ok {
 		l.to = w.peer
@@ -155,6 +155,7 @@ func (l *simUDP) Settle(w Way) {
 			l.known = append(l.known, w.peer)
 		}
 	}
+	return true
 }
 
 // arrive hands the side a frame that came from address from.
@@ -964,6 +965,140 @@ func TestSelectorReturnsAtOnceFromAnEmptyRoom(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// hope leaves a route without a way on each side i that does not wait for ever,
+// as a round does that found nothing.
+func (s *sim) hope(wait [2]time.Duration) {
+	a, b := s.wire(Direct)
+	a.seeking, b.seeking = true, true
+	s.side[0].udp, s.side[1].udp = a, b
+	for i, l := range []*simUDP{a, b} {
+		s.at(wait[i], func() { s.side[i].sel.AddHope(Direct, l) })
+	}
+}
+
+// upgraded is how long after now direct serves both sides.
+func (s *sim) upgraded() time.Duration {
+	from := s.now
+	for s.side[0].sel.Status().Serving != Direct || s.side[1].sel.Status().Serving != Direct {
+		if s.now-from > 40*time.Second {
+			s.t.Fatalf("no upgrade\n%s", s.trace())
+		}
+		s.run(10 * ms)
+	}
+	return s.now - from
+}
+
+// onRelay starts a lease whose UDP is blocked.
+func onRelay(t *testing.T, seed int64, rtt time.Duration) *sim {
+	s := newSim(t, seed, Auto, rtt, 400*ms)
+	s.udpCut = [2]bool{true, true}
+	for _, e := range s.side {
+		e.sel.UseRoom()
+	}
+	s.command(time.Hour)
+	s.run(3 * time.Second)
+	return s
+}
+
+// A lease begins on the relay because UDP is blocked. The path between the
+// addresses both sides know opens later, at any point of the bursts: it serves
+// within a second and a half in the first fifteen, and within seventeen after
+// that. A hoped-for route carries nothing before it answers.
+func TestSelectorFindsAPathThatOpensLater(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		for n := range 8 {
+			t.Run(fmt.Sprintf("%v/%d", early, n), func(t *testing.T) {
+				t.Parallel()
+				for i := range 8 {
+					opensLater(t, early, n, i)
+				}
+			})
+		}
+	}
+}
+
+func opensLater(t *testing.T, early bool, n, i int) {
+	s := onRelay(t, int64(8*n+i), []time.Duration{2 * ms, 100 * ms}[i%2])
+	// The Host's round may be cut short some seconds after the Caller's.
+	apart := []time.Duration{0, 200 * ms, 2 * time.Second, 4 * time.Second}[i/2]
+	wait := [2]time.Duration{0, apart}
+	if n%2 == 1 {
+		wait = [2]time.Duration{apart, 0}
+	}
+	s.hope(wait)
+	open, most := apart+100*ms+time.Duration(n)*(14*time.Second-apart)/8, 1500*ms
+	if !early {
+		open, most = 32*time.Second+time.Duration(n)*2*time.Second+time.Duration(i)*250*ms, 17*time.Second
+	}
+	if n/2%2 == 1 {
+		// A side moves meanwhile. The other learns where to when it asks.
+		s.at(open/2, func() { s.move(n%2, 0, false) })
+	}
+	s.run(open)
+	for x, e := range s.side {
+		if st := e.sel.Status(); st.Serving != Relay || st.Reconnecting || !e.sel.Seeking(Direct) {
+			t.Fatalf("run %d: side %d %+v before the path opened\n%s", i, x, st, s.trace())
+		}
+	}
+	s.udpCut = [2]bool{}
+	if took := s.upgraded(); took > most {
+		t.Errorf("run %d: direct served %v after it opened, want %v\n%s", i, took, most, s.trace())
+	}
+}
+
+// A side whose peer kept nothing of a round goes on over the relay until a
+// round finds a route, which takes the place of what it hoped for.
+func TestAHopeOfOneSide(t *testing.T) {
+	for i := range 2 {
+		s := onRelay(t, 1, 2*ms)
+		wait := [2]time.Duration{time.Hour, time.Hour}
+		wait[i] = 0
+		s.hope(wait)
+		s.side[1-i].udp.gone = true
+		s.udpCut = [2]bool{}
+		s.run(40 * time.Second)
+		for x, e := range s.side {
+			if st := e.sel.Status(); st.Serving != Relay || st.Reconnecting || st.Switches != 0 {
+				t.Fatalf("side %d: %+v", x, st)
+			}
+		}
+		hoped := s.side[i].udp
+		s.direct(Direct)
+		if took := s.upgraded(); took > 1500*ms || !hoped.gone {
+			t.Fatalf("a route served after %v, the hope closed %v", took, hoped.gone)
+		}
+	}
+}
+
+// Beside a route there is, a hope is refused and closed. What the route itself
+// adopts is only looked for while the route is lost.
+func TestAHopeGivesWay(t *testing.T) {
+	s := newSim(t, 1, Auto, 2*ms, 400*ms)
+	s.direct(Direct)
+	s.run(time.Second)
+	for _, e := range s.side {
+		a, _ := s.wire(Direct)
+		if e.sel.AddHope(Direct, a) || !a.gone || e.udp.gone {
+			t.Fatal("a hope replaced a route that works")
+		}
+		if e.sel.Adopted(Direct, e.udp); e.sel.Seeking(Direct) {
+			t.Fatal("a route that serves was left")
+		}
+	}
+	s.udpCut = [2]bool{true, true}
+	s.command(time.Hour)
+	s.run(4 * time.Second)
+	for i, e := range s.side {
+		if e.sel.Adopted(Direct, e.udp); !e.sel.Seeking(Direct) || e.sel.Status().Serving != Relay {
+			t.Fatalf("side %d: a lost route is not looked for\n%s", i, s.trace())
+		}
+	}
+	s.udpCut = [2]bool{}
+	if took := s.upgraded(); took > 1500*ms {
+		t.Fatalf("back after %v", took)
 	}
 }
 

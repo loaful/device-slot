@@ -102,9 +102,10 @@ type UDPLink interface {
 	Ask(frame []byte) error
 	// Answer writes one ping on w, settled or not.
 	Answer(w Way, frame []byte) error
-	// Settle makes w the way of Send, and Seek leaves it with none. A link that
-	// can only ever have one way, over a TURN allocation, keeps it.
-	Settle(w Way)
+	// Settle makes w the way of Send, unless the link has given w up meanwhile,
+	// and Seek leaves it with none. A link that can only ever have one way, over
+	// a TURN allocation, keeps it.
+	Settle(w Way) bool
 	Seek()
 }
 
@@ -156,10 +157,10 @@ const (
 )
 
 const (
-	maxWays    = 8  // ways not settled that a side answers on
-	maxAnswers = 16 // and the answers it remembers for each
-
-	echoFor = time.Minute // after which a ping of the peer is echoed no more
+	maxWays    = 8               // ways not settled that a side answers on
+	maxAnswers = 16              // and the answers it remembers for each
+	lostFor    = 2 * time.Second // without an answer, a route that does not serve is looked for anew
+	echoFor    = time.Minute     // after which a ping of the peer is echoed no more
 )
 
 // Windows of QUIC in the room, whose TCP already does congestion control.

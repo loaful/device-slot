@@ -365,7 +365,7 @@ type FilteredNet struct {
 	maxSTUNSrflx      int
 	turnHost          string // normalized lowercase owner-only TURN/UDP host, empty when disabled
 	turnPort          int
-	frames            chan datagram // where its sockets put route frames
+	frames            atomic.Pointer[chan datagram] // where its sockets put route frames
 
 	mu                sync.Mutex
 	enumerated        bool
@@ -457,7 +457,7 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		parent = context.Background()
 	}
 	dnsCtx, cancelDNS := context.WithCancel(parent)
-	return &FilteredNet{
+	n := &FilteredNet{
 		baseNet:            cfg.BaseNet,
 		lookupIP:           cfg.LookupIP,
 		dnsCtx:             dnsCtx,
@@ -469,7 +469,6 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		maxSTUNSrflx:       maxSrflx,
 		turnHost:           turnHost,
 		turnPort:           cfg.TURNPort,
-		frames:             make(chan datagram, frameQueue),
 		allowedBind:        map[netip.Addr]bool{},
 		localPrefixes:      map[netip.Addr][]localPrefixEntry{},
 		peerEgress:         map[egressFlow]bool{},
@@ -482,6 +481,9 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		stunAdmittedConns:  map[*pinnedUDPConn]netip.Addr{},
 		turnServerAddrs:    map[netip.AddrPort]struct{}{},
 	}
+	frames := make(chan datagram, frameQueue)
+	n.frames.Store(&frames)
+	return n
 }
 
 func (n *FilteredNet) stunTimeout() time.Duration {
@@ -1912,7 +1914,7 @@ func (c *pinnedUDPConn) readLoop() {
 		}
 		to := c.forICE
 		if isRouteFrame(buf[:n]) {
-			to = c.owner.frames
+			to = *c.owner.frames.Load()
 		}
 		select {
 		case to <- datagram{c, from, bytes.Clone(buf[:n])}:

@@ -95,7 +95,7 @@ func (p *pipe) Send(b []byte) error {
 }
 func (p *pipe) Ask(b []byte) error           { return p.Send(b) }
 func (p *pipe) Answer(_ Way, b []byte) error { return p.Send(b) }
-func (p *pipe) Settle(Way)                   {}
+func (p *pipe) Settle(Way) bool              { return true }
 func (p *pipe) Seek()                        {}
 func (p *pipe) Close() error {
 	select {

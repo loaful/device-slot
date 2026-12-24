@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 func (c *Conn) FirstRound(ctx context.Context, r lend.RoundRequest) (*tunnel.PathAttribution, error) {
 	u, a, err := c.cfg.Round(ctx, r)
 	if err != nil {
+		if u != nil {
+			c.addHope(u)
+		}
 		return a, err
 	}
 	return a, c.AddRoute(u)
@@ -277,7 +281,8 @@ func (r *rounds) drive(k route.Kind) {
 		case <-r.kinds[k].kick:
 			timer = roundTimer{}
 		case now := <-tick:
-			if !timer.due(now, r.c.sel.Status().Serving > k) {
+			// One that answers now is about to serve.
+			if !timer.due(now, r.c.sel.Status().Serving > k && !r.c.sel.Answers(k)) {
 				continue
 			}
 		}
@@ -335,6 +340,12 @@ func (r *rounds) start(k route.Kind, id uint32) <-chan struct{} {
 		})
 		if err == nil {
 			_ = r.c.AddRoute(u)
+		} else if u != nil {
+			if errors.Is(err, context.Canceled) {
+				_ = u.Close() // the round after this one knows better
+			} else {
+				r.c.addHope(u)
+			}
 		}
 		r.mu.Lock()
 		s.over = true

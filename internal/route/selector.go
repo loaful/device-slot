@@ -191,7 +191,7 @@ func (s *Selector) AddUDP(k Kind, l UDPLink) error {
 	old := p.link
 	p.open(l, now)
 	p.srtt = 0
-	p.seeking, p.tried = false, nil
+	p.hope, p.seeking, p.tried = false, false, nil
 	p.leftForLoss = false
 	p.left, p.nextTry = now, now+askNew+askAgain
 	p.fresh = now
@@ -206,6 +206,51 @@ func (s *Selector) AddUDP(k Kind, l UDPLink) error {
 		_ = old.Close()
 	}
 	return nil
+}
+
+// AddHope installs a UDP route that both sides know the addresses of and have
+// not found to work, and reports whether it took it. Such a route is asked like
+// any better one and serves once it has answered for a while. It never takes
+// the place of another.
+func (s *Selector) AddHope(k Kind, l UDPLink) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := &s.probes[k]
+	if s.closed || k >= udpKinds || s.cfg.Mode == RelayOnly || p.link != nil {
+		_ = l.Close()
+		return false
+	}
+	now := s.cfg.Now()
+	p.open(l, now)
+	p.srtt = 0
+	p.hope = true
+	p.seek(now)
+	p.leftForLoss = false
+	p.left, p.nextTry = now, now+askNew+askAgain
+	s.step(now)
+	return true
+}
+
+// Answers reports whether UDP route k answers without fault, serving or not.
+func (s *Selector) Answers(k Kind) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.probes[k].clean != never
+}
+
+// Adopted reports that l can be found at more places. While its settled way
+// does not answer, it is looked for at all of them.
+func (s *Selector) Adopted(k Kind, l UDPLink) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := &s.probes[k]
+	now := s.cfg.Now()
+	if s.closed || p.link != l || p.seeking || s.choice == k || now-p.answer < lostFor {
+		return
+	}
+	p.seek(now)
+	l.Seek()
+	s.step(now)
 }
 
 // UDPClosed reports that l failed.
@@ -243,6 +288,7 @@ func (s *Selector) AddressChanged() {
 		if !p.slot.relay() {
 			p.join++
 			p.seek(now)
+			p.left, p.nextTry = now, now+askNew+askAgain
 			p.link.(UDPLink).Seek()
 		}
 	}
@@ -505,6 +551,8 @@ func (s *Selector) ask(now time.Duration) {
 			ask = ask || serving && s.open > 0
 		case p.slot.relay():
 			// idle, it asks nothing
+		case p.seeking:
+			ask = s.better(p, now) // for ever, but not all the time
 		default:
 			ask = ask || s.better(p, now)
 		}
@@ -739,7 +787,7 @@ func (s *Selector) assign(now time.Duration) {
 		v := viaNone
 		udp := viaNone
 		for k := Direct; k < udpKinds; k++ {
-			if s.probes[k].link != nil && (udp == viaNone || k == s.choice) {
+			if p := &s.probes[k]; p.link != nil && !p.hope && (udp == viaNone || k == s.choice) {
 				udp = int(k)
 			}
 		}
@@ -1234,13 +1282,15 @@ func (s *Selector) way(p *probe, w Way, st ping, now time.Duration) {
 	case !p.seeking && !anew:
 	case p.proves(w, st, now):
 		followed := !p.seeking
-		l := p.link.(UDPLink)
-		l.Settle(w)
+		if !p.link.(UDPLink).Settle(w) {
+			return
+		}
 		p.peerJoin = st.joins[p.slot]
-		p.seeking, p.tried = false, nil
-		p.srtt, p.loss = 0, lossMeter{} // of the way before
-		p.asking = false                // the count of silence starts over
-		p.kick = true                   // the peer waits for the proof
+		p.hope, p.seeking, p.tried = false, false, nil
+		p.srtt, p.loss = 0, lossMeter{}              // of the way before
+		p.asking = false                             // the count of silence starts over
+		p.kick = true                                // the peer waits for the proof
+		p.left, p.nextTry = now, now+askNew+askAgain // it is new, whoever asked
 		s.observe(now, "settled", p.slot, followed)
 		if s.cfg.Changed != nil {
 			s.cfg.Changed(s.last) // the route may be of another kind there

@@ -511,13 +511,14 @@ func TestChecksOf64PairsAreBounded(t *testing.T) {
 	sampled := make(chan struct{})
 	go func() {
 		defer close(sampled)
-		time.Sleep(2200 * time.Millisecond) // 8 checks of 200 ms are over
-		early = router.packetsTX.Load()
+		time.Sleep(1200 * time.Millisecond) // the round is under way
 		for i := range agents {
 			local, _ := agents[i].Load().GetLocalCandidates()
 			remote, _ := agents[i].Load().GetRemoteCandidates()
 			pairs[i] = len(local) * len(remote)
 		}
+		time.Sleep(time.Second) // 8 checks of 200 ms are over
+		early = router.packetsTX.Load()
 		time.Sleep(900 * time.Millisecond)
 		late = router.packetsTX.Load()
 	}()
