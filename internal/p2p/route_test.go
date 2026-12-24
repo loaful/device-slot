@@ -24,7 +24,7 @@ func TestRoundFindsAPinnedRoute(t *testing.T) {
 	exchange(t, c.r, h.r)
 	buf := make([]byte, 2048)
 	ended := make(chan error, 1)
-	go func() { _, err := h.r.Read(buf); ended <- err }()
+	go func() { _, _, err := h.r.Read(buf); ended <- err }()
 	begin := time.Now()
 	_, _ = h.r.Close(), c.r.Close()
 	if d := time.Since(begin); d > 20*time.Millisecond {

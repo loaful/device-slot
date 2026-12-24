@@ -66,7 +66,7 @@ type Dialing struct {
 // Event is one internal decision.
 type Event struct {
 	At   time.Duration
-	What string // "suspect", "moved", "dial", "dial_given_up", "opened", "serve", "room_left"
+	What string // "suspect", "moved", "settled", "dial", "dial_given_up", "opened", "serve", "room_left"
 	Slot string
 	Peer bool // suspect: learned from the peer, not from this side's own silence
 }
@@ -179,7 +179,7 @@ func (s *Selector) observe(now time.Duration, what string, on slot, peer bool) {
 
 // AddUDP installs a UDP route that both sides just established, in place of
 // the older one of its kind.
-func (s *Selector) AddUDP(k Kind, l Link) error {
+func (s *Selector) AddUDP(k Kind, l UDPLink) error {
 	s.mu.Lock()
 	if s.closed || k >= udpKinds || s.cfg.Mode == RelayOnly {
 		s.mu.Unlock()
@@ -191,6 +191,7 @@ func (s *Selector) AddUDP(k Kind, l Link) error {
 	old := p.link
 	p.open(l, now)
 	p.srtt = 0
+	p.seeking, p.tried = false, nil
 	p.leftForLoss = false
 	p.left, p.nextTry = now, now+askNew+askAgain
 	p.fresh = now
@@ -222,6 +223,7 @@ func (s *Selector) UDPClosed(k Kind, l Link) {
 
 // AddressChanged reports that this side's local addresses changed: whatever
 // it has may be dead, so it asks everywhere at once and dials the room beside.
+// Its UDP links have opened sockets on the new addresses before the call.
 func (s *Selector) AddressChanged() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -238,11 +240,25 @@ func (s *Selector) AddressChanged() {
 		p.fresh = now
 		p.asking = false // the count of silence starts over
 		p.kick = true
+		if !p.slot.relay() {
+			p.join++
+			p.seek(now)
+			p.link.(UDPLink).Seek()
+		}
 	}
 	for i := range s.lanes {
 		s.lanes[i].retryAt = never
 	}
 	s.step(now)
+}
+
+// Seeking reports whether the UDP route k has not been found again since this
+// side's addresses changed. A route that is not there is not sought.
+func (s *Selector) Seeking(k Kind) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := &s.probes[k]
+	return p.link != nil && p.seeking
 }
 
 // UseRoom makes the room a candidate for the first route.
@@ -527,7 +543,7 @@ func (s *Selector) judge(p *probe, now time.Duration) {
 		return
 	}
 	own, known := p.loss.share(now)
-	ok := p.asking && p.answered && p.answer >= p.since && p.moved == never && !p.silent(now) &&
+	ok := p.asking && p.answered && !p.seeking && p.answer >= p.since && p.moved == never && !p.silent(now) &&
 		max(own, p.peerLoss) < lossReturn && (known && p.peerLossSeen || !p.leftForLoss)
 	switch {
 	case !ok:
@@ -558,6 +574,21 @@ func (s *Selector) cleanUDP(now time.Duration, end Kind) (Kind, bool) {
 	return None, false
 }
 
+// fromAnEmptyRoom is the UDP route that answers at this moment while nothing
+// was ever heard on this side's room socket: the peer never came to the room,
+// so what is sent there is lost, and there is nothing to wait a clean second for.
+func (s *Selector) fromAnEmptyRoom(now time.Duration) (Kind, bool) {
+	if r := &s.probes[slotRelay]; r.link != nil && r.heard >= r.opened {
+		return None, false
+	}
+	for k := Direct; k < udpKinds; k++ {
+		if p := &s.probes[k]; p.clean != never && now-p.answer <= answersNow && !p.leftForLoss {
+			return k, true
+		}
+	}
+	return None, false
+}
+
 // decide moves the lease between routes.
 func (s *Selector) decide(now time.Duration) {
 	peerOnRelay := s.peerSeen && s.peer.serving == Relay && s.peer.seq >= s.seq
@@ -565,7 +596,11 @@ func (s *Selector) decide(now time.Duration) {
 	case None:
 		s.first(now)
 	case Relay:
-		if k, ok := s.cleanUDP(now, Relay); ok && (s.cfg.Caller || s.peer.serving == k) {
+		k, ok := s.cleanUDP(now, Relay)
+		if !ok {
+			k, ok = s.fromAnEmptyRoom(now)
+		}
+		if ok && (s.cfg.Caller || s.peer.serving == k) {
 			s.move(now, k, false)
 			break
 		}
@@ -642,7 +677,7 @@ func (s *Selector) decide(now time.Duration) {
 func (s *Selector) first(now time.Duration) {
 	pick := None
 	for k := Direct; k < udpKinds; k++ {
-		if s.probes[k].link != nil && pick == None {
+		if s.usable(k) && pick == None {
 			pick = k
 		}
 	}
@@ -663,7 +698,7 @@ func (s *Selector) usable(k Kind) bool {
 	if k == Relay {
 		return s.probes[slotRelay].link != nil && s.cfg.Mode != DirectOnly
 	}
-	return k < udpKinds && s.probes[k].link != nil
+	return k < udpKinds && s.probes[k].link != nil && !s.probes[k].seeking
 }
 
 // move makes k serve.
@@ -857,7 +892,7 @@ func (s *Selector) pings(now time.Duration) {
 			continue
 		}
 		p.kick = false
-		_ = p.link.Send(s.pingFrame(p, now))
+		_ = p.link.(UDPLink).Ask(s.pingFrame(p, now))
 	}
 	s.say = false
 }
@@ -932,7 +967,7 @@ func (s *Selector) SendSignal(msg []byte) bool {
 	sent := false
 	for i := range s.probes[:slotRelay+1] {
 		p := &s.probes[i]
-		if p.link == nil || p.silent(now) {
+		if p.link == nil || p.seeking || p.silent(now) {
 			continue
 		}
 		if p.slot.relay() {
@@ -1013,7 +1048,7 @@ func (s *Selector) second(c Class, now time.Duration) int {
 		return viaNone
 	}
 	for k := Direct; k < udpKinds; k++ {
-		if p := &s.probes[k]; p.link != nil && now-p.left < bothWaysFor {
+		if p := &s.probes[k]; s.usable(k) && now-p.left < bothWaysFor {
 			return int(k)
 		}
 	}
@@ -1106,18 +1141,19 @@ func (s *Selector) Flush(c Class, limit time.Duration) {
 	}
 }
 
-// Receive takes a frame that arrived on a UDP route and calls deliver for its
-// packets. A frame that does not prove itself is dropped.
-func (s *Selector) Receive(k Kind, l Link, frame []byte, deliver func(Class, []byte)) {
-	s.receive(slot(k), l, frame, deliver)
+// Receive takes a frame that arrived on way w of a UDP route and calls deliver
+// for its packets. A frame that does not prove itself is dropped. One that does
+// counts on whichever way it came; only way decides where the route goes.
+func (s *Selector) Receive(k Kind, l UDPLink, w Way, frame []byte, deliver func(Class, []byte)) {
+	s.receive(slot(k), l, w, frame, deliver)
 }
 
 // ReceiveRoom is Receive for a message from room socket l of c.
 func (s *Selector) ReceiveRoom(c Class, l Link, msg []byte, deliver func(Class, []byte)) {
-	s.receive(laneSlot(c), l, msg, deliver)
+	s.receive(laneSlot(c), l, nil, msg, deliver)
 }
 
-func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []byte)) {
+func (s *Selector) receive(x slot, l Link, w Way, frame []byte, deliver func(Class, []byte)) {
 	if len(frame) > maxMessage {
 		return
 	}
@@ -1156,7 +1192,7 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 			}
 		case typePing:
 			if st, err := parsePing(body); err == nil {
-				s.hear(p, st, now)
+				s.hear(p, w, st, now)
 			}
 		case typeSignal:
 			if msg, err := s.cfg.Keys.openSignal(x, h.counter, body); err == nil && s.cfg.Signal != nil {
@@ -1174,12 +1210,46 @@ func (s *Selector) receive(x slot, l Link, frame []byte, deliver func(Class, []b
 	}
 }
 
-// hear takes the peer's statement.
-func (s *Selector) hear(p *probe, st ping, now time.Duration) {
+// way judges a ping by where it came from. A UDP link follows the peer to
+// another way in one case only: the peer says that it came in anew, or this side
+// did, and the ping proves the way. Until then the peer gets one answer for a
+// ping, as long as that, and everything else goes on where it was.
+func (s *Selector) way(p *probe, w Way, st ping, now time.Duration) {
+	anew := int8(st.joins[p.slot]-p.peerJoin) > 0
+	switch {
+	case !p.seeking && w == nil:
+		p.peerJoin = st.joins[p.slot]
+	case !p.seeking && !anew:
+	case p.proves(w, st):
+		followed := !p.seeking
+		l := p.link.(UDPLink)
+		l.Settle(w)
+		p.peerJoin = st.joins[p.slot]
+		p.seeking, p.tried = false, nil
+		p.srtt, p.loss = 0, lossMeter{} // of the way before
+		p.asking = false                // the count of silence starts over
+		p.kick = true                   // the peer waits for the proof
+		s.observe(now, "settled", p.slot, followed)
+		if s.cfg.Changed != nil {
+			s.cfg.Changed(s.last) // the route may be of another kind there
+		}
+		if followed {
+			s.reset(p.slot)
+		}
+	case w != nil && p.mayAnswer(w, now):
+		_ = p.link.(UDPLink).Answer(w, s.pingFrame(p, now))
+	}
+}
+
+// hear takes the peer's statement, which came on way w.
+func (s *Selector) hear(p *probe, w Way, st ping, now time.Duration) {
 	if st.echo != 0 {
 		defer p.echoed(st.echo, st.hold, now) // after the peer's silence below
 	}
 	p.peerSent, p.peerSentAt = st.sent, now
+	if !p.slot.relay() {
+		s.way(p, w, st, now)
+	}
 	if s.peerSeen && int32(st.n-s.peer.n) <= 0 {
 		return // an older statement that took the slower route
 	}
@@ -1197,7 +1267,7 @@ func (s *Selector) hear(p *probe, st ping, now time.Duration) {
 				q.peerLoss = int(st.loss[i])
 			}
 		}
-		if st.joins[i] != q.peerJoin {
+		if q.slot.relay() && st.joins[i] != q.peerJoin {
 			q.peerJoin = st.joins[i]
 			s.reset(q.slot)
 		}

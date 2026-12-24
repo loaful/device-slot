@@ -110,7 +110,7 @@ type Conn struct {
 	mu         sync.Mutex
 	dataClosed bool
 	streams    map[*guarded]struct{}
-	paths      [2]tunnel.PathKind // of the direct and the TURN route
+	routes     [2]lend.UDPRoute // the last direct and the last TURN route
 	status     status
 	timing     lend.LeaseTiming
 	changed    chan struct{} // closed at the next change of status
@@ -241,7 +241,7 @@ func (c *Conn) notify() {
 			next := status{path: c.status.path, Status: st}
 			switch st.Serving {
 			case route.Direct, route.TURN:
-				next.path = c.paths[st.Serving]
+				next.path = c.routes[st.Serving].Path()
 			case route.Relay:
 				next.path = tunnel.PathRelay
 			}
@@ -337,7 +337,7 @@ func (c *Conn) AddRoute(r lend.UDPRoute) error {
 	}
 	kind := udpKind(path)
 	c.mu.Lock()
-	c.paths[kind] = path
+	c.routes[kind] = r
 	c.mu.Unlock()
 	if err := c.sel.AddUDP(kind, r); err != nil {
 		return err
@@ -345,13 +345,13 @@ func (c *Conn) AddRoute(r lend.UDPRoute) error {
 	go func() {
 		buf := make([]byte, 2048)
 		for {
-			n, err := r.Read(buf)
+			n, way, err := r.Read(buf)
 			if err != nil {
 				c.sel.UDPClosed(kind, r)
 				_ = r.Close()
 				return
 			}
-			c.sel.Receive(kind, r, buf[:n], c.deliverUDP)
+			c.sel.Receive(kind, r, way, buf[:n], c.deliverUDP)
 		}
 	}()
 	return nil

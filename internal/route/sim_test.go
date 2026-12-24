@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 	"time"
 )
@@ -32,6 +33,7 @@ type sim struct {
 	seat            [2][Classes]*simSock
 	dials, sends    int
 	udpCalls        int
+	addrs           int // given out so far
 	doneCmds        int
 }
 
@@ -81,8 +83,7 @@ func TestSelectorFollowsAChoiceThatComesEarly(t *testing.T) {
 	s.direct(TURN)
 	s.run(2 * time.Second)
 	caller, host := s.side[0], s.side[1]
-	a, b := &simUDP{from: caller, kind: Direct}, &simUDP{from: host, kind: Direct}
-	a.peer, b.peer = b, a
+	a, b := s.wire(Direct)
 	_ = caller.sel.AddUDP(Direct, a)
 	caller.sel.mu.Lock()
 	caller.sel.move(caller.sel.cfg.Now(), Direct, false)
@@ -103,16 +104,92 @@ func (s *sim) at(d time.Duration, do func()) {
 	heap.Push(&s.q, event{s.now + d, s.n, do})
 }
 
-// simUDP is one side's end of the UDP path.
+// simUDP is one side's end of the UDP path. It has one address at a time, or
+// none (0), and knows the peer's by what the lease told it.
 type simUDP struct {
 	from *simSide
 	peer *simUDP
 	kind Kind
 	gone bool
+
+	addr    int
+	to      int // the peer's address that is settled
+	seeking bool
+	known   []int
+	spy     func(from, to int, b []byte) // sees every frame this end sends
 }
 
+type simWay struct {
+	peer  int
+	known bool
+}
+
+func (w simWay) Known() bool { return w.known }
+
 func (l *simUDP) Send(b []byte) error {
-	s := l.from.s
+	if l.seeking {
+		return nil
+	}
+	return l.sendTo(l.to, b)
+}
+
+func (l *simUDP) Ask(b []byte) error {
+	if !l.seeking {
+		return l.sendTo(l.to, b)
+	}
+	for _, a := range l.known {
+		_ = l.sendTo(a, b)
+	}
+	return nil
+}
+
+func (l *simUDP) Answer(w Way, b []byte) error { return l.sendTo(w.(simWay).peer, b) }
+
+func (l *simUDP) Seek() { l.seeking = true }
+
+func (l *simUDP) Settle(w Way) {
+	l.seeking = false
+	if w, ok := w.(simWay); ok {
+		l.to = w.peer
+		if !slices.Contains(l.known, w.peer) {
+			l.known = append(l.known, w.peer)
+		}
+	}
+}
+
+// arrive hands the side a frame that came from address from.
+func (l *simUDP) arrive(from int, b []byte) {
+	var w Way
+	if l.seeking || from != l.to {
+		w = simWay{from, slices.Contains(l.known, from)}
+	}
+	l.from.sel.Receive(l.kind, l, w, b, l.from.deliver)
+}
+
+// move gives side i a new address, or none; it notices after a while.
+func (s *sim) move(i int, notice time.Duration, none bool) {
+	l := s.side[i].udp
+	s.addrs++
+	l.addr = s.addrs
+	if none {
+		l.addr = 0
+	}
+	addr := l.addr
+	s.at(notice, func() {
+		if l.addr == addr {
+			l.from.sel.AddressChanged()
+		}
+	})
+}
+
+func (l *simUDP) sendTo(dst int, b []byte) error {
+	s, src := l.from.s, l.addr
+	if src == 0 {
+		return nil
+	}
+	if l.spy != nil {
+		l.spy(src, dst, b)
+	}
 	s.udpCalls++
 	if l.gone || s.udpCut[l.from.i] || s.rnd.Float64() < s.loss {
 		return nil
@@ -122,8 +199,8 @@ func (l *simUDP) Send(b []byte) error {
 	arrive = func() {
 		if to := l.peer.from; s.now < to.awake {
 			s.at(to.awake-s.now+ms, arrive) // the socket keeps it; the clock wakes first
-		} else if !l.peer.gone {
-			to.sel.Receive(l.kind, l.peer, b, to.deliver)
+		} else if !l.peer.gone && l.peer.addr == dst {
+			l.peer.arrive(src, b)
 		}
 	}
 	s.at(s.udpRTT/2, arrive)
@@ -253,9 +330,17 @@ func (e *simSide) dial(c Class, n uint64) Dialing {
 	return Dialing{Cancel: func() { cancelled = true }, Asked: func() bool { return asked }}
 }
 
-func (s *sim) direct(k Kind) {
-	a, b := &simUDP{from: s.side[0], kind: k}, &simUDP{from: s.side[1], kind: k}
+func (s *sim) wire(k Kind) (a, b *simUDP) {
+	a, b = &simUDP{from: s.side[0], kind: k, addr: s.addrs + 1}, &simUDP{from: s.side[1], kind: k, addr: s.addrs + 2}
+	s.addrs += 2
 	a.peer, b.peer = b, a
+	a.to, b.to = b.addr, a.addr
+	a.known, b.known = []int{a.to}, []int{b.to}
+	return a, b
+}
+
+func (s *sim) direct(k Kind) {
+	a, b := s.wire(k)
 	s.side[0].udp, s.side[1].udp = a, b
 	_ = s.side[0].sel.AddUDP(k, a)
 	_ = s.side[1].sel.AddUDP(k, b)
@@ -772,6 +857,180 @@ func TestSelectorAfterAnAddressChange(t *testing.T) {
 		for i, e := range s.side {
 			if st := e.sel.Status(); st.Serving != Direct {
 				t.Fatalf("side %d serves %v after a new path opened\n%s", i, st.Serving, s.trace())
+			}
+		}
+	}
+}
+
+// A side that moves while UDP passes is back within two round trips of its
+// notice, and no room socket opens, whichever side it is and whatever goes on.
+func TestSelectorFollowsAPeerThatMoved(t *testing.T) {
+	for seed := range int64(20) {
+		for side := range 2 {
+			for _, rtt := range []time.Duration{2 * ms, 100 * ms, 400 * ms} {
+				for _, idle := range []bool{false, true} {
+					s := newSim(t, seed, Auto, rtt, 400*ms)
+					s.direct(Direct)
+					if !idle {
+						s.command(time.Hour)
+					}
+					s.run(3 * time.Second)
+					before := [2]int{s.side[0].reset[Interactive], s.side[1].reset[Interactive]}
+					moved := s.now
+					s.move(side, 100*ms, false)
+					s.run(100*ms + 2*rtt + 5*ms)
+					for i, e := range s.side {
+						if ev, ok := e.first("settled", moved); !ok || ev.Peer != (i != side) {
+							t.Fatalf("seed %d, side %d moved, %v: side %d did not follow within %v\n%s", seed, side, rtt, i, s.now-moved, s.trace())
+						}
+						if e.udp.to != e.udp.peer.addr {
+							t.Fatalf("side %d sends to %d, the peer is at %d", i, e.udp.to, e.udp.peer.addr)
+						}
+					}
+					s.run(4 * time.Second)
+					for i, e := range s.side {
+						if st := e.sel.Status(); st.Serving != Direct || st.Epoch != 1 || st.Reconnecting || e.count("suspect")+e.count("opened")-1 != 0 {
+							t.Fatalf("seed %d, side %d moved, %v, idle %v: side %d %+v\n%s", seed, side, rtt, idle, i, st, s.trace())
+						}
+						if got := e.reset[Interactive] - before[i]; got != 1 {
+							t.Errorf("side %d started its connections over %d times, want once\n%s", i, got, s.trace())
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// After four seconds without an address the side that stayed waits alone in
+// the room, where nobody comes: it goes back as soon as direct answers.
+func TestSelectorReturnsAtOnceFromAnEmptyRoom(t *testing.T) {
+	for seed := range int64(20) {
+		for side := range 2 {
+			s := newSim(t, seed, Auto, 8*ms, 400*ms)
+			s.direct(Direct)
+			s.command(time.Hour)
+			s.run(3 * time.Second)
+			s.roomCut[side] = true
+			s.move(side, 100*ms, true)
+			s.run(4 * time.Second)
+			if st := s.side[1-side].sel.Status(); st.Serving != Relay {
+				t.Fatalf("the side that stayed serves %v\n%s", st.Serving, s.trace())
+			}
+			s.roomCut[side] = false
+			back := s.now
+			s.move(side, 100*ms, false)
+			s.run(200 * ms)
+			for i, e := range s.side {
+				if st := e.sel.Status(); st.Serving != Direct || st.Reconnecting {
+					t.Fatalf("seed %d, side %d was away: side %d %+v after %v\n%s", seed, side, i, st, s.now-back, s.trace())
+				}
+			}
+		}
+	}
+}
+
+// attack is what somebody who sees the frames of a lease, and does not hold its
+// key, sends from address evil.
+const evil = -1
+
+// Nothing but a peer's own word and presence moves a route, and nobody gets
+// more bytes out of a side than went in.
+func TestNobodyElseMovesARoute(t *testing.T) {
+	type world struct {
+		s        *sim
+		victim   *simUDP
+		peer     *simUDP
+		captured [][]byte // the peer's pings since it moved, none delivered
+	}
+	for _, tc := range []struct {
+		name  string
+		moves bool // the peer moves, and its frames reach only the attacker
+		send  func(w *world) [][]byte
+	}{
+		{"noise", false, func(w *world) [][]byte {
+			b := make([]byte, headerBytes+pingBytes)
+			w.s.rnd.Read(b)
+			b[0] = frameBase | typePing<<4 | flagAsk
+			return [][]byte{b}
+		}},
+		{"a forged ping", true, func(w *world) (out [][]byte) {
+			for _, b := range w.captured {
+				b = slices.Clone(b)
+				b[2]++ // a counter of its own
+				out = append(out, b)
+			}
+			return out
+		}},
+		{"another lease's ping", false, func(w *world) [][]byte {
+			o := newSim(w.s.t, 77, Auto, 2*ms, 400*ms)
+			o.direct(Direct)
+			var out [][]byte
+			from := o.side[1-w.victim.from.i].udp
+			from.spy = func(_, _ int, b []byte) { out = append(out, slices.Clone(b)) }
+			o.move(from.from.i, 0, false)
+			o.run(200 * ms)
+			return out
+		}},
+		{"copies of delivered pings", false, func(w *world) (out [][]byte) {
+			w.peer.spy = func(_, _ int, b []byte) { out = append(out, slices.Clone(b)) }
+			w.s.run(300 * ms)
+			w.peer.spy = nil
+			return out
+		}},
+		{"copies that come first", false, func(w *world) (out [][]byte) {
+			w.peer.spy = func(_, _ int, b []byte) { out = append(out, slices.Clone(b)) }
+			w.s.udpCut[w.peer.from.i] = true
+			w.s.run(200 * ms)
+			w.s.udpCut[w.peer.from.i] = false
+			w.peer.spy = nil
+			return out
+		}},
+		{"the pings of a move, held back", true, func(w *world) [][]byte { return w.captured }},
+	} {
+		for side := range 2 {
+			s := newSim(t, int64(side), Auto, 2*ms, 400*ms)
+			s.direct(Direct)
+			s.command(time.Hour)
+			s.run(2 * time.Second)
+			w := &world{s: s, victim: s.side[side].udp, peer: s.side[1-side].udp}
+			if tc.moves {
+				w.peer.spy = func(_, _ int, b []byte) { w.captured = append(w.captured, slices.Clone(b)) }
+				s.udpCut[1-side] = true
+				s.move(1-side, 0, false)
+				s.run(200 * ms)
+				w.peer.spy = nil
+			}
+			in, out := 0, 0
+			w.victim.spy = func(_, to int, b []byte) {
+				if to == evil {
+					out += len(b)
+				}
+			}
+			at, settled := w.victim.to, w.victim.from.count("settled")
+			frames := tc.send(w)
+			if len(frames) == 0 {
+				t.Fatalf("%s: nothing to send", tc.name)
+			}
+			for range 2 {
+				for _, b := range frames {
+					in += len(b)
+					w.victim.arrive(evil, b)
+					s.run(ms)
+				}
+			}
+			s.run(100 * ms)
+			if w.victim.to != at || w.victim.from.count("settled") != settled {
+				t.Errorf("%s: side %d follows\n%s", tc.name, side, s.trace())
+			}
+			if out > in || out > 0 && !tc.moves {
+				t.Errorf("%s: %d bytes out for %d in", tc.name, out, in)
+			}
+			// The peer itself is still found.
+			s.udpCut = [2]bool{}
+			s.run(3 * time.Second)
+			if w.victim.to != w.peer.addr || w.victim.from.sel.Status().Serving != Direct {
+				t.Errorf("%s: side %d lost its peer\n%s", tc.name, side, s.trace())
 			}
 		}
 	}

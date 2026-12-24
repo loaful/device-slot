@@ -84,6 +84,30 @@ type Link interface {
 	Close() error
 }
 
+// Way is one way a UDP link may reach the peer: a socket of this side and an
+// address of the peer. The Selector only compares ways; nil is the settled one.
+type Way interface {
+	// Known says that the peer's address came from the peer itself, through its
+	// candidates or an earlier way. Of any other, only a frame says that the peer
+	// is there, and a frame can be copied.
+	Known() bool
+}
+
+// UDPLink is a UDP route. It has one settled way, which Send uses, or none
+// after this side's addresses changed: then Send drops what it is given.
+type UDPLink interface {
+	Link
+	// Ask writes a ping on the settled way or, without one, on every way to an
+	// address of the peer that this side knows.
+	Ask(frame []byte) error
+	// Answer writes one ping on w, settled or not.
+	Answer(w Way, frame []byte) error
+	// Settle makes w the way of Send, and Seek leaves it with none. A link that
+	// can only ever have one way, over a TURN allocation, keeps it.
+	Settle(w Way)
+	Seek()
+}
+
 // Mode restricts the routes of a lease.
 type Mode uint8
 
@@ -126,6 +150,14 @@ const (
 	answersNow    = 75 * time.Millisecond   // since its last answer: an asked route works at this moment
 	noAck         = 300                     // bytes: a longer packet is no mere acknowledgement, so one is owed for it
 	nudges        = 3                       // resets for that, until the connection hears something
+	seekFast      = time.Second             // how long a side that moved asks at the full rate
+	pingSeek      = 200 * time.Millisecond  // between pings on every way after that
+	answerApart   = 100 * time.Millisecond  // between two answers on a way that is not settled
+)
+
+const (
+	maxWays    = 8  // ways not settled that a side answers on
+	maxAnswers = 16 // and the answers it remembers for each
 )
 
 // Windows of QUIC in the room, whose TCP already does congestion control.

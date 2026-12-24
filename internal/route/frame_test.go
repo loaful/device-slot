@@ -93,6 +93,10 @@ func (p *pipe) Send(b []byte) error {
 	p.frames = append(p.frames, bytes.Clone(b))
 	return nil
 }
+func (p *pipe) Ask(b []byte) error           { return p.Send(b) }
+func (p *pipe) Answer(_ Way, b []byte) error { return p.Send(b) }
+func (p *pipe) Settle(Way)                   {}
+func (p *pipe) Seek()                        {}
 func (p *pipe) Close() error {
 	select {
 	case <-p.closed:
@@ -116,10 +120,10 @@ func TestReplayedFramesProveNothing(t *testing.T) {
 		t.Fatal("a new route sent nothing")
 	}
 	old := la.frames[0]
-	b.Receive(Direct, lb, old, nil)
+	b.Receive(Direct, lb, nil, old, nil)
 	heard := b.probes[Direct].heard
 	now += time.Minute
-	b.Receive(Direct, lb, old, nil)
+	b.Receive(Direct, lb, nil, old, nil)
 	if b.probes[Direct].heard != heard {
 		t.Error("a replayed ping counted as hearing the peer")
 	}
@@ -253,11 +257,11 @@ func TestSpoiledPacketsAreNeitherDeliveredNorHeard(t *testing.T) {
 	got := 0
 	take := func(Class, []byte) { got++ }
 	for name, bad := range map[string][]byte{"emptied": good[:headerBytes], "cut": good[:len(good)-1], "changed": flipped, "replaced": forged} {
-		if b.Receive(Direct, lb, bad, take); got != 0 || b.probes[Direct].rx != before {
+		if b.Receive(Direct, lb, nil, bad, take); got != 0 || b.probes[Direct].rx != before {
 			t.Fatalf("%s: delivered %d packets, counter %d -> %d", name, got, before, b.probes[Direct].rx)
 		}
 	}
-	if b.Receive(Direct, lb, good, take); got != 1 || b.probes[Direct].rx == before {
+	if b.Receive(Direct, lb, nil, good, take); got != 1 || b.probes[Direct].rx == before {
 		t.Fatalf("the frame itself: delivered %d packets", got)
 	}
 }
@@ -282,7 +286,7 @@ func TestCopiesAreNeitherDeliveredNorHideLoss(t *testing.T) {
 			return f
 		}
 		got := 0
-		take := func(n uint64) { b.receive(x, l, frame(n), func(Class, []byte) { got++ }) }
+		take := func(n uint64) { b.receive(x, l, nil, frame(n), func(Class, []byte) { got++ }) }
 		for n := uint64(5); n <= 200; n += 5 {
 			now += 250 * time.Millisecond
 			take(n)
@@ -356,7 +360,7 @@ func TestABrokerAloneIsNotHeard(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Open(1)
-	a.Receive(Direct, la, lb.frames[0], nil)
+	a.Receive(Direct, la, nil, lb.frames[0], nil)
 	last := now
 	opened := 0
 	for now < last+130*time.Second {

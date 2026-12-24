@@ -597,12 +597,18 @@ type RoundRequest struct {
 // RoundFunc runs one ICE round until ctx ends.
 type RoundFunc func(ctx context.Context, r RoundRequest) (UDPRoute, *tunnel.PathAttribution, error)
 
-// UDPRoute is one UDP route between the two sides of a lease, pinned to its
-// sockets. It carries opaque frames.
+// UDPRoute is one UDP route between the two sides of a lease, on sockets of its
+// own. It carries opaque frames.
 type UDPRoute interface {
-	route.Link
+	route.UDPLink
+	// Path is the kind of route this is now: another way may be another kind.
 	Path() tunnel.PathKind
-	Read([]byte) (int, error)
+	// Read returns the next frame and the way it came on, nil for the settled
+	// one.
+	Read([]byte) (int, route.Way, error)
+	// Rebind moves the sockets to the addresses this side has now, and says
+	// whether the peer may be found again over them.
+	Rebind() bool
 }
 
 // DirectProvider finds UDP routes after Accept. Implemented exclusively by
