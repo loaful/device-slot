@@ -109,25 +109,31 @@ type MJPEGSettings struct {
 	ScalingFactor int `json:"mjpegScalingFactor"`
 }
 
-// PresetForPath returns the spec §6 MJPEG preset for the negotiated carrier
-// path. TURN shares the relay tier because tunnel.UsesRelayEncoderCap covers
-// turn_udp. Unknown paths fail conservative to the relay preset.
+// MaxFramerate is the highest rate WebDriverAgent takes (FBMjpegServer.m). It
+// takes one screenshot after the other, so at this rate the device's own
+// screenshots are the limit.
+const MaxFramerate = 60
+
+// PresetForPath returns the MJPEG preset for the negotiated path. A direct way
+// asks for every picture the device can take. TURN shares the relay's tier, and
+// so does an unknown path. WebDriverAgent does not go below quality 90 when it
+// scales, so the screen session encodes a moving picture again at Quality
+// where bytes are short: everywhere but on the local network.
 func PresetForPath(path tunnel.PathKind) MJPEGSettings {
 	switch path {
 	case tunnel.PathDirectLAN:
-		return MJPEGSettings{Framerate: 30, Quality: 60, ScalingFactor: 50}
+		return MJPEGSettings{Framerate: MaxFramerate, Quality: 60, ScalingFactor: 50}
 	case tunnel.PathDirectP2P:
-		return MJPEGSettings{Framerate: 20, Quality: 45, ScalingFactor: 50}
+		return MJPEGSettings{Framerate: MaxFramerate, Quality: 45, ScalingFactor: 50}
 	default:
-		// turn_udp, relay, or unknown -> conservative relay tier (target <= 12 KiB/frame)
-		return MJPEGSettings{Framerate: 8, Quality: 30, ScalingFactor: 33}
+		return MJPEGSettings{Framerate: 20, Quality: 30, ScalingFactor: 33}
 	}
 }
 
 // Validate checks bounds on MJPEGSettings before building a request.
 func (s MJPEGSettings) Validate() error {
-	if s.Framerate < 1 || s.Framerate > 60 {
-		return envelope.New(envelope.CodeInvalidInput, "mjpegServerFramerate %d outside [1, 60]", s.Framerate)
+	if s.Framerate < 1 || s.Framerate > MaxFramerate {
+		return envelope.New(envelope.CodeInvalidInput, "mjpegServerFramerate %d outside [1, %d]", s.Framerate, MaxFramerate)
 	}
 	if s.Quality < 1 || s.Quality > 100 {
 		return envelope.New(envelope.CodeInvalidInput, "mjpegServerScreenshotQuality %d outside [1, 100]", s.Quality)

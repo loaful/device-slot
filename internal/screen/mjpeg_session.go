@@ -84,6 +84,7 @@ type MJPEGSubscriber struct {
 	closed       bool
 	pendingHello *HelloMessage
 	pendingFrame *mjpegCapturedFrame // depth 1: newer frame overwrites unsent frame
+	pendingStill bool                // pendingFrame repeats the last one: the screen is still
 	pendingEnd   *EndMessage
 	lastSentData []byte
 	hasSent      bool
@@ -94,15 +95,17 @@ type MJPEGSubscriber struct {
 	notify       chan struct{}
 }
 
-func (sub *MJPEGSubscriber) popLocked() (MJPEGEvent, bool) {
+// popLocked takes the next event. recompress says that its picture moves, on a
+// way that wants it smaller.
+func (sub *MJPEGSubscriber) popLocked() (ev MJPEGEvent, recompress, ok bool) {
 	if sub.pendingHello != nil {
 		h := sub.pendingHello
 		sub.pendingHello = nil
-		return MJPEGEvent{Hello: h}, true
+		return MJPEGEvent{Hello: h}, false, true
 	}
 	if sub.pendingFrame != nil {
 		if !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
-			return MJPEGEvent{}, false
+			return MJPEGEvent{}, false, false
 		}
 		f := sub.pendingFrame
 		sub.pendingFrame = nil
@@ -133,25 +136,29 @@ func (sub *MJPEGSubscriber) popLocked() (MJPEGEvent, bool) {
 			// Shot completes right after its single JPEG frame.
 			sub.pendingEnd = &EndMessage{Code: "ok"}
 		}
-		return MJPEGEvent{Video: &vf}, true
+		return MJPEGEvent{Video: &vf}, !sub.shotOnly && !sub.pendingStill, true
 	}
 	if sub.pendingEnd != nil {
 		e := sub.pendingEnd
 		sub.pendingEnd = nil
 		sub.lastSentData = nil
 		sub.closed = true
-		return MJPEGEvent{End: e}, true
+		return MJPEGEvent{End: e}, false, true
 	}
-	return MJPEGEvent{}, false
+	return MJPEGEvent{}, false, false
 }
 
 // NextEvent pops the next event for this subscriber, respecting credit pacing
 // for live video frames (depth-1 mailbox overwrites while waiting for credit).
+// Only a picture that is about to be sent is encoded again.
 func (sub *MJPEGSubscriber) NextEvent(ctx context.Context) (MJPEGEvent, bool) {
 	for {
 		sub.mu.Lock()
-		if ev, ok := sub.popLocked(); ok {
+		if ev, recompress, ok := sub.popLocked(); ok {
 			sub.mu.Unlock()
+			if q := sub.session.quality.Load(); recompress && q > 0 {
+				ev.Video.AnnexB = recompressJPEG(ev.Video.AnnexB, int(q))
+			}
 			return ev, true
 		}
 		if sub.closed {
@@ -232,6 +239,7 @@ type MJPEGSession struct {
 	clientLastID   map[uint64]uint64
 	clientWinScale uint32
 
+	quality           atomic.Int32 // that a moving picture is sent at, 0: as it came
 	closedFlag        atomic.Bool
 	nextSeq           atomic.Uint64
 	mailboxOverwrites atomic.Uint64
@@ -357,7 +365,15 @@ func (s *MJPEGSession) helloFor(epoch, w, h, initCredits uint32) HelloMessage {
 // POST /session/{sid}/appium/settings (called on every carrier Commit).
 func (s *MJPEGSession) ApplyPathPreset(ctx context.Context, path tunnel.PathKind) error {
 	preset := wda.PresetForPath(path)
-	return s.cfg.Source.ApplyMJPEGSettings(ctx, s.cfg.SessionID, preset)
+	if err := s.cfg.Source.ApplyMJPEGSettings(ctx, s.cfg.SessionID, preset); err != nil {
+		return err
+	}
+	quality := preset.Quality
+	if path == tunnel.PathDirectLAN {
+		quality = 0 // the way has room, and encoding again takes time
+	}
+	s.quality.Store(int32(quality))
+	return nil
 }
 
 // Close ends the MJPEG session, notifies subscribers, closes the input queue,
@@ -626,12 +642,13 @@ func (s *MJPEGSession) deliverToSubscriber(sub *MJPEGSubscriber, f *mjpegCapture
 		sub.keepalives++
 		s.keepalivesSent.Add(1)
 	}
+	still := isKeepaliveTick || newHello == nil && sub.hasSent && bytes.Equal(f.data, sub.lastSentData)
 	if sub.pendingFrame != nil {
 		// Depth-1 mailbox overwrite (spec §6, row M2).
 		sub.overwrites++
 		s.mailboxOverwrites.Add(1)
 	}
-	sub.pendingFrame = f
+	sub.pendingFrame, sub.pendingStill = f, still
 	sub.mu.Unlock()
 	sub.signal()
 }

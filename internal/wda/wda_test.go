@@ -428,15 +428,15 @@ func TestMatrixW2WDAAllowlistTemplatesAndCaps(t *testing.T) {
 	}
 
 	// Path presets (spec §6).
-	if p := PresetForPath(tunnel.PathDirectLAN); p != (MJPEGSettings{Framerate: 30, Quality: 60, ScalingFactor: 50}) {
+	if p := PresetForPath(tunnel.PathDirectLAN); p != (MJPEGSettings{Framerate: MaxFramerate, Quality: 60, ScalingFactor: 50}) {
 		t.Fatalf("direct_lan preset = %+v", p)
 	}
-	if p := PresetForPath(tunnel.PathDirectP2P); p != (MJPEGSettings{Framerate: 20, Quality: 45, ScalingFactor: 50}) {
+	if p := PresetForPath(tunnel.PathDirectP2P); p != (MJPEGSettings{Framerate: MaxFramerate, Quality: 45, ScalingFactor: 50}) {
 		t.Fatalf("direct_p2p preset = %+v", p)
 	}
 	for _, pk := range []tunnel.PathKind{tunnel.PathTurnUDP, tunnel.PathRelay, ""} {
-		if p := PresetForPath(pk); p != (MJPEGSettings{Framerate: 8, Quality: 30, ScalingFactor: 33}) {
-			t.Fatalf("path %q preset = %+v, want 8/30/33", pk, p)
+		if p := PresetForPath(pk); p != (MJPEGSettings{Framerate: 20, Quality: 30, ScalingFactor: 33}) {
+			t.Fatalf("path %q preset = %+v, want 20/30/33", pk, p)
 		}
 	}
 }
