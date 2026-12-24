@@ -124,12 +124,12 @@ func (p *probe) seek(now time.Duration) {
 // proves reports whether ping st, which came on way w, shows that the peer is
 // reached there: at an address of its own it answers what this side asked since
 // it seeks, at any other what this side sent there and nowhere else.
-func (p *probe) proves(w Way, st ping) bool {
+func (p *probe) proves(w Way, st ping, now time.Duration) bool {
 	if st.echo == 0 {
 		return false
 	}
 	if p.seeking && (w == nil || w.Known()) {
-		return int32(st.echo-micros(p.sought)) >= 0
+		return asked(st.echo, now) >= ticks(p.sought)
 	}
 	for i := range p.tried {
 		if p.tried[i].way == w {
@@ -312,7 +312,7 @@ func (p *probe) echoed(echo, hold uint32, now time.Duration) {
 		if q == &p.suspect && p.peerAge > p.limit() {
 			continue // it works for this side alone
 		}
-		if *q != never && int32(echo-micros(*q)) >= 0 {
+		if *q != never && asked(echo, now) >= ticks(*q) {
 			*q = never
 		}
 	}
