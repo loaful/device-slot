@@ -30,7 +30,7 @@ const (
 	// sit idle after the server binds; each failed attempt is one cheap
 	// loopback ADB round trip.
 	scrcpyDialBackoffMin = 5 * time.Millisecond
-	scrcpyDialBackoffMax = 50 * time.Millisecond
+	scrcpyDialBackoffMax = 20 * time.Millisecond
 
 	// scrcpyWaitingDial bounds the connection to a server that has been
 	// waiting: it answers at once or is gone.
