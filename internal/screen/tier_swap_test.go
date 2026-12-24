@@ -127,9 +127,11 @@ func TestOneEncoderDeviceStillChangesTiers(t *testing.T) {
 		pair.wire.Cut.Store(false)
 		still(up)
 		recs, gen = waitLiveOnNewer(lc, gen)
-		// The first time it is asked for two and refuses, then starts the one.
-		if n := up.InstanceCountForTest() - ran; n != 2-round {
-			t.Fatalf("change %d to the sharper picture started %d captures, want %d", round+1, n, 2-round)
+		// It is asked for two once, and refuses: at the first change to the
+		// sharper picture, or at the fall before it, whose capture starts while
+		// the one before is ending.
+		if n := up.InstanceCountForTest() - ran; n > 2-round {
+			t.Fatalf("change %d to the sharper picture started %d captures, want at most %d", round+1, n, 2-round)
 		}
 		if n := countType(recs, screen.RecordEnd); n != 0 {
 			t.Fatalf("the screen ended: %s", describeRecords(recs))

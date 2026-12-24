@@ -33,7 +33,7 @@ func TestOneJarServesTheLease(t *testing.T) {
 	t.Parallel()
 	pair, lc, up := jarPair(t)
 	for _, gen := range []string{"2", "3"} {
-		up.CrashScrcpyForTest(t, "")
+		up.CrashScrcpyForTest(t)
 		waitLiveOn(lc, gen)
 	}
 	if pushes, left, pinned := up.Jars(); pushes != 1 || left != 1 || !pinned {
@@ -60,7 +60,7 @@ func TestAlteredJarNeverRuns(t *testing.T) {
 			t.Parallel()
 			_, lc, up := jarPair(t)
 			up.ChangeJars(change)
-			up.CrashScrcpyForTest(t, "")
+			up.CrashScrcpyForTest(t)
 			waitLiveOn(lc, "2")
 			if pushes, left, pinned := up.Jars(); pushes != 2 || left != 1 || !pinned {
 				t.Fatalf("%d pushes, %d jars on the device, every server from the pinned jar: %v", pushes, left, pinned)
@@ -74,7 +74,7 @@ func TestAlteredJarNeverRuns(t *testing.T) {
 func TestCrashRecoveryRemovesTheKeptJar(t *testing.T) {
 	t.Parallel()
 	pair, lc, up := jarPair(t)
-	up.CrashScrcpyForTest(t, "")
+	up.CrashScrcpyForTest(t)
 	waitLiveOn(lc, "2")
 	up.SetOffline(true)
 	_ = pair.hostSess.Revoke(envelope.CodeLeaseExpired)
