@@ -177,7 +177,8 @@ def split_page(b):
 
 def split(r):
     """The presses of a lease, each with its five stages in milliseconds, and those that did not show."""
-    away = [(c["at"], c["offset_ns"]) for c in r["clock"]]
+    # Read at a time of the Host's clock, which is far from this Mac's.
+    away = [(c["at"] + c["offset_ns"], c["offset_ns"]) for c in r["clock"]]
     here = lambda t: (t - between(away, t)) / 1e6  # Host nanoseconds to milliseconds of this Mac
     frames = {f["pts"]: here(f["t"]) for f in r["host"] if f["k"] == "frame"}
     touches = [here(t["t"]) for t in r["host"] if t["k"] == "touch" and t["action"] == 0]
