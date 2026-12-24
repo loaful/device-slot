@@ -70,7 +70,7 @@ No bound was changed, and nothing was tuned.
 
 ## The one full run
 
-On 2026-12-24 from 13:29 to 14:54, at commit `1495333`; what came after it changes only `docs/`. **Every suite passed, on the first try and with nothing left out by hand.** The Mac was quiet: load 2.6 to 6.5 at the start and the end of each suite, with one short peak of 10 from the tests themselves.
+On 2026-12-24 from 13:29 to 14:54, at commit `1495333`; what came after it changes only `docs/`. **Every suite passed, each run once.** The Mac was quiet: load 2.6 to 6.5 at the start and the end of each suite, with one short peak of 10 from the tests themselves.
 
 | Suite | What it is | Result | Time |
 | --- | --- | --- | --- |
@@ -81,7 +81,7 @@ On 2026-12-24 from 13:29 to 14:54, at commit `1495333`; what came after it chang
 | `browser` | 141 tests of the three pages | passed | 67 s |
 | `worker` | 113 tests of the relay on Cloudflare | passed | 31 s |
 
-Benchmarks and the tests that start a real simulator stay off by default, here too.
+Benchmarks and the tests that start a real simulator stay off by default, here too. One more test skipped itself: `TestDistScriptReproducible` wants a clean checkout, and the record of the run had just been written into it. It ran alone right after the run, on the clean commit `2558946`, whose code is the same, and passed: two builds of the release archives are identical byte for byte.
 
 The tests that once failed on a busy Mac ran 20 times each under the race detector on two processors:
 
