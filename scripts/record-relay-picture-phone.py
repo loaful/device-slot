@@ -111,7 +111,7 @@ class Host:
         self.target, self.serial = target, serial
         self.dir = self.lease = None
 
-    def run(self, command, **kw):
+    def run(self, command, timeout=180, **kw):
         # A shell that ssh starts may not find adb and device-slot.
         command = "PATH=$PATH:/opt/homebrew/bin:/usr/local/bin; " + command
         argv = ["bash", "-c", command]
@@ -119,7 +119,16 @@ class Host:
             argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", self.target, command]
         if "input" not in kw:
             kw["stdin"] = subprocess.DEVNULL
-        return subprocess.run(argv, capture_output=True, **kw)
+        return subprocess.run(argv, capture_output=True, timeout=timeout, **kw)
+
+    def ask(self, command, until):
+        """What command printed, or None when it failed or hung. One that hangs
+        leaves time for another try before until."""
+        try:
+            r = self.run(command, timeout=min(10, max(1, until - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            return None
+        return None if r.returncode else r.stdout
 
     def answer(self, command):
         """The envelope that a device-slot command printed."""
@@ -148,14 +157,14 @@ class Host:
             left["phone"] = f"device-slot --json release {shlex.quote(self.serial)} --owner {OWNER} --lease {self.lease['lease_id']} --fence {self.lease['fence']}"
         until = time.monotonic() + limit
         while True:
-            left = {what: command for what, command in left.items() if self.run(command).returncode}
+            left = {what: command for what, command in left.items() if self.ask(command, until) is None}
             if not left:
                 return
             if time.monotonic() > until:
                 break
             time.sleep(2)
         print("NOT CLEANED UP. Run this on the machine the phone is plugged into:", *left.values(), sep="\n    ", file=sys.stderr)
-        if self.lease:
+        if "phone" in left:
             print(f"The pool takes the phone back by itself at {self.lease['expires_at']}.", file=sys.stderr)
         fail("left behind: " + ", ".join(left))
 
@@ -167,9 +176,10 @@ class Host:
 
     def idle(self):
         """Waits until the lease is off the phone."""
-        for _ in range(40):
-            r = self.run(f"ls {self.dir}/state/leases")
-            if r.returncode == 0 and not r.stdout.strip():
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            leases = self.ask(f"ls {self.dir}/state/leases", until)
+            if leases is not None and not leases.strip():
                 return
             time.sleep(0.5)
         fail("a lease did not leave the phone within 20 s")
@@ -424,12 +434,14 @@ def main():
     finally:
         for s in (signal.SIGINT, signal.SIGTERM):
             signal.signal(s, signal.SIG_IGN)  # nothing cuts the cleanup short
-        for child in children:
-            child.terminate()
-        shutil.rmtree(scratch)
-        if out:
-            print(json.dumps(out, indent=2))
-        host.give_back()
+        try:
+            host.give_back()
+        finally:
+            for child in children:
+                child.terminate()
+            shutil.rmtree(scratch, ignore_errors=True)
+            if out:
+                print(json.dumps(out, indent=2))
     if args.record:
         record(out, 5)
 
