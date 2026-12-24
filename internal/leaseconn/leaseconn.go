@@ -247,8 +247,8 @@ func (c *Conn) notify() {
 			}
 			same := next == c.status
 			if !same {
-				if next.Met[route.Interactive] && !c.status.Met[route.Interactive] {
-					c.timing.Met = time.Now()
+				if c.timing.Began.IsZero() && (next.Met[route.Interactive] || next.Blind[route.Interactive]) {
+					c.timing.Began = time.Now()
 				}
 				c.status = next
 				close(c.changed)
@@ -430,8 +430,8 @@ func (c *Conn) Handshake(ctx context.Context) error {
 		err = c.commit(ctx)
 	}
 	c.mu.Lock()
-	if met := c.timing.Met; !met.IsZero() {
-		c.timing.QUIC, c.timing.Commit = max(connected.Sub(met), 0), time.Since(connected)
+	if began := c.timing.Began; !began.IsZero() {
+		c.timing.QUIC, c.timing.Commit = max(connected.Sub(began), 0), time.Since(connected)
 	}
 	c.mu.Unlock()
 	if err != nil {
@@ -444,6 +444,7 @@ func (c *Conn) Handshake(ctx context.Context) error {
 		}
 		return err
 	}
+	c.sel.Begun()
 	for i := range c.lanes {
 		c.run(func() { c.acceptLoop(route.Class(i)) })
 	}
@@ -505,11 +506,20 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		if terr != nil {
 			return terr
 		}
-		if err := c.reached(ctx, k); err != nil {
+		st, err := c.await(ctx, func(st status) bool { return st.Met[k] || st.Blind[k] })
+		if err != nil {
 			return err
 		}
 		since = l.changes.Load()
+		stop := func() {}
+		if !st.Met[k] {
+			stop = c.repeatFlight(k)
+		}
 		q, err = l.tr.Dial(ctx, laneAddr{k}, tlsCfg, c.quicConfig(k))
+		stop()
+		if err != nil {
+			return publicError(err)
+		}
 	} else {
 		tlsCfg, terr := lend.PinnedServerTLS(c.cfg.Key, c.cfg.Ticket.CallerIDPub, c.cfg.Now(), alpns[k])
 		if terr != nil {
@@ -520,28 +530,27 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 			return envelope.New(envelope.CodeInternal, "listen on lease transport: %v", lerr)
 		}
 		defer ln.Close()
-		q, err = ln.Accept(ctx)
-	}
-	if err != nil {
-		return publicError(err)
+		if q, err = ln.Accept(ctx); err != nil {
+			return publicError(err)
+		}
 	}
 	l.established(q, since)
 	return nil
 }
 
-// reached waits until the peer was heard on a route that carries class k.
-func (c *Conn) reached(ctx context.Context, k route.Class) error {
+// await waits until the routes are as ok wants them.
+func (c *Conn) await(ctx context.Context, ok func(status) bool) (status, error) {
 	for {
 		c.mu.Lock()
-		met, changed := c.status.Met[k], c.changed
+		st, changed := c.status, c.changed
 		c.mu.Unlock()
-		if met {
-			return nil
+		if ok(st) {
+			return st, nil
 		}
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return ctx.Err()
+			return st, ctx.Err()
 		}
 	}
 }

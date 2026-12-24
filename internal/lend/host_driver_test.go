@@ -81,7 +81,7 @@ func TestWorkerDriverServeFailureRevokesAndReleases(t *testing.T) {
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
-			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
+			DiscoverDevices:   func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
 			OnGrantActivated:  func(lend.ActiveLendInfo) { activated.Add(1) },

@@ -1204,7 +1204,13 @@ func discoverLendIOSDevices(ctx context.Context, env *registry.Env, cfg lend.Con
 	return out, nil
 }
 
-func discoverLendDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string) ([]lend.DeviceOption, error) {
+func discoverLendDevices(ctx context.Context, env *registry.Env, cfg lend.Config, adbPort string, p lend.PlatformFilter) ([]lend.DeviceOption, error) {
+	switch p {
+	case lend.PlatformFilterAndroid:
+		return discoverLendAndroidDevices(ctx, env, cfg, adbPort)
+	case lend.PlatformFilterIOS:
+		return discoverLendIOSDevices(ctx, env, cfg)
+	}
 	androidDevs, adbErr := discoverLendAndroidDevices(ctx, env, cfg, adbPort)
 	iosDevs, iosErr := discoverLendIOSDevices(ctx, env, cfg)
 	if adbErr != nil && iosErr != nil {
@@ -1681,8 +1687,8 @@ func hostLendWorkerConfig(env *registry.Env, stateDir string, cfg lend.Config, a
 		TURNCredential:    turnCred,
 		Direct:            directProviderFor(env),
 		OpenLease:         openLease,
-		DiscoverDevices: func(dctx context.Context) ([]lend.DeviceOption, error) {
-			return discoverLendDevices(dctx, env, cfg, adbPort)
+		DiscoverDevices: func(dctx context.Context, p lend.PlatformFilter) ([]lend.DeviceOption, error) {
+			return discoverLendDevices(dctx, env, cfg, adbPort, p)
 		},
 		DialUpstream: lendUpstreamDialer(svc.upstreamDialer, adbPort),
 		StartControl: startControlAdapter,

@@ -448,7 +448,7 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 					return ioshost.WDAHandle{Source: src, SessionID: sid, Window: win}, nil
 				},
 			},
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) { return []lend.DeviceOption{dev}, nil },
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) { return []lend.DeviceOption{dev}, nil },
 			Presenter: lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				return lend.ConsentSelection{
 					Action: lend.ActionGrant, Serial: dev.Serial, Platform: dev.Platform, DeviceKind: dev.DeviceKind,
