@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,10 +110,17 @@ type fakeUpstreamADB struct {
 
 	mu                      sync.Mutex
 	files                   map[string][]byte
+	pushes                  int      // files pushed
+	launched                [][]byte // the jar of every server, as it was at its start
 	procs                   map[int]*fakeProc
 	nextPID                 int
 	instances               map[string]*fakeScrcpyInstance // scidHex -> instance
 	lastInst                *fakeScrcpyInstance
+	captures                int           // servers that were connected to
+	encoders                int           // that run now
+	encodersMax             int           // that ran at once
+	oneEncoder              bool          // a second one fails at its start
+	bindDelay               time.Duration // from a server's launch until it listens
 	corruptReadBack         bool
 	offline                 bool
 	tportFailMsg            string
@@ -306,6 +314,7 @@ func (f *fakeUpstreamADB) handleSync(conn net.Conn) {
 					}
 				} else if pcmd == "DONE" {
 					f.mu.Lock()
+					f.pushes++
 					f.files[path] = append([]byte(nil), buf.Bytes()...)
 					f.mu.Unlock()
 					var ok [8]byte
@@ -429,12 +438,11 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 		return "DS_SCREEN_DIRTY=bad_cmd\n"
 	}
 	jarPath := jm[1]
-	isMutating := strings.Contains(cmd, "kill -TERM") || strings.Contains(cmd, "rm -f")
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if isMutating {
+	if strings.Contains(cmd, "kill -TERM") {
 		// Kill ONLY processes whose cmdline contains BOTH com.genymobile.scrcpy.Server AND scid=<scidHex>.
 		// Never kill unrelated processes (even if PID was reused!).
 		for pid, p := range f.procs {
@@ -449,6 +457,8 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 				}
 			}
 		}
+	}
+	if strings.Contains(cmd, "rm -f") {
 		delete(f.files, jarPath)
 	}
 
@@ -461,7 +471,7 @@ func (f *fakeUpstreamADB) execFakeCleanupCmd(cmd string) string {
 	}
 	sort.Strings(found)
 	jarExists := 0
-	if _, ok := f.files[jarPath]; ok {
+	if _, ok := f.files[jarPath]; ok && strings.Contains(cmd, "[ -e \"$JAR\" ]") {
 		jarExists = 1
 	}
 	if len(found) == 0 && jarExists == 0 {
@@ -505,8 +515,9 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		jarPath: jarPath,
 		alive:   true,
 	}
-	if f.unlinkJarOnLaunch {
-		// Simulate scrcpy CleanUp.unlinkSelf() removing the jar right after startup.
+	f.launched = append(f.launched, f.files[jarPath])
+	if f.unlinkJarOnLaunch || slices.Contains(args, "cleanup=true") {
+		// scrcpy CleanUp.unlinkSelf() removes the jar right after startup.
 		delete(f.files, jarPath)
 	}
 	dummy := byte(0)
@@ -536,8 +547,16 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		autoEmit:    f.autoEmitFrames,
 		emitDelta:   f.emitDeltasPerGOP,
 	}
-	f.instances[scidHex] = inst
-	f.lastInst = inst
+	bind := f.bindDelay
+	if bind == 0 {
+		f.instances[scidHex] = inst
+	} else {
+		defer time.AfterFunc(bind, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.instances[scidHex] = inst
+		}).Stop()
+	}
 	f.mu.Unlock()
 
 	_, _ = fmt.Fprintf(conn, "DS_SCREEN_PID=%d\n", pid)
@@ -551,7 +570,6 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		p.alive = false
 		f.killedPIDs = append(f.killedPIDs, pid)
 	}
-	delete(f.files, jarPath)
 	f.mu.Unlock()
 	inst.stop()
 }
@@ -592,6 +610,12 @@ func (f *fakeUpstreamADB) handleScrcpySocket(conn net.Conn, scidHex string) {
 		inst.controlConn = conn
 	}
 	inst.mu.Unlock()
+	if acc == 1 {
+		f.mu.Lock()
+		f.lastInst = inst // one that only waits is no capture yet
+		f.captures++
+		f.mu.Unlock()
+	}
 
 	_ = adbproto.WriteOKAY(conn)
 
@@ -643,6 +667,20 @@ func (f *fakeUpstreamADB) serveFakeVideo(inst *fakeScrcpyInstance, conn net.Conn
 	}
 	// 3. Initial 12-byte session meta
 	if err := writeFakeScrcpySessionMeta(conn, inst.width, inst.height, false); err != nil {
+		return
+	}
+
+	f.mu.Lock()
+	f.encoders++
+	f.encodersMax = max(f.encodersMax, f.encoders)
+	refused := f.oneEncoder && f.encoders > 1
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.encoders--
+		f.mu.Unlock()
+	}()
+	if refused {
 		return
 	}
 

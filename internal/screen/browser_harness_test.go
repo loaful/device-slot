@@ -312,7 +312,9 @@ func (f *browserFakeADB) handleShell(conn net.Conn, cmd string) {
 				}
 			}
 		}
-		delete(f.files, jarPath)
+		if strings.Contains(cmd, "rm -f") {
+			delete(f.files, jarPath)
+		}
 		f.mu.Unlock()
 		_, _ = conn.Write([]byte(cleanSentinel + "\n"))
 		return
@@ -379,7 +381,6 @@ func (f *browserFakeADB) runWrapper(conn net.Conn, cmd string) {
 	if p, ok := f.procs[pid]; ok {
 		p.alive = false
 	}
-	delete(f.files, jarPath)
 	f.mu.Unlock()
 	inst.stop()
 }

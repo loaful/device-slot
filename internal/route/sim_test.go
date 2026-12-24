@@ -800,7 +800,7 @@ func TestPictureTooBigForTheRoomWaitsOutTheHold(t *testing.T) {
 	for _, c := range []struct {
 		cut  time.Duration
 		fell int
-	}{{450 * ms, 0}, {600 * ms, 0}, {5 * time.Second, 1}} {
+	}{{450 * ms, 0}, {650 * ms, 0}, {5 * time.Second, 1}} {
 		s := newSim(t, 3, Auto, 2*ms, 40*ms)
 		s.dialTime = 100 * ms
 		s.direct(Direct)
@@ -817,8 +817,8 @@ func TestPictureTooBigForTheRoomWaitsOutTheHold(t *testing.T) {
 			s.run(10 * ms)
 		}
 		if c.fell == 1 {
-			if took := s.now - cut; host.fell != 1 || took < 650*ms || took > 800*ms {
-				t.Errorf("the picture fell %d times, after %v, want once after 700 ms", host.fell, took)
+			if took := s.now - cut; host.fell != 1 || took < pictureHold-60*ms || took > pictureHold+60*ms {
+				t.Errorf("the picture fell %d times, after %v, want once after %v", host.fell, took, pictureHold)
 			}
 			if v := host.sel.via[Picture]; v == viaNone || !slot(v).relay() {
 				t.Error("the picture did not follow to the room once it fell")
@@ -1142,6 +1142,30 @@ func TestDataWithoutAnAnswerHidesNoDeadRoom(t *testing.T) {
 			}
 			if n := caller.count("opened"); reopens && n < Classes+1 {
 				t.Errorf("%v: only %d sockets opened", c, n)
+			}
+		}
+	}
+}
+
+// A stall of 650 ms is longer for the selector: it began up to one ping
+// before, and ends for it with the answer to the next one. No phase of it
+// takes a picture that is too big for the room off its direct route.
+func TestNoPhaseOfAShortStallEndsTheHold(t *testing.T) {
+	for _, rtt := range []time.Duration{2 * ms, 10 * ms, 40 * ms} {
+		for phase := time.Duration(0); phase < 100*ms; phase += 5 * ms {
+			s := newSim(t, 3, Auto, rtt, 40*ms)
+			s.dialTime = 100 * ms
+			s.direct(Direct)
+			host := s.side[1]
+			host.sel.SetPictureHigh(true)
+			s.command(time.Hour)
+			s.run(2*time.Second + phase)
+			s.udpCut = [2]bool{true, true}
+			s.run(650 * ms)
+			s.udpCut = [2]bool{}
+			s.run(2 * time.Second)
+			if host.fell != 0 {
+				t.Errorf("round trip %v, phase %v: the picture fell", rtt, phase)
 			}
 		}
 	}
