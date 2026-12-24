@@ -691,7 +691,7 @@ func TestAnotherSelectedPairEndsTheRoute(t *testing.T) {
 		}
 	}()
 	ended := make(chan error, 1)
-	go func() { _, err := h.r.Read(make([]byte, 2048)); ended <- err }()
+	go func() { _, _, err := h.r.Read(make([]byte, 2048)); ended <- err }()
 	nominate()
 	time.Sleep(80 * time.Millisecond)
 	nominate()

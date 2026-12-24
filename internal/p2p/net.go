@@ -13,6 +13,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -20,6 +21,8 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +34,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/deadline"
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
@@ -361,6 +365,7 @@ type FilteredNet struct {
 	maxSTUNSrflx      int
 	turnHost          string // normalized lowercase owner-only TURN/UDP host, empty when disabled
 	turnPort          int
+	frames            chan datagram // where its sockets put route frames
 
 	mu                sync.Mutex
 	enumerated        bool
@@ -464,6 +469,7 @@ func NewFilteredNet(cfg FilteredNetConfig) *FilteredNet {
 		maxSTUNSrflx:       maxSrflx,
 		turnHost:           turnHost,
 		turnPort:           cfg.TURNPort,
+		frames:             make(chan datagram, frameQueue),
 		allowedBind:        map[netip.Addr]bool{},
 		localPrefixes:      map[netip.Addr][]localPrefixEntry{},
 		peerEgress:         map[egressFlow]bool{},
@@ -712,7 +718,7 @@ func (n *FilteredNet) CloseAll() {
 	n.mu.Unlock()
 	for _, c := range conns {
 		if c != nil {
-			_ = c.Close()
+			_ = c.shut()
 		}
 	}
 	for _, tc := range turnConns {
@@ -720,6 +726,55 @@ func (n *FilteredNet) CloseAll() {
 			_ = tc.Close()
 		}
 	}
+}
+
+// keep gives the open sockets to a Route: from now on ICE closes only its half
+// of them.
+func (n *FilteredNet) keep() []*pinnedUDPConn {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []*pinnedUDPConn
+	for _, c := range n.openedConns {
+		if c.kept.Store(true); !c.dead.Load() {
+			c.read()
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// renew looks at the local addresses again, closes the sockets on those that
+// are gone and opens one on each that has none, under the rules every socket
+// was opened by. It returns the sockets a Route may use.
+func (n *FilteredNet) renew() ([]*pinnedUDPConn, error) {
+	n.mu.Lock()
+	n.enumerated = false
+	n.mu.Unlock()
+	if _, err := n.Interfaces(); err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	missing := maps.Clone(n.allowedBind)
+	n.openedConns = slices.DeleteFunc(n.openedConns, func(c *pinnedUDPConn) bool {
+		at, ok := parseUDPAddrPort(c.inner.LocalAddr())
+		if ok && n.allowedBind[at.Addr()] && !c.dead.Load() {
+			delete(missing, at.Addr())
+			return false
+		}
+		delete(n.connsByAddr, at)
+		_ = c.shut()
+		return true
+	})
+	n.mu.Unlock()
+	for a := range missing {
+		network := "udp4"
+		if a.Is6() {
+			network = "udp6"
+		}
+		// An address that went again meanwhile is the next renewal's.
+		_, _ = n.ListenUDP(network, &net.UDPAddr{IP: a.AsSlice()})
+	}
+	return n.keep(), nil
 }
 
 // LookupUDPConn returns the underlying UDPConn bound to addr (host:port), if any.
@@ -923,6 +978,11 @@ func (n *FilteredNet) EligibleLocalIPCounts() (ipv4Count, ipv6Count int, err err
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.allowedIPv4Count, n.allowedIPv6Count, nil
+}
+
+func (n *FilteredNet) onLink(c *pinnedUDPConn, peer netip.AddrPort) bool {
+	at, ok := parseUDPAddrPort(c.inner.LocalAddr())
+	return ok && n.IsOnLink(at.Addr().String(), peer.Addr().String())
 }
 
 // IsOnLink reports whether remoteIPStr falls within the on-link prefix of the
@@ -1364,7 +1424,7 @@ func (n *FilteredNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport
 	if err != nil {
 		return nil, err
 	}
-	wrapped := &pinnedUDPConn{inner: conn, owner: n, isIPv6: addr.Is6()}
+	wrapped := newPinnedUDPConn(conn, n, addr.Is6())
 	n.udpSocketsOpened.Add(1)
 	if addr.Is6() {
 		n.udp6SocketsOpened.Add(1)
@@ -1783,14 +1843,15 @@ func formatHostPort(ip string, port int) string {
 	return net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 }
 
-// pinnedUDPConn wraps a transport.UDPConn returned by FilteredNet.ListenUDP.
-// Before ICE selects a candidate pair, pin is nil, STUN server srflx responses
-// are bounded to <=2 distinct egress IPs, and inbound ICE STUN checks share the
-// <=8 remote-endpoint budget with signaled candidates (spec D1.5). Once
-// PinSelectedPair sets pin on the selected local socket, that socket enforces
-// exact *pin peer matching synchronously and every other opened socket sets
-// blockNonSTUN so no route frame can traverse an unpinned socket (spec §2,
-// D1.2).
+// pinnedUDPConn is one UDP socket of a lease, returned by
+// FilteredNet.ListenUDP. It has one reader of its own, which tells route frames
+// (first byte 0x80..0xbf, RFC 7983) from ICE's datagrams. The frames go to the
+// Route, which alone decides where frames go; ICE never sees them. What
+// transport.UDPConn offers is ICE's half: before ICE selects a pair, pin is
+// nil, STUN server srflx responses are bounded to <=2 distinct egress IPs, and
+// inbound ICE STUN checks share the <=8 remote-endpoint budget with signaled
+// candidates (spec D1.5). PinSelectedPair then holds ICE's half of the selected
+// socket to the pair's peer, and that of every other to STUN.
 type pinnedUDPConn struct {
 	inner        transport.UDPConn
 	owner        *FilteredNet
@@ -1798,6 +1859,81 @@ type pinnedUDPConn struct {
 	pin          atomic.Pointer[netip.AddrPort]
 	blockNonSTUN atomic.Bool
 	sentToSTUN   atomic.Bool
+
+	kept    atomic.Bool // the Route uses the socket: ICE closes its half only
+	dead    atomic.Bool // the socket itself is closed
+	reading sync.Once
+	forICE  chan datagram
+	readBy  *deadline.Deadline // of ICE's reads
+	over    chan struct{}      // ICE's half has ended
+	ended   sync.Once
+}
+
+// datagram is what arrived on a socket of a lease.
+type datagram struct {
+	sock *pinnedUDPConn
+	from *net.UDPAddr
+	b    []byte
+}
+
+const (
+	// iceQueue is what ICE may lag behind: a check that is lost comes again.
+	iceQueue = 64
+	// frameQueue is what the lease may lag behind its route, about a socket's
+	// own buffer.
+	frameQueue = 1024
+	// readAgain is the pause after a read that failed on an open socket.
+	readAgain = 10 * time.Millisecond
+)
+
+func isRouteFrame(b []byte) bool { return len(b) > 0 && b[0]&0xc0 == 0x80 }
+
+func newPinnedUDPConn(inner transport.UDPConn, owner *FilteredNet, isIPv6 bool) *pinnedUDPConn {
+	return &pinnedUDPConn{
+		inner: inner, owner: owner, isIPv6: isIPv6,
+		forICE: make(chan datagram, iceQueue), readBy: deadline.New(), over: make(chan struct{}),
+	}
+}
+
+// read starts the socket's reader.
+func (c *pinnedUDPConn) read() { c.reading.Do(func() { go c.readLoop() }) }
+
+func (c *pinnedUDPConn) readLoop() {
+	defer c.endICE()
+	buf := make([]byte, 2048)
+	for {
+		n, from, err := c.inner.ReadFromUDP(buf)
+		if err != nil {
+			if c.dead.Load() || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(readAgain)
+			continue
+		}
+		to := c.forICE
+		if isRouteFrame(buf[:n]) {
+			to = c.owner.frames
+		}
+		select {
+		case to <- datagram{c, from, bytes.Clone(buf[:n])}:
+		default: // as a socket whose buffer is full
+		}
+	}
+}
+
+func (c *pinnedUDPConn) endICE() { c.ended.Do(func() { close(c.over) }) }
+
+// shut closes the socket itself.
+func (c *pinnedUDPConn) shut() error {
+	c.dead.Store(true)
+	c.endICE()
+	return c.inner.Close()
+}
+
+// sendFrame writes a route frame; only the Route calls it. One that the OS
+// refuses is lost like any other: the silence that follows is what counts.
+func (c *pinnedUDPConn) sendFrame(b []byte, to netip.AddrPort) {
+	_, _ = c.inner.WriteToUDP(b, net.UDPAddrFromAddrPort(to))
 }
 
 var _ transport.UDPConn = (*pinnedUDPConn)(nil)
@@ -1940,55 +2076,39 @@ func (c *pinnedUDPConn) checkOutbound(addr net.Addr, payload []byte) error {
 	return nil
 }
 
-func (c *pinnedUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	for {
-		n, addr, err := c.inner.ReadFrom(p)
-		if err != nil {
-			return 0, nil, err
-		}
-		switch c.checkInbound(addr, p[:n]) {
-		case inboundDrop:
-			continue
-		case inboundSTUNQuotaErr:
-			return 0, nil, errSTUNQuotaExceeded
-		default:
-			return n, addr, nil
-		}
-	}
-}
-
+// ReadFromUDP returns the next datagram for ICE.
 func (c *pinnedUDPConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
+	c.read()
 	for {
-		n, addr, err := c.inner.ReadFromUDP(b)
-		if err != nil {
-			return 0, nil, err
-		}
-		switch c.checkInbound(addr, b[:n]) {
-		case inboundDrop:
-			continue
-		case inboundSTUNQuotaErr:
-			return 0, nil, errSTUNQuotaExceeded
-		default:
-			return n, addr, nil
+		select {
+		case <-c.over:
+			return 0, nil, net.ErrClosed
+		case <-c.readBy.Done():
+			return 0, nil, os.ErrDeadlineExceeded
+		case d := <-c.forICE:
+			switch c.checkInbound(d.from, d.b) {
+			case inboundDrop:
+				continue
+			case inboundSTUNQuotaErr:
+				return 0, nil, errSTUNQuotaExceeded
+			default:
+				return copy(b, d.b), d.from, nil
+			}
 		}
 	}
 }
 
-func (c *pinnedUDPConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
-	for {
-		n, oobn, flags, addr, err := c.inner.ReadMsgUDP(b, oob)
-		if err != nil {
-			return 0, 0, 0, nil, err
-		}
-		switch c.checkInbound(addr, b[:n]) {
-		case inboundDrop:
-			continue
-		case inboundSTUNQuotaErr:
-			return 0, 0, 0, nil, errSTUNQuotaExceeded
-		default:
-			return n, oobn, flags, addr, nil
-		}
+func (c *pinnedUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.ReadFromUDP(p)
+	if err != nil {
+		return 0, nil, err
 	}
+	return n, addr, nil
+}
+
+func (c *pinnedUDPConn) ReadMsgUDP(b, _ []byte) (int, int, int, *net.UDPAddr, error) {
+	n, addr, err := c.ReadFromUDP(b)
+	return n, 0, 0, addr, err
 }
 
 func (c *pinnedUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -2018,16 +2138,29 @@ func (c *pinnedUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int,
 	return n, oobn, err
 }
 
-func (c *pinnedUDPConn) Close() error                       { return c.inner.Close() }
-func (c *pinnedUDPConn) LocalAddr() net.Addr                { return c.inner.LocalAddr() }
-func (c *pinnedUDPConn) RemoteAddr() net.Addr               { return c.inner.RemoteAddr() }
-func (c *pinnedUDPConn) Read(b []byte) (int, error)         { return c.inner.Read(b) }
-func (c *pinnedUDPConn) Write(b []byte) (int, error)        { return c.inner.Write(b) }
-func (c *pinnedUDPConn) SetDeadline(t time.Time) error      { return c.inner.SetDeadline(t) }
-func (c *pinnedUDPConn) SetReadDeadline(t time.Time) error  { return c.inner.SetReadDeadline(t) }
-func (c *pinnedUDPConn) SetWriteDeadline(t time.Time) error { return c.inner.SetWriteDeadline(t) }
-func (c *pinnedUDPConn) SetReadBuffer(bytes int) error      { return c.inner.SetReadBuffer(bytes) }
-func (c *pinnedUDPConn) SetWriteBuffer(bytes int) error     { return c.inner.SetWriteBuffer(bytes) }
+// Close ends ICE's half, and the socket unless the Route uses it.
+func (c *pinnedUDPConn) Close() error {
+	if c.kept.Load() {
+		c.endICE()
+		return nil
+	}
+	return c.shut()
+}
+
+func (c *pinnedUDPConn) LocalAddr() net.Addr           { return c.inner.LocalAddr() }
+func (c *pinnedUDPConn) RemoteAddr() net.Addr          { return c.inner.RemoteAddr() }
+func (c *pinnedUDPConn) Read(b []byte) (int, error)    { n, _, err := c.ReadFromUDP(b); return n, err }
+func (c *pinnedUDPConn) Write(b []byte) (int, error)   { return c.inner.Write(b) }
+func (c *pinnedUDPConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *pinnedUDPConn) SetReadDeadline(t time.Time) error {
+	c.readBy.Set(t)
+	return nil
+}
+
+// SetWriteDeadline changes nothing: a UDP write does not wait.
+func (c *pinnedUDPConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *pinnedUDPConn) SetReadBuffer(bytes int) error    { return c.inner.SetReadBuffer(bytes) }
+func (c *pinnedUDPConn) SetWriteBuffer(bytes int) error   { return c.inner.SetWriteBuffer(bytes) }
 
 // turnOuterPacketConn wraps the owner-only outer TURN UDP4 socket returned by
 // FilteredNet.ListenPacket (v0.7.0 spec §1 D4).

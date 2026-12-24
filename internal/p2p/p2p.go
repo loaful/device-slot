@@ -316,6 +316,8 @@ func (pr *Provider) newGrantedICEAgent(
 type iceNegotiationResult struct {
 	pathKind  tunnel.PathKind
 	pktConn   *icePacketConn
+	sock      *pinnedUDPConn          // of the pair, nil when it goes through this side's TURN client
+	named     func() []netip.AddrPort // the peer's own addresses, once its waves are over
 	stopWaves func()
 }
 
@@ -773,6 +775,7 @@ func (pr *Provider) runICENegotiation(
 		waveNum              int
 		remoteRelayMu        sync.Mutex
 		signaledRemoteRelays = map[netip.AddrPort]struct{}{}
+		named                []netip.AddrPort // of the peer's other candidates
 	)
 	addWave := func(w lend.PathCandidates) {
 		waveNum++
@@ -859,11 +862,13 @@ func (pr *Provider) runICENegotiation(
 				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
 					remoteV6HostCount++
 				}
+				remoteRelayMu.Lock()
 				if item.cand.Type() == ice.CandidateTypeRelay {
-					remoteRelayMu.Lock()
 					signaledRemoteRelays[item.ap] = struct{}{}
-					remoteRelayMu.Unlock()
+				} else {
+					named = append(named, item.ap)
 				}
+				remoteRelayMu.Unlock()
 				rec.recordAccepted(item.cand)
 				if waveNum == 2 {
 					if item.cand.Type() == ice.CandidateTypeRelay {
@@ -1057,6 +1062,7 @@ func (pr *Provider) runICENegotiation(
 	var (
 		localAddr *net.UDPAddr
 		bufTarget udpBufferSetter
+		sock      *pinnedUDPConn
 		keepPair  func(local, remote ice.Candidate) bool
 	)
 
@@ -1109,6 +1115,7 @@ func (pr *Provider) runICENegotiation(
 		if bs, okBS := pinnedInner.(udpBufferSetter); okBS {
 			bufTarget = bs
 		}
+		sock = pinnedConn
 		keepPair = func(local, remote ice.Candidate) bool {
 			return samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, local, remote)
 		}
@@ -1192,8 +1199,14 @@ func (pr *Provider) runICENegotiation(
 
 	cleanupWavesOnErr = false
 	return &iceNegotiationResult{
-		pathKind:  pathKind,
-		pktConn:   pktConn,
+		pathKind: pathKind,
+		pktConn:  pktConn,
+		sock:     sock,
+		named: func() []netip.AddrPort {
+			remoteRelayMu.Lock()
+			defer remoteRelayMu.Unlock()
+			return slices.Clone(named)
+		},
 		stopWaves: stopWaves,
 	}, nil
 }

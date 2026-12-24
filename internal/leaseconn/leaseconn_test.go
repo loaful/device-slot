@@ -69,12 +69,19 @@ func (e *wireEnd) Send(b []byte) error {
 	return nil
 }
 
-func (e *wireEnd) Read(b []byte) (int, error) {
+// The wire has one way, which neither side can leave.
+func (e *wireEnd) Ask(b []byte) error                 { return e.Send(b) }
+func (e *wireEnd) Answer(_ route.Way, b []byte) error { return e.Send(b) }
+func (e *wireEnd) Settle(route.Way)                   {}
+func (e *wireEnd) Seek()                              {}
+func (e *wireEnd) Rebind() bool                       { return false }
+
+func (e *wireEnd) Read(b []byte) (int, route.Way, error) {
 	select {
 	case p := <-e.in:
-		return copy(b, p), nil
+		return copy(b, p), nil, nil
 	case <-e.done:
-		return 0, net.ErrClosed
+		return 0, nil, net.ErrClosed
 	}
 }
 
@@ -195,13 +202,13 @@ func newPair(t *testing.T, mode lend.TransportMode, edit func(*Config)) pair {
 	tk := &tunnel.Ticket{LeaseID: "lease-1", Fence: 7, HostPubKey: hostPub, CallerIDPub: callerPub}
 	side := func(caller bool, key ed25519.PrivateKey) *Conn {
 		cfg := Config{LeaseConfig: lend.LeaseConfig{Caller: caller, Transport: mode, Ticket: tk, Key: key, Secret: secret}}
-		if edit != nil {
-			edit(&cfg)
-		}
 		tr := relayproto.NewRoomTransport(nil, nil)
 		t.Cleanup(tr.CloseIdleConnections)
 		if cfg.Room, err = roomroute.New(url, tr, cfg.Secret, caller); err != nil {
 			t.Fatal(err)
+		}
+		if edit != nil {
+			edit(&cfg)
 		}
 		c, err := New(cfg)
 		if err != nil {
@@ -468,6 +475,51 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	}
 	if got := p.host.CloseReport().Cause; got != tunnel.CauseCallerReleased {
 		t.Fatalf("cause = %q", got)
+	}
+}
+
+// Close joins a handshake that runs.
+func TestCloseJoinsAHandshake(t *testing.T) {
+	t.Parallel()
+	began, release := make(chan struct{}), make(chan struct{})
+	p := newPair(t, lend.TransportAuto, func(c *Config) {
+		if c.Caller {
+			c.CheckFence = func(string, uint64) error {
+				close(began)
+				<-release
+				return nil
+			}
+		}
+	})
+	shook, closed := make(chan error, 1), make(chan struct{})
+	go func() { shook <- p.caller.Handshake(context.Background()) }()
+	<-began
+	go func() { _ = p.caller.Close(); close(closed) }()
+	<-p.caller.ctx.Done()
+	select {
+	case <-closed:
+		t.Error("Close left a handshake behind")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-shook; err == nil {
+		t.Error("a closed side made a lease")
+	}
+	<-closed
+}
+
+// A handshake that comes with Close or after it is joined or refused.
+func TestCloseMeetsAHandshake(t *testing.T) {
+	t.Parallel()
+	for range 40 {
+		p := newPair(t, lend.TransportAuto, nil)
+		p.add(t, newWire(tunnel.PathDirectLAN))
+		shook := make(chan error, 1)
+		go func() { shook <- p.caller.Handshake(context.Background()) }()
+		_ = p.caller.Close()
+		if err := <-shook; err == nil {
+			t.Fatal("a closed side made a lease")
+		}
 	}
 }
 

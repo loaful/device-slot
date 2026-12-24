@@ -211,7 +211,7 @@ func exchange(t *testing.T, a, b lend.UDPRoute) {
 		got := make(chan []byte, 1)
 		go func() {
 			buf := make([]byte, 2048)
-			n, _ := dir[1].Read(buf)
+			n, _, _ := dir[1].Read(buf)
 			got <- buf[:n]
 		}()
 		for i := 0; ; i++ {
