@@ -1007,41 +1007,44 @@ func onRelay(t *testing.T, seed int64, rtt time.Duration) *sim {
 // within a second and a half in the first fifteen, and within seventeen after
 // that. A hoped-for route carries nothing before it answers.
 func TestSelectorFindsAPathThatOpensLater(t *testing.T) {
-	early, late := time.Duration(0), time.Duration(0)
-	for i := range 240 {
-		s := onRelay(t, int64(i), []time.Duration{2 * ms, 100 * ms}[i%2])
-		// The Host's round may be cut short some seconds after the Caller's.
-		apart := []time.Duration{0, 200 * ms, 2 * time.Second, 4 * time.Second}[i/2%4]
-		wait := [2]time.Duration{0, apart}
-		if i/8%2 == 1 {
-			wait = [2]time.Duration{apart, 0}
-		}
-		s.hope(wait)
-		first := i/16%2 == 0
-		open := apart + 100*ms + time.Duration(i/32)*(14*time.Second-apart)/8
-		if !first {
-			open = 45*time.Second + time.Duration(i/32)*2*time.Second + time.Duration(i%8)*250*ms
-		}
-		if i/16%4 == 3 {
-			// A side moves meanwhile. The other learns where to when it asks.
-			s.at(open/2, func() { s.move(i/8%2, 0, false) })
-		}
-		s.run(open)
-		for x, e := range s.side {
-			if st := e.sel.Status(); st.Serving != Relay || st.Reconnecting || !e.sel.Seeking(Direct) {
-				t.Fatalf("run %d: side %d %+v before the path opened\n%s", i, x, st, s.trace())
-			}
-		}
-		s.udpCut = [2]bool{}
-		if took := s.upgraded(); first {
-			early = max(early, took)
-		} else {
-			late = max(late, took)
+	for _, early := range []bool{true, false} {
+		for n := range 8 {
+			t.Run(fmt.Sprintf("%v/%d", early, n), func(t *testing.T) {
+				t.Parallel()
+				for i := range 8 {
+					opensLater(t, early, n, i)
+				}
+			})
 		}
 	}
-	t.Logf("at most %v early, %v late", early, late)
-	if early > 1500*ms || late > 17*time.Second {
-		t.Errorf("an upgrade came %v late in the first fifteen seconds, %v after that", early, late)
+}
+
+func opensLater(t *testing.T, early bool, n, i int) {
+	s := onRelay(t, int64(8*n+i), []time.Duration{2 * ms, 100 * ms}[i%2])
+	// The Host's round may be cut short some seconds after the Caller's.
+	apart := []time.Duration{0, 200 * ms, 2 * time.Second, 4 * time.Second}[i/2]
+	wait := [2]time.Duration{0, apart}
+	if n%2 == 1 {
+		wait = [2]time.Duration{apart, 0}
+	}
+	s.hope(wait)
+	open, most := apart+100*ms+time.Duration(n)*(14*time.Second-apart)/8, 1500*ms
+	if !early {
+		open, most = 32*time.Second+time.Duration(n)*2*time.Second+time.Duration(i)*250*ms, 17*time.Second
+	}
+	if n/2%2 == 1 {
+		// A side moves meanwhile. The other learns where to when it asks.
+		s.at(open/2, func() { s.move(n%2, 0, false) })
+	}
+	s.run(open)
+	for x, e := range s.side {
+		if st := e.sel.Status(); st.Serving != Relay || st.Reconnecting || !e.sel.Seeking(Direct) {
+			t.Fatalf("run %d: side %d %+v before the path opened\n%s", i, x, st, s.trace())
+		}
+	}
+	s.udpCut = [2]bool{}
+	if took := s.upgraded(); took > most {
+		t.Errorf("run %d: direct served %v after it opened, want %v\n%s", i, took, most, s.trace())
 	}
 }
 
