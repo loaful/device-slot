@@ -27,7 +27,7 @@ type reentry struct {
 // reentryUpgrade is how long after a path opens, between addresses both sides
 // know, it serves both.
 type reentryUpgrade struct {
-	EarlyMax int64            `json:"early_ms_max"` // it opened in the first 15 s
+	EarlyMax int64            `json:"early_ms_max"` // it opened in the first 15 s after it was blocked
 	LateMax  int64            `json:"late_ms_max"`
 	Runs     []reentryOpening `json:"runs"`
 }
@@ -58,16 +58,20 @@ type reentryAttack struct {
 	answered bool // the frames are the peer's own, so the first may be answered
 }
 
-// reentryAtOnce is how many leases run at a time: more of them would measure
-// each other.
-const reentryAtOnce = 10
+// reentryAtOnce is how many leases run at a time, and reentryApart is between
+// the starts of two: more of them, or all at the same step, would measure each
+// other.
+const (
+	reentryAtOnce = 10
+	reentryApart  = 330 * time.Millisecond
+)
 
 // TestReentry measures the rows of the matrix about the direct path's return,
 // and what else its Goal promises, on whole leases. scripts/record-reentry.sh
 // makes the published record of it.
 func TestReentry(t *testing.T) {
 	if testing.Short() {
-		t.Skip("takes a minute")
+		t.Skip("takes minutes")
 	}
 	r := &reentry{Attacks: []*reentryAttack{
 		{Name: "forged ping"},
@@ -84,12 +88,16 @@ func TestReentry(t *testing.T) {
 		}
 	}
 	turn := make(chan struct{}, reentryAtOnce)
+	var next sync.Mutex
 	t.Run("all", func(t *testing.T) {
 		run := func(name string, f func(t *testing.T)) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				turn <- struct{}{}
 				defer func() { <-turn }()
+				next.Lock()
+				time.Sleep(reentryApart)
+				next.Unlock()
 				f(t)
 			})
 		}
@@ -163,13 +171,14 @@ func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
 	if out := w.finish(); len(out.Broken) > 0 {
 		t.Errorf("%+v\n%s", out, l.trace(open))
 	}
-	early := after <= 14*time.Second || before == "both moved" && after <= 17*time.Second
+	opened := open - from // the relay may have taken longer than after
+	early := opened <= 15*time.Second
 	if early && took > 1500*time.Millisecond || took > 17*time.Second {
 		timed(t, "direct served %v after it opened\n%s", took, l.trace(open))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(after), millis(took)})
+	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(opened), millis(took)})
 	if early {
 		r.Upgrade.EarlyMax = max(r.Upgrade.EarlyMax, millis(took))
 	} else {
