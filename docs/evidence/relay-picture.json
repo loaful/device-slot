@@ -122,95 +122,96 @@
     }
   },
   "lab": {
-    "recorded_at": "2026-12-24T05:54:29Z",
-    "commit": "868e943336e8bfd3a889b4bf0fe0f56799cfd0e8"
+    "recorded_at": "2026-12-24T06:10:02Z",
+    "commit": "63c7be34ccd8188f8458d45b425917ddc5c50d65"
   },
   "relay_simulated": {
     "rtt_ms": 400,
     "runs": 5,
     "swipe_fps": [
-      39.5,
-      39.5,
-      38.9,
-      39.8,
-      39
+      37.1,
+      33.6,
+      36.6,
+      38.3,
+      39.4
     ],
-    "swipe_fps_median": 39.5,
-    "swipe_fps_median_not_shifted": 16.1
+    "swipe_fps_median": 37.1,
+    "swipe_fps_median_not_shifted": 14.2
   },
   "turn": {
     "rtt_ms": 100,
     "runs": 5,
     "swipe_fps": [
+      58.7,
+      52.2,
+      54.7,
       59.6,
-      60,
-      60.2,
-      60.1,
       59.2
     ],
-    "swipe_fps_median": 60,
-    "swipe_fps_median_not_shifted": 60.1
+    "swipe_fps_median": 58.7,
+    "swipe_fps_median_not_shifted": 57.9
   },
   "slow_link": {
     "relay_bytes_per_s": 400000,
     "runs": 5,
     "fps": [
-      59.9,
-      59.7,
-      60,
-      59.9,
-      60
+      57.6,
+      57.7,
+      58.9,
+      59.6,
+      59.9
     ],
-    "fps_median": 59.9,
+    "fps_median": 58.9,
     "tap_ack_ms": [
-      402,
-      402.2,
-      403,
-      403.2,
-      400.7
+      419,
+      418.7,
+      409.4,
+      406,
+      406.2
     ],
-    "tap_ack_ms_median": 402.2,
+    "tap_ack_ms_median": 409.4,
     "encoder_restarts": 0,
-    "picture_age_ms_median": 200.8,
+    "picture_age_ms_median": 204.8,
     "before_fps_median": 20,
-    "before_tap_ack_ms_median": 403.3
+    "before_tap_ack_ms_median": 403.3,
+    "before_picture_age_ms_median": 201.6
   },
   "messages": {
     "runs": 5,
     "moving_per_s_each": [
-      170.9,
-      170.7,
-      169.7,
-      168.2,
-      171.4
+      165.6,
+      163.6,
+      161.6,
+      164.9,
+      169.1
     ],
-    "moving_per_s": 170.7,
+    "moving_per_s": 164.9,
     "still_per_s_each": [
       8.1,
       8,
       8,
-      8.1,
+      8,
       8.1
     ],
-    "still_per_s": 8.1,
+    "still_per_s": 8,
     "moving_per_s_by_lane": {
-      "bulk c2h": 0.1,
-      "bulk h2c": 0.2,
-      "interactive c2h": 44.2,
-      "interactive h2c": 29.4,
-      "picture c2h": 31,
-      "picture h2c": 66.4
+      "bulk c2h": 0,
+      "bulk h2c": 0,
+      "interactive c2h": 43.6,
+      "interactive h2c": 29.2,
+      "picture c2h": 30.7,
+      "picture h2c": 65.5
     },
     "before_moving_per_s": 94.6,
     "before_still_per_s": 8.1,
-    "free_plan_hours_per_day": 3.3,
+    "free_plan_hours_per_day": 3.4,
     "before_free_plan_hours_per_day": 5.9
   },
   "slower_link": {
     "relay_bytes_per_s": 200000,
     "runs": 5,
     "fps": [
-      20,
+      19.9,
       20,
       20,
       20,
@@ -218,16 +219,17 @@
     ],
     "fps_median": 20,
     "tap_ack_ms": [
-      401.5,
-      401.8,
-      405.9,
-      408,
-      401.8
+      418.2,
+      419.1,
+      408.4,
+      408.4,
+      406.9
     ],
-    "tap_ack_ms_median": 401.8,
+    "tap_ack_ms_median": 408.4,
     "encoder_restarts": 1,
-    "picture_age_ms_median": 213.5,
+    "picture_age_ms_median": 215.6,
     "before_fps_median": 20,
-    "before_tap_ack_ms_median": 404.7
+    "before_tap_ack_ms_median": 404.7,
+    "before_picture_age_ms_median": 214.1
   }
 }
