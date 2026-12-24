@@ -427,10 +427,10 @@ func (s *Selector) Close() {
 	}
 }
 
-// Begun says that the lease is made. Until then every bulk packet is one of a
-// handshake that somebody waits for, and none waits for company; and a better
-// route serves as soon as it answers, because nothing runs yet that a second
-// move would disturb.
+// Begun says that the lease is made. Until then every packet is one of a
+// handshake that somebody waits for: none waits for company, and none is
+// dropped when the path changes. And a better route serves as soon as it
+// answers, because nothing runs yet that a second move would disturb.
 func (s *Selector) Begun() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -741,9 +741,18 @@ func (s *Selector) assign(now time.Duration) {
 			continue
 		}
 		s.via[c] = v
-		s.clearLane(c)
-		s.pathChanged(c)
+		s.startOver(c)
 	}
+}
+
+// startOver drops what waits for the room socket of c, and QUIC sends it
+// again. A connection that is still being made cannot be told to, so what it
+// has sent goes on.
+func (s *Selector) startOver(c Class) {
+	if s.begun {
+		s.clearLane(c)
+	}
+	s.pathChanged(c)
 }
 
 func (s *Selector) pathChanged(c Class) {
@@ -764,9 +773,10 @@ func (s *Selector) reset(x slot) {
 	for c := Class(0); c < Classes; c++ {
 		if s.via[c] == int(x) {
 			if x.relay() {
-				s.clearLane(c)
+				s.startOver(c)
+			} else {
+				s.pathChanged(c)
 			}
-			s.pathChanged(c)
 		}
 	}
 }

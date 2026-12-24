@@ -77,3 +77,43 @@ func TestBulkWaitsForCompanyOnlyOnceTheLeaseIsMade(t *testing.T) {
 		t.Error("it waits longer than 10 ms")
 	}
 }
+
+// The news that the peer came into the room arrives beside the handshake. It
+// drops nothing that waits for the socket: a connection that is not made yet
+// cannot be told to send it again.
+func TestTheHandshakeOutlivesNewsOfThePeer(t *testing.T) {
+	for _, begun := range []bool{false, true} {
+		callerKeys, hostKeys := testKeys(t)
+		now := time.Second
+		var told int
+		side := func(caller bool, keys *Keys) *Selector {
+			dials := map[Class]uint64{}
+			s := New(Config{Caller: caller, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now },
+				Dial:        func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} },
+				PathChanged: func(Class, int64) { told++ }})
+			s.Tick()
+			for c := range Class(Classes) {
+				if !s.RoomOpened(c, dials[c], newPipe()) {
+					t.Fatalf("no socket for %v", c)
+				}
+			}
+			if begun {
+				s.Begun()
+			}
+			return s
+		}
+		caller, host := side(true, callerKeys), side(false, hostKeys)
+		ping := caller.message(Interactive, now)
+		if err := host.Send(Picture, make([]byte, 1200)); err != nil {
+			t.Fatal(err)
+		}
+		told = 0
+		host.ReceiveRoom(Interactive, host.probes[slotRelay].link, ping, func(Class, []byte) {})
+		if told == 0 {
+			t.Fatal("the ping brought no news")
+		}
+		if got, want := len(host.lanes[Picture].queue), map[bool]int{false: 1, true: 0}[begun]; got != want {
+			t.Errorf("begun %v: %d packets wait, want %d", begun, got, want)
+		}
+	}
+}
