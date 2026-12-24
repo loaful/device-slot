@@ -307,24 +307,36 @@ func TestARouteAdoptsWhatARoundLeft(t *testing.T) {
 	}
 }
 
-// A round that is cut short leaves a route as well, once the peer has named
-// its addresses: a Host's first round ends with the Caller's.
+// A round that is cut short, or whose lease gives it no longer than it gives
+// itself, leaves a route as well, once the peer has named its addresses: a
+// Host's first round ends with the Caller's.
 func TestARoundCutShortLeavesARoute(t *testing.T) {
-	router := newSimRouter(0)
-	defer router.Close()
-	router.dropAll.Store(true)
-	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(500*time.Millisecond, cancel)
-	c, h := runRound(t, ctx, granted(t, lend.TransportAuto, false), providerOn(router.host("10.55.1.1/24")), providerOn(router.host("10.55.1.2/24")), nil)
-	for _, o := range []roundOut{c, h} {
-		if !errors.Is(o.err, context.Canceled) || o.r == nil || o.took > 2*time.Second {
-			t.Fatalf("%v and %v after %v", o.r, o.err, o.took)
-		}
-	}
-	router.dropAll.Store(false)
-	atHost := arrivals(h.r)
-	_ = c.r.Ask(routeFrame(1))
-	if a := await(t, atHost, 1); a.way == nil || !a.way.Known() {
-		t.Fatalf("arrived as %v", a.way)
+	for _, end := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(end.Error(), func(t *testing.T) {
+			router := newSimRouter(0)
+			defer router.Close()
+			router.dropAll.Store(true)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if end == context.Canceled {
+				time.AfterFunc(500*time.Millisecond, cancel)
+			} else {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 500*time.Millisecond)
+				defer stop()
+			}
+			c, h := runRound(t, ctx, granted(t, lend.TransportAuto, false), providerOn(router.host("10.55.1.1/24")), providerOn(router.host("10.55.1.2/24")), nil)
+			for _, o := range []roundOut{c, h} {
+				if !errors.Is(o.err, end) || o.r == nil || o.took > 2*time.Second {
+					t.Fatalf("%v and %v after %v", o.r, o.err, o.took)
+				}
+			}
+			router.dropAll.Store(false)
+			atHost := arrivals(h.r)
+			_ = c.r.Ask(routeFrame(1))
+			if a := await(t, atHost, 1); a.way == nil || !a.way.Known() {
+				t.Fatalf("arrived as %v", a.way)
+			}
+		})
 	}
 }
