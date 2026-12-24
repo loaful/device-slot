@@ -21,8 +21,8 @@ const (
 	// lease to itself before the relay is dialed beside it.
 	DefaultRelayAfter = 700 * time.Millisecond
 
-	// signalingRaceGrace lets a commit that is already on its way win over
-	// the end of /v1/lend: the Caller closes it as soon as it has its answer.
+	// signalingRaceGrace lets a route that is just being found win over the
+	// end of /v1/lend.
 	signalingRaceGrace = 50 * time.Millisecond
 
 	// lateRoundGrace is how long the Host's first round may still run after
@@ -276,6 +276,14 @@ func Negotiate(ctx context.Context, p NegotiateParams) (Negotiated, error) {
 			}
 
 		case <-signalingGone:
+			signalingGone = nil
+			if n.lease.Timing().Answered {
+				// The Caller closes /v1/lend once it has the answer, and its
+				// last word may still be on its way: the lease finds another
+				// route by itself, or ends. Before the answer the Caller has
+				// no lease, so it is gone.
+				break
+			}
 			return n.failed(n.phase(), signalingLost(signalingErr))
 
 		case <-relayGone:

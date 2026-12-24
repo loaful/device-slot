@@ -105,6 +105,7 @@ type Conn struct {
 	heard         [route.Classes]atomic.Int64 // when a packet last arrived, in Unix nanoseconds
 	bytes         counters
 	pictureFell   atomic.Pointer[func()] // of a picture too big for the room
+	pace          pace
 
 	mu         sync.Mutex
 	dataClosed bool
@@ -169,7 +170,7 @@ func New(cfg Config) (*Conn, error) {
 		Caller: cfg.Caller, Mode: mode, Keys: keys,
 		Now: func() time.Duration { return time.Since(c.start) },
 		Dial: func(k route.Class, n uint64) route.Dialing {
-			return cfg.Room.Dial(c.sel, k, n, c.deliverRoom)
+			return c.cfg.Room.Dial(c.sel, k, n, c.deliverRoom)
 		},
 		PathChanged: func(k route.Class, window int64) { c.lanes[k].pathChanged(window) },
 		Signal:      c.rounds.receive,
@@ -246,7 +247,7 @@ func (c *Conn) notify() {
 			}
 			same := next == c.status
 			if !same {
-				if next.Met && !c.status.Met {
+				if next.Met[route.Interactive] && !c.status.Met[route.Interactive] {
 					c.timing.Met = time.Now()
 				}
 				c.status = next
@@ -254,6 +255,9 @@ func (c *Conn) notify() {
 				c.changed = make(chan struct{})
 			}
 			c.mu.Unlock()
+			if !paced(next.Serving) {
+				c.pace.forgive()
+			}
 			if !same && c.cfg.OnLink != nil {
 				c.cfg.OnLink(c.LinkStatus())
 			}
@@ -466,7 +470,7 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		if terr != nil {
 			return terr
 		}
-		if err := c.reached(ctx); err != nil {
+		if err := c.reached(ctx, k); err != nil {
 			return err
 		}
 		since = l.changes.Load()
@@ -490,11 +494,11 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 	return nil
 }
 
-// reached waits until a route has answered.
-func (c *Conn) reached(ctx context.Context) error {
+// reached waits until the peer was heard on a route that carries class k.
+func (c *Conn) reached(ctx context.Context, k route.Class) error {
 	for {
 		c.mu.Lock()
-		met, changed := c.status.Met, c.changed
+		met, changed := c.status.Met[k], c.changed
 		c.mu.Unlock()
 		if met {
 			return nil

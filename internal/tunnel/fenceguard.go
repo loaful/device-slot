@@ -144,6 +144,9 @@ func (g *FenceGuard) RxBytes() uint64 { return g.rxBytes.Load() }
 // frameLaneHeader is the length prefix of a FramedLane record.
 const frameLaneHeader = 4
 
+// maxFramePayload is the largest record of a FramedLane.
+const maxFramePayload = 128 * 1024
+
 // FramedLane carries records on a guarded stream: a big-endian length, then the
 // payload. Every byte passes the guard, so a record is delivered only when the
 // checks after its last read pass.
@@ -204,3 +207,15 @@ func (l *FramedLane) ReadRecord(maxBytes int) ([]byte, error) {
 
 // Close closes the lane's stream.
 func (l *FramedLane) Close() error { return l.g.Close() }
+
+var hostPayloadObserver atomic.Pointer[func(n int)]
+
+// ObserveHostPayloadWrites installs fn, called with the plaintext length of
+// every payload record the Host side of a data or screen lane is about to
+// send (after the record's gate checks passed), and returns a func that
+// removes it. It is a test seam for the Owner Stop barrier witness; nothing
+// in the shipped binary installs an observer.
+func ObserveHostPayloadWrites(fn func(n int)) (restore func()) {
+	hostPayloadObserver.Store(&fn)
+	return func() { hostPayloadObserver.CompareAndSwap(&fn, nil) }
+}

@@ -947,18 +947,28 @@ func TestNegotiateHostRaces(t *testing.T) {
 	})
 }
 
-// The answer to the Caller's Hello is lost with the route it was sent on. The
-// Host has committed, so no second lease may begin: the same one gets its
-// answer over the room, or, where there is none, ends at the Caller's limit.
-func TestNegotiateLostHelloAckNeverMakesASecondLease(t *testing.T) {
-	for _, mode := range []lend.TransportMode{lend.TransportAuto, lend.TransportDirect} {
-		t.Run(string(mode), func(t *testing.T) {
+// A message of the exchange that makes the lease is lost with the route it was
+// sent on. No second lease may begin: the same one gets the message over the
+// room, or, where there is none, the side that waits for it has no lease.
+func TestNegotiateLostConfirmationNeverMakesASecondLease(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   lend.TransportMode
+		caller bool // the Caller's last word is lost, not the Host's answer
+	}{
+		{"auto, the answer", lend.TransportAuto, false},
+		{"auto, the last word", lend.TransportAuto, true},
+		{"direct, the answer", lend.TransportDirect, false},
+		{"direct, the last word", lend.TransportDirect, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			b := startRoomBroker(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			bp := setupPipeBootstrappedPair(t, ctx, b.url, mode, lend.TransportAuto)
+			bp := setupPipeBootstrappedPair(t, ctx, b.url, tc.mode, lend.TransportAuto)
 			direct := newFakeDirect()
 			var checks, opened atomic.Int32
+			const limit = 900 * time.Millisecond
 			c, h := negotiateBoth(t, ctx, bp, b.url, direct, func(caller bool, p *lend.NegotiateParams) {
 				p.Open = func(cfg lend.LeaseConfig) (lend.Lease, error) {
 					opened.Add(1)
@@ -966,35 +976,43 @@ func TestNegotiateLostHelloAckNeverMakesASecondLease(t *testing.T) {
 				}
 				if caller {
 					p.RelayAfter = -1
-					if mode == lend.TransportDirect {
-						p.Limit = 900 * time.Millisecond
-					}
+				}
+				if tc.mode == lend.TransportDirect {
+					p.Limit = limit
+				}
+				if caller != tc.caller {
 					return
 				}
 				p.CheckFence = func(string, uint64) error {
 					// The first check is before the handshake, the second
-					// between the Caller's Hello and the answer to it.
+					// right before this side's message.
 					if checks.Add(1) == 2 {
-						direct.host.lost.Store(true)
+						if caller {
+							direct.caller.lost.Store(true)
+						} else {
+							direct.host.lost.Store(true)
+						}
 					}
 					return nil
 				}
 			})
-			if h.err != nil {
-				t.Fatalf("host: %v", h.err)
-			}
 			if n := opened.Load(); n != 2 {
 				t.Fatalf("%d leases opened, want one on each side", n)
 			}
-			if mode == lend.TransportAuto {
-				if c.err != nil || b.rooms.Load() == 0 {
-					t.Fatalf("caller: %v, %d room sockets", c.err, b.rooms.Load())
+			if tc.mode == lend.TransportAuto {
+				if c.err != nil || h.err != nil || b.rooms.Load() == 0 {
+					t.Fatalf("caller: %v, host: %v, %d room sockets", c.err, h.err, b.rooms.Load())
 				}
 				echo(t, ctx, c.Lease, h.Lease, "the same lease")
 				return
 			}
-			if c.err == nil || c.took < 800*time.Millisecond || c.took > 1500*time.Millisecond {
-				t.Fatalf("caller: %v after %s, want its 900 ms limit", c.err, c.took)
+			if h.err == nil || h.took > limit+600*time.Millisecond {
+				t.Fatalf("host: %v after %s, want none by its %s limit", h.err, h.took, limit)
+			}
+			if !tc.caller {
+				if c.err == nil || c.took > limit+600*time.Millisecond {
+					t.Fatalf("caller: %v after %s, want none by its %s limit", c.err, c.took, limit)
+				}
 			}
 		})
 	}

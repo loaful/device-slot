@@ -1,0 +1,153 @@
+{
+ "subject": "the relay without AES-GCM records: QUIC over TLS 1.3, pinned to the ticket's keys, carries everything on every route",
+ "author": "claude-16 (Claude Code)",
+ "reviewer": "agy-27 (Antigravity CLI)",
+ "verdict": "the inner AES-256-GCM records may go",
+ "open_findings": 0,
+ "rounds": [
+  {
+   "round": 1,
+   "range": "3c9ed55..c405e77",
+   "reply": "2026-12-23T05-58-59.584Z_pid89640_eb56e0d8"
+  },
+  {
+   "round": 2,
+   "range": "c405e77..f5156cc",
+   "reply": "2026-12-23T12-57-44.544Z_pid48920_8f622818"
+  },
+  {
+   "round": 3,
+   "range": "f5156cc..10f733f",
+   "reply": "2026-12-23T14-16-25.030Z_pid8869_a3228704"
+  },
+  {
+   "round": 4,
+   "range": "d3ab650..df9f035",
+   "reply": "2026-12-23T14-54-58.469Z_pid87254_a5e1e898"
+  },
+  {
+   "round": 5,
+   "range": "579d8b6..7b7a51d",
+   "reply": "2026-12-23T15-47-25.656Z_pid87312_3178326f"
+  },
+  {
+   "round": 6,
+   "range": "7b7a51d..f5ca042",
+   "reply": "2026-12-23T16-14-09.303Z_pid39180_b66e70f3"
+  },
+  {
+   "round": 7,
+   "range": "4b3c94d..3d5c3ce",
+   "reply": "2026-12-24T00-01-33.095Z_pid61495_947b9873"
+  },
+  {
+   "round": 8,
+   "range": "3d5c3ce..7bdbd29",
+   "reply": "2026-12-24T00-06-20.276Z_pid70700_4f906c2a"
+  }
+ ],
+ "assumes": [
+  "Host, Caller and broker of one lease run the same version"
+ ],
+ "findings": [
+  {
+   "id": "SEC-1",
+   "severity": "blocker",
+   "what": "a data frame's body was outside its MAC, and a copy was delivered again",
+   "disposition": "fixed",
+   "commit": "0f0c608"
+  },
+  {
+   "id": "SEC-2",
+   "severity": "should",
+   "what": "a broker alone could keep a dead lease alive by reopening room sockets",
+   "disposition": "fixed",
+   "commit": "0f0c608"
+  },
+  {
+   "id": "SEC-3",
+   "severity": "should",
+   "what": "replayed frames hid loss from the loss meter",
+   "disposition": "fixed",
+   "commit": "0f0c608"
+  },
+  {
+   "id": "SEC-4",
+   "severity": "should",
+   "what": "a side could make or confirm a lease after its fence or deadline",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-5",
+   "severity": "should",
+   "what": "rounds, routes and queued data after Owner Stop",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-6",
+   "severity": "should",
+   "what": "a room whose peer never comes was held too long: now 60 s. The proposed broker-wide limit on creating rooms was rejected, because one client could use it to lock out all others; the reviewer accepts that",
+   "disposition": "fixed",
+   "commit": "baa9c00"
+  },
+  {
+   "id": "SEC-7",
+   "severity": "nit",
+   "what": "the room took a broker URL that the CLI would refuse",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-8",
+   "severity": "nit",
+   "what": "the Host ran rounds without a limit, and TURN rounds without a TURN server",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-9",
+   "severity": "nit",
+   "what": "the Host recorded the path the Caller claimed",
+   "disposition": "fixed",
+   "commit": "2f27105"
+  },
+  {
+   "id": "SEC-10",
+   "severity": "should",
+   "what": "a room holder that kept the peer's data and let it out frame by frame could hide a dead socket and put off the 120 s without a route. 7b7a51d brought it in; that a replaced socket started the 120 s again was older",
+   "disposition": "fixed",
+   "commit": "f5ca042"
+  },
+  {
+   "id": "SEC-11",
+   "severity": "should",
+   "what": "a peer that acknowledged very late could hold a paced bulk write back for minutes, and the wait heeded neither the stream's end nor its deadline, so a borrower's teardown stood behind it. 1ee8ce4 brought it in; nothing was written or delivered after an Owner Stop or a deadline",
+   "disposition": "fixed",
+   "commit": "7bdbd29"
+  },
+  {
+   "id": "SEC-12",
+   "severity": "should",
+   "what": "any stream the peer opened on the picture's connection counted as a picture group when it closed, so a peer without the right to the screen could switch the pacing of bulk on and off",
+   "disposition": "fixed",
+   "commit": "7bdbd29"
+  }
+ ],
+ "notes_that_block_nothing": [
+  "a round that waits for an older one could still open and close a local socket after Owner Stop",
+  "under forced direct, authenticated data from the relay was still delivered",
+  "redaction of the lease secret's holders in logs would be a second line; no leak exists",
+  "an attacker on the path who drops data and passes pings keeps light traffic on direct: denial of service only",
+  "round 3 read the three-message commit exchange, added after the code reviewer proved that a Host could commit a lease its Caller refused; the Host ignores the path of the third message, which gains an attacker nothing",
+  "frames kept with an answer in them, and frames kept for the interactive socket of an idle side, can still put off the 120 s: bounded by the number of kept frames and by the lease deadline, without effect on Owner Stop",
+  "a peer that acknowledges falsely can switch the pacing of bulk off, or slow bulk to 128 KiB a second: quality of service only"
+ ],
+ "not_examined": [
+  "the Worker's test suite was not run by the reviewer, its source was read",
+  "quic-go v0.67.0 outside the patch",
+  "the browser bundles",
+  "real devices and the deployed broker"
+ ]
+}

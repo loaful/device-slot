@@ -15,7 +15,9 @@ const never = time.Duration(-1 << 62)
 //   - An answer is a frame whose sender has heard this side ask. Hearing the
 //     peer alone never proves that this side's own direction works.
 //   - Silence is counted only while asking, from the last answer or from one
-//     round trip after the asking began, whichever is later.
+//     round trip after the asking began, whichever is later. On a picture or
+//     bulk socket of the room the peer's data puts it off, for flowGrace at
+//     most.
 type probe struct {
 	slot slot
 	link Link
@@ -37,6 +39,8 @@ type probe struct {
 	answered bool          // since then
 	proven   bool          // answered since it opened or was last silent
 	heard    time.Duration
+	alive    time.Duration // the last frame that proved a route to the peer
+	flow     time.Duration // the last data here that may hold up an answer
 	answer   time.Duration
 	asked    time.Duration // when the peer was last heard asking
 	sent     time.Duration
@@ -61,7 +65,7 @@ type probe struct {
 }
 
 func newProbe(s slot) probe {
-	p := probe{slot: s, heard: never, answer: never, asked: never, sent: never, pinged: never, clean: never, left: never, nextTry: never}
+	p := probe{slot: s, heard: never, alive: never, flow: never, answer: never, asked: never, sent: never, pinged: never, clean: never, left: never, nextTry: never}
 	p.settle()
 	return p
 }
@@ -76,7 +80,7 @@ func (p *probe) open(l Link, now time.Duration) {
 	p.link = l
 	p.settle()
 	p.asking, p.answered, p.proven = false, false, false
-	p.answer, p.asked, p.clean = never, never, never
+	p.answer, p.asked, p.clean, p.flow = never, never, never, never
 	p.sent, p.pinged = never, never
 	p.opened = now
 	p.peerAge, p.peerLoss, p.peerLossSeen = 0, 0, false
@@ -99,12 +103,16 @@ func (p *probe) limit() time.Duration {
 	return silenceUDP
 }
 
-// silence is how long this side has gone without an answer it asked for.
+// silence is how long this side has gone without an answer it asked for. While
+// the peer's data comes through, the answer may only be queued behind it. That
+// holds for as long as a full socket takes to drain, not for as long as data
+// comes: whoever holds the room can keep data and let it out slowly.
 func (p *probe) silence(now time.Duration) time.Duration {
 	if !p.asking || p.link == nil {
 		return 0
 	}
-	return max(0, now-max(p.answer, p.since+p.rtt()))
+	from := max(p.answer, p.since+p.rtt())
+	return max(0, now-max(from, min(p.flow, from+flowGrace)))
 }
 
 // lapsed takes gap, in which this side did not run, off the silence: what
@@ -190,6 +198,11 @@ func (p *probe) take(h header, now time.Duration) bool {
 	}
 	if h.heard {
 		p.answer, p.answered = now, true
+	}
+	// A picture or bulk socket that asks nothing never finds out that it is
+	// dead, so only an answer proves it.
+	if h.heard || !p.asking && p.slot <= slotRelay {
+		p.alive = now
 	}
 	return true
 }

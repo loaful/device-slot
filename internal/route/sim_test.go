@@ -27,6 +27,7 @@ type sim struct {
 	roomCut         [2]bool // by side: its network to the broker is gone
 	stalled         time.Duration
 	roomRate        int // bytes a second and direction, shared by its busy lanes; 0 is no limit
+	roomBuffer      int // bytes a room socket and its path hold before the sender blocks
 	dialTime        time.Duration
 	seat            [2][Classes]*simSock
 	dials, sends    int
@@ -143,10 +144,8 @@ type simSock struct {
 // full reports that the socket's buffers are full, so its writer blocks.
 func (l *simSock) full() bool {
 	s := l.from.s
-	return s.roomRate > 0 && l.busy-s.now > time.Duration(float64(sockBuffer)/float64(s.roomRate)*float64(time.Second))
+	return s.roomRate > 0 && l.busy-s.now > time.Duration(float64(s.roomBuffer)/float64(s.roomRate)*float64(time.Second))
 }
-
-const sockBuffer = 64 << 10
 
 func (l *simSock) Send([]byte) error { return nil }
 func (l *simSock) Close() error {
@@ -799,5 +798,55 @@ func TestDirectOnlySendsNoPacketThroughTheRoom(t *testing.T) {
 	s.run(time.Second)
 	if string(signal) != "offer" || got != 0 {
 		t.Fatalf("signal %q, %d packets through the room", signal, got)
+	}
+}
+
+// Whoever holds the room can keep the peer's data and let it out one frame at
+// a time, also on the sockets that replace the dead one. Data that answers
+// nothing hides neither a dead direction for long nor the end of every route.
+func TestDataWithoutAnAnswerHidesNoDeadRoom(t *testing.T) {
+	for c := Class(0); c < Classes; c++ {
+		for _, reopens := range []bool{false, true} {
+			s := newSim(t, 1, RelayOnly, 2*ms, 40*ms)
+			s.run(2 * time.Second)
+			caller, host := s.side[0], s.side[1]
+			var kept [][]byte
+			host.sel.mu.Lock()
+			p := &host.sel.probes[laneSlot(c)]
+			for range 400 {
+				b := make([]byte, headerBytes+noAck)
+				p.tx++
+				host.sel.cfg.Keys.putHeader(b, p.slot, header{typ: typeData, class: c, counter: p.tx})
+				kept = append(kept, b)
+			}
+			host.sel.mu.Unlock()
+			s.roomCut = [2]bool{!reopens, true}
+			caller.sel.Open(+1)
+			caller.offer(c)
+			from := s.now
+			for _, b := range kept {
+				s.run(500 * ms)
+				if l := s.seat[0][c]; l != nil {
+					caller.sel.ReceiveRoom(c, l, b, func(Class, []byte) {})
+				}
+				if un, past := caller.sel.Unheard(), s.now-from; un < past-time.Second {
+					t.Fatalf("%v, reopens %v: unheard for %v, %v after the cut", c, reopens, un, past)
+				}
+			}
+			within := silenceRoom + 200*ms
+			if c != Interactive { // nor has it measured this socket's round trip
+				within = guessRTT + guessRTT*3/2 + flowGrace + 200*ms
+			}
+			found := false
+			for _, e := range caller.ev {
+				found = found || e.What == "suspect" && e.Slot == "relay/"+c.String() && e.At > from && e.At-from <= within
+			}
+			if !found {
+				t.Errorf("%v, reopens %v: not suspected within %v\n%s", c, reopens, within, s.trace())
+			}
+			if n := caller.count("opened"); reopens && n < Classes+1 {
+				t.Errorf("%v: only %d sockets opened", c, n)
+			}
+		}
 	}
 }

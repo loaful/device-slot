@@ -68,10 +68,38 @@ func TestALostRightMakesNoLease(t *testing.T) {
 			if !errors.Is(err, lost) {
 				t.Fatalf("caller %v, host %v", cerr, herr)
 			}
-			if !tc.caller && cerr == nil {
-				t.Fatal("the Caller has a lease the Host refused")
+			if cerr == nil || herr == nil {
+				t.Fatalf("one side has a lease that the other refused: caller %v, host %v", cerr, herr)
 			}
 		})
+	}
+}
+
+// The Host's right ends while it waits for the Caller's last word.
+func TestAHostThatLostItsRightWhileItWaitedHasNoLease(t *testing.T) {
+	t.Parallel()
+	lost := envelope.New(envelope.CodeLeaseExpired, "the lease is over")
+	var gone atomic.Bool
+	var asked atomic.Int32
+	p := newPair(t, lend.TransportRelay, func(c *Config) {
+		if !c.Caller {
+			c.CheckDeadline = func() error {
+				if gone.Load() {
+					return lost
+				}
+				return nil
+			}
+			return
+		}
+		c.CheckFence = func(string, uint64) error {
+			if asked.Add(1) == 2 { // the Host has answered, the last word is next
+				gone.Store(true)
+			}
+			return nil
+		}
+	})
+	if _, herr := p.handshake(t); !errors.Is(herr, lost) {
+		t.Fatalf("host %v, want its lost right", herr)
 	}
 }
 
@@ -117,6 +145,36 @@ func TestNoRoundAfterTheAccessEnded(t *testing.T) {
 	time.Sleep(time.Second)
 	if err := p.host.AddRoute(newWire(tunnel.PathDirectP2P).ends[1]); err == nil {
 		t.Fatal("a route came in after the stop")
+	}
+}
+
+// A round waits for the sockets of the one before it. When the lease ends
+// meanwhile, it opens none.
+func TestAWaitingRoundEndsWithTheAccess(t *testing.T) {
+	t.Parallel()
+	var begun atomic.Int32
+	release := make(chan struct{})
+	p := newPair(t, lend.TransportAuto, func(c *Config) {
+		c.Round = func(context.Context, lend.RoundRequest) (lend.UDPRoute, *tunnel.PathAttribution, error) {
+			if !c.Caller {
+				begun.Add(1)
+				<-release // slow to give up its sockets
+			}
+			return nil, nil, errors.New("no route")
+		}
+	})
+	p.add(t, newWire(tunnel.PathDirectLAN))
+	p.connect(t)
+	p.host.rounds.start(route.Direct, 1)
+	for begun.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	second := p.host.rounds.start(route.Direct, 2)
+	_ = p.host.CloseDataLane()
+	close(release)
+	<-second
+	if n := begun.Load(); n != 1 {
+		t.Fatalf("%d rounds began, the second after the stop", n)
 	}
 }
 

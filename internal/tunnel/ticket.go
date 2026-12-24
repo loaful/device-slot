@@ -12,6 +12,7 @@
 package tunnel
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -553,4 +554,13 @@ func appendLenStr(b []byte, s string) []byte {
 // handle carriers bind their transcripts to (v0.9.0 spec §5).
 func TicketDigest(t *Ticket) [32]byte {
 	return sha256.Sum256(canonicalTicketPayload(t))
+}
+
+// GenerateX25519Keypair creates a fresh X25519 ephemeral keypair.
+func GenerateX25519Keypair() (*ecdh.PrivateKey, error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeInternal, "generate x25519 keypair: %v", err)
+	}
+	return priv, nil
 }

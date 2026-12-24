@@ -654,6 +654,7 @@ type LeaseConfig struct {
 // LeaseTiming is how long the parts of a lease's handshake took.
 type LeaseTiming struct {
 	Met          time.Time // when a route first answered
+	Answered     bool      // the Host answered the Caller's Hello
 	QUIC, Commit time.Duration
 }
 

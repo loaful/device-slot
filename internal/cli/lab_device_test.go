@@ -34,6 +34,7 @@ const (
 	labPingService = "shell:labping " // with a number: one answer, then its end
 
 	labFiles = "/lab/" // a pull from here lasts until the test ends it
+	labFast  = labFiles + "fast"
 )
 
 var labMarker = []byte("LABM") // then the time the frame was made and its padding
@@ -460,7 +461,10 @@ func (d *labDevice) serveSync(conn net.Conn) {
 				_ = chunk("DONE", nil)
 				continue
 			}
-			stop, h, buf := d.pullStop(name), sha256.New(), make([]byte, labChunk)
+			stop, h, buf, every := d.pullStop(name), sha256.New(), make([]byte, labChunk), labChunkEvery
+			if name == labFast {
+				buf, every = make([]byte, 64<<10), 0
+			}
 			for ended := false; !ended; {
 				labFill(buf)
 				h.Write(buf)
@@ -472,7 +476,7 @@ func (d *labDevice) serveSync(conn net.Conn) {
 					ended = true
 				case <-d.closing:
 					return
-				case <-time.After(labChunkEvery):
+				case <-time.After(every):
 				}
 			}
 			d.setSum(name, h)
@@ -483,7 +487,7 @@ func (d *labDevice) serveSync(conn net.Conn) {
 	}
 }
 
-// A transfer moves 160 KB a second.
+// A transfer moves 160 KB a second, one of labFast as much as fits.
 const (
 	labChunk      = 4 << 10
 	labChunkEvery = 25 * time.Millisecond

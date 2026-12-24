@@ -290,6 +290,9 @@ func (r *rounds) start(k route.Kind, id uint32) <-chan struct{} {
 		if old != nil {
 			<-old.done
 		}
+		if ctx.Err() != nil {
+			return // the lease ended meanwhile: no socket is opened for it
+		}
 		u, _, err := r.c.cfg.Round(ctx, lend.RoundRequest{
 			Class: classes[k], Timeout: roundTimeout, Remote: s.remote,
 			Send: func(sctx context.Context, w lend.PathCandidates) error { return r.send(ctx, k, s, w) },

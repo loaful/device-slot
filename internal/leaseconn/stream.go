@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +28,10 @@ type counters struct{ tx, rx atomic.Uint64 }
 type stream struct {
 	*quic.Stream
 	n *counters
+
+	mu    sync.Mutex
+	until time.Time     // the write deadline
+	moved chan struct{} // closed when until changes
 }
 
 func (s *stream) Read(p []byte) (int, error) {
@@ -42,6 +47,56 @@ func (s *stream) Write(p []byte) (int, error) {
 }
 
 func (s *stream) CloseWrite() error { return s.Stream.Close() }
+
+func (s *stream) SetDeadline(t time.Time) error {
+	s.moveDeadline(t)
+	return s.Stream.SetDeadline(t)
+}
+
+func (s *stream) SetWriteDeadline(t time.Time) error {
+	s.moveDeadline(t)
+	return s.Stream.SetWriteDeadline(t)
+}
+
+func (s *stream) moveDeadline(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.until = t
+	if s.moved != nil {
+		close(s.moved)
+		s.moved = nil
+	}
+}
+
+// pause holds a writer back for d, and no longer than a Write would block: it
+// ends with the write side and at the write deadline, also one set meanwhile.
+// So a peer that slows bulk down holds up nobody who closes the stream, and
+// CloseDataLane, which aborts every stream, ends every pause.
+func (s *stream) pause(d time.Duration, freed <-chan struct{}) {
+	for end := time.Now().Add(d); ; {
+		s.mu.Lock()
+		if s.moved == nil {
+			s.moved = make(chan struct{})
+		}
+		moved, left := s.moved, time.Until(end)
+		if !s.until.IsZero() {
+			left = min(left, time.Until(s.until))
+		}
+		s.mu.Unlock()
+		if left <= 0 {
+			return
+		}
+		select {
+		case <-moved:
+		case <-time.After(left):
+			return
+		case <-s.Context().Done():
+			return
+		case <-freed:
+			return
+		}
+	}
+}
 
 // Close ends both directions; what was written still arrives. A Write blocked
 // on flow control is expired first: quic-go does not wake a writer when Close
@@ -116,8 +171,19 @@ func (g *guarded) Write(p []byte) (int, error) {
 	if g.asked.Load() == 0 {
 		g.asked.CompareAndSwap(0, time.Now().UnixNano())
 	}
-	n, err := g.FenceGuard.Write(p)
-	return n, g.why(err)
+	if g.class != route.Bulk {
+		n, err := g.FenceGuard.Write(p)
+		return n, g.why(err)
+	}
+	// The guard checks the fence after each wait.
+	for n := 0; ; {
+		part := p[n:min(len(p), n+bulkChunk)]
+		g.c.awaitBulk(g.raw.(*stream), len(part))
+		m, err := g.FenceGuard.Write(part)
+		if n += m; err != nil || n == len(p) {
+			return n, g.why(err)
+		}
+	}
 }
 
 func (g *guarded) why(err error) error {
@@ -160,6 +226,9 @@ func (g *guarded) Close() error {
 		g.c.mu.Unlock()
 		if g.opened {
 			g.c.open.Add(-1)
+		}
+		if _, ok := g.raw.(*groupRaw); ok { // the peer may open other streams there
+			g.c.pace.shown(-1)
 		}
 	}
 	return g.FenceGuard.Close()
@@ -301,6 +370,7 @@ func (c *Conn) newGroup(raw *groupRaw) (tunnel.Group, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.pace.shown(1)
 	return &group{guarded: g, raw: raw}, nil
 }
 
