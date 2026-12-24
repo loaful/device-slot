@@ -46,6 +46,18 @@ type labDevice struct {
 	deltaBytes int
 	still      atomic.Bool  // the screen does not move
 	pushed     atomic.Int64 // bytes of files under labFiles
+	jars       atomic.Int64 // how often the screen's server was pushed
+	encoders   atomic.Int64 // how many encoders were started
+	encoding   atomic.Int64 // how many run
+
+	// What the encoder of the direct tier makes, when it is more than the
+	// relay's.
+	highKeyBytes, highDeltaBytes int
+	// How long the server takes until it listens, and its encoder from the
+	// connection to the first frame.
+	launch, encode time.Duration
+	oneEncoder     bool                         // a second encoder beside a running one fails
+	atServer       atomic.Pointer[func(string)] // hears "launch" and "connect"
 
 	// set before the lease begins, for an Owner Stop at a certain moment
 	cleanupDelay time.Duration // each verification of the screen's cleanup
@@ -61,6 +73,8 @@ type labDevice struct {
 	secondCh map[string]chan struct{}
 	resetCh  map[string]chan struct{}
 	conns    map[net.Conn]struct{}
+	servers  map[string]string // scid -> arguments of a running server
+	hangUps  map[string]net.Conn
 	taps     map[uint64]int // how often each touch arrived
 	pings    map[string]int // and each command
 	closing  chan struct{}
@@ -77,6 +91,7 @@ func startLabDevice(t testing.TB, d *labDevice) *labDevice {
 	d.files, d.sums, d.stops = map[string][]byte{}, map[string]string{}, map[string]chan struct{}{}
 	d.procs, d.accepts = map[int]string{}, map[string]int{}
 	d.secondCh, d.resetCh = map[string]chan struct{}{}, map[string]chan struct{}{}
+	d.servers, d.hangUps = map[string]string{}, map[string]net.Conn{}
 	d.conns, d.taps, d.pings = map[net.Conn]struct{}{}, map[uint64]int{}, map[string]int{}
 	d.wg.Go(func() {
 		for {
@@ -203,10 +218,11 @@ func (d *labDevice) handleShell(conn net.Conn, cmd string) {
 		if len(jm) != 2 || !okS {
 			return
 		}
-		mutating := strings.Contains(cmd, "kill -TERM") || strings.Contains(cmd, "rm -f")
 		d.mu.Lock()
-		if mutating {
+		if strings.Contains(cmd, "rm -f") {
 			delete(d.files, jm[1])
+		}
+		if strings.Contains(cmd, "kill -TERM") {
 			for pid, cl := range d.procs {
 				if strings.Contains(cl, "scid="+scid) {
 					delete(d.procs, pid)
@@ -221,6 +237,9 @@ func (d *labDevice) handleShell(conn net.Conn, cmd string) {
 			}
 		}
 		d.mu.Unlock()
+		if !strings.Contains(cmd, `[ -e "$JAR" ]`) {
+			jarExists = false // the command does not ask for it
+		}
 		if !jarExists && !procFound {
 			_, _ = conn.Write([]byte("DS_SCREEN_CLEAN=1\n"))
 		} else {
@@ -234,18 +253,36 @@ func (d *labDevice) handleShell(conn net.Conn, cmd string) {
 		if len(jm) != 2 || !okS {
 			return
 		}
+		d.tell("launch")
 		d.mu.Lock()
 		d.nextPID++
 		pid := d.nextPID
 		d.procs[pid] = "app_process / com.genymobile.scrcpy.Server scid=" + scid
-		d.secondCh[scid] = make(chan struct{})
-		d.resetCh[scid] = make(chan struct{}, 8)
+		d.servers[scid], d.hangUps[scid] = cmd, conn
+		if d.files[jm[1]] == nil {
+			d.mu.Unlock()
+			_, _ = io.WriteString(conn, "Error: Could not find or load main class\n")
+			return
+		}
+		if strings.Contains(cmd, "cleanup=true") {
+			delete(d.files, jm[1]) // scrcpy's CleanUp process does so at once
+		}
 		d.mu.Unlock()
 		_, _ = fmt.Fprintf(conn, "DS_SCREEN_PID=%d\n", pid)
+		up := time.AfterFunc(d.launch, func() {
+			d.mu.Lock()
+			d.secondCh[scid] = make(chan struct{})
+			d.resetCh[scid] = make(chan struct{}, 8)
+			d.mu.Unlock()
+		})
 		_, _ = io.Copy(io.Discard, conn)
+		up.Stop()
 		d.mu.Lock()
 		delete(d.procs, pid)
-		delete(d.files, jm[1])
+		delete(d.servers, scid)
+		if strings.Contains(cmd, "cat >/dev/null") && strings.Contains(cmd[strings.Index(cmd, "cat >/dev/null"):], "rm -f") {
+			delete(d.files, jm[1])
+		}
 		d.mu.Unlock()
 		return
 	}
@@ -260,7 +297,7 @@ func (d *labDevice) handleScrcpy(conn net.Conn, scid string) {
 	if sec != nil { // before that the server does not listen yet
 		d.accepts[scid]++
 	}
-	acc := d.accepts[scid]
+	acc, args := d.accepts[scid], d.servers[scid]
 	d.mu.Unlock()
 	if sec == nil || acc > 2 {
 		_ = adbproto.WriteFAIL(conn, "refused")
@@ -268,14 +305,36 @@ func (d *labDevice) handleScrcpy(conn net.Conn, scid string) {
 	}
 	_ = adbproto.WriteOKAY(conn)
 	if acc == 1 {
-		d.serveVideo(conn, sec, rst)
+		d.tell("connect")
+		d.serveVideo(conn, args, sec, rst)
 		return
 	}
 	close(sec)
 	d.serveControl(conn, rst)
 }
 
-func (d *labDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan struct{}) {
+func (d *labDevice) tell(what string) {
+	if f := d.atServer.Load(); f != nil {
+		(*f)(what)
+	}
+}
+
+// killParked ends every server that nobody has connected to, as Android does
+// when it wants the memory.
+func (d *labDevice) killParked() (n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for scid := range d.servers {
+		if d.accepts[scid] == 0 {
+			_ = d.hangUps[scid].Close()
+			delete(d.secondCh, scid)
+			n++
+		}
+	}
+	return n
+}
+
+func (d *labDevice) serveVideo(conn net.Conn, args string, sec <-chan struct{}, rst <-chan struct{}) {
 	if d.atVideo != nil {
 		d.atVideo()
 	}
@@ -284,6 +343,19 @@ func (d *labDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan st
 	case <-sec:
 	case <-d.closing:
 		return
+	}
+	d.encoders.Add(1)
+	if n := d.encoding.Add(1); n > 1 && d.oneEncoder {
+		d.encoding.Add(-1)
+		return
+	}
+	defer d.encoding.Add(-1)
+	if !d.pause(d.encode) {
+		return
+	}
+	keyBytes, deltaBytes := d.keyBytes, d.deltaBytes
+	if d.highDeltaBytes > 0 && strings.Contains(args, "video_bit_rate=8000000") {
+		keyBytes, deltaBytes = d.highKeyBytes, d.highDeltaBytes
 	}
 	var name [64]byte
 	copy(name[:], "Lab_Phone")
@@ -305,9 +377,9 @@ func (d *labDevice) serveVideo(conn net.Conn, sec <-chan struct{}, rst <-chan st
 	}
 	frame := func(isKey bool) bool {
 		pts += uint64(max(d.frameEvery, time.Millisecond) / time.Microsecond)
-		flags, data, size := pts, delta, d.deltaBytes
+		flags, data, size := pts, delta, deltaBytes
 		if isKey {
-			flags, data, size = pts|screen.ScrcpyPacketFlagKeyFrame, key, d.keyBytes
+			flags, data, size = pts|screen.ScrcpyPacketFlagKeyFrame, key, keyBytes
 		}
 		data = append(append([]byte(nil), data...), labMarker...)
 		data = fmt.Appendf(data, "%016x", int64(labNow()))
@@ -445,6 +517,9 @@ func (d *labDevice) serveSync(conn net.Conn) {
 				}
 			}
 			d.setSum(name, h)
+			if strings.Contains(name, "/ds-screen-") {
+				d.jars.Add(1)
+			}
 			d.mu.Lock()
 			d.files[name] = file.Bytes()
 			d.mu.Unlock()

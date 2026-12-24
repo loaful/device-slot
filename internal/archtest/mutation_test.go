@@ -156,8 +156,8 @@ func gateMutants() []gateMutant {
 		// waits on the startup rollback's device verification again.
 		r1bound("R1_startup_cleanup_on_barrier", "screen", gateMutant{
 			File:   "internal/screen/session.go",
-			Anchor: "\t\tif cfg.DeferDeviceCleanup {",
-			Repl:   "\t\tif false && cfg.DeferDeviceCleanup {",
+			Anchor: "\tif !s.cfg.DeferDeviceCleanup {",
+			Repl:   "\tif true || !s.cfg.DeferDeviceCleanup {",
 		}),
 		// Review S2-5: the control-socket revoke no longer waits for the
 		// holder's verified cleanup, so `lend stop` releases a slot whose

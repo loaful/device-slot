@@ -57,17 +57,18 @@ type labViewer struct {
 	wmu sync.Mutex
 	gen string
 
-	mu       sync.Mutex
-	hello    screen.HelloMessage
-	shown    []time.Duration // when each frame arrived
-	made     []time.Duration // when the phone made it
-	keys     int
-	hellos   int
-	tapped   map[uint64]time.Duration // input ID -> when it was sent
-	answered []time.Duration          // when each input was
-	took     []time.Duration          // and after how long
-	refused  int
-	end      string // the terminal record
+	mu        sync.Mutex
+	hello     screen.HelloMessage
+	shown     []time.Duration // when each frame arrived
+	made      []time.Duration // when the phone made it
+	keys      int
+	lastBytes int // of the last frame
+	hellos    int
+	tapped    map[uint64]time.Duration // input ID -> when it was sent
+	answered  []time.Duration          // when each input was
+	took      []time.Duration          // and after how long
+	refused   int
+	end       string // the terminal record
 
 	first chan struct{} // the first frame
 	done  chan struct{} // the reader ended
@@ -156,7 +157,7 @@ func (v *labViewer) read() {
 			if len(v.shown) == 0 {
 				close(v.first)
 			}
-			v.shown, v.made = append(v.shown, now), append(v.made, made)
+			v.shown, v.made, v.lastBytes = append(v.shown, now), append(v.made, made), len(f.AnnexB)
 			if f.Flags&screen.FlagVideoKeyFrame != 0 {
 				v.keys++
 			}
