@@ -487,9 +487,11 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	p.host.OnTerminal(func(tunnel.TerminalNotice) { _ = p.host.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), hang)
 	defer cancel()
+	begin := time.Now()
 	if err := p.caller.SendTerminal(ctx, tunnel.CtlTypeCallerReleased, ""); err != nil {
 		t.Fatalf("not confirmed: %v", err)
 	}
+	promised(t, "the confirmation", time.Since(begin), 2*time.Second)
 	if got := p.host.CloseReport().Cause; got != tunnel.CauseCallerReleased {
 		t.Fatalf("cause = %q", got)
 	}
