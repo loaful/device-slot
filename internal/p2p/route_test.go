@@ -24,7 +24,7 @@ func TestRoundFindsAPinnedRoute(t *testing.T) {
 	exchange(t, c.r, h.r)
 	buf := make([]byte, 2048)
 	ended := make(chan error, 1)
-	go func() { _, err := h.r.Read(buf); ended <- err }()
+	go func() { _, _, err := h.r.Read(buf); ended <- err }()
 	begin := time.Now()
 	_, _ = h.r.Close(), c.r.Close()
 	if d := time.Since(begin); d > 20*time.Millisecond {
@@ -97,6 +97,9 @@ func TestALaterRoundLeavesTheOlderRoute(t *testing.T) {
 				}
 			}
 		})
+		if class == lend.ClassTURN && (c.r.Rebind() || h.r.Rebind()) {
+			t.Fatal("a route over an allocation says that it can move")
+		}
 		routes = append(routes, [2]lend.UDPRoute{c.r, h.r})
 		if len(ufrags) != i+1 {
 			t.Fatalf("round %d used old credentials", i+1)

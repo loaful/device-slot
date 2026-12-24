@@ -227,12 +227,20 @@ func (e *wireEnd) Send(b []byte) error {
 	return nil
 }
 
-func (e *wireEnd) Read(b []byte) (int, error) {
+// The wire has one way, which neither side can leave.
+func (e *wireEnd) Ask(b []byte) error                 { return e.Send(b) }
+func (e *wireEnd) Answer(_ route.Way, b []byte) error { return e.Send(b) }
+func (e *wireEnd) Settle(route.Way) bool              { return true }
+func (e *wireEnd) Seek()                              {}
+func (e *wireEnd) Rebind() bool                       { return false }
+func (e *wireEnd) Adopt(lend.UDPRoute) bool           { return false }
+
+func (e *wireEnd) Read(b []byte) (int, route.Way, error) {
 	select {
 	case p := <-e.in:
-		return copy(b, p), nil
+		return copy(b, p), nil, nil
 	case <-e.done:
-		return 0, net.ErrClosed
+		return 0, nil, net.ErrClosed
 	}
 }
 

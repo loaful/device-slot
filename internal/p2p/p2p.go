@@ -26,6 +26,7 @@ import (
 const (
 	iceMaxBindingRequests     uint16 = 7
 	iceCheckInterval                 = 200 * time.Millisecond
+	iceLastAnswer                    = 300 * time.Millisecond // to the last check of a pair
 	iceKeepaliveInterval             = 2 * time.Second
 	iceRelayAcceptanceMinWait        = 2 * time.Second // S2 = Single-pass (pion default)
 	hostWaveSettleDelay              = 50 * time.Millisecond
@@ -70,6 +71,13 @@ var _ lend.DirectProvider = (*Provider)(nil)
 // NewProvider returns the production provider.
 func NewProvider() *Provider {
 	return &Provider{}
+}
+
+func (pr *Provider) checkInterval() time.Duration {
+	if pr.ICECheckIntervalOverride > 0 {
+		return pr.ICECheckIntervalOverride
+	}
+	return iceCheckInterval
 }
 
 func (pr *Provider) buildFilteredNet(ctx context.Context, role string, stunHost string, stunPort int, stunTimeout time.Duration, turnHost string, turnPort int) *FilteredNet {
@@ -249,10 +257,6 @@ func (pr *Provider) newGrantedICEAgent(
 		// runs through TURN (no host or srflx check can win).
 		candTypes = []ice.CandidateType{ice.CandidateTypeRelay}
 	}
-	checkInt := iceCheckInterval
-	if pr.ICECheckIntervalOverride > 0 {
-		checkInt = pr.ICECheckIntervalOverride
-	}
 	relayMinWait := iceRelayAcceptanceMinWait
 	if class == lend.ClassTURN {
 		relayMinWait = 0 // every pair runs through the relay: nothing better to wait for
@@ -266,7 +270,7 @@ func (pr *Provider) newGrantedICEAgent(
 		ice.WithLoggerFactory(noopLoggerFactory{}),
 		ice.WithNet(fnet),
 		ice.WithMaxBindingRequests(iceMaxBindingRequests),
-		ice.WithCheckInterval(checkInt),
+		ice.WithCheckInterval(pr.checkInterval()),
 		ice.WithKeepaliveInterval(iceKeepaliveInterval),
 		// The route selector judges a silent path and may want the same
 		// sockets again when it comes back; ICE never gives them up.
@@ -316,9 +320,13 @@ func (pr *Provider) newGrantedICEAgent(
 type iceNegotiationResult struct {
 	pathKind  tunnel.PathKind
 	pktConn   *icePacketConn
+	sock      *pinnedUDPConn          // of the pair, nil when it goes through this side's TURN client
+	named     func() []netip.AddrPort // the peer's own addresses, once its waves are over
 	stopWaves func()
 }
 
+// runICENegotiation returns, beside an error that only says that no pair
+// answered, a result without a connection: what the two sides told each other.
 func (pr *Provider) runICENegotiation(
 	iceCtx context.Context,
 	parentCtx context.Context,
@@ -561,9 +569,11 @@ func (pr *Provider) runICENegotiation(
 	// after checking waveCtx.Err()) so local waveCtx or directCtx cancellation
 	// never triggers SetWriteDeadline on a live WebSocket connection.
 	sendErrCh := make(chan error, 1)
+	ownWavesOver := make(chan struct{})
 	sendWG.Add(1)
 	go func() {
 		defer sendWG.Done()
+		defer close(ownWavesOver)
 		settle := time.NewTimer(hostWaveSettleDelay)
 		if !effectiveSTUN && !effectiveTURN {
 			// Nothing slower than a host candidate is gathered, so the end of
@@ -773,6 +783,7 @@ func (pr *Provider) runICENegotiation(
 		waveNum              int
 		remoteRelayMu        sync.Mutex
 		signaledRemoteRelays = map[netip.AddrPort]struct{}{}
+		named                []netip.AddrPort // of the peer's other candidates
 	)
 	addWave := func(w lend.PathCandidates) {
 		waveNum++
@@ -859,11 +870,13 @@ func (pr *Provider) runICENegotiation(
 				if item.cand.NetworkType() == ice.NetworkTypeUDP6 {
 					remoteV6HostCount++
 				}
+				remoteRelayMu.Lock()
 				if item.cand.Type() == ice.CandidateTypeRelay {
-					remoteRelayMu.Lock()
 					signaledRemoteRelays[item.ap] = struct{}{}
-					remoteRelayMu.Unlock()
+				} else {
+					named = append(named, item.ap)
 				}
+				remoteRelayMu.Unlock()
 				rec.recordAccepted(item.cand)
 				if waveNum == 2 {
 					if item.cand.Type() == ice.CandidateTypeRelay {
@@ -986,6 +999,41 @@ func (pr *Provider) runICENegotiation(
 		}
 	}()
 
+	// Every pair is known once both sides' waves are over, and its checks are used
+	// up soon after. The rest of the round would be spent in silence, while the
+	// route it leaves can go on asking. Pairs over TURN begin when the server
+	// lets them, so a round with TURN has all its time.
+	sendWG.Add(1)
+	go func() {
+		defer sendWG.Done()
+		<-ownWavesOver
+		select {
+		case <-remoteWavesOver:
+		case <-dialCtx.Done():
+			return
+		}
+		remoteRelayMu.Lock()
+		turn := effectiveTURN || len(signaledRemoteRelays) > 0
+		remoteRelayMu.Unlock()
+		if turn {
+			return
+		}
+		spent := time.NewTimer(time.Duration(iceMaxBindingRequests+1)*pr.checkInterval() + iceLastAnswer)
+		defer spent.Stop()
+		select {
+		case <-spent.C:
+			cancelDial()
+		case <-dialCtx.Done():
+		}
+	}()
+
+	peerNamed := func() []netip.AddrPort {
+		remoteRelayMu.Lock()
+		defer remoteRelayMu.Unlock()
+		return slices.Clone(named)
+	}
+	unreached := &iceNegotiationResult{named: peerNamed}
+
 	var iceConn *ice.Conn
 	if isCaller {
 		iceConn, err = agent.Dial(dialCtx, remoteUfrag, remotePwd)
@@ -1010,7 +1058,7 @@ func (pr *Provider) runICENegotiation(
 			if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSFailed() > 0 || fnet.TURNAllocRequests() > 0) {
 				rec.setFailure(FailureTURNUnreachable)
 			}
-			return nil, parentCtx.Err()
+			return unreached, parentCtx.Err()
 		}
 		if serr := checkSignalingErr(); serr != nil {
 			return nil, serr
@@ -1021,12 +1069,12 @@ func (pr *Provider) runICENegotiation(
 		default:
 		}
 		if effectiveTURN && relayGathered == 0 && (fnet.TURNDNSFailed() > 0 || fnet.TURNAllocRequests() > 0) {
-			return nil, rec.fallbackError(FailureTURNUnreachable, err)
+			return unreached, rec.fallbackError(FailureTURNUnreachable, err)
 		}
 		if stunEnabled && srflxGathered == 0 && (fnet.STUNDNSRefused() > 0 || fnet.STUNRequestsSent() > 0) {
-			return nil, rec.fallbackError(FailureSTUNUnreachable, err)
+			return unreached, rec.fallbackError(FailureSTUNUnreachable, err)
 		}
-		return nil, rec.fallbackError(FailureICETimeout, err)
+		return unreached, rec.fallbackError(FailureICETimeout, err)
 	}
 
 	pair, err := agent.GetSelectedCandidatePair()
@@ -1057,6 +1105,7 @@ func (pr *Provider) runICENegotiation(
 	var (
 		localAddr *net.UDPAddr
 		bufTarget udpBufferSetter
+		sock      *pinnedUDPConn
 		keepPair  func(local, remote ice.Candidate) bool
 	)
 
@@ -1109,6 +1158,7 @@ func (pr *Provider) runICENegotiation(
 		if bs, okBS := pinnedInner.(udpBufferSetter); okBS {
 			bufTarget = bs
 		}
+		sock = pinnedConn
 		keepPair = func(local, remote ice.Candidate) bool {
 			return samePinnedEndpoint(fnet, localSockAP, pinnedConn, remoteAP, local, remote)
 		}
@@ -1194,6 +1244,8 @@ func (pr *Provider) runICENegotiation(
 	return &iceNegotiationResult{
 		pathKind:  pathKind,
 		pktConn:   pktConn,
+		sock:      sock,
+		named:     peerNamed,
 		stopWaves: stopWaves,
 	}, nil
 }

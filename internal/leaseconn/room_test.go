@@ -36,10 +36,12 @@ func TestAConnectionWaitsForItsOwnSocket(t *testing.T) {
 	for _, late := range []string{"caller", "host"} {
 		t.Run(late, func(t *testing.T) {
 			t.Parallel()
-			p := newPair(t, lend.TransportRelay, nil)
 			until := make(chan struct{})
-			side := map[string]*Conn{"caller": p.caller, "host": p.host}[late]
-			side.cfg.Room = lateRoom{side.cfg.Room, route.Picture, until}
+			p := newPair(t, lend.TransportRelay, func(c *Config) {
+				if c.Caller == (late == "caller") {
+					c.Room = lateRoom{c.Room, route.Picture, until}
+				}
+			})
 			var early atomic.Int64
 			pc := p.caller.lanes[route.Picture].pc
 			send := pc.send
