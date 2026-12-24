@@ -3,6 +3,7 @@ package screen_test
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,16 @@ func TestCaptureDeathRestartsOnTheSameLocalConnection(t *testing.T) {
 			up.SetContinuous(20*time.Millisecond, 512)
 			pair, lc := startStreaming(t, routes, up)
 
-			up.CrashScrcpyForTest(t, crashLine)
+			// The output and the video come over connections of their own, and
+			// only what the Host has read of the one when the other ends can be
+			// in its log.
+			up.LogScrcpyForTest(t, crashLine)
+			for end := time.Now().Add(10 * time.Second); !slices.Contains(pair.screen.ServerLogForTest(), crashLine); time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("the Host has read %q of the server's output", pair.screen.ServerLogForTest())
+				}
+			}
+			up.CrashScrcpyForTest(t)
 			recs, _ := waitLiveOn(lc, "2")
 
 			if n := countType(recs, screen.RecordEnd); n != 0 {
@@ -90,10 +100,10 @@ func TestCaptureDeathRestartsAreBounded(t *testing.T) {
 	up.SetContinuous(20*time.Millisecond, 512)
 	_, lc := startStreaming(t, directOnly, up)
 	for _, gen := range []string{"2", "3", "4"} {
-		up.CrashScrcpyForTest(t, "")
+		up.CrashScrcpyForTest(t)
 		waitLiveOn(lc, gen)
 	}
-	up.CrashScrcpyForTest(t, "")
+	up.CrashScrcpyForTest(t)
 	recs := lc.waitFor(5*time.Second, "terminal end", func(r []screen.RawRecord) bool { return countType(r, screen.RecordEnd) >= 1 })
 	for _, r := range recs {
 		if r.Type == screen.RecordEnd {
@@ -117,7 +127,7 @@ func TestCaptureDeathNeverRestartsAfterStop(t *testing.T) {
 	if err := pair.bridge.Revoke(envelope.CodePreempted); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
-	up.CrashScrcpyForTest(t, "")
+	up.CrashScrcpyForTest(t)
 	time.Sleep(700 * time.Millisecond)
 	if n := up.InstanceCountForTest(); n != 1 {
 		t.Fatalf("scrcpy-server launched %d times after Stop, want 1", n)
