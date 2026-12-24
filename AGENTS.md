@@ -53,4 +53,6 @@ Go 1.27 CLI (`github.com/loaful/device-slot`). `cmd/device-slot/main.go` is a th
 
 ## Full verification
 
+`third_party/quic-go` is quic-go v0.67.0 plus `third_party/quic-go.patch` (`Conn.PathChanged`) and nothing else; `go.mod` replaces the module with it. Change it only through the patch, then run `scripts/check-quic-patch.sh`, which compares the copy with the published module and runs the upstream tests with and without the patch.
+
 Run `make gate` (builds `bin/device-slot`, checks `gofmt`, `go vet`, `go test -race -count=1 ./...`, and runs `verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot`) and `make dist` from a clean tree to build cross-compiled tarballs and `SHA256SUMS`. Opt-in benchmarks (`DEVICE_SLOT_RUN_BENCH=1`) and real CoreSimulator tests (`DEVICE_SLOT_RUN_SIMULATOR=1`, using throwaway `/tmp/ds-sim-*` `--set` device sets for rows I1 and M5) are skipped under default `go test`. When adding or modifying a verb, run `go test ./internal/cli -run TestSkillDoesNotDrift -update`.

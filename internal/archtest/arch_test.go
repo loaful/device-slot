@@ -73,6 +73,16 @@ var noTCPListenPkgs = []string{
 	"internal/upgrade",
 }
 
+// upstreamCopy is another module's source kept in this repository. It was as
+// free of these rules in the module cache; scripts/check-quic-patch.sh holds
+// it to the published module.
+const upstreamCopy = "third_party/quic-go"
+
+func isUpstreamCopy(root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	return err == nil && filepath.ToSlash(rel) == upstreamCopy
+}
+
 var userHomePathRe = regexp.MustCompile(`/(?:Users|home)/[A-Za-z0-9._-]+`)
 
 func moduleRoot(t *testing.T) string {
@@ -104,7 +114,7 @@ func sources(t *testing.T, root string) []file {
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if p != root && (name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".")) {
+			if p != root && (name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".")) || isUpstreamCopy(root, p) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -412,9 +422,16 @@ func TestEnvChokePointCatchesPlantedViolations(t *testing.T) {
 		"internal/a/a.go":    "package a\nimport \"os\"\nvar X = os.Getenv(\"HOME\")\n",
 		"internal/b/b.go":    "package b\nimport o \"os\"\nvar X = o.Environ()\n",
 		"internal/cli/ok.go": "package cli\nimport \"os\"\nvar X = os.Getenv(\"HOME\")\n",
+
+		// The copy of upstream quic-go is exempt, anything beside it is not.
+		"third_party/quic-go/ok.go": "package quic\nimport \"os\"\nvar X = os.Getenv(\"QLOGDIR\")\n",
+		"third_party/other/bad.go":  "package other\nimport \"os\"\nvar X = os.Getenv(\"HOME\")\n",
 	})
 	bad := envViolations(t, root)
-	for _, want := range []string{"internal/a/a.go", "internal/b/b.go"} {
+	if containsFile(bad, "third_party/quic-go/ok.go") {
+		t.Errorf("the upstream copy was flagged")
+	}
+	for _, want := range []string{"internal/a/a.go", "internal/b/b.go", "third_party/other/bad.go"} {
 		if !containsFile(bad, want) {
 			t.Errorf("planted env read in %s not caught; got:\n%s", want, strings.Join(bad, "\n"))
 		}
