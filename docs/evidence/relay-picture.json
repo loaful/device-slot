@@ -1,0 +1,124 @@
+{
+  "deployed_relay": {
+    "recorded_at": "2026-12-24",
+    "setup": "the lease transport through the deployed broker, both ends on one Mac, one direction on a lease of its own, 6 s after 2 s of start, directions alternating",
+    "runs": 5,
+    "up_mb_s": [
+      7.39,
+      6.9,
+      9.37,
+      7.17,
+      8.74
+    ],
+    "down_mb_s": [
+      8.88,
+      6.24,
+      8.83,
+      5.8,
+      7.04
+    ],
+    "up_mb_s_median": 7.39,
+    "down_mb_s_median": 7.04
+  },
+  "lab_before": {
+    "recorded_at": "2026-12-24T05:47:49Z",
+    "commit": "d67da44df0c1785c11cced08d3593abfc9ab6f82",
+    "relay": {
+      "rtt_ms": 400,
+      "runs": 5,
+      "swipe_fps": [
+        20.2,
+        17.3,
+        19.7,
+        17.3,
+        18.3
+      ],
+      "swipe_fps_median": 18.3,
+      "swipe_fps_median_not_shifted": 8.2
+    },
+    "turn": {
+      "rtt_ms": 100,
+      "runs": 5,
+      "swipe_fps": [
+        20.2,
+        19.7,
+        20.2,
+        20.2,
+        20.2
+      ],
+      "swipe_fps_median": 20.2,
+      "swipe_fps_median_not_shifted": 20.2
+    },
+    "slow_link": {
+      "relay_bytes_per_s": 400000,
+      "runs": 5,
+      "fps": [
+        19.9,
+        20,
+        20,
+        20,
+        20
+      ],
+      "fps_median": 20,
+      "tap_ack_ms": [
+        403.3,
+        403.9,
+        403.5,
+        402.6,
+        402.8
+      ],
+      "tap_ack_ms_median": 403.3,
+      "encoder_restarts": 0,
+      "picture_age_ms_median": 201.6
+    },
+    "slower_link": {
+      "relay_bytes_per_s": 200000,
+      "runs": 5,
+      "fps": [
+        20,
+        20,
+        20,
+        20,
+        20
+      ],
+      "fps_median": 20,
+      "tap_ack_ms": [
+        405.4,
+        403.8,
+        404.7,
+        404.3,
+        405.1
+      ],
+      "tap_ack_ms_median": 404.7,
+      "encoder_restarts": 0,
+      "picture_age_ms_median": 214.1
+    },
+    "messages": {
+      "runs": 5,
+      "moving_per_s_each": [
+        93.7,
+        93.4,
+        95.9,
+        94.6,
+        95.2
+      ],
+      "moving_per_s": 94.6,
+      "still_per_s_each": [
+        8.2,
+        8.4,
+        8.1,
+        8.1,
+        7.9
+      ],
+      "still_per_s": 8.1,
+      "moving_per_s_by_lane": {
+        "bulk c2h": 0.1,
+        "bulk h2c": 0.2,
+        "interactive c2h": 25.7,
+        "interactive h2c": 22.7,
+        "picture c2h": 21.7,
+        "picture h2c": 24.6
+      }
+    }
+  }
+}
