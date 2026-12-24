@@ -149,3 +149,37 @@ func waitLiveOnNewer(lc *localScreenConn, gens int) ([]screen.RawRecord, string)
 	g := helloGens(recs)
 	return recs, g[len(g)-1]
 }
+
+// The direct route dies again while the sharper capture is still starting:
+// the running one goes on as if nothing had been tried, and the one that came
+// too late is ended.
+func TestLateSharperCaptureIsEnded(t *testing.T) {
+	t.Parallel()
+	pair, lc, up := swapPair(t)
+	pair.wire.Cut.Store(true)
+	waitLiveOn(lc, "2")
+	waitServers(t, up, 1)
+	up.SetBindDelay(1500 * time.Millisecond)
+	launched := up.ServersForTest()
+	pair.wire.Cut.Store(false)
+	still(up)
+	for end := time.Now().Add(10 * time.Second); up.ServersForTest() == launched; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no sharper capture was started")
+		}
+	}
+	pair.wire.Cut.Store(true)
+	for end := time.Now().Add(10 * time.Second); up.InstanceCountForTest() != 3; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the sharper capture never came up")
+		}
+	}
+	waitServers(t, up, 1)
+	up.SetContinuous(20*time.Millisecond, 512)
+	recs, _ := lc.snapshot()
+	n := countType(recs, screen.RecordVideo)
+	recs = lc.waitFor(5*time.Second, "video of the running capture", func(r []screen.RawRecord) bool { return countType(r, screen.RecordVideo) >= n+10 })
+	if g := helloGens(recs); g[len(g)-1] != "2" || countType(recs, screen.RecordEnd) != 0 {
+		t.Fatalf("the capture that ran was given up: %s", describeRecords(recs))
+	}
+}

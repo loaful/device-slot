@@ -29,7 +29,11 @@ type tiers struct {
 		LaunchMillis int64   `json:"launch_ms"`
 		EncodeMillis int64   `json:"encoder_start_ms"`
 	} `json:"up"`
-	Down        []*tierFall `json:"down"`
+	Down []*tierFall `json:"down"`
+	// Killed are falls whose waiting server Android killed as the route died,
+	// so that a new one is launched. Its journal entry, the jar's read-back and
+	// the try at the dead server come on top of what the formula counts.
+	Killed      []*tierFall `json:"down_waiting_server_killed"`
 	ShortStalls struct {
 		Runs     int     `json:"runs"`
 		Mbit     int     `json:"picture_mbit_s"`
@@ -65,10 +69,11 @@ type tierFall struct {
 const (
 	tierHoldMillis = 800
 	tierKeyBytes   = 24 << 10
+	tierKilledMore = 100 // what a launch may cost beyond the formula
 )
 
-func tierFalls() (cases []*tierFall) {
-	add := func(rate, launch, encode int64, parked bool) {
+func tierFalls(parked bool) (cases []*tierFall) {
+	add := func(rate, launch, encode int64) {
 		c := &tierFall{Rate: rate, Launch: launch, Encode: encode, Parked: parked, Hold: tierHoldMillis, Dial: 560, OneWay: 200}
 		c.Restart = encode
 		if !parked {
@@ -79,9 +84,10 @@ func tierFalls() (cases []*tierFall) {
 		cases = append(cases, c)
 	}
 	for _, rate := range []int64{400_000, 2_000_000} {
-		add(rate, 600, 100, true) // as on a Pixel 9
-		add(rate, 1200, 500, true)
-		add(rate, 600, 100, false) // the server that waited was killed
+		add(rate, 600, 100) // as on a Pixel 9
+		if parked {
+			add(rate, 1200, 500)
+		}
 	}
 	return cases
 }
@@ -238,8 +244,12 @@ func (m *tiers) down(t *testing.T, c *tierFall, run int) {
 	defer m.mu.Unlock()
 	c.Runs++
 	c.Gaps, c.Max, c.Input = append(c.Gaps, millis(gap)), max(c.Max, millis(gap)), max(c.Input, millis(input))
-	if millis(gap) > c.Formula {
-		timed(t, "picture %v (formula %d ms), input %v\n%s", gap, c.Formula, input, l.trace(from))
+	bound := c.Formula
+	if !c.Parked {
+		bound += tierKilledMore
+	}
+	if millis(gap) > bound {
+		timed(t, "picture %v (bound %d ms), input %v\n%s", gap, bound, input, l.trace(from))
 	}
 }
 
@@ -278,7 +288,7 @@ func TestPictureTiers(t *testing.T) {
 	if testing.Short() {
 		t.Skip("takes a minute")
 	}
-	m := &tiers{Down: tierFalls()}
+	m := &tiers{Down: tierFalls(true), Killed: tierFalls(false)}
 	m.ShortStalls.Mbit, m.ShortStalls.Stalls = 8, []int64{250, 500, 650}
 	runs := 6
 	if raceDetector {
@@ -290,7 +300,7 @@ func TestPictureTiers(t *testing.T) {
 			t.Run(fmt.Sprintf("sharpen/%d", run), func(t *testing.T) { t.Parallel(); m.sharpen(t, false) })
 			t.Run(fmt.Sprintf("one-encoder/%d", run), func(t *testing.T) { t.Parallel(); m.sharpen(t, true) })
 			t.Run(fmt.Sprintf("stalls/%d", run), func(t *testing.T) { t.Parallel(); m.shortStalls(t, run) })
-			for _, c := range m.Down {
+			for _, c := range slices.Concat(m.Down, m.Killed) {
 				t.Run(fmt.Sprintf("down/%d/%d/%v/%d", c.Rate, c.Encode, c.Parked, run), func(t *testing.T) { t.Parallel(); m.down(t, c, run) })
 			}
 		}

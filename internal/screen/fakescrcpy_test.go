@@ -116,10 +116,11 @@ type fakeUpstreamADB struct {
 	nextPID                 int
 	instances               map[string]*fakeScrcpyInstance // scidHex -> instance
 	lastInst                *fakeScrcpyInstance
-	captures                int  // servers that were connected to
-	encoders                int  // that run now
-	encodersMax             int  // that ran at once
-	oneEncoder              bool // a second one fails at its start
+	captures                int           // servers that were connected to
+	encoders                int           // that run now
+	encodersMax             int           // that ran at once
+	oneEncoder              bool          // a second one fails at its start
+	bindDelay               time.Duration // from a server's launch until it listens
 	corruptReadBack         bool
 	offline                 bool
 	tportFailMsg            string
@@ -546,7 +547,16 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		autoEmit:    f.autoEmitFrames,
 		emitDelta:   f.emitDeltasPerGOP,
 	}
-	f.instances[scidHex] = inst
+	bind := f.bindDelay
+	if bind == 0 {
+		f.instances[scidHex] = inst
+	} else {
+		defer time.AfterFunc(bind, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.instances[scidHex] = inst
+		}).Stop()
+	}
 	f.mu.Unlock()
 
 	_, _ = fmt.Fprintf(conn, "DS_SCREEN_PID=%d\n", pid)

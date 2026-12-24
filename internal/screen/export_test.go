@@ -31,7 +31,7 @@ func (f *FakeUpstreamForTest) SetContinuous(interval time.Duration, payloadBytes
 	f.inner.mu.Lock()
 	f.inner.continuousInterval = interval
 	f.inner.framePayloadBytes = payloadBytes
-	if inst := f.inner.lastInst; inst != nil {
+	for _, inst := range f.inner.instances {
 		select {
 		case inst.paceCh <- struct{}{}:
 		default:
@@ -112,6 +112,13 @@ func (f *FakeUpstreamForTest) ServersForTest() int {
 	f.inner.mu.Lock()
 	defer f.inner.mu.Unlock()
 	return len(f.inner.launched)
+}
+
+// SetBindDelay makes the servers launched from now on listen only after d.
+func (f *FakeUpstreamForTest) SetBindDelay(d time.Duration) {
+	f.inner.mu.Lock()
+	defer f.inner.mu.Unlock()
+	f.inner.bindDelay = d
 }
 
 // SetOneEncoder makes a second encoder beside a running one fail.
