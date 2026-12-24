@@ -7,12 +7,20 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
+// countedSub has overflowed n times, but not yet when it is first looked at.
 type countedSub struct {
 	hostSub
-	n uint64
+	n      uint64
+	looked bool
 }
 
-func (s *countedSub) overflows() uint64 { return s.n }
+func (s *countedSub) overflows() uint64 {
+	if !s.looked {
+		s.looked = true
+		return 0
+	}
+	return s.n
+}
 
 func TestOverloadNeedsThreeOverflowsWithinTheWindow(t *testing.T) {
 	at := time.Now()
@@ -23,7 +31,7 @@ func TestOverloadNeedsThreeOverflowsWithinTheWindow(t *testing.T) {
 		s.n = n
 		return o.seen(s, at, true)
 	}
-	if o.seen(nil, at, true) || step(0, 1) || step(overloadWindow/2, 2) {
+	if o.seen(nil, at, true) || step(0, 0) || step(0, 1) || step(overloadWindow/2, 2) {
 		t.Fatal("fewer than three overflows count as an overload")
 	}
 	// The first one has left the window when the third comes.
@@ -35,7 +43,8 @@ func TestOverloadNeedsThreeOverflowsWithinTheWindow(t *testing.T) {
 	}
 
 	// Another subscription starts to count at zero.
-	o = overload{}
+	o, s = overload{}, &countedSub{}
+	step(0, 0)
 	step(0, 2)
 	s = &countedSub{}
 	if step(0, 0) {
@@ -48,9 +57,13 @@ func TestOverloadNeedsThreeOverflowsWithinTheWindow(t *testing.T) {
 	// What overflowed on a direct route says nothing about the relay, also not
 	// once the picture has moved there.
 	o = overload{}
-	s = &countedSub{n: 5}
-	if o.seen(s, at, false) || step(0, 5) || step(0, 7) {
+	s = &countedSub{n: 2, looked: true}
+	if o.seen(s, at, false) {
 		t.Fatal("overflows on a direct route count against the relay")
+	}
+	// The picture may move, and overflow before it does, between two looks.
+	if step(0, 5) || step(0, 7) {
+		t.Fatal("overflows from before the relay carried the picture count against it")
 	}
 	if !step(0, 8) {
 		t.Fatal("three overflows on the relay are no overload")

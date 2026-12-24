@@ -329,11 +329,13 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 type overload struct {
 	sub   hostSub
 	count uint64
+	relay bool        // the relay carried the picture at the last look
 	at    []time.Time // of the overflows within overloadWindow
 }
 
-// seen looks at the overflows of sub since the last call, which count while the
-// relay carries its picture, and reports whether they are too many.
+// seen looks at the overflows of sub since the last look and reports whether
+// there are too many. They count when the relay carried the picture at both
+// looks: otherwise they may be of the direct route.
 func (o *overload) seen(sub hostSub, now time.Time, relay bool) bool {
 	if sub == nil {
 		return false
@@ -342,10 +344,11 @@ func (o *overload) seen(sub hostSub, now time.Time, relay bool) bool {
 		o.sub, o.count = sub, 0
 	}
 	for n := sub.overflows(); o.count < n; o.count++ {
-		if relay {
+		if relay && o.relay {
 			o.at = append(o.at, now)
 		}
 	}
+	o.relay = relay
 	o.at = slices.DeleteFunc(o.at, func(t time.Time) bool { return now.Sub(t) >= overloadWindow })
 	return len(o.at) >= overloadTimes
 }
