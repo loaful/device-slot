@@ -3,6 +3,10 @@ package leaseconn
 import (
 	"testing"
 	"time"
+
+	"github.com/loaful/device-slot/internal/lend"
+	"github.com/loaful/device-slot/internal/route"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // A writer that always has more, on links of many rates and lengths: the queue
@@ -90,5 +94,106 @@ func TestNoWriterWaitsForAScreenNobodyWatches(t *testing.T) {
 	}
 	if first != 0 || second <= 0 || closed(after) {
 		t.Errorf("afterwards the first waits %v, the second %v, freed %v", first, second, closed(after))
+	}
+}
+
+// However long bulk is held back, whoever ends the stream, its deadline or the
+// lease's access does not wait for that.
+func TestAHeldBackWriterIsLetGo(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]func(*Conn, tunnel.Stream){
+		"deadline": func(_ *Conn, st tunnel.Stream) { _ = st.SetDeadline(time.Now()) },
+		"close":    func(_ *Conn, st tunnel.Stream) { _ = st.Close() },
+		"access":   func(c *Conn, _ tunnel.Stream) { _ = c.CloseDataLane() },
+		"no route": func(c *Conn, _ tunnel.Stream) { c.pace.forgive() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPair(t, lend.TransportDirect, nil)
+			p.add(t, newWire(tunnel.PathDirectLAN))
+			p.connect(t)
+			st, err := p.caller.OpenStream(t.Context(), route.Bulk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = st.SetDeadline(time.Now().Add(time.Hour))
+			pace := &p.caller.pace
+			pace.shown(1)
+			pace.mu.Lock()
+			pace.free = time.Now().Add(time.Hour)
+			pace.mu.Unlock()
+			wrote := make(chan error, 1)
+			go func() {
+				_, err := st.Write([]byte("x"))
+				wrote <- err
+			}()
+			select {
+			case err := <-wrote:
+				t.Fatalf("the writer was not held back: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			end(p.caller, st)
+			select {
+			case err := <-wrote:
+				if (err == nil) != (name == "no route") {
+					t.Errorf("the write ended with %v", err)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Error("the writer still waits")
+			}
+		})
+	}
+}
+
+// A peer that acknowledges after minutes slows bulk to a floor, not to nothing.
+func TestALateAcknowledgementHoldsBulkBackABit(t *testing.T) {
+	t.Parallel()
+	var p pace
+	now := time.Unix(1000, 0)
+	const chunks = 400
+	start := now
+	for range chunks {
+		wait, _ := p.admit(now, bulkChunk, 10*time.Minute, time.Millisecond)
+		now = now.Add(wait)
+	}
+	if took, most := now.Sub(start), 110*chunks*bulkChunk*longestTurn/bulkQueue/100; took > most {
+		t.Errorf("%d bytes took %v, want at most %v", chunks*bulkChunk, took, most)
+	}
+}
+
+// Only a picture makes a screen watched, not any stream the peer opens on the
+// picture's connection.
+func TestOnlyAPictureIsWatched(t *testing.T) {
+	t.Parallel()
+	p := newPair(t, lend.TransportDirect, nil)
+	p.add(t, newWire(tunnel.PathDirectLAN))
+	p.connect(t)
+	st, err := p.caller.OpenStream(t.Context(), route.Picture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := p.host.AcceptStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = peer.Close(), st.Close()
+	for _, c := range []*Conn{p.caller, p.host} {
+		if n := c.pace.groups.Load(); n != 0 || c.pace.watched(time.Now()) {
+			t.Errorf("%d groups, watched %v", n, c.pace.watched(time.Now()))
+		}
+	}
+	g, err := p.host.OpenGroup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.host.pace.watched(time.Now()) {
+		t.Error("an open picture group is not watched")
+	}
+	g.Cancel()
+	if n := p.host.pace.groups.Load(); n != 0 {
+		t.Errorf("%d groups after the only one ended", n)
 	}
 }

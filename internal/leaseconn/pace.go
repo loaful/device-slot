@@ -19,6 +19,9 @@ const (
 	queueNoise = 4 * time.Millisecond
 	// bulkCredit is how far a writer may fall behind and catch up at once.
 	bulkCredit = 5 * time.Millisecond
+	// longestTurn bounds the round trip that is believed: a peer that holds its
+	// acknowledgements back slows bulk to bulkQueue in that time and no further.
+	longestTurn = time.Second
 	// watchedFor is how long a screen counts as watched after its last picture
 	// group: MJPEG has none open between two frames.
 	watchedFor = 2 * time.Second
@@ -61,7 +64,7 @@ func (p *pace) watched(now time.Time) bool {
 func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) (wait time.Duration, freed <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	srtt = max(srtt, time.Millisecond)
+	srtt = min(max(srtt, time.Millisecond), longestTurn)
 	if d := now.Sub(p.chosen); d >= srtt {
 		rate := float64(p.since) / d.Seconds()
 		used := rate * srtt.Seconds()
@@ -97,8 +100,8 @@ func (p *pace) admit(now time.Time, n int, srtt, least time.Duration) (wait time
 	return wait, p.freed
 }
 
-// forgive drops what the writers owe, because nobody watches: those that come
-// do not wait, and those that wait go on.
+// forgive drops what the writers owe, because nobody watches or another kind of
+// route serves: those that come do not wait, and those that wait go on.
 func (p *pace) forgive() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -109,15 +112,18 @@ func (p *pace) forgive() {
 	}
 }
 
-// awaitBulk waits until n more bytes of bulk may be written, or the access to
-// the device ends. While nobody watches the screen it only measures, so that a
-// screen opened beside a transfer finds the window that fits. The room has a
-// window of its own (route.Config.PathChanged).
-func (c *Conn) awaitBulk(n int) {
+// paced says whether bulk is paced on a route. The room has a window of its own
+// (route.Config.PathChanged).
+func paced(k route.Kind) bool { return k == route.Direct || k == route.TURN }
+
+// awaitBulk waits until n more bytes of bulk may be written on s. While nobody
+// watches the screen it only measures, so that a screen opened beside a
+// transfer finds the window that fits.
+func (c *Conn) awaitBulk(s *stream, n int) {
 	c.mu.Lock()
 	serving := c.status.Serving
 	c.mu.Unlock()
-	if serving != route.Direct && serving != route.TURN {
+	if !paced(serving) {
 		return
 	}
 	st := c.lanes[route.Bulk].conn.Load().ConnectionStats()
@@ -128,10 +134,6 @@ func (c *Conn) awaitBulk(n int) {
 		return
 	}
 	if d > 0 {
-		select {
-		case <-time.After(d):
-		case <-freed:
-		case <-c.access.Done():
-		}
+		s.pause(d, freed)
 	}
 }

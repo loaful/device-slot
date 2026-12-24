@@ -255,6 +255,9 @@ func (c *Conn) notify() {
 				c.changed = make(chan struct{})
 			}
 			c.mu.Unlock()
+			if !paced(next.Serving) {
+				c.pace.forgive()
+			}
 			if !same && c.cfg.OnLink != nil {
 				c.cfg.OnLink(c.LinkStatus())
 			}
