@@ -19,7 +19,7 @@ type lateRoom struct {
 	in    func([]byte)
 }
 
-func (r lateRoom) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
+func (r *lateRoom) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
 	if c != r.class {
 		return r.Room.Dial(sel, c, n, deliver)
 	}
@@ -73,7 +73,6 @@ func TestNoStartWaitsForARepeatedFirstFlight(t *testing.T) {
 // whether it is one of the Caller's first flight.
 func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]byte, bool) {
 	t.Helper()
-	p := newPair(t, lend.TransportRelay, nil)
 	var (
 		mu    sync.Mutex
 		began time.Time
@@ -89,14 +88,19 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 		untilCaller, untilHost = late, now
 		open()
 	}
-	p.caller.cfg.Room = lateRoom{p.caller.cfg.Room, route.Picture, untilCaller, func([]byte) {}}
-	p.host.cfg.Room = lateRoom{p.host.cfg.Room, route.Picture, untilHost, func(b []byte) {
-		mu.Lock()
-		defer mu.Unlock()
-		if first == nil {
-			first = bytes.Clone(b)
+	p := newPair(t, lend.TransportRelay, func(cfg *Config) {
+		if cfg.Caller {
+			cfg.Room = &lateRoom{nil, route.Picture, untilCaller, func([]byte) {}}
+			return
 		}
-	}}
+		cfg.Room = &lateRoom{nil, route.Picture, untilHost, func(b []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			if first == nil {
+				first = bytes.Clone(b)
+			}
+		}}
+	})
 	pc := p.caller.lanes[route.Picture].pc
 	send := pc.send
 	pc.send = func(c route.Class, b []byte) error {
