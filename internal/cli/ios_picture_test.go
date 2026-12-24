@@ -381,12 +381,16 @@ func borrowPicture(t *testing.T, job pictureJob, p picturePath, msgs *messageCou
 	if mbps == 0 {
 		mbps = 50
 	}
+	rate := p.rate
+	if rate == 0 { // a direct way serves; the broker's only sets the lease up
+		rate = 1_000_000
+	}
 	l := &lab{t: t, cfg: labConfig{Transport: p.transport}, relay: leasetest.NewBroker(t, msgs), router: newLabRouter(p.rtt, mbps)}
 	t.Cleanup(l.router.close)
 	for _, link := range l.relay.Links() {
 		link.Delay.Store(int64(400 * time.Millisecond / 4))
 		link.Connect.Store(int64(360 * time.Millisecond))
-		link.Rate.Store(max(p.rate, 1_000_000))
+		link.Rate.Store(rate)
 	}
 	for s, cidr := range map[labSide]string{labCaller: "10.90.0.1/24", labHost: p.host} {
 		l.nets[s] = &labNet{router: l.router, side: s}
