@@ -1412,8 +1412,8 @@
       "commit": "18b777d1b33eceed256d7e50835019a1f0e7233f",
       "released": "v2.3.0",
       "released_commit": "c8545c14b10090519ef3f1149c9e25c52de2b502",
-      "cause": "One start of 21 of this build ended with broker_unreachable; the median is 8 % earlier than that of v2.3.0, 5.7 s against 6.2 s. The claim ran about 24 s and the Host held the lease (the ssh log of the lending Mac), so the relay did not come up in the 20 s that a lease has; it was not a first connection that failed at once. What was slow is the borrowing Mac's own way to the broker, outside device-slot: it has periods of minutes in which connections, answers and first frames take seconds or fail. In one of them (9.5 minutes) 27 of 59 bare WebSocket probes from this Mac failed and 43 were slow, while from the lending Mac none of 71 failed and 2 were slow, through the same broker. Both builds suffer alike: in 60 starts each over the deployed broker, in turn, 17 of each took over 5 s, all in the same two periods, and none failed; outside of them the median is 2.8 s against 3.3 s. device-slot made it worse in one way, v2.3.0 as well: a room socket whose request the broker never answered was dialed again only after 20 s, so that one such request of the six ended the start (109 of 200 simulated starts of either build with one request of eight unanswered). That this happened in the field is likely and not proven: the message of the failed claim was not kept.",
-      "follow_up": "Fixed after the session: such a request is given up after 5 s and made again (internal/roomroute, TestARequestWithoutAnAnswerIsMadeAgain; 1 of 200 fails now). Not measured on the phone again. Open: the wait for the answer to the first request of a claim (/v1/lend) has no such limit; a socket that opens and then stays silent is replaced after 5 s, and the handshake over it goes on up to 12 s later, in both builds."
+      "cause": "One start of 21 of this build ended with broker_unreachable; the median is 8 % earlier than that of v2.3.0, 5.7 s against 6.2 s. The cause of that failure is not proven: only the code was kept, not the message, and the phase it failed in is not known. It took about 24 s (the ssh log of the lending Mac), so it was not a connection that failed at once. The time fits the 20 s that a lease has for the relay to come up, after the steps before it. One mechanism that fits was found in the code of both builds: a room socket whose request the broker never answered was dialed again only after 20 s, so that one such request of the six ended the start. In 200 simulated starts of either build with one request of eight unanswered 109 failed. That requests do get lost was seen: in 40 minutes of bare WebSocket probes an hour later 52 of 280 from the borrowing Mac failed and none of 300 from the lending Mac at the same time, through the same broker. The trouble is on the borrowing Mac's side then; which part of its way is at fault was not isolated. In 60 starts each over the deployed broker, in turn, neither build failed, and 17 of each took over 5 s, 31 of these 34 in the same two periods of about three minutes. The probes that ran during the second of these periods did not fail, so its cause is open.",
+      "follow_up": "Fixed after the session: the first unanswered request is given up after 5 s and made again (internal/roomroute, TestARequestWithoutAnAnswerIsMadeAgain); of the same simulated starts 1 of 200 fails. Not measured on the phone again. To find the cause if it happens again, keep the message of the failed claim. Open: the wait for the answer to the first request of a claim (/v1/lend) has no limit; a socket that opens and then stays silent is replaced after 5 s, and starts after it took up to 18.7 s in the simulation."
     }
   ],
   "causes": {
@@ -1421,33 +1421,36 @@
       "deployed_broker_emulator": {
         "pairs": 60,
         "new": {
-          "median_ms": 2880,
+          "median_ms": 2877,
           "max_ms": 10583,
           "over_5_s": 17,
-          "failed": 0
+          "failed": 0,
+          "median_outside_the_slow_periods_ms": 2785
         },
         "v2.3.0": {
-          "median_ms": 3470,
+          "median_ms": 3464,
           "max_ms": 13359,
           "over_5_s": 17,
-          "failed": 0
+          "failed": 0,
+          "median_outside_the_slow_periods_ms": 3315
         },
         "slow_periods_utc": [
           "16:31:42 to 16:35:00",
           "16:41:49 to 16:44:13"
-        ]
+        ],
+        "slow_starts_inside_the_slow_periods": "31 of 34"
       },
       "bare_websockets": {
         "setup": "two room sockets of one program and four echoes between them, every 8 s for 40 minutes, from both Macs at once",
         "borrowing_mac": {
           "probes": 280,
           "failed": 52,
-          "a_step_over_1200_ms": 94
+          "slow_or_failed": 94
         },
         "lending_mac": {
           "probes": 300,
           "failed": 0,
-          "a_step_over_1200_ms": 16
+          "slow_or_failed": 16
         },
         "from_17:02:30_to_17:12_utc": {
           "borrowing_mac": {
@@ -1474,13 +1477,82 @@
             "p99_s": 1.04,
             "over_twice_the_median": "23 %"
           }
-        }
+        },
+        "slow_means": "a step took more than 1.2 s",
+        "during_the_second_slow_period": "18 probes from each Mac, none failed"
       },
       "simulated_starts": {
-        "setup": "200 starts of the lease transport through a real broker, one of eight requests never answered",
-        "v2.3.0_failed": 109,
-        "before_the_fix_failed": 109,
-        "after_the_fix_failed": 1
+        "setup": "200 starts each of the lease transport alone through a real broker; not kept as a test. no fault; one of eight requests never answered; one of eight sockets opens and stays silent",
+        "one_request_unanswered": {
+          "v2.3.0": {
+            "started": 91,
+            "of": 200,
+            "median_ms": 1030,
+            "p90_ms": 1043,
+            "max_ms": 1052
+          },
+          "before_the_fix": {
+            "started": 91,
+            "of": 200,
+            "median_ms": 844,
+            "p90_ms": 856,
+            "max_ms": 859
+          },
+          "after_the_fix": {
+            "started": 199,
+            "of": 200,
+            "median_ms": 6104,
+            "p90_ms": 11400,
+            "max_ms": 18103
+          }
+        },
+        "one_socket_silent": {
+          "v2.3.0": {
+            "started": 153,
+            "of": 200,
+            "median_ms": 1031,
+            "p90_ms": 7230,
+            "max_ms": 13640
+          },
+          "before_the_fix": {
+            "started": 193,
+            "of": 200,
+            "median_ms": 7043,
+            "p90_ms": 17844,
+            "max_ms": 18109
+          },
+          "after_the_fix": {
+            "started": 194,
+            "of": 200,
+            "median_ms": 7045,
+            "p90_ms": 17866,
+            "max_ms": 18695
+          }
+        },
+        "no_fault": {
+          "v2.3.0": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 1031,
+            "p90_ms": 1031,
+            "max_ms": 1042
+          },
+          "before_the_fix": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 845,
+            "p90_ms": 852,
+            "max_ms": 856
+          },
+          "after_the_fix": {
+            "started": 200,
+            "of": 200,
+            "median_ms": 847,
+            "p90_ms": 854,
+            "max_ms": 862
+          }
+        },
+        "note": "the times are of the starts that came up"
       }
     },
     "relay_picture_gaps": {
@@ -1554,7 +1626,7 @@
         }
       ],
       "emulator": {
-        "setup": "leases on an emulator in turn, default setting, 400 ms there and back, load of this Mac 7 to 52; the longest wait for a picture in ms",
+        "setup": "leases on an emulator in turn, default setting, 400 ms there and back, load of this Mac 7 to 52; the longest wait for a picture in ms. Of the leases that ran to the end; one was ended by the clean-up when the first round was stopped",
         "new": [
           61,
           62,
@@ -1608,13 +1680,193 @@
           142,
           139.5
         ]
+      },
+      "note": "one round of 12 leases; a second round was stopped and is not used",
+      "waits_over_400_ms_a_lease": {
+        "standing still for about 0.3 s": {
+          "new": 5.08,
+          "v2.3.0": 5.0
+        },
+        "standing still for about 0.8 s": {
+          "new": 11.58,
+          "v2.3.0": 11.75
+        }
       }
     },
     "drag_at_60_asked": {
       "setup": "the simulated phone of TestRelayPicture, 8 leases of 10 drags each",
       "steady_fps": 39.9,
       "as_uneven_as_between_the_macs_fps": 35.3,
-      "as_uneven_as_to_the_broker_fps": 29.8
+      "as_uneven_as_to_the_broker_fps": 29.8,
+      "simulated_phone_draws": "once for each move, which a real phone does not",
+      "each": {
+        "steady": [
+          39.9,
+          39.9,
+          39.9,
+          39.9,
+          39.6,
+          39.9,
+          39.9,
+          39.9
+        ],
+        "as_uneven_as_between_the_macs": [
+          35.3,
+          35.5,
+          38.7,
+          34.4,
+          35.2,
+          35,
+          35,
+          35.5
+        ],
+        "as_uneven_as_to_the_broker": [
+          31.2,
+          22.3,
+          28.6,
+          26.3,
+          30.9,
+          36.1,
+          33.8,
+          28.6
+        ]
+      },
+      "emulator": {
+        "relay-400ms": [
+          52.5,
+          38.7,
+          39.3
+        ],
+        "deployed": [
+          39.3
+        ],
+        "relay that stands still for 0.2 to 0.8 s every 2 s": [
+          47.3,
+          22.4,
+          27.8,
+          21.4,
+          19.2,
+          23.0
+        ]
+      }
     }
+  },
+  "load": {
+    "recorded_at": "2026-12-24T18:00:53Z",
+    "commit": "ba2aaeb653a67310235d277a83d2802d5ca07dac",
+    "race": true,
+    "load": [
+      6.4,
+      14.3
+    ],
+    "gomaxprocs": 2,
+    "times_judged": false
+  },
+  "load_tests": [
+    {
+      "id": "TestAHeldBackWriterIsLetGo",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestCloseDoesNotWaitForAStalledRoute",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLabWrongCallerKey",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLeavingConfirmsTheTerminalMessage",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLendGUIUnattendedPickerEndToEnd",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestLendOfferOneCommandEveryDeviceKind",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestOwnerStopIsHeardAfterTheDataEnds",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestReentry",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestScreenLaneDirectEndToEndAndBarrier",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestScreenServeIOSUnconfirmedTeardownParksWDACleanupAndUnparkRecovers",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestStreamOutlivesEveryRoute",
+      "runs": 20,
+      "failures": 0
+    },
+    {
+      "id": "TestV100MatrixA3VirtualDeviceMutexRaceTable",
+      "runs": 20,
+      "failures": 0
+    }
+  ],
+  "first_run": {
+    "commit": "ba2aaeb653a67310235d277a83d2802d5ca07dac",
+    "what": "the full run was begun on this commit and stopped after its third suite, because tests of it had to be repaired",
+    "suites": [
+      {
+        "id": "quic-patch",
+        "exit": 0,
+        "seconds": 21,
+        "load": [
+          14.3,
+          12.3
+        ],
+        "recorded_at": "2026-12-24T18:01:16Z"
+      },
+      {
+        "id": "gate",
+        "exit": 2,
+        "seconds": 1123,
+        "load": [
+          12.3,
+          6.4
+        ],
+        "recorded_at": "2026-12-24T18:19:59Z"
+      },
+      {
+        "id": "all-tests",
+        "exit": 1,
+        "seconds": 1418,
+        "load": [
+          6.4,
+          12.6
+        ],
+        "recorded_at": "2026-12-24T18:43:37Z"
+      }
+    ],
+    "failed": [
+      "TestLendOfferHoldsNoCallerDescriptor",
+      "TestScreenServeDetachWithUI",
+      "TestScreenServeDetachHonorsWait",
+      "TestRegressionS1_1HeldSimctlLaunchStopKillsIndependentRunnerBeforeRevokeReturns",
+      "TestLendOfferOneCommandEveryDeviceKind"
+    ],
+    "cause": "four of the five wrote new programs and timed their first run. macOS asks Apple about each new program and holds it back for 3 s when there is no answer: during the first gate 65 of 1227 such looks took over 2.5 s, against 1 of about 1700 before 08:44 the same day. The fifth, TestScreenServeDetachHonorsWait, waited for a slot to be free that the next in line may take at once; it failed since the tests build the command with the race detector.",
+    "repair": "1f61a7b: a new program is run once before its time counts, and the test waits for the lease that ends. No bound was changed."
   }
 }
