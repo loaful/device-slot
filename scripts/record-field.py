@@ -59,6 +59,7 @@ GATES = {
     "picture-direct": "at least 95 % of the pictures a second of the released build in the same session, nothing broken",
     "relay-start": "the median start is at most 5 % later than that of the released build in the same session, every lease starts",
 }
+LIMIT_MIN = 35  # then the session ends as after an error
 HELLO, VIDEO, ACK, CONTROL, END = 1, 2, 4, 5, 6
 
 
@@ -331,7 +332,7 @@ def phone_host():
     module = importlib.util.module_from_spec(spec)
     sys.dont_write_bytecode = True
     spec.loader.exec_module(module)
-    module.OWNER = "record-field"
+    module.OWNER, module.LIMIT_MIN = "record-field", LIMIT_MIN
     return module.Host
 
 
@@ -346,7 +347,7 @@ def lend(host, build, broker, transport):
     """Offers the phone. The session stays open until the lease is over: macOS
     lets a detached worker use the local network only that long."""
     command = (
-        f"export DEVICE_SLOT_STATE_DIR={host.dir}/state DEVICE_SLOT_BROKER={shlex.quote(broker)}; {host.dir}/{build} --json lend offer"
+        f"export ADB_PATH={host.dir}/adb DEVICE_SLOT_STATE_DIR={host.dir}/state DEVICE_SLOT_BROKER={shlex.quote(broker)}; {host.dir}/{build} --json lend offer"
         f" --device {shlex.quote(host.serial)} --rights debug --ttl 5m --claim-ttl 40s --no-stun --transport {transport}; exec cat >/dev/null"
     )
     p = subprocess.Popen(shell_on(host.target, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
@@ -383,7 +384,10 @@ def middle(runs, key):
 
 
 def whole(runs):
-    return all(not r["broken"] and not r["hash_errors"] and r["exit"] == 0 for r in runs)
+    """Whether every lease ended well, with nothing broken and, if it was watched,
+    with pictures, answers, commands, uploads and the long command going on."""
+    worked = lambda r: "fps" not in r or r["fps"] > 0 and all(r[k] for k in ("round_trip_ms", "commands", "uploads", "ticks"))
+    return bool(runs) and all(not r["broken"] and not r["hash_errors"] and r["exit"] == 0 and worked(r) for r in runs)
 
 
 def summary(row, runs, before, failures):
@@ -397,13 +401,13 @@ def summary(row, runs, before, failures):
     if any("picture_gap_ms" in r for r in runs):
         for key in ("picture_gap_ms", "second_picture_gap_ms", "input_gap_ms"):
             out[key + "_max"] = max(r[key] for r in runs)
-    met = bool(runs) and not failures and whole(runs)
+    met = not failures and whole(runs)
     if before:
         out["released_build"] = {"runs": len(before), "start_ms_median": middle(before, "start_ms"), "fps_median": middle(before, "fps"), "broken_streams": sum(len(r["broken"]) for r in before)}
     if row.startswith("picture"):
-        met = met and bool(before) and out["fps_median"] >= 0.95 * middle(before, "fps")
+        met = met and whole(before) and out["fps_median"] >= 0.95 * middle(before, "fps")
     if row == "relay-start":
-        met = met and bool(before) and out["start_ms_median"] <= 1.05 * middle(before, "start_ms")
+        met = met and whole(before) and out["start_ms_median"] <= 1.05 * middle(before, "start_ms")
         limit = min((r["start_ms"] for r in runs + before), default=0) + SLOW_START_MS
         out["slow_start_over_ms"] = limit
         for to, rs in ((out, runs), (out.get("released_build", {}), before)):
@@ -413,10 +417,10 @@ def summary(row, runs, before, failures):
     return out
 
 
-def record(rows, commit):
+def record(rows, builds):
     evidence = json.loads(EVIDENCE.read_text()) if EVIDENCE.exists() else {}
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    done = {r["id"]: dict(r, recorded_at=at, commit=commit) for r in rows}
+    done = {r["id"]: dict(r, recorded_at=at, **builds) for r in rows}
     evidence["field"] = [r for r in evidence.get("field", []) if r["id"] not in done] + list(done.values())
     EVIDENCE.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n")
 
@@ -440,12 +444,18 @@ def main():
     if not broker or not serial:
         parser.error("PHONE_BROKER or PHONE_SERIAL is not set")
     builds = {"old": os.path.abspath(args.old), "new": os.path.abspath(args.new)}
-    versions = {}
+    commit = {}
     for name, path in builds.items():
-        versions[name] = json.loads(subprocess.run([path, "--json", "version"], capture_output=True, check=True).stdout)["data"]
+        commit[name] = json.loads(subprocess.run([path, "--json", "version"], capture_output=True, check=True).stdout)["data"]["commit"]
+    tags = subprocess.run(["git", "tag", "--points-at", commit["old"]], cwd=HERE.parent, capture_output=True, text=True).stdout.split()
+    if not tags or commit["old"] == commit["new"]:
+        parser.error("--old is not a released build")
+    names = {"commit": commit["new"], "released": tags[0]}
 
     # A signal ends the session as an error does: the phone goes back.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    for s in (signal.SIGTERM, signal.SIGALRM):
+        signal.signal(s, lambda s, _: sys.exit(128 + s))
+    signal.alarm(LIMIT_MIN * 60)
     host = phone_host()(target, serial)
     scratch = Path(tempfile.mkdtemp(prefix="ds-field.", dir="/tmp"))
     out, left = [], False
@@ -458,20 +468,29 @@ def main():
         for row in rows:
             turns, rounds = ROWS[row]
             runs, before, failures = [], [], []
-            for turn in turns * (args.rounds or rounds):
-                for _ in range(2):  # one more try for a lease that did not start; the first stays on the record
-                    got = lease(host, builds, str(scratch), broker, turn)
-                    released = turn[0] == turn[1] == "old"
-                    print(f"{row} {turn[0]}>{turn[1]} {turn[2]}: {got}", file=sys.stderr, flush=True)
-                    if "failed" not in got:
-                        (before if released else runs).append(dict(got, transport=turn[2]))
-                        break
-                    failures.append(("released build: " if released else "") + got["failed"])
-            out.append(summary(row, runs, before, failures))
-            if args.out:
-                Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
+            try:
+                for turn in turns * (args.rounds or rounds):
+                    for _ in range(2):  # one more try for a lease that did not start; the first stays on the record
+                        got = {"failed": "the session ended"}
+                        released = turn[0] == turn[1] == "old"
+                        try:
+                            got = lease(host, builds, str(scratch), broker, turn)
+                        finally:
+                            print(f"{row} {turn[0]}>{turn[1]} {turn[2]}: {got}", file=sys.stderr, flush=True)
+                            if "failed" in got:
+                                failures.append(("released build: " if released else "") + got["failed"])
+                            else:
+                                (before if released else runs).append(dict(got, transport=turn[2]))
+                        if "failed" not in got:
+                            break
+            finally:  # a row that was cut short is on the record too
+                out.append(summary(row, runs, before, failures))
+                if args.out:
+                    Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
+                if args.record:
+                    record(out[-1:], names)
     finally:
-        for s in (signal.SIGINT, signal.SIGTERM):
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
             signal.signal(s, signal.SIG_IGN)  # nothing cuts the cleanup short
         try:
             host.give_back()
@@ -480,8 +499,6 @@ def main():
             left = True
         shutil.rmtree(scratch, ignore_errors=True)
         print(json.dumps(out, indent=2))
-    if args.record:
-        record(out, versions["new"]["commit"])
     if left:
         fail("the phone was not given back: see above")
 

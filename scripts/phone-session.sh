@@ -15,8 +15,8 @@
 # OLD         the released device-slot (default: the installed one)
 #
 # The rows go into docs/evidence as they are done. No program here starts, stops
-# or restarts an adb server: adb is given the server by address, and then starts
-# none. The network of neither Mac is touched.
+# or restarts an adb server: adb is asked only when a server of its version runs,
+# and is given it by address, so that it starts none. The network of neither Mac is touched.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 export WORK=${WORK:-/tmp/agent-scratch/ds-phone-session}
@@ -24,7 +24,7 @@ export WORK=${WORK:-/tmp/agent-scratch/ds-phone-session}
 LIMIT_MIN=60
 say() { echo "$(date +%T) $*"; }
 die() { say "STOP: $*"; exit 1; }
-far() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlPath=none "$PHONE_HOST" 'export PATH=/opt/homebrew/bin:$PATH; adb() { command adb -L tcp:127.0.0.1:5037 "$@"; }; S=$(adb devices -l | awk "/usb:/ && /model:Pixel_9 /{print \$1}"); '"$1"; }
+far() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlPath=none "$PHONE_HOST" 'export PATH=/opt/homebrew/bin:$PATH; adb() { [ "$(printf 000chost:version | nc -w 2 127.0.0.1 5037)" = "OKAY0004$(printf %04x "$(command adb version | sed -n "1s/.*1[.]0[.]//p")")" ] || return 1; command adb -L tcp:127.0.0.1:5037 "$@"; }; S=$(adb devices -l | awk "/usb:/ && /model:Pixel_9 /{print \$1}"); '"$1"; }
 broker() { python3 -I -c 'import json,os;print(json.load(open(os.path.expanduser("~/.device-slot/lend/config.json")))["brokers"][0])'; }
 
 serials() {
@@ -78,13 +78,13 @@ P' || bad=1
 }
 
 relay() {
-  fits 13; serials
-  (cd "$root" && scripts/record-relay-picture-phone.py --before "$WORK/b/old" --after "$WORK/b/new" --record > "$WORK/relay.json")
+  fits 22; serials # its own limit is 20 minutes, and 2 for giving the phone back
+  (cd "$root" && scripts/record-relay-picture-phone.py --before "$WORK/b/old" --after "$WORK/b/new" --record > "$WORK/relay.json" 2> "$WORK/relay.log")
 }
 
 field() {
-  fits 27; serials
-  (cd "$root" && scripts/record-field.py --old "$WORK/b/old" --new "$WORK/b/new" --out "$WORK/field.json" --record >/dev/null)
+  fits 37; serials # 35 and 2
+  (cd "$root" && scripts/record-field.py --old "$WORK/b/old" --new "$WORK/b/new" --out "$WORK/field.json" --record >/dev/null 2> "$WORK/field.log")
 }
 
 [ $# -gt 0 ] || { sed -n '2,20p' "$0"; exit 2; }
