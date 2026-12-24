@@ -57,6 +57,8 @@ type labRouter struct {
 	mute    [2]atomic.Bool // only what one side sends is
 	loss    atomic.Uint64  // math.Float64bits of the share lost at random
 	sent    [2]atomic.Int64
+	// tap sees every datagram as it leaves, and keeps what it returns true for.
+	tap atomic.Pointer[func(from labSide, src, dst netip.AddrPort, b []byte) bool]
 
 	mu       sync.Mutex
 	sockets  map[netip.AddrPort]*labUDP
@@ -123,13 +125,17 @@ func (r *labRouter) bind(side labSide, ip net.IP) (*labUDP, error) {
 
 func (r *labRouter) send(c *labUDP, to *net.UDPAddr, payload []byte) {
 	r.sent[c.side].Add(1)
+	ap := to.AddrPort()
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	if tap := r.tap.Load(); tap != nil && (*tap)(c.side, c.ap, ap, payload) {
+		return
+	}
 	if r.blocked.Load() || r.mute[c.side].Load() || rand.Float64() < math.Float64frombits(r.loss.Load()) {
 		return
 	}
-	ap := to.AddrPort()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	dst := r.sockets[netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())]
+	dst := r.sockets[ap]
 	if dst == nil {
 		return
 	}
@@ -142,6 +148,16 @@ func (r *labRouter) send(c *labUDP, to *net.UDPAddr, payload []byte) {
 	select {
 	case r.queues[c.side] <- labPacket{at: at.Add(r.oneWay), dst: dst, from: c.local, data: append([]byte(nil), payload...)}:
 	default: // the bottleneck's buffer is full
+	}
+}
+
+// inject delivers a datagram that somebody else sent, under any source.
+func (r *labRouter) inject(src, dst netip.AddrPort, b []byte) {
+	r.mu.Lock()
+	c := r.sockets[dst]
+	r.mu.Unlock()
+	if c != nil {
+		c.deliver(labPacket{dst: c, from: net.UDPAddrFromAddrPort(src), data: append([]byte(nil), b...)})
 	}
 }
 

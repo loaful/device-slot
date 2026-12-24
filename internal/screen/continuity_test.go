@@ -625,7 +625,7 @@ func TestReleaseFollowsAQueuedDown(t *testing.T) {
 // hello.
 func restart(t *testing.T, up *screen.FakeUpstreamForTest, lc *localScreenConn) screen.HelloMessage {
 	t.Helper()
-	up.CrashScrcpyForTest(t, "")
+	up.CrashScrcpyForTest(t)
 	_, h := waitLiveOn(lc, "2")
 	return h
 }
@@ -692,7 +692,7 @@ func TestShotBetweenCapturesFailsPromptly(t *testing.T) {
 			release := up.HoldLaunchForTest()
 			defer release()
 			crash := func() {
-				up.CrashScrcpyForTest(t, "")
+				up.CrashScrcpyForTest(t)
 				lc.waitFor(5*time.Second, "reconnecting", func(r []screen.RawRecord) bool { return len(statusStates(r)) > 0 })
 			}
 			if admitted {

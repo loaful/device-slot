@@ -1,0 +1,209 @@
+{
+ "recorded_at": "2026-12-24",
+ "device": "Pixel 9",
+ "setup": "USB on the Host Mac, screen on and unlocked, Settings in motion; the phone's own adb server on that Mac, no network between. Milliseconds. Each restart goes from the direct tier (854x1920, 8 Mbit/s) to the relay's (456x1024, 1 Mbit/s) and ends with the first keyframe read on the Host",
+ "medians": "A median is the mean of the two middle values. Of what is called upper_middle only the upper of the two was kept when the samples of the single runs were deleted, so it cannot be corrected; min and max are of all runs",
+ "restart_v220": {
+  "what": "as v2.2.0 does it: the old capture is confirmed gone, the jar is pushed and read back, the server starts",
+  "runs": 20,
+  "ms": {
+   "median": 1389,
+   "min": 1189,
+   "max": 1579
+  },
+  "parts_upper_middle": {
+   "old_capture_confirmed_gone": 759,
+   "jar_push_and_verify": 86,
+   "server_start": 488,
+   "first_keyframe": 52
+  },
+  "ms_each": [
+   1334,
+   1255,
+   1189,
+   1465,
+   1388,
+   1376,
+   1385,
+   1403,
+   1579,
+   1390,
+   1425,
+   1450,
+   1451,
+   1364,
+   1204,
+   1300,
+   1492,
+   1415,
+   1384,
+   1412
+  ]
+ },
+ "restart_kept_jar": {
+  "what": "the jar stays on the phone and is read back and verified; the new server starts without waiting for the old one to be confirmed gone",
+  "runs": 20,
+  "ms": {
+   "median": 566.5,
+   "min": 445,
+   "max": 623
+  },
+  "parts_upper_middle": {
+   "jar_read_back": 41,
+   "server_start": 467,
+   "first_keyframe": 61
+  },
+  "ms_each": [
+   559,
+   572,
+   594,
+   568,
+   518,
+   560,
+   494,
+   565,
+   445,
+   544,
+   623,
+   609,
+   601,
+   573,
+   539,
+   593,
+   599,
+   543,
+   606,
+   538
+  ]
+ },
+ "restart_waiting_server": {
+  "what": "a server started before, without an encoder, that is only connected to",
+  "runs": 20,
+  "ms": {
+   "median": 254.5,
+   "min": 187,
+   "max": 381
+  },
+  "launched_and_listening_after": {
+   "upper_middle": 367,
+   "min": 264,
+   "max": 2174
+  },
+  "ms_each": [
+   261,
+   251,
+   208,
+   284,
+   381,
+   224,
+   294,
+   223,
+   207,
+   276,
+   203,
+   270,
+   375,
+   228,
+   225,
+   273,
+   187,
+   258,
+   241,
+   284
+  ]
+ },
+ "two_encoders": {
+  "works": true,
+  "runs": 20,
+  "fps": {
+   "high_alone": 41.35,
+   "high_beside_low": 43.6,
+   "low_beside_high": 20.2,
+   "low_after_high_ended_upper_middle": 22.7
+  },
+  "fps_each": {
+   "high_alone": [
+    59,
+    46.5,
+    41.8,
+    41.5,
+    41,
+    42.2,
+    41,
+    42,
+    42.2,
+    41.2,
+    42.5,
+    41.8,
+    40,
+    40.5,
+    43.5,
+    40.5,
+    41.2,
+    40,
+    41,
+    40.2
+   ],
+   "high_beside_low": [
+    44.7,
+    44.7,
+    41.6,
+    43.6,
+    44.6,
+    43.1,
+    43.1,
+    44,
+    43.9,
+    43.4,
+    43.1,
+    42.7,
+    43.6,
+    43.6,
+    44.3,
+    43.6,
+    43.7,
+    44.3,
+    43.4,
+    43.3
+   ],
+   "low_beside_high": [
+    20.2,
+    20.2,
+    20,
+    20.2,
+    20,
+    20,
+    20.3,
+    20,
+    20.2,
+    20,
+    20,
+    20.2,
+    20,
+    20.2,
+    20.2,
+    20.2,
+    20.2,
+    20,
+    20.2,
+    20.2
+   ]
+  },
+  "longest_frame_gap_ms_upper_middle": {
+   "high_alone": 57,
+   "high_beside_low": 63,
+   "low_beside_high": 94
+  },
+  "second_encoder_first_keyframe_ms": {
+   "upper_middle": 299,
+   "min": 205,
+   "max": 353
+  },
+  "battery_celsius": {
+   "before_first": 37.2,
+   "after_last": 36.5,
+   "max": 37.4
+  },
+  "thermal": "Thermal Status: 0 in every run"
+ }
+}
