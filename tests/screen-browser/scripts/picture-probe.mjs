@@ -1,7 +1,7 @@
 // Page probe of the iOS picture measurement (scripts/record-ios-picture.sh).
 // It opens the Caller's screen page in headless Chromium, watches the scene for
 // WATCH_MS and then taps the scene's band TAPS times while the scene goes on
-// moving. The page's own counters say what arrived and what was drawn: the
+// moving. The page's own counters say what arrived and what was painted: the
 // pixel probes stay off, and one pixel is read back only while a tap waits to
 // be seen.
 //
@@ -33,17 +33,18 @@ try {
       const s = window.__dsScreen.getState();
       return { at: performance.now(), arrived: s.videoPackets, drawn: s.decodedFrames, rtt: s.echoRttMs, width: s.hello.width, height: s.hello.height, errors: s.errors };
     });
-  // The gaps between two drawn pictures, seen once per animation frame.
+  // A picture counts as drawn when an animation frame shows it: of two that
+  // arrive together and are painted within one, nobody sees the first.
   await page.evaluate(() => {
-    window.__gaps = [];
-    let last = window.__dsScreen.getState().lastFramePresentedAt;
-    const poll = () => {
-      const t = window.__dsScreen.getState().lastFramePresentedAt;
-      if (t !== last) {
-        window.__gaps.push(t - last);
-        last = t;
+    window.__shown = [];
+    let painted = window.__dsScreen.getState().decodedFrames;
+    const poll = (now) => {
+      const n = window.__dsScreen.getState().decodedFrames;
+      if (n !== painted) {
+        painted = n;
+        window.__shown.push(now);
       }
-      if (window.__gaps !== null) requestAnimationFrame(poll);
+      requestAnimationFrame(poll);
     };
     requestAnimationFrame(poll);
   });
@@ -52,10 +53,14 @@ try {
   await page.waitForTimeout(watchMs);
   const b = await counters();
   say({ event: "watched" });
-  const gaps = await page.evaluate(() => {
-    const g = window.__gaps.sort((x, y) => x - y);
-    return { p95: g[Math.ceil(g.length * 0.95) - 1] ?? null, max: g.at(-1) ?? null };
-  });
+  const gaps = await page.evaluate(
+    ([from, to]) => {
+      const shown = window.__shown.filter((t) => t > from && t <= to);
+      const g = shown.slice(1).map((t, i) => t - shown[i]).sort((x, y) => x - y);
+      return { shown: shown.length, p95: g[Math.ceil(g.length * 0.95) - 1] ?? null, max: g.at(-1) ?? null };
+    },
+    [a.at, b.at],
+  );
 
   const box = await page.locator("#screen-display").boundingBox();
   const tapMs = [];
@@ -100,7 +105,8 @@ try {
     event: "done",
     seconds: s,
     arrived: b.arrived - a.arrived,
-    drawn: b.drawn - a.drawn,
+    drawn: gaps.shown,
+    painted: b.drawn - a.drawn,
     gap_p95_ms: gaps.p95 === null ? null : Math.round(gaps.p95),
     gap_max_ms: gaps.max === null ? null : Math.round(gaps.max),
     echo_ms: b.rtt === null ? null : Math.round(b.rtt),
