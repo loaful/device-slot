@@ -1,0 +1,79 @@
+package route
+
+import (
+	"testing"
+	"time"
+)
+
+// While a lease that began in the room is being made, a direct route serves as
+// soon as it answers. Once the lease is made, it first shows a clean second.
+func TestDirectServesAtOnceUntilTheLeaseIsMade(t *testing.T) {
+	for _, tc := range []struct {
+		begun bool
+		after time.Duration // when it must not serve yet
+		by    time.Duration
+	}{
+		{false, 0, 100 * ms},
+		{true, 900 * ms, 1500 * ms},
+	} {
+		s := newSim(t, 1, Auto, 40*ms, 400*ms)
+		for _, e := range s.side {
+			e.sel.begun = tc.begun
+			e.sel.UseRoom()
+		}
+		s.run(2 * time.Second)
+		serving := func() [2]Kind {
+			return [2]Kind{s.side[0].sel.Status().Serving, s.side[1].sel.Status().Serving}
+		}
+		if got := serving(); got != [2]Kind{Relay, Relay} {
+			t.Fatalf("begun %v: %v before a direct route\n%s", tc.begun, got, s.trace())
+		}
+		s.direct(Direct)
+		s.run(tc.after)
+		if got := serving(); got[0] != Relay {
+			t.Errorf("begun %v: %v after %v", tc.begun, got, tc.after)
+		}
+		s.run(tc.by - tc.after)
+		if got := serving(); got != [2]Kind{Direct, Direct} {
+			t.Errorf("begun %v: %v after %v\n%s", tc.begun, got, tc.by, s.trace())
+		}
+	}
+}
+
+// A bulk packet of a handshake never waits for company; one of a lease that is
+// made waits 10 ms at most.
+func TestBulkWaitsForCompanyOnlyOnceTheLeaseIsMade(t *testing.T) {
+	_, keys := testKeys(t)
+	now := time.Second
+	dials := map[Class]uint64{}
+	s := New(Config{Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now },
+		Dial: func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} }})
+	s.Tick()
+	for c := range Class(Classes) {
+		if !s.RoomOpened(c, dials[c], newPipe()) {
+			t.Fatalf("no socket for %v", c)
+		}
+	}
+	next := func() []byte { s.mu.Lock(); defer s.mu.Unlock(); return s.message(Bulk, now) }
+	if next() == nil {
+		t.Fatal("a new socket says nothing")
+	}
+	send := func() {
+		if err := s.Send(Bulk, make([]byte, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send()
+	if next() == nil {
+		t.Error("a packet of the handshake waits")
+	}
+	s.Begun()
+	send()
+	if next() != nil {
+		t.Error("a small packet of the lease went out alone")
+	}
+	now += bulkLinger
+	if next() == nil {
+		t.Error("it waits longer than 10 ms")
+	}
+}

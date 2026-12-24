@@ -211,6 +211,7 @@ func newSim(t *testing.T, seed int64, mode Mode, udpRTT, roomRTT time.Duration) 
 			},
 			Dial: e.dial,
 		})
+		e.sel.Begun()
 		s.side[i] = e
 	}
 	return s

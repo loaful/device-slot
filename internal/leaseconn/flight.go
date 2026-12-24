@@ -1,0 +1,96 @@
+package leaseconn
+
+import (
+	"bytes"
+	"context"
+	"sync"
+	"time"
+
+	"github.com/loaful/device-slot/internal/route"
+)
+
+// The first flight of a connection in the room. The broker drops what comes
+// before the peer's socket is there, and tells nobody when it is. To wait until
+// the peer is heard costs a round trip, and QUIC sends a lost flight again only
+// after 200 ms. So the Caller begins once its own socket is open and sends the
+// flight again, byte for byte, until it hears the peer. The first copy that
+// finds the Host's socket starts the Host, and QUIC drops the others.
+const (
+	// The two sides' sockets open within some milliseconds of what the first
+	// flight needs to the broker, so the first copies follow closely.
+	flightGap    = 10 * time.Millisecond
+	flightMaxGap = 60 * time.Millisecond // three flights of 2.4 KB each: 1 Mbit/s
+	// flightCopies, about a second of them, stay below what a room socket takes
+	// before anything was heard on it. A Host that comes later is heard first.
+	flightCopies = 18
+	// flightWritten is how long after its start what a connection sends is its
+	// first flight, and not yet QUIC's own repetition of it.
+	flightWritten = 100 * time.Millisecond
+)
+
+// flight is what one connection sent first.
+type flight struct {
+	until time.Time
+
+	mu   sync.Mutex
+	pkts [][]byte
+}
+
+func (f *flight) add(b []byte) {
+	if time.Now().Before(f.until) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.pkts = append(f.pkts, bytes.Clone(b))
+	}
+}
+
+func (f *flight) sent() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pkts[:len(f.pkts):len(f.pkts)]
+}
+
+// repeatFlight sends what the connection of k sends first again and again
+// until the Host has answered it, or until stop.
+func (c *Conn) repeatFlight(k route.Class) (stop func()) {
+	pc := c.lanes[k].pc
+	f := &flight{until: time.Now().Add(flightWritten)}
+	pc.flight.Store(f)
+	ctx, cancel := context.WithCancel(c.ctx)
+	met := func(ctx context.Context) bool {
+		_, err := c.await(ctx, func(st status) bool { return st.Met[k] })
+		return err == nil
+	}
+	again := func() {
+		for _, b := range f.sent() {
+			_ = pc.send(k, b)
+		}
+	}
+	c.run(func() {
+		defer pc.flight.Store(nil)
+		gap := flightGap
+		for range flightCopies {
+			wait, done := context.WithTimeout(ctx, gap)
+			heard := met(wait)
+			done()
+			if heard || ctx.Err() != nil {
+				break
+			}
+			again()
+			gap = min(2*gap, flightMaxGap)
+		}
+		if !met(ctx) {
+			return
+		}
+		// The Host is there now, and its answer follows its first word at once
+		// if a copy found it. Otherwise this one does.
+		select {
+		case <-ctx.Done():
+		case <-time.After(flightGap):
+			if c.heard[k].Load() == 0 {
+				again()
+			}
+		}
+	})
+	return cancel
+}
