@@ -53,7 +53,7 @@ type matrixRow struct {
 	Repeated     int     `json:"repeated_input"`
 	Refused      int     `json:"refused_input"`
 	// Longest gaps of runs that were made again because the machine stood still.
-	Disturbed []int64 `json:"disturbed_ms,omitempty"`
+	Disturbed []missed `json:"disturbed,omitempty"`
 
 	picture, input int64 // the gates
 }
@@ -299,16 +299,19 @@ func (m *matrix) tryRow(t *testing.T, c matrixCase, side labSide, run int, last 
 		every = 600 * time.Millisecond
 	}
 	w.commands(every, c.watch-(labNow()-from))
-	picture, input := w.v.gaps(from, labNow())
+	to := labNow()
+	picture, input := w.v.gaps(from, to)
 	p, i := picture.long(), input.long()
+	// As the record counts, in whole milliseconds.
+	bound := func(ms int64) time.Duration { return time.Duration(ms+1)*time.Millisecond - 1 }
+	over := w.v.missed(from, to, bound(c.picture), bound(c.input))
 	out := w.finish()
 	l.release()
 	m.forced(l)
 	bad := len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0
 	slowPicture := c.picture > 0 && millis(p) > c.picture
 	slowInput := c.picture > 0 && millis(i) > c.input
-	again := !bad && !last && (slowPicture || slowInput) &&
-		(!slowPicture || picture.disturbed()) && (!slowInput || input.disturbed())
+	again := !bad && !last && (slowPicture || slowInput) && excused(over)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -317,8 +320,8 @@ func (m *matrix) tryRow(t *testing.T, c matrixCase, side labSide, run int, last 
 			continue
 		}
 		if again {
-			t.Logf("measured again: picture %v, of which the machine stood still for %v, input %v, %v", p, picture.stood(), i, input.stood())
-			r.Disturbed = append(r.Disturbed, millis(max(p, i)))
+			t.Logf("measured again: picture %v, input %v, over the bound and of that kept from running: %+v", p, i, missedOf(over))
+			r.Disturbed = append(r.Disturbed, missedOf(over)...)
 			return false
 		}
 		r.Runs++

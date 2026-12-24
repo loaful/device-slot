@@ -37,7 +37,7 @@ type reentryOpening struct {
 	After  int64  `json:"opened_after_ms"`
 	Took   int64  `json:"took_ms"`
 	// Runs that were made again because the machine stood still.
-	Disturbed []int64 `json:"disturbed_ms,omitempty"`
+	Disturbed []missed `json:"disturbed,omitempty"`
 }
 
 type reentryIdleMove struct {
@@ -147,19 +147,19 @@ var reentryBefore = []string{"never direct", "lost", "both moved"}
 
 // upgrade: UDP is blocked for a while and passes then.
 func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
-	var disturbed []int64
+	var disturbed []missed
 	for try := 1; ; try++ {
-		took := r.tryUpgrade(t, before, after, disturbed, try == stallRetries)
-		if took == 0 {
+		over := r.tryUpgrade(t, before, after, disturbed, try == stallRetries)
+		if over == nil {
 			return
 		}
-		disturbed = append(disturbed, millis(took))
+		disturbed = append(disturbed, missedOf(over)...)
 	}
 }
 
-// tryUpgrade makes one run. It returns what it took if that does not count, as
-// the last one does.
-func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, disturbed []int64, last bool) time.Duration {
+// tryUpgrade makes one run. It returns the time over its bound if the run does
+// not count, as the last one does.
+func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, disturbed []missed, last bool) []span {
 	l := startLab(t, labConfig{NoUDP: before == "never direct"})
 	if before != "never direct" {
 		l.waitServing("direct", 5*time.Second)
@@ -189,9 +189,9 @@ func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, d
 	opened := open - from // the relay may have taken longer than after
 	early := opened <= 15*time.Second
 	if early && took > 1500*time.Millisecond || took > 17*time.Second {
-		if s := (span{open, open + took}); !last && s.disturbed() {
-			t.Logf("measured again: %v, of which the machine stood still for %v", took, s.stood())
-			return took
+		if over := []span{{open, open + took}}; !last && excused(over) {
+			t.Logf("measured again: %+v", missedOf(over))
+			return over
 		}
 		timed(t, "direct served %v after it opened\n%s", took, l.trace(open))
 	}
@@ -203,7 +203,7 @@ func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, d
 	} else {
 		r.Upgrade.LateMax = max(r.Upgrade.LateMax, millis(took))
 	}
-	return 0
+	return nil
 }
 
 // idleMove: a side moves while nobody uses the lease. The room is dialed at the

@@ -494,16 +494,24 @@ func (w *labLoad) finish() labOutcome {
 // longestGap is the longest time without one of at that began before to and
 // ended after from.
 func longestGap(at []time.Duration, from, to time.Duration) (gap span) {
+	for _, s := range gapsOver(at, from, to, 0) {
+		if s.long() > gap.long() {
+			gap = s
+		}
+	}
+	return gap
+}
+
+// gapsOver are all such times that are longer than most.
+func gapsOver(at []time.Duration, from, to, most time.Duration) (gaps []span) {
 	last := time.Duration(0)
 	for _, t := range append(append([]time.Duration(nil), at...), max(to, labNow())) {
-		if last != 0 && t > from && last < to {
-			if t-last > gap.long() {
-				gap = span{last, t}
-			}
+		if last != 0 && t > from && last < to && t-last > most {
+			gaps = append(gaps, span{last, t})
 		}
 		last = t
 	}
-	return gap
+	return gaps
 }
 
 // gaps are the longest times without a new picture and without an answered
@@ -512,6 +520,13 @@ func (v *labViewer) gaps(from, to time.Duration) (picture, input span) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return longestGap(v.shown, from, to), longestGap(v.answered, from, to)
+}
+
+// missed are all of them that are over their bounds.
+func (v *labViewer) missed(from, to, picture, input time.Duration) []span {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append(gapsOver(v.shown, from, to, picture), gapsOver(v.answered, from, to, input)...)
 }
 
 // latencies are how long the inputs answered in that time took.
