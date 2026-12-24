@@ -69,13 +69,20 @@ func TestAlteredJarNeverRuns(t *testing.T) {
 	}
 }
 
-// What a Host that died leaves behind, the servers and the jar they share, is
-// in the journal, and crash recovery takes all of it off the device.
+// What a Host could not take off the device is in the journal, the servers and
+// the jar they share, and crash recovery takes all of it off.
 func TestCrashRecoveryRemovesTheKeptJar(t *testing.T) {
 	t.Parallel()
 	pair, lc, up := jarPair(t)
 	up.CrashScrcpyForTest(t, "")
 	waitLiveOn(lc, "2")
+	up.SetOffline(true)
+	_ = pair.hostSess.Revoke(envelope.CodeLeaseExpired)
+	pair.bridge.WaitCleanup()
+	if _, left, _ := up.Jars(); left != 1 || journalLen(t, pair) == 0 || !pair.bridge.CleanupPending() {
+		t.Fatalf("an unreachable device: %d jars, %d journal entries, parked %v", left, journalLen(t, pair), pair.bridge.CleanupPending())
+	}
+	up.SetOffline(false)
 	if err := screen.ReconcileScreenJournals(context.Background(), up.Dialer(), pair.stateDir, up.Serial()); err != nil {
 		t.Fatal(err)
 	}
