@@ -102,9 +102,10 @@ type UDPLink interface {
 	Ask(frame []byte) error
 	// Answer writes one ping on w, settled or not.
 	Answer(w Way, frame []byte) error
-	// Settle makes w the way of Send, and Seek leaves it with none. A link that
-	// can only ever have one way, over a TURN allocation, keeps it.
-	Settle(w Way)
+	// Settle makes w the way of Send, unless the link has given w up meanwhile,
+	// and Seek leaves it with none. A link that can only ever have one way, over
+	// a TURN allocation, keeps it.
+	Settle(w Way) bool
 	Seek()
 }
 

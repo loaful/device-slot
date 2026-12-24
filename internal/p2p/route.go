@@ -140,12 +140,16 @@ func (r *Route) Answer(w route.Way, b []byte) error {
 }
 
 // Settle makes w the way of the route. Its own ICE has nothing more to say.
-func (r *Route) Settle(w route.Way) {
+func (r *Route) Settle(w route.Way) bool {
 	to, ok := w.(way)
 	if !ok {
-		return
+		return true
 	}
 	r.mu.Lock()
+	if r.endOf(to.sock) == nil {
+		r.mu.Unlock()
+		return false
+	}
 	if r.new != nil && to.sock.owner == r.new.net {
 		r.own, r.new = r.new, r.own
 	}
@@ -153,6 +157,17 @@ func (r *Route) Settle(w route.Way) {
 	r.lan = r.own.net.onLink(to.sock, to.peer)
 	r.mu.Unlock()
 	r.conn.Detach()
+	return true
+}
+
+// endOf is the end that uses s, nil when the route has given s up.
+func (r *Route) endOf(s *pinnedUDPConn) *ends {
+	for _, e := range r.ends() {
+		if slices.Contains(e.socks, s) {
+			return e
+		}
+	}
+	return nil
 }
 
 // Seek leaves the settled way.
@@ -205,9 +220,11 @@ func (r *Route) wayOf(d datagram) (route.Way, bool) {
 	if r.turn {
 		return nil, false
 	}
-	known := slices.ContainsFunc(r.ends(), func(e *ends) bool {
-		return e.net == d.sock.owner && (from == e.last || slices.Contains(e.peers, from))
-	})
+	e := r.endOf(d.sock)
+	if e == nil {
+		return nil, false // it came before the socket was closed
+	}
+	known := from == e.last || slices.Contains(e.peers, from)
 	if !known {
 		if _, err := ValidateRemoteEndpoint(from.Addr().String(), int(from.Port()), r.loop); err != nil {
 			return nil, false
