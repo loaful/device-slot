@@ -26,6 +26,7 @@ jq --arg commit "$(git rev-parse HEAD)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)
 		.lab = {recorded_at: $at, commit: $commit}
 		| .relay_simulated = $n.relay | .turn = $n.turn
 		| .slow_link = $n.slow_link + {before_fps_median: .lab_before.slow_link.fps_median, before_tap_ack_ms_median: .lab_before.slow_link.tap_ack_ms_median}
+		| .slower_link = $n.slower_link + {before_fps_median: .lab_before.slower_link.fps_median, before_tap_ack_ms_median: .lab_before.slower_link.tap_ack_ms_median}
 		| .messages = $n.messages + {before_moving_per_s: .lab_before.messages.moving_per_s, before_still_per_s: .lab_before.messages.still_per_s,
 			free_plan_hours_per_day: ($n.messages.moving_per_s | hours), before_free_plan_hours_per_day: (.lab_before.messages.moving_per_s | hours)}
 	end' "$out" >"$dir/out.json"

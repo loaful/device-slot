@@ -120,5 +120,90 @@
         "picture h2c": 24.6
       }
     }
+  },
+  "lab": {
+    "recorded_at": "2026-12-24T05:49:47Z",
+    "commit": "9b1da251ad887d556f105babc99657882ea4dcb3"
+  },
+  "relay_simulated": {
+    "rtt_ms": 400,
+    "runs": 5,
+    "swipe_fps": [
+      31.7,
+      31.8,
+      37.8,
+      35.6,
+      38.3
+    ],
+    "swipe_fps_median": 35.6,
+    "swipe_fps_median_not_shifted": 14.5
+  },
+  "turn": {
+    "rtt_ms": 100,
+    "runs": 5,
+    "swipe_fps": [
+      58.1,
+      56.1,
+      56.8,
+      57.7,
+      58.2
+    ],
+    "swipe_fps_median": 57.7,
+    "swipe_fps_median_not_shifted": 57.5
+  },
+  "slow_link": {
+    "relay_bytes_per_s": 400000,
+    "runs": 5,
+    "fps": [
+      59.3,
+      58.9,
+      60.1,
+      59.9,
+      60
+    ],
+    "fps_median": 59.9,
+    "tap_ack_ms": [
+      407.4,
+      406.6,
+      403.4,
+      403.1,
+      403.1
+    ],
+    "tap_ack_ms_median": 403.4,
+    "encoder_restarts": 0,
+    "picture_age_ms_median": 202.2,
+    "before_fps_median": 20,
+    "before_tap_ack_ms_median": 403.3
+  },
+  "messages": {
+    "runs": 5,
+    "moving_per_s_each": [
+      161.5,
+      162.1,
+      162.7,
+      161.9,
+      169.6
+    ],
+    "moving_per_s": 162.1,
+    "still_per_s_each": [
+      8.2,
+      8.2,
+      8,
+      8.1,
+      8
+    ],
+    "still_per_s": 8.1,
+    "moving_per_s_by_lane": {
+      "bulk c2h": 0.2,
+      "bulk h2c": 0.4,
+      "interactive c2h": 43.6,
+      "interactive h2c": 29.9,
+      "picture c2h": 30.9,
+      "picture h2c": 64.6
+    },
+    "before_moving_per_s": 94.6,
+    "before_still_per_s": 8.1,
+    "free_plan_hours_per_day": 3.4,
+    "before_free_plan_hours_per_day": 5.9
   }
 }

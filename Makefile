@@ -28,7 +28,7 @@ gate: build
 	test -z "$$(gofmt -l .)"
 	go vet ./...
 	go test -race -count=1 -timeout 30m ./...
-	go test -count=1 -p 1 -timeout 30m -run '^(TestMatrix|TestGapsAtTheTransport|TestInputBesideAnUploadOnDirect|TestDownloadAfterAnUpload|TestTransfersInTurnWhileWatched|TestUploadGoesOnWhenTheScreenOpens)$$' ./internal/leaseconn ./internal/cli
+	go test -count=1 -p 1 -timeout 30m -run '^(TestMatrix|TestRelayPicture|TestGapsAtTheTransport|TestInputBesideAnUploadOnDirect|TestDownloadAfterAnUpload|TestTransfersInTurnWhileWatched|TestUploadGoesOnWhenTheScreenOpens)$$' ./internal/leaseconn ./internal/cli
 	@test -n "$(BASH)" || { echo "gate requires Bash 4.2+ (install Homebrew bash, put it first on PATH, or pass BASH=/path/to/bash)" >&2; exit 2; }
 	$(BASH) $(HOME)/.agents/skills/agent-cli-design/scripts/verify-cli-contract.sh --profile tests/device-slot.env bin/device-slot
 
