@@ -56,16 +56,9 @@ func TestNoStartWaitsForARepeatedFirstFlight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			// A machine that stands still for 200 ms lets QUIC's timer win, now
-			// and then. A start that waits for it does so every time.
-			var first []byte
-			for range 3 {
-				var ok bool
-				if first, ok = startsOnFirstFlight(t, tc.late, tc.after); ok {
-					return
-				}
+			if first, ok := startsOnFirstFlight(t, tc.late, tc.after); !ok {
+				t.Errorf("the Host began on a packet of %d bytes that is not of the first flight", len(first))
 			}
-			t.Errorf("the Host began on a packet of %d bytes that is not of the first flight", len(first))
 		})
 	}
 }
@@ -77,9 +70,8 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 	t.Helper()
 	var (
 		mu    sync.Mutex
-		began time.Time
-		sent  [][]byte // of the first flight
-		first []byte   // that the Host got
+		f     *flight // the Caller's
+		first []byte  // that the Host got
 	)
 	now := make(chan struct{})
 	close(now)
@@ -107,14 +99,11 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 	send := pc.send
 	pc.send = func(c route.Class, b []byte) error {
 		mu.Lock()
-		if began.IsZero() {
-			began = time.Now()
+		if f == nil {
+			f = pc.flight.Load()
 			if lateSide == "host" {
 				open()
 			}
-		}
-		if time.Since(began) < flightWritten {
-			sent = append(sent, bytes.Clone(b))
 		}
 		mu.Unlock()
 		return send(c, b)
@@ -124,12 +113,11 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 	p.connect(t)
 	mu.Lock()
 	defer mu.Unlock()
-	for _, b := range sent {
-		if bytes.Equal(b, first) {
-			return first, true
-		}
-	}
-	return first, false
+	return first, f != nil && f.has(first)
+}
+
+func (f *flight) has(b []byte) bool {
+	return slices.ContainsFunc(f.sent(), func(p []byte) bool { return bytes.Equal(p, b) })
 }
 
 // QUIC's own repetition goes between two copies and is as large as one. Until
@@ -140,21 +128,16 @@ func TestOnlyTheFirstFlightIsSentUntilTheHostIsHeard(t *testing.T) {
 	p := newPair(t, lend.TransportRelay, nil)
 	_ = p.host.Close() // it would come into the room by itself
 	var (
-		mu    sync.Mutex
-		began time.Time
-		sent  [][]byte
-		other int
+		mu          sync.Mutex
+		sent, other int
 	)
 	pc := p.caller.lanes[route.Picture].pc
 	send := pc.send
 	pc.send = func(c route.Class, b []byte) error {
 		mu.Lock()
-		if began.IsZero() {
-			began = time.Now()
-		}
-		if time.Since(began) < flightWritten {
-			sent = append(sent, bytes.Clone(b))
-		} else if !slices.ContainsFunc(sent, func(s []byte) bool { return bytes.Equal(s, b) }) {
+		if f := pc.flight.Load(); f != nil && f.has(b) {
+			sent++
+		} else {
 			other++
 		}
 		mu.Unlock()
@@ -168,7 +151,52 @@ func TestOnlyTheFirstFlightIsSentUntilTheHostIsHeard(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(sent) == 0 || other != 0 {
-		t.Errorf("%d packets of the first flight, then %d others before the Host was heard", len(sent), other)
+	if sent == 0 || other != 0 {
+		t.Errorf("%d packets of the first flight and %d others before the Host was heard", sent, other)
+	}
+}
+
+// A busy machine may take longer to write the first packet than QUIC takes to
+// repeat it: it is still the first flight, and its copies follow it. What
+// comes well after it is QUIC's repetition, and is not sent.
+func TestAFirstPacketWrittenLateIsSentAndRepeated(t *testing.T) {
+	t.Parallel()
+	p := newPair(t, lend.TransportRelay, nil)
+	_ = p.host.Close() // it would come into the room by itself
+	pc := p.caller.lanes[route.Picture].pc
+	sent := make(chan []byte, 2*flightCopies)
+	pc.send = func(_ route.Class, b []byte) error {
+		sent <- bytes.Clone(b)
+		return nil
+	}
+	defer p.caller.repeatFlight(route.Picture)()
+	time.Sleep(flightWritten + 50*time.Millisecond)
+	first := []byte("first")
+	if _, err := pc.WriteTo(first, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, what := range []string{"the packet itself", "a copy of it"} {
+		select {
+		case b := <-sent:
+			if !bytes.Equal(b, first) {
+				t.Fatalf("%q was sent, not %s", b, what)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s was not sent", what)
+		}
+	}
+	time.Sleep(flightWritten)
+	if _, err := pc.WriteTo([]byte("again"), nil); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.After(2 * flightEvery); ; {
+		select {
+		case b := <-sent:
+			if !bytes.Equal(b, first) {
+				t.Fatalf("%q was sent before the Host was heard", b)
+			}
+		case <-end:
+			return
+		}
 	}
 }
