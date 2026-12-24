@@ -293,7 +293,8 @@ func (m *relayPicture) messages(t *testing.T, span time.Duration) {
 	})
 	l.dev.still.Store(true)
 	time.Sleep(3 * time.Second)
-	still, _ := count.during(func() { time.Sleep(span) })
+	// Eight a second or so: over 8 s, one more or less already shows.
+	still, _ := count.during(func() { time.Sleep(5 * span) })
 	l.unwatch(v)
 	m.mu.Lock()
 	defer m.mu.Unlock()
