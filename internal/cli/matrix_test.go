@@ -214,6 +214,15 @@ func timed(t *testing.T, format string, args ...any) {
 	}
 }
 
+// guard is how long a test waits for something that is to come within d. Under
+// the race detector it only has to come.
+func guard(d time.Duration) time.Duration {
+	if raceDetector {
+		return max(d, time.Minute)
+	}
+	return d
+}
+
 // TestMatrix is the acceptance matrix of the lease transport (spec section 9
 // and the DONE WHEN lines of its Goal), on whole leases. With
 // DEVICE_SLOT_EVIDENCE_DIR it also writes what it measured there; the
@@ -311,7 +320,7 @@ func (m *matrix) tryRow(t *testing.T, c matrixCase, side labSide, run int, last 
 	bad := len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0
 	slowPicture := c.picture > 0 && millis(p) > c.picture
 	slowInput := c.picture > 0 && millis(i) > c.input
-	again := !bad && !last && (slowPicture || slowInput) && excused(over)
+	again := !raceDetector && !bad && !last && (slowPicture || slowInput) && excused(over)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

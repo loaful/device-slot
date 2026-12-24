@@ -176,7 +176,7 @@ func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, d
 	open := labNow()
 	l.router.blocked.Store(false)
 	for l.serving(labCaller) != "direct" || l.serving(labHost) != "direct" {
-		if labNow()-open > 20*time.Second {
+		if labNow()-open > guard(20*time.Second) {
 			t.Fatalf("no upgrade\n%s", l.trace(open))
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -193,7 +193,7 @@ func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, d
 		if early {
 			most = 1500 * time.Millisecond
 		}
-		if over := []span{{open, open + took, most}}; !last && excused(over) {
+		if over := []span{{open, open + took, most}}; !raceDetector && !last && excused(over) {
 			t.Logf("measured again: %+v", missedOf(over))
 			return over
 		}
@@ -259,6 +259,14 @@ func (l *lab) pings(side labSide, d time.Duration, hold bool) []labFrame {
 	}
 	l.router.tap.Store(&tap)
 	time.Sleep(d)
+	for end := time.Now().Add(guard(d)); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		mu.Lock()
+		n := len(out)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+	}
 	if !hold {
 		l.router.tap.Store(nil)
 	}

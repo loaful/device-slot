@@ -42,8 +42,8 @@ func TestLabFirstPicture(t *testing.T) {
 			defer v.conn.Close()
 			select {
 			case <-v.first:
-			case <-time.After(15 * time.Second):
-				t.Fatal("no picture within 15 s")
+			case <-time.After(guard(15 * time.Second)):
+				t.Fatal("no picture in time")
 			}
 			v.mu.Lock()
 			took := v.shown[0] - l.clicked
@@ -200,7 +200,7 @@ func TestLabOwnerStopDuringSetup(t *testing.T) {
 				}
 				select {
 				case <-reached:
-				case <-time.After(20 * time.Second):
+				case <-time.After(guard(20 * time.Second)):
 					t.Fatalf("the lease never got to the %s", at)
 				}
 				if dead {
@@ -321,7 +321,7 @@ func TestLabAbandonedOpenNeverReachesThePhone(t *testing.T) {
 				}
 				select {
 				case <-waiting:
-				case <-time.After(10 * time.Second):
+				case <-time.After(guard(10 * time.Second)):
 					release()
 					t.Fatal("the Host never asked the phone")
 				}

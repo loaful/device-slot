@@ -243,8 +243,8 @@ func (l *lab) load(cfg labLoadConfig) *labLoad {
 		}
 		select {
 		case <-w.v.first:
-		case <-time.After(15 * time.Second):
-			l.t.Fatal("no picture within 15 s")
+		case <-time.After(guard(15 * time.Second)):
+			l.t.Fatal("no picture in time")
 		}
 		if cfg.TapEvery == 0 {
 			cfg.TapEvery = 50 * time.Millisecond
@@ -458,8 +458,8 @@ func (w *labLoad) finish() labOutcome {
 	go func() { w.wg.Wait(); close(ended) }()
 	select {
 	case <-ended:
-	case <-time.After(20 * time.Second):
-		w.l.t.Error("the load did not end within 20 s")
+	case <-time.After(guard(20 * time.Second)):
+		w.l.t.Error("the load did not end in time")
 		w.l.release()
 		<-ended
 	}
