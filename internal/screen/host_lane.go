@@ -240,7 +240,6 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 		direct, turn time.Time // since when, zero: not now
 		prepared     bool
 		sharper      chan startedCapture // starting, nil: none is
-		over         overload
 	)
 	// taken is the sharper capture, unless the route left it meanwhile.
 	taken := func(n startedCapture) startedCapture {
@@ -277,6 +276,7 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 			l.pace(r)
 			r.pic.dropStale(now)
 			path := l.lane.Link.Path()
+			overloaded := l.h.over.seen(r.subscription(), now, tier == PathRelay && tunnel.RelayTier(path))
 			if path != tunnel.PathTurnUDP {
 				turn = time.Time{}
 			} else if turn.IsZero() {
@@ -289,7 +289,7 @@ func (l *hostLane) watch(r *laneRun, tier PathClass) (captureEnd, startedCapture
 				if tier == PathDirect && !turn.IsZero() && now.Sub(turn) >= tierHold {
 					return captureLower, startedCapture{}
 				}
-				if tier == PathRelay && over.seen(r.subscription(), now) && l.h.src.differ(l.lane.Asked, PathRelay, PathSlow) {
+				if tier == PathRelay && overloaded && l.h.src.differ(l.lane.Asked, PathRelay, PathSlow) {
 					l.h.slow.Store(true)
 					return captureLower, startedCapture{}
 				}
@@ -332,7 +332,9 @@ type overload struct {
 	at    []time.Time // of the overflows within overloadWindow
 }
 
-func (o *overload) seen(sub hostSub, now time.Time) bool {
+// seen looks at the overflows of sub since the last call, which count while the
+// relay carries its picture, and reports whether they are too many.
+func (o *overload) seen(sub hostSub, now time.Time, relay bool) bool {
 	if sub == nil {
 		return false
 	}
@@ -340,7 +342,9 @@ func (o *overload) seen(sub hostSub, now time.Time) bool {
 		o.sub, o.count = sub, 0
 	}
 	for n := sub.overflows(); o.count < n; o.count++ {
-		o.at = append(o.at, now)
+		if relay {
+			o.at = append(o.at, now)
+		}
 	}
 	o.at = slices.DeleteFunc(o.at, func(t time.Time) bool { return now.Sub(t) >= overloadWindow })
 	return len(o.at) >= overloadTimes

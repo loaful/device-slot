@@ -90,6 +90,7 @@ type hostSource interface {
 type HostScreen struct {
 	src     hostSource
 	serveMu sync.Mutex  // one lane at a time
+	over    overload    // of the relay's tier; the serving lane's alone
 	slow    atomic.Bool // the relay did not carry its picture, and gets PathSlow's until the lease ends
 
 	mu       sync.Mutex

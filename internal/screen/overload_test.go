@@ -3,6 +3,8 @@ package screen
 import (
 	"testing"
 	"time"
+
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 type countedSub struct {
@@ -19,9 +21,9 @@ func TestOverloadNeedsThreeOverflowsWithinTheWindow(t *testing.T) {
 	step := func(d time.Duration, n uint64) bool {
 		at = at.Add(d)
 		s.n = n
-		return o.seen(s, at)
+		return o.seen(s, at, true)
 	}
-	if o.seen(nil, at) || step(0, 1) || step(overloadWindow/2, 2) {
+	if o.seen(nil, at, true) || step(0, 1) || step(overloadWindow/2, 2) {
 		t.Fatal("fewer than three overflows count as an overload")
 	}
 	// The first one has left the window when the third comes.
@@ -42,12 +44,25 @@ func TestOverloadNeedsThreeOverflowsWithinTheWindow(t *testing.T) {
 	if !step(0, 1) {
 		t.Fatal("the overflows of two subscriptions within the window are no overload")
 	}
+
+	// What overflowed on a direct route says nothing about the relay, also not
+	// once the picture has moved there.
+	o = overload{}
+	s = &countedSub{n: 5}
+	if o.seen(s, at, false) || step(0, 5) || step(0, 7) {
+		t.Fatal("overflows on a direct route count against the relay")
+	}
+	if !step(0, 8) {
+		t.Fatal("three overflows on the relay are no overload")
+	}
 }
 
 // A path that carries nothing for a while overflows the queue without a credit
 // in between: that says nothing about the picture.
 func TestOverflowsWithoutACreditCountOnce(t *testing.T) {
 	sub := &Subscriber{credits: NewCreditWindow(4, 60), notify: make(chan struct{}, 1), credited: true}
+	sub.credits.OnSend(1)
+	sub.credits.OnSend(2)
 	seq := uint64(1)
 	overflow := func() {
 		sub.mu.Lock()
@@ -67,5 +82,49 @@ func TestOverflowsWithoutACreditCountOnce(t *testing.T) {
 	overflow()
 	if n := sub.overflows(); n != 2 {
 		t.Fatalf("%d overflows with a credit in between, want 2", n)
+	}
+	// Every input repeats the last credit: that is no news of the path.
+	sub.OnCredit(1)
+	overflow()
+	if n := sub.overflows(); n != 2 {
+		t.Fatalf("%d overflows after a credit that was repeated, want 2", n)
+	}
+}
+
+type relayLink struct{ tunnel.ScreenLink }
+
+func (relayLink) Path() tunnel.PathKind { return tunnel.PathRelay }
+
+type tieredSource struct{ hostSource }
+
+func (tieredSource) differ(tunnel.ScreenOpenRequest, PathClass, PathClass) bool { return true }
+
+type endingCapture struct {
+	hostCapture
+	done chan struct{}
+}
+
+func (c endingCapture) Done() <-chan struct{} { return c.done }
+
+// The count of overflows belongs to the lease: a capture that ended in between
+// does not start it anew, and the lease is slow from then on.
+func TestAnOverloadOutlivesTheCapture(t *testing.T) {
+	h := &HostScreen{src: tieredSource{}}
+	watch := func(overflows uint64) captureEnd {
+		lane := &tunnel.ScreenLane{Link: relayLink{}}
+		l := &hostLane{h: h, lane: lane, ctx: t.Context()}
+		c := endingCapture{done: make(chan struct{})}
+		defer time.AfterFunc(5*laneTick, func() { close(c.done) }).Stop()
+		why, _ := l.watch(&laneRun{l: l, c: c, live: &countedSub{n: overflows}, onRelay: true}, l.below())
+		return why
+	}
+	if why := watch(overloadTimes - 1); why != captureOver || h.slow.Load() {
+		t.Fatalf("the first capture ended with %v, slow %t", why, h.slow.Load())
+	}
+	if why := watch(1); why != captureLower || !h.slow.Load() {
+		t.Fatalf("one more overflow in the next capture ended it with %v, slow %t", why, h.slow.Load())
+	}
+	if why := watch(overloadTimes); why != captureOver {
+		t.Fatalf("a slow lease changed its tier again: %v", why)
 	}
 }

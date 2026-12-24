@@ -205,9 +205,9 @@ func (sub *Subscriber) wake() {
 // OnCredit advances this subscriber's cumulative video credit window and
 // wakes a writer waiting for credit.
 func (sub *Subscriber) OnCredit(seq uint64) {
-	sub.credits.OnCredit(seq)
+	advanced := sub.credits.OnCredit(seq)
 	sub.mu.Lock()
-	sub.credited = true
+	sub.credited = sub.credited || advanced
 	reset := sub.resetOwed && !sub.closed && sub.awaitingKeyframe && !sub.credits.KeyInFlight()
 	if reset || !sub.awaitingKeyframe {
 		sub.resetOwed = false
