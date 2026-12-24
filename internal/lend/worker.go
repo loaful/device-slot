@@ -346,8 +346,9 @@ type WorkerConfig struct {
 	TURNCredential    TURNCredentialProvider // lazy owner-only credential provider (never called under forced relay/direct)
 	Direct            DirectProvider
 	OpenLease         LeaseOpener // makes the lease's transport (internal/leaseconn). Required.
-	DiscoverDevices   func(ctx context.Context) ([]DeviceOption, error)
-	DialUpstream      func(ctx context.Context) (net.Conn, error)
+	// DiscoverDevices lists the attached devices of the platforms p matches.
+	DiscoverDevices func(ctx context.Context, p PlatformFilter) ([]DeviceOption, error)
+	DialUpstream    func(ctx context.Context) (net.Conn, error)
 	// HostDriver opens device access and serves the granted capabilities
 	// (internal/androidhost for Android physical devices, wired by
 	// internal/cli). Required.
@@ -732,7 +733,7 @@ func RunWorker(ctx context.Context, inv Invitation, cfg WorkerConfig) (WorkerRes
 				DenyCode: envelope.CodeCapabilityUnsupported,
 			}, nil
 		}
-		devices, discErr := cfg.DiscoverDevices(pctx)
+		devices, discErr := cfg.DiscoverDevices(pctx, PlatformFilterAll)
 		if discErr == nil {
 			var annErr error
 			devices, annErr = FilterAndAnnotateDevicesForFilter(pctx, cfg.StateDir, devices, req.Platform, req.Kind, cfg.now(), cfg.pidAlive)
@@ -1901,7 +1902,7 @@ type reserveRequest struct {
 	nowMono                func() time.Duration
 	selfPID                int
 	pidAlive               func(int) bool
-	discover               func(context.Context) ([]DeviceOption, error)
+	discover               func(context.Context, PlatformFilter) ([]DeviceOption, error)
 	startControl           ControlStarter
 	onRevoke               func(envelope.Code) error
 	requireTransportID     bool
@@ -1963,7 +1964,7 @@ func reserveSlotInPool(ctx context.Context, r reserveRequest) (reservedGrant, er
 	// INSIDE pool.lock with a bounded observation BEFORE bumping the fence
 	// (v0.9.0 S2-4, v1.0.0 spec §2.2).
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, defaultPhoneVerifyTimeout)
-	freshDevices, derr := r.discover(verifyCtx)
+	freshDevices, derr := r.discover(verifyCtx, PlatformFilterAll)
 	verifyCancel()
 	if derr != nil {
 		return reservedGrant{}, derr
