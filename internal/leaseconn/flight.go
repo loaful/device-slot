@@ -18,14 +18,17 @@ import (
 const (
 	// The two sides' sockets open within some milliseconds of what the first
 	// flight needs to the broker, so the first copies follow closely.
-	flightGap    = 10 * time.Millisecond
-	flightMaxGap = 60 * time.Millisecond // three flights of 2.4 KB each: 1 Mbit/s
-	// flightCopies, about a second of them, stay below what a room socket takes
-	// before anything was heard on it. A Host that comes later is heard first.
-	flightCopies = 18
+	flightGap    = 5 * time.Millisecond
+	flightMaxGap = 100 * time.Millisecond // three flights of 2.4 KB each: 0.6 Mbit/s
+	// flightCopies, 1.3 s of them, stay below what a room socket takes before
+	// anything was heard on it. A Host that comes later is heard first.
+	flightCopies = 16
 	// flightWritten is how long after its start what a connection sends is its
 	// first flight, and not yet QUIC's own repetition of it.
 	flightWritten = 100 * time.Millisecond
+	// flightAnswer is how soon after its first word the Host's answer to a copy
+	// that found it follows.
+	flightAnswer = 10 * time.Millisecond
 )
 
 // flight is what one connection sent first.
@@ -86,7 +89,7 @@ func (c *Conn) repeatFlight(k route.Class) (stop func()) {
 		// if a copy found it. Otherwise this one does.
 		select {
 		case <-ctx.Done():
-		case <-time.After(flightGap):
+		case <-time.After(flightAnswer):
 			if c.heard[k].Load() == 0 {
 				again()
 			}

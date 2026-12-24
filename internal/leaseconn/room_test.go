@@ -50,7 +50,7 @@ func TestNoStartWaitsForARepeatedFirstFlight(t *testing.T) {
 		{"caller late", "caller", 250 * time.Millisecond},
 		{"host just late", "host", 5 * time.Millisecond},
 		{"host late", "host", 250 * time.Millisecond},
-		{"host later than every copy", "host", 1700 * time.Millisecond},
+		{"host later than every copy", "host", 1800 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
