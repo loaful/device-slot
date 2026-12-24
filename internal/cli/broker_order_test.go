@@ -2,9 +2,7 @@ package cli_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,12 +137,6 @@ func TestNamedBrokerIgnoresSavedList(t *testing.T) {
 	}
 }
 
-type brokenMacTools struct{}
-
-func (brokenMacTools) Run(context.Context, string, ...string) (cli.MacToolResult, error) {
-	return cli.MacToolResult{}, errors.New("no macOS tools here")
-}
-
 // TestBrokerSavedWithoutApplet: the skill and install.sh read a failed
 // `lend setup --broker` that reports changed:true as a saved URL.
 func TestBrokerSavedWithoutApplet(t *testing.T) {
@@ -160,7 +152,7 @@ func TestBrokerSavedWithoutApplet(t *testing.T) {
 		Home:    home,
 		Cwd:     home,
 		ADB:     staticADBClient{},
-		Mac:     brokenMacTools{},
+		Mac:     cli.BrokenMacTools{},
 		Streams: envelope.Streams{In: strings.NewReader(""), Out: &out, Err: io.Discard},
 	})
 	cfg, _, err := lend.LoadConfig(stateDir)

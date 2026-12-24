@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/loaful/device-slot/internal/adb"
+	"github.com/loaful/device-slot/internal/envelope"
 )
 
 var (
@@ -42,7 +47,47 @@ func testBinaries(t *testing.T) (deviceSlotBin string) {
 	return filepath.Join(builtBinDir, "device-slot")
 }
 
+// AsCLIEnv makes this test binary run as device-slot over the real process
+// streams, but with no adb and no macOS tools, so that `lend setup` saves for
+// real while no applet is built or registered and no adb server is asked. The
+// value "broken-mac" adds macOS tools that fail.
+const AsCLIEnv = "DEVICE_SLOT_TEST_AS_CLI"
+
+func runAsCLI(mode string) int {
+	home := os.Getenv("HOME")
+	p := Process{
+		Argv0:   "device-slot",
+		Args:    os.Args[1:],
+		Getenv:  os.Getenv,
+		Environ: os.Environ,
+		Home:    home,
+		Cwd:     home,
+		ADB:     noADB{},
+		Streams: envelope.Process(),
+	}
+	if mode == "broken-mac" {
+		p.Mac = BrokenMacTools{}
+	}
+	return Execute(BuildFor("device-slot"), p)
+}
+
+type noADB struct{ adb.Client }
+
+func (noADB) FindBinary(func(string) string, string) (string, error) {
+	return "", envelope.New(envelope.CodeAdbUnavailable, "no adb in this test")
+}
+
+// BrokenMacTools is a Mac on which every tool fails.
+type BrokenMacTools struct{}
+
+func (BrokenMacTools) Run(context.Context, string, ...string) (MacToolResult, error) {
+	return MacToolResult{}, errors.New("no macOS tools here")
+}
+
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(AsCLIEnv); mode != "" {
+		os.Exit(runAsCLI(mode))
+	}
 	code := m.Run()
 	if builtBinDir != "" {
 		_ = os.RemoveAll(builtBinDir)
