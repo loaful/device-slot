@@ -1282,8 +1282,9 @@ func (s *Selector) way(p *probe, w Way, st ping, now time.Duration) {
 	case !p.seeking && !anew:
 	case p.proves(w, st, now):
 		followed := !p.seeking
-		l := p.link.(UDPLink)
-		l.Settle(w)
+		if !p.link.(UDPLink).Settle(w) {
+			return
+		}
 		p.peerJoin = st.joins[p.slot]
 		p.hope, p.seeking, p.tried = false, false, nil
 		p.srtt, p.loss = 0, lossMeter{}              // of the way before

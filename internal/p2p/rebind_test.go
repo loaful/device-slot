@@ -340,3 +340,53 @@ func TestARoundCutShortLeavesARoute(t *testing.T) {
 		})
 	}
 }
+
+// What a socket had taken in before the route gave it up is not heard after
+// that, and a way over it can no longer be settled: nothing would come through.
+func TestAClosedSocketIsNoWay(t *testing.T) {
+	router := newSimRouter(2 * time.Millisecond)
+	defer router.Close()
+	g := granted(t, lend.TransportAuto, false)
+	round := func(caller, host string) (c, h roundOut) {
+		router.dropAll.Store(true)
+		defer router.dropAll.Store(false)
+		return runRound(t, t.Context(), g, providerOn(router.host(caller)), providerOn(router.host(host)),
+			func(_ string, p *lend.RoundParams) { p.Timeout = 400 * time.Millisecond })
+	}
+	c, h := round("10.55.1.1/24", "10.55.1.2/24")
+	c2, h2 := round("10.55.1.3/24", "10.55.1.4/24")
+	c3, _ := round("10.55.1.5/24", "10.55.1.6/24")
+	if !c.r.Adopt(c2.r) || !h.r.Adopt(h2.r) {
+		t.Fatal("a route refused what the round left")
+	}
+	atHost := arrivals(h.r)
+	_ = c.r.Ask(routeFrame(1))
+	ways := []route.Way{await(t, atHost, 1).way, await(t, atHost, 1).way}
+
+	_ = h.r.Ask(routeFrame(2)) // it waits on both ends of the Caller, who reads nothing yet
+	time.Sleep(100 * time.Millisecond)
+	if !c.r.Adopt(c3.r) {
+		t.Fatal("the route refused a second round's")
+	}
+	atCaller := arrivals(c.r)
+	if w := await(t, atCaller, 2).way; w == nil || !w.Known() {
+		t.Fatalf("the first ends arrived as %v", w)
+	}
+	nothing(t, atCaller, "taken in by a socket that is closed")
+
+	_, last := round("10.55.1.7/24", "10.55.1.8/24")
+	if !h.r.Adopt(last.r) {
+		t.Fatal("the route refused a second round's")
+	}
+	settled := 0
+	for _, w := range ways {
+		if h.r.Settle(w) {
+			settled++
+		}
+	}
+	if settled != 1 {
+		t.Fatalf("%d of the two ways were settled, want the one that is left", settled)
+	}
+	_ = h.r.Send(routeFrame(3))
+	await(t, atCaller, 3)
+}

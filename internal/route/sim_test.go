@@ -147,7 +147,7 @@ func (l *simUDP) Answer(w Way, b []byte) error { return l.sendTo(w.(simWay).peer
 
 func (l *simUDP) Seek() { l.seeking = true }
 
-func (l *simUDP) Settle(w Way) {
+func (l *simUDP) Settle(w Way) bool {
 	l.seeking = false
 	if w, ok := w.(simWay); ok {
 		l.to = w.peer
@@ -155,6 +155,7 @@ func (l *simUDP) Settle(w Way) {
 			l.known = append(l.known, w.peer)
 		}
 	}
+	return true
 }
 
 // arrive hands the side a frame that came from address from.
