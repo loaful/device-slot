@@ -57,6 +57,8 @@ type labDevice struct {
 	// connection to the first frame.
 	launch, encode time.Duration
 	oneEncoder     bool                         // a second encoder beside a running one fails
+	encoder        labEncoder                   // what its pictures are, instead of the fixed ones above
+	dragged        atomic.Bool                  // a touch move came since the last refresh of the screen
 	atServer       atomic.Pointer[func(string)] // hears "launch" and "connect"
 
 	// set before the lease begins, for an Owner Stop at a certain moment
@@ -79,6 +81,47 @@ type labDevice struct {
 	pings    map[string]int // and each command
 	closing  chan struct{}
 	wg       sync.WaitGroup
+}
+
+// labEncoder makes the phone's pictures follow what its server was asked for:
+// the screen refreshes at 60 Hz, max_fps drops pictures as Android's encoder
+// does, and video_bit_rate is spread over what max_fps lets through.
+type labEncoder string
+
+const (
+	labAlways labEncoder = "always" // everything moves all the time
+	labOnDrag labEncoder = "drag"   // the screen moves with the finger alone
+
+	labRefresh = time.Second / 60
+)
+
+// labDropper is the frame dropper of Android's encoder: pictures come at the
+// asked rate on average, and one that is more than 2 ms early is lost.
+type labDropper struct {
+	gap  time.Duration
+	next time.Time
+}
+
+func (f *labDropper) drops(now time.Time) bool {
+	const jitter = 2 * time.Millisecond
+	if f.next.IsZero() {
+		f.next = now.Add(f.gap)
+		return false
+	}
+	if now.Before(f.next.Add(-jitter)) {
+		return true
+	}
+	n := now.Sub(f.next.Add(-jitter)) / f.gap
+	f.next = f.next.Add((n + 1) * f.gap)
+	return false
+}
+
+// labArg is a number among the arguments of the phone's screen server.
+func labArg(args, name string) int {
+	_, v, _ := strings.Cut(args, " "+name+"=")
+	v, _, _ = strings.Cut(v, " ")
+	n, _ := strconv.Atoi(strings.Trim(v, "'\";"))
+	return n
 }
 
 func startLabDevice(t testing.TB, d *labDevice) *labDevice {
@@ -353,8 +396,14 @@ func (d *labDevice) serveVideo(conn net.Conn, args string, sec <-chan struct{}, 
 	if !d.pause(d.encode) {
 		return
 	}
-	keyBytes, deltaBytes := d.keyBytes, d.deltaBytes
-	if d.highDeltaBytes > 0 && strings.Contains(args, "video_bit_rate=8000000") {
+	keyBytes, deltaBytes, every := d.keyBytes, d.deltaBytes, d.frameEvery
+	if d.encoder != "" {
+		every = labRefresh
+	}
+	drop := labDropper{gap: time.Second / time.Duration(max(labArg(args, "max_fps"), 1))}
+	if rate := labArg(args, "video_bit_rate"); d.encoder != "" {
+		keyBytes, deltaBytes = rate/8/5, rate/8/labArg(args, "max_fps")
+	} else if d.highDeltaBytes > 0 && strings.Contains(args, "video_bit_rate=8000000") {
 		keyBytes, deltaBytes = d.highKeyBytes, d.highDeltaBytes
 	}
 	var name [64]byte
@@ -376,7 +425,7 @@ func (d *labDevice) serveVideo(conn net.Conn, args string, sec <-chan struct{}, 
 		return err == nil
 	}
 	frame := func(isKey bool) bool {
-		pts += uint64(max(d.frameEvery, time.Millisecond) / time.Microsecond)
+		pts += uint64(max(every, time.Millisecond) / time.Microsecond)
 		flags, data, size := pts, delta, deltaBytes
 		if isKey {
 			flags, data, size = pts|screen.ScrcpyPacketFlagKeyFrame, key, keyBytes
@@ -389,7 +438,7 @@ func (d *labDevice) serveVideo(conn net.Conn, args string, sec <-chan struct{}, 
 	if !start() {
 		return
 	}
-	tick := time.NewTicker(d.frameEvery)
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -399,8 +448,12 @@ func (d *labDevice) serveVideo(conn net.Conn, args string, sec <-chan struct{}, 
 			if !ok || !start() {
 				return
 			}
-		case <-tick.C:
-			if !d.still.Load() && !frame(false) {
+		case now := <-tick.C:
+			moved := d.encoder != labOnDrag || d.dragged.Swap(false)
+			if d.still.Load() || !moved || d.encoder != "" && drop.drops(now) {
+				continue
+			}
+			if !frame(false) {
 				return
 			}
 		}
@@ -435,10 +488,13 @@ func (d *labDevice) serveControl(conn net.Conn, rst chan struct{}) {
 		case screen.ScrcpyTypeInjectText:
 			read(int(binary.BigEndian.Uint32(read(4))))
 		case screen.ScrcpyTypeInjectTouchEvent:
-			if b := read(31); b[0] == 0 { // down
+			switch b := read(31); b[0] {
+			case 0: // down
 				d.mu.Lock()
 				d.taps[labTapAt(binary.BigEndian.Uint32(b[9:]), binary.BigEndian.Uint32(b[13:]))]++
 				d.mu.Unlock()
+			case 2: // move
+				d.dragged.Store(true)
 			}
 		case screen.ScrcpyTypeInjectScrollEvent:
 			read(20)
