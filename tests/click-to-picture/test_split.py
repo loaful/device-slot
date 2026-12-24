@@ -5,7 +5,10 @@
 """
 import json
 import os
+import signal
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -123,6 +126,11 @@ class Split(unittest.TestCase):
             self.assertEqual((len(rows), [m["n"] for m in missed]), want)
             self.assertTrue(all(abs(p["decode"] - 5) < 0.1 for p in rows))
 
+    def test_touches_that_all_come_late_belong_to_nobody_until_they_catch_up(self):
+        self.assertEqual(run.owners([0, 1500, 3000], [1510, 3010], 1400), [None, None, None])
+        self.assertEqual(run.owners([0, 1500, 3000, 4500], [4, 1498, 1504, 3004, 4504], 1400), [4, None, None, None])
+        self.assertEqual(run.owners([0, 1500, 3000, 4500], [1498, 1504, 3004, 4504], 1400), [None, None, 3004, 4504])
+
     def test_a_press_that_the_page_never_saw_is_missed(self):
         r = lease(FAST)
         r["browser"]["asked"] = 10
@@ -145,7 +153,6 @@ class Split(unittest.TestCase):
 
 class Private(unittest.TestCase):
     def test_a_log_does_not_go_into_a_repository(self):
-        import subprocess
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(f"{d}/repo")
             subprocess.run(["git", "init", "-q", f"{d}/repo"], check=True)
@@ -154,6 +161,82 @@ class Private(unittest.TestCase):
             for path in "repo/raw", "repo/new/raw", "link", "dir/raw":
                 self.assertRaises(SystemExit, run.private, f"{d}/{path}")
             run.private(f"{d}/raw")
+
+
+class Host(unittest.TestCase):
+    """The Host's part of a lease, with stand-ins for device-slot and the tap."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(dir="/tmp")
+        d = self.d = self.dir.name
+        os.makedirs(f"{d}/state/leases")
+        with open(f"{d}/device-slot", "w") as f:
+            f.write("""#!/bin/sh
+echo "$*" >>calls
+case "$*" in
+*"lend offer"*) touch state/leases/x.json; echo '{"ok":true,"data":{"claim_url":"u"}}' ;;
+*"lend stop"*) nc -z 127.0.0.1 $PORT && echo "tap there" >>calls; rm state/leases/x.json ;;
+esac
+""")
+        os.chmod(f"{d}/device-slot", 0o700)
+        with open(f"{d}/adb_tap.py", "w") as f:
+            f.write("""import os, socket, sys
+open(sys.argv[3], "w").write('{"k":"size"}\\n')
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(9)
+open("tap", "w").write(str(os.getpid()))
+while True: s.accept()[0].close()
+""")
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.was = {k: getattr(run, k) for k in ("GRACE_S", "TAP", "SSH", "REMOTE", "LOCAL", "browser", "browser_there", "idle", "clock", "transport", "remote")}
+        run.TAP = s.getsockname()[1]
+        s.close()
+        run.GRACE_S = 1
+        run.SSH, run.LOCAL, run.REMOTE = ["sh", "-c"], d, f"cd {d} && export PORT={run.TAP} S=phone && "
+        run.browser = run.browser_there = lambda: True
+        run.idle, run.clock, run.transport, run.remote = lambda: [50, 50], lambda: {"offset_ns": 0}, lambda: "transport_id:5", lambda c: ""
+
+    def tearDown(self):
+        for k, v in self.was.items():
+            setattr(run, k, v)
+        self.dir.cleanup()
+
+    def left_clean(self):
+        with open(f"{self.d}/calls") as f:
+            calls = f.read()
+        self.assertIn("lend stop", calls)
+        self.assertIn("tap there", calls)  # the Host cleans through it
+        self.assertEqual(os.listdir(f"{self.d}/state/leases"), [])
+        self.assertFalse(os.path.exists(f"{self.d}/tap.log"))
+        with open(f"{self.d}/tap") as f:
+            self.assertRaises(ProcessLookupError, os.kill, int(f.read()), 0)
+
+    def test_an_offer_that_nobody_claims_is_taken_back(self):
+        # The claim cannot start; it ends before it reads the link.
+        for binary in f"{self.d}/none", "/usr/bin/false":
+            r = run.lease(binary, "")
+            self.assertEqual((run.fault({**r, "transport": ["t", "t"]}), r["lent"]), ("no_page", True))
+            self.assertEqual(r["host"], [{"k": "size"}])
+            self.left_clean()
+            os.remove(f"{self.d}/calls")
+
+    def test_a_host_that_loses_its_session_is_left_clean(self):
+        p = subprocess.Popen(run.there(run.lend("")), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+        p.stdout.readline()
+        p.send_signal(signal.SIGHUP)
+        p.stdin.close()
+        p.wait(60)
+        p.stdout.close()
+        self.left_clean()
+
+    def test_no_adb_server_is_started(self):
+        with open(f"{self.d}/adb", "w") as f:
+            f.write("#!/bin/sh\ntouch started\n")
+        os.chmod(f"{self.d}/adb", 0o700)
+        # The port of the tap, which does not run, stands for the server's.
+        run.REMOTE = run.setting(self.d, self.d, run.TAP)
+        self.assertRaises(SystemExit, self.was["remote"], "adb devices")
+        self.assertFalse(os.path.exists(f"{self.d}/started"))
 
 
 class Tap(unittest.TestCase):
@@ -199,13 +282,19 @@ class Report(unittest.TestCase):
         v = report.candidates({"base": base, "low-latency": slow})["candidates"][0]
         self.assertFalse(v["kept"])
         self.assertLess(v["gain_p99_ms"], 0)
+        # A press of 1.5 s, which the driver's pace allows, still beats a missed one.
+        for r, k in zip(base, (5, 6)):
+            r["presses"][k] = {**r["presses"][k], "phone_encoder": 1500.0}
+        self.assertFalse(report.candidates({"base": base, "low-latency": slow})["candidates"][0]["kept"])
+        for r, k in zip(base, (5, 6)):
+            r["presses"][k] = {**r["presses"][k], "phone_encoder": 45.0}
         # Nor is it one that base lost presses.
         v = report.candidates({"base": slow, "low-latency": [lease(FAST, "low-latency", presses=60)]})["candidates"][0]
         self.assertEqual((v["kept"], v["gain_p99_ms"]), (False, 0))
 
     def test_a_candidate_that_breaks_leases_is_not_decided_by_the_rest(self):
         fast = lease({**FAST, "phone_encoder": 20.0}, "low-latency")
-        for change, stops in (dict(browser={"error": "no picture within 30 s"}), True), (dict(browser_stays=False), False):
+        for change, stops in (dict(browser={"error": "no picture within 30 s"}), True), (dict(browser={}), True), (dict(browser_stays=False), False):
             bad = lease(FAST, "low-latency")
             bad.update(change)
             bad["fault"] = run.fault(bad)
@@ -253,6 +342,9 @@ class Report(unittest.TestCase):
                 {"recordings_set_aside": [{"reason": "at 10.1.2.3", "leases": 1}]}:
             self.assertIsNone(self.write(note), note)
         self.assertIsNone(self.write(change=lambda a: a["after"][0]["browser"].update(renderer="abcdef0123")))
+        # A lease that is left out may hold anything in place of its one word.
+        for fault in {"49271ABCDE00061": 1}, {"leases": {"49271ABCDE00061": 1}}, ["at 10.1.2.3"]:
+            self.assertIsNone(self.write(change=lambda a: a["base"].append({**a["base"][0], "fault": fault})), fault)
 
     def test_the_file_needs_every_arm_as_named_and_enough_presses(self):
         self.assertIsNone(self.write(presses=40))
@@ -281,6 +373,7 @@ class Report(unittest.TestCase):
         for want, change in {
             "phone_left": lambda r: r.update(transport=["transport_id:5", "transport_id:13"]),
             "not_lent": lambda r: (r.pop("browser"), r.update(lent=False, error="refused by 10.0.0.1")),
+            "no_page": lambda r: (r.pop("browser"), r.update(error="the claim ended")),
             "browser_lost": lambda r: r.update(browser={"error": "x"}, browser_stays=False),
             "browser_failed": lambda r: r["browser"].update(error="after the swipe"),
             "page_error": lambda r: r["browser"].update(errors=["x"]),

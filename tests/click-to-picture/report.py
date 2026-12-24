@@ -19,13 +19,13 @@ RULES = [
     "whole log, and clocks that agree within 3 ms. It is never left out for its times. leases_left_out has the others, and "
     "another lease takes the place of each.",
     "A candidate that is to stay, or the after, must not have lost more leases to an error in the page or a changed capture "
-    "than what it is compared with, nor to a browser that failed, unless its process was seen to end. Otherwise nothing is written.",
+    "than what it is compared with, nor to a page that never came or a browser that failed, unless its process was seen to end. Otherwise nothing is written.",
     "Every press that the driver made in a lease that counts is counted. One whose picture did not come before the next press, "
-    "or cannot be told from another, is in missed. In total_ms_p50 and total_ms_p99 it takes as long as the time to the next press.",
+    "or cannot be told from another, is in missed. In total_ms_p50 and total_ms_p99 it takes 10 s, which is longer than any press that did show.",
     "A median is the mean of the two middle values, and the 99th percentile is the value at rank ceil(0.99 n).",
     "A candidate's gain is taken over the stages that it can change: phone_encoder for an encoder option, decode + draw for the "
     "page. The other stages are the same code in both arms, so their noise is not its gain. whole_press_gain stands beside it.",
-    "A gain is taken twice, with the missed presses as slow as the time to the next press and without them, and the smaller one holds.",
+    "A gain is taken twice, with the missed presses at 10 s and without them, and the smaller one holds.",
     "A candidate stays for a gain of 10 ms at the median or at the 99th percentile.",
     "gain_..._95 is where the gain lies in 95 of 100 draws of as many presses from the same ones.",
     "decode ends when the first picture with the new colour leaves the decoder, and draw when the display shows that colour. If "
@@ -34,14 +34,15 @@ RULES = [
 ]
 STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 CHANGES = {"worker-canvas": ("decode", "draw"), "low-latency": ("phone_encoder",), "operating-rate": ("phone_encoder",)}
-BLAME = ("page_error", "capture_changed", "browser_failed")  # what a candidate itself can cause
+BLAME = ("page_error", "capture_changed", "browser_failed", "no_page")  # what a candidate itself can cause
 OPTIONS = {"low-latency": "low-latency:int=1", "operating-rate": "operating-rate:int=120"}
 LEAST = 100
+MISSED_MS = 10_000
 OPTION = r"[a-z-]+:int=\d{1,5}"
 # Every string that the file may hold. Anything else stops the writing.
 CLOSED = [re.compile(p) for p in (
     r"\d{3,4}x\d{3,4}", rf"{OPTION}(,{OPTION})*", "insertable-stream-video|bitmap-canvas|worker-canvas", "direct_lan",
-    "phone_left|not_lent|browser_lost|browser_failed|page_error|capture_changed|log_incomplete|clock_moved|not_direct", "|".join(STAGES), "|".join(CHANGES),
+    "phone_left|not_lent|no_page|browser_lost|browser_failed|page_error|capture_changed|log_incomplete|clock_moved|not_direct", "|".join(STAGES), "|".join(CHANGES),
 )]
 NOTES = {
     "device": lambda v: v == "Pixel 9", "android": lambda v: v in range(10, 30), "browser": lambda v: re.fullmatch(r"Chrome \d{3}", v),
@@ -80,11 +81,13 @@ def counted(leases):
 
 
 def took(leases, stages, missed=True):
-    """What `stages` took together at every press, a missed one as long as it was waited for."""
+    """What `stages` took together at every press, a missed one longer than any."""
     out = []
     for r in counted(leases):
         out += [sum(p[s] for s in stages) for p in r["presses"]]
-        out += [r["browser"]["press_ms"]] * len(r["missed"]) if missed else []
+        if any(p["total"] >= MISSED_MS for p in r["presses"]):
+            raise SystemExit("undecided: a press took as long as a missed one")
+        out += [MISSED_MS] * len(r["missed"]) if missed else []
     return out
 
 
@@ -166,15 +169,25 @@ def check(name, s, changes=()):
         raise SystemExit(f"undecided: {name} ran as {s['codec_options']} {s['renderer']} {s['picture']} {s['paths']}")
 
 
-def closed(value, at="file"):
+KEYS = set("""
+before after candidates candidates_base base_against_itself_ms p50 p99 id kept gain_p50_ms gain_p99_ms gain_p50_ms_95 gain_p99_ms_95 gain_over
+whole_press_gain_p50_ms whole_press_gain_p99_ms presses missed leases leases_left_out total_ms_p50 total_ms_p99 stages_ms_median stages_ms_p99
+picture codec_options renderer paths picture_bytes_median clock_error_ms_max leases_on_a_busy_mac idle_percent_browser_mac idle_percent_host_mac
+phone_ms_median app compose cable_inject_encode swipe_fps_median swipes
+""".split()) | set(STAGES) | set(CHANGES)
+
+
+def closed(value):
+    """Stops at a key or a text that the file may not hold. It does not repeat it."""
     if isinstance(value, dict):
-        for k, v in value.items():
-            closed(v, k)
-    elif isinstance(value, list):
+        if not KEYS.issuperset(value):
+            raise SystemExit("not written: a key that the file may not hold")
+        value = list(value.values())
+    if isinstance(value, list):
         for v in value:
-            closed(v, at)
-    elif isinstance(value, str) and not any(p.fullmatch(value) for p in CLOSED):
-        raise SystemExit(f"not written: {at} holds a text that it may not")
+            closed(v)
+    elif not isinstance(value, (bool, int, float)) and not (isinstance(value, str) and any(p.fullmatch(value) for p in CLOSED)):
+        raise SystemExit("not written: a text that the file may not hold")
 
 
 def main():

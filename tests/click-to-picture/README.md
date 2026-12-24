@@ -36,6 +36,8 @@ the presses, with a second decoder.
 2. On the Host Mac, in a scratch folder: a device-slot, `adb_tap.py`, `clock.py`
    and a state folder with the broker URL. Hold the phone in that Mac's pool,
    see that it is unlocked, and install the marker app.
+   Its adb server must already run, started from that Mac's own desktop: one that
+   starts over ssh loses the phones on Wi-Fi, so `run.py` stops when there is none.
 3. Run a copy of this folder, not the folder itself: each lease loads the
    scripts again, so an edit during a run would change the later leases.
    `PRESSES=60 run.py /tmp/…/candidates.jsonl 4 base=./ds worker-canvas=./ds-worker low-latency=./ds,low-latency:int=1 operating-rate=./ds,operating-rate:int=120`,
@@ -49,3 +51,6 @@ the presses, with a second decoder.
 The log of a run names the devices and holds the borrower's addresses, so
 `run.py` does not write it into a repository. Only the report goes in, and it can
 hold no other texts than the few it knows.
+
+It does not defend against hard links to the log, or a device-slot that already
+sets encoder options of its own.

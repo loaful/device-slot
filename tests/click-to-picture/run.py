@@ -24,10 +24,12 @@ JSON object per lease goes to OUT, with every press split into its stages.
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,17 +42,38 @@ STAGES = ("input", "phone_encoder", "network", "decode", "draw")
 COLOURS = {"red": (208, 32, 32), "green": (32, 160, 32), "blue": (32, 64, 208), "yellow": (208, 192, 32)}
 ORDER = list(COLOURS)
 PHONE = "/%s/ && /model:%s / {print $1}" % ("usb:" if HOST else "^emulator-5554 ", MODEL)
-REMOTE = (f"cd {DIR} && export PATH=/opt/homebrew/bin:$PATH && "
-          # A phone can leave adb's list for a moment.
-          f"for i in $(seq 1 30); do S=$(adb devices -l | awk '{PHONE}'); [ -n \"$S\" ] && break; sleep 1; done; ")
+GRACE_S = 10
+
+
+def setting(directory, path="/opt/homebrew/bin", server=5037):
+    """What every command for the phone starts with: the folder, a safe adb, and $S."""
+    return f"""cd {directory} && export PATH={path}:$PATH || exit 1
+# An adb server that starts over ssh loses the local network with the session, and
+# every phone on Wi-Fi with it. So none is started here.
+adb() {{ nc -z 127.0.0.1 {server} 2>/dev/null || exit 3; command adb "$@"; }}
+(adb version) >/dev/null || exit 3
+# A phone can leave adb's list for a moment.
+for i in $(seq 1 30); do S=$(adb devices -l | awk '{PHONE}'); [ -n "$S" ] && break; sleep 1; done
+"""
+
+
+REMOTE = setting(DIR)
 
 
 def colour(rgb):
     return min(ORDER, key=lambda c: sum((a - b) ** 2 for a, b in zip(rgb, COLOURS[c])))
 
 
+def there(cmd):
+    """The same shell on the Host Mac as here, whatever its login shell is."""
+    return SSH + ["sh -c " + shlex.quote(REMOTE + cmd)]
+
+
 def remote(cmd):
-    return subprocess.run(SSH + [REMOTE + cmd], capture_output=True, text=True, timeout=60).stdout
+    r = subprocess.run(there(cmd), capture_output=True, text=True, timeout=60)
+    if r.returncode == 3:
+        raise SystemExit("no adb server runs there: start it from its own desktop, not over ssh")
+    return r.stdout
 
 
 def hostname():
@@ -97,54 +120,86 @@ def idle():
     return [float(re.search(r"([\d.]+)% idle", s).group(1)) for s in (here, there)]
 
 
+def lend(options):
+    """What the Host runs for one lease: it offers $S until its input ends, prints the
+    tap's log, and leaves nothing behind, whether or not the offer was ever claimed."""
+    state = "DEVICE_SLOT_STATE_DIR=$PWD/state"
+    return f"""
+rm -f tap.log
+python3 -I adb_tap.py {TAP} 5037 tap.log '{options}' >/dev/null 2>&1 & tap=$!
+gone() {{ for i in $(seq 1 $1); do ls state/leases/*.json >/dev/null 2>&1 || return 0; sleep 0.2; done; return 1; }}
+end() {{
+  trap - EXIT HUP INT TERM
+  # The Host cleans the phone through the tap, which so ends last.
+  gone {GRACE_S * 5} || {{ {state} ./device-slot --json lend stop >/dev/null 2>&1; gone 150; }}
+  kill $tap; wait $tap 2>/dev/null
+  cat tap.log; rm -f tap.log
+}}
+trap end EXIT; trap 'exit 1' HUP INT TERM
+for i in $(seq 1 50); do nc -z 127.0.0.1 {TAP} 2>/dev/null && break; sleep 0.1; done
+nc -z 127.0.0.1 {TAP} 2>/dev/null || exit 1
+{state} DEVICE_SLOT_ADB_PORT={TAP} ./device-slot --json lend offer --broker {URL} --device $S --ttl 10m --transport direct --no-stun
+cat >/dev/null
+"""
+
+
+def rest(p, seconds):
+    """What `p` still says until it ends, which it does by then."""
+    late = threading.Timer(seconds, p.kill)
+    late.start()
+    with p.stdout:
+        said = p.stdout.read()
+    p.wait()
+    late.cancel()
+    return said
+
+
 def lease(binary, options):
     """One lease: the browser's log, the Host's log and the phone's."""
     out = {"browser_started_again": browser(), "idle_percent": idle(), "clock": [clock()], "transport": [transport()], "lent": False}
-    remote(f"adb -s $S logcat -c; adb -s $S shell am start -W -n dev.deviceslot.marker/.Marker >/dev/null; rm -f tap.log")
+    remote("adb -s $S logcat -c; adb -s $S shell am start -W -n dev.deviceslot.marker/.Marker >/dev/null")
     # macOS lets the detached worker use the local network only while this ssh session is open.
-    offer = subprocess.Popen(
-        SSH + [REMOTE + f"(python3 -I adb_tap.py {TAP} 5037 tap.log '{options}' >/dev/null 2>&1 & echo $! >tap.pid); sleep 1; "
-               f"DEVICE_SLOT_STATE_DIR={DIR}/state DEVICE_SLOT_ADB_PORT={TAP} ./device-slot --json lend offer --broker {URL} "
-               f"--device $S --ttl 10m --transport direct --no-stun; cat >/dev/null; "
-               # The Host cleans the phone through the tap: it stays until the lease is gone.
-               f"for i in $(seq 1 150); do ls state/leases/*.json >/dev/null 2>&1 || break; sleep 0.2; done; kill $(cat tap.pid)"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    claim = None
+    # A session of its own, so that Ctrl-C ends the lease here and not the Host's part of it.
+    offer = subprocess.Popen(there(lend(options)), start_new_session=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    claim, said = None, []
     try:
         o = json.loads(offer.stdout.readline())
         if not o["ok"]:
             raise RuntimeError(o["error"])
+        out["lent"] = True
         claim = subprocess.Popen(
             [binary, "--json", "borrow", "claim", "--ui", "--no-open", "--transport", "direct", "--no-stun"],
-            env={**os.environ, "DEVICE_SLOT_STATE_DIR": f"{LOCAL}/state"},
+            env={**os.environ, "DEVICE_SLOT_STATE_DIR": f"{LOCAL}/state"}, start_new_session=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         claim.stdin.write(o["data"]["claim_url"] + "\n")
         claim.stdin.close()
-        page, said = None, []
+        page = None
         while page is None:
             line = claim.stdout.readline()
             if not line:
-                raise RuntimeError("the claim ended: " + "".join(said)[-400:])
+                raise RuntimeError("the claim ended")
             said.append(line)
             found = re.search(r'"screen_ui_url":"([^"]+)"', line)
             page = found and found.group(1)
-        out["lent"] = True
+        out["browser"] = {"error": "no answer"}
         r = subprocess.run(["node", f"{HERE}/press.mjs"], env={**os.environ, "URL": page}, capture_output=True, text=True, timeout=600)
         out["browser"] = json.loads(r.stdout or json.dumps({"error": r.stderr[-400:]}))
     except Exception as e:  # a lease that failed is part of the record
         out["error"] = str(e)
     finally:
-        if claim:
-            claim.send_signal(signal.SIGINT)
-            rest = claim.stdout.read()
-            path = re.search(r'"path":"([a-z_0-9]+)"', "".join(said) + rest)
-            out["path"] = path and path.group(1)
-        offer.stdin.close()
-        offer.wait(45)
+        try:
+            if claim:
+                claim.send_signal(signal.SIGINT)
+                said.append(rest(claim, 30))
+                path = re.search(r'"path":"([a-z_0-9]+)"', "".join(said))
+                out["path"] = path and path.group(1)
+        finally:
+            offer.stdin.close()
+            out["host"] = [json.loads(l) for l in rest(offer, 60).splitlines()]
     out["browser_stays"] = browser_there()
     out["clock"].append(clock())
     out["transport"].append(transport())
-    out["host"] = [json.loads(l) for l in remote("cat tap.log").splitlines()]
     out["phone"] = remote("adb -s $S logcat -d -v raw -s C2P:I").splitlines()
     return out
 
@@ -209,15 +264,15 @@ def owners(downs, touches, last_ms):
     """The one touch of each press, or None where it cannot be told.
 
     The clocks agree within a few milliseconds, so a touch is of the last press
-    that began up to 5 ms after it. A press with two touches has one of the
-    press before, and so may a press after one without any.
+    that began up to 5 ms after it, or of one before. It is that press's own
+    only when every press before has had its touch, no more and no less.
     """
     its = [[] for _ in downs]
     for t in touches:
         k = sum(d - 5 < t for d in downs) - 1
         if k >= 0 and (k + 1 < len(downs) or t < downs[k] + last_ms):
             its[k].append(t)
-    return [i[0] if len(i) == 1 and (k == 0 or its[k - 1]) else None for k, i in enumerate(its)]
+    return [i[0] if len(i) == 1 and sum(map(len, its[:k])) == k else None for k, i in enumerate(its)]
 
 
 def split(r):
@@ -276,6 +331,8 @@ def fault(r):
         return "phone_left"
     if not r["lent"]:
         return "not_lent"
+    if not b:
+        return "no_page"
     if not r["browser_stays"]:
         return "browser_lost"
     if b.get("error") or any(not b.get(k) for k in ("down", "ws", "feed", "out", "colours", "shown", "clock")):
