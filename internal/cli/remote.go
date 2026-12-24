@@ -17,19 +17,46 @@ import (
 
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/registry"
 	"github.com/loaful/device-slot/internal/relayproto"
 	"github.com/loaful/device-slot/internal/sanitize"
 )
 
-func resolveBrokerURL(env *registry.Env, explicit string) string {
-	if explicit != "" {
-		return explicit
+// brokerOrder is the one order of every command that needs a broker, as its
+// help states it.
+const brokerOrder = "uses the broker of --broker, else of DEVICE_SLOT_BROKER, else the only one saved by `lend setup --broker`"
+
+// resolveBroker returns the broker URL the command at path uses, in
+// brokerOrder. The saved list is read only when the flag and the variable are
+// empty, so a broker named for one command never depends on it. The caller
+// normalizes the result.
+func resolveBroker(env *registry.Env, path []string, flag string) (string, error) {
+	if named := strings.TrimSpace(flag); named != "" {
+		return named, nil
 	}
-	if env != nil && env.Getenv != nil {
-		return strings.TrimSpace(env.Getenv("DEVICE_SLOT_BROKER"))
+	if named := strings.TrimSpace(env.Getenv("DEVICE_SLOT_BROKER")); named != "" {
+		return named, nil
 	}
-	return ""
+	stateDir, err := StateDir(env.Getenv, env.Home)
+	if err != nil {
+		return "", err
+	}
+	cfg, _, err := lend.LoadConfig(stateDir)
+	if err != nil {
+		return "", err
+	}
+	switch len(cfg.Brokers) {
+	case 1:
+		return cfg.Brokers[0], nil
+	case 0:
+		return "", envelope.New(envelope.CodeUsageError, "no broker is saved on this machine, and --broker names none").
+			WithHint("save the broker URL once; every command uses it from then on").
+			WithNextAction(env.Program + " lend setup --broker <broker-url>")
+	default:
+		return "", registry.UsageFor(env.Program, path, "several brokers are saved (%s); pass one with --broker <url>", strings.Join(cfg.Brokers, ", ")).
+			WithDetails(map[string]any{"brokers": cfg.Brokers})
+	}
 }
 
 func resolveApprover(env *registry.Env, explicit string) string {
@@ -83,12 +110,14 @@ func brokerVerbs(program string) []*registry.Verb {
 			GroupDefault: true,
 			Mutating:     false,
 			Flags: []registry.Flag{
-				{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "broker base URL (or set DEVICE_SLOT_BROKER)"},
+				{Name: "broker", Kind: registry.FlagString, Input: sanitize.URL, Help: "broker base URL (default: the only saved one)"},
 			},
 			Guardrails: []string{
 				"read-only: performs a single GET /v1/status request and writes nothing to disk",
+				brokerOrder,
 			},
 			Examples: []string{
+				program + " broker status",
 				program + " broker status --broker https://relay.example.com/slot",
 			},
 			Run:  runBrokerStatus,
@@ -196,9 +225,9 @@ func textBrokerServe(d any) string {
 }
 
 func runBrokerStatus(env *registry.Env, in registry.Input) (registry.Result, error) {
-	brokerURL := resolveBrokerURL(env, in.Str("broker"))
-	if brokerURL == "" {
-		return registry.Result{}, registry.UsageFor(env.Program, []string{"broker", "status"}, "--broker (or DEVICE_SLOT_BROKER) is required")
+	brokerURL, err := resolveBroker(env, []string{"broker", "status"}, in.Str("broker"))
+	if err != nil {
+		return registry.Result{}, err
 	}
 	base, err := relayproto.NormalizeHTTPURL(brokerURL)
 	if err != nil {
