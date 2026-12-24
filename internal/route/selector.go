@@ -838,10 +838,14 @@ func (s *Selector) assign(now time.Duration) {
 // again. A connection that is still being made cannot be told to, so what it
 // has sent goes on.
 func (s *Selector) startOver(c Class) {
+	s.dropQueue(c)
+	s.pathChanged(c)
+}
+
+func (s *Selector) dropQueue(c Class) {
 	if s.begun {
 		s.clearLane(c)
 	}
-	s.pathChanged(c)
 }
 
 func (s *Selector) pathChanged(c Class) {
@@ -946,7 +950,7 @@ func (s *Selector) dialRoom(now time.Duration) {
 			s.observe(now, "room_left", p.slot, false)
 			l := p.link
 			p.link, p.asking = nil, false
-			s.clearLane(c)
+			s.dropQueue(c)
 			_ = l.Close()
 		}
 	}

@@ -155,3 +155,38 @@ func TestAHopeDoesNotMeetThePeer(t *testing.T) {
 		t.Errorf("met %v with the Host in the room\n%s", st.Met, s.trace())
 	}
 }
+
+// The peer leaves the room while the lease is being made: what waits for a
+// socket there waits for the next one, as after any other change.
+func TestTheHandshakeOutlivesTheRoomThatIsLeft(t *testing.T) {
+	for _, begun := range []bool{false, true} {
+		keys, _ := testKeys(t)
+		now := time.Second
+		dials := map[Class]uint64{}
+		s := New(Config{Caller: true, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return now },
+			Dial:        func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} },
+			PathChanged: func(Class, int64) {}})
+		s.Tick()
+		for c := range Class(Classes) {
+			if !s.RoomOpened(c, dials[c], newPipe()) {
+				t.Fatalf("no socket for %v", c)
+			}
+		}
+		if err := s.Send(Picture, make([]byte, 1200)); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		if len(s.lanes[Picture].queue) != 1 {
+			t.Fatal("nothing waits for the socket")
+		}
+		s.begun, s.cfg.Mode = begun, Auto
+		s.choice, s.want, s.bad = Direct, false, never // this side serves elsewhere
+		s.peerSeen, s.peer.serving = true, Direct      // and so does the peer
+		s.dialRoom(now)
+		left, queued := s.probes[laneSlot(Picture)].link == nil, len(s.lanes[Picture].queue)
+		s.mu.Unlock()
+		if want := map[bool]int{false: 1, true: 0}[begun]; !left || queued != want {
+			t.Errorf("begun %v: left the room %v, %d packets wait, want %d", begun, left, queued, want)
+		}
+	}
+}
