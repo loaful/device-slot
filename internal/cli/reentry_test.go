@@ -189,7 +189,11 @@ func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, d
 	opened := open - from // the relay may have taken longer than after
 	early := opened <= 15*time.Second
 	if early && took > 1500*time.Millisecond || took > 17*time.Second {
-		if over := []span{{open, open + took}}; !last && excused(over) {
+		most := 17 * time.Second
+		if early {
+			most = 1500 * time.Millisecond
+		}
+		if over := []span{{open, open + took, most}}; !last && excused(over) {
 			t.Logf("measured again: %+v", missedOf(over))
 			return over
 		}

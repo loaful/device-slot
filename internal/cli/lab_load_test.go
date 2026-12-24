@@ -507,7 +507,7 @@ func gapsOver(at []time.Duration, from, to, most time.Duration) (gaps []span) {
 	last := time.Duration(0)
 	for _, t := range append(append([]time.Duration(nil), at...), max(to, labNow())) {
 		if last != 0 && t > from && last < to && t-last > most {
-			gaps = append(gaps, span{last, t})
+			gaps = append(gaps, span{last, t, most})
 		}
 		last = t
 	}

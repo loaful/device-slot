@@ -31,9 +31,9 @@ type stall struct {
 	used time.Duration // the process's processor time since the clock went to sleep
 }
 
-// outside reports whether something else had the processors: the process got
-// less than half of one, though its clock was due.
-func (x stall) outside() bool { return x.used < x.late/2 }
+// outside is how much of it something else had the processors for certain: the
+// process used none of them in that time, though its clock was due.
+func (x stall) outside() time.Duration { return max(x.late-x.used, 0) }
 
 // processorTime is what the process has used of the processors.
 func processorTime() time.Duration {
@@ -59,13 +59,13 @@ func watchStalls() {
 	})
 }
 
-// span is a time between two events of a lease.
-type span struct{ from, to time.Duration }
+// span is a time between two events of a lease, and what it may be.
+type span struct{ from, to, most time.Duration }
 
 func (s span) long() time.Duration { return s.to - s.from }
 
-// stood is how much of s something else kept the process from running, as far
-// as the clock can tell.
+// stood is how much of s something else kept the process from running: at least
+// that much, as far as the clock can tell.
 func (s span) stood() time.Duration { return stoodIn(stallsSeen(), s) }
 
 func stallsSeen() []stall {
@@ -80,10 +80,7 @@ func stoodIn(seen []stall, s span) (sum time.Duration) {
 		if x.at-x.late >= s.to {
 			break
 		}
-		if !x.outside() {
-			continue
-		}
-		sum += max(min(x.at, s.to)-max(x.at-x.late, s.from), 0)
+		sum += max(min(x.outside(), min(x.at, s.to)-max(x.at-x.late, s.from)), 0)
 	}
 	return sum
 }
@@ -95,15 +92,15 @@ type missed struct {
 	Stood int64 `json:"stood_ms"`
 }
 
-// excused reports whether the times over their bounds say more about the machine
-// than about the lease: the process was kept from running for more than half of
-// every one of them. What was measured is then no result, neither a good nor a
-// bad one, and has to be measured again. One time that is not disturbed is the
-// lease's own, whatever happened beside it.
+// excused reports whether every one of the times over their bounds is within it
+// without what something else kept the process from running. What was measured is
+// then no result, neither a good nor a bad one, and has to be measured again. A
+// time that is still over its bound is the lease's own, whatever happened beside
+// it.
 func excused(over []span) bool { return excusedBy(stallsSeen(), over) }
 
 func excusedBy(seen []stall, over []span) bool {
-	return !slices.ContainsFunc(over, func(s span) bool { return stoodIn(seen, s) <= s.long()/2 })
+	return !slices.ContainsFunc(over, func(s span) bool { return s.long()-stoodIn(seen, s) > s.most })
 }
 
 func missedOf(over []span) (ms []missed) {
@@ -120,37 +117,45 @@ const stallRetries = 3
 
 func TestStoodStill(t *testing.T) {
 	ms := time.Millisecond
-	seen := []stall{{10 * ms, 1 * ms, 0}, {100 * ms, 80 * ms, 39 * ms}, {110 * ms, 0, 0}, {200 * ms, 60 * ms, 0},
-		{400 * ms, 100 * ms, 50 * ms}} // of its own making
+	seen := []stall{{10 * ms, 1 * ms, 0}, {100 * ms, 80 * ms, 0}, {110 * ms, 0, 0}, {200 * ms, 60 * ms, 0},
+		{400 * ms, 100 * ms, 90 * ms}, {600 * ms, 100 * ms, 300 * ms}} // of its own making
 	for _, c := range []struct{ from, to, want time.Duration }{
 		{0, 15 * ms, 1 * ms},
 		{0, 300 * ms, 141 * ms},
 		{50 * ms, 120 * ms, 50 * ms}, // the first part of a stall was before it
 		{120 * ms, 150 * ms, 10 * ms},
 		{101 * ms, 139 * ms, 0},
-		{250 * ms, 500 * ms, 0},
+		{250 * ms, 500 * ms, 10 * ms},
+		{450 * ms, 700 * ms, 0},
 	} {
-		if got := stoodIn(seen, span{c.from, c.to}); got != c.want {
+		if got := stoodIn(seen, span{from: c.from, to: c.to}); got != c.want {
 			t.Errorf("%v to %v: stood still for %v, want %v", c.from, c.to, got, c.want)
 		}
 	}
 }
 
-// A disturbed gap does not excuse another one that is not.
+// Only what something else took is taken off a time, and each has its own bound.
 func TestOneCleanMissCounts(t *testing.T) {
 	ms := time.Millisecond
 	base := labNow() + time.Hour // no lease runs then
 	at := []time.Duration{base, base + 490*ms, base + 500*ms, base + 700*ms, base + 710*ms}
 	over := gapsOver(at, base, base+710*ms, 150*ms)
-	if want := []span{{base, base + 490*ms}, {base + 500*ms, base + 700*ms}}; !slices.Equal(over, want) {
+	if want := []span{{base, base + 490*ms, 150 * ms}, {base + 500*ms, base + 700*ms, 150 * ms}}; !slices.Equal(over, want) {
 		t.Fatalf("over the bound: %v, want %v", over, want)
 	}
-	seen := []stall{{base + 300*ms, 250 * ms, 0}}
-	if !excusedBy(seen, over[:1]) || excusedBy(seen, over) {
-		t.Errorf("the disturbed one alone excused: %v, both: %v", excusedBy(seen, over[:1]), excusedBy(seen, over))
-	}
-	// The process was busy itself all that time.
-	if seen[0].used = 250 * ms; excusedBy(seen, over[:1]) {
-		t.Error("a pause of the process's own making excused")
+	for _, c := range []struct {
+		what       string
+		late, used time.Duration
+		over       []span
+		want       bool
+	}{
+		{"all but 140 ms of 490 taken away", 350 * ms, 0, over[:1], true},
+		{"the same beside a gap of 200 ms that nothing disturbed", 350 * ms, 0, over, false},
+		{"240 ms of 490 are left", 250 * ms, 0, over[:1], false},
+		{"half of it was the process's own", 350 * ms, 124 * ms, over[:1], false},
+	} {
+		if got := excusedBy([]stall{{base + 400*ms, c.late, c.used}}, c.over); got != c.want {
+			t.Errorf("%s: excused: %v", c.what, got)
+		}
 	}
 }
