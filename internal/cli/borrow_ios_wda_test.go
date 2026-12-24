@@ -171,7 +171,7 @@ exit 0
 				StateDir:          hostState,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,
@@ -438,7 +438,7 @@ exit 0
 				StateDir:          hostState,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,
@@ -708,7 +708,7 @@ exit 0
 				StateDir:          hostState,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,
@@ -932,7 +932,7 @@ exit 0
 				StateDir:          hostState,
 				ConfiguredBrokers: []string{brokerURL},
 				Transport:         lend.TransportRelay,
-				DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+				DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 					return []lend.DeviceOption{{
 						Platform:       tunnel.PlatformIOS,
 						DeviceKind:     tunnel.DeviceKindSimulator,

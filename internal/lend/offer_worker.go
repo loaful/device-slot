@@ -450,7 +450,7 @@ func redialClaimOffer(ctx context.Context, sec *OfferSecret, wc WorkerConfig) (*
 // the one an offer reserves: an optional selector names a serial or a
 // redacted id, and exactly one eligible candidate must remain.
 func SelectOfferDevice(ctx context.Context, wc WorkerConfig, sel OfferSelector) (DeviceOption, error) {
-	devices, err := wc.DiscoverDevices(ctx)
+	devices, err := wc.DiscoverDevices(ctx, PlatformFilterAll)
 	if err != nil {
 		return DeviceOption{}, err
 	}
@@ -598,7 +598,9 @@ func activateOffer(ctx context.Context, wc WorkerConfig, serial string, res *res
 		return VirtualMutexError()
 	}
 	vctx, vcancel := context.WithTimeout(ctx, defaultPhoneVerifyTimeout)
-	fresh, err := wc.DiscoverDevices(vctx)
+	// Only where the offered device can be: the Caller waits for this, and to
+	// list the devices of the other platform takes up to a second.
+	fresh, err := wc.DiscoverDevices(vctx, PlatformFilter(res.platform))
 	vcancel()
 	if err != nil {
 		return err

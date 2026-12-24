@@ -161,7 +161,7 @@ func TestBorrowHoldInteractScreenSockEndToEnd(t *testing.T) {
 			ConfiguredBrokers: []string{brokerURL},
 			MaxTTL:            30 * time.Minute,
 			Transport:         lend.TransportRelay,
-			DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+			DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 				return []lend.DeviceOption{{
 					Serial:      serial,
 					State:       "device",
@@ -344,7 +344,7 @@ func TestBorrowCommandModeViewAndDebugScreenEnv(t *testing.T) {
 					ConfiguredBrokers: []string{brokerURL},
 					MaxTTL:            30 * time.Minute,
 					Transport:         lend.TransportRelay,
-					DiscoverDevices: func(context.Context) ([]lend.DeviceOption, error) {
+					DiscoverDevices: func(context.Context, lend.PlatformFilter) ([]lend.DeviceOption, error) {
 						return []lend.DeviceOption{{Serial: serial, State: "device", TransportID: 1}}, nil
 					},
 					DialUpstream: up.dialer(),
