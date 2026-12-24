@@ -82,7 +82,7 @@ Sent immediately upon connection accept and again whenever the geometry or encod
 | `height` | uint32 | yes | Active display height in pixels |
 | `device_name` | string | no | Sanitized device label (omitted when empty) |
 | `stream_gen` | string | no | Stream generation: canonical decimal uint64 `>= 1`, no leading zeros. A new value means a new attachment of the same lease-scoped capture (see §4.8). Every remote host sends it, and a client echoes it on every lane-scoped record (§4.5) |
-| `initial_credits` | uint32 | no | Baseline initial credit window advertised in the connect `hello` (`16` by default; omitted or `0` on mid-stream epoch updates). Note: upon `op: "stream"`, the subscriber's actual wire credit window is sized from the RTT, the credit cadence and `targetFPS` (§6) and resized when `rtt_ms` is reported. |
+| `initial_credits` | uint32 | no | Baseline initial credit window advertised in the connect `hello` (`16` by default; for `mjpeg` the window of §6 at the preset's frame rate before an RTT is known; omitted or `0` on mid-stream epoch updates). Note: upon `op: "stream"`, the subscriber's actual wire credit window is sized from the RTT, the credit cadence and `targetFPS` (§6) and resized when `rtt_ms` is reported. |
 
 ### 4.2 `RecordVideo` (`0x02`, `h2c`, Binary)
 
