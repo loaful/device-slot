@@ -41,7 +41,7 @@ def run(job):
     passed = len(re.findall(rf"^--- PASS: {test} ", p.stdout, re.M))
     # A run that is missing, because the process died, counts as failed.
     if passed != runs or p.returncode != 0:
-        print(p.stdout[-6000:], p.stderr[-2000:], file=sys.stderr)
+        print("\n".join(l[:400] for l in p.stdout.splitlines() if re.search(r"_test\.go:\d+: |--- FAIL|^panic|DATA RACE", l)), p.stderr[-2000:], file=sys.stderr)
     return test, runs, max(runs - passed, int(p.returncode != 0))
 
 
