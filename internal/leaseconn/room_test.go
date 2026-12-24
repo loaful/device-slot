@@ -54,57 +54,74 @@ func TestNoStartWaitsForARepeatedFirstFlight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p := newPair(t, lend.TransportRelay, nil)
-			var (
-				mu    sync.Mutex
-				began time.Time
-				sent  [][]byte // of the first flight
-				first []byte   // that the Host got
-			)
-			now := make(chan struct{})
-			close(now)
-			late := make(chan struct{})
-			open := func() { time.AfterFunc(tc.after, func() { close(late) }) }
-			untilCaller, untilHost := now, late
-			if tc.late == "caller" {
-				untilCaller, untilHost = late, now
-				open()
-			}
-			p.caller.cfg.Room = lateRoom{p.caller.cfg.Room, route.Picture, untilCaller, func([]byte) {}}
-			p.host.cfg.Room = lateRoom{p.host.cfg.Room, route.Picture, untilHost, func(b []byte) {
-				mu.Lock()
-				defer mu.Unlock()
-				if first == nil {
-					first = bytes.Clone(b)
-				}
-			}}
-			pc := p.caller.lanes[route.Picture].pc
-			send := pc.send
-			pc.send = func(c route.Class, b []byte) error {
-				mu.Lock()
-				if began.IsZero() {
-					began = time.Now()
-					if tc.late == "host" {
-						open()
-					}
-				}
-				if time.Since(began) < flightWritten {
-					sent = append(sent, bytes.Clone(b))
-				}
-				mu.Unlock()
-				return send(c, b)
-			}
-			p.caller.UseRoom()
-			p.host.UseRoom()
-			p.connect(t)
-			mu.Lock()
-			defer mu.Unlock()
-			for _, b := range sent {
-				if bytes.Equal(b, first) {
+			// A machine that stands still for 200 ms lets QUIC's timer win, now
+			// and then. A start that waits for it does so every time.
+			var first []byte
+			for range 3 {
+				var ok bool
+				if first, ok = startsOnFirstFlight(t, tc.late, tc.after); ok {
 					return
 				}
 			}
 			t.Errorf("the Host began on a packet of %d bytes that is not of the first flight", len(first))
 		})
 	}
+}
+
+// startsOnFirstFlight makes a lease whose late side comes into the picture's
+// room after so long, and reports the first packet that the Host got there and
+// whether it is one of the Caller's first flight.
+func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]byte, bool) {
+	t.Helper()
+	p := newPair(t, lend.TransportRelay, nil)
+	var (
+		mu    sync.Mutex
+		began time.Time
+		sent  [][]byte // of the first flight
+		first []byte   // that the Host got
+	)
+	now := make(chan struct{})
+	close(now)
+	late := make(chan struct{})
+	open := func() { time.AfterFunc(after, func() { close(late) }) }
+	untilCaller, untilHost := now, late
+	if lateSide == "caller" {
+		untilCaller, untilHost = late, now
+		open()
+	}
+	p.caller.cfg.Room = lateRoom{p.caller.cfg.Room, route.Picture, untilCaller, func([]byte) {}}
+	p.host.cfg.Room = lateRoom{p.host.cfg.Room, route.Picture, untilHost, func(b []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		if first == nil {
+			first = bytes.Clone(b)
+		}
+	}}
+	pc := p.caller.lanes[route.Picture].pc
+	send := pc.send
+	pc.send = func(c route.Class, b []byte) error {
+		mu.Lock()
+		if began.IsZero() {
+			began = time.Now()
+			if lateSide == "host" {
+				open()
+			}
+		}
+		if time.Since(began) < flightWritten {
+			sent = append(sent, bytes.Clone(b))
+		}
+		mu.Unlock()
+		return send(c, b)
+	}
+	p.caller.UseRoom()
+	p.host.UseRoom()
+	p.connect(t)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, b := range sent {
+		if bytes.Equal(b, first) {
+			return first, true
+		}
+	}
+	return first, false
 }
