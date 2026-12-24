@@ -24,6 +24,7 @@ type relayPicture struct {
 	Relay    relayDrags    `json:"relay"`
 	TURN     relayDrags    `json:"turn"`
 	Slow     relaySlow     `json:"slow_link"`
+	Slower   relaySlow     `json:"slower_link"`
 	Messages relayMessages `json:"messages"`
 }
 
@@ -48,6 +49,9 @@ type relaySlow struct {
 	Taps     []float64 `json:"tap_ack_ms"`
 	Tap      float64   `json:"tap_ack_ms_median"`
 	Restarts int64     `json:"encoder_restarts"`
+	Age      float64   `json:"picture_age_ms_median"` // from the phone to the viewer
+
+	ages []float64
 }
 
 type relayMessages struct {
@@ -219,41 +223,60 @@ func (l *lab) unwatch(v *labViewer) {
 	l.release()
 }
 
-// slow: everything on the screen moves, over a relay of 0.4 MB/s.
-func (m *relayPicture) slow(t *testing.T) {
-	const rate, settle, span = 400_000, 4 * time.Second, 10 * time.Second
+// slow: everything on the screen moves, over a relay of the given rate.
+func (m *relayPicture) slow(t *testing.T, s *relaySlow, rate int64) {
+	// A path that falls behind the picture may take a while to say so.
+	const settle, span = 12 * time.Second, 10 * time.Second
 	l := startLab(t, labConfig{Transport: lend.TransportRelay, RelayRate: rate, Encoder: labAlways})
 	v := l.watch()
-	// A link that a picture overloads shows it at once or never: count the
-	// restarts from the beginning.
-	stop := make(chan struct{})
+	stop := v.pressing(100 * time.Millisecond)
+	time.Sleep(settle)
+	from := labNow()
+	time.Sleep(span)
+	stop()
+	fps := tenth(v.rate(from, from+span))
+	ms := func(ds []time.Duration) float64 {
+		return tenth(float64(percentile(ds, 50)) / float64(time.Millisecond))
+	}
+	tap, age := ms(v.latencies(from, from+span)), ms(v.ages(from))
+	l.unwatch(v)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s.Rate, s.Runs = rate, s.Runs+1
+	s.FPS, s.Taps, s.ages = append(s.FPS, fps), append(s.Taps, tap), append(s.ages, age)
+	s.Restarts = max(s.Restarts, l.dev.encoders.Load()-1)
+}
+
+// pressing taps on the screen all the time until the returned function is
+// called.
+func (v *labViewer) pressing(every time.Duration) (stop func()) {
+	end := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for {
 			select {
-			case <-stop:
+			case <-end:
 				return
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(every):
 				if v.press() != nil {
 					return
 				}
 			}
 		}
 	})
-	time.Sleep(settle)
-	from := labNow()
-	time.Sleep(span)
-	fps := tenth(v.rate(from, from+span))
-	tap := tenth(float64(percentile(v.latencies(from, from+span), 50)) / float64(time.Millisecond))
-	close(stop)
-	wg.Wait()
-	l.unwatch(v)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s := &m.Slow
-	s.Rate, s.Runs = rate, s.Runs+1
-	s.FPS, s.Taps = append(s.FPS, fps), append(s.Taps, tap)
-	s.Restarts = max(s.Restarts, l.dev.encoders.Load()-1)
+	return func() { close(end); wg.Wait() }
+}
+
+// ages is how old each picture shown after from was.
+func (v *labViewer) ages(from time.Duration) (ds []time.Duration) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i, at := range v.shown {
+		if at > from {
+			ds = append(ds, at-v.made[i])
+		}
+	}
+	return ds
 }
 
 // messages: what a lease costs at the broker, with everything on the screen in
@@ -299,14 +322,17 @@ func TestRelayPicture(t *testing.T) {
 				t.Parallel()
 				m.drags(t, &m.TURN, labConfig{TURN: true, RTT: turnRTT, Mbps: 20}, turnRTT, swipes)
 			})
-			t.Run(fmt.Sprintf("slow/%d", run), func(t *testing.T) { t.Parallel(); m.slow(t) })
+			t.Run(fmt.Sprintf("slow/%d", run), func(t *testing.T) { t.Parallel(); m.slow(t, &m.Slow, 400_000) })
+			t.Run(fmt.Sprintf("slower/%d", run), func(t *testing.T) { t.Parallel(); m.slow(t, &m.Slower, 200_000) })
 			t.Run(fmt.Sprintf("messages/%d", run), func(t *testing.T) { t.Parallel(); m.messages(t, span) })
 		}
 	})
 	for _, r := range []*relayDrags{&m.Relay, &m.TURN} {
 		r.Median, r.Unshifted = median(r.FPS), median(r.unshifted)
 	}
-	m.Slow.Median, m.Slow.Tap = median(m.Slow.FPS), median(m.Slow.Taps)
+	for _, s := range []*relaySlow{&m.Slow, &m.Slower} {
+		s.Median, s.Tap, s.Age = median(s.FPS), median(s.Taps), median(s.ages)
+	}
 	m.Messages.Median, m.Messages.StillM = median(m.Messages.Moving), median(m.Messages.Still)
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
