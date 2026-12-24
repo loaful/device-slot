@@ -27,7 +27,7 @@ type reentry struct {
 // reentryUpgrade is how long after a path opens, between addresses both sides
 // know, it serves both.
 type reentryUpgrade struct {
-	EarlyMax int64            `json:"early_ms_max"` // it opened in the first 15 s
+	EarlyMax int64            `json:"early_ms_max"` // it opened in the first 15 s after it was blocked
 	LateMax  int64            `json:"late_ms_max"`
 	Runs     []reentryOpening `json:"runs"`
 }
@@ -171,13 +171,14 @@ func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
 	if out := w.finish(); len(out.Broken) > 0 {
 		t.Errorf("%+v\n%s", out, l.trace(open))
 	}
-	early := after <= 14*time.Second || before == "both moved" && after <= 17*time.Second
+	opened := open - from // the relay may have taken longer than after
+	early := opened <= 15*time.Second
 	if early && took > 1500*time.Millisecond || took > 17*time.Second {
 		timed(t, "direct served %v after it opened\n%s", took, l.trace(open))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(after), millis(took)})
+	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(opened), millis(took)})
 	if early {
 		r.Upgrade.EarlyMax = max(r.Upgrade.EarlyMax, millis(took))
 	} else {
