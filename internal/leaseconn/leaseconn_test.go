@@ -203,13 +203,13 @@ func newPair(t *testing.T, mode lend.TransportMode, edit func(*Config)) pair {
 	tk := &tunnel.Ticket{LeaseID: "lease-1", Fence: 7, HostPubKey: hostPub, CallerIDPub: callerPub}
 	side := func(caller bool, key ed25519.PrivateKey) *Conn {
 		cfg := Config{LeaseConfig: lend.LeaseConfig{Caller: caller, Transport: mode, Ticket: tk, Key: key, Secret: secret}}
-		if edit != nil {
-			edit(&cfg)
-		}
 		tr := relayproto.NewRoomTransport(nil, nil)
 		t.Cleanup(tr.CloseIdleConnections)
 		if cfg.Room, err = roomroute.New(url, tr, cfg.Secret, caller); err != nil {
 			t.Fatal(err)
+		}
+		if edit != nil {
+			edit(&cfg)
 		}
 		c, err := New(cfg)
 		if err != nil {
@@ -476,6 +476,21 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	}
 	if got := p.host.CloseReport().Cause; got != tunnel.CauseCallerReleased {
 		t.Fatalf("cause = %q", got)
+	}
+}
+
+// Close joins a handshake that runs and refuses one that comes later.
+func TestCloseMeetsAHandshake(t *testing.T) {
+	t.Parallel()
+	for range 40 {
+		p := newPair(t, lend.TransportAuto, nil)
+		p.add(t, newWire(tunnel.PathDirectLAN))
+		shook := make(chan error, 1)
+		go func() { shook <- p.caller.Handshake(context.Background()) }()
+		_ = p.caller.Close()
+		if err := <-shook; err == nil {
+			t.Fatal("a closed side made a lease")
+		}
 	}
 }
 
