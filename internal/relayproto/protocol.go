@@ -14,7 +14,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 )
 
-// Peer roles for `/v1/lend` and `/v1/data` rendezvous channels.
+// Peer roles for `/v1/lend` and `/v1/room`.
 //
 // On `/v1/lend`, `caller` (waiter) and `host` (joiner) pair a Direction 2
 // invitation; `offer` (waiter, `exp` required) and `claim` (joiner) pair a

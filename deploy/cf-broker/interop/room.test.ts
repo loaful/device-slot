@@ -34,7 +34,7 @@ const children: ChildProcess[] = [];
 /** The brokers under the table's small limits, and under the limits that ship. */
 let small: Record<Name, Broker>;
 let shipped: Record<Name, Broker>;
-let goDefaults: { max_messages: number; max_bytes: number; max_lifetime_sec: number };
+let goDefaults: { max_messages: number; max_bytes: number; max_lifetime_sec: number; max_unpaired_sec: number };
 
 function dialerFor(base: string): RoomDialer {
   return {
@@ -103,7 +103,7 @@ async function startWorker(bundle: string, vars: Record<string, string>): Promis
 
 const toml = readFileSync(join(PKG_DIR, "wrangler.toml"), "utf8");
 const roomVar = (name: string): string => new RegExp(`^${name} = "(\\d+)"`, "m").exec(toml)![1]!;
-const shippedVars = Object.fromEntries(["ROOM_MAX_MESSAGES", "ROOM_MAX_BYTES", "ROOM_MAX_LIFETIME_SEC"].map((n) => [n, roomVar(n)]));
+const shippedVars = Object.fromEntries(["ROOM_MAX_MESSAGES", "ROOM_MAX_BYTES", "ROOM_MAX_LIFETIME_SEC", "ROOM_MAX_UNPAIRED_SEC"].map((n) => [n, roomVar(n)]));
 
 beforeAll(async () => {
   const bin = tempDir("cfb-room-bin-");
@@ -118,6 +118,7 @@ beforeAll(async () => {
       ROOM_MAX_MESSAGES: String(l.max_messages),
       ROOM_MAX_BYTES: String(l.max_bytes),
       ROOM_MAX_LIFETIME_SEC: String(l.max_lifetime_sec),
+      ROOM_MAX_UNPAIRED_SEC: String(l.max_unpaired_sec),
     }),
     startWorker(bundle, shippedVars),
     // The table's limits are no flags of `broker serve`: the test binary serves them.
@@ -253,6 +254,7 @@ describe("one room contract, two brokers", () => {
         max_messages: Math.min(goDefaults.max_messages, Number(shippedVars.ROOM_MAX_MESSAGES)),
         max_bytes: Math.min(goDefaults.max_bytes, Number(shippedVars.ROOM_MAX_BYTES)),
         max_lifetime_sec: Math.min(goDefaults.max_lifetime_sec, Number(shippedVars.ROOM_MAX_LIFETIME_SEC)),
+        max_unpaired_sec: Math.min(goDefaults.max_unpaired_sec, Number(shippedVars.ROOM_MAX_UNPAIRED_SEC)),
       },
       two_hour_lease: { sent: LEASE_MESSAGES, go: carried.go, worker: carried.worker },
     };

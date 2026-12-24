@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
@@ -25,7 +26,10 @@ func (p pipeStream) CloseWrite() error {
 	return p.Conn.Close()
 }
 
+// pipeLink is a lease without a picture: what a session here never calls stays
+// nil.
 type pipeLink struct {
+	tunnel.LeaseLink
 	openCh   chan tunnel.Stream
 	acceptCh chan tunnel.Stream
 	done     chan struct{}
@@ -40,7 +44,7 @@ func newPipeLinkPair() (*pipeLink, *pipeLink) {
 	return client, host
 }
 
-func (p *pipeLink) OpenStream(ctx context.Context) (tunnel.Stream, error) {
+func (p *pipeLink) OpenStream(ctx context.Context, _ route.Class) (tunnel.Stream, error) {
 	c1, c2 := net.Pipe()
 	select {
 	case p.openCh <- pipeStream{Conn: c2}:
@@ -72,23 +76,11 @@ func (p *pipeLink) Close() error {
 	return nil
 }
 
-func (p *pipeLink) Done() <-chan struct{}                               { return p.done }
-func (p *pipeLink) Path() tunnel.PathKind                               { return tunnel.PathRelay }
-func (p *pipeLink) Committed() (tunnel.PathKind, uint64, bool)          { return tunnel.PathRelay, 1, true }
-func (p *pipeLink) ScreenMux() tunnel.ScreenStreamMux                   { return nil }
-func (p *pipeLink) OpenCtlScreenConn(uint32) (tunnel.ScreenConn, error) { return nil, io.EOF }
-func (p *pipeLink) CloseDataLane() error                                { return p.Close() }
-func (p *pipeLink) SetHandlers(func(tunnel.TerminalNotice), func(tunnel.PathKind, uint64) error, func(tunnel.ClosePhase, uint64), func()) {
-}
-func (p *pipeLink) SetTerminalSyncHook(func(tunnel.TerminalNotice))                      {}
-func (p *pipeLink) SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool)) {}
-func (p *pipeLink) TerminalNotice() (tunnel.TerminalNotice, bool) {
-	return tunnel.TerminalNotice{}, false
-}
-func (p *pipeLink) SendTerminal(context.Context, string, tunnel.CloseCause) error { return nil }
-func (p *pipeLink) RecordCause(tunnel.CloseCause, tunnel.ClosePhase)              {}
-func (p *pipeLink) CloseReport() tunnel.CloseReport                               { return tunnel.CloseReport{} }
-func (p *pipeLink) LocalAttribution() *tunnel.PathAttribution                     { return nil }
+func (p *pipeLink) Done() <-chan struct{}                           { return p.done }
+func (p *pipeLink) CloseDataLane() error                            { return p.Close() }
+func (p *pipeLink) OnTerminal(func(tunnel.TerminalNotice))          {}
+func (p *pipeLink) SetTerminalSyncHook(func(tunnel.TerminalNotice)) {}
+func (p *pipeLink) SetScreenStats(func() tunnel.ScreenStats)        {}
 
 type countingDiscard struct {
 	n atomic.Int64
@@ -183,7 +175,7 @@ func TestRemoteSessionEnforcesDownloadCaps(t *testing.T) {
 			defer clientLink.Close()
 			defer hostLink.Close()
 
-			rs := NewRemoteSessionWithOptions(nil, clientLink, RemoteSessionOptions{})
+			rs := NewRemoteSession(nil, clientLink, RemoteSessionOptions{})
 			defer rs.Close()
 
 			peerDone := make(chan struct{})
@@ -365,7 +357,7 @@ func TestHostSessionEnforcesScreenshotAndPullCaps(t *testing.T) {
 		hs := ServeHostSession(be, hostLink, HostSessionOptions{
 			Granted: func(tunnel.CapID) bool { return true },
 		})
-		rs := NewRemoteSessionWithOptions(nil, clientLink, RemoteSessionOptions{})
+		rs := NewRemoteSession(nil, clientLink, RemoteSessionOptions{})
 		return hs, rs, func() {
 			_ = rs.Close()
 			_ = hs.Close()

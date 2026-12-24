@@ -3,7 +3,7 @@ package lend
 import "testing"
 
 // The 60 s RTT bound is part of the DTO boundary: Sanitized applies it to
-// any value, not only what LinkStatusOf produced (codex-02 S2-5).
+// any value, not only what a lease reports (codex-02 S2-5).
 func TestLinkStatusSanitizedBoundsRTT(t *testing.T) {
 	got := LinkStatus{State: "live", Path: "relay", Epoch: 2, RTTMs: 900_000}.Sanitized()
 	if got.RTTMs != maxLinkRTTMs {

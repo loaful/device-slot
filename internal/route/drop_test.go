@@ -11,7 +11,7 @@ func TestEndDataDropsWhatWaits(t *testing.T) {
 	_, host := testKeys(t)
 	dials := map[Class]uint64{}
 	s := New(Config{Mode: RelayOnly, Keys: host, Now: func() time.Duration { return time.Second },
-		Dial: func(c Class, n uint64) func() { dials[c] = n; return func() {} }})
+		Dial: func(c Class, n uint64) Dialing { dials[c] = n; return Dialing{Cancel: func() {}} }})
 	s.UseRoom()
 	s.Open(1)
 	s.Tick()

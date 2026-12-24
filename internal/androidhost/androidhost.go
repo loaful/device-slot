@@ -5,7 +5,7 @@
 package androidhost
 
 import (
-	"sync"
+	"sync/atomic"
 
 	"github.com/loaful/device-slot/internal/adbbridge"
 	"github.com/loaful/device-slot/internal/adbcap"
@@ -22,52 +22,15 @@ type Driver struct{}
 var _ hostcap.Driver = Driver{}
 
 // device wraps the HostBridge so Serve can recover it from a hostcap.Device,
-// and holds what is lease-scoped rather than carrier-scoped: the parked
-// screen capture and the screen budget survive every carrier of the lease
-// (v0.9.0 spec §11, §14).
+// and holds the lease's screen, which ends with the lease and not with a lane.
 type device struct {
 	*adbbridge.HostBridge
-	lease *leaseScreen
+	screen *atomic.Pointer[screen.HostScreen]
 }
 
-type leaseScreen struct {
-	parking *screen.HostParking
-
-	mu         sync.Mutex
-	budget     *tunnel.ScreenBudget
-	registered map[*session.Gate]bool
-}
-
-// screenFor returns the lease budget (created on first use with spec's
-// caps) and registers the parked capture as a sink of spec's gate, so an
-// Owner Stop closes it even while no lane is attached.
-func (l *leaseScreen) screenFor(spec hostcap.ServeSpec) (*tunnel.ScreenBudget, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.budget == nil {
-		l.budget = adbcap.NewLeaseScreenBudget(true, spec.RelayScreenMaxFrames, spec.RelayScreenMaxBytes)
-	}
-	if spec.Gate != nil && !l.registered[spec.Gate] {
-		if err := spec.Gate.RegisterSink(session.Sink{
-			Name: "screen-capture",
-			Abort: func(reason envelope.Code) error {
-				l.parking.Close(reason)
-				return nil
-			},
-		}); err != nil {
-			return nil, err
-		}
-		if l.registered == nil {
-			l.registered = map[*session.Gate]bool{}
-		}
-		l.registered[spec.Gate] = true
-	}
-	return l.budget, nil
-}
-
-// Close ends the lease's parked capture (lease end) and the bridge.
+// Close ends the lease's screen and the bridge.
 func (d device) Close() error {
-	d.lease.parking.Close(envelope.CodeLeaseExpired)
+	d.screen.Load().Close(envelope.CodeLeaseExpired)
 	return d.HostBridge.Close()
 }
 
@@ -104,7 +67,7 @@ func (Driver) OpenDevice(spec hostcap.DeviceSpec) (hostcap.Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	return device{HostBridge: b, lease: &leaseScreen{parking: screen.NewHostParking(0)}}, nil
+	return device{HostBridge: b, screen: new(atomic.Pointer[screen.HostScreen])}, nil
 }
 
 // Serve runs the ADB and screen capabilities on the committed transport.
@@ -117,39 +80,27 @@ func (Driver) Serve(dev hostcap.Device, transport tunnel.LeaseLink, spec hostcap
 		return nil, envelope.New(envelope.CodeInternal, "android host driver needs the signed ticket")
 	}
 	tk := spec.Ticket
-	budget, err := d.lease.screenFor(spec)
-	if err != nil {
-		return nil, err
-	}
-	screenHandler := spec.ScreenHandler
-	var (
-		screenPrepare         tunnel.ScreenPrepareFunc
-		screenPreparedHandler tunnel.ScreenPreparedHandler
-	)
-	if screenHandler == nil && tk.Capabilities.AllowScreen {
-		hcfg := screen.HostScreenHandlerConfig{
-			Bridge:   d.HostBridge,
-			StateDir: spec.StateDir,
-			Now:      spec.Now,
-			Parking:  d.lease.parking,
+	handler := spec.ScreenHandler
+	if handler == nil && tk.Capabilities.AllowScreen {
+		hs := screen.NewHostScreen(screen.HostScreenConfig{Bridge: d.HostBridge, StateDir: spec.StateDir, Now: spec.Now})
+		if spec.Gate != nil {
+			// An Owner Stop ends the capture even while no lane is open.
+			if err := spec.Gate.RegisterSink(session.Sink{
+				Name:  "screen-capture",
+				Abort: func(reason envelope.Code) error { hs.Close(reason); return nil },
+			}); err != nil {
+				return nil, err
+			}
 		}
-		screenHandler = screen.NewHostScreenHandler(hcfg)
-		screenPrepare = screen.NewHostScreenPrepare(hcfg)
-		screenPreparedHandler = screen.NewHostScreenPreparedHandler()
+		d.screen.Store(hs)
+		handler = hs.Serve
 	}
-	return adbcap.ServeHostSessionWithOptions(d.HostBridge, transport, adbcap.HostSessionOptions{
-		Gate:                  spec.Gate,
-		Granted:               tk.Grants,
-		RequireCommit:         spec.RequireCommit,
-		AllowScreen:           tk.Capabilities.AllowScreen,
-		ScreenRights:          tk.Rights,
-		RelayScreen:           spec.RelayScreen,
-		RelayScreenMaxFrames:  spec.RelayScreenMaxFrames,
-		RelayScreenMaxBytes:   spec.RelayScreenMaxBytes,
-		ScreenBudget:          budget,
-		ScreenHandler:         screenHandler,
-		ScreenPrepare:         screenPrepare,
-		ScreenPreparedHandler: screenPreparedHandler,
-		OnCallerReleased:      spec.OnCallerReleased,
+	return adbcap.ServeHostSession(d.HostBridge, transport, adbcap.HostSessionOptions{
+		Gate:             spec.Gate,
+		Granted:          tk.Grants,
+		AllowScreen:      tk.Capabilities.AllowScreen,
+		ScreenRights:     tk.Rights,
+		ScreenHandler:    handler,
+		OnCallerReleased: spec.OnCallerReleased,
 	}), nil
 }

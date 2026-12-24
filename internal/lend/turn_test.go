@@ -2,7 +2,6 @@ package lend_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
@@ -13,11 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
-
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/lend"
-	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 func TestValidateTURNURI(t *testing.T) {
@@ -210,216 +206,47 @@ func TestConfigTURNPersistenceValidationAndRedaction(t *testing.T) {
 	}
 }
 
-type fakeCaptureDirectProvider struct {
-	establishHostCalls atomic.Int32
-	sawTURNURI         atomic.Value
-	sawTURNCred        atomic.Bool
-}
-
-func (f *fakeCaptureDirectProvider) EstablishCaller(_ context.Context, _ lend.DirectAttemptParams) (*lend.DirectResult, error) {
-	return nil, &lend.DirectFallbackError{Reason: tunnel.FallbackICETimeout}
-}
-
-func (f *fakeCaptureDirectProvider) EstablishHost(_ context.Context, p lend.DirectAttemptParams, _ <-chan lend.PathCandidates) (*lend.DirectResult, error) {
-	f.establishHostCalls.Add(1)
-	f.sawTURNURI.Store(p.TURNURI)
-	f.sawTURNCred.Store(p.TURNCredential != nil)
-	return nil, &lend.DirectFallbackError{Reason: tunnel.FallbackICETimeout}
-}
-
-func TestNegotiateHostZeroTURNCredentialReadsUnderForcedRelayAndDirect(t *testing.T) {
-	_, brokerURL := startTestLendBroker(t)
-
-	for _, mode := range []lend.TransportMode{lend.TransportRelay, lend.TransportDirect} {
-		t.Run("forced_"+string(mode), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// The owner's TURN server is for auto mode only: under forced relay no round
+// runs, and under forced direct the Host's round knows of no TURN server. The
+// credential is not even made.
+func TestNegotiateTURNOnlyInAutoMode(t *testing.T) {
+	const uri = "turn:198.51.100.50:3478"
+	for _, mode := range []lend.TransportMode{lend.TransportRelay, lend.TransportDirect, lend.TransportAuto} {
+		t.Run(string(mode), func(t *testing.T) {
+			_, brokerURL := startTestLendBroker(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-
 			bp := setupPipeBootstrappedPair(t, ctx, brokerURL, mode, mode)
-			dataDialer, err := lend.NewLendDataDialer(brokerURL, bp.hostBoot.Grant.DataRouteID, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			callerPub := bp.sec.CallerPriv.Public().(ed25519.PublicKey)
-
-			var credCalls atomic.Int32
-			fakeDir := &fakeCaptureDirectProvider{}
-			turnCred := func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
-				credCalls.Add(1)
-				return lend.DeriveTURNRESTCredential("unused-secret", now, ttl)
-			}
-
+			var made atomic.Int32
+			direct := newFakeDirect()
+			c, h := negotiateBoth(t, ctx, bp, brokerURL, direct, func(_ bool, p *lend.NegotiateParams) {
+				// On the Caller's side as well, where it must have no effect.
+				p.TURNURI = uri
+				p.TURNCredential = func(now time.Time, ttl time.Duration) (lend.TURNCredential, error) {
+					made.Add(1)
+					return lend.DeriveTURNRESTCredential("unused-secret", now, ttl)
+				}
+			})
+			mustBoth(t, c, h)
+			cr, hr := &direct.caller, &direct.host
 			if mode == lend.TransportRelay {
-				hDone := make(chan error, 1)
-				go func() {
-					res, err := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
-						Boot:              bp.hostBoot,
-						HostPriv:          bp.hostPriv,
-						HostEphPriv:       bp.hostEph,
-						ExpectedCallerPub: callerPub,
-						DataDialer:        dataDialer,
-						Direct:            fakeDir,
-						TURNURI:           "turn:198.51.100.50:3478",
-						TURNCredential:    turnCred,
-						LeaseDL:           bp.leaseDL,
-						CtlDL:             bp.ctlDL,
-					})
-					if res.Session != nil {
-						_ = res.Session.Close()
-					}
-					hDone <- err
-				}()
-				cSess, cerr := lend.NegotiateCallerSession(ctx, lend.CallerNegotiateParams{
-					Boot:       bp.callerBoot,
-					Secret:     bp.sec,
-					DataDialer: dataDialer,
-					Direct:     fakeDir,
-					LeaseDL:    bp.leaseDL,
-					CtlDL:      bp.ctlDL,
-				})
-				if cerr != nil {
-					t.Fatalf("caller forced relay negotiate: %v", cerr)
-				}
-				_ = cSess.Close()
-				if herr := <-hDone; herr != nil {
-					t.Fatalf("host forced relay negotiate: %v", herr)
-				}
-				if fakeDir.establishHostCalls.Load() != 0 {
-					t.Fatalf("forced relay invoked DirectProvider %d times, want 0", fakeDir.establishHostCalls.Load())
+				if cr.rounds.Load() != 0 || hr.rounds.Load() != 0 {
+					t.Fatalf("forced relay ran %d and %d rounds", cr.rounds.Load(), hr.rounds.Load())
 				}
 			} else {
-				_, _ = lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
-					Boot:              bp.hostBoot,
-					HostPriv:          bp.hostPriv,
-					HostEphPriv:       bp.hostEph,
-					ExpectedCallerPub: callerPub,
-					DataDialer:        dataDialer,
-					Direct:            fakeDir,
-					TURNURI:           "turn:198.51.100.50:3478",
-					TURNCredential:    turnCred,
-					LeaseDL:           bp.leaseDL,
-					CtlDL:             bp.ctlDL,
-				})
-				if fakeDir.establishHostCalls.Load() != 1 {
-					t.Fatalf("forced direct EstablishHost calls = %d, want 1", fakeDir.establishHostCalls.Load())
+				if cr.rounds.Load() != 1 || hr.rounds.Load() != 1 {
+					t.Fatalf("%d and %d rounds, want one each", cr.rounds.Load(), hr.rounds.Load())
 				}
-				if gotURI, _ := fakeDir.sawTURNURI.Load().(string); gotURI != "" {
-					t.Fatalf("forced direct passed TURNURI=%q to EstablishHost, want empty", gotURI)
+				if cr.first.TURNURI != "" || cr.first.TURNCredential != nil {
+					t.Fatal("the Caller's round was given a TURN server")
 				}
-				if fakeDir.sawTURNCred.Load() {
-					t.Fatal("forced direct passed non-nil TURNCredential to EstablishHost")
+				if got := hr.first.TURNURI == uri && hr.first.TURNCredential != nil; got != (mode == lend.TransportAuto) {
+					t.Fatalf("the Host's round got TURN URI %q (credential %v)", hr.first.TURNURI, hr.first.TURNCredential != nil)
 				}
 			}
-			if credCalls.Load() != 0 {
-				t.Fatalf("forced %s made %d TURN credential reads, want 0", mode, credCalls.Load())
+			if n := made.Load(); n != 0 {
+				t.Fatalf("%d TURN credentials made outside a round", n)
 			}
 		})
-	}
-}
-
-func TestNegotiateHostPhase2CommitRaceNeverDialsWS(t *testing.T) {
-	// G4S1-F6 & G4S1-F11: Once direct/turn_udp Commit has been accepted on Host,
-	// neither a concurrent path_choose{relay} nor a commitCh error/close race
-	// may ever dial a second WS relay session for the same grant.
-	_, brokerURL := startTestLendBroker(t)
-
-	for iter := 0; iter < 5; iter++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		bp := setupPipeBootstrappedPair(t, ctx, brokerURL, lend.TransportAuto, lend.TransportAuto)
-		rawDialer, err := lend.NewLendDataDialer(brokerURL, bp.hostBoot.Grant.DataRouteID, nil)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		var wsDialCalls atomic.Int32
-		countingDialer := func(dctx context.Context, leaseID, channel, role string) (*websocket.Conn, error) {
-			wsDialCalls.Add(1)
-			return rawDialer(dctx, leaseID, channel, role)
-		}
-		callerPub := bp.sec.CallerPriv.Public().(ed25519.PublicKey)
-
-		dp := newPipeDirectProvider()
-		dp.directPath = tunnel.PathTurnUDP
-		committedCh := make(chan struct{})
-		dp.onHostSessReady = func(sess *tunnel.Session) {
-			// Wait for Caller's Commit to land on Host, then immediately close
-			// the session so Phase 2 faces a concurrent committed+closed state.
-			go func() {
-				if _, _, werr := sess.WaitCommit(ctx); werr == nil {
-					close(committedCh)
-				}
-			}()
-		}
-
-		type hRes struct {
-			res lend.HostNegotiateResult
-			err error
-		}
-		hCh := make(chan hRes, 1)
-		go func() {
-			res, herr := lend.NegotiateHostSession(ctx, lend.HostNegotiateParams{
-				Boot:              bp.hostBoot,
-				HostPriv:          bp.hostPriv,
-				HostEphPriv:       bp.hostEph,
-				ExpectedCallerPub: callerPub,
-				DataDialer:        countingDialer,
-				Direct:            dp,
-				LeaseDL:           bp.leaseDL,
-				CtlDL:             bp.ctlDL,
-			})
-			hCh <- hRes{res: res, err: herr}
-		}()
-
-		cRes, cerr := dp.EstablishCaller(ctx, lend.DirectAttemptParams{
-			Token:                  bp.callerBoot.Token,
-			Signaling:              bp.callerBoot.Signaling,
-			SignalingCtx:           ctx,
-			Ticket:                 bp.callerBoot.Grant.Ticket,
-			ExpectedHostPub:        bp.callerBoot.Grant.HostPubKey,
-			CallerPriv:             bp.sec.CallerPriv,
-			CallerDataPriv:         bp.sec.CallerDataPriv,
-			DirectTimeout:          2 * time.Second,
-			DirectHandshakeTimeout: 2 * time.Second,
-			Epoch:                  1,
-		})
-		if cerr != nil {
-			cancel()
-			t.Fatalf("iter %d EstablishCaller: %v", iter, cerr)
-		}
-		if err := cRes.Session.SendCommit(ctx, tunnel.PathTurnUDP, 1); err != nil {
-			cancel()
-			t.Fatalf("iter %d SendCommit(turn_udp): %v", iter, err)
-		}
-		select {
-		case <-committedCh:
-		case <-ctx.Done():
-			cancel()
-			t.Fatalf("iter %d timed out waiting for host commit", iter)
-		}
-		// Immediately send a spurious/racy path_choose{relay} AND close Caller
-		// right after Commit to race Host's Phase 2 select.
-		_ = bp.callerBoot.Signaling.SendChoose(ctx, lend.PathChoose{
-			Attempt: 1,
-			Path:    tunnel.PathRelay,
-			Reason:  tunnel.FallbackICETimeout,
-		})
-		_ = cRes.Session.Close()
-
-		got := <-hCh
-		cancel()
-		if got.err != nil {
-			t.Fatalf("iter %d NegotiateHostSession failed after direct Commit: %v", iter, got.err)
-		}
-		if got.res.Session == nil {
-			t.Fatalf("iter %d expected committed session, got nil", iter)
-		}
-		gotPath, _, ok := got.res.Session.Committed()
-		_ = got.res.Session.Close()
-		if !ok || gotPath != tunnel.PathTurnUDP {
-			t.Fatalf("iter %d committed path = (%q, %v), want (%q, true)", iter, gotPath, ok, tunnel.PathTurnUDP)
-		}
-		if wsDialCalls.Load() != 0 {
-			t.Fatalf("iter %d dialed WS relay %d times after direct Commit, want 0", iter, wsDialCalls.Load())
-		}
 	}
 }

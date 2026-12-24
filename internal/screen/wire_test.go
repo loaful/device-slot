@@ -242,7 +242,7 @@ func TestMJPEGIngestFrameClosedZeroAllocsAndDefensiveCopy(t *testing.T) {
 	for i := range frameBuf {
 		frameBuf[i] ^= 0xFF
 	}
-	ev, ok := sub.TryPopEvent()
+	ev, ok := sub.NextEvent(t.Context())
 	if !ok || ev.Video == nil {
 		t.Fatal("expected video event from IngestFrame")
 	}
@@ -288,7 +288,7 @@ func TestMJPEGIngestOwnedFrameZeroCopy(t *testing.T) {
 	owned := makeWhiteboxJPEG(t, 120, 200, 7)
 	sess.ingestOwnedFrame(wda.JPEGFrame{Data: owned, Width: 120, Height: 200})
 
-	ev, ok := sub.TryPopEvent()
+	ev, ok := sub.NextEvent(t.Context())
 	if !ok || ev.Video == nil {
 		t.Fatal("expected video event from ingestOwnedFrame")
 	}
@@ -349,7 +349,7 @@ func BenchmarkMJPEGIngestOwnedFrame128KiB(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		sess.ingestOwnedFrame(wda.JPEGFrame{Data: frames[i&1], Width: 160, Height: 120})
-		ev, ok := sub.TryPopEvent()
+		ev, ok := sub.NextEvent(b.Context())
 		if !ok || ev.Video == nil {
 			b.Fatalf("expected event at iter %d", i)
 		}

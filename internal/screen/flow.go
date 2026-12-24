@@ -4,8 +4,6 @@ import (
 	"math"
 	"sync"
 	"time"
-
-	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
@@ -89,11 +87,6 @@ type CreditWindow struct {
 	creditedSeq uint64
 	// seqOrder maps sent sequence numbers currently in flight (monotonically increasing).
 	inFlightSeqs []uint64
-	inFlightAt   []time.Time // send time of each in-flight frame
-	// lastCredit is when the Caller last credited a frame (the
-	// busy-direction rule, spec §9).
-	lastCredit time.Time
-	path       tunnel.PathRTT
 }
 
 // NewCreditWindow initializes a CreditWindow with an explicit starting window
@@ -167,7 +160,6 @@ func (c *CreditWindow) Window() int {
 func (c *CreditWindow) UpdateRTT(rtt time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.path.Add(rtt)
 	c.window = ComputeCreditWindow(rtt, c.cadence, c.targetFPS)
 	return c.effectiveWindowLocked()
 }
@@ -195,7 +187,6 @@ func (c *CreditWindow) OnSend(seq uint64) {
 	c.lastSentSeq = seq
 	if seq > c.creditedSeq {
 		c.inFlightSeqs = append(c.inFlightSeqs, seq)
-		c.inFlightAt = append(c.inFlightAt, time.Now())
 	}
 }
 
@@ -208,15 +199,14 @@ func (c *CreditWindow) inherit(prev *CreditWindow) {
 	}
 	prev.mu.Lock()
 	seqs := append([]uint64(nil), prev.inFlightSeqs...)
-	at := append([]time.Time(nil), prev.inFlightAt...)
 	replay := append([]uint64(nil), prev.replaySeqs...)
-	window, cadence, path := prev.window, prev.cadence, prev.path
-	sent, key, credited, last := prev.lastSentSeq, prev.lastKeySeq, prev.creditedSeq, prev.lastCredit
+	window, cadence := prev.window, prev.cadence
+	sent, key, credited := prev.lastSentSeq, prev.lastKeySeq, prev.creditedSeq
 	prev.mu.Unlock()
 	c.mu.Lock()
-	c.inFlightSeqs, c.inFlightAt, c.replaySeqs = seqs, at, replay
-	c.window, c.cadence, c.path = window, cadence, path
-	c.lastSentSeq, c.lastKeySeq, c.creditedSeq, c.lastCredit = sent, key, credited, last
+	c.inFlightSeqs, c.replaySeqs = seqs, replay
+	c.window, c.cadence = window, cadence
+	c.lastSentSeq, c.lastKeySeq, c.creditedSeq = sent, key, credited
 	c.mu.Unlock()
 }
 
@@ -228,41 +218,28 @@ func (c *CreditWindow) OnSendKey(seq uint64) {
 	c.mu.Unlock()
 }
 
-// NoteWireSend refreshes the send timestamp of an in-flight frame when the
-// lane writer actually hands it to lane.Video.Write (clamping any frames still
-// queued behind it in vidCh to at least at), so time spent waiting behind an
-// earlier frame's serialization does not prematurely age subsequent frames'
-// 4 s busy-direction stall clock.
-func (c *CreditWindow) NoteWireSend(seq uint64, at time.Time) {
+// Abandon forgets what is in flight: it was given up and will never be
+// credited.
+func (c *CreditWindow) Abandon() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i, s := range c.inFlightSeqs {
-		if s < seq {
-			continue
-		}
-		if s == seq {
-			for j := i; j < len(c.inFlightAt); j++ {
-				if at.After(c.inFlightAt[j]) {
-					c.inFlightAt[j] = at
-				}
-			}
-		}
-		return
-	}
+	c.inFlightSeqs, c.replaySeqs = c.inFlightSeqs[:0], nil
+	c.creditedSeq = max(c.creditedSeq, c.lastSentSeq)
 }
+
+// maxKeySerialization is the longest keyframe the queue waits behind.
+const maxKeySerialization = 4 * time.Second
 
 // maxSerializationFrames caps SerializationFrames (4 s at 60 fps).
 const maxSerializationFrames = 240
 
 // SerializationFrames bounds the deltas a host queue holds behind one
-// keyframe serialization (spec §12): the video of the Host's busy bound
-// (screenBusyTimeout, 4 s: a keyframe uncredited that long declares the
-// carrier lost), at most maxSerializationFrames; HostQueueBytes still
-// applies. A 200 KiB IDR at 1 Mbps serializes for ~1.6-3 s (B2).
+// keyframe serialization: the video of maxKeySerialization, at most
+// maxSerializationFrames; HostQueueBytes still applies. A 200 KiB IDR at 1 Mbps serializes for ~1.6-3 s (B2).
 func (c *CreditWindow) SerializationFrames() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return min(max(c.targetFPS*int(screenBusyTimeout/time.Second), HostQueueFrames), maxSerializationFrames)
+	return min(max(c.targetFPS*int(maxKeySerialization/time.Second), HostQueueFrames), maxSerializationFrames)
 }
 
 // KeyInFlight reports a sent keyframe the Caller has not credited yet.
@@ -270,40 +247,6 @@ func (c *CreditWindow) KeyInFlight() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastKeySeq > c.creditedSeq
-}
-
-// LastSent is the highest video sequence sent.
-func (c *CreditWindow) LastSent() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lastSentSeq
-}
-
-// StalledFor reports how long the video direction has been busy without
-// a peer receipt (spec §9 Dead: outstanding sent bytes and no
-// authenticated receipt): the age of the oldest uncredited frame, or the
-// time since the last credit when that is later. 0 with nothing in
-// flight: a static screen never stalls, at any frame rate (codex S2-6).
-func (c *CreditWindow) StalledFor(now time.Time) time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.inFlightAt) == 0 {
-		return 0
-	}
-	since := c.inFlightAt[0]
-	if c.lastCredit.After(since) {
-		since = c.lastCredit
-	}
-	return now.Sub(since)
-}
-
-// Stalled reports a video direction busy without a receipt for longer than
-// its path explains: the carrier is lost.
-func (c *CreditWindow) Stalled(now time.Time) bool {
-	c.mu.Lock()
-	limit := c.path.LaneStall(screenBusyTimeout)
-	c.mu.Unlock()
-	return c.StalledFor(now) >= limit
 }
 
 // OnCredit advances the cumulative credited sequence number (from either a
@@ -319,7 +262,6 @@ func (c *CreditWindow) OnCredit(seq uint64) {
 	if seq <= c.creditedSeq {
 		return
 	}
-	c.lastCredit = time.Now()
 	c.creditedSeq = seq
 	// Drop all in-flight entries <= creditedSeq.
 	cut := 0
@@ -328,7 +270,6 @@ func (c *CreditWindow) OnCredit(seq uint64) {
 	}
 	if cut > 0 {
 		c.inFlightSeqs = append(c.inFlightSeqs[:0], c.inFlightSeqs[cut:]...)
-		c.inFlightAt = append(c.inFlightAt[:0], c.inFlightAt[cut:]...)
 	}
 }
 

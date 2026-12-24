@@ -315,10 +315,9 @@ func TestLendFreeTierCapsPendingActiveBytesFramesRate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. Independent lend pending cap (2) + active cap (2) without shrinking /v1/data quotas (S2-5).
+	// 1. Independent lend pending cap (2) + active cap (2) without shrinking the rooms' quota (S2-5).
 	_, wsBase, srvCaps := startLendBroker(t, Config{
 		BrokerID:          "brk-lend-caps",
-		MaxPendingRend:    2,
 		MaxActiveChannels: 2,
 		LendMaxPending:    2,
 		LendMaxActive:     2,
@@ -346,18 +345,6 @@ func TestLendFreeTierCapsPendingActiveBytesFramesRate(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
-	// /v1/data must still get its full MaxPendingRend=2 while lend pending is full (S2-5).
-	d1, _, err := websocket.Dial(ctx, wsBase+"/v1/data?lease_id=sl1&channel=c0&role=host", &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled})
-	if err != nil {
-		t.Fatalf("/v1/data waiter 1 failed while lend pending full: %v", err)
-	}
-	defer d1.CloseNow()
-	d2, _, err := websocket.Dial(ctx, wsBase+"/v1/data?lease_id=sl2&channel=c0&role=host", &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled})
-	if err != nil {
-		t.Fatalf("/v1/data waiter 2 failed while lend pending full: %v", err)
-	}
-	defer d2.CloseNow()
-
 	// Pair both lend channels to fill LendMaxActive=2.
 	h1, _, err := websocket.Dial(ctx, wsBase+"/v1/lend?id="+lendTestRID(100)+"&role=host", &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
@@ -379,20 +366,19 @@ func TestLendFreeTierCapsPendingActiveBytesFramesRate(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
-	// /v1/data active channels stay independent of LendMaxActive (S2-5).
-	if srvCaps.StatusSnapshot().ActiveChannels != 0 {
-		t.Fatalf("/v1/data active_channels = %d while only lend paired, want 0", srvCaps.StatusSnapshot().ActiveChannels)
+	// Rooms still get their full MaxActiveChannels=2 (S2-5).
+	if n := srvCaps.StatusSnapshot().ActiveChannels; n != 0 {
+		t.Fatalf("active_channels = %d while only lend paired, want 0", n)
 	}
-	dc1, _, err := websocket.Dial(ctx, wsBase+"/v1/data?lease_id=sl1&channel=c0&role=caller", &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled})
-	if err != nil {
-		t.Fatalf("/v1/data pairing failed while lend active full: %v", err)
-	}
-	defer dc1.CloseNow()
+	k := newRoomKeys()
+	d1 := mustJoin(t, ctx, wsBase, k, relayproto.RoleHost, relayproto.RoomLaneBulk)
+	dc1 := mustJoin(t, ctx, wsBase, k, relayproto.RoleCaller, relayproto.RoomLaneBulk)
+	d2 := mustJoin(t, ctx, wsBase, newRoomKeys(), relayproto.RoleHost, relayproto.RoomLaneBulk)
 	if err := dc1.Write(ctx, websocket.MessageBinary, []byte("data-ok")); err != nil {
 		t.Fatal(err)
 	}
 	if _, got, err := d1.Read(ctx); err != nil || string(got) != "data-ok" {
-		t.Fatalf("/v1/data splice failed while lend active full: %q %v", got, err)
+		t.Fatalf("a room failed while lend active full: %q %v", got, err)
 	}
 	_ = d1.CloseNow()
 	_ = dc1.CloseNow()

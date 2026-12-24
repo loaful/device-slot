@@ -31,6 +31,9 @@ const (
 // lendReadyWriteTimeout bounds the ready frame write on a `role=offer` waiter.
 const lendReadyWriteTimeout = 5 * time.Second
 
+// lendSeatWait bounds a joiner's wait for a waiter that is just being seated.
+const lendSeatWait = 2 * time.Second
+
 type pendingLendChannel struct {
 	rid        string
 	key        string // route key: rid (caller|host) or "claim/"+rid (offer|claim)
@@ -42,7 +45,9 @@ type pendingLendChannel struct {
 	joinerDir string
 	// acked is closed once the waiter may receive spliced frames: at once for
 	// `caller`, after the ready frame for `offer`.
-	acked          chan struct{}
+	acked chan struct{}
+	// seated is closed once the waiter is registered, or its upgrade failed.
+	seated         chan struct{}
 	deadline       time.Time
 	pairedDeadline time.Time
 
@@ -328,6 +333,7 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid, k
 		waiterDir:      "c2h",
 		joinerDir:      "h2c",
 		acked:          make(chan struct{}),
+		seated:         make(chan struct{}),
 		generation:     s.lendGen.Add(1),
 		deadline:       deadline,
 		pairedDeadline: deadline.Add(s.cfg.LendPairedGrace),
@@ -349,6 +355,7 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid, k
 
 	releaseInFlight := func() {
 		s.mu.Lock()
+		close(pc.seated)
 		s.pendingLendInFlight--
 		if s.activeLend[key] == pc {
 			delete(s.activeLend, key)
@@ -377,7 +384,11 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid, k
 		_ = ws.CloseNow()
 	}()
 
+	if s.beforeLendSeat != nil {
+		s.beforeLendSeat()
+	}
 	s.mu.Lock()
+	close(pc.seated)
 	s.pendingLendInFlight--
 	delete(s.activeLend, key)
 	if !s.cfg.Now().Before(pc.deadline) {
@@ -424,6 +435,7 @@ func (s *Server) handleLendCaller(w http.ResponseWriter, r *http.Request, rid, k
 			}
 			hostWS := pc.host.Load()
 			if hostWS == nil {
+				s.removePendingLend(key, pc) // first, or a host still joins it
 				pc.closeWith(websocket.StatusPolicyViolation, "no frames allowed before pairing")
 				return
 			}
@@ -513,6 +525,18 @@ func (s *Server) handleLendHost(w http.ResponseWriter, r *http.Request, key stri
 	now := s.cfg.Now()
 	s.mu.Lock()
 	s.pruneExpiredPendingLendLocked(now)
+	if up := s.activeLend[key]; up != nil && s.pendingLend[key] == nil {
+		// The waiter learns that its socket is open a moment before it is
+		// registered here, and may have told the joiner by then.
+		s.mu.Unlock()
+		select {
+		case <-up.seated:
+		case <-time.After(lendSeatWait):
+		case <-s.closeCh:
+		case <-r.Context().Done():
+		}
+		s.mu.Lock()
+	}
 	pc := s.pendingLend[key]
 	if pc == nil {
 		occupied := s.activeLend[key] != nil

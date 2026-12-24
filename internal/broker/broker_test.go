@@ -97,8 +97,8 @@ func TestBrokerSharedPortProxyRoutesAndCompressionDisabled(t *testing.T) {
 		t.Fatalf("/v1/status = (%d, %+v)", sresp.StatusCode, stDoc)
 	}
 
-	// 3. Retired Pool control & auth routes return 404.
-	for _, retired := range []string{"/v1/control", "/v1/auth/login", "/v1/auth/logout", "/v1/auth/status"} {
+	// 3. Retired Pool control & auth routes and the old data route return 404.
+	for _, retired := range []string{"/v1/data", "/v1/control", "/v1/auth/login", "/v1/auth/logout", "/v1/auth/status"} {
 		r, err := http.Get(brokerBase + retired)
 		if err != nil {
 			t.Fatalf("GET %s: %v", retired, err)
@@ -112,12 +112,13 @@ func TestBrokerSharedPortProxyRoutesAndCompressionDisabled(t *testing.T) {
 	// 4. WebSocket compression (permessage-deflate) is always refused even when offered.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	wsBase, _ := relayproto.NormalizeWSURL(brokerBase)
-	rawWS, httpResp, err := websocket.Dial(ctx, wsBase+"/v1/data?lease_id=sl-nocomp&channel=c1&role=caller", &websocket.DialOptions{
+	joinURL, joinHeader := newRoomKeys().request(brokerBase, relayproto.RoleCaller, relayproto.RoomLaneBulk)
+	rawWS, httpResp, err := websocket.Dial(ctx, joinURL, &websocket.DialOptions{
+		HTTPHeader:      joinHeader,
 		CompressionMode: websocket.CompressionContextTakeover,
 	})
 	if err != nil {
-		t.Fatalf("dial data ws: %v", err)
+		t.Fatalf("dial room ws: %v", err)
 	}
 	if ext := httpResp.Header.Get("Sec-WebSocket-Extensions"); strings.Contains(strings.ToLower(ext), "deflate") {
 		t.Fatalf("broker negotiated forbidden WebSocket compression: %q", ext)
@@ -132,13 +133,7 @@ func TestBrokerCloseRejectsNewAdmissions(t *testing.T) {
 	defer cancel()
 	wsBase, _ := relayproto.NormalizeWSURL(brokerBase)
 
-	waitWS, _, err := websocket.Dial(ctx, wsBase+"/v1/data?lease_id=sl-open&channel=c1&role=caller", &websocket.DialOptions{
-		CompressionMode: websocket.CompressionDisabled,
-	})
-	if err != nil {
-		t.Fatalf("dial waiting data ws: %v", err)
-	}
-	defer waitWS.CloseNow()
+	mustJoin(t, ctx, brokerBase, newRoomKeys(), relayproto.RoleCaller, relayproto.RoomLaneBulk)
 
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer closeCancel()
@@ -146,9 +141,9 @@ func TestBrokerCloseRejectsNewAdmissions(t *testing.T) {
 		t.Fatalf("srv.Close returned error: %v", err)
 	}
 
-	if ws, _, err := websocket.Dial(ctx, wsBase+"/v1/data?lease_id=sl-1&channel=c1&role=caller", nil); err == nil {
+	if ws, err := newRoomKeys().dial(ctx, brokerBase, relayproto.RoleCaller, relayproto.RoomLaneBulk); err == nil {
 		_ = ws.CloseNow()
-		t.Fatal("new data WS succeeded after Server.Close")
+		t.Fatal("a room took a join after Server.Close")
 	}
 	if ws, _, err := websocket.Dial(ctx, wsBase+"/v1/lend?id=0123456789abcdef0123456789abcdef&role=caller", nil); err == nil {
 		_ = ws.CloseNow()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -508,22 +509,23 @@ func TestCreditFlowControlWindowDropAndResetRecovery(t *testing.T) {
 	// Now wire credit window (2) is completely full with zero credits returned.
 	// The IDR is on the wire uncredited, so the deltas behind it pass one
 	// bounded keyframe serialization (v0.9.0 spec §12); flood past that
-	// bound: the host must drop the queue and emit a rate-limited RESET_VIDEO.
+	// bound: the host must drop the queue, and emit a rate-limited RESET_VIDEO
+	// once that IDR is credited.
 	for i := 0; i < sub.credits.SerializationFrames()+2; i++ {
 		_ = writeFakeScrcpyPacket(vc, false, false, uint64(3000+i*1000), deltaBytes)
 	}
 
-	waitUntil(t, 2*time.Second, func() bool {
-		return sub.DroppedFrames() > 0 && sess.ResetVideoCount() >= 1
-	})
-
-	// Rate limit: even after a burst of dropped frames in <1s, ResetVideoCount must stay <= 2.
-	if rc := sess.ResetVideoCount(); rc > 2 {
-		t.Fatalf("RESET_VIDEO not rate-limited: sent %d in <1s", rc)
+	waitUntil(t, 2*time.Second, func() bool { return sub.DroppedFrames() > 0 })
+	if rc := sess.ResetVideoCount(); rc != 0 {
+		t.Fatalf("%d RESET_VIDEO while the IDR on the wire is uncredited", rc)
 	}
 
 	// Return exact cumulative credits for the sent frames (clamping verified separately).
 	sub.OnCredit(lastSeq)
+	waitUntil(t, 2*time.Second, func() bool { return sess.ResetVideoCount() >= 1 })
+	if rc := sess.ResetVideoCount(); rc > 2 {
+		t.Fatalf("RESET_VIDEO not rate-limited: sent %d in <1s", rc)
+	}
 
 	// Fake emits new epoch after drop; subscriber must resume with config prepended to IDR!
 	_ = writeFakeScrcpySessionMeta(vc, 1080, 2400, false)
@@ -818,18 +820,30 @@ func TestMoveCoalescingAndPressedReleaseOnDisconnect(t *testing.T) {
 	})
 }
 
+// lateWrites counts the writes that begin or end after the barrier. Each takes
+// a while, so a barrier that does not wait for one is seen.
+type lateWrites struct {
+	io.Writer
+	after *atomic.Bool
+	n     *atomic.Int64
+}
+
+func (w lateWrites) Write(b []byte) (int, error) {
+	early := !w.after.Load()
+	time.Sleep(time.Millisecond)
+	n, err := w.Writer.Write(b)
+	if !early || w.after.Load() {
+		w.n.Add(1)
+	}
+	return n, err
+}
+
 func TestRevokeDataBarrierZeroHostWritesAfterReturn(t *testing.T) {
 	fake := startFakeUpstreamADB(t, "emulator-5554")
 	var (
 		afterBarrier atomic.Bool
 		postWrites   atomic.Int64
 	)
-	fake.onControlWrite = func(opcode uint8, raw []byte) {
-		if afterBarrier.Load() {
-			postWrites.Add(1)
-		}
-	}
-
 	bridge := newTestBridge(t, fake, adbproto.FullPolicy(), "sl-rev1", 1)
 	sess, err := StartSession(context.Background(), SessionConfig{
 		Bridge:   bridge,
@@ -840,6 +854,11 @@ func TestRevokeDataBarrierZeroHostWritesAfterReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sess.Close()
+	// Counted where the host writes: the device may read a write from before
+	// the barrier after it.
+	sess.ctrlWriter.mu.Lock()
+	sess.ctrlWriter.w = lateWrites{sess.ctrlWriter.w, &afterBarrier, &postWrites}
+	sess.ctrlWriter.mu.Unlock()
 
 	stopHammer := make(chan struct{})
 	var wg sync.WaitGroup
@@ -868,7 +887,7 @@ func TestRevokeDataBarrierZeroHostWritesAfterReturn(t *testing.T) {
 	if err := bridge.Revoke(envelope.CodePreempted); err != nil {
 		t.Fatalf("bridge.Revoke failed: %v", err)
 	}
-	// Mark barrier returned — ZERO writes may reach fake device control socket from here on!
+	// Mark barrier returned — ZERO writes to the control socket from here on!
 	afterBarrier.Store(true)
 
 	// Continue hammering after barrier returned.
@@ -1388,7 +1407,7 @@ func TestCreditClampingResetBeforeCreditRecoveryAndDeferredFreshShot(t *testing.
 		if !ok {
 			t.Fatalf("static screen hung after credit returned")
 		}
-		if ev.video != nil && (ev.video.Flags&FlagVideoKeyFrame) != 0 && ev.video.Epoch >= 3 {
+		if ev.video != nil && (ev.video.Flags&FlagVideoKeyFrame) != 0 && ev.video.Epoch >= 2 {
 			recovered = true
 		} else if ev.video != nil {
 			sub.OnCredit(ev.video.Seq)

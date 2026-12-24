@@ -81,7 +81,9 @@ func (inst *browserFakeInstance) stop() {
 			_ = vc.Close()
 		}
 		if cc != nil {
-			_ = cc.Close()
+			// The server still reads what had reached it when the wrapper
+			// looks for it to end it; serveControl's return closes cc.
+			_ = cc.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 		}
 	})
 }

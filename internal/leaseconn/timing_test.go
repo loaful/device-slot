@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -52,7 +53,7 @@ func traffic(t *testing.T, p pair) (picture, input *gaps) {
 	go func() {
 		tk := time.NewTicker(33 * time.Millisecond)
 		defer tk.Stop()
-		var g *Group
+		var g tunnel.Group
 		for i := 0; ; i++ {
 			select {
 			case <-ctx.Done():
@@ -168,7 +169,7 @@ func TestGapsAtTheTransport(t *testing.T) {
 		for range runs {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				p := newPair(t, route.Auto, nil)
+				p := newPair(t, lend.TransportAuto, nil)
 				p.net.delay.Store(int64(100 * time.Millisecond))   // each way of each side
 				p.net.connect.Store(int64(360 * time.Millisecond)) // with one round trip to the broker: 0.56 s
 				w := newWire(tunnel.PathDirectLAN)
@@ -185,8 +186,9 @@ func TestGapsAtTheTransport(t *testing.T) {
 				tc.event(t, p, w)
 				time.Sleep(time.Duration(tc.watch) * time.Second)
 				pg, ig := picture.longest(from, time.Now()).Milliseconds(), input.longest(from, time.Now()).Milliseconds()
-				t.Logf("picture %d ms, input %d ms, %+v", pg, ig, p.caller.Status().Status)
-				if pg > int64(tc.picture) || ig > int64(tc.input) {
+				t.Logf("picture %d ms, input %d ms, %+v", pg, ig, p.caller.LinkStatus())
+				// The race detector slows it: `make gate` measures without.
+				if !raceDetector && (pg > int64(tc.picture) || ig > int64(tc.input)) {
 					t.Errorf("picture %d ms (gate %d), input %d ms (gate %d)", pg, tc.picture, ig, tc.input)
 				}
 			})

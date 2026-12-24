@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -105,8 +106,8 @@ func TestReplayedFramesProveNothing(t *testing.T) {
 	caller, host := testKeys(t)
 	now := time.Second
 	clock := func() time.Duration { return now }
-	a, b := New(Config{Caller: true, Mode: DirectOnly, Keys: caller, Now: clock, Dial: func(Class, uint64) func() { return func() {} }}),
-		New(Config{Mode: DirectOnly, Keys: host, Now: clock, Dial: func(Class, uint64) func() { return func() {} }})
+	a, b := New(Config{Caller: true, Mode: DirectOnly, Keys: caller, Now: clock, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }}),
+		New(Config{Mode: DirectOnly, Keys: host, Now: clock, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
 	la, lb := newPipe(), newPipe()
 	if err := errors.Join(a.AddUDP(Direct, la), b.AddUDP(Direct, lb)); err != nil {
 		t.Fatal(err)
@@ -131,7 +132,7 @@ func TestCloseWaitsForNoPeer(t *testing.T) {
 	start := time.Now()
 	cancelled := 0
 	var dial [Classes]uint64
-	s := New(Config{Caller: true, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return time.Since(start) }, Dial: func(c Class, n uint64) func() { dial[c] = n; return func() { cancelled++ } }})
+	s := New(Config{Caller: true, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return time.Since(start) }, Dial: func(c Class, n uint64) Dialing { dial[c] = n; return Dialing{Cancel: func() { cancelled++ }} }})
 	s.Tick()
 	l := newPipe()
 	l.block = true
@@ -171,6 +172,43 @@ func TestCloseWaitsForNoPeer(t *testing.T) {
 	}
 }
 
+// A room socket on which nothing was heard gets little data: the peer may not
+// be there, and what fills the buffers would delay it when it comes.
+func TestAnEmptyRoomGetsLittleData(t *testing.T) {
+	caller, host := testKeys(t)
+	began, limit := time.Now(), int64(blindLimit[Bulk])
+	sel := New(Config{Mode: RelayOnly, Keys: caller, Now: func() time.Duration { return time.Since(began) }, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
+	defer sel.Close()
+	sel.Tick()
+	l := &countingLink{}
+	if !sel.RoomOpened(Interactive, sel.lanes[Interactive].dial, &countingLink{}) || !sel.RoomOpened(Bulk, sel.lanes[Bulk].dial, l) {
+		t.Fatal("the sockets were not taken")
+	}
+	go sel.RunRoom(Bulk, l)
+	go func() {
+		for sel.Send(Bulk, make([]byte, MaxPacket)) == nil {
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if n := l.n.Load(); n < limit || n > limit+maxMessage+1024 {
+		t.Fatalf("%d bytes went into a silent room, want about %d", n, limit)
+	}
+	b := make([]byte, headerBytes)
+	host.putHeader(b, laneSlot(Bulk), header{typ: typeData, class: Bulk, counter: 1})
+	sel.ReceiveRoom(Bulk, l, b, func(Class, []byte) {})
+	for end := time.Now().Add(5 * time.Second); l.n.Load() < 10*limit; time.Sleep(time.Millisecond) {
+		sel.Tick()
+		if time.Now().After(end) {
+			t.Fatalf("still %d bytes after the peer was heard", l.n.Load())
+		}
+	}
+}
+
+type countingLink struct{ n atomic.Int64 }
+
+func (l *countingLink) Send(b []byte) error { l.n.Add(int64(len(b))); return nil }
+func (l *countingLink) Close() error        { return nil }
+
 // What QUIC gets came from the peer: before its handshake ends QUIC itself
 // cannot tell, and a route that carries spoiled packets must not count as one
 // that works.
@@ -178,7 +216,7 @@ func TestSpoiledPacketsAreNeitherDeliveredNorHeard(t *testing.T) {
 	caller, host := testKeys(t)
 	now := time.Second
 	clock := func() time.Duration { return now }
-	dial := func(Class, uint64) func() { return func() {} }
+	dial := func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }
 	a, b := New(Config{Caller: true, Mode: DirectOnly, Keys: caller, Now: clock, Dial: dial}),
 		New(Config{Mode: DirectOnly, Keys: host, Now: clock, Dial: dial})
 	la, lb := newPipe(), newPipe()
@@ -212,7 +250,7 @@ func TestCopiesAreNeitherDeliveredNorHideLoss(t *testing.T) {
 	for _, x := range []slot{slot(Direct), slotRelay} {
 		caller, host := testKeys(t)
 		now := time.Second
-		b := New(Config{Mode: Auto, Keys: host, Now: func() time.Duration { return now }, Dial: func(Class, uint64) func() { return func() {} }})
+		b := New(Config{Mode: Auto, Keys: host, Now: func() time.Duration { return now }, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
 		l := newPipe()
 		p := &b.probes[x]
 		p.open(l, now)
@@ -293,8 +331,8 @@ func TestABrokerAloneIsNotHeard(t *testing.T) {
 	}
 	var dials []dial
 	a := New(Config{Caller: true, Mode: Auto, Keys: caller, Now: clock,
-		Dial: func(c Class, n uint64) func() { dials = append(dials, dial{c, n}); return func() {} }})
-	b := New(Config{Mode: Auto, Keys: host, Now: clock, Dial: func(Class, uint64) func() { return func() {} }})
+		Dial: func(c Class, n uint64) Dialing { dials = append(dials, dial{c, n}); return Dialing{Cancel: func() {}} }})
+	b := New(Config{Mode: Auto, Keys: host, Now: clock, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
 	la, lb := newPipe(), newPipe()
 	if err := errors.Join(a.AddUDP(Direct, la), b.AddUDP(Direct, lb)); err != nil {
 		t.Fatal(err)
@@ -318,5 +356,54 @@ func TestABrokerAloneIsNotHeard(t *testing.T) {
 	}
 	if opened < 10 {
 		t.Fatalf("only %d sockets opened", opened)
+	}
+}
+
+type slowLink struct{ take chan struct{} }
+
+func (l *slowLink) Send([]byte) error { <-l.take; return nil }
+func (l *slowLink) Close() error      { return nil }
+
+// Flush returns when the socket has taken what was sent, and no later than its
+// limit.
+func TestFlushWaitsForTheRoomSocket(t *testing.T) {
+	keys, err := DeriveKeys(make([]byte, 32), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	began, l := time.Now(), &slowLink{make(chan struct{})}
+	s := New(Config{Caller: true, Mode: RelayOnly, Keys: keys, Now: func() time.Duration { return time.Since(began) }, Dial: func(Class, uint64) Dialing { return Dialing{Cancel: func() {}} }})
+	defer s.Close()
+	s.Tick()
+	if !s.RoomOpened(Interactive, 1, l) {
+		t.Fatal("the socket was refused")
+	}
+	go s.RunRoom(Interactive, l)
+	if err := s.Send(Interactive, []byte("goodbye")); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	s.Flush(Interactive, 50*time.Millisecond)
+	if d := time.Since(at); d < 50*time.Millisecond || d > time.Second {
+		t.Fatalf("a socket that takes nothing held it %v", d)
+	}
+	go func() {
+		for {
+			select {
+			case l.take <- struct{}{}:
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	at = time.Now()
+	s.Flush(Interactive, 5*time.Second)
+	if d := time.Since(at); d > time.Second {
+		t.Fatalf("a socket that took everything held it %v", d)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.lanes[Interactive].queue); n != 0 {
+		t.Fatalf("%d packets are left", n)
 	}
 }

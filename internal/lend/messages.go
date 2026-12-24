@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,9 +21,9 @@ import (
 )
 
 const (
-	// ProtocolVersion is the v7 click-to-lend bootstrap + post-Accept signaling
-	// wire protocol version (v1.0.0, ALPN device-slot-lend/7).
-	ProtocolVersion = 7
+	// ProtocolVersion is the v8 click-to-lend bootstrap + post-Accept signaling
+	// wire protocol version (v1.0.0, ALPN device-slot-lend/8).
+	ProtocolVersion = 8
 	// RightsVersion is the versioned rights schema carried in Request, Grant, and Ticket.
 	RightsVersion uint32 = tunnel.LendRightsVersion
 
@@ -248,7 +246,7 @@ func IsClosedDenyReason(reason string) bool {
 	}
 }
 
-// validateWireDeny strictly validates a (Code, Reason) pair on a lend/7 wire
+// validateWireDeny strictly validates a (Code, Reason) pair on a lend/8 wire
 // Deny frame and returns its normalized wire fields plus a locally authored
 // envelope error (never echoing peer-supplied text). Any unrecognized code,
 // free-text reason, or mismatched (Code, Reason) pair fails closed.
@@ -535,7 +533,6 @@ type GrantDigestParams struct {
 	LeaseID            string
 	Fence              uint64
 	ExpiresAtUnix      int64
-	DataRouteID        string
 	EffectiveTransport TransportMode
 	EffectiveSTUN      bool
 }
@@ -569,9 +566,6 @@ func validateGrantDigest(p GrantDigestParams) error {
 	if p.Fence == 0 || p.ExpiresAtUnix <= 0 {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires positive fence and deadline")
 	}
-	if sanitize.Check(sanitize.ID, p.DataRouteID) != "" || p.DataRouteID == p.RID {
-		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires fresh opaque data_route_id")
-	}
 	if !p.EffectiveTransport.Valid() {
 		return envelope.New(envelope.CodeApprovalBindingFailed, "grant digest requires valid effective_transport")
 	}
@@ -589,7 +583,7 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 	}
 
 	var b []byte
-	b = append(b, "device-slot-lend-grant-v7\x00"...)
+	b = append(b, "device-slot-lend-grant-v8\x00"...)
 	b = appendLenBytes(b, p.RequestHash)
 	b = appendLenStr(b, p.RID)
 	b = appendLenStr(b, p.BrokerID)
@@ -608,7 +602,6 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 	b = appendLenStr(b, p.LeaseID)
 	b = appendU64(b, p.Fence)
 	b = appendU64(b, uint64(p.ExpiresAtUnix))
-	b = appendLenStr(b, p.DataRouteID)
 	b = appendLenStr(b, string(p.EffectiveTransport))
 	b = appendBool(b, p.EffectiveSTUN)
 	sum := sha256.Sum256(b)
@@ -616,8 +609,8 @@ func ComputeGrantDigest(p GrantDigestParams) ([]byte, error) {
 }
 
 // Grant is the Provider's approval payload inside the mutually pinned TLS 1.3
-// bootstrap: ephemeral host signing key H, a host-signed ticket committing to
-// GrantDigest, and a fresh opaque /v1/data route id.
+// bootstrap: ephemeral host signing key H, and a host-signed ticket committing to
+// GrantDigest.
 type Grant struct {
 	Type               string         `json:"type"`
 	Version            int            `json:"v"`
@@ -625,7 +618,6 @@ type Grant struct {
 	BrokerID           string         `json:"broker_id"`
 	HostPubKey         []byte         `json:"host_pub"`
 	Ticket             *tunnel.Ticket `json:"ticket"`
-	DataRouteID        string         `json:"data_route_id"`
 	EffectiveTransport TransportMode  `json:"effective_transport"`
 	EffectiveSTUN      bool           `json:"effective_stun"`
 }
@@ -662,7 +654,6 @@ type GrantSpec struct {
 	Rights         Rights // must be a subset of Request.Rights
 	TTL            time.Duration
 	IssuedAt       time.Time
-	DataRouteID    string        // optional; generated randomly when empty
 	OwnerTransport TransportMode // optional; defaults to TransportAuto
 	OwnerSTUN      *bool         // optional; defaults to true
 	DeviceProps    map[string]string
@@ -746,7 +737,7 @@ func buildSignedGrant(req Request, reqHash []byte, spec GrantSpec) (*Grant, ed25
 		return nil, nil, nil, envelope.New(envelope.CodeInvalidInput, "grant deadline must be after issued_at")
 	}
 
-	hostPub, hostPriv, hostEphPriv, dataRouteID, err := mintHostGrantKeys(spec.DataRouteID)
+	hostPub, hostPriv, hostEphPriv, err := mintHostGrantKeys()
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -783,7 +774,6 @@ func buildSignedGrant(req Request, reqHash []byte, spec GrantSpec) (*Grant, ed25
 		LeaseID:            spec.LeaseID,
 		Fence:              spec.Fence,
 		ExpiresAtUnix:      expiresUnix,
-		DataRouteID:        dataRouteID,
 		EffectiveTransport: effTransport,
 		EffectiveSTUN:      effSTUN,
 	})
@@ -791,7 +781,7 @@ func buildSignedGrant(req Request, reqHash []byte, spec GrantSpec) (*Grant, ed25
 		return nil, nil, nil, err
 	}
 
-	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, platform, deviceKind, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPub, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, dataRouteID, effTransport, effSTUN, spec.DeviceProps)
+	return signTicketGrant(msgTypeGrant, req.RID, req.BrokerID, hostID, platform, deviceKind, slot, spec.Serial, executor, spec.LeaseID, spec.Fence, spec.Rights, caps, hostPub, hostPriv, hostEphPriv, req.CallerPub, req.CallerDataPub, digest, issuedUnix, expiresUnix, 0, effTransport, effSTUN, spec.DeviceProps)
 }
 
 //go:noinline
@@ -800,7 +790,7 @@ func signTicketGrant(
 	fence uint64, rights Rights, caps tunnel.Capabilities,
 	hostPub ed25519.PublicKey, hostPriv ed25519.PrivateKey, hostEphPriv *ecdh.PrivateKey,
 	callerIDPub, callerDataPub, digest []byte, issuedUnix, expiresUnix int64, transportID uint64,
-	dataRouteID string, effTransport TransportMode, effSTUN bool, deviceProps map[string]string,
+	effTransport TransportMode, effSTUN bool, deviceProps map[string]string,
 ) (*Grant, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	tk := &tunnel.Ticket{
 		Platform:      platform,
@@ -838,31 +828,22 @@ func signTicketGrant(
 		BrokerID:           brokerID,
 		HostPubKey:         hostPub,
 		Ticket:             tk,
-		DataRouteID:        dataRouteID,
 		EffectiveTransport: effTransport,
 		EffectiveSTUN:      effSTUN,
 	}, hostPriv, hostEphPriv, nil
 }
 
 //go:noinline
-func mintHostGrantKeys(explicitRouteID string) (ed25519.PublicKey, ed25519.PrivateKey, *ecdh.PrivateKey, string, error) {
+func mintHostGrantKeys() (ed25519.PublicKey, ed25519.PrivateKey, *ecdh.PrivateKey, error) {
 	hostPub, hostPriv, err := tunnel.GenerateEd25519Keypair()
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, err
 	}
 	hostEphPriv, err := tunnel.GenerateX25519Keypair()
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, err
 	}
-	dataRouteID := explicitRouteID
-	if dataRouteID == "" {
-		var buf [16]byte
-		if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
-			return nil, nil, nil, "", envelope.New(envelope.CodeInternal, "generate data route id: %v", err)
-		}
-		dataRouteID = "dr-" + hex.EncodeToString(buf[:])
-	}
-	return hostPub, hostPriv, hostEphPriv, dataRouteID, nil
+	return hostPub, hostPriv, hostEphPriv, nil
 }
 
 //go:noinline
@@ -872,9 +853,6 @@ func verifyGrantTicketCommon(grant *Grant, wantType string, callerDataPub []byte
 	}
 	if len(grant.HostPubKey) != ed25519.PublicKeySize {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid host public key H in grant")
-	}
-	if sanitize.Check(sanitize.ID, grant.DataRouteID) != "" || grant.DataRouteID == grant.RID {
-		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid or non-fresh data_route_id in grant")
 	}
 	if !grant.EffectiveTransport.Valid() {
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "invalid effective_transport in grant")
@@ -978,7 +956,6 @@ func verifyGrant(grant *Grant, req Request, reqHash []byte, now time.Time) error
 		LeaseID:            tk.LeaseID,
 		Fence:              tk.Fence,
 		ExpiresAtUnix:      tk.ExpiresAtUnix,
-		DataRouteID:        grant.DataRouteID,
 		EffectiveTransport: grant.EffectiveTransport,
 		EffectiveSTUN:      grant.EffectiveSTUN,
 	})

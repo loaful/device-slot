@@ -12,20 +12,9 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
-// RoundRequest is one ICE round. Send carries this side's candidate waves to
-// the peer, Remote brings the peer's.
-type RoundRequest struct {
-	Class  lend.PathClass
-	Send   func(context.Context, lend.PathCandidates) error
-	Remote <-chan lend.PathCandidates
-}
-
-// RoundFunc runs one ICE round until ctx ends (internal/p2p.Provider.Round).
-type RoundFunc func(ctx context.Context, r RoundRequest) (UDP, *tunnel.PathAttribution, error)
-
 // FirstRound runs a round whose candidates travel on the caller's own channel,
 // before the lease has any, and installs the route it finds.
-func (c *Conn) FirstRound(ctx context.Context, r RoundRequest) (*tunnel.PathAttribution, error) {
+func (c *Conn) FirstRound(ctx context.Context, r lend.RoundRequest) (*tunnel.PathAttribution, error) {
 	u, a, err := c.cfg.Round(ctx, r)
 	if err != nil {
 		return a, err
@@ -54,7 +43,7 @@ const (
 	pollEvery    = 100 * time.Millisecond
 	roundTimeout = 10 * time.Second
 	wantFor      = 15 * time.Second
-	roundAgain   = 15 * time.Second       // after a round that found nothing,
+	roundAgain   = 15 * time.Second       // without direct, and after a round that found nothing,
 	roundSlowest = 60 * time.Second       // twice as long each time, up to this
 	roundApart   = 500 * time.Millisecond // between two the Host lets begin
 )
@@ -199,40 +188,62 @@ func (r *rounds) want(k route.Kind) {
 
 // offerTURN asks for a TURN round while only the relay serves.
 func (r *rounds) offerTURN() {
-	t := time.NewTicker(roundAgain)
+	var timer roundTimer
+	t := time.NewTicker(pollEvery)
 	defer t.Stop()
 	for {
 		select {
 		case <-r.c.access.Done():
 			return
-		case <-t.C:
-			if s := r.c.sel.Status().Serving; s == route.Relay || s == route.None {
+		case now := <-t.C:
+			if timer.due(now, r.c.sel.Status().Serving > route.TURN) {
 				r.want(route.TURN)
 			}
 		}
 	}
 }
 
+// roundTimer says when a lesser route has served long enough for another
+// round. A better route that stalls for less comes back by itself; a round would
+// put a new one in its place.
+type roundTimer struct {
+	since time.Time // a lesser route serves, or the last round was due; zero: none does
+	again time.Duration
+}
+
+func (t *roundTimer) due(now time.Time, lesser bool) bool {
+	switch {
+	case !lesser:
+		*t = roundTimer{}
+	case t.since.IsZero():
+		*t = roundTimer{now, roundAgain}
+	case now.Sub(t.since) >= t.again:
+		*t = roundTimer{now, min(2*t.again, roundSlowest)}
+		return true
+	}
+	return false
+}
+
 // drive begins the Caller's rounds of kind k: at once when something changed,
 // and, for direct, every so often while a lesser route serves.
 func (r *rounds) drive(k route.Kind) {
-	again := roundAgain
+	var timer roundTimer
+	var tick <-chan time.Time
+	if k == route.Direct {
+		t := time.NewTicker(pollEvery)
+		defer t.Stop()
+		tick = t.C
+	}
 	for {
-		var timer <-chan time.Time
-		if k == route.Direct {
-			timer = time.After(again)
-		}
 		select {
 		case <-r.c.access.Done():
 			return
 		case <-r.kinds[k].kick:
-			again = roundAgain
-		case <-timer:
-			if r.c.sel.Status().Serving <= k {
-				again = roundAgain
+			timer = roundTimer{}
+		case now := <-tick:
+			if !timer.due(now, r.c.sel.Status().Serving > k) {
 				continue
 			}
-			again = min(2*again, roundSlowest)
 		}
 		r.mu.Lock()
 		id := r.kinds[k].last + 1
@@ -279,8 +290,8 @@ func (r *rounds) start(k route.Kind, id uint32) <-chan struct{} {
 		if old != nil {
 			<-old.done
 		}
-		u, _, err := r.c.cfg.Round(ctx, RoundRequest{
-			Class: classes[k], Remote: s.remote,
+		u, _, err := r.c.cfg.Round(ctx, lend.RoundRequest{
+			Class: classes[k], Timeout: roundTimeout, Remote: s.remote,
 			Send: func(sctx context.Context, w lend.PathCandidates) error { return r.send(ctx, k, s, w) },
 		})
 		if err == nil {

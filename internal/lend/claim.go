@@ -27,14 +27,14 @@ import (
 
 // Pre-authorized claim (spec §4.2, §4.3): a Provider mints one single-use
 // claim link for one reserved device and freezes its terms; whoever holds the
-// link claims that device as Caller over device-slot-claim/1. The offerer is
+// link claims that device as Caller over device-slot-claim/2. The offerer is
 // the TLS 1.3 server with the link's offer key h, pinning the client key
 // P = pub(i); the claimer is the TLS client with Psk from i, pinning h.
 
 const (
 	// ClaimALPN is the exact TLS 1.3 ALPN of the claim bootstrap and its
 	// post-Accept signaling channel. Direction 2 keeps LendALPN.
-	ClaimALPN = "device-slot-claim/1"
+	ClaimALPN = "device-slot-claim/2"
 	// ClaimURLPrefix is the native claim link prefix; its fields ride in the
 	// fragment, never a query.
 	ClaimURLPrefix = "device-slot://claim#"
@@ -435,7 +435,7 @@ func (s *OfferSecret) Remaining(now time.Time) time.Duration {
 }
 
 // ClaimRequest is the claimer's first authenticated message inside the
-// device-slot-claim/1 TLS session. It embeds a Request (type claim_request)
+// device-slot-claim/2 TLS session. It embeds a Request (type claim_request)
 // carrying a fresh C and Xc and the echoed frozen terms, plus the exact
 // device kind, the offer key h, and C's signature over ClaimRequestHash.
 type ClaimRequest struct {
@@ -731,7 +731,7 @@ func (e *ClaimBootstrapError) Error() string { return e.Err.Error() }
 func (e *ClaimBootstrapError) Unwrap() error { return e.Err }
 
 // RunOfferBootstrap runs the offerer (TLS 1.3 server, key Hb) side of
-// device-slot-claim/1 over a paired conn:
+// device-slot-claim/2 over a paired conn:
 //  1. the handshake pins P = pub(i) and ALPN; failure never consumes;
 //  2. the first ClaimRequest must verify and match the frozen offer; a
 //     mismatch gets an authenticated code-only Deny and never consumes;
@@ -824,7 +824,7 @@ func RunOfferBootstrap(
 	}
 	// A Deny from picker is a validation failure before the seal.
 	preSealDeny := decision.Deny && decision.Grant == nil
-	res, err := runProviderDecision(ctx, tlsConn, o.RID, PurposeClaim, opts, decision,
+	res, err := runProviderDecision(ctx, tlsConn, o.RID, opts, decision,
 		func() error { return ValidateProviderClock(o.ExpiresAtUnix, opts.now()) },
 		func(g *Grant) error { return VerifyClaimGrant(g, cr, opts.now()) },
 		time.Unix(o.ExpiresAtUnix, 0).UTC().Add(ProviderClockSkew),
@@ -893,7 +893,7 @@ type ClaimBootstrapOptions struct {
 }
 
 // RunClaimBootstrap runs the claimer (TLS 1.3 client, key Psk) side of
-// device-slot-claim/1: pinned handshake to h, ClaimRequest, then a verified
+// device-slot-claim/2: pinned handshake to h, ClaimRequest, then a verified
 // Grant answered by Accept. It keeps the TLS session open as the
 // post-Accept signaling channel.
 func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr ClaimRequest, opts ClaimBootstrapOptions) (*BootstrapResult, error) {
@@ -974,6 +974,10 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 		if err := VerifyClaimGrant(&g, cr, now()); err != nil {
 			return nil, err
 		}
+		secret, err := leaseSecret(tlsConn, g.Ticket)
+		if err != nil {
+			return nil, err
+		}
 		_ = tlsConn.SetWriteDeadline(clampDeadline(ctx, time.Now().Add(hsTimeout)))
 		if err := writeBootstrapFrame(tlsConn, Accept{Type: msgTypeAccept, Version: ProtocolVersion, RID: o.RID, GrantDigest: append([]byte(nil), g.Ticket.GrantDigest...)}); err != nil {
 			return nil, wrapBootstrapErr("write claim Accept", err)
@@ -985,8 +989,9 @@ func RunClaimBootstrap(ctx context.Context, conn net.Conn, o ClaimOffer, cr Clai
 		keepOpen = true
 		return &BootstrapResult{
 			Grant:     &g,
-			Token:     newGrantedPath("caller", &g, PurposeClaim),
+			Token:     newGrantedPath("caller", &g),
 			Signaling: newSignalingConn(o.RID, tlsConn, nil),
+			Secret:    secret,
 		}, nil
 	default:
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "unexpected claim decision type")

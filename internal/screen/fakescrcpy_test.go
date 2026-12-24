@@ -65,6 +65,7 @@ type fakeScrcpyInstance struct {
 	secondOnce   sync.Once
 	ctrlMsgs     [][]byte
 	resetCh      chan struct{}
+	paceCh       chan struct{} // the continuous interval changed
 	closed       bool
 	stopCh       chan struct{}
 	stopOnce     sync.Once
@@ -133,6 +134,7 @@ type fakeUpstreamADB struct {
 	framePayloadBytes       int
 	onControlWrite          func(opcode uint8, raw []byte)
 	killedPIDs              []int
+	launchGate              chan struct{} // no server starts before it closes
 	wg                      sync.WaitGroup
 }
 
@@ -391,6 +393,12 @@ func (f *fakeUpstreamADB) handleShell(conn net.Conn, cmd string) {
 
 	// 2. Launch wrapper command
 	if strings.Contains(cmd, "com.genymobile.scrcpy.Server") {
+		f.mu.Lock()
+		gate := f.launchGate
+		f.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
 		_ = adbproto.WriteOKAY(conn)
 		f.runFakeWrapper(conn, cmd)
 		return
@@ -523,6 +531,7 @@ func (f *fakeUpstreamADB) runFakeWrapper(conn net.Conn, cmd string) {
 		skipSession: f.skipInitialSession,
 		secondReady: make(chan struct{}),
 		resetCh:     make(chan struct{}, 16),
+		paceCh:      make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
 		autoEmit:    f.autoEmitFrames,
 		emitDelta:   f.emitDeltasPerGOP,
@@ -691,6 +700,16 @@ func (f *fakeUpstreamADB) serveFakeVideo(inst *fakeScrcpyInstance, conn net.Conn
 		select {
 		case <-inst.stopCh:
 			return
+		case <-inst.paceCh:
+			f.mu.Lock()
+			contInt = f.continuousInterval
+			f.mu.Unlock()
+			if ticker != nil {
+				ticker.Stop()
+			}
+			ticker = time.NewTicker(contInt)
+			defer ticker.Stop()
+			tickCh = ticker.C
 		case <-tickCh:
 			deltaSinceIDR++
 			isKey := deltaSinceIDR%80 == 0 // IDR every 4s at 20fps

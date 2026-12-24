@@ -3,8 +3,14 @@ package lend
 import (
 	"time"
 
-	"github.com/loaful/device-slot/internal/session"
 	"github.com/loaful/device-slot/internal/tunnel"
+)
+
+// The states of a lease's link.
+const (
+	LinkStateLive         = "live"
+	LinkStateReconnecting = "reconnecting"
+	LinkStateEnded        = "ended"
 )
 
 // LinkStatus is the zero-secret link telemetry of a lend (v0.9.0 spec
@@ -14,34 +20,20 @@ import (
 type LinkStatus struct {
 	// State is live, reconnecting, or ended.
 	State string `json:"state"`
-	// Path is the serving carrier's committed path class.
+	// Path is the class of the route that serves, or served last.
 	Path string `json:"path,omitempty"`
-	// Epoch is the serving carrier's committed epoch (1 at activation).
+	// Epoch counts the changes of the route, from 1.
 	Epoch uint64 `json:"epoch,omitempty"`
-	// RTTMs is the serving carrier's smoothed RTT in milliseconds (QUIC's
-	// on direct and TURN, the ctl liveness challenges' on relay); zero
+	// RTTMs is the round trip of the serving route in milliseconds; zero
 	// when not measured yet.
 	RTTMs uint32 `json:"rtt_ms,omitempty"`
-	// Reconnects counts carriers recovered after a loss; Switches the
-	// governed path switches.
+	// Reconnects counts outages, Switches the changes made by choice.
 	Reconnects int `json:"reconnects"`
 	Switches   int `json:"switches"`
 }
 
-// LinkStatusOf converts a link's telemetry, keeping only the closed
-// vocabularies.
-func LinkStatusOf(t session.LinkTelemetry) LinkStatus {
-	return LinkStatus{
-		State:      t.State,
-		Path:       string(t.Path),
-		Epoch:      t.Epoch,
-		RTTMs:      rttMs(t.RTT),
-		Reconnects: t.Reconnects,
-		Switches:   t.Switches,
-	}.Sanitized()
-}
-
-func rttMs(d time.Duration) uint32 {
+// RTTMs is d as LinkStatus reports it.
+func RTTMs(d time.Duration) uint32 {
 	if d <= 0 {
 		return 0
 	}
@@ -52,7 +44,7 @@ func rttMs(d time.Duration) uint32 {
 // Sanitized drops any value outside the closed vocabularies.
 func (s LinkStatus) Sanitized() LinkStatus {
 	switch s.State {
-	case session.LinkStateLive, session.LinkStateReconnecting, session.LinkStateEnded:
+	case LinkStateLive, LinkStateReconnecting, LinkStateEnded:
 	default:
 		s.State = ""
 	}
@@ -72,6 +64,6 @@ const maxLinkRTTMs = 60_000
 // Ended is s as the final status of a link that is over: state ended and
 // no RTT (nothing is measured any more).
 func (s LinkStatus) Ended() LinkStatus {
-	s.State, s.RTTMs = session.LinkStateEnded, 0
+	s.State, s.RTTMs = LinkStateEnded, 0
 	return s
 }

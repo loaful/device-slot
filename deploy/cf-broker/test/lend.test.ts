@@ -1,12 +1,12 @@
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { BASE, eventually, ledgerStub, Peer, status } from "./helpers";
+import { BASE, bin, channelRows, eventually, lendPath, lendStub, nextRaw, Peer, rid, status, UPGRADE } from "./helpers";
+import { joinHeaders, joinPath, newRoomKeys } from "./roomtable";
 
-// vitest.config.ts caps: MAX_ACTIVE_CHANNELS=4, MAX_PENDING_RENDEZVOUS=2,
-// LEND_MAX_PENDING=2, LEND_MAX_ACTIVE=4, LEND_MAX_FRAMES=16,
-// LEND_MAX_BYTES=32768, LEND_PAIRED_GRACE_SEC=3, LEND_RATE_PER_MIN=40.
+// vitest.config.ts caps: MAX_ACTIVE_CHANNELS=4, LEND_MAX_PENDING=2,
+// LEND_MAX_ACTIVE=4, LEND_MAX_FRAMES=16, LEND_MAX_BYTES=32768,
+// LEND_PAIRED_GRACE_SEC=3, LEND_RATE_PER_MIN=40.
 
-const UPGRADE = { Upgrade: "websocket", Connection: "Upgrade" };
 const TEST_PAIRED_GRACE_MS = 3_000;
 
 function futureExp(minMsAhead: number): number {
@@ -18,52 +18,9 @@ async function waitUntil(epochMs: number): Promise<void> {
   if (delay > 0) await new Promise((r) => setTimeout(r, delay));
 }
 
-function rid(n: number): string {
-  return n.toString(16).padStart(32, "0");
-}
-
-function lendPath(id: string, role: string, exp?: number): string {
-  let p = `/v1/lend?id=${id}&role=${role}`;
-  if (exp !== undefined) p += `&exp=${exp}`;
-  return p;
-}
-
-function lendStub(id: string): DurableObjectStub {
-  return env.DATA.get(env.DATA.idFromName(`/lend/${id}`));
-}
-
-type ChannelRow = {
-  key: string;
-  gen: number;
-  active: number;
-  expires_ms: number;
-};
-
-async function channelRows(): Promise<ChannelRow[]> {
-  return runInDurableObject(ledgerStub(), (_i, state) => state.storage.sql.exec<ChannelRow>("SELECT * FROM channels").toArray());
-}
-
 async function activeLendCount(): Promise<number> {
   const rows = await channelRows();
   return rows.filter((r) => r.key.startsWith("/lend/") && r.active === 1).length;
-}
-
-function bin(...bytes: number[]): ArrayBuffer {
-  return new Uint8Array(bytes).buffer;
-}
-
-async function nextRaw(p: Peer): Promise<string | ArrayBuffer | null> {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error("timed out")), 3000);
-    p.ws.addEventListener(
-      "message",
-      (ev) => {
-        clearTimeout(t);
-        resolve(ev.data as string | ArrayBuffer);
-      },
-      { once: true },
-    );
-  });
 }
 
 describe("/v1/lend admission & caller-first semantics", () => {
@@ -214,36 +171,33 @@ describe("/v1/lend admission & caller-first semantics", () => {
     caller.close();
   });
 
-  it("keeps /v1/lend keys and quotas completely isolated from /v1/data (S2-5)", async () => {
-    // Fill LEND_MAX_PENDING=2 completely with lend callers.
-    const l1 = await Peer.open(lendPath(rid(70), "caller"));
-    const l2 = await Peer.open(lendPath(rid(71), "caller"));
-    await eventually(async () => (await channelRows()).filter((r) => r.key.startsWith("/lend/") && r.active === 0).length === 2);
+  it("shares no quota with the lease rooms (S2-5)", async () => {
+    const joinRoom = async () => {
+      const k = await newRoomKeys();
+      return Peer.open(joinPath(k, "caller", "interactive"), joinHeaders(k, "caller"));
+    };
+    // LEND_MAX_PENDING=2 and then LEND_MAX_ACTIVE=4 are used up; rooms still open.
+    for (const n of [70, 71]) await Peer.open(lendPath(rid(n), "caller"));
+    await joinRoom();
+    const ending = await Peer.open(lendPath(rid(70), "host"));
+    await Peer.open(lendPath(rid(71), "host"));
+    for (const n of [72, 73]) {
+      await Peer.open(lendPath(rid(n), "caller"));
+      await Peer.open(lendPath(rid(n), "host"));
+    }
+    expect(await status()).toMatchObject({ active_channels: 1, active_lend_channels: 4 });
 
-    // /v1/data must STILL get its full configured MAX_PENDING_RENDEZVOUS=2!
-    const d1 = await Peer.open(`/v1/data?lease_id=lend&channel=${rid(70)}&role=host`);
-    const d2 = await Peer.open(`/v1/data?lease_id=lend&channel=${rid(71)}&role=host`);
-    await eventually(async () => (await channelRows()).filter((r) => !r.key.startsWith("/lend/") && r.active === 0).length === 2);
-    expect(d1.closed || d2.closed).toBe(false);
-
-    // Fill LEND_MAX_ACTIVE=4 completely with paired lend channels.
-    const lh1 = await Peer.open(lendPath(rid(70), "host"));
-    const lh2 = await Peer.open(lendPath(rid(71), "host"));
-    const l3 = await Peer.open(lendPath(rid(72), "caller"));
-    const lh3 = await Peer.open(lendPath(rid(72), "host"));
-    const l4 = await Peer.open(lendPath(rid(73), "caller"));
-    const lh4 = await Peer.open(lendPath(rid(73), "host"));
-    await eventually(async () => (await activeLendCount()) === 4);
-
-    // /v1/data active count is still 0, active_lend_channels is 4, and /v1/data can pair cleanly.
-    expect(await status()).toMatchObject({ active_channels: 0, active_lend_channels: 4 });
-    const dc1 = await Peer.open(`/v1/data?lease_id=lend&channel=${rid(70)}&role=caller`);
-    await eventually(async () => (await status()).active_channels === 1);
-    const gotData = nextRaw(d1);
-    dc1.ws.send(bin(55));
-    expect(new Uint8Array((await gotData) as ArrayBuffer)).toEqual(new Uint8Array([55]));
-
-    for (const p of [l1, lh1, l2, lh2, l3, lh3, l4, lh4, d1, d2, dc1]) p.close();
+    // MAX_ACTIVE_CHANNELS=4 is used up; a lend still pairs once one has ended.
+    for (let i = 0; i < 3; i++) await joinRoom();
+    await expect(joinRoom()).rejects.toThrow("429");
+    ending.close();
+    await eventually(async () => (await activeLendCount()) === 3);
+    const caller = await Peer.open(lendPath(rid(74), "caller"));
+    const host = await Peer.open(lendPath(rid(74), "host"));
+    const got = nextRaw(host);
+    caller.ws.send(bin(55));
+    expect(new Uint8Array((await got) as ArrayBuffer)).toEqual(new Uint8Array([55]));
+    expect(await status()).toMatchObject({ active_channels: 4, active_lend_channels: 4 });
   });
 });
 

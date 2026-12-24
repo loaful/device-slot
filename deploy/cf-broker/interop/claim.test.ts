@@ -1,8 +1,7 @@
 // Offer-to-Claim against the Worker on the bare workerd runtime with the real
 // Go CLI: `lend offer` waits on role=offer until the ready frame, `borrow
-// claim --hold` pairs on role=claim, the session runs over the Worker's
-// /v1/data relay, and a second claim of the spent link fails. Devices are
-// fakes (a scripted adb and xcrun); nothing touches a real device, the
+// claim --hold` pairs on role=claim, the lease runs over its room at the
+// Worker, and a second claim of the spent link fails. Devices are fakes (a scripted adb and xcrun); nothing touches a real device, the
 // default CoreSimulator set, LaunchServices, or ~/Applications.
 
 import { ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";

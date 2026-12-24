@@ -1,6 +1,6 @@
 import { evictDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { goMapJSON, goString, isValidID } from "../src/http";
+import { goMapJSON, goString } from "../src/http";
 import { BASE, ledgerStub } from "./helpers";
 
 describe("HTTP endpoints", () => {
@@ -45,10 +45,12 @@ describe("HTTP endpoints", () => {
     await outside.text();
   });
 
-  it("returns 404 for retired Pool control and auth routes (zero shims)", async () => {
+  it("returns 404 for retired routes (zero shims)", async () => {
     const retired: [string, RequestInit?][] = [
       ["/v1/control", undefined],
       ["/v1/control", { headers: { Upgrade: "websocket", Connection: "Upgrade" } }],
+      ["/v1/data?lease_id=l&channel=data&role=caller", undefined],
+      ["/v1/data?lease_id=l&channel=data&role=caller", { headers: { Upgrade: "websocket", Connection: "Upgrade" } }],
       ["/v1/auth/login", { method: "POST", body: "{}" }],
       ["/v1/auth/logout", { method: "POST", body: "{}" }],
       ["/v1/auth/status", { method: "POST", body: "{}" }],
@@ -65,12 +67,5 @@ describe("HTTP helpers", () => {
   it("escapes JSON strings and sorts map keys like Go", () => {
     expect(goString("<x>&\u2028\n\u0001")).toBe('"\\u003cx\\u003e\\u0026\\u2028\\n\\u0001"');
     expect(goMapJSON({ ok: true, error: "a", code: "b" })).toBe('{"code":"b","error":"a","ok":true}');
-  });
-
-  it("ports sanitize.ID", () => {
-    for (const ok of ["mac-01", "SER1", "a.b", "_x", "user@host", "a:b+c"]) expect(isValidID(ok), ok).toBe(true);
-    for (const bad of ["", "-x", ".x", "a..b", "a/b", "a b", "a%b", "a?b", "é", "x".repeat(129)]) {
-      expect(isValidID(bad), bad).toBe(false);
-    }
   });
 });

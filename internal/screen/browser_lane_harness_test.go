@@ -11,18 +11,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/screen"
-	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // TestScreenBrowserLaneHarness serves the browser E2E's fake device through
-// a real click-to-lend pair (relay carrier, Host capture parking, Caller
-// RemoteProxy) instead of a local screen.sock server. Each time
+// a real lease (HostScreen, Caller RemoteProxy, a direct route and a relay)
+// instead of a local screen.sock server. The first time
 // DEVICE_SLOT_SCREEN_HARNESS_CUT_FILE appears the harness removes it and
-// drops the Caller's relay screen video lane with the ctl and data lanes
-// alive, then reports the parking counters once the capture is reattached
-// (DS_HARNESS_CUT=). Stdout lines match TestScreenBrowserHarness.
+// cuts the direct route, which restarts the capture at the relay's tier, and
+// the next time it restores the route, which raises the tier again. It
+// reports once the next capture runs (DS_HARNESS_CUT=). Stdout lines match
+// TestScreenBrowserHarness.
 func TestScreenBrowserLaneHarness(t *testing.T) {
 	if os.Getenv("DEVICE_SLOT_SCREEN_BROWSER_HARNESS") != "1" {
 		t.Skip("set DEVICE_SLOT_SCREEN_BROWSER_HARNESS=1 to run the lane screen browser harness")
@@ -39,10 +38,7 @@ func TestScreenBrowserLaneHarness(t *testing.T) {
 	}
 
 	dev := screen.StartBrowserFakeUpstreamForTest(t, "fake-browser-lane", emitLine)
-	killer := &laneKiller{}
-	parking := screen.NewHostParking(30 * time.Second)
-	pair := startScreenLendPairWithHandler(t, lend.RightsInteract, lend.TransportRelay, nil, 0, 0,
-		tunnel.ScreenOpenRequest{}, killer.wrap, nil, screenPairParking{parking: parking, device: dev})
+	pair := startScreenPair(t, pairOpts{routes: directAndRelay, device: dev})
 
 	w, h := screen.BrowserTestGeometry()
 	emitLine("DS_HARNESS_READY=", map[string]any{
@@ -96,22 +92,16 @@ func TestScreenBrowserLaneHarness(t *testing.T) {
 		}
 		_ = os.Remove(cutFile)
 		cuts++
-		_, before := parking.Stats()
-		killer.killLast(t)
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, resumes := parking.Stats(); resumes > before {
-				break
-			}
+		before := dev.InstanceCount()
+		pair.wire.Cut.Store(!pair.wire.Cut.Load())
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end) && dev.InstanceCount() == before; {
 			time.Sleep(10 * time.Millisecond)
 		}
-		starts, resumes := parking.Stats()
 		emitLine("DS_HARNESS_CUT=", map[string]any{
 			"cut":       cuts,
-			"starts":    starts,
-			"resumes":   resumes,
+			"captures":  pair.screen.Captures(),
 			"instances": dev.InstanceCount(),
-			"lanes":     killer.dialed(),
+			"path":      string(pair.host.Path()),
 		})
 	}
 }

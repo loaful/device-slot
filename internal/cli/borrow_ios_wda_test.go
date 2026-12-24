@@ -157,6 +157,7 @@ exit 0
 		workerDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				OpenLease: openLease,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: xcrunPath,
@@ -428,6 +429,7 @@ exit 0
 		workerDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				OpenLease: openLease,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: xcrunPath,
@@ -669,6 +671,7 @@ exit 0
 		workerDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				OpenLease: openLease,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: xcrunPath,
@@ -886,6 +889,7 @@ exit 0
 		workerDone := make(chan error, 1)
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
+				OpenLease: openLease,
 				HostDriver: ioshost.Driver{
 					Ops:       ios.Runner{},
 					XcrunPath: xcrunPath,

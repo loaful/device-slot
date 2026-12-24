@@ -28,6 +28,7 @@ type roomTable struct {
 		MaxMessages    int64 `json:"max_messages"`
 		MaxBytes       int64 `json:"max_bytes"`
 		MaxLifetimeSec int   `json:"max_lifetime_sec"`
+		MaxUnpairedSec int   `json:"max_unpaired_sec"`
 	} `json:"limits"`
 	Cases []roomCase `json:"cases"`
 }
@@ -79,6 +80,7 @@ func (tab roomTable) config() Config {
 		RoomMaxMessages:   tab.Limits.MaxMessages,
 		RoomMaxBytes:      tab.Limits.MaxBytes,
 		RoomMaxLifetime:   time.Duration(tab.Limits.MaxLifetimeSec) * time.Second,
+		RoomMaxUnpaired:   time.Duration(tab.Limits.MaxUnpairedSec) * time.Second,
 	}
 }
 
@@ -320,6 +322,7 @@ func TestRoomBrokerProcess(t *testing.T) {
 			"max_messages":     DefaultRoomMaxMessages,
 			"max_bytes":        DefaultRoomMaxBytes,
 			"max_lifetime_sec": int64(DefaultRoomMaxLifetime / time.Second),
+			"max_unpaired_sec": int64(DefaultRoomMaxUnpaired / time.Second),
 		},
 	})
 	fmt.Println(string(line))

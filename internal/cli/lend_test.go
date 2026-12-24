@@ -22,6 +22,7 @@ import (
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/cli"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
@@ -287,7 +288,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 			default:
 			}
 		}
-		go func() { _, _ = offer.WaitForGrant(ctx, nil) }()
+		go func() { _, _ = offer.WaitForGrantWithSignaling(ctx, nil) }()
 
 		for _, tc := range []struct {
 			name  string
@@ -362,9 +363,9 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 			default:
 			}
 		}
-		callerGrant := make(chan *lend.Grant, 1)
+		callerGrant := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			g, werr := offer.WaitForGrant(ctx, nil)
+			g, werr := offer.WaitForGrantWithSignaling(ctx, nil)
 			if werr != nil {
 				t.Errorf("WaitForGrant: %v", werr)
 				return
@@ -403,27 +404,11 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 		}()
 
 		g := <-callerGrant
-		dialer, err := lend.NewLendDataDialer(brokerURL, g.DataRouteID, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tr, err := tunnel.DialCallerTransport(ctx, g.Ticket, tunnel.CallerAuth{Route: g.DataRouteID,
-			ExpectedHostPub:    g.HostPubKey,
-			DisklessX25519Priv: sec.CallerDataPriv,
-		}, tunnel.MuxConfig{DialData: dialer})
-		if err != nil {
-			t.Fatalf("DialCallerTransport: %v", err)
-		}
-		if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-			_ = tr.Close()
-			t.Fatalf("SendCommit: %v", err)
-		}
 		revNotice := make(chan tunnel.TerminalNotice, 1)
-		rs := adbcap.NewRemoteSessionWithOptions(g.Ticket, tr, adbcap.RemoteSessionOptions{
+		rs := connectGranted(t, ctx, brokerURL, sec, g, adbcap.RemoteSessionOptions{
 			OnOwnerRevoked: func(n tunnel.TerminalNotice) { revNotice <- n },
 		})
 		defer rs.Close()
-		defer tr.Close()
 
 		// Confirm real data works over the TTY-granted lend.
 		st, err := rs.OpenService(ctx, "shell:echo from-tty-lend")
@@ -463,14 +448,14 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 		if err := json.Unmarshal(statusOut.Bytes(), &statusEnv); err != nil {
 			t.Fatalf("unmarshal lend status: %v", err)
 		}
-		if len(statusEnv.Data.Active) != 1 || statusEnv.Data.Active[0].LeaseID != g.Ticket.LeaseID || statusEnv.Data.Active[0].Fence != g.Ticket.Fence {
+		if len(statusEnv.Data.Active) != 1 || statusEnv.Data.Active[0].LeaseID != g.Grant.Ticket.LeaseID || statusEnv.Data.Active[0].Fence != g.Grant.Ticket.Fence {
 			t.Fatalf("unexpected active lends: %+v", statusEnv.Data.Active)
 		}
 
 		// Stale-generation `lend stop` (wrong fence / wrong lease) MUST fail with
 		// fence_mismatch (exit 5) and leave the live lend running!
 		for _, badArgs := range [][]string{
-			{"--json", "lend", "stop", "USB-TTY-1", "--fence", strconv.FormatUint(g.Ticket.Fence+9, 10)},
+			{"--json", "lend", "stop", "USB-TTY-1", "--fence", strconv.FormatUint(g.Grant.Ticket.Fence+9, 10)},
 			{"--json", "lend", "stop", "USB-TTY-1", "--lease", "sl-stale-gen"},
 		} {
 			var badOut bytes.Buffer
@@ -518,7 +503,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 		var stopOut bytes.Buffer
 		stopCode := cli.Execute(cli.BuildFor("device-slot"), cli.Process{
 			Argv0:   "device-slot",
-			Args:    []string{"--json", "lend", "stop", "USB-TTY-1", "--lease", g.Ticket.LeaseID, "--fence", strconv.FormatUint(g.Ticket.Fence, 10)},
+			Args:    []string{"--json", "lend", "stop", "USB-TTY-1", "--lease", g.Grant.Ticket.LeaseID, "--fence", strconv.FormatUint(g.Grant.Ticket.Fence, 10)},
 			Getenv:  func(k string) string { return envMap[k] },
 			Environ: func() []string { return nil },
 			Home:    home,
@@ -532,7 +517,7 @@ func TestLendTTYPresenterConsentMatrixAndLiveStopAndStaleGeneration(t *testing.T
 		// Caller receives owner_revoked notice, worker exits 0 cleanly.
 		select {
 		case n := <-revNotice:
-			if n.Cause != lend.CauseOwnerRevoked || n.LeaseID != g.Ticket.LeaseID || n.Fence != g.Ticket.Fence {
+			if n.Cause != tunnel.CauseOwnerRevoked || n.LeaseID != g.Grant.Ticket.LeaseID || n.Fence != g.Grant.Ticket.Fence {
 				t.Fatalf("unexpected owner_revoked notice: %+v", n)
 			}
 		case <-time.After(2 * time.Second):
@@ -641,7 +626,7 @@ func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 		}
 	}
 	offer1Ctx, offer1Cancel := context.WithCancel(ctx)
-	go func() { _, _ = offer1.WaitForGrant(offer1Ctx, nil) }()
+	go func() { _, _ = offer1.WaitForGrantWithSignaling(offer1Ctx, nil) }()
 	<-w1
 
 	code, out = runCLI(lend.PresenterFunc(func(context.Context, lend.ConsentPrompt) (lend.ConsentSelection, error) {
@@ -672,9 +657,9 @@ func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 		default:
 		}
 	}
-	grant2Ch := make(chan *lend.Grant, 1)
+	grant2Ch := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		g, werr := offer2.WaitForGrant(ctx, nil)
+		g, werr := offer2.WaitForGrantWithSignaling(ctx, nil)
 		if werr != nil {
 			t.Errorf("WaitForGrant 2: %v", werr)
 			return
@@ -692,24 +677,8 @@ func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 	}()
 
 	g2 := <-grant2Ch
-	dialer2, err := lend.NewLendDataDialer(brokerURL, g2.DataRouteID, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr2, err := tunnel.DialCallerTransport(ctx, g2.Ticket, tunnel.CallerAuth{Route: g2.DataRouteID,
-		ExpectedHostPub:    g2.HostPubKey,
-		DisklessX25519Priv: sec2.CallerDataPriv,
-	}, tunnel.MuxConfig{DialData: dialer2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tr2.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-		_ = tr2.Close()
-		t.Fatalf("SendCommit: %v", err)
-	}
-	rs2 := adbcap.NewRemoteSession(g2.Ticket, tr2)
+	rs2 := connectGranted(t, ctx, brokerURL, sec2, g2, adbcap.RemoteSessionOptions{})
 	defer rs2.Close()
-	defer tr2.Close()
 
 	// Verify local lease refused (no_free_slot, exit 5).
 	code, out = runCLI(nil, "", "--json", "lease", "--slot", "USB-EXCL-CLI", "--owner", "other-local", "--ttl", "1m")
@@ -741,8 +710,8 @@ func TestLendSameSlotExclusivityWithLocalLeaseAndExec(t *testing.T) {
 	if err := json.Unmarshal(decodeEnv(t, out).Data, &afterLease); err != nil {
 		t.Fatal(err)
 	}
-	if afterLease.Fence <= g2.Ticket.Fence {
-		t.Fatalf("local fence %d did not advance past lend fence %d", afterLease.Fence, g2.Ticket.Fence)
+	if afterLease.Fence <= g2.Grant.Ticket.Fence {
+		t.Fatalf("local fence %d did not advance past lend fence %d", afterLease.Fence, g2.Grant.Ticket.Fence)
 	}
 }
 
@@ -1406,4 +1375,16 @@ func TestLendSetupGUIEnvPortIsolationAndInvalidInputNoADB(t *testing.T) {
 	if adbCalls != 0 {
 		t.Fatalf("invalid broker invoked adb %d time(s), want 0", adbCalls)
 	}
+}
+
+// connectGranted gives the Caller's half of a granted lend its transport over
+// the relay, and its ADB session.
+func connectGranted(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, boot *lend.BootstrapResult, opts adbcap.RemoteSessionOptions) *adbcap.RemoteSession {
+	t.Helper()
+	neg, err := lend.Negotiate(ctx, lend.NegotiateParams{Boot: boot, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open})
+	if err != nil {
+		t.Fatalf("Negotiate: %v", err)
+	}
+	t.Cleanup(func() { _ = neg.Lease.Close() })
+	return adbcap.NewRemoteSession(boot.Grant.Ticket, neg.Lease, opts)
 }

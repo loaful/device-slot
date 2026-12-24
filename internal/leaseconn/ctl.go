@@ -14,6 +14,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -96,25 +97,12 @@ func (c *Conn) checkHello(raw []byte, role byte) (tunnel.PathKind, error) {
 	return path, nil
 }
 
-// ownPath is this side's own name for the route the peer says serves. Without
-// such a route here, what arrived came through the room.
-func (c *Conn) ownPath(claimed tunnel.PathKind) tunnel.PathKind {
-	if claimed != tunnel.PathRelay {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if own := c.paths[udpKind(claimed)]; own != "" {
-			return own
-		}
-	}
-	return tunnel.PathRelay
-}
-
 // allowed reports whether the lease may be carried by path at all.
 func (c *Conn) allowed(path tunnel.PathKind) bool {
-	switch c.cfg.Mode {
-	case route.RelayOnly:
+	switch c.cfg.Transport {
+	case lend.TransportRelay:
 		return path == tunnel.PathRelay
-	case route.DirectOnly:
+	case lend.TransportDirect:
 		return path == tunnel.PathDirectLAN || path == tunnel.PathDirectP2P
 	}
 	return true
@@ -160,7 +148,7 @@ func (c *Conn) commit(ctx context.Context) error {
 		return c.checkHello(b, peer)
 	}
 	if c.cfg.Caller {
-		path := c.servingPath()
+		path := c.Path()
 		if err := send(path); err != nil {
 			return err
 		}
@@ -180,10 +168,9 @@ func (c *Conn) commit(ctx context.Context) error {
 	if err := c.permitted(); err != nil {
 		return err
 	}
-	if c.cfg.OnCommit != nil {
-		if err := c.cfg.OnCommit(c.ownPath(path)); err != nil {
-			return err
-		}
+	// The Host has its own name for the route that serves: Path.
+	if err := c.reached(ctx); err != nil {
+		return err
 	}
 	return send(path)
 }
@@ -286,7 +273,7 @@ func (c *Conn) terminal(m message) {
 	if cause == "" {
 		cause = tunnel.CloseCause(m.Type)
 	}
-	n := tunnel.TerminalNotice{Op: m.Type, LeaseID: m.LeaseID, Fence: m.Fence, Cause: string(cause)}
+	n := tunnel.TerminalNotice{Op: m.Type, LeaseID: m.LeaseID, Fence: m.Fence, Cause: cause}
 	c.handlerMu.Lock()
 	first := c.notice == nil
 	if first {

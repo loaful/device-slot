@@ -19,16 +19,13 @@ import (
 type DirectFailureKind string
 
 const (
-	FailureNone                 DirectFailureKind = ""
-	FailureNoCandidates         DirectFailureKind = "no_candidates"
-	FailureSTUNUnreachable      DirectFailureKind = "stun_unreachable"
-	FailureTURNUnreachable      DirectFailureKind = "turn_unreachable"
-	FailureICETimeout           DirectFailureKind = "ice_timeout"
-	FailureICEPairAborted       DirectFailureKind = "ice_pair_aborted"
-	FailureQUICHandshakeTimeout DirectFailureKind = "quic_handshake_timeout"
-	FailureQUICFailed           DirectFailureKind = "quic_failed"
-	FailureLaneHandshakeFailed  DirectFailureKind = "lane_handshake_failed"
-	FailureUDPBlocked           DirectFailureKind = "udp_blocked"
+	FailureNone            DirectFailureKind = ""
+	FailureNoCandidates    DirectFailureKind = "no_candidates"
+	FailureSTUNUnreachable DirectFailureKind = "stun_unreachable"
+	FailureTURNUnreachable DirectFailureKind = "turn_unreachable"
+	FailureICETimeout      DirectFailureKind = "ice_timeout"
+	FailureICEPairAborted  DirectFailureKind = "ice_pair_aborted"
+	FailureUDPBlocked      DirectFailureKind = "udp_blocked"
 )
 
 // fallbackReason maps DirectFailureKind 1:1 onto the split D2 tunnel.FallbackReason enum.
@@ -44,12 +41,6 @@ func (k DirectFailureKind) fallbackReason() tunnel.FallbackReason {
 		return tunnel.FallbackICETimeout
 	case FailureICEPairAborted:
 		return tunnel.FallbackICEPairAborted
-	case FailureQUICHandshakeTimeout:
-		return tunnel.FallbackQUICHandshakeTimeout
-	case FailureQUICFailed:
-		return tunnel.FallbackQUICFailed
-	case FailureLaneHandshakeFailed:
-		return tunnel.FallbackLaneHandshakeFailed
 	case FailureUDPBlocked:
 		return tunnel.FallbackUDPBlocked
 	default:
@@ -106,14 +97,12 @@ func (c *CandidateTypeCounts) addCandidate(cand ice.Candidate) {
 
 // DirectAttemptMetrics captures zero-secret integer phase timings, candidate
 // counts, selected pair metadata, and typed failure classification for one
-// direct ICE/QUIC attempt (Slice 3 attribution seam).
+// ICE round (Slice 3 attribution seam).
 type DirectAttemptMetrics struct {
 	DirectAttemptMS   int64
 	GatherMS          int64
 	FirstRemoteWaveMS int64
 	ICESelectedMS     int64
-	QUICHandshakeMS   int64
-	LaneAuthMS        int64
 
 	Collected CandidateTypeCounts
 	Sent      CandidateTypeCounts
@@ -195,27 +184,11 @@ func (r *attemptRecorder) markICESelected(local, remote ice.Candidate) {
 	r.mu.Unlock()
 }
 
-func (r *attemptRecorder) markQUICDuration(d time.Duration) {
-	r.mu.Lock()
-	if r.m.QUICHandshakeMS == 0 {
-		r.m.QUICHandshakeMS = max(tunnel.DurationMS(d), 1)
-	}
-	r.mu.Unlock()
-}
-
-func (r *attemptRecorder) markLaneAuthDuration(d time.Duration) {
-	r.mu.Lock()
-	if r.m.LaneAuthMS == 0 {
-		r.m.LaneAuthMS = max(tunnel.DurationMS(d), 1)
-	}
-	r.mu.Unlock()
-}
-
-// setFailure records kind and returns what was recorded: a timeout or QUIC
-// failure caused by the OS refusing LAN sends is udp_blocked, not packet loss.
+// setFailure records kind and returns what was recorded: a timeout
+// caused by the OS refusing LAN sends is udp_blocked, not packet loss.
 func (r *attemptRecorder) setFailure(kind DirectFailureKind) DirectFailureKind {
 	switch kind {
-	case FailureICETimeout, FailureQUICHandshakeTimeout, FailureQUICFailed:
+	case FailureICETimeout:
 		if r.lanDenied != nil && r.lanDenied() {
 			kind = FailureUDPBlocked
 		}
@@ -297,8 +270,6 @@ func (m DirectAttemptMetrics) toPathAttribution() *tunnel.PathAttribution {
 			GatherMS:          m.GatherMS,
 			FirstRemoteWaveMS: m.FirstRemoteWaveMS,
 			ICESelectedMS:     m.ICESelectedMS,
-			QUICMS:            m.QUICHandshakeMS,
-			LaneAuthMS:        m.LaneAuthMS,
 		},
 		Candidates: tunnel.CandidateCounts{
 			Collected: m.Collected.toTunnel(),

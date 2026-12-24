@@ -2,7 +2,9 @@ package screen
 
 import (
 	"bytes"
+	"context"
 	"io"
+	"net"
 	"os"
 	"sync"
 	"testing"
@@ -29,6 +31,12 @@ func (f *FakeUpstreamForTest) SetContinuous(interval time.Duration, payloadBytes
 	f.inner.mu.Lock()
 	f.inner.continuousInterval = interval
 	f.inner.framePayloadBytes = payloadBytes
+	if inst := f.inner.lastInst; inst != nil {
+		select {
+		case inst.paceCh <- struct{}{}:
+		default:
+		}
+	}
 	f.inner.mu.Unlock()
 }
 
@@ -82,10 +90,6 @@ func (p *RemoteProxy) ActiveLaneForTest() *tunnel.ScreenLane {
 	return p.lane
 }
 
-func (p *RemoteProxy) CloseRemoteLaneForTest(end *EndMessage) {
-	closeProxyRemoteLane(p, end)
-}
-
 // InstanceCountForTest counts the scrcpy-server instances ever launched.
 func (f *FakeUpstreamForTest) InstanceCountForTest() int {
 	f.inner.mu.Lock()
@@ -118,8 +122,6 @@ func (f *BrowserFakeUpstreamForTest) InstanceCount() int {
 // BrowserTestGeometry returns the harness frame size.
 func BrowserTestGeometry() (uint32, uint32) { return browserTestWidth, browserTestHeight }
 
-// holdWriter stalls the first write containing marker for hold (a slow or
-// wedged control socket), or until the capture ends.
 // closeNotifyRWC reports when the capture closes its control socket.
 type closeNotifyRWC struct {
 	io.ReadWriteCloser
@@ -132,6 +134,8 @@ func (c *closeNotifyRWC) Close() error {
 	return c.ReadWriteCloser.Close()
 }
 
+// holdWriter stalls the first write containing marker for hold (a slow or
+// wedged control socket), or until the capture ends.
 type holdWriter struct {
 	inner  io.Writer
 	marker []byte
@@ -164,37 +168,51 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 // HoldControlWriteForTest makes the device writer of the lease's current
 // capture stall the first write containing marker for hold. held closes once
 // that write started; queued reports how many writes wait behind it.
-func HoldControlWriteForTest(hp *HostParking, marker []byte, hold time.Duration) (held <-chan struct{}, queued func() int) {
-	hp.mu.Lock()
-	sess := hp.sess
-	hp.mu.Unlock()
-	if sess == nil {
+func HoldControlWriteForTest(h *HostScreen, marker []byte, hold time.Duration) (held <-chan struct{}, queued func() int) {
+	h.mu.Lock()
+	c, ok := h.current.(androidCapture)
+	h.mu.Unlock()
+	if !ok {
 		panic("HoldControlWriteForTest: no capture")
 	}
+	sess := c.Session
 	cw := sess.ctrlWriter
 	closed := make(chan struct{})
 	sess.mu.Lock()
 	sess.controlStream = &closeNotifyRWC{ReadWriteCloser: sess.controlStream, closed: closed}
 	sess.mu.Unlock()
-	h := &holdWriter{marker: marker, hold: hold, ended: sess.Done(), closed: closed, heldCh: make(chan struct{})}
+	hw := &holdWriter{marker: marker, hold: hold, ended: sess.Done(), closed: closed, heldCh: make(chan struct{})}
 	cw.mu.Lock()
-	h.inner = cw.w
-	cw.w = h
+	hw.inner = cw.w
+	cw.w = hw
 	cw.mu.Unlock()
-	return h.heldCh, func() int {
+	return hw.heldCh, func() int {
 		cw.mu.Lock()
 		defer cw.mu.Unlock()
 		return len(cw.queue)
 	}
 }
 
-// SetBeforeResumeForTest runs fn after a replacement lane opened (its Hello
-// read and its readers started) and before the proxy publishes it.
 // SetBeforeShotWriteForTest runs fn after a shot was admitted, before its
 // request is written to the lane.
 func (p *RemoteProxy) SetBeforeShotWriteForTest(fn func()) { p.beforeShotWrite.Store(&fn) }
 
-func (p *RemoteProxy) SetBeforeResumeForTest(fn func()) { p.beforeResume.Store(&fn) }
+// HoldLaunchForTest makes the device start no scrcpy-server until release is
+// called.
+func (f *FakeUpstreamForTest) HoldLaunchForTest() (release func()) {
+	gate := make(chan struct{})
+	f.inner.mu.Lock()
+	f.inner.launchGate = gate
+	f.inner.mu.Unlock()
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+// RunningForTest reports whether a capture runs.
+func (h *HostScreen) RunningForTest() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.current != nil
+}
 
 // CrashScrcpyForTest ends the running scrcpy-server the way a device-side
 // encoder failure does: it logs line, its process dies, and both its sockets
@@ -217,4 +235,107 @@ func (f *FakeUpstreamForTest) CrashScrcpyForTest(t *testing.T, line string) {
 		time.Sleep(50 * time.Millisecond) // the log line precedes the socket EOF
 	}
 	inst.stop()
+}
+
+// PipeLinkForTest is a tunnel.ScreenLink in memory: what OpenGroup writes
+// blocks until the group that AcceptGroup returns is read.
+type PipeLinkForTest struct {
+	mu     sync.Mutex
+	path   tunnel.PathKind
+	rtt    time.Duration
+	fell   func()
+	busy   int
+	groups chan tunnel.Group
+}
+
+func (l *PipeLinkForTest) OpenGroup(ctx context.Context) (tunnel.Group, error) {
+	w, r := net.Pipe()
+	select {
+	case l.groups <- pipeGroup{r}:
+		return pipeGroup{w}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (l *PipeLinkForTest) AcceptGroup(ctx context.Context) (tunnel.Group, error) {
+	select {
+	case g := <-l.groups:
+		return g, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (l *PipeLinkForTest) Path() tunnel.PathKind {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.path
+}
+
+func (l *PipeLinkForTest) SetPath(p tunnel.PathKind) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.path = p
+}
+
+func (l *PipeLinkForTest) RTT() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rtt
+}
+
+func (l *PipeLinkForTest) SetRTT(d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rtt = d
+}
+
+func (l *PipeLinkForTest) HoldPicture(fell func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.fell = fell
+}
+
+// Holds reports whether the picture asked for a hold.
+func (l *PipeLinkForTest) Holds() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fell != nil
+}
+
+// Fall ends the picture's hold.
+func (l *PipeLinkForTest) Fall() {
+	l.mu.Lock()
+	fell := l.fell
+	l.mu.Unlock()
+	fell()
+}
+
+func (l *PipeLinkForTest) Busy() func() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.busy++
+	return sync.OnceFunc(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.busy--
+	})
+}
+
+type pipeGroup struct{ net.Conn }
+
+func (g pipeGroup) Finish() error { return g.Close() }
+func (g pipeGroup) Cancel()       { _ = g.Close() }
+
+type pipeStream struct{ net.Conn }
+
+func (s pipeStream) CloseWrite() error { return s.Close() }
+
+// NewPipeLaneForTest returns a Host's lane in memory, the Caller's end of its
+// control stream and its link.
+func NewPipeLaneForTest(path tunnel.PathKind) (*tunnel.ScreenLane, net.Conn, *PipeLinkForTest) {
+	host, caller := net.Pipe()
+	link := &PipeLinkForTest{path: path, groups: make(chan tunnel.Group, 64)}
+	return &tunnel.ScreenLane{Control: pipeStream{host}, Link: link, Rights: string(RightsInteract)}, caller, link
 }

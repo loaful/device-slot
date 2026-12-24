@@ -1,37 +1,89 @@
 package tunnel
 
-import "context"
+import (
+	"context"
+	"io"
+	"time"
 
-// LeaseLink is what a capability driver holds for one lease: the stream
-// transport plus the ctl-lane services (terminal RPCs, screen lanes, close
-// report). A *Session is a LeaseLink bound to exactly one carrier; the
-// lease-scoped coordinator in internal/session is a LeaseLink whose carrier
-// may be replaced (v0.9.0 spec §6, §11) while Done stays open until the
-// logical session ends.
+	"github.com/loaful/device-slot/internal/route"
+)
+
+// What the control stream of a lease says: why one side ends the lease, that
+// the other has heard it, how a side found its first route, and how far a
+// simulator's boot is.
+const (
+	CtlTypeOwnerRevoked   = "owner_revoked"
+	CtlTypeCallerReleased = "caller_released"
+	CtlTypeTerminalAck    = "terminal_ack"
+	CtlTypeAttribution    = "attribution"
+	CtlTypeBootPhase      = "boot_phase"
+)
+
+// The phases of a simulator's boot.
+const (
+	BootPhaseStarting  = "starting"
+	BootPhaseBooting   = "booting"
+	BootPhaseMigration = "migration"
+	BootPhaseReady     = "ready"
+	BootPhaseFailed    = "failed"
+)
+
+// ValidBootPhase reports whether p is one of the phases above.
+func ValidBootPhase(p string) bool {
+	switch p {
+	case BootPhaseStarting, BootPhaseBooting, BootPhaseMigration, BootPhaseReady, BootPhaseFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultCtlTerminalGrace is how long the control stream outlives the access
+// to the device, to say why it ended.
+const DefaultCtlTerminalGrace = 5 * time.Second
+
+// TerminalNotice is an authenticated owner_revoked or caller_released message.
+type TerminalNotice struct {
+	Op      string
+	LeaseID string
+	Fence   uint64
+	Cause   CloseCause
+}
+
+// Stream is one bidirectional byte stream with an idempotent half-close.
+type Stream interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+	SetDeadline(time.Time) error
+}
+
+// StreamTransport carries the streams of a lease. A stream lives until one
+// side ends it or the lease ends, whatever its packets travel over.
+type StreamTransport interface {
+	// OpenStream opens a stream of class: route.Interactive for control,
+	// input, shells and short calls, route.Bulk for transfers.
+	OpenStream(ctx context.Context, class route.Class) (Stream, error)
+	AcceptStream(ctx context.Context) (Stream, error)
+	Close() error
+	Done() <-chan struct{}
+}
+
+// LeaseLink is what a capability driver holds for one lease.
 type LeaseLink interface {
 	StreamTransport
+	ScreenLink
 
-	// Path is the committed path of the carrier currently serving.
-	Path() PathKind
-	// Committed reports the active carrier's committed (path, epoch).
-	Committed() (PathKind, uint64, bool)
-	// ScreenMux is the carrier-native screen stream mux, nil on relay.
-	ScreenMux() ScreenStreamMux
-	// OpenCtlScreenConn opens the relay screen record conn of open
-	// generation gen on the active carrier's ctl lane.
-	OpenCtlScreenConn(gen uint32) (ScreenConn, error)
-	// CloseDataLane aborts every data stream of the active carrier.
+	// CloseDataLane ends every stream and group. The control stream stays, to
+	// say why.
 	CloseDataLane() error
 
-	SetHandlers(onTerminal func(TerminalNotice), onCommit func(PathKind, uint64) error, onProgress func(ClosePhase, uint64), onDataLaneClosed func())
-	SetTerminalSyncHook(fn func(TerminalNotice))
-	SetScreenStats(fn func() (sessions, txB, rxB, txF, rxF uint64, budgetHit bool))
+	OnTerminal(func(TerminalNotice))
+	SetTerminalSyncHook(func(TerminalNotice))
 	TerminalNotice() (TerminalNotice, bool)
 	SendTerminal(ctx context.Context, op string, cause CloseCause) error
 
+	SetScreenStats(fn func() ScreenStats)
 	RecordCause(cause CloseCause, phase ClosePhase)
 	CloseReport() CloseReport
 	LocalAttribution() *PathAttribution
 }
-
-var _ LeaseLink = (*Session)(nil)

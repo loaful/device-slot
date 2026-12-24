@@ -1,7 +1,8 @@
 // ChannelLedger: singleton SQLite-backed Durable Object that serves the
 // broker's status endpoints (/healthz, /v1/status) and enforces broker-wide
-// pending, active, and rate quotas across DataChannel objects for /v1/data
-// and /v1/lend and LeaseRoom objects for /v1/room.
+// quotas across the DataChannel objects of /v1/lend (pending, active, rate)
+// and the LeaseRoom objects of /v1/room (occupied rooms). The two never share
+// a quota: a row's key names its space, `/lend/` or `/room/`.
 
 import { DurableObject } from "cloudflare:workers";
 import { Env, Limits, limitsFrom, normalizePrefix } from "./config";
@@ -19,9 +20,8 @@ export class ChannelLedger extends DurableObject<Env> {
     this.limits = limitsFrom(env);
     this.prefix = normalizePrefix(env.PATH_PREFIX);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
-    // Data-channel and lend-channel accounting across per-channel DataChannel
-    // objects. Rows expire on their own so a channel object that dies without
-    // releasing cannot leak capacity.
+    // One row per lend rendezvous or occupied room. Rows expire on their own,
+    // so an object that dies without releasing cannot leak capacity.
     this.sql.exec(
       `CREATE TABLE IF NOT EXISTS channels (
          key TEXT PRIMARY KEY, gen INTEGER NOT NULL, active INTEGER NOT NULL, expires_ms INTEGER NOT NULL)`,
@@ -70,20 +70,16 @@ export class ChannelLedger extends DurableObject<Env> {
     return new ObjWriter()
       .str("broker_id", this.brokerID)
       .str("path_prefix", this.prefix)
-      .num("active_channels", this.activeChannels())
-      .num("active_lend_channels", this.activeLendChannels())
+      .num("active_channels", this.count("/room/", 1))
+      .num("active_lend_channels", this.count("/lend/", 1))
       .done();
   }
 
-  private isLendKey(key: string): boolean {
-    return key.startsWith("/lend/");
-  }
-
-  private channelCount(active: 0 | 1, scope: "data" | "lend", exceptKey = ""): number {
-    const filter = scope === "lend" ? "key LIKE '/lend/%'" : "key NOT LIKE '/lend/%'";
+  private count(space: "/room/" | "/lend/", active: 0 | 1, exceptKey = ""): number {
     return this.sql
       .exec<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM channels WHERE active = ? AND expires_ms > ? AND key != ? AND ${filter}`,
+        `SELECT COUNT(*) AS n FROM channels WHERE key LIKE ? AND active = ? AND expires_ms > ? AND key != ?`,
+        `${space}%`,
         active,
         Date.now(),
         exceptKey,
@@ -91,24 +87,11 @@ export class ChannelLedger extends DurableObject<Env> {
       .one().n;
   }
 
-  private activeChannels(): number {
-    return this.channelCount(1, "data");
-  }
-
-  private activeLendChannels(): number {
-    return this.channelCount(1, "lend");
-  }
-
-  // ---- channel accounting (RPC from the Worker and DataChannel) ----
-
-  /** Pre-upgrade admission for `/v1/data`: false once MAX_ACTIVE_CHANNELS are spliced. */
-  admitData(): boolean {
-    return this.activeChannels() < this.limits.maxActiveChannels;
-  }
+  // ---- channel accounting (RPC from the Worker, DataChannel, and LeaseRoom) ----
 
   /**
-   * Pre-upgrade admission for `/v1/lend`: enforces the per-minute lend rate cap
-   * and lend's own active/pending quotas without borrowing from `/v1/data`.
+   * Pre-upgrade admission for `/v1/lend`: enforces the per-minute rate cap and
+   * the active/pending quotas.
    */
   admitLend(role: "caller" | "host"): { ok: true } | { ok: false; error: string } {
     const now = Date.now();
@@ -128,31 +111,24 @@ export class ChannelLedger extends DurableObject<Env> {
         this.sql.exec(`UPDATE lend_rate SET count = count + 1 WHERE id = 1`);
       }
     }
-    if (this.channelCount(1, "lend") >= this.limits.lendMaxActive) {
+    if (this.count("/lend/", 1) >= this.limits.lendMaxActive) {
       return { ok: false, error: "broker active lend channel limit reached" };
     }
-    if (role === "caller" && this.channelCount(0, "lend") >= this.limits.lendMaxPending) {
+    if (role === "caller" && this.count("/lend/", 0) >= this.limits.lendMaxPending) {
       return { ok: false, error: "broker pending lend rendezvous limit reached" };
     }
     return { ok: true };
   }
 
-  // Every reservation row names the DataChannel pairing attempt (`gen`,
-  // strictly increasing per key) that holds it, so a late call from an ended
-  // attempt is a no-op.
+  // Every row names the pairing attempt or stay (`gen`, strictly increasing
+  // per key) that holds it, so a late call from an ended one is a no-op.
 
-  /**
-   * A first peer is waiting for its partner. Enforces the key's own namespace
-   * pending cap (`MAX_PENDING_RENDEZVOUS` for `/v1/data`, `LEND_MAX_PENDING`
-   * for `/v1/lend`) so `/v1/lend` never shrinks `/v1/data`'s quota.
-   */
+  /** A `/v1/lend` waiter takes a pending slot (LEND_MAX_PENDING). */
   reserveChannel(key: string, gen: number, expiresMs: number): boolean {
     this.sql.exec(`DELETE FROM channels WHERE expires_ms <= ?`, Date.now());
     const held = this.sql.exec<{ gen: number }>(`SELECT gen FROM channels WHERE key = ?`, key).toArray()[0];
     if (held && held.gen >= gen) return false;
-    const scope = this.isLendKey(key) ? "lend" : "data";
-    const cap = scope === "lend" ? this.limits.lendMaxPending : this.limits.maxPendingRendezvous;
-    if (this.channelCount(0, scope, key) >= cap) return false;
+    if (this.count("/lend/", 0, key) >= this.limits.lendMaxPending) return false;
     // A newer attempt replaces whatever an ended one left behind.
     this.sql.exec(
       `INSERT INTO channels (key, gen, active, expires_ms) VALUES (?, ?, 0, ?)
@@ -164,18 +140,13 @@ export class ChannelLedger extends DurableObject<Env> {
     return true;
   }
 
-  /**
-   * Both peers are present: turns attempt `gen`'s pending reservation into an
-   * active one under the key's own namespace active cap.
-   */
+  /** Both peers are present: attempt `gen`'s pending slot becomes an active one (LEND_MAX_ACTIVE). */
   activateChannel(key: string, gen: number, expiresMs: number): boolean {
     const held = this.sql
       .exec(`SELECT 1 FROM channels WHERE key = ? AND gen = ? AND active = 0 AND expires_ms > ?`, key, gen, Date.now())
       .toArray().length;
     if (held === 0) return false;
-    const scope = this.isLendKey(key) ? "lend" : "data";
-    const cap = scope === "lend" ? this.limits.lendMaxActive : this.limits.maxActiveChannels;
-    if (this.channelCount(1, scope, key) >= cap) {
+    if (this.count("/lend/", 1, key) >= this.limits.lendMaxActive) {
       this.releaseChannel(key, gen);
       return false;
     }
@@ -184,31 +155,14 @@ export class ChannelLedger extends DurableObject<Env> {
   }
 
   /**
-   * Extends attempt `gen`'s active reservation. False when it lapsed or is
-   * gone: a lapsed slot may have been granted to another pair, so it is
-   * never re-created here.
-   */
-  renewChannel(key: string, gen: number, expiresMs: number): boolean {
-    return (
-      this.sql.exec(
-        `UPDATE channels SET expires_ms = ? WHERE key = ? AND gen = ? AND active = 1 AND expires_ms > ?`,
-        expiresMs,
-        key,
-        gen,
-        Date.now(),
-      ).rowsWritten > 0
-    );
-  }
-
-  /**
-   * Counts an occupied lease room as one active `/v1/data` channel, and
-   * returns the generation of this stay, or null at MAX_ACTIVE_CHANNELS. The
-   * room deletes its own storage whenever it empties, so the ledger numbers
-   * the stays: a late release of an ended stay never names the next one.
+   * Counts an occupied lease room as one active channel, and returns the
+   * generation of this stay, or null at MAX_ACTIVE_CHANNELS. The room deletes
+   * its own storage whenever it empties, so the ledger numbers the stays: a
+   * late release of an ended stay never names the next one.
    */
   openRoom(key: string, expiresMs: number): number | null {
     this.sql.exec(`DELETE FROM channels WHERE expires_ms <= ?`, Date.now());
-    if (this.channelCount(1, "data", key) >= this.limits.maxActiveChannels) return null;
+    if (this.count("/room/", 1, key) >= this.limits.maxActiveChannels) return null;
     const { gen } = this.sql
       .exec<{ gen: number }>(
         `INSERT INTO meta (k, v) VALUES ('room_gen', '1')

@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -80,11 +82,12 @@ var lanes = [route.Classes]string{
 	route.Bulk:        relayproto.RoomLaneBulk,
 }
 
-// Dial serves route.Config.Dial: it opens the socket of c as dial n of sel,
-// hands every packet that arrives on it to deliver, and returns the function
-// that abandons the dial.
-func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) (cancel func()) {
+// Dial serves route.Config.Dial: it opens the socket of c as dial n of sel
+// and hands every packet that arrives on it to deliver.
+func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing {
 	ctx, cancel := context.WithTimeout(context.Background(), dialBound)
+	var asked atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { asked.Store(true) }})
 	go func() {
 		defer cancel()
 		ws, resp, err := websocket.Dial(ctx, r.endpoint+"&lane="+lanes[c], &websocket.DialOptions{
@@ -107,7 +110,7 @@ func (r *Room) Dial(sel *route.Selector, c route.Class, n uint64, deliver func(r
 		go sel.RunRoom(c, s)
 		s.read(sel, c, deliver)
 	}()
-	return cancel
+	return route.Dialing{Cancel: cancel, Asked: asked.Load}
 }
 
 // socket is one open room socket.

@@ -288,3 +288,23 @@ func TestClaimOfferReWaitsAfterABogusClaim(t *testing.T) {
 		t.Fatalf("re-waited offer got %v %v %v", typ, raw, err)
 	}
 }
+
+// A caller knows that its socket is open before the broker has registered it.
+// A host that comes in between joins it, and is not told that somebody else
+// has the route.
+func TestLendHostJoinsACallerThatIsJustBeingSeated(t *testing.T) {
+	_, wsBase, srv := startLendBroker(t, Config{BrokerID: "brk-lend-seat"})
+	srv.beforeLendSeat = func() { time.Sleep(100 * time.Millisecond) }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r0 := lendTestRID(0xc6)
+	caller := mustDialLend(t, ctx, wsBase, fmt.Sprintf("id=%s&role=caller&exp=%d", r0, time.Now().Add(time.Minute).Unix()))
+	host := mustDialLend(t, ctx, wsBase, "id="+r0+"&role=host")
+	refusedLend(t, ctx, wsBase, "id="+r0+"&role=host", http.StatusConflict)
+	if err := host.Write(ctx, websocket.MessageBinary, []byte{7}); err != nil {
+		t.Fatal(err)
+	}
+	if _, raw, err := caller.Read(ctx); err != nil || string(raw) != "\x07" {
+		t.Fatalf("caller got %v %v", raw, err)
+	}
+}

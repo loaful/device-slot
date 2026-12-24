@@ -22,6 +22,9 @@ const (
 	// DefaultRoomMaxLifetime bounds one stay. It outlasts the longest lease
 	// (2 h), so only a room its lease forgot ever meets it.
 	DefaultRoomMaxLifetime = 4 * time.Hour
+	// DefaultRoomMaxUnpaired bounds a stay that only one role ever joined:
+	// anybody can invent a room, and each one takes a place from the leases.
+	DefaultRoomMaxUnpaired = time.Minute
 	// DefaultRoomMaxMessages and DefaultRoomMaxBytes bound one stay in both
 	// directions and all lanes. A two-hour relay lease with picture and input
 	// is about 504,000 messages (70 a second).
@@ -31,6 +34,9 @@ const (
 	// defaultRoomWriteBound is how long a peer may leave one message untaken
 	// before its socket counts as dead. Until then it holds back the sender.
 	defaultRoomWriteBound = 30 * time.Second
+	// replacedWriteBound is the same once a newer socket has the seat: the old
+	// one is most likely dead, and what follows is for the new one.
+	replacedWriteBound = 50 * time.Millisecond
 )
 
 // roomAt is one place in a room.
@@ -46,14 +52,19 @@ func (a roomAt) peer() roomAt {
 // room is one stay: it begins with the first join and ends when the last
 // seat empties or a limit is reached. The next join begins another.
 type room struct {
-	name     string
-	lifetime *time.Timer
+	name  string
+	began time.Time
+	// limit ends the stay: at its lifetime, or earlier while only one role
+	// has joined.
+	limit *time.Timer
 	// refs counts joins in flight and taken seats; guarded by Server.mu.
 	// The room leaves Server.rooms when it reaches zero.
 	refs int
 
 	mu       sync.Mutex
 	over     bool
+	first    string // the role that began the stay
+	paired   bool   // both roles have been in it
 	seats    map[roomAt]*roomSeat
 	messages int64
 	bytes    int64
@@ -66,6 +77,9 @@ type roomSeat struct {
 	ws     *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
+	// writes ends before ctx when the seat goes to a newer socket.
+	writes    context.Context
+	endWrites context.CancelFunc
 	// sending admits one sender at a time, so a replaced sender's last
 	// message never lands behind its successor's first.
 	sending sync.Mutex
@@ -197,6 +211,7 @@ func (s *Server) joinRoom(w http.ResponseWriter, r *http.Request, j roomJoin) *r
 		ws.SetReadLimit(-1) // runRoomSeat bounds each message itself
 		ctx, cancel := context.WithCancel(r.Context())
 		m := &roomSeat{room: rm, at: j.at, ws: ws, ctx: ctx, cancel: cancel}
+		m.writes, m.endWrites = context.WithCancel(ctx)
 		if !s.trackConn(ws, cancel) {
 			rm.mu.Unlock()
 			s.leaveRoom(rm)
@@ -204,10 +219,12 @@ func (s *Server) joinRoom(w http.ResponseWriter, r *http.Request, j roomJoin) *r
 			_ = ws.CloseNow()
 			return nil
 		}
+		s.countRoleLocked(rm, j.at.role)
 		old := rm.seats[j.at]
 		rm.seats[j.at] = m
 		if old != nil {
 			old.closeLocked(relayproto.RoomCloseReplaced, "replaced by a newer join")
+			time.AfterFunc(replacedWriteBound, old.endWrites)
 		}
 		rm.mu.Unlock()
 		if old != nil {
@@ -229,8 +246,8 @@ func (s *Server) enterRoom(name string) *room {
 			s.activeSplic.Add(-1)
 			return nil
 		}
-		rm = &room{name: name, seats: map[roomAt]*roomSeat{}}
-		rm.lifetime = time.AfterFunc(s.cfg.RoomMaxLifetime, func() { s.endRoom(rm, "room lifetime reached") })
+		rm = &room{name: name, began: time.Now(), seats: map[roomAt]*roomSeat{}}
+		rm.limit = time.AfterFunc(min(s.cfg.RoomMaxUnpaired, s.cfg.RoomMaxLifetime), func() { s.roomLimit(rm) })
 		s.rooms[name] = rm
 	}
 	rm.refs++
@@ -253,8 +270,35 @@ func (s *Server) forgetRoomLocked(rm *room) {
 		return
 	}
 	delete(s.rooms, rm.name)
-	rm.lifetime.Stop()
+	rm.limit.Stop()
 	s.activeSplic.Add(-1)
+}
+
+// countRoleLocked notes who joined; the second role gives the stay its full
+// lifetime. rm.mu is held.
+func (s *Server) countRoleLocked(rm *room, role string) {
+	if rm.first == "" {
+		rm.first = role
+	}
+	if rm.paired || role == rm.first {
+		return
+	}
+	rm.paired = true
+	rm.limit.Reset(time.Until(rm.began.Add(s.cfg.RoomMaxLifetime)))
+}
+
+// roomLimit runs when rm's timer does. The second role may have joined just
+// then: its stay goes on, and the timer runs again.
+func (s *Server) roomLimit(rm *room) {
+	rm.mu.Lock()
+	paired := rm.paired
+	rm.mu.Unlock()
+	switch left := time.Until(rm.began.Add(s.cfg.RoomMaxLifetime)); {
+	case left <= 0:
+		s.endRoom(rm, "room lifetime reached")
+	case !paired:
+		s.endRoom(rm, "peer did not join in time")
+	}
 }
 
 // endRoom ends the stay at a limit: every socket is closed and the next join
@@ -336,7 +380,20 @@ func (s *Server) runRoomSeat(m *roomSeat) {
 		if !seated {
 			return
 		}
-		if peer != nil {
+		if peer != nil && !s.partitioned.Load() {
+			if o := s.cfg.Observer; o != nil {
+				dir := "c2h"
+				if m.at.role == relayproto.RoleHost {
+					dir = "h2c"
+				}
+				out, drop := o.OnDataFrame("room", m.at.lane, dir, raw)
+				if drop {
+					continue
+				}
+				if out != nil {
+					raw = out
+				}
+			}
 			peer.deliver(m, raw, s.roomWriteBound)
 		}
 	}
@@ -373,7 +430,7 @@ func (m *roomSeat) deliver(from *roomSeat, raw []byte, bound time.Duration) {
 	if !seated {
 		return
 	}
-	ctx, cancel := context.WithTimeout(m.ctx, bound)
+	ctx, cancel := context.WithTimeout(m.writes, bound)
 	defer cancel()
 	if err := m.ws.Write(ctx, websocket.MessageBinary, raw); err != nil {
 		m.cancel() // its own reader gives up the seat

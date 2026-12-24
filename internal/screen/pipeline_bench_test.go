@@ -20,8 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/loaful/device-slot/internal/broker"
-	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/wda"
@@ -181,26 +179,10 @@ func (l *hostTouchLog) waitFor(t *testing.T, t0 time.Time, timeout time.Duration
 	}
 }
 
-// startDelayedRelayPair starts a click-to-lend relay screen pair whose every
-// WebSocket frame is delayed by oneWay in each direction (RTT = 2*oneWay).
+// startDelayedRelayPair is a pair on the relay with oneWay between its sides.
 func startDelayedRelayPair(t *testing.T, oneWay time.Duration, up *screen.FakeUpstreamForTest) *testScreenPair {
 	t.Helper()
-	bs, err := broker.NewServer(broker.Config{PathPrefix: "/slot"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(bs.Handler())
-	t.Cleanup(func() {
-		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = bs.Close(cctx)
-		cc()
-		ts.CloseClientConnections()
-		ts.Close()
-	})
-	relay := startCountingWSRelay(t, ts.URL+"/slot", oneWay, 0)
-	return startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, func(_ tunnel.DataChannelDialer) tunnel.DataChannelDialer {
-		return relay.dialer("pipeline-route-01")
-	})
+	return startScreenPair(t, pairOpts{routes: relayOnly, rights: tunnel.LendRightsDebug, up: up, relayDelay: oneWay})
 }
 
 type gestureResult struct {
@@ -339,7 +321,7 @@ func TestRemoteProxyWireIDsMonotonicUnderConcurrentTraffic(t *testing.T) {
 
 	up := screen.StartFakeUpstreamForTest(t, "USB-PIPE-MONO")
 	up.SetContinuous(20*time.Millisecond, 2000)
-	pair := startScreenLendPair(t, lend.RightsDebug, lend.TransportRelay, up, 0, 0, tunnel.ScreenOpenRequest{}, nil)
+	pair := startScreenPair(t, pairOpts{routes: relayOnly, rights: tunnel.LendRightsDebug, up: up})
 	sock := pair.proxy.SocketPath()
 
 	watch, err := screen.Dial(ctx, sock)
@@ -763,7 +745,7 @@ func BenchmarkMJPEGIngestFrame(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			sess.IngestFrame(wda.JPEGFrame{Data: frames[i&1], Width: 160, Height: 120})
-			ev, ok := sub.TryPopEvent()
+			ev, ok := sub.NextEvent(b.Context())
 			if !ok || ev.Video == nil {
 				b.Fatalf("expected popped video event at iter %d", i)
 			}
@@ -798,7 +780,7 @@ func BenchmarkMJPEGIngestFrame(b *testing.B) {
 
 // BenchmarkMJPEGLaneVideoPipeline measures the full production host MJPEG hot
 // path in lockstep: wda.Client.StreamMJPEG (no-Content-Length multipart) ->
-// MJPEGSession -> ServeMJPEGOverLane -> ReadRawRecord.
+// MJPEGSession -> HostScreen -> ReadRawRecord of the picture's group.
 func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 	for _, tc := range []struct {
 		name      string
@@ -893,32 +875,11 @@ func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 			}
 			defer sess.Close()
 
-			laneCtx, laneCancel := context.WithCancel(context.Background())
-			lane, cv, ci := newPipeScreenLane(tunnel.PathDirectLAN, 1)
-			laneDone := make(chan struct{})
-			go func() {
-				defer close(laneDone)
-				screen.ServeMJPEGOverLane(laneCtx, sess, lane, nil)
-			}()
-
-			recH, err := screen.ReadRawRecord(cv)
-			if err != nil {
-				b.Fatal(err)
-			}
-			hello, err := screen.DecodeHelloRecord(recH.Body)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if err := screen.WriteJSONRecord(ci, screen.RecordControl, screen.ControlMessage{
-				Op: "stream", StreamGen: hello.StreamGen,
-			}); err != nil {
-				b.Fatal(err)
-			}
+			lc := serveMJPEGLane(b, screen.NewMJPEGHostScreen(sess), tunnel.PathDirectLAN)
+			lc.stream()
 			// Warm up 1 frame so TCP/WDA reader and subscriber are settled.
 			triggerCh <- 0
-			if _, err := screen.ReadRawRecord(cv); err != nil {
-				b.Fatal(err)
-			}
+			lc.group()
 
 			var seqCount atomic.Uint64
 			b.ReportAllocs()
@@ -927,10 +888,7 @@ func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				idx := (i + 1) & 1
 				triggerCh <- idx
-				rec, rerr := screen.ReadRawRecord(cv)
-				if rerr != nil {
-					b.Fatal(rerr)
-				}
+				_, rec := lc.group()
 				if rec.Type != screen.RecordVideo || len(rec.Body) != 25+len(frames[idx]) {
 					b.Fatalf("unexpected record type=%v len=%d want %d", rec.Type, len(rec.Body), 25+len(frames[idx]))
 				}
@@ -939,10 +897,7 @@ func BenchmarkMJPEGLaneVideoPipeline(b *testing.B) {
 			}
 			b.StopTimer()
 			close(stopSrv)
-			_ = cv.Close()
-			_ = ci.Close()
-			laneCancel()
-			<-laneDone
+			lc.end()
 			_ = cl.Close(false, "")
 			_ = sess.Close()
 			<-srvDone

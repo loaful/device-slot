@@ -215,8 +215,49 @@ describe("hibernation and lost sockets", () => {
   });
 });
 
+describe("a stay only one role ever joined", () => {
+  const UNPAIRED = [1008, "peer did not join in time"];
+
+  it("ends after an eviction too, and leaves nothing behind", async () => {
+    const k = await newRoomKeys();
+    const seats = [await open(k, "host"), await open(k, "host", "bulk")];
+    await evictDurableObject(roomStub(k), { webSockets: "hibernate" });
+    // The object's own alarm wakes it.
+    for (const p of seats) {
+      await p.waitClosed(table.limits.max_unpaired_sec * 1000 + 3000);
+      expect([p.closeCode, p.closeReason]).toEqual(UNPAIRED);
+    }
+    await eventually(async () => (await ledgerRows()).length === 0);
+    expect(await roomState(k)).toEqual({ stored: [], alarm: null, attachments: "[]" });
+  });
+
+  it("does not start its time over when the role joins again", async () => {
+    const k = await newRoomKeys();
+    const began = Date.now();
+    await open(k, "caller");
+    await new Promise((r) => setTimeout(r, 1500));
+    const again = await open(k, "caller");
+    await again.waitClosed(table.limits.max_unpaired_sec * 1000);
+    expect([again.closeCode, again.closeReason]).toEqual(UNPAIRED);
+    expect(Date.now() - began).toBeLessThan(table.limits.max_unpaired_sec * 1000 + 1400);
+  });
+
+  it("is not a stay whose other role left, also after an eviction", async () => {
+    const k = await newRoomKeys();
+    const began = Date.now();
+    const caller = await open(k, "caller");
+    const host = await open(k, "host", "bulk");
+    host.close();
+    await host.waitClosed();
+    await evictDurableObject(roomStub(k), { webSockets: "hibernate" });
+    await caller.waitClosed(table.limits.max_lifetime_sec * 1000 + 3000);
+    expect([caller.closeCode, caller.closeReason]).toEqual([1008, "room lifetime reached"]);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(table.limits.max_lifetime_sec * 1000 - 100);
+  }, 15_000);
+});
+
 describe("configured limits", () => {
   it("default to the Go broker's", () => {
-    expect(roomLimitsFrom({} as Env)).toEqual({ maxLifetimeMs: 4 * 3600_000, maxMessages: 1_500_000, maxBytes: 4 * 1024 ** 3 });
+    expect(roomLimitsFrom({} as Env)).toEqual({ maxLifetimeMs: 4 * 3600_000, maxUnpairedMs: 60_000, maxMessages: 1_500_000, maxBytes: 4 * 1024 ** 3 });
   });
 });

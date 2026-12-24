@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -44,12 +45,12 @@ func directProviderFor(env *registry.Env) lend.DirectProvider {
 }
 
 const (
-	defaultBorrowDialTimeout   = tunnel.DefaultRelayDialTimeout
+	defaultBorrowDialTimeout   = lend.DefaultRelayDialTimeout
 	defaultBorrowReleaseBudget = 1 * time.Second
 	maxBorrowReleaseBudget     = 4 * time.Second
 	// borrowLeaseReleaseBound is how long `borrow release` waits for the
 	// holding process to finish the teardown it runs before it replies.
-	borrowLeaseReleaseBound      = borrowControlDialTimeout + governorStopBound + maxBorrowReleaseBudget
+	borrowLeaseReleaseBound      = borrowControlDialTimeout + maxBorrowReleaseBudget
 	borrowControlDialTimeout     = 5 * time.Second
 	defaultIOSScreenInitialHello = 90 * time.Second
 	// Aligned above the serial Provider cold-start ceiling:
@@ -61,7 +62,7 @@ const (
 // borrowReleaseBudget bounds the wait for the Host's release ack on a path
 // of round trip rtt. One lost segment costs a retransmission of a few round
 // trips; a release that never arrives holds the device for the Host's whole
-// recovery grace. A link without a round trip (0) is reconnecting or not yet
+// grace. A link without a round trip (0) is reconnecting or not yet
 // measured and gets the whole bound. An acknowledged release returns at once
 // whatever the budget.
 func borrowReleaseBudget(rtt time.Duration) time.Duration {
@@ -634,7 +635,7 @@ type borrowEndedEvent struct {
 	Cause            string              `json:"cause"`
 	CloseReport      *tunnel.CloseReport `json:"close_report,omitempty"`
 	ReleaseConfirmed *bool               `json:"release_confirmed,omitempty"`
-	// Governor counts the lease's governed switches and refusals.
+	// Governor counts the lease's chosen changes of the route.
 	Governor *borrowGovernorSummary `json:"governor,omitempty"`
 }
 
@@ -1008,10 +1009,8 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 	}
 
 	var (
-		sec        *lend.CallerSecret
-		bootRes    *lend.BootstrapResult
-		grant      *lend.Grant
-		dataDialer tunnel.DataChannelDialer
+		sec     *lend.CallerSecret
+		bootRes *lend.BootstrapResult
 	)
 	// Keep CallerSecret (Csk, I, Xc) strictly in process memory.
 	sec, err = lend.NewCallerSecret(canonBroker, offerTTL, env.Now())
@@ -1117,18 +1116,12 @@ func runBorrow(env *registry.Env, in registry.Input) (_ registry.Result, runErr 
 		return registry.Result{}, err
 	}
 	defer bootRes.Signaling.Close()
-	grant = bootRes.Grant
-	dataDialer, err = lend.NewLendDataDialer(canonBroker, grant.DataRouteID, nil)
-	if err != nil {
-		return registry.Result{}, err
-	}
 
 	run := callerGrantedRun{
 		command:       "borrow.run",
 		boot:          bootRes,
 		secret:        sec,
-		dialer:        dataDialer,
-		forced:        transportMode,
+		broker:        canonBroker,
 		stunURI:       stunURI,
 		noSTUN:        noSTUN,
 		directTimeout: directTimeout,
@@ -1155,8 +1148,8 @@ type callerGrantedRun struct {
 	command       string // envelope meta command of the hold envelope
 	boot          *lend.BootstrapResult
 	secret        *lend.CallerSecret
-	dialer        tunnel.DataChannelDialer
-	forced        lend.TransportMode
+	broker        string
+	httpClient    *http.Client // of the room; nil in production
 	stunURI       string
 	noSTUN        bool
 	directTimeout time.Duration
@@ -1183,8 +1176,7 @@ type callerGrantedRun struct {
 // bctl, the --ui bridge, and the command or hold lifecycle with release.
 func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun) (registry.Result, error) {
 	svc := servicesOf(env)
-	bootRes, sec, dataDialer, grant := r.boot, r.secret, r.dialer, r.boot.Grant
-	transportMode, stunURI, noSTUN, directTimeout := r.forced, r.stunURI, r.noSTUN, r.directTimeout
+	bootRes, grant := r.boot, r.boot.Grant
 	hold, ui, requireScreen := r.hold, r.ui, r.requireScreen
 	tail, resolvedPath, stateDir, uiBridge, stopSig := r.tail, r.resolvedPath, r.stateDir, r.uiBridge, r.stopSignals
 	var err error
@@ -1204,37 +1196,34 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	leaseDL := tunnel.NewDualDeadline(tk.LeaseID, expiresWall, remainingTTL, env.Now, svc.nowMono)
 	ctlDL := leaseDL.WithGrace(tunnel.DefaultCtlTerminalGrace)
 
-	negParams := lend.CallerNegotiateParams{
+	paths := newPathReporter()
+	bootPhases := make(chan string, 16)
+	neg, err := lend.Negotiate(ctx, lend.NegotiateParams{
 		Boot:             bootRes,
-		Secret:           sec,
-		DataDialer:       dataDialer,
+		Key:              r.secret.CallerPriv,
+		Broker:           r.broker,
+		HTTPClient:       r.httpClient,
+		Open:             openLease,
 		Direct:           directProviderFor(env),
-		STUNURI:          stunURI,
-		DirectTimeout:    directTimeout,
+		STUNURI:          r.stunURI,
+		DisableSTUN:      r.noSTUN,
+		DirectTimeout:    r.directTimeout,
 		RelayDialTimeout: defaultBorrowDialTimeout,
 		LeaseDL:          leaseDL,
 		CtlDL:            ctlDL,
 		Now:              env.Now,
-		NowMono:          svc.nowMono,
-		DisableSTUN:      noSTUN,
-	}
-	firstCarrier, err := lend.NegotiateCallerSession(ctx, negParams)
+		OnLink:           paths.onLink,
+		OnBootPhase: func(phase string) {
+			select {
+			case bootPhases <- phase:
+			default:
+			}
+		},
+	})
 	if err != nil {
 		return registry.Result{}, err
 	}
-	callerTr := newCallerLink(firstCarrier, callerLinkParams{
-		ticket:  tk,
-		secret:  sec,
-		grant:   grant,
-		dialer:  dataDialer,
-		forced:  transportMode,
-		leaseDL: leaseDL,
-		ctlDL:   ctlDL,
-		now:     env.Now,
-		nowMono: svc.nowMono,
-		direct:  negParams.Direct,
-		neg:     negParams,
-	})
+	lease := neg.Lease
 
 	// Never expose raw iOS UDIDs to the Caller in events, exports, or UI (spec §4.1).
 	displaySerial := lend.RedactedDeviceID(tk.Platform, tk.Serial)
@@ -1246,9 +1235,8 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		writeStderrJSONLine(env.Streams.Err, v)
 	}
 
-	// Emit borrow_connected on stderr strictly AFTER CommitAck (spec §4 rule 8;
+	// Emit borrow_connected on stderr strictly AFTER the commit (spec §4 rule 8;
 	// zero raw candidates, IPs, STUN URLs, raw iOS UDIDs, or peer error text).
-	connRep := callerTr.CloseReport()
 	emitStderr(borrowConnectedEvent{
 		Event:          "borrow_connected",
 		LeaseID:        tk.LeaseID,
@@ -1257,49 +1245,47 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		Serial:         displaySerial,
 		Fence:          tk.Fence,
 		Rights:         lend.Rights(tk.Rights),
-		Path:           string(callerTr.Path()),
-		FallbackReason: connRep.FallbackReason,
-		Attribution:    callerTr.LocalAttribution(),
+		Path:           string(lease.Path()),
+		FallbackReason: neg.FallbackReason,
+		Attribution:    lease.LocalAttribution(),
 		ExpiresAt:      expiresWall.Format(time.RFC3339),
 		TTLSec:         int(grantedDur / time.Second),
 	})
 
-	// Install the lease-level ctl note handler immediately after emitting
-	// borrow_connected so any buffered or live simulator boot_phase notes stream
-	// cleanly after borrow_connected, and screen_tx notes route once screenProxy
-	// is created.
+	go paths.run(tk.LeaseID, string(lease.Path()), emitStderr, lease.Done())
+
+	// Boot phases follow borrow_connected, however early they came.
 	var (
 		screenProxyPtr atomic.Pointer[screen.RemoteProxy]
 		bootPhaseMu    sync.Mutex
 		lastBootPhase  string
 	)
-	callerTr.SetNoteHandler(func(n tunnel.Note) {
-		switch n.Type {
-		case tunnel.CtlTypeScreenTx:
-			if proxy := screenProxyPtr.Load(); proxy != nil {
-				proxy.NoteHostSent(n.Gen, n.Sent)
-			}
-		case tunnel.CtlTypeBootPhase:
-			if !tunnel.ValidBootPhase(n.BootPhase) {
-				return
-			}
-			bootPhaseMu.Lock()
-			if n.BootPhase == lastBootPhase {
-				bootPhaseMu.Unlock()
-				return
-			}
-			lastBootPhase = n.BootPhase
+	onBootPhase := func(phase string) {
+		if !tunnel.ValidBootPhase(phase) {
+			return
+		}
+		bootPhaseMu.Lock()
+		if phase == lastBootPhase {
 			bootPhaseMu.Unlock()
-			emitStderr(borrowBootPhaseEvent{
-				Event:   "borrow_boot_phase",
-				LeaseID: tk.LeaseID,
-				Phase:   n.BootPhase,
-			})
-			if proxy := screenProxyPtr.Load(); proxy != nil {
-				proxy.SendBootPhase(n.BootPhase)
+			return
+		}
+		lastBootPhase = phase
+		bootPhaseMu.Unlock()
+		emitStderr(borrowBootPhaseEvent{Event: "borrow_boot_phase", LeaseID: tk.LeaseID, Phase: phase})
+		if proxy := screenProxyPtr.Load(); proxy != nil {
+			proxy.SendBootPhase(phase)
+		}
+	}
+	go func() {
+		for {
+			select {
+			case phase := <-bootPhases:
+				onBootPhase(phase)
+			case <-lease.Done():
+				return
 			}
 		}
-	})
+	}()
 
 	ownerRevokedCh := make(chan tunnel.TerminalNotice, 1)
 	onOwnerRevoked := func(n tunnel.TerminalNotice) {
@@ -1308,31 +1294,18 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		default:
 		}
 	}
-	callerAuth := &tunnel.CallerAuth{
-		ExpectedHostPub:    grant.HostPubKey,
-		DisklessX25519Priv: sec.CallerDataPriv,
-		CheckDeadline:      leaseDL.Check,
-		CtlCheckDeadline:   ctlDL.Check,
-		Route:              grant.DataRouteID,
-	}
-	// Callers always sign CallerSig with C; a Direction 2 host ignores it,
-	// a claim host requires it.
-	callerAuth.Ed25519Priv = sec.CallerPriv
 	var (
 		remoteSess    borrowRemoteSession
 		adbRemoteSess *adbcap.RemoteSession
 		iosRemoteSess *ioscap.RemoteSession
 	)
 	if tk.Platform == tunnel.PlatformIOS {
-		iosRemoteSess = ioscap.NewRemoteSessionWithOptions(tk, callerTr, ioscap.RemoteSessionOptions{
-			RelayScreen:    tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
-			Now:            env.Now,
+		iosRemoteSess = ioscap.NewRemoteSession(tk, lease, ioscap.RemoteSessionOptions{
 			OnOwnerRevoked: onOwnerRevoked,
 		})
 		remoteSess = iosRemoteSess
 	} else {
-		adbRemoteSess = adbcap.NewRemoteSessionWithOptions(tk, callerTr, adbcap.RemoteSessionOptions{
-			RelayScreen:    tunnel.NewCallerRelayScreenAttacher(dataDialer, tk, callerAuth),
+		adbRemoteSess = adbcap.NewRemoteSession(tk, lease, adbcap.RemoteSessionOptions{
 			Now:            env.Now,
 			OnOwnerRevoked: onOwnerRevoked,
 		})
@@ -1345,13 +1318,13 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	sockRoot, err := os.MkdirTemp("/tmp", "ds-brw-*")
 	if err != nil {
 		_ = remoteSess.Close()
-		_ = callerTr.Close()
+		_ = lease.Close()
 		return registry.Result{}, envelope.New(envelope.CodeInternal, "create ephemeral borrow adapter root: %v", err)
 	}
 	if err := os.Chmod(sockRoot, 0o700); err != nil {
 		_ = os.RemoveAll(sockRoot)
 		_ = remoteSess.Close()
-		_ = callerTr.Close()
+		_ = lease.Close()
 		return registry.Result{}, envelope.New(envelope.CodeInternal, "chmod ephemeral borrow adapter root: %v", err)
 	}
 
@@ -1377,13 +1350,9 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		if tk.Capabilities.AllowScreen {
 			beforeLock = func(leaseDir string) error {
 				pcfg := screen.RemoteProxyConfig{
-					Session:            iosRemoteSess,
-					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
-					Now:                env.Now,
-					LinkPath:           func() string { return string(callerTr.Path()) },
-					CarrierRTT: func() time.Duration {
-						return time.Duration(lend.LinkStatusOf(callerTr.Telemetry()).RTTMs) * time.Millisecond
-					},
+					Session:             iosRemoteSess,
+					ExplicitSocketPath:  filepath.Join(leaseDir, "screen.sock"),
+					Now:                 env.Now,
 					InitialHelloTimeout: iosHelloTimeout,
 				}
 				if requireScreen {
@@ -1391,7 +1360,6 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 					// with capability_unsupported (wda_unavailable); under
 					// require_screen=true the Caller treats that End as terminal,
 					// releases the lease, and exits capability_unsupported (exit 5).
-					// Screen budget exhaustion stays screen-only (row M3).
 					pcfg.OnTerminalEnd = func(end screen.EndMessage) {
 						if end.Code == envelope.CodeCapabilityUnsupported {
 							select {
@@ -1419,11 +1387,9 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 				var serr error
 				screenProxy, serr = screen.StartRemoteProxy(screen.RemoteProxyConfig{
 					Session:            adbRemoteSess,
+					OpenRequest:        borrowSvc.screenAsk,
 					ExplicitSocketPath: filepath.Join(leaseDir, "screen.sock"),
 					Now:                env.Now,
-					CarrierRTT: func() time.Duration {
-						return time.Duration(lend.LinkStatusOf(callerTr.Telemetry()).RTTMs) * time.Millisecond
-					},
 				})
 				return serr
 			}
@@ -1440,24 +1406,18 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 			StateDir: sockRoot,
 			LeaseID:  tk.LeaseID,
 			Now:      env.Now,
-			CarrierRTT: func() time.Duration {
-				return time.Duration(lend.LinkStatusOf(callerTr.Telemetry()).RTTMs) * time.Millisecond
-			},
 		})
 	}
 	if err != nil {
 		closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 		_ = os.RemoveAll(sockRoot)
 		_ = remoteSess.Close()
-		_ = callerTr.Close()
+		_ = lease.Close()
 		return registry.Result{}, err
 	}
 
-	// Health governance (v0.9.0 spec §9): the governor ends with the Link.
-	govIn := callerGovernorInputs{Interfaces: lend.NetworkDigest(negParams.Direct, lend.CallerRecoveryParams(negParams).Token)}
 	ensureCtx, cancelEnsure := context.WithCancel(ctx)
 	defer cancelEnsure()
-	var shed func()
 	if screenProxy != nil {
 		proxy := screenProxy
 		screenProxyPtr.Store(proxy)
@@ -1470,7 +1430,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		}
 		if ui && tk.Platform != tunnel.PlatformIOS {
 			go func() {
-				rctx, rcancel := context.WithTimeout(ensureCtx, tunnel.DefaultRelayDialTimeout)
+				rctx, rcancel := context.WithTimeout(ensureCtx, lend.DefaultRelayDialTimeout)
 				defer rcancel()
 				_ = proxy.EnsureReady(rctx)
 			}()
@@ -1510,23 +1470,6 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 				}
 			}()
 		}
-		govIn.Media, govIn.KeySerial, govIn.Viewing, govIn.InputAck, shed = proxy.Media, proxy.KeySerial, proxy.Viewing, proxy.InputAcks, proxy.ShedBacklog
-	}
-	govIn.Tally = newGovernorTally(tk.LeaseID, emitStderr, shed)
-	govCtx, govCancel := context.WithCancel(ctx)
-	defer govCancel()
-	govDone := startCallerGovernor(govCtx, callerTr, effectiveTransport(transportMode, grant), negParams.Direct != nil, govIn)
-	// stopGovernor ends the governor and waits for it, so no path decision
-	// runs while the lease ends: closing the screen endpoints makes a
-	// deferred voluntary cut exempt (no viewer), and a Commit then racing
-	// caller_released would move the Host to an epoch the release never
-	// reaches.
-	stopGovernor := func() {
-		govCancel()
-		select {
-		case <-govDone:
-		case <-time.After(governorStopBound):
-		}
 	}
 
 	var (
@@ -1538,26 +1481,24 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 			// Order (spec §5.3):
 			//  1. Close local scoped adapter and screen.sock so no new ops start.
 			//  2. Record explicit terminal cause (if any) and send authenticated
-			//     caller_released on independent ctl lane BEFORE closing carriers
+			//     caller_released on independent ctl lane BEFORE closing the transport
 			//     (bounded; EOF/timeout = release unconfirmed).
 			//  3. Close tunnel session + transport.
 			//  4. Remove ephemeral 0500 socket root cleanly.
-			// The governor stops first: no path decision after this point.
-			stopGovernor()
 			cancelEnsure()
 			closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 			if cause.Valid() {
 				remoteSess.RecordCause(cause, tunnel.PhaseTeardown)
 			}
 			if sendRelease {
-				rctx, rcancel := context.WithTimeout(context.Background(), borrowReleaseBudget(callerTr.Telemetry().RTT))
+				rctx, rcancel := context.WithTimeout(context.Background(), borrowReleaseBudget(lease.RTT()))
 				if rerr := remoteSess.NotifyCallerReleased(rctx, reason); rerr == nil {
 					releaseConfirmed.Store(true)
 				}
 				rcancel()
 			}
 			_ = remoteSess.Close()
-			_ = callerTr.Close()
+			_ = lease.Close()
 			_ = os.RemoveAll(sockRoot)
 		})
 		return releaseConfirmed.Load(), remoteSess.CloseReport()
@@ -1575,7 +1516,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 				Path:        string(rep.Path),
 				Cause:       string(rep.Cause),
 				CloseReport: &rep,
-				Governor:    govIn.Tally.summary(),
+				Governor:    paths.summary(),
 			}
 			if unconfirmed {
 				f := false
@@ -1686,7 +1627,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 					remoteSess.RecordCause(tunnel.CauseExpired, tunnel.PhaseActive)
 					closeBorrowEndpoints(adapterSrv, iosSockSrv, screenProxy)
 					_ = remoteSess.Close()
-					_ = callerTr.Close()
+					_ = lease.Close()
 					return
 				}
 				select {
@@ -1830,7 +1771,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 	// owner_revoked/disconnect.
 	holdStopCh := make(chan struct{}, 1)
 	teardownDone := make(chan struct{})
-	linkNow := func() lend.LinkStatus { return lend.LinkStatusOf(callerTr.Telemetry()) }
+	linkNow := lease.LinkStatus
 	bctlStatus := borrowControlStatus{Serial: displaySerial, Rights: grantedRights, ExpiresUnix: expiresWall.Unix(), linkFn: linkNow}
 	if screenProxy != nil {
 		bctlStatus.ScreenSocket = screenProxy.SocketPath()
@@ -1981,7 +1922,7 @@ func runCallerGranted(env *registry.Env, ctx context.Context, r callerGrantedRun
 		Path:        string(rep.Path),
 		Cause:       string(rep.Cause),
 		CloseReport: &rep,
-		Governor:    govIn.Tally.summary(),
+		Governor:    paths.summary(),
 	}
 	if sendRelease {
 		ev.ReleaseConfirmed = &confirmed

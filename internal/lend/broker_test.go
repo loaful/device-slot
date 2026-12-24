@@ -119,17 +119,18 @@ func TestNoRedirectHTTPClientTLSSessionTicketResumption(t *testing.T) {
 
 	testTr := relayproto.NewBrokerTransport(&tls.Config{RootCAs: ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs})
 
-	dialer, err := lend.NewLendDataDialer(ts.URL+"/slot", "dr-tls13-resume", &http.Client{Transport: testTr})
+	sec, err := lend.NewCallerSecret(ts.URL+"/slot", time.Minute, time.Now())
 	if err != nil {
-		t.Fatalf("NewLendDataDialer: %v", err)
+		t.Fatal(err)
 	}
+	client := &http.Client{Transport: testTr}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	dialAndReadResumeBit := func(channel string) bool {
 		t.Helper()
-		ws, derr := dialer(ctx, "lease-1", channel, "caller")
+		ws, derr := lend.DialLendCaller(ctx, sec, time.Now(), client)
 		if derr != nil {
 			t.Fatalf("dial %s: %v", channel, derr)
 		}
@@ -141,11 +142,12 @@ func TestNoRedirectHTTPClientTLSSessionTicketResumption(t *testing.T) {
 		return msg[0] == 1
 	}
 
-	if dialAndReadResumeBit("c1") {
+	if dialAndReadResumeBit("first") {
 		t.Fatal("first cold TLS 1.3 WebSocket dial unexpectedly reported DidResume=true")
 	}
-	// The spare for d1 may have been dialed before c1's ticket arrived.
-	if !dialAndReadResumeBit("d1") && !dialAndReadResumeBit("v1-1") && !dialAndReadResumeBit("v1-2") {
+	// The spare for the second may have been dialed before the first one's
+	// ticket arrived.
+	if !dialAndReadResumeBit("second") && !dialAndReadResumeBit("third") && !dialAndReadResumeBit("fourth") {
 		t.Fatal("later TLS 1.3 WebSocket dial did not resume session ticket from ClientSessionCache")
 	}
 }

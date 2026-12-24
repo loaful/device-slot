@@ -1,4 +1,4 @@
-// Shared HTTP, Go-compatible JSON, ID validation, and WebSocket helpers.
+// Shared HTTP, Go-compatible JSON, and WebSocket helpers.
 
 /** Error codes from internal/envelope used on the broker HTTP surface. */
 export const Code = {
@@ -8,18 +8,6 @@ export const Code = {
   TicketInvalid: "ticket_invalid",
   BrokerUnreachable: "broker_unreachable",
 } as const;
-
-const ID_RE = /^[A-Za-z0-9_:@+][A-Za-z0-9._:@+-]*$/;
-
-/**
- * Port of sanitize.Check(sanitize.ID, v): 1..128 characters
- * [A-Za-z0-9._:@+-] starting with [A-Za-z0-9_:@+], and no "..".
- */
-export function isValidID(v: string): boolean {
-  if (v.length < 1 || v.length > 128) return false;
-  if (v.includes("..")) return false;
-  return ID_RE.test(v);
-}
 
 const HTML_ESCAPES: Record<string, string> = {
   "<": "\\u003c",

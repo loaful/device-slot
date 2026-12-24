@@ -107,6 +107,14 @@ func (p *probe) silence(now time.Duration) time.Duration {
 	return max(0, now-max(p.answer, p.since+p.rtt()))
 }
 
+// lapsed takes gap, in which this side did not run, off the silence: what
+// arrived in it was not looked at yet.
+func (p *probe) lapsed(gap, now time.Duration) {
+	if silence := p.silence(now); silence > 0 {
+		p.since = now - max(silence-gap, 0) - p.rtt()
+	}
+}
+
 // silent reports the socket suspect, by this side's evidence or the peer's.
 func (p *probe) silent(now time.Duration) bool {
 	return p.silence(now) > p.limit() || p.peerAge > p.limit()

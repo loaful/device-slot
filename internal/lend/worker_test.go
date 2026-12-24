@@ -24,6 +24,7 @@ import (
 	"github.com/loaful/device-slot/internal/adbproto"
 	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/store"
@@ -274,42 +275,19 @@ func startTestLendBroker(t *testing.T) (*broker.Server, string) {
 	return bs, ts.URL + "/slot"
 }
 
-func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, grant *lend.Grant, nowFn func() time.Time, nowMono func() time.Duration, opts adbcap.RemoteSessionOptions) (*adbcap.RemoteSession, tunnel.StreamTransport) {
+// connectCallerAfterGrant gives the Caller's half of a granted lease its
+// transport and its ADB session.
+func connectCallerAfterGrant(t *testing.T, ctx context.Context, brokerURL string, sec *lend.CallerSecret, boot *lend.BootstrapResult, nowFn func() time.Time, nowMono func() time.Duration, opts adbcap.RemoteSessionOptions) (*adbcap.RemoteSession, lend.Lease) {
 	t.Helper()
-	dialer, err := lend.NewLendDataDialer(brokerURL, grant.DataRouteID, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiresWall := time.Unix(grant.Ticket.ExpiresAtUnix, 0).UTC()
-	ttl := expiresWall.Sub(time.Unix(grant.Ticket.IssuedAtUnix, 0).UTC())
-	dl := tunnel.NewDualDeadline(grant.Ticket.LeaseID, expiresWall, ttl, nowFn, nowMono)
-	ctlDL := dl.WithGrace(tunnel.DefaultCtlTerminalGrace)
-	tr, err := tunnel.DialCallerTransport(ctx, grant.Ticket, tunnel.CallerAuth{Route: grant.DataRouteID,
-		ExpectedHostPub:    grant.HostPubKey,
-		DisklessX25519Priv: sec.CallerDataPriv,
-		CheckDeadline:      dl.Check,
-		CtlCheckDeadline:   ctlDL.Check,
-	}, tunnel.MuxConfig{
-		DialData:         dialer,
-		Now:              nowFn,
-		NowMono:          nowMono,
-		CheckDeadline:    dl.Check,
-		CtlCheckDeadline: ctlDL.Check,
-		Watchdog: tunnel.WatchdogConfig{
-			CtlIdleTimeout: 50 * time.Millisecond,
-			CtlAckTimeout:  150 * time.Millisecond,
-			DataAckTimeout: 300 * time.Millisecond,
-		},
+	leaseDL, ctlDL := leaseDeadlines(boot.Grant.Ticket, nowFn, nowMono)
+	neg, err := lend.Negotiate(ctx, lend.NegotiateParams{
+		Boot: boot, Key: sec.CallerPriv, Broker: brokerURL, Open: leasetest.Open,
+		LeaseDL: leaseDL, CtlDL: ctlDL, Now: nowFn,
 	})
 	if err != nil {
-		t.Fatalf("DialCallerTransport: %v", err)
+		t.Fatalf("Negotiate: %v", err)
 	}
-	if err := tr.SendCommit(ctx, tunnel.PathRelay, 1); err != nil {
-		_ = tr.Close()
-		t.Fatalf("SendCommit: %v", err)
-	}
-	rs := adbcap.NewRemoteSessionWithOptions(grant.Ticket, tr, opts)
-	return rs, tr
+	return adbcap.NewRemoteSession(boot.Grant.Ticket, neg.Lease, opts), neg.Lease
 }
 
 func assertZeroLeftoverLendSocketsAndLocks(t *testing.T, stateDir string) {
@@ -339,6 +317,7 @@ func TestWorkerUntrustedBrokerZeroDialAndZeroFiles(t *testing.T) {
 	presenterCalled := false
 	_, err = lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
 		HostDriver:        androidhost.Driver{},
+		OpenLease:         leasetest.Open,
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{"https://trusted.example.com/slot"},
@@ -389,12 +368,12 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	}
 
 	type waitRes struct {
-		grant *lend.Grant
+		grant *lend.BootstrapResult
 		err   error
 	}
 	callerDone := make(chan waitRes, 1)
 	go func() {
-		g, werr := offer.WaitForGrant(ctx, nil)
+		g, werr := offer.WaitForGrantWithSignaling(ctx, nil)
 		callerDone <- waitRes{grant: g, err: werr}
 	}()
 	<-waiting
@@ -409,6 +388,7 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	var seenDevices []lend.DeviceOption
 	_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
 		HostDriver:        androidhost.Driver{},
+		OpenLease:         leasetest.Open,
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
@@ -442,17 +422,13 @@ func TestWorkerCancelThenReclickGrantAndRealData(t *testing.T) {
 	go func() {
 		r, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
 			DiscoverDevices:   func(context.Context) ([]lend.DeviceOption, error) { return devices, nil },
 			DialUpstream:      upstream.dialer(),
 			StartControl:      startTestControl,
-			Watchdog: tunnel.WatchdogConfig{
-				CtlIdleTimeout: 50 * time.Millisecond,
-				CtlAckTimeout:  150 * time.Millisecond,
-				DataAckTimeout: 300 * time.Millisecond,
-			},
 			Presenter: lend.PresenterFunc(func(_ context.Context, p lend.ConsentPrompt) (lend.ConsentSelection, error) {
 				return lend.ConsentSelection{
 					Action: lend.ActionGrant,
@@ -553,6 +529,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -572,6 +549,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		// Concurrent second worker for same rid MUST be refused immediately!
 		_, dupErr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -618,13 +596,13 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 			}
 		}
 		callerDone := make(chan struct {
-			g   *lend.Grant
+			g   *lend.BootstrapResult
 			err error
 		}, 1)
 		go func() {
-			g, werr := offer.WaitForGrant(ctx, nil)
+			g, werr := offer.WaitForGrantWithSignaling(ctx, nil)
 			callerDone <- struct {
-				g   *lend.Grant
+				g   *lend.BootstrapResult
 				err error
 			}{g: g, err: werr}
 		}()
@@ -634,6 +612,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		// Empty rights in ConsentSelection MUST fail closed (never default to full).
 		_, err = lend.RunWorker(ctx, inv, lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -654,6 +633,7 @@ func TestWorkerDenyAndInfoRightsEscalationRefusedAndRIDDedup(t *testing.T) {
 		go func() {
 			_, werr := lend.RunWorker(ctx, inv, lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -734,6 +714,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -775,6 +756,7 @@ func TestWorkerPoolExclusivityAndAuditRollback(t *testing.T) {
 
 		_, err := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -823,9 +805,9 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 			default:
 			}
 		}
-		callerDone := make(chan *lend.Grant, 1)
+		callerDone := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			g, err := offer.WaitForGrant(ctx, nil)
+			g, err := offer.WaitForGrantWithSignaling(ctx, nil)
 			if err != nil {
 				t.Errorf("WaitForGrant: %v", err)
 				return
@@ -842,6 +824,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -938,9 +921,9 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 			default:
 			}
 		}
-		callerDone := make(chan *lend.Grant, 1)
+		callerDone := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			g, err := offer.WaitForGrant(ctx, nil)
+			g, err := offer.WaitForGrantWithSignaling(ctx, nil)
 			if err != nil {
 				t.Errorf("WaitForGrant: %v", err)
 				return
@@ -954,6 +937,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -1018,9 +1002,9 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 			default:
 			}
 		}
-		callerDone := make(chan *lend.Grant, 1)
+		callerDone := make(chan *lend.BootstrapResult, 1)
 		go func() {
-			g, err := offer.WaitForGrant(ctx, nil)
+			g, err := offer.WaitForGrantWithSignaling(ctx, nil)
 			if err != nil {
 				t.Errorf("WaitForGrant: %v", err)
 				return
@@ -1034,6 +1018,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		go func() {
 			r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 				HostDriver:        androidhost.Driver{},
+				OpenLease:         leasetest.Open,
 				Transport:         lend.TransportRelay,
 				StateDir:          stateDir,
 				ConfiguredBrokers: []string{brokerURL},
@@ -1069,7 +1054,7 @@ func TestWorkerSimultaneousTerminationSingleCleanupAndSplitClocks(t *testing.T) 
 		}
 		select {
 		case n := <-revCh:
-			if n.Cause != lend.CauseOwnerRevoked || n.LeaseID != info.LeaseID || n.Fence != info.Fence {
+			if string(n.Cause) != lend.CauseOwnerRevoked || n.LeaseID != info.LeaseID || n.Fence != info.Fence {
 				t.Fatalf("unexpected owner_revoked notice: %+v", n)
 			}
 		case <-time.After(2 * time.Second):
@@ -1112,6 +1097,7 @@ func TestWorkerFailedAcceptRollsBackPoolLease(t *testing.T) {
 
 	_, err = lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 		HostDriver:        androidhost.Driver{},
+		OpenLease:         leasetest.Open,
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},
@@ -1187,7 +1173,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	// right before Accept is transmitted (leaving only 1s of monotonic TTL!).
 	var armed atomic.Bool
 	var advanced atomic.Bool
-	callerDone := make(chan *lend.Grant, 1)
+	callerDone := make(chan *lend.BootstrapResult, 1)
 	go func() {
 		c := lend.WSToNetConn(ctx, wsCaller)
 		hooked := &hookBeforeWriteConn{
@@ -1200,7 +1186,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 				}
 			},
 		}
-		g, _, gerr := offer.ServeBootstrapConn(ctx, hooked)
+		g, _, gerr := offer.ServeBootstrapConnWithSignaling(ctx, hooked, nil)
 		if gerr != nil {
 			t.Errorf("ServeBootstrapConn: %v", gerr)
 			return
@@ -1213,6 +1199,7 @@ func TestWorkerAcceptDelayCountsTowardMonotonicTTL(t *testing.T) {
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1292,9 +1279,9 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 		default:
 		}
 	}
-	callerDone := make(chan *lend.Grant, 1)
+	callerDone := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		g, err := offer.WaitForGrant(ctx, nil)
+		g, err := offer.WaitForGrantWithSignaling(ctx, nil)
 		if err != nil {
 			t.Errorf("WaitForGrant: %v", err)
 			return
@@ -1307,6 +1294,7 @@ func TestWorkerCallerReleaseReasonNeverPersisted(t *testing.T) {
 	go func() {
 		res, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1413,6 +1401,7 @@ func TestWorkerRejectsPhoneDisappearingOrReconnectingUnderPoolLock(t *testing.T)
 			go func() {
 				_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 					HostDriver:        androidhost.Driver{},
+					OpenLease:         leasetest.Open,
 					Transport:         lend.TransportRelay,
 					StateDir:          stateDir,
 					ConfiguredBrokers: []string{brokerURL},
@@ -1481,9 +1470,9 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 		default:
 		}
 	}
-	callerDone := make(chan *lend.Grant, 1)
+	callerDone := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		g, err := offer.WaitForGrant(ctx, nil)
+		g, err := offer.WaitForGrantWithSignaling(ctx, nil)
 		if err != nil {
 			t.Errorf("WaitForGrant: %v", err)
 			return
@@ -1501,6 +1490,7 @@ func TestWorkerCleanupFailurePropagatedAndStillClosesSockets(t *testing.T) {
 	go func() {
 		r, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1580,6 +1570,7 @@ func TestWorkerRIDLockTimeoutPreservesInodeWithoutUnlink(t *testing.T) {
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:          androidhost.Driver{},
+			OpenLease:           leasetest.Open,
 			Transport:           lend.TransportRelay,
 			StateDir:            stateDir,
 			ConfiguredBrokers:   []string{brokerURL},
@@ -1680,6 +1671,7 @@ func TestWorkerPublishFailureUnblocksControlHandlerAndCleansPartialLease(t *test
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1798,9 +1790,9 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 		default:
 		}
 	}
-	callerDone := make(chan *lend.Grant, 1)
+	callerDone := make(chan *lend.BootstrapResult, 1)
 	go func() {
-		g, err := offer.WaitForGrant(ctx, nil)
+		g, err := offer.WaitForGrantWithSignaling(ctx, nil)
 		if err != nil {
 			t.Errorf("WaitForGrant: %v", err)
 			return
@@ -1813,6 +1805,7 @@ func TestWorkerDataPlaneRejectsReplacementADBTransport(t *testing.T) {
 	go func() {
 		_, werr := lend.RunWorker(ctx, sec.Invitation(), lend.WorkerConfig{
 			HostDriver:        androidhost.Driver{},
+			OpenLease:         leasetest.Open,
 			Transport:         lend.TransportRelay,
 			StateDir:          stateDir,
 			ConfiguredBrokers: []string{brokerURL},
@@ -1896,6 +1889,7 @@ func TestWorkerAnchorsOfferDualDeadlineBeforeOnRIDLocked(t *testing.T) {
 	var cleaned atomic.Bool
 	_, werr := lend.RunWorker(context.Background(), inv, lend.WorkerConfig{
 		HostDriver:        androidhost.Driver{},
+		OpenLease:         leasetest.Open,
 		Transport:         lend.TransportRelay,
 		StateDir:          stateDir,
 		ConfiguredBrokers: []string{brokerURL},

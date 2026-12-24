@@ -134,9 +134,9 @@ func TestLeaseTransportWiring(t *testing.T) {
 		t.Fatalf("go list: %v\n%s", err, b)
 	}
 	only := map[string]string{
-		modPath + "internal/leaseconn": "internal/cli",
-		modPath + "internal/roomroute": "internal/cli",
-		"github.com/quic-go/quic-go":   "internal/leaseconn internal/p2p",
+		modPath + "internal/leaseconn": "internal/cli internal/leaseconn/leasetest",
+		modPath + "internal/roomroute": "internal/cli internal/leaseconn/leasetest",
+		"github.com/quic-go/quic-go":   "internal/leaseconn",
 	}
 	speaksQUIC := false
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {

@@ -10,9 +10,11 @@
 // object then deletes everything it stored. While a stay runs, the socket
 // attachments carry its state across hibernation, and storage holds only what
 // the alarm needs to clean up after sockets that vanished without an event.
+// Anybody can invent a room, and each one takes a place from the leases, so a
+// stay that only one role ever joined ends early.
 
 import { DurableObject } from "cloudflare:workers";
-import { Env, LEDGER_OBJECT_NAME, MAX_DATA_MESSAGE_BYTES, RoomLimits, roomLimitsFrom } from "./config";
+import { Env, LEDGER_OBJECT_NAME, MAX_MESSAGE_BYTES, RoomLimits, roomLimitsFrom } from "./config";
 import { Code, jsonResponse, rejectNonWebSocket } from "./http";
 
 /** Close code of a socket whose role joined the same lane again. */
@@ -75,12 +77,16 @@ export async function handleRoom(request: Request, env: Env, url: URL): Promise<
   });
 }
 
-/** One stay, as the ledger and the alarm know it. */
-interface Stay {
-  /** ChannelLedger key; the leading slash keeps it clear of `<lease>/<channel>`. */
+/** A stay's place in the ledger, stored so that the alarm can give it back. */
+interface Place {
   key: string;
   gen: number;
+}
+
+interface Stay extends Place {
   deadline: number;
+  /** When the stay ends unless the other role joins; null once both roles have been in it. */
+  pairBy: number | null;
 }
 
 /** What a seated socket carries across hibernation; null once it lost its seat. */
@@ -130,7 +136,7 @@ export class LeaseRoom extends DurableObject<Env> {
       if (!a) continue;
       this.sockets.set(a.seat, ws);
       this.seats.set(ws, a.seat);
-      this.stay = { key: a.key, gen: a.gen, deadline: a.deadline };
+      this.stay = { key: a.key, gen: a.gen, deadline: a.deadline, pairBy: a.pairBy };
       this.messages = this.reservedMessages = Math.max(this.messages, a.messages);
       this.bytes = this.reservedBytes = Math.max(this.bytes, a.bytes);
     }
@@ -156,26 +162,36 @@ export class LeaseRoom extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
-    const seat = seatOf(q.get("role")!, q.get("lane")!);
+    const role = q.get("role")!;
+    const seat = seatOf(role, q.get("lane")!);
+    // A stay always has a seat taken, so until the second role joins, every
+    // seat is the first role's.
+    const pairs = this.stay.pairBy !== null && [...this.sockets.keys()].some((s) => !s.startsWith(`${role}/`));
     const old = this.sockets.get(seat);
     this.sockets.set(seat, server);
     this.seats.set(server, seat);
-    this.save(server, seat, this.stay);
+    if (pairs) {
+      this.stay.pairBy = null;
+      this.saveAll(this.stay);
+    } else {
+      this.save(server, seat, this.stay);
+    }
     if (old) this.unseat(old, CLOSE_REPLACED, "replaced by a newer join");
     return new Response(null, { status: 101, webSocket: client });
   }
 
   /** Begins a stay: the ledger counts the room and numbers the stay. */
   private async open(key: string): Promise<"open" | "full" | "failed"> {
-    const deadline = Date.now() + this.limits.maxLifetimeMs;
+    const began = Date.now();
+    const deadline = began + this.limits.maxLifetimeMs;
     try {
       const gen = await this.ledger().openRoom(key, deadline + LEDGER_GRACE_MS);
       if (gen === null) return "full";
-      this.stay = { key, gen, deadline };
+      this.stay = { key, gen, deadline, pairBy: began + this.limits.maxUnpairedMs };
       this.messages = this.reservedMessages = 0;
       this.bytes = this.reservedBytes = 0;
-      void this.ctx.storage.put<Stay>(STAY, this.stay);
-      this.armAlarm(deadline);
+      void this.ctx.storage.put<Place>(STAY, { key, gen });
+      this.armAlarm(this.stay);
       return "open";
     } catch {
       return "failed";
@@ -184,8 +200,8 @@ export class LeaseRoom extends DurableObject<Env> {
     }
   }
 
-  private armAlarm(deadline: number): void {
-    void this.ctx.storage.setAlarm(Math.min(deadline, Date.now() + ORPHAN_CHECK_MS));
+  private armAlarm(stay: Stay): void {
+    void this.ctx.storage.setAlarm(Math.min(stay.deadline, stay.pairBy ?? Infinity, Date.now() + ORPHAN_CHECK_MS));
   }
 
   private save(ws: WebSocket, seat: string, stay: Stay): void {
@@ -193,12 +209,17 @@ export class LeaseRoom extends DurableObject<Env> {
     ws.serializeAttachment(a);
   }
 
+  /** Every seat carries the stay's state, so whichever socket remains keeps it. */
+  private saveAll(stay: Stay): void {
+    for (const [ws, seat] of this.seats) this.save(ws, seat, stay);
+  }
+
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const seat = this.seats.get(ws);
     if (seat === undefined || this.stay === null) return; // replaced or ended
     if (typeof message === "string") return this.leave(ws, 1003, "room messages are binary");
     const n = message.byteLength;
-    if (n > MAX_DATA_MESSAGE_BYTES) return this.leave(ws, 1009, "message too big");
+    if (n > MAX_MESSAGE_BYTES) return this.leave(ws, 1009, "message too big");
     if (this.messages + 1 > this.limits.maxMessages) return this.endStay(this.stay, "room message cap reached");
     if (this.bytes + n > this.limits.maxBytes) return this.endStay(this.stay, "room byte cap reached");
     this.messages++;
@@ -206,8 +227,7 @@ export class LeaseRoom extends DurableObject<Env> {
     if (this.messages > this.reservedMessages || this.bytes > this.reservedBytes) {
       this.reservedMessages = Math.min(this.limits.maxMessages, this.messages - 1 + RESERVE_MESSAGES);
       this.reservedBytes = Math.min(this.limits.maxBytes, this.bytes + RESERVE_BYTES);
-      // Every seat carries the reservation, so whichever socket stays keeps it.
-      for (const [w, s] of this.seats) this.save(w, s, this.stay);
+      this.saveAll(this.stay);
     }
     try {
       this.sockets.get(peerSeat(seat))?.send(message);
@@ -256,23 +276,25 @@ export class LeaseRoom extends DurableObject<Env> {
    * ledger back. Storage goes before the first await, so a stay that begins
    * meanwhile keeps what it stores; its generation keeps its ledger row.
    */
-  private async forget(stay: Stay): Promise<void> {
+  private async forget(place: Place): Promise<void> {
     this.stay = null;
     void this.ctx.storage.deleteAlarm();
     void this.ctx.storage.deleteAll();
     await this.ledger()
-      .releaseChannel(stay.key, stay.gen)
+      .releaseChannel(place.key, place.gen)
       .catch(() => {}); // the row expires on its own
   }
 
   override async alarm(): Promise<void> {
     if (this.stay === null || this.seats.size === 0) {
       // The sockets vanished without an event (a deploy, a crash).
-      const left = this.stay ?? (await this.ctx.storage.get<Stay>(STAY));
+      const left = this.stay ?? (await this.ctx.storage.get<Place>(STAY));
       if (left && this.seats.size === 0) await this.forget(left);
       return;
     }
-    if (Date.now() >= this.stay.deadline) return this.endStay(this.stay, "room lifetime reached");
-    this.armAlarm(this.stay.deadline);
+    const now = Date.now();
+    if (now >= this.stay.deadline) return this.endStay(this.stay, "room lifetime reached");
+    if (this.stay.pairBy !== null && now >= this.stay.pairBy) return this.endStay(this.stay, "peer did not join in time");
+    this.armAlarm(this.stay);
   }
 }

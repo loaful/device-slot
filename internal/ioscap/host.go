@@ -36,18 +36,12 @@ type Backend interface {
 
 // HostSessionOptions configures ServeHostSession.
 type HostSessionOptions struct {
-	Gate                 *session.Gate
-	Granted              func(tunnel.CapID) bool
-	RequireCommit        bool
-	OnCallerReleased     func(tunnel.TerminalNotice)
-	AllowScreen          bool
-	ScreenRights         string
-	RelayScreen          *tunnel.RelayScreenAttacher
-	RelayScreenMaxFrames uint64
-	RelayScreenMaxBytes  uint64
-	ScreenBudget         *tunnel.ScreenBudget
-	ScreenHandler        tunnel.ScreenHostHandler
-	Now                  func() time.Time
+	Gate             *session.Gate
+	Granted          func(tunnel.CapID) bool
+	OnCallerReleased func(tunnel.TerminalNotice)
+	AllowScreen      bool
+	ScreenRights     string
+	ScreenHandler    tunnel.ScreenHostHandler
 }
 
 // HostSession serves cap/info, cap/ios, and cap/screen RPC streams over a
@@ -57,22 +51,12 @@ type HostSession struct {
 	session          tunnel.LeaseLink
 	gate             *session.Gate
 	dispatch         *session.Dispatcher
-	requireCommit    bool
 	onCallerReleased func(tunnel.TerminalNotice)
-	nowFn            func() time.Time
 
 	allowScreen   bool
 	screenRights  string
-	relayScreen   *tunnel.RelayScreenAttacher
-	screenBudget  *tunnel.ScreenBudget
 	screenHandler tunnel.ScreenHostHandler
-
-	screenMu           sync.Mutex
-	screenGen          uint32
-	screenSessions     uint64
-	activeScreenLane   *tunnel.ScreenLane
-	activeScreenCancel context.CancelFunc
-	activeScreenDone   chan struct{}
+	screen        tunnel.ScreenTracker
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -86,37 +70,16 @@ type HostSession struct {
 	wg             sync.WaitGroup
 }
 
-// NewLeaseScreenBudget returns the per-lease relay screen budget (200,000
-// frames and 1 GiB by default, v1.0.0 spec §6).
-func NewLeaseScreenBudget(maxFrames, maxBytes uint64) *tunnel.ScreenBudget {
-	if maxFrames == 0 && maxBytes == 0 {
-		return tunnel.NewScreenBudget(tunnel.DefaultRelayScreenMaxFrames, tunnel.DefaultRelayScreenMaxBytes)
-	}
-	return tunnel.NewScreenBudget(maxFrames, maxBytes)
-}
-
 // ServeHostSession starts serving cap/info, cap/ios, and cap/screen streams on transport.
 func ServeHostSession(backend Backend, transport tunnel.LeaseLink, opts HostSessionOptions) *HostSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	dataCtx, dataCancel := context.WithCancel(ctx)
-	budget := opts.ScreenBudget
-	if budget == nil {
-		budget = NewLeaseScreenBudget(opts.RelayScreenMaxFrames, opts.RelayScreenMaxBytes)
-	}
-	nowFn := opts.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	hs := &HostSession{
 		backend:          backend,
 		session:          transport,
-		requireCommit:    opts.RequireCommit,
 		onCallerReleased: opts.OnCallerReleased,
-		nowFn:            nowFn,
 		allowScreen:      opts.AllowScreen,
 		screenRights:     opts.ScreenRights,
-		relayScreen:      opts.RelayScreen,
-		screenBudget:     budget,
 		screenHandler:    opts.ScreenHandler,
 		ctx:              ctx,
 		cancel:           cancel,
@@ -135,7 +98,7 @@ func ServeHostSession(backend Backend, transport tunnel.LeaseLink, opts HostSess
 		Abort: func(envelope.Code) error {
 			hs.admissionEnded.Store(true)
 			hs.dataCancel()
-			hs.abortActiveScreen()
+			hs.screen.End(0)
 			if hs.session != nil {
 				_ = hs.session.CloseDataLane()
 			}
@@ -151,55 +114,27 @@ func ServeHostSession(backend Backend, transport tunnel.LeaseLink, opts HostSess
 	}
 
 	if transport != nil {
-		transport.SetScreenStats(func() (uint64, uint64, uint64, uint64, uint64, bool) {
-			hs.screenMu.Lock()
-			sessions := hs.screenSessions
-			hs.screenMu.Unlock()
-			var usedF, usedB uint64
-			var exhausted bool
-			if hs.screenBudget != nil {
-				usedF, usedB, exhausted = hs.screenBudget.Used()
-			}
-			return sessions, usedF, 0, usedB, 0, exhausted
-		})
-		transport.SetTerminalSyncHook(func(notice tunnel.TerminalNotice) {
-			if notice.Op != tunnel.CtlTypeCallerReleased {
-				return
-			}
-			if notice.LeaseID != backend.LeaseID() || notice.Fence != backend.Fence() {
-				return
-			}
-			hs.EndAdmission()
-		})
-		transport.SetHandlers(
-			func(notice tunnel.TerminalNotice) {
-				if notice.Op != tunnel.CtlTypeCallerReleased {
-					return
-				}
-				if notice.LeaseID != backend.LeaseID() || notice.Fence != backend.Fence() {
-					return
-				}
+		transport.SetScreenStats(hs.screen.Stats)
+		released := func(n tunnel.TerminalNotice) bool {
+			return n.Op == tunnel.CtlTypeCallerReleased && n.LeaseID == backend.LeaseID() && n.Fence == backend.Fence()
+		}
+		// Admission ends before the Caller learns that its release arrived.
+		transport.SetTerminalSyncHook(func(n tunnel.TerminalNotice) {
+			if released(n) {
 				hs.EndAdmission()
-				if hs.callerReleased.CompareAndSwap(false, true) && hs.onCallerReleased != nil {
-					hs.onCallerReleased(notice)
-				}
-			},
-			nil,
-			nil,
-			nil,
-		)
+			}
+		})
+		transport.OnTerminal(func(n tunnel.TerminalNotice) {
+			if released(n) && hs.callerReleased.CompareAndSwap(false, true) && hs.onCallerReleased != nil {
+				hs.onCallerReleased(n)
+			}
+		})
 	}
 
 	hs.dispatch = session.NewDispatcher(hs.gate, opts.Granted, tunnel.DirCallerToHost)
-	_ = hs.dispatch.Handle(tunnel.CapInfo, func(sctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
-		hs.handleStream(sctx, hdr, st)
-	})
-	_ = hs.dispatch.Handle(tunnel.CapIOS, func(sctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
-		hs.handleStream(sctx, hdr, st)
-	})
-	_ = hs.dispatch.Handle(tunnel.CapScreen, func(sctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
-		hs.handleStream(sctx, hdr, st)
-	})
+	for _, c := range []tunnel.CapID{tunnel.CapInfo, tunnel.CapIOS, tunnel.CapScreen} {
+		_ = hs.dispatch.Handle(c, hs.handleStream)
+	}
 	hs.dispatch.SetRefuse(func(_ tunnel.StreamHeader, st tunnel.Stream, reason error) {
 		_ = st.SetDeadline(time.Now().Add(2 * time.Second))
 		_ = writeJSONFrame(st, encodeErrorResponse(reason))
@@ -226,44 +161,6 @@ func ServeHostSession(backend Backend, transport tunnel.LeaseLink, opts HostSess
 	return hs
 }
 
-// ScreenBudget returns the per-lease screen budget tracker.
-func (h *HostSession) ScreenBudget() *tunnel.ScreenBudget {
-	if h == nil {
-		return nil
-	}
-	return h.screenBudget
-}
-
-func (h *HostSession) carrierLostFor(st tunnel.Stream) func() {
-	es, ok := st.(interface{ Epoch() uint64 })
-	if !ok {
-		return h.declareCarrierLost
-	}
-	epoch := es.Epoch()
-	return func() {
-		if t, ok := h.session.(interface{ DeclareCarrierLostAt(uint64) }); ok {
-			t.DeclareCarrierLostAt(epoch)
-			return
-		}
-		h.declareCarrierLost()
-	}
-}
-
-func (h *HostSession) declareCarrierLost() {
-	switch t := h.session.(type) {
-	case interface{ DeclareCarrierLost() }:
-		t.DeclareCarrierLost()
-	case interface{ DeclareLivenessLost() }:
-		t.DeclareLivenessLost()
-	}
-}
-
-func (h *HostSession) noteScreenSent(gen uint32, seq uint64) {
-	if t, ok := h.session.(interface{ SendScreenTx(uint32, uint64) }); ok {
-		t.SendScreenTx(gen, seq)
-	}
-}
-
 // EndAdmission stops admitting new cap/ios streams immediately.
 func (h *HostSession) EndAdmission() {
 	if h == nil {
@@ -281,7 +178,7 @@ func (h *HostSession) Close() error {
 	h.closeOnce.Do(func() {
 		h.EndAdmission()
 		h.dataCancel()
-		h.abortActiveScreen()
+		h.screen.End(0)
 		h.cancel()
 		if h.session != nil {
 			_ = h.session.Close()
@@ -292,29 +189,10 @@ func (h *HostSession) Close() error {
 	return nil
 }
 
-func (h *HostSession) abortActiveScreen() {
-	h.screenMu.Lock()
-	cancel := h.activeScreenCancel
-	lane := h.activeScreenLane
-	h.screenMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if lane != nil {
-		_ = lane.Close()
-	}
-}
-
 func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader, st tunnel.Stream) {
 	if h.admissionEnded.Load() {
 		_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeLeaseExpired, "admission ended")))
 		return
-	}
-	if h.requireCommit && h.session != nil {
-		if _, _, committed := h.session.Committed(); !committed {
-			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeGuardRefused, "session path not committed")))
-			return
-		}
 	}
 	if err := h.gate.CheckActive(); err != nil {
 		_ = writeJSONFrame(st, encodeErrorResponse(err))
@@ -340,7 +218,7 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeGuardRefused, "op %q is not allowed on cap/screen", req.Op)))
 			return
 		}
-		h.handleOpenScreen(st, req)
+		h.handleOpenScreen(ctx, st, req)
 		return
 	}
 	if req.Op == OpOpenScreen {
@@ -532,11 +410,8 @@ func (h *HostSession) handleStream(ctx context.Context, hdr tunnel.StreamHeader,
 	}
 }
 
-func errScreenCarrierGone() error {
-	return envelope.New(envelope.CodeSlotOffline, "the carrier of this screen open was replaced or lost").WithRetryable(true)
-}
-
-func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
+// handleOpenScreen turns the stream of the request into the screen's lane.
+func (h *HostSession) handleOpenScreen(ctx context.Context, st tunnel.Stream, req Request) {
 	if !h.allowScreen || h.screenHandler == nil {
 		_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeServiceNotAllowed, "screen capability is not granted for this lease")))
 		return
@@ -545,218 +420,13 @@ func (h *HostSession) handleOpenScreen(st tunnel.Stream, req Request) {
 		_ = writeJSONFrame(st, encodeErrorResponse(err))
 		return
 	}
-
-	// Claimed before the current attachment is touched: an open that arrives
-	// late on a replaced carrier must not end the attachment of the carrier
-	// that serves now.
-	releaseWork, held := session.HoldStreamWork(st)
-	if !held {
-		_ = writeJSONFrame(st, encodeErrorResponse(errScreenCarrierGone()))
+	if err := writeJSONFrame(st, Response{OK: true, ScreenRights: h.screenRights}); err != nil {
 		return
 	}
-	handed := false // clearSlot releases it from then on
-	defer func() {
-		if !handed {
-			releaseWork()
-		}
-	}()
-	// The wait below ends with the lease or with that carrier.
-	waitCtx, stopWait := context.WithCancel(h.dataCtx)
-	defer stopWait()
-	carrierCtx := session.StreamContext(st)
-	if carrierCtx != nil {
-		defer context.AfterFunc(carrierCtx, stopWait)()
-	}
-
-	screenMux := h.session.ScreenMux()
-	isDirect := screenMux != nil
-	sessionPath := tunnel.PathRelay
-	if h.session != nil {
-		sessionPath = h.session.Path()
-	}
-
-	var (
-		gen         uint32
-		laneCtx     context.Context
-		laneCancel  context.CancelFunc
-		laneDone    chan struct{}
-		releaseLane func()
-	)
-	for {
-		h.screenMu.Lock()
-		if h.activeScreenDone != nil {
-			prevCancel, prevLane, prevDone := h.activeScreenCancel, h.activeScreenLane, h.activeScreenDone
-			h.screenMu.Unlock()
-			if prevCancel != nil {
-				prevCancel()
-			}
-			if prevLane != nil {
-				_ = prevLane.Close()
-			}
-			select {
-			case <-prevDone:
-				continue
-			case <-waitCtx.Done():
-				if h.dataCtx.Err() == nil {
-					_ = writeJSONFrame(st, encodeErrorResponse(errScreenCarrierGone()))
-					return
-				}
-				_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodePreempted, "lease closed during screen reopen")))
-				return
-			}
-		}
-		if h.admissionEnded.Load() || h.dataCtx.Err() != nil {
-			h.screenMu.Unlock()
-			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodePreempted, "lease data lane is closed")))
-			return
-		}
-		if !isDirect {
-			if h.relayScreen == nil {
-				h.screenMu.Unlock()
-				_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodeInternal, "relay screen dialer not configured")))
-				return
-			}
-			if err := h.screenBudget.AdmitTX(tunnel.MinRelayHandshakeFrames, tunnel.MinRelayHandshakeBytes); err != nil {
-				h.screenMu.Unlock()
-				_ = writeJSONFrame(st, encodeErrorResponse(err))
-				return
-			}
-		}
-		lanePermit, perr := h.gate.Acquire()
-		if perr != nil {
-			h.screenMu.Unlock()
-			_ = writeJSONFrame(st, encodeErrorResponse(envelope.New(envelope.CodePreempted, "lease data lane is closed")))
-			return
-		}
-		h.screenGen++
-		gen = h.screenGen
-		laneCtx, laneCancel = context.WithCancel(h.dataCtx)
-		if carrierCtx != nil {
-			stopCarrierWatch := context.AfterFunc(carrierCtx, laneCancel)
-			release := releaseWork
-			releaseWork = func() {
-				stopCarrierWatch()
-				release()
-			}
-		}
-		handed = true
-		laneDone = make(chan struct{})
-		h.activeScreenCancel, h.activeScreenDone = laneCancel, laneDone
-		h.dataWG.Add(1)
-		h.screenMu.Unlock()
-		releaseLane = lanePermit.Release
-		break
-	}
-
-	clearSlot := func() {
-		h.screenMu.Lock()
-		if h.activeScreenDone == laneDone {
-			h.activeScreenDone = nil
-			h.activeScreenCancel = nil
-			h.activeScreenLane = nil
-		}
-		h.screenMu.Unlock()
-		laneCancel()
-		close(laneDone)
-		releaseLane()
-		h.dataWG.Done()
-		releaseWork()
-	}
-
-	var (
-		mode       string
-		channel    string
-		waitDirect func(ctx context.Context) (video, input tunnel.ScreenConn, err error)
-		cancelPrep func()
-		relayInput tunnel.ScreenConn
-	)
-	if isDirect {
-		mode = tunnel.ScreenModeDirect
-		waitDirect, cancelPrep = screenMux.PrepareScreenAccept(gen)
-	} else {
-		mode = tunnel.ScreenModeRelay
-		channel = h.relayScreen.Channel(gen)
-		ctlIn, err := h.session.OpenCtlScreenConn(gen)
-		if err != nil {
-			_ = writeJSONFrame(st, encodeErrorResponse(err))
-			clearSlot()
-			return
-		}
-		relayInput = ctlIn
-		cancelPrep = func() { _ = ctlIn.Close() }
-	}
-
-	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := writeJSONFrame(st, Response{
-		OK:            true,
-		ScreenMode:    mode,
-		ScreenChannel: channel,
-		ScreenGen:     gen,
-		ScreenRights:  h.screenRights,
-	}); err != nil {
-		if cancelPrep != nil {
-			cancelPrep()
-		}
-		clearSlot()
-		return
-	}
-	_ = st.SetDeadline(time.Time{})
-
-	go func() {
-		defer clearSlot()
-		dialCtx, dialCancel := context.WithTimeout(laneCtx, tunnel.DefaultRelayDialTimeout)
-		var (
-			videoConn tunnel.ScreenConn
-			inputConn tunnel.ScreenConn
-			err       error
-		)
-		if isDirect {
-			videoConn, inputConn, err = waitDirect(dialCtx)
-		} else {
-			enc, derr := h.relayScreen.DialVideo(dialCtx, gen)
-			if derr == nil {
-				hsF, hsB := enc.HandshakeWireStats()
-				if berr := tunnel.ReconcileScreenHandshake(h.screenBudget, hsF, hsB); berr != nil {
-					_ = enc.Close()
-					err = berr
-				} else {
-					videoConn = enc
-					inputConn = relayInput
-				}
-			} else {
-				err = derr
-			}
-		}
-		dialCancel()
-		if err != nil {
-			if cancelPrep != nil {
-				cancelPrep()
-			}
-			return
-		}
-
-		lane := &tunnel.ScreenLane{
-			Video:        videoConn,
-			Input:        inputConn,
-			Mode:         mode,
-			Path:         sessionPath,
-			Channel:      channel,
-			Gen:          gen,
-			Rights:       h.screenRights,
-			MaxSize:      req.MaxSize,
-			MaxFPS:       req.MaxFPS,
-			VideoBitRate: req.VideoBitRate,
-			OnStalled:    h.carrierLostFor(st),
-		}
-		lane.OnSent = func(seq uint64) { h.noteScreenSent(gen, seq) }
-		h.screenMu.Lock()
-		h.activeScreenLane = lane
-		h.screenSessions++
-		h.screenMu.Unlock()
-
-		_ = h.screenHandler(laneCtx, lane, h.screenBudget)
-		_ = lane.Close()
-	}()
+	_ = h.screen.Serve(ctx, &tunnel.ScreenLane{
+		Control: st, Link: h.session, Rights: h.screenRights,
+		Asked: tunnel.ScreenOpenRequest{MaxSize: req.MaxSize, MaxFPS: req.MaxFPS, VideoBitRate: req.VideoBitRate},
+	}, h.screenHandler)
 }
 
 // encodeBackendError maps every host-side backend error onto a closed,

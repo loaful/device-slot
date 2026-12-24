@@ -24,15 +24,13 @@ import (
 
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/relayproto"
-	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
-	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the v7 lend
-	// bootstrap and post-Accept signaling channel (v1.0.0 clean-slate bump for
-	// platform/kind/require_screen Request fields and four-kind lending).
-	LendALPN = "device-slot-lend/7"
+	// LendALPN is the exact TLS 1.3 ALPN protocol negotiated by the lend
+	// bootstrap and post-Accept signaling channel.
+	LendALPN = "device-slot-lend/8"
 
 	defaultHandshakeTimeout        = 10 * time.Second
 	defaultAcceptTimeout           = 10 * time.Second
@@ -147,7 +145,7 @@ func verifyPinnedConnectionState(cs tls.ConnectionState, alpn string, expectedPu
 
 // CallerServerTLSConfig builds the Caller's TLS 1.3 server config presenting a
 // self-signed cert for C and pinning the Provider's exact client key P=pub(I),
-// with exact ALPN device-slot-lend/7, no resumption, no 0-RTT, and no Web PKI.
+// with exact ALPN device-slot-lend/8, no resumption, no 0-RTT, and no Web PKI.
 func CallerServerTLSConfig(callerPriv ed25519.PrivateKey, expectedRecipientPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	return pinnedServerTLSConfig(LendALPN, callerPriv, expectedRecipientPub, now)
 }
@@ -182,7 +180,7 @@ func pinnedServerTLSConfig(alpn string, priv ed25519.PrivateKey, expectedClientP
 
 // ProviderClientTLSConfig builds the Provider's TLS 1.3 client config
 // presenting a self-signed cert for P=pub(I) and pinning the Caller's exact
-// server key C, with exact ALPN device-slot-lend/7, no resumption, no 0-RTT,
+// server key C, with exact ALPN device-slot-lend/8, no resumption, no 0-RTT,
 // and no Web PKI fallback.
 func ProviderClientTLSConfig(recipientPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
 	return pinnedClientTLSConfig(LendALPN, recipientPriv, expectedCallerPub, now)
@@ -315,26 +313,6 @@ func DialLendHost(ctx context.Context, inv Invitation, configuredBrokers []strin
 	}
 	ws.SetReadLimit(maxBootstrapWSBytes)
 	return ws, nil
-}
-
-// NewLendDataDialer returns a tunnel.DataChannelDialer that routes bulk data
-// over `/v1/data` using the opaque DataRouteID exchanged inside TLS (unlinkable
-// to rid), with redirects and WebSocket compression disabled.
-func NewLendDataDialer(brokerURL, dataRouteID string, httpClient *http.Client) (tunnel.DataChannelDialer, error) {
-	canon, err := NormalizeBrokerURL(brokerURL)
-	if err != nil {
-		return nil, err
-	}
-	if sanitize.Check(sanitize.ID, dataRouteID) != "" {
-		return nil, envelope.New(envelope.CodeInvalidInput, "invalid lend data_route_id")
-	}
-	inner, err := tunnel.NewBrokerDataDialer(canon, NoRedirectHTTPClient(httpClient))
-	if err != nil {
-		return nil, err
-	}
-	return func(ctx context.Context, _leaseID, channel, role string) (*websocket.Conn, error) {
-		return inner(ctx, dataRouteID, channel, role)
-	}, nil
 }
 
 func isASCIIDigits(s string) bool {
@@ -501,6 +479,9 @@ type BootstrapResult struct {
 	Grant     *Grant
 	Token     GrantedPath
 	Signaling *SignalingConn
+	// Secret is the lease secret, held by both sides of this exchange and by
+	// nobody else.
+	Secret []byte
 }
 
 // RunProviderBootstrap runs the Provider (TLS 1.3 client) side of the v3 lend
@@ -626,7 +607,7 @@ func RunProviderBootstrapWithSignaling(
 	if err != nil {
 		return nil, err
 	}
-	res, err := runProviderDecision(ctx, tlsConn, inv.RID, PurposeLend, opts, decision,
+	res, err := runProviderDecision(ctx, tlsConn, inv.RID, opts, decision,
 		func() error { return ValidateProviderClock(inv.ExpiresAtUnix, opts.now()) },
 		func(g *Grant) error { return VerifyGrant(g, req, opts.now()) },
 		time.Unix(inv.ExpiresAtUnix, 0).UTC().Add(ProviderClockSkew),
@@ -650,7 +631,6 @@ func runProviderDecision(
 	ctx context.Context,
 	tlsConn *tls.Conn,
 	rid string,
-	purpose BootstrapPurpose,
 	opts ProviderBootstrapOptions,
 	decision ProviderDecision,
 	checkOffer func() error,
@@ -672,7 +652,7 @@ func runProviderDecision(
 			if denyReason != "" && IsClosedDenyReason(denyReason) {
 				return nil, envelope.New(envelope.CodeInternal, "invalid structured lend deny decision")
 			}
-			// Never transmit arbitrary free text on lend/7 Deny frames.
+			// Never transmit arbitrary free text on lend/8 Deny frames.
 			denyCode = envelope.CodeLeaseNotApproved
 			denyReason = ""
 		case envelope.CodeCapabilityUnsupported:
@@ -845,14 +825,20 @@ func runProviderDecision(
 		rollback()
 		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "caller Accept digest or binding mismatch; lease rolled back")
 	}
+	secret, err := leaseSecret(tlsConn, decision.Grant.Ticket)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
 	// Stop the pre-Grant ctx deadline watcher BEFORE clearing deadlines and
 	// handing the still-open TLS 1.3 connection to post-Accept signaling.
 	stopCtxWatch()
 	_ = tlsConn.SetDeadline(time.Time{})
 	return &BootstrapResult{
 		Grant:     decision.Grant,
-		Token:     newGrantedPath("host", decision.Grant, purpose),
+		Token:     newGrantedPath("host", decision.Grant),
 		Signaling: newSignalingConn(rid, tlsConn, nil),
+		Secret:    secret,
 	}, nil
 }
 
@@ -1324,6 +1310,11 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		if claimed, alreadyConsumed := o.claimAccept(); !claimed {
 			return nil, alreadyConsumed, envelope.New(envelope.CodeSuperseded, "lend invitation rid already accepting or consumed")
 		}
+		secret, err := leaseSecret(tlsConn, g.Ticket)
+		if err != nil {
+			o.releaseAccept()
+			return nil, false, err
+		}
 		acc := Accept{
 			Type:        msgTypeAccept,
 			Version:     ProtocolVersion,
@@ -1362,8 +1353,9 @@ func (o *CallerOffer) ServeBootstrapConnWithSignaling(ctx context.Context, conn 
 		keepOpen = true
 		return &BootstrapResult{
 			Grant:     &g,
-			Token:     newGrantedPath("caller", &g, PurposeLend),
+			Token:     newGrantedPath("caller", &g),
 			Signaling: newSignalingConn(o.Secret.RID, tlsConn, connCleanup),
+			Secret:    secret,
 		}, true, nil
 
 	default:

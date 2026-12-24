@@ -152,6 +152,18 @@
       "worker": "c=101; h=101; c!1008 room lifetime reached; h!1008 room lifetime reached; active=0; c2=101; active=1"
     },
     {
+      "id": "peer-never-joins",
+      "want": "c=101; p=101; c!1008 peer did not join in time; p!1008 peer did not join in time; active=0; h=101; active=1",
+      "go": "c=101; p=101; c!1008 peer did not join in time; p!1008 peer did not join in time; active=0; h=101; active=1",
+      "worker": "c=101; p=101; c!1008 peer did not join in time; p!1008 peer did not join in time; active=0; h=101; active=1"
+    },
+    {
+      "id": "peer-was-there",
+      "want": "c=101; h=101; c!1008 room lifetime reached",
+      "go": "c=101; h=101; c!1008 room lifetime reached",
+      "worker": "c=101; h=101; c!1008 room lifetime reached"
+    },
+    {
       "id": "text-message",
       "want": "c=101; h=101; c!1003 room messages are binary; c2=101; h<up",
       "go": "c=101; h=101; c!1003 room messages are binary; c2=101; h<up",
@@ -175,7 +187,8 @@
   "limits": {
     "max_messages": 1500000,
     "max_bytes": 4294967296,
-    "max_lifetime_sec": 14400
+    "max_lifetime_sec": 14400,
+    "max_unpaired_sec": 60
   },
   "two_hour_lease": {
     "sent": 504000,

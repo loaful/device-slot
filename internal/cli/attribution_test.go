@@ -20,6 +20,7 @@ import (
 	"github.com/loaful/device-slot/internal/tunnel"
 )
 
+// cliFakeFallbackDirect finds no route on either side.
 type cliFakeFallbackDirect struct {
 	reason     tunnel.FallbackReason
 	callerErr  error
@@ -28,22 +29,15 @@ type cliFakeFallbackDirect struct {
 	hostAttr   *tunnel.PathAttribution
 }
 
-func (f *cliFakeFallbackDirect) EstablishCaller(_ context.Context, _ lend.DirectAttemptParams) (*lend.DirectResult, error) {
-	time.Sleep(15 * time.Millisecond)
-	return &lend.DirectResult{Attribution: f.callerAttr}, &lend.DirectFallbackError{
-		Reason:      f.reason,
-		Err:         f.callerErr,
-		Attribution: f.callerAttr,
-	}
-}
+func (f *cliFakeFallbackDirect) LocalInterfaces(lend.GrantedPath) (string, error) { return "", nil }
 
-func (f *cliFakeFallbackDirect) EstablishHost(_ context.Context, _ lend.DirectAttemptParams, _ <-chan lend.PathCandidates) (*lend.DirectResult, error) {
+func (f *cliFakeFallbackDirect) Round(_ context.Context, p lend.RoundParams) (lend.UDPRoute, *tunnel.PathAttribution, error) {
 	time.Sleep(15 * time.Millisecond)
-	return &lend.DirectResult{Attribution: f.hostAttr}, &lend.DirectFallbackError{
-		Reason:      f.reason,
-		Err:         f.hostErr,
-		Attribution: f.hostAttr,
+	err, attr := f.hostErr, f.hostAttr
+	if p.Token.Role() == "caller" {
+		err, attr = f.callerErr, f.callerAttr
 	}
+	return nil, attr, &lend.DirectFallbackError{Reason: f.reason, Err: err, Attribution: attr}
 }
 
 func TestCLIBorrowAndLendAttributionEventsHistoryAndZeroSecretSentinels(t *testing.T) {

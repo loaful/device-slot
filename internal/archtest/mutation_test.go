@@ -78,23 +78,27 @@ func gateMutants() []gateMutant {
 			"\t\t// post-revocation plaintext (S1-09, v0.3.0 spec §8, v0.4.0 spec §5.1).\n\t\tif c.checkDeadline != nil {",
 			"TestGateCounterexampleReadRevokedDrainsNothingAndNeverBlocks"},
 		{"G6_read_post_decrypt",
-			"\t\t\t// Post-decrypt delivery check before handing plaintext to bridge/smux (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
+			"\t\t\t// Post-decrypt delivery check before handing plaintext to its reader (spec §5.1).\n\t\t\tif c.checkDeadline != nil {",
 			"TestGateCounterexampleReadRevokeDuringDecryptDeliversNothing"},
 	} {
 		ms = append(ms, encConnGates(g.id, g.anchor, g.killer)...)
 	}
+	// An Owner Stop of a whole lease that is busy (direct), and of one whose
+	// phone and Owner's terminal are slow.
 	r1 := func(id string, m gateMutant) gateMutant {
 		m.ID = id
 		m.Pkg = "./internal/cli"
-		m.Run = "^TestHarnessR1OwnerStop$"
-		m.Killer = "TestHarnessR1OwnerStop"
-		m.Witness = "R1-WITNESS"
-		m.Env = []string{"DEVICE_SLOT_HARNESS_RUNS=9"}
+		m.Run = "^TestMatrix$/^all$/^stop$/^direct$"
+		m.Killer = "TestMatrix/all/stop/direct"
+		m.Witness = "after the stop"
 		return m
 	}
-	r1bound := func(id string, m gateMutant) gateMutant {
-		m = r1(id, m)
-		m.Witness = "click to access revoked took"
+	r1bound := func(id, at string, m gateMutant) gateMutant {
+		m.ID = id
+		m.Pkg = "./internal/cli"
+		m.Run = "^TestLabOwnerStopDuringSetup$/^" + at + "$/^dead=false$"
+		m.Killer = "TestLabOwnerStopDuringSetup/" + at + "/dead=false"
+		m.Witness = "too slow"
 		return m
 	}
 	harness := func(id, file, anchor, repl, killer, witness string) gateMutant {
@@ -103,8 +107,8 @@ func gateMutants() []gateMutant {
 	}
 	openMutant := func(id, file, anchor, repl string) gateMutant {
 		return gateMutant{ID: id, File: file, Anchor: anchor, Repl: repl, Pkg: "./internal/cli",
-			Run: "^TestHarnessAbandonedOpenNeverReachesDevice$", Killer: "TestHarnessAbandonedOpenNeverReachesDevice",
-			Witness: "abandoned open reached the device"}
+			Run: "^TestLabAbandonedOpenNeverReachesThePhone$", Killer: "TestLabAbandonedOpenNeverReachesThePhone",
+			Witness: "abandoned service reached the phone"}
 	}
 	gate := func(id, anchor, repl, killer string) gateMutant {
 		return gateMutant{ID: id, File: "internal/session/gate.go", Anchor: anchor, Repl: repl,
@@ -174,27 +178,25 @@ func gateMutants() []gateMutant {
 		}),
 		// R1 bound (review S2-2): the Stop waits for the supervisor's
 		// barrier, which is blocked behind the slow lend_active event.
-		r1bound("R1_stop_waits_for_supervisor", gateMutant{
+		r1bound("R1_stop_waits_for_supervisor", "screen", gateMutant{
 			File:   "internal/lend/worker.go",
 			Anchor: "\t\treturn lgate.Revoke(reason)\n\t}",
 			Repl:   "\t\t<-lgate.Done()\n\t\treturn nil\n\t}",
 		}),
-		// R1 bound (review S2-1, moved to the v0.9.0 lease-scoped capture):
-		// device screen cleanup back on the barrier join, through the
-		// parking's Stop close and the attachment's final close.
-		r1bound("R1_screen_park_close_on_barrier", gateMutant{
-			File:   "internal/screen/park.go",
-			Anchor: "\t\tsess.closeInCleanup(reason)",
-			Repl:   "\t\t_ = sess.CloseWithReason(reason)",
-			Also: []gateEdit{{
-				File:   "internal/screen/park.go",
-				Anchor: "\thp.sess, hp.attached = nil, false\n\thp.mu.Unlock()\n\tsess.CloseDeferringDeviceCleanup(endCode)",
-				Repl:   "\thp.sess, hp.attached = nil, false\n\thp.mu.Unlock()\n\t_ = sess.CloseWithReason(endCode)",
+		// R1 bound (review S2-1): device screen cleanup back on the barrier.
+		r1bound("R1_screen_close_on_barrier", "running", gateMutant{
+			File:   "internal/screen/host_screen.go",
+			Anchor: "\t\ts.closeInCleanup(reason)",
+			Repl:   "\t\t_ = s.CloseWithReason(reason)",
+			Also: []gateEdit{{ // the end of the lane may come first
+				File:   "internal/screen/host_screen.go",
+				Anchor: "\tc.CloseDeferringDeviceCleanup(reason)\n",
+				Repl:   "\t_ = c.CloseWithReason(reason)\n",
 			}},
 		}),
 		// R1 bound (review S2-1 follow-up): a Stop during screen startup
 		// waits on the startup rollback's device verification again.
-		r1bound("R1_startup_cleanup_on_barrier", gateMutant{
+		r1bound("R1_startup_cleanup_on_barrier", "screen", gateMutant{
 			File:   "internal/screen/session.go",
 			Anchor: "\t\tif cfg.DeferDeviceCleanup {",
 			Repl:   "\t\tif false && cfg.DeferDeviceCleanup {",
@@ -204,13 +206,13 @@ func gateMutants() []gateMutant {
 		// screen cleanup is still unverified.
 		harness("L_stop_releases_before_cleanup", "internal/lend/worker.go",
 			"\t\t\tr.SetAwaitReusable(lg.awaitReusable)", "\t\t\t_ = r",
-			"TestHarnessLendStopWaitsForVerifiedCleanup", "still unverified"),
+			"TestLabLendStopWaitsForTheCleanup", "screens not verified"),
 		// Review S2-6: the Stop's cause is no longer recorded when it wins,
 		// so a Caller release after the acknowledgement takes the history.
 		harness("L_stop_cause_unrecorded", "internal/lend/worker.go",
 			"\t\tlgate.recordStopCause(tunnel.CloseCause(cause))\n\t\tif inPreGrant.Load() {",
 			"\t\tif inPreGrant.Load() {",
-			"TestHarnessOwnerStopAttributedWhenCallerReleasesAtAccess", "want owner_revoked"),
+			"TestLabStopIsTheOwnersWhenTheCallerLetsGo", "the Owner's history names"),
 		// Spec §11 (review S2-3): an open whose requester left before OKAY
 		// still reaches the device when either side ignores it.
 		openMutant("O_adapter_ignores_requester", "internal/adbadapter/server.go",
@@ -252,20 +254,6 @@ func gateMutants() []gateMutant {
 	ms = append(ms,
 		relayBind("B1_relay_route_binding", "\tb = appendLenStr(b, route)\n", "\t_ = route\n", "other_route"),
 		relayBind("B2_relay_ticket_digest_binding", "\tb = appendLenBytes(b, digest[:])\n", "\t_ = digest\n", "tampered_ticket"),
-	)
-	// Relay screen input on ctl carries the data plane's guards (v0.9.0
-	// spec §12): pre-delivery, receipt, and pre-write checks.
-	ctlScr := func(id, anchor, repl, killer string) gateMutant {
-		return gateMutant{ID: id, File: "internal/tunnel/ctl_screen.go", Anchor: anchor, Repl: repl, Pkg: "./internal/tunnel",
-			Run: "^" + killer + "$", Killer: killer}
-	}
-	ms = append(ms,
-		ctlScr("C1_ctl_screen_pre_delivery", "\t// Pre-delivery check: nothing received before a barrier is returned\n\t// after it.\n\tif err := c.check(); err != nil {", "\tif err := error(nil); err != nil {",
-			"TestCtlScreenBufferedInputNotDeliveredAfterFenceRevoked"),
-		ctlScr("C2_ctl_screen_pre_write", "func (o ctlScreenOut) writable() bool {\n\treturn o.conn.check() == nil", "func (o ctlScreenOut) writable() bool {\n\treturn true",
-			"TestCtlScreenNoHostWriteAfterFenceRevoked"),
-		ctlScr("C3_ctl_screen_barrier_join", "\tdefer s.joinCtlScreenWriter()\n", "",
-			"TestCtlScreenInFlightWriteJoinsTheDataBarrier"),
 	)
 	return ms
 }

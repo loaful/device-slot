@@ -12,24 +12,20 @@ workers_dev = true
 
 [vars]
 PATH_PREFIX = "/slot"
-# Data-channel guardrails against runaway streams on the Free plan
-# (0 disables one; see README.md).
-DATA_MAX_LIFETIME_SEC = "14400"
-DATA_IDLE_TIMEOUT_SEC = "3600"
-DATA_MAX_BYTES = "1073741824"
-DATA_MAX_FRAMES = "200000"
 # What one stay of a lease room may use, all lanes and both directions. A
 # two-hour relay lease with picture and input is about 504,000 messages.
 ROOM_MAX_LIFETIME_SEC = "14400"
+# A stay that only one role ever joined ends after this long.
+ROOM_MAX_UNPAIRED_SEC = "60"
 ROOM_MAX_MESSAGES = "1500000"
 ROOM_MAX_BYTES = "4294967296"
 
-# Singleton broker status and quota ledger for /v1/lend, /v1/data, and /v1/room.
+# Singleton broker status and quota ledger for /v1/lend and /v1/room.
 [[durable_objects.bindings]]
 name = "LEDGER"
 class_name = "ChannelLedger"
 
-# One object per `<lease_id>/<channel>` data splice or `/lend/<rid>` rendezvous.
+# One object per /v1/lend rendezvous. Renaming the class needs a migration.
 [[durable_objects.bindings]]
 name = "DATA"
 class_name = "DataChannel"

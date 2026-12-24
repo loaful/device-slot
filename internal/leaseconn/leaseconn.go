@@ -10,6 +10,7 @@
 package leaseconn
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -58,53 +59,29 @@ var alpns = [route.Classes]string{
 
 // Room opens room sockets (internal/roomroute).
 type Room interface {
-	Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) (cancel func())
+	Dial(sel *route.Selector, c route.Class, n uint64, deliver func(route.Class, []byte)) route.Dialing
 }
 
 // Config is one side of one lease.
 type Config struct {
-	Caller bool
-	Mode   route.Mode
-	Ticket *tunnel.Ticket
-	// Key is this side's own key: Csk on the Caller, Hsk on the Host. The
-	// ticket pins the peer's.
-	Key ed25519.PrivateKey
-	// Secret is the lease secret both sides hold from the Grant exchange.
-	Secret []byte
-	Room   Room
-
-	// Round runs one ICE round, and Addresses digests the local addresses it
-	// would use. Both are nil under forced relay.
-	Round     RoundFunc
-	Addresses func() string
-	// TURN says that this Host has a TURN server to offer.
-	TURN bool
-
-	// CheckFence and CheckDeadline gate every byte of payload. The control
-	// stream outlives the access to the device by a moment, to say why it
-	// ended, and has its own two.
-	CheckFence       tunnel.FenceCheck
-	CheckDeadline    tunnel.DeadlineCheck
-	CheckCtlFence    tunnel.FenceCheck
-	CheckCtlDeadline tunnel.DeadlineCheck
-	Now              func() time.Time
-
-	// OnCommit runs on the Host when the Caller has confirmed the lease, and
-	// before the Caller learns that the Host did. An error refuses it.
-	OnCommit func(tunnel.PathKind) error
-	// OnStatus receives every change of the routes, in order.
-	OnStatus    func(Status)
-	OnBootPhase func(string)
-	// OnPictureFell reports that a picture too big for the room lost its
-	// route and must start over at the room's tier.
-	OnPictureFell func()
+	lend.LeaseConfig
+	Room Room
 	// Observe receives the selector's events (tests and measurements).
 	Observe func(route.Event)
+	// Grace is how long the lease lives without any route, default Grace
+	// (tests).
+	Grace time.Duration
 }
 
-// Status is what a lease shows of its network.
-type Status struct {
-	Path tunnel.PathKind // the serving route, or the last one that served
+var modes = map[lend.TransportMode]route.Mode{
+	lend.TransportAuto: route.Auto, lend.TransportDirect: route.DirectOnly, lend.TransportRelay: route.RelayOnly,
+}
+
+var _ lend.Lease = (*Conn)(nil)
+
+// status is what a lease knows of its network.
+type status struct {
+	path tunnel.PathKind // the serving route, or the last one that served
 	route.Status
 }
 
@@ -127,12 +104,14 @@ type Conn struct {
 	streamsOpened atomic.Uint64
 	heard         [route.Classes]atomic.Int64 // when a packet last arrived, in Unix nanoseconds
 	bytes         counters
+	pictureFell   atomic.Pointer[func()] // of a picture too big for the room
 
 	mu         sync.Mutex
 	dataClosed bool
 	streams    map[*guarded]struct{}
 	paths      [2]tunnel.PathKind // of the direct and the TURN route
-	status     Status
+	status     status
+	timing     lend.LeaseTiming
 	changed    chan struct{} // closed at the next change of status
 
 	statusWake chan struct{}
@@ -161,6 +140,10 @@ func New(cfg Config) (*Conn, error) {
 	if cfg.Ticket == nil || len(cfg.Key) != ed25519.PrivateKeySize || cfg.Room == nil {
 		return nil, envelope.New(envelope.CodeInvalidInput, "lease transport requires a ticket, a key and a room")
 	}
+	mode, ok := modes[cfg.Transport]
+	if !ok {
+		return nil, envelope.New(envelope.CodeInvalidInput, "lease transport requires a transport mode")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -183,9 +166,9 @@ func New(cfg Config) (*Conn, error) {
 	c.rounds = newRounds(c)
 	c.status.Serving = route.None
 	rc := route.Config{
-		Caller: cfg.Caller, Mode: cfg.Mode, Keys: keys,
+		Caller: cfg.Caller, Mode: mode, Keys: keys,
 		Now: func() time.Duration { return time.Since(c.start) },
-		Dial: func(k route.Class, n uint64) func() {
+		Dial: func(k route.Class, n uint64) route.Dialing {
 			return cfg.Room.Dial(c.sel, k, n, c.deliverRoom)
 		},
 		PathChanged: func(k route.Class, window int64) { c.lanes[k].pathChanged(window) },
@@ -232,7 +215,7 @@ func (c *Conn) clock() {
 		case <-t.C:
 			c.sel.Tick()
 			c.giveUpUnrouted()
-			if c.sel.Unheard() > Grace {
+			if c.sel.Unheard() > cmp.Or(c.cfg.Grace, Grace) {
 				c.end(tunnel.CauseLivenessLost)
 				return
 			}
@@ -248,44 +231,69 @@ func (c *Conn) notify() {
 		case <-c.ctx.Done():
 			return
 		case <-c.fellWake:
-			if c.cfg.OnPictureFell != nil {
-				c.cfg.OnPictureFell()
+			if fell := c.pictureFell.Load(); fell != nil {
+				(*fell)()
 			}
 		case <-c.statusWake:
 			st := c.sel.Status()
 			c.mu.Lock()
-			next := Status{Path: c.status.Path, Status: st}
+			next := status{path: c.status.path, Status: st}
 			switch st.Serving {
 			case route.Direct, route.TURN:
-				next.Path = c.paths[st.Serving]
+				next.path = c.paths[st.Serving]
 			case route.Relay:
-				next.Path = tunnel.PathRelay
+				next.path = tunnel.PathRelay
 			}
 			same := next == c.status
 			if !same {
+				if next.Met && !c.status.Met {
+					c.timing.Met = time.Now()
+				}
 				c.status = next
 				close(c.changed)
 				c.changed = make(chan struct{})
 			}
 			c.mu.Unlock()
-			if !same && c.cfg.OnStatus != nil {
-				c.cfg.OnStatus(next)
+			if !same && c.cfg.OnLink != nil {
+				c.cfg.OnLink(c.LinkStatus())
 			}
 		}
 	}
 }
 
-// Status is the current state of the routes.
-func (c *Conn) Status() Status {
+// Path is the kind of route that serves, or the last one that did.
+func (c *Conn) Path() tunnel.PathKind {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.status
+	return c.status.path
 }
 
-func (c *Conn) servingPath() tunnel.PathKind { return c.Status().Path }
+// LinkStatus is the state of the routes as a lease shows it.
+func (c *Conn) LinkStatus() lend.LinkStatus {
+	c.mu.Lock()
+	st := c.status
+	c.mu.Unlock()
+	out := lend.LinkStatus{
+		State: lend.LinkStateLive, Path: string(st.path), Epoch: uint64(st.Epoch),
+		RTTMs: lend.RTTMs(c.RTT()), Reconnects: st.Reconnects, Switches: st.Switches,
+	}
+	if st.Reconnecting {
+		out.State = lend.LinkStateReconnecting
+	}
+	select {
+	case <-c.done:
+		return out.Ended()
+	default:
+		return out
+	}
+}
 
-// Path is the kind of route that serves, or the last one that did.
-func (c *Conn) Path() tunnel.PathKind { return c.servingPath() }
+// Timing is how long the parts of the handshake took.
+func (c *Conn) Timing() lend.LeaseTiming {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.timing
+}
 
 // RTT is the round trip of the serving route, 0 before one was measured.
 func (c *Conn) RTT() time.Duration { return c.sel.RTT() }
@@ -297,21 +305,23 @@ func (c *Conn) Busy() (release func()) {
 	return sync.OnceFunc(func() { c.sel.Open(-1) })
 }
 
-// SetPictureHigh says whether the picture now sent is too big for the room.
-func (c *Conn) SetPictureHigh(high bool) { c.sel.SetPictureHigh(high) }
+// HoldPicture says that the picture now sent is too big for the room, and what
+// to do when it has to go there after all. nil says that it is not.
+func (c *Conn) HoldPicture(fell func()) {
+	if fell == nil {
+		c.sel.SetPictureHigh(false)
+		c.pictureFell.Store(nil)
+		return
+	}
+	c.pictureFell.Store(&fell)
+	c.sel.SetPictureHigh(true)
+}
 
 // UseRoom lets the lease begin over the room.
 func (c *Conn) UseRoom() { c.sel.UseRoom() }
 
-// UDP is one UDP route (internal/p2p.Route).
-type UDP interface {
-	route.Link
-	Path() tunnel.PathKind
-	Read([]byte) (int, error)
-}
-
 // AddRoute installs a UDP route that both sides just found.
-func (c *Conn) AddRoute(r UDP) error {
+func (c *Conn) AddRoute(r lend.UDPRoute) error {
 	if c.access.Err() != nil {
 		_ = r.Close()
 		return envelope.New(envelope.CodeSlotOffline, "the lease has ended")
@@ -376,11 +386,23 @@ func (c *Conn) Handshake(ctx context.Context) error {
 	if err == nil {
 		err = c.connect(ctx)
 	}
+	connected := time.Now()
 	if err == nil {
 		err = c.commit(ctx)
 	}
+	c.mu.Lock()
+	if met := c.timing.Met; !met.IsZero() {
+		c.timing.QUIC, c.timing.Commit = max(connected.Sub(met), 0), time.Since(connected)
+	}
+	c.mu.Unlock()
 	if err != nil {
 		c.end(tunnel.CausePathNegotiationLost)
+		// The Caller's side of a TLS 1.3 handshake is done before the Host
+		// looks at its key, so a refusal may only show in the commit.
+		var te *quic.TransportError
+		if errors.As(err, &te) && te.ErrorCode.IsCryptoError() {
+			return bindingFailed("TLS")
+		}
 		return err
 	}
 	for i := range c.lanes {
@@ -462,10 +484,6 @@ func (c *Conn) connectLane(ctx context.Context, k route.Class) error {
 		q, err = ln.Accept(ctx)
 	}
 	if err != nil {
-		var te *quic.TransportError
-		if errors.As(err, &te) && te.ErrorCode.IsCryptoError() {
-			return bindingFailed("TLS")
-		}
 		return publicError(err)
 	}
 	l.established(q, since)
@@ -589,10 +607,11 @@ func (c *Conn) end(cause tunnel.CloseCause) {
 				said.Go(func() { _ = q.CloseWithError(code, "") })
 			}
 		}
-		told := make(chan struct{})
+		told, until := make(chan struct{}), time.Now().Add(goodbye)
 		go func() { said.Wait(); close(told) }()
 		select {
 		case <-told:
+			c.sel.Flush(route.Interactive, time.Until(until))
 		case <-time.After(goodbye):
 		}
 		c.sel.Close()

@@ -2,20 +2,20 @@ package lend
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/route"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -28,21 +28,13 @@ const (
 	TransportDirect TransportMode = "direct"
 	TransportRelay  TransportMode = "relay"
 
-	// DirectALPN is the exact TLS 1.3 ALPN negotiated on the direct QUIC
-	// connection (v0.7.0 clean-slate bump matching LendALPN v5 and ctl
-	// attribution support).
-	DirectALPN = "device-slot-data/7"
-
 	// DefaultSTUNURI is the publicly disclosed default STUN server used for
 	// bounded post-Accept srflx gathering when STUN is enabled (spec §3, §9 C6).
 	DefaultSTUNURI = "stun:stun.cloudflare.com:3478"
 
 	// Direct path timing and candidate bounds (v0.7.0 spec §1 D1.4).
-	// DefaultDirectTimeout is the ICE connect budget (stays 5 s).
-	// DefaultDirectHandshakeTimeout is the independent post-selection budget
-	// for QUIC TLS 1.3 + dual-lane E2EE handshakes.
+	// DefaultDirectTimeout is the budget of the Caller's first ICE round.
 	DefaultDirectTimeout            = 5 * time.Second
-	DefaultDirectHandshakeTimeout   = 3 * time.Second
 	MinDirectTimeout                = 1 * time.Second
 	MaxDirectTimeout                = 30 * time.Second
 	DefaultSTUNGatherTimeout        = 1 * time.Second
@@ -208,7 +200,6 @@ func ParseSTUNHostPort(uri string) (host string, port int, err error) {
 // GrantedPath whose EffectiveTransport != TransportRelay.
 type GrantedPath struct {
 	sealed             bool
-	purpose            BootstrapPurpose
 	role               string // "caller" or "host"
 	rid                string
 	leaseID            string
@@ -217,13 +208,12 @@ type GrantedPath struct {
 	effectiveSTUN      bool
 }
 
-func newGrantedPath(role string, g *Grant, purpose BootstrapPurpose) GrantedPath {
+func newGrantedPath(role string, g *Grant) GrantedPath {
 	if g == nil || g.Ticket == nil {
 		return GrantedPath{}
 	}
 	return GrantedPath{
 		sealed:             true,
-		purpose:            purpose,
 		role:               role,
 		rid:                g.RID,
 		leaseID:            g.Ticket.LeaseID,
@@ -241,32 +231,6 @@ func (t GrantedPath) Valid() bool {
 		t.leaseID != "" &&
 		t.fence > 0 &&
 		t.effectiveTransport.Valid()
-}
-
-// BootstrapPurpose names the authenticated bootstrap that minted a
-// GrantedPath: a Direction 2 lend (device-slot-lend/7) or a pre-authorized
-// claim (device-slot-claim/1).
-type BootstrapPurpose string
-
-const (
-	PurposeLend  BootstrapPurpose = "lend"
-	PurposeClaim BootstrapPurpose = "claim"
-)
-
-// RequiresCallerSig reports whether every data-lane carrier of this session
-// must carry the Caller's CallerSig by the ticket's CallerIDPub: true exactly
-// for sessions minted by the claim bootstrap. Direction 2 hosts keep
-// accepting shipped Callers that send no CallerSig.
-func (t GrantedPath) RequiresCallerSig() bool { return t.sealed && t.purpose == PurposeClaim }
-
-// HostCallerSigPub is the key a Host requires as CallerSig on every
-// data-lane carrier of the session boot minted: the ticket's CallerIDPub on
-// a claim session, nil (CallerSig not required) on a Direction 2 session.
-func HostCallerSigPub(boot *BootstrapResult) ed25519.PublicKey {
-	if boot == nil || boot.Grant == nil || boot.Grant.Ticket == nil || !boot.Token.RequiresCallerSig() {
-		return nil
-	}
-	return append(ed25519.PublicKey(nil), boot.Grant.Ticket.CallerIDPub...)
 }
 
 func (t GrantedPath) Role() string                      { return t.role }
@@ -317,8 +281,8 @@ func (m PathCandidates) Validate(expectedRID string) error {
 	return nil
 }
 
-// PathChoose is sent ONLY by the Caller on `/v1/lend` after closing its direct
-// ICE/QUIC resources to instruct Provider to transition to relay dial (spec §4).
+// PathChoose is sent ONLY by the Caller on `/v1/lend` and lets the lease
+// begin over the relay as well: direct found nothing, or not yet.
 type PathChoose struct {
 	Type    string                `json:"type"`
 	Version int                   `json:"v"`
@@ -358,7 +322,7 @@ type SignalingMessage struct {
 // after Accept until Caller closes it after path commit (spec §3).
 type SignalingConn struct {
 	rid       string
-	conn      signalConn
+	conn      *tls.Conn
 	closeConn func()
 	cleanup   func()
 
@@ -366,16 +330,6 @@ type SignalingConn struct {
 	readMu    sync.Mutex
 	closeOnce sync.Once
 	closedCh  chan struct{}
-}
-
-// signalConn is the transport under a SignalingConn: the mutually pinned
-// TLS 1.3 /v1/lend conn at activation, or the authenticated signaling ladder
-// lane of a direct recovery.
-type signalConn interface {
-	io.Reader
-	io.Writer
-	SetReadDeadline(time.Time) error
-	SetWriteDeadline(time.Time) error
 }
 
 func newSignalingConn(rid string, tlsConn *tls.Conn, cleanup func()) *SignalingConn {
@@ -394,6 +348,23 @@ func (s *SignalingConn) RID() string {
 		return ""
 	}
 	return s.rid
+}
+
+// leaseSecretLabel names the export of the Grant exchange's TLS session that
+// is the lease secret.
+const leaseSecretLabel = "EXPORTER-device-slot-lease-secret"
+
+// leaseSecret derives the secret of the lease tk grants from the Grant
+// exchange itself, which only the two sides of that exchange can do. The keys
+// of the lease's route frames and its room at the broker come from it.
+func leaseSecret(conn *tls.Conn, tk *tunnel.Ticket) ([]byte, error) {
+	digest := tunnel.TicketDigest(tk)
+	cs := conn.ConnectionState()
+	secret, err := cs.ExportKeyingMaterial(leaseSecretLabel, digest[:], 32)
+	if err != nil {
+		return nil, envelope.New(envelope.CodeApprovalBindingFailed, "lend TLS session cannot export the lease secret")
+	}
+	return secret, nil
 }
 
 // Close closes the underlying TLS 1.3 and WebSocket connections idempotently.
@@ -554,65 +525,6 @@ func (s *SignalingConn) ReadMessage(ctx context.Context) (SignalingMessage, erro
 
 // --- Direct Path Interface (consumed by internal/lend & internal/cli; implemented by internal/p2p) ---
 
-// DirectBudgets holds the clamped ICE connect budget, post-selection QUIC +
-// dual-lane handshake budget, combined direct attempt cap, and total
-// post-Accept signaling/pre-Commit cap (v0.7.0 spec §1 D1.4).
-type DirectBudgets struct {
-	ICETimeout       time.Duration
-	HandshakeTimeout time.Duration
-	DirectTotal      time.Duration
-	PostAcceptCap    time.Duration
-}
-
-// ComputeDirectBudgets clamps the split ICE connect budget and post-selection
-// QUIC + dual-lane handshake budget against every outer bound: remaining lease
-// lifetime, owner wait cap, broker paired grace, and post-Accept total cap.
-// Pass <= 0 for any optional bound to use its default (or omit leaseRem when
-// unbounded). A negative leaseRem yields all-zero budgets.
-func ComputeDirectBudgets(iceTimeout, handshakeTimeout, leaseRem, ownerWaitCap, brokerPairedGrace, postAcceptCap time.Duration) DirectBudgets {
-	if leaseRem < 0 {
-		return DirectBudgets{}
-	}
-	if iceTimeout <= 0 {
-		iceTimeout = DefaultDirectTimeout
-	}
-	if handshakeTimeout <= 0 {
-		handshakeTimeout = DefaultDirectHandshakeTimeout
-	}
-	capDur := postAcceptCap
-	if capDur <= 0 {
-		capDur = DefaultPostAcceptNegotiationCap
-	}
-	if brokerPairedGrace <= 0 {
-		brokerPairedGrace = DefaultBrokerPairedGrace
-	}
-	if capDur > brokerPairedGrace {
-		capDur = brokerPairedGrace
-	}
-	if ownerWaitCap > 0 && capDur > ownerWaitCap {
-		capDur = ownerWaitCap
-	}
-	if leaseRem > 0 && capDur > leaseRem {
-		capDur = leaseRem
-	}
-	if iceTimeout > capDur {
-		iceTimeout = capDur
-	}
-	if handshakeTimeout > capDur {
-		handshakeTimeout = capDur
-	}
-	directTotal := iceTimeout + handshakeTimeout
-	if directTotal > capDur {
-		directTotal = capDur
-	}
-	return DirectBudgets{
-		ICETimeout:       iceTimeout,
-		HandshakeTimeout: handshakeTimeout,
-		DirectTotal:      directTotal,
-		PostAcceptCap:    capDur,
-	}
-}
-
 // DirectFallbackError classifies a pure reachability failure during direct
 // ICE/QUIC negotiation that permits Caller (in auto mode) to fall back to relay.
 // Security/policy/binding/fence/deadline failures MUST NEVER return this error.
@@ -645,69 +557,11 @@ func AsDirectFallbackError(err error) (*DirectFallbackError, bool) {
 	return nil, false
 }
 
-// DirectAttemptParams carries post-Accept credentials, hooks, and local budgets
-// for one direct ICE+QUIC establishment attempt.
-type DirectAttemptParams struct {
-	// Token is the unforgeable post-Accept GrantedPath capability.
-	Token        GrantedPath
-	Signaling    *SignalingConn
-	SignalingCtx context.Context // optional outer /v1/lend lifetime ctx (never cancelled by directCtx so live WebSockets survive direct fallback/commit)
-	Ticket       *tunnel.Ticket
-
-	// Caller-side credentials (used by EstablishCaller).
-	CallerPriv      ed25519.PrivateKey // Csk
-	CallerDataPriv  *ecdh.PrivateKey   // Xc
-	ExpectedHostPub ed25519.PublicKey  // Hsk pub
-
-	// Host-side credentials (used by EstablishHost).
-	HostPriv          ed25519.PrivateKey // Hsk
-	HostEphPriv       *ecdh.PrivateKey   // Xh
-	ExpectedCallerPub ed25519.PublicKey  // Csk pub
-
-	// Record-layer live security & deadline checks.
-	CheckFence       tunnel.FenceCheck
-	CtlCheckFence    tunnel.FenceCheck
-	CheckDeadline    tunnel.DeadlineCheck
-	CtlCheckDeadline tunnel.DeadlineCheck
-
-	// Local-only STUN config (never populated from peer).
-	STUNURI           string
-	STUNGatherTimeout time.Duration
-	// Owner-only TURN/UDP config (never populated on Caller, never from peer,
-	// and never read or allocated under forced relay or forced direct).
-	TURNURI        string
-	TURNCredential TURNCredentialProvider
-	// Class restricts a governed candidate's ICE pairs (v0.9.0 spec §9
-	// order direct -> TURN -> relay): ClassTURN pairs only with the owner's
-	// TURN relay candidates, ClassDirect never allocates or accepts TURN.
-	Class                  PathClass
-	DirectTimeout          time.Duration // ICE connect budget (default 5 s)
-	DirectHandshakeTimeout time.Duration // post-selection QUIC + dual-lane handshake budget (default 3 s)
-	Epoch                  uint64
-	Watchdog               tunnel.WatchdogConfig
-	Now                    func() time.Time
-	NowMono                func() time.Duration
-	OnCommit               func(path tunnel.PathKind, epoch uint64) error
-	// CommitGuard is the Host floor check for a recovery carrier (v0.9.0
-	// spec §6.3), installed on the Session before it reads ctl.
-	CommitGuard func(path tunnel.PathKind, base, epoch uint64) error
-}
-
-// DirectResult holds the established direct Session (wrapping 2 native QUIC
-// streams running the unified Goal 02 smux v2 + EncryptedConn + ctl stack)
-// and optional zero-secret direct-attempt attribution.
-type DirectResult struct {
-	Session     *tunnel.Session
-	Attribution *tunnel.PathAttribution
-}
-
-// DirectProvider establishes a direct ICE/QUIC tunnel.Session after Accept.
-// Implemented exclusively by internal/p2p and injected from internal/cli.
 // PathClass restricts the ICE pairs of a direct attempt.
 type PathClass string
 
 const (
-	// ClassAny pairs on any allowed candidate (epoch 1 and recovery).
+	// ClassAny pairs on any allowed candidate (the first round).
 	ClassAny PathClass = ""
 	// ClassDirect pairs only host/srflx candidates: no TURN allocation.
 	ClassDirect PathClass = "direct"
@@ -715,29 +569,125 @@ const (
 	ClassTURN PathClass = "turn"
 )
 
-// CandidateClass is the ICE class of a governed candidate for path: a
-// TURN candidate pairs only through the owner's relay, a direct-tier one
-// never uses TURN.
-func CandidateClass(path tunnel.PathKind) PathClass {
-	if path == tunnel.PathTurnUDP {
-		return ClassTURN
-	}
-	return ClassDirect
+// RoundParams is what one ICE round of a lease needs. Every address, socket
+// and TURN allocation stays behind the post-Accept GrantedPath gate, whichever
+// round of the lease it is.
+type RoundParams struct {
+	Token               GrantedPath
+	TicketExpiresAtUnix int64
+	STUNURI             string
+	STUNGatherTimeout   time.Duration
+	// Owner-only TURN/UDP, never populated on the Caller.
+	TURNURI        string
+	TURNCredential TURNCredentialProvider
+	CheckDeadline  tunnel.DeadlineCheck
+	Now            func() time.Time
+	RoundRequest
 }
 
+// RoundRequest is what differs from one round of a lease to the next. Send
+// carries this side's candidate waves to the peer, Remote brings the peer's.
+type RoundRequest struct {
+	Class   PathClass
+	Timeout time.Duration // default DefaultDirectTimeout
+	Send    func(context.Context, PathCandidates) error
+	Remote  <-chan PathCandidates
+}
+
+// RoundFunc runs one ICE round until ctx ends.
+type RoundFunc func(ctx context.Context, r RoundRequest) (UDPRoute, *tunnel.PathAttribution, error)
+
+// UDPRoute is one UDP route between the two sides of a lease, pinned to its
+// sockets. It carries opaque frames.
+type UDPRoute interface {
+	route.Link
+	Path() tunnel.PathKind
+	Read([]byte) (int, error)
+}
+
+// DirectProvider finds UDP routes after Accept. Implemented exclusively by
+// internal/p2p and injected from internal/cli.
 type DirectProvider interface {
-	// EstablishCaller runs ICE (controlling) + QUIC client + 2-lane handshakes
-	// and returns a unified tunnel.Session ready for Caller's single Commit.
-	EstablishCaller(ctx context.Context, p DirectAttemptParams) (*DirectResult, error)
-
-	// EstablishHost runs ICE (controlled) + QUIC server + 2-lane handshakes.
-	// Incoming SignalingConn messages are delivered via remoteCandCh; if the
-	// remote peer chooses relay or /v1/lend closes before direct completes,
-	// ctx is cancelled by the Provider state machine.
-	EstablishHost(ctx context.Context, p DirectAttemptParams, remoteCandCh <-chan PathCandidates) (*DirectResult, error)
+	// Round runs one ICE round, controlling on the Caller. The attribution is
+	// never nil once sockets were involved.
+	Round(ctx context.Context, p RoundParams) (UDPRoute, *tunnel.PathAttribution, error)
+	// LocalInterfaces digests the local addresses a round would gather from,
+	// "" while there is none. It opens no socket.
+	LocalInterfaces(token GrantedPath) (string, error)
 }
 
-// --- Direct QUIC TLS 1.3 Pinning Helpers (reusing bootstrap.go helpers, spec §2) ---
+// LeaseConfig is one side of one lease's transport.
+type LeaseConfig struct {
+	Caller    bool
+	Transport TransportMode
+	Ticket    *tunnel.Ticket
+	// Key is this side's own key: Csk on the Caller, Hsk on the Host. The
+	// ticket pins the peer's.
+	Key ed25519.PrivateKey
+	// Secret is the lease secret both sides hold from the Grant exchange
+	// (BootstrapResult.Secret).
+	Secret     []byte
+	Broker     string
+	HTTPClient *http.Client // nil in production
+
+	// Round runs one ICE round, and Addresses digests the local addresses it
+	// would use. Both are nil under forced relay.
+	Round     RoundFunc
+	Addresses func() string
+	// TURN says that this Host has a TURN server to offer.
+	TURN bool
+
+	// CheckFence and CheckDeadline gate every byte of payload. The control
+	// stream outlives the access to the device by a moment, to say why it
+	// ended, and has its own two.
+	CheckFence       tunnel.FenceCheck
+	CheckDeadline    tunnel.DeadlineCheck
+	CheckCtlFence    tunnel.FenceCheck
+	CheckCtlDeadline tunnel.DeadlineCheck
+	Now              func() time.Time
+
+	// OnLink receives every change of the routes, in order.
+	OnLink      func(LinkStatus)
+	OnBootPhase func(string)
+}
+
+// LeaseTiming is how long the parts of a lease's handshake took.
+type LeaseTiming struct {
+	Met          time.Time // when a route first answered
+	QUIC, Commit time.Duration
+}
+
+// Lease is the transport of one lease (internal/leaseconn, injected from
+// internal/cli): connections that live as long as the lease, over routes that
+// come and go below them.
+type Lease interface {
+	tunnel.LeaseLink
+
+	// FirstRound runs a round whose candidates travel on the /v1/lend
+	// channel, before the lease has any, and adds the route it finds.
+	FirstRound(ctx context.Context, r RoundRequest) (*tunnel.PathAttribution, error)
+	// UseRoom lets the lease begin over the relay.
+	UseRoom()
+	// Handshake makes the connections over whatever route appears first and
+	// commits the lease. After an error the lease has ended.
+	Handshake(ctx context.Context) error
+	Timing() LeaseTiming
+
+	// SetSetup records how the first route was found: how long it took, and
+	// why it was not direct.
+	SetSetup(took time.Duration, why tunnel.FallbackReason)
+	SetLocalAttribution(a tunnel.PathAttribution)
+	SendAttribution(ctx context.Context, a tunnel.PathAttribution) error
+	SendBootPhase(ctx context.Context, phase string) error
+
+	LinkStatus() LinkStatus
+	RTT() time.Duration
+}
+
+// LeaseOpener prepares the transport of a lease. It has no route yet.
+type LeaseOpener func(LeaseConfig) (Lease, error)
+
+// --- TLS 1.3 pinning of a lease's QUIC connections (reusing bootstrap.go helpers, spec §2) ---
 
 func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.PublicKey, alpn string) error {
 	if cs.Version != tls.VersionTLS13 {
@@ -760,13 +710,6 @@ func verifyDirectConnectionState(cs tls.ConnectionState, expectedPub ed25519.Pub
 		return err
 	}
 	return nil
-}
-
-// DirectServerTLSConfig builds the Provider/Host QUIC TLS 1.3 server config:
-// presents self-signed Ed25519 cert for Hsk, pins Caller's Csk public key C,
-// enforces TLS 1.3, exact ALPN device-slot-data/7, no 0-RTT, no session tickets.
-func DirectServerTLSConfig(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
-	return PinnedServerTLS(hostPriv, expectedCallerPub, now, DirectALPN)
 }
 
 // PinnedServerTLS is the Host's TLS 1.3 config for one QUIC connection of a
@@ -795,13 +738,6 @@ func PinnedServerTLS(hostPriv ed25519.PrivateKey, expectedCallerPub ed25519.Publ
 			return verifyDirectConnectionState(cs, pin, alpn)
 		},
 	}, nil
-}
-
-// DirectClientTLSConfig builds the Caller QUIC TLS 1.3 client config:
-// presents self-signed Ed25519 cert for Csk, pins Host's Hsk public key H,
-// enforces TLS 1.3, exact ALPN device-slot-data/7, no 0-RTT, no session tickets.
-func DirectClientTLSConfig(callerPriv ed25519.PrivateKey, expectedHostPub ed25519.PublicKey, now time.Time) (*tls.Config, error) {
-	return PinnedClientTLS(callerPriv, expectedHostPub, now, DirectALPN)
 }
 
 // PinnedClientTLS is the Caller's side of PinnedServerTLS.

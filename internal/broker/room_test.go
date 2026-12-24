@@ -206,6 +206,34 @@ func TestRoomDeadPeerReleasesTheSender(t *testing.T) {
 	}
 }
 
+// A peer that lost its network comes back on a new socket while a message for
+// the old one is stuck: what follows reaches the new one at once.
+func TestRoomReplacedPeerReleasesTheSender(t *testing.T) {
+	base, _ := startRoomBroker(t, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	k := newRoomKeys()
+	_ = mustJoin(t, ctx, base, k, relayproto.RoleHost, relayproto.RoomLaneBulk) // never reads
+	c := mustJoin(t, ctx, base, k, relayproto.RoleCaller, relayproto.RoomLaneBulk)
+	fillUntilBlocked(ctx, c)
+	h2 := mustJoin(t, ctx, base, k, relayproto.RoleHost, relayproto.RoomLaneBulk)
+	h2.SetReadLimit(-1)
+	joined := time.Now()
+	go func() { _ = c.Write(ctx, websocket.MessageBinary, []byte("next")) }()
+	for {
+		_, raw, err := h2.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) == "next" {
+			break
+		}
+	}
+	if d := time.Since(joined); d > time.Second {
+		t.Fatalf("the new socket waited %v for the old one", d)
+	}
+}
+
 // Joins, replacements, leaves and lifetime ends in any order leave no room and
 // no count behind.
 func TestRoomChurnLeavesNothing(t *testing.T) {

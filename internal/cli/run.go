@@ -21,6 +21,7 @@ import (
 	"github.com/loaful/device-slot/internal/lock"
 	"github.com/loaful/device-slot/internal/proc"
 	"github.com/loaful/device-slot/internal/registry"
+	"github.com/loaful/device-slot/internal/tunnel"
 	"github.com/loaful/device-slot/internal/upgrade"
 )
 
@@ -79,6 +80,9 @@ type Process struct {
 	// override remote screen readiness budgets in Go tests. Main never sets them.
 	ScreenInitialHelloTimeout  time.Duration
 	RequiredScreenReadyTimeout time.Duration
+	// ScreenAsk lowers the encoder's ceilings for a borrowed Android screen in
+	// Go tests. Main never sets it.
+	ScreenAsk tunnel.ScreenOpenRequest
 
 	// BrokerHTTPClient optionally overrides the HTTP client `borrow claim`
 	// dials the broker with, so Go tests can observe that a refused link
@@ -111,6 +115,7 @@ type cliServices struct {
 	lendUILongPollMaxWait      time.Duration
 	wdaFetch                   *upgrade.WDAFetchConfig
 	screenInitialHelloTimeout  time.Duration
+	screenAsk                  tunnel.ScreenOpenRequest
 	requiredScreenReadyTimeout time.Duration
 	acquireConfigLock          func(context.Context, string, string, time.Duration) (*lock.Handle, error)
 	detach                     *detachHandoff
@@ -305,7 +310,7 @@ func Execute(reg *registry.Registry, p Process) (code int) {
 		NoInput:  g.NoInput,
 		Streams:  p.Streams,
 		Registry: reg,
-		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock, detach: p.detach, brokerHTTPClient: p.BrokerHTTPClient},
+		Services: cliServices{adb: p.ADB, ios: p.IOS, proc: p.Proc, executable: p.Executable, releases: p.Releases, mac: p.Mac, lendPresenter: p.LendPresenter, allowSyntheticTTY: p.AllowSyntheticTTY, nowMono: p.NowMono, directProvider: p.DirectProvider, upstreamDialer: p.UpstreamDialer, lendUIUnattendedPicker: p.LendUIUnattendedPicker, lendUILongPollMaxWait: p.LendUILongPollMaxWait, wdaFetch: p.WDAFetch, screenInitialHelloTimeout: p.ScreenInitialHelloTimeout, screenAsk: p.ScreenAsk, requiredScreenReadyTimeout: p.RequiredScreenReadyTimeout, acquireConfigLock: p.acquireConfigLock, detach: p.detach, brokerHTTPClient: p.BrokerHTTPClient},
 	}
 	res, err := verb.Run(env, inv.Input)
 	if p.detach != nil && err != nil {

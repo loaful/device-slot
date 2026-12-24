@@ -434,6 +434,13 @@ func (cw *ControlWriter) releasePayloads(spec *releaseSpec) [][]byte {
 	return out
 }
 
+// pressed reports whether any client holds a pointer or a key down.
+func (cw *ControlWriter) pressed() bool {
+	cw.pressedMu.Lock()
+	defer cw.pressedMu.Unlock()
+	return len(cw.pressedPtrs) > 0 || len(cw.pressedKeys) > 0
+}
+
 // takePressed removes and returns clientID's pressed pointers and keys. After
 // Retire settled, nothing of clientID's can still change them, so the
 // snapshot is exactly what the device holds for that attachment.
@@ -445,23 +452,6 @@ func (cw *ControlWriter) takePressed(clientID uint64) (map[int64]pressedPointer,
 	keys := cw.pressedKeys[clientID]
 	delete(cw.pressedKeys, clientID)
 	return ptrs, keys
-}
-
-// ReleaseRetired releases what the device holds for a retired attachment
-// within bound. released is false when the release writes did not finish
-// in time (the control socket is wedged): the capture must not be reused.
-func (cw *ControlWriter) ReleaseRetired(clientID uint64, bound time.Duration) (released bool) {
-	done := cw.submitRelease(&releaseSpec{clientID: clientID})
-	t := time.NewTimer(bound)
-	defer t.Stop()
-	select {
-	case err := <-done:
-		// A release the writer could not write (a closed or failed control
-		// socket) did not release the device either (codex S2-5).
-		return err == nil
-	case <-t.C:
-		return false
-	}
 }
 
 // ReleaseAllInputs releases every pressed pointer and key across all clients

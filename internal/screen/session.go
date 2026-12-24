@@ -66,6 +66,9 @@ type subscriberEvent struct {
 	video *VideoFrame
 	end   *EndMessage
 	at    time.Time // when a live video frame was queued (age pressure)
+	// jumped marks a keyframe that replaces frames nobody will send: what was
+	// sent before it is worth nothing any more either.
+	jumped bool
 }
 
 // Subscriber receives framed device-slot-screen/1 events from a Session: an
@@ -88,6 +91,7 @@ type Subscriber struct {
 	notify           chan struct{}
 	droppedCount     uint64
 	jumps            uint64 // IDR jumps: queued video evicted in favor of a fresher keyframe
+	jumped           bool   // video was dropped since the last keyframe was popped
 	// resetOwed: the queue overflowed while a keyframe was still in flight
 	// (sent, not credited). The RESET_VIDEO waits for its credit, so a
 	// bottleneck carries one keyframe at a time instead of a reset loop
@@ -108,7 +112,13 @@ func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
 		sub.mu.Lock()
 		if len(sub.queue) > 0 {
 			ev := sub.queue[0]
-			if ev.video != nil && !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
+			if ev.video != nil && ev.video.Flags&FlagVideoKeyFrame != 0 && sub.jumped && !sub.credits.KeyInFlight() {
+				// The keyframe replaces what is still in flight, which will
+				// never be credited.
+				sub.jumped, ev.jumped = false, true
+				sub.credits.Abandon()
+			}
+			if ev.video != nil && !ev.jumped && !sub.shotOnly && !sub.closed && !sub.credits.CanSend() {
 				sub.mu.Unlock()
 				select {
 				case <-sub.notify:
@@ -139,6 +149,37 @@ func (sub *Subscriber) NextEvent(ctx context.Context) (subscriberEvent, bool) {
 		case <-ctx.Done():
 			return subscriberEvent{}, false
 		}
+	}
+}
+
+func (sub *Subscriber) next(ctx context.Context) (subscriberEvent, bool) { return sub.NextEvent(ctx) }
+
+func (sub *Subscriber) keyWaits() bool {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	return sub.lastKeyLocked() >= 0
+}
+
+// lost drops what is queued before the freshest keyframe, or asks for one.
+func (sub *Subscriber) lost() {
+	sub.mu.Lock()
+	reset := false
+	if !sub.closed && !sub.evictBeforeLastKeyLocked() {
+		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
+		sub.awaitingKeyframe, reset = true, true
+	}
+	sub.jumped = true
+	sub.mu.Unlock()
+	if reset {
+		sub.session.requestResetVideo()
+	}
+	sub.wake()
+}
+
+func (sub *Subscriber) wake() {
+	select {
+	case sub.notify <- struct{}{}:
+	default:
 	}
 }
 
@@ -241,6 +282,7 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 	case key && frames > 0 && (!fits || now.Sub(oldest) >= HostQueueAgePressure):
 		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
 		sub.jumps++
+		sub.jumped = true
 	case !key && !fits:
 		if sub.evictBeforeLastKeyLocked() {
 			frames, bytes, _ = sub.queuedVideoLocked()
@@ -251,7 +293,7 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 		}
 		sub.queue = dropQueuedVideo(sub.queue, &sub.droppedCount)
 		sub.droppedCount++
-		sub.awaitingKeyframe = true
+		sub.awaitingKeyframe, sub.jumped = true, true
 		return true
 	}
 	sub.queue = append(sub.queue, subscriberEvent{video: vf, at: now})
@@ -261,12 +303,7 @@ func (sub *Subscriber) admitLiveLocked(vf *VideoFrame, now time.Time) (needReset
 // evictBeforeLastKeyLocked drops the queued video before the freshest
 // queued keyframe (keeping control events), reporting whether it found one.
 func (sub *Subscriber) evictBeforeLastKeyLocked() bool {
-	last := -1
-	for i, ev := range sub.queue {
-		if ev.video != nil && ev.video.Flags&FlagVideoKeyFrame != 0 {
-			last = i
-		}
-	}
+	last := sub.lastKeyLocked()
 	if last <= 0 {
 		return last == 0
 	}
@@ -280,18 +317,25 @@ func (sub *Subscriber) evictBeforeLastKeyLocked() bool {
 	}
 	sub.queue = kept
 	sub.jumps++
+	sub.jumped = true
 	return true
+}
+
+// lastKeyLocked is the index of the freshest queued keyframe, or -1.
+func (sub *Subscriber) lastKeyLocked() int {
+	for i := len(sub.queue) - 1; i >= 0; i-- {
+		if v := sub.queue[i].video; v != nil && v.Flags&FlagVideoKeyFrame != 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 // UpdateRTT updates this subscriber's RTT-sized credit window and wakes any
 // writer waiting for credit room.
-func (sub *Subscriber) UpdateRTT(rtt time.Duration) int {
-	win := sub.credits.UpdateRTT(rtt)
-	select {
-	case sub.notify <- struct{}{}:
-	default:
-	}
-	return win
+func (sub *Subscriber) UpdateRTT(rtt time.Duration) {
+	sub.credits.UpdateRTT(rtt)
+	sub.wake()
 }
 
 // DroppedFrames returns the number of frames dropped due to credit/queue pressure.
@@ -366,6 +410,7 @@ type Session struct {
 	barrierClosed  bool
 	endCode        envelope.Code
 	endMsg         string
+	lastFrameAt    time.Time
 	captureLost    bool     // the device side ended the capture, not a barrier
 	serverLog      []string // last scrcpy-server output lines (Host-local)
 
@@ -381,9 +426,8 @@ type Session struct {
 	cleanErr    error
 	closed      atomic.Bool
 
-	// streamGen is the current attachment generation advertised on every
-	// Hello (v0.9.0 spec §11): 1 for a local session, set by the lease's
-	// HostParking for each remote attachment.
+	// streamGen is the stream generation of every Hello: 1 for a local
+	// session, the number of the capture for a lease's HostScreen.
 	streamGen atomic.Uint64
 }
 
@@ -788,24 +832,17 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 // subscriber receives the current-epoch cached GOP (or waits for a fresh epoch
 // when fresh is true or cache is invalid) and then receives RecordEnd{code:"ok"}.
 func (s *Session) Subscribe(shotOnly, fresh bool) (*Subscriber, error) {
-	return s.subscribe(shotOnly, fresh, false, nil)
+	return s.subscribe(shotOnly, fresh, nil)
 }
 
 // resubscribe replaces prev's live subscription on the same lane: the new
 // subscriber keeps prev's in-flight credit accounting, and a keyframe
 // already in flight defers the fresh RESET_VIDEO until it is credited.
 func (s *Session) resubscribe(fresh bool, prev *Subscriber) (*Subscriber, error) {
-	return s.subscribe(false, fresh, false, prev)
+	return s.subscribe(false, fresh, prev)
 }
 
-// subscribeReattach attaches a live subscriber that never replays the cached
-// GOP: a cross-epoch reattach starts from config plus a fresh IDR (v0.9.0
-// spec §11-§12, "Join vs reattach").
-func (s *Session) subscribeReattach() (*Subscriber, error) {
-	return s.subscribe(false, false, true, nil)
-}
-
-func (s *Session) subscribe(shotOnly, fresh, noReplay bool, prev *Subscriber) (*Subscriber, error) {
+func (s *Session) subscribe(shotOnly, fresh bool, prev *Subscriber) (*Subscriber, error) {
 	s.mu.Lock()
 	if s.barrierClosed {
 		code := s.endCode
@@ -827,9 +864,6 @@ func (s *Session) subscribe(shotOnly, fresh, noReplay bool, prev *Subscriber) (*
 	if prev != nil {
 		cw.inherit(prev.credits)
 		// A resync never replays the cached GOP: it waits for a fresh IDR.
-		noReplay = true
-	}
-	if noReplay {
 		snapValid, snapFrames = false, nil
 	}
 	if s.cfg.InitialCreditWindow <= 0 && !shotOnly && snapValid && len(snapFrames) > 0 && len(snapFrames) <= maxReplayFrames {
@@ -917,8 +951,9 @@ func (s *Session) subscribe(shotOnly, fresh, noReplay bool, prev *Subscriber) (*
 	} else {
 		// Cache invalid or larger than subscriber credit window: wait for fresh
 		// keyframe (with prepended config) and trigger rate-limited RESET_VIDEO.
+		// A capture that has sent nothing yet begins with one by itself.
 		sub.awaitingKeyframe = true
-		needReset = true
+		needReset = !s.lastFrameAt.IsZero()
 	}
 	if needReset && prev != nil && cw.KeyInFlight() {
 		sub.resetOwed, needReset = true, false
@@ -979,28 +1014,6 @@ func (sub *Subscriber) retire() {
 	}
 	sub.mu.Unlock()
 	sub.closeWithEnd(nil)
-}
-
-// attachRetireBound bounds how long a lost lane's teardown waits for a device
-// write of its attachment that is already in progress.
-const attachRetireBound = 200 * time.Millisecond
-
-// releaseRetired releases what the device holds for a retired attachment:
-// see ControlWriter.ReleaseRetired.
-func (s *Session) releaseRetired(clientID uint64, bound time.Duration) bool {
-	if s.ctrlWriter == nil {
-		return true
-	}
-	return s.ctrlWriter.ReleaseRetired(clientID, bound)
-}
-
-// retireClient ends clientID's attachment at the device writer: see
-// ControlWriter.Retire.
-func (s *Session) retireClient(clientID uint64, bound time.Duration) bool {
-	if s.ctrlWriter == nil {
-		return true
-	}
-	return s.ctrlWriter.Retire(clientID, bound)
 }
 
 // ReleaseClientInputs releases any pressed pointers and keys held by clientID
@@ -1223,6 +1236,7 @@ func (s *Session) pumpVideo() {
 			s.requestResetVideo()
 			continue
 		}
+		s.lastFrameAt = now
 		_, w, h := s.gop.State()
 		needReset := false
 		var completedShots []*Subscriber

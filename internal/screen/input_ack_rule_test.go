@@ -7,24 +7,26 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // Spec §14 input-ack rule, Host side: a successful MOVE or scroll is acked
 // cumulatively (its ack is held one credit tick and dropped when a later
 // ack covers it); a discrete event and every failure are acked at once.
-func TestPumpAcksCumulativeContinuousAndImmediateDiscrete(t *testing.T) {
+func TestLaneAcksCumulativeContinuousAndImmediateDiscrete(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	p := &hostLanePump{ctx: ctx}
-	pipe := make(chan pumpAck, 16)
-	out := make(chan []byte, 16)
+	lane, _, _ := NewPipeLaneForTest(tunnel.PathDirectLAN)
+	l := &hostLane{ctx: ctx, lane: lane, acks: make(chan laneAck, 16), out: make(chan []byte, 16)}
+	out := l.out
 	done := make(chan struct{})
-	go func() { defer close(done); runPumpAcks(p, pipe, out, ctx) }()
+	go func() { defer close(done); l.writeAcks() }()
 
 	ack := func(a AckMessage, continuous bool) {
 		ch := make(chan AckMessage, 1)
 		ch <- a
-		pipe <- pumpAck{ch: ch, continuous: continuous}
+		l.acks <- laneAck{ch: ch, continuous: continuous}
 	}
 	next := func(within time.Duration) (AckMessage, bool) {
 		select {
@@ -76,7 +78,7 @@ func TestPumpAcksCumulativeContinuousAndImmediateDiscrete(t *testing.T) {
 		t.Fatalf("failed move ack = %+v (ok=%t), want id 7 ok:false at once", a, ok)
 	}
 
-	close(pipe)
+	cancel()
 	<-done
 }
 
@@ -85,17 +87,17 @@ func TestPumpAcksCumulativeContinuousAndImmediateDiscrete(t *testing.T) {
 // and other generations alone.
 func TestProxyAckSweepResolvesEarlierContinuousWaits(t *testing.T) {
 	p := &RemoteProxy{nowFn: time.Now, waits: map[uint64]proxyWait{}}
-	mk := func(id, gen uint64, continuous, discrete bool) chan AckMessage {
+	mk := func(id, gen uint64, continuous bool) chan AckMessage {
 		ch := make(chan AckMessage, 1)
-		p.waits[id] = proxyWait{ch: ch, gen: gen, at: time.Now(), continuous: continuous, discrete: discrete}
+		p.waits[id] = proxyWait{ch: ch, gen: gen, continuous: continuous}
 		return ch
 	}
-	m1 := mk(1, 2, true, false)
-	d2 := mk(2, 2, false, true)
-	m3 := mk(3, 2, true, false)
-	old := mk(4, 1, true, false) // another generation
-	m6 := mk(6, 2, true, false)  // after the acked id
-	d5 := mk(5, 2, false, true)
+	m1 := mk(1, 2, true)
+	d2 := mk(2, 2, false)
+	m3 := mk(3, 2, true)
+	old := mk(4, 1, true) // another generation
+	m6 := mk(6, 2, true)  // after the acked id
+	d5 := mk(5, 2, false)
 
 	dispatchProxyAck(p, AckMessage{ID: 5, OK: true, StreamGen: "2"})
 
@@ -357,9 +359,12 @@ func TestProxyRelayZeroDelayDiscreteFlushAndBoundedBurstLoop(t *testing.T) {
 	if elapsed < wantMin {
 		t.Fatalf("%d rapid move/up loops finished in %v (%.1f Hz), want >= %v (<= 20 Hz)", pairs, elapsed, float64(pairs)/elapsed.Seconds(), wantMin)
 	}
+	// The slots are a schedule: one that is taken late, because this process
+	// woke late, does not move the next one. So each is held to the schedule,
+	// not to the slot before it.
 	for i := 2; i < len(claims); i++ {
-		if g := claims[i].Sub(claims[i-1]); g < proxyRelayContinuousGap-tol {
-			t.Fatalf("burst loop claims[%d]-claims[%d] = %v, want >= %v", i, i-1, g, proxyRelayContinuousGap)
+		if at, want := claims[i].Sub(claims[0]), time.Duration(i-1)*proxyRelayContinuousGap; at < want-tol {
+			t.Fatalf("burst loop took slot %d after %v, want >= %v", i, at, want)
 		}
 	}
 }

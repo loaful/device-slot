@@ -63,19 +63,16 @@ type Request struct {
 
 // Response is the framed JSON header returned for one cap/ios, cap/info, or cap/screen RPC.
 type Response struct {
-	OK            bool          `json:"ok"`
-	Code          envelope.Code `json:"code,omitempty"`
-	Message       string        `json:"message,omitempty"`
-	Info          *DeviceInfo   `json:"info,omitempty"`
-	Apps          []AppInfo     `json:"apps,omitempty"`
-	PID           int           `json:"pid,omitempty"`
-	Bytes         int64         `json:"bytes,omitempty"`
-	MediaType     string        `json:"media_type,omitempty"`
-	Streaming     bool          `json:"streaming,omitempty"`
-	ScreenMode    string        `json:"screen_mode,omitempty"`
-	ScreenChannel string        `json:"screen_channel,omitempty"`
-	ScreenGen     uint32        `json:"screen_gen,omitempty"`
-	ScreenRights  string        `json:"screen_rights,omitempty"`
+	OK           bool          `json:"ok"`
+	Code         envelope.Code `json:"code,omitempty"`
+	Message      string        `json:"message,omitempty"`
+	Info         *DeviceInfo   `json:"info,omitempty"`
+	Apps         []AppInfo     `json:"apps,omitempty"`
+	PID          int           `json:"pid,omitempty"`
+	Bytes        int64         `json:"bytes,omitempty"`
+	MediaType    string        `json:"media_type,omitempty"`
+	Streaming    bool          `json:"streaming,omitempty"`
+	ScreenRights string        `json:"screen_rights,omitempty"`
 }
 
 func encodeErrorResponse(err error) Response {

@@ -20,7 +20,7 @@ import (
 	"github.com/loaful/device-slot/internal/relayproto"
 )
 
-// sharedBrokerTransport serves /v1/lend and /v1/data WebSocket dials when
+// sharedBrokerTransport serves /v1/lend WebSocket dials when
 // callers omit a custom transport. Inner mutually pinned bootstrap TLS never
 // uses this HTTP transport and continues to forbid session resumption.
 var sharedBrokerTransport = relayproto.NewBrokerTransport(nil)
