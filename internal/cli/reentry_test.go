@@ -36,6 +36,8 @@ type reentryOpening struct {
 	Before string `json:"before"`
 	After  int64  `json:"opened_after_ms"`
 	Took   int64  `json:"took_ms"`
+	// Runs that were made again because the machine stood still.
+	Disturbed []int64 `json:"disturbed_ms,omitempty"`
 }
 
 type reentryIdleMove struct {
@@ -145,6 +147,19 @@ var reentryBefore = []string{"never direct", "lost", "both moved"}
 
 // upgrade: UDP is blocked for a while and passes then.
 func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
+	var disturbed []int64
+	for try := 1; ; try++ {
+		took := r.tryUpgrade(t, before, after, disturbed, try == stallRetries)
+		if took == 0 {
+			return
+		}
+		disturbed = append(disturbed, millis(took))
+	}
+}
+
+// tryUpgrade makes one run. It returns what it took if that does not count, as
+// the last one does.
+func (r *reentry) tryUpgrade(t *testing.T, before string, after time.Duration, disturbed []int64, last bool) time.Duration {
 	l := startLab(t, labConfig{NoUDP: before == "never direct"})
 	if before != "never direct" {
 		l.waitServing("direct", 5*time.Second)
@@ -174,16 +189,21 @@ func (r *reentry) upgrade(t *testing.T, before string, after time.Duration) {
 	opened := open - from // the relay may have taken longer than after
 	early := opened <= 15*time.Second
 	if early && took > 1500*time.Millisecond || took > 17*time.Second {
+		if s := (span{open, open + took}); !last && s.disturbed() {
+			t.Logf("measured again: %v, of which the machine stood still for %v", took, s.stood())
+			return took
+		}
 		timed(t, "direct served %v after it opened\n%s", took, l.trace(open))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(opened), millis(took)})
+	r.Upgrade.Runs = append(r.Upgrade.Runs, reentryOpening{before, millis(opened), millis(took), disturbed})
 	if early {
 		r.Upgrade.EarlyMax = max(r.Upgrade.EarlyMax, millis(took))
 	} else {
 		r.Upgrade.LateMax = max(r.Upgrade.LateMax, millis(took))
 	}
+	return 0
 }
 
 // idleMove: a side moves while nobody uses the lease. The room is dialed at the

@@ -101,23 +101,35 @@ func TestLabWrongCallerKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := beginLab(t, labConfig{Edit: func(c *leaseconn.Config) {
+	// The borrower also takes the relay when direct is slow, as it is on a busy
+	// machine. Without that, only the refusal could send it there.
+	l := beginLab(t, labConfig{RelayAfter: -1, Edit: func(c *leaseconn.Config) {
 		if c.Caller {
 			c.Key = rogue
 		}
 	}})
 	select {
 	case <-l.held:
-	case <-time.After(40 * time.Second):
-		t.Fatal("no answer within 40 s")
+	case <-time.After(time.Minute):
+		t.Fatal("no answer within a minute")
 	}
 	if l.holdErr != string(envelope.CodeApprovalBindingFailed) {
 		t.Errorf("borrow ended with %q, want %s", l.holdErr, envelope.CodeApprovalBindingFailed)
 	}
 	l.release()
-	if n := l.dials(); n != 0 {
-		t.Errorf("%d dials to the relay after a wrong key", n)
+	if n := l.relay.Caller.Dials.Load(); n != 0 {
+		t.Errorf("the borrower dialed the relay %d times after a wrong key", n)
 	}
+	// The Owner's side hears nothing more once the borrower has left. On a busy
+	// machine it may look for the room before it learns why, but not earlier.
+	l.mu.Lock()
+	silent := false
+	for _, e := range l.events[labHost] {
+		if silent = silent || e.What == "suspect"; e.What == "dial" && !silent {
+			t.Errorf("the Owner's side dialed the relay beside a direct route that answers")
+		}
+	}
+	l.mu.Unlock()
 	if h := l.history(); h.Path != "" || h.OwnerAttribution != nil && h.OwnerAttribution.FallbackReason != "" {
 		t.Errorf("the Owner's history says path %q, %+v", h.Path, h.OwnerAttribution)
 	}

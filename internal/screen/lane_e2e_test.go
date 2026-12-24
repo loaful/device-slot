@@ -67,7 +67,8 @@ func TestScreenLaneDirectEndToEndAndBarrier(t *testing.T) {
 		t.Fatalf("lease dir mode = %04o, want 0500", dirFI.Mode().Perm())
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// No bound of the product: it ends a test that would wait for ever.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	cl, err := screen.Dial(ctx, sockPath)
@@ -148,9 +149,7 @@ func TestScreenLaneDirectEndToEndAndBarrier(t *testing.T) {
 	}
 
 	// Independent ctl lane is STILL alive after RevokeDataBarrier for owner_revoked.
-	nctx, ncancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer ncancel()
-	if err := pair.host.SendTerminal(nctx, tunnel.CtlTypeOwnerRevoked, tunnel.CauseOwnerRevoked); err != nil {
+	if err := pair.host.SendTerminal(ctx, tunnel.CtlTypeOwnerRevoked, tunnel.CauseOwnerRevoked); err != nil {
 		t.Fatalf("owner_revoked after RevokeDataBarrier: %v", err)
 	}
 	if _, ok := pair.remoteSess.TerminalNotice(); !ok {

@@ -65,6 +65,8 @@ type labConfig struct {
 
 	Broker broker.Observer // sees the messages of the lease's room
 
+	RelayAfter time.Duration // until the borrower takes the relay beside a direct attempt; negative: never, default as shipped
+
 	OwnerErr  io.Writer     // the Owner's stderr
 	OwnerGate func()        // when the Owner clicks
 	HostRound func()        // when the Host's first round begins
@@ -184,6 +186,7 @@ func beginLab(t testing.TB, cfg labConfig) *lab {
 	if cfg.OwnerErr == nil {
 		cfg.OwnerErr = io.Discard
 	}
+	watchStalls()
 	l := &lab{
 		t: t, cfg: cfg, relay: leasetest.NewBroker(t, cfg.Broker),
 		granted: make(chan struct{}), held: make(chan struct{}),
@@ -299,7 +302,7 @@ func (l *lab) borrow(broker string) string {
 			args = append(args, "--relay-bit-rate", strconv.Itoa(l.cfg.RelayBitRate))
 		}
 		p := envProcess("device-slot", args, l.callerHome, l.callerEnv, envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW})
-		p.DirectProvider = l.direct(labCaller)
+		p.DirectProvider, p.RelayAfter = l.direct(labCaller), l.cfg.RelayAfter
 		if !l.cfg.HighMotion && l.cfg.Encoder == "" {
 			p.ScreenAsk = tunnel.ScreenOpenRequest{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
 		}

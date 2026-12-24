@@ -493,11 +493,13 @@ func (w *labLoad) finish() labOutcome {
 
 // longestGap is the longest time without one of at that began before to and
 // ended after from.
-func longestGap(at []time.Duration, from, to time.Duration) (gap time.Duration) {
+func longestGap(at []time.Duration, from, to time.Duration) (gap span) {
 	last := time.Duration(0)
 	for _, t := range append(append([]time.Duration(nil), at...), max(to, labNow())) {
 		if last != 0 && t > from && last < to {
-			gap = max(gap, t-last)
+			if t-last > gap.long() {
+				gap = span{last, t}
+			}
 		}
 		last = t
 	}
@@ -506,7 +508,7 @@ func longestGap(at []time.Duration, from, to time.Duration) (gap time.Duration) 
 
 // gaps are the longest times without a new picture and without an answered
 // input.
-func (v *labViewer) gaps(from, to time.Duration) (picture, input time.Duration) {
+func (v *labViewer) gaps(from, to time.Duration) (picture, input span) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return longestGap(v.shown, from, to), longestGap(v.answered, from, to)

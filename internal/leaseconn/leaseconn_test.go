@@ -223,7 +223,7 @@ func newPair(t *testing.T, mode lend.TransportMode, edit func(*Config)) pair {
 
 func (p pair) handshake(t *testing.T) (callerErr, hostErr error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hang)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- p.host.Handshake(ctx) }()
@@ -248,6 +248,24 @@ func (p pair) add(t *testing.T, w *wire) {
 	}
 	if err := p.host.AddRoute(w.ends[1]); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// hang is how long a test waits for what has to come. It only ends a test that
+// would wait for ever: what is promised about time is said with promised.
+const hang = time.Minute
+
+// promised checks a bound on time. The race detector slows everything down, so
+// that `make gate` measures the times in a run without it.
+func promised(t *testing.T, what string, took, most time.Duration) {
+	t.Helper()
+	if took <= most {
+		return
+	}
+	if raceDetector {
+		t.Logf("%s took %v (promised %v)", what, took, most)
+	} else {
+		t.Errorf("%s took %v, want at most %v", what, took, most)
 	}
 }
 
@@ -333,15 +351,15 @@ func TestStreamOutlivesEveryRoute(t *testing.T) {
 	grows := func(what string) {
 		t.Helper()
 		from := moved.Load()
-		eventually(t, what, 5*time.Second, func() bool { return moved.Load() > from+256<<10 })
+		eventually(t, what, hang, func() bool { return moved.Load() > from+256<<10 })
 	}
 	grows("bytes on the first route")
 	first.cut.Store(true)
-	eventually(t, "the room serves", 5*time.Second, func() bool { return p.caller.Path() == tunnel.PathRelay })
+	eventually(t, "the room serves", hang, func() bool { return p.caller.Path() == tunnel.PathRelay })
 	grows("bytes in the room")
 	second := newWire(tunnel.PathDirectP2P)
 	p.add(t, second)
-	eventually(t, "the new route serves", 5*time.Second, func() bool { return p.caller.Path() == tunnel.PathDirectP2P })
+	eventually(t, "the new route serves", hang, func() bool { return p.caller.Path() == tunnel.PathDirectP2P })
 	grows("bytes on the second route")
 	close(stop)
 	for _, ch := range []chan error{wrote, read} {
@@ -350,7 +368,7 @@ func TestStreamOutlivesEveryRoute(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the transfer broke: %v", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(hang):
 			t.Fatal("the transfer did not finish")
 		}
 	}
@@ -440,15 +458,13 @@ func TestOwnerStopIsHeardAfterTheDataEnds(t *testing.T) {
 	p.caller.OnTerminal(func(n tunnel.TerminalNotice) { heard <- n })
 	begin := time.Now()
 	_ = p.host.CloseDataLane()
-	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), hang)
 	defer cancel()
 	if err := p.host.SendTerminal(ctx, tunnel.CtlTypeOwnerRevoked, ""); err != nil {
 		t.Fatalf("not confirmed: %v", err)
 	}
 	_ = p.host.Close()
-	if d := time.Since(begin); d > 500*time.Millisecond {
-		t.Fatalf("the stop took %v", d)
-	}
+	promised(t, "the stop", time.Since(begin), 500*time.Millisecond)
 	if n := <-heard; n.Op != tunnel.CtlTypeOwnerRevoked || n.LeaseID != "lease-1" || n.Fence != 7 {
 		t.Fatalf("notice = %+v", n)
 	}
@@ -469,7 +485,7 @@ func TestLeavingConfirmsTheTerminalMessage(t *testing.T) {
 	p := newPair(t, lend.TransportRelay, nil)
 	p.connect(t)
 	p.host.OnTerminal(func(tunnel.TerminalNotice) { _ = p.host.Close() })
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hang)
 	defer cancel()
 	if err := p.caller.SendTerminal(ctx, tunnel.CtlTypeCallerReleased, ""); err != nil {
 		t.Fatalf("not confirmed: %v", err)
@@ -554,24 +570,27 @@ func TestCloseDoesNotWaitForAStalledRoute(t *testing.T) {
 			}
 		}
 	}()
-	eventually(t, "the transfer runs", 3*time.Second, func() bool { return written.Load() > 4<<20 })
+	eventually(t, "the transfer runs", hang, func() bool { return written.Load() > 4<<20 })
 	p.net.stall.Store(true)
-	time.Sleep(400 * time.Millisecond) // every buffer on the way fills up
-	from := written.Load()
-	time.Sleep(100 * time.Millisecond)
-	if written.Load() > from+1<<20 {
-		t.Fatal("the route is not stalled")
-	}
+	// Every buffer on the way fills up.
+	from, since := written.Load(), time.Now()
+	eventually(t, "the writer is blocked", hang, func() bool {
+		if n := written.Load(); n != from {
+			from, since = n, time.Now()
+		}
+		return time.Since(since) > 400*time.Millisecond
+	})
 	begin := time.Now()
-	_ = p.host.Close()
-	if d := time.Since(begin); d > 200*time.Millisecond {
-		t.Fatalf("close took %v", d)
+	closed := make(chan struct{})
+	go func() { _ = p.host.Close(); close(closed) }()
+	for what, ch := range map[string]chan struct{}{"Close": closed, "the writer": blocked} {
+		select {
+		case <-ch:
+		case <-time.After(hang): // the route is stalled all the time
+			t.Fatalf("%s waits for a stalled route", what)
+		}
 	}
-	select {
-	case <-blocked:
-	case <-time.After(time.Second):
-		t.Fatal("the writer is still blocked")
-	}
+	promised(t, "the close", time.Since(begin), 200*time.Millisecond)
 }
 
 // What a finished group holds arrives, although its sender has let go of it

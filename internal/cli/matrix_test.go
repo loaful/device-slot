@@ -52,6 +52,8 @@ type matrixRow struct {
 	LateFailures int     `json:"late_command_failures"`
 	Repeated     int     `json:"repeated_input"`
 	Refused      int     `json:"refused_input"`
+	// Longest gaps of runs that were made again because the machine stood still.
+	Disturbed []int64 `json:"disturbed_ms,omitempty"`
 
 	picture, input int64 // the gates
 }
@@ -276,6 +278,12 @@ func (m *matrix) forced(l *lab) {
 }
 
 func (m *matrix) row(t *testing.T, c matrixCase, side labSide, run int) {
+	for try := 1; !m.tryRow(t, c, side, run, try == stallRetries); try++ {
+	}
+}
+
+// tryRow makes one run and reports whether it counts, which the last one does.
+func (m *matrix) tryRow(t *testing.T, c matrixCase, side labSide, run int, last bool) bool {
 	cfg := c.cfg
 	cfg.HighMotion = c.high
 	l := startLab(t, cfg)
@@ -291,16 +299,27 @@ func (m *matrix) row(t *testing.T, c matrixCase, side labSide, run int) {
 		every = 600 * time.Millisecond
 	}
 	w.commands(every, c.watch-(labNow()-from))
-	p, i := w.v.gaps(from, labNow())
+	picture, input := w.v.gaps(from, labNow())
+	p, i := picture.long(), input.long()
 	out := w.finish()
 	l.release()
 	m.forced(l)
+	bad := len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0
+	slowPicture := c.picture > 0 && millis(p) > c.picture
+	slowInput := c.picture > 0 && millis(i) > c.input
+	again := !bad && !last && (slowPicture || slowInput) &&
+		(!slowPicture || picture.disturbed()) && (!slowInput || input.disturbed())
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.Rows {
 		if r.ID != c.id || r.Side != side.String() {
 			continue
+		}
+		if again {
+			t.Logf("measured again: picture %v, of which the machine stood still for %v, input %v, %v", p, picture.stood(), i, input.stood())
+			r.Disturbed = append(r.Disturbed, millis(max(p, i)))
+			return false
 		}
 		r.Runs++
 		r.Pictures, r.Inputs = append(r.Pictures, millis(p)), append(r.Inputs, millis(i))
@@ -312,14 +331,14 @@ func (m *matrix) row(t *testing.T, c matrixCase, side labSide, run int) {
 		r.Repeated += out.Repeated
 		r.Refused += out.Refused
 	}
-	bad := len(out.Broken)+len(out.Hashes)+len(out.Late)+out.Repeated > 0
 	report := timed
 	if bad {
 		report = (*testing.T).Errorf
 	}
-	if bad || c.picture > 0 && (millis(p) > c.picture || millis(i) > c.input) {
+	if bad || slowPicture || slowInput {
 		report(t, "picture %v (gate %d ms), input %v (gate %d ms), %+v\n%s", p, c.picture, i, c.input, out, l.trace(from))
 	}
+	return true
 }
 
 // trace is what each side's selector decided, for a failure.

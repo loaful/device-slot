@@ -238,7 +238,8 @@ func (m *tiers) down(t *testing.T, c *tierFall, run int) {
 	from := labNow()
 	l.silence(labSides[run%2], run/2, true)
 	time.Sleep(5 * time.Second)
-	gap, input := w.v.gaps(from, labNow())
+	picture, taps := w.v.gaps(from, labNow())
+	gap, input := picture.long(), taps.long()
 	m.done(t, l, w, from)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -267,7 +268,7 @@ func (m *tiers) shortStalls(t *testing.T, run int) {
 		took := labNow() - from
 		time.Sleep(2500 * time.Millisecond)
 		_, input := w.v.gaps(from, labNow())
-		worst = max(worst, millis(input-took))
+		worst = max(worst, millis(input.long()-took))
 	}
 	restarts := l.dev.encoders.Load() - before
 	m.done(t, l, w, began)

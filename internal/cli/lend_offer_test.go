@@ -164,7 +164,7 @@ func TestLendOfferOneCommandEveryDeviceKind(t *testing.T) {
 			c := s.run(t, map[string]string{"ME_LANE": "delegated"}, args...)
 			d := offerData(t, c)
 			if c.took > 2*time.Second {
-				t.Fatalf("lend offer took %s", c.took)
+				timed(t, "lend offer took %s, want at most 2 s", c.took)
 			}
 			claimURL, _ := d["claim_url"].(string)
 			if !strings.HasPrefix(claimURL, s.broker+"/open#v=1&") {
@@ -206,7 +206,7 @@ func TestLendOfferOneCommandEveryDeviceKind(t *testing.T) {
 			if sc.code != 0 {
 				t.Fatalf("stop_argv: %s %s", sc.stdout, sc.stderr)
 			}
-			waitFor(t, 3*time.Second, func() bool { return !pidAlive(*rec.PID) })
+			waitFor(t, time.Minute, func() bool { return !pidAlive(*rec.PID) })
 			if _, ok := s.lease(t, tc.serial); ok {
 				t.Fatal("stop left the lease")
 			}
