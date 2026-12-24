@@ -1,0 +1,429 @@
+{
+ "recorded_at": "2026-12-24T04:04:49Z",
+ "commit": "f2af0f4c433e8d187a78dbf02fc5e2c231cf9289",
+ "device": "Pixel 9",
+ "host_network_changes": 0,
+ "runs_not_counted": [],
+ "before_runs_not_counted": [],
+ "setup": {
+  "lender": "the Host Mac, Pixel 9 on USB, unmodified build of the commit, state in a scratch folder; the SSH session that started each lend stayed open, because macOS lets a detached worker use the local network only that long",
+  "borrower": "this Mac, the same commit plus a test-only switch that drops the lease's UDP packets inside its own process",
+  "relay": "broker of the commit on this Mac's loopback behind a proxy that adds 100 ms each way per side",
+  "direct": "the office network, host candidates only",
+  "picture": "Settings scrolling on the phone; 854x1920 on direct, 456x1024 on the relay",
+  "before": "the same scenarios with c222468 (Goal 02 as merged), run in turn with the new build on the same phone and network"
+ },
+ "metric": {
+  "picture_ms": "longest time without a picture record at the viewer after the action, as in v230-02-field.json",
+  "cut_to_new_capture_ms": "from the cut to the hello of the relay's picture: a last picture of the old tier that comes over the relay in between shortens picture_ms but not this",
+  "input_ms": "longest time without an answered echo; an echo waits while the capture restarts"
+ },
+ "goal_02_note": "its row direct-dies-and-returns gives the longest gap of the whole run, which holds the fall too; direct-returns here counts from the moment the direct route works again",
+ "waiting_server_after_195_s": {
+  "what": "one lease that lost its direct route after 195 s, to see that the server on the phone still waits",
+  "picture_ms": 1052,
+  "input_ms": 1911,
+  "status_to_new_capture_ms": 290,
+  "broken_streams": 0
+ },
+ "rows": [
+  {
+   "id": "direct-dies",
+   "runs": 15,
+   "picture_ms_max": 1619,
+   "picture_ms_median": 1350,
+   "input_ms_max": 2139,
+   "input_ms_median": 1805,
+   "before_ms_max": 2566,
+   "before_ms_median": 2383,
+   "before_runs": 10,
+   "before_input_ms_max": 2888,
+   "goal_02": {
+    "row": "direct-dies",
+    "picture_ms_max": 2369
+   },
+   "broken_streams": 0,
+   "gate_ms": 1400,
+   "missed_because": [
+    "The usual gap is what the parts add up to on this relay: 800 ms hold, 200 ms one way, 230 to 380 ms until the phone's waiting server encodes, and the keyframe's way through the relay: 1.3 to 1.4 s. The run at 1406 ms has nothing else in it; in the one at 1527 ms the phone's picture was announced after 1430 ms and its keyframe took 0.1 s more",
+    "The longest one, 1619 ms, is the first run: word of the fall reached the viewer 1.7 s after the cut and not 1.05 s, so the relay's room was late. The phone's new picture was ready 60 ms after that word"
+   ],
+   "runs_over_gate": 3,
+   "each": [
+    {
+     "picture_ms": 1619,
+     "input_ms": 2139,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 60,
+     "broken": [],
+     "cut_to_new_capture_ms": 1750
+    },
+    {
+     "picture_ms": 1527,
+     "input_ms": 1979,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 340,
+     "broken": [],
+     "cut_to_new_capture_ms": 1430
+    },
+    {
+     "picture_ms": 1374,
+     "input_ms": 1030,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 330,
+     "broken": [],
+     "cut_to_new_capture_ms": 1380
+    },
+    {
+     "picture_ms": 1406,
+     "input_ms": 1026,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 380,
+     "broken": [],
+     "cut_to_new_capture_ms": 1410
+    },
+    {
+     "picture_ms": 1275,
+     "input_ms": 993,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 230,
+     "broken": [],
+     "cut_to_new_capture_ms": 1270
+    },
+    {
+     "picture_ms": 1315,
+     "input_ms": 1740,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 270,
+     "broken": [],
+     "cut_to_new_capture_ms": 1310
+    },
+    {
+     "picture_ms": 1365,
+     "input_ms": 1789,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 320,
+     "broken": [],
+     "cut_to_new_capture_ms": 1340
+    },
+    {
+     "picture_ms": 1345,
+     "input_ms": 1798,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 310,
+     "broken": [],
+     "cut_to_new_capture_ms": 1340
+    },
+    {
+     "picture_ms": 1350,
+     "input_ms": 1866,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 310,
+     "broken": [],
+     "cut_to_new_capture_ms": 1350
+    },
+    {
+     "picture_ms": 1338,
+     "input_ms": 1817,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 310,
+     "broken": [],
+     "cut_to_new_capture_ms": 1340
+    },
+    {
+     "picture_ms": 1312,
+     "input_ms": 1028,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 320,
+     "broken": [],
+     "cut_to_new_capture_ms": 1340
+    },
+    {
+     "picture_ms": 1342,
+     "input_ms": 1808,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 250,
+     "broken": [],
+     "cut_to_new_capture_ms": 1320
+    },
+    {
+     "picture_ms": 1363,
+     "input_ms": 1859,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 320,
+     "broken": [],
+     "cut_to_new_capture_ms": 1340
+    },
+    {
+     "picture_ms": 1360,
+     "input_ms": 1805,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 310,
+     "broken": [],
+     "cut_to_new_capture_ms": 1360
+    },
+    {
+     "picture_ms": 1342,
+     "input_ms": 1834,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 310,
+     "broken": [],
+     "cut_to_new_capture_ms": 1340
+    }
+   ],
+   "before_each": [
+    {
+     "picture_ms": 2385,
+     "input_ms": 2733,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1260,
+     "broken": [],
+     "cut_to_new_capture_ms": 2240
+    },
+    {
+     "picture_ms": 2273,
+     "input_ms": 2632,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1260,
+     "broken": [],
+     "cut_to_new_capture_ms": 2200
+    },
+    {
+     "picture_ms": 2285,
+     "input_ms": 1760,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1320,
+     "broken": [],
+     "cut_to_new_capture_ms": 2240
+    },
+    {
+     "picture_ms": 2383,
+     "input_ms": 2845,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1330,
+     "broken": [],
+     "cut_to_new_capture_ms": 2290
+    },
+    {
+     "picture_ms": 2424,
+     "input_ms": 2843,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1410,
+     "broken": [],
+     "cut_to_new_capture_ms": 2360
+    },
+    {
+     "picture_ms": 2359,
+     "input_ms": 2844,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1380,
+     "broken": [],
+     "cut_to_new_capture_ms": 2340
+    },
+    {
+     "picture_ms": 2425,
+     "input_ms": 2888,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1410,
+     "broken": [],
+     "cut_to_new_capture_ms": 2360
+    },
+    {
+     "picture_ms": 2280,
+     "input_ms": 2698,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1270,
+     "broken": [],
+     "cut_to_new_capture_ms": 2220
+    },
+    {
+     "picture_ms": 2566,
+     "input_ms": 1922,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1380,
+     "broken": [],
+     "cut_to_new_capture_ms": 2450
+    },
+    {
+     "picture_ms": 2250,
+     "input_ms": 2650,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "456x1024",
+     "status_to_new_capture_ms": 1200,
+     "broken": [],
+     "cut_to_new_capture_ms": 2180
+    }
+   ]
+  },
+  {
+   "id": "direct-returns",
+   "runs": 10,
+   "picture_ms_max": 4372,
+   "picture_ms_median": 288,
+   "input_ms_max": 3264,
+   "input_ms_median": 173,
+   "before_ms_max": 1502,
+   "before_ms_median": 1370,
+   "before_runs": 5,
+   "before_input_ms_max": 1448,
+   "goal_02": {
+    "row": "direct-dies-and-returns",
+    "picture_ms_max": 2442
+   },
+   "broken_streams": 0,
+   "gate_ms": 1400,
+   "missed_because": [
+    "One run, the first: after it came back the direct route went silent again, two more times by the borrower's own path events, and an upload over it took 25 s where others take 0.5 s. Its gaps are those outages, not a change of the picture: the change itself came later, without a gap. Whether the office network or the borrower's Mac, at 1 to 2 percent idle whenever it was looked at, was the cause was not measured. No other run had it"
+   ],
+   "runs_over_gate": 1,
+   "each": [
+    {
+     "picture_ms": 4372,
+     "input_ms": 3264,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 305,
+     "input_ms": 206,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 214,
+     "input_ms": 107,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 182,
+     "input_ms": 161,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 349,
+     "input_ms": 236,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 288,
+     "input_ms": 187,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 250,
+     "input_ms": 173,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 382,
+     "input_ms": 90,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 251,
+     "input_ms": 141,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    },
+    {
+     "picture_ms": 257,
+     "input_ms": 107,
+     "gap_shown_to_the_viewer": false,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": null,
+     "broken": []
+    }
+   ],
+   "before_each": [
+    {
+     "picture_ms": 1369,
+     "input_ms": 1310,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": 1240,
+     "broken": []
+    },
+    {
+     "picture_ms": 1399,
+     "input_ms": 1448,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": 1350,
+     "broken": []
+    },
+    {
+     "picture_ms": 1370,
+     "input_ms": 1421,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": 1290,
+     "broken": []
+    },
+    {
+     "picture_ms": 1341,
+     "input_ms": 1293,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": 1250,
+     "broken": []
+    },
+    {
+     "picture_ms": 1502,
+     "input_ms": 1442,
+     "gap_shown_to_the_viewer": true,
+     "new_picture": "854x1920",
+     "status_to_new_capture_ms": 1420,
+     "broken": []
+    }
+   ]
+  }
+ ]
+}
