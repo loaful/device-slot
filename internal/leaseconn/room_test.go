@@ -2,6 +2,8 @@ package leaseconn
 
 import (
 	"bytes"
+	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -128,4 +130,45 @@ func startsOnFirstFlight(t *testing.T, lateSide string, after time.Duration) ([]
 		}
 	}
 	return first, false
+}
+
+// QUIC's own repetition goes between two copies and is as large as one. Until
+// the Host is heard nothing but the first flight is sent, so whenever the Host
+// comes in, it begins on that.
+func TestOnlyTheFirstFlightIsSentUntilTheHostIsHeard(t *testing.T) {
+	t.Parallel()
+	p := newPair(t, lend.TransportRelay, nil)
+	_ = p.host.Close() // it would come into the room by itself
+	var (
+		mu    sync.Mutex
+		began time.Time
+		sent  [][]byte
+		other int
+	)
+	pc := p.caller.lanes[route.Picture].pc
+	send := pc.send
+	pc.send = func(c route.Class, b []byte) error {
+		mu.Lock()
+		if began.IsZero() {
+			began = time.Now()
+		}
+		if time.Since(began) < flightWritten {
+			sent = append(sent, bytes.Clone(b))
+		} else if !slices.ContainsFunc(sent, func(s []byte) bool { return bytes.Equal(s, b) }) {
+			other++
+		}
+		mu.Unlock()
+		return send(c, b)
+	}
+	p.caller.UseRoom()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second) // QUIC repeats after 0.2 and 0.6 s
+	defer cancel()
+	if err := p.caller.Handshake(ctx); err == nil {
+		t.Fatal("a lease without a Host")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) == 0 || other != 0 {
+		t.Errorf("%d packets of the first flight, then %d others before the Host was heard", len(sent), other)
+	}
 }

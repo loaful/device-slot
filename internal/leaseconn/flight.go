@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loaful/device-slot/internal/route"
@@ -14,7 +15,9 @@ import (
 // the peer is heard costs a round trip, and QUIC sends a lost flight again only
 // after 200 ms. So the Caller begins once its own socket is open and sends the
 // flight again, byte for byte, until it hears the peer. The first copy that
-// finds the Host's socket starts the Host, and QUIC drops the others.
+// finds the Host's socket starts the Host, and QUIC drops the others. The
+// copies stand in for QUIC's own repetition, which says the same in as many
+// bytes and is not sent meanwhile.
 const (
 	// The two sides' sockets open within some milliseconds of what the first
 	// flight needs to the broker, so one copy follows soon. A copy for the three
@@ -36,17 +39,22 @@ const (
 // flight is what one connection sent first.
 type flight struct {
 	until time.Time
+	heard *atomic.Int64 // when the Host was, on this connection; 0 is never
 
 	mu   sync.Mutex
 	pkts [][]byte
 }
 
-func (f *flight) add(b []byte) {
-	if time.Now().Before(f.until) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.pkts = append(f.pkts, bytes.Clone(b))
+// takes records b if it is of the first flight, and reports whether b is to be
+// sent: not if it is QUIC's repetition.
+func (f *flight) takes(b []byte) bool {
+	if !time.Now().Before(f.until) {
+		return f.heard.Load() != 0
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pkts = append(f.pkts, bytes.Clone(b))
+	return true
 }
 
 func (f *flight) sent() [][]byte {
@@ -59,7 +67,7 @@ func (f *flight) sent() [][]byte {
 // until the Host has answered it, or until stop.
 func (c *Conn) repeatFlight(k route.Class) (stop func()) {
 	pc := c.lanes[k].pc
-	f := &flight{until: time.Now().Add(flightWritten)}
+	f := &flight{until: time.Now().Add(flightWritten), heard: &c.heard[k]}
 	pc.flight.Store(f)
 	ctx, cancel := context.WithCancel(c.ctx)
 	met := func(ctx context.Context) bool {
