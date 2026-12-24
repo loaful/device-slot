@@ -332,7 +332,7 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--lease`: require exact matching lease id
   - `--fence`: require exact matching generation fence
   - `--dry-run`: resolve and preview the live lend generation that would be stopped without revoking
-- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--hold] [--ui] [--no-open] [--detach] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
+- `device-slot borrow run [--broker <single_line>] [--open-origin <single_line>] [--platform <name>] [--kind <name>] [--rights <name>] [--ttl <duration>] [--offer-ttl <duration>] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--relay-max-fps <n>] [--relay-bit-rate <n>] [--hold] [--ui] [--no-open] [--detach] [--dry-run] -- <cmd...>` — emit a single-use click-to-lend link, wait for owner consent, and run one command or hold a scoped remote device session (mutating, --dry-run)
   - `--broker`: relay broker URL (https/wss; loopback http/ws for tests; default: the only saved one); used for this borrow and not saved
   - `--open-origin`: origin for the clickable /open# web link (default: broker origin; or DEVICE_SLOT_OPEN_ORIGIN)
   - `--platform`: filter remote devices by platform: all (default), android, or ios
@@ -344,12 +344,14 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--direct-timeout`: budget for post-Accept ICE/QUIC direct setup before auto fallback or direct failure (1s..30s, default 5s)
   - `--stun`: local STUN server URI (stun:host[:port]) for bounded post-Accept srflx gathering; never sent to or accepted from peer
   - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
+  - `--relay-max-fps`: Android H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
+  - `--relay-bit-rate`: Android H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
   - `--hold`: task mode: print lease endpoints (ADB_SERVER_SOCKET and/or DEVICE_SLOT_SCREEN_SOCKET, ANDROID_SERIAL, DEVICE_SLOT_LEASE) after Grant and hold until borrow release, Ctrl-C, deadline, or owner stop
   - `--ui`: open the loopback screen WebUI immediately (waiting for provider grant, then streaming live) and hold the session; implies --hold
   - `--no-open`: with --ui: include single-use screen_ui_url in lend_link / output instead of opening the default browser
   - `--detach`: print web_url and a request_id, then exit 0 while a detached worker waits for consent and holds the session (implies --hold; follow with borrow wait|status|release --request)
   - `--dry-run`: validate flags, broker URL, open origin, and command without contacting the broker or creating files
-- `device-slot borrow claim [--gui] [--ui] [--no-open] [--hold] [--detach] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--dry-run] -- <cmd...>` — claim a device a Provider pre-authorized with `lend offer`: read its claim link on stdin and run one command or hold the session (mutating, --dry-run)
+- `device-slot borrow claim [--gui] [--ui] [--no-open] [--hold] [--detach] [--transport <name>] [--direct-timeout <duration>] [--stun <single_line>] [--no-stun] [--relay-max-fps <n>] [--relay-bit-rate <n>] [--dry-run] -- <cmd...>` — claim a device a Provider pre-authorized with `lend offer`: read its claim link on stdin and run one command or hold the session (mutating, --dry-run)
   - `--gui`: applet path (the /open claim button): no terminal; open the screen WebUI and report a pre-network failure in a native dialog
   - `--ui`: open the loopback screen WebUI (connecting, then live) and hold the session; implies --hold
   - `--no-open`: with --ui: print the single-use screen_ui_url instead of opening the default browser
@@ -359,6 +361,8 @@ Run `device-slot` with no arguments for root help (text on a TTY or `--pretty`; 
   - `--direct-timeout`: budget for direct ICE/QUIC setup before auto fallback or direct failure (1s..30s, default 5s)
   - `--stun`: local STUN server URI (stun:host[:port]) for bounded srflx gathering; never sent to or accepted from peer
   - `--no-stun`: disable STUN gathering and use host candidates only (cannot be combined with --stun)
+  - `--relay-max-fps`: Android H.264 max video FPS while the lease runs over the relay or TURN (<= 60, default 20); more is smoother and costs the broker more messages; a direct path keeps its own 60
+  - `--relay-bit-rate`: Android H.264 video bit rate bps while the lease runs over the relay or TURN (<= 2000000, default 1000000); a direct path keeps its own 8000000
   - `--dry-run`: read and check the link (grammar, clock, trusted broker) and print its terms without contacting the broker
 - `device-slot borrow wait [--request <id>] [--timeout <duration>]` — wait for a `borrow --detach` request to go live and print its endpoints (read-only)
   - `--request`: request id printed by borrow --detach (br-...)

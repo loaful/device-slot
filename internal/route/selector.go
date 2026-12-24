@@ -18,8 +18,9 @@ const (
 	bulkLinger = 10 * time.Millisecond
 	// ackLinger is how long after one message with acknowledgements of the
 	// picture the Caller sends the next: at one for every frame they cost the
-	// broker as many messages as the picture itself.
-	ackLinger = 30 * time.Millisecond
+	// broker as many messages as the picture itself. Pictures at 20 a second
+	// share one only when it is longer than the 50 ms between them.
+	ackLinger = 75 * time.Millisecond
 	// freshDial is how long a room socket that nothing answered is left alone
 	// before it is dialed again: the peer may simply not be there.
 	freshDial   = 5 * time.Second

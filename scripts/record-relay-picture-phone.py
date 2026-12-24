@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Drags on a real Android phone over the relay, before and after the change.
 
-One session of about eight minutes: the rows `before` and `relay-400ms` go
-through a broker on this machine behind a delay of 400 ms there and back, the
-row `deployed` through the deployed broker. Every run is a lease of its own. The
+One session of about eleven minutes, of four rows:
+
+    before                without the change, 400 ms there and back
+    relay-400ms-default   with it, the borrower asks for nothing
+    relay-400ms           with it, --relay-max-fps 60 --relay-bit-rate 2000000
+    deployed              the same two flags, through the deployed broker
+
+All but `deployed` go through a broker on this machine behind a delay. Every run is a lease of its own. The
 phone is held through the pool of the machine it is plugged into and given back
 at the end; both builds and their state live in scratch folders that are removed.
 
@@ -20,7 +25,8 @@ The result goes to stdout. With --record it also goes into
 docs/evidence/relay-picture.json, as `today` (the row `before`) and `field`.
 It holds figures only: no serial, address, broker or lease. Why a row missed 30
 (`missed_because`) and what holds the row `before` (`today.limited_by`) are
-findings: whoever reads the figures writes them down by hand.
+findings: whoever reads the figures writes them down by hand. The two rows with
+the flags are meant to reach 30; the default is 20 pictures a second.
 """
 import argparse
 import asyncio
@@ -39,7 +45,10 @@ import threading
 import time
 from pathlib import Path
 
-ROWS = ["before", "relay-400ms", "deployed"]
+ROWS = ["before", "relay-400ms-default", "relay-400ms", "deployed"]
+# What the borrower asks for; the rows not named here ask for nothing.
+SMOOTH = {"relay_max_fps": 60, "relay_bit_rate": 2000000}
+ASKED = {"relay-400ms": SMOOTH, "deployed": SMOOTH}
 EVIDENCE = Path(__file__).resolve().parent.parent / "docs/evidence/relay-picture.json"
 OWNER = "relay-picture-phone"
 DELAY = 0.1  # each way, for each side: 400 ms from the Caller to the Host and back
@@ -290,13 +299,14 @@ class Viewer:
         return {"swipe_fps": round(rate(trip, trip), 1), "not_shifted": round(rate(0, 0.1), 1), "round_trip_ms": round(trip * 1000)}
 
 
-def lease(host, build, binary, broker, scratch):
+def lease(host, build, binary, broker, scratch, asked):
     """One run: a result, or why there is none."""
     offer = host.offer(build, broker)
     if not offer["ok"]:
         return None, "offer: " + offer["error"]["code"]
     env = dict(os.environ, DEVICE_SLOT_STATE_DIR=str(scratch / "state"), DEVICE_SLOT_BROKER=broker)
-    held = subprocess.Popen([binary, "--json", "borrow", "claim", "--hold", "--transport", "relay"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+    flags = [f"--{name.replace('_', '-')}={value}" for name, value in asked.items()]
+    held = subprocess.Popen([binary, "--json", "borrow", "claim", "--hold", "--transport", "relay", *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
     viewer = None
     try:
         held.stdin.write(offer["data"]["claim_url"] + "\n")
@@ -343,6 +353,7 @@ def lease(host, build, binary, broker, scratch):
 def summary(row, runs, failures):
     return {
         "id": row,
+        "asked": ASKED.get(row, {}),
         "runs": len(runs),
         "swipe_fps": [r["swipe_fps"] for r in runs],
         "swipe_fps_median": statistics.median(r["swipe_fps"] for r in runs),
@@ -422,7 +433,7 @@ def main():
         for row in rows:
             build, runs, failures = "before" if row == "before" else "after", [], []
             while len(runs) < args.runs:
-                got, why = lease(host, build, builds[build], deployed if row == "deployed" else near, scratch)
+                got, why = lease(host, build, builds[build], deployed if row == "deployed" else near, scratch, ASKED.get(row, {}))
                 print(f"{row}: {got or why}", file=sys.stderr)
                 if got:
                     runs.append(got)

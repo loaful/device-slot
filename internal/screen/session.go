@@ -18,6 +18,7 @@ import (
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/sanitize"
 	"github.com/loaful/device-slot/internal/store"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 const (
@@ -43,7 +44,7 @@ type SessionConfig struct {
 	StateDir string
 	Rights   Rights
 	Path     PathClass
-	Encoder  EncoderOptions
+	Encoder  tunnel.ScreenOpenRequest
 
 	// jar is the lease's jar, which outlives the session. A session without
 	// one brings its own and removes it.

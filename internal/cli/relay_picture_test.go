@@ -26,6 +26,7 @@ type relayPicture struct {
 	Slow     relaySlow     `json:"slow_link"`
 	Slower   relaySlow     `json:"slower_link"`
 	Messages relayMessages `json:"messages"`
+	Default  relayMessages `json:"relay_default"` // of a borrower that asks for nothing; the others ask for the ceilings
 }
 
 type relayDrags struct {
@@ -56,6 +57,10 @@ type relaySlow struct {
 
 type relayMessages struct {
 	Runs   int                `json:"runs"`
+	FPS    int                `json:"max_fps"` // these two as the phone was asked
+	Rate   int                `json:"video_bit_rate"`
+	Shown  []float64          `json:"swipe_fps"`
+	ShownM float64            `json:"swipe_fps_median"`
 	Moving []float64          `json:"moving_per_s_each"`
 	Median float64            `json:"moving_per_s"`
 	Still  []float64          `json:"still_per_s_each"`
@@ -168,10 +173,17 @@ func (v *labViewer) rate(from, to time.Duration) float64 {
 	return float64(n) / (to - from).Seconds()
 }
 
+// smooth asks for the most that the relay gives.
+func smooth(cfg labConfig) labConfig {
+	cfg.RelayFPS, cfg.RelayBitRate = screen.RelayMaxFPS, screen.RelayMaxVideoBitRate
+	return cfg
+}
+
 // drags measures the picture of a screen that follows the finger, over a
 // route with the round trip rtt.
 func (m *relayPicture) drags(t *testing.T, r *relayDrags, cfg labConfig, rtt time.Duration, swipes int) {
 	const long, skip, late = 500 * time.Millisecond, 150 * time.Millisecond, 100 * time.Millisecond // skip is until the drag has settled
+	cfg = smooth(cfg)
 	cfg.Encoder = labOnDrag
 	l := startLab(t, cfg)
 	v := l.watch()
@@ -227,7 +239,7 @@ func (l *lab) unwatch(v *labViewer) {
 func (m *relayPicture) slow(t *testing.T, s *relaySlow, rate int64) {
 	// A path that falls behind the picture may take a while to say so.
 	const settle, span = 12 * time.Second, 10 * time.Second
-	l := startLab(t, labConfig{Transport: lend.TransportRelay, RelayRate: rate, Encoder: labAlways})
+	l := startLab(t, smooth(labConfig{Transport: lend.TransportRelay, RelayRate: rate, Encoder: labAlways}))
 	v := l.watch()
 	stop := v.pressing(100 * time.Millisecond)
 	time.Sleep(settle)
@@ -281,16 +293,21 @@ func (v *labViewer) ages(from time.Duration) (ds []time.Duration) {
 
 // messages: what a lease costs at the broker, with everything on the screen in
 // motion under a finger that never rests, and with a still screen.
-func (m *relayPicture) messages(t *testing.T, span time.Duration) {
+func (m *relayPicture) messages(t *testing.T, c *relayMessages, cfg labConfig, span time.Duration) {
 	var count roomCount
-	l := startLab(t, labConfig{Transport: lend.TransportRelay, Encoder: labAlways, Broker: &count})
+	cfg.Transport, cfg.Encoder, cfg.Broker = lend.TransportRelay, labAlways, &count
+	l := startLab(t, cfg)
 	v := l.watch()
 	time.Sleep(time.Second)
+	var shown float64
 	moving, lanes := count.during(func() {
-		if _, _, err := v.drag(span, 1); err != nil {
+		down, stop, err := v.drag(span, 1)
+		if err != nil {
 			t.Error(err)
 		}
+		shown = tenth(v.rate(down, stop))
 	})
+	asked := l.dev.asked()
 	l.dev.still.Store(true)
 	time.Sleep(3 * time.Second)
 	// Eight a second or so: over 8 s, one more or less already shows.
@@ -298,12 +315,13 @@ func (m *relayPicture) messages(t *testing.T, span time.Duration) {
 	l.unwatch(v)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c := &m.Messages
 	c.Runs++
+	c.FPS, c.Rate, c.Shown = asked.MaxFPS, asked.VideoBitRate, append(c.Shown, shown)
 	c.Moving, c.Still, c.Lanes = append(c.Moving, moving), append(c.Still, still), lanes
 }
 
-// TestRelayPicture checks the picture under the relay's ceilings. With
+// TestRelayPicture checks the picture under the relay's ceilings, and what a
+// lease costs that does not ask for them. With
 // DEVICE_SLOT_EVIDENCE_DIR it measures five times as often and writes the
 // result there; the published record is made by
 // scripts/record-relay-picture.sh.
@@ -327,7 +345,8 @@ func TestRelayPicture(t *testing.T) {
 			})
 			t.Run(fmt.Sprintf("slow/%d", run), func(t *testing.T) { t.Parallel(); m.slow(t, &m.Slow, 400_000) })
 			t.Run(fmt.Sprintf("slower/%d", run), func(t *testing.T) { t.Parallel(); m.slow(t, &m.Slower, 200_000) })
-			t.Run(fmt.Sprintf("messages/%d", run), func(t *testing.T) { t.Parallel(); m.messages(t, span) })
+			t.Run(fmt.Sprintf("messages/%d", run), func(t *testing.T) { t.Parallel(); m.messages(t, &m.Messages, smooth(labConfig{}), span) })
+			t.Run(fmt.Sprintf("default/%d", run), func(t *testing.T) { t.Parallel(); m.messages(t, &m.Default, labConfig{}, span) })
 		}
 	})
 	for _, r := range []*relayDrags{&m.Relay, &m.TURN} {
@@ -336,7 +355,9 @@ func TestRelayPicture(t *testing.T) {
 	for _, s := range []*relaySlow{&m.Slow, &m.Slower} {
 		s.Median, s.Tap, s.Age = median(s.FPS), median(s.Taps), median(s.ages)
 	}
-	m.Messages.Median, m.Messages.StillM = median(m.Messages.Moving), median(m.Messages.Still)
+	for _, c := range []*relayMessages{&m.Messages, &m.Default} {
+		c.Median, c.StillM, c.ShownM = median(c.Moving), median(c.Still), median(c.Shown)
+	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -356,6 +377,14 @@ func TestRelayPicture(t *testing.T) {
 	}
 	if m.Slow.Restarts > 1 || m.Slower.Restarts > 1 {
 		t.Errorf("the encoder restarted %d and %d times on a slow relay, want once at most", m.Slow.Restarts, m.Slower.Restarts)
+	}
+	if d := m.Default; d.FPS != 20 || d.Rate != 1_000_000 {
+		t.Errorf("a borrower who asks for nothing gets %d pictures a second and %d bit/s over the relay, want 20 and 1000000", d.FPS, d.Rate)
+	}
+	// About 94 before the relay could do more: 20 pictures and 20 moves a
+	// second, and what answers them.
+	if m.Default.Median > 100 {
+		timed(t, "%.1f messages a second by default, want 100 at most", m.Default.Median)
 	}
 	if m.Messages.Median > 200 {
 		timed(t, "%.1f messages a second, want 200 at most", m.Messages.Median)

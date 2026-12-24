@@ -223,8 +223,8 @@ type waitingServer struct {
 const encoderStart = time.Second
 
 func (a *androidSource) differ(asked tunnel.ScreenOpenRequest, x, y PathClass) bool {
-	of, err := ResolveEncoderOptions(x, EncoderOptions(asked))
-	other, oerr := ResolveEncoderOptions(y, EncoderOptions(asked))
+	of, err := ResolveEncoderOptions(x, asked)
+	other, oerr := ResolveEncoderOptions(y, asked)
 	return err == nil && oerr == nil && of != other
 }
 
@@ -310,7 +310,7 @@ func (a *androidSource) session(lane *tunnel.ScreenLane, tier PathClass) Session
 		StateDir:            a.cfg.StateDir,
 		Rights:              Rights(lane.Rights),
 		Path:                tier,
-		Encoder:             EncoderOptions(lane.Asked),
+		Encoder:             lane.Asked,
 		Now:                 a.cfg.Now,
 		ConnectTimeout:      a.cfg.ConnectTimeout,
 		TeardownTimeout:     a.cfg.TeardownTimeout,

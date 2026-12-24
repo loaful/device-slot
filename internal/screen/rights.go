@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/loaful/device-slot/internal/envelope"
+	"github.com/loaful/device-slot/internal/tunnel"
 )
 
 // Rights identifies the explicit screen capability tier granted to a Caller
@@ -49,58 +50,67 @@ const (
 	PathSlow PathClass = "slow"
 )
 
-// PathDefaults holds the maximum allowed encoder settings for one path class.
+// PathDefaults holds the default encoder settings of one path class.
 type PathDefaults struct {
 	MaxSize      int
 	MaxFPS       int
 	VideoBitRate int
 }
 
-// DefaultsForPath returns the defaults and ceilings of path. The relay's keep a
-// lease with a moving picture and a dragging finger under 200 messages a second
-// at the broker (docs/evidence/relay-picture.json). A slow or an unknown path
-// gets what 0.15 MB/s carry.
+// RelayMaxFPS and RelayMaxVideoBitRate are what a Caller may ask of the relay
+// and of TURN. They keep a lease with a moving picture and a dragging finger
+// under 200 messages a second at the broker (docs/evidence/relay-picture.json).
+const (
+	RelayMaxFPS          = 60
+	RelayMaxVideoBitRate = 2_000_000
+)
+
+// DefaultsForPath returns the settings of path when the Caller asked for none.
+// On a direct path they are also the ceilings. The relay's are low because its
+// messages count against the broker's daily limit.
 func DefaultsForPath(path PathClass) PathDefaults {
-	switch path {
-	case PathDirect:
+	if path == PathDirect {
 		return PathDefaults{MaxSize: 1920, MaxFPS: 60, VideoBitRate: 8_000_000}
-	case PathRelay, PathTurnUDP:
-		return PathDefaults{MaxSize: 1024, MaxFPS: 60, VideoBitRate: 2_000_000}
-	default:
-		return PathDefaults{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
 	}
+	return PathDefaults{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
 }
 
-// EncoderOptions are the resolved, clamped encoder bounds for a screen session.
-// Callers may lower max_size, max_fps, and video_bit_rate below the path
-// defaults, never raise them (v0.5.0 spec §3.2 step 1).
+// EncoderOptions are the resolved encoder settings of a screen session.
 type EncoderOptions struct {
 	MaxSize      int `json:"max_size"`
 	MaxFPS       int `json:"max_fps"`
 	VideoBitRate int `json:"video_bit_rate"`
 }
 
-// ResolveEncoderOptions clamps requested options against the path class ceiling
-// and rejects negative values fail-closed.
-func ResolveEncoderOptions(path PathClass, req EncoderOptions) (EncoderOptions, error) {
-	if req.MaxSize < 0 || req.MaxFPS < 0 || req.VideoBitRate < 0 {
+// ResolveEncoderOptions returns the settings of path for what a Caller asked,
+// and refuses negative values. The relay's own settings raise a relay or TURN
+// picture up to the ceilings above; any other path they can only lower, except
+// a direct one, which does not follow them.
+func ResolveEncoderOptions(path PathClass, req tunnel.ScreenOpenRequest) (EncoderOptions, error) {
+	if min(req.MaxSize, req.MaxFPS, req.VideoBitRate, req.RelayMaxFPS, req.RelayVideoBitRate) < 0 {
 		return EncoderOptions{}, envelope.New(envelope.CodeInvalidInput, "screen encoder options must be non-negative")
 	}
-	def := DefaultsForPath(path)
-	out := EncoderOptions{
-		MaxSize:      def.MaxSize,
-		MaxFPS:       def.MaxFPS,
-		VideoBitRate: def.VideoBitRate,
+	out := EncoderOptions(DefaultsForPath(path))
+	if path != PathDirect {
+		fps, rate := out.MaxFPS, out.VideoBitRate
+		if path == PathRelay || path == PathTurnUDP {
+			fps, rate = RelayMaxFPS, RelayMaxVideoBitRate
+		}
+		if req.RelayMaxFPS > 0 {
+			out.MaxFPS = min(req.RelayMaxFPS, fps)
+		}
+		if req.RelayVideoBitRate > 0 {
+			out.VideoBitRate = min(req.RelayVideoBitRate, rate)
+		}
 	}
-	if req.MaxSize > 0 && req.MaxSize < out.MaxSize {
-		out.MaxSize = req.MaxSize
+	lower := func(v *int, to int) {
+		if to > 0 {
+			*v = min(*v, to)
+		}
 	}
-	if req.MaxFPS > 0 && req.MaxFPS < out.MaxFPS {
-		out.MaxFPS = req.MaxFPS
-	}
-	if req.VideoBitRate > 0 && req.VideoBitRate < out.VideoBitRate {
-		out.VideoBitRate = req.VideoBitRate
-	}
+	lower(&out.MaxSize, req.MaxSize)
+	lower(&out.MaxFPS, req.MaxFPS)
+	lower(&out.VideoBitRate, req.VideoBitRate)
 	return out, nil
 }
 

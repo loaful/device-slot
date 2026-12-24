@@ -239,10 +239,10 @@ func TestScreenLaneRelayCapabilityMatrix(t *testing.T) {
 		}
 		defer cl.Close()
 
-		// Verify relay defaults clamped to 1024/60/2M.
+		// Verify relay defaults clamped to 1024/20/1M.
 		_, _, instArgs, _ := pair.upstream.LastInstanceInfo()
 		argsJoined := strings.Join(instArgs, " ")
-		for _, want := range []string{"max_size=1024", "max_fps=60", "video_bit_rate=2000000"} {
+		for _, want := range []string{"max_size=1024", "max_fps=20", "video_bit_rate=1000000"} {
 			if !strings.Contains(argsJoined, want) {
 				t.Fatalf("relay scrcpy args %q missing clamped default %q", argsJoined, want)
 			}

@@ -271,9 +271,22 @@
     "script": "scripts/record-relay-picture-phone.py",
     "rows": [
       "before",
+      "relay-400ms-default",
       "relay-400ms",
       "deployed"
     ],
+    "asked": {
+      "before": {},
+      "relay-400ms-default": {},
+      "relay-400ms": {
+        "relay_max_fps": 60,
+        "relay_bit_rate": 2000000
+      },
+      "deployed": {
+        "relay_max_fps": 60,
+        "relay_bit_rate": 2000000
+      }
+    },
     "measured": false
   }
 }

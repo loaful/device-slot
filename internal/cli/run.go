@@ -80,7 +80,7 @@ type Process struct {
 	// override remote screen readiness budgets in Go tests. Main never sets them.
 	ScreenInitialHelloTimeout  time.Duration
 	RequiredScreenReadyTimeout time.Duration
-	// ScreenAsk lowers the encoder's ceilings for a borrowed Android screen in
+	// ScreenAsk lowers the picture of a borrowed Android screen in
 	// Go tests. Main never sets it.
 	ScreenAsk tunnel.ScreenOpenRequest
 

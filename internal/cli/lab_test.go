@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,7 +28,6 @@ import (
 	"github.com/loaful/device-slot/internal/lend"
 	"github.com/loaful/device-slot/internal/p2p"
 	"github.com/loaful/device-slot/internal/route"
-	"github.com/loaful/device-slot/internal/screen"
 	"github.com/loaful/device-slot/internal/store"
 	"github.com/loaful/device-slot/internal/tunnel"
 )
@@ -58,6 +58,10 @@ type labConfig struct {
 
 	CleanupDelay time.Duration // of each verification of the screen's cleanup
 	AtVideo      func()        // when the Host has opened the capture
+
+	// What the borrower asks of the relay's picture: --relay-max-fps and
+	// --relay-bit-rate, 0 without the flag.
+	RelayFPS, RelayBitRate int
 
 	Broker broker.Observer // sees the messages of the lease's room
 
@@ -284,13 +288,20 @@ func (l *lab) borrow(broker string) string {
 		defer close(l.callerDone)
 		defer errW.Close()
 		defer outW.Close()
-		p := envProcess("device-slot", []string{
+		args := []string{
 			"borrow", "--broker", broker, "--rights", string(l.cfg.Rights),
 			"--transport", string(l.cfg.Transport), "--ttl", "30m", "--hold", "--json",
-		}, l.callerHome, l.callerEnv, envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW})
+		}
+		if l.cfg.RelayFPS > 0 {
+			args = append(args, "--relay-max-fps", strconv.Itoa(l.cfg.RelayFPS))
+		}
+		if l.cfg.RelayBitRate > 0 {
+			args = append(args, "--relay-bit-rate", strconv.Itoa(l.cfg.RelayBitRate))
+		}
+		p := envProcess("device-slot", args, l.callerHome, l.callerEnv, envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW})
 		p.DirectProvider = l.direct(labCaller)
 		if !l.cfg.HighMotion && l.cfg.Encoder == "" {
-			p.ScreenAsk = tunnel.ScreenOpenRequest(screen.EncoderOptions{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000})
+			p.ScreenAsk = tunnel.ScreenOpenRequest{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000}
 		}
 		l.callerRC = execBorrowTestProc(p)
 	}()
