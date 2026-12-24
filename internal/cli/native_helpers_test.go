@@ -33,7 +33,11 @@ func testBinaries(t *testing.T) (deviceSlotBin string) {
 			return
 		}
 		bin := filepath.Join(dir, "device-slot")
-		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/device-slot")
+		args := []string{"build", "-o", bin}
+		if raceDetector {
+			args = append(args, "-race")
+		}
+		cmd := exec.Command("go", append(args, "../../cmd/device-slot")...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			builtBinErr = fmt.Errorf("go build failed: %v\n%s", err, out)
@@ -249,6 +253,9 @@ func (s *cliSandbox) envList(adbPath string, extra map[string]string) []string {
 		"XDG_CONFIG_HOME":       s.xdgConfig,
 		"PATH":                  s.xcrunDir + ":/usr/bin:/bin",
 		"DEVICE_SLOT_STATE_DIR": s.stateDir,
+	}
+	if n, ok := os.LookupEnv("GOMAXPROCS"); ok {
+		m["GOMAXPROCS"] = n // the processors of a run are those of its commands too
 	}
 	if adbPath != "" {
 		m["ADB_PATH"] = adbPath

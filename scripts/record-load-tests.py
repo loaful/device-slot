@@ -45,9 +45,15 @@ def run(job):
     return test, runs, max(runs - passed, int(p.returncode != 0))
 
 
-def main():
+def source():
+    """The commit that the tree is, which it has to be all the time."""
     if git("status", "--porcelain", "--", "cmd", "internal", "go.mod", "go.sum", "third_party"):
-        sys.exit("commit the code first: the record names its commit")
+        sys.exit("the code is not that of a commit, and the record names one")
+    return git("rev-parse", "HEAD")
+
+
+def main():
+    commit = source()
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for pkg, tests in TESTS.items():
@@ -64,10 +70,12 @@ def main():
                 r = done.setdefault(test, {"id": test, "runs": 0, "failures": 0})
                 r["runs"] += runs
                 r["failures"] += failures
+    if source() != commit:
+        sys.exit("not written: the tree became another commit meanwhile")
     record = json.loads(out.read_text()) if out.exists() else {}
     record["load"] = {
         "recorded_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "commit": git("rev-parse", "HEAD"), "race": True, "gomaxprocs": 2, "times_judged": False,
+        "commit": commit, "race": True, "gomaxprocs": 2, "times_judged": False,
     }
     record["load_tests"] = sorted(done.values(), key=lambda r: r["id"])
     out.write_text(json.dumps(record, indent=2) + "\n")
