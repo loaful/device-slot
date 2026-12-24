@@ -113,34 +113,34 @@ func TestOneEncoderDeviceStillChangesTiers(t *testing.T) {
 	pair, lc, up := swapPair(t)
 	up.SetOneEncoder()
 	pair.wire.Cut.Store(true)
-	recs, _ := waitLiveOnNewer(lc, 1)
+	recs, gen := waitLiveOnNewer(lc, "1")
 	for round := range 2 {
-		gen := len(helloGens(recs))
 		ran := up.InstanceCountForTest()
 		pair.wire.Cut.Store(false)
 		still(up)
-		recs, _ = waitLiveOnNewer(lc, gen)
-		if n := up.InstanceCountForTest() - ran; round > 0 && n != 1 {
-			t.Fatalf("a device known to run one encoder started %d for one change", n)
+		recs, gen = waitLiveOnNewer(lc, gen)
+		// The first time it is asked for two and refuses, then starts the one.
+		if n := up.InstanceCountForTest() - ran; n != 2-round {
+			t.Fatalf("change %d to the sharper picture started %d captures, want %d", round+1, n, 2-round)
 		}
 		if n := countType(recs, screen.RecordEnd); n != 0 {
 			t.Fatalf("the screen ended: %s", describeRecords(recs))
 		}
 		if round == 0 {
-			gen = len(helloGens(recs))
 			up.SetContinuous(20*time.Millisecond, 512)
 			pair.wire.Cut.Store(true)
-			recs, _ = waitLiveOnNewer(lc, gen)
+			_, gen = waitLiveOnNewer(lc, gen)
 		}
 	}
 }
 
-// waitLiveOnNewer waits for video of a capture after the first gens hellos.
-func waitLiveOnNewer(lc *localScreenConn, gens int) ([]screen.RawRecord, string) {
+// waitLiveOnNewer waits for video of a capture after the one of gen. A capture
+// may say hello more than once, so the number of hellos tells nothing.
+func waitLiveOnNewer(lc *localScreenConn, gen string) ([]screen.RawRecord, string) {
 	lc.t.Helper()
 	recs := lc.waitFor(15*time.Second, "video of the next capture", func(r []screen.RawRecord) bool {
 		g := helloGens(r)
-		if len(g) <= gens {
+		if len(g) == 0 || g[len(g)-1] == gen {
 			return false
 		}
 		st := statusStates(r)
