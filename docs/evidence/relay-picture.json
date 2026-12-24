@@ -1,0 +1,159 @@
+{
+  "deployed_relay": {
+    "recorded_at": "2026-12-24",
+    "setup": "the lease transport through the deployed broker, both ends on one Mac, one direction on a lease of its own, 6 s after 2 s of start, directions alternating",
+    "runs": 5,
+    "up_mb_s": [
+      7.39,
+      6.9,
+      9.37,
+      7.17,
+      8.74
+    ],
+    "down_mb_s": [
+      8.88,
+      6.24,
+      8.83,
+      5.8,
+      7.04
+    ],
+    "up_mb_s_median": 7.39,
+    "down_mb_s_median": 7.04
+  },
+  "simulated_cause": {
+    "recorded_at": "2026-12-24",
+    "setup": "the relay row of TestRelayPicture on f8963d5 with the encoder ceiling and the drag pacing set from outside, 1024 px, 1 Mbit/s, 400 ms RTT; a simulated phone, not yet confirmed on the P20",
+    "finding": "Two ceilings of 20 hold a drag, and lifting one alone changes nothing: the encoder makes 20 pictures a second at most, and the phone moves its list once per move, of which 20 a second arrive. A meter that does not shift its window by the round trip then reads about half of what is shown.",
+    "rows": [
+      {
+        "max_fps": 20,
+        "drag_gap_ms": 50,
+        "runs": 3,
+        "swipe_fps_median": 20.2,
+        "swipe_fps_median_not_shifted": 9
+      },
+      {
+        "max_fps": 60,
+        "drag_gap_ms": 50,
+        "runs": 3,
+        "swipe_fps_median": 20.2,
+        "swipe_fps_median_not_shifted": 9
+      },
+      {
+        "max_fps": 20,
+        "drag_gap_ms": 25,
+        "runs": 3,
+        "swipe_fps_median": 20.2,
+        "swipe_fps_median_not_shifted": 9.3
+      },
+      {
+        "max_fps": 60,
+        "drag_gap_ms": 25,
+        "runs": 3,
+        "swipe_fps_median": 39,
+        "swipe_fps_median_not_shifted": 16.8
+      }
+    ]
+  },
+  "lab_before": {
+    "recorded_at": "2026-12-24T07:16:40Z",
+    "commit": "0c0e06790a20abe172c2e09be921139c4ac703a7",
+    "relay": {
+      "rtt_ms": 400,
+      "runs": 5,
+      "swipe_fps": [
+        18.3,
+        19.2,
+        20.2,
+        20.2,
+        20.6
+      ],
+      "swipe_fps_median": 20.2,
+      "swipe_fps_median_not_shifted": 9
+    },
+    "turn": {
+      "rtt_ms": 100,
+      "runs": 5,
+      "swipe_fps": [
+        20.2,
+        20.2,
+        20.2,
+        20.2,
+        20.2
+      ],
+      "swipe_fps_median": 20.2,
+      "swipe_fps_median_not_shifted": 20.2
+    },
+    "slow_link": {
+      "relay_bytes_per_s": 400000,
+      "runs": 5,
+      "fps": [
+        20.1,
+        20.1,
+        20,
+        20,
+        20
+      ],
+      "fps_median": 20,
+      "tap_ack_ms": [
+        403.3,
+        403.6,
+        403.4,
+        405.1,
+        402.7
+      ],
+      "tap_ack_ms_median": 403.4,
+      "encoder_restarts": 0,
+      "picture_age_ms_median": 202.1
+    },
+    "slower_link": {
+      "relay_bytes_per_s": 200000,
+      "runs": 5,
+      "fps": [
+        20,
+        20.1,
+        20,
+        20,
+        20
+      ],
+      "fps_median": 20,
+      "tap_ack_ms": [
+        403.7,
+        405.6,
+        403.6,
+        403.6,
+        404
+      ],
+      "tap_ack_ms_median": 403.7,
+      "encoder_restarts": 0,
+      "picture_age_ms_median": 214.8
+    },
+    "messages": {
+      "runs": 5,
+      "moving_per_s_each": [
+        94,
+        93.8,
+        94.2,
+        93.4,
+        93.4
+      ],
+      "moving_per_s": 93.8,
+      "still_per_s_each": [
+        7.9,
+        8,
+        8,
+        8,
+        7.9
+      ],
+      "still_per_s": 8,
+      "moving_per_s_by_lane": {
+        "bulk c2h": 0.2,
+        "bulk h2c": 0.2,
+        "interactive c2h": 25.5,
+        "interactive h2c": 23.1,
+        "picture c2h": 21.2,
+        "picture h2c": 23
+      }
+    }
+  }
+}

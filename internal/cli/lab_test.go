@@ -20,6 +20,7 @@ import (
 
 	"github.com/loaful/device-slot/internal/adb"
 	"github.com/loaful/device-slot/internal/adbadapter"
+	"github.com/loaful/device-slot/internal/broker"
 	"github.com/loaful/device-slot/internal/envelope"
 	"github.com/loaful/device-slot/internal/leaseconn"
 	"github.com/loaful/device-slot/internal/leaseconn/leasetest"
@@ -53,9 +54,12 @@ type labConfig struct {
 	HighKeyBytes, HighDeltaBytes int
 	Launch, Encode               time.Duration // of the phone's screen server, until it listens and until its first frame
 	OneEncoder                   bool          // the phone runs no second encoder
+	Encoder                      labEncoder    // the pictures follow what the phone is asked for, not the sizes and times above
 
 	CleanupDelay time.Duration // of each verification of the screen's cleanup
 	AtVideo      func()        // when the Host has opened the capture
+
+	Broker broker.Observer // sees the messages of the lease's room
 
 	OwnerErr  io.Writer     // the Owner's stderr
 	OwnerGate func()        // when the Owner clicks
@@ -177,14 +181,14 @@ func beginLab(t testing.TB, cfg labConfig) *lab {
 		cfg.OwnerErr = io.Discard
 	}
 	l := &lab{
-		t: t, cfg: cfg, relay: leasetest.NewBroker(t, nil),
+		t: t, cfg: cfg, relay: leasetest.NewBroker(t, cfg.Broker),
 		granted: make(chan struct{}), held: make(chan struct{}),
 		ownerDone: make(chan struct{}), callerDone: make(chan struct{}),
 	}
 	l.dev = startLabDevice(t, &labDevice{
 		frameEvery: cfg.FrameEvery, keyBytes: cfg.KeyBytes, deltaBytes: cfg.DeltaBytes,
 		highKeyBytes: cfg.HighKeyBytes, highDeltaBytes: cfg.HighDeltaBytes,
-		launch: cfg.Launch, encode: cfg.Encode, oneEncoder: cfg.OneEncoder,
+		launch: cfg.Launch, encode: cfg.Encode, oneEncoder: cfg.OneEncoder, encoder: cfg.Encoder,
 		cleanupDelay: cfg.CleanupDelay, atVideo: cfg.AtVideo,
 	})
 	l.sinks = &labSinks{addr: l.dev.ln.Addr().String()}
@@ -285,7 +289,7 @@ func (l *lab) borrow(broker string) string {
 			"--transport", string(l.cfg.Transport), "--ttl", "30m", "--hold", "--json",
 		}, l.callerHome, l.callerEnv, envelope.Streams{In: strings.NewReader(""), Out: outW, Err: errW})
 		p.DirectProvider = l.direct(labCaller)
-		if !l.cfg.HighMotion {
+		if !l.cfg.HighMotion && l.cfg.Encoder == "" {
 			p.ScreenAsk = tunnel.ScreenOpenRequest(screen.EncoderOptions{MaxSize: 1024, MaxFPS: 20, VideoBitRate: 1_000_000})
 		}
 		l.callerRC = execBorrowTestProc(p)
