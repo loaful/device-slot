@@ -28,8 +28,9 @@ const (
 	// flightCopies, 1.5 s of them, stay below what a room socket takes before
 	// anything was heard on it. A Host that comes later is heard first.
 	flightCopies = 16
-	// flightWritten is how long after its start what a connection sends is its
-	// first flight, and not yet QUIC's own repetition of it.
+	// flightWritten is how long after one packet of the first flight another is
+	// of it, too. QUIC's own repetition is made 200 ms after the flight. The
+	// first packet is of the flight however late a busy machine writes it.
 	flightWritten = 100 * time.Millisecond
 	// flightAnswer is how soon after its first word the Host's answer to a copy
 	// that found it follows.
@@ -38,21 +39,27 @@ const (
 
 // flight is what one connection sent first.
 type flight struct {
-	until time.Time
 	heard *atomic.Int64 // when the Host was, on this connection; 0 is never
+	began chan struct{} // closed once the first packet is here, however late
 
-	mu   sync.Mutex
-	pkts [][]byte
+	mu    sync.Mutex
+	until time.Time // flightWritten after the last packet
+	pkts  [][]byte
 }
 
 // takes records b if it is of the first flight, and reports whether b is to be
 // sent: not if it is QUIC's repetition.
 func (f *flight) takes(b []byte) bool {
-	if !time.Now().Before(f.until) {
-		return f.heard.Load() != 0
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	now := time.Now()
+	switch {
+	case len(f.pkts) == 0:
+		close(f.began)
+	case !now.Before(f.until):
+		return f.heard.Load() != 0
+	}
+	f.until = now.Add(flightWritten)
 	f.pkts = append(f.pkts, bytes.Clone(b))
 	return true
 }
@@ -67,7 +74,7 @@ func (f *flight) sent() [][]byte {
 // until the Host has answered it, or until stop.
 func (c *Conn) repeatFlight(k route.Class) (stop func()) {
 	pc := c.lanes[k].pc
-	f := &flight{until: time.Now().Add(flightWritten), heard: &c.heard[k]}
+	f := &flight{heard: &c.heard[k], began: make(chan struct{})}
 	pc.flight.Store(f)
 	ctx, cancel := context.WithCancel(c.ctx)
 	met := func(ctx context.Context) bool {
@@ -81,6 +88,11 @@ func (c *Conn) repeatFlight(k route.Class) (stop func()) {
 	}
 	c.run(func() {
 		defer pc.flight.Store(nil)
+		select {
+		case <-f.began:
+		case <-ctx.Done():
+			return
+		}
 		gap := flightSoon
 		for range flightCopies {
 			wait, done := context.WithTimeout(ctx, gap)
